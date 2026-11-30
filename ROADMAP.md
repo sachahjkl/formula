@@ -1,9 +1,30 @@
 # Roadmap
 
+Each step adds one capability to a compiler that works, and has the measures that decide it. The budget is [src/md/infrastructure/speed_budget.md](src/md/infrastructure/speed_budget.md).
+
 ## Now
 
-- **The design of the language and the compiler**: the intent in [src/md](src/md/README.md), so the first code derives from a written design.
+- **The project tool**: one command checks the changelog fragments and this roadmap, builds the compiler with clang and with chibicc, and runs the tests. It gives each later step a check in `nix flake check`; chibicc is pinned in the flake.
+- **The first program**: `main :: proc() -> i32 { return 42 }` becomes a Linux executable whose exit code is 42, through the lexer, the parser, a minimal typecheck, the SSA IR, the selection, the encoder and the ELF writer ([src/md/infrastructure/compiler_architecture.md](src/md/infrastructure/compiler_architecture.md)). Measures: the compiler built by clang and by chibicc gives the same bytes; lines per second of the lexer and the parser on a generated corpus of 1,000,000 lines.
 
 ## Next
 
+- **The scalar core**: integers, pointers, records, procedures, control flow, slices, arrays, enumerations, and the linear-scan allocator; the tests of the compiler are formula programs run on the host. Measures: lines per second of the whole pipeline on one thread against the plan of 220,000; time of small benchmarks against clang `-O2`.
+- **Compile-time execution**: the interpreter of the IR, `#run`, `#insert`, the build program, its messages in waves, and the inputs by hash ([src/md/features/metaprogramming.md](src/md/features/metaprogramming.md)). Measure: the same outputs and log with 1 thread, 16 threads and shuffled schedules.
+- **The first module of modus**: the translator converts `modus:contract/module` and `modus:contract/module_file_writer`; the build program runs that writer and writes a module whose export returns 42; the loader of modus runs it through the call from the host ([src/md/infrastructure/outputs.md](src/md/infrastructure/outputs.md)). Measure: `module.validate` passes, and the export gives 42.
+
 ## Later
+
+- **The type system of modus**: unions, bit sets, distinct types, polymorphism with `where`, vectors, atomics, volatile access, `i128`, and the intrinsics that modus uses. Measure: the share of the packages of modus that compile and pass their host tests, from the report of the translator ([src/md/infrastructure/translator.md](src/md/infrastructure/translator.md)).
+- **The context**: `#add_context`, `push_context`, and the analysis that reserves `r15` only where it is used ([src/md/features/context.md](src/md/features/context.md)). Measure: the translated code of modus has the same bytes with and without the analysis of the context turned on.
+- **The optimisations and the debug objects**: inlining, scalar replacement, constant propagation, value numbering, dead code, loop-invariant motion; the debug object of modus written by its writer. Measures: the time of the code against LLVM; the same bytes with and without debug information.
+- **The parallel compiler**: the job system and the parallel phases. Measures: lines per second on 16 threads against the goal of 1,000,000 and the floor of 300,000; the parallel speedup; determinism under shuffled schedules.
+- **All of modus**: each module of `src` built by formula, and the machine tests of the full check pass on the image. Measure: the measure runs of `modustool screenshots` at most 1.5 times the time of LLVM, with no missed frame budget.
+- **The native chain**: the compiler as a module of modus, built by the chibicc of the chain; the image that it builds equals the image of the compiler built by clang ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)).
+- **AVX-512 selection**, when a vector loop of modus measures a gain over AVX2.
+
+## Maybe
+
+- **Native execution of compile-time code**: waits for a measure that shows the interpreter above 10% of a build of modus ([src/md/features/metaprogramming.md](src/md/features/metaprogramming.md), "Refused forms").
+- **ARM64**: the module contract of modus names it as a second target. Waits for a decision of the owner after the switch on x86-64.
+- **The project tool in formula**: the build program of the project replaces the tool, when formula compiles the tool.

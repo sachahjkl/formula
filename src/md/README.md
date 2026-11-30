@@ -2,4 +2,34 @@
 
 This folder holds the intent of formula (<https://srcmd.org>). Read this file first.
 
+## Overview
+
+formula is a language and its compiler. The language is close to base Odin: procedures, records, closed enumerations, unions, distinct types, slices, fixed arrays, bit sets, vectors as first-class types, atomics, volatile access, integers of 128 bits, and type parameters. It adds an implicit context in the form of Jai, compile-time execution of any code, code generation, and a build program that receives the messages of the compiler during the compile.
+
+The compiler is written in C that chibicc compiles, targets x86-64 only, and writes modules of modus and Linux executables. It is the native compiler of the bootstrap of modus, and the candidate to replace Odin and LLVM there: modus decides when formula compiles all of modus, passes its machine tests, and makes code at most 1.5 times slower than LLVM.
+
+## The numbers that drive the design
+
+- **Speed of the compile**: goal 1,000,000 lines per second, floor 300,000, on a Xeon E-2388G with 16 threads ([infrastructure/speed_budget.md](infrastructure/speed_budget.md)).
+- **Speed of the code**: at most 1.5 times the time of LLVM on the measure runs of modus.
+- **The first user**: modus, about 1.09 million lines of Odin, converted by a translator.
+
+## The important subtleties
+
+- **The output is the same bytes for the same inputs**, for any count of threads and any schedule. The messages of the build program arrive in waves sorted by the place in the source, never in the order of completion ([features/metaprogramming.md](features/metaprogramming.md), "The phases and the waves").
+- **The context costs nothing where it is not used.** It travels in `r15` only in the procedures that need it, computed on the call graph ([features/context.md](features/context.md)). The translated code of modus uses none.
+- **One writer of the module format.** The compiler gives code and facts; the writer of modus, translated to formula and run by the build program, writes the module file ([infrastructure/outputs.md](infrastructure/outputs.md)).
+- **The layout of each type is the layout of Odin**, so the records at the borders of modus keep their bytes after the translation.
+- **No self-hosting.** The compiler stays in C, so the chain of the bootstrap stays short ([infrastructure/bootstrap.md](infrastructure/bootstrap.md)).
+
 ## File Index
+
+- [features/language.md](features/language.md): the language: its parts, its fixed semantics, errors, memory, and what it drops from Odin
+- [features/context.md](features/context.md): the implicit context: its fields, how it travels in a register, its cost, and the system record of modus
+- [features/metaprogramming.md](features/metaprogramming.md): `#run`, `#insert`, the build program, its messages, the waves, determinism and the interpreter
+- [infrastructure/compiler_architecture.md](infrastructure/compiler_architecture.md): the pipeline, memory, interning, the IR, the optimisations, the backend and the rules of determinism
+- [infrastructure/speed_budget.md](infrastructure/speed_budget.md): the machine, the targets, the budget of each phase and the measures
+- [infrastructure/outputs.md](infrastructure/outputs.md): the modules of modus, the debug objects, the Linux executables, and who writes each format
+- [infrastructure/translator.md](infrastructure/translator.md): the translator from the Odin of modus, its rules, and what needs a person
+- [infrastructure/bootstrap.md](infrastructure/bootstrap.md): why the compiler stays in C that chibicc compiles, and the checks of the chain
+- [refused_forms.md](refused_forms.md): LLVM, a C backend, QBE as it is, a garbage collector, exceptions, a second language for the build

@@ -1,0 +1,73 @@
+# The context
+
+## Purpose
+
+The context is a record that each procedure of the default call form can read without a parameter: `context.allocator`, `context.temp`, `context.logger`, and the fields that a program adds. It is the form of Jai: a program changes a field for a block of code, and each call inside the block sees the change, with no parameter through each layer.
+
+## Constraints
+
+- **Zero cost where it is not used.** The code of the system of modus reads no implicit context today (a rule of modus). After the translation, that code must not pay one instruction or one register for the context.
+- **The context of modus is not the context of formula.** The context of a modus process is a plain record at `CONTEXT_ADDRESS`: 20 handles and 24 values (`docs/MODULE_CONTRACT.md` of modus, "6. The context"). Property 19 of modus says that a language can copy its fields into a language feature, and that the system does not know about it. formula follows that rule: the system record stays a record of the system.
+- **A thread has its own context.** No context is global.
+
+## What the context holds
+
+The base package declares the record `Context` with these fields:
+
+| Field | Type | Use |
+|---|---|---|
+| `allocator` | `Allocator` | The allocator of `new` and `make` when the call names none |
+| `temp` | `^Arena` | A scratch arena that its owner resets |
+| `logger` | `Logger` | A procedure and its data. The base package writes nothing on its own |
+| `assertion_failed` | `proc "contextless" (message: string, place: Source_Place) -> !` | Called by `assert` and by the bounds handler. The default traps |
+| `thread_index` | `u32` | The index that the creator of the thread gave |
+
+**A program adds fields** with `#add_context name: T = default`, at file scope. The compiler builds `Context` from the base fields and the added fields, in the order of their packages and of their place in the source. Example: the binding of modus adds the system record.
+
+```
+// In the binding of modus (modus:system), not in the system contract.
+#add_context system: ^operation.Context
+
+entry :: proc "c" (record: ^operation.Context) -> ! {
+	c := context_default()
+	c.system = record
+	push_context c {
+		run() // run and each callee read context.system
+	}
+	exit(0)
+}
+```
+
+The size of `Context` is a measure: the base fields take 64 bytes. A copy at each `push_context` costs its size; the compiler gives a warning above 256 bytes.
+
+## How the context travels
+
+- **In a register: `r15`.** A procedure that uses the context receives its address in `r15` and keeps it there. `r15` is callee-saved in System V, so a call through a `"c"` procedure of another language keeps it.
+- **Only where it is used.** After the typecheck, the compiler computes `uses_context` for each procedure: it reads `context`, or it calls (directly, or through a procedure value of the default form) a procedure that uses it. The fixed point is computed over the call graph in one pass of the strongly connected components. A procedure with `uses_context = false` gets `r15` as an ordinary callee-saved register. So the translated code of modus, which reads no context, pays nothing: no register is reserved and no instruction is added.
+- **A procedure value.** A value of type `proc()` can hold a procedure that uses the context, so an indirect call through it keeps `r15` live. A value of type `proc "contextless" ()` cannot. The translated code of modus uses the contextless form for each procedure value that the system calls.
+- **`push_context c { ... }`** copies `c` to the stack of the current procedure, sets `r15` to the copy for the block, and restores `r15` at each exit of the block, as a `defer` does. The short form `push_context(temp = &scratch) { ... }` copies the current context and changes the named fields.
+- **`context` is read-only.** `context.temp = x` is refused: a change is a `push_context`. Reason: one mechanism, with a clear scope, and no question of whether a callee changed the context of its caller.
+- **A `"c"` procedure has no context at its entry.** If it reads `context` before a `push_context`, the compiler refuses it with the place of the read. `context_default()` gives the base fields with the defaults of the program.
+- **A new thread** starts with the context that its creator gives in the start record.
+
+## The cost
+
+| Case | Cost |
+|---|---|
+| A procedure that uses no context | None |
+| A procedure that uses it | One register of 15 is not allocatable in its body; `context.f` is one load from `[r15 + offset]` |
+| `push_context` | A copy of the record on the stack, two moves of `r15` |
+| A call between procedures that both use it | None: `r15` stays |
+
+## Refused forms
+
+- **The context as a hidden first parameter** (the form of Odin). Each call then passes it in `rdi` and shifts the other parameters. A procedure that uses no context but calls one that does keeps it live anyway. The register form costs nothing on the calls.
+- **The context in thread-local storage** (`fs` or `gs`). modus uses `gs` for the record of the thread and its kernel ring. A load through a segment is as cheap as `r15`, but the context then belongs to the thread and not to the call: each `push_context` writes memory of the thread, and an early return that skips its restore leaves the change to the caller.
+- **The modus record as the context of formula.** Property 19 of modus forbids it: a contract of the system does not depend on a feature of one language.
+- **A writable context field** (`context.x = y` in Jai). The scope of the change is then the rest of the procedure, which a reader does not see. `push_context` names the block.
+- **Fields added by the build program during the compile.** The layout of `Context` is fixed before the first procedure is generated ([metaprogramming.md](metaprogramming.md), "The phases and the waves"). An added field after that point changes code that exists.
+
+## Subtle points
+
+- **Inlining keeps the analysis right.** `uses_context` is computed before inlining. An inlined procedure that reads the context makes its caller use it, and the caller was already marked by the call.
+- **The interpreter of compile-time code** gives `#run` code a context too. Its allocator is the arena of the compile-time memory, and its logger writes to the messages of the compiler ([metaprogramming.md](metaprogramming.md)).

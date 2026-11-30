@@ -1,0 +1,167 @@
+# The language
+
+## Purpose
+
+formula is a low-level, data-oriented language for code that must be fast and must say what it does: an operating system, its libraries and its tools. Its base is base Odin, so that the Odin subset of modus converts to it mechanically ([../infrastructure/translator.md](../infrastructure/translator.md)). It adds what Jai showed: an implicit context ([context.md](context.md)) and compile-time execution with a compiler event loop ([metaprogramming.md](metaprogramming.md)).
+
+## Constraints
+
+- **The Odin of modus converts by rule, not by hand.** About 1.09 million lines (606,617 in `src`, 235,000 of tests, 246,000 of tools, measured 2026-11-30). Each construct of that subset has one formula form, and the layouts of its types are the layouts of Odin.
+- **One pass of the compiler reads each line once.** The grammar needs no symbol table to parse, and a declaration can come after its use.
+- **No hidden cost.** The compiler inserts no allocation, no exception path, no hidden copy of a large value and no call that the source does not show, except the checks of "Semantics" below.
+
+## The shape
+
+A reader of Odin reads formula with no new rule for the common code:
+
+```
+package geometry
+
+import "base:intrinsics"
+
+Vec4 :: #simd[4]f32
+
+Shape_Kind :: enum u8 {
+	None   = 0,
+	Circle = 1,
+	Box    = 2,
+}
+
+// One array for each field: a pass over the radii reads radii only.
+Shapes :: struct {
+	kind:   []Shape_Kind,
+	center: []Vec4,
+	radius: []f32,
+	count:  int,
+}
+
+Fault :: enum u8 {
+	None = 0,
+	Full = 1,
+}
+
+shapes_add :: proc(s: ^Shapes, kind: Shape_Kind, center: Vec4, radius: f32) -> Fault {
+	if s.count == len(s.kind) do return .Full
+	s.kind[s.count] = kind
+	s.center[s.count] = center
+	s.radius[s.count] = radius
+	s.count += 1
+	return .None
+}
+
+sum :: proc(values: []$T) -> T where intrinsics.type_is_numeric(T) {
+	total: T
+	for v in values do total += v
+	return total
+}
+
+TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
+```
+
+## The parts
+
+| Part | Form | Note |
+|---|---|---|
+| Declarations | `name :: value` constant, `name: T = v` and `name := v` variable | As Odin. Order of declarations at file scope is free |
+| Procedures | `proc(a: T, b: U) -> (R, S)`, named and default parameters, several results | Call forms: default, `"c"`, `"contextless"` (section "Procedures") |
+| Records | `struct`, `#packed`, `#align(N)`, `#raw_union`, `using` of a field | Layout of Odin |
+| Enumerations | `enum u8 { A = 1, B = 2 }` | Closed: section "Enumerations" |
+| Unions | `union { A, B }`, `#no_nil`, `#shared_nil` | Layout of Odin: the data, then the tag |
+| Distinct types | `Handle :: distinct u64` | No implicit conversion |
+| Arrays | `[N]T`, `[]T` (slice: address and count), `[^]T` (multi-pointer), `string` (a slice of bytes of UTF-8), `cstring` | Bounds checked by default, `#no_bounds_check` |
+| Bit sets | `bit_set[E; u32]`, `bit_set[0..<64]` | A flag set is a bit set of an enumeration |
+| Vectors | `#simd[N]T` | First class: section "Vectors" |
+| Integers | `i8` to `i128`, `u8` to `u128`, `int`, `uint` (64 bits), `uintptr`, endian forms `u32le`, `u32be` | `i128` and `u128` are full types: section "Integers of 128 bits" |
+| Floats | `f32`, `f64` | No `f16` and no 80-bit float until a user needs it |
+| Control | `if`, `for` (three forms and `for x in`), `switch` (with `fallthrough` and `#partial`), `defer`, `break`, `continue` with labels, `when` (a compile-time `if`) | As Odin |
+| Errors | several results, `or_return`, `or_else`, `or_break`, `or_continue` | Section "Errors" |
+| Packages | one folder is one package, `import "collection:path"` | Section "Packages" |
+| Compile time | `#run`, `#insert`, `#code`, `#assert`, `#load` of a declared input, `#config` | [metaprogramming.md](metaprogramming.md) |
+| Context | `context`, `push_context`, `#add_context` | [context.md](context.md) |
+
+## Procedures
+
+- **Three call forms.** The default form takes the context when the procedure needs it ([context.md](context.md), "How the context travels"). `"contextless"` refuses any use of the context. `"c"` is the subset of System V of the module contract of modus: the call form of an export, of a call from another language and of a call from the system.
+- **The default form is System V with two changes.** It returns up to four integer results in `rax`, `rdx`, `rcx`, `r8`, and up to four float results in `xmm0` to `xmm3`. A record of more than 16 bytes passes by address, never by value in registers. Reason: one convention, close to the one the processor and the debuggers know, with the multiple results of the language in registers.
+- **`#force_inline` and `#force_no_inline`** as Odin: the 139 files of modus that use them keep their meaning.
+- **No closure, no capture, no overload by type.** A procedure group (`proc{a, b}`) is an explicit list, as Odin.
+
+## Polymorphism
+
+- **`$T` in a parameter** makes a polymorphic procedure. `$N: int` takes a constant. `where` clauses run at compile time on the types and constants.
+- **Polymorphic records**: `Pool :: struct($T: typeid, $N: int) { items: [N]T }`.
+- **One instance for each set of arguments.** The key of an instance is the procedure and the canonical type identities of its arguments. The cache of instances is shared by all threads ([../infrastructure/compiler_architecture.md](../infrastructure/compiler_architecture.md), "Typecheck").
+- **Why not generics with interfaces (traits).** A `where` clause is code that runs at compile time. It says the same thing with no second language of constraints, and Odin code uses it in 386 files of modus.
+
+## Enumerations
+
+- **An enumeration names its backing type.** At a border (a record of the module contract, a field read from memory), each value has an explicit number.
+- **A `switch` on an enumeration is complete**, or it says `#partial`.
+- **A value read from memory can name no member.** `enum_valid(e)` gives true when the value names a member. The compiler makes no assumption that an enumeration value is a member: a missing member is data, not undefined behaviour.
+
+## Vectors
+
+- `#simd[N]T` holds N lanes of an integer, float or boolean type, N a power of two. The arithmetic and bitwise operators work lane by lane. A comparison gives a vector of lane masks.
+- **The operations that the instructions give and the operators lack** are intrinsics with the names of Odin: `simd.shuffle`, `simd.lanes_eq`, `simd.reduce_add_ordered`, `simd.saturating_add`, `simd.masked_load` and the others that modus uses.
+- **Widths.** 128 bits map to SSE registers. 256 bits map to AVX2 when the target has it, else to two halves. 512 bits map to AVX-512 when the target has it, else to halves. The target features are options of the build, never the features of the build host.
+- **No automatic vectorisation.** The program says where it uses vectors. Reason: the speed of the code does not depend on a heuristic of the compiler, and the compiler does not pay for the analysis.
+
+## Atomics and volatile access
+
+- **Atomics** are the intrinsics of Odin that modus uses (139 files): `intrinsics.atomic_load_explicit(p, .Acquire)`, `atomic_store_explicit`, `atomic_add_explicit`, `atomic_compare_exchange_strong_explicit`, `atomic_exchange_explicit`, `atomic_thread_fence`, and the others. Their order argument is a constant. The compiler does not move a memory access across an atomic in the direction that its order forbids.
+- **Volatile access** is `intrinsics.volatile_load(p)` and `volatile_store(p, v)` (86 files of modus): each one is exactly one access of its width, never merged, removed or split.
+- **`cpuid`, `read_cycle_counter`, `trap`, `debug_trap`, `unreachable`** are intrinsics too.
+
+## Integers of 128 bits
+
+`i128` and `u128` live in two registers. Addition, subtraction, comparison, shifts and the bitwise operations are inline. Multiplication is inline (`mul` and two `imul`). Division and remainder call two procedures of the runtime of formula, written in formula. 31 files of modus use them.
+
+## Semantics
+
+These rules are fixed, so a program has no undefined behaviour from arithmetic:
+
+- **Integers wrap** on overflow, as Odin.
+- **A shift by the width or more** gives 0 (or the sign for `>>` on a signed value), as Odin.
+- **A division by zero** traps. The division of the minimum value by -1 wraps.
+- **An index out of bounds** calls the bounds handler, unless `#no_bounds_check` is on the procedure or the block. The bounds handler stops the program with the place of the source ([context.md](context.md), "What the context holds").
+- **The layout of a type** is the layout of Odin for the same declaration: size, alignment, field offsets, the place of a union tag. A test compares the size and the offsets of each type of modus under both compilers ([../infrastructure/translator.md](../infrastructure/translator.md), "The checks").
+- **A float operation** uses the instructions of SSE and AVX, round to nearest. The compiler never contracts `a * b + c` into one fused instruction unless the source calls `fused_mul_add`: the result of a float expression is the same at each optimisation level and in the interpreter of compile-time code.
+
+## Errors
+
+- **An error is a value.** A procedure that can fail returns an error value as its last result: an enumeration with `None = 0`, or a union. `or_return` returns the error to the caller; `or_else` gives a default.
+- **No exception, no unwinding.** A program that cannot go on calls the assertion handler of its context, or traps.
+- **The type `!`** is the result of a procedure that never returns.
+
+## Memory and data orientation
+
+- **No garbage collector, no reference count.** Memory is owned by the program.
+- **Arenas are the default.** The base package gives `Arena` (a block of memory and a place), and `new`, `make` take the allocator of the context or an explicit one. The code of the system of modus passes an explicit arena, as it does today.
+- **No hidden allocation.** No construct of the language allocates. A string literal is constant data. `[dynamic]T` and `map` are not types of the language: they are records of the base library (`Array($T)`, `Map($K, $V)`) whose procedures take an allocator. Reason: the reader sees each allocation as a call.
+- **Structure of arrays.** `#soa[N]T` and `#soa[]T` store each field of `T` in its own array, with the syntax of an array of records. modus uses none today (0 files); the form exists because it is the main layout of data-oriented code, and the compiler pays for it only where a program uses it.
+- **Zero is a valid value.** Each declared variable is set to zero, unless it is declared with `---`.
+
+## Packages
+
+- **A folder is a package**, as Odin. The files of a package parse in parallel and share one scope.
+- **A collection** names a root folder: `base:`, `modus:`. The build program gives each root ([metaprogramming.md](metaprogramming.md), "The build program"). There is no search path of the host.
+- **`@(private)`, `@(private="file")`** as Odin. **`@(export)`** marks an export of a module.
+
+## What formula drops from Odin
+
+- **The implicit context of Odin.** formula has its own ([context.md](context.md)). modus uses none of the Odin context in `src`.
+- **`[dynamic]T`, `map`, `any` and run-time type information** as parts of the language. Type information is a compile-time value; a program that needs it at run time writes its tables with `#run`.
+- **`core:`.** The library of formula is `base:` (the runtime, the intrinsics, arenas, `Array`, `Map`). modus imports `core:` only in its copy of the cryptography of Odin, which is then a package of modus.
+- **`foreign` blocks** with a linker of the host. A module imports another module by the contract of modus; a Linux program calls the system by `intrinsics.syscall`.
+
+## Refused forms
+
+- **A new syntax.** A syntax far from Odin makes the translation a rewrite, and a reader of modus learns a second language. The cost of an Odin syntax is zero for this user.
+- **Undefined behaviour for speed** (signed overflow, a shift past the width, a value of an enumeration that names no member). Each one makes an optimisation possible and makes a fault silent. The cost is measured where it matters: the loops of modus that need a bound say it with an explicit check.
+- **Operator overloading.** A reader of `a + b` knows the cost without the types. Vectors and integers of 128 bits get their operators from the language.
+- **Automatic vectorisation.** Section "Vectors".
+
+## Open questions
+
+- **The set of intrinsics.** The exact list is the list that modus uses, counted by the translator (337 files use `intrinsics.`). Each one gets a form in the interpreter and in the backend.
+- **`f16`.** No user today.

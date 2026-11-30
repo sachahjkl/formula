@@ -1,0 +1,115 @@
+# The architecture of the compiler
+
+## Purpose
+
+The compiler reads formula source and writes machine code for x86-64 at a target of 1,000,000 lines per second on the development machine, with code at most 1.5 times slower than LLVM on the measure runs of modus. The budget of each phase is in [speed_budget.md](speed_budget.md).
+
+## Constraints
+
+- C that chibicc compiles ([bootstrap.md](bootstrap.md), "The C of the compiler"): no intrinsics of the processor, no inline assembly, no thread library of a C standard.
+- The output is the same bytes for the same inputs, for every count of threads ("Determinism").
+- One compile builds many outputs: the 188 modules of modus share their packages.
+
+## The pipeline
+
+| Phase | Unit of work | Parallel | Output |
+|---|---|---|---|
+| Read | File | Yes | The bytes of each file, in one arena, with 64 bytes of zero after the end |
+| Lex | File | Yes | Tokens as arrays: kind (`u8`), offset (`u32`) |
+| Parse | File | Yes | The flat tree of the file |
+| Collect | Package | Yes | The scope of each package: name to declaration |
+| Typecheck | Declaration | Yes, by dependencies | Types of each node, constants, instances |
+| Lower | Procedure | Yes | SSA IR |
+| Optimise | Procedure, then the call graph for inlining | Yes | SSA IR |
+| Select | Procedure | Yes | Machine instructions on virtual registers |
+| Allocate | Procedure | Yes | Machine instructions on registers |
+| Encode | Procedure | Yes | Bytes, relocations, line rows |
+| Place | Output | One thread for each output | Offsets of each procedure and datum, relocations resolved |
+| Write | Output | One thread for each output | The output file |
+
+## Memory
+
+- **Arenas only.** Each thread has its own arenas for each phase. An arena is a reserved range of address space, committed by pages as it grows. The compiler never frees one object: it resets an arena when a phase ends.
+- **Indexes, not pointers.** A node, a type, a symbol and an IR value are `u32` indexes into arrays. Reason: half the memory of a pointer, and a structure that can move or be written to a file.
+- **Structure of arrays** for each table that a phase reads in a loop: the kinds of the tokens in one array, their offsets in another.
+
+## Interning
+
+- **Each identifier and each string is interned** once: its index is then its identity, and a comparison is one compare of integers.
+- **One table for all threads**, with open addressing and insertion by compare-and-swap of the slot. It is sized from the bytes of the source before the lexer starts, so it never grows during a compile.
+- **The index of an interned name is not stable between compiles** (two threads race for slots). So no output and no order of work depends on it ("Determinism").
+
+## The lexer and the parser
+
+- **The lexer** reads 8 bytes at a time with operations of 64-bit integers (SWAR): the classification of identifier bytes, the search of the end of a comment or a string, the count of new lines. It needs no vector instruction, so chibicc builds it.
+- **The parser** is a recursive descent with precedence climbing for expressions. It writes nodes in post-order in one array for each file: a node has a kind (`u8`), its token, and two `u32` fields whose meaning depends on its kind (children, or a range in an extra array).
+- **No symbol lookup during the parse.** The grammar of Odin, with `::`, does not need it.
+
+## Typecheck
+
+- **A unit is a top-level declaration.** Units run on the job system. A unit that needs the type of a declaration that is not ready records the dependency and yields; the job system runs it again when the dependency is ready.
+- **A unit is a state machine.** Its place in the tree and its stack of work are in its own record, not on the stack of the C function, so it can yield without coroutines. Reason: C that chibicc compiles has no coroutines and no `setjmp` across threads that is safe.
+- **A cycle of units** that wait on each other is an error that names the declarations of the cycle, after the job system has nothing else to run.
+- **Types are interned** too: a structural type (a pointer, a slice, an array, a procedure type) has one index for each shape, so a comparison of types is a comparison of integers.
+- **Polymorphic instances** are interned by their key. Two threads that ask for one instance get one unit.
+- **`#run`** asks for the IR of the procedures it calls, lowers them, and runs the interpreter ([../features/metaprogramming.md](../features/metaprogramming.md), "The interpreter").
+
+## The IR
+
+- **One SSA form**, from the lowering to the selection of instructions. The interpreter of compile-time code runs it too.
+- **Built in SSA directly** by the algorithm of Braun et al. (2013, "Simple and Efficient Construction of Static Single Assignment Form"), with no pass over dominance frontiers.
+- **The layout:** one array of instructions for each procedure. An instruction has an opcode (`u8`), a type (`u8`, an index of a small table of machine types: `i8` to `i128`, `f32`, `f64`, vectors), and up to two operands as `u32` indexes. Calls and phi nodes keep their other operands in an extra array. Blocks are ranges of the array, with their predecessors in an extra array.
+- **Records do not live in values.** A local record is a stack slot. The optimisation "Scalar replacement" moves the fields that fit into values.
+
+## The optimisations
+
+A small set, chosen for the code that modus is: many small procedures, records passed by address, explicit vectors.
+
+| Order | Pass | What it does | Plan cost (cycles per line) |
+|---|---|---|---|
+| 1 | Folding at construction | Constants, algebraic identities, while the lowering builds each instruction | 100 |
+| 2 | Inlining | Bottom-up on the call graph: `#force_inline`, leaf procedures under a size, procedures called once | 1,500 |
+| 3 | Scalar replacement and promotion to registers | Locals and small records whose address does not escape become SSA values | 1,000 |
+| 4 | Sparse conditional constant propagation | Constants through branches; dead branches removed | 800 |
+| 5 | Global value numbering | Equal expressions computed once; loads with no store between them merged | 1,200 |
+| 6 | Dead code elimination and the cleanup of the control flow | Removes unused values, empty blocks, jumps to jumps | 500 |
+| 7 | Loop-invariant code motion | Moves invariant expressions and address computations out of loops | 700 |
+| 8 | Local load and store forwarding | Inside a block: a load after a store to the same place | 400 |
+
+Not in the set: automatic vectorisation, loop unrolling (except `#unroll`), interprocedural alias analysis, profile-guided layout. Each one is a step only if the measure of the code of modus against LLVM names a loss that it removes ([speed_budget.md](speed_budget.md), "The code").
+
+## The backend
+
+- **Instruction selection by hand** for x86-64: a pass over each block that matches small trees of the SSA. It folds address forms (`base + index * scale + displacement`), compares into jumps, loads into the operand of an operation, and the zero extensions that the processor makes for free.
+- **Vectors**: SSE4.2 as the base, AVX2 when the options name it, AVX-512 when the options name it. The VEX form of each SSE instruction when AVX is on, so the code does not mix the two.
+- **The register allocator: linear scan on SSA**, by Wimmer and Franz (2010, "Linear Scan Register Allocation on SSA Form"): lifetime intervals from the order of the blocks, splitting of intervals at calls and at the points of high pressure, moves at the edges resolved after. Hints join the registers of the call form.
+- **Encoding** writes the bytes from tables of the forms of each instruction, with relocations to the symbols of the output.
+
+## Outputs and debug information
+
+The compiler gives the code, the symbols, the relocations and the debug facts. The formats of modus are written by the writer of modus, which the build program runs ([outputs.md](outputs.md)).
+
+- **Debug information never changes the code.** The debug facts are a side table that the passes keep, and no pass reads it to decide. The check: each output built with and without debug information is the same bytes.
+
+## Determinism
+
+The output is a function of the inputs. The rules:
+
+1. **The order of an output is the order of the source**: packages in the order of the inputs, files by path, declarations by offset, instances by the order of their first use in that same order. Never the order of completion, of an interned index, of an address, or of a hash table.
+2. **A hash table is never walked to make an output.** A table whose entries reach an output has an array in the order of rule 1 beside it.
+3. **Each unit writes its result in its own slot**, chosen by its stable index. The place phase reads the slots in order.
+4. **No address and no time** in an output.
+5. **The test**: [../features/metaprogramming.md](../features/metaprogramming.md), "Determinism": 1 thread, 16 threads, and shuffled schedules give the same bytes.
+
+## The job system
+
+- **One queue for each thread**, with stealing from the others. A job is a record with a procedure and a unit.
+- **Threads** come from the system file of each platform: `threads_linux.c` (`clone` with a stack from an arena), `threads_modus.c` (the threads of a process of modus).
+- **Atomics**: compare-and-swap and exchange only, the builtins that chibicc gives (`atomic.h` names them for clang and chibicc).
+
+## Refused forms
+
+- **An IR for each level** (an AST IR, a high IR, a low IR). Each IR is a translation and a set of passes to keep. One SSA form, then machine instructions.
+- **A tree of pointers for the syntax.** Each node then costs 3 to 5 pointers and a call of an allocator; the flat array costs 12 bytes for each node.
+- **Graph colouring for the registers.** Better allocation on some procedures, at many times the cost. The bound of the code is 1.5 times LLVM, not equality.
+- **Text of an assembler as the output of the backend.** It costs a print and a parse of each instruction, and the encoder is needed anyway for the Linux executables.
