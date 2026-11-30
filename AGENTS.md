@@ -1,0 +1,37 @@
+# formula: rules for agents
+
+formula is a compiler for a low-level, data-oriented language close to base Odin, with a Jai-style context and compile-time execution. Read [src/md/README.md](src/md/README.md) before any work.
+
+## Language of the work
+
+- Talk to the owner in French. Write files, code, comments and commits in English.
+- The compiler is C that chibicc compiles ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md), "The C of the compiler"). A construct that chibicc refuses is a fault, even if clang accepts it.
+- Platform code goes in files with a system suffix: `*_linux.c`, `*_modus.c`.
+- The output of the compiler is a function of its inputs, byte for byte. A change that makes the output depend on the thread count, the schedule, a memory address or the host is a fault ([src/md/infrastructure/compiler_architecture.md](src/md/infrastructure/compiler_architecture.md), "Determinism").
+
+## Changelog
+
+- `CHANGELOG.md` uses the format of [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
+- Do not edit `CHANGELOG.md` by hand. Write each change that a user can see as one fragment in `changelog.d/`, in the same commit as the change. The format is in [changelog.d/README.md](changelog.d/README.md).
+- A change with no effect that a user can see (a document, a comment, a refactor) has no fragment.
+- A release moves the fragments into a new section of `CHANGELOG.md` and deletes them. The project tool does it when it exists (`ROADMAP.md`).
+
+## Roadmap
+
+- `ROADMAP.md` holds the planned work of this project. It has the title `# Roadmap`, then the sections `## Now`, `## Next` and `## Later`, in this order, and an optional last section `## Maybe`. Each section is a list, with no dates.
+- Each entry starts with a short bold summary, then one or two sentences on what it gives the user. If a design exists, link its intent file in `src/md`.
+- An entry of `## Maybe` says the ways open and what each waits for.
+- When a work is done, remove its entry in the same commit as its changelog fragment.
+
+## Intent
+
+This project follows <https://srcmd.org>, with the Markdown in `src/md`. Read [src/md/README.md](src/md/README.md) first.
+
+- Change the intent first. Then derive the code and the tests from it. A change of design changes its intent file in the same commit.
+- The file index of `src/md/README.md` lists every other file of the folder.
+- A plan in progress goes in `tmp/`, which git ignores.
+
+## Commits
+
+- Commit under the git identity of the owner. Add no attribution trailer and no session link.
+- Do not create or push a remote repository without the approval of the owner.
