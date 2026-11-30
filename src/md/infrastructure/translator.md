@@ -2,7 +2,17 @@
 
 ## Purpose
 
-The translator converts the Odin of modus to formula by rule, so that about 1.09 million lines are converted and not rewritten. It runs at each check of modus until the switch, because modus keeps changing in Odin until then.
+The translator converts the Odin of the `src` of modus to formula by rule, so that 606,617 lines are converted and not rewritten. It runs at each check of modus until the switch, because modus keeps changing in Odin until then. Its first output is a report of the constructs that modus uses, which decides the language before its compiler exists.
+
+## The scope
+
+| Part of modus | Lines (2026-11-30) | Conversion |
+|---|---|---|
+| `src` | 606,617 | Mechanical: it imports `base:` and `modus:` only, and `core:` in the copy of the cryptography of Odin |
+| Tests | about 235,000 | Mechanical for the tests that import no `core:`. The others need `core:testing` and its neighbours, or a test runner of formula |
+| Tools | about 246,000 | Not mechanical: the tool imports `core:fmt`, `core:os`, `core:strings` and others. It stays in Odin until formula has a library for those uses, which the report counts |
+
+The switch of modus needs `src` and its tests. The tool is a program of the host, and it can stay in Odin after the switch: the switch does not wait for it.
 
 ## Constraints
 
@@ -14,7 +24,7 @@ The translator converts the Odin of modus to formula by rule, so that about 1.09
 
 - **An Odin program** in `tools/translate` of this repository, built with the Odin compiler of modus. It reads each file with `core:odin/parser` of the same release of Odin, and prints formula from the tree. Reason: the parser of the source language is the parser of its compiler; a second parser of Odin in C is code to keep that disappears at the switch.
 - **It keeps the comments** by their offsets in the tree.
-- **It writes a report**: for each construct, the count of uses, and for each refusal, its place. The report is a measure of each layer ([../../../ROADMAP.md](../../../ROADMAP.md)).
+- **It writes a report**: for each construct, the count of uses and of files, and for each refusal, its place. The report comes first: it runs on `src`, the tests and the tools before the first code of the compiler, and its counts decide the parts of the language (`[dynamic]T`, `map`, `any`, `typeid`, `using`, each intrinsic). Then it is a measure of each layer ([../../../ROADMAP.md](../../../ROADMAP.md)).
 
 ## The rules
 
@@ -25,6 +35,7 @@ Most constructs are the same text, because the syntax of formula is the syntax o
 | Declarations, procedures, records, enumerations, unions, `distinct`, `bit_set`, arrays, slices, `#simd`, `where`, `$T` | The same text |
 | `intrinsics.` procedures that modus uses | The same names in `base:intrinsics` of formula |
 | `proc "contextless"` and `proc "c"` | The same |
+| A procedure type `proc(...)` of the default form | `proc "contextless" (...)`: modus reads no context, and an indirect call through a default type keeps `r15` live ([../features/context.md](../features/context.md), "How the context travels") |
 | A default `proc` that reads no context | The same: it pays nothing ([../features/context.md](../features/context.md)) |
 | `#load(path)` | `#load(name)` of an input that the build program of modus declares |
 | `ODIN_OS`, `ODIN_ARCH`, `ODIN_DEBUG` and other constants of the compiler | Constants of the options of formula, by a table |
@@ -51,6 +62,6 @@ Each item is counted by the report before the work starts. The plan does each by
 
 ## Refused forms
 
-- **A translation by hand.** 1.09 million lines.
+- **A translation by hand.** 606,617 lines of `src`, which change each day until the switch.
 - **A translator in C inside the compiler** (formula reads Odin). Two front ends in the compiler, and the compiler keeps a second language after the switch.
 - **A formula that reads Odin unchanged.** Then formula is Odin with another compiler, and it cannot add the context, `#run` and the build messages where they conflict with Odin.

@@ -8,41 +8,49 @@ This file gives the plan values of the time of each phase, so that each layer of
 
 The development machine: Intel Xeon E-2388G, 8 cores and 16 threads, 3.2 GHz base, up to 5.1 GHz on one core, AVX-512. The plan takes 4.5 GHz on all cores, and 9 effective cores for 16 threads (8 cores and a gain of the second thread of each core of about 12%; to measure).
 
-## The targets
+## Two modes, two targets
 
-- **Goal: 1,000,000 lines per second**, wall time, from the reading of the sources to the written outputs, with debug information and the optimisations of [compiler_architecture.md](compiler_architecture.md). All of modus (about 1.09 million lines) in about 1.1 s.
-- **Floor: 300,000 lines per second.** All of modus in about 3.6 s. The release of the compiler needs the floor.
-- **The code: at most 1.5 times the time of LLVM** on each measure run of `modustool screenshots`, and no missed frame budget (the bound of the bootstrap of modus).
+One compiler, one pipeline and one IR give two modes ([compiler_architecture.md](compiler_architecture.md), "The two modes"). Each mode has its own target, because one build cannot reach both: the speed of the compile and the speed of the code pull the budget in opposite directions.
 
-A line is a line of the source that is not empty and not only a comment. The measure gives both counts.
+| Mode | What it is for | Goal | Floor |
+|---|---|---|---|
+| Debug | Each build of a developer, the tests | 1,000,000 lines per second | 300,000 lines per second |
+| Release | The image that ships, the measure runs | 300,000 lines per second, code at most 1.5 times the time of LLVM | Code at most 1.5 times the time of LLVM on each measure run, and no missed frame budget |
+
+- **The wall time** goes from the reading of the sources to the written outputs, with debug information.
+- **A line** is a line of the source that is not empty and not only a comment. The measure gives both counts.
+- **The corpus of the targets** is the `src` of modus, 606,617 lines (2026-11-30): about 0.6 s in debug at the goal, about 2 s in release.
+- **Why 1,000,000 lines per second is a debug target.** The figure of Jai is the figure of its own backend, which does not optimise. Optimising compilers run at about 10,000 to 100,000 lines per second on one core: LLVM `-O2` at the low end, the Go compiler at the high end. The release mode of formula aims at the high end of that range, not past it.
 
 ## The budget per line
 
-At the goal, 9 effective cores and a serial part of 5% give 0.95 s × 9 cores for 1,000,000 lines: 8.5 µs, so about 38,000 cycles, of the time of one core for each line. The plan uses about 60% of it, so that the serial part and an uneven split of the work have margin:
+At 1,000,000 lines per second, 9 effective cores and a serial part of 5% give 0.95 s × 9 cores for 1,000,000 lines: 8.5 µs, so about 38,000 cycles, of the time of one core for each line.
 
-| Phase | Cycles per line | Note |
-|---|---|---|
-| Read and lex | 150 | About 5 cycles for each byte; a line has about 30 bytes |
-| Parse | 400 | About 6 tokens and 4 nodes for each line |
-| Collect and typecheck | 3,000 | Includes the interning of names and types, and the instances |
-| `#run` and the build program | 1,000 | An average: zero for most packages |
-| Lower to SSA | 1,500 | |
-| Optimisations | 6,200 | The sum of the table of [compiler_architecture.md](compiler_architecture.md), "The optimisations" |
-| Instruction selection | 2,500 | |
-| Register allocation | 4,000 | |
-| Encode | 800 | |
-| Debug facts | 800 | Lines, types and variables |
-| Place and write | 300 | Serial for each output, parallel between outputs |
-| **Total** | **20,650** | About 220,000 lines per second on one core |
+| Phase | Debug (cycles per line) | Release (cycles per line) | Note |
+|---|---|---|---|
+| Read and lex | 150 | 150 | About 5 cycles for each byte; a line has about 30 bytes |
+| Parse | 400 | 400 | About 6 tokens and 4 nodes for each line |
+| Collect and typecheck | 3,000 | 3,000 | Includes the interning of names and types, and the instances |
+| `#run` and the build program | 1,000 | 1,000 | An average: zero for most packages |
+| Lower to SSA | 1,500 | 1,500 | Includes the folding at construction |
+| Optimisations | 0 | 25,000 | [compiler_architecture.md](compiler_architecture.md), "The optimisations"; inlining makes more code for each phase after it |
+| Instruction selection | 1,500 | 4,000 | Release: on the inlined code |
+| Register allocation | 1,500 | 12,000 | Debug: no splitting; release: splitting and hints |
+| Encode | 800 | 1,200 | |
+| Debug facts | 800 | 1,200 | Lines, types and variables |
+| Place and write | 300 | 300 | Serial for each output, parallel between outputs |
+| **Total** | **10,950** | **49,750** | |
+| **Lines per second on one core** | **about 410,000** | **about 90,000** | |
 
-At the floor, 300,000 lines per second asks 1.4 cores at that rate: the floor holds with a parallel speedup of 2 and with each phase two times over its plan.
+- **Debug** uses less than a third of the 38,000 cycles: the goal holds with a parallel speedup of 3. The floor holds on one core.
+- **Release** at 90,000 lines per second on one core and a speedup of 6 gives about 540,000 lines per second: the goal of 300,000 has a margin of 1.8.
 
 ## The measures
 
-- **`lines per second`** of a whole build of a corpus, and the time of each phase from the message `Complete`. The corpora: a generated corpus of 1,000,000 lines with the mix of declarations of modus; the translated `src` of modus when it exists.
+- **`lines per second`** of a whole build of a corpus in each mode, and the time of each phase from the message `Complete`. The corpora: a generated corpus of 1,000,000 lines with the mix of declarations of modus; the translated `src` of modus when it exists.
 - **The time of each phase on one thread**, so a loss of the parallel split does not hide a slow phase.
 - **The parallel speedup**: the time on 1 thread divided by the time on 16 threads.
-- **The code**: the measure runs of `modustool screenshots` on the image built by formula and on the image built by LLVM, the same day on the same machine.
+- **The code**: the measure runs of `modustool screenshots` on the image built by formula in release and on the image built by LLVM, the same day on the same machine.
 - **The memory**: the peak of committed memory of a build of modus. Plan value: under 4 GiB.
 
 ## The rules
@@ -53,5 +61,6 @@ At the floor, 300,000 lines per second asks 1.4 cores at that rate: the floor ho
 
 ## Where the risk is
 
-- **The optimisations and the allocator** are 50% of the budget, and the speed of the code depends on them. If the code is past 1.5 times LLVM, the passes grow; their cost per line is then measured against the remaining margin.
+- **The release optimisations and the allocator** are 75% of the release budget, and the speed of the code depends on them. If the code is past 1.5 times LLVM, the passes grow; their cost is then measured against the margin of 1.8.
+- **The growth of inlining** is the largest unknown of the release row: each phase after it works on the inlined code. Its factor is the first measure of the release mode.
 - **chibicc** keeps each value on the stack. A compiler built by chibicc runs several times slower than the one built by clang. That build serves the chain of the bootstrap only; its speed is a measure, not a target.

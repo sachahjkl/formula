@@ -2,7 +2,15 @@
 
 ## Purpose
 
-The compiler reads formula source and writes machine code for x86-64 at a target of 1,000,000 lines per second on the development machine, with code at most 1.5 times slower than LLVM on the measure runs of modus. The budget of each phase is in [speed_budget.md](speed_budget.md).
+The compiler reads formula source and writes machine code for x86-64. In debug mode it targets 1,000,000 lines per second on the development machine. In release mode it targets 300,000 lines per second, with code at most 1.5 times slower than LLVM on the measure runs of modus. The budget of each phase is in [speed_budget.md](speed_budget.md).
+
+## The two modes
+
+- **One pipeline and one IR.** The release mode adds the passes of "The optimisations" and the full register allocator. Every other phase is the same code in both modes.
+- **Debug** runs the folding at construction only, and the linear scan with no splitting of intervals: an interval that does not get a register lives in its stack slot for its whole life.
+- **Release** runs each pass of the table, and the linear scan with splitting and hints.
+- **The semantics are the same.** The bounds checks, the integer rules and the float results do not change with the mode ([../features/language.md](../features/language.md), "Semantics"). A test that passes in one mode and fails in the other is a fault of the compiler.
+- **Each mode is deterministic.** The two modes give different bytes; each one gives the same bytes at each build.
 
 ## Constraints
 
@@ -65,7 +73,9 @@ The compiler reads formula source and writes machine code for x86-64 at a target
 
 A small set, chosen for the code that modus is: many small procedures, records passed by address, explicit vectors.
 
-| Order | Pass | What it does | Plan cost (cycles per line) |
+The release mode runs these passes; the debug mode runs pass 1 only. The costs are plan values of the release mode; their sum, with the growth of the code after inlining, is the row "Optimisations" of [speed_budget.md](speed_budget.md).
+
+| Order | Pass | What it does | Plan cost (cycles per line, before the growth of inlining) |
 |---|---|---|---|
 | 1 | Folding at construction | Constants, algebraic identities, while the lowering builds each instruction | 100 |
 | 2 | Inlining | Bottom-up on the call graph: `#force_inline`, leaf procedures under a size, procedures called once | 1,500 |
@@ -82,7 +92,7 @@ Not in the set: automatic vectorisation, loop unrolling (except `#unroll`), inte
 
 - **Instruction selection by hand** for x86-64: a pass over each block that matches small trees of the SSA. It folds address forms (`base + index * scale + displacement`), compares into jumps, loads into the operand of an operation, and the zero extensions that the processor makes for free.
 - **Vectors**: SSE4.2 as the base, AVX2 when the options name it, AVX-512 when the options name it. The VEX form of each SSE instruction when AVX is on, so the code does not mix the two.
-- **The register allocator: linear scan on SSA**, by Wimmer and Franz (2010, "Linear Scan Register Allocation on SSA Form"): lifetime intervals from the order of the blocks, splitting of intervals at calls and at the points of high pressure, moves at the edges resolved after. Hints join the registers of the call form.
+- **The register allocator: linear scan on SSA** (the release form; the debug form has no splitting, "The two modes"), by Wimmer and Franz (2010, "Linear Scan Register Allocation on SSA Form"): lifetime intervals from the order of the blocks, splitting of intervals at calls and at the points of high pressure, moves at the edges resolved after. Hints join the registers of the call form.
 - **Encoding** writes the bytes from tables of the forms of each instruction, with relocations to the symbols of the output.
 
 ## Outputs and debug information
@@ -112,4 +122,6 @@ The output is a function of the inputs. The rules:
 - **An IR for each level** (an AST IR, a high IR, a low IR). Each IR is a translation and a set of passes to keep. One SSA form, then machine instructions.
 - **A tree of pointers for the syntax.** Each node then costs 3 to 5 pointers and a call of an allocator; the flat array costs 12 bytes for each node.
 - **Graph colouring for the registers.** Better allocation on some procedures, at many times the cost. The bound of the code is 1.5 times LLVM, not equality.
+- **One mode for both targets.** An optimising build at 1,000,000 lines per second is past what any optimising compiler measures; a build with no optimisation misses 1.5 times LLVM. Two modes of one pipeline keep both targets.
+- **A second backend for debug** (as the backend of Jai beside LLVM). Two backends drift apart, and a fault of one is not a fault of the other. The debug mode is the release pipeline with passes turned off.
 - **Text of an assembler as the output of the backend.** It costs a print and a parse of each instruction, and the encoder is needed anyway for the Linux executables.

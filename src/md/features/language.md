@@ -6,7 +6,7 @@ formula is a low-level, data-oriented language for code that must be fast and mu
 
 ## Constraints
 
-- **The Odin of modus converts by rule, not by hand.** About 1.09 million lines (606,617 in `src`, 235,000 of tests, 246,000 of tools, measured 2026-11-30). Each construct of that subset has one formula form, and the layouts of its types are the layouts of Odin.
+- **The Odin of the `src` of modus converts by rule, not by hand.** 606,617 lines (2026-11-30). Each construct of that subset has one formula form, and the layouts of its types are the layouts of Odin. The tests (235,000 lines) and the tools (246,000 lines) import `core:`, so their conversion is not mechanical ([../infrastructure/translator.md](../infrastructure/translator.md), "The scope").
 - **One pass of the compiler reads each line once.** The grammar needs no symbol table to parse, and a declaration can come after its use.
 - **No hidden cost.** The compiler inserts no allocation, no exception path, no hidden copy of a large value and no call that the source does not show, except the checks of "Semantics" below.
 
@@ -165,3 +165,4 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 
 - **The set of intrinsics.** The exact list is the list that modus uses, counted by the translator (337 files use `intrinsics.`). Each one gets a form in the interpreter and in the backend.
 - **`f16`.** No user today.
+- **`[dynamic]T`, `map` and `any` outside the language.** The decision of "What formula drops from Odin" is checked against the counts of the report of the translator, before the first code of the typecheck. A construct that the `src` of modus uses in many files stays a part of the language.
