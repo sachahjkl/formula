@@ -66,6 +66,13 @@ typedef struct Generator {
     u32 saved_count;
     u8 saved[5];
     bool keeps_context;  // r15 holds the context: no value takes it
+    bool release;        // the selection and the allocation of the release mode
+    // The release mode: for each call (by its value), the values in
+    // caller-saved registers that live across it, saved to their slots
+    // before it and loaded after it.
+    u32 *crossing_first;
+    u32 *crossing_count;
+    U32_Array crossing;
     u32 following;       // the instruction after the one emitted, in its block
     u32 fused;           // a comparison whose flags the next branch reads
     U32_Array failures;  // pairs: the place of the rel32 of a jae, the bounds check
@@ -711,10 +718,27 @@ static void emit_float(Generator *g, u32 v) {
     case IR_SUBTRACT:
     case IR_MULTIPLY:
     case IR_DIVIDE: {
-        load_float(g, 0, a);
         u8 opcode = op == IR_ADD ? 0x58 : op == IR_SUBTRACT ? 0x5C : op == IR_MULTIPLY ? 0x59 : 0x5E;
-        sse_registers(e, prefix, opcode, 0, float_operand(g, ir->b[v], 1));
-        store_float(g, v, 0);
+        u32 b = ir->b[v];
+        u8 d = is_xmm(g->locations[v].reg) ? (u8)(g->locations[v].reg - XMM0) : NO_REGISTER;
+        bool commutes = op == IR_ADD || op == IR_MULTIPLY;
+        // The release mode works in the register of the result: d = a, then
+        // d op= b, with a and b swapped when b holds d and the operation commutes.
+        if (g->release && d != NO_REGISTER && commutes && a != b && ir->ops[b] != IR_CONSTANT && g->locations[b].reg == XMM0 + d) {
+            u32 swapped = a;
+            a = b;
+            b = swapped;
+        }
+        bool b_in_d = ir->ops[b] != IR_CONSTANT && g->locations[b].reg == XMM0 + d && a != b;
+        if (g->release && d != NO_REGISTER && !b_in_d) {
+            u8 source = float_operand(g, b, 1);
+            load_float(g, d, a);
+            sse_registers(e, prefix, opcode, d, source);
+        } else {
+            load_float(g, 0, a);
+            sse_registers(e, prefix, opcode, 0, float_operand(g, b, 1));
+            store_float(g, v, 0);
+        }
         break;
     }
     case IR_NEGATE: {
@@ -1063,6 +1087,138 @@ static void emit_x86(Generator *g, u32 v) {
     }
 }
 
+// The memory operand of a load or a store of the release mode:
+// [base + index * scale + displacement].
+typedef struct Memory {
+    u8 base;
+    u8 index;   // NO_REGISTER when none
+    u8 scale;   // the power of 2
+    i32 displacement;
+} Memory;
+
+// The register of an operand of an address: its own, or the scratch loaded with it.
+static u8 address_register(Generator *g, u32 value, u8 scratch) {
+    u8 result = register_of(g, value);
+    if (result == NO_REGISTER) {
+        load_value(g, scratch, value);
+        result = scratch;
+    }
+    return result;
+}
+
+// A slot is rbp plus its offset; any other base and the index are their
+// registers, or the scratch registers rax and rdx loaded with them.
+static Memory memory_of(Generator *g, u32 v) {
+    Ir *ir = g->ir;
+    u32 address = ir->a[v];
+    Memory result = {RAX, NO_REGISTER, 0, (i32)ir->constants[v]};
+    if (ir->ops[address] == IR_SLOT) {
+        result.base = RBP;
+        result.displacement += g->locations[address].offset;
+    } else {
+        result.base = address_register(g, address, RAX);
+    }
+    if (ir->c[v] != IR_NO_VALUE) {
+        result.index = address_register(g, ir->c[v], RDX);
+        result.scale = (u8)(ir->b2[v] >> ADDRESS_SCALE_SHIFT);
+    }
+    return result;
+}
+
+// The REX prefix of an instruction with a memory operand; force for the byte
+// registers sil and dil.
+static void memory_rex(Emitter *e, bool wide, u8 reg, Memory m, bool force) {
+    rex(e, wide, reg, m.index == NO_REGISTER ? 0 : m.index, m.base, force);
+}
+
+// ModRM, SIB and displacement of a memory operand.
+static void memory_at(Emitter *e, u8 reg, Memory m) {
+    if (m.index == NO_REGISTER) {
+        memory_operand(e, reg, m.base, m.displacement);
+    } else {
+        u8 sib = (u8)((m.scale << 6) | ((m.index & 7) << 3) | (m.base & 7));
+        if (m.displacement == 0 && (m.base & 7) != 5) {
+            emit(e, (u8)(((reg & 7) << 3) | 4));
+            emit(e, sib);
+        } else if (m.displacement >= -128 && m.displacement <= 127) {
+            emit(e, (u8)(0x40 | ((reg & 7) << 3) | 4));
+            emit(e, sib);
+            emit(e, (u8)m.displacement);
+        } else {
+            emit(e, (u8)(0x80 | ((reg & 7) << 3) | 4));
+            emit(e, sib);
+            emit_u32(e, (u32)m.displacement);
+        }
+    }
+}
+
+// An SSE form (movss, movsd) between an xmm register and memory.
+static void sse_memory_operand(Emitter *e, u8 prefix, u8 opcode, u8 xmm, Memory m) {
+    emit(e, prefix);
+    memory_rex(e, false, xmm, m, false);
+    emit(e, 0x0F);
+    emit(e, opcode);
+    memory_at(e, xmm, m);
+}
+
+// A load of the release mode: straight into the register of the value, an
+// xmm register for a float, with its displacement.
+static void emit_load(Generator *g, u32 v) {
+    Ir *ir = g->ir;
+    Emitter *e = g->e;
+    Ir_Type type = (Ir_Type)ir->types[v];
+    Memory m = memory_of(g, v);
+    if (ir_type_is_float(type) && is_xmm(g->locations[v].reg)) {
+        sse_memory_operand(e, type == IR_F32 ? 0xF3 : 0xF2, 0x10, (u8)(g->locations[v].reg - XMM0), m); // movss or movsd
+    } else {
+        u8 d = result_register(g, v);
+        switch (type) {
+        case IR_S8: memory_rex(e, true, d, m, false); emit(e, 0x0F); emit(e, 0xBE); break;
+        case IR_U8: memory_rex(e, false, d, m, false); emit(e, 0x0F); emit(e, 0xB6); break;
+        case IR_S16: memory_rex(e, true, d, m, false); emit(e, 0x0F); emit(e, 0xBF); break;
+        case IR_U16: memory_rex(e, false, d, m, false); emit(e, 0x0F); emit(e, 0xB7); break;
+        case IR_S32: memory_rex(e, true, d, m, false); emit(e, 0x63); break;
+        case IR_U32: case IR_F32: memory_rex(e, false, d, m, false); emit(e, 0x8B); break;
+        default: memory_rex(e, true, d, m, false); emit(e, 0x8B); break;
+        }
+        memory_at(e, d, m);
+        store_value(g, v, d);
+    }
+}
+
+// A store of the release mode: a float from its xmm register, a constant of
+// 32 bits as an immediate, any other value from its register.
+static void emit_store(Generator *g, u32 v) {
+    Ir *ir = g->ir;
+    Emitter *e = g->e;
+    u32 value = ir->b[v];
+    Ir_Type stored = (Ir_Type)ir->types[value];
+    u32 width = (u32)ir_type_size(stored);
+    Memory m = memory_of(g, v);
+    i32 immediate;
+    if (ir_type_is_float(stored) && ir->ops[value] != IR_CONSTANT && is_xmm(g->locations[value].reg)) {
+        sse_memory_operand(e, stored == IR_F32 ? 0xF3 : 0xF2, 0x11, (u8)(g->locations[value].reg - XMM0), m); // movss or movsd
+    } else if (immediate_of(ir, value, &immediate)) {
+        // mov [memory], imm of the width: C6 for a byte, C7 for the others.
+        if (width == 2) emit(e, 0x66);
+        memory_rex(e, width == 8, 0, m, false);
+        emit(e, width == 1 ? 0xC6 : 0xC7);
+        memory_at(e, 0, m);
+        if (width == 1) emit(e, (u8)immediate);
+        else if (width == 2) { emit(e, (u8)immediate); emit(e, (u8)(immediate >> 8)); }
+        else emit_u32(e, (u32)immediate);
+    } else {
+        u8 source = address_register(g, value, RCX);
+        // mov [memory], source of the width.
+        if (width == 2) emit(e, 0x66);
+        memory_rex(e, width == 8, source, m, width == 1 && source >= 4);
+        emit(e, width == 1 ? 0x88 : 0x89);
+        memory_at(e, source, m);
+    }
+}
+
+static void crossing_save(Generator *g, u32 call, bool load);
+
 static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     Ir *ir = g->ir;
     Emitter *e = g->e;
@@ -1144,6 +1300,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         static const u8 registers[7] = {RAX, RDI, RSI, RDX, R10, R8, R9};
         u32 list = ir->c[v];
         u32 count = ir->extra.items[list];
+        if (g->release) crossing_save(g, v, false);
         for (u32 i = 0; i < count; i++) {
             load_value(g, R11, ir->extra.items[list + 1 + i]);
             emit(e, 0x41);
@@ -1157,6 +1314,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         emit(e, 0x0F);
         emit(e, 0x05); // syscall
         store_value(g, v, RAX);
+        if (g->release) crossing_save(g, v, true);
         break;
     }
     case IR_SET_CONTEXT:
@@ -1440,6 +1598,10 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         break;
     }
     case IR_LOAD: {
+        if (g->release) {
+            emit_load(g, v);
+            break;
+        }
         load_value(g, RAX, ir->a[v]);
         // From [rax] to rax, extended by the type.
         switch (type) {
@@ -1456,6 +1618,10 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         break;
     }
     case IR_STORE: {
+        if (g->release) {
+            emit_store(g, v);
+            break;
+        }
         load_value(g, RAX, ir->a[v]);
         load_value(g, RCX, ir->b[v]);
         Ir_Type stored = (Ir_Type)ir->types[ir->b[v]];
@@ -1470,6 +1636,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     }
     case IR_CALL:
     case IR_CALL_INDIRECT: {
+        if (g->release) crossing_save(g, v, false);
         u32 list = ir->c[v];
         u32 count = ir->extra.items[list];
         // The arguments past the sixth go on the stack, one word each, with
@@ -1546,6 +1713,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         move(e, R10, R8);
         if (ir_type_is_float(type)) store_float(g, v, 0);
         else store_value(g, v, RAX);
+        if (g->release) crossing_save(g, v, true);
         break;
     }
     case IR_RESULT: {
@@ -1685,10 +1853,16 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         emit_x86(g, v);
         break;
     case IR_SQRT: {
-        // sqrtss or sqrtsd xmm0, xmm0.
-        load_float(g, 0, ir->a[v]);
-        sse_registers(e, type == IR_F32 ? 0xF3 : 0xF2, 0x51, 0, 0);
-        store_float(g, v, 0);
+        // sqrtss or sqrtsd xmm0, xmm0; the release mode reads the register
+        // of the operand and writes the register of the result.
+        if (g->release && is_xmm(g->locations[v].reg)) {
+            u8 d = (u8)(g->locations[v].reg - XMM0);
+            sse_registers(e, type == IR_F32 ? 0xF3 : 0xF2, 0x51, d, float_operand(g, ir->a[v], 0));
+        } else {
+            load_float(g, 0, ir->a[v]);
+            sse_registers(e, type == IR_F32 ? 0xF3 : 0xF2, 0x51, 0, 0);
+            store_float(g, v, 0);
+        }
         break;
     }
     case IR_BOUNDS: {
@@ -1737,9 +1911,13 @@ static bool has_location(Ir *ir, u32 v) {
         case IR_ADD: case IR_SUBTRACT: case IR_MULTIPLY: case IR_DIVIDE: case IR_REMAINDER:            \
         case IR_AND: case IR_OR: case IR_XOR: case IR_SHIFT_LEFT: case IR_SHIFT_RIGHT:                 \
         case IR_EQUAL: case IR_NOT_EQUAL: case IR_LESS: case IR_LESS_EQUAL: case IR_GREATER:           \
-        case IR_GREATER_EQUAL: case IR_STORE: case IR_COPY: case IR_BOUNDS: case IR_MULTIPLY_HIGH:     \
+        case IR_GREATER_EQUAL: case IR_COPY: case IR_BOUNDS: case IR_MULTIPLY_HIGH:                    \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; break;                               \
-        case IR_NEGATE: case IR_NOT: case IR_CONVERT: case IR_LOAD: case IR_BRANCH: case IR_ZERO:      \
+        case IR_STORE:                                                                                 \
+            operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; operands_[2] = (ir)->c[v]; break;    \
+        case IR_LOAD:                                                                                  \
+            operands_[0] = (ir)->a[v]; operands_[1] = (ir)->c[v]; break;                               \
+        case IR_NEGATE: case IR_NOT: case IR_CONVERT: case IR_BRANCH: case IR_ZERO:                    \
         case IR_SET_CONTEXT:                                                                           \
             operands_[0] = (ir)->a[v]; break;                                                          \
         case IR_SELECT: case IR_ATOMIC: case IR_VECTOR: case IR_MOVE: case IR_X86:                     \
@@ -1871,7 +2049,10 @@ static void order_blocks(Generator *g) {
         successors(ir, block, targets, &count);
         if (next < count) {
             stack[(depth - 1) * 2 + 1] = next + 1;
-            u32 target = targets[next];
+            // The release mode visits the false side first, so the true side
+            // (the body of a loop) comes right after its branch in the
+            // order: a turn of a loop takes one jump, not two.
+            u32 target = g->release && count == 2 ? targets[1 - next] : targets[next];
             if (!visited[target]) {
                 visited[target] = 1;
                 stack[depth * 2] = target;
@@ -1895,6 +2076,189 @@ static void bit_set(u64 *bits, u32 index) {
 
 static bool bit_get(const u64 *bits, u32 index) {
     return (bits[index >> 6] >> (index & 63)) & 1;
+}
+
+// The weight of each value for the release mode: its definition and each of
+// its uses, each one 8 times heavier for each loop around it. The loops come
+// from the back edges of the order of the blocks: an edge to a block that is
+// not later in the order holds the blocks between the two. A value that the
+// weights send to the frame costs a store and its loads, so the lightest one goes.
+static u32 *loop_depths(Generator *g, Arena *arena) {
+    Ir *ir = g->ir;
+    u32 *index = ARENA_PUSH_ARRAY(arena, u32, ir->block_count + 1);
+    u32 *result = ARENA_PUSH_ARRAY(arena, u32, ir->block_count + 1);
+    for (u32 i = 0; i < g->order_count; i++) index[g->order[i]] = i;
+    for (u32 i = 0; i < g->order_count; i++) {
+        u32 targets[2];
+        u32 count;
+        successors(ir, g->order[i], targets, &count);
+        for (u32 t = 0; t < count; t++) {
+            u32 header = index[targets[t]];
+            if (header > i) continue;
+            for (u32 j = header; j <= i; j++) result[g->order[j]]++;
+        }
+    }
+    return result;
+}
+
+static u64 depth_weight(u32 depth) {
+    u32 level = depth < 10 ? depth : 10;
+    return (u64)1 << (3 * level);
+}
+
+static u64 *spill_weights(Generator *g, const u32 *depth, Arena *arena) {
+    Ir *ir = g->ir;
+    u32 n = ir->count;
+    u64 *result = ARENA_PUSH_ARRAY(arena, u64, n + 1);
+    for (u32 i = 0; i < g->order_count; i++) {
+        u32 b = g->order[i];
+        u64 weight = depth_weight(depth[b]);
+        U32_Array *list = &ir->block_instructions[b];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 v = list->items[k];
+            result[v] += weight;
+            if (ir->ops[v] != IR_PHI) FOR_EACH_OPERAND(ir, v, operand, { result[operand] += weight; });
+        }
+        // The operands of the phis of the targets are read at the end of this block.
+        u32 targets[2];
+        u32 count;
+        successors(ir, b, targets, &count);
+        for (u32 t = 0; t < count; t++) {
+            U32_Array *predecessors = &ir->block_predecessors[targets[t]];
+            u32 at = 0;
+            while (at < predecessors->count && predecessors->items[at] != b) at++;
+            U32_Array *phis = &ir->block_instructions[targets[t]];
+            for (u32 k = 0; k < phis->count && ir->ops[phis->items[k]] == IR_PHI && at < predecessors->count; k++) {
+                u32 operand = ir->extra.items[ir->c[phis->items[k]] + 1 + at];
+                if (has_location(ir, operand)) result[operand] += weight;
+            }
+        }
+    }
+    return result;
+}
+
+static bool is_call(Ir_Op op) {
+    return op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_SYSCALL;
+}
+
+// The values that live across each call, exactly: the live set after the
+// call, from the liveness of the blocks walked backward. Each one costs a
+// store and a load at each call it crosses when it keeps a caller-saved
+// register (costs), so the release mode splits its interval around the call
+// instead of moving the whole of it to the frame.
+static void calls_crossed(Generator *g, const u64 *live_out, u32 words, const u32 *depth, u64 *costs, Arena *scratch) {
+    Ir *ir = g->ir;
+    u32 n = ir->count;
+    g->crossing_first = ARENA_PUSH_ARRAY(g->arena, u32, n + 1);
+    g->crossing_count = ARENA_PUSH_ARRAY(g->arena, u32, n + 1);
+    g->crossing = (U32_Array){0};
+    u64 *live = ARENA_PUSH_ARRAY(scratch, u64, words + 1);
+    for (u32 i = 0; i < g->order_count; i++) {
+        u32 b = g->order[i];
+        bool has_call = false;
+        U32_Array *list = &ir->block_instructions[b];
+        for (u32 k = 0; k < list->count && !has_call; k++) has_call = is_call((Ir_Op)ir->ops[list->items[k]]);
+        if (!has_call) continue;
+        const u64 *out = live_out + (u64)words * b;
+        for (u32 w = 0; w < words; w++) live[w] = out[w];
+        u64 weight = 2 * depth_weight(depth[b]);
+        for (u32 k = list->count; k > 0; k--) {
+            u32 v = list->items[k - 1];
+            live[v >> 6] &= ~((u64)1 << (v & 63));
+            if (is_call((Ir_Op)ir->ops[v])) {
+                g->crossing_first[v] = g->crossing.count;
+                for (u32 w = 0; w < words; w++) {
+                    u64 bits = live[w];
+                    for (u32 bit = 0; bit < 64 && bits != 0; bit++) {
+                        if (!((bits >> bit) & 1)) continue;
+                        u32 x = w * 64 + bit;
+                        u32_array_push(g->arena, &g->crossing, x);
+                        costs[x] += weight;
+                    }
+                }
+                g->crossing_count[v] = g->crossing.count - g->crossing_first[v];
+            }
+            if (ir->ops[v] != IR_PHI) FOR_EACH_OPERAND(ir, v, operand, { bit_set(live, operand); });
+        }
+    }
+}
+
+// Stores (before a call) or loads (after it) the values in caller-saved
+// registers that live across the call: rsi, rdi, r8, r9 and the xmm registers.
+static void crossing_save(Generator *g, u32 call, bool load) {
+    for (u32 i = 0; i < g->crossing_count[call]; i++) {
+        u32 x = g->crossing.items[g->crossing_first[call] + i];
+        Location location = g->locations[x];
+        bool caller_saved_register = location.reg == RSI || location.reg == RDI || location.reg == R8 || location.reg == R9 || is_xmm(location.reg);
+        if (!caller_saved_register || location.offset == 0) continue;
+        if (is_xmm(location.reg)) sse_frame(g->e, 0xF2, load ? 0x10 : 0x11, (u8)(location.reg - XMM0), location.offset); // movsd
+        else if (load) load_frame(g->e, location.reg, location.offset);
+        else store_frame(g->e, location.offset, location.reg);
+    }
+}
+
+// For each value, a phi that reads it, or IR_NO_VALUE: the last one in the
+// order of the blocks.
+static u32 *phi_users_find(Generator *g, Arena *arena) {
+    Ir *ir = g->ir;
+    u32 *result = ARENA_PUSH_ARRAY(arena, u32, ir->count + 1);
+    for (u32 v = 0; v < ir->count; v++) result[v] = IR_NO_VALUE;
+    for (u32 i = 0; i < g->order_count; i++) {
+        U32_Array *list = &ir->block_instructions[g->order[i]];
+        for (u32 k = 0; k < list->count && ir->ops[list->items[k]] == IR_PHI; k++) {
+            u32 phi = list->items[k];
+            for (u32 o = 0; o < ir->extra.items[ir->c[phi]]; o++) {
+                u32 operand = ir->extra.items[ir->c[phi] + 1 + o];
+                if (has_location(ir, operand)) result[operand] = phi;
+            }
+        }
+    }
+    return result;
+}
+
+// The register that saves a move when the value takes it, or NO_REGISTER:
+// the register of the phi that reads the value, so the move of the edge
+// goes; the register of an operand of a phi; or the register of the first
+// operand of a two-operand instruction when the value ends there, so d = a goes.
+static u8 register_hint(Generator *g, u32 v, const u32 *phi_users) {
+    Ir *ir = g->ir;
+    Ir_Op op = (Ir_Op)ir->ops[v];
+    u8 result = NO_REGISTER;
+    u32 phi = phi_users[v];
+    if (phi != IR_NO_VALUE && g->locations[phi].reg != NO_REGISTER) result = g->locations[phi].reg;
+    if (result == NO_REGISTER && op == IR_PHI) {
+        for (u32 o = 0; o < ir->extra.items[ir->c[v]] && result == NO_REGISTER; o++) {
+            u32 operand = ir->extra.items[ir->c[v] + 1 + o];
+            if (has_location(ir, operand) && operand < v) result = g->locations[operand].reg;
+        }
+    }
+    bool two_operand = op == IR_ADD || op == IR_SUBTRACT || op == IR_AND || op == IR_OR || op == IR_XOR || op == IR_MULTIPLY ||
+                       op == IR_DIVIDE || op == IR_NEGATE || op == IR_NOT || op == IR_CONVERT || op == IR_SHIFT_LEFT || op == IR_SHIFT_RIGHT;
+    if (result == NO_REGISTER && two_operand) {
+        u32 a = ir->a[v];
+        if (a != IR_NO_VALUE && has_location(ir, a) && g->interval_ends[a] <= g->positions[v]) result = g->locations[a].reg;
+    }
+    return result;
+}
+
+// Whether a value can share the register of its holder: the value lives in
+// one block, where the holder is dead from the start of the value to the end
+// of the block, and the holder is not live out of it. The single interval of
+// the holder covers this hole: the increment of a loop counter, read by the
+// phi of the counter, then takes the register of the phi and needs no move.
+static bool register_shared(Generator *g, u32 v, u32 holder, const u64 *live_out, u32 words) {
+    Ir *ir = g->ir;
+    u32 b = ir->blocks[v];
+    u32 start = g->interval_starts[v];
+    bool result = b < ir->block_count && start >= g->block_starts[b] && g->interval_ends[v] <= g->block_ends[b] &&
+                  !bit_get(live_out + (u64)words * b, holder) && (ir->blocks[holder] != b || g->positions[holder] <= start);
+    U32_Array *list = &ir->block_instructions[b];
+    for (u32 k = 0; k < list->count && result; k++) {
+        u32 w = list->items[k];
+        if (ir->ops[w] == IR_PHI || g->positions[w] <= start) continue;
+        FOR_EACH_OPERAND(ir, w, operand, { if (operand == holder) result = false; });
+    }
+    return result;
 }
 
 static void allocate(Generator *g) {
@@ -2002,6 +2366,16 @@ static void allocate(Generator *g) {
         }
     }
 
+    // The prologue moves each parameter from its register at once, before
+    // the first instruction: each interval starts there, so no instruction
+    // before a parameter (a copy of a parameter in memory) frees a register
+    // that a later parameter still arrives in.
+    U32_Array *entry_list = &ir->block_instructions[g->order[0]];
+    for (u32 k = 0; k < entry_list->count; k++) {
+        u32 v = entry_list->items[k];
+        if (ir->ops[v] == IR_PARAMETER && g->interval_starts[v] != 0xFFFFFFFFu) g->interval_starts[v] = g->block_starts[g->order[0]];
+    }
+
     // The calls: a value whose interval holds one lives in a callee-saved
     // register or in the frame. A system call is one too: its arguments go
     // into rdi, rsi, r8 and r9, which hold values between calls.
@@ -2015,11 +2389,43 @@ static void allocate(Generator *g) {
         }
     }
 
-    // The linear scan: the values in the order of their starts.
+    // The release mode knows the values that live across each call, and
+    // weighs each value by its uses, each one by the depth of the loops
+    // around it, then gives a register to the heavier value.
+    u64 *weights = NULL;
+    u64 *call_costs = NULL;
+    u32 *phi_users = NULL;
+    if (g->release) {
+        u32 *depth = loop_depths(g, scratch.arena);
+        call_costs = ARENA_PUSH_ARRAY(scratch.arena, u64, n + 1);
+        calls_crossed(g, live_out, words, depth, call_costs, scratch.arena);
+        weights = spill_weights(g, depth, scratch.arena);
+        phi_users = phi_users_find(g, scratch.arena);
+    }
+
+    // The linear scan: the values in the order of their starts. The release
+    // mode gives no place to a value that nothing reads (a call whose result
+    // is not used): its instruction writes a scratch register.
+    u8 *used = ARENA_PUSH_ARRAY(scratch.arena, u8, n + 1);
+    for (u32 i = 0; i < g->order_count && g->release; i++) {
+        U32_Array *list = &ir->block_instructions[g->order[i]];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 v = list->items[k];
+            if (ir->ops[v] == IR_PHI) {
+                for (u32 o = 0; o < ir->extra.items[ir->c[v]]; o++) {
+                    u32 operand = ir->extra.items[ir->c[v] + 1 + o];
+                    if (operand < n) used[operand] = 1;
+                }
+            } else {
+                FOR_EACH_OPERAND(ir, v, operand, { used[operand] = 1; });
+            }
+        }
+    }
     u32 *sorted = ARENA_PUSH_ARRAY(scratch.arena, u32, n + 1);
     u32 sorted_count = 0;
     for (u32 v = 0; v < n; v++) {
-        if (has_location(ir, v) && g->interval_starts[v] != 0xFFFFFFFFu) sorted[sorted_count++] = v;
+        bool unused = g->release && !used[v];
+        if (has_location(ir, v) && g->interval_starts[v] != 0xFFFFFFFFu && !unused) sorted[sorted_count++] = v;
     }
     // Insertion sort by start, then by index: the same order at each build.
     for (u32 i = 1; i < sorted_count; i++) {
@@ -2034,6 +2440,11 @@ static void allocate(Generator *g) {
     }
     u32 holder[32];
     for (u32 r = 0; r < 32; r++) holder[r] = IR_NO_VALUE;
+    // The release mode: the end of a value that shares the register of its
+    // holder, inside a hole of the holder (register_shared). No other value
+    // takes the register before it.
+    u32 shared_end[32];
+    for (u32 r = 0; r < 32; r++) shared_end[r] = 0;
     bool used_callee[5] = {false, false, false, false, false};
     // A procedure that keeps the context keeps r15, the last callee-saved register.
     u32 callee_limit = g->keeps_context ? 4 : 5;
@@ -2055,20 +2466,28 @@ static void allocate(Generator *g) {
             if (holder[r] != IR_NO_VALUE && g->interval_ends[holder[r]] <= start) holder[r] = IR_NO_VALUE;
         }
         bool crosses = false;
-        for (u32 k = 0; k < call_count && !crosses; k++) {
+        for (u32 k = 0; k < call_count && !crosses && !g->release; k++) {
             if (calls[k] > start && calls[k] < end) crosses = true;
         }
-        u8 chosen = NO_REGISTER;
+        // The release mode: a value that a call crosses may keep a
+        // caller-saved register, saved around each call, when the saves
+        // weigh less than its uses.
+        bool saved_across = false;
+        if (g->release) {
+            crosses = call_costs[v] > 0;
+            saved_across = crosses && call_costs[v] < weights[v] && ir->types[v] != IR_V128;
+        }
+        // The registers that the value may take, in the order of preference.
+        u8 allowed[32];
+        u32 allowed_count = 0;
         // A float that no call crosses takes xmm8 to xmm15: no argument goes
         // there, so the moves of a call never write over a source. Each xmm
         // register is caller-saved, so a float that a call crosses lives in the frame.
         // A vector of 16 bytes goes where a float goes, or to 16 bytes of the frame.
         bool is_vector = ir->types[v] == IR_V128;
         bool is_float = ir_type_is_float((Ir_Type)ir->types[v]) || is_vector;
-        if (is_float && !crosses) {
-            for (u8 k = 8; k < 16 && chosen == NO_REGISTER; k++) {
-                if (holder[XMM0 + k] == IR_NO_VALUE) chosen = (u8)(XMM0 + k);
-            }
+        if (is_float && (!crosses || saved_across)) {
+            for (u8 k = 8; k < 16; k++) allowed[allowed_count++] = (u8)(XMM0 + k);
         }
         // xmm2 to xmm7 too, for a float that no call touches at all, not even
         // as an argument, and that is no parameter (they arrive in xmm0 to
@@ -2078,25 +2497,67 @@ static void allocate(Generator *g) {
             if (calls[k] >= start && calls[k] <= end) touched = true;
         }
         if (is_float && !touched && ir->ops[v] != IR_PARAMETER) {
-            for (u8 k = 2; k < 8 && chosen == NO_REGISTER; k++) {
-                if (holder[XMM0 + k] == IR_NO_VALUE) chosen = (u8)(XMM0 + k);
-            }
+            for (u8 k = 2; k < 8; k++) allowed[allowed_count++] = (u8)(XMM0 + k);
         }
         if (is_float) crosses = true;
         if (!crosses) {
-            for (u32 k = 0; k < 4 && chosen == NO_REGISTER; k++) {
-                if (holder[caller_saved[k]] == IR_NO_VALUE) chosen = caller_saved[k];
+            for (u32 k = 0; k < 4; k++) allowed[allowed_count++] = caller_saved[k];
+        }
+        for (u32 k = 0; k < callee_limit && !is_float; k++) allowed[allowed_count++] = callee_saved[k];
+        if (crosses && saved_across && !is_float) {
+            for (u32 k = 0; k < 4; k++) allowed[allowed_count++] = caller_saved[k];
+        }
+        u8 chosen = NO_REGISTER;
+        bool shares = false;
+        if (g->release) {
+            u8 hint = register_hint(g, v, phi_users);
+            for (u32 k = 0; k < allowed_count && chosen == NO_REGISTER; k++) {
+                if (allowed[k] != hint || shared_end[hint] > start) continue;
+                if (holder[hint] == IR_NO_VALUE) {
+                    chosen = hint;
+                } else if (register_shared(g, v, holder[hint], live_out, words)) {
+                    chosen = hint;
+                    shares = true;
+                }
             }
         }
-        for (u32 k = 0; k < callee_limit && chosen == NO_REGISTER && !is_float; k++) {
-            if (holder[callee_saved[k]] == IR_NO_VALUE) {
-                chosen = callee_saved[k];
-                used_callee[k] = true;
+        for (u32 k = 0; k < allowed_count && chosen == NO_REGISTER; k++) {
+            if (holder[allowed[k]] == IR_NO_VALUE && shared_end[allowed[k]] <= start) chosen = allowed[k];
+        }
+        if (chosen == NO_REGISTER && g->release) {
+            // Each register is taken: the lightest value that holds one the
+            // value may take goes to the frame for its whole interval, when
+            // it weighs less than the value. Ties: the one that ends later,
+            // then the higher index, so the choice is the same at each build.
+            u32 victim = IR_NO_VALUE;
+            u8 victim_register = NO_REGISTER;
+            for (u32 k = 0; k < allowed_count; k++) {
+                u32 h = holder[allowed[k]];
+                if (h == IR_NO_VALUE || shared_end[allowed[k]] > start) continue;
+                bool lighter = victim == IR_NO_VALUE || weights[h] < weights[victim] ||
+                               (weights[h] == weights[victim] && (g->interval_ends[h] > g->interval_ends[victim] ||
+                                                                 (g->interval_ends[h] == g->interval_ends[victim] && h > victim)));
+                if (lighter) {
+                    victim = h;
+                    victim_register = allowed[k];
+                }
+            }
+            if (victim != IR_NO_VALUE && weights[victim] < weights[v]) {
+                bool victim_vector = ir->types[victim] == IR_V128;
+                g->locations[victim].reg = NO_REGISTER;
+                spill_offset += victim_vector ? 16 : 8;
+                g->locations[victim].offset = -(i32)spill_offset;
+                holder[victim_register] = IR_NO_VALUE;
+                chosen = victim_register;
             }
         }
         if (chosen != NO_REGISTER) {
-            holder[chosen] = v;
+            if (shares) shared_end[chosen] = end;
+            else holder[chosen] = v;
             g->locations[v].reg = chosen;
+            for (u32 k = 0; k < 5; k++) {
+                if (callee_saved[k] == chosen) used_callee[k] = true;
+            }
         } else {
             // No register: the value lives in the frame.
             spill_offset += is_vector ? 16 : 8;
@@ -2107,9 +2568,18 @@ static void allocate(Generator *g) {
     for (u32 k = 0; k < 5; k++) {
         if (used_callee[k]) g->saved[g->saved_count++] = callee_saved[k];
     }
+    // The slot where a value in a caller-saved register waits across a call.
+    for (u32 v = 0; v < n && g->release; v++) {
+        u8 reg = g->locations[v].reg;
+        bool caller_saved_register = reg == RSI || reg == RDI || reg == R8 || reg == R9 || is_xmm(reg);
+        if (caller_saved_register && call_costs[v] > 0) {
+            spill_offset += 8;
+            g->locations[v].offset = -(i32)spill_offset;
+        }
+    }
     // The slots sit below the saved registers.
     for (u32 v = 0; v < n; v++) {
-        if (g->locations[v].reg == NO_REGISTER && g->locations[v].offset != 0) g->locations[v].offset -= (i32)(8 * g->saved_count);
+        if (g->locations[v].offset != 0) g->locations[v].offset -= (i32)(8 * g->saved_count);
     }
     // The scratch of the lanes of the vectors.
     g->vector_scratch = 0;
@@ -2131,13 +2601,7 @@ static void procedure_lower(Arena *arena, Program *program, u32 procedure, Ir *i
     lower(arena, program, procedure, ir, piece);
     const Compile_Options *options = program->source.options;
     if (piece->error_count == 0 && options != NULL && options->release) {
-        optimize(ir);
-        inline_calls(ir, program, procedure, arena, piece);
-        optimize(ir);
-        values_number(ir);
-        invariants_hoist(ir);
-        constants_hoist(ir);
-        compares_sink(ir);
+        optimize_release(ir, program, procedure, arena, piece);
     }
 }
 
@@ -2338,6 +2802,7 @@ static void generate_job(void *argument, u32 worker, u32 index) {
         generator.arena = scratch.arena;
         generator.e = e;
         generator.keeps_context = program->procedure_context_uses[procedure] != 0 || program->procedure_context_pushes[procedure] != 0;
+        generator.release = program->source.options != NULL && program->source.options->release;
         generate_procedure(&generator, procedure);
     }
     generation->code_ends[index] = code_offset(e);

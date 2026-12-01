@@ -25,9 +25,7 @@ void ir_print(Arena *arena, Program *program, u32 procedure, Output *out) {
     Ir ir;
     lower(arena, program, procedure, &ir, NULL);
     if (program->source.options != NULL && program->source.options->release) {
-        optimize(&ir);
-        inline_calls(&ir, program, procedure, arena, NULL);
-        optimize(&ir);
+        optimize_release(&ir, program, procedure, arena, NULL);
     }
     output_text(out, procedure_name(program, procedure));
     output_c(out, ":\n");
@@ -97,6 +95,16 @@ void ir_print(Arena *arena, Program *program, u32 procedure, Output *out) {
                 if (op == IR_X86) {
                     output_c(out, " #");
                     output_u64(out, ir.b2[v]);
+                }
+                if ((op == IR_LOAD || op == IR_STORE) && ir.c[v] != IR_NO_VALUE) {
+                    output_c(out, " + ");
+                    print_value(&ir, out, ir.c[v]);
+                    output_c(out, " * ");
+                    output_u64(out, (u64)1 << (ir.b2[v] >> ADDRESS_SCALE_SHIFT));
+                }
+                if ((op == IR_LOAD || op == IR_STORE) && ir.constants[v] != 0) {
+                    output_c(out, " +");
+                    output_i64(out, ir.constants[v]);
                 }
                 break;
             }

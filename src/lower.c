@@ -3024,6 +3024,7 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
             emit(l, IR_COPY, IR_VOID, result, address, (u32)l->types->sizes[type]);
         } else {
             result = emit(l, IR_LOAD, node_ir_type(l, node), address, IR_NO_VALUE, IR_NO_VALUE);
+            l->ir->b2[result] = LOAD_VOLATILE;
         }
         break;
     }
@@ -4968,8 +4969,20 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir, Data_Piece *pi
             u32 index = e->value_indexes[entity];
             u32 entity_type = e->types[entity];
             if (index < parameter_count && type_in_memory(types, entity_type)) {
-                // A parameter in memory arrives as its address, and is read in place.
+                // A parameter in memory arrives as its address, and is read in
+                // place. A parameter takes no assignment, so a body that never
+                // takes its address never writes there: its loads are pure.
+                // A body that takes its address writes a copy, as a parameter
+                // is a value: no body writes the memory of an argument, which
+                // the caller then reads as unchanged across the call (pure_loads_find).
                 u32 value = emit(l, IR_PARAMETER, IR_64, index + shift, IR_NO_VALUE, IR_NO_VALUE);
+                if (!(e->flags[entity] & ENTITY_ADDRESS_TAKEN)) {
+                    l->ir->b2[value] = PARAMETER_IN_MEMORY;
+                } else {
+                    u32 copy = slot_new(l, types->sizes[entity_type], types->aligns[entity_type]);
+                    emit(l, IR_COPY, IR_VOID, copy, value, (u32)types->sizes[entity_type]);
+                    value = copy;
+                }
                 l->entity_slots[entity - l->entity_first] = value + 1;
             } else {
                 local_create(l, entity);
@@ -5017,7 +5030,7 @@ void ir_resolve_operands(Ir *ir) {
         bool b_is_value = op != IR_BRANCH && op != IR_RESULT && op != IR_CALL && op != IR_RETURN;
         if (a_is_value && ir->a[v] != IR_NO_VALUE) ir->a[v] = ir_resolve(ir, ir->a[v]);
         if (b_is_value && ir->b[v] != IR_NO_VALUE) ir->b[v] = ir_resolve(ir, ir->b[v]);
-        if (op == IR_SELECT || op == IR_MOVE || ((op == IR_ATOMIC || op == IR_X86) && ir->c[v] != IR_NO_VALUE)) ir->c[v] = ir_resolve(ir, ir->c[v]);
+        if (op == IR_SELECT || op == IR_MOVE || ((op == IR_ATOMIC || op == IR_X86 || op == IR_LOAD || op == IR_STORE) && ir->c[v] != IR_NO_VALUE)) ir->c[v] = ir_resolve(ir, ir->c[v]);
         if (op == IR_PHI || op == IR_CALL || op == IR_RETURN || op == IR_CALL_INDIRECT || op == IR_SYSCALL || op == IR_HOST) {
             u32 list = ir->c[v];
             if (list != IR_NO_VALUE) {

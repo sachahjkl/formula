@@ -28,7 +28,8 @@ static inline bool ir_type_is_float(Ir_Type type) {
 typedef enum Ir_Op {
     IR_NOP = 0,       // a value that was replaced: see replacements
     IR_CONSTANT,      // constant
-    IR_PARAMETER,     // a: the index
+    IR_PARAMETER,     // a: the index; b2: PARAMETER_IN_MEMORY when it is the address of
+                      // a parameter in memory, which the body only reads
     IR_PHI,           // c: list of operands, one for each predecessor in order
     IR_ADD, IR_SUBTRACT, IR_MULTIPLY,
     IR_DIVIDE, IR_REMAINDER, // signed by the type of the operands, in b2: 1 when signed
@@ -39,8 +40,11 @@ typedef enum Ir_Op {
     IR_CONVERT,       // a to the type of the value
     IR_SELECT,        // a ? b : c
     IR_SLOT,          // the address of a stack slot; a: the size; b: the alignment
-    IR_LOAD,          // a: the address
-    IR_STORE,         // a: the address; b: the value
+    IR_LOAD,          // a: the address; b2: LOAD_VOLATILE for a volatile or atomic load,
+                      // which no pass removes, merges or moves. addresses_fold (the release
+                      // mode) adds the rest of the address: constants, a displacement; c, an
+                      // index or IR_NO_VALUE, times 1 << (b2 >> ADDRESS_SCALE_SHIFT)
+    IR_STORE,         // a: the address; b: the value; constants, c and the scale as IR_LOAD
     IR_CALL,          // a: the procedure; c: list of arguments
     IR_RESULT,        // a: the call; b: the index of the result
     IR_JUMP,          // a: the block
@@ -113,6 +117,9 @@ typedef enum Atomic_Kind {
     ATOMIC_EXCHANGE,
     ATOMIC_CAS,       // the old value, and its result 1: whether it held the expected value
 } Atomic_Kind;
+
+// The flags in b2 of IR_PARAMETER and IR_LOAD.
+enum { PARAMETER_IN_MEMORY = 1, LOAD_VOLATILE = 1, ADDRESS_SCALE_SHIFT = 1 };
 
 // The orders of Atomic_Memory_Order, as their values.
 enum { ORDER_RELAXED = 0, ORDER_CONSUME, ORDER_ACQUIRE, ORDER_RELEASE, ORDER_ACQUIRE_RELEASE, ORDER_SEQUENTIAL };
@@ -191,11 +198,16 @@ void vectors_promote(Ir *ir);
 void constants_hoist(Ir *ir);
 // Value numbering over the dominator tree, and the motion of the pure
 // instructions of a loop that read nothing of the loop to its preheader.
-void values_number(Ir *ir);
-void invariants_hoist(Ir *ir);
+void values_number(Ir *ir, Program *program);
+void invariants_hoist(Ir *ir, Program *program);
 // A comparison that only one select of its block reads moves just before it.
 void compares_sink(Ir *ir);
+// The additions of a constant to the address of a load or a store become its
+// displacement, which the backend writes in the instruction.
+void addresses_fold(Ir *ir);
 // The calls of small procedures, replaced by copies of their IR.
 void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece);
+// Each pass of the release mode, in its order: the backend and "formula ir" see the same IR.
+void optimize_release(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece);
 
 #endif

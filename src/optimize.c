@@ -115,6 +115,71 @@ static u32 terminator(Ir *ir, u32 block) {
 
 // One round of folding over the instructions of the blocks. Gives whether
 // something changed.
+static u32 value_append(Ir *ir, Ir_Op op, Ir_Type type, u32 block);
+
+static u32 constant_append(Ir *ir, Ir_Type type, i64 value) {
+    u32 result = value_append(ir, IR_CONSTANT, type, IR_NO_VALUE);
+    ir->constants[result] = value;
+    return result;
+}
+
+// An instruction of the block before the one at a place of its list.
+static void insert_before(Ir *ir, u32 block, u32 place, u32 value) {
+    U32_Array *list = &ir->block_instructions[block];
+    u32_array_push(ir->arena, list, value);
+    list = &ir->block_instructions[block];
+    for (u32 i = list->count - 1; i > place; i--) list->items[i] = list->items[i - 1];
+    list->items[place] = value;
+}
+
+// A division or a remainder by a power of 2 of at least 2: an unsigned one
+// is a shift or an and; a signed division of 64 bits adds 2^k - 1 to a
+// negative dividend first, then shifts, which rounds toward zero as idiv.
+// A narrower signed one keeps its division: its logical shift would see the
+// sign bits above its width. Gives whether v changed.
+static bool power_divide(Ir *ir, u32 v, u32 block, u32 place) {
+    bool result = false;
+    Ir_Op op = (Ir_Op)ir->ops[v];
+    Ir_Type type = (Ir_Type)ir->types[v];
+    bool is_signed = ir->b2[v] != 0;
+    u32 a = operand(ir, ir->a[v]);
+    u64 divisor = (u64)ir->constants[operand(ir, ir->b[v])];
+    u32 power = 0;
+    while (power < 63 && ((u64)1 << power) < divisor) power++;
+    bool exact = divisor >= 2 && ((u64)1 << power) == divisor && ir->types[a] == type;
+    u32 width = (u32)(8 * (type == IR_S8 || type == IR_U8 ? 1 : type == IR_S16 || type == IR_U16 ? 2 : type == IR_S32 || type == IR_U32 ? 4 : 8));
+    if (exact && !is_signed && power < width) {
+        ir->ops[v] = op == IR_DIVIDE ? IR_SHIFT_RIGHT : IR_AND;
+        ir->b[v] = constant_append(ir, type, op == IR_DIVIDE ? (i64)power : (i64)(divisor - 1));
+        ir->c[v] = op == IR_DIVIDE ? width : IR_NO_VALUE;
+        ir->b2[v] = 0;
+        result = true;
+    } else if (exact && is_signed && op == IR_DIVIDE && type == IR_64 && power < 63) {
+        u32 sign = value_append(ir, IR_SHIFT_RIGHT, type, block);
+        ir->a[sign] = a;
+        ir->b[sign] = constant_append(ir, type, 63);
+        ir->c[sign] = 64;
+        ir->b2[sign] = 1;
+        u32 bias = value_append(ir, IR_SHIFT_RIGHT, type, block);
+        ir->a[bias] = sign;
+        ir->b[bias] = constant_append(ir, type, (i64)(64 - power));
+        ir->c[bias] = 64;
+        u32 sum = value_append(ir, IR_ADD, type, block);
+        ir->a[sum] = a;
+        ir->b[sum] = bias;
+        insert_before(ir, block, place, sum);
+        insert_before(ir, block, place, bias);
+        insert_before(ir, block, place, sign);
+        ir->ops[v] = IR_SHIFT_RIGHT;
+        ir->a[v] = sum;
+        ir->b[v] = constant_append(ir, type, (i64)power);
+        ir->c[v] = 64;
+        ir->b2[v] = 1;
+        result = true;
+    }
+    return result;
+}
+
 static bool fold(Ir *ir) {
     bool changed = false;
     for (u32 block = 0; block < ir->block_count; block++) {
@@ -145,6 +210,11 @@ static bool fold(Ir *ir) {
                         changed = true;
                     }
                 }
+            } else if ((op == IR_DIVIDE || op == IR_REMAINDER) && !floats && is_constant(ir, b) && !is_constant(ir, a) && power_divide(ir, v, block, k)) {
+                // The inserted instructions come before v: the walk goes on after it.
+                list = &ir->block_instructions[block];
+                while (list->items[k] != v) k++;
+                changed = true;
             } else if (op == IR_MULTIPLY_HIGH && is_constant(ir, a) && is_constant(ir, b)) {
                 make_constant(ir, v, (i64)int128_multiply(int128_from_u64((u64)ir->constants[a]), int128_from_u64((u64)ir->constants[b])).high);
                 changed = true;
@@ -408,7 +478,7 @@ static u32 operands_of(Ir *ir, u32 v, u32 *out, u32 most) {
     bool b_value = op != IR_BRANCH && op != IR_RESULT && op != IR_RETURN && op != IR_JUMP && op != IR_PARAMETER;
     if (a_value && ir->a[v] != IR_NO_VALUE && ir->a[v] < ir->count) out[count++] = operand(ir, ir->a[v]);
     if (b_value && ir->b[v] != IR_NO_VALUE && ir->b[v] < ir->count) out[count++] = operand(ir, ir->b[v]);
-    if ((op == IR_SELECT || op == IR_ATOMIC || op == IR_VECTOR || op == IR_MOVE || op == IR_X86) && ir->c[v] != IR_NO_VALUE) out[count++] = operand(ir, ir->c[v]);
+    if ((op == IR_SELECT || op == IR_ATOMIC || op == IR_VECTOR || op == IR_MOVE || op == IR_X86 || op == IR_LOAD || op == IR_STORE) && ir->c[v] != IR_NO_VALUE) out[count++] = operand(ir, ir->c[v]);
     if (op == IR_PHI || op == IR_CALL || op == IR_RETURN || op == IR_CALL_INDIRECT || op == IR_SYSCALL || op == IR_HOST) {
         u32 list = ir->c[v];
         for (u32 i = 0; list != IR_NO_VALUE && i < ir->extra.items[list] && count < most; i++) out[count++] = operand(ir, ir->extra.items[list + 1 + i]);
@@ -417,13 +487,14 @@ static u32 operands_of(Ir *ir, u32 v, u32 *out, u32 most) {
 }
 
 // An instruction that a program sees even with no use of its value: a
-// write, a call, a trap, a load (a volatile load is a load), a division
-// that can trap.
+// write, a call, a trap, a volatile load, a division that can trap. A plain
+// load that nothing reads goes, as in LLVM: the language gives no meaning to
+// the fault of a load whose value is not used.
 static bool has_effect(Ir_Op op) {
     return op == IR_STORE || op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_RETURN || op == IR_JUMP || op == IR_BRANCH ||
            op == IR_TRAP || op == IR_COPY || op == IR_ZERO || op == IR_BOUNDS || op == IR_ATOMIC || op == IR_FENCE ||
            op == IR_SYSCALL || op == IR_HOST || op == IR_SET_CONTEXT || op == IR_BREAKPOINT || op == IR_CYCLES || op == IR_CPUID || op == IR_XGETBV || op == IR_RDRAND || op == IR_RDSEED ||
-           op == IR_LOAD || op == IR_DIVIDE || op == IR_REMAINDER || op == IR_PARAMETER || op == IR_VECTOR ||
+           op == IR_DIVIDE || op == IR_REMAINDER || op == IR_PARAMETER || op == IR_VECTOR ||
            op == IR_VECTOR_LOAD || op == IR_VECTOR_STORE || op == IR_MOVE || op == IR_FILL || op == IR_PAUSE || op == IR_X86;
 }
 
@@ -436,7 +507,8 @@ static void dead_remove(Ir *ir, Arena *scratch) {
         U32_Array *list = &ir->block_instructions[block];
         for (u32 k = 0; k < list->count; k++) {
             u32 v = list->items[k];
-            if (has_effect((Ir_Op)ir->ops[v]) && !live[v]) {
+            bool effect = has_effect((Ir_Op)ir->ops[v]) || (ir->ops[v] == IR_LOAD && (ir->b2[v] & LOAD_VOLATILE));
+            if (effect && !live[v]) {
                 live[v] = 1;
                 work[work_count++] = v;
             }
@@ -1244,30 +1316,145 @@ static bool numbered_op(Ir_Op op) {
     return speculable(op) && op != IR_CONSTANT && op != IR_DATA && op != IR_PROCEDURE;
 }
 
+// Whether the operand at a place of the list of a direct call is an argument
+// in memory: the callee reads it as its parameter, and writes a copy of it
+// when it takes its address (lower), so the call leaves its bytes unchanged.
+static bool argument_in_memory(Ir *ir, Program *program, u32 call, u32 place) {
+    bool result = false;
+    if (ir->ops[call] == IR_CALL && !program->procedure_imports[ir->a[call]]) {
+        Types *types = &program->types;
+        u32 type = program->procedure_types[ir->a[call]];
+        u32 shift = results_in_memory(types, type) ? 1 : 0;
+        u32 index = place - shift;
+        if (place >= shift && index < types->field_counts[type]) result = type_in_memory(types, types->field_types[types->field_firsts[type] + index]);
+    }
+    return result;
+}
+
+// The loads from the memory of a parameter that the body only reads: they
+// give the same value everywhere and cannot trap, so they number and move as
+// pure instructions. An address into that memory is the parameter, or one
+// plus a constant. The lowering marks a parameter whose address the body
+// never takes; this check keeps the mark only when each use of such an
+// address is a plain load, a source of a copy, another such address, or the
+// parameter itself as an argument in memory of a direct call.
+// Gives, for each value, 1 for such a load.
+static u8 *pure_loads_find(Ir *ir, Program *program, Arena *arena) {
+    u32 n = ir->count;
+    u8 *result = ARENA_PUSH_ARRAY(arena, u8, n + 1);
+    u32 *roots = ARENA_PUSH_ARRAY(arena, u32, n + 1);
+    u8 *escaped = ARENA_PUSH_ARRAY(arena, u8, n + 1);
+    bool any = false;
+    for (u32 v = 0; v < n; v++) {
+        roots[v] = IR_NO_VALUE;
+        if (ir->ops[v] == IR_PARAMETER && (ir->b2[v] & PARAMETER_IN_MEMORY)) {
+            roots[v] = v;
+            any = true;
+        }
+    }
+    // The addresses: a chain of additions of constants, in any order of the values.
+    bool changed = any;
+    while (changed) {
+        changed = false;
+        for (u32 v = 0; v < n; v++) {
+            if (ir->ops[v] != IR_ADD || roots[v] != IR_NO_VALUE || ir->blocks[v] == IR_NO_VALUE) continue;
+            u32 a = operand(ir, ir->a[v]);
+            u32 b = operand(ir, ir->b[v]);
+            u32 root = IR_NO_VALUE;
+            if (a < n && roots[a] != IR_NO_VALUE && b < n && ir->ops[b] == IR_CONSTANT) root = roots[a];
+            if (b < n && roots[b] != IR_NO_VALUE && a < n && ir->ops[a] == IR_CONSTANT) root = roots[b];
+            if (root != IR_NO_VALUE) {
+                roots[v] = root;
+                changed = true;
+            }
+        }
+    }
+    u32 operands[512];
+    for (u32 block = 0; block < ir->block_count && any; block++) {
+        U32_Array *list = &ir->block_instructions[block];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 v = list->items[k];
+            Ir_Op op = (Ir_Op)ir->ops[v];
+            u32 count = operands_of(ir, v, operands, 512);
+            for (u32 i = 0; i < count; i++) {
+                u32 x = operands[i];
+                if (x >= n || roots[x] == IR_NO_VALUE) continue;
+                bool read = (op == IR_LOAD && !(ir->b2[v] & LOAD_VOLATILE) && operand(ir, ir->a[v]) == x) ||
+                            (op == IR_VECTOR_LOAD && operand(ir, ir->a[v]) == x) ||
+                            (op == IR_COPY && operand(ir, ir->b[v]) == x && operand(ir, ir->a[v]) != x) ||
+                            (op == IR_ADD && roots[v] != IR_NO_VALUE) || op == IR_CALL;
+                if (!read) escaped[roots[x]] = 1;
+            }
+            if (op == IR_CALL) {
+                // The arguments, at their places: only the parameter itself,
+                // as an argument in memory, leaves the memory unchanged.
+                u32 list = ir->c[v];
+                for (u32 i = 0; i < ir->extra.items[list]; i++) {
+                    u32 x = operand(ir, ir->extra.items[list + 1 + i]);
+                    if (x < n && roots[x] != IR_NO_VALUE && (roots[x] != x || !argument_in_memory(ir, program, v, i))) escaped[roots[x]] = 1;
+                }
+            }
+        }
+    }
+    for (u32 v = 0; v < n && any; v++) {
+        if (ir->ops[v] != IR_LOAD || (ir->b2[v] & LOAD_VOLATILE)) continue;
+        u32 address = operand(ir, ir->a[v]);
+        // An index can pass the memory of the parameter: such a load stays where it is.
+        if (address < n && roots[address] != IR_NO_VALUE && !escaped[roots[address]] && ir->c[v] == IR_NO_VALUE) result[v] = 1;
+    }
+    return result;
+}
+
+// Each constant is a value of its own, so an operand that is a constant
+// counts by its type and its bits: "add v0, 8" twice reads two constants 8.
+static u32 operand_hash(Ir *ir, u32 value) {
+    u32 x = operand(ir, value);
+    u32 result = x;
+    if (x != IR_NO_VALUE && ir->ops[x] == IR_CONSTANT) {
+        u64 bits = (u64)ir->constants[x];
+        result = ((u32)bits ^ (u32)(bits >> 32) ^ ((u32)ir->types[x] << 24)) | 0x80000000u;
+    }
+    return result;
+}
+
+static bool operand_same(Ir *ir, u32 first, u32 second) {
+    u32 x = operand(ir, first);
+    u32 y = operand(ir, second);
+    bool result = x == y;
+    if (!result && x != IR_NO_VALUE && y != IR_NO_VALUE && ir->ops[x] == IR_CONSTANT && ir->ops[y] == IR_CONSTANT) {
+        result = ir->types[x] == ir->types[y] && ir->constants[x] == ir->constants[y];
+    }
+    return result;
+}
+
+static bool numbering_c_operand(Ir_Op op) {
+    return op == IR_SELECT || op == IR_VECTOR_VALUE;
+}
+
 static u32 numbering_hash(Ir *ir, u32 v) {
     u32 hash = ir->ops[v] * 0x9E3779B1u;
     hash = (hash ^ ir->types[v]) * 0x85EBCA6Bu;
     hash = (hash ^ ir->b2[v]) * 0xC2B2AE35u;
-    hash = (hash ^ operand(ir, ir->a[v])) * 0x9E3779B1u;
-    hash = (hash ^ operand(ir, ir->b[v])) * 0x85EBCA6Bu;
-    u32 c = ir->ops[v] == IR_SELECT || ir->ops[v] == IR_VECTOR_VALUE ? operand(ir, ir->c[v]) : ir->c[v];
+    hash = (hash ^ operand_hash(ir, ir->a[v])) * 0x9E3779B1u;
+    hash = (hash ^ operand_hash(ir, ir->b[v])) * 0x85EBCA6Bu;
+    u32 c = numbering_c_operand((Ir_Op)ir->ops[v]) ? operand_hash(ir, ir->c[v]) : ir->c[v];
     hash = (hash ^ c) * 0xC2B2AE35u;
     return hash ^ (hash >> 16);
 }
 
 static bool numbering_equal(Ir *ir, u32 v, u32 w) {
-    bool select = ir->ops[v] == IR_SELECT;
-    u32 vc = select ? operand(ir, ir->c[v]) : ir->c[v];
-    u32 wc = select ? operand(ir, ir->c[w]) : ir->c[w];
-    return ir->ops[v] == ir->ops[w] && ir->types[v] == ir->types[w] && ir->b2[v] == ir->b2[w] &&
-           operand(ir, ir->a[v]) == operand(ir, ir->a[w]) && operand(ir, ir->b[v]) == operand(ir, ir->b[w]) && vc == wc;
+    bool c_operand = numbering_c_operand((Ir_Op)ir->ops[v]);
+    bool same_c = c_operand ? operand_same(ir, ir->c[v], ir->c[w]) : ir->c[v] == ir->c[w];
+    return ir->ops[v] == ir->ops[w] && ir->types[v] == ir->types[w] && ir->b2[v] == ir->b2[w] && ir->constants[v] == ir->constants[w] &&
+           operand_same(ir, ir->a[v], ir->a[w]) && operand_same(ir, ir->b[v], ir->b[w]) && same_c;
 }
 
-void values_number(Ir *ir) {
+void values_number(Ir *ir, Program *program) {
     if (ir->block_count > 0 && ir->block_count <= DOMINATORS_BLOCKS_MOST) {
         Temp scratch = scratch_begin(&ir->arena, 1);
         Dominators d;
         dominators_compute(ir, scratch.arena, &d);
+        u8 *pure_loads = pure_loads_find(ir, program, scratch.arena);
         // Open addressing of the values that a later one may take; a slot
         // holds the value + 1. Past half full, the numbering stops.
         u32 capacity = 1024;
@@ -1279,7 +1466,7 @@ void values_number(Ir *ir) {
             U32_Array *list = &ir->block_instructions[block];
             for (u32 k = 0; k < list->count; k++) {
                 u32 v = list->items[k];
-                if (!numbered_op((Ir_Op)ir->ops[v])) continue;
+                if (!numbered_op((Ir_Op)ir->ops[v]) && !pure_loads[v]) continue;
                 u32 slot = numbering_hash(ir, v) & (capacity - 1);
                 u32 found = IR_NO_VALUE;
                 while (slots[slot] != 0 && found == IR_NO_VALUE) {
@@ -1310,11 +1497,12 @@ void values_number(Ir *ir) {
 // without passing it.
 #define INVARIANTS_MOST 16
 
-void invariants_hoist(Ir *ir) {
+void invariants_hoist(Ir *ir, Program *program) {
     if (ir->block_count > 1 && ir->block_count <= DOMINATORS_BLOCKS_MOST) {
         Temp scratch = scratch_begin(&ir->arena, 1);
         Dominators d;
         dominators_compute(ir, scratch.arena, &d);
+        u8 *pure_loads = pure_loads_find(ir, program, scratch.arena);
         u32 blocks = ir->block_count;
         u8 *in_loop = ARENA_PUSH_ARRAY(scratch.arena, u8, blocks + 1);
         u32 *stack = ARENA_PUSH_ARRAY(scratch.arena, u32, blocks + 1);
@@ -1365,7 +1553,7 @@ void invariants_hoist(Ir *ir) {
                 u32 kept = 0;
                 for (u32 k = 0; k < list->count; k++) {
                     u32 v = list->items[k];
-                    bool invariant = numbered_op((Ir_Op)ir->ops[v]) && moved < INVARIANTS_MOST;
+                    bool invariant = (numbered_op((Ir_Op)ir->ops[v]) || pure_loads[v]) && moved < INVARIANTS_MOST;
                     if (invariant) {
                         u32 count = operands_of(ir, v, operands, 512);
                         for (u32 o = 0; o < count && invariant; o++) {
@@ -1393,4 +1581,113 @@ void invariants_hoist(Ir *ir) {
         }
         scratch_end(scratch);
     }
+}
+
+// The address of a load or a store that is a word plus a constant becomes
+// the word, with the constant as the displacement of the instruction: x86
+// adds it for free, and the addition no longer holds a register. Only
+// additions of 64 bits: a narrower one wraps at its width.
+// An addition of 64 bits of a value and a constant that fits a displacement:
+// gives the value and adds the constant, else IR_NO_VALUE.
+static u32 constant_peel(Ir *ir, u32 address, i64 *displacement) {
+    u32 result = IR_NO_VALUE;
+    if (address < ir->count && ir->ops[address] == IR_ADD && ir->types[address] == IR_64) {
+        u32 a = operand(ir, ir->a[address]);
+        u32 b = operand(ir, ir->b[address]);
+        u32 base = IR_NO_VALUE;
+        i64 added = 0;
+        if (b < ir->count && ir->ops[b] == IR_CONSTANT && a < ir->count && ir->ops[a] != IR_CONSTANT) {
+            base = a;
+            added = ir->constants[b];
+        } else if (a < ir->count && ir->ops[a] == IR_CONSTANT && b < ir->count && ir->ops[b] != IR_CONSTANT) {
+            base = b;
+            added = ir->constants[a];
+        }
+        i64 sum = *displacement + added;
+        if (base != IR_NO_VALUE && added >= -0x40000000LL && added <= 0x40000000LL && sum >= -0x40000000LL && sum <= 0x40000000LL) {
+            result = base;
+            *displacement = sum;
+        }
+    }
+    return result;
+}
+
+// The scale of an index: a product of 64 bits by 1, 2, 4 or 8 gives its
+// other operand and the power of 2, else IR_NO_VALUE.
+static u32 index_scaled(Ir *ir, u32 value, u32 *scale) {
+    u32 result = IR_NO_VALUE;
+    if (value < ir->count && ir->ops[value] == IR_MULTIPLY && ir->types[value] == IR_64) {
+        u32 a = operand(ir, ir->a[value]);
+        u32 b = operand(ir, ir->b[value]);
+        if (a < ir->count && ir->ops[a] == IR_CONSTANT && b < ir->count && ir->ops[b] != IR_CONSTANT) {
+            u32 swapped = a;
+            a = b;
+            b = swapped;
+        }
+        if (b < ir->count && ir->ops[b] == IR_CONSTANT && a < ir->count && ir->ops[a] != IR_CONSTANT) {
+            i64 factor = ir->constants[b];
+            u32 power = factor == 1 ? 0 : factor == 2 ? 1 : factor == 4 ? 2 : factor == 8 ? 3 : 4;
+            if (power < 4) {
+                result = a;
+                *scale = power;
+            }
+        }
+    }
+    return result;
+}
+
+void addresses_fold(Ir *ir) {
+    Temp scratch = scratch_begin(&ir->arena, 1);
+    bool folded = false;
+    for (u32 block = 0; block < ir->block_count; block++) {
+        U32_Array *list = &ir->block_instructions[block];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 v = list->items[k];
+            if ((ir->ops[v] != IR_LOAD && ir->ops[v] != IR_STORE) || ir->c[v] != IR_NO_VALUE) continue;
+            u32 address = operand(ir, ir->a[v]);
+            i64 displacement = ir->constants[v];
+            u32 index = IR_NO_VALUE;
+            u32 scale = 0;
+            u32 peeled = constant_peel(ir, address, &displacement);
+            while (peeled != IR_NO_VALUE) {
+                address = peeled;
+                peeled = constant_peel(ir, address, &displacement);
+            }
+            // base + index * scale, where each one is no constant: the
+            // product goes into the instruction, or else the second operand
+            // of the addition is the index.
+            if (address < ir->count && ir->ops[address] == IR_ADD && ir->types[address] == IR_64) {
+                u32 a = operand(ir, ir->a[address]);
+                u32 b = operand(ir, ir->b[address]);
+                bool values = a < ir->count && b < ir->count && ir->ops[a] != IR_CONSTANT && ir->ops[b] != IR_CONSTANT;
+                u32 scaled_b = values ? index_scaled(ir, b, &scale) : IR_NO_VALUE;
+                u32 scaled_a = values && scaled_b == IR_NO_VALUE ? index_scaled(ir, a, &scale) : IR_NO_VALUE;
+                if (scaled_b != IR_NO_VALUE) {
+                    address = a;
+                    index = scaled_b;
+                } else if (scaled_a != IR_NO_VALUE) {
+                    address = b;
+                    index = scaled_a;
+                } else if (values) {
+                    address = a;
+                    index = b;
+                    scale = 0;
+                }
+                peeled = index != IR_NO_VALUE ? constant_peel(ir, address, &displacement) : IR_NO_VALUE;
+                while (peeled != IR_NO_VALUE) {
+                    address = peeled;
+                    peeled = constant_peel(ir, address, &displacement);
+                }
+            }
+            if (address != operand(ir, ir->a[v]) || index != IR_NO_VALUE) {
+                ir->a[v] = address;
+                ir->c[v] = index;
+                ir->constants[v] = displacement;
+                ir->b2[v] = (u8)((ir->b2[v] & LOAD_VOLATILE) | (scale << ADDRESS_SCALE_SHIFT));
+                folded = true;
+            }
+        }
+    }
+    if (folded) dead_remove(ir, scratch.arena);
+    scratch_end(scratch);
 }

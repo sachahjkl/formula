@@ -260,3 +260,14 @@ void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Pi
     ir_resolve_operands(ir);
     scratch_end(scratch);
 }
+
+void optimize_release(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece) {
+    optimize(ir);
+    inline_calls(ir, program, procedure, arena, piece);
+    optimize(ir);
+    values_number(ir, program);
+    addresses_fold(ir);
+    invariants_hoist(ir, program);
+    constants_hoist(ir);
+    compares_sink(ir);
+}
