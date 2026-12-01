@@ -184,11 +184,12 @@ test :: proc(release: bool) -> bool {
 			return false
 		}
 		// The same bytes on 1 thread, on 16 threads in a shuffled order of jobs,
-		// and with the parse in chunks of 64 tokens, which each test file passes.
+		// and with the lexer and the parse in chunks (16 tokens, 64 bytes), which
+		// each test file passes.
 		schedules := [3][]string{
 			{"build/clang/formula", "--threads", "1", "code", path},
 			{"build/clang/formula", "--threads", "16", "--schedule-seed", fmt.tprint(file_count), "code", path},
-			{"build/clang/formula", "--threads", "16", "--chunk-tokens", "64", "--schedule-seed", fmt.tprint(file_count + 1), "code", path},
+			{"build/clang/formula", "--threads", "16", "--chunk-tokens", "16", "--schedule-seed", fmt.tprint(file_count + 1), "code", path},
 		}
 		for schedule in schedules {
 			state, output := command_to_file(schedule, "build/clang/schedule-output") or_return

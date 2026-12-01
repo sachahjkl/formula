@@ -1499,11 +1499,16 @@ static void declarations_parse_chunked(Parser *p, u32 file) {
         Chunk *chunks = ARENA_PUSH_ARRAY(p->arena, Chunk, most);
         u32 depth = 0;
         u32 start = p->token;
+        // The first token of the statement at depth 0: an attribute on its own
+        // line ends with a semicolon and belongs to the declaration after it.
+        u32 statement = p->token;
         for (u32 t = p->token; t < end; t++) {
             Token_Kind kind = (Token_Kind)s->token_kinds[t];
             if (kind == TOKEN_LEFT_PARENTHESIS || kind == TOKEN_LEFT_BRACKET || kind == TOKEN_LEFT_BRACE) depth++;
             else if ((kind == TOKEN_RIGHT_PARENTHESIS || kind == TOKEN_RIGHT_BRACKET || kind == TOKEN_RIGHT_BRACE) && depth > 0) depth--;
-            bool cut = kind == TOKEN_SEMICOLON && depth == 0 && t + 1 - start >= chunk_tokens && chunk_count + 1 < most;
+            bool cut = kind == TOKEN_SEMICOLON && depth == 0 && t + 1 - start >= chunk_tokens && chunk_count + 1 < most &&
+                       s->token_kinds[statement] != TOKEN_AT;
+            if (kind == TOKEN_SEMICOLON && depth == 0) statement = t + 1;
             if (cut) {
                 chunks[chunk_count].token_start = start;
                 chunks[chunk_count].token_end = t + 1;

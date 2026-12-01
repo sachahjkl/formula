@@ -1,4 +1,5 @@
 #include "source.h"
+#include "jobs.h"
 
 const char *const token_texts[TOKEN_KIND_COUNT] = {
 #define TOKEN_TEXT(name, text) text,
@@ -359,12 +360,24 @@ static bool ends_statement(Token_Kind kind) {
     }
 }
 
-static void token_add(Source *source, Token_Kind kind, u32 start, u32 end) {
-    if (source->token_count == source->token_capacity) fault_stop(__FILE__, __LINE__, "the tokens passed their bound");
-    u32 index = source->token_count++;
-    source->token_kinds[index] = (u8)kind;
-    source->token_starts[index] = start;
-    source->token_ends[index] = end;
+// Where the lexer writes its tokens: the arrays of the source, or the buffer
+// of a chunk of a large file on a thread. A chunk keeps its first error and
+// writes no diagnostic: a failed chunk makes the file lex again in one piece.
+typedef struct Token_Sink {
+    u8 *kinds;
+    u32 *starts;
+    u32 *ends;
+    u32 count;
+    u32 capacity;
+    bool chunk;
+} Token_Sink;
+
+static void token_add(Token_Sink *sink, Token_Kind kind, u32 start, u32 end) {
+    if (sink->count == sink->capacity) fault_stop(__FILE__, __LINE__, "the tokens passed their bound");
+    u32 index = sink->count++;
+    sink->kinds[index] = (u8)kind;
+    sink->starts[index] = start;
+    sink->ends[index] = end;
 }
 
 // The operator that starts at the byte, and its length. The longest match wins.
@@ -451,21 +464,20 @@ static Token_Kind operator_at(const u8 *t, u32 *length) {
     }
 }
 
-bool lex(Arena *arena, Source *source, u32 file) {
-    (void)arena;
-    source->file_first_tokens[file] = source->token_count;
-    // Each file has 64 bytes of zero after its end, so a look ahead of two
-    // bytes needs no check of the bound.
+// Lexes the text from i to stop, with count the end of the file for the
+// tokens that run on (comments, strings). The last piece adds the end. Gives
+// false after an error; *ended is where the lexer stopped, which is past stop
+// when a token runs over it.
+static bool lex_text(Token_Sink *sink, Source *source, u32 i, u32 stop, u32 count, bool last, u32 *ended) {
     const u8 *text = source->text.bytes;
-    u32 count = source->file_ends[file];
-    u32 i = source->file_starts[file];
+    bool result = true;
     Token_Kind previous = TOKEN_END;
-    while (i < count) {
+    while (i < stop && result) {
         u8 c = text[i];
         u32 start = i;
         if (c == '\n') {
             if (ends_statement(previous)) {
-                token_add(source, TOKEN_SEMICOLON, i, i);
+                token_add(sink, TOKEN_SEMICOLON, i, i);
                 previous = TOKEN_SEMICOLON;
             }
             i++;
@@ -502,11 +514,12 @@ bool lex(Arena *arena, Source *source, u32 file) {
                 }
             }
             if (!ended) {
-                source_error(source, start, "this comment has no end");
-                return false;
+                if (!sink->chunk) source_error(source, start, "this comment has no end");
+                result = false;
+                break;
             }
             if (new_line && ends_statement(previous)) {
-                token_add(source, TOKEN_SEMICOLON, start, start);
+                token_add(sink, TOKEN_SEMICOLON, start, start);
                 previous = TOKEN_SEMICOLON;
             }
             continue;
@@ -545,8 +558,9 @@ bool lex(Arena *arena, Source *source, u32 file) {
                 i++;
             }
             if (i >= count || text[i] != c) {
-                source_error(source, start, kind == TOKEN_STRING ? "this string has no end on its line" : "this rune has no end on its line");
-                return false;
+                if (!sink->chunk) source_error(source, start, kind == TOKEN_STRING ? "this string has no end on its line" : "this rune has no end on its line");
+                result = false;
+                break;
             }
             i++;
         } else if (c == '`') {
@@ -554,23 +568,137 @@ bool lex(Arena *arena, Source *source, u32 file) {
             i++;
             while (i < count && text[i] != '`') i++;
             if (i >= count) {
-                source_error(source, start, "this raw string has no end");
-                return false;
+                if (!sink->chunk) source_error(source, start, "this raw string has no end");
+                result = false;
+                break;
             }
             i++;
         } else {
             u32 length;
             kind = operator_at(text + i, &length);
             if (length == 0) {
-                source_error(source, i, "this byte starts no token");
-                return false;
+                if (!sink->chunk) source_error(source, i, "this byte starts no token");
+                result = false;
+                break;
             }
             i += length;
         }
-        token_add(source, kind, start, i);
+        token_add(sink, kind, start, i);
         previous = kind;
     }
-    if (ends_statement(previous)) token_add(source, TOKEN_SEMICOLON, count, count);
-    token_add(source, TOKEN_END, count, count);
-    return true;
+    if (result && last) {
+        if (ends_statement(previous)) token_add(sink, TOKEN_SEMICOLON, count, count);
+        token_add(sink, TOKEN_END, count, count);
+    }
+    *ended = i;
+    return result;
+}
+
+// A large file lexes in chunks on the job system. A chunk ends after a new
+// line past 256 KB whose next byte starts a name: the first token of the next
+// chunk then reads nothing of the tokens before it. A chunk that a token runs
+// over (a block comment, a raw string), or that fails, makes the file lex
+// again in one piece, so the tokens and the errors are the ones of one piece.
+#define LEX_CHUNK_BYTES ((u32)1 << 18)
+
+// The bytes of a chunk: --chunk-tokens, which sets the chunks of the parse,
+// sets them at 4 bytes for a token, so the tests reach the chunks of both.
+static u32 lex_chunk_bytes(Source *source) {
+    const Compile_Options *options = source->options;
+    return options != NULL && options->chunk_tokens != 0 ? options->chunk_tokens * 4 : LEX_CHUNK_BYTES;
+}
+
+typedef struct Lex_Chunk {
+    u32 start;
+    u32 stop;
+    Token_Sink sink;
+    bool clean;
+} Lex_Chunk;
+
+typedef struct Lex_Work {
+    Source *source;
+    Lex_Chunk *chunks;
+    u32 count;
+    u32 file_end;
+} Lex_Work;
+
+static void lex_chunk_job(void *argument, u32 worker, u32 index) {
+    (void)worker;
+    Lex_Work *work = (Lex_Work *)argument;
+    Lex_Chunk *chunk = &work->chunks[index];
+    u32 ended = 0;
+    bool ok = lex_text(&chunk->sink, work->source, chunk->start, chunk->stop, work->file_end, index + 1 == work->count, &ended);
+    chunk->clean = ok && ended == chunk->stop;
+}
+
+static bool lex_chunked(Arena *arena, Source *source, u32 file) {
+    const u8 *text = source->text.bytes;
+    u32 begin = source->file_starts[file];
+    u32 end = source->file_ends[file];
+    u32 chunk_bytes = lex_chunk_bytes(source);
+    u32 most = (end - begin) / chunk_bytes + 2;
+    Lex_Chunk *chunks = ARENA_PUSH_ARRAY(arena, Lex_Chunk, most);
+    u32 count = 0;
+    u32 start = begin;
+    for (u32 i = begin + chunk_bytes; i < end && count + 1 < most; i++) {
+        if (text[i - 1] == '\n' && is_name_start(text[i]) && i - start >= chunk_bytes) {
+            chunks[count].start = start;
+            chunks[count].stop = i;
+            count++;
+            start = i;
+            i += chunk_bytes - 1;
+        }
+    }
+    chunks[count].start = start;
+    chunks[count].stop = end;
+    count++;
+    for (u32 c = 0; c < count; c++) {
+        // A token takes a byte at least, and a new line one semicolon more.
+        u32 room = chunks[c].stop - chunks[c].start + 4;
+        chunks[c].sink.kinds = ARENA_PUSH_ARRAY_UNINITIALIZED(arena, u8, room);
+        chunks[c].sink.starts = ARENA_PUSH_ARRAY_UNINITIALIZED(arena, u32, room);
+        chunks[c].sink.ends = ARENA_PUSH_ARRAY_UNINITIALIZED(arena, u32, room);
+        chunks[c].sink.capacity = room;
+        chunks[c].sink.chunk = true;
+    }
+    Lex_Work work = {source, chunks, count, end};
+    const Compile_Options *options = source->options;
+    u32 threads = jobs_thread_count(options != NULL ? options->threads : 1);
+    jobs_run(arena, threads, options != NULL ? options->schedule_seed : 0, count, lex_chunk_job, &work);
+    bool result = true;
+    for (u32 c = 0; c < count; c++) {
+        if (!chunks[c].clean) result = false;
+    }
+    if (result) {
+        for (u32 c = 0; c < count; c++) {
+            Token_Sink *sink = &chunks[c].sink;
+            if (source->token_count + sink->count > source->token_capacity) fault_stop(__FILE__, __LINE__, "the tokens passed their bound");
+            memcpy(source->token_kinds + source->token_count, sink->kinds, sink->count);
+            memcpy(source->token_starts + source->token_count, sink->starts, sizeof(u32) * sink->count);
+            memcpy(source->token_ends + source->token_count, sink->ends, sizeof(u32) * sink->count);
+            source->token_count += sink->count;
+        }
+    }
+    return result;
+}
+
+bool lex(Arena *arena, Source *source, u32 file) {
+    source->file_first_tokens[file] = source->token_count;
+    bool result = false;
+    bool done = false;
+    if (source->file_ends[file] - source->file_starts[file] >= 2 * lex_chunk_bytes(source)) {
+        Temp temp = temp_begin(arena);
+        done = lex_chunked(arena, source, file);
+        temp_end(temp);
+        result = done;
+    }
+    if (!done) {
+        // Each file has 64 bytes of zero after its end, so a look ahead of two
+        // bytes needs no check of the bound.
+        Token_Sink sink = {source->token_kinds, source->token_starts, source->token_ends, source->token_count, source->token_capacity, false};
+        u32 ended = 0;
+        result = lex_text(&sink, source, source->file_starts[file], source->file_ends[file], source->file_ends[file], true, &ended);
+        source->token_count = sink.count;
+    }
+    return result;
 }
