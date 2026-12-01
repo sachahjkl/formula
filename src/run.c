@@ -652,6 +652,7 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
                 if (ir_type_is_float(operand_type)) values[v] = float_binary(op, operand_type, x, y);
                 else values[v] = canonical(type, (i64)(op == IR_ADD ? (u64)x + (u64)y : op == IR_SUBTRACT ? (u64)x - (u64)y : (u64)x * (u64)y));
                 break;
+            case IR_MULTIPLY_HIGH: values[v] = (i64)int128_multiply(int128_from_u64((u64)x), int128_from_u64((u64)y)).high; break;
             case IR_DIVIDE: case IR_REMAINDER:
                 if (ir_type_is_float(operand_type)) {
                     values[v] = float_binary(IR_DIVIDE, operand_type, x, y);

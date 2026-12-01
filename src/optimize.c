@@ -145,6 +145,9 @@ static bool fold(Ir *ir) {
                         changed = true;
                     }
                 }
+            } else if (op == IR_MULTIPLY_HIGH && is_constant(ir, a) && is_constant(ir, b)) {
+                make_constant(ir, v, (i64)int128_multiply(int128_from_u64((u64)ir->constants[a]), int128_from_u64((u64)ir->constants[b])).high);
+                changed = true;
             } else if ((op == IR_NEGATE || op == IR_NOT) && !floats && is_constant(ir, a)) {
                 i64 x = ir->constants[a];
                 make_constant(ir, v, op == IR_NEGATE ? (i64)(0 - (u64)x) : ~x);
@@ -295,7 +298,7 @@ static u32 value_append(Ir *ir, Ir_Op op, Ir_Type type, u32 block);
 // no effect, no trap, no read of memory.
 static bool speculable(Ir_Op op) {
     return (op >= IR_ADD && op <= IR_GREATER_EQUAL && op != IR_DIVIDE && op != IR_REMAINDER) || op == IR_NEGATE || op == IR_NOT ||
-           op == IR_CONVERT || op == IR_SELECT || op == IR_CONSTANT || op == IR_DATA || op == IR_PROCEDURE;
+           op == IR_CONVERT || op == IR_SELECT || op == IR_MULTIPLY_HIGH || op == IR_CONSTANT || op == IR_DATA || op == IR_PROCEDURE;
 }
 
 // The join that one side of a branch from the block reaches: the side itself,

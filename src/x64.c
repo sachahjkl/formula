@@ -863,6 +863,16 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         store_value(g, v, d);
         break;
     }
+    case IR_MULTIPLY_HIGH: {
+        // mul: rdx:rax = rax * b, unsigned; rax and rdx hold no value.
+        load_value(g, RAX, ir->a[v]);
+        u8 rb = operand_register(g, ir->b[v], RCX);
+        rex(e, true, 0, 0, rb, false);
+        emit(e, 0xF7);
+        emit(e, (u8)(0xE0 | (rb & 7)));
+        store_value(g, v, RDX);
+        break;
+    }
     case IR_DIVIDE:
     case IR_REMAINDER: {
         load_value(g, RAX, ir->a[v]);
@@ -1245,7 +1255,7 @@ static bool has_location(Ir *ir, u32 v) {
         case IR_ADD: case IR_SUBTRACT: case IR_MULTIPLY: case IR_DIVIDE: case IR_REMAINDER:            \
         case IR_AND: case IR_OR: case IR_XOR: case IR_SHIFT_LEFT: case IR_SHIFT_RIGHT:                 \
         case IR_EQUAL: case IR_NOT_EQUAL: case IR_LESS: case IR_LESS_EQUAL: case IR_GREATER:           \
-        case IR_GREATER_EQUAL: case IR_STORE: case IR_COPY: case IR_BOUNDS:                            \
+        case IR_GREATER_EQUAL: case IR_STORE: case IR_COPY: case IR_BOUNDS: case IR_MULTIPLY_HIGH:     \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; break;                               \
         case IR_NEGATE: case IR_NOT: case IR_CONVERT: case IR_LOAD: case IR_BRANCH: case IR_ZERO:      \
         case IR_SET_CONTEXT:                                                                           \

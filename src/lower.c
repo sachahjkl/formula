@@ -759,32 +759,13 @@ static void wide_select(Lowerer *l, u32 condition, const Wide *a, const Wide *b,
     result->high = high;
 }
 
-// The product of two words, all 128 bits, from their halves of 32 bits.
+// The product of two words, all 128 bits: the low word and the high word
+// of one mul.
 static void word_product(Lowerer *l, u32 a, u32 b, Wide *result) {
-    u32 mask = constant(l, IR_64, 0xFFFFFFFF);
-    u32 thirty_two = constant(l, IR_64, 32);
-    u32 a0 = binary_value(l, IR_AND, IR_64, a, mask, false);
-    u32 a1 = emit(l, IR_SHIFT_RIGHT, IR_64, a, thirty_two, 64);
-    u32 b0 = binary_value(l, IR_AND, IR_64, b, mask, false);
-    u32 b1 = emit(l, IR_SHIFT_RIGHT, IR_64, b, thirty_two, 64);
-    u32 p00 = binary_value(l, IR_MULTIPLY, IR_64, a0, b0, false);
-    u32 p01 = binary_value(l, IR_MULTIPLY, IR_64, a0, b1, false);
-    u32 p10 = binary_value(l, IR_MULTIPLY, IR_64, a1, b0, false);
-    u32 p11 = binary_value(l, IR_MULTIPLY, IR_64, a1, b1, false);
-    u32 p00_high = emit(l, IR_SHIFT_RIGHT, IR_64, p00, thirty_two, 64);
-    u32 p01_low = binary_value(l, IR_AND, IR_64, p01, mask, false);
-    u32 p10_low = binary_value(l, IR_AND, IR_64, p10, mask, false);
-    u32 middle = binary_value(l, IR_ADD, IR_64, p00_high, p01_low, false);
-    middle = binary_value(l, IR_ADD, IR_64, middle, p10_low, false);
-    u32 p00_low = binary_value(l, IR_AND, IR_64, p00, mask, false);
-    u32 middle_shifted = emit(l, IR_SHIFT_LEFT, IR_64, middle, thirty_two, 64);
-    result->low = binary_value(l, IR_OR, IR_64, p00_low, middle_shifted, false);
-    u32 p01_high = emit(l, IR_SHIFT_RIGHT, IR_64, p01, thirty_two, 64);
-    u32 p10_high = emit(l, IR_SHIFT_RIGHT, IR_64, p10, thirty_two, 64);
-    u32 middle_high = emit(l, IR_SHIFT_RIGHT, IR_64, middle, thirty_two, 64);
-    u32 high = binary_value(l, IR_ADD, IR_64, p11, p01_high, false);
-    high = binary_value(l, IR_ADD, IR_64, high, p10_high, false);
-    result->high = binary_value(l, IR_ADD, IR_64, high, middle_high, false);
+    u32 low = binary_value(l, IR_MULTIPLY, IR_64, a, b, false);
+    u32 high = emit(l, IR_MULTIPLY_HIGH, IR_64, a, b, IR_NO_VALUE);
+    result->low = low;
+    result->high = high;
 }
 
 static void wide_multiply(Lowerer *l, const Wide *a, const Wide *b, Wide *result) {
