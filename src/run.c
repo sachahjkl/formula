@@ -508,6 +508,14 @@ Operand run_expression(Checker *c, u32 node, u32 expression, u32 type) {
                 result.constant = constant_float(c, types->sizes[type] == 4 ? (double)bits_f32((i64)value) : bits_f64((i64)value));
             } else if (kind == KIND_BOOLEAN) {
                 result.constant = constant_boolean(c, value != 0);
+            } else if ((kind == KIND_INTEGER || kind == KIND_ENUM) && types->sizes[type] == 16) {
+                u8 *at = memory_at(in, value, 16, false, NO_PROCEDURE);
+                Int128 wide = int128_from_u64(0);
+                if (at != NULL) {
+                    memcpy(&wide.low, at, 8);
+                    memcpy(&wide.high, at + 8, 8);
+                }
+                result.constant = constant_integer(c, wide);
             } else if (kind == KIND_INTEGER || kind == KIND_ENUM) {
                 bool negative = (types->flags[type] & TYPE_FLAG_SIGNED) && (i64)value < 0;
                 Int128 wide = int128_from_u64(value);

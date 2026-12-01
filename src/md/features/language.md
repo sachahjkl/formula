@@ -119,6 +119,9 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 
 `i128` and `u128` live in two registers. Addition, subtraction, comparison, shifts and the bitwise operations are inline. Multiplication is inline (`mul` and two `imul`). Division and remainder call two procedures of the runtime of formula, written in formula. 31 files of modus use them.
 
+- **The debug mode keeps them in memory**, as a record of two words. The lowering writes each operation on the two halves with the operations of 64 bits of the IR, so the backend and the interpreter need no new instruction. The product of the low halves comes from four products of 32 bits, because the IR has no high multiply yet.
+- **Division is a loop of 128 steps at each site** until the runtime library exists. A division by zero traps; the least value divided by -1 wraps.
+
 ## Semantics
 
 These rules are fixed, so a program has no undefined behaviour from arithmetic:
