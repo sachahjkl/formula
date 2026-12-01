@@ -117,33 +117,153 @@ static bool is_name_byte(u8 c) {
     return is_name_start(c) || is_digit(c);
 }
 
-typedef struct Keyword {
-    const char *text;
-    Token_Kind kind;
-} Keyword;
+static bool same(Text name, const char *keyword, u32 count) {
+    return name.count == count && memcmp(name.bytes, keyword, count) == 0;
+}
 
-static const Keyword keywords[] = {
-    {"module", TOKEN_MODULE},       {"import", TOKEN_IMPORT},           {"proc", TOKEN_PROC},
-    {"struct", TOKEN_STRUCT},       {"union", TOKEN_UNION},             {"enum", TOKEN_ENUM},
-    {"bit_set", TOKEN_BIT_SET},     {"distinct", TOKEN_DISTINCT},       {"typeid", TOKEN_TYPEID},
-    {"when", TOKEN_WHEN},           {"where", TOKEN_WHERE},             {"if", TOKEN_IF},
-    {"else", TOKEN_ELSE},           {"for", TOKEN_FOR},                 {"in", TOKEN_IN},
-    {"not_in", TOKEN_NOT_IN},       {"do", TOKEN_DO},                   {"switch", TOKEN_SWITCH},
-    {"case", TOKEN_CASE},           {"break", TOKEN_BREAK},             {"continue", TOKEN_CONTINUE},
-    {"fallthrough", TOKEN_FALLTHROUGH}, {"defer", TOKEN_DEFER},         {"return", TOKEN_RETURN},
-    {"using", TOKEN_USING},         {"cast", TOKEN_CAST},               {"transmute", TOKEN_TRANSMUTE},
-    {"auto_cast", TOKEN_AUTO_CAST}, {"context", TOKEN_CONTEXT},         {"push_context", TOKEN_PUSH_CONTEXT},
-    {"or_else", TOKEN_OR_ELSE},     {"or_return", TOKEN_OR_RETURN},     {"or_break", TOKEN_OR_BREAK},
-    {"or_continue", TOKEN_OR_CONTINUE},
-};
-
+// The keyword of a name, or TOKEN_NAME: a switch on the first byte, then
+// the length, then one comparison of bytes.
 static Token_Kind keyword_of(Text name) {
-    // Each keyword starts with a lowercase letter and has 2 to 12 bytes.
-    if (name.count < 2 || name.count > 12 || name.bytes[0] < 'a' || name.bytes[0] > 'z') return TOKEN_NAME;
-    for (u32 i = 0; i < COUNT_OF(keywords); i++) {
-        if (keywords[i].text[0] == (char)name.bytes[0] && text_equal(name, text_of_c(keywords[i].text))) return keywords[i].kind;
+    Token_Kind result = TOKEN_NAME;
+    u32 n = (u32)name.count;
+    if (n >= 2 && n <= 12) {
+        switch (name.bytes[0]) {
+        case 'a':
+            if (same(name, "auto_cast", 9)) result = TOKEN_AUTO_CAST;
+            break;
+        case 'b':
+            if (same(name, "break", 5)) result = TOKEN_BREAK;
+            else if (same(name, "bit_set", 7)) result = TOKEN_BIT_SET;
+            break;
+        case 'c':
+            if (same(name, "case", 4)) result = TOKEN_CASE;
+            else if (same(name, "cast", 4)) result = TOKEN_CAST;
+            else if (same(name, "context", 7)) result = TOKEN_CONTEXT;
+            else if (same(name, "continue", 8)) result = TOKEN_CONTINUE;
+            break;
+        case 'd':
+            if (same(name, "do", 2)) result = TOKEN_DO;
+            else if (same(name, "defer", 5)) result = TOKEN_DEFER;
+            else if (same(name, "distinct", 8)) result = TOKEN_DISTINCT;
+            break;
+        case 'e':
+            if (same(name, "else", 4)) result = TOKEN_ELSE;
+            else if (same(name, "enum", 4)) result = TOKEN_ENUM;
+            break;
+        case 'f':
+            if (same(name, "for", 3)) result = TOKEN_FOR;
+            else if (same(name, "fallthrough", 11)) result = TOKEN_FALLTHROUGH;
+            break;
+        case 'i':
+            if (same(name, "if", 2)) result = TOKEN_IF;
+            else if (same(name, "in", 2)) result = TOKEN_IN;
+            else if (same(name, "import", 6)) result = TOKEN_IMPORT;
+            break;
+        case 'm':
+            if (same(name, "module", 6)) result = TOKEN_MODULE;
+            break;
+        case 'n':
+            if (same(name, "not_in", 6)) result = TOKEN_NOT_IN;
+            break;
+        case 'o':
+            if (n >= 7 && name.bytes[1] == 'r' && name.bytes[2] == '_') {
+                if (same(name, "or_else", 7)) result = TOKEN_OR_ELSE;
+                else if (same(name, "or_break", 8)) result = TOKEN_OR_BREAK;
+                else if (same(name, "or_return", 9)) result = TOKEN_OR_RETURN;
+                else if (same(name, "or_continue", 11)) result = TOKEN_OR_CONTINUE;
+            }
+            break;
+        case 'p':
+            if (same(name, "proc", 4)) result = TOKEN_PROC;
+            else if (same(name, "push_context", 12)) result = TOKEN_PUSH_CONTEXT;
+            break;
+        case 'r':
+            if (same(name, "return", 6)) result = TOKEN_RETURN;
+            break;
+        case 's':
+            if (same(name, "struct", 6)) result = TOKEN_STRUCT;
+            else if (same(name, "switch", 6)) result = TOKEN_SWITCH;
+            break;
+        case 't':
+            if (same(name, "typeid", 6)) result = TOKEN_TYPEID;
+            else if (same(name, "transmute", 9)) result = TOKEN_TRANSMUTE;
+            break;
+        case 'u':
+            if (same(name, "union", 5)) result = TOKEN_UNION;
+            else if (same(name, "using", 5)) result = TOKEN_USING;
+            break;
+        case 'w':
+            if (same(name, "when", 4)) result = TOKEN_WHEN;
+            else if (same(name, "where", 5)) result = TOKEN_WHERE;
+            break;
+        default:
+            break;
+        }
     }
-    return TOKEN_NAME;
+    return result;
+}
+
+// The scans of 8 bytes at a time (SWAR). A word holds 8 bytes of the text,
+// the first one in its low byte. The bytes past the end of a file are zero.
+#define ONES ((u64)0x0101010101010101u)
+#define HIGHS ((u64)0x8080808080808080u)
+
+static u64 word_at(const u8 *text) {
+    u64 result;
+    memcpy(&result, text, 8);
+    return result;
+}
+
+// The high bit of each byte of the word that is zero, exactly: no borrow
+// runs into the next byte.
+static u64 zero_bytes(u64 word) {
+    u64 low = (word & ~HIGHS) + ~HIGHS;
+    return ~(low | word | ~HIGHS);
+}
+
+// The index of the lowest set bit, from a de Bruijn sequence: chibicc has no
+// intrinsic for it.
+static u32 lowest_bit(u64 value) {
+    static const u8 positions[64] = {
+        0, 1, 48, 2, 57, 49, 28, 3, 61, 58, 50, 42, 38, 29, 17, 4, 62, 55, 59, 36, 53, 51, 43, 22, 45, 39, 33, 30, 24, 18, 12, 5,
+        63, 47, 56, 27, 60, 41, 37, 16, 54, 35, 52, 21, 44, 32, 23, 11, 46, 26, 40, 15, 34, 20, 31, 10, 25, 14, 19, 9, 13, 8, 7, 6,
+    };
+    return positions[((value & (0 - value)) * (u64)0x03F79D71B4CB0A89u) >> 58];
+}
+
+// The high bit of each byte that can be in a name: a letter, a digit, '_',
+// or a byte of 0x80 or more (the bytes of UTF-8).
+static u64 name_bytes(u64 word) {
+    u64 high = word & HIGHS;
+    u64 low = word & ~HIGHS;
+    u64 folded = low | (ONES * 0x20);
+    u64 at_least_a = (folded + ONES * (0x80 - 'a')) & HIGHS;
+    u64 past_z = (folded + ONES * (0x80 - 'z' - 1)) & HIGHS;
+    u64 at_least_0 = (low + ONES * (0x80 - '0')) & HIGHS;
+    u64 past_9 = (low + ONES * (0x80 - '9' - 1)) & HIGHS;
+    u64 underscore = zero_bytes(low ^ (ONES * '_'));
+    return high | (at_least_a & ~past_z) | (at_least_0 & ~past_9) | underscore;
+}
+
+// The index of the first byte from i that is not in a name.
+static u32 name_end(const u8 *text, u32 i) {
+    u64 others = 0;
+    while (others == 0) {
+        others = ~name_bytes(word_at(text + i)) & HIGHS;
+        if (others == 0) i += 8;
+    }
+    return i + lowest_bit(others) / 8;
+}
+
+// The index of the first byte from i that is the byte, or the end of the text.
+static u32 byte_find(const u8 *text, u32 i, u32 end, u8 byte) {
+    u64 found = 0;
+    while (found == 0 && i < end) {
+        found = zero_bytes(word_at(text + i) ^ (ONES * byte));
+        if (found == 0) i += 8;
+    }
+    u32 result = found != 0 ? i + lowest_bit(found) / 8 : end;
+    return result < end ? result : end;
 }
 
 // A new line ends a statement after these tokens, as in Odin.
@@ -292,7 +412,7 @@ bool lex(Arena *arena, Source *source, u32 file) {
             continue;
         }
         if (c == '/' && text[i + 1] == '/') {
-            while (i < count && text[i] != '\n') i++;
+            i = byte_find(text, i, count, '\n');
             continue;
         }
         if (c == '/' && text[i + 1] == '*') {
@@ -329,8 +449,8 @@ bool lex(Arena *arena, Source *source, u32 file) {
         }
         Token_Kind kind;
         if (is_name_start(c)) {
-            while (is_name_byte(text[i])) i++;
-            kind = keyword_of((Text){text + start, i - start});
+            i = name_end(text, i);
+            kind = c >= 'a' && c <= 'z' ? keyword_of((Text){text + start, i - start}) : TOKEN_NAME;
         } else if (is_digit(c) || (c == '.' && is_digit(text[i + 1]) && previous != TOKEN_PERIOD)) {
             kind = TOKEN_INTEGER;
             if (c == '0' && (text[i + 1] == 'x' || text[i + 1] == 'o' || text[i + 1] == 'b')) {

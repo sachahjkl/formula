@@ -59,7 +59,7 @@ At 1,000,000 lines per second, 9 effective cores and a serial part of 5% give 0.
 
 - **The debug goal is 1,000,000 lines per second, and one thread gives 728,497.** With the parallel speedup of 3 that the budget takes, the goal holds. The work by threads does not exist yet, so the goal is not measured yet.
 - **The plan for one core was about 410,000 lines per second.** The measure is 1.8 times that plan, because the backend makes no debug facts yet and there is no `#run` yet.
-- **The lexer is 3.9 times over its plan**, which passes the limit of two times in "The rules". The cause is known: it reads one byte at a time. The lexer of 64-bit words in `ROADMAP.md` is that work.
+- **The lexer was 3.9 times over its plan**, which passes the limit of two times in "The rules": it read one byte at a time, and it found a keyword by a loop over all keywords. On 2026-12-02 it scans names and line comments 8 bytes at a time and finds a keyword by a switch on its first byte: the best run gives 81 ms, 81 ns per line, 2.5 times the plan. The rest of the work is in `ROADMAP.md`.
 - **The parser is 2.1 times over its plan.** Read its cause before new work on the parser.
 - The corpus has few float, polymorphic and imported forms, so those parts are not in the measure yet.
 

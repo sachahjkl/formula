@@ -5,7 +5,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 ## Now
 
 - **Memory**: records with the layout of Odin, fixed arrays, slices, strings, enumerations and their members, distinct types, constant data and variables at the level of the file. It gives the types of the module contract of modus. Measures: the layouts of the types of `modus:contract/module` equal those of Odin; lines per second of the debug pipeline on one thread against the plan of 410,000.
-- **The lexer of 64-bit words**: the scan of names, numbers and comments 8 bytes at a time. Measure: under 150 cycles per line on the corpus.
+- **The lexer under its plan**: names and line comments are scanned 8 bytes at a time (81 ns per line, 2026-12-02); the spaces, the strings, the dispatch on the first byte and the writes of the tokens are next. Measure: under 150 cycles per line on the corpus.
 
 ## Next
 
