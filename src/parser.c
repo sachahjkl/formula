@@ -39,8 +39,9 @@ static Token_Kind peek(Parser *p) {
 
 static Token_Kind peek_at(Parser *p, u32 ahead) {
     u32 index = p->token + ahead;
-    if (index >= p->source->token_count || index >= p->end_token) return TOKEN_END;
-    return (Token_Kind)p->source->token_kinds[index];
+    Token_Kind result = TOKEN_END;
+    if (index < p->source->token_count && index < p->end_token) result = (Token_Kind)p->source->token_kinds[index];
+    return result;
 }
 
 static bool peek_name(Parser *p, const char *name) {
@@ -79,19 +80,16 @@ static void fail(Parser *p, const char *message) {
 }
 
 static bool accept(Parser *p, Token_Kind kind) {
-    if (peek(p) != kind) return false;
-    p->token++;
-    return true;
+    bool result = peek(p) == kind;
+    if (result) p->token++;
+    return result;
 }
 
 static bool expect(Parser *p, Token_Kind kind, const char *message) {
-    if (p->failed) return false;
-    if (peek(p) != kind) {
-        fail(p, message);
-        return false;
-    }
-    p->token++;
-    return true;
+    bool result = !p->failed && peek(p) == kind;
+    if (result) p->token++;
+    else if (!p->failed) fail(p, message);
+    return result;
 }
 
 static void skip_semicolons(Parser *p) {
@@ -150,13 +148,15 @@ static u32 parse_field_list(Parser *p, Token_Kind close, bool allow_unnamed);
 static u32 parse_procedure(Parser *p, u32 tag_list_mark, bool has_tags);
 
 static u32 parse_expression_list(Parser *p) {
+    u32 result = 0;
     u32 mark = list_begin(p);
     do {
         u32 e = parse_expression(p);
-        if (p->failed) return 0;
-        list_push(p, e);
-    } while (accept(p, TOKEN_COMMA));
-    return list_end(p, mark);
+        if (!p->failed) list_push(p, e);
+    } while (!p->failed && accept(p, TOKEN_COMMA));
+    // A failed list leaves its items on the stack: the parse stops anyway.
+    if (!p->failed) result = list_end(p, mark);
+    return result;
 }
 
 // Arguments of a call and elements of a compound literal: name = value is a
@@ -206,40 +206,42 @@ static bool is_directive_with_expression(Text name) {
 
 // '#' name, then arguments, an expression, or nothing.
 static u32 parse_directive(Parser *p) {
+    u32 result = 0;
     p->token++;
     u32 name = p->token;
-    if (!expect(p, TOKEN_NAME, "expected the name of a directive after '#'")) return 0;
-    Text text = token_text(p->source, name);
-    if (text_equal(text, TEXT("add_context"))) {
-        // #add_context name: T = default, a field of the context.
-        u32 inner = parse_statement(p);
-        if (p->failed) return 0;
-        return node_add(p, NODE_TAGGED, name, inner, 0);
-    }
-    if (is_directive_with_expression(text)) {
-        u32 inner;
-        if (text_equal(text, TEXT("code")) && peek(p) == TOKEN_LEFT_BRACE) {
-            inner = parse_block(p, 0);
-        } else if (text_equal(text, TEXT("simd")) || text_equal(text, TEXT("soa")) || text_equal(text, TEXT("sparse"))) {
-            // A type: #simd[4]f32, and a compound literal after it.
-            inner = parse_type(p);
-        } else if (text_equal(text, TEXT("force_inline")) || text_equal(text, TEXT("force_no_inline"))) {
-            inner = parse_unary(p);
+    if (expect(p, TOKEN_NAME, "expected the name of a directive after '#'")) {
+        Text text = token_text(p->source, name);
+        if (text_equal(text, TEXT("add_context"))) {
+            // #add_context name: T = default, a field of the context.
+            u32 inner = parse_statement(p);
+            if (!p->failed) result = node_add(p, NODE_TAGGED, name, inner, 0);
+        } else if (is_directive_with_expression(text)) {
+            u32 inner;
+            if (text_equal(text, TEXT("code")) && peek(p) == TOKEN_LEFT_BRACE) {
+                inner = parse_block(p, 0);
+            } else if (text_equal(text, TEXT("simd")) || text_equal(text, TEXT("soa")) || text_equal(text, TEXT("sparse"))) {
+                // A type: #simd[4]f32, and a compound literal after it.
+                inner = parse_type(p);
+            } else if (text_equal(text, TEXT("force_inline")) || text_equal(text, TEXT("force_no_inline"))) {
+                inner = parse_unary(p);
+            } else {
+                inner = parse_expression(p);
+            }
+            if (!p->failed) result = node_add(p, NODE_TAGGED, name, inner, 0);
         } else {
-            inner = parse_expression(p);
+            u32 arguments = 0;
+            if (peek(p) == TOKEN_LEFT_PARENTHESIS) {
+                p->token++;
+                arguments = parse_element_list(p, TOKEN_RIGHT_PARENTHESIS);
+            }
+            result = node_add(p, NODE_DIRECTIVE, name, arguments, 0);
         }
-        if (p->failed) return 0;
-        return node_add(p, NODE_TAGGED, name, inner, 0);
     }
-    u32 arguments = 0;
-    if (peek(p) == TOKEN_LEFT_PARENTHESIS) {
-        p->token++;
-        arguments = parse_element_list(p, TOKEN_RIGHT_PARENTHESIS);
-    }
-    return node_add(p, NODE_DIRECTIVE, name, arguments, 0);
+    return result;
 }
 
 static u32 parse_struct_type(Parser *p) {
+    u32 result = 0;
     u32 token = p->token++;
     u32 flags = 0;
     u32 polymorphic = 0;
@@ -248,38 +250,49 @@ static u32 parse_struct_type(Parser *p) {
         p->token++;
         polymorphic = parse_field_list(p, TOKEN_RIGHT_PARENTHESIS, false);
     }
+    // An error in a directive ends the record at once. An error in the
+    // parameters does not: the where clause is parsed, then '{' fails.
+    bool stop = false;
     while (peek(p) == TOKEN_HASH && !p->failed) {
         p->token++;
         u32 name = p->token;
-        if (!expect(p, TOKEN_NAME, "expected the name of a directive")) return 0;
-        Text text = token_text(p->source, name);
-        if (text_equal(text, TEXT("packed"))) flags |= STRUCT_PACKED;
-        else if (text_equal(text, TEXT("raw_union"))) flags |= STRUCT_RAW_UNION;
-        else if (text_equal(text, TEXT("align"))) {
-            if (!expect(p, TOKEN_LEFT_PARENTHESIS, "expected '(' after #align")) return 0;
-            align = parse_expression(p);
-            if (!expect(p, TOKEN_RIGHT_PARENTHESIS, "expected ')'")) return 0;
-        } else {
-            fail_at(p, name, "a record knows #packed, #raw_union and #align");
-            return 0;
+        if (expect(p, TOKEN_NAME, "expected the name of a directive")) {
+            Text text = token_text(p->source, name);
+            if (text_equal(text, TEXT("packed"))) flags |= STRUCT_PACKED;
+            else if (text_equal(text, TEXT("raw_union"))) flags |= STRUCT_RAW_UNION;
+            else if (text_equal(text, TEXT("align"))) {
+                if (expect(p, TOKEN_LEFT_PARENTHESIS, "expected '(' after #align")) {
+                    align = parse_expression(p);
+                    expect(p, TOKEN_RIGHT_PARENTHESIS, "expected ')'");
+                }
+            } else {
+                fail_at(p, name, "a record knows #packed, #raw_union and #align");
+            }
+        }
+        stop = p->failed;
+    }
+    if (!stop) {
+        u32 where_mark = list_begin(p);
+        if (accept(p, TOKEN_WHERE)) {
+            do {
+                list_push(p, parse_binary(p, 1));
+            } while (!p->failed && accept(p, TOKEN_COMMA));
+        }
+        u32 where = list_end(p, where_mark);
+        skip_semicolons(p);
+        if (expect(p, TOKEN_LEFT_BRACE, "expected '{' to start the fields")) {
+            u32 fields = parse_field_list(p, TOKEN_RIGHT_BRACE, false);
+            if (!p->failed) {
+                u32 fields_record[5] = {flags, polymorphic, where, fields, align};
+                result = node_add(p, NODE_STRUCT_TYPE, token, record(p, 5, fields_record), 0);
+            }
         }
     }
-    u32 where_mark = list_begin(p);
-    if (accept(p, TOKEN_WHERE)) {
-        do {
-            list_push(p, parse_binary(p, 1));
-        } while (!p->failed && accept(p, TOKEN_COMMA));
-    }
-    u32 where = list_end(p, where_mark);
-    skip_semicolons(p);
-    if (!expect(p, TOKEN_LEFT_BRACE, "expected '{' to start the fields")) return 0;
-    u32 fields = parse_field_list(p, TOKEN_RIGHT_BRACE, false);
-    if (p->failed) return 0;
-    u32 fields_record[5] = {flags, polymorphic, where, fields, align};
-    return node_add(p, NODE_STRUCT_TYPE, token, record(p, 5, fields_record), 0);
+    return result;
 }
 
 static u32 parse_union_type(Parser *p) {
+    u32 result = 0;
     u32 token = p->token++;
     u32 flags = 0;
     u32 polymorphic = 0;
@@ -288,101 +301,114 @@ static u32 parse_union_type(Parser *p) {
         p->token++;
         polymorphic = parse_field_list(p, TOKEN_RIGHT_PARENTHESIS, false);
     }
+    // An error in a directive ends the union at once. An error in the
+    // parameters does not: the where clause is parsed, then '{' fails.
+    bool stop = false;
     while (peek(p) == TOKEN_HASH && !p->failed) {
         p->token++;
         u32 name = p->token;
-        if (!expect(p, TOKEN_NAME, "expected the name of a directive")) return 0;
-        Text text = token_text(p->source, name);
-        if (text_equal(text, TEXT("no_nil"))) flags |= UNION_NO_NIL;
-        else if (text_equal(text, TEXT("shared_nil"))) flags |= UNION_SHARED_NIL;
-        else if (text_equal(text, TEXT("align"))) {
-            if (!expect(p, TOKEN_LEFT_PARENTHESIS, "expected '(' after #align")) return 0;
-            align = parse_expression(p);
-            if (!expect(p, TOKEN_RIGHT_PARENTHESIS, "expected ')'")) return 0;
-        } else {
-            fail_at(p, name, "a union knows #no_nil, #shared_nil and #align");
-            return 0;
+        if (expect(p, TOKEN_NAME, "expected the name of a directive")) {
+            Text text = token_text(p->source, name);
+            if (text_equal(text, TEXT("no_nil"))) flags |= UNION_NO_NIL;
+            else if (text_equal(text, TEXT("shared_nil"))) flags |= UNION_SHARED_NIL;
+            else if (text_equal(text, TEXT("align"))) {
+                if (expect(p, TOKEN_LEFT_PARENTHESIS, "expected '(' after #align")) {
+                    align = parse_expression(p);
+                    expect(p, TOKEN_RIGHT_PARENTHESIS, "expected ')'");
+                }
+            } else {
+                fail_at(p, name, "a union knows #no_nil, #shared_nil and #align");
+            }
+        }
+        stop = p->failed;
+    }
+    if (!stop) {
+        u32 where_mark = list_begin(p);
+        if (accept(p, TOKEN_WHERE)) {
+            do {
+                list_push(p, parse_binary(p, 1));
+            } while (!p->failed && accept(p, TOKEN_COMMA));
+        }
+        u32 where = list_end(p, where_mark);
+        skip_semicolons(p);
+        if (expect(p, TOKEN_LEFT_BRACE, "expected '{' to start the variants")) {
+            u32 mark = list_begin(p);
+            for (;;) {
+                skip_semicolons(p);
+                if (peek(p) == TOKEN_RIGHT_BRACE || p->failed) break;
+                list_push(p, parse_type(p));
+                skip_semicolons(p);
+                if (!accept(p, TOKEN_COMMA)) break;
+            }
+            u32 variants = list_end(p, mark);
+            skip_semicolons(p);
+            if (expect(p, TOKEN_RIGHT_BRACE, "expected ',' or '}'")) {
+                u32 fields_record[5] = {flags, polymorphic, where, variants, align};
+                result = node_add(p, NODE_UNION_TYPE, token, record(p, 5, fields_record), 0);
+            }
         }
     }
-    u32 where_mark = list_begin(p);
-    if (accept(p, TOKEN_WHERE)) {
-        do {
-            list_push(p, parse_binary(p, 1));
-        } while (!p->failed && accept(p, TOKEN_COMMA));
-    }
-    u32 where = list_end(p, where_mark);
-    skip_semicolons(p);
-    if (!expect(p, TOKEN_LEFT_BRACE, "expected '{' to start the variants")) return 0;
-    u32 mark = list_begin(p);
-    for (;;) {
-        skip_semicolons(p);
-        if (peek(p) == TOKEN_RIGHT_BRACE || p->failed) break;
-        list_push(p, parse_type(p));
-        skip_semicolons(p);
-        if (!accept(p, TOKEN_COMMA)) break;
-    }
-    u32 variants = list_end(p, mark);
-    skip_semicolons(p);
-    if (!expect(p, TOKEN_RIGHT_BRACE, "expected ',' or '}'")) return 0;
-    u32 fields_record[5] = {flags, polymorphic, where, variants, align};
-    return node_add(p, NODE_UNION_TYPE, token, record(p, 5, fields_record), 0);
+    return result;
 }
 
 static u32 parse_enum_type(Parser *p) {
+    u32 result = 0;
     u32 token = p->token++;
     u32 backing = 0;
-    if (peek(p) != TOKEN_LEFT_BRACE) {
-        backing = parse_type(p);
-        if (p->failed) return 0;
+    if (peek(p) != TOKEN_LEFT_BRACE) backing = parse_type(p);
+    if (!p->failed) skip_semicolons(p);
+    if (expect(p, TOKEN_LEFT_BRACE, "expected '{' to start the members")) {
+        u32 members = parse_element_list(p, TOKEN_RIGHT_BRACE);
+        result = node_add(p, NODE_ENUM_TYPE, token, backing, members);
     }
-    skip_semicolons(p);
-    if (!expect(p, TOKEN_LEFT_BRACE, "expected '{' to start the members")) return 0;
-    u32 members = parse_element_list(p, TOKEN_RIGHT_BRACE);
-    return node_add(p, NODE_ENUM_TYPE, token, backing, members);
+    return result;
 }
 
 static u32 parse_bit_set_type(Parser *p) {
+    u32 result = 0;
     u32 token = p->token++;
-    if (!expect(p, TOKEN_LEFT_BRACKET, "expected '[' after bit_set")) return 0;
-    p->expression_level++;
-    u32 element = parse_expression(p);
-    u32 backing = 0;
-    if (accept(p, TOKEN_SEMICOLON)) backing = parse_type(p);
-    p->expression_level--;
-    if (!expect(p, TOKEN_RIGHT_BRACKET, "expected ']' to close the bit set")) return 0;
-    return node_add(p, NODE_BIT_SET_TYPE, token, element, backing);
+    if (expect(p, TOKEN_LEFT_BRACKET, "expected '[' after bit_set")) {
+        p->expression_level++;
+        u32 element = parse_expression(p);
+        u32 backing = 0;
+        if (accept(p, TOKEN_SEMICOLON)) backing = parse_type(p);
+        p->expression_level--;
+        if (expect(p, TOKEN_RIGHT_BRACKET, "expected ']' to close the bit set")) result = node_add(p, NODE_BIT_SET_TYPE, token, element, backing);
+    }
+    return result;
 }
 
 // '[' starts an array, a slice, a multi-pointer, or an enumerated array.
 static u32 parse_bracket_type(Parser *p) {
+    u32 result = 0;
     u32 token = p->token++;
     if (accept(p, TOKEN_RIGHT_BRACKET)) {
         u32 element = parse_type(p);
-        return node_add(p, NODE_SLICE_TYPE, token, element, 0);
-    }
-    if (peek(p) == TOKEN_CARET && peek_at(p, 1) == TOKEN_RIGHT_BRACKET) {
+        result = node_add(p, NODE_SLICE_TYPE, token, element, 0);
+    } else if (peek(p) == TOKEN_CARET && peek_at(p, 1) == TOKEN_RIGHT_BRACKET) {
         p->token += 2;
         u32 element = parse_type(p);
-        return node_add(p, NODE_MULTI_POINTER_TYPE, token, element, 0);
-    }
-    if (peek(p) == TOKEN_QUESTION && peek_at(p, 1) == TOKEN_RIGHT_BRACKET) {
+        result = node_add(p, NODE_MULTI_POINTER_TYPE, token, element, 0);
+    } else if (peek(p) == TOKEN_QUESTION && peek_at(p, 1) == TOKEN_RIGHT_BRACKET) {
         p->token += 2;
         u32 element = parse_type(p);
-        return node_add(p, NODE_ARRAY_TYPE, token, 0, element);
-    }
-    if (peek_name(p, "dynamic")) {
+        result = node_add(p, NODE_ARRAY_TYPE, token, 0, element);
+    } else if (peek_name(p, "dynamic")) {
         fail(p, "formula has no [dynamic]T: use Array(T) of the base library, whose procedures take an allocator");
-        return 0;
+    } else {
+        p->expression_level++;
+        u32 count = parse_expression(p);
+        p->expression_level--;
+        if (expect(p, TOKEN_RIGHT_BRACKET, "expected ']' after the count of the array")) {
+            u32 element = parse_type(p);
+            result = node_add(p, NODE_ARRAY_TYPE, token, count, element);
+        }
     }
-    p->expression_level++;
-    u32 count = parse_expression(p);
-    p->expression_level--;
-    if (!expect(p, TOKEN_RIGHT_BRACKET, "expected ']' after the count of the array")) return 0;
-    u32 element = parse_type(p);
-    return node_add(p, NODE_ARRAY_TYPE, token, count, element);
+    return result;
 }
 
 static u32 parse_procedure_type(Parser *p) {
+    u32 result = 0;
     u32 token = p->token++;
     u32 convention = 0;
     if (peek(p) == TOKEN_STRING) convention = p->token++;
@@ -390,36 +416,38 @@ static u32 parse_procedure_type(Parser *p) {
         // proc{a, b}: a group of procedures.
         p->token++;
         u32 list = parse_element_list(p, TOKEN_RIGHT_BRACE);
-        return node_add(p, NODE_PROCEDURE_GROUP, token, list, 0);
-    }
-    if (!expect(p, TOKEN_LEFT_PARENTHESIS, "expected '(' to start the parameters")) return 0;
-    u32 parameters = parse_field_list(p, TOKEN_RIGHT_PARENTHESIS, true);
-    if (p->failed) return 0;
-    u32 results = 0;
-    u32 flags = 0;
-    if (accept(p, TOKEN_ARROW)) {
-        if (accept(p, TOKEN_NOT)) {
-            flags |= PROCEDURE_DIVERGING;
+        result = node_add(p, NODE_PROCEDURE_GROUP, token, list, 0);
+    } else if (expect(p, TOKEN_LEFT_PARENTHESIS, "expected '(' to start the parameters")) {
+        u32 parameters = parse_field_list(p, TOKEN_RIGHT_PARENTHESIS, true);
+        u32 results = 0;
+        u32 flags = 0;
+        if (!p->failed && accept(p, TOKEN_ARROW)) {
+            if (accept(p, TOKEN_NOT)) {
+                flags |= PROCEDURE_DIVERGING;
+                results = empty_list(p);
+            } else if (peek(p) == TOKEN_LEFT_PARENTHESIS) {
+                p->token++;
+                results = parse_field_list(p, TOKEN_RIGHT_PARENTHESIS, true);
+            } else {
+                u32 type_token = p->token;
+                u32 type = parse_type(p);
+                if (!p->failed) {
+                    u32 mark = list_begin(p);
+                    u32 names = empty_list(p);
+                    u32 field_record[5] = {0, names, type, 0, 0};
+                    list_push(p, node_add(p, NODE_FIELD, type_token, record(p, 5, field_record), 0));
+                    results = list_end(p, mark);
+                }
+            }
+        } else if (!p->failed) {
             results = empty_list(p);
-        } else if (peek(p) == TOKEN_LEFT_PARENTHESIS) {
-            p->token++;
-            results = parse_field_list(p, TOKEN_RIGHT_PARENTHESIS, true);
-        } else {
-            u32 type_token = p->token;
-            u32 type = parse_type(p);
-            if (p->failed) return 0;
-            u32 mark = list_begin(p);
-            u32 names = empty_list(p);
-            u32 field_record[5] = {0, names, type, 0, 0};
-            list_push(p, node_add(p, NODE_FIELD, type_token, record(p, 5, field_record), 0));
-            results = list_end(p, mark);
         }
-    } else {
-        results = empty_list(p);
+        if (!p->failed) {
+            u32 type_record[4] = {convention, parameters, results, flags};
+            result = node_add(p, NODE_PROCEDURE_TYPE, token, record(p, 4, type_record), 0);
+        }
     }
-    if (p->failed) return 0;
-    u32 type_record[4] = {convention, parameters, results, flags};
-    return node_add(p, NODE_PROCEDURE_TYPE, token, record(p, 4, type_record), 0);
+    return result;
 }
 
 // A procedure type, then the tags, the where clauses and the body: a literal.
@@ -429,66 +457,74 @@ static u32 parse_procedure(Parser *p, u32 tag_list_mark, bool has_tags) {
     // The nodes of the procedure are the ones made from here to its own node.
     u32 first_node = p->ranged ? p->node_next : p->source->node_count;
     u32 type = parse_procedure_type(p);
-    if (p->failed || p->source->node_kinds[type] == NODE_PROCEDURE_GROUP) return type;
-    u32 mark = has_tags ? tag_list_mark : list_begin(p);
-    while (peek(p) == TOKEN_HASH && !p->failed) {
-        p->token++;
-        u32 name = p->token;
-        if (!expect(p, TOKEN_NAME, "expected the name of a tag")) return 0;
-        list_push(p, node_add(p, NODE_DIRECTIVE, name, 0, 0));
+    // A type that failed, or a group of procedures, is the result as it is.
+    bool literal = !p->failed && p->source->node_kinds[type] != NODE_PROCEDURE_GROUP;
+    u32 result = literal ? 0 : type;
+    u32 tags = 0;
+    u32 where = 0;
+    if (literal) {
+        u32 mark = has_tags ? tag_list_mark : list_begin(p);
+        while (peek(p) == TOKEN_HASH && !p->failed) {
+            p->token++;
+            u32 name = p->token;
+            if (expect(p, TOKEN_NAME, "expected the name of a tag")) list_push(p, node_add(p, NODE_DIRECTIVE, name, 0, 0));
+        }
+        if (!p->failed) tags = list_end(p, mark);
     }
-    u32 tags = list_end(p, mark);
-    u32 where_mark = list_begin(p);
-    if (accept(p, TOKEN_WHERE)) {
-        do {
-            list_push(p, parse_binary(p, 1));
-        } while (!p->failed && accept(p, TOKEN_COMMA));
+    if (literal && !p->failed) {
+        u32 where_mark = list_begin(p);
+        if (accept(p, TOKEN_WHERE)) {
+            do {
+                list_push(p, parse_binary(p, 1));
+            } while (!p->failed && accept(p, TOKEN_COMMA));
+        }
+        where = list_end(p, where_mark);
     }
-    u32 where = list_end(p, where_mark);
-    if (p->failed) return 0;
-    u32 body = 0;
-    if (peek(p) == TOKEN_UNDEFINED) {
+    if (literal && !p->failed && peek(p) == TOKEN_UNDEFINED) {
         // A declaration with no body: the build binds it to an import.
         p->token++;
         u32 fields[4] = {0, tags, where, first_node};
-        return node_add(p, NODE_PROCEDURE, token, type, record(p, 4, fields));
-    }
-    // Odin allows a new line before the body when a where clause ends the line.
-    if (list_count(p->source, where) > 0) skip_semicolons(p);
-    if (peek(p) != TOKEN_LEFT_BRACE || (p->expression_level < 0 && list_count(p->source, where) == 0 && list_count(p->source, tags) == 0 && false)) {
-        if (list_count(p->source, tags) > 0 || list_count(p->source, where) > 0) {
-            fail(p, "expected the body of the procedure");
-            return 0;
+        result = node_add(p, NODE_PROCEDURE, token, type, record(p, 4, fields));
+    } else if (literal && !p->failed) {
+        // Odin allows a new line before the body when a where clause ends the line.
+        if (list_count(p->source, where) > 0) skip_semicolons(p);
+        if (peek(p) != TOKEN_LEFT_BRACE || (p->expression_level < 0 && list_count(p->source, where) == 0 && list_count(p->source, tags) == 0 && false)) {
+            if (list_count(p->source, tags) > 0 || list_count(p->source, where) > 0) fail(p, "expected the body of the procedure");
+            else result = type;
+        } else {
+            u32 body = parse_block(p, 0);
+            if (!p->failed) {
+                u32 fields[4] = {body, tags, where, first_node};
+                result = node_add(p, NODE_PROCEDURE, token, type, record(p, 4, fields));
+            }
         }
-        return type;
     }
-    body = parse_block(p, 0);
-    if (p->failed) return 0;
-    u32 fields[4] = {body, tags, where, first_node};
-    return node_add(p, NODE_PROCEDURE, token, type, record(p, 4, fields));
+    return result;
 }
 
 static u32 parse_operand(Parser *p) {
+    u32 result = 0;
     u32 token = p->token;
     switch (peek(p)) {
     case TOKEN_NAME:
         p->token++;
         if (text_equal(token_text(p->source, token), TEXT("map")) && peek(p) == TOKEN_LEFT_BRACKET) {
             fail_at(p, token, "formula has no map type: use Map(K, V) of the base library, whose procedures take an allocator");
-            return 0;
+        } else {
+            result = node_add(p, NODE_NAME, token, 0, 0);
         }
-        return node_add(p, NODE_NAME, token, 0, 0);
-    case TOKEN_INTEGER: p->token++; return node_add(p, NODE_INTEGER, token, 0, 0);
-    case TOKEN_FLOAT: p->token++; return node_add(p, NODE_FLOAT, token, 0, 0);
-    case TOKEN_RUNE: p->token++; return node_add(p, NODE_RUNE, token, 0, 0);
-    case TOKEN_STRING: p->token++; return node_add(p, NODE_STRING, token, 0, 0);
-    case TOKEN_UNDEFINED: p->token++; return node_add(p, NODE_UNDEFINED, token, 0, 0);
-    case TOKEN_CONTEXT: p->token++; return node_add(p, NODE_CONTEXT, token, 0, 0);
+        break;
+    case TOKEN_INTEGER: p->token++; result = node_add(p, NODE_INTEGER, token, 0, 0); break;
+    case TOKEN_FLOAT: p->token++; result = node_add(p, NODE_FLOAT, token, 0, 0); break;
+    case TOKEN_RUNE: p->token++; result = node_add(p, NODE_RUNE, token, 0, 0); break;
+    case TOKEN_STRING: p->token++; result = node_add(p, NODE_STRING, token, 0, 0); break;
+    case TOKEN_UNDEFINED: p->token++; result = node_add(p, NODE_UNDEFINED, token, 0, 0); break;
+    case TOKEN_CONTEXT: p->token++; result = node_add(p, NODE_CONTEXT, token, 0, 0); break;
     case TOKEN_PERIOD: {
         p->token++;
         u32 name = p->token;
-        if (!expect(p, TOKEN_NAME, "expected a name after '.'")) return 0;
-        return node_add(p, NODE_IMPLICIT_SELECTOR, name, 0, 0);
+        if (expect(p, TOKEN_NAME, "expected a name after '.'")) result = node_add(p, NODE_IMPLICIT_SELECTOR, name, 0, 0);
+        break;
     }
     case TOKEN_LEFT_PARENTHESIS: {
         p->token++;
@@ -497,54 +533,62 @@ static u32 parse_operand(Parser *p) {
         if (p->expression_level < 1) p->expression_level = 1;
         u32 inner = parse_expression(p);
         p->expression_level = saved - 1;
-        if (!expect(p, TOKEN_RIGHT_PARENTHESIS, "expected ')' to close this expression")) return 0;
-        return inner;
+        if (expect(p, TOKEN_RIGHT_PARENTHESIS, "expected ')' to close this expression")) result = inner;
+        break;
     }
     case TOKEN_LEFT_BRACE: {
         // A compound literal whose type comes from its place.
         p->token++;
         u32 elements = parse_element_list(p, TOKEN_RIGHT_BRACE);
-        return node_add(p, NODE_COMPOUND, token, 0, elements);
+        result = node_add(p, NODE_COMPOUND, token, 0, elements);
+        break;
     }
-    case TOKEN_PROC: return parse_procedure(p, 0, false);
-    case TOKEN_STRUCT: return parse_struct_type(p);
-    case TOKEN_UNION: return parse_union_type(p);
-    case TOKEN_ENUM: return parse_enum_type(p);
-    case TOKEN_BIT_SET: return parse_bit_set_type(p);
-    case TOKEN_LEFT_BRACKET: return parse_bracket_type(p);
+    case TOKEN_PROC: result = parse_procedure(p, 0, false); break;
+    case TOKEN_STRUCT: result = parse_struct_type(p); break;
+    case TOKEN_UNION: result = parse_union_type(p); break;
+    case TOKEN_ENUM: result = parse_enum_type(p); break;
+    case TOKEN_BIT_SET: result = parse_bit_set_type(p); break;
+    case TOKEN_LEFT_BRACKET: result = parse_bracket_type(p); break;
     case TOKEN_CARET: {
         p->token++;
         u32 element = parse_type(p);
-        return node_add(p, NODE_POINTER_TYPE, token, element, 0);
+        result = node_add(p, NODE_POINTER_TYPE, token, element, 0);
+        break;
     }
     case TOKEN_DISTINCT: {
         p->token++;
         u32 inner = parse_type(p);
-        return node_add(p, NODE_DISTINCT_TYPE, token, inner, 0);
+        result = node_add(p, NODE_DISTINCT_TYPE, token, inner, 0);
+        break;
     }
     case TOKEN_DOLLAR: {
         p->token++;
         u32 name = p->token;
-        if (!expect(p, TOKEN_NAME, "expected a name after '$'")) return 0;
-        u32 specialisation = 0;
-        if (accept(p, TOKEN_SLASH)) specialisation = parse_type(p);
-        return node_add(p, NODE_POLYMORPHIC_TYPE, name, specialisation, 0);
+        if (expect(p, TOKEN_NAME, "expected a name after '$'")) {
+            u32 specialisation = 0;
+            if (accept(p, TOKEN_SLASH)) specialisation = parse_type(p);
+            result = node_add(p, NODE_POLYMORPHIC_TYPE, name, specialisation, 0);
+        }
+        break;
     }
     case TOKEN_TYPEID: {
         p->token++;
         u32 specialisation = 0;
         if (accept(p, TOKEN_SLASH)) specialisation = parse_type(p);
-        return node_add(p, NODE_TYPEID_TYPE, token, specialisation, 0);
+        result = node_add(p, NODE_TYPEID_TYPE, token, specialisation, 0);
+        break;
     }
-    case TOKEN_HASH: return parse_directive(p);
+    case TOKEN_HASH: result = parse_directive(p); break;
     default:
         fail(p, "expected an expression");
-        return 0;
+        break;
     }
+    return result;
 }
 
 // The kinds of operand after which '{' starts a compound literal.
 static bool takes_compound(Source *s, u32 node) {
+    bool result = false;
     switch ((Node_Kind)s->node_kinds[node]) {
     case NODE_NAME:
     case NODE_SELECTOR:
@@ -556,16 +600,20 @@ static bool takes_compound(Source *s, u32 node) {
     case NODE_BIT_SET_TYPE:
     case NODE_TAGGED:
     case NODE_CALL: // Pair(int){...}: a polymorphic record
-        return true;
+        result = true;
+        break;
     default:
-        return false;
+        break;
     }
+    return result;
 }
 
 static u32 parse_postfix(Parser *p, u32 operand) {
     Source *s = p->source;
-    for (;;) {
-        if (p->failed) return 0;
+    // The loop ends at the first token that does not continue the operand,
+    // or at the first error, which makes the result 0.
+    bool more = true;
+    while (more && !p->failed) {
         u32 token = p->token;
         switch (peek(p)) {
         case TOKEN_LEFT_PARENTHESIS: {
@@ -583,13 +631,13 @@ static u32 parse_postfix(Parser *p, u32 operand) {
                 u32 high = 0;
                 if (peek(p) != TOKEN_RIGHT_BRACKET) high = parse_expression(p);
                 p->expression_level--;
-                if (!expect(p, TOKEN_RIGHT_BRACKET, "expected ']' to close the slice")) return 0;
-                u32 fields[3] = {operand, low, high};
-                operand = node_add(p, NODE_SLICE, token, record(p, 3, fields), 0);
+                if (expect(p, TOKEN_RIGHT_BRACKET, "expected ']' to close the slice")) {
+                    u32 fields[3] = {operand, low, high};
+                    operand = node_add(p, NODE_SLICE, token, record(p, 3, fields), 0);
+                }
             } else {
                 p->expression_level--;
-                if (!expect(p, TOKEN_RIGHT_BRACKET, "expected ']' to close the index")) return 0;
-                operand = node_add(p, NODE_INDEX, token, operand, low);
+                if (expect(p, TOKEN_RIGHT_BRACKET, "expected ']' to close the index")) operand = node_add(p, NODE_INDEX, token, operand, low);
             }
             break;
         }
@@ -597,14 +645,12 @@ static u32 parse_postfix(Parser *p, u32 operand) {
             p->token++;
             if (accept(p, TOKEN_LEFT_PARENTHESIS)) {
                 u32 type = parse_type(p);
-                if (!expect(p, TOKEN_RIGHT_PARENTHESIS, "expected ')' after the type of the assertion")) return 0;
-                operand = node_add(p, NODE_TYPE_ASSERTION, token, operand, type);
+                if (expect(p, TOKEN_RIGHT_PARENTHESIS, "expected ')' after the type of the assertion")) operand = node_add(p, NODE_TYPE_ASSERTION, token, operand, type);
             } else if (accept(p, TOKEN_QUESTION)) {
                 operand = node_add(p, NODE_TYPE_ASSERTION, token, operand, 0);
             } else {
                 u32 name = p->token;
-                if (!expect(p, TOKEN_NAME, "expected a name after '.'")) return 0;
-                operand = node_add(p, NODE_SELECTOR, name, operand, 0);
+                if (expect(p, TOKEN_NAME, "expected a name after '.'")) operand = node_add(p, NODE_SELECTOR, name, operand, 0);
             }
             break;
         }
@@ -629,16 +675,21 @@ static u32 parse_postfix(Parser *p, u32 operand) {
                 p->token++;
                 u32 elements = parse_element_list(p, TOKEN_RIGHT_BRACE);
                 operand = node_add(p, NODE_COMPOUND, token, operand, elements);
-                break;
+            } else {
+                more = false;
             }
-            return operand;
+            break;
         default:
-            return operand;
+            more = false;
+            break;
         }
     }
+    u32 result = p->failed ? 0 : operand;
+    return result;
 }
 
 static u32 parse_unary(Parser *p) {
+    u32 result = 0;
     u32 token = p->token;
     switch (peek(p)) {
     case TOKEN_PLUS:
@@ -647,64 +698,80 @@ static u32 parse_unary(Parser *p) {
     case TOKEN_TILDE: {
         p->token++;
         u32 operand = parse_unary(p);
-        return node_add(p, NODE_UNARY, token, operand, 0);
+        result = node_add(p, NODE_UNARY, token, operand, 0);
+        break;
     }
     case TOKEN_AND: {
         p->token++;
         u32 operand = parse_unary(p);
-        return node_add(p, NODE_ADDRESS, token, operand, 0);
+        result = node_add(p, NODE_ADDRESS, token, operand, 0);
+        break;
     }
     case TOKEN_CAST:
     case TOKEN_TRANSMUTE: {
         p->token++;
-        if (!expect(p, TOKEN_LEFT_PARENTHESIS, "expected '(' and a type")) return 0;
-        u32 type = parse_type(p);
-        if (!expect(p, TOKEN_RIGHT_PARENTHESIS, "expected ')' after the type")) return 0;
-        u32 value = parse_unary(p);
-        return node_add(p, NODE_CAST, token, type, value);
+        if (expect(p, TOKEN_LEFT_PARENTHESIS, "expected '(' and a type")) {
+            u32 type = parse_type(p);
+            if (expect(p, TOKEN_RIGHT_PARENTHESIS, "expected ')' after the type")) {
+                u32 value = parse_unary(p);
+                result = node_add(p, NODE_CAST, token, type, value);
+            }
+        }
+        break;
     }
     case TOKEN_AUTO_CAST: {
         p->token++;
         u32 value = parse_unary(p);
-        return node_add(p, NODE_AUTO_CAST, token, value, 0);
+        result = node_add(p, NODE_AUTO_CAST, token, value, 0);
+        break;
     }
     default: {
         u32 operand = parse_operand(p);
-        return parse_postfix(p, operand);
+        result = parse_postfix(p, operand);
+        break;
     }
     }
+    return result;
 }
 
 static int binary_precedence(Token_Kind kind) {
+    int result = 0;
     switch (kind) {
     case TOKEN_QUESTION:
     case TOKEN_IF:
     case TOKEN_WHEN:
     case TOKEN_OR_ELSE:
-        return 1;
+        result = 1;
+        break;
     case TOKEN_ELLIPSIS:
     case TOKEN_RANGE_HALF:
     case TOKEN_RANGE_FULL:
-        return 2;
+        result = 2;
+        break;
     case TOKEN_OR_OR:
-        return 3;
+        result = 3;
+        break;
     case TOKEN_AND_AND:
-        return 4;
+        result = 4;
+        break;
     case TOKEN_EQUAL_EQUAL:
     case TOKEN_NOT_EQUAL:
     case TOKEN_LESS:
     case TOKEN_GREATER:
     case TOKEN_LESS_EQUAL:
     case TOKEN_GREATER_EQUAL:
-        return 5;
+        result = 5;
+        break;
     case TOKEN_IN:
     case TOKEN_NOT_IN:
-        return 6;
+        result = 6;
+        break;
     case TOKEN_PLUS:
     case TOKEN_MINUS:
     case TOKEN_OR:
     case TOKEN_TILDE:
-        return 7;
+        result = 7;
+        break;
     case TOKEN_STAR:
     case TOKEN_SLASH:
     case TOKEN_PERCENT:
@@ -713,10 +780,12 @@ static int binary_precedence(Token_Kind kind) {
     case TOKEN_AND_NOT:
     case TOKEN_SHIFT_LEFT:
     case TOKEN_SHIFT_RIGHT:
-        return 8;
+        result = 8;
+        break;
     default:
-        return 0;
+        break;
     }
+    return result;
 }
 
 static u32 parse_binary(Parser *p, int precedence) {
@@ -728,16 +797,22 @@ static u32 parse_binary(Parser *p, int precedence) {
         u32 operator_token = p->token++;
         if (kind == TOKEN_QUESTION) {
             u32 then_value = parse_expression(p);
-            if (!expect(p, TOKEN_COLON, "expected ':' in the ternary expression")) return 0;
-            u32 else_value = parse_binary(p, 0);
-            u32 fields[3] = {left, then_value, else_value};
-            left = node_add(p, NODE_TERNARY, operator_token, record(p, 3, fields), 0);
+            if (expect(p, TOKEN_COLON, "expected ':' in the ternary expression")) {
+                u32 else_value = parse_binary(p, 0);
+                u32 fields[3] = {left, then_value, else_value};
+                left = node_add(p, NODE_TERNARY, operator_token, record(p, 3, fields), 0);
+            } else {
+                left = 0;
+            }
         } else if (kind == TOKEN_IF || kind == TOKEN_WHEN) {
             u32 condition = parse_binary(p, 0);
-            if (!expect(p, TOKEN_ELSE, "expected 'else' in the ternary expression")) return 0;
-            u32 else_value = parse_binary(p, 0);
-            u32 fields[3] = {condition, left, else_value};
-            left = node_add(p, NODE_TERNARY, operator_token, record(p, 3, fields), 0);
+            if (expect(p, TOKEN_ELSE, "expected 'else' in the ternary expression")) {
+                u32 else_value = parse_binary(p, 0);
+                u32 fields[3] = {condition, left, else_value};
+                left = node_add(p, NODE_TERNARY, operator_token, record(p, 3, fields), 0);
+            } else {
+                left = 0;
+            }
         } else if (kind == TOKEN_OR_ELSE) {
             u32 right = parse_binary(p, next);
             left = node_add(p, NODE_OR_ELSE, operator_token, left, right);
@@ -757,13 +832,15 @@ static u32 parse_expression(Parser *p) {
 }
 
 static u32 parse_type(Parser *p) {
-    if (p->failed) return 0;
-    i32 saved = p->expression_level;
-    // In the place of a type, '{' starts a body, never a compound literal.
-    p->expression_level = -1;
-    u32 type = parse_unary(p);
-    p->expression_level = saved;
-    return type;
+    u32 result = 0;
+    if (!p->failed) {
+        i32 saved = p->expression_level;
+        // In the place of a type, '{' starts a body, never a compound literal.
+        p->expression_level = -1;
+        result = parse_unary(p);
+        p->expression_level = saved;
+    }
+    return result;
 }
 
 // A field list: parameters, results, the fields of a record. Each field is
@@ -860,52 +937,57 @@ static u32 parse_field_list(Parser *p, Token_Kind close, bool allow_unnamed) {
     }
     skip_semicolons(p);
     p->expression_level--;
-    if (p->failed) return 0;
-    u32 leftover = p->stack.count - pending;
-    if (leftover > 0) {
-        if (any_named || !allow_unnamed) {
+    u32 result = 0;
+    if (!p->failed) {
+        u32 leftover = p->stack.count - pending;
+        if (leftover > 0 && (any_named || !allow_unnamed)) {
             fail(p, "expected ':' and a type after these names");
-            return 0;
-        }
-        // Types with no names: one field for each.
-        for (u32 i = pending; i < p->stack.count; i++) {
-            u32 type = p->stack.items[i];
-            u32 names = extra_place(p);
-            extra_add(p, 0);
-            u32 fields[5] = {pending_flags, names, type, 0, 0};
-            p->stack.items[i] = node_add(p, NODE_FIELD, s->node_tokens[type], record(p, 5, fields), 0);
+        } else {
+            // Types with no names: one field for each.
+            for (u32 i = pending; i < p->stack.count; i++) {
+                u32 type = p->stack.items[i];
+                u32 names = extra_place(p);
+                extra_add(p, 0);
+                u32 fields[5] = {pending_flags, names, type, 0, 0};
+                p->stack.items[i] = node_add(p, NODE_FIELD, s->node_tokens[type], record(p, 5, fields), 0);
+            }
         }
     }
-    u32 list = list_end(p, mark);
-    if (!expect(p, close, close == TOKEN_RIGHT_PARENTHESIS ? "expected ',' or ')'" : "expected ',' or '}'")) return 0;
-    return list;
+    if (!p->failed) {
+        u32 list = list_end(p, mark);
+        if (expect(p, close, close == TOKEN_RIGHT_PARENTHESIS ? "expected ',' or ')'" : "expected ',' or '}'")) result = list;
+    }
+    return result;
 }
 
 static u32 parse_attribute(Parser *p) {
+    u32 result = 0;
     u32 token = p->token++;
-    u32 elements;
     if (accept(p, TOKEN_LEFT_PARENTHESIS)) {
-        elements = parse_element_list(p, TOKEN_RIGHT_PARENTHESIS);
+        u32 elements = parse_element_list(p, TOKEN_RIGHT_PARENTHESIS);
+        result = node_add(p, NODE_ATTRIBUTE, token, elements, 0);
     } else {
         u32 mark = list_begin(p);
         u32 name = p->token;
-        if (!expect(p, TOKEN_NAME, "expected a name or '(' after '@'")) return 0;
-        list_push(p, node_add(p, NODE_NAME, name, 0, 0));
-        elements = list_end(p, mark);
+        if (expect(p, TOKEN_NAME, "expected a name or '(' after '@'")) {
+            list_push(p, node_add(p, NODE_NAME, name, 0, 0));
+            u32 elements = list_end(p, mark);
+            result = node_add(p, NODE_ATTRIBUTE, token, elements, 0);
+        }
     }
-    return node_add(p, NODE_ATTRIBUTE, token, elements, 0);
+    return result;
 }
 
 // names ':' [type] ['=' values | ':' values]; the names are parsed already.
 static u32 parse_declaration(Parser *p, u32 names, u32 attributes, u32 flags) {
+    u32 result = 0;
     u32 token = p->token;
     u32 type = 0;
-    u32 values;
+    u32 values = 0;
     if (accept(p, TOKEN_COLON_COLON)) {
         flags |= DECLARATION_CONSTANT;
         values = parse_expression_list(p);
-    } else {
-        if (!expect(p, TOKEN_COLON, "expected ':'")) return 0;
+    } else if (expect(p, TOKEN_COLON, "expected ':'")) {
         if (peek(p) != TOKEN_EQUAL && peek(p) != TOKEN_COLON) type = parse_type(p);
         if (accept(p, TOKEN_EQUAL)) {
             values = parse_expression_list(p);
@@ -916,12 +998,15 @@ static u32 parse_declaration(Parser *p, u32 names, u32 attributes, u32 flags) {
             values = empty_list(p);
         }
     }
-    if (p->failed) return 0;
-    u32 fields[5] = {flags, names, type, values, attributes};
-    return node_add(p, NODE_DECLARATION, token, record(p, 5, fields), 0);
+    if (!p->failed) {
+        u32 fields[5] = {flags, names, type, values, attributes};
+        result = node_add(p, NODE_DECLARATION, token, record(p, 5, fields), 0);
+    }
+    return result;
 }
 
 static bool is_assign_operator(Token_Kind kind) {
+    bool result = false;
     switch (kind) {
     case TOKEN_EQUAL:
     case TOKEN_PLUS_EQUAL:
@@ -938,191 +1023,224 @@ static bool is_assign_operator(Token_Kind kind) {
     case TOKEN_SHIFT_RIGHT_EQUAL:
     case TOKEN_AND_AND_EQUAL:
     case TOKEN_OR_OR_EQUAL:
-        return true;
+        result = true;
+        break;
     default:
-        return false;
+        break;
     }
+    return result;
 }
 
 // An expression statement, an assignment or a declaration.
 static u32 parse_simple_statement(Parser *p, u32 attributes, u32 flags) {
+    u32 result = 0;
     u32 token = p->token;
     u32 targets = parse_expression_list(p);
-    if (p->failed) return 0;
     Source *s = p->source;
     Token_Kind kind = peek(p);
-    if (kind == TOKEN_COLON || kind == TOKEN_COLON_COLON) {
-        for (u32 i = 0; i < list_count(s, targets); i++) {
+    if (p->failed) {
+        // The error in the targets is reported: the result stays 0.
+    } else if (kind == TOKEN_COLON || kind == TOKEN_COLON_COLON) {
+        for (u32 i = 0; i < list_count(s, targets) && !p->failed; i++) {
             if (s->node_kinds[list_items(s, targets)[i]] != NODE_NAME) {
                 fail_at(p, s->node_tokens[list_items(s, targets)[i]], "a declaration declares names");
-                return 0;
             }
         }
-        return parse_declaration(p, targets, attributes, flags);
-    }
-    if (attributes != 0 && list_count(s, attributes) > 0) {
+        if (!p->failed) result = parse_declaration(p, targets, attributes, flags);
+    } else if (attributes != 0 && list_count(s, attributes) > 0) {
         fail(p, "an attribute is followed by a declaration");
-        return 0;
-    }
-    if (is_assign_operator(kind)) {
+    } else if (is_assign_operator(kind)) {
         u32 operator_token = p->token++;
         u32 values = parse_expression_list(p);
-        if (p->failed) return 0;
-        return node_add(p, NODE_ASSIGN, operator_token, targets, values);
-    }
-    if (list_count(s, targets) != 1) {
+        if (!p->failed) result = node_add(p, NODE_ASSIGN, operator_token, targets, values);
+    } else if (list_count(s, targets) != 1) {
         fail(p, "expected '=' or ':' after the list");
-        return 0;
+    } else {
+        result = node_add(p, NODE_EXPRESSION_STATEMENT, token, list_items(s, targets)[0], 0);
     }
-    return node_add(p, NODE_EXPRESSION_STATEMENT, token, list_items(s, targets)[0], 0);
+    return result;
 }
 
 // The body of an if, a for, a when: a block, or 'do' and one statement.
 static u32 parse_body(Parser *p, u32 label) {
+    u32 result = 0;
     if (peek(p) == TOKEN_DO) {
         u32 token = p->token++;
         u32 mark = list_begin(p);
         list_push(p, parse_statement(p));
         u32 list = list_end(p, mark);
-        return node_add(p, NODE_BLOCK, token, list, label);
+        result = node_add(p, NODE_BLOCK, token, list, label);
+    } else {
+        result = parse_block(p, label);
     }
-    return parse_block(p, label);
+    return result;
 }
 
 static u32 parse_block(Parser *p, u32 label) {
+    u32 result = 0;
     u32 open = p->token;
-    if (!expect(p, TOKEN_LEFT_BRACE, "expected '{'")) return 0;
-    i32 saved = p->expression_level;
-    p->expression_level = 0;
-    u32 mark = list_begin(p);
-    for (;;) {
-        skip_semicolons(p);
-        if (peek(p) == TOKEN_RIGHT_BRACE || peek(p) == TOKEN_END || p->failed) break;
-        u32 statement = parse_statement(p);
-        if (p->failed) break;
-        list_push(p, statement);
-        if (peek(p) != TOKEN_SEMICOLON && peek(p) != TOKEN_RIGHT_BRACE) {
-            fail(p, "expected the end of the statement");
-            break;
+    if (expect(p, TOKEN_LEFT_BRACE, "expected '{'")) {
+        i32 saved = p->expression_level;
+        p->expression_level = 0;
+        u32 mark = list_begin(p);
+        for (;;) {
+            skip_semicolons(p);
+            if (peek(p) == TOKEN_RIGHT_BRACE || peek(p) == TOKEN_END || p->failed) break;
+            u32 statement = parse_statement(p);
+            if (p->failed) break;
+            list_push(p, statement);
+            if (peek(p) != TOKEN_SEMICOLON && peek(p) != TOKEN_RIGHT_BRACE) {
+                fail(p, "expected the end of the statement");
+                break;
+            }
         }
+        p->expression_level = saved;
+        u32 list = list_end(p, mark);
+        if (expect(p, TOKEN_RIGHT_BRACE, "expected '}' to close the block")) result = node_add(p, NODE_BLOCK, open, list, label);
     }
-    p->expression_level = saved;
-    u32 list = list_end(p, mark);
-    if (!expect(p, TOKEN_RIGHT_BRACE, "expected '}' to close the block")) return 0;
-    return node_add(p, NODE_BLOCK, open, list, label);
+    return result;
 }
 
 static u32 parse_if(Parser *p, u32 label) {
-    u32 token = p->token++;
-    i32 saved = p->expression_level;
-    p->expression_level = -1;
-    u32 init = 0;
-    u32 condition = parse_simple_statement(p, 0, 0);
-    if (accept(p, TOKEN_SEMICOLON)) {
-        init = condition;
-        condition = parse_expression(p);
-    } else if (!p->failed) {
-        Source *s = p->source;
-        if (s->node_kinds[condition] != NODE_EXPRESSION_STATEMENT) {
-            fail(p, "expected a condition");
-            return 0;
-        }
-        condition = s->node_a[condition];
-    }
-    p->expression_level = saved;
-    if (p->failed) return 0;
-    u32 then_body = parse_body(p, 0);
-    u32 else_body = 0;
-    // An else on the next line follows the closing brace of the then block.
-    if (peek(p) == TOKEN_SEMICOLON && peek_at(p, 1) == TOKEN_ELSE) p->token++;
-    if (accept(p, TOKEN_ELSE)) {
-        if (peek(p) == TOKEN_IF || peek(p) == TOKEN_WHEN) {
-            else_body = parse_if(p, 0);
-        } else {
-            else_body = parse_body(p, 0);
-        }
-    }
-    if (p->failed) return 0;
-    u32 fields[5] = {init, condition, then_body, else_body, label};
-    return node_add(p, NODE_IF, token, record(p, 5, fields), 0);
-}
-
-static u32 parse_for(Parser *p, u32 label, u32 flags) {
+    u32 result = 0;
     u32 token = p->token++;
     Source *s = p->source;
     i32 saved = p->expression_level;
     p->expression_level = -1;
     u32 init = 0;
-    u32 condition = 0;
-    u32 post = 0;
-    if (peek(p) == TOKEN_LEFT_BRACE || peek(p) == TOKEN_DO) {
-        p->expression_level = saved;
-        u32 body = parse_body(p, 0);
-        u32 fields[5] = {0, 0, 0, body, label};
-        return node_add(p, NODE_FOR, token, record(p, 5, fields), 0);
+    u32 condition = parse_simple_statement(p, 0, 0);
+    // A head that is not a condition stops the parse with the level of the
+    // head, as the other errors of the head restore it.
+    bool not_condition = false;
+    if (accept(p, TOKEN_SEMICOLON)) {
+        init = condition;
+        condition = parse_expression(p);
+    } else if (!p->failed && s->node_kinds[condition] != NODE_EXPRESSION_STATEMENT) {
+        fail(p, "expected a condition");
+        not_condition = true;
+    } else if (!p->failed) {
+        condition = s->node_a[condition];
     }
-    // for x, i in e; for &x in e; for in e
-    bool is_range = false;
+    if (!not_condition) p->expression_level = saved;
+    if (!p->failed) {
+        u32 then_body = parse_body(p, 0);
+        u32 else_body = 0;
+        // An else on the next line follows the closing brace of the then block.
+        if (peek(p) == TOKEN_SEMICOLON && peek_at(p, 1) == TOKEN_ELSE) p->token++;
+        if (accept(p, TOKEN_ELSE)) {
+            if (peek(p) == TOKEN_IF || peek(p) == TOKEN_WHEN) {
+                else_body = parse_if(p, 0);
+            } else {
+                else_body = parse_body(p, 0);
+            }
+        }
+        if (!p->failed) {
+            u32 fields[5] = {init, condition, then_body, else_body, label};
+            result = node_add(p, NODE_IF, token, record(p, 5, fields), 0);
+        }
+    }
+    return result;
+}
+
+// for x, i in e; for &x in e; for in e: an 'in' before the end of the head.
+static bool for_is_range(Parser *p) {
+    bool result = false;
     for (u32 ahead = 0; ahead < 64; ahead++) {
         Token_Kind k = peek_at(p, ahead);
         if (k == TOKEN_IN) {
-            is_range = true;
+            result = true;
             break;
         }
         if (k == TOKEN_LEFT_BRACE || k == TOKEN_SEMICOLON || k == TOKEN_END || k == TOKEN_DO || k == TOKEN_COLON) break;
     }
-    if (is_range) {
+    return result;
+}
+
+static u32 parse_for(Parser *p, u32 label, u32 flags) {
+    u32 result = 0;
+    u32 token = p->token++;
+    Source *s = p->source;
+    i32 saved = p->expression_level;
+    p->expression_level = -1;
+    if (peek(p) == TOKEN_LEFT_BRACE || peek(p) == TOKEN_DO) {
+        p->expression_level = saved;
+        u32 body = parse_body(p, 0);
+        u32 fields[5] = {0, 0, 0, body, label};
+        result = node_add(p, NODE_FOR, token, record(p, 5, fields), 0);
+    } else if (for_is_range(p)) {
         u32 mark = list_begin(p);
-        while (peek(p) != TOKEN_IN && !p->failed) {
+        // A value that is not a name stops the loop at once, with no 'in'.
+        bool named = true;
+        while (named && peek(p) != TOKEN_IN && !p->failed) {
             u32 value_token = p->token;
             if (accept(p, TOKEN_AND)) flags |= LOOP_REFERENCE;
             u32 name = p->token;
-            if (!expect(p, TOKEN_NAME, "expected the name of a value of the loop")) return 0;
+            named = expect(p, TOKEN_NAME, "expected the name of a value of the loop");
             (void)value_token;
-            list_push(p, node_add(p, NODE_NAME, name, 0, 0));
-            if (!accept(p, TOKEN_COMMA)) break;
-        }
-        u32 values = list_end(p, mark);
-        if (!expect(p, TOKEN_IN, "expected 'in'")) return 0;
-        u32 expression = parse_expression(p);
-        p->expression_level = saved;
-        u32 body = parse_body(p, 0);
-        if (p->failed) return 0;
-        u32 fields[5] = {values, expression, body, label, flags};
-        return node_add(p, NODE_RANGE_FOR, token, record(p, 5, fields), 0);
-    }
-    if (peek(p) != TOKEN_SEMICOLON) {
-        u32 first = parse_simple_statement(p, 0, 0);
-        if (p->failed) return 0;
-        if (peek(p) == TOKEN_SEMICOLON) {
-            init = first;
-        } else {
-            if (s->node_kinds[first] != NODE_EXPRESSION_STATEMENT) {
-                fail(p, "expected a condition");
-                return 0;
+            if (named) {
+                list_push(p, node_add(p, NODE_NAME, name, 0, 0));
+                if (!accept(p, TOKEN_COMMA)) break;
             }
-            condition = s->node_a[first];
+        }
+        if (named) {
+            u32 values = list_end(p, mark);
+            if (expect(p, TOKEN_IN, "expected 'in'")) {
+                u32 expression = parse_expression(p);
+                p->expression_level = saved;
+                u32 body = parse_body(p, 0);
+                if (!p->failed) {
+                    u32 fields[5] = {values, expression, body, label, flags};
+                    result = node_add(p, NODE_RANGE_FOR, token, record(p, 5, fields), 0);
+                }
+            }
+        }
+    } else {
+        u32 init = 0;
+        u32 condition = 0;
+        u32 post = 0;
+        // An error in a part of the head stops the loop at once, with no body.
+        bool stop = false;
+        if (peek(p) != TOKEN_SEMICOLON) {
+            u32 first = parse_simple_statement(p, 0, 0);
+            if (p->failed) {
+                stop = true;
+            } else if (peek(p) == TOKEN_SEMICOLON) {
+                init = first;
+            } else if (s->node_kinds[first] != NODE_EXPRESSION_STATEMENT) {
+                fail(p, "expected a condition");
+                stop = true;
+            } else {
+                condition = s->node_a[first];
+            }
+        }
+        if (!stop && accept(p, TOKEN_SEMICOLON)) {
+            if (peek(p) != TOKEN_SEMICOLON) condition = parse_expression(p);
+            stop = !expect(p, TOKEN_SEMICOLON, "expected ';' after the condition of the loop");
+            if (!stop && peek(p) != TOKEN_LEFT_BRACE && peek(p) != TOKEN_DO) post = parse_simple_statement(p, 0, 0);
+        }
+        if (!stop) {
+            p->expression_level = saved;
+            u32 body = parse_body(p, 0);
+            if (!p->failed) {
+                u32 fields[5] = {init, condition, post, body, label};
+                result = node_add(p, NODE_FOR, token, record(p, 5, fields), 0);
+            }
         }
     }
-    if (accept(p, TOKEN_SEMICOLON)) {
-        if (peek(p) != TOKEN_SEMICOLON) condition = parse_expression(p);
-        if (!expect(p, TOKEN_SEMICOLON, "expected ';' after the condition of the loop")) return 0;
-        if (peek(p) != TOKEN_LEFT_BRACE && peek(p) != TOKEN_DO) post = parse_simple_statement(p, 0, 0);
-    }
-    p->expression_level = saved;
-    u32 body = parse_body(p, 0);
-    if (p->failed) return 0;
-    u32 fields[5] = {init, condition, post, body, label};
-    return node_add(p, NODE_FOR, token, record(p, 5, fields), 0);
+    return result;
 }
 
 static u32 parse_switch(Parser *p, u32 label, u32 flags) {
+    u32 result = 0;
     u32 token = p->token++;
     Source *s = p->source;
     i32 saved = p->expression_level;
     p->expression_level = -1;
     u32 init = 0;
     u32 tag = 0;
+    // An error in the head, at 'case' or at ':' stops the switch at once. An
+    // error in a statement of a case does not: the lists of the switch close.
+    bool stop = false;
     if (peek(p) != TOKEN_LEFT_BRACE) {
         // switch v in x: a switch on the type of a union.
         if (peek(p) == TOKEN_NAME && peek_at(p, 1) == TOKEN_IN) {
@@ -1133,85 +1251,101 @@ static u32 parse_switch(Parser *p, u32 label, u32 flags) {
             flags |= SWITCH_TYPE;
         } else {
             u32 first = parse_simple_statement(p, 0, 0);
-            if (p->failed) return 0;
-            if (accept(p, TOKEN_SEMICOLON)) {
+            if (p->failed) {
+                stop = true;
+            } else if (accept(p, TOKEN_SEMICOLON)) {
                 init = first;
                 if (peek(p) != TOKEN_LEFT_BRACE) tag = parse_expression(p);
+            } else if (s->node_kinds[first] != NODE_EXPRESSION_STATEMENT) {
+                fail(p, "expected the value of the switch");
+                stop = true;
             } else {
-                if (s->node_kinds[first] != NODE_EXPRESSION_STATEMENT) {
-                    fail(p, "expected the value of the switch");
-                    return 0;
-                }
                 tag = s->node_a[first];
             }
         }
     }
-    p->expression_level = saved;
-    if (!expect(p, TOKEN_LEFT_BRACE, "expected '{' to start the cases")) return 0;
+    if (!stop) {
+        p->expression_level = saved;
+        stop = !expect(p, TOKEN_LEFT_BRACE, "expected '{' to start the cases");
+    }
     u32 mark = list_begin(p);
-    for (;;) {
+    while (!stop) {
         skip_semicolons(p);
         if (peek(p) == TOKEN_RIGHT_BRACE || p->failed) break;
         u32 case_token = p->token;
-        if (!expect(p, TOKEN_CASE, "expected 'case'")) return 0;
-        u32 expressions_mark = list_begin(p);
-        if (peek(p) != TOKEN_COLON) {
-            p->expression_level++;
-            do {
-                list_push(p, parse_expression(p));
-            } while (!p->failed && accept(p, TOKEN_COMMA));
-            p->expression_level--;
-        }
-        u32 expressions = list_end(p, expressions_mark);
-        if (!expect(p, TOKEN_COLON, "expected ':' after the case")) return 0;
-        u32 statements_mark = list_begin(p);
-        for (;;) {
-            skip_semicolons(p);
-            if (peek(p) == TOKEN_CASE || peek(p) == TOKEN_RIGHT_BRACE || p->failed) break;
-            list_push(p, parse_statement(p));
-            if (peek(p) != TOKEN_SEMICOLON && peek(p) != TOKEN_RIGHT_BRACE && !p->failed) {
-                fail(p, "expected the end of the statement");
+        stop = !expect(p, TOKEN_CASE, "expected 'case'");
+        u32 expressions = 0;
+        if (!stop) {
+            u32 expressions_mark = list_begin(p);
+            if (peek(p) != TOKEN_COLON) {
+                p->expression_level++;
+                do {
+                    list_push(p, parse_expression(p));
+                } while (!p->failed && accept(p, TOKEN_COMMA));
+                p->expression_level--;
             }
+            expressions = list_end(p, expressions_mark);
+            stop = !expect(p, TOKEN_COLON, "expected ':' after the case");
         }
-        u32 statements = list_end(p, statements_mark);
-        list_push(p, node_add(p, NODE_CASE, case_token, expressions, statements));
+        if (!stop) {
+            u32 statements_mark = list_begin(p);
+            for (;;) {
+                skip_semicolons(p);
+                if (peek(p) == TOKEN_CASE || peek(p) == TOKEN_RIGHT_BRACE || p->failed) break;
+                list_push(p, parse_statement(p));
+                if (peek(p) != TOKEN_SEMICOLON && peek(p) != TOKEN_RIGHT_BRACE && !p->failed) {
+                    fail(p, "expected the end of the statement");
+                }
+            }
+            u32 statements = list_end(p, statements_mark);
+            list_push(p, node_add(p, NODE_CASE, case_token, expressions, statements));
+        }
     }
-    u32 clauses = list_end(p, mark);
-    if (!expect(p, TOKEN_RIGHT_BRACE, "expected '}' to close the switch")) return 0;
-    u32 fields[5] = {init, tag, clauses, label, flags};
-    return node_add(p, NODE_SWITCH, token, record(p, 5, fields), 0);
+    if (!stop) {
+        u32 clauses = list_end(p, mark);
+        if (expect(p, TOKEN_RIGHT_BRACE, "expected '}' to close the switch")) {
+            u32 fields[5] = {init, tag, clauses, label, flags};
+            result = node_add(p, NODE_SWITCH, token, record(p, 5, fields), 0);
+        }
+    }
+    return result;
 }
 
 // A statement that a label or a directive can lead: for, switch, if, a block.
 static u32 parse_labelled(Parser *p, u32 label, u32 flags) {
+    u32 result = 0;
     switch (peek(p)) {
-    case TOKEN_FOR: return parse_for(p, label, flags);
-    case TOKEN_SWITCH: return parse_switch(p, label, flags);
-    case TOKEN_IF: return parse_if(p, label);
-    case TOKEN_LEFT_BRACE: return parse_block(p, label);
+    case TOKEN_FOR: result = parse_for(p, label, flags); break;
+    case TOKEN_SWITCH: result = parse_switch(p, label, flags); break;
+    case TOKEN_IF: result = parse_if(p, label); break;
+    case TOKEN_LEFT_BRACE: result = parse_block(p, label); break;
     default:
         fail(p, "expected 'for', 'switch', 'if' or a block after the label");
-        return 0;
+        break;
     }
+    return result;
 }
 
 static u32 parse_statement(Parser *p) {
+    u32 result = 0;
     u32 token = p->token;
     switch (peek(p)) {
-    case TOKEN_LEFT_BRACE: return parse_block(p, 0);
+    case TOKEN_LEFT_BRACE: result = parse_block(p, 0); break;
     case TOKEN_IF:
-    case TOKEN_WHEN: return parse_if(p, 0);
-    case TOKEN_FOR: return parse_for(p, 0, 0);
-    case TOKEN_SWITCH: return parse_switch(p, 0, 0);
+    case TOKEN_WHEN: result = parse_if(p, 0); break;
+    case TOKEN_FOR: result = parse_for(p, 0, 0); break;
+    case TOKEN_SWITCH: result = parse_switch(p, 0, 0); break;
     case TOKEN_DEFER: {
         p->token++;
         u32 statement = parse_statement(p);
-        return node_add(p, NODE_DEFER, token, statement, 0);
+        result = node_add(p, NODE_DEFER, token, statement, 0);
+        break;
     }
     case TOKEN_RETURN: {
         p->token++;
         u32 values = (peek(p) == TOKEN_SEMICOLON || peek(p) == TOKEN_RIGHT_BRACE) ? empty_list(p) : parse_expression_list(p);
-        return node_add(p, NODE_RETURN, token, values, 0);
+        result = node_add(p, NODE_RETURN, token, values, 0);
+        break;
     }
     case TOKEN_BREAK:
     case TOKEN_CONTINUE:
@@ -1219,15 +1353,18 @@ static u32 parse_statement(Parser *p) {
         p->token++;
         u32 label = 0;
         if (peek(p) == TOKEN_NAME) label = node_add(p, NODE_NAME, p->token++, 0, 0);
-        return node_add(p, NODE_BRANCH, token, label, 0);
+        result = node_add(p, NODE_BRANCH, token, label, 0);
+        break;
     }
     case TOKEN_USING: {
         p->token++;
         if (peek(p) == TOKEN_NAME && (peek_at(p, 1) == TOKEN_COLON || peek_at(p, 1) == TOKEN_COMMA)) {
-            return parse_simple_statement(p, 0, DECLARATION_USING);
+            result = parse_simple_statement(p, 0, DECLARATION_USING);
+        } else {
+            u32 list = parse_expression_list(p);
+            result = node_add(p, NODE_USING, token, list, 0);
         }
-        u32 list = parse_expression_list(p);
-        return node_add(p, NODE_USING, token, list, 0);
+        break;
     }
     case TOKEN_PUSH_CONTEXT: {
         p->token++;
@@ -1245,11 +1382,12 @@ static u32 parse_statement(Parser *p) {
         }
         p->expression_level = saved;
         u32 body = parse_block(p, 0);
-        return node_add(p, NODE_PUSH_CONTEXT, token, value, body);
+        result = node_add(p, NODE_PUSH_CONTEXT, token, value, body);
+        break;
     }
     case TOKEN_IMPORT:
         fail(p, "an import comes at the level of the file");
-        return 0;
+        break;
     case TOKEN_AT: {
         u32 mark = list_begin(p);
         while (peek(p) == TOKEN_AT && !p->failed) {
@@ -1257,68 +1395,68 @@ static u32 parse_statement(Parser *p) {
             skip_semicolons(p);
         }
         u32 attributes = list_end(p, mark);
-        return parse_simple_statement(p, attributes, 0);
+        result = parse_simple_statement(p, attributes, 0);
+        break;
     }
     case TOKEN_HASH: {
         Text name = token_text(p->source, p->token + 1);
         if (text_equal(name, TEXT("partial"))) {
             p->token += 2;
-            if (peek(p) != TOKEN_SWITCH) {
-                fail(p, "#partial comes before a switch");
-                return 0;
-            }
-            return parse_switch(p, 0, SWITCH_PARTIAL);
-        }
-        if (text_equal(name, TEXT("reverse")) || text_equal(name, TEXT("unroll"))) {
+            if (peek(p) != TOKEN_SWITCH) fail(p, "#partial comes before a switch");
+            else result = parse_switch(p, 0, SWITCH_PARTIAL);
+        } else if (text_equal(name, TEXT("reverse")) || text_equal(name, TEXT("unroll"))) {
             p->token += 2;
-            if (peek(p) != TOKEN_FOR) {
-                fail(p, "this directive comes before a for");
-                return 0;
-            }
-            return parse_for(p, 0, text_equal(name, TEXT("reverse")) ? LOOP_REVERSE : LOOP_UNROLL);
-        }
-        if (text_equal(name, TEXT("no_bounds_check")) || text_equal(name, TEXT("bounds_check"))) {
+            if (peek(p) != TOKEN_FOR) fail(p, "this directive comes before a for");
+            else result = parse_for(p, 0, text_equal(name, TEXT("reverse")) ? LOOP_REVERSE : LOOP_UNROLL);
+        } else if (text_equal(name, TEXT("no_bounds_check")) || text_equal(name, TEXT("bounds_check"))) {
             u32 name_token = p->token + 1;
             p->token += 2;
             u32 statement = parse_statement(p);
-            return node_add(p, NODE_TAGGED, name_token, statement, 0);
+            result = node_add(p, NODE_TAGGED, name_token, statement, 0);
+        } else {
+            result = parse_simple_statement(p, 0, 0);
         }
-        return parse_simple_statement(p, 0, 0);
+        break;
     }
-    case TOKEN_NAME:
-        if (peek_at(p, 1) == TOKEN_COLON) {
-            Token_Kind after = peek_at(p, 2);
-            if (after == TOKEN_FOR || after == TOKEN_SWITCH || after == TOKEN_IF || after == TOKEN_LEFT_BRACE) {
-                u32 label = node_add(p, NODE_NAME, p->token, 0, 0);
-                p->token += 2;
-                return parse_labelled(p, label, 0);
-            }
-            if (after == TOKEN_HASH) {
-                Text name = token_text(p->source, p->token + 3);
-                u32 flags = text_equal(name, TEXT("partial")) ? SWITCH_PARTIAL
-                          : text_equal(name, TEXT("reverse")) ? LOOP_REVERSE
-                          : text_equal(name, TEXT("unroll")) ? LOOP_UNROLL : 0;
-                if (flags != 0) {
-                    u32 label = node_add(p, NODE_NAME, p->token, 0, 0);
-                    p->token += 4;
-                    return parse_labelled(p, label, flags);
-                }
-            }
+    case TOKEN_NAME: {
+        // The token after 'name:', or the end when no ':' follows the name.
+        Token_Kind after = peek_at(p, 1) == TOKEN_COLON ? peek_at(p, 2) : TOKEN_END;
+        u32 flags = 0;
+        if (after == TOKEN_HASH) {
+            Text name = token_text(p->source, p->token + 3);
+            flags = text_equal(name, TEXT("partial")) ? SWITCH_PARTIAL
+                  : text_equal(name, TEXT("reverse")) ? LOOP_REVERSE
+                  : text_equal(name, TEXT("unroll")) ? LOOP_UNROLL : 0;
         }
-        return parse_simple_statement(p, 0, 0);
+        if (after == TOKEN_FOR || after == TOKEN_SWITCH || after == TOKEN_IF || after == TOKEN_LEFT_BRACE) {
+            u32 label = node_add(p, NODE_NAME, p->token, 0, 0);
+            p->token += 2;
+            result = parse_labelled(p, label, 0);
+        } else if (flags != 0) {
+            u32 label = node_add(p, NODE_NAME, p->token, 0, 0);
+            p->token += 4;
+            result = parse_labelled(p, label, flags);
+        } else {
+            result = parse_simple_statement(p, 0, 0);
+        }
+        break;
+    }
     default:
-        return parse_simple_statement(p, 0, 0);
+        result = parse_simple_statement(p, 0, 0);
+        break;
     }
+    return result;
 }
 
 static u32 parse_import(Parser *p) {
+    u32 result = 0;
     u32 token = p->token++;
     u32 name = 0;
     if (peek(p) == TOKEN_NAME) name = p->token++ + 1;
     u32 path = p->token;
-    if (!expect(p, TOKEN_STRING, "expected the path of the import as a string")) return 0;
     (void)token;
-    return node_add(p, NODE_IMPORT, path, name, 0);
+    if (expect(p, TOKEN_STRING, "expected the path of the import as a string")) result = node_add(p, NODE_IMPORT, path, name, 0);
+    return result;
 }
 
 bool is_caller_location(Source *s, u32 node) {

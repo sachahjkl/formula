@@ -335,6 +335,7 @@ static u32 byte_find(const u8 *text, u32 i, u32 end, u8 byte) {
 
 // A new line ends a statement after these tokens, as in Odin.
 static bool ends_statement(Token_Kind kind) {
+    bool result = false;
     switch (kind) {
     case TOKEN_NAME:
     case TOKEN_INTEGER:
@@ -356,10 +357,12 @@ static bool ends_statement(Token_Kind kind) {
     case TOKEN_RIGHT_PARENTHESIS:
     case TOKEN_RIGHT_BRACKET:
     case TOKEN_RIGHT_BRACE:
-        return true;
+        result = true;
+        break;
     default:
-        return false;
+        break;
     }
+    return result;
 }
 
 // Where the lexer writes its tokens: the arrays of the source, or the buffer
@@ -387,83 +390,101 @@ static Token_Kind operator_at(const u8 *t, u32 *length) {
     u8 c = t[0];
     u8 n = t[1];
     u8 m = t[2];
-    *length = 1;
+    Token_Kind result = TOKEN_END;
+    u32 size = 1;
     switch (c) {
     case '=':
-        if (n == '=') { *length = 2; return TOKEN_EQUAL_EQUAL; }
-        return TOKEN_EQUAL;
+        if (n == '=') { size = 2; result = TOKEN_EQUAL_EQUAL; }
+        else result = TOKEN_EQUAL;
+        break;
     case '!':
-        if (n == '=') { *length = 2; return TOKEN_NOT_EQUAL; }
-        return TOKEN_NOT;
-    case '#': return TOKEN_HASH;
-    case '@': return TOKEN_AT;
-    case '$': return TOKEN_DOLLAR;
-    case '?': return TOKEN_QUESTION;
-    case '^': return TOKEN_CARET;
+        if (n == '=') { size = 2; result = TOKEN_NOT_EQUAL; }
+        else result = TOKEN_NOT;
+        break;
+    case '#': result = TOKEN_HASH; break;
+    case '@': result = TOKEN_AT; break;
+    case '$': result = TOKEN_DOLLAR; break;
+    case '?': result = TOKEN_QUESTION; break;
+    case '^': result = TOKEN_CARET; break;
     case '+':
-        if (n == '=') { *length = 2; return TOKEN_PLUS_EQUAL; }
-        return TOKEN_PLUS;
+        if (n == '=') { size = 2; result = TOKEN_PLUS_EQUAL; }
+        else result = TOKEN_PLUS;
+        break;
     case '-':
-        if (n == '>') { *length = 2; return TOKEN_ARROW; }
-        if (n == '-' && m == '-') { *length = 3; return TOKEN_UNDEFINED; }
-        if (n == '=') { *length = 2; return TOKEN_MINUS_EQUAL; }
-        return TOKEN_MINUS;
+        if (n == '>') { size = 2; result = TOKEN_ARROW; }
+        else if (n == '-' && m == '-') { size = 3; result = TOKEN_UNDEFINED; }
+        else if (n == '=') { size = 2; result = TOKEN_MINUS_EQUAL; }
+        else result = TOKEN_MINUS;
+        break;
     case '*':
-        if (n == '=') { *length = 2; return TOKEN_STAR_EQUAL; }
-        return TOKEN_STAR;
+        if (n == '=') { size = 2; result = TOKEN_STAR_EQUAL; }
+        else result = TOKEN_STAR;
+        break;
     case '/':
-        if (n == '=') { *length = 2; return TOKEN_SLASH_EQUAL; }
-        return TOKEN_SLASH;
+        if (n == '=') { size = 2; result = TOKEN_SLASH_EQUAL; }
+        else result = TOKEN_SLASH;
+        break;
     case '%':
-        if (n == '%' && m == '=') { *length = 3; return TOKEN_PERCENT_PERCENT_EQUAL; }
-        if (n == '%') { *length = 2; return TOKEN_PERCENT_PERCENT; }
-        if (n == '=') { *length = 2; return TOKEN_PERCENT_EQUAL; }
-        return TOKEN_PERCENT;
+        if (n == '%' && m == '=') { size = 3; result = TOKEN_PERCENT_PERCENT_EQUAL; }
+        else if (n == '%') { size = 2; result = TOKEN_PERCENT_PERCENT; }
+        else if (n == '=') { size = 2; result = TOKEN_PERCENT_EQUAL; }
+        else result = TOKEN_PERCENT;
+        break;
     case '&':
-        if (n == '~' && m == '=') { *length = 3; return TOKEN_AND_NOT_EQUAL; }
-        if (n == '~') { *length = 2; return TOKEN_AND_NOT; }
-        if (n == '&' && m == '=') { *length = 3; return TOKEN_AND_AND_EQUAL; }
-        if (n == '&') { *length = 2; return TOKEN_AND_AND; }
-        if (n == '=') { *length = 2; return TOKEN_AND_EQUAL; }
-        return TOKEN_AND;
+        if (n == '~' && m == '=') { size = 3; result = TOKEN_AND_NOT_EQUAL; }
+        else if (n == '~') { size = 2; result = TOKEN_AND_NOT; }
+        else if (n == '&' && m == '=') { size = 3; result = TOKEN_AND_AND_EQUAL; }
+        else if (n == '&') { size = 2; result = TOKEN_AND_AND; }
+        else if (n == '=') { size = 2; result = TOKEN_AND_EQUAL; }
+        else result = TOKEN_AND;
+        break;
     case '|':
-        if (n == '|' && m == '=') { *length = 3; return TOKEN_OR_OR_EQUAL; }
-        if (n == '|') { *length = 2; return TOKEN_OR_OR; }
-        if (n == '=') { *length = 2; return TOKEN_OR_EQUAL; }
-        return TOKEN_OR;
+        if (n == '|' && m == '=') { size = 3; result = TOKEN_OR_OR_EQUAL; }
+        else if (n == '|') { size = 2; result = TOKEN_OR_OR; }
+        else if (n == '=') { size = 2; result = TOKEN_OR_EQUAL; }
+        else result = TOKEN_OR;
+        break;
     case '~':
-        if (n == '=') { *length = 2; return TOKEN_TILDE_EQUAL; }
-        return TOKEN_TILDE;
+        if (n == '=') { size = 2; result = TOKEN_TILDE_EQUAL; }
+        else result = TOKEN_TILDE;
+        break;
     case '<':
-        if (n == '<' && m == '=') { *length = 3; return TOKEN_SHIFT_LEFT_EQUAL; }
-        if (n == '<') { *length = 2; return TOKEN_SHIFT_LEFT; }
-        if (n == '=') { *length = 2; return TOKEN_LESS_EQUAL; }
-        return TOKEN_LESS;
+        if (n == '<' && m == '=') { size = 3; result = TOKEN_SHIFT_LEFT_EQUAL; }
+        else if (n == '<') { size = 2; result = TOKEN_SHIFT_LEFT; }
+        else if (n == '=') { size = 2; result = TOKEN_LESS_EQUAL; }
+        else result = TOKEN_LESS;
+        break;
     case '>':
-        if (n == '>' && m == '=') { *length = 3; return TOKEN_SHIFT_RIGHT_EQUAL; }
-        if (n == '>') { *length = 2; return TOKEN_SHIFT_RIGHT; }
-        if (n == '=') { *length = 2; return TOKEN_GREATER_EQUAL; }
-        return TOKEN_GREATER;
-    case '(': return TOKEN_LEFT_PARENTHESIS;
-    case ')': return TOKEN_RIGHT_PARENTHESIS;
-    case '[': return TOKEN_LEFT_BRACKET;
-    case ']': return TOKEN_RIGHT_BRACKET;
-    case '{': return TOKEN_LEFT_BRACE;
-    case '}': return TOKEN_RIGHT_BRACE;
+        if (n == '>' && m == '=') { size = 3; result = TOKEN_SHIFT_RIGHT_EQUAL; }
+        else if (n == '>') { size = 2; result = TOKEN_SHIFT_RIGHT; }
+        else if (n == '=') { size = 2; result = TOKEN_GREATER_EQUAL; }
+        else result = TOKEN_GREATER;
+        break;
+    case '(': result = TOKEN_LEFT_PARENTHESIS; break;
+    case ')': result = TOKEN_RIGHT_PARENTHESIS; break;
+    case '[': result = TOKEN_LEFT_BRACKET; break;
+    case ']': result = TOKEN_RIGHT_BRACKET; break;
+    case '{': result = TOKEN_LEFT_BRACE; break;
+    case '}': result = TOKEN_RIGHT_BRACE; break;
     case ':':
-        if (n == ':') { *length = 2; return TOKEN_COLON_COLON; }
-        return TOKEN_COLON;
-    case ';': return TOKEN_SEMICOLON;
-    case ',': return TOKEN_COMMA;
+        if (n == ':') { size = 2; result = TOKEN_COLON_COLON; }
+        else result = TOKEN_COLON;
+        break;
+    case ';': result = TOKEN_SEMICOLON; break;
+    case ',': result = TOKEN_COMMA; break;
     case '.':
-        if (n == '.' && m == '<') { *length = 3; return TOKEN_RANGE_HALF; }
-        if (n == '.' && m == '=') { *length = 3; return TOKEN_RANGE_FULL; }
-        if (n == '.') { *length = 2; return TOKEN_ELLIPSIS; }
-        return TOKEN_PERIOD;
+        if (n == '.' && m == '<') { size = 3; result = TOKEN_RANGE_HALF; }
+        else if (n == '.' && m == '=') { size = 3; result = TOKEN_RANGE_FULL; }
+        else if (n == '.') { size = 2; result = TOKEN_ELLIPSIS; }
+        else result = TOKEN_PERIOD;
+        break;
     default:
-        *length = 0;
-        return TOKEN_END;
+        // No operator: TOKEN_END and the length 0.
+        size = 0;
+        break;
     }
+    *length = size;
+    return result;
 }
 
 // Lexes the text from i to stop, with count the end of the file for the
