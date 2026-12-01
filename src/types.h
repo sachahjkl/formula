@@ -48,6 +48,7 @@ enum {
     TYPE_FLAG_RAW_UNION = 32,
     TYPE_FLAG_NO_NIL = 64,
     TYPE_FLAG_SHARED_NIL = 128,
+    TYPE_FLAG_NIL_TAG = 256,     // a union of one pointer: nil is no value, any other pointer the variant
 };
 
 // The call forms of a procedure type.
@@ -83,7 +84,7 @@ enum {
 typedef struct Types {
     Arena *arena;
     u8 *kinds;
-    u8 *flags;
+    u16 *flags;
     u8 *call_forms;
     u64 *sizes;
     u32 *aligns;

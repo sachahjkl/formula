@@ -24,7 +24,7 @@ bool types_create(Types *types, Arena *arena, u32 node_count) {
     types->arena = arena;
     types->capacity = TYPES_CAPACITY;
     types->kinds = ARENA_PUSH_ARRAY(arena, u8, TYPES_CAPACITY);
-    types->flags = ARENA_PUSH_ARRAY(arena, u8, TYPES_CAPACITY);
+    types->flags = ARENA_PUSH_ARRAY(arena, u16, TYPES_CAPACITY);
     types->call_forms = ARENA_PUSH_ARRAY(arena, u8, TYPES_CAPACITY);
     types->sizes = ARENA_PUSH_ARRAY(arena, u64, TYPES_CAPACITY);
     types->aligns = ARENA_PUSH_ARRAY(arena, u32, TYPES_CAPACITY);
@@ -332,7 +332,11 @@ void type_layout_union(Types *types, u32 type, u32 align_override) {
     bool no_nil = (types->flags[type] & TYPE_FLAG_NO_NIL) != 0;
     u64 tag_values = variants + (no_nil ? 0 : 1);
     u32 tag_size = 0;
-    if (!(no_nil && variants == 1) && variants > 0) tag_size = tag_values <= 0xFF ? 1 : tag_values <= 0xFFFF ? 2 : 4;
+    // A union of one pointer needs no tag either: nil is its nil, as in Odin.
+    Type_Kind only = variants == 1 ? (Type_Kind)types->kinds[types->field_types[first]] : KIND_INVALID;
+    bool nil_tag = !no_nil && (only == KIND_POINTER || only == KIND_MULTI_POINTER || only == KIND_RAWPTR || only == KIND_CSTRING || only == KIND_PROCEDURE);
+    if (nil_tag) types->flags[type] |= TYPE_FLAG_NIL_TAG;
+    if (!(no_nil && variants == 1) && !nil_tag && variants > 0) tag_size = tag_values <= 0xFF ? 1 : tag_values <= 0xFFFF ? 2 : 4;
     if (tag_size > align) align = tag_size;
     if (align_override != 0) align = align_override;
     u64 tag_offset = tag_size == 0 ? data_size : align_forward(data_size, tag_size);

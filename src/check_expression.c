@@ -635,6 +635,32 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
                 result = value_operand(left.type);
             }
         }
+    } else if (!comparison && !logical && (types->kinds[left.type] == KIND_ARRAY || types->kinds[right.type] == KIND_ARRAY)) {
+        // Arrays: the operator on each element; a number on one side goes to each.
+        bool left_array = types->kinds[left.type] == KIND_ARRAY;
+        u32 type = left_array ? left.type : right.type;
+        u32 element = types->elements[type];
+        bool is_integer = type_is_integer(types, element);
+        bool numeric = op == TOKEN_PLUS || op == TOKEN_MINUS || op == TOKEN_STAR || op == TOKEN_SLASH;
+        bool integer_only = op == TOKEN_PERCENT || op == TOKEN_PERCENT_PERCENT || op == TOKEN_AND || op == TOKEN_OR || op == TOKEN_TILDE || op == TOKEN_AND_NOT;
+        bool ok = true;
+        if (types->kinds[left.type] == KIND_ARRAY && types->kinds[right.type] == KIND_ARRAY) {
+            if (left.type != right.type) {
+                error_with_type(c, node, "an operator on arrays takes two arrays of one type, and the left one is", left.type);
+                ok = false;
+            }
+        } else if (left_array) {
+            ok = convert_to(c, right_node, &right, element, "the number has the type");
+        } else {
+            ok = convert_to(c, left_node, &left, element, "the number has the type");
+        }
+        if (!ok) {
+            // A diagnostic exists.
+        } else if (types->bases[type] != 0 || !((numeric && (is_integer || type_is_float(types, element))) || (integer_only && is_integer))) {
+            error_with_type(c, node, "this operator does not take arrays of the type", type);
+        } else {
+            result = value_operand(type);
+        }
     } else if (unify(c, left_node, &left, right_node, &right)) {
         u32 type = left.type;
         Type_Kind kind = (Type_Kind)types->kinds[type];
@@ -752,7 +778,7 @@ static Operand check_unary(Checker *c, u32 node, u32 expected) {
         // A diagnostic exists.
     } else if (operand.mode == MODE_TYPE) {
         error_at(c, node, "an operator takes a value, not a type");
-    } else if (types->kinds[operand.type] == KIND_SIMD && (op == TOKEN_MINUS || op == TOKEN_TILDE || op == TOKEN_PLUS)) {
+    } else if ((types->kinds[operand.type] == KIND_SIMD || types->kinds[operand.type] == KIND_ARRAY) && (op == TOKEN_MINUS || op == TOKEN_TILDE || op == TOKEN_PLUS)) {
         u32 element = types->elements[operand.type];
         if (op == TOKEN_TILDE ? !type_is_integer(types, element) : !type_is_numeric(types, element)) error_with_type(c, node, "this operator does not take vectors of the type", operand.type);
         else result = value_operand(operand.type);
@@ -1219,7 +1245,7 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
                 result = constant_operand(TYPE_UNTYPED_INTEGER, constant_integer(c, int128_from_u64(length)));
             } else if (operand.mode == MODE_CONSTANT && k->kinds[operand.constant] == CONSTANT_STRING) {
                 result = constant_operand(TYPE_UNTYPED_INTEGER, constant_integer(c, int128_from_u64(k->strings[operand.constant].count)));
-            } else if (operand.mode != MODE_TYPE && (kind == KIND_SLICE || kind == KIND_STRING)) {
+            } else if (operand.mode != MODE_TYPE && (kind == KIND_SLICE || kind == KIND_STRING || kind == KIND_CSTRING)) {
                 result = value_operand(TYPE_INT);
             } else {
                 error_with_type(c, items[0], "len takes an array, a slice or a string, not", type);
@@ -1341,6 +1367,38 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
                         Operand item = check_expression(c, items[i], type);
                         convert_to(c, items[i], &item, type, "the argument");
                     }
+                    result = value_operand(type);
+                }
+            }
+        }
+        break;
+    }
+    case BUILTIN_CLAMP: {
+        if (count != 3) {
+            error_at(c, node, "clamp takes a value, its least and its greatest");
+        } else {
+            Operand value = check_expression(c, items[0], expected);
+            u32 type = value.mode != MODE_INVALID ? (type_is_untyped(types, value.type) && expected != TYPE_INVALID ? expected : value.type) : TYPE_INVALID;
+            if (type != TYPE_INVALID && type_is_untyped(types, type)) type = type_default(types, type);
+            if (type != TYPE_INVALID && !type_is_numeric(types, type)) {
+                error_with_type(c, items[0], "clamp takes a number, not", type);
+            } else if (type != TYPE_INVALID) {
+                convert_to(c, items[0], &value, type, "the value");
+                Operand least = check_value_of_type(c, items[1], type, "the least has the type");
+                Operand greatest = check_value_of_type(c, items[2], type, "the greatest has the type");
+                bool constants = value.mode == MODE_CONSTANT && least.mode == MODE_CONSTANT && greatest.mode == MODE_CONSTANT;
+                if (constants && k->kinds[value.constant] == CONSTANT_INTEGER) {
+                    bool is_signed = type_is_signed(types, type);
+                    Int128 v = k->integers[value.constant];
+                    if (int128_compare(v, k->integers[least.constant], is_signed) < 0) v = k->integers[least.constant];
+                    if (int128_compare(v, k->integers[greatest.constant], is_signed) > 0) v = k->integers[greatest.constant];
+                    result = constant_operand(type, constant_integer(c, v));
+                } else if (constants) {
+                    double v = k->floats[value.constant];
+                    if (v < k->floats[least.constant]) v = k->floats[least.constant];
+                    if (v > k->floats[greatest.constant]) v = k->floats[greatest.constant];
+                    result = constant_operand(type, constant_float(c, v));
+                } else if (least.mode != MODE_INVALID && greatest.mode != MODE_INVALID) {
                     result = value_operand(type);
                 }
             }

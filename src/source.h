@@ -178,6 +178,7 @@ typedef struct Source {
     Text module_names[MODULE_MOST];
     bool module_intrinsic[MODULE_MOST];
 
+    u32 prelude_module;     // the module of the declarations that each compile has
     Collections collections;
     u32 error_count;
     Output *diagnostics;

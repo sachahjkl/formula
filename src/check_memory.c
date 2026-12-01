@@ -104,7 +104,27 @@ static Operand check_value_selector(Checker *c, u32 node) {
             mode = MODE_VARIABLE;
         }
         Type_Kind kind = (Type_Kind)types->kinds[type];
-        if (kind != KIND_STRUCT && kind != KIND_UNION) {
+        // A swizzle of an array of 1 to 4 elements: a.x, a.zyx, a.rgba.
+        u32 swizzle = 0;
+        u32 swizzle_count = 0;
+        if ((kind == KIND_ARRAY || kind == KIND_SIMD) && types->counts[type] <= 4 && types->bases[type] == 0 && name.count >= 1 && name.count <= 4) {
+            bool valid = true;
+            for (u64 i = 0; i < name.count && valid; i++) {
+                u8 letter = name.bytes[i];
+                u32 lane = letter == 'x' || letter == 'r' ? 0 : letter == 'y' || letter == 'g' ? 1 : letter == 'z' || letter == 'b' ? 2 : letter == 'w' || letter == 'a' ? 3 : 4;
+                if (lane >= types->counts[type]) valid = false;
+                swizzle |= lane << (2 * i);
+            }
+            if (valid) swizzle_count = (u32)name.count;
+        }
+        if (swizzle_count > 0) {
+            // node_entities 0 marks a swizzle; node_constants holds its count and its lanes.
+            u32 element = types->elements[type];
+            program->node_entities[node] = 0;
+            result.mode = swizzle_count == 1 ? mode : MODE_VALUE;
+            result.type = swizzle_count == 1 ? element : (kind == KIND_SIMD ? type_simd(types, element, swizzle_count) : type_array(types, element, swizzle_count, 0));
+            result.constant = swizzle_count | (swizzle << 4);
+        } else if (kind != KIND_STRUCT && kind != KIND_UNION) {
             error_with_type(c, node, "a selector takes a record, and this value is of the type", operand.type);
         } else {
             u32 field = kind == KIND_STRUCT ? field_find(types, type, name) : 0;

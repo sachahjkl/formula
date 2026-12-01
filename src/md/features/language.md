@@ -154,6 +154,10 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 - **A collection** names a root folder: `base:`, `modus:`. The build program gives each root ([metaprogramming.md](metaprogramming.md), "The build program"). There is no search path of the host.
 - **`@(private)`, `@(private="file")`** as Odin. **`@(export)`** marks an export of a module.
 
+## The prelude
+
+- **Some types of the language are formula code.** The compiler loads a source module `base:builtin` from text that it holds, after the modules of the source, and looks a name up there after the names of the language. `Maybe :: union($T: typeid) { T }` is its first declaration. Reason: a type that formula can write needs no code in the compiler.
+
 ## What formula drops from Odin
 
 - **The implicit context of Odin.** formula has its own ([context.md](context.md)). modus uses none of the Odin context in `src`.

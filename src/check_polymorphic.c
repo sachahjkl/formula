@@ -435,7 +435,7 @@ u32 instantiate_record(Checker *c, u32 call, u32 entity) {
         } else {
             Temp scratch = scratch_begin(&c->arena, 1);
             Saved_Scope saved = bindings_enter(c, &bindings, scratch.arena);
-            result = type_new(types, KIND_STRUCT);
+            result = type_new(types, s->node_kinds[struct_node] == NODE_UNION_TYPE ? KIND_UNION : KIND_STRUCT);
             types->names[result] = e->names[entity];
             // The type exists before its fields, so a field can point to it.
             instance_add(c, entity, words, word_count, result);

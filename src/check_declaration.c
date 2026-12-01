@@ -155,6 +155,7 @@ u32 scope_lookup(Checker *c, Text name) {
         if (result != 0 && (e->flags[result - 1] & ENTITY_FILE_PRIVATE) && e->nodes[result - 1] != 0 && file_of_node(c->source, e->nodes[result - 1]) != file) result = 0;
     }
     if (result == 0) result = table_find(c, c->universe_slots, c->universe_capacity, name);
+    if (result == 0 && c->source->prelude_module != 0) result = module_lookup(c, c->source->prelude_module, name);
     return result;
 }
 
@@ -495,8 +496,11 @@ static u32 check_struct_type(Checker *c, u32 node, u32 result) {
     return result;
 }
 
+static u32 check_union_type(Checker *c, u32 node, u32 result);
+
 void check_record_instance(Checker *c, u32 node, u32 type) {
-    check_struct_type(c, node, type);
+    if (c->source->node_kinds[node] == NODE_UNION_TYPE) check_union_type(c, node, type);
+    else check_struct_type(c, node, type);
 }
 
 static u32 check_union_type(Checker *c, u32 node, u32 result) {
@@ -505,7 +509,7 @@ static u32 check_union_type(Checker *c, u32 node, u32 result) {
     u32 fields_record = s->node_a[node];
     u32 flags = record_field(s, fields_record, 0);
     u32 variants = record_field(s, fields_record, 3);
-    if (record_field(s, fields_record, 1) != 0) error_at(c, node, "polymorphic unions come with the polymorphism of this compiler");
+    if (record_field(s, fields_record, 1) != 0 && c->instance_depth == 0) error_at(c, node, "a union with parameters is a declaration at the level of the file");
     if (flags & UNION_NO_NIL) types->flags[result] |= TYPE_FLAG_NO_NIL;
     if (flags & UNION_SHARED_NIL) types->flags[result] |= TYPE_FLAG_SHARED_NIL;
     u32 count = list_count(s, variants);
@@ -752,7 +756,7 @@ void resolve_entity(Checker *c, u32 entity) {
                 e->flags[entity] |= ENTITY_GROUP;
                 e->constants[entity] = inner;
                 e->procedures[entity] = NO_PROCEDURE;
-            } else if (kind == NODE_STRUCT_TYPE && record_field(s, s->node_a[inner], 1) != 0) {
+            } else if ((kind == NODE_STRUCT_TYPE || kind == NODE_UNION_TYPE) && record_field(s, s->node_a[inner], 1) != 0) {
                 // A record with parameters: each use with arguments makes a type.
                 e->kinds[entity] = ENTITY_TYPE;
                 e->flags[entity] |= ENTITY_POLYMORPHIC;

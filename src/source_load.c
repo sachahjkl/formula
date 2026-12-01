@@ -77,6 +77,12 @@ static u32 module_add(Source *source, Text path, bool intrinsic) {
     return result;
 }
 
+static bool load_file_text(Arena *arena, Source *source, Text path, Text bytes, u32 module) {
+    u32 file = source_add_file(arena, source, path, bytes, module);
+    bool result = lex(arena, source, file) && parse(arena, source, file);
+    return result;
+}
+
 static bool load_file(Arena *arena, Source *source, Text path, u32 module) {
     Text bytes;
     bool result = system_file_read(arena, path, &bytes);
@@ -179,10 +185,26 @@ static bool load_module(Arena *arena, Source *source, u32 module) {
     return result;
 }
 
+// The declarations that each compile has, after the universe of the
+// language: the types that the language names but formula writes in formula.
+static const char prelude_text[] =
+    "module builtin\n"
+    "\n"
+    "// A value, or nothing: the union of one variant.\n"
+    "Maybe :: union($T: typeid) { T }\n";
+
 bool source_load(Arena *arena, Source *source, Text root) {
     module_add(source, path_normalize(arena, root), false);
     bool result = true;
     for (u32 module = 0; module < source->module_count && result; module++) result = load_module(arena, source, module);
+    if (result) {
+        // The prelude comes after the modules of the source, so their files
+        // and their nodes keep the first places.
+        u32 module = module_add(source, TEXT("base:builtin"), false);
+        source->prelude_module = module;
+        Text text = {(const u8 *)prelude_text, sizeof(prelude_text) - 1};
+        result = load_file_text(arena, source, TEXT("base:builtin/builtin.fm"), text, module);
+    }
     return result && source->error_count == 0;
 }
 

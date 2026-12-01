@@ -1025,6 +1025,8 @@ static u32 wide_operation(Lowerer *l, Token_Kind op, u32 type, u32 a_address, u3
     return result;
 }
 
+static bool union_has_tag(Types *types, u32 union_type);
+
 // Vectors live in memory in the debug mode: each operation works lane by
 // lane with the scalar operations of the IR.
 static u32 lane_address(Lowerer *l, u32 vector, u32 element, u32 lane) {
@@ -1082,6 +1084,22 @@ static u32 vector_binary(Lowerer *l, Token_Kind op, u32 vector, u32 a, u32 b) {
     for (u32 lane = 0; lane < l->types->counts[vector]; lane++) {
         u32 x = lane_load(l, a, element, lane);
         u32 y = lane_load(l, b, element, lane);
+        u32 value = lane_operation(l, op, element, x, y);
+        lane_store(l, result, element, lane, value);
+    }
+    return result;
+}
+
+// Arrays: the operator on each element. A number on one side goes to each element.
+static u32 array_binary(Lowerer *l, Token_Kind op, u32 array, u32 a, u32 b, u32 a_type, u32 b_type) {
+    Types *types = l->types;
+    u32 element = types->elements[array];
+    bool a_array = types->kinds[a_type] == KIND_ARRAY;
+    bool b_array = types->kinds[b_type] == KIND_ARRAY;
+    u32 result = vector_new(l, array);
+    for (u32 lane = 0; lane < types->counts[array]; lane++) {
+        u32 x = a_array ? lane_load(l, a, element, lane) : a;
+        u32 y = b_array ? lane_load(l, b, element, lane) : b;
         u32 value = lane_operation(l, op, element, x, y);
         lane_store(l, result, element, lane, value);
     }
@@ -1327,6 +1345,8 @@ static u32 lower_binary(Lowerer *l, u32 node) {
             result = wide_operation(l, op, operand_type, a, b, l->program->node_types[right_node]);
         } else if (types->kinds[operand_type] == KIND_SIMD) {
             result = vector_binary(l, op, operand_type, a, b);
+        } else if (types->kinds[l->program->node_types[node]] == KIND_ARRAY) {
+            result = array_binary(l, op, l->program->node_types[node], a, b, operand_type, l->program->node_types[right_node]);
         } else switch (op) {
         case TOKEN_PLUS:
             if (types->kinds[operand_type] == KIND_BIT_SET) result = binary_value(l, IR_OR, type, a, b, false);
@@ -1391,8 +1411,8 @@ static u32 lower_binary(Lowerer *l, u32 node) {
                 result = lower_string_compare(l, op, a, b);
             } else if (types->kinds[operand_type] == KIND_UNION) {
                 // A union against nil: its tag against 0.
-                u32 left_tag = types->bases[operand_type] != 0 ? union_tag(l, a, operand_type) : constant(l, IR_64, 1);
-                u32 right_tag = types->bases[operand_type] != 0 ? union_tag(l, b, operand_type) : constant(l, IR_64, 1);
+                u32 left_tag = union_has_tag(types, operand_type) ? union_tag(l, a, operand_type) : constant(l, IR_64, 1);
+                u32 right_tag = union_has_tag(types, operand_type) ? union_tag(l, b, operand_type) : constant(l, IR_64, 1);
                 result = binary_value(l, comparison_op(op), IR_U8, left_tag, right_tag, false);
             } else {
                 result = binary_value(l, comparison_op(op), IR_U8, a, b, is_signed);
@@ -1494,7 +1514,7 @@ static u32 lower_expression_inner(Lowerer *l, u32 node) {
             Token_Kind op = (Token_Kind)s->token_kinds[s->node_tokens[node]];
             u32 operand = lower_expression(l, s->node_a[node]);
             Ir_Type type = node_ir_type(l, node);
-            if (l->types->kinds[program->node_types[node]] == KIND_SIMD) {
+            if (l->types->kinds[program->node_types[node]] == KIND_SIMD || l->types->kinds[program->node_types[node]] == KIND_ARRAY) {
                 result = vector_unary(l, op, program->node_types[node], operand);
             } else if (type_wide(l->types, program->node_types[node]) && (op == TOKEN_MINUS || op == TOKEN_TILDE)) {
                 Wide value;
@@ -1603,14 +1623,26 @@ static i64 variant_tag(Types *types, u32 union_type, u32 variant) {
 
 static Ir_Type tag_ir_type(Types *types, u32 union_type) {
     u32 tag = types->bases[union_type];
-    Ir_Type result = tag == TYPE_U8 ? IR_U8 : tag == TYPE_U16 ? IR_U16 : IR_U32;
+    Ir_Type result = tag == TYPE_U8 || tag == 0 ? IR_U8 : tag == TYPE_U16 ? IR_U16 : IR_U32;
     return result;
 }
 
-// The tag of a union in memory.
+// A union that tells its variant: by a tag, or by its pointer against nil.
+static bool union_has_tag(Types *types, u32 union_type) {
+    return types->bases[union_type] != 0 || (types->flags[union_type] & TYPE_FLAG_NIL_TAG) != 0;
+}
+
+// The tag of a union in memory. A union of one pointer has 1 when the pointer is not nil.
 static u32 union_tag(Lowerer *l, u32 address, u32 union_type) {
-    u32 at = address_add(l, address, l->types->counts[union_type]);
-    u32 result = emit(l, IR_LOAD, tag_ir_type(l->types, union_type), at, IR_NO_VALUE, IR_NO_VALUE);
+    u32 result;
+    if (l->types->flags[union_type] & TYPE_FLAG_NIL_TAG) {
+        u32 pointer = emit(l, IR_LOAD, IR_64, address, IR_NO_VALUE, IR_NO_VALUE);
+        u32 zero = constant(l, IR_64, 0);
+        result = binary_value(l, IR_NOT_EQUAL, IR_U8, pointer, zero, false);
+    } else {
+        u32 at = address_add(l, address, l->types->counts[union_type]);
+        result = emit(l, IR_LOAD, tag_ir_type(l->types, union_type), at, IR_NO_VALUE, IR_NO_VALUE);
+    }
     return result;
 }
 
@@ -1657,7 +1689,7 @@ static u32 lower_type_assertion(Lowerer *l, u32 node, u32 *holds) {
     u32 variant = l->program->node_types[node];
     u32 address = lower_expression(l, operand);
     u32 result;
-    if (types->bases[union_type] == 0) {
+    if (!union_has_tag(types, union_type)) {
         // A #no_nil union of one variant has no tag.
         if (holds != NULL) *holds = constant(l, IR_U8, 1);
         result = load_from(l, address, variant);
@@ -1787,7 +1819,24 @@ static u32 lower_address(Lowerer *l, u32 node) {
         u32 soa;
         u32 soa_base;
         u32 soa_index;
-        if (soa_element(l, s->node_a[node], &soa, &soa_base, &soa_index)) {
+        if (field == 0) {
+            // A swizzle: one element in place, or the elements in a new array.
+            u32 code = program->node_constants[node];
+            u32 count = code & 15;
+            u32 operand_type = program->node_types[s->node_a[node]];
+            if (types->kinds[operand_type] == KIND_POINTER) operand_type = types->elements[operand_type];
+            u32 element = types->elements[operand_type];
+            u32 base = lower_expression(l, s->node_a[node]);
+            if (count == 1) {
+                result = lane_address(l, base, element, (code >> 4) & 3);
+            } else {
+                result = slot_new(l, types->sizes[element] * count, types->aligns[program->node_types[node]]);
+                for (u32 i = 0; i < count; i++) {
+                    u32 value = lane_load(l, base, element, (code >> (4 + 2 * i)) & 3);
+                    lane_store(l, result, element, i, value);
+                }
+            }
+        } else if (soa_element(l, s->node_a[node], &soa, &soa_base, &soa_index)) {
             // a[i].x of a #soa: the place of x in the array of its field.
             u32 element = types->elements[soa];
             if (field < types->field_firsts[element] || field >= types->field_firsts[element] + types->field_counts[element]) {
@@ -2193,9 +2242,51 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
         break;
     }
     case BUILTIN_LEN: {
-        // A slice or a string: the second word. An array has a constant length.
         u32 header = lower_expression(l, items[0]);
-        result = emit(l, IR_LOAD, IR_64, address_add(l, header, 8), IR_NO_VALUE, IR_NO_VALUE);
+        if (l->types->kinds[l->program->node_types[items[0]]] == KIND_CSTRING) {
+            // A cstring: the bytes up to its 0, and 0 for nil.
+            u32 counter = variable_new(l, IR_64);
+            ensure_block(l);
+            u32 zero = constant(l, IR_64, 0);
+            write_variable(l, counter, l->block, zero);
+            u32 head = block_new(l);
+            u32 body = block_new(l);
+            u32 exit = block_new(l);
+            u32 is_nil = binary_value(l, IR_EQUAL, IR_U8, header, zero, false);
+            branch(l, is_nil, exit, head);
+            l->block = head;
+            u32 current = read_variable(l, counter, head);
+            u32 at = binary_value(l, IR_ADD, IR_64, header, current, false);
+            u32 byte = emit(l, IR_LOAD, IR_U8, at, IR_NO_VALUE, IR_NO_VALUE);
+            u32 byte_zero = constant(l, IR_U8, 0);
+            u32 more = binary_value(l, IR_NOT_EQUAL, IR_U8, byte, byte_zero, false);
+            branch(l, more, body, exit);
+            seal_block(l, body);
+            l->block = body;
+            u32 one = constant(l, IR_64, 1);
+            u32 next = binary_value(l, IR_ADD, IR_64, current, one, false);
+            write_variable(l, counter, body, next);
+            jump(l, head);
+            seal_block(l, head);
+            seal_block(l, exit);
+            l->block = exit;
+            result = read_variable(l, counter, exit);
+        } else {
+            // A slice or a string: the second word. An array has a constant length.
+            result = emit(l, IR_LOAD, IR_64, address_add(l, header, 8), IR_NO_VALUE, IR_NO_VALUE);
+        }
+        break;
+    }
+    case BUILTIN_CLAMP: {
+        Ir_Type type = node_ir_type(l, node);
+        bool is_signed = type_signed(l->types, l->program->node_types[node]);
+        u32 value = lower_expression(l, items[0]);
+        u32 least = lower_expression(l, items[1]);
+        u32 greatest = lower_expression(l, items[2]);
+        u32 below = binary_value(l, IR_LESS, IR_U8, value, least, is_signed);
+        u32 raised = emit(l, IR_SELECT, type, below, least, value);
+        u32 above = binary_value(l, IR_GREATER, IR_U8, raised, greatest, is_signed);
+        result = emit(l, IR_SELECT, type, above, greatest, raised);
         break;
     }
     case BUILTIN_RAW_DATA: {
@@ -2794,7 +2885,6 @@ static void lower_collection_for(Lowerer *l, u32 node) {
         data = emit(l, IR_LOAD, IR_64, base, IR_NO_VALUE, IR_NO_VALUE);
         length = emit(l, IR_LOAD, IR_64, address_add(l, base, 8), IR_NO_VALUE, IR_NO_VALUE);
     }
-    if (is_string && reverse) lower_error(l, node, "#reverse over the runes of a string comes with a later layer of the compiler");
     u32 counter = variable_new(l, IR_64);
     ensure_block(l);
     write_variable(l, counter, l->block, reverse ? binary_value(l, IR_SUBTRACT, IR_64, length, constant(l, IR_64, 1), false) : constant(l, IR_64, 0));
@@ -2815,7 +2905,33 @@ static void lower_collection_for(Lowerer *l, u32 node) {
     u32 value_count = list_count(s, values);
     if (is_string) {
         u32 rune;
-        decode_rune(l, data, index, length, &rune, &step);
+        if (reverse) {
+            // The last byte of a rune: back over its continuation bytes, at
+            // most 3, to its first byte. The step back is its width.
+            u32 start = index;
+            for (u32 k = 0; k < 3; k++) {
+                u32 at = binary_value(l, IR_ADD, IR_64, data, start, false);
+                u32 byte = emit(l, IR_LOAD, IR_U8, at, IR_NO_VALUE, IR_NO_VALUE);
+                u32 mask = constant(l, IR_U8, 0xC0);
+                u32 top = binary_value(l, IR_AND, IR_U8, byte, mask, false);
+                u32 continuation = constant(l, IR_U8, 0x80);
+                u32 is_continuation = binary_value(l, IR_EQUAL, IR_U8, top, continuation, false);
+                u32 zero = constant(l, IR_64, 0);
+                u32 after_first = binary_value(l, IR_GREATER, IR_U8, start, zero, false);
+                u32 back = binary_value(l, IR_AND, IR_U8, is_continuation, after_first, false);
+                u32 one = constant(l, IR_64, 1);
+                u32 earlier = binary_value(l, IR_SUBTRACT, IR_64, start, one, false);
+                start = emit(l, IR_SELECT, IR_64, back, earlier, start);
+            }
+            u32 forward_step;
+            decode_rune(l, data, start, length, &rune, &forward_step);
+            u32 span = binary_value(l, IR_SUBTRACT, IR_64, index, start, false);
+            u32 one = constant(l, IR_64, 1);
+            step = binary_value(l, IR_ADD, IR_64, span, one, false);
+            index = start;
+        } else {
+            decode_rune(l, data, index, length, &rune, &step);
+        }
         // The width goes to the continue block through a variable of its own.
         u32 step_variable = variable_new(l, IR_64);
         write_variable(l, step_variable, l->block, step);
@@ -2951,7 +3067,7 @@ static void lower_switch(Lowerer *l, u32 node) {
         u32 value_node = s->node_b[tag_node];
         union_type = program->node_types[value_node];
         union_address = lower_expression(l, value_node);
-        tag = types->bases[union_type] != 0 ? union_tag(l, union_address, union_type) : constant(l, IR_64, 0);
+        tag = union_has_tag(types, union_type) ? union_tag(l, union_address, union_type) : constant(l, IR_64, 0);
         tag_type = TYPE_U32;
     } else if (tag_node != 0) {
         tag = lower_expression(l, tag_node);
