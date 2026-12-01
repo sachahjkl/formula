@@ -1,5 +1,5 @@
 {
-  description = "A compiler that turns low-level, data-oriented source into fast machine code, with compile-time code that drives its own build";
+  description = "A low-level, data-oriented programming language";
 
   inputs = {
     nixpkgs.url = "https://flakehub.com/f/NixOS/nixpkgs/0.2605";
