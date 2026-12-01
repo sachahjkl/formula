@@ -74,6 +74,12 @@ typedef enum Ir_Op {
     IR_VECTOR_VALUE,  // a, b: vectors; b2: the Vector_Op; c: the type of a lane
     IR_VECTOR_EXTRACT,// a: the vector; c: the index of the lane; the type of the lane
     IR_VECTOR_INSERT, // a: the vector; b: the value of the lane; c: its index
+    IR_MOVE,          // a: the destination; b: the source; c: the count of bytes, a value.
+                      // The bytes may overlap: the result is as if they went through a buffer
+    IR_FILL,          // a: the destination; b: the count of bytes, a value: zeroes. No pass
+                      // removes it, so it is the form of mem_zero_volatile too
+    IR_PAUSE,         // pause: the hint of a spin loop
+    IR_SQRT,          // a: a float; its square root, rounded to nearest
 } Ir_Op;
 
 // The operations of IR_VECTOR on each lane.

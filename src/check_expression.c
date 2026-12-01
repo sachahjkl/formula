@@ -358,6 +358,8 @@ static void integer_range_note(Checker *c, u32 type) {
     }
 }
 
+static bool assignable(Checker *c, Operand operand, u32 type);
+
 bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *place) {
     Types *types = c->types;
     bool result = true;
@@ -404,6 +406,17 @@ bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *pl
                 error_with_type(c, node, "this constant is not a value of a variant of the union", type);
                 result = false;
             }
+        } else if (operand->mode == MODE_CONSTANT && (to == KIND_SIMD || to == KIND_ARRAY) && from != KIND_UNTYPED_STRING &&
+                   (type_is_numeric(types, types->elements[type]) || type_is_boolean(types, types->elements[type])) &&
+                   types->sizes[types->elements[type]] <= 8 && assignable(c, *operand, types->elements[type])) {
+            // A constant to an array or a vector: each element takes it, as Odin.
+            // The node keeps the constant of the element; the lowering fills the elements.
+            u32 element = types->elements[type];
+            Operand single = *operand;
+            convert_to(c, node, &single, element, place);
+            c->program->node_conversions[node] = type;
+            operand->type = type;
+            operand->mode = MODE_VALUE;
         } else if (operand->mode == MODE_CONSTANT) {
             u32 converted;
             result = (from != KIND_UNTYPED_BOOLEAN || to == KIND_BOOLEAN || to == KIND_UNTYPED_BOOLEAN) &&
@@ -585,6 +598,13 @@ static bool equality_type(Types *types, u32 type) {
     return result;
 }
 
+// An operand whose type comes only from its place: .Name, and a compound
+// literal with no type.
+static bool needs_place_type(Source *s, u32 node) {
+    Node_Kind kind = (Node_Kind)s->node_kinds[node];
+    return kind == NODE_IMPLICIT_SELECTOR || (kind == NODE_COMPOUND && s->node_a[node] == 0);
+}
+
 static Operand check_binary(Checker *c, u32 node, u32 expected) {
     Source *s = c->source;
     Types *types = c->types;
@@ -606,6 +626,10 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
         right = check_expression(c, right_node, TYPE_INVALID);
         u32 element = right.mode != MODE_INVALID && types->kinds[right.type] == KIND_BIT_SET ? types->elements[right.type] : TYPE_INVALID;
         left = check_expression(c, left_node, element);
+    } else if (!shift && needs_place_type(s, left_node) && !needs_place_type(s, right_node)) {
+        // .Name or {...} on the left takes its type from the right: x == {} and {} == x.
+        right = check_expression(c, right_node, hint);
+        left = check_expression(c, left_node, right.mode != MODE_INVALID && !type_is_untyped(types, right.type) ? right.type : hint);
     } else {
         left = check_expression(c, left_node, hint);
         right = check_expression(c, right_node, shift ? TYPE_INVALID : (left.mode != MODE_INVALID && !type_is_untyped(types, left.type) ? left.type : hint));
@@ -736,7 +760,9 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
         if (comparison) {
             bool ordered = op != TOKEN_EQUAL_EQUAL && op != TOKEN_NOT_EQUAL;
             bool union_nil = kind == KIND_UNION && (is_nil_node(c, left_node) || is_nil_node(c, right_node));
-            bool comparable = union_nil || kind == KIND_INTEGER || kind == KIND_FLOAT || kind == KIND_BOOLEAN || kind == KIND_ENUM ||
+            // A slice against nil, as Odin: no data or no element.
+            bool slice_nil = kind == KIND_SLICE && !ordered && (is_nil_node(c, left_node) || is_nil_node(c, right_node));
+            bool comparable = union_nil || slice_nil || kind == KIND_INTEGER || kind == KIND_FLOAT || kind == KIND_BOOLEAN || kind == KIND_ENUM ||
                               kind == KIND_POINTER || kind == KIND_MULTI_POINTER || kind == KIND_RAWPTR || kind == KIND_STRING ||
                               kind == KIND_CSTRING || kind == KIND_TYPEID || kind == KIND_PROCEDURE || kind == KIND_BIT_SET ||
                               type_is_untyped(types, type);
@@ -980,6 +1006,8 @@ static bool convertible(Checker *c, u32 from, u32 to) {
     bool result = from == to || (numeric_a && numeric_b) || (pointer_a && pointer_b) ||
                   (pointer_a && (to == TYPE_UINTPTR)) || ((from == TYPE_UINTPTR) && pointer_b) ||
                   ((a == KIND_BOOLEAN || a == KIND_UNTYPED_BOOLEAN) && b == KIND_BOOLEAN) ||
+                  // A boolean to an integer is 0 or 1, as Odin.
+                  ((a == KIND_BOOLEAN || a == KIND_UNTYPED_BOOLEAN) && b == KIND_INTEGER) ||
                   (a == KIND_CSTRING && b == KIND_STRING) || (a == KIND_UNTYPED_STRING && (b == KIND_STRING || b == KIND_CSTRING)) ||
                   // A slice of bytes is a string: the same pointer and count.
                   (a == KIND_SLICE && types->elements[from] == TYPE_U8 && b == KIND_STRING);
@@ -1005,11 +1033,22 @@ static Operand check_conversion(Checker *c, u32 node, u32 type, u32 value_node, 
         if (type_is_untyped(types, value.type)) convert_to(c, value_node, &value, type_default(types, value.type), "the value");
         if (from_size != types->sizes[type]) error_with_type(c, node, "transmute keeps the size: the sizes differ, to", type);
         else result = value_operand(type);
+    } else if (types->kinds[type] == KIND_SIMD && types->kinds[value.type] != KIND_SIMD) {
+        // A number to a vector: each lane takes it, as Odin.
+        if (convert_to(c, value_node, &value, types->elements[type], "the lane has the type")) result = value_operand(type);
+    } else if (value.mode == MODE_CONSTANT && types->kinds[value.type] == KIND_UNTYPED_BOOLEAN && types->kinds[type] == KIND_INTEGER) {
+        // The constant of the boolean, 0 or 1, of the integer type.
+        Int128 bit = k->integers[value.constant];
+        convert_to(c, value_node, &value, TYPE_BOOL, "the value of the conversion");
+        result = constant_operand(type, constant_integer(c, bit));
+    } else if (types->kinds[value.type] == KIND_UNTYPED_BOOLEAN && types->kinds[type] == KIND_INTEGER) {
+        // A comparison: a bool first, which the lowering extends.
+        if (convert_to(c, value_node, &value, TYPE_BOOL, "the value of the conversion")) result = value_operand(type);
     } else if (value.mode == MODE_CONSTANT && type_is_untyped(types, value.type)) {
         if (convert_to(c, value_node, &value, type, "the value of the conversion")) result = constant_operand(type, value.constant);
     } else if (!convertible(c, value.type, type)) {
         error_with_type(c, node, "this value does not convert to the type", type);
-    } else if (value.mode == MODE_CONSTANT && type_is_numeric(types, type) && k->kinds[value.constant] == CONSTANT_INTEGER && type_is_integer(types, type)) {
+    } else if (value.mode == MODE_CONSTANT && type_is_numeric(types, type) && (k->kinds[value.constant] == CONSTANT_INTEGER || k->kinds[value.constant] == CONSTANT_BOOLEAN) && type_is_integer(types, type)) {
         Int128 r = int128_truncate(k->integers[value.constant], (u32)types->sizes[type] * 8, type_is_signed(types, type));
         result = constant_operand(type, constant_integer(c, r));
     } else {
@@ -1352,6 +1391,202 @@ static Operand check_host(Checker *c, u32 node, Builtin builtin) {
     return result;
 }
 
+// The features of the x86-64 baseline, which each target has: an
+// @(enable_target_feature) or an option of the build adds none yet.
+static bool target_feature_held(Text name) {
+    static const char *const baseline[] = {"sse", "sse2", "cmov", "cx8", "fxsr", "mmx"};
+    bool result = false;
+    for (u32 i = 0; i < COUNT_OF(baseline); i++) {
+        if (text_equal(name, text_of_c(baseline[i]))) result = true;
+    }
+    return result;
+}
+
+// An integer argument of 64 bits at most: an untyped constant takes the
+// expected integer type, or int. Gives the type, or TYPE_INVALID after a diagnostic.
+static u32 integer_argument(Checker *c, u32 item, u32 expected) {
+    Types *types = c->types;
+    Operand operand = check_expression(c, item, expected);
+    u32 result = TYPE_INVALID;
+    if (operand.mode != MODE_INVALID && type_is_untyped(types, operand.type) && type_is_integer(types, operand.type)) {
+        u32 to = expected != TYPE_INVALID && type_is_integer(types, expected) && !type_is_untyped(types, expected) ? expected : TYPE_INT;
+        if (convert_to(c, item, &operand, to, "the argument")) result = to;
+    } else if (operand.mode != MODE_INVALID && (!type_is_integer(types, operand.type) || operand.mode == MODE_TYPE)) {
+        error_with_type(c, item, "this intrinsic takes an integer, not", operand.type);
+    } else if (operand.mode != MODE_INVALID && types->sizes[operand.type] > 8) {
+        error_with_type(c, item, "this intrinsic takes an integer of 64 bits at most, not", operand.type);
+    } else if (operand.mode != MODE_INVALID) {
+        result = operand.type;
+    }
+    return result;
+}
+
+// copy, and the intrinsics of Odin on memory, bits and overflow.
+static Operand check_odin_intrinsic(Checker *c, u32 node, Builtin builtin, u32 expected) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Constants *k = &c->program->constants;
+    u32 arguments = s->node_b[node];
+    u32 count = list_count(s, arguments);
+    u32 *items = list_items(s, arguments);
+    Operand result = invalid();
+    Operand none = {MODE_NO_VALUE, TYPE_VOID, 0};
+    switch (builtin) {
+    case BUILTIN_COPY: {
+        // copy(dst, src): a slice and a slice of its element type, or a slice
+        // of bytes and a string. It gives the count of the elements copied.
+        Operand destination = count == 2 ? check_expression(c, items[0], TYPE_INVALID) : invalid();
+        if (count != 2) {
+            error_at(c, node, "copy takes a destination slice and a source");
+        } else if (destination.mode != MODE_INVALID && types->kinds[destination.type] != KIND_SLICE) {
+            error_with_type(c, items[0], "copy takes a slice, not", destination.type);
+        } else if (destination.mode != MODE_INVALID) {
+            u32 element = types->elements[destination.type];
+            Operand source = check_expression(c, items[1], destination.type);
+            Type_Kind kind = (Type_Kind)types->kinds[source.type];
+            if (source.mode == MODE_INVALID) {
+                // A diagnostic exists.
+            } else if (element == TYPE_U8 && (kind == KIND_STRING || kind == KIND_UNTYPED_STRING)) {
+                if (convert_to(c, items[1], &source, TYPE_STRING, "the source has the type")) result = value_operand(TYPE_INT);
+            } else if (kind == KIND_SLICE && types->elements[source.type] == element && source.mode != MODE_TYPE) {
+                result = value_operand(TYPE_INT);
+            } else {
+                error_with_type(c, items[1], "copy takes a source slice of the elements of the destination, not", source.type);
+            }
+        }
+        break;
+    }
+    case BUILTIN_MEM_COPY:
+    case BUILTIN_MEM_COPY_NON_OVERLAPPING:
+        if (count != 3) {
+            error_at(c, node, "this intrinsic takes a destination, a source and a count of bytes");
+        } else {
+            Operand destination = check_value_of_type(c, items[0], TYPE_RAWPTR, "the destination has the type");
+            Operand source = check_value_of_type(c, items[1], TYPE_RAWPTR, "the source has the type");
+            Operand length = check_value_of_type(c, items[2], TYPE_INT, "the count of bytes has the type");
+            if (destination.mode != MODE_INVALID && source.mode != MODE_INVALID && length.mode != MODE_INVALID) result = none;
+        }
+        break;
+    case BUILTIN_MEM_ZERO:
+    case BUILTIN_MEM_ZERO_VOLATILE:
+        if (count != 2) {
+            error_at(c, node, "this intrinsic takes a destination and a count of bytes");
+        } else {
+            Operand destination = check_value_of_type(c, items[0], TYPE_RAWPTR, "the destination has the type");
+            Operand length = check_value_of_type(c, items[1], TYPE_INT, "the count of bytes has the type");
+            if (destination.mode != MODE_INVALID && length.mode != MODE_INVALID) result = none;
+        }
+        break;
+    case BUILTIN_UNALIGNED_LOAD:
+    case BUILTIN_UNALIGNED_STORE: {
+        u32 wanted = builtin == BUILTIN_UNALIGNED_LOAD ? 1 : 2;
+        Operand pointer = count == wanted ? check_expression(c, items[0], TYPE_INVALID) : invalid();
+        if (count != wanted) {
+            error_at(c, node, builtin == BUILTIN_UNALIGNED_LOAD ? "unaligned_load takes a pointer" : "unaligned_store takes a pointer and a value");
+        } else if (pointer.mode != MODE_INVALID && (pointer.mode == MODE_TYPE || types->kinds[pointer.type] != KIND_POINTER)) {
+            error_with_type(c, items[0], "this intrinsic takes a pointer, not", pointer.type);
+        } else if (pointer.mode != MODE_INVALID && builtin == BUILTIN_UNALIGNED_LOAD) {
+            result = value_operand(types->elements[pointer.type]);
+        } else if (pointer.mode != MODE_INVALID) {
+            Operand value = check_value_of_type(c, items[1], types->elements[pointer.type], "the value has the type");
+            if (value.mode != MODE_INVALID) result = none;
+        }
+        break;
+    }
+    case BUILTIN_CPU_RELAX:
+        if (count != 0) error_at(c, node, "cpu_relax takes no argument");
+        result = none;
+        break;
+    case BUILTIN_HAS_TARGET_FEATURE: {
+        // A constant: each feature of the list, split at commas, is in the target.
+        Operand names = count == 1 ? check_value_of_type(c, items[0], TYPE_STRING, "the features have the type") : invalid();
+        if (count != 1) {
+            error_at(c, node, "has_target_feature takes a string of features");
+        } else if (names.mode != MODE_CONSTANT && names.mode != MODE_INVALID) {
+            error_at(c, items[0], "the features are a constant string");
+        } else if (names.mode == MODE_CONSTANT) {
+            Text text = k->strings[names.constant];
+            bool held = true;
+            u64 start = 0;
+            for (u64 i = 0; i <= text.count; i++) {
+                if (i == text.count || text.bytes[i] == ',') {
+                    Text name = {text.bytes + start, i - start};
+                    if (!target_feature_held(name)) held = false;
+                    start = i + 1;
+                }
+            }
+            result = constant_operand(TYPE_UNTYPED_BOOLEAN, constant_boolean(c, held));
+        }
+        break;
+    }
+    case BUILTIN_COUNT_ONES:
+    case BUILTIN_COUNT_TRAILING_ZEROS:
+    case BUILTIN_COUNT_LEADING_ZEROS:
+    case BUILTIN_BYTE_SWAP: {
+        u32 type = count == 1 ? integer_argument(c, items[0], expected) : TYPE_INVALID;
+        if (count != 1) error_at(c, node, "this intrinsic takes one integer");
+        else if (type != TYPE_INVALID) result = value_operand(type);
+        break;
+    }
+    case BUILTIN_SQRT: {
+        Operand operand = count == 1 ? check_expression(c, items[0], expected) : invalid();
+        if (count != 1) {
+            error_at(c, node, "sqrt takes one float");
+        } else if (operand.mode != MODE_INVALID && type_is_untyped(types, operand.type) && type_is_numeric(types, operand.type)) {
+            u32 to = expected != TYPE_INVALID && type_is_float(types, expected) && !type_is_untyped(types, expected) ? expected : TYPE_F64;
+            if (convert_to(c, items[0], &operand, to, "the argument")) result = value_operand(to);
+        } else if (operand.mode != MODE_INVALID && (operand.mode == MODE_TYPE || !type_is_float(types, operand.type))) {
+            error_with_type(c, items[0], "sqrt takes a float, not", operand.type);
+        } else if (operand.mode != MODE_INVALID) {
+            result = value_operand(operand.type);
+        }
+        break;
+    }
+    case BUILTIN_OVERFLOW_ADD:
+    case BUILTIN_OVERFLOW_SUB:
+    case BUILTIN_OVERFLOW_MUL: {
+        // The wrapped result and whether it overflowed, as Odin: two results.
+        u32 type = TYPE_INVALID;
+        if (count != 2) {
+            error_at(c, node, "this intrinsic takes two integers");
+        } else {
+            Operand left = check_expression(c, items[0], TYPE_INVALID);
+            u32 hint = left.mode != MODE_INVALID && !type_is_untyped(types, left.type) ? left.type : TYPE_INVALID;
+            Operand right = check_expression(c, items[1], hint);
+            if (left.mode != MODE_INVALID && right.mode != MODE_INVALID && unify(c, items[0], &left, items[1], &right)) {
+                u32 to = left.type;
+                if (type_is_untyped(types, to) && type_is_integer(types, to)) {
+                    to = TYPE_INT;
+                    convert_to(c, items[0], &left, to, "the argument");
+                    convert_to(c, items[1], &right, to, "the argument");
+                }
+                if (left.mode == MODE_TYPE || !type_is_integer(types, to) || type_is_untyped(types, to)) error_with_type(c, items[0], "this intrinsic takes integers, not", to);
+                else if (types->sizes[to] > 8) error_with_type(c, items[0], "this intrinsic takes integers of 64 bits at most, not", to);
+                else type = to;
+            }
+        }
+        if (type != TYPE_INVALID) {
+            u32 results[2] = {type, TYPE_BOOL};
+            c->program->node_types[s->node_a[node]] = results_type(c, results, 2);
+            result = value_operand(type_tuple(types, types->field_firsts[c->program->node_types[s->node_a[node]]], 2));
+        }
+        break;
+    }
+    case BUILTIN_SIMD_EXTRACT_MSBS: {
+        // The top bit of each lane: bit i of a bit_set[0..<N].
+        u32 vector = count == 1 ? vector_argument(c, items[0], TYPE_INVALID) : TYPE_INVALID;
+        if (count != 1) error_at(c, node, "simd_extract_msbs takes one vector");
+        else if (vector != TYPE_INVALID && !type_is_integer(types, types->elements[vector])) error_with_type(c, items[0], "simd_extract_msbs takes a vector of integers, not", vector);
+        else if (vector != TYPE_INVALID && types->counts[vector] > 64) error_with_type(c, items[0], "simd_extract_msbs takes 64 lanes at most, not", vector);
+        else if (vector != TYPE_INVALID) result = value_operand(type_bit_set(types, TYPE_INT, 0, 0, types->counts[vector]));
+        break;
+    }
+    default:
+        break;
+    }
+    return result;
+}
+
 // assert and panic call the handler of the context in a procedure of the
 // default call form; a "c" or "contextless" procedure has no context, and traps.
 void assertion_context(Checker *c, u32 node) {
@@ -1408,6 +1643,13 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
     case BUILTIN_SIMD_REDUCE_MAX: case BUILTIN_SIMD_REDUCE_AND: case BUILTIN_SIMD_REDUCE_OR: case BUILTIN_SIMD_REDUCE_XOR:
     case BUILTIN_SIMD_SHUFFLE: case BUILTIN_SIMD_SELECT: case BUILTIN_SIMD_SATURATING_ADD: case BUILTIN_SIMD_SATURATING_SUB:
         result = check_vector_intrinsic(c, node, builtin);
+        break;
+    case BUILTIN_COPY: case BUILTIN_MEM_COPY: case BUILTIN_MEM_COPY_NON_OVERLAPPING: case BUILTIN_MEM_ZERO:
+    case BUILTIN_MEM_ZERO_VOLATILE: case BUILTIN_UNALIGNED_LOAD: case BUILTIN_UNALIGNED_STORE: case BUILTIN_CPU_RELAX:
+    case BUILTIN_HAS_TARGET_FEATURE: case BUILTIN_COUNT_ONES: case BUILTIN_COUNT_TRAILING_ZEROS: case BUILTIN_COUNT_LEADING_ZEROS:
+    case BUILTIN_BYTE_SWAP: case BUILTIN_SQRT: case BUILTIN_OVERFLOW_ADD: case BUILTIN_OVERFLOW_SUB: case BUILTIN_OVERFLOW_MUL:
+    case BUILTIN_SIMD_EXTRACT_MSBS:
+        result = check_odin_intrinsic(c, node, builtin, expected);
         break;
     case BUILTIN_SIZE_OF:
     case BUILTIN_ALIGN_OF: {
@@ -1982,7 +2224,11 @@ static Operand check_ternary(Checker *c, u32 node, u32 expected) {
         } else if (is_when && condition.mode != MODE_CONSTANT) {
             error_at(c, condition_node, "the condition of when is a constant");
         } else {
+            // Untyped constants take the type of the place when both fit it.
             u32 type = type_default(c->types, then_value.type);
+            bool to_expected = expected != TYPE_INVALID && type_is_untyped(c->types, then_value.type) && !type_is_untyped(c->types, expected) &&
+                               assignable(c, then_value, expected) && assignable(c, else_value, expected);
+            if (to_expected) type = expected;
             convert_to(c, then_node, &then_value, type, "the value");
             convert_to(c, else_node, &else_value, type, "the value");
             result = value_operand(type);

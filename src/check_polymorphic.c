@@ -259,6 +259,49 @@ static u32 parameters_of(Source *s, u32 list, Parameter *out, u32 most) {
     return count;
 }
 
+// Whether the name is a type parameter of the signature: a $T, or the name of a $N or $T: typeid parameter.
+static bool name_is_parameter(Source *s, u32 procedure_node, const Parameter *parameters, u32 parameter_count, Text name) {
+    bool result = false;
+    for (u32 p = 0; p < parameter_count && !result; p++) {
+        if ((parameters[p].flags & FIELD_POLYMORPHIC_NAME) && text_equal(token_text(s, s->node_tokens[parameters[p].name]), name)) result = true;
+    }
+    u32 first = record_field(s, s->node_b[procedure_node], 3);
+    u32 type_node = s->node_a[procedure_node];
+    for (u32 i = first; i <= type_node && !result; i++) {
+        if (s->node_kinds[i] == NODE_POLYMORPHIC_TYPE && text_equal(token_text(s, s->node_tokens[i]), name)) result = true;
+    }
+    return result;
+}
+
+// A parameter type of a few plain forms that names no type parameter: the
+// call can check it before the instance, and give it to its argument.
+static bool type_is_plain(Source *s, u32 procedure_node, const Parameter *parameters, u32 parameter_count, u32 node) {
+    bool result = false;
+    switch ((Node_Kind)s->node_kinds[node]) {
+    case NODE_NAME:
+        result = !name_is_parameter(s, procedure_node, parameters, parameter_count, token_text(s, s->node_tokens[node]));
+        break;
+    case NODE_SELECTOR:
+        result = s->node_kinds[s->node_a[node]] == NODE_NAME;
+        break;
+    case NODE_INTEGER:
+        result = true;
+        break;
+    case NODE_POINTER_TYPE:
+    case NODE_MULTI_POINTER_TYPE:
+    case NODE_SLICE_TYPE:
+        result = type_is_plain(s, procedure_node, parameters, parameter_count, s->node_a[node]);
+        break;
+    case NODE_ARRAY_TYPE:
+        result = s->node_a[node] != 0 && type_is_plain(s, procedure_node, parameters, parameter_count, s->node_a[node]) &&
+                 type_is_plain(s, procedure_node, parameters, parameter_count, s->node_b[node]);
+        break;
+    default:
+        break;
+    }
+    return result;
+}
+
 u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand *result) {
     Source *s = c->source;
     Types *types = c->types;
@@ -334,7 +377,19 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
                 b->constant = operand.constant;
             }
         } else if (parameters[p].type_node != 0) {
-            Operand operand = check_expression(c, value, TYPE_INVALID);
+            // A plain parameter type gives its type to the argument, so .Name
+            // and {...} find theirs. It is checked in the file of the
+            // declaration, with no local of the caller in scope.
+            u32 place = TYPE_INVALID;
+            if (type_is_plain(s, procedure_node, parameters, parameter_count, parameters[p].type_node)) {
+                u32 saved_count = c->local_count;
+                c->local_count = 0;
+                c->current_file = declaration_file;
+                place = check_type(c, parameters[p].type_node);
+                c->current_file = call_file;
+                c->local_count = saved_count;
+            }
+            Operand operand = check_expression(c, value, place);
             if (operand.mode == MODE_INVALID) ok = false;
             else {
                 c->current_file = declaration_file;

@@ -1506,6 +1506,57 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         load_value(g, RAX, ir->a[v]);
         copy_bytes(e, ir->c[v], true);
         break;
+    case IR_MOVE: {
+        // rep movsb needs rdi, rsi and rcx; rsi and rdi hold values, so they
+        // are saved. The operands go through rax, rdx and r11 first, before
+        // any of the three is written. A destination inside the source, past
+        // its start, copies backward.
+        load_value(g, RAX, ir->a[v]);
+        load_value(g, RDX, ir->b[v]);
+        load_value(g, R11, ir->c[v]);
+        push(e, RSI);
+        push(e, RDI);
+        move(e, RDI, RAX);
+        move(e, RSI, RDX);
+        move(e, RCX, R11);
+        register_register(e, 0x29, RAX, RDX);           // sub rax, rdx: destination - source
+        register_register(e, 0x39, RAX, RCX);           // cmp rax, rcx
+        u32 forward = short_jump(e, 0x73);              // jae: no overlap that a forward copy breaks
+        rex(e, true, RSI, 0, RSI, false);               // lea rsi, [rsi + rcx - 1]
+        emit(e, 0x8D); emit(e, 0x74); emit(e, 0x0E); emit(e, 0xFF);
+        rex(e, true, RDI, 0, RDI, false);               // lea rdi, [rdi + rcx - 1]
+        emit(e, 0x8D); emit(e, 0x7C); emit(e, 0x0F); emit(e, 0xFF);
+        emit(e, 0xFD);                                  // std
+        emit(e, 0xF3); emit(e, 0xA4);                   // rep movsb
+        emit(e, 0xFC);                                  // cld
+        u32 done = short_jump(e, 0xEB);
+        short_land(e, forward);
+        emit(e, 0xF3); emit(e, 0xA4);                   // rep movsb
+        short_land(e, done);
+        pop(e, RDI);
+        pop(e, RSI);
+        break;
+    }
+    case IR_FILL:
+        // rep stosb with al = 0; rdi holds values, so it is saved.
+        load_value(g, RDX, ir->a[v]);
+        load_value(g, RCX, ir->b[v]);
+        push(e, RDI);
+        move(e, RDI, RDX);
+        move_constant(e, RAX, 0);
+        emit(e, 0xF3); emit(e, 0xAA);                   // rep stosb
+        pop(e, RDI);
+        break;
+    case IR_PAUSE:
+        emit(e, 0xF3); emit(e, 0x90);                   // pause
+        break;
+    case IR_SQRT: {
+        // sqrtss or sqrtsd xmm0, xmm0.
+        load_float(g, 0, ir->a[v]);
+        sse_registers(e, type == IR_F32 ? 0xF3 : 0xF2, 0x51, 0, 0);
+        store_float(g, v, 0);
+        break;
+    }
     case IR_BOUNDS: {
         u8 ra = operand_register(g, ir->a[v], RAX);
         i32 immediate;
@@ -1538,7 +1589,8 @@ static bool has_location(Ir *ir, u32 v) {
     Ir_Op op = (Ir_Op)ir->ops[v];
     return op != IR_NOP && op != IR_CONSTANT && op != IR_SLOT && op != IR_DATA && op != IR_PROCEDURE && op != IR_STORE && op != IR_JUMP &&
            op != IR_BRANCH && op != IR_RETURN && op != IR_TRAP && op != IR_COPY && op != IR_ZERO && op != IR_BOUNDS && op != IR_SET_CONTEXT &&
-           op != IR_FENCE && op != IR_BREAKPOINT && op != IR_VECTOR && op != IR_VECTOR_STORE;
+           op != IR_FENCE && op != IR_BREAKPOINT && op != IR_VECTOR && op != IR_VECTOR_STORE && op != IR_MOVE && op != IR_FILL &&
+           op != IR_PAUSE;
 }
 
 // Calls f for each value operand of the instruction.
@@ -1556,11 +1608,11 @@ static bool has_location(Ir *ir, u32 v) {
         case IR_NEGATE: case IR_NOT: case IR_CONVERT: case IR_LOAD: case IR_BRANCH: case IR_ZERO:      \
         case IR_SET_CONTEXT:                                                                           \
             operands_[0] = (ir)->a[v]; break;                                                          \
-        case IR_SELECT: case IR_ATOMIC: case IR_VECTOR:                                                \
+        case IR_SELECT: case IR_ATOMIC: case IR_VECTOR: case IR_MOVE:                                  \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; operands_[2] = (ir)->c[v]; break;    \
-        case IR_CPUID: case IR_VECTOR_STORE: case IR_VECTOR_VALUE: case IR_VECTOR_INSERT:              \
+        case IR_CPUID: case IR_VECTOR_STORE: case IR_VECTOR_VALUE: case IR_VECTOR_INSERT: case IR_FILL: \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; break;                               \
-        case IR_VECTOR_LOAD: case IR_VECTOR_EXTRACT: operands_[0] = (ir)->a[v]; break;                 \
+        case IR_VECTOR_LOAD: case IR_VECTOR_EXTRACT: case IR_SQRT: operands_[0] = (ir)->a[v]; break;   \
         case IR_RESULT: operands_[0] = (ir)->a[v]; break;                                              \
         case IR_CALL: case IR_RETURN: case IR_SYSCALL: case IR_HOST: list_ = (ir)->c[v]; break;       \
         case IR_CALL_INDIRECT: operands_[0] = (ir)->a[v]; list_ = (ir)->c[v]; break;                    \

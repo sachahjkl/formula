@@ -333,7 +333,9 @@ void scope_declare_local(Checker *c, u32 entity, u32 node) {
             // A name of an inner block shadows; the marker of a block is the
             // entity 0, which has no name.
             if (other == 0) break;
-            if (text_equal(c->program->entities.names[other], name)) twice = true;
+            // x := x: a local of the body takes the name of a parameter, as Odin.
+            bool shadows = (c->program->entities.flags[other] & ENTITY_PARAMETER) && !(c->program->entities.flags[entity] & (ENTITY_PARAMETER | ENTITY_RESULT));
+            if (text_equal(c->program->entities.names[other], name) && !shadows) twice = true;
         }
         if (twice) {
             error_at(c, node, "a declaration of this block has this name already");
@@ -379,6 +381,7 @@ static void universe_create(Checker *c) {
         {"abs", BUILTIN_ABS}, {"clamp", BUILTIN_CLAMP}, {"raw_data", BUILTIN_RAW_DATA}, {"card", BUILTIN_CARD},
         {"assert", BUILTIN_ASSERT}, {"panic", BUILTIN_PANIC}, {"unreachable", BUILTIN_UNREACHABLE},
         {"context_default", BUILTIN_CONTEXT_DEFAULT}, {"enum_valid", BUILTIN_ENUM_VALID}, {"typeid_of", BUILTIN_TYPEID_OF},
+        {"copy", BUILTIN_COPY},
     };
     for (u32 i = 0; i < COUNT_OF(builtins); i++) universe_add(c, ENTITY_BUILTIN, builtins[i].name, TYPE_INVALID, 0, builtins[i].builtin);
 }
@@ -496,6 +499,28 @@ static void intrinsics_create(Checker *c, u32 first) {
             {"simd_select", BUILTIN_SIMD_SELECT},
             {"simd_saturating_add", BUILTIN_SIMD_SATURATING_ADD},
             {"simd_saturating_sub", BUILTIN_SIMD_SATURATING_SUB},
+            // The newer names of Odin for the bitwise operations on lanes.
+            {"simd_bit_and", BUILTIN_SIMD_AND},
+            {"simd_bit_or", BUILTIN_SIMD_OR},
+            {"simd_bit_xor", BUILTIN_SIMD_XOR},
+            {"simd_bit_and_not", BUILTIN_SIMD_AND_NOT},
+            {"simd_extract_msbs", BUILTIN_SIMD_EXTRACT_MSBS},
+            {"mem_copy", BUILTIN_MEM_COPY},
+            {"mem_copy_non_overlapping", BUILTIN_MEM_COPY_NON_OVERLAPPING},
+            {"mem_zero", BUILTIN_MEM_ZERO},
+            {"mem_zero_volatile", BUILTIN_MEM_ZERO_VOLATILE},
+            {"unaligned_load", BUILTIN_UNALIGNED_LOAD},
+            {"unaligned_store", BUILTIN_UNALIGNED_STORE},
+            {"cpu_relax", BUILTIN_CPU_RELAX},
+            {"has_target_feature", BUILTIN_HAS_TARGET_FEATURE},
+            {"count_ones", BUILTIN_COUNT_ONES},
+            {"count_trailing_zeros", BUILTIN_COUNT_TRAILING_ZEROS},
+            {"count_leading_zeros", BUILTIN_COUNT_LEADING_ZEROS},
+            {"byte_swap", BUILTIN_BYTE_SWAP},
+            {"sqrt", BUILTIN_SQRT},
+            {"overflow_add", BUILTIN_OVERFLOW_ADD},
+            {"overflow_sub", BUILTIN_OVERFLOW_SUB},
+            {"overflow_mul", BUILTIN_OVERFLOW_MUL},
         };
         c->module_capacities[module] = 256;
         c->module_slots[module] = ARENA_PUSH_ARRAY(c->arena, u32, 256);
@@ -606,8 +631,9 @@ u32 check_procedure_type(Checker *c, u32 node) {
             if (type_node != 0 && default_node != 0) {
                 // The default takes the type of the parameter.
                 Operand value = check_expression(c, default_node, type);
-                if (value.mode != MODE_CONSTANT && !is_caller_location(s, default_node)) error_at(c, default_node, "a default value is a constant");
-                else if (value.mode == MODE_CONSTANT) convert_to(c, default_node, &value, type, "the default value has the type");
+                bool is_nil = value.mode == MODE_VALUE && value.type == TYPE_UNTYPED_NIL;
+                if (value.mode != MODE_CONSTANT && !is_nil && !is_caller_location(s, default_node)) error_at(c, default_node, "a default value is a constant");
+                else if (value.mode == MODE_CONSTANT || is_nil) convert_to(c, default_node, &value, type, "the default value has the type");
             }
             c->program->node_types[field] = type;
         }
@@ -800,7 +826,7 @@ static u32 check_type_expression(Checker *c, u32 node, u32 named) {
         u32 count_node = s->node_a[node];
         if (count_node == 0) {
             error_at(c, node, "[?]T takes its count from a compound literal");
-        } else if (s->node_kinds[count_node] == NODE_NAME && check_expression(c, count_node, TYPE_INVALID).mode == MODE_TYPE) {
+        } else if ((s->node_kinds[count_node] == NODE_NAME || s->node_kinds[count_node] == NODE_SELECTOR) && check_expression(c, count_node, TYPE_INVALID).mode == MODE_TYPE) {
             // [Enum]T: one element for each value from the least member to the greatest.
             u32 index_type = c->program->node_types[count_node];
             if (types->kinds[index_type] != KIND_ENUM || types->field_counts[index_type] == 0) {

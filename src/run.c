@@ -545,6 +545,66 @@ static i64 float_convert(Ir_Type to, Ir_Type from, u8 signs, i64 value) {
     return result;
 }
 
+// The square root of the bits of a double, rounded to nearest as sqrtsd
+// gives it, with no library: x = m * 2^e with e even, and the root of m * 2^54
+// to one bit past the 53 of the result, then the rounding with the rest.
+static u64 sqrt_bits(u64 bits) {
+    u64 exponent = (bits >> 52) & 0x7FF;
+    u64 fraction = bits & (((u64)1 << 52) - 1);
+    u64 result = bits;
+    if (exponent == 0x7FF && fraction != 0) {
+        result = bits | ((u64)1 << 51);
+    } else if ((bits << 1) == 0) {
+        // +0 and -0 are their own roots.
+    } else if ((bits >> 63) != 0) {
+        result = 0xFFF8000000000000u;
+    } else if (exponent == 0x7FF) {
+        // +inf is its own root.
+    } else {
+        u64 m = exponent == 0 ? fraction : fraction | ((u64)1 << 52);
+        i64 e = exponent == 0 ? -1074 : (i64)exponent - 1075;
+        while (m < ((u64)1 << 52)) {
+            m <<= 1;
+            e--;
+        }
+        if ((e & 1) != 0) {
+            m <<= 1;
+            e--;
+        }
+        Int128 square = int128_shift_left(int128_from_u64(m), 54);
+        u64 root = 0;
+        for (u32 i = 0; i <= 54; i++) {
+            u64 candidate = root | ((u64)1 << (54 - i));
+            Int128 wide = int128_from_u64(candidate);
+            if (int128_compare(int128_multiply(wide, wide), square, false) <= 0) root = candidate;
+        }
+        Int128 wide_root = int128_from_u64(root);
+        bool sticky = !int128_equal(int128_multiply(wide_root, wide_root), square);
+        u64 q = root >> 1;
+        if ((root & 1) != 0 && (sticky || (q & 1) != 0)) q++;
+        i64 scale = (e - 54) / 2 + 1;
+        if (q == ((u64)1 << 53)) {
+            q >>= 1;
+            scale++;
+        }
+        result = ((u64)(scale + 52 + 1023) << 52) | (q - ((u64)1 << 52));
+    }
+    return result;
+}
+
+// sqrtss: the root of the double of a float, rounded to a float, is the
+// rounded root of the float: a double has more than twice its bits and two.
+static i64 float_sqrt(Ir_Type type, i64 value) {
+    i64 result;
+    if (type == IR_F32) {
+        double x = (double)bits_f32(value);
+        result = f32_bits((float)bits_f64((i64)sqrt_bits((u64)f64_bits(x))));
+    } else {
+        result = (i64)sqrt_bits((u64)value);
+    }
+    return result;
+}
+
 static i64 float_binary(Ir_Op op, Ir_Type type, i64 a, i64 b) {
     i64 result = 0;
     if (type == IR_F32) {
@@ -878,6 +938,23 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
                 break;
             }
             case IR_FENCE: break;
+            case IR_PAUSE: break;
+            case IR_SQRT: values[v] = float_sqrt(type, x); break;
+            case IR_MOVE: {
+                u64 count = (u64)values[ir->c[v]];
+                if (count != 0) {
+                    u8 *to = memory_at(in, (u64)x, count, true, procedure);
+                    u8 *from = memory_at(in, (u64)y, count, false, procedure);
+                    if (to != NULL && from != NULL) memmove(to, from, count);
+                }
+                break;
+            }
+            case IR_FILL: {
+                u64 count = (u64)y;
+                u8 *to = count != 0 ? memory_at(in, (u64)x, count, true, procedure) : NULL;
+                if (to != NULL) memset(to, 0, count);
+                break;
+            }
             case IR_CYCLES: fault(in, "read_cycle_counter at compile time: the output must not depend on the time", procedure); break;
             case IR_CPUID: fault(in, "x86_cpuid at compile time: the output must not depend on the host", procedure); break;
             case IR_BREAKPOINT: fault(in, "a debug trap", procedure); break;

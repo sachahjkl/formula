@@ -503,6 +503,13 @@ Operand check_or(Checker *c, u32 node, u32 expected) {
     if (operand.mode != MODE_INVALID) {
         u32 value_type;
         u32 failure = failure_value_type(c, operand.type, &value_type);
+        // A call with one result, the failure: or_return and or_break give no value.
+        bool single = failure == TYPE_INVALID && kind != NODE_OR_ELSE && operand.mode == MODE_VALUE && s->node_kinds[s->node_a[node]] == NODE_CALL &&
+                      failure_type_allowed(types, operand.type);
+        if (single) {
+            failure = operand.type;
+            value_type = TYPE_VOID;
+        }
         if (failure == TYPE_INVALID || !failure_type_allowed(types, failure)) {
             error_with_type(c, node, "this takes the results of a call whose last one is a boolean or an error, not", operand.type);
         } else if (kind == NODE_OR_RETURN) {
@@ -530,6 +537,7 @@ Operand check_or(Checker *c, u32 node, u32 expected) {
             result.type = value_type;
         }
         if (types->kinds[value_type] == KIND_TUPLE && kind == NODE_OR_ELSE) error_at(c, node, "or_else takes a call with two results");
+        if (single && result.mode == MODE_VALUE) result.mode = MODE_NO_VALUE;
     }
     (void)expected;
     record(c, node, result);

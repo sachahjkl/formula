@@ -116,6 +116,32 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 - **Volatile access** is `intrinsics.volatile_load(p)` and `volatile_store(p, v)` (86 files of modus): each one is exactly one access of its width, never merged, removed or split.
 - **`cpuid`, `read_cycle_counter`, `trap`, `debug_trap`, `unreachable`** are intrinsics too.
 
+## Memory, bits and overflow
+
+These built-in procedures and intrinsics have the semantics of Odin.
+
+- **`copy(dst, src)`** takes two slices of one element type, or a slice of bytes and a string. It copies the elements of the shorter count and gives that count. The bytes may overlap: the result is as if they went through a buffer. modus calls it 3,048 times.
+- **`mem_copy`, `mem_copy_non_overlapping`, `mem_zero`, `mem_zero_volatile`** take `rawptr` and a count of bytes. The two copies are one operation that keeps an overlap right. The IR has a move and a fill of a counted number of bytes, which the backend writes as `rep movsb` (backward when the destination is inside the source, past its start) and `rep stosb`. No pass removes a fill, so `mem_zero_volatile` needs no other form.
+- **`unaligned_load(p)`, `unaligned_store(p, v)`** are a read and a write through the pointer: x86-64 reads and writes at any address. A load of a value in memory is a copy.
+- **`count_ones`, `count_trailing_zeros`, `count_leading_zeros`, `byte_swap`** take an integer of 64 bits at most. They work on the bits of the type, so `count_trailing_zeros(x)` of 0 is the width. The lowering writes them with shifts, masks and products, because the x86-64 baseline has no `popcnt`, `lzcnt` or `tzcnt`.
+- **`sqrt`** takes `f32` or `f64`: `sqrtss` and `sqrtsd`. The interpreter computes the root with integers, rounded to nearest, so a `#run` gives the bits of the instruction.
+- **`overflow_add`, `overflow_sub`, `overflow_mul`** give the wrapped result and whether the exact result differs, as two results. They take integers of 64 bits at most.
+- **`cpu_relax()`** is `pause`.
+- **`has_target_feature(names)`** is a constant: true when each feature of the list, split at commas, is in the target. The target is the x86-64 baseline: `sse`, `sse2`, `cmov`, `cx8`, `fxsr` and `mmx` are true, each other feature false, until a build option adds features.
+- **`simd_extract_msbs(v)`** gives the top bit of each lane of a vector of integers as a `bit_set[0..<N]`. The newer names of Odin `simd_bit_and`, `simd_bit_or`, `simd_bit_xor` and `simd_bit_and_not` are `simd_and` and its neighbours.
+
+## Small rules of typing from Odin
+
+- **A boolean converts to an integer**: `int(b)` is 0 or 1. An integer does not convert to a boolean: compare it.
+- **A number converts to a vector, and an untyped constant goes to an array or a vector**: each lane or element takes it. `Sixteen_Bytes(0x80)`, `v = 0` and `bytes: [16]u8 = ' '` are valid.
+- **`.Name` and `{...}` take their type from the other operand** of a binary operator: `x == {}`, `{} != x`, `.Write == flag`, `flags & {.Read} != {}`.
+- **A polymorphic call gives a parameter of a plain type to its argument**: `record(file, .Records, index, Record)` finds the type of `.Records` in the parameter, checked in the file of the declaration.
+- **A slice compares with `nil`**: it is nil when it has no data or no element.
+- **`nil` is a default value** of a slice, a pointer or a union parameter.
+- **A local of the body takes the name of a parameter**: `x := x`.
+- **`f() or_return`** of a call whose one result is the error gives no value.
+- **The untyped constants of a ternary** take the type of the place when both fit it.
+
 ## Integers of 128 bits
 
 `i128` and `u128` live in two registers. Addition, subtraction, comparison, shifts and the bitwise operations are inline. Multiplication is inline (`mul` and two `imul`). Division and remainder call two procedures of the runtime of formula, written in formula. 31 files of modus use them.
