@@ -176,7 +176,9 @@ static Ir *procedure_ir(Interpreter *in, u32 procedure) {
     if (result == NULL) {
         u32 errors = program->source.error_count;
         if (!c->procedure_done[procedure]) check_procedure_body(c, procedure);
-        if (!c->procedure_complete[procedure]) {
+        if (program->procedure_imports[procedure]) {
+            fault(in, "it calls a procedure with no body: the build binds it, and a run has no binding", procedure);
+        } else if (!c->procedure_complete[procedure]) {
             fault(in, "it calls a procedure whose check is not complete: a #run inside it", procedure);
         } else if (program->source.error_count != errors) {
             fault(in, "it calls a procedure with faults", procedure);

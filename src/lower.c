@@ -1420,7 +1420,8 @@ static u32 lower_address(Lowerer *l, u32 node) {
         if (entity_is_local(l, entity) && l->entity_slots[entity - l->entity_first] != 0) {
             result = l->entity_slots[entity - l->entity_first] - 1;
         } else if (kind == ENTITY_VARIABLE && (program->entities.flags[entity] & ENTITY_GLOBAL)) {
-            result = data_address(l, SECTION_DATA, data_global(program, entity));
+            Section section = (program->entities.flags[entity] & ENTITY_RODATA) ? SECTION_RODATA : SECTION_DATA;
+            result = data_address(l, section, data_global(program, entity));
         } else if (kind == ENTITY_CONSTANT) {
             result = data_address(l, SECTION_RODATA, data_global(program, entity));
         } else {
@@ -2841,6 +2842,7 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir) {
     l->entity_slots = ARENA_PUSH_ARRAY(arena, u32, l->entity_end - l->entity_first + 1);
     u32 body = record_field(s, s->node_b[node], 0);
     definitions_grow(l);
+    bool imported = program->procedure_imports[procedure] != 0;
 
     u32 entry = block_new(l);
     seal_block(l, entry);
@@ -2883,7 +2885,9 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir) {
             }
         }
     }
-    lower_block(l, s->node_a[body]);
+    // An import: the build binds it; until then a call of it traps.
+    if (imported) emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+    else lower_block(l, s->node_a[body]);
     if (l->block != NO_BLOCK) {
         // The end of a body with no result returns; a body with one cannot reach here.
         u32 values[1] = {0};

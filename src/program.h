@@ -35,6 +35,11 @@ enum {
     ENTITY_READ_ONLY = 32, // a value of a loop or of a switch on a type: it takes no assignment
     ENTITY_POLYMORPHIC = 64, // a procedure with type parameters: each call makes an instance
     ENTITY_GROUP = 128,      // a procedure group proc{a, b}: constants holds its node
+    ENTITY_PRIVATE = 256,          // @(private): no other source module sees it
+    ENTITY_FILE_PRIVATE = 512,     // @(private="file"): no other file sees it
+    ENTITY_EXPORT = 1024,          // @(export): an export of the module
+    ENTITY_REQUIRE_RESULTS = 2048, // @(require_results): a call uses its results
+    ENTITY_RODATA = 4096,          // @(rodata): a variable of the file in constant data
 };
 
 // The facts of the nodes of one procedure checked as an instance: one body
@@ -169,6 +174,7 @@ typedef struct Program {
     u32 *procedure_entity_firsts;
     u32 *procedure_entity_ends;
     Snapshot **procedure_snapshots;   // NULL, or the facts of an instance
+    u8 *procedure_imports;            // 1: a declaration with no body, which the build binds
     // The instances of polymorphic procedures: four words each: entity,
     // first word of the key, count of words, procedure. The keys are in instance_keys.
     U32_Array instances;

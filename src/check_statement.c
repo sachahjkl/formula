@@ -2,6 +2,7 @@
 #include "checker.h"
 
 void check_statement(Checker *c, u32 node);
+static void check_body(Checker *c, u32 procedure);
 
 static void scope_open(Checker *c) {
     // The entity 0 marks the start of a block.
@@ -691,6 +692,11 @@ void check_statement(Checker *c, u32 node) {
             break;
         }
         Operand operand = check_expression(c, expression, TYPE_INVALID);
+        if (kind == NODE_CALL && operand.mode == MODE_VALUE) {
+            u32 callee = s->node_a[expression];
+            u32 entity = node_names_entity(c->program, callee) ? c->program->node_entities[callee] : 0;
+            if (entity != 0 && (c->program->entities.flags[entity] & ENTITY_REQUIRE_RESULTS)) error_at(c, expression, "the procedure has @(require_results): use the results of this call");
+        }
         if (kind != NODE_CALL && kind != NODE_DIRECTIVE && kind != NODE_OR_RETURN && kind != NODE_OR_BRANCH && operand.mode != MODE_INVALID) {
             error_at(c, expression, "this value is not used: a statement is a call, an assignment or a declaration");
         } else if (kind == NODE_CALL && operand.mode == MODE_TYPE) {
@@ -729,6 +735,16 @@ void check_statement(Checker *c, u32 node) {
 }
 
 void check_procedure_body(Checker *c, u32 procedure) {
+    if (c->program->procedure_imports[procedure]) {
+        // An import has no body to check.
+        c->procedure_done[procedure] = 1;
+        c->procedure_complete[procedure] = 1;
+    } else {
+        check_body(c, procedure);
+    }
+}
+
+static void check_body(Checker *c, u32 procedure) {
     Program *program = c->program;
     Source *s = c->source;
     Types *types = c->types;

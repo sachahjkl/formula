@@ -46,7 +46,10 @@ static Operand check_imported(Checker *c, u32 node, u32 import_entity) {
     u32 module = program->entities.procedures[import_entity];
     u32 member = module_lookup(c, module, token_text(s, s->node_tokens[node]));
     Operand result = invalid_operand();
-    if (member == 0) {
+    if (member != 0 && (program->entities.flags[member - 1] & (ENTITY_PRIVATE | ENTITY_FILE_PRIVATE))) {
+        error_at(c, node, "this declaration is private to its source module");
+        record(c, node, result);
+    } else if (member == 0) {
         error_at(c, node, "the imported source module has no declaration of this name");
         record(c, node, result);
     } else {

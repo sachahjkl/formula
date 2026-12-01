@@ -148,7 +148,12 @@ u32 scope_lookup(Checker *c, Text name) {
         u32 entity = c->imports.items[c->file_import_firsts[file] + i];
         if (text_equal(c->program->entities.names[entity], name)) result = entity + 1;
     }
-    if (result == 0) result = module_lookup(c, c->source->file_modules[file], name);
+    if (result == 0) {
+        result = module_lookup(c, c->source->file_modules[file], name);
+        // @(private="file"): the other files of the source module do not see it.
+        Entities *e = &c->program->entities;
+        if (result != 0 && (e->flags[result - 1] & ENTITY_FILE_PRIVATE) && e->nodes[result - 1] != 0 && file_of_node(c->source, e->nodes[result - 1]) != file) result = 0;
+    }
     if (result == 0) result = table_find(c, c->universe_slots, c->universe_capacity, name);
     return result;
 }
@@ -709,11 +714,16 @@ void resolve_entity(Checker *c, u32 entity) {
                 e->kinds[entity] = ENTITY_TYPE;
                 e->flags[entity] |= ENTITY_POLYMORPHIC;
                 e->constants[entity] = inner;
-            } else if (kind == NODE_PROCEDURE && record_field(s, s->node_b[inner], 0) != 0) {
+            } else if (kind == NODE_PROCEDURE) {
+                // A procedure with no body is an import: the build binds it.
                 e->kinds[entity] = ENTITY_PROCEDURE;
                 u32 type = check_procedure_type(c, s->node_a[inner]);
                 e->types[entity] = type;
                 e->procedures[entity] = procedure_register(c, inner, entity, type);
+                if (record_field(s, s->node_b[inner], 0) == 0) {
+                    c->program->procedure_imports[e->procedures[entity]] = 1;
+                    if (!(e->flags[entity] & ENTITY_GLOBAL)) error_at(c, inner, "a procedure with no body is a declaration at the level of the file");
+                }
                 Operand operand = {MODE_VALUE, type, 0};
                 record(c, inner, operand);
             } else if (kind == NODE_STRUCT_TYPE || kind == NODE_UNION_TYPE) {
@@ -884,6 +894,28 @@ static void file_level(Checker *c) {
     for (u32 i = 0; i < c->file_lists.count; i += 2) file_level_expand(c, c->file_lists.items[i], c->file_lists.items[i + 1]);
 }
 
+// The flags of the attributes that the compiler acts on. The others stay on
+// the declaration, for the build program.
+static u32 declaration_flags(Checker *c, u32 declaration) {
+    Source *s = c->source;
+    u32 result = 0;
+    u32 private_attribute = declaration_attribute(s, declaration, TEXT("private"));
+    if (private_attribute != 0) {
+        bool file = s->node_kinds[private_attribute] == NODE_FIELD_VALUE;
+        if (file) {
+            u32 value = s->node_b[private_attribute];
+            Text text = token_text(s, s->node_tokens[value]);
+            if (!text_equal(text, TEXT("\"file\"")) && !text_equal(text, TEXT("\"package\""))) error_at(c, value, "@(private) takes \"file\" or \"package\"");
+            file = text_equal(text, TEXT("\"file\""));
+        }
+        result |= file ? ENTITY_FILE_PRIVATE : ENTITY_PRIVATE;
+    }
+    if (declaration_attribute(s, declaration, TEXT("export")) != 0) result |= ENTITY_EXPORT;
+    if (declaration_attribute(s, declaration, TEXT("require_results")) != 0) result |= ENTITY_REQUIRE_RESULTS;
+    if (declaration_attribute(s, declaration, TEXT("rodata")) != 0) result |= ENTITY_RODATA;
+    return result;
+}
+
 static void collect_list(Checker *c, u32 file, u32 declarations) {
     Source *s = c->source;
     u32 module = s->file_modules[file];
@@ -902,11 +934,12 @@ static void collect_list(Checker *c, u32 file, u32 declarations) {
             if (!(flags & DECLARATION_CONSTANT) && list_count(s, values) > 1 && list_count(s, values) != list_count(s, names)) {
                 error_at(c, node, "the count of values is not the count of names");
             }
+            u32 attribute_flags = declaration_flags(c, node);
             for (u32 n = 0; n < list_count(s, names); n++) {
                 u32 name_node = list_items(s, names)[n];
                 u32 entity = entity_add(c, (flags & DECLARATION_CONSTANT) ? ENTITY_CONSTANT : ENTITY_VARIABLE, token_text(s, s->node_tokens[name_node]), node);
                 c->program->entities.value_indexes[entity] = n;
-                c->program->entities.flags[entity] |= ENTITY_GLOBAL;
+                c->program->entities.flags[entity] |= ENTITY_GLOBAL | attribute_flags;
                 c->program->node_entities[name_node] = entity;
                 if (!module_insert(c, module, entity)) error_at(c, name_node, "a declaration of this source module has this name already");
             }
@@ -991,6 +1024,7 @@ bool check(Arena *arena, Program *program) {
     program->procedure_entity_firsts = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
     program->procedure_entity_ends = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
     program->procedure_snapshots = ARENA_PUSH_ARRAY(arena, Snapshot *, PROCEDURE_CAPACITY);
+    program->procedure_imports = ARENA_PUSH_ARRAY(arena, u8, PROCEDURE_CAPACITY);
     program->procedure_context_uses = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
     program->procedure_context_pushes = ARENA_PUSH_ARRAY(arena, u8, PROCEDURE_CAPACITY);
 

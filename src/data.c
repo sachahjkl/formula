@@ -157,7 +157,7 @@ u64 data_global(Program *program, u32 entity) {
     if (program->global_offsets[entity] == 0) {
         // A constant in memory gets its bytes in rodata, a variable in data.
         u32 type = e->types[entity];
-        Section section = e->kinds[entity] == ENTITY_CONSTANT ? SECTION_RODATA : SECTION_DATA;
+        Section section = e->kinds[entity] == ENTITY_CONSTANT || (e->flags[entity] & ENTITY_RODATA) ? SECTION_RODATA : SECTION_DATA;
         u64 offset = data_reserve(program, section, types->sizes[type], types->aligns[type]);
         program->global_offsets[entity] = offset + 1;
         u32 declaration = e->nodes[entity];
