@@ -3552,9 +3552,7 @@ static void lower_push_context(Lowerer *l, u32 node) {
     u32 value = s->node_a[node];
     u32 slot = slot_new(l, size, types->aligns[context]);
     u32 saved = emit(l, IR_CONTEXT, IR_64, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
-    bool short_form = s->node_kinds[value] == NODE_COMPOUND && s->node_a[value] == 0 && list_count(s, s->node_b[value]) > 0 &&
-                      s->node_kinds[list_items(s, s->node_b[value])[0]] == NODE_FIELD_VALUE;
-    if (short_form) {
+    if (push_context_short(s, node)) {
         emit(l, IR_COPY, IR_VOID, slot, saved, size);
         u32 elements = s->node_b[value];
         for (u32 i = 0; i < list_count(s, elements); i++) {

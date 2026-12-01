@@ -78,7 +78,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 | Errors | several results, `or_return`, `or_else`, `or_break`, `or_continue` | Section "Errors" |
 | Source modules | one folder is one source module, `import "collection:path"`; it builds to a module | [modules.md](modules.md) |
 | Compile time | `#run`, `#insert`, `#code`, `#assert`, `#load` of a declared input, `#config` | [metaprogramming.md](metaprogramming.md) |
-| Context | `context`, `push_context`, `#add_context` | [context.md](context.md) |
+| Context | `context`, `push_context`, `context = value` for the rest of a block, `#add_context` | [context.md](context.md) |
 
 ## Procedures
 

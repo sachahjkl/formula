@@ -46,9 +46,20 @@ The size of `Context` is a measure: the base fields take 56 bytes. A copy at eac
 - **Only where it is used.** After the typecheck, the compiler computes `uses_context` for each procedure: it reads `context`, or it calls (directly, or through a procedure value of the default form) a procedure that uses it. The fixed point is computed over the call graph in one pass of the strongly connected components. A procedure with `uses_context = false` gets `r15` as an ordinary callee-saved register. So the translated code of modus, which reads no context, pays nothing: no register is reserved and no instruction is added.
 - **A procedure value.** A value of type `proc()` can hold a procedure that uses the context, so an indirect call through it keeps `r15` live. A value of type `proc "contextless" ()` cannot. The translated code of modus uses the contextless form for each procedure value that the system calls.
 - **`push_context c { ... }`** copies `c` to the stack of the current procedure, sets `r15` to the copy for the block, and restores `r15` at each exit of the block, as a `defer` does. The short form `push_context(temp = &scratch) { ... }` copies the current context and changes the named fields.
-- **`context` is read-only.** `context.temp = x` is refused: a change is a `push_context`. Reason: one mechanism, with a clear scope, and no question of whether a callee changed the context of its caller.
-- **A `"c"` procedure has no context at its entry.** If it reads `context` before a `push_context`, the compiler refuses it with the place of the read. `context_default()` gives the base fields with the defaults of the program.
+- **A field of `context` is read-only.** `context.temp = x` is refused: a change is a `push_context` or an assignment of a whole context. Reason: one mechanism, with a clear scope, and no question of whether a callee changed the context of its caller.
+- **`context = value` is a `push_context` of the rest of its block** (section "An assignment to the context"). It is the form of Odin, and the form of the translated code of modus.
+- **A `"c"` procedure has no context at its entry.** If it reads `context` before a `push_context` or a `context = value`, the compiler refuses it with the place of the read. `context_default()` gives the base fields with the defaults of the program.
 - **A new thread** starts with the context that its creator gives in the start record.
+
+## An assignment to the context
+
+`context = value` takes a whole `Context` (`{}`, `context_default()`, a variable). From the assignment to the end of its block, the code runs with that context; at the end of the block, and at each exit from it (`return`, `break`, `continue`), the context before the assignment comes back. This is the rule of Odin: an assignment to the context is restored at the end of its scope. The 19 uses in `src` of modus (8 files) are in `"contextless"` procedures that give a zero context (`context = {}`) to the code of the cryptography of Odin that they call.
+
+- **The parser nests it.** When a list of statements ends (a block, the statements of a `case`, an inserted text of statements), each `context = value` becomes `push_context value { the statements after it }`. The check, `uses_context`, the lowering, the restore at each exit and the interpreter are then those of `push_context`, with no second path. A later assignment in the same block nests in the earlier one, so each restore gives back the context of its own point.
+- **`uses_context` sees a push.** The value is checked outside the push, so `context = context_default()` reads no context, and `c := context; c.f = x; context = c` reads it at `c := context`. After the assignment, a read or a call is inside the push and marks nothing.
+- **The value is whole.** `context = {allocator = a}` is a `Context` with the other fields zero, as in Odin; it is never the short form of `push_context(allocator = a)`, which keeps the other fields. The short form is told apart by its token, `push_context`.
+- **A block that ends with a `return` after the assignment ends with a `return`**: the check of the missing return looks into the body of a `push_context`.
+- **A `"c"` or `"contextless"` procedure** gets a context for the code after the assignment: a call of a procedure of the default form is allowed there. An `assert` there still only traps, as in a `push_context` of such a procedure.
 
 ## The cost
 
@@ -64,7 +75,8 @@ The size of `Context` is a measure: the base fields take 56 bytes. A copy at eac
 - **The context as a hidden first parameter** (the form of Odin). Each call then passes it in `rdi` and shifts the other parameters. A procedure that uses no context but calls one that does keeps it live anyway. The register form costs nothing on the calls.
 - **The context in thread-local storage** (`fs` or `gs`). modus uses `gs` for the record of the thread and its kernel ring. A load through a segment is as cheap as `r15`, but the context then belongs to the thread and not to the call: each `push_context` writes memory of the thread, and an early return that skips its restore leaves the change to the caller.
 - **The modus record as the context of formula.** Property 19 of modus forbids it: a contract of the system does not depend on a feature of one language.
-- **A writable context field** (`context.x = y` in Jai). The scope of the change is then the rest of the procedure, which a reader does not see. `push_context` names the block.
+- **A writable context field** (`context.x = y` in Jai and Odin). Each write is a copy of the whole record or a change that a callee leaks to its caller. `push_context(x = y)` names the field and its block. modus writes no field.
+- **`context = value` that lasts to the end of the procedure.** A reader then cannot see where the change ends. The end of the enclosing block is the scope of Odin, and the code of modus depends on it.
 - **Fields added by the build program during the compile.** The layout of `Context` is fixed before the first procedure is generated ([metaprogramming.md](metaprogramming.md), "The phases and the waves"). An added field after that point changes code that exists.
 
 ## The state of the compiler

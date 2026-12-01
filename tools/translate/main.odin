@@ -396,12 +396,22 @@ ASM_INTRINSICS :: [][2]string {
 // The import name of base:intrinsics when a file has none: not a name of modus.
 INTRINSICS_IMPORT :: "formula_intrinsics"
 
+// The names of base:runtime that are names of formula: the translator writes
+// the name of formula, and base:runtime of formula holds the rest.
+RUNTIME_NAMES :: [][2]string {
+	{"Context", "Context"},
+	{"default_context", "context_default"},
+}
+
 Converter :: struct {
 	edits:           [dynamic]Edit,
 	uses_target:     bool,
 	source:          string,
 	intrinsics_name: string, // the name of the import of base:intrinsics in the file, or ""
 	uses_intrinsics: bool,   // an asm procedure became a call of an intrinsic in a file with no such import
+	runtime_name:    string, // the name of the import of base:runtime in the file, or ""
+	runtime_import:  ^ast.Import_Decl,
+	uses_runtime:    bool,   // a name of base:runtime that formula keeps there: heap_alloc, heap_free
 }
 
 // asm(a: u32) -> (b: u32) [ ... ] { instruction }, for an instruction of
@@ -456,6 +466,16 @@ convert_visit :: proc(visitor: ^ast.Visitor, node: ^ast.Node) -> ^ast.Visitor {
 		if asm_convert(converter, n) {
 			return nil
 		}
+	case ^ast.Selector_Expr:
+		if name, is_ident := n.expr.derived.(^ast.Ident); is_ident && n.field != nil && converter.runtime_name != "" && name.name == converter.runtime_name {
+			for pair in RUNTIME_NAMES {
+				if n.field.name == pair[0] {
+					append(&converter.edits, Edit{n.pos.offset, n.end.offset, pair[1]})
+					return nil
+				}
+			}
+			converter.uses_runtime = true
+		}
 	case ^ast.Ident:
 		for pair in RESERVED_NAMES {
 			if n.name == pair[0] {
@@ -497,6 +517,10 @@ file_convert :: proc(fullpath: string) -> (text: string, ok: bool) {
 			if path == "base:intrinsics" {
 				converter.intrinsics_name = name
 			}
+			if path == "base:runtime" {
+				converter.runtime_name = name
+				converter.runtime_import = import_declaration
+			}
 		}
 	}
 	// package name: module name.
@@ -508,6 +532,19 @@ file_convert :: proc(fullpath: string) -> (text: string, ok: bool) {
 	}
 	for declaration in file.decls {
 		ast.walk(&visitor, declaration)
+	}
+	if converter.runtime_import != nil && !converter.uses_runtime {
+		// Each name of base:runtime became a name of formula: the import goes,
+		// with its line and one empty line around it.
+		start := converter.runtime_import.pos.offset
+		end := converter.runtime_import.end.offset
+		if end < len(file.src) && file.src[end] == '\n' {
+			end += 1
+		}
+		if start >= 2 && file.src[start - 1] == '\n' && file.src[start - 2] == '\n' && end < len(file.src) && file.src[end] == '\n' {
+			end += 1
+		}
+		append(&converter.edits, Edit{start, end, ""})
 	}
 	if converter.uses_target || converter.uses_intrinsics {
 		// The imports go after the line of the module.

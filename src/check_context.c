@@ -169,15 +169,25 @@ void context_close(Checker *c) {
     }
 }
 
+// push_context(field = value): the current context with changed fields.
+bool push_context_short(Source *s, u32 node) {
+    u32 value = s->node_a[node];
+    bool result = s->token_kinds[s->node_tokens[node]] == TOKEN_PUSH_CONTEXT && s->node_kinds[value] == NODE_COMPOUND && s->node_a[value] == 0 &&
+                  list_count(s, s->node_b[value]) > 0 && s->node_kinds[list_items(s, s->node_b[value])[0]] == NODE_FIELD_VALUE;
+    return result;
+}
+
 void check_push_context(Checker *c, u32 node) {
     Source *s = c->source;
     Types *types = c->types;
     Program *program = c->program;
     u32 value = s->node_a[node];
     u32 context = program->context_type;
+    // context = value is a push_context of the rest of its block (the parser
+    // nests it); its value is a whole Context, as in Odin, never the short form.
+    bool assignment = s->token_kinds[s->node_tokens[node]] == TOKEN_CONTEXT;
     if (c->procedure == NO_PROCEDURE) error_at(c, node, "push_context comes inside a procedure");
-    if (s->node_kinds[value] == NODE_COMPOUND && s->node_a[value] == 0 && list_count(s, s->node_b[value]) > 0 &&
-        s->node_kinds[list_items(s, s->node_b[value])[0]] == NODE_FIELD_VALUE) {
+    if (push_context_short(s, node)) {
         // push_context(field = value): the current context with changed fields.
         context_read(c, node);
         u32 elements = s->node_b[value];
@@ -195,7 +205,7 @@ void check_push_context(Checker *c, u32 node) {
         Operand operand = {MODE_VALUE, context, 0};
         record(c, value, operand);
     } else {
-        check_value_of_type(c, value, context, "push_context takes a Context, and this value has the type");
+        check_value_of_type(c, value, context, assignment ? "the context takes a Context, and this value has the type" : "push_context takes a Context, and this value has the type");
     }
     if (c->procedure != NO_PROCEDURE) program->procedure_context_pushes[c->procedure] = 1;
     c->push_depth++;

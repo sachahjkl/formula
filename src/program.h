@@ -320,6 +320,10 @@ Text procedure_name(Program *program, u32 procedure);
 bool check(Arena *arena, Program *program);
 bool generate(Arena *arena, Program *program);
 
+// A push_context of the short form (field = value): the current context with
+// changed fields. Not an assignment context = value, whose value is whole.
+bool push_context_short(Source *s, u32 node);
+
 // Loads the root (a file or the folder of a source module) and its imports,
 // checks and generates. Diagnostics go to the output.
 bool compile(Arena *arena, Text root, const Compile_Options *options, Output *diagnostics, Program *program);

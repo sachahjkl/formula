@@ -45,8 +45,21 @@ Most constructs are the same text, because the syntax of formula is the syntax o
 | `ODIN_ARCH`, `ODIN_OS`, `ODIN_ENDIAN` | `build_target.ARCH`, `.OS`, `.ENDIAN` of `base:target`, imported as `build_target` (a name that modus does not use): the same members as in Odin. `OS` comes from `--define TARGET_OS=<member>`, `Linux` by default |
 | `#config(NAME, default)` | The same; the build program gives the value |
 | `when` | The same |
+| `context = value` | The same: a `push_context` of the rest of the block ([../features/context.md](../features/context.md), "An assignment to the context") |
+| `runtime.Context`, `runtime.default_context()` of `base:runtime` | `Context`, `context_default()`: the names of formula. The import of `base:runtime` goes when no other name of it stays (section "base:runtime") |
+| `runtime.heap_alloc`, `runtime.heap_free` | The same, in `base:runtime` of formula |
 | `package name` | `module name`: a folder of Odin is a source module of formula ([../features/modules.md](../features/modules.md)) |
 | A name that formula reserves and Odin does not: `is` | `is_`, at each use (a declaration, a field, a selector). The report counts each use as `reserved name: is`. `is` is the test `x is P` ([../features/match.md](../features/match.md)); `src` of modus has no such name today |
+
+## base:runtime
+
+8 files of `src` import `base:runtime` of Odin, for four names: `Context` and `default_context` (6 files, the procedures that give a zero context to the cryptography of Odin), `heap_alloc` and `heap_free` (2 files of host tests, tagged `#+build !freestanding`).
+
+- **The names of the context are names of formula.** The translator writes `Context` and `context_default()`. One concept keeps one name: a `runtime.Context` beside `Context` is a second name for the same type.
+- **`base:runtime` of formula holds the rest**: `heap_alloc(size, zero_memory := true) -> rawptr` and `heap_free(pointer)`, both `"contextless"`, as in Odin. It is a text of the compiler, as `base:target`, so the import of the translated file stays unchanged. On Linux, a block is a mapping of the system (`mmap`) with its size in the 16 bytes before it, for `munmap`. On another system a call traps, as the runtime of Odin stops on a system with no heap. At compile time the system call stops the run.
+- **Refused: `heap_alloc` over `context.allocator`.** The callers are `"contextless"`, so they have no context, and `Allocator` has no call convention until the base library exists.
+- **Refused: a module `formula:runtime` in `library`.** The translator then rewrites the path of each import, and a compile finds `library` only from the place of the compiler or `FORMULA_ROOT`: a copy of the compiler elsewhere (the measure of `tmp/`) then fails on each file that imports it.
+- **Refused: all four names in `base:runtime`.** That gives `Context` two names in the language.
 
 ## The counts of `src` and what they decide
 
@@ -55,6 +68,7 @@ The conversion: `odin run tools/translate -- convert <root of modus> <output fol
 | Construct | Uses in `src` | Decision |
 |---|---|---|
 | Reads of the Odin `context` | 0 | The context of formula does not meet modus ([../features/context.md](../features/context.md)) |
+| `context = value` | 19 (8) | In `"contextless"` procedures, before a call of the code of Odin: a `push_context` of the rest of the block |
 | Call form `contextless` | 16,991 (1,225) | The same |
 | Call form `c` | 962 (244) | The same |
 | Call form of Odin (default) | 151 (26) | Translated to `contextless` where it reads no context, which is each case |

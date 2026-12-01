@@ -136,6 +136,28 @@ static u32 empty_list(Parser *p) {
     return list_end(p, list_begin(p));
 }
 
+// context = value, among the statements on the stack from the mark: the
+// statements after it become the body of a push_context of the value, so
+// the old context comes back at the end of the list and at each exit, as
+// in Odin (src/md/features/context.md, "An assignment to the context").
+// From the last one back, so that a later assignment nests in an earlier one.
+static void context_assignments_nest(Parser *p, u32 mark) {
+    Source *s = p->source;
+    for (u32 i = p->stack.count; i > mark && !p->failed; i--) {
+        u32 statement = p->stack.items[i - 1];
+        bool assigns = statement != 0 && s->node_kinds[statement] == NODE_ASSIGN && s->token_kinds[s->node_tokens[statement]] == TOKEN_EQUAL &&
+                       list_count(s, s->node_a[statement]) == 1 && list_count(s, s->node_b[statement]) == 1 &&
+                       s->node_kinds[list_items(s, s->node_a[statement])[0]] == NODE_CONTEXT;
+        if (assigns) {
+            u32 target = list_items(s, s->node_a[statement])[0];
+            u32 value = list_items(s, s->node_b[statement])[0];
+            u32 rest = list_end(p, i);
+            u32 body = node_add(p, NODE_BLOCK, s->node_tokens[statement], rest, 0);
+            p->stack.items[i - 1] = node_add(p, NODE_PUSH_CONTEXT, s->node_tokens[target], value, body);
+        }
+    }
+}
+
 static u32 record(Parser *p, u32 count, const u32 *fields) {
     u32 index = extra_place(p);
     for (u32 i = 0; i < count; i++) extra_add(p, fields[i]);
@@ -1137,6 +1159,7 @@ static u32 parse_block(Parser *p, u32 label) {
             }
         }
         p->expression_level = saved;
+        context_assignments_nest(p, mark);
         u32 list = list_end(p, mark);
         if (expect(p, TOKEN_RIGHT_BRACE, "expected '}' to close the block")) result = node_add(p, NODE_BLOCK, open, list, label);
     }
@@ -1353,6 +1376,7 @@ static u32 parse_switch(Parser *p, u32 label, u32 flags) {
                     fail(p, "expected the end of the statement");
                 }
             }
+            context_assignments_nest(p, statements_mark);
             u32 statements = list_end(p, statements_mark);
             list_push(p, node_add(p, NODE_CASE, case_token, label_record, statements));
         }
@@ -1708,6 +1732,7 @@ bool parse_generated(Arena *arena, Source *source, u32 file, bool statements) {
         }
         if (!p.failed && peek(&p) != TOKEN_SEMICOLON && peek(&p) != TOKEN_END) fail(&p, "expected the end of the declaration or the statement");
     }
+    if (statements) context_assignments_nest(&p, mark);
     u32 items = list_end(&p, mark);
     source->file_roots[file] = node_add(&p, statements ? NODE_BLOCK : NODE_FILE, source->file_first_tokens[file], items, statements ? 0 : file);
     bool result = !p.failed;
@@ -1744,6 +1769,7 @@ u32 parse_block_again(Arena *arena, Source *source, u32 block, bool statements) 
         if (p.token >= close) break;
         parse_items(&p);
     }
+    if (statements) context_assignments_nest(&p, mark);
     u32 items = list_end(&p, mark);
     u32 result = 0;
     if (!p.failed) result = node_add(&p, statements ? NODE_BLOCK : NODE_FILE, open, items, 0);

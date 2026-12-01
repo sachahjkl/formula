@@ -1884,13 +1884,15 @@ static void allocate(Generator *g) {
     }
 
     // The calls: a value whose interval holds one lives in a callee-saved
-    // register or in the frame.
+    // register or in the frame. A system call is one too: its arguments go
+    // into rdi, rsi, r8 and r9, which hold values between calls.
     u32 call_count = 0;
     u32 *calls = ARENA_PUSH_ARRAY(scratch.arena, u32, n + 1);
     for (u32 i = 0; i < g->order_count; i++) {
         U32_Array *list = &ir->block_instructions[g->order[i]];
         for (u32 k = 0; k < list->count; k++) {
-            if (ir->ops[list->items[k]] == IR_CALL || ir->ops[list->items[k]] == IR_CALL_INDIRECT) calls[call_count++] = g->positions[list->items[k]];
+            u32 op = ir->ops[list->items[k]];
+            if (op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_SYSCALL) calls[call_count++] = g->positions[list->items[k]];
         }
     }
 

@@ -179,6 +179,9 @@ static bool import_resolve(Arena *arena, Source *source, u32 file, u32 node, u32
         } else if (text_equal(collection, TEXT("base")) && text_equal(rest, TEXT("target"))) {
             // The target of the compile: a text of the compiler, not a folder.
             *module = module_add(source, TEXT("base:target"), false);
+        } else if (text_equal(collection, TEXT("base")) && text_equal(rest, TEXT("runtime"))) {
+            // The memory of the host for the translated code of modus: a text of the compiler.
+            *module = module_add(source, TEXT("base:runtime"), false);
         } else if (text_equal(collection, TEXT("base")) && text_equal(rest, TEXT("compiler"))) {
             // The procedures of the build program: the interpreter runs them.
             *module = module_add(source, TEXT("base:compiler"), true);
@@ -242,6 +245,50 @@ static const char target_head[] =
     "ENDIAN :: Endian.Little\n"
     "OS :: Os.";
 
+// base:runtime: heap_alloc and heap_free of Odin, for the host tests of the
+// translated code of modus. The other names of base:runtime that modus uses
+// are names of formula, which the translator writes
+// (src/md/infrastructure/translator.md, "base:runtime").
+static const char runtime_text[] =
+    "module runtime\n"
+    "\n"
+    "import \"base:intrinsics\"\n"
+    "import \"base:target\"\n"
+    "\n"
+    "// A block of memory of the system, zero at its start, or nil when the system\n"
+    "// refuses it. On Linux, each block is a mapping of its own, and its 16 bytes\n"
+    "// before the block hold the size of the mapping for heap_free. On another\n"
+    "// system, a call traps. zero_memory is of Odin: a new mapping is zero anyway.\n"
+    "heap_alloc :: proc \"contextless\" (size: int, zero_memory := true) -> rawptr {\n"
+    "\tresult: rawptr\n"
+    "\twhen target.OS == .Linux {\n"
+    "\t\ttotal := uintptr(size) + 16\n"
+    "\t\t// mmap(nil, total, read | write, private | anonymous, -1, 0)\n"
+    "\t\taddress := intrinsics.syscall(9, 0, total, 3, 0x22, ~uintptr(0), 0)\n"
+    "\t\t// A failure is a negative error number, in the last page of the addresses.\n"
+    "\t\tif size >= 0 && address < ~uintptr(4095) {\n"
+    "\t\t\t(^uintptr)(address)^ = total\n"
+    "\t\t\tresult = rawptr(address + 16)\n"
+    "\t\t}\n"
+    "\t} else {\n"
+    "\t\tintrinsics.trap()\n"
+    "\t}\n"
+    "\treturn result\n"
+    "}\n"
+    "\n"
+    "// Gives back a block of heap_alloc; nil does nothing.\n"
+    "heap_free :: proc \"contextless\" (pointer: rawptr) {\n"
+    "\twhen target.OS == .Linux {\n"
+    "\t\tif pointer != nil {\n"
+    "\t\t\tstart := uintptr(pointer) - 16\n"
+    "\t\t\t// munmap(start, the size of the mapping)\n"
+    "\t\t\tintrinsics.syscall(11, start, (^uintptr)(start)^)\n"
+    "\t\t}\n"
+    "\t} else {\n"
+    "\t\tintrinsics.trap()\n"
+    "\t}\n"
+    "}\n";
+
 Text target_system(const Source *source) {
     Text result = TEXT("Linux");
     const Compile_Options *options = source->options;
@@ -290,6 +337,9 @@ static bool load_module(Arena *arena, Source *source, u32 module) {
         // The intrinsics are a part of the compiler: no file.
     } else if (text_equal(path, TEXT("base:target"))) {
         result = target_load(arena, source, module);
+    } else if (text_equal(path, TEXT("base:runtime"))) {
+        Text text = {(const u8 *)runtime_text, sizeof(runtime_text) - 1};
+        result = load_file_text(arena, source, TEXT("base:runtime/runtime.fm"), text, module);
     } else if (ends_with(path, TEXT(".fm"))) {
         // A file named alone is a source module of its own.
         result = load_file(arena, source, path, module);

@@ -798,6 +798,11 @@ static bool terminates(Checker *c, u32 node) {
         case NODE_TAGGED:
             result = terminates(c, s->node_a[node]);
             break;
+        case NODE_PUSH_CONTEXT:
+            // context = value nests the rest of its block here: a return at
+            // the end of the rest ends the block.
+            result = terminates(c, s->node_b[node]);
+            break;
         default:
             break;
         }

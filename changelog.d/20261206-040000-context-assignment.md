@@ -1,0 +1,3 @@
+type: Added
+
+**`context = value` and `base:runtime`**: an assignment of a whole `Context` gives that context to the rest of its block, and the context before it comes back at the end of the block and at each `return`, `break` or `continue`, as in Odin; a `"contextless"` or `"c"` procedure can then call procedures that read the context. `import "base:runtime"` gives `heap_alloc` and `heap_free` (memory of the system on Linux, a trap elsewhere), and the translator writes `runtime.Context` and `runtime.default_context()` as `Context` and `context_default()`, so 32 more folders of the translated modus compile (466 of 523).
