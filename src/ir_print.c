@@ -22,10 +22,10 @@ static void print_value(Ir *ir, Output *out, u32 v) {
 
 void ir_print(Arena *arena, Program *program, u32 procedure, Output *out) {
     Ir ir;
-    lower(arena, program, procedure, &ir);
+    lower(arena, program, procedure, &ir, NULL);
     if (program->source.options != NULL && program->source.options->release) {
         optimize(&ir);
-        inline_calls(&ir, program, procedure, arena);
+        inline_calls(&ir, program, procedure, arena, NULL);
         optimize(&ir);
     }
     output_text(out, procedure_name(program, procedure));

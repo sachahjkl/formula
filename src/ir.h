@@ -49,8 +49,9 @@ typedef enum Ir_Op {
     IR_COPY,          // a: the destination; b: the source; c: the count of bytes
     IR_ZERO,          // a: the destination; c: the count of bytes
     IR_BOUNDS,        // a: the index; b: the length: a trap unless index < length, unsigned;
-                      // c: IR_NO_VALUE, or the offset in rodata of the Source_Place for
-                      // bounds_failed, which runs before the trap; b2: 1 for a bound of a slice
+                      // c: IR_NO_VALUE, or the offset of the Source_Place for bounds_failed,
+                      // which runs before the trap; b2: 1 for a bound of a slice, | 2 when
+                      // c is in the piece of the procedure, not in rodata
     IR_DATA,          // the address of data: a: the section; b: the offset. No instruction, as a slot
     IR_PROCEDURE,     // the address of a procedure: a: the procedure
     IR_CALL_INDIRECT, // a: the address of the procedure; b: the slot of the results or IR_NO_VALUE; c: list of arguments
@@ -122,13 +123,32 @@ bool results_in_memory(Types *types, u32 procedure_type);
 u64 results_layout(Types *types, u32 procedure_type, u64 *offsets, u32 *align);
 
 // Lowers one procedure into the IR, in the arena.
-void lower(Arena *arena, Program *program, u32 procedure, Ir *ir);
+// The data that the lowering of one procedure makes on a thread of the
+// parallel phase: bytes in the arena of its worker from start, which the
+// generator joins in rodata in the order of the procedures, and the
+// pointers inside them. The errors wait in the piece, so the join reports
+// them in the order of the procedures too.
+#define DATA_PIECE_ERRORS 4
+
+typedef struct Data_Piece {
+    Arena *bytes;
+    u64 start;
+    Arena *lists;
+    U32_Array pointers;   // three words each: place in the piece, section of the target, offset of the target
+    u32 error_count;
+    u32 error_nodes[DATA_PIECE_ERRORS];
+    const char *error_messages[DATA_PIECE_ERRORS];
+} Data_Piece;
+
+// The IR of a procedure. With a piece, the lowering writes no shared state
+// of the program, so procedures with no snapshot lower on many threads.
+void lower(Arena *arena, Program *program, u32 procedure, Ir *ir, Data_Piece *piece);
 void lower_run(Arena *arena, Program *program, u32 expression, Ir *ir);
 // The operands through the removed phis, and those phis out of their blocks.
 void ir_resolve_operands(Ir *ir);
 // The passes of the release mode, in place.
 void optimize(Ir *ir);
 // The calls of small procedures, replaced by copies of their IR.
-void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena);
+void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece);
 
 #endif

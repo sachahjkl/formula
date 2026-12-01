@@ -100,8 +100,9 @@ static void measure_line(const char *phase, u64 nanoseconds, u64 lines) {
     output_c(&standard_output, " lines per second\n");
 }
 
-// The time of each phase on one thread, for the measures of ROADMAP.md.
-static int command_measure(Arena *arena, int count, Text *arguments) {
+// The time of each phase, for the measures of ROADMAP.md. The code runs on
+// the threads that --threads gives.
+static int command_measure(Arena *arena, const Compile_Options *options, int count, Text *arguments) {
     int result = 1;
     Program program;
     memset(&program, 0, sizeof(program));
@@ -109,6 +110,7 @@ static int command_measure(Arena *arena, int count, Text *arguments) {
         result = usage();
     } else {
         source_create(arena, &program.source, &standard_error);
+        program.source.options = options;
         u64 t0 = system_clock_nanoseconds();
         Text bytes;
         bool ok = system_file_read(arena, arguments[0], &bytes);
@@ -254,7 +256,7 @@ int formula_main(int argument_count, char **argument_values) {
         if (count < 1 || !options_ok) result = usage();
         else if (text_equal(arguments[0], TEXT("test")) && count == 2) result = test_run(arguments[1]);
         else if (text_equal(arguments[0], TEXT("run"))) result = command_run(&arena, count - 1, arguments + 1);
-        else if (text_equal(arguments[0], TEXT("measure"))) result = command_measure(&arena, count - 1, arguments + 1);
+        else if (text_equal(arguments[0], TEXT("measure"))) result = command_measure(&arena, &command_options, count - 1, arguments + 1);
         else if (text_equal(arguments[0], TEXT("code"))) result = command_code(&arena, count - 1, arguments + 1);
         else if (text_equal(arguments[0], TEXT("ir"))) result = command_ir(&arena, count - 1, arguments + 1);
         else if (text_equal(arguments[0], TEXT("build"))) result = command_build(&arena, count - 1, arguments + 1);

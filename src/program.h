@@ -252,6 +252,8 @@ typedef struct Program {
     u64 context_default_offset;
     // bounds_failed of the prelude, which the failed bounds checks call, or NO_PROCEDURE.
     u32 bounds_failed_procedure;
+    // The places of the globals are fixed: the parallel lowering reads them.
+    bool data_frozen;
     // For each procedure: the node + 1 of its first read of the context
     // outside a push_context, after the closure over the calls; and whether
     // it changes r15 by a push_context. A procedure with either keeps r15.

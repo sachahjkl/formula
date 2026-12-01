@@ -20,6 +20,7 @@ typedef struct Target {
 
 typedef struct Lowerer {
     Program *program;
+    Data_Piece *piece;   // the data of the parallel phase, or NULL: rodata
     Source *s;
     Types *types;
     Ir *ir;
@@ -411,7 +412,17 @@ static void seal_block(Lowerer *l, u32 block) {
 }
 
 static void lower_error(Lowerer *l, u32 node, const char *message) {
-    source_error(l->s, l->s->token_starts[l->s->node_tokens[node]], message);
+    Data_Piece *piece = l->piece;
+    if (piece == NULL) {
+        source_error(l->s, l->s->token_starts[l->s->node_tokens[node]], message);
+    } else {
+        // The count goes on past the room: the join sees that an error came.
+        if (piece->error_count < DATA_PIECE_ERRORS) {
+            piece->error_nodes[piece->error_count] = node;
+            piece->error_messages[piece->error_count] = message;
+        }
+        piece->error_count++;
+    }
 }
 
 static Ir_Type node_ir_type(Lowerer *l, u32 node) {
@@ -508,6 +519,79 @@ static bool entity_is_local(Lowerer *l, u32 entity) {
 
 static u32 data_address(Lowerer *l, Section section, u64 offset) {
     return value_new(l, IR_DATA, IR_64, section, (u32)offset, IR_NO_VALUE, 0);
+}
+
+// The data of the lowering: in the piece of the procedure on a thread of the
+// parallel phase, in rodata with no piece. Each one gives its section.
+static u64 piece_reserve(Data_Piece *piece, u64 size, u64 align) {
+    u8 *memory = (u8 *)arena_push(piece->bytes, size == 0 ? 1 : size, align);
+    return (u64)(memory - piece->bytes->base) - piece->start;
+}
+
+static u8 *piece_at(Data_Piece *piece, u64 offset) {
+    return piece->bytes->base + piece->start + offset;
+}
+
+static void lower_data_pointer(Lowerer *l, u64 place, Section target, u64 target_offset) {
+    if (l->piece != NULL) {
+        u32_array_push(l->piece->lists, &l->piece->pointers, (u32)place);
+        u32_array_push(l->piece->lists, &l->piece->pointers, target);
+        u32_array_push(l->piece->lists, &l->piece->pointers, (u32)target_offset);
+    } else {
+        data_pointer(l->program, SECTION_RODATA, place, target, target_offset);
+    }
+}
+
+static u64 lower_reserve(Lowerer *l, u64 size, u64 align, Section *section, u8 **at) {
+    u64 result;
+    if (l->piece != NULL) {
+        result = piece_reserve(l->piece, size, align);
+        *at = piece_at(l->piece, result);
+        *section = SECTION_PIECE;
+    } else {
+        result = data_reserve(l->program, SECTION_RODATA, size, align);
+        *at = l->program->rodata.base + result;
+        *section = SECTION_RODATA;
+    }
+    return result;
+}
+
+// The bytes and a 0. With no piece, two equal strings have one offset.
+static u64 lower_string_bytes(Lowerer *l, Text bytes, Section *section) {
+    u64 result;
+    if (l->piece != NULL) {
+        u8 *at;
+        result = lower_reserve(l, bytes.count + 1, 1, section, &at);
+        memcpy(at, bytes.bytes, bytes.count);
+    } else {
+        result = data_string_bytes(l->program, bytes);
+        *section = SECTION_RODATA;
+    }
+    return result;
+}
+
+// A string value: a pointer to its bytes and its count.
+static u64 lower_string_value(Lowerer *l, Text bytes, Section *section) {
+    u64 result;
+    if (l->piece != NULL) {
+        Section bytes_section;
+        u64 data = lower_string_bytes(l, bytes, &bytes_section);
+        u8 *at;
+        result = lower_reserve(l, 16, 8, section, &at);
+        u64 count = bytes.count;
+        memcpy(at + 8, &count, 8);
+        lower_data_pointer(l, result, bytes_section, data);
+    } else {
+        result = data_string_value(l->program, bytes);
+        *section = SECTION_RODATA;
+    }
+    return result;
+}
+
+static u32 string_address(Lowerer *l, Text bytes, bool value) {
+    Section section;
+    u64 offset = value ? lower_string_value(l, bytes, &section) : lower_string_bytes(l, bytes, &section);
+    return data_address(l, section, offset);
 }
 
 // The least member of the enumeration that indexes an array, or 0.
@@ -1556,12 +1640,20 @@ static u32 lower_expression_inner(Lowerer *l, u32 node) {
     if (program->node_modes[node] == MODE_CONSTANT && program->constants.kinds[program->node_constants[node]] == CONSTANT_STRING) {
         Text bytes = program->constants.strings[program->node_constants[node]];
         u32 type = program->node_types[node];
-        if (l->types->kinds[type] == KIND_CSTRING) result = data_address(l, SECTION_RODATA, data_string_bytes(program, bytes));
-        else result = data_address(l, SECTION_RODATA, data_string_value(program, bytes));
+        result = string_address(l, bytes, l->types->kinds[type] != KIND_CSTRING);
     } else if (program->node_modes[node] == MODE_CONSTANT && program->constants.kinds[program->node_constants[node]] == CONSTANT_BYTES) {
         // A value in memory from a #run: its bytes in rodata.
         u32 type = program->node_types[node];
-        result = data_address(l, SECTION_RODATA, data_bytes(program, program->node_constants[node], l->types->aligns[type]));
+        if (l->piece != NULL) {
+            Text bytes = program->constants.strings[program->node_constants[node]];
+            Section section;
+            u8 *at;
+            u64 offset = lower_reserve(l, bytes.count, l->types->aligns[type], &section, &at);
+            memcpy(at, bytes.bytes, bytes.count);
+            result = data_address(l, section, offset);
+        } else {
+            result = data_address(l, SECTION_RODATA, data_bytes(program, program->node_constants[node], l->types->aligns[type]));
+        }
     } else if (program->node_modes[node] == MODE_CONSTANT && type_wide(l->types, program->node_types[node])) {
         Int128 value = program->constants.integers[program->node_constants[node]];
         Wide halves;
@@ -2554,13 +2646,13 @@ static u32 place_value(Lowerer *l, u32 node, u32 place_type) {
     u32 slot = slot_new(l, types->sizes[place_type], types->aligns[place_type]);
     u32 first = types->field_firsts[place_type];
     Text procedure = l->procedure != NO_PROCEDURE ? procedure_name(program, l->procedure) : TEXT("");
-    u32 file_text = data_address(l, SECTION_RODATA, data_string_value(program, s->file_paths[file]));
+    u32 file_text = string_address(l, s->file_paths[file], true);
     emit(l, IR_COPY, IR_VOID, address_add(l, slot, types->field_offsets[first]), file_text, 16);
     u32 line_value = constant(l, IR_S32, (i64)line);
     emit(l, IR_STORE, IR_VOID, address_add(l, slot, types->field_offsets[first + 1]), line_value, IR_NO_VALUE);
     u32 column_value = constant(l, IR_S32, (i64)column);
     emit(l, IR_STORE, IR_VOID, address_add(l, slot, types->field_offsets[first + 2]), column_value, IR_NO_VALUE);
-    u32 procedure_text = data_address(l, SECTION_RODATA, data_string_value(program, procedure));
+    u32 procedure_text = string_address(l, procedure, true);
     emit(l, IR_COPY, IR_VOID, address_add(l, slot, types->field_offsets[first + 3]), procedure_text, 16);
     return slot;
 }
@@ -2592,7 +2684,7 @@ static void assertion_failed(Lowerer *l, u32 node, u32 message_node) {
         seal_block(l, call_block);
         l->block = call_block;
         u32 values[2];
-        values[0] = message_node != 0 ? lower_expression(l, message_node) : data_address(l, SECTION_RODATA, data_string_value(program, TEXT("")));
+        values[0] = message_node != 0 ? lower_expression(l, message_node) : string_address(l, TEXT(""), true);
         values[1] = place_value(l, node, place_type);
         u32 list = list_make(l, 2, values);
         emit(l, IR_CALL_INDIRECT, IR_VOID, handler, IR_NO_VALUE, list);
@@ -2605,7 +2697,7 @@ static void assertion_failed(Lowerer *l, u32 node, u32 message_node) {
 
 // A Source_Place of a node in rodata: the file, the line, the column and the
 // procedure, with their strings.
-static u64 place_data(Lowerer *l, u32 node, u32 place_type) {
+static u64 place_data(Lowerer *l, u32 node, u32 place_type, Section *section) {
     Source *s = l->s;
     Program *program = l->program;
     Types *types = l->types;
@@ -2615,19 +2707,21 @@ static u64 place_data(Lowerer *l, u32 node, u32 place_type) {
     source_place(s, s->token_starts[s->node_tokens[node]], &file, &line, &column);
     Text procedure = l->procedure != NO_PROCEDURE ? procedure_name(program, l->procedure) : TEXT("");
     u32 first = types->field_firsts[place_type];
-    u64 result = data_reserve(program, SECTION_RODATA, types->sizes[place_type], types->aligns[place_type]);
-    u64 file_bytes = data_string_bytes(program, s->file_paths[file]);
-    u64 procedure_bytes = data_string_bytes(program, procedure);
-    u8 *at = program->rodata.base + result;
+    Section file_section;
+    u64 file_bytes = lower_string_bytes(l, s->file_paths[file], &file_section);
+    Section procedure_section;
+    u64 procedure_bytes = lower_string_bytes(l, procedure, &procedure_section);
+    u8 *at;
+    u64 result = lower_reserve(l, types->sizes[place_type], types->aligns[place_type], section, &at);
     u64 file_count = s->file_paths[file].count;
     u64 procedure_count = procedure.count;
     i32 line_value = (i32)line;
     i32 column_value = (i32)column;
-    data_pointer(program, SECTION_RODATA, result + types->field_offsets[first], SECTION_RODATA, file_bytes);
+    lower_data_pointer(l, result + types->field_offsets[first], file_section, file_bytes);
     memcpy(at + types->field_offsets[first] + 8, &file_count, 8);
     memcpy(at + types->field_offsets[first + 1], &line_value, 4);
     memcpy(at + types->field_offsets[first + 2], &column_value, 4);
-    data_pointer(program, SECTION_RODATA, result + types->field_offsets[first + 3], SECTION_RODATA, procedure_bytes);
+    lower_data_pointer(l, result + types->field_offsets[first + 3], procedure_section, procedure_bytes);
     memcpy(at + types->field_offsets[first + 3] + 8, &procedure_count, 8);
     return result;
 }
@@ -2646,12 +2740,14 @@ static void bounds_check(Lowerer *l, u32 node, u32 index, u32 limit, bool slice)
                  (program->procedure_context_uses[l->procedure] != 0 || program->procedure_context_pushes[l->procedure] != 0) &&
                  types->call_forms[program->procedure_types[l->procedure]] == CALL_FORM_DEFAULT;
     u32 place = IR_NO_VALUE;
+    Section section = SECTION_RODATA;
     if (keeps) {
         u32 callee_type = program->procedure_types[callee];
-        place = (u32)place_data(l, node, types->field_types[types->field_firsts[callee_type] + 3]);
+        place = (u32)place_data(l, node, types->field_types[types->field_firsts[callee_type] + 3], &section);
     }
     u32 check = emit(l, IR_BOUNDS, IR_VOID, index, limit, place);
-    l->ir->b2[check] = slice ? 1 : 0;
+    // b2: 1 for a bound of a slice, 2 when the place is in the piece of the procedure.
+    l->ir->b2[check] = (u8)((slice ? 1 : 0) | (section == SECTION_PIECE ? 2 : 0));
 }
 
 static u32 lower_call(Lowerer *l, u32 node) {
@@ -3643,7 +3739,7 @@ void lower_run(Arena *arena, Program *program, u32 expression, Ir *ir) {
     ir_resolve_operands(ir);
 }
 
-void lower(Arena *arena, Program *program, u32 procedure, Ir *ir) {
+void lower(Arena *arena, Program *program, u32 procedure, Ir *ir, Data_Piece *piece) {
     Source *s = &program->source;
     Types *types = &program->types;
     u32 node = program->procedure_nodes[procedure];
@@ -3664,6 +3760,7 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir) {
     Lowerer lowerer = {0};
     Lowerer *l = &lowerer;
     l->program = program;
+    l->piece = piece;
     l->s = s;
     l->types = types;
     l->ir = ir;

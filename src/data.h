@@ -11,6 +11,9 @@ typedef enum Section {
     SECTION_CODE = 0,
     SECTION_RODATA = 1,
     SECTION_DATA = 2,
+    // The data of one procedure from the parallel lowering: an offset in its
+    // piece, which the generator places in rodata (ir.h, Data_Piece).
+    SECTION_PIECE = 3,
 } Section;
 
 // The addresses of the interpreter of compile-time code: each section at a

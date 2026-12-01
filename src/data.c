@@ -155,6 +155,8 @@ u64 data_global(Program *program, u32 entity) {
     Types *types = &program->types;
     Entities *e = &program->entities;
     if (program->global_offsets[entity] == 0) {
+        // The parallel lowering only reads the places that the generator gave first.
+        if (program->data_frozen) fault_stop(__FILE__, __LINE__, "a global has no place before the parallel lowering");
         // A constant in memory gets its bytes in rodata, a variable in data.
         u32 type = e->types[entity];
         Section section = e->kinds[entity] == ENTITY_CONSTANT || (e->flags[entity] & ENTITY_RODATA) ? SECTION_RODATA : SECTION_DATA;

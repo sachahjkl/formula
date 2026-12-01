@@ -595,7 +595,7 @@ static Ir *procedure_ir(Interpreter *in, u32 procedure) {
             fault(in, "it calls a procedure with faults", procedure);
         } else {
             result = ARENA_PUSH_ARRAY(&in->arena, Ir, 1);
-            lower(&in->arena, program, procedure, result);
+            lower(&in->arena, program, procedure, result, NULL);
             if (program->source.error_count != errors) {
                 fault(in, "it calls a procedure that the compiler cannot lower yet", procedure);
                 result = NULL;
@@ -776,7 +776,7 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
                 if ((u64)x >= (u64)y && ir->c[v] != IR_NO_VALUE && in->program->bounds_failed_procedure != NO_PROCEDURE) {
                     // bounds_failed with the index, the limit, the kind and the place; its
                     // handler may fault first, and the first fault stays.
-                    i64 passed[4] = {x, y, ir->b2[v], (i64)(VIRTUAL_RODATA + ir->c[v])};
+                    i64 passed[4] = {x, y, ir->b2[v] & 1, (i64)(VIRTUAL_RODATA + ir->c[v])};
                     i64 returned[4] = {0, 0, 0, 0};
                     call(in, in->program->bounds_failed_procedure, passed, 4, returned, procedure);
                 }

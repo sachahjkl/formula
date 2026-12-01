@@ -232,7 +232,7 @@ static void inline_at(Ir *ir, Ir *callee, u32 call, u32 block, u32 place, Arena 
     ir->replacements[call] = results[0];
 }
 
-void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena) {
+void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece) {
     Temp scratch = scratch_begin(&arena, 1);
     // The calls of the caller as lowered: the copies hold calls too, which wait
     // for a later round, so a recursion does not grow.
@@ -240,9 +240,12 @@ void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena) {
     for (u32 call = 0; call < original; call++) {
         if (ir->ops[call] != IR_CALL) continue;
         u32 callee_procedure = ir->a[call];
-        if (callee_procedure == procedure || program->procedure_imports[callee_procedure]) continue;
+        // An instance of a polymorphic procedure is not copied: its lowering
+        // writes its snapshot into the facts of the nodes that all of its
+        // instances share, which one thread does at a time.
+        if (callee_procedure == procedure || program->procedure_imports[callee_procedure] || program->procedure_snapshots[callee_procedure] != NULL) continue;
         Ir *callee = ARENA_PUSH_ARRAY(scratch.arena, Ir, 1);
-        lower(scratch.arena, program, callee_procedure, callee);
+        lower(scratch.arena, program, callee_procedure, callee, piece);
         optimize(callee);
         if (!inlinable(callee)) continue;
         // The place of the call in its block.
