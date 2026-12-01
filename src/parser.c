@@ -13,6 +13,7 @@ typedef struct Parser {
     Arena *arena;
     Source *source;
     u32 token;
+    u32 end_token;   // the parse stops there: the end of a block parsed again
     bool failed;
     // In the head of an if, a for or a switch, '{' starts the body, not a
     // compound literal: as Odin, a literal there needs parentheses.
@@ -22,12 +23,12 @@ typedef struct Parser {
 } Parser;
 
 static Token_Kind peek(Parser *p) {
-    return (Token_Kind)p->source->token_kinds[p->token];
+    return p->token >= p->end_token ? TOKEN_END : (Token_Kind)p->source->token_kinds[p->token];
 }
 
 static Token_Kind peek_at(Parser *p, u32 ahead) {
     u32 index = p->token + ahead;
-    if (index >= p->source->token_count) return TOKEN_END;
+    if (index >= p->source->token_count || index >= p->end_token) return TOKEN_END;
     return (Token_Kind)p->source->token_kinds[index];
 }
 
@@ -1310,8 +1311,11 @@ bool parse_generated(Arena *arena, Source *source, u32 file, bool statements) {
     Parser p = {0};
     p.arena = arena;
     p.source = source;
+    p.end_token = 0xFFFFFFFFu;
     p.token = source->file_first_tokens[file];
     source->file_first_nodes[file] = source->node_count;
+    u32_array_push(arena, &source->node_files, source->node_count);
+    u32_array_push(arena, &source->node_files, file);
     source->file_statements[file] = statements;
     u32 mark = list_begin(&p);
     while (!p.failed) {
@@ -1333,12 +1337,53 @@ bool parse_generated(Arena *arena, Source *source, u32 file, bool statements) {
     return result;
 }
 
+u32 parse_block_again(Arena *arena, Source *source, u32 block, bool statements) {
+    Parser p = {0};
+    p.arena = arena;
+    p.source = source;
+    // The token after the '{' of the block, up to its matching '}'.
+    u32 open = source->node_tokens[block];
+    u32 depth = 0;
+    u32 close = open;
+    for (u32 t = open; t < source->token_count; t++) {
+        Token_Kind kind = (Token_Kind)source->token_kinds[t];
+        if (kind == TOKEN_LEFT_BRACE) depth++;
+        if (kind == TOKEN_RIGHT_BRACE) {
+            depth--;
+            if (depth == 0) {
+                close = t;
+                break;
+            }
+        }
+    }
+    p.token = open + 1;
+    p.end_token = close;
+    u32 file = file_of_node(source, block);
+    u32_array_push(arena, &source->node_files, source->node_count);
+    u32_array_push(arena, &source->node_files, file);
+    u32 mark = list_begin(&p);
+    while (!p.failed) {
+        skip_semicolons(&p);
+        if (p.token >= close) break;
+        u32 item = parse_statement(&p);
+        if (p.failed) break;
+        list_push(&p, item);
+    }
+    u32 items = list_end(&p, mark);
+    u32 result = 0;
+    if (!p.failed) result = node_add(&p, statements ? NODE_BLOCK : NODE_FILE, open, items, 0);
+    return result;
+}
+
 bool parse(Arena *arena, Source *source, u32 file) {
     Parser p = {0};
     p.arena = arena;
     p.source = source;
+    p.end_token = 0xFFFFFFFFu;
     p.token = source->file_first_tokens[file];
     source->file_first_nodes[file] = source->node_count;
+    u32_array_push(arena, &source->node_files, source->node_count);
+    u32_array_push(arena, &source->node_files, file);
 
     skip_semicolons(&p);
     expect(&p, TOKEN_MODULE, "a file starts with 'module' and the name of its source module");

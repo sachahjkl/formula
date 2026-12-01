@@ -2,16 +2,20 @@
 // of constants, conversions, calls and the built-in procedures.
 #include "checker.h"
 
-// Source_Place of the prelude.
-u32 place_type(Checker *c) {
+// A type of the prelude, by its name.
+u32 prelude_type(Checker *c, Text name) {
     u32 result = TYPE_INVALID;
-    u32 found = c->source->prelude_module != 0 ? module_lookup(c, c->source->prelude_module, TEXT("Source_Place")) : 0;
+    u32 found = c->source->prelude_module != 0 ? module_lookup(c, c->source->prelude_module, name) : 0;
     if (found != 0) {
         Entities *e = &c->program->entities;
         if (e->states[found - 1] != ENTITY_RESOLVED) resolve_entity(c, found - 1);
         result = e->types[found - 1];
     }
     return result;
+}
+
+u32 place_type(Checker *c) {
+    return prelude_type(c, TEXT("Source_Place"));
 }
 
 void record(Checker *c, u32 node, Operand operand) {
@@ -1888,6 +1892,10 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
             if (result.type == TYPE_INVALID) result.mode = MODE_INVALID;
         } else if (text_equal(name, TEXT("force_inline")) || text_equal(name, TEXT("force_no_inline"))) {
             result = check_expression(c, s->node_a[node], expected);
+        } else if (text_equal(name, TEXT("code"))) {
+            // #code { ... }: a constant Code, the block node; #insert parses it again.
+            u32 code = prelude_type(c, TEXT("Code"));
+            if (code != TYPE_INVALID) result = constant_operand(code, constant_integer(c, int128_from_u64(s->node_a[node])));
         } else if (text_equal(name, TEXT("run"))) {
             // The value of the expression, computed now: a constant.
             u32 inner = s->node_a[node];

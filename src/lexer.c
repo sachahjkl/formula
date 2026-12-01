@@ -72,14 +72,17 @@ void source_place(Source *source, u32 offset, u32 *file, u32 *line, u32 *column)
 }
 
 u32 file_of_node(Source *source, u32 node) {
+    // The last range that starts at the node or before.
+    u32 ranges = source->node_files.count / 2;
     u32 low = 0;
-    u32 high = source->file_count;
+    u32 high = ranges;
     while (high - low > 1) {
         u32 middle = (low + high) / 2;
-        if (source->file_first_nodes[middle] <= node) low = middle;
+        if (source->node_files.items[2 * middle] <= node) low = middle;
         else high = middle;
     }
-    return low;
+    u32 result = ranges > 0 ? source->node_files.items[2 * low + 1] : 0;
+    return result;
 }
 
 void source_error(Source *source, u32 offset, const char *message) {

@@ -194,7 +194,10 @@ static const char prelude_text[] =
     "Maybe :: union($T: typeid) { T }\n"
     "\n"
     "// A place of the source: #location() and #caller_location give one.\n"
-    "Source_Place :: struct { file: string, line, column: i32, procedure: string }\n";
+    "Source_Place :: struct { file: string, line, column: i32, procedure: string }\n"
+    "\n"
+    "// The parsed tree of a #code block, for #insert: a value of the compile only.\n"
+    "Code :: distinct u32\n";
 
 bool source_load(Arena *arena, Source *source, Text root) {
     module_add(source, path_normalize(arena, root), false);

@@ -168,6 +168,10 @@ typedef struct Source {
     u32 file_roots[FILE_MOST];
     u32 file_first_tokens[FILE_MOST];
     u32 file_first_nodes[FILE_MOST];
+    // The ranges of nodes and their files, in the order of the nodes: two
+    // words each, the first node and the file. A block that is parsed again
+    // makes nodes of the file of the block after nodes of later files.
+    U32_Array node_files;
     // A file of generated statements has a block as its root, not a file node.
     bool file_statements[FILE_MOST];
 
@@ -205,6 +209,10 @@ bool is_caller_location(Source *source, u32 node);
 
 // Parses a generated file: declarations, with no module line, or statements.
 bool parse_generated(Arena *arena, Source *source, u32 file, bool statements);
+// Parses the tokens inside the braces of a block again, as new nodes with
+// the places of the source: the insert of a Code value. Gives a block or a
+// file node, or 0 after a diagnostic.
+u32 parse_block_again(Arena *arena, Source *source, u32 block, bool statements);
 // The file of a string of #insert: its path names the place of the insert
 // and the hash of the text, and its line 1 names its origin. Gives the file,
 // lexed and parsed, or FILE_MOST after a diagnostic.

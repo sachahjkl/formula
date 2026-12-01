@@ -869,14 +869,16 @@ static bool is_insert(Source *s, u32 node) {
     return inner != 0 && s->node_kinds[inner] == NODE_TAGGED && text_equal(token_text(s, s->node_tokens[inner]), TEXT("insert"));
 }
 
-// The text of an #insert: a constant string, from its expression.
-bool insert_text(Checker *c, u32 tagged, Text *text) {
+bool insert_source(Checker *c, u32 tagged, Text *text, u32 *block) {
     Source *s = c->source;
-    Operand value = check_expression(c, s->node_a[tagged], TYPE_STRING);
-    bool result = value.mode == MODE_CONSTANT && c->program->constants.kinds[value.constant] == CONSTANT_STRING;
-    if (result) *text = c->program->constants.strings[value.constant];
-    else if (value.mode != MODE_INVALID) error_at(c, tagged, "#insert takes a constant string");
-    return result;
+    Operand value = check_expression(c, s->node_a[tagged], TYPE_INVALID);
+    u32 code = prelude_type(c, TEXT("Code"));
+    bool is_code = value.mode == MODE_CONSTANT && value.type == code && code != TYPE_INVALID;
+    bool is_text = value.mode == MODE_CONSTANT && c->program->constants.kinds[value.constant] == CONSTANT_STRING;
+    *block = is_code ? (u32)c->program->constants.integers[value.constant].low : 0;
+    if (is_text) *text = c->program->constants.strings[value.constant];
+    if (!is_code && !is_text && value.mode != MODE_INVALID) error_at(c, tagged, "#insert takes a constant string or a Code");
+    return is_code || is_text;
 }
 
 static void collect_list(Checker *c, u32 file, u32 list);
@@ -897,6 +899,7 @@ static void file_level_expand(Checker *c, u32 file, u32 list) {
     for (u32 i = 0; i < list_count(s, list); i++) {
         u32 node = list_items(s, list)[i];
         Text text;
+        u32 block;
         if (s->node_kinds[node] == NODE_IF) {
             // when: the branch that holds joins the source module. A chain
             // of else when goes down its branches.
@@ -923,12 +926,21 @@ static void file_level_expand(Checker *c, u32 file, u32 list) {
                 collect_list(c, file, s->node_a[chosen]);
                 file_lists_push(c, file, s->node_a[chosen]);
             }
-        } else if (is_insert(s, node) && insert_text(c, s->node_a[node], &text)) {
-            u32 generated = source_add_generated(c->arena, s, s->token_starts[s->node_tokens[s->node_a[node]]], text, s->file_modules[file], false);
-            if (generated != FILE_MOST) {
-                generated_imports(c, generated, file);
-                collect_list(c, generated, s->node_a[s->file_roots[generated]]);
-                file_lists_push(c, generated, s->node_a[s->file_roots[generated]]);
+        } else if (is_insert(s, node) && insert_source(c, s->node_a[node], &text, &block)) {
+            if (block != 0) {
+                // A Code: its declarations, parsed again, in this file.
+                u32 parsed = parse_block_again(c->arena, s, block, false);
+                if (parsed != 0) {
+                    collect_list(c, file, s->node_a[parsed]);
+                    file_lists_push(c, file, s->node_a[parsed]);
+                }
+            } else {
+                u32 generated = source_add_generated(c->arena, s, s->token_starts[s->node_tokens[s->node_a[node]]], text, s->file_modules[file], false);
+                if (generated != FILE_MOST) {
+                    generated_imports(c, generated, file);
+                    collect_list(c, generated, s->node_a[s->file_roots[generated]]);
+                    file_lists_push(c, generated, s->node_a[s->file_roots[generated]]);
+                }
             }
         }
         c->current_file = file;

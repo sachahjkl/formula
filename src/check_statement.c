@@ -718,12 +718,21 @@ void check_statement(Checker *c, u32 node) {
             // The statements of the text, in the scope of the insert. The
             // block of each check is new, so each instance has its own nodes.
             Text text;
-            if (insert_text(c, expression, &text)) {
-                u32 file = source_add_generated(c->arena, s, s->token_starts[s->node_tokens[expression]], text, s->file_modules[c->current_file], true);
-                if (file != FILE_MOST) {
-                    u32 block = s->file_roots[file];
+            u32 code;
+            if (insert_source(c, expression, &text, &code)) {
+                u32 block = 0;
+                if (code != 0) {
+                    // A Code: its statements, parsed again with their places.
+                    block = parse_block_again(c->arena, s, code, true);
+                } else {
+                    u32 file = source_add_generated(c->arena, s, s->token_starts[s->node_tokens[expression]], text, s->file_modules[c->current_file], true);
+                    if (file != FILE_MOST) {
+                        block = s->file_roots[file];
+                        generated_imports(c, file, c->current_file);
+                    }
+                }
+                if (block != 0) {
                     c->program->node_entities[expression] = block;
-                    generated_imports(c, file, c->current_file);
                     check_statement_list(c, s->node_a[block]);
                 }
             }
