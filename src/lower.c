@@ -654,6 +654,7 @@ static u32 call_result(Lowerer *l, u32 call, u32 callee_type, u32 i) {
 }
 
 static u32 lower_address(Lowerer *l, u32 node);
+static u32 slice_literal(Lowerer *l, u32 node, u32 type);
 static u32 lower_condition_branch(Lowerer *l, u32 node, u32 if_true, u32 if_false);
 
 // && and ||: the right operand runs only when it decides.
@@ -2273,6 +2274,10 @@ static u32 lower_address(Lowerer *l, u32 node) {
     }
     case NODE_COMPOUND: {
         u32 type = program->node_types[node];
+        if (types->kinds[type] == KIND_SLICE) {
+            result = slice_literal(l, node, type);
+            break;
+        }
         u32 slot = slot_new(l, types->sizes[type], types->aligns[type]);
         emit(l, IR_ZERO, IR_VOID, slot, IR_NO_VALUE, (u32)types->sizes[type]);
         u32 elements = s->node_b[node];
@@ -2839,6 +2844,46 @@ static void bounds_check(Lowerer *l, u32 node, u32 index, u32 limit, bool slice)
     u32 check = emit(l, IR_BOUNDS, IR_VOID, index, limit, place);
     // b2: 1 for a bound of a slice, 2 when the place is in the piece of the procedure.
     l->ir->b2[check] = (u8)((slice ? 1 : 0) | (section == SECTION_PIECE ? 2 : 0));
+}
+
+// []T{...}: an array of the procedure that holds the elements, its length
+// the last index + 1, then the slice of it, in a slot of 16 bytes.
+static u32 slice_literal(Lowerer *l, u32 node, u32 type) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Types *types = l->types;
+    u32 element = types->elements[type];
+    u64 size = types->sizes[element];
+    u32 elements = s->node_b[node];
+    u32 count = list_count(s, elements);
+    u64 length = 0;
+    u64 next = 0;
+    for (u32 i = 0; i < count; i++) {
+        u32 item = list_items(s, elements)[i];
+        if (s->node_kinds[item] == NODE_FIELD_VALUE) next = program->constants.integers[program->node_constants[s->node_a[item]]].low;
+        next++;
+        if (next > length) length = next;
+    }
+    u32 data = constant(l, IR_64, 0);
+    if (length > 0) {
+        u32 array = slot_new(l, size * length, types->aligns[element]);
+        emit(l, IR_ZERO, IR_VOID, array, IR_NO_VALUE, (u32)(size * length));
+        next = 0;
+        for (u32 i = 0; i < count; i++) {
+            u32 item = list_items(s, elements)[i];
+            bool named = s->node_kinds[item] == NODE_FIELD_VALUE;
+            if (named) next = program->constants.integers[program->node_constants[s->node_a[item]]].low;
+            u32 value = lower_expression(l, named ? s->node_b[item] : item);
+            store_to(l, address_add(l, array, next * size), value, element);
+            next++;
+        }
+        data = array;
+    }
+    u32 result = slot_new(l, 16, 8);
+    emit(l, IR_STORE, IR_VOID, result, data, IR_NO_VALUE);
+    u32 length_value = constant(l, IR_64, (i64)length);
+    emit(l, IR_STORE, IR_VOID, address_add(l, result, 8), length_value, IR_NO_VALUE);
+    return result;
 }
 
 static u32 lower_call(Lowerer *l, u32 node) {

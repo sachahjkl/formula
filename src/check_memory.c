@@ -340,6 +340,29 @@ Operand check_compound(Checker *c, u32 node, u32 expected) {
             if (ok) check_value_of_type(c, value, element, "the element has the type");
             next++;
         }
+    } else if (ok && kind == KIND_SLICE) {
+        // []T{...}: its elements live in an array of the procedure, as in Odin;
+        // an element may name its index, and the length follows the last one.
+        u32 element = types->elements[type];
+        for (u32 i = 0; i < count && ok; i++) {
+            u32 item = items[i];
+            u32 value = item;
+            if (s->node_kinds[item] == NODE_FIELD_VALUE) {
+                Operand index = check_expression(c, s->node_a[item], TYPE_INT);
+                if (index.mode != MODE_CONSTANT || k->kinds[index.constant] != CONSTANT_INTEGER || int128_is_negative(k->integers[index.constant])) {
+                    error_at(c, s->node_a[item], "the index of an element is a constant integer, 0 or more");
+                    ok = false;
+                } else {
+                    convert_to(c, s->node_a[item], &index, TYPE_INT, "the index");
+                }
+                value = s->node_b[item];
+            }
+            if (ok) check_value_of_type(c, value, element, "the element has the type");
+        }
+        if (ok && c->procedure == NO_PROCEDURE) {
+            error_at(c, node, "a slice literal lives in a procedure: its elements are on its stack");
+            ok = false;
+        }
     } else if (ok) {
         error_with_type(c, node, "compound literals of this type come with a later layer of the compiler", type);
         ok = false;
