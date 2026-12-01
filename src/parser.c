@@ -2,6 +2,7 @@
 // the changes of formula. The nodes go in post-order into flat arrays: a
 // child always has a smaller index than its parent.
 #include "source.h"
+#include "jobs.h"
 
 const char *const node_kind_names[NODE_KIND_COUNT] = {
 #define NODE_NAME_TEXT(name) #name,
@@ -20,6 +21,16 @@ typedef struct Parser {
     i32 expression_level;
     // The items of the lists being built, before each is copied to extra.
     U32_Array stack;
+    // A chunk of a file parsed on a thread: its nodes and its words of extra
+    // go to ranges that the file gave it, and its first error waits for the
+    // join, which reports the errors of the chunks in their order.
+    bool ranged;
+    u32 node_next;
+    u32 node_limit;
+    u32 extra_next;
+    u32 extra_limit;
+    u32 error_token;
+    const char *error_message;
 } Parser;
 
 static Token_Kind peek(Parser *p) {
@@ -38,8 +49,14 @@ static bool peek_name(Parser *p, const char *name) {
 
 static u32 node_add(Parser *p, Node_Kind kind, u32 token, u32 a, u32 b) {
     Source *s = p->source;
-    if (s->node_count == s->node_capacity) fault_stop(__FILE__, __LINE__, "the nodes passed their bound");
-    u32 index = s->node_count++;
+    u32 index;
+    if (p->ranged) {
+        if (p->node_next == p->node_limit) fault_stop(__FILE__, __LINE__, "the nodes of a chunk passed their bound");
+        index = p->node_next++;
+    } else {
+        if (s->node_count == s->node_capacity) fault_stop(__FILE__, __LINE__, "the nodes passed their bound");
+        index = s->node_count++;
+    }
     s->node_kinds[index] = (u8)kind;
     s->node_tokens[index] = token;
     s->node_a[index] = a;
@@ -48,7 +65,12 @@ static u32 node_add(Parser *p, Node_Kind kind, u32 token, u32 a, u32 b) {
 }
 
 static void fail_at(Parser *p, u32 token, const char *message) {
-    if (!p->failed) source_error(p->source, p->source->token_starts[token], message);
+    if (!p->failed && p->ranged) {
+        p->error_token = token;
+        p->error_message = message;
+    } else if (!p->failed) {
+        source_error(p->source, p->source->token_starts[token], message);
+    }
     p->failed = true;
 }
 
@@ -85,12 +107,25 @@ static void list_push(Parser *p, u32 item) {
     u32_array_push(p->arena, &p->stack, item);
 }
 
+// A word of extra: at the end of extra, or in the range of a chunk.
+static void extra_add(Parser *p, u32 word) {
+    if (p->ranged) {
+        if (p->extra_next == p->extra_limit) fault_stop(__FILE__, __LINE__, "the extra words of a chunk passed their bound");
+        p->source->extra.items[p->extra_next++] = word;
+    } else {
+        u32_array_push(p->arena, &p->source->extra, word);
+    }
+}
+
+static u32 extra_place(Parser *p) {
+    return p->ranged ? p->extra_next : p->source->extra.count;
+}
+
 static u32 list_end(Parser *p, u32 mark) {
-    U32_Array *extra = &p->source->extra;
-    u32 index = extra->count;
+    u32 index = extra_place(p);
     u32 count = p->stack.count - mark;
-    u32_array_push(p->arena, extra, count);
-    for (u32 i = 0; i < count; i++) u32_array_push(p->arena, extra, p->stack.items[mark + i]);
+    extra_add(p, count);
+    for (u32 i = 0; i < count; i++) extra_add(p, p->stack.items[mark + i]);
     p->stack.count = mark;
     return index;
 }
@@ -100,9 +135,8 @@ static u32 empty_list(Parser *p) {
 }
 
 static u32 record(Parser *p, u32 count, const u32 *fields) {
-    U32_Array *extra = &p->source->extra;
-    u32 index = extra->count;
-    for (u32 i = 0; i < count; i++) u32_array_push(p->arena, extra, fields[i]);
+    u32 index = extra_place(p);
+    for (u32 i = 0; i < count; i++) extra_add(p, fields[i]);
     return index;
 }
 
@@ -393,7 +427,7 @@ static u32 parse_procedure_type(Parser *p) {
 static u32 parse_procedure(Parser *p, u32 tag_list_mark, bool has_tags) {
     u32 token = p->token;
     // The nodes of the procedure are the ones made from here to its own node.
-    u32 first_node = p->source->node_count;
+    u32 first_node = p->ranged ? p->node_next : p->source->node_count;
     u32 type = parse_procedure_type(p);
     if (p->failed || p->source->node_kinds[type] == NODE_PROCEDURE_GROUP) return type;
     u32 mark = has_tags ? tag_list_mark : list_begin(p);
@@ -785,9 +819,8 @@ static u32 parse_field_list(Parser *p, Token_Kind close, bool allow_unnamed) {
             u32 count = p->stack.count - pending;
             u32 names_list;
             {
-                U32_Array *extra = &s->extra;
-                names_list = extra->count;
-                u32_array_push(p->arena, extra, count);
+                names_list = extra_place(p);
+                extra_add(p, count);
                 for (u32 i = 0; i < count; i++) {
                     u32 name = p->stack.items[pending + i];
                     if (s->node_kinds[name] == NODE_POLYMORPHIC_TYPE) {
@@ -795,7 +828,7 @@ static u32 parse_field_list(Parser *p, Token_Kind close, bool allow_unnamed) {
                     } else if (s->node_kinds[name] != NODE_NAME) {
                         fail_at(p, s->node_tokens[name], "expected the name of a field");
                     }
-                    u32_array_push(p->arena, extra, name);
+                    extra_add(p, name);
                 }
                 p->stack.count = pending;
             }
@@ -837,8 +870,8 @@ static u32 parse_field_list(Parser *p, Token_Kind close, bool allow_unnamed) {
         // Types with no names: one field for each.
         for (u32 i = pending; i < p->stack.count; i++) {
             u32 type = p->stack.items[i];
-            u32 names = s->extra.count;
-            u32_array_push(p->arena, &s->extra, 0);
+            u32 names = extra_place(p);
+            extra_add(p, 0);
             u32 fields[5] = {pending_flags, names, type, 0, 0};
             p->stack.items[i] = node_add(p, NODE_FIELD, s->node_tokens[type], record(p, 5, fields), 0);
         }
@@ -1375,6 +1408,160 @@ u32 parse_block_again(Arena *arena, Source *source, u32 block, bool statements) 
     return result;
 }
 
+// The declarations of a file, from the token of the parser to the end of
+// the file: each goes on the stack of the parser.
+static void declarations_parse(Parser *p) {
+    Source *source = p->source;
+    while (!p->failed) {
+        skip_semicolons(p);
+        if (peek(p) == TOKEN_END) break;
+        u32 declaration;
+        if (peek(p) == TOKEN_IMPORT) {
+            declaration = parse_import(p);
+        } else {
+            declaration = parse_statement(p);
+        }
+        if (p->failed) break;
+        Node_Kind kind = (Node_Kind)source->node_kinds[declaration];
+        if (kind != NODE_DECLARATION && kind != NODE_IMPORT && kind != NODE_IF && kind != NODE_EXPRESSION_STATEMENT) {
+            fail_at(p, source->node_tokens[declaration], "expected a declaration at the level of the file");
+        } else {
+            list_push(p, declaration);
+            if (peek(p) != TOKEN_SEMICOLON && peek(p) != TOKEN_END) fail(p, "expected the end of the declaration");
+        }
+    }
+}
+
+// A large file parses in chunks on the job system. A chunk ends after a
+// semicolon between two declarations (depth 0 of brackets) past 16,384
+// tokens, so the cuts depend on the tokens only, not on the threads. Each
+// chunk gets ranges of nodes and of extra from its count of tokens: a token
+// makes 2 nodes at most and a node 12 words of extra at most, and the bound
+// is checked. The nodes between two ranges are holes of kind NONE.
+#define CHUNK_TOKENS_DEFAULT 16384
+#define CHUNK_NODES_PER_TOKEN 2
+#define CHUNK_EXTRA_PER_NODE 12
+
+typedef struct Chunk {
+    u32 token_start;
+    u32 token_end;
+    u32 node_start;
+    u32 node_end;      // after the parse: the next node of its range
+    u32 extra_start;
+    u32 extra_end;
+    u32 *items;        // the declarations, in order
+    u32 item_count;
+    bool failed;
+    u32 error_token;
+    const char *error_message;
+} Chunk;
+
+typedef struct Chunk_Parse {
+    Source *source;
+    Chunk *chunks;
+} Chunk_Parse;
+
+static void chunk_job(void *argument, u32 worker, u32 index) {
+    (void)worker;
+    Chunk_Parse *work = (Chunk_Parse *)argument;
+    Chunk *chunk = &work->chunks[index];
+    Temp scratch = scratch_begin(NULL, 0);
+    Parser p = {0};
+    p.arena = scratch.arena;
+    p.source = work->source;
+    p.token = chunk->token_start;
+    p.end_token = chunk->token_end;
+    p.ranged = true;
+    p.node_next = chunk->node_start;
+    p.node_limit = chunk->node_start + (chunk->token_end - chunk->token_start) * CHUNK_NODES_PER_TOKEN + 64;
+    p.extra_next = chunk->extra_start;
+    p.extra_limit = chunk->extra_end;
+    declarations_parse(&p);
+    chunk->node_end = p.node_next;
+    chunk->failed = p.failed;
+    chunk->error_token = p.error_token;
+    chunk->error_message = p.error_message;
+    chunk->item_count = p.stack.count;
+    for (u32 i = 0; i < p.stack.count; i++) chunk->items[i] = p.stack.items[i];
+    scratch_end(scratch);
+}
+
+static void declarations_parse_chunked(Parser *p, u32 file) {
+    Source *s = p->source;
+    // The tokens of the declarations: from the parser to the end token of the file.
+    u32 end = p->token;
+    while (s->token_kinds[end] != TOKEN_END) end++;
+    u32 chunk_count = 0;
+    const Compile_Options *options = s->options;
+    u32 chunk_tokens = options != NULL && options->chunk_tokens != 0 ? options->chunk_tokens : CHUNK_TOKENS_DEFAULT;
+    if (end - p->token >= 2 * chunk_tokens) {
+        u32 most = (end - p->token) / chunk_tokens + 2;
+        Chunk *chunks = ARENA_PUSH_ARRAY(p->arena, Chunk, most);
+        u32 depth = 0;
+        u32 start = p->token;
+        for (u32 t = p->token; t < end; t++) {
+            Token_Kind kind = (Token_Kind)s->token_kinds[t];
+            if (kind == TOKEN_LEFT_PARENTHESIS || kind == TOKEN_LEFT_BRACKET || kind == TOKEN_LEFT_BRACE) depth++;
+            else if ((kind == TOKEN_RIGHT_PARENTHESIS || kind == TOKEN_RIGHT_BRACKET || kind == TOKEN_RIGHT_BRACE) && depth > 0) depth--;
+            bool cut = kind == TOKEN_SEMICOLON && depth == 0 && t + 1 - start >= chunk_tokens && chunk_count + 1 < most;
+            if (cut) {
+                chunks[chunk_count].token_start = start;
+                chunks[chunk_count].token_end = t + 1;
+                chunk_count++;
+                start = t + 1;
+            }
+        }
+        chunks[chunk_count].token_start = start;
+        chunks[chunk_count].token_end = end;
+        chunk_count++;
+        // The ranges, one after the other from the end of the nodes and of extra.
+        u32 node_at = s->node_count;
+        u32 extra_at = s->extra.count;
+        for (u32 c = 0; c < chunk_count; c++) {
+            u32 tokens = chunks[c].token_end - chunks[c].token_start;
+            u32 nodes = tokens * CHUNK_NODES_PER_TOKEN + 64;
+            chunks[c].node_start = node_at;
+            chunks[c].extra_start = extra_at;
+            chunks[c].extra_end = extra_at + nodes * CHUNK_EXTRA_PER_NODE;
+            chunks[c].items = ARENA_PUSH_ARRAY_UNINITIALIZED(p->arena, u32, tokens + 1);
+            node_at += nodes;
+            extra_at = chunks[c].extra_end;
+        }
+        if (node_at > s->node_capacity) fault_stop(__FILE__, __LINE__, "the nodes of the chunks pass their bound");
+        // extra grows once to hold every range, with room after it for the
+        // list of the file and the lists of later phases: a growth would copy
+        // the holes between the ranges too.
+        u32 room = extra_at + (u32)(chunk_count * 2 + (end - p->token)) + ((u32)1 << 22);
+        if (room > s->extra.capacity) {
+            u32 *items = ARENA_PUSH_ARRAY_UNINITIALIZED(p->arena, u32, room);
+            memcpy(items, s->extra.items, sizeof(u32) * s->extra.count);
+            s->extra.items = items;
+            s->extra.capacity = room;
+        }
+        Chunk_Parse work = {s, chunks};
+        u32 threads = jobs_thread_count(options != NULL ? options->threads : 1);
+        jobs_run(p->arena, threads, options != NULL ? options->schedule_seed : 0, chunk_count, chunk_job, &work);
+        // The first error of the chunks in order, as the parse of one thread.
+        bool reported = false;
+        for (u32 c = 0; c < chunk_count; c++) {
+            if (chunks[c].failed && !reported) {
+                source_error(s, s->token_starts[chunks[c].error_token], chunks[c].error_message);
+                reported = true;
+                p->failed = true;
+            }
+            if (!reported) {
+                for (u32 i = 0; i < chunks[c].item_count; i++) list_push(p, chunks[c].items[i]);
+            }
+        }
+        s->node_count = node_at;
+        s->extra.count = extra_at;
+        p->token = end;
+        (void)file;
+    } else {
+        declarations_parse(p);
+    }
+}
+
 bool parse(Arena *arena, Source *source, u32 file) {
     Parser p = {0};
     p.arena = arena;
@@ -1396,24 +1583,7 @@ bool parse(Arena *arena, Source *source, u32 file) {
         else if (!text_equal(*known, declared)) fail_at(&p, name, "the files of a source module name one module: another file of this folder names another");
     }
     u32 mark = list_begin(&p);
-    while (!p.failed) {
-        skip_semicolons(&p);
-        if (peek(&p) == TOKEN_END) break;
-        u32 declaration;
-        if (peek(&p) == TOKEN_IMPORT) {
-            declaration = parse_import(&p);
-        } else {
-            declaration = parse_statement(&p);
-        }
-        if (p.failed) break;
-        Node_Kind kind = (Node_Kind)source->node_kinds[declaration];
-        if (kind != NODE_DECLARATION && kind != NODE_IMPORT && kind != NODE_IF && kind != NODE_EXPRESSION_STATEMENT) {
-            fail_at(&p, source->node_tokens[declaration], "expected a declaration at the level of the file");
-        } else {
-            list_push(&p, declaration);
-            if (peek(&p) != TOKEN_SEMICOLON && peek(&p) != TOKEN_END) fail(&p, "expected the end of the declaration");
-        }
-    }
+    if (!p.failed) declarations_parse_chunked(&p, file);
     u32 declarations = list_end(&p, mark);
     source->file_roots[file] = node_add(&p, NODE_FILE, source->file_first_tokens[file], declarations, file);
     bool result = !p.failed;

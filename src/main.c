@@ -28,7 +28,7 @@ static int usage(void) {
              "       formula measure <file>\n"
              "       formula ir <file> [procedure]\n"
              "       formula build <file>: runs the build program of the file\n"
-             "options, before the command: --collection name=folder, --define NAME=value (for #config), --release (the optimisations), --threads N (0: one for each processor), --schedule-seed N, --out folder (the outputs of build)\n");
+             "options, before the command: --collection name=folder, --define NAME=value (for #config), --release (the optimisations), --threads N (0: one for each processor), --schedule-seed N, --chunk-tokens N (the parse of a large file in chunks), --out folder (the outputs of build)\n");
     return 2;
 }
 
@@ -231,7 +231,7 @@ int formula_main(int argument_count, char **argument_values) {
             }
         } else if (count == 0 && text_equal(argument, TEXT("--release"))) {
             command_options.release = true;
-        } else if (count == 0 && (text_equal(argument, TEXT("--threads")) || text_equal(argument, TEXT("--schedule-seed"))) && i + 1 < argument_count) {
+        } else if (count == 0 && (text_equal(argument, TEXT("--threads")) || text_equal(argument, TEXT("--schedule-seed")) || text_equal(argument, TEXT("--chunk-tokens"))) && i + 1 < argument_count) {
             Text value = text_of_c(argument_values[++i]);
             u64 number = 0;
             for (u64 k = 0; k < value.count; k++) {
@@ -240,6 +240,7 @@ int formula_main(int argument_count, char **argument_values) {
             }
             if (value.count == 0) options_ok = false;
             if (text_equal(argument, TEXT("--threads"))) command_options.threads = (u32)number;
+            else if (text_equal(argument, TEXT("--chunk-tokens"))) command_options.chunk_tokens = (u32)number;
             else command_options.schedule_seed = number;
         } else if (count == 0 && text_equal(argument, TEXT("--out")) && i + 1 < argument_count) {
             command_options.output_folder = text_of_c(argument_values[++i]);

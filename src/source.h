@@ -155,6 +155,7 @@ typedef struct Compile_Options {
     bool release;   // the passes of the release mode on the IR
     u32 threads;    // --threads: the threads of the parallel phases; 0 for one for each processor
     u64 schedule_seed; // --schedule-seed: a shuffled order of the jobs, for the tests of determinism
+    u32 chunk_tokens;  // --chunk-tokens: the tokens of a chunk of the parse; 0 for 16,384
 } Compile_Options;
 
 // The source modules and the files of one compile. The texts of the files
