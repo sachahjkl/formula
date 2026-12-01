@@ -44,6 +44,9 @@ typedef struct Lowerer {
     u8 *block_sealed;
     U32_Array *block_incomplete; // pairs: variable, phi
 
+    // The hidden pointer to the memory of the results, or IR_NO_VALUE.
+    u32 hidden_results;
+
     Target targets[TARGET_MOST];
     u32 target_count;
     u32 defers[DEFER_MOST];
@@ -52,6 +55,9 @@ typedef struct Lowerer {
 
 static void lower_statement(Lowerer *l, u32 node);
 static u32 lower_expression(Lowerer *l, u32 node);
+static u32 slot_new(Lowerer *l, u64 size, u32 align);
+static void store_to(Lowerer *l, u32 address, u32 value, u32 type);
+static u32 load_from(Lowerer *l, u32 address, u32 type);
 
 u32 ir_resolve(Ir *ir, u32 value) {
     u32 result = value;
@@ -94,6 +100,37 @@ Ir_Type ir_type_of(Types *types, u32 type) {
     default:
         break;
     }
+    return result;
+}
+
+bool type_in_memory(Types *types, u32 type) {
+    Type_Kind kind = (Type_Kind)types->kinds[type];
+    return kind == KIND_STRUCT || kind == KIND_ARRAY || kind == KIND_UNION || kind == KIND_SLICE || kind == KIND_STRING || kind == KIND_TUPLE;
+}
+
+bool results_in_memory(Types *types, u32 procedure_type) {
+    bool result = false;
+    u32 first = types->field_firsts[procedure_type] + types->field_counts[procedure_type];
+    for (u32 i = 0; i < types->result_counts[procedure_type]; i++) {
+        if (type_in_memory(types, types->field_types[first + i])) result = true;
+    }
+    return result;
+}
+
+u64 results_layout(Types *types, u32 procedure_type, u64 *offsets, u32 *align) {
+    u32 first = types->field_firsts[procedure_type] + types->field_counts[procedure_type];
+    u64 offset = 0;
+    u32 most = 8;
+    for (u32 i = 0; i < types->result_counts[procedure_type]; i++) {
+        u32 type = types->field_types[first + i];
+        u32 a = types->aligns[type] == 0 ? 1 : types->aligns[type];
+        if (a > most) most = a;
+        offset = (offset + a - 1) & ~(u64)(a - 1);
+        offsets[i] = offset;
+        offset += types->sizes[type];
+    }
+    *align = most;
+    u64 result = (offset + most - 1) & ~(u64)(most - 1);
     return result;
 }
 
@@ -355,7 +392,7 @@ static void lower_error(Lowerer *l, u32 node, const char *message) {
 
 static Ir_Type node_ir_type(Lowerer *l, u32 node) {
     u32 type = l->program->node_types[node];
-    Ir_Type result = ir_type_of(l->types, type);
+    Ir_Type result = type_in_memory(l->types, type) ? IR_64 : ir_type_of(l->types, type);
     if (result == IR_VOID && type != TYPE_VOID) lower_error(l, node, "values of this type come with a later layer of the compiler");
     return result;
 }
@@ -382,8 +419,8 @@ static i64 constant_bits(Lowerer *l, u32 node) {
 static void local_create(Lowerer *l, u32 entity) {
     Entities *e = &l->program->entities;
     u32 type = e->types[entity];
-    if (e->flags[entity] & ENTITY_ADDRESS_TAKEN) {
-        u32 slot = value_new(l, IR_SLOT, IR_64, (u32)l->types->sizes[type], l->types->aligns[type], IR_NO_VALUE, 0);
+    if ((e->flags[entity] & ENTITY_ADDRESS_TAKEN) || type_in_memory(l->types, type)) {
+        u32 slot = slot_new(l, l->types->sizes[type], l->types->aligns[type]);
         l->entity_slots[entity - l->entity_first] = slot + 1;
     } else {
         u32 variable = variable_new(l, ir_type_of(l->types, type));
@@ -393,7 +430,7 @@ static void local_create(Lowerer *l, u32 entity) {
 
 static void local_write(Lowerer *l, u32 entity, u32 value) {
     if (l->entity_slots[entity - l->entity_first] != 0) {
-        emit(l, IR_STORE, IR_VOID, l->entity_slots[entity - l->entity_first] - 1, value, IR_NO_VALUE);
+        store_to(l, l->entity_slots[entity - l->entity_first] - 1, value, l->program->entities.types[entity]);
     } else {
         ensure_block(l);
         write_variable(l, l->entity_variables[entity - l->entity_first] - 1, l->block, value);
@@ -402,9 +439,8 @@ static void local_write(Lowerer *l, u32 entity, u32 value) {
 
 static u32 local_read(Lowerer *l, u32 entity) {
     u32 result;
-    Ir_Type type = ir_type_of(l->types, l->program->entities.types[entity]);
     if (l->entity_slots[entity - l->entity_first] != 0) {
-        result = emit(l, IR_LOAD, type, l->entity_slots[entity - l->entity_first] - 1, IR_NO_VALUE, IR_NO_VALUE);
+        result = load_from(l, l->entity_slots[entity - l->entity_first] - 1, l->program->entities.types[entity]);
     } else {
         ensure_block(l);
         result = read_variable(l, l->entity_variables[entity - l->entity_first] - 1, l->block);
@@ -418,6 +454,49 @@ static u32 binary_value(Lowerer *l, Ir_Op op, Ir_Type type, u32 a, u32 b, bool i
     return result;
 }
 
+static u32 slot_new(Lowerer *l, u64 size, u32 align) {
+    return value_new(l, IR_SLOT, IR_64, (u32)(size == 0 ? 1 : size), align == 0 ? 1 : align, IR_NO_VALUE, 0);
+}
+
+static u32 address_add(Lowerer *l, u32 base, u64 offset) {
+    u32 result = base;
+    if (offset != 0) result = binary_value(l, IR_ADD, IR_64, base, constant(l, IR_64, (i64)offset), false);
+    return result;
+}
+
+// Writes a value of the type to the address: a store, or a copy of memory.
+static void store_to(Lowerer *l, u32 address, u32 value, u32 type) {
+    if (type_in_memory(l->types, type)) emit(l, IR_COPY, IR_VOID, address, value, (u32)l->types->sizes[type]);
+    else emit(l, IR_STORE, IR_VOID, address, value, IR_NO_VALUE);
+}
+
+// Reads a value of the type at the address: a load, or the address itself.
+static u32 load_from(Lowerer *l, u32 address, u32 type) {
+    u32 result = address;
+    if (!type_in_memory(l->types, type)) result = emit(l, IR_LOAD, ir_type_of(l->types, type), address, IR_NO_VALUE, IR_NO_VALUE);
+    return result;
+}
+
+// The result i of a call: in a register, or in the record of the hidden pointer.
+static u32 call_result(Lowerer *l, u32 call, u32 callee_type, u32 i) {
+    Types *types = l->types;
+    u32 first = types->field_firsts[callee_type] + types->field_counts[callee_type];
+    u32 type = types->field_types[first + i];
+    u32 result;
+    if (l->ir->b[call] != IR_NO_VALUE) {
+        u64 offsets[256];
+        u32 align;
+        results_layout(types, callee_type, offsets, &align);
+        result = load_from(l, address_add(l, l->ir->b[call], offsets[i]), type);
+    } else if (i == 0) {
+        result = call;
+    } else {
+        result = emit(l, IR_RESULT, ir_type_of(types, type), call, i, IR_NO_VALUE);
+    }
+    return result;
+}
+
+static u32 lower_address(Lowerer *l, u32 node);
 static u32 lower_condition_branch(Lowerer *l, u32 node, u32 if_true, u32 if_false);
 
 // && and ||: the right operand runs only when it decides.
@@ -607,28 +686,117 @@ static u32 lower_expression(Lowerer *l, u32 node) {
         case NODE_CALL: result = lower_call(l, node); break;
         case NODE_CAST: result = lower_conversion(l, node, s->node_b[node]); break;
         case NODE_AUTO_CAST: result = lower_conversion(l, node, s->node_a[node]); break;
-        case NODE_ADDRESS: {
-            u32 operand = s->node_a[node];
-            if (s->node_kinds[operand] == NODE_NAME) {
-                u32 entity = program->node_entities[operand];
-                result = l->entity_slots[entity - l->entity_first] - 1;
-            } else if (s->node_kinds[operand] == NODE_DEREFERENCE) {
-                result = lower_expression(l, s->node_a[operand]);
-            } else {
-                lower_error(l, node, "the address of this comes with a later layer of the compiler");
-            }
+        case NODE_ADDRESS:
+            result = lower_address(l, s->node_a[node]);
             break;
-        }
-        case NODE_DEREFERENCE: {
-            u32 pointer = lower_expression(l, s->node_a[node]);
-            result = emit(l, IR_LOAD, node_ir_type(l, node), pointer, IR_NO_VALUE, IR_NO_VALUE);
+        case NODE_DEREFERENCE:
+        case NODE_SELECTOR:
+        case NODE_INDEX:
+            result = load_from(l, lower_address(l, node), program->node_types[node]);
             break;
-        }
+        case NODE_COMPOUND:
+            result = lower_address(l, node);
+            break;
         case NODE_TAGGED: result = lower_expression(l, s->node_a[node]); break;
         default:
             lower_error(l, node, "this expression comes with a later layer of the compiler");
             break;
         }
+    }
+    if (result == IR_NO_VALUE) result = constant(l, IR_64, 0);
+    return result;
+}
+
+// The address of a variable, a field, an element, the target of a pointer,
+// or of a value in memory.
+static u32 lower_address(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Types *types = l->types;
+    u32 result = IR_NO_VALUE;
+    switch ((Node_Kind)s->node_kinds[node]) {
+    case NODE_NAME: {
+        u32 entity = program->node_entities[node];
+        if (entity >= l->entity_first && entity < l->entity_end && l->entity_slots[entity - l->entity_first] != 0) {
+            result = l->entity_slots[entity - l->entity_first] - 1;
+        } else {
+            lower_error(l, node, "this variable has no address in this layer of the compiler");
+        }
+        break;
+    }
+    case NODE_DEREFERENCE:
+        result = lower_expression(l, s->node_a[node]);
+        break;
+    case NODE_SELECTOR: {
+        u32 field = program->node_entities[node];
+        // Through a pointer, the pointer is the address of the record; a
+        // record in memory gives its address as its value.
+        u32 base = lower_expression(l, s->node_a[node]);
+        result = address_add(l, base, types->field_offsets[field]);
+        break;
+    }
+    case NODE_INDEX: {
+        u32 operand = s->node_a[node];
+        u32 type = program->node_types[operand];
+        if (types->kinds[type] == KIND_POINTER) type = types->elements[type];
+        u32 base = lower_expression(l, operand);
+        u32 element = program->node_types[node];
+        u32 index_node = s->node_b[node];
+        u32 index = lower_expression(l, index_node);
+        if (types->kinds[type] == KIND_ARRAY) {
+            // The bounds check: a constant index was checked by the typecheck.
+            if (program->node_modes[index_node] != MODE_CONSTANT && types->bases[type] == 0) {
+                emit(l, IR_BOUNDS, IR_VOID, index, constant(l, IR_64, (i64)types->counts[type]), IR_NO_VALUE);
+            }
+            if (types->bases[type] != 0) {
+                // An enumerated array: the index counts from the first member.
+                u32 first = types->field_firsts[types->bases[type]];
+                i64 lowest = (i64)types->field_values[first].low;
+                if (lowest != 0) index = binary_value(l, IR_SUBTRACT, IR_64, index, constant(l, IR_64, lowest), true);
+            }
+            u32 scaled = binary_value(l, IR_MULTIPLY, IR_64, index, constant(l, IR_64, (i64)types->sizes[element]), false);
+            result = binary_value(l, IR_ADD, IR_64, base, scaled, false);
+        } else {
+            lower_error(l, node, "indexes of this type come with the slices of this compiler");
+        }
+        break;
+    }
+    case NODE_COMPOUND: {
+        u32 type = program->node_types[node];
+        u32 slot = slot_new(l, types->sizes[type], types->aligns[type]);
+        emit(l, IR_ZERO, IR_VOID, slot, IR_NO_VALUE, (u32)types->sizes[type]);
+        u32 elements = s->node_b[node];
+        // A named element holds its field or index on its node; a positional
+        // one takes the place after the element before it.
+        u64 next = 0;
+        for (u32 i = 0; i < list_count(s, elements); i++) {
+            u32 item = list_items(s, elements)[i];
+            bool named = s->node_kinds[item] == NODE_FIELD_VALUE;
+            u32 value_node = named ? s->node_b[item] : item;
+            u32 address;
+            u32 element_type;
+            if (types->kinds[type] == KIND_STRUCT) {
+                u32 field = named ? program->node_entities[item] : types->field_firsts[type] + i;
+                address = address_add(l, slot, types->field_offsets[field]);
+                element_type = types->field_types[field];
+            } else {
+                if (named) next = program->constants.integers[program->node_constants[s->node_a[item]]].low;
+                element_type = types->elements[type];
+                address = address_add(l, slot, next * types->sizes[element_type]);
+                next++;
+            }
+            store_to(l, address, lower_expression(l, value_node), element_type);
+        }
+        result = slot;
+        break;
+    }
+    default:
+        if (type_in_memory(types, program->node_types[node])) {
+            result = lower_expression(l, node);
+        } else {
+            lower_error(l, node, "this has no address");
+        }
+        break;
     }
     if (result == IR_NO_VALUE) result = constant(l, IR_64, 0);
     return result;
@@ -746,11 +914,26 @@ static u32 lower_call(Lowerer *l, u32 node) {
                 values[p] = constant(l, type, (i64)k->integers[index].low);
             }
         }
-        u32 list = list_make(l, parameter_count, values);
-        scratch_end(scratch);
         u32 result_count = types->result_counts[type];
-        Ir_Type result_type = result_count == 1 ? ir_type_of(types, types->field_types[first + parameter_count]) : IR_64;
-        result = emit(l, IR_CALL, result_type, program->entities.procedures[entity], IR_NO_VALUE, list);
+        u32 hidden = IR_NO_VALUE;
+        u32 list;
+        if (results_in_memory(types, type)) {
+            // The caller gives the memory of the results as a hidden first argument.
+            u64 offsets[256];
+            u32 align;
+            u64 size = results_layout(types, type, offsets, &align);
+            hidden = slot_new(l, size, align);
+            u32 *with_hidden = ARENA_PUSH_ARRAY(scratch.arena, u32, parameter_count + 2);
+            with_hidden[0] = hidden;
+            for (u32 p = 0; p < parameter_count; p++) with_hidden[p + 1] = values[p];
+            list = list_make(l, parameter_count + 1, with_hidden);
+        } else {
+            list = list_make(l, parameter_count, values);
+        }
+        scratch_end(scratch);
+        Ir_Type result_type = result_count == 1 && hidden == IR_NO_VALUE ? ir_type_of(types, types->field_types[first + parameter_count]) : IR_64;
+        result = emit(l, IR_CALL, result_type, program->entities.procedures[entity], hidden, list);
+        if (hidden != IR_NO_VALUE && result_count == 1) result = call_result(l, result, type, 0);
         if (types->flags[type] & TYPE_FLAG_DIVERGING) emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
     } else {
         lower_error(l, node, "calls through a procedure value come with a later layer of the compiler");
@@ -846,27 +1029,32 @@ static void lower_assign(Lowerer *l, u32 node) {
         }
         computed[0] = result;
     } else if (list_count(s, values) == 1 && count > 1) {
-        u32 call = lower_expression(l, list_items(s, values)[0]);
-        u32 type = program->node_types[list_items(s, values)[0]];
-        u32 first = types->field_firsts[type];
-        for (u32 i = 0; i < count; i++) {
-            Ir_Type result_type = ir_type_of(types, types->field_types[first + i]);
-            computed[i] = i == 0 ? call : emit(l, IR_RESULT, result_type, call, i, IR_NO_VALUE);
-        }
+        u32 value_node = list_items(s, values)[0];
+        u32 call = lower_expression(l, value_node);
+        u32 callee_type = program->node_types[s->node_a[value_node]];
+        for (u32 i = 0; i < count; i++) computed[i] = call_result(l, call, callee_type, i);
     } else {
-        // All values first, then the targets: a, b = b, a swaps.
-        for (u32 i = 0; i < count; i++) computed[i] = lower_expression(l, list_items(s, values)[i]);
+        // All values first, then the targets: a, b = b, a swaps. A value in
+        // memory is copied first when several targets take values.
+        for (u32 i = 0; i < count; i++) {
+            u32 value_node = list_items(s, values)[i];
+            u32 type = program->node_types[list_items(s, targets)[i]];
+            computed[i] = lower_expression(l, value_node);
+            if (count > 1 && type_in_memory(types, type)) {
+                u32 copy = slot_new(l, types->sizes[type], types->aligns[type]);
+                store_to(l, copy, computed[i], type);
+                computed[i] = copy;
+            }
+        }
     }
     for (u32 i = 0; i < count; i++) {
         u32 target = list_items(s, targets)[i];
         if (s->node_kinds[target] == NODE_NAME && text_equal(token_text(s, s->node_tokens[target]), TEXT("_"))) continue;
-        if (s->node_kinds[target] == NODE_NAME) {
-            local_write(l, program->node_entities[target], computed[i]);
-        } else if (s->node_kinds[target] == NODE_DEREFERENCE) {
-            u32 pointer = lower_expression(l, s->node_a[target]);
-            emit(l, IR_STORE, IR_VOID, pointer, computed[i], IR_NO_VALUE);
+        u32 entity = s->node_kinds[target] == NODE_NAME ? program->node_entities[target] : 0;
+        if (entity != 0 && l->entity_slots[entity - l->entity_first] == 0) {
+            local_write(l, entity, computed[i]);
         } else {
-            lower_error(l, target, "assignments to this come with a later layer of the compiler");
+            store_to(l, lower_address(l, target), computed[i], program->node_types[target]);
         }
     }
     scratch_end(scratch);
@@ -886,19 +1074,22 @@ static void lower_declaration(Lowerer *l, u32 node) {
         Temp scratch = scratch_begin(&l->arena, 1);
         u32 *computed = ARENA_PUSH_ARRAY(scratch.arena, u32, name_count + 1);
         if (value_count == 1 && name_count > 1) {
-            u32 call = lower_expression(l, list_items(s, values)[0]);
-            u32 type = program->node_types[list_items(s, values)[0]];
-            u32 first = types->field_firsts[type];
-            for (u32 i = 0; i < name_count; i++) {
-                Ir_Type result_type = ir_type_of(types, types->field_types[first + i]);
-                computed[i] = i == 0 ? call : emit(l, IR_RESULT, result_type, call, i, IR_NO_VALUE);
-            }
+            u32 value_node = list_items(s, values)[0];
+            u32 call = lower_expression(l, value_node);
+            u32 callee_type = program->node_types[s->node_a[value_node]];
+            for (u32 i = 0; i < name_count; i++) computed[i] = call_result(l, call, callee_type, i);
         } else {
             for (u32 i = 0; i < name_count; i++) {
                 u32 entity = program->node_entities[list_items(s, names)[i]];
                 Ir_Type type = ir_type_of(types, program->entities.types[entity]);
                 if (i < value_count && s->node_kinds[list_items(s, values)[i]] != NODE_UNDEFINED) {
                     computed[i] = lower_expression(l, list_items(s, values)[i]);
+                } else if (type_in_memory(types, program->entities.types[entity])) {
+                    // The zero value of a value in memory; --- leaves the bytes.
+                    u32 entity_type = program->entities.types[entity];
+                    u32 zero = slot_new(l, types->sizes[entity_type], types->aligns[entity_type]);
+                    if (i >= value_count) emit(l, IR_ZERO, IR_VOID, zero, IR_NO_VALUE, (u32)types->sizes[entity_type]);
+                    computed[i] = zero;
                 } else {
                     // The zero value; --- leaves the bits, and 0 is a choice of those.
                     computed[i] = constant(l, type, 0);
@@ -908,7 +1099,8 @@ static void lower_declaration(Lowerer *l, u32 node) {
         for (u32 i = 0; i < name_count; i++) {
             u32 entity = program->node_entities[list_items(s, names)[i]];
             local_create(l, entity);
-            if (ir_type_of(types, program->entities.types[entity]) == IR_VOID) lower_error(l, list_items(s, names)[i], "variables of this type come with a later layer of the compiler");
+            u32 entity_type = program->entities.types[entity];
+            if (ir_type_of(types, entity_type) == IR_VOID && !type_in_memory(types, entity_type)) lower_error(l, list_items(s, names)[i], "variables of this type come with a later layer of the compiler");
             local_write(l, entity, computed[i]);
         }
         scratch_end(scratch);
@@ -1167,12 +1359,10 @@ static void lower_return(Lowerer *l, u32 node) {
     Temp scratch = scratch_begin(&l->arena, 1);
     u32 *computed = ARENA_PUSH_ARRAY(scratch.arena, u32, result_count + 1);
     if (count == 1 && result_count > 1) {
-        u32 call = lower_expression(l, list_items(s, values)[0]);
-        u32 call_type = program->node_types[list_items(s, values)[0]];
-        u32 first = types->field_firsts[call_type];
-        for (u32 i = 0; i < result_count; i++) {
-            computed[i] = i == 0 ? call : emit(l, IR_RESULT, ir_type_of(types, types->field_types[first + i]), call, i, IR_NO_VALUE);
-        }
+        u32 value_node = list_items(s, values)[0];
+        u32 call = lower_expression(l, value_node);
+        u32 callee_type = program->node_types[s->node_a[value_node]];
+        for (u32 i = 0; i < result_count; i++) computed[i] = call_result(l, call, callee_type, i);
     } else if (count == 0 && result_count > 0) {
         // Named results: their values now.
         Entities *e = &program->entities;
@@ -1186,9 +1376,31 @@ static void lower_return(Lowerer *l, u32 node) {
     } else {
         for (u32 i = 0; i < count; i++) computed[i] = lower_expression(l, list_items(s, values)[i]);
     }
+    // A value in memory is copied before the defers run: they can change it.
+    u32 first = types->field_firsts[type] + types->field_counts[type];
+    if (l->hidden_results == IR_NO_VALUE) {
+        for (u32 i = 0; i < result_count; i++) {
+            u32 result_type = types->field_types[first + i];
+            if (type_in_memory(types, result_type)) {
+                u32 copy = slot_new(l, types->sizes[result_type], types->aligns[result_type]);
+                store_to(l, copy, computed[i], result_type);
+                computed[i] = copy;
+            }
+        }
+    }
     // The values are taken before the defers run, as in Odin.
     run_defers(l, 0);
-    u32 list = list_make(l, result_count, computed);
+    u32 list;
+    if (l->hidden_results != IR_NO_VALUE) {
+        u64 offsets[256];
+        u32 align;
+        results_layout(types, type, offsets, &align);
+        for (u32 i = 0; i < result_count; i++) store_to(l, address_add(l, l->hidden_results, offsets[i]), computed[i], types->field_types[first + i]);
+        u32 hidden_list[1] = {l->hidden_results};
+        list = list_make(l, 1, hidden_list);
+    } else {
+        list = list_make(l, result_count, computed);
+    }
     emit(l, IR_RETURN, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, list);
     scratch_end(scratch);
 }
@@ -1262,20 +1474,42 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir) {
     u32 entry = block_new(l);
     seal_block(l, entry);
     l->block = entry;
+    l->hidden_results = IR_NO_VALUE;
+    u32 shift = 0;
+    if (results_in_memory(types, type)) {
+        l->hidden_results = emit(l, IR_PARAMETER, IR_64, 0, IR_NO_VALUE, IR_NO_VALUE);
+        shift = 1;
+    }
     // The parameters: each is a value at the start, then a variable.
     u32 parameter_count = types->field_counts[type];
     u32 result_count = types->result_counts[type];
     Entities *e = &program->entities;
     for (u32 i = 0; i < parameter_count; i++) {
-        if (ir_type_of(types, types->field_types[types->field_firsts[type] + i]) == IR_VOID) lower_error(l, node, "parameters of this type come with a later layer of the compiler");
+        u32 parameter_type = types->field_types[types->field_firsts[type] + i];
+        if (ir_type_of(types, parameter_type) == IR_VOID && !type_in_memory(types, parameter_type)) lower_error(l, node, "parameters of this type come with a later layer of the compiler");
     }
     for (u32 entity = l->entity_first; entity < l->entity_end; entity++) {
         if (e->procedures[entity] == procedure && (e->flags[entity] & (ENTITY_PARAMETER | ENTITY_RESULT)) && e->kinds[entity] == ENTITY_VARIABLE) {
             u32 index = e->value_indexes[entity];
-            local_create(l, entity);
-            Ir_Type ir_type = ir_type_of(types, e->types[entity]);
-            u32 value = index < parameter_count ? emit(l, IR_PARAMETER, ir_type, index, IR_NO_VALUE, IR_NO_VALUE) : constant(l, ir_type, 0);
-            local_write(l, entity, value);
+            u32 entity_type = e->types[entity];
+            if (index < parameter_count && type_in_memory(types, entity_type)) {
+                // A parameter in memory arrives as its address, and is read in place.
+                u32 value = emit(l, IR_PARAMETER, IR_64, index + shift, IR_NO_VALUE, IR_NO_VALUE);
+                l->entity_slots[entity - l->entity_first] = value + 1;
+            } else {
+                local_create(l, entity);
+                Ir_Type ir_type = type_in_memory(types, entity_type) ? IR_64 : ir_type_of(types, entity_type);
+                u32 value;
+                if (index < parameter_count) {
+                    value = emit(l, IR_PARAMETER, ir_type, index + shift, IR_NO_VALUE, IR_NO_VALUE);
+                } else if (type_in_memory(types, entity_type)) {
+                    value = slot_new(l, types->sizes[entity_type], types->aligns[entity_type]);
+                    emit(l, IR_ZERO, IR_VOID, value, IR_NO_VALUE, (u32)types->sizes[entity_type]);
+                } else {
+                    value = constant(l, ir_type, 0);
+                }
+                local_write(l, entity, value);
+            }
         }
     }
     lower_block(l, s->node_a[body]);
@@ -1289,6 +1523,10 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir) {
     for (u32 v = 0; v < ir->count; v++) {
         Ir_Op op = (Ir_Op)ir->ops[v];
         if (op == IR_NOP || op == IR_CONSTANT || op == IR_SLOT || op == IR_PARAMETER || op == IR_JUMP || op == IR_TRAP) continue;
+        if (op == IR_ZERO) {
+            ir->a[v] = ir_resolve(ir, ir->a[v]);
+            continue;
+        }
         bool a_is_value = op != IR_CALL;
         bool b_is_value = op != IR_BRANCH && op != IR_RESULT && op != IR_CALL && op != IR_RETURN;
         if (a_is_value && ir->a[v] != IR_NO_VALUE) ir->a[v] = ir_resolve(ir, ir->a[v]);

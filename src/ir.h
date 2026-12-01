@@ -40,6 +40,9 @@ typedef enum Ir_Op {
     IR_BRANCH,        // a: the condition; b: the block if true; c: the block if false
     IR_RETURN,        // c: list of values
     IR_TRAP,          // ud2
+    IR_COPY,          // a: the destination; b: the source; c: the count of bytes
+    IR_ZERO,          // a: the destination; c: the count of bytes
+    IR_BOUNDS,        // a: the index; b: the length: a trap unless index < length, unsigned
 } Ir_Op;
 
 #define IR_NO_VALUE 0xFFFFFFFFu
@@ -72,6 +75,14 @@ static inline bool ir_is_terminator(Ir_Op op) {
 
 // The value that a value stands for, after the removal of trivial phis.
 u32 ir_resolve(Ir *ir, u32 value);
+
+// A value of this type lives in memory: an expression of it gives its address.
+bool type_in_memory(Types *types, u32 type);
+
+// The results of a procedure that has one in memory go through a hidden
+// pointer to a record of all its results: their offsets, and its size.
+bool results_in_memory(Types *types, u32 procedure_type);
+u64 results_layout(Types *types, u32 procedure_type, u64 *offsets, u32 *align);
 
 // Lowers one procedure into the IR, in the arena.
 void lower(Arena *arena, Program *program, u32 procedure, Ir *ir);

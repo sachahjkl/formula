@@ -79,6 +79,13 @@ u32 check_type(Checker *c, u32 node);
 bool types_identical(Checker *c, u32 a, u32 b);
 void record(Checker *c, u32 node, Operand operand);
 
+// Memory.
+u32 field_find(Types *types, u32 type, Text name);
+Operand check_selector(Checker *c, u32 node);
+Operand check_implicit_selector(Checker *c, u32 node, u32 expected);
+Operand check_index(Checker *c, u32 node);
+Operand check_compound(Checker *c, u32 node, u32 expected);
+
 // Procedures.
 u32 procedure_register(Checker *c, u32 node, u32 entity, u32 type);
 u32 check_procedure_type(Checker *c, u32 node);

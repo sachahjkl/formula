@@ -357,6 +357,43 @@ static u8 condition_of(Ir_Op op, bool is_signed) {
     return result;
 }
 
+// mov of a width between a register and [base + displacement]: load or store.
+static void memory_move(Emitter *e, bool load, u32 width, u8 reg, u8 base, i32 displacement) {
+    if (width == 2) emit(e, 0x66);
+    rex(e, width == 8, reg, 0, base, width == 1 && reg >= 4);
+    if (width == 1) emit(e, load ? 0x8A : 0x88);
+    else emit(e, load ? 0x8B : 0x89);
+    memory_operand(e, reg, base, displacement);
+}
+
+// Copies or zeroes a count of bytes from [rcx] to [rax], through r11.
+static void copy_bytes(Emitter *e, u32 count, bool zero) {
+    u32 offset = 0;
+    if (zero) move_constant(e, R11, 0);
+    if (count > 128) {
+        // A loop over words: rdx counts them.
+        u32 words = count / 8;
+        move_constant(e, RDX, words);
+        u32 top = code_offset(e);
+        if (!zero) memory_move(e, true, 8, R11, RCX, 0);
+        memory_move(e, false, 8, R11, RAX, 0);
+        // add rax, 8; add rcx, 8; dec rdx; jnz top
+        rex(e, true, 0, 0, RAX, false); emit(e, 0x83); emit(e, (u8)(0xC0 | (RAX & 7))); emit(e, 8);
+        if (!zero) { rex(e, true, 0, 0, RCX, false); emit(e, 0x83); emit(e, (u8)(0xC0 | (RCX & 7))); emit(e, 8); }
+        rex(e, true, 0, 0, RDX, false); emit(e, 0xFF); emit(e, (u8)(0xC8 | (RDX & 7)));
+        emit(e, 0x75);
+        emit(e, (u8)(top - (code_offset(e) + 1)));
+        count -= words * 8;
+    }
+    while (count > 0) {
+        u32 width = count >= 8 ? 8 : count >= 4 ? 4 : count >= 2 ? 2 : 1;
+        if (!zero) memory_move(e, true, width, R11, RCX, (i32)offset);
+        memory_move(e, false, width, R11, RAX, (i32)offset);
+        offset += width;
+        count -= width;
+    }
+}
+
 static void epilogue(Generator *g) {
     Emitter *e = g->e;
     if (g->saved_count > 0) {
@@ -536,18 +573,38 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     case IR_CALL: {
         u32 list = ir->c[v];
         u32 count = ir->extra.items[list];
-        if (count > 6) fault_stop(__FILE__, __LINE__, "calls with more than 6 arguments come with the stack arguments");
+        // The arguments past the sixth go on the stack, one word each, with
+        // rsp on 16 bytes at the call.
+        u32 stack_words = count > 6 ? count - 6 : 0;
+        u32 stack_bytes = (stack_words * 8 + 15) & ~(u32)15;
+        if (stack_bytes > 0) {
+            rex(e, true, 0, 0, RSP, false);
+            emit(e, 0x81);
+            emit(e, (u8)(0xE8 | (RSP & 7)));
+            emit_u32(e, stack_bytes);
+            for (u32 i = 0; i < stack_words; i++) {
+                load_value(g, R11, ir->extra.items[list + 1 + 6 + i]);
+                memory_move(e, false, 8, R11, RSP, (i32)(8 * i));
+            }
+        }
         Move moves[6];
-        for (u32 i = 0; i < count; i++) {
+        u32 register_count = count < 6 ? count : 6;
+        for (u32 i = 0; i < register_count; i++) {
             moves[i].destination = (Location){argument_registers[i], 0};
             moves[i].value = ir->extra.items[list + 1 + i];
             moves[i].from_reg = NO_REGISTER;
         }
-        parallel_move(g, moves, count);
+        parallel_move(g, moves, register_count);
         emit(e, 0xE8);
         u32_array_push(e->arena, &e->call_offsets, code_offset(e));
         u32_array_push(e->arena, &e->call_offsets, ir->a[v]);
         emit_u32(e, 0);
+        if (stack_bytes > 0) {
+            rex(e, true, 0, 0, RSP, false);
+            emit(e, 0x81);
+            emit(e, (u8)(0xC0 | (RSP & 7)));
+            emit_u32(e, stack_bytes);
+        }
         // The fourth result comes in r8, which holds values: keep it in r10.
         move(e, R10, R8);
         store_value(g, v, RAX);
@@ -613,6 +670,25 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         emit(e, 0x0F);
         emit(e, 0x0B);
         break;
+    case IR_COPY:
+        load_value(g, RAX, ir->a[v]);
+        load_value(g, RCX, ir->b[v]);
+        copy_bytes(e, ir->c[v], false);
+        break;
+    case IR_ZERO:
+        load_value(g, RAX, ir->a[v]);
+        copy_bytes(e, ir->c[v], true);
+        break;
+    case IR_BOUNDS: {
+        load_value(g, RAX, ir->a[v]);
+        load_value(g, RCX, ir->b[v]);
+        register_register(e, 0x39, RAX, RCX); // cmp rax, rcx
+        u32 inside = short_jump(e, 0x72);     // jb
+        emit(e, 0x0F);
+        emit(e, 0x0B);
+        short_land(e, inside);
+        break;
+    }
     }
 }
 
@@ -620,7 +696,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
 static bool has_location(Ir *ir, u32 v) {
     Ir_Op op = (Ir_Op)ir->ops[v];
     return op != IR_NOP && op != IR_CONSTANT && op != IR_SLOT && op != IR_STORE && op != IR_JUMP &&
-           op != IR_BRANCH && op != IR_RETURN && op != IR_TRAP;
+           op != IR_BRANCH && op != IR_RETURN && op != IR_TRAP && op != IR_COPY && op != IR_ZERO && op != IR_BOUNDS;
 }
 
 // Calls f for each value operand of the instruction.
@@ -633,9 +709,9 @@ static bool has_location(Ir *ir, u32 v) {
         case IR_ADD: case IR_SUBTRACT: case IR_MULTIPLY: case IR_DIVIDE: case IR_REMAINDER:            \
         case IR_AND: case IR_OR: case IR_XOR: case IR_SHIFT_LEFT: case IR_SHIFT_RIGHT:                 \
         case IR_EQUAL: case IR_NOT_EQUAL: case IR_LESS: case IR_LESS_EQUAL: case IR_GREATER:           \
-        case IR_GREATER_EQUAL: case IR_STORE:                                                          \
+        case IR_GREATER_EQUAL: case IR_STORE: case IR_COPY: case IR_BOUNDS:                            \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; break;                               \
-        case IR_NEGATE: case IR_NOT: case IR_CONVERT: case IR_LOAD: case IR_BRANCH:                    \
+        case IR_NEGATE: case IR_NOT: case IR_CONVERT: case IR_LOAD: case IR_BRANCH: case IR_ZERO:      \
             operands_[0] = (ir)->a[v]; break;                                                          \
         case IR_SELECT:                                                                                \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; operands_[2] = (ir)->c[v]; break;    \
@@ -1003,7 +1079,7 @@ static void generate_procedure(Generator *g, u32 procedure) {
         u32 count = 0;
         for (u32 k = 0; k < entry_list->count; k++) {
             u32 v = entry_list->items[k];
-            if (ir->ops[v] == IR_PARAMETER && (g->locations[v].reg != NO_REGISTER || g->locations[v].offset != 0)) {
+            if (ir->ops[v] == IR_PARAMETER && ir->a[v] < 6 && (g->locations[v].reg != NO_REGISTER || g->locations[v].offset != 0)) {
                 moves[count].destination = g->locations[v];
                 moves[count].value = v;
                 moves[count].from_reg = argument_registers[ir->a[v]];
@@ -1012,6 +1088,15 @@ static void generate_procedure(Generator *g, u32 procedure) {
         }
         for (u32 i = 0; i < count; i++) canonical(e, moves[i].from_reg, (Ir_Type)ir->types[moves[i].value]);
         parallel_move(g, moves, count);
+        // The parameters past the sixth: above the return address and the saved rbp.
+        for (u32 k = 0; k < entry_list->count; k++) {
+            u32 v = entry_list->items[k];
+            if (ir->ops[v] == IR_PARAMETER && ir->a[v] >= 6 && (g->locations[v].reg != NO_REGISTER || g->locations[v].offset != 0)) {
+                load_frame(e, R11, (i32)(16 + 8 * (ir->a[v] - 6)));
+                canonical(e, R11, (Ir_Type)ir->types[v]);
+                store_value(g, v, R11);
+            }
+        }
 
         for (u32 i = 0; i < g->order_count; i++) {
             u32 b = g->order[i];

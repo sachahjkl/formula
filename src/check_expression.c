@@ -806,6 +806,46 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
         }
         break;
     }
+    case BUILTIN_LEN: {
+        if (count != 1) {
+            error_at(c, node, "len takes one value");
+        } else {
+            Operand operand = check_expression(c, items[0], TYPE_INVALID);
+            u32 type = operand.type;
+            if (operand.mode != MODE_INVALID && types->kinds[type] == KIND_POINTER && types->kinds[types->elements[type]] == KIND_ARRAY) type = types->elements[type];
+            Type_Kind kind = (Type_Kind)types->kinds[type];
+            if (operand.mode == MODE_INVALID) {
+                // A diagnostic exists.
+            } else if (kind == KIND_ARRAY || kind == KIND_SIMD || (operand.mode == MODE_TYPE && kind == KIND_ENUM)) {
+                u64 length = kind == KIND_ENUM ? types->field_counts[type] : types->counts[type];
+                result = constant_operand(TYPE_UNTYPED_INTEGER, constant_integer(c, int128_from_u64(length)));
+            } else if (operand.mode == MODE_CONSTANT && k->kinds[operand.constant] == CONSTANT_STRING) {
+                result = constant_operand(TYPE_UNTYPED_INTEGER, constant_integer(c, int128_from_u64(k->strings[operand.constant].count)));
+            } else if (operand.mode != MODE_TYPE && (kind == KIND_SLICE || kind == KIND_STRING)) {
+                result = value_operand(TYPE_INT);
+            } else {
+                error_with_type(c, items[0], "len takes an array, a slice or a string, not", type);
+            }
+        }
+        break;
+    }
+    case BUILTIN_OFFSET_OF: {
+        if (count != 2) {
+            error_at(c, node, "offset_of takes a record type and the name of a field");
+        } else {
+            Operand operand = check_expression(c, items[0], TYPE_INVALID);
+            if (operand.mode != MODE_TYPE || types->kinds[operand.type] != KIND_STRUCT) {
+                error_at(c, items[0], "offset_of takes a record type");
+            } else if (s->node_kinds[items[1]] != NODE_NAME) {
+                error_at(c, items[1], "offset_of takes the name of a field");
+            } else {
+                u32 field = field_find(types, operand.type, token_text(s, s->node_tokens[items[1]]));
+                if (field == 0) error_with_type(c, items[1], "the record has no field of this name", operand.type);
+                else result = constant_operand(TYPE_UNTYPED_INTEGER, constant_integer(c, int128_from_u64(types->field_offsets[field])));
+            }
+        }
+        break;
+    }
     case BUILTIN_MIN:
     case BUILTIN_MAX: {
         if (count < 1) {
@@ -1065,10 +1105,13 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
         break;
     }
     case NODE_ADDRESS: {
-        Operand operand = check_expression(c, s->node_a[node], TYPE_INVALID);
-        if (operand.mode == MODE_VARIABLE) {
-            u32 entity = c->program->node_entities[s->node_a[node]];
-            if (entity != 0) c->program->entities.flags[entity] |= ENTITY_ADDRESS_TAKEN;
+        Operand operand = check_expression(c, s->node_a[node], expected != TYPE_INVALID && c->types->kinds[expected] == KIND_POINTER ? c->types->elements[expected] : TYPE_INVALID);
+        bool literal = s->node_kinds[s->node_a[node]] == NODE_COMPOUND && operand.mode == MODE_VALUE;
+        if (operand.mode == MODE_VARIABLE || literal) {
+            if (s->node_kinds[s->node_a[node]] == NODE_NAME) {
+                u32 entity = c->program->node_entities[s->node_a[node]];
+                if (entity != 0) c->program->entities.flags[entity] |= ENTITY_ADDRESS_TAKEN;
+            }
             result = value_operand(type_pointer(c->types, operand.type));
         } else if (operand.mode != MODE_INVALID) {
             error_at(c, node, "& takes a variable: this value has no address");
@@ -1152,6 +1195,10 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
         record(c, node, result);
         break;
     }
+    case NODE_SELECTOR: result = check_selector(c, node); break;
+    case NODE_IMPLICIT_SELECTOR: result = check_implicit_selector(c, node, expected); break;
+    case NODE_INDEX: result = check_index(c, node); break;
+    case NODE_COMPOUND: result = check_compound(c, node, expected); break;
     case NODE_UNDEFINED:
         error_at(c, node, "--- is the value of a declaration only");
         break;

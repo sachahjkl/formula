@@ -134,10 +134,22 @@ static bool check_target(Checker *c, u32 node, Operand *operand) {
         record(c, node, *operand);
     } else {
         *operand = check_expression(c, node, TYPE_INVALID);
+        // The root name of x.f[i]: a parameter takes no value, as in Odin.
+        u32 root = node;
+        while (s->node_kinds[root] == NODE_SELECTOR || s->node_kinds[root] == NODE_INDEX) {
+            u32 inner = s->node_a[root];
+            u32 inner_type = c->program->node_types[inner];
+            if (c->types->kinds[inner_type] == KIND_POINTER || c->types->kinds[inner_type] == KIND_SLICE || c->types->kinds[inner_type] == KIND_MULTI_POINTER) break;
+            root = inner;
+        }
+        u32 entity = s->node_kinds[root] == NODE_NAME ? c->program->node_entities[root] : 0;
         if (operand->mode == MODE_INVALID) {
             result = false;
         } else if (operand->mode != MODE_VARIABLE) {
             error_at(c, node, "this is no variable: it takes no value");
+            result = false;
+        } else if (entity != 0 && (c->program->entities.flags[entity] & ENTITY_PARAMETER)) {
+            error_at(c, node, "a parameter takes no value: copy it to a variable");
             result = false;
         }
     }
