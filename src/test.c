@@ -1,44 +1,12 @@
-// The tests of the compiler: each one compiles a source in memory, then
-// checks its diagnostic, its machine code, or the result of a call.
+// The tests of the compiler are formula files. Each file says what it
+// expects in comments that start a line:
+//   // run: name(1, -2) == 3      the call gives the value
+//   // code: name: b8 2a 00 00 00 c3      the machine code of the procedure
+//   // error: 2:29: this name is not declared      a diagnostic holds the text
+// A file with an error line must not compile; a file with no such line must.
 #include "program.h"
 #include "runner.h"
 #include "system.h"
-
-typedef struct Test {
-    const char *name;
-    const char *source;
-    const char *procedure;
-    i64 arguments[PARAMETER_MOST];
-    i64 result;
-    // When not NULL: the code of the procedure, as hexadecimal bytes.
-    const char *code;
-    // When not NULL: the diagnostic must hold this text.
-    const char *error;
-} Test;
-
-static const Test tests[] = {
-    {"a constant", "module t\nmain :: proc() -> i32 { return 42 }\n", "main", {0}, 42, "b8 2a 00 00 00 c3", NULL},
-    {"folding at construction", "module t\nmain :: proc() -> i32 {\n\treturn 6 * 7\n}\n", "main", {0}, 42, "b8 2a 00 00 00 c3", NULL},
-    {"two parameters", "module t\nadd :: proc(a, b: i64) -> i64 { return a + b }\n", "add", {40, 2}, 42, NULL, NULL},
-    {"precedence", "module t\nf :: proc(a, b, c: i64) -> i64 { return (a - b) * 3 + -c }\n", "f", {20, 5, 3}, 42, NULL, NULL},
-    {"subtraction keeps its order", "module t\nf :: proc(a, b: int) -> int { return b - a }\n", "f", {50, 8}, -42, NULL, NULL},
-    {"a value used two times", "module t\nf :: proc(a: i64) -> i64 { return a * a + a }\n", "f", {6}, 42, NULL, NULL},
-    {"i32 wraps", "module t\nf :: proc(a: i32) -> i32 { return a + 1 }\n", "f", {2147483647}, -2147483648L, NULL, NULL},
-    {"u8 wraps", "module t\nf :: proc() -> u8 { return 200 + 100 }\n", "f", {0}, 44, NULL, NULL},
-    {"a negative constant", "module t\nf :: proc() -> i64 { return -42 }\n", "f", {0}, -42, "48 c7 c0 d6 ff ff ff c3", NULL},
-    {"a large constant", "module t\nf :: proc() -> u64 { return 0x1_0000_0000 }\n", "f", {0}, 0x100000000L, "48 b8 00 00 00 00 01 00 00 00 c3", NULL},
-    {"comments", "module t // a\n/* b /* nested */ */\nf :: proc() -> int { return 1 } // c\n", "f", {0}, 1, NULL, NULL},
-    {"no module", "f :: proc() -> int { return 1 }\n", NULL, {0}, 0, NULL, "a file starts with 'module'"},
-    {"an unknown name", "module t\nf :: proc() -> int { return x }\n", NULL, {0}, 0, NULL, "t.fm:2:29: this name is not declared"},
-    {"an unknown type", "module t\nf :: proc() -> f99 { return 1 }\n", NULL, {0}, 0, NULL, "this type is unknown"},
-    {"a literal past its type", "module t\nf :: proc() -> i8 { return 128 }\n", NULL, {0}, 0, NULL, "does not fit in the type"},
-    {"the least i8", "module t\nf :: proc() -> i8 { return -128 }\n", "f", {0}, -128, NULL, NULL},
-    {"a missing return", "module t\nf :: proc() -> int { }\n", NULL, {0}, 0, NULL, "must end with a return"},
-    {"code after a return", "module t\nf :: proc() -> int {\n\treturn 1\n\treturn 2\n}\n", NULL, {0}, 0, NULL, "never runs"},
-    {"two parameters with one name", "module t\nf :: proc(a, a: int) -> int { return a }\n", NULL, {0}, 0, NULL, "two parameters have this name"},
-    {"two procedures with one name", "module t\nf :: proc() -> int { return 1 }\ng :: proc() -> int { return 2 }\nf :: proc() -> int { return 3 }\n", NULL, {0}, 0, NULL, "t.fm:4:1: a declaration has this name already"},
-    {"a statement on one line", "module t\nf :: proc() -> int { return 1 2 }\n", NULL, {0}, 0, NULL, "expected the end of the statement"},
-};
 
 static bool contains(Text haystack, Text needle) {
     if (needle.count > haystack.count) return false;
@@ -48,65 +16,209 @@ static bool contains(Text haystack, Text needle) {
     return false;
 }
 
-int test_run(void) {
-    Output out = {.stream = SYSTEM_OUT};
+static bool starts_with(Text text, Text prefix) {
+    return text.count >= prefix.count && memcmp(text.bytes, prefix.bytes, prefix.count) == 0;
+}
+
+static Text text_after(Text text, u64 count) {
+    return (Text){text.bytes + count, text.count - count};
+}
+
+static Text trim(Text text) {
+    while (text.count > 0 && (text.bytes[0] == ' ' || text.bytes[0] == '\t')) text = text_after(text, 1);
+    while (text.count > 0 && (text.bytes[text.count - 1] == ' ' || text.bytes[text.count - 1] == '\t' || text.bytes[text.count - 1] == '\r')) text.count--;
+    return text;
+}
+
+static bool integer_parse(Text text, i64 *value) {
+    text = trim(text);
+    bool negative = text.count > 0 && text.bytes[0] == '-';
+    if (negative) text = text_after(text, 1);
+    if (text.count == 0) return false;
+    u64 result = 0;
+    for (u64 i = 0; i < text.count; i++) {
+        u8 c = text.bytes[i];
+        if (c < '0' || c > '9') return false;
+        result = result * 10 + (u64)(c - '0');
+    }
+    *value = negative ? (i64)((u64)0 - result) : (i64)result;
+    return true;
+}
+
+typedef struct Test_File {
+    Output *report;
+    Text path;
+    u32 failures;
+} Test_File;
+
+static void failure(Test_File *t, Text line, const char *what) {
+    t->failures++;
+    output_c(t->report, "FAIL ");
+    output_text(t->report, t->path);
+    output_c(t->report, ": ");
+    output_text(t->report, line);
+    output_c(t->report, ": ");
+    output_c(t->report, what);
+    output_c(t->report, "\n");
+}
+
+// "name(1, 2) == 3"
+static void check_run(Test_File *t, Program *program, Text line, Text expectation) {
+    u64 open = 0;
+    while (open < expectation.count && expectation.bytes[open] != '(') open++;
+    u64 close = open;
+    while (close < expectation.count && expectation.bytes[close] != ')') close++;
+    if (close >= expectation.count) {
+        failure(t, line, "the run line has no call");
+        return;
+    }
+    Text name = trim((Text){expectation.bytes, open});
+    i64 arguments[PARAMETER_MOST] = {0};
+    u32 argument_count = 0;
+    Text inside = (Text){expectation.bytes + open + 1, close - open - 1};
+    while (trim(inside).count > 0) {
+        u64 comma = 0;
+        while (comma < inside.count && inside.bytes[comma] != ',') comma++;
+        if (argument_count == PARAMETER_MOST || !integer_parse((Text){inside.bytes, comma}, &arguments[argument_count])) {
+            failure(t, line, "an argument is not an integer, or there are more than 6");
+            return;
+        }
+        argument_count++;
+        inside = comma < inside.count ? text_after(inside, comma + 1) : (Text){inside.bytes + inside.count, 0};
+    }
+    Text rest = trim(text_after(expectation, close + 1));
+    i64 expected;
+    if (!starts_with(rest, TEXT("==")) || !integer_parse(text_after(rest, 2), &expected)) {
+        failure(t, line, "the run line has no '== value'");
+        return;
+    }
+    u32 procedure = procedure_find(program, name);
+    if (procedure == 0xFFFFFFFFu) {
+        failure(t, line, "the procedure does not exist");
+        return;
+    }
+    if (program->parameter_counts[procedure] != argument_count) {
+        failure(t, line, "the count of arguments is not the count of parameters");
+        return;
+    }
+    i64 result;
+    if (!run(program, procedure, arguments, &result)) {
+        failure(t, line, "the system refused executable memory");
+        return;
+    }
+    if (result != expected) {
+        failure(t, line, "the result is another value");
+        output_c(t->report, "    result: ");
+        output_i64(t->report, result);
+        output_c(t->report, "\n");
+    }
+}
+
+// "name: b8 2a 00 00 00 c3"
+static void check_code(Test_File *t, Arena *arena, Program *program, Text line, Text expectation) {
+    u64 colon = 0;
+    while (colon < expectation.count && expectation.bytes[colon] != ':') colon++;
+    if (colon == expectation.count) {
+        failure(t, line, "the code line has no ':'");
+        return;
+    }
+    u32 procedure = procedure_find(program, trim((Text){expectation.bytes, colon}));
+    if (procedure == 0xFFFFFFFFu) {
+        failure(t, line, "the procedure does not exist");
+        return;
+    }
+    Output *code = ARENA_PUSH_ARRAY(arena, Output, 1);
+    code->stream = -1;
+    for (u32 b = program->code_starts[procedure]; b < program->code_ends[procedure]; b++) {
+        if (b > program->code_starts[procedure]) output_c(code, " ");
+        output_hex_byte(code, program->code[b]);
+    }
+    if (!text_equal((Text){code->bytes, code->count}, trim(text_after(expectation, colon + 1)))) {
+        failure(t, line, "the machine code is other bytes");
+        output_c(t->report, "    code: ");
+        output_text(t->report, (Text){code->bytes, code->count});
+        output_c(t->report, "\n");
+    }
+}
+
+static void test_file(Test_File *t, Arena *arena, Arena *scratch, Text text) {
+    Output *diagnostics = ARENA_PUSH_ARRAY(arena, Output, 1);
+    diagnostics->stream = -1;
+    Program program;
+    bool compiled = compile(arena, scratch, t->path, text, diagnostics, &program);
+    Text said = {diagnostics->bytes, diagnostics->count};
+
+    bool expects_error = false;
+    u32 directives = 0;
+    Text rest = text;
+    while (rest.count > 0) {
+        u64 end = 0;
+        while (end < rest.count && rest.bytes[end] != '\n') end++;
+        Text line = trim((Text){rest.bytes, end});
+        rest = end < rest.count ? text_after(rest, end + 1) : (Text){rest.bytes + rest.count, 0};
+        if (starts_with(line, TEXT("// error:"))) {
+            expects_error = true;
+            directives++;
+            if (!contains(said, trim(text_after(line, 9)))) failure(t, line, "no diagnostic holds this text");
+        } else if (starts_with(line, TEXT("// run:"))) {
+            directives++;
+            if (compiled) check_run(t, &program, line, trim(text_after(line, 7)));
+        } else if (starts_with(line, TEXT("// code:"))) {
+            directives++;
+            if (compiled) check_code(t, arena, &program, line, trim(text_after(line, 8)));
+        }
+    }
+    if (directives == 0) failure(t, TEXT("(file)"), "the file says nothing to check");
+    if (expects_error && compiled) failure(t, TEXT("(file)"), "the file compiled, and an error was expected");
+    if (!expects_error && !compiled) failure(t, TEXT("(file)"), "the file did not compile");
+    if (t->failures > 0 && said.count > 0) output_text(t->report, said);
+}
+
+int test_run(Text folder) {
+    Output report = {.stream = SYSTEM_OUT};
+    Arena names_arena;
     Arena arena;
     Arena scratch;
-    if (!arena_create(&arena, (u64)1 << 32) || !arena_create(&scratch, (u64)1 << 32)) {
-        output_c(&out, "formula test: the system refused to reserve memory\n");
-        output_flush(&out);
+    if (!arena_create(&names_arena, (u64)1 << 30) || !arena_create(&arena, (u64)1 << 34) || !arena_create(&scratch, (u64)1 << 34)) {
+        output_c(&report, "formula test: the system refused to reserve memory\n");
+        output_flush(&report);
         return 1;
     }
-    u32 failed = 0;
-    for (u32 t = 0; t < COUNT_OF(tests); t++) {
-        const Test *test = &tests[t];
+    Text *names;
+    u32 count;
+    if (!system_folder_list(&names_arena, folder, &names, &count)) {
+        output_c(&report, "formula test: cannot read the folder ");
+        output_text(&report, folder);
+        output_c(&report, "\n");
+        output_flush(&report);
+        return 1;
+    }
+    u32 files = 0;
+    u32 failed_files = 0;
+    for (u32 i = 0; i < count; i++) {
+        Text name = names[i];
+        if (name.count < 4 || memcmp(name.bytes + name.count - 3, ".fm", 3) != 0) continue;
         arena_reset(&arena);
         arena_reset(&scratch);
-        // The diagnostics of a test stay in memory: stream -1 writes nowhere.
-        Output *diagnostics = ARENA_PUSH_ARRAY(&arena, Output, 1);
-        diagnostics->stream = -1;
-        Program program;
-        bool compiled = compile(&arena, &scratch, TEXT("t.fm"), text_of_c(test->source), diagnostics, &program);
-        Text said = {diagnostics->bytes, diagnostics->count};
-        const char *fault = NULL;
-        if (test->error != NULL) {
-            if (compiled) fault = "the source compiled, and a diagnostic was expected";
-            else if (!contains(said, text_of_c(test->error))) fault = "the diagnostic is not the expected one";
-        } else if (!compiled) {
-            fault = "the source did not compile";
+        u8 *path_bytes = arena_push(&arena, folder.count + 1 + name.count, 1);
+        memcpy(path_bytes, folder.bytes, folder.count);
+        path_bytes[folder.count] = '/';
+        memcpy(path_bytes + folder.count + 1, name.bytes, name.count);
+        Test_File t = {&report, (Text){path_bytes, folder.count + 1 + name.count}, 0};
+        Text text;
+        files++;
+        if (!system_file_read(&arena, t.path, &text)) {
+            failure(&t, TEXT("(file)"), "cannot read the file");
         } else {
-            u32 procedure = procedure_find(&program, text_of_c(test->procedure));
-            i64 result = 0;
-            if (procedure == 0xFFFFFFFFu) {
-                fault = "the procedure of the test does not exist";
-            } else if (test->code != NULL) {
-                Output *code = ARENA_PUSH_ARRAY(&arena, Output, 1);
-                code->stream = -1;
-                for (u32 b = program.code_starts[procedure]; b < program.code_ends[procedure]; b++) {
-                    if (b > program.code_starts[procedure]) output_c(code, " ");
-                    output_hex_byte(code, program.code[b]);
-                }
-                if (!text_equal((Text){code->bytes, code->count}, text_of_c(test->code))) fault = "the machine code is not the expected one";
-            }
-            if (fault == NULL && procedure != 0xFFFFFFFFu) {
-                if (!run(&program, procedure, test->arguments, &result)) fault = "the system refused executable memory";
-                else if (result != test->result) fault = "the result is not the expected one";
-            }
+            test_file(&t, &arena, &scratch, text);
         }
-        if (fault != NULL) {
-            failed++;
-            output_c(&out, "FAIL ");
-            output_c(&out, test->name);
-            output_c(&out, ": ");
-            output_c(&out, fault);
-            output_c(&out, "\n");
-            if (said.count > 0) output_text(&out, said);
-        }
+        if (t.failures > 0) failed_files++;
+        output_flush(&report);
     }
-    output_u64(&out, COUNT_OF(tests) - failed);
-    output_c(&out, " of ");
-    output_u64(&out, COUNT_OF(tests));
-    output_c(&out, " tests pass\n");
-    output_flush(&out);
-    return failed == 0 ? 0 : 1;
+    output_u64(&report, files - failed_files);
+    output_c(&report, " of ");
+    output_u64(&report, files);
+    output_c(&report, " test files pass\n");
+    output_flush(&report);
+    return failed_files == 0 && files > 0 ? 0 : 1;
 }

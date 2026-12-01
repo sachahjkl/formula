@@ -12,6 +12,7 @@ enum {
     LINUX_MMAP = 9,
     LINUX_MPROTECT = 10,
     LINUX_MUNMAP = 11,
+    LINUX_GETDENTS64 = 217,
     LINUX_CLOCK_GETTIME = 228,
     LINUX_EXIT_GROUP = 231,
 };
@@ -75,6 +76,62 @@ bool system_file_read(Arena *arena, Text path, Text *content) {
     memset(bytes + size, 0, 64);
     system_call(LINUX_CLOSE, file, 0, 0, 0, 0, 0);
     *content = (Text){bytes, (u64)size};
+    return true;
+}
+
+bool system_folder_list(Arena *arena, Text path, Text **names, u32 *count) {
+    char *name = arena_push(arena, path.count + 1, 1);
+    memcpy(name, path.bytes, path.count);
+    // O_RDONLY | O_DIRECTORY
+    i64 folder = system_call(LINUX_OPEN, (i64)name, 0x10000, 0, 0, 0, 0);
+    if (folder < 0) return false;
+    u32 capacity = 64;
+    Text *list = ARENA_PUSH_ARRAY(arena, Text, capacity);
+    u32 found = 0;
+    u8 buffer[8192];
+    for (;;) {
+        i64 size = system_call(LINUX_GETDENTS64, folder, (i64)buffer, sizeof(buffer), 0, 0, 0);
+        if (size < 0) {
+            system_call(LINUX_CLOSE, folder, 0, 0, 0, 0, 0);
+            return false;
+        }
+        if (size == 0) break;
+        for (i64 at = 0; at < size;) {
+            // struct linux_dirent64: inode (8), offset (8), record length (2), type (1), name.
+            u16 length;
+            memcpy(&length, buffer + at + 16, 2);
+            Text entry = text_of_c((const char *)(buffer + at + 19));
+            if (!text_equal(entry, TEXT(".")) && !text_equal(entry, TEXT(".."))) {
+                if (found == capacity) {
+                    Text *larger = ARENA_PUSH_ARRAY(arena, Text, capacity * 2);
+                    memcpy(larger, list, sizeof(Text) * capacity);
+                    list = larger;
+                    capacity *= 2;
+                }
+                u8 *copy = arena_push(arena, entry.count, 1);
+                memcpy(copy, entry.bytes, entry.count);
+                list[found++] = (Text){copy, entry.count};
+            }
+            at += length;
+        }
+    }
+    system_call(LINUX_CLOSE, folder, 0, 0, 0, 0, 0);
+    // The order of the system is not the order of the names.
+    for (u32 i = 1; i < found; i++) {
+        Text key = list[i];
+        u32 j = i;
+        while (j > 0) {
+            Text other = list[j - 1];
+            u64 shorter = other.count < key.count ? other.count : key.count;
+            int order = memcmp(other.bytes, key.bytes, shorter);
+            if (order < 0 || (order == 0 && other.count <= key.count)) break;
+            list[j] = other;
+            j--;
+        }
+        list[j] = key;
+    }
+    *names = list;
+    *count = found;
     return true;
 }
 

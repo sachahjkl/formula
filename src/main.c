@@ -2,7 +2,7 @@
 #include "runner.h"
 #include "system.h"
 
-int test_run(void);
+int test_run(Text folder);
 
 static Output standard_output = {.stream = SYSTEM_OUT};
 static Output standard_error = {.stream = SYSTEM_ERROR};
@@ -21,7 +21,7 @@ void fault_stop(const char *file, int line, const char *what) {
 
 static int usage(void) {
     output_c(&standard_error,
-             "usage: formula test\n"
+             "usage: formula test <folder>\n"
              "       formula run <file> [procedure] [integer arguments]\n"
              "       formula code <file>\n"
              "       formula measure <file>\n");
@@ -160,8 +160,8 @@ int formula_main(int argument_count, char **argument_values) {
     for (int i = 0; i < count; i++) arguments[i] = text_of_c(argument_values[i + 1]);
 
     int code;
-    if (text_equal(arguments[0], TEXT("test"))) {
-        code = test_run();
+    if (text_equal(arguments[0], TEXT("test")) && count == 2) {
+        code = test_run(arguments[1]);
     } else {
         Arena arena;
         Arena scratch;

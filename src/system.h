@@ -18,6 +18,9 @@ bool system_code_seal(void *address, u64 size);
 typedef struct Arena Arena;
 bool system_file_read(Arena *arena, Text path, Text *content);
 
+// The names of the entries of a folder, in the order of their bytes.
+bool system_folder_list(Arena *arena, Text path, Text **names, u32 *count);
+
 void system_write(int stream, Text text);
 // A clock for the measures only: no output of the compiler reads it.
 u64 system_clock_nanoseconds(void);

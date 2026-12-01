@@ -110,10 +110,7 @@ build :: proc(release: bool) -> bool {
 test :: proc(release: bool) -> bool {
 	build(release) or_return
 	for compiler in Compiler {
-		run({fmt.tprintf("build/%s/formula", COMPILER_NAMES[compiler]), "test"}) or_return
-	}
-	if !os.exists("tests") {
-		return true
+		run({fmt.tprintf("build/%s/formula", COMPILER_NAMES[compiler]), "test", "tests"}) or_return
 	}
 	entries := entries_sorted("tests") or_return
 	file_count := 0
@@ -123,9 +120,19 @@ test :: proc(release: bool) -> bool {
 		}
 		file_count += 1
 		path := fmt.tprintf("tests/%s", entry.name)
+		// A file of an error test does not compile: the two compilers must
+		// then give the same diagnostic and the same exit code.
 		outputs: [Compiler][]byte
 		for compiler in Compiler {
-			run({fmt.tprintf("build/%s/formula", COMPILER_NAMES[compiler]), "code", path}, &outputs[compiler]) or_return
+			state, stdout, stderr, error := os.process_exec(
+				{command = {fmt.tprintf("build/%s/formula", COMPILER_NAMES[compiler]), "code", path}},
+				context.allocator,
+			)
+			if error != nil {
+				fmt.eprintfln("formula: cannot run the compiler: %v", error)
+				return false
+			}
+			outputs[compiler] = transmute([]byte)fmt.tprintf("%d\n%s%s", state.exit_code, string(stdout), string(stderr))
 		}
 		a, b := outputs[.Clang], outputs[.Chibicc]
 		offset := 0
