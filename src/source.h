@@ -215,6 +215,10 @@ typedef struct Source {
     // The errors that are names not declared: a build program may add them,
     // so a round of its messages waits on them (src/md/features/metaprogramming.md).
     u32 waits;
+    // The arenas of the threads of the speculative check of bodies: what a
+    // body that checks there makes lives until the end of the compile.
+    Arena check_arenas[64];
+    u32 check_arena_count;
     // The offsets of the first errors, for the declarations that hold them.
     u32 error_offsets[ERROR_OFFSETS_MOST];
     u32 error_offset_count;

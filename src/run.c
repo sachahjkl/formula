@@ -902,6 +902,12 @@ void interpreter_destroy(Checker *c) {
 }
 
 Operand run_expression(Checker *c, u32 node, u32 expression, u32 type) {
+    if (c->speculative) {
+        // A run waits for the check on one thread.
+        speculation_fail();
+        Operand none = {0};
+        return none;
+    }
     Interpreter *in = interpreter_of(c);
     Program *program = c->program;
     Types *types = c->types;

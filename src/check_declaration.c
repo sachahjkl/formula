@@ -2,12 +2,18 @@
 // their resolution on demand, the types that type expressions name, and the
 // driver of the typecheck.
 #include "checker.h"
+#include "jobs.h"
 #include "data.h"
 
 #define LOCAL_CAPACITY ((u32)1 << 16)
 
 void error_at(Checker *c, u32 node, const char *message) {
     Source *s = c->source;
+    if (c->speculative) {
+        // A diagnostic is written in the order of the procedures: on one thread.
+        speculation_fail();
+        return;
+    }
     u32 token = s->node_tokens[node];
     diagnostic_begin(s, s->token_starts[token], message);
     diagnostic_end(s, s->token_starts[token], s->token_ends[token]);
@@ -16,6 +22,10 @@ void error_at(Checker *c, u32 node, const char *message) {
 
 void error_with_type(Checker *c, u32 node, const char *message, u32 type) {
     Source *s = c->source;
+    if (c->speculative) {
+        speculation_fail();
+        return;
+    }
     u32 token = s->node_tokens[node];
     u32 offset = s->token_starts[token];
     // The message, then the type: "message: ^i32".
@@ -113,7 +123,7 @@ void suggest_name(Checker *c, Text name) {
     suggestion_table(&s, c, c->universe_slots, c->universe_capacity);
     u32 prelude = c->source->prelude_module;
     if (prelude != 0) suggestion_table(&s, c, c->module_slots[prelude], c->module_capacities[prelude]);
-    suggestion_output(c->source->diagnostics, &s);
+    suggestion_output(c->diagnostics, &s);
 }
 
 void suggest_field(Checker *c, u32 type, Text name) {
@@ -122,7 +132,7 @@ void suggest_field(Checker *c, u32 type, Text name) {
     u32 first = types->field_firsts[type];
     u32 count = types->field_counts[type];
     for (u32 i = 0; i < count; i++) suggestion_consider(&s, types->field_names[first + i]);
-    Output *out = c->source->diagnostics;
+    Output *out = c->diagnostics;
     if (s.best.count > 0) {
         suggestion_output(out, &s);
     } else if (count > 0 && count <= 8) {
@@ -135,10 +145,25 @@ void suggest_field(Checker *c, u32 type, Text name) {
     }
 }
 
+// An entity of the range of the body that the speculative check checks.
+bool entity_owned(Checker *c, u32 entity) {
+    return entity >= c->entity_first && entity < c->entity_next;
+}
+
+// The last entity, constant and procedure take the writes of a speculation
+// that failed; nothing reads them.
 u32 entity_add(Checker *c, Entity_Kind kind, Text name, u32 node) {
     Entities *e = &c->program->entities;
-    if (e->count == e->capacity) fault_stop(__FILE__, __LINE__, "the entities passed their bound");
-    u32 result = e->count++;
+    u32 result;
+    if (c->speculative && c->entity_next == c->entity_limit) {
+        speculation_fail();
+        result = e->capacity - 1;
+    } else if (c->speculative) {
+        result = c->entity_next++;
+    } else {
+        if (e->count == e->capacity - 1) fault_stop(__FILE__, __LINE__, "the entities passed their bound");
+        result = e->count++;
+    }
     e->kinds[result] = (u8)kind;
     e->states[result] = ENTITY_UNRESOLVED;
     e->names[result] = name;
@@ -153,8 +178,16 @@ u32 entity_add(Checker *c, Entity_Kind kind, Text name, u32 node) {
 
 static u32 constant_add(Checker *c, Constant_Kind kind) {
     Constants *k = &c->program->constants;
-    if (k->count == k->capacity) fault_stop(__FILE__, __LINE__, "the constants passed their bound");
-    u32 result = k->count++;
+    u32 result;
+    if (c->speculative && c->constant_next == c->constant_limit) {
+        speculation_fail();
+        result = k->capacity - 1;
+    } else if (c->speculative) {
+        result = c->constant_next++;
+    } else {
+        if (k->count == k->capacity - 1) fault_stop(__FILE__, __LINE__, "the constants passed their bound");
+        result = k->count++;
+    }
     k->kinds[result] = (u8)kind;
     k->integers[result] = int128_from_u64(0);
     k->floats[result] = 0;
@@ -468,8 +501,14 @@ static void intrinsics_create(Checker *c) {
 
 u32 procedure_register(Checker *c, u32 node, u32 entity, u32 type) {
     Program *program = c->program;
-    if (program->procedure_count == program->procedure_capacity) fault_stop(__FILE__, __LINE__, "the procedures passed their bound");
-    u32 result = program->procedure_count++;
+    u32 result;
+    if (c->speculative) {
+        speculation_fail();
+        result = program->procedure_capacity - 1;
+    } else {
+        if (program->procedure_count == program->procedure_capacity - 1) fault_stop(__FILE__, __LINE__, "the procedures passed their bound");
+        result = program->procedure_count++;
+    }
     program->procedure_nodes[result] = node;
     program->procedure_entities[result] = entity;
     program->procedure_types[result] = type;
@@ -868,6 +907,9 @@ void resolve_entity(Checker *c, u32 entity) {
     Source *s = c->source;
     if (e->states[entity] == ENTITY_RESOLVED) {
         // Nothing to do.
+    } else if (c->speculative && !entity_owned(c, entity)) {
+        // A declaration that another body or the file owns: one thread resolves it.
+        speculation_fail();
     } else if (e->states[entity] == ENTITY_RESOLVING) {
         error_at(c, e->nodes[entity], "this declaration depends on itself");
         e->types[entity] = TYPE_INVALID;
@@ -1187,6 +1229,165 @@ static void collect_list(Checker *c, u32 file, u32 declarations) {
     }
 }
 
+// The speculative check of bodies (src/md/infrastructure/compiler_architecture.md,
+// "The parallel check of bodies"). Each body that no check started gets
+// ranges of entities and constants from its count of nodes, and checks on a
+// thread with the shared state frozen: a new type, a new procedure, an
+// instance, a run, a diagnostic or a flag of a declaration it does not own
+// fails it. A failed body leaves nothing: its ranges and its marks are
+// cleared, and the loop on one thread checks it again. A body that passes
+// read only what existed before the jobs, and the types are made only on one
+// thread in the order of the procedures, so the output does not depend on the
+// threads.
+// The ranges are tight: a body that passes its range fails and checks on one
+// thread. Wide ranges cost pages: the writes spread over them.
+#define SPECULATION_NODES_PER_ENTITY 4
+#define SPECULATION_NODES_PER_CONSTANT 2
+
+typedef struct Speculation {
+    Checker *main;
+    Checker *workers[64];
+    U32_Array calls[64];       // the context calls of each worker
+    u32 *procedures;           // the bodies of the batch
+    u32 *entity_starts;
+    u32 *entity_limits;
+    u32 *entity_ends;
+    u32 *constant_starts;
+    u32 *constant_limits;
+    u32 *constant_ends;
+    u32 *call_workers;
+    u32 *call_firsts;
+    u32 *call_ends;
+    bool *failed;
+} Speculation;
+
+// The nodes of a procedure: from the first node of its literal to its own.
+static u32 procedure_first_node(Checker *c, u32 procedure) {
+    Source *s = c->source;
+    u32 node = c->program->procedure_nodes[procedure];
+    return record_field(s, s->node_b[node], 3);
+}
+
+static void speculation_job(void *argument, u32 worker, u32 index) {
+    Speculation *work = (Speculation *)argument;
+    Checker *main = work->main;
+    Checker *c = work->workers[worker];
+    if (c == NULL) {
+        // The checker of the worker: a copy of the main one, with its own
+        // locals, its own arena and no diagnostics.
+        Source *s = main->source;
+        Arena *arena = &s->check_arenas[worker];
+        c = ARENA_PUSH_ARRAY(arena, Checker, 1);
+        memcpy(c, main, sizeof(Checker));
+        c->arena = arena;
+        c->locals = ARENA_PUSH_ARRAY(arena, u32, LOCAL_CAPACITY);
+        c->local_capacity = LOCAL_CAPACITY;
+        c->diagnostics = ARENA_PUSH_ARRAY(arena, Output, 1);
+        c->diagnostics->stream = -1;
+        c->speculative = true;
+        c->context_calls = &work->calls[worker];
+        work->workers[worker] = c;
+    }
+    Program *program = main->program;
+    u32 procedure = work->procedures[index];
+    c->local_count = 0;
+    c->procedure = NO_PROCEDURE;
+    c->job_procedure = procedure;
+    c->entity_first = work->entity_starts[index];
+    c->entity_next = work->entity_starts[index];
+    c->entity_limit = work->entity_limits[index];
+    c->constant_next = work->constant_starts[index];
+    c->constant_limit = work->constant_limits[index];
+    c->diagnostics->count = 0;
+    u32 call_first = work->calls[worker].count;
+    speculation_reset();
+    check_procedure_body(c, procedure);
+    bool failed = speculation_failed();
+    work->failed[index] = failed;
+    work->entity_ends[index] = c->entity_next;
+    work->constant_ends[index] = c->constant_next;
+    work->call_workers[index] = worker;
+    work->call_firsts[index] = call_first;
+    work->call_ends[index] = work->calls[worker].count;
+    if (failed) {
+        // Nothing of the body stays: the loop on one thread checks it again.
+        Entities *e = &program->entities;
+        for (u32 entity = work->entity_starts[index]; entity < c->entity_next; entity++) {
+            e->kinds[entity] = ENTITY_NONE;
+            e->flags[entity] = 0;
+            e->states[entity] = ENTITY_UNRESOLVED;
+        }
+        for (u32 constant = work->constant_starts[index]; constant < c->constant_next; constant++) program->constants.kinds[constant] = 0;
+        u32 first = procedure_first_node(main, procedure);
+        u32 last = program->procedure_nodes[procedure];
+        for (u32 node = first; node <= last; node++) main->node_broken[node] = 0;
+        main->procedure_done[procedure] = 0;
+        main->procedure_complete[procedure] = 0;
+        program->procedure_context_uses[procedure] = 0;
+        program->procedure_context_pushes[procedure] = 0;
+        work->calls[worker].count = call_first;
+        work->call_ends[index] = call_first;
+    }
+}
+
+static void bodies_speculate(Checker *c) {
+    Program *program = c->program;
+    Source *s = c->source;
+    Entities *e = &program->entities;
+    Constants *k = &program->constants;
+    u32 total = program->procedure_count;
+    Speculation *work = ARENA_PUSH_ARRAY(c->arena, Speculation, 1);
+    work->main = c;
+    work->procedures = ARENA_PUSH_ARRAY(c->arena, u32, total + 1);
+    u32 count = 0;
+    for (u32 p = 0; p < total; p++) {
+        bool literal = s->node_kinds[program->procedure_nodes[p]] == NODE_PROCEDURE;
+        if (!c->procedure_done[p] && !program->procedure_imports[p] && program->procedure_snapshots[p] == NULL && literal) work->procedures[count++] = p;
+    }
+    work->entity_starts = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
+    work->entity_limits = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
+    work->entity_ends = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
+    work->constant_starts = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
+    work->constant_limits = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
+    work->constant_ends = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
+    work->call_workers = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
+    work->call_firsts = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
+    work->call_ends = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
+    work->failed = ARENA_PUSH_ARRAY(c->arena, bool, count + 1);
+    // The ranges, in the order of the procedures, from the ends of the arrays.
+    u64 entity_at = e->count;
+    u64 constant_at = k->count;
+    for (u32 i = 0; i < count; i++) {
+        u32 p = work->procedures[i];
+        u32 nodes = program->procedure_nodes[p] - procedure_first_node(c, p) + 1;
+        work->entity_starts[i] = (u32)entity_at;
+        entity_at += (u64)nodes / SPECULATION_NODES_PER_ENTITY + 8;
+        work->entity_limits[i] = (u32)entity_at;
+        work->constant_starts[i] = (u32)constant_at;
+        constant_at += (u64)nodes / SPECULATION_NODES_PER_CONSTANT + 8;
+        work->constant_limits[i] = (u32)constant_at;
+    }
+    bool room = entity_at < e->capacity - 1 && constant_at < k->capacity - 1;
+    if (count > 0 && room) {
+        const Compile_Options *options = s->options;
+        u32 threads = jobs_thread_count(options != NULL ? options->threads : 1);
+        for (u32 t = s->check_arena_count; t < threads; t++) {
+            if (!arena_create(&s->check_arenas[t], (u64)1 << 32)) fault_stop(__FILE__, __LINE__, "the system refused the arena of a thread of the check");
+            s->check_arena_count = t + 1;
+        }
+        c->types->frozen = true;
+        jobs_run(c->arena, threads, options != NULL ? options->schedule_seed : 0, count, speculation_job, work);
+        c->types->frozen = false;
+        e->count = (u32)entity_at;
+        k->count = (u32)constant_at;
+        // The context calls of the bodies that passed, in the order of the procedures.
+        for (u32 i = 0; i < count; i++) {
+            U32_Array *calls = &work->calls[work->call_workers[i]];
+            for (u32 j = work->call_firsts[i]; j < work->call_ends[i]; j++) u32_array_push(c->arena, &program->context_calls, calls->items[j]);
+        }
+    }
+}
+
 bool check(Arena *arena, Program *program) {
     Checker checker = {0};
     Checker *c = &checker;
@@ -1262,6 +1463,7 @@ bool check(Arena *arena, Program *program) {
     c->local_capacity = LOCAL_CAPACITY;
     c->locals = ARENA_PUSH_ARRAY(arena, u32, LOCAL_CAPACITY);
     c->procedure = NO_PROCEDURE;
+    c->diagnostics = s->diagnostics;
     c->procedure_done = ARENA_PUSH_ARRAY(arena, u8, PROCEDURE_CAPACITY);
     c->procedure_complete = ARENA_PUSH_ARRAY(arena, u8, PROCEDURE_CAPACITY);
     c->node_broken = ARENA_PUSH_ARRAY(arena, u8, room);
@@ -1295,8 +1497,11 @@ bool check(Arena *arena, Program *program) {
             if (s->node_kinds[node] == NODE_EXPRESSION_STATEMENT && !added && !is_insert(s, node)) check_expression(c, s->node_a[node], TYPE_INVALID);
         }
     }
-    // The bodies, after every declaration of the file has its type. A body
-    // can register nested procedures, which this loop reaches too.
+    // The bodies, after every declaration of the file has its type: first a
+    // speculative check of each on the threads, then the ones that it could
+    // not finish on this thread, in their order. A body can register nested
+    // procedures, which this loop reaches too.
+    bodies_speculate(c);
     for (u32 p = 0; p < program->procedure_count; p++) {
         if (!c->procedure_done[p]) check_procedure_body(c, p);
     }

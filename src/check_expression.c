@@ -341,7 +341,7 @@ static Operand typeid_operand(Checker *c, u32 type) {
 static void integer_range_note(Checker *c, u32 type) {
     Types *types = c->types;
     u32 bits = (u32)types->sizes[type] * 8;
-    Output *out = c->source->diagnostics;
+    Output *out = c->diagnostics;
     if (bits <= 64) {
         output_c(out, "    note: ");
         type_print(types, type, out);
@@ -449,7 +449,7 @@ bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *pl
             }
         }
         if (!implicit) {
-            Output *out = c->source->diagnostics;
+            Output *out = c->diagnostics;
             error_with_type(c, node, place, operand->type);
             output_c(out, "    expected: ");
             type_print(types, type, out);
@@ -497,7 +497,7 @@ static bool unify(Checker *c, u32 left_node, Operand *left, u32 right_node, Oper
         if (left->type != to) result = convert_to(c, left_node, left, to, "the operands have two types");
         if (result && right->type != to) result = convert_to(c, right_node, right, to, "the operands have two types");
     } else {
-        Output *out = c->source->diagnostics;
+        Output *out = c->diagnostics;
         error_with_type(c, right_node, "the operands have two types; the right one is", right->type);
         output_c(out, "    left: ");
         type_print(types, left->type, out);
@@ -905,7 +905,7 @@ static Operand check_name(Checker *c, u32 node) {
         record(c, node, result);
     } else if (found == 0) {
         error_at(c, node, "this name is not declared");
-        s->waits++;
+        if (!c->speculative) s->waits++;
         suggest_name(c, name);
         record(c, node, result);
     } else {
@@ -1829,6 +1829,9 @@ static Operand check_call(Checker *c, u32 node, u32 expected) {
     if (callee.mode == MODE_INVALID) {
         // A diagnostic exists; check the arguments for their own faults.
         for (u32 i = 0; i < count; i++) check_expression(c, items[i], TYPE_INVALID);
+    } else if (callee.mode == MODE_PROCEDURE_GROUP && c->speculative) {
+        // An instance is registered and checked on one thread.
+        speculation_fail();
     } else if (callee.mode == MODE_PROCEDURE_GROUP) {
         u32 entity = c->program->node_entities[callee_node];
         if (e->kinds[entity] == ENTITY_TYPE) {
@@ -2013,7 +2016,9 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
         if (operand.mode == MODE_VARIABLE || literal) {
             if (node_names_entity(c->program, s->node_a[node])) {
                 u32 entity = c->program->node_entities[s->node_a[node]];
-                if (entity != 0) c->program->entities.flags[entity] |= ENTITY_ADDRESS_TAKEN;
+                Entities *taken = &c->program->entities;
+                if (entity != 0 && c->speculative && !entity_owned(c, entity) && !(taken->flags[entity] & ENTITY_ADDRESS_TAKEN)) speculation_fail();
+                else if (entity != 0 && !(taken->flags[entity] & ENTITY_ADDRESS_TAKEN)) taken->flags[entity] |= ENTITY_ADDRESS_TAKEN;
             }
             result = value_operand(type_pointer(c->types, operand.type));
         } else if (operand.mode != MODE_INVALID) {

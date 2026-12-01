@@ -642,7 +642,7 @@ static void check_switch(Checker *c, u32 node) {
             bool handled = false;
             for (u32 i = 0; i < seen_count && !handled; i++) handled = int128_equal(seen[i], types->field_values[first + m]);
             if (!handled) {
-                Output *out = c->source->diagnostics;
+                Output *out = c->diagnostics;
                 error_at(c, node, "the switch does not handle a member: add a case, a default case, or #partial");
                 output_c(out, "    member: ");
                 output_text(out, types->field_names[first + m]);
@@ -748,7 +748,10 @@ void check_statement(Checker *c, u32 node) {
     case NODE_EXPRESSION_STATEMENT: {
         u32 expression = s->node_a[node];
         Node_Kind kind = (Node_Kind)s->node_kinds[expression];
-        if (kind == NODE_TAGGED && text_equal(token_text(s, s->node_tokens[expression]), TEXT("insert"))) {
+        if (kind == NODE_TAGGED && c->speculative && text_equal(token_text(s, s->node_tokens[expression]), TEXT("insert"))) {
+            // New nodes and a run: on one thread.
+            speculation_fail();
+        } else if (kind == NODE_TAGGED && text_equal(token_text(s, s->node_tokens[expression]), TEXT("insert"))) {
             // The statements of the text, in the scope of the insert. The
             // block of each check is new, so each instance has its own nodes.
             Text text;
@@ -829,6 +832,11 @@ static void check_body(Checker *c, u32 procedure) {
     Program *program = c->program;
     Source *s = c->source;
     Types *types = c->types;
+    if (c->speculative && procedure != c->job_procedure) {
+        // Another body inside this one: it waits for the check on one thread.
+        speculation_fail();
+        return;
+    }
     c->procedure_done[procedure] = 1;
     // A body can come inside another: save the state of the outer one.
     u32 saved_procedure = c->procedure;
@@ -846,7 +854,7 @@ static void check_body(Checker *c, u32 procedure) {
     c->defer_depth = 0;
     c->push_depth = 0;
     scope_open(c);
-    program->procedure_entity_firsts[procedure] = program->entities.count;
+    program->procedure_entity_firsts[procedure] = c->speculative ? c->entity_next : program->entities.count;
 
     u32 node = program->procedure_nodes[procedure];
     c->current_file = file_of_node(s, node);
@@ -870,7 +878,7 @@ static void check_body(Checker *c, u32 procedure) {
         error_at(c, body, "the procedure has a result, so its body must end with a return");
     }
 
-    program->procedure_entity_ends[procedure] = program->entities.count;
+    program->procedure_entity_ends[procedure] = c->speculative ? c->entity_next : program->entities.count;
     if (c->instance_depth > 0) snapshot_take(c, procedure);
     c->procedure_complete[procedure] = 1;
     scope_close(c, mark);

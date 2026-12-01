@@ -32,6 +32,8 @@ void source_create(Arena *arena, Source *source, Output *diagnostics) {
 
 void source_destroy(Source *source) {
     arena_destroy(&source->text_arena);
+    for (u32 i = 0; i < source->check_arena_count; i++) arena_destroy(&source->check_arenas[i]);
+    source->check_arena_count = 0;
 }
 
 u32 source_add_file(Arena *arena, Source *source, Text path, Text bytes, u32 module) {

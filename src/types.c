@@ -1,9 +1,19 @@
 #include "types.h"
+#include "arena.h"
 
+
+// The last type and the last fields take the writes of a speculation that failed.
+#define TYPES_TRASH_FIELDS 1024
 
 static u32 type_raw(Types *types, Type_Kind kind, u64 size, u32 align, u8 flags) {
-    if (types->count == types->capacity) fault_stop(__FILE__, __LINE__, "the types passed their bound");
-    u32 result = types->count++;
+    u32 result;
+    if (types->frozen) {
+        speculation_fail();
+        result = types->capacity - 1;
+    } else {
+        if (types->count == types->capacity - 1) fault_stop(__FILE__, __LINE__, "the types passed their bound");
+        result = types->count++;
+    }
     types->kinds[result] = (u8)kind;
     types->sizes[result] = size;
     types->aligns[result] = align;
@@ -19,7 +29,7 @@ static void builtin(Types *types, u32 expected, const char *name, Type_Kind kind
 
 bool types_create(Types *types, Arena *arena, u32 node_count) {
     u32 TYPES_CAPACITY = node_count * 2 + TYPE_BUILTIN_COUNT + 64;
-    u32 FIELDS_CAPACITY = node_count * 4 + 64;
+    u32 FIELDS_CAPACITY = node_count * 4 + 64 + TYPES_TRASH_FIELDS;
     memset(types, 0, sizeof(*types));
     types->arena = arena;
     types->capacity = TYPES_CAPACITY;
@@ -135,7 +145,12 @@ static u32 shape_intern(Types *types, Type_Kind kind, u32 element, u64 count, u3
     *created = false;
     while (result == 0) {
         u32 held = types->intern_slots[slot];
-        if (held == 0) {
+        if (held == 0 && types->frozen) {
+            speculation_fail();
+            result = types->capacity - 1;
+            *created = false;
+            break;
+        } else if (held == 0) {
             result = type_raw(types, kind, 0, 1, flags);
             types->elements[result] = element;
             types->counts[result] = count;
@@ -290,8 +305,14 @@ u32 type_distinct(Types *types, u32 of) {
 }
 
 u32 type_field_add(Types *types, Text name, u32 type) {
-    if (types->field_count == types->field_capacity) fault_stop(__FILE__, __LINE__, "the fields passed their bound");
-    u32 result = types->field_count++;
+    u32 result;
+    if (types->frozen) {
+        speculation_fail();
+        result = types->field_capacity - TYPES_TRASH_FIELDS;
+    } else {
+        if (types->field_count == types->field_capacity - TYPES_TRASH_FIELDS) fault_stop(__FILE__, __LINE__, "the fields passed their bound");
+        result = types->field_count++;
+    }
     types->field_names[result] = name;
     types->field_types[result] = type;
     types->field_offsets[result] = 0;

@@ -55,6 +55,9 @@ typedef struct Thread_Context {
     // thread points here, and scratch_begin reads it through fs:0.
     struct Thread_Context *self;
     Arena scratch[SCRATCH_COUNT];
+    // The speculative check of a body on this thread met a write to shared
+    // state (src/md/infrastructure/compiler_architecture.md, "The parallel check of bodies").
+    bool speculation_failed;
 } Thread_Context;
 
 // The compiler has no thread-local storage with no C library: each thread
@@ -64,6 +67,11 @@ bool thread_context_create(Thread_Context *context);
 void thread_context_select(Thread_Context *context);
 
 Temp scratch_begin(Arena **conflicts, u32 conflict_count);
+
+// The speculation of the calling thread: its reset, its failure, its state.
+void speculation_reset(void);
+void speculation_fail(void);
+bool speculation_failed(void);
 #define scratch_end(temp) temp_end(temp)
 
 #endif

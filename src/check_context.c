@@ -119,9 +119,10 @@ void context_read(Checker *c, u32 node) {
 void context_call(Checker *c, u32 callee_procedure, u32 node) {
     Program *program = c->program;
     if (c->procedure != NO_PROCEDURE && c->push_depth == 0 && callee_procedure != NO_PROCEDURE) {
-        u32_array_push(c->arena, &program->context_calls, c->procedure);
-        u32_array_push(c->arena, &program->context_calls, callee_procedure);
-        u32_array_push(c->arena, &program->context_calls, node);
+        U32_Array *calls = c->context_calls != NULL ? c->context_calls : &program->context_calls;
+        u32_array_push(c->arena, calls, c->procedure);
+        u32_array_push(c->arena, calls, callee_procedure);
+        u32_array_push(c->arena, calls, node);
     }
 }
 

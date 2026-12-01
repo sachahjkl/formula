@@ -112,6 +112,10 @@ typedef struct Types {
     u32 *intern_slots;
     u32 intern_capacity;
     u32 intern_count;
+    // The speculative check of bodies runs: a new type or a new field fails the
+    // speculation of its thread and gives the last type or the last fields,
+    // which nothing reads.
+    bool frozen;
 } Types;
 
 // The bound of the types and of the fields comes from the count of nodes:

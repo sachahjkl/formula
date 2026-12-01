@@ -94,3 +94,15 @@ void u32_array_push(Arena *arena, U32_Array *array, u32 value) {
     }
     array->items[array->count++] = value;
 }
+
+void speculation_reset(void) {
+    ((Thread_Context *)system_thread_pointer())->speculation_failed = false;
+}
+
+void speculation_fail(void) {
+    ((Thread_Context *)system_thread_pointer())->speculation_failed = true;
+}
+
+bool speculation_failed(void) {
+    return ((Thread_Context *)system_thread_pointer())->speculation_failed;
+}

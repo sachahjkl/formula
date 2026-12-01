@@ -64,10 +64,27 @@ typedef struct Checker {
     bool skip_compile_time_parameters;
     // For each node of a loop or a switch: a break leaves it.
     u8 *node_broken;
+
+    // Where the notes of diagnostics go: the diagnostics of the source, or
+    // nowhere in a speculative check.
+    Output *diagnostics;
+    // The speculative check of one body on a thread: its entities and its
+    // constants go to ranges of their own; each write to shared state fails
+    // the speculation instead (speculation_fail), and the body is checked
+    // again on one thread.
+    bool speculative;
+    u32 job_procedure;
+    u32 entity_first;
+    u32 entity_next;
+    u32 entity_limit;
+    u32 constant_next;
+    u32 constant_limit;
+    U32_Array *context_calls; // where context_call writes
 } Checker;
 
 // Diagnostics. Each one names the place of the token of the node.
 void error_at(Checker *c, u32 node, const char *message);
+bool entity_owned(Checker *c, u32 entity);
 void error_with_type(Checker *c, u32 node, const char *message, u32 type);
 // The help after a diagnostic on a name: the closest name in scope, or the
 // closest field of the record, when one is close enough.
