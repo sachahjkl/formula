@@ -211,50 +211,67 @@ test :: proc(release: bool) -> bool {
 		fmt.eprintln("formula: tests has no .fm file")
 		return false
 	}
+	// The example of the first module builds with the translated tree of modus.
+	translate() or_return
 	return examples_test()
 }
 
 // The examples: each compiler runs the build program of each example; the
-// two executables are the same bytes, and the one of clang runs with the
-// expected output and exit code.
+// two executables, and the other outputs that the example names, are the
+// same bytes, and the executable of clang runs with the expected output and
+// exit code.
 Example :: struct {
 	folder:    string,
 	program:   string,
 	exit_code: int,
 	output:    string,
+	modus:     bool, // The build program imports the translated tree of modus (translate).
+	outputs:   []string, // The other outputs, which the two compilers write with the same bytes.
 }
 
 EXAMPLES := [?]Example {
-	{"examples/hello", "hello", 7, "hello from formula\n"},
-	{"examples/commands", "commands", 2, "hello: hello\ngoodbye: goodbye\n"},
-	{"examples/assert", "assert", 3, "check:34: the value is 10 or more\n"},
-	{"examples/bounds", "bounds", 4, "sum:35: index 8 is out of the bounds 0..<8\n"},
+	{"examples/hello", "hello", 7, "hello from formula\n", false, nil},
+	{"examples/commands", "commands", 2, "hello: hello\ngoodbye: goodbye\n", false, nil},
+	{"examples/assert", "assert", 3, "check:34: the value is 10 or more\n", false, nil},
+	{"examples/bounds", "bounds", 4, "sum:35: index 8 is out of the bounds 0..<8\n", false, nil},
+	{"examples/first_module", "answer", 42, "", true, {"answer.module"}},
 }
 
 examples_test :: proc() -> bool {
 	for example in EXAMPLES {
-		files: [Compiler][]byte
 		for compiler in Compiler {
 			name := COMPILER_NAMES[compiler]
 			folder := fmt.tprintf("build/examples/%s", name)
-			state, output := command_to_file(
-				{fmt.tprintf("build/%s/formula", name), "--out", folder, "build", fmt.tprintf("%s/build.fm", example.folder)},
-				fmt.tprintf("build/%s/build-output", name),
-			) or_return
+			command: [dynamic]string
+			append(&command, fmt.tprintf("build/%s/formula", name), "--out", folder)
+			if example.modus {
+				append(&command, "--collection", MODUS_COLLECTION)
+			}
+			append(&command, "build", fmt.tprintf("%s/build.fm", example.folder))
+			state, output := command_to_file(command[:], fmt.tprintf("build/%s/build-output", name)) or_return
 			if state.exit_code != 0 {
 				fmt.eprintfln("formula: the build of %s by %s failed:\n%s", example.folder, name, string(output))
 				return false
 			}
-			bytes, read_error := os.read_entire_file(fmt.tprintf("%s/%s", folder, example.program), context.allocator)
-			if read_error != nil {
-				fmt.eprintfln("formula: the build of %s by %s wrote no executable: %v", example.folder, name, read_error)
+		}
+		names: [dynamic]string
+		append(&names, example.program)
+		append(&names, ..example.outputs)
+		for file_name in names {
+			files: [Compiler][]byte
+			for compiler in Compiler {
+				path := fmt.tprintf("build/examples/%s/%s", COMPILER_NAMES[compiler], file_name)
+				bytes, read_error := os.read_entire_file(path, context.allocator)
+				if read_error != nil {
+					fmt.eprintfln("formula: the build of %s wrote no %s: %v", example.folder, path, read_error)
+					return false
+				}
+				files[compiler] = bytes
+			}
+			if string(files[.Clang]) != string(files[.Chibicc]) {
+				fmt.eprintfln("formula: the outputs %s of %s from clang and chibicc differ", file_name, example.folder)
 				return false
 			}
-			files[compiler] = bytes
-		}
-		if string(files[.Clang]) != string(files[.Chibicc]) {
-			fmt.eprintfln("formula: the executables of %s from clang and chibicc differ", example.folder)
-			return false
 		}
 		state, output := command_to_file({fmt.tprintf("build/examples/clang/%s", example.program)}, "build/examples/run-output") or_return
 		if state.exit_code != example.exit_code || string(output) != example.output {

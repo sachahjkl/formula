@@ -8,7 +8,8 @@ Run the project tool from the root of the repository, in the dev shell (`nix dev
 
 - `check`: checks the format of the fragments in `changelog.d/` and of `ROADMAP.md`.
 - `build [--release]`: builds the compiler with clang into `build/clang/formula` and with chibicc into `build/chibicc/formula`. `--release` builds the clang compiler with `-O2`.
-- `test [--release]`: builds, runs the tests of each compiler, then checks that both give the same bytes for each `tests/*.fm`.
+- `test [--release]`: builds, runs the tests of each compiler, then checks that both give the same bytes for each `tests/*.fm`. It then translates modus and builds the examples.
+- `translate`: converts the source of modus that `MODUS_SOURCE` names (the pin, exported by the dev shell) into `build/modus`. A build program that imports modus names `--collection modus=build/modus/library/modus`.
 
 ## Language of the work
 

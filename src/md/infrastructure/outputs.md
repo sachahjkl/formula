@@ -44,7 +44,26 @@ The tests of the backend run its code with no file. The test harness of the comp
 ## The first executable
 
 - **A build program writes it.** `library/elf/elf.fm` is formula code: it takes the image of a workspace from `base:compiler`, applies its rebases at the fixed address `0x401000`, and writes a static executable of Linux with three segments (code, constant data, data) and a stub. The stub aligns the stack, puts the address of the default context in `r15`, calls the entry and exits with its result. `examples/hello` is the test: the compilers built by clang and by chibicc write the same bytes, and the program prints its line.
-- **It is not yet the ELF wrapper of a module.** The wrapper of this file needs the module writer of modus, translated; until then, an executable is the image itself. The system calls come through `intrinsics.syscall`.
+- **It is not the ELF wrapper of a module.** It writes the image itself, with no module file. The system calls come through `intrinsics.syscall`.
+
+## The first module
+
+`examples/first_module` is the first module of modus that formula writes. Its build program compiles `program.fm`, whose procedure `entry` returns 42, then:
+
+1. **`library/module_image` makes the parts and calls the writer of modus.** The parts are three segments from the image (code with Execute; constant data with Write and Read_Only_After_Load, which the writer removes when no rebase is there; data with Write), the rebases of the image, and one export `entry` (`module_file_writer.ENTRY_EXPORT_NAME`) with the result `Integer`, a signed integer of 64 bits in a register. A part of the image with no byte gives no segment. The file is `answer.module`.
+2. **The build program checks the file** with `module.validate`.
+3. **`library/elf_wrapper` writes the ELF wrapper** `answer`. It reads the module with the readers of `modus:contract/module` (`validate`, `header`, `record`, `copy_segments`, `rebase`, `export_address`): no second reader of the format. It maps each segment with one program header at the base `0x401000`, and a stub on the first page calls the export and exits with its result.
+
+`formula test` builds it with the compilers of clang and chibicc, compares `answer` and `answer.module` byte for byte, and runs `answer`: its exit code is 42. The translated tree comes from `formula translate`, which converts the source of modus that the pin of `flake.nix` names (`MODUS_SOURCE` of the dev shell) into `build/modus`; the build names it with `--collection modus=build/modus/library/modus`.
+
+Measure (2026-12-01): the build program takes 0.09 s with the compiler built by clang `-O2`, 0.15 s with `-O0`, and 0.60 s with the compiler built by chibicc. The module file has 8,401 bytes. The writer needed no change of the compiler.
+
+The open points of this first layer:
+
+- **The rebases are applied at the build**, for the fixed base, and the wrapper writes the memory of the module, not its file. The stub that maps the file in place and applies the rebases at the start comes later ("A module on a Linux host", above).
+- **The entry takes no context.** It is `proc "contextless"`. The default context of formula is in the data of the image, and nothing on modus puts its address in `r15`: an entry that uses the context needs a start that does it, in the module or in the stub. modus starts the entry of a process as `proc "c" (ctx: ^system.Context) -> !`, so the entry of a real process of modus waits for that decision too.
+- **The floor is a value of the first layer**: the pages of the module and 16 pages of stack, one process and one thread. The category is `Test`.
+- **No loader of modus has run it yet**: the call from the host is the next step (`ROADMAP.md`).
 
 ## Refused forms
 

@@ -99,6 +99,7 @@
         cp -r ${./.} $TMPDIR/source
         chmod -R u+w $TMPDIR/source
         cd $TMPDIR/source
+        export MODUS_SOURCE=${modus}
         $TMPDIR/formula check
         $TMPDIR/formula test
         touch $out
@@ -109,6 +110,8 @@
 
     devShells.${system}.default = pkgs.mkShell {
       packages = preCommitCheck.enabledPackages ++ [odin] ++ compilerBuildTools;
+      # The source of modus that the command translate converts.
+      MODUS_SOURCE = modus;
       inherit (preCommitCheck) shellHook;
     };
   };
