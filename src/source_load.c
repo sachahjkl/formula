@@ -134,6 +134,8 @@ static bool import_resolve(Arena *arena, Source *source, u32 file, u32 node, u32
     return result;
 }
 
+static bool resolve_imports(Arena *arena, Source *source, u32 first_file);
+
 static bool load_module(Arena *arena, Source *source, u32 module) {
     Text path = source->module_paths[module];
     bool result = true;
@@ -174,7 +176,13 @@ static bool load_module(Arena *arena, Source *source, u32 module) {
         }
         scratch_end(scratch);
     }
-    // The imports of the new files name more modules.
+    result = result && resolve_imports(arena, source, first_file);
+    return result;
+}
+
+// The imports of the files from the first one name more modules.
+static bool resolve_imports(Arena *arena, Source *source, u32 first_file) {
+    bool result = true;
     for (u32 file = first_file; file < source->file_count && result; file++) {
         u32 declarations = source->node_a[source->file_roots[file]];
         for (u32 i = 0; i < list_count(source, declarations) && result; i++) {
@@ -284,4 +292,13 @@ bool source_read_input(Arena *arena, Source *source, u32 file, Text name, Text *
         result = system_file_read(arena, text_join(arena, base, name), bytes);
     }
     return result;
+}
+
+u32 source_add_root_text(Arena *arena, Source *source, Text text) {
+    u32 modules = source->module_count;
+    u32 file = source_add_generated(arena, source, 0, text, 0, false);
+    bool ok = file != FILE_MOST && resolve_imports(arena, source, file);
+    // The modules that its imports name, loaded as the others.
+    for (u32 module = modules; module < source->module_count && ok; module++) ok = load_module(arena, source, module);
+    return ok ? file : FILE_MOST;
 }

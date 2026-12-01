@@ -147,6 +147,11 @@ typedef struct Compile_Options {
     Text define_names[DEFINE_MOST];
     Text define_values[DEFINE_MOST];
     u32 define_count;
+    // A build program: the texts that it adds to the root module, and a
+    // check with no code.
+    const Text *added_texts;
+    u32 added_count;
+    bool check_only;
 } Compile_Options;
 
 // The source modules and the files of one compile. The texts of the files
@@ -236,6 +241,9 @@ u32 source_add_generated(Arena *arena, Source *source, u32 origin_offset, Text t
 bool source_load(Arena *arena, Source *source, Text root);
 // The bytes of a file whose name is relative to the folder of the source
 // module of the file. The name stays inside that folder: no "..", no "/" first.
+// A text of a build program, added to the root module: its imports resolve
+// and their modules load. Gives the file, or FILE_MOST after a diagnostic.
+u32 source_add_root_text(Arena *arena, Source *source, Text text);
 bool source_read_input(Arena *arena, Source *source, u32 file, Text name, Text *bytes);
 
 // The items of a list node field: list_count(s, list) items from list_items(s, list).

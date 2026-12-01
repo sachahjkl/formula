@@ -235,6 +235,13 @@ static void compiler_module_create(Checker *c, u32 module) {
         {"output_context_place", BUILTIN_HOST_CONTEXT_PLACE},
         {"bytes_new", BUILTIN_HOST_BYTES_NEW},
         {"output_write", BUILTIN_HOST_OUTPUT_WRITE},
+        {"workspace_check", BUILTIN_HOST_WORKSPACE_CHECK},
+        {"declaration_count", BUILTIN_HOST_DECLARATION_COUNT},
+        {"declaration_name", BUILTIN_HOST_DECLARATION_NAME},
+        {"declaration_kind", BUILTIN_HOST_DECLARATION_KIND},
+        {"declaration_type", BUILTIN_HOST_DECLARATION_TYPE},
+        {"declaration_attribute", BUILTIN_HOST_DECLARATION_ATTRIBUTE},
+        {"code_add", BUILTIN_HOST_CODE_ADD},
     };
     c->module_capacities[module] = 64;
     c->module_slots[module] = ARENA_PUSH_ARRAY(c->arena, u32, 64);
@@ -1208,6 +1215,12 @@ bool compile(Arena *arena, Text root, const Compile_Options *options, Output *di
         program->source.output_folder = options->output_folder;
         program->source.options = options;
     }
-    bool result = source_load(arena, &program->source, root) && check(arena, program) && generate(arena, program);
+    bool result = source_load(arena, &program->source, root);
+    // The texts of a build program join the root module, in their order.
+    for (u32 i = 0; result && options != NULL && i < options->added_count; i++) {
+        result = source_add_root_text(arena, &program->source, options->added_texts[i]) != FILE_MOST;
+    }
+    result = result && check(arena, program);
+    if (result && (options == NULL || !options->check_only)) result = generate(arena, program);
     return result;
 }

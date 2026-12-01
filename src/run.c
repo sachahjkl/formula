@@ -13,10 +13,16 @@
 #define WORKSPACE_MOST 16
 
 // A compile that a build program makes: its own arena and program.
+#define ADDED_MOST 256
+
 typedef struct Workspace {
     Arena arena;
     Program *program;
-    bool compiled;
+    bool compiled;        // a compile with code ended well
+    bool checked;         // a check ended well: its declarations are readable
+    Text added[ADDED_MOST]; // the texts of code_add, in their order
+    u32 added_count;
+    U32_Array declarations; // the entities of the root module, after a check
 } Workspace;
 
 typedef struct Interpreter {
@@ -140,7 +146,8 @@ static i64 host_call(Interpreter *in, Builtin builtin, const i64 *arguments, u32
             result = in->workspace_count++;
         }
         break;
-    case BUILTIN_HOST_WORKSPACE_COMPILE: {
+    case BUILTIN_HOST_WORKSPACE_COMPILE:
+    case BUILTIN_HOST_WORKSPACE_CHECK: {
         Workspace *w = workspace_of(in, arguments[0], procedure, false);
         if (w != NULL && run_bytes(in, (u64)arguments[1], 1, &name, procedure)) {
             // The root is a name in the folder of the root of the build.
@@ -152,11 +159,29 @@ static i64 host_call(Interpreter *in, Builtin builtin, const i64 *arguments, u32
                 fault(in, "the root of a workspace is a name inside the folder of the build", procedure);
             } else {
                 Text root = text_join(&w->arena, folder, name);
-                // A workspace has the collections of the build, and writes no output itself.
+                // A workspace has the collections of the build, and writes no
+                // output itself. Each compile starts from the sources again.
                 Compile_Options options = {0};
                 options.collections = outer->source.collections;
-                w->compiled = compile(&w->arena, root, &options, outer->source.diagnostics, w->program);
-                result = w->compiled ? 1 : 0;
+                options.added_texts = w->added;
+                options.added_count = w->added_count;
+                options.check_only = builtin == BUILTIN_HOST_WORKSPACE_CHECK;
+                if (w->compiled || w->checked) source_destroy(&w->program->source);
+                bool ok = compile(&w->arena, root, &options, outer->source.diagnostics, w->program);
+                w->compiled = ok && !options.check_only;
+                w->checked = ok;
+                w->declarations = (U32_Array){0};
+                if (ok) {
+                    // The declarations of the root module, in the order of the source.
+                    Entities *e = &w->program->entities;
+                    Source *s = &w->program->source;
+                    for (u32 entity = 0; entity < e->count; entity++) {
+                        bool shown = (e->flags[entity] & ENTITY_GLOBAL) && e->nodes[entity] != 0 && e->kinds[entity] != ENTITY_MODULE &&
+                                     s->file_modules[file_of_node(s, e->nodes[entity])] == 0;
+                        if (shown) u32_array_push(&w->arena, &w->declarations, entity);
+                    }
+                }
+                result = ok ? 1 : 0;
             }
         }
         break;
@@ -189,6 +214,51 @@ static i64 host_call(Interpreter *in, Builtin builtin, const i64 *arguments, u32
             if (builtin == BUILTIN_HOST_RODATA_START) result = (i64)p->rodata_start;
             else if (builtin == BUILTIN_HOST_DATA_START) result = (i64)p->data_start;
             else result = (i64)(p->rodata_start + p->context_default_offset);
+        }
+        break;
+    }
+    case BUILTIN_HOST_DECLARATION_COUNT:
+    case BUILTIN_HOST_DECLARATION_NAME:
+    case BUILTIN_HOST_DECLARATION_KIND:
+    case BUILTIN_HOST_DECLARATION_TYPE:
+    case BUILTIN_HOST_DECLARATION_ATTRIBUTE: {
+        Workspace *w = workspace_of(in, arguments[0], procedure, false);
+        if (w != NULL && !w->checked) {
+            fault(in, "this workspace has no checked declarations: workspace_check first", procedure);
+        } else if (w != NULL && builtin == BUILTIN_HOST_DECLARATION_COUNT) {
+            result = w->declarations.count;
+        } else if (w != NULL && (arguments[1] < 0 || arguments[1] >= (i64)w->declarations.count)) {
+            fault(in, "this declaration does not exist", procedure);
+        } else if (w != NULL) {
+            Program *p = w->program;
+            u32 entity = w->declarations.items[arguments[1]];
+            Entities *e = &p->entities;
+            if (builtin == BUILTIN_HOST_DECLARATION_NAME) {
+                result = (i64)heap_slice(in, e->names[entity].bytes, e->names[entity].count, 1);
+            } else if (builtin == BUILTIN_HOST_DECLARATION_KIND) {
+                Entity_Kind kind = (Entity_Kind)e->kinds[entity];
+                result = kind == ENTITY_CONSTANT ? 0 : kind == ENTITY_VARIABLE ? 1 : kind == ENTITY_PROCEDURE ? 2 : kind == ENTITY_TYPE ? 3 : 4;
+            } else if (builtin == BUILTIN_HOST_DECLARATION_TYPE) {
+                Output printed = {0};
+                printed.stream = -1;
+                if (e->types[entity] != TYPE_INVALID) type_print(&p->types, e->types[entity], &printed);
+                result = (i64)heap_slice(in, printed.bytes, printed.count, 1);
+            } else if (run_bytes(in, (u64)arguments[2], 1, &name, procedure)) {
+                result = declaration_attribute(&p->source, e->nodes[entity], name) != 0 ? 1 : 0;
+            }
+        }
+        break;
+    }
+    case BUILTIN_HOST_CODE_ADD: {
+        Workspace *w = workspace_of(in, arguments[0], procedure, false);
+        Text text;
+        if (w != NULL && w->added_count == ADDED_MOST) {
+            fault(in, "a workspace takes 256 texts at most", procedure);
+        } else if (w != NULL && run_bytes(in, (u64)arguments[1], 1, &text, procedure)) {
+            u8 *copy = arena_push(&w->arena, text.count + 1, 1);
+            memcpy(copy, text.bytes, text.count);
+            w->added[w->added_count++] = (Text){copy, text.count};
+            result = 1;
         }
         break;
     }
@@ -641,7 +711,7 @@ void interpreter_destroy(Checker *c) {
         arena_destroy(&in->data);
         arena_destroy(&in->heap);
         for (u32 i = 0; i < in->workspace_count; i++) {
-            source_destroy(&in->workspaces[i].program->source);
+            if (in->workspaces[i].compiled || in->workspaces[i].checked) source_destroy(&in->workspaces[i].program->source);
             arena_destroy(&in->workspaces[i].arena);
         }
     }

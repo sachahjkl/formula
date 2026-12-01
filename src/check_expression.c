@@ -951,7 +951,9 @@ static bool convertible(Checker *c, u32 from, u32 to) {
     bool result = from == to || (numeric_a && numeric_b) || (pointer_a && pointer_b) ||
                   (pointer_a && (to == TYPE_UINTPTR)) || ((from == TYPE_UINTPTR) && pointer_b) ||
                   ((a == KIND_BOOLEAN || a == KIND_UNTYPED_BOOLEAN) && b == KIND_BOOLEAN) ||
-                  (a == KIND_CSTRING && b == KIND_STRING) || (a == KIND_UNTYPED_STRING && (b == KIND_STRING || b == KIND_CSTRING));
+                  (a == KIND_CSTRING && b == KIND_STRING) || (a == KIND_UNTYPED_STRING && (b == KIND_STRING || b == KIND_CSTRING)) ||
+                  // A slice of bytes is a string: the same pointer and count.
+                  (a == KIND_SLICE && types->elements[from] == TYPE_U8 && b == KIND_STRING);
     // A distinct type and the type it copies have one layout: a conversion keeps the bits.
     if (!result && a == b && types->sizes[from] == types->sizes[to] && types->elements[from] == types->elements[to] &&
         types->field_firsts[from] == types->field_firsts[to]) {
@@ -1284,6 +1286,13 @@ static Operand check_host(Checker *c, u32 node, Builtin builtin) {
         "ii",    // output_context_place(w) -> int
         "iu",    // bytes_new(count) -> []u8
         "subb",  // output_write(name, bytes, executable) -> bool
+        "isb",   // workspace_check(w, root) -> bool
+        "ii",    // declaration_count(w) -> int
+        "iis",   // declaration_name(w, i) -> string
+        "iii",   // declaration_kind(w, i) -> int
+        "iis",   // declaration_type(w, i) -> string
+        "iisb",  // declaration_attribute(w, i, name) -> bool
+        "isb",   // code_add(w, text) -> bool
     };
     const char *signature = signatures[builtin - BUILTIN_HOST_WORKSPACE_CREATE];
     u32 length = 0;
@@ -1334,6 +1343,13 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
     case BUILTIN_HOST_CONTEXT_PLACE:
     case BUILTIN_HOST_BYTES_NEW:
     case BUILTIN_HOST_OUTPUT_WRITE:
+    case BUILTIN_HOST_WORKSPACE_CHECK:
+    case BUILTIN_HOST_DECLARATION_COUNT:
+    case BUILTIN_HOST_DECLARATION_NAME:
+    case BUILTIN_HOST_DECLARATION_KIND:
+    case BUILTIN_HOST_DECLARATION_TYPE:
+    case BUILTIN_HOST_DECLARATION_ATTRIBUTE:
+    case BUILTIN_HOST_CODE_ADD:
         result = check_host(c, node, builtin);
         break;
     case BUILTIN_SIMD_ADD: case BUILTIN_SIMD_SUB: case BUILTIN_SIMD_MUL: case BUILTIN_SIMD_DIV: case BUILTIN_SIMD_REM:
