@@ -47,8 +47,8 @@ site_copy_file :: proc(from, to: string) -> bool {
 		fmt.eprintfln("formula: cannot read %s: %v", from, error)
 		return false
 	}
-	if error := os.write_entire_file(to, data); error != nil {
-		fmt.eprintfln("formula: cannot write %s: %v", to, error)
+	if write_error := os.write_entire_file(to, data); write_error != nil {
+		fmt.eprintfln("formula: cannot write %s: %v", to, write_error)
 		return false
 	}
 	return true
