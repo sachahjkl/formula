@@ -63,8 +63,8 @@ sources_collect :: proc() -> (sources: []string, ok: bool) {
 	return list[:], true
 }
 
-compiler_build :: proc(compiler: Compiler, release: bool, sources: []string) -> bool {
-	folder := fmt.tprintf("build/%s", COMPILER_NAMES[compiler])
+compiler_build :: proc(compiler: Compiler, release: bool, sources: []string, folder_name := "") -> bool {
+	folder := fmt.tprintf("build/%s", folder_name != "" ? folder_name : COMPILER_NAMES[compiler])
 	object_folder := fmt.tprintf("%s/obj", folder)
 	if error := os.make_directory_all(object_folder); error != nil && error != .Exist {
 		fmt.eprintfln("formula: cannot create the folder %s: %v", object_folder, error)
@@ -152,6 +152,13 @@ test :: proc(release: bool) -> bool {
 	build(release) or_return
 	for compiler in Compiler {
 		run({fmt.tprintf("build/%s/formula", COMPILER_NAMES[compiler]), "test", "tests"}) or_return
+	}
+	// The compiler that ships is the clang one with -O2: its tests run too.
+	// The -O0 build hid a frame of two programs that passed the stack.
+	if !release {
+		sources := sources_collect() or_return
+		compiler_build(.Clang, true, sources, "clang-optimised") or_return
+		run({"build/clang-optimised/formula", "test", "tests"}) or_return
 	}
 	entries := entries_sorted("tests") or_return
 	file_count := 0

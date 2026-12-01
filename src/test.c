@@ -145,13 +145,15 @@ static void check_code(Test_File *t, Arena *arena, Program *program, Text line, 
 static void test_file(Test_File *t, Arena *arena, Text text) {
     Output *diagnostics = ARENA_PUSH_ARRAY(arena, Output, 1);
     diagnostics->stream = -1;
-    Program program;
+    // The programs live in the arena: a Program holds the tables of 65,536
+    // files, and two of them on the stack passed it in the -O2 build.
+    Program *program = ARENA_PUSH_ARRAY(arena, Program, 1);
     // The folder of the tests is the collection "tests", for the imports.
     Compile_Options options = {0};
     options.collections.names[0] = TEXT("tests");
     options.collections.paths[0] = t->folder;
     options.collections.count = 1;
-    bool compiled = compile(arena, t->path, &options, diagnostics, &program);
+    bool compiled = compile(arena, t->path, &options, diagnostics, program);
     Text said = {diagnostics->bytes, diagnostics->count};
 
     bool expects_error = false;
@@ -168,24 +170,24 @@ static void test_file(Test_File *t, Arena *arena, Text text) {
             if (!contains(said, trim(text_after(line, 9)))) failure(t, line, "no diagnostic holds this text");
         } else if (starts_with(line, TEXT("// run:"))) {
             directives++;
-            if (compiled) check_run(t, &program, line, trim(text_after(line, 7)));
+            if (compiled) check_run(t, program, line, trim(text_after(line, 7)));
         } else if (starts_with(line, TEXT("// code:"))) {
             directives++;
-            if (compiled) check_code(t, arena, &program, line, trim(text_after(line, 8)));
+            if (compiled) check_code(t, arena, program, line, trim(text_after(line, 8)));
         }
     }
     if (directives == 0) failure(t, TEXT("(file)"), "the file says nothing to check");
     if (expects_error && compiled) failure(t, TEXT("(file)"), "the file compiled, and an error was expected");
     if (!expects_error && !compiled) failure(t, TEXT("(file)"), "the file did not compile");
     if (t->failures > 0 && said.count > 0) output_text(t->report, said);
-    source_destroy(&program.source);
+    source_destroy(&program->source);
     // The release mode: the same file, the same results of each run line.
     if (compiled && !expects_error) {
         Compile_Options release = options;
         release.release = true;
-        Program optimized;
+        Program *optimized = ARENA_PUSH_ARRAY(arena, Program, 1);
         diagnostics->count = 0;
-        if (!compile(arena, t->path, &release, diagnostics, &optimized)) {
+        if (!compile(arena, t->path, &release, diagnostics, optimized)) {
             failure(t, TEXT("(file)"), "the file did not compile in the release mode");
             output_text(t->report, (Text){diagnostics->bytes, diagnostics->count});
         } else {
@@ -195,10 +197,10 @@ static void test_file(Test_File *t, Arena *arena, Text text) {
                 while (end < lines.count && lines.bytes[end] != '\n') end++;
                 Text line = trim((Text){lines.bytes, end});
                 lines = end < lines.count ? text_after(lines, end + 1) : (Text){lines.bytes + lines.count, 0};
-                if (starts_with(line, TEXT("// run:"))) check_run(t, &optimized, line, trim(text_after(line, 7)));
+                if (starts_with(line, TEXT("// run:"))) check_run(t, optimized, line, trim(text_after(line, 7)));
             }
         }
-        source_destroy(&optimized.source);
+        source_destroy(&optimized->source);
     }
 }
 

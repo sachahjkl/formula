@@ -1945,6 +1945,8 @@ static void procedure_lower(Arena *arena, Program *program, u32 procedure, Ir *i
         optimize(ir);
         inline_calls(ir, program, procedure, arena, piece);
         optimize(ir);
+        values_number(ir);
+        invariants_hoist(ir);
         constants_hoist(ir);
         compares_sink(ir);
     }

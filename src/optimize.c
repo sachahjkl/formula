@@ -1126,3 +1126,271 @@ void vectors_promote(Ir *ir) {
     }
     scratch_end(scratch);
 }
+
+// The dominators of the blocks (Cooper, Harvey and Kennedy): the blocks in
+// reverse postorder from the entry, then the immediate dominator of each one
+// to a fixed point. Blocks that no edge reaches have none.
+#define DOMINATORS_BLOCKS_MOST 8192
+
+typedef struct Dominators {
+    u32 *order;      // the blocks in reverse postorder
+    u32 count;
+    u32 *position;   // of each block in the order, or IR_NO_VALUE
+    u32 *idom;       // the immediate dominator, or IR_NO_VALUE
+} Dominators;
+
+static u32 successors_of(Ir *ir, u32 block, u32 *out) {
+    u32 last = terminator(ir, block);
+    u32 count = 0;
+    if (last != IR_NO_VALUE && ir->ops[last] == IR_JUMP) out[count++] = ir->a[last];
+    if (last != IR_NO_VALUE && ir->ops[last] == IR_BRANCH) {
+        out[count++] = ir->b[last];
+        if (ir->c[last] != ir->b[last]) out[count++] = ir->c[last];
+    }
+    return count;
+}
+
+static void dominators_compute(Ir *ir, Arena *arena, Dominators *d) {
+    u32 blocks = ir->block_count;
+    d->order = ARENA_PUSH_ARRAY(arena, u32, blocks + 1);
+    d->position = ARENA_PUSH_ARRAY(arena, u32, blocks + 1);
+    d->idom = ARENA_PUSH_ARRAY(arena, u32, blocks + 1);
+    for (u32 b = 0; b < blocks; b++) {
+        d->position[b] = IR_NO_VALUE;
+        d->idom[b] = IR_NO_VALUE;
+    }
+    // Postorder by an explicit stack: a block, and the next of its successors.
+    u32 *stack = ARENA_PUSH_ARRAY(arena, u32, 2 * blocks + 2);
+    u8 *seen = ARENA_PUSH_ARRAY(arena, u8, blocks + 1);
+    u32 *post = ARENA_PUSH_ARRAY(arena, u32, blocks + 1);
+    u32 post_count = 0;
+    u32 depth = 0;
+    stack[depth++] = 0;
+    stack[depth++] = 0;
+    seen[0] = 1;
+    while (depth > 0) {
+        u32 block = stack[depth - 2];
+        u32 next = stack[depth - 1];
+        u32 targets[2];
+        u32 count = successors_of(ir, block, targets);
+        if (next < count) {
+            stack[depth - 1] = next + 1;
+            u32 target = targets[next];
+            if (!seen[target]) {
+                seen[target] = 1;
+                stack[depth++] = target;
+                stack[depth++] = 0;
+            }
+        } else {
+            post[post_count++] = block;
+            depth -= 2;
+        }
+    }
+    d->count = post_count;
+    for (u32 i = 0; i < post_count; i++) {
+        d->order[i] = post[post_count - 1 - i];
+        d->position[d->order[i]] = i;
+    }
+    d->idom[0] = 0;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (u32 i = 1; i < d->count; i++) {
+            u32 block = d->order[i];
+            U32_Array *predecessors = &ir->block_predecessors[block];
+            u32 best = IR_NO_VALUE;
+            for (u32 p = 0; p < predecessors->count; p++) {
+                u32 x = predecessors->items[p];
+                if (d->idom[x] == IR_NO_VALUE) continue;
+                if (best == IR_NO_VALUE) {
+                    best = x;
+                } else {
+                    // The common dominator of the two, by their positions.
+                    u32 y = best;
+                    while (x != y) {
+                        while (d->position[x] > d->position[y]) x = d->idom[x];
+                        while (d->position[y] > d->position[x]) y = d->idom[y];
+                    }
+                    best = x;
+                }
+            }
+            if (best != IR_NO_VALUE && d->idom[block] != best) {
+                d->idom[block] = best;
+                changed = true;
+            }
+        }
+    }
+}
+
+static bool dominates(Dominators *d, u32 a, u32 b) {
+    bool result = false;
+    u32 at = b;
+    bool walking = d->idom[at] != IR_NO_VALUE;
+    while (walking) {
+        if (at == a) result = true;
+        walking = !result && at != 0;
+        at = d->idom[at];
+    }
+    return result;
+}
+
+// Value numbering over the dominator tree: a pure instruction equal to one
+// whose block dominates its own (or that comes before it in its block) gives
+// way to it. Equal: the same operation, type, flags and operands, after the
+// replacements before it.
+#define NUMBERING_SLOTS_MOST (1u << 16)
+
+static bool numbered_op(Ir_Op op) {
+    return speculable(op) && op != IR_CONSTANT && op != IR_DATA && op != IR_PROCEDURE;
+}
+
+static u32 numbering_hash(Ir *ir, u32 v) {
+    u32 hash = ir->ops[v] * 0x9E3779B1u;
+    hash = (hash ^ ir->types[v]) * 0x85EBCA6Bu;
+    hash = (hash ^ ir->b2[v]) * 0xC2B2AE35u;
+    hash = (hash ^ operand(ir, ir->a[v])) * 0x9E3779B1u;
+    hash = (hash ^ operand(ir, ir->b[v])) * 0x85EBCA6Bu;
+    u32 c = ir->ops[v] == IR_SELECT || ir->ops[v] == IR_VECTOR_VALUE ? operand(ir, ir->c[v]) : ir->c[v];
+    hash = (hash ^ c) * 0xC2B2AE35u;
+    return hash ^ (hash >> 16);
+}
+
+static bool numbering_equal(Ir *ir, u32 v, u32 w) {
+    bool select = ir->ops[v] == IR_SELECT;
+    u32 vc = select ? operand(ir, ir->c[v]) : ir->c[v];
+    u32 wc = select ? operand(ir, ir->c[w]) : ir->c[w];
+    return ir->ops[v] == ir->ops[w] && ir->types[v] == ir->types[w] && ir->b2[v] == ir->b2[w] &&
+           operand(ir, ir->a[v]) == operand(ir, ir->a[w]) && operand(ir, ir->b[v]) == operand(ir, ir->b[w]) && vc == wc;
+}
+
+void values_number(Ir *ir) {
+    if (ir->block_count > 0 && ir->block_count <= DOMINATORS_BLOCKS_MOST) {
+        Temp scratch = scratch_begin(&ir->arena, 1);
+        Dominators d;
+        dominators_compute(ir, scratch.arena, &d);
+        // Open addressing of the values that a later one may take; a slot
+        // holds the value + 1. Past half full, the numbering stops.
+        u32 capacity = 1024;
+        while (capacity < 2 * ir->count && capacity < NUMBERING_SLOTS_MOST) capacity *= 2;
+        u32 *slots = ARENA_PUSH_ARRAY(scratch.arena, u32, capacity);
+        u32 used = 0;
+        for (u32 i = 0; i < d.count; i++) {
+            u32 block = d.order[i];
+            U32_Array *list = &ir->block_instructions[block];
+            for (u32 k = 0; k < list->count; k++) {
+                u32 v = list->items[k];
+                if (!numbered_op((Ir_Op)ir->ops[v])) continue;
+                u32 slot = numbering_hash(ir, v) & (capacity - 1);
+                u32 found = IR_NO_VALUE;
+                while (slots[slot] != 0 && found == IR_NO_VALUE) {
+                    u32 w = slots[slot] - 1;
+                    if (ir->ops[w] != IR_NOP && numbering_equal(ir, v, w) && dominates(&d, ir->blocks[w], block)) found = w;
+                    slot = (slot + 1) & (capacity - 1);
+                }
+                if (found != IR_NO_VALUE) {
+                    replace(ir, v, found);
+                } else if (used * 2 < capacity) {
+                    while (slots[slot] != 0) slot = (slot + 1) & (capacity - 1);
+                    slots[slot] = v + 1;
+                    used++;
+                }
+            }
+        }
+        nops_remove(ir);
+        ir_resolve_operands(ir);
+        scratch_end(scratch);
+    }
+}
+
+// Loop-invariant motion: for a loop header whose one block from outside the
+// loop ends with a jump to it (its preheader), each pure instruction of the
+// loop whose operands all come from outside the loop moves to the end of the
+// preheader. Only instructions that cannot trap move: the loop may run zero
+// times. The loop of a header: the blocks that reach a back edge to it
+// without passing it.
+#define INVARIANTS_MOST 16
+
+void invariants_hoist(Ir *ir) {
+    if (ir->block_count > 1 && ir->block_count <= DOMINATORS_BLOCKS_MOST) {
+        Temp scratch = scratch_begin(&ir->arena, 1);
+        Dominators d;
+        dominators_compute(ir, scratch.arena, &d);
+        u32 blocks = ir->block_count;
+        u8 *in_loop = ARENA_PUSH_ARRAY(scratch.arena, u8, blocks + 1);
+        u32 *stack = ARENA_PUSH_ARRAY(scratch.arena, u32, blocks + 1);
+        // Inner loops first: the headers in reverse order of their positions.
+        for (u32 i = d.count; i > 0; i--) {
+            u32 header = d.order[i - 1];
+            U32_Array *predecessors = &ir->block_predecessors[header];
+            u32 outside = IR_NO_VALUE;
+            u32 outside_count = 0;
+            bool loop = false;
+            for (u32 b = 0; b < blocks; b++) in_loop[b] = 0;
+            in_loop[header] = 1;
+            u32 depth = 0;
+            for (u32 p = 0; p < predecessors->count; p++) {
+                u32 from = predecessors->items[p];
+                if (dominates(&d, header, from)) {
+                    loop = true;
+                    if (!in_loop[from]) {
+                        in_loop[from] = 1;
+                        stack[depth++] = from;
+                    }
+                } else {
+                    outside = from;
+                    outside_count++;
+                }
+            }
+            if (!loop || outside_count != 1) continue;
+            u32 last = terminator(ir, outside);
+            if (last == IR_NO_VALUE || ir->ops[last] != IR_JUMP) continue;
+            while (depth > 0) {
+                u32 block = stack[--depth];
+                U32_Array *from = &ir->block_predecessors[block];
+                for (u32 p = 0; p < from->count; p++) {
+                    if (!in_loop[from->items[p]]) {
+                        in_loop[from->items[p]] = 1;
+                        stack[depth++] = from->items[p];
+                    }
+                }
+            }
+            // The instructions of the loop in the order of the blocks, so an
+            // invariant that reads an invariant before it moves after it.
+            u32 moved = 0;
+            u32 operands[512];
+            for (u32 j = 0; j < d.count && moved < INVARIANTS_MOST; j++) {
+                u32 block = d.order[j];
+                if (!in_loop[block]) continue;
+                U32_Array *list = &ir->block_instructions[block];
+                u32 kept = 0;
+                for (u32 k = 0; k < list->count; k++) {
+                    u32 v = list->items[k];
+                    bool invariant = numbered_op((Ir_Op)ir->ops[v]) && moved < INVARIANTS_MOST;
+                    if (invariant) {
+                        u32 count = operands_of(ir, v, operands, 512);
+                        for (u32 o = 0; o < count && invariant; o++) {
+                            u32 x = operands[o];
+                            bool constant_like = ir->ops[x] == IR_CONSTANT || ir->ops[x] == IR_DATA || ir->ops[x] == IR_PROCEDURE || ir->ops[x] == IR_SLOT;
+                            if (!constant_like && in_loop[ir->blocks[x]]) invariant = false;
+                        }
+                    }
+                    if (invariant) {
+                        U32_Array *target = &ir->block_instructions[outside];
+                        u32_array_push(ir->arena, target, v);
+                        target = &ir->block_instructions[outside];
+                        u32 jump = target->items[target->count - 2];
+                        target->items[target->count - 2] = v;
+                        target->items[target->count - 1] = jump;
+                        ir->blocks[v] = outside;
+                        moved++;
+                        list = &ir->block_instructions[block];
+                    } else {
+                        list->items[kept++] = v;
+                    }
+                }
+                list->count = kept;
+            }
+        }
+        scratch_end(scratch);
+    }
+}

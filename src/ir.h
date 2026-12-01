@@ -176,6 +176,10 @@ void vectors_promote(Ir *ir);
 // integer past 32 bits) and that a loop reads: one copy in the entry, which
 // the loop reads from a register. After the last folding, which would undo it.
 void constants_hoist(Ir *ir);
+// Value numbering over the dominator tree, and the motion of the pure
+// instructions of a loop that read nothing of the loop to its preheader.
+void values_number(Ir *ir);
+void invariants_hoist(Ir *ir);
 // A comparison that only one select of its block reads moves just before it.
 void compares_sink(Ir *ir);
 // The calls of small procedures, replaced by copies of their IR.
