@@ -66,15 +66,17 @@ import "base:compiler"
 #run build()
 
 build :: proc() {
-	w := compiler.workspace_create("kernel")
+	// One workspace for the whole system: a shared package is typechecked once.
+	w := compiler.workspace_create("modus")
 	options := compiler.options_default()
-	options.output = .Modus_Module
 	options.target_features = {.AVX2}
 	compiler.options_set(w, options)
 	compiler.collection_set(w, "modus", compiler.input_folder("src/library/modus"))
 	compiler.intercept(w, {.Typechecked, .Phase, .Output})
 
-	compiler.package_add(w, compiler.input_folder("src/kernel"))
+	// Each output names its root package; it gets what its roots reach.
+	compiler.output_add(w, "kernel", .Modus_Module, compiler.input_folder("src/kernel"))
+	compiler.output_add(w, "console", .Modus_Module, compiler.input_folder("src/modules/system/console"))
 
 	exports: Export_Table
 	for message in compiler.messages(w) {
@@ -93,9 +95,9 @@ build :: proc() {
 				exports.written = true
 			}
 		case compiler.Output:
-			// The machine code, the symbols and the line rows of the module.
+			// One message for each output, in the order of output_add.
 			// The writer of modus makes the file: one writer of the format.
-			module_file_write(m, &exports, compiler.output_place(w, "kernel.module"))
+			module_file_write(m, &exports, compiler.output_place(w, m.name))
 		}
 	}
 }
@@ -110,7 +112,7 @@ build :: proc() {
 | `Typechecked` | A wave of declarations has its types | Each declaration: its name, its package, its kind, its type, its attributes and notes, its `Code` tree with the types |
 | `Generated` | A wave of procedures has its machine code | Each procedure: its size, its count of instructions, its stack frame. Read only |
 | `Phase` | A phase ends for the whole workspace | `Parsed_All`, `Typechecked_All`, `Generated_All`, `Written` |
-| `Output` | The code of the workspace is placed | The segments with their bytes, the symbols, the relocations, the line rows, the types and the variables for the debug information |
+| `Output` | The code of one output is placed | Its name, its segments with their bytes, the symbols, the relocations, the line rows, the types and the variables for the debug information |
 | `Error` | A diagnostic | Its place and its text. The build program can count it, not hide it |
 | `Complete` | The end | The counts and the time of each phase, for the measures |
 

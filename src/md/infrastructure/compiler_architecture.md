@@ -101,6 +101,16 @@ The compiler gives the code, the symbols, the relocations and the debug facts. T
 
 - **Debug information never changes the code.** The debug facts are a side table that the passes keep, and no pass reads it to decide. The check: each output built with and without debug information is the same bytes.
 
+## One workspace, many outputs
+
+A build of modus is one workspace with 188 outputs, not 188 compiles.
+
+- **A package is parsed and typechecked once** in a workspace, whatever the count of outputs that import it. `modus:system` is in most modules of modus: one typecheck instead of one for each module.
+- **An output names its roots**: a package with its exports and its entry. The output gets each procedure and each datum that its roots reach, computed on the call graph after `Typechecked_All`.
+- **A procedure is generated once, and placed many times.** Its machine code reaches other symbols only through relocations, so the code does not depend on the output. Each output copies the bytes and resolves the relocations at its own offsets. A polymorphic instance follows the same rule.
+- **The options of the code are the options of the workspace** (target features, mode). Two outputs that need other options are two workspaces, which share nothing.
+- **The messages `Output`** come in the order of `output_add`, one for each output.
+
 ## Determinism
 
 The output is a function of the inputs. The rules:
@@ -110,6 +120,10 @@ The output is a function of the inputs. The rules:
 3. **Each unit writes its result in its own slot**, chosen by its stable index. The place phase reads the slots in order.
 4. **No address and no time** in an output.
 5. **The test**: [../features/metaprogramming.md](../features/metaprogramming.md), "Determinism": 1 thread, 16 threads, and shuffled schedules give the same bytes.
+
+## The state machines
+
+The unit, the workspace, the wave, the windows of modification, a run of the interpreter and the arenas each follow a table of transitions: [state_machines.md](state_machines.md).
 
 ## The job system
 
@@ -122,6 +136,8 @@ The output is a function of the inputs. The rules:
 - **An IR for each level** (an AST IR, a high IR, a low IR). Each IR is a translation and a set of passes to keep. One SSA form, then machine instructions.
 - **A tree of pointers for the syntax.** Each node then costs 3 to 5 pointers and a call of an allocator; the flat array costs 12 bytes for each node.
 - **Graph colouring for the registers.** Better allocation on some procedures, at many times the cost. The bound of the code is 1.5 times LLVM, not equality.
+- **One workspace for each module.** Each workspace parses and typechecks its imports again: `modus:system` 188 times. The workspaces of Jai are isolated in this way; a build of a whole system needs the sharing.
+- **Incremental compilation** (a cache of the results of each declaration, invalidated by the changes). A cache of a compiler is a second state to keep true, and each fault of its invalidation gives a build that the source does not explain. At the debug target, the whole `src` of modus compiles in about 0.6 s. Jai has none either.
 - **One mode for both targets.** An optimising build at 1,000,000 lines per second is past what any optimising compiler measures; a build with no optimisation misses 1.5 times LLVM. Two modes of one pipeline keep both targets.
 - **A second backend for debug** (as the backend of Jai beside LLVM). Two backends drift apart, and a fault of one is not a fault of the other. The debug mode is the release pipeline with passes turned off.
 - **Text of an assembler as the output of the backend.** It costs a print and a parse of each instruction, and the encoder is needed anyway for the Linux executables.

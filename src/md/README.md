@@ -18,6 +18,7 @@ The compiler is written in C that chibicc compiles, targets x86-64 only, and wri
 
 - **The output is the same bytes for the same inputs**, for any count of threads and any schedule. The messages of the build program arrive in waves sorted by the place in the source, never in the order of completion ([features/metaprogramming.md](features/metaprogramming.md), "The phases and the waves").
 - **The build program modifies a declaration only in two windows**: before its typecheck, or in the wave of its own `Typechecked` message for a body. Later, a `#run` can have used the old form at one schedule and not at another ([features/metaprogramming.md](features/metaprogramming.md), "The modification mode").
+- **One workspace builds all of modus.** A package is typechecked once; a procedure is generated once and placed in each output that reaches it ([infrastructure/compiler_architecture.md](infrastructure/compiler_architecture.md), "One workspace, many outputs").
 - **The context costs nothing where it is not used.** It travels in `r15` only in the procedures that need it, computed on the call graph ([features/context.md](features/context.md)). The translated code of modus uses none.
 - **Two modes of one pipeline.** Debug aims at the speed of the compile, release at the speed of the code ([infrastructure/compiler_architecture.md](infrastructure/compiler_architecture.md), "The two modes").
 - **The report of the translator decides the language.** It counts each construct of modus before the first code of the compiler ([infrastructure/translator.md](infrastructure/translator.md)).
@@ -31,6 +32,7 @@ The compiler is written in C that chibicc compiles, targets x86-64 only, and wri
 - [features/context.md](features/context.md): the implicit context: its fields, how it travels in a register, its cost, and the system record of modus
 - [features/metaprogramming.md](features/metaprogramming.md): `#run`, `#insert`, the build program, its messages, the waves, the place of generated code, the modification mode, determinism and the interpreter
 - [infrastructure/compiler_architecture.md](infrastructure/compiler_architecture.md): the pipeline, memory, interning, the IR, the optimisations, the backend and the rules of determinism
+- [infrastructure/state_machines.md](infrastructure/state_machines.md): the tables of transitions of the unit, the workspace, the wave, the windows of modification, a run of the interpreter and the arenas
 - [infrastructure/speed_budget.md](infrastructure/speed_budget.md): the machine, the targets of the debug and release modes, the budget of each phase and the measures
 - [infrastructure/outputs.md](infrastructure/outputs.md): the modules of modus, the debug objects, the Linux executables, and who writes each format
 - [infrastructure/translator.md](infrastructure/translator.md): the translator from the Odin of modus, its rules, and what needs a person
