@@ -145,7 +145,7 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 - **No garbage collector, no reference count.** Memory is owned by the program.
 - **Arenas are the default.** The base library gives `Arena` (a block of memory and a place), and `new`, `make` take the allocator of the context or an explicit one. The code of the system of modus passes an explicit arena, as it does today.
 - **No hidden allocation.** No construct of the language allocates. A string literal is constant data. `[dynamic]T` and `map` are not types of the language: they are records of the base library (`Array($T)`, `Map($K, $V)`) whose procedures take an allocator. Reason: the reader sees each allocation as a call.
-- **Structure of arrays.** `#soa[N]T` and `#soa[]T` store each field of `T` in its own array, with the syntax of an array of records. modus uses none today (0 files); the form exists because it is the main layout of data-oriented code, and the compiler pays for it only where a program uses it.
+- **Structure of arrays.** `#soa[N]T` and `#soa[]T` store each field of `T` in its own array, with the syntax of an array of records. modus uses none today (0 files); the form exists because it is the main layout of data-oriented code, and the compiler pays for it only where a program uses it. A `#soa[]T` has the layout of Odin: one pointer for each field, then the length; a `#soa[]T` type has the count 0, which no `#soa[N]T` has.
 - **Zero is a valid value.** Each declared variable is set to zero, unless it is declared with `---`.
 
 ## Source modules

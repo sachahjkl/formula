@@ -232,6 +232,17 @@ u32 type_soa(Types *types, u32 element, u64 count) {
     return result;
 }
 
+u32 type_soa_slice(Types *types, u32 element) {
+    bool created;
+    // The count 0 marks the slice: a #soa array has a count of 1 or more.
+    u32 result = shape_intern(types, KIND_SOA, element, 0, 0, 0, 0, 0, 0, 0, &created);
+    if (created) {
+        types->sizes[result] = 8 * ((u64)types->field_counts[element] + 1);
+        types->aligns[result] = 8;
+    }
+    return result;
+}
+
 u32 type_bit_set(Types *types, u32 element, u32 backing, u64 lowest, u64 bits) {
     bool created;
     u32 result = shape_intern(types, KIND_BIT_SET, element, lowest, backing, 0, 0, 0, 0, 0, &created);
@@ -417,7 +428,7 @@ void type_print(Types *types, u32 type, Output *output) {
             break;
         case KIND_SOA:
             output_c(output, "#soa[");
-            output_u64(output, types->counts[type]);
+            if (!(types->counts[type] == 0)) output_u64(output, types->counts[type]);
             output_c(output, "]");
             type_print(types, types->elements[type], output);
             break;

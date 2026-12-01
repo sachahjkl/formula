@@ -1396,6 +1396,8 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
             Type_Kind kind = (Type_Kind)types->kinds[type];
             if (operand.mode == MODE_INVALID) {
                 // A diagnostic exists.
+            } else if (kind == KIND_SOA && (types->counts[type] == 0) && operand.mode != MODE_TYPE) {
+                result = value_operand(TYPE_INT);
             } else if (kind == KIND_ARRAY || kind == KIND_SIMD || kind == KIND_SOA || (operand.mode == MODE_TYPE && kind == KIND_ENUM)) {
                 u64 length = kind == KIND_ENUM ? types->field_counts[type] : types->counts[type];
                 result = constant_operand(TYPE_UNTYPED_INTEGER, constant_integer(c, int128_from_u64(length)));

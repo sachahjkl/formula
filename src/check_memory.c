@@ -205,7 +205,8 @@ Operand check_index(Checker *c, u32 node) {
             } else if (type_is_untyped(types, index.type)) {
                 convert_to(c, s->node_b[node], &index, TYPE_INT, "the index");
             }
-            if (index.mode == MODE_CONSTANT && (kind == KIND_ARRAY || kind == KIND_SIMD || kind == KIND_SOA) && types->bases[type] == 0) {
+            bool counted = kind == KIND_ARRAY || kind == KIND_SIMD || (kind == KIND_SOA && !(types->counts[type] == 0));
+            if (index.mode == MODE_CONSTANT && counted && types->bases[type] == 0) {
                 Int128 v = k->integers[index.constant];
                 if (int128_is_negative(v) || v.high != 0 || v.low >= types->counts[type]) error_at(c, s->node_b[node], "this index is past the end of the array");
             }
@@ -358,15 +359,20 @@ Operand check_slice(Checker *c, u32 node) {
     Operand result = invalid_operand();
     if (operand.mode != MODE_INVALID) {
         u32 type = operand.type;
-        if (types->kinds[type] == KIND_POINTER && types->kinds[types->elements[type]] == KIND_ARRAY) type = types->elements[type];
+        if (types->kinds[type] == KIND_POINTER && (types->kinds[types->elements[type]] == KIND_ARRAY || types->kinds[types->elements[type]] == KIND_SOA)) type = types->elements[type];
         Type_Kind kind = (Type_Kind)types->kinds[type];
         if (type_is_untyped(types, operand.type)) {
             convert_to(c, operand_node, &operand, TYPE_STRING, "the value");
             type = TYPE_STRING;
             kind = KIND_STRING;
         }
-        if (kind == KIND_ARRAY && operand.mode != MODE_VARIABLE && types->kinds[operand.type] != KIND_POINTER) {
+        bool soa_array = kind == KIND_SOA && !(types->counts[type] == 0);
+        if ((kind == KIND_ARRAY || soa_array) && operand.mode != MODE_VARIABLE && types->kinds[operand.type] != KIND_POINTER) {
             error_at(c, node, "a slice of an array takes an array with an address: a variable");
+        } else if (kind == KIND_SOA) {
+            // A slice of a #soa array or of a #soa slice: a #soa slice.
+            result.mode = MODE_VALUE;
+            result.type = type_soa_slice(types, types->elements[type]);
         } else if (kind == KIND_ARRAY || kind == KIND_SLICE || kind == KIND_MULTI_POINTER) {
             result.mode = MODE_VALUE;
             result.type = type_slice(types, types->elements[type]);

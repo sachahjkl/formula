@@ -128,6 +128,8 @@ u32 type_simd(Types *types, u32 element, u64 count);
 u32 type_soa(Types *types, u32 element, u64 count);
 // The offset of the array of the field (an index from 0 in T) in a #soa value.
 u64 soa_field_offset(Types *types, u32 soa, u32 field);
+// #soa[]T: the layout of Odin, one [^]F for each field F of T, then len: int.
+u32 type_soa_slice(Types *types, u32 element);
 u32 type_bit_set(Types *types, u32 element, u32 backing, u64 lowest, u64 bits);
 // A procedure type or a tuple from fields that the caller added with
 // type_field_add: the shape is interned, and the fields of an equal shape

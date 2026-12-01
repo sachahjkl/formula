@@ -1816,6 +1816,62 @@ static u32 lower_type_assertion(Lowerer *l, u32 node, u32 *holds) {
     return result;
 }
 
+// The length of a #soa value: its count, or the last word of a #soa slice.
+static u32 soa_length(Lowerer *l, u32 soa, u32 base) {
+    Types *types = l->types;
+    u32 result;
+    if (types->counts[soa] == 0) {
+        u32 at = address_add(l, base, 8 * (u64)types->field_counts[types->elements[soa]]);
+        result = emit(l, IR_LOAD, IR_64, at, IR_NO_VALUE, IR_NO_VALUE);
+    } else {
+        result = constant(l, IR_64, (i64)types->counts[soa]);
+    }
+    return result;
+}
+
+// The address of the array of a field: in place in a #soa array, or the
+// pointer of the field in a #soa slice.
+static u32 soa_array(Lowerer *l, u32 soa, u32 base, u32 field) {
+    Types *types = l->types;
+    u32 result;
+    if (types->counts[soa] == 0) {
+        u32 at = address_add(l, base, 8 * (u64)field);
+        result = emit(l, IR_LOAD, IR_64, at, IR_NO_VALUE, IR_NO_VALUE);
+    } else {
+        result = address_add(l, base, soa_field_offset(types, soa, field));
+    }
+    return result;
+}
+
+// x[low:high] of a #soa value: the array of each field from low, and
+// high - low, after the checks low <= high <= length.
+static u32 soa_slice(Lowerer *l, u32 node, u32 type, u32 operand, u32 low_node, u32 high_node) {
+    Types *types = l->types;
+    u32 slice_type = l->program->node_types[node];
+    u32 element = types->elements[type];
+    u32 base = lower_expression(l, operand);
+    u32 length = soa_length(l, type, base);
+    u32 low = low_node != 0 ? lower_expression(l, low_node) : constant(l, IR_64, 0);
+    u32 high = high_node != 0 ? lower_expression(l, high_node) : length;
+    u32 one = constant(l, IR_64, 1);
+    u32 length_plus = binary_value(l, IR_ADD, IR_64, length, one, false);
+    emit(l, IR_BOUNDS, IR_VOID, high, length_plus, IR_NO_VALUE);
+    u32 high_plus = binary_value(l, IR_ADD, IR_64, high, one, false);
+    emit(l, IR_BOUNDS, IR_VOID, low, high_plus, IR_NO_VALUE);
+    u32 result = slot_new(l, types->sizes[slice_type], 8);
+    for (u32 f = 0; f < types->field_counts[element]; f++) {
+        u32 field_type = types->field_types[types->field_firsts[element] + f];
+        u32 array = soa_array(l, type, base, f);
+        u32 size = constant(l, IR_64, (i64)types->sizes[field_type]);
+        u32 skipped = binary_value(l, IR_MULTIPLY, IR_64, low, size, false);
+        u32 start = binary_value(l, IR_ADD, IR_64, array, skipped, false);
+        emit(l, IR_STORE, IR_VOID, address_add(l, result, 8 * (u64)f), start, IR_NO_VALUE);
+    }
+    u32 count = binary_value(l, IR_SUBTRACT, IR_64, high, low, false);
+    emit(l, IR_STORE, IR_VOID, address_add(l, result, 8 * (u64)types->field_counts[element]), count, IR_NO_VALUE);
+    return result;
+}
+
 // An index of a #soa value: its type, its address and the index, lowered.
 // The element has no place of its own: each field is in its own array.
 static bool soa_element(Lowerer *l, u32 node, u32 *soa, u32 *base, u32 *index) {
@@ -1831,7 +1887,10 @@ static bool soa_element(Lowerer *l, u32 node, u32 *soa, u32 *base, u32 *index) {
             *soa = type;
             *base = lower_expression(l, operand);
             *index = lower_expression(l, s->node_b[node]);
-            if (l->program->node_modes[s->node_b[node]] != MODE_CONSTANT) {
+            if (types->counts[type] == 0) {
+                u32 length = soa_length(l, type, *base);
+                emit(l, IR_BOUNDS, IR_VOID, *index, length, IR_NO_VALUE);
+            } else if (l->program->node_modes[s->node_b[node]] != MODE_CONSTANT) {
                 u32 length = constant(l, IR_64, (i64)types->counts[type]);
                 emit(l, IR_BOUNDS, IR_VOID, *index, length, IR_NO_VALUE);
             }
@@ -1845,7 +1904,7 @@ static u32 soa_field(Lowerer *l, u32 soa, u32 base, u32 index, u32 field) {
     Types *types = l->types;
     u32 element = types->elements[soa];
     u32 field_type = types->field_types[types->field_firsts[element] + field];
-    u32 array = address_add(l, base, soa_field_offset(types, soa, field));
+    u32 array = soa_array(l, soa, base, field);
     u32 size = constant(l, IR_64, (i64)types->sizes[field_type]);
     u32 scaled = binary_value(l, IR_MULTIPLY, IR_64, index, size, false);
     return binary_value(l, IR_ADD, IR_64, array, scaled, false);
@@ -2009,6 +2068,10 @@ static u32 lower_address(Lowerer *l, u32 node) {
         u32 high_node = record_field(s, fields, 2);
         u32 type = program->node_types[operand];
         if (types->kinds[type] == KIND_POINTER) type = types->elements[type];
+        if (types->kinds[type] == KIND_SOA) {
+            result = soa_slice(l, node, type, operand, low_node, high_node);
+            break;
+        }
         u32 result_type = program->node_types[node];
         u32 element = types->kinds[result_type] == KIND_STRING ? TYPE_U8 : types->elements[result_type];
         u32 base = lower_expression(l, operand);
@@ -2400,8 +2463,12 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
     }
     case BUILTIN_LEN: {
         u32 header = lower_expression(l, items[0]);
+        u32 length_type = l->program->node_types[items[0]];
+        if (l->types->kinds[length_type] == KIND_POINTER) length_type = l->types->elements[length_type];
         if (l->types->kinds[l->program->node_types[items[0]]] == KIND_CSTRING) {
             result = cstring_length(l, header);
+        } else if (l->types->kinds[length_type] == KIND_SOA) {
+            result = soa_length(l, length_type, header);
         } else {
             // A slice or a string: the second word. An array has a constant length.
             result = emit(l, IR_LOAD, IR_64, address_add(l, header, 8), IR_NO_VALUE, IR_NO_VALUE);

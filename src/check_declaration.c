@@ -697,9 +697,14 @@ static u32 check_type_expression(Checker *c, u32 node, u32 named) {
             bool ok;
             u64 count = constant_count(c, s->node_a[inner], &ok);
             if (element != TYPE_INVALID && types->kinds[element] != KIND_STRUCT) error_with_type(c, inner, "#soa stores the fields of a record, not", element);
+            else if (ok && count == 0) error_at(c, inner, "a #soa array has 1 element or more");
             else if (ok && element != TYPE_INVALID) result = type_soa(types, element, count);
+        } else if (text_equal(name, TEXT("soa")) && s->node_kinds[inner] == NODE_SLICE_TYPE) {
+            u32 element = check_type(c, s->node_a[inner]);
+            if (element != TYPE_INVALID && types->kinds[element] != KIND_STRUCT) error_with_type(c, inner, "#soa stores the fields of a record, not", element);
+            else if (element != TYPE_INVALID) result = type_soa_slice(types, element);
         } else if (text_equal(name, TEXT("soa"))) {
-            error_at(c, node, "#soa takes an array of a count: #soa[N]T; slices of #soa come with a later layer");
+            error_at(c, node, "#soa takes an array or a slice type: #soa[N]T or #soa[]T");
         } else if (text_equal(name, TEXT("type"))) {
             result = check_type(c, inner);
         } else {
