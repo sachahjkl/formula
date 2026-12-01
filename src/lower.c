@@ -1527,6 +1527,20 @@ static u32 lower_call(Lowerer *l, u32 node) {
             if (s->node_kinds[argument] == NODE_FIELD_VALUE && program->node_modes[s->node_b[argument]] == MODE_TYPE) left_out = true;
             if (!left_out) passed[count++] = argument;
         }
+        // The elements of a variadic parameter: the positional arguments from
+        // its place on. They leave the list, and become one slice.
+        bool variadic = (types->flags[type] & TYPE_FLAG_VARIADIC) != 0 && parameter_count > 0;
+        u32 variadic_index = parameter_count - 1;
+        u32 *elements = ARENA_PUSH_ARRAY(scratch.arena, u32, count + 1);
+        u32 element_count = 0;
+        if (variadic) {
+            u32 kept = 0;
+            for (u32 i = 0; i < count; i++) {
+                if (i >= variadic_index && s->node_kinds[passed[i]] != NODE_FIELD_VALUE) elements[element_count++] = passed[i];
+                else passed[kept++] = passed[i];
+            }
+            count = kept;
+        }
         u32 *nodes = ARENA_PUSH_ARRAY(scratch.arena, u32, parameter_count + 1);
         for (u32 i = 0; i < count; i++) {
             u32 argument = passed[i];
@@ -1564,6 +1578,26 @@ static u32 lower_call(Lowerer *l, u32 node) {
                 Constants *k = &program->constants;
                 u32 index = program->node_constants[default_node];
                 values[p] = constant(l, type, (i64)k->integers[index].low);
+            }
+        }
+        if (variadic) {
+            u32 slice_type = types->field_types[first + variadic_index];
+            bool spread = element_count == 1 && s->node_kinds[elements[0]] == NODE_UNARY && s->token_kinds[s->node_tokens[elements[0]]] == TOKEN_ELLIPSIS;
+            if (spread) {
+                values[variadic_index] = lower_expression(l, s->node_a[elements[0]]);
+            } else {
+                // The elements in an array on the stack, and a slice of it.
+                u32 element = types->elements[slice_type];
+                u64 size = types->sizes[element];
+                u32 array = slot_new(l, size * element_count, types->aligns[element]);
+                for (u32 i = 0; i < element_count; i++) {
+                    u32 value = lower_expression(l, elements[i]);
+                    store_to(l, address_add(l, array, size * i), value, element);
+                }
+                u32 slice = slot_new(l, 16, 8);
+                emit(l, IR_STORE, IR_VOID, slice, element_count == 0 ? constant(l, IR_64, 0) : array, IR_NO_VALUE);
+                emit(l, IR_STORE, IR_VOID, address_add(l, slice, 8), constant(l, IR_64, (i64)element_count), IR_NO_VALUE);
+                values[variadic_index] = slice;
             }
         }
         u32 result_count = types->result_counts[type];

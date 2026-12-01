@@ -1423,6 +1423,10 @@ static Operand check_call(Checker *c, u32 node, u32 expected) {
         u32 result_count = types->result_counts[type];
         bool ok = true;
         bool named = false;
+        // A variadic procedure: the positional arguments from its last
+        // parameter on are its elements, or one spread ..xs is its slice.
+        bool variadic = (types->flags[type] & TYPE_FLAG_VARIADIC) != 0 && parameter_count > 0;
+        u32 variadic_index = variadic ? parameter_count - 1 : 0xFFFFFFFFu;
         // The argument for each parameter: positional first, then by name.
         u32 given[256];
         for (u32 i = 0; i < parameter_count && i < 256; i++) given[i] = 0;
@@ -1434,6 +1438,23 @@ static Operand check_call(Checker *c, u32 node, u32 expected) {
             u32 argument = items[i];
             u32 index = i;
             u32 value_node = argument;
+            if (variadic && i >= variadic_index && s->node_kinds[argument] != NODE_FIELD_VALUE) {
+                u32 slice = types->field_types[first + variadic_index];
+                bool spread = s->node_kinds[argument] == NODE_UNARY && s->token_kinds[s->node_tokens[argument]] == TOKEN_ELLIPSIS;
+                if (named) {
+                    error_at(c, argument, "an argument by position comes before the arguments by name");
+                    ok = false;
+                } else if (spread && (i != variadic_index || count != parameter_count)) {
+                    error_at(c, argument, "..xs is the one argument of the variadic parameter");
+                    ok = false;
+                } else if (spread) {
+                    check_value_of_type(c, s->node_a[argument], slice, "the spread has the type");
+                } else {
+                    check_value_of_type(c, argument, types->elements[slice], "the argument has the type");
+                }
+                given[variadic_index] = argument;
+                continue;
+            }
             if (s->node_kinds[argument] == NODE_FIELD_VALUE) {
                 named = true;
                 u32 name_node = s->node_a[argument];
@@ -1466,14 +1487,10 @@ static Operand check_call(Checker *c, u32 node, u32 expected) {
             }
         }
         for (u32 p = 0; p < parameter_count && ok; p++) {
-            if (given[p] == 0 && types->field_nodes[first + p] == 0) {
+            if (given[p] == 0 && types->field_nodes[first + p] == 0 && p != variadic_index) {
                 error_at(c, node, "an argument is missing: this parameter has no default value");
                 ok = false;
             }
-        }
-        if (types->flags[type] & TYPE_FLAG_VARIADIC) {
-            error_at(c, node, "variadic procedures come with the slices of this compiler");
-            ok = false;
         }
         if (ok) {
             // A direct call may read the context through its callee; an

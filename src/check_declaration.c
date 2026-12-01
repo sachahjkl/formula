@@ -315,7 +315,11 @@ u32 check_procedure_type(Checker *c, u32 node) {
             u32 type_node = record_field(s, field_record, 2);
             u32 default_node = record_field(s, field_record, 3);
             u32 type = TYPE_INVALID;
-            if (type_node != 0) {
+            if (type_node != 0 && (record_field(s, field_record, 0) & FIELD_VARIADIC)) {
+                // ..T: the parameter is a slice of the arguments from its place on.
+                u32 element = check_type(c, s->node_a[type_node]);
+                type = element == TYPE_INVALID ? TYPE_INVALID : type_slice(types, element);
+            } else if (type_node != 0) {
                 type = check_type(c, type_node);
             } else if (default_node != 0) {
                 Operand value = check_expression(c, default_node, TYPE_INVALID);
