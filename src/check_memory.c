@@ -201,8 +201,9 @@ Operand check_index(Checker *c, u32 node) {
         if (element != TYPE_INVALID && index.mode != MODE_INVALID) {
             if (types->kinds[index_type] == KIND_ENUM) {
                 convert_to(c, s->node_b[node], &index, index_type, "the index has the type");
-            } else if (!type_is_integer(types, index.type)) {
-                error_with_type(c, s->node_b[node], "an index is an integer, not", index.type);
+            } else if (!type_is_integer(types, index.type) && types->kinds[index.type] != KIND_ENUM) {
+                // An enumeration indexes by its value, as in Odin.
+                error_with_type(c, s->node_b[node], "an index is an integer or an enumeration, not", index.type);
             } else if (type_is_untyped(types, index.type)) {
                 convert_to(c, s->node_b[node], &index, TYPE_INT, "the index");
             }
