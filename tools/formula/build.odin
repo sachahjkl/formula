@@ -222,7 +222,43 @@ test :: proc(release: bool) -> bool {
 	}
 	// The example of the first module builds with the translated tree of modus.
 	translate() or_return
-	return examples_test()
+	examples_test() or_return
+	return module_run_test()
+}
+
+// The loader of modus runs the module of examples/first_module: the host
+// program tools/module_run loads answer.module with the package
+// modus:contract/module of the source of modus, and its entry gives 42. The
+// ELF wrapper answer, which gave 42 in examples_test, holds the same file
+// byte for byte after its first page.
+module_run_test :: proc() -> bool {
+	source, found := os.lookup_env("MODUS_SOURCE", context.allocator)
+	if !found || source == "" {
+		fmt.eprintln("formula: MODUS_SOURCE names no source of modus: run the command in the dev shell (nix develop)")
+		return false
+	}
+	if error := os.make_directory_all("build/module_run"); error != nil && error != .Exist {
+		fmt.eprintfln("formula: cannot create build/module_run: %v", error)
+		return false
+	}
+	run({
+		"odin", "build", "tools/module_run",
+		fmt.tprintf("-collection:modus=%s/src/library/modus", source),
+		"-out:build/module_run/module_run", "-vet", "-strict-style",
+	}) or_return
+	module_path := "build/examples/clang/answer.module"
+	state, output := command_to_file({"build/module_run/module_run", module_path}, "build/module_run/run-output") or_return
+	if state.exit_code != 42 || string(output) != "entry gave 42\n" {
+		fmt.eprintfln("formula: module_run %s gave the exit code %d and the output %q", module_path, state.exit_code, string(output))
+		return false
+	}
+	file, file_error := os.read_entire_file(module_path, context.allocator)
+	wrapper, wrapper_error := os.read_entire_file("build/examples/clang/answer", context.allocator)
+	if file_error != nil || wrapper_error != nil || len(wrapper) < 0x1000 || string(wrapper[0x1000:]) != string(file) {
+		fmt.eprintln("formula: the ELF wrapper answer does not hold answer.module byte for byte after its first page")
+		return false
+	}
+	return true
 }
 
 // The examples: each compiler runs the build program of each example; the

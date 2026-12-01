@@ -91,8 +91,10 @@
         odin build ${./tools/translate} -out:$out -vet -strict-style
       '';
       # The project tool checks the changelog fragments and the roadmap, then
-      # builds the compiler with clang and chibicc and runs its tests. The
-      # tool writes build/, so it runs on a writable copy of the source.
+      # builds the compiler with clang and chibicc and runs its tests; the
+      # test builds tools/module_run with the modus source of MODUS_SOURCE and
+      # runs the first module with it. The tool writes build/, so it runs on a
+      # writable copy of the source.
       project = pkgs.runCommand "formula-project" {nativeBuildInputs = [odin] ++ compilerBuildTools;} ''
         export HOME=$TMPDIR
         odin build ${./tools/formula} -out:$TMPDIR/formula -vet -strict-style
