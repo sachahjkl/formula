@@ -32,8 +32,11 @@ void context_create(Checker *c) {
     u32 logger = record_of_two(c, "Logger", "procedure", TYPE_RAWPTR, "data", TYPE_RAWPTR);
     universe_type(c, allocator);
     universe_type(c, logger);
+    // assertion_failed(message, place): assert and panic call it, then trap.
+    u32 place = place_type(c);
     u32 message = type_field_add(types, TEXT("message"), TYPE_STRING);
-    u32 handler = type_procedure(types, message, 1, 0, 0, CALL_FORM_CONTEXTLESS);
+    type_field_add(types, TEXT("place"), place);
+    u32 handler = type_procedure(types, message, 2, 0, 0, CALL_FORM_CONTEXTLESS);
     u32 context = type_new(types, KIND_STRUCT);
     types->names[context] = TEXT("Context");
     program->context_type = context;

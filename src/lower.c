@@ -1031,6 +1031,7 @@ static u32 wide_operation(Lowerer *l, Token_Kind op, u32 type, u32 a_address, u3
 
 static bool union_has_tag(Types *types, u32 union_type);
 static u32 place_value(Lowerer *l, u32 node, u32 place_type);
+static void assertion_failed(Lowerer *l, u32 node, u32 message_node);
 static u32 cstring_length(Lowerer *l, u32 pointer);
 static u32 lower_string_compare(Lowerer *l, Token_Kind op, u32 a, u32 b);
 
@@ -2272,12 +2273,13 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
         seal_block(l, fail);
         seal_block(l, pass);
         l->block = fail;
-        // The message and the assertion handler of the context come with the context.
-        emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+        assertion_failed(l, node, count == 2 ? items[1] : 0);
         l->block = pass;
         break;
     }
     case BUILTIN_PANIC:
+        assertion_failed(l, node, count == 1 ? items[0] : 0);
+        break;
     case BUILTIN_UNREACHABLE:
         emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
         break;
@@ -2578,6 +2580,44 @@ static u32 place_value(Lowerer *l, u32 node, u32 place_type) {
     u32 procedure_text = data_address(l, SECTION_RODATA, data_string_value(program, procedure));
     emit(l, IR_COPY, IR_VOID, address_add(l, slot, types->field_offsets[first + 3]), procedure_text, 16);
     return slot;
+}
+
+// A failed assert or a panic: the handler of the context, when the procedure
+// has a context and the handler is not nil, with the message and the place;
+// then a trap, since the handler does not return to the code.
+static void assertion_failed(Lowerer *l, u32 node, u32 message_node) {
+    Program *program = l->program;
+    Types *types = l->types;
+    // r15 holds a context: the procedure reads it at its entry, or the assert
+    // is inside a push_context (an assert outside one marks the reading).
+    bool keeps = l->procedure != NO_PROCEDURE && (program->procedure_context_uses[l->procedure] != 0 || program->procedure_context_pushes[l->procedure] != 0);
+    bool has_context = keeps && types->call_forms[program->procedure_types[l->procedure]] == CALL_FORM_DEFAULT;
+    if (has_context) {
+        u32 context = program->context_type;
+        u32 field = types->field_firsts[context];
+        while (!text_equal(types->field_names[field], TEXT("assertion_failed"))) field++;
+        u32 handler_type = types->field_types[field];
+        u32 place_type = types->field_types[types->field_firsts[handler_type] + 1];
+        u32 base = emit(l, IR_CONTEXT, IR_64, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+        u32 at = address_add(l, base, types->field_offsets[field]);
+        u32 handler = emit(l, IR_LOAD, IR_64, at, IR_NO_VALUE, IR_NO_VALUE);
+        u32 zero = constant(l, IR_64, 0);
+        u32 present = binary_value(l, IR_NOT_EQUAL, IR_U8, handler, zero, false);
+        u32 call_block = block_new(l);
+        u32 trap_block = block_new(l);
+        branch(l, present, call_block, trap_block);
+        seal_block(l, call_block);
+        l->block = call_block;
+        u32 values[2];
+        values[0] = message_node != 0 ? lower_expression(l, message_node) : data_address(l, SECTION_RODATA, data_string_value(program, TEXT("")));
+        values[1] = place_value(l, node, place_type);
+        u32 list = list_make(l, 2, values);
+        emit(l, IR_CALL_INDIRECT, IR_VOID, handler, IR_NO_VALUE, list);
+        jump(l, trap_block);
+        seal_block(l, trap_block);
+        l->block = trap_block;
+    }
+    emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
 }
 
 static u32 lower_call(Lowerer *l, u32 node) {

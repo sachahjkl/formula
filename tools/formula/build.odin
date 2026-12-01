@@ -204,6 +204,7 @@ Example :: struct {
 EXAMPLES := [?]Example {
 	{"examples/hello", "hello", 7, "hello from formula\n"},
 	{"examples/commands", "commands", 2, "hello: hello\ngoodbye: goodbye\n"},
+	{"examples/assert", "assert", 3, "check:34: the value is 10 or more\n"},
 }
 
 examples_test :: proc() -> bool {

@@ -19,7 +19,7 @@ The base library declares the record `Context` with these fields:
 | `allocator` | `Allocator` | The allocator of `new` and `make` when the call names none |
 | `temp` | `^Arena` | A scratch arena that its owner resets |
 | `logger` | `Logger` | A procedure and its data. The base library writes nothing on its own |
-| `assertion_failed` | `proc "contextless" (message: string, place: Source_Place) -> !` | Called by `assert` and by the bounds handler. The default traps |
+| `assertion_failed` | `proc "contextless" (message: string, place: Source_Place)` | Called by `assert` and `panic`, with the message and the place of the call. nil, the default, traps. After the handler, the code traps: it does not go on |
 | `thread_index` | `u32` | The index that the creator of the thread gave |
 
 **A program adds fields** with `#add_context name: T = default`, at file scope. The compiler builds `Context` from the base fields and the added fields, in the order of their source modules and of their place in the source. Example: the binding of modus adds the system record.
@@ -72,6 +72,7 @@ The size of `Context` is a measure: the base fields take 56 bytes. A copy at eac
 - **The base fields have the types of the compiler until the base library exists.** `Allocator` and `Logger` are records of two `rawptr` (`procedure`, `data`), `temp` is a `rawptr`, and `assertion_failed` is a `proc "contextless" (message: string)`. The base library will give them their types, and the compiler will then read `Context` from it.
 - **`uses_context` is a closure over the calls, not over the strongly connected components.** Each call outside a `push_context` is an edge from the caller to the callee. A work list over the edges, sorted by callee, marks each caller once, so the cost is linear in the count of calls.
 - **A `push_context` restores `r15` as a defer does.** The lowering keeps the old `r15` as an SSA value, and each exit of the block (its end, `break`, `continue`, `return`) sets `r15` to that value again. A procedure with a `push_context` keeps `r15` out of the allocation even when it reads no context at its entry. It changes `r15` and gives it back, as a callee-saved register needs.
+- **assert and panic read the context** in a procedure of the default call form: they call `assertion_failed` when it is not nil, then trap. A `"c"` or `"contextless"` procedure has no context, so its assert only traps. The bounds checks still trap with no handler.
 - **The runner gives each call a copy of the default context**, as the entry of a thread will.
 
 ## Subtle points

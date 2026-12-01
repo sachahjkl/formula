@@ -1322,6 +1322,12 @@ static Operand check_host(Checker *c, u32 node, Builtin builtin) {
     return result;
 }
 
+// assert and panic call the handler of the context in a procedure of the
+// default call form; a "c" or "contextless" procedure has no context, and traps.
+static void assertion_context(Checker *c, u32 node) {
+    if (c->procedure != NO_PROCEDURE && c->types->call_forms[c->procedure_type] == CALL_FORM_DEFAULT) context_read(c, node);
+}
+
 static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected) {
     Source *s = c->source;
     Types *types = c->types;
@@ -1589,6 +1595,7 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
         } else {
             check_value_of_type(c, items[0], TYPE_BOOL, "the condition of the assert");
             if (count == 2) check_value_of_type(c, items[1], TYPE_STRING, "the message of the assert");
+            assertion_context(c, node);
             result.mode = MODE_NO_VALUE;
             result.type = TYPE_VOID;
         }
@@ -1627,6 +1634,7 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
         if (builtin == BUILTIN_PANIC && count != 1) error_at(c, node, "panic takes a message");
         if (builtin == BUILTIN_UNREACHABLE && count != 0) error_at(c, node, "unreachable takes no argument");
         if (builtin == BUILTIN_PANIC && count == 1) check_value_of_type(c, items[0], TYPE_STRING, "the message of the panic");
+        if (builtin == BUILTIN_PANIC) assertion_context(c, node);
         result.mode = MODE_NO_VALUE;
         result.type = TYPE_VOID;
         break;
