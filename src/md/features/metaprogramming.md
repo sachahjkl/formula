@@ -217,6 +217,15 @@ The test that breaks the design on its first day: compile the same workspace wit
 - **`mem_copy`, `mem_set` and `mem_compare`** run as native code of the compiler: the main cost of a writer of files is a copy of bytes.
 - **Budget.** A run has a bound of instructions (an option). An endless loop stops the compile with its place.
 
+## The state of the compiler
+
+- **`#run` works on one thread, during the typecheck.** A `#run` that calls a procedure checks the body of that procedure at once, then lowers it. The waves, the build program and `#insert` come next.
+- **The addresses of a run are virtual.** The memory of the run is at `1 << 32`, rodata at `2 << 32`, data at `3 << 32`, and procedure `i` at `(4 << 32) + 16 i`. A pointer that data holds is written with its address of the interpreter, and the image replaces it later with its rebase. So the interpreter reads a constant string as the code reads it.
+- **A run writes a copy of data.** The variables of the file in the image keep their initial values whatever a run does.
+- **The value of a run** is a constant: an integer, a float, a boolean, an enumeration, a string (its bytes are copied), or a record or an array with no pointer (its bytes go to rodata at their first use).
+- **A fault stops the compile** at the `#run`, with the reason and the procedure where the run stopped. The IR has no places in the source yet, so the line inside that procedure is not given.
+- **Measure** (2026-12-02, host load about 100 on 16 threads): `fib(27)`, about 830,000 calls, takes 0.11 s of user time in the compiler built by clang `-O2`, and 2.2 s in the compiler built by chibicc.
+
 ## Refused forms
 
 - **Native execution of compile-time code** (generate x86-64 for it and call it in the process of the compiler). It runs faster, but it gives compile-time code the addresses of the host and the whole memory of the compiler, and it needs executable memory, which a module of modus does not get by default. It is a possible later step if a measure shows that the interpreter takes more than 10% of a build of modus (`ROADMAP.md`, "Maybe").

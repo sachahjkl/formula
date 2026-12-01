@@ -1,6 +1,7 @@
 // The context: its record, the reads of it, and the procedures that keep it
 // in r15 (src/md/features/context.md).
 #include "checker.h"
+#include "data.h"
 
 static u32 record_of_two(Checker *c, const char *name, const char *first, u32 first_type, const char *second, u32 second_type) {
     Types *types = c->types;
@@ -99,6 +100,7 @@ void context_create(Checker *c) {
             }
         }
     }
+    data_context_default(program);
 }
 
 void context_read(Checker *c, u32 node) {

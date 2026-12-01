@@ -1361,6 +1361,21 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
             if (result.type == TYPE_INVALID) result.mode = MODE_INVALID;
         } else if (text_equal(name, TEXT("force_inline")) || text_equal(name, TEXT("force_no_inline"))) {
             result = check_expression(c, s->node_a[node], expected);
+        } else if (text_equal(name, TEXT("run"))) {
+            // The value of the expression, computed now: a constant.
+            u32 inner = s->node_a[node];
+            Operand value = check_expression(c, inner, expected);
+            if (value.mode == MODE_CONSTANT || value.mode == MODE_INVALID) {
+                result = value;
+            } else if (value.mode == MODE_NO_VALUE) {
+                result = run_expression(c, node, inner, TYPE_VOID);
+            } else if (value.mode == MODE_VALUE || value.mode == MODE_VARIABLE) {
+                u32 type = type_default(c->types, value.type);
+                convert_to(c, inner, &value, type, "the value of the #run");
+                result = run_expression(c, node, inner, type);
+            } else {
+                error_at(c, node, "#run takes an expression with a value, or a call");
+            }
         } else {
             error_at(c, node, "this directive comes with the compile-time code of this compiler");
         }

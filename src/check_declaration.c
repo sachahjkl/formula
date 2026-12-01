@@ -2,6 +2,7 @@
 // their resolution on demand, the types that type expressions name, and the
 // driver of the typecheck.
 #include "checker.h"
+#include "data.h"
 
 #define LOCAL_CAPACITY ((u32)1 << 16)
 
@@ -74,6 +75,12 @@ u32 constant_float(Checker *c, double value) {
 u32 constant_boolean(Checker *c, bool value) {
     u32 result = constant_add(c, CONSTANT_BOOLEAN);
     c->program->constants.integers[result] = int128_from_u64(value ? 1 : 0);
+    return result;
+}
+
+u32 constant_bytes(Checker *c, Text value) {
+    u32 result = constant_add(c, CONSTANT_BYTES);
+    c->program->constants.strings[result] = value;
     return result;
 }
 
@@ -847,8 +854,10 @@ bool check(Arena *arena, Program *program) {
     c->locals = ARENA_PUSH_ARRAY(arena, u32, LOCAL_CAPACITY);
     c->procedure = NO_PROCEDURE;
     c->procedure_done = ARENA_PUSH_ARRAY(arena, u8, PROCEDURE_CAPACITY);
+    c->procedure_complete = ARENA_PUSH_ARRAY(arena, u8, PROCEDURE_CAPACITY);
     c->node_broken = ARENA_PUSH_ARRAY(arena, u8, s->node_count);
 
+    data_create(arena, program);
     universe_create(c);
     intrinsics_create(c);
     for (u32 file = 0; file < s->file_count; file++) collect_file(c, file);
@@ -875,6 +884,7 @@ bool check(Arena *arena, Program *program) {
         if (!c->procedure_done[p]) check_procedure_body(c, p);
     }
     context_close(c);
+    interpreter_destroy(c);
     bool result = s->error_count == 0;
     return result;
 }

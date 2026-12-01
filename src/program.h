@@ -99,6 +99,7 @@ typedef enum Constant_Kind {
     CONSTANT_FLOAT,
     CONSTANT_BOOLEAN,
     CONSTANT_STRING,
+    CONSTANT_BYTES,   // the bytes of a value in memory, from a #run: in strings
 } Constant_Kind;
 
 typedef struct Constants {
@@ -179,7 +180,7 @@ typedef struct Program {
     Arena *lists;              // the arena of the lists below
     U32_Array data_pointers;   // four words each: section, offset, target section, target offset
     U32_Array code_references; // three words each: offset in the code, section, offset
-    u64 *global_offsets;       // for each entity of a variable of the file, its offset in data
+    u64 *global_offsets;       // for each entity of the file in data or rodata: its offset + 1, or 0
     u32 *string_slots;         // the interned strings of rodata, by hash of their bytes
     u32 string_capacity;
     U32_Array strings;         // two words each: offset in rodata, count of bytes

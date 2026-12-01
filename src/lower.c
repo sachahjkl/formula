@@ -814,6 +814,10 @@ static u32 lower_expression_inner(Lowerer *l, u32 node) {
         u32 type = program->node_types[node];
         if (l->types->kinds[type] == KIND_CSTRING) result = data_address(l, SECTION_RODATA, data_string_bytes(program, bytes));
         else result = data_address(l, SECTION_RODATA, data_string_value(program, bytes));
+    } else if (program->node_modes[node] == MODE_CONSTANT && program->constants.kinds[program->node_constants[node]] == CONSTANT_BYTES) {
+        // A value in memory from a #run: its bytes in rodata.
+        u32 type = program->node_types[node];
+        result = data_address(l, SECTION_RODATA, data_bytes(program, program->node_constants[node], l->types->aligns[type]));
     } else if (program->node_modes[node] == MODE_CONSTANT) {
         Ir_Type type = node_ir_type(l, node);
         result = constant(l, type, constant_bits(l, node));
@@ -1034,9 +1038,9 @@ static u32 lower_address(Lowerer *l, u32 node) {
         if (entity_is_local(l, entity) && l->entity_slots[entity - l->entity_first] != 0) {
             result = l->entity_slots[entity - l->entity_first] - 1;
         } else if (kind == ENTITY_VARIABLE && (program->entities.flags[entity] & ENTITY_GLOBAL)) {
-            result = data_address(l, SECTION_DATA, program->global_offsets[entity]);
+            result = data_address(l, SECTION_DATA, data_global(program, entity));
         } else if (kind == ENTITY_CONSTANT) {
-            result = data_address(l, SECTION_RODATA, program->global_offsets[entity]);
+            result = data_address(l, SECTION_RODATA, data_global(program, entity));
         } else {
             lower_error(l, node, "this variable has no address in this layer of the compiler");
         }
@@ -2227,6 +2231,38 @@ static void lower_statement(Lowerer *l, u32 node) {
     }
 }
 
+static void lower_finish(Ir *ir);
+
+// The IR of an expression of a #run: a procedure with no parameter that
+// returns the value, or its address when it lives in memory.
+void lower_run(Arena *arena, Program *program, u32 expression, Ir *ir) {
+    memset(ir, 0, sizeof(*ir));
+    ir->arena = arena;
+    u32_array_push(arena, &ir->extra, 0);
+    Lowerer lowerer = {0};
+    Lowerer *l = &lowerer;
+    l->program = program;
+    l->s = &program->source;
+    l->types = &program->types;
+    l->ir = ir;
+    l->arena = arena;
+    l->procedure = NO_PROCEDURE;
+    l->entity_variables = ARENA_PUSH_ARRAY(arena, u32, 1);
+    l->entity_slots = ARENA_PUSH_ARRAY(arena, u32, 1);
+    definitions_grow(l);
+    u32 entry = block_new(l);
+    seal_block(l, entry);
+    l->block = entry;
+    l->hidden_results = IR_NO_VALUE;
+    u32 value = lower_expression(l, expression);
+    if (l->block != NO_BLOCK) {
+        u32 count = program->node_modes[expression] == MODE_NO_VALUE ? 0 : 1;
+        u32 values[1] = {value};
+        emit(l, IR_RETURN, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, list_make(l, count, values));
+    }
+    lower_finish(ir);
+}
+
 void lower(Arena *arena, Program *program, u32 procedure, Ir *ir) {
     Source *s = &program->source;
     Types *types = &program->types;
@@ -2308,7 +2344,11 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir) {
         if (result_count == 0) emit(l, IR_RETURN, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, list_make(l, 0, values));
         else emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
     }
-    // Resolve the operands through the removed phis.
+    lower_finish(ir);
+}
+
+// Resolves the operands through the removed phis, and removes those phis.
+static void lower_finish(Ir *ir) {
     for (u32 v = 0; v < ir->count; v++) {
         Ir_Op op = (Ir_Op)ir->ops[v];
         if (op == IR_NOP || op == IR_CONSTANT || op == IR_SLOT || op == IR_DATA || op == IR_PROCEDURE || op == IR_PARAMETER || op == IR_JUMP || op == IR_TRAP) continue;
@@ -2321,7 +2361,7 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir) {
         if (a_is_value && ir->a[v] != IR_NO_VALUE) ir->a[v] = ir_resolve(ir, ir->a[v]);
         if (b_is_value && ir->b[v] != IR_NO_VALUE) ir->b[v] = ir_resolve(ir, ir->b[v]);
         if (op == IR_SELECT) ir->c[v] = ir_resolve(ir, ir->c[v]);
-        if (op == IR_PHI || op == IR_CALL || op == IR_RETURN) {
+        if (op == IR_PHI || op == IR_CALL || op == IR_RETURN || op == IR_CALL_INDIRECT) {
             u32 list = ir->c[v];
             if (list != IR_NO_VALUE) {
                 for (u32 i = 0; i < ir->extra.items[list]; i++) ir->extra.items[list + 1 + i] = ir_resolve(ir, ir->extra.items[list + 1 + i]);

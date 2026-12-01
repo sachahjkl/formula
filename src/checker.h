@@ -53,7 +53,9 @@ typedef struct Checker {
     u32 push_depth;     // the push_context blocks around the code that is checked
 
     // For each procedure: its body is checked.
-    u8 *procedure_done;
+    u8 *procedure_done;      // its check started
+    u8 *procedure_complete;  // its check ended: a #run can call it
+    struct Interpreter *interpreter; // NULL until the first #run
     // Inside the check of an instance: the bodies take snapshots of their facts.
     u32 instance_depth;
     // The type of an instance leaves out the parameters known at compile time.
@@ -72,6 +74,7 @@ u32 constant_integer(Checker *c, Int128 value);
 u32 constant_float(Checker *c, double value);
 u32 constant_boolean(Checker *c, bool value);
 u32 constant_string(Checker *c, Text value);
+u32 constant_bytes(Checker *c, Text value);
 
 // Scopes.
 u32 scope_lookup(Checker *c, Text name);
@@ -83,6 +86,9 @@ void context_create(Checker *c);
 void context_close(Checker *c);
 void check_push_context(Checker *c, u32 node);
 void check_statement(Checker *c, u32 node);
+// Runs the expression of a #run and gives its value as a constant.
+Operand run_expression(Checker *c, u32 node, u32 expression, u32 type);
+void interpreter_destroy(Checker *c);
 bool table_insert(Checker *c, u32 *slots, u32 capacity, u32 entity);
 u32 module_lookup(Checker *c, u32 module, Text name);
 Operand operand_of_entity(Checker *c, u32 node, u32 entity);

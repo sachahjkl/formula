@@ -13,6 +13,14 @@ typedef enum Section {
     SECTION_DATA = 2,
 } Section;
 
+// The addresses of the interpreter of compile-time code: each section at a
+// base of its own, so a pointer of a run never shows an address of the host.
+#define VIRTUAL_RUN ((u64)1 << 32)
+#define VIRTUAL_RODATA ((u64)2 << 32)
+#define VIRTUAL_DATA ((u64)3 << 32)
+#define VIRTUAL_CODE ((u64)4 << 32)
+#define VIRTUAL_SECTION_SIZE ((u64)1 << 32)
+
 void data_create(Arena *arena, Program *program);
 // The offset in rodata of the bytes, with a 0 after them for a cstring. Two
 // equal strings have one offset.
@@ -24,8 +32,13 @@ u64 data_string_value(Program *program, Text bytes);
 void data_write(Program *program, Section section, u64 offset, u32 type, u32 node);
 // Reserves zeroed bytes in the section: the offset.
 u64 data_reserve(Program *program, Section section, u64 size, u32 align);
-// The offsets of the variables of the file.
-void data_globals(Program *program);
+// The offset of a variable of the file in data, or of a constant in memory
+// in rodata: its bytes are placed at its first use.
+u64 data_global(Program *program, u32 entity);
+// The offset in rodata of the bytes of a constant of the kind CONSTANT_BYTES.
+u64 data_bytes(Program *program, u32 constant, u32 align);
+// The default context, in rodata, from the defaults of #add_context.
+void data_context_default(Program *program);
 // Lays the image out from the code and the sections, and resolves the references.
 bool data_image(Arena *arena, Program *program);
 

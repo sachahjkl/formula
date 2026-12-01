@@ -17,6 +17,8 @@ void data_create(Arena *arena, Program *program) {
     program->rebases = (U32_Array){0};
     u32_array_push(arena, &program->strings, 0);
     u32_array_push(arena, &program->strings, 0);
+    // One word for each entity: its offset + 1, or 0 before its first use.
+    program->global_offsets = ARENA_PUSH_ARRAY(arena, u64, program->entities.capacity + 1);
 }
 
 u64 data_reserve(Program *program, Section section, u64 size, u32 align) {
@@ -28,6 +30,9 @@ u64 data_reserve(Program *program, Section section, u64 size, u32 align) {
 
 static void data_pointer(Program *program, Section section, u64 offset, Section target, u64 target_offset) {
     Arena *lists = program->lists;
+    // The word holds the address of the interpreter until the image replaces it.
+    u64 address = (target == SECTION_RODATA ? VIRTUAL_RODATA : VIRTUAL_DATA) + target_offset;
+    memcpy(section_arena(program, section)->base + offset, &address, 8);
     u32_array_push(lists, &program->data_pointers, section);
     u32_array_push(lists, &program->data_pointers, (u32)offset);
     u32_array_push(lists, &program->data_pointers, target);
@@ -96,7 +101,9 @@ void data_write(Program *program, Section section, u64 offset, u32 type, u32 nod
     } else if (program->node_modes[node] == MODE_CONSTANT) {
         u32 constant = program->node_constants[node];
         Type_Kind kind = (Type_Kind)types->kinds[type];
-        if (k->kinds[constant] == CONSTANT_STRING) {
+        if (k->kinds[constant] == CONSTANT_BYTES) {
+            memcpy(at, k->strings[constant].bytes, k->strings[constant].count);
+        } else if (k->kinds[constant] == CONSTANT_STRING) {
             Text bytes = k->strings[constant];
             u64 data = data_string_bytes(program, bytes);
             data_pointer(program, section, offset, SECTION_RODATA, data);
@@ -143,36 +150,39 @@ void data_write(Program *program, Section section, u64 offset, u32 type, u32 nod
     }
 }
 
-void data_globals(Program *program) {
+u64 data_global(Program *program, u32 entity) {
     Source *s = &program->source;
     Types *types = &program->types;
     Entities *e = &program->entities;
-    program->global_offsets = ARENA_PUSH_ARRAY(program->lists, u64, e->count + 1);
-    // In the order of the entities, which is the order of the source. A
-    // constant in memory gets its bytes in rodata, a variable in data.
-    for (u32 entity = 0; entity < e->count; entity++) {
-        bool constant_in_memory = e->kinds[entity] == ENTITY_CONSTANT && e->constants[entity] == 0 && e->types[entity] != TYPE_INVALID &&
-                                  (types->kinds[e->types[entity]] == KIND_STRUCT || types->kinds[e->types[entity]] == KIND_ARRAY);
-        if (constant_in_memory) {
-            u32 type = e->types[entity];
-            u64 offset = data_reserve(program, SECTION_RODATA, types->sizes[type], types->aligns[type]);
-            program->global_offsets[entity] = offset;
-            u32 declaration = e->nodes[entity];
-            u32 values = record_field(s, s->node_a[declaration], 3);
-            data_write(program, SECTION_RODATA, offset, type, list_items(s, values)[e->value_indexes[entity]]);
-        }
-        if (e->kinds[entity] == ENTITY_VARIABLE && (e->flags[entity] & ENTITY_GLOBAL)) {
-            u32 type = e->types[entity];
-            u64 offset = data_reserve(program, SECTION_DATA, types->sizes[type], types->aligns[type]);
-            program->global_offsets[entity] = offset;
-            u32 declaration = e->nodes[entity];
-            u32 values = record_field(s, s->node_a[declaration], 3);
-            u32 index = e->value_indexes[entity];
-            u32 value = index < list_count(s, values) ? list_items(s, values)[index] : 0;
-            if (value != 0 && s->node_kinds[value] != NODE_UNDEFINED) data_write(program, SECTION_DATA, offset, type, value);
-        }
+    if (program->global_offsets[entity] == 0) {
+        // A constant in memory gets its bytes in rodata, a variable in data.
+        u32 type = e->types[entity];
+        Section section = e->kinds[entity] == ENTITY_CONSTANT ? SECTION_RODATA : SECTION_DATA;
+        u64 offset = data_reserve(program, section, types->sizes[type], types->aligns[type]);
+        program->global_offsets[entity] = offset + 1;
+        u32 declaration = e->nodes[entity];
+        u32 values = record_field(s, s->node_a[declaration], 3);
+        u32 index = e->value_indexes[entity];
+        u32 value = index < list_count(s, values) ? list_items(s, values)[index] : 0;
+        if (value != 0 && s->node_kinds[value] != NODE_UNDEFINED) data_write(program, section, offset, type, value);
     }
-    // The default context: zero base fields, and the defaults of the added ones.
+    return program->global_offsets[entity] - 1;
+}
+
+u64 data_bytes(Program *program, u32 constant, u32 align) {
+    Constants *k = &program->constants;
+    // The offset + 1 is kept in the integer of the constant.
+    if (k->integers[constant].low == 0) {
+        Text bytes = k->strings[constant];
+        u64 offset = data_reserve(program, SECTION_RODATA, bytes.count, align);
+        memcpy(program->rodata.base + offset, bytes.bytes, bytes.count);
+        k->integers[constant].low = offset + 1;
+    }
+    return k->integers[constant].low - 1;
+}
+
+void data_context_default(Program *program) {
+    Types *types = &program->types;
     u32 context = program->context_type;
     program->context_default_offset = data_reserve(program, SECTION_RODATA, types->sizes[context], types->aligns[context]);
     for (u32 i = 0; i + 1 < program->context_defaults.count; i += 2) {

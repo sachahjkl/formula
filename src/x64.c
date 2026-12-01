@@ -1407,8 +1407,6 @@ static void generate_procedure(Generator *g, u32 procedure) {
 bool generate(Arena *arena, Program *program) {
     Arena code;
     bool result = arena_create(&code, (u64)1 << 32);
-    data_create(arena, program);
-    data_globals(program);
     Emitter emitter = {&code, arena, {0}};
     program->code_starts = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count + 1);
     program->code_ends = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count + 1);
