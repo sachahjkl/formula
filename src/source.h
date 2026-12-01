@@ -138,9 +138,15 @@ typedef struct Collections {
 
 // What a compile takes besides its root: the folders of its collections,
 // and the folder where its build program writes its outputs (none: empty).
+#define DEFINE_MOST 64
+
 typedef struct Compile_Options {
     Collections collections;
     Text output_folder;
+    // --define NAME=value: the values that #config reads.
+    Text define_names[DEFINE_MOST];
+    Text define_values[DEFINE_MOST];
+    u32 define_count;
 } Compile_Options;
 
 // The source modules and the files of one compile. The texts of the files
@@ -191,6 +197,7 @@ typedef struct Source {
 
     u32 prelude_module;     // the module of the declarations that each compile has
     Text output_folder;     // where compiler.output_write writes; empty: no output
+    const Compile_Options *options;
     Collections collections;
     u32 error_count;
     Output *diagnostics;

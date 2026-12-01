@@ -28,7 +28,7 @@ static int usage(void) {
              "       formula measure <file>\n"
              "       formula ir <file> [procedure]\n"
              "       formula build <file>: runs the build program of the file\n"
-             "options, before the command: --collection name=folder, --out folder (the outputs of build)\n");
+             "options, before the command: --collection name=folder, --define NAME=value (for #config), --out folder (the outputs of build)\n");
     return 2;
 }
 
@@ -215,6 +215,17 @@ int formula_main(int argument_count, char **argument_values) {
                 collections->names[collections->count] = (Text){value.bytes, equal};
                 collections->paths[collections->count] = (Text){value.bytes + equal + 1, value.count - equal - 1};
                 collections->count++;
+            }
+        } else if (count == 0 && text_equal(argument, TEXT("--define")) && i + 1 < argument_count) {
+            Text value = text_of_c(argument_values[++i]);
+            u64 equal = 0;
+            while (equal < value.count && value.bytes[equal] != '=') equal++;
+            if (equal == value.count || equal == 0 || command_options.define_count == DEFINE_MOST) {
+                options_ok = false;
+            } else {
+                command_options.define_names[command_options.define_count] = (Text){value.bytes, equal};
+                command_options.define_values[command_options.define_count] = (Text){value.bytes + equal + 1, value.count - equal - 1};
+                command_options.define_count++;
             }
         } else if (count == 0 && text_equal(argument, TEXT("--out")) && i + 1 < argument_count) {
             command_options.output_folder = text_of_c(argument_values[++i]);

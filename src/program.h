@@ -105,6 +105,8 @@ typedef enum Builtin {
     BUILTIN_TRAP,
     BUILTIN_DEBUG_TRAP,
     BUILTIN_SYSCALL,
+    BUILTIN_PTR_OFFSET,
+    BUILTIN_PTR_SUB,
     // base:compiler: run by the interpreter only
     BUILTIN_HOST_WORKSPACE_CREATE,
     BUILTIN_HOST_WORKSPACE_COMPILE,

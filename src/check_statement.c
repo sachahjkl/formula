@@ -559,6 +559,9 @@ static void check_switch(Checker *c, u32 node) {
     Temp scratch = scratch_begin(&c->arena, 1);
     Int128 *seen = ARENA_PUSH_ARRAY(scratch.arena, Int128, 4096);
     u32 seen_count = 0;
+    u32 *seen_variants = ARENA_PUSH_ARRAY(scratch.arena, u32, 4096);
+    u32 seen_variant_count = 0;
+    bool any_range = false;
     for (u32 i = 0; i < clause_count; i++) {
         u32 clause = list_items(s, clauses)[i];
         u32 expressions = s->node_a[clause];
@@ -580,6 +583,7 @@ static void check_switch(Checker *c, u32 node) {
                     if (types->field_types[types->field_firsts[union_type] + v] == variant) found = true;
                 }
                 if (variant != TYPE_INVALID && !found) error_with_type(c, expression, "the union has no variant of this type", variant);
+                if (seen_variant_count < 4096) seen_variants[seen_variant_count++] = variant;
             } else {
                 Operand nil_operand = {MODE_VALUE, TYPE_UNTYPED_NIL, 0};
                 record(c, expression, nil_operand);
@@ -589,6 +593,7 @@ static void check_switch(Checker *c, u32 node) {
         for (u32 j = 0; j < list_count(s, expressions) && tag_ok; j++) {
             u32 expression = list_items(s, expressions)[j];
             if (s->node_kinds[expression] == NODE_RANGE) {
+                any_range = true;
                 Operand low = check_value_of_type(c, s->node_a[expression], tag_type, "the start of the range has the type");
                 Operand high = check_value_of_type(c, s->node_b[expression], tag_type, "the end of the range has the type");
                 if (low.mode != MODE_INVALID && high.mode != MODE_INVALID) {
@@ -627,6 +632,35 @@ static void check_switch(Checker *c, u32 node) {
             check_statement(c, statement);
         }
         scope_close(c, clause_mark);
+    }
+    // A switch on an enumeration or on the type of a union handles each
+    // member or variant, or has a default case, or says #partial.
+    bool partial = (flags & SWITCH_PARTIAL) != 0 || defaults > 0;
+    if (!partial && tag_ok && !any_range && types->kinds[tag_type] == KIND_ENUM) {
+        u32 first = types->field_firsts[tag_type];
+        for (u32 m = 0; m < types->field_counts[tag_type]; m++) {
+            bool handled = false;
+            for (u32 i = 0; i < seen_count && !handled; i++) handled = int128_equal(seen[i], types->field_values[first + m]);
+            if (!handled) {
+                Output *out = c->source->diagnostics;
+                error_at(c, node, "the switch does not handle a member: add a case, a default case, or #partial");
+                output_c(out, "    member: ");
+                output_text(out, types->field_names[first + m]);
+                output_c(out, "\n");
+                break;
+            }
+        }
+    }
+    if (!partial && union_type != TYPE_INVALID) {
+        u32 first = types->field_firsts[union_type];
+        for (u32 v = 0; v < types->field_counts[union_type]; v++) {
+            bool handled = false;
+            for (u32 i = 0; i < seen_variant_count && !handled; i++) handled = seen_variants[i] == types->field_types[first + v];
+            if (!handled) {
+                error_with_type(c, node, "the switch does not handle a variant: add a case, a default case, or #partial; the variant is", types->field_types[first + v]);
+                break;
+            }
+        }
     }
     scratch_end(scratch);
     c->target_count--;

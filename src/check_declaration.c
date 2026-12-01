@@ -283,6 +283,7 @@ static void intrinsics_create(Checker *c) {
             {"volatile_load", BUILTIN_VOLATILE_LOAD}, {"volatile_store", BUILTIN_VOLATILE_STORE},
             {"read_cycle_counter", BUILTIN_READ_CYCLE_COUNTER}, {"x86_cpuid", BUILTIN_CPUID},
             {"trap", BUILTIN_TRAP}, {"debug_trap", BUILTIN_DEBUG_TRAP}, {"syscall", BUILTIN_SYSCALL},
+            {"ptr_offset", BUILTIN_PTR_OFFSET}, {"ptr_sub", BUILTIN_PTR_SUB},
             {"simd_add", BUILTIN_SIMD_ADD},
             {"simd_sub", BUILTIN_SIMD_SUB},
             {"simd_mul", BUILTIN_SIMD_MUL},
@@ -1205,6 +1206,7 @@ bool compile(Arena *arena, Text root, const Compile_Options *options, Output *di
     if (options != NULL) {
         program->source.collections = options->collections;
         program->source.output_folder = options->output_folder;
+        program->source.options = options;
     }
     bool result = source_load(arena, &program->source, root) && check(arena, program) && generate(arena, program);
     return result;

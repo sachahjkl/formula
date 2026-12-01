@@ -538,6 +538,29 @@ static bool fold_integer(Checker *c, u32 node, Token_Kind op, Int128 x, Int128 y
     return ok;
 }
 
+// A type whose values compare with ==: the scalars, strings, and the records
+// and arrays of them. Unions do not: their bytes past the variant are free.
+static bool equality_type(Types *types, u32 type) {
+    Type_Kind kind = (Type_Kind)types->kinds[type];
+    bool result = false;
+    switch (kind) {
+    case KIND_INTEGER: case KIND_FLOAT: case KIND_BOOLEAN: case KIND_ENUM: case KIND_POINTER: case KIND_MULTI_POINTER:
+    case KIND_RAWPTR: case KIND_STRING: case KIND_CSTRING: case KIND_TYPEID: case KIND_PROCEDURE: case KIND_BIT_SET:
+        result = true;
+        break;
+    case KIND_ARRAY:
+        result = equality_type(types, types->elements[type]);
+        break;
+    case KIND_STRUCT:
+        result = !(types->flags[type] & TYPE_FLAG_RAW_UNION);
+        for (u32 i = 0; i < types->field_counts[type] && result; i++) result = equality_type(types, types->field_types[types->field_firsts[type] + i]);
+        break;
+    default:
+        break;
+    }
+    return result;
+}
+
 static Operand check_binary(Checker *c, u32 node, u32 expected) {
     Source *s = c->source;
     Types *types = c->types;
@@ -696,8 +719,13 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
             if (ordered && (kind == KIND_BOOLEAN || kind == KIND_UNTYPED_BOOLEAN || kind == KIND_PROCEDURE || kind == KIND_TYPEID || kind == KIND_BIT_SET || kind == KIND_UNTYPED_NIL)) {
                 comparable = false;
             }
+            // Records and arrays compare with == and != field by field.
+            bool aggregate = (kind == KIND_ARRAY || kind == KIND_STRUCT) && !ordered && equality_type(types, type);
+            if (aggregate) comparable = true;
             if (!comparable) {
                 error_with_type(c, node, "this operator does not compare values of the type", type);
+            } else if (aggregate) {
+                result = value_operand(TYPE_UNTYPED_BOOLEAN);
             } else if (both_constant && k->kinds[left.constant] != CONSTANT_STRING) {
                 int order;
                 if (k->kinds[left.constant] == CONSTANT_FLOAT) {
@@ -1084,6 +1112,26 @@ static Operand check_intrinsic(Checker *c, u32 node, Builtin builtin) {
         }
         break;
     }
+    case BUILTIN_PTR_OFFSET:
+    case BUILTIN_PTR_SUB: {
+        // ptr_offset(p, n): p moved by n elements; ptr_sub(a, b): the elements between them.
+        Operand pointer = count == 2 ? check_expression(c, items[0], TYPE_INVALID) : invalid();
+        Type_Kind kind = pointer.mode != MODE_INVALID ? (Type_Kind)c->types->kinds[pointer.type] : KIND_INVALID;
+        if (count != 2) {
+            error_at(c, node, builtin == BUILTIN_PTR_OFFSET ? "ptr_offset takes a pointer and a count" : "ptr_sub takes two pointers");
+        } else if (kind != KIND_POINTER && kind != KIND_MULTI_POINTER && pointer.mode != MODE_INVALID) {
+            error_with_type(c, items[0], "this intrinsic takes a pointer, not", pointer.type);
+        } else if (pointer.mode != MODE_INVALID) {
+            if (builtin == BUILTIN_PTR_OFFSET) {
+                check_value_of_type(c, items[1], TYPE_INT, "the count has the type");
+                result = value_operand(pointer.type);
+            } else {
+                check_value_of_type(c, items[1], pointer.type, "the second pointer has the type");
+                result = value_operand(TYPE_INT);
+            }
+        }
+        break;
+    }
     case BUILTIN_SYSCALL:
         // syscall(number, arguments...): the system call of Linux, up to 6 arguments.
         if (count < 1 || count > 7) {
@@ -1273,7 +1321,7 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
     case BUILTIN_ATOMIC_AND: case BUILTIN_ATOMIC_OR: case BUILTIN_ATOMIC_XOR: case BUILTIN_ATOMIC_NAND:
     case BUILTIN_ATOMIC_EXCHANGE: case BUILTIN_ATOMIC_CAS: case BUILTIN_ATOMIC_THREAD_FENCE: case BUILTIN_ATOMIC_SIGNAL_FENCE:
     case BUILTIN_VOLATILE_LOAD: case BUILTIN_VOLATILE_STORE: case BUILTIN_READ_CYCLE_COUNTER: case BUILTIN_CPUID:
-    case BUILTIN_TRAP: case BUILTIN_DEBUG_TRAP: case BUILTIN_SYSCALL:
+    case BUILTIN_TRAP: case BUILTIN_DEBUG_TRAP: case BUILTIN_SYSCALL: case BUILTIN_PTR_OFFSET: case BUILTIN_PTR_SUB:
         result = check_intrinsic(c, node, builtin);
         break;
     case BUILTIN_HOST_WORKSPACE_CREATE:
@@ -1985,7 +2033,55 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
     }
     case NODE_DIRECTIVE: {
         Text name = token_text(s, s->node_tokens[node]);
-        if (text_equal(name, TEXT("location")) || text_equal(name, TEXT("caller_location"))) {
+        if (text_equal(name, TEXT("config"))) {
+            // #config(NAME, default): the value of --define NAME=value, else the default.
+            u32 arguments = s->node_a[node];
+            if (arguments == 0 || list_count(s, arguments) != 2 || s->node_kinds[list_items(s, arguments)[0]] != NODE_NAME) {
+                error_at(c, node, "#config takes a name and a default constant");
+            } else {
+                Types *types = c->types;
+                Operand fallback = check_expression(c, list_items(s, arguments)[1], expected);
+                Text key = token_text(s, s->node_tokens[list_items(s, arguments)[0]]);
+                const Compile_Options *options = s->options;
+                Text given = {NULL, 0};
+                bool defined = false;
+                for (u32 i = 0; options != NULL && i < options->define_count; i++) {
+                    if (text_equal(options->define_names[i], key)) {
+                        given = options->define_values[i];
+                        defined = true;
+                    }
+                }
+                if (fallback.mode != MODE_CONSTANT) {
+                    error_at(c, node, "the default of #config is a constant");
+                } else if (!defined) {
+                    result = fallback;
+                } else if (type_is_boolean(types, fallback.type)) {
+                    bool truth = text_equal(given, TEXT("true"));
+                    if (!truth && !text_equal(given, TEXT("false"))) error_at(c, node, "--define gives this name true or false");
+                    result = constant_operand(fallback.type, constant_boolean(c, truth));
+                } else if (type_is_integer(types, fallback.type)) {
+                    Int128 value;
+                    bool negative = given.count > 0 && given.bytes[0] == '-';
+                    Text digits = negative ? (Text){given.bytes + 1, given.count - 1} : given;
+                    if (!integer_literal(digits, &value)) error_at(c, node, "--define gives this name an integer");
+                    if (negative) value = int128_negate(value);
+                    result = constant_operand(fallback.type, constant_integer(c, value));
+                } else if (types->kinds[fallback.type] == KIND_STRING || types->kinds[fallback.type] == KIND_UNTYPED_STRING) {
+                    result = constant_operand(fallback.type, constant_string(c, given));
+                } else {
+                    error_with_type(c, node, "#config takes a boolean, an integer or a string, not", fallback.type);
+                }
+            }
+        } else if (text_equal(name, TEXT("defined"))) {
+            // #defined(name): whether the name is declared where the directive stands.
+            u32 arguments = s->node_a[node];
+            if (arguments == 0 || list_count(s, arguments) != 1 || s->node_kinds[list_items(s, arguments)[0]] != NODE_NAME) {
+                error_at(c, node, "#defined takes a name");
+            } else {
+                bool found = scope_lookup(c, token_text(s, s->node_tokens[list_items(s, arguments)[0]])) != 0;
+                result = constant_operand(TYPE_UNTYPED_BOOLEAN, constant_boolean(c, found));
+            }
+        } else if (text_equal(name, TEXT("location")) || text_equal(name, TEXT("caller_location"))) {
             // A Source_Place: the lowering builds it at the place of the
             // directive, or for #caller_location at the place of the call.
             u32 place = place_type(c);
