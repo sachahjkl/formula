@@ -24,6 +24,7 @@ typedef enum Entity_State {
     ENTITY_UNRESOLVED = 0,
     ENTITY_RESOLVING = 1,
     ENTITY_RESOLVED = 2,
+    ENTITY_WAITING = 3,   // its unit waits on a name: a later round resolves it again
 } Entity_State;
 
 enum {
@@ -130,6 +131,7 @@ typedef enum Builtin {
     BUILTIN_HOST_MESSAGE_DECLARATION,
     BUILTIN_HOST_MESSAGE_PHASE,
     BUILTIN_HOST_WORKSPACE_FAILED,
+    BUILTIN_HOST_MESSAGE_CHECKED,
     BUILTIN_SIMD_ADD,
     BUILTIN_SIMD_SUB,
     BUILTIN_SIMD_MUL,
@@ -300,6 +302,8 @@ bool generate(Arena *arena, Program *program);
 // Loads the root (a file or the folder of a source module) and its imports,
 // checks and generates. Diagnostics go to the output.
 bool compile(Arena *arena, Text root, const Compile_Options *options, Output *diagnostics, Program *program);
+// The first part of compile: the sources of the root, its imports and the added texts.
+bool compile_load(Arena *arena, Text root, const Compile_Options *options, Output *diagnostics, Program *program);
 
 // A name, or module.name: node_entities of the node holds the named entity.
 static inline bool node_names_entity(Program *program, u32 node) {

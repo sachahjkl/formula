@@ -17,6 +17,42 @@ typedef struct Branch_Target {
     bool is_loop;
 } Branch_Target;
 
+// The units of the typecheck (src/md/infrastructure/units.md, layer 3): a
+// declaration of a file, a body, or a directive statement of a file.
+typedef enum Unit_Kind {
+    UNIT_NONE = 0,
+    UNIT_ENTITY,     // the resolution of a declaration of a file: its entity
+    UNIT_BODY,       // the body of a procedure that no other body holds
+    UNIT_STATEMENT,  // a directive statement of a file, as #assert: its node
+} Unit_Kind;
+
+// What a unit waits on: a name that no scope has, or another unit that waits.
+typedef enum Wait_Kind {
+    WAIT_NAME = 0,   // target: the file whose scope lacks the name
+    WAIT_ENTITY,     // target: the entity
+    WAIT_BODY,       // target: the procedure
+} Wait_Kind;
+
+// One wait of a unit. A unit can hold many; a unit that checks again drops them.
+typedef struct Wait {
+    u8 unit_kind;    // UNIT_NONE: the wait was dropped
+    u8 kind;
+    u32 unit;
+    u32 unit_file;   // the file of a statement unit
+    u32 target;
+    Text name;
+    u32 place;       // an offset in the text of the unit, for the declaration that holds it
+} Wait;
+
+// The unit around the code that is checked, saved when another unit starts inside it.
+typedef struct Unit_Save {
+    u8 kind;
+    u32 unit;
+    u32 file;
+    bool waits;
+    Output *diagnostics;
+} Unit_Save;
+
 typedef struct Checker {
     Arena *arena;
     Program *program;
@@ -80,6 +116,25 @@ typedef struct Checker {
     u32 constant_next;
     u32 constant_limit;
     U32_Array *context_calls; // where context_call writes
+
+    // The units and their waits. With waits_enabled (the rounds of the
+    // messages of a workspace), a missing name makes the unit wait instead of
+    // failing: the unit checks again when a round declares the name.
+    bool waits_enabled;
+    u8 unit_kind;
+    u32 unit;
+    u32 unit_file;
+    bool unit_waits;          // the unit waits: its diagnostics go to discard
+    Output discard;
+    u8 *procedure_waiting;    // for each procedure: its body waits
+    Wait *waits;
+    u32 wait_count;
+    u32 wait_capacity;
+    U32_Array statement_rechecks; // pairs: node, file of the statements that check again
+    u32 units_checked;        // the units that the last round checked
+    bool rechecking;          // a round checks units again: a literal takes its procedure back
+    u32 module_scope_count;   // the source modules that have a scope
+    u32 file_list_done;       // the lists of file_lists whose statements are checked
 } Checker;
 
 // Diagnostics. Each one names the place of the token of the node.
@@ -155,6 +210,32 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
 u32 instantiate_record(Checker *c, u32 call, u32 entity);
 void snapshot_take(Checker *c, u32 procedure);
 void check_record_instance(Checker *c, u32 node, u32 type);
+
+// Units and waits (check_unit.c).
+Unit_Save unit_enter(Checker *c, Unit_Kind kind, u32 unit, u32 file);
+void unit_leave(Checker *c, Unit_Save saved);
+// The unit that is checked waits: on a name of the scope of the file, on an
+// entity or on a body. The node, or 0, places the wait in the unit's text.
+void unit_wait(Checker *c, Wait_Kind kind, u32 target, Text name, u32 node);
+// A body as a unit: it waits on the declaration of its procedure when that one waits.
+void check_body_unit(Checker *c, u32 procedure);
+void check_statement_unit(Checker *c, u32 node, u32 file);
+// The waiting units whose waits a round satisfies, made ready to check again
+// (all of them with every): their entities unresolved, their bodies not done.
+void units_wake(Checker *c, bool every);
+bool units_waiting(Checker *c);
+// A declaration whose text holds a wait: its Typechecked message waits.
+bool declaration_waits(Checker *c, u32 entity);
+
+// The check in rounds (check_declaration.c). check is check_begin then
+// check_end. With waits, a round leaves its waiting units; check_continue
+// adds texts to the root module and checks their units and the waiting units
+// that they wake; check_fail_waits checks the waiting units again with no
+// waits, so their names give their diagnostics.
+Checker *check_begin(Arena *arena, Program *program, bool waits);
+void check_continue(Checker *c, const Text *texts, u32 count);
+void check_fail_waits(Checker *c);
+bool check_end(Checker *c);
 
 // Procedures.
 u32 procedure_register(Checker *c, u32 node, u32 entity, u32 type);

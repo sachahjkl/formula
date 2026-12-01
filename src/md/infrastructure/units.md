@@ -6,7 +6,7 @@ The typecheck by units of [compiler_architecture.md](compiler_architecture.md), 
 
 - **Bodies check speculatively on the jobs** ([compiler_architecture.md](compiler_architecture.md), "The parallel check of bodies"): a body that writes shared state fails and checks again on one thread.
 - **The declarations of the files resolve on one thread**, in the order of the entities, each one resolving the ones it reads first. On the corpus: 61 to 92 ms, and the scopes of the files 35 to 51 ms.
-- **A missing name is an error.** The messages of a workspace wait on it by rounds: each round checks the whole module again from the sources ([../features/metaprogramming.md](../features/metaprogramming.md), "A missing name waits").
+- **A missing name is a wait in a workspace that gives messages**, and an error in a plain compile. A round checks only its new units and the units that it wakes ([../features/metaprogramming.md](../features/metaprogramming.md), "A missing name waits"; "The state of layer 3").
 
 ## The problem that decides the form
 
@@ -36,9 +36,20 @@ The typecheck by units of [compiler_architecture.md](compiler_architecture.md), 
 - **It was slower**: the jobs took 49 ms on 16 threads (215 ms on one), but the join, on one thread, took about 150 ms: for each unit it interns its signature again (the pending procedure type that each unit made of its own), gives its procedure its index and rewrites its facts. The check went from 143 to 231 ms to 301 to 500 ms on 16 threads. The resolution of one declaration on one thread is about 300 ns, the cost of the join of one unit.
 - **What would change it**: a join that costs less than a resolution, so signatures that pend once for a shape and not once for each unit; and claims of many jobs at a time (the counter of 230,769 small jobs was 5.6% of the profile). Until a program measures the resolution above a tenth of its build, the declarations stay on one thread, and the units of layer 3 wait on names there.
 
+## The state of layer 3
+
+- **The check stays between the rounds.** `check` is `check_begin` then `check_end` (`src/check_declaration.c`); a workspace that gives messages keeps its `Checker` in its arena, calls `check_continue` for the texts of each round, and `check_end` and the code once, after the last round. A plain compile has no waits, and its output bytes are the ones of the compiler before the layer.
+- **The units** (`src/check_unit.c`): the resolution of a declaration of a file, the body of a procedure that no other body holds, and a directive statement of a file. A nested literal, a local declaration and an instance are parts of the unit around them. A unit that waits leaves its declaration `ENTITY_WAITING` or its body `procedure_waiting`; a unit that reads it waits on it, and the unit around a nested unit that waits waits on it.
+- **A wait** holds its unit, its target (a name and the file whose scope lacks it, an entity or a body) and a place in the text of its unit. The place decides which declaration has no Typechecked message yet.
+- **The wake of a round**: a unit is ready when each of its waits is a name that the scope of its file has now, or a unit that is ready, until no unit becomes ready. A ready declaration returns to unresolved, a ready body to not done; then the round resolves the declarations that are unresolved, checks the statements that woke and the new ones, and checks the bodies that are not done, in the order of the first check, on one thread.
+- **What a unit that checks again keeps**: a record keeps its type, because a unit read it while it waited; a procedure literal takes back the procedure that its first check registered (`procedure_register` while `rechecking`), so no copy of a procedure stays. Its entities, constants and the types of its first check stay unused.
+- **The speculation**: a missing name or a read of a waiting declaration fails the speculation of a body, as a diagnostic does; the body then checks on one thread, where it waits. A body whose declaration waits does not speculate.
+- **The test**: `tests/messages_wait.fm` reads `message_checked`: the first round checks 15 units (the module and its prelude), the second 2 (the added `MISSING` and the body that waited on it).
+- **With no addition**, the waiting units check again with no waits, so the diagnostics are the ones of a plain compile of the same sources.
+
 ## The layers
 
 1. **Done: pending types and fields for the bodies.** A speculative body that makes a type passes; the join interns its types and rewrites its facts. Test: bodies that each make types of their own (pointers, slices, arrays of their own shapes) pass the speculation, and the bytes are the same at 1 and 16 threads and under shuffled schedules.
 2. **Refused for now: the declarations as units in waves**, with pending procedures. Measured (see "The measure of layer 2").
-3. **A missing name as a wait**, and the rounds of the messages replaced by the units that wait. Test: `tests/messages_wait.fm` with no check of the whole module again; a count of the units that each round checks.
+3. **Done: a missing name as a wait**, and the rounds of the messages replaced by the units that wait (see "The state of layer 3"). Test: `tests/messages_wait.fm` with no check of the whole module again; a count of the units that each round checks.
 4. **The checker that yields in place**, if the measure of layer 2 asks for it.

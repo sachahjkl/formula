@@ -903,9 +903,12 @@ static Operand check_name(Checker *c, u32 node) {
     if (text_equal(name, TEXT("_"))) {
         error_at(c, node, "_ is no value: it only takes values in an assignment");
         record(c, node, result);
+    } else if (found == 0 && c->waits_enabled && !c->speculative && c->unit_kind != UNIT_NONE) {
+        // A later round of the build program may declare it.
+        unit_wait(c, WAIT_NAME, c->current_file, name, node);
+        record(c, node, result);
     } else if (found == 0) {
         error_at(c, node, "this name is not declared");
-        if (!c->speculative) s->waits++;
         suggest_name(c, name);
         record(c, node, result);
     } else {
@@ -1324,6 +1327,7 @@ static Operand check_host(Checker *c, u32 node, Builtin builtin) {
         "ii",    // message_declaration(w) -> int
         "ii",    // message_phase(w) -> int: 1 Typechecked_All, 2 Generated_All
         "ib",    // workspace_failed(w) -> bool
+        "ii",    // message_checked(w) -> int: the units that the last round checked
     };
     const char *signature = signatures[builtin - BUILTIN_HOST_WORKSPACE_CREATE];
     u32 length = 0;
@@ -1392,6 +1396,7 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
     case BUILTIN_HOST_MESSAGE_DECLARATION:
     case BUILTIN_HOST_MESSAGE_PHASE:
     case BUILTIN_HOST_WORKSPACE_FAILED:
+    case BUILTIN_HOST_MESSAGE_CHECKED:
         result = check_host(c, node, builtin);
         break;
     case BUILTIN_SIMD_ADD: case BUILTIN_SIMD_SUB: case BUILTIN_SIMD_MUL: case BUILTIN_SIMD_DIV: case BUILTIN_SIMD_REM:

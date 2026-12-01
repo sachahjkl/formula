@@ -94,7 +94,6 @@ static bool is_word_byte(u8 c) {
 }
 
 void diagnostic_begin(Source *source, u32 offset, const char *message) {
-    if (source->error_offset_count < ERROR_OFFSETS_MOST) source->error_offsets[source->error_offset_count++] = offset;
     // The line and the column are counted only for a diagnostic, which is rare.
     u32 file;
     u32 line;

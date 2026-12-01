@@ -40,28 +40,29 @@ void error_at(Checker *c, u32 node, const char *message) {
     if (c->speculative) {
         // A diagnostic is written in the order of the procedures: on one thread.
         speculation_fail();
-        return;
+    } else if (!c->unit_waits) {
+        // A unit that waits checks again later: what it says now may come from its wait.
+        u32 token = node_start(s, node);
+        diagnostic_begin(s, s->token_starts[token], message);
+        diagnostic_end(s, s->token_starts[token], node_end(s, node));
+        s->error_count++;
     }
-    u32 token = node_start(s, node);
-    diagnostic_begin(s, s->token_starts[token], message);
-    diagnostic_end(s, s->token_starts[token], node_end(s, node));
-    s->error_count++;
 }
 
 void error_with_type(Checker *c, u32 node, const char *message, u32 type) {
     Source *s = c->source;
     if (c->speculative) {
         speculation_fail();
-        return;
+    } else if (!c->unit_waits) {
+        u32 token = node_start(s, node);
+        u32 offset = s->token_starts[token];
+        // The message, then the type: "message: ^i32".
+        diagnostic_begin(s, offset, message);
+        output_c(s->diagnostics, ": ");
+        type_print(c->types, type, s->diagnostics);
+        diagnostic_end(s, offset, node_end(s, node));
+        s->error_count++;
     }
-    u32 token = node_start(s, node);
-    u32 offset = s->token_starts[token];
-    // The message, then the type: "message: ^i32".
-    diagnostic_begin(s, offset, message);
-    output_c(s->diagnostics, ": ");
-    type_print(c->types, type, s->diagnostics);
-    diagnostic_end(s, offset, node_end(s, node));
-    s->error_count++;
 }
 
 #define NAME_DISTANCE_LONGEST 64
@@ -410,6 +411,7 @@ static void compiler_module_create(Checker *c, u32 module) {
         {"message_declaration", BUILTIN_HOST_MESSAGE_DECLARATION},
         {"message_phase", BUILTIN_HOST_MESSAGE_PHASE},
         {"workspace_failed", BUILTIN_HOST_WORKSPACE_FAILED},
+        {"message_checked", BUILTIN_HOST_MESSAGE_CHECKED},
     };
     c->module_capacities[module] = 64;
     c->module_slots[module] = ARENA_PUSH_ARRAY(c->arena, u32, 64);
@@ -422,9 +424,9 @@ static void compiler_module_create(Checker *c, u32 module) {
 }
 
 // The scope of the source module "base:intrinsics": built-in procedures.
-static void intrinsics_create(Checker *c) {
+static void intrinsics_create(Checker *c, u32 first) {
     Source *s = c->source;
-    for (u32 module = 0; module < s->module_count; module++) {
+    for (u32 module = first; module < s->module_count; module++) {
         if (!s->module_intrinsic[module]) continue;
         if (text_equal(s->module_paths[module], TEXT("base:compiler"))) {
             compiler_module_create(c, module);
@@ -529,8 +531,29 @@ static void intrinsics_create(Checker *c) {
 
 u32 procedure_register(Checker *c, u32 node, u32 entity, u32 type) {
     Program *program = c->program;
-    u32 result;
-    if (c->speculative) {
+    u32 result = NO_PROCEDURE;
+    if (c->rechecking && !c->speculative) {
+        // A unit that checks again after a wait: a literal takes back the
+        // procedure that its first check made, so no copy of it stays. Its
+        // node names it; a local constant has a new entity at each check.
+        // The instances of a polymorphic procedure share its node: each one
+        // is new, and its key finds an old one before this.
+        bool instance = entity != 0 && (program->entities.flags[entity] & ENTITY_POLYMORPHIC) != 0;
+        for (u32 p = program->procedure_count; p > 0 && result == NO_PROCEDURE && !instance; p--) {
+            if (program->procedure_nodes[p - 1] == node && program->procedure_snapshots[p - 1] == NULL) result = p - 1;
+        }
+        if (result != NO_PROCEDURE) {
+            c->procedure_done[result] = 0;
+            c->procedure_complete[result] = 0;
+            c->procedure_waiting[result] = 0;
+            program->procedure_imports[result] = 0;
+            program->procedure_context_uses[result] = 0;
+            program->procedure_context_pushes[result] = 0;
+        }
+    }
+    if (result != NO_PROCEDURE) {
+        // Taken back.
+    } else if (c->speculative) {
         speculation_fail();
         result = program->procedure_capacity - 1;
     } else {
@@ -938,11 +961,18 @@ void resolve_entity(Checker *c, u32 entity) {
     } else if (c->speculative && !entity_owned(c, entity)) {
         // A declaration that another body or the file owns: one thread resolves it.
         speculation_fail();
+    } else if (e->states[entity] == ENTITY_WAITING) {
+        // Its unit waits on a name: the unit that reads it waits on it.
+        unit_wait(c, WAIT_ENTITY, entity, (Text){NULL, 0}, 0);
     } else if (e->states[entity] == ENTITY_RESOLVING) {
         error_at(c, e->nodes[entity], "this declaration depends on itself");
         e->types[entity] = TYPE_INVALID;
         e->states[entity] = ENTITY_RESOLVED;
     } else {
+        // A declaration of a file is a unit of its own; a local one is a part of its body.
+        bool global = (e->flags[entity] & ENTITY_GLOBAL) != 0;
+        Unit_Save saved = {0};
+        if (global) saved = unit_enter(c, UNIT_ENTITY, entity, 0);
         e->states[entity] = ENTITY_RESOLVING;
         u32 declaration = e->nodes[entity];
         u32 declaration_record = s->node_a[declaration];
@@ -1002,8 +1032,10 @@ void resolve_entity(Checker *c, u32 entity) {
                 record(c, inner, operand);
             } else if (kind == NODE_STRUCT_TYPE || kind == NODE_UNION_TYPE) {
                 // The type exists before its fields, so a field can point to it.
+                // A declaration that checks again after a wait keeps its type:
+                // a unit that read it during the wait holds its index.
                 e->kinds[entity] = ENTITY_TYPE;
-                u32 type = type_new(c->types, kind == NODE_STRUCT_TYPE ? KIND_STRUCT : KIND_UNION);
+                u32 type = e->types[entity] != TYPE_INVALID ? e->types[entity] : type_new(c->types, kind == NODE_STRUCT_TYPE ? KIND_STRUCT : KIND_UNION);
                 c->types->names[type] = e->names[entity];
                 e->types[entity] = type;
                 e->states[entity] = ENTITY_RESOLVED;
@@ -1058,6 +1090,7 @@ void resolve_entity(Checker *c, u32 entity) {
             c->current_file = saved_file;
         }
         e->states[entity] = ENTITY_RESOLVED;
+        if (global) unit_leave(c, saved);
     }
 }
 
@@ -1168,16 +1201,35 @@ static void file_level_expand(Checker *c, u32 file, u32 list) {
     }
 }
 
-static void file_level(Checker *c) {
+// The files from the first one: the first check, or the texts that a round adds.
+static void file_level(Checker *c, u32 first) {
     Source *s = c->source;
     u32 initial = s->file_count;
-    for (u32 file = 0; file < initial; file++) {
+    u32 first_list = c->file_lists.count;
+    for (u32 file = first; file < initial; file++) {
         c->file_import_firsts[file] = c->imports.count;
         collect_list(c, file, s->node_a[s->file_roots[file]]);
         c->file_import_counts[file] = c->imports.count - c->file_import_firsts[file];
         file_lists_push(c, file, s->node_a[s->file_roots[file]]);
     }
-    for (u32 i = 0; i < c->file_lists.count; i += 2) file_level_expand(c, c->file_lists.items[i], c->file_lists.items[i + 1]);
+    for (u32 i = first_list; i < c->file_lists.count; i += 2) file_level_expand(c, c->file_lists.items[i], c->file_lists.items[i + 1]);
+}
+
+// The scopes of the source modules from the first one that has none, sized
+// from their declarations.
+static void module_scopes_create(Checker *c) {
+    Source *s = c->source;
+    u32 first = c->module_scope_count;
+    for (u32 file = 0; file < s->file_count; file++) {
+        if (s->file_modules[file] >= first) c->module_capacities[s->file_modules[file]] += list_count(s, s->node_a[s->file_roots[file]]) * 4;
+    }
+    for (u32 module = first; module < s->module_count; module++) {
+        u32 capacity = 64;
+        while (capacity < c->module_capacities[module]) capacity *= 2;
+        c->module_capacities[module] = capacity;
+        c->module_slots[module] = ARENA_PUSH_ARRAY(c->arena, u32, capacity);
+    }
+    c->module_scope_count = s->module_count;
 }
 
 // The flags of the attributes that the compiler acts on. The others stay on
@@ -1420,7 +1472,10 @@ static void bodies_speculate(Checker *c) {
     u32 count = 0;
     for (u32 p = 0; p < total; p++) {
         bool literal = s->node_kinds[program->procedure_nodes[p]] == NODE_PROCEDURE;
-        if (!c->procedure_done[p] && !program->procedure_imports[p] && program->procedure_snapshots[p] == NULL && literal) work->procedures[count++] = p;
+        // A body whose declaration waits waits with it, on one thread.
+        u32 entity = program->procedure_entities[p];
+        bool waits = entity != 0 && e->states[entity] == ENTITY_WAITING;
+        if (!c->procedure_done[p] && !program->procedure_imports[p] && program->procedure_snapshots[p] == NULL && literal && !waits) work->procedures[count++] = p;
     }
     work->entity_starts = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
     work->entity_limits = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
@@ -1492,16 +1547,95 @@ static void bodies_speculate(Checker *c) {
         }
         // The context calls of the bodies that passed, in the order of the procedures.
         for (u32 i = 0; i < count; i++) {
+            if (!work->failed[i]) c->units_checked++;
             U32_Array *calls = &work->calls[work->call_workers[i]];
             for (u32 j = work->call_firsts[i]; j < work->call_ends[i]; j++) u32_array_push(c->arena, &program->context_calls, calls->items[j]);
         }
     }
 }
 
+// The units that no check has done, in the order of the first check: the
+// declarations of the files, then the directive statements of the lists from
+// c->file_list_done and the statements that wake, then the bodies.
+static void units_check(Checker *c, bool speculate) {
+    Program *program = c->program;
+    Source *s = c->source;
+    Entities *e = &program->entities;
+    // Each declaration of the file, in the order of the source; each one
+    // resolves the ones it reads first.
+    for (u32 entity = 0; entity < e->count; entity++) {
+        if ((e->flags[entity] & ENTITY_GLOBAL) && e->states[entity] == ENTITY_UNRESOLVED) resolve_entity(c, entity);
+    }
+    // The directive statements, as #assert: the ones that waited, then the
+    // ones of the new lists.
+    for (u32 i = 0; i + 1 < c->statement_rechecks.count; i += 2) check_statement_unit(c, c->statement_rechecks.items[i], c->statement_rechecks.items[i + 1]);
+    c->statement_rechecks.count = 0;
+    for (u32 at = c->file_list_done; at < c->file_lists.count; at += 2) {
+        u32 file = c->file_lists.items[at];
+        u32 declarations = c->file_lists.items[at + 1];
+        for (u32 i = 0; i < list_count(s, declarations); i++) {
+            u32 node = list_items(s, declarations)[i];
+            bool added = s->node_kinds[node] == NODE_EXPRESSION_STATEMENT && s->node_kinds[s->node_a[node]] == NODE_TAGGED &&
+                         text_equal(token_text(s, s->node_tokens[s->node_a[node]]), TEXT("add_context"));
+            if (s->node_kinds[node] == NODE_EXPRESSION_STATEMENT && !added && !is_insert(s, node)) check_statement_unit(c, node, file);
+        }
+    }
+    c->file_list_done = c->file_lists.count;
+    // The bodies, after every declaration of the file has its type: first a
+    // speculative check of each on the threads, then the ones that it could
+    // not finish on this thread, in their order. A body can register nested
+    // procedures, which this loop reaches too.
+    if (speculate) bodies_speculate(c);
+    for (u32 p = 0; p < program->procedure_count; p++) {
+        if (!c->procedure_done[p]) check_body_unit(c, p);
+    }
+}
+
+void check_continue(Checker *c, const Text *texts, u32 count) {
+    Source *s = c->source;
+    c->units_checked = 0;
+    u32 first_file = s->file_count;
+    bool ok = true;
+    for (u32 i = 0; i < count && ok; i++) ok = source_add_root_text(c->arena, s, texts[i]) != FILE_MOST;
+    if (ok) {
+        // The new modules that the imports of the texts load, then the
+        // declarations of the texts in the scopes.
+        u32 first_module = c->module_scope_count;
+        module_scopes_create(c);
+        intrinsics_create(c, first_module);
+        file_level(c, first_file);
+        c->rechecking = true;
+        units_wake(c, false);
+        units_check(c, false);
+        c->rechecking = false;
+    }
+}
+
+void check_fail_waits(Checker *c) {
+    // No round declares their names: with no waits, the units give their diagnostics.
+    c->waits_enabled = false;
+    c->rechecking = true;
+    units_wake(c, true);
+    units_check(c, false);
+    c->rechecking = false;
+}
+
+bool check_end(Checker *c) {
+    context_close(c);
+    interpreter_destroy(c);
+    bool result = c->source->error_count == 0;
+    return result;
+}
+
 bool check(Arena *arena, Program *program) {
-    Checker checker = {0};
-    Checker *c = &checker;
+    bool result = check_end(check_begin(arena, program, false));
+    return result;
+}
+
+Checker *check_begin(Arena *arena, Program *program, bool waits) {
+    Checker *c = ARENA_PUSH_ARRAY(arena, Checker, 1);
     c->arena = arena;
+    c->waits_enabled = waits;
     c->program = program;
     c->source = &program->source;
     c->types = &program->types;
@@ -1555,19 +1689,14 @@ bool check(Arena *arena, Program *program) {
     program->procedure_context_uses = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
     program->procedure_context_pushes = ARENA_PUSH_ARRAY(arena, u8, PROCEDURE_CAPACITY);
 
-    // The scope of each source module, sized from its declarations.
-    c->module_slots = ARENA_PUSH_ARRAY(arena, u32 *, s->module_count);
-    c->module_capacities = ARENA_PUSH_ARRAY(arena, u32, s->module_count);
+    // The scope of each source module, sized from its declarations. A later
+    // round can load more modules.
+    c->module_slots = ARENA_PUSH_ARRAY(arena, u32 *, MODULE_MOST);
+    c->module_capacities = ARENA_PUSH_ARRAY(arena, u32, MODULE_MOST);
     c->file_import_firsts = ARENA_PUSH_ARRAY(arena, u32, FILE_MOST);
     c->file_import_counts = ARENA_PUSH_ARRAY(arena, u32, FILE_MOST);
-    c->module_counts = ARENA_PUSH_ARRAY(arena, u32, s->module_count);
-    for (u32 file = 0; file < s->file_count; file++) c->module_capacities[s->file_modules[file]] += list_count(s, s->node_a[s->file_roots[file]]) * 4;
-    for (u32 module = 0; module < s->module_count; module++) {
-        u32 capacity = 64;
-        while (capacity < c->module_capacities[module]) capacity *= 2;
-        c->module_capacities[module] = capacity;
-        c->module_slots[module] = ARENA_PUSH_ARRAY(arena, u32, capacity);
-    }
+    c->module_counts = ARENA_PUSH_ARRAY(arena, u32, MODULE_MOST);
+    module_scopes_create(c);
     c->universe_capacity = 128;
     c->universe_slots = ARENA_PUSH_ARRAY(arena, u32, c->universe_capacity);
     c->local_capacity = LOCAL_CAPACITY;
@@ -1576,12 +1705,13 @@ bool check(Arena *arena, Program *program) {
     c->diagnostics = s->diagnostics;
     c->procedure_done = ARENA_PUSH_ARRAY(arena, u8, PROCEDURE_CAPACITY);
     c->procedure_complete = ARENA_PUSH_ARRAY(arena, u8, PROCEDURE_CAPACITY);
+    c->procedure_waiting = ARENA_PUSH_ARRAY(arena, u8, PROCEDURE_CAPACITY);
     c->node_broken = ARENA_PUSH_ARRAY(arena, u8, room);
 
     data_create(arena, program);
     universe_create(c);
-    intrinsics_create(c);
-    file_level(c);
+    intrinsics_create(c, 0);
+    file_level(c, 0);
     context_create(c);
     // bounds_failed has its procedure before any #run lowers a bounds check.
     program->bounds_failed_procedure = NO_PROCEDURE;
@@ -1590,35 +1720,8 @@ bool check(Arena *arena, Program *program) {
         resolve_entity(c, bounds - 1);
         program->bounds_failed_procedure = e->procedures[bounds - 1];
     }
-    // Each declaration of the file, in the order of the source; each one
-    // resolves the ones it reads first.
-    for (u32 entity = 0; entity < e->count; entity++) {
-        if (e->flags[entity] & ENTITY_GLOBAL) resolve_entity(c, entity);
-    }
-    // The directive statements of each file, as #assert.
-    for (u32 at = 0; at < c->file_lists.count; at += 2) {
-        u32 file = c->file_lists.items[at];
-        c->current_file = file;
-        u32 declarations = c->file_lists.items[at + 1];
-        for (u32 i = 0; i < list_count(s, declarations); i++) {
-            u32 node = list_items(s, declarations)[i];
-            bool added = s->node_kinds[node] == NODE_EXPRESSION_STATEMENT && s->node_kinds[s->node_a[node]] == NODE_TAGGED &&
-                         text_equal(token_text(s, s->node_tokens[s->node_a[node]]), TEXT("add_context"));
-            if (s->node_kinds[node] == NODE_EXPRESSION_STATEMENT && !added && !is_insert(s, node)) check_expression(c, s->node_a[node], TYPE_INVALID);
-        }
-    }
-    // The bodies, after every declaration of the file has its type: first a
-    // speculative check of each on the threads, then the ones that it could
-    // not finish on this thread, in their order. A body can register nested
-    // procedures, which this loop reaches too.
-    bodies_speculate(c);
-    for (u32 p = 0; p < program->procedure_count; p++) {
-        if (!c->procedure_done[p]) check_procedure_body(c, p);
-    }
-    context_close(c);
-    interpreter_destroy(c);
-    bool result = s->error_count == 0;
-    return result;
+    units_check(c, true);
+    return c;
 }
 
 u32 procedure_find(Program *program, Text name) {
@@ -1642,6 +1745,13 @@ Text procedure_name(Program *program, u32 procedure) {
 }
 
 bool compile(Arena *arena, Text root, const Compile_Options *options, Output *diagnostics, Program *program) {
+    bool result = compile_load(arena, root, options, diagnostics, program);
+    result = result && check(arena, program);
+    if (result && (options == NULL || !options->check_only)) result = generate(arena, program);
+    return result;
+}
+
+bool compile_load(Arena *arena, Text root, const Compile_Options *options, Output *diagnostics, Program *program) {
     memset(program, 0, sizeof(*program));
     source_create(arena, &program->source, diagnostics);
     if (options != NULL) {
@@ -1654,7 +1764,5 @@ bool compile(Arena *arena, Text root, const Compile_Options *options, Output *di
     for (u32 i = 0; result && options != NULL && i < options->added_count; i++) {
         result = source_add_root_text(arena, &program->source, options->added_texts[i]) != FILE_MOST;
     }
-    result = result && check(arena, program);
-    if (result && (options == NULL || !options->check_only)) result = generate(arena, program);
     return result;
 }
