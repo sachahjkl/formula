@@ -14,18 +14,12 @@ void error_with_type(Checker *c, u32 node, const char *message, u32 type) {
     Source *s = c->source;
     u32 offset = s->token_starts[s->node_tokens[node]];
     // The message, then the type: "message: ^i32".
-    u32 line = 1;
-    u32 column = 1;
-    for (u32 i = 0; i < offset && i < s->text.count; i++) {
-        if (s->text.bytes[i] == '\n') {
-            line++;
-            column = 1;
-        } else {
-            column++;
-        }
-    }
+    u32 file;
+    u32 line;
+    u32 column;
+    source_place(s, offset, &file, &line, &column);
     Output *out = s->diagnostics;
-    output_text(out, s->path);
+    output_text(out, s->file_paths[file]);
     output_c(out, ":");
     output_u64(out, line);
     output_c(out, ":");
@@ -128,14 +122,26 @@ static u32 table_find(Checker *c, u32 *slots, u32 capacity, Text name) {
     return result;
 }
 
-// Gives the entity + 1, or 0.
+u32 module_lookup(Checker *c, u32 module, Text name) {
+    u32 result = 0;
+    if (c->module_capacities[module] > 0) result = table_find(c, c->module_slots[module], c->module_capacities[module], name);
+    return result;
+}
+
+// Gives the entity + 1, or 0: the locals, the imports of the file, its
+// source module, then the language.
 u32 scope_lookup(Checker *c, Text name) {
     u32 result = 0;
     for (u32 i = c->local_count; i > 0 && result == 0; i--) {
         u32 entity = c->locals[i - 1];
         if (text_equal(c->program->entities.names[entity], name)) result = entity + 1;
     }
-    if (result == 0) result = table_find(c, c->file_slots, c->file_capacity, name);
+    u32 file = c->current_file;
+    for (u32 i = 0; i < c->file_import_counts[file] && result == 0; i++) {
+        u32 entity = c->imports.items[c->file_import_firsts[file] + i];
+        if (text_equal(c->program->entities.names[entity], name)) result = entity + 1;
+    }
+    if (result == 0) result = module_lookup(c, c->source->file_modules[file], name);
     if (result == 0) result = table_find(c, c->universe_slots, c->universe_capacity, name);
     return result;
 }
@@ -197,6 +203,36 @@ static void universe_create(Checker *c) {
         {"assert", BUILTIN_ASSERT}, {"panic", BUILTIN_PANIC}, {"unreachable", BUILTIN_UNREACHABLE},
     };
     for (u32 i = 0; i < COUNT_OF(builtins); i++) universe_add(c, ENTITY_BUILTIN, builtins[i].name, TYPE_INVALID, 0, builtins[i].builtin);
+}
+
+// The scope of the source module "base:intrinsics": built-in procedures.
+static void intrinsics_create(Checker *c) {
+    Source *s = c->source;
+    for (u32 module = 0; module < s->module_count; module++) {
+        if (!s->module_intrinsic[module]) continue;
+        static const struct {
+            const char *name;
+            Builtin builtin;
+        } intrinsics[] = {
+            {"type_is_integer", BUILTIN_TYPE_IS_INTEGER},
+            {"type_is_numeric", BUILTIN_TYPE_IS_NUMERIC},
+            {"type_is_float", BUILTIN_TYPE_IS_FLOAT},
+            {"type_is_unsigned", BUILTIN_TYPE_IS_UNSIGNED},
+            {"type_is_enum", BUILTIN_TYPE_IS_ENUM},
+            {"type_is_struct", BUILTIN_TYPE_IS_STRUCT},
+            {"type_is_simd_vector", BUILTIN_TYPE_IS_SIMD_VECTOR},
+            {"type_is_simple_compare", BUILTIN_TYPE_IS_SIMPLE_COMPARE},
+            {"type_struct_has_implicit_padding", BUILTIN_TYPE_STRUCT_HAS_IMPLICIT_PADDING},
+        };
+        c->module_capacities[module] = 128;
+        c->module_slots[module] = ARENA_PUSH_ARRAY(c->arena, u32, 128);
+        for (u32 i = 0; i < COUNT_OF(intrinsics); i++) {
+            u32 entity = entity_add(c, ENTITY_BUILTIN, text_of_c(intrinsics[i].name), 0);
+            c->program->entities.states[entity] = ENTITY_RESOLVED;
+            c->program->entities.procedures[entity] = intrinsics[i].builtin;
+            table_insert(c, c->module_slots[module], 128, entity);
+        }
+    }
 }
 
 u32 procedure_register(Checker *c, u32 node, u32 entity, u32 type) {
@@ -562,7 +598,7 @@ bool constant_tree(Checker *c, u32 node) {
             u32 value = s->node_kinds[item] == NODE_FIELD_VALUE ? s->node_b[item] : item;
             if (!constant_tree(c, value)) result = false;
         }
-    } else if (s->node_kinds[node] == NODE_NAME) {
+    } else if (node_names_entity(program, node)) {
         u32 entity = program->node_entities[node];
         result = program->entities.kinds[entity] == ENTITY_CONSTANT;
     }
@@ -592,9 +628,11 @@ void resolve_entity(Checker *c, u32 entity) {
         // locals of the procedure that asked.
         u32 saved_local_count = c->local_count;
         u32 saved_first_local = c->procedure_first_local;
+        u32 saved_file = c->current_file;
         if (e->flags[entity] & ENTITY_GLOBAL) {
             c->local_count = 0;
             c->procedure_first_local = 0;
+            c->current_file = file_of_node(s, declaration);
         }
         if (flags & DECLARATION_CONSTANT) {
             u32 inner = value;
@@ -679,14 +717,17 @@ void resolve_entity(Checker *c, u32 entity) {
         if (e->flags[entity] & ENTITY_GLOBAL) {
             c->local_count = saved_local_count;
             c->procedure_first_local = saved_first_local;
+            c->current_file = saved_file;
         }
         e->states[entity] = ENTITY_RESOLVED;
     }
 }
 
-static void collect_file(Checker *c) {
+static void collect_file(Checker *c, u32 file) {
     Source *s = c->source;
-    u32 declarations = s->node_a[s->root];
+    u32 module = s->file_modules[file];
+    u32 declarations = s->node_a[s->file_roots[file]];
+    c->file_import_firsts[file] = c->imports.count;
     for (u32 i = 0; i < list_count(s, declarations); i++) {
         u32 node = list_items(s, declarations)[i];
         Node_Kind kind = (Node_Kind)s->node_kinds[node];
@@ -707,14 +748,33 @@ static void collect_file(Checker *c) {
                 c->program->entities.value_indexes[entity] = n;
                 c->program->entities.flags[entity] |= ENTITY_GLOBAL;
                 c->program->node_entities[name_node] = entity;
-                if (!table_insert(c, c->file_slots, c->file_capacity, entity)) error_at(c, name_node, "a declaration has this name already");
+                if (!table_insert(c, c->module_slots[module], c->module_capacities[module], entity)) error_at(c, name_node, "a declaration of this source module has this name already");
             }
         } else if (kind == NODE_IMPORT) {
-            error_at(c, node, "imports come with the source modules of this compiler");
+            // The name of the import: its own, or the last part of its path.
+            u32 target = s->node_b[node] - 1;
+            Text name;
+            if (s->node_a[node] != 0) {
+                name = token_text(s, s->node_a[node] - 1);
+            } else {
+                Text quoted = token_text(s, s->node_tokens[node]);
+                Text path = {quoted.bytes + 1, quoted.count - 2};
+                u64 start = 0;
+                for (u64 i = 0; i < path.count; i++) {
+                    if (path.bytes[i] == '/' || path.bytes[i] == ':') start = i + 1;
+                }
+                name = (Text){path.bytes + start, path.count - start};
+            }
+            u32 entity = entity_add(c, ENTITY_MODULE, name, node);
+            c->program->entities.states[entity] = ENTITY_RESOLVED;
+            c->program->entities.procedures[entity] = target;
+            c->program->node_entities[node] = entity;
+            u32_array_push(c->arena, &c->imports, entity);
         } else if (kind == NODE_IF) {
             error_at(c, node, "when at the level of the file comes with the compile-time code of this compiler");
         }
     }
+    c->file_import_counts[file] = c->imports.count - c->file_import_firsts[file];
 }
 
 bool check(Arena *arena, Program *program) {
@@ -766,10 +826,18 @@ bool check(Arena *arena, Program *program) {
     program->procedure_entity_ends = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
     program->procedure_snapshots = ARENA_PUSH_ARRAY(arena, Snapshot *, PROCEDURE_CAPACITY);
 
-    u32 declaration_count = list_count(s, s->node_a[s->root]);
-    c->file_capacity = 64;
-    while (c->file_capacity < declaration_count * 4) c->file_capacity *= 2;
-    c->file_slots = ARENA_PUSH_ARRAY(arena, u32, c->file_capacity);
+    // The scope of each source module, sized from its declarations.
+    c->module_slots = ARENA_PUSH_ARRAY(arena, u32 *, s->module_count);
+    c->module_capacities = ARENA_PUSH_ARRAY(arena, u32, s->module_count);
+    c->file_import_firsts = ARENA_PUSH_ARRAY(arena, u32, s->file_count + 1);
+    c->file_import_counts = ARENA_PUSH_ARRAY(arena, u32, s->file_count + 1);
+    for (u32 file = 0; file < s->file_count; file++) c->module_capacities[s->file_modules[file]] += list_count(s, s->node_a[s->file_roots[file]]) * 4;
+    for (u32 module = 0; module < s->module_count; module++) {
+        u32 capacity = 64;
+        while (capacity < c->module_capacities[module]) capacity *= 2;
+        c->module_capacities[module] = capacity;
+        c->module_slots[module] = ARENA_PUSH_ARRAY(arena, u32, capacity);
+    }
     c->universe_capacity = 128;
     c->universe_slots = ARENA_PUSH_ARRAY(arena, u32, c->universe_capacity);
     c->local_capacity = LOCAL_CAPACITY;
@@ -779,17 +847,21 @@ bool check(Arena *arena, Program *program) {
     c->node_broken = ARENA_PUSH_ARRAY(arena, u8, s->node_count);
 
     universe_create(c);
-    collect_file(c);
+    intrinsics_create(c);
+    for (u32 file = 0; file < s->file_count; file++) collect_file(c, file);
     // Each declaration of the file, in the order of the source; each one
     // resolves the ones it reads first.
     for (u32 entity = 0; entity < e->count; entity++) {
         if (e->flags[entity] & ENTITY_GLOBAL) resolve_entity(c, entity);
     }
-    // Top-level directive statements, as #assert.
-    u32 declarations = s->node_a[s->root];
-    for (u32 i = 0; i < list_count(s, declarations); i++) {
-        u32 node = list_items(s, declarations)[i];
-        if (s->node_kinds[node] == NODE_EXPRESSION_STATEMENT) check_expression(c, s->node_a[node], TYPE_INVALID);
+    // The directive statements of each file, as #assert.
+    for (u32 file = 0; file < s->file_count; file++) {
+        c->current_file = file;
+        u32 declarations = s->node_a[s->file_roots[file]];
+        for (u32 i = 0; i < list_count(s, declarations); i++) {
+            u32 node = list_items(s, declarations)[i];
+            if (s->node_kinds[node] == NODE_EXPRESSION_STATEMENT) check_expression(c, s->node_a[node], TYPE_INVALID);
+        }
     }
     // The bodies, after every declaration of the file has its type. A body
     // can register nested procedures, which this loop reaches too.
@@ -803,8 +875,11 @@ bool check(Arena *arena, Program *program) {
 u32 procedure_find(Program *program, Text name) {
     u32 result = NO_PROCEDURE;
     Entities *e = &program->entities;
+    Source *s = &program->source;
     for (u32 entity = 0; entity < e->count && result == NO_PROCEDURE; entity++) {
-        if (e->kinds[entity] == ENTITY_PROCEDURE && (e->flags[entity] & ENTITY_GLOBAL) && text_equal(e->names[entity], name)) {
+        // A procedure of the root source module, which is the module 0.
+        bool in_root = e->nodes[entity] != 0 && s->file_modules[file_of_node(s, e->nodes[entity])] == 0;
+        if (e->kinds[entity] == ENTITY_PROCEDURE && (e->flags[entity] & ENTITY_GLOBAL) && in_root && text_equal(e->names[entity], name)) {
             result = e->procedures[entity];
         }
     }
@@ -817,11 +892,10 @@ Text procedure_name(Program *program, u32 procedure) {
     return result;
 }
 
-bool compile(Arena *arena, Text path, Text text, Output *diagnostics, Program *program) {
+bool compile(Arena *arena, Text root, const Collections *collections, Output *diagnostics, Program *program) {
     memset(program, 0, sizeof(*program));
-    program->source.path = path;
-    program->source.text = text;
-    program->source.diagnostics = diagnostics;
-    bool result = lex(arena, &program->source) && parse(arena, &program->source) && check(arena, program) && generate(arena, program);
+    source_create(arena, &program->source, diagnostics);
+    if (collections != NULL) program->source.collections = *collections;
+    bool result = source_load(arena, &program->source, root) && check(arena, program) && generate(arena, program);
     return result;
 }

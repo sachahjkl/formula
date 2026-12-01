@@ -32,6 +32,14 @@ Each word has one meaning in formula and in modus:
 - **The default is the inclusion.** A library of modus (`modus:system`) is included in each module today: its procedures are small, and the code of the system relies on their inlining.
 - **An imported module** is the form "a library as a module" of the contract of modus: the importer has an import slot for each export it calls, filled by the loader. The importer names the module by its hash, never by a path.
 
+## The loading of source modules
+
+- **One compile, one text.** The files of all source modules sit one after the other in one reserve of memory, each with 64 zero bytes after it. Tokens and nodes of all files share their arrays, so a token or a node has one index in the whole compile, and a diagnostic finds its file from the offset.
+- **The order is the order of the first import.** The root is the module 0. Each module loads its files in the order of their names, then the modules that they import that are not loaded yet. The system order of a folder is never used: the output does not depend on the file system.
+- **A path is relative to the importing source module**, or starts with a collection: `"collection:path"`. `base:intrinsics` is a part of the compiler, with no folder. The folder of a module has one normalized text, so two imports of one folder from two places give one module.
+- **The name of an import** is its own (`import s "..."`) or the last part of its path. It is in scope in its file only; the declarations of a source module are in scope in all of its files.
+- **All files of a folder name one module.** A file that names another is a fault of the source.
+
 ## The sources that a project does not own
 
 One mechanism: the pin of modus. A project names each source module that it does not own by a pin with the fields of a pin of `pins.lex`: the address, the commit, and the tree hash of modus.

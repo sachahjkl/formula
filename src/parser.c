@@ -13,7 +13,6 @@ typedef struct Parser {
     Arena *arena;
     Source *source;
     u32 token;
-    u32 node_capacity;
     bool failed;
     // In the head of an if, a for or a switch, '{' starts the body, not a
     // compound literal: as Odin, a literal there needs parentheses.
@@ -38,7 +37,7 @@ static bool peek_name(Parser *p, const char *name) {
 
 static u32 node_add(Parser *p, Node_Kind kind, u32 token, u32 a, u32 b) {
     Source *s = p->source;
-    if (s->node_count == p->node_capacity) fault_stop(__FILE__, __LINE__, "the nodes of a file passed their bound");
+    if (s->node_count == s->node_capacity) fault_stop(__FILE__, __LINE__, "the nodes passed their bound");
     u32 index = s->node_count++;
     s->node_kinds[index] = (u8)kind;
     s->node_tokens[index] = token;
@@ -1279,27 +1278,27 @@ static u32 parse_import(Parser *p) {
     return node_add(p, NODE_IMPORT, path, name, 0);
 }
 
-bool parse(Arena *arena, Source *source) {
+bool parse(Arena *arena, Source *source, u32 file) {
     Parser p = {0};
     p.arena = arena;
     p.source = source;
-    // Each node has a token, and a list of tokens gives at most two nodes.
-    p.node_capacity = source->token_count * 2 + 16;
-    source->node_kinds = ARENA_PUSH_ARRAY(arena, u8, p.node_capacity);
-    source->node_tokens = ARENA_PUSH_ARRAY(arena, u32, p.node_capacity);
-    source->node_a = ARENA_PUSH_ARRAY(arena, u32, p.node_capacity);
-    source->node_b = ARENA_PUSH_ARRAY(arena, u32, p.node_capacity);
-    // extra[0] is "no list".
-    u32_array_push(arena, &source->extra, 0);
-    node_add(&p, NODE_NONE, 0, 0, 0);
+    p.token = source->file_first_tokens[file];
+    source->file_first_nodes[file] = source->node_count;
 
     skip_semicolons(&p);
-    if (!expect(&p, TOKEN_MODULE, "a file starts with 'module' and the name of its source module")) return false;
-    if (!expect(&p, TOKEN_NAME, "expected the name of the source module")) return false;
+    expect(&p, TOKEN_MODULE, "a file starts with 'module' and the name of its source module");
+    u32 name = p.token;
+    expect(&p, TOKEN_NAME, "expected the name of the source module");
+    if (!p.failed) {
+        Text *known = &source->module_names[source->file_modules[file]];
+        Text declared = token_text(source, name);
+        if (known->count == 0) *known = declared;
+        else if (!text_equal(*known, declared)) fail_at(&p, name, "the files of a source module name one module: another file of this folder names another");
+    }
     u32 mark = list_begin(&p);
-    for (;;) {
+    while (!p.failed) {
         skip_semicolons(&p);
-        if (peek(&p) == TOKEN_END || p.failed) break;
+        if (peek(&p) == TOKEN_END) break;
         u32 declaration;
         if (peek(&p) == TOKEN_IMPORT) {
             declaration = parse_import(&p);
@@ -1310,16 +1309,13 @@ bool parse(Arena *arena, Source *source) {
         Node_Kind kind = (Node_Kind)source->node_kinds[declaration];
         if (kind != NODE_DECLARATION && kind != NODE_IMPORT && kind != NODE_IF && kind != NODE_EXPRESSION_STATEMENT) {
             fail_at(&p, source->node_tokens[declaration], "expected a declaration at the level of the file");
-            break;
-        }
-        list_push(&p, declaration);
-        if (peek(&p) != TOKEN_SEMICOLON && peek(&p) != TOKEN_END) {
-            fail(&p, "expected the end of the declaration");
-            break;
+        } else {
+            list_push(&p, declaration);
+            if (peek(&p) != TOKEN_SEMICOLON && peek(&p) != TOKEN_END) fail(&p, "expected the end of the declaration");
         }
     }
-    if (p.failed) return false;
     u32 declarations = list_end(&p, mark);
-    source->root = node_add(&p, NODE_FILE, 0, declarations, 0);
-    return true;
+    source->file_roots[file] = node_add(&p, NODE_FILE, source->file_first_tokens[file], declarations, file);
+    bool result = !p.failed;
+    return result;
 }

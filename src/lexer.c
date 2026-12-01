@@ -6,20 +6,90 @@ const char *const token_texts[TOKEN_KIND_COUNT] = {
 #undef TOKEN_TEXT
 };
 
-void source_error(Source *source, u32 offset, const char *message) {
-    // The line and the column are counted only for a diagnostic, which is rare.
-    u32 line = 1;
-    u32 column = 1;
-    for (u32 i = 0; i < offset && i < source->text.count; i++) {
+#define TOKEN_CAPACITY ((u32)1 << 28)
+#define NODE_CAPACITY ((u32)1 << 28)
+
+void source_create(Arena *arena, Source *source, Output *diagnostics) {
+    memset(source, 0, sizeof(*source));
+    source->diagnostics = diagnostics;
+    if (!arena_create(&source->text_arena, (u64)1 << 32)) fault_stop(__FILE__, __LINE__, "the system refused to reserve the text");
+    source->text.bytes = source->text_arena.base;
+    // Large bounds cost nothing until written: the pages come at their first write.
+    source->token_capacity = TOKEN_CAPACITY;
+    source->token_kinds = ARENA_PUSH_ARRAY(arena, u8, TOKEN_CAPACITY);
+    source->token_starts = ARENA_PUSH_ARRAY(arena, u32, TOKEN_CAPACITY);
+    source->token_ends = ARENA_PUSH_ARRAY(arena, u32, TOKEN_CAPACITY);
+    source->node_capacity = NODE_CAPACITY;
+    source->node_kinds = ARENA_PUSH_ARRAY(arena, u8, NODE_CAPACITY);
+    source->node_tokens = ARENA_PUSH_ARRAY(arena, u32, NODE_CAPACITY);
+    source->node_a = ARENA_PUSH_ARRAY(arena, u32, NODE_CAPACITY);
+    source->node_b = ARENA_PUSH_ARRAY(arena, u32, NODE_CAPACITY);
+    // extra[0] is "no list", and the node 0 is "no node".
+    u32_array_push(arena, &source->extra, 0);
+    source->node_count = 1;
+}
+
+void source_destroy(Source *source) {
+    arena_destroy(&source->text_arena);
+}
+
+u32 source_add_file(Arena *arena, Source *source, Text path, Text bytes, u32 module) {
+    (void)arena;
+    if (source->file_count == FILE_MOST) fault_stop(__FILE__, __LINE__, "the files passed their bound");
+    u32 result = source->file_count++;
+    u8 *at = arena_push(&source->text_arena, bytes.count + 64, 1);
+    memcpy(at, bytes.bytes, bytes.count);
+    memset(at + bytes.count, 0, 64);
+    source->file_starts[result] = (u32)(at - source->text_arena.base);
+    source->file_ends[result] = source->file_starts[result] + (u32)bytes.count;
+    source->file_paths[result] = path;
+    source->file_modules[result] = module;
+    source->text.count = source->text_arena.used;
+    return result;
+}
+
+void source_place(Source *source, u32 offset, u32 *file, u32 *line, u32 *column) {
+    // The last file that starts at the offset or before.
+    u32 low = 0;
+    u32 high = source->file_count;
+    while (high - low > 1) {
+        u32 middle = (low + high) / 2;
+        if (source->file_starts[middle] <= offset) low = middle;
+        else high = middle;
+    }
+    *file = low;
+    *line = 1;
+    *column = 1;
+    u32 start = source->file_count > 0 ? source->file_starts[low] : 0;
+    for (u32 i = start; i < offset && i < source->text.count; i++) {
         if (source->text.bytes[i] == '\n') {
-            line++;
-            column = 1;
+            (*line)++;
+            *column = 1;
         } else {
-            column++;
+            (*column)++;
         }
     }
+}
+
+u32 file_of_node(Source *source, u32 node) {
+    u32 low = 0;
+    u32 high = source->file_count;
+    while (high - low > 1) {
+        u32 middle = (low + high) / 2;
+        if (source->file_first_nodes[middle] <= node) low = middle;
+        else high = middle;
+    }
+    return low;
+}
+
+void source_error(Source *source, u32 offset, const char *message) {
+    // The line and the column are counted only for a diagnostic, which is rare.
+    u32 file;
+    u32 line;
+    u32 column;
+    source_place(source, offset, &file, &line, &column);
     Output *out = source->diagnostics;
-    output_text(out, source->path);
+    output_text(out, source->file_count > 0 ? source->file_paths[file] : TEXT("(no file)"));
     output_c(out, ":");
     output_u64(out, line);
     output_c(out, ":");
@@ -106,6 +176,7 @@ static bool ends_statement(Token_Kind kind) {
 }
 
 static void token_add(Source *source, Token_Kind kind, u32 start, u32 end) {
+    if (source->token_count == source->token_capacity) fault_stop(__FILE__, __LINE__, "the tokens passed their bound");
     u32 index = source->token_count++;
     source->token_kinds[index] = (u8)kind;
     source->token_starts[index] = start;
@@ -196,23 +267,14 @@ static Token_Kind operator_at(const u8 *t, u32 *length) {
     }
 }
 
-bool lex(Arena *arena, Source *source) {
-    // A token takes one byte at least, and an inserted semicolon takes a new
-    // line: the count of bytes and two bound the count of tokens.
-    u64 capacity = source->text.count + 2;
-    if (capacity > 0xFFFFFFF0u) {
-        source_error(source, 0, "the file is larger than 4 GiB");
-        return false;
-    }
-    source->token_kinds = ARENA_PUSH_ARRAY(arena, u8, capacity);
-    source->token_starts = ARENA_PUSH_ARRAY(arena, u32, capacity);
-    source->token_ends = ARENA_PUSH_ARRAY(arena, u32, capacity);
-
-    // The reader of a file gives 64 bytes of zero after the end, so a look
-    // ahead of two bytes needs no check of the bound.
+bool lex(Arena *arena, Source *source, u32 file) {
+    (void)arena;
+    source->file_first_tokens[file] = source->token_count;
+    // Each file has 64 bytes of zero after its end, so a look ahead of two
+    // bytes needs no check of the bound.
     const u8 *text = source->text.bytes;
-    u32 count = (u32)source->text.count;
-    u32 i = 0;
+    u32 count = source->file_ends[file];
+    u32 i = source->file_starts[file];
     Token_Kind previous = TOKEN_END;
     while (i < count) {
         u8 c = text[i];

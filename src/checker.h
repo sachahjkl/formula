@@ -23,12 +23,17 @@ typedef struct Checker {
     Source *source;
     Types *types;
 
-    // The scope of the file and the scope of the language: open addressing
-    // on the hash of the name.
-    u32 *file_slots;
-    u32 file_capacity;
+    // The scope of each source module and the scope of the language: open
+    // addressing on the hash of the name. The imports of each file are a list.
+    u32 **module_slots;
+    u32 *module_capacities;
     u32 *universe_slots;
     u32 universe_capacity;
+    U32_Array imports;      // the import entities, by file in order
+    u32 *file_import_firsts;
+    u32 *file_import_counts;
+    // The file whose code is checked: its imports and its module are in scope.
+    u32 current_file;
 
     // The local scopes: a stack of entities. A block keeps the count at its
     // start and cuts the stack back at its end.
@@ -69,6 +74,8 @@ u32 constant_string(Checker *c, Text value);
 
 // Scopes.
 u32 scope_lookup(Checker *c, Text name);
+u32 module_lookup(Checker *c, u32 module, Text name);
+Operand operand_of_entity(Checker *c, u32 node, u32 entity);
 void scope_declare_local(Checker *c, u32 entity, u32 node);
 void resolve_entity(Checker *c, u32 entity);
 

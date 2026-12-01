@@ -125,32 +125,77 @@ enum {
     LOOP_REFERENCE = 16, // for &x in xs
 };
 
+#define FILE_MOST 65536
+#define MODULE_MOST 4096
+#define COLLECTION_MOST 16
+
+// The collections of a compile: a name and the folder of its source modules.
+typedef struct Collections {
+    Text names[COLLECTION_MOST];
+    Text paths[COLLECTION_MOST];
+    u32 count;
+} Collections;
+
+// The source modules and the files of one compile. The texts of the files
+// are one after the other in one range of memory, each with 64 zero bytes
+// after it, and the tokens and the nodes of all files share their arrays:
+// an index means one token or one node in the whole compile.
 typedef struct Source {
-    Text path;
     Text text;
+    Arena text_arena;
 
     u8 *token_kinds;
     u32 *token_starts;
     u32 *token_ends;
     u32 token_count;
+    u32 token_capacity;
 
     u8 *node_kinds;
     u32 *node_tokens;
     u32 *node_a;
     u32 *node_b;
     u32 node_count;
+    u32 node_capacity;
     U32_Array extra;
-    u32 root;
 
+    // The files: their range of text, their path, their source module, the
+    // node of their file, and their first token and node.
+    u32 file_count;
+    u32 file_starts[FILE_MOST];
+    u32 file_ends[FILE_MOST];
+    Text file_paths[FILE_MOST];
+    u32 file_modules[FILE_MOST];
+    u32 file_roots[FILE_MOST];
+    u32 file_first_tokens[FILE_MOST];
+    u32 file_first_nodes[FILE_MOST];
+
+    // The source modules: their folder, and the name of their first file.
+    // The module of "base:intrinsics" has no folder and no file.
+    u32 module_count;
+    Text module_paths[MODULE_MOST];
+    Text module_names[MODULE_MOST];
+    bool module_intrinsic[MODULE_MOST];
+
+    Collections collections;
     u32 error_count;
     Output *diagnostics;
 } Source;
 
+void source_create(Arena *arena, Source *source, Output *diagnostics);
+// Gives back the reserve of the text. The other arrays are in the arena of the caller.
+void source_destroy(Source *source);
 void source_error(Source *source, u32 offset, const char *message);
+// The file, the line and the column of an offset of the text.
+void source_place(Source *source, u32 offset, u32 *file, u32 *line, u32 *column);
+u32 file_of_node(Source *source, u32 node);
 Text token_text(Source *source, u32 token);
 
-bool lex(Arena *arena, Source *source);
-bool parse(Arena *arena, Source *source);
+// Appends a file to the text and to the arrays: its tokens, then its nodes.
+u32 source_add_file(Arena *arena, Source *source, Text path, Text bytes, u32 module);
+bool lex(Arena *arena, Source *source, u32 file);
+bool parse(Arena *arena, Source *source, u32 file);
+// Loads the root (a file or a folder) and each source module that it imports.
+bool source_load(Arena *arena, Source *source, Text root);
 
 // The items of a list node field: list_count(s, list) items from list_items(s, list).
 static inline u32 list_count(Source *s, u32 list) { return s->extra.items[list]; }

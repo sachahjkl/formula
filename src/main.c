@@ -26,7 +26,8 @@ static int usage(void) {
              "       formula run <file> [procedure] [integer arguments]\n"
              "       formula code <file>\n"
              "       formula measure <file>\n"
-             "       formula ir <file> [procedure]\n");
+             "       formula ir <file> [procedure]\n"
+             "options: --collection name=folder (before the command)\n");
     return 2;
 }
 
@@ -44,16 +45,11 @@ static bool integer_argument(Text text, i64 *value) {
     return result;
 }
 
+// The collections of the command line: --collection name=folder.
+static Collections command_collections;
+
 static bool program_read(Arena *arena, Text path, Program *program) {
-    Text text;
-    bool result = system_file_read(arena, path, &text);
-    if (!result) {
-        output_c(&standard_error, "formula: cannot read the file ");
-        output_text(&standard_error, path);
-        output_c(&standard_error, "\n");
-    } else {
-        result = compile(arena, path, text, &standard_error, program);
-    }
+    bool result = compile(arena, path, &command_collections, &standard_error, program);
     return result;
 }
 
@@ -108,17 +104,20 @@ static int command_measure(Arena *arena, int count, Text *arguments) {
     int result = 1;
     Program program;
     memset(&program, 0, sizeof(program));
-    program.source.diagnostics = &standard_error;
     if (count != 1) {
         result = usage();
     } else {
-        program.source.path = arguments[0];
+        source_create(arena, &program.source, &standard_error);
         u64 t0 = system_clock_nanoseconds();
-        bool ok = system_file_read(arena, arguments[0], &program.source.text);
+        Text bytes;
+        bool ok = system_file_read(arena, arguments[0], &bytes);
+        u32 file = ok ? source_add_file(arena, &program.source, arguments[0], bytes, 0) : 0;
+        program.source.module_count = 1;
+        program.source.module_paths[0] = arguments[0];
         u64 t1 = system_clock_nanoseconds();
-        ok = ok && lex(arena, &program.source);
+        ok = ok && lex(arena, &program.source, file);
         u64 t2 = system_clock_nanoseconds();
-        ok = ok && parse(arena, &program.source);
+        ok = ok && parse(arena, &program.source, file);
         u64 t3 = system_clock_nanoseconds();
         ok = ok && check(arena, &program);
         u64 t4 = system_clock_nanoseconds();
@@ -186,15 +185,32 @@ int formula_main(int argument_count, char **argument_values) {
     int result = 2;
     static Thread_Context main_thread;
     Text arguments[64];
-    int count = argument_count - 1 < 64 ? argument_count - 1 : 64;
-    for (int i = 0; i < count; i++) arguments[i] = text_of_c(argument_values[i + 1]);
+    int count = 0;
+    bool options_ok = true;
+    for (int i = 1; i < argument_count && count < 64; i++) {
+        Text argument = text_of_c(argument_values[i]);
+        if (count == 0 && text_equal(argument, TEXT("--collection")) && i + 1 < argument_count) {
+            Text value = text_of_c(argument_values[++i]);
+            u64 equal = 0;
+            while (equal < value.count && value.bytes[equal] != '=') equal++;
+            if (equal == value.count || equal == 0 || command_collections.count == COLLECTION_MOST) {
+                options_ok = false;
+            } else {
+                command_collections.names[command_collections.count] = (Text){value.bytes, equal};
+                command_collections.paths[command_collections.count] = (Text){value.bytes + equal + 1, value.count - equal - 1};
+                command_collections.count++;
+            }
+        } else {
+            arguments[count++] = argument;
+        }
+    }
     Arena arena;
     if (!thread_context_create(&main_thread) || !arena_create(&arena, (u64)1 << 36)) {
         output_c(&standard_error, "formula: the system refused to reserve memory\n");
         result = 1;
     } else {
         thread_context_select(&main_thread);
-        if (count < 1) result = usage();
+        if (count < 1 || !options_ok) result = usage();
         else if (text_equal(arguments[0], TEXT("test")) && count == 2) result = test_run(arguments[1]);
         else if (text_equal(arguments[0], TEXT("run"))) result = command_run(&arena, count - 1, arguments + 1);
         else if (text_equal(arguments[0], TEXT("measure"))) result = command_measure(&arena, count - 1, arguments + 1);

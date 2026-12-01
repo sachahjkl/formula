@@ -816,7 +816,9 @@ static u32 lower_expression_inner(Lowerer *l, u32 node) {
         Ir_Type type = node_ir_type(l, node);
         result = constant(l, type, constant_bits(l, node));
     } else {
-        switch ((Node_Kind)s->node_kinds[node]) {
+        // module.name reads as the name.
+        Node_Kind node_kind = node_names_entity(program, node) ? NODE_NAME : (Node_Kind)s->node_kinds[node];
+        switch (node_kind) {
         case NODE_NAME: {
             u32 entity = program->node_entities[node];
             Entity_Kind kind = (Entity_Kind)program->entities.kinds[entity];
@@ -941,7 +943,7 @@ static u32 lower_expression(Lowerer *l, u32 node) {
     Types *types = l->types;
     u32 result;
     u32 from = program->node_types[node];
-    if (from == TYPE_UNTYPED_NIL || (l->s->node_kinds[node] == NODE_NAME && program->entities.kinds[program->node_entities[node]] == ENTITY_NIL)) {
+    if (from == TYPE_UNTYPED_NIL || (node_names_entity(program, node) && program->entities.kinds[program->node_entities[node]] == ENTITY_NIL)) {
         // nil: zero, or zero bytes for a value in memory.
         u32 to = program->node_conversions[node] != 0 ? program->node_conversions[node] : from;
         if (type_in_memory(types, to)) {
@@ -1021,7 +1023,8 @@ static u32 lower_address(Lowerer *l, u32 node) {
     Program *program = l->program;
     Types *types = l->types;
     u32 result = IR_NO_VALUE;
-    switch ((Node_Kind)s->node_kinds[node]) {
+    Node_Kind node_kind = node_names_entity(program, node) ? NODE_NAME : (Node_Kind)s->node_kinds[node];
+    switch (node_kind) {
     case NODE_NAME: {
         u32 entity = program->node_entities[node];
         Entity_Kind kind = (Entity_Kind)program->entities.kinds[entity];
@@ -1375,7 +1378,7 @@ static u32 lower_call(Lowerer *l, u32 node) {
     } else if (program->node_modes[callee] == MODE_TYPE) {
         result = lower_conversion(l, node, list_items(s, s->node_b[node])[0]);
     } else {
-        bool direct = s->node_kinds[callee] == NODE_NAME && program->entities.kinds[program->node_entities[callee]] == ENTITY_PROCEDURE;
+        bool direct = node_names_entity(program, callee) && program->entities.kinds[program->node_entities[callee]] == ENTITY_PROCEDURE;
         u32 entity = direct ? program->node_entities[callee] : 0;
         bool polymorphic = direct && (program->entities.flags[entity] & ENTITY_POLYMORPHIC);
         u32 target = polymorphic ? program->node_constants[callee] - 1 : direct ? program->entities.procedures[entity] : NO_PROCEDURE;

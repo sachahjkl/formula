@@ -48,6 +48,7 @@ static bool integer_parse(Text text, i64 *value) {
 typedef struct Test_File {
     Output *report;
     Text path;
+    Text folder;
     u32 failures;
 } Test_File;
 
@@ -145,7 +146,12 @@ static void test_file(Test_File *t, Arena *arena, Text text) {
     Output *diagnostics = ARENA_PUSH_ARRAY(arena, Output, 1);
     diagnostics->stream = -1;
     Program program;
-    bool compiled = compile(arena, t->path, text, diagnostics, &program);
+    // The folder of the tests is the collection "tests", for the imports.
+    Collections collections = {0};
+    collections.names[0] = TEXT("tests");
+    collections.paths[0] = t->folder;
+    collections.count = 1;
+    bool compiled = compile(arena, t->path, &collections, diagnostics, &program);
     Text said = {diagnostics->bytes, diagnostics->count};
 
     bool expects_error = false;
@@ -172,6 +178,7 @@ static void test_file(Test_File *t, Arena *arena, Text text) {
     if (expects_error && compiled) failure(t, TEXT("(file)"), "the file compiled, and an error was expected");
     if (!expects_error && !compiled) failure(t, TEXT("(file)"), "the file did not compile");
     if (t->failures > 0 && said.count > 0) output_text(t->report, said);
+    source_destroy(&program.source);
 }
 
 int test_run(Text folder) {
@@ -203,7 +210,7 @@ int test_run(Text folder) {
         memcpy(path_bytes, folder.bytes, folder.count);
         path_bytes[folder.count] = '/';
         memcpy(path_bytes + folder.count + 1, name.bytes, name.count);
-        Test_File t = {&report, (Text){path_bytes, folder.count + 1 + name.count}, 0};
+        Test_File t = {&report, (Text){path_bytes, folder.count + 1 + name.count}, folder, 0};
         Text text;
         files++;
         if (!system_file_read(&arena, t.path, &text)) {

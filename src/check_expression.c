@@ -452,8 +452,7 @@ static bool unify(Checker *c, u32 left_node, Operand *left, u32 right_node, Oper
 }
 
 static bool is_nil_node(Checker *c, u32 node) {
-    Source *s = c->source;
-    bool result = s->node_kinds[node] == NODE_NAME && c->program->entities.kinds[c->program->node_entities[node]] == ENTITY_NIL;
+    bool result = node_names_entity(c->program, node) && c->program->entities.kinds[c->program->node_entities[node]] == ENTITY_NIL;
     return result;
 }
 
@@ -751,16 +750,27 @@ static Operand check_unary(Checker *c, u32 node, u32 expected) {
 
 static Operand check_name(Checker *c, u32 node) {
     Source *s = c->source;
-    Entities *e = &c->program->entities;
     Text name = token_text(s, s->node_tokens[node]);
     Operand result = invalid();
     u32 found = scope_lookup(c, name);
     if (text_equal(name, TEXT("_"))) {
         error_at(c, node, "_ is no value: it only takes values in an assignment");
+        record(c, node, result);
     } else if (found == 0) {
         error_at(c, node, "this name is not declared");
+        record(c, node, result);
     } else {
-        u32 entity = found - 1;
+        result = operand_of_entity(c, node, found - 1);
+    }
+    return result;
+}
+
+// What a name that names the entity is: its mode and type. The entity is
+// resolved first when it is a declaration of a file.
+Operand operand_of_entity(Checker *c, u32 node, u32 entity) {
+    Entities *e = &c->program->entities;
+    Operand result = invalid();
+    {
         if (e->states[entity] != ENTITY_RESOLVED) resolve_entity(c, entity);
         c->program->node_entities[node] = entity;
         switch ((Entity_Kind)e->kinds[entity]) {
@@ -795,6 +805,7 @@ static Operand check_name(Checker *c, u32 node) {
         case ENTITY_BUILTIN: result.mode = MODE_BUILTIN; break;
         case ENTITY_NIL: result = value_operand(TYPE_UNTYPED_NIL); break;
         case ENTITY_LABEL: error_at(c, node, "a label is not a value"); break;
+        case ENTITY_MODULE: error_at(c, node, "an import is no value: name a declaration of it, as module.name"); break;
         case ENTITY_NONE: break;
         }
         if (result.type == TYPE_INVALID && result.mode != MODE_BUILTIN && result.mode != MODE_INVALID && result.mode != MODE_PROCEDURE_GROUP && e->kinds[entity] != ENTITY_NIL) {
@@ -1060,6 +1071,46 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
         result.type = TYPE_VOID;
         break;
     }
+    case BUILTIN_TYPE_IS_INTEGER:
+    case BUILTIN_TYPE_IS_NUMERIC:
+    case BUILTIN_TYPE_IS_FLOAT:
+    case BUILTIN_TYPE_IS_UNSIGNED:
+    case BUILTIN_TYPE_IS_ENUM:
+    case BUILTIN_TYPE_IS_STRUCT:
+    case BUILTIN_TYPE_IS_SIMD_VECTOR:
+    case BUILTIN_TYPE_IS_SIMPLE_COMPARE:
+    case BUILTIN_TYPE_STRUCT_HAS_IMPLICIT_PADDING: {
+        Operand operand = count == 1 ? check_expression(c, items[0], TYPE_INVALID) : invalid();
+        if (operand.mode != MODE_TYPE) {
+            error_at(c, node, "this intrinsic takes one type");
+        } else {
+            u32 type = operand.type;
+            Type_Kind kind = (Type_Kind)types->kinds[type];
+            bool value = false;
+            switch (builtin) {
+            case BUILTIN_TYPE_IS_INTEGER: value = kind == KIND_INTEGER; break;
+            case BUILTIN_TYPE_IS_NUMERIC: value = kind == KIND_INTEGER || kind == KIND_FLOAT; break;
+            case BUILTIN_TYPE_IS_FLOAT: value = kind == KIND_FLOAT; break;
+            case BUILTIN_TYPE_IS_UNSIGNED: value = kind == KIND_INTEGER && !(types->flags[type] & TYPE_FLAG_SIGNED); break;
+            case BUILTIN_TYPE_IS_ENUM: value = kind == KIND_ENUM; break;
+            case BUILTIN_TYPE_IS_STRUCT: value = kind == KIND_STRUCT; break;
+            case BUILTIN_TYPE_IS_SIMD_VECTOR: value = kind == KIND_SIMD; break;
+            case BUILTIN_TYPE_IS_SIMPLE_COMPARE:
+                value = kind == KIND_INTEGER || kind == KIND_BOOLEAN || kind == KIND_ENUM || kind == KIND_POINTER || kind == KIND_RAWPTR || kind == KIND_BIT_SET;
+                break;
+            case BUILTIN_TYPE_STRUCT_HAS_IMPLICIT_PADDING: {
+                // The sum of the sizes of the fields is less than the size.
+                u64 sum = 0;
+                for (u32 i = 0; i < types->field_counts[type]; i++) sum += types->sizes[types->field_types[types->field_firsts[type] + i]];
+                value = kind == KIND_STRUCT && sum < types->sizes[type];
+                break;
+            }
+            default: break;
+            }
+            result = constant_operand(TYPE_UNTYPED_BOOLEAN, constant_boolean(c, value));
+        }
+        break;
+    }
     default:
         error_at(c, node, "this built-in procedure comes with a later layer of the compiler");
         break;
@@ -1234,7 +1285,7 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
         Operand operand = check_expression(c, s->node_a[node], expected != TYPE_INVALID && c->types->kinds[expected] == KIND_POINTER ? c->types->elements[expected] : TYPE_INVALID);
         bool literal = s->node_kinds[s->node_a[node]] == NODE_COMPOUND && operand.mode == MODE_VALUE;
         if (operand.mode == MODE_VARIABLE || literal) {
-            if (s->node_kinds[s->node_a[node]] == NODE_NAME) {
+            if (node_names_entity(c->program, s->node_a[node])) {
                 u32 entity = c->program->node_entities[s->node_a[node]];
                 if (entity != 0) c->program->entities.flags[entity] |= ENTITY_ADDRESS_TAKEN;
             }

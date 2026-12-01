@@ -15,6 +15,7 @@ typedef enum Entity_Kind {
     ENTITY_BUILTIN,
     ENTITY_LABEL,
     ENTITY_NIL,
+    ENTITY_MODULE,  // an import: procedures holds the source module
 } Entity_Kind;
 
 // The state machine of the resolution of an entity at the level of a file
@@ -65,6 +66,16 @@ typedef enum Builtin {
     BUILTIN_ASSERT,
     BUILTIN_PANIC,
     BUILTIN_UNREACHABLE,
+    // base:intrinsics
+    BUILTIN_TYPE_IS_INTEGER,
+    BUILTIN_TYPE_IS_NUMERIC,
+    BUILTIN_TYPE_IS_FLOAT,
+    BUILTIN_TYPE_IS_UNSIGNED,
+    BUILTIN_TYPE_IS_ENUM,
+    BUILTIN_TYPE_IS_STRUCT,
+    BUILTIN_TYPE_IS_SIMD_VECTOR,
+    BUILTIN_TYPE_IS_SIMPLE_COMPARE,
+    BUILTIN_TYPE_STRUCT_HAS_IMPLICIT_PADDING,
 } Builtin;
 
 typedef struct Entities {
@@ -177,7 +188,20 @@ Text procedure_name(Program *program, u32 procedure);
 bool check(Arena *arena, Program *program);
 bool generate(Arena *arena, Program *program);
 
-// Lexes, parses, checks and generates one source. Diagnostics go to the output.
-bool compile(Arena *arena, Text path, Text text, Output *diagnostics, Program *program);
+// Loads the root (a file or the folder of a source module) and its imports,
+// checks and generates. Diagnostics go to the output.
+bool compile(Arena *arena, Text root, const Collections *collections, Output *diagnostics, Program *program);
+
+// A name, or module.name: node_entities of the node holds the named entity.
+static inline bool node_names_entity(Program *program, u32 node) {
+    Source *s = &program->source;
+    u32 kind = s->node_kinds[node];
+    bool result = kind == NODE_NAME;
+    if (kind == NODE_SELECTOR) {
+        u32 operand = s->node_a[node];
+        result = s->node_kinds[operand] == NODE_NAME && program->entities.kinds[program->node_entities[operand]] == ENTITY_MODULE;
+    }
+    return result;
+}
 
 #endif

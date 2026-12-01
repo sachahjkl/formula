@@ -38,12 +38,44 @@ static u32 field_through_using(Types *types, u32 type, Text name, u64 *offset) {
     return result;
 }
 
+// module.name: a declaration of an imported source module.
+static Operand check_imported(Checker *c, u32 node, u32 import_entity) {
+    Source *s = c->source;
+    Program *program = c->program;
+    program->node_entities[s->node_a[node]] = import_entity;
+    u32 module = program->entities.procedures[import_entity];
+    u32 member = module_lookup(c, module, token_text(s, s->node_tokens[node]));
+    Operand result = invalid_operand();
+    if (member == 0) {
+        error_at(c, node, "the imported source module has no declaration of this name");
+        record(c, node, result);
+    } else {
+        result = operand_of_entity(c, node, member - 1);
+    }
+    return result;
+}
+
+static Operand check_value_selector(Checker *c, u32 node);
+
 Operand check_selector(Checker *c, u32 node) {
+    Source *s = c->source;
+    u32 operand_node = s->node_a[node];
+    u32 imported = 0;
+    if (s->node_kinds[operand_node] == NODE_NAME) {
+        u32 found = scope_lookup(c, token_text(s, s->node_tokens[operand_node]));
+        if (found != 0 && c->program->entities.kinds[found - 1] == ENTITY_MODULE) imported = found;
+    }
+    Operand result = imported != 0 ? check_imported(c, node, imported - 1) : check_value_selector(c, node);
+    return result;
+}
+
+static Operand check_value_selector(Checker *c, u32 node) {
     Source *s = c->source;
     Types *types = c->types;
     Program *program = c->program;
     Text name = token_text(s, s->node_tokens[node]);
-    Operand operand = check_expression(c, s->node_a[node], TYPE_INVALID);
+    u32 operand_node = s->node_a[node];
+    Operand operand = check_expression(c, operand_node, TYPE_INVALID);
     Operand result = invalid_operand();
     if (operand.mode == MODE_INVALID) {
         // A diagnostic exists.

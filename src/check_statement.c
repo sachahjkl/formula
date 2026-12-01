@@ -717,6 +717,7 @@ void check_procedure_body(Checker *c, u32 procedure) {
     u32 saved_first_local = c->procedure_first_local;
     u32 saved_target_count = c->target_count;
     u32 saved_defer_depth = c->defer_depth;
+    u32 saved_file = c->current_file;
     u32 mark = c->local_count;
     c->procedure = procedure;
     c->procedure_type = program->procedure_types[procedure];
@@ -727,6 +728,7 @@ void check_procedure_body(Checker *c, u32 procedure) {
     program->procedure_entity_firsts[procedure] = program->entities.count;
 
     u32 node = program->procedure_nodes[procedure];
+    c->current_file = file_of_node(s, node);
     u32 type_node = s->node_a[node];
     u32 body = record_field(s, s->node_b[node], 0);
     u32 type = c->procedure_type;
@@ -754,4 +756,5 @@ void check_procedure_body(Checker *c, u32 procedure) {
     c->procedure_first_local = saved_first_local;
     c->target_count = saved_target_count;
     c->defer_depth = saved_defer_depth;
+    c->current_file = saved_file;
 }
