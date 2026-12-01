@@ -30,9 +30,15 @@ The typecheck by units of [compiler_architecture.md](compiler_architecture.md), 
 - **The numbers are the ones of a check on one thread**: a body that passes made no type that an earlier body made, and the joins intern in the order of the procedures, so a corpus of bodies with types of their own gives the same bytes as before the layer.
 - **Measure** (2026-12-05, 60,000 procedures that each make an array type of their own, load 57): the check on 16 threads 534 to 544 ms before, 265 to 390 ms after; the same output bytes at 1 and 16 threads, under a shuffled schedule, and as the compiler before.
 
+## The measure of layer 2
+
+- **Built and measured, then taken out** (2026-12-05). Each declaration of one name resolved on a thread, owning its entity, with pending types and pending procedures; a unit of the wave read by another unit failed it (its state changes under the reader). On the corpus one wave resolved the 230,769 declarations, with the same output bytes as one thread.
+- **It was slower**: the jobs took 49 ms on 16 threads (215 ms on one), but the join, on one thread, took about 150 ms: for each unit it interns its signature again (the pending procedure type that each unit made of its own), gives its procedure its index and rewrites its facts. The check went from 143 to 231 ms to 301 to 500 ms on 16 threads. The resolution of one declaration on one thread is about 300 ns, the cost of the join of one unit.
+- **What would change it**: a join that costs less than a resolution, so signatures that pend once for a shape and not once for each unit; and claims of many jobs at a time (the counter of 230,769 small jobs was 5.6% of the profile). Until a program measures the resolution above a tenth of its build, the declarations stay on one thread, and the units of layer 3 wait on names there.
+
 ## The layers
 
 1. **Done: pending types and fields for the bodies.** A speculative body that makes a type passes; the join interns its types and rewrites its facts. Test: bodies that each make types of their own (pointers, slices, arrays of their own shapes) pass the speculation, and the bytes are the same at 1 and 16 threads and under shuffled schedules.
-2. **The declarations as units in waves**, with pending procedures. Measure: the resolution of the corpus on 16 threads against 61 to 92 ms on one.
+2. **Refused for now: the declarations as units in waves**, with pending procedures. Measured (see "The measure of layer 2").
 3. **A missing name as a wait**, and the rounds of the messages replaced by the units that wait. Test: `tests/messages_wait.fm` with no check of the whole module again; a count of the units that each round checks.
 4. **The checker that yields in place**, if the measure of layer 2 asks for it.
