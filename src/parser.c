@@ -158,7 +158,7 @@ static void context_assignments_nest(Parser *p, u32 mark) {
     }
 }
 
-static u32 record(Parser *p, u32 count, const u32 *fields) {
+static u32 record_make(Parser *p, u32 count, const u32 *fields) {
     u32 index = extra_place(p);
     for (u32 i = 0; i < count; i++) extra_add(p, fields[i]);
     return index;
@@ -317,7 +317,7 @@ static u32 parse_struct_type(Parser *p) {
             u32 fields = parse_field_list(p, TOKEN_RIGHT_BRACE, false);
             if (!p->failed) {
                 u32 fields_record[5] = {flags, polymorphic, where, fields, align};
-                result = node_add(p, NODE_STRUCT_TYPE, token, record(p, 5, fields_record), 0);
+                result = node_add(p, NODE_STRUCT_TYPE, token, record_make(p, 5, fields_record), 0);
             }
         }
     }
@@ -381,7 +381,7 @@ static u32 parse_union_type(Parser *p) {
             skip_semicolons(p);
             if (expect(p, TOKEN_RIGHT_BRACE, "expected ',' or '}'")) {
                 u32 fields_record[5] = {flags, polymorphic, where, variants, align};
-                result = node_add(p, NODE_UNION_TYPE, token, record(p, 5, fields_record), 0);
+                result = node_add(p, NODE_UNION_TYPE, token, record_make(p, 5, fields_record), 0);
             }
         }
     }
@@ -472,7 +472,7 @@ static u32 parse_procedure_type(Parser *p) {
                     u32 mark = list_begin(p);
                     u32 names = empty_list(p);
                     u32 field_record[5] = {0, names, type, 0, 0};
-                    list_push(p, node_add(p, NODE_FIELD, type_token, record(p, 5, field_record), 0));
+                    list_push(p, node_add(p, NODE_FIELD, type_token, record_make(p, 5, field_record), 0));
                     results = list_end(p, mark);
                 }
             }
@@ -481,7 +481,7 @@ static u32 parse_procedure_type(Parser *p) {
         }
         if (!p->failed) {
             u32 type_record[4] = {convention, parameters, results, flags};
-            result = node_add(p, NODE_PROCEDURE_TYPE, token, record(p, 4, type_record), 0);
+            result = node_add(p, NODE_PROCEDURE_TYPE, token, record_make(p, 4, type_record), 0);
         }
     }
     return result;
@@ -525,7 +525,7 @@ static u32 parse_procedure(Parser *p, u32 tag_list_mark, bool has_tags) {
         // A declaration with no body: the build binds it to an import.
         p->token++;
         u32 fields[4] = {0, tags, where, first_node};
-        result = node_add(p, NODE_PROCEDURE, token, type, record(p, 4, fields));
+        result = node_add(p, NODE_PROCEDURE, token, type, record_make(p, 4, fields));
     } else if (literal && !p->failed) {
         // Odin allows a new line before the body when a where clause ends the line.
         if (list_count(p->source, where) > 0) skip_semicolons(p);
@@ -539,7 +539,7 @@ static u32 parse_procedure(Parser *p, u32 tag_list_mark, bool has_tags) {
             u32 body = parse_block(p, 0);
             if (!p->failed) {
                 u32 fields[4] = {body, tags, where, first_node};
-                result = node_add(p, NODE_PROCEDURE, token, type, record(p, 4, fields));
+                result = node_add(p, NODE_PROCEDURE, token, type, record_make(p, 4, fields));
             }
         }
     }
@@ -681,7 +681,7 @@ static u32 parse_postfix(Parser *p, u32 operand) {
                 p->expression_level--;
                 if (expect(p, TOKEN_RIGHT_BRACKET, "expected ']' to close the slice")) {
                     u32 fields[3] = {operand, low, high};
-                    operand = node_add(p, NODE_SLICE, token, record(p, 3, fields), 0);
+                    operand = node_add(p, NODE_SLICE, token, record_make(p, 3, fields), 0);
                 }
             } else {
                 p->expression_level--;
@@ -849,7 +849,7 @@ static u32 parse_binary(Parser *p, int precedence) {
             if (expect(p, TOKEN_COLON, "expected ':' in the ternary expression")) {
                 u32 else_value = parse_binary(p, 0);
                 u32 fields[3] = {left, then_value, else_value};
-                left = node_add(p, NODE_TERNARY, operator_token, record(p, 3, fields), 0);
+                left = node_add(p, NODE_TERNARY, operator_token, record_make(p, 3, fields), 0);
             } else {
                 left = 0;
             }
@@ -858,7 +858,7 @@ static u32 parse_binary(Parser *p, int precedence) {
             if (expect(p, TOKEN_ELSE, "expected 'else' in the ternary expression")) {
                 u32 else_value = parse_binary(p, 0);
                 u32 fields[3] = {condition, left, else_value};
-                left = node_add(p, NODE_TERNARY, operator_token, record(p, 3, fields), 0);
+                left = node_add(p, NODE_TERNARY, operator_token, record_make(p, 3, fields), 0);
             } else {
                 left = 0;
             }
@@ -987,7 +987,7 @@ static u32 parse_field_list(Parser *p, Token_Kind close, bool allow_unnamed) {
             if (peek(p) == TOKEN_STRING) tag = p->token++ + 1;
             if (p->failed) break;
             u32 fields[5] = {field_flags, names_list, type, value, tag};
-            u32 field = node_add(p, NODE_FIELD, item_token, record(p, 5, fields), 0);
+            u32 field = node_add(p, NODE_FIELD, item_token, record_make(p, 5, fields), 0);
             // The field takes the place of its names on the stack.
             list_push(p, field);
             pending = p->stack.count;
@@ -1009,7 +1009,7 @@ static u32 parse_field_list(Parser *p, Token_Kind close, bool allow_unnamed) {
                 u32 names = extra_place(p);
                 extra_add(p, 0);
                 u32 fields[5] = {pending_flags, names, type, 0, 0};
-                p->stack.items[i] = node_add(p, NODE_FIELD, s->node_tokens[type], record(p, 5, fields), 0);
+                p->stack.items[i] = node_add(p, NODE_FIELD, s->node_tokens[type], record_make(p, 5, fields), 0);
             }
         }
     }
@@ -1060,7 +1060,7 @@ static u32 parse_declaration(Parser *p, u32 names, u32 attributes, u32 flags) {
     }
     if (!p->failed) {
         u32 fields[5] = {flags, names, type, values, attributes};
-        result = node_add(p, NODE_DECLARATION, token, record(p, 5, fields), 0);
+        result = node_add(p, NODE_DECLARATION, token, record_make(p, 5, fields), 0);
     }
     return result;
 }
@@ -1201,7 +1201,7 @@ static u32 parse_if(Parser *p, u32 label) {
         }
         if (!p->failed) {
             u32 fields[5] = {init, condition, then_body, else_body, label};
-            result = node_add(p, NODE_IF, token, record(p, 5, fields), 0);
+            result = node_add(p, NODE_IF, token, record_make(p, 5, fields), 0);
         }
     }
     return result;
@@ -1235,7 +1235,7 @@ static u32 parse_for(Parser *p, u32 label, u32 flags) {
         p->expression_level = saved;
         u32 body = parse_body(p, 0);
         u32 fields[5] = {0, 0, 0, body, label};
-        result = node_add(p, NODE_FOR, token, record(p, 5, fields), 0);
+        result = node_add(p, NODE_FOR, token, record_make(p, 5, fields), 0);
     } else if (for_is_range(p)) {
         u32 mark = list_begin(p);
         // A value that is not a name stops the loop at once, with no 'in'.
@@ -1259,7 +1259,7 @@ static u32 parse_for(Parser *p, u32 label, u32 flags) {
                 u32 body = parse_body(p, 0);
                 if (!p->failed) {
                     u32 fields[5] = {values, expression, body, label, flags};
-                    result = node_add(p, NODE_RANGE_FOR, token, record(p, 5, fields), 0);
+                    result = node_add(p, NODE_RANGE_FOR, token, record_make(p, 5, fields), 0);
                 }
             }
         }
@@ -1292,7 +1292,7 @@ static u32 parse_for(Parser *p, u32 label, u32 flags) {
             u32 body = parse_body(p, 0);
             if (!p->failed) {
                 u32 fields[5] = {init, condition, post, body, label};
-                result = node_add(p, NODE_FOR, token, record(p, 5, fields), 0);
+                result = node_add(p, NODE_FOR, token, record_make(p, 5, fields), 0);
             }
         }
     }
@@ -1363,7 +1363,7 @@ static u32 parse_switch(Parser *p, u32 label, u32 flags) {
                 p->expression_level--;
             }
             u32 label_fields[2] = {list_end(p, expressions_mark), guard};
-            label_record = record(p, 2, label_fields);
+            label_record = record_make(p, 2, label_fields);
             stop = !expect(p, TOKEN_COLON, "expected ':' after the case");
         }
         if (!stop) {
@@ -1385,7 +1385,7 @@ static u32 parse_switch(Parser *p, u32 label, u32 flags) {
         u32 clauses = list_end(p, mark);
         if (expect(p, TOKEN_RIGHT_BRACE, "expected '}' to close the switch")) {
             u32 fields[5] = {init, tag, clauses, label, flags};
-            result = node_add(p, NODE_SWITCH, token, record(p, 5, fields), 0);
+            result = node_add(p, NODE_SWITCH, token, record_make(p, 5, fields), 0);
         }
     }
     return result;

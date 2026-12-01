@@ -21,21 +21,21 @@ typedef struct Pattern {
     u32 node;
 } Pattern;
 
-#define BINDING_MOST 64
+#define PATTERN_BINDING_MOST 64
 
-typedef struct Binding {
+typedef struct Pattern_Binding {
     Text name;
     u32 node;      // the name node
     u32 type;
     bool reference;
     u32 entity;
-} Binding;
+} Pattern_Binding;
 
 typedef struct Pattern_Check {
     Arena *arena;
     bool allow_bindings; // false in x is P
     bool addressable;    // the scrutinee has an address: &name binds into it
-    Binding bindings[BINDING_MOST];
+    Pattern_Binding bindings[PATTERN_BINDING_MOST];
     u32 binding_count;
 } Pattern_Check;
 
@@ -270,10 +270,10 @@ static Pattern *pattern_binding(Checker *c, Pattern_Check *pc, u32 name_node, u3
         for (u32 i = 0; i < pc->binding_count; i++) twice = twice || text_equal(pc->bindings[i].name, name);
         if (twice) {
             error_at(c, name_node, "this pattern binds this name twice");
-        } else if (pc->binding_count == BINDING_MOST) {
+        } else if (pc->binding_count == PATTERN_BINDING_MOST) {
             error_at(c, name_node, "a case binds 64 names at most");
         } else {
-            Binding *b = &pc->bindings[pc->binding_count++];
+            Pattern_Binding *b = &pc->bindings[pc->binding_count++];
             b->name = name;
             b->node = name_node;
             b->type = type;
@@ -626,8 +626,8 @@ void check_switch_patterns(Checker *c, u32 node, u32 type, bool addressable, u32
         first->addressable = addressable;
         Pattern **alternatives = ARENA_PUSH_ARRAY(arena, Pattern *, count + 1);
         // The name nodes of the bindings of each alternative, with the index of their binding in the first.
-        u32 *binding_nodes = ARENA_PUSH_ARRAY(arena, u32, count * BINDING_MOST + 1);
-        u32 *binding_of_node = ARENA_PUSH_ARRAY(arena, u32, count * BINDING_MOST + 1);
+        u32 *binding_nodes = ARENA_PUSH_ARRAY(arena, u32, count * PATTERN_BINDING_MOST + 1);
+        u32 *binding_of_node = ARENA_PUSH_ARRAY(arena, u32, count * PATTERN_BINDING_MOST + 1);
         u32 binding_node_count = 0;
         for (u32 j = 0; j < count; j++) {
             u32 pattern = list_items(s, patterns)[j];
@@ -662,7 +662,7 @@ void check_switch_patterns(Checker *c, u32 node, u32 type, bool addressable, u32
         }
         binds[i] = first->binding_count > 0;
         for (u32 b = 0; b < first->binding_count; b++) {
-            Binding *binding = &first->bindings[b];
+            Pattern_Binding *binding = &first->bindings[b];
             binding->entity = local_variable(c, binding->name, binding->node, binding->type);
             // A copy takes no value, as the name of switch v in u; a reference writes into the value of the switch.
             if (!binding->reference) program->entities.flags[binding->entity] |= ENTITY_READ_ONLY;
@@ -696,7 +696,7 @@ void check_switch_patterns(Checker *c, u32 node, u32 type, bool addressable, u32
         // A misspelled constant binds a name that matches each value: the
         // unused binding tells it.
         for (u32 b = 0; b < first->binding_count; b++) {
-            Binding *binding = &first->bindings[b];
+            Pattern_Binding *binding = &first->bindings[b];
             if (!binding_used(c, binding->entity, binding->node + 1, clause, binding_nodes, binding_node_count)) {
                 error_at(c, binding->node, "the case does not use this binding: a misspelled constant binds a name");
                 suggest_name(c, binding->name);

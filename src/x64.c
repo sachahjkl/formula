@@ -95,37 +95,37 @@ static u32 code_offset(Emitter *e) {
     return (u32)e->code->used;
 }
 
-static void emit(Emitter *e, u8 byte) {
+static void x64_emit(Emitter *e, u8 byte) {
     u8 *p = arena_push(e->code, 1, 1);
     *p = byte;
 }
 
 static void emit_u32(Emitter *e, u32 value) {
-    for (u32 i = 0; i < 4; i++) emit(e, (u8)(value >> (8 * i)));
+    for (u32 i = 0; i < 4; i++) x64_emit(e, (u8)(value >> (8 * i)));
 }
 
 static void emit_u64(Emitter *e, u64 value) {
-    for (u32 i = 0; i < 8; i++) emit(e, (u8)(value >> (8 * i)));
+    for (u32 i = 0; i < 8; i++) x64_emit(e, (u8)(value >> (8 * i)));
 }
 
 static void rex(Emitter *e, bool wide, u8 reg, u8 index, u8 base, bool force) {
     u8 value = (u8)(0x40 | (wide ? 8 : 0) | ((reg >> 3) << 2) | ((index >> 3) << 1) | (base >> 3));
-    if (value != 0x40 || force) emit(e, value);
+    if (value != 0x40 || force) x64_emit(e, value);
 }
 
 // ModRM with a memory operand [base + displacement].
 static void memory_operand(Emitter *e, u8 reg, u8 base, i32 displacement) {
     u8 low = base & 7;
     if (displacement == 0 && low != 5) {
-        emit(e, (u8)(((reg & 7) << 3) | low));
-        if (low == 4) emit(e, 0x24);
+        x64_emit(e, (u8)(((reg & 7) << 3) | low));
+        if (low == 4) x64_emit(e, 0x24);
     } else if (displacement >= -128 && displacement <= 127) {
-        emit(e, (u8)(0x40 | ((reg & 7) << 3) | low));
-        if (low == 4) emit(e, 0x24);
-        emit(e, (u8)displacement);
+        x64_emit(e, (u8)(0x40 | ((reg & 7) << 3) | low));
+        if (low == 4) x64_emit(e, 0x24);
+        x64_emit(e, (u8)displacement);
     } else {
-        emit(e, (u8)(0x80 | ((reg & 7) << 3) | low));
-        if (low == 4) emit(e, 0x24);
+        x64_emit(e, (u8)(0x80 | ((reg & 7) << 3) | low));
+        if (low == 4) x64_emit(e, 0x24);
         emit_u32(e, (u32)displacement);
     }
 }
@@ -133,8 +133,8 @@ static void memory_operand(Emitter *e, u8 reg, u8 base, i32 displacement) {
 // op r/m64, r64 with two registers.
 static void register_register(Emitter *e, u8 opcode, u8 destination, u8 source) {
     rex(e, true, source, 0, destination, false);
-    emit(e, opcode);
-    emit(e, (u8)(0xC0 | ((source & 7) << 3) | (destination & 7)));
+    x64_emit(e, opcode);
+    x64_emit(e, (u8)(0xC0 | ((source & 7) << 3) | (destination & 7)));
 }
 
 // A move between two registers of either class: mov, movq to or from xmm, movaps.
@@ -147,82 +147,82 @@ static void move(Emitter *e, u8 destination, u8 source) {
         u8 to = (u8)(destination - XMM0);
         u8 from = (u8)(source - XMM0);
         rex(e, false, to, 0, from, false);
-        emit(e, 0x0F);
-        emit(e, 0x28); // movaps
-        emit(e, (u8)(0xC0 | ((to & 7) << 3) | (from & 7)));
+        x64_emit(e, 0x0F);
+        x64_emit(e, 0x28); // movaps
+        x64_emit(e, (u8)(0xC0 | ((to & 7) << 3) | (from & 7)));
     } else {
         // movq xmm, r64 (66 REX.W 0F 6E) or movq r64, xmm (66 REX.W 0F 7E).
         bool into = is_xmm(destination);
         u8 xmm = (u8)((into ? destination : source) - XMM0);
         u8 general = into ? source : destination;
-        emit(e, 0x66);
+        x64_emit(e, 0x66);
         rex(e, true, xmm, 0, general, false);
-        emit(e, 0x0F);
-        emit(e, into ? 0x6E : 0x7E);
-        emit(e, (u8)(0xC0 | ((xmm & 7) << 3) | (general & 7)));
+        x64_emit(e, 0x0F);
+        x64_emit(e, into ? 0x6E : 0x7E);
+        x64_emit(e, (u8)(0xC0 | ((xmm & 7) << 3) | (general & 7)));
     }
 }
 
 static void move_constant(Emitter *e, u8 destination, i64 value) {
     if (value == 0) {
         rex(e, false, destination, 0, destination, false);
-        emit(e, 0x31);
-        emit(e, (u8)(0xC0 | ((destination & 7) << 3) | (destination & 7)));
+        x64_emit(e, 0x31);
+        x64_emit(e, (u8)(0xC0 | ((destination & 7) << 3) | (destination & 7)));
     } else if (value > 0 && value <= 0xFFFFFFFF) {
         rex(e, false, 0, 0, destination, false);
-        emit(e, (u8)(0xB8 + (destination & 7)));
+        x64_emit(e, (u8)(0xB8 + (destination & 7)));
         emit_u32(e, (u32)value);
     } else if (value >= -0x80000000L && value < 0) {
         rex(e, true, 0, 0, destination, false);
-        emit(e, 0xC7);
-        emit(e, (u8)(0xC0 | (destination & 7)));
+        x64_emit(e, 0xC7);
+        x64_emit(e, (u8)(0xC0 | (destination & 7)));
         emit_u32(e, (u32)value);
     } else {
         rex(e, true, 0, 0, destination, false);
-        emit(e, (u8)(0xB8 + (destination & 7)));
+        x64_emit(e, (u8)(0xB8 + (destination & 7)));
         emit_u64(e, (u64)value);
     }
 }
 
 static void load_frame(Emitter *e, u8 destination, i32 offset) {
     rex(e, true, destination, 0, RBP, false);
-    emit(e, 0x8B);
+    x64_emit(e, 0x8B);
     memory_operand(e, destination, RBP, offset);
 }
 
 static void store_frame(Emitter *e, i32 offset, u8 source) {
     rex(e, true, source, 0, RBP, false);
-    emit(e, 0x89);
+    x64_emit(e, 0x89);
     memory_operand(e, source, RBP, offset);
 }
 
 static void lea_frame(Emitter *e, u8 destination, i32 offset) {
     rex(e, true, destination, 0, RBP, false);
-    emit(e, 0x8D);
+    x64_emit(e, 0x8D);
     memory_operand(e, destination, RBP, offset);
 }
 
 // A value in a register is extended to 64 bits by its type.
-static void canonical(Emitter *e, u8 reg, Ir_Type type) {
+static void x64_canonical(Emitter *e, u8 reg, Ir_Type type) {
     switch (type) {
-    case IR_S8: rex(e, true, reg, 0, reg, false); emit(e, 0x0F); emit(e, 0xBE); emit(e, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7))); break;
-    case IR_U8: rex(e, false, reg, 0, reg, reg >= 4); emit(e, 0x0F); emit(e, 0xB6); emit(e, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7))); break;
-    case IR_S16: rex(e, true, reg, 0, reg, false); emit(e, 0x0F); emit(e, 0xBF); emit(e, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7))); break;
-    case IR_U16: rex(e, false, reg, 0, reg, false); emit(e, 0x0F); emit(e, 0xB7); emit(e, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7))); break;
-    case IR_S32: rex(e, true, reg, 0, reg, false); emit(e, 0x63); emit(e, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7))); break;
-    case IR_U32: rex(e, false, reg, 0, reg, false); emit(e, 0x89); emit(e, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7))); break;
+    case IR_S8: rex(e, true, reg, 0, reg, false); x64_emit(e, 0x0F); x64_emit(e, 0xBE); x64_emit(e, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7))); break;
+    case IR_U8: rex(e, false, reg, 0, reg, reg >= 4); x64_emit(e, 0x0F); x64_emit(e, 0xB6); x64_emit(e, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7))); break;
+    case IR_S16: rex(e, true, reg, 0, reg, false); x64_emit(e, 0x0F); x64_emit(e, 0xBF); x64_emit(e, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7))); break;
+    case IR_U16: rex(e, false, reg, 0, reg, false); x64_emit(e, 0x0F); x64_emit(e, 0xB7); x64_emit(e, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7))); break;
+    case IR_S32: rex(e, true, reg, 0, reg, false); x64_emit(e, 0x63); x64_emit(e, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7))); break;
+    case IR_U32: rex(e, false, reg, 0, reg, false); x64_emit(e, 0x89); x64_emit(e, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7))); break;
     default: break;
     }
 }
 
 static void push(Emitter *e, u8 reg) {
     rex(e, false, 0, 0, reg, false);
-    emit(e, (u8)(0x50 + (reg & 7)));
+    x64_emit(e, (u8)(0x50 + (reg & 7)));
 }
 
 static void pop(Emitter *e, u8 reg) {
     rex(e, false, 0, 0, reg, false);
-    emit(e, (u8)(0x58 + (reg & 7)));
+    x64_emit(e, (u8)(0x58 + (reg & 7)));
 }
 
 // Gives the value in the register.
@@ -237,16 +237,16 @@ static void load_value(Generator *g, u8 reg, u32 value) {
     } else if (op == IR_PROCEDURE) {
         // lea reg, [rip + displacement] to the start of the procedure, resolved as a call.
         rex(e, true, reg, 0, 0, false);
-        emit(e, 0x8D);
-        emit(e, (u8)(0x05 | ((reg & 7) << 3)));
+        x64_emit(e, 0x8D);
+        x64_emit(e, (u8)(0x05 | ((reg & 7) << 3)));
         u32_array_push(e->arena, &e->call_offsets, code_offset(e));
         u32_array_push(e->arena, &e->call_offsets, ir->a[value]);
         emit_u32(e, 0);
     } else if (op == IR_DATA) {
         // lea reg, [rip + displacement]: the image resolves the displacement.
         rex(e, true, reg, 0, 0, false);
-        emit(e, 0x8D);
-        emit(e, (u8)(0x05 | ((reg & 7) << 3)));
+        x64_emit(e, 0x8D);
+        x64_emit(e, (u8)(0x05 | ((reg & 7) << 3)));
         Program *program = g->program;
         (void)program;
         u32_array_push(e->arena, &e->references, code_offset(e));
@@ -262,20 +262,20 @@ static void load_value(Generator *g, u8 reg, u32 value) {
 
 // The SSE forms on xmm0 to xmm7: a prefix, 0F, an opcode, then the operand.
 static void sse_frame(Emitter *e, u8 prefix, u8 opcode, u8 xmm, i32 offset) {
-    emit(e, prefix);
+    x64_emit(e, prefix);
     rex(e, false, xmm, 0, RBP, false);
-    emit(e, 0x0F);
-    emit(e, opcode);
+    x64_emit(e, 0x0F);
+    x64_emit(e, opcode);
     memory_operand(e, xmm, RBP, offset);
 }
 
 // An SSE form with a memory operand [base + displacement]: movdqu loads (6F)
 // and stores (7F).
 static void sse_memory_at(Emitter *e, u8 prefix, u8 opcode, u8 xmm, u8 base, i32 displacement) {
-    emit(e, prefix);
+    x64_emit(e, prefix);
     rex(e, false, xmm, 0, base, false);
-    emit(e, 0x0F);
-    emit(e, opcode);
+    x64_emit(e, 0x0F);
+    x64_emit(e, opcode);
     memory_operand(e, xmm, base, displacement);
 }
 
@@ -326,9 +326,9 @@ static void vector_from(Generator *g, u8 xmm, Location location, bool zero) {
     } else if (is_xmm(location.reg)) {
         if (location.reg - XMM0 != xmm) {
             rex(e, false, xmm, 0, (u8)(location.reg - XMM0), false);
-            emit(e, 0x0F);
-            emit(e, 0x28); // movaps
-            emit(e, (u8)(0xC0 | ((xmm & 7) << 3) | ((location.reg - XMM0) & 7)));
+            x64_emit(e, 0x0F);
+            x64_emit(e, 0x28); // movaps
+            x64_emit(e, (u8)(0xC0 | ((xmm & 7) << 3) | ((location.reg - XMM0) & 7)));
         }
     } else {
         sse_memory_at(e, 0xF3, 0x6F, xmm, RBP, location.offset); // movdqu
@@ -340,9 +340,9 @@ static void vector_to(Generator *g, Location location, u8 xmm) {
     if (is_xmm(location.reg)) {
         if (location.reg - XMM0 != xmm) {
             rex(e, false, (u8)(location.reg - XMM0), 0, xmm, false);
-            emit(e, 0x0F);
-            emit(e, 0x28);
-            emit(e, (u8)(0xC0 | (((location.reg - XMM0) & 7) << 3) | (xmm & 7)));
+            x64_emit(e, 0x0F);
+            x64_emit(e, 0x28);
+            x64_emit(e, (u8)(0xC0 | (((location.reg - XMM0) & 7) << 3) | (xmm & 7)));
         }
     } else if (location.offset != 0) {
         sse_memory_at(e, 0xF3, 0x7F, xmm, RBP, location.offset);
@@ -363,28 +363,28 @@ static u8 vector_operand(Generator *g, u32 value, u8 xmm) {
 }
 
 static void sse_registers(Emitter *e, u8 prefix, u8 opcode, u8 destination, u8 source) {
-    if (prefix != 0) emit(e, prefix);
+    if (prefix != 0) x64_emit(e, prefix);
     rex(e, false, destination, 0, source, false);
-    emit(e, 0x0F);
-    emit(e, opcode);
-    emit(e, (u8)(0xC0 | ((destination & 7) << 3) | (source & 7)));
+    x64_emit(e, 0x0F);
+    x64_emit(e, opcode);
+    x64_emit(e, (u8)(0xC0 | ((destination & 7) << 3) | (source & 7)));
 }
 
 // movq xmm, gpr and movq gpr, xmm.
 static void move_to_xmm(Emitter *e, u8 xmm, u8 reg) {
-    emit(e, 0x66);
+    x64_emit(e, 0x66);
     rex(e, true, xmm, 0, reg, false);
-    emit(e, 0x0F);
-    emit(e, 0x6E);
-    emit(e, (u8)(0xC0 | ((xmm & 7) << 3) | (reg & 7)));
+    x64_emit(e, 0x0F);
+    x64_emit(e, 0x6E);
+    x64_emit(e, (u8)(0xC0 | ((xmm & 7) << 3) | (reg & 7)));
 }
 
 static void move_from_xmm(Emitter *e, u8 reg, u8 xmm) {
-    emit(e, 0x66);
+    x64_emit(e, 0x66);
     rex(e, true, xmm, 0, reg, false);
-    emit(e, 0x0F);
-    emit(e, 0x7E);
-    emit(e, (u8)(0xC0 | ((xmm & 7) << 3) | (reg & 7)));
+    x64_emit(e, 0x0F);
+    x64_emit(e, 0x7E);
+    x64_emit(e, (u8)(0xC0 | ((xmm & 7) << 3) | (reg & 7)));
 }
 
 static void store_value(Generator *g, u32 value, u8 reg);
@@ -430,7 +430,7 @@ static void load_keeping_flags(Generator *g, u8 reg, u32 value) {
     Emitter *e = g->e;
     if (g->ir->ops[value] == IR_CONSTANT && g->ir->constants[value] == 0) {
         rex(e, false, 0, 0, reg, false);
-        emit(e, (u8)(0xB8 + (reg & 7)));
+        x64_emit(e, (u8)(0xB8 + (reg & 7)));
         emit_u32(e, 0);
     } else {
         load_value(g, reg, value);
@@ -474,9 +474,9 @@ static bool immediate_of(Ir *ir, u32 value, i32 *immediate) {
 static void register_immediate(Emitter *e, u8 extension, u8 reg, i32 immediate) {
     bool small = immediate >= -128 && immediate <= 127;
     rex(e, true, 0, 0, reg, false);
-    emit(e, small ? 0x83 : 0x81);
-    emit(e, (u8)(0xC0 | (extension << 3) | (reg & 7)));
-    if (small) emit(e, (u8)immediate);
+    x64_emit(e, small ? 0x83 : 0x81);
+    x64_emit(e, (u8)(0xC0 | (extension << 3) | (reg & 7)));
+    if (small) x64_emit(e, (u8)immediate);
     else emit_u32(e, (u32)immediate);
 }
 
@@ -596,22 +596,22 @@ static void patch_add(Generator *g, u32 at, u32 target) {
 }
 
 static void jump_to(Generator *g, u32 block) {
-    emit(g->e, 0xE9);
+    x64_emit(g->e, 0xE9);
     patch_add(g, code_offset(g->e), block);
     emit_u32(g->e, 0);
 }
 
 static void jump_if(Generator *g, u8 condition, u32 block) {
-    emit(g->e, 0x0F);
-    emit(g->e, (u8)(0x80 | condition));
+    x64_emit(g->e, 0x0F);
+    x64_emit(g->e, (u8)(0x80 | condition));
     patch_add(g, code_offset(g->e), block);
     emit_u32(g->e, 0);
 }
 
 // A short forward jump inside the code of one instruction: gives the place of its byte.
 static u32 short_jump(Emitter *e, u8 opcode) {
-    emit(e, opcode);
-    emit(e, 0);
+    x64_emit(e, opcode);
+    x64_emit(e, 0);
     return code_offset(e) - 1;
 }
 
@@ -641,10 +641,10 @@ static u8 condition_of(Ir_Op op, bool is_signed) {
 
 // mov of a width between a register and [base + displacement]: load or store.
 static void memory_move(Emitter *e, bool load, u32 width, u8 reg, u8 base, i32 displacement) {
-    if (width == 2) emit(e, 0x66);
+    if (width == 2) x64_emit(e, 0x66);
     rex(e, width == 8, reg, 0, base, width == 1 && reg >= 4);
-    if (width == 1) emit(e, load ? 0x8A : 0x88);
-    else emit(e, load ? 0x8B : 0x89);
+    if (width == 1) x64_emit(e, load ? 0x8A : 0x88);
+    else x64_emit(e, load ? 0x8B : 0x89);
     memory_operand(e, reg, base, displacement);
 }
 
@@ -672,11 +672,11 @@ static void copy_bytes(Emitter *e, u32 count, bool zero) {
         if (!zero) memory_move(e, true, 8, R11, RCX, 0);
         memory_move(e, false, 8, R11, RAX, 0);
         // add rax, 8; add rcx, 8; dec rdx; jnz top
-        rex(e, true, 0, 0, RAX, false); emit(e, 0x83); emit(e, (u8)(0xC0 | (RAX & 7))); emit(e, 8);
-        if (!zero) { rex(e, true, 0, 0, RCX, false); emit(e, 0x83); emit(e, (u8)(0xC0 | (RCX & 7))); emit(e, 8); }
-        rex(e, true, 0, 0, RDX, false); emit(e, 0xFF); emit(e, (u8)(0xC8 | (RDX & 7)));
-        emit(e, 0x75);
-        emit(e, (u8)(top - (code_offset(e) + 1)));
+        rex(e, true, 0, 0, RAX, false); x64_emit(e, 0x83); x64_emit(e, (u8)(0xC0 | (RAX & 7))); x64_emit(e, 8);
+        if (!zero) { rex(e, true, 0, 0, RCX, false); x64_emit(e, 0x83); x64_emit(e, (u8)(0xC0 | (RCX & 7))); x64_emit(e, 8); }
+        rex(e, true, 0, 0, RDX, false); x64_emit(e, 0xFF); x64_emit(e, (u8)(0xC8 | (RDX & 7)));
+        x64_emit(e, 0x75);
+        x64_emit(e, (u8)(top - (code_offset(e) + 1)));
         count -= words * 8;
     }
     while (count > 0) {
@@ -693,14 +693,14 @@ static void epilogue(Generator *g) {
     if (g->saved_count > 0) {
         // rsp back to the saved registers: lea rsp, [rbp - 8 * count]
         rex(e, true, RSP, 0, RBP, false);
-        emit(e, 0x8D);
+        x64_emit(e, 0x8D);
         memory_operand(e, RSP, RBP, -(i32)(8 * g->saved_count));
         for (u32 i = g->saved_count; i > 0; i--) pop(e, g->saved[i - 1]);
     } else {
         move(e, RSP, RBP);
     }
     pop(e, RBP);
-    emit(e, 0xC3);
+    x64_emit(e, 0xC3);
 }
 
 // The instructions on floats: the operands in xmm0 and xmm1, the result in
@@ -761,14 +761,14 @@ static void emit_float(Generator *g, u32 v) {
         sse_registers(e, operand_type == IR_F64 ? 0x66 : 0, 0x2E, 0, float_operand(g, swap ? a : ir->b[v], 1));
         if (op == IR_EQUAL || op == IR_NOT_EQUAL) {
             // sete/setne al, setnp/setp cl, then and/or.
-            emit(e, 0x0F); emit(e, op == IR_EQUAL ? 0x94 : 0x95); emit(e, 0xC0);
-            emit(e, 0x0F); emit(e, op == IR_EQUAL ? 0x9B : 0x9A); emit(e, 0xC1);
-            emit(e, op == IR_EQUAL ? 0x20 : 0x08); emit(e, 0xC8);
+            x64_emit(e, 0x0F); x64_emit(e, op == IR_EQUAL ? 0x94 : 0x95); x64_emit(e, 0xC0);
+            x64_emit(e, 0x0F); x64_emit(e, op == IR_EQUAL ? 0x9B : 0x9A); x64_emit(e, 0xC1);
+            x64_emit(e, op == IR_EQUAL ? 0x20 : 0x08); x64_emit(e, 0xC8);
         } else {
             u8 condition = (op == IR_LESS || op == IR_GREATER) ? 0x97 : 0x93;
-            emit(e, 0x0F); emit(e, condition); emit(e, 0xC0);
+            x64_emit(e, 0x0F); x64_emit(e, condition); x64_emit(e, 0xC0);
         }
-        canonical(e, RAX, IR_U8);
+        x64_canonical(e, RAX, IR_U8);
         store_value(g, v, RAX);
         break;
     }
@@ -789,18 +789,18 @@ static void emit_float(Generator *g, u32 v) {
             if (!source_signed && operand_type == IR_64) {
                 register_register(e, 0x85, RAX, RAX);
                 u32 negative = short_jump(e, 0x78);
-                emit(e, to_prefix); rex(e, true, 0, 0, RAX, false); emit(e, 0x0F); emit(e, 0x2A); emit(e, 0xC0);
+                x64_emit(e, to_prefix); rex(e, true, 0, 0, RAX, false); x64_emit(e, 0x0F); x64_emit(e, 0x2A); x64_emit(e, 0xC0);
                 u32 done = short_jump(e, 0xEB);
                 short_land(e, negative);
                 move(e, RCX, RAX);
-                rex(e, true, 0, 0, RCX, false); emit(e, 0xD1); emit(e, (u8)(0xE8 | (RCX & 7))); // shr rcx, 1
-                rex(e, false, 0, 0, RAX, false); emit(e, 0x83); emit(e, (u8)(0xE0 | (RAX & 7))); emit(e, 1); // and eax, 1
+                rex(e, true, 0, 0, RCX, false); x64_emit(e, 0xD1); x64_emit(e, (u8)(0xE8 | (RCX & 7))); // shr rcx, 1
+                rex(e, false, 0, 0, RAX, false); x64_emit(e, 0x83); x64_emit(e, (u8)(0xE0 | (RAX & 7))); x64_emit(e, 1); // and eax, 1
                 register_register(e, 0x09, RCX, RAX);
-                emit(e, to_prefix); rex(e, true, 0, 0, RCX, false); emit(e, 0x0F); emit(e, 0x2A); emit(e, (u8)(0xC0 | (RCX & 7)));
+                x64_emit(e, to_prefix); rex(e, true, 0, 0, RCX, false); x64_emit(e, 0x0F); x64_emit(e, 0x2A); x64_emit(e, (u8)(0xC0 | (RCX & 7)));
                 sse_registers(e, to_prefix, 0x58, 0, 0);
                 short_land(e, done);
             } else {
-                emit(e, to_prefix); rex(e, true, 0, 0, RAX, false); emit(e, 0x0F); emit(e, 0x2A); emit(e, 0xC0);
+                x64_emit(e, to_prefix); rex(e, true, 0, 0, RAX, false); x64_emit(e, 0x0F); x64_emit(e, 0x2A); x64_emit(e, 0xC0);
             }
             store_float(g, v, 0);
         } else {
@@ -823,18 +823,18 @@ static void emit_float(Generator *g, u32 v) {
                 move_to_xmm(e, 1, R11);
                 sse_registers(e, operand_type == IR_F64 ? 0x66 : 0, 0x2E, 0, 1);
                 u32 large = short_jump(e, 0x73); // jae
-                emit(e, from_prefix); rex(e, true, 0, 0, 0, false); emit(e, 0x0F); emit(e, 0x2C); emit(e, 0xC0);
+                x64_emit(e, from_prefix); rex(e, true, 0, 0, 0, false); x64_emit(e, 0x0F); x64_emit(e, 0x2C); x64_emit(e, 0xC0);
                 u32 done = short_jump(e, 0xEB);
                 short_land(e, large);
                 sse_registers(e, from_prefix, 0x5C, 0, 1);
-                emit(e, from_prefix); rex(e, true, 0, 0, 0, false); emit(e, 0x0F); emit(e, 0x2C); emit(e, 0xC0);
+                x64_emit(e, from_prefix); rex(e, true, 0, 0, 0, false); x64_emit(e, 0x0F); x64_emit(e, 0x2C); x64_emit(e, 0xC0);
                 move_constant(e, RCX, (i64)((u64)1 << 63));
                 register_register(e, 0x31, RAX, RCX);
                 short_land(e, done);
             } else {
-                emit(e, from_prefix); rex(e, true, 0, 0, 0, false); emit(e, 0x0F); emit(e, 0x2C); emit(e, 0xC0);
+                x64_emit(e, from_prefix); rex(e, true, 0, 0, 0, false); x64_emit(e, 0x0F); x64_emit(e, 0x2C); x64_emit(e, 0xC0);
             }
-            canonical(e, RAX, type);
+            x64_canonical(e, RAX, type);
             store_value(g, v, RAX);
         }
         break;
@@ -848,11 +848,11 @@ static void emit_float(Generator *g, u32 v) {
 // type: 66 for 16 bits, REX.W for 64; the opcode of 8 bits, plus 1 for the others.
 static void atomic_memory(Emitter *e, Ir_Type type, bool lock, bool two_byte, u8 opcode, u8 reg) {
     u32 size = type == IR_S8 || type == IR_U8 ? 1 : type == IR_S16 || type == IR_U16 ? 2 : type == IR_S32 || type == IR_U32 ? 4 : 8;
-    if (lock) emit(e, 0xF0);
-    if (size == 2) emit(e, 0x66);
+    if (lock) x64_emit(e, 0xF0);
+    if (size == 2) x64_emit(e, 0x66);
     rex(e, size == 8, reg, 0, R10, size == 1 && reg >= 4);
-    if (two_byte) emit(e, 0x0F);
-    emit(e, size == 1 ? opcode : (u8)(opcode + 1));
+    if (two_byte) x64_emit(e, 0x0F);
+    x64_emit(e, size == 1 ? opcode : (u8)(opcode + 1));
     memory_operand(e, reg, R10, 0);
 }
 
@@ -868,9 +868,9 @@ static void emit_atomic(Generator *g, u32 v) {
         load_value(g, RAX, ir->b[v]);
         load_value(g, RCX, ir->c[v]);
         atomic_memory(e, type, true, true, 0xB0, RCX);
-        emit(e, 0x0F); emit(e, 0x94); emit(e, 0xC2); // sete dl
-        emit(e, 0x0F); emit(e, 0xB6); emit(e, 0xD2); // movzx edx, dl
-        canonical(e, RAX, type);
+        x64_emit(e, 0x0F); x64_emit(e, 0x94); x64_emit(e, 0xC2); // sete dl
+        x64_emit(e, 0x0F); x64_emit(e, 0xB6); x64_emit(e, 0xD2); // movzx edx, dl
+        x64_canonical(e, RAX, type);
         store_value(g, v, RAX);
     } else {
         load_value(g, R11, ir->b[v]);
@@ -885,16 +885,16 @@ static void emit_atomic(Generator *g, u32 v) {
         case ATOMIC_SUBTRACT:
             if (kind == ATOMIC_SUBTRACT) {
                 rex(e, true, 0, 0, RCX, false);
-                emit(e, 0xF7);
-                emit(e, (u8)(0xC0 | (3 << 3) | (RCX & 7))); // neg rcx
+                x64_emit(e, 0xF7);
+                x64_emit(e, (u8)(0xC0 | (3 << 3) | (RCX & 7))); // neg rcx
             }
             atomic_memory(e, type, true, true, 0xC0, RCX);
-            canonical(e, RCX, type);
+            x64_canonical(e, RCX, type);
             store_value(g, v, RCX);
             break;
         case ATOMIC_EXCHANGE:
             atomic_memory(e, type, false, false, 0x86, RCX);
-            canonical(e, RCX, type);
+            x64_canonical(e, RCX, type);
             store_value(g, v, RCX);
             break;
         default: {
@@ -906,13 +906,13 @@ static void emit_atomic(Generator *g, u32 v) {
             register_register(e, opcode, RCX, R11);
             if (kind == ATOMIC_NAND) {
                 rex(e, true, 0, 0, RCX, false);
-                emit(e, 0xF7);
-                emit(e, (u8)(0xC0 | (2 << 3) | (RCX & 7))); // not rcx
+                x64_emit(e, 0xF7);
+                x64_emit(e, (u8)(0xC0 | (2 << 3) | (RCX & 7))); // not rcx
             }
             atomic_memory(e, type, true, true, 0xB0, RCX);
-            emit(e, 0x75);
-            emit(e, (u8)(retry - (code_offset(e) + 1)));
-            canonical(e, RAX, type);
+            x64_emit(e, 0x75);
+            x64_emit(e, (u8)(retry - (code_offset(e) + 1)));
+            x64_canonical(e, RAX, type);
             store_value(g, v, RAX);
             break;
         }
@@ -987,9 +987,9 @@ static void emit_x86(Generator *g, u32 v) {
     case BUILTIN_X86_IN_16:
     case BUILTIN_X86_IN_32:
         load_value(g, RDX, ir->a[v]);
-        if (builtin == BUILTIN_X86_IN_16) emit(e, 0x66);
-        emit(e, builtin == BUILTIN_X86_IN_8 ? 0xEC : 0xED);          // in al, dx / in ax, dx / in eax, dx
-        canonical(e, RAX, (Ir_Type)ir->types[v]);
+        if (builtin == BUILTIN_X86_IN_16) x64_emit(e, 0x66);
+        x64_emit(e, builtin == BUILTIN_X86_IN_8 ? 0xEC : 0xED);          // in al, dx / in ax, dx / in eax, dx
+        x64_canonical(e, RAX, (Ir_Type)ir->types[v]);
         store_value(g, v, RAX);
         break;
     case BUILTIN_X86_OUT_8:
@@ -997,13 +997,13 @@ static void emit_x86(Generator *g, u32 v) {
     case BUILTIN_X86_OUT_32:
         load_value(g, RDX, ir->a[v]);
         load_value(g, RAX, ir->b[v]);
-        if (builtin == BUILTIN_X86_OUT_16) emit(e, 0x66);
-        emit(e, builtin == BUILTIN_X86_OUT_8 ? 0xEE : 0xEF);         // out dx, al / out dx, ax / out dx, eax
+        if (builtin == BUILTIN_X86_OUT_16) x64_emit(e, 0x66);
+        x64_emit(e, builtin == BUILTIN_X86_OUT_8 ? 0xEE : 0xEF);         // out dx, al / out dx, ax / out dx, eax
         break;
     case BUILTIN_X86_RDMSR:
         // rdmsr clears the high halves of rax and rdx.
         load_value(g, RCX, ir->a[v]);
-        emit(e, 0x0F); emit(e, 0x32);                                // rdmsr
+        x64_emit(e, 0x0F); x64_emit(e, 0x32);                                // rdmsr
         store_value(g, v, RAX);
         break;
     case BUILTIN_X86_WRMSR:
@@ -1012,46 +1012,46 @@ static void emit_x86(Generator *g, u32 v) {
         load_value(g, RAX, ir->b[v]);
         load_value(g, RDX, ir->c[v]);
         if (builtin == BUILTIN_X86_WRMSR) {
-            emit(e, 0x0F); emit(e, 0x30);                            // wrmsr
+            x64_emit(e, 0x0F); x64_emit(e, 0x30);                            // wrmsr
         } else {
-            emit(e, 0x0F); emit(e, 0x01); emit(e, 0xD1);             // xsetbv
+            x64_emit(e, 0x0F); x64_emit(e, 0x01); x64_emit(e, 0xD1);             // xsetbv
         }
         break;
     case BUILTIN_X86_READ_CR:
     case BUILTIN_X86_READ_DR:
-        if (number >= 8) emit(e, 0x44);                              // REX.R: cr8
-        emit(e, 0x0F); emit(e, builtin == BUILTIN_X86_READ_CR ? 0x20 : 0x21); emit(e, register_modrm); // mov rax, crN / drN
+        if (number >= 8) x64_emit(e, 0x44);                              // REX.R: cr8
+        x64_emit(e, 0x0F); x64_emit(e, builtin == BUILTIN_X86_READ_CR ? 0x20 : 0x21); x64_emit(e, register_modrm); // mov rax, crN / drN
         store_value(g, v, RAX);
         break;
     case BUILTIN_X86_WRITE_CR:
     case BUILTIN_X86_WRITE_DR:
         load_value(g, RAX, ir->a[v]);
-        if (number >= 8) emit(e, 0x44);
-        emit(e, 0x0F); emit(e, builtin == BUILTIN_X86_WRITE_CR ? 0x22 : 0x23); emit(e, register_modrm); // mov crN / drN, rax
+        if (number >= 8) x64_emit(e, 0x44);
+        x64_emit(e, 0x0F); x64_emit(e, builtin == BUILTIN_X86_WRITE_CR ? 0x22 : 0x23); x64_emit(e, register_modrm); // mov crN / drN, rax
         break;
-    case BUILTIN_X86_CLI: emit(e, 0xFA); break;                      // cli
-    case BUILTIN_X86_STI: emit(e, 0xFB); break;                      // sti
-    case BUILTIN_X86_STAC: emit(e, 0x0F); emit(e, 0x01); emit(e, 0xCB); break; // stac
-    case BUILTIN_X86_CLAC: emit(e, 0x0F); emit(e, 0x01); emit(e, 0xCA); break; // clac
+    case BUILTIN_X86_CLI: x64_emit(e, 0xFA); break;                      // cli
+    case BUILTIN_X86_STI: x64_emit(e, 0xFB); break;                      // sti
+    case BUILTIN_X86_STAC: x64_emit(e, 0x0F); x64_emit(e, 0x01); x64_emit(e, 0xCB); break; // stac
+    case BUILTIN_X86_CLAC: x64_emit(e, 0x0F); x64_emit(e, 0x01); x64_emit(e, 0xCA); break; // clac
     case BUILTIN_X86_INVLPG:
         load_value(g, RAX, ir->a[v]);
-        emit(e, 0x0F); emit(e, 0x01); emit(e, 0x38);                 // invlpg [rax]
+        x64_emit(e, 0x0F); x64_emit(e, 0x01); x64_emit(e, 0x38);                 // invlpg [rax]
         break;
     case BUILTIN_X86_CLFLUSH:
         load_value(g, RAX, ir->a[v]);
-        emit(e, 0x0F); emit(e, 0xAE); emit(e, 0x38);                 // clflush [rax]
+        x64_emit(e, 0x0F); x64_emit(e, 0xAE); x64_emit(e, 0x38);                 // clflush [rax]
         break;
     case BUILTIN_X86_LIDT:
         load_value(g, RAX, ir->a[v]);
-        emit(e, 0x0F); emit(e, 0x01); emit(e, 0x18);                 // lidt [rax]
+        x64_emit(e, 0x0F); x64_emit(e, 0x01); x64_emit(e, 0x18);                 // lidt [rax]
         break;
     case BUILTIN_X86_LTR:
         load_value(g, RAX, ir->a[v]);
-        emit(e, 0x0F); emit(e, 0x00); emit(e, 0xD8);                 // ltr ax
+        x64_emit(e, 0x0F); x64_emit(e, 0x00); x64_emit(e, 0xD8);                 // ltr ax
         break;
     case BUILTIN_X86_GS_LOAD:
         load_value(g, RAX, ir->a[v]);
-        emit(e, 0x65); emit(e, 0x48); emit(e, 0x8B); emit(e, 0x00);  // mov rax, gs:[rax]
+        x64_emit(e, 0x65); x64_emit(e, 0x48); x64_emit(e, 0x8B); x64_emit(e, 0x00);  // mov rax, gs:[rax]
         store_value(g, v, RAX);
         break;
     case BUILTIN_X86_DIV:
@@ -1060,7 +1060,7 @@ static void emit_x86(Generator *g, u32 v) {
         load_value(g, RAX, ir->a[v]);
         load_value(g, RDX, ir->b[v]);
         load_value(g, R11, ir->c[v]);
-        emit(e, 0x49); emit(e, 0xF7); emit(e, 0xF3);                 // div r11
+        x64_emit(e, 0x49); x64_emit(e, 0xF7); x64_emit(e, 0xF3);                 // div r11
         store_value(g, v, RAX);
         break;
     case BUILTIN_X86_REP_MOVSB:
@@ -1074,8 +1074,8 @@ static void emit_x86(Generator *g, u32 v) {
         move(e, RDI, RAX);
         move(e, RSI, RDX);
         move(e, RCX, R11);
-        emit(e, 0xFC);                                               // cld
-        emit(e, 0xF3); emit(e, 0xA4);                                // rep movsb
+        x64_emit(e, 0xFC);                                               // cld
+        x64_emit(e, 0xF3); x64_emit(e, 0xA4);                                // rep movsb
         move(e, RAX, RDI);
         move(e, RDX, RSI);
         pop(e, RDI);
@@ -1132,21 +1132,21 @@ static void memory_rex(Emitter *e, bool wide, u8 reg, Memory m, bool force) {
 }
 
 // ModRM, SIB and displacement of a memory operand.
-static void memory_at(Emitter *e, u8 reg, Memory m) {
+static void x64_memory_at(Emitter *e, u8 reg, Memory m) {
     if (m.index == NO_REGISTER) {
         memory_operand(e, reg, m.base, m.displacement);
     } else {
         u8 sib = (u8)((m.scale << 6) | ((m.index & 7) << 3) | (m.base & 7));
         if (m.displacement == 0 && (m.base & 7) != 5) {
-            emit(e, (u8)(((reg & 7) << 3) | 4));
-            emit(e, sib);
+            x64_emit(e, (u8)(((reg & 7) << 3) | 4));
+            x64_emit(e, sib);
         } else if (m.displacement >= -128 && m.displacement <= 127) {
-            emit(e, (u8)(0x40 | ((reg & 7) << 3) | 4));
-            emit(e, sib);
-            emit(e, (u8)m.displacement);
+            x64_emit(e, (u8)(0x40 | ((reg & 7) << 3) | 4));
+            x64_emit(e, sib);
+            x64_emit(e, (u8)m.displacement);
         } else {
-            emit(e, (u8)(0x80 | ((reg & 7) << 3) | 4));
-            emit(e, sib);
+            x64_emit(e, (u8)(0x80 | ((reg & 7) << 3) | 4));
+            x64_emit(e, sib);
             emit_u32(e, (u32)m.displacement);
         }
     }
@@ -1154,11 +1154,11 @@ static void memory_at(Emitter *e, u8 reg, Memory m) {
 
 // An SSE form (movss, movsd) between an xmm register and memory.
 static void sse_memory_operand(Emitter *e, u8 prefix, u8 opcode, u8 xmm, Memory m) {
-    emit(e, prefix);
+    x64_emit(e, prefix);
     memory_rex(e, false, xmm, m, false);
-    emit(e, 0x0F);
-    emit(e, opcode);
-    memory_at(e, xmm, m);
+    x64_emit(e, 0x0F);
+    x64_emit(e, opcode);
+    x64_memory_at(e, xmm, m);
 }
 
 // A load of the release mode: straight into the register of the value, an
@@ -1173,15 +1173,15 @@ static void emit_load(Generator *g, u32 v) {
     } else {
         u8 d = result_register(g, v);
         switch (type) {
-        case IR_S8: memory_rex(e, true, d, m, false); emit(e, 0x0F); emit(e, 0xBE); break;
-        case IR_U8: memory_rex(e, false, d, m, false); emit(e, 0x0F); emit(e, 0xB6); break;
-        case IR_S16: memory_rex(e, true, d, m, false); emit(e, 0x0F); emit(e, 0xBF); break;
-        case IR_U16: memory_rex(e, false, d, m, false); emit(e, 0x0F); emit(e, 0xB7); break;
-        case IR_S32: memory_rex(e, true, d, m, false); emit(e, 0x63); break;
-        case IR_U32: case IR_F32: memory_rex(e, false, d, m, false); emit(e, 0x8B); break;
-        default: memory_rex(e, true, d, m, false); emit(e, 0x8B); break;
+        case IR_S8: memory_rex(e, true, d, m, false); x64_emit(e, 0x0F); x64_emit(e, 0xBE); break;
+        case IR_U8: memory_rex(e, false, d, m, false); x64_emit(e, 0x0F); x64_emit(e, 0xB6); break;
+        case IR_S16: memory_rex(e, true, d, m, false); x64_emit(e, 0x0F); x64_emit(e, 0xBF); break;
+        case IR_U16: memory_rex(e, false, d, m, false); x64_emit(e, 0x0F); x64_emit(e, 0xB7); break;
+        case IR_S32: memory_rex(e, true, d, m, false); x64_emit(e, 0x63); break;
+        case IR_U32: case IR_F32: memory_rex(e, false, d, m, false); x64_emit(e, 0x8B); break;
+        default: memory_rex(e, true, d, m, false); x64_emit(e, 0x8B); break;
         }
-        memory_at(e, d, m);
+        x64_memory_at(e, d, m);
         store_value(g, v, d);
     }
 }
@@ -1200,20 +1200,20 @@ static void emit_store(Generator *g, u32 v) {
         sse_memory_operand(e, stored == IR_F32 ? 0xF3 : 0xF2, 0x11, (u8)(g->locations[value].reg - XMM0), m); // movss or movsd
     } else if (immediate_of(ir, value, &immediate)) {
         // mov [memory], imm of the width: C6 for a byte, C7 for the others.
-        if (width == 2) emit(e, 0x66);
+        if (width == 2) x64_emit(e, 0x66);
         memory_rex(e, width == 8, 0, m, false);
-        emit(e, width == 1 ? 0xC6 : 0xC7);
-        memory_at(e, 0, m);
-        if (width == 1) emit(e, (u8)immediate);
-        else if (width == 2) { emit(e, (u8)immediate); emit(e, (u8)(immediate >> 8)); }
+        x64_emit(e, width == 1 ? 0xC6 : 0xC7);
+        x64_memory_at(e, 0, m);
+        if (width == 1) x64_emit(e, (u8)immediate);
+        else if (width == 2) { x64_emit(e, (u8)immediate); x64_emit(e, (u8)(immediate >> 8)); }
         else emit_u32(e, (u32)immediate);
     } else {
         u8 source = address_register(g, value, RCX);
         // mov [memory], source of the width.
-        if (width == 2) emit(e, 0x66);
+        if (width == 2) x64_emit(e, 0x66);
         memory_rex(e, width == 8, source, m, width == 1 && source >= 4);
-        emit(e, width == 1 ? 0x88 : 0x89);
-        memory_at(e, source, m);
+        x64_emit(e, width == 1 ? 0x88 : 0x89);
+        x64_memory_at(e, source, m);
     }
 }
 
@@ -1248,28 +1248,28 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         break;
     case IR_FENCE:
         if (ir->b2[v] == ORDER_SEQUENTIAL) {
-            emit(e, 0x0F); emit(e, 0xAE); emit(e, 0xF0); // mfence
+            x64_emit(e, 0x0F); x64_emit(e, 0xAE); x64_emit(e, 0xF0); // mfence
         }
         break;
     case IR_CYCLES:
-        emit(e, 0x0F); emit(e, 0x31);                              // rdtsc
-        emit(e, 0x48); emit(e, 0xC1); emit(e, 0xE2); emit(e, 32);  // shl rdx, 32
+        x64_emit(e, 0x0F); x64_emit(e, 0x31);                              // rdtsc
+        x64_emit(e, 0x48); x64_emit(e, 0xC1); x64_emit(e, 0xE2); x64_emit(e, 32);  // shl rdx, 32
         register_register(e, 0x09, RAX, RDX);
         store_value(g, v, RAX);
         break;
     case IR_XGETBV:
         // The results eax and edx, the registers that IR_RESULT reads first.
         load_value(g, RCX, ir->a[v]);
-        emit(e, 0x0F); emit(e, 0x01); emit(e, 0xD0);    // xgetbv
-        canonical(e, RAX, IR_U32);
+        x64_emit(e, 0x0F); x64_emit(e, 0x01); x64_emit(e, 0xD0);    // xgetbv
+        x64_canonical(e, RAX, IR_U32);
         store_value(g, v, RAX);
         break;
     case IR_RDRAND:
     case IR_RDSEED:
         // The value in rax, the carry in rdx: 1 when the processor gave a value.
-        emit(e, 0x48); emit(e, 0x0F); emit(e, 0xC7); emit(e, op == IR_RDRAND ? 0xF0 : 0xF8); // rdrand or rdseed rax
-        emit(e, 0x0F); emit(e, 0x92); emit(e, 0xC2);    // setc dl
-        emit(e, 0x0F); emit(e, 0xB6); emit(e, 0xD2);    // movzx edx, dl
+        x64_emit(e, 0x48); x64_emit(e, 0x0F); x64_emit(e, 0xC7); x64_emit(e, op == IR_RDRAND ? 0xF0 : 0xF8); // rdrand or rdseed rax
+        x64_emit(e, 0x0F); x64_emit(e, 0x92); x64_emit(e, 0xC2);    // setc dl
+        x64_emit(e, 0x0F); x64_emit(e, 0xB6); x64_emit(e, 0xD2);    // movzx edx, dl
         store_value(g, v, RAX);
         break;
     case IR_CPUID:
@@ -1277,21 +1277,21 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         // rax, rdx, rcx and r10, the registers that IR_RESULT reads.
         load_value(g, RAX, ir->a[v]);
         load_value(g, RCX, ir->b[v]);
-        emit(e, 0x53);                                  // push rbx
-        emit(e, 0x0F); emit(e, 0xA2);                   // cpuid
-        emit(e, 0x41); emit(e, 0x89); emit(e, 0xD2);    // mov r10d, edx
-        emit(e, 0x89); emit(e, 0xDA);                   // mov edx, ebx
-        emit(e, 0x5B);                                  // pop rbx
-        canonical(e, RAX, IR_U32);
+        x64_emit(e, 0x53);                                  // push rbx
+        x64_emit(e, 0x0F); x64_emit(e, 0xA2);                   // cpuid
+        x64_emit(e, 0x41); x64_emit(e, 0x89); x64_emit(e, 0xD2);    // mov r10d, edx
+        x64_emit(e, 0x89); x64_emit(e, 0xDA);                   // mov edx, ebx
+        x64_emit(e, 0x5B);                                  // pop rbx
+        x64_canonical(e, RAX, IR_U32);
         store_value(g, v, RAX);
         break;
     case IR_BREAKPOINT:
-        emit(e, 0xCC);
+        x64_emit(e, 0xCC);
         break;
     case IR_HOST:
         // A procedure of base:compiler in a program: it exists at compile time only.
-        emit(e, 0x0F);
-        emit(e, 0x0B);
+        x64_emit(e, 0x0F);
+        x64_emit(e, 0x0B);
         break;
     case IR_SYSCALL: {
         // Each value is read from its place before any register of the call
@@ -1303,16 +1303,16 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         if (g->release) crossing_save(g, v, false);
         for (u32 i = 0; i < count; i++) {
             load_value(g, R11, ir->extra.items[list + 1 + i]);
-            emit(e, 0x41);
-            emit(e, 0x53); // push r11
+            x64_emit(e, 0x41);
+            x64_emit(e, 0x53); // push r11
         }
         for (u32 i = count; i > 0; i--) {
             u8 reg = registers[i - 1];
-            if (reg >= 8) emit(e, 0x41);
-            emit(e, (u8)(0x58 | (reg & 7))); // pop
+            if (reg >= 8) x64_emit(e, 0x41);
+            x64_emit(e, (u8)(0x58 | (reg & 7))); // pop
         }
-        emit(e, 0x0F);
-        emit(e, 0x05); // syscall
+        x64_emit(e, 0x0F);
+        x64_emit(e, 0x05); // syscall
         store_value(g, v, RAX);
         if (g->release) crossing_save(g, v, true);
         break;
@@ -1350,14 +1350,14 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         load_value(g, d, a);
         if (op == IR_MULTIPLY && b_immediate) {
             rex(e, true, d, 0, d, false);
-            emit(e, 0x69);
-            emit(e, (u8)(0xC0 | ((d & 7) << 3) | (d & 7)));
+            x64_emit(e, 0x69);
+            x64_emit(e, (u8)(0xC0 | ((d & 7) << 3) | (d & 7)));
             emit_u32(e, (u32)immediate);
         } else if (op == IR_MULTIPLY) {
             rex(e, true, d, 0, rb, false);
-            emit(e, 0x0F);
-            emit(e, 0xAF);
-            emit(e, (u8)(0xC0 | ((d & 7) << 3) | (rb & 7)));
+            x64_emit(e, 0x0F);
+            x64_emit(e, 0xAF);
+            x64_emit(e, (u8)(0xC0 | ((d & 7) << 3) | (rb & 7)));
         } else if (b_immediate) {
             u8 extension = op == IR_ADD ? 0 : op == IR_SUBTRACT ? 5 : op == IR_AND ? 4 : op == IR_OR ? 1 : 6;
             register_immediate(e, extension, d, immediate);
@@ -1365,7 +1365,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
             u8 opcode = op == IR_ADD ? 0x01 : op == IR_SUBTRACT ? 0x29 : op == IR_AND ? 0x21 : op == IR_OR ? 0x09 : 0x31;
             register_register(e, opcode, d, rb);
         }
-        canonical(e, d, type);
+        x64_canonical(e, d, type);
         store_value(g, v, d);
         break;
     }
@@ -1394,7 +1394,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         u64 size = ir_type_size(type);
         sse_memory_at(e, 0xF3, 0x7F, vector_operand(g, ir->a[v], 0), RBP, g->vector_scratch);
         memory_move(e, true, (u32)size, RAX, RBP, g->vector_scratch + (i32)(ir->c[v] * size));
-        canonical(e, RAX, size == 1 ? (type == IR_S8 ? IR_S8 : IR_U8) : size == 2 ? (type == IR_S16 ? IR_S16 : IR_U16) : type);
+        x64_canonical(e, RAX, size == 1 ? (type == IR_S8 ? IR_S8 : IR_U8) : size == 2 ? (type == IR_S16 ? IR_S16 : IR_U16) : type);
         store_value(g, v, RAX);
         break;
     }
@@ -1429,8 +1429,8 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         load_value(g, RAX, ir->a[v]);
         u8 rb = operand_register(g, ir->b[v], RCX);
         rex(e, true, 0, 0, rb, false);
-        emit(e, 0xF7);
-        emit(e, (u8)(0xE0 | (rb & 7)));
+        x64_emit(e, 0xF7);
+        x64_emit(e, (u8)(0xE0 | (rb & 7)));
         store_value(g, v, RDX);
         break;
     }
@@ -1441,28 +1441,28 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         if (is_signed) {
             // x / -1 wraps instead of the fault of idiv: -x, and the remainder 0.
             rex(e, true, 0, 0, RCX, false);
-            emit(e, 0x83);
-            emit(e, (u8)(0xF8 | (RCX & 7)));
-            emit(e, 0xFF);
+            x64_emit(e, 0x83);
+            x64_emit(e, (u8)(0xF8 | (RCX & 7)));
+            x64_emit(e, 0xFF);
             u32 general = short_jump(e, 0x75);
             if (op == IR_DIVIDE) register_register(e, 0xF7, RAX, (u8)3); // neg rax
             else move_constant(e, RDX, 0);
             u32 done = short_jump(e, 0xEB);
             short_land(e, general);
             rex(e, true, 0, 0, 0, false);
-            emit(e, 0x99); // cqo
+            x64_emit(e, 0x99); // cqo
             rex(e, true, 0, 0, RCX, false);
-            emit(e, 0xF7);
-            emit(e, (u8)(0xC0 | (7 << 3) | (RCX & 7))); // idiv rcx
+            x64_emit(e, 0xF7);
+            x64_emit(e, (u8)(0xC0 | (7 << 3) | (RCX & 7))); // idiv rcx
             short_land(e, done);
         } else {
             move_constant(e, RDX, 0);
             rex(e, true, 0, 0, RCX, false);
-            emit(e, 0xF7);
-            emit(e, (u8)(0xC0 | (6 << 3) | (RCX & 7))); // div rcx
+            x64_emit(e, 0xF7);
+            x64_emit(e, (u8)(0xC0 | (6 << 3) | (RCX & 7))); // div rcx
         }
         u8 result = op == IR_DIVIDE ? RAX : RDX;
-        canonical(e, result, type);
+        x64_canonical(e, result, type);
         store_value(g, v, result);
         break;
     }
@@ -1474,10 +1474,10 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
             u8 d = result_register(g, v);
             load_value(g, d, ir->a[v]);
             rex(e, true, 0, 0, d, false);
-            emit(e, 0xC1);
-            emit(e, (u8)(0xC0 | ((op == IR_SHIFT_LEFT ? 4 : is_signed ? 7 : 5) << 3) | (d & 7)));
-            emit(e, (u8)count);
-            canonical(e, d, type);
+            x64_emit(e, 0xC1);
+            x64_emit(e, (u8)(0xC0 | ((op == IR_SHIFT_LEFT ? 4 : is_signed ? 7 : 5) << 3) | (d & 7)));
+            x64_emit(e, (u8)count);
+            x64_canonical(e, d, type);
             store_value(g, v, d);
             break;
         }
@@ -1486,8 +1486,8 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         load_value(g, RCX, ir->b[v]);
         u32 width = ir->c[v];
         rex(e, true, 0, 0, RCX, false);
-        emit(e, 0x81);
-        emit(e, (u8)(0xF8 | (RCX & 7)));
+        x64_emit(e, 0x81);
+        x64_emit(e, (u8)(0xF8 | (RCX & 7)));
         emit_u32(e, width);
         u32 in_range = short_jump(e, 0x72);
         // Past the width: rax becomes 0, or rcx becomes 63, which shifts in the sign.
@@ -1496,9 +1496,9 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         short_land(e, in_range);
         u8 extension = op == IR_SHIFT_LEFT ? 4 : is_signed ? 7 : 5;
         rex(e, true, 0, 0, RAX, false);
-        emit(e, 0xD3);
-        emit(e, (u8)(0xC0 | (extension << 3) | (RAX & 7)));
-        canonical(e, RAX, type);
+        x64_emit(e, 0xD3);
+        x64_emit(e, (u8)(0xC0 | (extension << 3) | (RAX & 7)));
+        x64_canonical(e, RAX, type);
         store_value(g, v, RAX);
         break;
     }
@@ -1507,9 +1507,9 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         u8 d = result_register(g, v);
         load_value(g, d, ir->a[v]);
         rex(e, true, 0, 0, d, false);
-        emit(e, 0xF7);
-        emit(e, (u8)(0xC0 | ((op == IR_NEGATE ? 3 : 2) << 3) | (d & 7)));
-        canonical(e, d, type);
+        x64_emit(e, 0xF7);
+        x64_emit(e, (u8)(0xC0 | ((op == IR_NEGATE ? 3 : 2) << 3) | (d & 7)));
+        x64_canonical(e, d, type);
         store_value(g, v, d);
         break;
     }
@@ -1543,9 +1543,9 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
             }
             load_keeping_flags(g, select_register, ir->b[next]);
             rex(e, true, select_register, 0, select_other, false);
-            emit(e, 0x0F);
-            emit(e, (u8)(0x40 | (condition ^ 1))); // cmov on the opposite condition
-            emit(e, (u8)(0xC0 | ((select_register & 7) << 3) | (select_other & 7)));
+            x64_emit(e, 0x0F);
+            x64_emit(e, (u8)(0x40 | (condition ^ 1))); // cmov on the opposite condition
+            x64_emit(e, (u8)(0xC0 | ((select_register & 7) << 3) | (select_other & 7)));
             store_value(g, next, select_register);
             g->fused_select = next;
         } else if (next != IR_NO_VALUE && ir->ops[next] == IR_BRANCH /* only the branch reads it: it takes the flags */ && ir->a[next] == v && g->interval_ends[v] <= g->positions[next]) {
@@ -1554,10 +1554,10 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         } else {
             u8 d = result_register(g, v);
             rex(e, false, 0, 0, d, d >= 4);
-            emit(e, 0x0F);
-            emit(e, (u8)(0x90 | condition));
-            emit(e, (u8)(0xC0 | (d & 7))); // setcc d
-            canonical(e, d, IR_U8);
+            x64_emit(e, 0x0F);
+            x64_emit(e, (u8)(0x90 | condition));
+            x64_emit(e, (u8)(0xC0 | (d & 7))); // setcc d
+            x64_canonical(e, d, IR_U8);
             store_value(g, v, d);
         }
         break;
@@ -1565,7 +1565,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     case IR_CONVERT: {
         u8 d = result_register(g, v);
         load_value(g, d, ir->a[v]);
-        canonical(e, d, type);
+        x64_canonical(e, d, type);
         store_value(g, v, d);
         break;
     }
@@ -1591,9 +1591,9 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         load_value(g, d, ir->b[v]);
         register_register(e, 0x85, condition, condition);
         rex(e, true, d, 0, other, false);
-        emit(e, 0x0F);
-        emit(e, 0x44);
-        emit(e, (u8)(0xC0 | ((d & 7) << 3) | (other & 7)));
+        x64_emit(e, 0x0F);
+        x64_emit(e, 0x44);
+        x64_emit(e, (u8)(0xC0 | ((d & 7) << 3) | (other & 7)));
         store_value(g, v, d);
         break;
     }
@@ -1605,13 +1605,13 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         load_value(g, RAX, ir->a[v]);
         // From [rax] to rax, extended by the type.
         switch (type) {
-        case IR_S8: rex(e, true, RAX, 0, RAX, false); emit(e, 0x0F); emit(e, 0xBE); break;
-        case IR_U8: emit(e, 0x0F); emit(e, 0xB6); break;
-        case IR_S16: rex(e, true, RAX, 0, RAX, false); emit(e, 0x0F); emit(e, 0xBF); break;
-        case IR_U16: emit(e, 0x0F); emit(e, 0xB7); break;
-        case IR_S32: rex(e, true, RAX, 0, RAX, false); emit(e, 0x63); break;
-        case IR_U32: case IR_F32: emit(e, 0x8B); break;
-        default: rex(e, true, RAX, 0, RAX, false); emit(e, 0x8B); break;
+        case IR_S8: rex(e, true, RAX, 0, RAX, false); x64_emit(e, 0x0F); x64_emit(e, 0xBE); break;
+        case IR_U8: x64_emit(e, 0x0F); x64_emit(e, 0xB6); break;
+        case IR_S16: rex(e, true, RAX, 0, RAX, false); x64_emit(e, 0x0F); x64_emit(e, 0xBF); break;
+        case IR_U16: x64_emit(e, 0x0F); x64_emit(e, 0xB7); break;
+        case IR_S32: rex(e, true, RAX, 0, RAX, false); x64_emit(e, 0x63); break;
+        case IR_U32: case IR_F32: x64_emit(e, 0x8B); break;
+        default: rex(e, true, RAX, 0, RAX, false); x64_emit(e, 0x8B); break;
         }
         memory_operand(e, RAX, RAX, 0);
         store_value(g, v, RAX);
@@ -1626,10 +1626,10 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         load_value(g, RCX, ir->b[v]);
         Ir_Type stored = (Ir_Type)ir->types[ir->b[v]];
         switch (stored) {
-        case IR_S8: case IR_U8: emit(e, 0x88); break;
-        case IR_S16: case IR_U16: emit(e, 0x66); emit(e, 0x89); break;
-        case IR_S32: case IR_U32: case IR_F32: emit(e, 0x89); break;
-        default: rex(e, true, RCX, 0, RAX, false); emit(e, 0x89); break;
+        case IR_S8: case IR_U8: x64_emit(e, 0x88); break;
+        case IR_S16: case IR_U16: x64_emit(e, 0x66); x64_emit(e, 0x89); break;
+        case IR_S32: case IR_U32: case IR_F32: x64_emit(e, 0x89); break;
+        default: rex(e, true, RCX, 0, RAX, false); x64_emit(e, 0x89); break;
         }
         memory_operand(e, RCX, RAX, 0);
         break;
@@ -1653,8 +1653,8 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         u32 stack_bytes = (stack_words * 8 + 15) & ~(u32)15;
         if (stack_bytes > 0) {
             rex(e, true, 0, 0, RSP, false);
-            emit(e, 0x81);
-            emit(e, (u8)(0xE8 | (RSP & 7)));
+            x64_emit(e, 0x81);
+            x64_emit(e, (u8)(0xE8 | (RSP & 7)));
             emit_u32(e, stack_bytes);
             u32 seen = 0;
             u32 word = 0;
@@ -1694,19 +1694,19 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         parallel_move(g, moves, move_count);
         if (op == IR_CALL_INDIRECT) {
             // call r10
-            emit(e, 0x41);
-            emit(e, 0xFF);
-            emit(e, (u8)(0xD0 | (R10 & 7)));
+            x64_emit(e, 0x41);
+            x64_emit(e, 0xFF);
+            x64_emit(e, (u8)(0xD0 | (R10 & 7)));
         } else {
-            emit(e, 0xE8);
+            x64_emit(e, 0xE8);
             u32_array_push(e->arena, &e->call_offsets, code_offset(e));
             u32_array_push(e->arena, &e->call_offsets, ir->a[v]);
             emit_u32(e, 0);
         }
         if (stack_bytes > 0) {
             rex(e, true, 0, 0, RSP, false);
-            emit(e, 0x81);
-            emit(e, (u8)(0xC0 | (RSP & 7)));
+            x64_emit(e, 0x81);
+            x64_emit(e, (u8)(0xC0 | (RSP & 7)));
             emit_u32(e, stack_bytes);
         }
         // The fourth result comes in r8, which holds values: keep it in r10.
@@ -1793,8 +1793,8 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         break;
     }
     case IR_TRAP:
-        emit(e, 0x0F);
-        emit(e, 0x0B);
+        x64_emit(e, 0x0F);
+        x64_emit(e, 0x0B);
         break;
     case IR_COPY:
         load_value(g, RAX, ir->a[v]);
@@ -1822,15 +1822,15 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         register_register(e, 0x39, RAX, RCX);           // cmp rax, rcx
         u32 forward = short_jump(e, 0x73);              // jae: no overlap that a forward copy breaks
         rex(e, true, RSI, 0, RSI, false);               // lea rsi, [rsi + rcx - 1]
-        emit(e, 0x8D); emit(e, 0x74); emit(e, 0x0E); emit(e, 0xFF);
+        x64_emit(e, 0x8D); x64_emit(e, 0x74); x64_emit(e, 0x0E); x64_emit(e, 0xFF);
         rex(e, true, RDI, 0, RDI, false);               // lea rdi, [rdi + rcx - 1]
-        emit(e, 0x8D); emit(e, 0x7C); emit(e, 0x0F); emit(e, 0xFF);
-        emit(e, 0xFD);                                  // std
-        emit(e, 0xF3); emit(e, 0xA4);                   // rep movsb
-        emit(e, 0xFC);                                  // cld
+        x64_emit(e, 0x8D); x64_emit(e, 0x7C); x64_emit(e, 0x0F); x64_emit(e, 0xFF);
+        x64_emit(e, 0xFD);                                  // std
+        x64_emit(e, 0xF3); x64_emit(e, 0xA4);                   // rep movsb
+        x64_emit(e, 0xFC);                                  // cld
         u32 done = short_jump(e, 0xEB);
         short_land(e, forward);
-        emit(e, 0xF3); emit(e, 0xA4);                   // rep movsb
+        x64_emit(e, 0xF3); x64_emit(e, 0xA4);                   // rep movsb
         short_land(e, done);
         pop(e, RDI);
         pop(e, RSI);
@@ -1843,11 +1843,11 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         push(e, RDI);
         move(e, RDI, RDX);
         move_constant(e, RAX, 0);
-        emit(e, 0xF3); emit(e, 0xAA);                   // rep stosb
+        x64_emit(e, 0xF3); x64_emit(e, 0xAA);                   // rep stosb
         pop(e, RDI);
         break;
     case IR_PAUSE:
-        emit(e, 0xF3); emit(e, 0x90);                   // pause
+        x64_emit(e, 0xF3); x64_emit(e, 0x90);                   // pause
         break;
     case IR_X86:
         emit_x86(g, v);
@@ -1876,13 +1876,13 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         }
         if (ir->c[v] == IR_NO_VALUE) {
             u32 inside = short_jump(e, 0x72); // jb
-            emit(e, 0x0F);
-            emit(e, 0x0B);
+            x64_emit(e, 0x0F);
+            x64_emit(e, 0x0B);
             short_land(e, inside);
         } else {
             // jae to the failure after the body, which the hot path never reaches.
-            emit(e, 0x0F);
-            emit(e, 0x83);
+            x64_emit(e, 0x0F);
+            x64_emit(e, 0x83);
             u32_array_push(g->arena, &g->failures, code_offset(e));
             u32_array_push(g->arena, &g->failures, v);
             emit_u32(e, 0);
@@ -2629,8 +2629,8 @@ static void generate_procedure(Generator *g, u32 procedure) {
         for (u32 i = 0; i < g->saved_count; i++) push(e, g->saved[i]);
         if (g->frame_size > 0) {
             rex(e, true, 0, 0, RSP, false);
-            emit(e, 0x81);
-            emit(e, (u8)(0xE8 | (RSP & 7)));
+            x64_emit(e, 0x81);
+            x64_emit(e, (u8)(0xE8 | (RSP & 7)));
             emit_u32(e, g->frame_size);
         }
         // The parameters from their registers to their places, extended by
@@ -2669,7 +2669,7 @@ static void generate_procedure(Generator *g, u32 procedure) {
                 count++;
             }
         }
-        for (u32 i = 0; i < count; i++) canonical(e, moves[i].from_reg, (Ir_Type)ir->types[moves[i].value]);
+        for (u32 i = 0; i < count; i++) x64_canonical(e, moves[i].from_reg, (Ir_Type)ir->types[moves[i].value]);
         parallel_move(g, moves, count);
         // The integer parameters past the sixth: above the return address and the saved rbp.
         for (u32 k = 0; k < entry_list->count; k++) {
@@ -2677,7 +2677,7 @@ static void generate_procedure(Generator *g, u32 procedure) {
             if (ir->ops[v] != IR_PARAMETER || classes[ir->a[v]] == 1 || class_index[ir->a[v]] < 6) continue;
             if (g->locations[v].reg == NO_REGISTER && g->locations[v].offset == 0) continue;
             load_frame(e, R11, (i32)(16 + 8 * (class_index[ir->a[v]] - 6)));
-            canonical(e, R11, (Ir_Type)ir->types[v]);
+            x64_canonical(e, R11, (Ir_Type)ir->types[v]);
             store_value(g, v, R11);
         }
 
@@ -2707,19 +2707,19 @@ static void generate_procedure(Generator *g, u32 procedure) {
             move_constant(e, RDX, ir->b2[check] & 1);
             // lea rcx, [rip + place]
             rex(e, true, RCX, 0, 0, false);
-            emit(e, 0x8D);
-            emit(e, (u8)(0x05 | ((RCX & 7) << 3)));
+            x64_emit(e, 0x8D);
+            x64_emit(e, (u8)(0x05 | ((RCX & 7) << 3)));
             Program *program = g->program;
             u32_array_push(e->arena, &e->references, code_offset(e));
             u32_array_push(e->arena, &e->references, (ir->b2[check] & 2) ? SECTION_PIECE : SECTION_RODATA);
             u32_array_push(e->arena, &e->references, ir->c[check]);
             emit_u32(e, 0);
-            emit(e, 0xE8);
+            x64_emit(e, 0xE8);
             u32_array_push(e->arena, &e->call_offsets, code_offset(e));
             u32_array_push(e->arena, &e->call_offsets, program->bounds_failed_procedure);
             emit_u32(e, 0);
-            emit(e, 0x0F);
-            emit(e, 0x0B);
+            x64_emit(e, 0x0F);
+            x64_emit(e, 0x0B);
         }
         for (u32 p = 0; p < g->patch_count; p++) {
             u32 at = g->patches[p].at;

@@ -7,7 +7,7 @@ static bool ends_with(Text text, Text suffix) {
     return text.count >= suffix.count && memcmp(text.bytes + text.count - suffix.count, suffix.bytes, suffix.count) == 0;
 }
 
-static Text text_join(Arena *arena, Text a, Text b) {
+static Text path_join(Arena *arena, Text a, Text b) {
     u8 *bytes = arena_push(arena, a.count + 1 + b.count, 1);
     memcpy(bytes, a.bytes, a.count);
     bytes[a.count] = '/';
@@ -135,7 +135,7 @@ static Text root_collection(Arena *arena, Source *source, Text name) {
                 found = path_normalize(arena, folder);
             } else {
                 Text base = folder_of(source->file_paths[file]);
-                Text joined = text_join(arena, base, folder);
+                Text joined = path_join(arena, base, folder);
                 found = path_normalize(arena, joined);
             }
             if (result.bytes != NULL && !text_equal(result, found)) {
@@ -199,13 +199,13 @@ static bool import_resolve(Arena *arena, Source *source, u32 file, u32 node, u32
                 source_error(source, source->token_starts[source->node_tokens[node]], "no collection has this name: give it with #collection name \"folder\" in the root, or --collection name=folder");
                 result = false;
             } else {
-                *module = module_add(source, path_normalize(arena, text_join(arena, folder, rest)), false);
+                *module = module_add(source, path_normalize(arena, path_join(arena, folder, rest)), false);
             }
         }
     } else {
         Text base = source->module_paths[source->file_modules[file]];
         if (ends_with(base, TEXT(".fm"))) base = folder_of(base);
-        *module = module_add(source, path_normalize(arena, text_join(arena, base, path)), false);
+        *module = module_add(source, path_normalize(arena, path_join(arena, base, path)), false);
     }
     return result;
 }
@@ -363,7 +363,7 @@ static bool load_module(Arena *arena, Source *source, u32 module) {
                 if (!ends_with(names[i], TEXT(".fm"))) continue;
                 Text name = {arena_push(arena, names[i].count, 1), names[i].count};
                 memcpy((u8 *)name.bytes, names[i].bytes, names[i].count);
-                result = file_add(arena, source, text_join(arena, path, name), module);
+                result = file_add(arena, source, path_join(arena, path, name), module);
                 loaded++;
             }
             if (result && loaded == 1) {
@@ -563,7 +563,7 @@ bool source_read_input(Arena *arena, Source *source, u32 file, Text name, Text *
     if (inside) {
         Text base = source->module_paths[source->file_modules[file]];
         if (ends_with(base, TEXT(".fm"))) base = folder_of(base);
-        result = system_file_read(arena, text_join(arena, base, name), bytes);
+        result = system_file_read(arena, path_join(arena, base, name), bytes);
     }
     return result;
 }

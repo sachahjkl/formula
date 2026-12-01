@@ -21,6 +21,7 @@ The owner decided on 2026-12-01: the compiler is written in C first, and rewritt
 - **The system call and the entry are assembly** (`system_linux.s`): chibicc has no inline assembly.
 - **Atomics**: the compare-and-swap and the exchange that chibicc gives, behind `atomic.h`.
 - **Speed without SIMD.** The lexer uses operations of 64-bit integers ([compiler_architecture.md](compiler_architecture.md), "The lexer and the parser").
+- **One translation unit.** `src/formula.c` includes each C file of `src` (not the files of another system, `*_modus.c`), and each compiler of C compiles that one file: no list of objects to link but the assembly of Linux, and clang `-O2` inlines across the files. The project tool refuses a C file of `src` that `formula.c` does not include. Measured on 2026-12-02: the compiler built by clang `-O2` checks and generates the corpus in 545 ms on one thread against 598 ms with one object for each file; the full release build takes 15 s against 27 s, and the debug build 2.9 s against 3.2 s. A static name is then unique in the whole compiler: a file names its helpers by its subject (`x64_emit`, `lower_target_push`).
 - **Two builds in the checks**: clang `-O2` (the fast compiler of the host) and chibicc (the compiler of the chain). Both must give the same bytes for each output of the test corpus.
 
 ## The pin of modus

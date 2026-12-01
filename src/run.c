@@ -53,7 +53,7 @@ enum {
 // The kinds of messages and of phases that the build program reads.
 enum { MESSAGE_COMPLETE = 0, MESSAGE_TYPECHECKED = 1, MESSAGE_PHASE = 2, MESSAGE_OUTPUT = 3 };
 enum { PHASE_TYPECHECKED_ALL = 1, PHASE_GENERATED_ALL = 2 };
-#define ROUNDS_MOST 16
+#define MESSAGE_ROUNDS_MOST 16
 
 typedef struct Interpreter {
     Checker *checker;
@@ -262,7 +262,7 @@ static i64 message_next(Interpreter *in, Workspace *w, u32 procedure) {
         case MESSAGES_TYPECHECKED_ALL:
             if (w->added_count != w->added_at_check) {
                 w->rounds++;
-                if (w->rounds == ROUNDS_MOST) {
+                if (w->rounds == MESSAGE_ROUNDS_MOST) {
                     fault(in, "the build program added code at 16 rounds of Typechecked_All", procedure);
                 } else {
                     check_continue(w->checker, w->added + w->added_at_check, w->added_count - w->added_at_check);
@@ -467,7 +467,7 @@ static i64 host_call(Interpreter *in, Builtin builtin, const i64 *arguments, u32
     return result;
 }
 
-static i64 canonical(Ir_Type type, i64 value) {
+static i64 run_canonical(Ir_Type type, i64 value) {
     i64 result = value;
     switch (type) {
     case IR_S8: result = (i8)value; break;
@@ -544,7 +544,7 @@ static i64 float_convert(Ir_Type to, Ir_Type from, u8 signs, i64 value) {
         } else {
             result = truncate_signed(x);
         }
-        result = canonical(to, result);
+        result = run_canonical(to, result);
     }
     return result;
 }
@@ -815,10 +815,10 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
             if (++in->steps > RUN_STEPS_MOST) fault(in, "the run passed its bound of 2^32 instructions", procedure);
             switch (op) {
             case IR_NOP: case IR_CONSTANT: case IR_SLOT: case IR_DATA: case IR_PROCEDURE: case IR_PHI: break;
-            case IR_PARAMETER: values[v] = a < argument_count ? canonical(type, arguments[a]) : 0; break;
+            case IR_PARAMETER: values[v] = a < argument_count ? run_canonical(type, arguments[a]) : 0; break;
             case IR_ADD: case IR_SUBTRACT: case IR_MULTIPLY:
                 if (ir_type_is_float(operand_type)) values[v] = float_binary(op, operand_type, x, y);
-                else values[v] = canonical(type, (i64)(op == IR_ADD ? (u64)x + (u64)y : op == IR_SUBTRACT ? (u64)x - (u64)y : (u64)x * (u64)y));
+                else values[v] = run_canonical(type, (i64)(op == IR_ADD ? (u64)x + (u64)y : op == IR_SUBTRACT ? (u64)x - (u64)y : (u64)x * (u64)y));
                 break;
             case IR_MULTIPLY_HIGH: values[v] = (i64)int128_multiply(int128_from_u64((u64)x), int128_from_u64((u64)y)).high; break;
             case IR_DIVIDE: case IR_REMAINDER:
@@ -828,14 +828,14 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
                     fault(in, "a division by zero", procedure);
                 } else if (is_signed) {
                     if (x == (i64)((u64)1 << 63) && y == -1) fault(in, "a division of the least integer by -1", procedure);
-                    else values[v] = canonical(type, op == IR_DIVIDE ? x / y : x % y);
+                    else values[v] = run_canonical(type, op == IR_DIVIDE ? x / y : x % y);
                 } else {
-                    values[v] = canonical(type, (i64)(op == IR_DIVIDE ? (u64)x / (u64)y : (u64)x % (u64)y));
+                    values[v] = run_canonical(type, (i64)(op == IR_DIVIDE ? (u64)x / (u64)y : (u64)x % (u64)y));
                 }
                 break;
-            case IR_AND: values[v] = canonical(type, x & y); break;
-            case IR_OR: values[v] = canonical(type, x | y); break;
-            case IR_XOR: values[v] = canonical(type, x ^ y); break;
+            case IR_AND: values[v] = run_canonical(type, x & y); break;
+            case IR_OR: values[v] = run_canonical(type, x | y); break;
+            case IR_XOR: values[v] = run_canonical(type, x ^ y); break;
             case IR_SHIFT_LEFT:
             case IR_SHIFT_RIGHT: {
                 u64 count = (u64)y;
@@ -844,14 +844,14 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
                 else if (op == IR_SHIFT_LEFT) r = (i64)((u64)x << count);
                 else if (is_signed) r = x < 0 ? (i64)~(~(u64)x >> count) : (i64)((u64)x >> count);
                 else r = (i64)((u64)x >> count);
-                values[v] = canonical(type, r);
+                values[v] = run_canonical(type, r);
                 break;
             }
             case IR_NEGATE:
                 if (ir_type_is_float(type)) values[v] = type == IR_F32 ? (i64)((u32)x ^ 0x80000000u) : (i64)((u64)x ^ ((u64)1 << 63));
-                else values[v] = canonical(type, (i64)(0 - (u64)x));
+                else values[v] = run_canonical(type, (i64)(0 - (u64)x));
                 break;
-            case IR_NOT: values[v] = canonical(type, ~x); break;
+            case IR_NOT: values[v] = run_canonical(type, ~x); break;
             case IR_EQUAL: case IR_NOT_EQUAL: case IR_LESS: case IR_LESS_EQUAL: case IR_GREATER: case IR_GREATER_EQUAL: {
                 bool r;
                 if (ir_type_is_float(operand_type)) {
@@ -870,7 +870,7 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
             }
             case IR_CONVERT:
                 if (ir_type_is_float(type) || ir_type_is_float(operand_type)) values[v] = float_convert(type, operand_type, ir->b2[v], x);
-                else values[v] = canonical(type, x);
+                else values[v] = run_canonical(type, x);
                 break;
             case IR_SELECT: values[v] = x != 0 ? y : values[ir->c[v]]; break;
             case IR_LOAD: {
@@ -879,7 +879,7 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
                 if (at != NULL) {
                     u64 raw = 0;
                     memcpy(&raw, at, size);
-                    values[v] = canonical(type, (i64)raw);
+                    values[v] = run_canonical(type, (i64)raw);
                 }
                 break;
             }
@@ -961,13 +961,13 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
                 }
                 i64 returned[4] = {0, 0, 0, 0};
                 call(in, target, passed, count, returned, procedure);
-                values[v] = canonical(type, returned[0]);
+                values[v] = run_canonical(type, returned[0]);
                 more[(u64)v * 3] = returned[1];
                 more[(u64)v * 3 + 1] = returned[2];
                 more[(u64)v * 3 + 2] = returned[3];
                 break;
             }
-            case IR_RESULT: values[v] = canonical(type, b >= 1 && b <= 3 ? more[(u64)a * 3 + b - 1] : 0); break;
+            case IR_RESULT: values[v] = run_canonical(type, b >= 1 && b <= 3 ? more[(u64)a * 3 + b - 1] : 0); break;
             case IR_JUMP: next = a; break;
             case IR_BRANCH: next = x != 0 ? b : ir->c[v]; break;
             case IR_RETURN: {
@@ -986,7 +986,7 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
                 if (at != NULL) {
                     u64 raw = 0;
                     memcpy(&raw, at, size);
-                    i64 old = canonical(type, (i64)raw);
+                    i64 old = run_canonical(type, (i64)raw);
                     i64 next = y;
                     switch (kind) {
                     case ATOMIC_ADD: next = (i64)((u64)old + (u64)y); break;

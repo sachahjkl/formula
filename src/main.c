@@ -32,7 +32,7 @@ static int usage(void) {
     return 2;
 }
 
-static bool integer_argument(Text text, i64 *value) {
+static bool command_integer(Text text, i64 *value) {
     bool negative = text.count > 0 && text.bytes[0] == '-';
     u64 i = negative ? 1 : 0;
     bool result = i < text.count;
@@ -67,7 +67,7 @@ static int command_run(Arena *arena, int count, Text *arguments) {
         u32 parameter_count = procedure != NO_PROCEDURE ? program.types.field_counts[program.procedure_types[procedure]] : 0;
         bool arguments_ok = true;
         for (u32 i = 0; i < given && i < 6; i++) {
-            if (!integer_argument(arguments[2 + i], &values[i])) arguments_ok = false;
+            if (!command_integer(arguments[2 + i], &values[i])) arguments_ok = false;
         }
         i64 value;
         if (procedure == NO_PROCEDURE) {

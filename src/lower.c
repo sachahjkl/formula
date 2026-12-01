@@ -3860,7 +3860,7 @@ static void lower_declaration(Lowerer *l, u32 node) {
     }
 }
 
-static void target_push(Lowerer *l, u32 node, u32 break_block, u32 continue_block) {
+static void lower_target_push(Lowerer *l, u32 node, u32 break_block, u32 continue_block) {
     if (l->target_count == TARGET_MOST) fault_stop(__FILE__, __LINE__, "loops nest past their bound");
     Target *t = &l->targets[l->target_count++];
     t->node = node;
@@ -3926,7 +3926,7 @@ static void lower_for(Lowerer *l, u32 node) {
     else jump(l, body_block);
     seal_block(l, body_block);
     l->block = body_block;
-    target_push(l, node, exit, continue_block);
+    lower_target_push(l, node, exit, continue_block);
     lower_statement(l, body);
     l->target_count--;
     jump(l, continue_block);
@@ -4097,7 +4097,7 @@ static void lower_collection_for(Lowerer *l, u32 node) {
         local_write(l, entity, index);
     }
     u32 defers = l->defer_count;
-    target_push(l, node, exit, continue_block);
+    lower_target_push(l, node, exit, continue_block);
     lower_statement(l, body);
     l->target_count--;
     l->defer_count = defers;
@@ -4146,7 +4146,7 @@ static void lower_iterator_for(Lowerer *l, u32 node) {
         local_write(l, entity, call_result(l, call, callee_type, i));
     }
     u32 defers = l->defer_count;
-    target_push(l, node, exit, head);
+    lower_target_push(l, node, exit, head);
     lower_statement(l, body);
     l->target_count--;
     l->defer_count = defers;
@@ -4215,7 +4215,7 @@ static void lower_bit_set_for(Lowerer *l, u32 node) {
         local_write(l, entity, value);
     }
     u32 defers = l->defer_count;
-    target_push(l, node, exit, continue_block);
+    lower_target_push(l, node, exit, continue_block);
     lower_statement(l, body);
     l->target_count--;
     l->defer_count = defers;
@@ -4276,7 +4276,7 @@ static void lower_integer_for(Lowerer *l, u32 node) {
         local_write(l, entity, read_variable(l, counter, body_block));
     }
     u32 defers = l->defer_count;
-    target_push(l, node, exit, continue_block);
+    lower_target_push(l, node, exit, continue_block);
     lower_statement(l, body);
     l->target_count--;
     l->defer_count = defers;
@@ -4560,7 +4560,7 @@ static void lower_switch_patterns(Lowerer *l, u32 node) {
         seal_block(l, bodies[i]);
         l->block = bodies[i];
         if (type_switch) switch_name_bind(l, clause, type, place.address, reference);
-        target_push(l, node, exit, NO_BLOCK);
+        lower_target_push(l, node, exit, NO_BLOCK);
         l->targets[l->target_count - 1].next_case_block = i + 1 < clause_count ? bodies[i + 1] : NO_BLOCK;
         lower_block(l, s->node_b[clause]);
         l->target_count--;
@@ -4699,7 +4699,7 @@ static void lower_switch_plain(Lowerer *l, u32 node) {
                 local_write(l, entity, value_type == union_type ? union_address : load_from(l, union_address, value_type));
             }
         }
-        target_push(l, node, exit, NO_BLOCK);
+        lower_target_push(l, node, exit, NO_BLOCK);
         l->targets[l->target_count - 1].next_case_block = i + 1 < clause_count ? bodies[i + 1] : NO_BLOCK;
         lower_block(l, s->node_b[clause]);
         l->target_count--;
@@ -4832,7 +4832,7 @@ static void lower_statement(Lowerer *l, u32 node) {
         if (s->node_b[node] != 0) {
             // A labelled block: break leaves it.
             u32 exit = block_new(l);
-            target_push(l, node, exit, NO_BLOCK);
+            lower_target_push(l, node, exit, NO_BLOCK);
             lower_block(l, s->node_a[node]);
             l->target_count--;
             jump(l, exit);

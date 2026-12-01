@@ -40,25 +40,34 @@ run :: proc(command: []string, stdout: ^[]byte = nil) -> bool {
 	return false
 }
 
-// The file names in src: the C files, except those of modus, and the assembly files of Linux.
+// The files that a build compiles: src/formula.c, the one translation unit
+// that includes each C file, and the assembly files of Linux. Each C file of
+// src (except those of modus) must be included by formula.c, so that a new
+// file is not left out of the compiler.
+UNIT_FILE :: "formula.c"
+
 sources_collect :: proc() -> (sources: []string, ok: bool) {
 	entries := entries_sorted("src") or_return
+	unit_bytes, unit_error := os.read_entire_file("src/" + UNIT_FILE, context.allocator)
+	if unit_error != nil {
+		fmt.eprintfln("formula: cannot read src/%s: %v", UNIT_FILE, unit_error)
+		return nil, false
+	}
+	unit := string(unit_bytes)
 	list: [dynamic]string
-	c_count := 0
+	append(&list, UNIT_FILE)
 	for entry in entries {
 		if entry.type != .Regular {
 			continue
 		}
-		if strings.has_suffix(entry.name, ".c") && !strings.has_suffix(entry.name, "_modus.c") {
-			append(&list, entry.name)
-			c_count += 1
+		if strings.has_suffix(entry.name, ".c") && !strings.has_suffix(entry.name, "_modus.c") && entry.name != UNIT_FILE {
+			if !strings.contains(unit, fmt.tprintf("#include \"%s\"", entry.name)) {
+				fmt.eprintfln("formula: src/%s does not include src/%s", UNIT_FILE, entry.name)
+				return nil, false
+			}
 		} else if strings.has_suffix(entry.name, "_linux.s") {
 			append(&list, entry.name)
 		}
-	}
-	if c_count == 0 {
-		fmt.eprintln("formula: src has no C file")
-		return nil, false
 	}
 	return list[:], true
 }

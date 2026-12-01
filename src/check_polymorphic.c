@@ -99,7 +99,7 @@ static void bind_count(Checker *c, Bindings *bindings, u32 count_node, u64 count
 
 // Matches the pattern of a parameter type with the type of an argument: each
 // $T in the pattern takes the part of the type at its place.
-static bool unify(Checker *c, Bindings *bindings, u32 pattern, u32 type, u32 argument) {
+static bool unify_pattern(Checker *c, Bindings *bindings, u32 pattern, u32 type, u32 argument) {
     Source *s = c->source;
     Types *types = c->types;
     bool result = true;
@@ -107,33 +107,33 @@ static bool unify(Checker *c, Bindings *bindings, u32 pattern, u32 type, u32 arg
     case NODE_POLYMORPHIC_TYPE:
         result = bind_type(c, bindings, argument, token_text(s, s->node_tokens[pattern]), type);
         // $T/Table($R): the type is an instance of Table too, whose arguments bind.
-        if (result && s->node_a[pattern] != 0) result = unify(c, bindings, s->node_a[pattern], type, argument);
+        if (result && s->node_a[pattern] != 0) result = unify_pattern(c, bindings, s->node_a[pattern], type, argument);
         break;
     case NODE_POINTER_TYPE:
-        if (types->kinds[type] == KIND_POINTER) result = unify(c, bindings, s->node_a[pattern], types->elements[type], argument);
+        if (types->kinds[type] == KIND_POINTER) result = unify_pattern(c, bindings, s->node_a[pattern], types->elements[type], argument);
         break;
     case NODE_MULTI_POINTER_TYPE:
-        if (types->kinds[type] == KIND_MULTI_POINTER) result = unify(c, bindings, s->node_a[pattern], types->elements[type], argument);
+        if (types->kinds[type] == KIND_MULTI_POINTER) result = unify_pattern(c, bindings, s->node_a[pattern], types->elements[type], argument);
         break;
     case NODE_SLICE_TYPE:
-        if (types->kinds[type] == KIND_SLICE) result = unify(c, bindings, s->node_a[pattern], types->elements[type], argument);
+        if (types->kinds[type] == KIND_SLICE) result = unify_pattern(c, bindings, s->node_a[pattern], types->elements[type], argument);
         break;
     case NODE_ARRAY_TYPE:
         if (types->kinds[type] == KIND_ARRAY && types->bases[type] != 0 && s->node_kinds[s->node_a[pattern]] == NODE_POLYMORPHIC_TYPE) {
             // [$E]T of an enumerated array: E takes the index type, as in Odin.
             u32 index = s->node_a[pattern];
             result = bind_type(c, bindings, argument, token_text(s, s->node_tokens[index]), types->bases[type]);
-            if (result) result = unify(c, bindings, s->node_b[pattern], types->elements[type], argument);
+            if (result) result = unify_pattern(c, bindings, s->node_b[pattern], types->elements[type], argument);
         } else if (types->kinds[type] == KIND_ARRAY) {
             bind_count(c, bindings, s->node_a[pattern], types->counts[type]);
-            result = unify(c, bindings, s->node_b[pattern], types->elements[type], argument);
+            result = unify_pattern(c, bindings, s->node_b[pattern], types->elements[type], argument);
         }
         break;
     case NODE_TAGGED:
         if (types->kinds[type] == KIND_SIMD && s->node_kinds[s->node_a[pattern]] == NODE_ARRAY_TYPE) {
             u32 inner = s->node_a[pattern];
             bind_count(c, bindings, s->node_a[inner], types->counts[type]);
-            result = unify(c, bindings, s->node_b[inner], types->elements[type], argument);
+            result = unify_pattern(c, bindings, s->node_b[inner], types->elements[type], argument);
         }
         break;
     case NODE_CALL: {
@@ -151,7 +151,7 @@ static bool unify(Checker *c, Bindings *bindings, u32 pattern, u32 type, u32 arg
                 for (u32 a = 0; a < list_count(s, arguments) && at < word_count && result; a++) {
                     u32 argument_pattern = list_items(s, arguments)[a];
                     if (words[at] == 1) {
-                        result = unify(c, bindings, argument_pattern, words[at + 1], argument);
+                        result = unify_pattern(c, bindings, argument_pattern, words[at + 1], argument);
                         at += 2;
                     } else {
                         // A constant of the instance keeps its type: an enumeration stays one.
@@ -461,7 +461,7 @@ void instantiate_procedure_value(Checker *c, u32 node, u32 entity, u32 expected,
     for (u32 p = 0; p < parameter_count && ok; p++) {
         // A $N parameter takes a constant, which no procedure type gives.
         if ((parameters[p].flags & FIELD_POLYMORPHIC_NAME) || parameters[p].type_node == 0) ok = false;
-        else ok = unify(c, &bindings, parameters[p].type_node, types->field_types[first + p], node);
+        else ok = unify_pattern(c, &bindings, parameters[p].type_node, types->field_types[first + p], node);
     }
     c->current_file = call_file;
     u32 procedure = ok ? instance_make(c, entity, &bindings, call_file) : NO_PROCEDURE;
@@ -584,7 +584,7 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
             if (operand.mode == MODE_INVALID) ok = false;
             else {
                 c->current_file = declaration_file;
-                ok = unify(c, &bindings, parameters[p].type_node, type_default(types, operand.type), value);
+                ok = unify_pattern(c, &bindings, parameters[p].type_node, type_default(types, operand.type), value);
                 c->current_file = call_file;
             }
         }
