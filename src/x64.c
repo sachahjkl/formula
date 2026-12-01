@@ -15,7 +15,13 @@ enum {
     RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7,
     R8 = 8, R9 = 9, R10 = 10, R11 = 11, R12 = 12, R13 = 13, R14 = 14, R15 = 15,
     NO_REGISTER = 0xFF,
+    // A location of xmm n is XMM0 + n; the general registers are 0 to 15.
+    XMM0 = 16,
 };
+
+static bool is_xmm(u8 reg) {
+    return reg >= XMM0 && reg != NO_REGISTER;
+}
 
 #define NO_BLOCK 0xFFFFFFFFu
 
@@ -120,8 +126,30 @@ static void register_register(Emitter *e, u8 opcode, u8 destination, u8 source) 
     emit(e, (u8)(0xC0 | ((source & 7) << 3) | (destination & 7)));
 }
 
+// A move between two registers of either class: mov, movq to or from xmm, movaps.
 static void move(Emitter *e, u8 destination, u8 source) {
-    if (destination != source) register_register(e, 0x89, destination, source);
+    if (destination == source) {
+        // Nothing to move.
+    } else if (!is_xmm(destination) && !is_xmm(source)) {
+        register_register(e, 0x89, destination, source);
+    } else if (is_xmm(destination) && is_xmm(source)) {
+        u8 to = (u8)(destination - XMM0);
+        u8 from = (u8)(source - XMM0);
+        rex(e, false, to, 0, from, false);
+        emit(e, 0x0F);
+        emit(e, 0x28); // movaps
+        emit(e, (u8)(0xC0 | ((to & 7) << 3) | (from & 7)));
+    } else {
+        // movq xmm, r64 (66 REX.W 0F 6E) or movq r64, xmm (66 REX.W 0F 7E).
+        bool into = is_xmm(destination);
+        u8 xmm = (u8)((into ? destination : source) - XMM0);
+        u8 general = into ? source : destination;
+        emit(e, 0x66);
+        rex(e, true, xmm, 0, general, false);
+        emit(e, 0x0F);
+        emit(e, into ? 0x6E : 0x7E);
+        emit(e, (u8)(0xC0 | ((xmm & 7) << 3) | (general & 7)));
+    }
 }
 
 static void move_constant(Emitter *e, u8 destination, i64 value) {
@@ -223,6 +251,7 @@ static void load_value(Generator *g, u8 reg, u32 value) {
 // The SSE forms on xmm0 to xmm7: a prefix, 0F, an opcode, then the operand.
 static void sse_frame(Emitter *e, u8 prefix, u8 opcode, u8 xmm, i32 offset) {
     emit(e, prefix);
+    rex(e, false, xmm, 0, RBP, false);
     emit(e, 0x0F);
     emit(e, opcode);
     memory_operand(e, xmm, RBP, offset);
@@ -230,6 +259,7 @@ static void sse_frame(Emitter *e, u8 prefix, u8 opcode, u8 xmm, i32 offset) {
 
 static void sse_registers(Emitter *e, u8 prefix, u8 opcode, u8 destination, u8 source) {
     if (prefix != 0) emit(e, prefix);
+    rex(e, false, destination, 0, source, false);
     emit(e, 0x0F);
     emit(e, opcode);
     emit(e, (u8)(0xC0 | ((destination & 7) << 3) | (source & 7)));
@@ -257,7 +287,9 @@ static void store_value(Generator *g, u32 value, u8 reg);
 // A float value in an xmm register: its bits through r11 or from its slot.
 static void load_float(Generator *g, u8 xmm, u32 value) {
     Ir *ir = g->ir;
-    if (ir->ops[value] == IR_CONSTANT || g->locations[value].reg != NO_REGISTER) {
+    if (ir->ops[value] != IR_CONSTANT && is_xmm(g->locations[value].reg)) {
+        move(g->e, (u8)(XMM0 + xmm), g->locations[value].reg);
+    } else if (ir->ops[value] == IR_CONSTANT || g->locations[value].reg != NO_REGISTER) {
         load_value(g, R11, value);
         move_to_xmm(g->e, xmm, R11);
     } else {
@@ -265,9 +297,21 @@ static void load_float(Generator *g, u8 xmm, u32 value) {
     }
 }
 
+// The xmm register of a float operand: its own, or the scratch loaded with it.
+static u8 float_operand(Generator *g, u32 value, u8 scratch) {
+    u8 result = scratch;
+    if (g->ir->ops[value] != IR_CONSTANT && is_xmm(g->locations[value].reg)) result = (u8)(g->locations[value].reg - XMM0);
+    else load_float(g, scratch, value);
+    return result;
+}
+
 static void store_float(Generator *g, u32 value, u8 xmm) {
-    move_from_xmm(g->e, R11, xmm);
-    store_value(g, value, R11);
+    if (is_xmm(g->locations[value].reg)) {
+        move(g->e, g->locations[value].reg, (u8)(XMM0 + xmm));
+    } else {
+        move_from_xmm(g->e, R11, xmm);
+        store_value(g, value, R11);
+    }
 }
 
 static void store_value(Generator *g, u32 value, u8 reg) {
@@ -280,7 +324,7 @@ static void store_value(Generator *g, u32 value, u8 reg) {
 // or a value in the frame.
 static u8 register_of(Generator *g, u32 value) {
     Ir_Op op = (Ir_Op)g->ir->ops[value];
-    bool placed = op != IR_CONSTANT && op != IR_SLOT && op != IR_PROCEDURE && op != IR_DATA;
+    bool placed = op != IR_CONSTANT && op != IR_SLOT && op != IR_PROCEDURE && op != IR_DATA && !is_xmm(g->locations[value].reg);
     return placed ? g->locations[value].reg : NO_REGISTER;
 }
 
@@ -335,6 +379,7 @@ static bool location_equal(Location a, Location b) {
 
 static void move_to(Generator *g, Location destination, u8 source_reg) {
     if (destination.reg != NO_REGISTER) move(g->e, destination.reg, source_reg);
+    else if (is_xmm(source_reg)) sse_frame(g->e, 0x66, 0xD6, (u8)(source_reg - XMM0), destination.offset); // movq [frame], xmm
     else store_frame(g->e, destination.offset, source_reg);
 }
 
@@ -388,9 +433,10 @@ static void parallel_move(Generator *g, Move *moves, u32 count) {
             if (!blocked) {
                 if (moves[i].from_reg != NO_REGISTER) {
                     move_to(g, moves[i].destination, moves[i].from_reg);
-                } else if (moves[i].destination.reg != NO_REGISTER) {
+                } else if (moves[i].destination.reg != NO_REGISTER && !is_xmm(moves[i].destination.reg)) {
                     load_value(g, moves[i].destination.reg, moves[i].value);
                 } else {
+                    // To the frame, or to an xmm register: through a free general register.
                     moves[i].done = true;
                     u8 temporary = free_temporary(moves, count);
                     moves[i].done = false;
@@ -544,9 +590,8 @@ static void emit_float(Generator *g, u32 v) {
     case IR_MULTIPLY:
     case IR_DIVIDE: {
         load_float(g, 0, a);
-        load_float(g, 1, ir->b[v]);
         u8 opcode = op == IR_ADD ? 0x58 : op == IR_SUBTRACT ? 0x5C : op == IR_MULTIPLY ? 0x59 : 0x5E;
-        sse_registers(e, prefix, opcode, 0, 1);
+        sse_registers(e, prefix, opcode, 0, float_operand(g, ir->b[v], 1));
         store_float(g, v, 0);
         break;
     }
@@ -567,8 +612,7 @@ static void emit_float(Generator *g, u32 v) {
         // a < b is b > a: "above" after ucomis of b with a, false when unordered.
         bool swap = op == IR_LESS || op == IR_LESS_EQUAL;
         load_float(g, 0, swap ? ir->b[v] : a);
-        load_float(g, 1, swap ? a : ir->b[v]);
-        sse_registers(e, operand_type == IR_F64 ? 0x66 : 0, 0x2E, 0, 1);
+        sse_registers(e, operand_type == IR_F64 ? 0x66 : 0, 0x2E, 0, float_operand(g, swap ? a : ir->b[v], 1));
         if (op == IR_EQUAL || op == IR_NOT_EQUAL) {
             // sete/setne al, setnp/setp cl, then and/or.
             emit(e, 0x0F); emit(e, op == IR_EQUAL ? 0x94 : 0x95); emit(e, 0xC0);
@@ -1545,8 +1589,8 @@ static void allocate(Generator *g) {
         }
         sorted[j] = key;
     }
-    u32 holder[16];
-    for (u32 r = 0; r < 16; r++) holder[r] = IR_NO_VALUE;
+    u32 holder[32];
+    for (u32 r = 0; r < 32; r++) holder[r] = IR_NO_VALUE;
     bool used_callee[5] = {false, false, false, false, false};
     // A procedure that keeps the context keeps r15, the last callee-saved register.
     u32 callee_limit = g->keeps_context ? 4 : 5;
@@ -1564,7 +1608,7 @@ static void allocate(Generator *g) {
         u32 start = g->interval_starts[v];
         u32 end = g->interval_ends[v];
         // Free the registers whose values ended.
-        for (u32 r = 0; r < 16; r++) {
+        for (u32 r = 0; r < 32; r++) {
             if (holder[r] != IR_NO_VALUE && g->interval_ends[holder[r]] <= start) holder[r] = IR_NO_VALUE;
         }
         bool crosses = false;
@@ -1572,8 +1616,15 @@ static void allocate(Generator *g) {
             if (calls[k] > start && calls[k] < end) crosses = true;
         }
         u8 chosen = NO_REGISTER;
-        // A float lives in the frame in the debug mode: its code goes through xmm0 and xmm1.
+        // A float that no call crosses takes xmm8 to xmm15: no argument goes
+        // there, so the moves of a call never write over a source. Each xmm
+        // register is caller-saved, so a float that a call crosses lives in the frame.
         bool is_float = ir_type_is_float((Ir_Type)ir->types[v]);
+        if (is_float && !crosses) {
+            for (u8 k = 8; k < 16 && chosen == NO_REGISTER; k++) {
+                if (holder[XMM0 + k] == IR_NO_VALUE) chosen = (u8)(XMM0 + k);
+            }
+        }
         if (is_float) crosses = true;
         if (!crosses) {
             for (u32 k = 0; k < 4 && chosen == NO_REGISTER; k++) {
@@ -1666,8 +1717,9 @@ static void generate_procedure(Generator *g, u32 procedure) {
             if (ir->ops[v] != IR_PARAMETER || (g->locations[v].reg == NO_REGISTER && g->locations[v].offset == 0)) continue;
             u32 index = ir->a[v];
             if (classes[index] == 1) {
-                // A float: from its xmm register to its slot, before any code uses xmm.
-                sse_frame(e, ir->types[v] == IR_F32 ? 0xF3 : 0xF2, 0x11, (u8)class_index[index], g->locations[v].offset);
+                // A float: from its xmm register to its place, before any code uses xmm.
+                if (is_xmm(g->locations[v].reg)) move(e, g->locations[v].reg, (u8)(XMM0 + class_index[index]));
+                else sse_frame(e, ir->types[v] == IR_F32 ? 0xF3 : 0xF2, 0x11, (u8)class_index[index], g->locations[v].offset);
             } else if (class_index[index] < 6) {
                 moves[count].destination = g->locations[v];
                 moves[count].value = v;
