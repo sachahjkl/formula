@@ -365,7 +365,13 @@ u32 check_procedure_type(Checker *c, u32 node) {
             } else if (default_node != 0) {
                 Operand value = check_expression(c, default_node, TYPE_INVALID);
                 type = type_default(types, value.type);
-                if (value.mode != MODE_CONSTANT) error_at(c, default_node, "a default value is a constant");
+                if (value.mode != MODE_CONSTANT && !is_caller_location(s, default_node)) error_at(c, default_node, "a default value is a constant");
+            }
+            if (type_node != 0 && default_node != 0) {
+                // The default takes the type of the parameter.
+                Operand value = check_expression(c, default_node, type);
+                if (value.mode != MODE_CONSTANT && !is_caller_location(s, default_node)) error_at(c, default_node, "a default value is a constant");
+                else if (value.mode == MODE_CONSTANT) convert_to(c, default_node, &value, type, "the default value has the type");
             }
             c->program->node_types[field] = type;
         }

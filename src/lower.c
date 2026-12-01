@@ -1026,6 +1026,7 @@ static u32 wide_operation(Lowerer *l, Token_Kind op, u32 type, u32 a_address, u3
 }
 
 static bool union_has_tag(Types *types, u32 union_type);
+static u32 place_value(Lowerer *l, u32 node, u32 place_type);
 
 // Vectors live in memory in the debug mode: each operation works lane by
 // lane with the scalar operations of the IR.
@@ -1591,6 +1592,7 @@ static u32 lower_expression_inner(Lowerer *l, u32 node) {
             result = lower_address(l, node);
             break;
         case NODE_TAGGED: result = lower_expression(l, s->node_a[node]); break;
+        case NODE_DIRECTIVE: result = place_value(l, node, program->node_types[node]); break;
         case NODE_PROCEDURE: {
             u32 procedure = NO_PROCEDURE;
             for (u32 p = 0; p < program->procedure_count; p++) {
@@ -2341,6 +2343,30 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
     return result;
 }
 
+// A Source_Place of a node: its file, line and column, and the procedure
+// that holds it, in a slot.
+static u32 place_value(Lowerer *l, u32 node, u32 place_type) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Types *types = l->types;
+    u32 file;
+    u32 line;
+    u32 column;
+    source_place(s, s->token_starts[s->node_tokens[node]], &file, &line, &column);
+    u32 slot = slot_new(l, types->sizes[place_type], types->aligns[place_type]);
+    u32 first = types->field_firsts[place_type];
+    Text procedure = l->procedure != NO_PROCEDURE ? procedure_name(program, l->procedure) : TEXT("");
+    u32 file_text = data_address(l, SECTION_RODATA, data_string_value(program, s->file_paths[file]));
+    emit(l, IR_COPY, IR_VOID, address_add(l, slot, types->field_offsets[first]), file_text, 16);
+    u32 line_value = constant(l, IR_S32, (i64)line);
+    emit(l, IR_STORE, IR_VOID, address_add(l, slot, types->field_offsets[first + 1]), line_value, IR_NO_VALUE);
+    u32 column_value = constant(l, IR_S32, (i64)column);
+    emit(l, IR_STORE, IR_VOID, address_add(l, slot, types->field_offsets[first + 2]), column_value, IR_NO_VALUE);
+    u32 procedure_text = data_address(l, SECTION_RODATA, data_string_value(program, procedure));
+    emit(l, IR_COPY, IR_VOID, address_add(l, slot, types->field_offsets[first + 3]), procedure_text, 16);
+    return slot;
+}
+
 static u32 lower_call(Lowerer *l, u32 node) {
     Source *s = l->s;
     Program *program = l->program;
@@ -2439,11 +2465,12 @@ static u32 lower_call(Lowerer *l, u32 node) {
                 if (s->node_kinds[argument] == NODE_FIELD_VALUE && nodes[p] == s->node_b[argument]) given = true;
             }
             if (!given) {
+                // The default: a constant, or the place of this call.
                 u32 default_node = types->field_nodes[first + p];
-                Ir_Type type = ir_type_of(types, types->field_types[first + p]);
-                Constants *k = &program->constants;
-                u32 index = program->node_constants[default_node];
-                values[p] = constant(l, type, (i64)k->integers[index].low);
+                // The variadic parameter has no default: its slice comes below.
+                if (default_node == 0) values[p] = IR_NO_VALUE;
+                else if (is_caller_location(s, default_node)) values[p] = place_value(l, node, types->field_types[first + p]);
+                else values[p] = lower_expression(l, default_node);
             }
         }
         if (variadic) {

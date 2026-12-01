@@ -1287,6 +1287,10 @@ static u32 parse_import(Parser *p) {
     return node_add(p, NODE_IMPORT, path, name, 0);
 }
 
+bool is_caller_location(Source *s, u32 node) {
+    return s->node_kinds[node] == NODE_DIRECTIVE && text_equal(token_text(s, s->node_tokens[node]), TEXT("caller_location"));
+}
+
 u32 declaration_attribute(Source *s, u32 declaration, Text name) {
     u32 result = 0;
     u32 attributes = record_field(s, s->node_a[declaration], 4);

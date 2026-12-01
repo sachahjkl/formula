@@ -191,7 +191,10 @@ static const char prelude_text[] =
     "module builtin\n"
     "\n"
     "// A value, or nothing: the union of one variant.\n"
-    "Maybe :: union($T: typeid) { T }\n";
+    "Maybe :: union($T: typeid) { T }\n"
+    "\n"
+    "// A place of the source: #location() and #caller_location give one.\n"
+    "Source_Place :: struct { file: string, line, column: i32, procedure: string }\n";
 
 bool source_load(Arena *arena, Source *source, Text root) {
     module_add(source, path_normalize(arena, root), false);

@@ -200,6 +200,8 @@ bool parse(Arena *arena, Source *source, u32 file);
 // The attribute of the name on a declaration: its node (a NAME or a
 // FIELD_VALUE), or 0.
 u32 declaration_attribute(Source *source, u32 declaration, Text name);
+// #caller_location: the default of a parameter that takes the place of the call.
+bool is_caller_location(Source *source, u32 node);
 
 // Parses a generated file: declarations, with no module line, or statements.
 bool parse_generated(Arena *arena, Source *source, u32 file, bool statements);

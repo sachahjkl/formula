@@ -2,6 +2,18 @@
 // of constants, conversions, calls and the built-in procedures.
 #include "checker.h"
 
+// Source_Place of the prelude.
+u32 place_type(Checker *c) {
+    u32 result = TYPE_INVALID;
+    u32 found = c->source->prelude_module != 0 ? module_lookup(c, c->source->prelude_module, TEXT("Source_Place")) : 0;
+    if (found != 0) {
+        Entities *e = &c->program->entities;
+        if (e->states[found - 1] != ENTITY_RESOLVED) resolve_entity(c, found - 1);
+        result = e->types[found - 1];
+    }
+    return result;
+}
+
 void record(Checker *c, u32 node, Operand operand) {
     Program *program = c->program;
     program->node_modes[node] = (u8)operand.mode;
@@ -1899,7 +1911,12 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
     }
     case NODE_DIRECTIVE: {
         Text name = token_text(s, s->node_tokens[node]);
-        if (text_equal(name, TEXT("load"))) {
+        if (text_equal(name, TEXT("location")) || text_equal(name, TEXT("caller_location"))) {
+            // A Source_Place: the lowering builds it at the place of the
+            // directive, or for #caller_location at the place of the call.
+            u32 place = place_type(c);
+            if (place != TYPE_INVALID) result = value_operand(place);
+        } else if (text_equal(name, TEXT("load"))) {
             // #load("name"): the bytes of a file of the folder of the source
             // module, as a constant string.
             u32 arguments = s->node_a[node];
