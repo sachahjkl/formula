@@ -70,6 +70,7 @@ typedef struct Generator {
     u32 fused;           // a comparison whose flags the next branch reads
     U32_Array failures;  // pairs: the place of the rel32 of a jae, the bounds check
     u8 fused_condition;
+    u32 fused_select;    // a select that the comparison before it already made
 
     u32 *block_offsets;  // in the code
     Patch *patches;
@@ -321,6 +322,18 @@ static void store_value(Generator *g, u32 value, u8 reg) {
     Location location = g->locations[value];
     if (location.reg != NO_REGISTER) move(g->e, location.reg, reg);
     else if (location.offset != 0) store_frame(g->e, location.offset, reg);
+}
+
+// load_value with no write of the flags: 0 is a mov of an immediate, not an xor.
+static void load_keeping_flags(Generator *g, u8 reg, u32 value) {
+    Emitter *e = g->e;
+    if (g->ir->ops[value] == IR_CONSTANT && g->ir->constants[value] == 0) {
+        rex(e, false, 0, 0, reg, false);
+        emit(e, (u8)(0xB8 + (reg & 7)));
+        emit_u32(e, 0);
+    } else {
+        load_value(g, reg, value);
+    }
 }
 
 // The register that holds a value, or NO_REGISTER: a constant, an address,
@@ -1005,6 +1018,12 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     case IR_LESS_EQUAL:
     case IR_GREATER:
     case IR_GREATER_EQUAL: {
+        // A select that only reads this comparison takes its flags: cmp, then
+        // its values with moves that keep the flags, then a cmov on the
+        // opposite condition. The operands of cmp are dead by then.
+        u32 next = g->following;
+        bool select_fused = next != IR_NO_VALUE && ir->ops[next] == IR_SELECT && ir->a[next] == v &&
+                            g->interval_ends[v] <= g->positions[next] && !ir_type_is_float((Ir_Type)ir->types[next]);
         u8 ra = operand_register(g, ir->a[v], RAX);
         i32 immediate;
         if (immediate_of(ir, ir->b[v], &immediate)) {
@@ -1014,9 +1033,21 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
             register_register(e, 0x39, ra, rb); // cmp a, b
         }
         u8 condition = condition_of(op, is_signed);
-        u32 next = g->following;
-        // A comparison that only the next branch reads leaves its flags to it.
-        if (next != IR_NO_VALUE && ir->ops[next] == IR_BRANCH && ir->a[next] == v && g->interval_ends[v] <= g->positions[next]) {
+        if (select_fused) {
+            u8 select_register = result_register(g, next);
+            u8 select_other = register_of(g, ir->c[next]);
+            if (select_other == NO_REGISTER || select_other == select_register) {
+                load_keeping_flags(g, RDX, ir->c[next]);
+                select_other = RDX;
+            }
+            load_keeping_flags(g, select_register, ir->b[next]);
+            rex(e, true, select_register, 0, select_other, false);
+            emit(e, 0x0F);
+            emit(e, (u8)(0x40 | (condition ^ 1))); // cmov on the opposite condition
+            emit(e, (u8)(0xC0 | ((select_register & 7) << 3) | (select_other & 7)));
+            store_value(g, next, select_register);
+            g->fused_select = next;
+        } else if (next != IR_NO_VALUE && ir->ops[next] == IR_BRANCH /* only the branch reads it: it takes the flags */ && ir->a[next] == v && g->interval_ends[v] <= g->positions[next]) {
             g->fused = v;
             g->fused_condition = condition;
         } else {
@@ -1038,6 +1069,10 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         break;
     }
     case IR_SELECT: {
+        if (g->fused_select == v) {
+            g->fused_select = IR_NO_VALUE;
+            break;
+        }
         // d = b, then cmovz d, c on the test of the condition; the condition
         // and c leave the register of d first. The test comes last: loading
         // a zero is an xor, which writes the flags.
@@ -1672,6 +1707,8 @@ static void procedure_lower(Arena *arena, Program *program, u32 procedure, Ir *i
         optimize(ir);
         inline_calls(ir, program, procedure, arena, piece);
         optimize(ir);
+        constants_hoist(ir);
+        compares_sink(ir);
     }
 }
 
@@ -1682,6 +1719,7 @@ static void generate_procedure(Generator *g, u32 procedure) {
     Ir *ir = g->ir;
     Emitter *e = g->e;
     g->fused = IR_NO_VALUE;
+    g->fused_select = IR_NO_VALUE;
     (void)procedure;
     {
         split_critical_edges(g);

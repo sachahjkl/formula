@@ -148,6 +148,12 @@ void lower_run(Arena *arena, Program *program, u32 expression, Ir *ir);
 void ir_resolve_operands(Ir *ir);
 // The passes of the release mode, in place.
 void optimize(Ir *ir);
+// The constants that cost more than an immediate (a float other than 0, an
+// integer past 32 bits) and that a loop reads: one copy in the entry, which
+// the loop reads from a register. After the last folding, which would undo it.
+void constants_hoist(Ir *ir);
+// A comparison that only one select of its block reads moves just before it.
+void compares_sink(Ir *ir);
 // The calls of small procedures, replaced by copies of their IR.
 void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece);
 

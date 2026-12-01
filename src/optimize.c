@@ -813,3 +813,140 @@ void optimize(Ir *ir) {
     ir_resolve_operands(ir);
     scratch_end(scratch);
 }
+
+#define HOIST_BLOCKS_MOST 4096
+
+static bool hoist_wanted(Ir *ir, u32 value) {
+    bool result = false;
+    if (value != IR_NO_VALUE && value < ir->count && ir->ops[value] == IR_CONSTANT) {
+        i64 x = ir->constants[value];
+        if (is_float((Ir_Type)ir->types[value])) result = x != 0;
+        else result = x < (i64)-2147483647 - 1 || x > (i64)2147483647;
+    }
+    return result;
+}
+
+// The operand through its copy, made once in the entry.
+static u32 hoisted(Ir *ir, u32 value, u32 *copies) {
+    u32 result = value;
+    if (hoist_wanted(ir, value)) {
+        if (copies[value] == IR_NO_VALUE) {
+            U32_Array *entry = &ir->block_instructions[0];
+            u32 copy = value_append(ir, IR_CONVERT, (Ir_Type)ir->types[value], 0);
+            ir->a[copy] = value;
+            // Before the terminator of the entry.
+            u32_array_push(ir->arena, entry, copy);
+            entry = &ir->block_instructions[0];
+            u32 last = entry->items[entry->count - 2];
+            entry->items[entry->count - 2] = copy;
+            entry->items[entry->count - 1] = last;
+            copies[value] = copy;
+        }
+        result = copies[value];
+    }
+    return result;
+}
+
+void constants_hoist(Ir *ir) {
+    u32 blocks = ir->block_count;
+    bool fits = blocks > 1 && blocks <= HOIST_BLOCKS_MOST && ir->block_instructions[0].count > 0 && ir->block_predecessors[0].count == 0;
+    if (fits) {
+        Temp scratch = scratch_begin(&ir->arena, 1);
+        // The blocks on a cycle: each one that reaches itself.
+        u8 *cyclic = ARENA_PUSH_ARRAY(scratch.arena, u8, blocks);
+        u8 *seen = ARENA_PUSH_ARRAY(scratch.arena, u8, blocks);
+        u32 *stack = ARENA_PUSH_ARRAY(scratch.arena, u32, blocks + 1);
+        bool any = false;
+        for (u32 b = 0; b < blocks; b++) {
+            if (ir->block_instructions[b].count == 0) continue;
+            for (u32 i = 0; i < blocks; i++) seen[i] = 0;
+            u32 depth = 0;
+            stack[depth++] = b;
+            bool again = false;
+            while (depth > 0 && !again) {
+                u32 at = stack[--depth];
+                u32 last = terminator(ir, at);
+                u32 targets[2] = {IR_NO_VALUE, IR_NO_VALUE};
+                if (last != IR_NO_VALUE && ir->ops[last] == IR_JUMP) targets[0] = ir->a[last];
+                if (last != IR_NO_VALUE && ir->ops[last] == IR_BRANCH) {
+                    targets[0] = ir->b[last];
+                    targets[1] = ir->c[last];
+                }
+                for (u32 t = 0; t < 2; t++) {
+                    u32 target = targets[t];
+                    if (target == IR_NO_VALUE) continue;
+                    if (target == b) again = true;
+                    if (!seen[target]) {
+                        seen[target] = 1;
+                        stack[depth++] = target;
+                    }
+                }
+            }
+            cyclic[b] = again;
+            if (again) any = true;
+        }
+        if (any && !cyclic[0]) {
+            u32 *copies = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, ir->count + 1);
+            for (u32 i = 0; i <= ir->count; i++) copies[i] = IR_NO_VALUE;
+            u32 original = ir->count;
+            for (u32 b = 0; b < blocks; b++) {
+                if (!cyclic[b]) continue;
+                U32_Array *list = &ir->block_instructions[b];
+                for (u32 k = 0; k < list->count; k++) {
+                    u32 v = list->items[k];
+                    if (v >= original) continue;
+                    Ir_Op op = (Ir_Op)ir->ops[v];
+                    bool a_value = op != IR_CALL && op != IR_JUMP && op != IR_PARAMETER && op != IR_HOST && op != IR_CONSTANT && op != IR_DATA && op != IR_PROCEDURE && op != IR_SLOT;
+                    bool b_value = op != IR_BRANCH && op != IR_RESULT && op != IR_RETURN && op != IR_JUMP && op != IR_PARAMETER && op != IR_CONSTANT && op != IR_DATA && op != IR_PROCEDURE && op != IR_SLOT && op != IR_CONVERT;
+                    if (a_value) ir->a[v] = hoisted(ir, ir->a[v], copies);
+                    if (b_value) ir->b[v] = hoisted(ir, ir->b[v], copies);
+                    if (op == IR_SELECT) ir->c[v] = hoisted(ir, ir->c[v], copies);
+                    if (op == IR_PHI || op == IR_CALL || op == IR_RETURN || op == IR_CALL_INDIRECT) {
+                        u32 at = ir->c[v];
+                        for (u32 i = 0; at != IR_NO_VALUE && i < ir->extra.items[at]; i++) ir->extra.items[at + 1 + i] = hoisted(ir, ir->extra.items[at + 1 + i], copies);
+                    }
+                    list = &ir->block_instructions[b];
+                }
+            }
+        }
+        scratch_end(scratch);
+    }
+}
+
+// A comparison whose only use is a select of its block moves to just before
+// that select, so the backend makes the two one cmp and one cmov. A
+// comparison has no effect, and its operands come before it, so the move
+// keeps the meaning.
+void compares_sink(Ir *ir) {
+    Temp scratch = scratch_begin(&ir->arena, 1);
+    u32 *uses = ARENA_PUSH_ARRAY(scratch.arena, u32, ir->count + 1);
+    u32 operands[512];
+    for (u32 b = 0; b < ir->block_count; b++) {
+        U32_Array *list = &ir->block_instructions[b];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 count = operands_of(ir, list->items[k], operands, 512);
+            for (u32 i = 0; i < count; i++) {
+                if (operands[i] < ir->count) uses[operands[i]]++;
+            }
+        }
+    }
+    for (u32 b = 0; b < ir->block_count; b++) {
+        U32_Array *list = &ir->block_instructions[b];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 select = list->items[k];
+            if (ir->ops[select] != IR_SELECT) continue;
+            u32 compare = ir->a[select];
+            Ir_Op op = (Ir_Op)ir->ops[compare];
+            bool sinkable = op >= IR_EQUAL && op <= IR_GREATER_EQUAL && uses[compare] == 1 && ir->blocks[compare] == b && !is_float((Ir_Type)ir->types[ir->a[compare]]);
+            u32 at = list->count;
+            for (u32 j = 0; j < k && sinkable; j++) {
+                if (list->items[j] == compare) at = j;
+            }
+            if (sinkable && at + 1 < k) {
+                for (u32 j = at; j + 1 < k; j++) list->items[j] = list->items[j + 1];
+                list->items[k - 1] = compare;
+            }
+        }
+    }
+    scratch_end(scratch);
+}
