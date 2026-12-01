@@ -106,6 +106,42 @@ build :: proc(release: bool) -> bool {
 	return true
 }
 
+// Runs "formula code" on a file with its output and its diagnostics in one
+// file, then reads that file. A file and not a pipe: the reader of a pipe
+// lost the end of the output of a process that ended under load.
+run_to_file :: proc(compiler: Compiler, path: string) -> (state: os.Process_State, output: []byte, ok: bool) {
+	output_path := fmt.tprintf("build/%s/code-output", COMPILER_NAMES[compiler])
+	file, create_error := os.create(output_path)
+	if create_error != nil {
+		fmt.eprintfln("formula: cannot create %s: %v", output_path, create_error)
+		return
+	}
+	process, start_error := os.process_start({
+		command = {fmt.tprintf("build/%s/formula", COMPILER_NAMES[compiler]), "code", path},
+		stdout = file,
+		stderr = file,
+	})
+	os.close(file)
+	if start_error != nil {
+		fmt.eprintfln("formula: cannot run the compiler: %v", start_error)
+		return
+	}
+	wait_error: os.Error
+	state, wait_error = os.process_wait(process)
+	if wait_error != nil {
+		fmt.eprintfln("formula: cannot wait for the compiler: %v", wait_error)
+		return
+	}
+	read_error: os.Error
+	output, read_error = os.read_entire_file(output_path, context.allocator)
+	if read_error != nil {
+		fmt.eprintfln("formula: cannot read %s: %v", output_path, read_error)
+		return
+	}
+	ok = true
+	return
+}
+
 // The tests of each compiler, then the outputs of the two compilers for each tests/*.fm, byte for byte.
 test :: proc(release: bool) -> bool {
 	build(release) or_return
@@ -125,15 +161,8 @@ test :: proc(release: bool) -> bool {
 		outputs: [Compiler][]byte
 		states: [Compiler]os.Process_State
 		for compiler in Compiler {
-			state, stdout, stderr, error := os.process_exec(
-				{command = {fmt.tprintf("build/%s/formula", COMPILER_NAMES[compiler]), "code", path}},
-				context.allocator,
-			)
-			if error != nil {
-				fmt.eprintfln("formula: cannot run the compiler: %v", error)
-				return false
-			}
-			outputs[compiler] = transmute([]byte)fmt.tprintf("%d\n%s%s", state.exit_code, string(stdout), string(stderr))
+			state, output := run_to_file(compiler, path) or_return
+			outputs[compiler] = transmute([]byte)fmt.tprintf("%d\n%s", state.exit_code, string(output))
 			states[compiler] = state
 		}
 		a, b := outputs[.Clang], outputs[.Chibicc]
