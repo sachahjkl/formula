@@ -20,6 +20,7 @@ The owner decided on 2026-12-01: the compiler is written in C first, and rewritt
 - **No variadic procedure**: the `va_list` of chibicc and of clang differ, and the compiler prints with one procedure for each kind of value.
 - **The system call and the entry are assembly** (`system_linux.s`): chibicc has no inline assembly.
 - **Atomics**: the compare-and-swap and the exchange that chibicc gives, behind `atomic.h`.
+- **No small record by value in a call with many arguments.** The chibicc build passed a record of two `u32` wrongly as an argument before two pointers, and the callee wrote through a broken pointer (2026-12-02, the halves of the integers of 128 bits). Such helpers take and give records through pointers. `formula test` finds a fault of this kind when a test file reaches the code.
 - **Speed without SIMD.** The lexer uses operations of 64-bit integers ([compiler_architecture.md](compiler_architecture.md), "The lexer and the parser").
 - **Two builds in the checks**: clang `-O2` (the fast compiler of the host) and chibicc (the compiler of the chain). Both must give the same bytes for each output of the test corpus.
 
