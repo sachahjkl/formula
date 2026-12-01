@@ -1,0 +1,87 @@
+// The state of the typecheck, shared by its files: declarations,
+// expressions and statements.
+#ifndef FORMULA_CHECKER_H
+#define FORMULA_CHECKER_H
+
+#include "program.h"
+
+typedef struct Operand {
+    Mode mode;
+    u32 type;
+    u32 constant;
+} Operand;
+
+// A loop or a switch that a break, a continue or a fallthrough can reach.
+typedef struct Branch_Target {
+    u32 label_entity;
+    bool is_loop;
+} Branch_Target;
+
+typedef struct Checker {
+    Arena *arena;
+    Program *program;
+    Source *source;
+    Types *types;
+
+    // The scope of the file and the scope of the language: open addressing
+    // on the hash of the name.
+    u32 *file_slots;
+    u32 file_capacity;
+    u32 *universe_slots;
+    u32 universe_capacity;
+
+    // The local scopes: a stack of entities. A block keeps the count at its
+    // start and cuts the stack back at its end.
+    u32 *locals;
+    u32 local_count;
+    u32 local_capacity;
+
+    // The procedure whose body is checked.
+    u32 procedure;
+    u32 procedure_type;
+    u32 procedure_first_local;
+
+    Branch_Target targets[256];
+    u32 target_nodes[256];
+    u32 target_count;
+    u32 defer_depth;
+
+    // For each procedure: its body is checked.
+    u8 *procedure_done;
+    // For each node of a loop or a switch: a break leaves it.
+    u8 *node_broken;
+} Checker;
+
+// Diagnostics. Each one names the place of the token of the node.
+void error_at(Checker *c, u32 node, const char *message);
+void error_with_type(Checker *c, u32 node, const char *message, u32 type);
+
+// Entities and constants.
+u32 entity_add(Checker *c, Entity_Kind kind, Text name, u32 node);
+u32 constant_integer(Checker *c, Int128 value);
+u32 constant_float(Checker *c, double value);
+u32 constant_boolean(Checker *c, bool value);
+u32 constant_string(Checker *c, Text value);
+
+// Scopes.
+u32 scope_lookup(Checker *c, Text name);
+void scope_declare_local(Checker *c, u32 entity, u32 node);
+void resolve_entity(Checker *c, u32 entity);
+
+// Expressions. expected is the type that the place of the expression gives,
+// or TYPE_INVALID.
+Operand check_expression(Checker *c, u32 node, u32 expected);
+// Checks the expression and converts it to the type, or names the fault.
+Operand check_value_of_type(Checker *c, u32 node, u32 type, const char *place);
+// Converts an operand that is checked to a type; false and a diagnostic when it cannot.
+bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *place);
+u32 check_type(Checker *c, u32 node);
+bool types_identical(Checker *c, u32 a, u32 b);
+void record(Checker *c, u32 node, Operand operand);
+
+// Procedures.
+u32 procedure_register(Checker *c, u32 node, u32 entity, u32 type);
+u32 check_procedure_type(Checker *c, u32 node);
+void check_procedure_body(Checker *c, u32 procedure);
+
+#endif

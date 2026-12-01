@@ -4,14 +4,14 @@
 
 The compiler is the native compiler of the bootstrap of modus: the chain hex0, stage0, M2-Planet, Mes, chibicc, then this compiler, then modus (`src/md/features/bootstrap.md` of modus). This file says in what the compiler is written and why it stays so.
 
-## The decision: C that chibicc compiles, with no self-hosting
+## The decision: C first, then formula built by the C compiler
 
-The compiler is written in C, and stays in C.
+The owner decided on 2026-12-01: the compiler is written in C first, and rewritten in formula once the C compiler is a stable base.
 
-- **The chain stays short.** chibicc compiles the compiler, and the compiler compiles modus. A compiler written in formula needs a formula compiler before it: a second compiler in C to start, or a binary seed. Either one is a step that the chain of modus must prove.
-- **Self-hosting adds a fixed point** (formula builds formula to the same bytes) and the work to keep a C seed equal in meaning to the compiler in formula.
-- **The cost:** the compiler does not use the context, `#run` or the build messages of its own language. The compiler is about 50,000 lines (the estimate of the bootstrap of modus: a front end of 30,000 to 40,000 lines and a backend of 15,000 to 20,000), which C keeps clear with arenas and flat arrays.
-- **The measure that opens the question again:** the compiler passes 100,000 lines of C, or a part of it written in formula measures half or less of its C.
+- **The C compiler is the stage of the bootstrap.** chibicc builds it in the native chain of modus, and it builds the compiler written in formula. The chain is then: chibicc, the C compiler of formula, the formula compiler of formula, modus.
+- **The rewrite waits for a clean bootstrap path**: the C compiler compiles all of modus and its machine tests pass, the compiler is an input of a lexicon of modus (`lexicon.lex`, `pins.lex`, an output of `lexpkgs`), and the native chain runs it on modus.
+- **The cost:** the C compiler stays able to compile the formula compiler: the subset of the language that the formula compiler uses is a part of the tests of the C compiler. A fixed point is added: the formula compiler built by the C compiler builds itself to the same bytes.
+- **Why first in C.** The language grows while its first users come: a compiler in its own language moves with each change of the language. The C compiler also keeps the chain short until the rewrite.
 
 ## The C of the compiler
 
@@ -30,6 +30,6 @@ The compiler is written in C, and stays in C.
 
 ## Refused forms
 
-- **Self-hosting.** Section "The decision".
+- **Self-hosting from the start.** The language changes with each layer; a compiler in formula needs a compiler of formula before it, so the C stage is needed anyway.
 - **C++.** chibicc does not compile it, and the chain of modus refuses C++ (option A of the bootstrap of modus).
 - **A C compiler of the host only** (features of clang or gcc). The compiler must be a stage of the native chain.

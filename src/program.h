@@ -1,70 +1,138 @@
-// A program through the whole compiler: the source, the types of its nodes,
-// and the machine code of each procedure.
+// A program through the whole compiler: the source, its types, its
+// entities, the facts of the typecheck on each node, and the machine code.
 #ifndef FORMULA_PROGRAM_H
 #define FORMULA_PROGRAM_H
 
 #include "source.h"
+#include "types.h"
 
-typedef enum Type {
-    TYPE_NONE = 0,
-    TYPE_I8 = 1,
-    TYPE_I16 = 2,
-    TYPE_I32 = 3,
-    TYPE_I64 = 4,
-    TYPE_U8 = 5,
-    TYPE_U16 = 6,
-    TYPE_U32 = 7,
-    TYPE_U64 = 8,
-    TYPE_INT = 9,
-    TYPE_UINT = 10,
-    TYPE_COUNT = 11,
-} Type;
+typedef enum Entity_Kind {
+    ENTITY_NONE = 0,
+    ENTITY_CONSTANT,
+    ENTITY_TYPE,
+    ENTITY_VARIABLE,
+    ENTITY_PROCEDURE,
+    ENTITY_BUILTIN,
+    ENTITY_LABEL,
+    ENTITY_NIL,
+} Entity_Kind;
 
-typedef struct Type_Info {
-    const char *name;
-    u8 size;
-    bool is_signed;
-} Type_Info;
+// The state machine of the resolution of an entity at the level of a file
+// (src/md/infrastructure/state_machines.md, "1. The unit").
+typedef enum Entity_State {
+    ENTITY_UNRESOLVED = 0,
+    ENTITY_RESOLVING = 1,
+    ENTITY_RESOLVED = 2,
+} Entity_State;
 
-extern const Type_Info type_infos[TYPE_COUNT];
+enum {
+    ENTITY_GLOBAL = 1,
+    ENTITY_PARAMETER = 2,
+    ENTITY_ADDRESS_TAKEN = 4,
+    ENTITY_RESULT = 8,     // a named result
+    ENTITY_USING = 16,
+};
 
-// The value of a constant of the type, as 64 bits: sign or zero extension of
-// its low bits. Two equal constants have one form, so the code is the same.
-i64 type_extend(Type type, u64 value);
+typedef enum Builtin {
+    BUILTIN_NONE = 0,
+    BUILTIN_LEN,
+    BUILTIN_CAP,
+    BUILTIN_SIZE_OF,
+    BUILTIN_ALIGN_OF,
+    BUILTIN_OFFSET_OF,
+    BUILTIN_TYPE_OF,
+    BUILTIN_MIN,
+    BUILTIN_MAX,
+    BUILTIN_ABS,
+    BUILTIN_CLAMP,
+    BUILTIN_RAW_DATA,
+    BUILTIN_CARD,
+    BUILTIN_ASSERT,
+    BUILTIN_PANIC,
+    BUILTIN_UNREACHABLE,
+} Builtin;
 
-// The parameters that this layer of the compiler passes: the six integer
-// registers of System V. Parameters on the stack come with calls.
-#define PARAMETER_MOST 6
+typedef struct Entities {
+    u8 *kinds;
+    u8 *states;
+    Text *names;
+    u32 *nodes;         // the declaration, the parameter field or the loop
+    u32 *value_indexes; // the place of the name in its declaration
+    u32 *types;
+    u32 *constants;
+    u32 *flags;
+    u32 *procedures;    // the procedure of a procedure entity; the procedure that owns a local
+    u32 count;
+    u32 capacity;
+} Entities;
+
+typedef enum Constant_Kind {
+    CONSTANT_NONE = 0,
+    CONSTANT_INTEGER,
+    CONSTANT_FLOAT,
+    CONSTANT_BOOLEAN,
+    CONSTANT_STRING,
+} Constant_Kind;
+
+typedef struct Constants {
+    u8 *kinds;
+    Int128 *integers; // the integer, or the boolean as 0 and 1
+    double *floats;
+    Text *strings;
+    u32 count;
+    u32 capacity;
+} Constants;
+
+// What a node is, after the typecheck.
+typedef enum Mode {
+    MODE_INVALID = 0,
+    MODE_NO_VALUE,  // a call of a procedure with no result
+    MODE_VALUE,
+    MODE_VARIABLE,  // a value with an address
+    MODE_CONSTANT,
+    MODE_TYPE,
+    MODE_BUILTIN,
+    MODE_PROCEDURE_GROUP,
+} Mode;
 
 typedef struct Program {
     Source source;
+    Types types;
+    Entities entities;
+    Constants constants;
 
-    // For each node: its type, and its value (an integer literal) or the
-    // index of the parameter that a name reads.
-    u8 *node_types;
-    u64 *node_values;
+    // For each node.
+    u32 *node_types;
+    u8 *node_modes;
+    u32 *node_constants;
+    u32 *node_entities;
 
+    // The procedures with a body, in the order of their check.
     u32 procedure_count;
+    u32 procedure_capacity;
     u32 *procedure_nodes;
-    u8 *result_types;
-    u32 *parameter_counts;
-    u8 *parameter_types; // PARAMETER_MOST for each procedure
+    u32 *procedure_entities;
+    u32 *procedure_types;
+    // The entities that the check of each body made: its locals are among them.
+    u32 *procedure_entity_firsts;
+    u32 *procedure_entity_ends;
 
-    // The machine code of all procedures, one after the other, in the order
-    // of the source.
+    // The machine code of all procedures, one after the other.
     u8 *code;
     u32 code_size;
     u32 *code_starts;
     u32 *code_ends;
 } Program;
 
-Text procedure_name(Program *program, u32 procedure);
+// The procedure that a name at the level of the file declares, or NO_PROCEDURE.
+#define NO_PROCEDURE 0xFFFFFFFFu
 u32 procedure_find(Program *program, Text name);
+Text procedure_name(Program *program, u32 procedure);
 
 bool check(Arena *arena, Program *program);
-bool generate(Arena *arena, Arena *scratch, Program *program);
+bool generate(Arena *arena, Program *program);
 
 // Lexes, parses, checks and generates one source. Diagnostics go to the output.
-bool compile(Arena *arena, Arena *scratch, Text path, Text text, Output *diagnostics, Program *program);
+bool compile(Arena *arena, Text path, Text text, Output *diagnostics, Program *program);
 
 #endif

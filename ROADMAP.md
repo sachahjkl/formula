@@ -4,7 +4,8 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
-- **The scalar core**: integers, pointers, records, procedures, control flow, slices, arrays, enumerations, and the linear-scan allocator; the tests of the compiler are formula programs that the in-memory runner calls. The lexer of operations on 64-bit words. Measures: lines per second of the debug pipeline on one thread against the plan of 410,000 (the first layer measures 1,163,781 on its small language); the lexer under 150 cycles per line; time of small benchmarks against clang `-O2`.
+- **Memory**: records with the layout of Odin, fixed arrays, slices, strings, enumerations and their members, distinct types, constant data and variables at the level of the file. It gives the types of the module contract of modus. Measures: the layouts of the types of `modus:contract/module` equal those of Odin; lines per second of the debug pipeline on one thread against the plan of 410,000.
+- **The lexer of 64-bit words**: the scan of names, numbers and comments 8 bytes at a time. Measure: under 150 cycles per line on the corpus.
 
 ## Next
 
@@ -28,5 +29,6 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 - **Native execution of compile-time code**: waits for a measure that shows the interpreter above 10% of a build of modus ([src/md/features/metaprogramming.md](src/md/features/metaprogramming.md), "Refused forms").
 - **ARM64**: the module contract of modus names it as a second target. Waits for a decision of the owner after the switch on x86-64.
+- **Self-hosting**: the compiler rewritten in formula, built by the C compiler, once the C compiler builds all of modus and runs in the native chain through a lexicon of modus ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)). Measure: the formula compiler built by the C compiler builds itself to the same bytes.
 - **Inline assembly**: blocks with declared inputs, outputs and clobbers, as the `asm()` of the fork of Odin, so a new instruction needs no change of the compiler. Waits for the backend and its allocator, and for a use that an intrinsic does not cover ([src/md/features/language.md](src/md/features/language.md), "Procedures").
 - **The project tool in formula**: the build program of the project replaces the tool, when formula compiles the tool.

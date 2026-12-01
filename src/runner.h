@@ -5,8 +5,8 @@
 
 #include "program.h"
 
-// Calls the procedure with the arguments, and gives its result extended by
-// its result type. Gives false when the system refuses executable memory.
+// Calls the procedure with up to six integer arguments, and gives its first
+// result extended by its type. Gives false when the system refuses executable memory.
 bool run(Program *program, u32 procedure, const i64 *arguments, i64 *result);
 
 #endif

@@ -1,0 +1,156 @@
+// The types of a program: one table of arrays, with the structural types
+// interned, so two equal shapes have one index and a comparison of types is
+// a comparison of integers. The layout of each type is the layout of Odin.
+#ifndef FORMULA_TYPES_H
+#define FORMULA_TYPES_H
+
+#include "arena.h"
+#include "int128.h"
+#include "output.h"
+
+typedef enum Type_Kind {
+    KIND_INVALID = 0,
+    KIND_VOID,             // no value: the result of a procedure with none
+    KIND_BOOLEAN,
+    KIND_INTEGER,
+    KIND_FLOAT,
+    KIND_RAWPTR,
+    KIND_POINTER,          // element
+    KIND_MULTI_POINTER,    // element
+    KIND_ARRAY,            // element, count; index_type for an enumerated array
+    KIND_SLICE,            // element
+    KIND_STRING,
+    KIND_CSTRING,
+    KIND_STRUCT,           // fields
+    KIND_UNION,            // fields: the variants
+    KIND_ENUM,             // base: the backing type; fields: the members
+    KIND_BIT_SET,          // element; base: the backing type; count: the lowest bit value
+    KIND_PROCEDURE,        // fields: parameters, then results
+    KIND_SIMD,             // element, count
+    KIND_TYPEID,
+    KIND_TUPLE,            // fields: the results of a call with several
+    KIND_UNTYPED_INTEGER,
+    KIND_UNTYPED_FLOAT,
+    KIND_UNTYPED_BOOLEAN,
+    KIND_UNTYPED_STRING,
+    KIND_UNTYPED_RUNE,
+    KIND_UNTYPED_NIL,
+    KIND_POLYMORPHIC,      // $T before an instance: name
+} Type_Kind;
+
+enum {
+    TYPE_FLAG_SIGNED = 1,
+    TYPE_FLAG_RUNE = 2,
+    TYPE_FLAG_VARIADIC = 4,      // a procedure whose last parameter is ..T
+    TYPE_FLAG_DIVERGING = 8,     // a procedure that never returns
+    TYPE_FLAG_PACKED = 16,
+    TYPE_FLAG_RAW_UNION = 32,
+    TYPE_FLAG_NO_NIL = 64,
+    TYPE_FLAG_SHARED_NIL = 128,
+};
+
+// The call forms of a procedure type.
+typedef enum Call_Form {
+    CALL_FORM_DEFAULT = 0,
+    CALL_FORM_CONTEXTLESS = 1,
+    CALL_FORM_C = 2,
+} Call_Form;
+
+// The types that exist before any declaration, at fixed indexes.
+enum {
+    TYPE_INVALID = 0,
+    TYPE_VOID,
+    TYPE_BOOL, TYPE_B8, TYPE_B16, TYPE_B32, TYPE_B64,
+    TYPE_I8, TYPE_I16, TYPE_I32, TYPE_I64, TYPE_I128,
+    TYPE_U8, TYPE_U16, TYPE_U32, TYPE_U64, TYPE_U128,
+    TYPE_INT, TYPE_UINT, TYPE_UINTPTR,
+    TYPE_RUNE,
+    TYPE_F32, TYPE_F64,
+    TYPE_RAWPTR,
+    TYPE_STRING,
+    TYPE_CSTRING,
+    TYPE_TYPEID,
+    TYPE_UNTYPED_INTEGER,
+    TYPE_UNTYPED_FLOAT,
+    TYPE_UNTYPED_BOOLEAN,
+    TYPE_UNTYPED_STRING,
+    TYPE_UNTYPED_RUNE,
+    TYPE_UNTYPED_NIL,
+    TYPE_BUILTIN_COUNT,
+};
+
+typedef struct Types {
+    Arena *arena;
+    u8 *kinds;
+    u8 *flags;
+    u8 *call_forms;
+    u64 *sizes;
+    u32 *aligns;
+    u32 *elements;
+    u64 *counts;
+    u32 *bases;
+    u32 *field_firsts;
+    u32 *field_counts;   // the parameters of a procedure
+    u32 *result_counts;  // the results of a procedure, after its parameters
+    Text *names;         // the name of a named type, for diagnostics
+    u32 count;
+    u32 capacity;
+
+    // The fields of records, unions, enumerations, procedures and tuples.
+    Text *field_names;
+    u32 *field_types;
+    u64 *field_offsets;
+    u32 *field_flags;
+    Int128 *field_values; // the value of a member of an enumeration
+    u32 *field_nodes;     // the node of a default value, or 0
+    u32 field_count;
+    u32 field_capacity;
+
+    // The interned structural types: open addressing on a hash of the shape.
+    u32 *intern_slots;
+    u32 intern_capacity;
+    u32 intern_count;
+} Types;
+
+// The bound of the types and of the fields comes from the count of nodes:
+// each node makes a few of each at most.
+bool types_create(Types *types, Arena *arena, u32 node_count);
+
+// The structural types: the same shape gives the same index.
+u32 type_pointer(Types *types, u32 element);
+u32 type_multi_pointer(Types *types, u32 element);
+u32 type_slice(Types *types, u32 element);
+u32 type_array(Types *types, u32 element, u64 count, u32 index_type);
+u32 type_simd(Types *types, u32 element, u64 count);
+u32 type_bit_set(Types *types, u32 element, u32 backing, u64 lowest, u64 bits);
+// A procedure type or a tuple from fields that the caller added with
+// type_field_add: the shape is interned, and the fields of an equal shape
+// that exists are reused.
+u32 type_procedure(Types *types, u32 first_field, u32 parameter_count, u32 result_count, u8 flags, u8 call_form);
+u32 type_tuple(Types *types, u32 first_field, u32 count);
+
+// A type with a name of its own: a record, a union, an enumeration, a
+// distinct type. Each call gives a new type; the caller fills its fields.
+u32 type_new(Types *types, Type_Kind kind);
+// A distinct copy of a type, with its layout.
+u32 type_distinct(Types *types, u32 of);
+u32 type_field_add(Types *types, Text name, u32 type);
+
+// The layout of a record or a union, by the rules of Odin. Its fields have
+// their types. Gives false when a field has no size yet.
+void type_layout_struct(Types *types, u32 type, u32 align_override);
+void type_layout_union(Types *types, u32 type, u32 align_override);
+
+bool type_is_integer(Types *types, u32 type);
+bool type_is_signed(Types *types, u32 type);
+bool type_is_float(Types *types, u32 type);
+bool type_is_boolean(Types *types, u32 type);
+bool type_is_numeric(Types *types, u32 type);
+bool type_is_untyped(Types *types, u32 type);
+bool type_is_pointer_like(Types *types, u32 type);
+// The type that an untyped constant takes with no other type: int, f64, bool, string, rune.
+u32 type_default(Types *types, u32 type);
+
+void type_print(Types *types, u32 type, Output *output);
+
+#endif

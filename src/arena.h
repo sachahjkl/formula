@@ -9,6 +9,8 @@ typedef struct Arena {
     u8 *base;
     u64 used;
     u64 reserved;
+    // The bytes past this mark were never given: the system gives them as zero.
+    u64 touched;
 } Arena;
 
 bool arena_create(Arena *arena, u64 reserved);
@@ -28,5 +30,33 @@ typedef struct U32_Array {
 } U32_Array;
 
 void u32_array_push(Arena *arena, U32_Array *array, u32 value);
+
+// A mark in an arena: temp_end gives back each byte pushed after temp_begin.
+typedef struct Temp {
+    Arena *arena;
+    u64 used;
+} Temp;
+
+Temp temp_begin(Arena *arena);
+void temp_end(Temp temp);
+
+// The scratch arenas of a thread, in the form of the RAD Debugger: a
+// procedure takes one for its work and gives it back before it returns. The
+// conflicts are the arenas that the caller passed down for results: the
+// scratch arena is never one of them, so a result is never freed by the
+// scratch of a callee.
+#define SCRATCH_COUNT 2
+
+typedef struct Thread_Context {
+    Arena scratch[SCRATCH_COUNT];
+} Thread_Context;
+
+// The compiler has no thread-local storage with no C library: each thread
+// sets its context once, and the main thread uses the first one.
+bool thread_context_create(Thread_Context *context);
+void thread_context_select(Thread_Context *context);
+
+Temp scratch_begin(Arena **conflicts, u32 conflict_count);
+#define scratch_end(temp) temp_end(temp)
 
 #endif

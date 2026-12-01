@@ -5,46 +5,126 @@
 
 #include "arena.h"
 #include "output.h"
+#include "token.h"
 
-typedef enum Token_Kind {
-    TOKEN_END = 0,
-    TOKEN_NAME = 1,
-    TOKEN_INTEGER = 2,
-    TOKEN_MODULE = 3,
-    TOKEN_PROC = 4,
-    TOKEN_RETURN = 5,
-    TOKEN_COLON_COLON = 6,
-    TOKEN_COLON = 7,
-    TOKEN_ARROW = 8,
-    TOKEN_LEFT_PARENTHESIS = 9,
-    TOKEN_RIGHT_PARENTHESIS = 10,
-    TOKEN_LEFT_BRACE = 11,
-    TOKEN_RIGHT_BRACE = 12,
-    TOKEN_COMMA = 13,
-    TOKEN_SEMICOLON = 14,
-    TOKEN_PLUS = 15,
-    TOKEN_MINUS = 16,
-    TOKEN_STAR = 17,
-} Token_Kind;
+
+
+// The kinds of nodes. A node has a token and two u32 fields, a and b. A list
+// is a range of extra: the index of its count, then its items. A record is a
+// range of extra with a fixed count of fields. The comment of each kind says
+// what a and b hold.
+#define NODE_LIST(X) \
+    X(NONE)                 /* the node 0: "no node" */ \
+    X(FILE)                 /* a: list of declarations */ \
+    /* Expressions */ \
+    X(NAME)                 /* token: the name */ \
+    X(INTEGER)              /* token */ \
+    X(FLOAT)                /* token */ \
+    X(RUNE)                 /* token */ \
+    X(STRING)               /* token */ \
+    X(UNDEFINED)            /* '---' */ \
+    X(CONTEXT)              /* 'context' */ \
+    X(IMPLICIT_SELECTOR)    /* .Name; token: the name */ \
+    X(UNARY)                /* token: the operator; a: the operand */ \
+    X(ADDRESS)              /* &x; a: the operand */ \
+    X(DEREFERENCE)          /* x^; a: the operand */ \
+    X(BINARY)               /* token: the operator; a, b: the operands */ \
+    X(TERNARY)              /* x if c else y, c ? x : y, x when c else y; token: the first keyword; a: record [condition, then, else] */ \
+    X(CALL)                 /* a: the callee; b: list of arguments */ \
+    X(FIELD_VALUE)          /* name = value; a: the name; b: the value */ \
+    X(SELECTOR)             /* x.name; a: the operand; token: the name */ \
+    X(INDEX)                /* x[i]; a: the operand; b: the index */ \
+    X(SLICE)                /* x[low:high]; a: record [operand, low or 0, high or 0] */ \
+    X(CAST)                 /* cast(T)x, transmute(T)x, T(x) is a call; token: the keyword; a: the type; b: the value */ \
+    X(AUTO_CAST)            /* a: the value */ \
+    X(TYPE_ASSERTION)       /* x.(T), x.?; a: the operand; b: the type or 0 */ \
+    X(OR_ELSE)              /* a: the value; b: the default */ \
+    X(OR_RETURN)            /* a: the value */ \
+    X(OR_BRANCH)            /* or_break, or_continue; token: the keyword; a: the value; b: the label or 0 */ \
+    X(COMPOUND)             /* T{...}; a: the type or 0; b: list of elements */ \
+    X(DIRECTIVE)            /* #name, #name(args); token: the name; a: list of arguments or 0 */ \
+    X(TAGGED)               /* #name expression, as #simd[4]f32 or #force_inline proc; token: the name; a: the expression */ \
+    X(PROCEDURE)            /* a: the procedure type; b: record [body or 0, tags list, where list] */ \
+    X(PROCEDURE_GROUP)      /* proc{a, b}; a: list of procedures */ \
+    X(RANGE)                /* a..<b, a..=b; token: the operator; a, b: the ends */ \
+    /* Types */ \
+    X(POINTER_TYPE)         /* ^T; a: the element */ \
+    X(MULTI_POINTER_TYPE)   /* [^]T; a: the element */ \
+    X(ARRAY_TYPE)           /* [N]T, [?]T, [Enum]T; a: the count, or 0 for ?; b: the element */ \
+    X(SLICE_TYPE)           /* []T; a: the element */ \
+    X(STRUCT_TYPE)          /* a: record [flags, polymorphic parameters list or 0, where list, fields list, align or 0] */ \
+    X(UNION_TYPE)           /* a: record [flags, polymorphic parameters list or 0, where list, variants list, align or 0] */ \
+    X(ENUM_TYPE)            /* a: the backing type or 0; b: list of members (NAME or FIELD_VALUE) */ \
+    X(BIT_SET_TYPE)         /* a: the element (a type or a range); b: the backing type or 0 */ \
+    X(DISTINCT_TYPE)        /* a: the type */ \
+    X(PROCEDURE_TYPE)       /* token: 'proc'; a: record [call form string token or 0, parameters list, results list, flags] */ \
+    X(POLYMORPHIC_TYPE)     /* $T, $T/S; token: the name; a: the specialisation or 0 */ \
+    X(TYPEID_TYPE)          /* typeid, typeid/T; a: the specialisation or 0 */ \
+    X(FIELD)                /* a parameter, a result, a field: a: record [flags, names list, type or 0, default or 0, tag token or 0] */ \
+    /* Statements */ \
+    X(EXPRESSION_STATEMENT) /* a: the expression */ \
+    X(ASSIGN)               /* token: the operator; a: list of targets; b: list of values */ \
+    X(DECLARATION)          /* a: record [flags, names list, type or 0, values list, attributes list] */ \
+    X(BLOCK)                /* a: list of statements; b: the label or 0 */ \
+    X(IF)                   /* token: 'if' or 'when'; a: record [init or 0, condition, then, else or 0, label or 0] */ \
+    X(FOR)                  /* a: record [init or 0, condition or 0, post or 0, body, label or 0] */ \
+    X(RANGE_FOR)            /* a: record [values list, expression, body, label or 0, flags] */ \
+    X(SWITCH)               /* a: record [init or 0, tag or 0, clauses list, label or 0, flags] */ \
+    X(CASE)                 /* a: list of expressions (empty: the default); b: list of statements */ \
+    X(DEFER)                /* a: the statement */ \
+    X(RETURN)               /* a: list of values */ \
+    X(BRANCH)               /* break, continue, fallthrough; token: the keyword; a: the label or 0 */ \
+    X(USING)                /* a: list of expressions */ \
+    X(IMPORT)               /* token: the path string; a: the name token + 1, or 0 */ \
+    X(PUSH_CONTEXT)         /* a: the context or a list of field values; b: the block */ \
+    X(ATTRIBUTE)            /* @(...), @name; a: list of elements (NAME or FIELD_VALUE) */
 
 typedef enum Node_Kind {
-    NODE_NONE = 0,
-    NODE_INTEGER = 1,
-    NODE_NAME = 2,
-    NODE_NEGATE = 3,
-    NODE_BINARY = 4,
-    NODE_RETURN = 5,
-    NODE_TYPE_NAME = 6,
-    NODE_PARAMETER = 7,
-    NODE_BLOCK = 8,
-    NODE_PROCEDURE = 9,
-    NODE_FILE = 10,
+#define NODE_ENUM(name) NODE_##name,
+    NODE_LIST(NODE_ENUM)
+#undef NODE_ENUM
+    NODE_KIND_COUNT
 } Node_Kind;
 
-// The node 0 is "no node": a return with no value has a = 0.
-// A procedure: a is the first index in extra of
-//   [parameter count, parameter nodes..., result type node or 0, body node].
-// A block and a file: a is the first index in extra, b the count.
+// The flags of a declaration.
+enum {
+    DECLARATION_CONSTANT = 1, // name :: value
+    DECLARATION_USING = 2,
+};
+
+// The flags of a field.
+enum {
+    FIELD_USING = 1,
+    FIELD_POLYMORPHIC_NAME = 2, // $N: int
+    FIELD_VARIADIC = 4,         // ..T
+    FIELD_NO_ALIAS = 8,
+    FIELD_C_VARIADIC = 16,
+    FIELD_ANY_INT = 32,
+    FIELD_BY_POINTER = 64,
+};
+
+// The flags of a record type and a union type.
+enum {
+    STRUCT_PACKED = 1,
+    STRUCT_RAW_UNION = 2,
+    UNION_NO_NIL = 4,
+    UNION_SHARED_NIL = 8,
+};
+
+// The flags of a procedure type.
+enum {
+    PROCEDURE_DIVERGING = 1, // -> !
+};
+
+// The flags of a range for and of a switch.
+enum {
+    LOOP_REVERSE = 1,
+    LOOP_UNROLL = 2,
+    SWITCH_PARTIAL = 4,
+    SWITCH_TYPE = 8, // switch v in x
+    LOOP_REFERENCE = 16, // for &x in xs
+};
+
 typedef struct Source {
     Text path;
     Text text;
@@ -71,5 +151,13 @@ Text token_text(Source *source, u32 token);
 
 bool lex(Arena *arena, Source *source);
 bool parse(Arena *arena, Source *source);
+
+// The items of a list node field: list_count(s, list) items from list_items(s, list).
+static inline u32 list_count(Source *s, u32 list) { return s->extra.items[list]; }
+static inline u32 *list_items(Source *s, u32 list) { return s->extra.items + list + 1; }
+// The field i of a record node field.
+static inline u32 record_field(Source *s, u32 record, u32 i) { return s->extra.items[record + i]; }
+
+extern const char *const node_kind_names[NODE_KIND_COUNT];
 
 #endif

@@ -1,0 +1,1163 @@
+// The typecheck of expressions: names, literals, operators with the folding
+// of constants, conversions, calls and the built-in procedures.
+#include "checker.h"
+
+void record(Checker *c, u32 node, Operand operand) {
+    Program *program = c->program;
+    program->node_modes[node] = (u8)operand.mode;
+    program->node_types[node] = operand.type;
+    program->node_constants[node] = operand.constant;
+}
+
+bool types_identical(Checker *c, u32 a, u32 b) {
+    (void)c;
+    return a == b;
+}
+
+static Operand invalid(void) {
+    Operand result = {MODE_INVALID, TYPE_INVALID, 0};
+    return result;
+}
+
+static Operand constant_operand(u32 type, u32 constant) {
+    Operand result = {MODE_CONSTANT, type, constant};
+    return result;
+}
+
+static Operand value_operand(u32 type) {
+    Operand result = {MODE_VALUE, type, 0};
+    return result;
+}
+
+static bool digit_value(u8 byte, u32 base, u32 *value) {
+    u32 v = 99;
+    if (byte >= '0' && byte <= '9') v = byte - '0';
+    else if (byte >= 'a' && byte <= 'f') v = byte - 'a' + 10;
+    else if (byte >= 'A' && byte <= 'F') v = byte - 'A' + 10;
+    *value = v;
+    return v < base;
+}
+
+// An integer literal: decimal, 0x, 0o, 0b, with '_' between digits, up to 128 bits.
+static bool integer_literal(Text text, Int128 *value) {
+    u32 base = 10;
+    u64 i = 0;
+    if (text.count > 2 && text.bytes[0] == '0') {
+        u8 prefix = text.bytes[1];
+        if (prefix == 'x') base = 16;
+        if (prefix == 'o') base = 8;
+        if (prefix == 'b') base = 2;
+        if (base != 10) i = 2;
+    }
+    Int128 result = int128_from_u64(0);
+    Int128 limit = int128_from_u64(0);
+    limit.high = ~(u64)0;
+    limit.low = ~(u64)0;
+    bool ok = true;
+    bool any = false;
+    for (; i < text.count && ok; i++) {
+        if (text.bytes[i] == '_') continue;
+        u32 digit;
+        if (!digit_value(text.bytes[i], base, &digit)) {
+            ok = false;
+        } else {
+            Int128 rest;
+            Int128 most = int128_divide(int128_subtract(limit, int128_from_u64(digit)), int128_from_u64(base), false, &rest);
+            if (int128_compare(result, most, false) > 0) ok = false;
+            else result = int128_add(int128_multiply(result, int128_from_u64(base)), int128_from_u64(digit));
+            any = true;
+        }
+    }
+    *value = result;
+    return ok && any;
+}
+
+// A float literal by the fast path of Clinger: a mantissa that a double holds
+// exactly and a power of ten up to 10^22 give the exact rounding.
+static bool float_literal(Text text, double *value) {
+    u64 mantissa = 0;
+    i32 exponent = 0;
+    u32 digits = 0;
+    bool ok = true;
+    u64 i = 0;
+    bool point = false;
+    for (; i < text.count && ok; i++) {
+        u8 b = text.bytes[i];
+        if (b == '_') continue;
+        if (b == '.') {
+            point = true;
+            continue;
+        }
+        if (b == 'e' || b == 'E') break;
+        if (b < '0' || b > '9') {
+            ok = false;
+        } else {
+            if (mantissa > ((u64)1 << 53) / 10) ok = false;
+            mantissa = mantissa * 10 + (b - '0');
+            digits++;
+            if (point) exponent--;
+        }
+    }
+    if (ok && i < text.count) {
+        i++;
+        bool negative = false;
+        if (i < text.count && (text.bytes[i] == '+' || text.bytes[i] == '-')) {
+            negative = text.bytes[i] == '-';
+            i++;
+        }
+        i32 e = 0;
+        for (; i < text.count && ok; i++) {
+            u8 b = text.bytes[i];
+            if (b < '0' || b > '9' || e > 1000) ok = false;
+            else e = e * 10 + (b - '0');
+        }
+        exponent += negative ? -e : e;
+    }
+    static const double powers[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+                                    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+    double result = (double)mantissa;
+    if (ok && mantissa > ((u64)1 << 53)) ok = false;
+    if (ok && (exponent > 22 || exponent < -22)) ok = false;
+    if (ok) result = exponent >= 0 ? result * powers[exponent] : result / powers[-exponent];
+    *value = result;
+    return ok && digits > 0;
+}
+
+// Writes the UTF-8 bytes of a code point.
+static u32 utf8_encode(u32 code_point, u8 *out) {
+    u32 result = 0;
+    if (code_point < 0x80) {
+        out[0] = (u8)code_point;
+        result = 1;
+    } else if (code_point < 0x800) {
+        out[0] = (u8)(0xC0 | (code_point >> 6));
+        out[1] = (u8)(0x80 | (code_point & 0x3F));
+        result = 2;
+    } else if (code_point < 0x10000) {
+        out[0] = (u8)(0xE0 | (code_point >> 12));
+        out[1] = (u8)(0x80 | ((code_point >> 6) & 0x3F));
+        out[2] = (u8)(0x80 | (code_point & 0x3F));
+        result = 3;
+    } else {
+        out[0] = (u8)(0xF0 | (code_point >> 18));
+        out[1] = (u8)(0x80 | ((code_point >> 12) & 0x3F));
+        out[2] = (u8)(0x80 | ((code_point >> 6) & 0x3F));
+        out[3] = (u8)(0x80 | (code_point & 0x3F));
+        result = 4;
+    }
+    return result;
+}
+
+// The bytes of a quoted string or rune, with its escapes. The output has room
+// for the count of bytes of the text.
+static bool unescape(Text text, u8 *out, u64 *count) {
+    bool ok = true;
+    u64 n = 0;
+    bool raw = text.bytes[0] == '`';
+    for (u64 i = 1; i + 1 < text.count && ok; i++) {
+        u8 b = text.bytes[i];
+        if (b != '\\' || raw) {
+            out[n++] = b;
+        } else {
+            i++;
+            u8 e = text.bytes[i];
+            switch (e) {
+            case 'n': out[n++] = '\n'; break;
+            case 't': out[n++] = '\t'; break;
+            case 'r': out[n++] = '\r'; break;
+            case '0': out[n++] = 0; break;
+            case 'a': out[n++] = 7; break;
+            case 'b': out[n++] = 8; break;
+            case 'f': out[n++] = 12; break;
+            case 'v': out[n++] = 11; break;
+            case 'e': out[n++] = 27; break;
+            case '\\': out[n++] = '\\'; break;
+            case '\'': out[n++] = '\''; break;
+            case '"': out[n++] = '"'; break;
+            case 'x':
+            case 'u':
+            case 'U': {
+                u32 digits = e == 'x' ? 2 : e == 'u' ? 4 : 8;
+                u32 value = 0;
+                for (u32 k = 0; k < digits && ok; k++) {
+                    u32 d;
+                    if (i + 1 + k + 1 >= text.count || !digit_value(text.bytes[i + 1 + k], 16, &d)) ok = false;
+                    else value = value * 16 + d;
+                }
+                i += digits;
+                if (e == 'x') out[n++] = (u8)value;
+                else if (value > 0x10FFFF) ok = false;
+                else n += utf8_encode(value, out + n);
+                break;
+            }
+            default: ok = false; break;
+            }
+        }
+    }
+    *count = n;
+    return ok;
+}
+
+// The code point of the first UTF-8 sequence, and its length.
+static u32 utf8_decode(const u8 *bytes, u64 count, u32 *length) {
+    u32 result = 0xFFFD;
+    *length = 1;
+    if (count > 0) {
+        u8 b = bytes[0];
+        if (b < 0x80) result = b;
+        else if ((b & 0xE0) == 0xC0 && count >= 2) { result = ((u32)(b & 0x1F) << 6) | (bytes[1] & 0x3F); *length = 2; }
+        else if ((b & 0xF0) == 0xE0 && count >= 3) { result = ((u32)(b & 0x0F) << 12) | ((u32)(bytes[1] & 0x3F) << 6) | (bytes[2] & 0x3F); *length = 3; }
+        else if ((b & 0xF8) == 0xF0 && count >= 4) { result = ((u32)(b & 0x07) << 18) | ((u32)(bytes[1] & 0x3F) << 12) | ((u32)(bytes[2] & 0x3F) << 6) | (bytes[3] & 0x3F); *length = 4; }
+    }
+    return result;
+}
+
+static Operand check_literal(Checker *c, u32 node) {
+    Source *s = c->source;
+    Text text = token_text(s, s->node_tokens[node]);
+    Operand result = invalid();
+    switch ((Node_Kind)s->node_kinds[node]) {
+    case NODE_INTEGER: {
+        Int128 value;
+        if (integer_literal(text, &value)) result = constant_operand(TYPE_UNTYPED_INTEGER, constant_integer(c, value));
+        else error_at(c, node, "this integer literal is not valid, or it does not fit in 128 bits");
+        break;
+    }
+    case NODE_FLOAT: {
+        double value;
+        if (float_literal(text, &value)) result = constant_operand(TYPE_UNTYPED_FLOAT, constant_float(c, value));
+        else error_at(c, node, "this float literal is not valid, or it needs more than 15 digits and an exponent up to 22, which this compiler reads exactly");
+        break;
+    }
+    case NODE_STRING: {
+        u8 *bytes = arena_push(c->arena, text.count, 1);
+        u64 count;
+        if (unescape(text, bytes, &count)) result = constant_operand(TYPE_UNTYPED_STRING, constant_string(c, (Text){bytes, count}));
+        else error_at(c, node, "this string has an escape that is not valid");
+        break;
+    }
+    case NODE_RUNE: {
+        u8 bytes[16];
+        u64 count = 0;
+        u32 length = 0;
+        if (text.count > 16 || !unescape(text, bytes, &count)) {
+            error_at(c, node, "this rune is not valid");
+        } else {
+            u32 code_point = utf8_decode(bytes, count, &length);
+            if (count == 0 || length != count) error_at(c, node, "a rune holds one code point");
+            else result = constant_operand(TYPE_UNTYPED_RUNE, constant_integer(c, int128_from_u64(code_point)));
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return result;
+}
+
+// The constant fits in the type: a range of integers, a float, a boolean.
+static bool representable(Checker *c, u32 constant, u32 type, u32 *converted) {
+    Types *types = c->types;
+    Constants *k = &c->program->constants;
+    Type_Kind kind = (Type_Kind)types->kinds[type];
+    Constant_Kind constant_kind = (Constant_Kind)k->kinds[constant];
+    bool result = false;
+    *converted = constant;
+    if (kind == KIND_INTEGER || kind == KIND_ENUM || kind == KIND_UNTYPED_INTEGER || kind == KIND_UNTYPED_RUNE) {
+        Int128 value = int128_from_u64(0);
+        bool integral = false;
+        if (constant_kind == CONSTANT_INTEGER) {
+            value = k->integers[constant];
+            integral = true;
+        } else if (constant_kind == CONSTANT_FLOAT) {
+            double f = k->floats[constant];
+            if (f == (double)(i64)f && f > -9.2e18 && f < 9.2e18) {
+                value = int128_from_i64((i64)f);
+                integral = true;
+                *converted = constant_integer(c, value);
+            }
+        }
+        if (integral) {
+            if (kind == KIND_UNTYPED_INTEGER || kind == KIND_UNTYPED_RUNE) {
+                result = true;
+            } else {
+                u32 bits = (u32)types->sizes[type] * 8;
+                bool is_signed = (types->flags[type] & TYPE_FLAG_SIGNED) != 0;
+                result = int128_equal(int128_truncate(value, bits, is_signed), value);
+                // An unsigned type of 128 bits holds the values that a signed
+                // Int128 reads as negative only when the literal was not negative.
+                if (!is_signed && bits == 128) result = true;
+            }
+        }
+    } else if (kind == KIND_FLOAT || kind == KIND_UNTYPED_FLOAT) {
+        if (constant_kind == CONSTANT_FLOAT) {
+            result = true;
+            if (types->sizes[type] == 4) *converted = constant_float(c, (double)(float)k->floats[constant]);
+        } else if (constant_kind == CONSTANT_INTEGER) {
+            Int128 v = k->integers[constant];
+            double f = int128_is_negative(v) ? -(double)int128_negate(v).low : (double)v.low;
+            if (v.high == 0 || v.high == ~(u64)0) {
+                *converted = constant_float(c, types->sizes[type] == 4 ? (double)(float)f : f);
+                result = true;
+            }
+        }
+    } else if (kind == KIND_BOOLEAN || kind == KIND_UNTYPED_BOOLEAN) {
+        result = constant_kind == CONSTANT_BOOLEAN;
+    } else if (kind == KIND_STRING || kind == KIND_CSTRING || kind == KIND_UNTYPED_STRING) {
+        result = constant_kind == CONSTANT_STRING;
+    }
+    return result;
+}
+
+bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *place) {
+    Types *types = c->types;
+    bool result = true;
+    if (operand->mode == MODE_INVALID || type == TYPE_INVALID) {
+        result = false;
+    } else if (operand->mode == MODE_TYPE) {
+        error_at(c, node, "expected a value, and this is a type");
+        result = false;
+    } else if (operand->mode == MODE_NO_VALUE) {
+        error_at(c, node, "this call gives no value");
+        result = false;
+    } else if (operand->mode == MODE_BUILTIN) {
+        error_at(c, node, "a built-in procedure is called, it is not a value");
+        result = false;
+    } else if (operand->type == type) {
+        // Nothing to convert.
+    } else if (type_is_untyped(types, operand->type)) {
+        Type_Kind from = (Type_Kind)types->kinds[operand->type];
+        Type_Kind to = (Type_Kind)types->kinds[type];
+        if (from == KIND_UNTYPED_NIL) {
+            result = to == KIND_POINTER || to == KIND_MULTI_POINTER || to == KIND_RAWPTR || to == KIND_PROCEDURE ||
+                     to == KIND_CSTRING || to == KIND_SLICE || to == KIND_UNION || to == KIND_TYPEID;
+            if (!result) error_with_type(c, node, "nil is not a value of the type", type);
+        } else if (operand->mode == MODE_CONSTANT) {
+            u32 converted;
+            result = (from != KIND_UNTYPED_BOOLEAN || to == KIND_BOOLEAN || to == KIND_UNTYPED_BOOLEAN) &&
+                     (from != KIND_UNTYPED_STRING || to == KIND_STRING || to == KIND_CSTRING) &&
+                     (to != KIND_STRING || from == KIND_UNTYPED_STRING) &&
+                     representable(c, operand->constant, type, &converted);
+            if (result) {
+                operand->constant = converted;
+            } else {
+                if (to == KIND_INTEGER && (from == KIND_UNTYPED_INTEGER || from == KIND_UNTYPED_RUNE)) error_with_type(c, node, "this constant does not fit in the type", type);
+                else error_with_type(c, node, "this constant is not a value of the type", type);
+            }
+        } else {
+            // An untyped value that is not a constant: a comparison gives an untyped boolean.
+            result = from == KIND_UNTYPED_BOOLEAN && to == KIND_BOOLEAN;
+            if (!result) error_with_type(c, node, "this value is not of the type", type);
+        }
+    } else {
+        Type_Kind from = (Type_Kind)types->kinds[operand->type];
+        Type_Kind to = (Type_Kind)types->kinds[type];
+        // The implicit conversions of Odin: a pointer to rawptr and to a multi-pointer.
+        bool implicit = (from == KIND_POINTER && to == KIND_RAWPTR) ||
+                        (from == KIND_POINTER && to == KIND_MULTI_POINTER && types->elements[operand->type] == types->elements[type]) ||
+                        (from == KIND_MULTI_POINTER && to == KIND_RAWPTR);
+        // Two procedure types that differ only in names and default values.
+        if (from == KIND_PROCEDURE && to == KIND_PROCEDURE && types->field_counts[operand->type] == types->field_counts[type] &&
+            types->result_counts[operand->type] == types->result_counts[type] && types->call_forms[operand->type] == types->call_forms[type] &&
+            (types->flags[operand->type] & (TYPE_FLAG_VARIADIC | TYPE_FLAG_DIVERGING)) == (types->flags[type] & (TYPE_FLAG_VARIADIC | TYPE_FLAG_DIVERGING))) {
+            bool same = true;
+            u32 count = types->field_counts[type] + types->result_counts[type];
+            for (u32 i = 0; i < count; i++) {
+                if (types->field_types[types->field_firsts[operand->type] + i] != types->field_types[types->field_firsts[type] + i]) same = false;
+            }
+            implicit = same;
+        }
+        if (to == KIND_UNION) {
+            u32 first = types->field_firsts[type];
+            for (u32 i = 0; i < types->field_counts[type]; i++) {
+                if (types->field_types[first + i] == operand->type) implicit = true;
+            }
+        }
+        if (!implicit) {
+            Output *out = c->source->diagnostics;
+            error_with_type(c, node, place, operand->type);
+            output_c(out, "    expected: ");
+            type_print(types, type, out);
+            output_c(out, "\n");
+            result = false;
+        }
+    }
+    if (result) {
+        operand->type = type;
+        if (operand->mode == MODE_CONSTANT && type_is_untyped(types, type)) {
+            // Stays untyped.
+        }
+        record(c, node, *operand);
+    }
+    return result;
+}
+
+Operand check_value_of_type(Checker *c, u32 node, u32 type, const char *place) {
+    Operand result = check_expression(c, node, type);
+    if (!convert_to(c, node, &result, type, place)) result = invalid();
+    return result;
+}
+
+// The type that two operands of a binary operator share, after the
+// conversion of an untyped one to the type of the other.
+static bool unify(Checker *c, u32 left_node, Operand *left, u32 right_node, Operand *right) {
+    Types *types = c->types;
+    bool result = true;
+    bool left_untyped = type_is_untyped(types, left->type);
+    bool right_untyped = type_is_untyped(types, right->type);
+    if (left->type == right->type) {
+        // Nothing to do.
+    } else if (left_untyped && !right_untyped) {
+        result = convert_to(c, left_node, left, right->type, "the left operand has another type than the right one");
+    } else if (right_untyped && !left_untyped) {
+        result = convert_to(c, right_node, right, left->type, "the right operand has another type than the left one");
+    } else if (left_untyped && right_untyped) {
+        // Two untyped constants: the larger kind wins (integer < rune < float).
+        Type_Kind a = (Type_Kind)types->kinds[left->type];
+        Type_Kind b = (Type_Kind)types->kinds[right->type];
+        u32 to = a == KIND_UNTYPED_FLOAT || b == KIND_UNTYPED_FLOAT ? TYPE_UNTYPED_FLOAT
+               : a == KIND_UNTYPED_RUNE || b == KIND_UNTYPED_RUNE ? TYPE_UNTYPED_RUNE : left->type;
+        if (left->type != to) result = convert_to(c, left_node, left, to, "the operands have two types");
+        if (result && right->type != to) result = convert_to(c, right_node, right, to, "the operands have two types");
+    } else {
+        Output *out = c->source->diagnostics;
+        error_with_type(c, right_node, "the operands have two types; the right one is", right->type);
+        output_c(out, "    left: ");
+        type_print(types, left->type, out);
+        output_c(out, "\n");
+        result = false;
+    }
+    return result;
+}
+
+static bool is_comparison(Token_Kind kind) {
+    return kind == TOKEN_EQUAL_EQUAL || kind == TOKEN_NOT_EQUAL || kind == TOKEN_LESS || kind == TOKEN_GREATER ||
+           kind == TOKEN_LESS_EQUAL || kind == TOKEN_GREATER_EQUAL;
+}
+
+// The fold of an integer operator on two constants of the type.
+static bool fold_integer(Checker *c, u32 node, Token_Kind op, Int128 x, Int128 y, u32 type, Int128 *value) {
+    Types *types = c->types;
+    bool is_signed = type_is_signed(types, type);
+    bool untyped = type_is_untyped(types, type);
+    bool ok = true;
+    Int128 r = int128_from_u64(0);
+    switch (op) {
+    case TOKEN_PLUS: r = int128_add(x, y); break;
+    case TOKEN_MINUS: r = int128_subtract(x, y); break;
+    case TOKEN_STAR:
+        if (untyped && int128_multiply_overflows(x, y)) {
+            error_at(c, node, "this product of constants does not fit in 128 bits");
+            ok = false;
+        }
+        r = int128_multiply(x, y);
+        break;
+    case TOKEN_SLASH:
+    case TOKEN_PERCENT:
+    case TOKEN_PERCENT_PERCENT:
+        if (int128_equal(y, int128_from_u64(0))) {
+            error_at(c, node, "a division of constants by zero");
+            ok = false;
+        } else {
+            Int128 rest;
+            Int128 quotient = int128_divide(x, y, is_signed, &rest);
+            r = op == TOKEN_SLASH ? quotient : rest;
+            // %% takes the sign of the divisor.
+            if (op == TOKEN_PERCENT_PERCENT && !int128_equal(rest, int128_from_u64(0)) && is_signed &&
+                int128_is_negative(rest) != int128_is_negative(y)) {
+                r = int128_add(rest, y);
+            }
+        }
+        break;
+    case TOKEN_AND: r = int128_and(x, y); break;
+    case TOKEN_OR: r = int128_or(x, y); break;
+    case TOKEN_TILDE: r = int128_xor(x, y); break;
+    case TOKEN_AND_NOT: r = int128_and(x, int128_not(y)); break;
+    default: ok = false; break;
+    }
+    if (ok && !untyped) r = int128_truncate(r, (u32)types->sizes[type] * 8, is_signed);
+    *value = r;
+    return ok;
+}
+
+static Operand check_binary(Checker *c, u32 node, u32 expected) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Constants *k = &c->program->constants;
+    Token_Kind op = (Token_Kind)s->token_kinds[s->node_tokens[node]];
+    u32 left_node = s->node_a[node];
+    u32 right_node = s->node_b[node];
+    Operand result = invalid();
+    bool comparison = is_comparison(op);
+    bool shift = op == TOKEN_SHIFT_LEFT || op == TOKEN_SHIFT_RIGHT;
+    bool logical = op == TOKEN_AND_AND || op == TOKEN_OR_OR;
+    // An untyped operand takes the expected type through an arithmetic operator.
+    u32 hint = comparison || logical ? TYPE_INVALID : expected;
+    Operand left = check_expression(c, left_node, hint);
+    Operand right = check_expression(c, right_node, shift ? TYPE_INVALID : (left.mode != MODE_INVALID && !type_is_untyped(types, left.type) ? left.type : hint));
+    if (left.mode == MODE_INVALID || right.mode == MODE_INVALID) {
+        // A diagnostic exists.
+    } else if (left.mode == MODE_TYPE || right.mode == MODE_TYPE) {
+        error_at(c, node, "an operator takes values, not types");
+    } else if (shift) {
+        if (!type_is_integer(types, left.type)) {
+            error_with_type(c, left_node, "a shift takes an integer, not", left.type);
+        } else if (!type_is_integer(types, right.type) || (type_is_signed(types, right.type) && !type_is_untyped(types, right.type))) {
+            error_with_type(c, right_node, "the count of a shift is an unsigned integer, not", right.type);
+        } else if (right.mode == MODE_CONSTANT && int128_is_negative(k->integers[right.constant])) {
+            error_at(c, right_node, "the count of a shift is 0 or more");
+        } else {
+            if (type_is_untyped(types, right.type)) convert_to(c, right_node, &right, TYPE_UINT, "the count of a shift");
+            if (type_is_untyped(types, left.type) && right.mode != MODE_CONSTANT) {
+                u32 to = expected != TYPE_INVALID && type_is_integer(types, expected) ? expected : TYPE_INT;
+                convert_to(c, left_node, &left, to, "the value of the shift");
+            }
+            if (left.mode == MODE_CONSTANT && right.mode == MODE_CONSTANT) {
+                Int128 count = k->integers[right.constant];
+                Int128 x = k->integers[left.constant];
+                u32 bits = type_is_untyped(types, left.type) ? 128 : (u32)types->sizes[left.type] * 8;
+                bool is_signed = type_is_signed(types, left.type);
+                Int128 r = int128_from_u64(0);
+                if (count.high == 0 && count.low < bits) {
+                    r = op == TOKEN_SHIFT_LEFT ? int128_shift_left(x, (u32)count.low) : int128_shift_right(x, (u32)count.low, is_signed);
+                } else if (op == TOKEN_SHIFT_RIGHT && is_signed && int128_is_negative(x)) {
+                    r = int128_from_i64(-1);
+                }
+                if (bits < 128) r = int128_truncate(r, bits, is_signed);
+                result = constant_operand(left.type, constant_integer(c, r));
+            } else {
+                result = value_operand(left.type);
+            }
+        }
+    } else if (logical) {
+        if (!type_is_boolean(types, left.type) || !type_is_boolean(types, right.type)) {
+            error_at(c, node, "&& and || take booleans");
+        } else if (unify(c, left_node, &left, right_node, &right)) {
+            if (left.mode == MODE_CONSTANT && right.mode == MODE_CONSTANT) {
+                bool x = k->integers[left.constant].low != 0;
+                bool y = k->integers[right.constant].low != 0;
+                result = constant_operand(left.type, constant_boolean(c, op == TOKEN_AND_AND ? (x && y) : (x || y)));
+            } else {
+                result = value_operand(left.type);
+            }
+        }
+    } else if (unify(c, left_node, &left, right_node, &right)) {
+        u32 type = left.type;
+        Type_Kind kind = (Type_Kind)types->kinds[type];
+        bool both_constant = left.mode == MODE_CONSTANT && right.mode == MODE_CONSTANT;
+        if (comparison) {
+            bool ordered = op != TOKEN_EQUAL_EQUAL && op != TOKEN_NOT_EQUAL;
+            bool comparable = kind == KIND_INTEGER || kind == KIND_FLOAT || kind == KIND_BOOLEAN || kind == KIND_ENUM ||
+                              kind == KIND_POINTER || kind == KIND_MULTI_POINTER || kind == KIND_RAWPTR || kind == KIND_STRING ||
+                              kind == KIND_CSTRING || kind == KIND_TYPEID || kind == KIND_PROCEDURE || kind == KIND_BIT_SET ||
+                              type_is_untyped(types, type);
+            if (ordered && (kind == KIND_BOOLEAN || kind == KIND_UNTYPED_BOOLEAN || kind == KIND_PROCEDURE || kind == KIND_TYPEID || kind == KIND_BIT_SET || kind == KIND_UNTYPED_NIL)) {
+                comparable = false;
+            }
+            if (!comparable) {
+                error_with_type(c, node, "this operator does not compare values of the type", type);
+            } else if (both_constant && k->kinds[left.constant] != CONSTANT_STRING) {
+                int order;
+                if (k->kinds[left.constant] == CONSTANT_FLOAT) {
+                    double x = k->floats[left.constant];
+                    double y = k->floats[right.constant];
+                    order = x < y ? -1 : x > y ? 1 : 0;
+                } else {
+                    order = int128_compare(k->integers[left.constant], k->integers[right.constant], type_is_signed(types, type));
+                }
+                bool v = op == TOKEN_EQUAL_EQUAL ? order == 0 : op == TOKEN_NOT_EQUAL ? order != 0 : op == TOKEN_LESS ? order < 0
+                       : op == TOKEN_GREATER ? order > 0 : op == TOKEN_LESS_EQUAL ? order <= 0 : order >= 0;
+                result = constant_operand(TYPE_UNTYPED_BOOLEAN, constant_boolean(c, v));
+            } else if (both_constant) {
+                Text x = k->strings[left.constant];
+                Text y = k->strings[right.constant];
+                u64 shorter = x.count < y.count ? x.count : y.count;
+                int order = memcmp(x.bytes, y.bytes, shorter);
+                if (order == 0) order = x.count < y.count ? -1 : x.count > y.count ? 1 : 0;
+                bool v = op == TOKEN_EQUAL_EQUAL ? order == 0 : op == TOKEN_NOT_EQUAL ? order != 0 : op == TOKEN_LESS ? order < 0
+                       : op == TOKEN_GREATER ? order > 0 : op == TOKEN_LESS_EQUAL ? order <= 0 : order >= 0;
+                result = constant_operand(TYPE_UNTYPED_BOOLEAN, constant_boolean(c, v));
+            } else {
+                // A comparison of untyped constants with a value takes the default type.
+                if (type_is_untyped(types, type)) {
+                    u32 to = type_default(types, type);
+                    convert_to(c, left_node, &left, to, "the operand");
+                    convert_to(c, right_node, &right, to, "the operand");
+                }
+                result = value_operand(TYPE_UNTYPED_BOOLEAN);
+            }
+        } else if (op == TOKEN_PLUS && (kind == KIND_STRING || kind == KIND_UNTYPED_STRING)) {
+            if (!both_constant) {
+                error_at(c, node, "+ joins strings that are constants only: no construct of the language allocates");
+            } else {
+                Text x = k->strings[left.constant];
+                Text y = k->strings[right.constant];
+                u8 *bytes = arena_push(c->arena, x.count + y.count, 1);
+                memcpy(bytes, x.bytes, x.count);
+                memcpy(bytes + x.count, y.bytes, y.count);
+                result = constant_operand(type, constant_string(c, (Text){bytes, x.count + y.count}));
+            }
+        } else {
+            bool arithmetic = op == TOKEN_PLUS || op == TOKEN_MINUS || op == TOKEN_STAR || op == TOKEN_SLASH;
+            bool integer_only = op == TOKEN_PERCENT || op == TOKEN_PERCENT_PERCENT || op == TOKEN_AND || op == TOKEN_OR ||
+                                op == TOKEN_TILDE || op == TOKEN_AND_NOT;
+            bool is_integer = type_is_integer(types, type) || kind == KIND_ENUM;
+            bool bitwise = op == TOKEN_AND || op == TOKEN_OR || op == TOKEN_TILDE || op == TOKEN_AND_NOT;
+            bool allowed = (arithmetic && (is_integer || type_is_float(types, type))) || (integer_only && is_integer) ||
+                           (bitwise && (kind == KIND_BIT_SET || kind == KIND_BOOLEAN));
+            if (kind == KIND_ENUM && !bitwise) allowed = false;
+            if (!allowed) {
+                error_with_type(c, node, "this operator does not take values of the type", type);
+            } else if (both_constant && k->kinds[left.constant] == CONSTANT_FLOAT) {
+                double x = k->floats[left.constant];
+                double y = k->floats[right.constant];
+                double r = op == TOKEN_PLUS ? x + y : op == TOKEN_MINUS ? x - y : op == TOKEN_STAR ? x * y : x / y;
+                if (types->sizes[type] == 4) r = (double)(float)r;
+                result = constant_operand(type, constant_float(c, r));
+            } else if (both_constant && k->kinds[left.constant] == CONSTANT_INTEGER) {
+                Int128 r;
+                if (fold_integer(c, node, op, k->integers[left.constant], k->integers[right.constant], type, &r)) {
+                    result = constant_operand(type, constant_integer(c, r));
+                }
+            } else if (both_constant && k->kinds[left.constant] == CONSTANT_BOOLEAN) {
+                bool x = k->integers[left.constant].low != 0;
+                bool y = k->integers[right.constant].low != 0;
+                bool r = op == TOKEN_AND ? (x && y) : op == TOKEN_OR ? (x || y) : op == TOKEN_TILDE ? x != y : (x && !y);
+                result = constant_operand(type, constant_boolean(c, r));
+            } else {
+                if (type_is_untyped(types, type)) {
+                    u32 to = type_default(types, type);
+                    convert_to(c, left_node, &left, to, "the operand");
+                    convert_to(c, right_node, &right, to, "the operand");
+                    type = to;
+                }
+                if (right.mode == MODE_CONSTANT && (op == TOKEN_SLASH || op == TOKEN_PERCENT || op == TOKEN_PERCENT_PERCENT) &&
+                    k->kinds[right.constant] == CONSTANT_INTEGER && int128_equal(k->integers[right.constant], int128_from_u64(0))) {
+                    error_at(c, right_node, "a division by the constant zero");
+                }
+                result = value_operand(type);
+            }
+        }
+    }
+    record(c, node, result);
+    return result;
+}
+
+static Operand check_unary(Checker *c, u32 node, u32 expected) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Constants *k = &c->program->constants;
+    Token_Kind op = (Token_Kind)s->token_kinds[s->node_tokens[node]];
+    u32 operand_node = s->node_a[node];
+    Operand operand = check_expression(c, operand_node, expected);
+    Operand result = invalid();
+    if (operand.mode == MODE_INVALID) {
+        // A diagnostic exists.
+    } else if (operand.mode == MODE_TYPE) {
+        error_at(c, node, "an operator takes a value, not a type");
+    } else if (op == TOKEN_NOT) {
+        if (!type_is_boolean(types, operand.type)) {
+            error_with_type(c, node, "! takes a boolean, not", operand.type);
+        } else if (operand.mode == MODE_CONSTANT) {
+            result = constant_operand(operand.type, constant_boolean(c, k->integers[operand.constant].low == 0));
+        } else {
+            result = value_operand(operand.type);
+        }
+    } else if (op == TOKEN_TILDE) {
+        Type_Kind kind = (Type_Kind)types->kinds[operand.type];
+        if (!type_is_integer(types, operand.type) && kind != KIND_BIT_SET) {
+            error_with_type(c, node, "~ takes an integer or a bit set, not", operand.type);
+        } else if (operand.mode == MODE_CONSTANT && type_is_untyped(types, operand.type)) {
+            error_at(c, node, "~ of an untyped constant has no width: give the constant a type");
+        } else if (operand.mode == MODE_CONSTANT) {
+            Int128 r = int128_truncate(int128_not(k->integers[operand.constant]), (u32)types->sizes[operand.type] * 8, type_is_signed(types, operand.type));
+            result = constant_operand(operand.type, constant_integer(c, r));
+        } else {
+            result = value_operand(operand.type);
+        }
+    } else {
+        if (!type_is_numeric(types, operand.type)) {
+            error_with_type(c, node, "this operator takes a number, not", operand.type);
+        } else if (op == TOKEN_PLUS) {
+            result = operand;
+            if (result.mode == MODE_VARIABLE) result.mode = MODE_VALUE;
+        } else if (operand.mode == MODE_CONSTANT && k->kinds[operand.constant] == CONSTANT_FLOAT) {
+            result = constant_operand(operand.type, constant_float(c, -k->floats[operand.constant]));
+        } else if (operand.mode == MODE_CONSTANT) {
+            Int128 r = int128_negate(k->integers[operand.constant]);
+            if (!type_is_untyped(types, operand.type)) r = int128_truncate(r, (u32)types->sizes[operand.type] * 8, type_is_signed(types, operand.type));
+            result = constant_operand(operand.type, constant_integer(c, r));
+        } else {
+            result = value_operand(operand.type);
+        }
+    }
+    record(c, node, result);
+    return result;
+}
+
+static Operand check_name(Checker *c, u32 node) {
+    Source *s = c->source;
+    Entities *e = &c->program->entities;
+    Text name = token_text(s, s->node_tokens[node]);
+    Operand result = invalid();
+    u32 found = scope_lookup(c, name);
+    if (text_equal(name, TEXT("_"))) {
+        error_at(c, node, "_ is no value: it only takes values in an assignment");
+    } else if (found == 0) {
+        error_at(c, node, "this name is not declared");
+    } else {
+        u32 entity = found - 1;
+        if (e->states[entity] != ENTITY_RESOLVED) resolve_entity(c, entity);
+        c->program->node_entities[node] = entity;
+        switch ((Entity_Kind)e->kinds[entity]) {
+        case ENTITY_CONSTANT: result = constant_operand(e->types[entity], e->constants[entity]); break;
+        case ENTITY_TYPE: result.mode = MODE_TYPE; result.type = e->types[entity]; break;
+        case ENTITY_VARIABLE:
+            if (!(e->flags[entity] & ENTITY_GLOBAL) && e->procedures[entity] != c->procedure) {
+                error_at(c, node, "a procedure reads no variable of the procedure around it: formula has no closures");
+            } else {
+                result.mode = MODE_VARIABLE;
+                result.type = e->types[entity];
+            }
+            break;
+        case ENTITY_PROCEDURE: result = value_operand(e->types[entity]); break;
+        case ENTITY_BUILTIN: result.mode = MODE_BUILTIN; break;
+        case ENTITY_NIL: result = value_operand(TYPE_UNTYPED_NIL); break;
+        case ENTITY_LABEL: error_at(c, node, "a label is not a value"); break;
+        case ENTITY_NONE: break;
+        }
+        if (result.type == TYPE_INVALID && result.mode != MODE_BUILTIN && result.mode != MODE_INVALID && e->kinds[entity] != ENTITY_NIL) {
+            result = invalid();
+        }
+    }
+    record(c, node, result);
+    return result;
+}
+
+// T(x) and cast(T)x: the explicit conversions of Odin.
+static bool convertible(Checker *c, u32 from, u32 to) {
+    Types *types = c->types;
+    Type_Kind a = (Type_Kind)types->kinds[from];
+    Type_Kind b = (Type_Kind)types->kinds[to];
+    bool numeric_a = a == KIND_INTEGER || a == KIND_FLOAT || a == KIND_ENUM || a == KIND_UNTYPED_INTEGER || a == KIND_UNTYPED_FLOAT || a == KIND_UNTYPED_RUNE;
+    bool numeric_b = b == KIND_INTEGER || b == KIND_FLOAT || b == KIND_ENUM;
+    bool pointer_a = a == KIND_POINTER || a == KIND_MULTI_POINTER || a == KIND_RAWPTR || a == KIND_CSTRING || a == KIND_PROCEDURE;
+    bool pointer_b = b == KIND_POINTER || b == KIND_MULTI_POINTER || b == KIND_RAWPTR || b == KIND_CSTRING || b == KIND_PROCEDURE;
+    bool result = from == to || (numeric_a && numeric_b) || (pointer_a && pointer_b) ||
+                  (pointer_a && (to == TYPE_UINTPTR)) || ((from == TYPE_UINTPTR) && pointer_b) ||
+                  ((a == KIND_BOOLEAN || a == KIND_UNTYPED_BOOLEAN) && b == KIND_BOOLEAN) ||
+                  (a == KIND_CSTRING && b == KIND_STRING) || (a == KIND_UNTYPED_STRING && (b == KIND_STRING || b == KIND_CSTRING));
+    // A distinct type and the type it copies have one layout: a conversion keeps the bits.
+    if (!result && a == b && types->sizes[from] == types->sizes[to] && types->elements[from] == types->elements[to] &&
+        types->field_firsts[from] == types->field_firsts[to]) {
+        result = true;
+    }
+    return result;
+}
+
+static Operand check_conversion(Checker *c, u32 node, u32 type, u32 value_node, bool is_transmute) {
+    Types *types = c->types;
+    Constants *k = &c->program->constants;
+    Operand value = check_expression(c, value_node, type);
+    Operand result = invalid();
+    if (value.mode == MODE_INVALID || type == TYPE_INVALID) {
+        // A diagnostic exists.
+    } else if (value.mode == MODE_TYPE) {
+        error_at(c, value_node, "a conversion takes a value, not a type");
+    } else if (is_transmute) {
+        u64 from_size = type_is_untyped(types, value.type) ? types->sizes[type_default(types, value.type)] : types->sizes[value.type];
+        if (type_is_untyped(types, value.type)) convert_to(c, value_node, &value, type_default(types, value.type), "the value");
+        if (from_size != types->sizes[type]) error_with_type(c, node, "transmute keeps the size: the sizes differ, to", type);
+        else result = value_operand(type);
+    } else if (value.mode == MODE_CONSTANT && type_is_untyped(types, value.type)) {
+        if (convert_to(c, value_node, &value, type, "the value of the conversion")) result = constant_operand(type, value.constant);
+    } else if (!convertible(c, value.type, type)) {
+        error_with_type(c, node, "this value does not convert to the type", type);
+    } else if (value.mode == MODE_CONSTANT && type_is_numeric(types, type) && k->kinds[value.constant] == CONSTANT_INTEGER && type_is_integer(types, type)) {
+        Int128 r = int128_truncate(k->integers[value.constant], (u32)types->sizes[type] * 8, type_is_signed(types, type));
+        result = constant_operand(type, constant_integer(c, r));
+    } else {
+        result = value_operand(type);
+    }
+    record(c, node, result);
+    return result;
+}
+
+static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Constants *k = &c->program->constants;
+    u32 arguments = s->node_b[node];
+    u32 count = list_count(s, arguments);
+    u32 *items = list_items(s, arguments);
+    Operand result = invalid();
+    switch (builtin) {
+    case BUILTIN_SIZE_OF:
+    case BUILTIN_ALIGN_OF: {
+        if (count != 1) {
+            error_at(c, node, "this built-in takes one type or value");
+        } else {
+            Operand operand = check_expression(c, items[0], TYPE_INVALID);
+            u32 type = operand.mode == MODE_TYPE ? operand.type : type_default(types, operand.type);
+            if (operand.mode != MODE_INVALID) {
+                u64 v = builtin == BUILTIN_SIZE_OF ? types->sizes[type] : types->aligns[type];
+                result = constant_operand(TYPE_UNTYPED_INTEGER, constant_integer(c, int128_from_u64(v)));
+            }
+        }
+        break;
+    }
+    case BUILTIN_MIN:
+    case BUILTIN_MAX: {
+        if (count < 1) {
+            error_at(c, node, "min and max take values, or one type");
+        } else if (count == 1) {
+            Operand operand = check_expression(c, items[0], TYPE_INVALID);
+            if (operand.mode != MODE_TYPE || !type_is_integer(types, operand.type)) {
+                error_at(c, items[0], "min and max of one argument take an integer type");
+            } else {
+                u32 bits = (u32)types->sizes[operand.type] * 8;
+                bool is_signed = type_is_signed(types, operand.type);
+                Int128 v;
+                if (builtin == BUILTIN_MAX) v = int128_truncate(int128_from_i64(-1), bits, false);
+                else v = int128_from_u64(0);
+                if (is_signed) {
+                    v = int128_shift_left(int128_from_u64(1), bits - 1);
+                    if (builtin == BUILTIN_MAX) v = int128_subtract(v, int128_from_u64(1));
+                    else v = int128_negate(v);
+                }
+                if (bits == 128 && !is_signed && builtin == BUILTIN_MAX) v = int128_from_i64(-1);
+                result = constant_operand(operand.type, constant_integer(c, v));
+            }
+        } else {
+            Operand best = check_expression(c, items[0], expected);
+            u32 best_node = items[0];
+            bool ok = best.mode != MODE_INVALID;
+            bool all_constant = best.mode == MODE_CONSTANT;
+            for (u32 i = 1; i < count && ok; i++) {
+                Operand next = check_expression(c, items[i], best.mode != MODE_INVALID && !type_is_untyped(types, best.type) ? best.type : expected);
+                if (!unify(c, best_node, &best, items[i], &next)) {
+                    ok = false;
+                } else if (!type_is_numeric(types, best.type)) {
+                    error_with_type(c, items[i], "min and max take numbers, not", best.type);
+                    ok = false;
+                } else if (all_constant && next.mode == MODE_CONSTANT) {
+                    int order = k->kinds[best.constant] == CONSTANT_FLOAT
+                                    ? (k->floats[next.constant] < k->floats[best.constant] ? -1 : k->floats[next.constant] > k->floats[best.constant] ? 1 : 0)
+                                    : int128_compare(k->integers[next.constant], k->integers[best.constant], type_is_signed(types, best.type));
+                    if ((builtin == BUILTIN_MIN && order < 0) || (builtin == BUILTIN_MAX && order > 0)) best = next;
+                } else {
+                    all_constant = false;
+                }
+                best_node = items[i];
+            }
+            if (ok) {
+                if (all_constant) {
+                    result = best;
+                } else {
+                    u32 type = type_default(types, best.type);
+                    for (u32 i = 0; i < count; i++) {
+                        Operand item = check_expression(c, items[i], type);
+                        convert_to(c, items[i], &item, type, "the argument");
+                    }
+                    result = value_operand(type);
+                }
+            }
+        }
+        break;
+    }
+    case BUILTIN_ABS: {
+        if (count != 1) {
+            error_at(c, node, "abs takes one value");
+        } else {
+            Operand operand = check_expression(c, items[0], expected);
+            if (operand.mode != MODE_INVALID && !type_is_numeric(types, operand.type)) {
+                error_with_type(c, items[0], "abs takes a number, not", operand.type);
+            } else if (operand.mode == MODE_CONSTANT && k->kinds[operand.constant] == CONSTANT_INTEGER) {
+                Int128 v = k->integers[operand.constant];
+                if (type_is_signed(types, operand.type) && int128_is_negative(v)) v = int128_negate(v);
+                result = constant_operand(operand.type, constant_integer(c, v));
+            } else if (operand.mode == MODE_CONSTANT) {
+                double f = k->floats[operand.constant];
+                result = constant_operand(operand.type, constant_float(c, f < 0 ? -f : f));
+            } else if (operand.mode != MODE_INVALID) {
+                result = value_operand(operand.type);
+            }
+        }
+        break;
+    }
+    case BUILTIN_ASSERT: {
+        if (count < 1 || count > 2) {
+            error_at(c, node, "assert takes a condition and an optional message");
+        } else {
+            check_value_of_type(c, items[0], TYPE_BOOL, "the condition of the assert");
+            if (count == 2) check_value_of_type(c, items[1], TYPE_STRING, "the message of the assert");
+            result.mode = MODE_NO_VALUE;
+            result.type = TYPE_VOID;
+        }
+        break;
+    }
+    case BUILTIN_PANIC:
+    case BUILTIN_UNREACHABLE: {
+        if (builtin == BUILTIN_PANIC && count != 1) error_at(c, node, "panic takes a message");
+        if (builtin == BUILTIN_UNREACHABLE && count != 0) error_at(c, node, "unreachable takes no argument");
+        if (builtin == BUILTIN_PANIC && count == 1) check_value_of_type(c, items[0], TYPE_STRING, "the message of the panic");
+        result.mode = MODE_NO_VALUE;
+        result.type = TYPE_VOID;
+        break;
+    }
+    default:
+        error_at(c, node, "this built-in procedure comes with a later layer of the compiler");
+        break;
+    }
+    record(c, node, result);
+    return result;
+}
+
+static Operand check_call(Checker *c, u32 node, u32 expected) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Entities *e = &c->program->entities;
+    u32 callee_node = s->node_a[node];
+    u32 arguments = s->node_b[node];
+    u32 count = list_count(s, arguments);
+    u32 *items = list_items(s, arguments);
+    Operand callee = check_expression(c, callee_node, TYPE_INVALID);
+    Operand result = invalid();
+    if (callee.mode == MODE_INVALID) {
+        // A diagnostic exists; check the arguments for their own faults.
+        for (u32 i = 0; i < count; i++) check_expression(c, items[i], TYPE_INVALID);
+    } else if (callee.mode == MODE_BUILTIN) {
+        u32 entity = c->program->node_entities[callee_node];
+        result = check_builtin(c, node, (Builtin)e->procedures[entity], expected);
+    } else if (callee.mode == MODE_TYPE) {
+        if (count != 1 || s->node_kinds[items[0]] == NODE_FIELD_VALUE) error_at(c, node, "a conversion takes one value");
+        else result = check_conversion(c, node, callee.type, items[0], false);
+    } else if (types->kinds[callee.type] != KIND_PROCEDURE) {
+        error_with_type(c, callee_node, "this value is not a procedure: it is of the type", callee.type);
+    } else {
+        u32 type = callee.type;
+        u32 first = types->field_firsts[type];
+        u32 parameter_count = types->field_counts[type];
+        u32 result_count = types->result_counts[type];
+        bool ok = true;
+        bool named = false;
+        // The argument for each parameter: positional first, then by name.
+        u32 given[256];
+        for (u32 i = 0; i < parameter_count && i < 256; i++) given[i] = 0;
+        if (parameter_count > 256) {
+            error_at(c, node, "a procedure takes 256 parameters at most");
+            ok = false;
+        }
+        for (u32 i = 0; i < count && ok; i++) {
+            u32 argument = items[i];
+            u32 index = i;
+            u32 value_node = argument;
+            if (s->node_kinds[argument] == NODE_FIELD_VALUE) {
+                named = true;
+                u32 name_node = s->node_a[argument];
+                value_node = s->node_b[argument];
+                index = parameter_count;
+                if (s->node_kinds[name_node] == NODE_NAME) {
+                    Text name = token_text(s, s->node_tokens[name_node]);
+                    for (u32 p = 0; p < parameter_count; p++) {
+                        if (text_equal(types->field_names[first + p], name)) index = p;
+                    }
+                }
+                if (index == parameter_count) {
+                    error_at(c, name_node, "the procedure has no parameter of this name");
+                    ok = false;
+                }
+            } else if (named) {
+                error_at(c, argument, "an argument by position comes before the arguments by name");
+                ok = false;
+            } else if (index >= parameter_count) {
+                error_at(c, argument, "the procedure takes fewer arguments");
+                ok = false;
+            }
+            if (ok && given[index] != 0) {
+                error_at(c, argument, "this parameter has a value already");
+                ok = false;
+            }
+            if (ok) {
+                given[index] = value_node;
+                check_value_of_type(c, value_node, types->field_types[first + index], "the argument has the type");
+            }
+        }
+        for (u32 p = 0; p < parameter_count && ok; p++) {
+            if (given[p] == 0 && types->field_nodes[first + p] == 0) {
+                error_at(c, node, "an argument is missing: this parameter has no default value");
+                ok = false;
+            }
+        }
+        if (types->flags[type] & TYPE_FLAG_VARIADIC) {
+            error_at(c, node, "variadic procedures come with the slices of this compiler");
+            ok = false;
+        }
+        if (ok) {
+            if (result_count == 0) {
+                result.mode = MODE_NO_VALUE;
+                result.type = TYPE_VOID;
+            } else if (result_count == 1) {
+                result = value_operand(types->field_types[first + parameter_count]);
+            } else {
+                result = value_operand(type_tuple(types, first + parameter_count, result_count));
+            }
+        }
+    }
+    record(c, node, result);
+    return result;
+}
+
+static Operand check_ternary(Checker *c, u32 node, u32 expected) {
+    Source *s = c->source;
+    Constants *k = &c->program->constants;
+    u32 fields = s->node_a[node];
+    u32 condition_node = record_field(s, fields, 0);
+    u32 then_node = record_field(s, fields, 1);
+    u32 else_node = record_field(s, fields, 2);
+    Operand result = invalid();
+    Operand condition = check_value_of_type(c, condition_node, TYPE_BOOL, "the condition has the type");
+    Operand then_value = check_expression(c, then_node, expected);
+    Operand else_value = check_expression(c, else_node, expected != TYPE_INVALID ? expected : then_value.type);
+    bool is_when = s->token_kinds[s->node_tokens[node]] == TOKEN_WHEN;
+    if (condition.mode != MODE_INVALID && then_value.mode != MODE_INVALID && else_value.mode != MODE_INVALID &&
+        unify(c, then_node, &then_value, else_node, &else_value)) {
+        if (condition.mode == MODE_CONSTANT && then_value.mode == MODE_CONSTANT && else_value.mode == MODE_CONSTANT) {
+            result = k->integers[condition.constant].low != 0 ? then_value : else_value;
+        } else if (is_when && condition.mode != MODE_CONSTANT) {
+            error_at(c, condition_node, "the condition of when is a constant");
+        } else {
+            u32 type = type_default(c->types, then_value.type);
+            convert_to(c, then_node, &then_value, type, "the value");
+            convert_to(c, else_node, &else_value, type, "the value");
+            result = value_operand(type);
+        }
+    }
+    record(c, node, result);
+    return result;
+}
+
+Operand check_expression(Checker *c, u32 node, u32 expected) {
+    Source *s = c->source;
+    Operand result = invalid();
+    switch ((Node_Kind)s->node_kinds[node]) {
+    case NODE_NAME: result = check_name(c, node); break;
+    case NODE_INTEGER:
+    case NODE_FLOAT:
+    case NODE_STRING:
+    case NODE_RUNE:
+        result = check_literal(c, node);
+        record(c, node, result);
+        break;
+    case NODE_UNARY: result = check_unary(c, node, expected); break;
+    case NODE_BINARY: result = check_binary(c, node, expected); break;
+    case NODE_TERNARY: result = check_ternary(c, node, expected); break;
+    case NODE_CALL: result = check_call(c, node, expected); break;
+    case NODE_CAST: {
+        bool is_transmute = s->token_kinds[s->node_tokens[node]] == TOKEN_TRANSMUTE;
+        u32 type = check_type(c, s->node_a[node]);
+        result = check_conversion(c, node, type, s->node_b[node], is_transmute);
+        break;
+    }
+    case NODE_AUTO_CAST: {
+        if (expected == TYPE_INVALID) error_at(c, node, "auto_cast needs a type from its place");
+        else result = check_conversion(c, node, expected, s->node_a[node], false);
+        break;
+    }
+    case NODE_ADDRESS: {
+        Operand operand = check_expression(c, s->node_a[node], TYPE_INVALID);
+        if (operand.mode == MODE_VARIABLE) {
+            u32 entity = c->program->node_entities[s->node_a[node]];
+            if (entity != 0) c->program->entities.flags[entity] |= ENTITY_ADDRESS_TAKEN;
+            result = value_operand(type_pointer(c->types, operand.type));
+        } else if (operand.mode != MODE_INVALID) {
+            error_at(c, node, "& takes a variable: this value has no address");
+        }
+        record(c, node, result);
+        break;
+    }
+    case NODE_DEREFERENCE: {
+        Operand operand = check_expression(c, s->node_a[node], TYPE_INVALID);
+        if (operand.mode != MODE_INVALID && c->types->kinds[operand.type] != KIND_POINTER) {
+            error_with_type(c, node, "^ takes a pointer, not", operand.type);
+        } else if (operand.mode != MODE_INVALID) {
+            result.mode = MODE_VARIABLE;
+            result.type = c->types->elements[operand.type];
+        }
+        record(c, node, result);
+        break;
+    }
+    case NODE_PROCEDURE: {
+        u32 type = check_procedure_type(c, s->node_a[node]);
+        if (record_field(s, s->node_b[node], 0) == 0) {
+            error_at(c, node, "a procedure with no body is a declaration at the level of the file");
+        } else {
+            u32 procedure = procedure_register(c, node, 0, type);
+            // A literal inside a body is checked where it stands, so it sees
+            // the constants and types of the scopes around it.
+            if (c->procedure != NO_PROCEDURE) check_procedure_body(c, procedure);
+            result = value_operand(type);
+        }
+        record(c, node, result);
+        break;
+    }
+    case NODE_POINTER_TYPE:
+    case NODE_MULTI_POINTER_TYPE:
+    case NODE_SLICE_TYPE:
+    case NODE_ARRAY_TYPE:
+    case NODE_DISTINCT_TYPE:
+    case NODE_STRUCT_TYPE:
+    case NODE_UNION_TYPE:
+    case NODE_ENUM_TYPE:
+    case NODE_PROCEDURE_TYPE:
+    case NODE_TYPEID_TYPE:
+        result.mode = MODE_TYPE;
+        result.type = check_type(c, node);
+        if (result.type == TYPE_INVALID) result.mode = MODE_INVALID;
+        record(c, node, result);
+        break;
+    case NODE_TAGGED: {
+        Text name = token_text(s, s->node_tokens[node]);
+        if (text_equal(name, TEXT("simd")) || text_equal(name, TEXT("type"))) {
+            result.mode = MODE_TYPE;
+            result.type = check_type(c, node);
+            if (result.type == TYPE_INVALID) result.mode = MODE_INVALID;
+        } else if (text_equal(name, TEXT("force_inline")) || text_equal(name, TEXT("force_no_inline"))) {
+            result = check_expression(c, s->node_a[node], expected);
+        } else {
+            error_at(c, node, "this directive comes with the compile-time code of this compiler");
+        }
+        record(c, node, result);
+        break;
+    }
+    case NODE_DIRECTIVE: {
+        Text name = token_text(s, s->node_tokens[node]);
+        if (text_equal(name, TEXT("assert"))) {
+            u32 arguments = s->node_a[node];
+            if (arguments == 0 || list_count(s, arguments) < 1 || list_count(s, arguments) > 2) {
+                error_at(c, node, "#assert takes a constant condition and an optional message");
+            } else {
+                Operand condition = check_expression(c, list_items(s, arguments)[0], TYPE_BOOL);
+                if (condition.mode != MODE_CONSTANT || !type_is_boolean(c->types, condition.type)) {
+                    error_at(c, node, "#assert takes a constant boolean");
+                } else if (c->program->constants.integers[condition.constant].low == 0) {
+                    error_at(c, node, "the condition of this #assert is false");
+                }
+            }
+            result.mode = MODE_NO_VALUE;
+            result.type = TYPE_VOID;
+        } else {
+            error_at(c, node, "this directive comes with a later layer of the compiler");
+        }
+        record(c, node, result);
+        break;
+    }
+    case NODE_UNDEFINED:
+        error_at(c, node, "--- is the value of a declaration only");
+        break;
+    default:
+        error_at(c, node, "this expression comes with a later layer of the compiler");
+        break;
+    }
+    return result;
+}

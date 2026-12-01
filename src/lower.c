@@ -1,87 +1,1313 @@
+// The lowering of a checked procedure to the SSA IR. The SSA form is built
+// directly, by the algorithm of Braun et al. (2013): a variable of the
+// source is read and written per block, and a block is sealed when all its
+// predecessors are known. A variable whose address is taken lives in a stack
+// slot instead.
 #include "ir.h"
 
-static u32 ir_add(Ir *ir, Ir_Op op, Type type, u32 a, u32 b, i64 constant) {
-    ASSERT(ir->count < ir->capacity);
-    u32 value = ir->count++;
-    ir->ops[value] = (u8)op;
-    ir->types[value] = (u8)type;
-    ir->a[value] = a;
-    ir->b[value] = b;
-    ir->constants[value] = constant;
+#define NO_BLOCK 0xFFFFFFFFu
+#define TARGET_MOST 256
+#define DEFER_MOST 1024
+
+typedef struct Target {
+    u32 node;
+    u32 break_block;
+    u32 continue_block;   // NO_BLOCK for a switch
+    u32 defer_count;      // the defers that the target sees at its start
+    u32 next_case_block;  // the body of the next case, for fallthrough
+} Target;
+
+typedef struct Lowerer {
+    Program *program;
+    Source *s;
+    Types *types;
+    Ir *ir;
+    Arena *arena;
+    u32 procedure;
+    u32 block;
+
+    // For each entity of the procedure, from entity_first: its variable + 1,
+    // or its slot value + 1.
+    u32 entity_first;
+    u32 entity_end;
+    u32 *entity_variables;
+    u32 *entity_slots;
+    u8 *variable_types;
+    u32 variable_count;
+    u32 variable_capacity;
+
+    // Braun: the definition of a variable in a block, by open addressing.
+    u64 *definition_keys;
+    u32 *definition_values;
+    u32 definition_capacity;
+    u32 definition_count;
+    u8 *block_sealed;
+    U32_Array *block_incomplete; // pairs: variable, phi
+
+    Target targets[TARGET_MOST];
+    u32 target_count;
+    u32 defers[DEFER_MOST];
+    u32 defer_count;
+} Lowerer;
+
+static void lower_statement(Lowerer *l, u32 node);
+static u32 lower_expression(Lowerer *l, u32 node);
+
+u32 ir_resolve(Ir *ir, u32 value) {
+    u32 result = value;
+    while (result != IR_NO_VALUE && ir->ops[result] == IR_NOP && ir->replacements[result] != IR_NO_VALUE) result = ir->replacements[result];
+    return result;
+}
+
+Ir_Type ir_type_of(Types *types, u32 type) {
+    Ir_Type result = IR_VOID;
+    switch ((Type_Kind)types->kinds[type]) {
+    case KIND_INTEGER:
+    case KIND_ENUM:
+    case KIND_BOOLEAN:
+    case KIND_BIT_SET: {
+        bool is_signed = (types->flags[type] & TYPE_FLAG_SIGNED) != 0;
+        switch (types->sizes[type]) {
+        case 1: result = is_signed ? IR_S8 : IR_U8; break;
+        case 2: result = is_signed ? IR_S16 : IR_U16; break;
+        case 4: result = is_signed ? IR_S32 : IR_U32; break;
+        case 8: result = IR_64; break;
+        default: break;
+        }
+        break;
+    }
+    case KIND_POINTER:
+    case KIND_MULTI_POINTER:
+    case KIND_RAWPTR:
+    case KIND_PROCEDURE:
+    case KIND_CSTRING:
+    case KIND_TYPEID:
+        result = IR_64;
+        break;
+    case KIND_UNTYPED_INTEGER:
+    case KIND_UNTYPED_RUNE:
+        result = IR_64;
+        break;
+    case KIND_UNTYPED_BOOLEAN:
+        result = IR_U8;
+        break;
+    default:
+        break;
+    }
+    return result;
+}
+
+static bool type_signed(Types *types, u32 type) {
+    return (types->flags[type] & TYPE_FLAG_SIGNED) != 0;
+}
+
+// The arrays of the IR grow by doubling in the arena of the procedure.
+#define GROW(arena, array, type, old_count, new_count)                              \
+    do {                                                                            \
+        type *grown_ = ARENA_PUSH_ARRAY(arena, type, new_count);                    \
+        if ((old_count) > 0) memcpy(grown_, array, sizeof(type) * (old_count));     \
+        array = grown_;                                                             \
+    } while (0)
+
+static void values_grow(Lowerer *l) {
+    Ir *ir = l->ir;
+    u32 capacity = ir->capacity == 0 ? 256 : ir->capacity * 2;
+    GROW(l->arena, ir->ops, u8, ir->count, capacity);
+    GROW(l->arena, ir->types, u8, ir->count, capacity);
+    GROW(l->arena, ir->b2, u8, ir->count, capacity);
+    GROW(l->arena, ir->a, u32, ir->count, capacity);
+    GROW(l->arena, ir->b, u32, ir->count, capacity);
+    GROW(l->arena, ir->c, u32, ir->count, capacity);
+    GROW(l->arena, ir->constants, i64, ir->count, capacity);
+    GROW(l->arena, ir->blocks, u32, ir->count, capacity);
+    GROW(l->arena, ir->replacements, u32, ir->count, capacity);
+    ir->capacity = capacity;
+}
+
+static void blocks_grow(Lowerer *l) {
+    Ir *ir = l->ir;
+    u32 capacity = ir->block_capacity == 0 ? 64 : ir->block_capacity * 2;
+    GROW(l->arena, ir->block_instructions, U32_Array, ir->block_count, capacity);
+    GROW(l->arena, ir->block_predecessors, U32_Array, ir->block_count, capacity);
+    GROW(l->arena, l->block_sealed, u8, ir->block_count, capacity);
+    GROW(l->arena, l->block_incomplete, U32_Array, ir->block_count, capacity);
+    ir->block_capacity = capacity;
+}
+
+static u32 variable_new(Lowerer *l, Ir_Type type) {
+    if (l->variable_count == l->variable_capacity) {
+        u32 capacity = l->variable_capacity == 0 ? 64 : l->variable_capacity * 2;
+        GROW(l->arena, l->variable_types, u8, l->variable_count, capacity);
+        l->variable_capacity = capacity;
+    }
+    u32 result = l->variable_count++;
+    l->variable_types[result] = (u8)type;
+    return result;
+}
+
+static u32 value_new(Lowerer *l, Ir_Op op, Ir_Type type, u32 a, u32 b, u32 c, i64 constant) {
+    Ir *ir = l->ir;
+    if (ir->count == ir->capacity) values_grow(l);
+    u32 result = ir->count++;
+    ir->ops[result] = (u8)op;
+    ir->types[result] = (u8)type;
+    ir->b2[result] = 0;
+    ir->a[result] = a;
+    ir->b[result] = b;
+    ir->c[result] = c;
+    ir->constants[result] = constant;
+    ir->blocks[result] = NO_BLOCK;
+    ir->replacements[result] = IR_NO_VALUE;
+    return result;
+}
+
+static u32 block_new(Lowerer *l) {
+    Ir *ir = l->ir;
+    if (ir->block_count == ir->block_capacity) blocks_grow(l);
+    u32 result = ir->block_count++;
+    ir->block_instructions[result] = (U32_Array){0};
+    ir->block_predecessors[result] = (U32_Array){0};
+    l->block_sealed[result] = 0;
+    l->block_incomplete[result] = (U32_Array){0};
+    return result;
+}
+
+// Code after a terminator goes to a block that no edge reaches.
+static void ensure_block(Lowerer *l) {
+    if (l->block == NO_BLOCK) {
+        l->block = block_new(l);
+        l->block_sealed[l->block] = 1;
+    }
+}
+
+static u32 emit(Lowerer *l, Ir_Op op, Ir_Type type, u32 a, u32 b, u32 c) {
+    ensure_block(l);
+    u32 result = value_new(l, op, type, a, b, c, 0);
+    l->ir->blocks[result] = l->block;
+    u32_array_push(l->arena, &l->ir->block_instructions[l->block], result);
+    if (ir_is_terminator(op)) l->block = NO_BLOCK;
+    return result;
+}
+
+// A constant is no instruction: the backend writes it where it is used.
+static u32 constant(Lowerer *l, Ir_Type type, i64 value) {
+    return value_new(l, IR_CONSTANT, type, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE, value);
+}
+
+static void jump(Lowerer *l, u32 target) {
+    if (l->block != NO_BLOCK) {
+        u32_array_push(l->arena, &l->ir->block_predecessors[target], l->block);
+        emit(l, IR_JUMP, IR_VOID, target, IR_NO_VALUE, IR_NO_VALUE);
+    }
+}
+
+static void branch(Lowerer *l, u32 condition, u32 if_true, u32 if_false) {
+    if (l->block != NO_BLOCK) {
+        u32_array_push(l->arena, &l->ir->block_predecessors[if_true], l->block);
+        u32_array_push(l->arena, &l->ir->block_predecessors[if_false], l->block);
+        emit(l, IR_BRANCH, IR_VOID, condition, if_true, if_false);
+    }
+}
+
+static u32 list_make(Lowerer *l, u32 count, const u32 *items) {
+    U32_Array *extra = &l->ir->extra;
+    u32 result = extra->count;
+    u32_array_push(l->arena, extra, count);
+    for (u32 i = 0; i < count; i++) u32_array_push(l->arena, extra, items[i]);
+    return result;
+}
+
+// The SSA construction of Braun et al.
+// The slot of the definition; a missing one is added with the key.
+static u32 *definition_slot(Lowerer *l, u32 variable, u32 block, bool *found) {
+    u64 key = ((u64)variable << 32) | block;
+    u32 mask = l->definition_capacity - 1;
+    u32 slot = (u32)((key * 0x9E3779B97F4A7C15u) >> 40) & mask;
+    u32 *result = NULL;
+    *found = false;
+    while (result == NULL) {
+        if (l->definition_keys[slot] == 0) {
+            l->definition_keys[slot] = key + 1;
+            l->definition_values[slot] = IR_NO_VALUE;
+            result = &l->definition_values[slot];
+        } else if (l->definition_keys[slot] == key + 1) {
+            *found = true;
+            result = &l->definition_values[slot];
+        } else {
+            slot = (slot + 1) & mask;
+        }
+    }
+    return result;
+}
+
+static void definitions_grow(Lowerer *l) {
+    u64 *old_keys = l->definition_keys;
+    u32 *old_values = l->definition_values;
+    u32 old_capacity = l->definition_capacity;
+    l->definition_capacity = old_capacity == 0 ? 1024 : old_capacity * 2;
+    l->definition_keys = ARENA_PUSH_ARRAY(l->arena, u64, l->definition_capacity);
+    l->definition_values = ARENA_PUSH_ARRAY(l->arena, u32, l->definition_capacity);
+    for (u32 i = 0; i < old_capacity; i++) {
+        if (old_keys[i] != 0) {
+            u64 key = old_keys[i] - 1;
+            bool found;
+            *definition_slot(l, (u32)(key >> 32), (u32)key, &found) = old_values[i];
+        }
+    }
+}
+
+static void write_variable(Lowerer *l, u32 variable, u32 block, u32 value) {
+    bool found;
+    if ((l->definition_count + 1) * 2 > l->definition_capacity) definitions_grow(l);
+    u32 *slot = definition_slot(l, variable, block, &found);
+    if (!found) l->definition_count++;
+    *slot = value;
+}
+
+static u32 read_variable(Lowerer *l, u32 variable, u32 block);
+
+static u32 phi_new(Lowerer *l, u32 variable, u32 block) {
+    Ir *ir = l->ir;
+    u32 result = value_new(l, IR_PHI, (Ir_Type)l->variable_types[variable], IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE, 0);
+    ir->blocks[result] = block;
+    // The phis of a block come first in it.
+    U32_Array *list = &ir->block_instructions[block];
+    u32 at = 0;
+    while (at < list->count && ir->ops[list->items[at]] == IR_PHI) at++;
+    u32_array_push(l->arena, list, 0);
+    for (u32 i = list->count - 1; i > at; i--) list->items[i] = list->items[i - 1];
+    list->items[at] = result;
+    return result;
+}
+
+static u32 try_remove_trivial_phi(Lowerer *l, u32 phi) {
+    Ir *ir = l->ir;
+    u32 list = ir->c[phi];
+    u32 count = ir->extra.items[list];
+    u32 same = IR_NO_VALUE;
+    bool trivial = true;
+    for (u32 i = 0; i < count && trivial; i++) {
+        u32 operand = ir_resolve(ir, ir->extra.items[list + 1 + i]);
+        if (operand == same || operand == phi) continue;
+        if (same != IR_NO_VALUE) trivial = false;
+        else same = operand;
+    }
+    u32 result = phi;
+    if (trivial) {
+        if (same == IR_NO_VALUE) same = constant(l, (Ir_Type)ir->types[phi], 0);
+        ir->ops[phi] = IR_NOP;
+        ir->replacements[phi] = same;
+        result = same;
+    }
+    return result;
+}
+
+static u32 add_phi_operands(Lowerer *l, u32 variable, u32 phi) {
+    Ir *ir = l->ir;
+    U32_Array *predecessors = &ir->block_predecessors[ir->blocks[phi]];
+    u32 count = predecessors->count;
+    Temp scratch = scratch_begin(&l->arena, 1);
+    u32 *operands = ARENA_PUSH_ARRAY(scratch.arena, u32, count + 1);
+    for (u32 i = 0; i < count; i++) operands[i] = read_variable(l, variable, predecessors->items[i]);
+    ir->c[phi] = list_make(l, count, operands);
+    scratch_end(scratch);
+    return try_remove_trivial_phi(l, phi);
+}
+
+static u32 read_variable(Lowerer *l, u32 variable, u32 block) {
+    bool found;
+    if ((l->definition_count + 1) * 2 > l->definition_capacity) definitions_grow(l);
+    u32 *slot = definition_slot(l, variable, block, &found);
+    if (!found) l->definition_count++;
+    u32 result;
+    if (found && *slot != IR_NO_VALUE) {
+        result = ir_resolve(l->ir, *slot);
+    } else if (!l->block_sealed[block]) {
+        result = phi_new(l, variable, block);
+        u32_array_push(l->arena, &l->block_incomplete[block], variable);
+        u32_array_push(l->arena, &l->block_incomplete[block], result);
+        write_variable(l, variable, block, result);
+    } else if (l->ir->block_predecessors[block].count == 0) {
+        result = constant(l, (Ir_Type)l->variable_types[variable], 0);
+        write_variable(l, variable, block, result);
+    } else if (l->ir->block_predecessors[block].count == 1) {
+        result = read_variable(l, variable, l->ir->block_predecessors[block].items[0]);
+        write_variable(l, variable, block, result);
+    } else {
+        u32 phi = phi_new(l, variable, block);
+        write_variable(l, variable, block, phi);
+        result = add_phi_operands(l, variable, phi);
+        write_variable(l, variable, block, result);
+    }
+    return result;
+}
+
+static void seal_block(Lowerer *l, u32 block) {
+    U32_Array *incomplete = &l->block_incomplete[block];
+    for (u32 i = 0; i + 1 < incomplete->count; i += 2) add_phi_operands(l, incomplete->items[i], incomplete->items[i + 1]);
+    incomplete->count = 0;
+    l->block_sealed[block] = 1;
+}
+
+static void lower_error(Lowerer *l, u32 node, const char *message) {
+    source_error(l->s, l->s->token_starts[l->s->node_tokens[node]], message);
+}
+
+static Ir_Type node_ir_type(Lowerer *l, u32 node) {
+    u32 type = l->program->node_types[node];
+    Ir_Type result = ir_type_of(l->types, type);
+    if (result == IR_VOID && type != TYPE_VOID) lower_error(l, node, "values of this type come with a later layer of the compiler");
+    return result;
+}
+
+static i64 constant_bits(Lowerer *l, u32 node) {
+    Constants *k = &l->program->constants;
+    u32 index = l->program->node_constants[node];
+    Ir_Type type = ir_type_of(l->types, l->program->node_types[node]);
+    i64 value = (i64)k->integers[index].low;
+    // A value in a register is extended by its type.
+    switch (type) {
+    case IR_S8: value = (i8)value; break;
+    case IR_U8: value = (u8)value; break;
+    case IR_S16: value = (i16)value; break;
+    case IR_U16: value = (u16)value; break;
+    case IR_S32: value = (i32)value; break;
+    case IR_U32: value = (u32)value; break;
+    default: break;
+    }
     return value;
 }
 
-static u32 ir_constant(Ir *ir, Type type, u64 value) {
-    return ir_add(ir, IR_CONSTANT, type, IR_NO_VALUE, IR_NO_VALUE, type_extend(type, value));
+// The variable of a local entity: SSA, or a stack slot when its address is taken.
+static void local_create(Lowerer *l, u32 entity) {
+    Entities *e = &l->program->entities;
+    u32 type = e->types[entity];
+    if (e->flags[entity] & ENTITY_ADDRESS_TAKEN) {
+        u32 slot = value_new(l, IR_SLOT, IR_64, (u32)l->types->sizes[type], l->types->aligns[type], IR_NO_VALUE, 0);
+        l->entity_slots[entity - l->entity_first] = slot + 1;
+    } else {
+        u32 variable = variable_new(l, ir_type_of(l->types, type));
+        l->entity_variables[entity - l->entity_first] = variable + 1;
+    }
 }
 
-static u32 ir_binary(Ir *ir, Ir_Op op, Type type, u32 a, u32 b) {
-    if (ir->ops[a] == IR_CONSTANT && ir->ops[b] == IR_CONSTANT) {
-        // Wrapping arithmetic on 64 bits, then the width of the type: the
-        // same result as the machine code that the fold replaces.
-        u64 x = (u64)ir->constants[a];
-        u64 y = (u64)ir->constants[b];
-        u64 result = op == IR_ADD ? x + y : op == IR_SUBTRACT ? x - y : x * y;
-        return ir_constant(ir, type, result);
+static void local_write(Lowerer *l, u32 entity, u32 value) {
+    if (l->entity_slots[entity - l->entity_first] != 0) {
+        emit(l, IR_STORE, IR_VOID, l->entity_slots[entity - l->entity_first] - 1, value, IR_NO_VALUE);
+    } else {
+        ensure_block(l);
+        write_variable(l, l->entity_variables[entity - l->entity_first] - 1, l->block, value);
     }
-    return ir_add(ir, op, type, a, b, 0);
 }
 
-static u32 lower_expression(Program *program, Ir *ir, u32 node) {
-    Source *s = &program->source;
-    Type type = (Type)program->node_types[node];
-    switch ((Node_Kind)s->node_kinds[node]) {
-    case NODE_INTEGER:
-        return ir_constant(ir, type, program->node_values[node]);
-    case NODE_NAME:
-        // The parameters are the values 0 to n - 1.
-        return (u32)program->node_values[node];
-    case NODE_NEGATE: {
-        u32 operand = lower_expression(program, ir, s->node_a[node]);
-        if (ir->ops[operand] == IR_CONSTANT) return ir_constant(ir, type, (u64)0 - (u64)ir->constants[operand]);
-        return ir_add(ir, IR_NEGATE, type, operand, IR_NO_VALUE, 0);
+static u32 local_read(Lowerer *l, u32 entity) {
+    u32 result;
+    Ir_Type type = ir_type_of(l->types, l->program->entities.types[entity]);
+    if (l->entity_slots[entity - l->entity_first] != 0) {
+        result = emit(l, IR_LOAD, type, l->entity_slots[entity - l->entity_first] - 1, IR_NO_VALUE, IR_NO_VALUE);
+    } else {
+        ensure_block(l);
+        result = read_variable(l, l->entity_variables[entity - l->entity_first] - 1, l->block);
     }
-    case NODE_BINARY: {
-        u32 left = lower_expression(program, ir, s->node_a[node]);
-        u32 right = lower_expression(program, ir, s->node_b[node]);
-        Token_Kind operator_kind = (Token_Kind)s->token_kinds[s->node_tokens[node]];
-        Ir_Op op = operator_kind == TOKEN_PLUS ? IR_ADD : operator_kind == TOKEN_MINUS ? IR_SUBTRACT : IR_MULTIPLY;
-        return ir_binary(ir, op, type, left, right);
+    return result;
+}
+
+static u32 binary_value(Lowerer *l, Ir_Op op, Ir_Type type, u32 a, u32 b, bool is_signed) {
+    u32 result = emit(l, op, type, a, b, IR_NO_VALUE);
+    l->ir->b2[result] = is_signed ? 1 : 0;
+    return result;
+}
+
+static u32 lower_condition_branch(Lowerer *l, u32 node, u32 if_true, u32 if_false);
+
+// && and ||: the right operand runs only when it decides.
+static u32 lower_logical(Lowerer *l, u32 node) {
+    u32 right_block = block_new(l);
+    u32 true_block = block_new(l);
+    u32 false_block = block_new(l);
+    u32 join = block_new(l);
+    lower_condition_branch(l, node, true_block, false_block);
+    (void)right_block;
+    seal_block(l, right_block);
+    seal_block(l, true_block);
+    seal_block(l, false_block);
+    // A variable of its own carries the value to the join.
+    u32 variable = variable_new(l, IR_U8);
+    l->block = true_block;
+    write_variable(l, variable, true_block, constant(l, IR_U8, 1));
+    jump(l, join);
+    l->block = false_block;
+    write_variable(l, variable, false_block, constant(l, IR_U8, 0));
+    jump(l, join);
+    seal_block(l, join);
+    l->block = join;
+    u32 result = read_variable(l, variable, join);
+    return result;
+}
+
+// Branches on a boolean expression, with the short circuit of && and ||.
+static u32 lower_condition_branch(Lowerer *l, u32 node, u32 if_true, u32 if_false) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Token_Kind op = (Token_Kind)s->token_kinds[s->node_tokens[node]];
+    if (program->node_modes[node] != MODE_CONSTANT && s->node_kinds[node] == NODE_BINARY && (op == TOKEN_AND_AND || op == TOKEN_OR_OR)) {
+        u32 middle = block_new(l);
+        if (op == TOKEN_AND_AND) lower_condition_branch(l, s->node_a[node], middle, if_false);
+        else lower_condition_branch(l, s->node_a[node], if_true, middle);
+        seal_block(l, middle);
+        l->block = middle;
+        lower_condition_branch(l, s->node_b[node], if_true, if_false);
+    } else if (program->node_modes[node] != MODE_CONSTANT && s->node_kinds[node] == NODE_UNARY && op == TOKEN_NOT) {
+        lower_condition_branch(l, s->node_a[node], if_false, if_true);
+    } else {
+        u32 value = lower_expression(l, node);
+        branch(l, value, if_true, if_false);
+    }
+    return 0;
+}
+
+static Ir_Op comparison_op(Token_Kind kind) {
+    Ir_Op result = IR_EQUAL;
+    switch (kind) {
+    case TOKEN_EQUAL_EQUAL: result = IR_EQUAL; break;
+    case TOKEN_NOT_EQUAL: result = IR_NOT_EQUAL; break;
+    case TOKEN_LESS: result = IR_LESS; break;
+    case TOKEN_LESS_EQUAL: result = IR_LESS_EQUAL; break;
+    case TOKEN_GREATER: result = IR_GREATER; break;
+    case TOKEN_GREATER_EQUAL: result = IR_GREATER_EQUAL; break;
+    default: break;
+    }
+    return result;
+}
+
+static u32 lower_binary(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    Types *types = l->types;
+    Token_Kind op = (Token_Kind)s->token_kinds[s->node_tokens[node]];
+    u32 result = IR_NO_VALUE;
+    if (op == TOKEN_AND_AND || op == TOKEN_OR_OR) {
+        result = lower_logical(l, node);
+    } else {
+        u32 left_node = s->node_a[node];
+        u32 right_node = s->node_b[node];
+        u32 operand_type = l->program->node_types[left_node];
+        bool is_signed = type_signed(types, operand_type);
+        Ir_Type type = node_ir_type(l, node);
+        u32 a = lower_expression(l, left_node);
+        u32 b = lower_expression(l, right_node);
+        switch (op) {
+        case TOKEN_PLUS: result = binary_value(l, IR_ADD, type, a, b, is_signed); break;
+        case TOKEN_MINUS: result = binary_value(l, IR_SUBTRACT, type, a, b, is_signed); break;
+        case TOKEN_STAR: result = binary_value(l, IR_MULTIPLY, type, a, b, is_signed); break;
+        case TOKEN_SLASH: result = binary_value(l, IR_DIVIDE, type, a, b, is_signed); break;
+        case TOKEN_PERCENT: result = binary_value(l, IR_REMAINDER, type, a, b, is_signed); break;
+        case TOKEN_PERCENT_PERCENT: {
+            u32 r = binary_value(l, IR_REMAINDER, type, a, b, is_signed);
+            if (!is_signed) {
+                result = r;
+            } else {
+                // The sign of the divisor: r + b when r and b differ in sign and r is not 0.
+                u32 zero = constant(l, type, 0);
+                u32 nonzero = binary_value(l, IR_NOT_EQUAL, IR_U8, r, zero, true);
+                u32 signs = binary_value(l, IR_XOR, type, r, b, true);
+                u32 differ = binary_value(l, IR_LESS, IR_U8, signs, zero, true);
+                u32 both = binary_value(l, IR_AND, IR_U8, nonzero, differ, false);
+                u32 adjusted = binary_value(l, IR_ADD, type, r, b, true);
+                result = emit(l, IR_SELECT, type, both, adjusted, r);
+            }
+            break;
+        }
+        case TOKEN_AND: result = binary_value(l, IR_AND, type, a, b, is_signed); break;
+        case TOKEN_OR: result = binary_value(l, IR_OR, type, a, b, is_signed); break;
+        case TOKEN_TILDE: result = binary_value(l, IR_XOR, type, a, b, is_signed); break;
+        case TOKEN_AND_NOT: {
+            u32 inverted = emit(l, IR_NOT, type, b, IR_NO_VALUE, IR_NO_VALUE);
+            result = binary_value(l, IR_AND, type, a, inverted, is_signed);
+            break;
+        }
+        case TOKEN_SHIFT_LEFT:
+        case TOKEN_SHIFT_RIGHT: {
+            result = emit(l, op == TOKEN_SHIFT_LEFT ? IR_SHIFT_LEFT : IR_SHIFT_RIGHT, type, a, b, (u32)types->sizes[operand_type] * 8);
+            l->ir->b2[result] = is_signed ? 1 : 0;
+            break;
+        }
+        default:
+            result = binary_value(l, comparison_op(op), IR_U8, a, b, is_signed);
+            break;
+        }
+    }
+    return result;
+}
+
+static u32 lower_conversion(Lowerer *l, u32 node, u32 value_node) {
+    Types *types = l->types;
+    u32 from = l->program->node_types[value_node];
+    u32 to = l->program->node_types[node];
+    u32 value = lower_expression(l, value_node);
+    Ir_Type to_ir = node_ir_type(l, node);
+    u32 result = value;
+    if (types->kinds[to] == KIND_BOOLEAN && types->kinds[from] != KIND_BOOLEAN && types->kinds[from] != KIND_UNTYPED_BOOLEAN) {
+        result = binary_value(l, IR_NOT_EQUAL, to_ir, value, constant(l, ir_type_of(types, from), 0), false);
+    } else if (ir_type_of(types, from) != to_ir) {
+        result = emit(l, IR_CONVERT, to_ir, value, IR_NO_VALUE, IR_NO_VALUE);
+    }
+    return result;
+}
+
+static u32 lower_call(Lowerer *l, u32 node);
+
+static u32 lower_expression(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    Program *program = l->program;
+    u32 result = IR_NO_VALUE;
+    if (program->node_modes[node] == MODE_CONSTANT) {
+        Ir_Type type = node_ir_type(l, node);
+        result = constant(l, type, constant_bits(l, node));
+    } else {
+        switch ((Node_Kind)s->node_kinds[node]) {
+        case NODE_NAME: {
+            u32 entity = program->node_entities[node];
+            if (program->entities.kinds[entity] == ENTITY_VARIABLE) result = local_read(l, entity);
+            else lower_error(l, node, "procedure values come with a later layer of the compiler");
+            break;
+        }
+        case NODE_UNARY: {
+            Token_Kind op = (Token_Kind)s->token_kinds[s->node_tokens[node]];
+            u32 operand = lower_expression(l, s->node_a[node]);
+            Ir_Type type = node_ir_type(l, node);
+            if (op == TOKEN_MINUS) result = emit(l, IR_NEGATE, type, operand, IR_NO_VALUE, IR_NO_VALUE);
+            else if (op == TOKEN_TILDE) result = emit(l, IR_NOT, type, operand, IR_NO_VALUE, IR_NO_VALUE);
+            else if (op == TOKEN_NOT) result = binary_value(l, IR_XOR, type, operand, constant(l, type, 1), false);
+            else result = operand;
+            break;
+        }
+        case NODE_BINARY: result = lower_binary(l, node); break;
+        case NODE_TERNARY: {
+            u32 fields = s->node_a[node];
+            u32 then_block = block_new(l);
+            u32 else_block = block_new(l);
+            u32 join = block_new(l);
+            lower_condition_branch(l, record_field(s, fields, 0), then_block, else_block);
+            seal_block(l, then_block);
+            seal_block(l, else_block);
+            u32 variable = variable_new(l, node_ir_type(l, node));
+            l->block = then_block;
+            u32 then_value = lower_expression(l, record_field(s, fields, 1));
+            if (l->block != NO_BLOCK) write_variable(l, variable, l->block, then_value);
+            jump(l, join);
+            l->block = else_block;
+            u32 else_value = lower_expression(l, record_field(s, fields, 2));
+            if (l->block != NO_BLOCK) write_variable(l, variable, l->block, else_value);
+            jump(l, join);
+            seal_block(l, join);
+            l->block = join;
+            result = read_variable(l, variable, join);
+            break;
+        }
+        case NODE_CALL: result = lower_call(l, node); break;
+        case NODE_CAST: result = lower_conversion(l, node, s->node_b[node]); break;
+        case NODE_AUTO_CAST: result = lower_conversion(l, node, s->node_a[node]); break;
+        case NODE_ADDRESS: {
+            u32 operand = s->node_a[node];
+            if (s->node_kinds[operand] == NODE_NAME) {
+                u32 entity = program->node_entities[operand];
+                result = l->entity_slots[entity - l->entity_first] - 1;
+            } else if (s->node_kinds[operand] == NODE_DEREFERENCE) {
+                result = lower_expression(l, s->node_a[operand]);
+            } else {
+                lower_error(l, node, "the address of this comes with a later layer of the compiler");
+            }
+            break;
+        }
+        case NODE_DEREFERENCE: {
+            u32 pointer = lower_expression(l, s->node_a[node]);
+            result = emit(l, IR_LOAD, node_ir_type(l, node), pointer, IR_NO_VALUE, IR_NO_VALUE);
+            break;
+        }
+        case NODE_TAGGED: result = lower_expression(l, s->node_a[node]); break;
+        default:
+            lower_error(l, node, "this expression comes with a later layer of the compiler");
+            break;
+        }
+    }
+    if (result == IR_NO_VALUE) result = constant(l, IR_64, 0);
+    return result;
+}
+
+static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
+    Source *s = l->s;
+    u32 arguments = s->node_b[node];
+    u32 count = list_count(s, arguments);
+    u32 *items = list_items(s, arguments);
+    u32 result = IR_NO_VALUE;
+    switch (builtin) {
+    case BUILTIN_ASSERT: {
+        u32 fail = block_new(l);
+        u32 pass = block_new(l);
+        lower_condition_branch(l, items[0], pass, fail);
+        seal_block(l, fail);
+        seal_block(l, pass);
+        l->block = fail;
+        // The message and the assertion handler of the context come with the context.
+        emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+        l->block = pass;
+        break;
+    }
+    case BUILTIN_PANIC:
+    case BUILTIN_UNREACHABLE:
+        emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+        break;
+    case BUILTIN_MIN:
+    case BUILTIN_MAX: {
+        Ir_Type type = node_ir_type(l, node);
+        bool is_signed = type_signed(l->types, l->program->node_types[node]);
+        result = lower_expression(l, items[0]);
+        for (u32 i = 1; i < count; i++) {
+            u32 next = lower_expression(l, items[i]);
+            u32 less = binary_value(l, IR_LESS, IR_U8, next, result, is_signed);
+            result = builtin == BUILTIN_MIN ? emit(l, IR_SELECT, type, less, next, result) : emit(l, IR_SELECT, type, less, result, next);
+        }
+        break;
+    }
+    case BUILTIN_ABS: {
+        Ir_Type type = node_ir_type(l, node);
+        u32 value = lower_expression(l, items[0]);
+        if (type_signed(l->types, l->program->node_types[node])) {
+            u32 negative = binary_value(l, IR_LESS, IR_U8, value, constant(l, type, 0), true);
+            u32 negated = emit(l, IR_NEGATE, type, value, IR_NO_VALUE, IR_NO_VALUE);
+            result = emit(l, IR_SELECT, type, negative, negated, value);
+        } else {
+            result = value;
+        }
+        break;
     }
     default:
-        ASSERT(false);
-        return IR_NO_VALUE;
+        lower_error(l, node, "this built-in procedure comes with a later layer of the compiler");
+        break;
+    }
+    return result;
+}
+
+static u32 lower_call(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Types *types = l->types;
+    u32 callee = s->node_a[node];
+    u32 result = IR_NO_VALUE;
+    if (program->node_modes[callee] == MODE_BUILTIN) {
+        u32 entity = program->node_entities[callee];
+        result = lower_builtin(l, node, (Builtin)program->entities.procedures[entity]);
+    } else if (program->node_modes[callee] == MODE_TYPE) {
+        result = lower_conversion(l, node, list_items(s, s->node_b[node])[0]);
+    } else if (s->node_kinds[callee] == NODE_NAME && program->entities.kinds[program->node_entities[callee]] == ENTITY_PROCEDURE) {
+        u32 entity = program->node_entities[callee];
+        u32 type = program->entities.types[entity];
+        u32 first = types->field_firsts[type];
+        u32 parameter_count = types->field_counts[type];
+        u32 arguments = s->node_b[node];
+        u32 count = list_count(s, arguments);
+        Temp scratch = scratch_begin(&l->arena, 1);
+        u32 *nodes = ARENA_PUSH_ARRAY(scratch.arena, u32, parameter_count + 1);
+        for (u32 i = 0; i < count; i++) {
+            u32 argument = list_items(s, arguments)[i];
+            u32 index = i;
+            if (s->node_kinds[argument] == NODE_FIELD_VALUE) {
+                Text name = token_text(s, s->node_tokens[s->node_a[argument]]);
+                for (u32 p = 0; p < parameter_count; p++) {
+                    if (text_equal(types->field_names[first + p], name)) index = p;
+                }
+                argument = s->node_b[argument];
+            }
+            nodes[index] = argument;
+        }
+        // The arguments run in the order of the source; the defaults after.
+        u32 *values = ARENA_PUSH_ARRAY(scratch.arena, u32, parameter_count + 1);
+        for (u32 i = 0; i < count; i++) {
+            u32 argument = list_items(s, arguments)[i];
+            u32 index = i;
+            if (s->node_kinds[argument] == NODE_FIELD_VALUE) {
+                for (u32 p = 0; p < parameter_count; p++) {
+                    if (nodes[p] == s->node_b[argument]) index = p;
+                }
+            }
+            values[index] = lower_expression(l, nodes[index]);
+        }
+        for (u32 p = count; p < parameter_count; p++) {
+            bool given = false;
+            for (u32 i = 0; i < count; i++) {
+                u32 argument = list_items(s, arguments)[i];
+                if (s->node_kinds[argument] == NODE_FIELD_VALUE && nodes[p] == s->node_b[argument]) given = true;
+            }
+            if (!given) {
+                u32 default_node = types->field_nodes[first + p];
+                Ir_Type type = ir_type_of(types, types->field_types[first + p]);
+                Constants *k = &program->constants;
+                u32 index = program->node_constants[default_node];
+                values[p] = constant(l, type, (i64)k->integers[index].low);
+            }
+        }
+        u32 list = list_make(l, parameter_count, values);
+        scratch_end(scratch);
+        u32 result_count = types->result_counts[type];
+        Ir_Type result_type = result_count == 1 ? ir_type_of(types, types->field_types[first + parameter_count]) : IR_64;
+        result = emit(l, IR_CALL, result_type, program->entities.procedures[entity], IR_NO_VALUE, list);
+        if (types->flags[type] & TYPE_FLAG_DIVERGING) emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+    } else {
+        lower_error(l, node, "calls through a procedure value come with a later layer of the compiler");
+    }
+    return result;
+}
+
+// The defers since the count, from the last one, as at the exit of their scopes.
+static void run_defers(Lowerer *l, u32 down_to) {
+    for (u32 i = l->defer_count; i > down_to; i--) {
+        u32 saved = l->defer_count;
+        // A defer inside a defer runs at the end of the inner one only.
+        l->defer_count = i - 1;
+        lower_statement(l, l->defers[i - 1]);
+        l->defer_count = saved;
     }
 }
 
-void lower(Arena *scratch, Program *program, u32 procedure, Ir *ir) {
-    Source *s = &program->source;
-    u32 node = program->procedure_nodes[procedure];
-    // The nodes are in post-order, so the nodes of a procedure are the ones
-    // after the procedure before it. Each gives one instruction at most; the
-    // parameters and the return add theirs. A bound of the whole file here
-    // makes each procedure pay for the file.
-    u32 first_node = procedure == 0 ? 1 : program->procedure_nodes[procedure - 1] + 1;
-    ir->capacity = node - first_node + PARAMETER_MOST + 2;
-    ir->ops = ARENA_PUSH_ARRAY(scratch, u8, ir->capacity);
-    ir->types = ARENA_PUSH_ARRAY(scratch, u8, ir->capacity);
-    ir->a = ARENA_PUSH_ARRAY(scratch, u32, ir->capacity);
-    ir->b = ARENA_PUSH_ARRAY(scratch, u32, ir->capacity);
-    ir->constants = ARENA_PUSH_ARRAY(scratch, i64, ir->capacity);
-    ir->count = 0;
+static void lower_block(Lowerer *l, u32 list) {
+    Source *s = l->s;
+    u32 defers = l->defer_count;
+    for (u32 i = 0; i < list_count(s, list); i++) lower_statement(l, list_items(s, list)[i]);
+    if (l->block != NO_BLOCK) run_defers(l, defers);
+    l->defer_count = defers;
+}
 
-    u32 parameter_count = program->parameter_counts[procedure];
+static void lower_assign(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Types *types = l->types;
+    Token_Kind op = (Token_Kind)s->token_kinds[s->node_tokens[node]];
+    u32 targets = s->node_a[node];
+    u32 values = s->node_b[node];
+    u32 count = list_count(s, targets);
+    Temp scratch = scratch_begin(&l->arena, 1);
+    u32 *computed = ARENA_PUSH_ARRAY(scratch.arena, u32, count + 1);
+    if (op != TOKEN_EQUAL) {
+        u32 target = list_items(s, targets)[0];
+        u32 value_node = list_items(s, values)[0];
+        u32 type = program->node_types[target];
+        Ir_Type ir_type = ir_type_of(types, type);
+        bool is_signed = type_signed(types, type);
+        u32 current = lower_expression(l, target);
+        u32 operand = IR_NO_VALUE;
+        u32 result = IR_NO_VALUE;
+        switch (op) {
+        case TOKEN_AND_AND_EQUAL:
+        case TOKEN_OR_OR_EQUAL: {
+            u32 right_block = block_new(l);
+            u32 join = block_new(l);
+            u32 variable = variable_new(l, IR_U8);
+            ensure_block(l);
+            write_variable(l, variable, l->block, current);
+            if (op == TOKEN_AND_AND_EQUAL) branch(l, current, right_block, join);
+            else branch(l, current, join, right_block);
+            seal_block(l, right_block);
+            l->block = right_block;
+            u32 right = lower_expression(l, value_node);
+            if (l->block != NO_BLOCK) write_variable(l, variable, l->block, right);
+            jump(l, join);
+            seal_block(l, join);
+            l->block = join;
+            result = read_variable(l, variable, join);
+            break;
+        }
+        default: {
+            operand = lower_expression(l, value_node);
+            switch (op) {
+            case TOKEN_PLUS_EQUAL: result = binary_value(l, IR_ADD, ir_type, current, operand, is_signed); break;
+            case TOKEN_MINUS_EQUAL: result = binary_value(l, IR_SUBTRACT, ir_type, current, operand, is_signed); break;
+            case TOKEN_STAR_EQUAL: result = binary_value(l, IR_MULTIPLY, ir_type, current, operand, is_signed); break;
+            case TOKEN_SLASH_EQUAL: result = binary_value(l, IR_DIVIDE, ir_type, current, operand, is_signed); break;
+            case TOKEN_PERCENT_EQUAL: result = binary_value(l, IR_REMAINDER, ir_type, current, operand, is_signed); break;
+            case TOKEN_PERCENT_PERCENT_EQUAL: result = binary_value(l, IR_REMAINDER, ir_type, current, operand, is_signed); break;
+            case TOKEN_AND_EQUAL: result = binary_value(l, IR_AND, ir_type, current, operand, is_signed); break;
+            case TOKEN_OR_EQUAL: result = binary_value(l, IR_OR, ir_type, current, operand, is_signed); break;
+            case TOKEN_TILDE_EQUAL: result = binary_value(l, IR_XOR, ir_type, current, operand, is_signed); break;
+            case TOKEN_AND_NOT_EQUAL: {
+                u32 inverted = emit(l, IR_NOT, ir_type, operand, IR_NO_VALUE, IR_NO_VALUE);
+                result = binary_value(l, IR_AND, ir_type, current, inverted, is_signed);
+                break;
+            }
+            case TOKEN_SHIFT_LEFT_EQUAL:
+            case TOKEN_SHIFT_RIGHT_EQUAL:
+                result = emit(l, op == TOKEN_SHIFT_LEFT_EQUAL ? IR_SHIFT_LEFT : IR_SHIFT_RIGHT, ir_type, current, operand, (u32)types->sizes[type] * 8);
+                l->ir->b2[result] = is_signed ? 1 : 0;
+                break;
+            default: break;
+            }
+            if (op == TOKEN_PERCENT_PERCENT_EQUAL && is_signed) lower_error(l, node, "%%= of signed values comes with a later layer of the compiler");
+            break;
+        }
+        }
+        computed[0] = result;
+    } else if (list_count(s, values) == 1 && count > 1) {
+        u32 call = lower_expression(l, list_items(s, values)[0]);
+        u32 type = program->node_types[list_items(s, values)[0]];
+        u32 first = types->field_firsts[type];
+        for (u32 i = 0; i < count; i++) {
+            Ir_Type result_type = ir_type_of(types, types->field_types[first + i]);
+            computed[i] = i == 0 ? call : emit(l, IR_RESULT, result_type, call, i, IR_NO_VALUE);
+        }
+    } else {
+        // All values first, then the targets: a, b = b, a swaps.
+        for (u32 i = 0; i < count; i++) computed[i] = lower_expression(l, list_items(s, values)[i]);
+    }
+    for (u32 i = 0; i < count; i++) {
+        u32 target = list_items(s, targets)[i];
+        if (s->node_kinds[target] == NODE_NAME && text_equal(token_text(s, s->node_tokens[target]), TEXT("_"))) continue;
+        if (s->node_kinds[target] == NODE_NAME) {
+            local_write(l, program->node_entities[target], computed[i]);
+        } else if (s->node_kinds[target] == NODE_DEREFERENCE) {
+            u32 pointer = lower_expression(l, s->node_a[target]);
+            emit(l, IR_STORE, IR_VOID, pointer, computed[i], IR_NO_VALUE);
+        } else {
+            lower_error(l, target, "assignments to this come with a later layer of the compiler");
+        }
+    }
+    scratch_end(scratch);
+}
+
+static void lower_declaration(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Types *types = l->types;
+    u32 declaration_record = s->node_a[node];
+    u32 flags = record_field(s, declaration_record, 0);
+    u32 names = record_field(s, declaration_record, 1);
+    u32 values = record_field(s, declaration_record, 3);
+    if (!(flags & DECLARATION_CONSTANT)) {
+        u32 name_count = list_count(s, names);
+        u32 value_count = list_count(s, values);
+        Temp scratch = scratch_begin(&l->arena, 1);
+        u32 *computed = ARENA_PUSH_ARRAY(scratch.arena, u32, name_count + 1);
+        if (value_count == 1 && name_count > 1) {
+            u32 call = lower_expression(l, list_items(s, values)[0]);
+            u32 type = program->node_types[list_items(s, values)[0]];
+            u32 first = types->field_firsts[type];
+            for (u32 i = 0; i < name_count; i++) {
+                Ir_Type result_type = ir_type_of(types, types->field_types[first + i]);
+                computed[i] = i == 0 ? call : emit(l, IR_RESULT, result_type, call, i, IR_NO_VALUE);
+            }
+        } else {
+            for (u32 i = 0; i < name_count; i++) {
+                u32 entity = program->node_entities[list_items(s, names)[i]];
+                Ir_Type type = ir_type_of(types, program->entities.types[entity]);
+                if (i < value_count && s->node_kinds[list_items(s, values)[i]] != NODE_UNDEFINED) {
+                    computed[i] = lower_expression(l, list_items(s, values)[i]);
+                } else {
+                    // The zero value; --- leaves the bits, and 0 is a choice of those.
+                    computed[i] = constant(l, type, 0);
+                }
+            }
+        }
+        for (u32 i = 0; i < name_count; i++) {
+            u32 entity = program->node_entities[list_items(s, names)[i]];
+            local_create(l, entity);
+            if (ir_type_of(types, program->entities.types[entity]) == IR_VOID) lower_error(l, list_items(s, names)[i], "variables of this type come with a later layer of the compiler");
+            local_write(l, entity, computed[i]);
+        }
+        scratch_end(scratch);
+    }
+}
+
+static void target_push(Lowerer *l, u32 node, u32 break_block, u32 continue_block) {
+    if (l->target_count == TARGET_MOST) fault_stop(__FILE__, __LINE__, "loops nest past their bound");
+    Target *t = &l->targets[l->target_count++];
+    t->node = node;
+    t->break_block = break_block;
+    t->continue_block = continue_block;
+    t->defer_count = l->defer_count;
+    t->next_case_block = NO_BLOCK;
+}
+
+static void lower_if(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    Program *program = l->program;
+    u32 fields = s->node_a[node];
+    u32 init = record_field(s, fields, 0);
+    u32 condition = record_field(s, fields, 1);
+    u32 then_body = record_field(s, fields, 2);
+    u32 else_body = record_field(s, fields, 3);
+    u32 defers = l->defer_count;
+    if (init != 0) lower_statement(l, init);
+    if (program->node_modes[condition] == MODE_CONSTANT) {
+        // A constant condition, and each when: only the taken branch.
+        bool taken = program->constants.integers[program->node_constants[condition]].low != 0;
+        if (taken) lower_statement(l, then_body);
+        else if (else_body != 0) lower_statement(l, else_body);
+    } else {
+        u32 then_block = block_new(l);
+        u32 else_block = else_body != 0 ? block_new(l) : NO_BLOCK;
+        u32 join = block_new(l);
+        lower_condition_branch(l, condition, then_block, else_body != 0 ? else_block : join);
+        seal_block(l, then_block);
+        l->block = then_block;
+        lower_statement(l, then_body);
+        jump(l, join);
+        if (else_body != 0) {
+            seal_block(l, else_block);
+            l->block = else_block;
+            lower_statement(l, else_body);
+            jump(l, join);
+        }
+        seal_block(l, join);
+        l->block = l->ir->block_predecessors[join].count > 0 ? join : NO_BLOCK;
+    }
+    if (l->block != NO_BLOCK) run_defers(l, defers);
+    l->defer_count = defers;
+}
+
+static void lower_for(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    u32 fields = s->node_a[node];
+    u32 init = record_field(s, fields, 0);
+    u32 condition = record_field(s, fields, 1);
+    u32 post = record_field(s, fields, 2);
+    u32 body = record_field(s, fields, 3);
+    u32 defers = l->defer_count;
+    if (init != 0) lower_statement(l, init);
+    u32 head = block_new(l);
+    u32 body_block = block_new(l);
+    u32 continue_block = block_new(l);
+    u32 exit = block_new(l);
+    jump(l, head);
+    l->block = head;
+    if (condition != 0) lower_condition_branch(l, condition, body_block, exit);
+    else jump(l, body_block);
+    seal_block(l, body_block);
+    l->block = body_block;
+    target_push(l, node, exit, continue_block);
+    lower_statement(l, body);
+    l->target_count--;
+    jump(l, continue_block);
+    seal_block(l, continue_block);
+    l->block = continue_block;
+    if (post != 0) lower_statement(l, post);
+    jump(l, head);
+    seal_block(l, head);
+    seal_block(l, exit);
+    l->block = l->ir->block_predecessors[exit].count > 0 ? exit : NO_BLOCK;
+    if (l->block != NO_BLOCK) run_defers(l, defers);
+    l->defer_count = defers;
+}
+
+static void lower_range_for(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Types *types = l->types;
+    u32 fields = s->node_a[node];
+    u32 values = record_field(s, fields, 0);
+    u32 expression = record_field(s, fields, 1);
+    u32 body = record_field(s, fields, 2);
+    u32 flags = record_field(s, fields, 4);
+    u32 type = program->node_types[expression];
+    Ir_Type ir_type = ir_type_of(types, type);
+    bool is_signed = type_signed(types, type);
+    bool inclusive = s->token_kinds[s->node_tokens[expression]] == TOKEN_RANGE_FULL;
+    u32 low = lower_expression(l, s->node_a[expression]);
+    u32 high = lower_expression(l, s->node_b[expression]);
+    // The counter is a variable of its own; the name of the loop reads it.
+    u32 counter = variable_new(l, ir_type);
+    bool reverse = (flags & LOOP_REVERSE) != 0;
+    ensure_block(l);
+    if (reverse) {
+        // From the last value down to the first.
+        u32 last = inclusive ? high : binary_value(l, IR_SUBTRACT, ir_type, high, constant(l, ir_type, 1), is_signed);
+        write_variable(l, counter, l->block, last);
+    } else {
+        write_variable(l, counter, l->block, low);
+    }
+    u32 head = block_new(l);
+    u32 body_block = block_new(l);
+    u32 continue_block = block_new(l);
+    u32 exit = block_new(l);
+    jump(l, head);
+    l->block = head;
+    u32 current = read_variable(l, counter, head);
+    u32 condition;
+    if (reverse) condition = binary_value(l, IR_GREATER_EQUAL, IR_U8, current, low, is_signed);
+    else condition = binary_value(l, inclusive ? IR_LESS_EQUAL : IR_LESS, IR_U8, current, high, is_signed);
+    branch(l, condition, body_block, exit);
+    seal_block(l, body_block);
+    l->block = body_block;
+    if (list_count(s, values) > 0) {
+        u32 entity = program->node_entities[list_items(s, values)[0]];
+        local_create(l, entity);
+        local_write(l, entity, read_variable(l, counter, body_block));
+    }
+    u32 defers = l->defer_count;
+    target_push(l, node, exit, continue_block);
+    lower_statement(l, body);
+    l->target_count--;
+    l->defer_count = defers;
+    jump(l, continue_block);
+    seal_block(l, continue_block);
+    l->block = continue_block;
+    u32 value = read_variable(l, counter, continue_block);
+    u32 next = binary_value(l, reverse ? IR_SUBTRACT : IR_ADD, ir_type, value, constant(l, ir_type, 1), is_signed);
+    write_variable(l, counter, continue_block, next);
+    if (inclusive && !reverse) {
+        // a..=max(T) ends at the last value, not after a wrap.
+        u32 at_end = binary_value(l, IR_EQUAL, IR_U8, value, high, is_signed);
+        branch(l, at_end, exit, head);
+    } else if (reverse) {
+        u32 at_end = binary_value(l, IR_EQUAL, IR_U8, value, low, is_signed);
+        branch(l, at_end, exit, head);
+    } else {
+        jump(l, head);
+    }
+    seal_block(l, head);
+    seal_block(l, exit);
+    l->block = l->ir->block_predecessors[exit].count > 0 ? exit : NO_BLOCK;
+}
+
+static void lower_switch(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Types *types = l->types;
+    u32 fields = s->node_a[node];
+    u32 init = record_field(s, fields, 0);
+    u32 tag_node = record_field(s, fields, 1);
+    u32 clauses = record_field(s, fields, 2);
+    u32 defers = l->defer_count;
+    if (init != 0) lower_statement(l, init);
+    u32 tag = IR_NO_VALUE;
+    u32 tag_type = TYPE_BOOL;
+    if (tag_node != 0) {
+        tag = lower_expression(l, tag_node);
+        tag_type = program->node_types[tag_node];
+    }
+    bool is_signed = type_signed(types, tag_type);
+    Ir_Type ir_type = ir_type_of(types, tag_type);
+    u32 clause_count = list_count(s, clauses);
+    u32 exit = block_new(l);
+    Temp scratch = scratch_begin(&l->arena, 1);
+    u32 *bodies = ARENA_PUSH_ARRAY(scratch.arena, u32, clause_count + 1);
+    u32 default_body = NO_BLOCK;
+    for (u32 i = 0; i < clause_count; i++) {
+        bodies[i] = block_new(l);
+        if (list_count(s, s->node_a[list_items(s, clauses)[i]]) == 0) default_body = bodies[i];
+    }
+    // The tests, in the order of the cases; the default after all of them.
+    for (u32 i = 0; i < clause_count; i++) {
+        u32 clause = list_items(s, clauses)[i];
+        u32 expressions = s->node_a[clause];
+        for (u32 j = 0; j < list_count(s, expressions); j++) {
+            u32 expression = list_items(s, expressions)[j];
+            u32 matched;
+            if (s->node_kinds[expression] == NODE_RANGE) {
+                u32 low = lower_expression(l, s->node_a[expression]);
+                u32 high = lower_expression(l, s->node_b[expression]);
+                bool inclusive = s->token_kinds[s->node_tokens[expression]] == TOKEN_RANGE_FULL;
+                u32 above = binary_value(l, IR_GREATER_EQUAL, IR_U8, tag, low, is_signed);
+                u32 below = binary_value(l, inclusive ? IR_LESS_EQUAL : IR_LESS, IR_U8, tag, high, is_signed);
+                matched = binary_value(l, IR_AND, IR_U8, above, below, false);
+            } else if (tag == IR_NO_VALUE) {
+                matched = lower_expression(l, expression);
+            } else {
+                u32 value = lower_expression(l, expression);
+                matched = binary_value(l, IR_EQUAL, IR_U8, tag, value, is_signed);
+            }
+            (void)ir_type;
+            u32 next = block_new(l);
+            branch(l, matched, bodies[i], next);
+            seal_block(l, next);
+            l->block = next;
+        }
+    }
+    jump(l, default_body != NO_BLOCK ? default_body : exit);
+    for (u32 i = 0; i < clause_count; i++) {
+        u32 clause = list_items(s, clauses)[i];
+        seal_block(l, bodies[i]);
+        l->block = bodies[i];
+        target_push(l, node, exit, NO_BLOCK);
+        l->targets[l->target_count - 1].next_case_block = i + 1 < clause_count ? bodies[i + 1] : NO_BLOCK;
+        lower_block(l, s->node_b[clause]);
+        l->target_count--;
+        jump(l, exit);
+    }
+    scratch_end(scratch);
+    seal_block(l, exit);
+    l->block = l->ir->block_predecessors[exit].count > 0 ? exit : NO_BLOCK;
+    if (l->block != NO_BLOCK) run_defers(l, defers);
+    l->defer_count = defers;
+}
+
+static void lower_branch(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    Token_Kind kind = (Token_Kind)s->token_kinds[s->node_tokens[node]];
+    u32 target_node = l->program->node_entities[node];
+    Target *target = NULL;
+    for (u32 i = l->target_count; i > 0 && target == NULL; i--) {
+        if (l->targets[i - 1].node == target_node) target = &l->targets[i - 1];
+    }
+    ASSERT(target != NULL);
+    if (kind == TOKEN_FALLTHROUGH) {
+        run_defers(l, target->defer_count);
+        jump(l, target->next_case_block);
+    } else {
+        run_defers(l, target->defer_count);
+        jump(l, kind == TOKEN_BREAK ? target->break_block : target->continue_block);
+    }
+}
+
+static void lower_return(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Types *types = l->types;
+    u32 values = s->node_a[node];
+    u32 count = list_count(s, values);
+    u32 type = program->procedure_types[l->procedure];
+    u32 result_count = types->result_counts[type];
+    Temp scratch = scratch_begin(&l->arena, 1);
+    u32 *computed = ARENA_PUSH_ARRAY(scratch.arena, u32, result_count + 1);
+    if (count == 1 && result_count > 1) {
+        u32 call = lower_expression(l, list_items(s, values)[0]);
+        u32 call_type = program->node_types[list_items(s, values)[0]];
+        u32 first = types->field_firsts[call_type];
+        for (u32 i = 0; i < result_count; i++) {
+            computed[i] = i == 0 ? call : emit(l, IR_RESULT, ir_type_of(types, types->field_types[first + i]), call, i, IR_NO_VALUE);
+        }
+    } else if (count == 0 && result_count > 0) {
+        // Named results: their values now.
+        Entities *e = &program->entities;
+        for (u32 i = 0; i < result_count; i++) computed[i] = constant(l, IR_64, 0);
+        for (u32 entity = l->entity_first; entity < l->entity_end; entity++) {
+            if ((e->flags[entity] & ENTITY_RESULT) && e->procedures[entity] == l->procedure) {
+                u32 index = e->value_indexes[entity] - types->field_counts[type];
+                computed[index] = local_read(l, entity);
+            }
+        }
+    } else {
+        for (u32 i = 0; i < count; i++) computed[i] = lower_expression(l, list_items(s, values)[i]);
+    }
+    // The values are taken before the defers run, as in Odin.
+    run_defers(l, 0);
+    u32 list = list_make(l, result_count, computed);
+    emit(l, IR_RETURN, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, list);
+    scratch_end(scratch);
+}
+
+static void lower_statement(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    switch ((Node_Kind)s->node_kinds[node]) {
+    case NODE_EXPRESSION_STATEMENT: {
+        u32 expression = s->node_a[node];
+        if (s->node_kinds[expression] != NODE_DIRECTIVE) lower_expression(l, expression);
+        break;
+    }
+    case NODE_DECLARATION: lower_declaration(l, node); break;
+    case NODE_ASSIGN: lower_assign(l, node); break;
+    case NODE_BLOCK: {
+        if (s->node_b[node] != 0) {
+            // A labelled block: break leaves it.
+            u32 exit = block_new(l);
+            target_push(l, node, exit, NO_BLOCK);
+            lower_block(l, s->node_a[node]);
+            l->target_count--;
+            jump(l, exit);
+            seal_block(l, exit);
+            l->block = l->ir->block_predecessors[exit].count > 0 ? exit : NO_BLOCK;
+        } else {
+            lower_block(l, s->node_a[node]);
+        }
+        break;
+    }
+    case NODE_IF: lower_if(l, node); break;
+    case NODE_FOR: lower_for(l, node); break;
+    case NODE_RANGE_FOR: lower_range_for(l, node); break;
+    case NODE_SWITCH: lower_switch(l, node); break;
+    case NODE_DEFER:
+        if (l->defer_count == DEFER_MOST) fault_stop(__FILE__, __LINE__, "defers past their bound");
+        l->defers[l->defer_count++] = s->node_a[node];
+        break;
+    case NODE_RETURN: lower_return(l, node); break;
+    case NODE_BRANCH: lower_branch(l, node); break;
+    case NODE_TAGGED: lower_statement(l, s->node_a[node]); break;
+    default:
+        lower_error(l, node, "this statement comes with a later layer of the compiler");
+        break;
+    }
+}
+
+void lower(Arena *arena, Program *program, u32 procedure, Ir *ir) {
+    Source *s = &program->source;
+    Types *types = &program->types;
+    u32 node = program->procedure_nodes[procedure];
+    u32 type = program->procedure_types[procedure];
+    memset(ir, 0, sizeof(*ir));
+    ir->arena = arena;
+    u32_array_push(arena, &ir->extra, 0);
+
+    Lowerer lowerer = {0};
+    Lowerer *l = &lowerer;
+    l->program = program;
+    l->s = s;
+    l->types = types;
+    l->ir = ir;
+    l->arena = arena;
+    l->procedure = procedure;
+    l->entity_first = program->procedure_entity_firsts[procedure];
+    l->entity_end = program->procedure_entity_ends[procedure];
+    l->entity_variables = ARENA_PUSH_ARRAY(arena, u32, l->entity_end - l->entity_first + 1);
+    l->entity_slots = ARENA_PUSH_ARRAY(arena, u32, l->entity_end - l->entity_first + 1);
+    u32 body = record_field(s, s->node_b[node], 0);
+    definitions_grow(l);
+
+    u32 entry = block_new(l);
+    seal_block(l, entry);
+    l->block = entry;
+    // The parameters: each is a value at the start, then a variable.
+    u32 parameter_count = types->field_counts[type];
+    u32 result_count = types->result_counts[type];
+    Entities *e = &program->entities;
     for (u32 i = 0; i < parameter_count; i++) {
-        ir_add(ir, IR_PARAMETER, (Type)program->parameter_types[procedure * PARAMETER_MOST + i], i, IR_NO_VALUE, 0);
+        if (ir_type_of(types, types->field_types[types->field_firsts[type] + i]) == IR_VOID) lower_error(l, node, "parameters of this type come with a later layer of the compiler");
     }
-    u32 first = s->node_a[node];
-    u32 body = s->extra.items[first + 2 + parameter_count];
-    bool returned = false;
-    for (u32 i = 0; i < s->node_b[body]; i++) {
-        u32 statement = s->extra.items[s->node_a[body] + i];
-        u32 value = s->node_a[statement] == 0 ? IR_NO_VALUE : lower_expression(program, ir, s->node_a[statement]);
-        ir_add(ir, IR_RETURN, (Type)program->result_types[procedure], value, IR_NO_VALUE, 0);
-        returned = true;
+    for (u32 entity = l->entity_first; entity < l->entity_end; entity++) {
+        if (e->procedures[entity] == procedure && (e->flags[entity] & (ENTITY_PARAMETER | ENTITY_RESULT)) && e->kinds[entity] == ENTITY_VARIABLE) {
+            u32 index = e->value_indexes[entity];
+            local_create(l, entity);
+            Ir_Type ir_type = ir_type_of(types, e->types[entity]);
+            u32 value = index < parameter_count ? emit(l, IR_PARAMETER, ir_type, index, IR_NO_VALUE, IR_NO_VALUE) : constant(l, ir_type, 0);
+            local_write(l, entity, value);
+        }
     }
-    if (!returned) ir_add(ir, IR_RETURN, TYPE_NONE, IR_NO_VALUE, IR_NO_VALUE, 0);
+    lower_block(l, s->node_a[body]);
+    if (l->block != NO_BLOCK) {
+        // The end of a body with no result returns; a body with one cannot reach here.
+        u32 values[1] = {0};
+        if (result_count == 0) emit(l, IR_RETURN, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, list_make(l, 0, values));
+        else emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+    }
+    // Resolve the operands through the removed phis.
+    for (u32 v = 0; v < ir->count; v++) {
+        Ir_Op op = (Ir_Op)ir->ops[v];
+        if (op == IR_NOP || op == IR_CONSTANT || op == IR_SLOT || op == IR_PARAMETER || op == IR_JUMP || op == IR_TRAP) continue;
+        bool a_is_value = op != IR_CALL;
+        bool b_is_value = op != IR_BRANCH && op != IR_RESULT && op != IR_CALL && op != IR_RETURN;
+        if (a_is_value && ir->a[v] != IR_NO_VALUE) ir->a[v] = ir_resolve(ir, ir->a[v]);
+        if (b_is_value && ir->b[v] != IR_NO_VALUE) ir->b[v] = ir_resolve(ir, ir->b[v]);
+        if (op == IR_SELECT) ir->c[v] = ir_resolve(ir, ir->c[v]);
+        if (op == IR_PHI || op == IR_CALL || op == IR_RETURN) {
+            u32 list = ir->c[v];
+            if (list != IR_NO_VALUE) {
+                for (u32 i = 0; i < ir->extra.items[list]; i++) ir->extra.items[list + 1 + i] = ir_resolve(ir, ir->extra.items[list + 1 + i]);
+            }
+        }
+    }
+    // Remove the phis that were replaced from the lists of their blocks.
+    for (u32 b = 0; b < ir->block_count; b++) {
+        U32_Array *list = &ir->block_instructions[b];
+        u32 kept = 0;
+        for (u32 i = 0; i < list->count; i++) {
+            if (ir->ops[list->items[i]] != IR_NOP) list->items[kept++] = list->items[i];
+        }
+        list->count = kept;
+    }
 }

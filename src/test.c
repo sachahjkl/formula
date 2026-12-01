@@ -73,13 +73,13 @@ static void check_run(Test_File *t, Program *program, Text line, Text expectatio
         return;
     }
     Text name = trim((Text){expectation.bytes, open});
-    i64 arguments[PARAMETER_MOST] = {0};
+    i64 arguments[6] = {0};
     u32 argument_count = 0;
     Text inside = (Text){expectation.bytes + open + 1, close - open - 1};
     while (trim(inside).count > 0) {
         u64 comma = 0;
         while (comma < inside.count && inside.bytes[comma] != ',') comma++;
-        if (argument_count == PARAMETER_MOST || !integer_parse((Text){inside.bytes, comma}, &arguments[argument_count])) {
+        if (argument_count == 6 || !integer_parse((Text){inside.bytes, comma}, &arguments[argument_count])) {
             failure(t, line, "an argument is not an integer, or there are more than 6");
             return;
         }
@@ -93,11 +93,11 @@ static void check_run(Test_File *t, Program *program, Text line, Text expectatio
         return;
     }
     u32 procedure = procedure_find(program, name);
-    if (procedure == 0xFFFFFFFFu) {
+    if (procedure == NO_PROCEDURE) {
         failure(t, line, "the procedure does not exist");
         return;
     }
-    if (program->parameter_counts[procedure] != argument_count) {
+    if (program->types.field_counts[program->procedure_types[procedure]] != argument_count) {
         failure(t, line, "the count of arguments is not the count of parameters");
         return;
     }
@@ -123,7 +123,7 @@ static void check_code(Test_File *t, Arena *arena, Program *program, Text line, 
         return;
     }
     u32 procedure = procedure_find(program, trim((Text){expectation.bytes, colon}));
-    if (procedure == 0xFFFFFFFFu) {
+    if (procedure == NO_PROCEDURE) {
         failure(t, line, "the procedure does not exist");
         return;
     }
@@ -141,11 +141,11 @@ static void check_code(Test_File *t, Arena *arena, Program *program, Text line, 
     }
 }
 
-static void test_file(Test_File *t, Arena *arena, Arena *scratch, Text text) {
+static void test_file(Test_File *t, Arena *arena, Text text) {
     Output *diagnostics = ARENA_PUSH_ARRAY(arena, Output, 1);
     diagnostics->stream = -1;
     Program program;
-    bool compiled = compile(arena, scratch, t->path, text, diagnostics, &program);
+    bool compiled = compile(arena, t->path, text, diagnostics, &program);
     Text said = {diagnostics->bytes, diagnostics->count};
 
     bool expects_error = false;
@@ -178,8 +178,7 @@ int test_run(Text folder) {
     Output report = {.stream = SYSTEM_OUT};
     Arena names_arena;
     Arena arena;
-    Arena scratch;
-    if (!arena_create(&names_arena, (u64)1 << 30) || !arena_create(&arena, (u64)1 << 34) || !arena_create(&scratch, (u64)1 << 34)) {
+    if (!arena_create(&names_arena, (u64)1 << 30)) {
         output_c(&report, "formula test: the system refused to reserve memory\n");
         output_flush(&report);
         return 1;
@@ -198,8 +197,8 @@ int test_run(Text folder) {
     for (u32 i = 0; i < count; i++) {
         Text name = names[i];
         if (name.count < 4 || memcmp(name.bytes + name.count - 3, ".fm", 3) != 0) continue;
-        arena_reset(&arena);
-        arena_reset(&scratch);
+        // A fresh arena for each file: its pages come as zero, with no cost.
+        if (!arena_create(&arena, (u64)1 << 34)) fault_stop(__FILE__, __LINE__, "the system refused to reserve memory");
         u8 *path_bytes = arena_push(&arena, folder.count + 1 + name.count, 1);
         memcpy(path_bytes, folder.bytes, folder.count);
         path_bytes[folder.count] = '/';
@@ -210,9 +209,10 @@ int test_run(Text folder) {
         if (!system_file_read(&arena, t.path, &text)) {
             failure(&t, TEXT("(file)"), "cannot read the file");
         } else {
-            test_file(&t, &arena, &scratch, text);
+            test_file(&t, &arena, text);
         }
         if (t.failures > 0) failed_files++;
+        arena_destroy(&arena);
         output_flush(&report);
     }
     output_u64(&report, files - failed_files);

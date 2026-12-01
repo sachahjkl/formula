@@ -1,0 +1,720 @@
+// The scopes, the entities, the declarations at the level of the file and
+// their resolution on demand, the types that type expressions name, and the
+// driver of the typecheck.
+#include "checker.h"
+
+#define LOCAL_CAPACITY ((u32)1 << 16)
+
+void error_at(Checker *c, u32 node, const char *message) {
+    Source *s = c->source;
+    source_error(s, s->token_starts[s->node_tokens[node]], message);
+}
+
+void error_with_type(Checker *c, u32 node, const char *message, u32 type) {
+    Source *s = c->source;
+    u32 offset = s->token_starts[s->node_tokens[node]];
+    // The message, then the type: "message: ^i32".
+    u32 line = 1;
+    u32 column = 1;
+    for (u32 i = 0; i < offset && i < s->text.count; i++) {
+        if (s->text.bytes[i] == '\n') {
+            line++;
+            column = 1;
+        } else {
+            column++;
+        }
+    }
+    Output *out = s->diagnostics;
+    output_text(out, s->path);
+    output_c(out, ":");
+    output_u64(out, line);
+    output_c(out, ":");
+    output_u64(out, column);
+    output_c(out, ": ");
+    output_c(out, message);
+    output_c(out, ": ");
+    type_print(c->types, type, out);
+    output_c(out, "\n");
+    s->error_count++;
+}
+
+u32 entity_add(Checker *c, Entity_Kind kind, Text name, u32 node) {
+    Entities *e = &c->program->entities;
+    if (e->count == e->capacity) fault_stop(__FILE__, __LINE__, "the entities passed their bound");
+    u32 result = e->count++;
+    e->kinds[result] = (u8)kind;
+    e->states[result] = ENTITY_UNRESOLVED;
+    e->names[result] = name;
+    e->nodes[result] = node;
+    e->value_indexes[result] = 0;
+    e->types[result] = TYPE_INVALID;
+    e->constants[result] = 0;
+    e->flags[result] = 0;
+    e->procedures[result] = NO_PROCEDURE;
+    return result;
+}
+
+static u32 constant_add(Checker *c, Constant_Kind kind) {
+    Constants *k = &c->program->constants;
+    if (k->count == k->capacity) fault_stop(__FILE__, __LINE__, "the constants passed their bound");
+    u32 result = k->count++;
+    k->kinds[result] = (u8)kind;
+    k->integers[result] = int128_from_u64(0);
+    k->floats[result] = 0;
+    k->strings[result] = (Text){NULL, 0};
+    return result;
+}
+
+u32 constant_integer(Checker *c, Int128 value) {
+    u32 result = constant_add(c, CONSTANT_INTEGER);
+    c->program->constants.integers[result] = value;
+    return result;
+}
+
+u32 constant_float(Checker *c, double value) {
+    u32 result = constant_add(c, CONSTANT_FLOAT);
+    c->program->constants.floats[result] = value;
+    return result;
+}
+
+u32 constant_boolean(Checker *c, bool value) {
+    u32 result = constant_add(c, CONSTANT_BOOLEAN);
+    c->program->constants.integers[result] = int128_from_u64(value ? 1 : 0);
+    return result;
+}
+
+u32 constant_string(Checker *c, Text value) {
+    u32 result = constant_add(c, CONSTANT_STRING);
+    c->program->constants.strings[result] = value;
+    return result;
+}
+
+// A table of names: open addressing; a slot holds an entity + 1.
+static bool table_insert(Checker *c, u32 *slots, u32 capacity, u32 entity) {
+    Text name = c->program->entities.names[entity];
+    u32 slot = text_hash(name) & (capacity - 1);
+    bool result = true;
+    bool done = false;
+    while (!done) {
+        u32 held = slots[slot];
+        if (held == 0) {
+            slots[slot] = entity + 1;
+            done = true;
+        } else if (text_equal(c->program->entities.names[held - 1], name)) {
+            result = false;
+            done = true;
+        } else {
+            slot = (slot + 1) & (capacity - 1);
+        }
+    }
+    return result;
+}
+
+static u32 table_find(Checker *c, u32 *slots, u32 capacity, Text name) {
+    u32 slot = text_hash(name) & (capacity - 1);
+    u32 result = 0;
+    bool done = false;
+    while (!done) {
+        u32 held = slots[slot];
+        if (held == 0) {
+            done = true;
+        } else if (text_equal(c->program->entities.names[held - 1], name)) {
+            result = held;
+            done = true;
+        } else {
+            slot = (slot + 1) & (capacity - 1);
+        }
+    }
+    return result;
+}
+
+// Gives the entity + 1, or 0.
+u32 scope_lookup(Checker *c, Text name) {
+    u32 result = 0;
+    for (u32 i = c->local_count; i > 0 && result == 0; i--) {
+        u32 entity = c->locals[i - 1];
+        if (text_equal(c->program->entities.names[entity], name)) result = entity + 1;
+    }
+    if (result == 0) result = table_find(c, c->file_slots, c->file_capacity, name);
+    if (result == 0) result = table_find(c, c->universe_slots, c->universe_capacity, name);
+    return result;
+}
+
+void scope_declare_local(Checker *c, u32 entity, u32 node) {
+    Text name = c->program->entities.names[entity];
+    // "_" declares nothing.
+    if (!text_equal(name, TEXT("_"))) {
+        bool twice = false;
+        for (u32 i = c->local_count; i > c->procedure_first_local && !twice; i--) {
+            u32 other = c->locals[i - 1];
+            // A name of an inner block shadows; the marker of a block is the
+            // entity 0, which has no name.
+            if (other == 0) break;
+            if (text_equal(c->program->entities.names[other], name)) twice = true;
+        }
+        if (twice) {
+            error_at(c, node, "a declaration of this block has this name already");
+        } else {
+            if (c->local_count == c->local_capacity) fault_stop(__FILE__, __LINE__, "the local scopes passed their bound");
+            c->locals[c->local_count++] = entity;
+        }
+    }
+}
+
+static void universe_add(Checker *c, Entity_Kind kind, const char *name, u32 type, u32 constant, u32 builtin) {
+    u32 entity = entity_add(c, kind, text_of_c(name), 0);
+    Entities *e = &c->program->entities;
+    e->states[entity] = ENTITY_RESOLVED;
+    e->types[entity] = type;
+    e->constants[entity] = constant;
+    e->procedures[entity] = builtin;
+    table_insert(c, c->universe_slots, c->universe_capacity, entity);
+}
+
+static void universe_create(Checker *c) {
+    static const u32 type_names[] = {
+        TYPE_BOOL, TYPE_B8, TYPE_B16, TYPE_B32, TYPE_B64, TYPE_I8, TYPE_I16, TYPE_I32, TYPE_I64, TYPE_I128,
+        TYPE_U8, TYPE_U16, TYPE_U32, TYPE_U64, TYPE_U128, TYPE_INT, TYPE_UINT, TYPE_UINTPTR, TYPE_RUNE,
+        TYPE_F32, TYPE_F64, TYPE_RAWPTR, TYPE_STRING, TYPE_CSTRING,
+    };
+    for (u32 i = 0; i < COUNT_OF(type_names); i++) {
+        Text name = c->types->names[type_names[i]];
+        u32 entity = entity_add(c, ENTITY_TYPE, name, 0);
+        c->program->entities.states[entity] = ENTITY_RESOLVED;
+        c->program->entities.types[entity] = type_names[i];
+        table_insert(c, c->universe_slots, c->universe_capacity, entity);
+    }
+    universe_add(c, ENTITY_CONSTANT, "true", TYPE_UNTYPED_BOOLEAN, constant_boolean(c, true), 0);
+    universe_add(c, ENTITY_CONSTANT, "false", TYPE_UNTYPED_BOOLEAN, constant_boolean(c, false), 0);
+    universe_add(c, ENTITY_NIL, "nil", TYPE_UNTYPED_NIL, 0, 0);
+    static const struct {
+        const char *name;
+        Builtin builtin;
+    } builtins[] = {
+        {"len", BUILTIN_LEN}, {"cap", BUILTIN_CAP}, {"size_of", BUILTIN_SIZE_OF}, {"align_of", BUILTIN_ALIGN_OF},
+        {"offset_of", BUILTIN_OFFSET_OF}, {"type_of", BUILTIN_TYPE_OF}, {"min", BUILTIN_MIN}, {"max", BUILTIN_MAX},
+        {"abs", BUILTIN_ABS}, {"clamp", BUILTIN_CLAMP}, {"raw_data", BUILTIN_RAW_DATA}, {"card", BUILTIN_CARD},
+        {"assert", BUILTIN_ASSERT}, {"panic", BUILTIN_PANIC}, {"unreachable", BUILTIN_UNREACHABLE},
+    };
+    for (u32 i = 0; i < COUNT_OF(builtins); i++) universe_add(c, ENTITY_BUILTIN, builtins[i].name, TYPE_INVALID, 0, builtins[i].builtin);
+}
+
+u32 procedure_register(Checker *c, u32 node, u32 entity, u32 type) {
+    Program *program = c->program;
+    if (program->procedure_count == program->procedure_capacity) fault_stop(__FILE__, __LINE__, "the procedures passed their bound");
+    u32 result = program->procedure_count++;
+    program->procedure_nodes[result] = node;
+    program->procedure_entities[result] = entity;
+    program->procedure_types[result] = type;
+    return result;
+}
+
+// A procedure type node to a type: the parameters, then the results.
+u32 check_procedure_type(Checker *c, u32 node) {
+    Source *s = c->source;
+    Types *types = c->types;
+    u32 fields_record = s->node_a[node];
+    u32 convention = record_field(s, fields_record, 0);
+    u32 parameters = record_field(s, fields_record, 1);
+    u32 results = record_field(s, fields_record, 2);
+    u32 flags = record_field(s, fields_record, 3);
+    u8 call_form = CALL_FORM_DEFAULT;
+    if (convention != 0) {
+        Text text = token_text(s, convention);
+        if (text_equal(text, TEXT("\"c\""))) call_form = CALL_FORM_C;
+        else if (text_equal(text, TEXT("\"contextless\""))) call_form = CALL_FORM_CONTEXTLESS;
+        else if (!text_equal(text, TEXT("\"odin\""))) error_at(c, node, "this call form is unknown: formula knows \"c\" and \"contextless\"");
+    }
+    // Check the types first: a field type can be a procedure type, whose
+    // own fields must not come between the fields of this one.
+    u32 lists[2] = {parameters, results};
+    for (u32 l = 0; l < 2; l++) {
+        for (u32 i = 0; i < list_count(s, lists[l]); i++) {
+            u32 field = list_items(s, lists[l])[i];
+            u32 field_record = s->node_a[field];
+            u32 type_node = record_field(s, field_record, 2);
+            u32 default_node = record_field(s, field_record, 3);
+            u32 type = TYPE_INVALID;
+            if (type_node != 0) {
+                type = check_type(c, type_node);
+            } else if (default_node != 0) {
+                Operand value = check_expression(c, default_node, TYPE_INVALID);
+                type = type_default(types, value.type);
+                if (value.mode != MODE_CONSTANT) error_at(c, default_node, "a default value is a constant");
+            }
+            c->program->node_types[field] = type;
+        }
+    }
+    u32 first = types->field_count;
+    u32 counts[2] = {0, 0};
+    u8 type_flags = (flags & PROCEDURE_DIVERGING) ? TYPE_FLAG_DIVERGING : 0;
+    for (u32 l = 0; l < 2; l++) {
+        for (u32 i = 0; i < list_count(s, lists[l]); i++) {
+            u32 field = list_items(s, lists[l])[i];
+            u32 field_record = s->node_a[field];
+            u32 field_flags = record_field(s, field_record, 0);
+            u32 names = record_field(s, field_record, 1);
+            u32 type = c->program->node_types[field];
+            if (field_flags & FIELD_VARIADIC) type_flags |= TYPE_FLAG_VARIADIC;
+            u32 name_count = list_count(s, names);
+            for (u32 n = 0; n < (name_count == 0 ? 1 : name_count); n++) {
+                Text name = name_count == 0 ? (Text){NULL, 0} : token_text(s, s->node_tokens[list_items(s, names)[n]]);
+                u32 f = type_field_add(types, name, type);
+                types->field_nodes[f] = record_field(s, field_record, 3);
+                types->field_flags[f] = field_flags & (FIELD_USING | FIELD_VARIADIC | FIELD_ANY_INT | FIELD_BY_POINTER | FIELD_NO_ALIAS);
+                counts[l]++;
+            }
+        }
+    }
+    u32 result = type_procedure(types, first, counts[0], counts[1], type_flags, call_form);
+    return result;
+}
+
+static u32 check_enum_type(Checker *c, u32 node) {
+    Source *s = c->source;
+    Types *types = c->types;
+    u32 backing = s->node_a[node] != 0 ? check_type(c, s->node_a[node]) : TYPE_INT;
+    if (!type_is_integer(types, backing)) error_with_type(c, node, "the backing type of an enumeration is an integer type, not", backing);
+    u32 result = type_new(types, KIND_ENUM);
+    types->bases[result] = backing;
+    types->sizes[result] = types->sizes[backing];
+    types->aligns[result] = types->aligns[backing];
+    types->flags[result] = types->flags[backing] & TYPE_FLAG_SIGNED;
+    u32 members = s->node_b[node];
+    Int128 next = int128_from_u64(0);
+    // The members go after the fields of any type that their values make.
+    u32 member_count = list_count(s, members);
+    Int128 values[1];
+    (void)values;
+    u32 first = types->field_count;
+    for (u32 i = 0; i < member_count; i++) type_field_add(types, (Text){NULL, 0}, result);
+    types->field_firsts[result] = first;
+    types->field_counts[result] = member_count;
+    for (u32 i = 0; i < member_count; i++) {
+        u32 member = list_items(s, members)[i];
+        u32 name_node = member;
+        if (s->node_kinds[member] == NODE_FIELD_VALUE) {
+            name_node = s->node_a[member];
+            Operand value = check_expression(c, s->node_b[member], backing);
+            if (value.mode != MODE_CONSTANT || c->program->constants.kinds[value.constant] != CONSTANT_INTEGER) {
+                error_at(c, s->node_b[member], "the value of a member is an integer constant");
+            } else {
+                convert_to(c, s->node_b[member], &value, backing, "a member of the enumeration");
+                next = c->program->constants.integers[value.constant];
+            }
+        }
+        if (s->node_kinds[name_node] != NODE_NAME) {
+            error_at(c, member, "a member of an enumeration is a name");
+        } else {
+            Text name = token_text(s, s->node_tokens[name_node]);
+            for (u32 j = 0; j < i; j++) {
+                if (text_equal(types->field_names[first + j], name)) error_at(c, name_node, "two members have this name");
+            }
+            types->field_names[first + i] = name;
+            types->field_values[first + i] = next;
+            types->field_nodes[first + i] = member;
+        }
+        next = int128_add(next, int128_from_u64(1));
+    }
+    return result;
+}
+
+static u32 check_struct_type(Checker *c, u32 node, u32 result) {
+    Source *s = c->source;
+    Types *types = c->types;
+    u32 fields_record = s->node_a[node];
+    u32 flags = record_field(s, fields_record, 0);
+    u32 polymorphic = record_field(s, fields_record, 1);
+    u32 fields = record_field(s, fields_record, 3);
+    u32 align_node = record_field(s, fields_record, 4);
+    if (polymorphic != 0) error_at(c, node, "polymorphic records come with the polymorphism of this compiler");
+    if (flags & STRUCT_PACKED) types->flags[result] |= TYPE_FLAG_PACKED;
+    if (flags & STRUCT_RAW_UNION) types->flags[result] |= TYPE_FLAG_RAW_UNION;
+    // The types of the fields first: their own types can add fields.
+    for (u32 i = 0; i < list_count(s, fields); i++) {
+        u32 field = list_items(s, fields)[i];
+        u32 type_node = record_field(s, s->node_a[field], 2);
+        u32 type = type_node != 0 ? check_type(c, type_node) : TYPE_INVALID;
+        if (type == result) error_at(c, type_node, "a record cannot hold itself: hold a pointer to it");
+        c->program->node_types[field] = type;
+    }
+    u32 first = types->field_count;
+    u32 count = 0;
+    for (u32 i = 0; i < list_count(s, fields); i++) {
+        u32 field = list_items(s, fields)[i];
+        u32 field_record = s->node_a[field];
+        u32 names = record_field(s, field_record, 1);
+        for (u32 n = 0; n < list_count(s, names); n++) {
+            Text name = token_text(s, s->node_tokens[list_items(s, names)[n]]);
+            for (u32 j = 0; j < count; j++) {
+                if (text_equal(types->field_names[first + j], name)) error_at(c, list_items(s, names)[n], "two fields have this name");
+            }
+            u32 f = type_field_add(types, name, c->program->node_types[field]);
+            types->field_flags[f] = record_field(s, field_record, 0) & FIELD_USING;
+            types->field_nodes[f] = field;
+            count++;
+        }
+    }
+    types->field_firsts[result] = first;
+    types->field_counts[result] = count;
+    u32 align = 0;
+    if (align_node != 0) {
+        Operand value = check_expression(c, align_node, TYPE_INT);
+        if (value.mode == MODE_CONSTANT && c->program->constants.kinds[value.constant] == CONSTANT_INTEGER) {
+            align = (u32)c->program->constants.integers[value.constant].low;
+        }
+        if (align == 0 || (align & (align - 1)) != 0) error_at(c, align_node, "#align takes a power of two");
+    }
+    type_layout_struct(types, result, align);
+    return result;
+}
+
+static u32 check_union_type(Checker *c, u32 node, u32 result) {
+    Source *s = c->source;
+    Types *types = c->types;
+    u32 fields_record = s->node_a[node];
+    u32 flags = record_field(s, fields_record, 0);
+    u32 variants = record_field(s, fields_record, 3);
+    if (record_field(s, fields_record, 1) != 0) error_at(c, node, "polymorphic unions come with the polymorphism of this compiler");
+    if (flags & UNION_NO_NIL) types->flags[result] |= TYPE_FLAG_NO_NIL;
+    if (flags & UNION_SHARED_NIL) types->flags[result] |= TYPE_FLAG_SHARED_NIL;
+    u32 count = list_count(s, variants);
+    for (u32 i = 0; i < count; i++) c->program->node_types[list_items(s, variants)[i]] = check_type(c, list_items(s, variants)[i]);
+    u32 first = types->field_count;
+    for (u32 i = 0; i < count; i++) {
+        u32 variant = c->program->node_types[list_items(s, variants)[i]];
+        for (u32 j = 0; j < i; j++) {
+            if (types->field_types[first + j] == variant) error_at(c, list_items(s, variants)[i], "a union has each variant once");
+        }
+        type_field_add(types, (Text){NULL, 0}, variant);
+    }
+    types->field_firsts[result] = first;
+    types->field_counts[result] = count;
+    type_layout_union(types, result, 0);
+    return result;
+}
+
+static u64 constant_count(Checker *c, u32 node, bool *ok) {
+    Operand value = check_expression(c, node, TYPE_INT);
+    u64 result = 0;
+    *ok = false;
+    if (value.mode == MODE_CONSTANT && c->program->constants.kinds[value.constant] == CONSTANT_INTEGER) {
+        Int128 v = c->program->constants.integers[value.constant];
+        if (!int128_is_negative(v) && v.high == 0) {
+            result = v.low;
+            *ok = true;
+        }
+    }
+    if (!*ok) error_at(c, node, "the count is a constant integer, 0 or more");
+    return result;
+}
+
+// A type expression to its type. A record, a union and an enumeration made
+// here have no name; a declaration names them.
+static u32 check_type_expression(Checker *c, u32 node, u32 named) {
+    Source *s = c->source;
+    Types *types = c->types;
+    u32 result = TYPE_INVALID;
+    switch ((Node_Kind)s->node_kinds[node]) {
+    case NODE_POINTER_TYPE: result = type_pointer(types, check_type(c, s->node_a[node])); break;
+    case NODE_MULTI_POINTER_TYPE: result = type_multi_pointer(types, check_type(c, s->node_a[node])); break;
+    case NODE_SLICE_TYPE: result = type_slice(types, check_type(c, s->node_a[node])); break;
+    case NODE_ARRAY_TYPE: {
+        u32 element = check_type(c, s->node_b[node]);
+        if (s->node_a[node] == 0) {
+            error_at(c, node, "[?]T takes its count from a compound literal");
+        } else {
+            bool ok;
+            u64 count = constant_count(c, s->node_a[node], &ok);
+            if (ok) result = type_array(types, element, count, 0);
+        }
+        break;
+    }
+    case NODE_DISTINCT_TYPE: {
+        u32 of = check_type(c, s->node_a[node]);
+        result = type_distinct(types, of);
+        break;
+    }
+    case NODE_STRUCT_TYPE: result = check_struct_type(c, node, named != 0 ? named : type_new(types, KIND_STRUCT)); break;
+    case NODE_UNION_TYPE: result = check_union_type(c, node, named != 0 ? named : type_new(types, KIND_UNION)); break;
+    case NODE_ENUM_TYPE: result = check_enum_type(c, node); break;
+    case NODE_PROCEDURE_TYPE: result = check_procedure_type(c, node); break;
+    case NODE_TYPEID_TYPE: result = TYPE_TYPEID; break;
+    case NODE_TAGGED: {
+        Text name = token_text(s, s->node_tokens[node]);
+        u32 inner = s->node_a[node];
+        if (text_equal(name, TEXT("simd")) && s->node_kinds[inner] == NODE_ARRAY_TYPE) {
+            u32 element = check_type(c, s->node_b[inner]);
+            bool ok;
+            u64 count = constant_count(c, s->node_a[inner], &ok);
+            if (ok && (count == 0 || (count & (count - 1)) != 0)) error_at(c, inner, "the count of lanes of a vector is a power of two");
+            else if (ok) result = type_simd(types, element, count);
+        } else if (text_equal(name, TEXT("type"))) {
+            result = check_type(c, inner);
+        } else {
+            error_at(c, node, "this directive gives no type");
+        }
+        break;
+    }
+    default:
+        error_at(c, node, "expected a type");
+        break;
+    }
+    return result;
+}
+
+u32 check_type(Checker *c, u32 node) {
+    Source *s = c->source;
+    u32 result = TYPE_INVALID;
+    Node_Kind kind = (Node_Kind)s->node_kinds[node];
+    if (kind == NODE_NAME || kind == NODE_SELECTOR || kind == NODE_CALL) {
+        Operand operand = check_expression(c, node, TYPE_INVALID);
+        if (operand.mode == MODE_TYPE) result = operand.type;
+        else if (operand.mode != MODE_INVALID) error_at(c, node, "expected a type, and this is a value");
+    } else {
+        result = check_type_expression(c, node, 0);
+        Operand operand = {MODE_TYPE, result, 0};
+        record(c, node, operand);
+    }
+    return result;
+}
+
+// The value of a declaration at the level of the file, for one name.
+void resolve_entity(Checker *c, u32 entity) {
+    Entities *e = &c->program->entities;
+    Source *s = c->source;
+    if (e->states[entity] == ENTITY_RESOLVED) {
+        // Nothing to do.
+    } else if (e->states[entity] == ENTITY_RESOLVING) {
+        error_at(c, e->nodes[entity], "this declaration depends on itself");
+        e->types[entity] = TYPE_INVALID;
+        e->states[entity] = ENTITY_RESOLVED;
+    } else {
+        e->states[entity] = ENTITY_RESOLVING;
+        u32 declaration = e->nodes[entity];
+        u32 declaration_record = s->node_a[declaration];
+        u32 flags = record_field(s, declaration_record, 0);
+        u32 type_node = record_field(s, declaration_record, 2);
+        u32 values = record_field(s, declaration_record, 3);
+        u32 index = e->value_indexes[entity];
+        u32 value = index < list_count(s, values) ? list_items(s, values)[index] : 0;
+        // A local declaration is checked where it stands; this saves the
+        // locals of the procedure that asked.
+        u32 saved_local_count = c->local_count;
+        u32 saved_first_local = c->procedure_first_local;
+        if (e->flags[entity] & ENTITY_GLOBAL) {
+            c->local_count = 0;
+            c->procedure_first_local = 0;
+        }
+        if (flags & DECLARATION_CONSTANT) {
+            u32 inner = value;
+            while (inner != 0 && s->node_kinds[inner] == NODE_TAGGED &&
+                   (text_equal(token_text(s, s->node_tokens[inner]), TEXT("force_inline")) ||
+                    text_equal(token_text(s, s->node_tokens[inner]), TEXT("force_no_inline")))) {
+                inner = s->node_a[inner];
+            }
+            Node_Kind kind = inner != 0 ? (Node_Kind)s->node_kinds[inner] : NODE_NONE;
+            if (value == 0) {
+                error_at(c, declaration, "a constant declaration needs a value for each name");
+            } else if (kind == NODE_PROCEDURE && record_field(s, s->node_b[inner], 0) != 0) {
+                e->kinds[entity] = ENTITY_PROCEDURE;
+                u32 type = check_procedure_type(c, s->node_a[inner]);
+                e->types[entity] = type;
+                e->procedures[entity] = procedure_register(c, inner, entity, type);
+                Operand operand = {MODE_VALUE, type, 0};
+                record(c, inner, operand);
+            } else if (kind == NODE_STRUCT_TYPE || kind == NODE_UNION_TYPE) {
+                // The type exists before its fields, so a field can point to it.
+                e->kinds[entity] = ENTITY_TYPE;
+                u32 type = type_new(c->types, kind == NODE_STRUCT_TYPE ? KIND_STRUCT : KIND_UNION);
+                c->types->names[type] = e->names[entity];
+                e->types[entity] = type;
+                e->states[entity] = ENTITY_RESOLVED;
+                check_type_expression(c, inner, type);
+                Operand operand = {MODE_TYPE, type, 0};
+                record(c, inner, operand);
+            } else {
+                Operand operand = check_expression(c, value, TYPE_INVALID);
+                if (operand.mode == MODE_TYPE) {
+                    e->kinds[entity] = ENTITY_TYPE;
+                    u32 type = operand.type;
+                    // A name of a new type names it; an alias keeps the old name.
+                    Node_Kind made = (Node_Kind)s->node_kinds[value];
+                    if ((made == NODE_DISTINCT_TYPE || made == NODE_ENUM_TYPE) && c->types->names[type].count == 0) c->types->names[type] = e->names[entity];
+                    e->types[entity] = type;
+                } else if (operand.mode == MODE_CONSTANT) {
+                    e->kinds[entity] = ENTITY_CONSTANT;
+                    if (type_node != 0) {
+                        u32 type = check_type(c, type_node);
+                        convert_to(c, value, &operand, type, "the constant");
+                    }
+                    e->types[entity] = operand.type;
+                    e->constants[entity] = operand.constant;
+                } else if (operand.mode != MODE_INVALID) {
+                    error_at(c, value, "the value of a constant declaration is known at compile time");
+                }
+            }
+        } else {
+            e->kinds[entity] = ENTITY_VARIABLE;
+            u32 type = type_node != 0 ? check_type(c, type_node) : TYPE_INVALID;
+            if (value != 0) {
+                Operand operand = check_expression(c, value, type);
+                if (type == TYPE_INVALID) {
+                    type = type_default(c->types, operand.type);
+                    if (operand.type == TYPE_UNTYPED_NIL) error_at(c, value, "nil has no type: give the variable a type");
+                }
+                convert_to(c, value, &operand, type, "the variable");
+                if (operand.mode != MODE_CONSTANT && operand.mode != MODE_INVALID && (e->flags[entity] & ENTITY_GLOBAL)) {
+                    error_at(c, value, "a variable at the level of the file starts with a constant value");
+                }
+            }
+            e->types[entity] = type;
+            if (e->flags[entity] & ENTITY_GLOBAL) error_at(c, declaration, "variables at the level of the file come with the data of this compiler");
+        }
+        if (e->flags[entity] & ENTITY_GLOBAL) {
+            c->local_count = saved_local_count;
+            c->procedure_first_local = saved_first_local;
+        }
+        e->states[entity] = ENTITY_RESOLVED;
+    }
+}
+
+static void collect_file(Checker *c) {
+    Source *s = c->source;
+    u32 declarations = s->node_a[s->root];
+    for (u32 i = 0; i < list_count(s, declarations); i++) {
+        u32 node = list_items(s, declarations)[i];
+        Node_Kind kind = (Node_Kind)s->node_kinds[node];
+        if (kind == NODE_DECLARATION) {
+            u32 declaration_record = s->node_a[node];
+            u32 flags = record_field(s, declaration_record, 0);
+            u32 names = record_field(s, declaration_record, 1);
+            u32 values = record_field(s, declaration_record, 3);
+            if ((flags & DECLARATION_CONSTANT) && list_count(s, values) != list_count(s, names)) {
+                error_at(c, node, "a constant declaration needs a value for each name");
+            }
+            if (!(flags & DECLARATION_CONSTANT) && list_count(s, values) > 1 && list_count(s, values) != list_count(s, names)) {
+                error_at(c, node, "the count of values is not the count of names");
+            }
+            for (u32 n = 0; n < list_count(s, names); n++) {
+                u32 name_node = list_items(s, names)[n];
+                u32 entity = entity_add(c, (flags & DECLARATION_CONSTANT) ? ENTITY_CONSTANT : ENTITY_VARIABLE, token_text(s, s->node_tokens[name_node]), node);
+                c->program->entities.value_indexes[entity] = n;
+                c->program->entities.flags[entity] |= ENTITY_GLOBAL;
+                c->program->node_entities[name_node] = entity;
+                if (!table_insert(c, c->file_slots, c->file_capacity, entity)) error_at(c, name_node, "a declaration has this name already");
+            }
+        } else if (kind == NODE_IMPORT) {
+            error_at(c, node, "imports come with the source modules of this compiler");
+        } else if (kind == NODE_IF) {
+            error_at(c, node, "when at the level of the file comes with the compile-time code of this compiler");
+        }
+    }
+}
+
+bool check(Arena *arena, Program *program) {
+    Checker checker = {0};
+    Checker *c = &checker;
+    c->arena = arena;
+    c->program = program;
+    c->source = &program->source;
+    c->types = &program->types;
+    Source *s = c->source;
+
+    // The bounds come from the count of nodes: a node declares one entity,
+    // makes a few constants and holds one procedure at most.
+    u32 ENTITY_CAPACITY = s->node_count + 256;
+    u32 CONSTANT_CAPACITY = s->node_count * 4 + 256;
+    u32 PROCEDURE_CAPACITY = s->node_count + 16;
+    types_create(&program->types, arena, s->node_count);
+    Entities *e = &program->entities;
+    e->capacity = ENTITY_CAPACITY;
+    e->kinds = ARENA_PUSH_ARRAY(arena, u8, ENTITY_CAPACITY);
+    e->states = ARENA_PUSH_ARRAY(arena, u8, ENTITY_CAPACITY);
+    e->names = ARENA_PUSH_ARRAY(arena, Text, ENTITY_CAPACITY);
+    e->nodes = ARENA_PUSH_ARRAY(arena, u32, ENTITY_CAPACITY);
+    e->value_indexes = ARENA_PUSH_ARRAY(arena, u32, ENTITY_CAPACITY);
+    e->types = ARENA_PUSH_ARRAY(arena, u32, ENTITY_CAPACITY);
+    e->constants = ARENA_PUSH_ARRAY(arena, u32, ENTITY_CAPACITY);
+    e->flags = ARENA_PUSH_ARRAY(arena, u32, ENTITY_CAPACITY);
+    e->procedures = ARENA_PUSH_ARRAY(arena, u32, ENTITY_CAPACITY);
+    // The entity 0 has no name: it marks the start of a block in the local scopes.
+    entity_add(c, ENTITY_NONE, (Text){NULL, 0}, 0);
+    Constants *k = &program->constants;
+    k->capacity = CONSTANT_CAPACITY;
+    k->kinds = ARENA_PUSH_ARRAY(arena, u8, CONSTANT_CAPACITY);
+    k->integers = ARENA_PUSH_ARRAY(arena, Int128, CONSTANT_CAPACITY);
+    k->floats = ARENA_PUSH_ARRAY(arena, double, CONSTANT_CAPACITY);
+    k->strings = ARENA_PUSH_ARRAY(arena, Text, CONSTANT_CAPACITY);
+    // The constant 0 is "no constant".
+    k->count = 1;
+    program->node_types = ARENA_PUSH_ARRAY(arena, u32, s->node_count);
+    program->node_modes = ARENA_PUSH_ARRAY(arena, u8, s->node_count);
+    program->node_constants = ARENA_PUSH_ARRAY(arena, u32, s->node_count);
+    program->node_entities = ARENA_PUSH_ARRAY(arena, u32, s->node_count);
+    program->procedure_capacity = PROCEDURE_CAPACITY;
+    program->procedure_nodes = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
+    program->procedure_entities = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
+    program->procedure_types = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
+    program->procedure_entity_firsts = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
+    program->procedure_entity_ends = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
+
+    u32 declaration_count = list_count(s, s->node_a[s->root]);
+    c->file_capacity = 64;
+    while (c->file_capacity < declaration_count * 4) c->file_capacity *= 2;
+    c->file_slots = ARENA_PUSH_ARRAY(arena, u32, c->file_capacity);
+    c->universe_capacity = 128;
+    c->universe_slots = ARENA_PUSH_ARRAY(arena, u32, c->universe_capacity);
+    c->local_capacity = LOCAL_CAPACITY;
+    c->locals = ARENA_PUSH_ARRAY(arena, u32, LOCAL_CAPACITY);
+    c->procedure = NO_PROCEDURE;
+    c->procedure_done = ARENA_PUSH_ARRAY(arena, u8, PROCEDURE_CAPACITY);
+    c->node_broken = ARENA_PUSH_ARRAY(arena, u8, s->node_count);
+
+    universe_create(c);
+    collect_file(c);
+    // Each declaration of the file, in the order of the source; each one
+    // resolves the ones it reads first.
+    for (u32 entity = 0; entity < e->count; entity++) {
+        if (e->flags[entity] & ENTITY_GLOBAL) resolve_entity(c, entity);
+    }
+    // Top-level directive statements, as #assert.
+    u32 declarations = s->node_a[s->root];
+    for (u32 i = 0; i < list_count(s, declarations); i++) {
+        u32 node = list_items(s, declarations)[i];
+        if (s->node_kinds[node] == NODE_EXPRESSION_STATEMENT) check_expression(c, s->node_a[node], TYPE_INVALID);
+    }
+    // The bodies, after every declaration of the file has its type. A body
+    // can register nested procedures, which this loop reaches too.
+    for (u32 p = 0; p < program->procedure_count; p++) {
+        if (!c->procedure_done[p]) check_procedure_body(c, p);
+    }
+    bool result = s->error_count == 0;
+    return result;
+}
+
+u32 procedure_find(Program *program, Text name) {
+    u32 result = NO_PROCEDURE;
+    Entities *e = &program->entities;
+    for (u32 entity = 0; entity < e->count && result == NO_PROCEDURE; entity++) {
+        if (e->kinds[entity] == ENTITY_PROCEDURE && (e->flags[entity] & ENTITY_GLOBAL) && text_equal(e->names[entity], name)) {
+            result = e->procedures[entity];
+        }
+    }
+    return result;
+}
+
+Text procedure_name(Program *program, u32 procedure) {
+    u32 entity = program->procedure_entities[procedure];
+    Text result = entity != 0 ? program->entities.names[entity] : TEXT("(literal)");
+    return result;
+}
+
+bool compile(Arena *arena, Text path, Text text, Output *diagnostics, Program *program) {
+    memset(program, 0, sizeof(*program));
+    program->source.path = path;
+    program->source.text = text;
+    program->source.diagnostics = diagnostics;
+    bool result = lex(arena, &program->source) && parse(arena, &program->source) && check(arena, program) && generate(arena, program);
+    return result;
+}

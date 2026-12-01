@@ -1,0 +1,673 @@
+// The typecheck of procedure bodies and statements.
+#include "checker.h"
+
+static void check_statement(Checker *c, u32 node);
+
+static void scope_open(Checker *c) {
+    // The entity 0 marks the start of a block.
+    if (c->local_count == c->local_capacity) fault_stop(__FILE__, __LINE__, "the local scopes passed their bound");
+    c->locals[c->local_count++] = 0;
+}
+
+static void scope_close(Checker *c, u32 mark) {
+    c->local_count = mark;
+}
+
+static void check_statement_list(Checker *c, u32 list) {
+    Source *s = c->source;
+    for (u32 i = 0; i < list_count(s, list); i++) check_statement(c, list_items(s, list)[i]);
+}
+
+static u32 local_variable(Checker *c, Text name, u32 node, u32 type) {
+    u32 result = entity_add(c, ENTITY_VARIABLE, name, node);
+    Entities *e = &c->program->entities;
+    e->states[result] = ENTITY_RESOLVED;
+    e->types[result] = type;
+    e->procedures[result] = c->procedure;
+    return result;
+}
+
+// A local declaration: constants and types resolve as at the level of the
+// file; variables take their values here, then their names.
+static void check_local_declaration(Checker *c, u32 node) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Entities *e = &c->program->entities;
+    u32 declaration_record = s->node_a[node];
+    u32 flags = record_field(s, declaration_record, 0);
+    u32 names = record_field(s, declaration_record, 1);
+    u32 type_node = record_field(s, declaration_record, 2);
+    u32 values = record_field(s, declaration_record, 3);
+    u32 name_count = list_count(s, names);
+    u32 value_count = list_count(s, values);
+    if (flags & DECLARATION_USING) error_at(c, node, "using of a declaration comes with records in this compiler");
+    if (flags & DECLARATION_CONSTANT) {
+        if (value_count != name_count) error_at(c, node, "a constant declaration needs a value for each name");
+        for (u32 n = 0; n < name_count; n++) {
+            u32 name_node = list_items(s, names)[n];
+            u32 entity = entity_add(c, ENTITY_CONSTANT, token_text(s, s->node_tokens[name_node]), node);
+            e->value_indexes[entity] = n;
+            e->procedures[entity] = c->procedure;
+            c->program->node_entities[name_node] = entity;
+            // Declared before its value, so a local procedure calls itself.
+            scope_declare_local(c, entity, name_node);
+            resolve_entity(c, entity);
+            if (e->kinds[entity] == ENTITY_PROCEDURE) {
+                u32 procedure = e->procedures[entity];
+                if (!c->procedure_done[procedure]) check_procedure_body(c, procedure);
+            }
+        }
+    } else {
+        u32 type = type_node != 0 ? check_type(c, type_node) : TYPE_INVALID;
+        u32 value_types[256];
+        bool ok = name_count <= 256;
+        if (!ok) error_at(c, node, "a declaration has 256 names at most");
+        if (ok && value_count == 0) {
+            if (type == TYPE_INVALID) {
+                error_at(c, node, "a variable needs a type or a value");
+                ok = false;
+            }
+            for (u32 n = 0; n < name_count; n++) value_types[n] = type;
+        } else if (ok && value_count == 1 && name_count > 1) {
+            // a, b := f(): the results of one call.
+            u32 value = list_items(s, values)[0];
+            Operand operand = check_expression(c, value, TYPE_INVALID);
+            if (operand.mode == MODE_INVALID) {
+                ok = false;
+            } else if (types->kinds[operand.type] != KIND_TUPLE || types->field_counts[operand.type] != name_count) {
+                error_at(c, value, "the count of values is not the count of names");
+                ok = false;
+            } else {
+                u32 first = types->field_firsts[operand.type];
+                for (u32 n = 0; n < name_count; n++) {
+                    value_types[n] = types->field_types[first + n];
+                    if (type != TYPE_INVALID && value_types[n] != type) {
+                        error_with_type(c, value, "a result has another type than the declared one", value_types[n]);
+                        ok = false;
+                    }
+                }
+            }
+        } else if (ok && value_count != name_count) {
+            error_at(c, node, "the count of values is not the count of names");
+            ok = false;
+        } else if (ok) {
+            for (u32 n = 0; n < name_count; n++) {
+                u32 value = list_items(s, values)[n];
+                if (s->node_kinds[value] == NODE_UNDEFINED) {
+                    if (type == TYPE_INVALID) error_at(c, value, "--- needs a declared type");
+                    value_types[n] = type;
+                    Operand operand = {MODE_VALUE, type, 0};
+                    record(c, value, operand);
+                    continue;
+                }
+                Operand operand = check_expression(c, value, type);
+                u32 to = type != TYPE_INVALID ? type : type_default(types, operand.type);
+                if (operand.mode != MODE_INVALID && type == TYPE_INVALID && operand.type == TYPE_UNTYPED_NIL) {
+                    error_at(c, value, "nil has no type: give the variable a type");
+                    to = TYPE_INVALID;
+                }
+                if (operand.mode == MODE_INVALID || !convert_to(c, value, &operand, to, "the value has the type")) to = TYPE_INVALID;
+                if (operand.mode == MODE_VALUE && types->kinds[operand.type] == KIND_TUPLE) {
+                    error_at(c, value, "this call gives several values: declare a name for each");
+                    to = TYPE_INVALID;
+                }
+                value_types[n] = to;
+            }
+        }
+        for (u32 n = 0; n < name_count && n < 256; n++) {
+            u32 name_node = list_items(s, names)[n];
+            u32 entity = local_variable(c, token_text(s, s->node_tokens[name_node]), node, ok ? value_types[n] : TYPE_INVALID);
+            e->value_indexes[entity] = n;
+            c->program->node_entities[name_node] = entity;
+            scope_declare_local(c, entity, name_node);
+        }
+    }
+}
+
+// The target of an assignment: a variable, or _.
+static bool check_target(Checker *c, u32 node, Operand *operand) {
+    Source *s = c->source;
+    bool result = true;
+    if (s->node_kinds[node] == NODE_NAME && text_equal(token_text(s, s->node_tokens[node]), TEXT("_"))) {
+        operand->mode = MODE_VARIABLE;
+        operand->type = TYPE_INVALID;
+        record(c, node, *operand);
+    } else {
+        *operand = check_expression(c, node, TYPE_INVALID);
+        if (operand->mode == MODE_INVALID) {
+            result = false;
+        } else if (operand->mode != MODE_VARIABLE) {
+            error_at(c, node, "this is no variable: it takes no value");
+            result = false;
+        }
+    }
+    return result;
+}
+
+static Token_Kind compound_operator(Token_Kind kind) {
+    Token_Kind result = TOKEN_END;
+    switch (kind) {
+    case TOKEN_PLUS_EQUAL: result = TOKEN_PLUS; break;
+    case TOKEN_MINUS_EQUAL: result = TOKEN_MINUS; break;
+    case TOKEN_STAR_EQUAL: result = TOKEN_STAR; break;
+    case TOKEN_SLASH_EQUAL: result = TOKEN_SLASH; break;
+    case TOKEN_PERCENT_EQUAL: result = TOKEN_PERCENT; break;
+    case TOKEN_PERCENT_PERCENT_EQUAL: result = TOKEN_PERCENT_PERCENT; break;
+    case TOKEN_AND_EQUAL: result = TOKEN_AND; break;
+    case TOKEN_OR_EQUAL: result = TOKEN_OR; break;
+    case TOKEN_TILDE_EQUAL: result = TOKEN_TILDE; break;
+    case TOKEN_AND_NOT_EQUAL: result = TOKEN_AND_NOT; break;
+    case TOKEN_SHIFT_LEFT_EQUAL: result = TOKEN_SHIFT_LEFT; break;
+    case TOKEN_SHIFT_RIGHT_EQUAL: result = TOKEN_SHIFT_RIGHT; break;
+    case TOKEN_AND_AND_EQUAL: result = TOKEN_AND_AND; break;
+    case TOKEN_OR_OR_EQUAL: result = TOKEN_OR_OR; break;
+    default: break;
+    }
+    return result;
+}
+
+static void check_assign(Checker *c, u32 node) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Token_Kind op = (Token_Kind)s->token_kinds[s->node_tokens[node]];
+    u32 targets = s->node_a[node];
+    u32 values = s->node_b[node];
+    u32 target_count = list_count(s, targets);
+    u32 value_count = list_count(s, values);
+    if (op != TOKEN_EQUAL) {
+        // x op= y: one target, one value; the operator checks the types.
+        if (target_count != 1 || value_count != 1) {
+            error_at(c, node, "an assignment with an operator takes one target and one value");
+        } else {
+            u32 target = list_items(s, targets)[0];
+            u32 value = list_items(s, values)[0];
+            Operand left;
+            if (check_target(c, target, &left) && left.type != TYPE_INVALID) {
+                Token_Kind binary = compound_operator(op);
+                bool shift = binary == TOKEN_SHIFT_LEFT || binary == TOKEN_SHIFT_RIGHT;
+                bool logical = binary == TOKEN_AND_AND || binary == TOKEN_OR_OR;
+                Operand right = shift ? check_expression(c, value, TYPE_INVALID)
+                              : check_value_of_type(c, value, left.type, "the value has the type");
+                Type_Kind kind = (Type_Kind)types->kinds[left.type];
+                bool is_integer = kind == KIND_INTEGER;
+                bool allowed = false;
+                switch (binary) {
+                case TOKEN_PLUS: case TOKEN_MINUS: case TOKEN_STAR: case TOKEN_SLASH:
+                    allowed = is_integer || kind == KIND_FLOAT;
+                    break;
+                case TOKEN_PERCENT: case TOKEN_PERCENT_PERCENT:
+                    allowed = is_integer;
+                    break;
+                case TOKEN_AND: case TOKEN_OR: case TOKEN_TILDE: case TOKEN_AND_NOT:
+                    allowed = is_integer || kind == KIND_BIT_SET || kind == KIND_BOOLEAN;
+                    break;
+                case TOKEN_SHIFT_LEFT: case TOKEN_SHIFT_RIGHT:
+                    allowed = is_integer && right.mode != MODE_INVALID && type_is_integer(types, right.type) &&
+                              (!type_is_signed(types, right.type) || type_is_untyped(types, right.type));
+                    if (allowed && type_is_untyped(types, right.type)) convert_to(c, value, &right, TYPE_UINT, "the count of the shift");
+                    break;
+                case TOKEN_AND_AND: case TOKEN_OR_OR:
+                    allowed = kind == KIND_BOOLEAN;
+                    break;
+                default: break;
+                }
+                (void)logical;
+                if (!allowed && right.mode != MODE_INVALID) error_with_type(c, node, "this operator does not take values of the type", left.type);
+            }
+        }
+    } else if (value_count == 1 && target_count > 1) {
+        u32 value = list_items(s, values)[0];
+        Operand operand = check_expression(c, value, TYPE_INVALID);
+        if (operand.mode != MODE_INVALID) {
+            if (types->kinds[operand.type] != KIND_TUPLE || types->field_counts[operand.type] != target_count) {
+                error_at(c, value, "the count of values is not the count of targets");
+            } else {
+                u32 first = types->field_firsts[operand.type];
+                for (u32 i = 0; i < target_count; i++) {
+                    u32 target = list_items(s, targets)[i];
+                    Operand left;
+                    if (check_target(c, target, &left) && left.type != TYPE_INVALID && left.type != types->field_types[first + i]) {
+                        error_with_type(c, target, "the result has another type than the target", types->field_types[first + i]);
+                    }
+                }
+            }
+        }
+    } else if (value_count != target_count) {
+        error_at(c, node, "the count of values is not the count of targets");
+    } else {
+        for (u32 i = 0; i < target_count; i++) {
+            u32 target = list_items(s, targets)[i];
+            u32 value = list_items(s, values)[i];
+            Operand left;
+            if (check_target(c, target, &left)) {
+                if (left.type == TYPE_INVALID) {
+                    Operand right = check_expression(c, value, TYPE_INVALID);
+                    convert_to(c, value, &right, type_default(types, right.type), "the value");
+                } else {
+                    check_value_of_type(c, value, left.type, "the value has the type");
+                }
+            }
+        }
+    }
+}
+
+static u32 label_entity_of(Checker *c, u32 label_node) {
+    u32 result = 0;
+    if (label_node != 0) {
+        Source *s = c->source;
+        result = entity_add(c, ENTITY_LABEL, token_text(s, s->node_tokens[label_node]), label_node);
+        c->program->node_entities[label_node] = result;
+    }
+    return result;
+}
+
+static void target_push(Checker *c, u32 node, u32 label_entity, bool is_loop) {
+    if (c->target_count == 256) fault_stop(__FILE__, __LINE__, "loops nest past 256");
+    c->targets[c->target_count].label_entity = label_entity;
+    c->targets[c->target_count].is_loop = is_loop;
+    c->target_nodes[c->target_count] = node;
+    c->target_count++;
+}
+
+static void check_branch(Checker *c, u32 node) {
+    Source *s = c->source;
+    Token_Kind kind = (Token_Kind)s->token_kinds[s->node_tokens[node]];
+    u32 label = s->node_a[node];
+    u32 found = 0xFFFFFFFFu;
+    Text label_name = label != 0 ? token_text(s, s->node_tokens[label]) : (Text){NULL, 0};
+    for (u32 i = c->target_count; i > 0 && found == 0xFFFFFFFFu; i--) {
+        Branch_Target *t = &c->targets[i - 1];
+        if (label != 0) {
+            if (t->label_entity != 0 && text_equal(c->program->entities.names[t->label_entity], label_name)) found = i - 1;
+        } else if (kind == TOKEN_BREAK || (kind == TOKEN_CONTINUE && t->is_loop) || (kind == TOKEN_FALLTHROUGH && !t->is_loop)) {
+            found = i - 1;
+        }
+    }
+    if (c->defer_depth > 0) {
+        error_at(c, node, "a defer runs at the end of its block: it holds no break, continue or fallthrough");
+    } else if (found == 0xFFFFFFFFu) {
+        if (label != 0) error_at(c, label, "no loop or switch around has this label");
+        else if (kind == TOKEN_FALLTHROUGH) error_at(c, node, "fallthrough is in a case of a switch");
+        else error_at(c, node, kind == TOKEN_BREAK ? "break is in a loop or a switch" : "continue is in a loop");
+    } else if (kind == TOKEN_CONTINUE && !c->targets[found].is_loop) {
+        error_at(c, node, "continue goes to a loop, and this label names a switch");
+    } else {
+        if (kind == TOKEN_BREAK) c->node_broken[c->target_nodes[found]] = 1;
+        c->program->node_entities[node] = c->target_nodes[found];
+    }
+}
+
+static void check_return(Checker *c, u32 node) {
+    Source *s = c->source;
+    Types *types = c->types;
+    u32 values = s->node_a[node];
+    u32 count = list_count(s, values);
+    u32 type = c->procedure_type;
+    u32 first = types->field_firsts[type] + types->field_counts[type];
+    u32 result_count = types->result_counts[type];
+    bool named = result_count > 0 && types->field_names[first].count > 0;
+    if (c->defer_depth > 0) {
+        error_at(c, node, "a defer holds no return");
+    } else if (count == 0 && result_count > 0 && !named) {
+        error_at(c, node, "this return needs a value for each result");
+    } else if (count == 1 && result_count > 1) {
+        // return f(): a call that gives each result.
+        Operand operand = check_expression(c, list_items(s, values)[0], TYPE_INVALID);
+        if (operand.mode != MODE_INVALID && (types->kinds[operand.type] != KIND_TUPLE || types->field_counts[operand.type] != result_count)) {
+            error_at(c, node, "this return needs a value for each result");
+        }
+    } else if (count != 0 && count != result_count) {
+        error_at(c, node, result_count == 0 ? "this procedure has no result, so its return gives no value" : "this return needs a value for each result");
+    } else {
+        for (u32 i = 0; i < count; i++) check_value_of_type(c, list_items(s, values)[i], types->field_types[first + i], "the value has the type");
+    }
+}
+
+static void check_if(Checker *c, u32 node) {
+    Source *s = c->source;
+    Constants *k = &c->program->constants;
+    u32 fields = s->node_a[node];
+    u32 init = record_field(s, fields, 0);
+    u32 condition = record_field(s, fields, 1);
+    u32 then_body = record_field(s, fields, 2);
+    u32 else_body = record_field(s, fields, 3);
+    bool is_when = s->token_kinds[s->node_tokens[node]] == TOKEN_WHEN;
+    u32 mark = c->local_count;
+    scope_open(c);
+    if (init != 0) {
+        if (is_when) error_at(c, init, "when has no init statement");
+        check_statement(c, init);
+    }
+    Operand operand = check_value_of_type(c, condition, TYPE_BOOL, "the condition has the type");
+    if (is_when) {
+        if (operand.mode != MODE_CONSTANT) {
+            if (operand.mode != MODE_INVALID) error_at(c, condition, "the condition of when is a constant");
+        } else if (k->integers[operand.constant].low != 0) {
+            check_statement(c, then_body);
+        } else if (else_body != 0) {
+            check_statement(c, else_body);
+        }
+    } else {
+        check_statement(c, then_body);
+        if (else_body != 0) check_statement(c, else_body);
+    }
+    scope_close(c, mark);
+}
+
+static void check_for(Checker *c, u32 node) {
+    Source *s = c->source;
+    u32 fields = s->node_a[node];
+    u32 init = record_field(s, fields, 0);
+    u32 condition = record_field(s, fields, 1);
+    u32 post = record_field(s, fields, 2);
+    u32 body = record_field(s, fields, 3);
+    u32 label = record_field(s, fields, 4);
+    u32 mark = c->local_count;
+    scope_open(c);
+    if (init != 0) check_statement(c, init);
+    if (condition != 0) check_value_of_type(c, condition, TYPE_BOOL, "the condition has the type");
+    if (post != 0) {
+        if (s->node_kinds[post] == NODE_DECLARATION) error_at(c, post, "the post statement of a loop declares nothing");
+        check_statement(c, post);
+    }
+    target_push(c, node, label_entity_of(c, label), true);
+    check_statement(c, body);
+    c->target_count--;
+    scope_close(c, mark);
+}
+
+static void check_range_for(Checker *c, u32 node) {
+    Source *s = c->source;
+    Types *types = c->types;
+    u32 fields = s->node_a[node];
+    u32 values = record_field(s, fields, 0);
+    u32 expression = record_field(s, fields, 1);
+    u32 body = record_field(s, fields, 2);
+    u32 label = record_field(s, fields, 3);
+    u32 flags = record_field(s, fields, 4);
+    u32 mark = c->local_count;
+    scope_open(c);
+    u32 value_types[2] = {TYPE_INVALID, TYPE_INVALID};
+    u32 value_count = list_count(s, values);
+    if (value_count > 2) error_at(c, node, "a range loop names a value and an index at most");
+    if (s->node_kinds[expression] == NODE_RANGE) {
+        // for i in a..<b: the integers of the range.
+        u32 low = s->node_a[expression];
+        u32 high = s->node_b[expression];
+        Operand a = check_expression(c, low, TYPE_INVALID);
+        Operand b = check_expression(c, high, a.mode != MODE_INVALID && !type_is_untyped(types, a.type) ? a.type : TYPE_INVALID);
+        if (a.mode != MODE_INVALID && b.mode != MODE_INVALID) {
+            u32 type = !type_is_untyped(types, a.type) ? a.type : !type_is_untyped(types, b.type) ? b.type : TYPE_INT;
+            convert_to(c, low, &a, type, "the start of the range");
+            convert_to(c, high, &b, type, "the end of the range");
+            if (!type_is_integer(types, type) && types->kinds[type] != KIND_ENUM) error_with_type(c, expression, "a range loop counts integers, not", type);
+            Operand range = {MODE_VALUE, type, 0};
+            record(c, expression, range);
+            value_types[0] = type;
+            value_types[1] = TYPE_INT;
+            if (s->token_kinds[s->node_tokens[expression]] == TOKEN_ELLIPSIS) error_at(c, expression, "a range is a..<b or a..=b");
+            if (value_count == 2) error_at(c, node, "a range of integers gives one value");
+        }
+    } else {
+        Operand operand = check_expression(c, expression, TYPE_INVALID);
+        if (operand.mode != MODE_INVALID) error_with_type(c, expression, "range loops over this type come with a later layer of the compiler", operand.type);
+    }
+    if (flags & LOOP_REFERENCE) error_at(c, node, "for &x comes with arrays and slices");
+    for (u32 i = 0; i < value_count && i < 2; i++) {
+        u32 name_node = list_items(s, values)[i];
+        u32 entity = local_variable(c, token_text(s, s->node_tokens[name_node]), name_node, value_types[i]);
+        c->program->node_entities[name_node] = entity;
+        scope_declare_local(c, entity, name_node);
+    }
+    target_push(c, node, label_entity_of(c, label), true);
+    check_statement(c, body);
+    c->target_count--;
+    scope_close(c, mark);
+}
+
+static void check_switch(Checker *c, u32 node) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Constants *k = &c->program->constants;
+    u32 fields = s->node_a[node];
+    u32 init = record_field(s, fields, 0);
+    u32 tag = record_field(s, fields, 1);
+    u32 clauses = record_field(s, fields, 2);
+    u32 label = record_field(s, fields, 3);
+    u32 flags = record_field(s, fields, 4);
+    u32 mark = c->local_count;
+    scope_open(c);
+    if (init != 0) check_statement(c, init);
+    u32 tag_type = TYPE_BOOL;
+    bool tag_ok = true;
+    if (flags & SWITCH_TYPE) {
+        error_at(c, node, "a switch on the type of a union comes with the unions of this compiler");
+        tag_ok = false;
+    } else if (tag != 0) {
+        Operand operand = check_expression(c, tag, TYPE_INVALID);
+        tag_ok = operand.mode != MODE_INVALID;
+        if (tag_ok) {
+            tag_type = type_default(types, operand.type);
+            convert_to(c, tag, &operand, tag_type, "the value of the switch");
+        }
+    }
+    target_push(c, node, label_entity_of(c, label), false);
+    u32 defaults = 0;
+    u32 clause_count = list_count(s, clauses);
+    // The constant values of the cases, to find one twice.
+    Temp scratch = scratch_begin(&c->arena, 1);
+    Int128 *seen = ARENA_PUSH_ARRAY(scratch.arena, Int128, 4096);
+    u32 seen_count = 0;
+    for (u32 i = 0; i < clause_count; i++) {
+        u32 clause = list_items(s, clauses)[i];
+        u32 expressions = s->node_a[clause];
+        u32 statements = s->node_b[clause];
+        if (list_count(s, expressions) == 0) {
+            defaults++;
+            if (defaults == 2) error_at(c, clause, "a switch has one default case");
+        }
+        for (u32 j = 0; j < list_count(s, expressions) && tag_ok; j++) {
+            u32 expression = list_items(s, expressions)[j];
+            if (s->node_kinds[expression] == NODE_RANGE) {
+                Operand low = check_value_of_type(c, s->node_a[expression], tag_type, "the start of the range has the type");
+                Operand high = check_value_of_type(c, s->node_b[expression], tag_type, "the end of the range has the type");
+                if (low.mode != MODE_INVALID && high.mode != MODE_INVALID) {
+                    if (low.mode != MODE_CONSTANT || high.mode != MODE_CONSTANT) error_at(c, expression, "a range of a case is two constants");
+                    Operand range = {MODE_VALUE, tag_type, 0};
+                    record(c, expression, range);
+                }
+            } else {
+                Operand value = check_value_of_type(c, expression, tag_type, "the value of the case has the type");
+                if (value.mode == MODE_CONSTANT && k->kinds[value.constant] == CONSTANT_INTEGER) {
+                    Int128 v = k->integers[value.constant];
+                    for (u32 m = 0; m < seen_count; m++) {
+                        if (int128_equal(seen[m], v)) error_at(c, expression, "another case has this value");
+                    }
+                    if (seen_count < 4096) seen[seen_count++] = v;
+                }
+            }
+        }
+        u32 clause_mark = c->local_count;
+        scope_open(c);
+        for (u32 j = 0; j < list_count(s, statements); j++) {
+            u32 statement = list_items(s, statements)[j];
+            bool is_fallthrough = s->node_kinds[statement] == NODE_BRANCH && s->token_kinds[s->node_tokens[statement]] == TOKEN_FALLTHROUGH;
+            if (is_fallthrough && (j + 1 != list_count(s, statements) || i + 1 == clause_count)) {
+                error_at(c, statement, "fallthrough ends a case that another case follows");
+            }
+            check_statement(c, statement);
+        }
+        scope_close(c, clause_mark);
+    }
+    scratch_end(scratch);
+    c->target_count--;
+    scope_close(c, mark);
+}
+
+// A statement after which the code of its block does not go on.
+static bool terminates(Checker *c, u32 node) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Constants *k = &c->program->constants;
+    bool result = false;
+    if (node != 0) {
+        switch ((Node_Kind)s->node_kinds[node]) {
+        case NODE_RETURN:
+            result = true;
+            break;
+        case NODE_BLOCK: {
+            u32 list = s->node_a[node];
+            u32 count = list_count(s, list);
+            result = count > 0 && terminates(c, list_items(s, list)[count - 1]);
+            break;
+        }
+        case NODE_EXPRESSION_STATEMENT: {
+            u32 call = s->node_a[node];
+            if (s->node_kinds[call] == NODE_CALL) {
+                u32 callee = s->node_a[call];
+                u32 entity = c->program->node_entities[callee];
+                Entities *e = &c->program->entities;
+                if (c->program->node_modes[callee] == MODE_BUILTIN) {
+                    Builtin builtin = (Builtin)e->procedures[entity];
+                    result = builtin == BUILTIN_PANIC || builtin == BUILTIN_UNREACHABLE;
+                } else {
+                    u32 type = c->program->node_types[callee];
+                    result = types->kinds[type] == KIND_PROCEDURE && (types->flags[type] & TYPE_FLAG_DIVERGING);
+                }
+            }
+            break;
+        }
+        case NODE_IF: {
+            u32 fields = s->node_a[node];
+            u32 condition = record_field(s, fields, 1);
+            u32 else_body = record_field(s, fields, 3);
+            bool is_when = s->token_kinds[s->node_tokens[node]] == TOKEN_WHEN;
+            if (is_when && c->program->node_modes[condition] == MODE_CONSTANT) {
+                bool taken = k->integers[c->program->node_constants[condition]].low != 0;
+                result = taken ? terminates(c, record_field(s, fields, 2)) : terminates(c, else_body);
+            } else {
+                result = else_body != 0 && terminates(c, record_field(s, fields, 2)) && terminates(c, else_body);
+            }
+            break;
+        }
+        case NODE_FOR:
+            result = record_field(s, s->node_a[node], 1) == 0 && !c->node_broken[node];
+            break;
+        case NODE_SWITCH: {
+            u32 clauses = record_field(s, s->node_a[node], 2);
+            bool has_default = false;
+            bool all = !c->node_broken[node];
+            for (u32 i = 0; i < list_count(s, clauses); i++) {
+                u32 clause = list_items(s, clauses)[i];
+                u32 statements = s->node_b[clause];
+                u32 count = list_count(s, statements);
+                if (list_count(s, s->node_a[clause]) == 0) has_default = true;
+                u32 last = count > 0 ? list_items(s, statements)[count - 1] : 0;
+                bool falls = last != 0 && s->node_kinds[last] == NODE_BRANCH && s->token_kinds[s->node_tokens[last]] == TOKEN_FALLTHROUGH;
+                if (!falls && !terminates(c, last)) all = false;
+            }
+            result = has_default && all;
+            break;
+        }
+        case NODE_TAGGED:
+            result = terminates(c, s->node_a[node]);
+            break;
+        default:
+            break;
+        }
+    }
+    return result;
+}
+
+static void check_statement(Checker *c, u32 node) {
+    Source *s = c->source;
+    switch ((Node_Kind)s->node_kinds[node]) {
+    case NODE_EXPRESSION_STATEMENT: {
+        u32 expression = s->node_a[node];
+        Node_Kind kind = (Node_Kind)s->node_kinds[expression];
+        Operand operand = check_expression(c, expression, TYPE_INVALID);
+        if (kind != NODE_CALL && kind != NODE_DIRECTIVE && kind != NODE_OR_RETURN && operand.mode != MODE_INVALID) {
+            error_at(c, expression, "this value is not used: a statement is a call, an assignment or a declaration");
+        } else if (kind == NODE_CALL && operand.mode == MODE_TYPE) {
+            error_at(c, expression, "this conversion is not used");
+        }
+        break;
+    }
+    case NODE_DECLARATION: check_local_declaration(c, node); break;
+    case NODE_ASSIGN: check_assign(c, node); break;
+    case NODE_BLOCK: {
+        u32 mark = c->local_count;
+        scope_open(c);
+        u32 label = s->node_b[node];
+        if (label != 0) target_push(c, node, label_entity_of(c, label), false);
+        check_statement_list(c, s->node_a[node]);
+        if (label != 0) c->target_count--;
+        scope_close(c, mark);
+        break;
+    }
+    case NODE_IF: check_if(c, node); break;
+    case NODE_FOR: check_for(c, node); break;
+    case NODE_RANGE_FOR: check_range_for(c, node); break;
+    case NODE_SWITCH: check_switch(c, node); break;
+    case NODE_DEFER:
+        c->defer_depth++;
+        check_statement(c, s->node_a[node]);
+        c->defer_depth--;
+        break;
+    case NODE_RETURN: check_return(c, node); break;
+    case NODE_BRANCH: check_branch(c, node); break;
+    case NODE_TAGGED: check_statement(c, s->node_a[node]); break;
+    case NODE_USING: error_at(c, node, "using comes with records in this compiler"); break;
+    case NODE_PUSH_CONTEXT: error_at(c, node, "push_context comes with the context of this compiler"); break;
+    default: error_at(c, node, "this statement comes with a later layer of the compiler"); break;
+    }
+}
+
+void check_procedure_body(Checker *c, u32 procedure) {
+    Program *program = c->program;
+    Source *s = c->source;
+    Types *types = c->types;
+    c->procedure_done[procedure] = 1;
+    // A body can come inside another: save the state of the outer one.
+    u32 saved_procedure = c->procedure;
+    u32 saved_type = c->procedure_type;
+    u32 saved_first_local = c->procedure_first_local;
+    u32 saved_target_count = c->target_count;
+    u32 saved_defer_depth = c->defer_depth;
+    u32 mark = c->local_count;
+    c->procedure = procedure;
+    c->procedure_type = program->procedure_types[procedure];
+    c->procedure_first_local = c->local_count;
+    c->target_count = 0;
+    c->defer_depth = 0;
+    scope_open(c);
+    program->procedure_entity_firsts[procedure] = program->entities.count;
+
+    u32 node = program->procedure_nodes[procedure];
+    u32 type_node = s->node_a[node];
+    u32 body = record_field(s, s->node_b[node], 0);
+    u32 type = c->procedure_type;
+    u32 first = types->field_firsts[type];
+    u32 count = types->field_counts[type] + types->result_counts[type];
+    for (u32 i = 0; i < count; i++) {
+        Text name = types->field_names[first + i];
+        if (name.count > 0) {
+            u32 entity = local_variable(c, name, type_node, types->field_types[first + i]);
+            program->entities.flags[entity] |= i < types->field_counts[type] ? ENTITY_PARAMETER : ENTITY_RESULT;
+            program->entities.value_indexes[entity] = i;
+            scope_declare_local(c, entity, type_node);
+        }
+    }
+    check_statement_list(c, s->node_a[body]);
+    if (types->result_counts[type] > 0 && !terminates(c, body)) {
+        error_at(c, body, "the procedure has a result, so its body must end with a return");
+    }
+
+    program->procedure_entity_ends[procedure] = program->entities.count;
+    scope_close(c, mark);
+    c->procedure = saved_procedure;
+    c->procedure_type = saved_type;
+    c->procedure_first_local = saved_first_local;
+    c->target_count = saved_target_count;
+    c->defer_depth = saved_defer_depth;
+}

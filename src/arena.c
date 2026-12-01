@@ -5,6 +5,7 @@ bool arena_create(Arena *arena, u64 reserved) {
     arena->base = system_reserve(reserved);
     arena->used = 0;
     arena->reserved = reserved;
+    arena->touched = 0;
     return arena->base != NULL;
 }
 
@@ -25,8 +26,53 @@ void *arena_push(Arena *arena, u64 size, u64 alignment) {
     if (start + size > arena->reserved) fault_stop(__FILE__, __LINE__, "an arena is full");
     arena->used = start + size;
     u8 *memory = arena->base + start;
-    memset(memory, 0, size);
+    // Only the bytes that an earlier push gave are set to zero again: a large
+    // table that a phase reserves costs nothing until it is written.
+    if (start < arena->touched) {
+        u64 end = start + size < arena->touched ? start + size : arena->touched;
+        memset(memory, 0, end - start);
+    }
+    if (start + size > arena->touched) arena->touched = start + size;
     return memory;
+}
+
+Temp temp_begin(Arena *arena) {
+    Temp result = {arena, arena->used};
+    return result;
+}
+
+void temp_end(Temp temp) {
+    temp.arena->used = temp.used;
+}
+
+static Thread_Context *selected_context;
+
+bool thread_context_create(Thread_Context *context) {
+    bool result = true;
+    for (u32 i = 0; i < SCRATCH_COUNT; i++) {
+        if (!arena_create(&context->scratch[i], (u64)1 << 36)) result = false;
+    }
+    return result;
+}
+
+void thread_context_select(Thread_Context *context) {
+    selected_context = context;
+}
+
+Temp scratch_begin(Arena **conflicts, u32 conflict_count) {
+    ASSERT(selected_context != NULL);
+    Arena *chosen = NULL;
+    for (u32 i = 0; i < SCRATCH_COUNT && chosen == NULL; i++) {
+        Arena *candidate = &selected_context->scratch[i];
+        bool conflicting = false;
+        for (u32 j = 0; j < conflict_count; j++) {
+            if (conflicts[j] == candidate) conflicting = true;
+        }
+        if (!conflicting) chosen = candidate;
+    }
+    ASSERT(chosen != NULL);
+    Temp result = temp_begin(chosen);
+    return result;
 }
 
 void u32_array_push(Arena *arena, U32_Array *array, u32 value) {

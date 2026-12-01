@@ -22,7 +22,12 @@ void *memmove(void *destination, const void *source, u64 count) {
 
 void *memset(void *destination, int value, u64 count) {
     u8 *to = destination;
-    for (u64 i = 0; i < count; i++) to[i] = (u8)value;
+    u64 i = 0;
+    // Eight bytes at a time where the address allows it.
+    u64 word = (u64)(u8)value * 0x0101010101010101u;
+    while (i < count && ((u64)(to + i) & 7) != 0) to[i++] = (u8)value;
+    for (; i + 8 <= count; i += 8) *(u64 *)(to + i) = word;
+    for (; i < count; i++) to[i] = (u8)value;
     return destination;
 }
 

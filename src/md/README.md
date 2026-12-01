@@ -25,7 +25,7 @@ The compiler is written in C that chibicc compiles, targets x86-64 only, and giv
 - **The report of the translator decides the language.** It counts each construct of modus before the first code of the compiler ([infrastructure/translator.md](infrastructure/translator.md)).
 - **One writer of the module format.** The compiler in C writes no format: it gives code and facts. The writer of modus, translated to formula and run by the build program, writes the module file. On Linux, an ELF wrapper maps the same module ([infrastructure/outputs.md](infrastructure/outputs.md)).
 - **The layout of each type is the layout of Odin**, so the records at the borders of modus keep their bytes after the translation.
-- **No self-hosting.** The compiler stays in C, so the chain of the bootstrap stays short ([infrastructure/bootstrap.md](infrastructure/bootstrap.md)).
+- **C first, then formula.** The compiler is written in C, the stage that chibicc builds in the chain of modus; the rewrite in formula comes when the C compiler is a stable base with a clean path through the lexicons of modus ([infrastructure/bootstrap.md](infrastructure/bootstrap.md)).
 
 ## File Index
 

@@ -1,8 +1,14 @@
-// Instruction selection, register allocation and encoding for x86-64.
-// This layer has one block for each procedure, so the linear scan is one
-// walk over the instructions: a value takes a register at its definition and
-// gives it back after its last use.
+// The backend for x86-64 of the debug mode: liveness on the SSA IR, a linear
+// scan over one interval for each value with no splitting, then the code of
+// each instruction through the scratch registers.
+//
+// The registers: rbx, r12 to r15 are callee-saved and rsi, rdi, r8, r9 are
+// caller-saved; these nine hold values. rax, rcx, rdx, r10 and r11 are the
+// scratch registers of the code of each instruction, so no value lives in
+// them and a division, a shift or a parallel move needs no care.
 #include "ir.h"
+
+Ir_Type ir_type_of(Types *types, u32 type);
 
 enum {
     RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7,
@@ -10,21 +16,65 @@ enum {
     NO_REGISTER = 0xFF,
 };
 
-static const u8 parameter_registers[PARAMETER_MOST] = {RDI, RSI, RDX, RCX, R8, R9};
+#define NO_BLOCK 0xFFFFFFFFu
 
-// The registers that a procedure with no call can use with no save: the
-// caller-saved registers of System V.
-static const u8 free_order[] = {RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11};
+static const u8 argument_registers[6] = {RDI, RSI, RDX, RCX, R8, R9};
+static const u8 caller_saved[4] = {RSI, RDI, R8, R9};
+static const u8 callee_saved[5] = {RBX, R12, R13, R14, R15};
+
+// The place of a value: a register, or a slot of the frame below rbp.
+typedef struct Location {
+    u8 reg;
+    i32 offset;
+} Location;
+
+typedef struct Patch {
+    u32 at;     // the offset of the rel32 in the code
+    u32 target; // a block, or a procedure for a call
+} Patch;
 
 typedef struct Emitter {
-    u8 *bytes;
-    u32 count;
-    u32 capacity;
+    Arena *code;
+    Arena *arena;              // for the list of calls, which outlives each procedure
+    U32_Array call_offsets;    // pairs: offset of a rel32, procedure
 } Emitter;
 
+typedef struct Generator {
+    Program *program;
+    Ir *ir;
+    Arena *arena;
+    Emitter *e;
+
+    u32 *order;          // the blocks in reverse postorder
+    u32 order_count;
+    u32 *block_starts;   // positions
+    u32 *block_ends;
+    u32 *positions;      // of each value
+    u32 *interval_starts;
+    u32 *interval_ends;
+    Location *locations;
+    u32 frame_size;      // below the saved registers
+    u32 saved_count;
+    u8 saved[5];
+
+    u32 *block_offsets;  // in the code
+    Patch *patches;
+    u32 patch_count;
+    u32 patch_capacity;
+} Generator;
+
+// The encoder.
+static u8 *code_at(Emitter *e, u32 offset) {
+    return e->code->base + offset;
+}
+
+static u32 code_offset(Emitter *e) {
+    return (u32)e->code->used;
+}
+
 static void emit(Emitter *e, u8 byte) {
-    ASSERT(e->count < e->capacity);
-    e->bytes[e->count++] = byte;
+    u8 *p = arena_push(e->code, 1, 1);
+    *p = byte;
 }
 
 static void emit_u32(Emitter *e, u32 value) {
@@ -35,188 +85,980 @@ static void emit_u64(Emitter *e, u64 value) {
     for (u32 i = 0; i < 8; i++) emit(e, (u8)(value >> (8 * i)));
 }
 
-// An instruction "op r/m64, r64" with both operands registers.
-static void emit_register_register(Emitter *e, u8 opcode, u8 destination, u8 source) {
-    emit(e, (u8)(0x48 | ((source >> 3) << 2) | (destination >> 3)));
+static void rex(Emitter *e, bool wide, u8 reg, u8 index, u8 base, bool force) {
+    u8 value = (u8)(0x40 | (wide ? 8 : 0) | ((reg >> 3) << 2) | ((index >> 3) << 1) | (base >> 3));
+    if (value != 0x40 || force) emit(e, value);
+}
+
+// ModRM with a memory operand [base + displacement].
+static void memory_operand(Emitter *e, u8 reg, u8 base, i32 displacement) {
+    u8 low = base & 7;
+    if (displacement == 0 && low != 5) {
+        emit(e, (u8)(((reg & 7) << 3) | low));
+        if (low == 4) emit(e, 0x24);
+    } else if (displacement >= -128 && displacement <= 127) {
+        emit(e, (u8)(0x40 | ((reg & 7) << 3) | low));
+        if (low == 4) emit(e, 0x24);
+        emit(e, (u8)displacement);
+    } else {
+        emit(e, (u8)(0x80 | ((reg & 7) << 3) | low));
+        if (low == 4) emit(e, 0x24);
+        emit_u32(e, (u32)displacement);
+    }
+}
+
+// op r/m64, r64 with two registers.
+static void register_register(Emitter *e, u8 opcode, u8 destination, u8 source) {
+    rex(e, true, source, 0, destination, false);
     emit(e, opcode);
     emit(e, (u8)(0xC0 | ((source & 7) << 3) | (destination & 7)));
 }
 
-static void emit_move(Emitter *e, u8 destination, u8 source) {
-    if (destination != source) emit_register_register(e, 0x89, destination, source);
+static void move(Emitter *e, u8 destination, u8 source) {
+    if (destination != source) register_register(e, 0x89, destination, source);
 }
 
-static void emit_move_constant(Emitter *e, u8 destination, i64 value) {
-    if (value >= 0 && value <= 0xFFFFFFFF) {
-        // mov r32, imm32 clears the high half: the shortest form.
-        if (destination >= 8) emit(e, 0x41);
+static void move_constant(Emitter *e, u8 destination, i64 value) {
+    if (value == 0) {
+        rex(e, false, destination, 0, destination, false);
+        emit(e, 0x31);
+        emit(e, (u8)(0xC0 | ((destination & 7) << 3) | (destination & 7)));
+    } else if (value > 0 && value <= 0xFFFFFFFF) {
+        rex(e, false, 0, 0, destination, false);
         emit(e, (u8)(0xB8 + (destination & 7)));
         emit_u32(e, (u32)value);
     } else if (value >= -0x80000000L && value < 0) {
-        emit(e, (u8)(0x48 | (destination >> 3)));
+        rex(e, true, 0, 0, destination, false);
         emit(e, 0xC7);
         emit(e, (u8)(0xC0 | (destination & 7)));
         emit_u32(e, (u32)value);
     } else {
-        emit(e, (u8)(0x48 | (destination >> 3)));
+        rex(e, true, 0, 0, destination, false);
         emit(e, (u8)(0xB8 + (destination & 7)));
         emit_u64(e, (u64)value);
     }
 }
 
-static void emit_multiply(Emitter *e, u8 destination, u8 source) {
-    emit(e, (u8)(0x48 | ((destination >> 3) << 2) | (source >> 3)));
-    emit(e, 0x0F);
-    emit(e, 0xAF);
-    emit(e, (u8)(0xC0 | ((destination & 7) << 3) | (source & 7)));
+static void load_frame(Emitter *e, u8 destination, i32 offset) {
+    rex(e, true, destination, 0, RBP, false);
+    emit(e, 0x8B);
+    memory_operand(e, destination, RBP, offset);
 }
 
-static void emit_negate(Emitter *e, u8 destination) {
-    emit(e, (u8)(0x48 | (destination >> 3)));
-    emit(e, 0xF7);
-    emit(e, (u8)(0xC0 | (3 << 3) | (destination & 7)));
+static void store_frame(Emitter *e, i32 offset, u8 source) {
+    rex(e, true, source, 0, RBP, false);
+    emit(e, 0x89);
+    memory_operand(e, source, RBP, offset);
 }
 
-typedef struct Allocator {
-    u8 *register_of;   // for each value
-    u32 *last_use;     // for each value
-    u32 holder[16];    // for each register: the value, or IR_NO_VALUE
-} Allocator;
+static void lea_frame(Emitter *e, u8 destination, i32 offset) {
+    rex(e, true, destination, 0, RBP, false);
+    emit(e, 0x8D);
+    memory_operand(e, destination, RBP, offset);
+}
 
-static u8 register_take(Allocator *a, u32 value) {
-    for (u32 i = 0; i < COUNT_OF(free_order); i++) {
-        u8 r = free_order[i];
-        if (a->holder[r] == IR_NO_VALUE) {
-            a->holder[r] = value;
-            a->register_of[value] = r;
-            return r;
+// A value in a register is extended to 64 bits by its type.
+static void canonical(Emitter *e, u8 reg, Ir_Type type) {
+    switch (type) {
+    case IR_S8: rex(e, true, reg, 0, reg, false); emit(e, 0x0F); emit(e, 0xBE); emit(e, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7))); break;
+    case IR_U8: rex(e, false, reg, 0, reg, reg >= 4); emit(e, 0x0F); emit(e, 0xB6); emit(e, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7))); break;
+    case IR_S16: rex(e, true, reg, 0, reg, false); emit(e, 0x0F); emit(e, 0xBF); emit(e, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7))); break;
+    case IR_U16: rex(e, false, reg, 0, reg, false); emit(e, 0x0F); emit(e, 0xB7); emit(e, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7))); break;
+    case IR_S32: rex(e, true, reg, 0, reg, false); emit(e, 0x63); emit(e, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7))); break;
+    case IR_U32: rex(e, false, reg, 0, reg, false); emit(e, 0x89); emit(e, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7))); break;
+    default: break;
+    }
+}
+
+static void push(Emitter *e, u8 reg) {
+    rex(e, false, 0, 0, reg, false);
+    emit(e, (u8)(0x50 + (reg & 7)));
+}
+
+static void pop(Emitter *e, u8 reg) {
+    rex(e, false, 0, 0, reg, false);
+    emit(e, (u8)(0x58 + (reg & 7)));
+}
+
+// Gives the value in the register.
+static void load_value(Generator *g, u8 reg, u32 value) {
+    Ir *ir = g->ir;
+    Emitter *e = g->e;
+    Ir_Op op = (Ir_Op)ir->ops[value];
+    if (op == IR_CONSTANT) {
+        move_constant(e, reg, ir->constants[value]);
+    } else if (op == IR_SLOT) {
+        lea_frame(e, reg, g->locations[value].offset);
+    } else if (g->locations[value].reg != NO_REGISTER) {
+        move(e, reg, g->locations[value].reg);
+    } else {
+        load_frame(e, reg, g->locations[value].offset);
+    }
+}
+
+static void store_value(Generator *g, u32 value, u8 reg) {
+    Location location = g->locations[value];
+    if (location.reg != NO_REGISTER) move(g->e, location.reg, reg);
+    else if (location.offset != 0) store_frame(g->e, location.offset, reg);
+}
+
+// A parallel move: each destination takes the value that its source held
+// before any of the moves. A source is a value; a destination is a register
+// or a slot. A cycle of registers breaks through r11.
+typedef struct Move {
+    Location destination;
+    u32 value;     // the source value
+    u8 from_reg;   // the register of the source, or NO_REGISTER
+    bool done;
+} Move;
+
+static bool location_equal(Location a, Location b) {
+    return a.reg == b.reg && (a.reg != NO_REGISTER || a.offset == b.offset);
+}
+
+static void move_to(Generator *g, Location destination, u8 source_reg) {
+    if (destination.reg != NO_REGISTER) move(g->e, destination.reg, source_reg);
+    else store_frame(g->e, destination.offset, source_reg);
+}
+
+// A scratch register that no pending move reads or writes.
+static u8 free_temporary(Move *moves, u32 count) {
+    static const u8 candidates[5] = {R11, R10, RAX, RCX, RDX};
+    u8 result = NO_REGISTER;
+    for (u32 c = 0; c < 5 && result == NO_REGISTER; c++) {
+        bool busy = false;
+        for (u32 j = 0; j < count && !busy; j++) {
+            if (moves[j].done) continue;
+            if (moves[j].from_reg == candidates[c] || moves[j].destination.reg == candidates[c]) busy = true;
         }
+        if (!busy) result = candidates[c];
     }
-    return NO_REGISTER;
+    ASSERT(result != NO_REGISTER);
+    return result;
 }
 
-static void release_if_last(Allocator *a, u32 value, u32 at) {
-    if (value != IR_NO_VALUE && a->last_use[value] == at && a->register_of[value] != NO_REGISTER) {
-        a->holder[a->register_of[value]] = IR_NO_VALUE;
+static void parallel_move(Generator *g, Move *moves, u32 count) {
+    Emitter *e = g->e;
+    u32 remaining = 0;
+    for (u32 i = 0; i < count; i++) {
+        moves[i].done = false;
+        Location source = {moves[i].from_reg, 0};
+        if (moves[i].from_reg == NO_REGISTER && g->ir->ops[moves[i].value] != IR_CONSTANT && g->ir->ops[moves[i].value] != IR_SLOT) {
+            source = g->locations[moves[i].value];
+            if (source.reg != NO_REGISTER) moves[i].from_reg = source.reg;
+        }
+        if (moves[i].from_reg != NO_REGISTER && location_equal(moves[i].destination, (Location){moves[i].from_reg, 0})) moves[i].done = true;
+        else if (moves[i].from_reg == NO_REGISTER && source.reg == NO_REGISTER && source.offset != 0 && location_equal(moves[i].destination, source)) moves[i].done = true;
+        if (!moves[i].done) remaining++;
     }
-}
-
-static bool generate_procedure(Arena *scratch, Program *program, u32 procedure, Emitter *e) {
-    Ir ir;
-    lower(scratch, program, procedure, &ir);
-
-    Allocator a;
-    a.register_of = ARENA_PUSH_ARRAY(scratch, u8, ir.count);
-    a.last_use = ARENA_PUSH_ARRAY(scratch, u32, ir.count);
-    for (u32 r = 0; r < 16; r++) a.holder[r] = IR_NO_VALUE;
-    for (u32 v = 0; v < ir.count; v++) {
-        a.register_of[v] = NO_REGISTER;
-        a.last_use[v] = IR_NO_VALUE;
-    }
-    for (u32 i = 0; i < ir.count; i++) {
-        if (ir.ops[i] == IR_PARAMETER || ir.ops[i] == IR_CONSTANT) continue;
-        if (ir.a[i] != IR_NO_VALUE) a.last_use[ir.a[i]] = i;
-        if (ir.b[i] != IR_NO_VALUE) a.last_use[ir.b[i]] = i;
-    }
-
-    for (u32 i = 0; i < ir.count; i++) {
-        Ir_Op op = (Ir_Op)ir.ops[i];
-        u32 x = ir.a[i];
-        u32 y = ir.b[i];
-        switch (op) {
-        case IR_PARAMETER: {
-            // A parameter arrives in its register of System V.
-            u8 r = parameter_registers[x];
-            if (a.last_use[i] != IR_NO_VALUE) {
-                a.holder[r] = i;
-                a.register_of[i] = r;
+    while (remaining > 0) {
+        bool progress = false;
+        for (u32 i = 0; i < count; i++) {
+            if (moves[i].done) continue;
+            // A destination that another pending move still reads must wait.
+            bool blocked = false;
+            for (u32 j = 0; j < count && !blocked; j++) {
+                if (j == i || moves[j].done) continue;
+                if (moves[i].destination.reg != NO_REGISTER && moves[j].from_reg == moves[i].destination.reg) blocked = true;
+                if (moves[i].destination.reg == NO_REGISTER && moves[j].from_reg == NO_REGISTER) {
+                    Location other = g->locations[moves[j].value];
+                    bool is_frame = g->ir->ops[moves[j].value] != IR_CONSTANT && g->ir->ops[moves[j].value] != IR_SLOT && other.reg == NO_REGISTER;
+                    if (is_frame && other.offset == moves[i].destination.offset) blocked = true;
+                }
             }
-            break;
-        }
-        case IR_CONSTANT: {
-            if (a.last_use[i] == IR_NO_VALUE) break;
-            u8 r = register_take(&a, i);
-            if (r == NO_REGISTER) return false;
-            emit_move_constant(e, r, ir.constants[i]);
-            break;
-        }
-        case IR_ADD:
-        case IR_SUBTRACT:
-        case IR_MULTIPLY: {
-            // Two-address form: the result takes the register of an operand
-            // that dies here, or a new one with a copy of the left operand.
-            bool commutes = op != IR_SUBTRACT;
-            if (commutes && a.last_use[y] == i && a.last_use[x] != i) {
-                u32 swap = x;
-                x = y;
-                y = swap;
+            if (!blocked) {
+                if (moves[i].from_reg != NO_REGISTER) {
+                    move_to(g, moves[i].destination, moves[i].from_reg);
+                } else if (moves[i].destination.reg != NO_REGISTER) {
+                    load_value(g, moves[i].destination.reg, moves[i].value);
+                } else {
+                    moves[i].done = true;
+                    u8 temporary = free_temporary(moves, count);
+                    moves[i].done = false;
+                    load_value(g, temporary, moves[i].value);
+                    move_to(g, moves[i].destination, temporary);
+                }
+                moves[i].done = true;
+                remaining--;
+                progress = true;
             }
-            u8 left = a.register_of[x];
-            u8 right = a.register_of[y];
-            u8 r;
-            if (a.last_use[x] == i && x != y) {
-                r = left;
-                a.holder[r] = i;
-                a.register_of[i] = r;
+        }
+        if (!progress) {
+            // A cycle: the source of the first pending move goes to a scratch
+            // register, and each move that reads it reads the copy.
+            u32 i = 0;
+            while (moves[i].done) i++;
+            u8 temporary = free_temporary(moves, count);
+            if (moves[i].from_reg != NO_REGISTER) {
+                u8 held = moves[i].from_reg;
+                move(e, temporary, held);
+                for (u32 j = 0; j < count; j++) {
+                    if (!moves[j].done && moves[j].from_reg == held) moves[j].from_reg = temporary;
+                }
             } else {
-                r = register_take(&a, i);
-                if (r == NO_REGISTER) return false;
-                emit_move(e, r, left);
+                u32 value = moves[i].value;
+                load_value(g, temporary, value);
+                for (u32 j = 0; j < count; j++) {
+                    if (!moves[j].done && moves[j].from_reg == NO_REGISTER && moves[j].value == value) moves[j].from_reg = temporary;
+                }
             }
-            if (op == IR_ADD) emit_register_register(e, 0x01, r, right);
-            if (op == IR_SUBTRACT) emit_register_register(e, 0x29, r, right);
-            if (op == IR_MULTIPLY) emit_multiply(e, r, right);
-            if (y != x) release_if_last(&a, y, i);
-            if (a.last_use[i] == IR_NO_VALUE) a.holder[r] = IR_NO_VALUE;
-            if (x == y && a.last_use[x] == i && a.register_of[x] != r) a.holder[a.register_of[x]] = IR_NO_VALUE;
-            break;
-        }
-        case IR_NEGATE: {
-            u8 operand = a.register_of[x];
-            u8 r;
-            if (a.last_use[x] == i) {
-                r = operand;
-                a.holder[r] = i;
-                a.register_of[i] = r;
-            } else {
-                r = register_take(&a, i);
-                if (r == NO_REGISTER) return false;
-                emit_move(e, r, operand);
-            }
-            emit_negate(e, r);
-            break;
-        }
-        case IR_RETURN:
-            if (x != IR_NO_VALUE) emit_move(e, RAX, a.register_of[x]);
-            emit(e, 0xC3);
-            break;
         }
     }
-    return true;
 }
 
-bool generate(Arena *arena, Arena *scratch, Program *program) {
-    Source *s = &program->source;
-    // No instruction of this layer is longer than 10 bytes, and each node
-    // gives two at most.
-    Emitter e = {0};
-    e.capacity = (s->node_count + PARAMETER_MOST + 2) * 2 * 10 + 16;
-    e.bytes = ARENA_PUSH_ARRAY(arena, u8, e.capacity);
-    program->code_starts = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count);
-    program->code_ends = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count);
-    for (u32 i = 0; i < program->procedure_count; i++) {
-        program->code_starts[i] = e.count;
-        u64 mark = scratch->used;
-        bool done = generate_procedure(scratch, program, i, &e);
-        scratch->used = mark;
-        if (!done) {
-            source_error(s, s->token_starts[s->node_tokens[program->procedure_nodes[i]]],
-                         "this procedure needs more than 9 registers at once: this layer of the compiler does not spill");
-            return false;
-        }
-        program->code_ends[i] = e.count;
+static void patch_add(Generator *g, u32 at, u32 target) {
+    if (g->patch_count == g->patch_capacity) fault_stop(__FILE__, __LINE__, "the jumps of a procedure passed their bound");
+    g->patches[g->patch_count].at = at;
+    g->patches[g->patch_count].target = target;
+    g->patch_count++;
+}
+
+static void jump_to(Generator *g, u32 block) {
+    emit(g->e, 0xE9);
+    patch_add(g, code_offset(g->e), block);
+    emit_u32(g->e, 0);
+}
+
+static void jump_if(Generator *g, u8 condition, u32 block) {
+    emit(g->e, 0x0F);
+    emit(g->e, (u8)(0x80 | condition));
+    patch_add(g, code_offset(g->e), block);
+    emit_u32(g->e, 0);
+}
+
+// A short forward jump inside the code of one instruction: gives the place of its byte.
+static u32 short_jump(Emitter *e, u8 opcode) {
+    emit(e, opcode);
+    emit(e, 0);
+    return code_offset(e) - 1;
+}
+
+static void short_land(Emitter *e, u32 at) {
+    *code_at(e, at) = (u8)(code_offset(e) - (at + 1));
+}
+
+enum {
+    CONDITION_BELOW = 0x2, CONDITION_ABOVE_EQUAL = 0x3, CONDITION_EQUAL = 0x4, CONDITION_NOT_EQUAL = 0x5,
+    CONDITION_BELOW_EQUAL = 0x6, CONDITION_ABOVE = 0x7, CONDITION_LESS = 0xC, CONDITION_GREATER_EQUAL = 0xD,
+    CONDITION_LESS_EQUAL = 0xE, CONDITION_GREATER = 0xF,
+};
+
+static u8 condition_of(Ir_Op op, bool is_signed) {
+    u8 result = CONDITION_EQUAL;
+    switch (op) {
+    case IR_EQUAL: result = CONDITION_EQUAL; break;
+    case IR_NOT_EQUAL: result = CONDITION_NOT_EQUAL; break;
+    case IR_LESS: result = is_signed ? CONDITION_LESS : CONDITION_BELOW; break;
+    case IR_LESS_EQUAL: result = is_signed ? CONDITION_LESS_EQUAL : CONDITION_BELOW_EQUAL; break;
+    case IR_GREATER: result = is_signed ? CONDITION_GREATER : CONDITION_ABOVE; break;
+    case IR_GREATER_EQUAL: result = is_signed ? CONDITION_GREATER_EQUAL : CONDITION_ABOVE_EQUAL; break;
+    default: break;
     }
-    program->code = e.bytes;
-    program->code_size = e.count;
-    return true;
+    return result;
+}
+
+static void epilogue(Generator *g) {
+    Emitter *e = g->e;
+    if (g->saved_count > 0) {
+        // rsp back to the saved registers: lea rsp, [rbp - 8 * count]
+        rex(e, true, RSP, 0, RBP, false);
+        emit(e, 0x8D);
+        memory_operand(e, RSP, RBP, -(i32)(8 * g->saved_count));
+        for (u32 i = g->saved_count; i > 0; i--) pop(e, g->saved[i - 1]);
+    } else {
+        move(e, RSP, RBP);
+    }
+    pop(e, RBP);
+    emit(e, 0xC3);
+}
+
+static void emit_instruction(Generator *g, u32 v, u32 next_block) {
+    Ir *ir = g->ir;
+    Emitter *e = g->e;
+    Ir_Op op = (Ir_Op)ir->ops[v];
+    Ir_Type type = (Ir_Type)ir->types[v];
+    bool is_signed = ir->b2[v] != 0;
+    switch (op) {
+    case IR_PARAMETER:
+    case IR_PHI:
+    case IR_NOP:
+    case IR_CONSTANT:
+    case IR_SLOT:
+        // Placed by the entry, by the moves of the edges, or where used.
+        break;
+    case IR_ADD:
+    case IR_SUBTRACT:
+    case IR_AND:
+    case IR_OR:
+    case IR_XOR: {
+        load_value(g, RAX, ir->a[v]);
+        load_value(g, RCX, ir->b[v]);
+        u8 opcode = op == IR_ADD ? 0x01 : op == IR_SUBTRACT ? 0x29 : op == IR_AND ? 0x21 : op == IR_OR ? 0x09 : 0x31;
+        register_register(e, opcode, RAX, RCX);
+        canonical(e, RAX, type);
+        store_value(g, v, RAX);
+        break;
+    }
+    case IR_MULTIPLY:
+        load_value(g, RAX, ir->a[v]);
+        load_value(g, RCX, ir->b[v]);
+        rex(e, true, RAX, 0, RCX, false);
+        emit(e, 0x0F);
+        emit(e, 0xAF);
+        emit(e, (u8)(0xC0 | ((RAX & 7) << 3) | (RCX & 7)));
+        canonical(e, RAX, type);
+        store_value(g, v, RAX);
+        break;
+    case IR_DIVIDE:
+    case IR_REMAINDER: {
+        load_value(g, RAX, ir->a[v]);
+        load_value(g, RCX, ir->b[v]);
+        if (is_signed) {
+            // x / -1 wraps instead of the fault of idiv: -x, and the remainder 0.
+            rex(e, true, 0, 0, RCX, false);
+            emit(e, 0x83);
+            emit(e, (u8)(0xF8 | (RCX & 7)));
+            emit(e, 0xFF);
+            u32 general = short_jump(e, 0x75);
+            if (op == IR_DIVIDE) register_register(e, 0xF7, RAX, (u8)3); // neg rax
+            else move_constant(e, RDX, 0);
+            u32 done = short_jump(e, 0xEB);
+            short_land(e, general);
+            rex(e, true, 0, 0, 0, false);
+            emit(e, 0x99); // cqo
+            rex(e, true, 0, 0, RCX, false);
+            emit(e, 0xF7);
+            emit(e, (u8)(0xC0 | (7 << 3) | (RCX & 7))); // idiv rcx
+            short_land(e, done);
+        } else {
+            move_constant(e, RDX, 0);
+            rex(e, true, 0, 0, RCX, false);
+            emit(e, 0xF7);
+            emit(e, (u8)(0xC0 | (6 << 3) | (RCX & 7))); // div rcx
+        }
+        u8 result = op == IR_DIVIDE ? RAX : RDX;
+        canonical(e, result, type);
+        store_value(g, v, result);
+        break;
+    }
+    case IR_SHIFT_LEFT:
+    case IR_SHIFT_RIGHT: {
+        // A count of the width or more gives 0, or the sign for an arithmetic right shift.
+        load_value(g, RAX, ir->a[v]);
+        load_value(g, RCX, ir->b[v]);
+        u32 width = ir->c[v];
+        rex(e, true, 0, 0, RCX, false);
+        emit(e, 0x81);
+        emit(e, (u8)(0xF8 | (RCX & 7)));
+        emit_u32(e, width);
+        u32 in_range = short_jump(e, 0x72);
+        // Past the width: rax becomes 0, or rcx becomes 63, which shifts in the sign.
+        if (op == IR_SHIFT_RIGHT && is_signed) move_constant(e, RCX, 63);
+        else move_constant(e, RAX, 0);
+        short_land(e, in_range);
+        u8 extension = op == IR_SHIFT_LEFT ? 4 : is_signed ? 7 : 5;
+        rex(e, true, 0, 0, RAX, false);
+        emit(e, 0xD3);
+        emit(e, (u8)(0xC0 | (extension << 3) | (RAX & 7)));
+        canonical(e, RAX, type);
+        store_value(g, v, RAX);
+        break;
+    }
+    case IR_NEGATE:
+    case IR_NOT:
+        load_value(g, RAX, ir->a[v]);
+        rex(e, true, 0, 0, RAX, false);
+        emit(e, 0xF7);
+        emit(e, (u8)(0xC0 | ((op == IR_NEGATE ? 3 : 2) << 3) | (RAX & 7)));
+        canonical(e, RAX, type);
+        store_value(g, v, RAX);
+        break;
+    case IR_EQUAL:
+    case IR_NOT_EQUAL:
+    case IR_LESS:
+    case IR_LESS_EQUAL:
+    case IR_GREATER:
+    case IR_GREATER_EQUAL:
+        load_value(g, RAX, ir->a[v]);
+        load_value(g, RCX, ir->b[v]);
+        register_register(e, 0x39, RAX, RCX); // cmp rax, rcx
+        emit(e, 0x0F);
+        emit(e, (u8)(0x90 | condition_of(op, is_signed)));
+        emit(e, 0xC0); // setcc al
+        canonical(e, RAX, IR_U8);
+        store_value(g, v, RAX);
+        break;
+    case IR_CONVERT:
+        load_value(g, RAX, ir->a[v]);
+        canonical(e, RAX, type);
+        store_value(g, v, RAX);
+        break;
+    case IR_SELECT:
+        load_value(g, RAX, ir->b[v]);
+        load_value(g, RCX, ir->c[v]);
+        load_value(g, RDX, ir->a[v]);
+        register_register(e, 0x85, RDX, RDX); // test rdx, rdx
+        rex(e, true, RAX, 0, RCX, false);
+        emit(e, 0x0F);
+        emit(e, 0x44); // cmovz rax, rcx
+        emit(e, (u8)(0xC0 | ((RAX & 7) << 3) | (RCX & 7)));
+        store_value(g, v, RAX);
+        break;
+    case IR_LOAD: {
+        load_value(g, RAX, ir->a[v]);
+        // From [rax] to rax, extended by the type.
+        switch (type) {
+        case IR_S8: rex(e, true, RAX, 0, RAX, false); emit(e, 0x0F); emit(e, 0xBE); break;
+        case IR_U8: emit(e, 0x0F); emit(e, 0xB6); break;
+        case IR_S16: rex(e, true, RAX, 0, RAX, false); emit(e, 0x0F); emit(e, 0xBF); break;
+        case IR_U16: emit(e, 0x0F); emit(e, 0xB7); break;
+        case IR_S32: rex(e, true, RAX, 0, RAX, false); emit(e, 0x63); break;
+        case IR_U32: emit(e, 0x8B); break;
+        default: rex(e, true, RAX, 0, RAX, false); emit(e, 0x8B); break;
+        }
+        memory_operand(e, RAX, RAX, 0);
+        store_value(g, v, RAX);
+        break;
+    }
+    case IR_STORE: {
+        load_value(g, RAX, ir->a[v]);
+        load_value(g, RCX, ir->b[v]);
+        Ir_Type stored = (Ir_Type)ir->types[ir->b[v]];
+        switch (stored) {
+        case IR_S8: case IR_U8: emit(e, 0x88); break;
+        case IR_S16: case IR_U16: emit(e, 0x66); emit(e, 0x89); break;
+        case IR_S32: case IR_U32: emit(e, 0x89); break;
+        default: rex(e, true, RCX, 0, RAX, false); emit(e, 0x89); break;
+        }
+        memory_operand(e, RCX, RAX, 0);
+        break;
+    }
+    case IR_CALL: {
+        u32 list = ir->c[v];
+        u32 count = ir->extra.items[list];
+        if (count > 6) fault_stop(__FILE__, __LINE__, "calls with more than 6 arguments come with the stack arguments");
+        Move moves[6];
+        for (u32 i = 0; i < count; i++) {
+            moves[i].destination = (Location){argument_registers[i], 0};
+            moves[i].value = ir->extra.items[list + 1 + i];
+            moves[i].from_reg = NO_REGISTER;
+        }
+        parallel_move(g, moves, count);
+        emit(e, 0xE8);
+        u32_array_push(e->arena, &e->call_offsets, code_offset(e));
+        u32_array_push(e->arena, &e->call_offsets, ir->a[v]);
+        emit_u32(e, 0);
+        // The fourth result comes in r8, which holds values: keep it in r10.
+        move(e, R10, R8);
+        store_value(g, v, RAX);
+        break;
+    }
+    case IR_RESULT: {
+        static const u8 result_registers[4] = {RAX, RDX, RCX, R10};
+        store_value(g, v, result_registers[ir->b[v]]);
+        break;
+    }
+    case IR_JUMP: {
+        // The moves of the phis of the target, then the jump.
+        u32 target = ir->a[v];
+        U32_Array *instructions = &ir->block_instructions[target];
+        U32_Array *predecessors = &ir->block_predecessors[target];
+        u32 index = 0;
+        while (index < predecessors->count && predecessors->items[index] != ir->blocks[v]) index++;
+        Temp scratch = scratch_begin(&g->arena, 1);
+        Move *moves = ARENA_PUSH_ARRAY(scratch.arena, Move, instructions->count + 1);
+        u32 count = 0;
+        for (u32 i = 0; i < instructions->count && ir->ops[instructions->items[i]] == IR_PHI; i++) {
+            u32 phi = instructions->items[i];
+            if (g->locations[phi].reg == NO_REGISTER && g->locations[phi].offset == 0) continue;
+            moves[count].destination = g->locations[phi];
+            moves[count].value = ir->extra.items[ir->c[phi] + 1 + index];
+            moves[count].from_reg = NO_REGISTER;
+            count++;
+        }
+        parallel_move(g, moves, count);
+        scratch_end(scratch);
+        if (target != next_block) jump_to(g, target);
+        break;
+    }
+    case IR_BRANCH:
+        // The edges of a branch have no phis: the critical edges are split.
+        load_value(g, RAX, ir->a[v]);
+        register_register(e, 0x85, RAX, RAX);
+        if (ir->c[v] == next_block) {
+            jump_if(g, CONDITION_NOT_EQUAL, ir->b[v]);
+        } else if (ir->b[v] == next_block) {
+            jump_if(g, CONDITION_EQUAL, ir->c[v]);
+        } else {
+            jump_if(g, CONDITION_NOT_EQUAL, ir->b[v]);
+            jump_to(g, ir->c[v]);
+        }
+        break;
+    case IR_RETURN: {
+        static const u8 result_registers[4] = {RAX, RDX, RCX, R8};
+        u32 list = ir->c[v];
+        u32 count = list == IR_NO_VALUE ? 0 : ir->extra.items[list];
+        if (count > 4) fault_stop(__FILE__, __LINE__, "more than 4 results come with the stack results");
+        Move moves[4];
+        for (u32 i = 0; i < count; i++) {
+            moves[i].destination = (Location){result_registers[i], 0};
+            moves[i].value = ir->extra.items[list + 1 + i];
+            moves[i].from_reg = NO_REGISTER;
+        }
+        parallel_move(g, moves, count);
+        epilogue(g);
+        break;
+    }
+    case IR_TRAP:
+        emit(e, 0x0F);
+        emit(e, 0x0B);
+        break;
+    }
+}
+
+// The values that need a place: each instruction with a result.
+static bool has_location(Ir *ir, u32 v) {
+    Ir_Op op = (Ir_Op)ir->ops[v];
+    return op != IR_NOP && op != IR_CONSTANT && op != IR_SLOT && op != IR_STORE && op != IR_JUMP &&
+           op != IR_BRANCH && op != IR_RETURN && op != IR_TRAP;
+}
+
+// Calls f for each value operand of the instruction.
+#define FOR_EACH_OPERAND(ir, v, operand, body)                                                         \
+    do {                                                                                               \
+        Ir_Op op_ = (Ir_Op)(ir)->ops[v];                                                               \
+        u32 operands_[3] = {IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE};                                    \
+        u32 list_ = IR_NO_VALUE;                                                                       \
+        switch (op_) {                                                                                 \
+        case IR_ADD: case IR_SUBTRACT: case IR_MULTIPLY: case IR_DIVIDE: case IR_REMAINDER:            \
+        case IR_AND: case IR_OR: case IR_XOR: case IR_SHIFT_LEFT: case IR_SHIFT_RIGHT:                 \
+        case IR_EQUAL: case IR_NOT_EQUAL: case IR_LESS: case IR_LESS_EQUAL: case IR_GREATER:           \
+        case IR_GREATER_EQUAL: case IR_STORE:                                                          \
+            operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; break;                               \
+        case IR_NEGATE: case IR_NOT: case IR_CONVERT: case IR_LOAD: case IR_BRANCH:                    \
+            operands_[0] = (ir)->a[v]; break;                                                          \
+        case IR_SELECT:                                                                                \
+            operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; operands_[2] = (ir)->c[v]; break;    \
+        case IR_RESULT: operands_[0] = (ir)->a[v]; break;                                              \
+        case IR_CALL: case IR_RETURN: list_ = (ir)->c[v]; break;                                       \
+        default: break;                                                                                \
+        }                                                                                              \
+        for (u32 k_ = 0; k_ < 3; k_++) {                                                               \
+            u32 operand = operands_[k_];                                                               \
+            if (operand != IR_NO_VALUE && has_location(ir, operand)) { body }                          \
+        }                                                                                              \
+        if (list_ != IR_NO_VALUE) {                                                                    \
+            for (u32 k_ = 0; k_ < (ir)->extra.items[list_]; k_++) {                                    \
+                u32 operand = (ir)->extra.items[list_ + 1 + k_];                                       \
+                if (has_location(ir, operand)) { body }                                                \
+            }                                                                                          \
+        }                                                                                              \
+    } while (0)
+
+static u32 terminator_of(Ir *ir, u32 block) {
+    U32_Array *list = &ir->block_instructions[block];
+    return list->count > 0 ? list->items[list->count - 1] : IR_NO_VALUE;
+}
+
+// An edge from a block with two successors to a block with phis gets a block
+// of its own, where the moves of the phis go.
+static void split_critical_edges(Generator *g) {
+    Ir *ir = g->ir;
+    u32 original = ir->block_count;
+    // Room for two edges for each block, and their jumps.
+    u32 block_room = original * 3 + 1;
+    U32_Array *instructions = ARENA_PUSH_ARRAY(g->arena, U32_Array, block_room);
+    U32_Array *predecessors_room = ARENA_PUSH_ARRAY(g->arena, U32_Array, block_room);
+    memcpy(instructions, ir->block_instructions, sizeof(U32_Array) * original);
+    memcpy(predecessors_room, ir->block_predecessors, sizeof(U32_Array) * original);
+    ir->block_instructions = instructions;
+    ir->block_predecessors = predecessors_room;
+    ir->block_capacity = block_room;
+    u32 value_room = ir->count + original * 2 + 1;
+    if (value_room > ir->capacity) {
+        u8 *ops = ARENA_PUSH_ARRAY(g->arena, u8, value_room); memcpy(ops, ir->ops, ir->count); ir->ops = ops;
+        u8 *types = ARENA_PUSH_ARRAY(g->arena, u8, value_room); memcpy(types, ir->types, ir->count); ir->types = types;
+        u8 *b2 = ARENA_PUSH_ARRAY(g->arena, u8, value_room); memcpy(b2, ir->b2, ir->count); ir->b2 = b2;
+        u32 *a = ARENA_PUSH_ARRAY(g->arena, u32, value_room); memcpy(a, ir->a, 4 * ir->count); ir->a = a;
+        u32 *b = ARENA_PUSH_ARRAY(g->arena, u32, value_room); memcpy(b, ir->b, 4 * ir->count); ir->b = b;
+        u32 *c = ARENA_PUSH_ARRAY(g->arena, u32, value_room); memcpy(c, ir->c, 4 * ir->count); ir->c = c;
+        i64 *constants = ARENA_PUSH_ARRAY(g->arena, i64, value_room); memcpy(constants, ir->constants, 8 * ir->count); ir->constants = constants;
+        u32 *blocks = ARENA_PUSH_ARRAY(g->arena, u32, value_room); memcpy(blocks, ir->blocks, 4 * ir->count); ir->blocks = blocks;
+        u32 *replacements = ARENA_PUSH_ARRAY(g->arena, u32, value_room); memcpy(replacements, ir->replacements, 4 * ir->count); ir->replacements = replacements;
+        ir->capacity = value_room;
+    }
+    for (u32 b = 0; b < original; b++) {
+        u32 terminator = terminator_of(ir, b);
+        if (terminator == IR_NO_VALUE || ir->ops[terminator] != IR_BRANCH) continue;
+        for (u32 side = 0; side < 2; side++) {
+            u32 target = side == 0 ? ir->b[terminator] : ir->c[terminator];
+            U32_Array *target_list = &ir->block_instructions[target];
+            if (target_list->count == 0 || ir->ops[target_list->items[0]] != IR_PHI) continue;
+            if (ir->block_count == ir->block_capacity) fault_stop(__FILE__, __LINE__, "the blocks of a procedure passed their bound");
+            u32 edge = ir->block_count++;
+            ir->block_instructions[edge] = (U32_Array){0};
+            ir->block_predecessors[edge] = (U32_Array){0};
+            u32_array_push(g->arena, &ir->block_predecessors[edge], b);
+            if (ir->count == ir->capacity) fault_stop(__FILE__, __LINE__, "the IR of a procedure passed its bound");
+            u32 jump = ir->count++;
+            ir->ops[jump] = IR_JUMP;
+            ir->types[jump] = IR_VOID;
+            ir->a[jump] = target;
+            ir->b[jump] = IR_NO_VALUE;
+            ir->c[jump] = IR_NO_VALUE;
+            ir->blocks[jump] = edge;
+            u32_array_push(g->arena, &ir->block_instructions[edge], jump);
+            // The edge takes the place of the block among the predecessors, so
+            // the operands of the phis keep their order.
+            U32_Array *predecessors = &ir->block_predecessors[target];
+            for (u32 i = 0; i < predecessors->count; i++) {
+                if (predecessors->items[i] == b) {
+                    predecessors->items[i] = edge;
+                    break;
+                }
+            }
+            if (side == 0) ir->b[terminator] = edge;
+            else ir->c[terminator] = edge;
+        }
+    }
+}
+
+static void successors(Ir *ir, u32 block, u32 *out, u32 *count) {
+    u32 terminator = terminator_of(ir, block);
+    *count = 0;
+    if (terminator != IR_NO_VALUE) {
+        if (ir->ops[terminator] == IR_JUMP) {
+            out[(*count)++] = ir->a[terminator];
+        } else if (ir->ops[terminator] == IR_BRANCH) {
+            out[(*count)++] = ir->b[terminator];
+            out[(*count)++] = ir->c[terminator];
+        }
+    }
+}
+
+static void order_blocks(Generator *g) {
+    Ir *ir = g->ir;
+    Temp scratch = scratch_begin(&g->arena, 1);
+    u8 *visited = ARENA_PUSH_ARRAY(scratch.arena, u8, ir->block_count);
+    u32 *stack = ARENA_PUSH_ARRAY(scratch.arena, u32, ir->block_count * 2 + 2);
+    u32 *postorder = ARENA_PUSH_ARRAY(scratch.arena, u32, ir->block_count);
+    u32 post_count = 0;
+    u32 depth = 0;
+    // An iterative depth-first walk: a block and the index of its next successor.
+    stack[0] = 0;
+    stack[1] = 0;
+    depth = 1;
+    visited[0] = 1;
+    while (depth > 0) {
+        u32 block = stack[(depth - 1) * 2];
+        u32 next = stack[(depth - 1) * 2 + 1];
+        u32 targets[2];
+        u32 count;
+        successors(ir, block, targets, &count);
+        if (next < count) {
+            stack[(depth - 1) * 2 + 1] = next + 1;
+            u32 target = targets[next];
+            if (!visited[target]) {
+                visited[target] = 1;
+                stack[depth * 2] = target;
+                stack[depth * 2 + 1] = 0;
+                depth++;
+            }
+        } else {
+            postorder[post_count++] = block;
+            depth--;
+        }
+    }
+    g->order = ARENA_PUSH_ARRAY(g->arena, u32, post_count);
+    for (u32 i = 0; i < post_count; i++) g->order[i] = postorder[post_count - 1 - i];
+    g->order_count = post_count;
+    scratch_end(scratch);
+}
+
+static void bit_set(u64 *bits, u32 index) {
+    bits[index >> 6] |= (u64)1 << (index & 63);
+}
+
+static bool bit_get(const u64 *bits, u32 index) {
+    return (bits[index >> 6] >> (index & 63)) & 1;
+}
+
+static void allocate(Generator *g) {
+    Ir *ir = g->ir;
+    u32 n = ir->count;
+    u32 words = (n + 63) / 64;
+    g->positions = ARENA_PUSH_ARRAY(g->arena, u32, n);
+    g->block_starts = ARENA_PUSH_ARRAY(g->arena, u32, ir->block_count);
+    g->block_ends = ARENA_PUSH_ARRAY(g->arena, u32, ir->block_count);
+    g->interval_starts = ARENA_PUSH_ARRAY(g->arena, u32, n);
+    g->interval_ends = ARENA_PUSH_ARRAY(g->arena, u32, n);
+    g->locations = ARENA_PUSH_ARRAY(g->arena, Location, n);
+    for (u32 v = 0; v < n; v++) g->locations[v].reg = NO_REGISTER;
+
+    // Positions: two for each instruction, in the order of the blocks.
+    u32 position = 2;
+    for (u32 i = 0; i < g->order_count; i++) {
+        u32 b = g->order[i];
+        g->block_starts[b] = position;
+        U32_Array *list = &ir->block_instructions[b];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 v = list->items[k];
+            g->positions[v] = ir->ops[v] == IR_PHI ? g->block_starts[b] : position;
+            if (ir->ops[v] != IR_PHI) position += 2;
+        }
+        g->block_ends[b] = position;
+        position += 2;
+    }
+
+    // Liveness by blocks, to a fixed point.
+    Temp scratch = scratch_begin(&g->arena, 1);
+    u64 *live_in = ARENA_PUSH_ARRAY(scratch.arena, u64, (u64)words * ir->block_count);
+    u64 *live_out = ARENA_PUSH_ARRAY(scratch.arena, u64, (u64)words * ir->block_count);
+    u64 *live = ARENA_PUSH_ARRAY(scratch.arena, u64, words + 1);
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (u32 i = g->order_count; i > 0; i--) {
+            u32 b = g->order[i - 1];
+            u64 *out = live_out + (u64)words * b;
+            u32 targets[2];
+            u32 count;
+            successors(ir, b, targets, &count);
+            for (u32 t = 0; t < count; t++) {
+                u32 target = targets[t];
+                u64 *in = live_in + (u64)words * target;
+                for (u32 w = 0; w < words; w++) out[w] |= in[w];
+                // The operands of the phis of the target that come from this block.
+                U32_Array *predecessors = &ir->block_predecessors[target];
+                u32 index = 0;
+                while (index < predecessors->count && predecessors->items[index] != b) index++;
+                U32_Array *list = &ir->block_instructions[target];
+                for (u32 k = 0; k < list->count && ir->ops[list->items[k]] == IR_PHI; k++) {
+                    u32 operand = ir->extra.items[ir->c[list->items[k]] + 1 + index];
+                    if (has_location(ir, operand)) bit_set(out, operand);
+                }
+            }
+            for (u32 w = 0; w < words; w++) live[w] = out[w];
+            U32_Array *list = &ir->block_instructions[b];
+            for (u32 k = list->count; k > 0; k--) {
+                u32 v = list->items[k - 1];
+                live[v >> 6] &= ~((u64)1 << (v & 63));
+                if (ir->ops[v] != IR_PHI) FOR_EACH_OPERAND(ir, v, operand, { bit_set(live, operand); });
+            }
+            u64 *in = live_in + (u64)words * b;
+            for (u32 w = 0; w < words; w++) {
+                if (in[w] != live[w]) {
+                    in[w] = live[w];
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // One interval for each value: from its definition to its last use, and
+    // over each block where it is live in or live out.
+    for (u32 v = 0; v < n; v++) {
+        g->interval_starts[v] = 0xFFFFFFFFu;
+        g->interval_ends[v] = 0;
+    }
+    for (u32 i = 0; i < g->order_count; i++) {
+        u32 b = g->order[i];
+        U32_Array *list = &ir->block_instructions[b];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 v = list->items[k];
+            if (has_location(ir, v)) {
+                if (g->positions[v] < g->interval_starts[v]) g->interval_starts[v] = g->positions[v];
+                if (g->positions[v] + 1 > g->interval_ends[v]) g->interval_ends[v] = g->positions[v] + 1;
+            }
+            if (ir->ops[v] != IR_PHI) {
+                u32 at = g->positions[v];
+                FOR_EACH_OPERAND(ir, v, operand, {
+                    if (at > g->interval_ends[operand]) g->interval_ends[operand] = at;
+                });
+            }
+        }
+        u64 *in = live_in + (u64)words * b;
+        u64 *out = live_out + (u64)words * b;
+        for (u32 v = 0; v < n; v++) {
+            if (bit_get(in, v) && g->block_starts[b] < g->interval_starts[v]) g->interval_starts[v] = g->block_starts[b];
+            if (bit_get(out, v) && g->block_ends[b] > g->interval_ends[v]) g->interval_ends[v] = g->block_ends[b];
+        }
+    }
+
+    // The calls: a value whose interval holds one lives in a callee-saved
+    // register or in the frame.
+    u32 call_count = 0;
+    u32 *calls = ARENA_PUSH_ARRAY(scratch.arena, u32, n + 1);
+    for (u32 i = 0; i < g->order_count; i++) {
+        U32_Array *list = &ir->block_instructions[g->order[i]];
+        for (u32 k = 0; k < list->count; k++) {
+            if (ir->ops[list->items[k]] == IR_CALL) calls[call_count++] = g->positions[list->items[k]];
+        }
+    }
+
+    // The linear scan: the values in the order of their starts.
+    u32 *sorted = ARENA_PUSH_ARRAY(scratch.arena, u32, n + 1);
+    u32 sorted_count = 0;
+    for (u32 v = 0; v < n; v++) {
+        if (has_location(ir, v) && g->interval_starts[v] != 0xFFFFFFFFu) sorted[sorted_count++] = v;
+    }
+    // Insertion sort by start, then by index: the same order at each build.
+    for (u32 i = 1; i < sorted_count; i++) {
+        u32 key = sorted[i];
+        u32 j = i;
+        while (j > 0 && (g->interval_starts[sorted[j - 1]] > g->interval_starts[key] ||
+                         (g->interval_starts[sorted[j - 1]] == g->interval_starts[key] && sorted[j - 1] > key))) {
+            sorted[j] = sorted[j - 1];
+            j--;
+        }
+        sorted[j] = key;
+    }
+    u32 holder[16];
+    for (u32 r = 0; r < 16; r++) holder[r] = IR_NO_VALUE;
+    bool used_callee[5] = {false, false, false, false, false};
+    u32 spill_offset = 0;
+    // The slots of the address-taken variables first.
+    for (u32 v = 0; v < n; v++) {
+        if (ir->ops[v] == IR_SLOT) {
+            u32 size = ir->a[v] < 8 ? 8 : ir->a[v];
+            spill_offset = (spill_offset + size + 7) & ~(u32)7;
+            g->locations[v].offset = -(i32)spill_offset;
+        }
+    }
+    for (u32 i = 0; i < sorted_count; i++) {
+        u32 v = sorted[i];
+        u32 start = g->interval_starts[v];
+        u32 end = g->interval_ends[v];
+        // Free the registers whose values ended.
+        for (u32 r = 0; r < 16; r++) {
+            if (holder[r] != IR_NO_VALUE && g->interval_ends[holder[r]] <= start) holder[r] = IR_NO_VALUE;
+        }
+        bool crosses = false;
+        for (u32 k = 0; k < call_count && !crosses; k++) {
+            if (calls[k] > start && calls[k] < end) crosses = true;
+        }
+        u8 chosen = NO_REGISTER;
+        if (!crosses) {
+            for (u32 k = 0; k < 4 && chosen == NO_REGISTER; k++) {
+                if (holder[caller_saved[k]] == IR_NO_VALUE) chosen = caller_saved[k];
+            }
+        }
+        for (u32 k = 0; k < 5 && chosen == NO_REGISTER; k++) {
+            if (holder[callee_saved[k]] == IR_NO_VALUE) {
+                chosen = callee_saved[k];
+                used_callee[k] = true;
+            }
+        }
+        if (chosen != NO_REGISTER) {
+            holder[chosen] = v;
+            g->locations[v].reg = chosen;
+        } else {
+            // No register: the value lives in the frame.
+            spill_offset += 8;
+            g->locations[v].offset = -(i32)spill_offset;
+        }
+    }
+    g->saved_count = 0;
+    for (u32 k = 0; k < 5; k++) {
+        if (used_callee[k]) g->saved[g->saved_count++] = callee_saved[k];
+    }
+    // The slots sit below the saved registers.
+    for (u32 v = 0; v < n; v++) {
+        if (g->locations[v].reg == NO_REGISTER && g->locations[v].offset != 0) g->locations[v].offset -= (i32)(8 * g->saved_count);
+    }
+    // The frame keeps rsp on 16 bytes at each call.
+    u32 frame = spill_offset;
+    if ((frame + 8 * g->saved_count) % 16 != 0) frame += 8;
+    g->frame_size = frame;
+    scratch_end(scratch);
+}
+
+static void generate_procedure(Generator *g, u32 procedure) {
+    Ir *ir = g->ir;
+    Emitter *e = g->e;
+    lower(g->arena, g->program, procedure, ir);
+    if (g->program->source.error_count == 0) {
+        split_critical_edges(g);
+        order_blocks(g);
+        allocate(g);
+        g->block_offsets = ARENA_PUSH_ARRAY(g->arena, u32, ir->block_count);
+        g->patch_capacity = ir->count * 2 + 16;
+        g->patches = ARENA_PUSH_ARRAY(g->arena, Patch, g->patch_capacity);
+        g->patch_count = 0;
+
+        // The prologue: the frame pointer, the callee-saved registers, the frame.
+        push(e, RBP);
+        move(e, RBP, RSP);
+        for (u32 i = 0; i < g->saved_count; i++) push(e, g->saved[i]);
+        if (g->frame_size > 0) {
+            rex(e, true, 0, 0, RSP, false);
+            emit(e, 0x81);
+            emit(e, (u8)(0xE8 | (RSP & 7)));
+            emit_u32(e, g->frame_size);
+        }
+        // The parameters from their registers to their places, extended by their types.
+        u32 entry = g->order[0];
+        U32_Array *entry_list = &ir->block_instructions[entry];
+        Move moves[6];
+        u32 count = 0;
+        for (u32 k = 0; k < entry_list->count; k++) {
+            u32 v = entry_list->items[k];
+            if (ir->ops[v] == IR_PARAMETER && (g->locations[v].reg != NO_REGISTER || g->locations[v].offset != 0)) {
+                moves[count].destination = g->locations[v];
+                moves[count].value = v;
+                moves[count].from_reg = argument_registers[ir->a[v]];
+                count++;
+            }
+        }
+        for (u32 i = 0; i < count; i++) canonical(e, moves[i].from_reg, (Ir_Type)ir->types[moves[i].value]);
+        parallel_move(g, moves, count);
+
+        for (u32 i = 0; i < g->order_count; i++) {
+            u32 b = g->order[i];
+            u32 next = i + 1 < g->order_count ? g->order[i + 1] : NO_BLOCK;
+            g->block_offsets[b] = code_offset(e);
+            U32_Array *list = &ir->block_instructions[b];
+            for (u32 k = 0; k < list->count; k++) emit_instruction(g, list->items[k], next);
+        }
+        for (u32 p = 0; p < g->patch_count; p++) {
+            u32 at = g->patches[p].at;
+            i32 relative = (i32)(g->block_offsets[g->patches[p].target] - (at + 4));
+            u8 *bytes = code_at(e, at);
+            for (u32 b = 0; b < 4; b++) bytes[b] = (u8)((u32)relative >> (8 * b));
+        }
+    }
+}
+
+bool generate(Arena *arena, Program *program) {
+    Arena code;
+    bool result = arena_create(&code, (u64)1 << 32);
+    Emitter emitter = {&code, arena, {0}};
+    program->code_starts = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count + 1);
+    program->code_ends = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count + 1);
+    for (u32 p = 0; p < program->procedure_count && result; p++) {
+        Temp scratch = scratch_begin(&arena, 1);
+        Ir ir;
+        Generator generator = {0};
+        generator.program = program;
+        generator.ir = &ir;
+        generator.arena = scratch.arena;
+        generator.e = &emitter;
+        program->code_starts[p] = code_offset(&emitter);
+        generate_procedure(&generator, p);
+        program->code_ends[p] = code_offset(&emitter);
+        scratch_end(scratch);
+        if (program->source.error_count != 0) result = false;
+    }
+    if (result) {
+        for (u32 i = 0; i + 1 < emitter.call_offsets.count; i += 2) {
+            u32 at = emitter.call_offsets.items[i];
+            u32 target = emitter.call_offsets.items[i + 1];
+            i32 relative = (i32)(program->code_starts[target] - (at + 4));
+            u8 *bytes = code_at(&emitter, at);
+            for (u32 b = 0; b < 4; b++) bytes[b] = (u8)((u32)relative >> (8 * b));
+        }
+        program->code = code.base;
+        program->code_size = (u32)code.used;
+    }
+    return result;
 }

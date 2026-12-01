@@ -1,0 +1,416 @@
+#include "types.h"
+
+
+static u32 type_raw(Types *types, Type_Kind kind, u64 size, u32 align, u8 flags) {
+    if (types->count == types->capacity) fault_stop(__FILE__, __LINE__, "the types passed their bound");
+    u32 result = types->count++;
+    types->kinds[result] = (u8)kind;
+    types->sizes[result] = size;
+    types->aligns[result] = align;
+    types->flags[result] = flags;
+    return result;
+}
+
+static void builtin(Types *types, u32 expected, const char *name, Type_Kind kind, u64 size, u32 align, u8 flags) {
+    u32 type = type_raw(types, kind, size, align, flags);
+    ASSERT(type == expected);
+    types->names[type] = text_of_c(name);
+}
+
+bool types_create(Types *types, Arena *arena, u32 node_count) {
+    u32 TYPES_CAPACITY = node_count * 2 + TYPE_BUILTIN_COUNT + 64;
+    u32 FIELDS_CAPACITY = node_count * 4 + 64;
+    memset(types, 0, sizeof(*types));
+    types->arena = arena;
+    types->capacity = TYPES_CAPACITY;
+    types->kinds = ARENA_PUSH_ARRAY(arena, u8, TYPES_CAPACITY);
+    types->flags = ARENA_PUSH_ARRAY(arena, u8, TYPES_CAPACITY);
+    types->call_forms = ARENA_PUSH_ARRAY(arena, u8, TYPES_CAPACITY);
+    types->sizes = ARENA_PUSH_ARRAY(arena, u64, TYPES_CAPACITY);
+    types->aligns = ARENA_PUSH_ARRAY(arena, u32, TYPES_CAPACITY);
+    types->elements = ARENA_PUSH_ARRAY(arena, u32, TYPES_CAPACITY);
+    types->counts = ARENA_PUSH_ARRAY(arena, u64, TYPES_CAPACITY);
+    types->bases = ARENA_PUSH_ARRAY(arena, u32, TYPES_CAPACITY);
+    types->field_firsts = ARENA_PUSH_ARRAY(arena, u32, TYPES_CAPACITY);
+    types->field_counts = ARENA_PUSH_ARRAY(arena, u32, TYPES_CAPACITY);
+    types->result_counts = ARENA_PUSH_ARRAY(arena, u32, TYPES_CAPACITY);
+    types->names = ARENA_PUSH_ARRAY(arena, Text, TYPES_CAPACITY);
+    types->field_capacity = FIELDS_CAPACITY;
+    types->field_names = ARENA_PUSH_ARRAY(arena, Text, FIELDS_CAPACITY);
+    types->field_types = ARENA_PUSH_ARRAY(arena, u32, FIELDS_CAPACITY);
+    types->field_offsets = ARENA_PUSH_ARRAY(arena, u64, FIELDS_CAPACITY);
+    types->field_flags = ARENA_PUSH_ARRAY(arena, u32, FIELDS_CAPACITY);
+    types->field_values = ARENA_PUSH_ARRAY(arena, Int128, FIELDS_CAPACITY);
+    types->field_nodes = ARENA_PUSH_ARRAY(arena, u32, FIELDS_CAPACITY);
+    types->intern_capacity = 64;
+    while (types->intern_capacity < TYPES_CAPACITY * 2) types->intern_capacity *= 2;
+    types->intern_slots = ARENA_PUSH_ARRAY(arena, u32, types->intern_capacity);
+    // The field 0 is "no field".
+    types->field_count = 1;
+
+    builtin(types, TYPE_INVALID, "invalid", KIND_INVALID, 0, 1, 0);
+    builtin(types, TYPE_VOID, "void", KIND_VOID, 0, 1, 0);
+    builtin(types, TYPE_BOOL, "bool", KIND_BOOLEAN, 1, 1, 0);
+    builtin(types, TYPE_B8, "b8", KIND_BOOLEAN, 1, 1, 0);
+    builtin(types, TYPE_B16, "b16", KIND_BOOLEAN, 2, 2, 0);
+    builtin(types, TYPE_B32, "b32", KIND_BOOLEAN, 4, 4, 0);
+    builtin(types, TYPE_B64, "b64", KIND_BOOLEAN, 8, 8, 0);
+    builtin(types, TYPE_I8, "i8", KIND_INTEGER, 1, 1, TYPE_FLAG_SIGNED);
+    builtin(types, TYPE_I16, "i16", KIND_INTEGER, 2, 2, TYPE_FLAG_SIGNED);
+    builtin(types, TYPE_I32, "i32", KIND_INTEGER, 4, 4, TYPE_FLAG_SIGNED);
+    builtin(types, TYPE_I64, "i64", KIND_INTEGER, 8, 8, TYPE_FLAG_SIGNED);
+    builtin(types, TYPE_I128, "i128", KIND_INTEGER, 16, 16, TYPE_FLAG_SIGNED);
+    builtin(types, TYPE_U8, "u8", KIND_INTEGER, 1, 1, 0);
+    builtin(types, TYPE_U16, "u16", KIND_INTEGER, 2, 2, 0);
+    builtin(types, TYPE_U32, "u32", KIND_INTEGER, 4, 4, 0);
+    builtin(types, TYPE_U64, "u64", KIND_INTEGER, 8, 8, 0);
+    builtin(types, TYPE_U128, "u128", KIND_INTEGER, 16, 16, 0);
+    builtin(types, TYPE_INT, "int", KIND_INTEGER, 8, 8, TYPE_FLAG_SIGNED);
+    builtin(types, TYPE_UINT, "uint", KIND_INTEGER, 8, 8, 0);
+    builtin(types, TYPE_UINTPTR, "uintptr", KIND_INTEGER, 8, 8, 0);
+    builtin(types, TYPE_RUNE, "rune", KIND_INTEGER, 4, 4, TYPE_FLAG_SIGNED | TYPE_FLAG_RUNE);
+    builtin(types, TYPE_F32, "f32", KIND_FLOAT, 4, 4, 0);
+    builtin(types, TYPE_F64, "f64", KIND_FLOAT, 8, 8, 0);
+    builtin(types, TYPE_RAWPTR, "rawptr", KIND_RAWPTR, 8, 8, 0);
+    builtin(types, TYPE_STRING, "string", KIND_STRING, 16, 8, 0);
+    builtin(types, TYPE_CSTRING, "cstring", KIND_CSTRING, 8, 8, 0);
+    builtin(types, TYPE_TYPEID, "typeid", KIND_TYPEID, 8, 8, 0);
+    builtin(types, TYPE_UNTYPED_INTEGER, "untyped integer", KIND_UNTYPED_INTEGER, 0, 1, TYPE_FLAG_SIGNED);
+    builtin(types, TYPE_UNTYPED_FLOAT, "untyped float", KIND_UNTYPED_FLOAT, 0, 1, 0);
+    builtin(types, TYPE_UNTYPED_BOOLEAN, "untyped boolean", KIND_UNTYPED_BOOLEAN, 0, 1, 0);
+    builtin(types, TYPE_UNTYPED_STRING, "untyped string", KIND_UNTYPED_STRING, 0, 1, 0);
+    builtin(types, TYPE_UNTYPED_RUNE, "untyped rune", KIND_UNTYPED_RUNE, 0, 1, 0);
+    builtin(types, TYPE_UNTYPED_NIL, "untyped nil", KIND_UNTYPED_NIL, 0, 1, 0);
+    return types->kinds != NULL;
+}
+
+static u64 align_forward(u64 value, u64 align) {
+    return (value + align - 1) & ~(align - 1);
+}
+
+// The hash of a structural shape. FNV-1a over the words of the shape.
+static u32 shape_hash(Types *types, Type_Kind kind, u32 element, u64 count, u32 base, u32 first, u32 field_count, u32 result_count, u8 flags, u8 call_form) {
+    u64 words[8] = {kind, element, count, base, field_count, result_count, flags, call_form};
+    u32 hash = 2166136261u;
+    for (u32 i = 0; i < 8; i++) {
+        for (u32 b = 0; b < 8; b++) hash = (hash ^ (u8)(words[i] >> (8 * b))) * 16777619u;
+    }
+    // The names and the default values are a part of the shape: a body reads
+    // its parameters by these names, and a call takes these defaults.
+    for (u32 i = 0; i < field_count + result_count; i++) {
+        u32 t = types->field_types[first + i];
+        u32 f = types->field_flags[first + i];
+        u32 n = types->field_nodes[first + i];
+        Text name = types->field_names[first + i];
+        for (u32 b = 0; b < 4; b++) hash = (hash ^ (u8)(t >> (8 * b))) * 16777619u;
+        for (u32 b = 0; b < 4; b++) hash = (hash ^ (u8)(f >> (8 * b))) * 16777619u;
+        for (u32 b = 0; b < 4; b++) hash = (hash ^ (u8)(n >> (8 * b))) * 16777619u;
+        for (u64 b = 0; b < name.count; b++) hash = (hash ^ name.bytes[b]) * 16777619u;
+    }
+    return hash;
+}
+
+static bool shape_equal(Types *types, u32 type, Type_Kind kind, u32 element, u64 count, u32 base, u32 first, u32 field_count, u32 result_count, u8 flags, u8 call_form) {
+    bool result = types->kinds[type] == kind && types->elements[type] == element && types->counts[type] == count &&
+                  types->bases[type] == base && types->field_counts[type] == field_count &&
+                  types->result_counts[type] == result_count && types->flags[type] == flags &&
+                  types->call_forms[type] == call_form;
+    for (u32 i = 0; result && i < field_count + result_count; i++) {
+        u32 a = types->field_firsts[type] + i;
+        u32 b = first + i;
+        if (types->field_types[a] != types->field_types[b] || types->field_flags[a] != types->field_flags[b] ||
+            types->field_nodes[a] != types->field_nodes[b] || !text_equal(types->field_names[a], types->field_names[b])) {
+            result = false;
+        }
+    }
+    return result;
+}
+
+// Finds the shape, or makes it. A new shape takes the fields at first.
+static u32 shape_intern(Types *types, Type_Kind kind, u32 element, u64 count, u32 base, u32 first, u32 field_count, u32 result_count, u8 flags, u8 call_form, bool *created) {
+    if (types->intern_count * 2 >= types->intern_capacity) fault_stop(__FILE__, __LINE__, "the interned types passed their bound");
+    u32 mask = types->intern_capacity - 1;
+    u32 slot = shape_hash(types, kind, element, count, base, first, field_count, result_count, flags, call_form) & mask;
+    u32 result = 0;
+    *created = false;
+    while (result == 0) {
+        u32 held = types->intern_slots[slot];
+        if (held == 0) {
+            result = type_raw(types, kind, 0, 1, flags);
+            types->elements[result] = element;
+            types->counts[result] = count;
+            types->bases[result] = base;
+            types->field_firsts[result] = first;
+            types->field_counts[result] = field_count;
+            types->result_counts[result] = result_count;
+            types->call_forms[result] = call_form;
+            types->intern_slots[slot] = result;
+            types->intern_count++;
+            *created = true;
+        } else if (shape_equal(types, held, kind, element, count, base, first, field_count, result_count, flags, call_form)) {
+            result = held;
+        } else {
+            slot = (slot + 1) & mask;
+        }
+    }
+    return result;
+}
+
+u32 type_pointer(Types *types, u32 element) {
+    bool created;
+    u32 result = shape_intern(types, KIND_POINTER, element, 0, 0, 0, 0, 0, 0, 0, &created);
+    types->sizes[result] = 8;
+    types->aligns[result] = 8;
+    return result;
+}
+
+u32 type_multi_pointer(Types *types, u32 element) {
+    bool created;
+    u32 result = shape_intern(types, KIND_MULTI_POINTER, element, 0, 0, 0, 0, 0, 0, 0, &created);
+    types->sizes[result] = 8;
+    types->aligns[result] = 8;
+    return result;
+}
+
+u32 type_slice(Types *types, u32 element) {
+    bool created;
+    u32 result = shape_intern(types, KIND_SLICE, element, 0, 0, 0, 0, 0, 0, 0, &created);
+    types->sizes[result] = 16;
+    types->aligns[result] = 8;
+    return result;
+}
+
+u32 type_array(Types *types, u32 element, u64 count, u32 index_type) {
+    bool created;
+    u32 result = shape_intern(types, KIND_ARRAY, element, count, index_type, 0, 0, 0, 0, 0, &created);
+    types->sizes[result] = types->sizes[element] * count;
+    types->aligns[result] = types->aligns[element];
+    return result;
+}
+
+u32 type_simd(Types *types, u32 element, u64 count) {
+    bool created;
+    u32 result = shape_intern(types, KIND_SIMD, element, count, 0, 0, 0, 0, 0, 0, &created);
+    types->sizes[result] = types->sizes[element] * count;
+    types->aligns[result] = (u32)types->sizes[result];
+    return result;
+}
+
+u32 type_bit_set(Types *types, u32 element, u32 backing, u64 lowest, u64 bits) {
+    bool created;
+    u32 result = shape_intern(types, KIND_BIT_SET, element, lowest, backing, 0, 0, 0, 0, 0, &created);
+    if (created) {
+        u32 size = backing != 0 ? (u32)types->sizes[backing] : bits <= 8 ? 1 : bits <= 16 ? 2 : bits <= 32 ? 4 : bits <= 64 ? 8 : 16;
+        types->sizes[result] = size;
+        types->aligns[result] = size;
+    }
+    return result;
+}
+
+u32 type_procedure(Types *types, u32 first_field, u32 parameter_count, u32 result_count, u8 flags, u8 call_form) {
+    bool created;
+    u32 result = shape_intern(types, KIND_PROCEDURE, 0, 0, 0, first_field, parameter_count, result_count, flags, call_form, &created);
+    types->sizes[result] = 8;
+    types->aligns[result] = 8;
+    // An equal shape exists: the new fields are not needed.
+    if (!created && first_field + parameter_count + result_count == types->field_count) types->field_count = first_field;
+    return result;
+}
+
+u32 type_tuple(Types *types, u32 first_field, u32 count) {
+    bool created;
+    u32 result = shape_intern(types, KIND_TUPLE, 0, 0, 0, first_field, count, 0, 0, 0, &created);
+    if (!created && first_field + count == types->field_count) types->field_count = first_field;
+    return result;
+}
+
+u32 type_new(Types *types, Type_Kind kind) {
+    u32 result = type_raw(types, kind, 0, 1, 0);
+    types->field_firsts[result] = types->field_count;
+    return result;
+}
+
+u32 type_distinct(Types *types, u32 of) {
+    u32 result = type_raw(types, (Type_Kind)types->kinds[of], types->sizes[of], types->aligns[of], types->flags[of]);
+    types->call_forms[result] = types->call_forms[of];
+    types->elements[result] = types->elements[of];
+    types->counts[result] = types->counts[of];
+    types->bases[result] = types->bases[of];
+    types->field_firsts[result] = types->field_firsts[of];
+    types->field_counts[result] = types->field_counts[of];
+    types->result_counts[result] = types->result_counts[of];
+    return result;
+}
+
+u32 type_field_add(Types *types, Text name, u32 type) {
+    if (types->field_count == types->field_capacity) fault_stop(__FILE__, __LINE__, "the fields passed their bound");
+    u32 result = types->field_count++;
+    types->field_names[result] = name;
+    types->field_types[result] = type;
+    types->field_offsets[result] = 0;
+    types->field_flags[result] = 0;
+    types->field_nodes[result] = 0;
+    types->field_values[result] = int128_from_u64(0);
+    return result;
+}
+
+void type_layout_struct(Types *types, u32 type, u32 align_override) {
+    bool packed = (types->flags[type] & TYPE_FLAG_PACKED) != 0;
+    bool raw_union = (types->flags[type] & TYPE_FLAG_RAW_UNION) != 0;
+    u64 offset = 0;
+    u64 size = 0;
+    u32 align = 1;
+    u32 first = types->field_firsts[type];
+    for (u32 i = 0; i < types->field_counts[type]; i++) {
+        u32 field_type = types->field_types[first + i];
+        u32 field_align = packed ? 1 : types->aligns[field_type];
+        if (field_align > align) align = field_align;
+        if (raw_union) {
+            types->field_offsets[first + i] = 0;
+            if (types->sizes[field_type] > size) size = types->sizes[field_type];
+        } else {
+            offset = align_forward(offset, field_align);
+            types->field_offsets[first + i] = offset;
+            offset += types->sizes[field_type];
+            size = offset;
+        }
+    }
+    if (align_override != 0) align = align_override;
+    types->aligns[type] = align;
+    types->sizes[type] = align_forward(size, align);
+}
+
+void type_layout_union(Types *types, u32 type, u32 align_override) {
+    // The layout of Odin: the data of the largest variant at the offset 0,
+    // then the tag, the smallest unsigned integer that counts the variants
+    // and the nil value. A #no_nil union with one variant has no tag.
+    u64 data_size = 0;
+    u32 align = 1;
+    u32 first = types->field_firsts[type];
+    u32 variants = types->field_counts[type];
+    for (u32 i = 0; i < variants; i++) {
+        u32 variant = types->field_types[first + i];
+        if (types->sizes[variant] > data_size) data_size = types->sizes[variant];
+        if (types->aligns[variant] > align) align = types->aligns[variant];
+    }
+    bool no_nil = (types->flags[type] & TYPE_FLAG_NO_NIL) != 0;
+    u64 tag_values = variants + (no_nil ? 0 : 1);
+    u32 tag_size = 0;
+    if (!(no_nil && variants == 1) && variants > 0) tag_size = tag_values <= 0xFF ? 1 : tag_values <= 0xFFFF ? 2 : 4;
+    if (tag_size > align) align = tag_size;
+    if (align_override != 0) align = align_override;
+    u64 tag_offset = tag_size == 0 ? data_size : align_forward(data_size, tag_size);
+    types->counts[type] = tag_offset;
+    types->bases[type] = tag_size == 1 ? TYPE_U8 : tag_size == 2 ? TYPE_U16 : tag_size == 4 ? TYPE_U32 : 0;
+    types->aligns[type] = align;
+    types->sizes[type] = align_forward(tag_offset + tag_size, align);
+}
+
+bool type_is_integer(Types *types, u32 type) {
+    Type_Kind kind = (Type_Kind)types->kinds[type];
+    return kind == KIND_INTEGER || kind == KIND_UNTYPED_INTEGER || kind == KIND_UNTYPED_RUNE;
+}
+
+bool type_is_signed(Types *types, u32 type) {
+    return (types->flags[type] & TYPE_FLAG_SIGNED) != 0 || types->kinds[type] == KIND_FLOAT || types->kinds[type] == KIND_UNTYPED_FLOAT;
+}
+
+bool type_is_float(Types *types, u32 type) {
+    return types->kinds[type] == KIND_FLOAT || types->kinds[type] == KIND_UNTYPED_FLOAT;
+}
+
+bool type_is_boolean(Types *types, u32 type) {
+    return types->kinds[type] == KIND_BOOLEAN || types->kinds[type] == KIND_UNTYPED_BOOLEAN;
+}
+
+bool type_is_numeric(Types *types, u32 type) {
+    return type_is_integer(types, type) || type_is_float(types, type);
+}
+
+bool type_is_untyped(Types *types, u32 type) {
+    Type_Kind kind = (Type_Kind)types->kinds[type];
+    return kind >= KIND_UNTYPED_INTEGER && kind <= KIND_UNTYPED_NIL;
+}
+
+bool type_is_pointer_like(Types *types, u32 type) {
+    Type_Kind kind = (Type_Kind)types->kinds[type];
+    return kind == KIND_POINTER || kind == KIND_MULTI_POINTER || kind == KIND_RAWPTR || kind == KIND_PROCEDURE || kind == KIND_CSTRING;
+}
+
+u32 type_default(Types *types, u32 type) {
+    u32 result = type;
+    switch ((Type_Kind)types->kinds[type]) {
+    case KIND_UNTYPED_INTEGER: result = TYPE_INT; break;
+    case KIND_UNTYPED_FLOAT: result = TYPE_F64; break;
+    case KIND_UNTYPED_BOOLEAN: result = TYPE_BOOL; break;
+    case KIND_UNTYPED_STRING: result = TYPE_STRING; break;
+    case KIND_UNTYPED_RUNE: result = TYPE_RUNE; break;
+    default: break;
+    }
+    return result;
+}
+
+void type_print(Types *types, u32 type, Output *output) {
+    Type_Kind kind = (Type_Kind)types->kinds[type];
+    if (types->names[type].count > 0) {
+        output_text(output, types->names[type]);
+    } else {
+        switch (kind) {
+        case KIND_POINTER:
+            output_c(output, "^");
+            type_print(types, types->elements[type], output);
+            break;
+        case KIND_MULTI_POINTER:
+            output_c(output, "[^]");
+            type_print(types, types->elements[type], output);
+            break;
+        case KIND_SLICE:
+            output_c(output, "[]");
+            type_print(types, types->elements[type], output);
+            break;
+        case KIND_ARRAY:
+            output_c(output, "[");
+            if (types->bases[type] != 0) type_print(types, types->bases[type], output);
+            else output_u64(output, types->counts[type]);
+            output_c(output, "]");
+            type_print(types, types->elements[type], output);
+            break;
+        case KIND_SIMD:
+            output_c(output, "#simd[");
+            output_u64(output, types->counts[type]);
+            output_c(output, "]");
+            type_print(types, types->elements[type], output);
+            break;
+        case KIND_BIT_SET:
+            output_c(output, "bit_set[");
+            type_print(types, types->elements[type], output);
+            output_c(output, "]");
+            break;
+        case KIND_PROCEDURE:
+        case KIND_TUPLE: {
+            u32 first = types->field_firsts[type];
+            output_c(output, kind == KIND_PROCEDURE ? "proc(" : "(");
+            for (u32 i = 0; i < types->field_counts[type]; i++) {
+                if (i > 0) output_c(output, ", ");
+                type_print(types, types->field_types[first + i], output);
+            }
+            output_c(output, ")");
+            u32 results = types->result_counts[type];
+            if (results > 0) {
+                output_c(output, " -> ");
+                if (results > 1) output_c(output, "(");
+                for (u32 i = 0; i < results; i++) {
+                    if (i > 0) output_c(output, ", ");
+                    type_print(types, types->field_types[first + types->field_counts[type] + i], output);
+                }
+                if (results > 1) output_c(output, ")");
+            }
+            break;
+        }
+        case KIND_STRUCT: output_c(output, "struct"); break;
+        case KIND_UNION: output_c(output, "union"); break;
+        case KIND_ENUM: output_c(output, "enum"); break;
+        default: output_c(output, "?"); break;
+        }
+    }
+}
