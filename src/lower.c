@@ -59,6 +59,8 @@ typedef struct Lowerer {
     // For a push_context, the context to restore at its exits; else IR_NO_VALUE.
     u32 defer_contexts[DEFER_MOST];
     u32 defer_count;
+    // #no_bounds_check on the procedure or the block around: no check of an index.
+    bool bounds_off;
 } Lowerer;
 
 static void lower_statement(Lowerer *l, u32 node);
@@ -3376,21 +3378,24 @@ static u64 place_data(Lowerer *l, u32 node, u32 place_type, Section *section) {
 // body, so a check adds no block. bounds_failed checks its own indexes with
 // traps, so it does not recurse.
 static void bounds_check(Lowerer *l, u32 node, u32 index, u32 limit, bool slice) {
-    Program *program = l->program;
-    Types *types = l->types;
-    u32 callee = program->bounds_failed_procedure;
-    bool keeps = l->procedure != NO_PROCEDURE && callee != NO_PROCEDURE && l->procedure != callee &&
-                 (program->procedure_context_uses[l->procedure] != 0 || program->procedure_context_pushes[l->procedure] != 0) &&
-                 types->call_forms[program->procedure_types[l->procedure]] == CALL_FORM_DEFAULT;
-    u32 place = IR_NO_VALUE;
-    Section section = SECTION_RODATA;
-    if (keeps) {
-        u32 callee_type = program->procedure_types[callee];
-        place = (u32)place_data(l, node, types->field_types[types->field_firsts[callee_type] + 3], &section);
+    // #no_bounds_check: no check.
+    if (!l->bounds_off) {
+        Program *program = l->program;
+        Types *types = l->types;
+        u32 callee = program->bounds_failed_procedure;
+        bool keeps = l->procedure != NO_PROCEDURE && callee != NO_PROCEDURE && l->procedure != callee &&
+                     (program->procedure_context_uses[l->procedure] != 0 || program->procedure_context_pushes[l->procedure] != 0) &&
+                     types->call_forms[program->procedure_types[l->procedure]] == CALL_FORM_DEFAULT;
+        u32 place = IR_NO_VALUE;
+        Section section = SECTION_RODATA;
+        if (keeps) {
+            u32 callee_type = program->procedure_types[callee];
+            place = (u32)place_data(l, node, types->field_types[types->field_firsts[callee_type] + 3], &section);
+        }
+        u32 check = emit(l, IR_BOUNDS, IR_VOID, index, limit, place);
+        // b2: 1 for a bound of a slice, 2 when the place is in the piece of the procedure.
+        l->ir->b2[check] = (u8)((slice ? 1 : 0) | (section == SECTION_PIECE ? 2 : 0));
     }
-    u32 check = emit(l, IR_BOUNDS, IR_VOID, index, limit, place);
-    // b2: 1 for a bound of a slice, 2 when the place is in the piece of the procedure.
-    l->ir->b2[check] = (u8)((slice ? 1 : 0) | (section == SECTION_PIECE ? 2 : 0));
 }
 
 // []T{...}: an array of the procedure that holds the elements, its length
@@ -4855,7 +4860,16 @@ static void lower_statement(Lowerer *l, u32 node) {
     case NODE_USING: break; // Its names are fields of their variable: nothing runs.
     case NODE_RETURN: lower_return(l, node); break;
     case NODE_BRANCH: lower_branch(l, node); break;
-    case NODE_TAGGED: lower_statement(l, s->node_a[node]); break;
+    case NODE_TAGGED: {
+        // #no_bounds_check and #bounds_check hold for their statement.
+        Text name = token_text(s, s->node_tokens[node]);
+        bool saved = l->bounds_off;
+        if (text_equal(name, TEXT("no_bounds_check"))) l->bounds_off = true;
+        if (text_equal(name, TEXT("bounds_check"))) l->bounds_off = false;
+        lower_statement(l, s->node_a[node]);
+        l->bounds_off = saved;
+        break;
+    }
     default:
         lower_error(l, node, "this statement comes with a later layer of the compiler");
         break;
@@ -4925,6 +4939,10 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir, Data_Piece *pi
     l->entity_variables = ARENA_PUSH_ARRAY(arena, u32, l->entity_end - l->entity_first + 1);
     l->entity_slots = ARENA_PUSH_ARRAY(arena, u32, l->entity_end - l->entity_first + 1);
     u32 body = record_field(s, s->node_b[node], 0);
+    u32 tags = record_field(s, s->node_b[node], 1);
+    for (u32 i = 0; i < list_count(s, tags); i++) {
+        if (text_equal(token_text(s, s->node_tokens[list_items(s, tags)[i]]), TEXT("no_bounds_check"))) l->bounds_off = true;
+    }
     definitions_grow(l);
     bool imported = program->procedure_imports[procedure] != 0;
 
