@@ -201,18 +201,19 @@ static void instance_add(Checker *c, u32 entity, const u32 *words, u32 count, u3
 }
 
 // The scope of an instance: the declarations of the file and the bindings,
-// not the locals of the procedure whose call made it. The locals are saved.
+// not the locals of the procedure whose call made it. Those stay in place,
+// below the first local that names see, and the bindings go above them.
 typedef struct Saved_Scope {
-    u32 *locals;
     u32 count;
     u32 first_local;
+    u32 local_first;
 } Saved_Scope;
 
 static Saved_Scope bindings_enter(Checker *c, Bindings *bindings, Arena *scratch) {
-    Saved_Scope result = {ARENA_PUSH_ARRAY(scratch, u32, c->local_count + 1), c->local_count, c->procedure_first_local};
-    memcpy(result.locals, c->locals, sizeof(u32) * c->local_count);
-    c->local_count = 0;
-    c->procedure_first_local = 0;
+    (void)scratch;
+    Saved_Scope result = {c->local_count, c->procedure_first_local, c->local_first};
+    c->local_first = c->local_count;
+    c->procedure_first_local = c->local_count;
     c->locals[c->local_count++] = 0;
     Entities *e = &c->program->entities;
     for (u32 i = 0; i < bindings->count; i++) {
@@ -229,9 +230,9 @@ static Saved_Scope bindings_enter(Checker *c, Bindings *bindings, Arena *scratch
 
 static void bindings_leave(Checker *c, Saved_Scope saved) {
     c->instance_depth--;
-    memcpy(c->locals, saved.locals, sizeof(u32) * saved.count);
     c->local_count = saved.count;
     c->procedure_first_local = saved.first_local;
+    c->local_first = saved.local_first;
 }
 
 // The flattened parameters of a declaration: a field and a name for each.
@@ -388,12 +389,12 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
             // declaration, with no local of the caller in scope.
             u32 place = TYPE_INVALID;
             if (type_is_plain(s, procedure_node, parameters, parameter_count, parameters[p].type_node)) {
-                u32 saved_count = c->local_count;
-                c->local_count = 0;
+                u32 saved_first = c->local_first;
+                c->local_first = c->local_count;
                 c->current_file = declaration_file;
                 place = check_type(c, parameters[p].type_node);
                 c->current_file = call_file;
-                c->local_count = saved_count;
+                c->local_first = saved_first;
             }
             Operand operand = check_expression(c, value, place);
             if (operand.mode == MODE_INVALID) ok = false;

@@ -303,7 +303,7 @@ u32 module_lookup(Checker *c, u32 module, Text name) {
 // source module, then the language.
 u32 scope_lookup(Checker *c, Text name) {
     u32 result = 0;
-    for (u32 i = c->local_count; i > 0 && result == 0; i--) {
+    for (u32 i = c->local_count; i > c->local_first && result == 0; i--) {
         u32 entity = c->locals[i - 1];
         if (text_equal(c->program->entities.names[entity], name)) result = entity + 1;
     }
@@ -1014,8 +1014,9 @@ static bool pointed_records_resolve(Checker *c, u32 entity) {
     u32 value = constant_value_node(c, entity);
     if (value != 0 && s->node_kinds[value] == NODE_PROCEDURE_TYPE) {
         u32 saved_local_count = c->local_count;
+        u32 saved_local_first = c->local_first;
         u32 saved_file = c->current_file;
-        c->local_count = 0;
+        c->local_first = c->local_count;
         c->current_file = file_of_node(s, e->nodes[entity]);
         u32 lists[2] = {record_field(s, s->node_a[value], 1), record_field(s, s->node_a[value], 2)};
         for (u32 l = 0; l < 2; l++) {
@@ -1038,6 +1039,7 @@ static bool pointed_records_resolve(Checker *c, u32 entity) {
             }
         }
         c->local_count = saved_local_count;
+        c->local_first = saved_local_first;
         c->current_file = saved_file;
     }
     return e->states[entity] != ENTITY_UNRESOLVED;
@@ -1077,11 +1079,13 @@ void resolve_entity(Checker *c, u32 entity) {
         // A local declaration is checked where it stands; this saves the
         // locals of the procedure that asked.
         u32 saved_local_count = c->local_count;
+        u32 saved_local_first = c->local_first;
         u32 saved_first_local = c->procedure_first_local;
         u32 saved_file = c->current_file;
         if (e->flags[entity] & ENTITY_GLOBAL) {
-            c->local_count = 0;
-            c->procedure_first_local = 0;
+            // The locals of the body that asked stay in place, hidden.
+            c->local_first = c->local_count;
+            c->procedure_first_local = c->local_count;
             c->current_file = file_of_node(s, declaration);
         }
         if (flags & DECLARATION_CONSTANT) {
@@ -1193,6 +1197,7 @@ void resolve_entity(Checker *c, u32 entity) {
         }
         if (e->flags[entity] & ENTITY_GLOBAL) {
             c->local_count = saved_local_count;
+            c->local_first = saved_local_first;
             c->procedure_first_local = saved_first_local;
             c->current_file = saved_file;
         }

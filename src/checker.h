@@ -83,6 +83,9 @@ typedef struct Checker {
     // start and cuts the stack back at its end.
     u32 *locals;
     u32 local_count;
+    // The first local that names see: a declaration of a file checked inside
+    // a body hides the locals below and keeps them, as its own go above.
+    u32 local_first;
     u32 local_capacity;
 
     // The procedure whose body is checked.
