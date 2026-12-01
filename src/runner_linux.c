@@ -1,7 +1,7 @@
 #include "runner.h"
 #include "system.h"
 
-typedef i64 (*Procedure_Six)(i64, i64, i64, i64, i64, i64);
+u64 runner_call(void *procedure, const i64 *arguments, void *context);
 
 static i64 extend(Types *types, u32 type, u64 raw) {
     u32 bits = (u32)types->sizes[type] * 8;
@@ -32,9 +32,13 @@ bool run(Program *program, u32 procedure, const i64 *arguments, i64 *result) {
         ok = system_memory_protect(memory, program->rodata_start, true, false) &&
              system_memory_protect(memory + program->rodata_start, program->data_start - program->rodata_start, false, false);
         if (ok) {
-            // Six arguments in the six registers: a callee reads the ones it has.
-            Procedure_Six call = (Procedure_Six)(void *)(memory + program->code_starts[procedure]);
-            u64 raw = (u64)call(arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5]);
+            // Six arguments in the six registers: a callee reads the ones it
+            // has. The context is a copy of the default one, as at the entry of a thread.
+            u64 context_words[512];
+            u64 context_size = program->types.sizes[program->context_type];
+            if (context_size > sizeof(context_words)) fault_stop(__FILE__, __LINE__, "the context of the runner passed its bound");
+            memcpy(context_words, memory + program->rodata_start + program->context_default_offset, context_size);
+            u64 raw = runner_call(memory + program->code_starts[procedure], arguments, context_words);
             Types *types = &program->types;
             u32 type = program->procedure_types[procedure];
             u32 result_type = types->result_counts[type] > 0 ? types->field_types[types->field_firsts[type] + types->field_counts[type]] : TYPE_VOID;

@@ -52,6 +52,8 @@ typedef enum Ir_Op {
     IR_DATA,          // the address of data: a: the section; b: the offset. No instruction, as a slot
     IR_PROCEDURE,     // the address of a procedure: a: the procedure
     IR_CALL_INDIRECT, // a: the address of the procedure; b: the slot of the results or IR_NO_VALUE; c: list of arguments
+    IR_CONTEXT,       // the address of the current context, from r15
+    IR_SET_CONTEXT,   // a: the address of the new context, to r15
 } Ir_Op;
 
 #define IR_NO_VALUE 0xFFFFFFFFu

@@ -84,7 +84,7 @@ u32 constant_string(Checker *c, Text value) {
 }
 
 // A table of names: open addressing; a slot holds an entity + 1.
-static bool table_insert(Checker *c, u32 *slots, u32 capacity, u32 entity) {
+bool table_insert(Checker *c, u32 *slots, u32 capacity, u32 entity) {
     Text name = c->program->entities.names[entity];
     u32 slot = text_hash(name) & (capacity - 1);
     bool result = true;
@@ -201,6 +201,7 @@ static void universe_create(Checker *c) {
         {"offset_of", BUILTIN_OFFSET_OF}, {"type_of", BUILTIN_TYPE_OF}, {"min", BUILTIN_MIN}, {"max", BUILTIN_MAX},
         {"abs", BUILTIN_ABS}, {"clamp", BUILTIN_CLAMP}, {"raw_data", BUILTIN_RAW_DATA}, {"card", BUILTIN_CARD},
         {"assert", BUILTIN_ASSERT}, {"panic", BUILTIN_PANIC}, {"unreachable", BUILTIN_UNREACHABLE},
+        {"context_default", BUILTIN_CONTEXT_DEFAULT},
     };
     for (u32 i = 0; i < COUNT_OF(builtins); i++) universe_add(c, ENTITY_BUILTIN, builtins[i].name, TYPE_INVALID, 0, builtins[i].builtin);
 }
@@ -825,6 +826,8 @@ bool check(Arena *arena, Program *program) {
     program->procedure_entity_firsts = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
     program->procedure_entity_ends = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
     program->procedure_snapshots = ARENA_PUSH_ARRAY(arena, Snapshot *, PROCEDURE_CAPACITY);
+    program->procedure_context_uses = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
+    program->procedure_context_pushes = ARENA_PUSH_ARRAY(arena, u8, PROCEDURE_CAPACITY);
 
     // The scope of each source module, sized from its declarations.
     c->module_slots = ARENA_PUSH_ARRAY(arena, u32 *, s->module_count);
@@ -849,6 +852,7 @@ bool check(Arena *arena, Program *program) {
     universe_create(c);
     intrinsics_create(c);
     for (u32 file = 0; file < s->file_count; file++) collect_file(c, file);
+    context_create(c);
     // Each declaration of the file, in the order of the source; each one
     // resolves the ones it reads first.
     for (u32 entity = 0; entity < e->count; entity++) {
@@ -860,7 +864,9 @@ bool check(Arena *arena, Program *program) {
         u32 declarations = s->node_a[s->file_roots[file]];
         for (u32 i = 0; i < list_count(s, declarations); i++) {
             u32 node = list_items(s, declarations)[i];
-            if (s->node_kinds[node] == NODE_EXPRESSION_STATEMENT) check_expression(c, s->node_a[node], TYPE_INVALID);
+            bool added = s->node_kinds[node] == NODE_EXPRESSION_STATEMENT && s->node_kinds[s->node_a[node]] == NODE_TAGGED &&
+                         text_equal(token_text(s, s->node_tokens[s->node_a[node]]), TEXT("add_context"));
+            if (s->node_kinds[node] == NODE_EXPRESSION_STATEMENT && !added) check_expression(c, s->node_a[node], TYPE_INVALID);
         }
     }
     // The bodies, after every declaration of the file has its type. A body
@@ -868,6 +874,7 @@ bool check(Arena *arena, Program *program) {
     for (u32 p = 0; p < program->procedure_count; p++) {
         if (!c->procedure_done[p]) check_procedure_body(c, p);
     }
+    context_close(c);
     bool result = s->error_count == 0;
     return result;
 }

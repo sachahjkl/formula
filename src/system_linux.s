@@ -26,4 +26,22 @@ system_call:
     syscall
     ret
 
+# runner_call(procedure, arguments, context): the six integer arguments
+# from the array, and r15 to the context, as a procedure of formula expects.
+    .globl runner_call
+runner_call:
+    push %r15
+    mov %rdx, %r15
+    mov %rdi, %rax
+    mov %rsi, %r11
+    mov (%r11), %rdi
+    mov 8(%r11), %rsi
+    mov 16(%r11), %rdx
+    mov 24(%r11), %rcx
+    mov 32(%r11), %r8
+    mov 40(%r11), %r9
+    call *%rax
+    pop %r15
+    ret
+
     .section .note.GNU-stack, "", @progbits

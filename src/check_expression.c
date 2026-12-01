@@ -1062,6 +1062,10 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
         }
         break;
     }
+    case BUILTIN_CONTEXT_DEFAULT:
+        if (count != 0) error_at(c, node, "context_default takes no argument");
+        result = value_operand(c->program->context_type);
+        break;
     case BUILTIN_PANIC:
     case BUILTIN_UNREACHABLE: {
         if (builtin == BUILTIN_PANIC && count != 1) error_at(c, node, "panic takes a message");
@@ -1141,7 +1145,8 @@ static Operand check_call(Checker *c, u32 node, u32 expected) {
                 result.type = type;
             }
         } else {
-            instantiate_procedure(c, node, callee_node, entity, &result);
+            u32 instance = instantiate_procedure(c, node, callee_node, entity, &result);
+            context_call(c, instance, node);
         }
     } else if (callee.mode == MODE_BUILTIN) {
         u32 entity = c->program->node_entities[callee_node];
@@ -1211,6 +1216,11 @@ static Operand check_call(Checker *c, u32 node, u32 expected) {
             ok = false;
         }
         if (ok) {
+            // A direct call may read the context through its callee; an
+            // indirect call of the default form may, always.
+            u32 callee_entity = node_names_entity(c->program, callee_node) ? c->program->node_entities[callee_node] : 0;
+            if (callee_entity != 0 && e->kinds[callee_entity] == ENTITY_PROCEDURE) context_call(c, e->procedures[callee_entity], node);
+            else if (types->call_forms[type] == CALL_FORM_DEFAULT) context_read(c, node);
             if (result_count == 0) {
                 result.mode = MODE_NO_VALUE;
                 result.type = TYPE_VOID;
@@ -1259,6 +1269,12 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
     Operand result = invalid();
     switch ((Node_Kind)s->node_kinds[node]) {
     case NODE_NAME: result = check_name(c, node); break;
+    case NODE_CONTEXT:
+        // A value, not a variable: a change of the context is a push_context.
+        context_read(c, node);
+        result = value_operand(c->program->context_type);
+        record(c, node, result);
+        break;
     case NODE_INTEGER:
     case NODE_FLOAT:
     case NODE_STRING:

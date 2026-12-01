@@ -1,7 +1,7 @@
 // The typecheck of procedure bodies and statements.
 #include "checker.h"
 
-static void check_statement(Checker *c, u32 node);
+void check_statement(Checker *c, u32 node);
 
 static void scope_open(Checker *c) {
     // The entity 0 marks the start of a block.
@@ -662,7 +662,7 @@ static bool terminates(Checker *c, u32 node) {
     return result;
 }
 
-static void check_statement(Checker *c, u32 node) {
+void check_statement(Checker *c, u32 node) {
     Source *s = c->source;
     switch ((Node_Kind)s->node_kinds[node]) {
     case NODE_EXPRESSION_STATEMENT: {
@@ -701,7 +701,7 @@ static void check_statement(Checker *c, u32 node) {
     case NODE_BRANCH: check_branch(c, node); break;
     case NODE_TAGGED: check_statement(c, s->node_a[node]); break;
     case NODE_USING: error_at(c, node, "using comes with records in this compiler"); break;
-    case NODE_PUSH_CONTEXT: error_at(c, node, "push_context comes with the context of this compiler"); break;
+    case NODE_PUSH_CONTEXT: check_push_context(c, node); break;
     default: error_at(c, node, "this statement comes with a later layer of the compiler"); break;
     }
 }
@@ -717,6 +717,7 @@ void check_procedure_body(Checker *c, u32 procedure) {
     u32 saved_first_local = c->procedure_first_local;
     u32 saved_target_count = c->target_count;
     u32 saved_defer_depth = c->defer_depth;
+    u32 saved_push_depth = c->push_depth;
     u32 saved_file = c->current_file;
     u32 mark = c->local_count;
     c->procedure = procedure;
@@ -724,6 +725,7 @@ void check_procedure_body(Checker *c, u32 procedure) {
     c->procedure_first_local = c->local_count;
     c->target_count = 0;
     c->defer_depth = 0;
+    c->push_depth = 0;
     scope_open(c);
     program->procedure_entity_firsts[procedure] = program->entities.count;
 
@@ -756,5 +758,6 @@ void check_procedure_body(Checker *c, u32 procedure) {
     c->procedure_first_local = saved_first_local;
     c->target_count = saved_target_count;
     c->defer_depth = saved_defer_depth;
+    c->push_depth = saved_push_depth;
     c->current_file = saved_file;
 }

@@ -172,6 +172,14 @@ void data_globals(Program *program) {
             if (value != 0 && s->node_kinds[value] != NODE_UNDEFINED) data_write(program, SECTION_DATA, offset, type, value);
         }
     }
+    // The default context: zero base fields, and the defaults of the added ones.
+    u32 context = program->context_type;
+    program->context_default_offset = data_reserve(program, SECTION_RODATA, types->sizes[context], types->aligns[context]);
+    for (u32 i = 0; i + 1 < program->context_defaults.count; i += 2) {
+        u32 field = program->context_defaults.items[i];
+        u64 offset = program->context_default_offset + types->field_offsets[field];
+        data_write(program, SECTION_RODATA, offset, types->field_types[field], program->context_defaults.items[i + 1]);
+    }
 }
 
 static u64 page_forward(u64 value) {

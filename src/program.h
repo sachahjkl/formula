@@ -66,6 +66,7 @@ typedef enum Builtin {
     BUILTIN_ASSERT,
     BUILTIN_PANIC,
     BUILTIN_UNREACHABLE,
+    BUILTIN_CONTEXT_DEFAULT,
     // base:intrinsics
     BUILTIN_TYPE_IS_INTEGER,
     BUILTIN_TYPE_IS_NUMERIC,
@@ -151,6 +152,19 @@ typedef struct Program {
     // first word of the key, count of words, procedure. The keys are in instance_keys.
     U32_Array instances;
     U32_Array instance_keys;
+
+    // The context: its record, the defaults of the fields that #add_context
+    // gives (pairs: field, node of the value), and the offset of its default
+    // value in rodata.
+    u32 context_type;
+    U32_Array context_defaults;
+    u64 context_default_offset;
+    // For each procedure: the node + 1 of its first read of the context
+    // outside a push_context, after the closure over the calls; and whether
+    // it changes r15 by a push_context. A procedure with either keeps r15.
+    u32 *procedure_context_uses;
+    u8 *procedure_context_pushes;
+    U32_Array context_calls;   // three words each: caller, callee, node of the call
 
     // The machine code of all procedures, one after the other.
     u8 *code;

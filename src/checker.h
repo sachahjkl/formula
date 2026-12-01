@@ -50,6 +50,7 @@ typedef struct Checker {
     u32 target_nodes[256];
     u32 target_count;
     u32 defer_depth;
+    u32 push_depth;     // the push_context blocks around the code that is checked
 
     // For each procedure: its body is checked.
     u8 *procedure_done;
@@ -74,6 +75,15 @@ u32 constant_string(Checker *c, Text value);
 
 // Scopes.
 u32 scope_lookup(Checker *c, Text name);
+// The code reads the context: the procedure keeps it, unless a push_context gives it.
+void context_read(Checker *c, u32 node);
+// A call from the procedure that is checked: the callee may read the context.
+void context_call(Checker *c, u32 callee_procedure, u32 node);
+void context_create(Checker *c);
+void context_close(Checker *c);
+void check_push_context(Checker *c, u32 node);
+void check_statement(Checker *c, u32 node);
+bool table_insert(Checker *c, u32 *slots, u32 capacity, u32 entity);
 u32 module_lookup(Checker *c, u32 module, Text name);
 Operand operand_of_entity(Checker *c, u32 node, u32 entity);
 void scope_declare_local(Checker *c, u32 entity, u32 node);

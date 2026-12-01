@@ -175,6 +175,12 @@ static u32 parse_directive(Parser *p) {
     u32 name = p->token;
     if (!expect(p, TOKEN_NAME, "expected the name of a directive after '#'")) return 0;
     Text text = token_text(p->source, name);
+    if (text_equal(text, TEXT("add_context"))) {
+        // #add_context name: T = default, a field of the context.
+        u32 inner = parse_statement(p);
+        if (p->failed) return 0;
+        return node_add(p, NODE_TAGGED, name, inner, 0);
+    }
     if (is_directive_with_expression(text)) {
         u32 inner;
         if (text_equal(text, TEXT("code")) && peek(p) == TOKEN_LEFT_BRACE) {

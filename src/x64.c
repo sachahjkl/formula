@@ -57,6 +57,7 @@ typedef struct Generator {
     u32 frame_size;      // below the saved registers
     u32 saved_count;
     u8 saved[5];
+    bool keeps_context;  // r15 holds the context: no value takes it
 
     u32 *block_offsets;  // in the code
     Patch *patches;
@@ -627,6 +628,12 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     case IR_PROCEDURE:
         // Placed by the entry, by the moves of the edges, or where used.
         break;
+    case IR_CONTEXT:
+        store_value(g, v, R15);
+        break;
+    case IR_SET_CONTEXT:
+        load_value(g, R15, ir->a[v]);
+        break;
     case IR_ADD:
     case IR_SUBTRACT:
     case IR_AND:
@@ -948,7 +955,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
 static bool has_location(Ir *ir, u32 v) {
     Ir_Op op = (Ir_Op)ir->ops[v];
     return op != IR_NOP && op != IR_CONSTANT && op != IR_SLOT && op != IR_DATA && op != IR_PROCEDURE && op != IR_STORE && op != IR_JUMP &&
-           op != IR_BRANCH && op != IR_RETURN && op != IR_TRAP && op != IR_COPY && op != IR_ZERO && op != IR_BOUNDS;
+           op != IR_BRANCH && op != IR_RETURN && op != IR_TRAP && op != IR_COPY && op != IR_ZERO && op != IR_BOUNDS && op != IR_SET_CONTEXT;
 }
 
 // Calls f for each value operand of the instruction.
@@ -964,6 +971,7 @@ static bool has_location(Ir *ir, u32 v) {
         case IR_GREATER_EQUAL: case IR_STORE: case IR_COPY: case IR_BOUNDS:                            \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; break;                               \
         case IR_NEGATE: case IR_NOT: case IR_CONVERT: case IR_LOAD: case IR_BRANCH: case IR_ZERO:      \
+        case IR_SET_CONTEXT:                                                                           \
             operands_[0] = (ir)->a[v]; break;                                                          \
         case IR_SELECT:                                                                                \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; operands_[2] = (ir)->c[v]; break;    \
@@ -1248,6 +1256,8 @@ static void allocate(Generator *g) {
     u32 holder[16];
     for (u32 r = 0; r < 16; r++) holder[r] = IR_NO_VALUE;
     bool used_callee[5] = {false, false, false, false, false};
+    // A procedure that keeps the context keeps r15, the last callee-saved register.
+    u32 callee_limit = g->keeps_context ? 4 : 5;
     u32 spill_offset = 0;
     // The slots of the address-taken variables first.
     for (u32 v = 0; v < n; v++) {
@@ -1278,7 +1288,7 @@ static void allocate(Generator *g) {
                 if (holder[caller_saved[k]] == IR_NO_VALUE) chosen = caller_saved[k];
             }
         }
-        for (u32 k = 0; k < 5 && chosen == NO_REGISTER && !is_float; k++) {
+        for (u32 k = 0; k < callee_limit && chosen == NO_REGISTER && !is_float; k++) {
             if (holder[callee_saved[k]] == IR_NO_VALUE) {
                 chosen = callee_saved[k];
                 used_callee[k] = true;
@@ -1410,6 +1420,7 @@ bool generate(Arena *arena, Program *program) {
         generator.ir = &ir;
         generator.arena = scratch.arena;
         generator.e = &emitter;
+        generator.keeps_context = program->procedure_context_uses[p] != 0 || program->procedure_context_pushes[p] != 0;
         program->code_starts[p] = code_offset(&emitter);
         generate_procedure(&generator, p);
         program->code_ends[p] = code_offset(&emitter);

@@ -51,6 +51,8 @@ typedef struct Lowerer {
     Target targets[TARGET_MOST];
     u32 target_count;
     u32 defers[DEFER_MOST];
+    // For a push_context, the context to restore at its exits; else IR_NO_VALUE.
+    u32 defer_contexts[DEFER_MOST];
     u32 defer_count;
 } Lowerer;
 
@@ -862,6 +864,7 @@ static u32 lower_expression_inner(Lowerer *l, u32 node) {
             break;
         }
         case NODE_CALL: result = lower_call(l, node); break;
+        case NODE_CONTEXT: result = emit(l, IR_CONTEXT, IR_64, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE); break;
         case NODE_CAST: result = lower_conversion(l, node, s->node_b[node]); break;
         case NODE_AUTO_CAST: result = lower_conversion(l, node, s->node_a[node]); break;
         case NODE_ADDRESS:
@@ -1302,6 +1305,9 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
     case BUILTIN_UNREACHABLE:
         emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
         break;
+    case BUILTIN_CONTEXT_DEFAULT:
+        result = data_address(l, SECTION_RODATA, l->program->context_default_offset);
+        break;
     case BUILTIN_CARD: {
         // The count of set bits, by the halves of each width (no popcnt).
         u32 value = lower_expression(l, items[0]);
@@ -1489,9 +1495,47 @@ static void run_defers(Lowerer *l, u32 down_to) {
         u32 saved = l->defer_count;
         // A defer inside a defer runs at the end of the inner one only.
         l->defer_count = i - 1;
-        lower_statement(l, l->defers[i - 1]);
+        if (l->defer_contexts[i - 1] != IR_NO_VALUE) emit(l, IR_SET_CONTEXT, IR_VOID, l->defer_contexts[i - 1], IR_NO_VALUE, IR_NO_VALUE);
+        else lower_statement(l, l->defers[i - 1]);
         l->defer_count = saved;
     }
+}
+
+// The new context is a copy on the stack; r15 points to it in the block,
+// and each exit of the block gives r15 its value back, as a defer does.
+static void lower_push_context(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Types *types = l->types;
+    u32 context = program->context_type;
+    u32 size = (u32)types->sizes[context];
+    u32 value = s->node_a[node];
+    u32 slot = slot_new(l, size, types->aligns[context]);
+    u32 saved = emit(l, IR_CONTEXT, IR_64, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+    bool short_form = s->node_kinds[value] == NODE_COMPOUND && s->node_a[value] == 0 && list_count(s, s->node_b[value]) > 0 &&
+                      s->node_kinds[list_items(s, s->node_b[value])[0]] == NODE_FIELD_VALUE;
+    if (short_form) {
+        emit(l, IR_COPY, IR_VOID, slot, saved, size);
+        u32 elements = s->node_b[value];
+        for (u32 i = 0; i < list_count(s, elements); i++) {
+            u32 item = list_items(s, elements)[i];
+            u32 field = program->node_entities[item];
+            u32 field_value = lower_expression(l, s->node_b[item]);
+            u32 address = address_add(l, slot, types->field_offsets[field]);
+            store_to(l, address, field_value, types->field_types[field]);
+        }
+    } else {
+        u32 source = lower_expression(l, value);
+        emit(l, IR_COPY, IR_VOID, slot, source, size);
+    }
+    emit(l, IR_SET_CONTEXT, IR_VOID, slot, IR_NO_VALUE, IR_NO_VALUE);
+    u32 defers = l->defer_count;
+    if (l->defer_count == DEFER_MOST) fault_stop(__FILE__, __LINE__, "defers past their bound");
+    l->defer_contexts[l->defer_count] = saved;
+    l->defers[l->defer_count++] = node;
+    lower_statement(l, s->node_b[node]);
+    if (l->block != NO_BLOCK) run_defers(l, defers);
+    l->defer_count = defers;
 }
 
 static void lower_block(Lowerer *l, u32 list) {
@@ -2170,8 +2214,10 @@ static void lower_statement(Lowerer *l, u32 node) {
     case NODE_SWITCH: lower_switch(l, node); break;
     case NODE_DEFER:
         if (l->defer_count == DEFER_MOST) fault_stop(__FILE__, __LINE__, "defers past their bound");
+        l->defer_contexts[l->defer_count] = IR_NO_VALUE;
         l->defers[l->defer_count++] = s->node_a[node];
         break;
+    case NODE_PUSH_CONTEXT: lower_push_context(l, node); break;
     case NODE_RETURN: lower_return(l, node); break;
     case NODE_BRANCH: lower_branch(l, node); break;
     case NODE_TAGGED: lower_statement(l, s->node_a[node]); break;

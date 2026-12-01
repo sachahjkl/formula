@@ -38,7 +38,7 @@ entry :: proc "c" (record: ^operation.Context) -> ! {
 }
 ```
 
-The size of `Context` is a measure: the base fields take 64 bytes. A copy at each `push_context` costs its size; the compiler gives a warning above 256 bytes.
+The size of `Context` is a measure: the base fields take 56 bytes. A copy at each `push_context` costs its size; the compiler gives a warning above 256 bytes.
 
 ## How the context travels
 
@@ -66,6 +66,13 @@ The size of `Context` is a measure: the base fields take 64 bytes. A copy at eac
 - **The modus record as the context of formula.** Property 19 of modus forbids it: a contract of the system does not depend on a feature of one language.
 - **A writable context field** (`context.x = y` in Jai). The scope of the change is then the rest of the procedure, which a reader does not see. `push_context` names the block.
 - **Fields added by the build program during the compile.** The layout of `Context` is fixed before the first procedure is generated ([metaprogramming.md](metaprogramming.md), "The phases and the waves"). An added field after that point changes code that exists.
+
+## The state of the compiler
+
+- **The base fields have the types of the compiler until the base library exists.** `Allocator` and `Logger` are records of two `rawptr` (`procedure`, `data`), `temp` is a `rawptr`, and `assertion_failed` is a `proc "contextless" (message: string)`. The base library will give them their types, and the compiler will then read `Context` from it.
+- **`uses_context` is a closure over the calls, not over the strongly connected components.** Each call outside a `push_context` is an edge from the caller to the callee. A work list over the edges, sorted by callee, marks each caller once, so the cost is linear in the count of calls.
+- **A `push_context` restores `r15` as a defer does.** The lowering keeps the old `r15` as an SSA value, and each exit of the block (its end, `break`, `continue`, `return`) sets `r15` to that value again. A procedure with a `push_context` keeps `r15` out of the allocation even when it reads no context at its entry. It changes `r15` and gives it back, as a callee-saved register needs.
+- **The runner gives each call a copy of the default context**, as the entry of a thread will.
 
 ## Subtle points
 
