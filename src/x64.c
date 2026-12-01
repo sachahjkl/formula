@@ -70,8 +70,15 @@ typedef struct Generator {
     Location *locations;
     u32 frame_size;      // below the saved registers
     u32 saved_count;
-    u8 saved[5];
+    u8 saved[8];
     bool keeps_context;  // r15 holds the context: no value takes it
+    // The call form "win64" (the Microsoft x64 convention): the parameters by
+    // position in rcx, rdx, r8, r9 or xmm0 to xmm3, then the stack after 32
+    // bytes of shadow space; rsi, rdi and xmm6 to xmm15 are callee-saved, so
+    // the procedure saves them: rsi and rdi with the others, the xmm
+    // registers in 160 bytes of the frame at xmm_save below rbp.
+    bool win64;
+    i32 xmm_save;
     bool release;        // the selection and the allocation of the release mode
     // The release mode: for each call (by its value), the values in
     // caller-saved registers that live across it, saved to their slots
@@ -704,6 +711,8 @@ static void copy_bytes(Emitter *e, u32 count, bool zero) {
 
 static void epilogue(Generator *g) {
     Emitter *e = g->e;
+    // movdqu xmm6 to xmm15 back from the frame.
+    for (u32 k = 0; k < 10 && g->win64; k++) sse_memory_at(e, 0xF3, 0x6F, (u8)(6 + k), RBP, g->xmm_save + (i32)(16 * k));
     if (g->saved_count > 0) {
         // rsp back to the saved registers: lea rsp, [rbp - 8 * count]
         rex(e, true, RSP, 0, RBP, false);
@@ -1233,6 +1242,81 @@ static void emit_store(Generator *g, u32 v) {
 
 static void crossing_save(Generator *g, u32 call, bool load);
 
+// A call of the form "win64" (the Microsoft x64 convention): each argument by
+// its position, in rcx, rdx, r8 and r9 or xmm0 to xmm3, then on the stack
+// above 32 bytes of shadow space that the caller reserves; rsp on 16 bytes at
+// the call. The one result comes in rax or xmm0, with any bits above its
+// type: they are cleared here.
+static void call_win64(Generator *g, u32 v) {
+    static const u8 registers[4] = {RCX, RDX, R8, R9};
+    Ir *ir = g->ir;
+    Emitter *e = g->e;
+    Ir_Type type = (Ir_Type)ir->types[v];
+    u32 list = ir->c[v];
+    u32 count = ir->extra.items[list];
+    u32 stack_bytes = (32 + 8 * (count > 4 ? count - 4 : 0) + 15) & ~(u32)15;
+    rex(e, true, 0, 0, RSP, false);
+    x64_emit(e, 0x81);
+    x64_emit(e, (u8)(0xE8 | (RSP & 7)));
+    emit_u32(e, stack_bytes);
+    // The stack first: a float goes through xmm0, which the floats below write after.
+    for (u32 i = 4; i < count; i++) {
+        u32 argument = ir->extra.items[list + 1 + i];
+        i32 place = (i32)(32 + 8 * (i - 4));
+        if (ir_type_is_float((Ir_Type)ir->types[argument])) {
+            load_float(g, 0, argument);
+            sse_memory_at(e, ir->types[argument] == IR_F32 ? 0xF3 : 0xF2, 0x11, 0, RSP, place);
+        } else {
+            load_value(g, R11, argument);
+            memory_move(e, false, 8, R11, RSP, place);
+        }
+    }
+    // The floats next: their loads use r11, which the moves below may hold.
+    for (u32 i = 0; i < count && i < 4; i++) {
+        u32 argument = ir->extra.items[list + 1 + i];
+        if (ir_type_is_float((Ir_Type)ir->types[argument])) load_float(g, (u8)i, argument);
+    }
+    Move moves[5];
+    u32 move_count = 0;
+    for (u32 i = 0; i < count && i < 4; i++) {
+        u32 argument = ir->extra.items[list + 1 + i];
+        if (ir_type_is_float((Ir_Type)ir->types[argument])) continue;
+        moves[move_count].destination = (Location){registers[i], 0};
+        moves[move_count].value = argument;
+        moves[move_count].from_reg = NO_REGISTER;
+        move_count++;
+    }
+    if (ir->ops[v] == IR_CALL_INDIRECT) {
+        // The address of the procedure goes to r10 with the arguments, so no move breaks it.
+        moves[move_count].destination = (Location){R10, 0};
+        moves[move_count].value = ir->a[v];
+        moves[move_count].from_reg = NO_REGISTER;
+        move_count++;
+    }
+    parallel_move(g, moves, move_count);
+    if (ir->ops[v] == IR_CALL_INDIRECT) {
+        // call r10
+        x64_emit(e, 0x41);
+        x64_emit(e, 0xFF);
+        x64_emit(e, (u8)(0xD0 | (R10 & 7)));
+    } else {
+        x64_emit(e, 0xE8);
+        u32_array_push(e->arena, &e->call_offsets, code_offset(e));
+        u32_array_push(e->arena, &e->call_offsets, ir->a[v]);
+        emit_u32(e, 0);
+    }
+    rex(e, true, 0, 0, RSP, false);
+    x64_emit(e, 0x81);
+    x64_emit(e, (u8)(0xC0 | (RSP & 7)));
+    emit_u32(e, stack_bytes);
+    if (ir_type_is_float(type)) {
+        store_float(g, v, 0);
+    } else {
+        x64_canonical(e, RAX, type);
+        store_value(g, v, RAX);
+    }
+}
+
 static u32 terminator_of(Ir *ir, u32 block);
 
 // Whether the block is only a test after its phis: a branch, after an
@@ -1679,6 +1763,11 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     case IR_CALL:
     case IR_CALL_INDIRECT: {
         if (g->release) crossing_save(g, v, false);
+        if (ir->b2[v] & CALL_WIN64) {
+            call_win64(g, v);
+            if (g->release) crossing_save(g, v, true);
+            break;
+        }
         u32 list = ir->c[v];
         u32 count = ir->extra.items[list];
         // The arguments past the sixth go on the stack, one word each, with
@@ -2808,6 +2897,13 @@ static void allocate(Generator *g) {
     for (u32 k = 0; k < 5; k++) {
         if (used_callee[k]) g->saved[g->saved_count++] = callee_saved[k];
     }
+    // The call form "win64": rsi and rdi are callee-saved there and hold
+    // values here; r15 is callee-saved there too, and a push_context writes it.
+    if (g->win64) {
+        g->saved[g->saved_count++] = RSI;
+        g->saved[g->saved_count++] = RDI;
+        if (g->keeps_context) g->saved[g->saved_count++] = R15;
+    }
     // The slot where a value in a caller-saved register waits across a call.
     // A value with holes waits there in its slot too.
     for (u32 v = 0; v < n && g->release; v++) {
@@ -2830,6 +2926,11 @@ static void allocate(Generator *g) {
             spill_offset += 16;
             g->vector_scratch = -(i32)(spill_offset + 8 * g->saved_count);
         }
+    }
+    // The 160 bytes where a procedure of "win64" keeps xmm6 to xmm15.
+    if (g->win64) {
+        spill_offset += 160;
+        g->xmm_save = -(i32)(spill_offset + 8 * g->saved_count);
     }
     // The loads of the values with holes: at the start of each exit of a hole
     // where the value is live, unless the exit is in another hole of it.
@@ -2909,9 +3010,14 @@ static void generate_procedure(Generator *g, u32 procedure) {
             x64_emit(e, (u8)(0xE8 | (RSP & 7)));
             emit_u32(e, g->frame_size);
         }
+        // movdqu xmm6 to xmm15 to the frame.
+        for (u32 k = 0; k < 10 && g->win64; k++) sse_memory_at(e, 0xF3, 0x7F, (u8)(6 + k), RBP, g->xmm_save + (i32)(16 * k));
         // The parameters from their registers to their places, extended by
         // their types. Each class counts its registers: integers in rdi to
-        // r9 then the stack, floats in xmm0 to xmm7.
+        // r9 then the stack, floats in xmm0 to xmm7. The call form "win64"
+        // counts the places: rcx, rdx, r8 and r9 or xmm0 to xmm3, then the
+        // stack above the 32 bytes of shadow space.
+        static const u8 win64_registers[4] = {RCX, RDX, R8, R9};
         u32 entry = g->order[0];
         U32_Array *entry_list = &ir->block_instructions[entry];
         Program *program = g->program;
@@ -2919,42 +3025,53 @@ static void generate_procedure(Generator *g, u32 procedure) {
         u32 procedure_type = program->procedure_types[procedure];
         u32 shift = results_in_memory(types, procedure_type) ? 1 : 0;
         u32 total = types->field_counts[procedure_type] + shift;
-        u8 classes[260];
-        u32 class_index[260];
+        u8 arrivals[260];   // the register where each parameter arrives, or NO_REGISTER: the stack
+        i32 stack_places[260];
         u32 integer_next = 0;
         u32 float_next = 0;
         for (u32 i = 0; i < total && i < 260; i++) {
             bool is_float = i >= shift && types->kinds[types->field_types[types->field_firsts[procedure_type] + i - shift]] == KIND_FLOAT;
-            classes[i] = is_float ? 1 : 0;
-            class_index[i] = is_float ? float_next++ : integer_next++;
+            arrivals[i] = NO_REGISTER;
+            stack_places[i] = 0;
+            if (g->win64 && i < 4) arrivals[i] = is_float ? (u8)(XMM0 + i) : win64_registers[i];
+            else if (g->win64) stack_places[i] = (i32)(16 + 32 + 8 * (i - 4));
+            else if (is_float) arrivals[i] = (u8)(XMM0 + float_next++);
+            else if (integer_next < 6) arrivals[i] = argument_registers[integer_next++];
+            else stack_places[i] = (i32)(16 + 8 * (integer_next++ - 6));
         }
         Move moves[6];
         u32 count = 0;
         for (u32 k = 0; k < entry_list->count; k++) {
             u32 v = entry_list->items[k];
             if (ir->ops[v] != IR_PARAMETER || (g->locations[v].reg == NO_REGISTER && g->locations[v].offset == 0)) continue;
-            u32 index = ir->a[v];
-            if (classes[index] == 1) {
+            u8 arrival = arrivals[ir->a[v]];
+            if (is_xmm(arrival)) {
                 // A float: from its xmm register to its place, before any code uses xmm.
-                if (is_xmm(g->locations[v].reg)) move(e, g->locations[v].reg, (u8)(XMM0 + class_index[index]));
-                else sse_frame(e, ir->types[v] == IR_F32 ? 0xF3 : 0xF2, 0x11, (u8)class_index[index], g->locations[v].offset);
-            } else if (class_index[index] < 6) {
+                if (is_xmm(g->locations[v].reg)) move(e, g->locations[v].reg, arrival);
+                else sse_frame(e, ir->types[v] == IR_F32 ? 0xF3 : 0xF2, 0x11, (u8)(arrival - XMM0), g->locations[v].offset);
+            } else if (arrival != NO_REGISTER) {
                 moves[count].destination = g->locations[v];
                 moves[count].value = v;
-                moves[count].from_reg = argument_registers[class_index[index]];
+                moves[count].from_reg = arrival;
                 count++;
             }
         }
         for (u32 i = 0; i < count; i++) x64_canonical(e, moves[i].from_reg, (Ir_Type)ir->types[moves[i].value]);
         parallel_move(g, moves, count);
-        // The integer parameters past the sixth: above the return address and the saved rbp.
+        // The parameters on the stack: above the return address and the saved
+        // rbp. A float of "win64" goes through xmm0, which the floats above left.
         for (u32 k = 0; k < entry_list->count; k++) {
             u32 v = entry_list->items[k];
-            if (ir->ops[v] != IR_PARAMETER || classes[ir->a[v]] == 1 || class_index[ir->a[v]] < 6) continue;
+            if (ir->ops[v] != IR_PARAMETER || arrivals[ir->a[v]] != NO_REGISTER) continue;
             if (g->locations[v].reg == NO_REGISTER && g->locations[v].offset == 0) continue;
-            load_frame(e, R11, (i32)(16 + 8 * (class_index[ir->a[v]] - 6)));
-            x64_canonical(e, R11, (Ir_Type)ir->types[v]);
-            store_value(g, v, R11);
+            if (ir_type_is_float((Ir_Type)ir->types[v])) {
+                sse_frame(e, ir->types[v] == IR_F32 ? 0xF3 : 0xF2, 0x10, 0, stack_places[ir->a[v]]);
+                store_float(g, v, 0);
+            } else {
+                load_frame(e, R11, stack_places[ir->a[v]]);
+                x64_canonical(e, R11, (Ir_Type)ir->types[v]);
+                store_value(g, v, R11);
+            }
         }
 
         for (u32 i = 0; i < g->order_count; i++) {
@@ -3090,6 +3207,7 @@ static void generate_job(void *argument, u32 worker, u32 index) {
         generator.arena = scratch.arena;
         generator.e = e;
         generator.keeps_context = program->procedure_context_uses[procedure] != 0 || program->procedure_context_pushes[procedure] != 0;
+        generator.win64 = program->types.call_forms[program->procedure_types[procedure]] == CALL_FORM_WIN64;
         generator.release = program->source.options != NULL && program->source.options->release;
         generate_procedure(&generator, procedure);
     }

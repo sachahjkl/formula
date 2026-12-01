@@ -199,7 +199,7 @@ A workspace in the modification mode holds `f :: proc() -> int { return 1 }` and
 
 What compile-time code can read:
 
-- **The files of the inputs.** The build program names each input with `input_file` or `input_folder`. The compiler records the path and the BLAKE3 hash of each file it reads. A recipe of modus gives the inputs by hash, so the record of the compile names exactly what it read. `#load("name")` reads a path from the folder of its file, `..` allowed, as in Odin (decided by the owner on 2026-12-02, so the translated code of modus reads its resources unchanged); the record of each file that it reads, with its hash, comes with the cache of modules.
+- **The files of the inputs.** The build program names each input with `input_file` or `input_folder`. The compiler records the path and the BLAKE3 hash of each file it reads. A recipe of modus gives the inputs by hash, so the record of the compile names exactly what it read. `#load("name")` reads a path from the folder of its file, `..` allowed, as in Odin (decided by the owner on 2026-12-02, so the translated code of modus reads its resources unchanged); its value is a constant string, and a variable with no type that it starts has the type `[]u8`, as in Odin (`kernel_file := #load(...)` of the boot program of modus); the record of each file that it reads, with its hash, comes with the cache of modules.
 - **The options, the source and the messages.**
 - **Its own memory.** Each run has an arena of the interpreter. A pointer of compile-time code is an offset in that memory: it never shows an address of the host.
 

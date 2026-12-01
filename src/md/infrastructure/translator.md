@@ -38,7 +38,7 @@ Most constructs are the same text, because the syntax of formula is the syntax o
 |---|---|
 | Declarations, procedures, records, enumerations, unions, `distinct`, `bit_set`, arrays, slices, `#simd`, `where`, `$T` | The same text |
 | `intrinsics.` procedures that modus uses | The same names in `base:intrinsics` of formula |
-| `proc "contextless"` and `proc "c"` | The same |
+| `proc "contextless"`, `proc "c"` and `proc "win64"` | The same |
 | A procedure type `proc(...)` of the default form | `proc "contextless" (...)`: modus reads no context, and an indirect call through a default type keeps `r15` live ([../features/context.md](../features/context.md), "How the context travels") |
 | A default `proc` that reads no context | The same: it pays nothing ([../features/context.md](../features/context.md)) |
 | `#load(path)` | `#load(name)` of an input that the build program of modus declares |
@@ -130,13 +130,25 @@ Each item is changed by hand once, in the Odin source of modus, or gets a rule; 
   | `cld; rep; movsb (%rdi %rsi %rcx) -> (%rdi %rsi %rcx)` | `return x86_rep_movsb(p0, p1, p2)` |
   | `stac; cld; rep; movsb; clac (%rdi %rsi %rcx) -> (%rdi %rsi %rcx)` | `x86_stac()`, the three results from `x86_rep_movsb(p0, p1, p2)`, `x86_clac()`, then the return of the three |
 
-  - **What stays**: the 6 files hold no other template. The folders `boot` and `modulus` still fail for other reasons: the call form `win64` and `#load` in `boot`, the files of WebAssembly in `modulus`.
+  - **What stays**: the 6 files hold no other template. The folder `modulus` still fails for another reason: the files of WebAssembly. `boot` compiles (section "The boot program").
 - **Declarations with no body** (`foreign _ { name :: proc "c" (...) --- }`): 41 blocks in 34 files. Each one names an export of another module (`days_in_month` of `imports`) or a procedure of an assembly file of the runtime (`system_enter`). formula keeps the declaration with no body; the build program binds it to an import of a module or to the runtime. The translator keeps the `foreign` blocks: formula reads them as lists of declarations, with the attributes of the block on each. Decision: `foreign import name "path"` (5 in modus, each an assembly file of the runtime or the name of a module) is read and dropped, not kept as a record for the build program. The build program of modus knows the assembly files of the runtime and the modules that it builds, so the path adds no fact; a declaration with no body is bound by its name (`@(link_name)` when it has one).
 - **The assembly files of the runtime** (`src/runtime/memory.asm`, `enter.asm`): assembled by NASM today. They become assembly of modus that `assemble` reads, or procedures with intrinsics.
 - **`core:` in `src`**: 4 files. `aes_impl.odin` of the copy of the cryptography of Odin, two tests of AMD64 vectors whose names do not end in `_test.odin`, and `outside/projects/core_probe`, a probe of `core:` for outside modules. Each one changes in Odin, or stays out of the translation.
-- **The call form `win64`**: 25 uses in 2 files of `boot`. The boot program is a UEFI file, not a module ([../features/language.md](../features/language.md), "Procedures").
+- **The call form `win64`**: 25 uses in 2 files of `boot`. formula compiles it: the owner decided on 2026-12-01 that formula builds the boot program too (section "The boot program").
 - **WebAssembly**: `modulus` has files for `wasm64p32` (3 intrinsics of WebAssembly, `apic_wasm64p32.odin` and others). formula targets x86-64 only, so the WebAssembly kernel stays with Odin and LLVM.
 - **Behaviour that differs.** A program that depends on a detail that formula changes (the order of evaluation of a call's arguments, a result of a float expression contracted by LLVM) is found by the tests, not by the translator.
+
+## The boot program
+
+`src/boot` of modus is a UEFI application, not a module. Odin builds it with `-target:freestanding_amd64_win64`, NASM assembles `jump.asm` and `memory.asm`, and `lld-link /subsystem:efi_application /entry:efi_main` links it. formula builds it with no other tool: `examples/modus_boot` compiles `build/modus/boot` and writes `boot.efi` with `formula:pe` ([outputs.md](outputs.md), "An EFI application").
+
+- **The borders of the firmware name their call form.** `efi_main`, each procedure of a table of UEFI and `boot_jump` are `proc "win64"` in the source, and formula gives them the Microsoft x64 convention ([../features/language.md](../features/language.md), "Procedures"). The other procedures of `boot` and of the modules that it imports call each other only, so they keep the forms of formula.
+- **The target: `--define TARGET_OS=Freestanding`**, as `ODIN_OS` of `freestanding_amd64_win64`. No other define: `base:target` has no member for the convention of a target, because no code of modus reads one.
+- **Refused: `"c"` as `"win64"` on a UEFI target**, as Odin does for `freestanding_amd64_win64`. No code that formula does not compile calls a procedure `"c"` of `boot`, so the form of `"c"` changes no behaviour there; one meaning of `"c"` for every target is one fact less.
+- **`jump.asm` becomes machine bytes in the build program.** `boot_jump` is a declaration with no body; the build binds it to the 50 bytes of its 16 instructions (`BOOT_JUMP` in `examples/modus_boot/build.fm`, one comment for each instruction), as the stub of the ELF wrapper ([outputs.md](outputs.md)). Refused: an intrinsic that loads `rsp` and jumps, which changes the source of modus for one procedure that runs once; the assembler of modus, which reads its own syntax and not the syntax of NASM; reading `jump.asm` at build time, which needs an assembler of NASM in formula.
+- **`__chkstk`, `memory.asm`, `_fltused` and `_tls_index` have no use.** formula calls no `__chkstk` (the stack of the firmware is all present), and its copies are inline code, not calls of `memcpy` and `memset`. The two variables stay as exports with no reader.
+- **The inputs come by `#config`.** `KERNEL_MODULE`, `BOOT_IMAGE` and `SYSTEM_KEY` name the three files that `boot` reads with `#load`, by paths from the folder of its files. The project test and the measure give placeholders of 64, 64 and 40 bytes.
+- **Measure (2026-12-01).** `boot.efi` has 3,877,376 bytes. In QEMU with OVMF (`odin run tools/formula -- efi-run`, in `nix develop .#efi`), it starts, reads its loaded image through the protocols of the firmware, prints its lines, then refuses the placeholder key: "the key number of the boot program is not 1 to 64". The build of modus with its real inputs is the next step (`ROADMAP.md`).
 
 ## The checks
 

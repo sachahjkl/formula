@@ -13,6 +13,7 @@ The compiler in C gives facts: the bytes of the segments, the exports, the symbo
 | A module | The writer of modus, `modus:contract/module_file_writer`, translated to formula, run by the build program | modus, and a Linux host through the ELF wrapper |
 | The debug object of a module | The writer of modus, `modus:contract/debug_object`, translated, run by the build program | The stop reports and the debugger of modus |
 | The ELF wrapper of a module | A source module of formula, run by the build program | A Linux host: the tests of the compiler, the host tools |
+| An EFI application (PE32+) | `library/pe` (`formula:pe`), run by the build program | The firmware: the boot program of modus |
 
 ## One writer of the module format
 
@@ -66,9 +67,21 @@ The open points of this first layer:
 - **The loader code of modus runs it on the host, not modus**: `tools/module_run` uses the code of the loader in a Linux process. A running modus machine has not loaded it: the call through the remote service of a running machine is the next step (`ROADMAP.md`).
 - **The imports on Linux**: the stub binds no import slot. A module that uses the system needs the procedures of Linux system calls in its import slots, and `module_run` needs the modules that it imports.
 
+## An EFI application
+
+The boot program of modus is an EFI application: a PE32+ file that the firmware loads, not a module. `library/pe` writes it from the image of a workspace, in formula, as `library/elf` writes a Linux executable.
+
+- **The layout.** The headers fill the first 0x400 bytes: the DOS header (`MZ`, the place 0x40 of the PE signature), the COFF header (x86-64, no time stamp, so the same inputs give the same bytes, an executable image with addresses past 2 GiB), the optional header of PE32+ (the base 0x140000000, sections on 0x1000 in memory and on 0x200 in the file, the subsystem EFI_APPLICATION, 10, a dynamic base, NX compatible) and the table of the sections. Then one section for each part of the image, in its order: `.text` (code: run, read), `.rdata` (constant data: read), `.data` (data: read, write); `.bound` (run, read) for the bound code; `.reloc`. The image starts at 0x1000 from the base, and each part of it starts on a page, so the sections follow each other with no gap, as PE asks. A part with no byte has no section.
+- **The rebases are base relocations.** Each rebase of the image is an entry DIR64 (type 10) of `.reloc`, in one block for each page of 4 KiB; a block of an odd count ends with an entry ABSOLUTE (type 0). The words of the file hold the addresses at the preferred base; the firmware adds the difference when it loads the file elsewhere. The data directory 5 names `.reloc`. The compiler gives the rebases in increasing order, so the blocks follow the pages.
+- **The entry is a procedure of `"win64"`**, `efi_main` of the boot program: the firmware calls it with the image handle and the system table in `rcx` and `rdx`. No stub: the procedure is the entry.
+- **The bound code.** A declaration with no body (`boot_jump` of the boot program) is bound by its name to machine bytes that the build program gives (`pe.Binding`): the bytes go to `.bound`, on 16 bytes, and the place of the declaration in `.text` gets a `jmp rel32` to them. The code must hold no rebase.
+- **Tests.** `examples/efi_hello` prints a line on the console of the firmware through the table of the system, calls a declaration with no body bound to `mov eax, 42; ret`, then turns the machine off with the runtime services. `formula test` builds it, and `examples/modus_boot` (the boot program of modus, [translator.md](translator.md), "The boot program"), with the compilers of clang and chibicc, compares the files byte for byte and reads their headers back: the signatures, x86-64, PE32+, EFI_APPLICATION, the sections in their places, the entry in a section that runs, and each base relocation on a word that holds an address of the image. No firmware runs in `test`. The opt-in command `efi-run`, in the dev shell `nix develop .#efi` (QEMU and the OVMF firmware of Nixpkgs), runs each file in QEMU with no window, the console on the serial port: `hello.efi` prints "hello from formula" and turns the machine off; `boot.efi` starts and stops at the check of its placeholder key.
+- **Measure (2026-12-01).** `hello.efi` has 14,336 bytes; `efi-run` takes 36 s, most of it the 30 s bound of the run of `boot.efi`, which waits on its boot display.
+
 ## Refused forms
 
 - **A writer of the module format in the C of the compiler.** A second writer. A check that compares its bytes with the bytes of the writer of modus finds a drift, but the drift then exists. The writer of modus run by the build program cannot drift: it is the same source.
 - **A Linux ELF executable written by the compiler in C.** A second output format beside the module, a second kind of entry in the cache, and code on the host that is not the code on modus.
+- **A PE file through `lld-link`**, the build of the boot program today. An object file of COFF, a linker and its version in the chain, for one file whose layout the image already fixes.
 - **The text of the assembler of modus as the output**, assembled by the module `assemble`. That route keeps one writer, but each instruction is printed and parsed again, and the assembler knows a subset of the instructions (no AVX). It is the route of chibicc in modus, where the speed of the compile is not a goal.
 - **An ELF object and the linker and converter of the tool of modus.** That is the build of today, with `lld` and the converter, and their cost. The compiler places the code itself.

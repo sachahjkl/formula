@@ -511,6 +511,13 @@ static void integer_range_note(Checker *c, u32 type) {
 
 static bool assignable(Checker *c, Operand operand, u32 type);
 
+u32 variable_type_default(Checker *c, u32 node, u32 type) {
+    Source *s = c->source;
+    bool load = type == TYPE_UNTYPED_STRING && s->node_kinds[node] == NODE_DIRECTIVE && text_equal(token_text(s, s->node_tokens[node]), TEXT("load"));
+    u32 result = load ? type_slice(c->types, TYPE_U8) : type_default(c->types, type);
+    return result;
+}
+
 bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *place) {
     Types *types = c->types;
     Program *program = c->program;

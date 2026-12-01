@@ -73,6 +73,18 @@
         trim-trailing-whitespace.enable = true;
       };
     };
+
+    shellArguments = {
+      # rustc builds the Rust programs of the command bench; it links with
+      # the cc of the shell.
+      packages = preCommitCheck.enabledPackages ++ [odin pkgs.rustc] ++ compilerBuildTools;
+      # The source of modus that the command translate converts.
+      MODUS_SOURCE = modus;
+      # The C compiler of the command bench: the clang of the shell is plain
+      # for the compiler, and the C programs of bench need a C library.
+      BENCHMARK_CC = "${pkgs.llvmPackages_18.clang}/bin/clang";
+      inherit (preCommitCheck) shellHook;
+    };
   in {
     checks.${system} = {
       pre-commit = preCommitCheck;
@@ -110,16 +122,15 @@
 
     formatter.${system} = pkgs.alejandra;
 
-    devShells.${system}.default = pkgs.mkShell {
-      # rustc builds the Rust programs of the command bench; it links with
-      # the cc of the shell.
-      packages = preCommitCheck.enabledPackages ++ [odin pkgs.rustc] ++ compilerBuildTools;
-      # The source of modus that the command translate converts.
-      MODUS_SOURCE = modus;
-      # The C compiler of the command bench: the clang of the shell is plain
-      # for the compiler, and the C programs of bench need a C library.
-      BENCHMARK_CC = "${pkgs.llvmPackages_18.clang}/bin/clang";
-      inherit (preCommitCheck) shellHook;
+    devShells.${system} = {
+      default = pkgs.mkShell shellArguments;
+      # The opt-in command efi-run of the project tool runs the EFI example in
+      # QEMU with the OVMF firmware: they stay out of the default shell.
+      efi = pkgs.mkShell (shellArguments
+        // {
+          packages = shellArguments.packages ++ [pkgs.qemu_kvm];
+          OVMF_FD = "${pkgs.OVMF.fd}/FV/OVMF.fd";
+        });
     };
   };
 }

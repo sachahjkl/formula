@@ -45,7 +45,7 @@ typedef enum Ir_Op {
                       // mode) adds the rest of the address: constants, a displacement; c, an
                       // index or IR_NO_VALUE, times 1 << (b2 >> ADDRESS_SCALE_SHIFT)
     IR_STORE,         // a: the address; b: the value; constants, c and the scale as IR_LOAD
-    IR_CALL,          // a: the procedure; c: list of arguments
+    IR_CALL,          // a: the procedure; c: list of arguments; b2: CALL_WIN64 for the call form "win64"
     IR_RESULT,        // a: the call; b: the index of the result
     IR_JUMP,          // a: the block
     IR_BRANCH,        // a: the condition; b: the block if true; c: the block if false
@@ -59,7 +59,7 @@ typedef enum Ir_Op {
                       // c is in the piece of the procedure, not in rodata
     IR_DATA,          // the address of data: a: the section; b: the offset. No instruction, as a slot
     IR_PROCEDURE,     // the address of a procedure: a: the procedure
-    IR_CALL_INDIRECT, // a: the address of the procedure; b: the slot of the results or IR_NO_VALUE; c: list of arguments
+    IR_CALL_INDIRECT, // a: the address of the procedure; b: the slot of the results or IR_NO_VALUE; c: list of arguments; b2 as IR_CALL
     IR_CONTEXT,       // the address of the current context, from r15
     IR_SET_CONTEXT,   // a: the address of the new context, to r15
     IR_ATOMIC,        // a: the address; b: the value or the expected value; c: the new value of a CAS; b2: kind | order << 4
@@ -120,6 +120,8 @@ typedef enum Atomic_Kind {
 
 // The flags in b2 of IR_PARAMETER and IR_LOAD.
 enum { PARAMETER_IN_MEMORY = 1, LOAD_VOLATILE = 1, ADDRESS_SCALE_SHIFT = 1 };
+// The flag in b2 of IR_CALL and IR_CALL_INDIRECT: the Microsoft x64 convention.
+enum { CALL_WIN64 = 1 };
 
 // The orders of Atomic_Memory_Order, as their values.
 enum { ORDER_RELAXED = 0, ORDER_CONSUME, ORDER_ACQUIRE, ORDER_RELEASE, ORDER_ACQUIRE_RELEASE, ORDER_SEQUENTIAL };
@@ -161,6 +163,10 @@ bool type_in_memory(Types *types, u32 type);
 // The results of a procedure that has one in memory go through a hidden
 // pointer to a record of all its results: their offsets, and its size.
 bool results_in_memory(Types *types, u32 procedure_type);
+// The call form "win64" passes a value in memory of 1, 2, 4 or 8 bytes as its
+// bytes in a register, and returns it in rax: the type of that register, or
+// IR_VOID for any other type.
+Ir_Type win64_register_type(Types *types, u32 type);
 u64 results_layout(Types *types, u32 procedure_type, u64 *offsets, u32 *align);
 
 // Lowers one procedure into the IR, in the arena.

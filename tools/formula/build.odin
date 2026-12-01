@@ -223,6 +223,7 @@ test :: proc(release: bool) -> bool {
 	// The example of the first module builds with the translated tree of modus.
 	translate() or_return
 	examples_test() or_return
+	efi_test() or_return
 	return module_run_test()
 }
 

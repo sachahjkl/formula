@@ -148,7 +148,7 @@ static void check_local_declaration(Checker *c, u32 node) {
                     continue;
                 }
                 Operand operand = check_expression(c, value, type);
-                u32 to = type != TYPE_INVALID ? type : type_default(types, operand.type);
+                u32 to = type != TYPE_INVALID ? type : variable_type_default(c, value, operand.type);
                 if (operand.mode != MODE_INVALID && type == TYPE_INVALID && operand.type == TYPE_UNTYPED_NIL) {
                     error_at(c, value, "nil has no type: give the variable a type");
                     to = TYPE_INVALID;

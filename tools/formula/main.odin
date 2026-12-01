@@ -1,6 +1,7 @@
 // The project tool: it checks the changelog fragments and the roadmap, builds
-// the compiler with clang and with chibicc, runs the tests, and times the
-// benchmarks against C, Rust and Odin. Run it from the
+// the compiler with clang and with chibicc, runs the tests, times the
+// benchmarks against C, Rust and Odin, and runs the EFI examples in QEMU on
+// demand (efi-run). Run it from the
 // root of the repository: odin run tools/formula -- <command>.
 package formula_tool
 
@@ -9,7 +10,7 @@ import "core:os"
 import "core:slice"
 import "core:strconv"
 
-USAGE :: "usage: formula check | build [--release] | test [--release] | translate | measure | site | bench [--runs N]"
+USAGE :: "usage: formula check | build [--release] | test [--release] | translate | measure | site | bench [--runs N] | efi-run"
 
 // The entries of a folder in the order of their names, so each run does the same steps.
 entries_sorted :: proc(folder: string) -> (entries: []os.File_Info, ok: bool) {
@@ -50,7 +51,7 @@ main :: proc() {
 	}
 	release := false
 	for option in os.args[2:] {
-		if option != "--release" || command == "check" || command == "translate" || command == "measure" || command == "site" {
+		if option != "--release" || command == "check" || command == "translate" || command == "measure" || command == "site" || command == "efi-run" {
 			fmt.eprintln(USAGE)
 			os.exit(2)
 		}
@@ -70,6 +71,8 @@ main :: proc() {
 		ok = measure()
 	case "site":
 		ok = site()
+	case "efi-run":
+		ok = efi_run()
 	case:
 		fmt.eprintln(USAGE)
 		os.exit(2)

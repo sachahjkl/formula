@@ -620,7 +620,8 @@ u32 check_procedure_type(Checker *c, u32 node) {
         // The names of Odin for System V on x86-64 are one form here.
         if (text_equal(text, TEXT("\"c\"")) || text_equal(text, TEXT("\"cdecl\"")) || text_equal(text, TEXT("\"system\"")) || text_equal(text, TEXT("\"sysv\""))) call_form = CALL_FORM_C;
         else if (text_equal(text, TEXT("\"contextless\""))) call_form = CALL_FORM_CONTEXTLESS;
-        else if (!text_equal(text, TEXT("\"odin\""))) error_at(c, node, "this call form is unknown: formula knows \"odin\", \"contextless\", and \"c\" with its names \"cdecl\", \"system\" and \"sysv\"");
+        else if (text_equal(text, TEXT("\"win64\""))) call_form = CALL_FORM_WIN64;
+        else if (!text_equal(text, TEXT("\"odin\""))) error_at(c, node, "this call form is unknown: formula knows \"odin\", \"contextless\", \"win64\", and \"c\" with its names \"cdecl\", \"system\" and \"sysv\"");
     }
     // Check the types first: a field type can be a procedure type, whose
     // own fields must not come between the fields of this one.
@@ -682,6 +683,8 @@ u32 check_procedure_type(Checker *c, u32 node) {
             }
         }
     }
+    // The Microsoft convention returns one value: several results have no place there.
+    if (call_form == CALL_FORM_WIN64 && counts[1] > 1) error_at(c, node, "a procedure of the form \"win64\" has at most one result");
     u32 result = type_procedure(types, first, counts[0], counts[1], type_flags, call_form);
     return result;
 }
@@ -1236,7 +1239,7 @@ void resolve_entity(Checker *c, u32 entity) {
             if (value != 0) {
                 Operand operand = check_expression(c, value, type);
                 if (type == TYPE_INVALID) {
-                    type = type_default(c->types, operand.type);
+                    type = variable_type_default(c, value, operand.type);
                     if (operand.type == TYPE_UNTYPED_NIL) error_at(c, value, "nil has no type: give the variable a type");
                 }
                 convert_to(c, value, &operand, type, "the variable");

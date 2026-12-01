@@ -208,6 +208,9 @@ Operand check_expression(Checker *c, u32 node, u32 expected);
 Operand check_value_of_type(Checker *c, u32 node, u32 type, const char *place);
 // Converts an operand that is checked to a type; false and a diagnostic when it cannot.
 bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *place);
+// The type of a variable with no declared type: the default type of its value,
+// and []u8 for #load(name), as in Odin.
+u32 variable_type_default(Checker *c, u32 node, u32 type);
 u32 check_type(Checker *c, u32 node);
 bool constant_tree(Checker *c, u32 node);
 bool types_identical(Checker *c, u32 a, u32 b);

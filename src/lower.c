@@ -132,6 +132,13 @@ bool type_in_memory(Types *types, u32 type) {
            kind == KIND_SIMD || kind == KIND_SOA || type_wide(types, type);
 }
 
+Ir_Type win64_register_type(Types *types, u32 type) {
+    u64 size = types->sizes[type];
+    Ir_Type result = IR_VOID;
+    if (type_in_memory(types, type)) result = size == 1 ? IR_U8 : size == 2 ? IR_U16 : size == 4 ? IR_U32 : size == 8 ? IR_64 : IR_VOID;
+    return result;
+}
+
 bool results_in_memory(Types *types, u32 procedure_type) {
     u32 first = types->field_firsts[procedure_type] + types->field_counts[procedure_type];
     u32 count = types->result_counts[procedure_type];
@@ -143,6 +150,8 @@ bool results_in_memory(Types *types, u32 procedure_type) {
         // registers of the results are the integer registers.
         if (type_in_memory(types, type) || (count > 1 && types->kinds[type] == KIND_FLOAT)) result = true;
     }
+    // The call form "win64" has one result: a record of 1, 2, 4 or 8 bytes comes in rax.
+    if (types->call_forms[procedure_type] == CALL_FORM_WIN64 && count == 1 && win64_register_type(types, types->field_types[first]) != IR_VOID) result = false;
     return result;
 }
 
@@ -3591,6 +3600,22 @@ static u32 lower_call(Lowerer *l, u32 node) {
                 values[variadic_index] = slice;
             }
         }
+        // The call form "win64": a value in memory of 1, 2, 4 or 8 bytes goes
+        // as its bytes in a register; another one by the address of a copy,
+        // which the callee may write, as the Microsoft convention says.
+        bool win64 = types->call_forms[type] == CALL_FORM_WIN64;
+        for (u32 p = 0; p < parameter_count && win64; p++) {
+            u32 parameter_type = types->field_types[first + p];
+            if (values[p] == IR_NO_VALUE || !type_in_memory(types, parameter_type)) continue;
+            Ir_Type in_register = win64_register_type(types, parameter_type);
+            if (in_register != IR_VOID) {
+                values[p] = emit(l, IR_LOAD, in_register, values[p], IR_NO_VALUE, IR_NO_VALUE);
+            } else {
+                u32 copy = slot_new(l, types->sizes[parameter_type], types->aligns[parameter_type]);
+                emit(l, IR_COPY, IR_VOID, copy, values[p], (u32)types->sizes[parameter_type]);
+                values[p] = copy;
+            }
+        }
         u32 result_count = types->result_counts[type];
         u32 hidden = IR_NO_VALUE;
         u32 list;
@@ -3609,9 +3634,19 @@ static u32 lower_call(Lowerer *l, u32 node) {
         }
         scratch_end(scratch);
         Ir_Type result_type = result_count == 1 && hidden == IR_NO_VALUE ? ir_type_of(types, types->field_types[first + parameter_count]) : IR_64;
+        // A record result of "win64" in rax: its bytes go to a slot, which is its value.
+        Ir_Type result_register = win64 && result_count == 1 && hidden == IR_NO_VALUE ? win64_register_type(types, types->field_types[first + parameter_count]) : IR_VOID;
+        if (result_register != IR_VOID) result_type = result_register;
         if (direct) result = emit(l, IR_CALL, result_type, target, hidden, list);
         else result = emit(l, IR_CALL_INDIRECT, result_type, callee_value, hidden, list);
+        if (win64) l->ir->b2[result] = CALL_WIN64;
         if (hidden != IR_NO_VALUE && result_count == 1) result = call_result(l, result, type, 0);
+        if (result_register != IR_VOID) {
+            u32 result_type_index = types->field_types[first + parameter_count];
+            u32 slot = slot_new(l, types->sizes[result_type_index], types->aligns[result_type_index]);
+            emit(l, IR_STORE, IR_VOID, slot, result, IR_NO_VALUE);
+            result = slot;
+        }
         if (types->flags[type] & TYPE_FLAG_DIVERGING) emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
     }
     return result;
@@ -4811,6 +4846,11 @@ static void return_values(Lowerer *l, u32 *computed) {
     }
     // The values are taken before the defers run, as in Odin.
     run_defers(l, 0);
+    // A record result of "win64" in rax: its bytes, from its copy.
+    if (l->hidden_results == IR_NO_VALUE && types->call_forms[type] == CALL_FORM_WIN64 && result_count == 1) {
+        Ir_Type in_register = win64_register_type(types, types->field_types[first]);
+        if (in_register != IR_VOID) computed[0] = emit(l, IR_LOAD, in_register, computed[0], IR_NO_VALUE, IR_NO_VALUE);
+    }
     u32 list;
     if (l->hidden_results != IR_NO_VALUE) {
         u64 offsets[256];
@@ -4982,7 +5022,13 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir, Data_Piece *pi
         if (e->procedures[entity] == procedure && (e->flags[entity] & (ENTITY_PARAMETER | ENTITY_RESULT)) && e->kinds[entity] == ENTITY_VARIABLE) {
             u32 index = e->value_indexes[entity];
             u32 entity_type = e->types[entity];
-            if (index < parameter_count && type_in_memory(types, entity_type)) {
+            if (index < parameter_count && types->call_forms[type] == CALL_FORM_WIN64 && win64_register_type(types, entity_type) != IR_VOID) {
+                // A record of "win64" in a register: its bytes go to a slot, its place.
+                u32 bits = emit(l, IR_PARAMETER, win64_register_type(types, entity_type), index + shift, IR_NO_VALUE, IR_NO_VALUE);
+                u32 slot = slot_new(l, types->sizes[entity_type], types->aligns[entity_type]);
+                emit(l, IR_STORE, IR_VOID, slot, bits, IR_NO_VALUE);
+                l->entity_slots[entity - l->entity_first] = slot + 1;
+            } else if (index < parameter_count && type_in_memory(types, entity_type)) {
                 // A parameter in memory arrives as its address, and is read in
                 // place. A parameter takes no assignment, so a body that never
                 // takes its address never writes there: its loads are pure.

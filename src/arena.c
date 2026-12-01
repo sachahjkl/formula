@@ -22,15 +22,19 @@ void arena_reset(Arena *arena) {
 }
 
 void *arena_push(Arena *arena, u64 size, u64 alignment) {
-    u64 start = (arena->used + alignment - 1) & ~(alignment - 1);
+    u64 from = arena->used;
+    u64 start = (from + alignment - 1) & ~(alignment - 1);
     if (start + size > arena->reserved) fault_stop(__FILE__, __LINE__, "an arena is full");
     arena->used = start + size;
     u8 *memory = arena->base + start;
     // Only the bytes that an earlier push gave are set to zero again: a large
-    // table that a phase reserves costs nothing until it is written.
-    if (start < arena->touched) {
+    // table that a phase reserves costs nothing until it is written. The
+    // padding of the alignment too: a reader that copies a range of the arena
+    // (a piece of rodata) must not take the bytes of an earlier push, which
+    // depend on the schedule of the jobs.
+    if (from < arena->touched) {
         u64 end = start + size < arena->touched ? start + size : arena->touched;
-        memset(memory, 0, end - start);
+        memset(arena->base + from, 0, end - from);
     }
     if (start + size > arena->touched) arena->touched = start + size;
     return memory;

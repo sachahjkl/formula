@@ -164,7 +164,7 @@ void context_close(Checker *c) {
     for (u32 p = 0; p < count; p++) {
         u32 form = types->call_forms[program->procedure_types[p]];
         if (program->procedure_context_uses[p] != 0 && form != CALL_FORM_DEFAULT) {
-            error_at(c, program->procedure_context_uses[p] - 1, "a procedure of the form \"c\" or \"contextless\" has no context here: read it inside a push_context");
+            error_at(c, program->procedure_context_uses[p] - 1, "a procedure of the form \"c\", \"win64\" or \"contextless\" has no context here: read it inside a push_context");
         }
     }
 }

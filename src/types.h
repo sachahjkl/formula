@@ -56,6 +56,7 @@ typedef enum Call_Form {
     CALL_FORM_DEFAULT = 0,
     CALL_FORM_CONTEXTLESS = 1,
     CALL_FORM_C = 2,
+    CALL_FORM_WIN64 = 3,  // the Microsoft x64 convention: UEFI (src/md/features/language.md, "Procedures")
 } Call_Form;
 
 // The types that exist before any declaration, at fixed indexes.

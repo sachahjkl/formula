@@ -40,7 +40,7 @@ The compiler is written in C that chibicc compiles, targets x86-64 only, and giv
 - [infrastructure/units.md](infrastructure/units.md): the typecheck by units from the checker of today: the stable numbering of types and procedures, pending tables joined by key, waves, missing names as waits, and the layers
 - [infrastructure/state_machines.md](infrastructure/state_machines.md): the tables of transitions of the unit, the workspace, the wave, the windows of modification, a run of the interpreter and the arenas
 - [infrastructure/speed_budget.md](infrastructure/speed_budget.md): the machine, the targets of the debug and release modes, the budget of each phase and the measures
-- [infrastructure/outputs.md](infrastructure/outputs.md): the compiler writes no format; the writer of modus, the ELF wrapper of a module on Linux, the in-memory runner of the tests
+- [infrastructure/outputs.md](infrastructure/outputs.md): the compiler writes no format; the writer of modus, the ELF wrapper of a module on Linux, the EFI application of the boot program, the in-memory runner of the tests
 - [infrastructure/translator.md](infrastructure/translator.md): the translator from the Odin of modus, its rules, and what needs a person
 - [infrastructure/benchmarks.md](infrastructure/benchmarks.md): the benchmarks against C, Rust and Odin: their purpose, their rules, and the two columns of formula
 - [infrastructure/bootstrap.md](infrastructure/bootstrap.md): why the compiler stays in C that chibicc compiles, and the checks of the chain

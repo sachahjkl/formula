@@ -264,6 +264,28 @@ void data_context_default(Program *program) {
     }
 }
 
+// The rebases in increasing order, by four passes of a radix sort on their
+// bytes: a writer of a format groups them by page (the base relocations of
+// PE, the rebase words of a module).
+static void rebases_sort(Arena *arena, u32 *items, u32 count) {
+    Temp scratch = scratch_begin(&arena, 1);
+    u32 *other = ARENA_PUSH_ARRAY(scratch.arena, u32, count + 1);
+    u32 *from = items;
+    u32 *to = other;
+    for (u32 shift = 0; shift < 32; shift += 8) {
+        u32 starts[257];
+        for (u32 b = 0; b < 257; b++) starts[b] = 0;
+        for (u32 i = 0; i < count; i++) starts[((from[i] >> shift) & 255) + 1]++;
+        for (u32 b = 0; b < 256; b++) starts[b + 1] += starts[b];
+        for (u32 i = 0; i < count; i++) to[starts[(from[i] >> shift) & 255]++] = from[i];
+        u32 *swap = from;
+        from = to;
+        to = swap;
+    }
+    // Four passes: the last one wrote items.
+    scratch_end(scratch);
+}
+
 static u64 page_forward(u64 value) {
     return (value + 4095) & ~(u64)4095;
 }
@@ -291,6 +313,7 @@ bool data_image(Arena *arena, Program *program) {
         memcpy(image + place, &target, 8);
         u32_array_push(arena, &program->rebases, (u32)place);
     }
+    rebases_sort(arena, program->rebases.items, program->rebases.count);
     // The references of the code: a displacement relative to the next instruction.
     for (u32 i = 0; i + 2 < program->code_references.count; i += 3) {
         u64 place = program->code_references.items[i];
