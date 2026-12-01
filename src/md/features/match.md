@@ -1,6 +1,13 @@
 # Pattern matching
 
-Status: **Proposed: not decided by the owner, not implemented.**
+Status: **Decided by the owner on 2026-12-02, not implemented.** The decisions:
+
+1. Patterns go in the cases of `switch`; there is no `match` keyword.
+2. The guard is `case P if cond:`.
+3. `x is P` is an operator and a new keyword; the translator renames the Odin names `is`.
+4. In a pattern, a constant name compares, a variable name is an error, and any other name binds a local.
+5. A switch with patterns on a record covers each case, as on a union or an enumeration; `#partial` opts out.
+6. A match expression comes later, after block expressions.
 
 This file proposes patterns in the cases of `switch`, a guard on a case, and a test operator `is`. Section "Open questions" lists the decisions that the owner must take first.
 
