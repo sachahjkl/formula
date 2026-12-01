@@ -2278,6 +2278,13 @@ static u32 lower_address(Lowerer *l, u32 node) {
             result = slice_literal(l, node, type);
             break;
         }
+        Type_Kind kind = (Type_Kind)types->kinds[type];
+        bool address_like = kind == KIND_POINTER || kind == KIND_MULTI_POINTER || kind == KIND_RAWPTR || kind == KIND_PROCEDURE || kind == KIND_TYPEID || kind == KIND_CSTRING;
+        if (address_like && !type_in_memory(types, type)) {
+            // {} of a pointer or a procedure: zero.
+            result = constant(l, ir_type_of(types, type), 0);
+            break;
+        }
         u32 slot = slot_new(l, types->sizes[type], types->aligns[type]);
         emit(l, IR_ZERO, IR_VOID, slot, IR_NO_VALUE, (u32)types->sizes[type]);
         u32 elements = s->node_b[node];
@@ -3433,14 +3440,27 @@ static void lower_collection_for(Lowerer *l, u32 node) {
     if (types->kinds[type] == KIND_POINTER) type = types->elements[type];
     bool is_string = types->kinds[type] == KIND_STRING;
     bool reverse = (flags & LOOP_REVERSE) != 0;
-    u32 element = is_string ? TYPE_U8 : types->elements[type];
-    u32 base = lower_expression(l, expression);
+    bool members = program->node_modes[expression] == MODE_TYPE && types->kinds[type] == KIND_ENUM;
+    u32 element = is_string ? TYPE_U8 : members ? type : types->elements[type];
     u32 data;
     u32 length;
-    if (types->kinds[type] == KIND_ARRAY) {
+    if (members) {
+        // for m in E: the members in an array of the procedure.
+        u32 count = types->field_counts[type];
+        u32 first = types->field_firsts[type];
+        u64 size = types->sizes[type];
+        data = slot_new(l, size * (count > 0 ? count : 1), types->aligns[type]);
+        for (u32 m = 0; m < count; m++) {
+            u32 value = constant(l, ir_type_of(types, type), (i64)types->field_values[first + m].low);
+            store_to(l, address_add(l, data, m * size), value, type);
+        }
+        length = constant(l, IR_64, (i64)count);
+    } else if (types->kinds[type] == KIND_ARRAY) {
+        u32 base = lower_expression(l, expression);
         data = base;
         length = constant(l, IR_64, (i64)types->counts[type]);
     } else {
+        u32 base = lower_expression(l, expression);
         data = emit(l, IR_LOAD, IR_64, base, IR_NO_VALUE, IR_NO_VALUE);
         length = emit(l, IR_LOAD, IR_64, address_add(l, base, 8), IR_NO_VALUE, IR_NO_VALUE);
     }

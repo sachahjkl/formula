@@ -363,6 +363,20 @@ Operand check_compound(Checker *c, u32 node, u32 expected) {
             error_at(c, node, "a slice literal lives in a procedure: its elements are on its stack");
             ok = false;
         }
+    } else if (ok && count == 0) {
+        // {}: the zero of any type, as in Odin.
+        // A scalar is a constant zero; the rest is a value of zero bytes.
+        bool integer_like = type_is_integer(types, type) || kind == KIND_ENUM || type_is_boolean(types, type);
+        result.type = type;
+        if (integer_like) {
+            result.mode = MODE_CONSTANT;
+            result.constant = constant_integer(c, int128_from_u64(0));
+            ok = false;
+        } else if (type_is_float(types, type)) {
+            result.mode = MODE_CONSTANT;
+            result.constant = constant_float(c, 0.0);
+            ok = false;
+        }
     } else if (ok) {
         error_with_type(c, node, "compound literals of this type come with a later layer of the compiler", type);
         ok = false;
@@ -415,7 +429,7 @@ Operand check_slice(Checker *c, u32 node) {
             if (ends[i] != 0) {
                 Operand end = check_expression(c, ends[i], TYPE_INT);
                 if (end.mode != MODE_INVALID && !type_is_integer(types, end.type)) error_with_type(c, ends[i], "an end of a slice is an integer, not", end.type);
-                else if (end.mode != MODE_INVALID) convert_to(c, ends[i], &end, TYPE_INT, "the end of the slice");
+                else if (end.mode != MODE_INVALID && type_is_untyped(types, end.type)) convert_to(c, ends[i], &end, TYPE_INT, "the end of the slice");
             }
         }
     }

@@ -1518,8 +1518,18 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
             error_at(c, node, "min and max take values, or one type");
         } else if (count == 1) {
             Operand operand = check_expression(c, items[0], TYPE_INVALID);
-            if (operand.mode != MODE_TYPE || !type_is_integer(types, operand.type)) {
-                error_at(c, items[0], "min and max of one argument take an integer type");
+            if (operand.mode == MODE_TYPE && types->kinds[operand.type] == KIND_ENUM && types->field_counts[operand.type] > 0) {
+                // The least or the greatest member of an enumeration.
+                u32 first = types->field_firsts[operand.type];
+                bool is_signed = type_is_signed(types, types->bases[operand.type]);
+                Int128 v = types->field_values[first];
+                for (u32 m = 1; m < types->field_counts[operand.type]; m++) {
+                    i32 order = int128_compare(types->field_values[first + m], v, is_signed);
+                    if (builtin == BUILTIN_MAX ? order > 0 : order < 0) v = types->field_values[first + m];
+                }
+                result = constant_operand(operand.type, constant_integer(c, v));
+            } else if (operand.mode != MODE_TYPE || !type_is_integer(types, operand.type)) {
+                error_at(c, items[0], "min and max of one argument take an integer type or an enumeration");
             } else {
                 u32 bits = (u32)types->sizes[operand.type] * 8;
                 bool is_signed = type_is_signed(types, operand.type);

@@ -488,7 +488,14 @@ static void check_range_for(Checker *c, u32 node) {
                 type = TYPE_STRING;
             }
             Type_Kind kind = (Type_Kind)types->kinds[type];
-            if (kind == KIND_ARRAY || kind == KIND_SLICE) {
+            if (operand.mode == MODE_TYPE && kind == KIND_ENUM) {
+                // for m in E: the members in the order of the declaration, as in Odin.
+                value_types[0] = type;
+                value_types[1] = TYPE_INT;
+                if (flags & LOOP_REFERENCE) error_at(c, node, "for &x does not take an enumeration: its members are no variables");
+            } else if (operand.mode == MODE_TYPE) {
+                error_with_type(c, expression, "a range loop takes an array, a slice, a string, a range or an enumeration, not the type", type);
+            } else if (kind == KIND_ARRAY || kind == KIND_SLICE) {
                 value_types[0] = types->elements[type];
                 value_types[1] = TYPE_INT;
                 if (kind == KIND_ARRAY && types->bases[type] != 0) value_types[1] = types->bases[type];

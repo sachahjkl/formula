@@ -273,6 +273,11 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
     u32 argument_count = list_count(s, arguments);
     u32 given[256];
     for (u32 i = 0; i < parameter_count; i++) given[i] = 0;
+    // The arguments check in the file of the call; the parameters, the
+    // signature and the where clauses in the file of the declaration, whose
+    // imports they name.
+    u32 call_file = c->current_file;
+    u32 declaration_file = file_of_node(s, procedure_node);
     bool ok = true;
     // The arguments by position and by name, as for any call.
     for (u32 i = 0; i < argument_count && ok; i++) {
@@ -318,7 +323,9 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
                 error_at(c, value, "this parameter takes a constant");
                 ok = false;
             } else if (bindings.count < BINDING_MOST) {
+                c->current_file = declaration_file;
                 u32 type = parameters[p].type_node != 0 ? check_type(c, parameters[p].type_node) : type_default(types, operand.type);
+                c->current_file = call_file;
                 convert_to(c, value, &operand, type, "the constant has the type");
                 Binding *b = &bindings.items[bindings.count++];
                 b->name = name;
@@ -329,7 +336,11 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
         } else if (parameters[p].type_node != 0) {
             Operand operand = check_expression(c, value, TYPE_INVALID);
             if (operand.mode == MODE_INVALID) ok = false;
-            else ok = unify(c, &bindings, parameters[p].type_node, type_default(types, operand.type), value);
+            else {
+                c->current_file = declaration_file;
+                ok = unify(c, &bindings, parameters[p].type_node, type_default(types, operand.type), value);
+                c->current_file = call_file;
+            }
         }
     }
     u32 procedure = NO_PROCEDURE;
@@ -342,6 +353,7 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
             Saved_Scope saved = bindings_enter(c, &bindings, scratch.arena);
             bool saved_skip = c->skip_compile_time_parameters;
             c->skip_compile_time_parameters = true;
+            c->current_file = declaration_file;
             u32 type = check_procedure_type(c, type_node);
             c->skip_compile_time_parameters = saved_skip;
             // The where clauses, with the bindings: each is a true constant.
@@ -360,6 +372,7 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
                 instance_add(c, entity, words, word_count, procedure);
                 check_procedure_body(c, procedure);
             }
+            c->current_file = call_file;
             bindings_leave(c, saved);
             scratch_end(scratch);
         }
