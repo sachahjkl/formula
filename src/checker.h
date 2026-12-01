@@ -72,6 +72,9 @@ void error_with_type(Checker *c, u32 node, const char *message, u32 type);
 // The help after a diagnostic on a name: the closest name in scope, or the
 // closest field of the record, when one is close enough.
 void suggest_name(Checker *c, Text name);
+// assert, panic and the bounds checks read the context in a procedure of the
+// default call form, for its assertion handler.
+void assertion_context(Checker *c, u32 node);
 void suggest_field(Checker *c, u32 type, Text name);
 
 // Entities and constants.

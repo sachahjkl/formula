@@ -250,6 +250,8 @@ typedef struct Program {
     u32 order_type;   // Atomic_Memory_Order of base:intrinsics
     U32_Array context_defaults;
     u64 context_default_offset;
+    // bounds_failed of the prelude, which the failed bounds checks call, or NO_PROCEDURE.
+    u32 bounds_failed_procedure;
     // For each procedure: the node + 1 of its first read of the context
     // outside a push_context, after the closure over the calls; and whether
     // it changes r15 by a push_context. A procedure with either keeps r15.

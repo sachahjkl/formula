@@ -732,6 +732,13 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
                 break;
             }
             case IR_BOUNDS:
+                if ((u64)x >= (u64)y && ir->c[v] != IR_NO_VALUE && in->program->bounds_failed_procedure != NO_PROCEDURE) {
+                    // bounds_failed with the index, the limit, the kind and the place; its
+                    // handler may fault first, and the first fault stays.
+                    i64 passed[4] = {x, y, ir->b2[v], (i64)(VIRTUAL_RODATA + ir->c[v])};
+                    i64 returned[4] = {0, 0, 0, 0};
+                    call(in, in->program->bounds_failed_procedure, passed, 4, returned, procedure);
+                }
                 if ((u64)x >= (u64)y) fault(in, "an index out of its bounds", procedure);
                 break;
             case IR_CALL:

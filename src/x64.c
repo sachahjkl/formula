@@ -60,6 +60,7 @@ typedef struct Generator {
     bool keeps_context;  // r15 holds the context: no value takes it
     u32 following;       // the instruction after the one emitted, in its block
     u32 fused;           // a comparison whose flags the next branch reads
+    U32_Array failures;  // pairs: the place of the rel32 of a jae, the bounds check
     u8 fused_condition;
 
     u32 *block_offsets;  // in the code
@@ -1200,13 +1201,27 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         copy_bytes(e, ir->c[v], true);
         break;
     case IR_BOUNDS: {
-        load_value(g, RAX, ir->a[v]);
-        load_value(g, RCX, ir->b[v]);
-        register_register(e, 0x39, RAX, RCX); // cmp rax, rcx
-        u32 inside = short_jump(e, 0x72);     // jb
-        emit(e, 0x0F);
-        emit(e, 0x0B);
-        short_land(e, inside);
+        u8 ra = operand_register(g, ir->a[v], RAX);
+        i32 immediate;
+        if (immediate_of(ir, ir->b[v], &immediate)) {
+            register_immediate(e, 7, ra, immediate);
+        } else {
+            u8 rb = operand_register(g, ir->b[v], RCX);
+            register_register(e, 0x39, ra, rb); // cmp index, limit
+        }
+        if (ir->c[v] == IR_NO_VALUE) {
+            u32 inside = short_jump(e, 0x72); // jb
+            emit(e, 0x0F);
+            emit(e, 0x0B);
+            short_land(e, inside);
+        } else {
+            // jae to the failure after the body, which the hot path never reaches.
+            emit(e, 0x0F);
+            emit(e, 0x83);
+            u32_array_push(g->arena, &g->failures, code_offset(e));
+            u32_array_push(g->arena, &g->failures, v);
+            emit_u32(e, 0);
+        }
         break;
     }
     }
@@ -1671,6 +1686,36 @@ static void generate_procedure(Generator *g, u32 procedure) {
                 g->following = k + 1 < list->count ? list->items[k + 1] : IR_NO_VALUE;
                 emit_instruction(g, list->items[k], next);
             }
+        }
+        // The failures of the bounds checks: the registers hold what they held at
+        // the check, so the index and the limit load as there. bounds_failed
+        // does not come back to the code; ud2 traps when it returns.
+        for (u32 f = 0; f + 1 < g->failures.count; f += 2) {
+            u32 at = g->failures.items[f];
+            u32 check = g->failures.items[f + 1];
+            i32 relative = (i32)(code_offset(e) - (at + 4));
+            u8 *bytes = code_at(e, at);
+            for (u32 b = 0; b < 4; b++) bytes[b] = (u8)((u32)relative >> (8 * b));
+            load_value(g, RAX, ir->a[check]);
+            load_value(g, RCX, ir->b[check]);
+            move(e, RDI, RAX);
+            move(e, RSI, RCX);
+            move_constant(e, RDX, ir->b2[check]);
+            // lea rcx, [rip + place]
+            rex(e, true, RCX, 0, 0, false);
+            emit(e, 0x8D);
+            emit(e, (u8)(0x05 | ((RCX & 7) << 3)));
+            Program *program = g->program;
+            u32_array_push(program->lists, &program->code_references, code_offset(e));
+            u32_array_push(program->lists, &program->code_references, SECTION_RODATA);
+            u32_array_push(program->lists, &program->code_references, ir->c[check]);
+            emit_u32(e, 0);
+            emit(e, 0xE8);
+            u32_array_push(e->arena, &e->call_offsets, code_offset(e));
+            u32_array_push(e->arena, &e->call_offsets, program->bounds_failed_procedure);
+            emit_u32(e, 0);
+            emit(e, 0x0F);
+            emit(e, 0x0B);
         }
         for (u32 p = 0; p < g->patch_count; p++) {
             u32 at = g->patches[p].at;

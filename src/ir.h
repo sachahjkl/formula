@@ -48,7 +48,9 @@ typedef enum Ir_Op {
     IR_TRAP,          // ud2
     IR_COPY,          // a: the destination; b: the source; c: the count of bytes
     IR_ZERO,          // a: the destination; c: the count of bytes
-    IR_BOUNDS,        // a: the index; b: the length: a trap unless index < length, unsigned
+    IR_BOUNDS,        // a: the index; b: the length: a trap unless index < length, unsigned;
+                      // c: IR_NO_VALUE, or the offset in rodata of the Source_Place for
+                      // bounds_failed, which runs before the trap; b2: 1 for a bound of a slice
     IR_DATA,          // the address of data: a: the section; b: the offset. No instruction, as a slot
     IR_PROCEDURE,     // the address of a procedure: a: the procedure
     IR_CALL_INDIRECT, // a: the address of the procedure; b: the slot of the results or IR_NO_VALUE; c: list of arguments

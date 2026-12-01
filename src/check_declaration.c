@@ -1271,6 +1271,13 @@ bool check(Arena *arena, Program *program) {
     intrinsics_create(c);
     file_level(c);
     context_create(c);
+    // bounds_failed has its procedure before any #run lowers a bounds check.
+    program->bounds_failed_procedure = NO_PROCEDURE;
+    u32 bounds = s->prelude_module != 0 ? module_lookup(c, s->prelude_module, TEXT("bounds_failed")) : 0;
+    if (bounds != 0) {
+        resolve_entity(c, bounds - 1);
+        program->bounds_failed_procedure = e->procedures[bounds - 1];
+    }
     // Each declaration of the file, in the order of the source; each one
     // resolves the ones it reads first.
     for (u32 entity = 0; entity < e->count; entity++) {

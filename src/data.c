@@ -28,7 +28,7 @@ u64 data_reserve(Program *program, Section section, u64 size, u32 align) {
     return result;
 }
 
-static void data_pointer(Program *program, Section section, u64 offset, Section target, u64 target_offset) {
+void data_pointer(Program *program, Section section, u64 offset, Section target, u64 target_offset) {
     Arena *lists = program->lists;
     // The word holds the address of the interpreter until the image replaces it.
     u64 address = (target == SECTION_RODATA ? VIRTUAL_RODATA : VIRTUAL_DATA) + target_offset;

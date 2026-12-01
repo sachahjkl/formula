@@ -1032,6 +1032,7 @@ static u32 wide_operation(Lowerer *l, Token_Kind op, u32 type, u32 a_address, u3
 static bool union_has_tag(Types *types, u32 union_type);
 static u32 place_value(Lowerer *l, u32 node, u32 place_type);
 static void assertion_failed(Lowerer *l, u32 node, u32 message_node);
+static void bounds_check(Lowerer *l, u32 node, u32 index, u32 limit, bool slice);
 static u32 cstring_length(Lowerer *l, u32 pointer);
 static u32 lower_string_compare(Lowerer *l, Token_Kind op, u32 a, u32 b);
 
@@ -1856,9 +1857,9 @@ static u32 soa_slice(Lowerer *l, u32 node, u32 type, u32 operand, u32 low_node, 
     u32 high = high_node != 0 ? lower_expression(l, high_node) : length;
     u32 one = constant(l, IR_64, 1);
     u32 length_plus = binary_value(l, IR_ADD, IR_64, length, one, false);
-    emit(l, IR_BOUNDS, IR_VOID, high, length_plus, IR_NO_VALUE);
+    bounds_check(l, node, high, length_plus, true);
     u32 high_plus = binary_value(l, IR_ADD, IR_64, high, one, false);
-    emit(l, IR_BOUNDS, IR_VOID, low, high_plus, IR_NO_VALUE);
+    bounds_check(l, node, low, high_plus, true);
     u32 result = slot_new(l, types->sizes[slice_type], 8);
     for (u32 f = 0; f < types->field_counts[element]; f++) {
         u32 field_type = types->field_types[types->field_firsts[element] + f];
@@ -1890,10 +1891,10 @@ static bool soa_element(Lowerer *l, u32 node, u32 *soa, u32 *base, u32 *index) {
             *index = lower_expression(l, s->node_b[node]);
             if (types->counts[type] == 0) {
                 u32 length = soa_length(l, type, *base);
-                emit(l, IR_BOUNDS, IR_VOID, *index, length, IR_NO_VALUE);
+                bounds_check(l, node, *index, length, false);
             } else if (l->program->node_modes[s->node_b[node]] != MODE_CONSTANT) {
                 u32 length = constant(l, IR_64, (i64)types->counts[type]);
-                emit(l, IR_BOUNDS, IR_VOID, *index, length, IR_NO_VALUE);
+                bounds_check(l, node, *index, length, false);
             }
         }
     }
@@ -2037,7 +2038,8 @@ static u32 lower_address(Lowerer *l, u32 node) {
         if (types->kinds[type] == KIND_ARRAY || types->kinds[type] == KIND_SIMD) {
             // The bounds check: a constant index was checked by the typecheck.
             if (program->node_modes[index_node] != MODE_CONSTANT && types->bases[type] == 0) {
-                emit(l, IR_BOUNDS, IR_VOID, index, constant(l, IR_64, (i64)types->counts[type]), IR_NO_VALUE);
+                u32 count = constant(l, IR_64, (i64)types->counts[type]);
+                bounds_check(l, node, index, count, false);
             }
             if (types->bases[type] != 0) {
                 // An enumerated array: the index counts from the first member.
@@ -2054,7 +2056,7 @@ static u32 lower_address(Lowerer *l, u32 node) {
             // A slice or a string: its data and its length in its first two words.
             u32 data = emit(l, IR_LOAD, IR_64, base, IR_NO_VALUE, IR_NO_VALUE);
             u32 length = emit(l, IR_LOAD, IR_64, address_add(l, base, 8), IR_NO_VALUE, IR_NO_VALUE);
-            emit(l, IR_BOUNDS, IR_VOID, index, length, IR_NO_VALUE);
+            bounds_check(l, node, index, length, false);
             u32 scaled = binary_value(l, IR_MULTIPLY, IR_64, index, constant(l, IR_64, (i64)types->sizes[element]), false);
             result = binary_value(l, IR_ADD, IR_64, data, scaled, false);
         }
@@ -2092,10 +2094,10 @@ static u32 lower_address(Lowerer *l, u32 node) {
         if (length != IR_NO_VALUE) {
             // high <= length and low <= high: high < length + 1 and low < high + 1.
             u32 limit = binary_value(l, IR_ADD, IR_64, length, constant(l, IR_64, 1), false);
-            emit(l, IR_BOUNDS, IR_VOID, high, limit, IR_NO_VALUE);
+            bounds_check(l, node, high, limit, true);
         }
         u32 high_limit = binary_value(l, IR_ADD, IR_64, high, constant(l, IR_64, 1), false);
-        emit(l, IR_BOUNDS, IR_VOID, low, high_limit, IR_NO_VALUE);
+        bounds_check(l, node, low, high_limit, true);
         u32 slot = slot_new(l, 16, 8);
         u32 offset = binary_value(l, IR_MULTIPLY, IR_64, low, constant(l, IR_64, (i64)types->sizes[element]), false);
         u32 start = binary_value(l, IR_ADD, IR_64, data, offset, false);
@@ -2618,6 +2620,57 @@ static void assertion_failed(Lowerer *l, u32 node, u32 message_node) {
         l->block = trap_block;
     }
     emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+}
+
+// A Source_Place of a node in rodata: the file, the line, the column and the
+// procedure, with their strings.
+static u64 place_data(Lowerer *l, u32 node, u32 place_type) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Types *types = l->types;
+    u32 file;
+    u32 line;
+    u32 column;
+    source_place(s, s->token_starts[s->node_tokens[node]], &file, &line, &column);
+    Text procedure = l->procedure != NO_PROCEDURE ? procedure_name(program, l->procedure) : TEXT("");
+    u32 first = types->field_firsts[place_type];
+    u64 result = data_reserve(program, SECTION_RODATA, types->sizes[place_type], types->aligns[place_type]);
+    u64 file_bytes = data_string_bytes(program, s->file_paths[file]);
+    u64 procedure_bytes = data_string_bytes(program, procedure);
+    u8 *at = program->rodata.base + result;
+    u64 file_count = s->file_paths[file].count;
+    u64 procedure_count = procedure.count;
+    i32 line_value = (i32)line;
+    i32 column_value = (i32)column;
+    data_pointer(program, SECTION_RODATA, result + types->field_offsets[first], SECTION_RODATA, file_bytes);
+    memcpy(at + types->field_offsets[first] + 8, &file_count, 8);
+    memcpy(at + types->field_offsets[first + 1], &line_value, 4);
+    memcpy(at + types->field_offsets[first + 2], &column_value, 4);
+    data_pointer(program, SECTION_RODATA, result + types->field_offsets[first + 3], SECTION_RODATA, procedure_bytes);
+    memcpy(at + types->field_offsets[first + 3] + 8, &procedure_count, 8);
+    return result;
+}
+
+// A bounds check: index < limit, unsigned. In a procedure that holds the
+// context, a failure calls bounds_failed of the prelude with the index, the
+// limit and the place, then traps; elsewhere it only traps. One instruction
+// either way: the failure is cold code that the backend places after the
+// body, so a check adds no block. bounds_failed checks its own indexes with
+// traps, so it does not recurse.
+static void bounds_check(Lowerer *l, u32 node, u32 index, u32 limit, bool slice) {
+    Program *program = l->program;
+    Types *types = l->types;
+    u32 callee = program->bounds_failed_procedure;
+    bool keeps = l->procedure != NO_PROCEDURE && callee != NO_PROCEDURE && l->procedure != callee &&
+                 (program->procedure_context_uses[l->procedure] != 0 || program->procedure_context_pushes[l->procedure] != 0) &&
+                 types->call_forms[program->procedure_types[l->procedure]] == CALL_FORM_DEFAULT;
+    u32 place = IR_NO_VALUE;
+    if (keeps) {
+        u32 callee_type = program->procedure_types[callee];
+        place = (u32)place_data(l, node, types->field_types[types->field_firsts[callee_type] + 3]);
+    }
+    u32 check = emit(l, IR_BOUNDS, IR_VOID, index, limit, place);
+    l->ir->b2[check] = slice ? 1 : 0;
 }
 
 static u32 lower_call(Lowerer *l, u32 node) {

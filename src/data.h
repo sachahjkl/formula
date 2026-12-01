@@ -27,6 +27,8 @@ void data_create(Arena *arena, Program *program);
 u64 data_string_bytes(Program *program, Text bytes);
 // The offset in rodata of a string value: a pointer to its bytes and its count.
 u64 data_string_value(Program *program, Text bytes);
+// Writes the address of the target place at the offset: a pointer inside the data.
+void data_pointer(Program *program, Section section, u64 offset, Section target, u64 target_offset);
 // Writes a constant of the type, from the node of its value, at the place in
 // the section. The bytes are zero there.
 void data_write(Program *program, Section section, u64 offset, u32 type, u32 node);

@@ -1349,7 +1349,7 @@ static Operand check_host(Checker *c, u32 node, Builtin builtin) {
 
 // assert and panic call the handler of the context in a procedure of the
 // default call form; a "c" or "contextless" procedure has no context, and traps.
-static void assertion_context(Checker *c, u32 node) {
+void assertion_context(Checker *c, u32 node) {
     if (c->procedure != NO_PROCEDURE && c->types->call_forms[c->procedure_type] == CALL_FORM_DEFAULT) context_read(c, node);
 }
 
