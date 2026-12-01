@@ -106,6 +106,7 @@ build :: proc() {
 | Message | When | What the build program reads |
 |---|---|---|
 | `File` | A file of an input is read | Its name, its hash, its count of lines |
+| `Parsed` | A wave of declarations is parsed, in the modification mode only | Each declaration and its `Code` tree, before its typecheck |
 | `Typechecked` | A wave of declarations has its types | Each declaration: its name, its package, its kind, its type, its attributes and notes, its `Code` tree with the types |
 | `Generated` | A wave of procedures has its machine code | Each procedure: its size, its count of instructions, its stack frame. Read only |
 | `Phase` | A phase ends for the whole workspace | `Parsed_All`, `Typechecked_All`, `Generated_All`, `Written` |
@@ -113,8 +114,8 @@ build :: proc() {
 | `Error` | A diagnostic | Its place and its text. The build program can count it, not hide it |
 | `Complete` | The end | The counts and the time of each phase, for the measures |
 
-- **What the build program can add.** Text or `Code` with `text_add` and `code_add`, before the phase `Generated_All`. A new package or file with `package_add`.
-- **What it cannot do.** Change or remove a declaration that exists, or change the body of a procedure. Reason: a typechecked declaration has users that were checked against it; a change after that point makes those checks false, and the compiler must not track them again.
+- **What the build program can add.** Text or `Code` with `text_add` and `code_add`, before the phase `Generated_All`. A new package or file with `package_add`. In the modification mode, the changes of "The modification mode".
+- **What it cannot do in the addition mode** (the default). Change or remove a declaration that exists, or change the body of a procedure. The modification mode allows some changes, in two windows ("The modification mode", below).
 - **The filter.** `intercept` names the kinds of messages. A kind that is not named costs nothing: the compiler does not build the message and does not wait.
 
 ## The phases and the waves
@@ -127,6 +128,54 @@ The compiler works in parallel, so the order in which declarations finish their 
 4. **The layout of `Context` is closed** at the first `Typechecked_All` ([context.md](context.md), "Refused forms").
 
 The cost of a barrier is the wait of the threads for the slowest unit of the wave. The compiler makes a wave at the end of each phase, and inside a phase only when the build program intercepts the messages of that step.
+
+## The modification mode
+
+The build program has two modes, which the workspace option `declarations` selects:
+
+| Mode | Option | What the build program can do |
+|---|---|---|
+| Addition | `.Add` (the default) | Add text, `Code` and packages |
+| Modification | `.Modify` | The same, and modify a declaration in its two windows |
+
+The modification mode exists for instrumentation and for rewrites over a whole program: count the calls of each procedure, add a check at the entry of each export, replace a procedure body with a generated one. Jai allows the same.
+
+### What changes, and when
+
+A declaration has two windows of modification. Outside them, the compiler refuses a modification, with the place of the call in the build program and the place of the declaration.
+
+| Window | Message | What the build program can modify |
+|---|---|---|
+| Before its typecheck | `Parsed`: a wave of declarations that are parsed and not typechecked yet. The compiler sends it in the modification mode only | Everything: the type, the fields of a record, the value of a constant, the body, the attributes. It can also remove the declaration. No other declaration was checked against it yet |
+| After its typecheck | `Typechecked`, in the wave that holds the declaration | The body of a procedure, and the attributes that change the code only (`#force_inline`, `#no_bounds_check`, `@(cold)`). Never its type: the callers were checked against it |
+
+- **The procedures:** `declaration_replace(w, declaration, code)` and `declaration_remove(w, declaration)` in the window `Parsed`; `body_replace(w, procedure, code)` and `attributes_set(w, declaration, attributes)` in both windows.
+- **The old body is a value.** The `Code` tree of the declaration is in its message, so the build program wraps it and does not write it again.
+- **A new body is typechecked again**, against the type that the declaration keeps. A fault in it names the line of the printed form ("How a reader sees a modification", below).
+- **Two modifications of one declaration in one wave** apply in the order of the calls. The build program runs on one thread, so that order is fixed.
+
+### Why the windows are fixed
+
+A modification is deterministic only if no other unit used the old form before it. The parallel typecheck does not give that guarantee alone:
+
+- **The type of a declaration** is read by each user as soon as it is ready. So the type changes only before the typecheck of the declaration starts: the window `Parsed`, with the typecheck of the wave waiting for the build program.
+- **The body of a procedure** is read by `#run` (which executes it), and later by inlining and by the analysis of the context. In the modification mode, `#run` does not execute a procedure until the wave of its `Typechecked` message is closed. Inlining and the analysis of the context start after `Typechecked_All`. So in its own `Typechecked` wave, no unit has used the body yet, at any schedule.
+- **A later window is refused.** At a later wave, a `#run` can have executed the old body or not, depending on the schedule. A modification there makes the output depend on the schedule.
+
+### How a reader sees a modification
+
+- **The build record** holds one entry for each modification: the declaration (package, file, offset, name), the window, the kind (replace, remove, body, attributes), the BLAKE3 hash of the printed form before and after, and the place of the call in the build program. A recipe of modus keeps the build record with the outputs.
+- **The printed form.** The compiler prints each modified declaration as formula source into the output folder `modified/`, with the path of its package and file. The line rows of the debug information of a modified body point to that file, so a debugger shows the code that runs.
+- **The log** has one line for each modified declaration, with its name and the place of the call.
+
+### The cost
+
+- **The addition mode pays nothing** for this mode.
+- **The modification mode** adds one barrier for each wave of `Parsed` messages, and `#run` waits for the close of the `Typechecked` wave of each procedure that it executes. The time of each wait is in the message `Complete`.
+
+### The test that breaks it
+
+A workspace in the modification mode holds `f :: proc() -> int { return 1 }` and `K :: #run f()`. The build program replaces the body of `f` with `return 2` in its `Typechecked` wave, and records a second replacement of `f` at `Typechecked_All`. Compile it with 1 thread, 16 threads, and `--schedule-seed=N` for 100 seeds. Each compile must give `K = 2`, refuse the second replacement with the same text, and write the same build record, log and outputs.
 
 ## Determinism
 
@@ -155,5 +204,6 @@ The test that breaks the design on its first day: compile the same workspace wit
 - **Native execution of compile-time code** (generate x86-64 for it and call it in the process of the compiler). It runs faster, but it gives compile-time code the addresses of the host and the whole memory of the compiler, and it needs executable memory, which a module of modus does not get by default. It is a possible later step if a measure shows that the interpreter takes more than 10% of a build of modus (`ROADMAP.md`, "Maybe").
 - **A second language for the build** (a script language, a file of rules, a `Makefile`). The build program is formula, with the types and the tools of the language.
 - **Messages in the order of completion.** They give a different log and different generated code at each compile.
-- **A change of an existing declaration by the build program.** Section "The messages".
+- **A modification at any time** (any wave, any part of a declaration). A user of the old form can have run before the modification at one schedule and after it at another. The two windows of "The modification mode" close that hole.
+- **A modification that the outputs do not show.** A reader of the source then reads code that does not run. The build record and the printed form show each one.
 - **Ambient file access at compile time.** The record of the compile does not name what was read, so a recipe of modus cannot reproduce it.
