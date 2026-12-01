@@ -86,7 +86,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 - **`#force_inline` and `#force_no_inline`** as Odin: 535 and 47 procedures of the `src` of modus keep their meaning.
 - **A declaration with no body** (`name :: proc "c" (...) ---`) names a procedure that the build binds: an export of an imported module, or a procedure of the runtime. It replaces the `foreign _ { }` blocks of Odin.
 - **Attributes.** The compiler acts on the attributes that it knows (`@(export)`, `@(private)`, `@(link_name)`, `@(rodata)`, `@(require_results)`, `@(optimization_mode)`, `@(enable_target_feature)`, `@(static)`). It keeps each other attribute on its declaration, with no check, for the build program: `@(log_fact)` of modus is read by the build program of modus, not by the compiler.
-- **No inline assembly.** An instruction that the language does not give is an intrinsic (`rdrand`, `rdseed`, `x86_cpuid`). The `asm()` of the fork of Odin has 35 uses in 6 files of modus; each one becomes an intrinsic. Reason: the backend knows what an intrinsic reads and writes, and an assembly block hides it from the allocator and the optimiser.
+- **Intrinsics first, inline assembly later.** An instruction that the language does not give is an intrinsic (`rdrand`, `rdseed`, `x86_cpuid`); the 35 uses of `asm()` of the fork of Odin in modus become intrinsics. An intrinsic needs a change of the compiler for each new instruction, so inline assembly with declared inputs, outputs and clobbers, as the `asm()` of the fork has, is a later step (`ROADMAP.md`, "Maybe"). The declarations let the allocator and the optimiser keep their facts around the block.
 - **No closure, no capture, no overload by type.** A procedure group (`proc{a, b}`) is an explicit list, as Odin.
 
 ## Polymorphism
@@ -156,7 +156,7 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 - **`[dynamic]T`, `map`, `any` and run-time type information** as parts of the language. Type information is a compile-time value; a program that needs it at run time writes its tables with `#run`. The `src` of modus has 1 `[dynamic]T`, no `map`, 3 `any` in 1 file and no `type_info_of` (report of 2026-12-01).
 - **`core:`.** The library of formula is `base:` (the runtime, the intrinsics, arenas, `Array`, `Map`). modus imports `core:` only in its copy of the cryptography of Odin, which is then a source module of modus.
 - **`foreign` blocks** with a linker of the host. A declaration with no body names an import; on Linux, the ELF wrapper fills the imports that reach the system ([../infrastructure/outputs.md](../infrastructure/outputs.md)).
-- **Inline assembly** (`asm()` of the fork). Intrinsics replace it (section "Procedures").
+- **Inline assembly** (`asm()` of the fork), for now. Intrinsics replace it (section "Procedures").
 - **Matrices, `bit_field`, `#relative`, `#unroll`.** The `src` of modus uses none (report of 2026-12-01).
 
 ## Refused forms

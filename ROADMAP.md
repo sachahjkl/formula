@@ -30,4 +30,5 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 - **Native execution of compile-time code**: waits for a measure that shows the interpreter above 10% of a build of modus ([src/md/features/metaprogramming.md](src/md/features/metaprogramming.md), "Refused forms").
 - **ARM64**: the module contract of modus names it as a second target. Waits for a decision of the owner after the switch on x86-64.
+- **Inline assembly**: blocks with declared inputs, outputs and clobbers, as the `asm()` of the fork of Odin, so a new instruction needs no change of the compiler. Waits for the backend and its allocator, and for a use that an intrinsic does not cover ([src/md/features/language.md](src/md/features/language.md), "Procedures").
 - **The project tool in formula**: the build program of the project replaces the tool, when formula compiles the tool.
