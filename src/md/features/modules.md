@@ -84,4 +84,5 @@ A module is a function of its key. The cache keeps modules by key, so a build th
 ## The tags of a file
 
 - **`#+build` as in Odin.** Lines `#+build` before `module` choose whether a file is a part of the compile: the alternatives apart by `,`, the words of one all hold, `!` denies a word. A word is the system of `base:target` in lower case (`linux`, `modus`, `freestanding`) or the processor (`amd64`). A file whose tag does not hold is not parsed: it may hold code of another target. The translated code of modus keeps its tags unchanged.
+- **The name of a file** can end with a system, a processor or both, as in Odin: `foo_linux.fm`, `foo_wasm64p32.fm`, `foo_linux_amd64.fm` are a part of the compile of that target only.
 - **`#+private` and other tags** are read and change nothing yet.

@@ -153,8 +153,9 @@ void data_write(Program *program, Section section, u64 offset, u32 type, u32 nod
             Text bytes = k->strings[constant];
             u64 data = data_string_bytes(program, bytes);
             data_pointer(program, section, offset, SECTION_RODATA, data);
-            if (kind == KIND_STRING) {
-                u64 count = bytes.count;
+            if (kind == KIND_STRING || kind == KIND_SLICE) {
+                // A slice from #load(name, []T) counts its elements.
+                u64 count = kind == KIND_SLICE ? bytes.count / types->sizes[types->elements[type]] : bytes.count;
                 memcpy(at + 8, &count, 8);
             }
         } else if (k->kinds[constant] == CONSTANT_FLOAT) {

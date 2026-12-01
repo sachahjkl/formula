@@ -1988,6 +1988,39 @@ static bool build_tag_holds(Source *source, Text tag) {
     return result;
 }
 
+// The name of a file of Odin can end with a system, a processor or both
+// (foo_linux.fm, foo_wasm64p32.fm, foo_linux_amd64.fm): the file is then a
+// part of the compile of that target only, as in Odin.
+static bool target_name_known(Text word) {
+    static const char *const names[] = {"windows", "darwin", "linux", "essence", "freebsd", "openbsd", "netbsd", "haiku", "wasi", "js", "orca", "freestanding", "modus",
+                                        "amd64", "i386", "arm32", "arm64", "wasm32", "wasm64p32", "riscv64"};
+    bool result = false;
+    for (u32 i = 0; i < COUNT_OF(names); i++) {
+        if (text_equal(word, text_of_c(names[i]))) result = true;
+    }
+    return result;
+}
+
+static bool file_name_holds(Source *source, u32 file) {
+    Text path = source->file_paths[file];
+    u64 start = path.count;
+    while (start > 0 && path.bytes[start - 1] != '/') start--;
+    Text name = {path.bytes + start, path.count - start};
+    if (name.count > 3 && name.bytes[name.count - 3] == '.') name.count -= 3;
+    bool result = true;
+    // The last part, then the part before it when the last is a processor.
+    for (u32 part = 0; part < 2 && result; part++) {
+        u64 cut = name.count;
+        while (cut > 0 && name.bytes[cut - 1] != '_') cut--;
+        if (cut == 0) break;
+        Text word = {name.bytes + cut, name.count - cut};
+        if (!target_name_known(word)) break;
+        if (!target_word(source, word)) result = false;
+        name.count = cut - 1;
+    }
+    return result;
+}
+
 // The tags of the file before 'module': whether the file is a part of the
 // compile. Another tag than #+build (#+private) changes nothing yet.
 static bool file_tags_hold(Parser *p) {
@@ -2016,7 +2049,7 @@ bool parse(Arena *arena, Source *source, u32 file) {
     u32_array_push(arena, &source->node_files, source->node_count);
     u32_array_push(arena, &source->node_files, file);
 
-    bool included = file_tags_hold(&p);
+    bool included = file_tags_hold(&p) && file_name_holds(source, file);
     // 'module' is a word of the first line only: a name elsewhere, as the
     // package 'module' of modus.
     if (!included) {
@@ -2075,7 +2108,7 @@ static void parse_file_job(void *argument, u32 worker, u32 index) {
     p.extra_next = f->extra_start;
     p.extra_limit = f->extra_limit;
     source->file_first_nodes[file] = f->node_start;
-    bool included = file_tags_hold(&p);
+    bool included = file_tags_hold(&p) && file_name_holds(source, file);
     // 'module' is a word of the first line only: a name elsewhere, as the
     // package 'module' of modus.
     if (!included) {

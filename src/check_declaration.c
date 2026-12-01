@@ -7,6 +7,8 @@
 
 #define LOCAL_CAPACITY ((u32)1 << 16)
 
+static bool names_global_variable(Checker *c, u32 node);
+
 // The end of the text of a node: the end of its last token. diagnostic_end
 // keeps the line of the first token only.
 static u32 node_end(Source *s, u32 node) {
@@ -639,7 +641,8 @@ u32 check_procedure_type(Checker *c, u32 node) {
             } else if (default_node != 0) {
                 Operand value = check_expression(c, default_node, TYPE_INVALID);
                 type = type_default(types, value.type);
-                bool aggregate = value.mode == MODE_VALUE && (constant_tree(c, default_node) || names_procedure(c, default_node));
+                bool aggregate = (value.mode == MODE_VALUE && (constant_tree(c, default_node) || names_procedure(c, default_node))) ||
+                                 (value.mode == MODE_VARIABLE && names_global_variable(c, default_node));
                 if (value.mode != MODE_CONSTANT && !aggregate && !is_caller_location(s, default_node)) error_at(c, default_node, "a default value is a constant");
             }
             if (type_node != 0 && default_node != 0) {
@@ -647,7 +650,8 @@ u32 check_procedure_type(Checker *c, u32 node) {
                 Operand value = check_expression(c, default_node, type);
                 bool is_nil = value.mode == MODE_VALUE && value.type == TYPE_UNTYPED_NIL;
                 // A record or an array of constants is a constant too, as in Odin: {}, Rule{...}, or a name of one.
-                bool aggregate = value.mode == MODE_VALUE && (constant_tree(c, default_node) || names_procedure(c, default_node));
+                bool aggregate = (value.mode == MODE_VALUE && (constant_tree(c, default_node) || names_procedure(c, default_node))) ||
+                                 (value.mode == MODE_VARIABLE && names_global_variable(c, default_node));
                 if (aggregate) convert_to(c, default_node, &value, type, "the default value has the type");
                 else if (value.mode != MODE_CONSTANT && !is_nil && !is_caller_location(s, default_node)) error_at(c, default_node, "a default value is a constant");
                 else if (value.mode == MODE_CONSTANT || is_nil) convert_to(c, default_node, &value, type, "the default value has the type");
@@ -981,6 +985,17 @@ bool names_procedure(Checker *c, u32 node) {
 
 // A constant, a compound literal of constants, or a name of a constant
 // aggregate: the bytes of the value are known at compile time.
+// A name of a variable of a file: a default value that each call reads, as in Odin.
+static bool names_global_variable(Checker *c, u32 node) {
+    Program *program = c->program;
+    bool result = false;
+    if (node_names_entity(program, node)) {
+        u32 entity = program->node_entities[node];
+        result = program->entities.kinds[entity] == ENTITY_VARIABLE && (program->entities.flags[entity] & ENTITY_GLOBAL) != 0;
+    }
+    return result;
+}
+
 bool constant_tree(Checker *c, u32 node) {
     Source *s = c->source;
     Program *program = c->program;

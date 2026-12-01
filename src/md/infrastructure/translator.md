@@ -48,6 +48,7 @@ Most constructs are the same text, because the syntax of formula is the syntax o
 | `context = value` | The same: a `push_context` of the rest of the block ([../features/context.md](../features/context.md), "An assignment to the context") |
 | `runtime.Context`, `runtime.default_context()` of `base:runtime` | `Context`, `context_default()`: the names of formula. The import of `base:runtime` goes when no other name of it stays (section "base:runtime") |
 | `runtime.heap_alloc`, `runtime.heap_free` | The same, in `base:runtime` of formula |
+| `#load("name", ...)` | The same; the translator copies the file that it names, when it is inside the folder of the source file, to the same place of the translated tree |
 | `package name` | `module name`: a folder of Odin is a source module of formula ([../features/modules.md](../features/modules.md)) |
 | A name that formula reserves and Odin does not: `is` | `is_`, at each use (a declaration, a field, a selector). The report counts each use as `reserved name: is`. `is` is the test `x is P` ([../features/match.md](../features/match.md)); `src` of modus has no such name today |
 

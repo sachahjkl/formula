@@ -2826,15 +2826,22 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
             if (place != TYPE_INVALID) result = value_operand(place);
         } else if (text_equal(name, TEXT("load"))) {
             // #load("name"): the bytes of a file of the folder of the source
-            // module, as a constant string.
+            // module, as a constant string; #load("name", []T): the same
+            // bytes as a slice of T, as in Odin.
             u32 arguments = s->node_a[node];
-            Operand path = arguments != 0 && list_count(s, arguments) == 1 ? check_expression(c, list_items(s, arguments)[0], TYPE_STRING) : invalid();
+            u32 count = arguments != 0 ? list_count(s, arguments) : 0;
+            Operand path = count == 1 || count == 2 ? check_expression(c, list_items(s, arguments)[0], TYPE_STRING) : invalid();
+            u32 slice = count == 2 ? check_type(c, list_items(s, arguments)[1]) : TYPE_INVALID;
             if (path.mode != MODE_CONSTANT || c->program->constants.kinds[path.constant] != CONSTANT_STRING) {
-                error_at(c, node, "#load takes the name of a file as a constant string");
+                error_at(c, node, "#load takes the name of a file as a constant string, and a slice type");
+            } else if (count == 2 && (slice == TYPE_INVALID || c->types->kinds[slice] != KIND_SLICE || c->types->sizes[c->types->elements[slice]] == 0)) {
+                error_at(c, list_items(s, arguments)[1], "the second argument of #load is a slice type, as []u32");
             } else {
                 Text bytes;
                 if (source_read_input(c->arena, s, c->current_file, c->program->constants.strings[path.constant], &bytes)) {
-                    result = constant_operand(TYPE_UNTYPED_STRING, constant_string(c, bytes));
+                    u64 size = count == 2 ? c->types->sizes[c->types->elements[slice]] : 1;
+                    if (bytes.count % size != 0) error_with_type(c, node, "the file is not a whole count of elements of", c->types->elements[slice]);
+                    else result = constant_operand(count == 2 ? slice : TYPE_UNTYPED_STRING, constant_string(c, bytes));
                 } else {
                     error_at(c, node, "#load cannot read this file of the folder of the source module");
                 }

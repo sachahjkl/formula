@@ -1803,6 +1803,11 @@ static u32 lower_conversion(Lowerer *l, u32 node, u32 value_node) {
         result = slot_new(l, 16, 8);
         emit(l, IR_STORE, IR_VOID, result, value, IR_NO_VALUE);
         emit(l, IR_STORE, IR_VOID, address_add(l, result, 8), length, IR_NO_VALUE);
+    } else if (transmute && (wide_to || wide_from) && type_in_memory(types, to) && type_in_memory(types, from) && types->sizes[to] == types->sizes[from]) {
+        // transmute between a value of 128 bits and another value in memory of
+        // its size, as [2]u64: the same bytes, in a copy of their own.
+        result = slot_new(l, types->sizes[to], types->aligns[to]);
+        emit(l, IR_COPY, IR_VOID, result, value, (u32)types->sizes[to]);
     } else if ((wide_to || wide_from) && !(wide_to && wide_from)) {
         lower_error(l, node, "this conversion of an integer of 128 bits comes with a later layer of the compiler");
     } else if (types->kinds[to] == KIND_SIMD && types->kinds[from] != KIND_SIMD) {
@@ -1857,7 +1862,16 @@ static u32 lower_expression_inner(Lowerer *l, u32 node) {
     if (program->node_modes[node] == MODE_CONSTANT && program->constants.kinds[program->node_constants[node]] == CONSTANT_STRING) {
         Text bytes = program->constants.strings[program->node_constants[node]];
         u32 type = program->node_types[node];
-        result = string_address(l, bytes, l->types->kinds[type] != KIND_CSTRING);
+        if (l->types->kinds[type] == KIND_SLICE) {
+            // #load(name, []T): the bytes, and their count of elements.
+            result = slot_new(l, 16, 8);
+            u32 data = string_address(l, bytes, false);
+            emit(l, IR_STORE, IR_VOID, result, data, IR_NO_VALUE);
+            u32 length = constant(l, IR_64, (i64)(bytes.count / l->types->sizes[l->types->elements[type]]));
+            emit(l, IR_STORE, IR_VOID, address_add(l, result, 8), length, IR_NO_VALUE);
+        } else {
+            result = string_address(l, bytes, l->types->kinds[type] != KIND_CSTRING);
+        }
     } else if (program->node_modes[node] == MODE_CONSTANT && program->constants.kinds[program->node_constants[node]] == CONSTANT_BYTES) {
         // A value in memory from a #run: its bytes in rodata.
         u32 type = program->node_types[node];

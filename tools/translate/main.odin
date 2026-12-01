@@ -444,6 +444,7 @@ Converter :: struct {
 	runtime_name:    string, // the name of the import of base:runtime in the file, or ""
 	runtime_import:  ^ast.Import_Decl,
 	uses_runtime:    bool,   // a name of base:runtime that formula keeps there: heap_alloc, heap_free
+	loads:           [dynamic]string, // the files that a #load of the file names, from the folder of the file
 }
 
 // A parameter or a result of an asm procedure: its name ("" for a result
@@ -646,6 +647,13 @@ convert_visit :: proc(visitor: ^ast.Visitor, node: ^ast.Node) -> ^ast.Visitor {
 	}
 	converter := (^Converter)(visitor.data)
 	#partial switch n in node.derived {
+	case ^ast.Call_Expr:
+		// #load("name", ...): the file goes with the translated source.
+		if directive, is_directive := n.expr.derived.(^ast.Basic_Directive); is_directive && directive.name == "load" && len(n.args) > 0 {
+			if literal, is_literal := n.args[0].derived.(^ast.Basic_Lit); is_literal {
+				append(&converter.loads, strings.trim(literal.tok.text, "\""))
+			}
+		}
 	case ^ast.Asm_Template:
 		if asm_convert(converter, n) {
 			return nil
@@ -677,7 +685,7 @@ convert_visit :: proc(visitor: ^ast.Visitor, node: ^ast.Node) -> ^ast.Visitor {
 }
 
 // The formula text of one file of Odin, or ok false when the parser refuses it.
-file_convert :: proc(fullpath: string) -> (text: string, ok: bool) {
+file_convert :: proc(fullpath: string, loads: ^[dynamic]string) -> (text: string, ok: bool) {
 	source, error := os.read_entire_file(fullpath, context.allocator)
 	if error != nil {
 		fmt.eprintfln("translate: cannot read %s: %v", fullpath, error)
@@ -742,6 +750,9 @@ file_convert :: proc(fullpath: string) -> (text: string, ok: bool) {
 			append(&converter.edits, Edit{at, at, fmt.aprintf("\n\nimport %s \"base:intrinsics\"", INTRINSICS_IMPORT)})
 		}
 	}
+	for name in converter.loads {
+		append(loads, name)
+	}
 	slice.sort_by(converter.edits[:], proc(a, b: Edit) -> bool {return a.start < b.start})
 	builder := strings.builder_make()
 	at := 0
@@ -772,7 +783,8 @@ convert :: proc(root: string, output: string) {
 			os.exit(1)
 		}
 		context.allocator = virtual.arena_allocator(&arena)
-		text, ok := file_convert(fullpath)
+		loads: [dynamic]string
+		text, ok := file_convert(fullpath, &loads)
 		if !ok {
 			fmt.eprintfln("translate: the parser refused %s", relative)
 			refused += 1
@@ -788,6 +800,24 @@ convert :: proc(root: string, output: string) {
 				os.exit(1)
 			}
 			written += 1
+			// The files that its #load names, inside its folder, at the same place.
+			source_folder, _ := os.split_path(fullpath)
+			for name in loads {
+				if strings.contains(name, "..") || strings.has_prefix(name, "/") {
+					continue
+				}
+				bytes, read_error := os.read_entire_file(fmt.tprintf("%s/%s", source_folder, name), context.allocator)
+				if read_error != nil {
+					continue
+				}
+				copy_target := fmt.tprintf("%s/%s", folder, name)
+				copy_folder, _ := os.split_path(copy_target)
+				os.make_directory_all(copy_folder)
+				if error := os.write_entire_file(copy_target, bytes); error != nil {
+					fmt.eprintfln("translate: cannot write %s: %v", copy_target, error)
+					os.exit(1)
+				}
+			}
 		}
 		free_all(context.temp_allocator)
 		virtual.arena_destroy(&arena)

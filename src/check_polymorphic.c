@@ -140,6 +140,13 @@ static bool unify_pattern(Checker *c, Bindings *bindings, u32 pattern, u32 type,
         // Pair($T) against an instance of Pair: the arguments of the instance bind.
         u32 callee = s->node_a[pattern];
         u32 entity = s->node_kinds[callee] == NODE_NAME ? scope_lookup(c, token_text(s, s->node_tokens[callee])) : 0;
+        // module.Pair($T): the record of the imported source module.
+        if (s->node_kinds[callee] == NODE_SELECTOR && s->node_kinds[s->node_a[callee]] == NODE_NAME) {
+            u32 imported = scope_lookup(c, token_text(s, s->node_tokens[s->node_a[callee]]));
+            if (imported != 0 && c->program->entities.kinds[imported - 1] == ENTITY_MODULE) {
+                entity = module_lookup(c, c->program->entities.procedures[imported - 1], token_text(s, s->node_tokens[callee]));
+            }
+        }
         Program *program = c->program;
         if (entity != 0 && (program->entities.flags[entity - 1] & ENTITY_POLYMORPHIC)) {
             for (u32 i = 0; i + 3 < program->instances.count; i += 4) {
