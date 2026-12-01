@@ -1284,6 +1284,33 @@ static u32 parse_import(Parser *p) {
     return node_add(p, NODE_IMPORT, path, name, 0);
 }
 
+bool parse_generated(Arena *arena, Source *source, u32 file, bool statements) {
+    Parser p = {0};
+    p.arena = arena;
+    p.source = source;
+    p.token = source->file_first_tokens[file];
+    source->file_first_nodes[file] = source->node_count;
+    source->file_statements[file] = statements;
+    u32 mark = list_begin(&p);
+    while (!p.failed) {
+        skip_semicolons(&p);
+        if (peek(&p) == TOKEN_END) break;
+        u32 item = peek(&p) == TOKEN_IMPORT && !statements ? parse_import(&p) : parse_statement(&p);
+        if (p.failed) break;
+        Node_Kind kind = (Node_Kind)source->node_kinds[item];
+        if (!statements && kind != NODE_DECLARATION && kind != NODE_IMPORT && kind != NODE_IF && kind != NODE_EXPRESSION_STATEMENT) {
+            fail_at(&p, source->node_tokens[item], "expected a declaration: this text is inserted at the level of the file");
+        } else {
+            list_push(&p, item);
+            if (peek(&p) != TOKEN_SEMICOLON && peek(&p) != TOKEN_END) fail(&p, "expected the end of the declaration or the statement");
+        }
+    }
+    u32 items = list_end(&p, mark);
+    source->file_roots[file] = node_add(&p, statements ? NODE_BLOCK : NODE_FILE, source->file_first_tokens[file], items, statements ? 0 : file);
+    bool result = !p.failed;
+    return result;
+}
+
 bool parse(Arena *arena, Source *source, u32 file) {
     Parser p = {0};
     p.arena = arena;

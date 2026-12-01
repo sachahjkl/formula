@@ -2189,7 +2189,14 @@ static void lower_statement(Lowerer *l, u32 node) {
     switch ((Node_Kind)s->node_kinds[node]) {
     case NODE_EXPRESSION_STATEMENT: {
         u32 expression = s->node_a[node];
-        if (s->node_kinds[expression] != NODE_DIRECTIVE) lower_expression(l, expression);
+        bool insert = s->node_kinds[expression] == NODE_TAGGED && text_equal(token_text(s, s->node_tokens[expression]), TEXT("insert"));
+        if (insert) {
+            // The inserted statements share the scope and the defers of the insert.
+            u32 list = s->node_a[l->program->node_entities[expression]];
+            for (u32 i = 0; i < list_count(s, list) && l->block != NO_BLOCK; i++) lower_statement(l, list_items(s, list)[i]);
+        } else if (s->node_kinds[expression] != NODE_DIRECTIVE) {
+            lower_expression(l, expression);
+        }
         break;
     }
     case NODE_DECLARATION: lower_declaration(l, node); break;

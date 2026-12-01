@@ -185,3 +185,58 @@ bool source_load(Arena *arena, Source *source, Text root) {
     for (u32 module = 0; module < source->module_count && result; module++) result = load_module(arena, source, module);
     return result && source->error_count == 0;
 }
+
+static void text_append(u8 *bytes, u64 *at, Text text) {
+    memcpy(bytes + *at, text.bytes, text.count);
+    *at += text.count;
+}
+
+static void number_append(u8 *bytes, u64 *at, u64 value) {
+    u8 digits[20];
+    u32 count = 0;
+    do {
+        digits[count++] = (u8)('0' + value % 10);
+        value /= 10;
+    } while (value > 0);
+    while (count > 0) bytes[(*at)++] = digits[--count];
+}
+
+u32 source_add_generated(Arena *arena, Source *source, u32 origin_offset, Text text, u32 module, bool statements) {
+    u32 origin;
+    u32 line;
+    u32 column;
+    source_place(source, origin_offset, &origin, &line, &column);
+    Text origin_path = source->file_paths[origin];
+    // FNV-1a on 64 bits: the name holds no counter, so two equal texts are one file.
+    u64 hash = 14695981039346656037u;
+    for (u64 i = 0; i < text.count; i++) hash = (hash ^ text.bytes[i]) * 1099511628211u;
+    u64 size = 64 + origin_path.count + 2 * 24 + 16 + 3;
+    u8 *path_bytes = arena_push(arena, size, 1);
+    u64 at = 0;
+    text_append(path_bytes, &at, TEXT("generated/"));
+    text_append(path_bytes, &at, origin_path);
+    path_bytes[at++] = '.';
+    number_append(path_bytes, &at, line);
+    path_bytes[at++] = '.';
+    number_append(path_bytes, &at, column);
+    path_bytes[at++] = '.';
+    static const char hex[] = "0123456789abcdef";
+    for (u32 i = 0; i < 16; i++) path_bytes[at++] = (u8)hex[(hash >> (60 - 4 * i)) & 15];
+    text_append(path_bytes, &at, TEXT(".fm"));
+    Text path = {path_bytes, at};
+    // Line 1 names the origin; the text starts on line 2.
+    u8 *content = arena_push(arena, 64 + origin_path.count + 48 + text.count, 1);
+    u64 count = 0;
+    text_append(content, &count, TEXT("// #insert, from "));
+    text_append(content, &count, origin_path);
+    content[count++] = ':';
+    number_append(content, &count, line);
+    content[count++] = ':';
+    number_append(content, &count, column);
+    content[count++] = '\n';
+    text_append(content, &count, text);
+    u32 file = source_add_file(arena, source, path, (Text){content, count}, module);
+    u32 result = FILE_MOST;
+    if (lex(arena, source, file) && parse_generated(arena, source, file, statements)) result = file;
+    return result;
+}

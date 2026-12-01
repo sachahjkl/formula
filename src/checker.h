@@ -27,6 +27,7 @@ typedef struct Checker {
     // addressing on the hash of the name. The imports of each file are a list.
     u32 **module_slots;
     u32 *module_capacities;
+    u32 *module_counts;
     u32 *universe_slots;
     u32 universe_capacity;
     U32_Array imports;      // the import entities, by file in order
@@ -89,6 +90,8 @@ void check_statement(Checker *c, u32 node);
 // Runs the expression of a #run and gives its value as a constant.
 Operand run_expression(Checker *c, u32 node, u32 expression, u32 type);
 void interpreter_destroy(Checker *c);
+bool insert_text(Checker *c, u32 tagged, Text *text);
+void generated_imports(Checker *c, u32 generated, u32 origin);
 bool table_insert(Checker *c, u32 *slots, u32 capacity, u32 entity);
 u32 module_lookup(Checker *c, u32 module, Text name);
 Operand operand_of_entity(Checker *c, u32 node, u32 entity);

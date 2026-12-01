@@ -168,6 +168,8 @@ typedef struct Source {
     u32 file_roots[FILE_MOST];
     u32 file_first_tokens[FILE_MOST];
     u32 file_first_nodes[FILE_MOST];
+    // A file of generated statements has a block as its root, not a file node.
+    bool file_statements[FILE_MOST];
 
     // The source modules: their folder, and the name of their first file.
     // The module of "base:intrinsics" has no folder and no file.
@@ -194,6 +196,12 @@ Text token_text(Source *source, u32 token);
 u32 source_add_file(Arena *arena, Source *source, Text path, Text bytes, u32 module);
 bool lex(Arena *arena, Source *source, u32 file);
 bool parse(Arena *arena, Source *source, u32 file);
+// Parses a generated file: declarations, with no module line, or statements.
+bool parse_generated(Arena *arena, Source *source, u32 file, bool statements);
+// The file of a string of #insert: its path names the place of the insert
+// and the hash of the text, and its line 1 names its origin. Gives the file,
+// lexed and parsed, or FILE_MOST after a diagnostic.
+u32 source_add_generated(Arena *arena, Source *source, u32 origin_offset, Text text, u32 module, bool statements);
 // Loads the root (a file or a folder) and each source module that it imports.
 bool source_load(Arena *arena, Source *source, Text root);
 

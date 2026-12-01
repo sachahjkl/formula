@@ -731,6 +731,70 @@ void resolve_entity(Checker *c, u32 entity) {
     }
 }
 
+static void collect_file(Checker *c, u32 file);
+
+// Inserts a declaration in the scope of its source module. The table grows
+// at half full, because generated code adds declarations during the check.
+static bool module_insert(Checker *c, u32 module, u32 entity) {
+    if ((c->module_counts[module] + 1) * 2 > c->module_capacities[module]) {
+        u32 capacity = c->module_capacities[module] * 2;
+        u32 *slots = ARENA_PUSH_ARRAY(c->arena, u32, capacity);
+        for (u32 i = 0; i < c->module_capacities[module]; i++) {
+            if (c->module_slots[module][i] != 0) table_insert(c, slots, capacity, c->module_slots[module][i] - 1);
+        }
+        c->module_slots[module] = slots;
+        c->module_capacities[module] = capacity;
+    }
+    bool result = table_insert(c, c->module_slots[module], c->module_capacities[module], entity);
+    if (result) c->module_counts[module]++;
+    return result;
+}
+
+// Generated code sees the imports of the file of its insert.
+void generated_imports(Checker *c, u32 generated, u32 origin) {
+    c->file_import_firsts[generated] = c->file_import_firsts[origin];
+    c->file_import_counts[generated] = c->file_import_counts[origin];
+}
+
+static bool is_insert(Source *s, u32 node) {
+    u32 inner = s->node_kinds[node] == NODE_EXPRESSION_STATEMENT ? s->node_a[node] : 0;
+    return inner != 0 && s->node_kinds[inner] == NODE_TAGGED && text_equal(token_text(s, s->node_tokens[inner]), TEXT("insert"));
+}
+
+// The text of an #insert: a constant string, from its expression.
+bool insert_text(Checker *c, u32 tagged, Text *text) {
+    Source *s = c->source;
+    Operand value = check_expression(c, s->node_a[tagged], TYPE_STRING);
+    bool result = value.mode == MODE_CONSTANT && c->program->constants.kinds[value.constant] == CONSTANT_STRING;
+    if (result) *text = c->program->constants.strings[value.constant];
+    else if (value.mode != MODE_INVALID) error_at(c, tagged, "#insert takes a constant string");
+    return result;
+}
+
+// The inserts at the level of each file, in the order of the files: the
+// declarations of each one join its source module. A generated file can
+// insert more; its file comes later in the loop.
+static void inserts_at_file_level(Checker *c) {
+    Source *s = c->source;
+    for (u32 file = 0; file < s->file_count; file++) {
+        if (s->file_statements[file]) continue;
+        c->current_file = file;
+        u32 declarations = s->node_a[s->file_roots[file]];
+        for (u32 i = 0; i < list_count(s, declarations); i++) {
+            u32 node = list_items(s, declarations)[i];
+            Text text;
+            if (is_insert(s, node) && insert_text(c, s->node_a[node], &text)) {
+                u32 generated = source_add_generated(c->arena, s, s->token_starts[s->node_tokens[s->node_a[node]]], text, s->file_modules[file], false);
+                if (generated != FILE_MOST) {
+                    collect_file(c, generated);
+                    generated_imports(c, generated, file);
+                    c->current_file = file;
+                }
+            }
+        }
+    }
+}
+
 static void collect_file(Checker *c, u32 file) {
     Source *s = c->source;
     u32 module = s->file_modules[file];
@@ -756,8 +820,10 @@ static void collect_file(Checker *c, u32 file) {
                 c->program->entities.value_indexes[entity] = n;
                 c->program->entities.flags[entity] |= ENTITY_GLOBAL;
                 c->program->node_entities[name_node] = entity;
-                if (!table_insert(c, c->module_slots[module], c->module_capacities[module], entity)) error_at(c, name_node, "a declaration of this source module has this name already");
+                if (!module_insert(c, module, entity)) error_at(c, name_node, "a declaration of this source module has this name already");
             }
+        } else if (kind == NODE_IMPORT && s->node_b[node] == 0) {
+            error_at(c, node, "generated code imports nothing: import the source module in a file of the source");
         } else if (kind == NODE_IMPORT) {
             // The name of the import: its own, or the last part of its path.
             u32 target = s->node_b[node] - 1;
@@ -796,10 +862,15 @@ bool check(Arena *arena, Program *program) {
 
     // The bounds come from the count of nodes: a node declares one entity,
     // makes a few constants and holds one procedure at most.
-    u32 ENTITY_CAPACITY = s->node_count + 256;
-    u32 CONSTANT_CAPACITY = s->node_count * 4 + 256;
-    u32 PROCEDURE_CAPACITY = s->node_count + 16;
-    types_create(&program->types, arena, s->node_count);
+    // Generated code adds nodes during the check: it has as many as the
+    // source again, and 65536 more. The parser stops at that bound.
+    u32 room = s->node_count * 2 + (1u << 16);
+    if (room > s->node_capacity) room = s->node_capacity;
+    s->node_capacity = room;
+    u32 ENTITY_CAPACITY = room + 256;
+    u32 CONSTANT_CAPACITY = room * 4 + 256;
+    u32 PROCEDURE_CAPACITY = room + 16;
+    types_create(&program->types, arena, room);
     Entities *e = &program->entities;
     e->capacity = ENTITY_CAPACITY;
     e->kinds = ARENA_PUSH_ARRAY(arena, u8, ENTITY_CAPACITY);
@@ -821,11 +892,11 @@ bool check(Arena *arena, Program *program) {
     k->strings = ARENA_PUSH_ARRAY(arena, Text, CONSTANT_CAPACITY);
     // The constant 0 is "no constant".
     k->count = 1;
-    program->node_types = ARENA_PUSH_ARRAY(arena, u32, s->node_count);
-    program->node_modes = ARENA_PUSH_ARRAY(arena, u8, s->node_count);
-    program->node_constants = ARENA_PUSH_ARRAY(arena, u32, s->node_count);
-    program->node_entities = ARENA_PUSH_ARRAY(arena, u32, s->node_count);
-    program->node_conversions = ARENA_PUSH_ARRAY(arena, u32, s->node_count);
+    program->node_types = ARENA_PUSH_ARRAY(arena, u32, room);
+    program->node_modes = ARENA_PUSH_ARRAY(arena, u8, room);
+    program->node_constants = ARENA_PUSH_ARRAY(arena, u32, room);
+    program->node_entities = ARENA_PUSH_ARRAY(arena, u32, room);
+    program->node_conversions = ARENA_PUSH_ARRAY(arena, u32, room);
     program->procedure_capacity = PROCEDURE_CAPACITY;
     program->procedure_nodes = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
     program->procedure_entities = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
@@ -839,8 +910,9 @@ bool check(Arena *arena, Program *program) {
     // The scope of each source module, sized from its declarations.
     c->module_slots = ARENA_PUSH_ARRAY(arena, u32 *, s->module_count);
     c->module_capacities = ARENA_PUSH_ARRAY(arena, u32, s->module_count);
-    c->file_import_firsts = ARENA_PUSH_ARRAY(arena, u32, s->file_count + 1);
-    c->file_import_counts = ARENA_PUSH_ARRAY(arena, u32, s->file_count + 1);
+    c->file_import_firsts = ARENA_PUSH_ARRAY(arena, u32, FILE_MOST);
+    c->file_import_counts = ARENA_PUSH_ARRAY(arena, u32, FILE_MOST);
+    c->module_counts = ARENA_PUSH_ARRAY(arena, u32, s->module_count);
     for (u32 file = 0; file < s->file_count; file++) c->module_capacities[s->file_modules[file]] += list_count(s, s->node_a[s->file_roots[file]]) * 4;
     for (u32 module = 0; module < s->module_count; module++) {
         u32 capacity = 64;
@@ -855,12 +927,13 @@ bool check(Arena *arena, Program *program) {
     c->procedure = NO_PROCEDURE;
     c->procedure_done = ARENA_PUSH_ARRAY(arena, u8, PROCEDURE_CAPACITY);
     c->procedure_complete = ARENA_PUSH_ARRAY(arena, u8, PROCEDURE_CAPACITY);
-    c->node_broken = ARENA_PUSH_ARRAY(arena, u8, s->node_count);
+    c->node_broken = ARENA_PUSH_ARRAY(arena, u8, room);
 
     data_create(arena, program);
     universe_create(c);
     intrinsics_create(c);
     for (u32 file = 0; file < s->file_count; file++) collect_file(c, file);
+    inserts_at_file_level(c);
     context_create(c);
     // Each declaration of the file, in the order of the source; each one
     // resolves the ones it reads first.
@@ -869,13 +942,14 @@ bool check(Arena *arena, Program *program) {
     }
     // The directive statements of each file, as #assert.
     for (u32 file = 0; file < s->file_count; file++) {
+        if (s->file_statements[file]) continue;
         c->current_file = file;
         u32 declarations = s->node_a[s->file_roots[file]];
         for (u32 i = 0; i < list_count(s, declarations); i++) {
             u32 node = list_items(s, declarations)[i];
             bool added = s->node_kinds[node] == NODE_EXPRESSION_STATEMENT && s->node_kinds[s->node_a[node]] == NODE_TAGGED &&
                          text_equal(token_text(s, s->node_tokens[s->node_a[node]]), TEXT("add_context"));
-            if (s->node_kinds[node] == NODE_EXPRESSION_STATEMENT && !added) check_expression(c, s->node_a[node], TYPE_INVALID);
+            if (s->node_kinds[node] == NODE_EXPRESSION_STATEMENT && !added && !is_insert(s, node)) check_expression(c, s->node_a[node], TYPE_INVALID);
         }
     }
     // The bodies, after every declaration of the file has its type. A body

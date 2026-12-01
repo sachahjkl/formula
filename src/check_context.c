@@ -43,6 +43,7 @@ void context_create(Checker *c) {
     u32 added_types[256];
     u32 added_count = 0;
     for (u32 file = 0; file < s->file_count; file++) {
+        if (s->file_statements[file]) continue;
         c->current_file = file;
         u32 declarations = s->node_a[s->file_roots[file]];
         for (u32 i = 0; i < list_count(s, declarations); i++) {

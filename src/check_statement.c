@@ -668,6 +668,21 @@ void check_statement(Checker *c, u32 node) {
     case NODE_EXPRESSION_STATEMENT: {
         u32 expression = s->node_a[node];
         Node_Kind kind = (Node_Kind)s->node_kinds[expression];
+        if (kind == NODE_TAGGED && text_equal(token_text(s, s->node_tokens[expression]), TEXT("insert"))) {
+            // The statements of the text, in the scope of the insert. The
+            // block of each check is new, so each instance has its own nodes.
+            Text text;
+            if (insert_text(c, expression, &text)) {
+                u32 file = source_add_generated(c->arena, s, s->token_starts[s->node_tokens[expression]], text, s->file_modules[c->current_file], true);
+                if (file != FILE_MOST) {
+                    u32 block = s->file_roots[file];
+                    c->program->node_entities[expression] = block;
+                    generated_imports(c, file, c->current_file);
+                    check_statement_list(c, s->node_a[block]);
+                }
+            }
+            break;
+        }
         Operand operand = check_expression(c, expression, TYPE_INVALID);
         if (kind != NODE_CALL && kind != NODE_DIRECTIVE && kind != NODE_OR_RETURN && kind != NODE_OR_BRANCH && operand.mode != MODE_INVALID) {
             error_at(c, expression, "this value is not used: a statement is a call, an assignment or a declaration");
