@@ -2673,9 +2673,12 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
     case NODE_ADDRESS: {
         Operand operand = check_expression(c, s->node_a[node], expected != TYPE_INVALID && c->types->kinds[expected] == KIND_POINTER ? c->types->elements[expected] : TYPE_INVALID);
         bool literal = s->node_kinds[s->node_a[node]] == NODE_COMPOUND && operand.mode == MODE_VALUE;
-        // &u.(T) of a union variable: the variant in place, as in Odin.
+        // &u.(T) of a union variable, or &p.(T) of a pointer to a union: the
+        // variant in place, as in Odin.
         u32 place = s->node_a[node];
-        bool variant = s->node_kinds[place] == NODE_TYPE_ASSERTION && operand.mode == MODE_VALUE && c->program->node_modes[s->node_a[place]] == MODE_VARIABLE;
+        bool through_pointer = s->node_kinds[place] == NODE_TYPE_ASSERTION && c->types->kinds[c->program->node_types[s->node_a[place]]] == KIND_POINTER;
+        bool variant = s->node_kinds[place] == NODE_TYPE_ASSERTION && operand.mode == MODE_VALUE &&
+                       (c->program->node_modes[s->node_a[place]] == MODE_VARIABLE || through_pointer);
         if (variant) place = s->node_a[place];
         if (operand.mode == MODE_VARIABLE || literal || variant) {
             if (node_names_entity(c->program, place)) {

@@ -512,6 +512,8 @@ Operand check_type_assertion(Checker *c, u32 node) {
     Operand result = invalid_operand();
     if (operand.mode != MODE_INVALID) {
         u32 type = operand.type;
+        // p.(T) of a pointer to a union reads the union, as in Odin.
+        if (types->kinds[type] == KIND_POINTER && types->kinds[types->elements[type]] == KIND_UNION) type = types->elements[type];
         if (types->kinds[type] != KIND_UNION) {
             error_with_type(c, node, "a type assertion takes a union, not", type);
         } else {

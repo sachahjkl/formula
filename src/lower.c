@@ -2132,6 +2132,8 @@ static u32 lower_type_assertion(Lowerer *l, u32 node, u32 *holds) {
     Types *types = l->types;
     u32 operand = s->node_a[node];
     u32 union_type = l->program->node_types[operand];
+    // p.(T) of a pointer to a union: the value of the pointer is the address of the union.
+    if (types->kinds[union_type] == KIND_POINTER) union_type = types->elements[union_type];
     u32 variant = l->program->node_types[node];
     u32 address = lower_expression(l, operand);
     u32 result;
@@ -2170,7 +2172,9 @@ static u32 type_assertion_address(Lowerer *l, u32 node) {
     u32 operand = l->s->node_a[node];
     u32 union_type = l->program->node_types[operand];
     u32 variant = l->program->node_types[node];
-    u32 result = lower_address(l, operand);
+    bool through_pointer = types->kinds[union_type] == KIND_POINTER;
+    if (through_pointer) union_type = types->elements[union_type];
+    u32 result = through_pointer ? lower_expression(l, operand) : lower_address(l, operand);
     if (union_has_tag(types, union_type)) {
         u32 tag = union_tag(l, result, union_type);
         u32 expected = constant(l, IR_64, variant_tag(types, union_type, variant));
