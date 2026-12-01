@@ -142,10 +142,11 @@ The unit, the workspace, the wave, the windows of modification, a run of the int
   - the blocks that no edge reaches, and the phis of one value;
   - then the values that nothing uses. A load, a division and each instruction with an effect stay.
 - **Inlining** (`src/inline.c`): a direct call whose callee, lowered and folded, has 24 instructions at most and no `push_context` becomes a copy of the blocks of the callee. The block of the call splits, the parameters become the arguments, and each return jumps to the block after the call, with a phi for each result when there are several returns. Only the calls of the lowered body are taken: the calls in a copy wait, so a recursion does not grow. The folding runs again after.
+- **Scalar replacement** (`src/optimize.c`, before the folding): a stack slot whose uses are loads, stores and a zeroing of the whole slot, at constant offsets with one type for each offset, becomes SSA values, one variable for each offset, with phis where the edges join (Braun et al.). An address that goes anywhere else keeps the slot in memory. Before it, a copy from a slot that only its own block wrote, and that nothing else reads, becomes the same writes to its target: a compound literal copied into a variable stops holding the variable in memory.
 - **Floats do not fold**: their rounding is the one of the processor at run time, and a fold in C on the host can differ.
 - **The interpreter runs the IR of the debug mode**, so `#run` gives the same values in both modes.
 - **Each test runs in both modes**: `formula test` checks each `run` line on the debug build and on the release build.
-- **Measure** (2026-12-04, host load 70 to 240, the best of 3 runs): a loop of 200,000,000 calls of two small procedures, 2.79 s in debug and 1.30 s in release; a loop of 300,000,000 turns on an array, 3.62 s in debug and 2.28 s in release. The jumps between the copies stay, until a pass merges the blocks; scalar replacement comes next.
+- **Measure** (2026-12-04, host load 70 to 240, the best of 3 runs): a loop of 200,000,000 calls of two small procedures, 2.79 s in debug and 1.30 s in release; a loop of 300,000,000 turns on an array, 3.62 s in debug and 2.28 s in release. A loop of 300,000,000 turns on a local record of two fields: 1.52 s in debug and 0.79 s in release, the record in registers. The jumps between the copies stay, until a pass merges the blocks.
 
 ## Refused forms
 

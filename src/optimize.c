@@ -298,8 +298,329 @@ static void dead_remove(Ir *ir, Arena *scratch) {
     }
 }
 
+// Scalar replacement: a stack slot whose uses are loads, stores and zeroings
+// at constant offsets, each offset with one type, becomes SSA values: one
+// variable for each offset, with phis where the edges join (Braun et al.).
+
+#define FIELDS_MOST 16
+
+typedef struct Promotion {
+    Ir *ir;
+    u32 slot;
+    u32 field_count;
+    u64 offsets[FIELDS_MOST];
+    u8 types[FIELDS_MOST];
+    u32 *entry;     // for each field and block: the value at the entry + 1, or 0
+    u32 *end;       // for each field and block: the value at the end + 1, or 0
+    u8 *ending;     // whether the block writes the field
+    Arena *arena;
+} Promotion;
+
+static u32 value_append(Ir *ir, Ir_Op op, Ir_Type type, u32 block) {
+    if (ir->count == ir->capacity) {
+        u32 capacity = ir->capacity * 2 + 16;
+        Arena *a = ir->arena;
+        u8 *ops = ARENA_PUSH_ARRAY_UNINITIALIZED(a, u8, capacity); memcpy(ops, ir->ops, ir->count); ir->ops = ops;
+        u8 *types = ARENA_PUSH_ARRAY_UNINITIALIZED(a, u8, capacity); memcpy(types, ir->types, ir->count); ir->types = types;
+        u8 *b2 = ARENA_PUSH_ARRAY_UNINITIALIZED(a, u8, capacity); memcpy(b2, ir->b2, ir->count); ir->b2 = b2;
+        u32 *va = ARENA_PUSH_ARRAY_UNINITIALIZED(a, u32, capacity); memcpy(va, ir->a, 4 * ir->count); ir->a = va;
+        u32 *vb = ARENA_PUSH_ARRAY_UNINITIALIZED(a, u32, capacity); memcpy(vb, ir->b, 4 * ir->count); ir->b = vb;
+        u32 *vc = ARENA_PUSH_ARRAY_UNINITIALIZED(a, u32, capacity); memcpy(vc, ir->c, 4 * ir->count); ir->c = vc;
+        i64 *constants = ARENA_PUSH_ARRAY_UNINITIALIZED(a, i64, capacity); memcpy(constants, ir->constants, 8 * ir->count); ir->constants = constants;
+        u32 *blocks = ARENA_PUSH_ARRAY_UNINITIALIZED(a, u32, capacity); memcpy(blocks, ir->blocks, 4 * ir->count); ir->blocks = blocks;
+        u32 *replacements = ARENA_PUSH_ARRAY_UNINITIALIZED(a, u32, capacity); memcpy(replacements, ir->replacements, 4 * ir->count); ir->replacements = replacements;
+        ir->capacity = capacity;
+    }
+    u32 result = ir->count++;
+    ir->ops[result] = (u8)op;
+    ir->types[result] = (u8)type;
+    ir->b2[result] = 0;
+    ir->a[result] = IR_NO_VALUE;
+    ir->b[result] = IR_NO_VALUE;
+    ir->c[result] = IR_NO_VALUE;
+    ir->constants[result] = 0;
+    ir->blocks[result] = block;
+    ir->replacements[result] = IR_NO_VALUE;
+    return result;
+}
+
+// The offset of an address from the slot: the slot itself, or slot + constant.
+static bool slot_offset(Ir *ir, u32 slot, u32 address, u64 *offset) {
+    bool result = false;
+    address = operand(ir, address);
+    if (address == slot) {
+        *offset = 0;
+        result = true;
+    } else if (address != IR_NO_VALUE && ir->ops[address] == IR_ADD) {
+        u32 x = operand(ir, ir->a[address]);
+        u32 y = operand(ir, ir->b[address]);
+        if (x == slot && is_constant(ir, y)) {
+            *offset = (u64)ir->constants[y];
+            result = true;
+        }
+    }
+    return result;
+}
+
+static u64 ir_size(Ir_Type type) {
+    return type == IR_S8 || type == IR_U8 ? 1 : type == IR_S16 || type == IR_U16 ? 2 : type == IR_S32 || type == IR_U32 || type == IR_F32 ? 4 : 8;
+}
+
+// The fields of a slot that can become values, or false when an address
+// of it escapes or two accesses overlap with two shapes.
+static bool promotable(Ir *ir, u32 slot, Promotion *p) {
+    bool result = true;
+    p->field_count = 0;
+    u32 operands[512];
+    for (u32 block = 0; block < ir->block_count && result; block++) {
+        U32_Array *list = &ir->block_instructions[block];
+        for (u32 k = 0; k < list->count && result; k++) {
+            u32 v = list->items[k];
+            Ir_Op op = (Ir_Op)ir->ops[v];
+            u64 offset;
+            bool address_of_slot = op == IR_ADD && operand(ir, ir->a[v]) == slot && is_constant(ir, operand(ir, ir->b[v]));
+            if (address_of_slot) continue;
+            if ((op == IR_LOAD || op == IR_STORE) && slot_offset(ir, slot, ir->a[v], &offset)) {
+                Ir_Type type = op == IR_LOAD ? (Ir_Type)ir->types[v] : (Ir_Type)ir->types[operand(ir, ir->b[v])];
+                if (op == IR_STORE && (operand(ir, ir->b[v]) == slot)) result = false;
+                u32 found = FIELDS_MOST;
+                for (u32 f = 0; f < p->field_count && result; f++) {
+                    bool overlap = offset < p->offsets[f] + ir_size((Ir_Type)p->types[f]) && p->offsets[f] < offset + ir_size(type);
+                    if (p->offsets[f] == offset && p->types[f] == type) found = f;
+                    else if (overlap) result = false;
+                }
+                if (result && found == FIELDS_MOST) {
+                    if (p->field_count == FIELDS_MOST) {
+                        result = false;
+                    } else {
+                        p->offsets[p->field_count] = offset;
+                        p->types[p->field_count] = (u8)type;
+                        p->field_count++;
+                    }
+                }
+                // The stored value may not be an address of the slot.
+                if (op == IR_STORE) {
+                    u64 ignored;
+                    if (slot_offset(ir, slot, ir->b[v], &ignored)) result = false;
+                }
+                continue;
+            }
+            if (op == IR_ZERO && operand(ir, ir->a[v]) == slot && ir->c[v] == ir->a[slot]) continue;
+            // Any other use of the slot or of an address in it: it escapes.
+            u32 count = operands_of(ir, v, operands, 512);
+            for (u32 i = 0; i < count && result; i++) {
+                u64 ignored;
+                if (slot_offset(ir, slot, operands[i], &ignored)) result = false;
+            }
+        }
+    }
+    return result && p->field_count > 0;
+}
+
+static u32 promotion_entry(Promotion *p, u32 field, u32 block);
+
+static u32 promotion_end(Promotion *p, u32 field, u32 block) {
+    u32 at = field * p->ir->block_count + block;
+    return p->end[at] != 0 ? p->end[at] - 1 : promotion_entry(p, field, block);
+}
+
+static u32 promotion_entry(Promotion *p, u32 field, u32 block) {
+    Ir *ir = p->ir;
+    u32 at = field * ir->block_count + block;
+    u32 result;
+    if (p->entry[at] != 0) {
+        result = p->entry[at] - 1;
+    } else {
+        U32_Array *predecessors = &ir->block_predecessors[block];
+        if (predecessors->count == 0) {
+            // No write before: zero, which the bytes of a fresh slot do not promise
+            // and no program may read.
+            result = value_append(ir, IR_CONSTANT, (Ir_Type)p->types[field], block);
+            p->entry[at] = result + 1;
+        } else if (predecessors->count == 1) {
+            result = promotion_end(p, field, predecessors->items[0]);
+            p->entry[at] = result + 1;
+        } else {
+            // A phi first, so a loop that reads its own field finds it.
+            u32 phi = value_append(ir, IR_PHI, (Ir_Type)p->types[field], block);
+            p->entry[at] = phi + 1;
+            u32 count = predecessors->count;
+            u32 list = ir->extra.count;
+            u32_array_push(ir->arena, &ir->extra, count);
+            for (u32 i = 0; i < count; i++) u32_array_push(ir->arena, &ir->extra, IR_NO_VALUE);
+            ir->c[phi] = list;
+            for (u32 i = 0; i < count; i++) {
+                u32 value = promotion_end(p, field, ir->block_predecessors[block].items[i]);
+                ir->extra.items[list + 1 + i] = value;
+            }
+            U32_Array *phis = &ir->block_instructions[block];
+            u32_array_push(ir->arena, phis, phi);
+            for (u32 k = phis->count - 1; k > 0; k--) phis->items[k] = phis->items[k - 1];
+            phis->items[0] = phi;
+            result = phi;
+        }
+    }
+    return result;
+}
+
+static u32 field_of(Promotion *p, u64 offset, Ir_Type type) {
+    u32 result = FIELDS_MOST;
+    for (u32 f = 0; f < p->field_count; f++) {
+        if (p->offsets[f] == offset && p->types[f] == type) result = f;
+    }
+    return result;
+}
+
+static bool promote(Ir *ir, u32 slot, Arena *scratch) {
+    Promotion p = {0};
+    p.ir = ir;
+    p.slot = slot;
+    p.arena = scratch;
+    bool result = promotable(ir, slot, &p);
+    if (result) {
+        u32 cells = p.field_count * ir->block_count;
+        p.entry = ARENA_PUSH_ARRAY(scratch, u32, cells + 1);
+        p.end = ARENA_PUSH_ARRAY(scratch, u32, cells + 1);
+        // The value of each field at the end of each block that writes it.
+        for (u32 block = 0; block < ir->block_count; block++) {
+            U32_Array *list = &ir->block_instructions[block];
+            for (u32 k = 0; k < list->count; k++) {
+                u32 v = list->items[k];
+                Ir_Op op = (Ir_Op)ir->ops[v];
+                u64 offset;
+                if (op == IR_STORE && slot_offset(ir, slot, ir->a[v], &offset)) {
+                    u32 value = operand(ir, ir->b[v]);
+                    u32 f = field_of(&p, offset, (Ir_Type)ir->types[value]);
+                    p.end[f * ir->block_count + block] = value + 1;
+                } else if (op == IR_ZERO && operand(ir, ir->a[v]) == slot) {
+                    for (u32 f = 0; f < p.field_count; f++) {
+                        u32 zero = value_append(ir, IR_CONSTANT, (Ir_Type)p.types[f], block);
+                        p.end[f * ir->block_count + block] = zero + 1;
+                    }
+                }
+            }
+        }
+        // Each load reads the value of its field at its place.
+        u32 *current = ARENA_PUSH_ARRAY(scratch, u32, p.field_count + 1);
+        for (u32 block = 0; block < ir->block_count; block++) {
+            for (u32 f = 0; f < p.field_count; f++) current[f] = IR_NO_VALUE;
+            U32_Array *list = &ir->block_instructions[block];
+            for (u32 k = 0; k < list->count; k++) {
+                u32 v = list->items[k];
+                Ir_Op op = (Ir_Op)ir->ops[v];
+                u64 offset;
+                if (op == IR_STORE && slot_offset(ir, slot, ir->a[v], &offset)) {
+                    u32 value = operand(ir, ir->b[v]);
+                    current[field_of(&p, offset, (Ir_Type)ir->types[value])] = value;
+                    ir->ops[v] = IR_NOP;
+                } else if (op == IR_ZERO && operand(ir, ir->a[v]) == slot) {
+                    for (u32 f = 0; f < p.field_count; f++) current[f] = p.end[f * ir->block_count + block] - 1;
+                    ir->ops[v] = IR_NOP;
+                } else if (op == IR_LOAD && slot_offset(ir, slot, ir->a[v], &offset)) {
+                    u32 f = field_of(&p, offset, (Ir_Type)ir->types[v]);
+                    u32 value = current[f] != IR_NO_VALUE ? current[f] : promotion_entry(&p, f, block);
+                    // The list may have grown with phis: find the load again.
+                    list = &ir->block_instructions[block];
+                    replace(ir, v, value);
+                }
+            }
+        }
+        // The last value of a block that writes after its zeroing stays its end.
+        ir->replacements[slot] = IR_NO_VALUE;
+    }
+    return result;
+}
+
+// A copy from a slot that only its block wrote before it, and that nothing
+// else reads: the copy becomes the same writes to its target. A compound
+// literal copied into a variable is the common case.
+static void copy_forward(Ir *ir, Arena *scratch) {
+    u32 operands[512];
+    for (u32 block = 0; block < ir->block_count; block++) {
+        U32_Array *list = &ir->block_instructions[block];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 copy = list->items[k];
+            if (ir->ops[copy] != IR_COPY) continue;
+            u32 target = operand(ir, ir->a[copy]);
+            u32 source = operand(ir, ir->b[copy]);
+            if (ir->ops[source] != IR_SLOT || ir->c[copy] != ir->a[source] || target == source) continue;
+            // The uses of the source: writes in this block before the copy, and the copy.
+            bool alone = true;
+            for (u32 b = 0; b < ir->block_count && alone; b++) {
+                U32_Array *other = &ir->block_instructions[b];
+                for (u32 j = 0; j < other->count && alone; j++) {
+                    u32 v = other->items[j];
+                    if (v == copy) continue;
+                    Ir_Op op = (Ir_Op)ir->ops[v];
+                    u64 offset;
+                    bool write = (op == IR_STORE && slot_offset(ir, source, ir->a[v], &offset)) || (op == IR_ZERO && operand(ir, ir->a[v]) == source);
+                    bool address = op == IR_ADD && operand(ir, ir->a[v]) == source && is_constant(ir, operand(ir, ir->b[v]));
+                    if (address) continue;
+                    if (write) {
+                        if (b != block || j > k) alone = false;
+                        if (op == IR_STORE && slot_offset(ir, source, ir->b[v], &offset)) alone = false;
+                        continue;
+                    }
+                    u32 count = operands_of(ir, v, operands, 512);
+                    for (u32 i = 0; i < count && alone; i++) {
+                        if (slot_offset(ir, source, operands[i], &offset)) alone = false;
+                    }
+                }
+            }
+            if (!alone) continue;
+            // The writes again, in their order, to the target.
+            Temp temp = temp_begin(scratch);
+            u32 *rebuilt = ARENA_PUSH_ARRAY(scratch, u32, list->count * 3 + 8);
+            u32 count = 0;
+            for (u32 j = 0; j < k; j++) rebuilt[count++] = list->items[j];
+            for (u32 j = 0; j < k; j++) {
+                u32 v = list->items[j];
+                Ir_Op op = (Ir_Op)ir->ops[v];
+                u64 offset;
+                if (op == IR_ZERO && operand(ir, ir->a[v]) == source) {
+                    u32 zero = value_append(ir, IR_ZERO, IR_VOID, block);
+                    ir->a[zero] = target;
+                    ir->c[zero] = ir->c[copy];
+                    rebuilt[count++] = zero;
+                } else if (op == IR_STORE && slot_offset(ir, source, ir->a[v], &offset)) {
+                    u32 at = target;
+                    if (offset != 0) {
+                        u32 step = value_append(ir, IR_CONSTANT, IR_64, block);
+                        ir->constants[step] = (i64)offset;
+                        at = value_append(ir, IR_ADD, IR_64, block);
+                        ir->a[at] = target;
+                        ir->b[at] = step;
+                        rebuilt[count++] = at;
+                    }
+                    u32 store = value_append(ir, IR_STORE, IR_VOID, block);
+                    ir->a[store] = at;
+                    ir->b[store] = operand(ir, ir->b[v]);
+                    rebuilt[count++] = store;
+                }
+            }
+            u32 rebuilt_copy = count;
+            for (u32 j = k + 1; j < list->count; j++) rebuilt[count++] = list->items[j];
+            ir->ops[copy] = IR_NOP;
+            list = &ir->block_instructions[block];
+            list->count = 0;
+            for (u32 j = 0; j < count; j++) u32_array_push(ir->arena, list, rebuilt[j]);
+            k = rebuilt_copy - 1;
+            temp_end(temp);
+        }
+    }
+}
+
+static void scalar_replace(Ir *ir, Arena *scratch) {
+    copy_forward(ir, scratch);
+    u32 count = ir->count;
+    for (u32 v = 0; v < count; v++) {
+        if (ir->ops[v] == IR_SLOT) promote(ir, v, scratch);
+    }
+}
+
 void optimize(Ir *ir) {
     Temp scratch = scratch_begin(&ir->arena, 1);
+    scalar_replace(ir, scratch.arena);
     bool changed = true;
     for (u32 round = 0; round < ROUNDS_MOST && changed; round++) {
         changed = fold(ir);
