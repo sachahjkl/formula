@@ -29,7 +29,7 @@ The compiler is written in C that chibicc compiles, targets x86-64 only, and wri
 
 - [features/language.md](features/language.md): the language: its parts, its fixed semantics, errors, memory, and what it drops from Odin
 - [features/context.md](features/context.md): the implicit context: its fields, how it travels in a register, its cost, and the system record of modus
-- [features/metaprogramming.md](features/metaprogramming.md): `#run`, `#insert`, the build program, its messages, the waves, the modification mode, determinism and the interpreter
+- [features/metaprogramming.md](features/metaprogramming.md): `#run`, `#insert`, the build program, its messages, the waves, the place of generated code, the modification mode, determinism and the interpreter
 - [infrastructure/compiler_architecture.md](infrastructure/compiler_architecture.md): the pipeline, memory, interning, the IR, the optimisations, the backend and the rules of determinism
 - [infrastructure/speed_budget.md](infrastructure/speed_budget.md): the machine, the targets of the debug and release modes, the budget of each phase and the measures
 - [infrastructure/outputs.md](infrastructure/outputs.md): the modules of modus, the debug objects, the Linux executables, and who writes each format

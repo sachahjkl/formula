@@ -51,7 +51,7 @@ swap_all :: proc(a, b: ^Vector4) {
 ```
 
 - **`#code { ... }`** gives a `Code` value: the parsed tree of the block, before the typecheck. A procedure takes it apart and builds a new one with the procedures of the package `compiler`.
-- **A string** is parsed at its place, as if it was written there. A fault in it names the place of the `#insert` and the line of the generated text.
+- **A string** is parsed at its place, as if it was written there. The compiler writes it to a generated file, and a fault in it names a line of that file ("The place of generated code", below).
 - **No macro of the text of the source.** `#insert` works on whole declarations, statements and fields, never on a part of a token.
 
 ### The build program and its messages
@@ -129,6 +129,22 @@ The compiler works in parallel, so the order in which declarations finish their 
 
 The cost of a barrier is the wait of the threads for the slowest unit of the wave. The compiler makes a wave at the end of each phase, and inside a phase only when the build program intercepts the messages of that step.
 
+## The place of generated code
+
+Each line that the compiler compiles has a place that a reader can open: a debugger shows it, and a fault names it. The rule depends on the origin of the code:
+
+| Origin | Place |
+|---|---|
+| A `Code` value (`#code { ... }`) | The place of each node in the source where the `#code` block is written. No file is written |
+| A string (`#insert` of a string, `text_add`, a body that the modification mode builds from a string) | A generated file, which the compiler always writes |
+
+- **The generated file** is `generated/<path of the origin file>.<line>.<column>.<hash>.fm` in the output folder. The origin is the place of the `#insert` or of the call in the build program. The hash is the first 16 hexadecimal digits of the BLAKE3 hash of the text.
+- **Line 1 of the file names its origin**: `// #insert, from src/kernel/main.fm:42:2`. The text starts on line 2.
+- **The name holds no counter.** Two units can make strings at one place in parallel (a `#insert` in a polymorphic procedure, once for each instance). A counter takes the order of completion; the hash of the text does not. Two equal texts are one file.
+- **The file is an output.** The build record names it with its hash, as each other output.
+
+Jai does the same: it writes each string to `.build/.added_strings_w<N>.jai` with its origin in a comment, and a `Code` value keeps the places of its source.
+
 ## The modification mode
 
 The build program has two modes, which the workspace option `declarations` selects:
@@ -151,7 +167,7 @@ A declaration has two windows of modification. Outside them, the compiler refuse
 
 - **The procedures:** `declaration_replace(w, declaration, code)` and `declaration_remove(w, declaration)` in the window `Parsed`; `body_replace(w, procedure, code)` and `attributes_set(w, declaration, attributes)` in both windows.
 - **The old body is a value.** The `Code` tree of the declaration is in its message, so the build program wraps it and does not write it again.
-- **A new body is typechecked again**, against the type that the declaration keeps. A fault in it names the line of the printed form ("How a reader sees a modification", below).
+- **A new body is typechecked again**, against the type that the declaration keeps. A fault in it names its place by the rule of "The place of generated code".
 - **Two modifications of one declaration in one wave** apply in the order of the calls. The build program runs on one thread, so that order is fixed.
 
 ### Why the windows are fixed
@@ -164,8 +180,8 @@ A modification is deterministic only if no other unit used the old form before i
 
 ### How a reader sees a modification
 
-- **The build record** holds one entry for each modification: the declaration (package, file, offset, name), the window, the kind (replace, remove, body, attributes), the BLAKE3 hash of the printed form before and after, and the place of the call in the build program. A recipe of modus keeps the build record with the outputs.
-- **The printed form.** The compiler prints each modified declaration as formula source into the output folder `modified/`, with the path of its package and file. The line rows of the debug information of a modified body point to that file, so a debugger shows the code that runs.
+- **The build record** holds one entry for each modification: the declaration (package, file, offset, name), the window, the kind (replace, remove, body, attributes), the BLAKE3 hash of the canonical encoding of its `Code` tree before and after, and the place of the call in the build program. A recipe of modus keeps the build record with the outputs.
+- **The code that runs has a place.** A body built from a `Code` value points to the source of the build program; a body built from a string points to its generated file ("The place of generated code"). So a debugger shows the code that runs, not the replaced body.
 - **The log** has one line for each modified declaration, with its name and the place of the call.
 
 ### The cost
@@ -205,5 +221,7 @@ The test that breaks the design on its first day: compile the same workspace wit
 - **A second language for the build** (a script language, a file of rules, a `Makefile`). The build program is formula, with the types and the tools of the language.
 - **Messages in the order of completion.** They give a different log and different generated code at each compile.
 - **A modification at any time** (any wave, any part of a declaration). A user of the old form can have run before the modification at one schedule and after it at another. The two windows of "The modification mode" close that hole.
-- **A modification that the outputs do not show.** A reader of the source then reads code that does not run. The build record and the printed form show each one.
+- **A modification that the outputs do not show.** A reader of the source then reads code that does not run. The build record names each one, and the debugger points to the code that runs.
+- **A printed copy of each generated or modified declaration.** A `Code` value already has a place in the source of the build program, which the reader has. Only a string has no place, so only a string gets a file.
+- **A generated file only on an option.** A fault can occur in a build that ran without the option. The files hold the text of the strings only, so they are small.
 - **Ambient file access at compile time.** The record of the compile does not name what was read, so a recipe of modus cannot reproduce it.
