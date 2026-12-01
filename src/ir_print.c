@@ -23,6 +23,7 @@ static void print_value(Ir *ir, Output *out, u32 v) {
 void ir_print(Arena *arena, Program *program, u32 procedure, Output *out) {
     Ir ir;
     lower(arena, program, procedure, &ir);
+    if (program->source.options != NULL && program->source.options->release) optimize(&ir);
     output_text(out, procedure_name(program, procedure));
     output_c(out, ":\n");
     for (u32 b = 0; b < ir.block_count; b++) {

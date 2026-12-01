@@ -3578,7 +3578,6 @@ static void lower_statement(Lowerer *l, u32 node) {
     }
 }
 
-static void lower_finish(Ir *ir);
 
 // The IR of an expression of a #run: a procedure with no parameter that
 // returns the value, or its address when it lives in memory.
@@ -3607,7 +3606,7 @@ void lower_run(Arena *arena, Program *program, u32 expression, Ir *ir) {
         u32 values[1] = {value};
         emit(l, IR_RETURN, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, list_make(l, count, values));
     }
-    lower_finish(ir);
+    ir_resolve_operands(ir);
 }
 
 void lower(Arena *arena, Program *program, u32 procedure, Ir *ir) {
@@ -3694,11 +3693,11 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir) {
         if (result_count == 0) emit(l, IR_RETURN, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, list_make(l, 0, values));
         else emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
     }
-    lower_finish(ir);
+    ir_resolve_operands(ir);
 }
 
 // Resolves the operands through the removed phis, and removes those phis.
-static void lower_finish(Ir *ir) {
+void ir_resolve_operands(Ir *ir) {
     for (u32 v = 0; v < ir->count; v++) {
         Ir_Op op = (Ir_Op)ir->ops[v];
         if (op == IR_NOP || op == IR_CONSTANT || op == IR_SLOT || op == IR_DATA || op == IR_PROCEDURE || op == IR_PARAMETER || op == IR_JUMP || op == IR_TRAP) continue;

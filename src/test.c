@@ -179,6 +179,27 @@ static void test_file(Test_File *t, Arena *arena, Text text) {
     if (!expects_error && !compiled) failure(t, TEXT("(file)"), "the file did not compile");
     if (t->failures > 0 && said.count > 0) output_text(t->report, said);
     source_destroy(&program.source);
+    // The release mode: the same file, the same results of each run line.
+    if (compiled && !expects_error) {
+        Compile_Options release = options;
+        release.release = true;
+        Program optimized;
+        diagnostics->count = 0;
+        if (!compile(arena, t->path, &release, diagnostics, &optimized)) {
+            failure(t, TEXT("(file)"), "the file did not compile in the release mode");
+            output_text(t->report, (Text){diagnostics->bytes, diagnostics->count});
+        } else {
+            Text lines = text;
+            while (lines.count > 0) {
+                u64 end = 0;
+                while (end < lines.count && lines.bytes[end] != '\n') end++;
+                Text line = trim((Text){lines.bytes, end});
+                lines = end < lines.count ? text_after(lines, end + 1) : (Text){lines.bytes + lines.count, 0};
+                if (starts_with(line, TEXT("// run:"))) check_run(t, &optimized, line, trim(text_after(line, 7)));
+            }
+        }
+        source_destroy(&optimized.source);
+    }
 }
 
 int test_run(Text folder) {

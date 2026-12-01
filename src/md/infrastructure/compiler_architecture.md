@@ -133,6 +133,19 @@ The unit, the workspace, the wave, the windows of modification, a run of the int
 - **Threads** come from the system file of each platform: `threads_linux.c` (`clone` with a stack from an arena), `threads_modus.c` (the threads of a process of modus).
 - **Atomics**: compare-and-swap and exchange only, the builtins that chibicc gives (`atomic.h` names them for clang and chibicc).
 
+## The state of the optimisations
+
+- **`--release` runs the first passes** (`src/optimize.c`), after the lowering of each procedure, in rounds until nothing changes (8 at most):
+  - the folding of integer operations on constants, with the identities `x + 0`, `x * 1`, `x * 0` and their neighbours;
+  - `select` on a constant, and the bounds checks that the constants prove;
+  - a branch on a constant becomes a jump; the edge that goes leaves the predecessors of its block and the operands of its phis;
+  - the blocks that no edge reaches, and the phis of one value;
+  - then the values that nothing uses. A load, a division and each instruction with an effect stay.
+- **Floats do not fold**: their rounding is the one of the processor at run time, and a fold in C on the host can differ.
+- **The interpreter runs the IR of the debug mode**, so `#run` gives the same values in both modes.
+- **Each test runs in both modes**: `formula test` checks each `run` line on the debug build and on the release build.
+- **Measure** (2026-12-04, host load 70 to 150): a loop of 300,000,000 turns on an array, 3.53 s in debug and 2.03 s in release, as the best of 3 runs. Inlining and scalar replacement come next.
+
 ## Refused forms
 
 - **An IR for each level** (an AST IR, a high IR, a low IR). Each IR is a translation and a set of passes to keep. One SSA form, then machine instructions.

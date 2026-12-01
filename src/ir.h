@@ -121,5 +121,9 @@ u64 results_layout(Types *types, u32 procedure_type, u64 *offsets, u32 *align);
 // Lowers one procedure into the IR, in the arena.
 void lower(Arena *arena, Program *program, u32 procedure, Ir *ir);
 void lower_run(Arena *arena, Program *program, u32 expression, Ir *ir);
+// The operands through the removed phis, and those phis out of their blocks.
+void ir_resolve_operands(Ir *ir);
+// The passes of the release mode, in place.
+void optimize(Ir *ir);
 
 #endif

@@ -152,6 +152,7 @@ typedef struct Compile_Options {
     const Text *added_texts;
     u32 added_count;
     bool check_only;
+    bool release;   // the passes of the release mode on the IR
 } Compile_Options;
 
 // The source modules and the files of one compile. The texts of the files
