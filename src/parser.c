@@ -383,6 +383,8 @@ static u32 parse_procedure_type(Parser *p) {
 // With no body and no '---', it is a type.
 static u32 parse_procedure(Parser *p, u32 tag_list_mark, bool has_tags) {
     u32 token = p->token;
+    // The nodes of the procedure are the ones made from here to its own node.
+    u32 first_node = p->source->node_count;
     u32 type = parse_procedure_type(p);
     if (p->failed || p->source->node_kinds[type] == NODE_PROCEDURE_GROUP) return type;
     u32 mark = has_tags ? tag_list_mark : list_begin(p);
@@ -405,8 +407,8 @@ static u32 parse_procedure(Parser *p, u32 tag_list_mark, bool has_tags) {
     if (peek(p) == TOKEN_UNDEFINED) {
         // A declaration with no body: the build binds it to an import.
         p->token++;
-        u32 fields[3] = {0, tags, where};
-        return node_add(p, NODE_PROCEDURE, token, type, record(p, 3, fields));
+        u32 fields[4] = {0, tags, where, first_node};
+        return node_add(p, NODE_PROCEDURE, token, type, record(p, 4, fields));
     }
     // Odin allows a new line before the body when a where clause ends the line.
     if (list_count(p->source, where) > 0) skip_semicolons(p);
@@ -419,8 +421,8 @@ static u32 parse_procedure(Parser *p, u32 tag_list_mark, bool has_tags) {
     }
     body = parse_block(p, 0);
     if (p->failed) return 0;
-    u32 fields[3] = {body, tags, where};
-    return node_add(p, NODE_PROCEDURE, token, type, record(p, 3, fields));
+    u32 fields[4] = {body, tags, where, first_node};
+    return node_add(p, NODE_PROCEDURE, token, type, record(p, 4, fields));
 }
 
 static u32 parse_operand(Parser *p) {

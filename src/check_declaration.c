@@ -253,6 +253,8 @@ u32 check_procedure_type(Checker *c, u32 node) {
             u32 field = list_items(s, lists[l])[i];
             u32 field_record = s->node_a[field];
             u32 field_flags = record_field(s, field_record, 0);
+            // $T: typeid and $N: int are no parameters of an instance.
+            if (c->skip_compile_time_parameters && (field_flags & FIELD_POLYMORPHIC_NAME)) continue;
             u32 names = record_field(s, field_record, 1);
             u32 type = c->program->node_types[field];
             if (field_flags & FIELD_VARIADIC) type_flags |= TYPE_FLAG_VARIADIC;
@@ -327,7 +329,7 @@ static u32 check_struct_type(Checker *c, u32 node, u32 result) {
     u32 polymorphic = record_field(s, fields_record, 1);
     u32 fields = record_field(s, fields_record, 3);
     u32 align_node = record_field(s, fields_record, 4);
-    if (polymorphic != 0) error_at(c, node, "polymorphic records come with the polymorphism of this compiler");
+    if (polymorphic != 0 && c->instance_depth == 0) error_at(c, node, "a record with parameters is a declaration at the level of the file");
     if (flags & STRUCT_PACKED) types->flags[result] |= TYPE_FLAG_PACKED;
     if (flags & STRUCT_RAW_UNION) types->flags[result] |= TYPE_FLAG_RAW_UNION;
     // The types of the fields first: their own types can add fields.
@@ -367,6 +369,10 @@ static u32 check_struct_type(Checker *c, u32 node, u32 result) {
     }
     type_layout_struct(types, result, align);
     return result;
+}
+
+void check_record_instance(Checker *c, u32 node, u32 type) {
+    check_struct_type(c, node, type);
 }
 
 static u32 check_union_type(Checker *c, u32 node, u32 result) {
@@ -526,7 +532,7 @@ u32 check_type(Checker *c, u32 node) {
     Source *s = c->source;
     u32 result = TYPE_INVALID;
     Node_Kind kind = (Node_Kind)s->node_kinds[node];
-    if (kind == NODE_NAME || kind == NODE_SELECTOR || kind == NODE_CALL) {
+    if (kind == NODE_NAME || kind == NODE_SELECTOR || kind == NODE_CALL || kind == NODE_POLYMORPHIC_TYPE) {
         Operand operand = check_expression(c, node, TYPE_INVALID);
         if (operand.mode == MODE_TYPE) result = operand.type;
         else if (operand.mode != MODE_INVALID) error_at(c, node, "expected a type, and this is a value");
@@ -600,6 +606,17 @@ void resolve_entity(Checker *c, u32 entity) {
             Node_Kind kind = inner != 0 ? (Node_Kind)s->node_kinds[inner] : NODE_NONE;
             if (value == 0) {
                 error_at(c, declaration, "a constant declaration needs a value for each name");
+            } else if (kind == NODE_PROCEDURE && record_field(s, s->node_b[inner], 0) != 0 && signature_polymorphic(s, inner)) {
+                // Each call makes an instance; the declaration has no type of its own.
+                e->kinds[entity] = ENTITY_PROCEDURE;
+                e->flags[entity] |= ENTITY_POLYMORPHIC;
+                e->constants[entity] = inner;
+                e->procedures[entity] = NO_PROCEDURE;
+            } else if (kind == NODE_STRUCT_TYPE && record_field(s, s->node_a[inner], 1) != 0) {
+                // A record with parameters: each use with arguments makes a type.
+                e->kinds[entity] = ENTITY_TYPE;
+                e->flags[entity] |= ENTITY_POLYMORPHIC;
+                e->constants[entity] = inner;
             } else if (kind == NODE_PROCEDURE && record_field(s, s->node_b[inner], 0) != 0) {
                 e->kinds[entity] = ENTITY_PROCEDURE;
                 u32 type = check_procedure_type(c, s->node_a[inner]);
@@ -747,6 +764,7 @@ bool check(Arena *arena, Program *program) {
     program->procedure_types = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
     program->procedure_entity_firsts = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
     program->procedure_entity_ends = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
+    program->procedure_snapshots = ARENA_PUSH_ARRAY(arena, Snapshot *, PROCEDURE_CAPACITY);
 
     u32 declaration_count = list_count(s, s->node_a[s->root]);
     c->file_capacity = 64;

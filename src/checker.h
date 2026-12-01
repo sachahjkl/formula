@@ -48,6 +48,10 @@ typedef struct Checker {
 
     // For each procedure: its body is checked.
     u8 *procedure_done;
+    // Inside the check of an instance: the bodies take snapshots of their facts.
+    u32 instance_depth;
+    // The type of an instance leaves out the parameters known at compile time.
+    bool skip_compile_time_parameters;
     // For each node of a loop or a switch: a break leaves it.
     u8 *node_broken;
 } Checker;
@@ -89,6 +93,13 @@ Operand check_compound(Checker *c, u32 node, u32 expected);
 Operand check_slice(Checker *c, u32 node);
 Operand check_type_assertion(Checker *c, u32 node);
 Operand check_or(Checker *c, u32 node, u32 expected);
+
+// Polymorphism.
+bool signature_polymorphic(Source *s, u32 procedure_node);
+u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand *result);
+u32 instantiate_record(Checker *c, u32 call, u32 entity);
+void snapshot_take(Checker *c, u32 procedure);
+void check_record_instance(Checker *c, u32 node, u32 type);
 
 // Procedures.
 u32 procedure_register(Checker *c, u32 node, u32 entity, u32 type);

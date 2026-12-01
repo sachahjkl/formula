@@ -1341,16 +1341,47 @@ static u32 lower_call(Lowerer *l, u32 node) {
     } else {
         bool direct = s->node_kinds[callee] == NODE_NAME && program->entities.kinds[program->node_entities[callee]] == ENTITY_PROCEDURE;
         u32 entity = direct ? program->node_entities[callee] : 0;
-        u32 type = direct ? program->entities.types[entity] : program->node_types[callee];
+        bool polymorphic = direct && (program->entities.flags[entity] & ENTITY_POLYMORPHIC);
+        u32 target = polymorphic ? program->node_constants[callee] - 1 : direct ? program->entities.procedures[entity] : NO_PROCEDURE;
+        u32 type = direct ? program->procedure_types[target] : program->node_types[callee];
         u32 callee_value = direct ? IR_NO_VALUE : lower_expression(l, callee);
+        // The arguments of the parameters known at compile time are not passed.
+        u32 call_arguments = s->node_b[node];
+        u32 skip[256];
+        u32 skip_count = 0;
+        if (polymorphic) {
+            u32 declaration_type = s->node_a[program->procedure_nodes[target]];
+            u32 declared = record_field(s, s->node_a[declaration_type], 1);
+            u32 flat = 0;
+            for (u32 i = 0; i < list_count(s, declared); i++) {
+                u32 field = list_items(s, declared)[i];
+                u32 field_flags = record_field(s, s->node_a[field], 0);
+                u32 names = record_field(s, s->node_a[field], 1);
+                for (u32 n = 0; n < list_count(s, names); n++) {
+                    if ((field_flags & FIELD_POLYMORPHIC_NAME) && skip_count < 256) skip[skip_count++] = flat;
+                    flat++;
+                }
+            }
+        }
         u32 first = types->field_firsts[type];
         u32 parameter_count = types->field_counts[type];
-        u32 arguments = s->node_b[node];
-        u32 count = list_count(s, arguments);
         Temp scratch = scratch_begin(&l->arena, 1);
+        // The arguments that are passed: the ones of the parameters known at
+        // compile time are left out, and the positions after them move down.
+        u32 *passed = ARENA_PUSH_ARRAY(scratch.arena, u32, list_count(s, call_arguments) + 1);
+        u32 count = 0;
+        for (u32 i = 0; i < list_count(s, call_arguments); i++) {
+            u32 argument = list_items(s, call_arguments)[i];
+            bool left_out = false;
+            for (u32 k = 0; k < skip_count; k++) {
+                if (skip[k] == i && s->node_kinds[argument] != NODE_FIELD_VALUE) left_out = true;
+            }
+            if (s->node_kinds[argument] == NODE_FIELD_VALUE && program->node_modes[s->node_b[argument]] == MODE_TYPE) left_out = true;
+            if (!left_out) passed[count++] = argument;
+        }
         u32 *nodes = ARENA_PUSH_ARRAY(scratch.arena, u32, parameter_count + 1);
         for (u32 i = 0; i < count; i++) {
-            u32 argument = list_items(s, arguments)[i];
+            u32 argument = passed[i];
             u32 index = i;
             if (s->node_kinds[argument] == NODE_FIELD_VALUE) {
                 Text name = token_text(s, s->node_tokens[s->node_a[argument]]);
@@ -1364,7 +1395,7 @@ static u32 lower_call(Lowerer *l, u32 node) {
         // The arguments run in the order of the source; the defaults after.
         u32 *values = ARENA_PUSH_ARRAY(scratch.arena, u32, parameter_count + 1);
         for (u32 i = 0; i < count; i++) {
-            u32 argument = list_items(s, arguments)[i];
+            u32 argument = passed[i];
             u32 index = i;
             if (s->node_kinds[argument] == NODE_FIELD_VALUE) {
                 for (u32 p = 0; p < parameter_count; p++) {
@@ -1376,7 +1407,7 @@ static u32 lower_call(Lowerer *l, u32 node) {
         for (u32 p = count; p < parameter_count; p++) {
             bool given = false;
             for (u32 i = 0; i < count; i++) {
-                u32 argument = list_items(s, arguments)[i];
+                u32 argument = passed[i];
                 if (s->node_kinds[argument] == NODE_FIELD_VALUE && nodes[p] == s->node_b[argument]) given = true;
             }
             if (!given) {
@@ -1405,7 +1436,7 @@ static u32 lower_call(Lowerer *l, u32 node) {
         }
         scratch_end(scratch);
         Ir_Type result_type = result_count == 1 && hidden == IR_NO_VALUE ? ir_type_of(types, types->field_types[first + parameter_count]) : IR_64;
-        if (direct) result = emit(l, IR_CALL, result_type, program->entities.procedures[entity], hidden, list);
+        if (direct) result = emit(l, IR_CALL, result_type, target, hidden, list);
         else result = emit(l, IR_CALL_INDIRECT, result_type, callee_value, hidden, list);
         if (hidden != IR_NO_VALUE && result_count == 1) result = call_result(l, result, type, 0);
         if (types->flags[type] & TYPE_FLAG_DIVERGING) emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
@@ -2119,6 +2150,15 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir) {
     memset(ir, 0, sizeof(*ir));
     ir->arena = arena;
     u32_array_push(arena, &ir->extra, 0);
+    // An instance: the facts of its nodes, from the check of its body.
+    Snapshot *snapshot = program->procedure_snapshots[procedure];
+    if (snapshot != NULL) {
+        memcpy(program->node_types + snapshot->first, snapshot->types, sizeof(u32) * snapshot->count);
+        memcpy(program->node_modes + snapshot->first, snapshot->modes, snapshot->count);
+        memcpy(program->node_constants + snapshot->first, snapshot->constants, sizeof(u32) * snapshot->count);
+        memcpy(program->node_entities + snapshot->first, snapshot->entities, sizeof(u32) * snapshot->count);
+        memcpy(program->node_conversions + snapshot->first, snapshot->conversions, sizeof(u32) * snapshot->count);
+    }
 
     Lowerer lowerer = {0};
     Lowerer *l = &lowerer;

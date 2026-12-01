@@ -747,6 +747,7 @@ void check_procedure_body(Checker *c, u32 procedure) {
     }
 
     program->procedure_entity_ends[procedure] = program->entities.count;
+    if (c->instance_depth > 0) snapshot_take(c, procedure);
     scope_close(c, mark);
     c->procedure = saved_procedure;
     c->procedure_type = saved_type;

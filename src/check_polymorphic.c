@@ -1,0 +1,448 @@
+// The polymorphism of procedures and records: each set of arguments of the
+// type parameters makes one instance, checked with the bindings in scope.
+#include "checker.h"
+
+#define BINDING_MOST 32
+
+typedef struct Binding {
+    Text name;
+    bool is_type;
+    u32 type;     // the type, or the type of the constant
+    u32 constant; // the constant of a $N
+} Binding;
+
+typedef struct Bindings {
+    Binding items[BINDING_MOST];
+    u32 count;
+} Bindings;
+
+bool signature_polymorphic(Source *s, u32 procedure_node) {
+    // The nodes of the type of a procedure come first in its range.
+    u32 first = record_field(s, s->node_b[procedure_node], 3);
+    u32 type_node = s->node_a[procedure_node];
+    bool result = false;
+    for (u32 i = first; i <= type_node && !result; i++) {
+        if (s->node_kinds[i] == NODE_POLYMORPHIC_TYPE) result = true;
+    }
+    return result;
+}
+
+void snapshot_take(Checker *c, u32 procedure) {
+    Program *program = c->program;
+    Source *s = c->source;
+    u32 node = program->procedure_nodes[procedure];
+    u32 first = record_field(s, s->node_b[node], 3);
+    u32 count = node - first + 1;
+    Snapshot *snapshot = ARENA_PUSH_ARRAY(c->arena, Snapshot, 1);
+    snapshot->first = first;
+    snapshot->count = count;
+    snapshot->types = ARENA_PUSH_ARRAY(c->arena, u32, count);
+    snapshot->modes = ARENA_PUSH_ARRAY(c->arena, u8, count);
+    snapshot->constants = ARENA_PUSH_ARRAY(c->arena, u32, count);
+    snapshot->entities = ARENA_PUSH_ARRAY(c->arena, u32, count);
+    snapshot->conversions = ARENA_PUSH_ARRAY(c->arena, u32, count);
+    memcpy(snapshot->types, program->node_types + first, sizeof(u32) * count);
+    memcpy(snapshot->modes, program->node_modes + first, count);
+    memcpy(snapshot->constants, program->node_constants + first, sizeof(u32) * count);
+    memcpy(snapshot->entities, program->node_entities + first, sizeof(u32) * count);
+    memcpy(snapshot->conversions, program->node_conversions + first, sizeof(u32) * count);
+    program->procedure_snapshots[procedure] = snapshot;
+}
+
+static Binding *binding_find(Bindings *bindings, Text name) {
+    Binding *result = NULL;
+    for (u32 i = 0; i < bindings->count && result == NULL; i++) {
+        if (text_equal(bindings->items[i].name, name)) result = &bindings->items[i];
+    }
+    return result;
+}
+
+static bool bind_type(Checker *c, Bindings *bindings, u32 node, Text name, u32 type) {
+    Binding *found = binding_find(bindings, name);
+    bool result = true;
+    if (found != NULL) {
+        if (found->type != type) {
+            error_with_type(c, node, "this argument binds the type parameter to another type", type);
+            result = false;
+        }
+    } else if (bindings->count == BINDING_MOST) {
+        error_at(c, node, "a declaration has 32 type parameters at most");
+        result = false;
+    } else {
+        Binding *b = &bindings->items[bindings->count++];
+        b->name = name;
+        b->is_type = true;
+        b->type = type;
+        b->constant = 0;
+    }
+    return result;
+}
+
+static void bind_count(Checker *c, Bindings *bindings, u32 count_node, u64 count) {
+    Source *s = c->source;
+    if (count_node != 0 && s->node_kinds[count_node] == NODE_POLYMORPHIC_TYPE) {
+        Text name = token_text(s, s->node_tokens[count_node]);
+        if (binding_find(bindings, name) == NULL && bindings->count < BINDING_MOST) {
+            Binding *b = &bindings->items[bindings->count++];
+            b->name = name;
+            b->is_type = false;
+            b->type = TYPE_INT;
+            b->constant = constant_integer(c, int128_from_u64(count));
+        }
+    }
+}
+
+// Matches the pattern of a parameter type with the type of an argument: each
+// $T in the pattern takes the part of the type at its place.
+static bool unify(Checker *c, Bindings *bindings, u32 pattern, u32 type, u32 argument) {
+    Source *s = c->source;
+    Types *types = c->types;
+    bool result = true;
+    switch ((Node_Kind)s->node_kinds[pattern]) {
+    case NODE_POLYMORPHIC_TYPE:
+        result = bind_type(c, bindings, argument, token_text(s, s->node_tokens[pattern]), type);
+        break;
+    case NODE_POINTER_TYPE:
+        if (types->kinds[type] == KIND_POINTER) result = unify(c, bindings, s->node_a[pattern], types->elements[type], argument);
+        break;
+    case NODE_MULTI_POINTER_TYPE:
+        if (types->kinds[type] == KIND_MULTI_POINTER) result = unify(c, bindings, s->node_a[pattern], types->elements[type], argument);
+        break;
+    case NODE_SLICE_TYPE:
+        if (types->kinds[type] == KIND_SLICE) result = unify(c, bindings, s->node_a[pattern], types->elements[type], argument);
+        break;
+    case NODE_ARRAY_TYPE:
+        if (types->kinds[type] == KIND_ARRAY) {
+            bind_count(c, bindings, s->node_a[pattern], types->counts[type]);
+            result = unify(c, bindings, s->node_b[pattern], types->elements[type], argument);
+        }
+        break;
+    case NODE_TAGGED:
+        if (types->kinds[type] == KIND_SIMD && s->node_kinds[s->node_a[pattern]] == NODE_ARRAY_TYPE) {
+            u32 inner = s->node_a[pattern];
+            bind_count(c, bindings, s->node_a[inner], types->counts[type]);
+            result = unify(c, bindings, s->node_b[inner], types->elements[type], argument);
+        }
+        break;
+    case NODE_CALL: {
+        // Pair($T) against an instance of Pair: the arguments of the instance bind.
+        u32 callee = s->node_a[pattern];
+        u32 entity = s->node_kinds[callee] == NODE_NAME ? scope_lookup(c, token_text(s, s->node_tokens[callee])) : 0;
+        Program *program = c->program;
+        if (entity != 0 && (program->entities.flags[entity - 1] & ENTITY_POLYMORPHIC)) {
+            for (u32 i = 0; i + 3 < program->instances.count; i += 4) {
+                if (program->instances.items[i] != entity - 1 || program->instances.items[i + 3] != type) continue;
+                u32 *words = program->instance_keys.items + program->instances.items[i + 1];
+                u32 word_count = program->instances.items[i + 2];
+                u32 arguments = s->node_b[pattern];
+                u32 at = 0;
+                for (u32 a = 0; a < list_count(s, arguments) && at < word_count && result; a++) {
+                    u32 argument_pattern = list_items(s, arguments)[a];
+                    if (words[at] == 1) {
+                        result = unify(c, bindings, argument_pattern, words[at + 1], argument);
+                        at += 2;
+                    } else {
+                        u64 value = (u64)words[at + 2] | ((u64)words[at + 3] << 32);
+                        bind_count(c, bindings, argument_pattern, value);
+                        at += 6;
+                    }
+                }
+            }
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return result;
+}
+
+// The words of the key of an instance: each binding as a type, or a constant.
+static u32 key_of(Checker *c, Bindings *bindings, u32 *words) {
+    Constants *k = &c->program->constants;
+    u32 count = 0;
+    for (u32 i = 0; i < bindings->count; i++) {
+        Binding *b = &bindings->items[i];
+        words[count++] = b->is_type ? 1 : 2;
+        words[count++] = b->type;
+        if (!b->is_type) {
+            Int128 v = k->integers[b->constant];
+            words[count++] = (u32)v.low;
+            words[count++] = (u32)(v.low >> 32);
+            words[count++] = (u32)v.high;
+            words[count++] = (u32)(v.high >> 32);
+        }
+    }
+    return count;
+}
+
+// The instance of the entity with the key, or NO_PROCEDURE.
+static u32 instance_find(Checker *c, u32 entity, const u32 *words, u32 count) {
+    Program *program = c->program;
+    u32 result = NO_PROCEDURE;
+    for (u32 i = 0; i + 3 < program->instances.count && result == NO_PROCEDURE; i += 4) {
+        if (program->instances.items[i] != entity || program->instances.items[i + 2] != count) continue;
+        u32 first = program->instances.items[i + 1];
+        if (memcmp(program->instance_keys.items + first, words, sizeof(u32) * count) == 0) result = program->instances.items[i + 3];
+    }
+    return result;
+}
+
+static void instance_add(Checker *c, u32 entity, const u32 *words, u32 count, u32 value) {
+    Program *program = c->program;
+    u32 first = program->instance_keys.count;
+    for (u32 i = 0; i < count; i++) u32_array_push(c->arena, &program->instance_keys, words[i]);
+    u32_array_push(c->arena, &program->instances, entity);
+    u32_array_push(c->arena, &program->instances, first);
+    u32_array_push(c->arena, &program->instances, count);
+    u32_array_push(c->arena, &program->instances, value);
+}
+
+// The scope of an instance: the declarations of the file and the bindings,
+// not the locals of the procedure whose call made it. The locals are saved.
+typedef struct Saved_Scope {
+    u32 *locals;
+    u32 count;
+    u32 first_local;
+} Saved_Scope;
+
+static Saved_Scope bindings_enter(Checker *c, Bindings *bindings, Arena *scratch) {
+    Saved_Scope result = {ARENA_PUSH_ARRAY(scratch, u32, c->local_count + 1), c->local_count, c->procedure_first_local};
+    memcpy(result.locals, c->locals, sizeof(u32) * c->local_count);
+    c->local_count = 0;
+    c->procedure_first_local = 0;
+    c->locals[c->local_count++] = 0;
+    Entities *e = &c->program->entities;
+    for (u32 i = 0; i < bindings->count; i++) {
+        Binding *b = &bindings->items[i];
+        u32 entity = entity_add(c, b->is_type ? ENTITY_TYPE : ENTITY_CONSTANT, b->name, 0);
+        e->states[entity] = ENTITY_RESOLVED;
+        e->types[entity] = b->type;
+        e->constants[entity] = b->constant;
+        c->locals[c->local_count++] = entity;
+    }
+    c->instance_depth++;
+    return result;
+}
+
+static void bindings_leave(Checker *c, Saved_Scope saved) {
+    c->instance_depth--;
+    memcpy(c->locals, saved.locals, sizeof(u32) * saved.count);
+    c->local_count = saved.count;
+    c->procedure_first_local = saved.first_local;
+}
+
+// The flattened parameters of a declaration: a field and a name for each.
+typedef struct Parameter {
+    u32 field;
+    u32 name;
+    u32 flags;
+    u32 type_node;
+    u32 default_node;
+} Parameter;
+
+static u32 parameters_of(Source *s, u32 list, Parameter *out, u32 most) {
+    u32 count = 0;
+    for (u32 i = 0; i < list_count(s, list); i++) {
+        u32 field = list_items(s, list)[i];
+        u32 field_record = s->node_a[field];
+        u32 names = record_field(s, field_record, 1);
+        for (u32 n = 0; n < list_count(s, names) && count < most; n++) {
+            out[count].field = field;
+            out[count].name = list_items(s, names)[n];
+            out[count].flags = record_field(s, field_record, 0);
+            out[count].type_node = record_field(s, field_record, 2);
+            out[count].default_node = record_field(s, field_record, 3);
+            count++;
+        }
+    }
+    return count;
+}
+
+u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand *result) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Program *program = c->program;
+    Entities *e = &program->entities;
+    u32 procedure_node = e->constants[entity];
+    u32 type_node = s->node_a[procedure_node];
+    u32 parameter_list = record_field(s, s->node_a[type_node], 1);
+    Parameter parameters[256];
+    u32 parameter_count = parameters_of(s, parameter_list, parameters, 256);
+    u32 arguments = s->node_b[call];
+    u32 argument_count = list_count(s, arguments);
+    u32 given[256];
+    for (u32 i = 0; i < parameter_count; i++) given[i] = 0;
+    bool ok = true;
+    // The arguments by position and by name, as for any call.
+    for (u32 i = 0; i < argument_count && ok; i++) {
+        u32 argument = list_items(s, arguments)[i];
+        u32 index = i;
+        u32 value = argument;
+        if (s->node_kinds[argument] == NODE_FIELD_VALUE) {
+            Text name = token_text(s, s->node_tokens[s->node_a[argument]]);
+            index = parameter_count;
+            for (u32 p = 0; p < parameter_count; p++) {
+                if (text_equal(token_text(s, s->node_tokens[parameters[p].name]), name)) index = p;
+            }
+            value = s->node_b[argument];
+        }
+        if (index >= parameter_count) {
+            error_at(c, argument, "the procedure has no parameter for this argument");
+            ok = false;
+        } else {
+            given[index] = value;
+        }
+    }
+    // The bindings: from $T: typeid and $N: int, then from the types of the arguments.
+    Bindings bindings = {0};
+    for (u32 p = 0; p < parameter_count && ok; p++) {
+        u32 value = given[p];
+        if (value == 0) {
+            if (parameters[p].default_node == 0) {
+                error_at(c, call, "an argument is missing: this parameter has no default value");
+                ok = false;
+            }
+        } else if (parameters[p].flags & FIELD_POLYMORPHIC_NAME) {
+            Text name = token_text(s, s->node_tokens[parameters[p].name]);
+            Operand operand = check_expression(c, value, TYPE_INVALID);
+            bool is_typeid = parameters[p].type_node != 0 && s->node_kinds[parameters[p].type_node] == NODE_TYPEID_TYPE;
+            if (is_typeid) {
+                if (operand.mode != MODE_TYPE) {
+                    error_at(c, value, "this parameter takes a type");
+                    ok = false;
+                } else {
+                    ok = bind_type(c, &bindings, value, name, operand.type);
+                }
+            } else if (operand.mode != MODE_CONSTANT) {
+                error_at(c, value, "this parameter takes a constant");
+                ok = false;
+            } else if (bindings.count < BINDING_MOST) {
+                u32 type = parameters[p].type_node != 0 ? check_type(c, parameters[p].type_node) : type_default(types, operand.type);
+                convert_to(c, value, &operand, type, "the constant has the type");
+                Binding *b = &bindings.items[bindings.count++];
+                b->name = name;
+                b->is_type = false;
+                b->type = type;
+                b->constant = operand.constant;
+            }
+        } else if (parameters[p].type_node != 0) {
+            Operand operand = check_expression(c, value, TYPE_INVALID);
+            if (operand.mode == MODE_INVALID) ok = false;
+            else ok = unify(c, &bindings, parameters[p].type_node, type_default(types, operand.type), value);
+        }
+    }
+    u32 procedure = NO_PROCEDURE;
+    if (ok) {
+        u32 words[BINDING_MOST * 6];
+        u32 word_count = key_of(c, &bindings, words);
+        procedure = instance_find(c, entity, words, word_count);
+        if (procedure == NO_PROCEDURE) {
+            Temp scratch = scratch_begin(&c->arena, 1);
+            Saved_Scope saved = bindings_enter(c, &bindings, scratch.arena);
+            bool saved_skip = c->skip_compile_time_parameters;
+            c->skip_compile_time_parameters = true;
+            u32 type = check_procedure_type(c, type_node);
+            c->skip_compile_time_parameters = saved_skip;
+            // The where clauses, with the bindings: each is a true constant.
+            u32 where = record_field(s, s->node_b[procedure_node], 2);
+            bool where_ok = true;
+            for (u32 i = 0; i < list_count(s, where); i++) {
+                u32 clause = list_items(s, where)[i];
+                Operand condition = check_expression(c, clause, TYPE_BOOL);
+                if (condition.mode != MODE_CONSTANT || program->constants.integers[condition.constant].low == 0) {
+                    error_at(c, clause, "this where clause does not hold for the arguments of this call");
+                    where_ok = false;
+                }
+            }
+            if (where_ok) {
+                procedure = procedure_register(c, procedure_node, entity, type);
+                instance_add(c, entity, words, word_count, procedure);
+                check_procedure_body(c, procedure);
+            }
+            bindings_leave(c, saved);
+            scratch_end(scratch);
+        }
+    }
+    if (procedure != NO_PROCEDURE) {
+        u32 type = program->procedure_types[procedure];
+        // The call reaches its instance through the callee.
+        program->node_constants[callee] = procedure + 1;
+        program->node_types[callee] = type;
+        // The arguments of the parameters of the instance take their types.
+        u32 runtime = 0;
+        u32 first = types->field_firsts[type];
+        for (u32 p = 0; p < parameter_count; p++) {
+            if (parameters[p].flags & FIELD_POLYMORPHIC_NAME) continue;
+            if (given[p] != 0) check_value_of_type(c, given[p], types->field_types[first + runtime], "the argument has the type");
+            runtime++;
+        }
+        u32 result_count = types->result_counts[type];
+        if (result_count == 0) {
+            result->mode = MODE_NO_VALUE;
+            result->type = TYPE_VOID;
+        } else if (result_count == 1) {
+            result->mode = MODE_VALUE;
+            result->type = types->field_types[first + types->field_counts[type]];
+        } else {
+            result->mode = MODE_VALUE;
+            result->type = type_tuple(types, first + types->field_counts[type], result_count);
+        }
+    }
+    return procedure;
+}
+
+u32 instantiate_record(Checker *c, u32 call, u32 entity) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Program *program = c->program;
+    Entities *e = &program->entities;
+    u32 struct_node = e->constants[entity];
+    u32 parameter_list = record_field(s, s->node_a[struct_node], 1);
+    Parameter parameters[64];
+    u32 parameter_count = parameters_of(s, parameter_list, parameters, 64);
+    u32 arguments = s->node_b[call];
+    u32 result = TYPE_INVALID;
+    Bindings bindings = {0};
+    bool ok = list_count(s, arguments) == parameter_count;
+    if (!ok) error_at(c, call, "the record takes one argument for each of its parameters");
+    for (u32 p = 0; p < parameter_count && ok; p++) {
+        u32 value = list_items(s, arguments)[p];
+        Text name = token_text(s, s->node_tokens[parameters[p].name]);
+        Operand operand = check_expression(c, value, TYPE_INVALID);
+        bool is_typeid = parameters[p].type_node != 0 && s->node_kinds[parameters[p].type_node] == NODE_TYPEID_TYPE;
+        if (is_typeid && operand.mode == MODE_TYPE) {
+            ok = bind_type(c, &bindings, value, name, operand.type);
+        } else if (!is_typeid && operand.mode == MODE_CONSTANT && bindings.count < BINDING_MOST) {
+            u32 type = parameters[p].type_node != 0 ? check_type(c, parameters[p].type_node) : type_default(types, operand.type);
+            convert_to(c, value, &operand, type, "the constant has the type");
+            Binding *b = &bindings.items[bindings.count++];
+            b->name = name;
+            b->is_type = false;
+            b->type = type;
+            b->constant = operand.constant;
+        } else {
+            error_at(c, value, is_typeid ? "this parameter takes a type" : "this parameter takes a constant");
+            ok = false;
+        }
+    }
+    if (ok) {
+        u32 words[BINDING_MOST * 6];
+        u32 word_count = key_of(c, &bindings, words);
+        u32 found = instance_find(c, entity, words, word_count);
+        if (found != NO_PROCEDURE) {
+            result = found;
+        } else {
+            Temp scratch = scratch_begin(&c->arena, 1);
+            Saved_Scope saved = bindings_enter(c, &bindings, scratch.arena);
+            result = type_new(types, KIND_STRUCT);
+            types->names[result] = e->names[entity];
+            // The type exists before its fields, so a field can point to it.
+            instance_add(c, entity, words, word_count, result);
+            check_record_instance(c, struct_node, result);
+            bindings_leave(c, saved);
+            scratch_end(scratch);
+        }
+    }
+    return result;
+}

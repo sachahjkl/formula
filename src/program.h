@@ -32,7 +32,21 @@ enum {
     ENTITY_RESULT = 8,     // a named result
     ENTITY_USING = 16,
     ENTITY_READ_ONLY = 32, // a value of a loop or of a switch on a type: it takes no assignment
+    ENTITY_POLYMORPHIC = 64, // a procedure with type parameters: each call makes an instance
 };
+
+// The facts of the nodes of one procedure checked as an instance: one body
+// node is checked once for each instance, so each keeps its own facts, and
+// the lowering of an instance loads them back.
+typedef struct Snapshot {
+    u32 first;
+    u32 count;
+    u32 *types;
+    u8 *modes;
+    u32 *constants;
+    u32 *entities;
+    u32 *conversions;
+} Snapshot;
 
 typedef enum Builtin {
     BUILTIN_NONE = 0,
@@ -121,6 +135,11 @@ typedef struct Program {
     // The entities that the check of each body made: its locals are among them.
     u32 *procedure_entity_firsts;
     u32 *procedure_entity_ends;
+    Snapshot **procedure_snapshots;   // NULL, or the facts of an instance
+    // The instances of polymorphic procedures: four words each: entity,
+    // first word of the key, count of words, procedure. The keys are in instance_keys.
+    U32_Array instances;
+    U32_Array instance_keys;
 
     // The machine code of all procedures, one after the other.
     u8 *code;

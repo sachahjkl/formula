@@ -769,7 +769,13 @@ static Operand check_name(Checker *c, u32 node) {
             if (e->constants[entity] == 0) result = value_operand(e->types[entity]);
             else result = constant_operand(e->types[entity], e->constants[entity]);
             break;
-        case ENTITY_TYPE: result.mode = MODE_TYPE; result.type = e->types[entity]; break;
+        case ENTITY_TYPE:
+            if (e->flags[entity] & ENTITY_POLYMORPHIC) result.mode = MODE_PROCEDURE_GROUP;
+            else {
+                result.mode = MODE_TYPE;
+                result.type = e->types[entity];
+            }
+            break;
         case ENTITY_VARIABLE:
             if (!(e->flags[entity] & ENTITY_GLOBAL) && e->procedures[entity] != c->procedure) {
                 error_at(c, node, "a procedure reads no variable of the procedure around it: formula has no closures");
@@ -778,13 +784,20 @@ static Operand check_name(Checker *c, u32 node) {
                 result.type = e->types[entity];
             }
             break;
-        case ENTITY_PROCEDURE: result = value_operand(e->types[entity]); break;
+        case ENTITY_PROCEDURE:
+            if (e->flags[entity] & ENTITY_POLYMORPHIC) {
+                // A polymorphic procedure is called, and the call makes its instance.
+                result.mode = MODE_PROCEDURE_GROUP;
+            } else {
+                result = value_operand(e->types[entity]);
+            }
+            break;
         case ENTITY_BUILTIN: result.mode = MODE_BUILTIN; break;
         case ENTITY_NIL: result = value_operand(TYPE_UNTYPED_NIL); break;
         case ENTITY_LABEL: error_at(c, node, "a label is not a value"); break;
         case ENTITY_NONE: break;
         }
-        if (result.type == TYPE_INVALID && result.mode != MODE_BUILTIN && result.mode != MODE_INVALID && e->kinds[entity] != ENTITY_NIL) {
+        if (result.type == TYPE_INVALID && result.mode != MODE_BUILTIN && result.mode != MODE_INVALID && result.mode != MODE_PROCEDURE_GROUP && e->kinds[entity] != ENTITY_NIL) {
             result = invalid();
         }
     }
@@ -1068,6 +1081,17 @@ static Operand check_call(Checker *c, u32 node, u32 expected) {
     if (callee.mode == MODE_INVALID) {
         // A diagnostic exists; check the arguments for their own faults.
         for (u32 i = 0; i < count; i++) check_expression(c, items[i], TYPE_INVALID);
+    } else if (callee.mode == MODE_PROCEDURE_GROUP) {
+        u32 entity = c->program->node_entities[callee_node];
+        if (e->kinds[entity] == ENTITY_TYPE) {
+            u32 type = instantiate_record(c, node, entity);
+            if (type != TYPE_INVALID) {
+                result.mode = MODE_TYPE;
+                result.type = type;
+            }
+        } else {
+            instantiate_procedure(c, node, callee_node, entity, &result);
+        }
     } else if (callee.mode == MODE_BUILTIN) {
         u32 entity = c->program->node_entities[callee_node];
         result = check_builtin(c, node, (Builtin)e->procedures[entity], expected);
@@ -1310,6 +1334,21 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
         if (c->target_count == 0) error_at(c, node, "or_break and or_continue are in a loop");
         result = check_or(c, node, expected);
         break;
+    case NODE_POLYMORPHIC_TYPE: {
+        // $T or $N in the body of an instance: the name that the instance binds.
+        u32 found = scope_lookup(c, token_text(s, s->node_tokens[node]));
+        Entities *e = &c->program->entities;
+        if (found == 0) {
+            error_at(c, node, "this parameter of a polymorphic declaration has no value here");
+        } else if (e->kinds[found - 1] == ENTITY_TYPE) {
+            result.mode = MODE_TYPE;
+            result.type = e->types[found - 1];
+        } else if (e->kinds[found - 1] == ENTITY_CONSTANT) {
+            result = constant_operand(e->types[found - 1], e->constants[found - 1]);
+        }
+        record(c, node, result);
+        break;
+    }
     case NODE_UNDEFINED:
         error_at(c, node, "--- is the value of a declaration only");
         break;
