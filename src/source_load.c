@@ -83,6 +83,22 @@ static bool load_file_text(Arena *arena, Source *source, Text path, Text bytes, 
     return result;
 }
 
+// A file read and added to the source, not lexed yet.
+static bool file_add(Arena *arena, Source *source, Text path, u32 module) {
+    Text bytes;
+    bool result = system_file_read(arena, path, &bytes);
+    if (!result) {
+        Output *out = source->diagnostics;
+        output_c(out, "formula: cannot read the file ");
+        output_text(out, path);
+        output_c(out, "\n");
+        source->error_count++;
+    } else {
+        source_add_file(arena, source, path, bytes, module);
+    }
+    return result;
+}
+
 static bool load_file(Arena *arena, Source *source, Text path, u32 module) {
     Text bytes;
     bool result = system_file_read(arena, path, &bytes);
@@ -157,13 +173,21 @@ static bool load_module(Arena *arena, Source *source, u32 module) {
             source->error_count++;
             result = false;
         } else {
+            // The files of the folder, read in order; then one of them lexes and
+            // parses as before, and two or more lex and parse on the job system.
             u32 loaded = 0;
+            u32 module_first = source->file_count;
             for (u32 i = 0; i < count && result; i++) {
                 if (!ends_with(names[i], TEXT(".fm"))) continue;
                 Text name = {arena_push(arena, names[i].count, 1), names[i].count};
                 memcpy((u8 *)name.bytes, names[i].bytes, names[i].count);
-                result = load_file(arena, source, text_join(arena, path, name), module);
+                result = file_add(arena, source, text_join(arena, path, name), module);
                 loaded++;
+            }
+            if (result && loaded == 1) {
+                result = lex(arena, source, module_first) && parse(arena, source, module_first);
+            } else if (result && loaded > 1) {
+                result = lex_files(arena, source, module_first, loaded) && parse_files(arena, source, module_first, loaded);
             }
             if (result && loaded == 0) {
                 Output *out = source->diagnostics;

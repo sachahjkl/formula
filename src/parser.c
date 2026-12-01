@@ -1679,6 +1679,9 @@ static void declarations_parse_chunked(Parser *p, u32 file) {
         // list of the file and the lists of later phases: a growth would copy
         // the holes between the ranges too.
         u32 room = extra_at + (u32)(chunk_count * 2 + (end - p->token)) + ((u32)1 << 22);
+        // At least twice the room before: a module of many large files grew it
+        // once for each file, a copy of all of extra each time.
+        if (room > s->extra.capacity && room < s->extra.capacity * 2) room = s->extra.capacity * 2;
         if (room > s->extra.capacity) {
             u32 *items = ARENA_PUSH_ARRAY_UNINITIALIZED(p->arena, u32, room);
             memcpy(items, s->extra.items, sizeof(u32) * s->extra.count);
@@ -1734,5 +1737,115 @@ bool parse(Arena *arena, Source *source, u32 file) {
     u32 declarations = list_end(&p, mark);
     source->file_roots[file] = node_add(&p, NODE_FILE, source->file_first_tokens[file], declarations, file);
     bool result = !p.failed;
+    return result;
+}
+
+typedef struct File_Parse {
+    u32 node_start;
+    u32 node_limit;
+    u32 node_end;
+    u32 extra_start;
+    u32 extra_limit;
+    u32 name_token;      // the name after 'module', or 0 when the head failed
+    bool failed;
+    u32 error_token;
+    const char *error_message;
+} File_Parse;
+
+typedef struct Files_Parse {
+    Source *source;
+    u32 first;
+    File_Parse *files;
+} Files_Parse;
+
+static void parse_file_job(void *argument, u32 worker, u32 index) {
+    (void)worker;
+    Files_Parse *work = (Files_Parse *)argument;
+    Source *source = work->source;
+    File_Parse *f = &work->files[index];
+    u32 file = work->first + index;
+    Temp scratch = scratch_begin(NULL, 0);
+    Parser p = {0};
+    p.arena = scratch.arena;
+    p.source = source;
+    p.end_token = 0xFFFFFFFFu;
+    p.token = source->file_first_tokens[file];
+    p.ranged = true;
+    p.node_next = f->node_start;
+    p.node_limit = f->node_limit;
+    p.extra_next = f->extra_start;
+    p.extra_limit = f->extra_limit;
+    source->file_first_nodes[file] = f->node_start;
+    skip_semicolons(&p);
+    expect(&p, TOKEN_MODULE, "a file starts with 'module' and the name of its source module");
+    u32 name = p.token;
+    expect(&p, TOKEN_NAME, "expected the name of the source module");
+    // The name of the module is shared by its files: the join checks it.
+    f->name_token = p.failed ? 0 : name;
+    u32 mark = list_begin(&p);
+    if (!p.failed) declarations_parse(&p);
+    u32 declarations = list_end(&p, mark);
+    source->file_roots[file] = node_add(&p, NODE_FILE, source->file_first_tokens[file], declarations, file);
+    f->node_end = p.node_next;
+    f->failed = p.failed;
+    f->error_token = p.error_token;
+    f->error_message = p.error_message;
+    scratch_end(scratch);
+}
+
+bool parse_files(Arena *arena, Source *source, u32 first, u32 count) {
+    File_Parse *files = ARENA_PUSH_ARRAY(arena, File_Parse, count);
+    u32 node_at = source->node_count;
+    u32 extra_at = source->extra.count;
+    for (u32 i = 0; i < count; i++) {
+        u32 file = first + i;
+        u32 tokens = (i + 1 < count ? source->file_first_tokens[file + 1] : source->token_count) - source->file_first_tokens[file];
+        u32 nodes = tokens * CHUNK_NODES_PER_TOKEN + 64;
+        files[i].node_start = node_at;
+        files[i].node_limit = node_at + nodes;
+        files[i].extra_start = extra_at;
+        files[i].extra_limit = extra_at + nodes * CHUNK_EXTRA_PER_NODE;
+        node_at = files[i].node_limit;
+        extra_at = files[i].extra_limit;
+    }
+    if (node_at > source->node_capacity) fault_stop(__FILE__, __LINE__, "the nodes of the files pass their bound");
+    // extra grows once, with room after the ranges for the later phases.
+    u32 room = extra_at + ((u32)1 << 22);
+    if (room > source->extra.capacity && room < source->extra.capacity * 2) room = source->extra.capacity * 2;
+    if (room > source->extra.capacity) {
+        u32 *items = ARENA_PUSH_ARRAY_UNINITIALIZED(arena, u32, room);
+        memcpy(items, source->extra.items, sizeof(u32) * source->extra.count);
+        source->extra.items = items;
+        source->extra.capacity = room;
+    }
+    Files_Parse work = {source, first, files};
+    const Compile_Options *options = source->options;
+    u32 threads = jobs_thread_count(options != NULL ? options->threads : 1);
+    jobs_run(arena, threads, options != NULL ? options->schedule_seed : 0, count, parse_file_job, &work);
+    // In the order of the files: the ranges of their nodes, the name of the
+    // module, and the first error, as files parsed one after the other.
+    bool result = true;
+    for (u32 i = 0; i < count; i++) {
+        u32 file = first + i;
+        u32_array_push(arena, &source->node_files, files[i].node_start);
+        u32_array_push(arena, &source->node_files, file);
+        if (!result) continue;
+        if (files[i].name_token != 0) {
+            Text *known = &source->module_names[source->file_modules[file]];
+            Text declared = token_text(source, files[i].name_token);
+            if (known->count == 0) {
+                *known = declared;
+            } else if (!text_equal(*known, declared)) {
+                source_error(source, source->token_starts[files[i].name_token], "the files of a source module name one module: another file of this folder names another");
+                result = false;
+            }
+        }
+        if (result && files[i].failed) {
+            source_error(source, source->token_starts[files[i].error_token], files[i].error_message);
+            result = false;
+        }
+    }
+    source->node_count = node_at;
+    source->extra.count = extra_at;
     return result;
 }

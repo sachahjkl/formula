@@ -245,6 +245,12 @@ Text token_text(Source *source, u32 token);
 u32 source_add_file(Arena *arena, Source *source, Text path, Text bytes, u32 module);
 bool lex(Arena *arena, Source *source, u32 file);
 bool parse(Arena *arena, Source *source, u32 file);
+// The files of one source module, from the first one, on the job system:
+// each file lexes into its own buffer and parses into its own ranges, and
+// they join in the order of the files, with the tokens, the nodes and the
+// first error of a parse of one file after the other.
+bool lex_files(Arena *arena, Source *source, u32 first, u32 count);
+bool parse_files(Arena *arena, Source *source, u32 first, u32 count);
 // The attribute of the name on a declaration: its node (a NAME or a
 // FIELD_VALUE), or 0.
 u32 declaration_attribute(Source *source, u32 declaration, Text name);

@@ -726,3 +726,58 @@ bool lex(Arena *arena, Source *source, u32 file) {
     }
     return result;
 }
+
+typedef struct Lex_Files {
+    Source *source;
+    u32 first;
+    Token_Sink *sinks;
+    bool *clean;
+} Lex_Files;
+
+static void lex_file_job(void *argument, u32 worker, u32 index) {
+    (void)worker;
+    Lex_Files *work = (Lex_Files *)argument;
+    Source *source = work->source;
+    u32 file = work->first + index;
+    u32 ended = 0;
+    work->clean[index] = lex_text(&work->sinks[index], source, source->file_starts[file], source->file_ends[file], source->file_ends[file], true, &ended);
+}
+
+bool lex_files(Arena *arena, Source *source, u32 first, u32 count) {
+    Temp temp = temp_begin(arena);
+    Lex_Files work = {source, first, ARENA_PUSH_ARRAY(arena, Token_Sink, count), ARENA_PUSH_ARRAY(arena, bool, count)};
+    for (u32 i = 0; i < count; i++) {
+        u32 file = first + i;
+        u32 room = source->file_ends[file] - source->file_starts[file] + 4;
+        Token_Sink *sink = &work.sinks[i];
+        sink->kinds = ARENA_PUSH_ARRAY_UNINITIALIZED(arena, u8, room);
+        sink->starts = ARENA_PUSH_ARRAY_UNINITIALIZED(arena, u32, room);
+        sink->ends = ARENA_PUSH_ARRAY_UNINITIALIZED(arena, u32, room);
+        sink->capacity = room;
+        sink->chunk = true;
+    }
+    const Compile_Options *options = source->options;
+    u32 threads = jobs_thread_count(options != NULL ? options->threads : 1);
+    jobs_run(arena, threads, options != NULL ? options->schedule_seed : 0, count, lex_file_job, &work);
+    bool clean = true;
+    for (u32 i = 0; i < count; i++) {
+        if (!work.clean[i]) clean = false;
+    }
+    bool result = true;
+    if (clean) {
+        for (u32 i = 0; i < count; i++) {
+            Token_Sink *sink = &work.sinks[i];
+            if (source->token_count + sink->count > source->token_capacity) fault_stop(__FILE__, __LINE__, "the tokens passed their bound");
+            source->file_first_tokens[first + i] = source->token_count;
+            memcpy(source->token_kinds + source->token_count, sink->kinds, sink->count);
+            memcpy(source->token_starts + source->token_count, sink->starts, sizeof(u32) * sink->count);
+            memcpy(source->token_ends + source->token_count, sink->ends, sizeof(u32) * sink->count);
+            source->token_count += sink->count;
+        }
+    }
+    temp_end(temp);
+    // An error: the files lex again one after the other, which stops at the
+    // first error and writes its diagnostic.
+    for (u32 i = 0; i < count && !clean && result; i++) result = lex(arena, source, first + i);
+    return result;
+}
