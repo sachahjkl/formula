@@ -3344,6 +3344,70 @@ static void procedure_lower(Arena *arena, Program *program, u32 procedure, Ir *i
 // The code of a procedure from its IR: it reads the program and writes
 // only the IR, the arena of the generator and its emitter, so procedures
 // run on many threads at once.
+// The release mode starts each loop on LOOP_ALIGN bytes from the start of
+// its procedure, which itself starts on PROCEDURE_ALIGN bytes. A loop head
+// is a block that a jump from itself or from a later block reaches, or a
+// target of the test that such a jump runs in its place.
+#define LOOP_ALIGN 16
+#define PROCEDURE_ALIGN 32
+
+static u8 *loop_heads_find(Generator *g, Arena *arena) {
+    Ir *ir = g->ir;
+    u8 *result = ARENA_PUSH_ARRAY(arena, u8, ir->block_count + 1);
+    u32 *index = ARENA_PUSH_ARRAY(arena, u32, ir->block_count + 1);
+    for (u32 b = 0; b < ir->block_count; b++) index[b] = NO_BLOCK;
+    for (u32 i = 0; i < g->order_count; i++) index[g->order[i]] = i;
+    for (u32 i = 0; i < g->order_count; i++) {
+        u32 targets[2];
+        u32 count;
+        successors(ir, g->order[i], targets, &count);
+        u32 last = terminator_of(ir, g->order[i]);
+        for (u32 t = 0; t < count; t++) {
+            if (index[targets[t]] == NO_BLOCK || index[targets[t]] > i) continue;
+            // A jump to a test runs the test in its place (emit_instruction):
+            // the loop then turns at the targets of the test, not at the test.
+            u32 compare;
+            bool runs_test = ir->ops[last] == IR_JUMP && test_block(g, targets[t], &compare);
+            if (!runs_test) result[targets[t]] = 1;
+            if (runs_test) {
+                u32 tested[2];
+                u32 tested_count;
+                successors(ir, targets[t], tested, &tested_count);
+                for (u32 u = 0; u < tested_count; u++) {
+                    if (index[tested[u]] != NO_BLOCK && index[tested[u]] <= i) result[tested[u]] = 1;
+                }
+            }
+        }
+    }
+    return result;
+}
+
+// One multi-byte NOP up to the next LOOP_ALIGN bytes from the start of the
+// procedure: the forms that Intel and AMD give up to 9 bytes.
+static void nops_align(Emitter *e, u32 procedure_start) {
+    static const u8 forms[9][9] = {
+        {0x90},
+        {0x66, 0x90},
+        {0x0F, 0x1F, 0x00},
+        {0x0F, 0x1F, 0x40, 0x00},
+        {0x0F, 0x1F, 0x44, 0x00, 0x00},
+        {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00},
+        {0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00},
+        {0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
+    };
+    // Past 9 bytes one NOP still: operand-size prefixes before cs and the
+    // 8-byte form (66 ... 66 2e 0f 1f 84 00 00 00 00 00), as LLVM writes it.
+    u32 pad = (LOOP_ALIGN - (code_offset(e) - procedure_start) % LOOP_ALIGN) % LOOP_ALIGN;
+    if (pad > 9) {
+        for (u32 k = 0; k < pad - 9; k++) x64_emit(e, 0x66);
+        x64_emit(e, 0x2E);
+        for (u32 k = 0; k < 8; k++) x64_emit(e, forms[7][k]);
+    } else if (pad > 0) {
+        for (u32 k = 0; k < pad; k++) x64_emit(e, forms[pad - 1][k]);
+    }
+}
+
 static void generate_procedure(Generator *g, u32 procedure) {
     Ir *ir = g->ir;
     Emitter *e = g->e;
@@ -3352,10 +3416,12 @@ static void generate_procedure(Generator *g, u32 procedure) {
     g->folded_loads = NULL;
     (void)procedure;
     {
+        u32 procedure_start = code_offset(e);
         split_critical_edges(g);
         order_blocks(g);
         allocate(g);
         g->block_offsets = ARENA_PUSH_ARRAY(g->arena, u32, ir->block_count);
+        u8 *loop_heads = g->release ? loop_heads_find(g, g->arena) : NULL;
         g->patch_capacity = ir->count * 2 + 16;
         g->patches = ARENA_PUSH_ARRAY(g->arena, Patch, g->patch_capacity);
         g->patch_count = 0;
@@ -3437,6 +3503,7 @@ static void generate_procedure(Generator *g, u32 procedure) {
         for (u32 i = 0; i < g->order_count; i++) {
             u32 b = g->order[i];
             u32 next = i + 1 < g->order_count ? g->order[i + 1] : NO_BLOCK;
+            if (loop_heads != NULL && loop_heads[b]) nops_align(e, procedure_start);
             g->block_offsets[b] = code_offset(e);
             U32_Array *list = &ir->block_instructions[b];
             if (g->release) {
@@ -3673,6 +3740,11 @@ bool generate(Arena *arena, Program *program) {
             Emitter *e = &generation->emitters[worker];
             u32 start = generation->code_starts[i];
             u32 size = generation->code_ends[i] - start;
+            // The release mode starts each procedure on PROCEDURE_ALIGN bytes,
+            // so the loops that it aligns from its start are aligned in the code.
+            if (program->source.options != NULL && program->source.options->release) {
+                while (code.used % PROCEDURE_ALIGN != 0) *(u8 *)arena_push_uninitialized(&code, 1, 1) = 0xCC;
+            }
             u32 placed = (u32)code.used;
             if (size > 0) {
                 u8 *to = arena_push_uninitialized(&code, size, 1);
