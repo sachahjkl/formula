@@ -1092,8 +1092,14 @@ void resolve_entity(Checker *c, u32 entity) {
                 inner = s->node_a[inner];
             }
             Node_Kind kind = inner != 0 ? (Node_Kind)s->node_kinds[inner] : NODE_NONE;
+            u32 named = kind == NODE_NAME && text_equal(e->names[entity], TEXT("_")) ? scope_lookup(c, token_text(s, s->node_tokens[inner])) : 0;
             if (value == 0) {
                 error_at(c, declaration, "a constant declaration needs a value for each name");
+            } else if (named != 0 && e->kinds[named - 1] == ENTITY_MODULE) {
+                // _ :: name of an import: the import is used, as in Odin. It declares nothing.
+                e->kinds[entity] = ENTITY_CONSTANT;
+                e->types[entity] = TYPE_INVALID;
+                c->program->node_entities[inner] = named - 1;
             } else if (kind == NODE_PROCEDURE && record_field(s, s->node_b[inner], 0) != 0 && signature_polymorphic(s, inner)) {
                 // Each call makes an instance; the declaration has no type of its own.
                 e->kinds[entity] = ENTITY_PROCEDURE;

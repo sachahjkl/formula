@@ -101,6 +101,8 @@ static bool unify(Checker *c, Bindings *bindings, u32 pattern, u32 type, u32 arg
     switch ((Node_Kind)s->node_kinds[pattern]) {
     case NODE_POLYMORPHIC_TYPE:
         result = bind_type(c, bindings, argument, token_text(s, s->node_tokens[pattern]), type);
+        // $T/Table($R): the type is an instance of Table too, whose arguments bind.
+        if (result && s->node_a[pattern] != 0) result = unify(c, bindings, s->node_a[pattern], type, argument);
         break;
     case NODE_POINTER_TYPE:
         if (types->kinds[type] == KIND_POINTER) result = unify(c, bindings, s->node_a[pattern], types->elements[type], argument);
@@ -493,12 +495,30 @@ u32 instantiate_record(Checker *c, u32 call, u32 entity) {
     u32 arguments = s->node_b[call];
     u32 result = TYPE_INVALID;
     Bindings bindings = {0};
-    bool ok = list_count(s, arguments) == parameter_count;
-    if (!ok) error_at(c, call, "the record takes one argument for each of its parameters");
+    // A parameter with a default value may have no argument, as in Odin.
+    u32 argument_count = list_count(s, arguments);
+    u32 needed = 0;
+    for (u32 p = 0; p < parameter_count; p++) {
+        if (parameters[p].default_node == 0) needed = p + 1;
+    }
+    bool ok = argument_count >= needed && argument_count <= parameter_count;
+    if (!ok) error_at(c, call, "the record takes one argument for each of its parameters with no default value");
     for (u32 p = 0; p < parameter_count && ok; p++) {
-        u32 value = list_items(s, arguments)[p];
+        bool given = p < argument_count;
+        u32 value = given ? list_items(s, arguments)[p] : parameters[p].default_node;
         Text name = token_text(s, s->node_tokens[parameters[p].name]);
-        Operand operand = check_expression(c, value, TYPE_INVALID);
+        // A default value names the declarations of the file of the record.
+        u32 argument_file = c->current_file;
+        if (!given) c->current_file = file_of_node(s, struct_node);
+        u32 expected = TYPE_INVALID;
+        if (parameters[p].type_node != 0 && s->node_kinds[parameters[p].type_node] != NODE_TYPEID_TYPE) {
+            u32 type_file = c->current_file;
+            c->current_file = file_of_node(s, struct_node);
+            expected = check_type(c, parameters[p].type_node);
+            c->current_file = type_file;
+        }
+        Operand operand = check_expression(c, value, expected);
+        c->current_file = argument_file;
         bool is_typeid = parameters[p].type_node != 0 && s->node_kinds[parameters[p].type_node] == NODE_TYPEID_TYPE;
         if (is_typeid && operand.mode == MODE_TYPE) {
             ok = bind_type(c, &bindings, value, name, operand.type);
