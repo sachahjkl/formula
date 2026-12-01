@@ -42,14 +42,14 @@ Most constructs are the same text, because the syntax of formula is the syntax o
 | A procedure type `proc(...)` of the default form | `proc "contextless" (...)`: modus reads no context, and an indirect call through a default type keeps `r15` live ([../features/context.md](../features/context.md), "How the context travels") |
 | A default `proc` that reads no context | The same: it pays nothing ([../features/context.md](../features/context.md)) |
 | `#load(path)` | `#load(name)` of an input that the build program of modus declares |
-| `ODIN_OS`, `ODIN_ARCH`, `ODIN_DEBUG` and other constants of the compiler | Constants of the options of formula, by a table |
+| `ODIN_ARCH`, `ODIN_OS`, `ODIN_ENDIAN` | `build_target.ARCH`, `.OS`, `.ENDIAN` of `base:target`, imported as `build_target` (a name that modus does not use): the same members as in Odin. `OS` comes from `--define TARGET_OS=<member>`, `Linux` by default |
 | `#config(NAME, default)` | The same; the build program gives the value |
 | `when` | The same |
 | `package name` | `module name`: a folder of Odin is a source module of formula ([../features/modules.md](../features/modules.md)) |
 
 ## The counts of `src` and what they decide
 
-The report: `odin run tools/translate -- report <root of modus>` (1,415 files of `src` and 1,232 other files, no file refused by the parser, 33 s on one thread). The counts below are uses in `src` (files in brackets).
+The conversion: `odin run tools/translate -- convert <root of modus> <output folder>` writes each file of `src` that is not a test, `.odin` to `.fm`. The report: `odin run tools/translate -- report <root of modus>` (1,415 files of `src` and 1,232 other files, no file refused by the parser, 33 s on one thread). The counts below are uses in `src` (files in brackets).
 
 | Construct | Uses in `src` | Decision |
 |---|---|---|

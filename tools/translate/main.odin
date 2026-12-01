@@ -1,6 +1,7 @@
-// The report of the translator: it counts each construct of the Odin of modus,
-// so the parts of the formula language are decided by data
-// (src/md/infrastructure/translator.md).
+// The translator from the Odin of modus to formula
+// (src/md/infrastructure/translator.md). `report` counts each construct, so
+// the parts of the formula language are decided by data; `convert` prints
+// formula from the tree of each file.
 package translate
 
 import "core:fmt"
@@ -355,9 +356,144 @@ report_print :: proc(report: ^Report, root: string) {
 	}
 }
 
+// One change of the text: the bytes [start, end) become text.
+Edit :: struct {
+	start: int,
+	end:   int,
+	text:  string,
+}
+
+// The constants of the compiler of Odin and their names in base:target.
+TARGET_CONSTANTS :: [][2]string {
+	{"ODIN_ARCH", "ARCH"},
+	{"ODIN_OS", "OS"},
+	{"ODIN_ENDIAN", "ENDIAN"},
+}
+
+// The import name of base:target in a translated file: not a name of modus.
+TARGET_IMPORT :: "build_target"
+
+Converter :: struct {
+	edits:       [dynamic]Edit,
+	uses_target: bool,
+}
+
+convert_visit :: proc(visitor: ^ast.Visitor, node: ^ast.Node) -> ^ast.Visitor {
+	if node == nil {
+		return nil
+	}
+	converter := (^Converter)(visitor.data)
+	#partial switch n in node.derived {
+	case ^ast.Ident:
+		for pair in TARGET_CONSTANTS {
+			if n.name == pair[0] {
+				append(&converter.edits, Edit{n.pos.offset, n.end.offset, fmt.aprintf("%s.%s", TARGET_IMPORT, pair[1])})
+				converter.uses_target = true
+			}
+		}
+	}
+	return visitor
+}
+
+// The formula text of one file of Odin, or ok false when the parser refuses it.
+file_convert :: proc(fullpath: string) -> (text: string, ok: bool) {
+	source, error := os.read_entire_file(fullpath, context.allocator)
+	if error != nil {
+		fmt.eprintfln("translate: cannot read %s: %v", fullpath, error)
+		os.exit(1)
+	}
+	file := ast.new(ast.File, tokenizer.Pos{}, tokenizer.Pos{})
+	file.pkg = ast.new(ast.Package, tokenizer.Pos{}, tokenizer.Pos{})
+	file.src = string(source)
+	file.fullpath = fullpath
+	p := parser.default_parser()
+	p.err = error_ignore
+	p.warn = error_ignore
+	if !parser.parse_file(&p, file) || p.error_count > 0 {
+		return "", false
+	}
+	converter: Converter
+	// package name: module name.
+	package_start := file.pkg_token.pos.offset
+	append(&converter.edits, Edit{package_start, package_start + len("package"), "module"})
+	visitor := ast.Visitor {
+		visit = convert_visit,
+		data  = &converter,
+	}
+	for declaration in file.decls {
+		ast.walk(&visitor, declaration)
+	}
+	if converter.uses_target {
+		// The import goes after the line of the module.
+		name_end := file.pkg_token.pos.offset + len("package")
+		line_end := strings.index_byte(file.src[name_end:], '\n')
+		at := line_end < 0 ? len(file.src) : name_end + line_end
+		append(&converter.edits, Edit{at, at, fmt.aprintf("\n\nimport %s \"base:target\"", TARGET_IMPORT)})
+	}
+	slice.sort_by(converter.edits[:], proc(a, b: Edit) -> bool {return a.start < b.start})
+	builder := strings.builder_make()
+	at := 0
+	for edit in converter.edits {
+		strings.write_string(&builder, file.src[at:edit.start])
+		strings.write_string(&builder, edit.text)
+		at = edit.end
+	}
+	strings.write_string(&builder, file.src[at:])
+	return strings.to_string(builder), true
+}
+
+// convert: each file of src that is not a test, to the same path under the
+// output folder, with .fm for .odin.
+convert :: proc(root: string, output: string) {
+	files: [dynamic]string
+	files_collect(fmt.tprintf("%s/src", root), &files)
+	refused := 0
+	written := 0
+	for fullpath in files {
+		relative := strings.trim_prefix(strings.trim_prefix(fullpath, root), "/")
+		if part, ok := part_of(relative); !ok || part != .Src {
+			continue
+		}
+		arena: virtual.Arena
+		if virtual.arena_init_growing(&arena) != nil {
+			fmt.eprintln("translate: cannot reserve memory")
+			os.exit(1)
+		}
+		context.allocator = virtual.arena_allocator(&arena)
+		text, ok := file_convert(fullpath)
+		if !ok {
+			fmt.eprintfln("translate: the parser refused %s", relative)
+			refused += 1
+		} else {
+			target := fmt.tprintf("%s/%s.fm", output, strings.trim_prefix(strings.trim_suffix(relative, ".odin"), "src/"))
+			folder, _ := os.split_path(target)
+			if error := os.make_directory_all(folder); error != nil && error != .Exist {
+				fmt.eprintfln("translate: cannot make the folder %s: %v", folder, error)
+				os.exit(1)
+			}
+			if error := os.write_entire_file(target, transmute([]u8)text); error != nil {
+				fmt.eprintfln("translate: cannot write %s: %v", target, error)
+				os.exit(1)
+			}
+			written += 1
+		}
+		free_all(context.temp_allocator)
+		virtual.arena_destroy(&arena)
+	}
+	fmt.printfln("translate: %d files written, %d refused", written, refused)
+	if refused > 0 {
+		os.exit(1)
+	}
+}
+
 main :: proc() {
+	if len(os.args) == 4 && os.args[1] == "convert" {
+		convert(strings.trim_right(os.args[2], "/"), strings.trim_right(os.args[3], "/"))
+		return
+	}
 	if len(os.args) != 3 || os.args[1] != "report" {
 		fmt.eprintln("usage: translate report <root of modus>")
+		fmt.eprintln("       translate convert <root of modus> <output folder>")
 		os.exit(2)
 	}
 	root := strings.trim_right(os.args[2], "/")

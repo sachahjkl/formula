@@ -127,6 +127,9 @@ static bool import_resolve(Arena *arena, Source *source, u32 file, u32 node, u32
         Text rest = {path.bytes + colon + 1, path.count - colon - 1};
         if (text_equal(collection, TEXT("base")) && text_equal(rest, TEXT("intrinsics"))) {
             *module = module_add(source, TEXT("base:intrinsics"), true);
+        } else if (text_equal(collection, TEXT("base")) && text_equal(rest, TEXT("target"))) {
+            // The target of the compile: a text of the compiler, not a folder.
+            *module = module_add(source, TEXT("base:target"), false);
         } else if (text_equal(collection, TEXT("base")) && text_equal(rest, TEXT("compiler"))) {
             // The procedures of the build program: the interpreter runs them.
             *module = module_add(source, TEXT("base:compiler"), true);
@@ -152,12 +155,60 @@ static bool import_resolve(Arena *arena, Source *source, u32 file, u32 node, u32
 
 static bool resolve_imports(Arena *arena, Source *source, u32 first_file);
 
+// base:target: the processor, the system and the byte order of the output,
+// with the members of the constants of Odin, so that the translated code of
+// modus reads them unchanged (src/md/infrastructure/translator.md). The
+// processor is x86-64 and the order little; --define TARGET_OS=<member>
+// names the system, Linux when no define names it.
+static const char target_head[] =
+    "module target\n"
+    "\n"
+    "Arch :: enum u8 { Unknown, amd64, i386, arm32, arm64, wasm32, wasm64p32, riscv64 }\n"
+    "Os :: enum u8 { Unknown, Windows, Darwin, Linux, Essence, FreeBSD, OpenBSD, NetBSD, Haiku, WASI, JS, Orca, Freestanding, Modus }\n"
+    "Endian :: enum u8 { Unknown, Little, Big }\n"
+    "\n"
+    "ARCH :: Arch.amd64\n"
+    "ENDIAN :: Endian.Little\n"
+    "OS :: Os.";
+
+static bool target_load(Arena *arena, Source *source, u32 module) {
+    static const char *const systems[] = {"Windows", "Darwin", "Linux", "Essence", "FreeBSD", "OpenBSD", "NetBSD", "Haiku", "WASI", "JS", "Orca", "Freestanding", "Modus"};
+    Text system = TEXT("Linux");
+    const Compile_Options *options = source->options;
+    for (u32 i = 0; options != NULL && i < options->define_count; i++) {
+        if (text_equal(options->define_names[i], TEXT("TARGET_OS"))) system = options->define_values[i];
+    }
+    bool known = false;
+    for (u32 i = 0; i < sizeof(systems) / sizeof(systems[0]); i++) {
+        if (text_equal(system, text_of_c(systems[i]))) known = true;
+    }
+    bool result = known;
+    if (!known) {
+        Output *out = source->diagnostics;
+        output_c(out, "formula: --define TARGET_OS names no system of base:target: ");
+        output_text(out, system);
+        output_c(out, "\n");
+        source->error_count++;
+    } else {
+        u64 head = sizeof(target_head) - 1;
+        u8 *bytes = arena_push(arena, head + system.count + 1, 1);
+        memcpy(bytes, target_head, head);
+        memcpy(bytes + head, system.bytes, system.count);
+        bytes[head + system.count] = '\n';
+        Text text = {bytes, head + system.count + 1};
+        result = load_file_text(arena, source, TEXT("base:target/target.fm"), text, module);
+    }
+    return result;
+}
+
 static bool load_module(Arena *arena, Source *source, u32 module) {
     Text path = source->module_paths[module];
     bool result = true;
     u32 first_file = source->file_count;
     if (source->module_intrinsic[module]) {
         // The intrinsics are a part of the compiler: no file.
+    } else if (text_equal(path, TEXT("base:target"))) {
+        result = target_load(arena, source, module);
     } else if (ends_with(path, TEXT(".fm"))) {
         // A file named alone is a source module of its own.
         result = load_file(arena, source, path, module);
