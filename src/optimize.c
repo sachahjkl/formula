@@ -211,6 +211,18 @@ static u32 convert_round_trip(Ir *ir, u32 v, u32 inner) {
     return result;
 }
 
+// The mask of (x >> k) << k: a shift left of 64 bits by a constant k of a
+// logical shift right of x by the same k, or 0 when v is not that form.
+static i64 shift_pair_mask(Ir *ir, u32 v, u32 a, u32 b) {
+    i64 result = 0;
+    bool left = ir->types[v] == IR_64 && is_constant(ir, b) && a < ir->count && ir->ops[a] == IR_SHIFT_RIGHT && ir->types[a] == IR_64 && ir->b2[a] == 0;
+    u32 right = left ? operand(ir, ir->b[a]) : IR_NO_VALUE;
+    if (left && is_constant(ir, right) && ir->constants[right] == ir->constants[b] && ir->constants[b] > 0 && ir->constants[b] < 64) {
+        result = (i64)(~(u64)0 << ir->constants[b]);
+    }
+    return result;
+}
+
 static bool fold(Ir *ir) {
     bool changed = false;
     for (u32 block = 0; block < ir->block_count; block++) {
@@ -238,6 +250,17 @@ static bool fold(Ir *ir) {
                         changed = true;
                     } else if (y == 0 && (op == IR_MULTIPLY || op == IR_AND)) {
                         make_constant(ir, v, 0);
+                        changed = true;
+                    } else if (op == IR_SHIFT_LEFT && shift_pair_mask(ir, v, a, b) != 0) {
+                        // (x >> k) << k, logical, of 64 bits: x with its k low
+                        // bits cleared, one and with a mask.
+                        i64 mask = shift_pair_mask(ir, v, a, b);
+                        u32 constant = constant_append(ir, IR_64, mask);
+                        ir->ops[v] = IR_AND;
+                        ir->a[v] = operand(ir, ir->a[a]);
+                        ir->b[v] = constant;
+                        ir->c[v] = IR_NO_VALUE;
+                        ir->b2[v] = 0;
                         changed = true;
                     }
                 }
@@ -425,6 +448,129 @@ static u32 arm_join(Ir *ir, u32 block, u32 side, bool *is_arm) {
         *is_arm = true;
     }
     return result;
+}
+
+static u32 operands_of(Ir *ir, u32 v, u32 *out, u32 most);
+
+// The block of each use of a value, or false when its uses are in more
+// than one block or outside the allowed one: one scan of the procedure.
+static bool uses_in_one_block(Ir *ir, u32 value, u32 *block_out, u32 except) {
+    bool result = true;
+    *block_out = IR_NO_VALUE;
+    u32 operands[512];
+    for (u32 b = 0; b < ir->block_count && result; b++) {
+        U32_Array *list = &ir->block_instructions[b];
+        for (u32 k = 0; k < list->count && result; k++) {
+            u32 w = list->items[k];
+            if (w == except) continue;
+            u32 count = operands_of(ir, w, operands, 512);
+            for (u32 i = 0; i < count && result; i++) {
+                if (operands[i] != value) continue;
+                if (*block_out == IR_NO_VALUE) *block_out = b;
+                else if (*block_out != b) result = false;
+            }
+        }
+    }
+    return result;
+}
+
+// Jump threading: a block of phis and a branch on one of them, whose
+// operands are all constants, sends each predecessor straight to the side
+// that its constant chooses. Each other phi of the block, read in one side
+// only, becomes a phi of that side. An inlined procedure that returns a
+// value and a flag ("value, ok := find(...); if ok {...}") then takes one
+// path for each of its returns, with no merge, no flag and no select.
+static bool branches_thread(Ir *ir) {
+    bool changed = false;
+    for (u32 block = 1; block < ir->block_count; block++) {
+        U32_Array *list = &ir->block_instructions[block];
+        u32 last = terminator(ir, block);
+        if (last == IR_NO_VALUE || ir->ops[last] != IR_BRANCH || ir->b[last] == ir->c[last]) continue;
+        u32 phi_count = 0;
+        while (phi_count < list->count && ir->ops[list->items[phi_count]] == IR_PHI) phi_count++;
+        if (phi_count + 1 != list->count || phi_count > 64) continue;
+        u32 condition = operand(ir, ir->a[last]);
+        if (condition >= ir->count || ir->ops[condition] != IR_PHI || ir->blocks[condition] != block) continue;
+        u32 sides[2] = {ir->b[last], ir->c[last]};
+        bool fits = sides[0] != block && sides[1] != block;
+        for (u32 s = 0; s < 2 && fits; s++) {
+            U32_Array *side = &ir->block_instructions[sides[s]];
+            fits = ir->block_predecessors[sides[s]].count == 1 && side->count > 0 && ir->ops[side->items[0]] != IR_PHI;
+        }
+        U32_Array *predecessors = &ir->block_predecessors[block];
+        u32 operands = ir->c[condition];
+        for (u32 i = 0; i < predecessors->count && fits; i++) {
+            u32 from = predecessors->items[i];
+            u32 jump = terminator(ir, from);
+            fits = from != block && from != sides[0] && from != sides[1] && is_constant(ir, operand(ir, ir->extra.items[operands + 1 + i])) &&
+                   jump != IR_NO_VALUE && (ir->ops[jump] == IR_JUMP || (ir->ops[jump] == IR_BRANCH && ir->b[jump] != ir->c[jump] &&
+                   ir->b[jump] != sides[0] && ir->b[jump] != sides[1] && ir->c[jump] != sides[0] && ir->c[jump] != sides[1]));
+        }
+        u32 where = IR_NO_VALUE;
+        if (fits) fits = uses_in_one_block(ir, condition, &where, last) && where == IR_NO_VALUE;
+        // Each other phi is read in one side only.
+        u32 targets[64];
+        for (u32 k = 0; k < phi_count && fits; k++) {
+            u32 phi = list->items[k];
+            targets[k] = IR_NO_VALUE;
+            if (phi == condition) continue;
+            fits = uses_in_one_block(ir, phi, &where, IR_NO_VALUE) && (where == IR_NO_VALUE || where == sides[0] || where == sides[1]);
+            targets[k] = where;
+        }
+        if (!fits) continue;
+        // The new predecessors of each side, in the order of those of the block.
+        u32 count = predecessors->count;
+        u32 chosen[64];
+        if (count > 64) continue;
+        for (u32 i = 0; i < count; i++) {
+            u32 value = operand(ir, ir->extra.items[operands + 1 + i]);
+            chosen[i] = ir->constants[value] != 0 ? sides[0] : sides[1];
+        }
+        for (u32 s = 0; s < 2; s++) ir->block_predecessors[sides[s]].count = 0;
+        for (u32 i = 0; i < count; i++) {
+            u32 from = ir->block_predecessors[block].items[i];
+            u32 jump = terminator(ir, from);
+            if (ir->ops[jump] == IR_JUMP) {
+                ir->a[jump] = chosen[i];
+            } else if (ir->b[jump] == block) {
+                ir->b[jump] = chosen[i];
+            } else {
+                ir->c[jump] = chosen[i];
+            }
+            u32_array_push(ir->arena, &ir->block_predecessors[chosen[i]], from);
+        }
+        // Each other phi becomes a phi of its side, over the predecessors that chose it.
+        for (u32 k = 0; k < phi_count; k++) {
+            u32 phi = ir->block_instructions[block].items[k];
+            if (phi == condition || targets[k] == IR_NO_VALUE) continue;
+            u32 side = targets[k];
+            u32 side_count = ir->block_predecessors[side].count;
+            u32 moved = value_append(ir, IR_PHI, (Ir_Type)ir->types[phi], side);
+            u32 phi_list = list_add(ir, side_count);
+            ir->c[moved] = phi_list;
+            u32 at = 0;
+            for (u32 i = 0; i < count; i++) {
+                if (chosen[i] != side) continue;
+                ir->extra.items[phi_list + 1 + at] = operand(ir, ir->extra.items[ir->c[phi] + 1 + i]);
+                at++;
+            }
+            insert_before(ir, side, 0, moved);
+            replace(ir, phi, moved);
+        }
+        // The condition, the phis that nothing reads and the branch go with the block.
+        list = &ir->block_instructions[block];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 v = list->items[k];
+            if (ir->ops[v] == IR_PHI || v == last) {
+                ir->ops[v] = IR_NOP;
+                ir->replacements[v] = IR_NO_VALUE;
+            }
+        }
+        ir->block_instructions[block].count = 0;
+        ir->block_predecessors[block].count = 0;
+        changed = true;
+    }
+    return changed;
 }
 
 // If-conversion: a branch whose two sides meet at one join with no other
@@ -1058,7 +1204,11 @@ static void nops_remove(Ir *ir) {
     }
 }
 
-void optimize(Ir *ir) {
+// The rounds of the folding and of the control flow; convert says whether
+// if-conversion runs, which the pass before inlining leaves to the pass
+// after it: a branch on the result of a call becomes a branch on a phi of
+// constants there, which threading takes, and a select would hide it.
+static void optimize_rounds(Ir *ir, bool convert) {
     Temp scratch = scratch_begin(&ir->arena, 1);
     // The addresses of fields and lanes fold to slot + constant first, so
     // that the promotions see them.
@@ -1074,13 +1224,27 @@ void optimize(Ir *ir) {
         changed = fold(ir);
         if (unreachable_remove(ir, scratch.arena)) changed = true;
         nops_remove(ir);
-        if (branches_convert(ir)) changed = true;
+        if (branches_thread(ir)) changed = true;
+        nops_remove(ir);
+        // If-conversion waits for a round where nothing else changes (or the
+        // last two rounds): the threading of a branch on a phi of constants
+        // must see the branch first.
+        bool convert_now = convert && (!changed || round + 2 >= ROUNDS_MOST);
+        if (convert_now && branches_convert(ir)) changed = true;
         if (blocks_merge(ir)) changed = true;
         nops_remove(ir);
     }
     dead_remove(ir, scratch.arena);
     ir_resolve_operands(ir);
     scratch_end(scratch);
+}
+
+void optimize(Ir *ir) {
+    optimize_rounds(ir, true);
+}
+
+void optimize_before_inlining(Ir *ir) {
+    optimize_rounds(ir, false);
 }
 
 #define HOIST_BLOCKS_MOST 4096
@@ -1100,10 +1264,12 @@ static bool hoist_wanted(Ir *ir, u32 value) {
     return result;
 }
 
-// The operand through its copy, made once in the entry.
-static u32 hoisted(Ir *ir, u32 value, u32 *copies, const u8 *chosen) {
+// The operand through its copy, made once in the entry for each type and
+// bits: the constants of one value share their copy.
+static u32 hoisted(Ir *ir, u32 value, u32 *copies, const u8 *chosen, const u32 *groups) {
     u32 result = value;
-    if (hoist_wanted(ir, value) && chosen[value]) {
+    if (hoist_wanted(ir, value) && value < ir->count && groups[value] != IR_NO_VALUE && chosen[groups[value]]) {
+        value = groups[value];
         if (copies[value] == IR_NO_VALUE) {
             U32_Array *entry = &ir->block_instructions[0];
             u32 copy = value_append(ir, IR_CONVERT, (Ir_Type)ir->types[value], 0);
@@ -1163,7 +1329,26 @@ void constants_hoist(Ir *ir) {
             u32 *copies = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, ir->count + 1);
             for (u32 i = 0; i <= ir->count; i++) copies[i] = IR_NO_VALUE;
             u32 original = ir->count;
-            // The constants that the loops read most: their reads, then the most of each class.
+            // Each constant to the first constant of its type and bits (its
+            // group), by a table of open addressing that only answers lookups:
+            // the groups follow the order of the values.
+            u32 *groups = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, original + 1);
+            u32 table_size = 64;
+            while (table_size < 2 * original + 2) table_size *= 2;
+            u32 *table = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, table_size);
+            for (u32 i = 0; i < table_size; i++) table[i] = IR_NO_VALUE;
+            for (u32 x = 0; x < original; x++) {
+                groups[x] = IR_NO_VALUE;
+                if (!hoist_wanted(ir, x)) continue;
+                u64 key = (u64)ir->constants[x] * 0x9E3779B97F4A7C15ull + ir->types[x];
+                u32 at = (u32)(key >> 32) & (table_size - 1);
+                while (table[at] != IR_NO_VALUE && !(ir->constants[table[at]] == ir->constants[x] && ir->types[table[at]] == ir->types[x])) {
+                    at = (at + 1) & (table_size - 1);
+                }
+                if (table[at] == IR_NO_VALUE) table[at] = x;
+                groups[x] = table[at];
+            }
+            // The constants that the loops read most: their reads, by group, then the most of each class.
             u32 *reads = ARENA_PUSH_ARRAY(scratch.arena, u32, original + 1);
             u32 operand_list[512];
             for (u32 b = 0; b < blocks; b++) {
@@ -1172,7 +1357,7 @@ void constants_hoist(Ir *ir) {
                 for (u32 k = 0; k < list->count; k++) {
                     u32 count = operands_of(ir, list->items[k], operand_list, 512);
                     for (u32 i = 0; i < count; i++) {
-                        if (operand_list[i] < original && hoist_wanted(ir, operand_list[i])) reads[operand_list[i]]++;
+                        if (operand_list[i] < original && hoist_wanted(ir, operand_list[i])) reads[groups[operand_list[i]]]++;
                     }
                 }
             }
@@ -1203,21 +1388,21 @@ void constants_hoist(Ir *ir) {
                     // against the call.
                     u32 copy = IR_NO_VALUE;
                     if (a_value) {
-                        copy = hoisted(ir, ir->a[v], copies, chosen);
+                        copy = hoisted(ir, ir->a[v], copies, chosen, groups);
                         ir->a[v] = copy;
                     }
                     if (b_value) {
-                        copy = hoisted(ir, ir->b[v], copies, chosen);
+                        copy = hoisted(ir, ir->b[v], copies, chosen, groups);
                         ir->b[v] = copy;
                     }
                     if (op == IR_SELECT) {
-                        copy = hoisted(ir, ir->c[v], copies, chosen);
+                        copy = hoisted(ir, ir->c[v], copies, chosen, groups);
                         ir->c[v] = copy;
                     }
                     if (op == IR_PHI || op == IR_CALL || op == IR_RETURN || op == IR_CALL_INDIRECT) {
                         u32 at = ir->c[v];
                         for (u32 i = 0; at != IR_NO_VALUE && i < ir->extra.items[at]; i++) {
-                            copy = hoisted(ir, ir->extra.items[at + 1 + i], copies, chosen);
+                            copy = hoisted(ir, ir->extra.items[at + 1 + i], copies, chosen, groups);
                             ir->extra.items[at + 1 + i] = copy;
                         }
                     }

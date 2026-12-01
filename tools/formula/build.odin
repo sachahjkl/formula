@@ -118,9 +118,29 @@ build :: proc(release: bool) -> bool {
 // Runs "formula code" on a file with its output and its diagnostics in one
 // file, then reads that file. A file and not a pipe: the reader of a pipe
 // lost the end of the output of a process that ended under load.
-run_to_file :: proc(compiler: Compiler, path: string) -> (state: os.Process_State, output: []byte, ok: bool) {
+run_to_file :: proc(compiler: Compiler, path: string, release := false) -> (state: os.Process_State, output: []byte, ok: bool) {
 	output_path := fmt.tprintf("build/%s/code-output", COMPILER_NAMES[compiler])
-	return command_to_file({fmt.tprintf("build/%s/formula", COMPILER_NAMES[compiler]), "code", path}, output_path)
+	formula := fmt.tprintf("build/%s/formula", COMPILER_NAMES[compiler])
+	if release {
+		return command_to_file({formula, "--release", "code", path}, output_path)
+	}
+	return command_to_file({formula, "code", path}, output_path)
+}
+
+// Whether two outputs (exit code, then output) are the same bytes; else it
+// reports the first byte that differs and both outputs.
+outputs_same :: proc(path, what: string, a, b: []byte) -> bool {
+	offset := 0
+	for offset < len(a) && offset < len(b) && a[offset] == b[offset] {
+		offset += 1
+	}
+	if offset < len(a) || offset < len(b) {
+		fmt.eprintfln("formula: %s: the %s differ at byte %d", path, what, offset)
+		fmt.eprintfln("first (exit code, then output):\n%s", string(a))
+		fmt.eprintfln("second (exit code, then output):\n%s", string(b))
+		return false
+	}
+	return true
 }
 
 // Runs a command with its output and its diagnostics in one file, then reads it.
@@ -187,16 +207,9 @@ test :: proc(release: bool) -> bool {
 			states[compiler] = state
 		}
 		a, b := outputs[.Clang], outputs[.Chibicc]
-		offset := 0
-		for offset < len(a) && offset < len(b) && a[offset] == b[offset] {
-			offset += 1
-		}
-		if offset < len(a) || offset < len(b) {
-			fmt.eprintfln("formula: %s: the outputs of clang and chibicc differ at byte %d", path, offset)
+		if !outputs_same(path, "outputs of clang and chibicc", a, b) {
 			fmt.eprintfln("clang: %v", states[.Clang])
 			fmt.eprintfln("chibicc: %v", states[.Chibicc])
-			fmt.eprintfln("clang (exit code, then output):\n%s", string(a))
-			fmt.eprintfln("chibicc (exit code, then output):\n%s", string(b))
 			return false
 		}
 		// The same bytes on 1 thread, on 16 threads in a shuffled order of jobs,
@@ -215,6 +228,19 @@ test :: proc(release: bool) -> bool {
 				return false
 			}
 		}
+		// The release mode too: its passes append values and blocks, so an
+		// order of evaluation of C or a write into a moved array shows there
+		// first. The two compilers, then 16 threads in a shuffled order.
+		release_outputs: [Compiler][]byte
+		for compiler in Compiler {
+			state, output := run_to_file(compiler, path, true) or_return
+			release_outputs[compiler] = transmute([]byte)fmt.tprintf("%d\n%s", state.exit_code, string(output))
+		}
+		outputs_same(path, "release outputs of clang and chibicc", release_outputs[.Clang], release_outputs[.Chibicc]) or_return
+		threaded := []string{"build/clang/formula", "--release", "--threads", "16", "--schedule-seed", fmt.tprint(file_count + 2), "code", path}
+		threaded_state, threaded_output := command_to_file(threaded, "build/clang/schedule-output") or_return
+		threaded_got := transmute([]byte)fmt.tprintf("%d\n%s", threaded_state.exit_code, string(threaded_output))
+		outputs_same(path, "release outputs on 1 thread and on 16 threads in a shuffled order", release_outputs[.Clang], threaded_got) or_return
 	}
 	if file_count == 0 {
 		fmt.eprintln("formula: tests has no .fm file")

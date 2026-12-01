@@ -289,7 +289,7 @@ void call_counts_compute(Program *program, Arena *arena) {
 }
 
 void optimize_release(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece) {
-    optimize(ir);
+    optimize_before_inlining(ir);
     inline_calls(ir, program, procedure, arena, piece);
     optimize(ir);
     values_number(ir, program);

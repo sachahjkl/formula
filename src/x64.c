@@ -1483,7 +1483,13 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         }
         bool b_immediate = immediate_of(ir, b, &immediate);
         u8 rb = NO_REGISTER;
-        if (!b_immediate) {
+        // The release mode reads b in the frame as the memory operand: op d,
+        // [rbp + offset], one instruction for the load and the operation. A
+        // slot keeps the whole 64-bit register of its value.
+        Ir_Op b_op = (Ir_Op)ir->ops[b];
+        bool b_in_frame = g->release && !b_immediate && register_of(g, b) == NO_REGISTER && g->locations[b].offset != 0 &&
+                          b_op != IR_CONSTANT && b_op != IR_SLOT && b_op != IR_DATA && b_op != IR_PROCEDURE;
+        if (!b_immediate && !b_in_frame) {
             rb = register_of(g, b);
             // b in the register of d would be lost when d takes a.
             if (rb == NO_REGISTER || (rb == d && a != b)) {
@@ -1492,7 +1498,16 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
             }
         }
         load_value(g, d, a);
-        if (op == IR_MULTIPLY && b_immediate) {
+        if (b_in_frame) {
+            rex(e, true, d, 0, RBP, false);
+            if (op == IR_MULTIPLY) {
+                x64_emit(e, 0x0F);
+                x64_emit(e, 0xAF);
+            } else {
+                x64_emit(e, op == IR_ADD ? 0x03 : op == IR_SUBTRACT ? 0x2B : op == IR_AND ? 0x23 : op == IR_OR ? 0x0B : 0x33);
+            }
+            memory_operand(e, d, RBP, g->locations[b].offset);
+        } else if (op == IR_MULTIPLY && b_immediate) {
             rex(e, true, d, 0, d, false);
             x64_emit(e, 0x69);
             x64_emit(e, (u8)(0xC0 | ((d & 7) << 3) | (d & 7)));
@@ -1831,16 +1846,20 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
             load_value(g, RDX, ir->a[v]);
             condition = RDX;
         }
-        u8 other = register_of(g, ir->c[v]);
+        // The release mode: when c already holds d, d keeps c and takes b on a
+        // true condition (cmovnz d, b): no copy of c to rcx and back.
+        bool keeps_c = g->release && ir->b[v] != ir->c[v] && ir->ops[ir->c[v]] != IR_CONSTANT && register_of(g, ir->c[v]) == d;
+        u32 taken = keeps_c ? ir->b[v] : ir->c[v];
+        u8 other = register_of(g, taken);
         if (other == NO_REGISTER || other == d) {
-            load_value(g, RCX, ir->c[v]);
+            load_value(g, RCX, taken);
             other = RCX;
         }
-        load_value(g, d, ir->b[v]);
+        if (!keeps_c) load_value(g, d, ir->b[v]);
         register_register(e, 0x85, condition, condition);
         rex(e, true, d, 0, other, false);
         x64_emit(e, 0x0F);
-        x64_emit(e, 0x44);
+        x64_emit(e, keeps_c ? 0x45 : 0x44);
         x64_emit(e, (u8)(0xC0 | ((d & 7) << 3) | (other & 7)));
         store_value(g, v, d);
         break;
@@ -2671,6 +2690,14 @@ static u8 register_hint(Generator *g, u32 v, const u32 *phi_users) {
     if (result == NO_REGISTER && two_operand) {
         u32 a = ir->a[v];
         if (a != IR_NO_VALUE && has_location(ir, a) && g->interval_ends[a] <= g->positions[v]) result = g->locations[a].reg;
+        // In the release mode the register of a while a holds it too: the
+        // caller takes it when a is dead from here to the end of the block
+        // and not live out of it (register_shared). The step before the
+        // increment of a loop counter ((i + 1) & mask) then works in the
+        // register of the phi, as the increment does.
+        if (result == NO_REGISTER && g->release && a != IR_NO_VALUE && has_location(ir, a) && a < v && ir->ops[a] == IR_PHI) {
+            result = g->locations[a].reg;
+        }
     }
     return result;
 }
@@ -2965,6 +2992,14 @@ static void allocate(Generator *g) {
         call_costs = ARENA_PUSH_ARRAY(scratch.arena, u64, n + 1);
         calls_crossed(g, live_out, words, depth, call_costs, scratch.arena);
         weights = spill_weights(g, depth, scratch.arena);
+        // A copy of a constant that constants_hoist moved to the entry weighs
+        // the least: in the frame each use is one load, as the constant in the
+        // instruction (movabs) was; any other value there costs a store and
+        // its loads. So under pressure the copies go first.
+        for (u32 v = 0; v < n; v++) {
+            u32 a = ir->a[v];
+            if (ir->ops[v] == IR_CONVERT && a < n && ir->ops[a] == IR_CONSTANT && ir->types[a] == ir->types[v]) weights[v] = 1;
+        }
         phi_users = phi_users_find(g, scratch.arena);
         loops = loops_find(g, words, scratch.arena);
         g->hole_firsts = ARENA_PUSH_ARRAY(g->arena, u32, n + 1);
