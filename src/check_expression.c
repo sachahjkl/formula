@@ -513,7 +513,17 @@ static bool assignable(Checker *c, Operand operand, u32 type);
 
 bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *place) {
     Types *types = c->types;
+    Program *program = c->program;
     bool result = true;
+    bool polymorphic = operand->mode == MODE_PROCEDURE_GROUP && types->kinds[type] == KIND_PROCEDURE && node_names_entity(program, node) &&
+                       program->entities.kinds[program->node_entities[node]] == ENTITY_PROCEDURE &&
+                       (program->entities.flags[program->node_entities[node]] & (ENTITY_POLYMORPHIC | ENTITY_GROUP)) == ENTITY_POLYMORPHIC;
+    if (polymorphic && c->speculative) {
+        // The instance enters the shared table: on one thread.
+        speculation_fail();
+    } else if (polymorphic) {
+        instantiate_procedure_value(c, node, program->node_entities[node], type, operand);
+    }
     if (operand->mode == MODE_TYPE && type == TYPE_TYPEID) {
         *operand = typeid_operand(c, operand->type);
         record(c, node, *operand);
@@ -536,7 +546,8 @@ bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *pl
         Type_Kind to = (Type_Kind)types->kinds[type];
         if (from == KIND_UNTYPED_NIL) {
             result = to == KIND_POINTER || to == KIND_MULTI_POINTER || to == KIND_RAWPTR || to == KIND_PROCEDURE ||
-                     to == KIND_CSTRING || to == KIND_SLICE || to == KIND_UNION || to == KIND_TYPEID;
+                     to == KIND_CSTRING || to == KIND_SLICE || to == KIND_UNION || to == KIND_TYPEID ||
+                     to == KIND_ENUM || to == KIND_BIT_SET;
             if (!result) error_with_type(c, node, "nil is not a value of the type", type);
         } else if (operand->mode == MODE_CONSTANT && to == KIND_UNION) {
             // An untyped constant to a union: through the variant of its default type.
@@ -1215,6 +1226,9 @@ static Operand check_conversion(Checker *c, u32 node, u32 type, u32 value_node, 
         if (convert_to(c, value_node, &value, TYPE_BOOL, "the value of the conversion")) result = value_operand(type);
     } else if (value.mode == MODE_CONSTANT && type_is_untyped(types, value.type)) {
         if (convert_to(c, value_node, &value, type, "the value of the conversion")) result = constant_operand(type, value.constant);
+    } else if (types->kinds[value.type] == KIND_UNTYPED_NIL) {
+        // (^T)(nil): nil of each type that has it, as in Odin.
+        if (convert_to(c, value_node, &value, type, "the value of the conversion")) result = value_operand(type);
     } else if (!convertible(c, value.type, type)) {
         error_with_type(c, node, "this value does not convert to the type", type);
     } else if (value.mode == MODE_CONSTANT && type_is_numeric(types, type) && (k->kinds[value.constant] == CONSTANT_INTEGER || k->kinds[value.constant] == CONSTANT_BOOLEAN) && type_is_integer(types, type)) {
@@ -2235,7 +2249,8 @@ static bool assignable(Checker *c, Operand operand, u32 type) {
         u32 converted;
         if (from == KIND_UNTYPED_NIL) {
             result = to == KIND_POINTER || to == KIND_MULTI_POINTER || to == KIND_RAWPTR || to == KIND_PROCEDURE ||
-                     to == KIND_CSTRING || to == KIND_SLICE || to == KIND_UNION || to == KIND_TYPEID;
+                     to == KIND_CSTRING || to == KIND_SLICE || to == KIND_UNION || to == KIND_TYPEID ||
+                     to == KIND_ENUM || to == KIND_BIT_SET;
         } else if (operand.mode == MODE_CONSTANT && to != KIND_UNION) {
             result = (from != KIND_UNTYPED_BOOLEAN || to == KIND_BOOLEAN) && (from != KIND_UNTYPED_STRING || to == KIND_STRING || to == KIND_CSTRING) &&
                      (to != KIND_STRING || from == KIND_UNTYPED_STRING) && representable(c, operand.constant, type, &converted);
@@ -2285,7 +2300,10 @@ static u32 group_choose(Checker *c, u32 call, u32 group) {
         c->current_file = call_file;
         c->local_first = saved_first;
         if (operand.mode == MODE_PROCEDURE_GROUP) {
-            if (polymorphic == 0) polymorphic = member;
+            // The first polymorphic member whose parameter shapes the arguments fit.
+            u32 entity = node_names_entity(c->program, member) ? c->program->node_entities[member] : 0;
+            bool plain = entity != 0 && c->program->entities.kinds[entity] == ENTITY_PROCEDURE && !(c->program->entities.flags[entity] & ENTITY_GROUP);
+            if (polymorphic == 0 && (!plain || polymorphic_fits(c, entity, arguments, operands, count))) polymorphic = member;
             continue;
         }
         if (operand.mode != MODE_VALUE || types->kinds[operand.type] != KIND_PROCEDURE) {
@@ -2430,7 +2448,30 @@ static Operand check_call(Checker *c, u32 node, u32 expected) {
                 error_at(c, argument, "this parameter has a value already");
                 ok = false;
             }
-            if (ok) {
+            bool alone = count == 1 && value_node == argument && s->node_kinds[argument] == NODE_CALL && !variadic;
+            if (ok && alone) {
+                // A call with several results as the one argument: its results
+                // are the first arguments, as in Odin.
+                Operand operand = check_expression(c, value_node, types->field_types[first + index]);
+                if (operand.mode == MODE_VALUE && types->kinds[operand.type] == KIND_TUPLE) {
+                    u32 result_first = types->field_firsts[operand.type];
+                    u32 result_count = types->field_counts[operand.type];
+                    if (result_count > parameter_count) {
+                        error_at(c, argument, "the call gives more results than the procedure takes arguments");
+                        ok = false;
+                    }
+                    for (u32 r = 0; r < result_count && ok; r++) {
+                        given[r] = value_node;
+                        if (types->field_types[result_first + r] != types->field_types[first + r]) {
+                            error_with_type(c, argument, "a result of the call has another type than its parameter:", types->field_types[result_first + r]);
+                            ok = false;
+                        }
+                    }
+                } else {
+                    given[index] = value_node;
+                    convert_to(c, value_node, &operand, types->field_types[first + index], "the argument has the type");
+                }
+            } else if (ok) {
                 given[index] = value_node;
                 check_value_of_type(c, value_node, types->field_types[first + index], "the argument has the type");
             }
@@ -2533,9 +2574,13 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
     case NODE_ADDRESS: {
         Operand operand = check_expression(c, s->node_a[node], expected != TYPE_INVALID && c->types->kinds[expected] == KIND_POINTER ? c->types->elements[expected] : TYPE_INVALID);
         bool literal = s->node_kinds[s->node_a[node]] == NODE_COMPOUND && operand.mode == MODE_VALUE;
-        if (operand.mode == MODE_VARIABLE || literal) {
-            if (node_names_entity(c->program, s->node_a[node])) {
-                u32 entity = c->program->node_entities[s->node_a[node]];
+        // &u.(T) of a union variable: the variant in place, as in Odin.
+        u32 place = s->node_a[node];
+        bool variant = s->node_kinds[place] == NODE_TYPE_ASSERTION && operand.mode == MODE_VALUE && c->program->node_modes[s->node_a[place]] == MODE_VARIABLE;
+        if (variant) place = s->node_a[place];
+        if (operand.mode == MODE_VARIABLE || literal || variant) {
+            if (node_names_entity(c->program, place)) {
+                u32 entity = c->program->node_entities[place];
                 Entities *taken = &c->program->entities;
                 if (entity != 0 && c->speculative && !entity_owned(c, entity) && !(taken->flags[entity] & ENTITY_ADDRESS_TAKEN)) speculation_fail();
                 else if (entity != 0 && !(taken->flags[entity] & ENTITY_ADDRESS_TAKEN)) taken->flags[entity] |= ENTITY_ADDRESS_TAKEN;

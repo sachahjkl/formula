@@ -342,4 +342,12 @@ static inline bool node_names_entity(Program *program, u32 node) {
     return result;
 }
 
+// The procedure that a name of a procedure gives as a value: the instance
+// that the checker chose for a polymorphic one (node_constants), else its own.
+static inline u32 named_procedure(Program *program, u32 node) {
+    u32 entity = program->node_entities[node];
+    bool instance = (program->entities.flags[entity] & ENTITY_POLYMORPHIC) && program->node_constants[node] != 0;
+    return instance ? program->node_constants[node] - 1 : program->entities.procedures[entity];
+}
+
 #endif

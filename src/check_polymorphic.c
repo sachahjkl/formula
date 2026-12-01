@@ -119,7 +119,12 @@ static bool unify(Checker *c, Bindings *bindings, u32 pattern, u32 type, u32 arg
         if (types->kinds[type] == KIND_SLICE) result = unify(c, bindings, s->node_a[pattern], types->elements[type], argument);
         break;
     case NODE_ARRAY_TYPE:
-        if (types->kinds[type] == KIND_ARRAY) {
+        if (types->kinds[type] == KIND_ARRAY && types->bases[type] != 0 && s->node_kinds[s->node_a[pattern]] == NODE_POLYMORPHIC_TYPE) {
+            // [$E]T of an enumerated array: E takes the index type, as in Odin.
+            u32 index = s->node_a[pattern];
+            result = bind_type(c, bindings, argument, token_text(s, s->node_tokens[index]), types->bases[type]);
+            if (result) result = unify(c, bindings, s->node_b[pattern], types->elements[type], argument);
+        } else if (types->kinds[type] == KIND_ARRAY) {
             bind_count(c, bindings, s->node_a[pattern], types->counts[type]);
             result = unify(c, bindings, s->node_b[pattern], types->elements[type], argument);
         }
@@ -313,6 +318,166 @@ static bool type_is_plain(Source *s, u32 procedure_node, const Parameter *parame
     return result;
 }
 
+// Whether the type has the shape of the pattern of a parameter type: a
+// pointer for ^$T, an instance of Table for Table($R). A plain part of the
+// pattern matches: the call checks it after the instance.
+static bool pattern_matches(Checker *c, u32 pattern, u32 type) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Program *program = c->program;
+    bool result = true;
+    switch ((Node_Kind)s->node_kinds[pattern]) {
+    case NODE_POLYMORPHIC_TYPE:
+        if (s->node_a[pattern] != 0) result = pattern_matches(c, s->node_a[pattern], type);
+        break;
+    case NODE_POINTER_TYPE:
+        result = types->kinds[type] == KIND_POINTER && pattern_matches(c, s->node_a[pattern], types->elements[type]);
+        break;
+    case NODE_MULTI_POINTER_TYPE:
+        result = types->kinds[type] == KIND_MULTI_POINTER && pattern_matches(c, s->node_a[pattern], types->elements[type]);
+        break;
+    case NODE_SLICE_TYPE:
+        result = types->kinds[type] == KIND_SLICE && pattern_matches(c, s->node_a[pattern], types->elements[type]);
+        break;
+    case NODE_ARRAY_TYPE:
+        result = types->kinds[type] == KIND_ARRAY && pattern_matches(c, s->node_b[pattern], types->elements[type]);
+        break;
+    case NODE_CALL: {
+        u32 callee = s->node_a[pattern];
+        u32 entity = s->node_kinds[callee] == NODE_NAME ? scope_lookup(c, token_text(s, s->node_tokens[callee])) : 0;
+        if (entity != 0 && (program->entities.flags[entity - 1] & ENTITY_POLYMORPHIC)) {
+            result = false;
+            for (u32 i = 0; i + 3 < program->instances.count && !result; i += 4) {
+                if (program->instances.items[i] == entity - 1 && program->instances.items[i + 3] == type) result = true;
+            }
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return result;
+}
+
+// Whether the arguments of a call fit the shapes of the parameters of a
+// polymorphic procedure, so that a group can choose it.
+bool polymorphic_fits(Checker *c, u32 entity, u32 arguments, const Operand *operands, u32 count) {
+    Source *s = c->source;
+    Types *types = c->types;
+    u32 procedure_node = c->program->entities.constants[entity];
+    u32 type_node = s->node_a[procedure_node];
+    Parameter parameters[256];
+    u32 parameter_count = parameters_of(s, record_field(s, s->node_a[type_node], 1), parameters, 256);
+    u32 call_file = c->current_file;
+    u32 saved_first = c->local_first;
+    c->current_file = file_of_node(s, procedure_node);
+    c->local_first = c->local_count;
+    bool result = true;
+    for (u32 i = 0; i < count && result; i++) {
+        u32 argument = list_items(s, arguments)[i];
+        u32 index = i;
+        if (s->node_kinds[argument] == NODE_FIELD_VALUE) {
+            Text name = token_text(s, s->node_tokens[s->node_a[argument]]);
+            index = parameter_count;
+            for (u32 p = 0; p < parameter_count; p++) {
+                if (text_equal(token_text(s, s->node_tokens[parameters[p].name]), name)) index = p;
+            }
+        }
+        if (index >= parameter_count) {
+            // Past the last parameter: only a variadic one takes it.
+            result = parameter_count > 0 && (parameters[parameter_count - 1].flags & FIELD_VARIADIC);
+        } else if (operands[i].mode != MODE_INVALID && operands[i].mode != MODE_TYPE && parameters[index].type_node != 0 &&
+                   !(parameters[index].flags & (FIELD_POLYMORPHIC_NAME | FIELD_VARIADIC))) {
+            result = pattern_matches(c, parameters[index].type_node, type_default(types, operands[i].type));
+        }
+    }
+    c->current_file = call_file;
+    c->local_first = saved_first;
+    return result;
+}
+
+// The instance of the procedure for the bindings: from the table of
+// instances, or checked now in the file of the declaration.
+static u32 instance_make(Checker *c, u32 entity, Bindings *bindings, u32 call_file) {
+    Source *s = c->source;
+    Program *program = c->program;
+    u32 procedure_node = program->entities.constants[entity];
+    u32 type_node = s->node_a[procedure_node];
+    u32 words[BINDING_MOST * 6];
+    u32 word_count = key_of(c, bindings, words);
+    u32 procedure = instance_find(c, entity, words, word_count);
+    if (procedure == NO_PROCEDURE) {
+        Temp scratch = scratch_begin(&c->arena, 1);
+        Saved_Scope saved = bindings_enter(c, bindings, scratch.arena);
+        bool saved_skip = c->skip_compile_time_parameters;
+        c->skip_compile_time_parameters = true;
+        c->current_file = file_of_node(s, procedure_node);
+        u32 type = check_procedure_type(c, type_node);
+        c->skip_compile_time_parameters = saved_skip;
+        // The where clauses, with the bindings: each is a true constant.
+        u32 where = record_field(s, s->node_b[procedure_node], 2);
+        bool where_ok = true;
+        for (u32 i = 0; i < list_count(s, where); i++) {
+            u32 clause = list_items(s, where)[i];
+            Operand condition = check_expression(c, clause, TYPE_BOOL);
+            if (condition.mode != MODE_CONSTANT || program->constants.integers[condition.constant].low == 0) {
+                error_at(c, clause, "this where clause does not hold for the arguments of this call");
+                where_ok = false;
+            }
+        }
+        if (where_ok) {
+            procedure = procedure_register(c, procedure_node, entity, type);
+            // A speculation fails here and its procedure is the slot of trash:
+            // the shared table of instances must never name it.
+            if (!c->speculative) {
+                instance_add(c, entity, words, word_count, procedure);
+                check_procedure_body(c, procedure);
+            }
+        }
+        c->current_file = call_file;
+        bindings_leave(c, saved);
+        scratch_end(scratch);
+    }
+    return procedure;
+}
+
+// A polymorphic procedure given where a procedure type is expected: each
+// parameter type of the declaration unifies with the one of the expected
+// type, as in Odin. The node then names the instance.
+void instantiate_procedure_value(Checker *c, u32 node, u32 entity, u32 expected, Operand *result) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Program *program = c->program;
+    u32 procedure_node = program->entities.constants[entity];
+    u32 type_node = s->node_a[procedure_node];
+    u32 parameter_list = record_field(s, s->node_a[type_node], 1);
+    Parameter parameters[256];
+    u32 parameter_count = parameters_of(s, parameter_list, parameters, 256);
+    u32 call_file = c->current_file;
+    u32 first = types->field_firsts[expected];
+    bool ok = parameter_count == types->field_counts[expected];
+    Bindings bindings = {0};
+    c->current_file = file_of_node(s, procedure_node);
+    for (u32 p = 0; p < parameter_count && ok; p++) {
+        // A $N parameter takes a constant, which no procedure type gives.
+        if ((parameters[p].flags & FIELD_POLYMORPHIC_NAME) || parameters[p].type_node == 0) ok = false;
+        else ok = unify(c, &bindings, parameters[p].type_node, types->field_types[first + p], node);
+    }
+    c->current_file = call_file;
+    u32 procedure = ok ? instance_make(c, entity, &bindings, call_file) : NO_PROCEDURE;
+    Operand operand = {MODE_INVALID, TYPE_INVALID, 0};
+    if (procedure != NO_PROCEDURE) {
+        operand.mode = MODE_VALUE;
+        operand.type = program->procedure_types[procedure];
+        // node_constants holds the instance, as for the callee of a call.
+        operand.constant = procedure + 1;
+        record(c, node, operand);
+    } else {
+        error_with_type(c, node, "the parameters of this polymorphic procedure do not take the ones of the type", expected);
+    }
+    *result = operand;
+}
+
 u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand *result) {
     Source *s = c->source;
     Types *types = c->types;
@@ -424,44 +589,7 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
             }
         }
     }
-    u32 procedure = NO_PROCEDURE;
-    if (ok) {
-        u32 words[BINDING_MOST * 6];
-        u32 word_count = key_of(c, &bindings, words);
-        procedure = instance_find(c, entity, words, word_count);
-        if (procedure == NO_PROCEDURE) {
-            Temp scratch = scratch_begin(&c->arena, 1);
-            Saved_Scope saved = bindings_enter(c, &bindings, scratch.arena);
-            bool saved_skip = c->skip_compile_time_parameters;
-            c->skip_compile_time_parameters = true;
-            c->current_file = declaration_file;
-            u32 type = check_procedure_type(c, type_node);
-            c->skip_compile_time_parameters = saved_skip;
-            // The where clauses, with the bindings: each is a true constant.
-            u32 where = record_field(s, s->node_b[procedure_node], 2);
-            bool where_ok = true;
-            for (u32 i = 0; i < list_count(s, where); i++) {
-                u32 clause = list_items(s, where)[i];
-                Operand condition = check_expression(c, clause, TYPE_BOOL);
-                if (condition.mode != MODE_CONSTANT || program->constants.integers[condition.constant].low == 0) {
-                    error_at(c, clause, "this where clause does not hold for the arguments of this call");
-                    where_ok = false;
-                }
-            }
-            if (where_ok) {
-                procedure = procedure_register(c, procedure_node, entity, type);
-                // A speculation fails here and its procedure is the slot of trash:
-                // the shared table of instances must never name it.
-                if (!c->speculative) {
-                    instance_add(c, entity, words, word_count, procedure);
-                    check_procedure_body(c, procedure);
-                }
-            }
-            c->current_file = call_file;
-            bindings_leave(c, saved);
-            scratch_end(scratch);
-        }
-    }
+    u32 procedure = ok ? instance_make(c, entity, &bindings, call_file) : NO_PROCEDURE;
     if (procedure != NO_PROCEDURE) {
         u32 type = program->procedure_types[procedure];
         // The call reaches its instance through the callee.

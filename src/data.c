@@ -91,10 +91,45 @@ u64 data_string_value(Program *program, Text bytes) {
     return result;
 }
 
+// The value node of a constant aggregate, through the names of constants and
+// the constant indexes of arrays; 0 for an element that its literal leaves out.
+static u32 constant_value(Program *program, u32 node) {
+    Source *s = &program->source;
+    Constants *k = &program->constants;
+    Entities *e = &program->entities;
+    u32 result = node;
+    bool scalar = node == 0 || program->node_modes[node] == MODE_CONSTANT;
+    if (!scalar && node_names_entity(program, node) && e->kinds[program->node_entities[node]] == ENTITY_CONSTANT) {
+        u32 entity = program->node_entities[node];
+        u32 values = record_field(s, s->node_a[e->nodes[entity]], 3);
+        u32 value = list_items(s, values)[e->value_indexes[entity]];
+        while (s->node_kinds[value] == NODE_TAGGED) value = s->node_a[value];
+        result = constant_value(program, value);
+    } else if (!scalar && s->node_kinds[node] == NODE_INDEX) {
+        u32 base = constant_value(program, s->node_a[node]);
+        u64 wanted = k->integers[program->node_constants[s->node_b[node]]].low;
+        u32 found = 0;
+        if (base != 0 && s->node_kinds[base] == NODE_COMPOUND) {
+            u32 elements = s->node_b[base];
+            u64 next = 0;
+            for (u32 i = 0; i < list_count(s, elements); i++) {
+                u32 item = list_items(s, elements)[i];
+                bool named = s->node_kinds[item] == NODE_FIELD_VALUE;
+                if (named) next = k->integers[program->node_constants[s->node_a[item]]].low;
+                if (next == wanted) found = named ? s->node_b[item] : item;
+                next++;
+            }
+        }
+        result = constant_value(program, found);
+    }
+    return result;
+}
+
 void data_write(Program *program, Section section, u64 offset, u32 type, u32 node) {
     Source *s = &program->source;
     Types *types = &program->types;
     Constants *k = &program->constants;
+    node = constant_value(program, node);
     u8 *at = section_arena(program, section)->base + offset;
     u32 named = node != 0 && node_names_entity(program, node) ? program->node_entities[node] : 0xFFFFFFFFu;
     Entity_Kind named_kind = named != 0xFFFFFFFFu ? (Entity_Kind)program->entities.kinds[named] : ENTITY_NONE;
@@ -102,7 +137,7 @@ void data_write(Program *program, Section section, u64 offset, u32 type, u32 nod
         // Zero, or nil: the bytes are zero already.
     } else if (named_kind == ENTITY_PROCEDURE) {
         // The address of a procedure: the image gives its place.
-        data_pointer(program, section, offset, SECTION_PROCEDURE, program->entities.procedures[named]);
+        data_pointer(program, section, offset, SECTION_PROCEDURE, named_procedure(program, node));
     } else if (s->node_kinds[node] == NODE_PROCEDURE) {
         u32 procedure = NO_PROCEDURE;
         for (u32 p = 0; p < program->procedure_count; p++) {
@@ -181,12 +216,6 @@ void data_write(Program *program, Section section, u64 offset, u32 type, u32 nod
                 next++;
             }
         }
-    } else if (s->node_kinds[node] == NODE_NAME) {
-        // A constant aggregate named by its declaration.
-        u32 entity = program->node_entities[node];
-        u32 declaration = program->entities.nodes[entity];
-        u32 values = record_field(s, s->node_a[declaration], 3);
-        data_write(program, section, offset, type, list_items(s, values)[program->entities.value_indexes[entity]]);
     }
 }
 

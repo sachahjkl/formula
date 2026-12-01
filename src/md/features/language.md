@@ -63,7 +63,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 | Part | Form | Note |
 |---|---|---|
 | Declarations | `name :: value` constant, `name: T = v` and `name := v` variable | As Odin. Order of declarations at file scope is free |
-| Procedures | `proc(a: T, b: U) -> (R, S)`, named and default parameters, several results | Call forms: default, `"c"`, `"contextless"` (section "Procedures") |
+| Procedures | `proc(a: T, b: U) -> (R, S)`, named and default parameters, several results | Call forms: default (`"odin"`), `"c"`, `"contextless"` (section "Procedures") |
 | Records | `struct`, `#packed`, `#align(N)`, `#raw_union`, `using` of a field | Layout of Odin |
 | Enumerations | `enum u8 { A = 1, B = 2 }` | Closed: section "Enumerations" |
 | Unions | `union { A, B }`, `#no_nil`, `#shared_nil` | Layout of Odin: the data, then the tag. `switch v in u` reads a copy of the variant; `switch &v in u` names the variant in `u` itself, so a write changes `u` |
@@ -82,11 +82,14 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 
 ## Procedures
 
-- **Three call forms.** The default form takes the context when the procedure needs it ([context.md](context.md), "How the context travels"). `"contextless"` refuses any use of the context. `"c"` is the subset of System V of the module contract of modus: the call form of an export, of a call from another language and of a call from the system.
+- **Three call forms.** The default form takes the context when the procedure needs it ([context.md](context.md), "How the context travels"); `"odin"` names it. `"contextless"` refuses any use of the context. `"c"` is the subset of System V of the module contract of modus: the call form of an export, of a call from another language and of a call from the system.
+- **The names of Odin for System V on x86-64 are names of `"c"`**: `"cdecl"`, `"system"` and `"sysv"`. Odin gives the same calls to these four names on this target. The other names of Odin (`"stdcall"`, `"fastcall"`, `"win64"`, `"naked"`, `"none"`) are errors: modus uses none, and each one is another convention or a procedure with no frame.
 - **The default form is System V with two changes.** It returns up to four integer results in `rax`, `rdx`, `rcx`, `r8`, and up to four float results in `xmm0` to `xmm3`. A record of more than 16 bytes passes by address, never by value in registers. More than four results go through memory that the caller gives as a hidden first argument, as a result in memory does. Reason: one convention, close to the one the processor and the debuggers know, with the multiple results of the language in registers.
 - **A default value is a constant**, as in Odin: a number, a string, `nil`, a record or an array of constants (`{}`, `Rule{...}`, or the name of such a constant), or a procedure.
 - **`name :: other` is a second name of a procedure** (`other` or `module.other`), polymorphic or not, as in Odin.
-- **`#force_inline` and `#force_no_inline`** as Odin: 535 and 47 procedures of the `src` of modus keep their meaning.
+- **`#force_inline` and `#force_no_inline`** as Odin: 535 and 47 procedures of the `src` of modus keep their meaning. Before a call, as `#force_inline f(x)`, the call stays a call: it is a statement.
+- **A call with several results as the one argument of a call** gives its results to the first parameters, and the defaults take the rest: `answer_of(open(...))`. Each result has the type of its parameter. Odin also spreads such a call among other arguments; modus has no such call, so formula refuses it.
+- **A return takes calls with several results among its values**: `return nil, failed(outcome)` gives `nil` to the first result and the results of the call to the next ones, as in Odin.
 - **A declaration with no body** (`name :: proc "c" (...) ---`) names a procedure that the build binds: an export of an imported module, or a procedure of the runtime.
 - **A `foreign` block of Odin is a list of declarations of its scope.** `foreign _ { ... }` and `foreign name { ... }` parse at the level of the file and in a block, as in a `when`. Each declaration keeps the attributes of the block before its own (`@(link_prefix)`, for the build program). A procedure type with no call form takes the one of `@(default_calling_convention)`. The name of the library and `foreign import name "path"` (or `{"a", "b"}`) are read and dropped: the build binds a declaration with no body by its name, never by a library of the host.
 - **An attribute on an import** (`@(require) import "x"`) is read and dropped: each import is a part of the build.
@@ -98,6 +101,9 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 
 - **`$T` in a parameter** makes a polymorphic procedure. `$N: int` takes a constant. `where` clauses run at compile time on the types and constants.
 - **Polymorphic records**: `Pool :: struct($T: typeid, $N: int) { items: [N]T }`.
+- **`[$E]T` against an enumerated array** binds `E` to its index type, as in Odin; against an array with a count, it binds the count.
+- **A polymorphic procedure where a procedure type is expected** (an argument, a variable, a field) makes the instance whose parameter types are the ones of the expected type, as in Odin: `grow: Grow = arena_grow`. A parameter `$N` takes a constant, which no procedure type gives, so such a procedure is refused there.
+- **A group chooses a polymorphic member only when the arguments fit the shapes of its parameters**: a pointer for `^$T`, an instance of `Input` for `Input($T, $w)`. A parameter of a record with a default value binds from the instance too.
 - **One instance for each set of arguments.** The key of an instance is the procedure and the canonical type identities of its arguments. The cache of instances is shared by all threads ([../infrastructure/compiler_architecture.md](../infrastructure/compiler_architecture.md), "Typecheck").
 - **Why not generics with interfaces (traits).** A `where` clause is code that runs at compile time. It says the same thing with no second language of constraints, and Odin code uses it in 386 files of modus.
 
@@ -128,7 +134,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 
 These built-in procedures and intrinsics have the semantics of Odin.
 
-- **`copy(dst, src)`** takes two slices of one element type, or a slice of bytes and a string. It copies the elements of the shorter count and gives that count. The bytes may overlap: the result is as if they went through a buffer. modus calls it 3,048 times.
+- **`copy(dst, src)`** takes two slices of one element type, or a slice of bytes and a string. `copy_slice` and `copy_from_string`, the names of Odin for its two forms, are names of it. It copies the elements of the shorter count and gives that count. The bytes may overlap: the result is as if they went through a buffer. modus calls it 3,048 times.
 - **`mem_copy`, `mem_copy_non_overlapping`, `mem_zero`, `mem_zero_volatile`** take `rawptr` and a count of bytes. The two copies are one operation that keeps an overlap right. The IR has a move and a fill of a counted number of bytes, which the backend writes as `rep movsb` (backward when the destination is inside the source, past its start) and `rep stosb`. No pass removes a fill, so `mem_zero_volatile` needs no other form.
 - **`unaligned_load(p)`, `unaligned_store(p, v)`** are a read and a write through the pointer: x86-64 reads and writes at any address. A load of a value in memory is a copy.
 - **`count_ones`, `count_trailing_zeros`, `count_leading_zeros`, `byte_swap`** take an integer of up to 128 bits. They work on the bits of the type, so `count_trailing_zeros(x)` of 0 is the width. On 128 bits they work on each half of 64 bits. The lowering writes them with shifts, masks and products, because the x86-64 baseline has no `popcnt`, `lzcnt` or `tzcnt`.
@@ -146,6 +152,9 @@ These built-in procedures and intrinsics have the semantics of Odin.
 - **A polymorphic call gives a parameter of a plain type to its argument**: `record(file, .Records, index, Record)` finds the type of `.Records` in the parameter, checked in the file of the declaration.
 - **A slice compares with `nil`**: it is nil when it has no data or no element.
 - **`nil` is a default value** of a slice, a pointer or a union parameter.
+- **`nil` is the zero of an enumeration and of a bit set**, as in Odin: `return nil` for an error enumeration with `None = 0`. `(^u8)(nil)` converts `nil` to each type that has it.
+- **An element of a constant array at a constant index is a constant value**: a variable of the file can start with `{ELL[0], ELL[1]}`. The base is a literal or the name of a constant literal, not the bytes of a `#run`.
+- **`&u.(T)` of a union variable** is the address of the variant in the union, after the check of the tag that traps, as `u.(T)`.
 - **A local of the body takes the name of a parameter**: `x := x`.
 - **`f() or_return`** of a call whose one result is the error gives no value.
 - **The untyped constants of a ternary** take the type of the place when both fit it.

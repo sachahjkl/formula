@@ -1887,7 +1887,7 @@ static u32 lower_expression_inner(Lowerer *l, u32 node) {
             Entity_Kind kind = (Entity_Kind)program->entities.kinds[entity];
             if (kind == ENTITY_VARIABLE && entity_is_local(l, entity)) result = local_read(l, entity);
             else if (kind == ENTITY_VARIABLE || kind == ENTITY_CONSTANT) result = load_from(l, lower_address(l, node), program->node_types[node]);
-            else if (kind == ENTITY_PROCEDURE) result = value_new(l, IR_PROCEDURE, IR_64, program->entities.procedures[entity], IR_NO_VALUE, IR_NO_VALUE, 0);
+            else if (kind == ENTITY_PROCEDURE) result = value_new(l, IR_PROCEDURE, IR_64, named_procedure(program, node), IR_NO_VALUE, IR_NO_VALUE, 0);
             else lower_error(l, node, "this name gives no value");
             break;
         }
@@ -2081,6 +2081,9 @@ static u32 lower_expression(Lowerer *l, u32 node) {
         if (type_in_memory(types, to)) {
             result = slot_new(l, types->sizes[to], types->aligns[to]);
             emit(l, IR_ZERO, IR_VOID, result, IR_NO_VALUE, (u32)types->sizes[to]);
+        } else if (types->kinds[to] == KIND_ENUM || types->kinds[to] == KIND_BIT_SET) {
+            // The zero of an enumeration or a bit set, at its width.
+            result = constant(l, ir_type_of(types, to), 0);
         } else {
             result = constant(l, IR_64, 0);
         }
@@ -2112,6 +2115,18 @@ static u32 lower_expression(Lowerer *l, u32 node) {
 
 // u.(T): a trap when the union does not hold T. With holds, no trap: holds
 // gets whether it holds T, and the value is zero when it does not.
+// The code goes on where the condition holds, and traps where it does not.
+static void trap_unless(Lowerer *l, u32 condition) {
+    u32 fail = block_new(l);
+    u32 pass = block_new(l);
+    branch(l, condition, pass, fail);
+    seal_block(l, fail);
+    seal_block(l, pass);
+    l->block = fail;
+    emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+    l->block = pass;
+}
+
 static u32 lower_type_assertion(Lowerer *l, u32 node, u32 *holds) {
     Source *s = l->s;
     Types *types = l->types;
@@ -2141,16 +2156,26 @@ static u32 lower_type_assertion(Lowerer *l, u32 node, u32 *holds) {
                 result = emit(l, IR_SELECT, ir_type_of(types, variant), same, value, zero);
             }
         } else {
-            u32 fail = block_new(l);
-            u32 pass = block_new(l);
-            branch(l, same, pass, fail);
-            seal_block(l, fail);
-            seal_block(l, pass);
-            l->block = fail;
-            emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
-            l->block = pass;
+            trap_unless(l, same);
             result = load_from(l, address, variant);
         }
+    }
+    return result;
+}
+
+// &u.(T): the variant at the offset 0 of the union in place, after the
+// check of the tag that traps, as u.(T) does.
+static u32 type_assertion_address(Lowerer *l, u32 node) {
+    Types *types = l->types;
+    u32 operand = l->s->node_a[node];
+    u32 union_type = l->program->node_types[operand];
+    u32 variant = l->program->node_types[node];
+    u32 result = lower_address(l, operand);
+    if (union_has_tag(types, union_type)) {
+        u32 tag = union_tag(l, result, union_type);
+        u32 expected = constant(l, IR_64, variant_tag(types, union_type, variant));
+        u32 same = binary_value(l, IR_EQUAL, IR_U8, tag, expected, false);
+        trap_unless(l, same);
     }
     return result;
 }
@@ -2316,6 +2341,9 @@ static u32 lower_address(Lowerer *l, u32 node) {
     }
     case NODE_DEREFERENCE:
         result = lower_expression(l, s->node_a[node]);
+        break;
+    case NODE_TYPE_ASSERTION:
+        result = type_assertion_address(l, node);
         break;
     case NODE_SELECTOR: {
         u32 field = program->node_entities[node];
@@ -3444,6 +3472,19 @@ static u32 lower_call(Lowerer *l, u32 node) {
             count = kept;
         }
         u32 *nodes = ARENA_PUSH_ARRAY(scratch.arena, u32, parameter_count + 1);
+        u32 *values = ARENA_PUSH_ARRAY(scratch.arena, u32, parameter_count + 1);
+        // A call with several results as the one argument: its results are
+        // the first arguments, and the defaults follow them.
+        u32 first_default = count;
+        bool spread_results = count == 1 && s->node_kinds[passed[0]] == NODE_CALL && types->kinds[program->node_types[passed[0]]] == KIND_TUPLE;
+        if (spread_results) {
+            u32 inner = passed[0];
+            u32 inner_call = lower_expression(l, inner);
+            u32 inner_type = program->node_types[s->node_a[inner]];
+            first_default = types->field_counts[program->node_types[inner]];
+            for (u32 i = 0; i < first_default; i++) values[i] = call_result(l, inner_call, inner_type, i);
+            count = 0;
+        }
         for (u32 i = 0; i < count; i++) {
             u32 argument = passed[i];
             u32 index = i;
@@ -3457,7 +3498,6 @@ static u32 lower_call(Lowerer *l, u32 node) {
             nodes[index] = argument;
         }
         // The arguments run in the order of the source; the defaults after.
-        u32 *values = ARENA_PUSH_ARRAY(scratch.arena, u32, parameter_count + 1);
         for (u32 i = 0; i < count; i++) {
             u32 argument = passed[i];
             u32 index = i;
@@ -3468,7 +3508,7 @@ static u32 lower_call(Lowerer *l, u32 node) {
             }
             values[index] = lower_expression(l, nodes[index]);
         }
-        for (u32 p = count; p < parameter_count; p++) {
+        for (u32 p = first_default; p < parameter_count; p++) {
             bool given = false;
             for (u32 i = 0; i < count; i++) {
                 u32 argument = passed[i];
@@ -4684,7 +4724,19 @@ static void lower_return(Lowerer *l, u32 node) {
             }
         }
     } else {
-        for (u32 i = 0; i < count; i++) computed[i] = lower_expression(l, list_items(s, values)[i]);
+        // A call with several results gives the next ones.
+        u32 at = 0;
+        for (u32 i = 0; i < count; i++) {
+            u32 value_node = list_items(s, values)[i];
+            if (s->node_kinds[value_node] == NODE_CALL && types->kinds[program->node_types[value_node]] == KIND_TUPLE) {
+                u32 call = lower_expression(l, value_node);
+                u32 callee_type = program->node_types[s->node_a[value_node]];
+                u32 tuple = program->node_types[value_node];
+                for (u32 r = 0; r < types->field_counts[tuple]; r++) computed[at++] = call_result(l, call, callee_type, r);
+            } else {
+                computed[at++] = lower_expression(l, value_node);
+            }
+        }
     }
     return_values(l, computed);
     scratch_end(scratch);

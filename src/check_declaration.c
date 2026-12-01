@@ -382,7 +382,8 @@ static void universe_create(Checker *c) {
         {"ensure", BUILTIN_ASSERT}, {"ensure_contextless", BUILTIN_ASSERT}, {"assert_contextless", BUILTIN_ASSERT},
         {"panic_contextless", BUILTIN_PANIC},
         {"context_default", BUILTIN_CONTEXT_DEFAULT}, {"enum_valid", BUILTIN_ENUM_VALID}, {"typeid_of", BUILTIN_TYPEID_OF},
-        {"copy", BUILTIN_COPY},
+        // copy_slice and copy_from_string: the names of Odin for the two forms of copy.
+        {"copy", BUILTIN_COPY}, {"copy_slice", BUILTIN_COPY}, {"copy_from_string", BUILTIN_COPY},
     };
     for (u32 i = 0; i < COUNT_OF(builtins); i++) universe_add(c, ENTITY_BUILTIN, builtins[i].name, TYPE_INVALID, 0, builtins[i].builtin);
 }
@@ -605,9 +606,10 @@ u32 check_procedure_type(Checker *c, u32 node) {
     u8 call_form = CALL_FORM_DEFAULT;
     if (convention != 0) {
         Text text = token_text(s, convention);
-        if (text_equal(text, TEXT("\"c\""))) call_form = CALL_FORM_C;
+        // The names of Odin for System V on x86-64 are one form here.
+        if (text_equal(text, TEXT("\"c\"")) || text_equal(text, TEXT("\"cdecl\"")) || text_equal(text, TEXT("\"system\"")) || text_equal(text, TEXT("\"sysv\""))) call_form = CALL_FORM_C;
         else if (text_equal(text, TEXT("\"contextless\""))) call_form = CALL_FORM_CONTEXTLESS;
-        else if (!text_equal(text, TEXT("\"odin\""))) error_at(c, node, "this call form is unknown: formula knows \"c\" and \"contextless\"");
+        else if (!text_equal(text, TEXT("\"odin\""))) error_at(c, node, "this call form is unknown: formula knows \"odin\", \"contextless\", and \"c\" with its names \"cdecl\", \"system\" and \"sysv\"");
     }
     // Check the types first: a field type can be a procedure type, whose
     // own fields must not come between the fields of this one.
@@ -832,8 +834,10 @@ static u32 check_type_expression(Checker *c, u32 node, u32 named) {
         u32 count_node = s->node_a[node];
         if (count_node == 0) {
             error_at(c, node, "[?]T takes its count from a compound literal");
-        } else if ((s->node_kinds[count_node] == NODE_NAME || s->node_kinds[count_node] == NODE_SELECTOR) && check_expression(c, count_node, TYPE_INVALID).mode == MODE_TYPE) {
-            // [Enum]T: one element for each value from the least member to the greatest.
+        } else if ((s->node_kinds[count_node] == NODE_NAME || s->node_kinds[count_node] == NODE_SELECTOR || s->node_kinds[count_node] == NODE_POLYMORPHIC_TYPE) &&
+                   check_expression(c, count_node, TYPE_INVALID).mode == MODE_TYPE) {
+            // [Enum]T: one element for each value from the least member to the
+            // greatest. [$E]T in an instance: E names a type or a constant.
             u32 index_type = c->program->node_types[count_node];
             if (types->kinds[index_type] != KIND_ENUM || types->field_counts[index_type] == 0) {
                 error_with_type(c, count_node, "an array indexed by a type takes an enumeration with members, not", index_type);
@@ -987,6 +991,15 @@ bool constant_tree(Checker *c, u32 node) {
     } else if (s->node_kinds[node] == NODE_PROCEDURE || program->node_types[node] == TYPE_UNTYPED_NIL) {
         // A procedure literal is its address, which the image gives; nil is zero.
         result = true;
+    } else if (s->node_kinds[node] == NODE_INDEX) {
+        // An element of a constant array at a constant index: ELL[0].
+        u32 base = s->node_a[node];
+        u32 base_type = program->node_types[base];
+        Types *types = c->types;
+        bool plain = types->kinds[base_type] == KIND_ARRAY && types->bases[base_type] == 0;
+        // A base with the bytes of a constant (#run) has no literal to read.
+        bool literal = program->node_modes[base] != MODE_CONSTANT;
+        result = plain && literal && program->node_modes[s->node_b[node]] == MODE_CONSTANT && constant_tree(c, base);
     } else if (node_names_entity(program, node)) {
         u32 entity = program->node_entities[node];
         Entity_Kind kind = (Entity_Kind)program->entities.kinds[entity];

@@ -395,10 +395,37 @@ static void check_return(Checker *c, u32 node) {
         if (operand.mode != MODE_INVALID && (types->kinds[operand.type] != KIND_TUPLE || types->field_counts[operand.type] != result_count)) {
             error_at(c, node, "this return needs a value for each result");
         }
-    } else if (count != 0 && count != result_count) {
-        error_at(c, node, result_count == 0 ? "this procedure has no result, so its return gives no value" : "this return needs a value for each result");
+    } else if (count != 0 && result_count == 0) {
+        error_at(c, node, "this procedure has no result, so its return gives no value");
     } else {
-        for (u32 i = 0; i < count; i++) check_value_of_type(c, list_items(s, values)[i], types->field_types[first + i], "the value has the type");
+        // Each value gives the next result; a call with several results gives
+        // the next ones, as in Odin: return nil, f().
+        u32 at = 0;
+        bool ok = true;
+        for (u32 i = 0; i < count; i++) {
+            u32 value = list_items(s, values)[i];
+            u32 expected = at < result_count ? types->field_types[first + at] : TYPE_INVALID;
+            Operand operand = check_expression(c, value, expected);
+            if (operand.mode == MODE_INVALID) {
+                ok = false;
+                at++;
+            } else if (s->node_kinds[value] == NODE_CALL && operand.mode == MODE_VALUE && types->kinds[operand.type] == KIND_TUPLE) {
+                u32 tuple_first = types->field_firsts[operand.type];
+                for (u32 r = 0; r < types->field_counts[operand.type]; r++) {
+                    bool same = at < result_count && types->field_types[tuple_first + r] == types->field_types[first + at];
+                    if (!same && at < result_count && ok) {
+                        error_with_type(c, value, "a result of the call has another type than its result of the procedure:", types->field_types[tuple_first + r]);
+                        ok = false;
+                    }
+                    at++;
+                }
+            } else {
+                if (at < result_count && !convert_to(c, value, &operand, expected, "the value has the type")) ok = false;
+                at++;
+            }
+        }
+        // A bare return of named results gives their values.
+        if (count > 0 && at != result_count && ok) error_at(c, node, "this return needs a value for each result");
     }
 }
 
@@ -844,10 +871,19 @@ void check_statement(Checker *c, u32 node) {
             break;
         }
         Operand operand = check_expression(c, expression, TYPE_INVALID);
+        // #force_inline f() and #force_no_inline f() are calls, as in Odin.
+        u32 call = expression;
+        if (kind == NODE_TAGGED && s->node_kinds[s->node_a[expression]] == NODE_CALL) {
+            Text tag = token_text(s, s->node_tokens[expression]);
+            if (text_equal(tag, TEXT("force_inline")) || text_equal(tag, TEXT("force_no_inline"))) {
+                call = s->node_a[expression];
+                kind = NODE_CALL;
+            }
+        }
         if (kind == NODE_CALL && operand.mode == MODE_VALUE) {
-            u32 callee = s->node_a[expression];
+            u32 callee = s->node_a[call];
             u32 entity = node_names_entity(c->program, callee) ? c->program->node_entities[callee] : 0;
-            if (entity != 0 && (c->program->entities.flags[entity] & ENTITY_REQUIRE_RESULTS)) error_at(c, expression, "the procedure has @(require_results): use the results of this call");
+            if (entity != 0 && (c->program->entities.flags[entity] & ENTITY_REQUIRE_RESULTS)) error_at(c, call, "the procedure has @(require_results): use the results of this call");
         }
         if (kind != NODE_CALL && kind != NODE_DIRECTIVE && kind != NODE_OR_RETURN && kind != NODE_OR_BRANCH && operand.mode != MODE_INVALID) {
             error_at(c, expression, "this value is not used: a statement is a call, an assignment or a declaration");
