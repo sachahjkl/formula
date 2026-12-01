@@ -141,6 +141,8 @@ test :: proc(release: bool) -> bool {
 		}
 		if offset < len(a) || offset < len(b) {
 			fmt.eprintfln("formula: %s: the outputs of clang and chibicc differ at byte %d", path, offset)
+			fmt.eprintfln("clang (exit code, then output):\n%s", string(a))
+			fmt.eprintfln("chibicc (exit code, then output):\n%s", string(b))
 			return false
 		}
 	}
