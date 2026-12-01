@@ -20,13 +20,12 @@ The owner decided on 2026-12-01: the compiler is written in C first, and rewritt
 - **No variadic procedure**: the `va_list` of chibicc and of clang differ, and the compiler prints with one procedure for each kind of value.
 - **The system call and the entry are assembly** (`system_linux.s`): chibicc has no inline assembly.
 - **Atomics**: the compare-and-swap and the exchange that chibicc gives, behind `atomic.h`.
-- **No small record by value in a call with many arguments.** The chibicc build passed a record of two `u32` wrongly as an argument before two pointers, and the callee wrote through a broken pointer (2026-12-02, the halves of the integers of 128 bits). Such helpers take and give records through pointers. `formula test` finds a fault of this kind when a test file reaches the code.
 - **Speed without SIMD.** The lexer uses operations of 64-bit integers ([compiler_architecture.md](compiler_architecture.md), "The lexer and the parser").
 - **Two builds in the checks**: clang `-O2` (the fast compiler of the host) and chibicc (the compiler of the chain). Both must give the same bytes for each output of the test corpus.
 
 ## The pin of modus
 
-- **chibicc comes from modus.** The flake reads the commit of modus from `pins.lex` and builds the upstream source that `src/outside/chibicc/chibicc.nix` of modus names, with the patches of modus that keep the output of upstream: GNU assembly for a program of Linux (0002, 0006, 0007, 0008, 0009). The others make the assembly and the units of the module of modus, and 0004 needs a system file of that module. formula holds no copy of the patches of chibicc.
+- **chibicc comes from modus.** The flake reads the commit of modus from `pins.lex` and builds `src/outside/chibicc/chibicc_host.nix` of modus through `callPackage`: the upstream driver with the patches that modus chooses for a compiler of the host. formula holds no copy and no list of the patches of chibicc.
 - **modus is pinned as modus pins its inputs**, not as a flake input: `catalog.github.source(repository = "sachahjkl/modus", branch = "master")` in the `lexicon.lex` of formula, and its commit, Nix archive hash and tree in `pins.lex`, written by `modustool pins update`.
 - **The reader of the pins is a copy of `tools/modustool/pins/pins_reader.nix` of modus**, in `nix/pins_reader.nix`, as tack writes its resolver into each repository that it manages. Nobody edits the copy by hand. A check of the flake refuses it when it differs, byte for byte, from the reader in the pinned modus tree. A change of the pin of modus and the copy of its reader go in one commit.
 - **Refused: a second pin of modus or of its reader** (a hash in `flake.nix`, or a repository of its own for the reader). Two pins of one thing can disagree.

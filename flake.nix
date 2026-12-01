@@ -51,38 +51,10 @@
       '';
     });
 
-    # The chibicc of modus, the C compiler that the bootstrap chain of modus
-    # uses before formula (src/md/infrastructure/bootstrap.md): its source at
-    # the commit that modus pins, and the patches of modus that keep the
-    # output of upstream, GNU assembly for a program of Linux. The others
-    # (0001, 0003, 0005) make the assembly and the units of the module of
-    # modus, which the build of the host does not read, and 0004 records the
-    # place of an error for the system files of that module. It finds its headers
-    # in <folder of argv[0]>/include and runs itself again by argv[0] for each
-    # input, so the wrapper calls it by its full path.
-    chibiccOfModus = "${modus}/src/outside/chibicc";
-    chibicc = pkgs.stdenv.mkDerivation {
-      pname = "chibicc";
-      version = "0-unstable-modus";
-      inherit ((pkgs.callPackage "${chibiccOfModus}/chibicc.nix" {})) src;
-      patches = map (name: "${chibiccOfModus}/patches/${name}") [
-        "0002-reproducible-dates.patch"
-        "0006-a-long-double-is-a-double.patch"
-        "0007-static-assert.patch"
-        "0008-include-guard-nesting.patch"
-        "0009-class-of-an-argument.patch"
-      ];
-      nativeBuildInputs = [pkgs.makeWrapper];
-      buildFlags = ["chibicc"];
-      installPhase = ''
-        runHook preInstall
-        mkdir -p $out/bin $out/libexec/chibicc
-        cp chibicc $out/libexec/chibicc/chibicc
-        cp -r include $out/libexec/chibicc/include
-        makeWrapper $out/libexec/chibicc/chibicc $out/bin/chibicc
-        runHook postInstall
-      '';
-    };
+    # The chibicc of modus for the host, the C compiler that the bootstrap
+    # chain of modus uses before formula (src/md/infrastructure/bootstrap.md):
+    # modus builds it, with the patches that it chooses.
+    chibicc = pkgs.callPackage "${modus}/src/outside/chibicc/chibicc_host.nix" {};
 
     # The tools that the command build of tools/formula runs. The wrapped clang
     # adds the include folders of a C library and -nostdlibinc, which -nostdinc
