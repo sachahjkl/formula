@@ -23,7 +23,6 @@ Each step adds one capability to a compiler that works, and has the measures tha
 - **All of modus**: each module of `src` built by formula, and the machine tests of the full check pass on the image. Measure: in release mode, the measure runs of `modustool screenshots` at most 1.5 times the time of LLVM, with no missed frame budget. The tools of modus stay in Odin ([src/md/infrastructure/translator.md](src/md/infrastructure/translator.md), "The scope").
 - **The native chain**: the compiler as a module of modus, built by the chibicc of the chain; the image that it builds equals the image of the compiler built by clang ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)).
 - **Demand-driven checking**: only the declarations that the roots of the build reach are checked and generated, as Zig and Jai do. Measure: the time of a build of a program that imports a large source module and uses little of it.
-- **Vectors in xmm registers**: a `#simd` value as a value of 128 bits in the IR and in the interpreter, so a vector loop keeps its vectors in registers instead of memory, and the release mode uses SSE for 4 lanes too ([src/md/infrastructure/compiler_architecture.md](src/md/infrastructure/compiler_architecture.md), "Vectors and SSE").
 - **AVX-512 selection**, when a vector loop of modus measures a gain over AVX2.
 
 ## Maybe

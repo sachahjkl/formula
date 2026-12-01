@@ -767,6 +767,10 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
                 if (to != NULL && from != NULL) memmove(to, from, ir->c[v]);
                 break;
             }
+            case IR_VECTOR_LOAD: case IR_VECTOR_STORE: case IR_VECTOR_VALUE: case IR_VECTOR_EXTRACT: case IR_VECTOR_INSERT:
+                // The release mode makes them; a run runs the IR of the debug mode.
+                fault(in, "a vector value of the release mode in a run", procedure);
+                break;
             case IR_VECTOR: {
                 // The lanes one by one, as the scalar operations of the IR give them.
                 u8 *to = memory_at(in, (u64)x, 16, true, procedure);

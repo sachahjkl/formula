@@ -18,6 +18,7 @@ typedef enum Ir_Type {
     IR_64,
     IR_F32,           // a float: its bits in the low half of a word
     IR_F64,
+    IR_V128,          // a vector of 16 bytes: the release mode only, in an xmm register
 } Ir_Type;
 
 static inline bool ir_type_is_float(Ir_Type type) {
@@ -67,6 +68,12 @@ typedef enum Ir_Op {
     IR_MULTIPLY_HIGH, // a, b: words; the high word of their unsigned product of 128 bits
     IR_VECTOR,        // a: the destination; b, c: the operands: addresses of 16 bytes each;
                       // the type: the type of a lane; b2: the Vector_Op. An SSE operation
+    // The vectors as values, which only the release mode makes (vectors_promote):
+    IR_VECTOR_LOAD,   // a: the address; the 16 bytes there, of the type IR_V128
+    IR_VECTOR_STORE,  // a: the address; b: the vector
+    IR_VECTOR_VALUE,  // a, b: vectors; b2: the Vector_Op; c: the type of a lane
+    IR_VECTOR_EXTRACT,// a: the vector; c: the index of the lane; the type of the lane
+    IR_VECTOR_INSERT, // a: the vector; b: the value of the lane; c: its index
 } Ir_Op;
 
 // The operations of IR_VECTOR on each lane.
@@ -162,6 +169,9 @@ void lower_run(Arena *arena, Program *program, u32 expression, Ir *ir);
 void ir_resolve_operands(Ir *ir);
 // The passes of the release mode, in place.
 void optimize(Ir *ir);
+// The vectors of 16 bytes as values: the vector operations in value form,
+// and the slots that only vectors use ready for scalar replacement.
+void vectors_promote(Ir *ir);
 // The constants that cost more than an immediate (a float other than 0, an
 // integer past 32 bits) and that a loop reads: one copy in the entry, which
 // the loop reads from a register. After the last folding, which would undo it.

@@ -423,7 +423,8 @@ static bool has_effect(Ir_Op op) {
     return op == IR_STORE || op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_RETURN || op == IR_JUMP || op == IR_BRANCH ||
            op == IR_TRAP || op == IR_COPY || op == IR_ZERO || op == IR_BOUNDS || op == IR_ATOMIC || op == IR_FENCE ||
            op == IR_SYSCALL || op == IR_HOST || op == IR_SET_CONTEXT || op == IR_BREAKPOINT || op == IR_CYCLES || op == IR_CPUID ||
-           op == IR_LOAD || op == IR_DIVIDE || op == IR_REMAINDER || op == IR_PARAMETER || op == IR_VECTOR;
+           op == IR_LOAD || op == IR_DIVIDE || op == IR_REMAINDER || op == IR_PARAMETER || op == IR_VECTOR ||
+           op == IR_VECTOR_LOAD || op == IR_VECTOR_STORE;
 }
 
 // The values that nothing uses go, from the instructions with an effect back.
@@ -529,7 +530,7 @@ static bool slot_offset(Ir *ir, u32 slot, u32 address, u64 *offset) {
 }
 
 static u64 ir_size(Ir_Type type) {
-    return type == IR_S8 || type == IR_U8 ? 1 : type == IR_S16 || type == IR_U16 ? 2 : type == IR_S32 || type == IR_U32 || type == IR_F32 ? 4 : 8;
+    return type == IR_V128 ? 16 : type == IR_S8 || type == IR_U8 ? 1 : type == IR_S16 || type == IR_U16 ? 2 : type == IR_S32 || type == IR_U32 || type == IR_F32 ? 4 : 8;
 }
 
 // The fields of a slot that can become values, or false when an address
@@ -546,9 +547,10 @@ static bool promotable(Ir *ir, u32 slot, Promotion *p) {
             u64 offset;
             bool address_of_slot = op == IR_ADD && operand(ir, ir->a[v]) == slot && is_constant(ir, operand(ir, ir->b[v]));
             if (address_of_slot) continue;
-            if ((op == IR_LOAD || op == IR_STORE) && slot_offset(ir, slot, ir->a[v], &offset)) {
-                Ir_Type type = op == IR_LOAD ? (Ir_Type)ir->types[v] : (Ir_Type)ir->types[operand(ir, ir->b[v])];
-                if (op == IR_STORE && (operand(ir, ir->b[v]) == slot)) result = false;
+            if ((op == IR_LOAD || op == IR_STORE || op == IR_VECTOR_LOAD || op == IR_VECTOR_STORE) && slot_offset(ir, slot, ir->a[v], &offset)) {
+                bool reads = op == IR_LOAD || op == IR_VECTOR_LOAD;
+                Ir_Type type = reads ? (Ir_Type)ir->types[v] : (Ir_Type)ir->types[operand(ir, ir->b[v])];
+                if (!reads && (operand(ir, ir->b[v]) == slot)) result = false;
                 u32 found = FIELDS_MOST;
                 for (u32 f = 0; f < p->field_count && result; f++) {
                     bool overlap = offset < p->offsets[f] + ir_size((Ir_Type)p->types[f]) && p->offsets[f] < offset + ir_size(type);
@@ -565,7 +567,7 @@ static bool promotable(Ir *ir, u32 slot, Promotion *p) {
                     }
                 }
                 // The stored value may not be an address of the slot.
-                if (op == IR_STORE) {
+                if (!reads) {
                     u64 ignored;
                     if (slot_offset(ir, slot, ir->b[v], &ignored)) result = false;
                 }
@@ -654,7 +656,7 @@ static bool promote(Ir *ir, u32 slot, Arena *scratch) {
                 u32 v = list->items[k];
                 Ir_Op op = (Ir_Op)ir->ops[v];
                 u64 offset;
-                if (op == IR_STORE && slot_offset(ir, slot, ir->a[v], &offset)) {
+                if ((op == IR_STORE || op == IR_VECTOR_STORE) && slot_offset(ir, slot, ir->a[v], &offset)) {
                     u32 value = operand(ir, ir->b[v]);
                     u32 f = field_of(&p, offset, (Ir_Type)ir->types[value]);
                     p.end[f * ir->block_count + block] = value + 1;
@@ -675,14 +677,14 @@ static bool promote(Ir *ir, u32 slot, Arena *scratch) {
                 u32 v = list->items[k];
                 Ir_Op op = (Ir_Op)ir->ops[v];
                 u64 offset;
-                if (op == IR_STORE && slot_offset(ir, slot, ir->a[v], &offset)) {
+                if ((op == IR_STORE || op == IR_VECTOR_STORE) && slot_offset(ir, slot, ir->a[v], &offset)) {
                     u32 value = operand(ir, ir->b[v]);
                     current[field_of(&p, offset, (Ir_Type)ir->types[value])] = value;
                     ir->ops[v] = IR_NOP;
                 } else if (op == IR_ZERO && operand(ir, ir->a[v]) == slot) {
                     for (u32 f = 0; f < p.field_count; f++) current[f] = p.end[f * ir->block_count + block] - 1;
                     ir->ops[v] = IR_NOP;
-                } else if (op == IR_LOAD && slot_offset(ir, slot, ir->a[v], &offset)) {
+                } else if ((op == IR_LOAD || op == IR_VECTOR_LOAD) && slot_offset(ir, slot, ir->a[v], &offset)) {
                     u32 f = field_of(&p, offset, (Ir_Type)ir->types[v]);
                     u32 value = current[f] != IR_NO_VALUE ? current[f] : promotion_entry(&p, f, block);
                     // The list may have grown with phis: find the load again.
@@ -799,6 +801,14 @@ static void nops_remove(Ir *ir) {
 
 void optimize(Ir *ir) {
     Temp scratch = scratch_begin(&ir->arena, 1);
+    // The addresses of fields and lanes fold to slot + constant first, so
+    // that the promotions see them.
+    bool folded = true;
+    for (u32 round = 0; round < ROUNDS_MOST && folded; round++) {
+        folded = fold(ir);
+        nops_remove(ir);
+    }
+    vectors_promote(ir);
     scalar_replace(ir, scratch.arena);
     bool changed = true;
     for (u32 round = 0; round < ROUNDS_MOST && changed; round++) {
@@ -976,6 +986,141 @@ void compares_sink(Ir *ir) {
             if (sinkable && at + 1 < k) {
                 for (u32 j = at; j + 1 < k; j++) list->items[j] = list->items[j + 1];
                 list->items[k - 1] = compare;
+            }
+        }
+    }
+    scratch_end(scratch);
+}
+
+// The vectors of 16 bytes as values. First each SSE operation of memory to
+// memory becomes its value form: the loads of its operands, the operation,
+// the store of the result. Then a slot of 16 bytes that only vectors use
+// (whole loads and stores, copies of 16 bytes, its zeroing, the loads and
+// stores of its lanes) has each use as a load or a store of the whole: a
+// lane read is an extract of a load, a lane write a load, an insert and a
+// store. Scalar replacement then makes the slot values of IR_V128, one field
+// at offset 0, which the backend keeps in xmm registers.
+
+static u32 vector_emit(Ir *ir, U32_Array *out, Ir_Op op, Ir_Type type, u32 block, u32 a, u32 b, u32 c, u8 b2) {
+    u32 result = value_append(ir, op, type, block);
+    ir->a[result] = a;
+    ir->b[result] = b;
+    ir->c[result] = c;
+    ir->b2[result] = b2;
+    u32_array_push(ir->arena, out, result);
+    return result;
+}
+
+// Whether every use of the slot is one that the second step rewrites.
+static bool vector_slot(Ir *ir, u32 slot) {
+    bool result = ir->a[slot] == 16;
+    u32 operands[512];
+    for (u32 block = 0; block < ir->block_count && result; block++) {
+        U32_Array *list = &ir->block_instructions[block];
+        for (u32 k = 0; k < list->count && result; k++) {
+            u32 v = list->items[k];
+            Ir_Op op = (Ir_Op)ir->ops[v];
+            u64 offset;
+            bool address = op == IR_ADD && operand(ir, ir->a[v]) == slot && is_constant(ir, operand(ir, ir->b[v]));
+            if (address) continue;
+            if ((op == IR_VECTOR_LOAD || op == IR_VECTOR_STORE) && operand(ir, ir->a[v]) == slot) {
+                if (op == IR_VECTOR_STORE && slot_offset(ir, slot, ir->b[v], &offset)) result = false;
+                continue;
+            }
+            if ((op == IR_COPY && ir->c[v] == 16) && (operand(ir, ir->a[v]) == slot || operand(ir, ir->b[v]) == slot)) continue;
+            if (op == IR_ZERO && operand(ir, ir->a[v]) == slot && ir->c[v] == 16) continue;
+            if ((op == IR_LOAD || op == IR_STORE) && slot_offset(ir, slot, ir->a[v], &offset)) {
+                Ir_Type type = op == IR_LOAD ? (Ir_Type)ir->types[v] : (Ir_Type)ir->types[operand(ir, ir->b[v])];
+                u64 size = ir_size(type);
+                if (type == IR_V128 || offset % size != 0 || offset + size > 16) result = false;
+                if (op == IR_STORE && slot_offset(ir, slot, ir->b[v], &offset)) result = false;
+                continue;
+            }
+            u32 count = operands_of(ir, v, operands, 512);
+            for (u32 i = 0; i < count && result; i++) {
+                if (slot_offset(ir, slot, operands[i], &offset)) result = false;
+            }
+        }
+    }
+    return result;
+}
+
+void vectors_promote(Ir *ir) {
+    Temp scratch = scratch_begin(&ir->arena, 1);
+    // The first step: the SSE operations in value form.
+    bool any = false;
+    for (u32 block = 0; block < ir->block_count; block++) {
+        U32_Array *list = &ir->block_instructions[block];
+        U32_Array out = {0};
+        bool changed = false;
+        for (u32 k = 0; k < list->count; k++) {
+            u32 v = list->items[k];
+            if (ir->ops[v] == IR_VECTOR) {
+                u32 left = vector_emit(ir, &out, IR_VECTOR_LOAD, IR_V128, block, operand(ir, ir->b[v]), IR_NO_VALUE, IR_NO_VALUE, 0);
+                u32 right = vector_emit(ir, &out, IR_VECTOR_LOAD, IR_V128, block, operand(ir, ir->c[v]), IR_NO_VALUE, IR_NO_VALUE, 0);
+                u32 value = vector_emit(ir, &out, IR_VECTOR_VALUE, IR_V128, block, left, right, ir->types[v], ir->b2[v]);
+                vector_emit(ir, &out, IR_VECTOR_STORE, IR_VOID, block, operand(ir, ir->a[v]), value, IR_NO_VALUE, 0);
+                ir->ops[v] = IR_NOP;
+                ir->replacements[v] = IR_NO_VALUE;
+                changed = true;
+                any = true;
+            } else {
+                u32_array_push(scratch.arena, &out, v);
+            }
+            list = &ir->block_instructions[block];
+        }
+        if (changed) {
+            list->count = 0;
+            for (u32 k = 0; k < out.count; k++) u32_array_push(ir->arena, list, out.items[k]);
+        }
+    }
+    // The second step: the uses of each slot of vectors as whole loads and stores.
+    u32 slots = ir->count;
+    for (u32 slot = 0; slot < slots && any; slot++) {
+        if (ir->ops[slot] != IR_SLOT || !vector_slot(ir, slot)) continue;
+        for (u32 block = 0; block < ir->block_count; block++) {
+            U32_Array *list = &ir->block_instructions[block];
+            U32_Array out = {0};
+            bool changed = false;
+            for (u32 k = 0; k < list->count; k++) {
+                u32 v = list->items[k];
+                Ir_Op op = (Ir_Op)ir->ops[v];
+                u64 offset;
+                bool done = true;
+                if (op == IR_COPY && ir->c[v] == 16 && (operand(ir, ir->a[v]) == slot || operand(ir, ir->b[v]) == slot)) {
+                    u32 value = vector_emit(ir, &out, IR_VECTOR_LOAD, IR_V128, block, operand(ir, ir->b[v]), IR_NO_VALUE, IR_NO_VALUE, 0);
+                    vector_emit(ir, &out, IR_VECTOR_STORE, IR_VOID, block, operand(ir, ir->a[v]), value, IR_NO_VALUE, 0);
+                } else if (op == IR_ZERO && operand(ir, ir->a[v]) == slot) {
+                    u32 zero = value_append(ir, IR_CONSTANT, IR_V128, block);
+                    vector_emit(ir, &out, IR_VECTOR_STORE, IR_VOID, block, slot, zero, IR_NO_VALUE, 0);
+                } else if (op == IR_LOAD && slot_offset(ir, slot, ir->a[v], &offset)) {
+                    u32 whole = vector_emit(ir, &out, IR_VECTOR_LOAD, IR_V128, block, slot, IR_NO_VALUE, IR_NO_VALUE, 0);
+                    // The load becomes the extract, so its uses read the lane.
+                    ir->ops[v] = IR_VECTOR_EXTRACT;
+                    ir->a[v] = whole;
+                    ir->b[v] = IR_NO_VALUE;
+                    ir->c[v] = (u32)(offset / ir_size((Ir_Type)ir->types[v]));
+                    u32_array_push(scratch.arena, &out, v);
+                } else if (op == IR_STORE && slot_offset(ir, slot, ir->a[v], &offset)) {
+                    u32 value = operand(ir, ir->b[v]);
+                    u32 whole = vector_emit(ir, &out, IR_VECTOR_LOAD, IR_V128, block, slot, IR_NO_VALUE, IR_NO_VALUE, 0);
+                    u32 lane = (u32)(offset / ir_size((Ir_Type)ir->types[value]));
+                    u32 inserted = vector_emit(ir, &out, IR_VECTOR_INSERT, IR_V128, block, whole, value, lane, 0);
+                    vector_emit(ir, &out, IR_VECTOR_STORE, IR_VOID, block, slot, inserted, IR_NO_VALUE, 0);
+                } else {
+                    done = false;
+                    u32_array_push(scratch.arena, &out, v);
+                }
+                if (done && op != IR_LOAD) {
+                    ir->ops[v] = IR_NOP;
+                    ir->replacements[v] = IR_NO_VALUE;
+                }
+                if (done) changed = true;
+                list = &ir->block_instructions[block];
+            }
+            if (changed) {
+                list->count = 0;
+                for (u32 k = 0; k < out.count; k++) u32_array_push(ir->arena, list, out.items[k]);
             }
         }
     }

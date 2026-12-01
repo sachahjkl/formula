@@ -71,6 +71,7 @@ typedef struct Generator {
     U32_Array failures;  // pairs: the place of the rel32 of a jae, the bounds check
     u8 fused_condition;
     u32 fused_select;    // a select that the comparison before it already made
+    i32 vector_scratch;  // 16 bytes of the frame for the lanes of a vector, or 0
 
     u32 *block_offsets;  // in the code
     Patch *patches;
@@ -273,6 +274,85 @@ static void sse_memory_at(Emitter *e, u8 prefix, u8 opcode, u8 xmm, u8 base, i32
 
 static void sse_memory(Emitter *e, u8 prefix, u8 opcode, u8 xmm, u8 base) {
     sse_memory_at(e, prefix, opcode, xmm, base, 0);
+}
+
+// A vector of 16 bytes into xmm n, from its place: its register, 16 bytes of
+// the frame, or the constant 0 (pxor).
+static void sse_registers(Emitter *e, u8 prefix, u8 opcode, u8 destination, u8 source);
+
+static u64 ir_type_size(Ir_Type type) {
+    return type == IR_S8 || type == IR_U8 ? 1 : type == IR_S16 || type == IR_U16 ? 2 : type == IR_S32 || type == IR_U32 || type == IR_F32 ? 4 : type == IR_V128 ? 16 : 8;
+}
+
+// The prefix and the opcode of SSE2 for a vector operation on lanes of a type.
+static u8 vector_prefix(Ir_Type lane) {
+    return lane == IR_F32 ? 0 : 0x66;
+}
+
+static u8 vector_opcode(Ir_Type lane, Vector_Op operation) {
+    u8 result = 0;
+    if (lane == IR_F32 || lane == IR_F64) {
+        static const u8 float_opcodes[] = {0x58, 0x5C, 0x59, 0x5E};
+        result = float_opcodes[operation];
+    } else {
+        u32 size = lane == IR_S8 || lane == IR_U8 ? 0 : lane == IR_S16 || lane == IR_U16 ? 1 : lane == IR_S32 || lane == IR_U32 ? 2 : 3;
+        static const u8 add_opcodes[] = {0xFC, 0xFD, 0xFE, 0xD4};
+        static const u8 subtract_opcodes[] = {0xF8, 0xF9, 0xFA, 0xFB};
+        switch (operation) {
+        case VECTOR_ADD: result = add_opcodes[size]; break;
+        case VECTOR_SUBTRACT: result = subtract_opcodes[size]; break;
+        case VECTOR_MULTIPLY: result = 0xD5; break; // pmullw: the lowering keeps it to 16-bit lanes
+        case VECTOR_AND: result = 0xDB; break;
+        case VECTOR_OR: result = 0xEB; break;
+        case VECTOR_XOR: result = 0xEF; break;
+        case VECTOR_AND_NOT: result = 0xDF; break;
+        default: break;
+        }
+    }
+    return result;
+}
+
+static void vector_from(Generator *g, u8 xmm, Location location, bool zero) {
+    Emitter *e = g->e;
+    if (zero) {
+        sse_registers(e, 0x66, 0xEF, xmm, xmm);
+    } else if (is_xmm(location.reg)) {
+        if (location.reg - XMM0 != xmm) {
+            rex(e, false, xmm, 0, (u8)(location.reg - XMM0), false);
+            emit(e, 0x0F);
+            emit(e, 0x28); // movaps
+            emit(e, (u8)(0xC0 | ((xmm & 7) << 3) | ((location.reg - XMM0) & 7)));
+        }
+    } else {
+        sse_memory_at(e, 0xF3, 0x6F, xmm, RBP, location.offset); // movdqu
+    }
+}
+
+static void vector_to(Generator *g, Location location, u8 xmm) {
+    Emitter *e = g->e;
+    if (is_xmm(location.reg)) {
+        if (location.reg - XMM0 != xmm) {
+            rex(e, false, (u8)(location.reg - XMM0), 0, xmm, false);
+            emit(e, 0x0F);
+            emit(e, 0x28);
+            emit(e, (u8)(0xC0 | (((location.reg - XMM0) & 7) << 3) | (xmm & 7)));
+        }
+    } else if (location.offset != 0) {
+        sse_memory_at(e, 0xF3, 0x7F, xmm, RBP, location.offset);
+    }
+}
+
+static void vector_load(Generator *g, u8 xmm, u32 value) {
+    vector_from(g, xmm, g->locations[value], g->ir->ops[value] == IR_CONSTANT);
+}
+
+// The xmm register of a vector operand: its own, or xmm n loaded with it.
+static u8 vector_operand(Generator *g, u32 value, u8 xmm) {
+    u8 result = xmm;
+    Location location = g->locations[value];
+    if (g->ir->ops[value] != IR_CONSTANT && is_xmm(location.reg)) result = (u8)(location.reg - XMM0);
+    else vector_load(g, xmm, value);
+    return result;
 }
 
 static void sse_registers(Emitter *e, u8 prefix, u8 opcode, u8 destination, u8 source) {
@@ -816,6 +896,57 @@ static void emit_atomic(Generator *g, u32 v) {
     }
 }
 
+// The moves of the vector phis of a target, all at once: a move waits while
+// another one still reads its destination; a cycle breaks through xmm1.
+// Vectors never meet the general registers, so these moves come before the
+// others and touch none of their places.
+static void vector_moves(Generator *g, U32_Array *instructions, u32 index) {
+    Ir *ir = g->ir;
+    Location destinations[64];
+    Location sources[64];
+    bool zeros[64];
+    bool done[64];
+    u32 count = 0;
+    for (u32 i = 0; i < instructions->count && ir->ops[instructions->items[i]] == IR_PHI && count < 64; i++) {
+        u32 phi = instructions->items[i];
+        if (ir->types[phi] != IR_V128 || (g->locations[phi].reg == NO_REGISTER && g->locations[phi].offset == 0)) continue;
+        u32 value = ir->extra.items[ir->c[phi] + 1 + index];
+        destinations[count] = g->locations[phi];
+        sources[count] = g->locations[value];
+        zeros[count] = ir->ops[value] == IR_CONSTANT;
+        done[count] = !zeros[count] && location_equal(destinations[count], sources[count]);
+        count++;
+    }
+    u32 remaining = 0;
+    for (u32 i = 0; i < count; i++) remaining += done[i] ? 0 : 1;
+    while (remaining > 0) {
+        bool progress = false;
+        for (u32 i = 0; i < count; i++) {
+            if (done[i]) continue;
+            bool blocked = false;
+            for (u32 j = 0; j < count && !blocked; j++) {
+                if (j != i && !done[j] && !zeros[j] && location_equal(sources[j], destinations[i])) blocked = true;
+            }
+            if (!blocked) {
+                vector_from(g, 0, sources[i], zeros[i]);
+                vector_to(g, destinations[i], 0);
+                done[i] = true;
+                remaining--;
+                progress = true;
+            }
+        }
+        if (!progress) {
+            u32 i = 0;
+            while (done[i]) i++;
+            Location held = sources[i];
+            vector_from(g, 1, held, false);
+            for (u32 j = 0; j < count; j++) {
+                if (!done[j] && !zeros[j] && location_equal(sources[j], held)) sources[j] = (Location){XMM0 + 1, 0};
+            }
+        }
+    }
+}
+
 static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     Ir *ir = g->ir;
     Emitter *e = g->e;
@@ -949,6 +1080,45 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         store_value(g, v, d);
         break;
     }
+    case IR_VECTOR_LOAD:
+        load_value(g, RAX, ir->a[v]);
+        sse_memory(e, 0xF3, 0x6F, 0, RAX);
+        vector_to(g, g->locations[v], 0);
+        break;
+    case IR_VECTOR_STORE:
+        load_value(g, RAX, ir->a[v]);
+        sse_memory(e, 0xF3, 0x7F, vector_operand(g, ir->b[v], 0), RAX);
+        break;
+    case IR_VECTOR_VALUE: {
+        // xmm0 = a, then the operation with b; pandn gives ~xmm0 & b: a &~ b
+        // loads b into xmm0.
+        Vector_Op operation = (Vector_Op)ir->b2[v];
+        bool swap = operation == VECTOR_AND_NOT;
+        vector_load(g, 0, swap ? ir->b[v] : ir->a[v]);
+        u8 source = vector_operand(g, swap ? ir->a[v] : ir->b[v], 1);
+        sse_registers(e, vector_prefix((Ir_Type)ir->c[v]), vector_opcode((Ir_Type)ir->c[v], operation), 0, source);
+        vector_to(g, g->locations[v], 0);
+        break;
+    }
+    case IR_VECTOR_EXTRACT: {
+        // Through 16 bytes of the frame: SSE2 has no extract of each width.
+        u64 size = ir_type_size(type);
+        sse_memory_at(e, 0xF3, 0x7F, vector_operand(g, ir->a[v], 0), RBP, g->vector_scratch);
+        memory_move(e, true, (u32)size, RAX, RBP, g->vector_scratch + (i32)(ir->c[v] * size));
+        canonical(e, RAX, size == 1 ? (type == IR_S8 ? IR_S8 : IR_U8) : size == 2 ? (type == IR_S16 ? IR_S16 : IR_U16) : type);
+        store_value(g, v, RAX);
+        break;
+    }
+    case IR_VECTOR_INSERT: {
+        Ir_Type lane_type = (Ir_Type)ir->types[ir->b[v]];
+        u64 size = ir_type_size(lane_type);
+        sse_memory_at(e, 0xF3, 0x7F, vector_operand(g, ir->a[v], 0), RBP, g->vector_scratch);
+        load_value(g, RAX, ir->b[v]);
+        memory_move(e, false, (u32)size, RAX, RBP, g->vector_scratch + (i32)(ir->c[v] * size));
+        sse_memory_at(e, 0xF3, 0x6F, 0, RBP, g->vector_scratch);
+        vector_to(g, g->locations[v], 0);
+        break;
+    }
     case IR_VECTOR: {
         // movdqu xmm0, [b]; movdqu xmm1, [c]; the operation; movdqu [a], xmm0.
         // pandn gives ~xmm0 & xmm1: a &~ b loads b first.
@@ -958,27 +1128,8 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         load_value(g, RCX, swap ? ir->b[v] : ir->c[v]);
         sse_memory(e, 0xF3, 0x6F, 0, RAX);
         sse_memory(e, 0xF3, 0x6F, 1, RCX);
-        u8 prefix = 0x66;
-        u8 opcode = 0;
-        if (type == IR_F32 || type == IR_F64) {
-            static const u8 float_opcodes[] = {0x58, 0x5C, 0x59, 0x5E};
-            prefix = type == IR_F64 ? 0x66 : 0;
-            opcode = float_opcodes[operation];
-        } else {
-            u32 size = type == IR_S8 || type == IR_U8 ? 0 : type == IR_S16 || type == IR_U16 ? 1 : type == IR_S32 || type == IR_U32 ? 2 : 3;
-            static const u8 add_opcodes[] = {0xFC, 0xFD, 0xFE, 0xD4};
-            static const u8 subtract_opcodes[] = {0xF8, 0xF9, 0xFA, 0xFB};
-            switch (operation) {
-            case VECTOR_ADD: opcode = add_opcodes[size]; break;
-            case VECTOR_SUBTRACT: opcode = subtract_opcodes[size]; break;
-            case VECTOR_MULTIPLY: opcode = 0xD5; break; // pmullw: the lowering keeps it to 16-bit lanes
-            case VECTOR_AND: opcode = 0xDB; break;
-            case VECTOR_OR: opcode = 0xEB; break;
-            case VECTOR_XOR: opcode = 0xEF; break;
-            case VECTOR_AND_NOT: opcode = 0xDF; break;
-            default: break;
-            }
-        }
+        u8 prefix = vector_prefix(type);
+        u8 opcode = vector_opcode(type, operation);
         sse_registers(e, prefix, opcode, 0, 1);
         load_value(g, RAX, ir->a[v]);
         sse_memory(e, 0xF3, 0x7F, 0, RAX);
@@ -1281,9 +1432,11 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         Temp scratch = scratch_begin(&g->arena, 1);
         Move *moves = ARENA_PUSH_ARRAY(scratch.arena, Move, instructions->count + 1);
         u32 count = 0;
+        vector_moves(g, instructions, index);
         for (u32 i = 0; i < instructions->count && ir->ops[instructions->items[i]] == IR_PHI; i++) {
             u32 phi = instructions->items[i];
             if (g->locations[phi].reg == NO_REGISTER && g->locations[phi].offset == 0) continue;
+            if (ir->types[phi] == IR_V128) continue;
             moves[count].destination = g->locations[phi];
             moves[count].value = ir->extra.items[ir->c[phi] + 1 + index];
             moves[count].from_reg = NO_REGISTER;
@@ -1385,7 +1538,7 @@ static bool has_location(Ir *ir, u32 v) {
     Ir_Op op = (Ir_Op)ir->ops[v];
     return op != IR_NOP && op != IR_CONSTANT && op != IR_SLOT && op != IR_DATA && op != IR_PROCEDURE && op != IR_STORE && op != IR_JUMP &&
            op != IR_BRANCH && op != IR_RETURN && op != IR_TRAP && op != IR_COPY && op != IR_ZERO && op != IR_BOUNDS && op != IR_SET_CONTEXT &&
-           op != IR_FENCE && op != IR_BREAKPOINT && op != IR_VECTOR;
+           op != IR_FENCE && op != IR_BREAKPOINT && op != IR_VECTOR && op != IR_VECTOR_STORE;
 }
 
 // Calls f for each value operand of the instruction.
@@ -1405,7 +1558,9 @@ static bool has_location(Ir *ir, u32 v) {
             operands_[0] = (ir)->a[v]; break;                                                          \
         case IR_SELECT: case IR_ATOMIC: case IR_VECTOR:                                                \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; operands_[2] = (ir)->c[v]; break;    \
-        case IR_CPUID: operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; break;                     \
+        case IR_CPUID: case IR_VECTOR_STORE: case IR_VECTOR_VALUE: case IR_VECTOR_INSERT:              \
+            operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; break;                               \
+        case IR_VECTOR_LOAD: case IR_VECTOR_EXTRACT: operands_[0] = (ir)->a[v]; break;                 \
         case IR_RESULT: operands_[0] = (ir)->a[v]; break;                                              \
         case IR_CALL: case IR_RETURN: case IR_SYSCALL: case IR_HOST: list_ = (ir)->c[v]; break;       \
         case IR_CALL_INDIRECT: operands_[0] = (ir)->a[v]; list_ = (ir)->c[v]; break;                    \
@@ -1718,7 +1873,9 @@ static void allocate(Generator *g) {
         // A float that no call crosses takes xmm8 to xmm15: no argument goes
         // there, so the moves of a call never write over a source. Each xmm
         // register is caller-saved, so a float that a call crosses lives in the frame.
-        bool is_float = ir_type_is_float((Ir_Type)ir->types[v]);
+        // A vector of 16 bytes goes where a float goes, or to 16 bytes of the frame.
+        bool is_vector = ir->types[v] == IR_V128;
+        bool is_float = ir_type_is_float((Ir_Type)ir->types[v]) || is_vector;
         if (is_float && !crosses) {
             for (u8 k = 8; k < 16 && chosen == NO_REGISTER; k++) {
                 if (holder[XMM0 + k] == IR_NO_VALUE) chosen = (u8)(XMM0 + k);
@@ -1753,7 +1910,7 @@ static void allocate(Generator *g) {
             g->locations[v].reg = chosen;
         } else {
             // No register: the value lives in the frame.
-            spill_offset += 8;
+            spill_offset += is_vector ? 16 : 8;
             g->locations[v].offset = -(i32)spill_offset;
         }
     }
@@ -1764,6 +1921,14 @@ static void allocate(Generator *g) {
     // The slots sit below the saved registers.
     for (u32 v = 0; v < n; v++) {
         if (g->locations[v].reg == NO_REGISTER && g->locations[v].offset != 0) g->locations[v].offset -= (i32)(8 * g->saved_count);
+    }
+    // The scratch of the lanes of the vectors.
+    g->vector_scratch = 0;
+    for (u32 v = 0; v < n && g->vector_scratch == 0; v++) {
+        if (ir->types[v] == IR_V128) {
+            spill_offset += 16;
+            g->vector_scratch = -(i32)(spill_offset + 8 * g->saved_count);
+        }
     }
     // The frame keeps rsp on 16 bytes at each call.
     u32 frame = spill_offset;

@@ -1182,12 +1182,10 @@ static bool vector_sse(Lowerer *l, Token_Kind op, u32 vector, Vector_Op *operati
     return result;
 }
 
-// Whether the operations of a vector type go to SSE: 16 bytes, and in the
-// release mode more than 4 lanes.
+// Whether the operations of a vector type go to SSE: 16 bytes. The release
+// mode keeps the vectors in xmm registers (vectors_promote).
 static bool vector_in_sse(Lowerer *l, u32 vector) {
-    const Compile_Options *options = l->program->source.options;
-    bool release = options != NULL && options->release;
-    return l->types->sizes[vector] == 16 && !(release && l->types->counts[vector] <= 4);
+    return l->types->sizes[vector] == 16;
 }
 
 // A #simd literal whose lanes are all constants: its bytes in rodata, so a
