@@ -98,6 +98,9 @@ typedef struct Generator {
     // The release mode: a load that only the comparison after it reads is the
     // memory operand of that cmp, and writes no register; NULL in debug.
     u8 *folded_loads;
+    // The release mode: the values whose register another value shares
+    // (register_shared, registers_coalesce); NULL in debug.
+    u8 *lenders;
     u32 fused;           // a comparison whose flags the next branch reads
     U32_Array failures;  // pairs: the place of the rel32 of a jae, the bounds check
     u8 fused_condition;
@@ -1326,8 +1329,12 @@ static u32 terminator_of(Ir *ir, u32 block);
 
 // Whether the block is only a test after its phis: a branch, after an
 // integer comparison or alone, and no load or store of a split value at its
-// start. A jump to it can run the test in its own place.
-static bool test_block(Generator *g, u32 block, u32 *compare) {
+// start. A jump to it can run the test in its own place. A load that the
+// comparison reads may come first (*load), when its address is a phi of the
+// block or a value from before it, and the comparison reads it from memory,
+// or its interval holds the jump: then no other value holds its register
+// there, and the load writes the value that the block would.
+static bool test_block(Generator *g, u32 block, u32 *compare, u32 *load_out, u32 jump) {
     Ir *ir = g->ir;
     U32_Array *list = &ir->block_instructions[block];
     u32 first = 0;
@@ -1338,15 +1345,19 @@ static bool test_block(Generator *g, u32 block, u32 *compare) {
     }
     u32 rest = list->count - first;
     u32 branch = terminator_of(ir, block);
-    // A load that the comparison reads as its memory operand comes with it,
-    // when its address is a phi of the block or a value from before it.
-    if (result && rest == 3 && g->folded_loads != NULL && g->folded_loads[list->items[first]]) {
-        u32 load = list->items[first];
+    *load_out = IR_NO_VALUE;
+    u32 load = rest == 3 ? list->items[first] : IR_NO_VALUE;
+    if (result && load != IR_NO_VALUE && ir->ops[load] == IR_LOAD && !(ir->b2[load] & LOAD_VOLATILE) && g->folded_loads != NULL) {
         u32 base = ir->a[load];
         u32 index = ir->c[load];
         bool base_before = ir->ops[base] == IR_PHI || ir->blocks[base] != block;
         bool index_before = index == IR_NO_VALUE || ir->ops[index] == IR_PHI || ir->blocks[index] != block;
-        if (base_before && index_before) {
+        bool held = g->folded_loads[load] ||
+                    (jump != IR_NO_VALUE && g->hole_firsts[load] == IR_NO_VALUE && g->interval_starts[load] != 0xFFFFFFFFu &&
+                     (g->lenders == NULL || !g->lenders[load]) &&
+                     g->interval_starts[load] <= g->positions[jump] && g->interval_ends[load] >= g->positions[jump]);
+        if (base_before && index_before && held) {
+            *load_out = load;
             first++;
             rest--;
         }
@@ -2016,11 +2027,16 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         parallel_move(g, moves, count);
         scratch_end(scratch);
         u32 compare = IR_NO_VALUE;
-        if (target != next_block && g->release && test_block(g, target, &compare)) {
+        u32 tested_load = IR_NO_VALUE;
+        if (target != next_block && g->release && test_block(g, target, &compare, &tested_load, v)) {
             // The jump runs the test of its target in place, from the state
             // that the target starts with: the turn of a loop whose header
             // only tests takes one branch, not a jump and a branch.
             u32 branch = terminator_of(ir, target);
+            if (tested_load != IR_NO_VALUE) {
+                g->following = compare;
+                emit_instruction(g, tested_load, next_block);
+            }
             if (compare != IR_NO_VALUE) {
                 g->following = branch;
                 emit_instruction(g, compare, next_block);
@@ -2722,6 +2738,46 @@ static bool register_shared(Generator *g, u32 v, u32 holder, const u64 *live_out
     return result;
 }
 
+#define SHARERS_MOST 8
+
+// Whether x is live just after the definition of v, by the liveness of the
+// blocks: at the start of the block of a phi, or after v in its block. A phi
+// of the same block counts as live: the phis of a block take their values
+// together.
+static bool live_after_definition(Generator *g, u32 x, u32 v, const u64 *live_in, const u64 *live_out, u32 words) {
+    Ir *ir = g->ir;
+    u32 b = ir->blocks[v];
+    bool result = false;
+    if (ir->ops[v] == IR_PHI) {
+        result = bit_get(live_in + (u64)words * b, x) || (ir->ops[x] == IR_PHI && ir->blocks[x] == b && x != v);
+    } else {
+        result = bit_get(live_out + (u64)words * b, x);
+        U32_Array *list = &ir->block_instructions[b];
+        bool after = false;
+        for (u32 k = 0; k < list->count && !result; k++) {
+            u32 w = list->items[k];
+            if (after) FOR_EACH_OPERAND(ir, w, operand, { if (operand == x) result = true; });
+            if (w == v) after = true;
+        }
+    }
+    return result;
+}
+
+// Whether two values may hold one register: neither is live at the
+// definition of the other (in SSA, two live ranges meet only there), by the
+// liveness of the blocks, not by the single intervals of the linear scan,
+// which cover the blocks that the order puts between (the exit of a loop
+// after its body). The holder has no hole, and in a register that a call
+// writes neither value crosses a call (the saves around calls).
+static bool registers_coalesce(Generator *g, u32 v, u32 holder, u8 reg, const u64 *live_in, const u64 *live_out, u32 words, const u64 *call_costs) {
+    Ir *ir = g->ir;
+    bool caller_saved = reg == RSI || reg == RDI || reg == R8 || reg == R9 || reg == R10 || is_xmm(reg);
+    bool result = ir->blocks[v] < ir->block_count && ir->blocks[holder] < ir->block_count && g->hole_firsts[holder] == IR_NO_VALUE &&
+                  (!caller_saved || (call_costs[holder] == 0 && call_costs[v] == 0)) && ir->ops[holder] != IR_PARAMETER;
+    if (result) result = !live_after_definition(g, holder, v, live_in, live_out, words) && !live_after_definition(g, v, holder, live_in, live_out, words);
+    return result;
+}
+
 // The loops of the release mode, as loop_depths sees them: for each header,
 // the range of the order from the header to its last back edge. With each
 // one, the values that the range reads, and its exits: the blocks out of the
@@ -3003,6 +3059,7 @@ static void allocate(Generator *g) {
         phi_users = phi_users_find(g, scratch.arena);
         loops = loops_find(g, words, scratch.arena);
         g->hole_firsts = ARENA_PUSH_ARRAY(g->arena, u32, n + 1);
+        g->lenders = ARENA_PUSH_ARRAY(g->arena, u8, n + 1);
         for (u32 v = 0; v < n; v++) g->hole_firsts[v] = IR_NO_VALUE;
         g->holes = (U32_Array){0};
     }
@@ -3087,6 +3144,11 @@ static void allocate(Generator *g) {
     // takes the register before it.
     u32 shared_end[32];
     for (u32 r = 0; r < 32; r++) shared_end[r] = 0;
+    // The values that share each register with its holder (registers_coalesce,
+    // register_shared): a new value fits each one that still lives.
+    u32 sharers[32][SHARERS_MOST];
+    u32 sharer_counts[32];
+    for (u32 r = 0; r < 32; r++) sharer_counts[r] = 0;
     bool used_callee[5] = {false, false, false, false, false};
     // A procedure that keeps the context keeps r15, the last callee-saved register.
     u32 callee_limit = g->keeps_context ? 4 : 5;
@@ -3168,12 +3230,26 @@ static void allocate(Generator *g) {
         if (g->release) {
             u8 hint = register_hint(g, v, phi_users);
             for (u32 k = 0; k < allowed_count && chosen == NO_REGISTER; k++) {
-                if (allowed[k] != hint || shared_end[hint] > start) continue;
+                if (allowed[k] != hint) continue;
+                // The sharers of the register that still live: v must fit each one.
+                bool fits = true;
+                for (u32 s = 0; s < sharer_counts[hint] && fits; s++) {
+                    u32 sharer = sharers[hint][s];
+                    if (g->interval_ends[sharer] > start) fits = registers_coalesce(g, v, sharer, hint, live_in, live_out, words, call_costs);
+                }
+                if (!fits) continue;
                 if (holder[hint] == IR_NO_VALUE) {
                     chosen = hint;
-                } else if (register_shared(g, v, holder[hint], live_out, words)) {
+                } else if (sharer_counts[hint] < SHARERS_MOST && (register_shared(g, v, holder[hint], live_out, words) ||
+                           registers_coalesce(g, v, holder[hint], hint, live_in, live_out, words, call_costs))) {
                     chosen = hint;
                     shares = true;
+                    g->lenders[holder[hint]] = 1;
+                    g->lenders[v] = 1;
+                }
+                if (chosen != NO_REGISTER && sharer_counts[hint] > 0) {
+                    for (u32 s = 0; s < sharer_counts[hint]; s++) g->lenders[sharers[hint][s]] = 1;
+                    g->lenders[v] = 1;
                 }
             }
         }
@@ -3240,7 +3316,16 @@ static void allocate(Generator *g) {
             }
         }
         if (chosen != NO_REGISTER) {
-            if (shares) shared_end[chosen] = end;
+            if (shares) {
+                if (end > shared_end[chosen]) shared_end[chosen] = end;
+                // The sharers that ended leave the list; v joins it.
+                u32 kept = 0;
+                for (u32 s = 0; s < sharer_counts[chosen]; s++) {
+                    if (g->interval_ends[sharers[chosen][s]] > start) sharers[chosen][kept++] = sharers[chosen][s];
+                }
+                sharer_counts[chosen] = kept;
+                if (kept < SHARERS_MOST) sharers[chosen][sharer_counts[chosen]++] = v;
+            }
             else holder[chosen] = v;
             g->locations[v].reg = chosen;
             for (u32 k = 0; k < 5; k++) {
@@ -3367,7 +3452,8 @@ static u8 *loop_heads_find(Generator *g, Arena *arena) {
             // A jump to a test runs the test in its place (emit_instruction):
             // the loop then turns at the targets of the test, not at the test.
             u32 compare;
-            bool runs_test = ir->ops[last] == IR_JUMP && test_block(g, targets[t], &compare);
+            u32 tested_load;
+            bool runs_test = ir->ops[last] == IR_JUMP && test_block(g, targets[t], &compare, &tested_load, last);
             if (!runs_test) result[targets[t]] = 1;
             if (runs_test) {
                 u32 tested[2];
@@ -3414,6 +3500,7 @@ static void generate_procedure(Generator *g, u32 procedure) {
     g->fused = IR_NO_VALUE;
     g->fused_select = IR_NO_VALUE;
     g->folded_loads = NULL;
+    g->lenders = NULL;
     (void)procedure;
     {
         u32 procedure_start = code_offset(e);

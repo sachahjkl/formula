@@ -2079,3 +2079,192 @@ void addresses_fold(Ir *ir) {
     if (folded) dead_remove(ir, scratch.arena);
     scratch_end(scratch);
 }
+
+// Redundant loads (release): a load takes the value of an earlier access of
+// the same address (the same base, index, scale, displacement and type): a
+// load, or a store of a value of that type, whose block dominates its own.
+// No instruction on a path from that access to the load may write the
+// address: a store that may meet it, a call, an atomic, a copy, a fence, a
+// volatile load, any other write to memory. A path that passes the block of
+// the access again runs the access again, so it does not count. The swap of
+// a partition then reuses the values that its scans loaded.
+#define LOADS_FORWARD_BLOCKS_MOST 1024
+#define LOADS_FORWARD_DEPTH_MOST 8
+
+typedef struct Access_Key {
+    u32 base;
+    u32 index;
+    u32 scale;
+    i64 displacement;
+    u8 type;
+} Access_Key;
+
+// The key of a load or a store, by a pointer: a struct by value is a form
+// that the two compilers of the compiler need not agree on.
+static void access_key(Ir *ir, u32 v, Access_Key *key) {
+    key->base = operand(ir, ir->a[v]);
+    key->index = ir->c[v] == IR_NO_VALUE ? IR_NO_VALUE : operand(ir, ir->c[v]);
+    key->scale = ir->b2[v] >> ADDRESS_SCALE_SHIFT;
+    key->displacement = ir->constants[v];
+    key->type = ir->ops[v] == IR_LOAD ? ir->types[v] : ir->types[operand(ir, ir->b[v])];
+}
+
+static bool access_same(const Access_Key *x, const Access_Key *y) {
+    return x->base == y->base && x->index == y->index && x->scale == y->scale && x->displacement == y->displacement && x->type == y->type;
+}
+
+// Two accesses that never meet: the same base, index and scale with byte
+// ranges apart, or two different stack slots.
+static bool access_apart(Ir *ir, const Access_Key *x, const Access_Key *y) {
+    bool result = false;
+    i64 x_width = (i64)ir_size((Ir_Type)x->type);
+    i64 y_width = (i64)ir_size((Ir_Type)y->type);
+    if (x->base == y->base && x->index == y->index && x->scale == y->scale) {
+        result = x->displacement + x_width <= y->displacement || y->displacement + y_width <= x->displacement;
+    } else if (x->base != y->base && x->base < ir->count && y->base < ir->count && ir->ops[x->base] == IR_SLOT && ir->ops[y->base] == IR_SLOT) {
+        result = true;
+    }
+    return result;
+}
+
+// Whether the instruction may write the memory of the key.
+static bool access_clobbers(Ir *ir, u32 w, const Access_Key *key) {
+    Ir_Op op = (Ir_Op)ir->ops[w];
+    bool result = false;
+    if (op == IR_STORE) {
+        Access_Key written;
+        access_key(ir, w, &written);
+        result = !access_apart(ir, &written, key);
+    } else if (op == IR_LOAD) {
+        result = (ir->b2[w] & LOAD_VOLATILE) != 0;
+    } else if (op == IR_BOUNDS || op == IR_JUMP || op == IR_BRANCH || op == IR_RETURN || op == IR_TRAP || op == IR_DIVIDE ||
+               op == IR_REMAINDER || op == IR_PARAMETER) {
+        result = false;
+    } else {
+        result = has_effect(op);
+    }
+    return result;
+}
+
+static bool block_clobbers(Ir *ir, u32 block, u32 from, u32 to, const Access_Key *key) {
+    U32_Array *list = &ir->block_instructions[block];
+    bool result = false;
+    for (u32 k = from; k < to && k < list->count && !result; k++) result = access_clobbers(ir, list->items[k], key);
+    return result;
+}
+
+void loads_forward(Ir *ir) {
+    u32 blocks = ir->block_count;
+    if (blocks > 0 && blocks <= LOADS_FORWARD_BLOCKS_MOST) {
+        Temp scratch = scratch_begin(&ir->arena, 1);
+        Dominators d;
+        dominators_compute(ir, scratch.arena, &d);
+        u32 *forward = ARENA_PUSH_ARRAY(scratch.arena, u32, blocks + 1);  // stamps
+        u32 *backward = ARENA_PUSH_ARRAY(scratch.arena, u32, blocks + 1);
+        u32 *stack = ARENA_PUSH_ARRAY(scratch.arena, u32, blocks + 1);
+        u32 stamp = 0;
+        bool any = false;
+        for (u32 i = 0; i < d.count; i++) {
+            u32 block = d.order[i];
+            U32_Array *list = &ir->block_instructions[block];
+            for (u32 k = 0; k < list->count; k++) {
+                u32 load = list->items[k];
+                if (ir->ops[load] != IR_LOAD || (ir->b2[load] & LOAD_VOLATILE)) continue;
+                Access_Key key;
+                access_key(ir, load, &key);
+                // Up the dominators: the latest access of the key, unless a
+                // write to it comes first.
+                u32 found = IR_NO_VALUE;
+                u32 found_block = IR_NO_VALUE;
+                u32 found_place = 0;
+                bool stopped = false;
+                u32 at = block;
+                u32 end = k;
+                for (u32 depth = 0; depth < LOADS_FORWARD_DEPTH_MOST && at != IR_NO_VALUE && found == IR_NO_VALUE && !stopped; depth++) {
+                    U32_Array *own = &ir->block_instructions[at];
+                    for (u32 j = end; j > 0 && found == IR_NO_VALUE && !stopped; j--) {
+                        u32 w = own->items[j - 1];
+                        Ir_Op op = (Ir_Op)ir->ops[w];
+                        bool same = (op == IR_LOAD && !(ir->b2[w] & LOAD_VOLATILE)) || op == IR_STORE;
+                        Access_Key other;
+                        if (same) access_key(ir, w, &other);
+                        if (same && access_same(&other, &key)) {
+                            found = w;
+                            found_block = at;
+                            found_place = j - 1;
+                        } else if (access_clobbers(ir, w, &key)) {
+                            stopped = true;
+                        }
+                    }
+                    if (found == IR_NO_VALUE && !stopped) {
+                        u32 up = d.idom[at];
+                        at = up == at ? IR_NO_VALUE : up;
+                        end = at == IR_NO_VALUE ? 0 : ir->block_instructions[at].count;
+                    }
+                }
+                bool clean = found != IR_NO_VALUE;
+                if (clean && found_block != block) {
+                    // The blocks between: reached from the access without
+                    // passing its block again, and reaching the load the same way.
+                    stamp++;
+                    u32 depth_stack = 0;
+                    u32 targets[2];
+                    u32 count = successors_of(ir, found_block, targets);
+                    for (u32 t = 0; t < count; t++) {
+                        if (targets[t] != found_block && forward[targets[t]] != stamp) {
+                            forward[targets[t]] = stamp;
+                            stack[depth_stack++] = targets[t];
+                        }
+                    }
+                    while (depth_stack > 0) {
+                        u32 b = stack[--depth_stack];
+                        count = successors_of(ir, b, targets);
+                        for (u32 t = 0; t < count; t++) {
+                            if (targets[t] != found_block && forward[targets[t]] != stamp) {
+                                forward[targets[t]] = stamp;
+                                stack[depth_stack++] = targets[t];
+                            }
+                        }
+                    }
+                    U32_Array *predecessors = &ir->block_predecessors[block];
+                    for (u32 p = 0; p < predecessors->count; p++) {
+                        u32 b = predecessors->items[p];
+                        if (b != found_block && backward[b] != stamp) {
+                            backward[b] = stamp;
+                            stack[depth_stack++] = b;
+                        }
+                    }
+                    while (depth_stack > 0) {
+                        u32 b = stack[--depth_stack];
+                        U32_Array *from = &ir->block_predecessors[b];
+                        for (u32 p = 0; p < from->count; p++) {
+                            u32 c = from->items[p];
+                            if (c != found_block && backward[c] != stamp) {
+                                backward[c] = stamp;
+                                stack[depth_stack++] = c;
+                            }
+                        }
+                    }
+                    // The rest of the block of the access, the start of the
+                    // block of the load, and each block between, whole.
+                    U32_Array *found_list = &ir->block_instructions[found_block];
+                    if (block_clobbers(ir, found_block, found_place + 1, found_list->count, &key)) clean = false;
+                    if (clean && block_clobbers(ir, block, 0, k, &key)) clean = false;
+                    for (u32 b = 0; b < blocks && clean; b++) {
+                        if (forward[b] == stamp && backward[b] == stamp && block_clobbers(ir, b, 0, ir->block_instructions[b].count, &key)) clean = false;
+                    }
+                }
+                if (clean) {
+                    u32 value = ir->ops[found] == IR_LOAD ? found : operand(ir, ir->b[found]);
+                    replace(ir, load, value);
+                    any = true;
+                }
+            }
+        }
+        if (any) {
+            nops_remove(ir);
+            ir_resolve_operands(ir);
+        }
+        scratch_end(scratch);
+    }
+}

@@ -217,6 +217,9 @@ void compares_sink(Ir *ir);
 // The additions of a constant to the address of a load or a store become its
 // displacement, which the backend writes in the instruction.
 void addresses_fold(Ir *ir);
+// A load takes the value of an earlier load or store of the same address
+// that dominates it, when nothing on a path between may write the address.
+void loads_forward(Ir *ir);
 // The counted loops whose body works element by element on arrays get a
 // loop of SSE2 vectors before the scalar loop, which runs the rest.
 void loops_vectorize(Ir *ir);
