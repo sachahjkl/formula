@@ -2275,7 +2275,15 @@ static u32 group_choose(Checker *c, u32 call, u32 group) {
     }
     for (u32 m = 0; m < list_count(s, members) && result == 0 && count <= 64; m++) {
         u32 member = list_items(s, members)[m];
+        // The members name the declarations of the file of the group, not
+        // those of the call, and no local of the call.
+        u32 call_file = c->current_file;
+        u32 saved_first = c->local_first;
+        c->current_file = file_of_node(s, group);
+        c->local_first = c->local_count;
         Operand operand = check_expression(c, member, TYPE_INVALID);
+        c->current_file = call_file;
+        c->local_first = saved_first;
         if (operand.mode == MODE_PROCEDURE_GROUP) {
             if (polymorphic == 0) polymorphic = member;
             continue;
