@@ -1114,7 +1114,7 @@ void resolve_entity(Checker *c, u32 entity) {
         // A declaration of a file is a unit of its own; a local one is a part of its body.
         bool global = (e->flags[entity] & ENTITY_GLOBAL) != 0;
         Unit_Save saved = {0};
-        if (global) saved = unit_enter(c, UNIT_ENTITY, entity, 0);
+        if (global) unit_enter(c, UNIT_ENTITY, entity, 0, &saved);
         e->states[entity] = ENTITY_RESOLVING;
         u32 declaration = e->nodes[entity];
         u32 declaration_record = s->node_a[declaration];

@@ -6,7 +6,9 @@
 // whose waits it satisfies, and only those check again, from their start.
 #include "checker.h"
 
-Unit_Save unit_enter(Checker *c, Unit_Kind kind, u32 unit, u32 file) {
+// The state before the unit goes to *saved: a struct of more than 16 bytes
+// is no return value (bootstrap.md, "The C of the compiler").
+void unit_enter(Checker *c, Unit_Kind kind, u32 unit, u32 file, Unit_Save *saved) {
     Unit_Save result = {c->unit_kind, c->unit, c->unit_file, c->unit_waits, c->diagnostics};
     c->unit_kind = (u8)kind;
     c->unit = unit;
@@ -15,7 +17,7 @@ Unit_Save unit_enter(Checker *c, Unit_Kind kind, u32 unit, u32 file) {
     // The unit around may wait and write nowhere; this one writes its own diagnostics.
     if (!c->speculative) c->diagnostics = c->source->diagnostics;
     c->units_checked++;
-    return result;
+    *saved = result;
 }
 
 void unit_leave(Checker *c, Unit_Save saved) {
@@ -75,7 +77,8 @@ void unit_wait(Checker *c, Wait_Kind kind, u32 target, Text name, u32 node) {
 
 void check_body_unit(Checker *c, u32 procedure) {
     Program *program = c->program;
-    Unit_Save saved = unit_enter(c, UNIT_BODY, procedure, 0);
+    Unit_Save saved;
+    unit_enter(c, UNIT_BODY, procedure, 0, &saved);
     u32 entity = program->procedure_entities[procedure];
     if (entity != 0 && program->entities.states[entity] == ENTITY_WAITING) {
         // Its signature waits: the body checks when its declaration does.
@@ -88,7 +91,8 @@ void check_body_unit(Checker *c, u32 procedure) {
 }
 
 void check_statement_unit(Checker *c, u32 node, u32 file) {
-    Unit_Save saved = unit_enter(c, UNIT_STATEMENT, node, file);
+    Unit_Save saved;
+    unit_enter(c, UNIT_STATEMENT, node, file, &saved);
     c->current_file = file;
     check_expression(c, c->source->node_a[node], TYPE_INVALID);
     unit_leave(c, saved);

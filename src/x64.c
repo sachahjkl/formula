@@ -101,6 +101,13 @@ typedef struct Generator {
     // The release mode: the values whose register another value shares
     // (register_shared, registers_coalesce); NULL in debug.
     u8 *lenders;
+    // The blocks that the end of the block being emitted falls into: the next
+    // one, then each silent block after it (a jump to the block after it,
+    // with no byte to emit), as positions in the order; and the position of
+    // each block. In debug, the next block only.
+    u32 fall_first;
+    u32 fall_last;
+    u32 *order_index;
     u32 fused;           // a comparison whose flags the next branch reads
     U32_Array failures;  // pairs: the place of the rel32 of a jae, the bounds check
     u8 fused_condition;
@@ -1374,6 +1381,44 @@ static bool test_block(Generator *g, u32 block, u32 *compare, u32 *load_out, u32
     return result;
 }
 
+// Whether the block emits no byte on its way to the target: only a jump to
+// the target, no load at its start, and each phi of
+// the target already in the place of its operand from this block. A jump to
+// it, or to the target, from the block before it falls through both: the
+// empty block of a split edge between them costs no jump to the next
+// instruction.
+static bool edge_block_empty(Generator *g, u32 block, u32 target) {
+    Ir *ir = g->ir;
+    bool result = block != NO_BLOCK && block < ir->block_count;
+    U32_Array *list = result ? &ir->block_instructions[block] : NULL;
+    result = result && list->count == 1 && ir->ops[list->items[0]] == IR_JUMP && ir->a[list->items[0]] == target &&
+             g->hole_load_counts[block] == 0;
+    if (result) {
+        U32_Array *predecessors = &ir->block_predecessors[target];
+        u32 index = 0;
+        while (index < predecessors->count && predecessors->items[index] != block) index++;
+        U32_Array *phis = &ir->block_instructions[target];
+        result = index < predecessors->count;
+        for (u32 k = 0; k < phis->count && ir->ops[phis->items[k]] == IR_PHI && result; k++) {
+            u32 phi = phis->items[k];
+            if (g->locations[phi].reg == NO_REGISTER && g->locations[phi].offset == 0) continue;
+            u32 value = ir->extra.items[ir->c[phi] + 1 + index];
+            Ir_Op op = (Ir_Op)ir->ops[value];
+            bool placed = op != IR_CONSTANT && op != IR_SLOT && op != IR_DATA && op != IR_PROCEDURE;
+            result = placed && location_equal(g->locations[phi], g->locations[value]);
+            if (result && g->hole_firsts[phi] != IR_NO_VALUE) result = false;
+        }
+    }
+    return result;
+}
+
+// Whether the end of the block being emitted reaches the block with no jump:
+// the next block, or a silent block after it, or the block after those.
+static bool falls_to(Generator *g, u32 block) {
+    u32 at = block < g->ir->block_count ? g->order_index[block] : NO_BLOCK;
+    return at != NO_BLOCK && at >= g->fall_first && at <= g->fall_last;
+}
+
 static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     Ir *ir = g->ir;
     Emitter *e = g->e;
@@ -2028,7 +2073,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         scratch_end(scratch);
         u32 compare = IR_NO_VALUE;
         u32 tested_load = IR_NO_VALUE;
-        if (target != next_block && g->release && test_block(g, target, &compare, &tested_load, v)) {
+        if (!falls_to(g, target) && g->release && test_block(g, target, &compare, &tested_load, v)) {
             // The jump runs the test of its target in place, from the state
             // that the target starts with: the turn of a loop whose header
             // only tests takes one branch, not a jump and a branch.
@@ -2043,7 +2088,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
             }
             g->following = IR_NO_VALUE;
             emit_instruction(g, branch, next_block);
-        } else if (target != next_block) {
+        } else if (!falls_to(g, target)) {
             jump_to(g, target);
         }
         break;
@@ -2061,9 +2106,9 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
             register_register(e, 0x85, r, r);
         }
         // The opposite condition of x86 differs in the lowest bit.
-        if (ir->c[v] == next_block) {
+        if (falls_to(g, ir->c[v])) {
             jump_if(g, condition, ir->b[v]);
-        } else if (ir->b[v] == next_block) {
+        } else if (falls_to(g, ir->b[v])) {
             jump_if(g, (u8)(condition ^ 1), ir->c[v]);
         } else {
             jump_if(g, condition, ir->b[v]);
@@ -2792,7 +2837,9 @@ typedef struct Loops {
     U32_Array exits;  // blocks
 } Loops;
 
-static Loops loops_find(Generator *g, u32 words, Arena *arena) {
+// The loops go to *out: a struct of more than 16 bytes is no return value
+// (bootstrap.md, "The C of the compiler").
+static void loops_find(Generator *g, u32 words, Arena *arena, Loops *out) {
     Ir *ir = g->ir;
     Loops result = {0};
     u32 *index = ARENA_PUSH_ARRAY(arena, u32, ir->block_count + 1);
@@ -2855,7 +2902,7 @@ static Loops loops_find(Generator *g, u32 words, Arena *arena) {
         }
         result.exit_counts[k] = result.exits.count - result.exit_firsts[k];
     }
-    return result;
+    *out = result;
 }
 
 // The outermost loop around the interval from start to end where the value
@@ -3057,7 +3104,7 @@ static void allocate(Generator *g) {
             if (ir->ops[v] == IR_CONVERT && a < n && ir->ops[a] == IR_CONSTANT && ir->types[a] == ir->types[v]) weights[v] = 1;
         }
         phi_users = phi_users_find(g, scratch.arena);
-        loops = loops_find(g, words, scratch.arena);
+        loops_find(g, words, scratch.arena, &loops);
         g->hole_firsts = ARENA_PUSH_ARRAY(g->arena, u32, n + 1);
         g->lenders = ARENA_PUSH_ARRAY(g->arena, u8, n + 1);
         for (u32 v = 0; v < n; v++) g->hole_firsts[v] = IR_NO_VALUE;
@@ -3509,6 +3556,28 @@ static void generate_procedure(Generator *g, u32 procedure) {
         allocate(g);
         g->block_offsets = ARENA_PUSH_ARRAY(g->arena, u32, ir->block_count);
         u8 *loop_heads = g->release ? loop_heads_find(g, g->arena) : NULL;
+        g->order_index = ARENA_PUSH_ARRAY(g->arena, u32, ir->block_count + 1);
+        for (u32 b = 0; b < ir->block_count; b++) g->order_index[b] = NO_BLOCK;
+        for (u32 i = 0; i < g->order_count; i++) g->order_index[g->order[i]] = i;
+        // The silent blocks of the release mode: only a jump, with no byte to
+        // emit and no alignment before them, to a block that the code after
+        // them reaches with no jump. reach[i] is the last position that the
+        // code from position i falls into: i, or the reach of the next
+        // position when the block at i is silent. Built from the end, so a
+        // run of empty edge blocks before their common target is silent.
+        u32 *reach = NULL;
+        if (g->release && g->order_count > 0) {
+            reach = ARENA_PUSH_ARRAY(g->arena, u32, g->order_count);
+            reach[g->order_count - 1] = g->order_count - 1;
+            for (u32 i = g->order_count - 1; i-- > 0;) {
+                u32 b = g->order[i];
+                U32_Array *list = &ir->block_instructions[b];
+                u32 target = list->count == 1 && ir->ops[list->items[0]] == IR_JUMP ? ir->a[list->items[0]] : NO_BLOCK;
+                u32 at = target != NO_BLOCK ? g->order_index[target] : NO_BLOCK;
+                bool silent = at != NO_BLOCK && at > i && at <= reach[i + 1] && !loop_heads[b] && edge_block_empty(g, b, target);
+                reach[i] = silent ? reach[i + 1] : i;
+            }
+        }
         g->patch_capacity = ir->count * 2 + 16;
         g->patches = ARENA_PUSH_ARRAY(g->arena, Patch, g->patch_capacity);
         g->patch_count = 0;
@@ -3590,6 +3659,8 @@ static void generate_procedure(Generator *g, u32 procedure) {
         for (u32 i = 0; i < g->order_count; i++) {
             u32 b = g->order[i];
             u32 next = i + 1 < g->order_count ? g->order[i + 1] : NO_BLOCK;
+            g->fall_first = i + 1;
+            g->fall_last = reach != NULL && i + 1 < g->order_count ? reach[i + 1] : i + 1;
             if (loop_heads != NULL && loop_heads[b]) nops_align(e, procedure_start);
             g->block_offsets[b] = code_offset(e);
             U32_Array *list = &ir->block_instructions[b];

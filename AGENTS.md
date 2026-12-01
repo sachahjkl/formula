@@ -20,6 +20,7 @@ Run the project tool from the root of the repository, in the dev shell (`nix dev
 - Memory comes from arenas only: no allocator of a C library, no `free`. A result goes to the arena that the caller passes. Work memory comes from `scratch_begin(conflicts, count)` and goes back with `scratch_end`, in the form of the RAD Debugger.
 - No call takes two arguments that each create something (an IR value, a constant, a type, data): C does not fix the order of the arguments, so clang and chibicc number them in two orders and the output differs. Give each one its own statement. `formula test` compares the two compilers and finds a fault of this kind.
 - A procedure has one `return`, at its end: it builds `result`, then returns it.
+- A struct of more than 16 bytes is never a return value: chibicc returns it from its dead frame ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md), "The C of the compiler"). Write it through a pointer that the caller passes. The build refuses the form.
 - The output of the compiler is a function of its inputs, byte for byte. A change that makes the output depend on the thread count, the schedule, a memory address or the host is a fault ([src/md/infrastructure/compiler_architecture.md](src/md/infrastructure/compiler_architecture.md), "Determinism").
 
 ## Changelog

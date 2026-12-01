@@ -57,7 +57,9 @@ typedef struct Pair_Address {
     u64 width;
 } Pair_Address;
 
-static Pair_Address pair_address(Ir *ir, u32 v) {
+// By a pointer: a struct of more than 16 bytes is no return value
+// (bootstrap.md, "The C of the compiler").
+static void pair_address(Ir *ir, u32 v, Pair_Address *out) {
     Pair_Address result;
     result.base = operand(ir, ir->a[v]);
     result.index = ir->c[v] == IR_NO_VALUE ? IR_NO_VALUE : operand(ir, ir->c[v]);
@@ -65,13 +67,15 @@ static Pair_Address pair_address(Ir *ir, u32 v) {
     result.displacement = ir->constants[v];
     Ir_Type type = ir->ops[v] == IR_LOAD ? (Ir_Type)ir->types[v] : (Ir_Type)ir->types[operand(ir, ir->b[v])];
     result.width = ir_size(type);
-    return result;
+    *out = result;
 }
 
 // Two accesses that never meet: the same base and index, apart; or two slots.
 static bool pair_disjoint(Ir *ir, u32 x, u32 y) {
-    Pair_Address p = pair_address(ir, x);
-    Pair_Address q = pair_address(ir, y);
+    Pair_Address p;
+    Pair_Address q;
+    pair_address(ir, x, &p);
+    pair_address(ir, y, &q);
     bool result = false;
     if (p.base == q.base && p.index == q.index && p.scale == q.scale) {
         result = p.displacement + (i64)p.width <= q.displacement || q.displacement + (i64)q.width <= p.displacement;
@@ -132,8 +136,10 @@ static u32 pair_node(Pairing *p, u32 v0, u32 v1, u32 depth) {
         if (v0 == v1) {
             n->kind = PAIR_BROADCAST;
         } else if (inside && op == IR_LOAD && ir->ops[v1] == IR_LOAD && !(ir->b2[v0] & LOAD_VOLATILE) && !(ir->b2[v1] & LOAD_VOLATILE)) {
-            Pair_Address a0 = pair_address(ir, v0);
-            Pair_Address a1 = pair_address(ir, v1);
+            Pair_Address a0;
+            Pair_Address a1;
+            pair_address(ir, v0, &a0);
+            pair_address(ir, v1, &a1);
             bool adjacent = a0.base == a1.base && a0.index == a1.index && a0.scale == a1.scale && a1.displacement == a0.displacement + 8;
             // The vector load sits at the earlier of the two: the later one moves up to it.
             u32 early = p->position[v0] < p->position[v1] ? v0 : v1;
@@ -282,7 +288,8 @@ static void pair_roots_find(Pairing *p) {
     for (u32 k = 0; k < list->count && p->root_count < PAIR_ROOTS_MOST; k++) {
         u32 v = list->items[k];
         if (ir->ops[v] == IR_STORE && stores <= PAIR_STORES_MOST && ir->types[operand(ir, ir->b[v])] == IR_F64) {
-            Pair_Address a0 = pair_address(ir, v);
+            Pair_Address a0;
+            pair_address(ir, v, &a0);
             bool rooted = false;
             for (u32 r = 0; r < p->root_count; r++) rooted = rooted || p->roots[r].first == v || p->roots[r].second == v;
             for (u32 j = 0; j < list->count && !rooted; j++) {
@@ -291,7 +298,8 @@ static void pair_roots_find(Pairing *p) {
                 bool taken = false;
                 for (u32 r = 0; r < p->root_count; r++) taken = taken || p->roots[r].first == w || p->roots[r].second == w;
                 if (taken) continue;
-                Pair_Address a1 = pair_address(ir, w);
+                Pair_Address a1;
+                pair_address(ir, w, &a1);
                 bool adjacent = a0.base == a1.base && a0.index == a1.index && a0.scale == a1.scale && a1.displacement == a0.displacement + 8;
                 u32 early = k < j ? v : w;
                 u32 late = k < j ? w : v;

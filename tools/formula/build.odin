@@ -100,11 +100,34 @@ compiler_build :: proc(compiler: Compiler, release: bool, sources: []string, fol
 		} else {
 			assembly := fmt.tprintf("%s/%s.s", object_folder, strings.trim_suffix(source, ".c"))
 			run({"chibicc", "-Isrc", "-S", "-o", assembly, input}) or_return
+			large_returns_refuse(assembly) or_return
 			run({"as", "-o", object, assembly}) or_return
 		}
 		append(&link, object)
 	}
 	return run(link[:])
+}
+
+// chibicc returns a struct of more than 16 bytes in a dead frame
+// (src/md/infrastructure/bootstrap.md, "The C of the compiler"): its copy
+// into the buffer of the caller, mov 0(%rax), %dl then the next bytes, is
+// the mark of such a return, which a struct assignment never emits.
+large_returns_refuse :: proc(assembly: string) -> bool {
+	data, error := os.read_entire_file(assembly, context.allocator)
+	if error != nil {
+		fmt.eprintfln("formula: cannot read %s: %v", assembly, error)
+		return false
+	}
+	text := string(data)
+	at := strings.index(text, "mov 0(%rax), %dl")
+	if at >= 0 {
+		name_end := strings.last_index(text[:at], ":\n")
+		name_start := name_end >= 0 ? strings.last_index(text[:name_end], "\n") + 1 : 0
+		name := name_end >= 0 ? text[name_start:name_end] : "?"
+		fmt.eprintfln("formula: %s returns a struct of more than 16 bytes, which chibicc returns in a dead frame: write it through a pointer (bootstrap.md, \"The C of the compiler\")", name)
+		return false
+	}
+	return true
 }
 
 build :: proc(release: bool) -> bool {

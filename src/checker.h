@@ -238,7 +238,7 @@ void snapshot_take(Checker *c, u32 procedure);
 void check_record_instance(Checker *c, u32 node, u32 type);
 
 // Units and waits (check_unit.c).
-Unit_Save unit_enter(Checker *c, Unit_Kind kind, u32 unit, u32 file);
+void unit_enter(Checker *c, Unit_Kind kind, u32 unit, u32 file, Unit_Save *saved);
 void unit_leave(Checker *c, Unit_Save saved);
 // The unit that is checked waits: on a name of the scope of the file, on an
 // entity or on a body. The node, or 0, places the wait in the unit's text.
