@@ -337,6 +337,27 @@ static Operand typeid_operand(Checker *c, u32 type) {
     return result;
 }
 
+// The values that an integer type holds, after a constant that does not fit.
+static void integer_range_note(Checker *c, u32 type) {
+    Types *types = c->types;
+    u32 bits = (u32)types->sizes[type] * 8;
+    Output *out = c->source->diagnostics;
+    if (bits <= 64) {
+        output_c(out, "    note: ");
+        type_print(types, type, out);
+        output_c(out, " holds ");
+        if (type_is_signed(types, type)) {
+            output_i64(out, (i64)((u64)-1 << (bits - 1)));
+            output_c(out, " to ");
+            output_u64(out, ((u64)1 << (bits - 1)) - 1);
+        } else {
+            output_c(out, "0 to ");
+            output_u64(out, bits == 64 ? ~(u64)0 : ((u64)1 << bits) - 1);
+        }
+        output_c(out, "\n");
+    }
+}
+
 bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *place) {
     Types *types = c->types;
     bool result = true;
@@ -392,7 +413,10 @@ bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *pl
             if (result) {
                 operand->constant = converted;
             } else {
-                if (to == KIND_INTEGER && (from == KIND_UNTYPED_INTEGER || from == KIND_UNTYPED_RUNE)) error_with_type(c, node, "this constant does not fit in the type", type);
+                if (to == KIND_INTEGER && (from == KIND_UNTYPED_INTEGER || from == KIND_UNTYPED_RUNE)) {
+                    error_with_type(c, node, "this constant does not fit in the type", type);
+                    integer_range_note(c, type);
+                }
                 else error_with_type(c, node, "this constant is not a value of the type", type);
             }
         } else {
@@ -881,6 +905,7 @@ static Operand check_name(Checker *c, u32 node) {
         record(c, node, result);
     } else if (found == 0) {
         error_at(c, node, "this name is not declared");
+        suggest_name(c, name);
         record(c, node, result);
     } else {
         result = operand_of_entity(c, node, found - 1);
@@ -1449,8 +1474,11 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
                 error_at(c, items[1], "offset_of takes the name of a field");
             } else {
                 u32 field = field_find(types, operand.type, token_text(s, s->node_tokens[items[1]]));
-                if (field == 0) error_with_type(c, items[1], "the record has no field of this name", operand.type);
-                else result = constant_operand(TYPE_UNTYPED_INTEGER, constant_integer(c, int128_from_u64(types->field_offsets[field])));
+                Text field_name = token_text(s, s->node_tokens[items[1]]);
+                if (field == 0) {
+                    error_with_type(c, items[1], "the record has no field of this name", operand.type);
+                    suggest_field(c, operand.type, field_name);
+                } else result = constant_operand(TYPE_UNTYPED_INTEGER, constant_integer(c, int128_from_u64(types->field_offsets[field])));
             }
         }
         break;

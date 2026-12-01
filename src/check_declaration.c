@@ -8,29 +8,131 @@
 
 void error_at(Checker *c, u32 node, const char *message) {
     Source *s = c->source;
-    source_error(s, s->token_starts[s->node_tokens[node]], message);
+    u32 token = s->node_tokens[node];
+    diagnostic_begin(s, s->token_starts[token], message);
+    diagnostic_end(s, s->token_starts[token], s->token_ends[token]);
+    s->error_count++;
 }
 
 void error_with_type(Checker *c, u32 node, const char *message, u32 type) {
     Source *s = c->source;
-    u32 offset = s->token_starts[s->node_tokens[node]];
+    u32 token = s->node_tokens[node];
+    u32 offset = s->token_starts[token];
     // The message, then the type: "message: ^i32".
-    u32 file;
-    u32 line;
-    u32 column;
-    source_place(s, offset, &file, &line, &column);
-    Output *out = s->diagnostics;
-    output_text(out, s->file_paths[file]);
-    output_c(out, ":");
-    output_u64(out, line);
-    output_c(out, ":");
-    output_u64(out, column);
-    output_c(out, ": ");
-    output_c(out, message);
-    output_c(out, ": ");
-    type_print(c->types, type, out);
-    output_c(out, "\n");
+    diagnostic_begin(s, offset, message);
+    output_c(s->diagnostics, ": ");
+    type_print(c->types, type, s->diagnostics);
+    diagnostic_end(s, offset, s->token_ends[token]);
     s->error_count++;
+}
+
+#define NAME_DISTANCE_LONGEST 64
+
+static u8 lower_case(u8 c) {
+    return c >= 'A' && c <= 'Z' ? (u8)(c + 32) : c;
+}
+
+// The edit distance of two names (Damerau, the optimal alignment form): an
+// insertion, a deletion, a change of a byte other than its case, or a swap
+// of two neighbours is one edit. Long names are not compared.
+static u32 name_distance(Text a, Text b) {
+    u32 result = NAME_DISTANCE_LONGEST;
+    if (a.count < NAME_DISTANCE_LONGEST && b.count < NAME_DISTANCE_LONGEST) {
+        u32 rows[3][NAME_DISTANCE_LONGEST + 1];
+        u32 *two_back = rows[0];
+        u32 *back = rows[1];
+        u32 *current = rows[2];
+        for (u32 j = 0; j <= b.count; j++) back[j] = j;
+        for (u32 i = 1; i <= a.count; i++) {
+            current[0] = i;
+            for (u32 j = 1; j <= b.count; j++) {
+                u32 change = lower_case(a.bytes[i - 1]) == lower_case(b.bytes[j - 1]) ? 0 : 1;
+                u32 best = back[j - 1] + change;
+                if (back[j] + 1 < best) best = back[j] + 1;
+                if (current[j - 1] + 1 < best) best = current[j - 1] + 1;
+                bool swap = i > 1 && j > 1 && a.bytes[i - 1] == b.bytes[j - 2] && a.bytes[i - 2] == b.bytes[j - 1];
+                if (swap && two_back[j - 2] + 1 < best) best = two_back[j - 2] + 1;
+                current[j] = best;
+            }
+            u32 *free_row = two_back;
+            two_back = back;
+            back = current;
+            current = free_row;
+        }
+        result = back[b.count];
+    }
+    return result;
+}
+
+// The most edits that a suggestion may take: none but the case for a name
+// of one byte, else about one edit for three bytes.
+static u32 name_distance_most(Text name) {
+    return name.count <= 1 ? 0 : name.count <= 3 ? 1 : name.count <= 7 ? 2 : 3;
+}
+
+typedef struct Suggestion {
+    Text name;
+    Text best;
+    u32 distance;
+} Suggestion;
+
+static void suggestion_consider(Suggestion *s, Text candidate) {
+    if (candidate.count > 0 && !text_equal(candidate, s->name) && !text_equal(candidate, TEXT("_"))) {
+        u32 distance = name_distance(s->name, candidate);
+        if (distance < s->distance) {
+            s->distance = distance;
+            s->best = candidate;
+        }
+    }
+}
+
+static void suggestion_table(Suggestion *s, Checker *c, u32 *slots, u32 capacity) {
+    for (u32 i = 0; i < capacity; i++) {
+        if (slots[i] != 0) suggestion_consider(s, c->program->entities.names[slots[i] - 1]);
+    }
+}
+
+static void suggestion_output(Output *out, Suggestion *s) {
+    if (s->best.count > 0) {
+        output_c(out, "    help: did you mean \x60");
+        output_text(out, s->best);
+        output_c(out, "\x60?\n");
+    }
+}
+
+void suggest_name(Checker *c, Text name) {
+    Suggestion s = {name, {NULL, 0}, name_distance_most(name) + 1};
+    // The order of the scopes is the order of the lookup, so a local wins a tie.
+    for (u32 i = c->local_count; i > 0; i--) {
+        if (c->locals[i - 1] != 0) suggestion_consider(&s, c->program->entities.names[c->locals[i - 1]]);
+    }
+    u32 file = c->current_file;
+    for (u32 i = 0; i < c->file_import_counts[file]; i++) suggestion_consider(&s, c->program->entities.names[c->imports.items[c->file_import_firsts[file] + i]]);
+    u32 module = c->source->file_modules[file];
+    suggestion_table(&s, c, c->module_slots[module], c->module_capacities[module]);
+    suggestion_table(&s, c, c->universe_slots, c->universe_capacity);
+    u32 prelude = c->source->prelude_module;
+    if (prelude != 0) suggestion_table(&s, c, c->module_slots[prelude], c->module_capacities[prelude]);
+    suggestion_output(c->source->diagnostics, &s);
+}
+
+void suggest_field(Checker *c, u32 type, Text name) {
+    Types *types = c->types;
+    Suggestion s = {name, {NULL, 0}, name_distance_most(name) + 1};
+    u32 first = types->field_firsts[type];
+    u32 count = types->field_counts[type];
+    for (u32 i = 0; i < count; i++) suggestion_consider(&s, types->field_names[first + i]);
+    Output *out = c->source->diagnostics;
+    if (s.best.count > 0) {
+        suggestion_output(out, &s);
+    } else if (count > 0 && count <= 8) {
+        output_c(out, "    note: the fields are ");
+        for (u32 i = 0; i < count; i++) {
+            if (i > 0) output_c(out, i + 1 == count ? " and " : ", ");
+            output_text(out, types->field_names[first + i]);
+        }
+        output_c(out, "\n");
+    }
 }
 
 u32 entity_add(Checker *c, Entity_Kind kind, Text name, u32 node) {

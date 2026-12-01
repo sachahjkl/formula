@@ -29,6 +29,7 @@ The compiler is written in C that chibicc compiles, targets x86-64 only, and giv
 
 ## File Index
 
+- [features/diagnostics.md](features/diagnostics.md): the form of a diagnostic, the line of the source with a caret, and the suggestions of names and fields.
 - [features/language.md](features/language.md): the language: its parts, its fixed semantics, errors, memory, and what it drops from Odin
 - [features/modules.md](features/modules.md): the source module and the module it builds to, inclusion and imported modules, the pins of outside sources, the cache of modules by key
 - [features/context.md](features/context.md): the implicit context: its fields, how it travels in a register, its cost, and the system record of modus

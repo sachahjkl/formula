@@ -213,6 +213,13 @@ void source_create(Arena *arena, Source *source, Output *diagnostics);
 // Gives back the reserve of the text. The other arrays are in the arena of the caller.
 void source_destroy(Source *source);
 void source_error(Source *source, u32 offset, const char *message);
+// A diagnostic in two halves, for one that adds to its head: the head
+// "path:line:column: message" with no end of line, then the end of the line
+// and the line of the source with a caret under the bytes offset..end.
+void diagnostic_begin(Source *source, u32 offset, const char *message);
+void diagnostic_end(Source *source, u32 offset, u32 end);
+// The end of the name or of the number at the offset, or the next byte.
+u32 word_end(Source *source, u32 offset);
 // The file, the line and the column of an offset of the text.
 void source_place(Source *source, u32 offset, u32 *file, u32 *line, u32 *column);
 u32 file_of_node(Source *source, u32 node);

@@ -85,7 +85,11 @@ u32 file_of_node(Source *source, u32 node) {
     return result;
 }
 
-void source_error(Source *source, u32 offset, const char *message) {
+static bool is_word_byte(u8 c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80;
+}
+
+void diagnostic_begin(Source *source, u32 offset, const char *message) {
     // The line and the column are counted only for a diagnostic, which is rare.
     u32 file;
     u32 line;
@@ -99,7 +103,63 @@ void source_error(Source *source, u32 offset, const char *message) {
     output_u64(out, column);
     output_c(out, ": ");
     output_c(out, message);
+}
+
+static void output_byte(Output *out, u8 byte, u32 count) {
+    u8 bytes[1] = {byte};
+    for (u32 i = 0; i < count; i++) output_text(out, (Text){bytes, 1});
+}
+
+void diagnostic_end(Source *source, u32 offset, u32 end) {
+    Output *out = source->diagnostics;
     output_c(out, "\n");
+    if (source->file_count > 0 && offset < source->text.count) {
+        u32 file;
+        u32 line;
+        u32 column;
+        source_place(source, offset, &file, &line, &column);
+        const u8 *bytes = source->text.bytes;
+        u32 file_start = source->file_starts[file];
+        u32 file_end = file + 1 < source->file_count ? source->file_starts[file + 1] : (u32)source->text.count;
+        u32 start = offset;
+        while (start > file_start && bytes[start - 1] != '\n') start--;
+        u32 stop = offset;
+        while (stop < file_end && bytes[stop] != '\n' && bytes[stop] != '\r') stop++;
+        if (end > stop) end = stop;
+        if (end <= offset) end = offset + 1;
+        // The gutter: the number of the line, then the same width of spaces.
+        u32 width = 1;
+        for (u32 n = line; n >= 10; n /= 10) width++;
+        output_c(out, "  ");
+        output_u64(out, line);
+        output_c(out, " | ");
+        output_text(out, (Text){bytes + start, stop - start});
+        output_c(out, "\n  ");
+        output_byte(out, ' ', width);
+        output_c(out, " | ");
+        // A tab stays a tab so the caret stands under its byte; the bytes
+        // that continue a UTF-8 character take no column.
+        for (u32 i = start; i < offset; i++) {
+            if ((bytes[i] & 0xC0) != 0x80) output_byte(out, bytes[i] == '\t' ? '\t' : ' ', 1);
+        }
+        output_c(out, "^");
+        for (u32 i = offset + 1; i < end; i++) {
+            if ((bytes[i] & 0xC0) != 0x80) output_c(out, "~");
+        }
+        output_c(out, "\n");
+    }
+}
+
+u32 word_end(Source *source, u32 offset) {
+    u32 result = offset;
+    while (result < source->text.count && is_word_byte(source->text.bytes[result])) result++;
+    if (result == offset) result = offset + 1;
+    return result;
+}
+
+void source_error(Source *source, u32 offset, const char *message) {
+    diagnostic_begin(source, offset, message);
+    diagnostic_end(source, offset, word_end(source, offset));
     source->error_count++;
 }
 

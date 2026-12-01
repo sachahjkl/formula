@@ -69,6 +69,10 @@ typedef struct Checker {
 // Diagnostics. Each one names the place of the token of the node.
 void error_at(Checker *c, u32 node, const char *message);
 void error_with_type(Checker *c, u32 node, const char *message, u32 type);
+// The help after a diagnostic on a name: the closest name in scope, or the
+// closest field of the record, when one is close enough.
+void suggest_name(Checker *c, Text name);
+void suggest_field(Checker *c, u32 type, Text name);
 
 // Entities and constants.
 u32 entity_add(Checker *c, Entity_Kind kind, Text name, u32 node);

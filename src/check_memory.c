@@ -132,6 +132,7 @@ static Operand check_value_selector(Checker *c, u32 node) {
             if (field == 0 && kind == KIND_STRUCT) field = field_through_using(types, type, name, &extra);
             if (field == 0) {
                 error_with_type(c, node, "the record has no field of this name", type);
+                suggest_field(c, type, name);
             } else {
                 program->node_entities[node] = field;
                 // The offset of the record of a field reached through using.
@@ -262,6 +263,7 @@ Operand check_compound(Checker *c, u32 node, u32 expected) {
                 u32 field = s->node_kinds[name_node] == NODE_NAME ? field_find(types, type, token_text(s, s->node_tokens[name_node])) : 0;
                 if (field == 0) {
                     error_with_type(c, name_node, "the record has no field of this name", type);
+                    suggest_field(c, type, token_text(s, s->node_tokens[name_node]));
                     ok = false;
                 } else {
                     for (u32 j = 0; j < i; j++) {
