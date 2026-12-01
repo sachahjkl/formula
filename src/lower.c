@@ -793,24 +793,25 @@ static u32 lower_string_compare(Lowerer *l, Token_Kind op, u32 a, u32 b) {
     return result;
 }
 
-// The halves of a value of 128 bits. The helpers take and give them through
-// pointers: the chibicc build passes small records by value wrongly.
+// The halves of a value of 128 bits.
 typedef struct Wide {
     u32 low;
     u32 high;
 } Wide;
 
-static void wide_load(Lowerer *l, u32 address, Wide *result) {
-    result->low = emit(l, IR_LOAD, IR_64, address, IR_NO_VALUE, IR_NO_VALUE);
+static Wide wide_load(Lowerer *l, u32 address) {
+    Wide result;
+    result.low = emit(l, IR_LOAD, IR_64, address, IR_NO_VALUE, IR_NO_VALUE);
     u32 high_address = address_add(l, address, 8);
-    result->high = emit(l, IR_LOAD, IR_64, high_address, IR_NO_VALUE, IR_NO_VALUE);
+    result.high = emit(l, IR_LOAD, IR_64, high_address, IR_NO_VALUE, IR_NO_VALUE);
+    return result;
 }
 
-static u32 wide_store(Lowerer *l, const Wide *value) {
+static u32 wide_store(Lowerer *l, Wide value) {
     u32 result = slot_new(l, 16, 16);
-    emit(l, IR_STORE, IR_VOID, result, value->low, IR_NO_VALUE);
+    emit(l, IR_STORE, IR_VOID, result, value.low, IR_NO_VALUE);
     u32 high_address = address_add(l, result, 8);
-    emit(l, IR_STORE, IR_VOID, high_address, value->high, IR_NO_VALUE);
+    emit(l, IR_STORE, IR_VOID, high_address, value.high, IR_NO_VALUE);
     return result;
 }
 
@@ -818,60 +819,70 @@ static u32 wide_zero(Lowerer *l) {
     return constant(l, IR_64, 0);
 }
 
-static void wide_add(Lowerer *l, const Wide *a, const Wide *b, Wide *result) {
-    u32 low = binary_value(l, IR_ADD, IR_64, a->low, b->low, false);
-    u32 carry = binary_value(l, IR_LESS, IR_U8, low, a->low, false);
+static Wide wide_add(Lowerer *l, Wide a, Wide b) {
+    Wide result;
+    u32 low = binary_value(l, IR_ADD, IR_64, a.low, b.low, false);
+    u32 carry = binary_value(l, IR_LESS, IR_U8, low, a.low, false);
     u32 carry_word = emit(l, IR_CONVERT, IR_64, carry, IR_NO_VALUE, IR_NO_VALUE);
-    u32 high = binary_value(l, IR_ADD, IR_64, a->high, b->high, false);
-    result->high = binary_value(l, IR_ADD, IR_64, high, carry_word, false);
-    result->low = low;
+    u32 high = binary_value(l, IR_ADD, IR_64, a.high, b.high, false);
+    result.high = binary_value(l, IR_ADD, IR_64, high, carry_word, false);
+    result.low = low;
+    return result;
 }
 
-static void wide_subtract(Lowerer *l, const Wide *a, const Wide *b, Wide *result) {
-    u32 low = binary_value(l, IR_SUBTRACT, IR_64, a->low, b->low, false);
-    u32 borrow = binary_value(l, IR_LESS, IR_U8, a->low, b->low, false);
+static Wide wide_subtract(Lowerer *l, Wide a, Wide b) {
+    Wide result;
+    u32 low = binary_value(l, IR_SUBTRACT, IR_64, a.low, b.low, false);
+    u32 borrow = binary_value(l, IR_LESS, IR_U8, a.low, b.low, false);
     u32 borrow_word = emit(l, IR_CONVERT, IR_64, borrow, IR_NO_VALUE, IR_NO_VALUE);
-    u32 high = binary_value(l, IR_SUBTRACT, IR_64, a->high, b->high, false);
-    result->high = binary_value(l, IR_SUBTRACT, IR_64, high, borrow_word, false);
-    result->low = low;
+    u32 high = binary_value(l, IR_SUBTRACT, IR_64, a.high, b.high, false);
+    result.high = binary_value(l, IR_SUBTRACT, IR_64, high, borrow_word, false);
+    result.low = low;
+    return result;
 }
 
-static void wide_negate(Lowerer *l, const Wide *a, Wide *result) {
+static Wide wide_negate(Lowerer *l, Wide a) {
     Wide zero;
     zero.low = wide_zero(l);
     zero.high = wide_zero(l);
-    wide_subtract(l, &zero, a, result);
+    Wide result = wide_subtract(l, zero, a);
+    return result;
 }
 
-static void wide_select(Lowerer *l, u32 condition, const Wide *a, const Wide *b, Wide *result) {
-    u32 low = emit(l, IR_SELECT, IR_64, condition, a->low, b->low);
-    u32 high = emit(l, IR_SELECT, IR_64, condition, a->high, b->high);
-    result->low = low;
-    result->high = high;
+static Wide wide_select(Lowerer *l, u32 condition, Wide a, Wide b) {
+    Wide result;
+    u32 low = emit(l, IR_SELECT, IR_64, condition, a.low, b.low);
+    u32 high = emit(l, IR_SELECT, IR_64, condition, a.high, b.high);
+    result.low = low;
+    result.high = high;
+    return result;
 }
 
 // The product of two words, all 128 bits: the low word and the high word
 // of one mul.
-static void word_product(Lowerer *l, u32 a, u32 b, Wide *result) {
+static Wide word_product(Lowerer *l, u32 a, u32 b) {
+    Wide result;
     u32 low = binary_value(l, IR_MULTIPLY, IR_64, a, b, false);
     u32 high = emit(l, IR_MULTIPLY_HIGH, IR_64, a, b, IR_NO_VALUE);
-    result->low = low;
-    result->high = high;
+    result.low = low;
+    result.high = high;
+    return result;
 }
 
-static void wide_multiply(Lowerer *l, const Wide *a, const Wide *b, Wide *result) {
-    Wide product;
-    word_product(l, a->low, b->low, &product);
-    u32 cross_a = binary_value(l, IR_MULTIPLY, IR_64, a->low, b->high, false);
-    u32 cross_b = binary_value(l, IR_MULTIPLY, IR_64, a->high, b->low, false);
+static Wide wide_multiply(Lowerer *l, Wide a, Wide b) {
+    Wide product = word_product(l, a.low, b.low);
+    u32 cross_a = binary_value(l, IR_MULTIPLY, IR_64, a.low, b.high, false);
+    u32 cross_b = binary_value(l, IR_MULTIPLY, IR_64, a.high, b.low, false);
     u32 high = binary_value(l, IR_ADD, IR_64, product.high, cross_a, false);
-    result->high = binary_value(l, IR_ADD, IR_64, high, cross_b, false);
-    result->low = product.low;
+    Wide result;
+    result.high = binary_value(l, IR_ADD, IR_64, high, cross_b, false);
+    result.low = product.low;
+    return result;
 }
 
 // Shifts by a count in a word. A shift of the IR by the width or more gives
 // 0, so the two cases of a count below and above 64 combine with no branch.
-static void wide_shift(Lowerer *l, bool left, bool arithmetic, const Wide *a, u32 count, Wide *result) {
+static Wide wide_shift(Lowerer *l, bool left, bool arithmetic, Wide a, u32 count) {
     u32 sixty_four = constant(l, IR_64, 64);
     u32 below = binary_value(l, IR_LESS, IR_U8, count, sixty_four, false);
     u32 rest = binary_value(l, IR_SUBTRACT, IR_64, sixty_four, count, false);
@@ -879,44 +890,45 @@ static void wide_shift(Lowerer *l, bool left, bool arithmetic, const Wide *a, u3
     Wide near;
     Wide far;
     if (left) {
-        near.low = emit(l, IR_SHIFT_LEFT, IR_64, a->low, count, 64);
-        u32 high = emit(l, IR_SHIFT_LEFT, IR_64, a->high, count, 64);
-        u32 carried = emit(l, IR_SHIFT_RIGHT, IR_64, a->low, rest, 64);
+        near.low = emit(l, IR_SHIFT_LEFT, IR_64, a.low, count, 64);
+        u32 high = emit(l, IR_SHIFT_LEFT, IR_64, a.high, count, 64);
+        u32 carried = emit(l, IR_SHIFT_RIGHT, IR_64, a.low, rest, 64);
         near.high = binary_value(l, IR_OR, IR_64, high, carried, false);
         far.low = wide_zero(l);
-        far.high = emit(l, IR_SHIFT_LEFT, IR_64, a->low, past, 64);
+        far.high = emit(l, IR_SHIFT_LEFT, IR_64, a.low, past, 64);
     } else {
-        u32 low = emit(l, IR_SHIFT_RIGHT, IR_64, a->low, count, 64);
-        u32 carried = emit(l, IR_SHIFT_LEFT, IR_64, a->high, rest, 64);
+        u32 low = emit(l, IR_SHIFT_RIGHT, IR_64, a.low, count, 64);
+        u32 carried = emit(l, IR_SHIFT_LEFT, IR_64, a.high, rest, 64);
         near.low = binary_value(l, IR_OR, IR_64, low, carried, false);
-        near.high = emit(l, IR_SHIFT_RIGHT, IR_64, a->high, count, 64);
+        near.high = emit(l, IR_SHIFT_RIGHT, IR_64, a.high, count, 64);
         l->ir->b2[near.high] = arithmetic ? 1 : 0;
-        far.low = emit(l, IR_SHIFT_RIGHT, IR_64, a->high, past, 64);
+        far.low = emit(l, IR_SHIFT_RIGHT, IR_64, a.high, past, 64);
         l->ir->b2[far.low] = arithmetic ? 1 : 0;
         if (arithmetic) {
             u32 sixty_three = constant(l, IR_64, 63);
-            far.high = emit(l, IR_SHIFT_RIGHT, IR_64, a->high, sixty_three, 64);
+            far.high = emit(l, IR_SHIFT_RIGHT, IR_64, a.high, sixty_three, 64);
             l->ir->b2[far.high] = 1;
         } else {
             far.high = wide_zero(l);
         }
     }
-    wide_select(l, below, &near, &far, result);
+    Wide result = wide_select(l, below, near, far);
+    return result;
 }
 
-static u32 wide_compare(Lowerer *l, Ir_Op op, const Wide *a, const Wide *b, bool is_signed) {
+static u32 wide_compare(Lowerer *l, Ir_Op op, Wide a, Wide b, bool is_signed) {
     u32 result;
     if (op == IR_EQUAL || op == IR_NOT_EQUAL) {
-        u32 low = binary_value(l, IR_XOR, IR_64, a->low, b->low, false);
-        u32 high = binary_value(l, IR_XOR, IR_64, a->high, b->high, false);
+        u32 low = binary_value(l, IR_XOR, IR_64, a.low, b.low, false);
+        u32 high = binary_value(l, IR_XOR, IR_64, a.high, b.high, false);
         u32 both = binary_value(l, IR_OR, IR_64, low, high, false);
         u32 zero = wide_zero(l);
         result = binary_value(l, op, IR_U8, both, zero, false);
     } else {
         // The high halves decide, with the sign; equal high halves leave it to the low ones.
-        u32 high_equal = binary_value(l, IR_EQUAL, IR_U8, a->high, b->high, false);
-        u32 by_high = binary_value(l, op, IR_U8, a->high, b->high, is_signed);
-        u32 by_low = binary_value(l, op, IR_U8, a->low, b->low, false);
+        u32 high_equal = binary_value(l, IR_EQUAL, IR_U8, a.high, b.high, false);
+        u32 by_high = binary_value(l, op, IR_U8, a.high, b.high, is_signed);
+        u32 by_low = binary_value(l, op, IR_U8, a.low, b.low, false);
         result = emit(l, IR_SELECT, IR_U8, high_equal, by_low, by_high);
     }
     return result;
@@ -924,11 +936,11 @@ static u32 wide_compare(Lowerer *l, Ir_Op op, const Wide *a, const Wide *b, bool
 
 // Division by 128 steps of shift and subtract: the runtime library of
 // formula does not exist yet, so each site holds its loop.
-static void wide_divide_unsigned(Lowerer *l, const Wide *a, const Wide *b, Wide *quotient, Wide *remainder) {
+static void wide_divide_unsigned(Lowerer *l, Wide a, Wide b, Wide *quotient, Wide *remainder) {
     Wide zero;
     zero.low = wide_zero(l);
     zero.high = wide_zero(l);
-    u32 zero_divisor = wide_compare(l, IR_EQUAL, b, &zero, false);
+    u32 zero_divisor = wide_compare(l, IR_EQUAL, b, zero, false);
     u32 trap_block = block_new(l);
     u32 start = block_new(l);
     branch(l, zero_divisor, trap_block, start);
@@ -968,23 +980,19 @@ static void wide_divide_unsigned(Lowerer *l, const Wide *a, const Wide *b, Wide 
     // r = r << 1 | the bit of a.
     u32 sixty_four = constant(l, IR_64, 64);
     u32 past = binary_value(l, IR_SUBTRACT, IR_64, bit, sixty_four, false);
-    u32 from_low = emit(l, IR_SHIFT_RIGHT, IR_64, a->low, bit, 64);
-    u32 from_high = emit(l, IR_SHIFT_RIGHT, IR_64, a->high, past, 64);
+    u32 from_low = emit(l, IR_SHIFT_RIGHT, IR_64, a.low, bit, 64);
+    u32 from_high = emit(l, IR_SHIFT_RIGHT, IR_64, a.high, past, 64);
     u32 a_bit = binary_value(l, IR_OR, IR_64, from_low, from_high, false);
     a_bit = binary_value(l, IR_AND, IR_64, a_bit, one, false);
-    Wide shifted;
-    wide_shift(l, true, false, &r, one, &shifted);
+    Wide shifted = wide_shift(l, true, false, r, one);
     shifted.low = binary_value(l, IR_OR, IR_64, shifted.low, a_bit, false);
-    u32 fits = wide_compare(l, IR_GREATER_EQUAL, &shifted, b, false);
-    Wide reduced;
-    wide_subtract(l, &shifted, b, &reduced);
-    Wide next_r;
-    wide_select(l, fits, &reduced, &shifted, &next_r);
+    u32 fits = wide_compare(l, IR_GREATER_EQUAL, shifted, b, false);
+    Wide reduced = wide_subtract(l, shifted, b);
+    Wide next_r = wide_select(l, fits, reduced, shifted);
     Wide fit;
     fit.low = emit(l, IR_CONVERT, IR_64, fits, IR_NO_VALUE, IR_NO_VALUE);
     fit.high = wide_zero(l);
-    Wide q_bit;
-    wide_shift(l, true, false, &fit, bit, &q_bit);
+    Wide q_bit = wide_shift(l, true, false, fit, bit);
     Wide next_q;
     next_q.low = binary_value(l, IR_OR, IR_64, q.low, q_bit.low, false);
     next_q.high = binary_value(l, IR_OR, IR_64, q.high, q_bit.high, false);
@@ -1003,30 +1011,27 @@ static void wide_divide_unsigned(Lowerer *l, const Wide *a, const Wide *b, Wide 
     remainder->high = read_variable(l, variables[4], exit);
 }
 
-static void wide_divide(Lowerer *l, const Wide *a, const Wide *b, bool is_signed, Wide *quotient, Wide *remainder) {
+static void wide_divide(Lowerer *l, Wide a, Wide b, bool is_signed, Wide *quotient, Wide *remainder) {
     if (!is_signed) {
         wide_divide_unsigned(l, a, b, quotient, remainder);
     } else {
         // The magnitudes, then the signs: the quotient is negative when the
         // signs differ, the remainder has the sign of the dividend.
         u32 zero = wide_zero(l);
-        u32 a_negative = binary_value(l, IR_LESS, IR_U8, a->high, zero, true);
-        u32 b_negative = binary_value(l, IR_LESS, IR_U8, b->high, zero, true);
-        Wide negated;
-        Wide a_magnitude;
-        wide_negate(l, a, &negated);
-        wide_select(l, a_negative, &negated, a, &a_magnitude);
-        Wide b_magnitude;
-        wide_negate(l, b, &negated);
-        wide_select(l, b_negative, &negated, b, &b_magnitude);
+        u32 a_negative = binary_value(l, IR_LESS, IR_U8, a.high, zero, true);
+        u32 b_negative = binary_value(l, IR_LESS, IR_U8, b.high, zero, true);
+        Wide negated = wide_negate(l, a);
+        Wide a_magnitude = wide_select(l, a_negative, negated, a);
+        negated = wide_negate(l, b);
+        Wide b_magnitude = wide_select(l, b_negative, negated, b);
         Wide q;
         Wide r;
-        wide_divide_unsigned(l, &a_magnitude, &b_magnitude, &q, &r);
+        wide_divide_unsigned(l, a_magnitude, b_magnitude, &q, &r);
         u32 differ = binary_value(l, IR_XOR, IR_U8, a_negative, b_negative, false);
-        wide_negate(l, &q, &negated);
-        wide_select(l, differ, &negated, &q, quotient);
-        wide_negate(l, &r, &negated);
-        wide_select(l, a_negative, &negated, &r, remainder);
+        negated = wide_negate(l, q);
+        *quotient = wide_select(l, differ, negated, q);
+        negated = wide_negate(l, r);
+        *remainder = wide_select(l, a_negative, negated, r);
     }
 }
 
@@ -1042,40 +1047,37 @@ static u32 word_of(Lowerer *l, u32 value, u32 type) {
 // boolean for a comparison. a and b are addresses; b is a count for a shift.
 static u32 wide_operation(Lowerer *l, Token_Kind op, u32 type, u32 a_address, u32 b_value, u32 b_type) {
     bool is_signed = type_signed(l->types, type);
-    Wide a;
-    wide_load(l, a_address, &a);
+    Wide a = wide_load(l, a_address);
     Wide value = a;
     u32 result = IR_NO_VALUE;
     if (op == TOKEN_SHIFT_LEFT || op == TOKEN_SHIFT_RIGHT) {
         u32 count = word_of(l, b_value, b_type);
-        wide_shift(l, op == TOKEN_SHIFT_LEFT, is_signed, &a, count, &value);
-        result = wide_store(l, &value);
+        value = wide_shift(l, op == TOKEN_SHIFT_LEFT, is_signed, a, count);
+        result = wide_store(l, value);
     } else {
-        Wide b;
-        wide_load(l, b_value, &b);
+        Wide b = wide_load(l, b_value);
         switch (op) {
-        case TOKEN_PLUS: wide_add(l, &a, &b, &value); break;
-        case TOKEN_MINUS: wide_subtract(l, &a, &b, &value); break;
-        case TOKEN_STAR: wide_multiply(l, &a, &b, &value); break;
+        case TOKEN_PLUS: value = wide_add(l, a, b); break;
+        case TOKEN_MINUS: value = wide_subtract(l, a, b); break;
+        case TOKEN_STAR: value = wide_multiply(l, a, b); break;
         case TOKEN_SLASH:
         case TOKEN_PERCENT:
         case TOKEN_PERCENT_PERCENT: {
             Wide q;
             Wide r;
-            wide_divide(l, &a, &b, is_signed, &q, &r);
+            wide_divide(l, a, b, is_signed, &q, &r);
             value = op == TOKEN_SLASH ? q : r;
             if (op == TOKEN_PERCENT_PERCENT && is_signed) {
                 // The sign of the divisor: r + b when r is not 0 and the signs differ.
                 Wide zero;
                 zero.low = wide_zero(l);
                 zero.high = zero.low;
-                u32 nonzero = wide_compare(l, IR_NOT_EQUAL, &r, &zero, false);
+                u32 nonzero = wide_compare(l, IR_NOT_EQUAL, r, zero, false);
                 u32 signs = binary_value(l, IR_XOR, IR_64, r.high, b.high, false);
                 u32 differ = binary_value(l, IR_LESS, IR_U8, signs, zero.low, true);
                 u32 both = binary_value(l, IR_AND, IR_U8, nonzero, differ, false);
-                Wide adjusted;
-                wide_add(l, &r, &b, &adjusted);
-                wide_select(l, both, &adjusted, &r, &value);
+                Wide adjusted = wide_add(l, r, b);
+                value = wide_select(l, both, adjusted, r);
             }
             break;
         }
@@ -1093,10 +1095,10 @@ static u32 wide_operation(Lowerer *l, Token_Kind op, u32 type, u32 a_address, u3
             break;
         }
         default:
-            result = wide_compare(l, comparison_op(op), &a, &b, is_signed);
+            result = wide_compare(l, comparison_op(op), a, b, is_signed);
             break;
         }
-        if (result == IR_NO_VALUE) result = wide_store(l, &value);
+        if (result == IR_NO_VALUE) result = wide_store(l, value);
     }
     return result;
 }
@@ -1711,13 +1713,12 @@ static u32 lower_conversion(Lowerer *l, u32 node, u32 value_node) {
         } else {
             halves.high = constant(l, IR_64, 0);
         }
-        result = wide_store(l, &halves);
+        result = wide_store(l, halves);
     } else if (wide_from && !wide_to && integer_to) {
         u32 low = emit(l, IR_LOAD, IR_64, value, IR_NO_VALUE, IR_NO_VALUE);
         result = emit(l, IR_CONVERT, to_ir, low, IR_NO_VALUE, IR_NO_VALUE);
     } else if (wide_from != wide_to && (types->kinds[to] == KIND_BOOLEAN)) {
-        Wide halves;
-        wide_load(l, value, &halves);
+        Wide halves = wide_load(l, value);
         u32 both = binary_value(l, IR_OR, IR_64, halves.low, halves.high, false);
         result = binary_value(l, IR_NOT_EQUAL, to_ir, both, constant(l, IR_64, 0), false);
     } else if (types->kinds[from] == KIND_CSTRING && types->kinds[to] == KIND_STRING) {
@@ -1783,7 +1784,7 @@ static u32 lower_expression_inner(Lowerer *l, u32 node) {
         Wide halves;
         halves.low = constant(l, IR_64, (i64)value.low);
         halves.high = constant(l, IR_64, (i64)value.high);
-        result = wide_store(l, &halves);
+        result = wide_store(l, halves);
     } else if (program->node_modes[node] == MODE_CONSTANT) {
         Ir_Type type = node_ir_type(l, node);
         result = constant(l, type, constant_bits(l, node));
@@ -1807,16 +1808,15 @@ static u32 lower_expression_inner(Lowerer *l, u32 node) {
             if (l->types->kinds[program->node_types[node]] == KIND_SIMD || l->types->kinds[program->node_types[node]] == KIND_ARRAY) {
                 result = vector_unary(l, op, program->node_types[node], operand);
             } else if (type_wide(l->types, program->node_types[node]) && (op == TOKEN_MINUS || op == TOKEN_TILDE)) {
-                Wide value;
-                wide_load(l, operand, &value);
+                Wide value = wide_load(l, operand);
                 Wide changed;
                 if (op == TOKEN_MINUS) {
-                    wide_negate(l, &value, &changed);
+                    changed = wide_negate(l, value);
                 } else {
                     changed.low = emit(l, IR_NOT, IR_64, value.low, IR_NO_VALUE, IR_NO_VALUE);
                     changed.high = emit(l, IR_NOT, IR_64, value.high, IR_NO_VALUE, IR_NO_VALUE);
                 }
-                result = wide_store(l, &changed);
+                result = wide_store(l, changed);
             } else if (op == TOKEN_MINUS) result = emit(l, IR_NEGATE, type, operand, IR_NO_VALUE, IR_NO_VALUE);
             else if (op == TOKEN_TILDE) result = emit(l, IR_NOT, type, operand, IR_NO_VALUE, IR_NO_VALUE);
             else if (op == TOKEN_NOT) result = binary_value(l, IR_XOR, type, operand, constant(l, type, 1), false);
