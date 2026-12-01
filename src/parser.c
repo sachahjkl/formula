@@ -59,6 +59,10 @@ static u32 node_add(Parser *p, Node_Kind kind, u32 token, u32 a, u32 b) {
         index = s->node_count++;
     }
     s->node_kinds[index] = (u8)kind;
+    // A node comes when its tokens are read: its last one is the one before
+    // the parser, or its own token when the parser has not passed it yet.
+    u32 last = p->token > 0 ? p->token - 1 : 0;
+    s->node_ends[index] = last > token ? last : token;
     s->node_tokens[index] = token;
     s->node_a[index] = a;
     s->node_b[index] = b;

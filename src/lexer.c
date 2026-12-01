@@ -25,6 +25,7 @@ void source_create(Arena *arena, Source *source, Output *diagnostics) {
     source->node_tokens = ARENA_PUSH_ARRAY(arena, u32, NODE_CAPACITY);
     source->node_a = ARENA_PUSH_ARRAY(arena, u32, NODE_CAPACITY);
     source->node_b = ARENA_PUSH_ARRAY(arena, u32, NODE_CAPACITY);
+    source->node_ends = ARENA_PUSH_ARRAY(arena, u32, NODE_CAPACITY);
     // extra[0] is "no list", and the node 0 is "no node".
     u32_array_push(arena, &source->extra, 0);
     source->node_count = 1;

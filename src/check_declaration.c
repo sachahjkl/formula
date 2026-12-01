@@ -7,6 +7,34 @@
 
 #define LOCAL_CAPACITY ((u32)1 << 16)
 
+// The end of the text of a node: the end of its last token. diagnostic_end
+// keeps the line of the first token only.
+static u32 node_end(Source *s, u32 node) {
+    u32 last = s->node_ends[node];
+    u32 result = s->token_ends[s->node_tokens[node]];
+    if (last > s->node_tokens[node] && last < s->token_count && s->token_ends[last] > result) result = s->token_ends[last];
+    return result;
+}
+
+// The first token of the text of a node: an operator or a postfix form
+// starts at its left operand. A selector keeps its name: its errors are
+// about the field.
+static u32 node_start(Source *s, u32 node) {
+    u32 result = s->node_tokens[node];
+    u32 at = node;
+    bool left = true;
+    while (left && at != 0) {
+        Node_Kind kind = (Node_Kind)s->node_kinds[at];
+        left = kind == NODE_BINARY || kind == NODE_CALL || kind == NODE_INDEX || kind == NODE_DEREFERENCE ||
+               kind == NODE_TYPE_ASSERTION || kind == NODE_OR_ELSE || kind == NODE_OR_RETURN;
+        if (left) {
+            at = s->node_a[at];
+            if (at != 0 && s->node_tokens[at] < result) result = s->node_tokens[at];
+        }
+    }
+    return result;
+}
+
 void error_at(Checker *c, u32 node, const char *message) {
     Source *s = c->source;
     if (c->speculative) {
@@ -14,9 +42,9 @@ void error_at(Checker *c, u32 node, const char *message) {
         speculation_fail();
         return;
     }
-    u32 token = s->node_tokens[node];
+    u32 token = node_start(s, node);
     diagnostic_begin(s, s->token_starts[token], message);
-    diagnostic_end(s, s->token_starts[token], s->token_ends[token]);
+    diagnostic_end(s, s->token_starts[token], node_end(s, node));
     s->error_count++;
 }
 
@@ -26,13 +54,13 @@ void error_with_type(Checker *c, u32 node, const char *message, u32 type) {
         speculation_fail();
         return;
     }
-    u32 token = s->node_tokens[node];
+    u32 token = node_start(s, node);
     u32 offset = s->token_starts[token];
     // The message, then the type: "message: ^i32".
     diagnostic_begin(s, offset, message);
     output_c(s->diagnostics, ": ");
     type_print(c->types, type, s->diagnostics);
-    diagnostic_end(s, offset, s->token_ends[token]);
+    diagnostic_end(s, offset, node_end(s, node));
     s->error_count++;
 }
 

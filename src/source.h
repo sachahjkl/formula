@@ -178,6 +178,7 @@ typedef struct Source {
     u32 *node_tokens;
     u32 *node_a;
     u32 *node_b;
+    u32 *node_ends;     // the last token of each node, for the span that a diagnostic underlines
     u32 node_count;
     u32 node_capacity;
     U32_Array extra;
