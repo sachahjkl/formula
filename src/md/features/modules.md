@@ -38,7 +38,7 @@ One mechanism: the pin of modus. A project names each source module that it does
 
 - **In modus**, the source modules come as inputs of a lexicon (`lexicon.lex`, `pins.lex`; `src/md/features/lexicon_inputs.md` of modus). The recipe gives the build program each one as a tree by its hash. formula adds no second description of a source.
 - **Outside modus** (a Linux tool in formula), the project commits a copy of the source, and its `pins.lex` holds the pin of that copy, in the same form. The build program checks that the tree hash of the copy equals the hash of the pin, and refuses the build on a difference, with the path of the copy.
-- **One reader of pins.** The build program reads `pins.lex` with the code of modus that reads pins, translated to formula: the same rule as the one writer of the module format ([../infrastructure/outputs.md](../infrastructure/outputs.md)).
+- **One reader of pins.** The build program reads `pins.lex` with the reader of modus, translated to formula: the same rule as the one writer of the module format ([../infrastructure/outputs.md](../infrastructure/outputs.md)). That reader is a contract source module of `src` with no `core:` import (planned: `modus:contract/pins`), built on the one Lex parser and evaluator of `src`. The tool of modus keeps only the host resolver (git, Nix) and calls it; the service `lexicons` uses it too. So it translates mechanically, as the module writer does.
 - **One tree hash.** A copy and a lexicon input of the same commit have one hash, because both use the tree hash of modus.
 - **The build reads no network.** An update is a new pin, and the copy when there is one: the diff shows each changed line to a reader.
 
@@ -71,6 +71,3 @@ A module is a function of its key. The cache keeps modules by key, so a build th
 - **A cache keyed by the times of the files.** A time says nothing on the content.
 - **A cache folder for each project.** Two projects build the same module twice, with no gain in safety: the key is exact.
 
-## Open questions
-
-- **The reader of pins** is in the tool of modus or in `src`. If it is in the tool, it imports `core:` and its translation is not mechanical ([../infrastructure/translator.md](../infrastructure/translator.md), "The scope").
