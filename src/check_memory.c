@@ -341,8 +341,9 @@ Operand check_compound(Checker *c, u32 node, u32 expected) {
             next++;
         }
     } else if (ok && kind == KIND_SLICE) {
-        // []T{...}: its elements live in an array of the procedure, as in Odin;
-        // an element may name its index, and the length follows the last one.
+        // []T{...}: its elements live in an array of the procedure, or, at the
+        // level of the file, in an array of the section of the variable, as in
+        // Odin; an element may name its index, and the length follows the last one.
         u32 element = types->elements[type];
         for (u32 i = 0; i < count && ok; i++) {
             u32 item = items[i];
@@ -358,10 +359,6 @@ Operand check_compound(Checker *c, u32 node, u32 expected) {
                 value = s->node_b[item];
             }
             if (ok) check_value_of_type(c, value, element, "the element has the type");
-        }
-        if (ok && c->procedure == NO_PROCEDURE) {
-            error_at(c, node, "a slice literal lives in a procedure: its elements are on its stack");
-            ok = false;
         }
     } else if (ok && count == 0) {
         // {}: the zero of any type, as in Odin.

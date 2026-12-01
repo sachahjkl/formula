@@ -124,6 +124,35 @@ void data_write(Program *program, Section section, u64 offset, u32 type, u32 nod
             u64 size = types->sizes[type];
             for (u64 b = 0; b < size && b < 16; b++) at[b] = (u8)((b < 8 ? value.low >> (8 * b) : value.high >> (8 * (b - 8))));
         }
+    } else if (s->node_kinds[node] == NODE_COMPOUND && types->kinds[type] == KIND_SLICE) {
+        // A slice literal of the file: its elements in an array of the same
+        // section, then the address and the length of that array.
+        u32 elements = s->node_b[node];
+        u32 element = types->elements[type];
+        u64 size = types->sizes[element];
+        u64 length = 0;
+        u64 next = 0;
+        for (u32 i = 0; i < list_count(s, elements); i++) {
+            u32 item = list_items(s, elements)[i];
+            if (s->node_kinds[item] == NODE_FIELD_VALUE) next = k->integers[program->node_constants[s->node_a[item]]].low;
+            next++;
+            if (next > length) length = next;
+        }
+        if (length > 0) {
+            u64 array = data_reserve(program, section, size * length, types->aligns[element]);
+            next = 0;
+            for (u32 i = 0; i < list_count(s, elements); i++) {
+                u32 item = list_items(s, elements)[i];
+                bool named = s->node_kinds[item] == NODE_FIELD_VALUE;
+                if (named) next = k->integers[program->node_constants[s->node_a[item]]].low;
+                data_write(program, section, array + next * size, element, named ? s->node_b[item] : item);
+                next++;
+            }
+            data_pointer(program, section, offset, section, array);
+            // The place of the slice, after the reserve of its array.
+            u8 *place = section_arena(program, section)->base + offset;
+            memcpy(place + 8, &length, 8);
+        }
     } else if (s->node_kinds[node] == NODE_COMPOUND) {
         u32 elements = s->node_b[node];
         u64 next = 0;
