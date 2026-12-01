@@ -7,7 +7,7 @@ static const char *const op_names[] = {
     "shift_left", "shift_right", "negate", "not", "equal", "not_equal", "less", "less_equal", "greater", "greater_equal",
     "convert", "select", "slot", "load", "store", "call", "result", "jump", "branch", "return", "trap", "copy", "zero",
     "bounds", "data", "procedure", "call_indirect", "context", "set_context", "atomic", "fence", "cycles", "cpuid", "xgetbv", "rdrand", "rdseed", "breakpoint", "syscall", "host", "multiply_high", "vector", "vector_load", "vector_store", "vector_value", "vector_extract", "vector_insert",
-    "move", "fill", "pause", "sqrt", "x86",
+    "move", "fill", "pause", "sqrt", "x86", "vector_broadcast",
 };
 
 static void print_value(Ir *ir, Output *out, u32 v) {
@@ -97,13 +97,14 @@ void ir_print(Arena *arena, Program *program, u32 procedure, Output *out) {
                     output_c(out, " #");
                     output_u64(out, ir.b2[v]);
                 }
-                if ((op == IR_LOAD || op == IR_STORE) && ir.c[v] != IR_NO_VALUE) {
+                bool addressed = op == IR_LOAD || op == IR_STORE || op == IR_VECTOR_LOAD || op == IR_VECTOR_STORE;
+                if (addressed && ir.c[v] != IR_NO_VALUE) {
                     output_c(out, " + ");
                     print_value(&ir, out, ir.c[v]);
                     output_c(out, " * ");
                     output_u64(out, (u64)1 << (ir.b2[v] >> ADDRESS_SCALE_SHIFT));
                 }
-                if ((op == IR_LOAD || op == IR_STORE) && ir.constants[v] != 0) {
+                if (addressed && ir.constants[v] != 0) {
                     output_c(out, " +");
                     output_i64(out, ir.constants[v]);
                 }

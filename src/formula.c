@@ -29,4 +29,5 @@
 #include "system_linux.c"
 #include "test.c"
 #include "types.c"
+#include "vectorize.c"
 #include "x64.c"

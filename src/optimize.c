@@ -478,7 +478,9 @@ static u32 operands_of(Ir *ir, u32 v, u32 *out, u32 most) {
     bool b_value = op != IR_BRANCH && op != IR_RESULT && op != IR_RETURN && op != IR_JUMP && op != IR_PARAMETER;
     if (a_value && ir->a[v] != IR_NO_VALUE && ir->a[v] < ir->count) out[count++] = operand(ir, ir->a[v]);
     if (b_value && ir->b[v] != IR_NO_VALUE && ir->b[v] < ir->count) out[count++] = operand(ir, ir->b[v]);
-    if ((op == IR_SELECT || op == IR_ATOMIC || op == IR_VECTOR || op == IR_MOVE || op == IR_X86 || op == IR_LOAD || op == IR_STORE) && ir->c[v] != IR_NO_VALUE) out[count++] = operand(ir, ir->c[v]);
+    bool c_value = op == IR_SELECT || op == IR_ATOMIC || op == IR_VECTOR || op == IR_MOVE || op == IR_X86 || op == IR_LOAD || op == IR_STORE ||
+                   op == IR_VECTOR_LOAD || op == IR_VECTOR_STORE;
+    if (c_value && ir->c[v] != IR_NO_VALUE) out[count++] = operand(ir, ir->c[v]);
     if (op == IR_PHI || op == IR_CALL || op == IR_RETURN || op == IR_CALL_INDIRECT || op == IR_SYSCALL || op == IR_HOST) {
         u32 list = ir->c[v];
         for (u32 i = 0; list != IR_NO_VALUE && i < ir->extra.items[list] && count < most; i++) out[count++] = operand(ir, ir->extra.items[list + 1 + i]);

@@ -76,8 +76,9 @@ typedef enum Ir_Op {
     IR_VECTOR,        // a: the destination; b, c: the operands: addresses of 16 bytes each;
                       // the type: the type of a lane; b2: the Vector_Op. An SSE operation
     // The vectors as values, which only the release mode makes (vectors_promote):
-    IR_VECTOR_LOAD,   // a: the address; the 16 bytes there, of the type IR_V128
-    IR_VECTOR_STORE,  // a: the address; b: the vector
+    IR_VECTOR_LOAD,   // a: the address; the 16 bytes there, of the type IR_V128. The loop
+                      // vectorisation adds the rest of the address as IR_LOAD: constants, c, the scale
+    IR_VECTOR_STORE,  // a: the address; b: the vector; the rest of the address as IR_VECTOR_LOAD
     IR_VECTOR_VALUE,  // a, b: vectors; b2: the Vector_Op; c: the type of a lane
     IR_VECTOR_EXTRACT,// a: the vector; c: the index of the lane; the type of the lane
     IR_VECTOR_INSERT, // a: the vector; b: the value of the lane; c: its index
@@ -91,6 +92,8 @@ typedef enum Ir_Op {
                       // a, b, c: the operands, IR_NO_VALUE past the last; constants: the
                       // number of the control or debug register. The results 1 and 2 as
                       // those of a call, in rdx and rcx
+    IR_VECTOR_BROADCAST, // a: a scalar; c: its type; the vector with the scalar in each lane.
+                      // The release mode only
 } Ir_Op;
 
 // The operations of IR_VECTOR on each lane.
@@ -211,6 +214,9 @@ void compares_sink(Ir *ir);
 // The additions of a constant to the address of a load or a store become its
 // displacement, which the backend writes in the instruction.
 void addresses_fold(Ir *ir);
+// The counted loops whose body works element by element on arrays get a
+// loop of SSE2 vectors before the scalar loop, which runs the rest.
+void loops_vectorize(Ir *ir);
 // The calls of small procedures, replaced by copies of their IR.
 void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece);
 // The release mode: Program.procedure_call_counts, before the first inlining.

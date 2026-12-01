@@ -1,0 +1,3 @@
+type: Added
+
+**Loop vectorisation in the release mode**: a counted loop whose body loads, computes and stores array or slice elements at the counter, lane by lane (the four float operations on `f64` and `f32`; add, subtract, and, or and xor on `int`, `i32` and `u32`), runs two or four elements at a time with SSE2, then the rest one by one. The float results keep the same bits, a bounds check still traps at the same element, and the loop runs one element at a time when a stored range is less than 16 bytes from another range of the loop. `benchmarks/matmul` falls from 0.055 s to 0.033 s (C: 0.029 s).

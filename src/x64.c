@@ -1496,23 +1496,79 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         break;
     }
     case IR_VECTOR_LOAD:
-        load_value(g, RAX, ir->a[v]);
-        sse_memory(e, 0xF3, 0x6F, 0, RAX);
-        vector_to(g, g->locations[v], 0);
+        if (ir->c[v] != IR_NO_VALUE || ir->constants[v] != 0) {
+            // The form of the loop vectorisation: movdqu straight from
+            // [base + index * scale + displacement] into the register of the value.
+            Memory m = memory_of(g, v);
+            u8 d = is_xmm(g->locations[v].reg) ? (u8)(g->locations[v].reg - XMM0) : 0;
+            sse_memory_operand(e, 0xF3, 0x6F, d, m);
+            vector_to(g, g->locations[v], d);
+        } else {
+            load_value(g, RAX, ir->a[v]);
+            sse_memory(e, 0xF3, 0x6F, 0, RAX);
+            vector_to(g, g->locations[v], 0);
+        }
         break;
     case IR_VECTOR_STORE:
-        load_value(g, RAX, ir->a[v]);
-        sse_memory(e, 0xF3, 0x7F, vector_operand(g, ir->b[v], 0), RAX);
+        if (ir->c[v] != IR_NO_VALUE || ir->constants[v] != 0) {
+            u8 source = vector_operand(g, ir->b[v], 0);
+            Memory m = memory_of(g, v);
+            sse_memory_operand(e, 0xF3, 0x7F, source, m);
+        } else {
+            load_value(g, RAX, ir->a[v]);
+            sse_memory(e, 0xF3, 0x7F, vector_operand(g, ir->b[v], 0), RAX);
+        }
         break;
     case IR_VECTOR_VALUE: {
         // xmm0 = a, then the operation with b; pandn gives ~xmm0 & b: a &~ b
-        // loads b into xmm0.
+        // loads b into xmm0. The release mode works in the register of the
+        // result, as the floats do: d = a, then d op= b, with a and b
+        // swapped when b holds d and the operation commutes.
         Vector_Op operation = (Vector_Op)ir->b2[v];
         bool swap = operation == VECTOR_AND_NOT;
-        vector_load(g, 0, swap ? ir->b[v] : ir->a[v]);
-        u8 source = vector_operand(g, swap ? ir->a[v] : ir->b[v], 1);
-        sse_registers(e, vector_prefix((Ir_Type)ir->c[v]), vector_opcode((Ir_Type)ir->c[v], operation), 0, source);
-        vector_to(g, g->locations[v], 0);
+        u32 a = ir->a[v];
+        u32 b = ir->b[v];
+        u8 d = g->release && is_xmm(g->locations[v].reg) ? (u8)(g->locations[v].reg - XMM0) : NO_REGISTER;
+        bool commutes = operation == VECTOR_ADD || operation == VECTOR_MULTIPLY || operation == VECTOR_AND || operation == VECTOR_OR || operation == VECTOR_XOR;
+        bool b_in_d = d != NO_REGISTER && ir->ops[b] != IR_CONSTANT && g->locations[b].reg == XMM0 + d && a != b;
+        if (b_in_d && commutes) {
+            a = ir->b[v];
+            b = ir->a[v];
+            b_in_d = false;
+        }
+        if (d != NO_REGISTER && !swap && !b_in_d) {
+            u8 source = vector_operand(g, b, 1);
+            vector_load(g, d, a);
+            sse_registers(e, vector_prefix((Ir_Type)ir->c[v]), vector_opcode((Ir_Type)ir->c[v], operation), d, source);
+        } else {
+            vector_load(g, 0, swap ? ir->b[v] : ir->a[v]);
+            u8 source = vector_operand(g, swap ? ir->a[v] : ir->b[v], 1);
+            sse_registers(e, vector_prefix((Ir_Type)ir->c[v]), vector_opcode((Ir_Type)ir->c[v], operation), 0, source);
+            vector_to(g, g->locations[v], 0);
+        }
+        break;
+    }
+    case IR_VECTOR_BROADCAST: {
+        // The scalar into the low lane, then a shuffle: unpcklpd for f64,
+        // shufps 0 for f32, pshufd 0x44 or 0 for integer lanes.
+        Ir_Type lane = (Ir_Type)ir->c[v];
+        u8 d = is_xmm(g->locations[v].reg) ? (u8)(g->locations[v].reg - XMM0) : 0;
+        if (ir_type_is_float(lane)) {
+            u8 source = float_operand(g, ir->a[v], 1);
+            if (source != d) move(e, (u8)(XMM0 + d), (u8)(XMM0 + source));
+            if (lane == IR_F64) {
+                sse_registers(e, 0x66, 0x14, d, d);
+            } else {
+                sse_registers(e, 0, 0xC6, d, d);
+                x64_emit(e, 0);
+            }
+        } else {
+            load_value(g, RAX, ir->a[v]);
+            move_to_xmm(e, d, RAX);
+            sse_registers(e, 0x66, 0x70, d, d);
+            x64_emit(e, lane == IR_64 ? 0x44 : 0x00);
+        }
+        vector_to(g, g->locations[v], d);
         break;
     }
     case IR_VECTOR_EXTRACT: {
@@ -2068,9 +2124,12 @@ static bool has_location(Ir *ir, u32 v) {
         case IR_SELECT: case IR_ATOMIC: case IR_VECTOR: case IR_MOVE: case IR_X86:                     \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; operands_[2] = (ir)->c[v]; break;    \
         case IR_XGETBV: operands_[0] = (ir)->a[v]; break;                                             \
-        case IR_CPUID: case IR_VECTOR_STORE: case IR_VECTOR_VALUE: case IR_VECTOR_INSERT: case IR_FILL: \
+        case IR_CPUID: case IR_VECTOR_VALUE: case IR_VECTOR_INSERT: case IR_FILL:                     \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; break;                               \
-        case IR_VECTOR_LOAD: case IR_VECTOR_EXTRACT: case IR_SQRT: operands_[0] = (ir)->a[v]; break;   \
+        case IR_VECTOR_STORE:                                                                          \
+            operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; operands_[2] = (ir)->c[v]; break;    \
+        case IR_VECTOR_LOAD: operands_[0] = (ir)->a[v]; operands_[1] = (ir)->c[v]; break;              \
+        case IR_VECTOR_EXTRACT: case IR_SQRT: case IR_VECTOR_BROADCAST: operands_[0] = (ir)->a[v]; break; \
         case IR_RESULT: operands_[0] = (ir)->a[v]; break;                                              \
         case IR_CALL: case IR_RETURN: case IR_SYSCALL: case IR_HOST: list_ = (ir)->c[v]; break;       \
         case IR_CALL_INDIRECT: operands_[0] = (ir)->a[v]; list_ = (ir)->c[v]; break;                    \

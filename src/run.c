@@ -896,6 +896,7 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
                 break;
             }
             case IR_VECTOR_LOAD: case IR_VECTOR_STORE: case IR_VECTOR_VALUE: case IR_VECTOR_EXTRACT: case IR_VECTOR_INSERT:
+            case IR_VECTOR_BROADCAST:
                 // The release mode makes them; a run runs the IR of the debug mode.
                 fault(in, "a vector value of the release mode in a run", procedure);
                 break;
