@@ -4156,7 +4156,7 @@ static void lower_switch(Lowerer *l, u32 node) {
         // switch v in u: the tag of the union decides.
         u32 value_node = s->node_b[tag_node];
         union_type = program->node_types[value_node];
-        union_address = lower_expression(l, value_node);
+        union_address = (flags & SWITCH_REFERENCE) ? lower_address(l, value_node) : lower_expression(l, value_node);
         tag = union_has_tag(types, union_type) ? union_tag(l, union_address, union_type) : constant(l, IR_64, 0);
         tag_type = TYPE_U32;
     } else if (tag_node != 0) {
@@ -4217,8 +4217,13 @@ static void lower_switch(Lowerer *l, u32 node) {
             // The name of the switch: the variant read from the union, or the union.
             u32 entity = program->node_entities[clause];
             u32 value_type = program->entities.types[entity];
-            local_create(l, entity);
-            local_write(l, entity, value_type == union_type ? union_address : load_from(l, union_address, value_type));
+            if (flags & SWITCH_REFERENCE) {
+                // The name is the variant in the union itself, at its offset 0.
+                l->entity_slots[entity - l->entity_first] = union_address + 1;
+            } else {
+                local_create(l, entity);
+                local_write(l, entity, value_type == union_type ? union_address : load_from(l, union_address, value_type));
+            }
         }
         target_push(l, node, exit, NO_BLOCK);
         l->targets[l->target_count - 1].next_case_block = i + 1 < clause_count ? bodies[i + 1] : NO_BLOCK;

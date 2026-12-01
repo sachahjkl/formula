@@ -66,7 +66,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 | Procedures | `proc(a: T, b: U) -> (R, S)`, named and default parameters, several results | Call forms: default, `"c"`, `"contextless"` (section "Procedures") |
 | Records | `struct`, `#packed`, `#align(N)`, `#raw_union`, `using` of a field | Layout of Odin |
 | Enumerations | `enum u8 { A = 1, B = 2 }` | Closed: section "Enumerations" |
-| Unions | `union { A, B }`, `#no_nil`, `#shared_nil` | Layout of Odin: the data, then the tag |
+| Unions | `union { A, B }`, `#no_nil`, `#shared_nil` | Layout of Odin: the data, then the tag. `switch v in u` reads a copy of the variant; `switch &v in u` names the variant in `u` itself, so a write changes `u` |
 | Distinct types | `Handle :: distinct u64` | No implicit conversion |
 | Arrays | `[N]T`, `[]T` (slice: address and count), `[^]T` (multi-pointer), `string` (a slice of bytes of UTF-8), `cstring` | Bounds checked by default, `#no_bounds_check`. A slice literal `[]T{...}` keeps its elements in an array of the procedure, or, at the level of the file, in an array of the section of its variable, as in Odin; an element may name its index |
 | Bit sets | `bit_set[E; u32]`, `bit_set[0..<64]` | A flag set is a bit set of an enumeration |

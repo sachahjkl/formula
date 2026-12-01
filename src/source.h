@@ -124,6 +124,7 @@ enum {
     SWITCH_PARTIAL = 4,
     SWITCH_TYPE = 8, // switch v in x
     LOOP_REFERENCE = 16, // for &x in xs
+    SWITCH_REFERENCE = 32, // switch &v in x: v is the variant in x itself
 };
 
 #define FILE_MOST 65536

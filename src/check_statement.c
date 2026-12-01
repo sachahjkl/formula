@@ -569,6 +569,8 @@ static void check_switch(Checker *c, u32 node) {
         tag_ok = false;
         if (operand.mode != MODE_INVALID && types->kinds[operand.type] != KIND_UNION) {
             error_with_type(c, s->node_b[tag], "switch v in takes a union, not", operand.type);
+        } else if (operand.mode != MODE_INVALID && (flags & SWITCH_REFERENCE) && operand.mode != MODE_VARIABLE) {
+            error_at(c, s->node_b[tag], "switch &v in takes a variable: v is the variant in it");
         } else if (operand.mode != MODE_INVALID) {
             union_type = operand.type;
         }
@@ -647,7 +649,7 @@ static void check_switch(Checker *c, u32 node) {
             u32 name_node = s->node_a[tag];
             u32 value_type = single != TYPE_INVALID ? single : union_type;
             u32 entity = local_variable(c, token_text(s, s->node_tokens[name_node]), name_node, value_type);
-            c->program->entities.flags[entity] |= ENTITY_READ_ONLY;
+            if (!(flags & SWITCH_REFERENCE)) c->program->entities.flags[entity] |= ENTITY_READ_ONLY;
             c->program->node_entities[clause] = entity;
             scope_declare_local(c, entity, name_node);
         }

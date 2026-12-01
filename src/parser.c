@@ -1276,7 +1276,12 @@ static u32 parse_switch(Parser *p, u32 label, u32 flags) {
     // error in a statement of a case does not: the lists of the switch close.
     bool stop = false;
     if (peek(p) != TOKEN_LEFT_BRACE) {
-        // switch v in x: a switch on the type of a union.
+        // switch v in x: a switch on the type of a union; switch &v in x
+        // names the variant in x itself.
+        if (peek(p) == TOKEN_AND && peek_at(p, 1) == TOKEN_NAME && peek_at(p, 2) == TOKEN_IN) {
+            p->token++;
+            flags |= SWITCH_REFERENCE;
+        }
         if (peek(p) == TOKEN_NAME && peek_at(p, 1) == TOKEN_IN) {
             u32 name = node_add(p, NODE_NAME, p->token++, 0, 0);
             p->token++;

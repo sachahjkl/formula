@@ -322,10 +322,12 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
     u32 call_file = c->current_file;
     u32 declaration_file = file_of_node(s, procedure_node);
     bool ok = true;
+    // A last parameter ..T takes the positional arguments from its place on.
+    u32 variadic = parameter_count > 0 && (parameters[parameter_count - 1].flags & FIELD_VARIADIC) ? parameter_count - 1 : 0xFFFFFFFFu;
     // The arguments by position and by name, as for any call.
     for (u32 i = 0; i < argument_count && ok; i++) {
         u32 argument = list_items(s, arguments)[i];
-        u32 index = i;
+        u32 index = i >= variadic ? variadic : i;
         u32 value = argument;
         if (s->node_kinds[argument] == NODE_FIELD_VALUE) {
             Text name = token_text(s, s->node_tokens[s->node_a[argument]]);
@@ -338,7 +340,7 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
         if (index >= parameter_count) {
             error_at(c, argument, "the procedure has no parameter for this argument");
             ok = false;
-        } else {
+        } else if (index != variadic || given[index] == 0) {
             given[index] = value;
         }
     }
@@ -347,7 +349,7 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
     for (u32 p = 0; p < parameter_count && ok; p++) {
         u32 value = given[p];
         if (value == 0) {
-            if (parameters[p].default_node == 0) {
+            if (parameters[p].default_node == 0 && p != variadic) {
                 error_at(c, call, "an argument is missing: this parameter has no default value");
                 ok = false;
             }
@@ -376,6 +378,8 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
                 b->type = type;
                 b->constant = operand.constant;
             }
+        } else if (p == variadic) {
+            // The elements check against the type of the instance, below.
         } else if (parameters[p].type_node != 0) {
             // A plain parameter type gives its type to the argument, so .Name
             // and {...} find theirs. It is checked in the file of the
@@ -446,7 +450,20 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
         u32 first = types->field_firsts[type];
         for (u32 p = 0; p < parameter_count; p++) {
             if (parameters[p].flags & FIELD_POLYMORPHIC_NAME) continue;
-            if (given[p] != 0) check_value_of_type(c, given[p], types->field_types[first + runtime], "the argument has the type");
+            if (p == variadic) {
+                // Each positional argument from its place is an element; ..xs
+                // passes a slice whole.
+                u32 slice = types->field_types[first + runtime];
+                for (u32 i = p; i < argument_count; i++) {
+                    u32 argument = list_items(s, arguments)[i];
+                    if (s->node_kinds[argument] == NODE_FIELD_VALUE) continue;
+                    bool spread = s->node_kinds[argument] == NODE_UNARY && s->token_kinds[s->node_tokens[argument]] == TOKEN_ELLIPSIS;
+                    if (spread) check_value_of_type(c, s->node_a[argument], slice, "the slice has the type");
+                    else check_value_of_type(c, argument, types->elements[slice], "the element has the type");
+                }
+            } else if (given[p] != 0) {
+                check_value_of_type(c, given[p], types->field_types[first + runtime], "the argument has the type");
+            }
             runtime++;
         }
         u32 result_count = types->result_counts[type];
@@ -486,7 +503,11 @@ u32 instantiate_record(Checker *c, u32 call, u32 entity) {
         if (is_typeid && operand.mode == MODE_TYPE) {
             ok = bind_type(c, &bindings, value, name, operand.type);
         } else if (!is_typeid && operand.mode == MODE_CONSTANT && bindings.count < BINDING_MOST) {
+            // The type of the parameter names the imports of the file of the record.
+            u32 call_file = c->current_file;
+            c->current_file = file_of_node(s, struct_node);
             u32 type = parameters[p].type_node != 0 ? check_type(c, parameters[p].type_node) : type_default(types, operand.type);
+            c->current_file = call_file;
             convert_to(c, value, &operand, type, "the constant has the type");
             Binding *b = &bindings.items[bindings.count++];
             b->name = name;
@@ -507,12 +528,17 @@ u32 instantiate_record(Checker *c, u32 call, u32 entity) {
         } else {
             Temp scratch = scratch_begin(&c->arena, 1);
             Saved_Scope saved = bindings_enter(c, &bindings, scratch.arena);
+            // The fields name the declarations of the file of the record, not
+            // those of the file of the instance.
+            u32 call_file = c->current_file;
+            c->current_file = file_of_node(s, struct_node);
             result = type_new(types, s->node_kinds[struct_node] == NODE_UNION_TYPE ? KIND_UNION : KIND_STRUCT);
             types->names[result] = e->names[entity];
             // The type exists before its fields, so a field can point to it.
             // A speculation made no type of the shared table: no instance names it.
             if (!c->speculative) instance_add(c, entity, words, word_count, result);
             check_record_instance(c, struct_node, result);
+            c->current_file = call_file;
             bindings_leave(c, saved);
             scratch_end(scratch);
         }
