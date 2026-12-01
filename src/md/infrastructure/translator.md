@@ -6,11 +6,15 @@ The translator converts the Odin of the `src` of modus to formula by rule, so th
 
 ## The scope
 
-| Part of modus | Lines (2026-11-30) | Conversion |
-|---|---|---|
-| `src` | 606,617 | Mechanical: it imports `base:` and `modus:` only, and `core:` in the copy of the cryptography of Odin |
-| Tests | about 235,000 | Mechanical for the tests that import no `core:`. The others need `core:testing` and its neighbours, or a test runner of formula |
-| Tools | about 246,000 | Not mechanical: the tool imports `core:fmt`, `core:os`, `core:strings` and others. It stays in Odin until formula has a library for those uses, which the report counts |
+Measured by the report on 2026-12-01:
+
+| Part of modus | Files | Lines | Code lines | Conversion |
+|---|---|---|---|---|
+| `src` (no `*_test.odin`) | 1,415 | 606,633 | 457,268 | Mechanical: `core:` is imported by 4 files only ("The counts") |
+| Tests (`*_test.odin`) | 908 | 277,967 | 227,704 | Not mechanical: 901 of 908 files import `core:testing`. They need a test runner of formula with the same procedures |
+| Tools | 324 | 133,950 | 105,958 | Not mechanical: 268 files import `core:` (`fmt` 216, `strings` 195, `os` 130). The tool stays in Odin |
+
+A code line is a line that is not empty and not only a comment.
 
 The switch of modus needs `src` and its tests. The tool is a program of the host, and it can stay in Odin after the switch: the switch does not wait for it.
 
@@ -24,7 +28,7 @@ The switch of modus needs `src` and its tests. The tool is a program of the host
 
 - **An Odin program** in `tools/translate` of this repository, built with the Odin compiler of modus. It reads each file with `core:odin/parser` of the same release of Odin, and prints formula from the tree. Reason: the parser of the source language is the parser of its compiler; a second parser of Odin in C is code to keep that disappears at the switch.
 - **It keeps the comments** by their offsets in the tree.
-- **It writes a report**: for each construct, the count of uses and of files, and for each refusal, its place. The report comes first: it runs on `src`, the tests and the tools before the first code of the compiler, and its counts decide the parts of the language (`[dynamic]T`, `map`, `any`, `typeid`, `using`, each intrinsic). Then it is a measure of each layer ([../../../ROADMAP.md](../../../ROADMAP.md)).
+- **It writes a report**: for each construct, the count of uses and of files, and for each refusal, its place. The report came first: its counts decided the parts of the language ("The counts of `src` and what they decide"). Then it is a measure of each layer ([../../../ROADMAP.md](../../../ROADMAP.md)).
 
 ## The rules
 
@@ -40,19 +44,56 @@ Most constructs are the same text, because the syntax of formula is the syntax o
 | `#load(path)` | `#load(name)` of an input that the build program of modus declares |
 | `ODIN_OS`, `ODIN_ARCH`, `ODIN_DEBUG` and other constants of the compiler | Constants of the options of formula, by a table |
 | `#config(NAME, default)` | The same; the build program gives the value |
-| `[dynamic]T`, `map[K]V` (where used) | `Array(T)`, `Map(K, V)` of `base:`, with the allocator made explicit at each call |
 | `when` | The same |
 | `package name` | `module name`: a folder of Odin is a source module of formula ([../features/modules.md](../features/modules.md)) |
 
+## The counts of `src` and what they decide
+
+The report: `odin run tools/translate -- report <root of modus>` (1,415 files of `src` and 1,232 other files, no file refused by the parser, 33 s on one thread). The counts below are uses in `src` (files in brackets).
+
+| Construct | Uses in `src` | Decision |
+|---|---|---|
+| Reads of the Odin `context` | 0 | The context of formula does not meet modus ([../features/context.md](../features/context.md)) |
+| Call form `contextless` | 16,991 (1,225) | The same |
+| Call form `c` | 962 (244) | The same |
+| Call form of Odin (default) | 151 (26) | Translated to `contextless` where it reads no context, which is each case |
+| `[dynamic]T` | 1 (1) | Out of the language, as designed: the one use changes in Odin |
+| `map` | 0 | Out of the language |
+| `any` | 3 (1) | Out of the language: the one file (`boot/trust.odin`) changes in Odin |
+| `type_info_of` | 0 | No run-time type information |
+| `using` | 15 fields (9) | A field with `using` stays. `using` statements: 0 |
+| Polymorphic procedures, `$T` | 123 (55), 300 (67) | As designed |
+| Polymorphic records | 20 (14) | As designed |
+| `where` | 24 procedures (9), 8 records (4) | As designed |
+| `distinct` | 167 (53) | As designed |
+| `bit_set` | 132 (76) | As designed |
+| Unions | 10 (10); type switches 33 (18) | As designed |
+| `#simd` | 26 (12); `simd_` intrinsics 26 kinds | As designed |
+| `i128`, `u128` | 51 (3), 78 (16) | As designed |
+| Atomics | 15 kinds, `atomic_load` 603 (67) the most | As designed |
+| `volatile_load`, `volatile_store` | 230 (61), 139 (45) | As designed |
+| `#force_inline` | 535 (137) | As designed |
+| `or_return`, `or_else`, `or_break`/`or_continue` | 726 (141), 209 (10), 54 (33) | As designed |
+| `---` (no zero) | 109 (22) | As designed |
+| Matrices, `bit_field`, `#soa`, `#relative`, `#unroll` | 0 | Not needed by modus. `#soa` stays for the data-oriented code of other users |
+| `transmute` | 1,052 (301) | The same |
+| Intrinsics | 67 kinds | Each one gets a form in formula; 3 are of WebAssembly (below) |
+
+Attributes that the language must keep:
+
+- **Of the compiler:** `@(private)` 5,106, `@(export)` 591, `@(link_name)` 562, `@(rodata)` 556, `@(require_results)` 132, `@(optimization_mode)` 31, `@(enable_target_feature)` 8, `@(static)` 4, `@(linkage)` 1, `@(require)` 1.
+- **Of modus** (the compiler does not know them): `@(log_fact)` 2,859 (178), `@(parameter_ranges)` 7, `@(enum_getters)` 4, `@(member_texts)` 4. The tool of modus reads them from the source today. In formula, a declaration keeps each attribute that the compiler does not know, and the build program reads it in the message `Typechecked`: the build program of modus makes the same tables from them.
+
 ## What does not translate mechanically
 
-Each item is counted by the report before the work starts. The plan does each by hand once, in the Odin source of modus, so that the translator stays a printer:
+Each item is changed by hand once, in the Odin source of modus, or gets a rule; the translator stays a printer:
 
-- **A read of the Odin `context`** (`context.allocator`, `context.logger`, `context.user_ptr`). modus forbids it in `src`; any that remains is a fault of modus to fix in Odin first.
-- **`any`, `typeid` at run time, `type_info_of`, `fmt`-style printing.** formula has no run-time type information. A use becomes a table that `#run` builds, or a direct call.
-- **`core:` imports.** Only the copy of the cryptography of Odin uses them: it becomes a source module of modus with its own imports.
-- **`foreign` blocks and the assembly files** (`src/runtime/memory.asm`). They stay assembly of modus, which a module imports, or become procedures with intrinsics.
-- **Intrinsics of Odin with no formula form.** Each one is added to formula, or the use is changed in Odin.
+- **Inline assembly**: `asm()` of the fork of Odin, 35 procedures in 6 files (`boot/trust.odin`, `instruction_sets`, `random/entropy` with `rdrand` and `rdseed`, two demonstration modules, `modulus/instructions_amd64.odin`). Plan: an intrinsic for each instruction (`rdrand`, `rdseed`, and the others that the 6 files use), not inline assembly in formula. To measure: the list of instructions of the 35.
+- **Declarations with no body** (`foreign _ { name :: proc "c" (...) --- }`): 41 blocks in 34 files. Each one names an export of another module (`days_in_month` of `imports`) or a procedure of an assembly file of the runtime (`system_enter`). formula keeps the declaration with no body; the build program binds it to an import of a module or to the runtime.
+- **The assembly files of the runtime** (`src/runtime/memory.asm`, `enter.asm`): assembled by NASM today. They become assembly of modus that `assemble` reads, or procedures with intrinsics.
+- **`core:` in `src`**: 4 files. `aes_impl.odin` of the copy of the cryptography of Odin, two tests of AMD64 vectors whose names do not end in `_test.odin`, and `outside/projects/core_probe`, a probe of `core:` for outside modules. Each one changes in Odin, or stays out of the translation.
+- **The call form `win64`**: 25 uses in 2 files of `boot`. The boot program is a UEFI file, not a module ([../features/language.md](../features/language.md), "Procedures").
+- **WebAssembly**: `modulus` has files for `wasm64p32` (3 intrinsics of WebAssembly, `apic_wasm64p32.odin` and others). formula targets x86-64 only, so the WebAssembly kernel stays with Odin and LLVM.
 - **Behaviour that differs.** A program that depends on a detail that formula changes (the order of evaluation of a call's arguments, a result of a float expression contracted by LLVM) is found by the tests, not by the translator.
 
 ## The checks
@@ -63,6 +104,6 @@ Each item is counted by the report before the work starts. The plan does each by
 
 ## Refused forms
 
-- **A translation by hand.** 606,617 lines of `src`, which change each day until the switch.
+- **A translation by hand.** 606,633 lines of `src`, which change each day until the switch.
 - **A translator in C inside the compiler** (formula reads Odin). Two front ends in the compiler, and the compiler keeps a second language after the switch.
 - **A formula that reads Odin unchanged.** Then formula is Odin with another compiler, and it cannot add the context, `#run` and the build messages where they conflict with Odin.

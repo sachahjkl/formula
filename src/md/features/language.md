@@ -83,7 +83,10 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 
 - **Three call forms.** The default form takes the context when the procedure needs it ([context.md](context.md), "How the context travels"). `"contextless"` refuses any use of the context. `"c"` is the subset of System V of the module contract of modus: the call form of an export, of a call from another language and of a call from the system.
 - **The default form is System V with two changes.** It returns up to four integer results in `rax`, `rdx`, `rcx`, `r8`, and up to four float results in `xmm0` to `xmm3`. A record of more than 16 bytes passes by address, never by value in registers. Reason: one convention, close to the one the processor and the debuggers know, with the multiple results of the language in registers.
-- **`#force_inline` and `#force_no_inline`** as Odin: the 139 files of modus that use them keep their meaning.
+- **`#force_inline` and `#force_no_inline`** as Odin: 535 and 47 procedures of the `src` of modus keep their meaning.
+- **A declaration with no body** (`name :: proc "c" (...) ---`) names a procedure that the build binds: an export of an imported module, or a procedure of the runtime. It replaces the `foreign _ { }` blocks of Odin.
+- **Attributes.** The compiler acts on the attributes that it knows (`@(export)`, `@(private)`, `@(link_name)`, `@(rodata)`, `@(require_results)`, `@(optimization_mode)`, `@(enable_target_feature)`, `@(static)`). It keeps each other attribute on its declaration, with no check, for the build program: `@(log_fact)` of modus is read by the build program of modus, not by the compiler.
+- **No inline assembly.** An instruction that the language does not give is an intrinsic (`rdrand`, `rdseed`, `x86_cpuid`). The `asm()` of the fork of Odin has 35 uses in 6 files of modus; each one becomes an intrinsic. Reason: the backend knows what an intrinsic reads and writes, and an assembly block hides it from the allocator and the optimiser.
 - **No closure, no capture, no overload by type.** A procedure group (`proc{a, b}`) is an explicit list, as Odin.
 
 ## Polymorphism
@@ -108,7 +111,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 
 ## Atomics and volatile access
 
-- **Atomics** are the intrinsics of Odin that modus uses (139 files): `intrinsics.atomic_load_explicit(p, .Acquire)`, `atomic_store_explicit`, `atomic_add_explicit`, `atomic_compare_exchange_strong_explicit`, `atomic_exchange_explicit`, `atomic_thread_fence`, and the others. Their order argument is a constant. The compiler does not move a memory access across an atomic in the direction that its order forbids.
+- **Atomics** are the intrinsics of Odin that modus uses (15 kinds; `atomic_load` alone has 603 uses in 67 files): `intrinsics.atomic_load_explicit(p, .Acquire)`, `atomic_store_explicit`, `atomic_add_explicit`, `atomic_compare_exchange_strong_explicit`, `atomic_exchange_explicit`, `atomic_thread_fence`, and the others. Their order argument is a constant. The compiler does not move a memory access across an atomic in the direction that its order forbids.
 - **Volatile access** is `intrinsics.volatile_load(p)` and `volatile_store(p, v)` (86 files of modus): each one is exactly one access of its width, never merged, removed or split.
 - **`cpuid`, `read_cycle_counter`, `trap`, `debug_trap`, `unreachable`** are intrinsics too.
 
@@ -150,9 +153,11 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 ## What formula drops from Odin
 
 - **The implicit context of Odin.** formula has its own ([context.md](context.md)). modus uses none of the Odin context in `src`.
-- **`[dynamic]T`, `map`, `any` and run-time type information** as parts of the language. Type information is a compile-time value; a program that needs it at run time writes its tables with `#run`.
+- **`[dynamic]T`, `map`, `any` and run-time type information** as parts of the language. Type information is a compile-time value; a program that needs it at run time writes its tables with `#run`. The `src` of modus has 1 `[dynamic]T`, no `map`, 3 `any` in 1 file and no `type_info_of` (report of 2026-12-01).
 - **`core:`.** The library of formula is `base:` (the runtime, the intrinsics, arenas, `Array`, `Map`). modus imports `core:` only in its copy of the cryptography of Odin, which is then a source module of modus.
-- **`foreign` blocks** with a linker of the host. A module imports another module by the contract of modus; on Linux, the ELF wrapper fills the imports that reach the system ([../infrastructure/outputs.md](../infrastructure/outputs.md)).
+- **`foreign` blocks** with a linker of the host. A declaration with no body names an import; on Linux, the ELF wrapper fills the imports that reach the system ([../infrastructure/outputs.md](../infrastructure/outputs.md)).
+- **Inline assembly** (`asm()` of the fork). Intrinsics replace it (section "Procedures").
+- **Matrices, `bit_field`, `#relative`, `#unroll`.** The `src` of modus uses none (report of 2026-12-01).
 
 ## Refused forms
 
@@ -163,6 +168,5 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 
 ## Open questions
 
-- **The set of intrinsics.** The exact list is the list that modus uses, counted by the translator (337 files use `intrinsics.`). Each one gets a form in the interpreter and in the backend.
+- **The set of intrinsics.** The 67 kinds that the `src` of modus uses ([../infrastructure/translator.md](../infrastructure/translator.md), "The counts of `src` and what they decide"), minus the 3 of WebAssembly, plus one for each instruction of the 35 inline assembly procedures. Each one gets a form in the interpreter and in the backend.
 - **`f16`.** No user today.
-- **`[dynamic]T`, `map` and `any` outside the language.** The decision of "What formula drops from Odin" is checked against the counts of the report of the translator, before the first code of the typecheck. A construct that the `src` of modus uses in many files stays a part of the language.

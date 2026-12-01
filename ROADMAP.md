@@ -4,7 +4,6 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
-- **The report of the translator**: an Odin program reads the `src`, the tests and the tools of modus with `core:odin/parser` and counts each construct, intrinsic and `core:` import, by file. Its counts decide the parts of the language before the first code of the compiler ([src/md/infrastructure/translator.md](src/md/infrastructure/translator.md)).
 - **The project tool**: one command checks the changelog fragments and this roadmap, builds the compiler with clang and with chibicc, and runs the tests. It gives each later step a check in `nix flake check`; chibicc is pinned in the flake.
 - **The first program**: `main :: proc() -> i32 { return 42 }` becomes native code that the in-memory runner of the tests calls, and it returns 42. It goes through the lexer, the parser, a minimal typecheck, the SSA IR, the selection and the encoder ([src/md/infrastructure/outputs.md](src/md/infrastructure/outputs.md), "The in-memory runner of the tests"). Measures: the compiler built by clang and by chibicc gives the same code bytes; lines per second of the lexer and the parser on a generated corpus of 1,000,000 lines.
 
