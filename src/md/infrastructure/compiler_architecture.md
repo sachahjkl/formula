@@ -86,6 +86,7 @@ The release mode runs these passes; the debug mode runs pass 1 only. The costs a
 | 7 | Loop-invariant code motion | Moves invariant expressions and address computations out of loops | 700 |
 | 8 | Local load and store forwarding | Inside a block: a load after a store to the same place | 400 |
 | 9 | Loop vectorisation | A counted loop that works element by element on arrays gets a loop of SSE2 vectors before it ("Loop vectorisation") | 100 |
+| 10 | Pairs of f64 lanes | Two like f64 chains of a block become one chain of vectors of two lanes ("Pairs of f64 lanes") | 100 |
 
 Not in the set: vectorisation of other loops (reductions, conditions, strides, several blocks), loop unrolling (except `#unroll`), interprocedural alias analysis, profile-guided layout. Each one is a step only if the measure of the code of modus against LLVM names a loss that it removes ([speed_budget.md](speed_budget.md), "The code").
 
@@ -135,7 +136,7 @@ The output is a function of the inputs. The rules:
 2. **A hash table is never walked to make an output.** A table whose entries reach an output has an array in the order of rule 1 beside it.
 3. **Each unit writes its result in its own slot**, chosen by its stable index. The place phase reads the slots in order.
 4. **No address and no time** in an output.
-5. **No order of the evaluation of C.** The arguments of a C call run in an order that the compiler of the compiler chooses. A call with two arguments that each make a value gives other numbers of values under clang and chibicc, so other registers. Each value is made by its own statement; the test of the two builds finds a fault of this kind.
+5. **No order of the evaluation of C.** The arguments of a C call run in an order that the compiler of the compiler chooses. A call with two arguments that each make a value gives other numbers of values under clang and chibicc, so other registers. Each value is made by its own statement; the test of the two builds finds a fault of this kind. The same holds for an assignment whose right side is a call that can move the array of its left side (`ir->a[v] = f(ir, ...)`, where f appends a value): the address of the left side may be taken before or after the call. The result goes to a local first. In `constants_hoist` and `power_divide` this fault waited until a procedure grew past the room of its arrays at that call: the release code of `tests/vector_pairs.fm` differed between the two builds at 253ee70.
 6. **The test**: [../features/metaprogramming.md](../features/metaprogramming.md), "Determinism": 1 thread, 16 threads, and shuffled schedules give the same bytes.
 
 ## The state machines
@@ -233,6 +234,17 @@ The unit, the workspace, the wave, the windows of modification, a run of the int
 - **The first measure** (2026-12-01, one vector a turn, the least wall time of 7 runs taken in turn with the compiler before, pinned to one core, host load 20 to 70): matmul 0.055 s to 0.033 s (C 0.029 s); user cycles (perf, the least of 5) 240 M to 140 M, C 128 M.
 - **Measure of the unrolling** (2026-12-01, host load 17 to 59 from other builds, pinned to one core, old, new and C taken in turn, the least of 7): user cycles (`perf stat -e cycles:u`) of matmul 140 M with one vector a turn, 127 M with 4, C (clang -O2) 128 M; wall time 44.0 ms, 41.0 ms and 41.4 ms under that load. `formula bench` at load 62 to 72 gave the same results as C for the four programs, with times too noisy to compare.
 - **The other benchmarks**: nbody, sort and hash have no loop of the form and give the same bytes. The release corpus gives the same bytes: no loop of it has the form.
+
+### Pairs of f64 lanes
+
+- **The form** (`values_pair`, `src/slp.c`, after the loop vectorisation, in each block): the seeds are two stores of f64 8 bytes apart (one base, one index, one scale), and the sum of two like operations (`add` of two products, two sums, two differences or two quotients). From each seed, a pair of like operations (`add`, `subtract`, `multiply`, `divide` of f64) in the block becomes one operation on two lanes, recursively on its operands, 8 levels at most. A pair of loads 8 bytes apart is one `movdqu`, a value in both lanes a broadcast, and any other pair a gather of two scalars (`unpcklpd`).
+- **Bit-identical floats**: each lane runs the scalar operation of its element, and a sum seed adds lane 0 and lane 1 in the order of the source (lane 1 comes down by `unpckhpd`, then `addsd`). No reassociation.
+- **Only whole pairs go**: a pair of operations becomes a vector when every use of both of its scalars is a use by vector code of the same lane (an operation of a pair, a store of a seed, the sum of a seed). Else it is a gather of its scalars, which stay; a seed whose child is no vector goes, until nothing changes. The scalars of nbody's `dx` and `dy` are read by the sum of the squares and by the two updates of the speeds: all three pair, so the scalars go.
+- **Memory moves only past what it never meets**: the load of a pair sits at the earlier of its two loads, the store at the later of its two stores; between the two, each load (for a store) and each store must be at another place: the same base, index and scale with ranges apart, or another stack slot. Any other effect between them (a call, a division, a bounds check) keeps the pair apart. Two slices of parameters may be one array, so `points[i].x += dt * speeds[i].x` on two slices keeps its scalars; on two local arrays it pairs.
+- **The cost**: each vector operation, load and store takes the place of two instructions (1 saved); a broadcast, a gather and the two lanes of a sum cost 2. The block changes only when the sum saves.
+- **The backend**: `vector_pair` is `unpcklpd` of two floats; a lane of f64 (`vector_extract`) is a register move, then `unpckhpd` for lane 1; in the release mode each `vector_load` and `vector_store` is one `movdqu` with its memory operand.
+- **Measure** (2026-12-01, pinned to one core, old, new and C taken in turn, the least of 7 user cycles, host load 7 to 20): nbody 1,149 M to 997 M cycles (C 994 M), 3,725 M to 3,155 M instructions (C 2,775 M). sort, hash and matmul give the same bytes.
+- **Not built: interval splitting and preheaders for loops with several entries** (2026-12-01). The profiles of the benchmarks at 253ee70 show no spill in their hot loops (the accesses to the frame there carry under 1% of the samples; the search loop of hash keeps its values in registers), so a splitting of intervals removes no measured loss. The lowering gives every loop one entry that ends with a jump: 7 of 7 loops of the corpus, each loop of the benchmarks, and 200 of 201 loops of the tests have such a preheader (the other one has one entry that ends with a branch), so a pass that makes preheaders would run on no measured loop. Both wait in [../../../ROADMAP.md](../../../ROADMAP.md) for a loop that needs them.
 
 ## Refused forms
 

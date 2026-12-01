@@ -296,6 +296,7 @@ void optimize_release(Ir *ir, Program *program, u32 procedure, Arena *arena, Dat
     addresses_fold(ir);
     invariants_hoist(ir, program);
     loops_vectorize(ir);
+    values_pair(ir);
     constants_hoist(ir);
     compares_sink(ir);
 }

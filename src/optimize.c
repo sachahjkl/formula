@@ -149,20 +149,26 @@ static bool power_divide(Ir *ir, u32 v, u32 block, u32 place) {
     bool exact = divisor >= 2 && ((u64)1 << power) == divisor && ir->types[a] == type;
     u32 width = (u32)(8 * (type == IR_S8 || type == IR_U8 ? 1 : type == IR_S16 || type == IR_U16 ? 2 : type == IR_S32 || type == IR_U32 ? 4 : 8));
     if (exact && !is_signed && power < width) {
+        // Each constant goes to its own statement first: an append can move
+        // the arrays, and C does not order the address of the left side
+        // against the call.
+        u32 constant = constant_append(ir, type, op == IR_DIVIDE ? (i64)power : (i64)(divisor - 1));
         ir->ops[v] = op == IR_DIVIDE ? IR_SHIFT_RIGHT : IR_AND;
-        ir->b[v] = constant_append(ir, type, op == IR_DIVIDE ? (i64)power : (i64)(divisor - 1));
+        ir->b[v] = constant;
         ir->c[v] = op == IR_DIVIDE ? width : IR_NO_VALUE;
         ir->b2[v] = 0;
         result = true;
     } else if (exact && is_signed && op == IR_DIVIDE && type == IR_64 && power < 63) {
         u32 sign = value_append(ir, IR_SHIFT_RIGHT, type, block);
+        u32 sixty_three = constant_append(ir, type, 63);
         ir->a[sign] = a;
-        ir->b[sign] = constant_append(ir, type, 63);
+        ir->b[sign] = sixty_three;
         ir->c[sign] = 64;
         ir->b2[sign] = 1;
         u32 bias = value_append(ir, IR_SHIFT_RIGHT, type, block);
+        u32 shift = constant_append(ir, type, (i64)(64 - power));
         ir->a[bias] = sign;
-        ir->b[bias] = constant_append(ir, type, (i64)(64 - power));
+        ir->b[bias] = shift;
         ir->c[bias] = 64;
         u32 sum = value_append(ir, IR_ADD, type, block);
         ir->a[sum] = a;
@@ -170,9 +176,10 @@ static bool power_divide(Ir *ir, u32 v, u32 block, u32 place) {
         insert_before(ir, block, place, sum);
         insert_before(ir, block, place, bias);
         insert_before(ir, block, place, sign);
+        u32 power_constant = constant_append(ir, type, (i64)power);
         ir->ops[v] = IR_SHIFT_RIGHT;
         ir->a[v] = sum;
-        ir->b[v] = constant_append(ir, type, (i64)power);
+        ir->b[v] = power_constant;
         ir->c[v] = 64;
         ir->b2[v] = 1;
         result = true;
@@ -1191,12 +1198,28 @@ void constants_hoist(Ir *ir) {
                     Ir_Op op = (Ir_Op)ir->ops[v];
                     bool a_value = op != IR_CALL && op != IR_JUMP && op != IR_PARAMETER && op != IR_HOST && op != IR_CONSTANT && op != IR_DATA && op != IR_PROCEDURE && op != IR_SLOT;
                     bool b_value = op != IR_BRANCH && op != IR_RESULT && op != IR_RETURN && op != IR_JUMP && op != IR_PARAMETER && op != IR_CONSTANT && op != IR_DATA && op != IR_PROCEDURE && op != IR_SLOT && op != IR_CONVERT;
-                    if (a_value) ir->a[v] = hoisted(ir, ir->a[v], copies, chosen);
-                    if (b_value) ir->b[v] = hoisted(ir, ir->b[v], copies, chosen);
-                    if (op == IR_SELECT) ir->c[v] = hoisted(ir, ir->c[v], copies, chosen);
+                    // hoisted can move the arrays of the values: its result goes to a
+                    // local first, since C does not order the address of the left side
+                    // against the call.
+                    u32 copy = IR_NO_VALUE;
+                    if (a_value) {
+                        copy = hoisted(ir, ir->a[v], copies, chosen);
+                        ir->a[v] = copy;
+                    }
+                    if (b_value) {
+                        copy = hoisted(ir, ir->b[v], copies, chosen);
+                        ir->b[v] = copy;
+                    }
+                    if (op == IR_SELECT) {
+                        copy = hoisted(ir, ir->c[v], copies, chosen);
+                        ir->c[v] = copy;
+                    }
                     if (op == IR_PHI || op == IR_CALL || op == IR_RETURN || op == IR_CALL_INDIRECT) {
                         u32 at = ir->c[v];
-                        for (u32 i = 0; at != IR_NO_VALUE && i < ir->extra.items[at]; i++) ir->extra.items[at + 1 + i] = hoisted(ir, ir->extra.items[at + 1 + i], copies, chosen);
+                        for (u32 i = 0; at != IR_NO_VALUE && i < ir->extra.items[at]; i++) {
+                            copy = hoisted(ir, ir->extra.items[at + 1 + i], copies, chosen);
+                            ir->extra.items[at + 1 + i] = copy;
+                        }
                     }
                     list = &ir->block_instructions[b];
                 }

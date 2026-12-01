@@ -7,7 +7,7 @@ static const char *const op_names[] = {
     "shift_left", "shift_right", "negate", "not", "equal", "not_equal", "less", "less_equal", "greater", "greater_equal",
     "convert", "select", "slot", "load", "store", "call", "result", "jump", "branch", "return", "trap", "copy", "zero",
     "bounds", "data", "procedure", "call_indirect", "context", "set_context", "atomic", "fence", "cycles", "cpuid", "xgetbv", "rdrand", "rdseed", "breakpoint", "syscall", "host", "multiply_high", "vector", "vector_load", "vector_store", "vector_value", "vector_extract", "vector_insert",
-    "move", "fill", "pause", "sqrt", "x86", "vector_broadcast",
+    "move", "fill", "pause", "sqrt", "x86", "vector_broadcast", "vector_pair",
 };
 
 static void print_value(Ir *ir, Output *out, u32 v) {

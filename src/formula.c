@@ -25,6 +25,7 @@
 #include "parser.c"
 #include "run.c"
 #include "runner_linux.c"
+#include "slp.c"
 #include "source_load.c"
 #include "system_linux.c"
 #include "test.c"

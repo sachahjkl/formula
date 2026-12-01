@@ -1514,7 +1514,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         break;
     }
     case IR_VECTOR_LOAD:
-        if (ir->c[v] != IR_NO_VALUE || ir->constants[v] != 0) {
+        if (g->release) {
             // The form of the loop vectorisation: movdqu straight from
             // [base + index * scale + displacement] into the register of the value.
             Memory m = memory_of(g, v);
@@ -1528,7 +1528,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         }
         break;
     case IR_VECTOR_STORE:
-        if (ir->c[v] != IR_NO_VALUE || ir->constants[v] != 0) {
+        if (g->release) {
             u8 source = vector_operand(g, ir->b[v], 0);
             Memory m = memory_of(g, v);
             sse_memory_operand(e, 0xF3, 0x7F, source, m);
@@ -1566,6 +1566,18 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         }
         break;
     }
+    case IR_VECTOR_PAIR: {
+        // d = a, then unpcklpd d, b: a in lane 0 and b in lane 1; through
+        // xmm0 when b holds the register of the result.
+        u8 d = is_xmm(g->locations[v].reg) ? (u8)(g->locations[v].reg - XMM0) : 0;
+        bool b_in_d = ir->ops[ir->b[v]] != IR_CONSTANT && g->locations[ir->b[v]].reg == XMM0 + d && ir->a[v] != ir->b[v];
+        if (b_in_d) d = 0;
+        u8 source = float_operand(g, ir->b[v], 1);
+        load_float(g, d, ir->a[v]);
+        sse_registers(e, 0x66, 0x14, d, source);
+        vector_to(g, g->locations[v], d);
+        break;
+    }
     case IR_VECTOR_BROADCAST: {
         // The scalar into the low lane, then a shuffle: unpcklpd for f64,
         // shufps 0 for f32, pshufd 0x44 or 0 for integer lanes.
@@ -1590,6 +1602,16 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         break;
     }
     case IR_VECTOR_EXTRACT: {
+        if (g->release && type == IR_F64) {
+            // A lane of f64 in an xmm register: lane 0 is the low 8 bytes, a
+            // float as the scalar code keeps it; lane 1 comes down by unpckhpd.
+            u8 d = is_xmm(g->locations[v].reg) ? (u8)(g->locations[v].reg - XMM0) : 0;
+            u8 source = vector_operand(g, ir->a[v], 1);
+            if (source != d) move(e, (u8)(XMM0 + d), (u8)(XMM0 + source));
+            if (ir->c[v] == 1) sse_registers(e, 0x66, 0x15, d, d);
+            if (!is_xmm(g->locations[v].reg)) store_float(g, v, d);
+            break;
+        }
         // Through 16 bytes of the frame: SSE2 has no extract of each width.
         u64 size = ir_type_size(type);
         sse_memory_at(e, 0xF3, 0x7F, vector_operand(g, ir->a[v], 0), RBP, g->vector_scratch);
@@ -2168,7 +2190,7 @@ static bool has_location(Ir *ir, u32 v) {
         case IR_SELECT: case IR_ATOMIC: case IR_VECTOR: case IR_MOVE: case IR_X86:                     \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; operands_[2] = (ir)->c[v]; break;    \
         case IR_XGETBV: operands_[0] = (ir)->a[v]; break;                                             \
-        case IR_CPUID: case IR_VECTOR_VALUE: case IR_VECTOR_INSERT: case IR_FILL:                     \
+        case IR_CPUID: case IR_VECTOR_VALUE: case IR_VECTOR_INSERT: case IR_FILL: case IR_VECTOR_PAIR: \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; break;                               \
         case IR_VECTOR_STORE:                                                                          \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; operands_[2] = (ir)->c[v]; break;    \

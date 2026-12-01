@@ -94,6 +94,7 @@ typedef enum Ir_Op {
                       // those of a call, in rdx and rcx
     IR_VECTOR_BROADCAST, // a: a scalar; c: its type; the vector with the scalar in each lane.
                       // The release mode only
+    IR_VECTOR_PAIR,   // a, b: two f64; the vector of a in lane 0 and b in lane 1. The release mode only
 } Ir_Op;
 
 // The operations of IR_VECTOR on each lane.
@@ -217,6 +218,9 @@ void addresses_fold(Ir *ir);
 // The counted loops whose body works element by element on arrays get a
 // loop of SSE2 vectors before the scalar loop, which runs the rest.
 void loops_vectorize(Ir *ir);
+// Two f64 chains of a block, seeded by stores 8 bytes apart or by the sum of
+// two like operations, become one chain of SSE2 vectors of two lanes.
+void values_pair(Ir *ir);
 // The calls of small procedures, replaced by copies of their IR.
 void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece);
 // The release mode: Program.procedure_call_counts, before the first inlining.
