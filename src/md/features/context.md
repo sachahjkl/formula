@@ -12,17 +12,17 @@ The context is a record that each procedure of the default call form can read wi
 
 ## What the context holds
 
-The base package declares the record `Context` with these fields:
+The base library declares the record `Context` with these fields:
 
 | Field | Type | Use |
 |---|---|---|
 | `allocator` | `Allocator` | The allocator of `new` and `make` when the call names none |
 | `temp` | `^Arena` | A scratch arena that its owner resets |
-| `logger` | `Logger` | A procedure and its data. The base package writes nothing on its own |
+| `logger` | `Logger` | A procedure and its data. The base library writes nothing on its own |
 | `assertion_failed` | `proc "contextless" (message: string, place: Source_Place) -> !` | Called by `assert` and by the bounds handler. The default traps |
 | `thread_index` | `u32` | The index that the creator of the thread gave |
 
-**A program adds fields** with `#add_context name: T = default`, at file scope. The compiler builds `Context` from the base fields and the added fields, in the order of their packages and of their place in the source. Example: the binding of modus adds the system record.
+**A program adds fields** with `#add_context name: T = default`, at file scope. The compiler builds `Context` from the base fields and the added fields, in the order of their modules and of their place in the source. Example: the binding of modus adds the system record.
 
 ```
 // In the binding of modus (modus:system), not in the system contract.

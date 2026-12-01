@@ -15,7 +15,7 @@ formula is a low-level, data-oriented language for code that must be fast and mu
 A reader of Odin reads formula with no new rule for the common code:
 
 ```
-package geometry
+module geometry
 
 import "base:intrinsics"
 
@@ -75,7 +75,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 | Floats | `f32`, `f64` | No `f16` and no 80-bit float until a user needs it |
 | Control | `if`, `for` (three forms and `for x in`), `switch` (with `fallthrough` and `#partial`), `defer`, `break`, `continue` with labels, `when` (a compile-time `if`) | As Odin |
 | Errors | several results, `or_return`, `or_else`, `or_break`, `or_continue` | Section "Errors" |
-| Packages | one folder is one package, `import "collection:path"` | Section "Packages" |
+| Modules | one folder is one module, `import "collection:path"`; a module builds to a module file | [modules.md](modules.md) |
 | Compile time | `#run`, `#insert`, `#code`, `#assert`, `#load` of a declared input, `#config` | [metaprogramming.md](metaprogramming.md) |
 | Context | `context`, `push_context`, `#add_context` | [context.md](context.md) |
 
@@ -136,14 +136,14 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 ## Memory and data orientation
 
 - **No garbage collector, no reference count.** Memory is owned by the program.
-- **Arenas are the default.** The base package gives `Arena` (a block of memory and a place), and `new`, `make` take the allocator of the context or an explicit one. The code of the system of modus passes an explicit arena, as it does today.
+- **Arenas are the default.** The base library gives `Arena` (a block of memory and a place), and `new`, `make` take the allocator of the context or an explicit one. The code of the system of modus passes an explicit arena, as it does today.
 - **No hidden allocation.** No construct of the language allocates. A string literal is constant data. `[dynamic]T` and `map` are not types of the language: they are records of the base library (`Array($T)`, `Map($K, $V)`) whose procedures take an allocator. Reason: the reader sees each allocation as a call.
 - **Structure of arrays.** `#soa[N]T` and `#soa[]T` store each field of `T` in its own array, with the syntax of an array of records. modus uses none today (0 files); the form exists because it is the main layout of data-oriented code, and the compiler pays for it only where a program uses it.
 - **Zero is a valid value.** Each declared variable is set to zero, unless it is declared with `---`.
 
-## Packages
+## Modules
 
-- **A folder is a package**, as Odin. The files of a package parse in parallel and share one scope.
+- **A folder is a module**: the package of Odin, under the name that the system already uses. The files of a module parse in parallel and share one scope. A module builds to a module file ([modules.md](modules.md)).
 - **A collection** names a root folder: `base:`, `modus:`. The build program gives each root ([metaprogramming.md](metaprogramming.md), "The build program"). There is no search path of the host.
 - **`@(private)`, `@(private="file")`** as Odin. **`@(export)`** marks an export of a module.
 
@@ -151,7 +151,7 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 
 - **The implicit context of Odin.** formula has its own ([context.md](context.md)). modus uses none of the Odin context in `src`.
 - **`[dynamic]T`, `map`, `any` and run-time type information** as parts of the language. Type information is a compile-time value; a program that needs it at run time writes its tables with `#run`.
-- **`core:`.** The library of formula is `base:` (the runtime, the intrinsics, arenas, `Array`, `Map`). modus imports `core:` only in its copy of the cryptography of Odin, which is then a package of modus.
+- **`core:`.** The library of formula is `base:` (the runtime, the intrinsics, arenas, `Array`, `Map`). modus imports `core:` only in its copy of the cryptography of Odin, which is then a module of modus.
 - **`foreign` blocks** with a linker of the host. A module imports another module by the contract of modus; a Linux program calls the system by `intrinsics.syscall`.
 
 ## Refused forms

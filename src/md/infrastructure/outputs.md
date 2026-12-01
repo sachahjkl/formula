@@ -18,7 +18,7 @@ This file says what the compiler writes, and who writes each format.
 The design of modus refuses a second writer of the module format: "Two writers drift apart" (`src/md/features/first_compiler.md` of modus). So the compiler of formula does not write the module format in C. It gives the build program the message `Output`: the segments with their bytes, the exports, the symbols, the relocations and the debug facts. The build program calls the writer of modus, the same source that the tool of modus and the module `assemble` use, translated to formula and run by the interpreter of the compiler.
 
 - **The cost.** The main cost of the writer is the copy of the bytes of the segments, which the interpreter runs as a native copy. The rest is the tables of a module: thousands of records, not millions. Plan value: under 2% of the build of modus. The measure decides ([../features/metaprogramming.md](../features/metaprogramming.md), "Refused forms", native execution).
-- **The description of the exports.** The tool of modus reads the Odin sources to describe the exports today. With formula, the build program reads the typed declarations of the message `Typechecked` and gives the writer each description. The code that maps a type to a `module.Type` is a package of modus, in formula.
+- **The description of the exports.** The tool of modus reads the Odin sources to describe the exports today. With formula, the build program reads the typed declarations of the message `Typechecked` and gives the writer each description. The code that maps a type to a `module.Type` is a module of modus, in formula.
 - **What the compiler gives** is the form of `Module_Parts` of the writer: the build program makes no format, it copies fields.
 
 ## The Linux executable

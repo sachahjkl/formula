@@ -50,7 +50,7 @@ swap_all :: proc(a, b: ^Vector4) {
 }
 ```
 
-- **`#code { ... }`** gives a `Code` value: the parsed tree of the block, before the typecheck. A procedure takes it apart and builds a new one with the procedures of the package `compiler`.
+- **`#code { ... }`** gives a `Code` value: the parsed tree of the block, before the typecheck. A procedure takes it apart and builds a new one with the procedures of the module `compiler`.
 - **A string** is parsed at its place, as if it was written there. The compiler writes it to a generated file, and a fault in it names a line of that file ("The place of generated code", below).
 - **No macro of the text of the source.** `#insert` works on whole declarations, statements and fields, never on a part of a token.
 
@@ -59,14 +59,14 @@ swap_all :: proc(a, b: ^Vector4) {
 The build program is the `#run` of a procedure that creates a workspace, gives its options and inputs, and reads its messages.
 
 ```
-package build
+module build
 
 import "base:compiler"
 
 #run build()
 
 build :: proc() {
-	// One workspace for the whole system: a shared package is typechecked once.
+	// One workspace for the whole system: a shared module is typechecked once.
 	w := compiler.workspace_create("modus")
 	options := compiler.options_default()
 	options.target_features = {.AVX2}
@@ -74,7 +74,7 @@ build :: proc() {
 	compiler.collection_set(w, "modus", compiler.input_folder("src/library/modus"))
 	compiler.intercept(w, {.Typechecked, .Phase, .Output})
 
-	// Each output names its root package; it gets what its roots reach.
+	// Each output names its root module; it gets what its roots reach.
 	compiler.output_add(w, "kernel", .Modus_Module, compiler.input_folder("src/kernel"))
 	compiler.output_add(w, "console", .Modus_Module, compiler.input_folder("src/modules/system/console"))
 
@@ -109,14 +109,14 @@ build :: proc() {
 |---|---|---|
 | `File` | A file of an input is read | Its name, its hash, its count of lines |
 | `Parsed` | A wave of declarations is parsed, in the modification mode only | Each declaration and its `Code` tree, before its typecheck |
-| `Typechecked` | A wave of declarations has its types | Each declaration: its name, its package, its kind, its type, its attributes and notes, its `Code` tree with the types |
+| `Typechecked` | A wave of declarations has its types | Each declaration: its name, its module, its kind, its type, its attributes and notes, its `Code` tree with the types |
 | `Generated` | A wave of procedures has its machine code | Each procedure: its size, its count of instructions, its stack frame. Read only |
 | `Phase` | A phase ends for the whole workspace | `Parsed_All`, `Typechecked_All`, `Generated_All`, `Written` |
 | `Output` | The code of one output is placed | Its name, its segments with their bytes, the symbols, the relocations, the line rows, the types and the variables for the debug information |
 | `Error` | A diagnostic | Its place and its text. The build program can count it, not hide it |
 | `Complete` | The end | The counts and the time of each phase, for the measures |
 
-- **What the build program can add.** Text or `Code` with `text_add` and `code_add`, before the phase `Generated_All`. A new package or file with `package_add`. In the modification mode, the changes of "The modification mode".
+- **What the build program can add.** Text or `Code` with `text_add` and `code_add`, before the phase `Generated_All`. A new module or file with `module_add`. In the modification mode, the changes of "The modification mode".
 - **What it cannot do in the addition mode** (the default). Change or remove a declaration that exists, or change the body of a procedure. The modification mode allows some changes, in two windows ("The modification mode", below).
 - **The filter.** `intercept` names the kinds of messages. A kind that is not named costs nothing: the compiler does not build the message and does not wait.
 
@@ -124,7 +124,7 @@ build :: proc() {
 
 The compiler works in parallel, so the order in which declarations finish their typecheck changes from one compile to the next. The messages must not show that order. So the compiler delivers them in waves:
 
-1. **A wave** is the set of units that finished a step since the last delivery. At the barrier, the compiler sorts the wave by a stable key: the index of the package in the order of the inputs, the path of the file in the package, and the offset of the declaration in the file. Generated text has the key of the message that added it, then the order of the additions.
+1. **A wave** is the set of units that finished a step since the last delivery. At the barrier, the compiler sorts the wave by a stable key: the index of the module in the order of the inputs, the path of the file in the module, and the offset of the declaration in the file. Generated text has the key of the message that added it, then the order of the additions.
 2. **The build program reads the whole wave**, in that order, while the compiler waits. Code that it adds goes to the next wave.
 3. **`Typechecked_All`** comes when no unit is left. If the build program adds code during it, the compiler typechecks that code and sends `Typechecked_All` again. A workspace that adds code at each of 16 rounds of `Typechecked_All` stops with an error: the bound is an option.
 4. **The layout of `Context` is closed** at the first `Typechecked_All` ([context.md](context.md), "Refused forms").
@@ -153,7 +153,7 @@ The build program has two modes, which the workspace option `declarations` selec
 
 | Mode | Option | What the build program can do |
 |---|---|---|
-| Addition | `.Add` (the default) | Add text, `Code` and packages |
+| Addition | `.Add` (the default) | Add text, `Code` and modules |
 | Modification | `.Modify` | The same, and modify a declaration in its two windows |
 
 The modification mode exists for instrumentation and for rewrites over a whole program: count the calls of each procedure, add a check at the entry of each export, replace a procedure body with a generated one. Jai allows the same.
@@ -182,7 +182,7 @@ A modification is deterministic only if no other unit used the old form before i
 
 ### How a reader sees a modification
 
-- **The build record** holds one entry for each modification: the declaration (package, file, offset, name), the window, the kind (replace, remove, body, attributes), the BLAKE3 hash of the canonical encoding of its `Code` tree before and after, and the place of the call in the build program. A recipe of modus keeps the build record with the outputs.
+- **The build record** holds one entry for each modification: the declaration (module, file, offset, name), the window, the kind (replace, remove, body, attributes), the BLAKE3 hash of the canonical encoding of its `Code` tree before and after, and the place of the call in the build program. A recipe of modus keeps the build record with the outputs.
 - **The code that runs has a place.** A body built from a `Code` value points to the source of the build program; a body built from a string points to its generated file ("The place of generated code"). So a debugger shows the code that runs, not the replaced body.
 - **The log** has one line for each modified declaration, with its name and the place of the call.
 
@@ -203,7 +203,7 @@ What compile-time code can read:
 - **The options, the source and the messages.**
 - **Its own memory.** Each run has an arena of the interpreter. A pointer of compile-time code is an offset in that memory: it never shows an address of the host.
 
-What it cannot read: a clock, the environment, a path of the host that is not an input, the network, a random source (a seed in the options gives a generator of the base package), the count of threads, the order of the work.
+What it cannot read: a clock, the environment, a path of the host that is not an input, the network, a random source (a seed in the options gives a generator of the base library), the count of threads, the order of the work.
 
 What it can write: only the outputs that `output_place` names, in the folder of the outputs, and the messages of the log. A recipe of modus takes the outputs as a tree.
 

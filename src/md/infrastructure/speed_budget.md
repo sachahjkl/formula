@@ -31,7 +31,7 @@ At 1,000,000 lines per second, 9 effective cores and a serial part of 5% give 0.
 | Read and lex | 150 | 150 | About 5 cycles for each byte; a line has about 30 bytes |
 | Parse | 400 | 400 | About 6 tokens and 4 nodes for each line |
 | Collect and typecheck | 3,000 | 3,000 | Includes the interning of names and types, and the instances |
-| `#run` and the build program | 1,000 | 1,000 | An average: zero for most packages |
+| `#run` and the build program | 1,000 | 1,000 | An average: zero for most modules |
 | Lower to SSA | 1,500 | 1,500 | Includes the folding at construction |
 | Optimisations | 0 | 25,000 | [compiler_architecture.md](compiler_architecture.md), "The optimisations"; inlining makes more code for each phase after it |
 | Instruction selection | 1,500 | 4,000 | Release: on the inlined code |

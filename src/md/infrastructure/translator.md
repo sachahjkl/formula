@@ -42,6 +42,7 @@ Most constructs are the same text, because the syntax of formula is the syntax o
 | `#config(NAME, default)` | The same; the build program gives the value |
 | `[dynamic]T`, `map[K]V` (where used) | `Array(T)`, `Map(K, V)` of `base:`, with the allocator made explicit at each call |
 | `when` | The same |
+| `package name` | `module name`: a folder of Odin is a module of formula ([../features/modules.md](../features/modules.md)) |
 
 ## What does not translate mechanically
 
@@ -49,7 +50,7 @@ Each item is counted by the report before the work starts. The plan does each by
 
 - **A read of the Odin `context`** (`context.allocator`, `context.logger`, `context.user_ptr`). modus forbids it in `src`; any that remains is a fault of modus to fix in Odin first.
 - **`any`, `typeid` at run time, `type_info_of`, `fmt`-style printing.** formula has no run-time type information. A use becomes a table that `#run` builds, or a direct call.
-- **`core:` imports.** Only the copy of the cryptography of Odin uses them: it becomes a package of modus with its own imports.
+- **`core:` imports.** Only the copy of the cryptography of Odin uses them: it becomes a module of modus with its own imports.
 - **`foreign` blocks and the assembly files** (`src/runtime/memory.asm`). They stay assembly of modus, which a module imports, or become procedures with intrinsics.
 - **Intrinsics of Odin with no formula form.** Each one is added to formula, or the use is changed in Odin.
 - **Behaviour that differs.** A program that depends on a detail that formula changes (the order of evaluation of a call's arguments, a result of a float expression contracted by LLVM) is found by the tests, not by the translator.
@@ -58,7 +59,7 @@ Each item is counted by the report before the work starts. The plan does each by
 
 - **Layouts.** For each type of modus, the size, the alignment and the offset of each field under formula equal those under Odin. The tool of modus already writes these numbers for its byte layouts; the check compares them.
 - **Round trip of the syntax.** Each translated file parses with formula, and the count of declarations equals the count in Odin.
-- **Behaviour.** The host tests of each translated package pass under formula; then the machine tests of the image built by formula.
+- **Behaviour.** The host tests of each translated module pass under formula; then the machine tests of the image built by formula.
 
 ## Refused forms
 
