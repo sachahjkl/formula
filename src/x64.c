@@ -1462,7 +1462,11 @@ static void generate_procedure(Generator *g, u32 procedure) {
     Emitter *e = g->e;
     lower(g->arena, g->program, procedure, ir);
     const Compile_Options *options = g->program->source.options;
-    if (g->program->source.error_count == 0 && options != NULL && options->release) optimize(ir);
+    if (g->program->source.error_count == 0 && options != NULL && options->release) {
+        optimize(ir);
+        inline_calls(ir, g->program, procedure, g->arena);
+        optimize(ir);
+    }
     if (g->program->source.error_count == 0) {
         split_critical_edges(g);
         order_blocks(g);

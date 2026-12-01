@@ -125,5 +125,7 @@ void lower_run(Arena *arena, Program *program, u32 expression, Ir *ir);
 void ir_resolve_operands(Ir *ir);
 // The passes of the release mode, in place.
 void optimize(Ir *ir);
+// The calls of small procedures, replaced by copies of their IR.
+void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena);
 
 #endif
