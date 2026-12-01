@@ -1112,8 +1112,8 @@ static void split_critical_edges(Generator *g) {
     u32 original = ir->block_count;
     // Room for two edges for each block, and their jumps.
     u32 block_room = original * 3 + 1;
-    U32_Array *instructions = ARENA_PUSH_ARRAY(g->arena, U32_Array, block_room);
-    U32_Array *predecessors_room = ARENA_PUSH_ARRAY(g->arena, U32_Array, block_room);
+    U32_Array *instructions = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, U32_Array, block_room);
+    U32_Array *predecessors_room = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, U32_Array, block_room);
     memcpy(instructions, ir->block_instructions, sizeof(U32_Array) * original);
     memcpy(predecessors_room, ir->block_predecessors, sizeof(U32_Array) * original);
     ir->block_instructions = instructions;
@@ -1121,15 +1121,15 @@ static void split_critical_edges(Generator *g) {
     ir->block_capacity = block_room;
     u32 value_room = ir->count + original * 2 + 1;
     if (value_room > ir->capacity) {
-        u8 *ops = ARENA_PUSH_ARRAY(g->arena, u8, value_room); memcpy(ops, ir->ops, ir->count); ir->ops = ops;
-        u8 *types = ARENA_PUSH_ARRAY(g->arena, u8, value_room); memcpy(types, ir->types, ir->count); ir->types = types;
-        u8 *b2 = ARENA_PUSH_ARRAY(g->arena, u8, value_room); memcpy(b2, ir->b2, ir->count); ir->b2 = b2;
-        u32 *a = ARENA_PUSH_ARRAY(g->arena, u32, value_room); memcpy(a, ir->a, 4 * ir->count); ir->a = a;
-        u32 *b = ARENA_PUSH_ARRAY(g->arena, u32, value_room); memcpy(b, ir->b, 4 * ir->count); ir->b = b;
-        u32 *c = ARENA_PUSH_ARRAY(g->arena, u32, value_room); memcpy(c, ir->c, 4 * ir->count); ir->c = c;
-        i64 *constants = ARENA_PUSH_ARRAY(g->arena, i64, value_room); memcpy(constants, ir->constants, 8 * ir->count); ir->constants = constants;
-        u32 *blocks = ARENA_PUSH_ARRAY(g->arena, u32, value_room); memcpy(blocks, ir->blocks, 4 * ir->count); ir->blocks = blocks;
-        u32 *replacements = ARENA_PUSH_ARRAY(g->arena, u32, value_room); memcpy(replacements, ir->replacements, 4 * ir->count); ir->replacements = replacements;
+        u8 *ops = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, u8, value_room); memcpy(ops, ir->ops, ir->count); ir->ops = ops;
+        u8 *types = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, u8, value_room); memcpy(types, ir->types, ir->count); ir->types = types;
+        u8 *b2 = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, u8, value_room); memcpy(b2, ir->b2, ir->count); ir->b2 = b2;
+        u32 *a = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, u32, value_room); memcpy(a, ir->a, 4 * ir->count); ir->a = a;
+        u32 *b = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, u32, value_room); memcpy(b, ir->b, 4 * ir->count); ir->b = b;
+        u32 *c = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, u32, value_room); memcpy(c, ir->c, 4 * ir->count); ir->c = c;
+        i64 *constants = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, i64, value_room); memcpy(constants, ir->constants, 8 * ir->count); ir->constants = constants;
+        u32 *blocks = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, u32, value_room); memcpy(blocks, ir->blocks, 4 * ir->count); ir->blocks = blocks;
+        u32 *replacements = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, u32, value_room); memcpy(replacements, ir->replacements, 4 * ir->count); ir->replacements = replacements;
         ir->capacity = value_room;
     }
     for (u32 b = 0; b < original; b++) {
@@ -1146,8 +1146,12 @@ static void split_critical_edges(Generator *g) {
             u32_array_push(g->arena, &ir->block_predecessors[edge], b);
             if (ir->count == ir->capacity) fault_stop(__FILE__, __LINE__, "the IR of a procedure passed its bound");
             u32 jump = ir->count++;
+            // The arrays of the values are not zeroed: the jump sets each field.
             ir->ops[jump] = IR_JUMP;
             ir->types[jump] = IR_VOID;
+            ir->b2[jump] = 0;
+            ir->constants[jump] = 0;
+            ir->replacements[jump] = IR_NO_VALUE;
             ir->a[jump] = target;
             ir->b[jump] = IR_NO_VALUE;
             ir->c[jump] = IR_NO_VALUE;

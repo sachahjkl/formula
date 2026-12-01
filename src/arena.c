@@ -36,6 +36,14 @@ void *arena_push(Arena *arena, u64 size, u64 alignment) {
     return memory;
 }
 
+void *arena_push_uninitialized(Arena *arena, u64 size, u64 alignment) {
+    u64 start = (arena->used + alignment - 1) & ~(alignment - 1);
+    if (start + size > arena->reserved) fault_stop(__FILE__, __LINE__, "an arena is full");
+    arena->used = start + size;
+    if (start + size > arena->touched) arena->touched = start + size;
+    return arena->base + start;
+}
+
 Temp temp_begin(Arena *arena) {
     Temp result = {arena, arena->used};
     return result;

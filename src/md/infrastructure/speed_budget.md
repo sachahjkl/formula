@@ -63,6 +63,19 @@ At 1,000,000 lines per second, 9 effective cores and a serial part of 5% give 0.
 - **The parser is 2.1 times over its plan.** Read its cause before new work on the parser.
 - The corpus has few float, polymorphic and imported forms, so those parts are not in the measure yet.
 
+**2026-12-03, after the work on the arenas** (commit after 4e03846). Measured with the same corpus, at a host load of 70 to 150, as the best of 4 runs.
+
+| Phase | Time | Lines per second |
+|---|---|---|
+| Lex | 74 ms | 13,595,259 |
+| Parse | 190 ms | 5,262,223 |
+| Check | 287 ms | 3,489,468 |
+| Lower, select, allocate, encode | 450 ms | 2,223,495 |
+| **Lex to code** | **1,000 ms** | **1,000,092** |
+
+- **One thread reaches the debug goal of 1,000,000 lines per second.** The parallel compiler is then a margin, not the way to the goal.
+- **The cause of the gain was the zeroing of reused memory.** A push in a scratch arena zeroes the bytes that an earlier push touched. The tables of each procedure were large (an IR of 256 values, a table of 1,024 definitions), and their zeroing was 20% of the time. The first sizes are now small, and the arrays of the IR, which their writer fills, are not zeroed. An integer literal also divided by its base on 128 bits at each digit (16% of the time); it now takes a path of 64 bits.
+
 ## The measures
 
 - **`lines per second`** of a whole build of a corpus in each mode, and the time of each phase from the message `Complete`. The corpora: a generated corpus of 1,000,000 lines with the mix of declarations of modus; the translated `src` of modus when it exists.

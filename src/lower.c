@@ -158,17 +158,21 @@ static bool type_signed(Types *types, u32 type) {
     return (types->flags[type] & TYPE_FLAG_SIGNED) != 0;
 }
 
-// The arrays of the IR grow by doubling in the arena of the procedure.
+// The arrays of the IR grow by doubling in the arena of the procedure. The
+// creation of each value and each block sets each of its elements, so the
+// new memory is not zeroed: that zeroing was the largest cost of the lowering.
 #define GROW(arena, array, type, old_count, new_count)                              \
     do {                                                                            \
-        type *grown_ = ARENA_PUSH_ARRAY(arena, type, new_count);                    \
+        type *grown_ = ARENA_PUSH_ARRAY_UNINITIALIZED(arena, type, new_count);      \
         if ((old_count) > 0) memcpy(grown_, array, sizeof(type) * (old_count));     \
         array = grown_;                                                             \
     } while (0)
 
 static void values_grow(Lowerer *l) {
     Ir *ir = l->ir;
-    u32 capacity = ir->capacity == 0 ? 256 : ir->capacity * 2;
+    // Small first sizes: each procedure starts again, and the zeroing of
+    // reused scratch memory is paid for each byte that a push takes.
+    u32 capacity = ir->capacity == 0 ? 64 : ir->capacity * 2;
     GROW(l->arena, ir->ops, u8, ir->count, capacity);
     GROW(l->arena, ir->types, u8, ir->count, capacity);
     GROW(l->arena, ir->b2, u8, ir->count, capacity);
@@ -183,7 +187,7 @@ static void values_grow(Lowerer *l) {
 
 static void blocks_grow(Lowerer *l) {
     Ir *ir = l->ir;
-    u32 capacity = ir->block_capacity == 0 ? 64 : ir->block_capacity * 2;
+    u32 capacity = ir->block_capacity == 0 ? 16 : ir->block_capacity * 2;
     GROW(l->arena, ir->block_instructions, U32_Array, ir->block_count, capacity);
     GROW(l->arena, ir->block_predecessors, U32_Array, ir->block_count, capacity);
     GROW(l->arena, l->block_sealed, u8, ir->block_count, capacity);
@@ -193,7 +197,7 @@ static void blocks_grow(Lowerer *l) {
 
 static u32 variable_new(Lowerer *l, Ir_Type type) {
     if (l->variable_count == l->variable_capacity) {
-        u32 capacity = l->variable_capacity == 0 ? 64 : l->variable_capacity * 2;
+        u32 capacity = l->variable_capacity == 0 ? 16 : l->variable_capacity * 2;
         GROW(l->arena, l->variable_types, u8, l->variable_count, capacity);
         l->variable_capacity = capacity;
     }
@@ -301,7 +305,7 @@ static void definitions_grow(Lowerer *l) {
     u64 *old_keys = l->definition_keys;
     u32 *old_values = l->definition_values;
     u32 old_capacity = l->definition_capacity;
-    l->definition_capacity = old_capacity == 0 ? 1024 : old_capacity * 2;
+    l->definition_capacity = old_capacity == 0 ? 16 : old_capacity * 2;
     l->definition_keys = ARENA_PUSH_ARRAY(l->arena, u64, l->definition_capacity);
     l->definition_values = ARENA_PUSH_ARRAY(l->arena, u32, l->definition_capacity);
     for (u32 i = 0; i < old_capacity; i++) {

@@ -77,10 +77,15 @@ static bool integer_literal(Text text, Int128 *value) {
         if (!digit_value(text.bytes[i], base, &digit)) {
             ok = false;
         } else {
-            Int128 rest;
-            Int128 most = int128_divide(int128_subtract(limit, int128_from_u64(digit)), int128_from_u64(base), false, &rest);
-            if (int128_compare(result, most, false) > 0) ok = false;
-            else result = int128_add(int128_multiply(result, int128_from_u64(base)), int128_from_u64(digit));
+            if (result.high == 0 && result.low <= (u64)0x0FFFFFFFFFFFFFFEu) {
+                // The common case: the value times a base up to 16 stays in 64 bits.
+                result.low = result.low * base + digit;
+            } else {
+                Int128 rest;
+                Int128 most = int128_divide(int128_subtract(limit, int128_from_u64(digit)), int128_from_u64(base), false, &rest);
+                if (int128_compare(result, most, false) > 0) ok = false;
+                else result = int128_add(int128_multiply(result, int128_from_u64(base)), int128_from_u64(digit));
+            }
             any = true;
         }
     }
