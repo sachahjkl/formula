@@ -1183,11 +1183,11 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
         } else {
             Operand operand = check_expression(c, items[0], TYPE_INVALID);
             u32 type = operand.type;
-            if (operand.mode != MODE_INVALID && types->kinds[type] == KIND_POINTER && types->kinds[types->elements[type]] == KIND_ARRAY) type = types->elements[type];
+            if (operand.mode != MODE_INVALID && types->kinds[type] == KIND_POINTER && (types->kinds[types->elements[type]] == KIND_ARRAY || types->kinds[types->elements[type]] == KIND_SOA)) type = types->elements[type];
             Type_Kind kind = (Type_Kind)types->kinds[type];
             if (operand.mode == MODE_INVALID) {
                 // A diagnostic exists.
-            } else if (kind == KIND_ARRAY || kind == KIND_SIMD || (operand.mode == MODE_TYPE && kind == KIND_ENUM)) {
+            } else if (kind == KIND_ARRAY || kind == KIND_SIMD || kind == KIND_SOA || (operand.mode == MODE_TYPE && kind == KIND_ENUM)) {
                 u64 length = kind == KIND_ENUM ? types->field_counts[type] : types->counts[type];
                 result = constant_operand(TYPE_UNTYPED_INTEGER, constant_integer(c, int128_from_u64(length)));
             } else if (operand.mode == MODE_CONSTANT && k->kinds[operand.constant] == CONSTANT_STRING) {
@@ -1779,7 +1779,7 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
         break;
     case NODE_TAGGED: {
         Text name = token_text(s, s->node_tokens[node]);
-        if (text_equal(name, TEXT("simd")) || text_equal(name, TEXT("type"))) {
+        if (text_equal(name, TEXT("simd")) || text_equal(name, TEXT("type")) || text_equal(name, TEXT("soa"))) {
             result.mode = MODE_TYPE;
             result.type = check_type(c, node);
             if (result.type == TYPE_INVALID) result.mode = MODE_INVALID;

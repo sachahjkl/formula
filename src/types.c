@@ -196,6 +196,42 @@ u32 type_simd(Types *types, u32 element, u64 count) {
     return result;
 }
 
+u64 soa_field_offset(Types *types, u32 soa, u32 field) {
+    u32 element = types->elements[soa];
+    u64 count = types->counts[soa];
+    u64 offset = 0;
+    u64 result = 0;
+    for (u32 i = 0; i <= field && i < types->field_counts[element]; i++) {
+        u32 type = types->field_types[types->field_firsts[element] + i];
+        u64 align = types->aligns[type] == 0 ? 1 : types->aligns[type];
+        offset = (offset + align - 1) & ~(align - 1);
+        result = offset;
+        offset += types->sizes[type] * count;
+    }
+    return result;
+}
+
+u32 type_soa(Types *types, u32 element, u64 count) {
+    bool created;
+    u32 result = shape_intern(types, KIND_SOA, element, count, 0, 0, 0, 0, 0, 0, &created);
+    if (created) {
+        u32 fields = types->field_counts[element];
+        u32 align = 1;
+        u64 end = 0;
+        for (u32 i = 0; i < fields; i++) {
+            u32 type = types->field_types[types->field_firsts[element] + i];
+            if (types->aligns[type] > align) align = types->aligns[type];
+        }
+        if (fields > 0) {
+            u32 last = types->field_types[types->field_firsts[element] + fields - 1];
+            end = soa_field_offset(types, result, fields - 1) + types->sizes[last] * count;
+        }
+        types->aligns[result] = align;
+        types->sizes[result] = (end + align - 1) & ~((u64)align - 1);
+    }
+    return result;
+}
+
 u32 type_bit_set(Types *types, u32 element, u32 backing, u64 lowest, u64 bits) {
     bool created;
     u32 result = shape_intern(types, KIND_BIT_SET, element, lowest, backing, 0, 0, 0, 0, 0, &created);
@@ -372,6 +408,12 @@ void type_print(Types *types, u32 type, Output *output) {
             output_c(output, "[");
             if (types->bases[type] != 0) type_print(types, types->bases[type], output);
             else output_u64(output, types->counts[type]);
+            output_c(output, "]");
+            type_print(types, types->elements[type], output);
+            break;
+        case KIND_SOA:
+            output_c(output, "#soa[");
+            output_u64(output, types->counts[type]);
             output_c(output, "]");
             type_print(types, types->elements[type], output);
             break;

@@ -154,13 +154,13 @@ Operand check_index(Checker *c, u32 node) {
     if (operand.mode != MODE_INVALID) {
         u32 type = operand.type;
         Mode mode = operand.mode == MODE_VARIABLE ? MODE_VARIABLE : MODE_VALUE;
-        if (types->kinds[type] == KIND_POINTER && types->kinds[types->elements[type]] == KIND_ARRAY) {
+        if (types->kinds[type] == KIND_POINTER && (types->kinds[types->elements[type]] == KIND_ARRAY || types->kinds[types->elements[type]] == KIND_SOA)) {
             type = types->elements[type];
             mode = MODE_VARIABLE;
         }
         Type_Kind kind = (Type_Kind)types->kinds[type];
         u32 element = TYPE_INVALID;
-        if (kind == KIND_ARRAY) {
+        if (kind == KIND_ARRAY || kind == KIND_SOA) {
             element = types->elements[type];
         } else if (kind == KIND_SIMD) {
             // A lane reads; simd_replace changes it.
@@ -185,7 +185,7 @@ Operand check_index(Checker *c, u32 node) {
             } else if (type_is_untyped(types, index.type)) {
                 convert_to(c, s->node_b[node], &index, TYPE_INT, "the index");
             }
-            if (index.mode == MODE_CONSTANT && (kind == KIND_ARRAY || kind == KIND_SIMD) && types->bases[type] == 0) {
+            if (index.mode == MODE_CONSTANT && (kind == KIND_ARRAY || kind == KIND_SIMD || kind == KIND_SOA) && types->bases[type] == 0) {
                 Int128 v = k->integers[index.constant];
                 if (int128_is_negative(v) || v.high != 0 || v.low >= types->counts[type]) error_at(c, s->node_b[node], "this index is past the end of the array");
             }

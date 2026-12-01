@@ -121,7 +121,7 @@ static bool type_wide(Types *types, u32 type) {
 bool type_in_memory(Types *types, u32 type) {
     Type_Kind kind = (Type_Kind)types->kinds[type];
     return kind == KIND_STRUCT || kind == KIND_ARRAY || kind == KIND_UNION || kind == KIND_SLICE || kind == KIND_STRING || kind == KIND_TUPLE ||
-           kind == KIND_SIMD || type_wide(types, type);
+           kind == KIND_SIMD || kind == KIND_SOA || type_wide(types, type);
 }
 
 bool results_in_memory(Types *types, u32 procedure_type) {
@@ -1692,6 +1692,69 @@ static u32 lower_type_assertion(Lowerer *l, u32 node, u32 *holds) {
     return result;
 }
 
+// An index of a #soa value: its type, its address and the index, lowered.
+// The element has no place of its own: each field is in its own array.
+static bool soa_element(Lowerer *l, u32 node, u32 *soa, u32 *base, u32 *index) {
+    Source *s = l->s;
+    Types *types = l->types;
+    bool result = false;
+    if (s->node_kinds[node] == NODE_INDEX) {
+        u32 operand = s->node_a[node];
+        u32 type = l->program->node_types[operand];
+        if (types->kinds[type] == KIND_POINTER) type = types->elements[type];
+        if (types->kinds[type] == KIND_SOA) {
+            result = true;
+            *soa = type;
+            *base = lower_expression(l, operand);
+            *index = lower_expression(l, s->node_b[node]);
+            if (l->program->node_modes[s->node_b[node]] != MODE_CONSTANT) {
+                u32 length = constant(l, IR_64, (i64)types->counts[type]);
+                emit(l, IR_BOUNDS, IR_VOID, *index, length, IR_NO_VALUE);
+            }
+        }
+    }
+    return result;
+}
+
+// The address of a field of an element of a #soa: field counts from 0 in the record.
+static u32 soa_field(Lowerer *l, u32 soa, u32 base, u32 index, u32 field) {
+    Types *types = l->types;
+    u32 element = types->elements[soa];
+    u32 field_type = types->field_types[types->field_firsts[element] + field];
+    u32 array = address_add(l, base, soa_field_offset(types, soa, field));
+    u32 size = constant(l, IR_64, (i64)types->sizes[field_type]);
+    u32 scaled = binary_value(l, IR_MULTIPLY, IR_64, index, size, false);
+    return binary_value(l, IR_ADD, IR_64, array, scaled, false);
+}
+
+// The element as a record: its fields gathered in a slot.
+static u32 soa_gather(Lowerer *l, u32 soa, u32 base, u32 index) {
+    Types *types = l->types;
+    u32 element = types->elements[soa];
+    u32 slot = slot_new(l, types->sizes[element], types->aligns[element]);
+    for (u32 f = 0; f < types->field_counts[element]; f++) {
+        u32 global = types->field_firsts[element] + f;
+        u32 from = soa_field(l, soa, base, index, f);
+        u32 value = load_from(l, from, types->field_types[global]);
+        u32 to = address_add(l, slot, types->field_offsets[global]);
+        store_to(l, to, value, types->field_types[global]);
+    }
+    return slot;
+}
+
+// A record into the element: each field to its array.
+static void soa_scatter(Lowerer *l, u32 soa, u32 base, u32 index, u32 record) {
+    Types *types = l->types;
+    u32 element = types->elements[soa];
+    for (u32 f = 0; f < types->field_counts[element]; f++) {
+        u32 global = types->field_firsts[element] + f;
+        u32 from = address_add(l, record, types->field_offsets[global]);
+        u32 value = load_from(l, from, types->field_types[global]);
+        u32 to = soa_field(l, soa, base, index, f);
+        store_to(l, to, value, types->field_types[global]);
+    }
+}
+
 // The address of a variable, a field, an element, the target of a pointer,
 // or of a value in memory.
 static u32 lower_address(Lowerer *l, u32 node) {
@@ -1721,16 +1784,38 @@ static u32 lower_address(Lowerer *l, u32 node) {
         break;
     case NODE_SELECTOR: {
         u32 field = program->node_entities[node];
-        // Through a pointer, the pointer is the address of the record; a
-        // record in memory gives its address as its value.
-        u32 base = lower_expression(l, s->node_a[node]);
-        result = address_add(l, base, types->field_offsets[field] + program->node_constants[node]);
+        u32 soa;
+        u32 soa_base;
+        u32 soa_index;
+        if (soa_element(l, s->node_a[node], &soa, &soa_base, &soa_index)) {
+            // a[i].x of a #soa: the place of x in the array of its field.
+            u32 element = types->elements[soa];
+            if (field < types->field_firsts[element] || field >= types->field_firsts[element] + types->field_counts[element]) {
+                lower_error(l, node, "a field that using brings is not in the arrays of a #soa: name the field of the record");
+            } else {
+                result = soa_field(l, soa, soa_base, soa_index, field - types->field_firsts[element]);
+            }
+        } else {
+            // Through a pointer, the pointer is the address of the record; a
+            // record in memory gives its address as its value.
+            u32 base = lower_expression(l, s->node_a[node]);
+            result = address_add(l, base, types->field_offsets[field] + program->node_constants[node]);
+        }
         break;
     }
     case NODE_INDEX: {
         u32 operand = s->node_a[node];
         u32 type = program->node_types[operand];
         if (types->kinds[type] == KIND_POINTER) type = types->elements[type];
+        if (types->kinds[type] == KIND_SOA) {
+            // The element of a #soa as a record: a copy of its fields.
+            u32 soa;
+            u32 soa_base;
+            u32 soa_index;
+            soa_element(l, node, &soa, &soa_base, &soa_index);
+            result = soa_gather(l, soa, soa_base, soa_index);
+            break;
+        }
         u32 base = lower_expression(l, operand);
         u32 element = program->node_types[node];
         u32 index_node = s->node_b[node];
@@ -2108,7 +2193,7 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
         break;
     }
     case BUILTIN_LEN: {
-        // A slice or a string: the second word.
+        // A slice or a string: the second word. An array has a constant length.
         u32 header = lower_expression(l, items[0]);
         result = emit(l, IR_LOAD, IR_64, address_add(l, header, 8), IR_NO_VALUE, IR_NO_VALUE);
         break;
@@ -2490,8 +2575,13 @@ static void lower_assign(Lowerer *l, u32 node) {
         u32 target = list_items(s, targets)[i];
         if (s->node_kinds[target] == NODE_NAME && text_equal(token_text(s, s->node_tokens[target]), TEXT("_"))) continue;
         u32 entity = s->node_kinds[target] == NODE_NAME ? program->node_entities[target] : 0;
+        u32 soa;
+        u32 soa_base;
+        u32 soa_index;
         if (entity != 0 && entity_is_local(l, entity) && l->entity_slots[entity - l->entity_first] == 0) {
             local_write(l, entity, computed[i]);
+        } else if (soa_element(l, target, &soa, &soa_base, &soa_index)) {
+            soa_scatter(l, soa, soa_base, soa_index, computed[i]);
         } else {
             store_to(l, lower_address(l, target), computed[i], program->node_types[target]);
         }

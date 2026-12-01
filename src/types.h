@@ -27,6 +27,7 @@ typedef enum Type_Kind {
     KIND_BIT_SET,          // element; base: the backing type; count: the lowest bit value
     KIND_PROCEDURE,        // fields: parameters, then results
     KIND_SIMD,             // element, count
+    KIND_SOA,              // element: a record; count: each field in an array of count values
     KIND_TYPEID,
     KIND_TUPLE,            // fields: the results of a call with several
     KIND_UNTYPED_INTEGER,
@@ -122,6 +123,10 @@ u32 type_multi_pointer(Types *types, u32 element);
 u32 type_slice(Types *types, u32 element);
 u32 type_array(Types *types, u32 element, u64 count, u32 index_type);
 u32 type_simd(Types *types, u32 element, u64 count);
+// #soa[N]T: the arrays of the fields of T, one after the other.
+u32 type_soa(Types *types, u32 element, u64 count);
+// The offset of the array of the field (an index from 0 in T) in a #soa value.
+u64 soa_field_offset(Types *types, u32 soa, u32 field);
 u32 type_bit_set(Types *types, u32 element, u32 backing, u64 lowest, u64 bits);
 // A procedure type or a tuple from fields that the caller added with
 // type_field_add: the shape is interned, and the fields of an equal shape

@@ -638,6 +638,14 @@ static u32 check_type_expression(Checker *c, u32 node, u32 named) {
             u64 count = constant_count(c, s->node_a[inner], &ok);
             if (ok && (count == 0 || (count & (count - 1)) != 0)) error_at(c, inner, "the count of lanes of a vector is a power of two");
             else if (ok) result = type_simd(types, element, count);
+        } else if (text_equal(name, TEXT("soa")) && s->node_kinds[inner] == NODE_ARRAY_TYPE && s->node_a[inner] != 0) {
+            u32 element = check_type(c, s->node_b[inner]);
+            bool ok;
+            u64 count = constant_count(c, s->node_a[inner], &ok);
+            if (element != TYPE_INVALID && types->kinds[element] != KIND_STRUCT) error_with_type(c, inner, "#soa stores the fields of a record, not", element);
+            else if (ok && element != TYPE_INVALID) result = type_soa(types, element, count);
+        } else if (text_equal(name, TEXT("soa"))) {
+            error_at(c, node, "#soa takes an array of a count: #soa[N]T; slices of #soa come with a later layer");
         } else if (text_equal(name, TEXT("type"))) {
             result = check_type(c, inner);
         } else {
