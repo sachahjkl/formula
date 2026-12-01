@@ -9,7 +9,6 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Next
 
-- **The release mode of build programs**: `formula --release build` gives the release mode to the workspaces of the build program, so an executable that `build.fm` writes has the release code. Today it has the debug code ([src/md/infrastructure/benchmarks.md](src/md/infrastructure/benchmarks.md)).
 - **Floating-point loops as fast as C**: `benchmarks/` measures nbody at about 7 times C and matmul at 15 times; the release mode is slower than the debug mode on nbody. The optimiser and the backend close these gaps, measured by `odin run tools/formula -- bench`.
 
 - **A visualiser of the compilation**: a build program that follows the messages of the workspace and shows each phase and each unit as it checks, with a slow mode that waits between the steps so that a person can follow them.

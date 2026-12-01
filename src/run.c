@@ -159,10 +159,14 @@ static Workspace *workspace_of(Interpreter *in, i64 index, u32 procedure, bool c
     return result;
 }
 
-// The options of a compile of a workspace: the collections of the build, and
-// no output of its own.
+// The options of a compile of a workspace: those of the build (its
+// collections, its defines, its release mode, its threads and schedule),
+// and no output of its own.
 static void workspace_options(Interpreter *in, Workspace *w, bool check_only) {
     Compile_Options options = {0};
+    const Compile_Options *build = in->program->source.options;
+    if (build != NULL) options = *build;
+    options.output_folder = (Text){NULL, 0};
     options.collections = in->program->source.collections;
     options.added_texts = w->added;
     options.added_count = w->added_count;

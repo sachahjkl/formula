@@ -238,6 +238,9 @@ EXAMPLES := [?]Example {
 }
 
 examples_test :: proc() -> bool {
+	// The release mode of the build reaches the workspaces of its build
+	// program: at least one release executable differs from its debug one.
+	release_differs := false
 	for example in EXAMPLES {
 		for compiler in Compiler {
 			name := COMPILER_NAMES[compiler]
@@ -275,6 +278,28 @@ examples_test :: proc() -> bool {
 			fmt.eprintfln("formula: %s gave the exit code %d and the output %q", example.folder, state.exit_code, string(output))
 			return false
 		}
+		// The same build in the release mode gives the same behaviour.
+		release_folder := "build/examples/release"
+		release_state, release_build := command_to_file({"build/clang/formula", "--release", "--out", release_folder, "build", fmt.tprintf("%s/build.fm", example.folder)}, "build/clang/build-output") or_return
+		if release_state.exit_code != 0 {
+			fmt.eprintfln("formula: the release build of %s failed:\n%s", example.folder, string(release_build))
+			return false
+		}
+		release_program := fmt.tprintf("%s/%s", release_folder, example.program)
+		run_state, run_output := command_to_file({release_program}, "build/examples/run-output") or_return
+		if run_state.exit_code != example.exit_code || string(run_output) != example.output {
+			fmt.eprintfln("formula: the release build of %s gave the exit code %d and the output %q", example.folder, run_state.exit_code, string(run_output))
+			return false
+		}
+		debug_bytes, debug_error := os.read_entire_file(fmt.tprintf("build/examples/clang/%s", example.program), context.allocator)
+		release_bytes, release_error := os.read_entire_file(release_program, context.allocator)
+		if debug_error == nil && release_error == nil && string(debug_bytes) != string(release_bytes) {
+			release_differs = true
+		}
+	}
+	if !release_differs {
+		fmt.eprintln("formula: each release build of the examples equals its debug build: the release mode does not reach the workspaces of a build program")
+		return false
 	}
 	return true
 }
