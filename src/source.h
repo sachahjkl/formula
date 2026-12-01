@@ -159,6 +159,8 @@ typedef struct Compile_Options {
 // are one after the other in one range of memory, each with 64 zero bytes
 // after it, and the tokens and the nodes of all files share their arrays:
 // an index means one token or one node in the whole compile.
+#define ERROR_OFFSETS_MOST 256
+
 typedef struct Source {
     Text text;
     Arena text_arena;
@@ -207,6 +209,12 @@ typedef struct Source {
     Collections collections;
     u32 error_count;
     Output *diagnostics;
+    // The errors that are names not declared: a build program may add them,
+    // so a round of its messages waits on them (src/md/features/metaprogramming.md).
+    u32 waits;
+    // The offsets of the first errors, for the declarations that hold them.
+    u32 error_offsets[ERROR_OFFSETS_MOST];
+    u32 error_offset_count;
 } Source;
 
 void source_create(Arena *arena, Source *source, Output *diagnostics);

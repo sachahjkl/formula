@@ -35,6 +35,8 @@ typedef struct Workspace {
     i64 message_declaration;
     i64 message_phase;
     bool failed;
+    bool waiting;           // the last check failed only by names not declared
+    Output waited;          // its diagnostics, shown if no round declares the names
 } Workspace;
 
 // The states of the messages of a workspace (src/md/features/metaprogramming.md).
@@ -159,7 +161,16 @@ static Workspace *workspace_of(Interpreter *in, i64 index, u32 procedure, bool c
 
 // A compile of the root of the workspace with all of its added texts. A
 // check makes no code. The declarations of the root module are kept.
+// The results of a run of a workspace.
+enum { RUN_FAILED = 0, RUN_DONE = 1, RUN_WAITING = 2 };
+
+static u32 workspace_round(Interpreter *in, Workspace *w, bool check_only, bool may_wait);
+
 static bool workspace_run(Interpreter *in, Workspace *w, bool check_only) {
+    return workspace_round(in, w, check_only, false) == RUN_DONE;
+}
+
+static u32 workspace_round(Interpreter *in, Workspace *w, bool check_only, bool may_wait) {
     Program *outer = in->program;
     // A workspace has the collections of the build, and writes no output
     // itself. Each compile starts from the sources again.
@@ -169,21 +180,42 @@ static bool workspace_run(Interpreter *in, Workspace *w, bool check_only) {
     options.added_count = w->added_count;
     options.check_only = check_only;
     if (w->compiled || w->checked) source_destroy(&w->program->source);
-    bool ok = compile(&w->arena, w->root, &options, outer->source.diagnostics, w->program);
+    // A round that may wait keeps its diagnostics until it knows.
+    w->waited.count = 0;
+    w->waited.stream = -1;
+    bool ok = compile(&w->arena, w->root, &options, may_wait ? &w->waited : outer->source.diagnostics, w->program);
+    Source *s = &w->program->source;
+    bool waits = !ok && may_wait && s->error_count > 0 && s->error_count == s->waits && s->error_offset_count == s->error_count;
+    u32 result = ok ? RUN_DONE : waits ? RUN_WAITING : RUN_FAILED;
+    if (result == RUN_FAILED && may_wait) output_text(outer->source.diagnostics, (Text){w->waited.bytes, w->waited.count});
     w->compiled = ok && !check_only;
-    w->checked = ok;
+    w->checked = result != RUN_FAILED;
     w->declarations = (U32_Array){0};
-    if (ok) {
-        // The declarations of the root module, in the order of the source.
+    if (result != RUN_FAILED) {
+        // The declarations of the source modules, in the order of the source.
+        // A declaration that holds an error waits for a later round.
         Entities *e = &w->program->entities;
-        Source *s = &w->program->source;
         for (u32 entity = 0; entity < e->count; entity++) {
             bool shown = (e->flags[entity] & ENTITY_GLOBAL) && e->nodes[entity] != 0 && e->kinds[entity] != ENTITY_MODULE &&
-                         s->file_modules[file_of_node(s, e->nodes[entity])] == 0;
+                         s->file_modules[file_of_node(s, e->nodes[entity])] != s->prelude_module;
+            if (shown && result == RUN_WAITING) {
+                // Its text: from its first token to the next declaration of its file.
+                u32 file = file_of_node(s, e->nodes[entity]);
+                u32 start = s->token_starts[s->node_tokens[e->nodes[entity]]];
+                u32 end = s->file_ends[file];
+                for (u32 other = 0; other < e->count; other++) {
+                    if (!(e->flags[other] & ENTITY_GLOBAL) || e->nodes[other] == 0 || file_of_node(s, e->nodes[other]) != file) continue;
+                    u32 other_start = s->token_starts[s->node_tokens[e->nodes[other]]];
+                    if (other_start > start && other_start < end) end = other_start;
+                }
+                for (u32 i = 0; i < s->error_offset_count && shown; i++) {
+                    if (s->error_offsets[i] >= start && s->error_offsets[i] < end) shown = false;
+                }
+            }
             if (shown) u32_array_push(&w->arena, &w->declarations, entity);
         }
     }
-    return ok;
+    return result;
 }
 
 // The next message of a workspace. One thread gives the waves in the order
@@ -195,8 +227,10 @@ static i64 message_next(Interpreter *in, Workspace *w, u32 procedure) {
     i64 result = -1;
     while (result < 0 && in->fault == NULL) {
         switch (w->state) {
-        case MESSAGES_CHECK:
-            if (!workspace_run(in, w, true)) {
+        case MESSAGES_CHECK: {
+            u32 round = workspace_round(in, w, true, true);
+            w->waiting = round == RUN_WAITING;
+            if (round == RUN_FAILED) {
                 w->failed = true;
                 w->state = MESSAGES_DONE;
             } else {
@@ -205,6 +239,7 @@ static i64 message_next(Interpreter *in, Workspace *w, u32 procedure) {
                 w->state = MESSAGES_TYPECHECKED;
             }
             break;
+        }
         case MESSAGES_TYPECHECKED:
             if (w->cursor < w->declarations.count) {
                 u32 index = w->cursor++;
@@ -235,6 +270,11 @@ static i64 message_next(Interpreter *in, Workspace *w, u32 procedure) {
                 w->rounds++;
                 if (w->rounds == ROUNDS_MOST) fault(in, "the build program added code at 16 rounds of Typechecked_All", procedure);
                 w->state = MESSAGES_CHECK;
+            } else if (w->waiting) {
+                // No round declares the names that the check waits on: their errors stand.
+                output_text(in->program->source.diagnostics, (Text){w->waited.bytes, w->waited.count});
+                w->failed = true;
+                w->state = MESSAGES_DONE;
             } else if (!workspace_run(in, w, false)) {
                 w->failed = true;
                 w->state = MESSAGES_DONE;

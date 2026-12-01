@@ -905,6 +905,7 @@ static Operand check_name(Checker *c, u32 node) {
         record(c, node, result);
     } else if (found == 0) {
         error_at(c, node, "this name is not declared");
+        s->waits++;
         suggest_name(c, name);
         record(c, node, result);
     } else {
