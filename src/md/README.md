@@ -35,6 +35,7 @@ The compiler is written in C that chibicc compiles, targets x86-64 only, and giv
 - [features/context.md](features/context.md): the implicit context: its fields, how it travels in a register, its cost, and the system record of modus
 - [features/metaprogramming.md](features/metaprogramming.md): `#run`, `#insert`, the build program, its messages, the waves, the place of generated code, the modification mode, determinism and the interpreter
 - [infrastructure/compiler_architecture.md](infrastructure/compiler_architecture.md): the pipeline, memory, interning, the IR, the optimisations, the backend and the rules of determinism
+- [infrastructure/units.md](infrastructure/units.md): the typecheck by units from the checker of today: the stable numbering of types and procedures, pending tables joined by key, waves, missing names as waits, and the layers
 - [infrastructure/state_machines.md](infrastructure/state_machines.md): the tables of transitions of the unit, the workspace, the wave, the windows of modification, a run of the interpreter and the arenas
 - [infrastructure/speed_budget.md](infrastructure/speed_budget.md): the machine, the targets of the debug and release modes, the budget of each phase and the measures
 - [infrastructure/outputs.md](infrastructure/outputs.md): the compiler writes no format; the writer of modus, the ELF wrapper of a module on Linux, the in-memory runner of the tests

@@ -4,6 +4,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
+- **The typecheck by units**: the declarations of the files resolve on the threads in waves, with the same bytes at any thread count, and a missing name waits instead of a check of the whole module again. Four layers: pending types for the bodies, the declarations as units, missing names as waits, then a checker that yields in place if a measure asks for it ([src/md/infrastructure/units.md](src/md/infrastructure/units.md)).
 - **The lexer under its plan**: names and line comments are scanned 8 bytes at a time (81 ns per line, 2026-12-02). The spaces, the strings and the dispatch on the first byte are next, and the end of each token is not stored: it is scanned again when a reader needs it. Measure: under 150 cycles per line on the corpus.
 
 ## Next
