@@ -226,9 +226,6 @@ static Token_Kind keyword_of(Text name) {
             else if (same(name, "in", 2)) result = TOKEN_IN;
             else if (same(name, "import", 6)) result = TOKEN_IMPORT;
             break;
-        case 'm':
-            if (same(name, "module", 6)) result = TOKEN_MODULE;
-            break;
         case 'n':
             if (same(name, "not_in", 6)) result = TOKEN_NOT_IN;
             break;

@@ -278,9 +278,13 @@ static u32 parse_struct_type(Parser *p) {
     if (!stop) {
         u32 where_mark = list_begin(p);
         if (accept(p, TOKEN_WHERE)) {
+            // The '{' after the clause starts the body or the fields, never a literal.
+            i32 level = p->expression_level;
+            p->expression_level = -1;
             do {
                 list_push(p, parse_binary(p, 1));
             } while (!p->failed && accept(p, TOKEN_COMMA));
+            p->expression_level = level;
         }
         u32 where = list_end(p, where_mark);
         skip_semicolons(p);
@@ -329,9 +333,13 @@ static u32 parse_union_type(Parser *p) {
     if (!stop) {
         u32 where_mark = list_begin(p);
         if (accept(p, TOKEN_WHERE)) {
+            // The '{' after the clause starts the body or the fields, never a literal.
+            i32 level = p->expression_level;
+            p->expression_level = -1;
             do {
                 list_push(p, parse_binary(p, 1));
             } while (!p->failed && accept(p, TOKEN_COMMA));
+            p->expression_level = level;
         }
         u32 where = list_end(p, where_mark);
         skip_semicolons(p);
@@ -478,9 +486,13 @@ static u32 parse_procedure(Parser *p, u32 tag_list_mark, bool has_tags) {
     if (literal && !p->failed) {
         u32 where_mark = list_begin(p);
         if (accept(p, TOKEN_WHERE)) {
+            // The '{' after the clause starts the body or the fields, never a literal.
+            i32 level = p->expression_level;
+            p->expression_level = -1;
             do {
                 list_push(p, parse_binary(p, 1));
             } while (!p->failed && accept(p, TOKEN_COMMA));
+            p->expression_level = level;
         }
         where = list_end(p, where_mark);
     }
@@ -1723,7 +1735,10 @@ bool parse(Arena *arena, Source *source, u32 file) {
     u32_array_push(arena, &source->node_files, file);
 
     skip_semicolons(&p);
-    expect(&p, TOKEN_MODULE, "a file starts with 'module' and the name of its source module");
+    // 'module' is a word of the first line only: a name elsewhere, as the
+    // package 'module' of modus.
+    if (peek_name(&p, "module")) p.token++;
+    else fail(&p, "a file starts with 'module' and the name of its source module");
     u32 name = p.token;
     expect(&p, TOKEN_NAME, "expected the name of the source module");
     if (!p.failed) {
@@ -1777,7 +1792,10 @@ static void parse_file_job(void *argument, u32 worker, u32 index) {
     p.extra_limit = f->extra_limit;
     source->file_first_nodes[file] = f->node_start;
     skip_semicolons(&p);
-    expect(&p, TOKEN_MODULE, "a file starts with 'module' and the name of its source module");
+    // 'module' is a word of the first line only: a name elsewhere, as the
+    // package 'module' of modus.
+    if (peek_name(&p, "module")) p.token++;
+    else fail(&p, "a file starts with 'module' and the name of its source module");
     u32 name = p.token;
     expect(&p, TOKEN_NAME, "expected the name of the source module");
     // The name of the module is shared by its files: the join checks it.

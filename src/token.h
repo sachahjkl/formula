@@ -69,7 +69,6 @@
     X(RANGE_HALF, "'..<'") \
     X(RANGE_FULL, "'..='") \
     /* Keywords */ \
-    X(MODULE, "'module'") \
     X(IMPORT, "'import'") \
     X(PROC, "'proc'") \
     X(STRUCT, "'struct'") \
