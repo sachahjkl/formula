@@ -155,6 +155,23 @@ static bool import_resolve(Arena *arena, Source *source, u32 file, u32 node, u32
 
 static bool resolve_imports(Arena *arena, Source *source, u32 first_file);
 
+// The types of the values of the procedures of base:compiler. Their values
+// are the numbers that the compiler gives, so a member keeps its number.
+static const char compiler_text[] =
+    "module compiler\n"
+    "\n"
+    "// A workspace of the build program: workspace_create and workspace_begin give one.\n"
+    "Workspace :: distinct int\n"
+    "\n"
+    "// What message_next gives.\n"
+    "Message :: enum int { Complete = 0, Typechecked = 1, Phase = 2, Output = 3 }\n"
+    "\n"
+    "// The phase of a Phase message.\n"
+    "Phase :: enum int { None = 0, Typechecked_All = 1, Generated_All = 2 }\n"
+    "\n"
+    "// What a declaration declares.\n"
+    "Declaration_Kind :: enum int { Constant = 0, Variable = 1, Procedure = 2, Type = 3 }\n";
+
 // base:target: the processor, the system and the byte order of the output,
 // with the members of the constants of Odin, so that the translated code of
 // modus reads them unchanged (src/md/infrastructure/translator.md). The
@@ -210,7 +227,12 @@ static bool load_module(Arena *arena, Source *source, u32 module) {
     Text path = source->module_paths[module];
     bool result = true;
     u32 first_file = source->file_count;
-    if (source->module_intrinsic[module]) {
+    if (source->module_intrinsic[module] && text_equal(path, TEXT("base:compiler"))) {
+        // The procedures of the build program are a part of the compiler; the
+        // types of their values are a text of the compiler.
+        Text text = {(const u8 *)compiler_text, sizeof(compiler_text) - 1};
+        result = load_file_text(arena, source, TEXT("base:compiler/compiler.fm"), text, module);
+    } else if (source->module_intrinsic[module]) {
         // The intrinsics are a part of the compiler: no file.
     } else if (text_equal(path, TEXT("base:target"))) {
         result = target_load(arena, source, module);

@@ -1338,35 +1338,51 @@ static Operand check_vector_intrinsic(Checker *c, u32 node, Builtin builtin) {
     return result;
 }
 
+// A type of the text of base:compiler, by its name.
+static u32 compiler_type(Checker *c, const char *name) {
+    Source *s = c->source;
+    u32 result = TYPE_INVALID;
+    for (u32 module = 0; module < s->module_count; module++) {
+        if (!s->module_intrinsic[module] || !text_equal(s->module_paths[module], TEXT("base:compiler"))) continue;
+        u32 found = module_lookup(c, module, text_of_c(name));
+        if (found != 0) {
+            resolve_entity(c, found - 1);
+            result = c->program->entities.types[found - 1];
+        }
+    }
+    return result;
+}
+
 // The procedures of base:compiler: their parameters and their result, by
-// a small code of types: i int, s string, b bool, u []u8, w []u32, v nothing.
+// a small code of types: i int, s string, b bool, u []u8, w []u32; and the
+// types of base:compiler: W Workspace, M Message, P Phase, K Declaration_Kind.
 static Operand check_host(Checker *c, u32 node, Builtin builtin) {
     Source *s = c->source;
     Types *types = c->types;
     static const char *const signatures[] = {
-        "i",     // workspace_create() -> int
-        "isb",   // workspace_compile(w, root) -> bool
-        "iu",    // output_image(w) -> []u8
-        "iw",    // output_rebases(w) -> []u32
-        "isi",   // procedure_place(w, name) -> int
-        "ii",    // output_rodata_start(w) -> int
-        "ii",    // output_data_start(w) -> int
-        "ii",    // output_context_place(w) -> int
+        "W",     // workspace_create() -> Workspace
+        "Wsb",   // workspace_compile(w, root) -> bool
+        "Wu",    // output_image(w) -> []u8
+        "Ww",    // output_rebases(w) -> []u32
+        "Wsi",   // procedure_place(w, name) -> int
+        "Wi",    // output_rodata_start(w) -> int
+        "Wi",    // output_data_start(w) -> int
+        "Wi",    // output_context_place(w) -> int
         "iu",    // bytes_new(count) -> []u8
         "subb",  // output_write(name, bytes, executable) -> bool
-        "isb",   // workspace_check(w, root) -> bool
-        "ii",    // declaration_count(w) -> int
-        "iis",   // declaration_name(w, i) -> string
-        "iii",   // declaration_kind(w, i) -> int
-        "iis",   // declaration_type(w, i) -> string
-        "iisb",  // declaration_attribute(w, i, name) -> bool
-        "isb",   // code_add(w, text) -> bool
-        "isb",   // workspace_begin(w, root) -> bool
-        "ii",    // message_next(w) -> int: 0 Complete, 1 Typechecked, 2 Phase, 3 Output
-        "ii",    // message_declaration(w) -> int
-        "ii",    // message_phase(w) -> int: 1 Typechecked_All, 2 Generated_All
-        "ib",    // workspace_failed(w) -> bool
-        "ii",    // message_checked(w) -> int: the units that the last round checked
+        "Wsb",   // workspace_check(w, root) -> bool
+        "Wi",    // declaration_count(w) -> int
+        "Wis",   // declaration_name(w, i) -> string
+        "WiK",   // declaration_kind(w, i) -> Declaration_Kind
+        "Wis",   // declaration_type(w, i) -> string
+        "Wisb",  // declaration_attribute(w, i, name) -> bool
+        "Wsb",   // code_add(w, text) -> bool
+        "Wsb",   // workspace_begin(w, root) -> bool
+        "WM",    // message_next(w) -> Message
+        "Wi",    // message_declaration(w) -> int
+        "WP",    // message_phase(w) -> Phase
+        "Wb",    // workspace_failed(w) -> bool
+        "Wi",    // message_checked(w) -> int: the units that the last round checked
     };
     const char *signature = signatures[builtin - BUILTIN_HOST_WORKSPACE_CREATE];
     u32 length = 0;
@@ -1377,7 +1393,11 @@ static Operand check_host(Checker *c, u32 node, Builtin builtin) {
     u32 kinds[8];
     for (u32 i = 0; i < length; i++) {
         char code = signature[i];
-        kinds[i] = code == 'i' ? TYPE_INT : code == 's' ? TYPE_STRING : code == 'b' ? TYPE_BOOL : code == 'u' ? type_slice(types, TYPE_U8) : type_slice(types, TYPE_U32);
+        if (code == 'W') kinds[i] = compiler_type(c, "Workspace");
+        else if (code == 'M') kinds[i] = compiler_type(c, "Message");
+        else if (code == 'P') kinds[i] = compiler_type(c, "Phase");
+        else if (code == 'K') kinds[i] = compiler_type(c, "Declaration_Kind");
+        else kinds[i] = code == 'i' ? TYPE_INT : code == 's' ? TYPE_STRING : code == 'b' ? TYPE_BOOL : code == 'u' ? type_slice(types, TYPE_U8) : type_slice(types, TYPE_U32);
     }
     if (count != length - 1) {
         error_at(c, node, "this procedure of base:compiler takes another count of arguments");
