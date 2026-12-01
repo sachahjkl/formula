@@ -121,7 +121,7 @@ static bool type_wide(Types *types, u32 type) {
 bool type_in_memory(Types *types, u32 type) {
     Type_Kind kind = (Type_Kind)types->kinds[type];
     return kind == KIND_STRUCT || kind == KIND_ARRAY || kind == KIND_UNION || kind == KIND_SLICE || kind == KIND_STRING || kind == KIND_TUPLE ||
-           type_wide(types, type);
+           kind == KIND_SIMD || type_wide(types, type);
 }
 
 bool results_in_memory(Types *types, u32 procedure_type) {
@@ -1025,6 +1025,289 @@ static u32 wide_operation(Lowerer *l, Token_Kind op, u32 type, u32 a_address, u3
     return result;
 }
 
+// Vectors live in memory in the debug mode: each operation works lane by
+// lane with the scalar operations of the IR.
+static u32 lane_address(Lowerer *l, u32 vector, u32 element, u32 lane) {
+    return address_add(l, vector, (u64)lane * l->types->sizes[element]);
+}
+
+static u32 lane_load(Lowerer *l, u32 vector, u32 element, u32 lane) {
+    u32 address = lane_address(l, vector, element, lane);
+    return emit(l, IR_LOAD, ir_type_of(l->types, element), address, IR_NO_VALUE, IR_NO_VALUE);
+}
+
+static void lane_store(Lowerer *l, u32 vector, u32 element, u32 lane, u32 value) {
+    u32 address = lane_address(l, vector, element, lane);
+    emit(l, IR_STORE, IR_VOID, address, value, IR_NO_VALUE);
+}
+
+// The scalar operation of a binary operator on one lane.
+static u32 lane_operation(Lowerer *l, Token_Kind op, u32 element, u32 x, u32 y) {
+    Types *types = l->types;
+    Ir_Type type = ir_type_of(types, element);
+    bool is_signed = type_signed(types, element);
+    u32 result = IR_NO_VALUE;
+    switch (op) {
+    case TOKEN_PLUS: result = binary_value(l, IR_ADD, type, x, y, is_signed); break;
+    case TOKEN_MINUS: result = binary_value(l, IR_SUBTRACT, type, x, y, is_signed); break;
+    case TOKEN_STAR: result = binary_value(l, IR_MULTIPLY, type, x, y, is_signed); break;
+    case TOKEN_SLASH: result = binary_value(l, IR_DIVIDE, type, x, y, is_signed); break;
+    case TOKEN_PERCENT: result = binary_value(l, IR_REMAINDER, type, x, y, is_signed); break;
+    case TOKEN_AND: result = binary_value(l, IR_AND, type, x, y, false); break;
+    case TOKEN_OR: result = binary_value(l, IR_OR, type, x, y, false); break;
+    case TOKEN_TILDE: result = binary_value(l, IR_XOR, type, x, y, false); break;
+    case TOKEN_AND_NOT: {
+        u32 inverted = emit(l, IR_NOT, type, y, IR_NO_VALUE, IR_NO_VALUE);
+        result = binary_value(l, IR_AND, type, x, inverted, false);
+        break;
+    }
+    case TOKEN_SHIFT_LEFT:
+    case TOKEN_SHIFT_RIGHT:
+        result = emit(l, op == TOKEN_SHIFT_LEFT ? IR_SHIFT_LEFT : IR_SHIFT_RIGHT, type, x, y, (u32)types->sizes[element] * 8);
+        l->ir->b2[result] = is_signed ? 1 : 0;
+        break;
+    default:
+        break;
+    }
+    return result;
+}
+
+static u32 vector_new(Lowerer *l, u32 vector) {
+    return slot_new(l, l->types->sizes[vector], l->types->aligns[vector]);
+}
+
+static u32 vector_binary(Lowerer *l, Token_Kind op, u32 vector, u32 a, u32 b) {
+    u32 element = l->types->elements[vector];
+    u32 result = vector_new(l, vector);
+    for (u32 lane = 0; lane < l->types->counts[vector]; lane++) {
+        u32 x = lane_load(l, a, element, lane);
+        u32 y = lane_load(l, b, element, lane);
+        u32 value = lane_operation(l, op, element, x, y);
+        lane_store(l, result, element, lane, value);
+    }
+    return result;
+}
+
+static u32 vector_unary(Lowerer *l, Token_Kind op, u32 vector, u32 a) {
+    u32 element = l->types->elements[vector];
+    Ir_Type type = ir_type_of(l->types, element);
+    u32 result = vector_new(l, vector);
+    for (u32 lane = 0; lane < l->types->counts[vector]; lane++) {
+        u32 x = lane_load(l, a, element, lane);
+        u32 value = op == TOKEN_PLUS ? x : emit(l, op == TOKEN_MINUS ? IR_NEGATE : IR_NOT, type, x, IR_NO_VALUE, IR_NO_VALUE);
+        lane_store(l, result, element, lane, value);
+    }
+    return result;
+}
+
+// The least and the greatest value of an integer element, as words.
+static i64 element_least(Types *types, u32 element) {
+    u32 bits = (u32)types->sizes[element] * 8;
+    return type_signed(types, element) ? (i64)((u64)-1 << (bits - 1)) : 0;
+}
+
+static i64 element_greatest(Types *types, u32 element) {
+    u32 bits = (u32)types->sizes[element] * 8;
+    i64 result = bits == 64 ? -1 : (i64)(((u64)1 << bits) - 1);
+    if (type_signed(types, element)) result = (i64)(((u64)1 << (bits - 1)) - 1);
+    return result;
+}
+
+static u32 lane_saturating(Lowerer *l, bool add, u32 element, u32 x, u32 y) {
+    Types *types = l->types;
+    Ir_Type type = ir_type_of(types, element);
+    u32 result;
+    if (type_signed(types, element)) {
+        u32 r = binary_value(l, add ? IR_ADD : IR_SUBTRACT, type, x, y, true);
+        // The overflow of an addition: x and y share a sign that r lacks; of
+        // a subtraction: x and y differ in sign and r lacks the sign of x.
+        u32 left = binary_value(l, IR_XOR, IR_64, x, r, false);
+        u32 right = add ? binary_value(l, IR_XOR, IR_64, y, r, false) : binary_value(l, IR_XOR, IR_64, x, y, false);
+        u32 both = binary_value(l, IR_AND, IR_64, left, right, false);
+        u32 zero = constant(l, IR_64, 0);
+        u32 overflow = binary_value(l, IR_LESS, IR_U8, both, zero, true);
+        u32 negative = binary_value(l, IR_LESS, IR_U8, x, zero, true);
+        u32 least = constant(l, type, element_least(types, element));
+        u32 greatest = constant(l, type, element_greatest(types, element));
+        u32 limit = emit(l, IR_SELECT, type, negative, least, greatest);
+        result = emit(l, IR_SELECT, type, overflow, limit, r);
+    } else if (add) {
+        u32 r = binary_value(l, IR_ADD, type, x, y, false);
+        u32 wrapped = binary_value(l, IR_LESS, IR_U8, r, x, false);
+        u32 greatest = constant(l, type, element_greatest(types, element));
+        result = emit(l, IR_SELECT, type, wrapped, greatest, r);
+    } else {
+        u32 r = binary_value(l, IR_SUBTRACT, type, x, y, false);
+        u32 under = binary_value(l, IR_LESS, IR_U8, x, y, false);
+        u32 zero = constant(l, type, 0);
+        result = emit(l, IR_SELECT, type, under, zero, r);
+    }
+    return result;
+}
+
+// min or max of one lane: the comparison of the element type, then a select.
+static u32 lane_extreme(Lowerer *l, bool least, u32 element, u32 x, u32 y) {
+    Types *types = l->types;
+    Ir_Type type = ir_type_of(types, element);
+    u32 less = binary_value(l, IR_LESS, IR_U8, x, y, type_signed(types, element));
+    u32 result = least ? emit(l, IR_SELECT, type, less, x, y) : emit(l, IR_SELECT, type, less, y, x);
+    return result;
+}
+
+static u32 lower_vector_intrinsic(Lowerer *l, u32 node, Builtin builtin) {
+    Source *s = l->s;
+    Types *types = l->types;
+    Program *program = l->program;
+    u32 arguments = s->node_b[node];
+    u32 count = list_count(s, arguments);
+    u32 *items = list_items(s, arguments);
+    u32 vector = program->node_types[items[0]];
+    u32 element = types->elements[vector];
+    u32 lanes = (u32)types->counts[vector];
+    Ir_Type type = ir_type_of(types, element);
+    u32 a = lower_expression(l, items[0]);
+    u32 result = IR_NO_VALUE;
+    switch (builtin) {
+    case BUILTIN_SIMD_ADD: case BUILTIN_SIMD_SUB: case BUILTIN_SIMD_MUL: case BUILTIN_SIMD_DIV: case BUILTIN_SIMD_REM:
+    case BUILTIN_SIMD_AND: case BUILTIN_SIMD_OR: case BUILTIN_SIMD_XOR: case BUILTIN_SIMD_AND_NOT: case BUILTIN_SIMD_SHL: case BUILTIN_SIMD_SHR: {
+        static const Token_Kind tokens[] = {TOKEN_PLUS, TOKEN_MINUS, TOKEN_STAR, TOKEN_SLASH, TOKEN_PERCENT, TOKEN_AND, TOKEN_OR,
+                                            TOKEN_TILDE, TOKEN_AND_NOT, TOKEN_SHIFT_LEFT, TOKEN_SHIFT_RIGHT};
+        u32 b = lower_expression(l, items[1]);
+        result = vector_binary(l, tokens[builtin - BUILTIN_SIMD_ADD], vector, a, b);
+        break;
+    }
+    case BUILTIN_SIMD_NEG:
+        result = vector_unary(l, TOKEN_MINUS, vector, a);
+        break;
+    case BUILTIN_SIMD_ABS:
+        result = vector_new(l, vector);
+        for (u32 lane = 0; lane < lanes; lane++) {
+            u32 x = lane_load(l, a, element, lane);
+            u32 value = x;
+            if (type_signed(types, element) || type_is_float(types, element)) {
+                u32 negated = emit(l, IR_NEGATE, type, x, IR_NO_VALUE, IR_NO_VALUE);
+                u32 zero = constant(l, type, 0);
+                u32 below = binary_value(l, IR_LESS, IR_U8, x, zero, true);
+                value = emit(l, IR_SELECT, type, below, negated, x);
+            }
+            lane_store(l, result, element, lane, value);
+        }
+        break;
+    case BUILTIN_SIMD_MIN:
+    case BUILTIN_SIMD_MAX:
+    case BUILTIN_SIMD_SATURATING_ADD:
+    case BUILTIN_SIMD_SATURATING_SUB: {
+        u32 b = lower_expression(l, items[1]);
+        result = vector_new(l, vector);
+        for (u32 lane = 0; lane < lanes; lane++) {
+            u32 x = lane_load(l, a, element, lane);
+            u32 y = lane_load(l, b, element, lane);
+            u32 value;
+            if (builtin == BUILTIN_SIMD_MIN || builtin == BUILTIN_SIMD_MAX) value = lane_extreme(l, builtin == BUILTIN_SIMD_MIN, element, x, y);
+            else value = lane_saturating(l, builtin == BUILTIN_SIMD_SATURATING_ADD, element, x, y);
+            lane_store(l, result, element, lane, value);
+        }
+        break;
+    }
+    case BUILTIN_SIMD_CLAMP: {
+        u32 least = lower_expression(l, items[1]);
+        u32 greatest = lower_expression(l, items[2]);
+        result = vector_new(l, vector);
+        for (u32 lane = 0; lane < lanes; lane++) {
+            u32 x = lane_load(l, a, element, lane);
+            u32 low = lane_load(l, least, element, lane);
+            u32 high = lane_load(l, greatest, element, lane);
+            u32 raised = lane_extreme(l, false, element, x, low);
+            u32 value = lane_extreme(l, true, element, raised, high);
+            lane_store(l, result, element, lane, value);
+        }
+        break;
+    }
+    case BUILTIN_SIMD_LANES_EQ: case BUILTIN_SIMD_LANES_NE: case BUILTIN_SIMD_LANES_LT:
+    case BUILTIN_SIMD_LANES_LE: case BUILTIN_SIMD_LANES_GT: case BUILTIN_SIMD_LANES_GE: {
+        static const Ir_Op comparisons[] = {IR_EQUAL, IR_NOT_EQUAL, IR_LESS, IR_LESS_EQUAL, IR_GREATER, IR_GREATER_EQUAL};
+        u32 b = lower_expression(l, items[1]);
+        u32 mask = program->node_types[node];
+        u32 mask_element = types->elements[mask];
+        Ir_Type mask_type = ir_type_of(types, mask_element);
+        result = vector_new(l, mask);
+        for (u32 lane = 0; lane < lanes; lane++) {
+            u32 x = lane_load(l, a, element, lane);
+            u32 y = lane_load(l, b, element, lane);
+            u32 holds = binary_value(l, comparisons[builtin - BUILTIN_SIMD_LANES_EQ], IR_U8, x, y, type_signed(types, element));
+            u32 ones = constant(l, mask_type, element_greatest(types, mask_element));
+            u32 zero = constant(l, mask_type, 0);
+            u32 value = emit(l, IR_SELECT, mask_type, holds, ones, zero);
+            lane_store(l, result, mask_element, lane, value);
+        }
+        break;
+    }
+    case BUILTIN_SIMD_EXTRACT: {
+        u32 lane = (u32)program->constants.integers[program->node_constants[items[1]]].low;
+        result = lane_load(l, a, element, lane);
+        break;
+    }
+    case BUILTIN_SIMD_REPLACE: {
+        u32 lane = (u32)program->constants.integers[program->node_constants[items[1]]].low;
+        u32 value = lower_expression(l, items[2]);
+        result = vector_new(l, vector);
+        emit(l, IR_COPY, IR_VOID, result, a, (u32)types->sizes[vector]);
+        lane_store(l, result, element, lane, value);
+        break;
+    }
+    case BUILTIN_SIMD_REDUCE_ADD: case BUILTIN_SIMD_REDUCE_MUL: case BUILTIN_SIMD_REDUCE_MIN: case BUILTIN_SIMD_REDUCE_MAX:
+    case BUILTIN_SIMD_REDUCE_AND: case BUILTIN_SIMD_REDUCE_OR: case BUILTIN_SIMD_REDUCE_XOR: {
+        // From the first lane to the last, in order.
+        result = lane_load(l, a, element, 0);
+        for (u32 lane = 1; lane < lanes; lane++) {
+            u32 x = lane_load(l, a, element, lane);
+            switch (builtin) {
+            case BUILTIN_SIMD_REDUCE_ADD: result = lane_operation(l, TOKEN_PLUS, element, result, x); break;
+            case BUILTIN_SIMD_REDUCE_MUL: result = lane_operation(l, TOKEN_STAR, element, result, x); break;
+            case BUILTIN_SIMD_REDUCE_MIN: result = lane_extreme(l, true, element, result, x); break;
+            case BUILTIN_SIMD_REDUCE_MAX: result = lane_extreme(l, false, element, result, x); break;
+            case BUILTIN_SIMD_REDUCE_AND: result = lane_operation(l, TOKEN_AND, element, result, x); break;
+            case BUILTIN_SIMD_REDUCE_OR: result = lane_operation(l, TOKEN_OR, element, result, x); break;
+            default: result = lane_operation(l, TOKEN_TILDE, element, result, x); break;
+            }
+        }
+        break;
+    }
+    case BUILTIN_SIMD_SHUFFLE: {
+        u32 b = lower_expression(l, items[1]);
+        u32 shuffled = program->node_types[node];
+        result = vector_new(l, shuffled);
+        for (u32 i = 2; i < count; i++) {
+            u32 index = (u32)program->constants.integers[program->node_constants[items[i]]].low;
+            u32 value = index < lanes ? lane_load(l, a, element, index) : lane_load(l, b, element, index - lanes);
+            lane_store(l, result, element, i - 2, value);
+        }
+        break;
+    }
+    case BUILTIN_SIMD_SELECT: {
+        u32 values = program->node_types[items[1]];
+        u32 value_element = types->elements[values];
+        Ir_Type value_type = ir_type_of(types, value_element);
+        u32 x = lower_expression(l, items[1]);
+        u32 y = lower_expression(l, items[2]);
+        result = vector_new(l, values);
+        for (u32 lane = 0; lane < lanes; lane++) {
+            u32 condition = lane_load(l, a, element, lane);
+            u32 zero = constant(l, type, 0);
+            u32 holds = binary_value(l, IR_NOT_EQUAL, IR_U8, condition, zero, false);
+            u32 first = lane_load(l, x, value_element, lane);
+            u32 second = lane_load(l, y, value_element, lane);
+            u32 value = emit(l, IR_SELECT, value_type, holds, first, second);
+            lane_store(l, result, value_element, lane, value);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return result;
+}
+
 static u32 lower_binary(Lowerer *l, u32 node) {
     Source *s = l->s;
     Types *types = l->types;
@@ -1042,6 +1325,8 @@ static u32 lower_binary(Lowerer *l, u32 node) {
         u32 b = lower_expression(l, right_node);
         if (type_wide(types, operand_type) && op != TOKEN_IN && op != TOKEN_NOT_IN) {
             result = wide_operation(l, op, operand_type, a, b, l->program->node_types[right_node]);
+        } else if (types->kinds[operand_type] == KIND_SIMD) {
+            result = vector_binary(l, op, operand_type, a, b);
         } else switch (op) {
         case TOKEN_PLUS:
             if (types->kinds[operand_type] == KIND_BIT_SET) result = binary_value(l, IR_OR, type, a, b, false);
@@ -1209,7 +1494,9 @@ static u32 lower_expression_inner(Lowerer *l, u32 node) {
             Token_Kind op = (Token_Kind)s->token_kinds[s->node_tokens[node]];
             u32 operand = lower_expression(l, s->node_a[node]);
             Ir_Type type = node_ir_type(l, node);
-            if (type_wide(l->types, program->node_types[node]) && (op == TOKEN_MINUS || op == TOKEN_TILDE)) {
+            if (l->types->kinds[program->node_types[node]] == KIND_SIMD) {
+                result = vector_unary(l, op, program->node_types[node], operand);
+            } else if (type_wide(l->types, program->node_types[node]) && (op == TOKEN_MINUS || op == TOKEN_TILDE)) {
                 Wide value;
                 wide_load(l, operand, &value);
                 Wide changed;
@@ -1448,7 +1735,7 @@ static u32 lower_address(Lowerer *l, u32 node) {
         u32 element = program->node_types[node];
         u32 index_node = s->node_b[node];
         u32 index = lower_expression(l, index_node);
-        if (types->kinds[type] == KIND_ARRAY) {
+        if (types->kinds[type] == KIND_ARRAY || types->kinds[type] == KIND_SIMD) {
             // The bounds check: a constant index was checked by the typecheck.
             if (program->node_modes[index_node] != MODE_CONSTANT && types->bases[type] == 0) {
                 emit(l, IR_BOUNDS, IR_VOID, index, constant(l, IR_64, (i64)types->counts[type]), IR_NO_VALUE);
@@ -1694,6 +1981,16 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
         break;
     case BUILTIN_CONTEXT_DEFAULT:
         result = data_address(l, SECTION_RODATA, l->program->context_default_offset);
+        break;
+    case BUILTIN_SIMD_ADD: case BUILTIN_SIMD_SUB: case BUILTIN_SIMD_MUL: case BUILTIN_SIMD_DIV: case BUILTIN_SIMD_REM:
+    case BUILTIN_SIMD_AND: case BUILTIN_SIMD_OR: case BUILTIN_SIMD_XOR: case BUILTIN_SIMD_AND_NOT: case BUILTIN_SIMD_SHL:
+    case BUILTIN_SIMD_SHR: case BUILTIN_SIMD_NEG: case BUILTIN_SIMD_ABS: case BUILTIN_SIMD_MIN: case BUILTIN_SIMD_MAX:
+    case BUILTIN_SIMD_CLAMP: case BUILTIN_SIMD_LANES_EQ: case BUILTIN_SIMD_LANES_NE: case BUILTIN_SIMD_LANES_LT:
+    case BUILTIN_SIMD_LANES_LE: case BUILTIN_SIMD_LANES_GT: case BUILTIN_SIMD_LANES_GE: case BUILTIN_SIMD_EXTRACT:
+    case BUILTIN_SIMD_REPLACE: case BUILTIN_SIMD_REDUCE_ADD: case BUILTIN_SIMD_REDUCE_MUL: case BUILTIN_SIMD_REDUCE_MIN:
+    case BUILTIN_SIMD_REDUCE_MAX: case BUILTIN_SIMD_REDUCE_AND: case BUILTIN_SIMD_REDUCE_OR: case BUILTIN_SIMD_REDUCE_XOR:
+    case BUILTIN_SIMD_SHUFFLE: case BUILTIN_SIMD_SELECT: case BUILTIN_SIMD_SATURATING_ADD: case BUILTIN_SIMD_SATURATING_SUB:
+        result = lower_vector_intrinsic(l, node, builtin);
         break;
     case BUILTIN_ENUM_VALID: {
         // One comparison for each member, or one range check when the

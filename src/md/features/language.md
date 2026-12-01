@@ -107,6 +107,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 - `#simd[N]T` holds N lanes of an integer, float or boolean type, N a power of two. The arithmetic and bitwise operators work lane by lane. A comparison gives a vector of lane masks.
 - **The operations that the instructions give and the operators lack** are intrinsics with the names of Odin: `simd.shuffle`, `simd.lanes_eq`, `simd.reduce_add_ordered`, `simd.saturating_add`, `simd.masked_load` and the others that modus uses.
 - **Widths.** 128 bits map to SSE registers. 256 bits map to AVX2 when the target has it, else to two halves. 512 bits map to AVX-512 when the target has it, else to halves. The target features are options of the build, never the features of the build host.
+- **The debug mode keeps vectors in memory.** Each operator and each `simd_*` intrinsic works lane by lane with the scalar operations of the IR, so the interpreter runs them with no new instruction. The release mode maps them to SSE and AVX registers.
 - **No automatic vectorisation.** The program says where it uses vectors. Reason: the speed of the code does not depend on a heuristic of the compiler, and the compiler does not pay for the analysis.
 
 ## Atomics and volatile access

@@ -162,6 +162,10 @@ Operand check_index(Checker *c, u32 node) {
         u32 element = TYPE_INVALID;
         if (kind == KIND_ARRAY) {
             element = types->elements[type];
+        } else if (kind == KIND_SIMD) {
+            // A lane reads; simd_replace changes it.
+            element = types->elements[type];
+            mode = MODE_VALUE;
         } else if (kind == KIND_SLICE || kind == KIND_MULTI_POINTER) {
             element = types->elements[type];
             mode = MODE_VARIABLE;
@@ -181,7 +185,7 @@ Operand check_index(Checker *c, u32 node) {
             } else if (type_is_untyped(types, index.type)) {
                 convert_to(c, s->node_b[node], &index, TYPE_INT, "the index");
             }
-            if (index.mode == MODE_CONSTANT && kind == KIND_ARRAY && types->bases[type] == 0) {
+            if (index.mode == MODE_CONSTANT && (kind == KIND_ARRAY || kind == KIND_SIMD) && types->bases[type] == 0) {
                 Int128 v = k->integers[index.constant];
                 if (int128_is_negative(v) || v.high != 0 || v.low >= types->counts[type]) error_at(c, s->node_b[node], "this index is past the end of the array");
             }
@@ -276,7 +280,7 @@ Operand check_compound(Checker *c, u32 node, u32 expected) {
             result.mode = MODE_VALUE;
             result.type = type;
         }
-    } else if (ok && kind == KIND_ARRAY) {
+    } else if (ok && (kind == KIND_ARRAY || kind == KIND_SIMD)) {
         u32 element = types->elements[type];
         u64 length = types->counts[type];
         u32 index_type = types->bases[type] != 0 ? types->bases[type] : TYPE_INT;

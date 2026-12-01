@@ -185,6 +185,9 @@ static u32 parse_directive(Parser *p) {
         u32 inner;
         if (text_equal(text, TEXT("code")) && peek(p) == TOKEN_LEFT_BRACE) {
             inner = parse_block(p, 0);
+        } else if (text_equal(text, TEXT("simd")) || text_equal(text, TEXT("soa")) || text_equal(text, TEXT("sparse"))) {
+            // A type: #simd[4]f32, and a compound literal after it.
+            inner = parse_type(p);
         } else if (text_equal(text, TEXT("force_inline")) || text_equal(text, TEXT("force_no_inline"))) {
             inner = parse_unary(p);
         } else {

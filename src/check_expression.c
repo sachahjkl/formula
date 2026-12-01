@@ -535,6 +535,23 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
         // A diagnostic exists.
     } else if (left.mode == MODE_TYPE || right.mode == MODE_TYPE) {
         error_at(c, node, "an operator takes values, not types");
+    } else if (types->kinds[left.type] == KIND_SIMD || types->kinds[right.type] == KIND_SIMD) {
+        // Vectors: the operator works on each lane, on two vectors of one type.
+        u32 type = left.type;
+        u32 element = types->elements[type];
+        bool is_integer = type_is_integer(types, element);
+        bool numeric = op == TOKEN_PLUS || op == TOKEN_MINUS || op == TOKEN_STAR || op == TOKEN_SLASH;
+        bool integer_only = op == TOKEN_PERCENT || op == TOKEN_PERCENT_PERCENT || op == TOKEN_AND || op == TOKEN_OR || op == TOKEN_TILDE ||
+                            op == TOKEN_AND_NOT || shift;
+        if (left.type != right.type) {
+            error_with_type(c, node, "an operator on vectors takes two vectors of one type, and the left one is", left.type);
+        } else if (comparison) {
+            error_at(c, node, "vectors compare lane by lane with simd_lanes_eq and its neighbours");
+        } else if (!(numeric && (is_integer || type_is_float(types, element))) && !(integer_only && is_integer)) {
+            error_with_type(c, node, "this operator does not take vectors of the type", type);
+        } else {
+            result = value_operand(type);
+        }
     } else if (shift) {
         if (!type_is_integer(types, left.type)) {
             error_with_type(c, left_node, "a shift takes an integer, not", left.type);
@@ -708,6 +725,10 @@ static Operand check_unary(Checker *c, u32 node, u32 expected) {
         // A diagnostic exists.
     } else if (operand.mode == MODE_TYPE) {
         error_at(c, node, "an operator takes a value, not a type");
+    } else if (types->kinds[operand.type] == KIND_SIMD && (op == TOKEN_MINUS || op == TOKEN_TILDE || op == TOKEN_PLUS)) {
+        u32 element = types->elements[operand.type];
+        if (op == TOKEN_TILDE ? !type_is_integer(types, element) : !type_is_numeric(types, element)) error_with_type(c, node, "this operator does not take vectors of the type", operand.type);
+        else result = value_operand(operand.type);
     } else if (op == TOKEN_NOT) {
         if (!type_is_boolean(types, operand.type)) {
             error_with_type(c, node, "! takes a boolean, not", operand.type);
@@ -1000,6 +1021,122 @@ static Operand check_intrinsic(Checker *c, u32 node, Builtin builtin) {
     return result;
 }
 
+// A vector argument: its type, or TYPE_INVALID after a diagnostic.
+static u32 vector_argument(Checker *c, u32 item, u32 expected) {
+    Types *types = c->types;
+    Operand operand = check_expression(c, item, expected);
+    u32 result = TYPE_INVALID;
+    if (operand.mode != MODE_INVALID && types->kinds[operand.type] != KIND_SIMD) error_with_type(c, item, "this intrinsic takes a vector, not", operand.type);
+    else if (operand.mode != MODE_INVALID) result = operand.type;
+    return result;
+}
+
+// The vector of unsigned lanes of the width of the element: the masks of the comparisons.
+static u32 mask_vector(Types *types, u32 vector) {
+    u64 size = types->sizes[types->elements[vector]];
+    u32 lane = size == 1 ? TYPE_U8 : size == 2 ? TYPE_U16 : size == 4 ? TYPE_U32 : TYPE_U64;
+    return type_simd(types, lane, types->counts[vector]);
+}
+
+static Operand check_vector_intrinsic(Checker *c, u32 node, Builtin builtin) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Constants *k = &c->program->constants;
+    u32 arguments = s->node_b[node];
+    u32 count = list_count(s, arguments);
+    u32 *items = list_items(s, arguments);
+    Operand result = invalid();
+    u32 first = count > 0 ? vector_argument(c, items[0], TYPE_INVALID) : TYPE_INVALID;
+    u32 element = first != TYPE_INVALID ? types->elements[first] : TYPE_INVALID;
+    bool is_integer = element != TYPE_INVALID && type_is_integer(types, element);
+    switch (builtin) {
+    case BUILTIN_SIMD_ADD: case BUILTIN_SIMD_SUB: case BUILTIN_SIMD_MUL: case BUILTIN_SIMD_DIV: case BUILTIN_SIMD_REM:
+    case BUILTIN_SIMD_AND: case BUILTIN_SIMD_OR: case BUILTIN_SIMD_XOR: case BUILTIN_SIMD_AND_NOT: case BUILTIN_SIMD_SHL: case BUILTIN_SIMD_SHR:
+    case BUILTIN_SIMD_MIN: case BUILTIN_SIMD_MAX: case BUILTIN_SIMD_SATURATING_ADD: case BUILTIN_SIMD_SATURATING_SUB:
+    case BUILTIN_SIMD_LANES_EQ: case BUILTIN_SIMD_LANES_NE: case BUILTIN_SIMD_LANES_LT: case BUILTIN_SIMD_LANES_LE:
+    case BUILTIN_SIMD_LANES_GT: case BUILTIN_SIMD_LANES_GE: {
+        if (count != 2) {
+            error_at(c, node, "this intrinsic takes two vectors");
+        } else if (first != TYPE_INVALID) {
+            check_value_of_type(c, items[1], first, "the second vector has the type");
+            bool integer_only = builtin == BUILTIN_SIMD_REM || builtin == BUILTIN_SIMD_AND || builtin == BUILTIN_SIMD_OR || builtin == BUILTIN_SIMD_XOR ||
+                                builtin == BUILTIN_SIMD_AND_NOT || builtin == BUILTIN_SIMD_SHL || builtin == BUILTIN_SIMD_SHR ||
+                                builtin == BUILTIN_SIMD_SATURATING_ADD || builtin == BUILTIN_SIMD_SATURATING_SUB;
+            bool lanes = builtin >= BUILTIN_SIMD_LANES_EQ && builtin <= BUILTIN_SIMD_LANES_GE;
+            if (integer_only && !is_integer) error_with_type(c, node, "this intrinsic takes vectors of integers, not", first);
+            else result = value_operand(lanes ? mask_vector(types, first) : first);
+        }
+        break;
+    }
+    case BUILTIN_SIMD_NEG:
+    case BUILTIN_SIMD_ABS:
+        if (count != 1) error_at(c, node, "this intrinsic takes one vector");
+        else if (first != TYPE_INVALID) result = value_operand(first);
+        break;
+    case BUILTIN_SIMD_CLAMP:
+        if (count != 3) {
+            error_at(c, node, "simd_clamp takes a vector, its least and its greatest");
+        } else if (first != TYPE_INVALID) {
+            check_value_of_type(c, items[1], first, "the least has the type");
+            check_value_of_type(c, items[2], first, "the greatest has the type");
+            result = value_operand(first);
+        }
+        break;
+    case BUILTIN_SIMD_EXTRACT:
+    case BUILTIN_SIMD_REPLACE: {
+        u32 wanted = builtin == BUILTIN_SIMD_EXTRACT ? 2 : 3;
+        if (count != wanted) {
+            error_at(c, node, builtin == BUILTIN_SIMD_EXTRACT ? "simd_extract takes a vector and a lane" : "simd_replace takes a vector, a lane and a value");
+        } else if (first != TYPE_INVALID) {
+            Operand lane = check_value_of_type(c, items[1], TYPE_INT, "the lane has the type");
+            if (lane.mode != MODE_CONSTANT && lane.mode != MODE_INVALID) error_at(c, items[1], "the lane is a constant");
+            else if (lane.mode == MODE_CONSTANT && k->integers[lane.constant].low >= types->counts[first]) error_at(c, items[1], "the vector has no lane of this index");
+            if (builtin == BUILTIN_SIMD_REPLACE) check_value_of_type(c, items[2], element, "the value has the type");
+            result = value_operand(builtin == BUILTIN_SIMD_EXTRACT ? element : first);
+        }
+        break;
+    }
+    case BUILTIN_SIMD_REDUCE_ADD: case BUILTIN_SIMD_REDUCE_MUL: case BUILTIN_SIMD_REDUCE_MIN: case BUILTIN_SIMD_REDUCE_MAX:
+    case BUILTIN_SIMD_REDUCE_AND: case BUILTIN_SIMD_REDUCE_OR: case BUILTIN_SIMD_REDUCE_XOR: {
+        bool bitwise = builtin == BUILTIN_SIMD_REDUCE_AND || builtin == BUILTIN_SIMD_REDUCE_OR || builtin == BUILTIN_SIMD_REDUCE_XOR;
+        if (count != 1) error_at(c, node, "a reduction takes one vector");
+        else if (first != TYPE_INVALID && bitwise && !is_integer) error_with_type(c, node, "this reduction takes a vector of integers, not", first);
+        else if (first != TYPE_INVALID) result = value_operand(element);
+        break;
+    }
+    case BUILTIN_SIMD_SHUFFLE: {
+        // simd_shuffle(a, b, indices...): each index is a constant lane of a, then of b.
+        u32 lanes = count >= 2 ? count - 2 : 0;
+        if (count < 3 || (lanes & (lanes - 1)) != 0) {
+            error_at(c, node, "simd_shuffle takes two vectors and a power of two of lanes");
+        } else if (first != TYPE_INVALID) {
+            check_value_of_type(c, items[1], first, "the second vector has the type");
+            for (u32 i = 2; i < count; i++) {
+                Operand lane = check_value_of_type(c, items[i], TYPE_INT, "the lane has the type");
+                if (lane.mode != MODE_CONSTANT && lane.mode != MODE_INVALID) error_at(c, items[i], "a lane of a shuffle is a constant");
+                else if (lane.mode == MODE_CONSTANT && k->integers[lane.constant].low >= 2 * types->counts[first]) error_at(c, items[i], "the two vectors have no lane of this index");
+            }
+            result = value_operand(type_simd(types, element, lanes));
+        }
+        break;
+    }
+    case BUILTIN_SIMD_SELECT:
+        // simd_select(condition, a, b): the lane of a where the condition lane is not 0.
+        if (count != 3) {
+            error_at(c, node, "simd_select takes a vector of conditions and two vectors");
+        } else {
+            u32 values = vector_argument(c, items[1], TYPE_INVALID);
+            if (values != TYPE_INVALID) check_value_of_type(c, items[2], values, "the second vector has the type");
+            if (values != TYPE_INVALID && first != TYPE_INVALID && types->counts[first] != types->counts[values]) error_at(c, node, "the conditions and the vectors have different counts of lanes");
+            else if (values != TYPE_INVALID && first != TYPE_INVALID) result = value_operand(values);
+        }
+        break;
+    default:
+        break;
+    }
+    return result;
+}
+
 static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected) {
     Source *s = c->source;
     Types *types = c->types;
@@ -1015,6 +1152,16 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
     case BUILTIN_VOLATILE_LOAD: case BUILTIN_VOLATILE_STORE: case BUILTIN_READ_CYCLE_COUNTER: case BUILTIN_CPUID:
     case BUILTIN_TRAP: case BUILTIN_DEBUG_TRAP:
         result = check_intrinsic(c, node, builtin);
+        break;
+    case BUILTIN_SIMD_ADD: case BUILTIN_SIMD_SUB: case BUILTIN_SIMD_MUL: case BUILTIN_SIMD_DIV: case BUILTIN_SIMD_REM:
+    case BUILTIN_SIMD_AND: case BUILTIN_SIMD_OR: case BUILTIN_SIMD_XOR: case BUILTIN_SIMD_AND_NOT: case BUILTIN_SIMD_SHL:
+    case BUILTIN_SIMD_SHR: case BUILTIN_SIMD_NEG: case BUILTIN_SIMD_ABS: case BUILTIN_SIMD_MIN: case BUILTIN_SIMD_MAX:
+    case BUILTIN_SIMD_CLAMP: case BUILTIN_SIMD_LANES_EQ: case BUILTIN_SIMD_LANES_NE: case BUILTIN_SIMD_LANES_LT:
+    case BUILTIN_SIMD_LANES_LE: case BUILTIN_SIMD_LANES_GT: case BUILTIN_SIMD_LANES_GE: case BUILTIN_SIMD_EXTRACT:
+    case BUILTIN_SIMD_REPLACE: case BUILTIN_SIMD_REDUCE_ADD: case BUILTIN_SIMD_REDUCE_MUL: case BUILTIN_SIMD_REDUCE_MIN:
+    case BUILTIN_SIMD_REDUCE_MAX: case BUILTIN_SIMD_REDUCE_AND: case BUILTIN_SIMD_REDUCE_OR: case BUILTIN_SIMD_REDUCE_XOR:
+    case BUILTIN_SIMD_SHUFFLE: case BUILTIN_SIMD_SELECT: case BUILTIN_SIMD_SATURATING_ADD: case BUILTIN_SIMD_SATURATING_SUB:
+        result = check_vector_intrinsic(c, node, builtin);
         break;
     case BUILTIN_SIZE_OF:
     case BUILTIN_ALIGN_OF: {
