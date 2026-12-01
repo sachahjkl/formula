@@ -752,6 +752,9 @@ static u32 check_struct_type(Checker *c, u32 node, u32 result) {
         u32 type_node = record_field(s, s->node_a[field], 2);
         u32 type = type_node != 0 ? check_type(c, type_node) : TYPE_INVALID;
         if (type == result) error_at(c, type_node, "a record cannot hold itself: hold a pointer to it");
+        // A field has no default value, as in Odin: a record starts at zero.
+        u32 default_node = record_field(s, s->node_a[field], 3);
+        if (default_node != 0) error_at(c, default_node, "a field of a record has no default value: a record starts at zero");
         c->program->node_types[field] = type;
     }
     u32 first = type_fields_next(types);

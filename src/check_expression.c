@@ -629,7 +629,14 @@ bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *pl
                 if (types->field_types[first + i] == operand->type) implicit = true;
             }
         }
-        if (!implicit) {
+        // A constant of the type of the elements fills an array or a vector, as in Odin.
+        bool fills = operand->mode == MODE_CONSTANT && (to == KIND_ARRAY || to == KIND_SIMD) && types->elements[type] == operand->type &&
+                     types->sizes[operand->type] <= 8;
+        if (fills) {
+            c->program->node_conversions[node] = type;
+            operand->type = type;
+            operand->mode = MODE_VALUE;
+        } else if (!implicit) {
             Output *out = c->diagnostics;
             error_with_type(c, node, place, operand->type);
             output_c(out, "    expected: ");
