@@ -213,7 +213,10 @@ static void check_assign(Checker *c, u32 node) {
                 bool is_integer = kind == KIND_INTEGER;
                 bool allowed = false;
                 switch (binary) {
-                case TOKEN_PLUS: case TOKEN_MINUS: case TOKEN_STAR: case TOKEN_SLASH:
+                case TOKEN_PLUS: case TOKEN_MINUS:
+                    allowed = is_integer || kind == KIND_FLOAT || kind == KIND_BIT_SET;
+                    break;
+                case TOKEN_STAR: case TOKEN_SLASH:
                     allowed = is_integer || kind == KIND_FLOAT;
                     break;
                 case TOKEN_PERCENT: case TOKEN_PERCENT_PERCENT:

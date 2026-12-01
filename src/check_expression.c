@@ -520,8 +520,18 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
     bool logical = op == TOKEN_AND_AND || op == TOKEN_OR_OR;
     // An untyped operand takes the expected type through an arithmetic operator.
     u32 hint = comparison || logical ? TYPE_INVALID : expected;
-    Operand left = check_expression(c, left_node, hint);
-    Operand right = check_expression(c, right_node, shift ? TYPE_INVALID : (left.mode != MODE_INVALID && !type_is_untyped(types, left.type) ? left.type : hint));
+    bool membership = op == TOKEN_IN || op == TOKEN_NOT_IN;
+    Operand left;
+    Operand right;
+    if (membership) {
+        // The set first: .Name on the left takes its type from it.
+        right = check_expression(c, right_node, TYPE_INVALID);
+        u32 element = right.mode != MODE_INVALID && types->kinds[right.type] == KIND_BIT_SET ? types->elements[right.type] : TYPE_INVALID;
+        left = check_expression(c, left_node, element);
+    } else {
+        left = check_expression(c, left_node, hint);
+        right = check_expression(c, right_node, shift ? TYPE_INVALID : (left.mode != MODE_INVALID && !type_is_untyped(types, left.type) ? left.type : hint));
+    }
     if (left.mode == MODE_INVALID || right.mode == MODE_INVALID) {
         // A diagnostic exists.
     } else if (left.mode == MODE_TYPE || right.mode == MODE_TYPE) {
@@ -554,6 +564,20 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
                 result = constant_operand(left.type, constant_integer(c, r));
             } else {
                 result = value_operand(left.type);
+            }
+        }
+    } else if (op == TOKEN_IN || op == TOKEN_NOT_IN) {
+        // e in set: the right is a bit set, the left one of its values.
+        u32 set = right.type;
+        if (types->kinds[set] != KIND_BIT_SET) {
+            error_with_type(c, right_node, "in takes a bit set on its right, not", set);
+        } else if (convert_to(c, left_node, &left, types->elements[set], "the value has the type")) {
+            if (left.mode == MODE_CONSTANT && right.mode == MODE_CONSTANT) {
+                u64 bit = k->integers[left.constant].low - types->counts[set];
+                bool held = ((k->integers[right.constant].low >> bit) & 1) != 0;
+                result = constant_operand(TYPE_UNTYPED_BOOLEAN, constant_boolean(c, op == TOKEN_IN ? held : !held));
+            } else {
+                result = value_operand(TYPE_UNTYPED_BOOLEAN);
             }
         }
     } else if (logical) {
@@ -626,6 +650,8 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
                 result = constant_operand(type, constant_string(c, (Text){bytes, x.count + y.count}));
             }
         } else {
+            bool set_arithmetic = kind == KIND_BIT_SET && (op == TOKEN_PLUS || op == TOKEN_MINUS);
+            if (set_arithmetic) op = op == TOKEN_PLUS ? TOKEN_OR : TOKEN_AND_NOT;
             bool arithmetic = op == TOKEN_PLUS || op == TOKEN_MINUS || op == TOKEN_STAR || op == TOKEN_SLASH;
             bool integer_only = op == TOKEN_PERCENT || op == TOKEN_PERCENT_PERCENT || op == TOKEN_AND || op == TOKEN_OR ||
                                 op == TOKEN_TILDE || op == TOKEN_AND_NOT;
@@ -857,6 +883,27 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
                 result = value_operand(TYPE_INT);
             } else {
                 error_with_type(c, items[0], "len takes an array, a slice or a string, not", type);
+            }
+        }
+        break;
+    }
+    case BUILTIN_CARD: {
+        if (count != 1) {
+            error_at(c, node, "card takes a bit set");
+        } else {
+            Operand operand = check_expression(c, items[0], TYPE_INVALID);
+            if (operand.mode != MODE_INVALID && types->kinds[operand.type] != KIND_BIT_SET) {
+                error_with_type(c, items[0], "card takes a bit set, not", operand.type);
+            } else if (operand.mode == MODE_CONSTANT) {
+                u64 bits = k->integers[operand.constant].low;
+                u64 n = 0;
+                while (bits != 0) {
+                    n += bits & 1;
+                    bits >>= 1;
+                }
+                result = constant_operand(TYPE_UNTYPED_INTEGER, constant_integer(c, int128_from_u64(n)));
+            } else if (operand.mode != MODE_INVALID) {
+                result = value_operand(TYPE_INT);
             }
         }
         break;
@@ -1209,6 +1256,7 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
     case NODE_ENUM_TYPE:
     case NODE_PROCEDURE_TYPE:
     case NODE_TYPEID_TYPE:
+    case NODE_BIT_SET_TYPE:
         result.mode = MODE_TYPE;
         result.type = check_type(c, node);
         if (result.type == TYPE_INVALID) result.mode = MODE_INVALID;

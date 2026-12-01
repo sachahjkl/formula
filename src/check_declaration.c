@@ -421,13 +421,72 @@ static u32 check_type_expression(Checker *c, u32 node, u32 named) {
     case NODE_SLICE_TYPE: result = type_slice(types, check_type(c, s->node_a[node])); break;
     case NODE_ARRAY_TYPE: {
         u32 element = check_type(c, s->node_b[node]);
-        if (s->node_a[node] == 0) {
+        u32 count_node = s->node_a[node];
+        if (count_node == 0) {
             error_at(c, node, "[?]T takes its count from a compound literal");
+        } else if (s->node_kinds[count_node] == NODE_NAME && check_expression(c, count_node, TYPE_INVALID).mode == MODE_TYPE) {
+            // [Enum]T: one element for each value from the least member to the greatest.
+            u32 index_type = c->program->node_types[count_node];
+            if (types->kinds[index_type] != KIND_ENUM || types->field_counts[index_type] == 0) {
+                error_with_type(c, count_node, "an array indexed by a type takes an enumeration with members, not", index_type);
+            } else {
+                u32 first = types->field_firsts[index_type];
+                Int128 lowest = types->field_values[first];
+                Int128 highest = lowest;
+                bool is_signed = type_is_signed(types, index_type);
+                for (u32 i = 1; i < types->field_counts[index_type]; i++) {
+                    if (int128_compare(types->field_values[first + i], lowest, is_signed) < 0) lowest = types->field_values[first + i];
+                    if (int128_compare(types->field_values[first + i], highest, is_signed) > 0) highest = types->field_values[first + i];
+                }
+                u64 count = int128_subtract(highest, lowest).low + 1;
+                result = type_array(types, element, count, index_type);
+            }
         } else {
             bool ok;
-            u64 count = constant_count(c, s->node_a[node], &ok);
+            u64 count = constant_count(c, count_node, &ok);
             if (ok) result = type_array(types, element, count, 0);
         }
+        break;
+    }
+    case NODE_BIT_SET_TYPE: {
+        // bit_set[Enum], bit_set[low..=high], with an optional backing integer.
+        u32 element_node = s->node_a[node];
+        u32 backing = s->node_b[node] != 0 ? check_type(c, s->node_b[node]) : 0;
+        if (backing != 0 && types->kinds[backing] != KIND_INTEGER) error_with_type(c, s->node_b[node], "the backing type of a bit set is an integer type, not", backing);
+        if (s->node_kinds[element_node] == NODE_RANGE) {
+            Operand low = check_expression(c, s->node_a[element_node], TYPE_INT);
+            Operand high = check_expression(c, s->node_b[element_node], TYPE_INT);
+            Constants *k = &c->program->constants;
+            if (low.mode != MODE_CONSTANT || high.mode != MODE_CONSTANT) {
+                error_at(c, element_node, "the range of a bit set is two constants");
+            } else {
+                i64 lo = (i64)k->integers[low.constant].low;
+                i64 hi = (i64)k->integers[high.constant].low;
+                if (s->token_kinds[s->node_tokens[element_node]] == TOKEN_RANGE_HALF) hi -= 1;
+                u32 element = !type_is_untyped(types, low.type) ? low.type : TYPE_INT;
+                if (hi < lo || hi - lo >= 128) error_at(c, element_node, "a bit set holds 1 to 128 values");
+                else result = type_bit_set(types, element, backing, (u64)lo, (u64)(hi - lo + 1));
+            }
+        } else {
+            u32 element = check_type(c, element_node);
+            if (element != TYPE_INVALID && types->kinds[element] != KIND_ENUM) {
+                error_with_type(c, element_node, "a bit set takes an enumeration or a range, not", element);
+            } else if (element != TYPE_INVALID) {
+                u32 first = types->field_firsts[element];
+                Int128 lowest = types->field_counts[element] > 0 ? types->field_values[first] : int128_from_u64(0);
+                Int128 highest = lowest;
+                for (u32 i = 1; i < types->field_counts[element]; i++) {
+                    if (int128_compare(types->field_values[first + i], lowest, true) < 0) lowest = types->field_values[first + i];
+                    if (int128_compare(types->field_values[first + i], highest, true) > 0) highest = types->field_values[first + i];
+                }
+                // Odin counts the bits of an enumeration from 0 when its least member is 0 or more.
+                if (!int128_is_negative(lowest)) lowest = int128_from_u64(0);
+                u64 bits = int128_subtract(highest, lowest).low + 1;
+                if (bits > 128) error_at(c, element_node, "a bit set holds 128 values at most");
+                else result = type_bit_set(types, element, backing, lowest.low, bits);
+            }
+        }
+        if (result != TYPE_INVALID && types->sizes[result] > 8) error_at(c, node, "bit sets of more than 64 bits come with the integers of 128 bits of this compiler");
         break;
     }
     case NODE_DISTINCT_TYPE: {

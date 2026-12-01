@@ -17,6 +17,27 @@ u32 field_find(Types *types, u32 type, Text name) {
     return result;
 }
 
+// A field of a record that a field with using holds, at any depth: the
+// field, and the offset of the record that holds it.
+static u32 field_through_using(Types *types, u32 type, Text name, u64 *offset) {
+    u32 result = 0;
+    u32 first = types->field_firsts[type];
+    for (u32 i = 0; i < types->field_counts[type] && result == 0; i++) {
+        u32 holder = first + i;
+        u32 holder_type = types->field_types[holder];
+        if ((types->field_flags[holder] & FIELD_USING) && types->kinds[holder_type] == KIND_STRUCT) {
+            u64 inner = 0;
+            u32 found = field_find(types, holder_type, name);
+            if (found == 0) found = field_through_using(types, holder_type, name, &inner);
+            if (found != 0) {
+                result = found;
+                *offset = types->field_offsets[holder] + inner;
+            }
+        }
+    }
+    return result;
+}
+
 Operand check_selector(Checker *c, u32 node) {
     Source *s = c->source;
     Types *types = c->types;
@@ -52,10 +73,14 @@ Operand check_selector(Checker *c, u32 node) {
             error_with_type(c, node, "a selector takes a record, and this value is of the type", operand.type);
         } else {
             u32 field = kind == KIND_STRUCT ? field_find(types, type, name) : 0;
+            u64 extra = 0;
+            if (field == 0 && kind == KIND_STRUCT) field = field_through_using(types, type, name, &extra);
             if (field == 0) {
                 error_with_type(c, node, "the record has no field of this name", type);
             } else {
                 program->node_entities[node] = field;
+                // The offset of the record of a field reached through using.
+                program->node_constants[node] = (u32)extra;
                 result.mode = mode;
                 result.type = types->field_types[field];
             }
@@ -189,21 +214,58 @@ Operand check_compound(Checker *c, u32 node, u32 expected) {
                 check_value_of_type(c, item, types->field_types[first + i], "the value has the type");
             }
         }
+    } else if (ok && kind == KIND_BIT_SET) {
+        // {.A, .B}: the bits of the values; a constant when each is one.
+        u32 element = types->elements[type];
+        bool all_constant = true;
+        u64 bits = 0;
+        bool bits_ok = true;
+        for (u32 i = 0; i < count && bits_ok; i++) {
+            Operand value = check_value_of_type(c, items[i], element, "the value has the type");
+            if (value.mode == MODE_INVALID) {
+                bits_ok = false;
+            } else if (value.mode == MODE_CONSTANT) {
+                u64 bit = k->integers[value.constant].low - types->counts[type];
+                if (bit >= types->sizes[type] * 8) error_at(c, items[i], "this value is outside the bit set");
+                else bits |= (u64)1 << bit;
+            } else {
+                all_constant = false;
+            }
+        }
+        ok = false;
+        if (bits_ok && all_constant) {
+            result.mode = MODE_CONSTANT;
+            result.type = type;
+            result.constant = constant_integer(c, int128_from_u64(bits));
+        } else if (bits_ok) {
+            result.mode = MODE_VALUE;
+            result.type = type;
+        }
     } else if (ok && kind == KIND_ARRAY) {
         u32 element = types->elements[type];
         u64 length = types->counts[type];
+        u32 index_type = types->bases[type] != 0 ? types->bases[type] : TYPE_INT;
+        u64 lowest = 0;
+        if (types->bases[type] != 0) {
+            u32 first_member = types->field_firsts[index_type];
+            Int128 least = types->field_values[first_member];
+            for (u32 m = 1; m < types->field_counts[index_type]; m++) {
+                if (int128_compare(types->field_values[first_member + m], least, true) < 0) least = types->field_values[first_member + m];
+            }
+            lowest = least.low;
+        }
         u64 next = 0;
         for (u32 i = 0; i < count && ok; i++) {
             u32 item = items[i];
             u32 value = item;
             if (s->node_kinds[item] == NODE_FIELD_VALUE) {
-                Operand index = check_expression(c, s->node_a[item], TYPE_INT);
+                Operand index = check_expression(c, s->node_a[item], index_type);
                 if (index.mode != MODE_CONSTANT || k->kinds[index.constant] != CONSTANT_INTEGER) {
                     error_at(c, s->node_a[item], "the index of an element is a constant integer");
                     ok = false;
                 } else {
-                    convert_to(c, s->node_a[item], &index, TYPE_INT, "the index");
-                    next = k->integers[index.constant].low;
+                    convert_to(c, s->node_a[item], &index, index_type, "the index");
+                    next = k->integers[index.constant].low - lowest;
                 }
                 value = s->node_b[item];
             }

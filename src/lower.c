@@ -463,6 +463,21 @@ static u32 data_address(Lowerer *l, Section section, u64 offset) {
     return value_new(l, IR_DATA, IR_64, section, (u32)offset, IR_NO_VALUE, 0);
 }
 
+// The least member of the enumeration that indexes an array, or 0.
+static u64 enumerated_lowest(Types *types, u32 array_type) {
+    u64 result = 0;
+    u32 index_type = types->bases[array_type];
+    if (index_type != 0 && types->field_counts[index_type] > 0) {
+        u32 first = types->field_firsts[index_type];
+        Int128 least = types->field_values[first];
+        for (u32 m = 1; m < types->field_counts[index_type]; m++) {
+            if (int128_compare(types->field_values[first + m], least, true) < 0) least = types->field_values[first + m];
+        }
+        result = least.low;
+    }
+    return result;
+}
+
 static u32 slot_new(Lowerer *l, u64 size, u32 align) {
     return value_new(l, IR_SLOT, IR_64, (u32)(size == 0 ? 1 : size), align == 0 ? 1 : align, IR_NO_VALUE, 0);
 }
@@ -654,8 +669,18 @@ static u32 lower_binary(Lowerer *l, u32 node) {
         u32 a = lower_expression(l, left_node);
         u32 b = lower_expression(l, right_node);
         switch (op) {
-        case TOKEN_PLUS: result = binary_value(l, IR_ADD, type, a, b, is_signed); break;
-        case TOKEN_MINUS: result = binary_value(l, IR_SUBTRACT, type, a, b, is_signed); break;
+        case TOKEN_PLUS:
+            if (types->kinds[operand_type] == KIND_BIT_SET) result = binary_value(l, IR_OR, type, a, b, false);
+            else result = binary_value(l, IR_ADD, type, a, b, is_signed);
+            break;
+        case TOKEN_MINUS:
+            if (types->kinds[operand_type] == KIND_BIT_SET) {
+                u32 inverted = emit(l, IR_NOT, type, b, IR_NO_VALUE, IR_NO_VALUE);
+                result = binary_value(l, IR_AND, type, a, inverted, false);
+            } else {
+                result = binary_value(l, IR_SUBTRACT, type, a, b, is_signed);
+            }
+            break;
         case TOKEN_STAR: result = binary_value(l, IR_MULTIPLY, type, a, b, is_signed); break;
         case TOKEN_SLASH: result = binary_value(l, IR_DIVIDE, type, a, b, is_signed); break;
         case TOKEN_PERCENT: result = binary_value(l, IR_REMAINDER, type, a, b, is_signed); break;
@@ -689,6 +714,19 @@ static u32 lower_binary(Lowerer *l, u32 node) {
             l->ir->b2[result] = is_signed ? 1 : 0;
             break;
         }
+        case TOKEN_IN:
+        case TOKEN_NOT_IN: {
+            // (set >> (value - least)) & 1.
+            u32 set_type = l->program->node_types[right_node];
+            u32 least = constant(l, IR_64, (i64)types->counts[set_type]);
+            u32 bit = binary_value(l, IR_SUBTRACT, IR_64, a, least, false);
+            u32 shifted = emit(l, IR_SHIFT_RIGHT, IR_64, b, bit, 64);
+            u32 one = constant(l, IR_64, 1);
+            u32 held = binary_value(l, IR_AND, IR_64, shifted, one, false);
+            u32 zero = constant(l, IR_64, 0);
+            result = binary_value(l, op == TOKEN_IN ? IR_NOT_EQUAL : IR_EQUAL, IR_U8, held, zero, false);
+            break;
+        }
         default:
             if (types->kinds[operand_type] == KIND_STRING) {
                 result = lower_string_compare(l, op, a, b);
@@ -713,7 +751,9 @@ static u32 lower_conversion(Lowerer *l, u32 node, u32 value_node) {
     u32 value = lower_expression(l, value_node);
     Ir_Type to_ir = node_ir_type(l, node);
     u32 result = value;
-    if (types->kinds[to] == KIND_BOOLEAN && types->kinds[from] != KIND_BOOLEAN && types->kinds[from] != KIND_UNTYPED_BOOLEAN) {
+    if (type_in_memory(types, to) || type_in_memory(types, from)) {
+        // The same bytes: a value in memory keeps its address.
+    } else if (types->kinds[to] == KIND_BOOLEAN && types->kinds[from] != KIND_BOOLEAN && types->kinds[from] != KIND_UNTYPED_BOOLEAN) {
         result = binary_value(l, IR_NOT_EQUAL, to_ir, value, constant(l, ir_type_of(types, from), 0), false);
     } else if (ir_type_of(types, from) != to_ir) {
         result = emit(l, IR_CONVERT, to_ir, value, IR_NO_VALUE, IR_NO_VALUE);
@@ -795,6 +835,24 @@ static u32 lower_expression_inner(Lowerer *l, u32 node) {
             result = load_from(l, lower_address(l, node), program->node_types[node]);
             break;
         case NODE_COMPOUND:
+            if (l->types->kinds[program->node_types[node]] == KIND_BIT_SET) {
+                // The bits of the values: 1 << (value - least).
+                u32 type = program->node_types[node];
+                Ir_Type ir_type = ir_type_of(l->types, type);
+                result = constant(l, ir_type, 0);
+                u32 elements = s->node_b[node];
+                for (u32 i = 0; i < list_count(s, elements); i++) {
+                    u32 value = lower_expression(l, list_items(s, elements)[i]);
+                    u32 least = constant(l, IR_64, (i64)l->types->counts[type]);
+                    u32 bit = binary_value(l, IR_SUBTRACT, IR_64, value, least, false);
+                    u32 one = constant(l, ir_type, 1);
+                    u32 mask = emit(l, IR_SHIFT_LEFT, ir_type, one, bit, (u32)l->types->sizes[type] * 8);
+                    result = binary_value(l, IR_OR, ir_type, result, mask, false);
+                }
+            } else {
+                result = lower_address(l, node);
+            }
+            break;
         case NODE_SLICE:
             result = lower_address(l, node);
             break;
@@ -950,7 +1008,7 @@ static u32 lower_address(Lowerer *l, u32 node) {
         // Through a pointer, the pointer is the address of the record; a
         // record in memory gives its address as its value.
         u32 base = lower_expression(l, s->node_a[node]);
-        result = address_add(l, base, types->field_offsets[field]);
+        result = address_add(l, base, types->field_offsets[field] + program->node_constants[node]);
         break;
     }
     case NODE_INDEX: {
@@ -1048,7 +1106,7 @@ static u32 lower_address(Lowerer *l, u32 node) {
                 address = address_add(l, slot, types->field_offsets[field]);
                 element_type = types->field_types[field];
             } else {
-                if (named) next = program->constants.integers[program->node_constants[s->node_a[item]]].low;
+                if (named) next = program->constants.integers[program->node_constants[s->node_a[item]]].low - enumerated_lowest(types, type);
                 element_type = types->elements[type];
                 address = address_add(l, slot, next * types->sizes[element_type]);
                 next++;
@@ -1205,6 +1263,25 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
     case BUILTIN_UNREACHABLE:
         emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
         break;
+    case BUILTIN_CARD: {
+        // The count of set bits, by the halves of each width (no popcnt).
+        u32 value = lower_expression(l, items[0]);
+        u32 x = emit(l, IR_CONVERT, IR_64, value, IR_NO_VALUE, IR_NO_VALUE);
+        static const i64 masks[3] = {0x5555555555555555, 0x3333333333333333, 0x0F0F0F0F0F0F0F0F};
+        for (u32 step = 0; step < 3; step++) {
+            u32 shift = constant(l, IR_64, (i64)1 << step);
+            u32 mask = constant(l, IR_64, masks[step]);
+            u32 shifted = emit(l, IR_SHIFT_RIGHT, IR_64, x, shift, 64);
+            u32 low = binary_value(l, IR_AND, IR_64, x, mask, false);
+            u32 high = binary_value(l, IR_AND, IR_64, shifted, mask, false);
+            x = binary_value(l, IR_ADD, IR_64, low, high, false);
+        }
+        u32 spread = constant(l, IR_64, 0x0101010101010101);
+        u32 product = binary_value(l, IR_MULTIPLY, IR_64, x, spread, false);
+        u32 top = constant(l, IR_64, 56);
+        result = emit(l, IR_SHIFT_RIGHT, IR_64, product, top, 64);
+        break;
+    }
     case BUILTIN_LEN: {
         // A slice or a string: the second word.
         u32 header = lower_expression(l, items[0]);
@@ -1397,8 +1474,18 @@ static void lower_assign(Lowerer *l, u32 node) {
         default: {
             operand = lower_expression(l, value_node);
             switch (op) {
-            case TOKEN_PLUS_EQUAL: result = binary_value(l, IR_ADD, ir_type, current, operand, is_signed); break;
-            case TOKEN_MINUS_EQUAL: result = binary_value(l, IR_SUBTRACT, ir_type, current, operand, is_signed); break;
+            case TOKEN_PLUS_EQUAL:
+                if (types->kinds[type] == KIND_BIT_SET) result = binary_value(l, IR_OR, ir_type, current, operand, false);
+                else result = binary_value(l, IR_ADD, ir_type, current, operand, is_signed);
+                break;
+            case TOKEN_MINUS_EQUAL:
+                if (types->kinds[type] == KIND_BIT_SET) {
+                    u32 inverted = emit(l, IR_NOT, ir_type, operand, IR_NO_VALUE, IR_NO_VALUE);
+                    result = binary_value(l, IR_AND, ir_type, current, inverted, false);
+                } else {
+                    result = binary_value(l, IR_SUBTRACT, ir_type, current, operand, is_signed);
+                }
+                break;
             case TOKEN_STAR_EQUAL: result = binary_value(l, IR_MULTIPLY, ir_type, current, operand, is_signed); break;
             case TOKEN_SLASH_EQUAL: result = binary_value(l, IR_DIVIDE, ir_type, current, operand, is_signed); break;
             case TOKEN_PERCENT_EQUAL: result = binary_value(l, IR_REMAINDER, ir_type, current, operand, is_signed); break;

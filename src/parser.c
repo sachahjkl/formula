@@ -680,8 +680,6 @@ static u32 parse_binary(Parser *p, int precedence) {
         Token_Kind kind = peek(p);
         int next = binary_precedence(kind);
         if (next == 0 || next <= precedence) break;
-        // In a for head, 'in' separates the values from the expression.
-        if (kind == TOKEN_IN && p->expression_level < 0) break;
         u32 operator_token = p->token++;
         if (kind == TOKEN_QUESTION) {
             u32 then_value = parse_expression(p);
