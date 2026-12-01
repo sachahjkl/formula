@@ -459,6 +459,7 @@ static void intrinsics_create(Checker *c, u32 first) {
             {"atomic_thread_fence", BUILTIN_ATOMIC_THREAD_FENCE}, {"atomic_signal_fence", BUILTIN_ATOMIC_SIGNAL_FENCE},
             {"volatile_load", BUILTIN_VOLATILE_LOAD}, {"volatile_store", BUILTIN_VOLATILE_STORE},
             {"read_cycle_counter", BUILTIN_READ_CYCLE_COUNTER}, {"x86_cpuid", BUILTIN_CPUID},
+            {"x86_xgetbv", BUILTIN_XGETBV}, {"x86_rdrand", BUILTIN_RDRAND}, {"x86_rdseed", BUILTIN_RDSEED},
             {"trap", BUILTIN_TRAP}, {"debug_trap", BUILTIN_DEBUG_TRAP}, {"syscall", BUILTIN_SYSCALL},
             {"ptr_offset", BUILTIN_PTR_OFFSET}, {"ptr_sub", BUILTIN_PTR_SUB},
             {"simd_add", BUILTIN_SIMD_ADD},

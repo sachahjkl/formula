@@ -957,6 +957,8 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
             }
             case IR_CYCLES: fault(in, "read_cycle_counter at compile time: the output must not depend on the time", procedure); break;
             case IR_CPUID: fault(in, "x86_cpuid at compile time: the output must not depend on the host", procedure); break;
+            case IR_XGETBV: fault(in, "x86_xgetbv at compile time: the output must not depend on the host", procedure); break;
+            case IR_RDRAND: case IR_RDSEED: fault(in, "x86_rdrand and x86_rdseed at compile time: the output must not depend on the host", procedure); break;
             case IR_BREAKPOINT: fault(in, "a debug trap", procedure); break;
             case IR_SYSCALL: fault(in, "a system call at compile time: the output must not depend on the host", procedure); break;
             case IR_HOST: {

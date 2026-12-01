@@ -62,6 +62,9 @@ typedef enum Ir_Op {
     IR_FENCE,         // b2: the order
     IR_CYCLES,        // rdtsc
     IR_CPUID,         // a: eax; b: ecx; the results eax, ebx, ecx, edx
+    IR_XGETBV,        // a: ecx; the results eax, edx
+    IR_RDRAND,        // the results: the value, and 1 when the processor gave one
+    IR_RDSEED,        // the results: the value, and 1 when the processor gave one
     IR_BREAKPOINT,    // int3
     IR_SYSCALL,       // c: list of the number then up to 6 arguments; the result of rax
     IR_HOST,          // a: the builtin of base:compiler; c: list of arguments. The interpreter only

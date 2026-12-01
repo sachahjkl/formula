@@ -373,9 +373,66 @@ TARGET_CONSTANTS :: [][2]string {
 // The import name of base:target in a translated file: not a name of modus.
 TARGET_IMPORT :: "build_target"
 
+// The instructions of an asm procedure of one instruction, and the intrinsic
+// of formula that does it with the same parameters and results.
+ASM_INTRINSICS :: [][2]string {
+	{"cpuid", "x86_cpuid"},
+	{"xgetbv", "x86_xgetbv"},
+	{"rdrand", "x86_rdrand"},
+	{"rdseed", "x86_rdseed"},
+}
+
+// The import name of base:intrinsics when a file has none: not a name of modus.
+INTRINSICS_IMPORT :: "formula_intrinsics"
+
 Converter :: struct {
-	edits:       [dynamic]Edit,
-	uses_target: bool,
+	edits:           [dynamic]Edit,
+	uses_target:     bool,
+	source:          string,
+	intrinsics_name: string, // the name of the import of base:intrinsics in the file, or ""
+	uses_intrinsics: bool,   // an asm procedure became a call of an intrinsic in a file with no such import
+}
+
+// asm(a: u32) -> (b: u32) [ ... ] { instruction }, for an instruction of
+// ASM_INTRINSICS: a procedure that returns the intrinsic of its parameters.
+asm_convert :: proc(converter: ^Converter, template: ^ast.Asm_Template) -> bool {
+	if len(template.instructions) != 1 || template.type == nil {
+		return false
+	}
+	instruction, is_instruction := template.instructions[0].derived.(^ast.Asm_Instruction)
+	if !is_instruction || instruction.name == nil {
+		return false
+	}
+	intrinsic := ""
+	for pair in ASM_INTRINSICS {
+		if instruction.name.name == pair[0] {
+			intrinsic = pair[1]
+		}
+	}
+	if intrinsic == "" {
+		return false
+	}
+	signature := converter.source[template.type.pos.offset:template.type.end.offset]
+	signature = strings.trim_prefix(strings.trim_space(signature), "asm")
+	arguments := strings.builder_make()
+	if template.type.params != nil {
+		for field in template.type.params.list {
+			for name in field.names {
+				if strings.builder_len(arguments) > 0 {
+					strings.write_string(&arguments, ", ")
+				}
+				strings.write_string(&arguments, expression_name(name))
+			}
+		}
+	}
+	prefix := converter.intrinsics_name
+	if prefix == "" {
+		prefix = INTRINSICS_IMPORT
+		converter.uses_intrinsics = true
+	}
+	text := fmt.aprintf("proc \"contextless\" %s {{\n\treturn %s.%s(%s)\n}}", strings.trim_space(signature), prefix, intrinsic, strings.to_string(arguments))
+	append(&converter.edits, Edit{template.pos.offset, template.end.offset, text})
+	return true
 }
 
 convert_visit :: proc(visitor: ^ast.Visitor, node: ^ast.Node) -> ^ast.Visitor {
@@ -384,6 +441,10 @@ convert_visit :: proc(visitor: ^ast.Visitor, node: ^ast.Node) -> ^ast.Visitor {
 	}
 	converter := (^Converter)(visitor.data)
 	#partial switch n in node.derived {
+	case ^ast.Asm_Template:
+		if asm_convert(converter, n) {
+			return nil
+		}
 	case ^ast.Ident:
 		for pair in TARGET_CONSTANTS {
 			if n.name == pair[0] {
@@ -413,6 +474,15 @@ file_convert :: proc(fullpath: string) -> (text: string, ok: bool) {
 		return "", false
 	}
 	converter: Converter
+	converter.source = file.src
+	for declaration in file.decls {
+		if import_declaration, is_import := declaration.derived.(^ast.Import_Decl); is_import {
+			name, path := import_name(import_declaration)
+			if path == "base:intrinsics" {
+				converter.intrinsics_name = name
+			}
+		}
+	}
 	// package name: module name.
 	package_start := file.pkg_token.pos.offset
 	append(&converter.edits, Edit{package_start, package_start + len("package"), "module"})
@@ -423,12 +493,17 @@ file_convert :: proc(fullpath: string) -> (text: string, ok: bool) {
 	for declaration in file.decls {
 		ast.walk(&visitor, declaration)
 	}
-	if converter.uses_target {
-		// The import goes after the line of the module.
+	if converter.uses_target || converter.uses_intrinsics {
+		// The imports go after the line of the module.
 		name_end := file.pkg_token.pos.offset + len("package")
 		line_end := strings.index_byte(file.src[name_end:], '\n')
 		at := line_end < 0 ? len(file.src) : name_end + line_end
-		append(&converter.edits, Edit{at, at, fmt.aprintf("\n\nimport %s \"base:target\"", TARGET_IMPORT)})
+		if converter.uses_target {
+			append(&converter.edits, Edit{at, at, fmt.aprintf("\n\nimport %s \"base:target\"", TARGET_IMPORT)})
+		}
+		if converter.uses_intrinsics {
+			append(&converter.edits, Edit{at, at, fmt.aprintf("\n\nimport %s \"base:intrinsics\"", INTRINSICS_IMPORT)})
+		}
 	}
 	slice.sort_by(converter.edits[:], proc(a, b: Edit) -> bool {return a.start < b.start})
 	builder := strings.builder_make()

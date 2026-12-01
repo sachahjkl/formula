@@ -1350,6 +1350,30 @@ static Operand check_intrinsic(Checker *c, u32 node, Builtin builtin) {
         }
         break;
     }
+    case BUILTIN_XGETBV: {
+        // x86_xgetbv(register) -> (low, high): the extended control register.
+        if (count != 1) {
+            error_at(c, node, "x86_xgetbv takes the number of the register");
+        } else {
+            check_value_of_type(c, items[0], TYPE_U32, "the register has the type");
+            u32 results[2] = {TYPE_U32, TYPE_U32};
+            c->program->node_types[s->node_a[node]] = results_type(c, results, 2);
+            result = value_operand(type_tuple(c->types, c->types->field_firsts[c->program->node_types[s->node_a[node]]], 2));
+        }
+        break;
+    }
+    case BUILTIN_RDRAND:
+    case BUILTIN_RDSEED: {
+        // x86_rdrand() and x86_rdseed() -> (value, ok): ok is the carry.
+        if (count != 0) {
+            error_at(c, node, builtin == BUILTIN_RDRAND ? "x86_rdrand takes no argument" : "x86_rdseed takes no argument");
+        } else {
+            u32 results[2] = {TYPE_U64, TYPE_BOOL};
+            c->program->node_types[s->node_a[node]] = results_type(c, results, 2);
+            result = value_operand(type_tuple(c->types, c->types->field_firsts[c->program->node_types[s->node_a[node]]], 2));
+        }
+        break;
+    }
     case BUILTIN_PTR_OFFSET:
     case BUILTIN_PTR_SUB: {
         // ptr_offset(p, n): p moved by n elements; ptr_sub(a, b): the elements between them.
@@ -1804,6 +1828,7 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
     case BUILTIN_ATOMIC_AND: case BUILTIN_ATOMIC_OR: case BUILTIN_ATOMIC_XOR: case BUILTIN_ATOMIC_NAND:
     case BUILTIN_ATOMIC_EXCHANGE: case BUILTIN_ATOMIC_CAS: case BUILTIN_ATOMIC_THREAD_FENCE: case BUILTIN_ATOMIC_SIGNAL_FENCE:
     case BUILTIN_VOLATILE_LOAD: case BUILTIN_VOLATILE_STORE: case BUILTIN_READ_CYCLE_COUNTER: case BUILTIN_CPUID:
+    case BUILTIN_XGETBV: case BUILTIN_RDRAND: case BUILTIN_RDSEED:
     case BUILTIN_TRAP: case BUILTIN_DEBUG_TRAP: case BUILTIN_SYSCALL: case BUILTIN_PTR_OFFSET: case BUILTIN_PTR_SUB:
         result = check_intrinsic(c, node, builtin);
         break;

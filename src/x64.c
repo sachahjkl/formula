@@ -985,6 +985,21 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         register_register(e, 0x09, RAX, RDX);
         store_value(g, v, RAX);
         break;
+    case IR_XGETBV:
+        // The results eax and edx, the registers that IR_RESULT reads first.
+        load_value(g, RCX, ir->a[v]);
+        emit(e, 0x0F); emit(e, 0x01); emit(e, 0xD0);    // xgetbv
+        canonical(e, RAX, IR_U32);
+        store_value(g, v, RAX);
+        break;
+    case IR_RDRAND:
+    case IR_RDSEED:
+        // The value in rax, the carry in rdx: 1 when the processor gave a value.
+        emit(e, 0x48); emit(e, 0x0F); emit(e, 0xC7); emit(e, op == IR_RDRAND ? 0xF0 : 0xF8); // rdrand or rdseed rax
+        emit(e, 0x0F); emit(e, 0x92); emit(e, 0xC2);    // setc dl
+        emit(e, 0x0F); emit(e, 0xB6); emit(e, 0xD2);    // movzx edx, dl
+        store_value(g, v, RAX);
+        break;
     case IR_CPUID:
         // rbx holds values: cpuid writes it, so it is saved. The results go to
         // rax, rdx, rcx and r10, the registers that IR_RESULT reads.
@@ -1610,6 +1625,7 @@ static bool has_location(Ir *ir, u32 v) {
             operands_[0] = (ir)->a[v]; break;                                                          \
         case IR_SELECT: case IR_ATOMIC: case IR_VECTOR: case IR_MOVE:                                  \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; operands_[2] = (ir)->c[v]; break;    \
+        case IR_XGETBV: operands_[0] = (ir)->a[v]; break;                                             \
         case IR_CPUID: case IR_VECTOR_STORE: case IR_VECTOR_VALUE: case IR_VECTOR_INSERT: case IR_FILL: \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; break;                               \
         case IR_VECTOR_LOAD: case IR_VECTOR_EXTRACT: case IR_SQRT: operands_[0] = (ir)->a[v]; break;   \

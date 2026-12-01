@@ -91,7 +91,9 @@ static void check_local_declaration(Checker *c, u32 node) {
             // Declared before its value, so a local procedure calls itself.
             scope_declare_local(c, entity, name_node);
             resolve_entity(c, entity);
-            if (e->kinds[entity] == ENTITY_PROCEDURE) {
+            // A polymorphic procedure or a group has no body of its own: each
+            // call makes or picks one.
+            if (e->kinds[entity] == ENTITY_PROCEDURE && e->procedures[entity] != NO_PROCEDURE) {
                 u32 procedure = e->procedures[entity];
                 if (!c->procedure_done[procedure]) check_procedure_body(c, procedure);
             }

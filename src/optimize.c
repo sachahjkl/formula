@@ -422,7 +422,7 @@ static u32 operands_of(Ir *ir, u32 v, u32 *out, u32 most) {
 static bool has_effect(Ir_Op op) {
     return op == IR_STORE || op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_RETURN || op == IR_JUMP || op == IR_BRANCH ||
            op == IR_TRAP || op == IR_COPY || op == IR_ZERO || op == IR_BOUNDS || op == IR_ATOMIC || op == IR_FENCE ||
-           op == IR_SYSCALL || op == IR_HOST || op == IR_SET_CONTEXT || op == IR_BREAKPOINT || op == IR_CYCLES || op == IR_CPUID ||
+           op == IR_SYSCALL || op == IR_HOST || op == IR_SET_CONTEXT || op == IR_BREAKPOINT || op == IR_CYCLES || op == IR_CPUID || op == IR_XGETBV || op == IR_RDRAND || op == IR_RDSEED ||
            op == IR_LOAD || op == IR_DIVIDE || op == IR_REMAINDER || op == IR_PARAMETER || op == IR_VECTOR ||
            op == IR_VECTOR_LOAD || op == IR_VECTOR_STORE || op == IR_MOVE || op == IR_FILL || op == IR_PAUSE;
 }

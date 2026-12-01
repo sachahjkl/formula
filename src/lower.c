@@ -2970,6 +2970,17 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
         result = emit(l, IR_CPUID, IR_U32, leaf, subleaf, IR_NO_VALUE);
         break;
     }
+    case BUILTIN_XGETBV: {
+        u32 number = lower_expression(l, items[0]);
+        result = emit(l, IR_XGETBV, IR_U32, number, IR_NO_VALUE, IR_NO_VALUE);
+        break;
+    }
+    case BUILTIN_RDRAND:
+        result = emit(l, IR_RDRAND, IR_64, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+        break;
+    case BUILTIN_RDSEED:
+        result = emit(l, IR_RDSEED, IR_64, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+        break;
     case BUILTIN_TRAP:
         emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
         break;
