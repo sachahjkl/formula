@@ -47,19 +47,21 @@ At 1,000,000 lines per second, 9 effective cores and a serial part of 5% give 0.
 
 ## Measured
 
-**2026-12-01, the first layer** (integers, parameters, `+ - *`, one block for each procedure), one thread, the compiler built by clang `-O2`, the corpus of `odin run tools/formula -- measure`: 1,000,000 lines, 18.6 MB, 5,076,922 tokens, 2,692,307 nodes.
+**2026-12-02, the scalar core, memory types, unions, polymorphism, floats and source modules** (commit c508440). The measure ran on one thread. The compiler was built by clang `-O2`. The corpus is the corpus of `odin run tools/formula -- measure`: 1,000,000 lines, 5,076,922 tokens and 3,769,229 nodes, which give 9,153,837 bytes of code. The figures are the best of the runs. The machine had other work, with a load of 20 to 35 on 16 threads, and a run under that load takes 2 to 4 times as long.
 
-| Phase | Time | Lines per second | ns per line |
-|---|---|---|---|
-| Lex | 273 ms | 3,665,026 | 273 |
-| Parse | 262 ms | 3,811,472 | 262 |
-| Check | 203 ms | 4,930,286 | 203 |
-| Lower, select, allocate, encode | 121 ms | 8,249,136 | 121 |
-| **Lex to code** | **859 ms** | **1,163,781** | **859** |
+| Phase | Plan (ns per line at 4.5 GHz) | Time | Lines per second | ns per line | Measure against plan |
+|---|---|---|---|---|---|
+| Lex | 33 | 129 ms | 7,741,440 | 129 | 3.9 times |
+| Parse | 89 | 189 ms | 5,278,124 | 189 | 2.1 times |
+| Collect and typecheck | 667 | 481 ms | 2,078,452 | 481 | 0.7 times |
+| Lower, select, allocate, encode | 1,178 | 573 ms | 1,745,427 | 573 | 0.5 times |
+| **Lex to code** | **2,067** | **1,373 ms** | **728,497** | **1,373** | **0.7 times** |
 
-- **The lexer is 8 times over its plan** (150 cycles, about 33 ns at 4.5 GHz): it reads one byte at a time and writes three arrays for each token. The plan of [compiler_architecture.md](compiler_architecture.md), "The lexer and the parser", is not built yet.
-- **The parser is about 3 times over its plan** (400 cycles, about 90 ns).
-- The language of this layer is small, so these figures say nothing yet on the typecheck and the backend of the full language.
+- **The debug goal is 1,000,000 lines per second, and one thread gives 728,497.** With the parallel speedup of 3 that the budget takes, the goal holds. The work by threads does not exist yet, so the goal is not measured yet.
+- **The plan for one core was about 410,000 lines per second.** The measure is 1.8 times that plan, because the backend makes no debug facts yet and there is no `#run` yet.
+- **The lexer is 3.9 times over its plan**, which passes the limit of two times in "The rules". The cause is known: it reads one byte at a time. The lexer of 64-bit words in `ROADMAP.md` is that work.
+- **The parser is 2.1 times over its plan.** Read its cause before new work on the parser.
+- The corpus has few float, polymorphic and imported forms, so those parts are not in the measure yet.
 
 ## The measures
 
