@@ -70,4 +70,3 @@ A module is a function of its key. The cache keeps modules by key, so a build th
 - **The imported module as the default.** It stops inlining and polymorphism at each border, so the code of the system loses speed for no gain.
 - **A cache keyed by the times of the files.** A time says nothing on the content.
 - **A cache folder for each project.** Two projects build the same module twice, with no gain in safety: the key is exact.
-
