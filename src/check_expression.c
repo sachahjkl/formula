@@ -1293,6 +1293,11 @@ static Operand check_host(Checker *c, u32 node, Builtin builtin) {
         "iis",   // declaration_type(w, i) -> string
         "iisb",  // declaration_attribute(w, i, name) -> bool
         "isb",   // code_add(w, text) -> bool
+        "isb",   // workspace_begin(w, root) -> bool
+        "ii",    // message_next(w) -> int: 0 Complete, 1 Typechecked, 2 Phase, 3 Output
+        "ii",    // message_declaration(w) -> int
+        "ii",    // message_phase(w) -> int: 1 Typechecked_All, 2 Generated_All
+        "ib",    // workspace_failed(w) -> bool
     };
     const char *signature = signatures[builtin - BUILTIN_HOST_WORKSPACE_CREATE];
     u32 length = 0;
@@ -1350,6 +1355,11 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
     case BUILTIN_HOST_DECLARATION_TYPE:
     case BUILTIN_HOST_DECLARATION_ATTRIBUTE:
     case BUILTIN_HOST_CODE_ADD:
+    case BUILTIN_HOST_WORKSPACE_BEGIN:
+    case BUILTIN_HOST_MESSAGE_NEXT:
+    case BUILTIN_HOST_MESSAGE_DECLARATION:
+    case BUILTIN_HOST_MESSAGE_PHASE:
+    case BUILTIN_HOST_WORKSPACE_FAILED:
         result = check_host(c, node, builtin);
         break;
     case BUILTIN_SIMD_ADD: case BUILTIN_SIMD_SUB: case BUILTIN_SIMD_MUL: case BUILTIN_SIMD_DIV: case BUILTIN_SIMD_REM:

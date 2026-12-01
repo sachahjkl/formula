@@ -23,7 +23,35 @@ typedef struct Workspace {
     Text added[ADDED_MOST]; // the texts of code_add, in their order
     u32 added_count;
     U32_Array declarations; // the entities of the root module, after a check
+    // The messages: the state of the loop of message_next.
+    Text root;
+    u32 state;
+    u32 cursor;             // the next declaration of the wave
+    u32 added_at_check;     // the texts that the last check had
+    u32 rounds;             // the rounds of Typechecked_All
+    Text seen_names[4096];  // the declarations that a Typechecked message gave
+    u8 seen_kinds[4096];
+    u32 seen_count;
+    i64 message_declaration;
+    i64 message_phase;
+    bool failed;
 } Workspace;
+
+// The states of the messages of a workspace (src/md/features/metaprogramming.md).
+enum {
+    MESSAGES_NONE = 0,
+    MESSAGES_CHECK,         // the next message checks the root with the added texts
+    MESSAGES_TYPECHECKED,   // a wave of Typechecked, then the phase Typechecked_All
+    MESSAGES_TYPECHECKED_ALL,
+    MESSAGES_GENERATED_ALL,
+    MESSAGES_OUTPUT,
+    MESSAGES_DONE,
+};
+
+// The kinds of messages and of phases that the build program reads.
+enum { MESSAGE_COMPLETE = 0, MESSAGE_TYPECHECKED = 1, MESSAGE_PHASE = 2, MESSAGE_OUTPUT = 3 };
+enum { PHASE_TYPECHECKED_ALL = 1, PHASE_GENERATED_ALL = 2 };
+#define ROUNDS_MOST 16
 
 typedef struct Interpreter {
     Checker *checker;
@@ -129,6 +157,110 @@ static Workspace *workspace_of(Interpreter *in, i64 index, u32 procedure, bool c
     return result;
 }
 
+// A compile of the root of the workspace with all of its added texts. A
+// check makes no code. The declarations of the root module are kept.
+static bool workspace_run(Interpreter *in, Workspace *w, bool check_only) {
+    Program *outer = in->program;
+    // A workspace has the collections of the build, and writes no output
+    // itself. Each compile starts from the sources again.
+    Compile_Options options = {0};
+    options.collections = outer->source.collections;
+    options.added_texts = w->added;
+    options.added_count = w->added_count;
+    options.check_only = check_only;
+    if (w->compiled || w->checked) source_destroy(&w->program->source);
+    bool ok = compile(&w->arena, w->root, &options, outer->source.diagnostics, w->program);
+    w->compiled = ok && !check_only;
+    w->checked = ok;
+    w->declarations = (U32_Array){0};
+    if (ok) {
+        // The declarations of the root module, in the order of the source.
+        Entities *e = &w->program->entities;
+        Source *s = &w->program->source;
+        for (u32 entity = 0; entity < e->count; entity++) {
+            bool shown = (e->flags[entity] & ENTITY_GLOBAL) && e->nodes[entity] != 0 && e->kinds[entity] != ENTITY_MODULE &&
+                         s->file_modules[file_of_node(s, e->nodes[entity])] == 0;
+            if (shown) u32_array_push(&w->arena, &w->declarations, entity);
+        }
+    }
+    return ok;
+}
+
+// The next message of a workspace. One thread gives the waves in the order
+// of the source: a Typechecked message for each declaration of the root
+// module that no earlier round gave, then Typechecked_All. Text that the
+// build program adds before the next message starts a new round; after 16
+// rounds the build stops. Then the code, Generated_All, Output, Complete.
+static i64 message_next(Interpreter *in, Workspace *w, u32 procedure) {
+    i64 result = -1;
+    while (result < 0 && in->fault == NULL) {
+        switch (w->state) {
+        case MESSAGES_CHECK:
+            if (!workspace_run(in, w, true)) {
+                w->failed = true;
+                w->state = MESSAGES_DONE;
+            } else {
+                w->added_at_check = w->added_count;
+                w->cursor = 0;
+                w->state = MESSAGES_TYPECHECKED;
+            }
+            break;
+        case MESSAGES_TYPECHECKED:
+            if (w->cursor < w->declarations.count) {
+                u32 index = w->cursor++;
+                Entities *e = &w->program->entities;
+                u32 entity = w->declarations.items[index];
+                bool seen = false;
+                for (u32 i = 0; i < w->seen_count && !seen; i++) {
+                    seen = w->seen_kinds[i] == e->kinds[entity] && text_equal(w->seen_names[i], e->names[entity]);
+                }
+                if (!seen && w->seen_count < 4096) {
+                    // A copy: the text of the sources goes away with the next check.
+                    u8 *copy = arena_push(&w->arena, e->names[entity].count + 1, 1);
+                    memcpy(copy, e->names[entity].bytes, e->names[entity].count);
+                    w->seen_names[w->seen_count] = (Text){copy, e->names[entity].count};
+                    w->seen_kinds[w->seen_count] = e->kinds[entity];
+                    w->seen_count++;
+                    w->message_declaration = index;
+                    result = MESSAGE_TYPECHECKED;
+                }
+            } else {
+                w->state = MESSAGES_TYPECHECKED_ALL;
+                w->message_phase = PHASE_TYPECHECKED_ALL;
+                result = MESSAGE_PHASE;
+            }
+            break;
+        case MESSAGES_TYPECHECKED_ALL:
+            if (w->added_count != w->added_at_check) {
+                w->rounds++;
+                if (w->rounds == ROUNDS_MOST) fault(in, "the build program added code at 16 rounds of Typechecked_All", procedure);
+                w->state = MESSAGES_CHECK;
+            } else if (!workspace_run(in, w, false)) {
+                w->failed = true;
+                w->state = MESSAGES_DONE;
+            } else {
+                w->state = MESSAGES_GENERATED_ALL;
+                w->message_phase = PHASE_GENERATED_ALL;
+                result = MESSAGE_PHASE;
+            }
+            break;
+        case MESSAGES_GENERATED_ALL:
+            w->state = MESSAGES_OUTPUT;
+            result = MESSAGE_OUTPUT;
+            break;
+        case MESSAGES_OUTPUT:
+        case MESSAGES_DONE:
+            w->state = MESSAGES_DONE;
+            result = MESSAGE_COMPLETE;
+            break;
+        default:
+            fault(in, "message_next comes after workspace_begin", procedure);
+            break;
+        }
+    }
+    return result < 0 ? MESSAGE_COMPLETE : result;
+}
+
 // The procedures of base:compiler. Their values are the words of the IR:
 // an integer, or the address of a string or a slice.
 static i64 host_call(Interpreter *in, Builtin builtin, const i64 *arguments, u32 procedure) {
@@ -147,7 +279,8 @@ static i64 host_call(Interpreter *in, Builtin builtin, const i64 *arguments, u32
         }
         break;
     case BUILTIN_HOST_WORKSPACE_COMPILE:
-    case BUILTIN_HOST_WORKSPACE_CHECK: {
+    case BUILTIN_HOST_WORKSPACE_CHECK:
+    case BUILTIN_HOST_WORKSPACE_BEGIN: {
         Workspace *w = workspace_of(in, arguments[0], procedure, false);
         if (w != NULL && run_bytes(in, (u64)arguments[1], 1, &name, procedure)) {
             // The root is a name in the folder of the root of the build.
@@ -158,31 +291,34 @@ static i64 host_call(Interpreter *in, Builtin builtin, const i64 *arguments, u32
             if (!name_inside(name)) {
                 fault(in, "the root of a workspace is a name inside the folder of the build", procedure);
             } else {
-                Text root = text_join(&w->arena, folder, name);
-                // A workspace has the collections of the build, and writes no
-                // output itself. Each compile starts from the sources again.
-                Compile_Options options = {0};
-                options.collections = outer->source.collections;
-                options.added_texts = w->added;
-                options.added_count = w->added_count;
-                options.check_only = builtin == BUILTIN_HOST_WORKSPACE_CHECK;
-                if (w->compiled || w->checked) source_destroy(&w->program->source);
-                bool ok = compile(&w->arena, root, &options, outer->source.diagnostics, w->program);
-                w->compiled = ok && !options.check_only;
-                w->checked = ok;
-                w->declarations = (U32_Array){0};
-                if (ok) {
-                    // The declarations of the root module, in the order of the source.
-                    Entities *e = &w->program->entities;
-                    Source *s = &w->program->source;
-                    for (u32 entity = 0; entity < e->count; entity++) {
-                        bool shown = (e->flags[entity] & ENTITY_GLOBAL) && e->nodes[entity] != 0 && e->kinds[entity] != ENTITY_MODULE &&
-                                     s->file_modules[file_of_node(s, e->nodes[entity])] == 0;
-                        if (shown) u32_array_push(&w->arena, &w->declarations, entity);
-                    }
+                w->root = text_join(&w->arena, folder, name);
+                if (builtin == BUILTIN_HOST_WORKSPACE_BEGIN) {
+                    // The messages start at the first message_next.
+                    w->state = MESSAGES_CHECK;
+                    w->rounds = 0;
+                    w->seen_count = 0;
+                    w->failed = false;
+                    result = 1;
+                } else {
+                    result = workspace_run(in, w, builtin == BUILTIN_HOST_WORKSPACE_CHECK) ? 1 : 0;
                 }
-                result = ok ? 1 : 0;
             }
+        }
+        break;
+    }
+    case BUILTIN_HOST_MESSAGE_NEXT: {
+        Workspace *w = workspace_of(in, arguments[0], procedure, false);
+        if (w != NULL) result = message_next(in, w, procedure);
+        break;
+    }
+    case BUILTIN_HOST_MESSAGE_DECLARATION:
+    case BUILTIN_HOST_MESSAGE_PHASE:
+    case BUILTIN_HOST_WORKSPACE_FAILED: {
+        Workspace *w = workspace_of(in, arguments[0], procedure, false);
+        if (w != NULL) {
+            if (builtin == BUILTIN_HOST_MESSAGE_DECLARATION) result = w->message_declaration;
+            else if (builtin == BUILTIN_HOST_MESSAGE_PHASE) result = w->message_phase;
+            else result = w->failed ? 1 : 0;
         }
         break;
     }

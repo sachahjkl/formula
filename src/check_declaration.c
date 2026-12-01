@@ -242,6 +242,11 @@ static void compiler_module_create(Checker *c, u32 module) {
         {"declaration_type", BUILTIN_HOST_DECLARATION_TYPE},
         {"declaration_attribute", BUILTIN_HOST_DECLARATION_ATTRIBUTE},
         {"code_add", BUILTIN_HOST_CODE_ADD},
+        {"workspace_begin", BUILTIN_HOST_WORKSPACE_BEGIN},
+        {"message_next", BUILTIN_HOST_MESSAGE_NEXT},
+        {"message_declaration", BUILTIN_HOST_MESSAGE_DECLARATION},
+        {"message_phase", BUILTIN_HOST_MESSAGE_PHASE},
+        {"workspace_failed", BUILTIN_HOST_WORKSPACE_FAILED},
     };
     c->module_capacities[module] = 64;
     c->module_slots[module] = ARENA_PUSH_ARRAY(c->arena, u32, 64);
