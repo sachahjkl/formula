@@ -2,6 +2,14 @@
 
 formula is a compiler for a low-level, data-oriented language close to base Odin, with a Jai-style context and compile-time execution. Read [src/md/README.md](src/md/README.md) before any work.
 
+## Commands
+
+Run the project tool from the root of the repository, in the dev shell (`nix develop`): `odin run tools/formula -- <command>`.
+
+- `check`: checks the format of the fragments in `changelog.d/` and of `ROADMAP.md`.
+- `build [--release]`: builds the compiler with clang into `build/clang/formula` and with chibicc into `build/chibicc/formula`. `--release` builds the clang compiler with `-O2`.
+- `test [--release]`: builds, runs the tests of each compiler, then checks that both give the same bytes for each `tests/*.fm`.
+
 ## Language of the work
 
 - Talk to the owner in French. Write files, code, comments and commits in English.

@@ -1,0 +1,145 @@
+package formula_tool
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+
+Compiler :: enum {
+	Clang,
+	Chibicc,
+}
+
+COMPILER_NAMES := [Compiler]string {
+	.Clang   = "clang",
+	.Chibicc = "chibicc",
+}
+
+CLANG_FLAGS :: []string {
+	"-std=c11", "-ffreestanding", "-fno-builtin", "-nostdinc", "-fno-stack-protector",
+	"-fno-pic", "-fno-pie", "-Wall", "-Wextra", "-Werror", "-Isrc",
+}
+
+// Runs a command and waits for it. On a failure it prints the command line and its output.
+// If stdout is not nil, it receives the standard output.
+run :: proc(command: []string, stdout: ^[]byte = nil) -> bool {
+	state, out, err, error := os.process_exec({command = command}, context.allocator)
+	if error == nil && state.success && state.exit_code == 0 {
+		if stdout != nil {
+			stdout^ = out
+		}
+		return true
+	}
+	fmt.eprintfln("formula: the command failed: %s", strings.join(command, " "))
+	if error != nil {
+		fmt.eprintfln("formula: %v", error)
+	} else if state.exit_code != 0 {
+		fmt.eprintfln("formula: exit code %d", state.exit_code)
+	}
+	_, _ = os.write(os.stderr, out)
+	_, _ = os.write(os.stderr, err)
+	return false
+}
+
+// The file names in src: the C files, except those of modus, and the assembly files of Linux.
+sources_collect :: proc() -> (sources: []string, ok: bool) {
+	entries := entries_sorted("src") or_return
+	list: [dynamic]string
+	c_count := 0
+	for entry in entries {
+		if entry.type != .Regular {
+			continue
+		}
+		if strings.has_suffix(entry.name, ".c") && !strings.has_suffix(entry.name, "_modus.c") {
+			append(&list, entry.name)
+			c_count += 1
+		} else if strings.has_suffix(entry.name, "_linux.s") {
+			append(&list, entry.name)
+		}
+	}
+	if c_count == 0 {
+		fmt.eprintln("formula: src has no C file")
+		return nil, false
+	}
+	return list[:], true
+}
+
+compiler_build :: proc(compiler: Compiler, release: bool, sources: []string) -> bool {
+	folder := fmt.tprintf("build/%s", COMPILER_NAMES[compiler])
+	object_folder := fmt.tprintf("%s/obj", folder)
+	if error := os.make_directory_all(object_folder); error != nil && error != .Exist {
+		fmt.eprintfln("formula: cannot create the folder %s: %v", object_folder, error)
+		return false
+	}
+	link: [dynamic]string
+	append(&link, "ld", "-static", "-nostdlib", "-e", "_start", "-o", fmt.tprintf("%s/formula", folder))
+	for source in sources {
+		input := fmt.tprintf("src/%s", source)
+		object := fmt.tprintf("%s/%s.o", object_folder, source)
+		if strings.has_suffix(source, ".s") {
+			run({"as", "-o", object, input}) or_return
+		} else if compiler == .Clang {
+			command: [dynamic]string
+			append(&command, "clang")
+			append(&command, ..CLANG_FLAGS)
+			if release {
+				append(&command, "-O2")
+			} else {
+				append(&command, "-O0", "-g")
+			}
+			append(&command, "-c", "-o", object, input)
+			run(command[:]) or_return
+		} else {
+			assembly := fmt.tprintf("%s/%s.s", object_folder, strings.trim_suffix(source, ".c"))
+			run({"chibicc", "-Isrc", "-S", "-o", assembly, input}) or_return
+			run({"as", "-o", object, assembly}) or_return
+		}
+		append(&link, object)
+	}
+	return run(link[:])
+}
+
+build :: proc(release: bool) -> bool {
+	sources := sources_collect() or_return
+	for compiler in Compiler {
+		compiler_build(compiler, release, sources) or_return
+	}
+	return true
+}
+
+// The tests of each compiler, then the outputs of the two compilers for each tests/*.fm, byte for byte.
+test :: proc(release: bool) -> bool {
+	build(release) or_return
+	for compiler in Compiler {
+		run({fmt.tprintf("build/%s/formula", COMPILER_NAMES[compiler]), "test"}) or_return
+	}
+	if !os.exists("tests") {
+		return true
+	}
+	entries := entries_sorted("tests") or_return
+	file_count := 0
+	for entry in entries {
+		if entry.type != .Regular || !strings.has_suffix(entry.name, ".fm") {
+			continue
+		}
+		file_count += 1
+		path := fmt.tprintf("tests/%s", entry.name)
+		outputs: [Compiler][]byte
+		for compiler in Compiler {
+			run({fmt.tprintf("build/%s/formula", COMPILER_NAMES[compiler]), "code", path}, &outputs[compiler]) or_return
+		}
+		a, b := outputs[.Clang], outputs[.Chibicc]
+		offset := 0
+		for offset < len(a) && offset < len(b) && a[offset] == b[offset] {
+			offset += 1
+		}
+		if offset < len(a) || offset < len(b) {
+			fmt.eprintfln("formula: %s: the outputs of clang and chibicc differ at byte %d", path, offset)
+			return false
+		}
+	}
+	if file_count == 0 {
+		fmt.eprintln("formula: tests has no .fm file")
+		return false
+	}
+	return true
+}

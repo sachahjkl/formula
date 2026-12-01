@@ -45,6 +45,22 @@ At 1,000,000 lines per second, 9 effective cores and a serial part of 5% give 0.
 - **Debug** uses less than a third of the 38,000 cycles: the goal holds with a parallel speedup of 3. The floor holds on one core.
 - **Release** at 90,000 lines per second on one core and a speedup of 6 gives about 540,000 lines per second: the goal of 300,000 has a margin of 1.8.
 
+## Measured
+
+**2026-12-01, the first layer** (integers, parameters, `+ - *`, one block for each procedure), one thread, the compiler built by clang `-O2`, the corpus of `odin run tools/formula -- measure`: 1,000,000 lines, 18.6 MB, 5,076,922 tokens, 2,692,307 nodes.
+
+| Phase | Time | Lines per second | ns per line |
+|---|---|---|---|
+| Lex | 273 ms | 3,665,026 | 273 |
+| Parse | 262 ms | 3,811,472 | 262 |
+| Check | 203 ms | 4,930,286 | 203 |
+| Lower, select, allocate, encode | 121 ms | 8,249,136 | 121 |
+| **Lex to code** | **859 ms** | **1,163,781** | **859** |
+
+- **The lexer is 8 times over its plan** (150 cycles, about 33 ns at 4.5 GHz): it reads one byte at a time and writes three arrays for each token. The plan of [compiler_architecture.md](compiler_architecture.md), "The lexer and the parser", is not built yet.
+- **The parser is about 3 times over its plan** (400 cycles, about 90 ns).
+- The language of this layer is small, so these figures say nothing yet on the typecheck and the backend of the full language.
+
 ## The measures
 
 - **`lines per second`** of a whole build of a corpus in each mode, and the time of each phase from the message `Complete`. The corpora: a generated corpus of 1,000,000 lines with the mix of declarations of modus; the translated `src` of modus when it exists.

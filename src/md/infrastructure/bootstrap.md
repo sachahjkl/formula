@@ -16,7 +16,9 @@ The compiler is written in C, and stays in C.
 ## The C of the compiler
 
 - **C11 that chibicc accepts.** No inline assembly, no intrinsics of the processor (no `immintrin.h`), no vector types of a compiler, no `_Complex`, no `long double`, no extension of GNU that chibicc does not parse.
-- **No C library** past a small set of headers of chibicc (`stddef.h`, `stdint.h`, `stdbool.h`, `stdarg.h`). Memory, files, threads and the clock of the measures come from one system file for each platform: `system_linux.c` (system calls of Linux) and `system_modus.c` (the calls of modus).
+- **No header of a C library**, not even those of chibicc: `base.h` declares the integer types, `bool` and the copies of memory, and `memory.c` gives `memcpy` and its neighbours. clang builds with `-nostdinc -ffreestanding`, so the two builds read the same declarations. Memory, files, threads and the clock of the measures come from one system file for each platform: `system_linux.c` (system calls of Linux) and later `system_modus.c` (the calls of modus).
+- **No variadic procedure**: the `va_list` of chibicc and of clang differ, and the compiler prints with one procedure for each kind of value.
+- **The system call and the entry are assembly** (`system_linux.s`): chibicc has no inline assembly.
 - **Atomics**: the compare-and-swap and the exchange that chibicc gives, behind `atomic.h`.
 - **Speed without SIMD.** The lexer uses operations of 64-bit integers ([compiler_architecture.md](compiler_architecture.md), "The lexer and the parser").
 - **Two builds in the checks**: clang `-O2` (the fast compiler of the host) and chibicc (the compiler of the chain). Both must give the same bytes for each output of the test corpus.

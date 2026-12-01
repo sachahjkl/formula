@@ -4,12 +4,10 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
-- **The project tool**: one command checks the changelog fragments and this roadmap, builds the compiler with clang and with chibicc, and runs the tests. It gives each later step a check in `nix flake check`; chibicc is pinned in the flake.
-- **The first program**: `main :: proc() -> i32 { return 42 }` becomes native code that the in-memory runner of the tests calls, and it returns 42. It goes through the lexer, the parser, a minimal typecheck, the SSA IR, the selection and the encoder ([src/md/infrastructure/outputs.md](src/md/infrastructure/outputs.md), "The in-memory runner of the tests"). Measures: the compiler built by clang and by chibicc gives the same code bytes; lines per second of the lexer and the parser on a generated corpus of 1,000,000 lines.
+- **The scalar core**: integers, pointers, records, procedures, control flow, slices, arrays, enumerations, and the linear-scan allocator; the tests of the compiler are formula programs that the in-memory runner calls. The lexer of operations on 64-bit words. Measures: lines per second of the debug pipeline on one thread against the plan of 410,000 (the first layer measures 1,163,781 on its small language); the lexer under 150 cycles per line; time of small benchmarks against clang `-O2`.
 
 ## Next
 
-- **The scalar core**: integers, pointers, records, procedures, control flow, slices, arrays, enumerations, and the linear-scan allocator; the tests of the compiler are formula programs that the in-memory runner calls. Measures: lines per second of the debug pipeline on one thread against the plan of 410,000; time of small benchmarks against clang `-O2`.
 - **Compile-time execution**: the interpreter of the IR, `#run`, `#insert`, the build program, its messages in waves, and the inputs by hash ([src/md/features/metaprogramming.md](src/md/features/metaprogramming.md)). Measure: the same outputs and log with 1 thread, 16 threads and shuffled schedules.
 - **The first module**: the translator converts `modus:contract/module` and `modus:contract/module_file_writer`; the build program runs that writer and writes a module whose export returns 42. The loader of modus runs it through the call from the host, and the ELF wrapper runs the same module file on Linux ([src/md/infrastructure/outputs.md](src/md/infrastructure/outputs.md)). Measures: `module.validate` passes; the export gives 42 on both; the two runs use one file.
 
