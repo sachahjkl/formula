@@ -1,6 +1,4 @@
-<p align="center"><img src="docs/logo.svg" width="128" alt="formula"></p>
-
-# formula
+<p align="center"><img src="docs/wordmark.svg" width="400" alt="formula"></p>
 
 A low-level, data-oriented programming language.
 
