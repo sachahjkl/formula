@@ -579,6 +579,10 @@ bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *pl
             c->program->node_conversions[node] = type;
             operand->type = type;
             operand->mode = MODE_VALUE;
+        } else if (operand->mode == MODE_CONSTANT && from == KIND_UNTYPED_STRING && to == KIND_SLICE && types->elements[type] == TYPE_U8 &&
+                   c->source->node_kinds[node] == NODE_DIRECTIVE && text_equal(token_text(c->source, c->source->node_tokens[node]), TEXT("load"))) {
+            // #load(name) in the place of a []u8: its bytes, as in Odin.
+            operand->type = type;
         } else if (operand->mode == MODE_CONSTANT) {
             u32 converted;
             result = (from != KIND_UNTYPED_BOOLEAN || to == KIND_BOOLEAN || to == KIND_UNTYPED_BOOLEAN) &&
