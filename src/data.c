@@ -31,7 +31,7 @@ u64 data_reserve(Program *program, Section section, u64 size, u32 align) {
 void data_pointer(Program *program, Section section, u64 offset, Section target, u64 target_offset) {
     Arena *lists = program->lists;
     // The word holds the address of the interpreter until the image replaces it.
-    u64 address = (target == SECTION_RODATA ? VIRTUAL_RODATA : VIRTUAL_DATA) + target_offset;
+    u64 address = target == SECTION_PROCEDURE ? VIRTUAL_CODE + target_offset * 16 : (target == SECTION_RODATA ? VIRTUAL_RODATA : VIRTUAL_DATA) + target_offset;
     memcpy(section_arena(program, section)->base + offset, &address, 8);
     u32_array_push(lists, &program->data_pointers, section);
     u32_array_push(lists, &program->data_pointers, (u32)offset);
@@ -96,8 +96,19 @@ void data_write(Program *program, Section section, u64 offset, u32 type, u32 nod
     Types *types = &program->types;
     Constants *k = &program->constants;
     u8 *at = section_arena(program, section)->base + offset;
-    if (node == 0) {
-        // Zero: the bytes are zero already.
+    u32 named = node != 0 && node_names_entity(program, node) ? program->node_entities[node] : 0xFFFFFFFFu;
+    Entity_Kind named_kind = named != 0xFFFFFFFFu ? (Entity_Kind)program->entities.kinds[named] : ENTITY_NONE;
+    if (node == 0 || named_kind == ENTITY_NIL || program->node_types[node] == TYPE_UNTYPED_NIL) {
+        // Zero, or nil: the bytes are zero already.
+    } else if (named_kind == ENTITY_PROCEDURE) {
+        // The address of a procedure: the image gives its place.
+        data_pointer(program, section, offset, SECTION_PROCEDURE, program->entities.procedures[named]);
+    } else if (s->node_kinds[node] == NODE_PROCEDURE) {
+        u32 procedure = NO_PROCEDURE;
+        for (u32 p = 0; p < program->procedure_count; p++) {
+            if (program->procedure_nodes[p] == node) procedure = p;
+        }
+        if (procedure != NO_PROCEDURE) data_pointer(program, section, offset, SECTION_PROCEDURE, procedure);
     } else if (program->node_modes[node] == MODE_CONSTANT) {
         u32 constant = program->node_constants[node];
         Type_Kind kind = (Type_Kind)types->kinds[type];
@@ -244,7 +255,9 @@ bool data_image(Arena *arena, Program *program) {
     for (u32 i = 0; i + 3 < program->data_pointers.count; i += 4) {
         u32 section = program->data_pointers.items[i];
         u64 place = starts[section] + program->data_pointers.items[i + 1];
-        u64 target = starts[program->data_pointers.items[i + 2]] + program->data_pointers.items[i + 3];
+        u32 target_section = program->data_pointers.items[i + 2];
+        u32 target_offset = program->data_pointers.items[i + 3];
+        u64 target = target_section == SECTION_PROCEDURE ? program->code_starts[target_offset] : starts[target_section] + target_offset;
         memcpy(image + place, &target, 8);
         u32_array_push(arena, &program->rebases, (u32)place);
     }

@@ -14,6 +14,9 @@ typedef enum Section {
     // The data of one procedure from the parallel lowering: an offset in its
     // piece, which the generator places in rodata (ir.h, Data_Piece).
     SECTION_PIECE = 3,
+    // The target of a pointer in the data that is a procedure: the offset is
+    // the procedure, whose place the image gives.
+    SECTION_PROCEDURE = 4,
 } Section;
 
 // The addresses of the interpreter of compile-time code: each section at a

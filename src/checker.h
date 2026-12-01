@@ -70,6 +70,12 @@ typedef struct Checker {
     U32_Array imports;      // the import entities, by file in order
     u32 *file_import_firsts;
     u32 *file_import_counts;
+    // The declarations @(private="file") of each file: a table of the file,
+    // made at its first one. They shadow the declarations of the source
+    // module, as in Odin, so two files may each have one of a name.
+    u32 **file_slots;
+    u32 *file_capacities;
+    u32 *file_counts;
     // The file whose code is checked: its imports and its module are in scope.
     u32 current_file;
 

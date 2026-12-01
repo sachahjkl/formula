@@ -312,12 +312,9 @@ u32 scope_lookup(Checker *c, Text name) {
         u32 entity = c->imports.items[c->file_import_firsts[file] + i];
         if (text_equal(c->program->entities.names[entity], name)) result = entity + 1;
     }
-    if (result == 0) {
-        result = module_lookup(c, c->source->file_modules[file], name);
-        // @(private="file"): the other files of the source module do not see it.
-        Entities *e = &c->program->entities;
-        if (result != 0 && (e->flags[result - 1] & ENTITY_FILE_PRIVATE) && e->nodes[result - 1] != 0 && file_of_node(c->source, e->nodes[result - 1]) != file) result = 0;
-    }
+    // @(private="file"): the table of the file, before its source module.
+    if (result == 0 && c->file_slots[file] != NULL) result = table_find(c, c->file_slots[file], c->file_capacities[file], name);
+    if (result == 0) result = module_lookup(c, c->source->file_modules[file], name);
     if (result == 0) result = table_find(c, c->universe_slots, c->universe_capacity, name);
     if (result == 0 && c->source->prelude_module != 0) result = module_lookup(c, c->source->prelude_module, name);
     return result;
@@ -983,9 +980,13 @@ bool constant_tree(Checker *c, u32 node) {
             u32 value = s->node_kinds[item] == NODE_FIELD_VALUE ? s->node_b[item] : item;
             if (!constant_tree(c, value)) result = false;
         }
+    } else if (s->node_kinds[node] == NODE_PROCEDURE || program->node_types[node] == TYPE_UNTYPED_NIL) {
+        // A procedure literal is its address, which the image gives; nil is zero.
+        result = true;
     } else if (node_names_entity(program, node)) {
         u32 entity = program->node_entities[node];
-        result = program->entities.kinds[entity] == ENTITY_CONSTANT;
+        Entity_Kind kind = (Entity_Kind)program->entities.kinds[entity];
+        result = kind == ENTITY_CONSTANT || kind == ENTITY_PROCEDURE || kind == ENTITY_NIL;
     }
     return result;
 }
@@ -1197,6 +1198,26 @@ void resolve_entity(Checker *c, u32 entity) {
 
 // Inserts a declaration in the scope of its source module. The table grows
 // at half full, because generated code adds declarations during the check.
+// A declaration @(private="file") in the table of its file.
+static bool file_insert(Checker *c, u32 file, u32 entity) {
+    if (c->file_slots[file] == NULL) {
+        c->file_capacities[file] = 16;
+        c->file_slots[file] = ARENA_PUSH_ARRAY(c->arena, u32, 16);
+    }
+    if ((c->file_counts[file] + 1) * 2 > c->file_capacities[file]) {
+        u32 capacity = c->file_capacities[file] * 2;
+        u32 *slots = ARENA_PUSH_ARRAY(c->arena, u32, capacity);
+        for (u32 i = 0; i < c->file_capacities[file]; i++) {
+            if (c->file_slots[file][i] != 0) table_insert(c, slots, capacity, c->file_slots[file][i] - 1);
+        }
+        c->file_slots[file] = slots;
+        c->file_capacities[file] = capacity;
+    }
+    bool result = table_insert(c, c->file_slots[file], c->file_capacities[file], entity);
+    if (result) c->file_counts[file]++;
+    return result;
+}
+
 static bool module_insert(Checker *c, u32 module, u32 entity) {
     if ((c->module_counts[module] + 1) * 2 > c->module_capacities[module]) {
         u32 capacity = c->module_capacities[module] * 2;
@@ -1379,7 +1400,11 @@ static void collect_list(Checker *c, u32 file, u32 declarations) {
                 c->program->entities.value_indexes[entity] = n;
                 c->program->entities.flags[entity] |= ENTITY_GLOBAL | attribute_flags;
                 c->program->node_entities[name_node] = entity;
-                if (!module_insert(c, module, entity)) error_at(c, name_node, "a declaration of this source module has this name already");
+                if (attribute_flags & ENTITY_FILE_PRIVATE) {
+                    if (!file_insert(c, file, entity)) error_at(c, name_node, "a declaration of this file has this name already");
+                } else if (!module_insert(c, module, entity)) {
+                    error_at(c, name_node, "a declaration of this source module has this name already");
+                }
             }
         } else if (kind == NODE_IMPORT && (s->node_b[node] == 0 || !root)) {
             error_at(c, node, "an import comes at the level of a file of the source, outside when and generated code");
@@ -1795,6 +1820,9 @@ Checker *check_begin(Arena *arena, Program *program, bool waits) {
     c->module_capacities = ARENA_PUSH_ARRAY(arena, u32, MODULE_MOST);
     c->file_import_firsts = ARENA_PUSH_ARRAY(arena, u32, FILE_MOST);
     c->file_import_counts = ARENA_PUSH_ARRAY(arena, u32, FILE_MOST);
+    c->file_slots = ARENA_PUSH_ARRAY(arena, u32 *, FILE_MOST);
+    c->file_capacities = ARENA_PUSH_ARRAY(arena, u32, FILE_MOST);
+    c->file_counts = ARENA_PUSH_ARRAY(arena, u32, FILE_MOST);
     c->module_counts = ARENA_PUSH_ARRAY(arena, u32, MODULE_MOST);
     module_scopes_create(c);
     c->universe_capacity = 128;

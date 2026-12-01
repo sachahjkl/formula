@@ -193,7 +193,7 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 
 - **A folder is a source module**: the package of Odin. The files of a source module parse in parallel and share one scope. A source module builds to a module, the binary of modus ([modules.md](modules.md)).
 - **A collection** names a root folder: `base:`, `modus:`. The build program gives each root ([metaprogramming.md](metaprogramming.md), "The build program"). There is no search path of the host.
-- **`@(private)`, `@(private="file")`** as Odin. **`@(export)`** marks an export of a module.
+- **`@(private)`, `@(private="file")`** as Odin. A declaration `@(private="file")` is in a scope of its file, which the file reads before its source module: it shadows a declaration of the source module with its name, and two files may each declare one. **`@(export)`** marks an export of a module.
 
 ## The prelude
 
