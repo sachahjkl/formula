@@ -412,7 +412,9 @@ static void check_if(Checker *c, u32 node) {
     u32 else_body = record_field(s, fields, 3);
     bool is_when = s->token_kinds[s->node_tokens[node]] == TOKEN_WHEN;
     u32 mark = c->local_count;
-    scope_open(c);
+    // when opens no scope, as in Odin: the declarations of its branch belong
+    // to the block around it.
+    if (!is_when) scope_open(c);
     if (init != 0) {
         if (is_when) error_at(c, init, "when has no init statement");
         check_statement(c, init);
@@ -421,16 +423,16 @@ static void check_if(Checker *c, u32 node) {
     if (is_when) {
         if (operand.mode != MODE_CONSTANT) {
             if (operand.mode != MODE_INVALID) error_at(c, condition, "the condition of when is a constant");
-        } else if (k->integers[operand.constant].low != 0) {
-            check_statement(c, then_body);
-        } else if (else_body != 0) {
-            check_statement(c, else_body);
+        } else {
+            u32 taken = k->integers[operand.constant].low != 0 ? then_body : else_body;
+            if (taken != 0 && s->node_kinds[taken] == NODE_BLOCK) check_statement_list(c, s->node_a[taken]);
+            else if (taken != 0) check_statement(c, taken);
         }
     } else {
         check_statement(c, then_body);
         if (else_body != 0) check_statement(c, else_body);
     }
-    scope_close(c, mark);
+    if (!is_when) scope_close(c, mark);
 }
 
 static void check_for(Checker *c, u32 node) {

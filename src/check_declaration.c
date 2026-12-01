@@ -377,6 +377,10 @@ static void universe_create(Checker *c) {
         {"offset_of", BUILTIN_OFFSET_OF}, {"type_of", BUILTIN_TYPE_OF}, {"min", BUILTIN_MIN}, {"max", BUILTIN_MAX},
         {"abs", BUILTIN_ABS}, {"clamp", BUILTIN_CLAMP}, {"raw_data", BUILTIN_RAW_DATA}, {"card", BUILTIN_CARD},
         {"assert", BUILTIN_ASSERT}, {"panic", BUILTIN_PANIC}, {"unreachable", BUILTIN_UNREACHABLE},
+        // The names of Odin: ensure stays in each mode, as assert does here;
+        // the contextless forms trap with no handler in a contextless procedure, as these do.
+        {"ensure", BUILTIN_ASSERT}, {"ensure_contextless", BUILTIN_ASSERT}, {"assert_contextless", BUILTIN_ASSERT},
+        {"panic_contextless", BUILTIN_PANIC},
         {"context_default", BUILTIN_CONTEXT_DEFAULT}, {"enum_valid", BUILTIN_ENUM_VALID}, {"typeid_of", BUILTIN_TYPEID_OF},
         {"copy", BUILTIN_COPY},
     };
@@ -1146,7 +1150,9 @@ void resolve_entity(Checker *c, u32 entity) {
                 Operand operand = {MODE_TYPE, type, 0};
                 record(c, inner, operand);
             } else {
-                Operand operand = check_expression(c, value, TYPE_INVALID);
+                // X: T : value gives T to its value, so {7, 7} and .Name find theirs.
+                u32 declared = type_node != 0 ? check_type(c, type_node) : TYPE_INVALID;
+                Operand operand = check_expression(c, value, declared);
                 if (operand.mode == MODE_TYPE) {
                     e->kinds[entity] = ENTITY_TYPE;
                     u32 type = operand.type;
@@ -1157,11 +1163,16 @@ void resolve_entity(Checker *c, u32 entity) {
                 } else if (operand.mode == MODE_CONSTANT) {
                     e->kinds[entity] = ENTITY_CONSTANT;
                     if (type_node != 0) {
-                        u32 type = check_type(c, type_node);
+                        u32 type = declared;
                         convert_to(c, value, &operand, type, "the constant");
                     }
                     e->types[entity] = operand.type;
                     e->constants[entity] = operand.constant;
+                } else if (operand.mode == MODE_BUILTIN && node_names_entity(c->program, value)) {
+                    // name :: intrinsics.simd_shuffle: a second name of a built-in procedure.
+                    u32 target = c->program->node_entities[value];
+                    e->kinds[entity] = ENTITY_BUILTIN;
+                    e->procedures[entity] = e->procedures[target];
                 } else if ((operand.mode == MODE_VALUE || operand.mode == MODE_PROCEDURE_GROUP) && names_procedure(c, value)) {
                     // name :: other_procedure: a second name of the procedure, as in Odin.
                     u32 target = c->program->node_entities[value];

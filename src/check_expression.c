@@ -591,9 +591,11 @@ bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *pl
     } else {
         Type_Kind from = (Type_Kind)types->kinds[operand->type];
         Type_Kind to = (Type_Kind)types->kinds[type];
-        // The implicit conversions of Odin: a pointer to rawptr and to a multi-pointer.
+        // The implicit conversions of Odin: a pointer to rawptr, a pointer and a
+        // multi-pointer of one element to each other.
         bool implicit = (from == KIND_POINTER && to == KIND_RAWPTR) ||
                         (from == KIND_POINTER && to == KIND_MULTI_POINTER && types->elements[operand->type] == types->elements[type]) ||
+                        (from == KIND_MULTI_POINTER && to == KIND_POINTER && types->elements[operand->type] == types->elements[type]) ||
                         (from == KIND_MULTI_POINTER && to == KIND_RAWPTR);
         // Two procedure types that differ only in names and default values.
         if (from == KIND_PROCEDURE && to == KIND_PROCEDURE && types->field_counts[operand->type] == types->field_counts[type] &&
@@ -2244,6 +2246,7 @@ static bool assignable(Checker *c, Operand operand, u32 type) {
         Type_Kind from = (Type_Kind)types->kinds[operand.type];
         result = (from == KIND_POINTER && to == KIND_RAWPTR) ||
                  (from == KIND_POINTER && to == KIND_MULTI_POINTER && types->elements[operand.type] == types->elements[type]) ||
+                 (from == KIND_MULTI_POINTER && to == KIND_POINTER && types->elements[operand.type] == types->elements[type]) ||
                  (from == KIND_MULTI_POINTER && to == KIND_RAWPTR);
         for (u32 i = 0; to == KIND_UNION && i < types->field_counts[type]; i++) {
             if (types->field_types[types->field_firsts[type] + i] == operand.type) result = true;
