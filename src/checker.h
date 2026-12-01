@@ -87,6 +87,8 @@ Operand check_implicit_selector(Checker *c, u32 node, u32 expected);
 Operand check_index(Checker *c, u32 node);
 Operand check_compound(Checker *c, u32 node, u32 expected);
 Operand check_slice(Checker *c, u32 node);
+Operand check_type_assertion(Checker *c, u32 node);
+Operand check_or(Checker *c, u32 node, u32 expected);
 
 // Procedures.
 u32 procedure_register(Checker *c, u32 node, u32 entity, u32 type);

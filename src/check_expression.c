@@ -332,6 +332,25 @@ bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *pl
             result = to == KIND_POINTER || to == KIND_MULTI_POINTER || to == KIND_RAWPTR || to == KIND_PROCEDURE ||
                      to == KIND_CSTRING || to == KIND_SLICE || to == KIND_UNION || to == KIND_TYPEID;
             if (!result) error_with_type(c, node, "nil is not a value of the type", type);
+        } else if (operand->mode == MODE_CONSTANT && to == KIND_UNION) {
+            // An untyped constant to a union: through the variant of its default type.
+            u32 variant = type_default(types, operand->type);
+            bool found = false;
+            for (u32 i = 0; i < types->field_counts[type]; i++) {
+                if (types->field_types[types->field_firsts[type] + i] == variant) found = true;
+            }
+            u32 converted;
+            if (found && representable(c, operand->constant, variant, &converted)) {
+                operand->constant = converted;
+                operand->type = variant;
+                record(c, node, *operand);
+                c->program->node_conversions[node] = type;
+                operand->type = type;
+                operand->mode = MODE_VALUE;
+            } else {
+                error_with_type(c, node, "this constant is not a value of a variant of the union", type);
+                result = false;
+            }
         } else if (operand->mode == MODE_CONSTANT) {
             u32 converted;
             result = (from != KIND_UNTYPED_BOOLEAN || to == KIND_BOOLEAN || to == KIND_UNTYPED_BOOLEAN) &&
@@ -380,13 +399,15 @@ bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *pl
             type_print(types, type, out);
             output_c(out, "\n");
             result = false;
+        } else {
+            // The node keeps its own type; the lowering converts after it.
+            c->program->node_conversions[node] = type;
+            operand->type = type;
+            if (operand->mode == MODE_VARIABLE) operand->mode = MODE_VALUE;
         }
     }
-    if (result) {
+    if (result && c->program->node_conversions[node] != type) {
         operand->type = type;
-        if (operand->mode == MODE_CONSTANT && type_is_untyped(types, type)) {
-            // Stays untyped.
-        }
         record(c, node, *operand);
     }
     return result;
@@ -427,6 +448,12 @@ static bool unify(Checker *c, u32 left_node, Operand *left, u32 right_node, Oper
         output_c(out, "\n");
         result = false;
     }
+    return result;
+}
+
+static bool is_nil_node(Checker *c, u32 node) {
+    Source *s = c->source;
+    bool result = s->node_kinds[node] == NODE_NAME && c->program->entities.kinds[c->program->node_entities[node]] == ENTITY_NIL;
     return result;
 }
 
@@ -547,7 +574,8 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
         bool both_constant = left.mode == MODE_CONSTANT && right.mode == MODE_CONSTANT;
         if (comparison) {
             bool ordered = op != TOKEN_EQUAL_EQUAL && op != TOKEN_NOT_EQUAL;
-            bool comparable = kind == KIND_INTEGER || kind == KIND_FLOAT || kind == KIND_BOOLEAN || kind == KIND_ENUM ||
+            bool union_nil = kind == KIND_UNION && (is_nil_node(c, left_node) || is_nil_node(c, right_node));
+            bool comparable = union_nil || kind == KIND_INTEGER || kind == KIND_FLOAT || kind == KIND_BOOLEAN || kind == KIND_ENUM ||
                               kind == KIND_POINTER || kind == KIND_MULTI_POINTER || kind == KIND_RAWPTR || kind == KIND_STRING ||
                               kind == KIND_CSTRING || kind == KIND_TYPEID || kind == KIND_PROCEDURE || kind == KIND_BIT_SET ||
                               type_is_untyped(types, type);
@@ -1227,6 +1255,13 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
     case NODE_INDEX: result = check_index(c, node); break;
     case NODE_COMPOUND: result = check_compound(c, node, expected); break;
     case NODE_SLICE: result = check_slice(c, node); break;
+    case NODE_TYPE_ASSERTION: result = check_type_assertion(c, node); break;
+    case NODE_OR_RETURN:
+    case NODE_OR_ELSE: result = check_or(c, node, expected); break;
+    case NODE_OR_BRANCH:
+        if (c->target_count == 0) error_at(c, node, "or_break and or_continue are in a loop");
+        result = check_or(c, node, expected);
+        break;
     case NODE_UNDEFINED:
         error_at(c, node, "--- is the value of a declaration only");
         break;

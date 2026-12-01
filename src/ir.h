@@ -44,6 +44,8 @@ typedef enum Ir_Op {
     IR_ZERO,          // a: the destination; c: the count of bytes
     IR_BOUNDS,        // a: the index; b: the length: a trap unless index < length, unsigned
     IR_DATA,          // the address of data: a: the section; b: the offset. No instruction, as a slot
+    IR_PROCEDURE,     // the address of a procedure: a: the procedure
+    IR_CALL_INDIRECT, // a: the address of the procedure; b: the slot of the results or IR_NO_VALUE; c: list of arguments
 } Ir_Op;
 
 #define IR_NO_VALUE 0xFFFFFFFFu

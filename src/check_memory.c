@@ -268,3 +268,101 @@ Operand check_slice(Checker *c, u32 node) {
     record(c, node, result);
     return result;
 }
+
+// u.(T): the value of the variant T of the union, or a trap.
+Operand check_type_assertion(Checker *c, u32 node) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Operand operand = check_expression(c, s->node_a[node], TYPE_INVALID);
+    Operand result = invalid_operand();
+    if (operand.mode != MODE_INVALID) {
+        u32 type = operand.type;
+        if (types->kinds[type] != KIND_UNION) {
+            error_with_type(c, node, "a type assertion takes a union, not", type);
+        } else {
+            u32 variant = TYPE_INVALID;
+            if (s->node_b[node] == 0) {
+                // u.?: the one variant of the union.
+                if (types->field_counts[type] != 1) error_with_type(c, node, ".? takes a union of one variant, not", type);
+                else variant = types->field_types[types->field_firsts[type]];
+            } else {
+                variant = check_type(c, s->node_b[node]);
+                bool found = false;
+                for (u32 i = 0; i < types->field_counts[type]; i++) {
+                    if (types->field_types[types->field_firsts[type] + i] == variant) found = true;
+                }
+                if (variant != TYPE_INVALID && !found) error_with_type(c, s->node_b[node], "the union has no variant of this type", variant);
+                if (!found) variant = TYPE_INVALID;
+            }
+            if (variant != TYPE_INVALID) {
+                result.mode = MODE_VALUE;
+                result.type = variant;
+            }
+        }
+    }
+    record(c, node, result);
+    return result;
+}
+
+// The results of x or_return, x or_else y, x or_break: x gives values whose
+// last one says the failure: a boolean (false fails), or an error (not zero fails).
+static u32 failure_value_type(Checker *c, u32 type, u32 *value_type) {
+    Types *types = c->types;
+    u32 result = TYPE_INVALID;
+    *value_type = TYPE_INVALID;
+    if (types->kinds[type] == KIND_TUPLE && types->field_counts[type] >= 2) {
+        u32 first = types->field_firsts[type];
+        u32 count = types->field_counts[type];
+        result = types->field_types[first + count - 1];
+        if (count == 2) *value_type = types->field_types[first];
+        else *value_type = type_tuple(types, first, count - 1);
+    }
+    return result;
+}
+
+static bool failure_type_allowed(Types *types, u32 type) {
+    Type_Kind kind = (Type_Kind)types->kinds[type];
+    return kind == KIND_BOOLEAN || kind == KIND_ENUM || kind == KIND_UNION || kind == KIND_POINTER || kind == KIND_RAWPTR || kind == KIND_INTEGER;
+}
+
+Operand check_or(Checker *c, u32 node, u32 expected) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Node_Kind kind = (Node_Kind)s->node_kinds[node];
+    Operand operand = check_expression(c, s->node_a[node], TYPE_INVALID);
+    Operand result = invalid_operand();
+    if (operand.mode != MODE_INVALID) {
+        u32 value_type;
+        u32 failure = failure_value_type(c, operand.type, &value_type);
+        if (failure == TYPE_INVALID || !failure_type_allowed(types, failure)) {
+            error_with_type(c, node, "this takes the results of a call whose last one is a boolean or an error, not", operand.type);
+        } else if (kind == NODE_OR_RETURN) {
+            u32 procedure_type = c->procedure_type;
+            u32 result_count = types->result_counts[procedure_type];
+            u32 last = result_count > 0 ? types->field_types[types->field_firsts[procedure_type] + types->field_counts[procedure_type] + result_count - 1] : TYPE_INVALID;
+            if (c->procedure == NO_PROCEDURE || result_count == 0) {
+                error_at(c, node, "or_return is in a procedure whose last result takes the error");
+            } else if (last != failure && types->kinds[failure] != KIND_BOOLEAN) {
+                error_with_type(c, node, "the last result of the procedure is not the type of the error", failure);
+            } else if (types->kinds[failure] == KIND_BOOLEAN && types->kinds[last] != KIND_BOOLEAN) {
+                error_at(c, node, "or_return of a boolean needs a procedure whose last result is a boolean");
+            } else {
+                result.mode = MODE_VALUE;
+                result.type = value_type;
+            }
+        } else if (kind == NODE_OR_ELSE) {
+            Operand fallback = check_value_of_type(c, s->node_b[node], value_type, "the value of or_else has the type");
+            if (fallback.mode != MODE_INVALID) {
+                result.mode = MODE_VALUE;
+                result.type = value_type;
+            }
+        } else {
+            result.mode = MODE_VALUE;
+            result.type = value_type;
+        }
+        if (types->kinds[value_type] == KIND_TUPLE && kind == NODE_OR_ELSE) error_at(c, node, "or_else takes a call with two results");
+    }
+    (void)expected;
+    record(c, node, result);
+    return result;
+}

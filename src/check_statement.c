@@ -68,6 +68,12 @@ static void check_local_declaration(Checker *c, u32 node) {
                 ok = false;
             }
             for (u32 n = 0; n < name_count; n++) value_types[n] = type;
+        } else if (ok && value_count == 1 && name_count == 2 && s->node_kinds[list_items(s, values)[0]] == NODE_TYPE_ASSERTION) {
+            // v, ok := u.(T): the value, and whether the union holds T.
+            Operand operand = check_expression(c, list_items(s, values)[0], TYPE_INVALID);
+            ok = operand.mode != MODE_INVALID;
+            value_types[0] = operand.type;
+            value_types[1] = TYPE_BOOL;
         } else if (ok && value_count == 1 && name_count > 1) {
             // a, b := f(): the results of one call.
             u32 value = list_items(s, values)[0];
@@ -150,6 +156,9 @@ static bool check_target(Checker *c, u32 node, Operand *operand) {
             result = false;
         } else if (entity != 0 && (c->program->entities.flags[entity] & ENTITY_PARAMETER)) {
             error_at(c, node, "a parameter takes no value: copy it to a variable");
+            result = false;
+        } else if (entity != 0 && (c->program->entities.flags[entity] & ENTITY_READ_ONLY)) {
+            error_at(c, node, "the value of a loop or of a switch takes no value: copy it to a variable");
             result = false;
         }
     }
@@ -451,7 +460,7 @@ static void check_range_for(Checker *c, u32 node) {
         u32 name_node = list_items(s, values)[i];
         u32 entity = local_variable(c, token_text(s, s->node_tokens[name_node]), name_node, value_types[i]);
         // The values of a loop are no variables to assign, as in Odin; with &, the first is the element.
-        if (!(i == 0 && (flags & LOOP_REFERENCE))) c->program->entities.flags[entity] |= ENTITY_PARAMETER;
+        if (!(i == 0 && (flags & LOOP_REFERENCE))) c->program->entities.flags[entity] |= ENTITY_READ_ONLY;
         c->program->node_entities[name_node] = entity;
         scope_declare_local(c, entity, name_node);
     }
@@ -476,9 +485,16 @@ static void check_switch(Checker *c, u32 node) {
     if (init != 0) check_statement(c, init);
     u32 tag_type = TYPE_BOOL;
     bool tag_ok = true;
+    u32 union_type = TYPE_INVALID;
     if (flags & SWITCH_TYPE) {
-        error_at(c, node, "a switch on the type of a union comes with the unions of this compiler");
+        // switch v in u: the value node is the right of the tag.
+        Operand operand = check_expression(c, s->node_b[tag], TYPE_INVALID);
         tag_ok = false;
+        if (operand.mode != MODE_INVALID && types->kinds[operand.type] != KIND_UNION) {
+            error_with_type(c, s->node_b[tag], "switch v in takes a union, not", operand.type);
+        } else if (operand.mode != MODE_INVALID) {
+            union_type = operand.type;
+        }
     } else if (tag != 0) {
         Operand operand = check_expression(c, tag, TYPE_INVALID);
         tag_ok = operand.mode != MODE_INVALID;
@@ -501,6 +517,25 @@ static void check_switch(Checker *c, u32 node) {
         if (list_count(s, expressions) == 0) {
             defaults++;
             if (defaults == 2) error_at(c, clause, "a switch has one default case");
+        }
+        // The cases of a switch on a type: variants, or nil.
+        u32 single = TYPE_INVALID;
+        for (u32 j = 0; j < list_count(s, expressions) && union_type != TYPE_INVALID; j++) {
+            u32 expression = list_items(s, expressions)[j];
+            bool is_nil = s->node_kinds[expression] == NODE_NAME && text_equal(token_text(s, s->node_tokens[expression]), TEXT("nil"));
+            u32 variant = TYPE_INVALID;
+            if (!is_nil) {
+                variant = check_type(c, expression);
+                bool found = false;
+                for (u32 v = 0; v < types->field_counts[union_type]; v++) {
+                    if (types->field_types[types->field_firsts[union_type] + v] == variant) found = true;
+                }
+                if (variant != TYPE_INVALID && !found) error_with_type(c, expression, "the union has no variant of this type", variant);
+            } else {
+                Operand nil_operand = {MODE_VALUE, TYPE_UNTYPED_NIL, 0};
+                record(c, expression, nil_operand);
+            }
+            single = list_count(s, expressions) == 1 && !is_nil ? variant : TYPE_INVALID;
         }
         for (u32 j = 0; j < list_count(s, expressions) && tag_ok; j++) {
             u32 expression = list_items(s, expressions)[j];
@@ -525,6 +560,15 @@ static void check_switch(Checker *c, u32 node) {
         }
         u32 clause_mark = c->local_count;
         scope_open(c);
+        if (union_type != TYPE_INVALID) {
+            // The name of the switch: the variant in a case of one type, else the union.
+            u32 name_node = s->node_a[tag];
+            u32 value_type = single != TYPE_INVALID ? single : union_type;
+            u32 entity = local_variable(c, token_text(s, s->node_tokens[name_node]), name_node, value_type);
+            c->program->entities.flags[entity] |= ENTITY_READ_ONLY;
+            c->program->node_entities[clause] = entity;
+            scope_declare_local(c, entity, name_node);
+        }
         for (u32 j = 0; j < list_count(s, statements); j++) {
             u32 statement = list_items(s, statements)[j];
             bool is_fallthrough = s->node_kinds[statement] == NODE_BRANCH && s->token_kinds[s->node_tokens[statement]] == TOKEN_FALLTHROUGH;
@@ -622,7 +666,7 @@ static void check_statement(Checker *c, u32 node) {
         u32 expression = s->node_a[node];
         Node_Kind kind = (Node_Kind)s->node_kinds[expression];
         Operand operand = check_expression(c, expression, TYPE_INVALID);
-        if (kind != NODE_CALL && kind != NODE_DIRECTIVE && kind != NODE_OR_RETURN && operand.mode != MODE_INVALID) {
+        if (kind != NODE_CALL && kind != NODE_DIRECTIVE && kind != NODE_OR_RETURN && kind != NODE_OR_BRANCH && operand.mode != MODE_INVALID) {
             error_at(c, expression, "this value is not used: a statement is a call, an assignment or a declaration");
         } else if (kind == NODE_CALL && operand.mode == MODE_TYPE) {
             error_at(c, expression, "this conversion is not used");

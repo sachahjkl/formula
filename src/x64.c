@@ -190,6 +190,14 @@ static void load_value(Generator *g, u8 reg, u32 value) {
         move_constant(e, reg, ir->constants[value]);
     } else if (op == IR_SLOT) {
         lea_frame(e, reg, g->locations[value].offset);
+    } else if (op == IR_PROCEDURE) {
+        // lea reg, [rip + displacement] to the start of the procedure, resolved as a call.
+        rex(e, true, reg, 0, 0, false);
+        emit(e, 0x8D);
+        emit(e, (u8)(0x05 | ((reg & 7) << 3)));
+        u32_array_push(e->arena, &e->call_offsets, code_offset(e));
+        u32_array_push(e->arena, &e->call_offsets, ir->a[value]);
+        emit_u32(e, 0);
     } else if (op == IR_DATA) {
         // lea reg, [rip + displacement]: the image resolves the displacement.
         rex(e, true, reg, 0, 0, false);
@@ -255,7 +263,7 @@ static void parallel_move(Generator *g, Move *moves, u32 count) {
         moves[i].done = false;
         Location source = {moves[i].from_reg, 0};
         Ir_Op source_op = (Ir_Op)g->ir->ops[moves[i].value];
-        if (moves[i].from_reg == NO_REGISTER && source_op != IR_CONSTANT && source_op != IR_SLOT && source_op != IR_DATA) {
+        if (moves[i].from_reg == NO_REGISTER && source_op != IR_CONSTANT && source_op != IR_SLOT && source_op != IR_DATA && source_op != IR_PROCEDURE) {
             source = g->locations[moves[i].value];
             if (source.reg != NO_REGISTER) moves[i].from_reg = source.reg;
         }
@@ -275,7 +283,7 @@ static void parallel_move(Generator *g, Move *moves, u32 count) {
                 if (moves[i].destination.reg == NO_REGISTER && moves[j].from_reg == NO_REGISTER) {
                     Location other = g->locations[moves[j].value];
                     Ir_Op other_op = (Ir_Op)g->ir->ops[moves[j].value];
-                    bool is_frame = other_op != IR_CONSTANT && other_op != IR_SLOT && other_op != IR_DATA && other.reg == NO_REGISTER;
+                    bool is_frame = other_op != IR_CONSTANT && other_op != IR_SLOT && other_op != IR_DATA && other_op != IR_PROCEDURE && other.reg == NO_REGISTER;
                     if (is_frame && other.offset == moves[i].destination.offset) blocked = true;
                 }
             }
@@ -435,6 +443,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     case IR_CONSTANT:
     case IR_SLOT:
     case IR_DATA:
+    case IR_PROCEDURE:
         // Placed by the entry, by the moves of the edges, or where used.
         break;
     case IR_ADD:
@@ -584,7 +593,8 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         memory_operand(e, RCX, RAX, 0);
         break;
     }
-    case IR_CALL: {
+    case IR_CALL:
+    case IR_CALL_INDIRECT: {
         u32 list = ir->c[v];
         u32 count = ir->extra.items[list];
         // The arguments past the sixth go on the stack, one word each, with
@@ -601,18 +611,34 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
                 memory_move(e, false, 8, R11, RSP, (i32)(8 * i));
             }
         }
-        Move moves[6];
+        Move moves[7];
         u32 register_count = count < 6 ? count : 6;
         for (u32 i = 0; i < register_count; i++) {
             moves[i].destination = (Location){argument_registers[i], 0};
             moves[i].value = ir->extra.items[list + 1 + i];
             moves[i].from_reg = NO_REGISTER;
         }
-        parallel_move(g, moves, register_count);
-        emit(e, 0xE8);
-        u32_array_push(e->arena, &e->call_offsets, code_offset(e));
-        u32_array_push(e->arena, &e->call_offsets, ir->a[v]);
-        emit_u32(e, 0);
+        u32 move_count = register_count;
+        if (op == IR_CALL_INDIRECT) {
+            // The address of the procedure goes to r10 with the arguments, so no
+            // move breaks it.
+            moves[move_count].destination = (Location){R10, 0};
+            moves[move_count].value = ir->a[v];
+            moves[move_count].from_reg = NO_REGISTER;
+            move_count++;
+        }
+        parallel_move(g, moves, move_count);
+        if (op == IR_CALL_INDIRECT) {
+            // call r10
+            emit(e, 0x41);
+            emit(e, 0xFF);
+            emit(e, (u8)(0xD0 | (R10 & 7)));
+        } else {
+            emit(e, 0xE8);
+            u32_array_push(e->arena, &e->call_offsets, code_offset(e));
+            u32_array_push(e->arena, &e->call_offsets, ir->a[v]);
+            emit_u32(e, 0);
+        }
         if (stack_bytes > 0) {
             rex(e, true, 0, 0, RSP, false);
             emit(e, 0x81);
@@ -709,7 +735,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
 // The values that need a place: each instruction with a result.
 static bool has_location(Ir *ir, u32 v) {
     Ir_Op op = (Ir_Op)ir->ops[v];
-    return op != IR_NOP && op != IR_CONSTANT && op != IR_SLOT && op != IR_DATA && op != IR_STORE && op != IR_JUMP &&
+    return op != IR_NOP && op != IR_CONSTANT && op != IR_SLOT && op != IR_DATA && op != IR_PROCEDURE && op != IR_STORE && op != IR_JUMP &&
            op != IR_BRANCH && op != IR_RETURN && op != IR_TRAP && op != IR_COPY && op != IR_ZERO && op != IR_BOUNDS;
 }
 
@@ -731,6 +757,7 @@ static bool has_location(Ir *ir, u32 v) {
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; operands_[2] = (ir)->c[v]; break;    \
         case IR_RESULT: operands_[0] = (ir)->a[v]; break;                                              \
         case IR_CALL: case IR_RETURN: list_ = (ir)->c[v]; break;                                       \
+        case IR_CALL_INDIRECT: operands_[0] = (ir)->a[v]; list_ = (ir)->c[v]; break;                    \
         default: break;                                                                                \
         }                                                                                              \
         for (u32 k_ = 0; k_ < 3; k_++) {                                                               \
@@ -985,7 +1012,7 @@ static void allocate(Generator *g) {
     for (u32 i = 0; i < g->order_count; i++) {
         U32_Array *list = &ir->block_instructions[g->order[i]];
         for (u32 k = 0; k < list->count; k++) {
-            if (ir->ops[list->items[k]] == IR_CALL) calls[call_count++] = g->positions[list->items[k]];
+            if (ir->ops[list->items[k]] == IR_CALL || ir->ops[list->items[k]] == IR_CALL_INDIRECT) calls[call_count++] = g->positions[list->items[k]];
         }
     }
 

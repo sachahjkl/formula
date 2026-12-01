@@ -681,6 +681,7 @@ bool check(Arena *arena, Program *program) {
     program->node_modes = ARENA_PUSH_ARRAY(arena, u8, s->node_count);
     program->node_constants = ARENA_PUSH_ARRAY(arena, u32, s->node_count);
     program->node_entities = ARENA_PUSH_ARRAY(arena, u32, s->node_count);
+    program->node_conversions = ARENA_PUSH_ARRAY(arena, u32, s->node_count);
     program->procedure_capacity = PROCEDURE_CAPACITY;
     program->procedure_nodes = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
     program->procedure_entities = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);

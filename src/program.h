@@ -31,6 +31,7 @@ enum {
     ENTITY_ADDRESS_TAKEN = 4,
     ENTITY_RESULT = 8,     // a named result
     ENTITY_USING = 16,
+    ENTITY_READ_ONLY = 32, // a value of a loop or of a switch on a type: it takes no assignment
 };
 
 typedef enum Builtin {
@@ -106,6 +107,10 @@ typedef struct Program {
     u8 *node_modes;
     u32 *node_constants;
     u32 *node_entities;
+    // The target of an implicit conversion that changes the representation
+    // (a variant to its union, a pointer to rawptr), or 0. The node keeps
+    // the type of its own value.
+    u32 *node_conversions;
 
     // The procedures with a body, in the order of their check.
     u32 procedure_count;
