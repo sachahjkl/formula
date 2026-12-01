@@ -75,7 +75,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 | Floats | `f32`, `f64` | No `f16` and no 80-bit float until a user needs it |
 | Control | `if`, `for` (three forms and `for x in`), `switch` (with `fallthrough` and `#partial`), `defer`, `break`, `continue` with labels, `when` (a compile-time `if`) | As Odin |
 | Errors | several results, `or_return`, `or_else`, `or_break`, `or_continue` | Section "Errors" |
-| Modules | one folder is one module, `import "collection:path"`; a module builds to a module file | [modules.md](modules.md) |
+| Source modules | one folder is one source module, `import "collection:path"`; it builds to a module | [modules.md](modules.md) |
 | Compile time | `#run`, `#insert`, `#code`, `#assert`, `#load` of a declared input, `#config` | [metaprogramming.md](metaprogramming.md) |
 | Context | `context`, `push_context`, `#add_context` | [context.md](context.md) |
 
@@ -141,9 +141,9 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 - **Structure of arrays.** `#soa[N]T` and `#soa[]T` store each field of `T` in its own array, with the syntax of an array of records. modus uses none today (0 files); the form exists because it is the main layout of data-oriented code, and the compiler pays for it only where a program uses it.
 - **Zero is a valid value.** Each declared variable is set to zero, unless it is declared with `---`.
 
-## Modules
+## Source modules
 
-- **A folder is a module**: the package of Odin, under the name that the system already uses. The files of a module parse in parallel and share one scope. A module builds to a module file ([modules.md](modules.md)).
+- **A folder is a source module**: the package of Odin. The files of a source module parse in parallel and share one scope. A source module builds to a module, the binary of modus ([modules.md](modules.md)).
 - **A collection** names a root folder: `base:`, `modus:`. The build program gives each root ([metaprogramming.md](metaprogramming.md), "The build program"). There is no search path of the host.
 - **`@(private)`, `@(private="file")`** as Odin. **`@(export)`** marks an export of a module.
 
@@ -151,8 +151,8 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 
 - **The implicit context of Odin.** formula has its own ([context.md](context.md)). modus uses none of the Odin context in `src`.
 - **`[dynamic]T`, `map`, `any` and run-time type information** as parts of the language. Type information is a compile-time value; a program that needs it at run time writes its tables with `#run`.
-- **`core:`.** The library of formula is `base:` (the runtime, the intrinsics, arenas, `Array`, `Map`). modus imports `core:` only in its copy of the cryptography of Odin, which is then a module of modus.
-- **`foreign` blocks** with a linker of the host. A module imports another module by the contract of modus; a Linux program calls the system by `intrinsics.syscall`.
+- **`core:`.** The library of formula is `base:` (the runtime, the intrinsics, arenas, `Array`, `Map`). modus imports `core:` only in its copy of the cryptography of Odin, which is then a source module of modus.
+- **`foreign` blocks** with a linker of the host. A module imports another module by the contract of modus; on Linux, the ELF wrapper fills the imports that reach the system ([../infrastructure/outputs.md](../infrastructure/outputs.md)).
 
 ## Refused forms
 

@@ -2,37 +2,48 @@
 
 ## Purpose
 
-This file says what the compiler writes, and who writes each format.
+This file says what the compiler gives, what the build program writes, and how a module runs on a Linux host.
 
-## The outputs
+## The rule: the compiler writes no format
+
+The compiler in C gives facts: the bytes of the segments, the exports, the symbols, the relocations, the line rows, the types and the variables. It writes no file format. The build program writes each format, in formula.
 
 | Output | Who writes it | User |
 |---|---|---|
-| A module of modus | The writer of modus, `modus:contract/module_file_writer`, translated to formula, run by the build program | The modules of modus |
+| A module | The writer of modus, `modus:contract/module_file_writer`, translated to formula, run by the build program | modus, and a Linux host through the ELF wrapper |
 | The debug object of a module | The writer of modus, `modus:contract/debug_object`, translated, run by the build program | The stop reports and the debugger of modus |
-| A Linux ELF x86-64 executable | The compiler, in C | The tests of the compiler, the host tools, the build program itself on the host |
-| The DWARF of a Linux executable | The compiler, in C | A debugger of the host. Later: lines first |
+| The ELF wrapper of a module | A source module of formula, run by the build program | A Linux host: the tests of the compiler, the host tools |
 
 ## One writer of the module format
 
-The design of modus refuses a second writer of the module format: "Two writers drift apart" (`src/md/features/first_compiler.md` of modus). So the compiler of formula does not write the module format in C. It gives the build program the message `Output`: the segments with their bytes, the exports, the symbols, the relocations and the debug facts. The build program calls the writer of modus, the same source that the tool of modus and the module `assemble` use, translated to formula and run by the interpreter of the compiler.
+The design of modus refuses a second writer of the module format: "Two writers drift apart" (`src/md/features/first_compiler.md` of modus). The owner decided this form on 2026-12-01: the build program calls the writer of modus, the same source that the tool of modus and the module `assemble` use, translated to formula and run by the interpreter of the compiler.
 
 - **The cost.** The main cost of the writer is the copy of the bytes of the segments, which the interpreter runs as a native copy. The rest is the tables of a module: thousands of records, not millions. Plan value: under 2% of the build of modus. The measure decides ([../features/metaprogramming.md](../features/metaprogramming.md), "Refused forms", native execution).
-- **The description of the exports.** The tool of modus reads the Odin sources to describe the exports today. With formula, the build program reads the typed declarations of the message `Typechecked` and gives the writer each description. The code that maps a type to a `module.Type` is a module of modus, in formula.
+- **The description of the exports.** The tool of modus reads the Odin sources to describe the exports today. With formula, the build program reads the typed declarations of the message `Typechecked` and gives the writer each description. The code that maps a type to a `module.Type` is a source module of modus, in formula.
 - **What the compiler gives** is the form of `Module_Parts` of the writer: the build program makes no format, it copies fields.
 
-## The Linux executable
+## A module on a Linux host: the ELF wrapper
 
-- **A static executable with no library**: one segment of code, one of read-only data, one of data, the entry `_start`. It calls the system with `intrinsics.syscall`.
-- **Written in C** by the compiler, because the build program needs a host executable before the interpreter can run a writer, and the tests of the compiler run it from the first layer.
-- **No second writer of a format of modus.** ELF is not a format of modus.
+A Linux program in formula is a module in an ELF wrapper. So the code that a test runs on the host is the same bytes that run on modus, and the cache holds modules only.
 
-## The first layer
+- **The wrapper maps the module in place.** Each segment of a module file starts on a page, so one program header of ELF maps each segment from the file, with no copy.
+- **A stub applies the rebases, then calls the entry.** The rebases of a module use the RELR form, the form of ELF too. The stub is a few tens of instructions, written once in formula with intrinsics, and placed in the wrapper as its own segment.
+- **The system is an import.** A module that computes only runs on both systems with no change: the tests of the compiler, `assemble`. A module that uses the system calls it through its imports. On modus, the loader fills the import slots with modules of modus. On Linux, the wrapper fills them with procedures that make Linux system calls. The module has no Linux variant: this is the contract of modus as it is.
+- **A table of symbols.** The wrapper holds an ELF symbol table made from the debug facts, so `gdb` and `perf` name each procedure. DWARF lines come later.
+- **No second reader for modus.** The wrapper reads the module format only in the stub, at the start, for the rebases and the import slots; the modus loader is the reader that `validate` defines. The test of the wrapper runs `module.validate` on each module that it wraps.
 
-The first layer of the compiler has no interpreter, so no build program. It writes a Linux executable only (`ROADMAP.md`). The first module of modus comes with the interpreter and the translated writer.
+## The in-memory runner of the tests
+
+The tests of the backend run its code with no file. The test harness of the compiler takes the message `Output`, copies the segments into executable memory of the test process, resolves the relocations, and calls the procedure.
+
+- **It is not a writer of a format.** Nothing is written, and nothing leaves the test process.
+- **It makes native code testable from the first layer**, before the interpreter, the translator and the writer of modus exist (`ROADMAP.md`).
+- **It stays.** It is the fastest way to test the backend: no file, no process.
+- **It is Linux code of the tests only**: `runner_linux.c`.
 
 ## Refused forms
 
 - **A writer of the module format in the C of the compiler.** A second writer. A check that compares its bytes with the bytes of the writer of modus finds a drift, but the drift then exists. The writer of modus run by the build program cannot drift: it is the same source.
+- **A Linux ELF executable written by the compiler in C.** A second output format beside the module, a second kind of entry in the cache, and code on the host that is not the code on modus.
 - **The text of the assembler of modus as the output**, assembled by the module `assemble`. That route keeps one writer, but each instruction is printed and parsed again, and the assembler knows a subset of the instructions (no AVX). It is the route of chibicc in modus, where the speed of the compile is not a goal.
 - **An ELF object and the linker and converter of the tool of modus.** That is the build of today, with `lld` and the converter, and their cost. The compiler places the code itself.

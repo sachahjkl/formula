@@ -62,10 +62,10 @@ A unit is a top-level declaration, or a polymorphic instance.
 
 | From | To | When |
 |---|---|---|
-| `Created` | `Configured` | The first `module_add` or `output_add` |
+| `Created` | `Configured` | The first `source_module_add` or `output_add` |
 | `Configured` | `Parsing` | The build program reads its first message |
 | `Parsing` | `Typechecking` | No file is left to parse |
-| `Typechecking` | `Parsing` | Added text or code, or a new module |
+| `Typechecking` | `Parsing` | Added text or code, or a new source module |
 | `Typechecking` | `Typechecked_All` | No unit is left |
 | `Typechecked_All` | `Parsing` | The build program added code during `Typechecked_All`. Bound: 16 rounds, an option |
 | `Typechecked_All` | `Generating` | The build program added nothing. The layout of `Context` was closed at the first `Typechecked_All` |
@@ -125,7 +125,7 @@ The transitions follow the waves: `Before` to `Parsed_Open` when its `Parsed` wa
 | `Running` | `Waiting` | An indirect call reaches a procedure that is not `Lowered` |
 | `Running` | `Done`, `Faulted`, `Spent` | The end of the run |
 
-- **The build program is one run** that pauses at each message. Its pause is not a state of this machine: the build program waits in a call of the module `compiler`, and the workspace machine moves on.
+- **The build program is one run** that pauses at each message. Its pause is not a state of this machine: the build program waits in a call of the source module `compiler`, and the workspace machine moves on.
 
 ## 6. The arenas
 

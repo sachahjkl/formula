@@ -16,7 +16,7 @@ The compiler reads formula source and writes machine code for x86-64. In debug m
 
 - C that chibicc compiles ([bootstrap.md](bootstrap.md), "The C of the compiler"): no intrinsics of the processor, no inline assembly, no thread library of a C standard.
 - The output is the same bytes for the same inputs, for every count of threads ("Determinism").
-- One compile builds many outputs: the 188 module files of modus share their modules of source.
+- One compile builds many outputs: the 188 modules of modus share their source modules.
 
 ## The pipeline
 
@@ -25,7 +25,7 @@ The compiler reads formula source and writes machine code for x86-64. In debug m
 | Read | File | Yes | The bytes of each file, in one arena, with 64 bytes of zero after the end |
 | Lex | File | Yes | Tokens as arrays: kind (`u8`), offset (`u32`) |
 | Parse | File | Yes | The flat tree of the file |
-| Collect | Module | Yes | The scope of each module: name to declaration |
+| Collect | Source module | Yes | The scope of each source module: name to declaration |
 | Typecheck | Declaration | Yes, by dependencies | Types of each node, constants, instances |
 | Lower | Procedure | Yes | SSA IR |
 | Optimise | Procedure, then the call graph for inlining | Yes | SSA IR |
@@ -105,8 +105,8 @@ The compiler gives the code, the symbols, the relocations and the debug facts. T
 
 A build of modus is one workspace with 188 outputs, not 188 compiles.
 
-- **A module is parsed and typechecked once** in a workspace, whatever the count of outputs that import it. `modus:system` is in most module files of modus: one typecheck instead of one for each module file.
-- **An output names its roots**: a module with its exports and its entry. The output gets each procedure and each datum that its roots reach, computed on the call graph after `Typechecked_All`.
+- **A source module is parsed and typechecked once** in a workspace, whatever the count of outputs that import it. `modus:system` is in most modules of modus: one typecheck instead of one for each module.
+- **An output names its root**: a source module with its exports and its entry. The output gets each procedure and each datum that its roots reach, computed on the call graph after `Typechecked_All`.
 - **A procedure is generated once, and placed many times.** Its machine code reaches other symbols only through relocations, so the code does not depend on the output. Each output copies the bytes and resolves the relocations at its own offsets. A polymorphic instance follows the same rule.
 - **The options of the code are the options of the workspace** (target features, mode). Two outputs that need other options are two workspaces, which share nothing.
 - **The messages `Output`** come in the order of `output_add`, one for each output.
@@ -115,7 +115,7 @@ A build of modus is one workspace with 188 outputs, not 188 compiles.
 
 The output is a function of the inputs. The rules:
 
-1. **The order of an output is the order of the source**: modules in the order of the inputs, files by path, declarations by offset, instances by the order of their first use in that same order. Never the order of completion, of an interned index, of an address, or of a hash table.
+1. **The order of an output is the order of the source**: source modules in the order of the inputs, files by path, declarations by offset, instances by the order of their first use in that same order. Never the order of completion, of an interned index, of an address, or of a hash table.
 2. **A hash table is never walked to make an output.** A table whose entries reach an output has an array in the order of rule 1 beside it.
 3. **Each unit writes its result in its own slot**, chosen by its stable index. The place phase reads the slots in order.
 4. **No address and no time** in an output.
@@ -140,4 +140,4 @@ The unit, the workspace, the wave, the windows of modification, a run of the int
 - **Incremental compilation** (a cache of the results of each declaration, invalidated by the changes). A cache of a compiler is a second state to keep true, and each fault of its invalidation gives a build that the source does not explain. At the debug target, the whole `src` of modus compiles in about 0.6 s. Jai has none either.
 - **One mode for both targets.** An optimising build at 1,000,000 lines per second is past what any optimising compiler measures; a build with no optimisation misses 1.5 times LLVM. Two modes of one pipeline keep both targets.
 - **A second backend for debug** (as the backend of Jai beside LLVM). Two backends drift apart, and a fault of one is not a fault of the other. The debug mode is the release pipeline with passes turned off.
-- **Text of an assembler as the output of the backend.** It costs a print and a parse of each instruction, and the encoder is needed anyway for the Linux executables.
+- **Text of an assembler as the output of the backend.** It costs a print and a parse of each instruction, and the in-memory runner of the tests needs the bytes, not a text ([outputs.md](outputs.md)).

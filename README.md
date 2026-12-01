@@ -9,7 +9,7 @@ Design only. No compiler code exists yet. The design is in [src/md/README.md](sr
 ## The technical facts
 
 - The compiler is written in C that [chibicc](https://github.com/rui314/chibicc) compiles, so it can be a stage of the native bootstrap of the modus operating system.
-- It targets x86-64 only. It writes modus module files and Linux ELF x86-64 executables.
+- It targets x86-64 only. Its output is a module of modus; on Linux, an ELF wrapper runs the same module.
 - Its first users are the sources of modus, which a translator converts from their Odin subset.
 
 ## Development
