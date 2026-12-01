@@ -19,6 +19,10 @@ bool system_memory_protect(void *address, u64 size, bool execute, bool write);
 typedef struct Arena Arena;
 bool system_file_read(Arena *arena, Text path, Text *content);
 
+// Writes a whole file, and creates the folders of its path. An executable
+// file gets the mode 0755, the others 0644.
+bool system_file_write(Text path, Text content, bool executable);
+
 // The names of the entries of a folder, in the order of their bytes.
 bool system_folder_list(Arena *arena, Text path, Text **names, u32 *count);
 

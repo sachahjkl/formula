@@ -6,7 +6,7 @@ static const char *const op_names[] = {
     "nop", "constant", "parameter", "phi", "add", "subtract", "multiply", "divide", "remainder", "and", "or", "xor",
     "shift_left", "shift_right", "negate", "not", "equal", "not_equal", "less", "less_equal", "greater", "greater_equal",
     "convert", "select", "slot", "load", "store", "call", "result", "jump", "branch", "return", "trap", "copy", "zero",
-    "bounds", "data", "procedure", "call_indirect", "context", "set_context", "atomic", "fence", "cycles", "cpuid", "breakpoint",
+    "bounds", "data", "procedure", "call_indirect", "context", "set_context", "atomic", "fence", "cycles", "cpuid", "breakpoint", "syscall", "host",
 };
 
 static void print_value(Ir *ir, Output *out, u32 v) {

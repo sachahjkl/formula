@@ -111,13 +111,18 @@ build :: proc(release: bool) -> bool {
 // lost the end of the output of a process that ended under load.
 run_to_file :: proc(compiler: Compiler, path: string) -> (state: os.Process_State, output: []byte, ok: bool) {
 	output_path := fmt.tprintf("build/%s/code-output", COMPILER_NAMES[compiler])
+	return command_to_file({fmt.tprintf("build/%s/formula", COMPILER_NAMES[compiler]), "code", path}, output_path)
+}
+
+// Runs a command with its output and its diagnostics in one file, then reads it.
+command_to_file :: proc(command: []string, output_path: string) -> (state: os.Process_State, output: []byte, ok: bool) {
 	file, create_error := os.create(output_path)
 	if create_error != nil {
 		fmt.eprintfln("formula: cannot create %s: %v", output_path, create_error)
 		return
 	}
 	process, start_error := os.process_start({
-		command = {fmt.tprintf("build/%s/formula", COMPILER_NAMES[compiler]), "code", path},
+		command = command,
 		stdout = file,
 		stderr = file,
 	})
@@ -181,6 +186,40 @@ test :: proc(release: bool) -> bool {
 	}
 	if file_count == 0 {
 		fmt.eprintln("formula: tests has no .fm file")
+		return false
+	}
+	return examples_test()
+}
+
+// The examples: each compiler runs the build program of examples/hello; the
+// two executables are the same bytes, and the one of clang runs and says hello.
+examples_test :: proc() -> bool {
+	files: [Compiler][]byte
+	for compiler in Compiler {
+		name := COMPILER_NAMES[compiler]
+		folder := fmt.tprintf("build/examples/%s", name)
+		state, output := command_to_file(
+			{fmt.tprintf("build/%s/formula", name), "--out", folder, "build", "examples/hello/build.fm"},
+			fmt.tprintf("build/%s/build-output", name),
+		) or_return
+		if state.exit_code != 0 {
+			fmt.eprintfln("formula: the build of examples/hello by %s failed:\n%s", name, string(output))
+			return false
+		}
+		bytes, read_error := os.read_entire_file(fmt.tprintf("%s/hello", folder), context.allocator)
+		if read_error != nil {
+			fmt.eprintfln("formula: the build by %s wrote no executable: %v", name, read_error)
+			return false
+		}
+		files[compiler] = bytes
+	}
+	if string(files[.Clang]) != string(files[.Chibicc]) {
+		fmt.eprintln("formula: the executables of examples/hello from clang and chibicc differ")
+		return false
+	}
+	state, output := command_to_file({"build/examples/clang/hello"}, "build/examples/run-output") or_return
+	if state.exit_code != 7 || string(output) != "hello from formula\n" {
+		fmt.eprintfln("formula: examples/hello gave the exit code %d and the output %q", state.exit_code, string(output))
 		return false
 	}
 	return true

@@ -219,11 +219,42 @@ static void universe_create(Checker *c) {
     for (u32 i = 0; i < COUNT_OF(builtins); i++) universe_add(c, ENTITY_BUILTIN, builtins[i].name, TYPE_INVALID, 0, builtins[i].builtin);
 }
 
+// The scope of "base:compiler": the procedures of the build program.
+static void compiler_module_create(Checker *c, u32 module) {
+    static const struct {
+        const char *name;
+        Builtin builtin;
+    } procedures[] = {
+        {"workspace_create", BUILTIN_HOST_WORKSPACE_CREATE},
+        {"workspace_compile", BUILTIN_HOST_WORKSPACE_COMPILE},
+        {"output_image", BUILTIN_HOST_OUTPUT_IMAGE},
+        {"output_rebases", BUILTIN_HOST_OUTPUT_REBASES},
+        {"procedure_place", BUILTIN_HOST_PROCEDURE_PLACE},
+        {"output_rodata_start", BUILTIN_HOST_RODATA_START},
+        {"output_data_start", BUILTIN_HOST_DATA_START},
+        {"output_context_place", BUILTIN_HOST_CONTEXT_PLACE},
+        {"bytes_new", BUILTIN_HOST_BYTES_NEW},
+        {"output_write", BUILTIN_HOST_OUTPUT_WRITE},
+    };
+    c->module_capacities[module] = 64;
+    c->module_slots[module] = ARENA_PUSH_ARRAY(c->arena, u32, 64);
+    for (u32 i = 0; i < COUNT_OF(procedures); i++) {
+        u32 entity = entity_add(c, ENTITY_BUILTIN, text_of_c(procedures[i].name), 0);
+        c->program->entities.states[entity] = ENTITY_RESOLVED;
+        c->program->entities.procedures[entity] = procedures[i].builtin;
+        table_insert(c, c->module_slots[module], 64, entity);
+    }
+}
+
 // The scope of the source module "base:intrinsics": built-in procedures.
 static void intrinsics_create(Checker *c) {
     Source *s = c->source;
     for (u32 module = 0; module < s->module_count; module++) {
         if (!s->module_intrinsic[module]) continue;
+        if (text_equal(s->module_paths[module], TEXT("base:compiler"))) {
+            compiler_module_create(c, module);
+            continue;
+        }
         static const struct {
             const char *name;
             Builtin builtin;
@@ -251,7 +282,7 @@ static void intrinsics_create(Checker *c) {
             {"atomic_thread_fence", BUILTIN_ATOMIC_THREAD_FENCE}, {"atomic_signal_fence", BUILTIN_ATOMIC_SIGNAL_FENCE},
             {"volatile_load", BUILTIN_VOLATILE_LOAD}, {"volatile_store", BUILTIN_VOLATILE_STORE},
             {"read_cycle_counter", BUILTIN_READ_CYCLE_COUNTER}, {"x86_cpuid", BUILTIN_CPUID},
-            {"trap", BUILTIN_TRAP}, {"debug_trap", BUILTIN_DEBUG_TRAP},
+            {"trap", BUILTIN_TRAP}, {"debug_trap", BUILTIN_DEBUG_TRAP}, {"syscall", BUILTIN_SYSCALL},
             {"simd_add", BUILTIN_SIMD_ADD},
             {"simd_sub", BUILTIN_SIMD_SUB},
             {"simd_mul", BUILTIN_SIMD_MUL},
@@ -1168,10 +1199,13 @@ Text procedure_name(Program *program, u32 procedure) {
     return result;
 }
 
-bool compile(Arena *arena, Text root, const Collections *collections, Output *diagnostics, Program *program) {
+bool compile(Arena *arena, Text root, const Compile_Options *options, Output *diagnostics, Program *program) {
     memset(program, 0, sizeof(*program));
     source_create(arena, &program->source, diagnostics);
-    if (collections != NULL) program->source.collections = *collections;
+    if (options != NULL) {
+        program->source.collections = options->collections;
+        program->source.output_folder = options->output_folder;
+    }
     bool result = source_load(arena, &program->source, root) && check(arena, program) && generate(arena, program);
     return result;
 }

@@ -2241,6 +2241,30 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
     case BUILTIN_DEBUG_TRAP:
         emit(l, IR_BREAKPOINT, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
         break;
+    case BUILTIN_HOST_WORKSPACE_CREATE:
+    case BUILTIN_HOST_WORKSPACE_COMPILE:
+    case BUILTIN_HOST_OUTPUT_IMAGE:
+    case BUILTIN_HOST_OUTPUT_REBASES:
+    case BUILTIN_HOST_PROCEDURE_PLACE:
+    case BUILTIN_HOST_RODATA_START:
+    case BUILTIN_HOST_DATA_START:
+    case BUILTIN_HOST_CONTEXT_PLACE:
+    case BUILTIN_HOST_BYTES_NEW:
+    case BUILTIN_HOST_OUTPUT_WRITE: {
+        // A procedure of the build program: the interpreter runs it.
+        u32 values[8];
+        for (u32 i = 0; i < count && i < 8; i++) values[i] = lower_expression(l, items[i]);
+        u32 list = list_make(l, count, values);
+        result = emit(l, IR_HOST, IR_64, (u32)builtin, IR_NO_VALUE, list);
+        break;
+    }
+    case BUILTIN_SYSCALL: {
+        u32 values[7];
+        for (u32 i = 0; i < count && i < 7; i++) values[i] = lower_expression(l, items[i]);
+        u32 list = list_make(l, count, values);
+        result = emit(l, IR_SYSCALL, IR_64, IR_NO_VALUE, IR_NO_VALUE, list);
+        break;
+    }
     case BUILTIN_CARD: {
         // The count of set bits, by the halves of each width (no popcnt).
         u32 value = lower_expression(l, items[0]);
@@ -3450,6 +3474,11 @@ static void lower_finish(Ir *ir) {
     for (u32 v = 0; v < ir->count; v++) {
         Ir_Op op = (Ir_Op)ir->ops[v];
         if (op == IR_NOP || op == IR_CONSTANT || op == IR_SLOT || op == IR_DATA || op == IR_PROCEDURE || op == IR_PARAMETER || op == IR_JUMP || op == IR_TRAP) continue;
+        if (op == IR_HOST) {
+            u32 list = ir->c[v];
+            for (u32 i = 0; i < ir->extra.items[list]; i++) ir->extra.items[list + 1 + i] = ir_resolve(ir, ir->extra.items[list + 1 + i]);
+            continue;
+        }
         if (op == IR_ZERO) {
             ir->a[v] = ir_resolve(ir, ir->a[v]);
             continue;
@@ -3459,7 +3488,7 @@ static void lower_finish(Ir *ir) {
         if (a_is_value && ir->a[v] != IR_NO_VALUE) ir->a[v] = ir_resolve(ir, ir->a[v]);
         if (b_is_value && ir->b[v] != IR_NO_VALUE) ir->b[v] = ir_resolve(ir, ir->b[v]);
         if (op == IR_SELECT || (op == IR_ATOMIC && ir->c[v] != IR_NO_VALUE)) ir->c[v] = ir_resolve(ir, ir->c[v]);
-        if (op == IR_PHI || op == IR_CALL || op == IR_RETURN || op == IR_CALL_INDIRECT) {
+        if (op == IR_PHI || op == IR_CALL || op == IR_RETURN || op == IR_CALL_INDIRECT || op == IR_SYSCALL || op == IR_HOST) {
             u32 list = ir->c[v];
             if (list != IR_NO_VALUE) {
                 for (u32 i = 0; i < ir->extra.items[list]; i++) ir->extra.items[list + 1 + i] = ir_resolve(ir, ir->extra.items[list + 1 + i]);

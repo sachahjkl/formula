@@ -13,6 +13,7 @@ enum {
     LINUX_MMAP = 9,
     LINUX_MPROTECT = 10,
     LINUX_MUNMAP = 11,
+    LINUX_MKDIR = 83,
     LINUX_GETDENTS64 = 217,
     LINUX_CLOCK_GETTIME = 228,
     LINUX_EXIT_GROUP = 231,
@@ -83,6 +84,34 @@ bool system_file_read(Arena *arena, Text path, Text *content) {
     system_call(LINUX_CLOSE, file, 0, 0, 0, 0, 0);
     *content = (Text){bytes, (u64)size};
     return true;
+}
+
+bool system_file_write(Text path, Text content, bool executable) {
+    char name[4096];
+    bool result = path.count < sizeof(name);
+    if (result) {
+        memcpy(name, path.bytes, path.count);
+        name[path.count] = 0;
+        // The folders of the path, from the first: an existing one is no fault.
+        for (u64 i = 1; i < path.count; i++) {
+            if (name[i] == '/') {
+                name[i] = 0;
+                system_call(LINUX_MKDIR, (i64)name, 0755, 0, 0, 0, 0);
+                name[i] = '/';
+            }
+        }
+        // O_WRONLY | O_CREAT | O_TRUNC
+        i64 file = system_call(LINUX_OPEN, (i64)name, 0x1 | 0x40 | 0x200, executable ? 0755 : 0644, 0, 0, 0);
+        result = file >= 0;
+        u64 done = 0;
+        while (result && done < content.count) {
+            i64 count = system_call(LINUX_WRITE, file, (i64)(content.bytes + done), (i64)(content.count - done), 0, 0, 0);
+            if (count > 0) done += (u64)count;
+            else if (count != -4) result = false;
+        }
+        if (file >= 0) system_call(LINUX_CLOSE, file, 0, 0, 0, 0, 0);
+    }
+    return result;
 }
 
 bool system_folder_list(Arena *arena, Text path, Text **names, u32 *count) {

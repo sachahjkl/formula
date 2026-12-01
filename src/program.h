@@ -104,6 +104,18 @@ typedef enum Builtin {
     BUILTIN_CPUID,
     BUILTIN_TRAP,
     BUILTIN_DEBUG_TRAP,
+    BUILTIN_SYSCALL,
+    // base:compiler: run by the interpreter only
+    BUILTIN_HOST_WORKSPACE_CREATE,
+    BUILTIN_HOST_WORKSPACE_COMPILE,
+    BUILTIN_HOST_OUTPUT_IMAGE,
+    BUILTIN_HOST_OUTPUT_REBASES,
+    BUILTIN_HOST_PROCEDURE_PLACE,
+    BUILTIN_HOST_RODATA_START,
+    BUILTIN_HOST_DATA_START,
+    BUILTIN_HOST_CONTEXT_PLACE,
+    BUILTIN_HOST_BYTES_NEW,
+    BUILTIN_HOST_OUTPUT_WRITE,
     BUILTIN_SIMD_ADD,
     BUILTIN_SIMD_SUB,
     BUILTIN_SIMD_MUL,
@@ -269,7 +281,7 @@ bool generate(Arena *arena, Program *program);
 
 // Loads the root (a file or the folder of a source module) and its imports,
 // checks and generates. Diagnostics go to the output.
-bool compile(Arena *arena, Text root, const Collections *collections, Output *diagnostics, Program *program);
+bool compile(Arena *arena, Text root, const Compile_Options *options, Output *diagnostics, Program *program);
 
 // A name, or module.name: node_entities of the node holds the named entity.
 static inline bool node_names_entity(Program *program, u32 node) {

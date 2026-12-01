@@ -1084,6 +1084,15 @@ static Operand check_intrinsic(Checker *c, u32 node, Builtin builtin) {
         }
         break;
     }
+    case BUILTIN_SYSCALL:
+        // syscall(number, arguments...): the system call of Linux, up to 6 arguments.
+        if (count < 1 || count > 7) {
+            error_at(c, node, "syscall takes a number and up to 6 arguments");
+        } else {
+            for (u32 i = 0; i < count; i++) check_value_of_type(c, items[i], TYPE_UINTPTR, "an argument of a system call has the type");
+            result = value_operand(TYPE_UINTPTR);
+        }
+        break;
     case BUILTIN_TRAP:
     case BUILTIN_DEBUG_TRAP:
         if (count != 0) error_at(c, node, "a trap takes no argument");
@@ -1211,6 +1220,46 @@ static Operand check_vector_intrinsic(Checker *c, u32 node, Builtin builtin) {
     return result;
 }
 
+// The procedures of base:compiler: their parameters and their result, by
+// a small code of types: i int, s string, b bool, u []u8, w []u32, v nothing.
+static Operand check_host(Checker *c, u32 node, Builtin builtin) {
+    Source *s = c->source;
+    Types *types = c->types;
+    static const char *const signatures[] = {
+        "i",     // workspace_create() -> int
+        "isb",   // workspace_compile(w, root) -> bool
+        "iu",    // output_image(w) -> []u8
+        "iw",    // output_rebases(w) -> []u32
+        "isi",   // procedure_place(w, name) -> int
+        "ii",    // output_rodata_start(w) -> int
+        "ii",    // output_data_start(w) -> int
+        "ii",    // output_context_place(w) -> int
+        "iu",    // bytes_new(count) -> []u8
+        "subb",  // output_write(name, bytes, executable) -> bool
+    };
+    const char *signature = signatures[builtin - BUILTIN_HOST_WORKSPACE_CREATE];
+    u32 length = 0;
+    while (signature[length] != 0) length++;
+    u32 arguments = s->node_b[node];
+    u32 count = list_count(s, arguments);
+    Operand result = invalid();
+    u32 kinds[8];
+    for (u32 i = 0; i < length; i++) {
+        char code = signature[i];
+        kinds[i] = code == 'i' ? TYPE_INT : code == 's' ? TYPE_STRING : code == 'b' ? TYPE_BOOL : code == 'u' ? type_slice(types, TYPE_U8) : type_slice(types, TYPE_U32);
+    }
+    if (count != length - 1) {
+        error_at(c, node, "this procedure of base:compiler takes another count of arguments");
+    } else {
+        bool ok = true;
+        for (u32 i = 0; i < count; i++) {
+            if (check_value_of_type(c, list_items(s, arguments)[i], kinds[i], "the argument has the type").mode == MODE_INVALID) ok = false;
+        }
+        if (ok) result = value_operand(kinds[length - 1]);
+    }
+    return result;
+}
+
 static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected) {
     Source *s = c->source;
     Types *types = c->types;
@@ -1224,8 +1273,20 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
     case BUILTIN_ATOMIC_AND: case BUILTIN_ATOMIC_OR: case BUILTIN_ATOMIC_XOR: case BUILTIN_ATOMIC_NAND:
     case BUILTIN_ATOMIC_EXCHANGE: case BUILTIN_ATOMIC_CAS: case BUILTIN_ATOMIC_THREAD_FENCE: case BUILTIN_ATOMIC_SIGNAL_FENCE:
     case BUILTIN_VOLATILE_LOAD: case BUILTIN_VOLATILE_STORE: case BUILTIN_READ_CYCLE_COUNTER: case BUILTIN_CPUID:
-    case BUILTIN_TRAP: case BUILTIN_DEBUG_TRAP:
+    case BUILTIN_TRAP: case BUILTIN_DEBUG_TRAP: case BUILTIN_SYSCALL:
         result = check_intrinsic(c, node, builtin);
+        break;
+    case BUILTIN_HOST_WORKSPACE_CREATE:
+    case BUILTIN_HOST_WORKSPACE_COMPILE:
+    case BUILTIN_HOST_OUTPUT_IMAGE:
+    case BUILTIN_HOST_OUTPUT_REBASES:
+    case BUILTIN_HOST_PROCEDURE_PLACE:
+    case BUILTIN_HOST_RODATA_START:
+    case BUILTIN_HOST_DATA_START:
+    case BUILTIN_HOST_CONTEXT_PLACE:
+    case BUILTIN_HOST_BYTES_NEW:
+    case BUILTIN_HOST_OUTPUT_WRITE:
+        result = check_host(c, node, builtin);
         break;
     case BUILTIN_SIMD_ADD: case BUILTIN_SIMD_SUB: case BUILTIN_SIMD_MUL: case BUILTIN_SIMD_DIV: case BUILTIN_SIMD_REM:
     case BUILTIN_SIMD_AND: case BUILTIN_SIMD_OR: case BUILTIN_SIMD_XOR: case BUILTIN_SIMD_AND_NOT: case BUILTIN_SIMD_SHL:

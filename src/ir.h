@@ -59,6 +59,8 @@ typedef enum Ir_Op {
     IR_CYCLES,        // rdtsc
     IR_CPUID,         // a: eax; b: ecx; the results eax, ebx, ecx, edx
     IR_BREAKPOINT,    // int3
+    IR_SYSCALL,       // c: list of the number then up to 6 arguments; the result of rax
+    IR_HOST,          // a: the builtin of base:compiler; c: list of arguments. The interpreter only
 } Ir_Op;
 
 // The kinds of IR_ATOMIC. Each one but STORE gives the value before it.

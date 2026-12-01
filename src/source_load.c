@@ -71,7 +71,7 @@ static u32 module_add(Source *source, Text path, bool intrinsic) {
         if (source->module_count == MODULE_MOST) fault_stop(__FILE__, __LINE__, "the source modules passed their bound");
         source->module_count++;
         source->module_paths[result] = path;
-        source->module_names[result] = intrinsic ? TEXT("intrinsics") : (Text){NULL, 0};
+        source->module_names[result] = !intrinsic ? (Text){NULL, 0} : text_equal(path, TEXT("base:compiler")) ? TEXT("compiler") : TEXT("intrinsics");
         source->module_intrinsic[result] = intrinsic;
     }
     return result;
@@ -111,6 +111,9 @@ static bool import_resolve(Arena *arena, Source *source, u32 file, u32 node, u32
         Text rest = {path.bytes + colon + 1, path.count - colon - 1};
         if (text_equal(collection, TEXT("base")) && text_equal(rest, TEXT("intrinsics"))) {
             *module = module_add(source, TEXT("base:intrinsics"), true);
+        } else if (text_equal(collection, TEXT("base")) && text_equal(rest, TEXT("compiler"))) {
+            // The procedures of the build program: the interpreter runs them.
+            *module = module_add(source, TEXT("base:compiler"), true);
         } else {
             u32 found = COLLECTION_MOST;
             for (u32 i = 0; i < source->collections.count; i++) {

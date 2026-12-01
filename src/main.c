@@ -27,7 +27,8 @@ static int usage(void) {
              "       formula code <file>\n"
              "       formula measure <file>\n"
              "       formula ir <file> [procedure]\n"
-             "options: --collection name=folder (before the command)\n");
+             "       formula build <file>: runs the build program of the file\n"
+             "options, before the command: --collection name=folder, --out folder (the outputs of build)\n");
     return 2;
 }
 
@@ -45,11 +46,11 @@ static bool integer_argument(Text text, i64 *value) {
     return result;
 }
 
-// The collections of the command line: --collection name=folder.
-static Collections command_collections;
+// The options of the command line: --collection name=folder, --out folder.
+static Compile_Options command_options;
 
 static bool program_read(Arena *arena, Text path, Program *program) {
-    bool result = compile(arena, path, &command_collections, &standard_error, program);
+    bool result = compile(arena, path, &command_options, &standard_error, program);
     return result;
 }
 
@@ -181,6 +182,20 @@ static int command_ir(Arena *arena, int count, Text *arguments) {
     return result;
 }
 
+// The build program of a file runs during its compile: its #run writes the
+// outputs into the folder of --out, "build/out" when none is given.
+static int command_build(Arena *arena, int count, Text *arguments) {
+    int result = 1;
+    Program program;
+    if (count != 1) {
+        result = usage();
+    } else {
+        if (command_options.output_folder.count == 0) command_options.output_folder = TEXT("build/out");
+        if (program_read(arena, arguments[0], &program)) result = 0;
+    }
+    return result;
+}
+
 int formula_main(int argument_count, char **argument_values) {
     int result = 2;
     static Thread_Context main_thread;
@@ -193,13 +208,16 @@ int formula_main(int argument_count, char **argument_values) {
             Text value = text_of_c(argument_values[++i]);
             u64 equal = 0;
             while (equal < value.count && value.bytes[equal] != '=') equal++;
-            if (equal == value.count || equal == 0 || command_collections.count == COLLECTION_MOST) {
+            Collections *collections = &command_options.collections;
+            if (equal == value.count || equal == 0 || collections->count == COLLECTION_MOST) {
                 options_ok = false;
             } else {
-                command_collections.names[command_collections.count] = (Text){value.bytes, equal};
-                command_collections.paths[command_collections.count] = (Text){value.bytes + equal + 1, value.count - equal - 1};
-                command_collections.count++;
+                collections->names[collections->count] = (Text){value.bytes, equal};
+                collections->paths[collections->count] = (Text){value.bytes + equal + 1, value.count - equal - 1};
+                collections->count++;
             }
+        } else if (count == 0 && text_equal(argument, TEXT("--out")) && i + 1 < argument_count) {
+            command_options.output_folder = text_of_c(argument_values[++i]);
         } else {
             arguments[count++] = argument;
         }
@@ -216,6 +234,7 @@ int formula_main(int argument_count, char **argument_values) {
         else if (text_equal(arguments[0], TEXT("measure"))) result = command_measure(&arena, count - 1, arguments + 1);
         else if (text_equal(arguments[0], TEXT("code"))) result = command_code(&arena, count - 1, arguments + 1);
         else if (text_equal(arguments[0], TEXT("ir"))) result = command_ir(&arena, count - 1, arguments + 1);
+        else if (text_equal(arguments[0], TEXT("build"))) result = command_build(&arena, count - 1, arguments + 1);
         else result = usage();
     }
     output_flush(&standard_output);

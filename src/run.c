@@ -4,10 +4,20 @@
 #include "checker.h"
 #include "data.h"
 #include "ir.h"
+#include "system.h"
 
 #define RUN_DEPTH_MOST 1024
 #define RUN_STEPS_MOST ((u64)1 << 32)
 #define RUN_MEMORY_MOST ((u64)1 << 32)
+#define VIRTUAL_HEAP ((u64)5 << 32)
+#define WORKSPACE_MOST 16
+
+// A compile that a build program makes: its own arena and program.
+typedef struct Workspace {
+    Arena arena;
+    Program *program;
+    bool compiled;
+} Workspace;
 
 typedef struct Interpreter {
     Checker *checker;
@@ -22,6 +32,9 @@ typedef struct Interpreter {
     u32 depth;
     const char *fault;   // NULL, or why the run stopped
     u32 fault_procedure; // where it stopped
+    Arena heap;          // the memory that procedures of base:compiler give, at VIRTUAL_HEAP
+    Workspace workspaces[WORKSPACE_MOST];
+    u32 workspace_count;
 } Interpreter;
 
 static void fault(Interpreter *in, const char *what, u32 procedure) {
@@ -49,8 +62,160 @@ static u8 *memory_at(Interpreter *in, u64 address, u64 size, bool write, u32 pro
             in->data_copied = program->data.used;
         }
         result = in->data.base + (address - VIRTUAL_DATA);
+    } else if (address >= VIRTUAL_HEAP && address - VIRTUAL_HEAP + size <= in->heap.used) {
+        result = in->heap.base + (address - VIRTUAL_HEAP);
     } else {
         fault(in, address < 4096 ? "a read or a write through nil" : "a read or a write outside the memory of the run", procedure);
+    }
+    return result;
+}
+
+// Bytes on the heap of the run, and the address of a slice of them: its
+// header is on the heap too.
+static u64 heap_slice(Interpreter *in, const void *bytes, u64 count, u64 element_size) {
+    u8 *data = arena_push(&in->heap, count * element_size + 1, 16);
+    if (bytes != NULL && count > 0) memcpy(data, bytes, count * element_size);
+    u64 header[2] = {VIRTUAL_HEAP + (u64)(data - in->heap.base), count};
+    u8 *at = arena_push(&in->heap, 16, 8);
+    memcpy(at, header, 16);
+    return VIRTUAL_HEAP + (u64)(at - in->heap.base);
+}
+
+// A string or a slice of the run: its bytes in the memory of the compiler.
+static bool run_bytes(Interpreter *in, u64 header, u64 element_size, Text *bytes, u32 procedure) {
+    u8 *at = memory_at(in, header, 16, false, procedure);
+    bool result = at != NULL;
+    if (result) {
+        u64 data;
+        u64 count;
+        memcpy(&data, at, 8);
+        memcpy(&count, at + 8, 8);
+        u8 *from = count > 0 ? memory_at(in, data, count * element_size, false, procedure) : NULL;
+        result = count == 0 || from != NULL;
+        *bytes = (Text){from, count * element_size};
+    }
+    return result;
+}
+
+// A name inside a folder: not absolute, no "..".
+static bool name_inside(Text name) {
+    bool result = name.count > 0 && name.bytes[0] != '/';
+    for (u64 i = 0; i + 1 < name.count && result; i++) {
+        if (name.bytes[i] == '.' && name.bytes[i + 1] == '.') result = false;
+    }
+    return result;
+}
+
+static Text text_join(Arena *arena, Text a, Text b) {
+    u8 *bytes = arena_push(arena, a.count + 1 + b.count, 1);
+    memcpy(bytes, a.bytes, a.count);
+    bytes[a.count] = '/';
+    memcpy(bytes + a.count + 1, b.bytes, b.count);
+    Text result = {bytes, a.count + 1 + b.count};
+    return result;
+}
+
+static Workspace *workspace_of(Interpreter *in, i64 index, u32 procedure, bool compiled) {
+    Workspace *result = NULL;
+    if (index < 0 || index >= (i64)in->workspace_count) fault(in, "this workspace does not exist", procedure);
+    else if (compiled && !in->workspaces[index].compiled) fault(in, "this workspace has no compiled output", procedure);
+    else result = &in->workspaces[index];
+    return result;
+}
+
+// The procedures of base:compiler. Their values are the words of the IR:
+// an integer, or the address of a string or a slice.
+static i64 host_call(Interpreter *in, Builtin builtin, const i64 *arguments, u32 procedure) {
+    Program *outer = in->program;
+    i64 result = 0;
+    Text name;
+    switch (builtin) {
+    case BUILTIN_HOST_WORKSPACE_CREATE:
+        if (in->workspace_count == WORKSPACE_MOST) {
+            fault(in, "a build makes 16 workspaces at most", procedure);
+        } else {
+            Workspace *w = &in->workspaces[in->workspace_count];
+            if (!arena_create(&w->arena, (u64)1 << 36)) fault_stop(__FILE__, __LINE__, "the system refused the memory of a workspace");
+            w->program = ARENA_PUSH_ARRAY(&w->arena, Program, 1);
+            result = in->workspace_count++;
+        }
+        break;
+    case BUILTIN_HOST_WORKSPACE_COMPILE: {
+        Workspace *w = workspace_of(in, arguments[0], procedure, false);
+        if (w != NULL && run_bytes(in, (u64)arguments[1], 1, &name, procedure)) {
+            // The root is a name in the folder of the root of the build.
+            Text base = outer->source.module_paths[0];
+            u64 slash = base.count;
+            while (slash > 0 && base.bytes[slash - 1] != '/') slash--;
+            Text folder = slash > 0 ? (Text){base.bytes, slash - 1} : TEXT(".");
+            if (!name_inside(name)) {
+                fault(in, "the root of a workspace is a name inside the folder of the build", procedure);
+            } else {
+                Text root = text_join(&w->arena, folder, name);
+                // A workspace has the collections of the build, and writes no output itself.
+                Compile_Options options = {0};
+                options.collections = outer->source.collections;
+                w->compiled = compile(&w->arena, root, &options, outer->source.diagnostics, w->program);
+                result = w->compiled ? 1 : 0;
+            }
+        }
+        break;
+    }
+    case BUILTIN_HOST_OUTPUT_IMAGE: {
+        Workspace *w = workspace_of(in, arguments[0], procedure, true);
+        if (w != NULL) result = (i64)heap_slice(in, w->program->image, w->program->image_size, 1);
+        break;
+    }
+    case BUILTIN_HOST_OUTPUT_REBASES: {
+        Workspace *w = workspace_of(in, arguments[0], procedure, true);
+        if (w != NULL) result = (i64)heap_slice(in, w->program->rebases.items, w->program->rebases.count, 4);
+        break;
+    }
+    case BUILTIN_HOST_PROCEDURE_PLACE: {
+        Workspace *w = workspace_of(in, arguments[0], procedure, true);
+        result = -1;
+        if (w != NULL && run_bytes(in, (u64)arguments[1], 1, &name, procedure)) {
+            u32 found = procedure_find(w->program, name);
+            if (found != NO_PROCEDURE) result = w->program->code_starts[found];
+        }
+        break;
+    }
+    case BUILTIN_HOST_RODATA_START:
+    case BUILTIN_HOST_DATA_START:
+    case BUILTIN_HOST_CONTEXT_PLACE: {
+        Workspace *w = workspace_of(in, arguments[0], procedure, true);
+        if (w != NULL) {
+            Program *p = w->program;
+            if (builtin == BUILTIN_HOST_RODATA_START) result = (i64)p->rodata_start;
+            else if (builtin == BUILTIN_HOST_DATA_START) result = (i64)p->data_start;
+            else result = (i64)(p->rodata_start + p->context_default_offset);
+        }
+        break;
+    }
+    case BUILTIN_HOST_BYTES_NEW:
+        if (arguments[0] < 0 || arguments[0] > ((i64)1 << 32)) fault(in, "bytes_new takes a count from 0 to 4 GiB", procedure);
+        else result = (i64)heap_slice(in, NULL, (u64)arguments[0], 1);
+        break;
+    case BUILTIN_HOST_OUTPUT_WRITE: {
+        Text bytes;
+        Text folder = outer->source.output_folder;
+        if (folder.count == 0) {
+            fault(in, "this compile has no output folder: formula build gives one", procedure);
+        } else if (run_bytes(in, (u64)arguments[0], 1, &name, procedure) && run_bytes(in, (u64)arguments[1], 1, &bytes, procedure)) {
+            if (!name_inside(name)) {
+                fault(in, "an output is a name inside the output folder", procedure);
+            } else {
+                Temp scratch = scratch_begin(NULL, 0);
+                Text path = text_join(scratch.arena, folder, name);
+                result = system_file_write(path, bytes, arguments[2] != 0) ? 1 : 0;
+                scratch_end(scratch);
+            }
+        }
+        break;
+    }
+    default:
+        fault(in, "this procedure of base:compiler does not exist", procedure);
+        break;
     }
     return result;
 }
@@ -421,6 +586,14 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
             case IR_CYCLES: fault(in, "read_cycle_counter at compile time: the output must not depend on the time", procedure); break;
             case IR_CPUID: fault(in, "x86_cpuid at compile time: the output must not depend on the host", procedure); break;
             case IR_BREAKPOINT: fault(in, "a debug trap", procedure); break;
+            case IR_SYSCALL: fault(in, "a system call at compile time: the output must not depend on the host", procedure); break;
+            case IR_HOST: {
+                i64 passed[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                u32 list = ir->c[v];
+                for (u32 i = 0; i < ir->extra.items[list] && i < 8; i++) passed[i] = values[ir->extra.items[list + 1 + i]];
+                values[v] = host_call(in, (Builtin)a, passed, procedure);
+                break;
+            }
             case IR_SET_CONTEXT: in->context = (u64)x; break;
             }
         }
@@ -450,7 +623,8 @@ static Interpreter *interpreter_of(Checker *c) {
         Interpreter *in = ARENA_PUSH_ARRAY(c->arena, Interpreter, 1);
         in->checker = c;
         in->program = c->program;
-        if (!arena_create(&in->arena, (u64)1 << 36) || !arena_create(&in->memory, RUN_MEMORY_MOST + ((u64)1 << 20)) || !arena_create(&in->data, VIRTUAL_SECTION_SIZE)) {
+        if (!arena_create(&in->arena, (u64)1 << 36) || !arena_create(&in->memory, RUN_MEMORY_MOST + ((u64)1 << 20)) || !arena_create(&in->data, VIRTUAL_SECTION_SIZE) ||
+            !arena_create(&in->heap, VIRTUAL_SECTION_SIZE)) {
             fault_stop(__FILE__, __LINE__, "the system refused to reserve the memory of the interpreter");
         }
         in->irs = ARENA_PUSH_ARRAY(&in->arena, Ir *, c->program->procedure_capacity);
@@ -465,6 +639,11 @@ void interpreter_destroy(Checker *c) {
         arena_destroy(&in->arena);
         arena_destroy(&in->memory);
         arena_destroy(&in->data);
+        arena_destroy(&in->heap);
+        for (u32 i = 0; i < in->workspace_count; i++) {
+            source_destroy(&in->workspaces[i].program->source);
+            arena_destroy(&in->workspaces[i].arena);
+        }
     }
 }
 

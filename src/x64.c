@@ -737,6 +737,33 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     case IR_BREAKPOINT:
         emit(e, 0xCC);
         break;
+    case IR_HOST:
+        // A procedure of base:compiler in a program: it exists at compile time only.
+        emit(e, 0x0F);
+        emit(e, 0x0B);
+        break;
+    case IR_SYSCALL: {
+        // Each value is read from its place before any register of the call
+        // is written: through the stack, then into rax, rdi, rsi, rdx, r10,
+        // r8 and r9. The kernel writes rax, rcx and r11, which hold no value.
+        static const u8 registers[7] = {RAX, RDI, RSI, RDX, R10, R8, R9};
+        u32 list = ir->c[v];
+        u32 count = ir->extra.items[list];
+        for (u32 i = 0; i < count; i++) {
+            load_value(g, R11, ir->extra.items[list + 1 + i]);
+            emit(e, 0x41);
+            emit(e, 0x53); // push r11
+        }
+        for (u32 i = count; i > 0; i--) {
+            u8 reg = registers[i - 1];
+            if (reg >= 8) emit(e, 0x41);
+            emit(e, (u8)(0x58 | (reg & 7))); // pop
+        }
+        emit(e, 0x0F);
+        emit(e, 0x05); // syscall
+        store_value(g, v, RAX);
+        break;
+    }
     case IR_SET_CONTEXT:
         load_value(g, R15, ir->a[v]);
         break;
@@ -1084,7 +1111,7 @@ static bool has_location(Ir *ir, u32 v) {
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; operands_[2] = (ir)->c[v]; break;    \
         case IR_CPUID: operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; break;                     \
         case IR_RESULT: operands_[0] = (ir)->a[v]; break;                                              \
-        case IR_CALL: case IR_RETURN: list_ = (ir)->c[v]; break;                                       \
+        case IR_CALL: case IR_RETURN: case IR_SYSCALL: case IR_HOST: list_ = (ir)->c[v]; break;       \
         case IR_CALL_INDIRECT: operands_[0] = (ir)->a[v]; list_ = (ir)->c[v]; break;                    \
         default: break;                                                                                \
         }                                                                                              \

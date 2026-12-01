@@ -41,6 +41,11 @@ The tests of the backend run its code with no file. The test harness of the comp
 - **It stays.** It is the fastest way to test the backend: no file, no process.
 - **It is Linux code of the tests only**: `runner_linux.c`.
 
+## The first executable
+
+- **A build program writes it.** `library/elf/elf.fm` is formula code: it takes the image of a workspace from `base:compiler`, applies its rebases at the fixed address `0x401000`, and writes a static executable of Linux with three segments (code, constant data, data) and a stub. The stub aligns the stack, puts the address of the default context in `r15`, calls the entry and exits with its result. `examples/hello` is the test: the compilers built by clang and by chibicc write the same bytes, and the program prints its line.
+- **It is not yet the ELF wrapper of a module.** The wrapper of this file needs the module writer of modus, translated; until then, an executable is the image itself. The system calls come through `intrinsics.syscall`.
+
 ## Refused forms
 
 - **A writer of the module format in the C of the compiler.** A second writer. A check that compares its bytes with the bytes of the writer of modus finds a drift, but the drift then exists. The writer of modus run by the build program cannot drift: it is the same source.

@@ -147,11 +147,11 @@ static void test_file(Test_File *t, Arena *arena, Text text) {
     diagnostics->stream = -1;
     Program program;
     // The folder of the tests is the collection "tests", for the imports.
-    Collections collections = {0};
-    collections.names[0] = TEXT("tests");
-    collections.paths[0] = t->folder;
-    collections.count = 1;
-    bool compiled = compile(arena, t->path, &collections, diagnostics, &program);
+    Compile_Options options = {0};
+    options.collections.names[0] = TEXT("tests");
+    options.collections.paths[0] = t->folder;
+    options.collections.count = 1;
+    bool compiled = compile(arena, t->path, &options, diagnostics, &program);
     Text said = {diagnostics->bytes, diagnostics->count};
 
     bool expects_error = false;

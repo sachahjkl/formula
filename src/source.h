@@ -136,6 +136,13 @@ typedef struct Collections {
     u32 count;
 } Collections;
 
+// What a compile takes besides its root: the folders of its collections,
+// and the folder where its build program writes its outputs (none: empty).
+typedef struct Compile_Options {
+    Collections collections;
+    Text output_folder;
+} Compile_Options;
+
 // The source modules and the files of one compile. The texts of the files
 // are one after the other in one range of memory, each with 64 zero bytes
 // after it, and the tokens and the nodes of all files share their arrays:
@@ -183,6 +190,7 @@ typedef struct Source {
     bool module_intrinsic[MODULE_MOST];
 
     u32 prelude_module;     // the module of the declarations that each compile has
+    Text output_folder;     // where compiler.output_write writes; empty: no output
     Collections collections;
     u32 error_count;
     Output *diagnostics;
