@@ -499,7 +499,7 @@ static u32 binary_value(Lowerer *l, Ir_Op op, Ir_Type type, u32 a, u32 b, bool i
 
 // An entity of the body; a @(static) variable lives in data, as a global.
 static bool entity_is_local(Lowerer *l, u32 entity) {
-    return entity >= l->entity_first && entity < l->entity_end && !(l->program->entities.flags[entity] & ENTITY_GLOBAL);
+    return entity >= l->entity_first && entity < l->entity_end && !(l->program->entities.flags[entity] & (ENTITY_GLOBAL | ENTITY_ALIAS));
 }
 
 static u32 data_address(Lowerer *l, Section section, u64 offset) {
@@ -1799,7 +1799,20 @@ static u32 lower_address(Lowerer *l, u32 node) {
     case NODE_NAME: {
         u32 entity = program->node_entities[node];
         Entity_Kind kind = (Entity_Kind)program->entities.kinds[entity];
-        if (entity_is_local(l, entity) && l->entity_slots[entity - l->entity_first] != 0) {
+        if (program->entities.flags[entity] & ENTITY_ALIAS) {
+            // A field that using names: the record of its variable, then the field.
+            u32 base = program->entities.value_indexes[entity];
+            u32 base_type = program->entities.types[base];
+            u32 holder;
+            if (entity_is_local(l, base)) {
+                holder = local_read(l, base);
+            } else {
+                Section section = (program->entities.flags[base] & ENTITY_RODATA) ? SECTION_RODATA : SECTION_DATA;
+                u32 place = data_address(l, section, data_global(program, base));
+                holder = load_from(l, place, base_type);
+            }
+            result = address_add(l, holder, types->field_offsets[program->entities.constants[entity]]);
+        } else if (entity_is_local(l, entity) && l->entity_slots[entity - l->entity_first] != 0) {
             result = l->entity_slots[entity - l->entity_first] - 1;
         } else if (kind == ENTITY_VARIABLE && (program->entities.flags[entity] & ENTITY_GLOBAL)) {
             Section section = (program->entities.flags[entity] & ENTITY_RODATA) ? SECTION_RODATA : SECTION_DATA;
@@ -3272,6 +3285,7 @@ static void lower_statement(Lowerer *l, u32 node) {
         l->defers[l->defer_count++] = s->node_a[node];
         break;
     case NODE_PUSH_CONTEXT: lower_push_context(l, node); break;
+    case NODE_USING: break; // Its names are fields of their variable: nothing runs.
     case NODE_RETURN: lower_return(l, node); break;
     case NODE_BRANCH: lower_branch(l, node); break;
     case NODE_TAGGED: lower_statement(l, s->node_a[node]); break;

@@ -40,6 +40,7 @@ enum {
     ENTITY_EXPORT = 1024,          // @(export): an export of the module
     ENTITY_REQUIRE_RESULTS = 2048, // @(require_results): a call uses its results
     ENTITY_RODATA = 4096,          // @(rodata): a variable of the file in constant data
+    ENTITY_ALIAS = 8192,           // a field that using names: value_indexes holds the variable, constants the field
 };
 
 // The facts of the nodes of one procedure checked as an instance: one body

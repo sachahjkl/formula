@@ -28,6 +28,44 @@ static u32 local_variable(Checker *c, Text name, u32 node, u32 type) {
     return result;
 }
 
+// using x: each field of the record of x, or of the record that x points
+// to, becomes a name of the scope that stands for x.field.
+static void using_declare(Checker *c, u32 base, u32 node) {
+    Types *types = c->types;
+    Entities *e = &c->program->entities;
+    u32 type = e->types[base];
+    if (types->kinds[type] == KIND_POINTER) type = types->elements[type];
+    if (types->kinds[type] != KIND_STRUCT) {
+        error_with_type(c, node, "using takes a record or a pointer to a record, not", e->types[base]);
+    } else {
+        for (u32 i = 0; i < types->field_counts[type]; i++) {
+            u32 field = types->field_firsts[type] + i;
+            u32 alias = local_variable(c, types->field_names[field], node, types->field_types[field]);
+            e->flags[alias] |= ENTITY_ALIAS;
+            e->value_indexes[alias] = base;
+            e->constants[alias] = field;
+            scope_declare_local(c, alias, node);
+        }
+    }
+}
+
+static void check_using(Checker *c, u32 node) {
+    Source *s = c->source;
+    u32 list = s->node_a[node];
+    for (u32 i = 0; i < list_count(s, list); i++) {
+        u32 item = list_items(s, list)[i];
+        Operand operand = check_expression(c, item, TYPE_INVALID);
+        u32 entity = node_names_entity(c->program, item) ? c->program->node_entities[item] : 0;
+        if (operand.mode == MODE_INVALID) {
+            // A diagnostic exists.
+        } else if (entity == 0 || c->program->entities.kinds[entity] != ENTITY_VARIABLE) {
+            error_at(c, item, "using takes the name of a variable");
+        } else {
+            using_declare(c, entity, item);
+        }
+    }
+}
+
 // A local declaration: constants and types resolve as at the level of the
 // file; variables take their values here, then their names.
 static void check_local_declaration(Checker *c, u32 node) {
@@ -728,7 +766,7 @@ void check_statement(Checker *c, u32 node) {
     case NODE_RETURN: check_return(c, node); break;
     case NODE_BRANCH: check_branch(c, node); break;
     case NODE_TAGGED: check_statement(c, s->node_a[node]); break;
-    case NODE_USING: error_at(c, node, "using comes with records in this compiler"); break;
+    case NODE_USING: check_using(c, node); break;
     case NODE_PUSH_CONTEXT: check_push_context(c, node); break;
     default: error_at(c, node, "this statement comes with a later layer of the compiler"); break;
     }
@@ -781,6 +819,7 @@ static void check_body(Checker *c, u32 procedure) {
             program->entities.flags[entity] |= i < types->field_counts[type] ? ENTITY_PARAMETER : ENTITY_RESULT;
             program->entities.value_indexes[entity] = i;
             scope_declare_local(c, entity, type_node);
+            if (types->field_flags[first + i] & FIELD_USING) using_declare(c, entity, type_node);
         }
     }
     check_statement_list(c, s->node_a[body]);
