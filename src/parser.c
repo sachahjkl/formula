@@ -1724,6 +1724,65 @@ static void declarations_parse_chunked(Parser *p, u32 file) {
     }
 }
 
+// The words of a #+build tag that name the target: its system, in lower
+// case as Odin writes them, and its processor.
+static bool target_word(Source *source, Text word) {
+    Text system = target_system(source);
+    bool result = word.count == system.count && word.count > 0;
+    for (u64 i = 0; i < word.count && result; i++) {
+        u8 a = word.bytes[i];
+        u8 b = system.bytes[i];
+        if (b >= 'A' && b <= 'Z') b = (u8)(b + 32);
+        if (a != b) result = false;
+    }
+    if (text_equal(word, TEXT("amd64"))) result = true;
+    return result;
+}
+
+// Whether a #+build tag holds for the target, as in Odin: the alternatives
+// apart by ',', the words of one all hold, '!' denies a word.
+static bool build_tag_holds(Source *source, Text tag) {
+    bool result = false;
+    u64 at = 0;
+    while (at < tag.count && !result) {
+        bool all = true;
+        bool any_word = false;
+        while (at < tag.count && tag.bytes[at] != ',') {
+            while (at < tag.count && (tag.bytes[at] == ' ' || tag.bytes[at] == '\t' || tag.bytes[at] == '\r')) at++;
+            u64 start = at;
+            while (at < tag.count && tag.bytes[at] != ' ' && tag.bytes[at] != '\t' && tag.bytes[at] != '\r' && tag.bytes[at] != ',') at++;
+            if (at > start) {
+                bool negated = tag.bytes[start] == '!';
+                Text word = {tag.bytes + start + (negated ? 1 : 0), at - start - (negated ? 1 : 0)};
+                bool holds = target_word(source, word);
+                if (holds == negated) all = false;
+                any_word = true;
+            }
+        }
+        if (at < tag.count) at++;
+        if (all && any_word) result = true;
+    }
+    return result;
+}
+
+// The tags of the file before 'module': whether the file is a part of the
+// compile. Another tag than #+build (#+private) changes nothing yet.
+static bool file_tags_hold(Parser *p) {
+    bool result = true;
+    skip_semicolons(p);
+    while (peek(p) == TOKEN_FILE_TAG) {
+        Text text = token_text(p->source, p->token);
+        Text name = TEXT("#+build");
+        if (text.count >= name.count && memcmp(text.bytes, name.bytes, name.count) == 0) {
+            Text tag = {text.bytes + name.count, text.count - name.count};
+            if (!build_tag_holds(p->source, tag)) result = false;
+        }
+        p->token++;
+        skip_semicolons(p);
+    }
+    return result;
+}
+
 bool parse(Arena *arena, Source *source, u32 file) {
     Parser p = {0};
     p.arena = arena;
@@ -1734,21 +1793,23 @@ bool parse(Arena *arena, Source *source, u32 file) {
     u32_array_push(arena, &source->node_files, source->node_count);
     u32_array_push(arena, &source->node_files, file);
 
-    skip_semicolons(&p);
+    bool included = file_tags_hold(&p);
     // 'module' is a word of the first line only: a name elsewhere, as the
     // package 'module' of modus.
-    if (peek_name(&p, "module")) p.token++;
+    if (!included) {
+        // A file of another target: no declaration.
+    } else if (peek_name(&p, "module")) p.token++;
     else fail(&p, "a file starts with 'module' and the name of its source module");
     u32 name = p.token;
-    expect(&p, TOKEN_NAME, "expected the name of the source module");
-    if (!p.failed) {
+    if (included) expect(&p, TOKEN_NAME, "expected the name of the source module");
+    if (!p.failed && included) {
         Text *known = &source->module_names[source->file_modules[file]];
         Text declared = token_text(source, name);
         if (known->count == 0) *known = declared;
         else if (!text_equal(*known, declared)) fail_at(&p, name, "the files of a source module name one module: another file of this folder names another");
     }
     u32 mark = list_begin(&p);
-    if (!p.failed) declarations_parse_chunked(&p, file);
+    if (!p.failed && included) declarations_parse_chunked(&p, file);
     u32 declarations = list_end(&p, mark);
     source->file_roots[file] = node_add(&p, NODE_FILE, source->file_first_tokens[file], declarations, file);
     bool result = !p.failed;
@@ -1791,17 +1852,19 @@ static void parse_file_job(void *argument, u32 worker, u32 index) {
     p.extra_next = f->extra_start;
     p.extra_limit = f->extra_limit;
     source->file_first_nodes[file] = f->node_start;
-    skip_semicolons(&p);
+    bool included = file_tags_hold(&p);
     // 'module' is a word of the first line only: a name elsewhere, as the
     // package 'module' of modus.
-    if (peek_name(&p, "module")) p.token++;
+    if (!included) {
+        // A file of another target: no declaration.
+    } else if (peek_name(&p, "module")) p.token++;
     else fail(&p, "a file starts with 'module' and the name of its source module");
     u32 name = p.token;
-    expect(&p, TOKEN_NAME, "expected the name of the source module");
+    if (included) expect(&p, TOKEN_NAME, "expected the name of the source module");
     // The name of the module is shared by its files: the join checks it.
-    f->name_token = p.failed ? 0 : name;
+    f->name_token = p.failed || !included ? 0 : name;
     u32 mark = list_begin(&p);
-    if (!p.failed) declarations_parse(&p);
+    if (!p.failed && included) declarations_parse(&p);
     u32 declarations = list_end(&p, mark);
     source->file_roots[file] = node_add(&p, NODE_FILE, source->file_first_tokens[file], declarations, file);
     f->node_end = p.node_next;

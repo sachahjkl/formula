@@ -398,7 +398,16 @@ static Token_Kind operator_at(const u8 *t, u32 *length) {
         if (n == '=') { size = 2; result = TOKEN_NOT_EQUAL; }
         else result = TOKEN_NOT;
         break;
-    case '#': result = TOKEN_HASH; break;
+    case '#':
+        if (n == '+') {
+            // #+build linux: a tag of the file, to the end of its line. The
+            // text ends with zero bytes, so the scan stops.
+            while (t[size] != '\n' && t[size] != 0) size++;
+            result = TOKEN_FILE_TAG;
+        } else {
+            result = TOKEN_HASH;
+        }
+        break;
     case '@': result = TOKEN_AT; break;
     case '$': result = TOKEN_DOLLAR; break;
     case '?': result = TOKEN_QUESTION; break;

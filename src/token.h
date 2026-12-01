@@ -14,6 +14,7 @@
     X(EQUAL, "'='") \
     X(NOT, "'!'") \
     X(HASH, "'#'") \
+    X(FILE_TAG, "a tag of the file, as #+build") \
     X(AT, "'@'") \
     X(DOLLAR, "'$'") \
     X(QUESTION, "'?'") \

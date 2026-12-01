@@ -238,6 +238,8 @@ Text token_text(Source *source, u32 token);
 u32 source_add_file(Arena *arena, Source *source, Text path, Text bytes, u32 module);
 bool lex(Arena *arena, Source *source, u32 file);
 bool parse(Arena *arena, Source *source, u32 file);
+// The system of the target: --define TARGET_OS, Linux by default.
+Text target_system(const Source *source);
 // The files of one source module, from the first one, on the job system:
 // each file lexes into its own buffer and parses into its own ranges, and
 // they join in the order of the files, with the tokens, the nodes and the

@@ -171,13 +171,18 @@ static const char target_head[] =
     "ENDIAN :: Endian.Little\n"
     "OS :: Os.";
 
-static bool target_load(Arena *arena, Source *source, u32 module) {
-    static const char *const systems[] = {"Windows", "Darwin", "Linux", "Essence", "FreeBSD", "OpenBSD", "NetBSD", "Haiku", "WASI", "JS", "Orca", "Freestanding", "Modus"};
-    Text system = TEXT("Linux");
+Text target_system(const Source *source) {
+    Text result = TEXT("Linux");
     const Compile_Options *options = source->options;
     for (u32 i = 0; options != NULL && i < options->define_count; i++) {
-        if (text_equal(options->define_names[i], TEXT("TARGET_OS"))) system = options->define_values[i];
+        if (text_equal(options->define_names[i], TEXT("TARGET_OS"))) result = options->define_values[i];
     }
+    return result;
+}
+
+static bool target_load(Arena *arena, Source *source, u32 module) {
+    static const char *const systems[] = {"Windows", "Darwin", "Linux", "Essence", "FreeBSD", "OpenBSD", "NetBSD", "Haiku", "WASI", "JS", "Orca", "Freestanding", "Modus"};
+    Text system = target_system(source);
     bool known = false;
     for (u32 i = 0; i < sizeof(systems) / sizeof(systems[0]); i++) {
         if (text_equal(system, text_of_c(systems[i]))) known = true;

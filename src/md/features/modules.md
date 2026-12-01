@@ -78,3 +78,8 @@ A module is a function of its key. The cache keeps modules by key, so a build th
 - **The imported module as the default.** It stops inlining and polymorphism at each border, so the code of the system loses speed for no gain.
 - **A cache keyed by the times of the files.** A time says nothing on the content.
 - **A cache folder for each project.** Two projects build the same module twice, with no gain in safety: the key is exact.
+
+## The tags of a file
+
+- **`#+build` as in Odin.** Lines `#+build` before `module` choose whether a file is a part of the compile: the alternatives apart by `,`, the words of one all hold, `!` denies a word. A word is the system of `base:target` in lower case (`linux`, `modus`, `freestanding`) or the processor (`amd64`). A file whose tag does not hold is not parsed: it may hold code of another target. The translated code of modus keeps its tags unchanged.
+- **`#+private` and other tags** are read and change nothing yet.
