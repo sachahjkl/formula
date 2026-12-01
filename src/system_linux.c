@@ -17,7 +17,61 @@ enum {
     LINUX_GETDENTS64 = 217,
     LINUX_CLOCK_GETTIME = 228,
     LINUX_EXIT_GROUP = 231,
+    LINUX_ARCH_PRCTL = 158,
+    LINUX_FUTEX = 202,
+    LINUX_SCHED_GETAFFINITY = 204,
 };
+
+i64 system_thread_clone(i64 flags, u8 *stack_top, volatile u32 *parent_id, volatile u32 *child_id, void *tls, void (*procedure)(void *), void *argument);
+
+enum {
+    // The flags of a thread: one memory, one table of files, one thread group;
+    // its thread pointer; its id at the start, and its clear and wake at its end.
+    CLONE_THREAD_FLAGS = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000 | 0x80000 | 0x100000 | 0x200000,
+    ARCH_SET_FS = 0x1002,
+    FUTEX_WAIT = 0,
+    FUTEX_WAIT_PRIVATE = 128,
+    FUTEX_WAKE_PRIVATE = 129,
+};
+
+bool system_thread_start(System_Thread *thread, void (*procedure)(void *), void *argument, u8 *stack_top, void *thread_pointer) {
+    thread->id = 1;
+    i64 id = system_thread_clone(CLONE_THREAD_FLAGS, stack_top, &thread->id, &thread->id, thread_pointer, procedure, argument);
+    bool result = id > 0;
+    if (!result) thread->id = 0;
+    return result;
+}
+
+void system_thread_join(System_Thread *thread) {
+    // The system writes 0 to the id at the end of the thread and wakes the waiters.
+    u32 id = thread->id;
+    while (id != 0) {
+        system_call(LINUX_FUTEX, (i64)&thread->id, FUTEX_WAIT, id, 0, 0, 0);
+        id = thread->id;
+    }
+}
+
+void system_wait(volatile u32 *address, u32 expected) {
+    system_call(LINUX_FUTEX, (i64)address, FUTEX_WAIT_PRIVATE, expected, 0, 0, 0);
+}
+
+void system_wake(volatile u32 *address, u32 count) {
+    system_call(LINUX_FUTEX, (i64)address, FUTEX_WAKE_PRIVATE, count, 0, 0, 0);
+}
+
+void system_thread_pointer_set(void *pointer) {
+    system_call(LINUX_ARCH_PRCTL, ARCH_SET_FS, (i64)pointer, 0, 0, 0, 0);
+}
+
+u32 system_processor_count(void) {
+    u64 mask[16] = {0};
+    i64 bytes = system_call(LINUX_SCHED_GETAFFINITY, 0, sizeof(mask), (i64)mask, 0, 0, 0);
+    u32 result = 0;
+    for (i64 i = 0; i < bytes / 8 && i < 16; i++) {
+        for (u64 bits = mask[i]; bits != 0; bits &= bits - 1) result++;
+    }
+    return result == 0 ? 1 : result;
+}
 
 enum {
     PROTECTION_READ = 1,

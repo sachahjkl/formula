@@ -183,6 +183,19 @@ test :: proc(release: bool) -> bool {
 			fmt.eprintfln("chibicc (exit code, then output):\n%s", string(b))
 			return false
 		}
+		// The same bytes on 1 thread and on 16 threads in a shuffled order of jobs.
+		schedules := [2][]string{
+			{"build/clang/formula", "--threads", "1", "code", path},
+			{"build/clang/formula", "--threads", "16", "--schedule-seed", fmt.tprint(file_count), "code", path},
+		}
+		for schedule in schedules {
+			state, output := command_to_file(schedule, "build/clang/schedule-output") or_return
+			got := fmt.tprintf("%d\n%s", state.exit_code, string(output))
+			if got != string(a) {
+				fmt.eprintfln("formula: %s: the output of %v differs from the default schedule", path, schedule)
+				return false
+			}
+		}
 	}
 	if file_count == 0 {
 		fmt.eprintln("formula: tests has no .fm file")

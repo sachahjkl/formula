@@ -51,11 +51,15 @@ void temp_end(Temp temp);
 #define SCRATCH_COUNT 2
 
 typedef struct Thread_Context {
+    // The address of the context itself: the thread pointer (fs) of its
+    // thread points here, and scratch_begin reads it through fs:0.
+    struct Thread_Context *self;
     Arena scratch[SCRATCH_COUNT];
 } Thread_Context;
 
 // The compiler has no thread-local storage with no C library: each thread
-// sets its context once, and the main thread uses the first one.
+// has its context as its thread pointer. The main thread selects its own;
+// the job system gives each worker one at its start.
 bool thread_context_create(Thread_Context *context);
 void thread_context_select(Thread_Context *context);
 

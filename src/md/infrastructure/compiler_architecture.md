@@ -133,6 +133,15 @@ The unit, the workspace, the wave, the windows of modification, a run of the int
 - **Threads** come from the system file of each platform: `threads_linux.c` (`clone` with a stack from an arena), `threads_modus.c` (the threads of a process of modus).
 - **Atomics**: compare-and-swap and exchange only, the builtins that chibicc gives (`atomic.h` names them for clang and chibicc).
 
+### The state of the job system
+
+- **The first form is one shared counter, not queues with stealing** (`src/jobs.c`). A batch is a count of jobs; each thread claims the next index with `lock xadd`. Jobs of the code of procedures are small and of even cost, so stealing would add work and no balance. Stealing comes with the units of the typecheck, whose costs differ.
+- **A pool that lives**: the workers start at their first batch and sleep on a futex between batches. A thread started for each batch cost more than the work of a batch of 1,024 procedures.
+- **Threads and atomics are assembly** (`system_linux.s`): `clone` with a stack from `system_reserve`, `lock xadd`, and `fs:0` as the thread pointer. chibicc has no inline assembly and no atomic builtin that clang shares, so `atomic.h` was refused for this file. The thread pointer is the `Thread_Context` of the thread: `scratch_begin` reads it, so each worker has its scratch arenas.
+- **The code is the first parallel phase.** Lowering and the passes of the release mode run on one thread, in the order of the procedures, because they write the data of the program (strings, places of bounds checks) and its order sets the offsets. The selection, the allocation and the encoding of a procedure read the program and write the IR, the scratch arena and the emitter of their worker only, so they run on the threads. A batch of 4,096 procedures is lowered, then encoded on the threads, then its code is joined in the order of the procedures, with its calls and references moved by the start of each procedure.
+- **`--threads N`** (0, the default: one for each processor) and **`--schedule-seed N`** (a shuffled order of the claims). The project test compiles each test file with the default, with 1 thread, and with 16 threads in a shuffled order, and wants the same bytes.
+- **Measure** (2026-12-05, the corpus of 1,000,000 lines, a host at load 65 to 100 on 16 processors, three runs): the encoding phase 330 to 750 ms on 1 thread, 120 to 160 ms on 8 and 16; the lowering stays 230 to 500 ms on one thread. The data of lowering in per-procedure pieces is the next step, so lowering joins the parallel phase.
+
 ## The state of the optimisations
 
 - **`--release` runs the first passes** (`src/optimize.c`), after the lowering of each procedure, in rounds until nothing changes (8 at most):

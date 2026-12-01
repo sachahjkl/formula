@@ -8,6 +8,7 @@
 // them and a division, a shift or a parallel move needs no care.
 #include "ir.h"
 #include "data.h"
+#include "jobs.h"
 
 Ir_Type ir_type_of(Types *types, u32 type);
 
@@ -44,6 +45,7 @@ typedef struct Emitter {
     Arena *code;
     Arena *arena;              // for the list of calls, which outlives each procedure
     U32_Array call_offsets;    // pairs: offset of a rel32, procedure
+    U32_Array references;      // three words each: offset in the code, section, offset
 } Emitter;
 
 typedef struct Generator {
@@ -237,9 +239,10 @@ static void load_value(Generator *g, u8 reg, u32 value) {
         emit(e, 0x8D);
         emit(e, (u8)(0x05 | ((reg & 7) << 3)));
         Program *program = g->program;
-        u32_array_push(program->lists, &program->code_references, code_offset(e));
-        u32_array_push(program->lists, &program->code_references, ir->a[value]);
-        u32_array_push(program->lists, &program->code_references, ir->b[value]);
+        (void)program;
+        u32_array_push(e->arena, &e->references, code_offset(e));
+        u32_array_push(e->arena, &e->references, ir->a[value]);
+        u32_array_push(e->arena, &e->references, ir->b[value]);
         emit_u32(e, 0);
     } else if (g->locations[value].reg != NO_REGISTER) {
         move(e, reg, g->locations[value].reg);
@@ -1661,18 +1664,28 @@ static void allocate(Generator *g) {
     scratch_end(scratch);
 }
 
+// The IR of a procedure, lowered and optimised. This step writes the data
+// of the program (strings, places), so it runs on one thread, in the order
+// of the procedures.
+static void procedure_lower(Arena *arena, Program *program, u32 procedure, Ir *ir) {
+    lower(arena, program, procedure, ir);
+    const Compile_Options *options = program->source.options;
+    if (program->source.error_count == 0 && options != NULL && options->release) {
+        optimize(ir);
+        inline_calls(ir, program, procedure, arena);
+        optimize(ir);
+    }
+}
+
+// The code of a procedure from its IR: it reads the program and writes
+// only the IR, the arena of the generator and its emitter, so procedures
+// run on many threads at once.
 static void generate_procedure(Generator *g, u32 procedure) {
     Ir *ir = g->ir;
     Emitter *e = g->e;
     g->fused = IR_NO_VALUE;
-    lower(g->arena, g->program, procedure, ir);
-    const Compile_Options *options = g->program->source.options;
-    if (g->program->source.error_count == 0 && options != NULL && options->release) {
-        optimize(ir);
-        inline_calls(ir, g->program, procedure, g->arena);
-        optimize(ir);
-    }
-    if (g->program->source.error_count == 0) {
+    (void)procedure;
+    {
         split_critical_edges(g);
         order_blocks(g);
         allocate(g);
@@ -1768,9 +1781,9 @@ static void generate_procedure(Generator *g, u32 procedure) {
             emit(e, 0x8D);
             emit(e, (u8)(0x05 | ((RCX & 7) << 3)));
             Program *program = g->program;
-            u32_array_push(program->lists, &program->code_references, code_offset(e));
-            u32_array_push(program->lists, &program->code_references, SECTION_RODATA);
-            u32_array_push(program->lists, &program->code_references, ir->c[check]);
+            u32_array_push(e->arena, &e->references, code_offset(e));
+            u32_array_push(e->arena, &e->references, SECTION_RODATA);
+            u32_array_push(e->arena, &e->references, ir->c[check]);
             emit_u32(e, 0);
             emit(e, 0xE8);
             u32_array_push(e->arena, &e->call_offsets, code_offset(e));
@@ -1788,38 +1801,131 @@ static void generate_procedure(Generator *g, u32 procedure) {
     }
 }
 
+// The procedures go in batches: the IR of a batch, lowered on one thread,
+// then its code on the threads, each procedure into the emitter of its
+// worker; then the code of the batch is joined in the order of the
+// procedures. The bytes do not depend on the threads or on the schedule.
+#define GENERATE_BATCH 4096
+
+typedef struct Generation {
+    Program *program;
+    u32 first;                       // the first procedure of the batch
+    Ir *irs;                         // the IR of each procedure of the batch
+    Emitter emitters[JOB_THREADS_MOST];
+    Arena codes[JOB_THREADS_MOST];
+    Arena lists[JOB_THREADS_MOST];
+    // For each procedure of the batch: its worker and its ranges in the
+    // code, the calls and the references of that worker.
+    u32 workers[GENERATE_BATCH];
+    u32 code_starts[GENERATE_BATCH];
+    u32 code_ends[GENERATE_BATCH];
+    u32 call_firsts[GENERATE_BATCH];
+    u32 call_ends[GENERATE_BATCH];
+    u32 reference_firsts[GENERATE_BATCH];
+    u32 reference_ends[GENERATE_BATCH];
+} Generation;
+
+static void generate_job(void *argument, u32 worker, u32 index) {
+    Generation *generation = (Generation *)argument;
+    Program *program = generation->program;
+    u32 procedure = generation->first + index;
+    Emitter *e = &generation->emitters[worker];
+    Temp scratch = scratch_begin(NULL, 0);
+    Ir *ir = &generation->irs[index];
+    // The IR grows in the arena of this thread from here.
+    ir->arena = scratch.arena;
+    Generator generator = {0};
+    generator.program = program;
+    generator.ir = ir;
+    generator.arena = scratch.arena;
+    generator.e = e;
+    generator.keeps_context = program->procedure_context_uses[procedure] != 0 || program->procedure_context_pushes[procedure] != 0;
+    generation->workers[index] = worker;
+    generation->code_starts[index] = code_offset(e);
+    generation->call_firsts[index] = e->call_offsets.count;
+    generation->reference_firsts[index] = e->references.count;
+    generate_procedure(&generator, procedure);
+    generation->code_ends[index] = code_offset(e);
+    generation->call_ends[index] = e->call_offsets.count;
+    generation->reference_ends[index] = e->references.count;
+    scratch_end(scratch);
+}
+
+static void write_u32_at(u8 *bytes, u32 value) {
+    for (u32 b = 0; b < 4; b++) bytes[b] = (u8)(value >> (8 * b));
+}
+
 bool generate(Arena *arena, Program *program) {
     Arena code;
-    bool result = arena_create(&code, (u64)1 << 32);
-    Emitter emitter = {&code, arena, {0}};
+    Arena irs;
+    bool result = arena_create(&code, (u64)1 << 32) && arena_create(&irs, (u64)1 << 38);
+    const Compile_Options *options = program->source.options;
+    u32 threads = jobs_thread_count(options != NULL ? options->threads : 1);
+    u64 seed = options != NULL ? options->schedule_seed : 0;
+    Generation *generation = ARENA_PUSH_ARRAY(arena, Generation, 1);
+    generation->program = program;
+    for (u32 t = 0; t < threads && result; t++) {
+        result = arena_create(&generation->codes[t], (u64)1 << 32) && arena_create(&generation->lists[t], (u64)1 << 32);
+        generation->emitters[t].code = &generation->codes[t];
+        generation->emitters[t].arena = &generation->lists[t];
+    }
+    U32_Array calls = {0};
     program->code_starts = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count + 1);
     program->code_ends = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count + 1);
-    for (u32 p = 0; p < program->procedure_count && result; p++) {
-        Temp scratch = scratch_begin(&arena, 1);
-        Ir ir;
-        Generator generator = {0};
-        generator.program = program;
-        generator.ir = &ir;
-        generator.arena = scratch.arena;
-        generator.e = &emitter;
-        generator.keeps_context = program->procedure_context_uses[p] != 0 || program->procedure_context_pushes[p] != 0;
-        program->code_starts[p] = code_offset(&emitter);
-        generate_procedure(&generator, p);
-        program->code_ends[p] = code_offset(&emitter);
-        scratch_end(scratch);
-        if (program->source.error_count != 0) result = false;
+    for (u32 first = 0; first < program->procedure_count && result; first += GENERATE_BATCH) {
+        u32 count = program->procedure_count - first < GENERATE_BATCH ? program->procedure_count - first : GENERATE_BATCH;
+        arena_reset(&irs);
+        generation->first = first;
+        generation->irs = ARENA_PUSH_ARRAY(&irs, Ir, count);
+        for (u32 i = 0; i < count && result; i++) {
+            procedure_lower(&irs, program, first + i, &generation->irs[i]);
+            if (program->source.error_count != 0) result = false;
+        }
+        if (!result) break;
+        for (u32 t = 0; t < threads; t++) {
+            arena_reset(&generation->codes[t]);
+            arena_reset(&generation->lists[t]);
+            generation->emitters[t].call_offsets = (U32_Array){0};
+            generation->emitters[t].references = (U32_Array){0};
+        }
+        jobs_run(arena, threads, seed, count, generate_job, generation);
+        // The code of the batch, in the order of the procedures.
+        for (u32 i = 0; i < count; i++) {
+            u32 worker = generation->workers[i];
+            Emitter *e = &generation->emitters[worker];
+            u32 start = generation->code_starts[i];
+            u32 size = generation->code_ends[i] - start;
+            u32 placed = (u32)code.used;
+            u8 *to = arena_push_uninitialized(&code, size == 0 ? 1 : size, 1);
+            if (size == 0) code.used -= 1;
+            memcpy(to, e->code->base + start, size);
+            program->code_starts[first + i] = placed;
+            program->code_ends[first + i] = placed + size;
+            for (u32 k = generation->call_firsts[i]; k + 1 < generation->call_ends[i]; k += 2) {
+                u32_array_push(arena, &calls, e->call_offsets.items[k] - start + placed);
+                u32_array_push(arena, &calls, e->call_offsets.items[k + 1]);
+            }
+            for (u32 k = generation->reference_firsts[i]; k + 2 < generation->reference_ends[i]; k += 3) {
+                u32_array_push(program->lists, &program->code_references, e->references.items[k] - start + placed);
+                u32_array_push(program->lists, &program->code_references, e->references.items[k + 1]);
+                u32_array_push(program->lists, &program->code_references, e->references.items[k + 2]);
+            }
+        }
     }
     if (result) {
-        for (u32 i = 0; i + 1 < emitter.call_offsets.count; i += 2) {
-            u32 at = emitter.call_offsets.items[i];
-            u32 target = emitter.call_offsets.items[i + 1];
-            i32 relative = (i32)(program->code_starts[target] - (at + 4));
-            u8 *bytes = code_at(&emitter, at);
-            for (u32 b = 0; b < 4; b++) bytes[b] = (u8)((u32)relative >> (8 * b));
+        for (u32 i = 0; i + 1 < calls.count; i += 2) {
+            u32 at = calls.items[i];
+            u32 target = calls.items[i + 1];
+            write_u32_at(code.base + at, (u32)(i32)(program->code_starts[target] - (at + 4)));
         }
         program->code = code.base;
         program->code_size = (u32)code.used;
         result = data_image(arena, program);
     }
+    for (u32 t = 0; t < threads; t++) {
+        arena_destroy(&generation->codes[t]);
+        arena_destroy(&generation->lists[t]);
+    }
+    arena_destroy(&irs);
     return result;
 }

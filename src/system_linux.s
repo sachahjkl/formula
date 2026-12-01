@@ -44,4 +44,45 @@ runner_call:
     pop %r15
     ret
 
+# system_thread_clone(flags, stack_top, parent_tid, child_tid, tls, procedure,
+# argument): the clone of Linux. The child takes the procedure and its
+# argument from its new stack, calls it, then ends its own thread (exit,
+# not exit_group). The parent gets the id of the child.
+    .globl system_thread_clone
+system_thread_clone:
+    mov 8(%rsp), %rax
+    sub $16, %rsi
+    mov %r9, (%rsi)
+    mov %rax, 8(%rsi)
+    mov %rcx, %r10
+    mov $56, %eax
+    syscall
+    test %rax, %rax
+    jnz 1f
+    xor %ebp, %ebp
+    pop %rax
+    pop %rdi
+    call *%rax
+    mov $60, %eax
+    xor %edi, %edi
+    syscall
+    hlt
+1:
+    ret
+
+# system_atomic_add(address, value): adds to the u32 at the address, and
+# gives the value before the add.
+    .globl system_atomic_add
+system_atomic_add:
+    mov %esi, %eax
+    lock xadd %eax, (%rdi)
+    ret
+
+# system_thread_pointer(): the word at fs:0, which each thread sets to its
+# own context.
+    .globl system_thread_pointer
+system_thread_pointer:
+    mov %fs:0, %rax
+    ret
+
     .section .note.GNU-stack, "", @progbits

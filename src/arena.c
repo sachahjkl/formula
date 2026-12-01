@@ -53,9 +53,8 @@ void temp_end(Temp temp) {
     temp.arena->used = temp.used;
 }
 
-static Thread_Context *selected_context;
-
 bool thread_context_create(Thread_Context *context) {
+    context->self = context;
     bool result = true;
     for (u32 i = 0; i < SCRATCH_COUNT; i++) {
         if (!arena_create(&context->scratch[i], (u64)1 << 36)) result = false;
@@ -64,10 +63,12 @@ bool thread_context_create(Thread_Context *context) {
 }
 
 void thread_context_select(Thread_Context *context) {
-    selected_context = context;
+    context->self = context;
+    system_thread_pointer_set(context);
 }
 
 Temp scratch_begin(Arena **conflicts, u32 conflict_count) {
+    Thread_Context *selected_context = (Thread_Context *)system_thread_pointer();
     ASSERT(selected_context != NULL);
     Arena *chosen = NULL;
     for (u32 i = 0; i < SCRATCH_COUNT && chosen == NULL; i++) {

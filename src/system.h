@@ -26,6 +26,28 @@ bool system_file_write(Text path, Text content, bool executable);
 // The names of the entries of a folder, in the order of their bytes.
 bool system_folder_list(Arena *arena, Text path, Text **names, u32 *count);
 
+// Threads that share the memory of the compiler. The id is 0 when the thread
+// has ended: the system clears it at the end of the thread.
+typedef struct System_Thread {
+    volatile u32 id;
+} System_Thread;
+
+// Starts the procedure with the argument on a new thread, with its stack and
+// its thread pointer (the first word of the block is the block's address).
+bool system_thread_start(System_Thread *thread, void (*procedure)(void *), void *argument, u8 *stack_top, void *thread_pointer);
+void system_thread_join(System_Thread *thread);
+// Waits while the u32 at the address holds the expected value; wakes up to
+// count waiters on the address. One process: private futexes on Linux.
+void system_wait(volatile u32 *address, u32 expected);
+void system_wake(volatile u32 *address, u32 count);
+// Adds to the u32 at the address at once for all threads; the value before.
+u32 system_atomic_add(volatile u32 *address, u32 value);
+// The thread pointer of the calling thread, and its change for the main thread.
+void *system_thread_pointer(void);
+void system_thread_pointer_set(void *pointer);
+// The processors that the compiler may use.
+u32 system_processor_count(void);
+
 void system_write(int stream, Text text);
 // A clock for the measures only: no output of the compiler reads it.
 u64 system_clock_nanoseconds(void);
