@@ -78,18 +78,23 @@ static bool bind_type(Checker *c, Bindings *bindings, u32 node, Text name, u32 t
     return result;
 }
 
-static void bind_count(Checker *c, Bindings *bindings, u32 count_node, u64 count) {
+// $N against a constant of the type: N names it.
+static void bind_constant(Checker *c, Bindings *bindings, u32 node, u32 type, Int128 value) {
     Source *s = c->source;
-    if (count_node != 0 && s->node_kinds[count_node] == NODE_POLYMORPHIC_TYPE) {
-        Text name = token_text(s, s->node_tokens[count_node]);
+    if (node != 0 && s->node_kinds[node] == NODE_POLYMORPHIC_TYPE) {
+        Text name = token_text(s, s->node_tokens[node]);
         if (binding_find(bindings, name) == NULL && bindings->count < BINDING_MOST) {
             Binding *b = &bindings->items[bindings->count++];
             b->name = name;
             b->is_type = false;
-            b->type = TYPE_INT;
-            b->constant = constant_integer(c, int128_from_u64(count));
+            b->type = type;
+            b->constant = constant_integer(c, value);
         }
     }
+}
+
+static void bind_count(Checker *c, Bindings *bindings, u32 count_node, u64 count) {
+    bind_constant(c, bindings, count_node, TYPE_INT, int128_from_u64(count));
 }
 
 // Matches the pattern of a parameter type with the type of an argument: each
@@ -144,8 +149,11 @@ static bool unify(Checker *c, Bindings *bindings, u32 pattern, u32 type, u32 arg
                         result = unify(c, bindings, argument_pattern, words[at + 1], argument);
                         at += 2;
                     } else {
-                        u64 value = (u64)words[at + 2] | ((u64)words[at + 3] << 32);
-                        bind_count(c, bindings, argument_pattern, value);
+                        // A constant of the instance keeps its type: an enumeration stays one.
+                        Int128 value;
+                        value.low = (u64)words[at + 2] | ((u64)words[at + 3] << 32);
+                        value.high = (u64)words[at + 4] | ((u64)words[at + 5] << 32);
+                        bind_constant(c, bindings, argument_pattern, words[at + 1], value);
                         at += 6;
                     }
                 }
@@ -358,7 +366,18 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
             }
         } else if (parameters[p].flags & FIELD_POLYMORPHIC_NAME) {
             Text name = token_text(s, s->node_tokens[parameters[p].name]);
-            Operand operand = check_expression(c, value, TYPE_INVALID);
+            // $form: Form gives its type to the argument, so .Name finds its member.
+            u32 place = TYPE_INVALID;
+            bool typed = parameters[p].type_node != 0 && s->node_kinds[parameters[p].type_node] != NODE_TYPEID_TYPE;
+            if (typed && type_is_plain(s, procedure_node, parameters, parameter_count, parameters[p].type_node)) {
+                u32 saved_first = c->local_first;
+                c->local_first = c->local_count;
+                c->current_file = declaration_file;
+                place = check_type(c, parameters[p].type_node);
+                c->current_file = call_file;
+                c->local_first = saved_first;
+            }
+            Operand operand = check_expression(c, value, place);
             bool is_typeid = parameters[p].type_node != 0 && s->node_kinds[parameters[p].type_node] == NODE_TYPEID_TYPE;
             if (is_typeid) {
                 if (operand.mode != MODE_TYPE) {
