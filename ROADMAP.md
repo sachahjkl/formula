@@ -9,8 +9,6 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Next
 
-- **Patterns in switch**: record patterns with named fields, nested variants, guards `case P if cond:`, the test `x is P`, and the completeness check on records, lowered to the IR of today's switch ([src/md/features/match.md](src/md/features/match.md)).
-
 - **A visualiser of the compilation**: a build program that follows the messages of the workspace and shows each phase and each unit as it checks, with a slow mode that waits between the steps so that a person can follow them.
 - **The messages of the build program**: `#run`, `#insert`, `#code`, workspaces and the reading of declarations exist on one thread; the messages exist on one thread; a unit waits on a missing name that the build program adds at `Typechecked_All`, and only the waiting units check again, on one thread; `examples/commands` is one `message_next` loop over one workspace; next come the waves of the parallel compiler, then the inputs by hash and `#load` of declared inputs ([src/md/features/metaprogramming.md](src/md/features/metaprogramming.md)). Measure: the same outputs and log with 1 thread, 16 threads and shuffled schedules.
 - **The first module on modus**: the loader of modus runs `answer.module` of `examples/first_module` through the call from the host, as the ELF wrapper runs it on Linux; the stub of the wrapper maps the file in place and applies the rebases at the start; the entry gets the context of formula in `r15` ([src/md/infrastructure/outputs.md](src/md/infrastructure/outputs.md), "The first module"). Measures: the export gives 42 on both; the two runs use one file.

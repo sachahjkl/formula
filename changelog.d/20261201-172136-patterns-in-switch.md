@@ -1,0 +1,3 @@
+type: Added
+
+**Patterns in switch**: a case of a `switch` takes patterns: record patterns with named fields (`case Key{code = .Escape, pressed}:`), variants with a nested pattern (`case int(0..<10):`, `case Request{body = Text{bytes = b}}:`), fixed arrays, `_`, bindings by copy or by `&name`, and a guard `case P if cond:`; `x is P` tests a pattern in an expression, and `is` is now a keyword. A switch with patterns must handle each value of a union, an enumeration, a boolean, a record or a fixed array, or say `#partial`: the error names a value that no case handles, a case that the cases above cover is an error, and so is a binding that the case does not use.

@@ -224,6 +224,7 @@ static Token_Kind keyword_of(Text name) {
         case 'i':
             if (same(name, "if", 2)) result = TOKEN_IF;
             else if (same(name, "in", 2)) result = TOKEN_IN;
+            else if (same(name, "is", 2)) result = TOKEN_IS;
             else if (same(name, "import", 6)) result = TOKEN_IMPORT;
             break;
         case 'n':

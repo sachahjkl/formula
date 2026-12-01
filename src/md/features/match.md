@@ -1,6 +1,6 @@
 # Pattern matching
 
-Status: **Decided by the owner on 2026-12-02, not implemented.** The decisions:
+Status: **Decided by the owner on 2026-12-02, implemented** (`src/check_pattern.c`, `lower_switch_patterns` in `src/lower.c`, `tests/match.fm`, `tests/error_match_*.fm`). The decisions of the owner:
 
 1. Patterns go in the cases of `switch`; there is no `match` keyword.
 2. The guard is `case P if cond:`.
@@ -9,7 +9,7 @@ Status: **Decided by the owner on 2026-12-02, not implemented.** The decisions:
 5. A switch with patterns on a record covers each case, as on a union or an enumeration; `#partial` opts out.
 6. A match expression comes later, after block expressions.
 
-This file proposes patterns in the cases of `switch`, a guard on a case, and a test operator `is`. Section "Open questions" lists the decisions that the owner must take first.
+This file gives patterns in the cases of `switch`, a guard on a case, and a test operator `is`. Section "Decisions of the implementation" lists what the implementation decided where this design said nothing.
 
 ## What exists today
 
@@ -177,16 +177,16 @@ if shape is Circle && count > 0 { ... }
 
 ### The lowering
 
-- **A switch with patterns lowers to a decision tree**: tests of tags, comparisons with constants and range tests, then a jump to the body of the case. The IR is the IR of today's switch and `if` chains. No runtime procedure and no runtime type information is added.
-- **The tree tests one place at a time**: the first place that the first remaining case needs, in the order of its fields. Reason: a fixed rule keeps the output a function of the source.
-- **A body is one block**, reached by jumps. The tree can repeat tests, never bodies, so the size of the code grows with the tests and not with the bodies.
+- **A switch with patterns lowers to a chain of tests**: tests of tags, comparisons with constants and range tests, then a jump to the body of the case. The IR is the IR of today's switch and `if` chains. No runtime procedure and no runtime type information is added.
+- **The chain tests one place at a time**: the cases in the order of the source, the alternatives of a case in their order, and in a pattern each place depth first, the fields of a record in the order of its declaration. Reason: a fixed rule keeps the output a function of the source. The chain does not share a test between two cases: a tree that merges them is an optimisation for later, when a measure asks for it.
+- **A body is one block**, reached by jumps. The chain can repeat tests, never bodies, so the size of the code grows with the tests and not with the bodies.
 - **A guard is a branch inside the tree.** When it is false, the tree goes on to the cases after it.
 - **A value switch on dense constants** keeps the lowering of today.
 
 ### `is`
 
 - **`x is P` is `true` when `P` matches `x`.** `P` has no binding: each name in it must be a constant. It lowers as a switch with two cases.
-- **Its precedence is the precedence of `==`.** `a is Circle && b > 0` is `(a is Circle) && (b > 0)`.
+- **Its precedence is the precedence of `==`.** `a is Circle && b > 0` is `(a is Circle) && (b > 0)`. A range on its right is a pattern: `n is 0..<10`.
 
 ## Refused alternatives
 
@@ -205,7 +205,7 @@ if shape is Circle && count > 0 { ... }
 
 - **Parser**: a pattern node for each row of the table of "The patterns". A case label parses as a pattern list, then an optional `if` and an expression. The labels of today parse to the same nodes as now (constant, range, type, `nil`), so the checker sees them as patterns with no change of meaning. `is` is a binary operator whose right side parses as a pattern.
 - **Checker**: the type of each pattern against the type of its place, the constant or binding rule for names, the scope of the bindings, the same bindings in each alternative, the unused binding, completeness and unreachable cases. Completeness is the usefulness check of a pattern matrix (Maranget, "Warnings for pattern matching", 2007). Its cost grows with the count of cases times the depth of the patterns. The switches of modus have no nested patterns, so they cost what they cost today.
-- **Lowering**: the decision tree of "The lowering", on the blocks and branches of today.
+- **Lowering**: the chain of tests of "The lowering", on the blocks and branches of today.
 - **Diagnostics**: each error has the span of its pattern or its case, in the form of [diagnostics.md](diagnostics.md). A missing case names one example value. An unreachable case has a `note:` at the case that covers it.
 - **Translator**: no change for the patterns and the guard. Odin has none of these forms, and the translated code uses none. `is` is a keyword: the translator renames an Odin name `is`, as it renames each other name that formula reserves, and its report counts them.
 
@@ -215,19 +215,30 @@ if shape is Circle && count > 0 { ... }
 - The order: two cases that both match; the first runs.
 - A guard that is false falls to the next case. A counter in a guard shows that it runs at most once.
 - `&r` in a record pattern: a write changes the scrutinee.
-- `fallthrough` into a case with no bindings, and the error for a case with bindings.
+- `fallthrough` into a case with no bindings; the error for a case with bindings is in `tests/error_match_binding.fm`.
+- `#run` of the same procedures, so the interpreter runs the chain of tests too.
 - A float field against `NaN`, and a string field against a constant string.
 - `tests/error_match_incomplete.fm`: a nested variant is missing, and the message names it.
 - `tests/error_match_unreachable.fm`: a case after `_`, with the note at the covering case.
 - `tests/error_match_variable.fm`: a variable name in a pattern.
 - `tests/error_match_binding.fm`: a misspelled constant becomes an unused binding, and the help names the constant.
-- `formula test` already compares the bytes of the clang and the chibicc compilers for each `tests/*.fm`, so it checks that the decision tree is deterministic.
+- `formula test` already compares the bytes of the clang and the chibicc compilers for each `tests/*.fm`, so it checks that the chain of tests is deterministic.
 
-## Open questions
+## Decisions of the implementation
 
-1. **Take (d), patterns in `switch`, and refuse a `match` keyword?** The alternative is a new statement with its own rules.
-2. **Is `if` the guard word?** `where` is refused here because it is a compile-time condition today.
-3. **Add `is`, a new keyword, or keep `v, ok := u.(T)` for tests in expressions?** `is` costs a reserved name and a rename in the translator.
-4. **Names in patterns: does a constant compare, a variable give an error, and any other name bind?** The alternative is a mark on each binding (for example `$n`): no rule to learn, one more token.
-5. **Is a switch on a record complete, with `#partial` to opt out?** The alternative is the rule of integer switches: no check.
-6. **A match expression later, or never?** It needs block expressions first, which formula does not have.
+The owner answered the open questions of this design with the six decisions at the top of this file. The implementation took these other decisions.
+
+1. **A switch of today keeps its check and its lowering.** A switch takes the rules of this file when it uses a form that only a pattern has: a guard, `_`, a name that no scope declares, `&name`, `T{...}`, `T(p)` in a type switch, or a value switch on a union, a record or a fixed array. Reason: each switch of modus keeps its meaning and its bytes. Consequence: a variable in a case of a switch of today keeps the meaning of Odin, a comparison at run time; decision 4 applies in a switch with patterns and in `x is P`.
+2. **In a case label, `if` after a pattern starts the guard.** A ternary `a if c else b` in a case label needs parentheses.
+3. **`T{...}` in the head of an `if`, a `for` or a `switch` needs parentheses**, as any compound literal there: `if (e is Mouse{x = 3}) { ... }`. `if e is Key && n > 0` needs none.
+4. **`f` alone in a record pattern always binds**, even when a constant `f` exists: it is the short form of `f = f` for a binding.
+5. **A binding by name takes no value**, as the name of `switch v in u`: a write to the copy says nothing. A write goes through `&name`.
+6. **The tests read the value of the switch once.** With `&name`, they read the variable itself. Else, when a case has a guard and the value lives in memory, they read a copy: a guard can change the variable between two tests.
+7. **The name of `switch v in u` exists in the guard.** It is bound after the tests of the case and again at the start of the body, so a `fallthrough` into the case still binds it.
+8. **What covers what.** A constant of a boolean or a member of an enumeration is a constructor. Any other constant and each range cover nothing, also a range of an enumeration, so the check never counts values. Two such constants never cover each other: an unreachable case among them is not found. The default case `case:` is never unreachable: a value of an enumeration read from memory can name no member.
+9. **A variable in a pattern covers nothing** after its error, so no case after it is reported as unreachable too.
+10. **The help of an unused binding** names the closest name in scope, a constant or not.
+11. **A switch of today with one variant twice is an error**: "another case has this variant", as Odin.
+12. **A switch with no value has no guard**: its cases are conditions already.
+13. **The diagnostics**: "the switch does not handle each value: add a case, a default case, or #partial" with the note "no case handles `Request{body = Binary}`"; "this case is never reached" with the note "the case at line N matches each of its values"; "a pattern compares constants; compare a variable in a guard"; "the case does not use this binding: a misspelled constant binds a name" with the help of the closest name; "fallthrough goes into a case with bindings"; "x is P binds no name".
+14. **A pattern never waits on a missing name.** A name that no scope declares binds, also in a round where the build program can still add declarations ([metaprogramming.md](metaprogramming.md)). A name that a later round declares as a constant changes nothing in a body that is checked already; the unused binding tells it.

@@ -782,6 +782,7 @@ static int binary_precedence(Token_Kind kind) {
         break;
     case TOKEN_EQUAL_EQUAL:
     case TOKEN_NOT_EQUAL:
+    case TOKEN_IS:
     case TOKEN_LESS:
     case TOKEN_GREATER:
     case TOKEN_LESS_EQUAL:
@@ -845,6 +846,17 @@ static u32 parse_binary(Parser *p, int precedence) {
         } else if (kind == TOKEN_RANGE_HALF || kind == TOKEN_RANGE_FULL || kind == TOKEN_ELLIPSIS) {
             u32 right = parse_binary(p, next);
             left = node_add(p, NODE_RANGE, operator_token, left, right);
+        } else if (kind == TOKEN_IS) {
+            // x is P: the right side is a pattern, and a range is a pattern
+            // even though '..<' binds less than 'is'.
+            u32 right = parse_binary(p, next);
+            Token_Kind after = peek(p);
+            if (!p->failed && (after == TOKEN_RANGE_HALF || after == TOKEN_RANGE_FULL)) {
+                u32 range_token = p->token++;
+                u32 high = parse_binary(p, next);
+                right = node_add(p, NODE_RANGE, range_token, right, high);
+            }
+            left = node_add(p, NODE_BINARY, operator_token, left, right);
         } else {
             u32 right = parse_binary(p, next);
             left = node_add(p, NODE_BINARY, operator_token, left, right);
@@ -1313,17 +1325,22 @@ static u32 parse_switch(Parser *p, u32 label, u32 flags) {
         if (peek(p) == TOKEN_RIGHT_BRACE || p->failed) break;
         u32 case_token = p->token;
         stop = !expect(p, TOKEN_CASE, "expected 'case'");
-        u32 expressions = 0;
+        u32 label_record = 0;
         if (!stop) {
             u32 expressions_mark = list_begin(p);
+            u32 guard = 0;
             if (peek(p) != TOKEN_COLON) {
                 p->expression_level++;
+                // A pattern stops before 'if': in a case label, 'if' starts
+                // the guard, never a ternary (src/md/features/match.md).
                 do {
-                    list_push(p, parse_expression(p));
+                    list_push(p, parse_binary(p, 1));
                 } while (!p->failed && accept(p, TOKEN_COMMA));
+                if (!p->failed && accept(p, TOKEN_IF)) guard = parse_expression(p);
                 p->expression_level--;
             }
-            expressions = list_end(p, expressions_mark);
+            u32 label_fields[2] = {list_end(p, expressions_mark), guard};
+            label_record = record(p, 2, label_fields);
             stop = !expect(p, TOKEN_COLON, "expected ':' after the case");
         }
         if (!stop) {
@@ -1337,7 +1354,7 @@ static u32 parse_switch(Parser *p, u32 label, u32 flags) {
                 }
             }
             u32 statements = list_end(p, statements_mark);
-            list_push(p, node_add(p, NODE_CASE, case_token, expressions, statements));
+            list_push(p, node_add(p, NODE_CASE, case_token, label_record, statements));
         }
     }
     if (!stop) {

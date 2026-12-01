@@ -1843,6 +1843,7 @@ static u32 lower_conversion(Lowerer *l, u32 node, u32 value_node) {
 
 static u32 lower_call(Lowerer *l, u32 node);
 static u32 lower_or(Lowerer *l, u32 node);
+static u32 lower_is(Lowerer *l, u32 node);
 static u32 lower_type_assertion(Lowerer *l, u32 node, u32 *holds);
 static void return_values(Lowerer *l, u32 *computed);
 static void run_defers(Lowerer *l, u32 down_to);
@@ -1912,7 +1913,10 @@ static u32 lower_expression_inner(Lowerer *l, u32 node) {
             else result = operand;
             break;
         }
-        case NODE_BINARY: result = lower_binary(l, node); break;
+        case NODE_BINARY:
+            if (s->token_kinds[s->node_tokens[node]] == TOKEN_IS) result = lower_is(l, node);
+            else result = lower_binary(l, node);
+            break;
         case NODE_TERNARY: {
             u32 fields = s->node_a[node];
             u32 then_block = block_new(l);
@@ -4225,7 +4229,317 @@ static void lower_integer_for(Lowerer *l, u32 node) {
     l->block = l->ir->block_predecessors[exit].count > 0 ? exit : NO_BLOCK;
 }
 
+// The patterns of a switch and of x is P (src/md/features/match.md). A
+// place is the address of the part that a pattern tests, or its value when
+// it has no address.
+typedef struct Pattern_Place {
+    u32 address;
+    u32 value;
+    u32 type;
+} Pattern_Place;
+
+static u32 pattern_read(Lowerer *l, Pattern_Place place) {
+    return place.value != IR_NO_VALUE ? place.value : load_from(l, place.address, place.type);
+}
+
+// A test: the code goes on in a new block when it holds, else to fail.
+static void pattern_test(Lowerer *l, u32 holds, u32 fail) {
+    u32 next = block_new(l);
+    branch(l, holds, next, fail);
+    seal_block(l, next);
+    l->block = next;
+}
+
+// The place of a part at an offset of a place in memory.
+static Pattern_Place pattern_part(Lowerer *l, Pattern_Place place, u64 offset, u32 type) {
+    Pattern_Place result;
+    result.address = address_add(l, place.address, offset);
+    result.value = IR_NO_VALUE;
+    result.type = type;
+    return result;
+}
+
+// The place == the constant of the node.
+static u32 pattern_equal(Lowerer *l, Pattern_Place place, u32 node) {
+    Types *types = l->types;
+    u32 type = place.type;
+    Type_Kind kind = (Type_Kind)types->kinds[type];
+    u32 have = pattern_read(l, place);
+    u32 want = lower_expression(l, node);
+    u32 result;
+    if (kind == KIND_STRUCT || kind == KIND_ARRAY) result = lower_equal(l, type, have, want);
+    else if (kind == KIND_STRING) result = lower_string_compare(l, TOKEN_EQUAL_EQUAL, have, want);
+    else if (type_wide(types, type)) result = wide_operation(l, TOKEN_EQUAL_EQUAL, type, have, want, type);
+    else result = binary_value(l, IR_EQUAL, IR_U8, have, want, type_signed(types, type));
+    return result;
+}
+
+// One end of a range: the place op the constant.
+static u32 pattern_compare(Lowerer *l, Token_Kind op, Pattern_Place place, u32 node) {
+    Types *types = l->types;
+    u32 have = pattern_read(l, place);
+    u32 want = lower_expression(l, node);
+    u32 result;
+    if (type_wide(types, place.type)) result = wide_operation(l, op, place.type, have, want, place.type);
+    else result = binary_value(l, comparison_op(op), IR_U8, have, want, type_signed(types, place.type));
+    return result;
+}
+
+static void lower_pattern(Lowerer *l, u32 node, Pattern_Place place, u32 fail);
+
+// T{f = p, ...} or T{p, ...} on a place of the type T: the fields in the
+// order of the declaration, so the order of the tests is fixed by the type.
+static void lower_pattern_compound(Lowerer *l, u32 node, Pattern_Place place, u32 fail) {
+    Source *s = l->s;
+    Types *types = l->types;
+    u32 type = place.type;
+    u32 elements = s->node_b[node];
+    u32 count = list_count(s, elements);
+    if (types->kinds[type] == KIND_STRUCT) {
+        u32 first = types->field_firsts[type];
+        for (u32 f = 0; f < types->field_counts[type]; f++) {
+            for (u32 i = 0; i < count; i++) {
+                u32 element = list_items(s, elements)[i];
+                u32 name_node = s->node_kinds[element] == NODE_FIELD_VALUE ? s->node_a[element] : element;
+                if (!text_equal(token_text(s, s->node_tokens[name_node]), types->field_names[first + f])) continue;
+                u32 pattern = s->node_kinds[element] == NODE_FIELD_VALUE ? s->node_b[element] : element;
+                if (s->node_kinds[pattern] == NODE_NAME && text_equal(token_text(s, s->node_tokens[pattern]), TEXT("_"))) continue;
+                Pattern_Place part = pattern_part(l, place, types->field_offsets[first + f], types->field_types[first + f]);
+                lower_pattern(l, pattern, part, fail);
+            }
+        }
+    } else {
+        u32 element_type = types->elements[type];
+        for (u32 i = 0; i < count; i++) {
+            u32 pattern = list_items(s, elements)[i];
+            if (s->node_kinds[pattern] == NODE_NAME && text_equal(token_text(s, s->node_tokens[pattern]), TEXT("_"))) continue;
+            Pattern_Place part = pattern_part(l, place, (u64)i * types->sizes[element_type], element_type);
+            lower_pattern(l, pattern, part, fail);
+        }
+    }
+}
+
+// The tests of the pattern at the place: a test that fails goes to fail,
+// and the code goes on where each test holds. The bindings take their values.
+static void lower_pattern(Lowerer *l, u32 node, Pattern_Place place, u32 fail) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Types *types = l->types;
+    Node_Kind kind = (Node_Kind)s->node_kinds[node];
+    Mode mode = (Mode)program->node_modes[node];
+    bool is_union = types->kinds[place.type] == KIND_UNION;
+    bool is_nil = program->node_types[node] == TYPE_UNTYPED_NIL;
+    if (kind == NODE_NAME && text_equal(token_text(s, s->node_tokens[node]), TEXT("_"))) {
+        // Each value.
+    } else if (kind == NODE_ADDRESS) {
+        // &name: the address of the place, carried to the body by a variable.
+        u32 entity = program->node_entities[s->node_a[node]];
+        ensure_block(l);
+        write_variable(l, l->entity_variables[entity - l->entity_first] - 1, l->block, place.address);
+    } else if (kind == NODE_NAME && mode == MODE_VARIABLE) {
+        local_write(l, program->node_entities[node], pattern_read(l, place));
+    } else if (is_union && (mode == MODE_TYPE || is_nil)) {
+        u32 variant = is_nil ? TYPE_INVALID : program->node_types[node];
+        if (union_has_tag(types, place.type)) {
+            u32 tag = union_tag(l, place.address, place.type);
+            u32 expected = constant(l, IR_64, is_nil ? 0 : variant_tag(types, place.type, variant));
+            u32 same = binary_value(l, IR_EQUAL, IR_U8, tag, expected, false);
+            pattern_test(l, same, fail);
+        }
+        // The variant is at the offset 0 of the union.
+        Pattern_Place inner = {place.address, IR_NO_VALUE, variant};
+        if (kind == NODE_COMPOUND) lower_pattern_compound(l, node, inner, fail);
+        else if (kind == NODE_CALL) lower_pattern(l, list_items(s, s->node_b[node])[0], inner, fail);
+    } else if (kind == NODE_COMPOUND) {
+        lower_pattern_compound(l, node, place, fail);
+    } else if (kind == NODE_RANGE) {
+        bool inclusive = s->token_kinds[s->node_tokens[node]] == TOKEN_RANGE_FULL;
+        u32 above = pattern_compare(l, TOKEN_GREATER_EQUAL, place, s->node_a[node]);
+        pattern_test(l, above, fail);
+        u32 below = pattern_compare(l, inclusive ? TOKEN_LESS_EQUAL : TOKEN_LESS, place, s->node_b[node]);
+        pattern_test(l, below, fail);
+    } else {
+        u32 same = pattern_equal(l, place, node);
+        pattern_test(l, same, fail);
+    }
+}
+
+// The bindings of a pattern, before its tests: a local for each copy, and
+// a variable of the address for each reference. With finish, after the
+// tests, in the block where they all held: each reference names its address.
+static void pattern_bindings(Lowerer *l, u32 node, bool finish) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Node_Kind kind = (Node_Kind)s->node_kinds[node];
+    if (kind == NODE_ADDRESS) {
+        u32 entity = program->node_entities[s->node_a[node]];
+        u32 index = entity - l->entity_first;
+        if (!finish) {
+            l->entity_variables[index] = variable_new(l, IR_64) + 1;
+        } else {
+            u32 address = read_variable(l, l->entity_variables[index] - 1, l->block);
+            l->entity_variables[index] = 0;
+            l->entity_slots[index] = address + 1;
+        }
+    } else if (kind == NODE_NAME && program->node_modes[node] == MODE_VARIABLE) {
+        if (!finish) local_create(l, program->node_entities[node]);
+    } else if (kind == NODE_COMPOUND) {
+        u32 elements = s->node_b[node];
+        for (u32 i = 0; i < list_count(s, elements); i++) {
+            u32 element = list_items(s, elements)[i];
+            pattern_bindings(l, s->node_kinds[element] == NODE_FIELD_VALUE ? s->node_b[element] : element, finish);
+        }
+    } else if (kind == NODE_CALL && program->node_modes[node] == MODE_TYPE) {
+        pattern_bindings(l, list_items(s, s->node_b[node])[0], finish);
+    }
+}
+
+// The name of switch v in u in a case: the variant, or the union.
+static void switch_name_bind(Lowerer *l, u32 clause, u32 union_type, u32 union_address, bool reference) {
+    Program *program = l->program;
+    u32 entity = program->node_entities[clause];
+    u32 value_type = program->entities.types[entity];
+    if (reference) {
+        l->entity_slots[entity - l->entity_first] = union_address + 1;
+    } else {
+        if (l->entity_slots[entity - l->entity_first] == 0 && l->entity_variables[entity - l->entity_first] == 0) local_create(l, entity);
+        local_write(l, entity, value_type == union_type ? union_address : load_from(l, union_address, value_type));
+    }
+}
+
+// A switch with patterns: for each case in order, the tests of each of its
+// patterns, then its guard, then a jump to its body. A body is one block,
+// so the size of the code grows with the tests and not with the bodies.
+static void lower_switch_patterns(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Types *types = l->types;
+    u32 fields = s->node_a[node];
+    u32 init = record_field(s, fields, 0);
+    u32 tag_node = record_field(s, fields, 1);
+    u32 clauses = record_field(s, fields, 2);
+    u32 flags = record_field(s, fields, 4);
+    u32 defers = l->defer_count;
+    if (init != 0) lower_statement(l, init);
+    bool type_switch = (flags & SWITCH_TYPE) != 0;
+    bool reference = (flags & SWITCH_REFERENCE) != 0;
+    u32 value_node = type_switch ? s->node_b[tag_node] : tag_node;
+    u32 type = program->node_types[node];
+    u32 needs = program->node_constants[node];
+    Pattern_Place place = {IR_NO_VALUE, IR_NO_VALUE, type};
+    if (reference || (needs & 1)) {
+        place.address = lower_address(l, value_node);
+    } else {
+        u32 value = lower_expression(l, value_node);
+        if (type_in_memory(types, type) && (needs & 2)) {
+            // A guard runs code between the tests: the tests read a copy.
+            u32 copy = slot_new(l, types->sizes[type], types->aligns[type]);
+            store_to(l, copy, value, type);
+            value = copy;
+        }
+        if (type_in_memory(types, type)) place.address = value;
+        else place.value = value;
+    }
+    u32 clause_count = list_count(s, clauses);
+    u32 exit = block_new(l);
+    Temp scratch = scratch_begin(&l->arena, 1);
+    u32 *bodies = ARENA_PUSH_ARRAY(scratch.arena, u32, clause_count + 1);
+    u32 default_clause = clause_count;
+    for (u32 i = 0; i < clause_count; i++) {
+        bodies[i] = block_new(l);
+        if (list_count(s, record_field(s, s->node_a[list_items(s, clauses)[i]], 0)) == 0) default_clause = i;
+    }
+    for (u32 i = 0; i < clause_count; i++) {
+        u32 clause = list_items(s, clauses)[i];
+        u32 patterns = record_field(s, s->node_a[clause], 0);
+        u32 guard = record_field(s, s->node_a[clause], 1);
+        u32 count = list_count(s, patterns);
+        if (count == 0) continue;
+        pattern_bindings(l, list_items(s, patterns)[0], false);
+        u32 matched = block_new(l);
+        for (u32 j = 0; j < count; j++) {
+            u32 fail = block_new(l);
+            lower_pattern(l, list_items(s, patterns)[j], place, fail);
+            jump(l, matched);
+            seal_block(l, fail);
+            l->block = fail;
+        }
+        u32 unmatched = l->block;
+        seal_block(l, matched);
+        l->block = matched;
+        pattern_bindings(l, list_items(s, patterns)[0], true);
+        if (guard != 0) {
+            // The guard sees the name of the switch: it is bound here, and again in the body for a fallthrough.
+            if (type_switch) switch_name_bind(l, clause, type, place.address, reference);
+            u32 next = block_new(l);
+            lower_condition_branch(l, guard, bodies[i], next);
+            l->block = unmatched;
+            jump(l, next);
+            seal_block(l, next);
+            l->block = next;
+        } else {
+            jump(l, bodies[i]);
+            l->block = unmatched;
+        }
+    }
+    jump(l, default_clause < clause_count ? bodies[default_clause] : exit);
+    for (u32 i = 0; i < clause_count; i++) {
+        u32 clause = list_items(s, clauses)[i];
+        seal_block(l, bodies[i]);
+        l->block = bodies[i];
+        if (type_switch) switch_name_bind(l, clause, type, place.address, reference);
+        target_push(l, node, exit, NO_BLOCK);
+        l->targets[l->target_count - 1].next_case_block = i + 1 < clause_count ? bodies[i + 1] : NO_BLOCK;
+        lower_block(l, s->node_b[clause]);
+        l->target_count--;
+        jump(l, exit);
+    }
+    scratch_end(scratch);
+    seal_block(l, exit);
+    l->block = l->ir->block_predecessors[exit].count > 0 ? exit : NO_BLOCK;
+    if (l->block != NO_BLOCK) run_defers(l, defers);
+    l->defer_count = defers;
+}
+
+// x is P: a switch with two cases, as a value.
+static u32 lower_is(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    Program *program = l->program;
+    u32 value_node = s->node_a[node];
+    u32 type = program->node_types[value_node];
+    u32 value = lower_expression(l, value_node);
+    Pattern_Place place = {IR_NO_VALUE, IR_NO_VALUE, type};
+    if (type_in_memory(l->types, type)) place.address = value;
+    else place.value = value;
+    u32 fail = block_new(l);
+    u32 join = block_new(l);
+    u32 variable = variable_new(l, IR_U8);
+    lower_pattern(l, s->node_b[node], place, fail);
+    ensure_block(l);
+    u32 yes = constant(l, IR_U8, 1);
+    write_variable(l, variable, l->block, yes);
+    jump(l, join);
+    seal_block(l, fail);
+    l->block = fail;
+    u32 no = constant(l, IR_U8, 0);
+    write_variable(l, variable, fail, no);
+    jump(l, join);
+    seal_block(l, join);
+    l->block = join;
+    u32 result = read_variable(l, variable, join);
+    return result;
+}
+
+static void lower_switch_plain(Lowerer *l, u32 node);
+
+// The checker marks a switch with patterns by the mode of its node.
 static void lower_switch(Lowerer *l, u32 node) {
+    if (l->program->node_modes[node] == MODE_VALUE) lower_switch_patterns(l, node);
+    else lower_switch_plain(l, node);
+}
+
+// A switch of today: a test for each value of each case, in their order.
+static void lower_switch_plain(Lowerer *l, u32 node) {
     Source *s = l->s;
     Program *program = l->program;
     Types *types = l->types;
@@ -4260,12 +4574,12 @@ static void lower_switch(Lowerer *l, u32 node) {
     u32 default_body = NO_BLOCK;
     for (u32 i = 0; i < clause_count; i++) {
         bodies[i] = block_new(l);
-        if (list_count(s, s->node_a[list_items(s, clauses)[i]]) == 0) default_body = bodies[i];
+        if (list_count(s, record_field(s, s->node_a[list_items(s, clauses)[i]], 0)) == 0) default_body = bodies[i];
     }
     // The tests, in the order of the cases; the default after all of them.
     for (u32 i = 0; i < clause_count; i++) {
         u32 clause = list_items(s, clauses)[i];
-        u32 expressions = s->node_a[clause];
+        u32 expressions = record_field(s, s->node_a[clause], 0);
         for (u32 j = 0; j < list_count(s, expressions); j++) {
             u32 expression = list_items(s, expressions)[j];
             u32 matched;

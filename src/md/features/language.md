@@ -74,6 +74,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 | Integers | `i8` to `i128`, `u8` to `u128`, `int`, `uint` (64 bits), `uintptr`, endian forms `u32le`, `u32be` | `i128` and `u128` are full types: section "Integers of 128 bits" |
 | Floats | `f32`, `f64` | No `f16` and no 80-bit float until a user needs it |
 | Control | `if`, `for` (three forms and `for x in`), `switch` (with `fallthrough` and `#partial`), `defer`, `break`, `continue` with labels, `when` (a compile-time `if`) | As Odin |
+| Patterns | patterns in the cases of `switch` (`case Key{code = .Escape, pressed}:`, `case int(0..<10):`, `&name`, `_`), a guard `case P if cond:`, the test `x is P` | [match.md](match.md). `is` is a keyword |
 | Errors | several results, `or_return`, `or_else`, `or_break`, `or_continue` | Section "Errors" |
 | Source modules | one folder is one source module, `import "collection:path"`; it builds to a module | [modules.md](modules.md) |
 | Compile time | `#run`, `#insert`, `#code`, `#assert`, `#load` of a declared input, `#config` | [metaprogramming.md](metaprogramming.md) |
@@ -103,7 +104,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 ## Enumerations
 
 - **An enumeration names its backing type.** At a border (a record of the module contract, a field read from memory), each value has an explicit number.
-- **A `switch` on an enumeration is complete**, or it says `#partial`.
+- **A `switch` on an enumeration is complete**, or it says `#partial`. A switch with patterns is complete on a union, an enumeration, a boolean, a record or a fixed array too ([match.md](match.md), "Completeness").
 - **`[E]T` has one element for each value from the least member to the greatest**, so an enumeration with gaps needs no other form, and a literal can leave elements out. `#sparse[E]T` and `#partial [E]T{...}` of Odin are read and give the same type.
 - **A value read from memory can name no member.** `enum_valid(e)` gives true when the value names a member. The compiler makes no assumption that an enumeration value is a member: a missing member is data, not undefined behaviour.
 

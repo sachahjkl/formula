@@ -70,7 +70,7 @@
     X(FOR)                  /* a: record [init or 0, condition or 0, post or 0, body, label or 0] */ \
     X(RANGE_FOR)            /* a: record [values list, expression, body, label or 0, flags] */ \
     X(SWITCH)               /* a: record [init or 0, tag or 0, clauses list, label or 0, flags] */ \
-    X(CASE)                 /* a: list of expressions (empty: the default); b: list of statements */ \
+    X(CASE)                 /* a: record [patterns list (empty: the default), guard or 0]; b: list of statements */ \
     X(DEFER)                /* a: the statement */ \
     X(RETURN)               /* a: list of values */ \
     X(BRANCH)               /* break, continue, fallthrough; token: the keyword; a: the label or 0 */ \

@@ -85,6 +85,7 @@
     X(FOR, "'for'") \
     X(IN, "'in'") \
     X(NOT_IN, "'not_in'") \
+    X(IS, "'is'") \
     X(DO, "'do'") \
     X(SWITCH, "'switch'") \
     X(CASE, "'case'") \

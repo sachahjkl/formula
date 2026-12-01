@@ -46,6 +46,7 @@ Most constructs are the same text, because the syntax of formula is the syntax o
 | `#config(NAME, default)` | The same; the build program gives the value |
 | `when` | The same |
 | `package name` | `module name`: a folder of Odin is a source module of formula ([../features/modules.md](../features/modules.md)) |
+| A name that formula reserves and Odin does not: `is` | `is_`, at each use (a declaration, a field, a selector). The report counts each use as `reserved name: is`. `is` is the test `x is P` ([../features/match.md](../features/match.md)); `src` of modus has no such name today |
 
 ## The counts of `src` and what they decide
 

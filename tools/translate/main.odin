@@ -51,6 +51,12 @@ WATCHED_IDENTIFIERS :: []string {
 	"string16", "rune", "uintptr", "b8", "b16", "b32", "b64",
 }
 
+// The names that formula reserves and Odin does not, and the name of each in
+// a translated file: is is the test x is P (src/md/features/match.md).
+RESERVED_NAMES :: [][2]string {
+	{"is", "is_"},
+}
+
 // Built-in procedures of Odin.
 BUILTIN_PROCEDURES :: []string {
 	"len", "cap", "size_of", "align_of", "offset_of", "offset_of_by_string", "type_of",
@@ -149,6 +155,11 @@ visit :: proc(visitor: ^ast.Visitor, node: ^ast.Node) -> ^ast.Visitor {
 	case ^ast.Ident:
 		if slice.contains(WATCHED_IDENTIFIERS, n.name) {
 			countf(counter, "identifier: %s", n.name)
+		}
+		for pair in RESERVED_NAMES {
+			if n.name == pair[0] {
+				countf(counter, "reserved name: %s", n.name)
+			}
 		}
 	case ^ast.Basic_Directive:
 		countf(counter, "directive: #%s", n.name)
@@ -446,6 +457,11 @@ convert_visit :: proc(visitor: ^ast.Visitor, node: ^ast.Node) -> ^ast.Visitor {
 			return nil
 		}
 	case ^ast.Ident:
+		for pair in RESERVED_NAMES {
+			if n.name == pair[0] {
+				append(&converter.edits, Edit{n.pos.offset, n.end.offset, pair[1]})
+			}
+		}
 		for pair in TARGET_CONSTANTS {
 			if n.name == pair[0] {
 				append(&converter.edits, Edit{n.pos.offset, n.end.offset, fmt.aprintf("%s.%s", TARGET_IMPORT, pair[1])})

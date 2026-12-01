@@ -177,6 +177,14 @@ void context_create(Checker *c);
 void context_close(Checker *c);
 void check_push_context(Checker *c, u32 node);
 void check_statement(Checker *c, u32 node);
+// The local scopes of statements: a block opens one and cuts the stack back at its end.
+void scope_open(Checker *c);
+void scope_close(Checker *c, u32 mark);
+u32 local_variable(Checker *c, Text name, u32 node, u32 type);
+// Patterns (check_pattern.c, src/md/features/match.md).
+bool switch_has_patterns(Checker *c, u32 node, u32 tag_type, bool type_switch);
+void check_switch_patterns(Checker *c, u32 node, u32 type, bool addressable, u32 switch_name, u32 flags);
+Operand check_is(Checker *c, u32 node);
 // Runs the expression of a #run and gives its value as a constant.
 Operand run_expression(Checker *c, u32 node, u32 expression, u32 type);
 void interpreter_destroy(Checker *c);

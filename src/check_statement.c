@@ -4,13 +4,13 @@
 void check_statement(Checker *c, u32 node);
 static void check_body(Checker *c, u32 procedure);
 
-static void scope_open(Checker *c) {
+void scope_open(Checker *c) {
     // The entity 0 marks the start of a block.
     if (c->local_count == c->local_capacity) fault_stop(__FILE__, __LINE__, "the local scopes passed their bound");
     c->locals[c->local_count++] = 0;
 }
 
-static void scope_close(Checker *c, u32 mark) {
+void scope_close(Checker *c, u32 mark) {
     c->local_count = mark;
 }
 
@@ -19,7 +19,7 @@ static void check_statement_list(Checker *c, u32 list) {
     for (u32 i = 0; i < list_count(s, list); i++) check_statement(c, list_items(s, list)[i]);
 }
 
-static u32 local_variable(Checker *c, Text name, u32 node, u32 type) {
+u32 local_variable(Checker *c, Text name, u32 node, u32 type) {
     u32 result = entity_add(c, ENTITY_VARIABLE, name, node);
     Entities *e = &c->program->entities;
     e->states[result] = ENTITY_RESOLVED;
@@ -549,10 +549,11 @@ static void check_range_for(Checker *c, u32 node) {
     scope_close(c, mark);
 }
 
+static void check_switch_cases(Checker *c, u32 node, u32 tag, u32 tag_type, bool tag_ok, u32 union_type);
+
 static void check_switch(Checker *c, u32 node) {
     Source *s = c->source;
     Types *types = c->types;
-    Constants *k = &c->program->constants;
     u32 fields = s->node_a[node];
     u32 init = record_field(s, fields, 0);
     u32 tag = record_field(s, fields, 1);
@@ -564,10 +565,12 @@ static void check_switch(Checker *c, u32 node) {
     if (init != 0) check_statement(c, init);
     u32 tag_type = TYPE_BOOL;
     bool tag_ok = true;
+    bool addressable = false;
     u32 union_type = TYPE_INVALID;
     if (flags & SWITCH_TYPE) {
         // switch v in u: the value node is the right of the tag.
         Operand operand = check_expression(c, s->node_b[tag], TYPE_INVALID);
+        addressable = operand.mode == MODE_VARIABLE;
         tag_ok = false;
         if (operand.mode != MODE_INVALID && types->kinds[operand.type] != KIND_UNION) {
             error_with_type(c, s->node_b[tag], "switch v in takes a union, not", operand.type);
@@ -579,12 +582,37 @@ static void check_switch(Checker *c, u32 node) {
     } else if (tag != 0) {
         Operand operand = check_expression(c, tag, TYPE_INVALID);
         tag_ok = operand.mode != MODE_INVALID;
+        addressable = operand.mode == MODE_VARIABLE;
         if (tag_ok) {
             tag_type = type_default(types, operand.type);
             convert_to(c, tag, &operand, tag_type, "the value of the switch");
         }
     }
     target_push(c, node, label_entity_of(c, label), false);
+    // A switch with patterns (src/md/features/match.md); the switches of
+    // today keep their check and their lowering.
+    bool type_switch = union_type != TYPE_INVALID;
+    bool patterns = (type_switch || (tag_ok && tag != 0)) && switch_has_patterns(c, node, type_switch ? union_type : tag_type, type_switch);
+    Operand plain = {MODE_INVALID, TYPE_INVALID, 0};
+    record(c, node, plain);
+    for (u32 i = 0; i < list_count(s, clauses) && tag == 0; i++) {
+        u32 guard = record_field(s, s->node_a[list_items(s, clauses)[i]], 1);
+        if (guard != 0) error_at(c, guard, "a switch with no value has no guard: its case is a condition");
+    }
+    if (patterns) check_switch_patterns(c, node, type_switch ? union_type : tag_type, addressable, type_switch ? s->node_a[tag] : 0, flags);
+    else check_switch_cases(c, node, tag, tag_type, tag_ok, union_type);
+    c->target_count--;
+    scope_close(c, mark);
+}
+
+// The cases of a switch of today: constants, ranges, the types of a union, nil.
+static void check_switch_cases(Checker *c, u32 node, u32 tag, u32 tag_type, bool tag_ok, u32 union_type) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Constants *k = &c->program->constants;
+    u32 fields = s->node_a[node];
+    u32 clauses = record_field(s, fields, 2);
+    u32 flags = record_field(s, fields, 4);
     u32 defaults = 0;
     u32 clause_count = list_count(s, clauses);
     // The constant values of the cases, to find one twice.
@@ -596,7 +624,7 @@ static void check_switch(Checker *c, u32 node) {
     bool any_range = false;
     for (u32 i = 0; i < clause_count; i++) {
         u32 clause = list_items(s, clauses)[i];
-        u32 expressions = s->node_a[clause];
+        u32 expressions = record_field(s, s->node_a[clause], 0);
         u32 statements = s->node_b[clause];
         if (list_count(s, expressions) == 0) {
             defaults++;
@@ -615,6 +643,9 @@ static void check_switch(Checker *c, u32 node) {
                     if (types->field_types[types->field_firsts[union_type] + v] == variant) found = true;
                 }
                 if (variant != TYPE_INVALID && !found) error_with_type(c, expression, "the union has no variant of this type", variant);
+                for (u32 m = 0; m < seen_variant_count && variant != TYPE_INVALID; m++) {
+                    if (seen_variants[m] == variant) error_at(c, expression, "another case has this variant");
+                }
                 if (seen_variant_count < 4096) seen_variants[seen_variant_count++] = variant;
             } else {
                 Operand nil_operand = {MODE_VALUE, TYPE_UNTYPED_NIL, 0};
@@ -695,8 +726,6 @@ static void check_switch(Checker *c, u32 node) {
         }
     }
     scratch_end(scratch);
-    c->target_count--;
-    scope_close(c, mark);
 }
 
 // A statement after which the code of its block does not go on.
@@ -756,7 +785,7 @@ static bool terminates(Checker *c, u32 node) {
                 u32 clause = list_items(s, clauses)[i];
                 u32 statements = s->node_b[clause];
                 u32 count = list_count(s, statements);
-                if (list_count(s, s->node_a[clause]) == 0) has_default = true;
+                if (list_count(s, record_field(s, s->node_a[clause], 0)) == 0) has_default = true;
                 u32 last = count > 0 ? list_items(s, statements)[count - 1] : 0;
                 bool falls = last != 0 && s->node_kinds[last] == NODE_BRANCH && s->token_kinds[s->node_tokens[last]] == TOKEN_FALLTHROUGH;
                 if (!falls && !terminates(c, last)) all = false;

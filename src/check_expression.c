@@ -2502,7 +2502,10 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
         record(c, node, result);
         break;
     case NODE_UNARY: result = check_unary(c, node, expected); break;
-    case NODE_BINARY: result = check_binary(c, node, expected); break;
+    case NODE_BINARY:
+        if (s->token_kinds[s->node_tokens[node]] == TOKEN_IS) result = check_is(c, node);
+        else result = check_binary(c, node, expected);
+        break;
     case NODE_TERNARY: result = check_ternary(c, node, expected); break;
     case NODE_CALL: result = check_call(c, node, expected); break;
     case NODE_CAST: {
