@@ -863,7 +863,8 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
         } else if (convert_to(c, left_node, &left, types->elements[set], "the value has the type")) {
             if (left.mode == MODE_CONSTANT && right.mode == MODE_CONSTANT) {
                 u64 bit = k->integers[left.constant].low - types->counts[set];
-                bool held = ((k->integers[right.constant].low >> bit) & 1) != 0;
+                Int128 shifted = int128_shift_right(k->integers[right.constant], (u32)bit, false);
+                bool held = (shifted.low & 1) != 0;
                 result = constant_operand(TYPE_UNTYPED_BOOLEAN, constant_boolean(c, op == TOKEN_IN ? held : !held));
             } else {
                 result = value_operand(TYPE_UNTYPED_BOOLEAN);
@@ -1937,11 +1938,15 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
             if (operand.mode != MODE_INVALID && types->kinds[operand.type] != KIND_BIT_SET) {
                 error_with_type(c, items[0], "card takes a bit set, not", operand.type);
             } else if (operand.mode == MODE_CONSTANT) {
-                u64 bits = k->integers[operand.constant].low;
+                // Both words: a bit set may hold 128 bits.
+                u64 words[2] = {k->integers[operand.constant].low, k->integers[operand.constant].high};
                 u64 n = 0;
-                while (bits != 0) {
-                    n += bits & 1;
-                    bits >>= 1;
+                for (u32 w = 0; w < 2; w++) {
+                    u64 bits = words[w];
+                    while (bits != 0) {
+                        n += bits & 1;
+                        bits >>= 1;
+                    }
                 }
                 result = constant_operand(TYPE_UNTYPED_INTEGER, constant_integer(c, int128_from_u64(n)));
             } else if (operand.mode != MODE_INVALID) {

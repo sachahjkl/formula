@@ -348,7 +348,7 @@ Operand check_compound(Checker *c, u32 node, u32 expected) {
         // {.A, .B}: the bits of the values; a constant when each is one.
         u32 element = types->elements[type];
         bool all_constant = true;
-        u64 bits = 0;
+        Int128 bits = int128_from_u64(0);
         bool bits_ok = true;
         for (u32 i = 0; i < count && bits_ok; i++) {
             Operand value = check_value_of_type(c, items[i], element, "the value has the type");
@@ -357,7 +357,7 @@ Operand check_compound(Checker *c, u32 node, u32 expected) {
             } else if (value.mode == MODE_CONSTANT) {
                 u64 bit = k->integers[value.constant].low - types->counts[type];
                 if (bit >= types->sizes[type] * 8) error_at(c, items[i], "this value is outside the bit set");
-                else bits |= (u64)1 << bit;
+                else bits = int128_or(bits, int128_shift_left(int128_from_u64(1), (u32)bit));
             } else {
                 all_constant = false;
             }
@@ -366,7 +366,7 @@ Operand check_compound(Checker *c, u32 node, u32 expected) {
         if (bits_ok && all_constant) {
             result.mode = MODE_CONSTANT;
             result.type = type;
-            result.constant = constant_integer(c, int128_from_u64(bits));
+            result.constant = constant_integer(c, bits);
         } else if (bits_ok) {
             result.mode = MODE_VALUE;
             result.type = type;

@@ -120,7 +120,8 @@ Ir_Type ir_type_of(Types *types, u32 type) {
 // An integer of 128 bits lives in memory in the debug mode: its operations
 // work on its two halves.
 static bool type_wide(Types *types, u32 type) {
-    return (types->kinds[type] == KIND_INTEGER || types->kinds[type] == KIND_ENUM) && types->sizes[type] == 16;
+    Type_Kind kind = (Type_Kind)types->kinds[type];
+    return (kind == KIND_INTEGER || kind == KIND_ENUM || kind == KIND_BIT_SET) && types->sizes[type] == 16;
 }
 
 bool type_in_memory(Types *types, u32 type) {
@@ -1046,12 +1047,43 @@ static u32 word_of(Lowerer *l, u32 value, u32 type) {
 
 // An operation on integers of 128 bits: the address of the result, or a
 // boolean for a comparison. a and b are addresses; b is a count for a shift.
+// The word of a bit set of 128 bits that holds the bit, and the bit in it.
+static u32 wide_bit_word(Lowerer *l, Wide set, u32 bit, u32 *in_word) {
+    u32 sixty_four = constant(l, IR_64, 64);
+    u32 upper = binary_value(l, IR_GREATER_EQUAL, IR_U8, bit, sixty_four, false);
+    u32 mask = constant(l, IR_64, 63);
+    *in_word = binary_value(l, IR_AND, IR_64, bit, mask, false);
+    return emit(l, IR_SELECT, IR_64, upper, set.high, set.low);
+}
+
 static u32 wide_operation(Lowerer *l, Token_Kind op, u32 type, u32 a_address, u32 b_value, u32 b_type) {
     bool is_signed = type_signed(l->types, type);
     Wide a = wide_load(l, a_address);
     Wide value = a;
     u32 result = IR_NO_VALUE;
-    if (op == TOKEN_SHIFT_LEFT || op == TOKEN_SHIFT_RIGHT) {
+    bool set = l->types->kinds[type] == KIND_BIT_SET;
+    // A bit set: + is the union, - the difference.
+    if (set && op == TOKEN_PLUS) op = TOKEN_OR;
+    if (set && op == TOKEN_MINUS) op = TOKEN_AND_NOT;
+    bool subset = set && (op == TOKEN_LESS || op == TOKEN_LESS_EQUAL || op == TOKEN_GREATER || op == TOKEN_GREATER_EQUAL);
+    if (subset) {
+        // a <= b: no bit of a outside b; a < b: and a != b. >= and > swap the sides.
+        Wide b = wide_load(l, b_value);
+        bool swap = op == TOKEN_GREATER_EQUAL || op == TOKEN_GREATER;
+        Wide inner = swap ? b : a;
+        Wide outer = swap ? a : b;
+        u32 outside_low = emit(l, IR_NOT, IR_64, outer.low, IR_NO_VALUE, IR_NO_VALUE);
+        u32 outside_high = emit(l, IR_NOT, IR_64, outer.high, IR_NO_VALUE, IR_NO_VALUE);
+        u32 extra_low = binary_value(l, IR_AND, IR_64, inner.low, outside_low, false);
+        u32 extra_high = binary_value(l, IR_AND, IR_64, inner.high, outside_high, false);
+        u32 extra = binary_value(l, IR_OR, IR_64, extra_low, extra_high, false);
+        u32 zero = constant(l, IR_64, 0);
+        result = binary_value(l, IR_EQUAL, IR_U8, extra, zero, false);
+        if (op == TOKEN_LESS || op == TOKEN_GREATER) {
+            u32 differ = wide_compare(l, IR_NOT_EQUAL, a, b, false);
+            result = binary_value(l, IR_AND, IR_U8, result, differ, false);
+        }
+    } else if (op == TOKEN_SHIFT_LEFT || op == TOKEN_SHIFT_RIGHT) {
         u32 count = word_of(l, b_value, b_type);
         value = wide_shift(l, op == TOKEN_SHIFT_LEFT, is_signed, a, count);
         result = wide_store(l, value);
@@ -1680,11 +1712,16 @@ static u32 lower_binary(Lowerer *l, u32 node) {
         }
         case TOKEN_IN:
         case TOKEN_NOT_IN: {
-            // (set >> (value - least)) & 1.
+            // (set >> (value - least)) & 1; a set of 128 bits picks its word first.
             u32 set_type = l->program->node_types[right_node];
             u32 least = constant(l, IR_64, (i64)types->counts[set_type]);
             u32 bit = binary_value(l, IR_SUBTRACT, IR_64, a, least, false);
-            u32 shifted = emit(l, IR_SHIFT_RIGHT, IR_64, b, bit, 64);
+            u32 word = b;
+            if (type_wide(types, set_type)) {
+                Wide halves = wide_load(l, b);
+                word = wide_bit_word(l, halves, bit, &bit);
+            }
+            u32 shifted = emit(l, IR_SHIFT_RIGHT, IR_64, word, bit, 64);
             u32 one = constant(l, IR_64, 1);
             u32 held = binary_value(l, IR_AND, IR_64, shifted, one, false);
             u32 zero = constant(l, IR_64, 0);
@@ -1911,7 +1948,31 @@ static u32 lower_expression_inner(Lowerer *l, u32 node) {
             result = load_from(l, lower_address(l, node), program->node_types[node]);
             break;
         case NODE_COMPOUND:
-            if (l->types->kinds[program->node_types[node]] == KIND_BIT_SET) {
+            if (l->types->kinds[program->node_types[node]] == KIND_BIT_SET && type_wide(l->types, program->node_types[node])) {
+                // A set of 128 bits: each bit goes to its word.
+                u32 type = program->node_types[node];
+                Wide bits;
+                bits.low = constant(l, IR_64, 0);
+                bits.high = constant(l, IR_64, 0);
+                u32 elements = s->node_b[node];
+                for (u32 i = 0; i < list_count(s, elements); i++) {
+                    u32 value = lower_expression(l, list_items(s, elements)[i]);
+                    u32 least = constant(l, IR_64, (i64)l->types->counts[type]);
+                    u32 bit = binary_value(l, IR_SUBTRACT, IR_64, value, least, false);
+                    u32 sixty_four = constant(l, IR_64, 64);
+                    u32 upper = binary_value(l, IR_GREATER_EQUAL, IR_U8, bit, sixty_four, false);
+                    u32 sixty_three = constant(l, IR_64, 63);
+                    u32 in_word = binary_value(l, IR_AND, IR_64, bit, sixty_three, false);
+                    u32 one = constant(l, IR_64, 1);
+                    u32 mask = emit(l, IR_SHIFT_LEFT, IR_64, one, in_word, 64);
+                    u32 zero = constant(l, IR_64, 0);
+                    u32 low_mask = emit(l, IR_SELECT, IR_64, upper, zero, mask);
+                    u32 high_mask = emit(l, IR_SELECT, IR_64, upper, mask, zero);
+                    bits.low = binary_value(l, IR_OR, IR_64, bits.low, low_mask, false);
+                    bits.high = binary_value(l, IR_OR, IR_64, bits.high, high_mask, false);
+                }
+                result = wide_store(l, bits);
+            } else if (l->types->kinds[program->node_types[node]] == KIND_BIT_SET) {
                 // The bits of the values: 1 << (value - least).
                 u32 type = program->node_types[node];
                 Ir_Type ir_type = ir_type_of(l->types, type);
@@ -3042,8 +3103,15 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
     }
     case BUILTIN_CARD: {
         u32 value = lower_expression(l, items[0]);
-        u32 x = emit(l, IR_CONVERT, IR_64, value, IR_NO_VALUE, IR_NO_VALUE);
-        result = bits_counted(l, x);
+        if (type_wide(l->types, l->program->node_types[items[0]])) {
+            Wide halves = wide_load(l, value);
+            u32 low = bits_counted(l, halves.low);
+            u32 high = bits_counted(l, halves.high);
+            result = binary_value(l, IR_ADD, IR_64, low, high, false);
+        } else {
+            u32 x = emit(l, IR_CONVERT, IR_64, value, IR_NO_VALUE, IR_NO_VALUE);
+            result = bits_counted(l, x);
+        }
         break;
     }
     case BUILTIN_COPY: case BUILTIN_MEM_COPY: case BUILTIN_MEM_COPY_NON_OVERLAPPING: case BUILTIN_MEM_ZERO:
@@ -4024,9 +4092,16 @@ static void lower_bit_set_for(Lowerer *l, u32 node) {
     u32 type = program->node_types[expression];
     u32 element = types->elements[type];
     u32 set = lower_expression(l, expression);
-    Ir_Type set_type = ir_type_of(types, type);
-    u32 wide = ir_type_of(types, TYPE_U64);
-    u32 bits = set_type == wide ? set : emit(l, IR_CONVERT, wide, set, IR_NO_VALUE, IR_NO_VALUE);
+    bool halves = type_wide(types, type);
+    Wide words = {0, 0};
+    u32 bits = IR_NO_VALUE;
+    if (halves) {
+        words = wide_load(l, set);
+    } else {
+        Ir_Type set_type = ir_type_of(types, type);
+        u32 wide = ir_type_of(types, TYPE_U64);
+        bits = set_type == wide ? set : emit(l, IR_CONVERT, wide, set, IR_NO_VALUE, IR_NO_VALUE);
+    }
     u32 counter = variable_new(l, IR_64);
     ensure_block(l);
     write_variable(l, counter, l->block, constant(l, IR_64, 0));
@@ -4044,7 +4119,9 @@ static void lower_bit_set_for(Lowerer *l, u32 node) {
     seal_block(l, test_block);
     l->block = test_block;
     u32 bit = read_variable(l, counter, test_block);
-    u32 shifted = emit(l, IR_SHIFT_RIGHT, IR_64, bits, bit, 64);
+    u32 in_word = bit;
+    u32 word = halves ? wide_bit_word(l, words, bit, &in_word) : bits;
+    u32 shifted = emit(l, IR_SHIFT_RIGHT, IR_64, word, in_word, 64);
     u32 one = constant(l, IR_64, 1);
     u32 held = binary_value(l, IR_AND, IR_64, shifted, one, false);
     u32 zero = constant(l, IR_64, 0);

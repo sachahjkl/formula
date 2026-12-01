@@ -69,7 +69,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 | Unions | `union { A, B }`, `#no_nil`, `#shared_nil` | Layout of Odin: the data, then the tag. `switch v in u` reads a copy of the variant; `switch &v in u` names the variant in `u` itself, so a write changes `u` |
 | Distinct types | `Handle :: distinct u64` | No implicit conversion |
 | Arrays | `[N]T`, `[]T` (slice: address and count), `[^]T` (multi-pointer), `string` (a slice of bytes of UTF-8), `cstring` | Bounds checked by default, `#no_bounds_check`. A slice literal `[]T{...}` keeps its elements in an array of the procedure, or, at the level of the file, in an array of the section of its variable, as in Odin; an element may name its index |
-| Bit sets | `bit_set[E; u32]`, `bit_set[0..<64]` | A flag set is a bit set of an enumeration |
+| Bit sets | `bit_set[E; u32]`, `bit_set[0..<64]`, `bit_set[0..<128; u128]` | A flag set is a bit set of an enumeration. A set of 128 bits lives in memory as an integer of 128 bits |
 | Vectors | `#simd[N]T` | First class: section "Vectors" |
 | Integers | `i8` to `i128`, `u8` to `u128`, `int`, `uint` (64 bits), `uintptr`, endian forms `u32le`, `u32be` | `i128` and `u128` are full types: section "Integers of 128 bits" |
 | Floats | `f32`, `f64` | No `f16` and no 80-bit float until a user needs it |

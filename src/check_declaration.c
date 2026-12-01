@@ -890,7 +890,6 @@ static u32 check_type_expression(Checker *c, u32 node, u32 named) {
                 else result = type_bit_set(types, element, backing, lowest.low, bits);
             }
         }
-        if (result != TYPE_INVALID && types->sizes[result] > 8) error_at(c, node, "bit sets of more than 64 bits come with the integers of 128 bits of this compiler");
         break;
     }
     case NODE_DISTINCT_TYPE: {
