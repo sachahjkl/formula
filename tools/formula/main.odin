@@ -1,13 +1,15 @@
 // The project tool: it checks the changelog fragments and the roadmap, builds
-// the compiler with clang and with chibicc, and runs the tests. Run it from the
+// the compiler with clang and with chibicc, runs the tests, and times the
+// benchmarks against C, Rust and Odin. Run it from the
 // root of the repository: odin run tools/formula -- <command>.
 package formula_tool
 
 import "core:fmt"
 import "core:os"
 import "core:slice"
+import "core:strconv"
 
-USAGE :: "usage: formula check | build [--release] | test [--release] | translate | measure | site"
+USAGE :: "usage: formula check | build [--release] | test [--release] | translate | measure | site | bench [--runs N]"
 
 // The entries of a folder in the order of their names, so each run does the same steps.
 entries_sorted :: proc(folder: string) -> (entries: []os.File_Info, ok: bool) {
@@ -21,12 +23,31 @@ entries_sorted :: proc(folder: string) -> (entries: []os.File_Info, ok: bool) {
 	return entries, true
 }
 
+// bench takes "--runs N", the count of runs of each program, in place of --release.
+bench_main :: proc(options: []string) -> bool {
+	runs := BENCH_RUNS_DEFAULT
+	valid := len(options) == 0
+	if len(options) == 2 && options[0] == "--runs" {
+		count, count_ok := strconv.parse_int(options[1])
+		valid = count_ok && count > 0
+		runs = count
+	}
+	if !valid {
+		fmt.eprintln(USAGE)
+		os.exit(2)
+	}
+	return bench(runs)
+}
+
 main :: proc() {
 	if len(os.args) < 2 {
 		fmt.eprintln(USAGE)
 		os.exit(2)
 	}
 	command := os.args[1]
+	if command == "bench" {
+		os.exit(bench_main(os.args[2:]) ? 0 : 1)
+	}
 	release := false
 	for option in os.args[2:] {
 		if option != "--release" || command == "check" || command == "translate" || command == "measure" || command == "site" {

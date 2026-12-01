@@ -109,9 +109,14 @@
     formatter.${system} = pkgs.alejandra;
 
     devShells.${system}.default = pkgs.mkShell {
-      packages = preCommitCheck.enabledPackages ++ [odin] ++ compilerBuildTools;
+      # rustc builds the Rust programs of the command bench; it links with
+      # the cc of the shell.
+      packages = preCommitCheck.enabledPackages ++ [odin pkgs.rustc] ++ compilerBuildTools;
       # The source of modus that the command translate converts.
       MODUS_SOURCE = modus;
+      # The C compiler of the command bench: the clang of the shell is plain
+      # for the compiler, and the C programs of bench need a C library.
+      BENCHMARK_CC = "${pkgs.llvmPackages_18.clang}/bin/clang";
       inherit (preCommitCheck) shellHook;
     };
   };
