@@ -7,7 +7,7 @@ static const char *const op_names[] = {
     "shift_left", "shift_right", "negate", "not", "equal", "not_equal", "less", "less_equal", "greater", "greater_equal",
     "convert", "select", "slot", "load", "store", "call", "result", "jump", "branch", "return", "trap", "copy", "zero",
     "bounds", "data", "procedure", "call_indirect", "context", "set_context", "atomic", "fence", "cycles", "cpuid", "xgetbv", "rdrand", "rdseed", "breakpoint", "syscall", "host", "multiply_high", "vector", "vector_load", "vector_store", "vector_value", "vector_extract", "vector_insert",
-    "move", "fill", "pause", "sqrt",
+    "move", "fill", "pause", "sqrt", "x86",
 };
 
 static void print_value(Ir *ir, Output *out, u32 v) {
@@ -90,9 +90,13 @@ void ir_print(Arena *arena, Program *program, u32 procedure, Output *out) {
                     output_c(out, ", ");
                     print_value(&ir, out, ir.b[v]);
                 }
-                if (op == IR_SELECT || op == IR_VECTOR || op == IR_MOVE) {
+                if (op == IR_SELECT || op == IR_VECTOR || op == IR_MOVE || (op == IR_X86 && ir.c[v] != IR_NO_VALUE)) {
                     output_c(out, ", ");
                     print_value(&ir, out, ir.c[v]);
+                }
+                if (op == IR_X86) {
+                    output_c(out, " #");
+                    output_u64(out, ir.b2[v]);
                 }
                 break;
             }

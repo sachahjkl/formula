@@ -83,6 +83,10 @@ typedef enum Ir_Op {
                       // removes it, so it is the form of mem_zero_volatile too
     IR_PAUSE,         // pause: the hint of a spin loop
     IR_SQRT,          // a: a float; its square root, rounded to nearest
+    IR_X86,           // an instruction of a kernel: b2: the builtin minus BUILTIN_X86_FIRST;
+                      // a, b, c: the operands, IR_NO_VALUE past the last; constants: the
+                      // number of the control or debug register. The results 1 and 2 as
+                      // those of a call, in rdx and rcx
 } Ir_Op;
 
 // The operations of IR_VECTOR on each lane.

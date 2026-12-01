@@ -1,0 +1,3 @@
+type: Added
+
+**The instructions of a kernel as intrinsics**: `x86_in_8` to `x86_in_32`, `x86_out_8` to `x86_out_32`, `x86_rdmsr`, `x86_wrmsr`, `x86_xsetbv`, `x86_read_cr`, `x86_write_cr`, `x86_read_dr`, `x86_write_dr`, `x86_cli`, `x86_sti`, `x86_stac`, `x86_clac`, `x86_invlpg`, `x86_clflush`, `x86_lidt`, `x86_ltr`, `x86_gs_load`, `x86_div` (rdx:rax by a word) and `x86_rep_movsb` give the instructions that the `asm` procedures of modus run, and the translator writes each of the 35 `asm` procedures of modus with them, so no translated file holds `asm`. A test file can check the code of the release mode with `// release code:`.

@@ -693,6 +693,69 @@ static u32 call_arguments(Ir *ir, i64 *values, u32 v, i64 *out) {
     return count;
 }
 
+// The instructions of a kernel at compile time. x86_div and x86_rep_movsb
+// compute; the others need the processor of the target in its kernel mode,
+// so the run stops. In the order of Builtin from BUILTIN_X86_FIRST.
+static const char *const x86_faults[] = {
+    "x86_in_8 at compile time: a port of the target",
+    "x86_in_16 at compile time: a port of the target",
+    "x86_in_32 at compile time: a port of the target",
+    "x86_out_8 at compile time: a port of the target",
+    "x86_out_16 at compile time: a port of the target",
+    "x86_out_32 at compile time: a port of the target",
+    "x86_rdmsr at compile time: a register of the target",
+    "x86_wrmsr at compile time: a register of the target",
+    "x86_xsetbv at compile time: a register of the target",
+    "x86_read_cr at compile time: a register of the target",
+    "x86_write_cr at compile time: a register of the target",
+    "x86_read_dr at compile time: a register of the target",
+    "x86_write_dr at compile time: a register of the target",
+    "x86_cli at compile time: a flag of the target",
+    "x86_sti at compile time: a flag of the target",
+    "x86_stac at compile time: a flag of the target",
+    "x86_clac at compile time: a flag of the target",
+    "x86_invlpg at compile time: the page table of the target",
+    "x86_clflush at compile time: the caches of the target",
+    "x86_lidt at compile time: a register of the target",
+    "x86_ltr at compile time: a register of the target",
+    "x86_gs_load at compile time: the gs base of the target",
+};
+
+static void x86_run(Interpreter *in, Ir *ir, u32 v, i64 *values, i64 *more, u32 procedure) {
+    Builtin builtin = (Builtin)(BUILTIN_X86_FIRST + ir->b2[v]);
+    if (builtin == BUILTIN_X86_DIV) {
+        // rdx:rax by the divisor, as div: the processor faults on 0 and on a
+        // quotient past 64 bits, and so does the run.
+        u64 divisor = (u64)values[ir->c[v]];
+        Int128 dividend = {(u64)values[ir->a[v]], (u64)values[ir->b[v]]};
+        if (divisor == 0) {
+            fault(in, "a division by zero", procedure);
+        } else if (dividend.high >= divisor) {
+            fault(in, "x86_div: the quotient passes 64 bits", procedure);
+        } else {
+            Int128 remainder;
+            Int128 quotient = int128_divide(dividend, int128_from_u64(divisor), false, &remainder);
+            values[v] = (i64)quotient.low;
+            more[(u64)v * 3] = (i64)remainder.low;
+        }
+    } else if (builtin == BUILTIN_X86_REP_MOVSB) {
+        // Upward, one byte after the other: an overlap repeats bytes, as the instruction does.
+        u64 destination = (u64)values[ir->a[v]];
+        u64 source = (u64)values[ir->b[v]];
+        u64 count = (u64)values[ir->c[v]];
+        u8 *to = count != 0 ? memory_at(in, destination, count, true, procedure) : NULL;
+        u8 *from = count != 0 ? memory_at(in, source, count, false, procedure) : NULL;
+        if (to != NULL && from != NULL) {
+            for (u64 i = 0; i < count; i++) to[i] = from[i];
+        }
+        values[v] = (i64)(destination + count);
+        more[(u64)v * 3] = (i64)(source + count);
+        more[(u64)v * 3 + 1] = 0;
+    } else {
+        fault(in, x86_faults[ir->b2[v]], procedure);
+    }
+}
+
 // keep: the slots of the frame stay, for the value of a #run that lives in them.
 static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments, u32 argument_count, i64 *results, bool keep) {
     Temp frame = temp_begin(&in->memory);
@@ -959,6 +1022,7 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
             case IR_CPUID: fault(in, "x86_cpuid at compile time: the output must not depend on the host", procedure); break;
             case IR_XGETBV: fault(in, "x86_xgetbv at compile time: the output must not depend on the host", procedure); break;
             case IR_RDRAND: case IR_RDSEED: fault(in, "x86_rdrand and x86_rdseed at compile time: the output must not depend on the host", procedure); break;
+            case IR_X86: x86_run(in, ir, v, values, more, procedure); break;
             case IR_BREAKPOINT: fault(in, "a debug trap", procedure); break;
             case IR_SYSCALL: fault(in, "a system call at compile time: the output must not depend on the host", procedure); break;
             case IR_HOST: {

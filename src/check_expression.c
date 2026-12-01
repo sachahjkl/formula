@@ -1285,6 +1285,98 @@ static u32 results_type(Checker *c, const u32 *results, u32 count) {
     return result;
 }
 
+// The instructions of a kernel: the types of the arguments and of the
+// results, in the registers of the instruction. A register is the first
+// argument of x86_read_cr and its neighbours, a constant that the table
+// leaves out of the count.
+typedef struct X86_Intrinsic {
+    Builtin builtin;
+    const char *usage;
+    u32 argument_count;
+    u32 arguments[3];
+    u32 result_count;
+    u32 results[3];
+} X86_Intrinsic;
+
+// In the order of Builtin from BUILTIN_X86_FIRST.
+static const X86_Intrinsic x86_intrinsics[] = {
+    {BUILTIN_X86_IN_8, "x86_in_8 takes the port", 1, {TYPE_U16}, 1, {TYPE_U8}},
+    {BUILTIN_X86_IN_16, "x86_in_16 takes the port", 1, {TYPE_U16}, 1, {TYPE_U16}},
+    {BUILTIN_X86_IN_32, "x86_in_32 takes the port", 1, {TYPE_U16}, 1, {TYPE_U32}},
+    {BUILTIN_X86_OUT_8, "x86_out_8 takes the port and the value", 2, {TYPE_U16, TYPE_U8}, 0, {0}},
+    {BUILTIN_X86_OUT_16, "x86_out_16 takes the port and the value", 2, {TYPE_U16, TYPE_U16}, 0, {0}},
+    {BUILTIN_X86_OUT_32, "x86_out_32 takes the port and the value", 2, {TYPE_U16, TYPE_U32}, 0, {0}},
+    {BUILTIN_X86_RDMSR, "x86_rdmsr takes the number of the register", 1, {TYPE_U32}, 2, {TYPE_U32, TYPE_U32}},
+    {BUILTIN_X86_WRMSR, "x86_wrmsr takes the number of the register, the low half and the high half", 3, {TYPE_U32, TYPE_U32, TYPE_U32}, 0, {0}},
+    {BUILTIN_X86_XSETBV, "x86_xsetbv takes the number of the register, the low half and the high half", 3, {TYPE_U32, TYPE_U32, TYPE_U32}, 0, {0}},
+    {BUILTIN_X86_READ_CR, "x86_read_cr takes the number of the control register", 0, {0}, 1, {TYPE_U64}},
+    {BUILTIN_X86_WRITE_CR, "x86_write_cr takes the number of the control register and the value", 1, {TYPE_U64}, 0, {0}},
+    {BUILTIN_X86_READ_DR, "x86_read_dr takes the number of the debug register", 0, {0}, 1, {TYPE_U64}},
+    {BUILTIN_X86_WRITE_DR, "x86_write_dr takes the number of the debug register and the value", 1, {TYPE_U64}, 0, {0}},
+    {BUILTIN_X86_CLI, "x86_cli takes no argument", 0, {0}, 0, {0}},
+    {BUILTIN_X86_STI, "x86_sti takes no argument", 0, {0}, 0, {0}},
+    {BUILTIN_X86_STAC, "x86_stac takes no argument", 0, {0}, 0, {0}},
+    {BUILTIN_X86_CLAC, "x86_clac takes no argument", 0, {0}, 0, {0}},
+    {BUILTIN_X86_INVLPG, "x86_invlpg takes the address", 1, {TYPE_RAWPTR}, 0, {0}},
+    {BUILTIN_X86_CLFLUSH, "x86_clflush takes the address", 1, {TYPE_RAWPTR}, 0, {0}},
+    {BUILTIN_X86_LIDT, "x86_lidt takes the address of the descriptor", 1, {TYPE_RAWPTR}, 0, {0}},
+    {BUILTIN_X86_LTR, "x86_ltr takes the selector", 1, {TYPE_U16}, 0, {0}},
+    {BUILTIN_X86_GS_LOAD, "x86_gs_load takes the offset", 1, {TYPE_UINTPTR}, 1, {TYPE_UINTPTR}},
+    {BUILTIN_X86_DIV, "x86_div takes the low half, the high half and the divisor", 3, {TYPE_U64, TYPE_U64, TYPE_U64}, 2, {TYPE_U64, TYPE_U64}},
+    {BUILTIN_X86_REP_MOVSB, "x86_rep_movsb takes the destination, the source and the count", 3, {TYPE_U64, TYPE_U64, TYPE_U64}, 3, {TYPE_U64, TYPE_U64, TYPE_U64}},
+};
+
+// The control registers that mov reaches in 64-bit mode, and the debug registers.
+static bool x86_register_valid(Builtin builtin, u64 number) {
+    bool control = builtin == BUILTIN_X86_READ_CR || builtin == BUILTIN_X86_WRITE_CR;
+    bool result = control ? (number == 0 || number == 2 || number == 3 || number == 4 || number == 8)
+                          : (number <= 3 || number == 6 || number == 7);
+    return result;
+}
+
+static Operand check_x86(Checker *c, u32 node, Builtin builtin) {
+    Source *s = c->source;
+    u32 arguments = s->node_b[node];
+    u32 count = list_count(s, arguments);
+    u32 *items = list_items(s, arguments);
+    Operand result = invalid();
+    const X86_Intrinsic *intrinsic = &x86_intrinsics[builtin - BUILTIN_X86_FIRST];
+    bool numbered = builtin == BUILTIN_X86_READ_CR || builtin == BUILTIN_X86_WRITE_CR || builtin == BUILTIN_X86_READ_DR || builtin == BUILTIN_X86_WRITE_DR;
+    u32 first = numbered ? 1 : 0;
+    if (count != first + intrinsic->argument_count) {
+        error_at(c, node, intrinsic->usage);
+    } else {
+        bool valid = true;
+        if (numbered) {
+            Operand number = check_value_of_type(c, items[0], TYPE_U32, "the number of the register has the type");
+            if (number.mode == MODE_INVALID) {
+                valid = false;
+            } else if (number.mode != MODE_CONSTANT) {
+                error_at(c, items[0], "the number of the register is a constant");
+                valid = false;
+            } else if (!x86_register_valid(builtin, c->program->constants.integers[number.constant].low)) {
+                bool control = builtin == BUILTIN_X86_READ_CR || builtin == BUILTIN_X86_WRITE_CR;
+                error_at(c, items[0], control ? "a control register is 0, 2, 3, 4 or 8" : "a debug register is 0, 1, 2, 3, 6 or 7");
+                valid = false;
+            }
+        }
+        for (u32 i = 0; i < intrinsic->argument_count; i++) {
+            if (check_value_of_type(c, items[first + i], intrinsic->arguments[i], "this argument has the type").mode == MODE_INVALID) valid = false;
+        }
+        if (!valid) {
+            // The diagnostic is out.
+        } else if (intrinsic->result_count == 0) {
+            result = (Operand){MODE_NO_VALUE, TYPE_VOID, 0};
+        } else if (intrinsic->result_count == 1) {
+            result = value_operand(intrinsic->results[0]);
+        } else {
+            c->program->node_types[s->node_a[node]] = results_type(c, intrinsic->results, intrinsic->result_count);
+            result = value_operand(type_tuple(c->types, c->types->field_firsts[c->program->node_types[s->node_a[node]]], intrinsic->result_count));
+        }
+    }
+    return result;
+}
+
 static Operand check_intrinsic(Checker *c, u32 node, Builtin builtin) {
     Source *s = c->source;
     u32 arguments = s->node_b[node];
@@ -1848,6 +1940,13 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
     case BUILTIN_XGETBV: case BUILTIN_RDRAND: case BUILTIN_RDSEED:
     case BUILTIN_TRAP: case BUILTIN_DEBUG_TRAP: case BUILTIN_SYSCALL: case BUILTIN_PTR_OFFSET: case BUILTIN_PTR_SUB:
         result = check_intrinsic(c, node, builtin);
+        break;
+    case BUILTIN_X86_IN_8: case BUILTIN_X86_IN_16: case BUILTIN_X86_IN_32: case BUILTIN_X86_OUT_8: case BUILTIN_X86_OUT_16:
+    case BUILTIN_X86_OUT_32: case BUILTIN_X86_RDMSR: case BUILTIN_X86_WRMSR: case BUILTIN_X86_XSETBV: case BUILTIN_X86_READ_CR:
+    case BUILTIN_X86_WRITE_CR: case BUILTIN_X86_READ_DR: case BUILTIN_X86_WRITE_DR: case BUILTIN_X86_CLI: case BUILTIN_X86_STI:
+    case BUILTIN_X86_STAC: case BUILTIN_X86_CLAC: case BUILTIN_X86_INVLPG: case BUILTIN_X86_CLFLUSH: case BUILTIN_X86_LIDT:
+    case BUILTIN_X86_LTR: case BUILTIN_X86_GS_LOAD: case BUILTIN_X86_DIV: case BUILTIN_X86_REP_MOVSB:
+        result = check_x86(c, node, builtin);
         break;
     case BUILTIN_HOST_WORKSPACE_CREATE:
     case BUILTIN_HOST_WORKSPACE_COMPILE:

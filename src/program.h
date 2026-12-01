@@ -106,6 +106,32 @@ typedef enum Builtin {
     BUILTIN_XGETBV,
     BUILTIN_RDRAND,
     BUILTIN_RDSEED,
+    // The instructions of x86-64 that a kernel runs, each one an IR_X86 whose
+    // b2 is its distance from BUILTIN_X86_FIRST: keep them in one run.
+    BUILTIN_X86_IN_8,
+    BUILTIN_X86_IN_16,
+    BUILTIN_X86_IN_32,
+    BUILTIN_X86_OUT_8,
+    BUILTIN_X86_OUT_16,
+    BUILTIN_X86_OUT_32,
+    BUILTIN_X86_RDMSR,
+    BUILTIN_X86_WRMSR,
+    BUILTIN_X86_XSETBV,
+    BUILTIN_X86_READ_CR,
+    BUILTIN_X86_WRITE_CR,
+    BUILTIN_X86_READ_DR,
+    BUILTIN_X86_WRITE_DR,
+    BUILTIN_X86_CLI,
+    BUILTIN_X86_STI,
+    BUILTIN_X86_STAC,
+    BUILTIN_X86_CLAC,
+    BUILTIN_X86_INVLPG,
+    BUILTIN_X86_CLFLUSH,
+    BUILTIN_X86_LIDT,
+    BUILTIN_X86_LTR,
+    BUILTIN_X86_GS_LOAD,
+    BUILTIN_X86_DIV,
+    BUILTIN_X86_REP_MOVSB,
     BUILTIN_TRAP,
     BUILTIN_DEBUG_TRAP,
     BUILTIN_SYSCALL,
@@ -189,6 +215,8 @@ typedef enum Builtin {
     BUILTIN_OVERFLOW_MUL,
     BUILTIN_SIMD_EXTRACT_MSBS,
 } Builtin;
+
+#define BUILTIN_X86_FIRST BUILTIN_X86_IN_8
 
 typedef struct Entities {
     u8 *kinds;

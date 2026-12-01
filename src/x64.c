@@ -947,6 +947,122 @@ static void vector_moves(Generator *g, U32_Array *instructions, u32 index) {
     }
 }
 
+// The instructions of a kernel (IR_X86). Each operand goes to the register
+// of the instruction through the scratch registers rax, rcx, rdx and r11, so
+// no value is in the way; rep movsb saves rsi and rdi, which hold values. The
+// results 1 and 2 stay in rdx and rcx for IR_RESULT.
+static void emit_x86(Generator *g, u32 v) {
+    Ir *ir = g->ir;
+    Emitter *e = g->e;
+    Builtin builtin = (Builtin)(BUILTIN_X86_FIRST + ir->b2[v]);
+    u8 number = (u8)ir->constants[v];
+    // The ModRM of mov between rax and a control or debug register; cr8 takes REX.R.
+    u8 register_modrm = (u8)(0xC0 | ((number & 7) << 3));
+    switch (builtin) {
+    case BUILTIN_X86_IN_8:
+    case BUILTIN_X86_IN_16:
+    case BUILTIN_X86_IN_32:
+        load_value(g, RDX, ir->a[v]);
+        if (builtin == BUILTIN_X86_IN_16) emit(e, 0x66);
+        emit(e, builtin == BUILTIN_X86_IN_8 ? 0xEC : 0xED);          // in al, dx / in ax, dx / in eax, dx
+        canonical(e, RAX, (Ir_Type)ir->types[v]);
+        store_value(g, v, RAX);
+        break;
+    case BUILTIN_X86_OUT_8:
+    case BUILTIN_X86_OUT_16:
+    case BUILTIN_X86_OUT_32:
+        load_value(g, RDX, ir->a[v]);
+        load_value(g, RAX, ir->b[v]);
+        if (builtin == BUILTIN_X86_OUT_16) emit(e, 0x66);
+        emit(e, builtin == BUILTIN_X86_OUT_8 ? 0xEE : 0xEF);         // out dx, al / out dx, ax / out dx, eax
+        break;
+    case BUILTIN_X86_RDMSR:
+        // rdmsr clears the high halves of rax and rdx.
+        load_value(g, RCX, ir->a[v]);
+        emit(e, 0x0F); emit(e, 0x32);                                // rdmsr
+        store_value(g, v, RAX);
+        break;
+    case BUILTIN_X86_WRMSR:
+    case BUILTIN_X86_XSETBV:
+        load_value(g, RCX, ir->a[v]);
+        load_value(g, RAX, ir->b[v]);
+        load_value(g, RDX, ir->c[v]);
+        if (builtin == BUILTIN_X86_WRMSR) {
+            emit(e, 0x0F); emit(e, 0x30);                            // wrmsr
+        } else {
+            emit(e, 0x0F); emit(e, 0x01); emit(e, 0xD1);             // xsetbv
+        }
+        break;
+    case BUILTIN_X86_READ_CR:
+    case BUILTIN_X86_READ_DR:
+        if (number >= 8) emit(e, 0x44);                              // REX.R: cr8
+        emit(e, 0x0F); emit(e, builtin == BUILTIN_X86_READ_CR ? 0x20 : 0x21); emit(e, register_modrm); // mov rax, crN / drN
+        store_value(g, v, RAX);
+        break;
+    case BUILTIN_X86_WRITE_CR:
+    case BUILTIN_X86_WRITE_DR:
+        load_value(g, RAX, ir->a[v]);
+        if (number >= 8) emit(e, 0x44);
+        emit(e, 0x0F); emit(e, builtin == BUILTIN_X86_WRITE_CR ? 0x22 : 0x23); emit(e, register_modrm); // mov crN / drN, rax
+        break;
+    case BUILTIN_X86_CLI: emit(e, 0xFA); break;                      // cli
+    case BUILTIN_X86_STI: emit(e, 0xFB); break;                      // sti
+    case BUILTIN_X86_STAC: emit(e, 0x0F); emit(e, 0x01); emit(e, 0xCB); break; // stac
+    case BUILTIN_X86_CLAC: emit(e, 0x0F); emit(e, 0x01); emit(e, 0xCA); break; // clac
+    case BUILTIN_X86_INVLPG:
+        load_value(g, RAX, ir->a[v]);
+        emit(e, 0x0F); emit(e, 0x01); emit(e, 0x38);                 // invlpg [rax]
+        break;
+    case BUILTIN_X86_CLFLUSH:
+        load_value(g, RAX, ir->a[v]);
+        emit(e, 0x0F); emit(e, 0xAE); emit(e, 0x38);                 // clflush [rax]
+        break;
+    case BUILTIN_X86_LIDT:
+        load_value(g, RAX, ir->a[v]);
+        emit(e, 0x0F); emit(e, 0x01); emit(e, 0x18);                 // lidt [rax]
+        break;
+    case BUILTIN_X86_LTR:
+        load_value(g, RAX, ir->a[v]);
+        emit(e, 0x0F); emit(e, 0x00); emit(e, 0xD8);                 // ltr ax
+        break;
+    case BUILTIN_X86_GS_LOAD:
+        load_value(g, RAX, ir->a[v]);
+        emit(e, 0x65); emit(e, 0x48); emit(e, 0x8B); emit(e, 0x00);  // mov rax, gs:[rax]
+        store_value(g, v, RAX);
+        break;
+    case BUILTIN_X86_DIV:
+        // The quotient in rax, the remainder in rdx. The processor faults when
+        // the divisor is 0 or the quotient passes 64 bits.
+        load_value(g, RAX, ir->a[v]);
+        load_value(g, RDX, ir->b[v]);
+        load_value(g, R11, ir->c[v]);
+        emit(e, 0x49); emit(e, 0xF7); emit(e, 0xF3);                 // div r11
+        store_value(g, v, RAX);
+        break;
+    case BUILTIN_X86_REP_MOVSB:
+        // The operands through rax, rdx and r11 first, before rdi, rsi or rcx
+        // is written. The ends of rdi and rsi go to rax and rdx.
+        load_value(g, RAX, ir->a[v]);
+        load_value(g, RDX, ir->b[v]);
+        load_value(g, R11, ir->c[v]);
+        push(e, RSI);
+        push(e, RDI);
+        move(e, RDI, RAX);
+        move(e, RSI, RDX);
+        move(e, RCX, R11);
+        emit(e, 0xFC);                                               // cld
+        emit(e, 0xF3); emit(e, 0xA4);                                // rep movsb
+        move(e, RAX, RDI);
+        move(e, RDX, RSI);
+        pop(e, RDI);
+        pop(e, RSI);
+        store_value(g, v, RAX);
+        break;
+    default:
+        break;
+    }
+}
+
 static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     Ir *ir = g->ir;
     Emitter *e = g->e;
@@ -1565,6 +1681,9 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     case IR_PAUSE:
         emit(e, 0xF3); emit(e, 0x90);                   // pause
         break;
+    case IR_X86:
+        emit_x86(g, v);
+        break;
     case IR_SQRT: {
         // sqrtss or sqrtsd xmm0, xmm0.
         load_float(g, 0, ir->a[v]);
@@ -1605,7 +1724,7 @@ static bool has_location(Ir *ir, u32 v) {
     return op != IR_NOP && op != IR_CONSTANT && op != IR_SLOT && op != IR_DATA && op != IR_PROCEDURE && op != IR_STORE && op != IR_JUMP &&
            op != IR_BRANCH && op != IR_RETURN && op != IR_TRAP && op != IR_COPY && op != IR_ZERO && op != IR_BOUNDS && op != IR_SET_CONTEXT &&
            op != IR_FENCE && op != IR_BREAKPOINT && op != IR_VECTOR && op != IR_VECTOR_STORE && op != IR_MOVE && op != IR_FILL &&
-           op != IR_PAUSE;
+           op != IR_PAUSE && !(op == IR_X86 && ir->types[v] == IR_VOID);
 }
 
 // Calls f for each value operand of the instruction.
@@ -1623,7 +1742,7 @@ static bool has_location(Ir *ir, u32 v) {
         case IR_NEGATE: case IR_NOT: case IR_CONVERT: case IR_LOAD: case IR_BRANCH: case IR_ZERO:      \
         case IR_SET_CONTEXT:                                                                           \
             operands_[0] = (ir)->a[v]; break;                                                          \
-        case IR_SELECT: case IR_ATOMIC: case IR_VECTOR: case IR_MOVE:                                  \
+        case IR_SELECT: case IR_ATOMIC: case IR_VECTOR: case IR_MOVE: case IR_X86:                     \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; operands_[2] = (ir)->c[v]; break;    \
         case IR_XGETBV: operands_[0] = (ir)->a[v]; break;                                             \
         case IR_CPUID: case IR_VECTOR_STORE: case IR_VECTOR_VALUE: case IR_VECTOR_INSERT: case IR_FILL: \

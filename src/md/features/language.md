@@ -94,7 +94,25 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 - **A `foreign` block of Odin is a list of declarations of its scope.** `foreign _ { ... }` and `foreign name { ... }` parse at the level of the file and in a block, as in a `when`. Each declaration keeps the attributes of the block before its own (`@(link_prefix)`, for the build program). A procedure type with no call form takes the one of `@(default_calling_convention)`. The name of the library and `foreign import name "path"` (or `{"a", "b"}`) are read and dropped: the build binds a declaration with no body by its name, never by a library of the host.
 - **An attribute on an import** (`@(require) import "x"`) is read and dropped: each import is a part of the build.
 - **Attributes.** The compiler acts on the attributes that it knows (`@(export)`, `@(private)`, `@(link_name)`, `@(rodata)`, `@(require_results)`, `@(optimization_mode)`, `@(enable_target_feature)`, `@(static)`). It keeps each other attribute on its declaration, with no check, for the build program: `@(log_fact)` of modus is read by the build program of modus, not by the compiler.
-- **Intrinsics first, inline assembly later.** An instruction that the language does not give is an intrinsic: `x86_cpuid(leaf, subleaf) -> (eax, ebx, ecx, edx)`, `x86_xgetbv(register) -> (low, high)`, `x86_rdrand() -> (value, ok)`, `x86_rdseed() -> (value, ok)`. At compile time they stop the run: their values depend on the host. The parser stops at `asm(` with the diagnostic "inline assembly is not in formula". The 35 uses of `asm()` of the fork of Odin in modus become intrinsics. An intrinsic needs a change of the compiler for each new instruction, so inline assembly with declared inputs, outputs and clobbers, as the `asm()` of the fork has, is a later step (`ROADMAP.md`, "Maybe"). The declarations let the allocator and the optimiser keep their facts around the block.
+- **Intrinsics first, inline assembly later.** An instruction that the language does not give is an intrinsic: `x86_cpuid(leaf, subleaf) -> (eax, ebx, ecx, edx)`, `x86_xgetbv(register) -> (low, high)`, `x86_rdrand() -> (value, ok)`, `x86_rdseed() -> (value, ok)`. At compile time they stop the run: their values depend on the host. The parser stops at `asm(` with the diagnostic "inline assembly is not in formula". The 35 uses of `asm()` of the fork of Odin in modus become intrinsics.
+- **The instructions of a kernel are intrinsics too**, one for each instruction or fixed sequence that modus runs. Each one takes its operands in the registers of the instruction, and the optimiser never removes or moves it:
+
+  | Intrinsic | Instruction |
+  |---|---|
+  | `x86_in_8(port: u16) -> u8`, `x86_in_16`, `x86_in_32` | `in` of al, ax or eax from dx |
+  | `x86_out_8(port: u16, value: u8)`, `x86_out_16`, `x86_out_32` | `out` to dx |
+  | `x86_rdmsr(register: u32) -> (low, high: u32)` | `rdmsr` |
+  | `x86_wrmsr(register, low, high: u32)`, `x86_xsetbv(register, low, high: u32)` | `wrmsr`, `xsetbv` |
+  | `x86_read_cr(N) -> u64`, `x86_write_cr(N, value: u64)` | `mov` from or to cr0, cr2, cr3, cr4 or cr8 |
+  | `x86_read_dr(N) -> u64`, `x86_write_dr(N, value: u64)` | `mov` from or to dr0 to dr3, dr6 or dr7 |
+  | `x86_cli()`, `x86_sti()`, `x86_stac()`, `x86_clac()` | `cli`, `sti`, `stac`, `clac` |
+  | `x86_invlpg(address: rawptr)`, `x86_clflush(address: rawptr)`, `x86_lidt(descriptor: rawptr)` | `invlpg`, `clflush`, `lidt` of the memory at the address |
+  | `x86_ltr(selector: u16)` | `ltr` |
+  | `x86_gs_load(offset: uintptr) -> uintptr` | `mov` of the word at gs:offset |
+  | `x86_div(low, high, divisor: u64) -> (quotient, remainder: u64)` | `div` of rdx:rax: the processor faults on a divisor of 0 and on a quotient past 64 bits |
+  | `x86_rep_movsb(destination, source, count: u64) -> (destination_end, source_end, count_left: u64)` | `cld`, then `rep movsb`: upward, one byte after the other |
+
+  N, the number of a register, is a constant: one intrinsic for each class of register, not one for each register. `x86_div` and `x86_rep_movsb` run at compile time with the results of the instruction; each other one stops the run, because it needs the processor of the target in its kernel mode. `stac` and `clac` around a copy are two calls: `x86_stac()`, then `x86_rep_movsb`, then `x86_clac()`. An intrinsic needs a change of the compiler for each new instruction, so inline assembly with declared inputs, outputs and clobbers, as the `asm()` of the fork has, is a later step (`ROADMAP.md`, "Maybe"). The declarations let the allocator and the optimiser keep their facts around the block.
 - **No closure, no capture, no overload by type.** A procedure group (`proc{a, b}`) is an explicit list, as Odin.
 
 ## Polymorphism
@@ -227,5 +245,5 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 
 ## Open questions
 
-- **The set of intrinsics.** The 67 kinds that the `src` of modus uses ([../infrastructure/translator.md](../infrastructure/translator.md), "The counts of `src` and what they decide"), minus the 3 of WebAssembly, plus one for each instruction of the 35 inline assembly procedures. Each one gets a form in the interpreter and in the backend.
+- **The set of intrinsics.** The 67 kinds that the `src` of modus uses ([../infrastructure/translator.md](../infrastructure/translator.md), "The counts of `src` and what they decide"), minus the 3 of WebAssembly. Each one gets a form in the interpreter and in the backend. The instructions of the 35 inline assembly procedures have theirs (section "Procedures").
 - **`f16`.** No user today.

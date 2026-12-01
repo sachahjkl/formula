@@ -3074,6 +3074,30 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
     case BUILTIN_RDSEED:
         result = emit(l, IR_RDSEED, IR_64, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
         break;
+    case BUILTIN_X86_IN_8: case BUILTIN_X86_IN_16: case BUILTIN_X86_IN_32: case BUILTIN_X86_OUT_8: case BUILTIN_X86_OUT_16:
+    case BUILTIN_X86_OUT_32: case BUILTIN_X86_RDMSR: case BUILTIN_X86_WRMSR: case BUILTIN_X86_XSETBV: case BUILTIN_X86_READ_CR:
+    case BUILTIN_X86_WRITE_CR: case BUILTIN_X86_READ_DR: case BUILTIN_X86_WRITE_DR: case BUILTIN_X86_CLI: case BUILTIN_X86_STI:
+    case BUILTIN_X86_STAC: case BUILTIN_X86_CLAC: case BUILTIN_X86_INVLPG: case BUILTIN_X86_CLFLUSH: case BUILTIN_X86_LIDT:
+    case BUILTIN_X86_LTR: case BUILTIN_X86_GS_LOAD: case BUILTIN_X86_DIV: case BUILTIN_X86_REP_MOVSB: {
+        // The register of x86_read_cr and its neighbours is a constant, not an operand.
+        bool numbered = builtin == BUILTIN_X86_READ_CR || builtin == BUILTIN_X86_WRITE_CR || builtin == BUILTIN_X86_READ_DR || builtin == BUILTIN_X86_WRITE_DR;
+        u32 first = numbered ? 1 : 0;
+        u32 operands[3] = {IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE};
+        for (u32 i = first; i < count && i - first < 3; i++) operands[i - first] = lower_expression(l, items[i]);
+        Ir_Type type = IR_VOID;
+        switch (builtin) {
+        case BUILTIN_X86_IN_8: type = IR_U8; break;
+        case BUILTIN_X86_IN_16: type = IR_U16; break;
+        case BUILTIN_X86_IN_32: case BUILTIN_X86_RDMSR: type = IR_U32; break;
+        case BUILTIN_X86_READ_CR: case BUILTIN_X86_READ_DR: case BUILTIN_X86_GS_LOAD: case BUILTIN_X86_DIV: case BUILTIN_X86_REP_MOVSB: type = IR_64; break;
+        default: break;
+        }
+        u32 instruction = emit(l, IR_X86, type, operands[0], operands[1], operands[2]);
+        l->ir->b2[instruction] = (u8)(builtin - BUILTIN_X86_FIRST);
+        if (numbered) l->ir->constants[instruction] = (i64)l->program->constants.integers[l->program->node_constants[items[0]]].low;
+        if (type != IR_VOID) result = instruction;
+        break;
+    }
     case BUILTIN_TRAP:
         emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
         break;
@@ -4971,7 +4995,7 @@ void ir_resolve_operands(Ir *ir) {
         bool b_is_value = op != IR_BRANCH && op != IR_RESULT && op != IR_CALL && op != IR_RETURN;
         if (a_is_value && ir->a[v] != IR_NO_VALUE) ir->a[v] = ir_resolve(ir, ir->a[v]);
         if (b_is_value && ir->b[v] != IR_NO_VALUE) ir->b[v] = ir_resolve(ir, ir->b[v]);
-        if (op == IR_SELECT || op == IR_MOVE || (op == IR_ATOMIC && ir->c[v] != IR_NO_VALUE)) ir->c[v] = ir_resolve(ir, ir->c[v]);
+        if (op == IR_SELECT || op == IR_MOVE || ((op == IR_ATOMIC || op == IR_X86) && ir->c[v] != IR_NO_VALUE)) ir->c[v] = ir_resolve(ir, ir->c[v]);
         if (op == IR_PHI || op == IR_CALL || op == IR_RETURN || op == IR_CALL_INDIRECT || op == IR_SYSCALL || op == IR_HOST) {
             u32 list = ir->c[v];
             if (list != IR_NO_VALUE) {

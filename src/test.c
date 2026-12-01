@@ -2,6 +2,7 @@
 // expects in comments that start a line:
 //   // run: name(1, -2) == 3      the call gives the value
 //   // code: name: b8 2a 00 00 00 c3      the machine code of the procedure
+//   // release code: name: b8 2a 00 00 00 c3      the same in the release mode
 //   // error: 2:29: this name is not declared      a diagnostic holds the text
 // A file with an error line must not compile; a file with no such line must.
 #include "program.h"
@@ -174,6 +175,9 @@ static void test_file(Test_File *t, Arena *arena, Text text) {
         } else if (starts_with(line, TEXT("// code:"))) {
             directives++;
             if (compiled) check_code(t, arena, program, line, trim(text_after(line, 8)));
+        } else if (starts_with(line, TEXT("// release code:"))) {
+            // Checked on the program of the release mode, below.
+            directives++;
         }
     }
     if (directives == 0) failure(t, TEXT("(file)"), "the file says nothing to check");
@@ -198,6 +202,7 @@ static void test_file(Test_File *t, Arena *arena, Text text) {
                 Text line = trim((Text){lines.bytes, end});
                 lines = end < lines.count ? text_after(lines, end + 1) : (Text){lines.bytes + lines.count, 0};
                 if (starts_with(line, TEXT("// run:"))) check_run(t, optimized, line, trim(text_after(line, 7)));
+                if (starts_with(line, TEXT("// release code:"))) check_code(t, arena, optimized, line, trim(text_after(line, 16)));
             }
         }
         source_destroy(&optimized->source);
