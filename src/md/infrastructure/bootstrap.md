@@ -24,6 +24,13 @@ The owner decided on 2026-12-01: the compiler is written in C first, and rewritt
 - **Speed without SIMD.** The lexer uses operations of 64-bit integers ([compiler_architecture.md](compiler_architecture.md), "The lexer and the parser").
 - **Two builds in the checks**: clang `-O2` (the fast compiler of the host) and chibicc (the compiler of the chain). Both must give the same bytes for each output of the test corpus.
 
+## The pin of modus
+
+- **chibicc comes from modus.** formula builds the patched source of modus (`nix/chibicc.nix` of the pinned modus tree, through `callPackage`), with its own wrapper. formula holds no copy of the patches of chibicc.
+- **modus is pinned as tack pins its inputs**, not as a flake input: `github("sachahjkl/modus", ...)` in the `lexicon.lex` and the `pins.lex` of formula, over https.
+- **The reader of the pins is a copy of `tools/modustool/pins/pins_reader.nix` of modus**, as tack writes its resolver into each repository that it manages. Nobody edits the copy by hand. A check of the flake refuses it when it differs, byte for byte, from the reader in the pinned modus tree. A change of the pin of modus and the copy of its reader go in one commit.
+- **Refused: a second pin of modus or of its reader** (a hash in `flake.nix`, or a repository of its own for the reader). Two pins of one thing can disagree.
+
 ## The checks of the chain
 
 - **Diverse double compilation.** The compiler built by clang and the compiler built by the chibicc of the chain build the whole image of modus. The two images are the same bytes.

@@ -8,6 +8,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Next
 
+- **chibicc from modus**: the pin of modus in `pins.lex`, its reader copied and checked, and the chibicc of modus with its fix of the passing of small records; then the helpers of the integers of 128 bits take their halves by value again ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md), "The pin of modus"). Waits for the commit of the fix in modus.
 - **The messages of the build program**: `#run`, `#insert`, `#code`, workspaces and the reading of declarations exist on one thread; the messages exist on one thread; the messages in waves of the parallel compiler, the inputs by hash and `#load` of declared inputs come next ([src/md/features/metaprogramming.md](src/md/features/metaprogramming.md)). Measure: the same outputs and log with 1 thread, 16 threads and shuffled schedules.
 - **The first module**: the translator converts `modus:contract/module` and `modus:contract/module_file_writer`; the build program runs that writer and writes a module whose export returns 42. The loader of modus runs it through the call from the host, and the ELF wrapper runs the same module file on Linux ([src/md/infrastructure/outputs.md](src/md/infrastructure/outputs.md)). Measures: `module.validate` passes; the export gives 42 on both; the two runs use one file.
 
