@@ -93,6 +93,7 @@ typedef struct Checker {
     Branch_Target targets[256];
     u32 target_nodes[256];
     u32 target_count;
+    u32 target_first;   // the first target of the body that is checked: a body inside another one keeps the targets below
     u32 defer_depth;
     u32 push_depth;     // the push_context blocks around the code that is checked
 

@@ -352,7 +352,7 @@ static void check_branch(Checker *c, u32 node) {
     u32 label = s->node_a[node];
     u32 found = 0xFFFFFFFFu;
     Text label_name = label != 0 ? token_text(s, s->node_tokens[label]) : (Text){NULL, 0};
-    for (u32 i = c->target_count; i > 0 && found == 0xFFFFFFFFu; i--) {
+    for (u32 i = c->target_count; i > c->target_first && found == 0xFFFFFFFFu; i--) {
         Branch_Target *t = &c->targets[i - 1];
         if (label != 0) {
             if (t->label_entity != 0 && text_equal(c->program->entities.names[t->label_entity], label_name)) found = i - 1;
@@ -873,6 +873,7 @@ static void check_body(Checker *c, u32 procedure) {
     u32 saved_type = c->procedure_type;
     u32 saved_first_local = c->procedure_first_local;
     u32 saved_target_count = c->target_count;
+    u32 saved_target_first = c->target_first;
     u32 saved_defer_depth = c->defer_depth;
     u32 saved_push_depth = c->push_depth;
     u32 saved_file = c->current_file;
@@ -880,7 +881,8 @@ static void check_body(Checker *c, u32 procedure) {
     c->procedure = procedure;
     c->procedure_type = program->procedure_types[procedure];
     c->procedure_first_local = c->local_count;
-    c->target_count = 0;
+    // The targets of this body go above those of the outer one, which stay.
+    c->target_first = c->target_count;
     c->defer_depth = 0;
     c->push_depth = 0;
     scope_open(c);
@@ -916,6 +918,7 @@ static void check_body(Checker *c, u32 procedure) {
     c->procedure_type = saved_type;
     c->procedure_first_local = saved_first_local;
     c->target_count = saved_target_count;
+    c->target_first = saved_target_first;
     c->defer_depth = saved_defer_depth;
     c->push_depth = saved_push_depth;
     c->current_file = saved_file;

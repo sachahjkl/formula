@@ -2677,7 +2677,7 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
     case NODE_OR_RETURN:
     case NODE_OR_ELSE: result = check_or(c, node, expected); break;
     case NODE_OR_BRANCH:
-        if (c->target_count == 0) error_at(c, node, "or_break and or_continue are in a loop");
+        if (c->target_count == c->target_first) error_at(c, node, "or_break and or_continue are in a loop");
         result = check_or(c, node, expected);
         break;
     case NODE_POLYMORPHIC_TYPE: {
