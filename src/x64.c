@@ -95,6 +95,9 @@ typedef struct Generator {
     u32 *hole_load_counts;
     U32_Array hole_loads;  // values
     u32 following;       // the instruction after the one emitted, in its block
+    // The release mode: a load that only the comparison after it reads is the
+    // memory operand of that cmp, and writes no register; NULL in debug.
+    u8 *folded_loads;
     u32 fused;           // a comparison whose flags the next branch reads
     U32_Array failures;  // pairs: the place of the rel32 of a jae, the bounds check
     u8 fused_condition;
@@ -521,11 +524,13 @@ static void move_to(Generator *g, Location destination, u8 source_reg) {
     else store_frame(g->e, destination.offset, source_reg);
 }
 
-// A scratch register that no pending move reads or writes.
-static u8 free_temporary(Move *moves, u32 count) {
+// A scratch register that no pending move reads or writes. The release mode
+// keeps values in r10, so it is no scratch there.
+static u8 free_temporary(Move *moves, u32 count, bool release) {
     static const u8 candidates[5] = {R11, R10, RAX, RCX, RDX};
     u8 result = NO_REGISTER;
     for (u32 c = 0; c < 5 && result == NO_REGISTER; c++) {
+        if (release && candidates[c] == R10) continue;
         bool busy = false;
         for (u32 j = 0; j < count && !busy; j++) {
             if (moves[j].done) continue;
@@ -576,7 +581,7 @@ static void parallel_move(Generator *g, Move *moves, u32 count) {
                 } else {
                     // To the frame, or to an xmm register: through a free general register.
                     moves[i].done = true;
-                    u8 temporary = free_temporary(moves, count);
+                    u8 temporary = free_temporary(moves, count, g->release);
                     moves[i].done = false;
                     load_value(g, temporary, moves[i].value);
                     move_to(g, moves[i].destination, temporary);
@@ -591,7 +596,7 @@ static void parallel_move(Generator *g, Move *moves, u32 count) {
             // register, and each move that reads it reads the copy.
             u32 i = 0;
             while (moves[i].done) i++;
-            u8 temporary = free_temporary(moves, count);
+            u8 temporary = free_temporary(moves, count, g->release);
             if (moves[i].from_reg != NO_REGISTER) {
                 u8 held = moves[i].from_reg;
                 move(e, temporary, held);
@@ -1333,6 +1338,19 @@ static bool test_block(Generator *g, u32 block, u32 *compare) {
     }
     u32 rest = list->count - first;
     u32 branch = terminator_of(ir, block);
+    // A load that the comparison reads as its memory operand comes with it,
+    // when its address is a phi of the block or a value from before it.
+    if (result && rest == 3 && g->folded_loads != NULL && g->folded_loads[list->items[first]]) {
+        u32 load = list->items[first];
+        u32 base = ir->a[load];
+        u32 index = ir->c[load];
+        bool base_before = ir->ops[base] == IR_PHI || ir->blocks[base] != block;
+        bool index_before = index == IR_NO_VALUE || ir->ops[index] == IR_PHI || ir->blocks[index] != block;
+        if (base_before && index_before) {
+            first++;
+            rest--;
+        }
+    }
     result = result && (rest == 1 || rest == 2) && branch != IR_NO_VALUE && ir->ops[branch] == IR_BRANCH;
     *compare = IR_NO_VALUE;
     if (result && rest == 2) {
@@ -1707,13 +1725,39 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         u32 next = g->following;
         bool select_fused = next != IR_NO_VALUE && ir->ops[next] == IR_SELECT && ir->a[next] == v &&
                             g->interval_ends[v] <= g->positions[next] && !ir_type_is_float((Ir_Type)ir->types[next]);
-        u8 ra = operand_register(g, ir->a[v], RAX);
         i32 immediate;
-        if (immediate_of(ir, ir->b[v], &immediate)) {
-            register_immediate(e, 7, ra, immediate);
+        bool a_folded = g->folded_loads != NULL && g->folded_loads[ir->a[v]];
+        bool b_folded = g->folded_loads != NULL && g->folded_loads[ir->b[v]];
+        if (a_folded || b_folded) {
+            // cmp [memory], b or cmp a, [memory], of the width of the load.
+            u32 load = a_folded ? ir->a[v] : ir->b[v];
+            u32 other = a_folded ? ir->b[v] : ir->a[v];
+            Memory m = memory_of(g, load);
+            u32 width = (u32)ir_type_size((Ir_Type)ir->types[load]);
+            if (a_folded && immediate_of(ir, other, &immediate) && (width != 4 || ir->types[load] != IR_U32 || immediate >= 0)) {
+                bool small = immediate >= -128 && immediate <= 127;
+                if (width == 2) x64_emit(e, 0x66);
+                memory_rex(e, width == 8, 0, m, false);
+                x64_emit(e, width == 1 ? 0x80 : small ? 0x83 : 0x81);
+                x64_memory_at(e, 7, m);
+                if (width == 1 || small) x64_emit(e, (u8)immediate);
+                else if (width == 2) { x64_emit(e, (u8)immediate); x64_emit(e, (u8)(immediate >> 8)); }
+                else emit_u32(e, (u32)immediate);
+            } else {
+                u8 r = operand_register(g, other, RCX);
+                if (width == 2) x64_emit(e, 0x66);
+                memory_rex(e, width == 8, r, m, width == 1 && r >= 4);
+                x64_emit(e, width == 1 ? (a_folded ? 0x38 : 0x3A) : (a_folded ? 0x39 : 0x3B));
+                x64_memory_at(e, r, m);
+            }
         } else {
-            u8 rb = operand_register(g, ir->b[v], RCX);
-            register_register(e, 0x39, ra, rb); // cmp a, b
+            u8 ra = operand_register(g, ir->a[v], RAX);
+            if (immediate_of(ir, ir->b[v], &immediate)) {
+                register_immediate(e, 7, ra, immediate);
+            } else {
+                u8 rb = operand_register(g, ir->b[v], RCX);
+                register_register(e, 0x39, ra, rb); // cmp a, b
+            }
         }
         u8 condition = condition_of(op, is_signed);
         if (select_fused) {
@@ -1781,7 +1825,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     }
     case IR_LOAD: {
         if (g->release) {
-            emit_load(g, v);
+            if (!g->folded_loads[v]) emit_load(g, v);
             break;
         }
         load_value(g, RAX, ir->a[v]);
@@ -2232,6 +2276,115 @@ static void successors(Ir *ir, u32 block, u32 *out, u32 *count) {
     }
 }
 
+// The innermost loop of each block, for the order of the release mode: a
+// first walk finds the back edges (to a block on the stack of the walk),
+// then the natural loop of each header is the blocks that reach one of its
+// back edges without passing it. A block takes the header of the smallest
+// loop that holds it, or IR_NO_VALUE.
+static u32 *innermost_loops(Generator *g, Arena *arena, u32 **outer_loops) {
+    Ir *ir = g->ir;
+    u32 blocks = ir->block_count;
+    u32 *result = ARENA_PUSH_ARRAY(arena, u32, blocks + 1);
+    u32 *sizes = ARENA_PUSH_ARRAY(arena, u32, blocks + 1);
+    u8 *state = ARENA_PUSH_ARRAY(arena, u8, blocks + 1);   // 1 on the stack, 2 done
+    u8 *header = ARENA_PUSH_ARRAY(arena, u8, blocks + 1);
+    u32 *stack = ARENA_PUSH_ARRAY(arena, u32, blocks * 2 + 2);
+    u32 *stamp = ARENA_PUSH_ARRAY(arena, u32, blocks + 1);
+    u32 *work = ARENA_PUSH_ARRAY(arena, u32, blocks + 1);
+    u32 *outer = ARENA_PUSH_ARRAY(arena, u32, blocks + 1);
+    // The back edges, as lists by header: first edge + 1, next edge + 1, tail.
+    u32 *first_edge = ARENA_PUSH_ARRAY(arena, u32, blocks + 1);
+    u32 *next_edge = ARENA_PUSH_ARRAY(arena, u32, 2 * blocks + 1);
+    u32 *edge_tails = ARENA_PUSH_ARRAY(arena, u32, 2 * blocks + 1);
+    u32 edge_count = 0;
+    for (u32 b = 0; b < blocks; b++) {
+        result[b] = IR_NO_VALUE;
+        outer[b] = IR_NO_VALUE;
+    }
+    u32 depth = 1;
+    stack[0] = 0;
+    stack[1] = 0;
+    state[0] = 1;
+    while (depth > 0) {
+        u32 block = stack[(depth - 1) * 2];
+        u32 next = stack[(depth - 1) * 2 + 1];
+        u32 targets[2];
+        u32 count;
+        successors(ir, block, targets, &count);
+        if (next < count) {
+            stack[(depth - 1) * 2 + 1] = next + 1;
+            u32 target = targets[next];
+            if (state[target] == 1) {
+                header[target] = 1;
+                edge_tails[edge_count] = block;
+                next_edge[edge_count] = first_edge[target];
+                first_edge[target] = edge_count + 1;
+                edge_count++;
+            }
+            if (state[target] == 0) {
+                state[target] = 1;
+                stack[depth * 2] = target;
+                stack[depth * 2 + 1] = 0;
+                depth++;
+            }
+        } else {
+            state[block] = 2;
+            depth--;
+        }
+    }
+    // Each loop by its body; a block keeps the smallest loop that holds it.
+    for (u32 h = 0; h < blocks; h++) {
+        if (!header[h]) continue;
+        u32 count = 0;
+        u32 size = 1;
+        stamp[h] = h + 1;
+        for (u32 edge = first_edge[h]; edge != 0; edge = next_edge[edge - 1]) {
+            u32 from = edge_tails[edge - 1];
+            if (stamp[from] != h + 1) {
+                stamp[from] = h + 1;
+                work[count++] = from;
+            }
+        }
+        // The size first, then the marks: two walks over the body.
+        u32 at = 0;
+        while (at < count) {
+            u32 block = work[at++];
+            size++;
+            U32_Array *from = &ir->block_predecessors[block];
+            for (u32 p = 0; p < from->count; p++) {
+                u32 b = from->items[p];
+                if (state[b] == 2 && stamp[b] != h + 1) {
+                    stamp[b] = h + 1;
+                    work[count++] = b;
+                }
+            }
+        }
+        sizes[h] = size;
+        for (u32 i = 0; i < count; i++) {
+            u32 block = work[i];
+            if (result[block] == IR_NO_VALUE || sizes[result[block]] > size) result[block] = h;
+            if (header[block] && (outer[block] == IR_NO_VALUE || sizes[outer[block]] > size)) outer[block] = h;
+        }
+        if (result[h] == IR_NO_VALUE || sizes[result[h]] > size) result[h] = h;
+    }
+    *outer_loops = outer;
+    return result;
+}
+
+// Whether the block is in the natural loop of the header, from the
+// innermost loops: its own loop, or a loop inside, has the header in its own.
+static bool loop_holds(const u32 *innermost, const u32 *outer, u32 header, u32 block) {
+    bool result = false;
+    u32 at = innermost[block];
+    u32 steps = 0;
+    while (at != IR_NO_VALUE && !result && steps < 64) {
+        if (at == header) result = true;
+        at = outer[at];
+        steps++;
+    }
+    return result;
+}
+
 static void order_blocks(Generator *g) {
     Ir *ir = g->ir;
     Temp scratch = scratch_begin(&g->arena, 1);
@@ -2240,6 +2393,8 @@ static void order_blocks(Generator *g) {
     u32 *postorder = ARENA_PUSH_ARRAY(scratch.arena, u32, ir->block_count);
     u32 post_count = 0;
     u32 depth = 0;
+    u32 *outer = NULL;
+    u32 *innermost = g->release ? innermost_loops(g, scratch.arena, &outer) : NULL;
     // An iterative depth-first walk: a block and the index of its next successor.
     stack[0] = 0;
     stack[1] = 0;
@@ -2255,8 +2410,17 @@ static void order_blocks(Generator *g) {
             stack[(depth - 1) * 2 + 1] = next + 1;
             // The release mode visits the false side first, so the true side
             // (the body of a loop) comes right after its branch in the
-            // order: a turn of a loop takes one jump, not two.
-            u32 target = g->release && count == 2 ? targets[1 - next] : targets[next];
+            // order: a turn of a loop takes one jump, not two. A side that
+            // leaves the innermost loop of the block goes first in any case,
+            // so the blocks of the loop follow each other: the values of the
+            // loop then end before its exits, not after them.
+            u32 first = 1;
+            if (g->release && count == 2 && innermost[block] != IR_NO_VALUE) {
+                bool inside_true = loop_holds(innermost, outer, innermost[block], targets[0]);
+                bool inside_false = loop_holds(innermost, outer, innermost[block], targets[1]);
+                if (inside_true != inside_false) first = inside_true ? 1 : 0;
+            }
+            u32 target = g->release && count == 2 ? targets[next == 0 ? first : 1 - first] : targets[next];
             if (!visited[target]) {
                 visited[target] = 1;
                 stack[depth * 2] = target;
@@ -2283,23 +2447,51 @@ static bool bit_get(const u64 *bits, u32 index) {
 }
 
 // The weight of each value for the release mode: its definition and each of
-// its uses, each one 8 times heavier for each loop around it. The loops come
-// from the back edges of the order of the blocks: an edge to a block that is
-// not later in the order holds the blocks between the two. A value that the
-// weights send to the frame costs a store and its loads, so the lightest one goes.
+// its uses, each one 8 times heavier for each loop around it. A loop is the
+// natural loop of a header: the blocks that reach one of its back edges (an
+// edge from a block that is not earlier in the order) without passing the
+// header. The blocks that the order puts between, the exits of an inner
+// loop, are not in it. A value that the weights send to the frame costs a
+// store and its loads, so the lightest one goes.
 static u32 *loop_depths(Generator *g, Arena *arena) {
     Ir *ir = g->ir;
-    u32 *index = ARENA_PUSH_ARRAY(arena, u32, ir->block_count + 1);
-    u32 *result = ARENA_PUSH_ARRAY(arena, u32, ir->block_count + 1);
-    for (u32 i = 0; i < g->order_count; i++) index[g->order[i]] = i;
+    u32 blocks = ir->block_count;
+    u32 *index = ARENA_PUSH_ARRAY(arena, u32, blocks + 1);
+    u8 *ordered = ARENA_PUSH_ARRAY(arena, u8, blocks + 1);
+    u32 *result = ARENA_PUSH_ARRAY(arena, u32, blocks + 1);
+    u32 *stamp = ARENA_PUSH_ARRAY(arena, u32, blocks + 1);
+    u32 *stack = ARENA_PUSH_ARRAY(arena, u32, blocks + 1);
     for (u32 i = 0; i < g->order_count; i++) {
-        u32 targets[2];
-        u32 count;
-        successors(ir, g->order[i], targets, &count);
-        for (u32 t = 0; t < count; t++) {
-            u32 header = index[targets[t]];
-            if (header > i) continue;
-            for (u32 j = header; j <= i; j++) result[g->order[j]]++;
+        index[g->order[i]] = i;
+        ordered[g->order[i]] = 1;
+    }
+    for (u32 i = 0; i < g->order_count; i++) {
+        u32 header = g->order[i];
+        U32_Array *predecessors = &ir->block_predecessors[header];
+        u32 depth = 0;
+        for (u32 p = 0; p < predecessors->count; p++) {
+            u32 from = predecessors->items[p];
+            if (ordered[from] && index[from] >= i && from != header && stamp[from] != i + 1) {
+                stamp[from] = i + 1;
+                stack[depth++] = from;
+            }
+        }
+        bool self = false;
+        for (u32 p = 0; p < predecessors->count; p++) self = self || predecessors->items[p] == header;
+        if (depth == 0 && !self) continue;
+        stamp[header] = i + 1;
+        result[header]++;
+        while (depth > 0) {
+            u32 block = stack[--depth];
+            result[block]++;
+            U32_Array *from = &ir->block_predecessors[block];
+            for (u32 p = 0; p < from->count; p++) {
+                u32 b = from->items[p];
+                if (ordered[b] && stamp[b] != i + 1) {
+                    stamp[b] = i + 1;
+                    stack[depth++] = b;
+                }
+            }
         }
     }
     return result;
@@ -2724,6 +2916,19 @@ static void allocate(Generator *g) {
             if (op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_SYSCALL) calls[call_count++] = g->positions[list->items[k]];
         }
     }
+    // The release mode keeps a value in r10 when no instruction of its
+    // interval writes r10: a call (its fourth result, and the address of an
+    // indirect call), the result of a call that reads it, a system call (its
+    // fourth argument), an atomic (its address) and cpuid (its edx).
+    u32 r10_write_count = 0;
+    u32 *r10_writes = ARENA_PUSH_ARRAY(scratch.arena, u32, n + 1);
+    for (u32 i = 0; i < g->order_count && g->release; i++) {
+        U32_Array *list = &ir->block_instructions[g->order[i]];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 op = ir->ops[list->items[k]];
+            if (is_call((Ir_Op)op) || op == IR_RESULT || op == IR_ATOMIC || op == IR_CPUID) r10_writes[r10_write_count++] = g->positions[list->items[k]];
+        }
+    }
 
     // The release mode knows the values that live across each call, and
     // weighs each value by its uses, each one by the depth of the loops
@@ -2775,6 +2980,30 @@ static void allocate(Generator *g) {
             if (!comparison || ir_type_is_float((Ir_Type)ir->types[ir->a[v]]) || ir->types[ir->a[v]] == IR_V128) continue;
             bool takes = (ir->ops[next] == IR_BRANCH || (ir->ops[next] == IR_SELECT && !ir_type_is_float((Ir_Type)ir->types[next]))) && ir->a[next] == v;
             if (takes && g->interval_ends[v] <= g->positions[next]) used[v] = 0;
+        }
+    }
+    // Nor to a load that only the comparison after it reads: the cmp reads
+    // the memory. A narrow load needs the signedness of its type in the
+    // comparison, since cmp of 8, 16 or 32 bits sees no extension.
+    if (g->release) g->folded_loads = ARENA_PUSH_ARRAY(g->arena, u8, n + 1);
+    for (u32 i = 0; i < g->order_count && g->release; i++) {
+        U32_Array *list = &ir->block_instructions[g->order[i]];
+        for (u32 k = 0; k + 1 < list->count; k++) {
+            u32 v = list->items[k];
+            u32 next = list->items[k + 1];
+            if (ir->ops[v] != IR_LOAD || (ir->b2[v] & LOAD_VOLATILE)) continue;
+            Ir_Type type = (Ir_Type)ir->types[v];
+            if (ir_type_is_float(type) || type == IR_V128) continue;
+            Ir_Op op = (Ir_Op)ir->ops[next];
+            bool comparison = op == IR_EQUAL || op == IR_NOT_EQUAL || op == IR_LESS || op == IR_LESS_EQUAL || op == IR_GREATER || op == IR_GREATER_EQUAL;
+            if (!comparison || (ir->a[next] == v) == (ir->b[next] == v)) continue;
+            bool is_signed = ir->b2[next] != 0;
+            bool signed_type = type == IR_S8 || type == IR_S16 || type == IR_S32;
+            bool agrees = type == IR_64 || op == IR_EQUAL || op == IR_NOT_EQUAL || signed_type == is_signed;
+            if (agrees && g->interval_ends[v] <= g->positions[next]) {
+                g->folded_loads[v] = 1;
+                used[v] = 0;
+            }
         }
     }
     u32 *sorted = ARENA_PUSH_ARRAY(scratch.arena, u32, n + 1);
@@ -2859,6 +3088,20 @@ static void allocate(Generator *g) {
         if (!crosses) {
             for (u32 k = 0; k < 4; k++) allowed[allowed_count++] = caller_saved[k];
         }
+        // The writes of r10 come in the order of the positions: the first
+        // one at the start or after it, by halves, must come after the end.
+        bool r10_free = g->release && !crosses;
+        if (r10_free) {
+            u32 low = 0;
+            u32 high = r10_write_count;
+            while (low < high) {
+                u32 middle = low + (high - low) / 2;
+                if (r10_writes[middle] < start) low = middle + 1;
+                else high = middle;
+            }
+            r10_free = low == r10_write_count || r10_writes[low] > end;
+        }
+        if (r10_free) allowed[allowed_count++] = R10;
         for (u32 k = 0; k < callee_limit && !is_float; k++) allowed[allowed_count++] = callee_saved[k];
         if (crosses && saved_across && !is_float) {
             for (u32 k = 0; k < 4; k++) allowed[allowed_count++] = caller_saved[k];
@@ -3049,6 +3292,7 @@ static void generate_procedure(Generator *g, u32 procedure) {
     Emitter *e = g->e;
     g->fused = IR_NO_VALUE;
     g->fused_select = IR_NO_VALUE;
+    g->folded_loads = NULL;
     (void)procedure;
     {
         split_critical_edges(g);

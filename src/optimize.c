@@ -180,6 +180,30 @@ static bool power_divide(Ir *ir, u32 v, u32 block, u32 place) {
     return result;
 }
 
+// A convert back to the type of x of a convert of x to a narrower unsigned
+// type, when x fits that type: the high bits of a logical right shift of 64
+// bits, or an and with a mask that fits. The pair keeps x, so the value is x;
+// gives x, else IR_NO_VALUE. The words of a random generator take this form.
+static u32 convert_round_trip(Ir *ir, u32 v, u32 inner) {
+    u32 result = IR_NO_VALUE;
+    if (inner < ir->count && ir->ops[inner] == IR_CONVERT) {
+        Ir_Type narrow = (Ir_Type)ir->types[inner];
+        u32 x = operand(ir, ir->a[inner]);
+        u32 bits = narrow == IR_U8 ? 8 : narrow == IR_U16 ? 16 : narrow == IR_U32 ? 32 : 0;
+        bool fits = false;
+        if (bits != 0 && x < ir->count && ir->types[x] == ir->types[v] && ir->types[x] == IR_64) {
+            u32 y = operand(ir, ir->b[x]);
+            if (ir->ops[x] == IR_SHIFT_RIGHT && ir->b2[x] == 0 && is_constant(ir, y)) {
+                fits = (u64)ir->constants[y] >= 64 - bits && (u64)ir->constants[y] < 64;
+            } else if (ir->ops[x] == IR_AND && is_constant(ir, y)) {
+                fits = ir->constants[y] >= 0 && (u64)ir->constants[y] <= ((u64)1 << bits) - 1;
+            }
+        }
+        if (fits) result = x;
+    }
+    return result;
+}
+
 static bool fold(Ir *ir) {
     bool changed = false;
     for (u32 block = 0; block < ir->block_count; block++) {
@@ -224,6 +248,9 @@ static bool fold(Ir *ir) {
                 changed = true;
             } else if (op == IR_CONVERT && !floats && is_constant(ir, a)) {
                 make_constant(ir, v, ir->constants[a]);
+                changed = true;
+            } else if (op == IR_CONVERT && !floats && convert_round_trip(ir, v, a) != IR_NO_VALUE) {
+                replace(ir, v, convert_round_trip(ir, v, a));
                 changed = true;
             } else if (op == IR_SELECT && is_constant(ir, a)) {
                 replace(ir, v, ir->constants[a] != 0 ? b : operand(ir, ir->c[v]));
@@ -852,8 +879,159 @@ static void copy_forward(Ir *ir, Arena *scratch) {
     }
 }
 
+#define COPY_SPLIT_MOST 64
+
+// The loads and stores of each slot at a constant offset, as lists by slot:
+// the shapes of its fields.
+typedef struct Slot_Shapes {
+    u32 *first;       // by slot: the first access + 1, or 0
+    u32 *next;        // by access: the next access of its slot + 1, or 0
+    u64 *offsets;
+    u8 *types;
+    u32 count;
+} Slot_Shapes;
+
+static u32 slot_base(Ir *ir, u32 address, u64 *offset);
+
+static void slot_shapes_find(Ir *ir, Arena *arena, Slot_Shapes *s) {
+    s->first = ARENA_PUSH_ARRAY(arena, u32, ir->count + 1);
+    s->next = ARENA_PUSH_ARRAY(arena, u32, ir->count + 1);
+    s->offsets = ARENA_PUSH_ARRAY(arena, u64, ir->count + 1);
+    s->types = ARENA_PUSH_ARRAY(arena, u8, ir->count + 1);
+    s->count = 0;
+    for (u32 block = 0; block < ir->block_count; block++) {
+        U32_Array *list = &ir->block_instructions[block];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 v = list->items[k];
+            Ir_Op op = (Ir_Op)ir->ops[v];
+            u64 offset;
+            u32 slot = op == IR_LOAD || op == IR_STORE ? slot_base(ir, ir->a[v], &offset) : IR_NO_VALUE;
+            if (slot == IR_NO_VALUE) continue;
+            Ir_Type type = op == IR_LOAD ? (Ir_Type)ir->types[v] : (Ir_Type)ir->types[operand(ir, ir->b[v])];
+            u32 i = s->count++;
+            s->offsets[i] = offset;
+            s->types[i] = (u8)type;
+            s->next[i] = s->first[slot];
+            s->first[slot] = i + 1;
+        }
+    }
+}
+
+// The type of an access of the slot that starts at the offset and fits in
+// size bytes, or IR_VOID: the piece of a split copy takes the shape of a field.
+static Ir_Type copy_piece_type(Slot_Shapes *s, u32 slot, u64 offset, u64 size) {
+    Ir_Type result = IR_VOID;
+    for (u32 i = s->first[slot]; i != 0 && result == IR_VOID; i = s->next[i - 1]) {
+        Ir_Type type = (Ir_Type)s->types[i - 1];
+        if (s->offsets[i - 1] == offset && type != IR_V128 && ir_size(type) <= size && offset % ir_size(type) == 0) result = type;
+    }
+    return result;
+}
+
+// The slot of an address that is a slot or a slot plus a constant, or IR_NO_VALUE.
+static u32 slot_base(Ir *ir, u32 address, u64 *offset) {
+    u32 result = IR_NO_VALUE;
+    u32 x = operand(ir, address);
+    if (x != IR_NO_VALUE && ir->ops[x] == IR_SLOT) {
+        result = x;
+        *offset = 0;
+    } else if (x != IR_NO_VALUE && ir->ops[x] == IR_ADD) {
+        u32 base = operand(ir, ir->a[x]);
+        if (base != IR_NO_VALUE && ir->ops[base] == IR_SLOT && slot_offset(ir, base, x, offset)) result = base;
+    }
+    return result;
+}
+
+// A copy of at most 64 bytes to or from a slot becomes its loads, then its
+// stores, piece by piece in the shapes of the fields of the slots, so that
+// scalar replacement sees fields: a record built by a compound literal and
+// copied into a variable, or a slice returned into a slot. The loads come
+// before the stores, so the bytes may overlap as in a copy.
+static void copies_split(Ir *ir, Arena *scratch) {
+    Temp shapes_temp = temp_begin(scratch);
+    Slot_Shapes shapes;
+    u32 shaped = ir->count;
+    slot_shapes_find(ir, scratch, &shapes);
+    for (u32 block = 0; block < ir->block_count; block++) {
+        U32_Array *list = &ir->block_instructions[block];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 copy = list->items[k];
+            if (ir->ops[copy] != IR_COPY || ir->c[copy] == 0 || ir->c[copy] > COPY_SPLIT_MOST) continue;
+            u64 target_offset = 0;
+            u64 source_offset = 0;
+            u32 target_slot = slot_base(ir, ir->a[copy], &target_offset);
+            u32 source_slot = slot_base(ir, ir->b[copy], &source_offset);
+            if (target_slot == IR_NO_VALUE && source_slot == IR_NO_VALUE) continue;
+            u64 size = ir->c[copy];
+            Ir_Type types[COPY_SPLIT_MOST];
+            u64 offsets[COPY_SPLIT_MOST];
+            u32 pieces = 0;
+            u64 at = 0;
+            while (at < size) {
+                Ir_Type type = IR_VOID;
+                if (source_slot < shaped) type = copy_piece_type(&shapes, source_slot, source_offset + at, size - at);
+                if (type == IR_VOID && target_slot < shaped) type = copy_piece_type(&shapes, target_slot, target_offset + at, size - at);
+                if (type == IR_VOID) {
+                    u64 left = size - at;
+                    type = left >= 8 && at % 8 == 0 ? IR_64 : left >= 4 && at % 4 == 0 ? IR_U32 : left >= 2 && at % 2 == 0 ? IR_U16 : IR_U8;
+                }
+                types[pieces] = type;
+                offsets[pieces] = at;
+                pieces++;
+                at += ir_size(type);
+            }
+            Temp temp = temp_begin(scratch);
+            u32 *rebuilt = ARENA_PUSH_ARRAY(scratch, u32, list->count + 4 * pieces + 4);
+            u32 count = 0;
+            for (u32 j = 0; j < k; j++) rebuilt[count++] = list->items[j];
+            u32 target = operand(ir, ir->a[copy]);
+            u32 source = operand(ir, ir->b[copy]);
+            u32 loaded[COPY_SPLIT_MOST];
+            for (u32 i = 0; i < pieces; i++) {
+                u32 from = source;
+                if (offsets[i] != 0) {
+                    u32 step = value_append(ir, IR_CONSTANT, IR_64, block);
+                    ir->constants[step] = (i64)offsets[i];
+                    from = value_append(ir, IR_ADD, IR_64, block);
+                    ir->a[from] = source;
+                    ir->b[from] = step;
+                    rebuilt[count++] = from;
+                }
+                loaded[i] = value_append(ir, IR_LOAD, types[i], block);
+                ir->a[loaded[i]] = from;
+                rebuilt[count++] = loaded[i];
+            }
+            for (u32 i = 0; i < pieces; i++) {
+                u32 to = target;
+                if (offsets[i] != 0) {
+                    u32 step = value_append(ir, IR_CONSTANT, IR_64, block);
+                    ir->constants[step] = (i64)offsets[i];
+                    to = value_append(ir, IR_ADD, IR_64, block);
+                    ir->a[to] = target;
+                    ir->b[to] = step;
+                    rebuilt[count++] = to;
+                }
+                u32 store = value_append(ir, IR_STORE, IR_VOID, block);
+                ir->a[store] = to;
+                ir->b[store] = loaded[i];
+                rebuilt[count++] = store;
+            }
+            u32 after = count;
+            for (u32 j = k + 1; j < list->count; j++) rebuilt[count++] = list->items[j];
+            ir->ops[copy] = IR_NOP;
+            list = &ir->block_instructions[block];
+            list->count = 0;
+            for (u32 j = 0; j < count; j++) u32_array_push(ir->arena, list, rebuilt[j]);
+            k = after - 1;
+            temp_end(temp);
+        }
+    }
+    temp_end(shapes_temp);
+}
+
 static void scalar_replace(Ir *ir, Arena *scratch) {
     copy_forward(ir, scratch);
+    copies_split(ir, scratch);
     u32 count = ir->count;
     for (u32 v = 0; v < count; v++) {
         if (ir->ops[v] == IR_SLOT) promote(ir, v, scratch);
