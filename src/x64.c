@@ -58,6 +58,9 @@ typedef struct Generator {
     u32 saved_count;
     u8 saved[5];
     bool keeps_context;  // r15 holds the context: no value takes it
+    u32 following;       // the instruction after the one emitted, in its block
+    u32 fused;           // a comparison whose flags the next branch reads
+    u8 fused_condition;
 
     u32 *block_offsets;  // in the code
     Patch *patches;
@@ -270,6 +273,49 @@ static void store_value(Generator *g, u32 value, u8 reg) {
     Location location = g->locations[value];
     if (location.reg != NO_REGISTER) move(g->e, location.reg, reg);
     else if (location.offset != 0) store_frame(g->e, location.offset, reg);
+}
+
+// The register that holds a value, or NO_REGISTER: a constant, an address,
+// or a value in the frame.
+static u8 register_of(Generator *g, u32 value) {
+    Ir_Op op = (Ir_Op)g->ir->ops[value];
+    bool placed = op != IR_CONSTANT && op != IR_SLOT && op != IR_PROCEDURE && op != IR_DATA;
+    return placed ? g->locations[value].reg : NO_REGISTER;
+}
+
+// The register where an instruction writes its value: the register of the
+// value, or rax for a value in the frame, which store_value writes after.
+static u8 result_register(Generator *g, u32 value) {
+    u8 result = register_of(g, value);
+    return result == NO_REGISTER ? RAX : result;
+}
+
+// The register of the value, or the scratch register loaded with it.
+static u8 operand_register(Generator *g, u32 value, u8 scratch) {
+    u8 result = register_of(g, value);
+    if (result == NO_REGISTER) {
+        load_value(g, scratch, value);
+        result = scratch;
+    }
+    return result;
+}
+
+// A constant that an instruction holds as a sign-extended 32-bit immediate.
+static bool immediate_of(Ir *ir, u32 value, i32 *immediate) {
+    i64 constant = ir->constants[value];
+    bool result = ir->ops[value] == IR_CONSTANT && constant >= (i64)-2147483647 - 1 && constant <= (i64)2147483647;
+    if (result) *immediate = (i32)constant;
+    return result;
+}
+
+// The group of 81 and 83 on a register: add 0, or 1, and 4, sub 5, xor 6, cmp 7.
+static void register_immediate(Emitter *e, u8 extension, u8 reg, i32 immediate) {
+    bool small = immediate >= -128 && immediate <= 127;
+    rex(e, true, 0, 0, reg, false);
+    emit(e, small ? 0x83 : 0x81);
+    emit(e, (u8)(0xC0 | (extension << 3) | (reg & 7)));
+    if (small) emit(e, (u8)immediate);
+    else emit_u32(e, (u32)immediate);
 }
 
 // A parallel move: each destination takes the value that its source held
@@ -771,25 +817,51 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     case IR_SUBTRACT:
     case IR_AND:
     case IR_OR:
-    case IR_XOR: {
-        load_value(g, RAX, ir->a[v]);
-        load_value(g, RCX, ir->b[v]);
-        u8 opcode = op == IR_ADD ? 0x01 : op == IR_SUBTRACT ? 0x29 : op == IR_AND ? 0x21 : op == IR_OR ? 0x09 : 0x31;
-        register_register(e, opcode, RAX, RCX);
-        canonical(e, RAX, type);
-        store_value(g, v, RAX);
+    case IR_XOR:
+    case IR_MULTIPLY: {
+        // Two-operand form in the register of the result: d = a, then d op= b.
+        u32 a = ir->a[v];
+        u32 b = ir->b[v];
+        u8 d = result_register(g, v);
+        i32 immediate;
+        bool commutes = op != IR_SUBTRACT;
+        if (commutes && ((register_of(g, b) == d && register_of(g, a) != d) || (immediate_of(ir, a, &immediate) && !immediate_of(ir, b, &immediate)))) {
+            u32 swapped = a;
+            a = b;
+            b = swapped;
+        }
+        bool b_immediate = immediate_of(ir, b, &immediate);
+        u8 rb = NO_REGISTER;
+        if (!b_immediate) {
+            rb = register_of(g, b);
+            // b in the register of d would be lost when d takes a.
+            if (rb == NO_REGISTER || (rb == d && a != b)) {
+                load_value(g, RCX, b);
+                rb = RCX;
+            }
+        }
+        load_value(g, d, a);
+        if (op == IR_MULTIPLY && b_immediate) {
+            rex(e, true, d, 0, d, false);
+            emit(e, 0x69);
+            emit(e, (u8)(0xC0 | ((d & 7) << 3) | (d & 7)));
+            emit_u32(e, (u32)immediate);
+        } else if (op == IR_MULTIPLY) {
+            rex(e, true, d, 0, rb, false);
+            emit(e, 0x0F);
+            emit(e, 0xAF);
+            emit(e, (u8)(0xC0 | ((d & 7) << 3) | (rb & 7)));
+        } else if (b_immediate) {
+            u8 extension = op == IR_ADD ? 0 : op == IR_SUBTRACT ? 5 : op == IR_AND ? 4 : op == IR_OR ? 1 : 6;
+            register_immediate(e, extension, d, immediate);
+        } else {
+            u8 opcode = op == IR_ADD ? 0x01 : op == IR_SUBTRACT ? 0x29 : op == IR_AND ? 0x21 : op == IR_OR ? 0x09 : 0x31;
+            register_register(e, opcode, d, rb);
+        }
+        canonical(e, d, type);
+        store_value(g, v, d);
         break;
     }
-    case IR_MULTIPLY:
-        load_value(g, RAX, ir->a[v]);
-        load_value(g, RCX, ir->b[v]);
-        rex(e, true, RAX, 0, RCX, false);
-        emit(e, 0x0F);
-        emit(e, 0xAF);
-        emit(e, (u8)(0xC0 | ((RAX & 7) << 3) | (RCX & 7)));
-        canonical(e, RAX, type);
-        store_value(g, v, RAX);
-        break;
     case IR_DIVIDE:
     case IR_REMAINDER: {
         load_value(g, RAX, ir->a[v]);
@@ -824,6 +896,19 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     }
     case IR_SHIFT_LEFT:
     case IR_SHIFT_RIGHT: {
+        i32 count;
+        if (immediate_of(ir, ir->b[v], &count) && count >= 0 && (u32)count < ir->c[v]) {
+            // A constant count under the width: shl, sar or shr by an immediate.
+            u8 d = result_register(g, v);
+            load_value(g, d, ir->a[v]);
+            rex(e, true, 0, 0, d, false);
+            emit(e, 0xC1);
+            emit(e, (u8)(0xC0 | ((op == IR_SHIFT_LEFT ? 4 : is_signed ? 7 : 5) << 3) | (d & 7)));
+            emit(e, (u8)count);
+            canonical(e, d, type);
+            store_value(g, v, d);
+            break;
+        }
         // A count of the width or more gives 0, or the sign for an arithmetic right shift.
         load_value(g, RAX, ir->a[v]);
         load_value(g, RCX, ir->b[v]);
@@ -846,45 +931,78 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         break;
     }
     case IR_NEGATE:
-    case IR_NOT:
-        load_value(g, RAX, ir->a[v]);
-        rex(e, true, 0, 0, RAX, false);
+    case IR_NOT: {
+        u8 d = result_register(g, v);
+        load_value(g, d, ir->a[v]);
+        rex(e, true, 0, 0, d, false);
         emit(e, 0xF7);
-        emit(e, (u8)(0xC0 | ((op == IR_NEGATE ? 3 : 2) << 3) | (RAX & 7)));
-        canonical(e, RAX, type);
-        store_value(g, v, RAX);
+        emit(e, (u8)(0xC0 | ((op == IR_NEGATE ? 3 : 2) << 3) | (d & 7)));
+        canonical(e, d, type);
+        store_value(g, v, d);
         break;
+    }
     case IR_EQUAL:
     case IR_NOT_EQUAL:
     case IR_LESS:
     case IR_LESS_EQUAL:
     case IR_GREATER:
-    case IR_GREATER_EQUAL:
-        load_value(g, RAX, ir->a[v]);
-        load_value(g, RCX, ir->b[v]);
-        register_register(e, 0x39, RAX, RCX); // cmp rax, rcx
+    case IR_GREATER_EQUAL: {
+        u8 ra = operand_register(g, ir->a[v], RAX);
+        i32 immediate;
+        if (immediate_of(ir, ir->b[v], &immediate)) {
+            register_immediate(e, 7, ra, immediate);
+        } else {
+            u8 rb = operand_register(g, ir->b[v], RCX);
+            register_register(e, 0x39, ra, rb); // cmp a, b
+        }
+        u8 condition = condition_of(op, is_signed);
+        u32 next = g->following;
+        // A comparison that only the next branch reads leaves its flags to it.
+        if (next != IR_NO_VALUE && ir->ops[next] == IR_BRANCH && ir->a[next] == v && g->interval_ends[v] <= g->positions[next]) {
+            g->fused = v;
+            g->fused_condition = condition;
+        } else {
+            u8 d = result_register(g, v);
+            rex(e, false, 0, 0, d, d >= 4);
+            emit(e, 0x0F);
+            emit(e, (u8)(0x90 | condition));
+            emit(e, (u8)(0xC0 | (d & 7))); // setcc d
+            canonical(e, d, IR_U8);
+            store_value(g, v, d);
+        }
+        break;
+    }
+    case IR_CONVERT: {
+        u8 d = result_register(g, v);
+        load_value(g, d, ir->a[v]);
+        canonical(e, d, type);
+        store_value(g, v, d);
+        break;
+    }
+    case IR_SELECT: {
+        // d = b, then cmovz d, c on the test of the condition; the condition
+        // and c leave the register of d first. The test comes last: loading
+        // a zero is an xor, which writes the flags.
+        u8 d = result_register(g, v);
+        u8 condition = register_of(g, ir->a[v]);
+        if (condition == NO_REGISTER || condition == d) {
+            load_value(g, RDX, ir->a[v]);
+            condition = RDX;
+        }
+        u8 other = register_of(g, ir->c[v]);
+        if (other == NO_REGISTER || other == d) {
+            load_value(g, RCX, ir->c[v]);
+            other = RCX;
+        }
+        load_value(g, d, ir->b[v]);
+        register_register(e, 0x85, condition, condition);
+        rex(e, true, d, 0, other, false);
         emit(e, 0x0F);
-        emit(e, (u8)(0x90 | condition_of(op, is_signed)));
-        emit(e, 0xC0); // setcc al
-        canonical(e, RAX, IR_U8);
-        store_value(g, v, RAX);
+        emit(e, 0x44);
+        emit(e, (u8)(0xC0 | ((d & 7) << 3) | (other & 7)));
+        store_value(g, v, d);
         break;
-    case IR_CONVERT:
-        load_value(g, RAX, ir->a[v]);
-        canonical(e, RAX, type);
-        store_value(g, v, RAX);
-        break;
-    case IR_SELECT:
-        load_value(g, RAX, ir->b[v]);
-        load_value(g, RCX, ir->c[v]);
-        load_value(g, RDX, ir->a[v]);
-        register_register(e, 0x85, RDX, RDX); // test rdx, rdx
-        rex(e, true, RAX, 0, RCX, false);
-        emit(e, 0x0F);
-        emit(e, 0x44); // cmovz rax, rcx
-        emit(e, (u8)(0xC0 | ((RAX & 7) << 3) | (RCX & 7)));
-        store_value(g, v, RAX);
-        break;
+    }
     case IR_LOAD: {
         load_value(g, RAX, ir->a[v]);
         // From [rax] to rax, extended by the type.
@@ -1023,18 +1141,28 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         break;
     }
     case IR_BRANCH:
+    {
         // The edges of a branch have no phis: the critical edges are split.
-        load_value(g, RAX, ir->a[v]);
-        register_register(e, 0x85, RAX, RAX);
-        if (ir->c[v] == next_block) {
-            jump_if(g, CONDITION_NOT_EQUAL, ir->b[v]);
-        } else if (ir->b[v] == next_block) {
-            jump_if(g, CONDITION_EQUAL, ir->c[v]);
+        // The flags come from the comparison just before, or from a test.
+        u8 condition = CONDITION_NOT_EQUAL;
+        if (g->fused == ir->a[v]) {
+            condition = g->fused_condition;
+            g->fused = IR_NO_VALUE;
         } else {
-            jump_if(g, CONDITION_NOT_EQUAL, ir->b[v]);
+            u8 r = operand_register(g, ir->a[v], RAX);
+            register_register(e, 0x85, r, r);
+        }
+        // The opposite condition of x86 differs in the lowest bit.
+        if (ir->c[v] == next_block) {
+            jump_if(g, condition, ir->b[v]);
+        } else if (ir->b[v] == next_block) {
+            jump_if(g, (u8)(condition ^ 1), ir->c[v]);
+        } else {
+            jump_if(g, condition, ir->b[v]);
             jump_to(g, ir->c[v]);
         }
         break;
+    }
     case IR_RETURN: {
         static const u8 result_registers[4] = {RAX, RDX, RCX, R8};
         u32 list = ir->c[v];
@@ -1460,6 +1588,7 @@ static void allocate(Generator *g) {
 static void generate_procedure(Generator *g, u32 procedure) {
     Ir *ir = g->ir;
     Emitter *e = g->e;
+    g->fused = IR_NO_VALUE;
     lower(g->arena, g->program, procedure, ir);
     const Compile_Options *options = g->program->source.options;
     if (g->program->source.error_count == 0 && options != NULL && options->release) {
@@ -1538,7 +1667,10 @@ static void generate_procedure(Generator *g, u32 procedure) {
             u32 next = i + 1 < g->order_count ? g->order[i + 1] : NO_BLOCK;
             g->block_offsets[b] = code_offset(e);
             U32_Array *list = &ir->block_instructions[b];
-            for (u32 k = 0; k < list->count; k++) emit_instruction(g, list->items[k], next);
+            for (u32 k = 0; k < list->count; k++) {
+                g->following = k + 1 < list->count ? list->items[k + 1] : IR_NO_VALUE;
+                emit_instruction(g, list->items[k], next);
+            }
         }
         for (u32 p = 0; p < g->patch_count; p++) {
             u32 at = g->patches[p].at;
