@@ -352,11 +352,11 @@ u32 type_procedure(Types *types, u32 first_field, u32 parameter_count, u32 resul
     return result;
 }
 
+// A tuple names fields that a procedure type or another tuple holds: an
+// equal shape gives them back to no one, as they stay the fields of their owner.
 u32 type_tuple(Types *types, u32 first_field, u32 count) {
     bool created;
     u32 result = shape_intern(types, KIND_TUPLE, 0, 0, 0, first_field, count, 0, 0, 0, &created);
-    if (!created && first_field + count == types->field_count) types->field_count = first_field;
-    pending_fields_back(types, first_field, count, created);
     return result;
 }
 

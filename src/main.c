@@ -198,12 +198,50 @@ static int command_build(Arena *arena, int count, Text *arguments) {
     return result;
 }
 
+// The collection "formula": the library of the language, in FORMULA_ROOT/library,
+// or else beside the compiler, which builds into <root>/build/<name>/formula.
+// It is the first collection, so a --collection formula=folder replaces it.
+static void library_collection(char **environment) {
+    static u8 path[4096];
+    u64 used = 0;
+    for (char **at = environment; *at != NULL && used == 0; at++) {
+        Text variable = text_of_c(*at);
+        Text name = TEXT("FORMULA_ROOT=");
+        if (variable.count > name.count && memcmp(variable.bytes, name.bytes, name.count) == 0 && variable.count - name.count + 9 < sizeof(path)) {
+            used = variable.count - name.count;
+            memcpy(path, variable.bytes + name.count, used);
+            memcpy(path + used, "/library", 8);
+            used += 8;
+        }
+    }
+    if (used == 0) {
+        u64 length = system_executable_path(path, sizeof(path) - 16);
+        // The folder of the compiler, then two folders up.
+        u32 slashes = 0;
+        while (length > 0 && slashes < 3) {
+            length--;
+            if (path[length] == '/') slashes++;
+        }
+        if (slashes == 3) {
+            memcpy(path + length, "/library", 8);
+            used = length + 8;
+        }
+    }
+    Collections *collections = &command_options.collections;
+    if (used > 0) {
+        collections->names[collections->count] = TEXT("formula");
+        collections->paths[collections->count] = (Text){path, used};
+        collections->count++;
+    }
+}
+
 int formula_main(int argument_count, char **argument_values) {
     int result = 2;
     static Thread_Context main_thread;
     Text arguments[64];
     int count = 0;
     bool options_ok = true;
+    library_collection(argument_values + argument_count + 1);
     for (int i = 1; i < argument_count && count < 64; i++) {
         Text argument = text_of_c(argument_values[i]);
         if (count == 0 && text_equal(argument, TEXT("--collection")) && i + 1 < argument_count) {

@@ -93,30 +93,120 @@ static bool integer_literal(Text text, Int128 *value) {
     return ok && any;
 }
 
-// A float literal by the fast path of Clinger: a mantissa that a double holds
-// exactly and a power of ten up to 10^22 give the exact rounding.
+// A big natural number for the exact reading of a float literal: limbs of
+// 32 bits, the least first. 4,224 bits hold 769 digits divided by 10^1124.
+#define BIG_LIMBS 132
+typedef struct Big {
+    u32 limbs[BIG_LIMBS];
+    u32 count;
+} Big;
+
+static void big_multiply_add(Big *big, u32 factor, u32 addend) {
+    u64 carry = addend;
+    for (u32 i = 0; i < big->count; i++) {
+        u64 product = (u64)big->limbs[i] * factor + carry;
+        big->limbs[i] = (u32)product;
+        carry = product >> 32;
+    }
+    if (carry != 0 && big->count < BIG_LIMBS) big->limbs[big->count++] = (u32)carry;
+}
+
+static u32 big_bit_length(Big *big) {
+    u32 result = 0;
+    if (big->count > 0) {
+        u32 top = big->limbs[big->count - 1];
+        u32 bits = 0;
+        while (top != 0) {
+            bits++;
+            top >>= 1;
+        }
+        result = (big->count - 1) * 32 + bits;
+    }
+    return result;
+}
+
+static void big_shift_left(Big *big, u32 bits) {
+    u32 words = bits / 32;
+    u32 rest = bits % 32;
+    if (big->count > 0) {
+        u32 count = big->count + words + 1;
+        if (count > BIG_LIMBS) count = BIG_LIMBS;
+        for (u32 i = count; i-- > 0;) {
+            u64 high = i >= words && i - words < big->count ? big->limbs[i - words] : 0;
+            u64 low = i >= words + 1 && i - words - 1 < big->count ? big->limbs[i - words - 1] : 0;
+            big->limbs[i] = rest == 0 ? (u32)high : (u32)((high << rest) | (low >> (32 - rest)));
+        }
+        big->count = count;
+        while (big->count > 0 && big->limbs[big->count - 1] == 0) big->count--;
+    }
+}
+
+static void big_shift_right_one(Big *big) {
+    for (u32 i = 0; i < big->count; i++) {
+        u32 next = i + 1 < big->count ? big->limbs[i + 1] : 0;
+        big->limbs[i] = (big->limbs[i] >> 1) | (next << 31);
+    }
+    while (big->count > 0 && big->limbs[big->count - 1] == 0) big->count--;
+}
+
+static i32 big_compare(Big *a, Big *b) {
+    i32 result = a->count > b->count ? 1 : a->count < b->count ? -1 : 0;
+    for (u32 i = a->count; i-- > 0 && result == 0;) {
+        if (a->limbs[i] != b->limbs[i]) result = a->limbs[i] > b->limbs[i] ? 1 : -1;
+    }
+    return result;
+}
+
+// a -= b, with a >= b.
+static void big_subtract(Big *a, Big *b) {
+    u64 borrow = 0;
+    for (u32 i = 0; i < a->count; i++) {
+        u64 take = (u64)(i < b->count ? b->limbs[i] : 0) + borrow;
+        borrow = (u64)a->limbs[i] < take ? 1 : 0;
+        a->limbs[i] = (u32)((u64)a->limbs[i] + (borrow << 32) - take);
+    }
+    while (a->count > 0 && a->limbs[a->count - 1] == 0) a->count--;
+}
+
+static void big_power_of_ten(Big *big, u32 power) {
+    for (u32 i = 0; i < power; i++) big_multiply_add(big, 10, 0);
+}
+
+// A float literal, rounded to the nearest double, ties to even, with
+// integers only: the digits D and the exponent E give D * 10^E = A / B, and a
+// long division gives 54 to 55 bits of the quotient and a sticky remainder.
+// The bits do not depend on the floats of the host, so clang and chibicc agree.
+// Digits past 768 change no rounding beyond a nonzero sticky digit.
 static bool float_literal(Text text, double *value) {
-    u64 mantissa = 0;
-    i32 exponent = 0;
-    u32 digits = 0;
+    u8 digits[770];
+    u32 count = 0;
+    i64 exponent = 0;
     bool ok = true;
-    u64 i = 0;
     bool point = false;
+    bool any = false;
+    bool dropped = false;
+    u64 i = 0;
     for (; i < text.count && ok; i++) {
         u8 b = text.bytes[i];
-        if (b == '_') continue;
-        if (b == '.') {
-            point = true;
-            continue;
-        }
         if (b == 'e' || b == 'E') break;
-        if (b < '0' || b > '9') {
+        if (b == '_') {
+            // A separator between digits.
+        } else if (b == '.') {
+            if (point) ok = false;
+            point = true;
+        } else if (b < '0' || b > '9') {
             ok = false;
         } else {
-            if (mantissa > ((u64)1 << 53) / 10) ok = false;
-            mantissa = mantissa * 10 + (b - '0');
-            digits++;
-            if (point) exponent--;
+            any = true;
+            if (count == 0 && b == '0') {
+                if (point) exponent--;
+            } else if (count < 768) {
+                digits[count++] = (u8)(b - '0');
+                if (point) exponent--;
+            } else {
+                if (b != '0') dropped = true;
+                if (!point) exponent++;
+            }
         }
     }
     if (ok && i < text.count) {
@@ -126,22 +216,83 @@ static bool float_literal(Text text, double *value) {
             negative = text.bytes[i] == '-';
             i++;
         }
-        i32 e = 0;
+        i64 e = 0;
+        bool exponent_digits = false;
         for (; i < text.count && ok; i++) {
             u8 b = text.bytes[i];
-            if (b < '0' || b > '9' || e > 1000) ok = false;
-            else e = e * 10 + (b - '0');
+            if (b < '0' || b > '9') ok = false;
+            else if (e < 100000) e = e * 10 + (b - '0');
+            exponent_digits = true;
         }
+        if (!exponent_digits) ok = false;
         exponent += negative ? -e : e;
     }
-    static const double powers[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
-                                    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
-    double result = (double)mantissa;
-    if (ok && mantissa > ((u64)1 << 53)) ok = false;
-    if (ok && (exponent > 22 || exponent < -22)) ok = false;
-    if (ok) result = exponent >= 0 ? result * powers[exponent] : result / powers[-exponent];
-    *value = result;
-    return ok && digits > 0;
+    if (dropped) {
+        digits[count++] = 1;
+        exponent--;
+    }
+    u64 bits = 0;
+    if (!ok || !any) {
+        ok = false;
+    } else if (count == 0 || (i64)count + exponent < -324) {
+        // Zero, or below half of the least subnormal.
+        bits = 0;
+    } else if ((i64)count - 1 + exponent > 308) {
+        // Past the greatest double.
+        ok = false;
+    } else {
+        Big a = {{0}, 0};
+        Big b = {{0}, 0};
+        b.limbs[0] = 1;
+        b.count = 1;
+        for (u32 d = 0; d < count; d++) big_multiply_add(&a, 10, digits[d]);
+        if (exponent >= 0) big_power_of_ten(&a, (u32)exponent);
+        else big_power_of_ten(&b, (u32)-exponent);
+        // A / B * 2^k has 54 or 55 bits before the point.
+        i64 k = 54 + (i64)big_bit_length(&b) - (i64)big_bit_length(&a);
+        if (k > 0) big_shift_left(&a, (u32)k);
+        else big_shift_left(&b, (u32)-k);
+        big_shift_left(&b, 55);
+        u64 quotient = 0;
+        for (i32 bit = 55; bit >= 0; bit--) {
+            if (big_compare(&a, &b) >= 0) {
+                big_subtract(&a, &b);
+                quotient |= (u64)1 << bit;
+            }
+            big_shift_right_one(&b);
+        }
+        bool sticky = a.count != 0;
+        u32 length = 0;
+        for (u64 q = quotient; q != 0; q >>= 1) length++;
+        // The value is quotient * 2^-k; keep 53 bits, or fewer below the normal range.
+        i64 shift = (i64)length - 53;
+        if (k - 1074 > shift) shift = k - 1074;
+        u64 mantissa = 0;
+        if (shift <= 56) {
+            u64 rest = quotient & (((u64)1 << shift) - 1);
+            u64 half = (u64)1 << (shift - 1);
+            mantissa = quotient >> shift;
+            if (rest > half || (rest == half && (sticky || (mantissa & 1) != 0))) mantissa++;
+            if (mantissa == (u64)1 << 53) {
+                mantissa >>= 1;
+                shift++;
+            }
+        }
+        if (mantissa >= (u64)1 << 52) {
+            i64 biased = shift - k + 52 + 1023;
+            if (biased >= 2047) ok = false;
+            else bits = ((u64)biased << 52) | (mantissa - ((u64)1 << 52));
+        } else {
+            bits = mantissa;
+        }
+    }
+    union {
+        u64 bits;
+        double value;
+    } pun;
+    pun.bits = bits;
+    *value = pun.value;
+    return ok;
 }
 
 // Writes the UTF-8 bytes of a code point.
@@ -247,7 +398,7 @@ static Operand check_literal(Checker *c, u32 node) {
     case NODE_FLOAT: {
         double value;
         if (float_literal(text, &value)) result = constant_operand(TYPE_UNTYPED_FLOAT, constant_float(c, value));
-        else error_at(c, node, "this float literal is not valid, or it needs more than 15 digits and an exponent up to 22, which this compiler reads exactly");
+        else error_at(c, node, "this float literal is not valid, or it is past the greatest f64");
         break;
     }
     case NODE_STRING: {
@@ -656,6 +807,9 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
         error_at(c, node, "an operator takes values, not types");
     } else if (types->kinds[left.type] == KIND_SIMD || types->kinds[right.type] == KIND_SIMD) {
         // Vectors: the operator works on each lane, on two vectors of one type.
+        // An untyped constant on one side goes to each lane, as in Odin.
+        if (types->kinds[left.type] != KIND_SIMD && type_is_untyped(types, left.type)) convert_to(c, left_node, &left, right.type, "the value has the type");
+        if (types->kinds[right.type] != KIND_SIMD && type_is_untyped(types, right.type) && !shift) convert_to(c, right_node, &right, left.type, "the value has the type");
         u32 type = left.type;
         u32 element = types->elements[type];
         bool is_integer = type_is_integer(types, element);
@@ -766,9 +920,11 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
                               kind == KIND_POINTER || kind == KIND_MULTI_POINTER || kind == KIND_RAWPTR || kind == KIND_STRING ||
                               kind == KIND_CSTRING || kind == KIND_TYPEID || kind == KIND_PROCEDURE || kind == KIND_BIT_SET ||
                               type_is_untyped(types, type);
-            if (ordered && (kind == KIND_BOOLEAN || kind == KIND_UNTYPED_BOOLEAN || kind == KIND_PROCEDURE || kind == KIND_TYPEID || kind == KIND_BIT_SET || kind == KIND_UNTYPED_NIL)) {
+            if (ordered && (kind == KIND_BOOLEAN || kind == KIND_UNTYPED_BOOLEAN || kind == KIND_PROCEDURE || kind == KIND_TYPEID || kind == KIND_UNTYPED_NIL)) {
                 comparable = false;
             }
+            // a <= b of bit sets: a is a subset of b, as in Odin; < is a strict subset.
+            bool subset = ordered && kind == KIND_BIT_SET;
             // Records and arrays compare with == and != field by field.
             bool aggregate = (kind == KIND_ARRAY || kind == KIND_STRUCT) && !ordered && equality_type(types, type);
             if (aggregate) comparable = true;
@@ -776,6 +932,14 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
                 error_with_type(c, node, "this operator does not compare values of the type", type);
             } else if (aggregate) {
                 result = value_operand(TYPE_UNTYPED_BOOLEAN);
+            } else if (subset && both_constant) {
+                Int128 x = k->integers[left.constant];
+                Int128 y = k->integers[right.constant];
+                bool equal = x.low == y.low && x.high == y.high;
+                bool x_in_y = (x.low & ~y.low) == 0 && (x.high & ~y.high) == 0;
+                bool y_in_x = (y.low & ~x.low) == 0 && (y.high & ~x.high) == 0;
+                bool v = op == TOKEN_LESS_EQUAL ? x_in_y : op == TOKEN_GREATER_EQUAL ? y_in_x : op == TOKEN_LESS ? x_in_y && !equal : y_in_x && !equal;
+                result = constant_operand(TYPE_UNTYPED_BOOLEAN, constant_boolean(c, v));
             } else if (both_constant && k->kinds[left.constant] != CONSTANT_STRING) {
                 int order;
                 if (k->kinds[left.constant] == CONSTANT_FLOAT) {
@@ -1016,6 +1180,8 @@ static bool convertible(Checker *c, u32 from, u32 to) {
         types->field_firsts[from] == types->field_firsts[to]) {
         result = true;
     }
+    // Vectors of one count of lanes: each lane converts, as in Odin.
+    if (!result && a == KIND_SIMD && b == KIND_SIMD && types->counts[from] == types->counts[to]) result = convertible(c, types->elements[from], types->elements[to]);
     return result;
 }
 
@@ -1059,8 +1225,9 @@ static Operand check_conversion(Checker *c, u32 node, u32 type, u32 value_node, 
 }
 
 // The type that an atomic reaches through its pointer: an integer, a
-// boolean, an enumeration or a pointer, of 1, 2, 4 or 8 bytes.
-static u32 atomic_target(Checker *c, u32 node, u32 pointer_node) {
+// boolean, an enumeration or a pointer, of 1, 2, 4 or 8 bytes. A volatile
+// access reaches a value of any type, as in Odin: a float, an array, a record.
+static u32 atomic_target(Checker *c, u32 node, u32 pointer_node, bool any_type) {
     Types *types = c->types;
     Operand pointer = check_expression(c, pointer_node, TYPE_INVALID);
     u32 result = TYPE_INVALID;
@@ -1075,7 +1242,8 @@ static u32 atomic_target(Checker *c, u32 node, u32 pointer_node) {
             u64 size = types->sizes[element];
             bool scalar = element_kind == KIND_INTEGER || element_kind == KIND_BOOLEAN || element_kind == KIND_ENUM || element_kind == KIND_POINTER ||
                           element_kind == KIND_MULTI_POINTER || element_kind == KIND_RAWPTR;
-            if (!scalar || (size != 1 && size != 2 && size != 4 && size != 8)) error_with_type(c, node, "an atomic reaches an integer, a boolean, an enumeration or a pointer, not", element);
+            if (any_type && element_kind != KIND_VOID && element_kind != KIND_INVALID) result = element;
+            else if (!scalar || (size != 1 && size != 2 && size != 4 && size != 8)) error_with_type(c, node, "an atomic reaches an integer, a boolean, an enumeration or a pointer, not", element);
             else result = element;
         }
     }
@@ -1112,7 +1280,7 @@ static Operand check_intrinsic(Checker *c, u32 node, Builtin builtin) {
         if (count < 1 || count > (builtin == BUILTIN_ATOMIC_LOAD ? 2u : 1u)) {
             error_at(c, node, "this load takes a pointer, and an order for the explicit form");
         } else {
-            u32 type = atomic_target(c, node, items[0]);
+            u32 type = atomic_target(c, node, items[0], builtin == BUILTIN_VOLATILE_LOAD);
             atomic_orders(c, items, 1, count);
             if (type != TYPE_INVALID) result = value_operand(type);
         }
@@ -1131,7 +1299,7 @@ static Operand check_intrinsic(Checker *c, u32 node, Builtin builtin) {
         if (count < 2 || count > most) {
             error_at(c, node, "this atomic takes a pointer and a value, and an order for the explicit form");
         } else {
-            u32 type = atomic_target(c, node, items[0]);
+            u32 type = atomic_target(c, node, items[0], builtin == BUILTIN_VOLATILE_STORE);
             if (type != TYPE_INVALID) check_value_of_type(c, items[1], type, "the value has the type");
             atomic_orders(c, items, 2, count);
             bool stores = builtin == BUILTIN_ATOMIC_STORE || builtin == BUILTIN_VOLATILE_STORE;
@@ -1148,7 +1316,7 @@ static Operand check_intrinsic(Checker *c, u32 node, Builtin builtin) {
         if (count < 3 || count > 5) {
             error_at(c, node, "a compare and exchange takes a pointer, the expected value and the new value, and two orders for the explicit form");
         } else {
-            u32 type = atomic_target(c, node, items[0]);
+            u32 type = atomic_target(c, node, items[0], false);
             if (type != TYPE_INVALID) {
                 check_value_of_type(c, items[1], type, "the expected value has the type");
                 check_value_of_type(c, items[2], type, "the new value has the type");
@@ -1256,8 +1424,18 @@ static Operand check_vector_intrinsic(Checker *c, u32 node, Builtin builtin) {
     case BUILTIN_SIMD_MIN: case BUILTIN_SIMD_MAX: case BUILTIN_SIMD_SATURATING_ADD: case BUILTIN_SIMD_SATURATING_SUB:
     case BUILTIN_SIMD_LANES_EQ: case BUILTIN_SIMD_LANES_NE: case BUILTIN_SIMD_LANES_LT: case BUILTIN_SIMD_LANES_LE:
     case BUILTIN_SIMD_LANES_GT: case BUILTIN_SIMD_LANES_GE: {
+        bool shifts = builtin == BUILTIN_SIMD_SHL || builtin == BUILTIN_SIMD_SHR;
         if (count != 2) {
             error_at(c, node, "this intrinsic takes two vectors");
+        } else if (first != TYPE_INVALID && shifts) {
+            // The counts of a shift: a vector of unsigned integers with the lanes of the first, as in Odin.
+            Operand counts = check_expression(c, items[1], first);
+            u32 counts_type = counts.type;
+            bool lanes_fit = counts.mode != MODE_INVALID && types->kinds[counts_type] == KIND_SIMD && types->counts[counts_type] == types->counts[first] &&
+                             type_is_integer(types, types->elements[counts_type]) && !type_is_signed(types, types->elements[counts_type]);
+            if (counts.mode != MODE_INVALID && !lanes_fit) convert_to(c, items[1], &counts, first, "the counts of the shift have the type");
+            if (!is_integer) error_with_type(c, node, "this intrinsic takes vectors of integers, not", first);
+            else result = value_operand(first);
         } else if (first != TYPE_INVALID) {
             check_value_of_type(c, items[1], first, "the second vector has the type");
             bool integer_only = builtin == BUILTIN_SIMD_REM || builtin == BUILTIN_SIMD_AND || builtin == BUILTIN_SIMD_OR || builtin == BUILTIN_SIMD_XOR ||
@@ -1422,9 +1600,9 @@ static bool target_feature_held(Text name) {
     return result;
 }
 
-// An integer argument of 64 bits at most: an untyped constant takes the
+// An integer argument of 64 bits at most, or 128 with wide: an untyped constant takes the
 // expected integer type, or int. Gives the type, or TYPE_INVALID after a diagnostic.
-static u32 integer_argument(Checker *c, u32 item, u32 expected) {
+static u32 integer_argument(Checker *c, u32 item, u32 expected, bool wide) {
     Types *types = c->types;
     Operand operand = check_expression(c, item, expected);
     u32 result = TYPE_INVALID;
@@ -1433,7 +1611,7 @@ static u32 integer_argument(Checker *c, u32 item, u32 expected) {
         if (convert_to(c, item, &operand, to, "the argument")) result = to;
     } else if (operand.mode != MODE_INVALID && (!type_is_integer(types, operand.type) || operand.mode == MODE_TYPE)) {
         error_with_type(c, item, "this intrinsic takes an integer, not", operand.type);
-    } else if (operand.mode != MODE_INVALID && types->sizes[operand.type] > 8) {
+    } else if (operand.mode != MODE_INVALID && types->sizes[operand.type] > 8 && !wide) {
         error_with_type(c, item, "this intrinsic takes an integer of 64 bits at most, not", operand.type);
     } else if (operand.mode != MODE_INVALID) {
         result = operand.type;
@@ -1543,7 +1721,7 @@ static Operand check_odin_intrinsic(Checker *c, u32 node, Builtin builtin, u32 e
     case BUILTIN_COUNT_TRAILING_ZEROS:
     case BUILTIN_COUNT_LEADING_ZEROS:
     case BUILTIN_BYTE_SWAP: {
-        u32 type = count == 1 ? integer_argument(c, items[0], expected) : TYPE_INVALID;
+        u32 type = count == 1 ? integer_argument(c, items[0], expected, true) : TYPE_INVALID;
         if (count != 1) error_at(c, node, "this intrinsic takes one integer");
         else if (type != TYPE_INVALID) result = value_operand(type);
         break;
@@ -1691,7 +1869,8 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
         } else {
             Operand operand = check_expression(c, items[0], TYPE_INVALID);
             u32 type = operand.type;
-            if (operand.mode != MODE_INVALID && types->kinds[type] == KIND_POINTER && (types->kinds[types->elements[type]] == KIND_ARRAY || types->kinds[types->elements[type]] == KIND_SOA)) type = types->elements[type];
+            // Through a pointer to an array, a slice or a string, as in Odin.
+            if (operand.mode != MODE_INVALID && types->kinds[type] == KIND_POINTER && pointer_reaches_sequence(types, type)) type = types->elements[type];
             Type_Kind kind = (Type_Kind)types->kinds[type];
             if (operand.mode == MODE_INVALID) {
                 // A diagnostic exists.
@@ -1815,8 +1994,9 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
                 Operand next = check_expression(c, items[i], best.mode != MODE_INVALID && !type_is_untyped(types, best.type) ? best.type : expected);
                 if (!unify(c, best_node, &best, items[i], &next)) {
                     ok = false;
-                } else if (!type_is_numeric(types, best.type)) {
-                    error_with_type(c, items[i], "min and max take numbers, not", best.type);
+                } else if (!type_is_numeric(types, best.type) && types->kinds[best.type] != KIND_ENUM) {
+                    // Odin orders the members of an enumeration by their values.
+                    error_with_type(c, items[i], "min and max take numbers or enumerations, not", best.type);
                     ok = false;
                 } else if (all_constant && next.mode == MODE_CONSTANT) {
                     int order = k->kinds[best.constant] == CONSTANT_FLOAT
@@ -2351,7 +2531,8 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
         break;
     case NODE_TAGGED: {
         Text name = token_text(s, s->node_tokens[node]);
-        if (text_equal(name, TEXT("simd")) || text_equal(name, TEXT("type")) || text_equal(name, TEXT("soa"))) {
+        if (text_equal(name, TEXT("simd")) || text_equal(name, TEXT("type")) || text_equal(name, TEXT("soa")) ||
+            text_equal(name, TEXT("sparse")) || text_equal(name, TEXT("partial"))) {
             result.mode = MODE_TYPE;
             result.type = check_type(c, node);
             if (result.type == TYPE_INVALID) result.mode = MODE_INVALID;

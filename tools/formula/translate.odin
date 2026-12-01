@@ -3,10 +3,9 @@ package formula_tool
 import "core:fmt"
 import "core:os"
 
-// The folder of the translated tree, and the collection that a build of an
-// example names: the translator writes src/library/modus of modus there.
+// The folder of the translated tree: the translator writes src/library/modus
+// of modus there, which a build file names with #collection.
 MODUS_FOLDER :: "build/modus"
-MODUS_COLLECTION :: "modus=build/modus/library/modus"
 
 // translate builds the translator, then converts the source of modus that
 // MODUS_SOURCE names (the pin of flake.nix, exported by the dev shell) into

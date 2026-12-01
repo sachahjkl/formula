@@ -626,13 +626,17 @@ u32 check_procedure_type(Checker *c, u32 node) {
             } else if (default_node != 0) {
                 Operand value = check_expression(c, default_node, TYPE_INVALID);
                 type = type_default(types, value.type);
-                if (value.mode != MODE_CONSTANT && !is_caller_location(s, default_node)) error_at(c, default_node, "a default value is a constant");
+                bool aggregate = value.mode == MODE_VALUE && (constant_tree(c, default_node) || names_procedure(c, default_node));
+                if (value.mode != MODE_CONSTANT && !aggregate && !is_caller_location(s, default_node)) error_at(c, default_node, "a default value is a constant");
             }
             if (type_node != 0 && default_node != 0) {
                 // The default takes the type of the parameter.
                 Operand value = check_expression(c, default_node, type);
                 bool is_nil = value.mode == MODE_VALUE && value.type == TYPE_UNTYPED_NIL;
-                if (value.mode != MODE_CONSTANT && !is_nil && !is_caller_location(s, default_node)) error_at(c, default_node, "a default value is a constant");
+                // A record or an array of constants is a constant too, as in Odin: {}, Rule{...}, or a name of one.
+                bool aggregate = value.mode == MODE_VALUE && (constant_tree(c, default_node) || names_procedure(c, default_node));
+                if (aggregate) convert_to(c, default_node, &value, type, "the default value has the type");
+                else if (value.mode != MODE_CONSTANT && !is_nil && !is_caller_location(s, default_node)) error_at(c, default_node, "a default value is a constant");
                 else if (value.mode == MODE_CONSTANT || is_nil) convert_to(c, default_node, &value, type, "the default value has the type");
             }
             c->program->node_types[field] = type;
@@ -923,7 +927,9 @@ static u32 check_type_expression(Checker *c, u32 node, u32 named) {
             else if (element != TYPE_INVALID) result = type_soa_slice(types, element);
         } else if (text_equal(name, TEXT("soa"))) {
             error_at(c, node, "#soa takes an array or a slice type: #soa[N]T or #soa[]T");
-        } else if (text_equal(name, TEXT("type"))) {
+        } else if (text_equal(name, TEXT("type")) || text_equal(name, TEXT("sparse")) || text_equal(name, TEXT("partial"))) {
+            // [E]T spans the least to the greatest member and a literal can
+            // leave elements out, so #sparse and #partial keep the type.
             result = check_type(c, inner);
         } else {
             error_at(c, node, "this directive gives no type");
@@ -953,6 +959,12 @@ u32 check_type(Checker *c, u32 node) {
     return result;
 }
 
+// A name, or module.name, of a procedure: a constant, as in Odin.
+bool names_procedure(Checker *c, u32 node) {
+    Program *program = c->program;
+    return node_names_entity(program, node) && program->entities.kinds[program->node_entities[node]] == ENTITY_PROCEDURE;
+}
+
 // A constant, a compound literal of constants, or a name of a constant
 // aggregate: the bytes of the value are known at compile time.
 bool constant_tree(Checker *c, u32 node) {
@@ -978,6 +990,58 @@ bool constant_tree(Checker *c, u32 node) {
     return result;
 }
 
+// The value node of a constant declaration of the file, past its tags, or 0.
+static u32 constant_value_node(Checker *c, u32 entity) {
+    Entities *e = &c->program->entities;
+    Source *s = c->source;
+    u32 declaration_record = s->node_a[e->nodes[entity]];
+    u32 values = record_field(s, declaration_record, 3);
+    u32 index = e->value_indexes[entity];
+    u32 result = 0;
+    if ((record_field(s, declaration_record, 0) & DECLARATION_CONSTANT) && index < list_count(s, values)) result = list_items(s, values)[index];
+    while (result != 0 && s->node_kinds[result] == NODE_TAGGED) result = s->node_a[result];
+    return result;
+}
+
+// Grow :: #type proc(sheet: ^Sheet) and Sheet :: struct { grow: Grow }: the
+// record resolves first, so that its field finds the procedure type unmade and
+// the procedure type finds the record made. In the other order the procedure
+// type would wait on itself. Gives true when the entity resolved on the way.
+static bool pointed_records_resolve(Checker *c, u32 entity) {
+    Entities *e = &c->program->entities;
+    Source *s = c->source;
+    u32 value = constant_value_node(c, entity);
+    if (value != 0 && s->node_kinds[value] == NODE_PROCEDURE_TYPE) {
+        u32 saved_local_count = c->local_count;
+        u32 saved_file = c->current_file;
+        c->local_count = 0;
+        c->current_file = file_of_node(s, e->nodes[entity]);
+        u32 lists[2] = {record_field(s, s->node_a[value], 1), record_field(s, s->node_a[value], 2)};
+        for (u32 l = 0; l < 2; l++) {
+            for (u32 i = 0; i < list_count(s, lists[l]); i++) {
+                u32 type_node = record_field(s, s->node_a[list_items(s, lists[l])[i]], 2);
+                bool pointed = false;
+                while (type_node != 0 && (s->node_kinds[type_node] == NODE_POINTER_TYPE || s->node_kinds[type_node] == NODE_MULTI_POINTER_TYPE ||
+                                          s->node_kinds[type_node] == NODE_SLICE_TYPE)) {
+                    type_node = s->node_a[type_node];
+                    pointed = true;
+                }
+                u32 found = pointed && s->node_kinds[type_node] == NODE_NAME ? scope_lookup(c, token_text(s, s->node_tokens[type_node])) : 0;
+                if (found != 0 && found - 1 != entity && e->states[found - 1] == ENTITY_UNRESOLVED && (e->flags[found - 1] & ENTITY_GLOBAL) &&
+                    e->kinds[found - 1] != ENTITY_MODULE) {
+                    u32 record_value = constant_value_node(c, found - 1);
+                    if (record_value != 0 && (s->node_kinds[record_value] == NODE_STRUCT_TYPE || s->node_kinds[record_value] == NODE_UNION_TYPE)) {
+                        resolve_entity(c, found - 1);
+                    }
+                }
+            }
+        }
+        c->local_count = saved_local_count;
+        c->current_file = saved_file;
+    }
+    return e->states[entity] != ENTITY_UNRESOLVED;
+}
+
 // The value of a declaration at the level of the file, for one name.
 void resolve_entity(Checker *c, u32 entity) {
     Entities *e = &c->program->entities;
@@ -994,6 +1058,8 @@ void resolve_entity(Checker *c, u32 entity) {
         error_at(c, e->nodes[entity], "this declaration depends on itself");
         e->types[entity] = TYPE_INVALID;
         e->states[entity] = ENTITY_RESOLVED;
+    } else if ((e->flags[entity] & ENTITY_GLOBAL) && pointed_records_resolve(c, entity)) {
+        // The record that the procedure type points to resolved it.
     } else {
         // A declaration of a file is a unit of its own; a local one is a part of its body.
         bool global = (e->flags[entity] & ENTITY_GLOBAL) != 0;
@@ -1085,6 +1151,14 @@ void resolve_entity(Checker *c, u32 entity) {
                     }
                     e->types[entity] = operand.type;
                     e->constants[entity] = operand.constant;
+                } else if ((operand.mode == MODE_VALUE || operand.mode == MODE_PROCEDURE_GROUP) && names_procedure(c, value)) {
+                    // name :: other_procedure: a second name of the procedure, as in Odin.
+                    u32 target = c->program->node_entities[value];
+                    e->kinds[entity] = ENTITY_PROCEDURE;
+                    e->flags[entity] |= e->flags[target] & (ENTITY_POLYMORPHIC | ENTITY_GROUP);
+                    e->types[entity] = e->types[target];
+                    e->constants[entity] = e->constants[target];
+                    e->procedures[entity] = e->procedures[target];
                 } else if (operand.mode == MODE_VALUE && constant_tree(c, value)) {
                     // A constant record or array: its bytes go to the constant data.
                     e->kinds[entity] = ENTITY_CONSTANT;

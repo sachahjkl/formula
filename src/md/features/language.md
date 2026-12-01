@@ -82,11 +82,15 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 ## Procedures
 
 - **Three call forms.** The default form takes the context when the procedure needs it ([context.md](context.md), "How the context travels"). `"contextless"` refuses any use of the context. `"c"` is the subset of System V of the module contract of modus: the call form of an export, of a call from another language and of a call from the system.
-- **The default form is System V with two changes.** It returns up to four integer results in `rax`, `rdx`, `rcx`, `r8`, and up to four float results in `xmm0` to `xmm3`. A record of more than 16 bytes passes by address, never by value in registers. Reason: one convention, close to the one the processor and the debuggers know, with the multiple results of the language in registers.
+- **The default form is System V with two changes.** It returns up to four integer results in `rax`, `rdx`, `rcx`, `r8`, and up to four float results in `xmm0` to `xmm3`. A record of more than 16 bytes passes by address, never by value in registers. More than four results go through memory that the caller gives as a hidden first argument, as a result in memory does. Reason: one convention, close to the one the processor and the debuggers know, with the multiple results of the language in registers.
+- **A default value is a constant**, as in Odin: a number, a string, `nil`, a record or an array of constants (`{}`, `Rule{...}`, or the name of such a constant), or a procedure.
+- **`name :: other` is a second name of a procedure** (`other` or `module.other`), polymorphic or not, as in Odin.
 - **`#force_inline` and `#force_no_inline`** as Odin: 535 and 47 procedures of the `src` of modus keep their meaning.
-- **A declaration with no body** (`name :: proc "c" (...) ---`) names a procedure that the build binds: an export of an imported module, or a procedure of the runtime. It replaces the `foreign _ { }` blocks of Odin.
+- **A declaration with no body** (`name :: proc "c" (...) ---`) names a procedure that the build binds: an export of an imported module, or a procedure of the runtime.
+- **A `foreign` block of Odin is a list of declarations of its scope.** `foreign _ { ... }` and `foreign name { ... }` parse at the level of the file and in a block, as in a `when`. Each declaration keeps the attributes of the block before its own (`@(link_prefix)`, for the build program). A procedure type with no call form takes the one of `@(default_calling_convention)`. The name of the library and `foreign import name "path"` (or `{"a", "b"}`) are read and dropped: the build binds a declaration with no body by its name, never by a library of the host.
+- **An attribute on an import** (`@(require) import "x"`) is read and dropped: each import is a part of the build.
 - **Attributes.** The compiler acts on the attributes that it knows (`@(export)`, `@(private)`, `@(link_name)`, `@(rodata)`, `@(require_results)`, `@(optimization_mode)`, `@(enable_target_feature)`, `@(static)`). It keeps each other attribute on its declaration, with no check, for the build program: `@(log_fact)` of modus is read by the build program of modus, not by the compiler.
-- **Intrinsics first, inline assembly later.** An instruction that the language does not give is an intrinsic (`rdrand`, `rdseed`, `x86_cpuid`); the 35 uses of `asm()` of the fork of Odin in modus become intrinsics. An intrinsic needs a change of the compiler for each new instruction, so inline assembly with declared inputs, outputs and clobbers, as the `asm()` of the fork has, is a later step (`ROADMAP.md`, "Maybe"). The declarations let the allocator and the optimiser keep their facts around the block.
+- **Intrinsics first, inline assembly later.** An instruction that the language does not give is an intrinsic (`rdrand`, `rdseed`, `x86_cpuid`). The parser stops at `asm(` with the diagnostic "inline assembly is not in formula". The 35 uses of `asm()` of the fork of Odin in modus become intrinsics. An intrinsic needs a change of the compiler for each new instruction, so inline assembly with declared inputs, outputs and clobbers, as the `asm()` of the fork has, is a later step (`ROADMAP.md`, "Maybe"). The declarations let the allocator and the optimiser keep their facts around the block.
 - **No closure, no capture, no overload by type.** A procedure group (`proc{a, b}`) is an explicit list, as Odin.
 
 ## Polymorphism
@@ -100,11 +104,14 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 
 - **An enumeration names its backing type.** At a border (a record of the module contract, a field read from memory), each value has an explicit number.
 - **A `switch` on an enumeration is complete**, or it says `#partial`.
+- **`[E]T` has one element for each value from the least member to the greatest**, so an enumeration with gaps needs no other form, and a literal can leave elements out. `#sparse[E]T` and `#partial [E]T{...}` of Odin are read and give the same type.
 - **A value read from memory can name no member.** `enum_valid(e)` gives true when the value names a member. The compiler makes no assumption that an enumeration value is a member: a missing member is data, not undefined behaviour.
 
 ## Vectors
 
-- `#simd[N]T` holds N lanes of an integer, float or boolean type, N a power of two. The arithmetic and bitwise operators work lane by lane. A comparison gives a vector of lane masks.
+- `#simd[N]T` holds N lanes of an integer, float or boolean type, N a power of two. The arithmetic and bitwise operators work lane by lane, and `op=` too. An untyped constant on one side goes to each lane. A comparison gives a vector of lane masks.
+- **A vector converts to a vector of the same count of lanes**, each lane by the rule of its type: `cast(#simd[4]u16)bytes`. `transmute` keeps the bits.
+- **The counts of `simd_shl` and `simd_shr` are a vector of unsigned integers** with the lanes of the first, of any width, as in Odin. A count of the width of a lane or more gives 0, or the sign for a signed `simd_shr`.
 - **The operations that the instructions give and the operators lack** are intrinsics with the names of Odin: `simd.shuffle`, `simd.lanes_eq`, `simd.reduce_add_ordered`, `simd.saturating_add`, `simd.masked_load` and the others that modus uses.
 - **Widths.** 128 bits map to SSE registers. 256 bits map to AVX2 when the target has it, else to two halves. 512 bits map to AVX-512 when the target has it, else to halves. The target features are options of the build, never the features of the build host.
 - **The debug mode keeps vectors in memory.** Each operator and each `simd_*` intrinsic works lane by lane with the scalar operations of the IR, so the interpreter runs them with no new instruction. The release mode maps them to SSE and AVX registers.
@@ -113,7 +120,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 ## Atomics and volatile access
 
 - **Atomics** are the intrinsics of Odin that modus uses (15 kinds; `atomic_load` alone has 603 uses in 67 files): `intrinsics.atomic_load_explicit(p, .Acquire)`, `atomic_store_explicit`, `atomic_add_explicit`, `atomic_compare_exchange_strong_explicit`, `atomic_exchange_explicit`, `atomic_thread_fence`, and the others. Their order argument is a constant. The compiler does not move a memory access across an atomic in the direction that its order forbids.
-- **Volatile access** is `intrinsics.volatile_load(p)` and `volatile_store(p, v)` (86 files of modus): each one is exactly one access of its width, never merged, removed or split.
+- **Volatile access** is `intrinsics.volatile_load(p)` and `volatile_store(p, v)` (86 files of modus): each one is exactly one access of its width, never merged, removed or split. As in Odin, it reaches a value of any type: a float, an array or a record is a copy of its bytes at that place in the order of the program.
 - **`cpuid`, `read_cycle_counter`, `trap`, `debug_trap`, `unreachable`** are intrinsics too.
 
 ## Memory, bits and overflow
@@ -123,7 +130,7 @@ These built-in procedures and intrinsics have the semantics of Odin.
 - **`copy(dst, src)`** takes two slices of one element type, or a slice of bytes and a string. It copies the elements of the shorter count and gives that count. The bytes may overlap: the result is as if they went through a buffer. modus calls it 3,048 times.
 - **`mem_copy`, `mem_copy_non_overlapping`, `mem_zero`, `mem_zero_volatile`** take `rawptr` and a count of bytes. The two copies are one operation that keeps an overlap right. The IR has a move and a fill of a counted number of bytes, which the backend writes as `rep movsb` (backward when the destination is inside the source, past its start) and `rep stosb`. No pass removes a fill, so `mem_zero_volatile` needs no other form.
 - **`unaligned_load(p)`, `unaligned_store(p, v)`** are a read and a write through the pointer: x86-64 reads and writes at any address. A load of a value in memory is a copy.
-- **`count_ones`, `count_trailing_zeros`, `count_leading_zeros`, `byte_swap`** take an integer of 64 bits at most. They work on the bits of the type, so `count_trailing_zeros(x)` of 0 is the width. The lowering writes them with shifts, masks and products, because the x86-64 baseline has no `popcnt`, `lzcnt` or `tzcnt`.
+- **`count_ones`, `count_trailing_zeros`, `count_leading_zeros`, `byte_swap`** take an integer of up to 128 bits. They work on the bits of the type, so `count_trailing_zeros(x)` of 0 is the width. On 128 bits they work on each half of 64 bits. The lowering writes them with shifts, masks and products, because the x86-64 baseline has no `popcnt`, `lzcnt` or `tzcnt`.
 - **`sqrt`** takes `f32` or `f64`: `sqrtss` and `sqrtsd`. The interpreter computes the root with integers, rounded to nearest, so a `#run` gives the bits of the instruction.
 - **`overflow_add`, `overflow_sub`, `overflow_mul`** give the wrapped result and whether the exact result differs, as two results. They take integers of 64 bits at most.
 - **`cpu_relax()`** is `pause`.
@@ -141,6 +148,13 @@ These built-in procedures and intrinsics have the semantics of Odin.
 - **A local of the body takes the name of a parameter**: `x := x`.
 - **`f() or_return`** of a call whose one result is the error gives no value.
 - **The untyped constants of a ternary** take the type of the place when both fit it.
+- **`for x in f()` calls an iterator**, as in Odin: `f` gives `(T, bool)` or `(T, I, bool)`, and the loop calls it before each turn until its last result is false. The second name of the loop takes `I`.
+- **`for e in set` gives the elements of a bit set**, from the least.
+- **`a <= b` of bit sets is a subset**, `a >= b` a superset, and `<` and `>` the strict forms, as in Odin.
+- **`p[low:]` of a multi-pointer is a multi-pointer**: it has no end to count. `p[low:high]` and `p[:high]` give a slice.
+- **`len`, an index and a slice reach through a pointer** to an array, a slice or a string: `len(p)` and `p[i]` with `p: ^[]u8`.
+- **`min` and `max` take members of an enumeration**, ordered by their values.
+- **`u.?` and `u.(T)` before `or_else` or `or_return`** give the variant and whether the union holds it, as in Odin.
 
 ## Integers of 128 bits
 
@@ -158,6 +172,7 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 - **A division by zero** traps. The division of the minimum value by -1 wraps.
 - **An index out of bounds** calls the bounds handler, unless `#no_bounds_check` is on the procedure or the block. The bounds handler stops the program with the place of the source ([context.md](context.md), "What the context holds").
 - **The layout of a type** is the layout of Odin for the same declaration: size, alignment, field offsets, the place of a union tag. A test compares the size and the offsets of each type of modus under both compilers ([../infrastructure/translator.md](../infrastructure/translator.md), "The checks").
+- **A float literal** is the nearest double, ties to even, for any count of digits and any exponent. The compiler computes it with integers, not with the floats of its host, so each build of the compiler reads the same bits. A literal past the greatest `f64` is an error.
 - **A float operation** uses the instructions of SSE and AVX, round to nearest. The compiler never contracts `a * b + c` into one fused instruction unless the source calls `fused_mul_add`: the result of a float expression is the same at each optimisation level and in the interpreter of compile-time code.
 
 ## Errors
@@ -182,14 +197,14 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 
 ## The prelude
 
-- **Some types of the language are formula code.** The compiler loads a source module `base:builtin` from text that it holds, after the modules of the source, and looks a name up there after the names of the language. `Maybe :: union($T: typeid) { T }` is its first declaration. Reason: a type that formula can write needs no code in the compiler.
+- **Some types of the language are formula code.** The compiler loads a source module `base:builtin` from text that it holds, after the modules of the source, and looks a name up there after the names of the language. `Maybe :: union($T: typeid) { T }` is its first declaration. The integers of little-endian bytes of Odin, `u16le` to `u64le` and `i16le` to `i64le`, are distinct types there: the target has these bytes. Reason: a type that formula can write needs no code in the compiler.
 
 ## What formula drops from Odin
 
 - **The implicit context of Odin.** formula has its own ([context.md](context.md)). modus uses none of the Odin context in `src`.
 - **`[dynamic]T`, `map`, `any` and run-time type information** as parts of the language. Type information is a compile-time value; a program that needs it at run time writes its tables with `#run`. The `src` of modus has 1 `[dynamic]T`, no `map`, 3 `any` in 1 file and no `type_info_of` (report of 2026-12-01).
 - **`core:`.** The library of formula is `base:` (the runtime, the intrinsics, arenas, `Array`, `Map`). modus imports `core:` only in its copy of the cryptography of Odin, which is then a source module of modus.
-- **`foreign` blocks** with a linker of the host. A declaration with no body names an import; on Linux, the ELF wrapper fills the imports that reach the system ([../infrastructure/outputs.md](../infrastructure/outputs.md)).
+- **The linker of the host for `foreign` blocks.** A declaration with no body names an import; on Linux, the ELF wrapper fills the imports that reach the system ([../infrastructure/outputs.md](../infrastructure/outputs.md)).
 - **Inline assembly** (`asm()` of the fork), for now. Intrinsics replace it (section "Procedures").
 - **Matrices, `bit_field`, `#relative`, `#unroll`.** The `src` of modus uses none (report of 2026-12-01).
 

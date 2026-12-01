@@ -1,0 +1,3 @@
+type: Added
+
+**More forms of Odin that modus uses**: iterator procedures in `for x in f()`, `for e in set` and subset comparisons of bit sets, `p[low:]` of a multi-pointer, `len` and indexes through a pointer to a slice or a string, volatile access to arrays, records and floats, defaults that are constant records or procedures, second names of procedures, vector conversions and shift counts, `op=` on vectors and arrays, bit intrinsics on 128 bits, `min` and `max` of enumerations, `u.? or_else`, `u32le` and its neighbours, and procedures with more than four results. Float literals of any length and exponent are read exactly. A call of a polymorphic procedure no longer gets the results of another instance.

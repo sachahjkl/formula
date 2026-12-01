@@ -14,6 +14,7 @@ enum {
     LINUX_MPROTECT = 10,
     LINUX_MUNMAP = 11,
     LINUX_MKDIR = 83,
+    LINUX_READLINK = 89,
     LINUX_GETDENTS64 = 217,
     LINUX_CLOCK_GETTIME = 228,
     LINUX_EXIT_GROUP = 231,
@@ -108,6 +109,12 @@ bool system_memory_protect(void *address, u64 size, bool execute, bool write) {
         i64 protection = PROTECTION_READ | (execute ? PROTECTION_EXECUTE : 0) | (write ? PROTECTION_WRITE : 0);
         result = system_call(LINUX_MPROTECT, (i64)address, (i64)size, protection, 0, 0, 0) == 0;
     }
+    return result;
+}
+
+u64 system_executable_path(u8 *bytes, u64 capacity) {
+    i64 count = system_call(LINUX_READLINK, (i64)"/proc/self/exe", (i64)bytes, (i64)capacity, 0, 0, 0);
+    u64 result = count > 0 && (u64)count < capacity ? (u64)count : 0;
     return result;
 }
 

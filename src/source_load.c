@@ -115,6 +115,55 @@ static bool load_file(Arena *arena, Source *source, Text path, u32 module) {
     return result;
 }
 
+// The folder of the #collection with the name in the files of the root
+// source module, from the folder of its file, or no text. The root module
+// loads before any import, so the collections of the compile do not depend
+// on the order of the loads. Two folders for one name are an error.
+static Text root_collection(Arena *arena, Source *source, Text name) {
+    Text result = {NULL, 0};
+    for (u32 file = 0; file < source->file_count; file++) {
+        if (source->file_modules[file] != 0 || source->file_roots[file] == 0) continue;
+        u32 declarations = source->node_a[source->file_roots[file]];
+        for (u32 i = 0; i < list_count(source, declarations); i++) {
+            u32 node = list_items(source, declarations)[i];
+            if (source->node_kinds[node] != NODE_COLLECTION || !text_equal(token_text(source, source->node_a[node]), name)) continue;
+            Text quoted = token_text(source, source->node_tokens[node]);
+            Text folder = {quoted.bytes + 1, quoted.count >= 2 ? quoted.count - 2 : 0};
+            Text found;
+            // A folder from the root of the system stays as it is.
+            if (folder.count > 0 && folder.bytes[0] == '/') {
+                found = path_normalize(arena, folder);
+            } else {
+                Text base = folder_of(source->file_paths[file]);
+                Text joined = text_join(arena, base, folder);
+                found = path_normalize(arena, joined);
+            }
+            if (result.bytes != NULL && !text_equal(result, found)) {
+                source_error(source, source->token_starts[source->node_tokens[node]], "another #collection of the root names another folder for this collection");
+            }
+            if (result.bytes == NULL) result = found;
+        }
+    }
+    return result;
+}
+
+// A #collection out of the root source module: the collections are of the
+// whole compile, so only the root names them.
+static bool collections_only_in_root(Source *source, u32 first_file) {
+    bool result = true;
+    for (u32 file = first_file; file < source->file_count; file++) {
+        if (source->file_modules[file] == 0 || source->file_roots[file] == 0) continue;
+        u32 declarations = source->node_a[source->file_roots[file]];
+        for (u32 i = 0; i < list_count(source, declarations); i++) {
+            u32 node = list_items(source, declarations)[i];
+            if (source->node_kinds[node] != NODE_COLLECTION) continue;
+            source_error(source, source->token_starts[source->node_tokens[node]], "#collection names a collection of the whole compile: it comes in a file of the root source module");
+            result = false;
+        }
+    }
+    return result;
+}
+
 // The path of an import, from the folder of the importing module.
 static bool import_resolve(Arena *arena, Source *source, u32 file, u32 node, u32 *module) {
     Text quoted = token_text(source, source->node_tokens[node]);
@@ -138,11 +187,16 @@ static bool import_resolve(Arena *arena, Source *source, u32 file, u32 node, u32
             for (u32 i = 0; i < source->collections.count; i++) {
                 if (text_equal(source->collections.names[i], collection)) found = i;
             }
-            if (found == COLLECTION_MOST) {
-                source_error(source, source->token_starts[source->node_tokens[node]], "no collection has this name: give it with --collection name=folder");
+            // The collections of the build come first; a #collection of the
+            // file is the default that they replace, as --define for #config.
+            Text folder = {NULL, 0};
+            if (found != COLLECTION_MOST) folder = source->collections.paths[found];
+            else folder = root_collection(arena, source, collection);
+            if (folder.bytes == NULL) {
+                source_error(source, source->token_starts[source->node_tokens[node]], "no collection has this name: give it with #collection name \"folder\" in the root, or --collection name=folder");
                 result = false;
             } else {
-                *module = module_add(source, path_normalize(arena, text_join(arena, source->collections.paths[found], rest)), false);
+                *module = module_add(source, path_normalize(arena, text_join(arena, folder, rest)), false);
             }
         }
     } else {
@@ -284,7 +338,7 @@ static bool load_module(Arena *arena, Source *source, u32 module) {
 
 // The imports of the files from the first one name more modules.
 static bool resolve_imports(Arena *arena, Source *source, u32 first_file) {
-    bool result = true;
+    bool result = collections_only_in_root(source, first_file);
     for (u32 file = first_file; file < source->file_count && result; file++) {
         u32 declarations = source->node_a[source->file_roots[file]];
         for (u32 i = 0; i < list_count(source, declarations) && result; i++) {
@@ -311,6 +365,14 @@ static const char prelude_text[] =
     "\n"
     "// The parsed tree of a #code block, for #insert: a value of the compile only.\n"
     "Code :: distinct u32\n"
+    "\n"
+    "// The integers of little-endian bytes, as in Odin: the bytes of the target.\n"
+    "u16le :: distinct u16\n"
+    "u32le :: distinct u32\n"
+    "u64le :: distinct u64\n"
+    "i16le :: distinct i16\n"
+    "i32le :: distinct i32\n"
+    "i64le :: distinct i64\n"
     "\n"
     "// A failed bounds check in a procedure of the default call form: the handler\n"
     "// of the context gets the message and the place; the check traps after.\n"

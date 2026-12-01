@@ -76,6 +76,7 @@
     X(BRANCH)               /* break, continue, fallthrough; token: the keyword; a: the label or 0 */ \
     X(USING)                /* a: list of expressions */ \
     X(IMPORT)               /* token: the path string; a: the name token + 1, or 0 */ \
+    X(COLLECTION)           /* #collection name "folder": token: the folder string; a: the name token */ \
     X(PUSH_CONTEXT)         /* a: the context or a list of field values; b: the block */ \
     X(ATTRIBUTE)            /* @(...), @name; a: list of elements (NAME or FIELD_VALUE) */
 

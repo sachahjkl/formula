@@ -225,16 +225,16 @@ Example :: struct {
 	program:   string,
 	exit_code: int,
 	output:    string,
-	modus:     bool, // The build program imports the translated tree of modus (translate).
 	outputs:   []string, // The other outputs, which the two compilers write with the same bytes.
 }
 
 EXAMPLES := [?]Example {
-	{"examples/hello", "hello", 7, "hello from formula\n", false, nil},
-	{"examples/commands", "commands", 2, "hello: hello\ngoodbye: goodbye\n", false, nil},
-	{"examples/assert", "assert", 3, "check:34: the value is 10 or more\n", false, nil},
-	{"examples/bounds", "bounds", 4, "sum:35: index 8 is out of the bounds 0..<8\n", false, nil},
-	{"examples/first_module", "answer", 42, "", true, {"answer.module"}},
+	{"examples/hello", "hello", 7, "hello from formula\n", nil},
+	{"examples/commands", "commands", 2, "hello: hello\ngoodbye: goodbye\n", nil},
+	{"examples/assert", "assert", 3, "check:34: the value is 10 or more\n", nil},
+	{"examples/bounds", "bounds", 4, "sum:35: index 8 is out of the bounds 0..<8\n", nil},
+	// Its build program names the translated tree of modus with #collection.
+	{"examples/first_module", "answer", 42, "", {"answer.module"}},
 }
 
 examples_test :: proc() -> bool {
@@ -244,9 +244,6 @@ examples_test :: proc() -> bool {
 			folder := fmt.tprintf("build/examples/%s", name)
 			command: [dynamic]string
 			append(&command, fmt.tprintf("build/%s/formula", name), "--out", folder)
-			if example.modus {
-				append(&command, "--collection", MODUS_COLLECTION)
-			}
 			append(&command, "build", fmt.tprintf("%s/build.fm", example.folder))
 			state, output := command_to_file(command[:], fmt.tprintf("build/%s/build-output", name)) or_return
 			if state.exit_code != 0 {

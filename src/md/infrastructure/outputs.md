@@ -54,7 +54,7 @@ The tests of the backend run its code with no file. The test harness of the comp
 2. **The build program checks the file** with `module.validate`.
 3. **`library/elf_wrapper` writes the ELF wrapper** `answer`. It reads the module with the readers of `modus:contract/module` (`validate`, `header`, `record`, `copy_segments`, `rebase`, `export_address`): no second reader of the format. It maps each segment with one program header at the base `0x401000`, and a stub on the first page calls the export and exits with its result.
 
-`formula test` builds it with the compilers of clang and chibicc, compares `answer` and `answer.module` byte for byte, and runs `answer`: its exit code is 42. The translated tree comes from `formula translate`, which converts the source of modus that the pin of `flake.nix` names (`MODUS_SOURCE` of the dev shell) into `build/modus`; the build names it with `--collection modus=build/modus/library/modus`.
+`formula test` builds it with the compilers of clang and chibicc, compares `answer` and `answer.module` byte for byte, and runs `answer`: its exit code is 42. The translated tree comes from `formula translate`, which converts the source of modus that the pin of `flake.nix` names (`MODUS_SOURCE` of the dev shell) into `build/modus`; the build file names it with `#collection modus "../../build/modus/library/modus"`.
 
 Measure (2026-12-01): the build program takes 0.09 s with the compiler built by clang `-O2`, 0.15 s with `-O0`, and 0.60 s with the compiler built by chibicc. The module file has 8,401 bytes. The writer needed no change of the compiler.
 

@@ -424,8 +424,12 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
             }
             if (where_ok) {
                 procedure = procedure_register(c, procedure_node, entity, type);
-                instance_add(c, entity, words, word_count, procedure);
-                check_procedure_body(c, procedure);
+                // A speculation fails here and its procedure is the slot of trash:
+                // the shared table of instances must never name it.
+                if (!c->speculative) {
+                    instance_add(c, entity, words, word_count, procedure);
+                    check_procedure_body(c, procedure);
+                }
             }
             c->current_file = call_file;
             bindings_leave(c, saved);
@@ -506,7 +510,8 @@ u32 instantiate_record(Checker *c, u32 call, u32 entity) {
             result = type_new(types, s->node_kinds[struct_node] == NODE_UNION_TYPE ? KIND_UNION : KIND_STRUCT);
             types->names[result] = e->names[entity];
             // The type exists before its fields, so a field can point to it.
-            instance_add(c, entity, words, word_count, result);
+            // A speculation made no type of the shared table: no instance names it.
+            if (!c->speculative) instance_add(c, entity, words, word_count, result);
             check_record_instance(c, struct_node, result);
             bindings_leave(c, saved);
             scratch_end(scratch);

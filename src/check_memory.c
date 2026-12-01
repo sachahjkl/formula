@@ -2,6 +2,13 @@
 // enumeration members, indexes, and compound literals.
 #include "checker.h"
 
+// A pointer to an array, a #soa, a slice or a string: an index, a slice and
+// len reach through it, as in Odin.
+bool pointer_reaches_sequence(Types *types, u32 pointer) {
+    Type_Kind kind = (Type_Kind)types->kinds[types->elements[pointer]];
+    return kind == KIND_ARRAY || kind == KIND_SOA || kind == KIND_SLICE || kind == KIND_STRING;
+}
+
 static Operand invalid_operand(void) {
     Operand result = {MODE_INVALID, TYPE_INVALID, 0};
     return result;
@@ -175,9 +182,9 @@ Operand check_index(Checker *c, u32 node) {
     if (operand.mode != MODE_INVALID) {
         u32 type = operand.type;
         Mode mode = operand.mode == MODE_VARIABLE ? MODE_VARIABLE : MODE_VALUE;
-        if (types->kinds[type] == KIND_POINTER && (types->kinds[types->elements[type]] == KIND_ARRAY || types->kinds[types->elements[type]] == KIND_SOA)) {
+        if (types->kinds[type] == KIND_POINTER && pointer_reaches_sequence(types, type)) {
             type = types->elements[type];
-            mode = MODE_VARIABLE;
+            mode = types->kinds[type] == KIND_STRING ? MODE_VALUE : MODE_VARIABLE;
         }
         Type_Kind kind = (Type_Kind)types->kinds[type];
         u32 element = TYPE_INVALID;
@@ -398,7 +405,7 @@ Operand check_slice(Checker *c, u32 node) {
     Operand result = invalid_operand();
     if (operand.mode != MODE_INVALID) {
         u32 type = operand.type;
-        if (types->kinds[type] == KIND_POINTER && (types->kinds[types->elements[type]] == KIND_ARRAY || types->kinds[types->elements[type]] == KIND_SOA)) type = types->elements[type];
+        if (types->kinds[type] == KIND_POINTER && pointer_reaches_sequence(types, type)) type = types->elements[type];
         Type_Kind kind = (Type_Kind)types->kinds[type];
         if (type_is_untyped(types, operand.type)) {
             convert_to(c, operand_node, &operand, TYPE_STRING, "the value");
@@ -412,6 +419,10 @@ Operand check_slice(Checker *c, u32 node) {
             // A slice of a #soa array or of a #soa slice: a #soa slice.
             result.mode = MODE_VALUE;
             result.type = type_soa_slice(types, types->elements[type]);
+        } else if (kind == KIND_MULTI_POINTER && high == 0) {
+            // p[low:] of a multi-pointer has no end to count: a multi-pointer, as in Odin.
+            result.mode = MODE_VALUE;
+            result.type = type;
         } else if (kind == KIND_ARRAY || kind == KIND_SLICE || kind == KIND_MULTI_POINTER) {
             result.mode = MODE_VALUE;
             result.type = type_slice(types, types->elements[type]);
@@ -421,7 +432,6 @@ Operand check_slice(Checker *c, u32 node) {
         } else {
             error_with_type(c, node, "a slice takes an array, a slice, a string or a multi-pointer, not", operand.type);
         }
-        if (kind == KIND_MULTI_POINTER && high == 0) error_at(c, node, "a slice of a multi-pointer needs its end");
         u32 ends[2] = {low, high};
         for (u32 i = 0; i < 2; i++) {
             if (ends[i] != 0) {
@@ -431,7 +441,7 @@ Operand check_slice(Checker *c, u32 node) {
             }
         }
     }
-    if (result.mode != MODE_INVALID) assertion_context(c, node);
+    if (result.mode != MODE_INVALID && types->kinds[result.type] != KIND_MULTI_POINTER) assertion_context(c, node);
     record(c, node, result);
     return result;
 }
@@ -501,6 +511,11 @@ Operand check_or(Checker *c, u32 node, u32 expected) {
     if (operand.mode != MODE_INVALID) {
         u32 value_type;
         u32 failure = failure_value_type(c, operand.type, &value_type);
+        // u.(T) and u.? give their variant and whether the union holds it, as in Odin.
+        if (s->node_kinds[s->node_a[node]] == NODE_TYPE_ASSERTION && operand.mode == MODE_VALUE) {
+            failure = TYPE_BOOL;
+            value_type = operand.type;
+        }
         // A call with one result, the failure: or_return and or_break give no value.
         bool single = failure == TYPE_INVALID && kind != NODE_OR_ELSE && operand.mode == MODE_VALUE && s->node_kinds[s->node_a[node]] == NODE_CALL &&
                       failure_type_allowed(types, operand.type);

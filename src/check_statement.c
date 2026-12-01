@@ -258,6 +258,13 @@ static void check_assign(Checker *c, u32 node) {
                 Type_Kind kind = (Type_Kind)types->kinds[left.type];
                 bool is_integer = kind == KIND_INTEGER;
                 bool allowed = false;
+                // A vector or an array: the operator on each lane, as for a op b.
+                bool lanes = (kind == KIND_SIMD || (kind == KIND_ARRAY && types->bases[left.type] == 0)) && !shift && !logical;
+                if (lanes) {
+                    u32 element = types->elements[left.type];
+                    is_integer = type_is_integer(types, element);
+                    kind = type_is_float(types, element) ? KIND_FLOAT : is_integer ? KIND_INTEGER : KIND_INVALID;
+                }
                 switch (binary) {
                 case TOKEN_PLUS: case TOKEN_MINUS:
                     allowed = is_integer || kind == KIND_FLOAT || kind == KIND_BIT_SET;
@@ -502,6 +509,20 @@ static void check_range_for(Checker *c, u32 node) {
                 if ((flags & LOOP_REFERENCE) && kind == KIND_ARRAY && operand.mode != MODE_VARIABLE && types->kinds[operand.type] != KIND_POINTER) {
                     error_at(c, expression, "for &x takes an array with an address: a variable");
                 }
+            } else if (kind == KIND_TUPLE && s->node_kinds[expression] == NODE_CALL && (types->field_counts[type] == 2 || types->field_counts[type] == 3) &&
+                       type_is_boolean(types, types->field_types[types->field_firsts[type] + types->field_counts[type] - 1])) {
+                // for x, i in f(): an iterator, called before each turn until its last result is false, as in Odin.
+                u32 first = types->field_firsts[type];
+                value_types[0] = types->field_types[first];
+                if (types->field_counts[type] == 3) value_types[1] = types->field_types[first + 1];
+                else if (value_count == 2) error_at(c, node, "an iterator of two results gives one value: give it a third result for the index");
+                if (flags & LOOP_REFERENCE) error_at(c, node, "for &x does not take an iterator: its values are no variables");
+            } else if (kind == KIND_BIT_SET) {
+                // The elements of the set, from the least, as in Odin.
+                value_types[0] = types->elements[type];
+                if (value_count == 2) error_at(c, node, "a range loop on a bit set gives one value: its element");
+                if (flags & LOOP_REFERENCE) error_at(c, node, "for &x does not take a bit set: its elements are no variables");
+                if (flags & LOOP_REVERSE) error_at(c, node, "#reverse does not take a bit set");
             } else if (kind == KIND_STRING) {
                 // The runes of the string, and the byte index of each.
                 value_types[0] = TYPE_RUNE;
