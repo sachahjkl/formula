@@ -408,7 +408,7 @@ static u32 operands_of(Ir *ir, u32 v, u32 *out, u32 most) {
     bool b_value = op != IR_BRANCH && op != IR_RESULT && op != IR_RETURN && op != IR_JUMP && op != IR_PARAMETER;
     if (a_value && ir->a[v] != IR_NO_VALUE && ir->a[v] < ir->count) out[count++] = operand(ir, ir->a[v]);
     if (b_value && ir->b[v] != IR_NO_VALUE && ir->b[v] < ir->count) out[count++] = operand(ir, ir->b[v]);
-    if ((op == IR_SELECT || op == IR_ATOMIC) && ir->c[v] != IR_NO_VALUE) out[count++] = operand(ir, ir->c[v]);
+    if ((op == IR_SELECT || op == IR_ATOMIC || op == IR_VECTOR) && ir->c[v] != IR_NO_VALUE) out[count++] = operand(ir, ir->c[v]);
     if (op == IR_PHI || op == IR_CALL || op == IR_RETURN || op == IR_CALL_INDIRECT || op == IR_SYSCALL || op == IR_HOST) {
         u32 list = ir->c[v];
         for (u32 i = 0; list != IR_NO_VALUE && i < ir->extra.items[list] && count < most; i++) out[count++] = operand(ir, ir->extra.items[list + 1 + i]);
@@ -423,7 +423,7 @@ static bool has_effect(Ir_Op op) {
     return op == IR_STORE || op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_RETURN || op == IR_JUMP || op == IR_BRANCH ||
            op == IR_TRAP || op == IR_COPY || op == IR_ZERO || op == IR_BOUNDS || op == IR_ATOMIC || op == IR_FENCE ||
            op == IR_SYSCALL || op == IR_HOST || op == IR_SET_CONTEXT || op == IR_BREAKPOINT || op == IR_CYCLES || op == IR_CPUID ||
-           op == IR_LOAD || op == IR_DIVIDE || op == IR_REMAINDER || op == IR_PARAMETER;
+           op == IR_LOAD || op == IR_DIVIDE || op == IR_REMAINDER || op == IR_PARAMETER || op == IR_VECTOR;
 }
 
 // The values that nothing uses go, from the instructions with an effect back.
@@ -816,6 +816,11 @@ void optimize(Ir *ir) {
 
 #define HOIST_BLOCKS_MOST 4096
 
+// At most this many copies: each one holds a register over the whole loop,
+// and past the registers the values of the loop would spill.
+#define HOIST_FLOATS_MOST 6
+#define HOIST_INTEGERS_MOST 4
+
 static bool hoist_wanted(Ir *ir, u32 value) {
     bool result = false;
     if (value != IR_NO_VALUE && value < ir->count && ir->ops[value] == IR_CONSTANT) {
@@ -827,9 +832,9 @@ static bool hoist_wanted(Ir *ir, u32 value) {
 }
 
 // The operand through its copy, made once in the entry.
-static u32 hoisted(Ir *ir, u32 value, u32 *copies) {
+static u32 hoisted(Ir *ir, u32 value, u32 *copies, const u8 *chosen) {
     u32 result = value;
-    if (hoist_wanted(ir, value)) {
+    if (hoist_wanted(ir, value) && chosen[value]) {
         if (copies[value] == IR_NO_VALUE) {
             U32_Array *entry = &ir->block_instructions[0];
             u32 copy = value_append(ir, IR_CONVERT, (Ir_Type)ir->types[value], 0);
@@ -889,6 +894,32 @@ void constants_hoist(Ir *ir) {
             u32 *copies = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, ir->count + 1);
             for (u32 i = 0; i <= ir->count; i++) copies[i] = IR_NO_VALUE;
             u32 original = ir->count;
+            // The constants that the loops read most: their reads, then the most of each class.
+            u32 *reads = ARENA_PUSH_ARRAY(scratch.arena, u32, original + 1);
+            u32 operand_list[512];
+            for (u32 b = 0; b < blocks; b++) {
+                if (!cyclic[b]) continue;
+                U32_Array *list = &ir->block_instructions[b];
+                for (u32 k = 0; k < list->count; k++) {
+                    u32 count = operands_of(ir, list->items[k], operand_list, 512);
+                    for (u32 i = 0; i < count; i++) {
+                        if (operand_list[i] < original && hoist_wanted(ir, operand_list[i])) reads[operand_list[i]]++;
+                    }
+                }
+            }
+            u8 *chosen = ARENA_PUSH_ARRAY(scratch.arena, u8, original + 1);
+            for (u32 floats = 0; floats < 2; floats++) {
+                u32 most = floats ? HOIST_FLOATS_MOST : HOIST_INTEGERS_MOST;
+                for (u32 n = 0; n < most; n++) {
+                    // The next one: the most reads, the first value on a tie.
+                    u32 best = IR_NO_VALUE;
+                    for (u32 x = 0; x < original; x++) {
+                        bool kind = is_float((Ir_Type)ir->types[x]) == (floats != 0);
+                        if (reads[x] > 0 && !chosen[x] && kind && (best == IR_NO_VALUE || reads[x] > reads[best])) best = x;
+                    }
+                    if (best != IR_NO_VALUE) chosen[best] = 1;
+                }
+            }
             for (u32 b = 0; b < blocks; b++) {
                 if (!cyclic[b]) continue;
                 U32_Array *list = &ir->block_instructions[b];
@@ -898,12 +929,12 @@ void constants_hoist(Ir *ir) {
                     Ir_Op op = (Ir_Op)ir->ops[v];
                     bool a_value = op != IR_CALL && op != IR_JUMP && op != IR_PARAMETER && op != IR_HOST && op != IR_CONSTANT && op != IR_DATA && op != IR_PROCEDURE && op != IR_SLOT;
                     bool b_value = op != IR_BRANCH && op != IR_RESULT && op != IR_RETURN && op != IR_JUMP && op != IR_PARAMETER && op != IR_CONSTANT && op != IR_DATA && op != IR_PROCEDURE && op != IR_SLOT && op != IR_CONVERT;
-                    if (a_value) ir->a[v] = hoisted(ir, ir->a[v], copies);
-                    if (b_value) ir->b[v] = hoisted(ir, ir->b[v], copies);
-                    if (op == IR_SELECT) ir->c[v] = hoisted(ir, ir->c[v], copies);
+                    if (a_value) ir->a[v] = hoisted(ir, ir->a[v], copies, chosen);
+                    if (b_value) ir->b[v] = hoisted(ir, ir->b[v], copies, chosen);
+                    if (op == IR_SELECT) ir->c[v] = hoisted(ir, ir->c[v], copies, chosen);
                     if (op == IR_PHI || op == IR_CALL || op == IR_RETURN || op == IR_CALL_INDIRECT) {
                         u32 at = ir->c[v];
-                        for (u32 i = 0; at != IR_NO_VALUE && i < ir->extra.items[at]; i++) ir->extra.items[at + 1 + i] = hoisted(ir, ir->extra.items[at + 1 + i], copies);
+                        for (u32 i = 0; at != IR_NO_VALUE && i < ir->extra.items[at]; i++) ir->extra.items[at + 1 + i] = hoisted(ir, ir->extra.items[at + 1 + i], copies, chosen);
                     }
                     list = &ir->block_instructions[b];
                 }

@@ -147,7 +147,7 @@ static void inline_at(Ir *ir, Ir *callee, u32 call, u32 block, u32 place, Arena 
             ir->b[n] = blocks[callee->b[v]];
             ir->c[n] = blocks[callee->c[v]];
         }
-        if ((op == IR_SELECT || op == IR_ATOMIC) && callee->c[v] != IR_NO_VALUE) ir->c[n] = values[callee->c[v]];
+        if ((op == IR_SELECT || op == IR_ATOMIC || op == IR_VECTOR) && callee->c[v] != IR_NO_VALUE) ir->c[n] = values[callee->c[v]];
         if (c_is_list(op) && callee->c[v] != IR_NO_VALUE) {
             u32 from = callee->c[v];
             u32 count = callee->extra.items[from];

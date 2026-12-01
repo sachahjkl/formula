@@ -261,6 +261,20 @@ static void sse_frame(Emitter *e, u8 prefix, u8 opcode, u8 xmm, i32 offset) {
     memory_operand(e, xmm, RBP, offset);
 }
 
+// An SSE form with a memory operand [base + displacement]: movdqu loads (6F)
+// and stores (7F).
+static void sse_memory_at(Emitter *e, u8 prefix, u8 opcode, u8 xmm, u8 base, i32 displacement) {
+    emit(e, prefix);
+    rex(e, false, xmm, 0, base, false);
+    emit(e, 0x0F);
+    emit(e, opcode);
+    memory_operand(e, xmm, base, displacement);
+}
+
+static void sse_memory(Emitter *e, u8 prefix, u8 opcode, u8 xmm, u8 base) {
+    sse_memory_at(e, prefix, opcode, xmm, base, 0);
+}
+
 static void sse_registers(Emitter *e, u8 prefix, u8 opcode, u8 destination, u8 source) {
     if (prefix != 0) emit(e, prefix);
     rex(e, false, destination, 0, source, false);
@@ -548,9 +562,21 @@ static void memory_move(Emitter *e, bool load, u32 width, u8 reg, u8 base, i32 d
 }
 
 // Copies or zeroes a count of bytes from [rcx] to [rax], through r11.
+static void sse_memory_at(Emitter *e, u8 prefix, u8 opcode, u8 xmm, u8 base, i32 displacement);
+
 static void copy_bytes(Emitter *e, u32 count, bool zero) {
     u32 offset = 0;
     if (zero) move_constant(e, R11, 0);
+    // A copy of 16-byte pieces up to 128 bytes: movdqu, so a vector that one
+    // store of 16 bytes wrote reads back whole (store forwarding).
+    if (!zero && count <= 128) {
+        while (count >= 16) {
+            sse_memory_at(e, 0xF3, 0x6F, 0, RCX, (i32)offset);
+            sse_memory_at(e, 0xF3, 0x7F, 0, RAX, (i32)offset);
+            offset += 16;
+            count -= 16;
+        }
+    }
     if (count > 128) {
         // A loop over words: rdx counts them.
         u32 words = count / 8;
@@ -921,6 +947,41 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         }
         canonical(e, d, type);
         store_value(g, v, d);
+        break;
+    }
+    case IR_VECTOR: {
+        // movdqu xmm0, [b]; movdqu xmm1, [c]; the operation; movdqu [a], xmm0.
+        // pandn gives ~xmm0 & xmm1: a &~ b loads b first.
+        Vector_Op operation = (Vector_Op)ir->b2[v];
+        bool swap = operation == VECTOR_AND_NOT;
+        load_value(g, RAX, swap ? ir->c[v] : ir->b[v]);
+        load_value(g, RCX, swap ? ir->b[v] : ir->c[v]);
+        sse_memory(e, 0xF3, 0x6F, 0, RAX);
+        sse_memory(e, 0xF3, 0x6F, 1, RCX);
+        u8 prefix = 0x66;
+        u8 opcode = 0;
+        if (type == IR_F32 || type == IR_F64) {
+            static const u8 float_opcodes[] = {0x58, 0x5C, 0x59, 0x5E};
+            prefix = type == IR_F64 ? 0x66 : 0;
+            opcode = float_opcodes[operation];
+        } else {
+            u32 size = type == IR_S8 || type == IR_U8 ? 0 : type == IR_S16 || type == IR_U16 ? 1 : type == IR_S32 || type == IR_U32 ? 2 : 3;
+            static const u8 add_opcodes[] = {0xFC, 0xFD, 0xFE, 0xD4};
+            static const u8 subtract_opcodes[] = {0xF8, 0xF9, 0xFA, 0xFB};
+            switch (operation) {
+            case VECTOR_ADD: opcode = add_opcodes[size]; break;
+            case VECTOR_SUBTRACT: opcode = subtract_opcodes[size]; break;
+            case VECTOR_MULTIPLY: opcode = 0xD5; break; // pmullw: the lowering keeps it to 16-bit lanes
+            case VECTOR_AND: opcode = 0xDB; break;
+            case VECTOR_OR: opcode = 0xEB; break;
+            case VECTOR_XOR: opcode = 0xEF; break;
+            case VECTOR_AND_NOT: opcode = 0xDF; break;
+            default: break;
+            }
+        }
+        sse_registers(e, prefix, opcode, 0, 1);
+        load_value(g, RAX, ir->a[v]);
+        sse_memory(e, 0xF3, 0x7F, 0, RAX);
         break;
     }
     case IR_MULTIPLY_HIGH: {
@@ -1324,7 +1385,7 @@ static bool has_location(Ir *ir, u32 v) {
     Ir_Op op = (Ir_Op)ir->ops[v];
     return op != IR_NOP && op != IR_CONSTANT && op != IR_SLOT && op != IR_DATA && op != IR_PROCEDURE && op != IR_STORE && op != IR_JUMP &&
            op != IR_BRANCH && op != IR_RETURN && op != IR_TRAP && op != IR_COPY && op != IR_ZERO && op != IR_BOUNDS && op != IR_SET_CONTEXT &&
-           op != IR_FENCE && op != IR_BREAKPOINT;
+           op != IR_FENCE && op != IR_BREAKPOINT && op != IR_VECTOR;
 }
 
 // Calls f for each value operand of the instruction.
@@ -1342,7 +1403,7 @@ static bool has_location(Ir *ir, u32 v) {
         case IR_NEGATE: case IR_NOT: case IR_CONVERT: case IR_LOAD: case IR_BRANCH: case IR_ZERO:      \
         case IR_SET_CONTEXT:                                                                           \
             operands_[0] = (ir)->a[v]; break;                                                          \
-        case IR_SELECT: case IR_ATOMIC:                                                                \
+        case IR_SELECT: case IR_ATOMIC: case IR_VECTOR:                                                \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; operands_[2] = (ir)->c[v]; break;    \
         case IR_CPUID: operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; break;                     \
         case IR_RESULT: operands_[0] = (ir)->a[v]; break;                                              \
@@ -1660,6 +1721,18 @@ static void allocate(Generator *g) {
         bool is_float = ir_type_is_float((Ir_Type)ir->types[v]);
         if (is_float && !crosses) {
             for (u8 k = 8; k < 16 && chosen == NO_REGISTER; k++) {
+                if (holder[XMM0 + k] == IR_NO_VALUE) chosen = (u8)(XMM0 + k);
+            }
+        }
+        // xmm2 to xmm7 too, for a float that no call touches at all, not even
+        // as an argument, and that is no parameter (they arrive in xmm0 to
+        // xmm7). The code of a float operation uses only xmm0 and xmm1.
+        bool touched = false;
+        for (u32 k = 0; k < call_count && !touched; k++) {
+            if (calls[k] >= start && calls[k] <= end) touched = true;
+        }
+        if (is_float && !touched && ir->ops[v] != IR_PARAMETER) {
+            for (u8 k = 2; k < 8 && chosen == NO_REGISTER; k++) {
                 if (holder[XMM0 + k] == IR_NO_VALUE) chosen = (u8)(XMM0 + k);
             }
         }

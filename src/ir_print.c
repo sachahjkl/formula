@@ -6,7 +6,7 @@ static const char *const op_names[] = {
     "nop", "constant", "parameter", "phi", "add", "subtract", "multiply", "divide", "remainder", "and", "or", "xor",
     "shift_left", "shift_right", "negate", "not", "equal", "not_equal", "less", "less_equal", "greater", "greater_equal",
     "convert", "select", "slot", "load", "store", "call", "result", "jump", "branch", "return", "trap", "copy", "zero",
-    "bounds", "data", "procedure", "call_indirect", "context", "set_context", "atomic", "fence", "cycles", "cpuid", "breakpoint", "syscall", "host", "multiply_high",
+    "bounds", "data", "procedure", "call_indirect", "context", "set_context", "atomic", "fence", "cycles", "cpuid", "breakpoint", "syscall", "host", "multiply_high", "vector",
 };
 
 static void print_value(Ir *ir, Output *out, u32 v) {
@@ -89,7 +89,7 @@ void ir_print(Arena *arena, Program *program, u32 procedure, Output *out) {
                     output_c(out, ", ");
                     print_value(&ir, out, ir.b[v]);
                 }
-                if (op == IR_SELECT) {
+                if (op == IR_SELECT || op == IR_VECTOR) {
                     output_c(out, ", ");
                     print_value(&ir, out, ir.c[v]);
                 }

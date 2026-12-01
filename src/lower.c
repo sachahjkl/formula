@@ -1152,10 +1152,102 @@ static u32 vector_new(Lowerer *l, u32 vector) {
     return slot_new(l, l->types->sizes[vector], l->types->aligns[vector]);
 }
 
+// The operation of SSE2 for an operator on a vector of 16 bytes, or false
+// when the lanes go one by one: integer division and remainder, shifts, the
+// product of lanes other than 16 bits (pmulld is SSE4.1).
+//
+// In the release mode a vector of 4 lanes or fewer keeps its lanes: scalar
+// replacement puts each lane in a register, and the chains of the lanes run
+// side by side, which beats a store and a load of 16 bytes for each
+// operation (measure in src/md/infrastructure/compiler_architecture.md).
+static bool vector_in_sse(Lowerer *l, u32 vector);
+
+static bool vector_sse(Lowerer *l, Token_Kind op, u32 vector, Vector_Op *operation) {
+    Types *types = l->types;
+    u32 element = types->elements[vector];
+    bool floats = types->kinds[element] == KIND_FLOAT;
+    u64 lane = types->sizes[element];
+    bool result = vector_in_sse(l, vector);
+    switch (op) {
+    case TOKEN_PLUS: *operation = VECTOR_ADD; break;
+    case TOKEN_MINUS: *operation = VECTOR_SUBTRACT; break;
+    case TOKEN_STAR: *operation = VECTOR_MULTIPLY; result = result && (floats || lane == 2); break;
+    case TOKEN_SLASH: *operation = VECTOR_DIVIDE; result = result && floats; break;
+    case TOKEN_AND: *operation = VECTOR_AND; result = result && !floats; break;
+    case TOKEN_OR: *operation = VECTOR_OR; result = result && !floats; break;
+    case TOKEN_TILDE: *operation = VECTOR_XOR; result = result && !floats; break;
+    case TOKEN_AND_NOT: *operation = VECTOR_AND_NOT; result = result && !floats; break;
+    default: result = false; break;
+    }
+    return result;
+}
+
+// Whether the operations of a vector type go to SSE: 16 bytes, and in the
+// release mode more than 4 lanes.
+static bool vector_in_sse(Lowerer *l, u32 vector) {
+    const Compile_Options *options = l->program->source.options;
+    bool release = options != NULL && options->release;
+    return l->types->sizes[vector] == 16 && !(release && l->types->counts[vector] <= 4);
+}
+
+// A #simd literal whose lanes are all constants: its bytes in rodata, so a
+// vector operation loads it whole. Lanes written one by one and then loaded
+// as 16 bytes would wait for the stores (no store forwarding).
+static bool vector_constant(Lowerer *l, u32 node, u32 *address) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Types *types = l->types;
+    u32 type = program->node_types[node];
+    u32 element = types->elements[type];
+    u32 elements = s->node_b[node];
+    u32 count = list_count(s, elements);
+    // Lanes that stay lanes fold as constants from their stores instead.
+    bool result = types->kinds[type] == KIND_SIMD && vector_in_sse(l, type) && (types->kinds[element] == KIND_INTEGER || types->kinds[element] == KIND_FLOAT) &&
+                  types->sizes[element] <= 8 && count <= types->counts[type];
+    for (u32 i = 0; i < count && result; i++) {
+        u32 item = list_items(s, elements)[i];
+        Constant_Kind kind = (Constant_Kind)program->constants.kinds[program->node_constants[item]];
+        result = s->node_kinds[item] != NODE_FIELD_VALUE && program->node_modes[item] == MODE_CONSTANT && (kind == CONSTANT_INTEGER || kind == CONSTANT_FLOAT);
+    }
+    if (result) {
+        Section section;
+        u8 *at;
+        u64 size = types->sizes[element];
+        u64 offset = lower_reserve(l, types->sizes[type], 16, &section, &at);
+        memset(at, 0, types->sizes[type]);
+        for (u32 i = 0; i < count; i++) {
+            u32 constant = program->node_constants[list_items(s, elements)[i]];
+            u64 bits;
+            if (types->kinds[element] == KIND_FLOAT) {
+                double value = program->constants.kinds[constant] == CONSTANT_FLOAT ? program->constants.floats[constant] : (double)(i64)program->constants.integers[constant].low;
+                float narrow = (float)value;
+                if (size == 4) {
+                    u32 word;
+                    memcpy(&word, &narrow, 4);
+                    bits = word;
+                } else {
+                    memcpy(&bits, &value, 8);
+                }
+            } else {
+                bits = program->constants.integers[constant].low;
+            }
+            memcpy(at + i * size, &bits, size);
+        }
+        *address = data_address(l, section, offset);
+    }
+    return result;
+}
+
 static u32 vector_binary(Lowerer *l, Token_Kind op, u32 vector, u32 a, u32 b) {
     u32 element = l->types->elements[vector];
     u32 result = vector_new(l, vector);
-    for (u32 lane = 0; lane < l->types->counts[vector]; lane++) {
+    Vector_Op operation;
+    bool sse = vector_sse(l, op, vector, &operation);
+    if (sse) {
+        u32 instruction = emit(l, IR_VECTOR, ir_type_of(l->types, element), result, a, b);
+        l->ir->b2[instruction] = (u8)operation;
+    }
+    for (u32 lane = 0; lane < l->types->counts[vector] && !sse; lane++) {
         u32 x = lane_load(l, a, element, lane);
         u32 y = lane_load(l, b, element, lane);
         u32 value = lane_operation(l, op, element, x, y);
@@ -1749,7 +1841,7 @@ static u32 lower_expression_inner(Lowerer *l, u32 node) {
                     u32 mask = emit(l, IR_SHIFT_LEFT, ir_type, one, bit, (u32)l->types->sizes[type] * 8);
                     result = binary_value(l, IR_OR, ir_type, result, mask, false);
                 }
-            } else {
+            } else if (!vector_constant(l, node, &result)) {
                 result = lower_address(l, node);
             }
             break;

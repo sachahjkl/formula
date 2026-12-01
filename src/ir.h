@@ -65,7 +65,21 @@ typedef enum Ir_Op {
     IR_SYSCALL,       // c: list of the number then up to 6 arguments; the result of rax
     IR_HOST,          // a: the builtin of base:compiler; c: list of arguments. The interpreter only
     IR_MULTIPLY_HIGH, // a, b: words; the high word of their unsigned product of 128 bits
+    IR_VECTOR,        // a: the destination; b, c: the operands: addresses of 16 bytes each;
+                      // the type: the type of a lane; b2: the Vector_Op. An SSE operation
 } Ir_Op;
+
+// The operations of IR_VECTOR on each lane.
+typedef enum Vector_Op {
+    VECTOR_ADD = 0,
+    VECTOR_SUBTRACT,
+    VECTOR_MULTIPLY,
+    VECTOR_DIVIDE,
+    VECTOR_AND,
+    VECTOR_OR,
+    VECTOR_XOR,
+    VECTOR_AND_NOT,
+} Vector_Op;
 
 // The kinds of IR_ATOMIC. Each one but STORE gives the value before it.
 typedef enum Atomic_Kind {
