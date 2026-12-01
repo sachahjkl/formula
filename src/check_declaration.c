@@ -208,7 +208,7 @@ static void universe_create(Checker *c) {
         {"offset_of", BUILTIN_OFFSET_OF}, {"type_of", BUILTIN_TYPE_OF}, {"min", BUILTIN_MIN}, {"max", BUILTIN_MAX},
         {"abs", BUILTIN_ABS}, {"clamp", BUILTIN_CLAMP}, {"raw_data", BUILTIN_RAW_DATA}, {"card", BUILTIN_CARD},
         {"assert", BUILTIN_ASSERT}, {"panic", BUILTIN_PANIC}, {"unreachable", BUILTIN_UNREACHABLE},
-        {"context_default", BUILTIN_CONTEXT_DEFAULT},
+        {"context_default", BUILTIN_CONTEXT_DEFAULT}, {"enum_valid", BUILTIN_ENUM_VALID},
     };
     for (u32 i = 0; i < COUNT_OF(builtins); i++) universe_add(c, ENTITY_BUILTIN, builtins[i].name, TYPE_INVALID, 0, builtins[i].builtin);
 }
@@ -692,6 +692,12 @@ void resolve_entity(Checker *c, u32 entity) {
                 // Each call makes an instance; the declaration has no type of its own.
                 e->kinds[entity] = ENTITY_PROCEDURE;
                 e->flags[entity] |= ENTITY_POLYMORPHIC;
+                e->constants[entity] = inner;
+                e->procedures[entity] = NO_PROCEDURE;
+            } else if (kind == NODE_PROCEDURE_GROUP) {
+                // Each call takes the first member that its arguments fit.
+                e->kinds[entity] = ENTITY_PROCEDURE;
+                e->flags[entity] |= ENTITY_GROUP;
                 e->constants[entity] = inner;
                 e->procedures[entity] = NO_PROCEDURE;
             } else if (kind == NODE_STRUCT_TYPE && record_field(s, s->node_a[inner], 1) != 0) {

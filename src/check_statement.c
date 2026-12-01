@@ -120,10 +120,17 @@ static void check_local_declaration(Checker *c, u32 node) {
                 value_types[n] = to;
             }
         }
+        // @(static): one variable for all calls, in data, set once by its constant value.
+        bool is_static = declaration_attribute(s, node, TEXT("static")) != 0;
+        for (u32 n = 0; is_static && n < value_count; n++) {
+            u32 value = list_items(s, values)[n];
+            if (s->node_kinds[value] != NODE_UNDEFINED && !constant_tree(c, value)) error_at(c, value, "the value of a @(static) variable is a constant");
+        }
         for (u32 n = 0; n < name_count && n < 256; n++) {
             u32 name_node = list_items(s, names)[n];
             u32 entity = local_variable(c, token_text(s, s->node_tokens[name_node]), node, ok ? value_types[n] : TYPE_INVALID);
             e->value_indexes[entity] = n;
+            if (is_static) e->flags[entity] |= ENTITY_GLOBAL;
             c->program->node_entities[name_node] = entity;
             scope_declare_local(c, entity, name_node);
         }

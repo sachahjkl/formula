@@ -196,6 +196,10 @@ Text token_text(Source *source, u32 token);
 u32 source_add_file(Arena *arena, Source *source, Text path, Text bytes, u32 module);
 bool lex(Arena *arena, Source *source, u32 file);
 bool parse(Arena *arena, Source *source, u32 file);
+// The attribute of the name on a declaration: its node (a NAME or a
+// FIELD_VALUE), or 0.
+u32 declaration_attribute(Source *source, u32 declaration, Text name);
+
 // Parses a generated file: declarations, with no module line, or statements.
 bool parse_generated(Arena *arena, Source *source, u32 file, bool statements);
 // The file of a string of #insert: its path names the place of the insert

@@ -490,8 +490,9 @@ static u32 binary_value(Lowerer *l, Ir_Op op, Ir_Type type, u32 a, u32 b, bool i
     return result;
 }
 
+// An entity of the body; a @(static) variable lives in data, as a global.
 static bool entity_is_local(Lowerer *l, u32 entity) {
-    return entity >= l->entity_first && entity < l->entity_end;
+    return entity >= l->entity_first && entity < l->entity_end && !(l->program->entities.flags[entity] & ENTITY_GLOBAL);
 }
 
 static u32 data_address(Lowerer *l, Section section, u64 offset) {
@@ -1314,6 +1315,47 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
     case BUILTIN_CONTEXT_DEFAULT:
         result = data_address(l, SECTION_RODATA, l->program->context_default_offset);
         break;
+    case BUILTIN_ENUM_VALID: {
+        // One comparison for each member, or one range check when the
+        // members have each value from the least to the greatest.
+        Types *types = l->types;
+        u32 type = l->program->node_types[items[0]];
+        Ir_Type ir_type = ir_type_of(types, type);
+        bool is_signed = (types->flags[type] & TYPE_FLAG_SIGNED) != 0;
+        u32 value = lower_expression(l, items[0]);
+        u32 first = types->field_firsts[type];
+        u32 member_count = types->field_counts[type];
+        i64 least = 0;
+        i64 greatest = 0;
+        for (u32 i = 0; i < member_count; i++) {
+            i64 member = (i64)types->field_values[first + i].low;
+            if (i == 0 || member < least) least = member;
+            if (i == 0 || member > greatest) greatest = member;
+        }
+        bool dense = member_count > 0 && (u64)(greatest - least) + 1 == member_count;
+        for (u32 i = 0; dense && i < member_count; i++) {
+            for (u32 j = 0; j < i; j++) {
+                if (types->field_values[first + i].low == types->field_values[first + j].low) dense = false;
+            }
+        }
+        if (member_count == 0) {
+            result = constant(l, IR_U8, 0);
+        } else if (dense) {
+            u32 wide = emit(l, IR_CONVERT, IR_64, value, IR_NO_VALUE, IR_NO_VALUE);
+            u32 low = constant(l, IR_64, least);
+            u32 offset = binary_value(l, IR_SUBTRACT, IR_64, wide, low, false);
+            u32 span = constant(l, IR_64, greatest - least);
+            result = binary_value(l, IR_LESS_EQUAL, IR_U8, offset, span, false);
+        } else {
+            result = constant(l, IR_U8, 0);
+            for (u32 i = 0; i < member_count; i++) {
+                u32 member = constant(l, ir_type, (i64)types->field_values[first + i].low);
+                u32 equal = binary_value(l, IR_EQUAL, IR_U8, value, member, is_signed);
+                result = binary_value(l, IR_OR, IR_U8, result, equal, false);
+            }
+        }
+        break;
+    }
     case BUILTIN_ATOMIC_LOAD:
     case BUILTIN_VOLATILE_LOAD: {
         // A load of its width is atomic on x86-64, and acquires.
@@ -1728,7 +1770,8 @@ static void lower_declaration(Lowerer *l, u32 node) {
     u32 flags = record_field(s, declaration_record, 0);
     u32 names = record_field(s, declaration_record, 1);
     u32 values = record_field(s, declaration_record, 3);
-    if (!(flags & DECLARATION_CONSTANT)) {
+    bool is_static = declaration_attribute(s, node, TEXT("static")) != 0;
+    if (!(flags & DECLARATION_CONSTANT) && !is_static) {
         u32 name_count = list_count(s, names);
         u32 value_count = list_count(s, values);
         Temp scratch = scratch_begin(&l->arena, 1);

@@ -34,6 +34,7 @@ enum {
     ENTITY_USING = 16,
     ENTITY_READ_ONLY = 32, // a value of a loop or of a switch on a type: it takes no assignment
     ENTITY_POLYMORPHIC = 64, // a procedure with type parameters: each call makes an instance
+    ENTITY_GROUP = 128,      // a procedure group proc{a, b}: constants holds its node
 };
 
 // The facts of the nodes of one procedure checked as an instance: one body
@@ -67,6 +68,7 @@ typedef enum Builtin {
     BUILTIN_PANIC,
     BUILTIN_UNREACHABLE,
     BUILTIN_CONTEXT_DEFAULT,
+    BUILTIN_ENUM_VALID,
     // base:intrinsics
     BUILTIN_TYPE_IS_INTEGER,
     BUILTIN_TYPE_IS_NUMERIC,

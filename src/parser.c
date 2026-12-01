@@ -1284,6 +1284,21 @@ static u32 parse_import(Parser *p) {
     return node_add(p, NODE_IMPORT, path, name, 0);
 }
 
+u32 declaration_attribute(Source *s, u32 declaration, Text name) {
+    u32 result = 0;
+    u32 attributes = record_field(s, s->node_a[declaration], 4);
+    for (u32 i = 0; attributes != 0 && i < list_count(s, attributes) && result == 0; i++) {
+        u32 attribute = list_items(s, attributes)[i];
+        u32 elements = s->node_a[attribute];
+        for (u32 k = 0; elements != 0 && k < list_count(s, elements) && result == 0; k++) {
+            u32 element = list_items(s, elements)[k];
+            u32 name_node = s->node_kinds[element] == NODE_FIELD_VALUE ? s->node_a[element] : element;
+            if (s->node_kinds[name_node] == NODE_NAME && text_equal(token_text(s, s->node_tokens[name_node]), name)) result = element;
+        }
+    }
+    return result;
+}
+
 bool parse_generated(Arena *arena, Source *source, u32 file, bool statements) {
     Parser p = {0};
     p.arena = arena;

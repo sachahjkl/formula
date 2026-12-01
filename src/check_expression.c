@@ -795,7 +795,7 @@ Operand operand_of_entity(Checker *c, u32 node, u32 entity) {
             }
             break;
         case ENTITY_PROCEDURE:
-            if (e->flags[entity] & ENTITY_POLYMORPHIC) {
+            if (e->flags[entity] & (ENTITY_POLYMORPHIC | ENTITY_GROUP)) {
                 // A polymorphic procedure is called, and the call makes its instance.
                 result.mode = MODE_PROCEDURE_GROUP;
             } else {
@@ -1204,6 +1204,24 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
         }
         break;
     }
+    case BUILTIN_ENUM_VALID: {
+        Operand operand = count == 1 ? check_expression(c, items[0], TYPE_INVALID) : invalid();
+        if (count != 1) {
+            error_at(c, node, "enum_valid takes one value");
+        } else if (operand.mode != MODE_INVALID && types->kinds[operand.type] != KIND_ENUM) {
+            error_with_type(c, items[0], "enum_valid takes a value of an enumeration, not", operand.type);
+        } else if (operand.mode == MODE_CONSTANT) {
+            bool valid = false;
+            u32 first = types->field_firsts[operand.type];
+            for (u32 i = 0; i < types->field_counts[operand.type]; i++) {
+                if (int128_equal(types->field_values[first + i], k->integers[operand.constant])) valid = true;
+            }
+            result = constant_operand(TYPE_UNTYPED_BOOLEAN, constant_boolean(c, valid));
+        } else if (operand.mode != MODE_INVALID) {
+            result = value_operand(TYPE_BOOL);
+        }
+        break;
+    }
     case BUILTIN_CONTEXT_DEFAULT:
         if (count != 0) error_at(c, node, "context_default takes no argument");
         result = value_operand(c->program->context_type);
@@ -1265,6 +1283,96 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
     return result;
 }
 
+// Whether the operand converts to the type with no explicit conversion: the
+// rules of convert_to, with no diagnostic and no record.
+static bool assignable(Checker *c, Operand operand, u32 type) {
+    Types *types = c->types;
+    bool result = false;
+    Type_Kind to = (Type_Kind)types->kinds[type];
+    if (operand.mode == MODE_INVALID || operand.mode == MODE_TYPE || operand.mode == MODE_NO_VALUE || operand.mode == MODE_BUILTIN) {
+        result = false;
+    } else if (operand.type == type) {
+        result = true;
+    } else if (type_is_untyped(types, operand.type)) {
+        Type_Kind from = (Type_Kind)types->kinds[operand.type];
+        u32 converted;
+        if (from == KIND_UNTYPED_NIL) {
+            result = to == KIND_POINTER || to == KIND_MULTI_POINTER || to == KIND_RAWPTR || to == KIND_PROCEDURE ||
+                     to == KIND_CSTRING || to == KIND_SLICE || to == KIND_UNION || to == KIND_TYPEID;
+        } else if (operand.mode == MODE_CONSTANT && to != KIND_UNION) {
+            result = (from != KIND_UNTYPED_BOOLEAN || to == KIND_BOOLEAN) && (from != KIND_UNTYPED_STRING || to == KIND_STRING || to == KIND_CSTRING) &&
+                     (to != KIND_STRING || from == KIND_UNTYPED_STRING) && representable(c, operand.constant, type, &converted);
+        } else {
+            result = from == KIND_UNTYPED_BOOLEAN && to == KIND_BOOLEAN;
+        }
+    } else {
+        Type_Kind from = (Type_Kind)types->kinds[operand.type];
+        result = (from == KIND_POINTER && to == KIND_RAWPTR) ||
+                 (from == KIND_POINTER && to == KIND_MULTI_POINTER && types->elements[operand.type] == types->elements[type]) ||
+                 (from == KIND_MULTI_POINTER && to == KIND_RAWPTR);
+        for (u32 i = 0; to == KIND_UNION && i < types->field_counts[type]; i++) {
+            if (types->field_types[types->field_firsts[type] + i] == operand.type) result = true;
+        }
+    }
+    return result;
+}
+
+// The member of a group that the arguments fit: the first one in the order
+// of the group, as Odin. A polymorphic member fits by its count of parameters,
+// and comes after the members that fit by their types.
+static u32 group_choose(Checker *c, u32 call, u32 group) {
+    Source *s = c->source;
+    Types *types = c->types;
+    u32 arguments = s->node_b[call];
+    u32 count = list_count(s, arguments);
+    u32 members = s->node_a[group];
+    Operand operands[64];
+    u32 result = 0;
+    u32 polymorphic = 0;
+    if (count > 64) error_at(c, call, "a call of a group takes 64 arguments at most");
+    for (u32 i = 0; i < count && i < 64; i++) {
+        u32 argument = list_items(s, arguments)[i];
+        u32 value = s->node_kinds[argument] == NODE_FIELD_VALUE ? s->node_b[argument] : argument;
+        operands[i] = check_expression(c, value, TYPE_INVALID);
+    }
+    for (u32 m = 0; m < list_count(s, members) && result == 0 && count <= 64; m++) {
+        u32 member = list_items(s, members)[m];
+        Operand operand = check_expression(c, member, TYPE_INVALID);
+        if (operand.mode == MODE_PROCEDURE_GROUP) {
+            if (polymorphic == 0) polymorphic = member;
+            continue;
+        }
+        if (operand.mode != MODE_VALUE || types->kinds[operand.type] != KIND_PROCEDURE) {
+            error_at(c, member, "a member of a group is a procedure");
+            continue;
+        }
+        u32 type = operand.type;
+        u32 first = types->field_firsts[type];
+        u32 parameter_count = types->field_counts[type];
+        bool fits = count <= parameter_count;
+        bool given[256] = {false};
+        for (u32 i = 0; i < count && fits; i++) {
+            u32 argument = list_items(s, arguments)[i];
+            u32 index = i;
+            if (s->node_kinds[argument] == NODE_FIELD_VALUE) {
+                index = parameter_count;
+                Text name = token_text(s, s->node_tokens[s->node_a[argument]]);
+                for (u32 p = 0; p < parameter_count; p++) {
+                    if (text_equal(types->field_names[first + p], name)) index = p;
+                }
+            }
+            fits = index < parameter_count && index < 256 && !given[index] && assignable(c, operands[i], types->field_types[first + index]);
+            if (fits) given[index] = true;
+        }
+        for (u32 p = 0; p < parameter_count && p < 256 && fits; p++) {
+            if (!given[p] && types->field_nodes[first + p] == 0) fits = false;
+        }
+        if (fits) result = member;
+    }
+    if (result == 0) result = polymorphic;
+    return result;
+}
+
 static Operand check_call(Checker *c, u32 node, u32 expected) {
     Source *s = c->source;
     Types *types = c->types;
@@ -1275,6 +1383,16 @@ static Operand check_call(Checker *c, u32 node, u32 expected) {
     u32 *items = list_items(s, arguments);
     Operand callee = check_expression(c, callee_node, TYPE_INVALID);
     Operand result = invalid();
+    if (callee.mode == MODE_PROCEDURE_GROUP && (e->flags[c->program->node_entities[callee_node]] & ENTITY_GROUP)) {
+        // The callee is the member that the arguments fit.
+        u32 member = group_choose(c, node, e->constants[c->program->node_entities[callee_node]]);
+        if (member == 0) {
+            error_at(c, node, "no procedure of the group takes these arguments");
+            callee = invalid();
+        } else {
+            callee = operand_of_entity(c, callee_node, c->program->node_entities[member]);
+        }
+    }
     if (callee.mode == MODE_INVALID) {
         // A diagnostic exists; check the arguments for their own faults.
         for (u32 i = 0; i < count; i++) check_expression(c, items[i], TYPE_INVALID);
@@ -1526,7 +1644,22 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
     }
     case NODE_DIRECTIVE: {
         Text name = token_text(s, s->node_tokens[node]);
-        if (text_equal(name, TEXT("assert"))) {
+        if (text_equal(name, TEXT("line")) || text_equal(name, TEXT("file")) || text_equal(name, TEXT("procedure"))) {
+            // The place of the directive, as a constant.
+            u32 file;
+            u32 line;
+            u32 column;
+            source_place(s, s->token_starts[s->node_tokens[node]], &file, &line, &column);
+            if (text_equal(name, TEXT("line"))) {
+                result = constant_operand(TYPE_UNTYPED_INTEGER, constant_integer(c, int128_from_u64(line)));
+            } else if (text_equal(name, TEXT("file"))) {
+                result = constant_operand(TYPE_UNTYPED_STRING, constant_string(c, s->file_paths[file]));
+            } else if (c->procedure == NO_PROCEDURE) {
+                error_at(c, node, "#procedure names the procedure around it, and here there is none");
+            } else {
+                result = constant_operand(TYPE_UNTYPED_STRING, constant_string(c, procedure_name(c->program, c->procedure)));
+            }
+        } else if (text_equal(name, TEXT("assert"))) {
             u32 arguments = s->node_a[node];
             if (arguments == 0 || list_count(s, arguments) < 1 || list_count(s, arguments) > 2) {
                 error_at(c, node, "#assert takes a constant condition and an optional message");
