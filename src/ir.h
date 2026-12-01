@@ -16,7 +16,13 @@ typedef enum Ir_Type {
     IR_S32,
     IR_U32,
     IR_64,
+    IR_F32,           // a float: its bits in the low half of a word
+    IR_F64,
 } Ir_Type;
+
+static inline bool ir_type_is_float(Ir_Type type) {
+    return type == IR_F32 || type == IR_F64;
+}
 
 typedef enum Ir_Op {
     IR_NOP = 0,       // a value that was replaced: see replacements

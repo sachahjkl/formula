@@ -98,6 +98,12 @@ Ir_Type ir_type_of(Types *types, u32 type) {
     case KIND_UNTYPED_BOOLEAN:
         result = IR_U8;
         break;
+    case KIND_FLOAT:
+        result = types->sizes[type] == 4 ? IR_F32 : IR_F64;
+        break;
+    case KIND_UNTYPED_FLOAT:
+        result = IR_F64;
+        break;
     default:
         break;
     }
@@ -112,8 +118,12 @@ bool type_in_memory(Types *types, u32 type) {
 bool results_in_memory(Types *types, u32 procedure_type) {
     bool result = false;
     u32 first = types->field_firsts[procedure_type] + types->field_counts[procedure_type];
-    for (u32 i = 0; i < types->result_counts[procedure_type]; i++) {
-        if (type_in_memory(types, types->field_types[first + i])) result = true;
+    u32 count = types->result_counts[procedure_type];
+    for (u32 i = 0; i < count; i++) {
+        u32 type = types->field_types[first + i];
+        // Several results with a float among them go through memory too: the
+        // registers of the results are the integer registers.
+        if (type_in_memory(types, type) || (count > 1 && types->kinds[type] == KIND_FLOAT)) result = true;
     }
     return result;
 }
@@ -403,6 +413,29 @@ static i64 constant_bits(Lowerer *l, u32 node) {
     u32 index = l->program->node_constants[node];
     Ir_Type type = ir_type_of(l->types, l->program->node_types[node]);
     i64 value = (i64)k->integers[index].low;
+    if (k->kinds[index] == CONSTANT_FLOAT) {
+        // The bits of the float, of its width.
+        double f = k->floats[index];
+        if (type == IR_F32) {
+            float narrow = (float)f;
+            u32 bits;
+            memcpy(&bits, &narrow, 4);
+            value = (i64)bits;
+        } else {
+            memcpy(&value, &f, 8);
+        }
+    } else if (type == IR_F32 || type == IR_F64) {
+        // An integer constant in a float place: the checker made it a float constant.
+        double f = (double)value;
+        if (type == IR_F32) {
+            float narrow = (float)f;
+            u32 bits;
+            memcpy(&bits, &narrow, 4);
+            value = (i64)bits;
+        } else {
+            memcpy(&value, &f, 8);
+        }
+    }
     // A value in a register is extended by its type.
     switch (type) {
     case IR_S8: value = (i8)value; break;
@@ -757,6 +790,9 @@ static u32 lower_conversion(Lowerer *l, u32 node, u32 value_node) {
         result = binary_value(l, IR_NOT_EQUAL, to_ir, value, constant(l, ir_type_of(types, from), 0), false);
     } else if (ir_type_of(types, from) != to_ir) {
         result = emit(l, IR_CONVERT, to_ir, value, IR_NO_VALUE, IR_NO_VALUE);
+        // The signs of the source and of the target decide a conversion
+        // between integers and floats: bit 0 the source, bit 1 the target.
+        l->ir->b2[result] = (u8)((type_signed(types, from) ? 1 : 0) | (type_signed(types, to) ? 2 : 0));
     }
     return result;
 }

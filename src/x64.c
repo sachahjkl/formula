@@ -215,6 +215,56 @@ static void load_value(Generator *g, u8 reg, u32 value) {
     }
 }
 
+// The SSE forms on xmm0 to xmm7: a prefix, 0F, an opcode, then the operand.
+static void sse_frame(Emitter *e, u8 prefix, u8 opcode, u8 xmm, i32 offset) {
+    emit(e, prefix);
+    emit(e, 0x0F);
+    emit(e, opcode);
+    memory_operand(e, xmm, RBP, offset);
+}
+
+static void sse_registers(Emitter *e, u8 prefix, u8 opcode, u8 destination, u8 source) {
+    if (prefix != 0) emit(e, prefix);
+    emit(e, 0x0F);
+    emit(e, opcode);
+    emit(e, (u8)(0xC0 | ((destination & 7) << 3) | (source & 7)));
+}
+
+// movq xmm, gpr and movq gpr, xmm.
+static void move_to_xmm(Emitter *e, u8 xmm, u8 reg) {
+    emit(e, 0x66);
+    rex(e, true, xmm, 0, reg, false);
+    emit(e, 0x0F);
+    emit(e, 0x6E);
+    emit(e, (u8)(0xC0 | ((xmm & 7) << 3) | (reg & 7)));
+}
+
+static void move_from_xmm(Emitter *e, u8 reg, u8 xmm) {
+    emit(e, 0x66);
+    rex(e, true, xmm, 0, reg, false);
+    emit(e, 0x0F);
+    emit(e, 0x7E);
+    emit(e, (u8)(0xC0 | ((xmm & 7) << 3) | (reg & 7)));
+}
+
+static void store_value(Generator *g, u32 value, u8 reg);
+
+// A float value in an xmm register: its bits through r11 or from its slot.
+static void load_float(Generator *g, u8 xmm, u32 value) {
+    Ir *ir = g->ir;
+    if (ir->ops[value] == IR_CONSTANT || g->locations[value].reg != NO_REGISTER) {
+        load_value(g, R11, value);
+        move_to_xmm(g->e, xmm, R11);
+    } else {
+        sse_frame(g->e, ir->types[value] == IR_F32 ? 0xF3 : 0xF2, 0x10, xmm, g->locations[value].offset);
+    }
+}
+
+static void store_float(Generator *g, u32 value, u8 xmm) {
+    move_from_xmm(g->e, R11, xmm);
+    store_value(g, value, R11);
+}
+
 static void store_value(Generator *g, u32 value, u8 reg) {
     Location location = g->locations[value];
     if (location.reg != NO_REGISTER) move(g->e, location.reg, reg);
@@ -430,12 +480,143 @@ static void epilogue(Generator *g) {
     emit(e, 0xC3);
 }
 
+// The instructions on floats: the operands in xmm0 and xmm1, the result in
+// its slot. Ordered comparisons are false for NaN, == is false and != true.
+static void emit_float(Generator *g, u32 v) {
+    Ir *ir = g->ir;
+    Emitter *e = g->e;
+    Ir_Op op = (Ir_Op)ir->ops[v];
+    Ir_Type type = (Ir_Type)ir->types[v];
+    u32 a = ir->a[v];
+    Ir_Type operand_type = (Ir_Type)ir->types[a];
+    u8 prefix = operand_type == IR_F32 ? 0xF3 : 0xF2;
+    switch (op) {
+    case IR_ADD:
+    case IR_SUBTRACT:
+    case IR_MULTIPLY:
+    case IR_DIVIDE: {
+        load_float(g, 0, a);
+        load_float(g, 1, ir->b[v]);
+        u8 opcode = op == IR_ADD ? 0x58 : op == IR_SUBTRACT ? 0x5C : op == IR_MULTIPLY ? 0x59 : 0x5E;
+        sse_registers(e, prefix, opcode, 0, 1);
+        store_float(g, v, 0);
+        break;
+    }
+    case IR_NEGATE: {
+        // The sign bit flips.
+        load_value(g, RAX, a);
+        move_constant(e, RCX, operand_type == IR_F32 ? (i64)0x80000000 : (i64)((u64)1 << 63));
+        register_register(e, 0x31, RAX, RCX);
+        store_value(g, v, RAX);
+        break;
+    }
+    case IR_EQUAL:
+    case IR_NOT_EQUAL:
+    case IR_LESS:
+    case IR_LESS_EQUAL:
+    case IR_GREATER:
+    case IR_GREATER_EQUAL: {
+        // a < b is b > a: "above" after ucomis of b with a, false when unordered.
+        bool swap = op == IR_LESS || op == IR_LESS_EQUAL;
+        load_float(g, 0, swap ? ir->b[v] : a);
+        load_float(g, 1, swap ? a : ir->b[v]);
+        sse_registers(e, operand_type == IR_F64 ? 0x66 : 0, 0x2E, 0, 1);
+        if (op == IR_EQUAL || op == IR_NOT_EQUAL) {
+            // sete/setne al, setnp/setp cl, then and/or.
+            emit(e, 0x0F); emit(e, op == IR_EQUAL ? 0x94 : 0x95); emit(e, 0xC0);
+            emit(e, 0x0F); emit(e, op == IR_EQUAL ? 0x9B : 0x9A); emit(e, 0xC1);
+            emit(e, op == IR_EQUAL ? 0x20 : 0x08); emit(e, 0xC8);
+        } else {
+            u8 condition = (op == IR_LESS || op == IR_GREATER) ? 0x97 : 0x93;
+            emit(e, 0x0F); emit(e, condition); emit(e, 0xC0);
+        }
+        canonical(e, RAX, IR_U8);
+        store_value(g, v, RAX);
+        break;
+    }
+    case IR_CONVERT: {
+        bool from_float = ir_type_is_float(operand_type);
+        bool to_float = ir_type_is_float(type);
+        bool source_signed = (ir->b2[v] & 1) != 0;
+        bool target_signed = (ir->b2[v] & 2) != 0;
+        if (from_float && to_float) {
+            load_float(g, 0, a);
+            if (operand_type != type) sse_registers(e, operand_type == IR_F32 ? 0xF3 : 0xF2, 0x5A, 0, 0);
+            store_float(g, v, 0);
+        } else if (to_float) {
+            // An integer to a float. An unsigned 64-bit value with its top bit
+            // set halves, keeps its low bit, converts, then doubles.
+            u8 to_prefix = type == IR_F32 ? 0xF3 : 0xF2;
+            load_value(g, RAX, a);
+            if (!source_signed && operand_type == IR_64) {
+                register_register(e, 0x85, RAX, RAX);
+                u32 negative = short_jump(e, 0x78);
+                emit(e, to_prefix); rex(e, true, 0, 0, RAX, false); emit(e, 0x0F); emit(e, 0x2A); emit(e, 0xC0);
+                u32 done = short_jump(e, 0xEB);
+                short_land(e, negative);
+                move(e, RCX, RAX);
+                rex(e, true, 0, 0, RCX, false); emit(e, 0xD1); emit(e, (u8)(0xE8 | (RCX & 7))); // shr rcx, 1
+                rex(e, false, 0, 0, RAX, false); emit(e, 0x83); emit(e, (u8)(0xE0 | (RAX & 7))); emit(e, 1); // and eax, 1
+                register_register(e, 0x09, RCX, RAX);
+                emit(e, to_prefix); rex(e, true, 0, 0, RCX, false); emit(e, 0x0F); emit(e, 0x2A); emit(e, (u8)(0xC0 | (RCX & 7)));
+                sse_registers(e, to_prefix, 0x58, 0, 0);
+                short_land(e, done);
+            } else {
+                emit(e, to_prefix); rex(e, true, 0, 0, RAX, false); emit(e, 0x0F); emit(e, 0x2A); emit(e, 0xC0);
+            }
+            store_float(g, v, 0);
+        } else {
+            // A float to an integer, toward zero. An unsigned 64-bit target
+            // takes the values from 2^63 by a subtraction first.
+            u8 from_prefix = operand_type == IR_F32 ? 0xF3 : 0xF2;
+            load_float(g, 0, a);
+            if (!target_signed && type == IR_64) {
+                double limit = 9223372036854775808.0;
+                float limit_narrow = 9223372036854775808.0f;
+                i64 bits = 0;
+                if (operand_type == IR_F32) {
+                    u32 narrow_bits;
+                    memcpy(&narrow_bits, &limit_narrow, 4);
+                    bits = narrow_bits;
+                } else {
+                    memcpy(&bits, &limit, 8);
+                }
+                move_constant(e, R11, bits);
+                move_to_xmm(e, 1, R11);
+                sse_registers(e, operand_type == IR_F64 ? 0x66 : 0, 0x2E, 0, 1);
+                u32 large = short_jump(e, 0x73); // jae
+                emit(e, from_prefix); rex(e, true, 0, 0, 0, false); emit(e, 0x0F); emit(e, 0x2C); emit(e, 0xC0);
+                u32 done = short_jump(e, 0xEB);
+                short_land(e, large);
+                sse_registers(e, from_prefix, 0x5C, 0, 1);
+                emit(e, from_prefix); rex(e, true, 0, 0, 0, false); emit(e, 0x0F); emit(e, 0x2C); emit(e, 0xC0);
+                move_constant(e, RCX, (i64)((u64)1 << 63));
+                register_register(e, 0x31, RAX, RCX);
+                short_land(e, done);
+            } else {
+                emit(e, from_prefix); rex(e, true, 0, 0, 0, false); emit(e, 0x0F); emit(e, 0x2C); emit(e, 0xC0);
+            }
+            canonical(e, RAX, type);
+            store_value(g, v, RAX);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
 static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     Ir *ir = g->ir;
     Emitter *e = g->e;
     Ir_Op op = (Ir_Op)ir->ops[v];
     Ir_Type type = (Ir_Type)ir->types[v];
     bool is_signed = ir->b2[v] != 0;
+    bool float_operands = (op >= IR_ADD && op <= IR_GREATER_EQUAL) && ir->a[v] != IR_NO_VALUE && ir_type_is_float((Ir_Type)ir->types[ir->a[v]]);
+    if (float_operands || (op == IR_CONVERT && (ir_type_is_float(type) || ir_type_is_float((Ir_Type)ir->types[ir->a[v]])))) {
+        emit_float(g, v);
+        op = IR_NOP;
+    }
     switch (op) {
     case IR_PARAMETER:
     case IR_PHI:
@@ -573,7 +754,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         case IR_S16: rex(e, true, RAX, 0, RAX, false); emit(e, 0x0F); emit(e, 0xBF); break;
         case IR_U16: emit(e, 0x0F); emit(e, 0xB7); break;
         case IR_S32: rex(e, true, RAX, 0, RAX, false); emit(e, 0x63); break;
-        case IR_U32: emit(e, 0x8B); break;
+        case IR_U32: case IR_F32: emit(e, 0x8B); break;
         default: rex(e, true, RAX, 0, RAX, false); emit(e, 0x8B); break;
         }
         memory_operand(e, RAX, RAX, 0);
@@ -587,7 +768,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         switch (stored) {
         case IR_S8: case IR_U8: emit(e, 0x88); break;
         case IR_S16: case IR_U16: emit(e, 0x66); emit(e, 0x89); break;
-        case IR_S32: case IR_U32: emit(e, 0x89); break;
+        case IR_S32: case IR_U32: case IR_F32: emit(e, 0x89); break;
         default: rex(e, true, RCX, 0, RAX, false); emit(e, 0x89); break;
         }
         memory_operand(e, RCX, RAX, 0);
@@ -599,26 +780,48 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         u32 count = ir->extra.items[list];
         // The arguments past the sixth go on the stack, one word each, with
         // rsp on 16 bytes at the call.
-        u32 stack_words = count > 6 ? count - 6 : 0;
+        // The integer arguments past the sixth go on the stack; floats go to xmm0 to xmm7.
+        u32 integer_count = 0;
+        u32 float_count = 0;
+        for (u32 i = 0; i < count; i++) {
+            if (ir_type_is_float((Ir_Type)ir->types[ir->extra.items[list + 1 + i]])) float_count++;
+            else integer_count++;
+        }
+        if (float_count > 8) fault_stop(__FILE__, __LINE__, "more than 8 float arguments come with the stack floats");
+        u32 stack_words = integer_count > 6 ? integer_count - 6 : 0;
         u32 stack_bytes = (stack_words * 8 + 15) & ~(u32)15;
         if (stack_bytes > 0) {
             rex(e, true, 0, 0, RSP, false);
             emit(e, 0x81);
             emit(e, (u8)(0xE8 | (RSP & 7)));
             emit_u32(e, stack_bytes);
-            for (u32 i = 0; i < stack_words; i++) {
-                load_value(g, R11, ir->extra.items[list + 1 + 6 + i]);
-                memory_move(e, false, 8, R11, RSP, (i32)(8 * i));
+            u32 seen = 0;
+            u32 word = 0;
+            for (u32 i = 0; i < count; i++) {
+                u32 argument = ir->extra.items[list + 1 + i];
+                if (ir_type_is_float((Ir_Type)ir->types[argument])) continue;
+                if (seen++ < 6) continue;
+                load_value(g, R11, argument);
+                memory_move(e, false, 8, R11, RSP, (i32)(8 * word++));
             }
         }
-        Move moves[7];
-        u32 register_count = count < 6 ? count : 6;
-        for (u32 i = 0; i < register_count; i++) {
-            moves[i].destination = (Location){argument_registers[i], 0};
-            moves[i].value = ir->extra.items[list + 1 + i];
-            moves[i].from_reg = NO_REGISTER;
+        // The floats first: their loads use r11, which the moves below may hold.
+        u32 xmm = 0;
+        for (u32 i = 0; i < count; i++) {
+            u32 argument = ir->extra.items[list + 1 + i];
+            if (ir_type_is_float((Ir_Type)ir->types[argument])) load_float(g, (u8)xmm++, argument);
         }
-        u32 move_count = register_count;
+        Move moves[7];
+        u32 move_count = 0;
+        u32 integer_index = 0;
+        for (u32 i = 0; i < count && integer_index < 6; i++) {
+            u32 argument = ir->extra.items[list + 1 + i];
+            if (ir_type_is_float((Ir_Type)ir->types[argument])) continue;
+            moves[move_count].destination = (Location){argument_registers[integer_index++], 0};
+            moves[move_count].value = argument;
+            moves[move_count].from_reg = NO_REGISTER;
+            move_count++;
+        }
         if (op == IR_CALL_INDIRECT) {
             // The address of the procedure goes to r10 with the arguments, so no
             // move breaks it.
@@ -647,7 +850,8 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         }
         // The fourth result comes in r8, which holds values: keep it in r10.
         move(e, R10, R8);
-        store_value(g, v, RAX);
+        if (ir_type_is_float(type)) store_float(g, v, 0);
+        else store_value(g, v, RAX);
         break;
     }
     case IR_RESULT: {
@@ -697,12 +901,20 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         u32 count = list == IR_NO_VALUE ? 0 : ir->extra.items[list];
         if (count > 4) fault_stop(__FILE__, __LINE__, "more than 4 results come with the stack results");
         Move moves[4];
+        u32 move_count = 0;
         for (u32 i = 0; i < count; i++) {
-            moves[i].destination = (Location){result_registers[i], 0};
-            moves[i].value = ir->extra.items[list + 1 + i];
-            moves[i].from_reg = NO_REGISTER;
+            u32 value = ir->extra.items[list + 1 + i];
+            if (ir_type_is_float((Ir_Type)ir->types[value])) {
+                // One float result, in xmm0.
+                load_float(g, 0, value);
+                continue;
+            }
+            moves[move_count].destination = (Location){result_registers[i], 0};
+            moves[move_count].value = value;
+            moves[move_count].from_reg = NO_REGISTER;
+            move_count++;
         }
-        parallel_move(g, moves, count);
+        parallel_move(g, moves, move_count);
         epilogue(g);
         break;
     }
@@ -1058,12 +1270,15 @@ static void allocate(Generator *g) {
             if (calls[k] > start && calls[k] < end) crosses = true;
         }
         u8 chosen = NO_REGISTER;
+        // A float lives in the frame in the debug mode: its code goes through xmm0 and xmm1.
+        bool is_float = ir_type_is_float((Ir_Type)ir->types[v]);
+        if (is_float) crosses = true;
         if (!crosses) {
             for (u32 k = 0; k < 4 && chosen == NO_REGISTER; k++) {
                 if (holder[caller_saved[k]] == IR_NO_VALUE) chosen = caller_saved[k];
             }
         }
-        for (u32 k = 0; k < 5 && chosen == NO_REGISTER; k++) {
+        for (u32 k = 0; k < 5 && chosen == NO_REGISTER && !is_float; k++) {
             if (holder[callee_saved[k]] == IR_NO_VALUE) {
                 chosen = callee_saved[k];
                 used_callee[k] = true;
@@ -1116,30 +1331,51 @@ static void generate_procedure(Generator *g, u32 procedure) {
             emit(e, (u8)(0xE8 | (RSP & 7)));
             emit_u32(e, g->frame_size);
         }
-        // The parameters from their registers to their places, extended by their types.
+        // The parameters from their registers to their places, extended by
+        // their types. Each class counts its registers: integers in rdi to
+        // r9 then the stack, floats in xmm0 to xmm7.
         u32 entry = g->order[0];
         U32_Array *entry_list = &ir->block_instructions[entry];
+        Program *program = g->program;
+        Types *types = &program->types;
+        u32 procedure_type = program->procedure_types[procedure];
+        u32 shift = results_in_memory(types, procedure_type) ? 1 : 0;
+        u32 total = types->field_counts[procedure_type] + shift;
+        u8 classes[260];
+        u32 class_index[260];
+        u32 integer_next = 0;
+        u32 float_next = 0;
+        for (u32 i = 0; i < total && i < 260; i++) {
+            bool is_float = i >= shift && types->kinds[types->field_types[types->field_firsts[procedure_type] + i - shift]] == KIND_FLOAT;
+            classes[i] = is_float ? 1 : 0;
+            class_index[i] = is_float ? float_next++ : integer_next++;
+        }
         Move moves[6];
         u32 count = 0;
         for (u32 k = 0; k < entry_list->count; k++) {
             u32 v = entry_list->items[k];
-            if (ir->ops[v] == IR_PARAMETER && ir->a[v] < 6 && (g->locations[v].reg != NO_REGISTER || g->locations[v].offset != 0)) {
+            if (ir->ops[v] != IR_PARAMETER || (g->locations[v].reg == NO_REGISTER && g->locations[v].offset == 0)) continue;
+            u32 index = ir->a[v];
+            if (classes[index] == 1) {
+                // A float: from its xmm register to its slot, before any code uses xmm.
+                sse_frame(e, ir->types[v] == IR_F32 ? 0xF3 : 0xF2, 0x11, (u8)class_index[index], g->locations[v].offset);
+            } else if (class_index[index] < 6) {
                 moves[count].destination = g->locations[v];
                 moves[count].value = v;
-                moves[count].from_reg = argument_registers[ir->a[v]];
+                moves[count].from_reg = argument_registers[class_index[index]];
                 count++;
             }
         }
         for (u32 i = 0; i < count; i++) canonical(e, moves[i].from_reg, (Ir_Type)ir->types[moves[i].value]);
         parallel_move(g, moves, count);
-        // The parameters past the sixth: above the return address and the saved rbp.
+        // The integer parameters past the sixth: above the return address and the saved rbp.
         for (u32 k = 0; k < entry_list->count; k++) {
             u32 v = entry_list->items[k];
-            if (ir->ops[v] == IR_PARAMETER && ir->a[v] >= 6 && (g->locations[v].reg != NO_REGISTER || g->locations[v].offset != 0)) {
-                load_frame(e, R11, (i32)(16 + 8 * (ir->a[v] - 6)));
-                canonical(e, R11, (Ir_Type)ir->types[v]);
-                store_value(g, v, R11);
-            }
+            if (ir->ops[v] != IR_PARAMETER || classes[ir->a[v]] == 1 || class_index[ir->a[v]] < 6) continue;
+            if (g->locations[v].reg == NO_REGISTER && g->locations[v].offset == 0) continue;
+            load_frame(e, R11, (i32)(16 + 8 * (class_index[ir->a[v]] - 6)));
+            canonical(e, R11, (Ir_Type)ir->types[v]);
+            store_value(g, v, R11);
         }
 
         for (u32 i = 0; i < g->order_count; i++) {
