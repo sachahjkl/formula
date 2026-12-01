@@ -14,6 +14,10 @@
     system = "x86_64-linux";
     pkgs = inputs.nixpkgs.legacyPackages.${system};
 
+    # modus at the commit of pins.lex, read by the copy of the reader of
+    # modus (src/md/infrastructure/bootstrap.md, "The pin of modus").
+    inherit (import ./nix/pins_reader.nix {} ./pins.lex) modus;
+
     # The Odin fork of modus at the commit that modus pins: the translator
     # parses modus with its core:odin/parser, which knows the syntax of the
     # fork (asm(), the target of modus). LLVM 18 of Nixpkgs is enough here:
@@ -47,19 +51,27 @@
       '';
     });
 
-    # Upstream chibicc, the C compiler that the bootstrap chain of modus uses
-    # before formula (src/md/infrastructure/bootstrap.md). It finds its headers
+    # The chibicc of modus, the C compiler that the bootstrap chain of modus
+    # uses before formula (src/md/infrastructure/bootstrap.md): its source at
+    # the commit that modus pins, and the patches of modus that keep the
+    # output of upstream, GNU assembly for a program of Linux. The others
+    # (0001, 0003, 0005) make the assembly and the units of the module of
+    # modus, which the build of the host does not read, and 0004 records the
+    # place of an error for the system files of that module. It finds its headers
     # in <folder of argv[0]>/include and runs itself again by argv[0] for each
     # input, so the wrapper calls it by its full path.
+    chibiccOfModus = "${modus}/src/outside/chibicc";
     chibicc = pkgs.stdenv.mkDerivation {
       pname = "chibicc";
-      version = "0-unstable-2020-12-07";
-      src = pkgs.fetchFromGitHub {
-        owner = "rui314";
-        repo = "chibicc";
-        rev = "90d1f7f199cc55b13c7fdb5839d1409806633fdb";
-        hash = "sha256-sGSPQv9JPXTnyv+7CnmzWq1objCJRctK4wKII8GM26s=";
-      };
+      version = "0-unstable-modus";
+      inherit ((pkgs.callPackage "${chibiccOfModus}/chibicc.nix" {})) src;
+      patches = map (name: "${chibiccOfModus}/patches/${name}") [
+        "0002-reproducible-dates.patch"
+        "0006-a-long-double-is-a-double.patch"
+        "0007-static-assert.patch"
+        "0008-include-guard-nesting.patch"
+        "0009-class-of-an-argument.patch"
+      ];
       nativeBuildInputs = [pkgs.makeWrapper];
       buildFlags = ["chibicc"];
       installPhase = ''
@@ -92,6 +104,15 @@
   in {
     checks.${system} = {
       pre-commit = preCommitCheck;
+      # The copy of the reader of the pins is the reader of the pinned modus,
+      # byte for byte.
+      pins-reader = pkgs.runCommand "formula-pins-reader" {} ''
+        if ! cmp -s ${./nix/pins_reader.nix} ${modus}/tools/modustool/pins/pins_reader.nix; then
+          echo "nix/pins_reader.nix differs from the reader of the pinned modus: copy it again" >&2
+          exit 1
+        fi
+        touch $out
+      '';
       # The translator builds with the Odin of modus.
       translate = pkgs.runCommand "formula-translate" {nativeBuildInputs = [odin];} ''
         export HOME=$TMPDIR

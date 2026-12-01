@@ -26,9 +26,9 @@ The owner decided on 2026-12-01: the compiler is written in C first, and rewritt
 
 ## The pin of modus
 
-- **chibicc comes from modus.** formula builds the patched source of modus (`nix/chibicc.nix` of the pinned modus tree, through `callPackage`), with its own wrapper. formula holds no copy of the patches of chibicc.
-- **modus is pinned as tack pins its inputs**, not as a flake input: `github("sachahjkl/modus", ...)` in the `lexicon.lex` and the `pins.lex` of formula, over https.
-- **The reader of the pins is a copy of `tools/modustool/pins/pins_reader.nix` of modus**, as tack writes its resolver into each repository that it manages. Nobody edits the copy by hand. A check of the flake refuses it when it differs, byte for byte, from the reader in the pinned modus tree. A change of the pin of modus and the copy of its reader go in one commit.
+- **chibicc comes from modus.** The flake reads the commit of modus from `pins.lex` and builds the upstream source that `src/outside/chibicc/chibicc.nix` of modus names, with the patches of modus that keep the output of upstream: GNU assembly for a program of Linux (0002, 0006, 0007, 0008, 0009). The others make the assembly and the units of the module of modus, and 0004 needs a system file of that module. formula holds no copy of the patches of chibicc.
+- **modus is pinned as modus pins its inputs**, not as a flake input: `catalog.github.source(repository = "sachahjkl/modus", branch = "master")` in the `lexicon.lex` of formula, and its commit, Nix archive hash and tree in `pins.lex`, written by `modustool pins update`.
+- **The reader of the pins is a copy of `tools/modustool/pins/pins_reader.nix` of modus**, in `nix/pins_reader.nix`, as tack writes its resolver into each repository that it manages. Nobody edits the copy by hand. A check of the flake refuses it when it differs, byte for byte, from the reader in the pinned modus tree. A change of the pin of modus and the copy of its reader go in one commit.
 - **Refused: a second pin of modus or of its reader** (a hash in `flake.nix`, or a repository of its own for the reader). Two pins of one thing can disagree.
 
 ## The checks of the chain
