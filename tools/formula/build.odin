@@ -123,6 +123,7 @@ test :: proc(release: bool) -> bool {
 		// A file of an error test does not compile: the two compilers must
 		// then give the same diagnostic and the same exit code.
 		outputs: [Compiler][]byte
+		states: [Compiler]os.Process_State
 		for compiler in Compiler {
 			state, stdout, stderr, error := os.process_exec(
 				{command = {fmt.tprintf("build/%s/formula", COMPILER_NAMES[compiler]), "code", path}},
@@ -133,6 +134,7 @@ test :: proc(release: bool) -> bool {
 				return false
 			}
 			outputs[compiler] = transmute([]byte)fmt.tprintf("%d\n%s%s", state.exit_code, string(stdout), string(stderr))
+			states[compiler] = state
 		}
 		a, b := outputs[.Clang], outputs[.Chibicc]
 		offset := 0
@@ -141,6 +143,8 @@ test :: proc(release: bool) -> bool {
 		}
 		if offset < len(a) || offset < len(b) {
 			fmt.eprintfln("formula: %s: the outputs of clang and chibicc differ at byte %d", path, offset)
+			fmt.eprintfln("clang: %v", states[.Clang])
+			fmt.eprintfln("chibicc: %v", states[.Chibicc])
 			fmt.eprintfln("clang (exit code, then output):\n%s", string(a))
 			fmt.eprintfln("chibicc (exit code, then output):\n%s", string(b))
 			return false
