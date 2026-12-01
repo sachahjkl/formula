@@ -208,6 +208,9 @@ bool parse_generated(Arena *arena, Source *source, u32 file, bool statements);
 u32 source_add_generated(Arena *arena, Source *source, u32 origin_offset, Text text, u32 module, bool statements);
 // Loads the root (a file or a folder) and each source module that it imports.
 bool source_load(Arena *arena, Source *source, Text root);
+// The bytes of a file whose name is relative to the folder of the source
+// module of the file. The name stays inside that folder: no "..", no "/" first.
+bool source_read_input(Arena *arena, Source *source, u32 file, Text name, Text *bytes);
 
 // The items of a list node field: list_count(s, list) items from list_items(s, list).
 static inline u32 list_count(Source *s, u32 list) { return s->extra.items[list]; }

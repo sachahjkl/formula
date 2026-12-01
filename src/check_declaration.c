@@ -213,7 +213,7 @@ static void universe_create(Checker *c) {
         {"offset_of", BUILTIN_OFFSET_OF}, {"type_of", BUILTIN_TYPE_OF}, {"min", BUILTIN_MIN}, {"max", BUILTIN_MAX},
         {"abs", BUILTIN_ABS}, {"clamp", BUILTIN_CLAMP}, {"raw_data", BUILTIN_RAW_DATA}, {"card", BUILTIN_CARD},
         {"assert", BUILTIN_ASSERT}, {"panic", BUILTIN_PANIC}, {"unreachable", BUILTIN_UNREACHABLE},
-        {"context_default", BUILTIN_CONTEXT_DEFAULT}, {"enum_valid", BUILTIN_ENUM_VALID},
+        {"context_default", BUILTIN_CONTEXT_DEFAULT}, {"enum_valid", BUILTIN_ENUM_VALID}, {"typeid_of", BUILTIN_TYPEID_OF},
     };
     for (u32 i = 0; i < COUNT_OF(builtins); i++) universe_add(c, ENTITY_BUILTIN, builtins[i].name, TYPE_INVALID, 0, builtins[i].builtin);
 }

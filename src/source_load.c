@@ -240,3 +240,17 @@ u32 source_add_generated(Arena *arena, Source *source, u32 origin_offset, Text t
     if (lex(arena, source, file) && parse_generated(arena, source, file, statements)) result = file;
     return result;
 }
+
+bool source_read_input(Arena *arena, Source *source, u32 file, Text name, Text *bytes) {
+    bool inside = name.count > 0 && name.bytes[0] != '/';
+    for (u64 i = 0; i + 1 < name.count && inside; i++) {
+        if (name.bytes[i] == '.' && name.bytes[i + 1] == '.') inside = false;
+    }
+    bool result = false;
+    if (inside) {
+        Text base = source->module_paths[source->file_modules[file]];
+        if (ends_with(base, TEXT(".fm"))) base = folder_of(base);
+        result = system_file_read(arena, text_join(arena, base, name), bytes);
+    }
+    return result;
+}

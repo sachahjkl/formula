@@ -8,6 +8,7 @@ enum {
     LINUX_WRITE = 1,
     LINUX_OPEN = 2,
     LINUX_CLOSE = 3,
+    LINUX_POLL = 7,
     LINUX_LSEEK = 8,
     LINUX_MMAP = 9,
     LINUX_MPROTECT = 10,
@@ -140,12 +141,24 @@ bool system_folder_list(Arena *arena, Text path, Text **names, u32 *count) {
     return true;
 }
 
+// A write to a pipe that the reader drains slowly: an interrupted write
+// starts again, and a full pipe that does not block is waited for. A stop at
+// either would lose the output, and the output of the compiler is its result.
 void system_write(int stream, Text text) {
     u64 done = 0;
-    while (done < text.count) {
+    bool failed = false;
+    while (done < text.count && !failed) {
         i64 count = system_call(LINUX_WRITE, stream, (i64)(text.bytes + done), (i64)(text.count - done), 0, 0, 0);
-        if (count <= 0) return;
-        done += (u64)count;
+        if (count > 0) {
+            done += (u64)count;
+        } else if (count == -11) {
+            // EAGAIN: wait until the pipe takes bytes. struct pollfd: fd, events POLLOUT (4), revents.
+            i32 poll_record[2] = {stream, 4};
+            system_call(LINUX_POLL, (i64)poll_record, 1, -1, 0, 0, 0);
+        } else if (count != -4) {
+            // EINTR (-4) starts again; any other error ends the output.
+            failed = true;
+        }
     }
 }
 

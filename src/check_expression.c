@@ -309,9 +309,20 @@ static bool representable(Checker *c, u32 constant, u32 type, u32 *converted) {
     return result;
 }
 
+// A type as a value of typeid: a constant, the index of the type + 1, which
+// the order of the check fixes, so it is the same at each compile.
+static Operand typeid_operand(Checker *c, u32 type) {
+    Operand result = {MODE_CONSTANT, TYPE_TYPEID, constant_integer(c, int128_from_u64((u64)type + 1))};
+    return result;
+}
+
 bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *place) {
     Types *types = c->types;
     bool result = true;
+    if (operand->mode == MODE_TYPE && type == TYPE_TYPEID) {
+        *operand = typeid_operand(c, operand->type);
+        record(c, node, *operand);
+    }
     if (operand->mode == MODE_INVALID || type == TYPE_INVALID) {
         result = false;
     } else if (operand->mode == MODE_TYPE) {
@@ -533,6 +544,22 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
     }
     if (left.mode == MODE_INVALID || right.mode == MODE_INVALID) {
         // A diagnostic exists.
+    } else if (comparison && (left.mode == MODE_TYPE || right.mode == MODE_TYPE) &&
+               (left.mode == MODE_TYPE || left.type == TYPE_TYPEID) && (right.mode == MODE_TYPE || right.type == TYPE_TYPEID)) {
+        // t == int: a type compares as its typeid.
+        if (left.mode == MODE_TYPE) left = typeid_operand(c, left.type);
+        if (right.mode == MODE_TYPE) right = typeid_operand(c, right.type);
+        record(c, left_node, left);
+        record(c, right_node, right);
+        if (left.mode == MODE_CONSTANT && right.mode == MODE_CONSTANT) {
+            bool same = int128_equal(k->integers[left.constant], k->integers[right.constant]);
+            if (op == TOKEN_EQUAL_EQUAL || op == TOKEN_NOT_EQUAL) result = constant_operand(TYPE_UNTYPED_BOOLEAN, constant_boolean(c, (op == TOKEN_EQUAL_EQUAL) == same));
+            else error_at(c, node, "typeids compare with == and != only");
+        } else if (op == TOKEN_EQUAL_EQUAL || op == TOKEN_NOT_EQUAL) {
+            result = value_operand(TYPE_UNTYPED_BOOLEAN);
+        } else {
+            error_at(c, node, "typeids compare with == and != only");
+        }
     } else if (left.mode == MODE_TYPE || right.mode == MODE_TYPE) {
         error_at(c, node, "an operator takes values, not types");
     } else if (types->kinds[left.type] == KIND_SIMD || types->kinds[right.type] == KIND_SIMD) {
@@ -1351,6 +1378,12 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
         }
         break;
     }
+    case BUILTIN_TYPEID_OF: {
+        Operand operand = count == 1 ? check_expression(c, items[0], TYPE_INVALID) : invalid();
+        if (count != 1 || (operand.mode != MODE_TYPE && operand.mode != MODE_INVALID)) error_at(c, node, "typeid_of takes one type");
+        else if (operand.mode == MODE_TYPE) result = typeid_operand(c, operand.type);
+        break;
+    }
     case BUILTIN_ENUM_VALID: {
         Operand operand = count == 1 ? check_expression(c, items[0], TYPE_INVALID) : invalid();
         if (count != 1) {
@@ -1808,7 +1841,22 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
     }
     case NODE_DIRECTIVE: {
         Text name = token_text(s, s->node_tokens[node]);
-        if (text_equal(name, TEXT("line")) || text_equal(name, TEXT("file")) || text_equal(name, TEXT("procedure"))) {
+        if (text_equal(name, TEXT("load"))) {
+            // #load("name"): the bytes of a file of the folder of the source
+            // module, as a constant string.
+            u32 arguments = s->node_a[node];
+            Operand path = arguments != 0 && list_count(s, arguments) == 1 ? check_expression(c, list_items(s, arguments)[0], TYPE_STRING) : invalid();
+            if (path.mode != MODE_CONSTANT || c->program->constants.kinds[path.constant] != CONSTANT_STRING) {
+                error_at(c, node, "#load takes the name of a file as a constant string");
+            } else {
+                Text bytes;
+                if (source_read_input(c->arena, s, c->current_file, c->program->constants.strings[path.constant], &bytes)) {
+                    result = constant_operand(TYPE_UNTYPED_STRING, constant_string(c, bytes));
+                } else {
+                    error_at(c, node, "#load cannot read this file of the folder of the source module");
+                }
+            }
+        } else if (text_equal(name, TEXT("line")) || text_equal(name, TEXT("file")) || text_equal(name, TEXT("procedure"))) {
             // The place of the directive, as a constant.
             u32 file;
             u32 line;
