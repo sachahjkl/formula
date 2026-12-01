@@ -1849,6 +1849,21 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
     case BUILTIN_SIMD_EXTRACT_MSBS:
         result = check_odin_intrinsic(c, node, builtin, expected);
         break;
+    case BUILTIN_TYPE_OF: {
+        // type_of(x): the type of x, as a type; x is not run.
+        if (count != 1) {
+            error_at(c, node, "type_of takes one value");
+        } else {
+            Operand operand = check_expression(c, items[0], TYPE_INVALID);
+            if (operand.mode == MODE_TYPE) {
+                error_at(c, items[0], "type_of takes a value, not a type");
+            } else if (operand.mode != MODE_INVALID) {
+                result.mode = MODE_TYPE;
+                result.type = type_default(types, operand.type);
+            }
+        }
+        break;
+    }
     case BUILTIN_SIZE_OF:
     case BUILTIN_ALIGN_OF: {
         if (count != 1) {

@@ -79,6 +79,43 @@ Operand check_selector(Checker *c, u32 node) {
     return result;
 }
 
+// The constant of a field of a constant record, + 1, or 0: the record is
+// named by a constant declaration whose value is a literal, and the field
+// is a number, a boolean or a member in it, or missing (zero).
+static u32 constant_field(Checker *c, u32 operand_node, u32 type, u32 field) {
+    Source *s = c->source;
+    Program *program = c->program;
+    Types *types = c->types;
+    Entities *e = &program->entities;
+    u32 result = 0;
+    u32 entity = node_names_entity(program, operand_node) ? program->node_entities[operand_node] : 0xFFFFFFFFu;
+    u32 field_type = types->field_types[field];
+    Type_Kind field_kind = (Type_Kind)types->kinds[field_type];
+    bool scalar = type_is_integer(types, field_type) || type_is_float(types, field_type) || type_is_boolean(types, field_type) || field_kind == KIND_ENUM;
+    if (scalar && entity != 0xFFFFFFFFu && e->kinds[entity] == ENTITY_CONSTANT && e->constants[entity] == 0 && e->nodes[entity] != 0 &&
+        s->node_kinds[e->nodes[entity]] == NODE_DECLARATION) {
+        u32 values = record_field(s, s->node_a[e->nodes[entity]], 3);
+        u32 value = e->value_indexes[entity] < list_count(s, values) ? list_items(s, values)[e->value_indexes[entity]] : 0;
+        if (value != 0 && s->node_kinds[value] == NODE_COMPOUND) {
+            u32 elements = s->node_b[value];
+            u32 found = 0;
+            bool missing = true;
+            for (u32 i = 0; i < list_count(s, elements); i++) {
+                u32 item = list_items(s, elements)[i];
+                bool named = s->node_kinds[item] == NODE_FIELD_VALUE;
+                bool here = named ? program->node_entities[item] == field : types->field_firsts[type] + i == field;
+                if (here) {
+                    missing = false;
+                    found = named ? s->node_b[item] : item;
+                }
+            }
+            if (found != 0 && program->node_modes[found] == MODE_CONSTANT) result = program->node_constants[found] + 1;
+            else if (missing && !type_is_float(types, field_type)) result = constant_integer(c, int128_from_u64(0)) + 1;
+        }
+    }
+    return result;
+}
+
 static Operand check_value_selector(Checker *c, u32 node) {
     Source *s = c->source;
     Types *types = c->types;
@@ -146,6 +183,13 @@ static Operand check_value_selector(Checker *c, u32 node) {
                 program->node_constants[node] = (u32)extra;
                 result.mode = mode;
                 result.type = types->field_types[field];
+                // A field of a constant record whose value is a constant is
+                // a constant too, as WHOLE.pages / 2 in another constant.
+                u32 known = extra == 0 && kind == KIND_STRUCT ? constant_field(c, operand_node, type, field) : 0;
+                if (known != 0) {
+                    result.mode = MODE_CONSTANT;
+                    result.constant = known - 1;
+                }
             }
         }
     }
@@ -157,6 +201,20 @@ Operand check_implicit_selector(Checker *c, u32 node, u32 expected) {
     Source *s = c->source;
     Types *types = c->types;
     Operand result = invalid_operand();
+    if (expected != TYPE_INVALID && types->kinds[expected] == KIND_UNION) {
+        // A union with one enumeration among its variants, as Maybe(E): .Name
+        // is a member of it, as in Odin.
+        u32 found = TYPE_INVALID;
+        u32 count = 0;
+        for (u32 v = 0; v < types->field_counts[expected]; v++) {
+            u32 variant = types->field_types[types->field_firsts[expected] + v];
+            if (types->kinds[variant] == KIND_ENUM) {
+                found = variant;
+                count++;
+            }
+        }
+        if (count == 1) expected = found;
+    }
     if (expected == TYPE_INVALID || types->kinds[expected] != KIND_ENUM) {
         error_at(c, node, ".Name needs an enumeration type from its place");
     } else {
