@@ -231,15 +231,51 @@ static void intrinsics_create(Checker *c) {
             {"type_is_simd_vector", BUILTIN_TYPE_IS_SIMD_VECTOR},
             {"type_is_simple_compare", BUILTIN_TYPE_IS_SIMPLE_COMPARE},
             {"type_struct_has_implicit_padding", BUILTIN_TYPE_STRUCT_HAS_IMPLICIT_PADDING},
+            {"atomic_load", BUILTIN_ATOMIC_LOAD}, {"atomic_load_explicit", BUILTIN_ATOMIC_LOAD},
+            {"atomic_store", BUILTIN_ATOMIC_STORE}, {"atomic_store_explicit", BUILTIN_ATOMIC_STORE},
+            {"atomic_add", BUILTIN_ATOMIC_ADD}, {"atomic_add_explicit", BUILTIN_ATOMIC_ADD},
+            {"atomic_sub", BUILTIN_ATOMIC_SUBTRACT}, {"atomic_sub_explicit", BUILTIN_ATOMIC_SUBTRACT},
+            {"atomic_and", BUILTIN_ATOMIC_AND}, {"atomic_and_explicit", BUILTIN_ATOMIC_AND},
+            {"atomic_or", BUILTIN_ATOMIC_OR}, {"atomic_or_explicit", BUILTIN_ATOMIC_OR},
+            {"atomic_xor", BUILTIN_ATOMIC_XOR}, {"atomic_xor_explicit", BUILTIN_ATOMIC_XOR},
+            {"atomic_nand", BUILTIN_ATOMIC_NAND}, {"atomic_nand_explicit", BUILTIN_ATOMIC_NAND},
+            {"atomic_exchange", BUILTIN_ATOMIC_EXCHANGE}, {"atomic_exchange_explicit", BUILTIN_ATOMIC_EXCHANGE},
+            {"atomic_compare_exchange_strong", BUILTIN_ATOMIC_CAS}, {"atomic_compare_exchange_strong_explicit", BUILTIN_ATOMIC_CAS},
+            {"atomic_compare_exchange_weak", BUILTIN_ATOMIC_CAS}, {"atomic_compare_exchange_weak_explicit", BUILTIN_ATOMIC_CAS},
+            {"atomic_thread_fence", BUILTIN_ATOMIC_THREAD_FENCE}, {"atomic_signal_fence", BUILTIN_ATOMIC_SIGNAL_FENCE},
+            {"volatile_load", BUILTIN_VOLATILE_LOAD}, {"volatile_store", BUILTIN_VOLATILE_STORE},
+            {"read_cycle_counter", BUILTIN_READ_CYCLE_COUNTER}, {"x86_cpuid", BUILTIN_CPUID},
+            {"trap", BUILTIN_TRAP}, {"debug_trap", BUILTIN_DEBUG_TRAP},
         };
-        c->module_capacities[module] = 128;
-        c->module_slots[module] = ARENA_PUSH_ARRAY(c->arena, u32, 128);
+        c->module_capacities[module] = 256;
+        c->module_slots[module] = ARENA_PUSH_ARRAY(c->arena, u32, 256);
         for (u32 i = 0; i < COUNT_OF(intrinsics); i++) {
             u32 entity = entity_add(c, ENTITY_BUILTIN, text_of_c(intrinsics[i].name), 0);
             c->program->entities.states[entity] = ENTITY_RESOLVED;
             c->program->entities.procedures[entity] = intrinsics[i].builtin;
-            table_insert(c, c->module_slots[module], 128, entity);
+            table_insert(c, c->module_slots[module], 256, entity);
         }
+        // Atomic_Memory_Order: its values are the orders of ir.h.
+        static const char *const orders[] = {"Relaxed", "Consume", "Acquire", "Release", "Acq_Rel", "Seq_Cst"};
+        Types *types = c->types;
+        u32 order = type_new(types, KIND_ENUM);
+        types->names[order] = TEXT("Atomic_Memory_Order");
+        types->bases[order] = TYPE_INT;
+        types->sizes[order] = 8;
+        types->aligns[order] = 8;
+        types->flags[order] = TYPE_FLAG_SIGNED;
+        u32 first = types->field_count;
+        for (u32 i = 0; i < COUNT_OF(orders); i++) {
+            u32 f = type_field_add(types, text_of_c(orders[i]), order);
+            types->field_values[f] = int128_from_u64(i);
+        }
+        types->field_firsts[order] = first;
+        types->field_counts[order] = COUNT_OF(orders);
+        c->program->order_type = order;
+        u32 entity = entity_add(c, ENTITY_TYPE, types->names[order], 0);
+        c->program->entities.states[entity] = ENTITY_RESOLVED;
+        c->program->entities.types[entity] = order;
+        table_insert(c, c->module_slots[module], 256, entity);
     }
 }
 
@@ -731,7 +767,6 @@ void resolve_entity(Checker *c, u32 entity) {
     }
 }
 
-static void collect_file(Checker *c, u32 file);
 
 // Inserts a declaration in the scope of its source module. The table grows
 // at half full, because generated code adds declarations during the check.
@@ -771,35 +806,78 @@ bool insert_text(Checker *c, u32 tagged, Text *text) {
     return result;
 }
 
-// The inserts at the level of each file, in the order of the files: the
-// declarations of each one join its source module. A generated file can
-// insert more; its file comes later in the loop.
-static void inserts_at_file_level(Checker *c) {
+static void collect_list(Checker *c, u32 file, u32 list);
+
+// The lists of declarations at the level of the files: the root of each file,
+// then the branch of each when that holds, and the declarations of each
+// insert, in the order in which they come. Each list is collected, then its
+// whens and inserts add the lists after it.
+static void file_lists_push(Checker *c, u32 file, u32 list) {
+    u32_array_push(c->arena, &c->file_lists, file);
+    u32_array_push(c->arena, &c->file_lists, list);
+}
+
+static void file_level_expand(Checker *c, u32 file, u32 list) {
     Source *s = c->source;
-    for (u32 file = 0; file < s->file_count; file++) {
-        if (s->file_statements[file]) continue;
-        c->current_file = file;
-        u32 declarations = s->node_a[s->file_roots[file]];
-        for (u32 i = 0; i < list_count(s, declarations); i++) {
-            u32 node = list_items(s, declarations)[i];
-            Text text;
-            if (is_insert(s, node) && insert_text(c, s->node_a[node], &text)) {
-                u32 generated = source_add_generated(c->arena, s, s->token_starts[s->node_tokens[s->node_a[node]]], text, s->file_modules[file], false);
-                if (generated != FILE_MOST) {
-                    collect_file(c, generated);
-                    generated_imports(c, generated, file);
-                    c->current_file = file;
+    Constants *k = &c->program->constants;
+    c->current_file = file;
+    for (u32 i = 0; i < list_count(s, list); i++) {
+        u32 node = list_items(s, list)[i];
+        Text text;
+        if (s->node_kinds[node] == NODE_IF) {
+            // when: the branch that holds joins the source module. A chain
+            // of else when goes down its branches.
+            u32 at = node;
+            u32 chosen = 0;
+            bool done = false;
+            while (!done) {
+                u32 fields = s->node_a[at];
+                Operand condition = check_value_of_type(c, record_field(s, fields, 1), TYPE_BOOL, "the condition has the type");
+                u32 else_body = record_field(s, fields, 3);
+                done = true;
+                if (condition.mode != MODE_CONSTANT) {
+                    if (condition.mode != MODE_INVALID) error_at(c, record_field(s, fields, 1), "the condition of when is a constant");
+                } else if (k->integers[condition.constant].low != 0) {
+                    chosen = record_field(s, fields, 2);
+                } else if (else_body != 0 && s->node_kinds[else_body] == NODE_IF) {
+                    at = else_body;
+                    done = false;
+                } else {
+                    chosen = else_body;
                 }
             }
+            if (chosen != 0) {
+                collect_list(c, file, s->node_a[chosen]);
+                file_lists_push(c, file, s->node_a[chosen]);
+            }
+        } else if (is_insert(s, node) && insert_text(c, s->node_a[node], &text)) {
+            u32 generated = source_add_generated(c->arena, s, s->token_starts[s->node_tokens[s->node_a[node]]], text, s->file_modules[file], false);
+            if (generated != FILE_MOST) {
+                generated_imports(c, generated, file);
+                collect_list(c, generated, s->node_a[s->file_roots[generated]]);
+                file_lists_push(c, generated, s->node_a[s->file_roots[generated]]);
+            }
         }
+        c->current_file = file;
     }
 }
 
-static void collect_file(Checker *c, u32 file) {
+static void file_level(Checker *c) {
+    Source *s = c->source;
+    u32 initial = s->file_count;
+    for (u32 file = 0; file < initial; file++) {
+        c->file_import_firsts[file] = c->imports.count;
+        collect_list(c, file, s->node_a[s->file_roots[file]]);
+        c->file_import_counts[file] = c->imports.count - c->file_import_firsts[file];
+        file_lists_push(c, file, s->node_a[s->file_roots[file]]);
+    }
+    for (u32 i = 0; i < c->file_lists.count; i += 2) file_level_expand(c, c->file_lists.items[i], c->file_lists.items[i + 1]);
+}
+
+static void collect_list(Checker *c, u32 file, u32 declarations) {
     Source *s = c->source;
     u32 module = s->file_modules[file];
-    u32 declarations = s->node_a[s->file_roots[file]];
-    c->file_import_firsts[file] = c->imports.count;
+    bool root = declarations == s->node_a[s->file_roots[file]] && file < FILE_MOST && !s->file_statements[file];
     for (u32 i = 0; i < list_count(s, declarations); i++) {
         u32 node = list_items(s, declarations)[i];
         Node_Kind kind = (Node_Kind)s->node_kinds[node];
@@ -822,8 +900,8 @@ static void collect_file(Checker *c, u32 file) {
                 c->program->node_entities[name_node] = entity;
                 if (!module_insert(c, module, entity)) error_at(c, name_node, "a declaration of this source module has this name already");
             }
-        } else if (kind == NODE_IMPORT && s->node_b[node] == 0) {
-            error_at(c, node, "generated code imports nothing: import the source module in a file of the source");
+        } else if (kind == NODE_IMPORT && (s->node_b[node] == 0 || !root)) {
+            error_at(c, node, "an import comes at the level of a file of the source, outside when and generated code");
         } else if (kind == NODE_IMPORT) {
             // The name of the import: its own, or the last part of its path.
             u32 target = s->node_b[node] - 1;
@@ -845,10 +923,9 @@ static void collect_file(Checker *c, u32 file) {
             c->program->node_entities[node] = entity;
             u32_array_push(c->arena, &c->imports, entity);
         } else if (kind == NODE_IF) {
-            error_at(c, node, "when at the level of the file comes with the compile-time code of this compiler");
+            // A when: its branch is collected once the declarations of all files are.
         }
     }
-    c->file_import_counts[file] = c->imports.count - c->file_import_firsts[file];
 }
 
 bool check(Arena *arena, Program *program) {
@@ -932,8 +1009,7 @@ bool check(Arena *arena, Program *program) {
     data_create(arena, program);
     universe_create(c);
     intrinsics_create(c);
-    for (u32 file = 0; file < s->file_count; file++) collect_file(c, file);
-    inserts_at_file_level(c);
+    file_level(c);
     context_create(c);
     // Each declaration of the file, in the order of the source; each one
     // resolves the ones it reads first.
@@ -941,10 +1017,10 @@ bool check(Arena *arena, Program *program) {
         if (e->flags[entity] & ENTITY_GLOBAL) resolve_entity(c, entity);
     }
     // The directive statements of each file, as #assert.
-    for (u32 file = 0; file < s->file_count; file++) {
-        if (s->file_statements[file]) continue;
+    for (u32 at = 0; at < c->file_lists.count; at += 2) {
+        u32 file = c->file_lists.items[at];
         c->current_file = file;
-        u32 declarations = s->node_a[s->file_roots[file]];
+        u32 declarations = c->file_lists.items[at + 1];
         for (u32 i = 0; i < list_count(s, declarations); i++) {
             u32 node = list_items(s, declarations)[i];
             bool added = s->node_kinds[node] == NODE_EXPRESSION_STATEMENT && s->node_kinds[s->node_a[node]] == NODE_TAGGED &&

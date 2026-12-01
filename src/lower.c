@@ -542,7 +542,9 @@ static u32 call_result(Lowerer *l, u32 call, u32 callee_type, u32 i) {
     u32 first = types->field_firsts[callee_type] + types->field_counts[callee_type];
     u32 type = types->field_types[first + i];
     u32 result;
-    if (l->ir->b[call] != IR_NO_VALUE) {
+    // A call with a hidden pointer of its results; an intrinsic gives its results in registers.
+    bool is_call = l->ir->ops[call] == IR_CALL || l->ir->ops[call] == IR_CALL_INDIRECT;
+    if (is_call && l->ir->b[call] != IR_NO_VALUE) {
         u64 offsets[256];
         u32 align;
         results_layout(types, callee_type, offsets, &align);
@@ -1311,6 +1313,61 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
         break;
     case BUILTIN_CONTEXT_DEFAULT:
         result = data_address(l, SECTION_RODATA, l->program->context_default_offset);
+        break;
+    case BUILTIN_ATOMIC_LOAD:
+    case BUILTIN_VOLATILE_LOAD: {
+        // A load of its width is atomic on x86-64, and acquires.
+        u32 address = lower_expression(l, items[0]);
+        result = emit(l, IR_LOAD, node_ir_type(l, node), address, IR_NO_VALUE, IR_NO_VALUE);
+        break;
+    }
+    case BUILTIN_VOLATILE_STORE: {
+        u32 address = lower_expression(l, items[0]);
+        u32 value = lower_expression(l, items[1]);
+        emit(l, IR_STORE, IR_VOID, address, value, IR_NO_VALUE);
+        break;
+    }
+    case BUILTIN_ATOMIC_STORE: case BUILTIN_ATOMIC_ADD: case BUILTIN_ATOMIC_SUBTRACT: case BUILTIN_ATOMIC_AND:
+    case BUILTIN_ATOMIC_OR: case BUILTIN_ATOMIC_XOR: case BUILTIN_ATOMIC_NAND: case BUILTIN_ATOMIC_EXCHANGE:
+    case BUILTIN_ATOMIC_CAS: {
+        static const u8 kinds[] = {ATOMIC_STORE, ATOMIC_ADD, ATOMIC_SUBTRACT, ATOMIC_AND, ATOMIC_OR, ATOMIC_XOR, ATOMIC_NAND, ATOMIC_EXCHANGE, ATOMIC_CAS};
+        u32 kind = kinds[builtin - BUILTIN_ATOMIC_STORE];
+        u32 order_index = kind == ATOMIC_CAS ? 3 : 2;
+        u32 order = order_index < count ? (u32)l->program->constants.integers[l->program->node_constants[items[order_index]]].low : ORDER_SEQUENTIAL;
+        u32 element = l->types->elements[l->program->node_types[items[0]]];
+        Ir_Type type = ir_type_of(l->types, element);
+        u32 address = lower_expression(l, items[0]);
+        u32 value = lower_expression(l, items[1]);
+        u32 replacement = kind == ATOMIC_CAS ? lower_expression(l, items[2]) : IR_NO_VALUE;
+        result = emit(l, IR_ATOMIC, kind == ATOMIC_STORE ? IR_VOID : type, address, value, replacement);
+        l->ir->b2[result] = (u8)(kind | (order << 4));
+        // The value of the type of the operation for a store too: the width.
+        if (kind == ATOMIC_STORE) l->ir->types[result] = (u8)type;
+        break;
+    }
+    case BUILTIN_ATOMIC_THREAD_FENCE: {
+        u32 order = (u32)l->program->constants.integers[l->program->node_constants[items[0]]].low;
+        u32 fence = emit(l, IR_FENCE, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+        l->ir->b2[fence] = (u8)order;
+        break;
+    }
+    case BUILTIN_ATOMIC_SIGNAL_FENCE:
+        // A fence for the compiler only: this compiler moves no access.
+        break;
+    case BUILTIN_READ_CYCLE_COUNTER:
+        result = emit(l, IR_CYCLES, IR_64, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+        break;
+    case BUILTIN_CPUID: {
+        u32 leaf = lower_expression(l, items[0]);
+        u32 subleaf = lower_expression(l, items[1]);
+        result = emit(l, IR_CPUID, IR_U32, leaf, subleaf, IR_NO_VALUE);
+        break;
+    }
+    case BUILTIN_TRAP:
+        emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+        break;
+    case BUILTIN_DEBUG_TRAP:
+        emit(l, IR_BREAKPOINT, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
         break;
     case BUILTIN_CARD: {
         // The count of set bits, by the halves of each width (no popcnt).
@@ -2367,7 +2424,7 @@ static void lower_finish(Ir *ir) {
         bool b_is_value = op != IR_BRANCH && op != IR_RESULT && op != IR_CALL && op != IR_RETURN;
         if (a_is_value && ir->a[v] != IR_NO_VALUE) ir->a[v] = ir_resolve(ir, ir->a[v]);
         if (b_is_value && ir->b[v] != IR_NO_VALUE) ir->b[v] = ir_resolve(ir, ir->b[v]);
-        if (op == IR_SELECT) ir->c[v] = ir_resolve(ir, ir->c[v]);
+        if (op == IR_SELECT || (op == IR_ATOMIC && ir->c[v] != IR_NO_VALUE)) ir->c[v] = ir_resolve(ir, ir->c[v]);
         if (op == IR_PHI || op == IR_CALL || op == IR_RETURN || op == IR_CALL_INDIRECT) {
             u32 list = ir->c[v];
             if (list != IR_NO_VALUE) {

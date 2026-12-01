@@ -389,6 +389,36 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
             }
             case IR_TRAP: fault(in, "a trap: an assert, a panic or an unreachable", procedure); break;
             case IR_CONTEXT: values[v] = (i64)in->context; break;
+            case IR_ATOMIC: {
+                // One thread: an atomic is its plain operation.
+                u32 kind = ir->b2[v] & 15;
+                u64 size = type_size(type);
+                u8 *at = memory_at(in, (u64)x, size, true, procedure);
+                if (at != NULL) {
+                    u64 raw = 0;
+                    memcpy(&raw, at, size);
+                    i64 old = canonical(type, (i64)raw);
+                    i64 next = y;
+                    switch (kind) {
+                    case ATOMIC_ADD: next = (i64)((u64)old + (u64)y); break;
+                    case ATOMIC_SUBTRACT: next = (i64)((u64)old - (u64)y); break;
+                    case ATOMIC_AND: next = old & y; break;
+                    case ATOMIC_OR: next = old | y; break;
+                    case ATOMIC_XOR: next = old ^ y; break;
+                    case ATOMIC_NAND: next = ~(old & y); break;
+                    case ATOMIC_CAS: next = old == y ? values[ir->c[v]] : old; break;
+                    default: break;
+                    }
+                    if (kind == ATOMIC_CAS) more[(u64)v * 3] = old == y ? 1 : 0;
+                    memcpy(at, &next, size);
+                    values[v] = old;
+                }
+                break;
+            }
+            case IR_FENCE: break;
+            case IR_CYCLES: fault(in, "read_cycle_counter at compile time: the output must not depend on the time", procedure); break;
+            case IR_CPUID: fault(in, "x86_cpuid at compile time: the output must not depend on the host", procedure); break;
+            case IR_BREAKPOINT: fault(in, "a debug trap", procedure); break;
             case IR_SET_CONTEXT: in->context = (u64)x; break;
             }
         }

@@ -77,6 +77,24 @@ typedef enum Builtin {
     BUILTIN_TYPE_IS_SIMD_VECTOR,
     BUILTIN_TYPE_IS_SIMPLE_COMPARE,
     BUILTIN_TYPE_STRUCT_HAS_IMPLICIT_PADDING,
+    BUILTIN_ATOMIC_LOAD,
+    BUILTIN_ATOMIC_STORE,
+    BUILTIN_ATOMIC_ADD,
+    BUILTIN_ATOMIC_SUBTRACT,
+    BUILTIN_ATOMIC_AND,
+    BUILTIN_ATOMIC_OR,
+    BUILTIN_ATOMIC_XOR,
+    BUILTIN_ATOMIC_NAND,
+    BUILTIN_ATOMIC_EXCHANGE,
+    BUILTIN_ATOMIC_CAS,
+    BUILTIN_ATOMIC_THREAD_FENCE,
+    BUILTIN_ATOMIC_SIGNAL_FENCE,
+    BUILTIN_VOLATILE_LOAD,
+    BUILTIN_VOLATILE_STORE,
+    BUILTIN_READ_CYCLE_COUNTER,
+    BUILTIN_CPUID,
+    BUILTIN_TRAP,
+    BUILTIN_DEBUG_TRAP,
 } Builtin;
 
 typedef struct Entities {
@@ -158,6 +176,7 @@ typedef struct Program {
     // gives (pairs: field, node of the value), and the offset of its default
     // value in rodata.
     u32 context_type;
+    u32 order_type;   // Atomic_Memory_Order of base:intrinsics
     U32_Array context_defaults;
     u64 context_default_offset;
     // For each procedure: the node + 1 of its first read of the context

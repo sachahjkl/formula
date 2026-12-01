@@ -28,6 +28,7 @@ typedef struct Checker {
     u32 **module_slots;
     u32 *module_capacities;
     u32 *module_counts;
+    U32_Array file_lists;   // pairs: file, list of declarations at the level of the file
     u32 *universe_slots;
     u32 universe_capacity;
     U32_Array imports;      // the import entities, by file in order

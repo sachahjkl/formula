@@ -607,6 +607,82 @@ static void emit_float(Generator *g, u32 v) {
     }
 }
 
+// An instruction on the memory at r10 with a register, of the width of the
+// type: 66 for 16 bits, REX.W for 64; the opcode of 8 bits, plus 1 for the others.
+static void atomic_memory(Emitter *e, Ir_Type type, bool lock, bool two_byte, u8 opcode, u8 reg) {
+    u32 size = type == IR_S8 || type == IR_U8 ? 1 : type == IR_S16 || type == IR_U16 ? 2 : type == IR_S32 || type == IR_U32 ? 4 : 8;
+    if (lock) emit(e, 0xF0);
+    if (size == 2) emit(e, 0x66);
+    rex(e, size == 8, reg, 0, R10, size == 1 && reg >= 4);
+    if (two_byte) emit(e, 0x0F);
+    emit(e, size == 1 ? opcode : (u8)(opcode + 1));
+    memory_operand(e, reg, R10, 0);
+}
+
+static void emit_atomic(Generator *g, u32 v) {
+    Ir *ir = g->ir;
+    Emitter *e = g->e;
+    Ir_Type type = (Ir_Type)ir->types[v];
+    u32 kind = ir->b2[v] & 15;
+    u32 order = ir->b2[v] >> 4;
+    load_value(g, R10, ir->a[v]);
+    if (kind == ATOMIC_CAS) {
+        // lock cmpxchg: rax holds the expected value and gets the old one; dl the success.
+        load_value(g, RAX, ir->b[v]);
+        load_value(g, RCX, ir->c[v]);
+        atomic_memory(e, type, true, true, 0xB0, RCX);
+        emit(e, 0x0F); emit(e, 0x94); emit(e, 0xC2); // sete dl
+        emit(e, 0x0F); emit(e, 0xB6); emit(e, 0xD2); // movzx edx, dl
+        canonical(e, RAX, type);
+        store_value(g, v, RAX);
+    } else {
+        load_value(g, R11, ir->b[v]);
+        move(e, RCX, R11);
+        switch (kind) {
+        case ATOMIC_STORE:
+            // A store of sequential order is an xchg; the others are a plain store.
+            if (order == ORDER_SEQUENTIAL) atomic_memory(e, type, false, false, 0x86, RCX);
+            else atomic_memory(e, type, false, false, 0x88, RCX);
+            break;
+        case ATOMIC_ADD:
+        case ATOMIC_SUBTRACT:
+            if (kind == ATOMIC_SUBTRACT) {
+                rex(e, true, 0, 0, RCX, false);
+                emit(e, 0xF7);
+                emit(e, (u8)(0xC0 | (3 << 3) | (RCX & 7))); // neg rcx
+            }
+            atomic_memory(e, type, true, true, 0xC0, RCX);
+            canonical(e, RCX, type);
+            store_value(g, v, RCX);
+            break;
+        case ATOMIC_EXCHANGE:
+            atomic_memory(e, type, false, false, 0x86, RCX);
+            canonical(e, RCX, type);
+            store_value(g, v, RCX);
+            break;
+        default: {
+            // and, or, xor, nand: a loop of lock cmpxchg from the value in memory.
+            atomic_memory(e, type, false, false, 0x8A, RAX);
+            u32 retry = code_offset(e);
+            move(e, RCX, RAX);
+            u8 opcode = kind == ATOMIC_OR ? 0x09 : kind == ATOMIC_XOR ? 0x31 : 0x21;
+            register_register(e, opcode, RCX, R11);
+            if (kind == ATOMIC_NAND) {
+                rex(e, true, 0, 0, RCX, false);
+                emit(e, 0xF7);
+                emit(e, (u8)(0xC0 | (2 << 3) | (RCX & 7))); // not rcx
+            }
+            atomic_memory(e, type, true, true, 0xB0, RCX);
+            emit(e, 0x75);
+            emit(e, (u8)(retry - (code_offset(e) + 1)));
+            canonical(e, RAX, type);
+            store_value(g, v, RAX);
+            break;
+        }
+        }
+    }
+}
+
 static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     Ir *ir = g->ir;
     Emitter *e = g->e;
@@ -630,6 +706,36 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         break;
     case IR_CONTEXT:
         store_value(g, v, R15);
+        break;
+    case IR_ATOMIC:
+        emit_atomic(g, v);
+        break;
+    case IR_FENCE:
+        if (ir->b2[v] == ORDER_SEQUENTIAL) {
+            emit(e, 0x0F); emit(e, 0xAE); emit(e, 0xF0); // mfence
+        }
+        break;
+    case IR_CYCLES:
+        emit(e, 0x0F); emit(e, 0x31);                              // rdtsc
+        emit(e, 0x48); emit(e, 0xC1); emit(e, 0xE2); emit(e, 32);  // shl rdx, 32
+        register_register(e, 0x09, RAX, RDX);
+        store_value(g, v, RAX);
+        break;
+    case IR_CPUID:
+        // rbx holds values: cpuid writes it, so it is saved. The results go to
+        // rax, rdx, rcx and r10, the registers that IR_RESULT reads.
+        load_value(g, RAX, ir->a[v]);
+        load_value(g, RCX, ir->b[v]);
+        emit(e, 0x53);                                  // push rbx
+        emit(e, 0x0F); emit(e, 0xA2);                   // cpuid
+        emit(e, 0x41); emit(e, 0x89); emit(e, 0xD2);    // mov r10d, edx
+        emit(e, 0x89); emit(e, 0xDA);                   // mov edx, ebx
+        emit(e, 0x5B);                                  // pop rbx
+        canonical(e, RAX, IR_U32);
+        store_value(g, v, RAX);
+        break;
+    case IR_BREAKPOINT:
+        emit(e, 0xCC);
         break;
     case IR_SET_CONTEXT:
         load_value(g, R15, ir->a[v]);
@@ -955,7 +1061,8 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
 static bool has_location(Ir *ir, u32 v) {
     Ir_Op op = (Ir_Op)ir->ops[v];
     return op != IR_NOP && op != IR_CONSTANT && op != IR_SLOT && op != IR_DATA && op != IR_PROCEDURE && op != IR_STORE && op != IR_JUMP &&
-           op != IR_BRANCH && op != IR_RETURN && op != IR_TRAP && op != IR_COPY && op != IR_ZERO && op != IR_BOUNDS && op != IR_SET_CONTEXT;
+           op != IR_BRANCH && op != IR_RETURN && op != IR_TRAP && op != IR_COPY && op != IR_ZERO && op != IR_BOUNDS && op != IR_SET_CONTEXT &&
+           op != IR_FENCE && op != IR_BREAKPOINT;
 }
 
 // Calls f for each value operand of the instruction.
@@ -973,8 +1080,9 @@ static bool has_location(Ir *ir, u32 v) {
         case IR_NEGATE: case IR_NOT: case IR_CONVERT: case IR_LOAD: case IR_BRANCH: case IR_ZERO:      \
         case IR_SET_CONTEXT:                                                                           \
             operands_[0] = (ir)->a[v]; break;                                                          \
-        case IR_SELECT:                                                                                \
+        case IR_SELECT: case IR_ATOMIC:                                                                \
             operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; operands_[2] = (ir)->c[v]; break;    \
+        case IR_CPUID: operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; break;                     \
         case IR_RESULT: operands_[0] = (ir)->a[v]; break;                                              \
         case IR_CALL: case IR_RETURN: list_ = (ir)->c[v]; break;                                       \
         case IR_CALL_INDIRECT: operands_[0] = (ir)->a[v]; list_ = (ir)->c[v]; break;                    \

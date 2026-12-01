@@ -612,7 +612,7 @@ static bool terminates(Checker *c, u32 node) {
                 Entities *e = &c->program->entities;
                 if (c->program->node_modes[callee] == MODE_BUILTIN) {
                     Builtin builtin = (Builtin)e->procedures[entity];
-                    result = builtin == BUILTIN_PANIC || builtin == BUILTIN_UNREACHABLE;
+                    result = builtin == BUILTIN_PANIC || builtin == BUILTIN_UNREACHABLE || builtin == BUILTIN_TRAP;
                 } else {
                     u32 type = c->program->node_types[callee];
                     result = types->kinds[type] == KIND_PROCEDURE && (types->flags[type] & TYPE_FLAG_DIVERGING);

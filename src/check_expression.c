@@ -865,6 +865,141 @@ static Operand check_conversion(Checker *c, u32 node, u32 type, u32 value_node, 
     return result;
 }
 
+// The type that an atomic reaches through its pointer: an integer, a
+// boolean, an enumeration or a pointer, of 1, 2, 4 or 8 bytes.
+static u32 atomic_target(Checker *c, u32 node, u32 pointer_node) {
+    Types *types = c->types;
+    Operand pointer = check_expression(c, pointer_node, TYPE_INVALID);
+    u32 result = TYPE_INVALID;
+    if (pointer.mode != MODE_INVALID) {
+        u32 type = pointer.type;
+        Type_Kind kind = (Type_Kind)types->kinds[type];
+        if (kind != KIND_POINTER && kind != KIND_MULTI_POINTER) {
+            error_with_type(c, pointer_node, "an atomic takes a pointer, not", type);
+        } else {
+            u32 element = types->elements[type];
+            Type_Kind element_kind = (Type_Kind)types->kinds[element];
+            u64 size = types->sizes[element];
+            bool scalar = element_kind == KIND_INTEGER || element_kind == KIND_BOOLEAN || element_kind == KIND_ENUM || element_kind == KIND_POINTER ||
+                          element_kind == KIND_MULTI_POINTER || element_kind == KIND_RAWPTR;
+            if (!scalar || (size != 1 && size != 2 && size != 4 && size != 8)) error_with_type(c, node, "an atomic reaches an integer, a boolean, an enumeration or a pointer, not", element);
+            else result = element;
+        }
+    }
+    return result;
+}
+
+// The orders of an _explicit form: constants of Atomic_Memory_Order.
+static void atomic_orders(Checker *c, u32 *items, u32 from, u32 count) {
+    for (u32 i = from; i < count; i++) {
+        Operand order = check_value_of_type(c, items[i], c->program->order_type, "the order has the type");
+        if (order.mode != MODE_CONSTANT && order.mode != MODE_INVALID) error_at(c, items[i], "the order of an atomic is a constant");
+    }
+}
+
+// A procedure type for a built-in with several results, so the lowering of
+// a, b := built_in(...) finds them as for a call.
+static u32 results_type(Checker *c, const u32 *results, u32 count) {
+    Types *types = c->types;
+    u32 first = types->field_count;
+    for (u32 i = 0; i < count; i++) type_field_add(types, (Text){NULL, 0}, results[i]);
+    u32 result = type_procedure(types, first, 0, count, 0, CALL_FORM_DEFAULT);
+    return result;
+}
+
+static Operand check_intrinsic(Checker *c, u32 node, Builtin builtin) {
+    Source *s = c->source;
+    u32 arguments = s->node_b[node];
+    u32 count = list_count(s, arguments);
+    u32 *items = list_items(s, arguments);
+    Operand result = invalid();
+    switch (builtin) {
+    case BUILTIN_ATOMIC_LOAD:
+    case BUILTIN_VOLATILE_LOAD: {
+        if (count < 1 || count > (builtin == BUILTIN_ATOMIC_LOAD ? 2u : 1u)) {
+            error_at(c, node, "this load takes a pointer, and an order for the explicit form");
+        } else {
+            u32 type = atomic_target(c, node, items[0]);
+            atomic_orders(c, items, 1, count);
+            if (type != TYPE_INVALID) result = value_operand(type);
+        }
+        break;
+    }
+    case BUILTIN_ATOMIC_STORE:
+    case BUILTIN_VOLATILE_STORE:
+    case BUILTIN_ATOMIC_ADD:
+    case BUILTIN_ATOMIC_SUBTRACT:
+    case BUILTIN_ATOMIC_AND:
+    case BUILTIN_ATOMIC_OR:
+    case BUILTIN_ATOMIC_XOR:
+    case BUILTIN_ATOMIC_NAND:
+    case BUILTIN_ATOMIC_EXCHANGE: {
+        u32 most = builtin == BUILTIN_VOLATILE_STORE ? 2 : 3;
+        if (count < 2 || count > most) {
+            error_at(c, node, "this atomic takes a pointer and a value, and an order for the explicit form");
+        } else {
+            u32 type = atomic_target(c, node, items[0]);
+            if (type != TYPE_INVALID) check_value_of_type(c, items[1], type, "the value has the type");
+            atomic_orders(c, items, 2, count);
+            bool stores = builtin == BUILTIN_ATOMIC_STORE || builtin == BUILTIN_VOLATILE_STORE;
+            bool arithmetic = builtin != BUILTIN_ATOMIC_EXCHANGE && !stores;
+            if (type != TYPE_INVALID && arithmetic && c->types->kinds[type] != KIND_INTEGER) {
+                error_with_type(c, node, "this atomic changes an integer, not", type);
+            } else if (type != TYPE_INVALID) {
+                result = stores ? (Operand){MODE_NO_VALUE, TYPE_VOID, 0} : value_operand(type);
+            }
+        }
+        break;
+    }
+    case BUILTIN_ATOMIC_CAS: {
+        if (count < 3 || count > 5) {
+            error_at(c, node, "a compare and exchange takes a pointer, the expected value and the new value, and two orders for the explicit form");
+        } else {
+            u32 type = atomic_target(c, node, items[0]);
+            if (type != TYPE_INVALID) {
+                check_value_of_type(c, items[1], type, "the expected value has the type");
+                check_value_of_type(c, items[2], type, "the new value has the type");
+                u32 results[2] = {type, TYPE_BOOL};
+                c->program->node_types[s->node_a[node]] = results_type(c, results, 2);
+                result = value_operand(type_tuple(c->types, c->types->field_firsts[c->program->node_types[s->node_a[node]]], 2));
+            }
+            atomic_orders(c, items, 3, count);
+        }
+        break;
+    }
+    case BUILTIN_ATOMIC_THREAD_FENCE:
+    case BUILTIN_ATOMIC_SIGNAL_FENCE:
+        if (count != 1) error_at(c, node, "a fence takes an order");
+        else atomic_orders(c, items, 0, 1);
+        result = (Operand){MODE_NO_VALUE, TYPE_VOID, 0};
+        break;
+    case BUILTIN_READ_CYCLE_COUNTER:
+        if (count != 0) error_at(c, node, "read_cycle_counter takes no argument");
+        result = value_operand(TYPE_I64);
+        break;
+    case BUILTIN_CPUID: {
+        if (count != 2) {
+            error_at(c, node, "x86_cpuid takes the leaf and the subleaf");
+        } else {
+            check_value_of_type(c, items[0], TYPE_U32, "the leaf has the type");
+            check_value_of_type(c, items[1], TYPE_U32, "the subleaf has the type");
+            u32 results[4] = {TYPE_U32, TYPE_U32, TYPE_U32, TYPE_U32};
+            c->program->node_types[s->node_a[node]] = results_type(c, results, 4);
+            result = value_operand(type_tuple(c->types, c->types->field_firsts[c->program->node_types[s->node_a[node]]], 4));
+        }
+        break;
+    }
+    case BUILTIN_TRAP:
+    case BUILTIN_DEBUG_TRAP:
+        if (count != 0) error_at(c, node, "a trap takes no argument");
+        result = (Operand){MODE_NO_VALUE, TYPE_VOID, 0};
+        break;
+    default:
+        break;
+    }
+    return result;
+}
+
 static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected) {
     Source *s = c->source;
     Types *types = c->types;
@@ -874,6 +1009,13 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
     u32 *items = list_items(s, arguments);
     Operand result = invalid();
     switch (builtin) {
+    case BUILTIN_ATOMIC_LOAD: case BUILTIN_ATOMIC_STORE: case BUILTIN_ATOMIC_ADD: case BUILTIN_ATOMIC_SUBTRACT:
+    case BUILTIN_ATOMIC_AND: case BUILTIN_ATOMIC_OR: case BUILTIN_ATOMIC_XOR: case BUILTIN_ATOMIC_NAND:
+    case BUILTIN_ATOMIC_EXCHANGE: case BUILTIN_ATOMIC_CAS: case BUILTIN_ATOMIC_THREAD_FENCE: case BUILTIN_ATOMIC_SIGNAL_FENCE:
+    case BUILTIN_VOLATILE_LOAD: case BUILTIN_VOLATILE_STORE: case BUILTIN_READ_CYCLE_COUNTER: case BUILTIN_CPUID:
+    case BUILTIN_TRAP: case BUILTIN_DEBUG_TRAP:
+        result = check_intrinsic(c, node, builtin);
+        break;
     case BUILTIN_SIZE_OF:
     case BUILTIN_ALIGN_OF: {
         if (count != 1) {

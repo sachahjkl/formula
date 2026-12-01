@@ -54,7 +54,28 @@ typedef enum Ir_Op {
     IR_CALL_INDIRECT, // a: the address of the procedure; b: the slot of the results or IR_NO_VALUE; c: list of arguments
     IR_CONTEXT,       // the address of the current context, from r15
     IR_SET_CONTEXT,   // a: the address of the new context, to r15
+    IR_ATOMIC,        // a: the address; b: the value or the expected value; c: the new value of a CAS; b2: kind | order << 4
+    IR_FENCE,         // b2: the order
+    IR_CYCLES,        // rdtsc
+    IR_CPUID,         // a: eax; b: ecx; the results eax, ebx, ecx, edx
+    IR_BREAKPOINT,    // int3
 } Ir_Op;
+
+// The kinds of IR_ATOMIC. Each one but STORE gives the value before it.
+typedef enum Atomic_Kind {
+    ATOMIC_STORE = 0,
+    ATOMIC_ADD,
+    ATOMIC_SUBTRACT,
+    ATOMIC_AND,
+    ATOMIC_OR,
+    ATOMIC_XOR,
+    ATOMIC_NAND,
+    ATOMIC_EXCHANGE,
+    ATOMIC_CAS,       // the old value, and its result 1: whether it held the expected value
+} Atomic_Kind;
+
+// The orders of Atomic_Memory_Order, as their values.
+enum { ORDER_RELAXED = 0, ORDER_CONSUME, ORDER_ACQUIRE, ORDER_RELEASE, ORDER_ACQUIRE_RELEASE, ORDER_SEQUENTIAL };
 
 #define IR_NO_VALUE 0xFFFFFFFFu
 
