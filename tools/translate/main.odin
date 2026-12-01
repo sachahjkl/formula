@@ -10,6 +10,7 @@ import "core:odin/ast"
 import "core:odin/parser"
 import "core:odin/tokenizer"
 import "core:os"
+import "core:path/filepath"
 import "core:reflect"
 import "core:slice"
 import "core:strings"
@@ -800,10 +801,15 @@ convert :: proc(root: string, output: string) {
 				os.exit(1)
 			}
 			written += 1
-			// The files that its #load names, inside its folder, at the same place.
+			// The files that its #load names, at the same place from the
+			// translated file: a path with ".." keeps inside the root of modus.
 			source_folder, _ := os.split_path(fullpath)
 			for name in loads {
-				if strings.contains(name, "..") || strings.has_prefix(name, "/") {
+				if strings.has_prefix(name, "/") {
+					continue
+				}
+				resolved, _ := filepath.abs(fmt.tprintf("%s/%s", source_folder, name), context.temp_allocator)
+				if !strings.has_prefix(resolved, root) {
 					continue
 				}
 				bytes, read_error := os.read_entire_file(fmt.tprintf("%s/%s", source_folder, name), context.allocator)

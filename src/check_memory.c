@@ -278,7 +278,7 @@ Operand check_index(Checker *c, u32 node) {
                 if (int128_is_negative(v) || v.high != 0 || v.low >= types->counts[type]) error_at(c, s->node_b[node], "this index is past the end of the array");
             }
             // An index that the code checks: its failure reads the context.
-            if ((index.mode != MODE_CONSTANT || !counted) && kind != KIND_MULTI_POINTER) assertion_context(c, node);
+            if ((index.mode != MODE_CONSTANT || !counted) && kind != KIND_MULTI_POINTER && !c->bounds_off) assertion_context(c, node);
             result.mode = mode;
             result.type = element;
         }
@@ -499,7 +499,7 @@ Operand check_slice(Checker *c, u32 node) {
             }
         }
     }
-    if (result.mode != MODE_INVALID && types->kinds[result.type] != KIND_MULTI_POINTER) assertion_context(c, node);
+    if (result.mode != MODE_INVALID && types->kinds[result.type] != KIND_MULTI_POINTER && !c->bounds_off) assertion_context(c, node);
     record(c, node, result);
     return result;
 }

@@ -2825,8 +2825,8 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
             u32 place = place_type(c);
             if (place != TYPE_INVALID) result = value_operand(place);
         } else if (text_equal(name, TEXT("load"))) {
-            // #load("name"): the bytes of a file of the folder of the source
-            // module, as a constant string; #load("name", []T): the same
+            // #load("name"): the bytes of a file, from the folder of the
+            // file, as a constant string; #load("name", []T): the same
             // bytes as a slice of T, as in Odin.
             u32 arguments = s->node_a[node];
             u32 count = arguments != 0 ? list_count(s, arguments) : 0;
@@ -2843,7 +2843,7 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
                     if (bytes.count % size != 0) error_with_type(c, node, "the file is not a whole count of elements of", c->types->elements[slice]);
                     else result = constant_operand(count == 2 ? slice : TYPE_UNTYPED_STRING, constant_string(c, bytes));
                 } else {
-                    error_at(c, node, "#load cannot read this file of the folder of the source module");
+                    error_at(c, node, "#load cannot read this file: its path is from the folder of the file");
                 }
             }
         } else if (text_equal(name, TEXT("line")) || text_equal(name, TEXT("file")) || text_equal(name, TEXT("procedure"))) {

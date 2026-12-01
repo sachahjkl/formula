@@ -207,6 +207,8 @@ void compares_sink(Ir *ir);
 void addresses_fold(Ir *ir);
 // The calls of small procedures, replaced by copies of their IR.
 void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece);
+// The release mode: Program.procedure_call_counts, before the first inlining.
+void call_counts_compute(Program *program, Arena *arena);
 // Each pass of the release mode, in its order: the backend and "formula ir" see the same IR.
 void optimize_release(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece);
 

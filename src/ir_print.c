@@ -25,6 +25,7 @@ void ir_print(Arena *arena, Program *program, u32 procedure, Output *out) {
     Ir ir;
     lower(arena, program, procedure, &ir, NULL);
     if (program->source.options != NULL && program->source.options->release) {
+        if (program->procedure_call_counts == NULL) call_counts_compute(program, arena);
         optimize_release(&ir, program, procedure, arena, NULL);
     }
     output_text(out, procedure_name(program, procedure));

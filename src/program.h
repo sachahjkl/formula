@@ -311,6 +311,10 @@ typedef struct Program {
     u32 *procedure_context_uses;
     u8 *procedure_context_pushes;
     U32_Array context_calls;   // three words each: caller, callee, node of the call
+    // The release mode: for each procedure, its direct calls in the program,
+    // from context_calls (a call inside a push_context is not there). NULL
+    // until the code: the inlining copies a procedure called once.
+    u32 *procedure_call_counts;
 
     // The machine code of all procedures, one after the other.
     u8 *code;

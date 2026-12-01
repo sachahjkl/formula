@@ -554,16 +554,14 @@ u32 source_add_generated(Arena *arena, Source *source, u32 origin_offset, Text t
     return result;
 }
 
+// A file that #load names: a path from the folder of the file, ".." allowed,
+// as in Odin (src/md/features/metaprogramming.md, "The files of the inputs").
 bool source_read_input(Arena *arena, Source *source, u32 file, Text name, Text *bytes) {
-    bool inside = name.count > 0 && name.bytes[0] != '/';
-    for (u64 i = 0; i + 1 < name.count && inside; i++) {
-        if (name.bytes[i] == '.' && name.bytes[i + 1] == '.') inside = false;
-    }
     bool result = false;
-    if (inside) {
-        Text base = source->module_paths[source->file_modules[file]];
-        if (ends_with(base, TEXT(".fm"))) base = folder_of(base);
-        result = system_file_read(arena, path_join(arena, base, name), bytes);
+    if (name.count > 0 && name.bytes[0] != '/') {
+        Text base = folder_of(source->file_paths[file]);
+        Text joined = path_join(arena, base, name);
+        result = system_file_read(arena, path_normalize(arena, joined), bytes);
     }
     return result;
 }

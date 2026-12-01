@@ -915,7 +915,16 @@ void check_statement(Checker *c, u32 node) {
         break;
     case NODE_RETURN: check_return(c, node); break;
     case NODE_BRANCH: check_branch(c, node); break;
-    case NODE_TAGGED: check_statement(c, s->node_a[node]); break;
+    case NODE_TAGGED: {
+        // #no_bounds_check and #bounds_check hold for their statement, as in the lowering.
+        Text name = token_text(s, s->node_tokens[node]);
+        bool saved = c->bounds_off;
+        if (text_equal(name, TEXT("no_bounds_check"))) c->bounds_off = true;
+        if (text_equal(name, TEXT("bounds_check"))) c->bounds_off = false;
+        check_statement(c, s->node_a[node]);
+        c->bounds_off = saved;
+        break;
+    }
     case NODE_USING: check_using(c, node); break;
     case NODE_PUSH_CONTEXT: check_push_context(c, node); break;
     default: error_at(c, node, "this statement comes with a later layer of the compiler"); break;
@@ -950,6 +959,7 @@ static void check_body(Checker *c, u32 procedure) {
     u32 saved_target_first = c->target_first;
     u32 saved_defer_depth = c->defer_depth;
     u32 saved_push_depth = c->push_depth;
+    bool saved_bounds_off = c->bounds_off;
     u32 saved_file = c->current_file;
     u32 mark = c->local_count;
     c->procedure = procedure;
@@ -959,6 +969,7 @@ static void check_body(Checker *c, u32 procedure) {
     c->target_first = c->target_count;
     c->defer_depth = 0;
     c->push_depth = 0;
+    c->bounds_off = false;
     scope_open(c);
     program->procedure_entity_firsts[procedure] = c->speculative ? c->entity_next : program->entities.count;
 
@@ -966,6 +977,10 @@ static void check_body(Checker *c, u32 procedure) {
     c->current_file = file_of_node(s, node);
     u32 type_node = s->node_a[node];
     u32 body = record_field(s, s->node_b[node], 0);
+    u32 tags = record_field(s, s->node_b[node], 1);
+    for (u32 i = 0; i < list_count(s, tags); i++) {
+        if (text_equal(token_text(s, s->node_tokens[list_items(s, tags)[i]]), TEXT("no_bounds_check"))) c->bounds_off = true;
+    }
     u32 type = c->procedure_type;
     u32 first = types->field_firsts[type];
     u32 count = types->field_counts[type] + types->result_counts[type];
@@ -995,5 +1010,6 @@ static void check_body(Checker *c, u32 procedure) {
     c->target_first = saved_target_first;
     c->defer_depth = saved_defer_depth;
     c->push_depth = saved_push_depth;
+    c->bounds_off = saved_bounds_off;
     c->current_file = saved_file;
 }

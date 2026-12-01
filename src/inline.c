@@ -4,6 +4,13 @@
 #include "ir.h"
 
 #define INLINE_SIZE_MOST 24
+// The rounds of calls in copies, and the values that inlining may add to a
+// procedure past 4 times its own count.
+#define INLINE_DEPTH_MOST 3
+#define INLINE_GROWTH_MOST 1024
+// A procedure called once in the program goes into its caller up to this
+// size: its own code then goes unused.
+#define INLINE_ONCE_SIZE_MOST 160
 
 static void values_room(Ir *ir, u32 count) {
     if (ir->count + count > ir->capacity) {
@@ -70,8 +77,8 @@ static u32 instruction_count(Ir *ir) {
 
 // Whether the callee can go into a caller: small, and with no change of the
 // context, whose register the caller does not keep.
-static bool inlinable(Ir *callee) {
-    bool result = instruction_count(callee) <= INLINE_SIZE_MOST;
+static bool inlinable(Ir *callee, bool once) {
+    bool result = instruction_count(callee) <= (once ? INLINE_ONCE_SIZE_MOST : INLINE_SIZE_MOST);
     for (u32 b = 0; b < callee->block_count && result; b++) {
         U32_Array *list = &callee->block_instructions[b];
         for (u32 k = 0; k < list->count && result; k++) {
@@ -234,31 +241,51 @@ static void inline_at(Ir *ir, Ir *callee, u32 call, u32 block, u32 place, Arena 
 
 void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece) {
     Temp scratch = scratch_begin(&arena, 1);
-    // The calls of the caller as lowered: the copies hold calls too, which wait
-    // for a later round, so a recursion does not grow.
-    u32 original = ir->count;
-    for (u32 call = 0; call < original; call++) {
-        if (ir->ops[call] != IR_CALL) continue;
-        u32 callee_procedure = ir->a[call];
-        // An instance of a polymorphic procedure is not copied: its lowering
-        // writes its snapshot into the facts of the nodes that all of its
-        // instances share, which one thread does at a time.
-        if (callee_procedure == procedure || program->procedure_imports[callee_procedure] || program->procedure_snapshots[callee_procedure] != NULL) continue;
-        Ir *callee = ARENA_PUSH_ARRAY(scratch.arena, Ir, 1);
-        lower(scratch.arena, program, callee_procedure, callee, piece);
-        optimize(callee);
-        if (!inlinable(callee)) continue;
-        // The place of the call in its block.
-        u32 block = ir->blocks[call];
-        U32_Array *list = &ir->block_instructions[block];
-        u32 place = list->count;
-        for (u32 k = 0; k < list->count; k++) {
-            if (list->items[k] == call) place = k;
+    // Rounds by depth: the first takes the calls of the caller as lowered, each
+    // next one the calls in the copies of the round before, in the order of
+    // their values. The depth and the growth bound a recursion.
+    u32 start = 0;
+    u32 end = ir->count;
+    u32 growth_most = INLINE_GROWTH_MOST + 4 * ir->count;
+    u32 first_count = ir->count;
+    for (u32 depth = 0; depth < INLINE_DEPTH_MOST && start < end; depth++) {
+        for (u32 call = start; call < end; call++) {
+            if (ir->ops[call] != IR_CALL || ir->count - first_count > growth_most) continue;
+            u32 callee_procedure = ir->a[call];
+            // An instance of a polymorphic procedure is not copied: its lowering
+            // writes its snapshot into the facts of the nodes that all of its
+            // instances share, which one thread does at a time.
+            if (callee_procedure == procedure || program->procedure_imports[callee_procedure] || program->procedure_snapshots[callee_procedure] != NULL) continue;
+            Ir *callee = ARENA_PUSH_ARRAY(scratch.arena, Ir, 1);
+            lower(scratch.arena, program, callee_procedure, callee, piece);
+            optimize(callee);
+            bool once = program->procedure_call_counts != NULL && program->procedure_call_counts[callee_procedure] == 1;
+            if (!inlinable(callee, once)) continue;
+            // The place of the call in its block.
+            u32 block = ir->blocks[call];
+            U32_Array *list = &ir->block_instructions[block];
+            u32 place = list->count;
+            for (u32 k = 0; k < list->count; k++) {
+                if (list->items[k] == call) place = k;
+            }
+            if (place < list->count) inline_at(ir, callee, call, block, place, scratch.arena);
         }
-        if (place < list->count) inline_at(ir, callee, call, block, place, scratch.arena);
+        // The arguments of a call in a copy can name a result that the round replaced.
+        ir_resolve_operands(ir);
+        start = end;
+        end = ir->count;
     }
-    ir_resolve_operands(ir);
     scratch_end(scratch);
+}
+
+void call_counts_compute(Program *program, Arena *arena) {
+    u32 *counts = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count + 1);
+    U32_Array *calls = &program->context_calls;
+    for (u32 i = 0; i + 2 < calls->count; i += 3) {
+        u32 callee = calls->items[i + 1];
+        if (callee < program->procedure_count) counts[callee]++;
+    }
+    program->procedure_call_counts = counts;
 }
 
 void optimize_release(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece) {
