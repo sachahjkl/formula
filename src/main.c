@@ -3,6 +3,7 @@
 #include "system.h"
 
 int test_run(Text folder);
+void ir_print(Arena *arena, Program *program, u32 procedure, Output *out);
 
 static Output standard_output = {.stream = SYSTEM_OUT};
 static Output standard_error = {.stream = SYSTEM_ERROR};
@@ -24,7 +25,8 @@ static int usage(void) {
              "usage: formula test <folder>\n"
              "       formula run <file> [procedure] [integer arguments]\n"
              "       formula code <file>\n"
-             "       formula measure <file>\n");
+             "       formula measure <file>\n"
+             "       formula ir <file> [procedure]\n");
     return 2;
 }
 
@@ -166,6 +168,20 @@ static int command_code(Arena *arena, int count, Text *arguments) {
     return result;
 }
 
+static int command_ir(Arena *arena, int count, Text *arguments) {
+    int result = 1;
+    Program program;
+    if (count < 1) {
+        result = usage();
+    } else if (program_read(arena, arguments[0], &program)) {
+        for (u32 i = 0; i < program.procedure_count; i++) {
+            if (count < 2 || text_equal(procedure_name(&program, i), arguments[1])) ir_print(arena, &program, i, &standard_output);
+        }
+        result = 0;
+    }
+    return result;
+}
+
 int formula_main(int argument_count, char **argument_values) {
     int result = 2;
     static Thread_Context main_thread;
@@ -183,6 +199,7 @@ int formula_main(int argument_count, char **argument_values) {
         else if (text_equal(arguments[0], TEXT("run"))) result = command_run(&arena, count - 1, arguments + 1);
         else if (text_equal(arguments[0], TEXT("measure"))) result = command_measure(&arena, count - 1, arguments + 1);
         else if (text_equal(arguments[0], TEXT("code"))) result = command_code(&arena, count - 1, arguments + 1);
+        else if (text_equal(arguments[0], TEXT("ir"))) result = command_ir(&arena, count - 1, arguments + 1);
         else result = usage();
     }
     output_flush(&standard_output);

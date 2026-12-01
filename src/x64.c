@@ -7,6 +7,7 @@
 // scratch registers of the code of each instruction, so no value lives in
 // them and a division, a shift or a parallel move needs no care.
 #include "ir.h"
+#include "data.h"
 
 Ir_Type ir_type_of(Types *types, u32 type);
 
@@ -189,6 +190,16 @@ static void load_value(Generator *g, u8 reg, u32 value) {
         move_constant(e, reg, ir->constants[value]);
     } else if (op == IR_SLOT) {
         lea_frame(e, reg, g->locations[value].offset);
+    } else if (op == IR_DATA) {
+        // lea reg, [rip + displacement]: the image resolves the displacement.
+        rex(e, true, reg, 0, 0, false);
+        emit(e, 0x8D);
+        emit(e, (u8)(0x05 | ((reg & 7) << 3)));
+        Program *program = g->program;
+        u32_array_push(program->lists, &program->code_references, code_offset(e));
+        u32_array_push(program->lists, &program->code_references, ir->a[value]);
+        u32_array_push(program->lists, &program->code_references, ir->b[value]);
+        emit_u32(e, 0);
     } else if (g->locations[value].reg != NO_REGISTER) {
         move(e, reg, g->locations[value].reg);
     } else {
@@ -243,7 +254,8 @@ static void parallel_move(Generator *g, Move *moves, u32 count) {
     for (u32 i = 0; i < count; i++) {
         moves[i].done = false;
         Location source = {moves[i].from_reg, 0};
-        if (moves[i].from_reg == NO_REGISTER && g->ir->ops[moves[i].value] != IR_CONSTANT && g->ir->ops[moves[i].value] != IR_SLOT) {
+        Ir_Op source_op = (Ir_Op)g->ir->ops[moves[i].value];
+        if (moves[i].from_reg == NO_REGISTER && source_op != IR_CONSTANT && source_op != IR_SLOT && source_op != IR_DATA) {
             source = g->locations[moves[i].value];
             if (source.reg != NO_REGISTER) moves[i].from_reg = source.reg;
         }
@@ -262,7 +274,8 @@ static void parallel_move(Generator *g, Move *moves, u32 count) {
                 if (moves[i].destination.reg != NO_REGISTER && moves[j].from_reg == moves[i].destination.reg) blocked = true;
                 if (moves[i].destination.reg == NO_REGISTER && moves[j].from_reg == NO_REGISTER) {
                     Location other = g->locations[moves[j].value];
-                    bool is_frame = g->ir->ops[moves[j].value] != IR_CONSTANT && g->ir->ops[moves[j].value] != IR_SLOT && other.reg == NO_REGISTER;
+                    Ir_Op other_op = (Ir_Op)g->ir->ops[moves[j].value];
+                    bool is_frame = other_op != IR_CONSTANT && other_op != IR_SLOT && other_op != IR_DATA && other.reg == NO_REGISTER;
                     if (is_frame && other.offset == moves[i].destination.offset) blocked = true;
                 }
             }
@@ -421,6 +434,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     case IR_NOP:
     case IR_CONSTANT:
     case IR_SLOT:
+    case IR_DATA:
         // Placed by the entry, by the moves of the edges, or where used.
         break;
     case IR_ADD:
@@ -695,7 +709,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
 // The values that need a place: each instruction with a result.
 static bool has_location(Ir *ir, u32 v) {
     Ir_Op op = (Ir_Op)ir->ops[v];
-    return op != IR_NOP && op != IR_CONSTANT && op != IR_SLOT && op != IR_STORE && op != IR_JUMP &&
+    return op != IR_NOP && op != IR_CONSTANT && op != IR_SLOT && op != IR_DATA && op != IR_STORE && op != IR_JUMP &&
            op != IR_BRANCH && op != IR_RETURN && op != IR_TRAP && op != IR_COPY && op != IR_ZERO && op != IR_BOUNDS;
 }
 
@@ -876,6 +890,9 @@ static void allocate(Generator *g) {
     for (u32 i = 0; i < g->order_count; i++) {
         u32 b = g->order[i];
         g->block_starts[b] = position;
+        // The phis take the start of the block; the first instruction comes
+        // after them, so a value whose last use is that instruction overlaps them.
+        position += 2;
         U32_Array *list = &ir->block_instructions[b];
         for (u32 k = 0; k < list->count; k++) {
             u32 v = list->items[k];
@@ -1117,6 +1134,8 @@ static void generate_procedure(Generator *g, u32 procedure) {
 bool generate(Arena *arena, Program *program) {
     Arena code;
     bool result = arena_create(&code, (u64)1 << 32);
+    data_create(arena, program);
+    data_globals(program);
     Emitter emitter = {&code, arena, {0}};
     program->code_starts = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count + 1);
     program->code_ends = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count + 1);
@@ -1144,6 +1163,7 @@ bool generate(Arena *arena, Program *program) {
         }
         program->code = code.base;
         program->code_size = (u32)code.used;
+        result = data_image(arena, program);
     }
     return result;
 }

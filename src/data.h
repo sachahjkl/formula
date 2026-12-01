@@ -1,0 +1,32 @@
+// The constant data and the variables of the file. A constant string, a
+// constant record and a variable each get bytes in a section; the code
+// reaches them by their address relative to rip, and a pointer inside the
+// data is a rebase of the image.
+#ifndef FORMULA_DATA_H
+#define FORMULA_DATA_H
+
+#include "program.h"
+
+typedef enum Section {
+    SECTION_CODE = 0,
+    SECTION_RODATA = 1,
+    SECTION_DATA = 2,
+} Section;
+
+void data_create(Arena *arena, Program *program);
+// The offset in rodata of the bytes, with a 0 after them for a cstring. Two
+// equal strings have one offset.
+u64 data_string_bytes(Program *program, Text bytes);
+// The offset in rodata of a string value: a pointer to its bytes and its count.
+u64 data_string_value(Program *program, Text bytes);
+// Writes a constant of the type, from the node of its value, at the place in
+// the section. The bytes are zero there.
+void data_write(Program *program, Section section, u64 offset, u32 type, u32 node);
+// Reserves zeroed bytes in the section: the offset.
+u64 data_reserve(Program *program, Section section, u64 size, u32 align);
+// The offsets of the variables of the file.
+void data_globals(Program *program);
+// Lays the image out from the code and the sections, and resolves the references.
+bool data_image(Arena *arena, Program *program);
+
+#endif

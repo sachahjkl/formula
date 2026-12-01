@@ -4,6 +4,7 @@
 // predecessors are known. A variable whose address is taken lives in a stack
 // slot instead.
 #include "ir.h"
+#include "data.h"
 
 #define NO_BLOCK 0xFFFFFFFFu
 #define TARGET_MOST 256
@@ -454,6 +455,14 @@ static u32 binary_value(Lowerer *l, Ir_Op op, Ir_Type type, u32 a, u32 b, bool i
     return result;
 }
 
+static bool entity_is_local(Lowerer *l, u32 entity) {
+    return entity >= l->entity_first && entity < l->entity_end;
+}
+
+static u32 data_address(Lowerer *l, Section section, u64 offset) {
+    return value_new(l, IR_DATA, IR_64, section, (u32)offset, IR_NO_VALUE, 0);
+}
+
 static u32 slot_new(Lowerer *l, u64 size, u32 align) {
     return value_new(l, IR_SLOT, IR_64, (u32)(size == 0 ? 1 : size), align == 0 ? 1 : align, IR_NO_VALUE, 0);
 }
@@ -559,6 +568,74 @@ static Ir_Op comparison_op(Token_Kind kind) {
     return result;
 }
 
+// A comparison of two strings: the bytes in order, then the lengths.
+static u32 lower_string_compare(Lowerer *l, Token_Kind op, u32 a, u32 b) {
+    u32 a_data = emit(l, IR_LOAD, IR_64, a, IR_NO_VALUE, IR_NO_VALUE);
+    u32 a_length = emit(l, IR_LOAD, IR_64, address_add(l, a, 8), IR_NO_VALUE, IR_NO_VALUE);
+    u32 b_data = emit(l, IR_LOAD, IR_64, b, IR_NO_VALUE, IR_NO_VALUE);
+    u32 b_length = emit(l, IR_LOAD, IR_64, address_add(l, b, 8), IR_NO_VALUE, IR_NO_VALUE);
+    // order: -1, 0 or 1, by the first byte that differs, else by the lengths.
+    u32 order = variable_new(l, IR_64);
+    u32 counter = variable_new(l, IR_64);
+    u32 shorter_less = binary_value(l, IR_LESS, IR_U8, a_length, b_length, false);
+    u32 shorter = emit(l, IR_SELECT, IR_64, shorter_less, a_length, b_length);
+    ensure_block(l);
+    write_variable(l, counter, l->block, constant(l, IR_64, 0));
+    u32 head = block_new(l);
+    u32 body = block_new(l);
+    u32 differ = block_new(l);
+    u32 next = block_new(l);
+    u32 lengths = block_new(l);
+    u32 join = block_new(l);
+    jump(l, head);
+    l->block = head;
+    u32 i = read_variable(l, counter, head);
+    branch(l, binary_value(l, IR_LESS, IR_U8, i, shorter, false), body, lengths);
+    seal_block(l, body);
+    l->block = body;
+    u32 x = emit(l, IR_LOAD, IR_U8, binary_value(l, IR_ADD, IR_64, a_data, i, false), IR_NO_VALUE, IR_NO_VALUE);
+    u32 y = emit(l, IR_LOAD, IR_U8, binary_value(l, IR_ADD, IR_64, b_data, i, false), IR_NO_VALUE, IR_NO_VALUE);
+    branch(l, binary_value(l, IR_NOT_EQUAL, IR_U8, x, y, false), differ, next);
+    seal_block(l, differ);
+    l->block = differ;
+    // One value for each statement: the order of the arguments of a C call is
+    // not fixed, and the numbers of the values must not depend on it.
+    u32 byte_less = binary_value(l, IR_LESS, IR_U8, x, y, false);
+    u32 minus_one = constant(l, IR_64, -1);
+    u32 plus_one = constant(l, IR_64, 1);
+    write_variable(l, order, differ, emit(l, IR_SELECT, IR_64, byte_less, minus_one, plus_one));
+    jump(l, join);
+    seal_block(l, next);
+    l->block = next;
+    write_variable(l, counter, next, binary_value(l, IR_ADD, IR_64, i, constant(l, IR_64, 1), false));
+    jump(l, head);
+    seal_block(l, head);
+    seal_block(l, lengths);
+    l->block = lengths;
+    u32 same_length = binary_value(l, IR_EQUAL, IR_U8, a_length, b_length, false);
+    u32 zero = constant(l, IR_64, 0);
+    u32 one = constant(l, IR_64, 1);
+    u32 equal_or_greater = emit(l, IR_SELECT, IR_64, same_length, zero, one);
+    u32 less_one = constant(l, IR_64, -1);
+    u32 by_length = emit(l, IR_SELECT, IR_64, shorter_less, less_one, equal_or_greater);
+    write_variable(l, order, lengths, by_length);
+    jump(l, join);
+    seal_block(l, join);
+    l->block = join;
+    u32 result_order = read_variable(l, order, join);
+    Ir_Op compare = IR_EQUAL;
+    switch (op) {
+    case TOKEN_EQUAL_EQUAL: compare = IR_EQUAL; break;
+    case TOKEN_NOT_EQUAL: compare = IR_NOT_EQUAL; break;
+    case TOKEN_LESS: compare = IR_LESS; break;
+    case TOKEN_LESS_EQUAL: compare = IR_LESS_EQUAL; break;
+    case TOKEN_GREATER: compare = IR_GREATER; break;
+    default: compare = IR_GREATER_EQUAL; break;
+    }
+    u32 result = binary_value(l, compare, IR_U8, result_order, constant(l, IR_64, 0), true);
+    return result;
+}
+
 static u32 lower_binary(Lowerer *l, u32 node) {
     Source *s = l->s;
     Types *types = l->types;
@@ -611,7 +688,8 @@ static u32 lower_binary(Lowerer *l, u32 node) {
             break;
         }
         default:
-            result = binary_value(l, comparison_op(op), IR_U8, a, b, is_signed);
+            if (types->kinds[operand_type] == KIND_STRING) result = lower_string_compare(l, op, a, b);
+            else result = binary_value(l, comparison_op(op), IR_U8, a, b, is_signed);
             break;
         }
     }
@@ -639,14 +717,21 @@ static u32 lower_expression(Lowerer *l, u32 node) {
     Source *s = l->s;
     Program *program = l->program;
     u32 result = IR_NO_VALUE;
-    if (program->node_modes[node] == MODE_CONSTANT) {
+    if (program->node_modes[node] == MODE_CONSTANT && program->constants.kinds[program->node_constants[node]] == CONSTANT_STRING) {
+        Text bytes = program->constants.strings[program->node_constants[node]];
+        u32 type = program->node_types[node];
+        if (l->types->kinds[type] == KIND_CSTRING) result = data_address(l, SECTION_RODATA, data_string_bytes(program, bytes));
+        else result = data_address(l, SECTION_RODATA, data_string_value(program, bytes));
+    } else if (program->node_modes[node] == MODE_CONSTANT) {
         Ir_Type type = node_ir_type(l, node);
         result = constant(l, type, constant_bits(l, node));
     } else {
         switch ((Node_Kind)s->node_kinds[node]) {
         case NODE_NAME: {
             u32 entity = program->node_entities[node];
-            if (program->entities.kinds[entity] == ENTITY_VARIABLE) result = local_read(l, entity);
+            Entity_Kind kind = (Entity_Kind)program->entities.kinds[entity];
+            if (kind == ENTITY_VARIABLE && entity_is_local(l, entity)) result = local_read(l, entity);
+            else if (kind == ENTITY_VARIABLE || kind == ENTITY_CONSTANT) result = load_from(l, lower_address(l, node), program->node_types[node]);
             else lower_error(l, node, "procedure values come with a later layer of the compiler");
             break;
         }
@@ -695,6 +780,7 @@ static u32 lower_expression(Lowerer *l, u32 node) {
             result = load_from(l, lower_address(l, node), program->node_types[node]);
             break;
         case NODE_COMPOUND:
+        case NODE_SLICE:
             result = lower_address(l, node);
             break;
         case NODE_TAGGED: result = lower_expression(l, s->node_a[node]); break;
@@ -717,8 +803,13 @@ static u32 lower_address(Lowerer *l, u32 node) {
     switch ((Node_Kind)s->node_kinds[node]) {
     case NODE_NAME: {
         u32 entity = program->node_entities[node];
-        if (entity >= l->entity_first && entity < l->entity_end && l->entity_slots[entity - l->entity_first] != 0) {
+        Entity_Kind kind = (Entity_Kind)program->entities.kinds[entity];
+        if (entity_is_local(l, entity) && l->entity_slots[entity - l->entity_first] != 0) {
             result = l->entity_slots[entity - l->entity_first] - 1;
+        } else if (kind == ENTITY_VARIABLE && (program->entities.flags[entity] & ENTITY_GLOBAL)) {
+            result = data_address(l, SECTION_DATA, program->global_offsets[entity]);
+        } else if (kind == ENTITY_CONSTANT) {
+            result = data_address(l, SECTION_RODATA, program->global_offsets[entity]);
         } else {
             lower_error(l, node, "this variable has no address in this layer of the compiler");
         }
@@ -756,9 +847,59 @@ static u32 lower_address(Lowerer *l, u32 node) {
             }
             u32 scaled = binary_value(l, IR_MULTIPLY, IR_64, index, constant(l, IR_64, (i64)types->sizes[element]), false);
             result = binary_value(l, IR_ADD, IR_64, base, scaled, false);
+        } else if (types->kinds[type] == KIND_MULTI_POINTER) {
+            u32 scaled = binary_value(l, IR_MULTIPLY, IR_64, index, constant(l, IR_64, (i64)types->sizes[element]), false);
+            result = binary_value(l, IR_ADD, IR_64, base, scaled, false);
         } else {
-            lower_error(l, node, "indexes of this type come with the slices of this compiler");
+            // A slice or a string: its data and its length in its first two words.
+            u32 data = emit(l, IR_LOAD, IR_64, base, IR_NO_VALUE, IR_NO_VALUE);
+            u32 length = emit(l, IR_LOAD, IR_64, address_add(l, base, 8), IR_NO_VALUE, IR_NO_VALUE);
+            emit(l, IR_BOUNDS, IR_VOID, index, length, IR_NO_VALUE);
+            u32 scaled = binary_value(l, IR_MULTIPLY, IR_64, index, constant(l, IR_64, (i64)types->sizes[element]), false);
+            result = binary_value(l, IR_ADD, IR_64, data, scaled, false);
         }
+        break;
+    }
+    case NODE_SLICE: {
+        // x[low:high] of an array, a slice, a string or a multi-pointer: a new
+        // slice in a slot, after the checks low <= high <= length.
+        u32 fields = s->node_a[node];
+        u32 operand = record_field(s, fields, 0);
+        u32 low_node = record_field(s, fields, 1);
+        u32 high_node = record_field(s, fields, 2);
+        u32 type = program->node_types[operand];
+        if (types->kinds[type] == KIND_POINTER) type = types->elements[type];
+        u32 result_type = program->node_types[node];
+        u32 element = types->kinds[result_type] == KIND_STRING ? TYPE_U8 : types->elements[result_type];
+        u32 base = lower_expression(l, operand);
+        u32 data;
+        u32 length = IR_NO_VALUE;
+        if (types->kinds[type] == KIND_ARRAY) {
+            data = base;
+            length = constant(l, IR_64, (i64)types->counts[type]);
+        } else if (types->kinds[type] == KIND_MULTI_POINTER) {
+            data = base;
+        } else {
+            data = emit(l, IR_LOAD, IR_64, base, IR_NO_VALUE, IR_NO_VALUE);
+            length = emit(l, IR_LOAD, IR_64, address_add(l, base, 8), IR_NO_VALUE, IR_NO_VALUE);
+        }
+        u32 low = low_node != 0 ? lower_expression(l, low_node) : constant(l, IR_64, 0);
+        u32 high = high_node != 0 ? lower_expression(l, high_node) : length;
+        if (length != IR_NO_VALUE) {
+            // high <= length and low <= high: high < length + 1 and low < high + 1.
+            u32 limit = binary_value(l, IR_ADD, IR_64, length, constant(l, IR_64, 1), false);
+            emit(l, IR_BOUNDS, IR_VOID, high, limit, IR_NO_VALUE);
+        }
+        u32 high_limit = binary_value(l, IR_ADD, IR_64, high, constant(l, IR_64, 1), false);
+        emit(l, IR_BOUNDS, IR_VOID, low, high_limit, IR_NO_VALUE);
+        u32 slot = slot_new(l, 16, 8);
+        u32 offset = binary_value(l, IR_MULTIPLY, IR_64, low, constant(l, IR_64, (i64)types->sizes[element]), false);
+        u32 start = binary_value(l, IR_ADD, IR_64, data, offset, false);
+        emit(l, IR_STORE, IR_VOID, slot, start, IR_NO_VALUE);
+        u32 length_address = address_add(l, slot, 8);
+        u32 count = binary_value(l, IR_SUBTRACT, IR_64, high, low, false);
+        emit(l, IR_STORE, IR_VOID, length_address, count, IR_NO_VALUE);
+        result = slot;
         break;
     }
     case NODE_COMPOUND: {
@@ -825,6 +966,20 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
     case BUILTIN_UNREACHABLE:
         emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
         break;
+    case BUILTIN_LEN: {
+        // A slice or a string: the second word.
+        u32 header = lower_expression(l, items[0]);
+        result = emit(l, IR_LOAD, IR_64, address_add(l, header, 8), IR_NO_VALUE, IR_NO_VALUE);
+        break;
+    }
+    case BUILTIN_RAW_DATA: {
+        u32 type = l->program->node_types[items[0]];
+        u32 value = lower_expression(l, items[0]);
+        if (l->types->kinds[type] == KIND_POINTER) result = value;
+        else if (l->types->kinds[type] == KIND_ARRAY) result = value;
+        else result = emit(l, IR_LOAD, IR_64, value, IR_NO_VALUE, IR_NO_VALUE);
+        break;
+    }
     case BUILTIN_MIN:
     case BUILTIN_MAX: {
         Ir_Type type = node_ir_type(l, node);
@@ -1051,7 +1206,7 @@ static void lower_assign(Lowerer *l, u32 node) {
         u32 target = list_items(s, targets)[i];
         if (s->node_kinds[target] == NODE_NAME && text_equal(token_text(s, s->node_tokens[target]), TEXT("_"))) continue;
         u32 entity = s->node_kinds[target] == NODE_NAME ? program->node_entities[target] : 0;
-        if (entity != 0 && l->entity_slots[entity - l->entity_first] == 0) {
+        if (entity != 0 && entity_is_local(l, entity) && l->entity_slots[entity - l->entity_first] == 0) {
             local_write(l, entity, computed[i]);
         } else {
             store_to(l, lower_address(l, target), computed[i], program->node_types[target]);
@@ -1188,7 +1343,143 @@ static void lower_for(Lowerer *l, u32 node) {
     l->defer_count = defers;
 }
 
-static void lower_range_for(Lowerer *l, u32 node) {
+// The rune at the byte index of a string, and the count of its bytes. A
+// sequence that is not UTF-8 gives U+FFFD and one byte, as in Odin.
+static void decode_rune(Lowerer *l, u32 data, u32 index, u32 length, u32 *rune, u32 *width) {
+    u32 rune_variable = variable_new(l, IR_S32);
+    u32 width_variable = variable_new(l, IR_64);
+    u32 join = block_new(l);
+    u32 first = emit(l, IR_LOAD, IR_U8, binary_value(l, IR_ADD, IR_64, data, index, false), IR_NO_VALUE, IR_NO_VALUE);
+    u32 left = binary_value(l, IR_SUBTRACT, IR_64, length, index, false);
+    // The forms: 0xxxxxxx, 110xxxxx, 1110xxxx, 11110xxx, each with its count of bytes.
+    static const i64 masks[4] = {0x80, 0xE0, 0xF0, 0xF8};
+    static const i64 heads[4] = {0x00, 0xC0, 0xE0, 0xF0};
+    static const i64 payloads[4] = {0x7F, 0x1F, 0x0F, 0x07};
+    for (u32 form = 0; form < 4; form++) {
+        u32 matched_block = block_new(l);
+        u32 next_block = block_new(l);
+        u32 head = binary_value(l, IR_AND, IR_64, first, constant(l, IR_64, masks[form]), false);
+        u32 matched = binary_value(l, IR_EQUAL, IR_U8, head, constant(l, IR_64, heads[form]), false);
+        u32 fits = binary_value(l, IR_GREATER, IR_U8, left, constant(l, IR_64, form), false);
+        branch(l, binary_value(l, IR_AND, IR_U8, matched, fits, false), matched_block, next_block);
+        seal_block(l, matched_block);
+        l->block = matched_block;
+        u32 value = binary_value(l, IR_AND, IR_64, first, constant(l, IR_64, payloads[form]), false);
+        for (u32 k = 1; k <= form; k++) {
+            u32 at = binary_value(l, IR_ADD, IR_64, data, binary_value(l, IR_ADD, IR_64, index, constant(l, IR_64, k), false), false);
+            u32 byte = emit(l, IR_LOAD, IR_U8, at, IR_NO_VALUE, IR_NO_VALUE);
+            u32 bits = binary_value(l, IR_AND, IR_64, byte, constant(l, IR_64, 0x3F), false);
+            u32 shifted = emit(l, IR_SHIFT_LEFT, IR_64, value, constant(l, IR_64, 6), 64);
+            value = binary_value(l, IR_OR, IR_64, shifted, bits, false);
+        }
+        write_variable(l, rune_variable, l->block, emit(l, IR_CONVERT, IR_S32, value, IR_NO_VALUE, IR_NO_VALUE));
+        write_variable(l, width_variable, l->block, constant(l, IR_64, form + 1));
+        jump(l, join);
+        seal_block(l, next_block);
+        l->block = next_block;
+    }
+    write_variable(l, rune_variable, l->block, constant(l, IR_S32, 0xFFFD));
+    write_variable(l, width_variable, l->block, constant(l, IR_64, 1));
+    jump(l, join);
+    seal_block(l, join);
+    l->block = join;
+    *rune = read_variable(l, rune_variable, join);
+    *width = read_variable(l, width_variable, join);
+}
+
+// for x, i in collection: an array, a slice or a string.
+static void lower_collection_for(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Types *types = l->types;
+    u32 fields = s->node_a[node];
+    u32 values = record_field(s, fields, 0);
+    u32 expression = record_field(s, fields, 1);
+    u32 body = record_field(s, fields, 2);
+    u32 flags = record_field(s, fields, 4);
+    u32 type = program->node_types[expression];
+    if (types->kinds[type] == KIND_POINTER) type = types->elements[type];
+    bool is_string = types->kinds[type] == KIND_STRING;
+    bool reverse = (flags & LOOP_REVERSE) != 0;
+    u32 element = is_string ? TYPE_U8 : types->elements[type];
+    u32 base = lower_expression(l, expression);
+    u32 data;
+    u32 length;
+    if (types->kinds[type] == KIND_ARRAY) {
+        data = base;
+        length = constant(l, IR_64, (i64)types->counts[type]);
+    } else {
+        data = emit(l, IR_LOAD, IR_64, base, IR_NO_VALUE, IR_NO_VALUE);
+        length = emit(l, IR_LOAD, IR_64, address_add(l, base, 8), IR_NO_VALUE, IR_NO_VALUE);
+    }
+    if (is_string && reverse) lower_error(l, node, "#reverse over the runes of a string comes with a later layer of the compiler");
+    u32 counter = variable_new(l, IR_64);
+    ensure_block(l);
+    write_variable(l, counter, l->block, reverse ? binary_value(l, IR_SUBTRACT, IR_64, length, constant(l, IR_64, 1), false) : constant(l, IR_64, 0));
+    u32 head = block_new(l);
+    u32 body_block = block_new(l);
+    u32 continue_block = block_new(l);
+    u32 exit = block_new(l);
+    jump(l, head);
+    l->block = head;
+    u32 current = read_variable(l, counter, head);
+    u32 condition = reverse ? binary_value(l, IR_GREATER_EQUAL, IR_U8, current, constant(l, IR_64, 0), true)
+                            : binary_value(l, IR_LESS, IR_U8, current, length, false);
+    branch(l, condition, body_block, exit);
+    seal_block(l, body_block);
+    l->block = body_block;
+    u32 index = read_variable(l, counter, body_block);
+    u32 step = constant(l, IR_64, 1);
+    u32 value_count = list_count(s, values);
+    if (is_string) {
+        u32 rune;
+        decode_rune(l, data, index, length, &rune, &step);
+        // The width goes to the continue block through a variable of its own.
+        u32 step_variable = variable_new(l, IR_64);
+        write_variable(l, step_variable, l->block, step);
+        if (value_count > 0) {
+            u32 entity = program->node_entities[list_items(s, values)[0]];
+            local_create(l, entity);
+            local_write(l, entity, rune);
+        }
+        step = step_variable;
+    } else if (value_count > 0) {
+        u32 entity = program->node_entities[list_items(s, values)[0]];
+        u32 scaled = binary_value(l, IR_MULTIPLY, IR_64, index, constant(l, IR_64, (i64)types->sizes[element]), false);
+        u32 address = binary_value(l, IR_ADD, IR_64, data, scaled, false);
+        if (flags & LOOP_REFERENCE) {
+            // The name is the element itself: its address for this turn.
+            l->entity_slots[entity - l->entity_first] = address + 1;
+        } else {
+            local_create(l, entity);
+            local_write(l, entity, load_from(l, address, element));
+        }
+    }
+    if (value_count > 1) {
+        u32 entity = program->node_entities[list_items(s, values)[1]];
+        local_create(l, entity);
+        local_write(l, entity, index);
+    }
+    u32 defers = l->defer_count;
+    target_push(l, node, exit, continue_block);
+    lower_statement(l, body);
+    l->target_count--;
+    l->defer_count = defers;
+    jump(l, continue_block);
+    seal_block(l, continue_block);
+    l->block = continue_block;
+    u32 value = read_variable(l, counter, continue_block);
+    u32 width = is_string ? read_variable(l, step, continue_block) : step;
+    u32 next = binary_value(l, reverse ? IR_SUBTRACT : IR_ADD, IR_64, value, width, false);
+    write_variable(l, counter, continue_block, next);
+    jump(l, head);
+    seal_block(l, head);
+    seal_block(l, exit);
+    l->block = l->ir->block_predecessors[exit].count > 0 ? exit : NO_BLOCK;
+}
+
+// for i in a..<b: the integers of the range.
+static void lower_integer_for(Lowerer *l, u32 node) {
     Source *s = l->s;
     Program *program = l->program;
     Types *types = l->types;
@@ -1432,7 +1723,10 @@ static void lower_statement(Lowerer *l, u32 node) {
     }
     case NODE_IF: lower_if(l, node); break;
     case NODE_FOR: lower_for(l, node); break;
-    case NODE_RANGE_FOR: lower_range_for(l, node); break;
+    case NODE_RANGE_FOR:
+        if (s->node_kinds[record_field(s, s->node_a[node], 1)] == NODE_RANGE) lower_integer_for(l, node);
+        else lower_collection_for(l, node);
+        break;
     case NODE_SWITCH: lower_switch(l, node); break;
     case NODE_DEFER:
         if (l->defer_count == DEFER_MOST) fault_stop(__FILE__, __LINE__, "defers past their bound");
@@ -1522,7 +1816,7 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir) {
     // Resolve the operands through the removed phis.
     for (u32 v = 0; v < ir->count; v++) {
         Ir_Op op = (Ir_Op)ir->ops[v];
-        if (op == IR_NOP || op == IR_CONSTANT || op == IR_SLOT || op == IR_PARAMETER || op == IR_JUMP || op == IR_TRAP) continue;
+        if (op == IR_NOP || op == IR_CONSTANT || op == IR_SLOT || op == IR_DATA || op == IR_PARAMETER || op == IR_JUMP || op == IR_TRAP) continue;
         if (op == IR_ZERO) {
             ir->a[v] = ir_resolve(ir, ir->a[v]);
             continue;

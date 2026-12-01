@@ -10,9 +10,10 @@
 void *system_reserve(u64 size);
 void system_release(void *address, u64 size);
 
-// Memory that holds code to run, for the in-memory runner of the tests.
+// Memory that holds code to run, for the in-memory runner of the tests:
+// writable first, then each range gets its access.
 void *system_code_memory(u64 size);
-bool system_code_seal(void *address, u64 size);
+bool system_memory_protect(void *address, u64 size, bool execute, bool write);
 
 // Reads a whole file into memory that the caller gives through the arena.
 typedef struct Arena Arena;

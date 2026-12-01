@@ -422,12 +422,36 @@ static void check_range_for(Checker *c, u32 node) {
         }
     } else {
         Operand operand = check_expression(c, expression, TYPE_INVALID);
-        if (operand.mode != MODE_INVALID) error_with_type(c, expression, "range loops over this type come with a later layer of the compiler", operand.type);
+        if (operand.mode != MODE_INVALID) {
+            u32 type = operand.type;
+            if (types->kinds[type] == KIND_POINTER && types->kinds[types->elements[type]] == KIND_ARRAY) type = types->elements[type];
+            if (type_is_untyped(types, type)) {
+                convert_to(c, expression, &operand, TYPE_STRING, "the value");
+                type = TYPE_STRING;
+            }
+            Type_Kind kind = (Type_Kind)types->kinds[type];
+            if (kind == KIND_ARRAY || kind == KIND_SLICE) {
+                value_types[0] = types->elements[type];
+                value_types[1] = TYPE_INT;
+                if (kind == KIND_ARRAY && types->bases[type] != 0) value_types[1] = types->bases[type];
+                if ((flags & LOOP_REFERENCE) && kind == KIND_ARRAY && operand.mode != MODE_VARIABLE && types->kinds[operand.type] != KIND_POINTER) {
+                    error_at(c, expression, "for &x takes an array with an address: a variable");
+                }
+            } else if (kind == KIND_STRING) {
+                // The runes of the string, and the byte index of each.
+                value_types[0] = TYPE_RUNE;
+                value_types[1] = TYPE_INT;
+                if (flags & LOOP_REFERENCE) error_at(c, node, "for &x does not take a string: its runes are no variables");
+            } else {
+                error_with_type(c, expression, "a range loop takes an array, a slice, a string or a range, not", operand.type);
+            }
+        }
     }
-    if (flags & LOOP_REFERENCE) error_at(c, node, "for &x comes with arrays and slices");
     for (u32 i = 0; i < value_count && i < 2; i++) {
         u32 name_node = list_items(s, values)[i];
         u32 entity = local_variable(c, token_text(s, s->node_tokens[name_node]), name_node, value_types[i]);
+        // The values of a loop are no variables to assign, as in Odin; with &, the first is the element.
+        if (!(i == 0 && (flags & LOOP_REFERENCE))) c->program->entities.flags[entity] |= ENTITY_PARAMETER;
         c->program->node_entities[name_node] = entity;
         scope_declare_local(c, entity, name_node);
     }

@@ -479,6 +479,31 @@ u32 check_type(Checker *c, u32 node) {
     return result;
 }
 
+// A constant, a compound literal of constants, or a name of a constant
+// aggregate: the bytes of the value are known at compile time.
+bool constant_tree(Checker *c, u32 node) {
+    Source *s = c->source;
+    Program *program = c->program;
+    bool result = false;
+    if (program->node_modes[node] == MODE_CONSTANT) {
+        result = true;
+    } else if (s->node_kinds[node] == NODE_UNDEFINED) {
+        result = true;
+    } else if (s->node_kinds[node] == NODE_COMPOUND) {
+        result = true;
+        u32 elements = s->node_b[node];
+        for (u32 i = 0; i < list_count(s, elements) && result; i++) {
+            u32 item = list_items(s, elements)[i];
+            u32 value = s->node_kinds[item] == NODE_FIELD_VALUE ? s->node_b[item] : item;
+            if (!constant_tree(c, value)) result = false;
+        }
+    } else if (s->node_kinds[node] == NODE_NAME) {
+        u32 entity = program->node_entities[node];
+        result = program->entities.kinds[entity] == ENTITY_CONSTANT;
+    }
+    return result;
+}
+
 // The value of a declaration at the level of the file, for one name.
 void resolve_entity(Checker *c, u32 entity) {
     Entities *e = &c->program->entities;
@@ -550,6 +575,11 @@ void resolve_entity(Checker *c, u32 entity) {
                     }
                     e->types[entity] = operand.type;
                     e->constants[entity] = operand.constant;
+                } else if (operand.mode == MODE_VALUE && constant_tree(c, value)) {
+                    // A constant record or array: its bytes go to the constant data.
+                    e->kinds[entity] = ENTITY_CONSTANT;
+                    e->types[entity] = operand.type;
+                    e->constants[entity] = 0;
                 } else if (operand.mode != MODE_INVALID) {
                     error_at(c, value, "the value of a constant declaration is known at compile time");
                 }
@@ -564,12 +594,11 @@ void resolve_entity(Checker *c, u32 entity) {
                     if (operand.type == TYPE_UNTYPED_NIL) error_at(c, value, "nil has no type: give the variable a type");
                 }
                 convert_to(c, value, &operand, type, "the variable");
-                if (operand.mode != MODE_CONSTANT && operand.mode != MODE_INVALID && (e->flags[entity] & ENTITY_GLOBAL)) {
+                if (operand.mode != MODE_INVALID && (e->flags[entity] & ENTITY_GLOBAL) && !constant_tree(c, value)) {
                     error_at(c, value, "a variable at the level of the file starts with a constant value");
                 }
             }
             e->types[entity] = type;
-            if (e->flags[entity] & ENTITY_GLOBAL) error_at(c, declaration, "variables at the level of the file come with the data of this compiler");
         }
         if (e->flags[entity] & ENTITY_GLOBAL) {
             c->local_count = saved_local_count;

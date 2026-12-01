@@ -76,6 +76,7 @@ Operand check_value_of_type(Checker *c, u32 node, u32 type, const char *place);
 // Converts an operand that is checked to a type; false and a diagnostic when it cannot.
 bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *place);
 u32 check_type(Checker *c, u32 node);
+bool constant_tree(Checker *c, u32 node);
 bool types_identical(Checker *c, u32 a, u32 b);
 void record(Checker *c, u32 node, Operand operand);
 
@@ -85,6 +86,7 @@ Operand check_selector(Checker *c, u32 node);
 Operand check_implicit_selector(Checker *c, u32 node, u32 expected);
 Operand check_index(Checker *c, u32 node);
 Operand check_compound(Checker *c, u32 node, u32 expected);
+Operand check_slice(Checker *c, u32 node);
 
 // Procedures.
 u32 procedure_register(Checker *c, u32 node, u32 entity, u32 type);

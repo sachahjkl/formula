@@ -46,8 +46,13 @@ void *system_code_memory(u64 size) {
     return (void *)address;
 }
 
-bool system_code_seal(void *address, u64 size) {
-    return system_call(LINUX_MPROTECT, (i64)address, (i64)size, PROTECTION_READ | PROTECTION_EXECUTE, 0, 0, 0) == 0;
+bool system_memory_protect(void *address, u64 size, bool execute, bool write) {
+    bool result = true;
+    if (size > 0) {
+        i64 protection = PROTECTION_READ | (execute ? PROTECTION_EXECUTE : 0) | (write ? PROTECTION_WRITE : 0);
+        result = system_call(LINUX_MPROTECT, (i64)address, (i64)size, protection, 0, 0, 0) == 0;
+    }
+    return result;
 }
 
 bool system_file_read(Arena *arena, Text path, Text *content) {

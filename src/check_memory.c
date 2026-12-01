@@ -225,3 +225,46 @@ Operand check_compound(Checker *c, u32 node, u32 expected) {
     record(c, node, result);
     return result;
 }
+
+Operand check_slice(Checker *c, u32 node) {
+    Source *s = c->source;
+    Types *types = c->types;
+    u32 fields = s->node_a[node];
+    u32 operand_node = record_field(s, fields, 0);
+    u32 low = record_field(s, fields, 1);
+    u32 high = record_field(s, fields, 2);
+    Operand operand = check_expression(c, operand_node, TYPE_INVALID);
+    Operand result = invalid_operand();
+    if (operand.mode != MODE_INVALID) {
+        u32 type = operand.type;
+        if (types->kinds[type] == KIND_POINTER && types->kinds[types->elements[type]] == KIND_ARRAY) type = types->elements[type];
+        Type_Kind kind = (Type_Kind)types->kinds[type];
+        if (type_is_untyped(types, operand.type)) {
+            convert_to(c, operand_node, &operand, TYPE_STRING, "the value");
+            type = TYPE_STRING;
+            kind = KIND_STRING;
+        }
+        if (kind == KIND_ARRAY && operand.mode != MODE_VARIABLE && types->kinds[operand.type] != KIND_POINTER) {
+            error_at(c, node, "a slice of an array takes an array with an address: a variable");
+        } else if (kind == KIND_ARRAY || kind == KIND_SLICE || kind == KIND_MULTI_POINTER) {
+            result.mode = MODE_VALUE;
+            result.type = type_slice(types, types->elements[type]);
+        } else if (kind == KIND_STRING) {
+            result.mode = MODE_VALUE;
+            result.type = TYPE_STRING;
+        } else {
+            error_with_type(c, node, "a slice takes an array, a slice, a string or a multi-pointer, not", operand.type);
+        }
+        if (kind == KIND_MULTI_POINTER && high == 0) error_at(c, node, "a slice of a multi-pointer needs its end");
+        u32 ends[2] = {low, high};
+        for (u32 i = 0; i < 2; i++) {
+            if (ends[i] != 0) {
+                Operand end = check_expression(c, ends[i], TYPE_INT);
+                if (end.mode != MODE_INVALID && !type_is_integer(types, end.type)) error_with_type(c, ends[i], "an end of a slice is an integer, not", end.type);
+                else if (end.mode != MODE_INVALID) convert_to(c, ends[i], &end, TYPE_INT, "the end of the slice");
+            }
+        }
+    }
+    record(c, node, result);
+    return result;
+}

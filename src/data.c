@@ -1,0 +1,213 @@
+#include "data.h"
+
+static Arena *section_arena(Program *program, Section section) {
+    return section == SECTION_RODATA ? &program->rodata : &program->data;
+}
+
+void data_create(Arena *arena, Program *program) {
+    if (!arena_create(&program->rodata, (u64)1 << 32) || !arena_create(&program->data, (u64)1 << 32)) {
+        fault_stop(__FILE__, __LINE__, "the system refused to reserve the data");
+    }
+    program->lists = arena;
+    program->string_capacity = 1024;
+    program->string_slots = ARENA_PUSH_ARRAY(arena, u32, program->string_capacity);
+    program->strings = (U32_Array){0};
+    program->data_pointers = (U32_Array){0};
+    program->code_references = (U32_Array){0};
+    program->rebases = (U32_Array){0};
+    u32_array_push(arena, &program->strings, 0);
+    u32_array_push(arena, &program->strings, 0);
+}
+
+u64 data_reserve(Program *program, Section section, u64 size, u32 align) {
+    Arena *a = section_arena(program, section);
+    u8 *memory = arena_push(a, size == 0 ? 1 : size, align == 0 ? 1 : align);
+    u64 result = (u64)(memory - a->base);
+    return result;
+}
+
+static void data_pointer(Program *program, Section section, u64 offset, Section target, u64 target_offset) {
+    Arena *lists = program->lists;
+    u32_array_push(lists, &program->data_pointers, section);
+    u32_array_push(lists, &program->data_pointers, (u32)offset);
+    u32_array_push(lists, &program->data_pointers, target);
+    u32_array_push(lists, &program->data_pointers, (u32)target_offset);
+}
+
+u64 data_string_bytes(Program *program, Text bytes) {
+    // The interned strings: open addressing on the hash of the bytes. A slot
+    // holds the index of the string + 1.
+    if ((program->strings.count / 2) * 2 >= program->string_capacity) {
+        u32 capacity = program->string_capacity * 2;
+        u32 *slots = ARENA_PUSH_ARRAY(program->lists, u32, capacity);
+        for (u32 i = 1; i < program->strings.count / 2; i++) {
+            u32 offset = program->strings.items[2 * i];
+            u32 count = program->strings.items[2 * i + 1];
+            u32 slot = text_hash((Text){program->rodata.base + offset, count}) & (capacity - 1);
+            while (slots[slot] != 0) slot = (slot + 1) & (capacity - 1);
+            slots[slot] = i;
+        }
+        program->string_slots = slots;
+        program->string_capacity = capacity;
+    }
+    u32 mask = program->string_capacity - 1;
+    u32 slot = text_hash(bytes) & mask;
+    u64 result = 0;
+    bool found = false;
+    while (!found && program->string_slots[slot] != 0) {
+        u32 index = program->string_slots[slot];
+        u32 offset = program->strings.items[2 * index];
+        u32 count = program->strings.items[2 * index + 1];
+        if (count == bytes.count && memcmp(program->rodata.base + offset, bytes.bytes, count) == 0) {
+            result = offset;
+            found = true;
+        } else {
+            slot = (slot + 1) & mask;
+        }
+    }
+    if (!found) {
+        // The bytes, then a 0, so a cstring of the same bytes is the same offset.
+        result = data_reserve(program, SECTION_RODATA, bytes.count + 1, 1);
+        memcpy(program->rodata.base + result, bytes.bytes, bytes.count);
+        u32 index = program->strings.count / 2;
+        u32_array_push(program->lists, &program->strings, (u32)result);
+        u32_array_push(program->lists, &program->strings, (u32)bytes.count);
+        program->string_slots[slot] = index;
+    }
+    return result;
+}
+
+u64 data_string_value(Program *program, Text bytes) {
+    u64 data = data_string_bytes(program, bytes);
+    u64 result = data_reserve(program, SECTION_RODATA, 16, 8);
+    data_pointer(program, SECTION_RODATA, result, SECTION_RODATA, data);
+    u64 count = bytes.count;
+    memcpy(program->rodata.base + result + 8, &count, 8);
+    return result;
+}
+
+void data_write(Program *program, Section section, u64 offset, u32 type, u32 node) {
+    Source *s = &program->source;
+    Types *types = &program->types;
+    Constants *k = &program->constants;
+    u8 *at = section_arena(program, section)->base + offset;
+    if (node == 0) {
+        // Zero: the bytes are zero already.
+    } else if (program->node_modes[node] == MODE_CONSTANT) {
+        u32 constant = program->node_constants[node];
+        Type_Kind kind = (Type_Kind)types->kinds[type];
+        if (k->kinds[constant] == CONSTANT_STRING) {
+            Text bytes = k->strings[constant];
+            u64 data = data_string_bytes(program, bytes);
+            data_pointer(program, section, offset, SECTION_RODATA, data);
+            if (kind == KIND_STRING) {
+                u64 count = bytes.count;
+                memcpy(at + 8, &count, 8);
+            }
+        } else if (k->kinds[constant] == CONSTANT_FLOAT) {
+            double value = k->floats[constant];
+            if (types->sizes[type] == 4) {
+                float narrow = (float)value;
+                memcpy(at, &narrow, 4);
+            } else {
+                memcpy(at, &value, 8);
+            }
+        } else {
+            Int128 value = k->integers[constant];
+            u64 size = types->sizes[type];
+            for (u64 b = 0; b < size && b < 16; b++) at[b] = (u8)((b < 8 ? value.low >> (8 * b) : value.high >> (8 * (b - 8))));
+        }
+    } else if (s->node_kinds[node] == NODE_COMPOUND) {
+        u32 elements = s->node_b[node];
+        u64 next = 0;
+        for (u32 i = 0; i < list_count(s, elements); i++) {
+            u32 item = list_items(s, elements)[i];
+            bool named = s->node_kinds[item] == NODE_FIELD_VALUE;
+            u32 value = named ? s->node_b[item] : item;
+            if (types->kinds[type] == KIND_STRUCT) {
+                u32 field = named ? program->node_entities[item] : types->field_firsts[type] + i;
+                data_write(program, section, offset + types->field_offsets[field], types->field_types[field], value);
+            } else {
+                if (named) next = k->integers[program->node_constants[s->node_a[item]]].low;
+                u32 element = types->elements[type];
+                data_write(program, section, offset + next * types->sizes[element], element, value);
+                next++;
+            }
+        }
+    } else if (s->node_kinds[node] == NODE_NAME) {
+        // A constant aggregate named by its declaration.
+        u32 entity = program->node_entities[node];
+        u32 declaration = program->entities.nodes[entity];
+        u32 values = record_field(s, s->node_a[declaration], 3);
+        data_write(program, section, offset, type, list_items(s, values)[program->entities.value_indexes[entity]]);
+    }
+}
+
+void data_globals(Program *program) {
+    Source *s = &program->source;
+    Types *types = &program->types;
+    Entities *e = &program->entities;
+    program->global_offsets = ARENA_PUSH_ARRAY(program->lists, u64, e->count + 1);
+    // In the order of the entities, which is the order of the source. A
+    // constant in memory gets its bytes in rodata, a variable in data.
+    for (u32 entity = 0; entity < e->count; entity++) {
+        bool constant_in_memory = e->kinds[entity] == ENTITY_CONSTANT && e->constants[entity] == 0 && e->types[entity] != TYPE_INVALID &&
+                                  (types->kinds[e->types[entity]] == KIND_STRUCT || types->kinds[e->types[entity]] == KIND_ARRAY);
+        if (constant_in_memory) {
+            u32 type = e->types[entity];
+            u64 offset = data_reserve(program, SECTION_RODATA, types->sizes[type], types->aligns[type]);
+            program->global_offsets[entity] = offset;
+            u32 declaration = e->nodes[entity];
+            u32 values = record_field(s, s->node_a[declaration], 3);
+            data_write(program, SECTION_RODATA, offset, type, list_items(s, values)[e->value_indexes[entity]]);
+        }
+        if (e->kinds[entity] == ENTITY_VARIABLE && (e->flags[entity] & ENTITY_GLOBAL)) {
+            u32 type = e->types[entity];
+            u64 offset = data_reserve(program, SECTION_DATA, types->sizes[type], types->aligns[type]);
+            program->global_offsets[entity] = offset;
+            u32 declaration = e->nodes[entity];
+            u32 values = record_field(s, s->node_a[declaration], 3);
+            u32 index = e->value_indexes[entity];
+            u32 value = index < list_count(s, values) ? list_items(s, values)[index] : 0;
+            if (value != 0 && s->node_kinds[value] != NODE_UNDEFINED) data_write(program, SECTION_DATA, offset, type, value);
+        }
+    }
+}
+
+static u64 page_forward(u64 value) {
+    return (value + 4095) & ~(u64)4095;
+}
+
+bool data_image(Arena *arena, Program *program) {
+    u64 code_size = program->code_size;
+    u64 rodata_size = program->rodata.used;
+    u64 data_size = program->data.used;
+    program->rodata_start = page_forward(code_size);
+    program->data_start = program->rodata_start + page_forward(rodata_size);
+    program->image_size = program->data_start + page_forward(data_size);
+    if (program->image_size == 0) program->image_size = 4096;
+    u8 *image = arena_push(arena, program->image_size, 4096);
+    memcpy(image, program->code, code_size);
+    if (rodata_size > 0) memcpy(image + program->rodata_start, program->rodata.base, rodata_size);
+    if (data_size > 0) memcpy(image + program->data_start, program->data.base, data_size);
+    u64 starts[3] = {0, program->rodata_start, program->data_start};
+    // The pointers inside the data: their place in the image, and a rebase.
+    for (u32 i = 0; i + 3 < program->data_pointers.count; i += 4) {
+        u32 section = program->data_pointers.items[i];
+        u64 place = starts[section] + program->data_pointers.items[i + 1];
+        u64 target = starts[program->data_pointers.items[i + 2]] + program->data_pointers.items[i + 3];
+        memcpy(image + place, &target, 8);
+        u32_array_push(arena, &program->rebases, (u32)place);
+    }
+    // The references of the code: a displacement relative to the next instruction.
+    for (u32 i = 0; i + 2 < program->code_references.count; i += 3) {
+        u64 place = program->code_references.items[i];
+        u64 target = starts[program->code_references.items[i + 1]] + program->code_references.items[i + 2];
+        i32 relative = (i32)(target - (place + 4));
+        memcpy(image + place, &relative, 4);
+    }
+    program->image = image;
+    program->code = image;
+    bool result = program->image_size < ((u64)1 << 31);
+    return result;
+}

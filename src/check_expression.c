@@ -710,7 +710,11 @@ static Operand check_name(Checker *c, u32 node) {
         if (e->states[entity] != ENTITY_RESOLVED) resolve_entity(c, entity);
         c->program->node_entities[node] = entity;
         switch ((Entity_Kind)e->kinds[entity]) {
-        case ENTITY_CONSTANT: result = constant_operand(e->types[entity], e->constants[entity]); break;
+        case ENTITY_CONSTANT:
+            // A constant aggregate reads as a value in the constant data.
+            if (e->constants[entity] == 0) result = value_operand(e->types[entity]);
+            else result = constant_operand(e->types[entity], e->constants[entity]);
+            break;
         case ENTITY_TYPE: result.mode = MODE_TYPE; result.type = e->types[entity]; break;
         case ENTITY_VARIABLE:
             if (!(e->flags[entity] & ENTITY_GLOBAL) && e->procedures[entity] != c->procedure) {
@@ -842,6 +846,29 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
                 u32 field = field_find(types, operand.type, token_text(s, s->node_tokens[items[1]]));
                 if (field == 0) error_with_type(c, items[1], "the record has no field of this name", operand.type);
                 else result = constant_operand(TYPE_UNTYPED_INTEGER, constant_integer(c, int128_from_u64(types->field_offsets[field])));
+            }
+        }
+        break;
+    }
+    case BUILTIN_RAW_DATA: {
+        if (count != 1) {
+            error_at(c, node, "raw_data takes one value");
+        } else {
+            Operand operand = check_expression(c, items[0], TYPE_INVALID);
+            u32 type = operand.type;
+            Type_Kind kind = (Type_Kind)types->kinds[type];
+            if (operand.mode == MODE_INVALID) {
+                // A diagnostic exists.
+            } else if (kind == KIND_SLICE) {
+                result = value_operand(type_multi_pointer(types, types->elements[type]));
+            } else if (kind == KIND_STRING) {
+                result = value_operand(type_multi_pointer(types, TYPE_U8));
+            } else if (kind == KIND_ARRAY && operand.mode == MODE_VARIABLE) {
+                result = value_operand(type_multi_pointer(types, types->elements[type]));
+            } else if (kind == KIND_POINTER && types->kinds[types->elements[type]] == KIND_ARRAY) {
+                result = value_operand(type_multi_pointer(types, types->elements[types->elements[type]]));
+            } else {
+                error_with_type(c, items[0], "raw_data takes a slice, a string or an array variable, not", type);
             }
         }
         break;
@@ -1199,6 +1226,7 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
     case NODE_IMPLICIT_SELECTOR: result = check_implicit_selector(c, node, expected); break;
     case NODE_INDEX: result = check_index(c, node); break;
     case NODE_COMPOUND: result = check_compound(c, node, expected); break;
+    case NODE_SLICE: result = check_slice(c, node); break;
     case NODE_UNDEFINED:
         error_at(c, node, "--- is the value of a declaration only");
         break;

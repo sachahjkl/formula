@@ -120,7 +120,8 @@ The output is a function of the inputs. The rules:
 2. **A hash table is never walked to make an output.** A table whose entries reach an output has an array in the order of rule 1 beside it.
 3. **Each unit writes its result in its own slot**, chosen by its stable index. The place phase reads the slots in order.
 4. **No address and no time** in an output.
-5. **The test**: [../features/metaprogramming.md](../features/metaprogramming.md), "Determinism": 1 thread, 16 threads, and shuffled schedules give the same bytes.
+5. **No order of the evaluation of C.** The arguments of a C call run in an order that the compiler of the compiler chooses. A call with two arguments that each make a value gives other numbers of values under clang and chibicc, so other registers. Each value is made by its own statement; the test of the two builds finds a fault of this kind.
+6. **The test**: [../features/metaprogramming.md](../features/metaprogramming.md), "Determinism": 1 thread, 16 threads, and shuffled schedules give the same bytes.
 
 ## The state machines
 

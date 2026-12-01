@@ -122,6 +122,27 @@ typedef struct Program {
     u32 code_size;
     u32 *code_starts;
     u32 *code_ends;
+
+    // The constant data and the variables of the file, while the procedures
+    // are generated: see data.h.
+    Arena rodata;
+    Arena data;
+    Arena *lists;              // the arena of the lists below
+    U32_Array data_pointers;   // four words each: section, offset, target section, target offset
+    U32_Array code_references; // three words each: offset in the code, section, offset
+    u64 *global_offsets;       // for each entity of a variable of the file, its offset in data
+    u32 *string_slots;         // the interned strings of rodata, by hash of their bytes
+    u32 string_capacity;
+    U32_Array strings;         // two words each: offset in rodata, count of bytes
+
+    // The image: the code, then the constant data, then the data, each on its
+    // own pages, as the segments of a module. The rebases are the offsets of
+    // the words of the image that hold an address inside it.
+    u8 *image;
+    u64 image_size;
+    u64 rodata_start;
+    u64 data_start;
+    U32_Array rebases;
 } Program;
 
 // The procedure that a name at the level of the file declares, or NO_PROCEDURE.

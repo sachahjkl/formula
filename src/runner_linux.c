@@ -17,13 +17,20 @@ static i64 extend(Types *types, u32 type, u64 raw) {
 }
 
 bool run(Program *program, u32 procedure, const i64 *arguments, i64 *result) {
-    u64 size = ((u64)program->code_size + 4095) & ~(u64)4095;
-    if (size == 0) size = 4096;
+    u64 size = program->image_size;
     u8 *memory = system_code_memory(size);
     bool ok = memory != NULL;
     if (ok) {
-        memcpy(memory, program->code, program->code_size);
-        ok = system_code_seal(memory, size);
+        // The image at its base: each rebase adds the base, as the loader of modus does.
+        memcpy(memory, program->image, size);
+        for (u32 i = 0; i < program->rebases.count; i++) {
+            u64 word;
+            memcpy(&word, memory + program->rebases.items[i], 8);
+            word += (u64)memory;
+            memcpy(memory + program->rebases.items[i], &word, 8);
+        }
+        ok = system_memory_protect(memory, program->rodata_start, true, false) &&
+             system_memory_protect(memory + program->rodata_start, program->data_start - program->rodata_start, false, false);
         if (ok) {
             // Six arguments in the six registers: a callee reads the ones it has.
             Procedure_Six call = (Procedure_Six)(void *)(memory + program->code_starts[procedure]);

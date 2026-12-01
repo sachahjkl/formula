@@ -43,6 +43,7 @@ typedef enum Ir_Op {
     IR_COPY,          // a: the destination; b: the source; c: the count of bytes
     IR_ZERO,          // a: the destination; c: the count of bytes
     IR_BOUNDS,        // a: the index; b: the length: a trap unless index < length, unsigned
+    IR_DATA,          // the address of data: a: the section; b: the offset. No instruction, as a slot
 } Ir_Op;
 
 #define IR_NO_VALUE 0xFFFFFFFFu
