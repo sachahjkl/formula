@@ -97,7 +97,9 @@ static void edge_remove(Ir *ir, u32 block, u32 target) {
         for (u32 i = index; i + 1 < predecessors->count; i++) predecessors->items[i] = predecessors->items[i + 1];
         predecessors->count--;
         U32_Array *list = &ir->block_instructions[target];
-        for (u32 k = 0; k < list->count && ir->ops[list->items[k]] == IR_PHI; k++) {
+        // The phis lead their block; a phi that a pass made NOP may sit among them.
+        for (u32 k = 0; k < list->count && (ir->ops[list->items[k]] == IR_PHI || ir->ops[list->items[k]] == IR_NOP); k++) {
+            if (ir->ops[list->items[k]] != IR_PHI) continue;
             u32 operands = ir->c[list->items[k]];
             u32 count = ir->extra.items[operands];
             for (u32 i = index; i + 1 < count; i++) ir->extra.items[operands + 1 + i] = ir->extra.items[operands + 2 + i];
@@ -229,6 +231,167 @@ static bool unreachable_remove(Ir *ir, Arena *scratch) {
         }
         list->count = 0;
         ir->block_predecessors[block].count = 0;
+        changed = true;
+    }
+    return changed;
+}
+
+// A block that ends with a jump to a block that has no other predecessor
+// takes the instructions of that block: the jump goes, and the phis of the
+// target, which have one operand, become that operand. Inlining leaves such
+// chains at each call.
+static bool blocks_merge(Ir *ir) {
+    bool changed = false;
+    for (u32 block = 0; block < ir->block_count; block++) {
+        bool merged = true;
+        while (merged) {
+            merged = false;
+            U32_Array *list = &ir->block_instructions[block];
+            u32 last = terminator(ir, block);
+            if (last == IR_NO_VALUE || ir->ops[last] != IR_JUMP) continue;
+            u32 target = ir->a[last];
+            if (target == block || target == 0 || ir->block_predecessors[target].count != 1) continue;
+            U32_Array *moved = &ir->block_instructions[target];
+            list->count--;
+            for (u32 k = 0; k < moved->count; k++) {
+                u32 v = moved->items[k];
+                if (ir->ops[v] == IR_PHI) {
+                    replace(ir, v, operand(ir, ir->extra.items[ir->c[v] + 1]));
+                } else if (ir->ops[v] != IR_NOP) {
+                    ir->blocks[v] = block;
+                    u32_array_push(ir->arena, list, v);
+                    list = &ir->block_instructions[block];
+                }
+            }
+            moved->count = 0;
+            ir->block_predecessors[target].count = 0;
+            // The successors of the target now come from the block.
+            u32 end = terminator(ir, block);
+            u32 successors[2] = {IR_NO_VALUE, IR_NO_VALUE};
+            if (end != IR_NO_VALUE && ir->ops[end] == IR_JUMP) successors[0] = ir->a[end];
+            if (end != IR_NO_VALUE && ir->ops[end] == IR_BRANCH) {
+                successors[0] = ir->b[end];
+                successors[1] = ir->c[end] != ir->b[end] ? ir->c[end] : IR_NO_VALUE;
+            }
+            for (u32 i = 0; i < 2; i++) {
+                if (successors[i] == IR_NO_VALUE) continue;
+                U32_Array *predecessors = &ir->block_predecessors[successors[i]];
+                for (u32 p = 0; p < predecessors->count; p++) {
+                    if (predecessors->items[p] == target) predecessors->items[p] = block;
+                }
+            }
+            merged = true;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+#define ARM_SIZE_MOST 4
+
+static u32 value_append(Ir *ir, Ir_Op op, Ir_Type type, u32 block);
+
+// An instruction that can run on a path where the source did not run it:
+// no effect, no trap, no read of memory.
+static bool speculable(Ir_Op op) {
+    return (op >= IR_ADD && op <= IR_GREATER_EQUAL && op != IR_DIVIDE && op != IR_REMAINDER) || op == IR_NEGATE || op == IR_NOT ||
+           op == IR_CONVERT || op == IR_SELECT || op == IR_CONSTANT || op == IR_DATA || op == IR_PROCEDURE;
+}
+
+// The join that one side of a branch from the block reaches: the side itself,
+// or the target of a side that only the block enters and that holds a few
+// speculable instructions and a jump. IR_NO_VALUE when neither.
+static u32 arm_join(Ir *ir, u32 block, u32 side, bool *is_arm) {
+    u32 result = side;
+    *is_arm = false;
+    U32_Array *list = &ir->block_instructions[side];
+    u32 last = terminator(ir, side);
+    bool small = list->count >= 1 && list->count <= ARM_SIZE_MOST + 1 && last != IR_NO_VALUE && ir->ops[last] == IR_JUMP &&
+                 ir->block_predecessors[side].count == 1 && ir->block_predecessors[side].items[0] == block && side != 0;
+    if (small) {
+        for (u32 k = 0; k + 1 < list->count && small; k++) {
+            if (!speculable((Ir_Op)ir->ops[list->items[k]])) small = false;
+        }
+    }
+    if (small) {
+        result = ir->a[last];
+        *is_arm = true;
+    }
+    return result;
+}
+
+// If-conversion: a branch whose two sides meet at one join with no other
+// work than a few speculable instructions becomes a select for each phi of
+// the join, and a jump. Inlined comparisons (min, max, clamp) are the
+// common case; the cmov of a select costs less than a branch it mispredicts.
+static bool branches_convert(Ir *ir) {
+    bool changed = false;
+    for (u32 block = 0; block < ir->block_count; block++) {
+        u32 last = terminator(ir, block);
+        if (last == IR_NO_VALUE || ir->ops[last] != IR_BRANCH || ir->b[last] == ir->c[last]) continue;
+        u32 condition = operand(ir, ir->a[last]);
+        u32 sides[2] = {ir->b[last], ir->c[last]};
+        bool arms[2];
+        u32 join = arm_join(ir, block, sides[0], &arms[0]);
+        u32 other = arm_join(ir, block, sides[1], &arms[1]);
+        // A side that is not an arm is the join itself: a triangle.
+        if (join != other || join == block || (!arms[0] && !arms[1])) continue;
+        // The block that enters the join on each side.
+        u32 from[2] = {arms[0] ? sides[0] : block, arms[1] ? sides[1] : block};
+        u32 index[2] = {predecessor_index(ir, join, from[0]), predecessor_index(ir, join, from[1])};
+        U32_Array *phis = &ir->block_instructions[join];
+        bool integers = index[0] < ir->block_predecessors[join].count && index[1] < ir->block_predecessors[join].count;
+        for (u32 k = 0; k < phis->count && integers && ir->ops[phis->items[k]] == IR_PHI; k++) {
+            if (is_float((Ir_Type)ir->types[phis->items[k]])) integers = false;
+        }
+        if (!integers) continue;
+        // The instructions of the arms move before the branch, then a select
+        // for each phi, then the branch becomes a jump to the join.
+        U32_Array *list = &ir->block_instructions[block];
+        list->count--;
+        for (u32 s = 0; s < 2; s++) {
+            if (!arms[s]) continue;
+            U32_Array *arm = &ir->block_instructions[sides[s]];
+            for (u32 k = 0; k + 1 < arm->count; k++) {
+                ir->blocks[arm->items[k]] = block;
+                u32_array_push(ir->arena, list, arm->items[k]);
+                list = &ir->block_instructions[block];
+            }
+        }
+        u32 phi_count = 0;
+        while (phi_count < phis->count && ir->ops[phis->items[phi_count]] == IR_PHI) phi_count++;
+        u32 first_select = ir->count;
+        for (u32 k = 0; k < phi_count; k++) {
+            u32 phi = ir->block_instructions[join].items[k];
+            u32 operands = ir->c[phi];
+            u32 select = value_append(ir, IR_SELECT, (Ir_Type)ir->types[phi], block);
+            ir->a[select] = condition;
+            ir->b[select] = operand(ir, ir->extra.items[operands + 1 + index[0]]);
+            ir->c[select] = operand(ir, ir->extra.items[operands + 1 + index[1]]);
+            u32_array_push(ir->arena, &ir->block_instructions[block], select);
+        }
+        ir->ops[last] = IR_JUMP;
+        ir->a[last] = join;
+        ir->b[last] = IR_NO_VALUE;
+        ir->c[last] = IR_NO_VALUE;
+        u32_array_push(ir->arena, &ir->block_instructions[block], last);
+        // The edges of the sides leave the join, then the edge of the block
+        // comes with the select as the operand of each phi. Removing an edge
+        // shortens the lists in place, so the new operand fits.
+        edge_remove(ir, from[0], join);
+        if (from[1] != from[0]) edge_remove(ir, from[1], join);
+        u32_array_push(ir->arena, &ir->block_predecessors[join], block);
+        for (u32 k = 0; k < phi_count; k++) {
+            u32 operands = ir->c[ir->block_instructions[join].items[k]];
+            u32 count = ir->extra.items[operands];
+            ir->extra.items[operands + 1 + count] = first_select + k;
+            ir->extra.items[operands] = count + 1;
+        }
+        for (u32 s = 0; s < 2; s++) {
+            if (!arms[s]) continue;
+            ir->block_instructions[sides[s]].count = 0;
+            ir->block_predecessors[sides[s]].count = 0;
+        }
         changed = true;
     }
     return changed;
@@ -618,6 +781,19 @@ static void scalar_replace(Ir *ir, Arena *scratch) {
     }
 }
 
+// The values that a pass made NOP leave their blocks, so the phis of a
+// block are its first instructions again.
+static void nops_remove(Ir *ir) {
+    for (u32 block = 0; block < ir->block_count; block++) {
+        U32_Array *list = &ir->block_instructions[block];
+        u32 kept = 0;
+        for (u32 k = 0; k < list->count; k++) {
+            if (ir->ops[list->items[k]] != IR_NOP) list->items[kept++] = list->items[k];
+        }
+        list->count = kept;
+    }
+}
+
 void optimize(Ir *ir) {
     Temp scratch = scratch_begin(&ir->arena, 1);
     scalar_replace(ir, scratch.arena);
@@ -625,15 +801,10 @@ void optimize(Ir *ir) {
     for (u32 round = 0; round < ROUNDS_MOST && changed; round++) {
         changed = fold(ir);
         if (unreachable_remove(ir, scratch.arena)) changed = true;
-        // The values that a round made NOP leave their blocks.
-        for (u32 block = 0; block < ir->block_count; block++) {
-            U32_Array *list = &ir->block_instructions[block];
-            u32 kept = 0;
-            for (u32 k = 0; k < list->count; k++) {
-                if (ir->ops[list->items[k]] != IR_NOP) list->items[kept++] = list->items[k];
-            }
-            list->count = kept;
-        }
+        nops_remove(ir);
+        if (branches_convert(ir)) changed = true;
+        if (blocks_merge(ir)) changed = true;
+        nops_remove(ir);
     }
     dead_remove(ir, scratch.arena);
     ir_resolve_operands(ir);
