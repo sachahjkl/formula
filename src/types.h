@@ -118,6 +118,34 @@ typedef struct Types {
     bool frozen;
 } Types;
 
+// The structural types that a speculative check makes on a thread
+// (src/md/infrastructure/units.md, layer 1): ranges of the arrays of the
+// types and of the fields that the thread owns, and an intern table of the
+// unit, which each unit clears. A named type (a record, a union, an
+// enumeration, a distinct type) still fails the speculation.
+typedef struct Types_Pending {
+    u32 type_next;
+    u32 type_limit;
+    u32 field_next;
+    u32 field_limit;
+    u32 *slots;        // the pending type + 1, by the hash of its shape
+    u32 capacity;
+    u32 *used;         // the slots that the unit filled
+    u32 used_count;
+} Types_Pending;
+
+// The pending tables of the calling thread, or NULL.
+void types_pending_select(Types_Pending *pending);
+// Where the next field of type_field_add goes: the end of the fields, or the
+// next pending field in a speculation. The first field of a list of fields.
+u32 type_fields_next(Types *types);
+// The intern table of a new unit, empty.
+void types_pending_unit(Types_Pending *pending);
+// The pending types first to end, in their order, into the shared table:
+// map[t - map_base] takes the final index of each. A pending type reads
+// only shared types and pending types before it.
+void types_pending_join(Types *types, u32 first, u32 end, u32 *map, u32 map_base, u32 map_end);
+
 // The bound of the types and of the fields comes from the count of nodes:
 // each node makes a few of each at most.
 bool types_create(Types *types, Arena *arena, u32 node_count);

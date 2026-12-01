@@ -58,6 +58,9 @@ typedef struct Thread_Context {
     // The speculative check of a body on this thread met a write to shared
     // state (src/md/infrastructure/compiler_architecture.md, "The parallel check of bodies").
     bool speculation_failed;
+    // The tables of the types that a speculation of this thread makes
+    // (Types_Pending in types.h), or NULL.
+    void *pending_types;
 } Thread_Context;
 
 // The compiler has no thread-local storage with no C library: each thread

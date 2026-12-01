@@ -1,5 +1,6 @@
 #include "types.h"
 #include "arena.h"
+#include "system.h"
 
 
 // The last type and the last fields take the writes of a speculation that failed.
@@ -137,6 +138,72 @@ static bool shape_equal(Types *types, u32 type, Type_Kind kind, u32 element, u64
 }
 
 // Finds the shape, or makes it. A new shape takes the fields at first.
+static bool shape_equal(Types *types, u32 type, Type_Kind kind, u32 element, u64 count, u32 base, u32 first, u32 field_count, u32 result_count, u8 flags, u8 call_form);
+
+static Types_Pending *pending_of(void) {
+    return (Types_Pending *)((Thread_Context *)system_thread_pointer())->pending_types;
+}
+
+void types_pending_select(Types_Pending *pending) {
+    ((Thread_Context *)system_thread_pointer())->pending_types = pending;
+}
+
+u32 type_fields_next(Types *types) {
+    Types_Pending *pending = types->frozen ? pending_of() : NULL;
+    return pending != NULL ? pending->field_next : types->field_count;
+}
+
+void types_pending_unit(Types_Pending *pending) {
+    for (u32 i = 0; i < pending->used_count; i++) pending->slots[pending->used[i]] = 0;
+    pending->used_count = 0;
+}
+
+// A structural type that the shared table does not hold, in a speculation:
+// the pending one of the unit with this shape, or a new one in the range of
+// the thread; with no room, the speculation fails.
+static u32 pending_intern(Types *types, u32 hash, Type_Kind kind, u32 element, u64 count, u32 base, u32 first, u32 field_count, u32 result_count, u8 flags, u8 call_form, bool *created) {
+    Types_Pending *p = pending_of();
+    u32 result = types->capacity - 1;
+    *created = false;
+    if (p == NULL || p->used_count * 2 >= p->capacity) {
+        speculation_fail();
+    } else {
+        u32 mask = p->capacity - 1;
+        u32 slot = hash & mask;
+        bool found = false;
+        while (!found && p->slots[slot] != 0) {
+            u32 held = p->slots[slot] - 1;
+            if (shape_equal(types, held, kind, element, count, base, first, field_count, result_count, flags, call_form)) {
+                result = held;
+                found = true;
+            } else {
+                slot = (slot + 1) & mask;
+            }
+        }
+        if (!found && p->type_next < p->type_limit) {
+            result = p->type_next++;
+            types->kinds[result] = (u8)kind;
+            types->sizes[result] = 0;
+            types->aligns[result] = 1;
+            types->flags[result] = flags;
+            types->names[result] = (Text){NULL, 0};
+            types->elements[result] = element;
+            types->counts[result] = count;
+            types->bases[result] = base;
+            types->field_firsts[result] = first;
+            types->field_counts[result] = field_count;
+            types->result_counts[result] = result_count;
+            types->call_forms[result] = call_form;
+            p->slots[slot] = result + 1;
+            p->used[p->used_count++] = slot;
+            *created = true;
+        } else if (!found) {
+            speculation_fail();
+        }
+    }
+    return result;
+}
+
 static u32 shape_intern(Types *types, Type_Kind kind, u32 element, u64 count, u32 base, u32 first, u32 field_count, u32 result_count, u8 flags, u8 call_form, bool *created) {
     if (types->intern_count * 2 >= types->intern_capacity) fault_stop(__FILE__, __LINE__, "the interned types passed their bound");
     u32 mask = types->intern_capacity - 1;
@@ -146,9 +213,8 @@ static u32 shape_intern(Types *types, Type_Kind kind, u32 element, u64 count, u3
     while (result == 0) {
         u32 held = types->intern_slots[slot];
         if (held == 0 && types->frozen) {
-            speculation_fail();
-            result = types->capacity - 1;
-            *created = false;
+            u32 hash = shape_hash(types, kind, element, count, base, first, field_count, result_count, flags, call_form);
+            result = pending_intern(types, hash, kind, element, count, base, first, field_count, result_count, flags, call_form, created);
             break;
         } else if (held == 0) {
             result = type_raw(types, kind, 0, 1, flags);
@@ -269,6 +335,12 @@ u32 type_bit_set(Types *types, u32 element, u32 backing, u64 lowest, u64 bits) {
     return result;
 }
 
+// The pending fields that an equal shape made useless go back to the range.
+static void pending_fields_back(Types *types, u32 first_field, u32 count, bool created) {
+    Types_Pending *pending = types->frozen ? pending_of() : NULL;
+    if (pending != NULL && !created && first_field + count == pending->field_next) pending->field_next = first_field;
+}
+
 u32 type_procedure(Types *types, u32 first_field, u32 parameter_count, u32 result_count, u8 flags, u8 call_form) {
     bool created;
     u32 result = shape_intern(types, KIND_PROCEDURE, 0, 0, 0, first_field, parameter_count, result_count, flags, call_form, &created);
@@ -276,6 +348,7 @@ u32 type_procedure(Types *types, u32 first_field, u32 parameter_count, u32 resul
     types->aligns[result] = 8;
     // An equal shape exists: the new fields are not needed.
     if (!created && first_field + parameter_count + result_count == types->field_count) types->field_count = first_field;
+    pending_fields_back(types, first_field, parameter_count + result_count, created);
     return result;
 }
 
@@ -283,6 +356,7 @@ u32 type_tuple(Types *types, u32 first_field, u32 count) {
     bool created;
     u32 result = shape_intern(types, KIND_TUPLE, 0, 0, 0, first_field, count, 0, 0, 0, &created);
     if (!created && first_field + count == types->field_count) types->field_count = first_field;
+    pending_fields_back(types, first_field, count, created);
     return result;
 }
 
@@ -306,7 +380,11 @@ u32 type_distinct(Types *types, u32 of) {
 
 u32 type_field_add(Types *types, Text name, u32 type) {
     u32 result;
-    if (types->frozen) {
+    Types_Pending *pending = types->frozen ? pending_of() : NULL;
+    if (pending != NULL && pending->field_next < pending->field_limit) {
+        // A field of a pending procedure or tuple type, in the range of the thread.
+        result = pending->field_next++;
+    } else if (types->frozen) {
         speculation_fail();
         result = types->field_capacity - TYPES_TRASH_FIELDS;
     } else {
@@ -490,5 +568,41 @@ void type_print(Types *types, u32 type, Output *output) {
         case KIND_ENUM: output_c(output, "enum"); break;
         default: output_c(output, "?"); break;
         }
+    }
+}
+
+void types_pending_join(Types *types, u32 first, u32 end, u32 *map, u32 map_base, u32 map_end) {
+    for (u32 t = first; t < end; t++) {
+        // The parts of the type, through the pending types before it.
+        u32 element = types->elements[t];
+        u32 base = types->bases[t];
+        if (element >= map_base && element < map_end) element = map[element - map_base];
+        if (base >= map_base && base < map_end) base = map[base - map_base];
+        u32 count = types->field_counts[t] + types->result_counts[t];
+        u32 fields = types->field_firsts[t];
+        if (count > 0) {
+            fields = types->field_count;
+            for (u32 i = 0; i < count; i++) {
+                u32 from = types->field_firsts[t] + i;
+                u32 field_type = types->field_types[from];
+                if (field_type >= map_base && field_type < map_end) field_type = map[field_type - map_base];
+                u32 field = type_field_add(types, types->field_names[from], field_type);
+                types->field_offsets[field] = types->field_offsets[from];
+                types->field_flags[field] = types->field_flags[from];
+                types->field_values[field] = types->field_values[from];
+                types->field_nodes[field] = types->field_nodes[from];
+            }
+        }
+        bool created;
+        u32 result = shape_intern(types, (Type_Kind)types->kinds[t], element, types->counts[t], base, fields, types->field_counts[t], types->result_counts[t],
+                                  (u8)types->flags[t], types->call_forms[t], &created);
+        if (created) {
+            types->sizes[result] = types->sizes[t];
+            types->aligns[result] = types->aligns[t];
+            types->names[result] = types->names[t];
+        } else if (count > 0 && fields + count == types->field_count) {
+            types->field_count = fields;
+        }
+        map[t - map_base] = result;
     }
 }

@@ -1052,7 +1052,7 @@ static void atomic_orders(Checker *c, u32 *items, u32 from, u32 count) {
 // a, b := built_in(...) finds them as for a call.
 static u32 results_type(Checker *c, const u32 *results, u32 count) {
     Types *types = c->types;
-    u32 first = types->field_count;
+    u32 first = type_fields_next(types);
     for (u32 i = 0; i < count; i++) type_field_add(types, (Text){NULL, 0}, results[i]);
     u32 result = type_procedure(types, first, 0, count, 0, CALL_FORM_DEFAULT);
     return result;

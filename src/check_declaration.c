@@ -512,7 +512,7 @@ static void intrinsics_create(Checker *c) {
         types->sizes[order] = 8;
         types->aligns[order] = 8;
         types->flags[order] = TYPE_FLAG_SIGNED;
-        u32 first = types->field_count;
+        u32 first = type_fields_next(types);
         for (u32 i = 0; i < COUNT_OF(orders); i++) {
             u32 f = type_field_add(types, text_of_c(orders[i]), order);
             types->field_values[f] = int128_from_u64(i);
@@ -589,7 +589,7 @@ u32 check_procedure_type(Checker *c, u32 node) {
             c->program->node_types[field] = type;
         }
     }
-    u32 first = types->field_count;
+    u32 first = type_fields_next(types);
     u32 counts[2] = {0, 0};
     u8 type_flags = (flags & PROCEDURE_DIVERGING) ? TYPE_FLAG_DIVERGING : 0;
     for (u32 l = 0; l < 2; l++) {
@@ -632,7 +632,7 @@ static u32 check_enum_type(Checker *c, u32 node) {
     u32 member_count = list_count(s, members);
     Int128 values[1];
     (void)values;
-    u32 first = types->field_count;
+    u32 first = type_fields_next(types);
     for (u32 i = 0; i < member_count; i++) type_field_add(types, (Text){NULL, 0}, result);
     types->field_firsts[result] = first;
     types->field_counts[result] = member_count;
@@ -684,7 +684,7 @@ static u32 check_struct_type(Checker *c, u32 node, u32 result) {
         if (type == result) error_at(c, type_node, "a record cannot hold itself: hold a pointer to it");
         c->program->node_types[field] = type;
     }
-    u32 first = types->field_count;
+    u32 first = type_fields_next(types);
     u32 count = 0;
     for (u32 i = 0; i < list_count(s, fields); i++) {
         u32 field = list_items(s, fields)[i];
@@ -733,7 +733,7 @@ static u32 check_union_type(Checker *c, u32 node, u32 result) {
     if (flags & UNION_SHARED_NIL) types->flags[result] |= TYPE_FLAG_SHARED_NIL;
     u32 count = list_count(s, variants);
     for (u32 i = 0; i < count; i++) c->program->node_types[list_items(s, variants)[i]] = check_type(c, list_items(s, variants)[i]);
-    u32 first = types->field_count;
+    u32 first = type_fields_next(types);
     for (u32 i = 0; i < count; i++) {
         u32 variant = c->program->node_types[list_items(s, variants)[i]];
         for (u32 j = 0; j < i; j++) {
@@ -1287,6 +1287,10 @@ typedef struct Speculation {
     u32 *call_firsts;
     u32 *call_ends;
     bool *failed;
+    // The pending types of each worker, and of each body: their range.
+    Types_Pending pending[64];
+    u32 *type_firsts;
+    u32 *type_ends;
 } Speculation;
 
 // The nodes of a procedure: from the first node of its literal to its own.
@@ -1328,9 +1332,21 @@ static void speculation_job(void *argument, u32 worker, u32 index) {
     c->constant_limit = work->constant_limits[index];
     c->diagnostics->count = 0;
     u32 call_first = work->calls[worker].count;
+    Types_Pending *pending = &work->pending[worker];
+    types_pending_select(pending);
+    types_pending_unit(pending);
+    u32 type_first = pending->type_next;
+    u32 field_first = pending->field_next;
     speculation_reset();
     check_procedure_body(c, procedure);
     bool failed = speculation_failed();
+    if (failed) {
+        // Its pending types and fields give their room back.
+        pending->type_next = type_first;
+        pending->field_next = field_first;
+    }
+    work->type_firsts[index] = type_first;
+    work->type_ends[index] = pending->type_next;
     work->failed[index] = failed;
     work->entity_ends[index] = c->entity_next;
     work->constant_ends[index] = c->constant_next;
@@ -1358,6 +1374,40 @@ static void speculation_job(void *argument, u32 worker, u32 index) {
     }
 }
 
+// The indices of the pending types of a body, rewritten to their final ones:
+// the types and conversions of its nodes, the types of its entities, and
+// the values of its constants of typeid, once each.
+static u32 pending_final(u32 type, const u32 *map, u32 base, u32 end) {
+    return type >= base && type < end ? map[type - base] : type;
+}
+
+static void pending_typeid(Checker *c, Speculation *work, u32 constant, const u32 *map, u32 base, u32 end, u8 *rewritten) {
+    Constants *k = &c->program->constants;
+    u32 first = work->constant_starts[0];
+    if (constant >= first && constant - first < k->count - first && !rewritten[constant - first]) {
+        rewritten[constant - first] = 1;
+        u64 value = k->integers[constant].low;
+        if (value > 0) k->integers[constant] = int128_from_u64((u64)pending_final((u32)(value - 1), map, base, end) + 1);
+    }
+}
+
+static void pending_rewrite(Checker *c, Speculation *work, u32 index, const u32 *map, u32 base, u32 end, u8 *rewritten) {
+    Program *program = c->program;
+    u32 procedure = work->procedures[index];
+    u32 first = procedure_first_node(c, procedure);
+    u32 last = program->procedure_nodes[procedure];
+    for (u32 node = first; node <= last; node++) {
+        program->node_types[node] = pending_final(program->node_types[node], map, base, end);
+        program->node_conversions[node] = pending_final(program->node_conversions[node], map, base, end);
+        if (program->node_types[node] == TYPE_TYPEID && program->node_modes[node] == MODE_CONSTANT) pending_typeid(c, work, program->node_constants[node], map, base, end, rewritten);
+    }
+    Entities *e = &program->entities;
+    for (u32 entity = work->entity_starts[index]; entity < work->entity_ends[index]; entity++) {
+        e->types[entity] = pending_final(e->types[entity], map, base, end);
+        if (e->types[entity] == TYPE_TYPEID && e->kinds[entity] == ENTITY_CONSTANT) pending_typeid(c, work, e->constants[entity], map, base, end, rewritten);
+    }
+}
+
 static void bodies_speculate(Checker *c) {
     Program *program = c->program;
     Source *s = c->source;
@@ -1382,6 +1432,8 @@ static void bodies_speculate(Checker *c) {
     work->call_firsts = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
     work->call_ends = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
     work->failed = ARENA_PUSH_ARRAY(c->arena, bool, count + 1);
+    work->type_firsts = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
+    work->type_ends = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
     // The ranges, in the order of the procedures, from the ends of the arrays.
     u64 entity_at = e->count;
     u64 constant_at = k->count;
@@ -1403,11 +1455,41 @@ static void bodies_speculate(Checker *c) {
             if (!arena_create(&s->check_arenas[t], (u64)1 << 32)) fault_stop(__FILE__, __LINE__, "the system refused the arena of a thread of the check");
             s->check_arena_count = t + 1;
         }
-        c->types->frozen = true;
+        // The pending types: the upper half of the free types and fields,
+        // a range for each worker; the joins below leave nothing there.
+        Types *types = c->types;
+        u32 free_types = types->capacity - 1 - types->count;
+        u32 region_base = types->count + free_types / 2;
+        u32 type_share = (free_types - free_types / 2) / threads;
+        u32 free_fields = types->field_capacity - 1024 - types->field_count;
+        u32 field_base = types->field_count + free_fields / 2;
+        u32 field_share = (free_fields - free_fields / 2) / threads;
+        for (u32 t = 0; t < threads; t++) {
+            Types_Pending *p = &work->pending[t];
+            p->type_next = region_base + t * type_share;
+            p->type_limit = p->type_next + type_share;
+            p->field_next = field_base + t * field_share;
+            p->field_limit = p->field_next + field_share;
+            p->capacity = 4096;
+            p->slots = ARENA_PUSH_ARRAY(c->arena, u32, p->capacity);
+            p->used = ARENA_PUSH_ARRAY(c->arena, u32, p->capacity);
+        }
+        u32 region_end = region_base + type_share * threads;
+        types->frozen = true;
         jobs_run(c->arena, threads, options != NULL ? options->schedule_seed : 0, count, speculation_job, work);
-        c->types->frozen = false;
+        types->frozen = false;
+        types_pending_select(NULL);
         e->count = (u32)entity_at;
         k->count = (u32)constant_at;
+        // The pending types of the bodies that passed, in the order of the
+        // procedures: into the shared table, then their indices rewritten.
+        u32 *map = ARENA_PUSH_ARRAY_UNINITIALIZED(c->arena, u32, region_end - region_base + 1);
+        u8 *rewritten = ARENA_PUSH_ARRAY(c->arena, u8, (u32)(constant_at - work->constant_starts[0]) + 1);
+        for (u32 i = 0; i < count; i++) {
+            if (work->failed[i] || work->type_ends[i] == work->type_firsts[i]) continue;
+            types_pending_join(types, work->type_firsts[i], work->type_ends[i], map, region_base, region_end);
+            pending_rewrite(c, work, i, map, region_base, region_end, rewritten);
+        }
         // The context calls of the bodies that passed, in the order of the procedures.
         for (u32 i = 0; i < count; i++) {
             U32_Array *calls = &work->calls[work->call_workers[i]];

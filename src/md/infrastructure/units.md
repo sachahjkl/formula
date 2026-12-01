@@ -22,9 +22,17 @@ The typecheck by units of [compiler_architecture.md](compiler_architecture.md), 
 - **A unit that waits restarts from its start** when it runs again. Refused for now: a checker that yields in place, with its stack of work in the record of the unit. It is the form of the end, and it waits for a measure that shows the restarts above a tenth of the check.
 - **A missing name is a wait**, not an error: the unit waits on the name. At `Typechecked_All` the build program can add the declaration; the units that wait on a name that now exists run again, and no other unit checks again. With no addition, the waits are the errors.
 
+## The state of layer 1
+
+- **Only structural types pend** (pointers, slices, arrays, `#simd`, `#soa`, bit sets, procedure and tuple types): their fields are never named by a node, so the join rewrites no field. A named type (a record, a union, an enumeration, a distinct type) still fails the speculation.
+- **The ranges of the threads** are the upper half of the free types and of the free fields; a body that fails gives its room back, and its intern table is cleared for the next body. The joins leave the ranges dead before the check on one thread makes types.
+- **The first field of a list** comes from `type_fields_next`: code that took `types->field_count` as the place of the next field (`results_type`, the procedure types) read the shared end while the fields went to the pending range, and the results of a compare and exchange lost their types.
+- **The numbers are the ones of a check on one thread**: a body that passes made no type that an earlier body made, and the joins intern in the order of the procedures, so a corpus of bodies with types of their own gives the same bytes as before the layer.
+- **Measure** (2026-12-05, 60,000 procedures that each make an array type of their own, load 57): the check on 16 threads 534 to 544 ms before, 265 to 390 ms after; the same output bytes at 1 and 16 threads, under a shuffled schedule, and as the compiler before.
+
 ## The layers
 
-1. **Pending types and fields for the bodies.** A speculative body that makes a type passes; the join interns its types and rewrites its facts. Test: bodies that each make types of their own (pointers, slices, arrays of their own shapes) pass the speculation, and the bytes are the same at 1 and 16 threads and under shuffled schedules.
+1. **Done: pending types and fields for the bodies.** A speculative body that makes a type passes; the join interns its types and rewrites its facts. Test: bodies that each make types of their own (pointers, slices, arrays of their own shapes) pass the speculation, and the bytes are the same at 1 and 16 threads and under shuffled schedules.
 2. **The declarations as units in waves**, with pending procedures. Measure: the resolution of the corpus on 16 threads against 61 to 92 ms on one.
 3. **A missing name as a wait**, and the rounds of the messages replaced by the units that wait. Test: `tests/messages_wait.fm` with no check of the whole module again; a count of the units that each round checks.
 4. **The checker that yields in place**, if the measure of layer 2 asks for it.
