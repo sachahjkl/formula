@@ -31,7 +31,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Maybe
 
-- **Native execution of compile-time code**: waits for a measure that shows the interpreter above 10% of a build of modus ([src/md/features/metaprogramming.md](src/md/features/metaprogramming.md), "Refused forms").
+- **Native execution of pure compile-time code**: opt-in `--impure` already JIT-compiles `#run` to native x86-64 under W^X for interactive host tools such as `examples/visualiser/`; accelerating pure `#run` waits for a measure that shows the SSA interpreter above 10% of a build of modus ([src/md/features/metaprogramming.md](src/md/features/metaprogramming.md), "Opt-in `--impure` native `#run`").
 - **ARM64**: the module contract of modus names it as a second target. Waits for a decision of the owner after the switch on x86-64.
 - **Self-hosting**: the compiler rewritten in formula, built by the C compiler, once the C compiler builds all of modus and runs in the native chain through a lexicon of modus ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)). Measure: the formula compiler built by the C compiler builds itself to the same bytes.
 - **Inline assembly**: blocks with declared inputs, outputs and clobbers, as the `asm()` of the fork of Odin, so a new instruction needs no change of the compiler. Waits for the backend and its allocator, and for a use that an intrinsic does not cover ([src/md/features/language.md](src/md/features/language.md), "Procedures").

@@ -69,8 +69,9 @@ static int usage(Output *out, int exit_code) {
     output_c(out, "\n");
 
     output_styled(out, OUTPUT_HEADING, "Options");
-    output_styled(out, OUTPUT_MUTED, "  (before the command)\n");
+    output_styled(out, OUTPUT_MUTED, "  (before the command, or after build)\n");
     usage_row(out, "--release",       "",                34, "Enable release optimizations");
+    usage_row(out, "--impure",        "",                34, "Allow native host #run (OS calls, foreign DLLs)");
     usage_row(out, "--out",           "<folder>",        34, "Output folder for build (default: build/out)");
     usage_row(out, "--collection",    "<name>=<folder>", 34, "Map an import collection to a folder");
     usage_row(out, "--define",        "<NAME>=<value>",  34, "Set a compile-time #config value");
@@ -340,7 +341,8 @@ int formula_main(int argument_count, char **argument_values) {
     library_collection(environment);
     for (int i = 1; i < argument_count && count < 64; i++) {
         Text argument = text_of_c(argument_values[i]);
-        if (count == 0 && text_equal(argument, TEXT("--collection")) && i + 1 < argument_count) {
+        bool accept_option = count == 0 || (count == 1 && text_equal(arguments[0], TEXT("build")));
+        if (accept_option && text_equal(argument, TEXT("--collection")) && i + 1 < argument_count) {
             Text value = text_of_c(argument_values[++i]);
             u64 equal = 0;
             while (equal < value.count && value.bytes[equal] != '=') equal++;
@@ -352,7 +354,7 @@ int formula_main(int argument_count, char **argument_values) {
                 collections->paths[collections->count] = (Text){value.bytes + equal + 1, value.count - equal - 1};
                 collections->count++;
             }
-        } else if (count == 0 && text_equal(argument, TEXT("--define")) && i + 1 < argument_count) {
+        } else if (accept_option && text_equal(argument, TEXT("--define")) && i + 1 < argument_count) {
             Text value = text_of_c(argument_values[++i]);
             u64 equal = 0;
             while (equal < value.count && value.bytes[equal] != '=') equal++;
@@ -363,9 +365,11 @@ int formula_main(int argument_count, char **argument_values) {
                 command_options.define_values[command_options.define_count] = (Text){value.bytes + equal + 1, value.count - equal - 1};
                 command_options.define_count++;
             }
-        } else if (count == 0 && text_equal(argument, TEXT("--release"))) {
+        } else if (accept_option && text_equal(argument, TEXT("--release"))) {
             command_options.release = true;
-        } else if (count == 0 && (text_equal(argument, TEXT("--threads")) || text_equal(argument, TEXT("--schedule-seed")) || text_equal(argument, TEXT("--chunk-tokens"))) && i + 1 < argument_count) {
+        } else if (accept_option && text_equal(argument, TEXT("--impure"))) {
+            command_options.impure = true;
+        } else if (accept_option && (text_equal(argument, TEXT("--threads")) || text_equal(argument, TEXT("--schedule-seed")) || text_equal(argument, TEXT("--chunk-tokens"))) && i + 1 < argument_count) {
             Text value = text_of_c(argument_values[++i]);
             u64 number = 0;
             for (u64 k = 0; k < value.count; k++) {
@@ -376,7 +380,7 @@ int formula_main(int argument_count, char **argument_values) {
             if (text_equal(argument, TEXT("--threads"))) command_options.threads = (u32)number;
             else if (text_equal(argument, TEXT("--chunk-tokens"))) command_options.chunk_tokens = (u32)number;
             else command_options.schedule_seed = number;
-        } else if (count == 0 && text_equal(argument, TEXT("--out")) && i + 1 < argument_count) {
+        } else if (accept_option && text_equal(argument, TEXT("--out")) && i + 1 < argument_count) {
             command_options.output_folder = text_of_c(argument_values[++i]);
         } else {
             arguments[count++] = argument;

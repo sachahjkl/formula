@@ -195,15 +195,25 @@ A modification is deterministic only if no other unit used the old form before i
 
 A workspace in the modification mode holds `f :: proc() -> int { return 1 }` and `K :: #run f()`. The build program replaces the body of `f` with `return 2` in its `Typechecked` wave, and records a second replacement of `f` at `Typechecked_All`. Compile it with 1 thread, 16 threads, and `--schedule-seed=N` for 100 seeds. Each compile must give `K = 2`, refuse the second replacement with the same text, and write the same build record, log and outputs.
 
-## Determinism
+## Determinism and `--impure`
 
-What compile-time code can read:
+Pure `#run` is the default. What pure compile-time code can read:
 
 - **The files of the inputs.** The build program names each input with `input_file` or `input_folder`. The compiler records the path and the BLAKE3 hash of each file it reads. A recipe of modus gives the inputs by hash, so the record of the compile names exactly what it read. `#load("name")` reads a path from the folder of its file, `..` allowed, as in Odin (decided by the owner on 2026-12-02, so the translated code of modus reads its resources unchanged); its value is a constant string, and a variable with no type that it starts has the type `[]u8`, as in Odin (`kernel_file := #load(...)` of the boot program of modus); the record of each file that it reads, with its hash, comes with the cache of modules.
 - **The options, the source and the messages.**
 - **Its own memory.** Each run has an arena of the interpreter. A pointer of compile-time code is an offset in that memory: it never shows an address of the host.
 
-What it cannot read: a clock, the environment, a path of the host that is not an input, the network, a random source (a seed in the options gives a generator of the base library), the count of threads, the order of the work.
+What pure compile-time code cannot read: a clock, the environment, a path of the host that is not an input, the network, a foreign procedure, a raw system call, a random source (a seed in the options gives a generator of the base library), the count of threads, the order of the work. Attempting a foreign call or raw `syscall` without `--impure` stops the compile with a diagnostic stating `--impure` is required.
+
+### Opt-in `--impure` native `#run`
+
+Passing `--impure` (for example `formula build --impure examples/visualiser`) opts out of the pure sandbox for interactive host tooling such as a live compilation visualiser:
+
+- **Native x86-64 execution with strict W^X.** Formula compiles the `#run` call graph with its own x86-64 backend into host memory (`mmap` RW -> relocate/bind -> `mprotect` RX on Linux; `VirtualAlloc` RW -> relocate/bind -> `VirtualProtect` RX on Windows) and unmaps it when the `#run` returns.
+- **Live `base:compiler` bridge.** `IR_HOST` calls (`workspace_create`, `workspace_begin`, `message_next`, `declaration_*`, `procedure_*`, `code_add`, `output_*`) invoke the live compiler in-process through a single native host trampoline that respects the host C ABI (`System V` on Linux, `Win64` on Windows) and preserves Formula's `r15` context register.
+- **Dynamic host bindings.** On Windows, `foreign _` procedures bind via `LoadLibraryA` + `GetProcAddress` (`kernel32.dll`, `user32.dll`, `gdi32.dll`, etc.) with 14-byte `jmp [rip+0]` stubs, and `proc "win64"` callbacks execute natively. On Linux, raw `syscall` instructions execute natively and `formula:linux`'s `linux_slots` table is bound automatically to the host's Linux syscall shims.
+- **Host OS identification.** `compiler.HOST_OS` is `Host_Os.Unknown` in pure mode (preserving byte-for-byte host independence) and `.Linux` or `.Windows` under `--impure`.
+- **Modus recipes never pass `--impure`.** Pure reproducible builds remain the uncompromised default.
 
 What it can write: only the outputs that `output_place` names, in the folder of the outputs, and the messages of the log. A recipe of modus takes the outputs as a tree.
 

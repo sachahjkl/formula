@@ -120,6 +120,67 @@ bool system_memory_protect(void *address, u64 size, bool execute, bool write) {
     return result;
 }
 
+void *system_foreign_symbol(Text name) {
+    (void)name;
+    void *result = NULL;
+    return result;
+}
+
+static i64 linux_shim_open(const u8 *path, i32 flags, u32 mode) { i64 r = system_call(2, (i64)path, flags, mode, 0, 0, 0); return r; }
+static i64 linux_shim_close(i32 fd) { i64 r = system_call(3, fd, 0, 0, 0, 0, 0); return r; }
+static i64 linux_shim_read(i32 fd, void *buf, u64 count) { i64 r = system_call(0, fd, (i64)buf, (i64)count, 0, 0, 0); return r; }
+static i64 linux_shim_write(i32 fd, const void *buf, u64 count) { i64 r = system_call(1, fd, (i64)buf, (i64)count, 0, 0, 0); return r; }
+static i64 linux_shim_lseek(i32 fd, i64 offset, i32 whence) { i64 r = system_call(8, fd, offset, whence, 0, 0, 0); return r; }
+static i64 linux_shim_unlink(const u8 *path) { i64 r = system_call(87, (i64)path, 0, 0, 0, 0, 0); return r; }
+static i64 linux_shim_mkdir(const u8 *path, u32 mode) { i64 r = system_call(83, (i64)path, mode, 0, 0, 0, 0); return r; }
+static i64 linux_shim_ftruncate(i32 fd, i64 length) { i64 r = system_call(77, fd, length, 0, 0, 0, 0); return r; }
+static i64 linux_shim_mmap(void *addr, u64 len, i32 prot, i32 flags, i32 fd, i64 off) { i64 r = system_call(9, (i64)addr, (i64)len, prot, flags, fd, off); return r; }
+static i64 linux_shim_munmap(void *addr, u64 len) { i64 r = system_call(11, (i64)addr, (i64)len, 0, 0, 0, 0); return r; }
+static i64 linux_shim_mprotect(void *addr, u64 len, i32 prot) { i64 r = system_call(10, (i64)addr, (i64)len, prot, 0, 0, 0); return r; }
+static i64 linux_shim_clock_gettime(i32 clk, void *ts) { i64 r = system_call(228, clk, (i64)ts, 0, 0, 0, 0); return r; }
+static i64 linux_shim_nanosleep(void *req, void *rem) { i64 r = system_call(35, (i64)req, (i64)rem, 0, 0, 0, 0); return r; }
+static i64 linux_shim_pipe2(i32 *fds, i32 flags) { i64 r = system_call(293, (i64)fds, flags, 0, 0, 0, 0); return r; }
+static i64 linux_shim_socket(i32 domain, i32 type, i32 proto) { i64 r = system_call(41, domain, type, proto, 0, 0, 0); return r; }
+static i64 linux_shim_connect(i32 fd, void *addr, u32 len) { i64 r = system_call(42, fd, (i64)addr, len, 0, 0, 0); return r; }
+static i64 linux_shim_bind(i32 fd, void *addr, u32 len) { i64 r = system_call(49, fd, (i64)addr, len, 0, 0, 0); return r; }
+static i64 linux_shim_listen(i32 fd, i32 backlog) { i64 r = system_call(50, fd, backlog, 0, 0, 0, 0); return r; }
+static i64 linux_shim_accept4(i32 fd, void *addr, u32 *len, i32 flags) { i64 r = system_call(288, fd, (i64)addr, (i64)len, flags, 0, 0); return r; }
+static i64 linux_shim_poll(void *fds, u64 nfds, i32 timeout) { i64 r = system_call(7, (i64)fds, (i64)nfds, timeout, 0, 0, 0); return r; }
+static i64 linux_shim_ioctl(i32 fd, u64 req, u64 arg) { i64 r = system_call(16, fd, (i64)req, (i64)arg, 0, 0, 0); return r; }
+static i64 linux_shim_fcntl(i32 fd, i32 cmd, u64 arg) { i64 r = system_call(72, fd, cmd, (i64)arg, 0, 0, 0); return r; }
+static void linux_shim_exit(i32 code) { system_call(231, code, 0, 0, 0, 0, 0); }
+static i64 linux_shim_getpid(void) { i64 r = system_call(39, 0, 0, 0, 0, 0, 0); return r; }
+
+void system_linux_slots_bind(void *table) {
+    u64 shims[24] = {
+        (u64)linux_shim_open,
+        (u64)linux_shim_close,
+        (u64)linux_shim_read,
+        (u64)linux_shim_write,
+        (u64)linux_shim_lseek,
+        (u64)linux_shim_unlink,
+        (u64)linux_shim_mkdir,
+        (u64)linux_shim_ftruncate,
+        (u64)linux_shim_mmap,
+        (u64)linux_shim_munmap,
+        (u64)linux_shim_mprotect,
+        (u64)linux_shim_clock_gettime,
+        (u64)linux_shim_nanosleep,
+        (u64)linux_shim_pipe2,
+        (u64)linux_shim_socket,
+        (u64)linux_shim_connect,
+        (u64)linux_shim_bind,
+        (u64)linux_shim_listen,
+        (u64)linux_shim_accept4,
+        (u64)linux_shim_poll,
+        (u64)linux_shim_ioctl,
+        (u64)linux_shim_fcntl,
+        (u64)linux_shim_exit,
+        (u64)linux_shim_getpid,
+    };
+    memcpy(table, shims, sizeof(shims));
+}
+
 u64 system_executable_path(u8 *bytes, u64 capacity) {
     i64 count = system_call(LINUX_READLINK, (i64)"/proc/self/exe", (i64)bytes, (i64)capacity, 0, 0, 0);
     u64 result = count > 0 && (u64)count < capacity ? (u64)count : 0;

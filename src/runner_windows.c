@@ -68,6 +68,12 @@ static Win_Runner_Trampoline win_runner_trampoline_get(void) {
     return cached;
 }
 
+u64 runner_call_raw(void *procedure, const i64 *arguments, void *context) {
+    Win_Runner_Trampoline trampoline = win_runner_trampoline_get();
+    u64 result = trampoline != NULL ? trampoline(procedure, arguments, context) : 0;
+    return result;
+}
+
 static i64 extend(Types *types, u32 type, u64 raw) {
     u32 bits = (u32)types->sizes[type] * 8;
     bool is_signed = (types->flags[type] & TYPE_FLAG_SIGNED) != 0;

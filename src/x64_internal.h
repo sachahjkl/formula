@@ -136,6 +136,11 @@ typedef struct Generator {
     Patch *patches;
     u32 patch_count;
     u32 patch_capacity;
+
+    // Optional native --impure #run bridge for IR_HOST calls into the compiler.
+    void *host_trampoline;
+    void *host_interpreter;
+    u32 current_procedure;
 } Generator;
 
 static inline bool x64_is_xmm(u8 reg) {
@@ -236,5 +241,8 @@ void x64_epilogue(Generator *g);
 void x64_split_critical_edges(Generator *g);
 void x64_order_blocks(Generator *g, const Ir_Cfg *cfg);
 void x64_allocate(Generator *g, const Ir_Cfg *cfg);
+
+// x64_select.c
+void x64_generate_jit_ir(Arena *arena, Program *program, Ir *ir, u32 procedure, Emitter *emitter, void *host_trampoline, void *host_interpreter);
 
 #endif

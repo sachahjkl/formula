@@ -99,6 +99,8 @@ WIN_API void *FindFirstFileW(const u16 *file_name, Win_Find_Data_W *find_file_da
 WIN_API i32 FindNextFileW(void *find_file, Win_Find_Data_W *find_file_data);
 WIN_API i32 FindClose(void *find_file);
 WIN_API u32 GetModuleFileNameW(void *module_handle, u16 *file_name, u32 size);
+WIN_API void *LoadLibraryA(const char *library_file_name);
+WIN_API void *GetProcAddress(void *module_handle, const char *procedure_name);
 WIN_API u32 GetEnvironmentVariableA(const char *name, char *buffer, u32 size);
 WIN_API void *GetStdHandle(u32 standard_device);
 WIN_API i32 GetConsoleMode(void *console_handle, u32 *mode);
@@ -357,6 +359,35 @@ bool system_memory_protect(void *address, u64 size, bool execute, bool write) {
         result = VirtualProtect(address, size, protection, &old_protection) != 0;
     }
     return result;
+}
+
+void *system_foreign_symbol(Text name) {
+    static const char *const dll_names[] = {
+        "kernel32.dll",
+        "user32.dll",
+        "gdi32.dll",
+        "ws2_32.dll",
+        "advapi32.dll",
+        "shell32.dll",
+        "ole32.dll",
+        "ucrtbase.dll",
+    };
+    static void *dll_handles[COUNT_OF(dll_names)];
+    void *result = NULL;
+    if (name.count > 0 && name.count < 255) {
+        char symbol[256];
+        memcpy(symbol, name.bytes, name.count);
+        symbol[name.count] = 0;
+        for (u32 i = 0; i < COUNT_OF(dll_names) && result == NULL; i++) {
+            if (dll_handles[i] == NULL) dll_handles[i] = LoadLibraryA(dll_names[i]);
+            if (dll_handles[i] != NULL) result = GetProcAddress(dll_handles[i], symbol);
+        }
+    }
+    return result;
+}
+
+void system_linux_slots_bind(void *table) {
+    (void)table;
 }
 
 static u32 win_utf8_to_wide(Text path, u16 *wide, u32 capacity, bool slash_to_backslash) {

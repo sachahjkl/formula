@@ -160,6 +160,7 @@ typedef struct Compile_Options {
     u32 added_count;
     bool check_only;
     bool release;   // the passes of the release mode on the IR
+    bool impure;    // opt-in native x86-64 #run with host OS / foreign bindings
     u32 threads;    // --threads: the threads of the parallel phases; 0 for one for each processor
     u64 schedule_seed; // --schedule-seed: a shuffled order of the jobs, for the tests of determinism
     u32 chunk_tokens;  // --chunk-tokens: the tokens of a chunk of the parse; 0 for 16,384

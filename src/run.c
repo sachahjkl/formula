@@ -4,7 +4,9 @@
 #include "checker.h"
 #include "data.h"
 #include "ir.h"
+#include "runner.h"
 #include "system.h"
+#include "x64_internal.h"
 
 #define RUN_DEPTH_MOST 1024
 #define RUN_STEPS_MOST ((u64)1 << 32)
@@ -71,6 +73,7 @@ typedef struct Interpreter {
     Arena heap;          // the memory that procedures of base:compiler give, at VIRTUAL_HEAP
     Workspace workspaces[WORKSPACE_MOST];
     u32 workspace_count;
+    bool native;         // true while executing inside --impure native x86-64 #run
 } Interpreter;
 
 static void fault(Interpreter *in, const char *what, u32 procedure) {
@@ -111,24 +114,44 @@ static u8 *memory_at(Interpreter *in, u64 address, u64 size, bool write, u32 pro
 static u64 heap_slice(Interpreter *in, const void *bytes, u64 count, u64 element_size) {
     u8 *data = arena_push(&in->heap, count * element_size + 1, 16);
     if (bytes != NULL && count > 0) memcpy(data, bytes, count * element_size);
-    u64 header[2] = {VIRTUAL_HEAP + (u64)(data - in->heap.base), count};
+    u64 data_address = in->native ? (u64)data : VIRTUAL_HEAP + (u64)(data - in->heap.base);
+    u64 header[2] = {data_address, count};
     u8 *at = arena_push(&in->heap, 16, 8);
     memcpy(at, header, 16);
-    return VIRTUAL_HEAP + (u64)(at - in->heap.base);
+    u64 result = in->native ? (u64)at : VIRTUAL_HEAP + (u64)(at - in->heap.base);
+    return result;
 }
 
 // A string or a slice of the run: its bytes in the memory of the compiler.
 static bool run_bytes(Interpreter *in, u64 header, u64 element_size, Text *bytes, u32 procedure) {
-    u8 *at = memory_at(in, header, 16, false, procedure);
-    bool result = at != NULL;
-    if (result) {
-        u64 data;
-        u64 count;
-        memcpy(&data, at, 8);
-        memcpy(&count, at + 8, 8);
-        u8 *from = count > 0 ? memory_at(in, data, count * element_size, false, procedure) : NULL;
-        result = count == 0 || from != NULL;
-        *bytes = (Text){from, count * element_size};
+    bool result = false;
+    if (in->native) {
+        if (header < 4096) {
+            fault(in, "a read through nil", procedure);
+        } else {
+            u64 data = 0;
+            u64 count = 0;
+            memcpy(&data, (const void *)header, 8);
+            memcpy(&count, (const void *)(header + 8), 8);
+            if (count > 0 && data < 4096) {
+                fault(in, "a read through nil", procedure);
+            } else {
+                *bytes = (Text){count > 0 ? (const u8 *)data : NULL, count * element_size};
+                result = true;
+            }
+        }
+    } else {
+        u8 *at = memory_at(in, header, 16, false, procedure);
+        result = at != NULL;
+        if (result) {
+            u64 data;
+            u64 count;
+            memcpy(&data, at, 8);
+            memcpy(&count, at + 8, 8);
+            u8 *from = count > 0 ? memory_at(in, data, count * element_size, false, procedure) : NULL;
+            result = count == 0 || from != NULL;
+            *bytes = (Text){from, count * element_size};
+        }
     }
     return result;
 }
@@ -171,6 +194,7 @@ static void workspace_options(Interpreter *in, Workspace *w, bool check_only) {
     options.added_texts = w->added;
     options.added_count = w->added_count;
     options.check_only = check_only;
+    options.impure = false;
     w->options = options;
 }
 
@@ -323,17 +347,54 @@ static i64 host_call(Interpreter *in, Builtin builtin, const i64 *arguments, u32
     case BUILTIN_HOST_WORKSPACE_BEGIN: {
         Workspace *w = workspace_of(in, arguments[0], procedure, false);
         if (w != NULL && run_bytes(in, (u64)arguments[1], 1, &name, procedure)) {
-            // The root is a name in the folder of the root of the build.
+            // The root is a name in the folder of the root of the build (or,
+            // under --impure, any readable path on disk so tools like the
+            // visualiser can target arbitrary projects).
             Text base = outer->source.module_paths[0];
-            u64 slash = base.count;
-            while (slash > 0 && base.bytes[slash - 1] != '/') slash--;
-            Text folder = slash > 0 ? (Text){base.bytes, slash - 1} : TEXT(".");
-            if (!name_inside(name)) {
+            Text folder = base;
+            if (base.count >= 3 && memcmp(base.bytes + base.count - 3, ".fm", 3) == 0) {
+                u64 slash = base.count;
+                while (slash > 0 && base.bytes[slash - 1] != '/') slash--;
+                folder = slash > 0 ? (Text){base.bytes, slash - 1} : TEXT(".");
+            }
+            bool impure = outer->source.options != NULL && outer->source.options->impure;
+            bool inside = name_inside(name);
+            if (!inside && !impure) {
                 fault(in, "the root of a workspace is a name inside the folder of the build", procedure);
+            } else if (name.count == 0) {
+                fault(in, "the root of a workspace is empty", procedure);
             } else {
-                w->root = text_join(&w->arena, folder, name);
+                Text resolved;
+                if (!inside) {
+                    u8 *copy = arena_push(&w->arena, name.count + 1, 1);
+                    memcpy(copy, name.bytes, name.count);
+                    resolved = (Text){copy, name.count};
+                } else {
+                    resolved = text_join(&w->arena, folder, name);
+                    if (impure) {
+                        Temp probe = scratch_begin(NULL, 0);
+                        Text probe_bytes;
+                        Text *probe_names;
+                        u32 probe_count;
+                        bool joined_ok = system_file_read(probe.arena, resolved, &probe_bytes) ||
+                                         system_folder_list(probe.arena, resolved, &probe_names, &probe_count);
+                        bool direct_ok = !joined_ok &&
+                                         (system_file_read(probe.arena, name, &probe_bytes) ||
+                                          system_folder_list(probe.arena, name, &probe_names, &probe_count));
+                        scratch_end(probe);
+                        if (direct_ok) {
+                            u8 *copy = arena_push(&w->arena, name.count + 1, 1);
+                            memcpy(copy, name.bytes, name.count);
+                            resolved = (Text){copy, name.count};
+                        }
+                    }
+                }
+                w->root = resolved;
                 if (builtin == BUILTIN_HOST_WORKSPACE_BEGIN) {
-                    // The messages start at the first message_next.
+                    // The messages start at the first message_next. When reusing
+                    // a workspace that already ran, clear its previous additions.
+                    if (w->compiled || w->checked) w->added_count = 0;
+                    w->added_at_check = 0;
                     w->state = MESSAGES_CHECK;
                     w->rounds = 0;
                     w->failed = false;
@@ -723,7 +784,7 @@ static Ir *procedure_ir(Interpreter *in, u32 procedure) {
             unit_wait(c, WAIT_BODY, procedure, (Text){NULL, 0}, 0);
             fault(in, "it calls a procedure that waits on a name", procedure);
         } else if (program->procedure_imports[procedure]) {
-            fault(in, "it calls a procedure with no body: the build binds it, and a run has no binding", procedure);
+            fault(in, "it calls a foreign procedure: compile-time host calls require --impure", procedure);
         } else if (!c->procedure_complete[procedure]) {
             fault(in, "it calls a procedure whose check is not complete: a #run inside it", procedure);
         } else if (program->source.error_count != errors) {
@@ -1119,7 +1180,7 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
             case IR_RDRAND: case IR_RDSEED: fault(in, "x86_rdrand and x86_rdseed at compile time: the output must not depend on the host", procedure); break;
             case IR_X86: x86_run(in, ir, v, values, more, procedure); break;
             case IR_BREAKPOINT: fault(in, "a debug trap", procedure); break;
-            case IR_SYSCALL: fault(in, "a system call at compile time: the output must not depend on the host", procedure); break;
+            case IR_SYSCALL: fault(in, "a system call at compile time requires --impure", procedure); break;
             case IR_HOST: {
                 i64 passed[8] = {0, 0, 0, 0, 0, 0, 0, 0};
                 u32 list = ir->c[v];
@@ -1180,6 +1241,300 @@ void interpreter_destroy(Checker *c) {
     }
 }
 
+static u64 jit_page_up(u64 value) {
+    u64 result = (value + 4095) & ~(u64)4095;
+    return result;
+}
+
+static i64 native_host_trampoline(void *raw_interpreter, u32 builtin, const i64 *arguments, u32 procedure) {
+    Interpreter *in = (Interpreter *)raw_interpreter;
+    i64 result = 0;
+    if (in->fault == NULL) {
+        result = host_call(in, (Builtin)builtin, arguments, procedure);
+    }
+    return result;
+}
+
+static void jit_enqueue_procedure(Arena *arena, U32_Array *queue, u8 *queued, u32 procedure, u32 limit) {
+    if (procedure < limit && !queued[procedure]) {
+        queued[procedure] = 1;
+        u32_array_push(arena, queue, procedure);
+    }
+}
+
+static void jit_scan_ir_procedures(Arena *arena, Program *program, const Ir *ir, U32_Array *queue, u8 *queued) {
+    for (u32 v = 0; v < ir->count; v++) {
+        Ir_Op op = (Ir_Op)ir->ops[v];
+        if (op == IR_CALL || op == IR_PROCEDURE) {
+            jit_enqueue_procedure(arena, queue, queued, ir->a[v], program->procedure_count);
+        } else if (op == IR_BOUNDS && program->bounds_failed_procedure < program->procedure_count) {
+            jit_enqueue_procedure(arena, queue, queued, program->bounds_failed_procedure, program->procedure_count);
+        }
+    }
+}
+
+static Operand run_expression_native(Checker *c, u32 node, u32 expression, u32 type) {
+    Interpreter *in = interpreter_of(c);
+    Program *program = c->program;
+    Types *types = c->types;
+    Operand result = {MODE_INVALID, TYPE_INVALID, 0};
+
+    Arena jit_arena;
+    Arena jit_code;
+    if (!arena_create(&jit_arena, (u64)1 << 32) || !arena_create(&jit_code, (u64)1 << 30)) {
+        fault_stop(__FILE__, __LINE__, "the system refused to reserve memory for --impure #run");
+    }
+
+    Ir run_ir;
+    u32 errors = program->source.error_count;
+    lower_run(&jit_arena, program, expression, &run_ir);
+    bool ok = program->source.error_count == errors;
+
+    // Place all typed globals and in-memory constants before collecting data_pointers.
+    if (ok) {
+        Entities *e = &program->entities;
+        Source *s = &program->source;
+        for (u32 entity = 0; entity < e->count; entity++) {
+            u32 entity_type = e->types[entity];
+            bool typed = entity_type != TYPE_INVALID && e->nodes[entity] != 0 && s->node_kinds[e->nodes[entity]] == NODE_DECLARATION;
+            bool variable = e->kinds[entity] == ENTITY_VARIABLE && (e->flags[entity] & ENTITY_GLOBAL) && !(e->flags[entity] & ENTITY_ALIAS);
+            bool constant = e->kinds[entity] == ENTITY_CONSTANT && type_in_memory(types, entity_type);
+            if (typed && (variable || constant)) data_global(program, entity);
+        }
+    }
+
+    // Discover and lower the transitive call/reference graph for this #run.
+    u32 capacity = program->procedure_capacity;
+    u8 *queued = ARENA_PUSH_ARRAY(&jit_arena, u8, capacity);
+    Ir **proc_irs = ARENA_PUSH_ARRAY(&jit_arena, Ir *, capacity);
+    u32 *proc_starts = ARENA_PUSH_ARRAY(&jit_arena, u32, capacity);
+    U32_Array queue = {0};
+
+    if (ok) {
+        jit_scan_ir_procedures(&jit_arena, program, &run_ir, &queue, queued);
+        u32 data_pointer_cursor = 0;
+        u32 cursor = 0;
+        while (ok && (cursor < queue.count || data_pointer_cursor + 3 < program->data_pointers.count)) {
+            while (data_pointer_cursor + 3 < program->data_pointers.count) {
+                u32 target_section = program->data_pointers.items[data_pointer_cursor + 2];
+                u32 target_offset = program->data_pointers.items[data_pointer_cursor + 3];
+                if (target_section == SECTION_PROCEDURE) {
+                    jit_enqueue_procedure(&jit_arena, &queue, queued, target_offset, program->procedure_count);
+                }
+                data_pointer_cursor += 4;
+            }
+            if (cursor < queue.count) {
+                u32 p = queue.items[cursor++];
+                if (program->procedure_imports[p]) continue;
+                u32 before_errors = program->source.error_count;
+                if (!c->procedure_done[p]) check_body_unit(c, p);
+                if (c->procedure_waiting[p]) {
+                    unit_wait(c, WAIT_BODY, p, (Text){NULL, 0}, 0);
+                    ok = false;
+                } else if (!c->procedure_complete[p] || program->source.error_count != before_errors) {
+                    ok = false;
+                } else {
+                    Ir *ir = ARENA_PUSH_ARRAY(&jit_arena, Ir, 1);
+                    lower(&jit_arena, program, p, ir, NULL);
+                    if (program->source.error_count != before_errors) {
+                        ok = false;
+                    } else {
+                        proc_irs[p] = ir;
+                        jit_scan_ir_procedures(&jit_arena, program, ir, &queue, queued);
+                    }
+                }
+            }
+        }
+    }
+
+    // Emit native x86-64 code for every reachable procedure and the entry thunk.
+    Emitter emitter = {&jit_code, &jit_arena, {0}, {0}};
+    u32 entry_offset = 0;
+    if (ok) {
+        for (u32 i = 0; i < queue.count && ok; i++) {
+            u32 p = queue.items[i];
+            proc_starts[p] = x64_code_offset(&emitter);
+            if (program->procedure_imports[p]) {
+                Text sym_name = procedure_name(program, p);
+                void *address = system_foreign_symbol(sym_name);
+                if (address == NULL) {
+                    Output *out = program->source.diagnostics;
+                    error_at(c, node, "cannot resolve foreign procedure for --impure #run");
+                    output_c(out, "    unresolved symbol: ");
+                    output_text(out, sym_name);
+                    output_c(out, "\n");
+                    ok = false;
+                } else {
+                    // 16-byte register-clean indirect jump: jmp qword ptr [rip+0]; <u64 address>; int3; int3
+                    u8 stub[16] = {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0xCC, 0xCC};
+                    u64 target_address = (u64)address;
+                    memcpy(stub + 6, &target_address, 8);
+                    u8 *to = arena_push_uninitialized(emitter.code, 16, 1);
+                    memcpy(to, stub, 16);
+                }
+            } else {
+                x64_generate_jit_ir(&jit_arena, program, proc_irs[p], p, &emitter, (void *)native_host_trampoline, in);
+            }
+        }
+        if (ok) {
+            entry_offset = x64_code_offset(&emitter);
+            x64_generate_jit_ir(&jit_arena, program, &run_ir, NO_PROCEDURE, &emitter, (void *)native_host_trampoline, in);
+        }
+    }
+
+    // Build flat W^X host image (RX code, R rodata, RW data), bind linux_slots, execute, and unmap.
+    if (ok) {
+        u64 code_size = jit_code.used;
+        u64 rodata_size = program->rodata.used;
+        u64 data_size = program->data.used;
+        u64 rodata_start = jit_page_up(code_size);
+        if (rodata_start == 0) rodata_start = 4096;
+        u64 data_start = rodata_start + jit_page_up(rodata_size);
+        u64 image_size = data_start + jit_page_up(data_size);
+        if (image_size == 0) image_size = 4096;
+
+        u8 *memory = (u8 *)system_code_memory(image_size);
+        if (memory == NULL) {
+            error_at(c, node, "the system refused executable memory for --impure #run");
+        } else {
+            memcpy(memory, jit_code.base, code_size);
+            if (rodata_size > 0) memcpy(memory + rodata_start, program->rodata.base, rodata_size);
+            if (data_size > 0) memcpy(memory + data_start, program->data.base, data_size);
+
+            // Patch internal calls and IR_PROCEDURE rip-relative references.
+            for (u32 i = 0; i + 1 < emitter.call_offsets.count; i += 2) {
+                u32 at = emitter.call_offsets.items[i];
+                u32 target = emitter.call_offsets.items[i + 1];
+                u32 relative = (u32)(i32)(proc_starts[target] - (at + 4));
+                memcpy(memory + at, &relative, 4);
+            }
+            // Patch code-to-rodata/data rip-relative references.
+            u64 starts[3] = {0, rodata_start, data_start};
+            for (u32 i = 0; i + 2 < emitter.references.count; i += 3) {
+                u64 place = emitter.references.items[i];
+                u64 target = starts[emitter.references.items[i + 1]] + emitter.references.items[i + 2];
+                i32 relative = (i32)(target - (place + 4));
+                memcpy(memory + place, &relative, 4);
+            }
+            // Patch data/rodata pointers to absolute host addresses inside `memory`.
+            for (u32 i = 0; i + 3 < program->data_pointers.count; i += 4) {
+                u32 section = program->data_pointers.items[i];
+                u64 place = starts[section] + program->data_pointers.items[i + 1];
+                u32 target_section = program->data_pointers.items[i + 2];
+                u32 target_offset = program->data_pointers.items[i + 3];
+                u64 target = target_section == SECTION_PROCEDURE
+                                 ? (u64)memory + proc_starts[target_offset]
+                                 : (u64)memory + starts[target_section] + target_offset;
+                memcpy(memory + place, &target, 8);
+            }
+            // Bind formula:linux `linux_slots` on Linux if referenced by this #run.
+            for (u32 entity = 1; entity < program->entities.count; entity++) {
+                if (program->entities.kinds[entity] == ENTITY_VARIABLE &&
+                    (program->entities.flags[entity] & ENTITY_GLOBAL) &&
+                    program->global_offsets[entity] != 0 &&
+                    text_equal(program->entities.names[entity], TEXT("linux_slots"))) {
+                    u32 entity_type = program->entities.types[entity];
+                    if (entity_type != TYPE_INVALID && types->sizes[entity_type] == 24 * 8) {
+                        u64 offset = program->global_offsets[entity] - 1;
+                        system_linux_slots_bind(memory + data_start + offset);
+                    }
+                }
+            }
+
+            // Strict W^X: RX for code, R for rodata, RW for data.
+            bool protected_ok = system_memory_protect(memory, rodata_start, true, false) &&
+                                system_memory_protect(memory + rodata_start, data_start - rodata_start, false, false);
+            if (!protected_ok) {
+                error_at(c, node, "the system refused W^X memory protection for --impure #run");
+            } else {
+                u64 context_words[512];
+                u64 context_size = types->sizes[program->context_type];
+                if (context_size > sizeof(context_words)) fault_stop(__FILE__, __LINE__, "the context of the #run passed its bound");
+                memcpy(context_words, memory + rodata_start + program->context_default_offset, context_size);
+                i64 zero_args[6] = {0, 0, 0, 0, 0, 0};
+
+                in->fault = NULL;
+                in->memory.used = 0;
+                in->native = true;
+                u64 raw = runner_call_raw(memory + entry_offset, zero_args, context_words);
+                in->native = false;
+
+                if (in->fault != NULL) {
+                    Output *out = program->source.diagnostics;
+                    error_at(c, node, "the #run stopped");
+                    output_c(out, "    ");
+                    output_c(out, in->fault);
+                    if (in->fault_procedure != NO_PROCEDURE) {
+                        output_c(out, ", in ");
+                        output_text(out, procedure_name(program, in->fault_procedure));
+                    }
+                    output_c(out, "\n");
+                } else if (type == TYPE_VOID) {
+                    result.mode = MODE_NO_VALUE;
+                    result.type = TYPE_VOID;
+                } else {
+                    Type_Kind kind = (Type_Kind)types->kinds[type];
+                    result.type = type;
+                    result.mode = MODE_CONSTANT;
+                    if (kind == KIND_BOOLEAN) {
+                        result.constant = constant_boolean(c, (raw & 1) != 0);
+                    } else if ((kind == KIND_INTEGER || kind == KIND_ENUM) && types->sizes[type] == 16) {
+                        Int128 wide = int128_from_u64(0);
+                        if (raw >= 4096) {
+                            memcpy(&wide.low, (const void *)raw, 8);
+                            memcpy(&wide.high, (const void *)(raw + 8), 8);
+                        }
+                        result.constant = constant_integer(c, wide);
+                    } else if (kind == KIND_INTEGER || kind == KIND_ENUM) {
+                        u32 bits = (u32)types->sizes[type] * 8;
+                        u64 value = raw;
+                        if (bits > 0 && bits < 64) {
+                            u64 mask = ((u64)1 << bits) - 1;
+                            value &= mask;
+                            if ((types->flags[type] & TYPE_FLAG_SIGNED) && ((value >> (bits - 1)) & 1)) value |= ~mask;
+                        }
+                        bool negative = (types->flags[type] & TYPE_FLAG_SIGNED) && (i64)value < 0;
+                        Int128 wide = int128_from_u64(value);
+                        if (negative) wide.high = ~(u64)0;
+                        result.constant = constant_integer(c, wide);
+                    } else if (kind == KIND_STRING) {
+                        if (raw < 4096) {
+                            error_at(c, node, "the string of the #run is nil");
+                            result.mode = MODE_INVALID;
+                        } else {
+                            u64 data = 0;
+                            u64 count = 0;
+                            memcpy(&data, (const void *)raw, 8);
+                            memcpy(&count, (const void *)(raw + 8), 8);
+                            u8 *copy = arena_push(c->arena, count + 1, 1);
+                            if (count > 0 && data >= 4096) memcpy(copy, (const void *)data, count);
+                            result.constant = constant_string(c, (Text){copy, count});
+                        }
+                    } else if ((kind == KIND_STRUCT || kind == KIND_ARRAY) && !type_holds_pointers(types, type)) {
+                        u64 size = types->sizes[type];
+                        if (raw < 4096) {
+                            error_at(c, node, "the value of the #run is nil");
+                            result.mode = MODE_INVALID;
+                        } else {
+                            u8 *copy = arena_push(c->arena, size, 16);
+                            memcpy(copy, (const void *)raw, size);
+                            result.constant = constant_bytes(c, (Text){copy, size});
+                        }
+                    } else {
+                        error_at(c, node, "this type cannot leave an --impure #run yet");
+                        result.mode = MODE_INVALID;
+                    }
+                }
+            }
+            system_release(memory, image_size);
+        }
+    }
+
+    arena_destroy(&jit_code);
+    arena_destroy(&jit_arena);
+    return result;
+}
+
 Operand run_expression(Checker *c, u32 node, u32 expression, u32 type) {
     if (c->speculative || c->unit_waits) {
         // A run waits for the check on one thread; in a unit that waits, for
@@ -1187,6 +1542,10 @@ Operand run_expression(Checker *c, u32 node, u32 expression, u32 type) {
         if (c->speculative) speculation_fail();
         Operand none = {0};
         return none;
+    }
+    if (c->program->source.options != NULL && c->program->source.options->impure) {
+        Operand native_result = run_expression_native(c, node, expression, type);
+        return native_result;
     }
     Interpreter *in = interpreter_of(c);
     Program *program = c->program;

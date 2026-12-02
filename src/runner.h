@@ -8,5 +8,7 @@
 // Calls the procedure with up to six integer arguments, and gives its first
 // result extended by its type. Gives false when the system refuses executable memory.
 bool run(Program *program, u32 procedure, const i64 *arguments, i64 *result);
+// Low-level ABI trampoline into executable Formula x86-64 code with context in r15.
+u64 runner_call_raw(void *procedure, const i64 *arguments, void *context);
 
 #endif

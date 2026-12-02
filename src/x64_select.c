@@ -659,10 +659,53 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     case IR_BREAKPOINT:
         x64_emit(e, 0xCC);
         break;
-    case IR_HOST:
-        x64_emit(e, 0x0F);
-        x64_emit(e, 0x0B);
+    case IR_HOST: {
+        if (g->host_trampoline == NULL) {
+            x64_emit(e, 0x0F);
+            x64_emit(e, 0x0B);
+        } else {
+            u32 list = ir->c[v];
+            u32 count = list == IR_NO_VALUE ? 0 : ir->extra.items[list];
+            if (g->release) x64_crossing_save(g, v, false);
+            // 96 bytes (16-byte aligned): [rsp+0..31] Win64 shadow space,
+            // [rsp+32..95] up to 8 i64 arguments for native_host_trampoline.
+            x64_rex(e, true, 0, 0, RSP, false);
+            x64_emit(e, 0x83);
+            x64_emit(e, (u8)(0xE8 | (RSP & 7)));
+            x64_emit(e, 96);
+            for (u32 i = 0; i < count && i < 8; i++) {
+                x64_load_value(g, R11, ir->extra.items[list + 1 + i]);
+                x64_rex(e, true, R11, 0, RSP, false);
+                x64_emit(e, 0x89);
+                x64_memory_operand(e, R11, RSP, (i32)(32 + i * 8));
+            }
+#if defined(_WIN32)
+            x64_move_constant(e, RCX, (i64)(u64)g->host_interpreter);
+            x64_move_constant(e, RDX, (i64)(u64)ir->a[v]);
+            x64_rex(e, true, R8, 0, RSP, false);
+            x64_emit(e, 0x8D);
+            x64_memory_operand(e, R8, RSP, 32);
+            x64_move_constant(e, R9, (i64)(u64)g->current_procedure);
+#else
+            x64_move_constant(e, RDI, (i64)(u64)g->host_interpreter);
+            x64_move_constant(e, RSI, (i64)(u64)ir->a[v]);
+            x64_rex(e, true, RDX, 0, RSP, false);
+            x64_emit(e, 0x8D);
+            x64_memory_operand(e, RDX, RSP, 32);
+            x64_move_constant(e, RCX, (i64)(u64)g->current_procedure);
+#endif
+            x64_move_constant(e, RAX, (i64)(u64)g->host_trampoline);
+            x64_emit(e, 0xFF);
+            x64_emit(e, 0xD0); // call rax
+            x64_rex(e, true, 0, 0, RSP, false);
+            x64_emit(e, 0x83);
+            x64_emit(e, (u8)(0xC0 | (RSP & 7)));
+            x64_emit(e, 96);
+            x64_store_value(g, v, RAX);
+            if (g->release) x64_crossing_save(g, v, true);
+        }
         break;
+    }
     case IR_SYSCALL: {
         static const u8 registers[7] = {RAX, RDI, RSI, RDX, R10, R8, R9};
         u32 list = ir->c[v];
@@ -1801,4 +1844,22 @@ bool generate(Arena *arena, Program *program) {
     arena_destroy(&irs);
     arena_destroy(&code);
     return result;
+}
+
+void x64_generate_jit_ir(Arena *arena, Program *program, Ir *ir, u32 procedure, Emitter *emitter, void *host_trampoline, void *host_interpreter) {
+    Generator generator = {0};
+    generator.program = program;
+    generator.ir = ir;
+    generator.arena = arena;
+    generator.e = emitter;
+    // Always preserve r15 as Formula's context pointer during --impure #run,
+    // because whole-program check_context has not run yet during typecheck.
+    generator.keeps_context = true;
+    generator.win64 = procedure != NO_PROCEDURE && program->types.call_forms[program->procedure_types[procedure]] == CALL_FORM_WIN64;
+    generator.release = false;
+    generator.host_trampoline = host_trampoline;
+    generator.host_interpreter = host_interpreter;
+    generator.current_procedure = procedure;
+    ir->arena = arena;
+    generate_procedure(&generator, procedure);
 }

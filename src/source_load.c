@@ -228,7 +228,11 @@ static const char compiler_text[] =
     "Phase :: enum int { None = 0, Typechecked_All = 1, Generated_All = 2 }\n"
     "\n"
     "// What a declaration declares.\n"
-    "Declaration_Kind :: enum int { Constant = 0, Variable = 1, Procedure = 2, Type = 3 }\n";
+    "Declaration_Kind :: enum int { Constant = 0, Variable = 1, Procedure = 2, Type = 3 }\n"
+    "\n"
+    "// Host operating system exposed only under --impure (Unknown in pure builds).\n"
+    "Host_Os :: enum int { Unknown = 0, Linux = 1, Windows = 2 }\n"
+    "HOST_OS :: Host_Os.";
 
 // base:target: the processor, the system and the byte order of the output,
 // with the members of the constants of Odin, so that the translated code of
@@ -331,8 +335,22 @@ static bool load_module(Arena *arena, Source *source, u32 module) {
     u32 first_file = source->file_count;
     if (source->module_intrinsic[module] && text_equal(path, TEXT("base:compiler"))) {
         // The procedures of the build program are a part of the compiler; the
-        // types of their values are a text of the compiler.
-        Text text = {(const u8 *)compiler_text, sizeof(compiler_text) - 1};
+        // types of their values are a text of the compiler. HOST_OS is Unknown
+        // in pure builds so cross-platform output stays byte-identical.
+        Text host = TEXT("Unknown");
+        if (source->options != NULL && source->options->impure) {
+#if defined(_WIN32)
+            host = TEXT("Windows");
+#else
+            host = TEXT("Linux");
+#endif
+        }
+        u64 head = sizeof(compiler_text) - 1;
+        u8 *bytes = arena_push(arena, head + host.count + 1, 1);
+        memcpy(bytes, compiler_text, head);
+        memcpy(bytes + head, host.bytes, host.count);
+        bytes[head + host.count] = '\n';
+        Text text = {bytes, head + host.count + 1};
         result = load_file_text(arena, source, TEXT("base:compiler/compiler.fm"), text, module);
     } else if (source->module_intrinsic[module]) {
         // The intrinsics are a part of the compiler: no file.

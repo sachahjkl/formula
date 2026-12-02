@@ -146,108 +146,56 @@ windows_pe_test :: proc() -> bool {
 	return true
 }
 
-// Verifies examples/visualiser in headless mode (HEADLESS=1, SLOW_MS=0 so no
-// GUI window opens on the desktop): builds Windows PE32+ visualiser.exe (and
-// on Linux also the X11 ELF wrapper visualiser + visualiser.module), checks
-// clang == chibicc byte identity, validates PE32+ headers, and runs the
-// headless verification binary natively on the host OS.
+// Verifies `--impure` native `#run` and live compile-time `examples/visualiser`
+// in headless mode (`HEADLESS=1`, `SLOW_MS=0` so zero GUI windows open):
+// 1. Without `--impure`, `formula build examples/visualiser` must fail with
+//    a diagnostic stating `--impure` is required.
+// 2. With `--impure`, running `examples/visualiser` executes live inside `#run`
+//    (both clang & chibicc on Linux, plus `--release`), driving `target/app.fm`
+//    through `compiler.message_next`, `code_add`, and live recompile (`R`),
+//    rendering 960x600 frames and writing `"visualiser live headless ok\n"`.
+// 3. Targeting an external project via `--define TARGET=examples/hello/hello.fm`
+//    also compiles and renders live inside `#run`.
 visualiser_test :: proc() -> bool {
 	clang_formula := compiler_path_for("clang")
-	win_files: [Compiler][]byte
-	when ODIN_OS == .Windows {
-		state, output := command_to_file({clang_formula, "--define", "HEADLESS=1", "--define", "SLOW_MS=0", "--out", "build/examples/clang", "build", "examples/visualiser/build.fm"}, "build/clang/build-output") or_return
-		if state.exit_code != 0 {
-			fmt.eprintfln("formula: the build of examples/visualiser by clang failed:\n%s", string(output))
-			return false
-		}
-		bytes, read_error := os.read_entire_file("build/examples/clang/visualiser.exe", context.allocator)
-		if read_error != nil {
-			fmt.eprintfln("formula: the build of examples/visualiser wrote no visualiser.exe: %v", read_error)
-			return false
-		}
-		win_files[.Clang] = bytes
-	} else {
-		for compiler in Compiler {
-			name := COMPILER_NAMES[compiler]
-			folder := fmt.tprintf("build/examples/%s", name)
-			state, output := command_to_file({compiler_path_for(name), "--define", "HEADLESS=1", "--define", "SLOW_MS=0", "--out", folder, "build", "examples/visualiser/build.fm"}, fmt.tprintf("build/%s/build-output", name)) or_return
-			if state.exit_code != 0 {
-				fmt.eprintfln("formula: the build of examples/visualiser by %s failed:\n%s", name, string(output))
-				return false
-			}
-			path := fmt.tprintf("%s/visualiser.exe", folder)
-			bytes, read_error := os.read_entire_file(path, context.allocator)
-			if read_error != nil {
-				fmt.eprintfln("formula: the build of examples/visualiser wrote no %s: %v", path, read_error)
-				return false
-			}
-			win_files[compiler] = bytes
-		}
-		if string(win_files[.Clang]) != string(win_files[.Chibicc]) {
-			fmt.eprintln("formula: the outputs visualiser.exe of examples/visualiser from clang and chibicc differ")
-			return false
-		}
-	}
-	release_state, release_output := command_to_file({clang_formula, "--release", "--define", "HEADLESS=1", "--define", "SLOW_MS=0", "--out", "build/examples/release", "build", "examples/visualiser/build.fm"}, "build/clang/build-output") or_return
-	if release_state.exit_code != 0 {
-		fmt.eprintfln("formula: the release build of examples/visualiser failed:\n%s", string(release_output))
-		return false
-	}
-	release_exe, release_error := os.read_entire_file("build/examples/release/visualiser.exe", context.allocator)
-	if release_error != nil {
-		fmt.eprintfln("formula: the release build of examples/visualiser wrote no visualiser.exe: %v", release_error)
-		return false
-	}
-	windows_pe_headers_check(win_files[.Clang], "examples/visualiser/visualiser.exe") or_return
-	windows_pe_headers_check(release_exe, "examples/visualiser/visualiser.exe of the release mode") or_return
 
+	// 1. Sandbox boundary: pure build without --impure must fail.
+	pure_state, pure_output := command_to_file({clang_formula, "build", "examples/visualiser"}, "build/clang/visualiser-pure-output") or_return
+	if pure_state.exit_code == 0 || !strings.contains(string(pure_output), "requires --impure") {
+		fmt.eprintfln("formula: pure build of examples/visualiser must fail with 'requires --impure', got exit %d:\n%s", pure_state.exit_code, string(pure_output))
+		return false
+	}
+
+	// 2. Live --impure headless visualiser on default target/app.fm.
 	when ODIN_OS == .Windows {
-		for exe_path in ([2]string{"build/examples/clang/visualiser.exe", "build/examples/release/visualiser.exe"}) {
-			run_state, run_output := command_to_file({exe_path}, "build/examples/visualiser-run-output") or_return
-			if run_state.exit_code != 0 || string(run_output) != "visualiser headless ok\n" {
-				fmt.eprintfln("formula: %s gave exit code %d and output %q", exe_path, run_state.exit_code, string(run_output))
-				return false
-			}
+		state, output := command_to_file({clang_formula, "build", "--impure", "--define", "HEADLESS=1", "--define", "SLOW_MS=0", "examples/visualiser"}, "build/clang/visualiser-live-output") or_return
+		if state.exit_code != 0 || string(output) != "visualiser live headless ok\n" {
+			fmt.eprintfln("formula: live visualiser by clang gave exit %d and output %q", state.exit_code, string(output))
+			return false
 		}
-		return true
 	} else {
-		linux_bins: [Compiler][]byte
-		linux_mods: [Compiler][]byte
 		for compiler in Compiler {
 			name := COMPILER_NAMES[compiler]
-			folder := fmt.tprintf("build/examples/%s", name)
-			state, output := command_to_file({compiler_path_for(name), "--define", "HEADLESS=1", "--define", "SLOW_MS=0", "--out", folder, "build", "examples/visualiser/build_linux.fm"}, fmt.tprintf("build/%s/build-output", name)) or_return
-			if state.exit_code != 0 {
-				fmt.eprintfln("formula: the build of examples/visualiser/build_linux.fm by %s failed:\n%s", name, string(output))
-				return false
-			}
-			bin_bytes, bin_err := os.read_entire_file(fmt.tprintf("%s/visualiser", folder), context.allocator)
-			mod_bytes, mod_err := os.read_entire_file(fmt.tprintf("%s/visualiser.module", folder), context.allocator)
-			if bin_err != nil || mod_err != nil {
-				fmt.eprintfln("formula: the build of examples/visualiser/build_linux.fm by %s missed outputs", name)
-				return false
-			}
-			linux_bins[compiler] = bin_bytes
-			linux_mods[compiler] = mod_bytes
-		}
-		if string(linux_bins[.Clang]) != string(linux_bins[.Chibicc]) || string(linux_mods[.Clang]) != string(linux_mods[.Chibicc]) {
-			fmt.eprintln("formula: the Linux visualiser outputs from clang and chibicc differ")
-			return false
-		}
-		rel_linux_state, rel_linux_output := command_to_file({clang_formula, "--release", "--define", "HEADLESS=1", "--define", "SLOW_MS=0", "--out", "build/examples/release", "build", "examples/visualiser/build_linux.fm"}, "build/clang/build-output") or_return
-		if rel_linux_state.exit_code != 0 {
-			fmt.eprintfln("formula: the release Linux build of examples/visualiser failed:\n%s", string(rel_linux_output))
-			return false
-		}
-		for bin_path in ([2]string{"build/examples/clang/visualiser", "build/examples/release/visualiser"}) {
-			run_state, run_output := command_to_file({bin_path}, "build/examples/visualiser-run-output") or_return
-			if run_state.exit_code != 0 || string(run_output) != "visualiser headless ok\n" {
-				fmt.eprintfln("formula: %s gave exit code %d and output %q", bin_path, run_state.exit_code, string(run_output))
+			state, output := command_to_file({compiler_path_for(name), "build", "--impure", "--define", "HEADLESS=1", "--define", "SLOW_MS=0", "examples/visualiser"}, fmt.tprintf("build/%s/visualiser-live-output", name)) or_return
+			if state.exit_code != 0 || string(output) != "visualiser live headless ok\n" {
+				fmt.eprintfln("formula: live visualiser by %s gave exit %d and output %q", name, state.exit_code, string(output))
 				return false
 			}
 		}
-		return true
 	}
+
+	// 3. Live --impure headless visualiser in --release mode and with external TARGET.
+	rel_state, rel_output := command_to_file({clang_formula, "--release", "build", "--impure", "--define", "HEADLESS=1", "--define", "SLOW_MS=0", "examples/visualiser"}, "build/clang/visualiser-release-output") or_return
+	if rel_state.exit_code != 0 || string(rel_output) != "visualiser live headless ok\n" {
+		fmt.eprintfln("formula: release live visualiser gave exit %d and output %q", rel_state.exit_code, string(rel_output))
+		return false
+	}
+	ext_state, ext_output := command_to_file({clang_formula, "build", "--impure", "--define", "HEADLESS=1", "--define", "SLOW_MS=0", "--define", "TARGET=examples/hello/hello.fm", "examples/visualiser"}, "build/clang/visualiser-target-output") or_return
+	if ext_state.exit_code != 0 || string(ext_output) != "visualiser live headless ok\n" {
+		fmt.eprintfln("formula: live visualiser with external TARGET gave exit %d and output %q", ext_state.exit_code, string(ext_output))
+		return false
+	}
+	return true
 }
 
 windows_pe_headers_check :: proc(bytes: []byte, name: string) -> bool {

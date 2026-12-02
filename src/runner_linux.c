@@ -3,6 +3,11 @@
 
 u64 runner_call(void *procedure, const i64 *arguments, void *context);
 
+u64 runner_call_raw(void *procedure, const i64 *arguments, void *context) {
+    u64 result = runner_call(procedure, arguments, context);
+    return result;
+}
+
 static i64 extend(Types *types, u32 type, u64 raw) {
     u32 bits = (u32)types->sizes[type] * 8;
     bool is_signed = (types->flags[type] & TYPE_FLAG_SIGNED) != 0;

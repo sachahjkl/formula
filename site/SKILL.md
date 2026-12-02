@@ -34,6 +34,7 @@ Global options go **before** the subcommand:
 | `--collection name=folder` | Bind `import "name:path"` to `folder`. Repeat for multiple collections. |
 | `--define NAME=value` | Define a compile-time constant read by `#config(NAME, default)`. |
 | `--out folder` | Output directory for `formula build`. |
+| `--impure` | Opt-in native W^X x86-64 execution for `#run` (allows host OS syscalls, foreign DLL imports, and live GUI tooling; pure builds forbid host I/O by default). |
 | `--threads N` | Worker thread count (`0` uses all processors). |
 | `--schedule-seed N` | Deterministically shuffle worker claims (for determinism verification). |
 | `--chunk-tokens N` | Token threshold for parallel file chunking. |
@@ -43,7 +44,7 @@ Subcommands:
 | Command | Action |
 |---|---|
 | `formula run <file> [proc] [int args...]` | Compile and execute `proc` (`main` by default) in memory with up to 6 integer arguments. |
-| `formula build <file>` | Execute a build program (`build.fm`) that uses `base:compiler` inside `#run`. |
+| `formula build [--impure] <file\|folder>` | Execute a build program (`build.fm` or a module folder) that uses `base:compiler` inside `#run`. Pass `--impure` for live host tooling such as `examples/visualiser`. |
 | `formula test <folder>` | Run all `.fm` test files in `<folder>` (checks `// run:`, `// code:`, `// release code:`, `// error:`). |
 | `formula code <file>` | Print generated x86-64 machine code per procedure in hexadecimal. |
 | `formula ir <file> [proc]` | Print SSA IR per procedure (debug or `--release`). |
