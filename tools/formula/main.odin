@@ -9,8 +9,9 @@ import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:strconv"
+import "core:strings"
 
-USAGE :: "usage: formula check | build [--release] | test [--release] | translate | measure | site | bench [--runs N] | efi-run"
+USAGE :: "usage: formula check | build [--release] | test [--release] | translate | measure | site | bench [--runs N] [--cycles] [name...] | efi-run"
 
 // The entries of a folder in the order of their names, so each run does the same steps.
 entries_sorted :: proc(folder: string) -> (entries: []os.File_Info, ok: bool) {
@@ -24,20 +25,35 @@ entries_sorted :: proc(folder: string) -> (entries: []os.File_Info, ok: bool) {
 	return entries, true
 }
 
-// bench takes "--runs N", the count of runs of each program, in place of --release.
-bench_main :: proc(options: []string) -> bool {
-	runs := BENCH_RUNS_DEFAULT
-	valid := len(options) == 0
-	if len(options) == 2 && options[0] == "--runs" {
-		count, count_ok := strconv.parse_int(options[1])
-		valid = count_ok && count > 0
-		runs = count
+// bench takes, in place of --release, "--runs N" (the count of runs of each
+// program), "--cycles" (user cycles in place of wall time) and the names of
+// the benchmarks to run.
+bench_main :: proc(arguments: []string) -> bool {
+	options := Bench_Options{runs = BENCH_RUNS_DEFAULT}
+	names: [dynamic]string
+	valid := true
+	for index := 0; index < len(arguments); index += 1 {
+		argument := arguments[index]
+		switch {
+		case argument == "--runs" && index + 1 < len(arguments):
+			index += 1
+			count, count_ok := strconv.parse_int(arguments[index])
+			valid = valid && count_ok && count > 0
+			options.runs = count
+		case argument == "--cycles":
+			options.cycles = true
+		case strings.has_prefix(argument, "-"):
+			valid = false
+		case:
+			append(&names, argument)
+		}
 	}
 	if !valid {
 		fmt.eprintln(USAGE)
 		os.exit(2)
 	}
-	return bench(runs)
+	options.names = names[:]
+	return bench(options)
 }
 
 main :: proc() {

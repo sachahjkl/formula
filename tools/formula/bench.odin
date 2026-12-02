@@ -13,7 +13,23 @@ Benchmark :: struct {
 	float: bool, // The result is a float: equal to 9 significant digits, not byte for byte.
 }
 
-BENCHMARKS := [?]Benchmark{{"sort", false}, {"nbody", true}, {"matmul", false}, {"hash", false}}
+BENCHMARKS := [?]Benchmark {
+	{"sort", false},
+	{"nbody", true},
+	{"matmul", false},
+	{"hash", false},
+	{"nqueens", false},
+	{"trees", false},
+	{"fannkuch", false},
+	{"spectral", true},
+	{"mandelbrot", false},
+	{"sha256", false},
+	{"words", false},
+	{"knucleotide", false},
+	{"bfs", false},
+	{"interp", false},
+	{"lz", false},
+}
 
 // C is first: it is the reference of the results and of the ratios.
 Language :: enum {
@@ -35,10 +51,21 @@ LANGUAGE_NAMES := [Language]string {
 BENCH_RUNS_DEFAULT :: 5
 BENCH_FOLDER :: "build/bench"
 BENCH_COMPILER :: "build/clang-optimised/formula"
+// The processor of the runs under --cycles: one fixed processor, so that a
+// run does not move between processors and their caches.
+BENCH_PROCESSOR :: "2"
+
+// What bench measures: the wall time of the process, or with --cycles the
+// cycles of the processor in user mode, which other processes and the
+// kernel of a loaded host do not add to.
+Bench_Options :: struct {
+	runs:   int,
+	cycles: bool,
+	names:  []string, // The benchmarks to run; empty runs each one.
+}
 
 // The command that runs a benchmark in a language. formula run compiles the
-// file in release mode and runs it in memory: the build program writes its
-// executable with the code of the debug mode today (src/md/infrastructure/benchmarks.md).
+// file in release mode and runs it in memory.
 bench_command :: proc(language: Language, name: string) -> []string {
 	result: []string
 	switch language {
@@ -62,39 +89,77 @@ bench_build :: proc(name: string, cc: string) -> bool {
 	source := fmt.tprintf("benchmarks/%s/%s", name, name)
 	run({BENCH_COMPILER, "--release", "--out", BENCH_FOLDER + "/formula", "build", fmt.tprintf("benchmarks/%s/build.fm", name)}) or_return
 	run({cc, "-O2", "-march=x86-64", "-o", fmt.tprintf("%s/c/%s", BENCH_FOLDER, name), fmt.tprintf("%s.c", source), "-lm"}) or_return
-	run({"rustc", "-C", "opt-level=3", "-C", "target-cpu=x86-64", "-o", fmt.tprintf("%s/rust/%s", BENCH_FOLDER, name), fmt.tprintf("%s.rs", source)}) or_return
+	run({"rustc", "--edition", "2021", "-C", "opt-level=3", "-C", "target-cpu=x86-64", "-o", fmt.tprintf("%s/rust/%s", BENCH_FOLDER, name), fmt.tprintf("%s.rs", source)}) or_return
 	run({"odin", "build", fmt.tprintf("%s.odin", source), "-file", "-o:speed", fmt.tprintf("-out:%s/odin/%s", BENCH_FOLDER, name)}) or_return
 	return true
 }
 
-// Runs a command once with its output in a file, and gives its wall time and
-// the first line of its output. The time does not hold the read of the file.
-bench_run :: proc(command: []string) -> (seconds: f64, line: string, ok: bool) {
+// Runs a command once with its output in a file, and gives its cost and the
+// first line of its output. The cost is the wall time in seconds, or with
+// cycles the user cycles that perf stat counts, on one processor. The cost
+// does not hold the read of the file.
+bench_run :: proc(command: []string, cycles: bool) -> (cost: f64, line: string, ok: bool) {
 	output_path := BENCH_FOLDER + "/output"
+	stat_path := BENCH_FOLDER + "/stat"
 	file, create_error := os.create(output_path)
 	if create_error != nil {
 		fmt.eprintfln("formula: cannot create %s: %v", output_path, create_error)
 		return
 	}
+	full := command
+	if cycles {
+		prefix := []string{"taskset", "-c", BENCH_PROCESSOR, "perf", "stat", "-x", ",", "-e", "cycles:u", "-o", stat_path, "--"}
+		full = make([]string, len(prefix) + len(command))
+		copy(full, prefix)
+		copy(full[len(prefix):], command)
+	}
 	start := time.tick_now()
-	process, start_error := os.process_start({command = command, stdout = file, stderr = file})
+	process, start_error := os.process_start({command = full, stdout = file, stderr = file})
 	os.close(file)
 	if start_error != nil {
-		fmt.eprintfln("formula: cannot run %s: %v", command[0], start_error)
+		fmt.eprintfln("formula: cannot run %s: %v", full[0], start_error)
 		return
 	}
 	state, wait_error := os.process_wait(process)
-	seconds = time.duration_seconds(time.tick_since(start))
+	cost = time.duration_seconds(time.tick_since(start))
 	output, read_error := os.read_entire_file(output_path, context.allocator)
 	if wait_error != nil || read_error != nil || !state.success || state.exit_code != 0 {
-		fmt.eprintfln("formula: %s failed (exit code %d):\n%s", strings.join(command, " "), state.exit_code, string(output))
+		fmt.eprintfln("formula: %s failed (exit code %d):\n%s", strings.join(full, " "), state.exit_code, string(output))
 		return
 	}
 	line = strings.trim_space(string(output))
 	if index := strings.index_byte(line, '\n'); index >= 0 {
 		line = line[:index]
 	}
+	if cycles {
+		cost = bench_cycles_read(stat_path) or_return
+	}
 	ok = true
+	return
+}
+
+// The count of the first line of perf stat -x , that names an event: the
+// count is its first field. A counter that the processor or the kernel
+// refuses gives "<not supported>" or "<not counted>", which is an error here.
+bench_cycles_read :: proc(path: string) -> (count: f64, ok: bool) {
+	bytes, error := os.read_entire_file(path, context.allocator)
+	if error != nil {
+		fmt.eprintfln("formula: cannot read %s: %v", path, error)
+		return
+	}
+	text := string(bytes)
+	for line in strings.split_lines_iterator(&text) {
+		if line == "" || strings.has_prefix(line, "#") do continue
+		field := line
+		if index := strings.index_byte(line, ','); index >= 0 do field = line[:index]
+		value, value_ok := strconv.parse_u64(field)
+		if !value_ok {
+			fmt.eprintfln("formula: perf stat counts no user cycles: %s", line)
+			return
+		}
+		return f64(value), true
+	}
+	fmt.eprintfln("formula: perf stat wrote no count in %s", path)
 	return
 }
 
@@ -110,14 +175,38 @@ bench_same :: proc(benchmark: Benchmark, result, reference: string) -> bool {
 	return same
 }
 
+bench_selected :: proc(options: Bench_Options, name: string) -> bool {
+	selected := len(options.names) == 0
+	for wanted in options.names {
+		if wanted == name do selected = true
+	}
+	return selected
+}
+
 // Builds each benchmark in each language, checks that their results are
-// equal, runs each one runs times and writes the least wall time of each,
+// equal, runs each one options.runs times and writes the least cost of each,
 // with the ratio to C, as a Markdown table. Timing is opt-in: test does not run it.
-bench :: proc(runs: int) -> bool {
+bench :: proc(options: Bench_Options) -> bool {
 	cc := os.get_env("BENCHMARK_CC", context.allocator)
 	if cc == "" {
 		fmt.eprintln("formula: BENCHMARK_CC names no C compiler: run bench in the dev shell (nix develop)")
 		return false
+	}
+	for name in options.names {
+		known := false
+		for benchmark in BENCHMARKS {
+			if benchmark.name == name do known = true
+		}
+		if !known {
+			fmt.eprintfln("formula: no benchmark has the name %s", name)
+			return false
+		}
+	}
+	if options.cycles {
+		// perf stat refuses a counter when the kernel forbids it
+		// (perf_event_paranoid above 2), and the run of bench_run says so.
+		run({"perf", "--version"}) or_return
+		run({"taskset", "--version"}) or_return
 	}
 	sources := sources_collect() or_return
 	compiler_build(.Clang, true, sources, "clang-optimised") or_return
@@ -130,37 +219,48 @@ bench :: proc(runs: int) -> bool {
 	}
 
 	table := strings.builder_make()
-	fmt.sbprintf(&table, "Least wall time of %d runs, and its ratio to C.\n\n| Benchmark | Result |", runs)
+	if options.cycles {
+		fmt.sbprintf(&table, "Least user cycles of %d runs on processor %s (perf stat -e cycles:u), in millions, and the ratio to C.\n\n", options.runs, BENCH_PROCESSOR)
+	} else {
+		fmt.sbprintf(&table, "Least wall time of %d runs, and its ratio to C.\n\n", options.runs)
+	}
+	strings.write_string(&table, "| Benchmark | Result |")
 	for language in Language do fmt.sbprintf(&table, " %s |", LANGUAGE_NAMES[language])
 	strings.write_string(&table, "\n|---|---|")
 	for _ in Language do strings.write_string(&table, "---:|")
 	strings.write_string(&table, "\n")
 
 	for benchmark in BENCHMARKS {
+		if !bench_selected(options, benchmark.name) do continue
 		bench_build(benchmark.name, cc) or_return
 		least: [Language]f64
 		reference: string
 		for language in Language {
 			command := bench_command(language, benchmark.name)
-			for index in 0..<runs {
-				seconds, line := bench_run(command) or_return
+			for index in 0..<options.runs {
+				cost, line := bench_run(command, options.cycles) or_return
 				if language == .C && index == 0 {
 					reference = line
 				} else if !bench_same(benchmark, line, reference) {
 					fmt.eprintfln("formula: %s in %s gives %s, C gives %s", benchmark.name, LANGUAGE_NAMES[language], line, reference)
 					return false
 				}
-				if index == 0 || seconds < least[language] {
-					least[language] = seconds
+				if index == 0 || cost < least[language] {
+					least[language] = cost
 				}
 			}
 		}
 		fmt.sbprintf(&table, "| %s | %s |", benchmark.name, reference)
 		for language in Language {
-			fmt.sbprintf(&table, " %.3f s (%.2fx) |", least[language], least[language] / least[.C])
+			if options.cycles {
+				fmt.sbprintf(&table, " %.0f (%.2fx) |", least[language] / 1e6, least[language] / least[.C])
+			} else {
+				fmt.sbprintf(&table, " %.3f s (%.2fx) |", least[language], least[language] / least[.C])
+			}
 		}
 		strings.write_string(&table, "\n")
 	}
+	strings.write_string(&table, "\nA benchmark measures programs, not languages: another program in the same language, or another version of a compiler, gives other numbers.\n")
 
 	text := strings.to_string(table)
 	_, _ = os.write(os.stdout, transmute([]byte)text)

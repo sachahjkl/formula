@@ -76,8 +76,9 @@
 
     shellArguments = {
       # rustc builds the Rust programs of the command bench; it links with
-      # the cc of the shell.
-      packages = preCommitCheck.enabledPackages ++ [odin pkgs.rustc] ++ compilerBuildTools;
+      # the cc of the shell. perf and taskset count the user cycles of
+      # bench --cycles on one processor.
+      packages = preCommitCheck.enabledPackages ++ [odin pkgs.rustc pkgs.perf pkgs.util-linux] ++ compilerBuildTools;
       # The source of modus that the command translate converts.
       MODUS_SOURCE = modus;
       # The C compiler of the command bench: the clang of the shell is plain
