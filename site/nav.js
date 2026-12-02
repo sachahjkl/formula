@@ -51,6 +51,57 @@
 		window.addEventListener("scroll", onScroll, { passive: true });
 	}
 
+	// Quiet "For agents" clipboard copy for https://formula.modus.systems/SKILL.md
+	// (falls back to opening the <a href="...SKILL.md"> link when JS or clipboard is unavailable).
+	const copyText = async (text) => {
+		if (navigator.clipboard && navigator.clipboard.writeText) {
+			try {
+				await navigator.clipboard.writeText(text);
+				return true;
+			} catch (_) {
+				// Fall through to execCommand fallback.
+			}
+		}
+		try {
+			const area = document.createElement("textarea");
+			area.value = text;
+			area.setAttribute("readonly", "");
+			area.style.position = "fixed";
+			area.style.left = "-9999px";
+			document.body.append(area);
+			area.select();
+			const ok = document.execCommand("copy");
+			area.remove();
+			return ok;
+		} catch (_) {
+			return false;
+		}
+	};
+
+	for (const btn of document.querySelectorAll(".bar-agent[data-copy-url]")) {
+		const original = btn.textContent;
+		let resetTimer = 0;
+		btn.addEventListener("click", async (e) => {
+			if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+			const url = btn.dataset.copyUrl;
+			if (!url) return;
+			e.preventDefault();
+			const ok = await copyText(url);
+			if (!ok) {
+				window.location.href = btn.href;
+				return;
+			}
+			btn.textContent = "Copied";
+			btn.dataset.copied = "true";
+			if (resetTimer) clearTimeout(resetTimer);
+			resetTimer = setTimeout(() => {
+				btn.textContent = original;
+				delete btn.dataset.copied;
+				resetTimer = 0;
+			}, 1800);
+		});
+	}
+
 	// Global "/" search over <root>search-index.json.
 	const input = document.getElementById("site-search-input");
 	const panel = document.getElementById("site-search-panel");

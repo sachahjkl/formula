@@ -241,6 +241,14 @@ site :: proc() -> bool {
 	// 5. Write unified site-wide search-index.json.
 	search_entries := make([dynamic]Site_Search_Entry)
 	append(&search_entries, Site_Search_Entry{
+		label   = "SKILL.md (For agents)",
+		name    = "SKILL.md",
+		section = "agents",
+		kind    = "skill",
+		doc     = "Self-contained Formula language, CLI, build program, and reference guide for AI agents.",
+		path    = "SKILL.md",
+	})
+	append(&search_entries, Site_Search_Entry{
 		label   = "Guide",
 		name    = "Guide",
 		section = "guide",
@@ -321,8 +329,10 @@ site :: proc() -> bool {
 		return false
 	}
 
-	// 6. Verify zero broken internal links or #anchors across the entire site.
+	// 6. Verify zero broken internal links or #anchors across the entire site,
+	// and verify SKILL.md frontmatter, canonical links, and module reference coverage.
 	site_verify_all_links(SITE_OUTPUT) or_return
+	site_verify_skill(SITE_OUTPUT, modules) or_return
 	fmt.printfln("formula: the site is in %s", SITE_OUTPUT)
 	return true
 }
@@ -728,11 +738,14 @@ site_render_framed_page :: proc(spec: Site_Page_Spec, nav: Site_Nav_Data) -> str
 <li><a href="%s">GitHub</a></li>
 </ul>
 </nav>
+<div class="bar-tools">
+<a class="bar-agent" href="%s" data-copy-url="%s/SKILL.md" title="Copy %s/SKILL.md">For agents</a>
 <div class="search" role="search">
 <label class="search-label" for="site-search-input">Search</label>
 <input id="site-search-input" type="search" placeholder="Search (/)" autocomplete="off">
 <div id="site-search-panel" class="search-panel" hidden>
 <ul id="site-search-list" class="search-list"></ul>
+</div>
 </div>
 </div>
 `,
@@ -742,6 +755,9 @@ site_render_framed_page :: proc(spec: Site_Page_Spec, nav: Site_Nav_Data) -> str
 		site_href(spec.path, "ref/index.html"), ref_cur,
 		site_href(spec.path, "notes/index.html"), notes_cur,
 		GITHUB_REPO,
+		site_href(spec.path, "SKILL.md"),
+		SITE_CANONICAL_BASE,
+		SITE_CANONICAL_BASE,
 	)
 
 	if spec.is_doc {
@@ -786,7 +802,7 @@ site_render_framed_page :: proc(spec: Site_Page_Spec, nav: Site_Nav_Data) -> str
 	fmt.sbprintf(&b, `<footer class="foot">
 <div class="foot-inner">
 <span>Formula Programming Language</span>
-<span><a href="%s">Guide</a> &middot; <a href="%s">Reference</a> &middot; <a href="%s">Notes</a> &middot; <a href="%s">GitHub</a></span>
+<span><a href="%s">Guide</a> &middot; <a href="%s">Reference</a> &middot; <a href="%s">Notes</a> &middot; <a href="%s">For agents</a> &middot; <a href="%s">GitHub</a></span>
 </div>
 </footer>
 </body>
@@ -795,6 +811,7 @@ site_render_framed_page :: proc(spec: Site_Page_Spec, nav: Site_Nav_Data) -> str
 		site_href(spec.path, "guide/index.html"),
 		site_href(spec.path, "ref/index.html"),
 		site_href(spec.path, "notes/index.html"),
+		site_href(spec.path, "SKILL.md"),
 		GITHUB_REPO,
 	)
 
@@ -943,6 +960,74 @@ site_verify_all_links :: proc(root_dir: string) -> bool {
 					}
 				}
 			}
+		}
+	}
+	return ok
+}
+
+// Verifies build/site/SKILL.md: YAML frontmatter, every canonical site URL
+// resolves to an existing output file, and every documented module ref page is
+// listed so the agent skill index never drifts from the reference docs.
+site_verify_skill :: proc(root_dir: string, modules: []Doc_Module) -> bool {
+	skill_path := fmt.tprintf("%s/SKILL.md", root_dir)
+	raw, err := os.read_entire_file(skill_path, context.allocator)
+	if err != nil {
+		fmt.eprintfln("formula: missing %s: %v", skill_path, err)
+		return false
+	}
+	text := string(raw)
+	if !strings.has_prefix(text, "---\n") {
+		fmt.eprintln("formula: site/SKILL.md must start with YAML frontmatter (---)")
+		return false
+	}
+	end_fm := strings.index(text[4:], "\n---\n")
+	if end_fm < 0 {
+		fmt.eprintln("formula: site/SKILL.md YAML frontmatter is not closed with ---")
+		return false
+	}
+	fm := text[4:4 + end_fm]
+	if !strings.contains(fm, "name: formula") || !strings.contains(fm, "description:") {
+		fmt.eprintln("formula: site/SKILL.md frontmatter must declare name: formula and description:")
+		return false
+	}
+
+	ok := true
+	prefix := fmt.tprintf("%s/", SITE_CANONICAL_BASE)
+	at := 0
+	for {
+		pos := strings.index(text[at:], prefix)
+		if pos < 0 {
+			break
+		}
+		s := at + pos + len(prefix)
+		e := s
+		for e < len(text) {
+			c := text[e]
+			if c == ')' || c == ']' || c == '`' || c == '"' || c == '\'' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' {
+				break
+			}
+			e += 1
+		}
+		rel := text[s:e]
+		at = e
+		if hash := strings.index_byte(rel, '#'); hash >= 0 {
+			rel = rel[:hash]
+		}
+		if rel == "" || strings.has_suffix(rel, "/") {
+			rel = fmt.tprintf("%sindex.html", rel)
+		}
+		target := fmt.tprintf("%s/%s", root_dir, rel)
+		if !os.exists(target) {
+			fmt.eprintfln("formula: broken link in site/SKILL.md: %s%s (missing %s)", prefix, rel, target)
+			ok = false
+		}
+	}
+
+	for mod in modules {
+		expected := fmt.tprintf("%s/ref/%s.html", SITE_CANONICAL_BASE, mod.slug)
+		if !strings.contains(text, expected) {
+			fmt.eprintfln("formula: site/SKILL.md is missing reference link for %s (%s)", mod.path, expected)
+			ok = false
 		}
 	}
 	return ok

@@ -1425,6 +1425,37 @@ docs_verify :: proc() -> bool {
 		fmt.eprintln("formula: expected at least one runnable ```formula doc example")
 		return false
 	}
+	// Run every fenced ```formula example in site/SKILL.md so the agent skill stays compiler-verified.
+	if skill_raw, skill_err := os.read_entire_file("site/SKILL.md", context.allocator); skill_err == nil {
+		skill_examples: [dynamic]string
+		docs_extract_examples(string(skill_raw), &skill_examples)
+		if len(skill_examples) == 0 {
+			fmt.eprintln("formula: expected at least one runnable ```formula example in site/SKILL.md")
+			return false
+		}
+		for ex, i in skill_examples {
+			ex_path := fmt.tprintf("build/tmp/skill_example_%d.fm", i + 1)
+			src := ex
+			if !strings.has_prefix(strings.trim_space(src), "module ") {
+				src = fmt.tprintf("module _skill_example\n\n%s\n", src)
+			}
+			if err := os.write_entire_file(ex_path, transmute([]byte)src); err != nil {
+				fmt.eprintfln("formula: cannot write %s: %v", ex_path, err)
+				return false
+			}
+			cmd: [dynamic]string
+			append(&cmd, "build/clang/formula")
+			if os.exists(MODUS_FOLDER) {
+				append(&cmd, "--collection", fmt.tprintf("modus=%s/library/modus", MODUS_FOLDER))
+			}
+			append(&cmd, "run", ex_path)
+			run_out: []byte
+			run(cmd[:], &run_out) or_return
+		}
+	} else {
+		fmt.eprintfln("formula: cannot read site/SKILL.md: %v", skill_err)
+		return false
+	}
 	// 3. Build the full static site (syntax highlighting + reference pages + internal link check).
 	return site()
 }
