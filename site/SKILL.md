@@ -56,7 +56,8 @@ Project automation tool (`odin run tools/formula -- <command>`):
 
 - `check`: Validate `changelog.d/` fragments and `ROADMAP.md`.
 - `build [--release]`: Build `build/clang/formula` and `build/chibicc/formula`.
-- `test [--release]`: Run both compilers' tests, check byte equality, translate modus, build examples, verify docs, and build the site.
+- `test [--release]`: Run both compilers' tests, check byte equality, translate modus, build examples, verify the three-stage self-hosting bootstrap (`stage2 == stage3`), verify docs, and build the site.
+- `selfhost_test`: Run the three-stage self-hosting bootstrap (`stage0 -> stage1 -> stage2 == stage3`) and verification test battery.
 - `site`: Build the static site into `build/site` and verify all links, anchors, and `SKILL.md`.
 - `bench [--runs N] [--cycles] [name...]`: Benchmark release code against C, Rust, and Odin.
 - `efi-run`: Run EFI examples in headless QEMU/OVMF (`nix develop .#efi`).

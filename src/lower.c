@@ -3755,7 +3755,7 @@ static u32 lower_call(Lowerer *l, u32 node) {
             list = list_make(l, parameter_count, values);
         }
         scratch_end(scratch);
-        Ir_Type result_type = result_count == 1 && hidden == IR_NO_VALUE ? ir_type_of(types, types->field_types[first + parameter_count]) : IR_64;
+        Ir_Type result_type = result_count >= 1 && hidden == IR_NO_VALUE ? ir_type_of(types, types->field_types[first + parameter_count]) : IR_64;
         // A record result of "win64" in rax: its bytes go to a slot, which is its value.
         Ir_Type result_register = win64 && result_count == 1 && hidden == IR_NO_VALUE ? win64_register_type(types, types->field_types[first + parameter_count]) : IR_VOID;
         if (result_register != IR_VOID) result_type = result_register;

@@ -1,0 +1,675 @@
+module codegen
+
+// x86-64 machine-code encoder and standalone static Linux ELF64 executable
+// writer for the self-hosting Formula compiler (`selfhost/`).
+// Emits 100% deterministic bytes at fixed base address 0x400000 with `_start`
+// passing Linux `argc`/`argv` to `main` plus `.symtab`/`.strtab` debug symbols.
+
+import "formula:memory"
+import "../checker"
+
+// x86-64 general-purpose register encodings (0..15).
+REG_RAX :: u8(0)
+REG_RCX :: u8(1)
+REG_RDX :: u8(2)
+REG_RBX :: u8(3)
+REG_RSP :: u8(4)
+REG_RBP :: u8(5)
+REG_RSI :: u8(6)
+REG_RDI :: u8(7)
+REG_R8  :: u8(8)
+REG_R9  :: u8(9)
+REG_R10 :: u8(10)
+REG_R11 :: u8(11)
+REG_R12 :: u8(12)
+REG_R13 :: u8(13)
+REG_R14 :: u8(14)
+REG_R15 :: u8(15)
+
+// x86-64 condition code suffixes (for SETcc 0F 90+cc and Jcc 0F 80+cc).
+CC_E  :: u8(0x04) // ==
+CC_NE :: u8(0x05) // !=
+CC_B  :: u8(0x02) // <  unsigned
+CC_AE :: u8(0x03) // >= unsigned
+CC_BE :: u8(0x06) // <= unsigned
+CC_A  :: u8(0x07) // >  unsigned
+CC_L  :: u8(0x0C) // <  signed
+CC_GE :: u8(0x0D) // >= signed
+CC_LE :: u8(0x0E) // <= signed
+CC_G  :: u8(0x0F) // >  signed
+
+ELF_BASE        :: u64(0x400000)
+ELF_TEXT_VADDR  :: u64(0x401000)
+ELF_STUB_OFFSET :: u32(0x800)
+
+// Growable byte buffer backed by a `memory.Arena`.
+Byte_Buffer :: struct {
+	arena:    ^memory.Arena,
+	data:     [^]u8,
+	length:   u32,
+	capacity: u32,
+}
+
+buf_make :: proc(arena: ^memory.Arena, initial_capacity: u32) -> (buf: Byte_Buffer, ok: bool) {
+	cap := initial_capacity
+	if cap < 256 do cap = 256
+	bytes, aok := memory.arena_allocate_bytes(arena, int(cap), 8)
+	if !aok do return Byte_Buffer{}, false
+	return Byte_Buffer{arena = arena, data = raw_data(bytes), length = 0, capacity = cap}, true
+}
+
+buf_reserve :: proc(buf: ^Byte_Buffer, extra: u32) -> bool {
+	if buf.length + extra <= buf.capacity do return true
+	new_cap := buf.capacity
+	for new_cap < buf.length + extra {
+		new_cap *= 2
+	}
+	bytes, aok := memory.arena_allocate_bytes(buf.arena, int(new_cap), 8)
+	if !aok do return false
+	if buf.length > 0 {
+		_ = memory.bytes_copy(bytes[:buf.length], buf.data[:buf.length])
+	}
+	buf.data = raw_data(bytes)
+	buf.capacity = new_cap
+	return true
+}
+
+emit_u8 :: proc(buf: ^Byte_Buffer, v: u8) {
+	if !buf_reserve(buf, 1) do return
+	buf.data[buf.length] = v
+	buf.length += 1
+}
+
+emit_u16 :: proc(buf: ^Byte_Buffer, v: u16) {
+	if !buf_reserve(buf, 2) do return
+	buf.data[buf.length] = u8(v & 0xFF)
+	buf.data[buf.length + 1] = u8((v >> 8) & 0xFF)
+	buf.length += 2
+}
+
+emit_u32 :: proc(buf: ^Byte_Buffer, v: u32) {
+	if !buf_reserve(buf, 4) do return
+	buf.data[buf.length] = u8(v & 0xFF)
+	buf.data[buf.length + 1] = u8((v >> 8) & 0xFF)
+	buf.data[buf.length + 2] = u8((v >> 16) & 0xFF)
+	buf.data[buf.length + 3] = u8((v >> 24) & 0xFF)
+	buf.length += 4
+}
+
+emit_i32 :: proc(buf: ^Byte_Buffer, v: i32) {
+	emit_u32(buf, u32(v))
+}
+
+emit_u64 :: proc(buf: ^Byte_Buffer, v: u64) {
+	emit_u32(buf, u32(v & 0xFFFFFFFF))
+	emit_u32(buf, u32(v >> 32))
+}
+
+patch_u32 :: proc(buf: ^Byte_Buffer, offset: u32, v: u32) {
+	buf.data[offset] = u8(v & 0xFF)
+	buf.data[offset + 1] = u8((v >> 8) & 0xFF)
+	buf.data[offset + 2] = u8((v >> 16) & 0xFF)
+	buf.data[offset + 3] = u8((v >> 24) & 0xFF)
+}
+
+patch_u64 :: proc(buf: ^Byte_Buffer, offset: u32, v: u64) {
+	patch_u32(buf, offset, u32(v & 0xFFFFFFFF))
+	patch_u32(buf, offset + 4, u32(v >> 32))
+}
+
+emit_rex :: proc(buf: ^Byte_Buffer, w: bool, r: u8, x: u8, b: u8) {
+	rex := u8(0x40)
+	if w do rex |= 0x08
+	if (r & 8) != 0 do rex |= 0x04
+	if (x & 8) != 0 do rex |= 0x02
+	if (b & 8) != 0 do rex |= 0x01
+	if rex != 0x40 || w {
+		emit_u8(buf, rex)
+	}
+}
+
+emit_rex_force :: proc(buf: ^Byte_Buffer, w: bool, r: u8, x: u8, b: u8) {
+	rex := u8(0x40)
+	if w do rex |= 0x08
+	if (r & 8) != 0 do rex |= 0x04
+	if (x & 8) != 0 do rex |= 0x02
+	if (b & 8) != 0 do rex |= 0x01
+	emit_u8(buf, rex)
+}
+
+emit_modrm :: proc(buf: ^Byte_Buffer, mod: u8, reg: u8, rm: u8) {
+	emit_u8(buf, (mod << 6) | ((reg & 7) << 3) | (rm & 7))
+}
+
+// Emits ModRM + SIB (when needed for RSP/R12) + disp32 for `[base + disp]`.
+emit_mem_disp32 :: proc(buf: ^Byte_Buffer, reg: u8, base: u8, disp: i32) {
+	emit_modrm(buf, 2, reg, base)
+	if (base & 7) == 4 {
+		// RSP/R12 requires SIB byte 0x24
+		emit_u8(buf, 0x24)
+	}
+	emit_i32(buf, disp)
+}
+
+// push reg
+emit_push :: proc(buf: ^Byte_Buffer, reg: u8) {
+	if (reg & 8) != 0 do emit_u8(buf, 0x41)
+	emit_u8(buf, 0x50 + (reg & 7))
+}
+
+// pop reg
+emit_pop :: proc(buf: ^Byte_Buffer, reg: u8) {
+	if (reg & 8) != 0 do emit_u8(buf, 0x41)
+	emit_u8(buf, 0x58 + (reg & 7))
+}
+
+// mov dst, src (64-bit)
+emit_mov_rr :: proc(buf: ^Byte_Buffer, dst: u8, src: u8) {
+	if dst == src do return
+	emit_rex(buf, true, src, 0, dst)
+	emit_u8(buf, 0x89)
+	emit_modrm(buf, 3, src, dst)
+}
+
+// movabs dst, imm64
+emit_mov_ri64 :: proc(buf: ^Byte_Buffer, dst: u8, imm: u64) {
+	if imm == 0 {
+		// xor r32, r32 (clears upper 32 bits)
+		emit_rex(buf, false, dst, 0, dst)
+		emit_u8(buf, 0x31)
+		emit_modrm(buf, 3, dst, dst)
+		return
+	}
+	emit_rex(buf, true, 0, 0, dst)
+	emit_u8(buf, 0xB8 + (dst & 7))
+	emit_u64(buf, imm)
+}
+
+// Always emits 10-byte `movabs dst, imm64` (patchable address placeholder).
+emit_mov_ri64_patchable :: proc(buf: ^Byte_Buffer, dst: u8, imm: u64) -> u32 {
+	emit_rex(buf, true, 0, 0, dst)
+	emit_u8(buf, 0xB8 + (dst & 7))
+	patch_at := buf.length
+	emit_u64(buf, imm)
+	return patch_at
+}
+
+// lea dst, [base + disp]
+emit_lea_mem :: proc(buf: ^Byte_Buffer, dst: u8, base: u8, disp: i32) {
+	emit_rex(buf, true, dst, 0, base)
+	emit_u8(buf, 0x8D)
+	emit_mem_disp32(buf, dst, base, disp)
+}
+
+// Loads 1/2/4/8-byte scalar from `[base + disp]` into `dst`, zero- or sign-extending to 64 bits.
+emit_load_mem :: proc(buf: ^Byte_Buffer, dst: u8, base: u8, disp: i32, size: u32, is_signed: bool) {
+	if size == 8 {
+		emit_rex(buf, true, dst, 0, base)
+		emit_u8(buf, 0x8B)
+		emit_mem_disp32(buf, dst, base, disp)
+	} else if size == 4 {
+		if is_signed {
+			// movsxd dst, dword ptr [base + disp]
+			emit_rex(buf, true, dst, 0, base)
+			emit_u8(buf, 0x63)
+			emit_mem_disp32(buf, dst, base, disp)
+		} else {
+			// mov dst32, dword ptr [base + disp] (zero-extends to 64 bits)
+			emit_rex(buf, false, dst, 0, base)
+			emit_u8(buf, 0x8B)
+			emit_mem_disp32(buf, dst, base, disp)
+		}
+	} else if size == 2 {
+		if is_signed {
+			// movsx r64, word ptr [base + disp]
+			emit_rex(buf, true, dst, 0, base)
+			emit_u8(buf, 0x0F)
+			emit_u8(buf, 0xBF)
+			emit_mem_disp32(buf, dst, base, disp)
+		} else {
+			// movzx r32, word ptr [base + disp]
+			emit_rex(buf, false, dst, 0, base)
+			emit_u8(buf, 0x0F)
+			emit_u8(buf, 0xB7)
+			emit_mem_disp32(buf, dst, base, disp)
+		}
+	} else {
+		if is_signed {
+			// movsx r64, byte ptr [base + disp]
+			emit_rex(buf, true, dst, 0, base)
+			emit_u8(buf, 0x0F)
+			emit_u8(buf, 0xBE)
+			emit_mem_disp32(buf, dst, base, disp)
+		} else {
+			// movzx r32, byte ptr [base + disp]
+			emit_rex(buf, false, dst, 0, base)
+			emit_u8(buf, 0x0F)
+			emit_u8(buf, 0xB6)
+			emit_mem_disp32(buf, dst, base, disp)
+		}
+	}
+}
+
+// Stores 1/2/4/8-byte scalar from `src` into `[base + disp]`.
+emit_store_mem :: proc(buf: ^Byte_Buffer, base: u8, disp: i32, src: u8, size: u32) {
+	if size == 8 {
+		emit_rex(buf, true, src, 0, base)
+		emit_u8(buf, 0x89)
+		emit_mem_disp32(buf, src, base, disp)
+	} else if size == 4 {
+		emit_rex(buf, false, src, 0, base)
+		emit_u8(buf, 0x89)
+		emit_mem_disp32(buf, src, base, disp)
+	} else if size == 2 {
+		emit_u8(buf, 0x66)
+		emit_rex(buf, false, src, 0, base)
+		emit_u8(buf, 0x89)
+		emit_mem_disp32(buf, src, base, disp)
+	} else {
+		// Byte store needs REX when src is SPL/BPL/SIL/DIL or R8..R15.
+		if src >= 4 || (base & 8) != 0 {
+			emit_rex_force(buf, false, src, 0, base)
+		}
+		emit_u8(buf, 0x88)
+		emit_mem_disp32(buf, src, base, disp)
+	}
+}
+
+// Truncates / sign-extends `reg` to `size` bytes (1, 2, 4, or 8).
+emit_extend :: proc(buf: ^Byte_Buffer, reg: u8, size: u32, is_signed: bool) {
+	if size == 8 do return
+	if size == 4 {
+		if is_signed {
+			emit_rex(buf, true, reg, 0, reg)
+			emit_u8(buf, 0x63)
+			emit_modrm(buf, 3, reg, reg)
+		} else {
+			emit_rex(buf, false, reg, 0, reg)
+			emit_u8(buf, 0x89)
+			emit_modrm(buf, 3, reg, reg)
+		}
+	} else if size == 2 {
+		emit_rex(buf, true, reg, 0, reg)
+		emit_u8(buf, 0x0F)
+		emit_u8(buf, 0xBF if is_signed else 0xB7)
+		emit_modrm(buf, 3, reg, reg)
+	} else {
+		emit_rex_force(buf, true, reg, 0, reg)
+		emit_u8(buf, 0x0F)
+		emit_u8(buf, 0xBE if is_signed else 0xB6)
+		emit_modrm(buf, 3, reg, reg)
+	}
+}
+
+// add dst, imm32 (64-bit)
+emit_add_ri32 :: proc(buf: ^Byte_Buffer, dst: u8, imm: i32) {
+	if imm == 0 do return
+	emit_rex(buf, true, 0, 0, dst)
+	emit_u8(buf, 0x81)
+	emit_modrm(buf, 3, 0, dst)
+	emit_i32(buf, imm)
+}
+
+// sub dst, imm32 (64-bit)
+emit_sub_ri32 :: proc(buf: ^Byte_Buffer, dst: u8, imm: i32) {
+	if imm == 0 do return
+	emit_rex(buf, true, 0, 0, dst)
+	emit_u8(buf, 0x81)
+	emit_modrm(buf, 3, 5, dst)
+	emit_i32(buf, imm)
+}
+
+// Binary ALU reg, reg: opcode 0x01 add, 0x29 sub, 0x21 and, 0x09 or, 0x31 xor, 0x39 cmp
+emit_alu_rr :: proc(buf: ^Byte_Buffer, opcode: u8, dst: u8, src: u8) {
+	emit_rex(buf, true, src, 0, dst)
+	emit_u8(buf, opcode)
+	emit_modrm(buf, 3, src, dst)
+}
+
+// imul dst, src (64-bit)
+emit_imul_rr :: proc(buf: ^Byte_Buffer, dst: u8, src: u8) {
+	emit_rex(buf, true, dst, 0, src)
+	emit_u8(buf, 0x0F)
+	emit_u8(buf, 0xAF)
+	emit_modrm(buf, 3, dst, src)
+}
+
+// imul dst, src, imm32 (64-bit)
+emit_imul_rri32 :: proc(buf: ^Byte_Buffer, dst: u8, src: u8, imm: i32) {
+	emit_rex(buf, true, dst, 0, src)
+	emit_u8(buf, 0x69)
+	emit_modrm(buf, 3, dst, src)
+	emit_i32(buf, imm)
+}
+
+// cqo; idiv divisor_reg (signed 64-bit: rax=quot, rdx=rem)
+emit_idiv_r :: proc(buf: ^Byte_Buffer, divisor: u8) {
+	emit_u8(buf, 0x48)
+	emit_u8(buf, 0x99) // cqo
+	emit_rex(buf, true, 0, 0, divisor)
+	emit_u8(buf, 0xF7)
+	emit_modrm(buf, 3, 7, divisor)
+}
+
+// xor edx, edx; div divisor_reg (unsigned 64-bit: rax=quot, rdx=rem)
+emit_div_r :: proc(buf: ^Byte_Buffer, divisor: u8) {
+	emit_u8(buf, 0x31)
+	emit_u8(buf, 0xD2) // xor edx, edx
+	emit_rex(buf, true, 0, 0, divisor)
+	emit_u8(buf, 0xF7)
+	emit_modrm(buf, 3, 6, divisor)
+}
+
+// neg reg (64-bit)
+emit_neg :: proc(buf: ^Byte_Buffer, reg: u8) {
+	emit_rex(buf, true, 0, 0, reg)
+	emit_u8(buf, 0xF7)
+	emit_modrm(buf, 3, 3, reg)
+}
+
+// not reg (64-bit)
+emit_not :: proc(buf: ^Byte_Buffer, reg: u8) {
+	emit_rex(buf, true, 0, 0, reg)
+	emit_u8(buf, 0xF7)
+	emit_modrm(buf, 3, 2, reg)
+}
+
+// Shift `reg` by `cl`: subop 4 = shl, 5 = shr, 7 = sar.
+emit_shift_cl :: proc(buf: ^Byte_Buffer, subop: u8, reg: u8) {
+	emit_rex(buf, true, 0, 0, reg)
+	emit_u8(buf, 0xD3)
+	emit_modrm(buf, 3, subop, reg)
+}
+
+// test reg, reg (64-bit)
+emit_test_rr :: proc(buf: ^Byte_Buffer, a: u8, b: u8) {
+	emit_rex(buf, true, b, 0, a)
+	emit_u8(buf, 0x85)
+	emit_modrm(buf, 3, b, a)
+}
+
+// setcc al; movzx eax, al
+emit_setcc_al :: proc(buf: ^Byte_Buffer, cc: u8) {
+	emit_u8(buf, 0x0F)
+	emit_u8(buf, 0x90 + cc)
+	emit_u8(buf, 0xC0) // al
+	emit_u8(buf, 0x0F)
+	emit_u8(buf, 0xB6)
+	emit_u8(buf, 0xC0) // movzx eax, al
+}
+
+// jmp rel32, returning patch offset of rel32.
+emit_jmp :: proc(buf: ^Byte_Buffer) -> u32 {
+	emit_u8(buf, 0xE9)
+	patch := buf.length
+	emit_u32(buf, 0)
+	return patch
+}
+
+// jcc rel32, returning patch offset of rel32.
+emit_jcc :: proc(buf: ^Byte_Buffer, cc: u8) -> u32 {
+	emit_u8(buf, 0x0F)
+	emit_u8(buf, 0x80 + cc)
+	patch := buf.length
+	emit_u32(buf, 0)
+	return patch
+}
+
+// Patches a rel32 branch at `patch_offset` to jump to `target_offset`.
+patch_rel32 :: proc(buf: ^Byte_Buffer, patch_offset: u32, target_offset: u32) {
+	rel := i32(target_offset) - i32(patch_offset + 4)
+	patch_u32(buf, patch_offset, u32(rel))
+}
+
+// call rel32, returning patch offset of rel32.
+emit_call_rel32 :: proc(buf: ^Byte_Buffer) -> u32 {
+	emit_u8(buf, 0xE8)
+	patch := buf.length
+	emit_u32(buf, 0)
+	return patch
+}
+
+// call reg
+emit_call_reg :: proc(buf: ^Byte_Buffer, reg: u8) {
+	if (reg & 8) != 0 do emit_u8(buf, 0x41)
+	emit_u8(buf, 0xFF)
+	emit_modrm(buf, 3, 2, reg)
+}
+
+emit_ret :: proc(buf: ^Byte_Buffer) {
+	emit_u8(buf, 0xC3)
+}
+
+emit_syscall :: proc(buf: ^Byte_Buffer) {
+	emit_u8(buf, 0x0F)
+	emit_u8(buf, 0x05)
+}
+
+emit_ud2 :: proc(buf: ^Byte_Buffer) {
+	emit_u8(buf, 0x0F)
+	emit_u8(buf, 0x0B)
+}
+
+emit_rep_movsb :: proc(buf: ^Byte_Buffer) {
+	emit_u8(buf, 0xF3)
+	emit_u8(buf, 0xA4)
+}
+
+emit_rep_stosb :: proc(buf: ^Byte_Buffer) {
+	emit_u8(buf, 0xF3)
+	emit_u8(buf, 0xAA)
+}
+
+emit_repe_cmpsb :: proc(buf: ^Byte_Buffer) {
+	emit_u8(buf, 0xF3)
+	emit_u8(buf, 0xA6)
+}
+
+// Emits a constant byte copy of `size` bytes from `[rsi]` to `[rdi]`.
+emit_copy_bytes_const :: proc(buf: ^Byte_Buffer, size: u32) {
+	if size == 0 do return
+	if size == 8 {
+		emit_load_mem(buf, REG_RAX, REG_RSI, 0, 8, false)
+		emit_store_mem(buf, REG_RDI, 0, REG_RAX, 8)
+		return
+	}
+	if size == 16 {
+		emit_load_mem(buf, REG_RAX, REG_RSI, 0, 8, false)
+		emit_store_mem(buf, REG_RDI, 0, REG_RAX, 8)
+		emit_load_mem(buf, REG_RAX, REG_RSI, 8, 8, false)
+		emit_store_mem(buf, REG_RDI, 8, REG_RAX, 8)
+		return
+	}
+	emit_mov_ri64(buf, REG_RCX, u64(size))
+	emit_rep_movsb(buf)
+}
+
+// Emits zeroing of `size` bytes at `[rdi]`.
+emit_zero_bytes_const :: proc(buf: ^Byte_Buffer, size: u32) {
+	if size == 0 do return
+	emit_mov_ri64(buf, REG_RAX, 0)
+	emit_mov_ri64(buf, REG_RCX, u64(size))
+	emit_rep_stosb(buf)
+}
+
+// ELF64 output helpers.
+elf_put_u16 :: proc(bytes: []u8, at: int, v: u64) {
+	bytes[at] = u8(v & 0xFF)
+	bytes[at + 1] = u8((v >> 8) & 0xFF)
+}
+
+elf_put_u32 :: proc(bytes: []u8, at: int, v: u64) {
+	for i in 0 ..< 4 do bytes[at + i] = u8((v >> u64(8 * i)) & 0xFF)
+}
+
+elf_put_u64 :: proc(bytes: []u8, at: int, v: u64) {
+	for i in 0 ..< 8 do bytes[at + i] = u8((v >> u64(8 * i)) & 0xFF)
+}
+
+elf_write_phdr :: proc(bytes: []u8, index: int, flags: u64, offset: u64, vaddr: u64, size: u64) {
+	at := 64 + 56 * index
+	elf_put_u32(bytes, at + 0, 1)      // PT_LOAD
+	elf_put_u32(bytes, at + 4, flags)  // PF_R=4, PF_W=2, PF_X=1
+	elf_put_u64(bytes, at + 8, offset)
+	elf_put_u64(bytes, at + 16, vaddr)
+	elf_put_u64(bytes, at + 24, vaddr)
+	elf_put_u64(bytes, at + 32, size)
+	elf_put_u64(bytes, at + 40, size)
+	elf_put_u64(bytes, at + 48, 0x1000)
+}
+
+elf_write_shdr :: proc(bytes: []u8, at: int, name: u64, kind: u64, flags: u64, addr: u64, offset: u64, size: u64, link: u64, info: u64, align: u64, entsize: u64) {
+	elf_put_u32(bytes, at + 0, name)
+	elf_put_u32(bytes, at + 4, kind)
+	elf_put_u64(bytes, at + 8, flags)
+	elf_put_u64(bytes, at + 16, addr)
+	elf_put_u64(bytes, at + 24, offset)
+	elf_put_u64(bytes, at + 32, size)
+	elf_put_u32(bytes, at + 40, link)
+	elf_put_u32(bytes, at + 44, info)
+	elf_put_u64(bytes, at + 48, align)
+	elf_put_u64(bytes, at + 56, entsize)
+}
+
+ELF_SHSTRTAB :: [?]u8{
+	0,
+	'.', 's', 't', 'u', 'b', 0,
+	'.', 't', 'e', 'x', 't', 0,
+	'.', 's', 't', 'r', 't', 'a', 'b', 0,
+	'.', 's', 'y', 'm', 't', 'a', 'b', 0,
+	'.', 's', 'h', 's', 't', 'r', 't', 'a', 'b', 0,
+}
+
+// Writes a standalone static Linux x86-64 ELF64 executable with `.symtab`/`.strtab`.
+write_elf64_file :: proc(
+	arena:        ^memory.Arena,
+	program:      ^checker.Program,
+	text_bytes:   []u8,
+	rodata_bytes: []u8,
+	data_size:    u32,
+	entry_offset: u32,
+	output_path:  string,
+) -> bool {
+	text_aligned := u32(memory.align_forward(int(len(text_bytes)), 0x1000))
+	if text_aligned == 0 do text_aligned = 0x1000
+	rodata_aligned := u32(memory.align_forward(int(len(rodata_bytes)), 0x1000))
+	if rodata_aligned == 0 do rodata_aligned = 0x1000
+	data_aligned := u32(memory.align_forward(int(data_size), 0x1000))
+	if data_aligned == 0 do data_aligned = 0x1000
+
+	rodata_offset := u32(0x1000) + text_aligned
+	data_offset := rodata_offset + rodata_aligned
+	prefix_size := int(data_offset + data_aligned)
+
+	// Count emitted procedure symbols (+1 for `_start`).
+	sym_count := 1
+	strtab_size := 1 + len("_start") + 1
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		s := program.symbols[sid]
+		if s.kind == .Proc && s.checked && s.code_size > 0 {
+			sym_count += 1
+			strtab_size += len(s.name) + 1
+		}
+	}
+
+	strtab_offset := prefix_size
+	symtab_offset := memory.align_forward(strtab_offset + strtab_size, 8)
+	symtab_size := (1 + sym_count) * 24
+	shstrtab := ELF_SHSTRTAB
+	shstrtab_offset := symtab_offset + symtab_size
+	shdrs_offset := memory.align_forward(shstrtab_offset + len(shstrtab), 8)
+	total_size := shdrs_offset + 6 * 64
+
+	file, ok := memory.arena_allocate_bytes(arena, total_size, 8)
+	if !ok do return false
+
+	// ELF64 header.
+	file[0] = 0x7F
+	file[1] = 'E'
+	file[2] = 'L'
+	file[3] = 'F'
+	file[4] = 2 // 64-bit
+	file[5] = 1 // little-endian
+	file[6] = 1 // version
+	elf_put_u16(file, 16, 2)    // ET_EXEC
+	elf_put_u16(file, 18, 0x3E) // EM_X86_64
+	elf_put_u32(file, 20, 1)
+	elf_put_u64(file, 24, ELF_BASE + u64(ELF_STUB_OFFSET))
+	elf_put_u64(file, 32, 64) // e_phoff
+	elf_put_u64(file, 40, u64(shdrs_offset))
+	elf_put_u16(file, 52, 64) // e_ehsize
+	elf_put_u16(file, 54, 56) // e_phentsize
+	elf_put_u16(file, 56, 3)  // e_phnum
+	elf_put_u16(file, 58, 64) // e_shentsize
+	elf_put_u16(file, 60, 6)  // e_shnum
+	elf_put_u16(file, 62, 5)  // e_shstrndx
+
+	// 3 PT_LOAD segments: RX (headers + stub + .text), R (.rodata), RW (.data).
+	elf_write_phdr(file, 0, 5, 0, ELF_BASE, u64(0x1000 + text_aligned))
+	elf_write_phdr(file, 1, 4, u64(rodata_offset), ELF_BASE + u64(rodata_offset), u64(rodata_aligned))
+	elf_write_phdr(file, 2, 6, u64(data_offset), ELF_BASE + u64(data_offset), u64(data_aligned))
+
+	// `_start` stub at 0x800: passes argc (rdi) & argv (rsi) to main, exits with eax.
+	stub := [?]u8{
+		0x31, 0xED,                   // 00 xor ebp, ebp
+		0x48, 0x8B, 0x3C, 0x24,       // 02 mov rdi, [rsp]
+		0x48, 0x8D, 0x74, 0x24, 0x08, // 06 lea rsi, [rsp + 8]
+		0x48, 0x83, 0xE4, 0xF0,       // 0b and rsp, -16
+		0xE8, 0, 0, 0, 0,             // 0f call main
+		0x89, 0xC7,                   // 14 mov edi, eax
+		0xB8, 0xE7, 0, 0, 0,          // 16 mov eax, 231
+		0x0F, 0x05,                   // 1b syscall
+	}
+	for i in 0 ..< len(stub) do file[int(ELF_STUB_OFFSET) + i] = stub[i]
+	main_vaddr := ELF_TEXT_VADDR + u64(entry_offset)
+	call_next_vaddr := ELF_BASE + u64(ELF_STUB_OFFSET) + 20
+	elf_put_u32(file, int(ELF_STUB_OFFSET) + 16, u64(u32(i32(main_vaddr - call_next_vaddr))))
+
+	// Copy `.text` and `.rodata` payloads (`.data` is already zeroed).
+	if len(text_bytes) > 0 do _ = memory.bytes_copy(file[0x1000 : 0x1000 + len(text_bytes)], text_bytes)
+	if len(rodata_bytes) > 0 do _ = memory.bytes_copy(file[int(rodata_offset) : int(rodata_offset) + len(rodata_bytes)], rodata_bytes)
+
+	// Emit `.strtab` and `.symtab` (entry 0 is STN_UNDEF, entry 1 is `_start`).
+	str_cur := 1
+	sym_idx := 1
+	start_name := "_start"
+	_ = memory.bytes_copy(file[strtab_offset + str_cur : strtab_offset + str_cur + len(start_name)], transmute([]u8)start_name)
+	file[strtab_offset + str_cur + len(start_name)] = 0
+	e0 := symtab_offset + sym_idx * 24
+	elf_put_u32(file, e0 + 0, u64(str_cur))
+	file[e0 + 4] = 0x12 // STB_GLOBAL | STT_FUNC
+	elf_put_u16(file, e0 + 6, 1) // .stub
+	elf_put_u64(file, e0 + 8, ELF_BASE + u64(ELF_STUB_OFFSET))
+	elf_put_u64(file, e0 + 16, u64(len(stub)))
+	str_cur += len(start_name) + 1
+	sym_idx += 1
+
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		s := program.symbols[sid]
+		if s.kind != .Proc || !s.checked || s.code_size == 0 do continue
+		name_off := str_cur
+		_ = memory.bytes_copy(file[strtab_offset + str_cur : strtab_offset + str_cur + len(s.name)], transmute([]u8)s.name)
+		file[strtab_offset + str_cur + len(s.name)] = 0
+		str_cur += len(s.name) + 1
+
+		ent := symtab_offset + sym_idx * 24
+		elf_put_u32(file, ent + 0, u64(name_off))
+		file[ent + 4] = 0x12 // STB_GLOBAL | STT_FUNC
+		elf_put_u16(file, ent + 6, 2) // .text
+		elf_put_u64(file, ent + 8, ELF_TEXT_VADDR + u64(s.code_offset))
+		elf_put_u64(file, ent + 16, u64(s.code_size))
+		sym_idx += 1
+	}
+
+	for i in 0 ..< len(shstrtab) do file[shstrtab_offset + i] = shstrtab[i]
+
+	// 6 section headers: NULL, .stub, .text, .strtab, .symtab, .shstrtab.
+	elf_write_shdr(file, shdrs_offset + 0 * 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	elf_write_shdr(file, shdrs_offset + 1 * 64, 1, 1, 6, ELF_BASE + u64(ELF_STUB_OFFSET), u64(ELF_STUB_OFFSET), u64(len(stub)), 0, 0, 16, 0)
+	elf_write_shdr(file, shdrs_offset + 2 * 64, 7, 1, 6, ELF_TEXT_VADDR, 0x1000, u64(len(text_bytes)), 0, 0, 16, 0)
+	elf_write_shdr(file, shdrs_offset + 3 * 64, 13, 3, 0, 0, u64(strtab_offset), u64(strtab_size), 0, 0, 1, 0)
+	elf_write_shdr(file, shdrs_offset + 4 * 64, 21, 2, 0, 0, u64(symtab_offset), u64(symtab_size), 3, 1, 8, 24)
+	elf_write_shdr(file, shdrs_offset + 5 * 64, 29, 3, 0, 0, u64(shstrtab_offset), u64(len(shstrtab)), 0, 0, 1, 0)
+
+	return checker.sys_write_file(arena, output_path, file, true)
+}

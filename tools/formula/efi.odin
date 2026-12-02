@@ -60,6 +60,7 @@ efi_test :: proc() -> bool {
 	windows_pe_test() or_return
 	visualiser_test() or_return
 	stdlib_os_test() or_return
+	selfhost_test() or_return
 	when ODIN_OS == .Windows {
 		return true
 	} else {

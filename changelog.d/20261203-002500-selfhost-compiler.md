@@ -1,0 +1,3 @@
+type: Added
+
+**Self-hosting Formula compiler (`selfhost/`) with byte-for-byte fixed-point bootstrap (`stage2 == stage3`)**. Added a modular five-package Formula compiler written in Formula (`selfhost/lexer`, `selfhost/parser`, `selfhost/checker`, `selfhost/codegen`, `selfhost/driver`) built on `formula:memory`, `formula:hash`, and `formula:strings` that emits standalone static Linux x86-64 ELF64 executables with `.symtab`/`.strtab` symbols and compiles its own entire source tree to an identical byte-for-byte fixed point (`stage2 == stage3`). Added `odin run tools/formula -- selfhost_test`, updated `formula:elf` `_start` to pass Linux `argc`/`argv` to `main`, and fixed a narrow-store bug in `src/lower.c` for register multi-return calls discovered during self-hosting.

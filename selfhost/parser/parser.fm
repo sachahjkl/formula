@@ -1,0 +1,1221 @@
+module parser
+
+// Data-oriented recursive-descent + precedence-climbing parser for the
+// self-hosting Formula compiler (`selfhost/`). Stores all AST nodes in one
+// flat arena-backed array with intrusive `next` links for unbounded lists.
+
+import "formula:memory"
+import "../lexer"
+
+NO_NODE :: u32(0)
+
+// Node flags bitmask.
+NODE_FLAG_POLYMORPHIC     :: u16(1 << 0)
+NODE_FLAG_RANGE_INCLUSIVE :: u16(1 << 1)
+NODE_FLAG_MULTI_POINTER   :: u16(1 << 2)
+NODE_FLAG_INFERRED_ARRAY  :: u16(1 << 3)
+NODE_FLAG_NAMED_RETURN    :: u16(1 << 4)
+NODE_FLAG_FOREIGN         :: u16(1 << 5)
+
+Node_Kind :: enum u16 {
+	Invalid = 0,
+	File,
+
+	// Top-level declarations
+	Decl_Import,     // token = path string, a = alias token (or 0)
+	Decl_Collection, // token = path string, a = name token
+	Decl_Const,      // token = name, a = type (or 0), b = value expr
+	Decl_Var,        // token = name, a = type (or 0), b = init expr (or 0)
+	Decl_Proc,       // token = name, a = params list, b = returns list, c = body block (or 0)
+	Decl_Struct,     // token = name, a = fields list
+	Decl_Enum,       // token = name, a = backing type (or 0), b = members list
+	Decl_Distinct,   // token = name, a = underlying type
+	Decl_Assert,     // a = cond expr
+	Decl_Foreign,    // a = decl list
+
+	// Declaration sub-nodes
+	Field,           // token = name, a = type, b = default expr (or 0)
+	Enum_Member,     // token = name, a = value expr (or 0)
+
+	// Type nodes
+	Type_Named,      // token = name, a = module token (or 0)
+	Type_Pointer,    // a = element type (flags & NODE_FLAG_MULTI_POINTER for [^]T)
+	Type_Slice,      // a = element type
+	Type_Array,      // a = length expr (or 0 for [?]), b = element type
+	Type_Proc,       // a = params list, b = returns list
+
+	// Statements
+	Stmt_Block,      // a = stmt list
+	Stmt_Var_Decl,   // a = lhs ident list (Field nodes with token=name), b = type (or 0), c = init expr (or 0)
+	Stmt_Assign,     // token = assign op, a = lhs list, b = rhs expr
+	Stmt_Expr,       // a = expr
+	Stmt_Return,     // a = return expr list
+	Stmt_If,         // a = cond expr, b = then stmt, c = else stmt (or 0)
+	Stmt_For,        // a = init stmt (or 0), b = cond expr (or 0), c = post stmt (or 0), d = body stmt
+	Stmt_For_Range,  // token = index ident, a = start expr, b = end expr, c = body stmt (flags & INCLUSIVE)
+	Stmt_For_In,     // token = value ident, a = index token (or 0), b = iterable expr, c = body stmt
+	Stmt_Switch,     // a = subject expr (or 0), b = case list
+	Switch_Case,     // a = match expr list (0 for default), b = body stmt list
+	Stmt_Defer,      // a = deferred stmt
+	Stmt_Break,
+	Stmt_Continue,
+
+	// Expressions
+	Expr_Ident,      // token = ident
+	Expr_Int,        // token = integer literal
+	Expr_String,     // token = string literal
+	Expr_Char,       // token = char literal
+	Expr_Bool,       // token = true/false
+	Expr_Nil,        // token = nil
+	Expr_Unary,      // token = op, a = operand expr
+	Expr_Binary,     // token = op, a = left expr, b = right expr
+	Expr_Selector,   // token = field/member name, a = operand expr (0 for .EnumMember)
+	Expr_Deref,      // a = pointer expr
+	Expr_Index,      // a = target expr, b = index expr
+	Expr_Slice,      // a = target expr, b = low expr (or 0), c = high expr (or 0)
+	Expr_Call,       // a = callee expr, b = arg expr list
+	Expr_Cast,       // a = target type, b = value expr
+	Expr_Transmute,  // a = target type, b = value expr
+	Expr_Compound,   // a = type node, b = element list (Field_Init or expr)
+	Field_Init,      // token = field name, a = value expr
+	Expr_Ternary,    // a = cond expr, b = then expr, c = else expr
+}
+
+// Flat AST node stored in `Ast.nodes`.
+Ast_Node :: struct {
+	kind:  Node_Kind,
+	flags: u16,
+	token: u32,
+	a:     u32,
+	b:     u32,
+	c:     u32,
+	d:     u32,
+	next:  u32,
+}
+
+// Parsed syntax tree for one Formula source file.
+Ast :: struct {
+	source:      string,
+	tokens:      []lexer.Token,
+	nodes:       []Ast_Node,
+	node_count:  u32,
+	root:        u32,
+	module_name: string,
+	had_error:   bool,
+	error_token: u32,
+	error_text:  string,
+}
+
+Parser :: struct {
+	arena:       ^memory.Arena,
+	source:      string,
+	tokens:      []lexer.Token,
+	cursor:      u32,
+	nodes:       []Ast_Node,
+	node_count:  u32,
+	had_error:   bool,
+	error_token: u32,
+	error_text:  string,
+}
+
+parser_fail :: proc(p: ^Parser, message: string) {
+	if !p.had_error {
+		p.had_error = true
+		p.error_token = p.cursor
+		p.error_text = message
+	}
+}
+
+node_new :: proc(p: ^Parser, kind: Node_Kind, tok: u32) -> u32 {
+	if int(p.node_count) >= len(p.nodes) {
+		parser_fail(p, "AST node capacity exceeded")
+		return NO_NODE
+	}
+	id := p.node_count
+	p.node_count += 1
+	p.nodes[id] = Ast_Node{kind = kind, token = tok}
+	return id
+}
+
+list_append :: proc(p: ^Parser, head: ^u32, tail: ^u32, item: u32) {
+	if item == NO_NODE do return
+	p.nodes[item].next = NO_NODE
+	if head^ == NO_NODE {
+		head^ = item
+		tail^ = item
+	} else {
+		p.nodes[tail^].next = item
+		tail^ = item
+	}
+}
+
+peek_kind :: proc(p: ^Parser) -> lexer.Token_Kind {
+	if int(p.cursor) >= len(p.tokens) do return .End_Of_File
+	return p.tokens[p.cursor].kind
+}
+
+peek_at :: proc(p: ^Parser, offset: u32) -> lexer.Token_Kind {
+	idx := p.cursor + offset
+	if int(idx) >= len(p.tokens) do return .End_Of_File
+	return p.tokens[idx].kind
+}
+
+advance :: proc(p: ^Parser) -> u32 {
+	tok := p.cursor
+	if int(p.cursor) + 1 < len(p.tokens) do p.cursor += 1
+	return tok
+}
+
+expect :: proc(p: ^Parser, kind: lexer.Token_Kind, message: string) -> u32 {
+	if peek_kind(p) != kind {
+		parser_fail(p, message)
+		return p.cursor
+	}
+	return advance(p)
+}
+
+token_str :: proc(p: ^Parser, tok: u32) -> string {
+	if int(tok) >= len(p.tokens) do return ""
+	return lexer.token_text(p.source, p.tokens[tok])
+}
+
+has_newline_between :: proc(p: ^Parser, first_tok: u32, second_tok: u32) -> bool {
+	if int(first_tok) >= len(p.tokens) || int(second_tok) >= len(p.tokens) do return true
+	t1 := p.tokens[first_tok]
+	t2 := p.tokens[second_tok]
+	start := int(t1.start) + int(t1.length)
+	end := int(t2.start)
+	bytes := transmute([]u8)p.source
+	if start < 0 do start = 0
+	if end > len(bytes) do end = len(bytes)
+	for index := start; index < end; index += 1 {
+		if bytes[index] == '\n' do return true
+	}
+	return false
+}
+
+skip_semicolons :: proc(p: ^Parser) {
+	for peek_kind(p) == .Semicolon {
+		_ = advance(p)
+	}
+}
+
+skip_attributes :: proc(p: ^Parser) {
+	for peek_kind(p) == .At {
+		_ = advance(p)
+		if peek_kind(p) == .Left_Paren {
+			_ = advance(p)
+			depth := 1
+			for depth > 0 && peek_kind(p) != .End_Of_File {
+				if peek_kind(p) == .Left_Paren do depth += 1
+				else if peek_kind(p) == .Right_Paren do depth -= 1
+				_ = advance(p)
+			}
+		} else if peek_kind(p) == .Identifier {
+			_ = advance(p)
+		}
+	}
+}
+
+// Parses a parameter or struct-field list enclosed in `(`...`)` or `{`...`}`.
+// Supports grouped names (`a, b: T`), polymorphic `$T: typeid`, and defaults (`= expr`).
+parse_param_list :: proc(p: ^Parser, close_kind: lexer.Token_Kind, is_poly: ^bool) -> u32 {
+	head := NO_NODE
+	tail := NO_NODE
+	for peek_kind(p) != close_kind && peek_kind(p) != .End_Of_File && !p.had_error {
+		if peek_kind(p) == .Keyword_Using do _ = advance(p)
+
+		// Collect one or more comma-separated names before `:`, OR an unnamed type (for return lists).
+		names_start := p.cursor
+		is_named := false
+		// Scan ahead to see if there is a `:` before `,`, close_kind, or `=`
+		scan := p.cursor
+		for int(scan) < len(p.tokens) {
+			sk := p.tokens[scan].kind
+			if sk == .Colon {
+				is_named = true
+				break
+			}
+			if sk == close_kind || sk == .End_Of_File || sk == .Left_Brace || sk == .Arrow {
+				break
+			}
+			if sk == .Identifier || sk == .Comma || sk == .Dollar {
+				scan += 1
+				continue
+			}
+			break
+		}
+
+		if !is_named {
+			// Unnamed type (e.g. return tuple `(int, bool)` or proc type `proc(int) -> int`).
+			ty := parse_type(p)
+			field := node_new(p, .Field, names_start)
+			p.nodes[field].a = ty
+			list_append(p, &head, &tail, field)
+			if peek_kind(p) == .Comma do _ = advance(p)
+			continue
+		}
+
+		// Collect grouped parameter names `a, b: T [= default]`.
+		group_head := NO_NODE
+		group_tail := NO_NODE
+		for {
+			poly_param := false
+			if peek_kind(p) == .Dollar {
+				poly_param = true
+				if is_poly != nil do is_poly^ = true
+				_ = advance(p)
+			}
+			name_tok := expect(p, .Identifier, "expected parameter or field name")
+			field := node_new(p, .Field, name_tok)
+			p.nodes[field].flags |= NODE_FLAG_NAMED_RETURN
+			if poly_param do p.nodes[field].flags |= NODE_FLAG_POLYMORPHIC
+			list_append(p, &group_head, &group_tail, field)
+			if peek_kind(p) == .Comma {
+				_ = advance(p)
+				continue
+			}
+			break
+		}
+		_ = expect(p, .Colon, "expected ':' after parameter or field name")
+		// Support `$T` inside parameter type (`values: []$T`, `a: ^$T`).
+		field_type := parse_type_with_poly(p, is_poly)
+		default_expr := NO_NODE
+		if peek_kind(p) == .Assign {
+			_ = advance(p)
+			default_expr = parse_expression(p, true)
+		}
+		// Attach shared type and default expression to every name in the group.
+		cur := group_head
+		for cur != NO_NODE {
+			nxt := p.nodes[cur].next
+			p.nodes[cur].a = field_type
+			p.nodes[cur].b = default_expr
+			list_append(p, &head, &tail, cur)
+			cur = nxt
+		}
+		if peek_kind(p) == .Comma || peek_kind(p) == .Semicolon {
+			_ = advance(p)
+		}
+	}
+	return head
+}
+
+parse_type :: proc(p: ^Parser) -> u32 {
+	dummy := false
+	return parse_type_with_poly(p, &dummy)
+}
+
+parse_type_with_poly :: proc(p: ^Parser, is_poly: ^bool) -> u32 {
+	tok := p.cursor
+	kind := peek_kind(p)
+	if kind == .Dollar {
+		if is_poly != nil do is_poly^ = true
+		_ = advance(p)
+		name_tok := expect(p, .Identifier, "expected polymorphic type name")
+		node := node_new(p, .Type_Named, name_tok)
+		p.nodes[node].flags |= NODE_FLAG_POLYMORPHIC
+		return node
+	}
+	if kind == .Caret {
+		_ = advance(p)
+		elem := parse_type_with_poly(p, is_poly)
+		node := node_new(p, .Type_Pointer, tok)
+		p.nodes[node].a = elem
+		return node
+	}
+	if kind == .Left_Bracket {
+		_ = advance(p)
+		if peek_kind(p) == .Right_Bracket {
+			_ = advance(p)
+			elem := parse_type_with_poly(p, is_poly)
+			node := node_new(p, .Type_Slice, tok)
+			p.nodes[node].a = elem
+			return node
+		}
+		if peek_kind(p) == .Caret && peek_at(p, 1) == .Right_Bracket {
+			_ = advance(p)
+			_ = advance(p)
+			elem := parse_type_with_poly(p, is_poly)
+			node := node_new(p, .Type_Pointer, tok)
+			p.nodes[node].flags |= NODE_FLAG_MULTI_POINTER
+			p.nodes[node].a = elem
+			return node
+		}
+		if peek_kind(p) == .Question {
+			_ = advance(p)
+			_ = expect(p, .Right_Bracket, "expected ']' after '[?'")
+			elem := parse_type_with_poly(p, is_poly)
+			node := node_new(p, .Type_Array, tok)
+			p.nodes[node].flags |= NODE_FLAG_INFERRED_ARRAY
+			p.nodes[node].b = elem
+			return node
+		}
+		length_expr := parse_expression(p, true)
+		_ = expect(p, .Right_Bracket, "expected ']' after array length")
+		elem := parse_type_with_poly(p, is_poly)
+		node := node_new(p, .Type_Array, tok)
+		p.nodes[node].a = length_expr
+		p.nodes[node].b = elem
+		return node
+	}
+	if kind == .Keyword_Proc {
+		_ = advance(p)
+		if peek_kind(p) == .String_Literal do _ = advance(p)
+		_ = expect(p, .Left_Paren, "expected '(' in proc type")
+		params := parse_param_list(p, .Right_Paren, is_poly)
+		_ = expect(p, .Right_Paren, "expected ')' in proc type")
+		returns := NO_NODE
+		if peek_kind(p) == .Arrow {
+			_ = advance(p)
+			returns = parse_return_types(p, is_poly)
+		}
+		node := node_new(p, .Type_Proc, tok)
+		p.nodes[node].a = params
+		p.nodes[node].b = returns
+		return node
+	}
+	if kind == .Identifier {
+		first_tok := advance(p)
+		if peek_kind(p) == .Dot {
+			_ = advance(p)
+			second_tok := expect(p, .Identifier, "expected type name after '.'")
+			node := node_new(p, .Type_Named, second_tok)
+			p.nodes[node].a = first_tok + 1
+			// Skip polymorphic type arguments if present (e.g. Dynamic_Array(int)).
+			if peek_kind(p) == .Left_Paren {
+				if is_poly != nil do is_poly^ = true
+				_ = advance(p)
+				depth := 1
+				for depth > 0 && peek_kind(p) != .End_Of_File {
+					if peek_kind(p) == .Left_Paren do depth += 1
+					else if peek_kind(p) == .Right_Paren do depth -= 1
+					_ = advance(p)
+				}
+			}
+			return node
+		}
+		node := node_new(p, .Type_Named, first_tok)
+		if peek_kind(p) == .Left_Paren {
+			// Skip polymorphic struct type instantiation arguments like Pair(int).
+			if is_poly != nil do is_poly^ = true
+			_ = advance(p)
+			depth := 1
+			for depth > 0 && peek_kind(p) != .End_Of_File {
+				if peek_kind(p) == .Left_Paren do depth += 1
+				else if peek_kind(p) == .Right_Paren do depth -= 1
+				_ = advance(p)
+			}
+		}
+		return node
+	}
+	parser_fail(p, "expected type")
+	return NO_NODE
+}
+
+parse_return_types :: proc(p: ^Parser, is_poly: ^bool) -> u32 {
+	if peek_kind(p) == .Left_Paren {
+		_ = advance(p)
+		list := parse_param_list(p, .Right_Paren, is_poly)
+		_ = expect(p, .Right_Paren, "expected ')' after return types")
+		return list
+	}
+	ty := parse_type_with_poly(p, is_poly)
+	field := node_new(p, .Field, p.nodes[ty].token)
+	p.nodes[field].a = ty
+	return field
+}
+
+// Parses `{ elem, field = val, ... }` after a type expression.
+parse_compound_literal :: proc(p: ^Parser, type_node: u32, brace_tok: u32) -> u32 {
+	node := node_new(p, .Expr_Compound, brace_tok)
+	p.nodes[node].a = type_node
+	head := NO_NODE
+	tail := NO_NODE
+	for peek_kind(p) != .Right_Brace && peek_kind(p) != .End_Of_File && !p.had_error {
+		if peek_kind(p) == .Identifier && peek_at(p, 1) == .Assign {
+			field_tok := advance(p)
+			_ = advance(p)
+			val := parse_expression(p, true)
+			init := node_new(p, .Field_Init, field_tok)
+			p.nodes[init].a = val
+			list_append(p, &head, &tail, init)
+		} else {
+			elem := parse_expression(p, true)
+			list_append(p, &head, &tail, elem)
+		}
+		if peek_kind(p) == .Comma {
+			_ = advance(p)
+		} else {
+			break
+		}
+	}
+	_ = expect(p, .Right_Brace, "expected '}' to close compound literal")
+	p.nodes[node].b = head
+	return node
+}
+
+is_type_cast_in_parens :: proc(p: ^Parser) -> bool {
+	// Checks for `(^T)` or `([^]T)` or `([]T)` right after `(`.
+	k := peek_kind(p)
+	return k == .Caret || k == .Left_Bracket
+}
+
+parse_primary :: proc(p: ^Parser, allow_compound: bool) -> u32 {
+	tok := p.cursor
+	kind := peek_kind(p)
+	if kind == .Integer {
+		_ = advance(p)
+		return node_new(p, .Expr_Int, tok)
+	}
+	if kind == .String_Literal {
+		_ = advance(p)
+		return node_new(p, .Expr_String, tok)
+	}
+	if kind == .Character_Literal {
+		_ = advance(p)
+		return node_new(p, .Expr_Char, tok)
+	}
+	if kind == .Keyword_True || kind == .Keyword_False {
+		_ = advance(p)
+		return node_new(p, .Expr_Bool, tok)
+	}
+	if kind == .Keyword_Nil {
+		_ = advance(p)
+		return node_new(p, .Expr_Nil, tok)
+	}
+	if kind == .Dot {
+		// Dot enum shorthand `.Member`
+		_ = advance(p)
+		member_tok := expect(p, .Identifier, "expected enum member name after '.'")
+		return node_new(p, .Expr_Selector, member_tok)
+	}
+	if kind == .Keyword_Transmute {
+		_ = advance(p)
+		_ = expect(p, .Left_Paren, "expected '(' after transmute")
+		target_type := parse_type(p)
+		_ = expect(p, .Right_Paren, "expected ')' after transmute type")
+		val := parse_unary(p, allow_compound)
+		node := node_new(p, .Expr_Transmute, tok)
+		p.nodes[node].a = target_type
+		p.nodes[node].b = val
+		return node
+	}
+	if kind == .Left_Bracket {
+		// Array or slice type alias (`[32]u8`) or compound literal (`[N]T{...}`, `[?]T{...}`, `[]T{...}`).
+		ty := parse_type(p)
+		if allow_compound && peek_kind(p) == .Left_Brace {
+			brace := advance(p)
+			return parse_compound_literal(p, ty, brace)
+		}
+		return ty
+	}
+	if kind == .Left_Paren {
+		_ = advance(p)
+		if is_type_cast_in_parens(p) {
+			ty := parse_type(p)
+			_ = expect(p, .Right_Paren, "expected ')' after type")
+			if peek_kind(p) == .Left_Brace && allow_compound {
+				brace := advance(p)
+				return parse_compound_literal(p, ty, brace)
+			}
+			_ = expect(p, .Left_Paren, "expected '(' after pointer cast type")
+			val := parse_expression(p, true)
+			_ = expect(p, .Right_Paren, "expected ')' after cast value")
+			node := node_new(p, .Expr_Cast, tok)
+			p.nodes[node].a = ty
+			p.nodes[node].b = val
+			return node
+		}
+		inner := parse_expression(p, true)
+		_ = expect(p, .Right_Paren, "expected ')' after expression")
+		return inner
+	}
+	if kind == .Identifier {
+		_ = advance(p)
+		ident := node_new(p, .Expr_Ident, tok)
+		if allow_compound && peek_kind(p) == .Left_Brace {
+			ty := node_new(p, .Type_Named, tok)
+			brace := advance(p)
+			return parse_compound_literal(p, ty, brace)
+		}
+		return ident
+	}
+	parser_fail(p, "expected expression")
+	return NO_NODE
+}
+
+parse_postfix :: proc(p: ^Parser, allow_compound: bool) -> u32 {
+	expr := parse_primary(p, allow_compound)
+	for !p.had_error {
+		kind := peek_kind(p)
+		if kind == .Dot {
+			_ = advance(p)
+			member_tok := expect(p, .Identifier, "expected field or symbol name after '.'")
+			// Check for qualified compound literal `mod.Type{...}`.
+			if allow_compound && peek_kind(p) == .Left_Brace && p.nodes[expr].kind == .Expr_Ident {
+				ty := node_new(p, .Type_Named, member_tok)
+				p.nodes[ty].a = p.nodes[expr].token + 1
+				brace := advance(p)
+				expr = parse_compound_literal(p, ty, brace)
+				continue
+			}
+			sel := node_new(p, .Expr_Selector, member_tok)
+			p.nodes[sel].a = expr
+			expr = sel
+		} else if kind == .Caret {
+			tok := advance(p)
+			deref := node_new(p, .Expr_Deref, tok)
+			p.nodes[deref].a = expr
+			expr = deref
+		} else if kind == .Left_Paren && p.cursor > 0 && !has_newline_between(p, p.cursor - 1, p.cursor) {
+			tok := advance(p)
+			head := NO_NODE
+			tail := NO_NODE
+			for peek_kind(p) != .Right_Paren && peek_kind(p) != .End_Of_File && !p.had_error {
+				// Support `size_of(Type)` / `align_of(Type)` when arg starts with a type token like `^` or `[`.
+				arg := NO_NODE
+				if p.nodes[expr].kind == .Expr_Ident && (token_str(p, p.nodes[expr].token) == "size_of" || token_str(p, p.nodes[expr].token) == "align_of") {
+					arg = parse_type(p)
+				} else {
+					arg = parse_expression(p, true)
+				}
+				list_append(p, &head, &tail, arg)
+				if peek_kind(p) == .Comma do _ = advance(p)
+				else do break
+			}
+			_ = expect(p, .Right_Paren, "expected ')' after arguments")
+			call := node_new(p, .Expr_Call, tok)
+			p.nodes[call].a = expr
+			p.nodes[call].b = head
+			expr = call
+		} else if kind == .Left_Bracket && p.cursor > 0 && !has_newline_between(p, p.cursor - 1, p.cursor) {
+			tok := advance(p)
+			if peek_kind(p) == .Colon {
+				_ = advance(p)
+				hi := NO_NODE
+				if peek_kind(p) != .Right_Bracket {
+					hi = parse_expression(p, true)
+				}
+				_ = expect(p, .Right_Bracket, "expected ']' after slice")
+				sl := node_new(p, .Expr_Slice, tok)
+				p.nodes[sl].a = expr
+				p.nodes[sl].b = NO_NODE
+				p.nodes[sl].c = hi
+				expr = sl
+			} else {
+				first := parse_expression(p, true)
+				if peek_kind(p) == .Colon {
+					_ = advance(p)
+					hi := NO_NODE
+					if peek_kind(p) != .Right_Bracket {
+						hi = parse_expression(p, true)
+					}
+					_ = expect(p, .Right_Bracket, "expected ']' after slice")
+					sl := node_new(p, .Expr_Slice, tok)
+					p.nodes[sl].a = expr
+					p.nodes[sl].b = first
+					p.nodes[sl].c = hi
+					expr = sl
+				} else {
+					_ = expect(p, .Right_Bracket, "expected ']' after index")
+					idx := node_new(p, .Expr_Index, tok)
+					p.nodes[idx].a = expr
+					p.nodes[idx].b = first
+					expr = idx
+				}
+			}
+		} else {
+			break
+		}
+	}
+	return expr
+}
+
+parse_unary :: proc(p: ^Parser, allow_compound: bool) -> u32 {
+	kind := peek_kind(p)
+	if kind == .Minus || kind == .Plus || kind == .Bang || kind == .Tilde || kind == .Ampersand {
+		tok := advance(p)
+		operand := parse_unary(p, allow_compound)
+		node := node_new(p, .Expr_Unary, tok)
+		p.nodes[node].a = operand
+		return node
+	}
+	return parse_postfix(p, allow_compound)
+}
+
+binary_precedence :: proc(kind: lexer.Token_Kind) -> int {
+	if kind == .Logical_Or do return 1
+	if kind == .Logical_And do return 2
+	if kind == .Equal_Equal || kind == .Bang_Equal || kind == .Less || kind == .Less_Equal || kind == .Greater || kind == .Greater_Equal do return 3
+	if kind == .Plus || kind == .Minus || kind == .Pipe || kind == .Tilde do return 4
+	if kind == .Star || kind == .Slash || kind == .Percent || kind == .Ampersand || kind == .Ampersand_Tilde || kind == .Shift_Left || kind == .Shift_Right do return 5
+	return 0
+}
+
+parse_binary :: proc(p: ^Parser, min_precedence: int, allow_compound: bool) -> u32 {
+	left := parse_unary(p, allow_compound)
+	for !p.had_error {
+		prec := binary_precedence(peek_kind(p))
+		if prec == 0 || prec < min_precedence do break
+		op_tok := advance(p)
+		right := parse_binary(p, prec + 1, allow_compound)
+		node := node_new(p, .Expr_Binary, op_tok)
+		p.nodes[node].a = left
+		p.nodes[node].b = right
+		left = node
+	}
+	return left
+}
+
+parse_expression :: proc(p: ^Parser, allow_compound: bool) -> u32 {
+	expr := parse_binary(p, 1, allow_compound)
+	// Postfix ternary `then_expr if cond_expr else else_expr` only when `if` is on the same line.
+	if allow_compound && !p.had_error && peek_kind(p) == .Keyword_If && p.cursor > 0 && !has_newline_between(p, p.cursor - 1, p.cursor) {
+		if_tok := advance(p)
+		cond := parse_binary(p, 1, true)
+		_ = expect(p, .Keyword_Else, "expected 'else' in ternary expression")
+		else_expr := parse_expression(p, true)
+		node := node_new(p, .Expr_Ternary, if_tok)
+		p.nodes[node].a = cond
+		p.nodes[node].b = expr
+		p.nodes[node].c = else_expr
+		return node
+	}
+	return expr
+}
+
+is_assign_op :: proc(kind: lexer.Token_Kind) -> bool {
+	return kind == .Assign ||
+		kind == .Plus_Assign || kind == .Minus_Assign ||
+		kind == .Star_Assign || kind == .Slash_Assign || kind == .Percent_Assign ||
+		kind == .Ampersand_Assign || kind == .Pipe_Assign || kind == .Tilde_Assign ||
+		kind == .Ampersand_Tilde_Assign || kind == .Shift_Left_Assign || kind == .Shift_Right_Assign
+}
+
+parse_block :: proc(p: ^Parser) -> u32 {
+	open_tok := expect(p, .Left_Brace, "expected '{'")
+	block := node_new(p, .Stmt_Block, open_tok)
+	head := NO_NODE
+	tail := NO_NODE
+	for peek_kind(p) != .Right_Brace && peek_kind(p) != .End_Of_File && !p.had_error {
+		skip_semicolons(p)
+		if peek_kind(p) == .Right_Brace do break
+		stmt := parse_statement(p)
+		list_append(p, &head, &tail, stmt)
+		skip_semicolons(p)
+	}
+	_ = expect(p, .Right_Brace, "expected '}'")
+	p.nodes[block].a = head
+	return block
+}
+
+parse_do_or_block :: proc(p: ^Parser) -> u32 {
+	if peek_kind(p) == .Keyword_Do {
+		_ = advance(p)
+		return parse_statement(p)
+	}
+	return parse_block(p)
+}
+
+parse_simple_statement :: proc(p: ^Parser, allow_compound: bool) -> u32 {
+	// Check for local declaration: `x := expr`, `x: T`, `x: T = expr`, `x, y := expr`.
+	if peek_kind(p) == .Identifier {
+		scan := p.cursor
+		is_decl := false
+		for {
+			if p.tokens[scan].kind != .Identifier do break
+			scan += 1
+			if int(scan) >= len(p.tokens) do break
+			if p.tokens[scan].kind == .Comma {
+				scan += 1
+				continue
+			}
+			if p.tokens[scan].kind == .Colon || p.tokens[scan].kind == .Colon_Assign {
+				is_decl = true
+			}
+			break
+		}
+		if is_decl {
+			decl_tok := p.cursor
+			head := NO_NODE
+			tail := NO_NODE
+			for {
+				name_tok := expect(p, .Identifier, "expected variable name")
+				f := node_new(p, .Field, name_tok)
+				list_append(p, &head, &tail, f)
+				if peek_kind(p) == .Comma {
+					_ = advance(p)
+					continue
+				}
+				break
+			}
+			decl := node_new(p, .Stmt_Var_Decl, decl_tok)
+			p.nodes[decl].a = head
+			if peek_kind(p) == .Colon_Assign {
+				_ = advance(p)
+				p.nodes[decl].c = parse_expression(p, allow_compound)
+			} else {
+				_ = expect(p, .Colon, "expected ':'")
+				p.nodes[decl].b = parse_type(p)
+				if peek_kind(p) == .Assign {
+					_ = advance(p)
+					p.nodes[decl].c = parse_expression(p, allow_compound)
+				}
+			}
+			return decl
+		}
+	}
+
+	lhs_first := parse_expression(p, allow_compound)
+	if peek_kind(p) == .Comma || is_assign_op(peek_kind(p)) {
+		head := NO_NODE
+		tail := NO_NODE
+		list_append(p, &head, &tail, lhs_first)
+		for peek_kind(p) == .Comma {
+			_ = advance(p)
+			next_lhs := parse_expression(p, allow_compound)
+			list_append(p, &head, &tail, next_lhs)
+		}
+		if !is_assign_op(peek_kind(p)) {
+			parser_fail(p, "expected assignment operator")
+			return NO_NODE
+		}
+		op_tok := advance(p)
+		rhs := parse_expression(p, allow_compound)
+		assign := node_new(p, .Stmt_Assign, op_tok)
+		p.nodes[assign].a = head
+		p.nodes[assign].b = rhs
+		return assign
+	}
+
+	stmt := node_new(p, .Stmt_Expr, p.nodes[lhs_first].token)
+	p.nodes[stmt].a = lhs_first
+	return stmt
+}
+
+parse_statement :: proc(p: ^Parser) -> u32 {
+	kind := peek_kind(p)
+	if kind == .Directive {
+		dir_tok := advance(p)
+		dir_name := token_str(p, dir_tok)
+		if dir_name == "#assert" {
+			_ = expect(p, .Left_Paren, "expected '(' after #assert")
+			cond := parse_expression(p, true)
+			if peek_kind(p) == .Comma {
+				_ = advance(p)
+				_ = parse_expression(p, true)
+			}
+			_ = expect(p, .Right_Paren, "expected ')' after #assert")
+			node := node_new(p, .Decl_Assert, dir_tok)
+			p.nodes[node].a = cond
+			return node
+		}
+		// Transparent statement directives such as #no_bounds_check.
+		return parse_statement(p)
+	}
+	if kind == .Left_Brace {
+		return parse_block(p)
+	}
+	if kind == .Keyword_Return {
+		tok := advance(p)
+		node := node_new(p, .Stmt_Return, tok)
+		if peek_kind(p) != .Right_Brace && peek_kind(p) != .Semicolon && peek_kind(p) != .End_Of_File && !has_newline_between(p, tok, p.cursor) {
+			head := NO_NODE
+			tail := NO_NODE
+			for {
+				val := parse_expression(p, true)
+				list_append(p, &head, &tail, val)
+				if peek_kind(p) == .Comma {
+					_ = advance(p)
+					continue
+				}
+				break
+			}
+			p.nodes[node].a = head
+		}
+		return node
+	}
+	if kind == .Keyword_Break {
+		tok := advance(p)
+		return node_new(p, .Stmt_Break, tok)
+	}
+	if kind == .Keyword_Continue {
+		tok := advance(p)
+		return node_new(p, .Stmt_Continue, tok)
+	}
+	if kind == .Keyword_Defer {
+		tok := advance(p)
+		inner := parse_statement(p)
+		node := node_new(p, .Stmt_Defer, tok)
+		p.nodes[node].a = inner
+		return node
+	}
+	if kind == .Keyword_If {
+		tok := advance(p)
+		cond := parse_expression(p, false)
+		then_stmt := parse_do_or_block(p)
+		else_stmt := NO_NODE
+		if peek_kind(p) == .Keyword_Else {
+			_ = advance(p)
+			if peek_kind(p) == .Keyword_If {
+				else_stmt = parse_statement(p)
+			} else {
+				else_stmt = parse_do_or_block(p)
+			}
+		}
+		node := node_new(p, .Stmt_If, tok)
+		p.nodes[node].a = cond
+		p.nodes[node].b = then_stmt
+		p.nodes[node].c = else_stmt
+		return node
+	}
+	if kind == .Keyword_For {
+		tok := advance(p)
+		// `for { ... }` infinite loop.
+		if peek_kind(p) == .Left_Brace || peek_kind(p) == .Keyword_Do {
+			body := parse_do_or_block(p)
+			node := node_new(p, .Stmt_For, tok)
+			p.nodes[node].d = body
+			return node
+		}
+		// `for item in ...` or `for item, index in ...`.
+		if peek_kind(p) == .Identifier && (peek_at(p, 1) == .Keyword_In || (peek_at(p, 1) == .Comma && peek_at(p, 2) == .Identifier && peek_at(p, 3) == .Keyword_In)) {
+			first_tok := advance(p)
+			second_tok := u32(0)
+			if peek_kind(p) == .Comma {
+				_ = advance(p)
+				second_tok = advance(p) + 1
+			}
+			_ = expect(p, .Keyword_In, "expected 'in'")
+			start_expr := parse_expression(p, false)
+			if peek_kind(p) == .Dot_Dot_Less || peek_kind(p) == .Dot_Dot_Equal {
+				inclusive := peek_kind(p) == .Dot_Dot_Equal
+				_ = advance(p)
+				end_expr := parse_expression(p, false)
+				body := parse_do_or_block(p)
+				node := node_new(p, .Stmt_For_Range, first_tok)
+				if inclusive do p.nodes[node].flags |= NODE_FLAG_RANGE_INCLUSIVE
+				p.nodes[node].a = start_expr
+				p.nodes[node].b = end_expr
+				p.nodes[node].c = body
+				return node
+			}
+			body := parse_do_or_block(p)
+			node := node_new(p, .Stmt_For_In, first_tok)
+			p.nodes[node].a = second_tok
+			p.nodes[node].b = start_expr
+			p.nodes[node].c = body
+			return node
+		}
+		// Either `for cond { ... }` or 3-clause `for init; cond; post { ... }`.
+		init_stmt := NO_NODE
+		cond_expr := NO_NODE
+		post_stmt := NO_NODE
+		if peek_kind(p) == .Semicolon {
+			_ = advance(p)
+			if peek_kind(p) != .Semicolon do cond_expr = parse_expression(p, false)
+			_ = expect(p, .Semicolon, "expected ';' in for loop")
+			if peek_kind(p) != .Left_Brace && peek_kind(p) != .Keyword_Do {
+				post_stmt = parse_simple_statement(p, false)
+			}
+		} else {
+			first_stmt := parse_simple_statement(p, false)
+			if peek_kind(p) == .Semicolon {
+				init_stmt = first_stmt
+				_ = advance(p)
+				if peek_kind(p) != .Semicolon do cond_expr = parse_expression(p, false)
+				_ = expect(p, .Semicolon, "expected ';' after for condition")
+				if peek_kind(p) != .Left_Brace && peek_kind(p) != .Keyword_Do {
+					post_stmt = parse_simple_statement(p, false)
+				}
+			} else if p.nodes[first_stmt].kind == .Stmt_Expr {
+				cond_expr = p.nodes[first_stmt].a
+			} else {
+				parser_fail(p, "expected ';' after for initializer")
+			}
+		}
+		body := parse_do_or_block(p)
+		node := node_new(p, .Stmt_For, tok)
+		p.nodes[node].a = init_stmt
+		p.nodes[node].b = cond_expr
+		p.nodes[node].c = post_stmt
+		p.nodes[node].d = body
+		return node
+	}
+	if kind == .Keyword_Switch {
+		tok := advance(p)
+		subject := NO_NODE
+		if peek_kind(p) != .Left_Brace {
+			subject = parse_expression(p, false)
+		}
+		_ = expect(p, .Left_Brace, "expected '{' in switch")
+		cases_head := NO_NODE
+		cases_tail := NO_NODE
+		for peek_kind(p) != .Right_Brace && peek_kind(p) != .End_Of_File && !p.had_error {
+			case_tok := expect(p, .Keyword_Case, "expected 'case' in switch")
+			match_head := NO_NODE
+			match_tail := NO_NODE
+			if peek_kind(p) != .Colon {
+				for {
+					m := parse_expression(p, true)
+					list_append(p, &match_head, &match_tail, m)
+					if peek_kind(p) == .Comma {
+						_ = advance(p)
+						continue
+					}
+					break
+				}
+			}
+			_ = expect(p, .Colon, "expected ':' after switch case")
+			body_head := NO_NODE
+			body_tail := NO_NODE
+			for peek_kind(p) != .Keyword_Case && peek_kind(p) != .Right_Brace && peek_kind(p) != .End_Of_File && !p.had_error {
+				skip_semicolons(p)
+				if peek_kind(p) == .Keyword_Case || peek_kind(p) == .Right_Brace do break
+				s := parse_statement(p)
+				list_append(p, &body_head, &body_tail, s)
+				skip_semicolons(p)
+			}
+			cnode := node_new(p, .Switch_Case, case_tok)
+			p.nodes[cnode].a = match_head
+			p.nodes[cnode].b = body_head
+			list_append(p, &cases_head, &cases_tail, cnode)
+		}
+		_ = expect(p, .Right_Brace, "expected '}' to close switch")
+		node := node_new(p, .Stmt_Switch, tok)
+		p.nodes[node].a = subject
+		p.nodes[node].b = cases_head
+		return node
+	}
+	return parse_simple_statement(p, true)
+}
+
+parse_declaration :: proc(p: ^Parser) -> u32 {
+	skip_attributes(p)
+	kind := peek_kind(p)
+	if kind == .Keyword_Import {
+		_ = advance(p)
+		alias_tok := u32(0)
+		if peek_kind(p) == .Identifier {
+			alias_tok = advance(p) + 1
+		}
+		path_tok := expect(p, .String_Literal, "expected import path string")
+		node := node_new(p, .Decl_Import, path_tok)
+		p.nodes[node].a = alias_tok
+		return node
+	}
+	if kind == .Directive {
+		dir_tok := advance(p)
+		name := token_str(p, dir_tok)
+		if name == "#collection" {
+			cname := expect(p, .Identifier, "expected collection name")
+			cpath := expect(p, .String_Literal, "expected collection folder path")
+			node := node_new(p, .Decl_Collection, cpath)
+			p.nodes[node].a = cname
+			return node
+		}
+		if name == "#assert" {
+			_ = expect(p, .Left_Paren, "expected '(' after #assert")
+			cond := parse_expression(p, true)
+			if peek_kind(p) == .Comma {
+				_ = advance(p)
+				_ = parse_expression(p, true)
+			}
+			_ = expect(p, .Right_Paren, "expected ')' after #assert")
+			node := node_new(p, .Decl_Assert, dir_tok)
+			p.nodes[node].a = cond
+			return node
+		}
+		parser_fail(p, "unsupported top-level directive")
+		return NO_NODE
+	}
+	if kind == .Keyword_Foreign {
+		ftok := advance(p)
+		if peek_kind(p) == .Identifier || peek_kind(p) == .String_Literal do _ = advance(p)
+		_ = expect(p, .Left_Brace, "expected '{' after foreign")
+		head := NO_NODE
+		tail := NO_NODE
+		for peek_kind(p) != .Right_Brace && peek_kind(p) != .End_Of_File && !p.had_error {
+			skip_semicolons(p)
+			if peek_kind(p) == .Right_Brace do break
+			d := parse_declaration(p)
+			if d != NO_NODE do p.nodes[d].flags |= NODE_FLAG_FOREIGN
+			list_append(p, &head, &tail, d)
+			skip_semicolons(p)
+		}
+		_ = expect(p, .Right_Brace, "expected '}' to close foreign block")
+		node := node_new(p, .Decl_Foreign, ftok)
+		p.nodes[node].a = head
+		return node
+	}
+
+	name_tok := expect(p, .Identifier, "expected declaration name")
+	if peek_kind(p) == .Colon_Colon {
+		_ = advance(p)
+		if peek_kind(p) == .Directive && token_str(p, p.cursor) == "#packed" {
+			_ = advance(p)
+		}
+		if peek_kind(p) == .Keyword_Struct {
+			_ = advance(p)
+			is_poly := false
+			if peek_kind(p) == .Left_Paren {
+				is_poly = true
+				_ = advance(p)
+				_ = parse_param_list(p, .Right_Paren, &is_poly)
+				_ = expect(p, .Right_Paren, "expected ')' after struct type parameters")
+			}
+			_ = expect(p, .Left_Brace, "expected '{' in struct declaration")
+			fields := parse_param_list(p, .Right_Brace, &is_poly)
+			_ = expect(p, .Right_Brace, "expected '}' in struct declaration")
+			node := node_new(p, .Decl_Struct, name_tok)
+			if is_poly do p.nodes[node].flags |= NODE_FLAG_POLYMORPHIC
+			p.nodes[node].a = fields
+			return node
+		}
+		if peek_kind(p) == .Keyword_Enum {
+			_ = advance(p)
+			backing := NO_NODE
+			if peek_kind(p) != .Left_Brace {
+				backing = parse_type(p)
+			}
+			_ = expect(p, .Left_Brace, "expected '{' in enum declaration")
+			head := NO_NODE
+			tail := NO_NODE
+			for peek_kind(p) != .Right_Brace && peek_kind(p) != .End_Of_File && !p.had_error {
+				mtok := expect(p, .Identifier, "expected enum member name")
+				m := node_new(p, .Enum_Member, mtok)
+				if peek_kind(p) == .Assign {
+					_ = advance(p)
+					p.nodes[m].a = parse_expression(p, true)
+				}
+				list_append(p, &head, &tail, m)
+				if peek_kind(p) == .Comma do _ = advance(p)
+			}
+			_ = expect(p, .Right_Brace, "expected '}' in enum declaration")
+			node := node_new(p, .Decl_Enum, name_tok)
+			p.nodes[node].a = backing
+			p.nodes[node].b = head
+			return node
+		}
+		if peek_kind(p) == .Keyword_Distinct {
+			_ = advance(p)
+			under := parse_type(p)
+			node := node_new(p, .Decl_Distinct, name_tok)
+			p.nodes[node].a = under
+			return node
+		}
+		if peek_kind(p) == .Keyword_Proc {
+			_ = advance(p)
+			if peek_kind(p) == .String_Literal do _ = advance(p)
+			is_poly := false
+			_ = expect(p, .Left_Paren, "expected '(' in procedure declaration")
+			params := parse_param_list(p, .Right_Paren, &is_poly)
+			_ = expect(p, .Right_Paren, "expected ')' in procedure declaration")
+			returns := NO_NODE
+			if peek_kind(p) == .Arrow {
+				_ = advance(p)
+				returns = parse_return_types(p, &is_poly)
+			}
+			// Skip optional `where` clause.
+			if peek_kind(p) == .Keyword_Where {
+				_ = advance(p)
+				_ = parse_expression(p, false)
+			}
+			body := NO_NODE
+			if peek_kind(p) == .Triple_Dash {
+				_ = advance(p)
+			} else {
+				body = parse_block(p)
+			}
+			node := node_new(p, .Decl_Proc, name_tok)
+			if is_poly do p.nodes[node].flags |= NODE_FLAG_POLYMORPHIC
+			p.nodes[node].a = params
+			p.nodes[node].b = returns
+			p.nodes[node].c = body
+			return node
+		}
+		// Constant or type alias: `NAME :: expr` or `ALIAS :: Type`.
+		val := NO_NODE
+		if peek_kind(p) == .Caret {
+			val = parse_type(p)
+		} else {
+			val = parse_expression(p, true)
+		}
+		node := node_new(p, .Decl_Const, name_tok)
+		p.nodes[node].b = val
+		return node
+	}
+	if peek_kind(p) == .Colon_Assign {
+		_ = advance(p)
+		init := parse_expression(p, true)
+		node := node_new(p, .Decl_Var, name_tok)
+		p.nodes[node].b = init
+		return node
+	}
+	_ = expect(p, .Colon, "expected '::', ':=', or ':' in declaration")
+	ty := parse_type(p)
+	if peek_kind(p) == .Colon {
+		_ = advance(p)
+		val := parse_expression(p, true)
+		node := node_new(p, .Decl_Const, name_tok)
+		p.nodes[node].a = ty
+		p.nodes[node].b = val
+		return node
+	}
+	init := NO_NODE
+	if peek_kind(p) == .Assign {
+		_ = advance(p)
+		init = parse_expression(p, true)
+	}
+	node := node_new(p, .Decl_Var, name_tok)
+	p.nodes[node].a = ty
+	p.nodes[node].b = init
+	return node
+}
+
+// Parses a complete tokenized Formula source file into an `Ast`.
+parse_file :: proc(arena: ^memory.Arena, source: string, token_list: lexer.Token_List) -> (ast: Ast, ok: bool) {
+	capacity := token_list.count * 2 + 16
+	raw_bytes, alloc_ok := memory.arena_allocate_bytes(arena, capacity * size_of(Ast_Node), align_of(Ast_Node))
+	if !alloc_ok do return Ast{}, false
+	nodes := ([^]Ast_Node)(raw_data(raw_bytes))[:capacity]
+
+	p := Parser{
+		arena      = arena,
+		source     = source,
+		tokens     = token_list.tokens,
+		cursor     = 0,
+		nodes      = nodes,
+		node_count = 1, // 0 is reserved as NO_NODE
+	}
+
+	_ = expect(&p, .Keyword_Module, "expected 'module' header at start of file")
+	mod_tok := expect(&p, .Identifier, "expected module name")
+	module_name := token_str(&p, mod_tok)
+
+	root := node_new(&p, .File, mod_tok)
+	head := NO_NODE
+	tail := NO_NODE
+	for peek_kind(&p) != .End_Of_File && !p.had_error {
+		skip_semicolons(&p)
+		if peek_kind(&p) == .End_Of_File do break
+		decl := parse_declaration(&p)
+		list_append(&p, &head, &tail, decl)
+		skip_semicolons(&p)
+	}
+	p.nodes[root].a = head
+
+	result := Ast{
+		source      = source,
+		tokens      = token_list.tokens,
+		nodes       = nodes[:p.node_count],
+		node_count  = p.node_count,
+		root        = root,
+		module_name = module_name,
+		had_error   = p.had_error,
+		error_token = p.error_token,
+		error_text  = p.error_text,
+	}
+	return result, !p.had_error
+}

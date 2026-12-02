@@ -11,7 +11,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 
-USAGE :: "usage: formula check | build [--release] | test [--release] | translate | measure | site | bench [--runs N] [--cycles] [name...] | efi-run"
+USAGE :: "usage: formula check | build [--release] | test [--release] | selfhost_test | translate | measure | site | bench [--runs N] [--cycles] [name...] | efi-run"
 
 // The entries of a folder in the order of their names, so each run does the same steps.
 entries_sorted :: proc(folder: string) -> (entries: []os.File_Info, ok: bool) {
@@ -67,7 +67,7 @@ main :: proc() {
 	}
 	release := false
 	for option in os.args[2:] {
-		if option != "--release" || command == "check" || command == "translate" || command == "measure" || command == "site" || command == "efi-run" {
+		if option != "--release" || command == "check" || command == "selfhost_test" || command == "translate" || command == "measure" || command == "site" || command == "efi-run" {
 			fmt.eprintln(USAGE)
 			os.exit(2)
 		}
@@ -81,6 +81,8 @@ main :: proc() {
 		ok = build(release)
 	case "test":
 		ok = test(release)
+	case "selfhost_test":
+		ok = selfhost_test()
 	case "translate":
 		ok = translate()
 	case "measure":
