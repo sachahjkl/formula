@@ -66,11 +66,52 @@ static u32 terminator(Ir *ir, u32 block) {
     return ir_terminator(ir, block);
 }
 
+static bool is_adjacent_add(Ir *ir, u32 sum, u32 base) {
+    bool result = false;
+    if (sum < ir->count) {
+        if (ir->ops[sum] == IR_ADD) {
+            u32 x = operand(ir, ir->a[sum]);
+            u32 y = operand(ir, ir->b[sum]);
+            if (x == base && is_constant(ir, y) && (ir->constants[y] == 1 || ir->constants[y] == -1)) result = true;
+            if (y == base && is_constant(ir, x) && (ir->constants[x] == 1 || ir->constants[x] == -1)) result = true;
+        } else if (ir->ops[sum] == IR_SUBTRACT) {
+            u32 x = operand(ir, ir->a[sum]);
+            u32 y = operand(ir, ir->b[sum]);
+            if (x == base && is_constant(ir, y) && (ir->constants[y] == 1 || ir->constants[y] == -1)) result = true;
+        }
+    }
+    return result;
+}
+
+static bool known_multiple_of_power(Ir *ir, u32 a, u32 power) {
+    bool result = false;
+    if (a < ir->count && power >= 1 && power < 63) {
+        u64 mask = ((u64)1 << power) - 1;
+        if (ir->ops[a] == IR_MULTIPLY) {
+            u32 x = operand(ir, ir->a[a]);
+            u32 y = operand(ir, ir->b[a]);
+            if (is_constant(ir, x) && (((u64)ir->constants[x]) & mask) == 0) result = true;
+            else if (is_constant(ir, y) && (((u64)ir->constants[y]) & mask) == 0) result = true;
+            else if (power == 1 && (is_adjacent_add(ir, x, y) || is_adjacent_add(ir, y, x))) result = true;
+        } else if (ir->ops[a] == IR_SHIFT_LEFT) {
+            u32 y = operand(ir, ir->b[a]);
+            if (is_constant(ir, y) && ir->constants[y] >= (i64)power && ir->constants[y] < 64) result = true;
+        } else if (ir->ops[a] == IR_AND) {
+            u32 x = operand(ir, ir->a[a]);
+            u32 y = operand(ir, ir->b[a]);
+            if (is_constant(ir, x) && (((u64)ir->constants[x]) & mask) == 0) result = true;
+            else if (is_constant(ir, y) && (((u64)ir->constants[y]) & mask) == 0) result = true;
+        }
+    }
+    return result;
+}
+
 // A division or a remainder by a power of 2 of at least 2: an unsigned one
 // is a shift or an and; a signed division of 64 bits adds 2^k - 1 to a
-// negative dividend first, then shifts, which rounds toward zero as idiv.
-// A narrower signed one keeps its division: its logical shift would see the
-// sign bits above its width. Gives whether v changed.
+// negative dividend first, then shifts, which rounds toward zero as idiv
+// (unless the dividend is already a multiple of 2^k, where the shift alone is
+// exact). A narrower signed one keeps its division: its logical shift would
+// see the sign bits above its width. Gives whether v changed.
 static bool power_divide(Ir *ir, u32 v, u32 block, u32 place) {
     bool result = false;
     Ir_Op op = (Ir_Op)ir->ops[v];
@@ -91,6 +132,14 @@ static bool power_divide(Ir *ir, u32 v, u32 block, u32 place) {
         ir->b[v] = constant;
         ir->c[v] = op == IR_DIVIDE ? width : IR_NO_VALUE;
         ir->b2[v] = 0;
+        result = true;
+    } else if (exact && is_signed && op == IR_DIVIDE && type == IR_64 && power < 63 && known_multiple_of_power(ir, a, power)) {
+        u32 power_constant = ir_constant_new(ir, type, (i64)power);
+        ir->ops[v] = IR_SHIFT_RIGHT;
+        ir->a[v] = a;
+        ir->b[v] = power_constant;
+        ir->c[v] = 64;
+        ir->b2[v] = 1;
         result = true;
     } else if (exact && is_signed && op == IR_DIVIDE && type == IR_64 && power < 63) {
         u32 sign = ir_value_new(ir, IR_SHIFT_RIGHT, type, block);
@@ -174,6 +223,17 @@ static bool fold(Ir *ir) {
                 if (is_constant(ir, a) && is_constant(ir, b) && ir_fold_binary(op, type, ir->c[v], is_signed, ir->constants[a], ir->constants[b], &value)) {
                     make_constant(ir, v, value);
                     changed = true;
+                } else if (a == b && a < ir->count) {
+                    if (op == IR_EQUAL || op == IR_LESS_EQUAL || op == IR_GREATER_EQUAL) {
+                        make_constant(ir, v, 1);
+                        changed = true;
+                    } else if (op == IR_NOT_EQUAL || op == IR_LESS || op == IR_GREATER || op == IR_SUBTRACT || op == IR_XOR) {
+                        make_constant(ir, v, 0);
+                        changed = true;
+                    } else if ((op == IR_AND || op == IR_OR) && ir->types[a] == type) {
+                        replace(ir, v, a);
+                        changed = true;
+                    }
                 } else if (is_constant(ir, b) && ir->types[a] == type) {
                     // The identities: x + 0, x - 0, x | 0, x ~ 0, x << 0, x >> 0, x * 1.
                     i64 y = ir->constants[b];
@@ -195,6 +255,25 @@ static bool fold(Ir *ir) {
                         ir->b[v] = constant;
                         ir->c[v] = IR_NO_VALUE;
                         ir->b2[v] = 0;
+                        changed = true;
+                    }
+                } else if (op == IR_MULTIPLY && is_constant(ir, b) && ir->constants[b] == 1 && ir->types[a] != type) {
+                    ir->ops[v] = IR_CONVERT;
+                    ir->b[v] = IR_NO_VALUE;
+                    ir->c[v] = IR_NO_VALUE;
+                    ir->b2[v] = 0;
+                    changed = true;
+                } else if (op == IR_SUBTRACT && a < ir->count && ir->ops[a] == IR_ADD && ir->types[a] == type) {
+                    u32 x = operand(ir, ir->a[a]);
+                    u32 y = operand(ir, ir->b[a]);
+                    u32 xu = (x < ir->count && ir->ops[x] == IR_CONVERT && !is_float((Ir_Type)ir->types[operand(ir, ir->a[x])])) ? operand(ir, ir->a[x]) : x;
+                    u32 yu = (y < ir->count && ir->ops[y] == IR_CONVERT && !is_float((Ir_Type)ir->types[operand(ir, ir->a[y])])) ? operand(ir, ir->a[y]) : y;
+                    u32 bu = (b < ir->count && ir->ops[b] == IR_CONVERT && !is_float((Ir_Type)ir->types[operand(ir, ir->a[b])])) ? operand(ir, ir->a[b]) : b;
+                    if ((x == b || xu == b || xu == bu) && ir->types[y] == type) {
+                        replace(ir, v, y);
+                        changed = true;
+                    } else if ((y == b || yu == b || yu == bu) && ir->types[x] == type) {
+                        replace(ir, v, x);
                         changed = true;
                     }
                 }
@@ -460,7 +539,7 @@ static bool branches_thread(Ir *ir) {
         bool fits = sides[0] != block && sides[1] != block;
         for (u32 s = 0; s < 2 && fits; s++) {
             U32_Array *side = &ir->block_instructions[sides[s]];
-            fits = ir->block_predecessors[sides[s]].count == 1 && side->count > 0 && ir->ops[side->items[0]] != IR_PHI;
+            fits = side->count > 0 && ir->ops[side->items[0]] != IR_PHI;
         }
         U32_Array *predecessors = &ir->block_predecessors[block];
         u32 operands = ir->c[condition];
@@ -470,16 +549,25 @@ static bool branches_thread(Ir *ir) {
             fits = from != block && from != sides[0] && from != sides[1] && is_constant(ir, operand(ir, ir->extra.items[operands + 1 + i])) &&
                    jump != IR_NO_VALUE && (ir->ops[jump] == IR_JUMP || (ir->ops[jump] == IR_BRANCH && ir->b[jump] != ir->c[jump] &&
                    ir->b[jump] != sides[0] && ir->b[jump] != sides[1] && ir->c[jump] != sides[0] && ir->c[jump] != sides[1]));
+            if (fits) {
+                u32 target = ir->constants[operand(ir, ir->extra.items[operands + 1 + i])] != 0 ? sides[0] : sides[1];
+                U32_Array *side_preds = &ir->block_predecessors[target];
+                for (u32 p = 0; p < side_preds->count && fits; p++) {
+                    if (side_preds->items[p] == from) fits = false;
+                }
+            }
         }
         u32 where = IR_NO_VALUE;
         if (fits) fits = uses_in_one_block(ir, condition, &where, last) && where == IR_NO_VALUE;
-        // Each other phi is read in one side only.
+        // Each other phi is read in one side only, and that side must have block
+        // as its only predecessor so the moved phi matches its predecessor list.
         u32 targets[64];
         for (u32 k = 0; k < phi_count && fits; k++) {
             u32 phi = list->items[k];
             targets[k] = IR_NO_VALUE;
             if (phi == condition) continue;
-            fits = uses_in_one_block(ir, phi, &where, IR_NO_VALUE) && (where == IR_NO_VALUE || where == sides[0] || where == sides[1]);
+            fits = uses_in_one_block(ir, phi, &where, IR_NO_VALUE) &&
+                   (where == IR_NO_VALUE || ((where == sides[0] || where == sides[1]) && ir->block_predecessors[where].count == 1));
             targets[k] = where;
         }
         if (!fits) continue;
@@ -507,7 +595,14 @@ static bool branches_thread(Ir *ir) {
             changed = true;
             continue;
         }
-        for (u32 s = 0; s < 2; s++) ir->block_predecessors[sides[s]].count = 0;
+        for (u32 s = 0; s < 2; s++) {
+            U32_Array *sp = &ir->block_predecessors[sides[s]];
+            u32 kept = 0;
+            for (u32 p = 0; p < sp->count; p++) {
+                if (sp->items[p] != block) sp->items[kept++] = sp->items[p];
+            }
+            sp->count = kept;
+        }
         for (u32 i = 0; i < count; i++) {
             u32 from = ir->block_predecessors[block].items[i];
             u32 jump = terminator(ir, from);
@@ -570,6 +665,35 @@ static bool branches_convert(Ir *ir) {
         u32 other = arm_join(ir, block, sides[1], &arms[1]);
         // A side that is not an arm is the join itself: a triangle.
         if (join != other || join == block || (!arms[0] && !arms[1])) continue;
+        // A branch into a shared multi-predecessor merge (such as a switch
+        // latch, either directly or through a phi-only jump block) whose
+        // condition depends on a memory load stays a branch: a cmov serializes
+        // the load onto the loop-carried value and hides branch history from
+        // any indirect dispatch.
+        bool shared_merge = ir->block_predecessors[join].count > 2;
+        u32 merge = join;
+        for (u32 hop = 0; hop < 4 && !shared_merge; hop++) {
+            U32_Array *ml = &ir->block_instructions[merge];
+            if (ml->count == 0) break;
+            u32 mt = ml->items[ml->count - 1];
+            if (ir->ops[mt] != IR_JUMP) break;
+            bool phi_only = true;
+            for (u32 k = 0; k + 1 < ml->count && phi_only; k++) {
+                if (ir->ops[ml->items[k]] != IR_PHI) phi_only = false;
+            }
+            if (!phi_only) break;
+            merge = ir->a[mt];
+            if (ir->block_predecessors[merge].count > 2) shared_merge = true;
+        }
+        if (shared_merge && condition < ir->count) {
+            bool from_load = ir->ops[condition] == IR_LOAD;
+            if (!from_load && ir->ops[condition] >= IR_EQUAL && ir->ops[condition] <= IR_GREATER_EQUAL) {
+                u32 ca = operand(ir, ir->a[condition]);
+                u32 cb = operand(ir, ir->b[condition]);
+                from_load = (ca < ir->count && ir->ops[ca] == IR_LOAD) || (cb < ir->count && ir->ops[cb] == IR_LOAD);
+            }
+            if (from_load) continue;
+        }
         // The block that enters the join on each side.
         u32 from[2] = {arms[0] ? sides[0] : block, arms[1] ? sides[1] : block};
         u32 index[2] = {predecessor_index(ir, join, from[0]), predecessor_index(ir, join, from[1])};
@@ -1159,6 +1283,369 @@ void optimize_before_inlining(Ir *ir) {
     optimize_rounds(ir, false);
 }
 
+void optimize_fold(Ir *ir) {
+    Temp scratch = scratch_begin(&ir->arena, 1);
+    bool changed = true;
+    for (u32 round = 0; round < 4 && changed; round++) {
+        changed = fold(ir);
+        if (unreachable_remove(ir, scratch.arena)) changed = true;
+        ir_nops_remove(ir);
+        if (blocks_merge(ir)) changed = true;
+        ir_nops_remove(ir);
+    }
+    dead_remove(ir, scratch.arena);
+    ir_resolve_operands(ir);
+    scratch_end(scratch);
+}
+
+static bool tail_accumulator_op(Ir_Op op) {
+    return op == IR_ADD || op == IR_MULTIPLY || op == IR_OR || op == IR_XOR;
+}
+
+static i64 tail_accumulator_identity(Ir_Op op) {
+    return op == IR_MULTIPLY ? 1 : 0;
+}
+
+// Whether block rb is a merged single-value return block `[phi, return phi]`.
+static bool is_merged_return(Ir *ir, u32 rb, u32 *phi_out) {
+    bool result = false;
+    if (rb != 0 && rb < ir->block_count) {
+        U32_Array *list = &ir->block_instructions[rb];
+        if (list->count == 2 && ir->ops[list->items[0]] == IR_PHI && ir->ops[list->items[1]] == IR_RETURN) {
+            u32 phi = list->items[0];
+            u32 rlist = ir->c[list->items[1]];
+            if (rlist != IR_NO_VALUE && ir->extra.items[rlist] == 1 && operand(ir, ir->extra.items[rlist + 1]) == phi) {
+                *phi_out = phi;
+                result = true;
+            }
+        }
+    }
+    return result;
+}
+
+// Match a tail call in block b (either ending in `return` or jumping to a
+// merged return block). Supports direct tail calls and 1- or 2-op associative
+// accumulator chains (e.g. `return 1 + f(left) + f(right)`).
+static bool tail_match_block(Ir *ir, u32 b, u32 procedure, u32 param_count, bool void_return, Ir_Type ret_type,
+                             const u32 *uses, Ir_Op *acc_op, Ir_Type *acc_type,
+                             u32 *call_out, u32 *comb1_out, u32 *comb2_out, u32 *other1_out, u32 *merged_out) {
+    bool result = false;
+    *call_out = IR_NO_VALUE;
+    *comb1_out = IR_NO_VALUE;
+    *comb2_out = IR_NO_VALUE;
+    *other1_out = IR_NO_VALUE;
+    *merged_out = IR_NO_VALUE;
+    U32_Array *list = &ir->block_instructions[b];
+    if (list->count >= 2) {
+        u32 term = list->items[list->count - 1];
+        u32 rval = IR_NO_VALUE;
+        bool has_ret = false;
+        if (ir->ops[term] == IR_RETURN) {
+            u32 rlist = ir->c[term];
+            u32 rcount = rlist == IR_NO_VALUE ? 0 : ir->extra.items[rlist];
+            if (rcount <= 1) {
+                rval = rcount == 1 ? operand(ir, ir->extra.items[rlist + 1]) : IR_NO_VALUE;
+                has_ret = true;
+            }
+        } else if (ir->ops[term] == IR_JUMP && !void_return) {
+            u32 rb = ir->a[term];
+            u32 phi = IR_NO_VALUE;
+            if (is_merged_return(ir, rb, &phi)) {
+                u32 idx = predecessor_index(ir, rb, b);
+                if (idx < ir->block_predecessors[rb].count) {
+                    rval = operand(ir, ir->extra.items[ir->c[phi] + 1 + idx]);
+                    *merged_out = rb;
+                    has_ret = true;
+                }
+            }
+        }
+        if (has_ret) {
+            u32 prev = list->items[list->count - 2];
+            if (ir->ops[prev] == IR_CALL && ir->a[prev] == procedure && ir->b[prev] == IR_NO_VALUE &&
+                ir->c[prev] != IR_NO_VALUE && ir->extra.items[ir->c[prev]] == param_count &&
+                (void_return || (rval == prev && uses[prev] == 1))) {
+                *call_out = prev;
+                result = true;
+            } else if (!void_return && list->count >= 3) {
+                // 1-op chain: call; comb1 = op(other1, call); ret/jmp comb1
+                u32 c1 = list->items[list->count - 2];
+                u32 k = list->items[list->count - 3];
+                Ir_Op cop = (Ir_Op)ir->ops[c1];
+                Ir_Type ctype = (Ir_Type)ir->types[c1];
+                if (rval == c1 && uses[c1] == 1 && tail_accumulator_op(cop) && !is_float(ctype) && ctype != IR_V128 &&
+                    ctype == ret_type && ir->ops[k] == IR_CALL && ir->a[k] == procedure && ir->b[k] == IR_NO_VALUE &&
+                    ir->c[k] != IR_NO_VALUE && ir->extra.items[ir->c[k]] == param_count &&
+                    (Ir_Type)ir->types[k] == ctype && uses[k] == 1) {
+                    u32 ca = operand(ir, ir->a[c1]);
+                    u32 cb = operand(ir, ir->b[c1]);
+                    if ((ca == k) != (cb == k)) {
+                        u32 other = ca == k ? cb : ca;
+                        if ((Ir_Type)ir->types[other] == ctype && (*acc_op == IR_NOP || (*acc_op == cop && *acc_type == ctype))) {
+                            *acc_op = cop;
+                            *acc_type = ctype;
+                            *call_out = k;
+                            *comb1_out = c1;
+                            *other1_out = other;
+                            result = true;
+                        }
+                    }
+                }
+            }
+            if (!result && !void_return && list->count >= 4) {
+                // 2-op chain: call; c1 = op(other1, call); c2 = op(other2, c1); ret/jmp c2
+                u32 c2 = list->items[list->count - 2];
+                u32 c1 = list->items[list->count - 3];
+                u32 k = list->items[list->count - 4];
+                Ir_Op cop = (Ir_Op)ir->ops[c2];
+                Ir_Type ctype = (Ir_Type)ir->types[c2];
+                if (rval == c2 && uses[c2] == 1 && uses[c1] == 1 && (Ir_Op)ir->ops[c1] == cop && (Ir_Type)ir->types[c1] == ctype &&
+                    tail_accumulator_op(cop) && !is_float(ctype) && ctype != IR_V128 && ctype == ret_type &&
+                    ir->ops[k] == IR_CALL && ir->a[k] == procedure && ir->b[k] == IR_NO_VALUE &&
+                    ir->c[k] != IR_NO_VALUE && ir->extra.items[ir->c[k]] == param_count &&
+                    (Ir_Type)ir->types[k] == ctype && uses[k] == 1) {
+                    u32 c1a = operand(ir, ir->a[c1]);
+                    u32 c1b = operand(ir, ir->b[c1]);
+                    u32 c2a = operand(ir, ir->a[c2]);
+                    u32 c2b = operand(ir, ir->b[c2]);
+                    if ((c1a == k) != (c1b == k) && (c2a == c1) != (c2b == c1)) {
+                        u32 other1 = c1a == k ? c1b : c1a;
+                        u32 other2 = c2a == c1 ? c2b : c2a;
+                        if ((Ir_Type)ir->types[other1] == ctype && (Ir_Type)ir->types[other2] == ctype &&
+                            (*acc_op == IR_NOP || (*acc_op == cop && *acc_type == ctype))) {
+                            *acc_op = cop;
+                            *acc_type = ctype;
+                            *call_out = k;
+                            *comb1_out = c1;
+                            *comb2_out = c2;
+                            *other1_out = other1;
+                            result = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return result;
+}
+
+// Direct and associative-accumulator self-tail-recursion elimination:
+// turns `return self(args...)` and `return x op self(args...)` (for integer
+// associative-commutative ops +, *, |, ^) into a loop back to the entry.
+bool tail_calls_eliminate(Ir *ir, u32 procedure) {
+    bool result = false;
+    bool eligible = ir->block_count > 0 && ir->block_predecessors[0].count == 0;
+    u32 param_count = 0;
+    u32 param_values[16];
+    if (eligible) {
+        U32_Array *entry = &ir->block_instructions[0];
+        while (param_count < entry->count && ir->ops[entry->items[param_count]] == IR_PARAMETER) {
+            u32 p = entry->items[param_count];
+            u32 idx = ir->a[p];
+            if (idx >= 16 || param_count >= 16) eligible = false;
+            else param_values[idx] = p;
+            param_count++;
+        }
+        if (param_count == entry->count) eligible = false;
+        for (u32 i = 0; i < param_count && eligible; i++) {
+            bool found = false;
+            for (u32 k = 0; k < param_count && !found; k++) {
+                if (ir->a[entry->items[k]] == i) found = true;
+            }
+            if (!found) eligible = false;
+        }
+    }
+    Temp scratch = scratch_begin(&ir->arena, 1);
+    u32 *uses = NULL;
+    if (eligible) {
+        uses = ARENA_PUSH_ARRAY(scratch.arena, u32, ir->count + 1);
+        for (u32 b = 0; b < ir->block_count && eligible; b++) {
+            U32_Array *list = &ir->block_instructions[b];
+            for (u32 k = 0; k < list->count && eligible; k++) {
+                u32 v = list->items[k];
+                Ir_Op op = (Ir_Op)ir->ops[v];
+                if (op == IR_SLOT || op == IR_SET_CONTEXT) eligible = false;
+                if (op == IR_PARAMETER && (b != 0 || k >= param_count)) eligible = false;
+                IR_FOR_EACH_OPERAND(ir, v, x, {
+                    if (x < ir->count) uses[x]++;
+                });
+            }
+        }
+    }
+    bool have_ret_type = false;
+    Ir_Type ret_type = IR_VOID;
+    bool void_return = false;
+    if (eligible) {
+        for (u32 b = 0; b < ir->block_count && eligible; b++) {
+            U32_Array *list = &ir->block_instructions[b];
+            if (list->count == 0) continue;
+            u32 ret = list->items[list->count - 1];
+            if (ir->ops[ret] != IR_RETURN) continue;
+            u32 rlist = ir->c[ret];
+            u32 rcount = rlist == IR_NO_VALUE ? 0 : ir->extra.items[rlist];
+            if (rcount > 1) {
+                eligible = false;
+                continue;
+            }
+            u32 rval = rcount == 1 ? operand(ir, ir->extra.items[rlist + 1]) : IR_NO_VALUE;
+            if (!have_ret_type) {
+                have_ret_type = true;
+                void_return = rcount == 0;
+                ret_type = rcount == 1 ? (Ir_Type)ir->types[rval] : IR_VOID;
+            } else if ((rcount == 0) != void_return || (!void_return && (Ir_Type)ir->types[rval] != ret_type)) {
+                eligible = false;
+            }
+        }
+    }
+    u32 tail_count = 0;
+    Ir_Op acc_op = IR_NOP;
+    Ir_Type acc_type = IR_VOID;
+    if (eligible && have_ret_type) {
+        for (u32 b = 0; b < ir->block_count; b++) {
+            u32 call, c1, c2, o1, merged;
+            if (tail_match_block(ir, b, procedure, param_count, void_return, ret_type, uses, &acc_op, &acc_type,
+                                 &call, &c1, &c2, &o1, &merged)) {
+                tail_count++;
+            }
+        }
+    }
+    if (eligible && tail_count > 0) {
+        // Split block 0 after its parameters into entry -> header.
+        u32 header = ir_block_add(ir);
+        U32_Array *entry = &ir->block_instructions[0];
+        for (u32 k = param_count; k < entry->count; k++) {
+            u32 v = entry->items[k];
+            ir->blocks[v] = header;
+            u32_array_push(ir->arena, &ir->block_instructions[header], v);
+        }
+        entry = &ir->block_instructions[0];
+        entry->count = param_count;
+        u32 jump = ir_value_new(ir, IR_JUMP, IR_VOID, 0);
+        ir->a[jump] = header;
+        u32_array_push(ir->arena, &ir->block_instructions[0], jump);
+        u32 succs[2];
+        u32 succ_count = ir_successors(ir, header, succs);
+        for (u32 s = 0; s < succ_count; s++) {
+            U32_Array *preds = &ir->block_predecessors[succs[s]];
+            for (u32 p = 0; p < preds->count; p++) {
+                if (preds->items[p] == 0) preds->items[p] = header;
+            }
+        }
+        u32_array_push(ir->arena, &ir->block_predecessors[header], 0);
+        // Re-scan non-entry blocks after split to collect tail-call sites.
+        u32 *tail_blocks = ARENA_PUSH_ARRAY(scratch.arena, u32, tail_count + 1);
+        u32 *tail_calls = ARENA_PUSH_ARRAY(scratch.arena, u32, tail_count + 1);
+        u32 *tail_comb1 = ARENA_PUSH_ARRAY(scratch.arena, u32, tail_count + 1);
+        u32 *tail_comb2 = ARENA_PUSH_ARRAY(scratch.arena, u32, tail_count + 1);
+        u32 *tail_others = ARENA_PUSH_ARRAY(scratch.arena, u32, tail_count + 1);
+        u32 *tail_merged = ARENA_PUSH_ARRAY(scratch.arena, u32, tail_count + 1);
+        u32 found_tails = 0;
+        for (u32 b = 1; b < ir->block_count; b++) {
+            u32 call, c1, c2, o1, merged;
+            if (tail_match_block(ir, b, procedure, param_count, void_return, ret_type, uses, &acc_op, &acc_type,
+                                 &call, &c1, &c2, &o1, &merged)) {
+                tail_blocks[found_tails] = b;
+                tail_calls[found_tails] = call;
+                tail_comb1[found_tails] = c1;
+                tail_comb2[found_tails] = c2;
+                tail_others[found_tails] = o1;
+                tail_merged[found_tails] = merged;
+                found_tails++;
+                u32_array_push(ir->arena, &ir->block_predecessors[header], b);
+            }
+        }
+        // Create header phis for each parameter and (if needed) the accumulator.
+        u32 param_phis[16];
+        u32 pred_count = 1 + found_tails;
+        for (u32 p = 0; p < param_count; p++) {
+            u32 phi = ir_value_new(ir, IR_PHI, (Ir_Type)ir->types[param_values[p]], header);
+            u32 plist = ir_list_add(ir, pred_count);
+            ir->c[phi] = plist;
+            ir->extra.items[plist + 1] = param_values[p];
+            for (u32 t = 0; t < found_tails; t++) {
+                u32 arg = operand(ir, ir->extra.items[ir->c[tail_calls[t]] + 1 + p]);
+                ir->extra.items[plist + 2 + t] = arg;
+            }
+            ir_insert_before(ir, header, p, phi);
+            param_phis[p] = phi;
+        }
+        u32 acc_phi = IR_NO_VALUE;
+        if (acc_op != IR_NOP) {
+            u32 id_val = ir_constant_new(ir, acc_type, tail_accumulator_identity(acc_op));
+            acc_phi = ir_value_new(ir, IR_PHI, acc_type, header);
+            u32 plist = ir_list_add(ir, pred_count);
+            ir->c[acc_phi] = plist;
+            ir->extra.items[plist + 1] = id_val;
+            for (u32 t = 0; t < found_tails; t++) {
+                if (tail_comb1[t] != IR_NO_VALUE) {
+                    ir->a[tail_comb1[t]] = acc_phi;
+                    ir->b[tail_comb1[t]] = tail_others[t];
+                    u32 acc_next = tail_comb2[t] != IR_NO_VALUE ? tail_comb2[t] : tail_comb1[t];
+                    ir->extra.items[plist + 2 + t] = acc_next;
+                } else {
+                    ir->extra.items[plist + 2 + t] = acc_phi;
+                }
+            }
+            ir_insert_before(ir, header, param_count, acc_phi);
+        }
+        // Rewrite uses of original parameters in all non-entry blocks to their header phis.
+        for (u32 b = 1; b < ir->block_count; b++) {
+            U32_Array *list = &ir->block_instructions[b];
+            for (u32 k = 0; k < list->count; k++) {
+                u32 v = list->items[k];
+                const Ir_Op_Info *info = &ir_op_info[ir->ops[v]];
+                for (u32 p = 0; p < param_count; p++) {
+                    u32 orig = param_values[p];
+                    u32 repl = param_phis[p];
+                    if (info->a == IR_FIELD_VALUE && ir->a[v] == orig) ir->a[v] = repl;
+                    if (info->b == IR_FIELD_VALUE && ir->b[v] == orig) ir->b[v] = repl;
+                    if (info->c == IR_FIELD_VALUE && ir->c[v] == orig) ir->c[v] = repl;
+                    if (info->c == IR_FIELD_LIST && ir->c[v] != IR_NO_VALUE) {
+                        u32 first = (b == header && ir->ops[v] == IR_PHI) ? 1 : 0;
+                        u32 count = ir->extra.items[ir->c[v]];
+                        for (u32 i = first; i < count; i++) {
+                            if (ir->extra.items[ir->c[v] + 1 + i] == orig) ir->extra.items[ir->c[v] + 1 + i] = repl;
+                        }
+                    }
+                }
+            }
+        }
+        // Rewrite tail-call blocks into jumps to header.
+        for (u32 t = 0; t < found_tails; t++) {
+            u32 tb = tail_blocks[t];
+            u32 call = tail_calls[t];
+            if (tail_merged[t] != IR_NO_VALUE) edge_remove(ir, tb, tail_merged[t]);
+            U32_Array *list = &ir->block_instructions[tb];
+            u32 term = list->items[list->count - 1];
+            ir->ops[call] = IR_NOP;
+            ir->replacements[call] = IR_NO_VALUE;
+            ir->ops[term] = IR_JUMP;
+            ir->a[term] = header;
+            ir->b[term] = IR_NO_VALUE;
+            ir->c[term] = IR_NO_VALUE;
+        }
+        // Combine accumulator into every remaining non-tail return.
+        if (acc_phi != IR_NO_VALUE) {
+            for (u32 b = 1; b < ir->block_count; b++) {
+                U32_Array *list = &ir->block_instructions[b];
+                if (list->count == 0) continue;
+                u32 ret = list->items[list->count - 1];
+                if (ir->ops[ret] != IR_RETURN) continue;
+                u32 rlist = ir->c[ret];
+                u32 rval = ir->extra.items[rlist + 1];
+                u32 combined = ir_value_new(ir, acc_op, acc_type, b);
+                ir->a[combined] = acc_phi;
+                ir->b[combined] = rval;
+                ir_insert_before(ir, b, list->count - 1, combined);
+                ir->extra.items[rlist + 1] = combined;
+            }
+        }
+        ir_nops_remove(ir);
+        result = true;
+    }
+    scratch_end(scratch);
+    return result;
+}
+
 // At most this many copies: each one holds a register over the whole loop,
 // and past the registers the values of the loop would spill.
 #define HOIST_FLOATS_MOST 6
@@ -1708,12 +2195,42 @@ void invariants_hoist_with(Ir *ir, Program *program, const Ir_Cfg *cfg, const u8
         const u8 *pure = pure_loads != NULL ? pure_loads : pure_loads_find(ir, program, scratch.arena);
         u32 pure_count = ir->count;
         // Inner loops first: headers in reverse RPO order.
+        u8 *header_bases = ARENA_PUSH_ARRAY(scratch.arena, u8, ir->count + 1);
         for (u32 l = cfg->loop_count; l > 0; l--) {
             u32 loop = l - 1;
             if (cfg->loop_outside_count[loop] != 1) continue;
             u32 outside = cfg->loop_outside[loop];
             u32 last = terminator(ir, outside);
             if (last == IR_NO_VALUE || ir->ops[last] != IR_JUMP) continue;
+            // Detect store-free loops so invariant non-volatile loads from
+            // pointers unconditionally dereferenced in the header can hoist.
+            u32 header = cfg->loop_headers[loop];
+            bool store_free = true;
+            for (u32 j = 0; j < cfg->count && store_free; j++) {
+                u32 block = cfg->order[j];
+                if (!ir_cfg_in_loop(cfg, loop, block)) continue;
+                U32_Array *list = &ir->block_instructions[block];
+                for (u32 k = 0; k < list->count && store_free; k++) {
+                    u32 w = list->items[k];
+                    Ir_Op op = (Ir_Op)ir->ops[w];
+                    if (op == IR_STORE || op == IR_VECTOR_STORE || op == IR_COPY || op == IR_ZERO || op == IR_CALL ||
+                        op == IR_CALL_INDIRECT || op == IR_SYSCALL || op == IR_ATOMIC || op == IR_FENCE ||
+                        (op == IR_LOAD && (ir->b2[w] & LOAD_VOLATILE))) {
+                        store_free = false;
+                    }
+                }
+            }
+            if (store_free) {
+                memset(header_bases, 0, ir->count + 1);
+                U32_Array *hlist = &ir->block_instructions[header];
+                for (u32 k = 0; k < hlist->count; k++) {
+                    u32 w = hlist->items[k];
+                    if (ir->ops[w] == IR_LOAD && !(ir->b2[w] & LOAD_VOLATILE) && ir->c[w] == IR_NO_VALUE) {
+                        u32 base = operand(ir, ir->a[w]);
+                        if (base < ir->count) header_bases[base] = 1;
+                    }
+                }
+            }
             // The instructions of the loop in the order of the blocks, so an
             // invariant that reads an invariant before it moves after it.
             u32 moved = 0;
@@ -1724,7 +2241,9 @@ void invariants_hoist_with(Ir *ir, Program *program, const Ir_Cfg *cfg, const u8
                 u32 kept = 0;
                 for (u32 k = 0; k < list->count; k++) {
                     u32 v = list->items[k];
-                    bool invariant = (numbered_op((Ir_Op)ir->ops[v]) || (v < pure_count && pure[v])) && moved < INVARIANTS_MOST;
+                    bool safe_load = store_free && ir->ops[v] == IR_LOAD && !(ir->b2[v] & LOAD_VOLATILE) && ir->c[v] == IR_NO_VALUE &&
+                                     (block == header || (operand(ir, ir->a[v]) < ir->count && header_bases[operand(ir, ir->a[v])]));
+                    bool invariant = (numbered_op((Ir_Op)ir->ops[v]) || (v < pure_count && pure[v]) || safe_load) && moved < INVARIANTS_MOST;
                     if (invariant) {
                         IR_FOR_EACH_OPERAND(ir, v, x, {
                             bool constant_like = ir->ops[x] == IR_CONSTANT || ir->ops[x] == IR_DATA || ir->ops[x] == IR_PROCEDURE || ir->ops[x] == IR_SLOT;
@@ -1864,6 +2383,26 @@ void rotations_fold(Ir *ir) {
 
 void addresses_fold(Ir *ir) {
     Temp scratch = scratch_begin(&ir->arena, 1);
+    // Track values that have uses other than the address operand of a load/store
+    // so an already-live sum (e.g. a returned pointer) is not unfolded into two
+    // separate live registers.
+    u8 *other_use = ARENA_PUSH_ARRAY(scratch.arena, u8, ir->count + 1);
+    for (u32 block = 0; block < ir->block_count; block++) {
+        U32_Array *list = &ir->block_instructions[block];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 w = list->items[k];
+            bool is_mem = ir->ops[w] == IR_LOAD || ir->ops[w] == IR_STORE;
+            u32 addr_op = is_mem ? operand(ir, ir->a[w]) : IR_NO_VALUE;
+            bool skipped = false;
+            IR_FOR_EACH_OPERAND(ir, w, x, {
+                if (is_mem && !skipped && x == addr_op) {
+                    skipped = true;
+                } else if (x < ir->count) {
+                    other_use[x] = 1;
+                }
+            });
+        }
+    }
     bool folded = false;
     for (u32 block = 0; block < ir->block_count; block++) {
         U32_Array *list = &ir->block_instructions[block];
@@ -1881,7 +2420,7 @@ void addresses_fold(Ir *ir) {
             }
             // base + index * scale, where each one is no constant: the
             // product goes into the instruction, or else the second operand
-            // of the addition is the index.
+            // of the addition is the index (unless the sum itself stays live).
             if (address < ir->count && ir->ops[address] == IR_ADD && ir->types[address] == IR_64) {
                 u32 a = operand(ir, ir->a[address]);
                 u32 b = operand(ir, ir->b[address]);
@@ -1894,7 +2433,7 @@ void addresses_fold(Ir *ir) {
                 } else if (scaled_a != IR_NO_VALUE) {
                     address = b;
                     index = scaled_a;
-                } else if (values) {
+                } else if (values && !other_use[address]) {
                     address = a;
                     index = b;
                     scale = 0;
@@ -1903,6 +2442,23 @@ void addresses_fold(Ir *ir) {
                 while (peeled != IR_NO_VALUE) {
                     address = peeled;
                     peeled = constant_peel(ir, address, &displacement);
+                }
+                // Distribute (j +- c) * scale into displacement +- c * scale.
+                if (index != IR_NO_VALUE && index < ir->count && (ir->ops[index] == IR_ADD || ir->ops[index] == IR_SUBTRACT) &&
+                    ir->types[index] == IR_64) {
+                    u32 ia = operand(ir, ir->a[index]);
+                    u32 ib = operand(ir, ir->b[index]);
+                    if (is_constant(ir, ib) && ia < ir->count && ir->ops[ia] != IR_CONSTANT) {
+                        i64 c = ir->constants[ib];
+                        if (c >= -1000000 && c <= 1000000) {
+                            i64 delta = (ir->ops[index] == IR_ADD ? c : -c) * ((i64)1 << scale);
+                            i64 next_disp = displacement + delta;
+                            if (next_disp >= (i64)-2147483647 - 1 && next_disp <= (i64)2147483647) {
+                                index = ia;
+                                displacement = next_disp;
+                            }
+                        }
+                    }
                 }
             }
             if (address != operand(ir, ir->a[v]) || index != IR_NO_VALUE) {

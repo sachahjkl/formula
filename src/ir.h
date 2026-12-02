@@ -323,8 +323,12 @@ void lower_run(Arena *arena, Program *program, u32 expression, Ir *ir);
 void ir_resolve_operands(Ir *ir);
 // The passes of the release mode, in place.
 void optimize(Ir *ir);
+// Lightweight algebraic/branch fold after value numbering and load forwarding.
+void optimize_fold(Ir *ir);
 // The same, with no if-conversion: the pass before inlining.
 void optimize_before_inlining(Ir *ir);
+// Direct and associative-accumulator self-tail-recursion into a loop.
+bool tail_calls_eliminate(Ir *ir, u32 procedure);
 // The vectors of 16 bytes as values: the vector operations in value form,
 // and the slots that only vectors use ready for scalar replacement.
 void vectors_promote(Ir *ir);

@@ -3,7 +3,10 @@
 // (src/md/infrastructure/compiler_architecture.md, "The optimisations").
 #include "ir.h"
 
-#define INLINE_SIZE_MOST 24
+#define INLINE_SIZE_MOST 64
+// Call-free (leaf) procedures inline up to this size so hot helpers (like
+// hash table lookups) can expose their struct fields to scalar replacement.
+#define INLINE_LEAF_SIZE_MOST 72
 // The rounds of calls in copies, and the values that inlining may add to a
 // procedure past 4 times its own count.
 #define INLINE_DEPTH_MOST 3
@@ -19,18 +22,22 @@ static u32 instruction_count(Ir *ir) {
     return result;
 }
 
-// Whether the callee can go into a caller: small (or #force_inline / single
-// call site), not #force_no_inline, and with no change of the context, whose
-// register the caller does not keep.
+// Whether the callee can go into a caller: small (or call-free leaf / #force_inline
+// / single call site), not #force_no_inline, and with no change of the context,
+// whose register the caller does not keep.
 static bool inlinable(Ir *callee, bool once, bool force_inline, bool force_no_inline) {
-    u32 limit = (once || force_inline) ? INLINE_ONCE_SIZE_MOST : INLINE_SIZE_MOST;
-    bool result = !force_no_inline && instruction_count(callee) <= limit;
-    for (u32 b = 0; b < callee->block_count && result; b++) {
+    bool is_leaf = true;
+    bool has_context = false;
+    for (u32 b = 0; b < callee->block_count && !has_context; b++) {
         U32_Array *list = &callee->block_instructions[b];
-        for (u32 k = 0; k < list->count && result; k++) {
-            if (callee->ops[list->items[k]] == IR_SET_CONTEXT) result = false;
+        for (u32 k = 0; k < list->count && !has_context; k++) {
+            Ir_Op op = (Ir_Op)callee->ops[list->items[k]];
+            if (op == IR_SET_CONTEXT) has_context = true;
+            if (op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_SYSCALL) is_leaf = false;
         }
     }
+    u32 limit = (once || force_inline) ? INLINE_ONCE_SIZE_MOST : is_leaf ? INLINE_LEAF_SIZE_MOST : INLINE_SIZE_MOST;
+    bool result = !force_no_inline && !has_context && instruction_count(callee) <= limit;
     return result;
 }
 
@@ -267,6 +274,7 @@ void optimize_release(Ir *ir, Program *program, u32 procedure, Arena *arena, Dat
     optimize_before_inlining(ir);
     inline_calls(ir, program, procedure, arena, piece);
     optimize(ir);
+    if (tail_calls_eliminate(ir, procedure)) optimize(ir);
     // Compute dominators, natural loops, and pure parameter loads once and
     // share them across the CFG-preserving passes.
     Temp scratch = scratch_begin(&arena, 1);
@@ -280,6 +288,7 @@ void optimize_release(Ir *ir, Program *program, u32 procedure, Arena *arena, Dat
     loads_forward_with(ir, program, have_cfg ? &cfg : NULL);
     invariants_hoist_with(ir, program, have_cfg ? &cfg : NULL, pure_loads);
     scratch_end(scratch);
+    optimize_fold(ir);
     loops_vectorize(ir);
     values_pair(ir);
     constants_hoist(ir);

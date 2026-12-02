@@ -271,12 +271,12 @@ static void move_to(Generator *g, Location destination, u8 source_reg) {
 }
 
 // A scratch register that no pending move reads or writes. The release mode
-// keeps values in r10 and rdx, so neither is a scratch there.
+// keeps values in r10, r11 and rdx, so none of them is a scratch there.
 static u8 free_temporary(Move *moves, u32 count, bool release) {
-    static const u8 candidates[5] = {R11, R10, RAX, RCX, RDX};
+    static const u8 candidates[5] = {RAX, RCX, R11, R10, RDX};
     u8 result = NO_REGISTER;
     for (u32 c = 0; c < 5 && result == NO_REGISTER; c++) {
-        if (release && (candidates[c] == R10 || candidates[c] == RDX)) continue;
+        if (release && (candidates[c] == R10 || candidates[c] == R11 || candidates[c] == RDX)) continue;
         bool busy = false;
         for (u32 j = 0; j < count && !busy; j++) {
             if (moves[j].done) continue;

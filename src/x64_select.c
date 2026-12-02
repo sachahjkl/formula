@@ -421,13 +421,18 @@ static bool test_block(Generator *g, u32 block, u32 *compare, u32 *load_out, u32
     return result;
 }
 
-// Whether the block emits no byte on its way to the target.
+// Whether the block emits no byte on its way to the target: only phis with
+// no hole stores, followed by a single jump to target, and no phi moves on
+// the edge block -> target.
 static bool edge_block_empty(Generator *g, u32 block, u32 target) {
     Ir *ir = g->ir;
-    bool result = block != NO_BLOCK && block < ir->block_count;
+    bool result = block != NO_BLOCK && block < ir->block_count && g->hole_load_counts[block] == 0;
     U32_Array *list = result ? &ir->block_instructions[block] : NULL;
-    result = result && list->count == 1 && ir->ops[list->items[0]] == IR_JUMP && ir->a[list->items[0]] == target &&
-             g->hole_load_counts[block] == 0;
+    result = result && list->count >= 1 && ir->ops[list->items[list->count - 1]] == IR_JUMP && ir->a[list->items[list->count - 1]] == target;
+    for (u32 k = 0; result && k + 1 < list->count; k++) {
+        u32 phi = list->items[k];
+        if (ir->ops[phi] != IR_PHI || g->hole_firsts[phi] != IR_NO_VALUE) result = false;
+    }
     if (result) {
         U32_Array *predecessors = &ir->block_predecessors[target];
         u32 index = 0;
@@ -551,18 +556,29 @@ static void switch_emit(Generator *g, u32 place) {
     i64 least = (i64)((u64)g->switches.items[place + 1] | ((u64)g->switches.items[place + 2] << 32));
     u32 span = g->switches.items[place + 3];
     u32 fallback = g->switches.items[place + 4];
-    x64_load_value(g, RAX, value);
-    if (least != 0) x64_register_immediate(e, 5, RAX, (i32)least);       // sub rax, least
-    x64_register_immediate(e, 7, RAX, (i32)(span - 1));                   // cmp rax, span - 1
+    u8 idx = RAX;
+    if (least == 0) {
+        u8 r = x64_register_of(g, value);
+        if (r != NO_REGISTER && r != R11 && r != RSP) idx = r;
+    }
+    if (idx == RAX) {
+        x64_load_value(g, RAX, value);
+        if (least != 0) x64_register_immediate(e, 5, RAX, (i32)least);   // sub rax, least
+    }
+    x64_register_immediate(e, 7, idx, (i32)(span - 1));                 // cmp idx, span - 1
     jump_if(g, CONDITION_ABOVE, fallback);
-    x64_rex(e, true, R11, 0, 0, false);                                   // lea r11, [rip + table]
+    x64_rex(e, true, R11, 0, 0, false);                                 // lea r11, [rip + table]
     x64_emit(e, 0x8D);
     x64_emit(e, (u8)(0x05 | ((R11 & 7) << 3)));
     u32 lea_at = x64_code_offset(e);
     x64_emit_u32(e, 0);
-    x64_emit(e, 0x49); x64_emit(e, 0x63); x64_emit(e, 0x04); x64_emit(e, 0x83); // movsxd rax, dword [r11 + rax * 4]
-    x64_register_register(e, 0x01, RAX, R11);                             // add rax, r11
-    x64_emit(e, 0xFF); x64_emit(e, 0xE0);                                 // jmp rax
+    // movsxd rax, dword [r11 + idx * 4]
+    x64_rex(e, true, RAX, idx, R11, false);
+    x64_emit(e, 0x63);
+    x64_emit(e, 0x04);
+    x64_emit(e, (u8)(0x80 | ((idx & 7) << 3) | (R11 & 7)));
+    x64_register_register(e, 0x01, RAX, R11);                           // add rax, r11
+    x64_emit(e, 0xFF); x64_emit(e, 0xE0);                               // jmp rax
     while ((x64_code_offset(e) - g->procedure_start) % 4 != 0) x64_emit(e, 0xCC);
     u32 table = x64_code_offset(e);
     x64_write_u32_at(x64_code_at(e, lea_at), table - (lea_at + 4));
@@ -682,6 +698,33 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         u8 d = x64_result_register(g, v);
         i32 immediate;
         bool commutes = op != IR_SUBTRACT;
+        bool a_folded = g->folded_loads != NULL && g->folded_loads[a];
+        bool b_folded = g->folded_loads != NULL && g->folded_loads[b];
+        if (commutes && a_folded && !b_folded) {
+            u32 swapped = a;
+            a = b;
+            b = swapped;
+            a_folded = false;
+            b_folded = true;
+        }
+        if (b_folded) {
+            Memory m = x64_memory_of(g, b);
+            u8 target = (d == RAX || d == m.base || d == m.index) ? RCX : d;
+            x64_load_value(g, target, a);
+            bool wide = !(g->release && type == IR_U32);
+            x64_memory_rex(e, wide, target, m, false);
+            if (op == IR_MULTIPLY) {
+                x64_emit(e, 0x0F);
+                x64_emit(e, 0xAF);
+            } else {
+                x64_emit(e, op == IR_ADD ? 0x03 : op == IR_SUBTRACT ? 0x2B : op == IR_AND ? 0x23 : op == IR_OR ? 0x0B : 0x33);
+            }
+            x64_memory_at(e, target, m);
+            if (target != d) x64_move(e, d, target);
+            if (wide) x64_canonical(e, d, type);
+            x64_store_value(g, v, d);
+            break;
+        }
         if (commutes && ((x64_register_of(g, b) == d && x64_register_of(g, a) != d) || (x64_immediate_of(ir, a, &immediate) && !x64_immediate_of(ir, b, &immediate)))) {
             u32 swapped = a;
             a = b;
@@ -1116,8 +1159,17 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     }
     case IR_CONVERT: {
         u8 d = x64_result_register(g, v);
-        x64_load_value(g, d, ir->a[v]);
-        x64_canonical(e, d, type);
+        u32 src = ir->a[v];
+        Ir_Type src_type = (Ir_Type)ir->types[src];
+        x64_load_value(g, d, src);
+        bool src_unsigned = src_type == IR_U8 || src_type == IR_U16 || src_type == IR_U32;
+        bool src_signed = src_type == IR_S8 || src_type == IR_S16 || src_type == IR_S32;
+        bool dst_signed = type == IR_S8 || type == IR_S16 || type == IR_S32 || type == IR_64;
+        bool already_canonical = g->release && ir->ops[src] != IR_CONSTANT &&
+                                 (src_type == type ||
+                                  (src_unsigned && ir_size(type) > ir_size(src_type)) ||
+                                  (src_signed && dst_signed && ir_size(type) > ir_size(src_type)));
+        if (!already_canonical) x64_canonical(e, d, type);
         x64_store_value(g, v, d);
         break;
     }
@@ -1454,7 +1506,7 @@ static void generate_procedure(Generator *g, u32 procedure) {
         g->forward = ARENA_PUSH_ARRAY(g->arena, u32, ir->block_count + 1);
         for (u32 b = 0; b < ir->block_count; b++) {
             U32_Array *list = &ir->block_instructions[b];
-            u32 target = list->count == 1 && ir->ops[list->items[0]] == IR_JUMP ? ir->a[list->items[0]] : NO_BLOCK;
+            u32 target = list->count >= 1 && ir->ops[list->items[list->count - 1]] == IR_JUMP ? ir->a[list->items[list->count - 1]] : NO_BLOCK;
             bool empty = b != g->order[0] && target != NO_BLOCK && target != b && g->order_index[b] != NO_BLOCK && !loop_heads[b] && edge_block_empty(g, b, target);
             g->forward[b] = empty ? target : b;
         }
