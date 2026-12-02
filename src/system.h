@@ -5,10 +5,9 @@
 
 #include "base.h"
 
-// Reserves a range of address space. Pages become writable after system_commit
-// (no-op on Linux mmap(MAP_NORESERVE), MEM_COMMIT on Windows). Gives NULL on failure.
+// Reserves a range of address space whose pages the system gives at their
+// first write. Gives NULL when the system refuses.
 void *system_reserve(u64 size);
-bool system_commit(void *address, u64 size);
 void system_release(void *address, u64 size);
 
 // Memory that holds code to run, for the in-memory runner of the tests:

@@ -5,7 +5,6 @@ bool arena_create(Arena *arena, u64 reserved) {
     arena->base = system_reserve(reserved);
     arena->used = 0;
     arena->reserved = reserved;
-    arena->committed = 0;
     arena->touched = 0;
     return arena->base != NULL;
 }
@@ -15,7 +14,6 @@ void arena_destroy(Arena *arena) {
     arena->base = NULL;
     arena->used = 0;
     arena->reserved = 0;
-    arena->committed = 0;
 }
 
 void arena_reset(Arena *arena) {
@@ -23,23 +21,10 @@ void arena_reset(Arena *arena) {
     arena->used = 0;
 }
 
-static void arena_commit_to(Arena *arena, u64 end) {
-    if (end > arena->committed) {
-        u64 chunk = (u64)1 << 20;
-        u64 target = (end + chunk - 1) & ~(chunk - 1);
-        if (target > arena->reserved) target = arena->reserved;
-        if (!system_commit(arena->base + arena->committed, target - arena->committed)) {
-            fault_stop(__FILE__, __LINE__, "the system refused to commit arena memory");
-        }
-        arena->committed = target;
-    }
-}
-
 void *arena_push(Arena *arena, u64 size, u64 alignment) {
     u64 from = arena->used;
     u64 start = (from + alignment - 1) & ~(alignment - 1);
     if (start + size > arena->reserved) fault_stop(__FILE__, __LINE__, "an arena is full");
-    arena_commit_to(arena, start + size);
     arena->used = start + size;
     u8 *memory = arena->base + start;
     // Only the bytes that an earlier push gave are set to zero again: a large
@@ -58,7 +43,6 @@ void *arena_push(Arena *arena, u64 size, u64 alignment) {
 void *arena_push_uninitialized(Arena *arena, u64 size, u64 alignment) {
     u64 start = (arena->used + alignment - 1) & ~(alignment - 1);
     if (start + size > arena->reserved) fault_stop(__FILE__, __LINE__, "an arena is full");
-    arena_commit_to(arena, start + size);
     arena->used = start + size;
     if (start + size > arena->touched) arena->touched = start + size;
     return arena->base + start;

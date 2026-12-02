@@ -1,6 +1,9 @@
 // Windows x86-64 platform layer behind system.h. Declares the required Win32
 // imports directly without including <windows.h> so the unity build stays free
-// of Windows macro collisions.
+// of Windows macro collisions. Reserved arenas commit 64 KiB chunks on first
+// touch via a Vectored Exception Handler, matching Linux mmap(MAP_NORESERVE)
+// so large sparse tables (such as source_create's 5.5 GiB virtual arrays) cost
+// no physical commit charge until written.
 #include "system.h"
 #include "arena.h"
 
@@ -10,6 +13,9 @@ int formula_main(int argument_count, char **argument_values);
 #define WIN_INVALID_HANDLE ((void *)(i64)-1)
 #define WIN_TLS_OUT_OF_INDEXES 0xFFFFFFFFu
 #define WIN_INFINITE 0xFFFFFFFFu
+#define WIN_EXCEPTION_ACCESS_VIOLATION 0xC0000005u
+#define WIN_EXCEPTION_CONTINUE_EXECUTION (-1)
+#define WIN_EXCEPTION_CONTINUE_SEARCH 0
 
 enum {
     WIN_STD_OUTPUT_HANDLE = 0xFFFFFFF5u,
@@ -30,6 +36,7 @@ enum {
     WIN_PAGE_READWRITE = 0x04u,
     WIN_PAGE_EXECUTE_READ = 0x20u,
     WIN_PAGE_EXECUTE_READWRITE = 0x40u,
+    WIN_STACK_SIZE_PARAM_IS_A_RESERVATION = 0x00010000u,
     WIN_CP_UTF8 = 65001u,
 };
 
@@ -59,11 +66,28 @@ typedef struct Win_System_Info {
     u16 processor_revision;
 } Win_System_Info;
 
+typedef struct Win_Exception_Record {
+    u32 exception_code;
+    u32 exception_flags;
+    struct Win_Exception_Record *exception_record;
+    void *exception_address;
+    u32 number_parameters;
+    u32 padding;
+    u64 exception_information[15];
+} Win_Exception_Record;
+
+typedef struct Win_Exception_Pointers {
+    Win_Exception_Record *exception_record;
+    void *context_record;
+} Win_Exception_Pointers;
+
 typedef u32 (*Win_Thread_Proc)(void *parameter);
+typedef i32 (*Win_Vectored_Handler)(Win_Exception_Pointers *info);
 
 WIN_API void *VirtualAlloc(void *address, u64 size, u32 allocation_type, u32 protection);
 WIN_API i32 VirtualFree(void *address, u64 size, u32 free_type);
 WIN_API i32 VirtualProtect(void *address, u64 size, u32 new_protection, u32 *old_protection);
+WIN_API void *AddVectoredExceptionHandler(u32 first, Win_Vectored_Handler handler);
 WIN_API void *CreateFileW(const u16 *file_name, u32 desired_access, u32 share_mode, void *security_attributes, u32 creation_disposition, u32 flags_and_attributes, void *template_file);
 WIN_API i32 ReadFile(void *file_handle, void *buffer, u32 bytes_to_read, u32 *bytes_read, void *overlapped);
 WIN_API i32 WriteFile(void *file_handle, const void *buffer, u32 bytes_to_write, u32 *bytes_written, void *overlapped);
@@ -89,6 +113,85 @@ WIN_API i32 QueryPerformanceFrequency(i64 *frequency);
 WIN_API void ExitProcess(u32 exit_code);
 WIN_API i32 MultiByteToWideChar(u32 code_page, u32 flags, const char *multi_byte, i32 multi_byte_count, u16 *wide_char, i32 wide_char_count);
 WIN_API i32 WideCharToMultiByte(u32 code_page, u32 flags, const u16 *wide_char, i32 wide_char_count, char *multi_byte, i32 multi_byte_count, const char *default_char, i32 *used_default_char);
+
+typedef struct Win_Reserved_Range {
+    volatile u64 base;
+    volatile u64 end;
+} Win_Reserved_Range;
+
+#define WIN_RESERVED_RANGES_MOST 512
+static Win_Reserved_Range win_reserved_ranges[WIN_RESERVED_RANGES_MOST];
+static volatile u32 win_ranges_lock;
+static volatile u32 win_veh_installed;
+
+static void win_lock_acquire(volatile u32 *lock) {
+    while (__sync_lock_test_and_set(lock, 1u) != 0u) {
+    }
+}
+
+static void win_lock_release(volatile u32 *lock) {
+    __sync_lock_release(lock);
+}
+
+static void win_hex_write(int stream, u64 value) {
+    static const u8 digits[16] = "0123456789abcdef";
+    u8 buffer[18];
+    buffer[0] = '0';
+    buffer[1] = 'x';
+    for (u32 i = 0; i < 16; i++) {
+        buffer[2 + i] = digits[(value >> ((15 - i) * 4)) & 15u];
+    }
+    system_write(stream, (Text){buffer, 18});
+}
+
+static i32 win_arena_exception_handler(Win_Exception_Pointers *info) {
+    i32 result = WIN_EXCEPTION_CONTINUE_SEARCH;
+    Win_Exception_Record *record = info->exception_record;
+    if (record->exception_code == WIN_EXCEPTION_ACCESS_VIOLATION && record->number_parameters >= 2) {
+        u64 fault_address = record->exception_information[1];
+        u64 range_base = 0;
+        u64 range_end = 0;
+        for (u32 i = 0; i < WIN_RESERVED_RANGES_MOST; i++) {
+            u64 base = win_reserved_ranges[i].base;
+            u64 end = win_reserved_ranges[i].end;
+            if (base != 0 && fault_address >= base && fault_address < end) {
+                range_base = base;
+                range_end = end;
+                break;
+            }
+        }
+        if (range_base != 0) {
+            u64 chunk = (u64)1 << 16; // 64 KiB on-demand commit
+            u64 commit_start = fault_address & ~(chunk - 1);
+            if (commit_start < range_base) commit_start = range_base;
+            u64 commit_size = chunk;
+            if (commit_start + commit_size > range_end) commit_size = range_end - commit_start;
+            if (VirtualAlloc((void *)commit_start, commit_size, WIN_MEM_COMMIT, WIN_PAGE_READWRITE) != NULL) {
+                result = WIN_EXCEPTION_CONTINUE_EXECUTION;
+            }
+        } else {
+            system_write(SYSTEM_ERROR, TEXT("formula: unhandled access violation at rip="));
+            win_hex_write(SYSTEM_ERROR, (u64)record->exception_address);
+            system_write(SYSTEM_ERROR, TEXT(" address="));
+            win_hex_write(SYSTEM_ERROR, fault_address);
+            system_write(SYSTEM_ERROR, TEXT(" access="));
+            win_hex_write(SYSTEM_ERROR, record->exception_information[0]);
+            system_write(SYSTEM_ERROR, TEXT("\n"));
+        }
+    }
+    return result;
+}
+
+static void win_veh_ensure(void) {
+    if (win_veh_installed == 0) {
+        win_lock_acquire(&win_ranges_lock);
+        if (win_veh_installed == 0) {
+            AddVectoredExceptionHandler(1, win_arena_exception_handler);
+            win_veh_installed = 1;
+        }
+        win_lock_release(&win_ranges_lock);
+    }
+}
 
 static u32 win_tls_index = WIN_TLS_OUT_OF_INDEXES;
 
@@ -130,7 +233,7 @@ bool system_thread_start(System_Thread *thread, void (*procedure)(void *), void 
         start->thread_pointer = thread_pointer;
         start->thread = thread;
         thread->id = 1;
-        void *handle = CreateThread(NULL, (u64)16u * 1024u * 1024u, win_thread_trampoline, start, 0, NULL);
+        void *handle = CreateThread(NULL, (u64)16u * 1024u * 1024u, win_thread_trampoline, start, WIN_STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         if (handle != NULL) {
             CloseHandle(handle);
             result = true;
@@ -182,20 +285,59 @@ u32 system_processor_count(void) {
     return result;
 }
 
-void *system_reserve(u64 size) {
-    void *result = VirtualAlloc(NULL, size, WIN_MEM_RESERVE, WIN_PAGE_NOACCESS);
-    return result;
+static void win_commit_if_reserved(const void *address, u64 size) {
+    if (address != NULL && size > 0) {
+        u64 start = (u64)address;
+        u64 end = start + size;
+        for (u32 i = 0; i < WIN_RESERVED_RANGES_MOST; i++) {
+            u64 base = win_reserved_ranges[i].base;
+            u64 range_end = win_reserved_ranges[i].end;
+            if (base != 0 && start >= base && end <= range_end) {
+                VirtualAlloc((void *)start, size, WIN_MEM_COMMIT, WIN_PAGE_READWRITE);
+                break;
+            }
+        }
+    }
 }
 
-bool system_commit(void *address, u64 size) {
-    bool result = true;
-    if (size > 0) result = VirtualAlloc(address, size, WIN_MEM_COMMIT, WIN_PAGE_READWRITE) != NULL;
+void *system_reserve(u64 size) {
+    win_veh_ensure();
+    void *result = VirtualAlloc(NULL, size, WIN_MEM_RESERVE, WIN_PAGE_NOACCESS);
+    if (result != NULL) {
+        bool stored = false;
+        win_lock_acquire(&win_ranges_lock);
+        for (u32 i = 0; i < WIN_RESERVED_RANGES_MOST && !stored; i++) {
+            if (win_reserved_ranges[i].base == 0) {
+                win_reserved_ranges[i].end = (u64)result + size;
+                __sync_synchronize();
+                win_reserved_ranges[i].base = (u64)result;
+                stored = true;
+            }
+        }
+        win_lock_release(&win_ranges_lock);
+        if (!stored) {
+            VirtualFree(result, 0, WIN_MEM_RELEASE);
+            result = NULL;
+        }
+    }
     return result;
 }
 
 void system_release(void *address, u64 size) {
     (void)size;
-    if (address != NULL) VirtualFree(address, 0, WIN_MEM_RELEASE);
+    if (address != NULL) {
+        win_lock_acquire(&win_ranges_lock);
+        for (u32 i = 0; i < WIN_RESERVED_RANGES_MOST; i++) {
+            if (win_reserved_ranges[i].base == (u64)address) {
+                win_reserved_ranges[i].base = 0;
+                __sync_synchronize();
+                win_reserved_ranges[i].end = 0;
+                break;
+            }
+        }
+        win_lock_release(&win_ranges_lock);
+        VirtualFree(address, 0, WIN_MEM_RELEASE);
+    }
 }
 
 void *system_code_memory(u64 size) {
@@ -272,9 +414,11 @@ bool system_file_read(Arena *arena, Text path, Text *content) {
             i64 size = 0;
             if (GetFileSizeEx(handle, &size) != 0 && size >= 0) {
                 // 64 bytes of zero after the end: the lexer reads past the last byte.
+                // Kernel ReadFile does not trigger user-mode VEH, so pre-commit the
+                // destination pages explicitly.
                 u8 *bytes = arena_push(arena, (u64)size + 64, 64);
+                bool ok = VirtualAlloc(bytes, (u64)size + 64, WIN_MEM_COMMIT, WIN_PAGE_READWRITE) != NULL;
                 u64 done = 0;
-                bool ok = true;
                 while (done < (u64)size && ok) {
                     u64 remaining = (u64)size - done;
                     u32 chunk = remaining > 0x40000000u ? 0x40000000u : (u32)remaining;
@@ -310,6 +454,7 @@ bool system_file_write(Text path, Text content, bool executable) {
         }
         void *handle = CreateFileW(wide, WIN_GENERIC_WRITE, 0, NULL, WIN_CREATE_ALWAYS, WIN_FILE_ATTRIBUTE_NORMAL, NULL);
         if (handle != WIN_INVALID_HANDLE) {
+            win_commit_if_reserved(content.bytes, content.count);
             u64 done = 0;
             bool ok = true;
             while (done < content.count && ok) {
@@ -389,6 +534,7 @@ bool system_folder_list(Arena *arena, Text path, Text **names, u32 *count) {
 void system_write(int stream, Text text) {
     void *handle = GetStdHandle(stream == SYSTEM_ERROR ? WIN_STD_ERROR_HANDLE : WIN_STD_OUTPUT_HANDLE);
     if (handle != NULL && handle != WIN_INVALID_HANDLE) {
+        win_commit_if_reserved(text.bytes, text.count);
         u64 done = 0;
         bool ok = true;
         while (done < text.count && ok) {

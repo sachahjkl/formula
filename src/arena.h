@@ -9,7 +9,6 @@ typedef struct Arena {
     u8 *base;
     u64 used;
     u64 reserved;
-    u64 committed;
     // The bytes past this mark were never given: the system gives them as zero.
     u64 touched;
 } Arena;

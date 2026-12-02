@@ -95,7 +95,7 @@ compiler_build :: proc(compiler: Compiler, release: bool, sources: []string, fol
 		} else {
 			append(&command, "-O0", "-g")
 		}
-		append(&command, fmt.tprintf("src/%s", UNIT_FILE), "-o", fmt.tprintf("%s/%s", folder, COMPILER_BINARY), "-lkernel32", "-lsynchronization")
+		append(&command, fmt.tprintf("src/%s", UNIT_FILE), "-o", fmt.tprintf("%s/%s", folder, COMPILER_BINARY), "-Wl,/STACK:16777216", "-lkernel32", "-lsynchronization")
 		return run(command[:])
 	} else {
 		link: [dynamic]string
