@@ -127,12 +127,14 @@ static bool lane_access(Ir *ir, Vector_Loop *loop, u32 v, Ir_Type type, bool sto
             access->addend = x == loop->counter ? operand(ir, ir->b[index]) : x;
         }
         if (is_constant(ir, access->addend)) {
-            i64 moved = ir->constants[access->addend] * (i64)loop->lane_size;
-            i64 sum = access->displacement + moved;
-            bool fits = ir->constants[access->addend] >= -0x1000000LL && ir->constants[access->addend] <= 0x1000000LL && sum >= -0x40000000LL && sum <= 0x40000000LL;
-            if (fits) {
-                access->displacement = sum;
-                access->addend = IR_NO_VALUE;
+            i64 addend_value = ir->constants[access->addend];
+            if (addend_value >= -0x1000000LL && addend_value <= 0x1000000LL) {
+                i64 moved = addend_value * (i64)loop->lane_size;
+                i64 sum = access->displacement + moved;
+                if (sum >= -0x40000000LL && sum <= 0x40000000LL) {
+                    access->displacement = sum;
+                    access->addend = IR_NO_VALUE;
+                }
             }
         }
     }
@@ -218,7 +220,7 @@ static bool loop_match(Ir *ir, u32 header, Vector_Loop *loop) {
             loop->kinds[v] = LANE_VECTOR;
         } else if (op == IR_STORE) {
             u32 value = operand(ir, ir->b[v]);
-            result = lane_operand(ir, loop, value) && lane_access(ir, loop, v, (Ir_Type)ir->types[value], true);
+            result = (ir->b2[v] & STORE_VOLATILE) == 0 && lane_operand(ir, loop, value) && lane_access(ir, loop, v, (Ir_Type)ir->types[value], true);
             stores = true;
         } else if (op == IR_BOUNDS) {
             u32 length = operand(ir, ir->b[v]);

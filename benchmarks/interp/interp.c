@@ -7,7 +7,7 @@
 
 #define LIMIT 300000
 
-typedef enum : uint8_t {
+enum {
     HALT,
     LOAD,              // r[a] = value
     ADD,               // r[a] = r[b] + value
@@ -18,7 +18,8 @@ typedef enum : uint8_t {
     JUMP_IF_ZERO,      // if r[a] == 0, pc = value
     JUMP_IF_ONE,       // if r[a] == 1, pc = value
     JUMP_IF_LESS,      // if r[a] < r[b], pc = value
-} Operation;
+};
+typedef uint8_t Operation;
 
 typedef struct {
     Operation operation;

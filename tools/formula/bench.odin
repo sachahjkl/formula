@@ -88,17 +88,27 @@ slice_of :: proc(items: ..string) -> []string {
 bench_build :: proc(name: string, cc: string) -> bool {
 	source := fmt.tprintf("benchmarks/%s/%s", name, name)
 	run({BENCH_COMPILER, "--release", "--out", BENCH_FOLDER + "/formula", "build", fmt.tprintf("benchmarks/%s/build.fm", name)}) or_return
-	run({cc, "-O2", "-march=x86-64", "-o", fmt.tprintf("%s/c/%s", BENCH_FOLDER, name), fmt.tprintf("%s.c", source), "-lm"}) or_return
+	run({cc, "-O3", "-march=x86-64", "-o", fmt.tprintf("%s/c/%s", BENCH_FOLDER, name), fmt.tprintf("%s.c", source), "-lm"}) or_return
 	run({"rustc", "--edition", "2021", "-C", "opt-level=3", "-C", "target-cpu=x86-64", "-o", fmt.tprintf("%s/rust/%s", BENCH_FOLDER, name), fmt.tprintf("%s.rs", source)}) or_return
 	run({"odin", "build", fmt.tprintf("%s.odin", source), "-file", "-o:speed", fmt.tprintf("-out:%s/odin/%s", BENCH_FOLDER, name)}) or_return
 	return true
+}
+
+// Selects the pinned processor for --cycles: BENCH_PROCESSOR if available,
+// otherwise processor 0 so 1- and 2-core machines work too.
+bench_processor :: proc() -> string {
+	state, _, _, error := os.process_exec({command = {"taskset", "-c", BENCH_PROCESSOR, "true"}}, context.allocator)
+	if error == nil && state.success && state.exit_code == 0 {
+		return BENCH_PROCESSOR
+	}
+	return "0"
 }
 
 // Runs a command once with its output in a file, and gives its cost and the
 // first line of its output. The cost is the wall time in seconds, or with
 // cycles the user cycles that perf stat counts, on one processor. The cost
 // does not hold the read of the file.
-bench_run :: proc(command: []string, cycles: bool) -> (cost: f64, line: string, ok: bool) {
+bench_run :: proc(command: []string, cycles: bool, processor: string) -> (cost: f64, line: string, ok: bool) {
 	output_path := BENCH_FOLDER + "/output"
 	stat_path := BENCH_FOLDER + "/stat"
 	file, create_error := os.create(output_path)
@@ -108,7 +118,7 @@ bench_run :: proc(command: []string, cycles: bool) -> (cost: f64, line: string, 
 	}
 	full := command
 	if cycles {
-		prefix := []string{"taskset", "-c", BENCH_PROCESSOR, "perf", "stat", "-x", ",", "-e", "cycles:u", "-o", stat_path, "--"}
+		prefix := []string{"taskset", "-c", processor, "perf", "stat", "-x", ",", "-e", "cycles:u", "-o", stat_path, "--"}
 		full = make([]string, len(prefix) + len(command))
 		copy(full, prefix)
 		copy(full[len(prefix):], command)
@@ -138,9 +148,9 @@ bench_run :: proc(command: []string, cycles: bool) -> (cost: f64, line: string, 
 	return
 }
 
-// The count of the first line of perf stat -x , that names an event: the
-// count is its first field. A counter that the processor or the kernel
-// refuses gives "<not supported>" or "<not counted>", which is an error here.
+// The count of the first counted line of perf stat -x , that names an event:
+// the count is its first field. On hybrid CPUs one PMU reports "<not counted>"
+// while the active PMU reports the count.
 bench_cycles_read :: proc(path: string) -> (count: f64, ok: bool) {
 	bytes, error := os.read_entire_file(path, context.allocator)
 	if error != nil {
@@ -148,16 +158,20 @@ bench_cycles_read :: proc(path: string) -> (count: f64, ok: bool) {
 		return
 	}
 	text := string(bytes)
+	first_error := ""
 	for line in strings.split_lines_iterator(&text) {
 		if line == "" || strings.has_prefix(line, "#") do continue
 		field := line
 		if index := strings.index_byte(line, ','); index >= 0 do field = line[:index]
 		value, value_ok := strconv.parse_u64(field)
-		if !value_ok {
-			fmt.eprintfln("formula: perf stat counts no user cycles: %s", line)
-			return
+		if value_ok {
+			return f64(value), true
 		}
-		return f64(value), true
+		if first_error == "" do first_error = line
+	}
+	if first_error != "" {
+		fmt.eprintfln("formula: perf stat counts no user cycles: %s", first_error)
+		return
 	}
 	fmt.eprintfln("formula: perf stat wrote no count in %s", path)
 	return
@@ -202,15 +216,18 @@ bench :: proc(options: Bench_Options) -> bool {
 			return false
 		}
 	}
+	processor := ""
 	if options.cycles {
 		// perf stat refuses a counter when the kernel forbids it
 		// (perf_event_paranoid above 2), and the run of bench_run says so.
 		run({"perf", "--version"}) or_return
 		run({"taskset", "--version"}) or_return
+		processor = bench_processor()
 	}
 	sources := sources_collect() or_return
 	compiler_build(.Clang, true, sources, "clang-optimised") or_return
 	for language in Language {
+		if language == .Formula_Run do continue
 		folder := fmt.tprintf("%s/%s", BENCH_FOLDER, strings.to_lower(LANGUAGE_NAMES[language], context.temp_allocator))
 		if error := os.make_directory_all(folder); error != nil && error != .Exist {
 			fmt.eprintfln("formula: cannot create the folder %s: %v", folder, error)
@@ -220,7 +237,7 @@ bench :: proc(options: Bench_Options) -> bool {
 
 	table := strings.builder_make()
 	if options.cycles {
-		fmt.sbprintf(&table, "Least user cycles of %d runs on processor %s (perf stat -e cycles:u), in millions, and the ratio to C.\n\n", options.runs, BENCH_PROCESSOR)
+		fmt.sbprintf(&table, "Least user cycles of %d runs on processor %s (perf stat -e cycles:u), in millions, and the ratio to C.\n\n", options.runs, processor)
 	} else {
 		fmt.sbprintf(&table, "Least wall time of %d runs, and its ratio to C.\n\n", options.runs)
 	}
@@ -238,7 +255,7 @@ bench :: proc(options: Bench_Options) -> bool {
 		for language in Language {
 			command := bench_command(language, benchmark.name)
 			for index in 0..<options.runs {
-				cost, line := bench_run(command, options.cycles) or_return
+				cost, line := bench_run(command, options.cycles, processor) or_return
 				if language == .C && index == 0 {
 					reference = line
 				} else if !bench_same(benchmark, line, reference) {

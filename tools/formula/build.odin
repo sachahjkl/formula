@@ -230,17 +230,21 @@ test :: proc(release: bool) -> bool {
 		}
 		// The release mode too: its passes append values and blocks, so an
 		// order of evaluation of C or a write into a moved array shows there
-		// first. The two compilers, then 16 threads in a shuffled order.
+		// first. The two compilers, then 1 thread vs 16 threads in a shuffled order.
 		release_outputs: [Compiler][]byte
 		for compiler in Compiler {
 			state, output := run_to_file(compiler, path, true) or_return
 			release_outputs[compiler] = transmute([]byte)fmt.tprintf("%d\n%s", state.exit_code, string(output))
 		}
 		outputs_same(path, "release outputs of clang and chibicc", release_outputs[.Clang], release_outputs[.Chibicc]) or_return
+		single := []string{"build/clang/formula", "--release", "--threads", "1", "code", path}
+		single_state, single_output := command_to_file(single, "build/clang/schedule-output") or_return
+		single_got := transmute([]byte)fmt.tprintf("%d\n%s", single_state.exit_code, string(single_output))
+		outputs_same(path, "release outputs on default threads and on 1 thread", release_outputs[.Clang], single_got) or_return
 		threaded := []string{"build/clang/formula", "--release", "--threads", "16", "--schedule-seed", fmt.tprint(file_count + 2), "code", path}
 		threaded_state, threaded_output := command_to_file(threaded, "build/clang/schedule-output") or_return
 		threaded_got := transmute([]byte)fmt.tprintf("%d\n%s", threaded_state.exit_code, string(threaded_output))
-		outputs_same(path, "release outputs on 1 thread and on 16 threads in a shuffled order", release_outputs[.Clang], threaded_got) or_return
+		outputs_same(path, "release outputs on 1 thread and on 16 threads in a shuffled order", single_got, threaded_got) or_return
 	}
 	if file_count == 0 {
 		fmt.eprintln("formula: tests has no .fm file")

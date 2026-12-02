@@ -557,12 +557,12 @@ static void move_to(Generator *g, Location destination, u8 source_reg) {
 }
 
 // A scratch register that no pending move reads or writes. The release mode
-// keeps values in r10, so it is no scratch there.
+// keeps values in r10 and rdx, so neither is a scratch there.
 static u8 free_temporary(Move *moves, u32 count, bool release) {
     static const u8 candidates[5] = {R11, R10, RAX, RCX, RDX};
     u8 result = NO_REGISTER;
     for (u32 c = 0; c < 5 && result == NO_REGISTER; c++) {
-        if (release && candidates[c] == R10) continue;
+        if (release && (candidates[c] == R10 || candidates[c] == RDX)) continue;
         bool busy = false;
         for (u32 j = 0; j < count && !busy; j++) {
             if (moves[j].done) continue;
@@ -1024,48 +1024,57 @@ static void emit_atomic(Generator *g, u32 v) {
 // others and touch none of their places.
 static void vector_moves(Generator *g, U32_Array *instructions, u32 index) {
     Ir *ir = g->ir;
-    Location destinations[64];
-    Location sources[64];
-    bool zeros[64];
-    bool done[64];
-    u32 count = 0;
-    for (u32 i = 0; i < instructions->count && ir->ops[instructions->items[i]] == IR_PHI && count < 64; i++) {
+    u32 capacity = 0;
+    for (u32 i = 0; i < instructions->count && ir->ops[instructions->items[i]] == IR_PHI; i++) {
         u32 phi = instructions->items[i];
-        if (ir->types[phi] != IR_V128 || (g->locations[phi].reg == NO_REGISTER && g->locations[phi].offset == 0)) continue;
-        u32 value = ir->extra.items[ir->c[phi] + 1 + index];
-        destinations[count] = g->locations[phi];
-        sources[count] = g->locations[value];
-        zeros[count] = ir->ops[value] == IR_CONSTANT;
-        done[count] = !zeros[count] && location_equal(destinations[count], sources[count]);
-        count++;
+        if (ir->types[phi] == IR_V128 && (g->locations[phi].reg != NO_REGISTER || g->locations[phi].offset != 0)) capacity++;
     }
-    u32 remaining = 0;
-    for (u32 i = 0; i < count; i++) remaining += done[i] ? 0 : 1;
-    while (remaining > 0) {
-        bool progress = false;
-        for (u32 i = 0; i < count; i++) {
-            if (done[i]) continue;
-            bool blocked = false;
-            for (u32 j = 0; j < count && !blocked; j++) {
-                if (j != i && !done[j] && !zeros[j] && location_equal(sources[j], destinations[i])) blocked = true;
+    if (capacity > 0) {
+        Temp scratch = scratch_begin(&g->arena, 1);
+        Location *destinations = ARENA_PUSH_ARRAY(scratch.arena, Location, capacity);
+        Location *sources = ARENA_PUSH_ARRAY(scratch.arena, Location, capacity);
+        bool *zeros = ARENA_PUSH_ARRAY(scratch.arena, bool, capacity);
+        bool *done = ARENA_PUSH_ARRAY(scratch.arena, bool, capacity);
+        u32 count = 0;
+        for (u32 i = 0; i < instructions->count && ir->ops[instructions->items[i]] == IR_PHI; i++) {
+            u32 phi = instructions->items[i];
+            if (ir->types[phi] != IR_V128 || (g->locations[phi].reg == NO_REGISTER && g->locations[phi].offset == 0)) continue;
+            u32 value = ir->extra.items[ir->c[phi] + 1 + index];
+            destinations[count] = g->locations[phi];
+            sources[count] = g->locations[value];
+            zeros[count] = ir->ops[value] == IR_CONSTANT;
+            done[count] = !zeros[count] && location_equal(destinations[count], sources[count]);
+            count++;
+        }
+        u32 remaining = 0;
+        for (u32 i = 0; i < count; i++) remaining += done[i] ? 0 : 1;
+        while (remaining > 0) {
+            bool progress = false;
+            for (u32 i = 0; i < count; i++) {
+                if (done[i]) continue;
+                bool blocked = false;
+                for (u32 j = 0; j < count && !blocked; j++) {
+                    if (j != i && !done[j] && !zeros[j] && location_equal(sources[j], destinations[i])) blocked = true;
+                }
+                if (!blocked) {
+                    vector_from(g, 0, sources[i], zeros[i]);
+                    vector_to(g, destinations[i], 0);
+                    done[i] = true;
+                    remaining--;
+                    progress = true;
+                }
             }
-            if (!blocked) {
-                vector_from(g, 0, sources[i], zeros[i]);
-                vector_to(g, destinations[i], 0);
-                done[i] = true;
-                remaining--;
-                progress = true;
+            if (!progress) {
+                u32 i = 0;
+                while (done[i]) i++;
+                Location held = sources[i];
+                vector_from(g, 1, held, false);
+                for (u32 j = 0; j < count; j++) {
+                    if (!done[j] && !zeros[j] && location_equal(sources[j], held)) sources[j] = (Location){XMM0 + 1, 0};
+                }
             }
         }
-        if (!progress) {
-            u32 i = 0;
-            while (done[i]) i++;
-            Location held = sources[i];
-            vector_from(g, 1, held, false);
-            for (u32 j = 0; j < count; j++) {
-                if (!done[j] && !zeros[j] && location_equal(sources[j], held)) sources[j] = (Location){XMM0 + 1, 0};
-            }
-        }
+        scratch_end(scratch);
     }
 }
 
@@ -1418,7 +1427,8 @@ static bool test_block(Generator *g, u32 block, u32 *compare, u32 *load_out, u32
     Ir *ir = g->ir;
     U32_Array *list = &ir->block_instructions[block];
     u32 first = 0;
-    bool result = block != g->order[0] && g->hole_load_counts[block] == 0;
+    bool result = block != g->order[0] && g->hole_load_counts[block] == 0 &&
+                  (g->switch_places == NULL || g->switch_places[block] == IR_NO_VALUE);
     while (first < list->count && ir->ops[list->items[first]] == IR_PHI) {
         if (g->hole_firsts[list->items[first]] != IR_NO_VALUE) result = false;
         first++;
@@ -1448,7 +1458,8 @@ static bool test_block(Generator *g, u32 block, u32 *compare, u32 *load_out, u32
         u32 c = list->items[first];
         Ir_Op op = (Ir_Op)ir->ops[c];
         bool comparison = op == IR_EQUAL || op == IR_NOT_EQUAL || op == IR_LESS || op == IR_LESS_EQUAL || op == IR_GREATER || op == IR_GREATER_EQUAL;
-        result = comparison && ir->a[branch] == c && !ir_type_is_float((Ir_Type)ir->types[ir->a[c]]) && ir->types[ir->a[c]] != IR_V128;
+        result = comparison && ir->a[branch] == c && !ir_type_is_float((Ir_Type)ir->types[ir->a[c]]) && ir->types[ir->a[c]] != IR_V128 &&
+                 g->interval_ends[c] <= g->positions[branch];
         if (result) *compare = c;
     }
     return result;
@@ -2531,7 +2542,7 @@ static bool has_location(Ir *ir, u32 v) {
         case IR_VECTOR_EXTRACT: case IR_SQRT: case IR_VECTOR_BROADCAST: operands_[0] = (ir)->a[v]; break; \
         case IR_RESULT: operands_[0] = (ir)->a[v]; break;                                              \
         case IR_CALL: case IR_RETURN: case IR_SYSCALL: case IR_HOST: list_ = (ir)->c[v]; break;       \
-        case IR_CALL_INDIRECT: operands_[0] = (ir)->a[v]; list_ = (ir)->c[v]; break;                    \
+        case IR_CALL_INDIRECT: operands_[0] = (ir)->a[v]; operands_[1] = (ir)->b[v]; list_ = (ir)->c[v]; break; \
         default: break;                                                                                \
         }                                                                                              \
         for (u32 k_ = 0; k_ < 3; k_++) {                                                               \
@@ -3061,14 +3072,17 @@ static u8 register_hint(Generator *g, u32 v, const u32 *phi_users) {
 // of the block, and the holder is not live out of it. The single interval of
 // the holder covers this hole: the increment of a loop counter, read by the
 // phi of the counter, then takes the register of the phi and needs no move.
-static bool register_shared(Generator *g, u32 v, u32 holder, const u64 *live_out, u32 words) {
+static bool register_shared(Generator *g, u32 v, u32 holder, u8 reg, const u64 *live_out, u32 words, const u64 *call_costs) {
     Ir *ir = g->ir;
     u32 b = ir->blocks[v];
     u32 start = g->interval_starts[v];
+    bool caller_saved = reg == RSI || reg == RDI || reg == R8 || reg == R9 || reg == R10 || reg == RDX || is_xmm(reg);
     bool result = b < ir->block_count && start >= g->block_starts[b] && g->interval_ends[v] <= g->block_ends[b] &&
+                  g->hole_firsts[holder] == IR_NO_VALUE && ir->ops[holder] != IR_PARAMETER &&
+                  (!caller_saved || (call_costs[holder] == 0 && call_costs[v] == 0)) &&
                   !bit_get(live_out + (u64)words * b, holder) && (ir->blocks[holder] != b || g->positions[holder] <= start);
-    U32_Array *list = &ir->block_instructions[b];
-    for (u32 k = 0; k < list->count && result; k++) {
+    U32_Array *list = result ? &ir->block_instructions[b] : NULL;
+    for (u32 k = 0; result && k < list->count; k++) {
         u32 w = list->items[k];
         if (ir->ops[w] == IR_PHI || g->positions[w] <= start) continue;
         FOR_EACH_OPERAND(ir, w, operand, { if (operand == holder) result = false; });
@@ -3435,8 +3449,8 @@ static void allocate(Generator *g) {
             }
         }
     }
-    // Nor to an integer comparison whose flags the next instruction takes, a
-    // branch or a select, as the selection does: it writes no register.
+    // Nor to a comparison whose flags the next instruction takes, a branch or
+    // (for integers) a select, as the selection does: it writes no register.
     for (u32 i = 0; i < g->order_count && g->release; i++) {
         U32_Array *list = &ir->block_instructions[g->order[i]];
         for (u32 k = 0; k + 1 < list->count; k++) {
@@ -3444,8 +3458,11 @@ static void allocate(Generator *g) {
             u32 next = list->items[k + 1];
             Ir_Op op = (Ir_Op)ir->ops[v];
             bool comparison = op == IR_EQUAL || op == IR_NOT_EQUAL || op == IR_LESS || op == IR_LESS_EQUAL || op == IR_GREATER || op == IR_GREATER_EQUAL;
-            if (!comparison || ir_type_is_float((Ir_Type)ir->types[ir->a[v]]) || ir->types[ir->a[v]] == IR_V128) continue;
-            bool takes = (ir->ops[next] == IR_BRANCH || (ir->ops[next] == IR_SELECT && !ir_type_is_float((Ir_Type)ir->types[next]))) && ir->a[next] == v;
+            if (!comparison || ir->types[ir->a[v]] == IR_V128) continue;
+            bool is_float_cmp = ir_type_is_float((Ir_Type)ir->types[ir->a[v]]);
+            bool ordered = op != IR_EQUAL && op != IR_NOT_EQUAL;
+            bool takes = is_float_cmp ? (ordered && ir->ops[next] == IR_BRANCH && ir->a[next] == v) :
+                         ((ir->ops[next] == IR_BRANCH || (ir->ops[next] == IR_SELECT && !ir_type_is_float((Ir_Type)ir->types[next]))) && ir->a[next] == v);
             if (takes && g->interval_ends[v] <= g->positions[next]) used[v] = 0;
         }
     }
@@ -3518,9 +3535,14 @@ static void allocate(Generator *g) {
         u32 v = sorted[i];
         u32 start = g->interval_starts[v];
         u32 end = g->interval_ends[v];
-        // Free the registers whose values ended.
+        // Free the registers whose values ended, and drop expired sharers.
         for (u32 r = 0; r < 32; r++) {
             if (holder[r] != IR_NO_VALUE && g->interval_ends[holder[r]] <= start) holder[r] = IR_NO_VALUE;
+            u32 kept = 0;
+            for (u32 s = 0; s < sharer_counts[r]; s++) {
+                if (g->interval_ends[sharers[r][s]] > start) sharers[r][kept++] = sharers[r][s];
+            }
+            sharer_counts[r] = kept;
         }
         bool crosses = false;
         for (u32 k = 0; k < call_count && !crosses && !g->release; k++) {
@@ -3595,7 +3617,7 @@ static void allocate(Generator *g) {
                 if (!fits) continue;
                 if (holder[hint] == IR_NO_VALUE) {
                     chosen = hint;
-                } else if (sharer_counts[hint] < SHARERS_MOST && (register_shared(g, v, holder[hint], live_out, words) ||
+                } else if (sharer_counts[hint] < SHARERS_MOST && (register_shared(g, v, holder[hint], hint, live_out, words, call_costs) ||
                            registers_coalesce(g, v, holder[hint], hint, live_in, live_out, words, call_costs))) {
                     chosen = hint;
                     shares = true;
@@ -3875,11 +3897,12 @@ static void generate_procedure(Generator *g, u32 procedure) {
         order_blocks(g);
         allocate(g);
         g->block_offsets = ARENA_PUSH_ARRAY(g->arena, u32, ir->block_count);
-        u8 *loop_heads = g->release ? loop_heads_find(g, g->arena) : NULL;
         g->order_index = ARENA_PUSH_ARRAY(g->arena, u32, ir->block_count + 1);
         for (u32 b = 0; b < ir->block_count; b++) g->order_index[b] = NO_BLOCK;
         for (u32 i = 0; i < g->order_count; i++) g->order_index[g->order[i]] = i;
         g->forward = NULL;
+        g->switch_places = NULL;
+        g->switch_links = NULL;
         if (g->release) {
             Temp scratch = scratch_begin(&g->arena, 1);
             u32 *use_counts = ARENA_PUSH_ARRAY(scratch.arena, u32, ir->count + 1);
@@ -3893,6 +3916,7 @@ static void generate_procedure(Generator *g, u32 procedure) {
             switches_find(g, use_counts, g->arena);
             scratch_end(scratch);
         }
+        u8 *loop_heads = g->release ? loop_heads_find(g, g->arena) : NULL;
         // The silent blocks of the release mode emit no byte and take no
         // alignment: an empty edge block (only a jump, nothing to move to the
         // phis of its target), whose jumps go to its target (forward), and a
@@ -3908,7 +3932,7 @@ static void generate_procedure(Generator *g, u32 procedure) {
             for (u32 b = 0; b < ir->block_count; b++) {
                 U32_Array *list = &ir->block_instructions[b];
                 u32 target = list->count == 1 && ir->ops[list->items[0]] == IR_JUMP ? ir->a[list->items[0]] : NO_BLOCK;
-                bool empty = target != NO_BLOCK && target != b && g->order_index[b] != NO_BLOCK && !loop_heads[b] && edge_block_empty(g, b, target);
+                bool empty = b != g->order[0] && target != NO_BLOCK && target != b && g->order_index[b] != NO_BLOCK && !loop_heads[b] && edge_block_empty(g, b, target);
                 g->forward[b] = empty ? target : b;
             }
             for (u32 b = 0; b < ir->block_count; b++) {
@@ -3958,18 +3982,21 @@ static void generate_procedure(Generator *g, u32 procedure) {
         u32 procedure_type = program->procedure_types[procedure];
         u32 shift = results_in_memory(types, procedure_type) ? 1 : 0;
         u32 total = types->field_counts[procedure_type] + shift;
-        u8 arrivals[260];   // the register where each parameter arrives, or NO_REGISTER: the stack
-        i32 stack_places[260];
+        Temp param_scratch = scratch_begin(&g->arena, 1);
+        u8 *arrivals = ARENA_PUSH_ARRAY(param_scratch.arena, u8, total + 1);   // the register where each parameter arrives, or NO_REGISTER: the stack
+        i32 *stack_places = ARENA_PUSH_ARRAY(param_scratch.arena, i32, total + 1);
         u32 integer_next = 0;
         u32 float_next = 0;
-        for (u32 i = 0; i < total && i < 260; i++) {
+        for (u32 i = 0; i < total; i++) {
             bool is_float = i >= shift && types->kinds[types->field_types[types->field_firsts[procedure_type] + i - shift]] == KIND_FLOAT;
             arrivals[i] = NO_REGISTER;
             stack_places[i] = 0;
             if (g->win64 && i < 4) arrivals[i] = is_float ? (u8)(XMM0 + i) : win64_registers[i];
             else if (g->win64) stack_places[i] = (i32)(16 + 32 + 8 * (i - 4));
-            else if (is_float) arrivals[i] = (u8)(XMM0 + float_next++);
-            else if (integer_next < 6) arrivals[i] = argument_registers[integer_next++];
+            else if (is_float) {
+                if (float_next >= 8) fault_stop(__FILE__, __LINE__, "more than 8 float parameters come with the stack floats");
+                arrivals[i] = (u8)(XMM0 + float_next++);
+            } else if (integer_next < 6) arrivals[i] = argument_registers[integer_next++];
             else stack_places[i] = (i32)(16 + 8 * (integer_next++ - 6));
         }
         Move moves[6];
@@ -4006,6 +4033,7 @@ static void generate_procedure(Generator *g, u32 procedure) {
                 store_value(g, v, R11);
             }
         }
+        scratch_end(param_scratch);
 
         for (u32 i = 0; i < g->order_count; i++) {
             u32 b = g->order[i];

@@ -42,6 +42,7 @@ typedef struct Pairing {
     u32 *position;    // by value: its index in the block + 1, or 0
     u32 *uses;        // by value: its uses in the procedure
     u32 *covered;     // by value: the uses that vector code takes
+    u8 *scalar_used;  // by value: read as a scalar by a reached gather or broadcast
     Pair_Node nodes[PAIR_NODES_MOST];
     u32 node_count;
     Pair_Root roots[PAIR_ROOTS_MOST];
@@ -79,7 +80,7 @@ static bool pair_disjoint(Ir *ir, u32 x, u32 y) {
     bool result = false;
     if (p.base == q.base && p.index == q.index && p.scale == q.scale) {
         result = p.displacement + (i64)p.width <= q.displacement || q.displacement + (i64)q.width <= p.displacement;
-    } else if (p.base != q.base && ir->ops[p.base] == IR_SLOT && ir->ops[q.base] == IR_SLOT) {
+    } else if (p.base != q.base && p.base < ir->count && q.base < ir->count && ir->ops[p.base] == IR_SLOT && ir->ops[q.base] == IR_SLOT) {
         result = true;
     }
     return result;
@@ -99,7 +100,7 @@ static bool pair_movable(Pairing *p, u32 access, u32 from, u32 to) {
         Ir_Op op = (Ir_Op)ir->ops[w];
         if (op == IR_LOAD && !(ir->b2[w] & LOAD_VOLATILE)) {
             if (ir->ops[access] == IR_STORE && !pair_disjoint(ir, access, w)) result = false;
-        } else if (op == IR_STORE) {
+        } else if (op == IR_STORE && !(ir->b2[w] & STORE_VOLATILE)) {
             if (!pair_disjoint(ir, access, w)) result = false;
         } else if (has_effect(op) || op == IR_LOAD) {
             result = false;
@@ -184,16 +185,30 @@ static void pair_cover(Pairing *p, u32 node) {
 }
 
 // The nodes that the roots reach, and the uses that vector code takes. An
-// operation whose lanes other code reads becomes a gather; a root whose
+// operation whose lanes other code or a gather reads, that shares a lane with
+// another operation or with a sum root, becomes a gather; a load or store that
+// would cross a non-disjoint moved store is demoted or dropped; a root whose
 // child is no vector goes. Until nothing changes.
-static void pair_settle(Pairing *p) {
+static void pair_settle(Pairing *p, Arena *scratch) {
+    Ir *ir = p->ir;
+    Temp temp = temp_begin(scratch);
+    u32 *op_owners = ARENA_PUSH_ARRAY(scratch, u32, p->count + 1);
+    u8 *sum_root = ARENA_PUSH_ARRAY(scratch, u8, p->count + 1);
     bool changed = true;
     while (changed) {
         changed = false;
         for (u32 i = 0; i < p->node_count; i++) {
-            p->nodes[i].reached = false;
-            p->covered[p->nodes[i].lanes[0]] = 0;
-            p->covered[p->nodes[i].lanes[1]] = 0;
+            Pair_Node *n = &p->nodes[i];
+            n->reached = false;
+            p->covered[n->lanes[0]] = 0;
+            p->covered[n->lanes[1]] = 0;
+            p->scalar_used[n->lanes[0]] = 0;
+            p->scalar_used[n->lanes[1]] = 0;
+            op_owners[n->lanes[0]] = 0;
+            op_owners[n->lanes[1]] = 0;
+        }
+        for (u32 r = 0; r < p->root_count; r++) {
+            if (p->roots[r].kind == PAIR_ROOT_SUM) sum_root[p->roots[r].first] = 0;
         }
         for (u32 r = 0; r < p->root_count; r++) {
             Pair_Root *root = &p->roots[r];
@@ -204,26 +219,84 @@ static void pair_settle(Pairing *p) {
                 changed = true;
             }
             if (!root->dropped) {
+                if (root->kind == PAIR_ROOT_SUM) sum_root[root->first] = 1;
                 pair_reach(p, root->child);
                 pair_cover(p, root->child);
             }
         }
         for (u32 i = 0; i < p->node_count; i++) {
             Pair_Node *n = &p->nodes[i];
-            if (n->reached && n->kind == PAIR_OP && !n->demoted) {
+            if (!n->reached) continue;
+            if (n->kind == PAIR_OP && !n->demoted) {
                 pair_cover(p, n->children[0]);
                 pair_cover(p, n->children[1]);
+                op_owners[n->lanes[0]]++;
+                op_owners[n->lanes[1]]++;
+            } else if (!pair_vector_node(p, i)) {
+                p->scalar_used[n->lanes[0]] = 1;
+                p->scalar_used[n->lanes[1]] = 1;
             }
         }
         for (u32 i = 0; i < p->node_count; i++) {
             Pair_Node *n = &p->nodes[i];
-            bool whole = p->covered[n->lanes[0]] == p->uses[n->lanes[0]] && p->covered[n->lanes[1]] == p->uses[n->lanes[1]];
-            if (n->reached && n->kind == PAIR_OP && !n->demoted && !whole) {
+            if (!n->reached || n->kind != PAIR_OP || n->demoted) continue;
+            u32 l0 = n->lanes[0];
+            u32 l1 = n->lanes[1];
+            bool whole = p->covered[l0] == p->uses[l0] && p->covered[l1] == p->uses[l1];
+            bool conflict = l0 == l1 || p->scalar_used[l0] != 0 || p->scalar_used[l1] != 0 ||
+                            op_owners[l0] > 1 || op_owners[l1] > 1 || sum_root[l0] != 0 || sum_root[l1] != 0;
+            if (!whole || conflict) {
                 n->demoted = true;
                 changed = true;
             }
         }
+        // Sunk stores move to their later lane; hoisted loads move to their
+        // earlier lane. Reject any moved load or store whose relative order
+        // against a non-disjoint moved store flips.
+        for (u32 r = 0; r < p->root_count; r++) {
+            Pair_Root *root = &p->roots[r];
+            if (root->dropped || root->kind != PAIR_ROOT_STORE) continue;
+            u32 stores[2] = {root->first, root->second};
+            u32 store_at = p->position[root->second];
+            for (u32 i = 0; i < p->node_count; i++) {
+                Pair_Node *n = &p->nodes[i];
+                if (!n->reached || n->kind != PAIR_LOAD) continue;
+                u32 early = p->position[n->lanes[0]] < p->position[n->lanes[1]] ? n->lanes[0] : n->lanes[1];
+                u32 load_at = p->position[early];
+                bool flips = false;
+                for (u32 a = 0; a < 2 && !flips; a++) {
+                    for (u32 b = 0; b < 2 && !flips; b++) {
+                        bool before = p->position[stores[a]] < p->position[n->lanes[b]];
+                        bool after = store_at < load_at;
+                        if (before != after && !pair_disjoint(ir, stores[a], n->lanes[b])) flips = true;
+                    }
+                }
+                if (flips) {
+                    n->kind = PAIR_GATHER;
+                    changed = true;
+                }
+            }
+            for (u32 r2 = r + 1; r2 < p->root_count; r2++) {
+                Pair_Root *other = &p->roots[r2];
+                if (other->dropped || other->kind != PAIR_ROOT_STORE) continue;
+                u32 other_stores[2] = {other->first, other->second};
+                u32 other_at = p->position[other->second];
+                bool flips = false;
+                for (u32 a = 0; a < 2 && !flips; a++) {
+                    for (u32 b = 0; b < 2 && !flips; b++) {
+                        bool before = p->position[stores[a]] < p->position[other_stores[b]];
+                        bool after = store_at < other_at;
+                        if (before != after && !pair_disjoint(ir, stores[a], other_stores[b])) flips = true;
+                    }
+                }
+                if (flips) {
+                    other->dropped = true;
+                    changed = true;
+                }
+            }
+        }
     }
+    temp_end(temp);
 }
 
 // The instructions that the pairing saves: each vector operation, load and
@@ -234,7 +307,9 @@ static i32 pair_profit(Pairing *p) {
     for (u32 i = 0; i < p->node_count; i++) {
         Pair_Node *n = &p->nodes[i];
         if (!n->reached) continue;
-        bool whole = p->covered[n->lanes[0]] == p->uses[n->lanes[0]] && p->covered[n->lanes[1]] == p->uses[n->lanes[1]];
+        u32 l0 = n->lanes[0];
+        u32 l1 = n->lanes[1];
+        bool whole = p->covered[l0] == p->uses[l0] && p->covered[l1] == p->uses[l1] && p->scalar_used[l0] == 0 && p->scalar_used[l1] == 0;
         if (n->kind == PAIR_OP && !n->demoted) result += 1;
         else if (n->kind == PAIR_LOAD) result += whole ? 1 : -1;
         else result -= 2;
@@ -246,32 +321,32 @@ static i32 pair_profit(Pairing *p) {
     return result;
 }
 
-static u32 pair_emit_value(Ir *ir, U32_Array *out, u32 block, Ir_Op op, Ir_Type type, u32 a, u32 b, u32 c, u8 b2) {
+static u32 pair_emit_value(Ir *ir, U32_Array *out, Arena *scratch, u32 block, Ir_Op op, Ir_Type type, u32 a, u32 b, u32 c, u8 b2) {
     u32 result = value_append(ir, op, type, block);
     ir->a[result] = a;
     ir->b[result] = b;
     ir->c[result] = c;
     ir->b2[result] = b2;
-    u32_array_push(ir->arena, out, result);
+    u32_array_push(scratch, out, result);
     return result;
 }
 
-static u32 pair_emit(Pairing *p, U32_Array *out, u32 node) {
+static u32 pair_emit(Pairing *p, U32_Array *out, Arena *scratch, u32 node) {
     Ir *ir = p->ir;
     Pair_Node *n = &p->nodes[node];
     if (n->vector == IR_NO_VALUE) {
         if (n->kind == PAIR_OP && !n->demoted) {
-            u32 a = pair_emit(p, out, n->children[0]);
-            u32 b = pair_emit(p, out, n->children[1]);
-            u32 value = pair_emit_value(ir, out, p->block, IR_VECTOR_VALUE, IR_V128, a, b, IR_F64, n->operation);
+            u32 a = pair_emit(p, out, scratch, n->children[0]);
+            u32 b = pair_emit(p, out, scratch, n->children[1]);
+            u32 value = pair_emit_value(ir, out, scratch, p->block, IR_VECTOR_VALUE, IR_V128, a, b, IR_F64, n->operation);
             p->nodes[node].vector = value;
         } else if (n->kind == PAIR_BROADCAST) {
-            u32 value = pair_emit_value(ir, out, p->block, IR_VECTOR_BROADCAST, IR_V128, n->lanes[0], IR_NO_VALUE, IR_F64, 0);
+            u32 value = pair_emit_value(ir, out, scratch, p->block, IR_VECTOR_BROADCAST, IR_V128, n->lanes[0], IR_NO_VALUE, IR_F64, 0);
             p->nodes[node].vector = value;
         } else if (n->kind == PAIR_LOAD) {
             fault_stop(__FILE__, __LINE__, "a pair of loads after its first use");
         } else {
-            u32 value = pair_emit_value(ir, out, p->block, IR_VECTOR_PAIR, IR_V128, n->lanes[0], n->lanes[1], IR_NO_VALUE, 0);
+            u32 value = pair_emit_value(ir, out, scratch, p->block, IR_VECTOR_PAIR, IR_V128, n->lanes[0], n->lanes[1], IR_NO_VALUE, 0);
             p->nodes[node].vector = value;
         }
     }
@@ -287,14 +362,14 @@ static void pair_roots_find(Pairing *p) {
     for (u32 k = 0; k < list->count; k++) stores += ir->ops[list->items[k]] == IR_STORE;
     for (u32 k = 0; k < list->count && p->root_count < PAIR_ROOTS_MOST; k++) {
         u32 v = list->items[k];
-        if (ir->ops[v] == IR_STORE && stores <= PAIR_STORES_MOST && ir->types[operand(ir, ir->b[v])] == IR_F64) {
+        if (ir->ops[v] == IR_STORE && !(ir->b2[v] & STORE_VOLATILE) && stores <= PAIR_STORES_MOST && ir->types[operand(ir, ir->b[v])] == IR_F64) {
             Pair_Address a0;
             pair_address(ir, v, &a0);
             bool rooted = false;
             for (u32 r = 0; r < p->root_count; r++) rooted = rooted || p->roots[r].first == v || p->roots[r].second == v;
             for (u32 j = 0; j < list->count && !rooted; j++) {
                 u32 w = list->items[j];
-                if (w == v || ir->ops[w] != IR_STORE || ir->types[operand(ir, ir->b[w])] != IR_F64) continue;
+                if (w == v || ir->ops[w] != IR_STORE || (ir->b2[w] & STORE_VOLATILE) || ir->types[operand(ir, ir->b[w])] != IR_F64) continue;
                 bool taken = false;
                 for (u32 r = 0; r < p->root_count; r++) taken = taken || p->roots[r].first == w || p->roots[r].second == w;
                 if (taken) continue;
@@ -343,25 +418,27 @@ static void pair_block(Pairing *p, Arena *scratch) {
     p->root_count = 0;
     pair_roots_find(p);
     if (p->root_count > 0) {
-        pair_settle(p);
+        pair_settle(p, scratch);
         if (pair_profit(p) > 0) {
             // The lanes that the vectors replace, and the loads by their earlier lane.
-            u8 *role = ARENA_PUSH_ARRAY(scratch, u8, ir->count + 1); // 1 removed, 2 the earlier load of a pair
-            u32 *load_node = ARENA_PUSH_ARRAY(scratch, u32, ir->count + 1);
+            u8 *role = ARENA_PUSH_ARRAY(scratch, u8, ir->count + 1); // 1 removed
+            u8 *has_load = ARENA_PUSH_ARRAY(scratch, u8, ir->count + 1);
+            u32 early_of[PAIR_NODES_MOST];
+            for (u32 i = 0; i < p->node_count; i++) early_of[i] = IR_NO_VALUE;
             for (u32 i = 0; i < p->node_count; i++) {
                 Pair_Node *n = &p->nodes[i];
                 if (!n->reached) continue;
-                bool whole = p->covered[n->lanes[0]] == p->uses[n->lanes[0]] && p->covered[n->lanes[1]] == p->uses[n->lanes[1]];
+                u32 l0 = n->lanes[0];
+                u32 l1 = n->lanes[1];
                 if (n->kind == PAIR_OP && !n->demoted) {
-                    role[n->lanes[0]] = 1;
-                    role[n->lanes[1]] = 1;
+                    role[l0] = 1;
+                    role[l1] = 1;
                 } else if (n->kind == PAIR_LOAD) {
-                    u32 early = p->position[n->lanes[0]] < p->position[n->lanes[1]] ? n->lanes[0] : n->lanes[1];
-                    if (whole) {
-                        role[n->lanes[0]] = 1;
-                        role[n->lanes[1]] = 1;
-                    }
-                    load_node[early] = i + 1;
+                    u32 early = p->position[l0] < p->position[l1] ? l0 : l1;
+                    if (p->covered[l0] == p->uses[l0] && p->scalar_used[l0] == 0) role[l0] = 1;
+                    if (p->covered[l1] == p->uses[l1] && p->scalar_used[l1] == 0) role[l1] = 1;
+                    early_of[i] = early;
+                    has_load[early] = 1;
                 }
             }
             u8 *root_of = ARENA_PUSH_ARRAY(scratch, u8, ir->count + 1);
@@ -381,12 +458,16 @@ static void pair_block(Pairing *p, Arena *scratch) {
             U32_Array out = {0};
             for (u32 k = 0; k < list->count; k++) {
                 u32 v = list->items[k];
-                if (load_node[v] != 0) {
-                    Pair_Node *n = &p->nodes[load_node[v] - 1];
-                    u32 lane0 = n->lanes[0];
-                    u32 load = pair_emit_value(ir, &out, p->block, IR_VECTOR_LOAD, IR_V128, operand(ir, ir->a[lane0]), IR_NO_VALUE, ir->c[lane0], (u8)(ir->b2[lane0] & ~LOAD_VOLATILE));
-                    ir->constants[load] = ir->constants[lane0];
-                    p->nodes[load_node[v] - 1].vector = load;
+                if (has_load[v] != 0) {
+                    for (u32 i = 0; i < p->node_count; i++) {
+                        if (early_of[i] != v) continue;
+                        Pair_Node *n = &p->nodes[i];
+                        u32 lane0 = n->lanes[0];
+                        u32 idx = ir->c[lane0] == IR_NO_VALUE ? IR_NO_VALUE : operand(ir, ir->c[lane0]);
+                        u32 load = pair_emit_value(ir, &out, scratch, p->block, IR_VECTOR_LOAD, IR_V128, operand(ir, ir->a[lane0]), IR_NO_VALUE, idx, (u8)(ir->b2[lane0] & ~LOAD_VOLATILE));
+                        ir->constants[load] = ir->constants[lane0];
+                        n->vector = load;
+                    }
                 }
                 if (role[v] == 1 || root_of[v] == 1) {
                     ir->ops[v] = IR_NOP;
@@ -395,9 +476,10 @@ static void pair_block(Pairing *p, Arena *scratch) {
                 }
                 if (root_of[v] == 2) {
                     Pair_Root *root = &p->roots[root_index[v]];
-                    u32 vector = pair_emit(p, &out, root->child);
+                    u32 vector = pair_emit(p, &out, scratch, root->child);
                     u32 lane0 = root->lane_first == 0 ? root->first : root->second;
-                    u32 store = pair_emit_value(ir, &out, p->block, IR_VECTOR_STORE, IR_VOID, operand(ir, ir->a[lane0]), vector, ir->c[lane0], ir->b2[lane0]);
+                    u32 idx = ir->c[lane0] == IR_NO_VALUE ? IR_NO_VALUE : operand(ir, ir->c[lane0]);
+                    u32 store = pair_emit_value(ir, &out, scratch, p->block, IR_VECTOR_STORE, IR_VOID, operand(ir, ir->a[lane0]), vector, idx, (u8)(ir->b2[lane0] & ~STORE_VOLATILE));
                     ir->constants[store] = ir->constants[lane0];
                     ir->ops[v] = IR_NOP;
                     ir->replacements[v] = IR_NO_VALUE;
@@ -405,15 +487,20 @@ static void pair_block(Pairing *p, Arena *scratch) {
                 }
                 if (root_of[v] == 3) {
                     Pair_Root *root = &p->roots[root_index[v]];
-                    u32 vector = pair_emit(p, &out, root->child);
-                    u32 low = pair_emit_value(ir, &out, p->block, IR_VECTOR_EXTRACT, IR_F64, vector, IR_NO_VALUE, 0, 0);
-                    u32 high = pair_emit_value(ir, &out, p->block, IR_VECTOR_EXTRACT, IR_F64, vector, IR_NO_VALUE, 1, 0);
+                    u32 vector = pair_emit(p, &out, scratch, root->child);
+                    u32 low = pair_emit_value(ir, &out, scratch, p->block, IR_VECTOR_EXTRACT, IR_F64, vector, IR_NO_VALUE, 0, 0);
+                    u32 high = pair_emit_value(ir, &out, scratch, p->block, IR_VECTOR_EXTRACT, IR_F64, vector, IR_NO_VALUE, 1, 0);
                     ir->a[v] = low;
                     ir->b[v] = high;
                 }
                 u32_array_push(scratch, &out, v);
             }
+            // Clear positions of all original instructions (including removed ones)
+            // before replacing the block list.
             list = &ir->block_instructions[p->block];
+            for (u32 k = 0; k < list->count; k++) {
+                if (list->items[k] < p->count) p->position[list->items[k]] = 0;
+            }
             list->count = 0;
             for (u32 k = 0; k < out.count; k++) u32_array_push(ir->arena, list, out.items[k]);
         }
@@ -433,6 +520,7 @@ void values_pair(Ir *ir) {
     p.position = ARENA_PUSH_ARRAY(scratch.arena, u32, count + 1);
     p.uses = ARENA_PUSH_ARRAY(scratch.arena, u32, count + 1);
     p.covered = ARENA_PUSH_ARRAY(scratch.arena, u32, count + 1);
+    p.scalar_used = ARENA_PUSH_ARRAY(scratch.arena, u8, count + 1);
     u32 operands[512];
     bool any_f64 = false;
     for (u32 block = 0; block < ir->block_count; block++) {

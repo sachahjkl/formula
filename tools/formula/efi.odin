@@ -107,15 +107,15 @@ modus_boot_test :: proc() -> bool {
 }
 
 read_u16 :: proc(bytes: []byte, at: int) -> int {
-	return at + 2 <= len(bytes) ? int(bytes[at]) | int(bytes[at + 1]) << 8 : -1
+	return at >= 0 && at + 2 <= len(bytes) ? int(bytes[at]) | int(bytes[at + 1]) << 8 : -1
 }
 
 read_u32 :: proc(bytes: []byte, at: int) -> int {
-	return at + 4 <= len(bytes) ? read_u16(bytes, at) | read_u16(bytes, at + 2) << 16 : -1
+	return at >= 0 && at + 4 <= len(bytes) ? read_u16(bytes, at) | read_u16(bytes, at + 2) << 16 : -1
 }
 
 read_u64 :: proc(bytes: []byte, at: int) -> u64 {
-	return at + 8 <= len(bytes) ? u64(read_u32(bytes, at)) | u64(read_u32(bytes, at + 4)) << 32 : 0
+	return at >= 0 && at + 8 <= len(bytes) ? u64(read_u32(bytes, at)) | u64(read_u32(bytes, at + 4)) << 32 : 0
 }
 
 Efi_Section :: struct {
@@ -157,8 +157,14 @@ efi_headers_check :: proc(bytes: []byte, name: string) -> bool {
 	if read_u16(bytes, pe + 20) != 240 || read_u16(bytes, optional) != 0x20B {
 		return fail(name, "the optional header is not of PE32+")
 	}
+	if read_u16(bytes, pe + 22) & 0x0001 != 0 {
+		return fail(name, "base relocations are marked stripped")
+	}
 	if read_u16(bytes, optional + 68) != 10 {
 		return fail(name, "the subsystem is not EFI_APPLICATION (10)")
+	}
+	if read_u32(bytes, optional + 108) != 16 {
+		return fail(name, "the optional header does not have 16 data directories")
 	}
 	base := read_u64(bytes, optional + 24)
 	section_align := read_u32(bytes, optional + 32)
@@ -167,8 +173,11 @@ efi_headers_check :: proc(bytes: []byte, name: string) -> bool {
 	if base % 0x10000 != 0 || section_align != 0x1000 || file_align != 0x200 || image_size % section_align != 0 {
 		return fail(name, "the base or the alignments are not those of the writer")
 	}
-	sections := make([]Efi_Section, section_count)
 	table := optional + 240
+	if section_count < 0 || table + 40 * section_count > len(bytes) {
+		return fail(name, "the section table runs past the file")
+	}
+	sections := make([]Efi_Section, section_count)
 	next_place := read_u32(bytes, optional + 60)
 	next_place = (next_place + section_align - 1) &~ (section_align - 1)
 	for &section, index in sections {
@@ -224,8 +233,11 @@ efi_headers_check :: proc(bytes: []byte, name: string) -> bool {
 				continue
 			}
 			target := efi_file_at(sections, page + (word & 0xFFF), 8)
+			if kind != 10 || target < 0 {
+				return fail(name, fmt.tprintf("the relocation at 0x%x does not name an address of the image", page + (word & 0xFFF)))
+			}
 			value := read_u64(bytes, target)
-			if kind != 10 || target < 0 || value < base + 0x1000 || value >= base + u64(image_size) {
+			if value < base + 0x1000 || value >= base + u64(image_size) {
 				return fail(name, fmt.tprintf("the relocation at 0x%x does not name an address of the image", page + (word & 0xFFF)))
 			}
 			count += 1

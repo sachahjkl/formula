@@ -70,10 +70,23 @@ main :: proc() {
 		}
 	}
 
-	entry_index := module.export_find(file, "entry")
-	entry_address, found := module.export_address(file, uintptr(address), entry_index)
+	if head.entry_export == 0 {
+		fail(path, "the module has no entry export")
+	}
+	entry_address, found := module.export_address(file, uintptr(address), head.entry_export)
 	if !found {
-		fail(path, "the module has no export entry")
+		fail(path, "the module has no valid entry export")
+	}
+	entry_offset := u64(entry_address - uintptr(address))
+	entry_executable := false
+	for index in 1 ..< module.count(file, .Segments) {
+		segment, _ := module.record(file, .Segments, index, module.Segment)
+		if .Execute in segment.flags && entry_offset >= segment.memory_offset && entry_offset < segment.memory_offset + segment.memory_size {
+			entry_executable = true
+		}
+	}
+	if !entry_executable {
+		fail(path, "the entry export is not in an executable segment")
 	}
 	// The entry of formula is proc "contextless" () -> i64: on x86-64 it
 	// takes nothing and gives its result in rax, as a proc "c" does.

@@ -483,10 +483,11 @@ u64 type_enumerated_lowest(Types *types, u32 array_type) {
     u64 result = 0;
     u32 index_type = types->bases[array_type];
     if (index_type != 0 && types->field_counts[index_type] > 0) {
+        bool is_signed = type_is_signed(types, index_type);
         u32 first = types->field_firsts[index_type];
         Int128 least = types->field_values[first];
         for (u32 m = 1; m < types->field_counts[index_type]; m++) {
-            if (int128_compare(types->field_values[first + m], least, true) < 0) least = types->field_values[first + m];
+            if (int128_compare(types->field_values[first + m], least, is_signed) < 0) least = types->field_values[first + m];
         }
         result = least.low;
     }

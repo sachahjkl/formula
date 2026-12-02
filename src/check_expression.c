@@ -707,6 +707,49 @@ static bool is_nil_node(Checker *c, u32 node) {
     return result;
 }
 
+// Marks the root variable entity whose own storage holds node as address-taken
+// (stripping field selectors, fixed-array/vector indexes, non-pointer union
+// assertions and parentheses).
+void mark_address_taken(Checker *c, u32 node) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Program *program = c->program;
+    u32 place = node;
+    bool more = true;
+    while (more) {
+        Node_Kind kind = (Node_Kind)s->node_kinds[place];
+        if (kind == NODE_TYPE_ASSERTION || kind == NODE_SELECTOR) {
+            u32 inner = s->node_a[place];
+            u32 inner_type = program->node_types[inner];
+            if (inner_type != TYPE_INVALID && types->kinds[inner_type] == KIND_POINTER) {
+                place = 0;
+                more = false;
+            } else {
+                place = inner;
+            }
+        } else if (kind == NODE_INDEX) {
+            u32 inner = s->node_a[place];
+            u32 inner_type = program->node_types[inner];
+            Type_Kind inner_kind = inner_type != TYPE_INVALID ? (Type_Kind)types->kinds[inner_type] : KIND_INVALID;
+            bool in_place = inner_kind == KIND_ARRAY || inner_kind == KIND_SIMD || (inner_kind == KIND_SOA && types->counts[inner_type] != 0);
+            if (!in_place) {
+                place = 0;
+                more = false;
+            } else {
+                place = inner;
+            }
+        } else {
+            more = false;
+        }
+    }
+    if (place != 0 && node_names_entity(program, place)) {
+        u32 entity = program->node_entities[place];
+        Entities *taken = &program->entities;
+        if (entity != 0 && c->speculative && !entity_owned(c, entity) && !(taken->flags[entity] & ENTITY_ADDRESS_TAKEN)) speculation_fail();
+        else if (entity != 0 && !(taken->flags[entity] & ENTITY_ADDRESS_TAKEN)) taken->flags[entity] |= ENTITY_ADDRESS_TAKEN;
+    }
+}
+
 static bool is_comparison(Token_Kind kind) {
     return kind == TOKEN_EQUAL_EQUAL || kind == TOKEN_NOT_EQUAL || kind == TOKEN_LESS || kind == TOKEN_GREATER ||
            kind == TOKEN_LESS_EQUAL || kind == TOKEN_GREATER_EQUAL;
@@ -2699,12 +2742,7 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
                        (c->program->node_modes[s->node_a[place]] == MODE_VARIABLE || through_pointer);
         if (variant) place = s->node_a[place];
         if (operand.mode == MODE_VARIABLE || literal || variant) {
-            if (node_names_entity(c->program, place)) {
-                u32 entity = c->program->node_entities[place];
-                Entities *taken = &c->program->entities;
-                if (entity != 0 && c->speculative && !entity_owned(c, entity) && !(taken->flags[entity] & ENTITY_ADDRESS_TAKEN)) speculation_fail();
-                else if (entity != 0 && !(taken->flags[entity] & ENTITY_ADDRESS_TAKEN)) taken->flags[entity] |= ENTITY_ADDRESS_TAKEN;
-            }
+            mark_address_taken(c, place);
             result = value_operand(type_pointer(c->types, operand.type));
         } else if (operand.mode != MODE_INVALID) {
             error_at(c, node, "& takes a variable: this value has no address");

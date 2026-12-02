@@ -1,7 +1,8 @@
 // Binary trees built and freed: a stretch tree of depth MAX_DEPTH + 1, a tree
 // that lives to the end, then many trees of each depth from MIN_DEPTH to
 // MAX_DEPTH by steps of 2, each built, walked and freed. The result is the sum
-// of the node counts of all the walks. Each node is one malloc and one free.
+// of the node counts of all the walks. The nodes of a tree come from an arena,
+// and a reset of the arena frees the tree, matching the Odin and formula versions.
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,12 +16,27 @@ typedef struct Node {
     struct Node *right;
 } Node;
 
-static Node *tree_make(int depth) {
-    Node *node = malloc(sizeof(Node));
-    if (node == NULL) exit(1);
+typedef struct Arena {
+    Node *nodes;
+    size_t used;
+    size_t capacity;
+} Arena;
+
+static Arena arena_make(size_t capacity) {
+    Arena a;
+    a.nodes = malloc(capacity * sizeof(Node));
+    if (a.nodes == NULL) exit(1);
+    a.used = 0;
+    a.capacity = capacity;
+    return a;
+}
+
+static Node *tree_make(Arena *a, int depth) {
+    if (a->used >= a->capacity) exit(1);
+    Node *node = &a->nodes[a->used++];
     if (depth > 0) {
-        node->left = tree_make(depth - 1);
-        node->right = tree_make(depth - 1);
+        node->left = tree_make(a, depth - 1);
+        node->right = tree_make(a, depth - 1);
     } else {
         node->left = NULL;
         node->right = NULL;
@@ -34,30 +50,25 @@ static uint64_t tree_check(const Node *node) {
     return count;
 }
 
-static void tree_free(Node *node) {
-    if (node->left != NULL) {
-        tree_free(node->left);
-        tree_free(node->right);
-    }
-    free(node);
-}
-
 int main(void) {
+    Arena work = arena_make((size_t)2 << (MAX_DEPTH + 1));
+    Arena lasting = arena_make((size_t)2 << MAX_DEPTH);
     uint64_t total = 0;
-    Node *stretch = tree_make(MAX_DEPTH + 1);
+    Node *stretch = tree_make(&work, MAX_DEPTH + 1);
     total += tree_check(stretch);
-    tree_free(stretch);
-    Node *long_lived = tree_make(MAX_DEPTH);
+    work.used = 0;
+    Node *long_lived = tree_make(&lasting, MAX_DEPTH);
     for (int depth = MIN_DEPTH; depth <= MAX_DEPTH; depth += 2) {
         int iterations = 1 << (MAX_DEPTH - depth + MIN_DEPTH);
         for (int i = 0; i < iterations; i++) {
-            Node *tree = tree_make(depth);
+            Node *tree = tree_make(&work, depth);
             total += tree_check(tree);
-            tree_free(tree);
+            work.used = 0;
         }
     }
     total += tree_check(long_lived);
-    tree_free(long_lived);
+    free(work.nodes);
+    free(lasting.nodes);
     printf("%" PRIu64 "\n", total);
     return 0;
 }

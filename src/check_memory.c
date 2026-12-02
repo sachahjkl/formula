@@ -375,15 +375,7 @@ Operand check_compound(Checker *c, u32 node, u32 expected) {
         u32 element = types->elements[type];
         u64 length = types->counts[type];
         u32 index_type = types->bases[type] != 0 ? types->bases[type] : TYPE_INT;
-        u64 lowest = 0;
-        if (types->bases[type] != 0) {
-            u32 first_member = types->field_firsts[index_type];
-            Int128 least = types->field_values[first_member];
-            for (u32 m = 1; m < types->field_counts[index_type]; m++) {
-                if (int128_compare(types->field_values[first_member + m], least, true) < 0) least = types->field_values[first_member + m];
-            }
-            lowest = least.low;
-        }
+        u64 lowest = type_enumerated_lowest(types, type);
         u64 next = 0;
         for (u32 i = 0; i < count && ok; i++) {
             u32 item = items[i];
@@ -474,6 +466,7 @@ Operand check_slice(Checker *c, u32 node) {
         if ((kind == KIND_ARRAY || soa_array) && operand.mode != MODE_VARIABLE && types->kinds[operand.type] != KIND_POINTER) {
             error_at(c, node, "a slice of an array takes an array with an address: a variable");
         } else if (kind == KIND_SOA) {
+            if (soa_array && types->kinds[operand.type] != KIND_POINTER) mark_address_taken(c, operand_node);
             // A slice of a #soa array or of a #soa slice: a #soa slice.
             result.mode = MODE_VALUE;
             result.type = type_soa_slice(types, types->elements[type]);
@@ -482,6 +475,7 @@ Operand check_slice(Checker *c, u32 node) {
             result.mode = MODE_VALUE;
             result.type = type;
         } else if (kind == KIND_ARRAY || kind == KIND_SLICE || kind == KIND_MULTI_POINTER) {
+            if (kind == KIND_ARRAY && types->kinds[operand.type] != KIND_POINTER) mark_address_taken(c, operand_node);
             result.mode = MODE_VALUE;
             result.type = type_slice(types, types->elements[type]);
         } else if (kind == KIND_STRING) {

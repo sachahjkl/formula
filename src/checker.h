@@ -215,6 +215,7 @@ u32 check_type(Checker *c, u32 node);
 bool constant_tree(Checker *c, u32 node);
 bool types_identical(Checker *c, u32 a, u32 b);
 void record(Checker *c, u32 node, Operand operand);
+void mark_address_taken(Checker *c, u32 node);
 
 // Memory.
 u32 field_find(Types *types, u32 type, Text name);

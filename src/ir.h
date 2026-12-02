@@ -124,8 +124,8 @@ typedef enum Atomic_Kind {
     ATOMIC_CAS,       // the old value, and its result 1: whether it held the expected value
 } Atomic_Kind;
 
-// The flags in b2 of IR_PARAMETER and IR_LOAD.
-enum { PARAMETER_IN_MEMORY = 1, LOAD_VOLATILE = 1, ADDRESS_SCALE_SHIFT = 1 };
+// The flags in b2 of IR_PARAMETER, IR_LOAD, IR_STORE and IR_COPY.
+enum { PARAMETER_IN_MEMORY = 1, LOAD_VOLATILE = 1, STORE_VOLATILE = 1, COPY_VOLATILE = 1, ADDRESS_SCALE_SHIFT = 1 };
 // The flag in b2 of IR_CALL and IR_CALL_INDIRECT: the Microsoft x64 convention.
 enum { CALL_WIN64 = 1 };
 

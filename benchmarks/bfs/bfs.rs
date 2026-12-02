@@ -33,7 +33,7 @@ fn main() {
     for &corner in &corners {
         wall[corner] = false;
     }
-    let mut distance = vec![-1i32; CELLS];
+    let mut distance = vec![0i32; CELLS];
     let mut queue = vec![0u32; CELLS];
 
     let mut reached = 0u64;

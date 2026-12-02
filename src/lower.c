@@ -2468,6 +2468,9 @@ static u32 lower_address(Lowerer *l, u32 node) {
         u32 element = program->node_types[node];
         u32 index_node = s->node_b[node];
         u32 index = lower_expression(l, index_node);
+        if (type_in_memory(types, program->node_types[index_node])) {
+            index = emit(l, IR_LOAD, IR_64, index, IR_NO_VALUE, IR_NO_VALUE);
+        }
         if (types->kinds[type] == KIND_ARRAY || types->kinds[type] == KIND_SIMD) {
             // The bounds check: a constant index was checked by the typecheck.
             if (program->node_modes[index_node] != MODE_CONSTANT && types->bases[type] == 0) {
@@ -3082,7 +3085,8 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
         if (type_in_memory(l->types, type)) {
             // An array or a record: a copy of its bytes, taken now.
             result = slot_new(l, l->types->sizes[type], l->types->aligns[type]);
-            emit(l, IR_COPY, IR_VOID, result, address, (u32)l->types->sizes[type]);
+            u32 copy = emit(l, IR_COPY, IR_VOID, result, address, (u32)l->types->sizes[type]);
+            l->ir->b2[copy] = COPY_VOLATILE;
         } else {
             result = emit(l, IR_LOAD, node_ir_type(l, node), address, IR_NO_VALUE, IR_NO_VALUE);
             l->ir->b2[result] = LOAD_VOLATILE;
@@ -3092,7 +3096,14 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
     case BUILTIN_VOLATILE_STORE: {
         u32 address = lower_expression(l, items[0]);
         u32 value = lower_expression(l, items[1]);
-        store_to(l, address, value, l->types->elements[l->program->node_types[items[0]]]);
+        u32 element = l->types->elements[l->program->node_types[items[0]]];
+        if (type_in_memory(l->types, element)) {
+            u32 copy = emit(l, IR_COPY, IR_VOID, address, value, (u32)l->types->sizes[element]);
+            l->ir->b2[copy] = COPY_VOLATILE;
+        } else {
+            u32 store = emit(l, IR_STORE, IR_VOID, address, value, IR_NO_VALUE);
+            l->ir->b2[store] = STORE_VOLATILE;
+        }
         break;
     }
     case BUILTIN_ATOMIC_STORE: case BUILTIN_ATOMIC_ADD: case BUILTIN_ATOMIC_SUBTRACT: case BUILTIN_ATOMIC_AND:
@@ -5128,7 +5139,8 @@ void ir_resolve_operands(Ir *ir) {
         bool b_is_value = op != IR_BRANCH && op != IR_RESULT && op != IR_CALL && op != IR_RETURN;
         if (a_is_value && ir->a[v] != IR_NO_VALUE) ir->a[v] = ir_resolve(ir, ir->a[v]);
         if (b_is_value && ir->b[v] != IR_NO_VALUE) ir->b[v] = ir_resolve(ir, ir->b[v]);
-        if (op == IR_SELECT || op == IR_MOVE || ((op == IR_ATOMIC || op == IR_X86 || op == IR_LOAD || op == IR_STORE) && ir->c[v] != IR_NO_VALUE)) ir->c[v] = ir_resolve(ir, ir->c[v]);
+        if (op == IR_SELECT || op == IR_MOVE || ((op == IR_ATOMIC || op == IR_X86 || op == IR_LOAD || op == IR_STORE ||
+            op == IR_VECTOR || op == IR_VECTOR_LOAD || op == IR_VECTOR_STORE) && ir->c[v] != IR_NO_VALUE)) ir->c[v] = ir_resolve(ir, ir->c[v]);
         if (op == IR_PHI || op == IR_CALL || op == IR_RETURN || op == IR_CALL_INDIRECT || op == IR_SYSCALL || op == IR_HOST) {
             u32 list = ir->c[v];
             if (list != IR_NO_VALUE) {
