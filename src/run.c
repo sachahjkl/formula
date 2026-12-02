@@ -377,8 +377,14 @@ static i64 host_call(Interpreter *in, Builtin builtin, const i64 *arguments, u32
         Workspace *w = workspace_of(in, arguments[0], procedure, true);
         result = -1;
         if (w != NULL && run_bytes(in, (u64)arguments[1], 1, &name, procedure)) {
-            u32 found = procedure_find(w->program, name);
-            if (found != NO_PROCEDURE) result = w->program->code_starts[found];
+            Program *p = w->program;
+            u32 found = procedure_find(p, name);
+            // Fall back to external (no-body) declarations in imported modules so a
+            // build program can bind runtime helpers (e.g. erase_secret_bytes).
+            for (u32 i = 0; i < p->procedure_count && found == NO_PROCEDURE; i++) {
+                if (p->procedure_imports[i] && text_equal(procedure_name(p, i), name)) found = i;
+            }
+            if (found != NO_PROCEDURE) result = p->code_starts[found];
         }
         break;
     }

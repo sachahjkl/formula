@@ -628,6 +628,9 @@ u32 check_procedure_type(Checker *c, u32 node) {
     }
     // Check the types first: a field type can be a procedure type, whose
     // own fields must not come between the fields of this one.
+    Temp scratch = scratch_begin(&c->arena, 1);
+    u32 parameter_field_count = list_count(s, parameters);
+    u32 *default_constants = parameter_field_count > 0 ? ARENA_PUSH_ARRAY(scratch.arena, u32, parameter_field_count) : NULL;
     u32 lists[2] = {parameters, results};
     for (u32 l = 0; l < 2; l++) {
         for (u32 i = 0; i < list_count(s, lists[l]); i++) {
@@ -636,6 +639,7 @@ u32 check_procedure_type(Checker *c, u32 node) {
             u32 type_node = record_field(s, field_record, 2);
             u32 default_node = record_field(s, field_record, 3);
             u32 type = TYPE_INVALID;
+            u32 default_constant = 0;
             if (type_node != 0 && (record_field(s, field_record, 0) & FIELD_VARIADIC)) {
                 // ..T: the parameter is a slice of the arguments from its place on.
                 u32 element = check_type(c, s->node_a[type_node]);
@@ -648,6 +652,7 @@ u32 check_procedure_type(Checker *c, u32 node) {
                 bool aggregate = (value.mode == MODE_VALUE && (constant_tree(c, default_node) || names_procedure(c, default_node))) ||
                                  (value.mode == MODE_VARIABLE && names_global_variable(c, default_node));
                 if (value.mode != MODE_CONSTANT && !aggregate && !is_caller_location(s, default_node)) error_at(c, default_node, "a default value is a constant");
+                else if (value.mode == MODE_CONSTANT) default_constant = value.constant + 1;
             }
             if (type_node != 0 && default_node != 0) {
                 // The default takes the type of the parameter.
@@ -658,8 +663,12 @@ u32 check_procedure_type(Checker *c, u32 node) {
                                  (value.mode == MODE_VARIABLE && names_global_variable(c, default_node));
                 if (aggregate) convert_to(c, default_node, &value, type, "the default value has the type");
                 else if (value.mode != MODE_CONSTANT && !is_nil && !is_caller_location(s, default_node)) error_at(c, default_node, "a default value is a constant");
-                else if (value.mode == MODE_CONSTANT || is_nil) convert_to(c, default_node, &value, type, "the default value has the type");
+                else if (value.mode == MODE_CONSTANT || is_nil) {
+                    convert_to(c, default_node, &value, type, "the default value has the type");
+                    if (value.mode == MODE_CONSTANT) default_constant = value.constant + 1;
+                }
             }
+            if (l == 0) default_constants[i] = default_constant;
             c->program->node_types[field] = type;
         }
     }
@@ -681,11 +690,15 @@ u32 check_procedure_type(Checker *c, u32 node) {
                 Text name = name_count == 0 ? (Text){NULL, 0} : token_text(s, s->node_tokens[list_items(s, names)[n]]);
                 u32 f = type_field_add(types, name, type);
                 types->field_nodes[f] = record_field(s, field_record, 3);
+                // Save the evaluated constant per procedure type so polymorphic
+                // instantiations do not overwrite each other's shared default node.
+                if (l == 0 && default_constants[i] != 0) types->field_values[f].low = default_constants[i];
                 types->field_flags[f] = field_flags & (FIELD_USING | FIELD_VARIADIC | FIELD_ANY_INT | FIELD_BY_POINTER | FIELD_NO_ALIAS);
                 counts[l]++;
             }
         }
     }
+    scratch_end(scratch);
     // The Microsoft convention returns one value: several results have no place there.
     if (call_form == CALL_FORM_WIN64 && counts[1] > 1) error_at(c, node, "a procedure of the form \"win64\" has at most one result");
     u32 result = type_procedure(types, first, counts[0], counts[1], type_flags, call_form);

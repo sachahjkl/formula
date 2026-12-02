@@ -430,10 +430,9 @@ static Ir_Type node_ir_type(Lowerer *l, u32 node) {
     return result;
 }
 
-static i64 constant_bits(Lowerer *l, u32 node) {
+static i64 constant_bits_of(Lowerer *l, u32 type_index, u32 index) {
     Constants *k = &l->program->constants;
-    u32 index = l->program->node_constants[node];
-    Ir_Type type = ir_type_of(l->types, l->program->node_types[node]);
+    Ir_Type type = ir_type_of(l->types, type_index);
     i64 value = (i64)k->integers[index].low;
     if (k->kinds[index] == CONSTANT_FLOAT) {
         // The bits of the float, of its width.
@@ -1808,7 +1807,29 @@ static u32 lower_conversion(Lowerer *l, u32 node, u32 value_node) {
     bool integer_from = types->kinds[from] == KIND_INTEGER || types->kinds[from] == KIND_ENUM || types->kinds[from] == KIND_UNTYPED_INTEGER ||
                         types->kinds[from] == KIND_BOOLEAN || types->kinds[from] == KIND_UNTYPED_RUNE;
     bool integer_to = types->kinds[to] == KIND_INTEGER || types->kinds[to] == KIND_ENUM;
-    if (wide_to && !wide_from && integer_from) {
+    if (transmute) {
+        bool mem_from = type_in_memory(types, from);
+        bool mem_to = type_in_memory(types, to);
+        if (mem_from && mem_to) {
+            // Copy into a slot of the target type so alignment (such as [4]u32
+            // to #simd[4]u32) and value independence always hold.
+            result = slot_new(l, types->sizes[to], types->aligns[to]);
+            if (types->sizes[to] > 0) emit(l, IR_COPY, IR_VOID, result, value, (u32)types->sizes[to]);
+        } else if (mem_from) {
+            result = emit(l, IR_LOAD, to_ir, value, IR_NO_VALUE, IR_NO_VALUE);
+        } else if (mem_to) {
+            result = slot_new(l, types->sizes[to], types->aligns[to]);
+            emit(l, IR_STORE, IR_VOID, result, value, IR_NO_VALUE);
+        } else if (ir_type_is_float(ir_type_of(types, from)) != ir_type_is_float(to_ir)) {
+            // The bits of a float as an integer, or back: through memory, as no
+            // instruction of the IR moves bits between the two classes.
+            u32 slot = slot_new(l, 8, 8);
+            emit(l, IR_STORE, IR_VOID, slot, value, IR_NO_VALUE);
+            result = emit(l, IR_LOAD, to_ir, slot, IR_NO_VALUE, IR_NO_VALUE);
+        } else if (ir_type_of(types, from) != to_ir) {
+            result = emit(l, IR_CONVERT, to_ir, value, IR_NO_VALUE, IR_NO_VALUE);
+        }
+    } else if (wide_to && !wide_from && integer_from) {
         // Extended by the sign of the source.
         Wide halves;
         halves.low = emit(l, IR_CONVERT, IR_64, value, IR_NO_VALUE, IR_NO_VALUE);
@@ -1832,18 +1853,13 @@ static u32 lower_conversion(Lowerer *l, u32 node, u32 value_node) {
         result = slot_new(l, 16, 8);
         emit(l, IR_STORE, IR_VOID, result, value, IR_NO_VALUE);
         emit(l, IR_STORE, IR_VOID, address_add(l, result, 8), length, IR_NO_VALUE);
-    } else if (transmute && (wide_to || wide_from) && type_in_memory(types, to) && type_in_memory(types, from) && types->sizes[to] == types->sizes[from]) {
-        // transmute between a value of 128 bits and another value in memory of
-        // its size, as [2]u64: the same bytes, in a copy of their own.
-        result = slot_new(l, types->sizes[to], types->aligns[to]);
-        emit(l, IR_COPY, IR_VOID, result, value, (u32)types->sizes[to]);
     } else if ((wide_to || wide_from) && !(wide_to && wide_from)) {
         lower_error(l, node, "this conversion of an integer of 128 bits comes with a later layer of the compiler");
     } else if (types->kinds[to] == KIND_SIMD && types->kinds[from] != KIND_SIMD) {
         // A number to a vector: the number in each lane.
         result = vector_new(l, to);
         for (u32 lane = 0; lane < types->counts[to]; lane++) lane_store(l, result, types->elements[to], lane, value);
-    } else if (!transmute && types->kinds[to] == KIND_SIMD && types->kinds[from] == KIND_SIMD && types->elements[to] != types->elements[from]) {
+    } else if (types->kinds[to] == KIND_SIMD && types->kinds[from] == KIND_SIMD && types->elements[to] != types->elements[from]) {
         // A vector to a vector of another lane type: each lane converts.
         u32 from_element = types->elements[from];
         u32 to_element = types->elements[to];
@@ -1860,12 +1876,6 @@ static u32 lower_conversion(Lowerer *l, u32 node, u32 value_node) {
         }
     } else if (type_in_memory(types, to) || type_in_memory(types, from)) {
         // The same bytes: a value in memory keeps its address.
-    } else if (transmute && ir_type_is_float(ir_type_of(types, from)) != ir_type_is_float(to_ir)) {
-        // The bits of a float as an integer, or back: through memory, as no
-        // instruction of the IR moves bits between the two classes.
-        u32 slot = slot_new(l, 8, 8);
-        emit(l, IR_STORE, IR_VOID, slot, value, IR_NO_VALUE);
-        result = emit(l, IR_LOAD, to_ir, slot, IR_NO_VALUE, IR_NO_VALUE);
     } else if (types->kinds[to] == KIND_BOOLEAN && types->kinds[from] != KIND_BOOLEAN && types->kinds[from] != KIND_UNTYPED_BOOLEAN) {
         result = binary_value(l, IR_NOT_EQUAL, to_ir, value, constant(l, ir_type_of(types, from), 0), false);
     } else if (ir_type_of(types, from) != to_ir) {
@@ -1884,13 +1894,11 @@ static u32 lower_type_assertion(Lowerer *l, u32 node, u32 *holds);
 static void return_values(Lowerer *l, u32 *computed);
 static void run_defers(Lowerer *l, u32 down_to);
 
-static u32 lower_expression_inner(Lowerer *l, u32 node) {
-    Source *s = l->s;
+static u32 lower_constant_value(Lowerer *l, u32 type, u32 index) {
     Program *program = l->program;
     u32 result = IR_NO_VALUE;
-    if (program->node_modes[node] == MODE_CONSTANT && program->constants.kinds[program->node_constants[node]] == CONSTANT_STRING) {
-        Text bytes = program->constants.strings[program->node_constants[node]];
-        u32 type = program->node_types[node];
+    if (program->constants.kinds[index] == CONSTANT_STRING) {
+        Text bytes = program->constants.strings[index];
         if (l->types->kinds[type] == KIND_SLICE) {
             // #load(name, []T): the bytes, and their count of elements.
             result = slot_new(l, 16, 8);
@@ -1901,28 +1909,49 @@ static u32 lower_expression_inner(Lowerer *l, u32 node) {
         } else {
             result = string_address(l, bytes, l->types->kinds[type] != KIND_CSTRING);
         }
-    } else if (program->node_modes[node] == MODE_CONSTANT && program->constants.kinds[program->node_constants[node]] == CONSTANT_BYTES) {
+    } else if (program->constants.kinds[index] == CONSTANT_BYTES) {
         // A value in memory from a #run: its bytes in rodata.
-        u32 type = program->node_types[node];
         if (l->piece != NULL) {
-            Text bytes = program->constants.strings[program->node_constants[node]];
+            Text bytes = program->constants.strings[index];
             Section section;
             u8 *at;
             u64 offset = lower_reserve(l, bytes.count, l->types->aligns[type], &section, &at);
             memcpy(at, bytes.bytes, bytes.count);
             result = data_address(l, section, offset);
         } else {
-            result = data_address(l, SECTION_RODATA, data_bytes(program, program->node_constants[node], l->types->aligns[type]));
+            result = data_address(l, SECTION_RODATA, data_bytes(program, index, l->types->aligns[type]));
         }
-    } else if (program->node_modes[node] == MODE_CONSTANT && type_wide(l->types, program->node_types[node])) {
-        Int128 value = program->constants.integers[program->node_constants[node]];
+    } else if (type_wide(l->types, type)) {
+        Int128 value = program->constants.integers[index];
         Wide halves;
         halves.low = constant(l, IR_64, (i64)value.low);
         halves.high = constant(l, IR_64, (i64)value.high);
         result = wide_store(l, halves);
-    } else if (program->node_modes[node] == MODE_CONSTANT) {
-        Ir_Type type = node_ir_type(l, node);
-        result = constant(l, type, constant_bits(l, node));
+    } else {
+        Ir_Type ir_type = type_in_memory(l->types, type) ? IR_64 : ir_type_of(l->types, type);
+        result = constant(l, ir_type, constant_bits_of(l, type, index));
+    }
+    return result;
+}
+
+static u32 lower_zero_value(Lowerer *l, u32 type) {
+    u32 result;
+    if (type_in_memory(l->types, type)) {
+        u64 size = l->types->sizes[type];
+        result = slot_new(l, size, l->types->aligns[type]);
+        if (size > 0) emit(l, IR_ZERO, IR_VOID, result, IR_NO_VALUE, (u32)size);
+    } else {
+        result = constant(l, ir_type_of(l->types, type), 0);
+    }
+    return result;
+}
+
+static u32 lower_expression_inner(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    Program *program = l->program;
+    u32 result = IR_NO_VALUE;
+    if (program->node_modes[node] == MODE_CONSTANT) {
+        result = lower_constant_value(l, program->node_types[node], program->node_constants[node]);
     } else {
         // module.name reads as the name.
         Node_Kind node_kind = node_names_entity(program, node) ? NODE_NAME : (Node_Kind)s->node_kinds[node];
@@ -3604,9 +3633,17 @@ static u32 lower_call(Lowerer *l, u32 node) {
             if (!given) {
                 // The default: a constant, or the place of this call.
                 u32 default_node = types->field_nodes[first + p];
+                u32 parameter_type = types->field_types[first + p];
+                u32 default_constant = (u32)types->field_values[first + p].low;
+                bool is_nil_default = default_node != 0 && node_names_entity(program, default_node) &&
+                                      program->entities.kinds[program->node_entities[default_node]] == ENTITY_NIL;
+                bool is_empty_default = default_node != 0 && s->node_kinds[default_node] == NODE_COMPOUND &&
+                                        list_count(s, s->node_b[default_node]) == 0;
                 // The variadic parameter has no default: its slice comes below.
                 if (default_node == 0) values[p] = IR_NO_VALUE;
-                else if (is_caller_location(s, default_node)) values[p] = place_value(l, node, types->field_types[first + p]);
+                else if (is_caller_location(s, default_node)) values[p] = place_value(l, node, parameter_type);
+                else if (default_constant != 0) values[p] = lower_constant_value(l, parameter_type, default_constant - 1);
+                else if (is_nil_default || is_empty_default) values[p] = lower_zero_value(l, parameter_type);
                 else values[p] = lower_expression(l, default_node);
             }
         }

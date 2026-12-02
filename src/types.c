@@ -112,10 +112,12 @@ static u32 shape_hash(Types *types, Type_Kind kind, u32 element, u64 count, u32 
         u32 t = types->field_types[first + i];
         u32 f = types->field_flags[first + i];
         u32 n = types->field_nodes[first + i];
+        u64 v = types->field_values[first + i].low;
         Text name = types->field_names[first + i];
         for (u32 b = 0; b < 4; b++) hash = (hash ^ (u8)(t >> (8 * b))) * 16777619u;
         for (u32 b = 0; b < 4; b++) hash = (hash ^ (u8)(f >> (8 * b))) * 16777619u;
         for (u32 b = 0; b < 4; b++) hash = (hash ^ (u8)(n >> (8 * b))) * 16777619u;
+        for (u32 b = 0; b < 8; b++) hash = (hash ^ (u8)(v >> (8 * b))) * 16777619u;
         for (u64 b = 0; b < name.count; b++) hash = (hash ^ name.bytes[b]) * 16777619u;
     }
     return hash;
@@ -130,7 +132,8 @@ static bool shape_equal(Types *types, u32 type, Type_Kind kind, u32 element, u64
         u32 a = types->field_firsts[type] + i;
         u32 b = first + i;
         if (types->field_types[a] != types->field_types[b] || types->field_flags[a] != types->field_flags[b] ||
-            types->field_nodes[a] != types->field_nodes[b] || !text_equal(types->field_names[a], types->field_names[b])) {
+            types->field_nodes[a] != types->field_nodes[b] || types->field_values[a].low != types->field_values[b].low ||
+            !text_equal(types->field_names[a], types->field_names[b])) {
             result = false;
         }
     }
