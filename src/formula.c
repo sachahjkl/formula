@@ -12,6 +12,7 @@
 #include "check_statement.c"
 #include "check_unit.c"
 #include "data.c"
+#include "docs.c"
 #include "inline.c"
 #include "int128.c"
 #include "ir.c"

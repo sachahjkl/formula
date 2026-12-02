@@ -271,6 +271,8 @@ u32 parse_block_again(Arena *arena, Source *source, u32 block, bool statements);
 u32 source_add_generated(Arena *arena, Source *source, u32 origin_offset, Text text, u32 module, bool statements);
 // Loads the root (a file or a folder) and each source module that it imports.
 bool source_load(Arena *arena, Source *source, Text root);
+// Loads a virtual root source text (for inspecting built-in modules) and its imports + prelude.
+bool source_load_virtual(Arena *arena, Source *source, Text root_src);
 // The bytes of a file whose name is relative to the folder of the source
 // module of the file. The name stays inside that folder: no "..", no "/" first.
 // A text of a build program, added to the root module: its imports resolve

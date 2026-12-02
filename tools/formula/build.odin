@@ -254,7 +254,8 @@ test :: proc(release: bool) -> bool {
 	translate() or_return
 	examples_test() or_return
 	efi_test() or_return
-	return module_run_test()
+	module_run_test() or_return
+	return docs_verify()
 }
 
 // The loader of modus runs the module of examples/first_module: the host

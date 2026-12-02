@@ -1,0 +1,43 @@
+# Documentation and reference generation
+
+## Purpose
+
+The documentation system turns compiler facts and plain `//` comments into a static HTML reference site and verifies that every documented example and symbol link stays true. The compiler is the single source of truth: no second parser reads `.fm` files.
+
+## Doc comments
+
+- **Plain `//` comments only.** A doc comment is a contiguous run of `//` lines directly above the `module` header, a top-level declaration, a `struct` field, an `enum` member, or a `union` variant.
+- **Separation by blank line.** An empty line breaks the run, so copyright headers or section banners separated by a blank line do not attach to the declaration below.
+- **Trailing single-line comments.** When a `struct` field, `enum` member, or constant has no leading doc comment block, a trailing `//` comment on the same line attaches as its doc comment.
+- **Module doc comment.** Either the contiguous `//` block directly above `module name` or the contiguous `//` block directly after `module name` (before the first `import` or declaration, with at most one blank line after `module name`) documents the module.
+- **No Javadoc tags.** Do not use `@param`, `@return`, or XML tags. Write plain technical prose and refer to parameters by name in backticks.
+
+## Cross-references and runnable examples
+
+- **Backticked symbol references.** Inside doc comments, `` `Name` `` or `` `mod.Name` `` resolves against the symbols of the current module and all documented modules. Resolved references render as clickable links with hover tooltips showing the target signature and first doc sentence.
+- **Runnable example blocks.** A fenced ```` ```formula ```` block inside a doc comment is a runnable example. Each example must compile and run under `formula` (returning `0` or passing `#assert` / `assert` checks). The project tool extracts and runs every example during verification so examples cannot drift from the language or libraries.
+
+## Compiler commands (`src/docs.c`)
+
+- **`formula docs [--private] <folder_or_file|base:builtin|base:intrinsics|base:compiler>`** runs the real front end (`Source`, `Program`, `Types`, with `check_only = true`) and writes deterministic JSON to stdout:
+  - `module`: module name, source path, module doc comment, and ordered list of files.
+  - `declarations`: ordered list of public declarations (or all declarations with `--private`), in source file and declaration order. Never walks a hash table.
+  - Each declaration gives `name`, `kind` (`proc`, `struct`, `enum`, `union`, `bit_set`, `distinct`, `type`, `const`, `var`, `proc_group`, `builtin`), `file`, `line`, `signature` (raw source signature text), `doc`, `attributes`, `interfaces` (`$T/interface S` constraints), `where` clauses, and `refs` (referenced type/symbol names inside its signature for cross-references and reverse references).
+  - `struct` declarations add compiler-computed `size`, `align`, and `fields` (`name`, `type`, `offset`, `size`, `using`, `doc`).
+  - `enum` declarations add `backing` and `members` (`name`, `value`, `doc`).
+  - `union` declarations add `size`, `align`, and `variants` (`type`, `doc`).
+  - `proc` declarations add `call_form`, `params` (`name`, `type`, `default`), and `results` (`name`, `type`).
+- **`formula tokens <file>`** runs the real lexer (`lex`) plus exact comment scanning over the gaps between tokens, and writes deterministic JSON spans (`{"tokens":[{"k":"kw","s":0,"e":6},...]}`) with classes `kw`, `dir`, `ty`, `fn`, `lit`, `op`, `cm`, `ident`, `punct`.
+- **Determinism.** Both `clang` and `chibicc` builds produce identical bytes for `formula docs` and `formula tokens`.
+
+## Static site and reference generator (`tools/formula/site.odin`)
+
+- `odin run tools/formula -- site` builds `build/clang/formula` if absent, translates `modus` if `MODUS_SOURCE` is set and `build/modus` is absent, copies `site/` into `build/site/`, highlights every `<pre class="formula">` block using `formula tokens` (attaching hover hints from `site/hints.js`), and generates `build/site/ref/`:
+  - `ref/index.html`: module directory with search.
+  - `ref/<module>.html`: module overview, table of contents grouped by kind, highlighted declarations with clickable cross-references and tooltips, struct field layout tables (name, type, offset, size, doc), reverse references ("Taken by", "Returned by", "Used in"), GitHub source links (`file#Lline`), and rendered examples.
+  - `ref/search-index.json` + vanilla JS `/` search box.
+
+## Refused forms
+
+- **A second parser in Odin or JavaScript.** A regex or secondary parser drifts from the compiler on contextual keywords (`interface`, `module`), polymorphic types, and struct layouts. `formula docs` and `formula tokens` keep one lexer, one parser, and one typechecker.
+- **External static site generators or JS frameworks.** The site is plain HTML, CSS, and small vanilla JS built directly by `tools/formula -- site`, matching the archival paper aesthetic of `site/style.css`.

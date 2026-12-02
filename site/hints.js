@@ -78,10 +78,12 @@
 		el.addEventListener("mouseleave", scheduleHide);
 		el.addEventListener("focus", () => show(el));
 		el.addEventListener("blur", scheduleHide);
-		el.addEventListener("click", (e) => {
-			e.stopPropagation();
-			if (active === el) hide(); else show(el);
-		});
+		if (el.tagName !== "A") {
+			el.addEventListener("click", (e) => {
+				e.stopPropagation();
+				if (active === el) hide(); else show(el);
+			});
+		}
 	}
 
 	document.addEventListener("click", hide);

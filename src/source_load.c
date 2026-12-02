@@ -499,6 +499,20 @@ bool source_load(Arena *arena, Source *source, Text root) {
     return result && source->error_count == 0;
 }
 
+bool source_load_virtual(Arena *arena, Source *source, Text root_src) {
+    u32 root = module_add(source, TEXT("_docs"), false);
+    bool result = load_file_text(arena, source, TEXT("_docs/root.fm"), root_src, root);
+    if (result) result = resolve_imports(arena, source, 0);
+    for (u32 module = 1; module < source->module_count && result; module++) result = load_module(arena, source, module);
+    if (result) {
+        u32 pre = module_add(source, TEXT("base:builtin"), false);
+        source->prelude_module = pre;
+        Text text = {(const u8 *)prelude_text, sizeof(prelude_text) - 1};
+        result = load_file_text(arena, source, TEXT("base:builtin/builtin.fm"), text, pre);
+    }
+    return result && source->error_count == 0;
+}
+
 static void text_append(u8 *bytes, u64 *at, Text text) {
     memcpy(bytes + *at, text.bytes, text.count);
     *at += text.count;

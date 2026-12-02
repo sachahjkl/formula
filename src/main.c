@@ -4,6 +4,8 @@
 
 int test_run(Text folder);
 void ir_print(Arena *arena, Program *program, u32 procedure, Output *out);
+int command_tokens(Arena *arena, int count, Text *arguments, Output *out, Output *err);
+int command_docs(Arena *arena, const Compile_Options *base_options, int count, Text *arguments, Output *out, Output *err);
 
 static Output standard_output = {.stream = SYSTEM_OUT};
 static Output standard_error = {.stream = SYSTEM_ERROR};
@@ -28,6 +30,8 @@ static int usage(void) {
              "       formula measure <file>\n"
              "       formula ir <file> [procedure]\n"
              "       formula build <file>: runs the build program of the file\n"
+             "       formula docs [--private] <folder_or_file|base:...>: emits JSON documentation facts\n"
+             "       formula tokens <file>: emits JSON lexer token spans\n"
              "options, before the command: --collection name=folder, --define NAME=value (for #config), --release (the optimisations), --threads N (0: one for each processor), --schedule-seed N, --chunk-tokens N (the parse of a large file in chunks), --out folder (the outputs of build)\n");
     return 2;
 }
@@ -299,6 +303,8 @@ int formula_main(int argument_count, char **argument_values) {
         else if (text_equal(arguments[0], TEXT("code"))) result = command_code(&arena, count - 1, arguments + 1);
         else if (text_equal(arguments[0], TEXT("ir"))) result = command_ir(&arena, count - 1, arguments + 1);
         else if (text_equal(arguments[0], TEXT("build"))) result = command_build(&arena, count - 1, arguments + 1);
+        else if (text_equal(arguments[0], TEXT("docs"))) result = command_docs(&arena, &command_options, count - 1, arguments + 1, &standard_output, &standard_error);
+        else if (text_equal(arguments[0], TEXT("tokens"))) result = command_tokens(&arena, count - 1, arguments + 1, &standard_output, &standard_error);
         else result = usage();
     }
     output_flush(&standard_output);

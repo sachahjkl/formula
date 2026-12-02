@@ -1,0 +1,1577 @@
+package formula_tool
+
+import "core:encoding/json"
+import "core:fmt"
+import "core:os"
+import "core:path/filepath"
+import "core:strings"
+
+GITHUB_BLOB :: "https://github.com/sachahjkl/formula/blob/master"
+
+Token_Span :: struct {
+	k: string,
+	s: int,
+	e: int,
+}
+
+Token_Response :: struct {
+	tokens: []Token_Span,
+}
+
+Doc_Interface :: struct {
+	param: string,
+	iface: string `json:"interface"`,
+}
+
+Doc_Field :: struct {
+	name:     string,
+	type:     string,
+	offset:   int,
+	size:     int,
+	is_using: bool `json:"using"`,
+	doc:      string,
+}
+
+Doc_Enum_Member :: struct {
+	name:  string,
+	value: i64,
+	doc:   string,
+}
+
+Doc_Variant :: struct {
+	type: string,
+	doc:  string,
+}
+
+Doc_Param :: struct {
+	name:        string,
+	type:        string,
+	default_val: string `json:"default"`,
+}
+
+Doc_Decl :: struct {
+	name:          string,
+	kind:          string,
+	file:          string,
+	line:          int,
+	is_private:    bool `json:"private"`,
+	signature:     string,
+	doc:           string,
+	attributes:    []string,
+	interfaces:    []Doc_Interface,
+	where_clauses: []string `json:"where"`,
+	refs:          []string,
+	polymorphic:   bool,
+	size:          int,
+	align:         int,
+	packed:        bool,
+	raw_union:     bool,
+	fields:        []Doc_Field,
+	backing:       string,
+	members:       []Doc_Enum_Member,
+	variants:      []Doc_Variant,
+	call_form:     string,
+	params:        []Doc_Param,
+	results:       []Doc_Param,
+	type:          string,
+}
+
+// Separate struct for proc_group members since `members` is []string for proc_group
+// and []Doc_Enum_Member for enum. We handle proc_group via `refs` (which holds all
+// member names in declaration order).
+Doc_Module :: struct {
+	module:       string,
+	path:         string,
+	slug:         string,
+	doc:          string,
+	files:        []string,
+	declarations: []Doc_Decl,
+}
+
+Symbol_Entry :: struct {
+	module_name:    string,
+	module_path:    string,
+	slug:           string,
+	name:           string,
+	kind:           string,
+	signature:      string,
+	first_sentence: string,
+	url:            string,
+	taken_by:       [dynamic]Ref_Target,
+	returned_by:    [dynamic]Ref_Target,
+	used_in:        [dynamic]Ref_Target,
+}
+
+Ref_Target :: struct {
+	label:          string,
+	url:            string,
+	signature:      string,
+	first_sentence: string,
+}
+
+Symbol_Index :: struct {
+	by_qualified: map[string]^Symbol_Entry, // "mod.Sym" -> entry
+	by_name:      map[string][dynamic]^Symbol_Entry,
+	modules:      map[string]string,        // mod_name -> slug
+	all:          [dynamic]^Symbol_Entry,
+}
+
+// Ensures build/clang/formula exists and build/modus is translated when MODUS_SOURCE is set.
+compiler_ensure :: proc() -> bool {
+	if !os.exists("build/clang/formula") {
+		sources := sources_collect() or_return
+		compiler_build(.Clang, false, sources) or_return
+	}
+	if !os.exists(MODUS_FOLDER) {
+		source, found := os.lookup_env("MODUS_SOURCE", context.allocator)
+		if found && source != "" {
+			translate() or_return
+		}
+	}
+	return true
+}
+
+doc_slug_for_path :: proc(path: string) -> string {
+	if strings.has_prefix(path, "base:") {
+		return fmt.tprintf("base-%s", strings.trim_prefix(path, "base:"))
+	}
+	trimmed := strings.trim_prefix(path, "library/")
+	slug, _ := strings.replace_all(trimmed, "/", "-")
+	return slug
+}
+
+docs_discover_library_dirs :: proc(folder: string, out: ^[dynamic]string) -> bool {
+	if !os.exists(folder) {
+		return true
+	}
+	entries := entries_sorted(folder) or_return
+	has_fm := false
+	for entry in entries {
+		if entry.type == .Regular && strings.has_suffix(entry.name, ".fm") {
+			has_fm = true
+		}
+	}
+	if has_fm {
+		append(out, folder)
+	}
+	for entry in entries {
+		if entry.type == .Directory && !strings.has_prefix(entry.name, ".") {
+			sub := fmt.tprintf("%s/%s", folder, entry.name)
+			docs_discover_library_dirs(sub, out) or_return
+		}
+	}
+	return true
+}
+
+docs_folder_needs_modus :: proc(folder: string) -> bool {
+	entries, ok := entries_sorted(folder)
+	if !ok {
+		return false
+	}
+	for entry in entries {
+		if entry.type == .Regular && strings.has_suffix(entry.name, ".fm") {
+			data, err := os.read_entire_file(fmt.tprintf("%s/%s", folder, entry.name), context.allocator)
+			if err == nil && strings.contains(string(data), "\"modus:") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+docs_discover_targets :: proc() -> (targets: []string, ok: bool) {
+	list: [dynamic]string
+	// Built-in modules first.
+	append(&list, "base:builtin", "base:compiler", "base:intrinsics", "base:target", "base:runtime")
+	lib_dirs: [dynamic]string
+	docs_discover_library_dirs("library", &lib_dirs) or_return
+	has_modus := os.exists(MODUS_FOLDER)
+	for dir in lib_dirs {
+		if docs_folder_needs_modus(dir) && !has_modus {
+			continue
+		}
+		append(&list, dir)
+	}
+	return list[:], true
+}
+
+docs_run_command :: proc(compiler_path, target: string) -> (output: []byte, ok: bool) {
+	cmd: [dynamic]string
+	append(&cmd, compiler_path)
+	if os.exists(MODUS_FOLDER) {
+		append(&cmd, "--collection", fmt.tprintf("modus=%s/library/modus", MODUS_FOLDER))
+	}
+	append(&cmd, "docs", target)
+	run(cmd[:], &output) or_return
+	return output, true
+}
+
+// Decodes one module JSON emitted by `formula docs`.
+// Note: for proc_group declarations, `members` in JSON is []string while enum uses []Doc_Enum_Member,
+// so we parse declarations cleanly via json.parse when needed or direct unmarshal on non-proc_group.
+docs_parse_module :: proc(raw: []byte, slug: string) -> (mod: Doc_Module, ok: bool) {
+	val, parse_err := json.parse(raw)
+	if parse_err != .None {
+		fmt.eprintfln("formula: invalid JSON from formula docs (%s): %v", slug, parse_err)
+		return {}, false
+	}
+	root, is_obj := val.(json.Object)
+	if !is_obj {
+		fmt.eprintfln("formula: expected JSON object from formula docs (%s)", slug)
+		return {}, false
+	}
+	mod.module = json_str(root, "module")
+	mod.path = json_str(root, "path")
+	mod.slug = slug
+	mod.doc = json_str(root, "doc")
+	mod.files = json_str_array(root, "files")
+	if decls_val, has_decls := root["declarations"]; has_decls {
+		if decls_arr, is_arr := decls_val.(json.Array); is_arr {
+			decls := make([dynamic]Doc_Decl, 0, len(decls_arr))
+			for item in decls_arr {
+				dobj, d_ok := item.(json.Object)
+				if !d_ok {
+					continue
+				}
+				d := Doc_Decl{
+					name          = json_str(dobj, "name"),
+					kind          = json_str(dobj, "kind"),
+					file          = json_str(dobj, "file"),
+					line          = json_int(dobj, "line"),
+					is_private    = json_bool(dobj, "private"),
+					signature     = json_str(dobj, "signature"),
+					doc           = json_str(dobj, "doc"),
+					attributes    = json_str_array(dobj, "attributes"),
+					where_clauses = json_str_array(dobj, "where"),
+					refs          = json_str_array(dobj, "refs"),
+					polymorphic   = json_bool(dobj, "polymorphic"),
+					size          = json_int(dobj, "size"),
+					align         = json_int(dobj, "align"),
+					packed        = json_bool(dobj, "packed"),
+					raw_union     = json_bool(dobj, "raw_union"),
+					backing       = json_str(dobj, "backing"),
+					call_form     = json_str(dobj, "call_form"),
+					type          = json_str(dobj, "type"),
+				}
+				if iv, has_i := dobj["interfaces"]; has_i {
+					if iarr, i_ok := iv.(json.Array); i_ok {
+						ifaces := make([dynamic]Doc_Interface, 0, len(iarr))
+						for it in iarr {
+							if io, ok2 := it.(json.Object); ok2 {
+								append(&ifaces, Doc_Interface{
+									param = json_str(io, "param"),
+									iface = json_str(io, "interface"),
+								})
+							}
+						}
+						d.interfaces = ifaces[:]
+					}
+				}
+				if fv, has_f := dobj["fields"]; has_f {
+					if farr, f_ok := fv.(json.Array); f_ok {
+						fields := make([dynamic]Doc_Field, 0, len(farr))
+						for ft in farr {
+							if fo, ok2 := ft.(json.Object); ok2 {
+								append(&fields, Doc_Field{
+									name     = json_str(fo, "name"),
+									type     = json_str(fo, "type"),
+									offset   = json_int(fo, "offset"),
+									size     = json_int(fo, "size"),
+									is_using = json_bool(fo, "using"),
+									doc      = json_str(fo, "doc"),
+								})
+							}
+						}
+						d.fields = fields[:]
+					}
+				}
+				if d.kind == "enum" {
+					if mv, has_m := dobj["members"]; has_m {
+						if marr, m_ok := mv.(json.Array); m_ok {
+							members := make([dynamic]Doc_Enum_Member, 0, len(marr))
+							for mt in marr {
+								if mo, ok2 := mt.(json.Object); ok2 {
+									append(&members, Doc_Enum_Member{
+										name  = json_str(mo, "name"),
+										value = i64(json_int(mo, "value")),
+										doc   = json_str(mo, "doc"),
+									})
+								}
+							}
+							d.members = members[:]
+						}
+					}
+				}
+				if vv, has_v := dobj["variants"]; has_v {
+					if varr, v_ok := vv.(json.Array); v_ok {
+						variants := make([dynamic]Doc_Variant, 0, len(varr))
+						for vt in varr {
+							if vo, ok2 := vt.(json.Object); ok2 {
+								append(&variants, Doc_Variant{
+									type = json_str(vo, "type"),
+									doc  = json_str(vo, "doc"),
+								})
+							}
+						}
+						d.variants = variants[:]
+					}
+				}
+				d.params = json_param_array(dobj, "params")
+				d.results = json_param_array(dobj, "results")
+				append(&decls, d)
+			}
+			mod.declarations = decls[:]
+		}
+	}
+	return mod, true
+}
+
+json_str :: proc(obj: json.Object, key: string) -> string {
+	if v, ok := obj[key]; ok {
+		if s, is_s := v.(json.String); is_s {
+			return s
+		}
+	}
+	return ""
+}
+
+json_int :: proc(obj: json.Object, key: string) -> int {
+	if v, ok := obj[key]; ok {
+		#partial switch n in v {
+		case json.Integer:
+			return int(n)
+		case json.Float:
+			return int(n)
+		}
+	}
+	return 0
+}
+
+json_bool :: proc(obj: json.Object, key: string) -> bool {
+	if v, ok := obj[key]; ok {
+		if b, is_b := v.(json.Boolean); is_b {
+			return b
+		}
+	}
+	return false
+}
+
+json_str_array :: proc(obj: json.Object, key: string) -> []string {
+	v, ok := obj[key]
+	if !ok {
+		return nil
+	}
+	arr, is_arr := v.(json.Array)
+	if !is_arr {
+		return nil
+	}
+	out := make([dynamic]string, 0, len(arr))
+	for item in arr {
+		if s, is_s := item.(json.String); is_s {
+			append(&out, s)
+		}
+	}
+	return out[:]
+}
+
+json_param_array :: proc(obj: json.Object, key: string) -> []Doc_Param {
+	v, ok := obj[key]
+	if !ok {
+		return nil
+	}
+	arr, is_arr := v.(json.Array)
+	if !is_arr {
+		return nil
+	}
+	out := make([dynamic]Doc_Param, 0, len(arr))
+	for item in arr {
+		if po, is_obj := item.(json.Object); is_obj {
+			append(&out, Doc_Param{
+				name        = json_str(po, "name"),
+				type        = json_str(po, "type"),
+				default_val = json_str(po, "default"),
+			})
+		}
+	}
+	return out[:]
+}
+
+docs_collect_modules :: proc(compiler_path: string) -> (modules: []Doc_Module, ok: bool) {
+	targets := docs_discover_targets() or_return
+	list := make([dynamic]Doc_Module, 0, len(targets))
+	for target in targets {
+		raw := docs_run_command(compiler_path, target) or_return
+		mod := docs_parse_module(raw, doc_slug_for_path(target)) or_return
+		append(&list, mod)
+	}
+	return list[:], true
+}
+
+doc_first_sentence :: proc(doc: string) -> string {
+	trimmed := strings.trim_space(doc)
+	if trimmed == "" {
+		return ""
+	}
+	// Stop at blank line or fenced code block.
+	lines := strings.split_lines(trimmed)
+	b := strings.builder_make()
+	for line in lines {
+		t := strings.trim_space(line)
+		if t == "" || strings.has_prefix(t, "```") {
+			break
+		}
+		if strings.builder_len(b) > 0 {
+			strings.write_byte(&b, ' ')
+		}
+		strings.write_string(&b, t)
+	}
+	para := strings.to_string(b)
+	// Strip backticks for plain tooltip display.
+	clean, _ := strings.replace_all(para, "`", "")
+	// Truncate at first sentence ending (". ") if long.
+	if idx := strings.index(clean, ". "); idx >= 0 {
+		return clean[:idx + 1]
+	}
+	return clean
+}
+
+ref_target_add_unique :: proc(list: ^[dynamic]Ref_Target, target: Ref_Target) {
+	for item in list^ {
+		if item.url == target.url {
+			return
+		}
+	}
+	append(list, target)
+}
+
+symbol_resolve :: proc(idx: ^Symbol_Index, current_mod, raw_ref: string) -> ^Symbol_Entry {
+	if idx == nil || raw_ref == "" {
+		return nil
+	}
+	if dot := strings.index_byte(raw_ref, '.'); dot > 0 && dot + 1 < len(raw_ref) {
+		if entry, ok := idx.by_qualified[raw_ref]; ok {
+			return entry
+		}
+		return nil
+	}
+	if current_mod != "" {
+		qual := fmt.tprintf("%s.%s", current_mod, raw_ref)
+		if entry, ok := idx.by_qualified[qual]; ok {
+			return entry
+		}
+	}
+	if entry, ok := idx.by_qualified[fmt.tprintf("builtin.%s", raw_ref)]; ok {
+		return entry
+	}
+	if entries, ok := idx.by_name[raw_ref]; ok && len(entries) == 1 {
+		return entries[0]
+	}
+	return nil
+}
+
+type_text_mentions_ref :: proc(type_text, ref_name: string) -> bool {
+	if type_text == "" || ref_name == "" {
+		return false
+	}
+	if strings.contains(type_text, ref_name) {
+		return true
+	}
+	// Also match unqualified suffix when ref is mod.Sym and printed type is Sym.
+	if dot := strings.index_byte(ref_name, '.'); dot >= 0 && dot + 1 < len(ref_name) {
+		short_name := ref_name[dot + 1:]
+		if strings.contains(type_text, short_name) {
+			return true
+		}
+	}
+	return false
+}
+
+docs_build_index :: proc(modules: []Doc_Module) -> Symbol_Index {
+	idx: Symbol_Index
+	for mod in modules {
+		idx.modules[mod.module] = mod.slug
+		for decl in mod.declarations {
+			entry := new(Symbol_Entry)
+			entry.module_name = mod.module
+			entry.module_path = mod.path
+			entry.slug = mod.slug
+			entry.name = decl.name
+			entry.kind = decl.kind
+			entry.signature = decl.signature
+			entry.first_sentence = doc_first_sentence(decl.doc)
+			entry.url = fmt.tprintf("./%s.html#%s", mod.slug, decl.name)
+			qual := fmt.tprintf("%s.%s", mod.module, decl.name)
+			idx.by_qualified[qual] = entry
+			if _, ok := idx.by_name[decl.name]; !ok {
+				idx.by_name[decl.name] = make([dynamic]^Symbol_Entry)
+			}
+			list := idx.by_name[decl.name]
+			append(&list, entry)
+			idx.by_name[decl.name] = list
+			append(&idx.all, entry)
+		}
+	}
+	// Build reverse references ("Taken by", "Returned by", "Used in").
+	for mod in modules {
+		for decl in mod.declarations {
+			self_url := fmt.tprintf("./%s.html#%s", mod.slug, decl.name)
+			src := Ref_Target{
+				label          = fmt.tprintf("%s.%s", mod.module, decl.name),
+				url            = self_url,
+				signature      = decl.signature,
+				first_sentence = doc_first_sentence(decl.doc),
+			}
+			for ref_name in decl.refs {
+				target := symbol_resolve(&idx, mod.module, ref_name)
+				if target == nil || target.url == self_url {
+					continue
+				}
+				placed := false
+				if decl.kind == "proc" {
+					for p in decl.params {
+						if type_text_mentions_ref(p.type, ref_name) {
+							ref_target_add_unique(&target.taken_by, src)
+							placed = true
+						}
+					}
+					for r in decl.results {
+						if type_text_mentions_ref(r.type, ref_name) {
+							ref_target_add_unique(&target.returned_by, src)
+							placed = true
+						}
+					}
+					// Built-in compiler procs store signature text without AST params/results.
+					if !placed && len(decl.params) == 0 && len(decl.results) == 0 {
+						left := decl.signature
+						right := ""
+						if arrow := strings.index(decl.signature, "->"); arrow >= 0 {
+							left = decl.signature[:arrow]
+							right = decl.signature[arrow + 2:]
+						}
+						if type_text_mentions_ref(left, ref_name) {
+							ref_target_add_unique(&target.taken_by, src)
+							placed = true
+						}
+						if type_text_mentions_ref(right, ref_name) {
+							ref_target_add_unique(&target.returned_by, src)
+							placed = true
+						}
+					}
+				}
+				if !placed {
+					ref_target_add_unique(&target.used_in, src)
+				}
+			}
+		}
+	}
+	return idx
+}
+
+html_escape :: proc(text: string) -> string {
+	b := strings.builder_make()
+	for i := 0; i < len(text); i += 1 {
+		switch text[i] {
+		case '&':
+			strings.write_string(&b, "&amp;")
+		case '<':
+			strings.write_string(&b, "&lt;")
+		case '>':
+			strings.write_string(&b, "&gt;")
+		case '"':
+			strings.write_string(&b, "&quot;")
+		case:
+			strings.write_byte(&b, text[i])
+		}
+	}
+	return strings.to_string(b)
+}
+
+html_unescape :: proc(text: string) -> string {
+	s := text
+	s, _ = strings.replace_all(s, "&lt;", "<")
+	s, _ = strings.replace_all(s, "&gt;", ">")
+	s, _ = strings.replace_all(s, "&quot;", "\"")
+	s, _ = strings.replace_all(s, "&amp;", "&")
+	return s
+}
+
+formula_standard_hint :: proc(kind, tok: string) -> (title: string, hint: string, ok: bool) {
+	switch kind {
+	case "kw":
+		switch tok {
+		case "module":
+			return "", "Declares the folder's module name; all .fm files in the directory share it.", true
+		case "proc":
+			return "", "Declares a procedure. Receives the implicit context unless marked \"contextless\" or \"c\".", true
+		case "struct":
+			return "", "Plain data record with Odin-compatible memory layout.", true
+		case "enum":
+			return "", "Closed enumeration; members can directly index fixed arrays.", true
+		case "bit_set":
+			return "", "Packed bitmask over a closed enum or integer range.", true
+		case "union":
+			return "", "Tagged union holding one variant value at a time.", true
+		case "switch":
+			return "", "Branches on values or union variants; dense integer switches compile to jump tables.", true
+		case "defer":
+			return "", "Runs at scope exit in reverse order, across every return path.", true
+		case "or_return":
+			return "", "Unwraps a (value, ok) call or returns the caller's zero value and false.", true
+		case "do":
+			return "", "Introduces a single-statement body without braces.", true
+		case "where":
+			return "", "Compile-time constraint guarding a polymorphic procedure.", true
+		case "interface":
+			return "", "Structural interface constraint: T must be a struct providing all required fields (directly or via using).", true
+		case "context":
+			return "", "Read-only implicit context, passed in r15 only where the call graph reads it.", true
+		case "push_context":
+			return "", "Overrides fields of the implicit context for the duration of this block.", true
+		case "import":
+			return "", "Imports a sibling folder or a named collection (\"collection:path\").", true
+		}
+	case "op":
+		switch tok {
+		case "::":
+			return "", "Binds a compile-time constant: procedure, type, or value.", true
+		case ":=":
+			return "", "Declares a mutable variable with its type inferred from the right-hand side.", true
+		case "->":
+			return "", "Return type list; procedures can return multiple named or unnamed values.", true
+		case "..<":
+			return "", "Half-open integer range: starts at left bound, stops before right bound.", true
+		}
+	case "dir":
+		switch tok {
+		case "#add_context":
+			return "", "Extends the program's implicit context record with a field and default value.", true
+		case "#run":
+			return "", "Executes arbitrary Formula code during compilation.", true
+		}
+	case "ty":
+		switch tok {
+		case "int":
+			return "", "Signed machine-width integer (64-bit on x86-64).", true
+		case "typeid":
+			return "", "Compile-time type identity value.", true
+		case "$T", "$E":
+			return "", "Polymorphic type parameter deduced at each call site and monomorphized.", true
+		}
+	case "fn":
+		if tok == "size_of" {
+			return "", "Evaluates to the byte size of a type at compile time.", true
+		}
+	case "cm":
+		if strings.has_prefix(tok, "// run:") {
+			return "// run:", "Compiles the file, runs the procedure in memory, and asserts the return value.", true
+		}
+		if strings.has_prefix(tok, "// code:") {
+			return "// code:", "Asserts the exact encoded x86-64 machine-code bytes of the procedure.", true
+		}
+		if strings.has_prefix(tok, "// error:") {
+			return "// error:", "Requires compilation to fail at the exact line, column, and diagnostic message.", true
+		}
+	}
+	return "", "", false
+}
+
+// Runs `formula tokens` on source code and renders HTML spans (and optional cross-ref links or hints).
+formula_highlight_source :: proc(
+	compiler_path: string,
+	source: string,
+	idx: ^Symbol_Index = nil,
+	current_mod := "",
+	add_hints := false,
+	self_decl_name := "",
+) -> (html: string, ok: bool) {
+	if err := os.make_directory_all("build/tmp"); err != nil && err != .Exist {
+		fmt.eprintfln("formula: cannot create build/tmp: %v", err)
+		return "", false
+	}
+	tmp_path := "build/tmp/tokens_input.fm"
+	if err := os.write_entire_file(tmp_path, transmute([]byte)source); err != nil {
+		fmt.eprintfln("formula: cannot write %s: %v", tmp_path, err)
+		return "", false
+	}
+	out_bytes: []byte
+	run({compiler_path, "tokens", tmp_path}, &out_bytes) or_return
+	resp: Token_Response
+	if err := json.unmarshal(out_bytes, &resp); err != nil {
+		fmt.eprintfln("formula: invalid JSON from formula tokens: %v", err)
+		return "", false
+	}
+	b := strings.builder_make()
+	cursor := 0
+	seen_hints := make(map[string]bool)
+	tokens := resp.tokens
+	for i := 0; i < len(tokens); i += 1 {
+		tok := tokens[i]
+		if tok.s < cursor || tok.e > len(source) || tok.e < tok.s {
+			continue
+		}
+		if tok.s > cursor {
+			strings.write_string(&b, html_escape(source[cursor:tok.s]))
+		}
+		raw := source[tok.s:tok.e]
+
+		// Cross-reference `mod.Sym` when highlighting reference signatures/examples.
+		if idx != nil && i + 2 < len(tokens) {
+			dot := tokens[i + 1]
+			sym := tokens[i + 2]
+			if dot.s == tok.e && sym.s == dot.e && dot.e <= len(source) && sym.e <= len(source) && source[dot.s:dot.e] == "." {
+				mod_name := raw
+				sym_name := source[sym.s:sym.e]
+				if target := symbol_resolve(idx, current_mod, fmt.tprintf("%s.%s", mod_name, sym_name)); target != nil {
+					mod_slug, has_mod := idx.modules[mod_name]
+					if has_mod {
+						fmt.sbprintf(&b, `<a class="ref-link" href="./%s.html">%s</a>`, mod_slug, html_escape(mod_name))
+					} else {
+						strings.write_string(&b, html_escape(mod_name))
+					}
+					strings.write_byte(&b, '.')
+					emit_ref_link(&b, target, sym_name, sym.k)
+					cursor = sym.e
+					i += 2
+					continue
+				}
+			}
+		}
+
+		// Cross-reference single symbol in current_mod / builtin (skip self name at start of signature).
+		if idx != nil && (tok.k == "ty" || tok.k == "fn" || tok.k == "ident") {
+			is_self := self_decl_name != "" && raw == self_decl_name && i == 0
+			if !is_self {
+				if target := symbol_resolve(idx, current_mod, raw); target != nil {
+					emit_ref_link(&b, target, raw, tok.k)
+					cursor = tok.e
+					continue
+				}
+			}
+		}
+
+		cls := token_css_class(tok.k)
+		hint_title := ""
+		hint_text := ""
+		has_hint := false
+		if add_hints {
+			hint_title, hint_text, has_hint = formula_standard_hint(tok.k, raw)
+			if has_hint {
+				key := hint_title != "" ? hint_title : raw
+				if seen_hints[key] {
+					has_hint = false
+				} else {
+					seen_hints[key] = true
+				}
+			}
+		}
+		if cls != "" || has_hint {
+			strings.write_string(&b, "<span")
+			if cls != "" {
+				fmt.sbprintf(&b, ` class="%s"`, cls)
+			}
+			if has_hint {
+				fmt.sbprintf(&b, ` data-hint="%s"`, html_escape(hint_text))
+				if hint_title != "" {
+					fmt.sbprintf(&b, ` data-hint-title="%s"`, html_escape(hint_title))
+				}
+			}
+			strings.write_byte(&b, '>')
+			strings.write_string(&b, html_escape(raw))
+			strings.write_string(&b, "</span>")
+		} else {
+			strings.write_string(&b, html_escape(raw))
+		}
+		cursor = tok.e
+	}
+	if cursor < len(source) {
+		strings.write_string(&b, html_escape(source[cursor:]))
+	}
+	return strings.to_string(b), true
+}
+
+token_css_class :: proc(kind: string) -> string {
+	switch kind {
+	case "kw":
+		return "tok-kw"
+	case "dir":
+		return "tok-dir"
+	case "ty":
+		return "tok-ty"
+	case "fn":
+		return "tok-fn"
+	case "lit":
+		return "tok-lit"
+	case "op":
+		return "tok-op"
+	case "cm":
+		return "tok-cm"
+	}
+	return ""
+}
+
+emit_ref_link :: proc(b: ^strings.Builder, target: ^Symbol_Entry, label: string, tok_kind := "") {
+	cls := token_css_class(tok_kind)
+	tip := target.first_sentence != "" ? target.first_sentence : target.signature
+	if cls != "" {
+		fmt.sbprintf(
+			b,
+			`<a class="ref-link %s" href="%s" data-hint="%s" data-hint-title="%s">%s</a>`,
+			cls,
+			target.url,
+			html_escape(tip),
+			html_escape(target.signature),
+			html_escape(label),
+		)
+	} else {
+		fmt.sbprintf(
+			b,
+			`<a class="ref-link" href="%s" data-hint="%s" data-hint-title="%s">%s</a>`,
+			target.url,
+			html_escape(tip),
+			html_escape(target.signature),
+			html_escape(label),
+		)
+	}
+}
+
+// Rewrites `<pre class="formula"><code>...</code></pre>` blocks in an HTML page using `formula tokens`.
+site_highlight_html :: proc(compiler_path, html: string) -> (result: string, ok: bool) {
+	open_tag :: `<pre class="formula"><code>`
+	close_tag :: `</code></pre>`
+	b := strings.builder_make()
+	at := 0
+	for {
+		rel := strings.index(html[at:], open_tag)
+		if rel < 0 {
+			strings.write_string(&b, html[at:])
+			break
+		}
+		start := at + rel
+		strings.write_string(&b, html[at:start])
+		body_start := start + len(open_tag)
+		end_rel := strings.index(html[body_start:], close_tag)
+		if end_rel < 0 {
+			fmt.eprintln("formula: unclosed <pre class=\"formula\"><code> block")
+			return "", false
+		}
+		body_end := body_start + end_rel
+		raw_code := html_unescape(html[body_start:body_end])
+		highlighted := formula_highlight_source(compiler_path, raw_code, nil, "", true) or_return
+		strings.write_string(&b, "<pre><code>")
+		strings.write_string(&b, highlighted)
+		strings.write_string(&b, "</code></pre>")
+		at = body_end + len(close_tag)
+	}
+	return strings.to_string(b), true
+}
+
+// Renders inline markdown text (backtick symbol refs -> clickable links + hover tooltips).
+docs_render_inline :: proc(text: string, idx: ^Symbol_Index, current_mod: string) -> string {
+	b := strings.builder_make()
+	at := 0
+	for at < len(text) {
+		rel := strings.index_byte(text[at:], '`')
+		if rel < 0 {
+			strings.write_string(&b, html_escape(text[at:]))
+			break
+		}
+		tick := at + rel
+		strings.write_string(&b, html_escape(text[at:tick]))
+		end_rel := strings.index_byte(text[tick + 1:], '`')
+		if end_rel < 0 {
+			strings.write_string(&b, html_escape(text[tick:]))
+			break
+		}
+		code_end := tick + 1 + end_rel
+		code := text[tick + 1:code_end]
+		if target := symbol_resolve(idx, current_mod, code); target != nil {
+			tip := target.first_sentence != "" ? target.first_sentence : target.signature
+			fmt.sbprintf(
+				&b,
+				`<a class="ref-link" href="%s" data-hint="%s" data-hint-title="%s"><code>%s</code></a>`,
+				target.url,
+				html_escape(tip),
+				html_escape(target.signature),
+				html_escape(code),
+			)
+		} else {
+			fmt.sbprintf(&b, "<code>%s</code>", html_escape(code))
+		}
+		at = code_end + 1
+	}
+	return strings.to_string(b)
+}
+
+// Renders a doc comment (paragraphs + fenced ```formula code blocks) into HTML.
+docs_render_markdown :: proc(compiler_path, doc: string, idx: ^Symbol_Index, current_mod: string) -> (html: string, ok: bool) {
+	if strings.trim_space(doc) == "" {
+		return "", true
+	}
+	lines := strings.split_lines(doc)
+	b := strings.builder_make()
+	para := strings.builder_make()
+	flush_para :: proc(b, para: ^strings.Builder, idx: ^Symbol_Index, current_mod: string) {
+		if strings.builder_len(para^) == 0 {
+			return
+		}
+		fmt.sbprintf(b, "<p>%s</p>\n", docs_render_inline(strings.to_string(para^), idx, current_mod))
+		strings.builder_reset(para)
+	}
+	i := 0
+	for i < len(lines) {
+		trimmed := strings.trim_space(lines[i])
+		if strings.has_prefix(trimmed, "```") {
+			flush_para(&b, &para, idx, current_mod)
+			lang := strings.trim_space(trimmed[3:])
+			i += 1
+			code_b := strings.builder_make()
+			for i < len(lines) && !strings.has_prefix(strings.trim_space(lines[i]), "```") {
+				if strings.builder_len(code_b) > 0 {
+					strings.write_byte(&code_b, '\n')
+				}
+				strings.write_string(&code_b, lines[i])
+				i += 1
+			}
+			if i < len(lines) {
+				i += 1
+			}
+			code := strings.to_string(code_b)
+			if lang == "formula" {
+				hl := formula_highlight_source(compiler_path, code, idx, current_mod, false) or_return
+				fmt.sbprintf(&b, "<pre><code>%s</code></pre>\n", hl)
+			} else {
+				fmt.sbprintf(&b, "<pre><code>%s</code></pre>\n", html_escape(code))
+			}
+		} else if trimmed == "" {
+			flush_para(&b, &para, idx, current_mod)
+			i += 1
+		} else {
+			if strings.builder_len(para) > 0 {
+				strings.write_byte(&para, ' ')
+			}
+			strings.write_string(&para, trimmed)
+			i += 1
+		}
+	}
+	flush_para(&b, &para, idx, current_mod)
+	return strings.to_string(b), true
+}
+
+ref_page_header :: proc(b: ^strings.Builder, title, desc, canonical_tail: string) {
+	fmt.sbprintf(b, `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>%s · Reference · Formula Programming Language</title>
+<meta name="description" content="%s">
+<meta name="theme-color" content="#f7f5ef">
+<link rel="canonical" href="https://formula.modus.systems/ref/%s">
+<link rel="icon" href="../logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../style.css">
+<script src="../hints.js" defer></script>
+<script src="../ref-search.js" defer></script>
+</head>
+<body>
+<main>
+<nav>
+<a href="../"><img src="../logo.svg" width="28" height="28" alt="formula"></a>
+<a href="../guide/">Guide</a>
+<a href="./" class="active">Reference</a>
+<a href="../notes/">Notes</a>
+<a href="https://github.com/sachahjkl/formula">GitHub</a>
+</nav>
+`, html_escape(title), html_escape(desc), canonical_tail)
+}
+
+ref_search_box :: proc(b: ^strings.Builder) {
+	strings.write_string(b, `<div class="ref-search">
+<input id="ref-search-input" type="search" placeholder="Search symbols and modules (press /)" aria-label="Search reference">
+<ul id="ref-search-results" class="ref-results"></ul>
+</div>
+`)
+}
+
+decl_kind_group :: proc(kind: string) -> int {
+	switch kind {
+	case "struct", "enum", "union", "bit_set", "distinct", "type":
+		return 0 // Types
+	case "const":
+		return 1 // Constants
+	case "var":
+		return 2 // Variables
+	case "proc", "proc_group":
+		return 3 // Procedures
+	case:
+		return 4 // Builtins
+	}
+}
+
+site_render_module_page :: proc(compiler_path: string, mod: Doc_Module, idx: ^Symbol_Index) -> (html: string, ok: bool) {
+	b := strings.builder_make()
+	first_doc := doc_first_sentence(mod.doc)
+	if first_doc == "" {
+		first_doc = fmt.tprintf("API reference for Formula module %s.", mod.path)
+	}
+	ref_page_header(&b, mod.path, first_doc, fmt.tprintf("%s.html", mod.slug))
+	ref_search_box(&b)
+	fmt.sbprintf(&b, "<h1>%s</h1>\n", html_escape(mod.path))
+	mod_md := docs_render_markdown(compiler_path, mod.doc, idx, mod.module) or_return
+	strings.write_string(&b, mod_md)
+
+	// Grouped TOC.
+	group_labels := [5]string{"Types", "Constants", "Variables", "Procedures", "Builtins"}
+	groups: [5][dynamic]Doc_Decl
+	for d in mod.declarations {
+		g := decl_kind_group(d.kind)
+		append(&groups[g], d)
+	}
+	if len(mod.declarations) > 0 {
+		strings.write_string(&b, "<div class=\"ref-toc\">\n")
+		for g := 0; g < 5; g += 1 {
+			if len(groups[g]) == 0 {
+				continue
+			}
+			fmt.sbprintf(&b, "<div class=\"ref-toc-group\"><span class=\"ref-toc-label\">%s:</span> ", group_labels[g])
+			for d in groups[g] {
+				fmt.sbprintf(&b, `<a href="#%s">%s</a> `, html_escape(d.name), html_escape(d.name))
+			}
+			strings.write_string(&b, "</div>\n")
+		}
+		strings.write_string(&b, "</div>\n")
+	}
+
+	// Render declarations grouped cleanly in TOC order.
+	for g := 0; g < 5; g += 1 {
+		if len(groups[g]) == 0 {
+			continue
+		}
+		fmt.sbprintf(&b, "<h2>%s</h2>\n", group_labels[g])
+		for d in groups[g] {
+			fmt.sbprintf(&b, "<section class=\"decl\" id=\"%s\">\n", html_escape(d.name))
+			strings.write_string(&b, "<div class=\"decl-head\">\n")
+			fmt.sbprintf(&b, "<h3><a href=\"#%s\">%s</a></h3>\n", html_escape(d.name), html_escape(d.name))
+			fmt.sbprintf(&b, "<span class=\"decl-kind\">%s</span>\n", html_escape(d.kind))
+			if d.file != "" && !strings.has_prefix(d.file, "base:") {
+				fmt.sbprintf(&b, "<a class=\"decl-src\" href=\"%s/%s#L%d\">%s:%d</a>\n", GITHUB_BLOB, d.file, d.line, html_escape(filepath.base(d.file)), d.line)
+			}
+			strings.write_string(&b, "</div>\n")
+
+			// Highlighted signature with clickable cross-references.
+			sig_hl := formula_highlight_source(compiler_path, d.signature, idx, mod.module, false, d.name) or_return
+			fmt.sbprintf(&b, "<pre class=\"decl-sig\"><code>%s</code></pre>\n", sig_hl)
+
+			// Metadata line (layout, interfaces, where clauses, attributes).
+			meta := strings.builder_make()
+			if d.kind == "struct" && !d.polymorphic {
+				fmt.sbprintf(&meta, "Size: %d bytes, alignment: %d bytes", d.size, d.align)
+				if d.packed {
+					strings.write_string(&meta, ", #packed")
+				}
+				if d.raw_union {
+					strings.write_string(&meta, ", #raw_union")
+				}
+			} else if d.kind == "enum" && d.backing != "" {
+				fmt.sbprintf(&meta, "Backing type: <code>%s</code> (%d bytes)", html_escape(d.backing), d.size)
+			} else if d.kind == "union" && !d.polymorphic && d.size > 0 {
+				fmt.sbprintf(&meta, "Size: %d bytes, alignment: %d bytes", d.size, d.align)
+			}
+			for iface in d.interfaces {
+				if strings.builder_len(meta) > 0 {
+					strings.write_string(&meta, " &middot; ")
+				}
+				fmt.sbprintf(&meta, "Constraint: <code>$%s/interface %s</code>", html_escape(iface.param), html_escape(iface.iface))
+			}
+			for wc in d.where_clauses {
+				if strings.builder_len(meta) > 0 {
+					strings.write_string(&meta, " &middot; ")
+				}
+				fmt.sbprintf(&meta, "<code>where %s</code>", html_escape(wc))
+			}
+			for attr in d.attributes {
+				if strings.builder_len(meta) > 0 {
+					strings.write_string(&meta, " &middot; ")
+				}
+				fmt.sbprintf(&meta, "<code>%s</code>", html_escape(attr))
+			}
+			if strings.builder_len(meta) > 0 {
+				fmt.sbprintf(&b, "<p class=\"decl-meta\">%s</p>\n", strings.to_string(meta))
+			}
+
+			// Doc comment.
+			if strings.trim_space(d.doc) != "" {
+				dmd := docs_render_markdown(compiler_path, d.doc, idx, mod.module) or_return
+				strings.write_string(&b, dmd)
+			}
+
+			// Struct field layout table.
+			if d.kind == "struct" && len(d.fields) > 0 {
+				strings.write_string(&b, "<div class=\"table-wrap\"><table><thead><tr><th>Field</th><th>Type</th>")
+				if !d.polymorphic {
+					strings.write_string(&b, "<th class=\"num\">Offset</th><th class=\"num\">Size</th>")
+				}
+				strings.write_string(&b, "<th>Notes</th></tr></thead><tbody>\n")
+				for f in d.fields {
+					type_hl := formula_highlight_source(compiler_path, f.type, idx, mod.module, false) or_return
+					name_prefix := f.is_using ? "using " : ""
+					fmt.sbprintf(&b, "<tr><td><code>%s%s</code></td><td><code>%s</code></td>", name_prefix, html_escape(f.name), type_hl)
+					if !d.polymorphic {
+						fmt.sbprintf(&b, "<td class=\"num\">%d</td><td class=\"num\">%d</td>", f.offset, f.size)
+					}
+					fmt.sbprintf(&b, "<td>%s</td></tr>\n", docs_render_inline(f.doc, idx, mod.module))
+				}
+				strings.write_string(&b, "</tbody></table></div>\n")
+			}
+
+			// Enum members table.
+			if d.kind == "enum" && len(d.members) > 0 {
+				strings.write_string(&b, "<div class=\"table-wrap\"><table><thead><tr><th>Member</th><th class=\"num\">Value</th><th>Notes</th></tr></thead><tbody>\n")
+				for m in d.members {
+					fmt.sbprintf(&b, "<tr><td><code>%s</code></td><td class=\"num\">%d</td><td>%s</td></tr>\n", html_escape(m.name), m.value, docs_render_inline(m.doc, idx, mod.module))
+				}
+				strings.write_string(&b, "</tbody></table></div>\n")
+			}
+
+			// Union variants table.
+			if d.kind == "union" && len(d.variants) > 0 {
+				strings.write_string(&b, "<div class=\"table-wrap\"><table><thead><tr><th>Variant</th><th>Notes</th></tr></thead><tbody>\n")
+				for v in d.variants {
+					v_hl := formula_highlight_source(compiler_path, v.type, idx, mod.module, false) or_return
+					fmt.sbprintf(&b, "<tr><td><code>%s</code></td><td>%s</td></tr>\n", v_hl, docs_render_inline(v.doc, idx, mod.module))
+				}
+				strings.write_string(&b, "</tbody></table></div>\n")
+			}
+
+			// Reverse references ("Taken by", "Returned by", "Used in").
+			qual := fmt.tprintf("%s.%s", mod.module, d.name)
+			if entry, found := idx.by_qualified[qual]; found {
+				emit_reverse_refs(&b, "Taken by", entry.taken_by[:])
+				emit_reverse_refs(&b, "Returned by", entry.returned_by[:])
+				emit_reverse_refs(&b, "Used in", entry.used_in[:])
+			}
+			strings.write_string(&b, "</section>\n")
+		}
+	}
+
+	strings.write_string(&b, `<div class="pager">
+<a href="./">&larr; All modules</a>
+<a href="../guide/">Guide &rarr;</a>
+</div>
+</main>
+</body>
+</html>
+`)
+	return strings.to_string(b), true
+}
+
+emit_reverse_refs :: proc(b: ^strings.Builder, label: string, targets: []Ref_Target) {
+	if len(targets) == 0 {
+		return
+	}
+	fmt.sbprintf(b, "<p class=\"decl-refs\"><em>%s:</em> ", label)
+	for t, i in targets {
+		if i > 0 {
+			strings.write_string(b, ", ")
+		}
+		tip := t.first_sentence != "" ? t.first_sentence : t.signature
+		fmt.sbprintf(
+			b,
+			`<a class="ref-link" href="%s" data-hint="%s" data-hint-title="%s">%s</a>`,
+			t.url,
+			html_escape(tip),
+			html_escape(t.signature),
+			html_escape(t.label),
+		)
+	}
+	strings.write_string(b, "</p>\n")
+}
+
+site_render_ref_index :: proc(modules: []Doc_Module) -> string {
+	b := strings.builder_make()
+	ref_page_header(&b, "Modules", "Compiler-generated reference for Formula built-in and standard library modules.", "")
+	strings.write_string(&b, "<h1>Reference</h1>\n")
+	strings.write_string(&b, "<p>Generated directly from the compiler front end (<code>formula docs</code>) and lexer (<code>formula tokens</code>). Hover any linked symbol for its signature and summary.</p>\n")
+	ref_search_box(&b)
+
+	// Built-in modules.
+	strings.write_string(&b, "<h2>Built-in modules</h2>\n<ul class=\"note-list\">\n")
+	for mod in modules {
+		if !strings.has_prefix(mod.path, "base:") {
+			continue
+		}
+		fmt.sbprintf(&b, "<li><a class=\"note-title\" href=\"./%s.html\">%s</a>", mod.slug, html_escape(mod.path))
+		fmt.sbprintf(&b, "<p class=\"note-desc\">%s</p></li>\n", html_escape(doc_first_sentence(mod.doc)))
+	}
+	strings.write_string(&b, "</ul>\n")
+
+	// Library modules.
+	strings.write_string(&b, "<h2>Library modules</h2>\n<ul class=\"note-list\">\n")
+	for mod in modules {
+		if strings.has_prefix(mod.path, "base:") {
+			continue
+		}
+		fmt.sbprintf(&b, "<li><a class=\"note-title\" href=\"./%s.html\">%s</a>", mod.slug, html_escape(mod.path))
+		fmt.sbprintf(&b, "<p class=\"note-desc\">%s</p></li>\n", html_escape(doc_first_sentence(mod.doc)))
+	}
+	strings.write_string(&b, "</ul>\n")
+
+	strings.write_string(&b, `<div class="pager">
+<a href="../guide/">&larr; Guide</a>
+<a href="../notes/">Notes &rarr;</a>
+</div>
+</main>
+</body>
+</html>
+`)
+	return strings.to_string(b)
+}
+
+Search_Item :: struct {
+	label:     string,
+	name:      string,
+	module:    string,
+	kind:      string,
+	signature: string,
+	doc:       string,
+	url:       string,
+}
+
+site_render_search_index :: proc(modules: []Doc_Module) -> (data: []byte, ok: bool) {
+	items := make([dynamic]Search_Item)
+	for mod in modules {
+		append(&items, Search_Item{
+			label     = mod.path,
+			name      = mod.module,
+			module    = mod.path,
+			kind      = "module",
+			signature = fmt.tprintf("module %s", mod.module),
+			doc       = doc_first_sentence(mod.doc),
+			url       = fmt.tprintf("./%s.html", mod.slug),
+		})
+		for d in mod.declarations {
+			append(&items, Search_Item{
+				label     = fmt.tprintf("%s.%s", mod.module, d.name),
+				name      = d.name,
+				module    = mod.path,
+				kind      = d.kind,
+				signature = d.signature,
+				doc       = doc_first_sentence(d.doc),
+				url       = fmt.tprintf("./%s.html#%s", mod.slug, d.name),
+			})
+		}
+	}
+	out, err := json.marshal(items[:])
+	if err != nil {
+		fmt.eprintfln("formula: cannot marshal search-index.json: %v", err)
+		return nil, false
+	}
+	return out, true
+}
+
+// Verifies every internal relative href (and #anchor) across generated reference pages.
+site_verify_links :: proc(ref_dir: string) -> bool {
+	entries := entries_sorted(ref_dir) or_return
+	anchors := make(map[string]map[string]bool)
+	contents := make(map[string]string)
+
+	for entry in entries {
+		if entry.type != .Regular || !strings.has_suffix(entry.name, ".html") {
+			continue
+		}
+		path := fmt.tprintf("%s/%s", ref_dir, entry.name)
+		raw, err := os.read_entire_file(path, context.allocator)
+		if err != nil {
+			fmt.eprintfln("formula: cannot read %s: %v", path, err)
+			return false
+		}
+		text := string(raw)
+		contents[entry.name] = text
+		ids := make(map[string]bool)
+		at := 0
+		for {
+			rel := strings.index(text[at:], `id="`)
+			if rel < 0 {
+				break
+			}
+			s := at + rel + 4
+			e := strings.index_byte(text[s:], '"')
+			if e < 0 {
+				break
+			}
+			ids[text[s:s + e]] = true
+			at = s + e + 1
+		}
+		anchors[entry.name] = ids
+	}
+
+	ok := true
+	for name, text in contents {
+		at := 0
+		for {
+			rel := strings.index(text[at:], `href="`)
+			if rel < 0 {
+				break
+			}
+			s := at + rel + 6
+			e := strings.index_byte(text[s:], '"')
+			if e < 0 {
+				break
+			}
+			href := text[s:s + e]
+			at = s + e + 1
+			if strings.has_prefix(href, "http://") || strings.has_prefix(href, "https://") {
+				continue
+			}
+			target_file := name
+			target_anchor := ""
+			if hash := strings.index_byte(href, '#'); hash >= 0 {
+				file_part := href[:hash]
+				target_anchor = href[hash + 1:]
+				if file_part != "" {
+					target_file = strings.trim_prefix(file_part, "./")
+				}
+			} else {
+				target_file = strings.trim_prefix(href, "./")
+			}
+			if target_file == "" || strings.has_suffix(target_file, "/") {
+				check_path, _ := filepath.clean(fmt.tprintf("%s/%sindex.html", ref_dir, target_file))
+				if !os.exists(check_path) {
+					fmt.eprintfln("formula: broken link in %s/%s: %s (missing %s)", ref_dir, name, href, check_path)
+					ok = false
+				}
+				continue
+			}
+			if strings.has_prefix(target_file, "../") {
+				check_path, _ := filepath.clean(fmt.tprintf("%s/%s", ref_dir, target_file))
+				if !os.exists(check_path) {
+					fmt.eprintfln("formula: broken link in %s/%s: %s (missing %s)", ref_dir, name, href, check_path)
+					ok = false
+				}
+				continue
+			}
+			target_path := fmt.tprintf("%s/%s", ref_dir, target_file)
+			if !os.exists(target_path) {
+				fmt.eprintfln("formula: broken link in %s/%s: %s (missing %s)", ref_dir, name, href, target_path)
+				ok = false
+				continue
+			}
+			if target_anchor != "" {
+				if ids, has_file := anchors[target_file]; !has_file || !ids[target_anchor] {
+					fmt.eprintfln("formula: broken anchor in %s/%s: %s", ref_dir, name, href)
+					ok = false
+				}
+			}
+		}
+	}
+	return ok
+}
+
+site_generate_reference :: proc(compiler_path: string) -> bool {
+	ref_dir := fmt.tprintf("%s/ref", SITE_OUTPUT)
+	if err := os.make_directory_all(ref_dir); err != nil && err != .Exist {
+		fmt.eprintfln("formula: cannot create %s: %v", ref_dir, err)
+		return false
+	}
+	modules := docs_collect_modules(compiler_path) or_return
+	idx := docs_build_index(modules)
+	index_html := site_render_ref_index(modules)
+	if err := os.write_entire_file(fmt.tprintf("%s/index.html", ref_dir), transmute([]byte)index_html); err != nil {
+		fmt.eprintfln("formula: cannot write %s/index.html: %v", ref_dir, err)
+		return false
+	}
+	for mod in modules {
+		page_html := site_render_module_page(compiler_path, mod, &idx) or_return
+		out_path := fmt.tprintf("%s/%s.html", ref_dir, mod.slug)
+		if err := os.write_entire_file(out_path, transmute([]byte)page_html); err != nil {
+			fmt.eprintfln("formula: cannot write %s: %v", out_path, err)
+			return false
+		}
+	}
+	search_json := site_render_search_index(modules) or_return
+	if err := os.write_entire_file(fmt.tprintf("%s/search-index.json", ref_dir), search_json); err != nil {
+		fmt.eprintfln("formula: cannot write %s/search-index.json: %v", ref_dir, err)
+		return false
+	}
+	return site_verify_links(ref_dir)
+}
+
+// Extracts all fenced ```formula code blocks from a doc comment.
+docs_extract_examples :: proc(doc: string, out: ^[dynamic]string) {
+	lines := strings.split_lines(doc)
+	i := 0
+	for i < len(lines) {
+		trimmed := strings.trim_space(lines[i])
+		if strings.has_prefix(trimmed, "```formula") {
+			i += 1
+			b := strings.builder_make()
+			for i < len(lines) && !strings.has_prefix(strings.trim_space(lines[i]), "```") {
+				if strings.builder_len(b) > 0 {
+					strings.write_byte(&b, '\n')
+				}
+				strings.write_string(&b, lines[i])
+				i += 1
+			}
+			append(out, strings.to_string(b))
+		}
+		i += 1
+	}
+}
+
+is_ident_char :: proc(c: byte) -> bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+is_upper_ident :: proc(s: string) -> bool {
+	if len(s) < 2 || s[0] < 'A' || s[0] > 'Z' {
+		return false
+	}
+	for i := 1; i < len(s); i += 1 {
+		if !is_ident_char(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+docs_check_inline_refs :: proc(where_label, doc: string, idx: ^Symbol_Index, current_mod: string) -> bool {
+	if doc == "" {
+		return true
+	}
+	lines := strings.split_lines(doc)
+	in_fence := false
+	ok := true
+	for line in lines {
+		trimmed := strings.trim_space(line)
+		if strings.has_prefix(trimmed, "```") {
+			in_fence = !in_fence
+			continue
+		}
+		if in_fence {
+			continue
+		}
+		at := 0
+		for at < len(line) {
+			rel := strings.index_byte(line[at:], '`')
+			if rel < 0 {
+				break
+			}
+			tick := at + rel
+			end_rel := strings.index_byte(line[tick + 1:], '`')
+			if end_rel < 0 {
+				break
+			}
+			code := line[tick + 1:tick + 1 + end_rel]
+			at = tick + 1 + end_rel + 1
+			// Explicit `mod.Sym` where `mod` is a documented module must resolve.
+			if dot := strings.index_byte(code, '.'); dot > 0 && dot + 1 < len(code) {
+				mod_part := code[:dot]
+				sym_part := code[dot + 1:]
+				if _, known_mod := idx.modules[mod_part]; known_mod {
+					all_ident := true
+					for k := 0; k < len(sym_part); k += 1 {
+						if !is_ident_char(sym_part[k]) {
+							all_ident = false
+						}
+					}
+					if all_ident && symbol_resolve(idx, current_mod, code) == nil {
+						fmt.eprintfln("formula: %s: unresolved symbol reference `%s`", where_label, code)
+						ok = false
+					}
+				}
+			} else if is_upper_ident(code) && code != "Context" {
+				if symbol_resolve(idx, current_mod, code) == nil {
+					fmt.eprintfln("formula: %s: unresolved symbol reference `%s`", where_label, code)
+					ok = false
+				}
+			}
+		}
+	}
+	return ok
+}
+
+// Verifies dual-compiler JSON determinism (`docs` and `tokens`), executes all fenced
+// ```formula doc examples, checks doc symbol references, and builds + link-checks the site.
+docs_verify :: proc() -> bool {
+	targets := docs_discover_targets() or_return
+	// 1. Dual-compiler byte equality for `formula tokens` and `formula docs`.
+	{
+		a_state, a_out := command_to_file({"build/clang/formula", "tokens", "library/elf/elf.fm"}, "build/clang/tokens-output") or_return
+		b_state, b_out := command_to_file({"build/chibicc/formula", "tokens", "library/elf/elf.fm"}, "build/chibicc/tokens-output") or_return
+		if a_state.exit_code != 0 || b_state.exit_code != 0 {
+			fmt.eprintln("formula: formula tokens failed")
+			return false
+		}
+		outputs_same("library/elf/elf.fm", "tokens JSON of clang and chibicc", a_out, b_out) or_return
+	}
+	for target in targets {
+		a_cmd: [dynamic]string
+		b_cmd: [dynamic]string
+		append(&a_cmd, "build/clang/formula")
+		append(&b_cmd, "build/chibicc/formula")
+		if os.exists(MODUS_FOLDER) {
+			coll := fmt.tprintf("modus=%s/library/modus", MODUS_FOLDER)
+			append(&a_cmd, "--collection", coll)
+			append(&b_cmd, "--collection", coll)
+		}
+		append(&a_cmd, "docs", target)
+		append(&b_cmd, "docs", target)
+		a_state, a_out := command_to_file(a_cmd[:], "build/clang/docs-output") or_return
+		b_state, b_out := command_to_file(b_cmd[:], "build/chibicc/docs-output") or_return
+		if a_state.exit_code != 0 || b_state.exit_code != 0 {
+			fmt.eprintfln("formula: formula docs %s failed (clang=%d, chibicc=%d)", target, a_state.exit_code, b_state.exit_code)
+			return false
+		}
+		outputs_same(target, "docs JSON of clang and chibicc", a_out, b_out) or_return
+	}
+
+	// 2. Collect modules and check symbol references + run all fenced ```formula doc examples.
+	modules := docs_collect_modules("build/clang/formula") or_return
+	idx := docs_build_index(modules)
+	if err := os.make_directory_all("build/tmp"); err != nil && err != .Exist {
+		fmt.eprintfln("formula: cannot create build/tmp: %v", err)
+		return false
+	}
+	example_count := 0
+	for mod in modules {
+		docs_check_inline_refs(mod.path, mod.doc, &idx, mod.module) or_return
+		examples: [dynamic]string
+		docs_extract_examples(mod.doc, &examples)
+		for d in mod.declarations {
+			label := fmt.tprintf("%s.%s", mod.path, d.name)
+			docs_check_inline_refs(label, d.doc, &idx, mod.module) or_return
+			docs_extract_examples(d.doc, &examples)
+			for f in d.fields {
+				docs_check_inline_refs(fmt.tprintf("%s.%s", label, f.name), f.doc, &idx, mod.module) or_return
+			}
+			for m in d.members {
+				docs_check_inline_refs(fmt.tprintf("%s.%s", label, m.name), m.doc, &idx, mod.module) or_return
+			}
+		}
+		for ex in examples {
+			example_count += 1
+			ex_path := fmt.tprintf("build/tmp/doc_example_%d.fm", example_count)
+			src := ex
+			if !strings.has_prefix(strings.trim_space(src), "module ") {
+				src = fmt.tprintf("module _doc_example\n\n%s\n", src)
+			}
+			if err := os.write_entire_file(ex_path, transmute([]byte)src); err != nil {
+				fmt.eprintfln("formula: cannot write %s: %v", ex_path, err)
+				return false
+			}
+			cmd: [dynamic]string
+			append(&cmd, "build/clang/formula")
+			if os.exists(MODUS_FOLDER) {
+				append(&cmd, "--collection", fmt.tprintf("modus=%s/library/modus", MODUS_FOLDER))
+			}
+			append(&cmd, "run", ex_path)
+			run_out: []byte
+			run(cmd[:], &run_out) or_return
+		}
+	}
+	if example_count == 0 {
+		fmt.eprintln("formula: expected at least one runnable ```formula doc example")
+		return false
+	}
+	// 3. Build the full static site (syntax highlighting + reference pages + internal link check).
+	return site()
+}
