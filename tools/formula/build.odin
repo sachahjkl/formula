@@ -169,7 +169,8 @@ outputs_same :: proc(path, what: string, a, b: []byte) -> bool {
 
 // Runs a command with its output and its diagnostics in one file, then reads it.
 command_to_file :: proc(command: []string, output_path: string) -> (state: os.Process_State, output: []byte, ok: bool) {
-	file, create_error := os.create(output_path)
+	// .Inheritable is required on Windows so child processes receive valid stdout/stderr handles.
+	file, create_error := os.open(output_path, {.Read, .Write, .Create, .Trunc, .Inheritable}, os.Permissions_Default_File)
 	if create_error != nil {
 		fmt.eprintfln("formula: cannot create %s: %v", output_path, create_error)
 		return
