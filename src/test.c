@@ -50,6 +50,7 @@ typedef struct Test_File {
     Output *report;
     Text path;
     Text folder;
+    const Collections *collections;
     u32 failures;
 } Test_File;
 
@@ -150,11 +151,19 @@ static void test_file(Test_File *t, Arena *arena, Text text) {
     // The programs live in the arena: a Program holds the tables of 65,536
     // files, and two of them on the stack passed it in the -O2 build.
     Program *program = ARENA_PUSH_ARRAY(arena, Program, 1);
-    // The folder of the tests is the collection "tests", for the imports.
+    // The folder of the tests is the collection "tests", plus the compiler's
+    // collections (including the built-in "formula" standard library).
     Compile_Options options = {0};
     options.collections.names[0] = TEXT("tests");
     options.collections.paths[0] = t->folder;
     options.collections.count = 1;
+    if (t->collections != NULL) {
+        for (u32 i = 0; i < t->collections->count && options.collections.count < COLLECTION_MOST; i++) {
+            options.collections.names[options.collections.count] = t->collections->names[i];
+            options.collections.paths[options.collections.count] = t->collections->paths[i];
+            options.collections.count++;
+        }
+    }
     bool compiled = compile(arena, t->path, &options, diagnostics, program);
     Text said = {diagnostics->bytes, diagnostics->count};
 
@@ -231,10 +240,10 @@ static bool has_formula_extension(Text path) {
     return result;
 }
 
-static bool test_run_single(Output *report, Text path) {
+static bool test_run_single(Output *report, Text path, const Collections *collections) {
     Arena arena;
     if (!arena_create(&arena, (u64)1 << 34)) fault_stop(__FILE__, __LINE__, "the system refused to reserve memory");
-    Test_File t = {report, path, parent_folder_of(path), 0};
+    Test_File t = {report, path, parent_folder_of(path), collections, 0};
     Text text;
     if (!system_file_read(&arena, t.path, &text)) {
         failure(&t, TEXT("(file)"), "cannot read the file");
@@ -247,14 +256,14 @@ static bool test_run_single(Output *report, Text path) {
     return passed;
 }
 
-int test_run(Text target, Output_Format format) {
+int test_run(Text target, Output_Format format, const Collections *collections) {
     Output report = {.stream = SYSTEM_OUT};
     output_format_select(&report, format);
     Arena names_arena;
     Arena arena;
     int result = 1;
     if (has_formula_extension(target)) {
-        bool passed = test_run_single(&report, target);
+        bool passed = test_run_single(&report, target, collections);
         output_style_begin(&report, passed ? OUTPUT_SUCCESS : OUTPUT_ERROR);
         output_u64(&report, passed ? 1 : 0);
         output_c(&report, " of 1 test files pass");
@@ -287,7 +296,7 @@ int test_run(Text target, Output_Format format) {
                 memcpy(path_bytes, target.bytes, target.count);
                 path_bytes[target.count] = '/';
                 memcpy(path_bytes + target.count + 1, name.bytes, name.count);
-                Test_File t = {&report, (Text){path_bytes, target.count + 1 + name.count}, target, 0};
+                Test_File t = {&report, (Text){path_bytes, target.count + 1 + name.count}, target, collections, 0};
                 Text text;
                 files++;
                 if (!system_file_read(&arena, t.path, &text)) {

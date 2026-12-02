@@ -249,9 +249,17 @@ Built-in packages (`base:`):
 Standard library packages (`formula:` / `library/`):
 
 - `formula:canvas`: [https://formula.modus.systems/ref/canvas.html](https://formula.modus.systems/ref/canvas.html)
+- `formula:collections`: [https://formula.modus.systems/ref/collections.html](https://formula.modus.systems/ref/collections.html)
 - `formula:elf`: [https://formula.modus.systems/ref/elf.html](https://formula.modus.systems/ref/elf.html)
 - `formula:elf_wrapper`: [https://formula.modus.systems/ref/elf_wrapper.html](https://formula.modus.systems/ref/elf_wrapper.html)
+- `formula:hash`: [https://formula.modus.systems/ref/hash.html](https://formula.modus.systems/ref/hash.html)
 - `formula:linux`: [https://formula.modus.systems/ref/linux.html](https://formula.modus.systems/ref/linux.html)
+- `formula:math`: [https://formula.modus.systems/ref/math.html](https://formula.modus.systems/ref/math.html)
+- `formula:memory`: [https://formula.modus.systems/ref/memory.html](https://formula.modus.systems/ref/memory.html)
 - `formula:module_image`: [https://formula.modus.systems/ref/module_image.html](https://formula.modus.systems/ref/module_image.html)
+- `formula:os`: [https://formula.modus.systems/ref/os.html](https://formula.modus.systems/ref/os.html)
+- `formula:output`: [https://formula.modus.systems/ref/output.html](https://formula.modus.systems/ref/output.html)
 - `formula:pe`: [https://formula.modus.systems/ref/pe.html](https://formula.modus.systems/ref/pe.html)
+- `formula:sort`: [https://formula.modus.systems/ref/sort.html](https://formula.modus.systems/ref/sort.html)
+- `formula:strings`: [https://formula.modus.systems/ref/strings.html](https://formula.modus.systems/ref/strings.html)
 - `formula:windows`: [https://formula.modus.systems/ref/windows.html](https://formula.modus.systems/ref/windows.html)

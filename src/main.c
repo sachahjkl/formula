@@ -2,7 +2,7 @@
 #include "runner.h"
 #include "system.h"
 
-int test_run(Text target, Output_Format format);
+int test_run(Text target, Output_Format format, const Collections *collections);
 void ir_print(Arena *arena, Program *program, u32 procedure, Output *out);
 int command_tokens(Arena *arena, int count, Text *arguments, Output *out, Output *err);
 int command_docs(Arena *arena, const Compile_Options *base_options, int count, Text *arguments, Output *out, Output *err);
@@ -398,7 +398,7 @@ int formula_main(int argument_count, char **argument_values) {
         } else if (count < 1 || !options_ok) {
             result = usage(&standard_error, 2);
         } else if (text_equal(arguments[0], TEXT("test")) && count == 2) {
-            result = test_run(arguments[1], standard_output.format);
+            result = test_run(arguments[1], standard_output.format, &command_options.collections);
         } else if (text_equal(arguments[0], TEXT("run"))) {
             result = command_run(&arena, count - 1, arguments + 1);
         } else if (text_equal(arguments[0], TEXT("measure"))) {

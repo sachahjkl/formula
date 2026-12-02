@@ -59,6 +59,7 @@ efi_test :: proc() -> bool {
 	efi_headers_check(release, "examples/efi_hello/hello.efi of the release mode") or_return
 	windows_pe_test() or_return
 	visualiser_test() or_return
+	stdlib_os_test() or_return
 	when ODIN_OS == .Windows {
 		return true
 	} else {
@@ -194,6 +195,28 @@ visualiser_test :: proc() -> bool {
 	if ext_state.exit_code != 0 || string(ext_output) != "visualiser live headless ok\n" {
 		fmt.eprintfln("formula: live visualiser with external TARGET gave exit %d and output %q", ext_state.exit_code, string(ext_output))
 		return false
+	}
+	return true
+}
+
+// Verifies the cross-platform `formula:os` standard library module live inside
+// `--impure` `#run` on both Linux (clang + chibicc) and Windows (clang).
+stdlib_os_test :: proc() -> bool {
+	when ODIN_OS == .Windows {
+		state, output := command_to_file({compiler_path_for("clang"), "build", "--impure", "examples/stdlib_os/build.fm"}, "build/clang/stdlib-os-output") or_return
+		if state.exit_code != 0 || string(output) != "stdlib os smoke ok\n" {
+			fmt.eprintfln("formula: stdlib_os smoke on Windows gave exit %d and output %q", state.exit_code, string(output))
+			return false
+		}
+	} else {
+		for compiler in Compiler {
+			name := COMPILER_NAMES[compiler]
+			state, output := command_to_file({compiler_path_for(name), "build", "--impure", "examples/stdlib_os/build.fm"}, fmt.tprintf("build/%s/stdlib-os-output", name)) or_return
+			if state.exit_code != 0 || string(output) != "stdlib os smoke ok\n" {
+				fmt.eprintfln("formula: stdlib_os smoke by %s gave exit %d and output %q", name, state.exit_code, string(output))
+				return false
+			}
+		}
 	}
 	return true
 }
