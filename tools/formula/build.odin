@@ -268,8 +268,8 @@ test :: proc(release: bool) -> bool {
 		// first. The two compilers, then 1 thread vs 16 threads in a shuffled order.
 		release_outputs: [Compiler][]byte
 		when ODIN_OS == .Windows {
-			state, output := run_to_file(.Clang, path, true) or_return
-			release_outputs[.Clang] = transmute([]byte)fmt.tprintf("%d\n%s", state.exit_code, string(output))
+			rel_state, rel_output := run_to_file(.Clang, path, true) or_return
+			release_outputs[.Clang] = transmute([]byte)fmt.tprintf("%d\n%s", rel_state.exit_code, string(rel_output))
 		} else {
 			for compiler in Compiler {
 				state, output := run_to_file(compiler, path, true) or_return
