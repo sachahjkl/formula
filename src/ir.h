@@ -95,6 +95,8 @@ typedef enum Ir_Op {
     IR_VECTOR_BROADCAST, // a: a scalar; c: its type; the vector with the scalar in each lane.
                       // The release mode only
     IR_VECTOR_PAIR,   // a, b: two f64; the vector of a in lane 0 and b in lane 1. The release mode only
+    IR_ROTATE,        // a rotated right by b, a constant from 1 to c - 1; c: the width in bits, 32
+                      // or 64. The release mode only
 } Ir_Op;
 
 // The operations of IR_VECTOR on each lane.
@@ -216,10 +218,12 @@ void invariants_hoist(Ir *ir, Program *program);
 void compares_sink(Ir *ir);
 // The additions of a constant to the address of a load or a store become its
 // displacement, which the backend writes in the instruction.
+void rotations_fold(Ir *ir);
+void dead_values_remove(Ir *ir);
 void addresses_fold(Ir *ir);
 // A load takes the value of an earlier load or store of the same address
 // that dominates it, when nothing on a path between may write the address.
-void loads_forward(Ir *ir);
+void loads_forward(Ir *ir, Program *program);
 // The counted loops whose body works element by element on arrays get a
 // loop of SSE2 vectors before the scalar loop, which runs the rest.
 void loops_vectorize(Ir *ir);

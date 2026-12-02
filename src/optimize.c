@@ -594,10 +594,16 @@ static bool branches_convert(Ir *ir) {
         u32 index[2] = {predecessor_index(ir, join, from[0]), predecessor_index(ir, join, from[1])};
         U32_Array *phis = &ir->block_instructions[join];
         bool integers = index[0] < ir->block_predecessors[join].count && index[1] < ir->block_predecessors[join].count;
+        u32 join_phis = 0;
         for (u32 k = 0; k < phis->count && integers && ir->ops[phis->items[k]] == IR_PHI; k++) {
             if (is_float((Ir_Type)ir->types[phis->items[k]])) integers = false;
+            join_phis++;
         }
-        if (!integers) continue;
+        // Each phi costs a select and keeps both of its values live: past
+        // two, the branch costs less unless it mispredicts. The state of a
+        // tokenizer (in a word or not) changes three values on a branch that
+        // the processor predicts well.
+        if (!integers || join_phis > 2) continue;
         // The instructions of the arms move before the branch, then a select
         // for each phi, then the branch becomes a jump to the join.
         U32_Array *list = &ir->block_instructions[block];
@@ -654,8 +660,11 @@ static bool branches_convert(Ir *ir) {
 static u32 operands_of(Ir *ir, u32 v, u32 *out, u32 most) {
     Ir_Op op = (Ir_Op)ir->ops[v];
     u32 count = 0;
-    bool a_value = op != IR_CALL && op != IR_JUMP && op != IR_PARAMETER && op != IR_HOST;
-    bool b_value = op != IR_BRANCH && op != IR_RESULT && op != IR_RETURN && op != IR_JUMP && op != IR_PARAMETER;
+    // The size and the alignment of a slot, the section and the offset of
+    // data, and a procedure are numbers, not values.
+    bool numbers = op == IR_SLOT || op == IR_DATA || op == IR_PROCEDURE || op == IR_CONSTANT;
+    bool a_value = op != IR_CALL && op != IR_JUMP && op != IR_PARAMETER && op != IR_HOST && !numbers;
+    bool b_value = op != IR_BRANCH && op != IR_RESULT && op != IR_RETURN && op != IR_JUMP && op != IR_PARAMETER && op != IR_LOAD && !numbers;
     if (a_value && ir->a[v] != IR_NO_VALUE && ir->a[v] < ir->count) out[count++] = operand(ir, ir->a[v]);
     if (b_value && ir->b[v] != IR_NO_VALUE && ir->b[v] < ir->count) out[count++] = operand(ir, ir->b[v]);
     bool c_value = op == IR_SELECT || op == IR_ATOMIC || op == IR_VECTOR || op == IR_MOVE || op == IR_X86 || op == IR_LOAD || op == IR_STORE ||
@@ -1414,6 +1423,48 @@ void constants_hoist(Ir *ir) {
     }
 }
 
+// The last removal of the values that nothing uses: the passes after the
+// rounds leave some (the multiply of an index that an address took as its
+// scale), and each one costs an instruction.
+void dead_values_remove(Ir *ir) {
+    Temp scratch = scratch_begin(&ir->arena, 1);
+    // A slot that nothing reads: each use of its address is the destination
+    // of a zeroing or of a store. Those writes go, and the slot with them.
+    u32 n = ir->count;
+    u8 *unread = ARENA_PUSH_ARRAY(scratch.arena, u8, n + 1);
+    for (u32 v = 0; v < n; v++) unread[v] = ir->ops[v] == IR_SLOT;
+    u32 operands[512];
+    for (u32 block = 0; block < ir->block_count; block++) {
+        U32_Array *list = &ir->block_instructions[block];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 v = list->items[k];
+            Ir_Op op = (Ir_Op)ir->ops[v];
+            u32 destination = (op == IR_ZERO || op == IR_STORE) ? operand(ir, ir->a[v]) : IR_NO_VALUE;
+            u32 count = operands_of(ir, v, operands, 512);
+            bool seen = false;
+            for (u32 i = 0; i < count; i++) {
+                u32 x = operands[i];
+                if (x >= n || !unread[x]) continue;
+                if (x == destination && !seen) seen = true;
+                else unread[x] = 0;
+            }
+        }
+    }
+    for (u32 block = 0; block < ir->block_count; block++) {
+        U32_Array *list = &ir->block_instructions[block];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 v = list->items[k];
+            Ir_Op op = (Ir_Op)ir->ops[v];
+            u32 destination = (op == IR_ZERO || op == IR_STORE) ? operand(ir, ir->a[v]) : IR_NO_VALUE;
+            if (destination < n && unread[destination]) ir->ops[v] = IR_NOP;
+        }
+    }
+    nops_remove(ir);
+    dead_remove(ir, scratch.arena);
+    ir_resolve_operands(ir);
+    scratch_end(scratch);
+}
+
 // A comparison whose only use is a select of its block moves to just before
 // that select, so the backend makes the two one cmp and one cmov. A
 // comparison has no effect, and its operands come before it, so the move
@@ -2024,6 +2075,57 @@ static u32 index_scaled(Ir *ir, u32 value, u32 *scale) {
     return result;
 }
 
+// The rotation of x right by n, a constant from 1 to W - 1, when the two
+// shifts are the logical x >> n and x << (W - n) of one x, of 32 or 64 bits:
+// gives the right shift, else IR_NO_VALUE.
+static u32 rotation_of(Ir *ir, u32 v, u32 x, u32 y) {
+    u32 result = IR_NO_VALUE;
+    bool shifts = x < ir->count && y < ir->count && ir->ops[x] == IR_SHIFT_RIGHT && ir->b2[x] == 0 && ir->ops[y] == IR_SHIFT_LEFT;
+    u32 width = shifts ? ir->c[x] : 0;
+    Ir_Type type = (Ir_Type)ir->types[v];
+    bool sized = shifts && ir->c[y] == width && (width == 32 || width == 64) && ir_size(type) * 8 == width && ir->types[x] == type &&
+                 ir->types[y] == type && (type == IR_U32 || type == IR_64);
+    u32 right = sized ? operand(ir, ir->b[x]) : IR_NO_VALUE;
+    u32 left = sized ? operand(ir, ir->b[y]) : IR_NO_VALUE;
+    if (sized && operand(ir, ir->a[x]) == operand(ir, ir->a[y]) && is_constant(ir, right) && is_constant(ir, left)) {
+        i64 n = ir->constants[right];
+        if (n > 0 && n < (i64)width && ir->constants[left] == (i64)width - n) result = x;
+    }
+    return result;
+}
+
+// x >> n | x << (W - n) is a rotation: one ror. The bits of the two shifts
+// are apart, so a xor or an add of them is the same rotation.
+void rotations_fold(Ir *ir) {
+    bool changed = false;
+    for (u32 block = 0; block < ir->block_count; block++) {
+        U32_Array *list = &ir->block_instructions[block];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 v = list->items[k];
+            Ir_Op op = (Ir_Op)ir->ops[v];
+            if (op != IR_OR && op != IR_XOR && op != IR_ADD) continue;
+            u32 a = operand(ir, ir->a[v]);
+            u32 b = operand(ir, ir->b[v]);
+            u32 right = rotation_of(ir, v, a, b);
+            if (right == IR_NO_VALUE) right = rotation_of(ir, v, b, a);
+            if (right != IR_NO_VALUE) {
+                ir->ops[v] = IR_ROTATE;
+                ir->a[v] = operand(ir, ir->a[right]);
+                ir->b[v] = operand(ir, ir->b[right]);
+                ir->c[v] = ir->c[right];
+                ir->b2[v] = 0;
+                changed = true;
+            }
+        }
+    }
+    if (changed) {
+        Temp scratch = scratch_begin(&ir->arena, 1);
+        dead_remove(ir, scratch.arena);
+        ir_resolve_operands(ir);
+        scratch_end(scratch);
+    }
+}
+
 void addresses_fold(Ir *ir) {
     Temp scratch = scratch_begin(&ir->arena, 1);
     bool folded = false;
@@ -2089,7 +2191,7 @@ void addresses_fold(Ir *ir) {
 // the access again runs the access again, so it does not count. The swap of
 // a partition then reuses the values that its scans loaded.
 #define LOADS_FORWARD_BLOCKS_MOST 1024
-#define LOADS_FORWARD_DEPTH_MOST 8
+#define LOADS_FORWARD_DEPTH_MOST 32
 
 typedef struct Access_Key {
     u32 base;
@@ -2127,14 +2229,71 @@ static bool access_apart(Ir *ir, const Access_Key *x, const Access_Key *y) {
     return result;
 }
 
-// Whether the instruction may write the memory of the key.
-static bool access_clobbers(Ir *ir, u32 w, const Access_Key *key) {
+// The private slots: each use of the address of the slot is the address of
+// a load or a store of the slot itself, or an argument in memory of a direct
+// call, which the callee only reads. No pointer can then reach the slot: only
+// its own stores write it, and no call does. Gives 1 for each such slot.
+static u8 *private_slots_find(Ir *ir, Program *program, Arena *arena) {
+    u32 n = ir->count;
+    u8 *result = ARENA_PUSH_ARRAY(arena, u8, n + 1);
+    for (u32 v = 0; v < n; v++) result[v] = ir->ops[v] == IR_SLOT;
+    u32 operands[512];
+    for (u32 block = 0; block < ir->block_count; block++) {
+        U32_Array *list = &ir->block_instructions[block];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 v = list->items[k];
+            Ir_Op op = (Ir_Op)ir->ops[v];
+            if (op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_RETURN || op == IR_SYSCALL || op == IR_HOST || op == IR_PHI) {
+                bool direct = op == IR_CALL;
+                u32 arguments = ir->c[v];
+                for (u32 i = 0; arguments != IR_NO_VALUE && i < ir->extra.items[arguments]; i++) {
+                    u32 x = operand(ir, ir->extra.items[arguments + 1 + i]);
+                    if (x < n && ir->ops[x] == IR_SLOT && !(direct && argument_in_memory(ir, program, v, i))) result[x] = 0;
+                }
+                if (op == IR_CALL_INDIRECT) {
+                    u32 x = operand(ir, ir->a[v]);
+                    if (x < n && ir->ops[x] == IR_SLOT) result[x] = 0;
+                    x = ir->b[v] == IR_NO_VALUE ? IR_NO_VALUE : operand(ir, ir->b[v]);
+                    if (x < n && ir->ops[x] == IR_SLOT) result[x] = 0;
+                }
+                continue;
+            }
+            bool addressed = op == IR_LOAD || op == IR_STORE || op == IR_VECTOR_LOAD || op == IR_VECTOR_STORE;
+            u32 address = addressed ? operand(ir, ir->a[v]) : IR_NO_VALUE;
+            u32 count = operands_of(ir, v, operands, 512);
+            u32 seen_address = 0;
+            for (u32 i = 0; i < count; i++) {
+                u32 x = operands[i];
+                if (x >= n || ir->ops[x] != IR_SLOT) continue;
+                // The address operand once; any other place of the slot is an escape.
+                if (x == address && seen_address == 0) seen_address = 1;
+                else result[x] = 0;
+            }
+        }
+    }
+    return result;
+}
+
+// Whether the instruction may write the memory of the key. A private slot
+// meets only the stores to itself.
+static bool access_clobbers(Ir *ir, u32 w, const Access_Key *key, const u8 *private_slots) {
     Ir_Op op = (Ir_Op)ir->ops[w];
     bool result = false;
-    if (op == IR_STORE) {
+    bool private_key = key->base < ir->count && private_slots[key->base];
+    if (private_key) {
+        if (op == IR_STORE) {
+            Access_Key written;
+            access_key(ir, w, &written);
+            result = written.base == key->base && !access_apart(ir, &written, key);
+        } else if (op == IR_VECTOR_STORE) {
+            result = operand(ir, ir->a[w]) == key->base;
+        }
+    } else if (op == IR_STORE) {
+        // A store to a private slot reaches no other memory.
         Access_Key written;
         access_key(ir, w, &written);
-        result = !access_apart(ir, &written, key);
+        bool private_store = written.base < ir->count && private_slots[written.base];
+        result = !private_store && !access_apart(ir, &written, key);
     } else if (op == IR_LOAD) {
         result = (ir->b2[w] & LOAD_VOLATILE) != 0;
     } else if (op == IR_BOUNDS || op == IR_JUMP || op == IR_BRANCH || op == IR_RETURN || op == IR_TRAP || op == IR_DIVIDE ||
@@ -2146,17 +2305,18 @@ static bool access_clobbers(Ir *ir, u32 w, const Access_Key *key) {
     return result;
 }
 
-static bool block_clobbers(Ir *ir, u32 block, u32 from, u32 to, const Access_Key *key) {
+static bool block_clobbers(Ir *ir, u32 block, u32 from, u32 to, const Access_Key *key, const u8 *private_slots) {
     U32_Array *list = &ir->block_instructions[block];
     bool result = false;
-    for (u32 k = from; k < to && k < list->count && !result; k++) result = access_clobbers(ir, list->items[k], key);
+    for (u32 k = from; k < to && k < list->count && !result; k++) result = access_clobbers(ir, list->items[k], key, private_slots);
     return result;
 }
 
-void loads_forward(Ir *ir) {
+void loads_forward(Ir *ir, Program *program) {
     u32 blocks = ir->block_count;
     if (blocks > 0 && blocks <= LOADS_FORWARD_BLOCKS_MOST) {
         Temp scratch = scratch_begin(&ir->arena, 1);
+        u8 *private_slots = private_slots_find(ir, program, scratch.arena);
         Dominators d;
         dominators_compute(ir, scratch.arena, &d);
         u32 *forward = ARENA_PUSH_ARRAY(scratch.arena, u32, blocks + 1);  // stamps
@@ -2192,7 +2352,7 @@ void loads_forward(Ir *ir) {
                             found = w;
                             found_block = at;
                             found_place = j - 1;
-                        } else if (access_clobbers(ir, w, &key)) {
+                        } else if (access_clobbers(ir, w, &key, private_slots)) {
                             stopped = true;
                         }
                     }
@@ -2248,10 +2408,10 @@ void loads_forward(Ir *ir) {
                     // The rest of the block of the access, the start of the
                     // block of the load, and each block between, whole.
                     U32_Array *found_list = &ir->block_instructions[found_block];
-                    if (block_clobbers(ir, found_block, found_place + 1, found_list->count, &key)) clean = false;
-                    if (clean && block_clobbers(ir, block, 0, k, &key)) clean = false;
+                    if (block_clobbers(ir, found_block, found_place + 1, found_list->count, &key, private_slots)) clean = false;
+                    if (clean && block_clobbers(ir, block, 0, k, &key, private_slots)) clean = false;
                     for (u32 b = 0; b < blocks && clean; b++) {
-                        if (forward[b] == stamp && backward[b] == stamp && block_clobbers(ir, b, 0, ir->block_instructions[b].count, &key)) clean = false;
+                        if (forward[b] == stamp && backward[b] == stamp && block_clobbers(ir, b, 0, ir->block_instructions[b].count, &key, private_slots)) clean = false;
                     }
                 }
                 if (clean) {

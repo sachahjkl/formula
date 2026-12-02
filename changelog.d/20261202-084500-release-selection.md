@@ -1,0 +1,3 @@
+type: Changed
+
+**Faster release code for rotations, switches, floats and 32-bit integers**: `x >> n | x << (32 - n)` with a constant `n` is one rotation, a dense `switch` jumps through a table, an integer converted to a float no longer waits for the previous float result, a float comparison branches directly, the operations of `u32` need no zero extension, and string equality stops at the first differing length or byte. By instructions against C: `benchmarks/sha256` from 3.15 to 1.31 times, `interp` from 2.02 to 1.44 times, `words` from 2.25 to 1.43 times, `mandelbrot` from 1.51 to 1.19 times.

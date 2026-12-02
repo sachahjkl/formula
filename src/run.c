@@ -836,6 +836,14 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
             case IR_AND: values[v] = run_canonical(type, x & y); break;
             case IR_OR: values[v] = run_canonical(type, x | y); break;
             case IR_XOR: values[v] = run_canonical(type, x ^ y); break;
+            case IR_ROTATE: {
+                u32 width = ir->c[v];
+                u64 mask = width == 64 ? ~(u64)0 : ((u64)1 << width) - 1;
+                u64 bits = (u64)x & mask;
+                u32 count = (u32)y;
+                values[v] = run_canonical(type, (i64)(((bits >> count) | (bits << (width - count))) & mask));
+                break;
+            }
             case IR_SHIFT_LEFT:
             case IR_SHIFT_RIGHT: {
                 u64 count = (u64)y;

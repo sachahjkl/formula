@@ -724,7 +724,54 @@ static Ir_Op comparison_op(Token_Kind kind) {
 // A comparison of two strings: the bytes in order, then the lengths.
 static u32 union_tag(Lowerer *l, u32 address, u32 union_type);
 
-static u32 lower_string_compare(Lowerer *l, Token_Kind op, u32 a, u32 b) {
+// The equality of two strings: other lengths differ at once, else the bytes
+// until the first that differs. No order is built: a loop of the bytes and
+// one branch for each, as clang makes of memcmp == 0.
+static u32 lower_string_equal(Lowerer *l, Token_Kind op, u32 a, u32 b) {
+    u32 a_data = emit(l, IR_LOAD, IR_64, a, IR_NO_VALUE, IR_NO_VALUE);
+    u32 a_length = emit(l, IR_LOAD, IR_64, address_add(l, a, 8), IR_NO_VALUE, IR_NO_VALUE);
+    u32 b_data = emit(l, IR_LOAD, IR_64, b, IR_NO_VALUE, IR_NO_VALUE);
+    u32 b_length = emit(l, IR_LOAD, IR_64, address_add(l, b, 8), IR_NO_VALUE, IR_NO_VALUE);
+    bool equal = op == TOKEN_EQUAL_EQUAL;
+    u32 verdict = variable_new(l, IR_U8);
+    u32 counter = variable_new(l, IR_64);
+    ensure_block(l);
+    write_variable(l, counter, l->block, constant(l, IR_64, 0));
+    u32 head = block_new(l);
+    u32 body = block_new(l);
+    u32 next = block_new(l);
+    u32 same = block_new(l);
+    u32 differ = block_new(l);
+    u32 join = block_new(l);
+    branch(l, binary_value(l, IR_EQUAL, IR_U8, a_length, b_length, false), head, differ);
+    l->block = head;
+    u32 i = read_variable(l, counter, head);
+    branch(l, binary_value(l, IR_LESS, IR_U8, i, a_length, false), body, same);
+    seal_block(l, body);
+    l->block = body;
+    u32 x = emit(l, IR_LOAD, IR_U8, binary_value(l, IR_ADD, IR_64, a_data, i, false), IR_NO_VALUE, IR_NO_VALUE);
+    u32 y = emit(l, IR_LOAD, IR_U8, binary_value(l, IR_ADD, IR_64, b_data, i, false), IR_NO_VALUE, IR_NO_VALUE);
+    branch(l, binary_value(l, IR_NOT_EQUAL, IR_U8, x, y, false), differ, next);
+    seal_block(l, next);
+    l->block = next;
+    write_variable(l, counter, next, binary_value(l, IR_ADD, IR_64, i, constant(l, IR_64, 1), false));
+    jump(l, head);
+    seal_block(l, head);
+    seal_block(l, same);
+    l->block = same;
+    write_variable(l, verdict, same, constant(l, IR_U8, equal ? 1 : 0));
+    jump(l, join);
+    seal_block(l, differ);
+    l->block = differ;
+    write_variable(l, verdict, differ, constant(l, IR_U8, equal ? 0 : 1));
+    jump(l, join);
+    seal_block(l, join);
+    l->block = join;
+    u32 result = read_variable(l, verdict, join);
+    return result;
+}
+
+static u32 lower_string_order(Lowerer *l, Token_Kind op, u32 a, u32 b) {
     u32 a_data = emit(l, IR_LOAD, IR_64, a, IR_NO_VALUE, IR_NO_VALUE);
     u32 a_length = emit(l, IR_LOAD, IR_64, address_add(l, a, 8), IR_NO_VALUE, IR_NO_VALUE);
     u32 b_data = emit(l, IR_LOAD, IR_64, b, IR_NO_VALUE, IR_NO_VALUE);
@@ -788,6 +835,13 @@ static u32 lower_string_compare(Lowerer *l, Token_Kind op, u32 a, u32 b) {
     default: compare = IR_GREATER_EQUAL; break;
     }
     u32 result = binary_value(l, compare, IR_U8, result_order, constant(l, IR_64, 0), true);
+    return result;
+}
+
+static u32 lower_string_compare(Lowerer *l, Token_Kind op, u32 a, u32 b) {
+    u32 result;
+    if (op == TOKEN_EQUAL_EQUAL || op == TOKEN_NOT_EQUAL) result = lower_string_equal(l, op, a, b);
+    else result = lower_string_order(l, op, a, b);
     return result;
 }
 

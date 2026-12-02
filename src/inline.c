@@ -293,11 +293,13 @@ void optimize_release(Ir *ir, Program *program, u32 procedure, Arena *arena, Dat
     inline_calls(ir, program, procedure, arena, piece);
     optimize(ir);
     values_number(ir, program);
+    rotations_fold(ir);
     addresses_fold(ir);
-    loads_forward(ir);
+    loads_forward(ir, program);
     invariants_hoist(ir, program);
     loops_vectorize(ir);
     values_pair(ir);
     constants_hoist(ir);
     compares_sink(ir);
+    dead_values_remove(ir);
 }
