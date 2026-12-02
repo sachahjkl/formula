@@ -235,6 +235,7 @@ Compiler-generated documentation for all built-in and library modules lives at `
 - Guide: [https://formula.modus.systems/guide/](https://formula.modus.systems/guide/)
 - Reference index: [https://formula.modus.systems/ref/](https://formula.modus.systems/ref/)
 - Engineering notes: [https://formula.modus.systems/notes/](https://formula.modus.systems/notes/)
+- Sources & Credits: [https://formula.modus.systems/sources.html](https://formula.modus.systems/sources.html)
 
 Built-in packages (`base:`):
 

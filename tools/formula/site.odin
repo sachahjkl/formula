@@ -85,13 +85,14 @@ site :: proc() -> bool {
 	modules := docs_collect_modules(compiler_path) or_return
 	idx := docs_build_index(modules)
 
-	// 3. Parse hand-written pages (Home, Guide, Notes) and extract headings.
+	// 3. Parse hand-written pages (Home, Guide, Notes, Sources) and extract headings.
 	home_src := site_read_source_page("site/index.html", compiler_path, false) or_return
 	guide_src := site_read_source_page("site/guide/index.html", compiler_path, true) or_return
 	notes_idx_src := site_read_source_page("site/notes/index.html", compiler_path, true) or_return
 	speed_src := site_read_source_page("site/notes/speed.html", compiler_path, true) or_return
 	bench_src := site_read_source_page("site/notes/benchmarks.html", compiler_path, true) or_return
 	arch_src := site_read_source_page("site/notes/architecture.html", compiler_path, true) or_return
+	sources_src := site_read_source_page("site/sources.html", compiler_path, true) or_return
 
 	nav := Site_Nav_Data{
 		guide_headings = guide_src.headings,
@@ -222,6 +223,19 @@ site :: proc() -> bool {
 		outline     = site_render_outline_headings(arch_src.headings),
 		crumbs      = {{title = "Formula", path = "index.html"}, {title = "Notes", path = "notes/index.html"}},
 		prev        = {title = "Release Benchmarks", path = "notes/benchmarks.html"},
+		next        = {title = "Sources & Credits", path = "sources.html"},
+	})
+	append(&pages, Site_Page_Spec{
+		path        = "sources.html",
+		title       = sources_src.title,
+		short_title = "Sources & Credits",
+		description = sources_src.description,
+		section     = "sources",
+		is_doc      = true,
+		body        = sources_src.body,
+		outline     = site_render_outline_headings(sources_src.headings),
+		crumbs      = {{title = "Formula", path = "index.html"}},
+		prev        = {title = "Architecture", path = "notes/architecture.html"},
 	})
 
 	// 4. Write all framed HTML pages.
@@ -295,6 +309,25 @@ site :: proc() -> bool {
 					path    = fmt.tprintf("%s#%s", np.path, h.id),
 				})
 			}
+		}
+	}
+	append(&search_entries, Site_Search_Entry{
+		label   = "Sources & Credits",
+		name    = "Sources & Credits",
+		section = "sources",
+		kind    = "sources",
+		doc     = sources_src.description,
+		path    = "sources.html",
+	})
+	for h in sources_src.headings {
+		if h.level == 2 {
+			append(&search_entries, Site_Search_Entry{
+				label   = fmt.tprintf("Sources: %s", h.title),
+				name    = h.title,
+				section = "sources",
+				kind    = "sources",
+				path    = fmt.tprintf("sources.html#%s", h.id),
+			})
 		}
 	}
 	for mod in modules {
@@ -633,6 +666,10 @@ site_render_tree :: proc(from_page: string, nav: Site_Nav_Data) -> string {
 	}
 	strings.write_string(&b, "</ul>\n</li>\n")
 
+	// Sources & Credits branch.
+	sources_cur := from_page == "sources.html" ? ` aria-current="page"` : ""
+	fmt.sbprintf(&b, "<li>\n<a href=\"%s\"%s>Sources &amp; Credits</a>\n</li>\n", site_href(from_page, "sources.html"), sources_cur)
+
 	strings.write_string(&b, "</ul>\n</nav>\n")
 	return strings.to_string(b)
 }
@@ -723,6 +760,7 @@ site_render_framed_page :: proc(spec: Site_Page_Spec, nav: Site_Nav_Data) -> str
 	guide_cur := spec.section == "guide" ? ` aria-current="page"` : ""
 	ref_cur := spec.section == "ref" ? ` aria-current="page"` : ""
 	notes_cur := spec.section == "notes" ? ` aria-current="page"` : ""
+	sources_cur := spec.section == "sources" ? ` aria-current="page"` : ""
 
 	fmt.sbprintf(&b, `<header class="bar">
 <div class="bar-inner">
@@ -735,6 +773,7 @@ site_render_framed_page :: proc(spec: Site_Page_Spec, nav: Site_Nav_Data) -> str
 <li><a href="%s"%s>Guide</a></li>
 <li><a href="%s"%s>Reference</a></li>
 <li><a href="%s"%s>Notes</a></li>
+<li><a href="%s"%s>Sources</a></li>
 <li><a href="%s">GitHub</a></li>
 </ul>
 </nav>
@@ -751,6 +790,7 @@ site_render_framed_page :: proc(spec: Site_Page_Spec, nav: Site_Nav_Data) -> str
 		site_href(spec.path, "guide/index.html"), guide_cur,
 		site_href(spec.path, "ref/index.html"), ref_cur,
 		site_href(spec.path, "notes/index.html"), notes_cur,
+		site_href(spec.path, "sources.html"), sources_cur,
 		GITHUB_REPO,
 	)
 
@@ -796,7 +836,7 @@ site_render_framed_page :: proc(spec: Site_Page_Spec, nav: Site_Nav_Data) -> str
 	fmt.sbprintf(&b, `<footer class="foot">
 <div class="foot-inner">
 <span>Formula Programming Language</span>
-<span><a href="%s">Guide</a> &middot; <a href="%s">Reference</a> &middot; <a href="%s">Notes</a> &middot; <a href="%s">For agents</a> &middot; <a href="%s">GitHub</a></span>
+<span><a href="%s">Guide</a> &middot; <a href="%s">Reference</a> &middot; <a href="%s">Notes</a> &middot; <a href="%s">Sources &amp; Credits</a> &middot; <a href="%s">For agents</a> &middot; <a href="%s">GitHub</a></span>
 </div>
 </footer>
 </body>
@@ -805,6 +845,7 @@ site_render_framed_page :: proc(spec: Site_Page_Spec, nav: Site_Nav_Data) -> str
 		site_href(spec.path, "guide/index.html"),
 		site_href(spec.path, "ref/index.html"),
 		site_href(spec.path, "notes/index.html"),
+		site_href(spec.path, "sources.html"),
 		site_href(spec.path, "SKILL.md"),
 		GITHUB_REPO,
 	)
