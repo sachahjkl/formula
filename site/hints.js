@@ -13,8 +13,17 @@
 	document.body.append(tip);
 
 	let active = null;
+	let hideTimer = 0;
+
+	const cancelHide = () => {
+		if (hideTimer) {
+			clearTimeout(hideTimer);
+			hideTimer = 0;
+		}
+	};
 
 	const hide = () => {
+		cancelHide();
 		if (active) {
 			active.removeAttribute("data-hint-open");
 			active = null;
@@ -23,7 +32,13 @@
 		tip.setAttribute("aria-hidden", "true");
 	};
 
+	const scheduleHide = () => {
+		cancelHide();
+		hideTimer = setTimeout(hide, 160);
+	};
+
 	const show = (el) => {
+		cancelHide();
 		if (active && active !== el) active.removeAttribute("data-hint-open");
 		active = el;
 		el.setAttribute("data-hint-open", "");
@@ -45,20 +60,24 @@
 		let left = r.left + r.width / 2 - tw / 2;
 		left = Math.max(pad, Math.min(left, window.innerWidth - tw - pad));
 
-		let top = r.top - th - 8;
-		if (top < pad) top = r.bottom + 8;
+		let top = r.top - th - 6;
+		if (top < pad) top = r.bottom + 6;
 
 		tip.style.left = `${Math.round(left)}px`;
 		tip.style.top = `${Math.round(top)}px`;
 	};
 
+	tip.addEventListener("mouseenter", cancelHide);
+	tip.addEventListener("mouseleave", scheduleHide);
+	tip.addEventListener("click", (e) => e.stopPropagation());
+
 	for (const el of tokens) {
 		if (!el.hasAttribute("tabindex")) el.setAttribute("tabindex", "0");
 		el.removeAttribute("title");
 		el.addEventListener("mouseenter", () => show(el));
-		el.addEventListener("mouseleave", () => { if (active === el) hide(); });
+		el.addEventListener("mouseleave", scheduleHide);
 		el.addEventListener("focus", () => show(el));
-		el.addEventListener("blur", () => { if (active === el) hide(); });
+		el.addEventListener("blur", scheduleHide);
 		el.addEventListener("click", (e) => {
 			e.stopPropagation();
 			if (active === el) hide(); else show(el);
