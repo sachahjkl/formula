@@ -614,16 +614,42 @@ static u32 parse_operand(Parser *p) {
         u32 name = p->token;
         if (expect(p, TOKEN_NAME, "expected a name after '$'")) {
             u32 specialisation = 0;
-            if (accept(p, TOKEN_SLASH)) specialisation = parse_type(p);
-            result = node_add(p, NODE_POLYMORPHIC_TYPE, name, specialisation, 0);
+            u32 flags = 0;
+            if (accept(p, TOKEN_SLASH)) {
+                if (peek_name(p, "interface")) {
+                    Token_Kind after = peek_at(p, 1);
+                    if (after == TOKEN_NAME || after == TOKEN_STRUCT || after == TOKEN_DISTINCT ||
+                        after == TOKEN_UNION || after == TOKEN_ENUM || after == TOKEN_BIT_SET ||
+                        after == TOKEN_PROC || after == TOKEN_CARET || after == TOKEN_LEFT_BRACKET ||
+                        after == TOKEN_HASH || after == TOKEN_DOLLAR || after == TOKEN_TYPEID) {
+                        p->token++;
+                        flags = POLYMORPHIC_INTERFACE;
+                    }
+                }
+                specialisation = parse_type(p);
+            }
+            result = node_add(p, NODE_POLYMORPHIC_TYPE, name, specialisation, flags);
         }
         break;
     }
     case TOKEN_TYPEID: {
         p->token++;
         u32 specialisation = 0;
-        if (accept(p, TOKEN_SLASH)) specialisation = parse_type(p);
-        result = node_add(p, NODE_TYPEID_TYPE, token, specialisation, 0);
+        u32 flags = 0;
+        if (accept(p, TOKEN_SLASH)) {
+            if (peek_name(p, "interface")) {
+                Token_Kind after = peek_at(p, 1);
+                if (after == TOKEN_NAME || after == TOKEN_STRUCT || after == TOKEN_DISTINCT ||
+                    after == TOKEN_UNION || after == TOKEN_ENUM || after == TOKEN_BIT_SET ||
+                    after == TOKEN_PROC || after == TOKEN_CARET || after == TOKEN_LEFT_BRACKET ||
+                    after == TOKEN_HASH || after == TOKEN_DOLLAR || after == TOKEN_TYPEID) {
+                    p->token++;
+                    flags = POLYMORPHIC_INTERFACE;
+                }
+            }
+            specialisation = parse_type(p);
+        }
+        result = node_add(p, NODE_TYPEID_TYPE, token, specialisation, flags);
         break;
     }
     case TOKEN_HASH: result = parse_directive(p); break;

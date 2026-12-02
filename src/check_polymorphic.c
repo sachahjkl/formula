@@ -57,16 +57,16 @@ static Binding *binding_find(Bindings *bindings, Text name) {
     return result;
 }
 
-static bool bind_type(Checker *c, Bindings *bindings, u32 node, Text name, u32 type) {
+static bool bind_type_checked(Checker *c, Bindings *bindings, u32 node, Text name, u32 type, bool report) {
     Binding *found = binding_find(bindings, name);
     bool result = true;
     if (found != NULL) {
-        if (found->type != type) {
-            error_with_type(c, node, "this argument binds the type parameter to another type", type);
+        if (!found->is_type || found->type != type) {
+            if (report) error_with_type(c, node, "this argument binds the type parameter to another type", type);
             result = false;
         }
     } else if (bindings->count == BINDING_MOST) {
-        error_at(c, node, "a declaration has 32 type parameters at most");
+        if (report) error_at(c, node, "a declaration has 32 type parameters at most");
         result = false;
     } else {
         Binding *b = &bindings->items[bindings->count++];
@@ -78,12 +78,24 @@ static bool bind_type(Checker *c, Bindings *bindings, u32 node, Text name, u32 t
     return result;
 }
 
+static bool bind_type(Checker *c, Bindings *bindings, u32 node, Text name, u32 type) {
+    return bind_type_checked(c, bindings, node, name, type, true);
+}
+
 // $N against a constant of the type: N names it.
-static void bind_constant(Checker *c, Bindings *bindings, u32 node, u32 type, Int128 value) {
+static bool bind_constant_checked(Checker *c, Bindings *bindings, u32 node, u32 type, Int128 value, bool report) {
     Source *s = c->source;
+    bool result = true;
     if (node != 0 && s->node_kinds[node] == NODE_POLYMORPHIC_TYPE) {
         Text name = token_text(s, s->node_tokens[node]);
-        if (binding_find(bindings, name) == NULL && bindings->count < BINDING_MOST) {
+        Binding *found = binding_find(bindings, name);
+        if (found != NULL) {
+            Int128 held = c->program->constants.integers[found->constant];
+            if (found->is_type || found->type != type || held.low != value.low || held.high != value.high) {
+                if (report) error_at(c, node, "this argument binds the constant parameter to another value");
+                result = false;
+            }
+        } else if (bindings->count < BINDING_MOST) {
             Binding *b = &bindings->items[bindings->count++];
             b->name = name;
             b->is_type = false;
@@ -91,49 +103,55 @@ static void bind_constant(Checker *c, Bindings *bindings, u32 node, u32 type, In
             b->constant = constant_integer(c, value);
         }
     }
+    return result;
 }
 
-static void bind_count(Checker *c, Bindings *bindings, u32 count_node, u64 count) {
-    bind_constant(c, bindings, count_node, TYPE_INT, int128_from_u64(count));
-}
+static bool interface_match(Checker *c, Bindings *bindings, u32 iface_node, u32 actual_type, u32 argument, bool report);
 
 // Matches the pattern of a parameter type with the type of an argument: each
 // $T in the pattern takes the part of the type at its place.
-static bool unify_pattern(Checker *c, Bindings *bindings, u32 pattern, u32 type, u32 argument) {
+static bool unify_pattern_checked(Checker *c, Bindings *bindings, u32 pattern, u32 type, u32 argument, bool report) {
     Source *s = c->source;
     Types *types = c->types;
     bool result = true;
     switch ((Node_Kind)s->node_kinds[pattern]) {
     case NODE_POLYMORPHIC_TYPE:
-        result = bind_type(c, bindings, argument, token_text(s, s->node_tokens[pattern]), type);
+        result = bind_type_checked(c, bindings, argument, token_text(s, s->node_tokens[pattern]), type, report);
+        // $T/interface S: T is a struct providing every field declared in S.
         // $T/Table($R): the type is an instance of Table too, whose arguments bind.
-        if (result && s->node_a[pattern] != 0) result = unify_pattern(c, bindings, s->node_a[pattern], type, argument);
+        if (result && s->node_a[pattern] != 0) {
+            if (s->node_b[pattern] & POLYMORPHIC_INTERFACE) {
+                result = interface_match(c, bindings, s->node_a[pattern], type, argument, report);
+            } else {
+                result = unify_pattern_checked(c, bindings, s->node_a[pattern], type, argument, report);
+            }
+        }
         break;
     case NODE_POINTER_TYPE:
-        if (types->kinds[type] == KIND_POINTER) result = unify_pattern(c, bindings, s->node_a[pattern], types->elements[type], argument);
+        if (types->kinds[type] == KIND_POINTER) result = unify_pattern_checked(c, bindings, s->node_a[pattern], types->elements[type], argument, report);
         break;
     case NODE_MULTI_POINTER_TYPE:
-        if (types->kinds[type] == KIND_MULTI_POINTER) result = unify_pattern(c, bindings, s->node_a[pattern], types->elements[type], argument);
+        if (types->kinds[type] == KIND_MULTI_POINTER) result = unify_pattern_checked(c, bindings, s->node_a[pattern], types->elements[type], argument, report);
         break;
     case NODE_SLICE_TYPE:
-        if (types->kinds[type] == KIND_SLICE) result = unify_pattern(c, bindings, s->node_a[pattern], types->elements[type], argument);
+        if (types->kinds[type] == KIND_SLICE) result = unify_pattern_checked(c, bindings, s->node_a[pattern], types->elements[type], argument, report);
         break;
     case NODE_ARRAY_TYPE:
         if (types->kinds[type] == KIND_ARRAY && types->bases[type] != 0 && s->node_kinds[s->node_a[pattern]] == NODE_POLYMORPHIC_TYPE) {
             // [$E]T of an enumerated array: E takes the index type, as in Odin.
             u32 index = s->node_a[pattern];
-            result = bind_type(c, bindings, argument, token_text(s, s->node_tokens[index]), types->bases[type]);
-            if (result) result = unify_pattern(c, bindings, s->node_b[pattern], types->elements[type], argument);
+            result = bind_type_checked(c, bindings, argument, token_text(s, s->node_tokens[index]), types->bases[type], report);
+            if (result) result = unify_pattern_checked(c, bindings, s->node_b[pattern], types->elements[type], argument, report);
         } else if (types->kinds[type] == KIND_ARRAY) {
-            bind_count(c, bindings, s->node_a[pattern], types->counts[type]);
-            result = unify_pattern(c, bindings, s->node_b[pattern], types->elements[type], argument);
+            result = bind_constant_checked(c, bindings, s->node_a[pattern], TYPE_INT, int128_from_u64(types->counts[type]), report);
+            if (result) result = unify_pattern_checked(c, bindings, s->node_b[pattern], types->elements[type], argument, report);
         }
         break;
     case NODE_TAGGED:
         if (types->kinds[type] == KIND_SIMD && s->node_kinds[s->node_a[pattern]] == NODE_ARRAY_TYPE) {
             u32 inner = s->node_a[pattern];
-            bind_count(c, bindings, s->node_a[inner], types->counts[type]);
-            result = unify_pattern(c, bindings, s->node_b[inner], types->elements[type], argument);
+            result = bind_constant_checked(c, bindings, s->node_a[inner], TYPE_INT, int128_from_u64(types->counts[type]), report);
+            if (result) result = unify_pattern_checked(c, bindings, s->node_b[inner], types->elements[type], argument, report);
         }
         break;
     case NODE_CALL: {
@@ -158,14 +176,14 @@ static bool unify_pattern(Checker *c, Bindings *bindings, u32 pattern, u32 type,
                 for (u32 a = 0; a < list_count(s, arguments) && at < word_count && result; a++) {
                     u32 argument_pattern = list_items(s, arguments)[a];
                     if (words[at] == 1) {
-                        result = unify_pattern(c, bindings, argument_pattern, words[at + 1], argument);
+                        result = unify_pattern_checked(c, bindings, argument_pattern, words[at + 1], argument, report);
                         at += 2;
                     } else {
                         // A constant of the instance keeps its type: an enumeration stays one.
                         Int128 value;
                         value.low = (u64)words[at + 2] | ((u64)words[at + 3] << 32);
                         value.high = (u64)words[at + 4] | ((u64)words[at + 5] << 32);
-                        bind_constant(c, bindings, argument_pattern, words[at + 1], value);
+                        result = bind_constant_checked(c, bindings, argument_pattern, words[at + 1], value, report);
                         at += 6;
                     }
                 }
@@ -177,6 +195,10 @@ static bool unify_pattern(Checker *c, Bindings *bindings, u32 pattern, u32 type,
         break;
     }
     return result;
+}
+
+static bool unify_pattern(Checker *c, Bindings *bindings, u32 pattern, u32 type, u32 argument) {
+    return unify_pattern_checked(c, bindings, pattern, type, argument, true);
 }
 
 // The words of the key of an instance: each binding as a type, or a constant.
@@ -325,29 +347,645 @@ static bool type_is_plain(Source *s, u32 procedure_node, const Parameter *parame
     return result;
 }
 
-// Whether the type has the shape of the pattern of a parameter type: a
-// pointer for ^$T, an instance of Table for Table($R). A plain part of the
-// pattern matches: the call checks it after the instance.
-static bool pattern_matches(Checker *c, u32 pattern, u32 type) {
+// Whether a type or expression AST contains a $T polymorphic pattern.
+static bool node_has_polymorphic(Source *s, u32 node) {
+    bool result = false;
+    if (node != 0) {
+        switch ((Node_Kind)s->node_kinds[node]) {
+        case NODE_POLYMORPHIC_TYPE:
+            result = true;
+            break;
+        case NODE_POINTER_TYPE:
+        case NODE_MULTI_POINTER_TYPE:
+        case NODE_SLICE_TYPE:
+        case NODE_DISTINCT_TYPE:
+        case NODE_TAGGED:
+            result = node_has_polymorphic(s, s->node_a[node]);
+            break;
+        case NODE_ARRAY_TYPE:
+            result = node_has_polymorphic(s, s->node_a[node]) || node_has_polymorphic(s, s->node_b[node]);
+            break;
+        case NODE_CALL: {
+            result = node_has_polymorphic(s, s->node_a[node]);
+            u32 arguments = s->node_b[node];
+            for (u32 i = 0; i < list_count(s, arguments) && !result; i++) {
+                result = node_has_polymorphic(s, list_items(s, arguments)[i]);
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    return result;
+}
+
+// Looks up a polymorphic type declaration (Name or module.Name) in the current
+// file scope, resolving it if needed. Gives entity + 1, or 0.
+static u32 polymorphic_type_lookup(Checker *c, u32 callee) {
+    Source *s = c->source;
+    Program *program = c->program;
+    u32 entity = 0;
+    if (s->node_kinds[callee] == NODE_NAME) {
+        entity = scope_lookup(c, token_text(s, s->node_tokens[callee]));
+    } else if (s->node_kinds[callee] == NODE_SELECTOR && s->node_kinds[s->node_a[callee]] == NODE_NAME) {
+        u32 imported = scope_lookup(c, token_text(s, s->node_tokens[s->node_a[callee]]));
+        if (imported != 0 && program->entities.kinds[imported - 1] == ENTITY_MODULE) {
+            entity = module_lookup(c, program->entities.procedures[imported - 1], token_text(s, s->node_tokens[callee]));
+        }
+    }
+    if (entity != 0 && program->entities.states[entity - 1] == ENTITY_UNRESOLVED && !c->speculative) {
+        resolve_entity(c, entity - 1);
+    }
+    u32 result = 0;
+    if (entity != 0 && program->entities.kinds[entity - 1] == ENTITY_TYPE && (program->entities.flags[entity - 1] & ENTITY_POLYMORPHIC)) {
+        result = entity;
+    }
+    return result;
+}
+
+static bool interface_diag_begin(Checker *c, u32 node, u32 actual_type, u32 iface_type, Text iface_name, u32 *offset_out) {
+    Source *s = c->source;
+    bool active = false;
+    if (c->speculative) {
+        speculation_fail();
+    } else if (!c->unit_waits && node != 0) {
+        u32 token = error_node_start(s, node);
+        u32 offset = s->token_starts[token];
+        *offset_out = offset;
+        diagnostic_begin(s, offset, "type ");
+        type_print(c->types, actual_type, s->diagnostics);
+        output_c(s->diagnostics, " does not satisfy interface ");
+        if (iface_type != TYPE_INVALID) type_print(c->types, iface_type, s->diagnostics);
+        else output_text(s->diagnostics, iface_name);
+        output_c(s->diagnostics, ": ");
+        active = true;
+    }
+    return active;
+}
+
+static void interface_diag_end(Checker *c, u32 node, u32 offset) {
+    Source *s = c->source;
+    diagnostic_end(s, offset, error_node_end(s, node));
+    s->error_count++;
+}
+
+static void interface_error_not_struct(Checker *c, u32 argument, u32 actual_type, u32 iface_type, Text iface_name) {
+    u32 offset = 0;
+    if (interface_diag_begin(c, argument, actual_type, iface_type, iface_name, &offset)) {
+        output_c(c->source->diagnostics, "not a struct");
+        interface_diag_end(c, argument, offset);
+    }
+}
+
+static void interface_error_missing_field(Checker *c, u32 argument, u32 actual_type, u32 iface_type, Text iface_name, Text field_name) {
+    u32 offset = 0;
+    if (interface_diag_begin(c, argument, actual_type, iface_type, iface_name, &offset)) {
+        output_c(c->source->diagnostics, "missing field '");
+        output_text(c->source->diagnostics, field_name);
+        output_c(c->source->diagnostics, "'");
+        interface_diag_end(c, argument, offset);
+    }
+}
+
+static void interface_error_field_type(Checker *c, u32 argument, u32 actual_type, u32 iface_type, Text iface_name, Text field_name, u32 actual_ft, u32 expected_ft, const char *expected_kind) {
+    u32 offset = 0;
+    if (interface_diag_begin(c, argument, actual_type, iface_type, iface_name, &offset)) {
+        output_c(c->source->diagnostics, "field '");
+        output_text(c->source->diagnostics, field_name);
+        output_c(c->source->diagnostics, "' has type ");
+        type_print(c->types, actual_ft, c->source->diagnostics);
+        output_c(c->source->diagnostics, ", expected ");
+        if (expected_ft != TYPE_INVALID) type_print(c->types, expected_ft, c->source->diagnostics);
+        else output_c(c->source->diagnostics, expected_kind != NULL ? expected_kind : "a matching type");
+        interface_diag_end(c, argument, offset);
+    }
+}
+
+static void interface_error_where(Checker *c, u32 argument, u32 actual_type, Text iface_name) {
+    u32 offset = 0;
+    if (interface_diag_begin(c, argument, actual_type, TYPE_INVALID, iface_name, &offset)) {
+        output_c(c->source->diagnostics, "where clause failed");
+        interface_diag_end(c, argument, offset);
+    }
+}
+
+// Concrete struct interface check: actual_type is a struct providing every
+// field declared in iface_type (directly or through using) with an identical type.
+static bool interface_match_struct(Checker *c, u32 iface_type, u32 actual_type, u32 argument, bool report) {
+    Types *types = c->types;
+    bool result = false;
+    if (iface_type == TYPE_INVALID || actual_type == TYPE_INVALID) {
+        result = false;
+    } else if (types->kinds[iface_type] != KIND_STRUCT) {
+        if (report) error_with_type(c, argument, "an interface constraint takes a struct type, not", iface_type);
+    } else if (types->kinds[actual_type] != KIND_STRUCT) {
+        if (report) interface_error_not_struct(c, argument, actual_type, iface_type, (Text){NULL, 0});
+    } else {
+        result = true;
+        u32 first = types->field_firsts[iface_type];
+        u32 count = types->field_counts[iface_type];
+        for (u32 i = 0; i < count && result; i++) {
+            Text name = types->field_names[first + i];
+            u32 expected_ft = types->field_types[first + i];
+            u32 found = field_find_reachable(types, actual_type, name);
+            if (found == 0) {
+                if (report) interface_error_missing_field(c, argument, actual_type, iface_type, (Text){NULL, 0}, name);
+                result = false;
+            } else if (types->field_types[found] != expected_ft) {
+                if (report) interface_error_field_type(c, argument, actual_type, iface_type, (Text){NULL, 0}, name, types->field_types[found], expected_ft, NULL);
+                result = false;
+            }
+        }
+    }
+    return result;
+}
+
+static u32 template_param_find(Source *s, const Parameter *formal, u32 formal_count, Text name) {
+    u32 result = formal_count;
+    for (u32 p = 0; p < formal_count && result == formal_count; p++) {
+        if (text_equal(token_text(s, s->node_tokens[formal[p].name]), name)) result = p;
+    }
+    return result;
+}
+
+static bool template_param_is_typeid(Source *s, const Parameter *param) {
+    return param->type_node != 0 && s->node_kinds[param->type_node] == NODE_TYPEID_TYPE;
+}
+
+// Whether every formal template parameter referenced inside node is already bound.
+static bool template_node_params_bound(Source *s, const Parameter *formal, u32 formal_count, Bindings *bindings, u32 node) {
+    bool result = true;
+    if (node != 0) {
+        switch ((Node_Kind)s->node_kinds[node]) {
+        case NODE_NAME: {
+            Text name = token_text(s, s->node_tokens[node]);
+            u32 p = template_param_find(s, formal, formal_count, name);
+            if (p < formal_count) result = binding_find(bindings, name) != NULL;
+            break;
+        }
+        case NODE_POINTER_TYPE:
+        case NODE_MULTI_POINTER_TYPE:
+        case NODE_SLICE_TYPE:
+        case NODE_DISTINCT_TYPE:
+        case NODE_TAGGED:
+            result = template_node_params_bound(s, formal, formal_count, bindings, s->node_a[node]);
+            break;
+        case NODE_ARRAY_TYPE:
+            result = template_node_params_bound(s, formal, formal_count, bindings, s->node_a[node]) &&
+                     template_node_params_bound(s, formal, formal_count, bindings, s->node_b[node]);
+            break;
+        case NODE_CALL: {
+            u32 arguments = s->node_b[node];
+            for (u32 i = 0; i < list_count(s, arguments) && result; i++) {
+                result = template_node_params_bound(s, formal, formal_count, bindings, list_items(s, arguments)[i]);
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    return result;
+}
+
+// Recursively deduces formal template parameters from one field's AST type
+// pattern against the actual field type of the candidate struct.
+static bool template_unify_field(Checker *c, const Parameter *formal, u32 formal_count, Bindings *tb, u32 pattern, u32 actual, const char **expected_kind) {
     Source *s = c->source;
     Types *types = c->types;
     Program *program = c->program;
     bool result = true;
     switch ((Node_Kind)s->node_kinds[pattern]) {
-    case NODE_POLYMORPHIC_TYPE:
-        if (s->node_a[pattern] != 0) result = pattern_matches(c, s->node_a[pattern], type);
+    case NODE_NAME: {
+        Text name = token_text(s, s->node_tokens[pattern]);
+        u32 p = template_param_find(s, formal, formal_count, name);
+        if (p < formal_count && template_param_is_typeid(s, &formal[p])) {
+            result = bind_type_checked(c, tb, 0, name, actual, false);
+        }
         break;
+    }
     case NODE_POINTER_TYPE:
-        result = types->kinds[type] == KIND_POINTER && pattern_matches(c, s->node_a[pattern], types->elements[type]);
+        if (types->kinds[actual] != KIND_POINTER) {
+            *expected_kind = "a pointer";
+            result = false;
+        } else {
+            result = template_unify_field(c, formal, formal_count, tb, s->node_a[pattern], types->elements[actual], expected_kind);
+        }
         break;
     case NODE_MULTI_POINTER_TYPE:
-        result = types->kinds[type] == KIND_MULTI_POINTER && pattern_matches(c, s->node_a[pattern], types->elements[type]);
+        if (types->kinds[actual] != KIND_MULTI_POINTER) {
+            *expected_kind = "a multi-pointer";
+            result = false;
+        } else {
+            result = template_unify_field(c, formal, formal_count, tb, s->node_a[pattern], types->elements[actual], expected_kind);
+        }
         break;
     case NODE_SLICE_TYPE:
-        result = types->kinds[type] == KIND_SLICE && pattern_matches(c, s->node_a[pattern], types->elements[type]);
+        if (types->kinds[actual] != KIND_SLICE) {
+            *expected_kind = "a slice";
+            result = false;
+        } else {
+            result = template_unify_field(c, formal, formal_count, tb, s->node_a[pattern], types->elements[actual], expected_kind);
+        }
         break;
     case NODE_ARRAY_TYPE:
-        result = types->kinds[type] == KIND_ARRAY && pattern_matches(c, s->node_b[pattern], types->elements[type]);
+        if (types->kinds[actual] != KIND_ARRAY) {
+            *expected_kind = "an array";
+            result = false;
+        } else {
+            u32 count_node = s->node_a[pattern];
+            if (count_node != 0 && s->node_kinds[count_node] == NODE_NAME) {
+                Text name = token_text(s, s->node_tokens[count_node]);
+                u32 p = template_param_find(s, formal, formal_count, name);
+                if (p < formal_count) {
+                    if (template_param_is_typeid(s, &formal[p])) {
+                        if (types->bases[actual] == 0) {
+                            *expected_kind = "an enumerated array";
+                            result = false;
+                        } else {
+                            result = bind_type_checked(c, tb, 0, name, types->bases[actual], false);
+                        }
+                    } else if (types->bases[actual] != 0) {
+                        *expected_kind = "a fixed-count array";
+                        result = false;
+                    } else {
+                        Binding *found = binding_find(tb, name);
+                        Int128 count_val = int128_from_u64(types->counts[actual]);
+                        if (found != NULL) {
+                            Int128 held = program->constants.integers[found->constant];
+                            if (found->is_type || held.low != count_val.low || held.high != count_val.high) result = false;
+                        } else if (tb->count < BINDING_MOST) {
+                            Binding *b = &tb->items[tb->count++];
+                            b->name = name;
+                            b->is_type = false;
+                            b->type = TYPE_INT;
+                            b->constant = constant_integer(c, count_val);
+                        }
+                    }
+                }
+            }
+            if (result) result = template_unify_field(c, formal, formal_count, tb, s->node_b[pattern], types->elements[actual], expected_kind);
+        }
+        break;
+    case NODE_TAGGED:
+        if (text_equal(token_text(s, s->node_tokens[pattern]), TEXT("simd")) && s->node_kinds[s->node_a[pattern]] == NODE_ARRAY_TYPE) {
+            if (types->kinds[actual] != KIND_SIMD) {
+                *expected_kind = "a #simd vector";
+                result = false;
+            } else {
+                u32 inner = s->node_a[pattern];
+                u32 count_node = s->node_a[inner];
+                if (count_node != 0 && s->node_kinds[count_node] == NODE_NAME) {
+                    Text name = token_text(s, s->node_tokens[count_node]);
+                    u32 p = template_param_find(s, formal, formal_count, name);
+                    if (p < formal_count && !template_param_is_typeid(s, &formal[p])) {
+                        Binding *found = binding_find(tb, name);
+                        Int128 count_val = int128_from_u64(types->counts[actual]);
+                        if (found != NULL) {
+                            Int128 held = program->constants.integers[found->constant];
+                            if (found->is_type || held.low != count_val.low || held.high != count_val.high) result = false;
+                        } else if (tb->count < BINDING_MOST) {
+                            Binding *b = &tb->items[tb->count++];
+                            b->name = name;
+                            b->is_type = false;
+                            b->type = TYPE_INT;
+                            b->constant = constant_integer(c, count_val);
+                        }
+                    }
+                }
+                if (result) result = template_unify_field(c, formal, formal_count, tb, s->node_b[inner], types->elements[actual], expected_kind);
+            }
+        }
+        break;
+    case NODE_CALL: {
+        u32 nested = polymorphic_type_lookup(c, s->node_a[pattern]);
+        if (nested != 0) {
+            bool matched_instance = false;
+            for (u32 i = 0; i + 3 < program->instances.count && !matched_instance; i += 4) {
+                if (program->instances.items[i] != nested - 1 || program->instances.items[i + 3] != actual) continue;
+                matched_instance = true;
+                u32 *words = program->instance_keys.items + program->instances.items[i + 1];
+                u32 word_count = program->instances.items[i + 2];
+                u32 args = s->node_b[pattern];
+                u32 at = 0;
+                for (u32 a = 0; a < list_count(s, args) && at < word_count && result; a++) {
+                    u32 arg_node = list_items(s, args)[a];
+                    if (words[at] == 1) {
+                        result = template_unify_field(c, formal, formal_count, tb, arg_node, words[at + 1], expected_kind);
+                        at += 2;
+                    } else {
+                        if (s->node_kinds[arg_node] == NODE_NAME) {
+                            Text name = token_text(s, s->node_tokens[arg_node]);
+                            u32 p = template_param_find(s, formal, formal_count, name);
+                            if (p < formal_count && !template_param_is_typeid(s, &formal[p])) {
+                                Int128 val;
+                                val.low = (u64)words[at + 2] | ((u64)words[at + 3] << 32);
+                                val.high = (u64)words[at + 4] | ((u64)words[at + 5] << 32);
+                                Binding *found = binding_find(tb, name);
+                                if (found != NULL) {
+                                    Int128 held = program->constants.integers[found->constant];
+                                    if (found->is_type || found->type != words[at + 1] || held.low != val.low || held.high != val.high) result = false;
+                                } else if (tb->count < BINDING_MOST) {
+                                    Binding *b = &tb->items[tb->count++];
+                                    b->name = name;
+                                    b->is_type = false;
+                                    b->type = words[at + 1];
+                                    b->constant = constant_integer(c, val);
+                                }
+                            }
+                        }
+                        at += 6;
+                    }
+                }
+            }
+            if (!matched_instance) {
+                *expected_kind = "a matching record instance";
+                result = false;
+            }
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return result;
+}
+
+// Evaluates a template field type with tb in scope, returning TYPE_INVALID on failure.
+static u32 template_eval_type(Checker *c, u32 template_file, Bindings *tb, u32 type_node) {
+    Temp scratch = scratch_begin(&c->arena, 1);
+    u32 saved_file = c->current_file;
+    bool saved_waits = c->unit_waits;
+    c->unit_waits = true;
+    Saved_Scope saved = bindings_enter(c, tb, scratch.arena);
+    c->current_file = template_file;
+    u32 result = check_type(c, type_node);
+    c->current_file = saved_file;
+    bindings_leave(c, saved);
+    c->unit_waits = saved_waits;
+    scratch_end(scratch);
+    return result;
+}
+
+// Polymorphic struct interface check: $T/interface Slice_Like($E).
+// Deduces template parameters from T's fields, unifies them with the call
+// arguments into the procedure's bindings, and verifies all fields and where clauses.
+static bool interface_match_template(Checker *c, Bindings *bindings, u32 call_node, u32 template_entity, u32 actual_type, u32 argument, bool report) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Program *program = c->program;
+    Entities *e = &program->entities;
+    u32 struct_node = e->constants[template_entity];
+    Text template_name = e->names[template_entity];
+    bool result = false;
+    if (actual_type == TYPE_INVALID) {
+        result = false;
+    } else if (c->speculative) {
+        speculation_fail();
+    } else if (s->node_kinds[struct_node] != NODE_STRUCT_TYPE) {
+        if (report) error_at(c, argument, "an interface constraint takes a struct type");
+    } else if (types->kinds[actual_type] != KIND_STRUCT) {
+        if (report) interface_error_not_struct(c, argument, actual_type, TYPE_INVALID, template_name);
+    } else {
+        u32 proc_file = c->current_file;
+        u32 template_file = file_of_node(s, struct_node);
+        u32 parameter_list = record_field(s, s->node_a[struct_node], 1);
+        Parameter formal[64];
+        u32 formal_count = parameters_of(s, parameter_list, formal, 64);
+        u32 call_args = s->node_b[call_node];
+        u32 arg_count = list_count(s, call_args);
+        u32 needed = 0;
+        for (u32 p = 0; p < formal_count; p++) {
+            if (formal[p].default_node == 0) needed = p + 1;
+        }
+        bool ok = arg_count >= needed && arg_count <= formal_count;
+        if (!ok && report) error_at(c, argument, "the interface takes one argument for each of its parameters with no default value");
+
+        Bindings tb = {0};
+        // Pre-bind concrete (non-$) call arguments before walking fields so
+        // mismatches report the exact expected type.
+        for (u32 p = 0; p < arg_count && ok; p++) {
+            u32 arg_node = list_items(s, call_args)[p];
+            if (node_has_polymorphic(s, arg_node)) continue;
+            Text formal_name = token_text(s, s->node_tokens[formal[p].name]);
+            Temp scratch = scratch_begin(&c->arena, 1);
+            bool saved_waits = c->unit_waits;
+            if (!report) c->unit_waits = true;
+            Saved_Scope saved = bindings_enter(c, bindings, scratch.arena);
+            c->current_file = proc_file;
+            if (template_param_is_typeid(s, &formal[p])) {
+                u32 t = check_type(c, arg_node);
+                if (t == TYPE_INVALID) ok = false;
+                else ok = bind_type_checked(c, &tb, argument, formal_name, t, report);
+            } else {
+                Operand op = check_expression(c, arg_node, TYPE_INVALID);
+                if (op.mode != MODE_CONSTANT || program->constants.kinds[op.constant] != CONSTANT_INTEGER) {
+                    if (report) error_at(c, argument, "this interface parameter takes a constant");
+                    ok = false;
+                } else if (tb.count < BINDING_MOST) {
+                    Binding *b = &tb.items[tb.count++];
+                    b->name = formal_name;
+                    b->is_type = false;
+                    b->type = type_default(types, op.type);
+                    b->constant = op.constant;
+                }
+            }
+            bindings_leave(c, saved);
+            c->unit_waits = saved_waits;
+            scratch_end(scratch);
+        }
+
+        // Step 1: check every declared field exists in actual_type and deduce
+        // template parameters from the field shapes.
+        u32 fields = record_field(s, s->node_a[struct_node], 3);
+        c->current_file = template_file;
+        for (u32 i = 0; i < list_count(s, fields) && ok; i++) {
+            u32 field = list_items(s, fields)[i];
+            u32 field_record = s->node_a[field];
+            u32 names = record_field(s, field_record, 1);
+            u32 type_node = record_field(s, field_record, 2);
+            for (u32 n = 0; n < list_count(s, names) && ok; n++) {
+                Text field_name = token_text(s, s->node_tokens[list_items(s, names)[n]]);
+                u32 found = field_find_reachable(types, actual_type, field_name);
+                if (found == 0) {
+                    if (report) interface_error_missing_field(c, argument, actual_type, TYPE_INVALID, template_name, field_name);
+                    ok = false;
+                } else if (type_node != 0) {
+                    u32 actual_ft = types->field_types[found];
+                    const char *expected_kind = NULL;
+                    if (!template_unify_field(c, formal, formal_count, &tb, type_node, actual_ft, &expected_kind)) {
+                        if (report) {
+                            u32 expected_ft = TYPE_INVALID;
+                            if (template_node_params_bound(s, formal, formal_count, &tb, type_node)) {
+                                expected_ft = template_eval_type(c, template_file, &tb, type_node);
+                            }
+                            interface_error_field_type(c, argument, actual_type, TYPE_INVALID, template_name, field_name, actual_ft, expected_ft, expected_kind);
+                        }
+                        ok = false;
+                    }
+                }
+            }
+        }
+
+        // Fill any remaining unbound formal parameters that have default values.
+        for (u32 p = 0; p < formal_count && ok; p++) {
+            Text formal_name = token_text(s, s->node_tokens[formal[p].name]);
+            if (binding_find(&tb, formal_name) != NULL) continue;
+            if (formal[p].default_node != 0) {
+                Temp scratch = scratch_begin(&c->arena, 1);
+                bool saved_waits = c->unit_waits;
+                if (!report) c->unit_waits = true;
+                Saved_Scope saved = bindings_enter(c, &tb, scratch.arena);
+                c->current_file = template_file;
+                if (template_param_is_typeid(s, &formal[p])) {
+                    u32 t = check_type(c, formal[p].default_node);
+                    if (t == TYPE_INVALID) ok = false;
+                    else ok = bind_type_checked(c, &tb, argument, formal_name, t, report);
+                } else {
+                    Operand op = check_expression(c, formal[p].default_node, TYPE_INVALID);
+                    if (op.mode != MODE_CONSTANT || program->constants.kinds[op.constant] != CONSTANT_INTEGER) {
+                        ok = false;
+                    } else if (tb.count < BINDING_MOST) {
+                        Binding *b = &tb.items[tb.count++];
+                        b->name = formal_name;
+                        b->is_type = false;
+                        b->type = type_default(types, op.type);
+                        b->constant = op.constant;
+                    }
+                }
+                bindings_leave(c, saved);
+                c->unit_waits = saved_waits;
+                scratch_end(scratch);
+            } else {
+                if (report) error_at(c, argument, "could not deduce all type parameters of this interface");
+                ok = false;
+            }
+        }
+
+        // Step 2: verify every declared field's full resolved type and where clauses.
+        if (ok) {
+            Temp scratch = scratch_begin(&c->arena, 1);
+            bool saved_waits = c->unit_waits;
+            if (!report) c->unit_waits = true;
+            Saved_Scope saved = bindings_enter(c, &tb, scratch.arena);
+            c->current_file = template_file;
+            for (u32 i = 0; i < list_count(s, fields) && ok; i++) {
+                u32 field = list_items(s, fields)[i];
+                u32 field_record = s->node_a[field];
+                u32 names = record_field(s, field_record, 1);
+                u32 type_node = record_field(s, field_record, 2);
+                u32 expected_ft = type_node != 0 ? check_type(c, type_node) : TYPE_INVALID;
+                for (u32 n = 0; n < list_count(s, names) && ok; n++) {
+                    Text field_name = token_text(s, s->node_tokens[list_items(s, names)[n]]);
+                    u32 found = field_find_reachable(types, actual_type, field_name);
+                    u32 actual_ft = found != 0 ? types->field_types[found] : TYPE_INVALID;
+                    if (expected_ft == TYPE_INVALID || actual_ft != expected_ft) {
+                        if (report) interface_error_field_type(c, argument, actual_type, TYPE_INVALID, template_name, field_name, actual_ft, expected_ft, NULL);
+                        ok = false;
+                    }
+                }
+            }
+            u32 where = record_field(s, s->node_a[struct_node], 2);
+            for (u32 i = 0; i < list_count(s, where) && ok; i++) {
+                Operand cond = check_expression(c, list_items(s, where)[i], TYPE_BOOL);
+                if (cond.mode != MODE_CONSTANT || program->constants.integers[cond.constant].low == 0) {
+                    if (report) interface_error_where(c, argument, actual_type, template_name);
+                    ok = false;
+                }
+            }
+            bindings_leave(c, saved);
+            c->unit_waits = saved_waits;
+            scratch_end(scratch);
+        }
+
+        // Step 3: propagate deduced template parameters into the procedure's bindings.
+        c->current_file = proc_file;
+        for (u32 p = 0; p < arg_count && ok; p++) {
+            u32 arg_pattern = list_items(s, call_args)[p];
+            if (!node_has_polymorphic(s, arg_pattern)) continue;
+            Text formal_name = token_text(s, s->node_tokens[formal[p].name]);
+            Binding *deduced = binding_find(&tb, formal_name);
+            if (deduced == NULL) {
+                ok = false;
+            } else if (deduced->is_type) {
+                ok = unify_pattern_checked(c, bindings, arg_pattern, deduced->type, argument, report);
+            } else {
+                ok = bind_constant_checked(c, bindings, arg_pattern, deduced->type, program->constants.integers[deduced->constant], report);
+            }
+        }
+        result = ok;
+    }
+    return result;
+}
+
+static bool interface_match(Checker *c, Bindings *bindings, u32 iface_node, u32 actual_type, u32 argument, bool report) {
+    Source *s = c->source;
+    bool result = false;
+    u32 saved_first = c->local_first;
+    c->local_first = c->local_count;
+    u32 template_entity = s->node_kinds[iface_node] == NODE_CALL ? polymorphic_type_lookup(c, s->node_a[iface_node]) : 0;
+    if (template_entity != 0) {
+        c->local_first = saved_first;
+        result = interface_match_template(c, bindings, iface_node, template_entity - 1, actual_type, argument, report);
+    } else {
+        // Concrete struct interface (named, unnamed, or imported).
+        u32 iface_type = TYPE_INVALID;
+        if (bindings->count > 0 && !c->speculative) {
+            Temp scratch = scratch_begin(&c->arena, 1);
+            bool saved_waits = c->unit_waits;
+            if (!report) c->unit_waits = true;
+            Saved_Scope saved = bindings_enter(c, bindings, scratch.arena);
+            iface_type = check_type(c, iface_node);
+            bindings_leave(c, saved);
+            c->unit_waits = saved_waits;
+            scratch_end(scratch);
+        } else {
+            bool saved_waits = c->unit_waits;
+            if (!report) c->unit_waits = true;
+            iface_type = check_type(c, iface_node);
+            c->unit_waits = saved_waits;
+        }
+        c->local_first = saved_first;
+        result = interface_match_struct(c, iface_type, actual_type, argument, report);
+    }
+    return result;
+}
+
+// Whether the type has the shape of the pattern of a parameter type: a
+// pointer for ^$T, an instance of Table for Table($R), or a struct satisfying
+// $T/interface S. A plain part of the pattern matches: the call checks it after.
+static bool pattern_matches(Checker *c, Bindings *bindings, u32 pattern, u32 type) {
+    Source *s = c->source;
+    Types *types = c->types;
+    Program *program = c->program;
+    bool result = true;
+    switch ((Node_Kind)s->node_kinds[pattern]) {
+    case NODE_POLYMORPHIC_TYPE: {
+        Text name = token_text(s, s->node_tokens[pattern]);
+        if (s->node_a[pattern] != 0) {
+            if (s->node_b[pattern] & POLYMORPHIC_INTERFACE) {
+                result = bind_type_checked(c, bindings, 0, name, type, false);
+                if (result) result = interface_match(c, bindings, s->node_a[pattern], type, 0, false);
+            } else {
+                result = pattern_matches(c, bindings, s->node_a[pattern], type);
+            }
+        } else if (binding_find(bindings, name) == NULL) {
+            bind_type_checked(c, bindings, 0, name, type, false);
+        }
+        break;
+    }
+    case NODE_POINTER_TYPE:
+        result = types->kinds[type] == KIND_POINTER && pattern_matches(c, bindings, s->node_a[pattern], types->elements[type]);
+        break;
+    case NODE_MULTI_POINTER_TYPE:
+        result = types->kinds[type] == KIND_MULTI_POINTER && pattern_matches(c, bindings, s->node_a[pattern], types->elements[type]);
+        break;
+    case NODE_SLICE_TYPE:
+        result = types->kinds[type] == KIND_SLICE && pattern_matches(c, bindings, s->node_a[pattern], types->elements[type]);
+        break;
+    case NODE_ARRAY_TYPE:
+        result = types->kinds[type] == KIND_ARRAY && pattern_matches(c, bindings, s->node_b[pattern], types->elements[type]);
         break;
     case NODE_CALL: {
         u32 callee = s->node_a[pattern];
@@ -366,8 +1004,8 @@ static bool pattern_matches(Checker *c, u32 pattern, u32 type) {
     return result;
 }
 
-// Whether the arguments of a call fit the shapes of the parameters of a
-// polymorphic procedure, so that a group can choose it.
+// Whether the arguments of a call fit the shapes and interfaces of the
+// parameters of a polymorphic procedure, so that a group can choose it.
 bool polymorphic_fits(Checker *c, u32 entity, u32 arguments, const Operand *operands, u32 count) {
     Source *s = c->source;
     Types *types = c->types;
@@ -379,6 +1017,7 @@ bool polymorphic_fits(Checker *c, u32 entity, u32 arguments, const Operand *oper
     u32 saved_first = c->local_first;
     c->current_file = file_of_node(s, procedure_node);
     c->local_first = c->local_count;
+    Bindings bindings = {0};
     bool result = true;
     for (u32 i = 0; i < count && result; i++) {
         u32 argument = list_items(s, arguments)[i];
@@ -393,9 +1032,15 @@ bool polymorphic_fits(Checker *c, u32 entity, u32 arguments, const Operand *oper
         if (index >= parameter_count) {
             // Past the last parameter: only a variadic one takes it.
             result = parameter_count > 0 && (parameters[parameter_count - 1].flags & FIELD_VARIADIC);
+        } else if (operands[i].mode == MODE_TYPE && (parameters[index].flags & FIELD_POLYMORPHIC_NAME) &&
+                   parameters[index].type_node != 0 && s->node_kinds[parameters[index].type_node] == NODE_TYPEID_TYPE) {
+            result = bind_type_checked(c, &bindings, 0, token_text(s, s->node_tokens[parameters[index].name]), operands[i].type, false);
+            if (result && (s->node_b[parameters[index].type_node] & POLYMORPHIC_INTERFACE)) {
+                result = interface_match(c, &bindings, s->node_a[parameters[index].type_node], operands[i].type, 0, false);
+            }
         } else if (operands[i].mode != MODE_INVALID && operands[i].mode != MODE_TYPE && parameters[index].type_node != 0 &&
                    !(parameters[index].flags & (FIELD_POLYMORPHIC_NAME | FIELD_VARIADIC))) {
-            result = pattern_matches(c, parameters[index].type_node, type_default(types, operands[i].type));
+            result = pattern_matches(c, &bindings, parameters[index].type_node, type_default(types, operands[i].type));
         }
     }
     c->current_file = call_file;
@@ -557,6 +1202,11 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
                     ok = false;
                 } else {
                     ok = bind_type(c, &bindings, value, name, operand.type);
+                    if (ok && (s->node_b[parameters[p].type_node] & POLYMORPHIC_INTERFACE)) {
+                        c->current_file = declaration_file;
+                        ok = interface_match(c, &bindings, s->node_a[parameters[p].type_node], operand.type, value, true);
+                        c->current_file = call_file;
+                    }
                 }
             } else if (operand.mode != MODE_CONSTANT) {
                 error_at(c, value, "this parameter takes a constant");

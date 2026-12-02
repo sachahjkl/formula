@@ -64,7 +64,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 |---|---|---|
 | Declarations | `name :: value` constant, `name: T = v` and `name := v` variable | As Odin. Order of declarations at file scope is free |
 | Procedures | `proc(a: T, b: U) -> (R, S)`, named and default parameters, several results | Call forms: default (`"odin"`), `"c"`, `"contextless"`, `"win64"` (section "Procedures") |
-| Records | `struct`, `#packed`, `#align(N)`, `#raw_union`, `using` of a field | Layout of Odin |
+| Records | `struct`, `#packed`, `#align(N)`, `#raw_union`, `using` of a field | Layout of Odin. Named `struct` declarations are nominal; unnamed `struct` types have structural identity |
 | Enumerations | `enum u8 { A = 1, B = 2 }` | Closed: section "Enumerations" |
 | Unions | `union { A, B }`, `#no_nil`, `#shared_nil` | Layout of Odin: the data, then the tag. `switch v in u` reads a copy of the variant; `switch &v in u` names the variant in `u` itself, so a write changes `u` |
 | Distinct types | `Handle :: distinct u64` | No implicit conversion |
@@ -120,11 +120,14 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 
 - **`$T` in a parameter** makes a polymorphic procedure. `$N: int` takes a constant. `where` clauses run at compile time on the types and constants.
 - **Polymorphic records**: `Pool :: struct($T: typeid, $N: int) { items: [N]T }`.
+- **Unnamed records have structural identity.** Two unnamed `struct { ... }` types with the same field names, field types, order, and record flags (`#packed`, `#align(N)`, `#raw_union`, `using`) share one canonical type identity. Named declarations (`A :: struct { ... }`, `B :: struct { ... }`) remain nominal and distinct.
+- **Structural interfaces (`$T/interface S` and `$T: typeid/interface S`)** check that `T` is a `struct` providing every field declared in `S` with a matching type, in any order, at any offset, directly or through `using`, alongside any extra fields. `interface` is a contextual keyword after `/` on `$T` or `typeid`, so `interface` remains a normal identifier everywhere else.
+- **`S` is any `struct`**, named, unnamed, or polymorphic. Inside compound parameter shapes (`^$T/interface S`, `[]$T/interface S`, `[^]$T/interface S`, `[N]$T/interface S`), matching applies to the element type `T`. When `S` is a polymorphic `struct` template such as `Slice_Like($E)`, matching deduces `$E` from the fields of `T` and rejects conflicting deductions. On failure, the compiler reports the exact cause at the call site: non-struct type, missing field, or mismatched field type.
 - **`[$E]T` against an enumerated array** binds `E` to its index type, as in Odin; against an array with a count, it binds the count.
 - **A polymorphic procedure where a procedure type is expected** (an argument, a variable, a field) makes the instance whose parameter types are the ones of the expected type, as in Odin: `grow: Grow = arena_grow`. A parameter `$N` takes a constant, which no procedure type gives, so such a procedure is refused there.
-- **A group chooses a polymorphic member only when the arguments fit the shapes of its parameters**: a pointer for `^$T`, an instance of `Input` for `Input($T, $w)`. A parameter of a record with a default value binds from the instance too.
+- **A group chooses a polymorphic member only when the arguments fit the shapes and interfaces of its parameters**: a pointer for `^$T`, an instance of `Input` for `Input($T, $w)`, or a struct satisfying `$T/interface S`. A parameter of a record with a default value binds from the instance too.
 - **One instance for each set of arguments.** The key of an instance is the procedure and the canonical type identities of its arguments. The cache of instances is shared by all threads ([../infrastructure/compiler_architecture.md](../infrastructure/compiler_architecture.md), "Typecheck").
-- **Why not generics with interfaces (traits).** A `where` clause is code that runs at compile time. It says the same thing with no second language of constraints, and Odin code uses it in 386 files of modus.
+- **Why not traits or dynamic interfaces.** `$T/interface S` reuses ordinary `struct` definitions for compile-time structural checks, with no second constraint language, no `impl` blocks, and no hidden vtables. `where` clauses handle arbitrary compile-time predicates alongside it, as in 386 files of modus.
 
 ## Enumerations
 

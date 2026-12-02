@@ -45,6 +45,16 @@ static u32 field_through_using(Types *types, u32 type, Text name, u64 *offset) {
     return result;
 }
 
+// A field of a record directly or through any depth of using fields, or 0.
+u32 field_find_reachable(Types *types, u32 type, Text name) {
+    u32 result = field_find(types, type, name);
+    if (result == 0) {
+        u64 offset = 0;
+        result = field_through_using(types, type, name, &offset);
+    }
+    return result;
+}
+
 // module.name: a declaration of an imported source module.
 static Operand check_imported(Checker *c, u32 node, u32 import_entity) {
     Source *s = c->source;
@@ -179,8 +189,9 @@ static Operand check_value_selector(Checker *c, u32 node) {
                 suggest_field(c, type, name);
             } else {
                 program->node_entities[node] = field;
-                // The offset of the record of a field reached through using.
-                program->node_constants[node] = (u32)extra;
+                // The offset of the record of a field reached through using;
+                // stored on result so record() preserves it in node_constants.
+                result.constant = (u32)extra;
                 result.mode = mode;
                 result.type = types->field_types[field];
                 // A field of a constant record whose value is a constant is

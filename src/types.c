@@ -360,6 +360,15 @@ u32 type_tuple(Types *types, u32 first_field, u32 count) {
     return result;
 }
 
+u32 type_struct(Types *types, u32 first_field, u32 field_count, u8 flags, u32 align_override) {
+    bool created;
+    u32 result = shape_intern(types, KIND_STRUCT, 0, align_override, 0, first_field, field_count, 0, flags, 0, &created);
+    if (created) type_layout_struct(types, result, align_override);
+    if (!created && first_field + field_count == types->field_count) types->field_count = first_field;
+    pending_fields_back(types, first_field, field_count, created);
+    return result;
+}
+
 u32 type_new(Types *types, Type_Kind kind) {
     u32 result = type_raw(types, kind, 0, 1, 0);
     types->field_firsts[result] = types->field_count;
@@ -580,7 +589,26 @@ void type_print(Types *types, u32 type, Output *output) {
             }
             break;
         }
-        case KIND_STRUCT: output_c(output, "struct"); break;
+        case KIND_STRUCT: {
+            output_c(output, "struct");
+            if (types->flags[type] & TYPE_FLAG_PACKED) output_c(output, " #packed");
+            if (types->flags[type] & TYPE_FLAG_RAW_UNION) output_c(output, " #raw_union");
+            if (types->counts[type] != 0) {
+                output_c(output, " #align(");
+                output_u64(output, types->counts[type]);
+                output_c(output, ")");
+            }
+            output_c(output, " {");
+            u32 first = types->field_firsts[type];
+            for (u32 i = 0; i < types->field_counts[type]; i++) {
+                output_c(output, i == 0 ? " " : ", ");
+                output_text(output, types->field_names[first + i]);
+                output_c(output, ": ");
+                type_print(types, types->field_types[first + i], output);
+            }
+            output_c(output, types->field_counts[type] > 0 ? " }" : "}");
+            break;
+        }
         case KIND_UNION: output_c(output, "union"); break;
         case KIND_ENUM: output_c(output, "enum"); break;
         default: output_c(output, "?"); break;

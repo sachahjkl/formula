@@ -169,6 +169,9 @@ u32 type_bit_set(Types *types, u32 element, u32 backing, u64 lowest, u64 bits);
 // that exists are reused.
 u32 type_procedure(Types *types, u32 first_field, u32 parameter_count, u32 result_count, u8 flags, u8 call_form);
 u32 type_tuple(Types *types, u32 first_field, u32 count);
+// An unnamed record type, interned by its fields, flags (#packed, #raw_union,
+// using) and #align override. Named records use type_new and remain nominal.
+u32 type_struct(Types *types, u32 first_field, u32 field_count, u8 flags, u32 align_override);
 
 // A type with a name of its own: a record, a union, an enumeration, a
 // distinct type. Each call gives a new type; the caller fills its fields.

@@ -149,6 +149,8 @@ typedef struct Checker {
 } Checker;
 
 // Diagnostics. Each one names the place of the token of the node.
+u32 error_node_start(Source *s, u32 node);
+u32 error_node_end(Source *s, u32 node);
 void error_at(Checker *c, u32 node, const char *message);
 bool entity_owned(Checker *c, u32 entity);
 void error_with_type(Checker *c, u32 node, const char *message, u32 type);
@@ -219,6 +221,7 @@ void mark_address_taken(Checker *c, u32 node);
 
 // Memory.
 u32 field_find(Types *types, u32 type, Text name);
+u32 field_find_reachable(Types *types, u32 type, Text name);
 Operand check_selector(Checker *c, u32 node);
 Operand check_implicit_selector(Checker *c, u32 node, u32 expected);
 Operand check_index(Checker *c, u32 node);

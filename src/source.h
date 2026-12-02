@@ -58,8 +58,8 @@
     X(BIT_SET_TYPE)         /* a: the element (a type or a range); b: the backing type or 0 */ \
     X(DISTINCT_TYPE)        /* a: the type */ \
     X(PROCEDURE_TYPE)       /* token: 'proc'; a: record [call form string token or 0, parameters list, results list, flags] */ \
-    X(POLYMORPHIC_TYPE)     /* $T, $T/S; token: the name; a: the specialisation or 0 */ \
-    X(TYPEID_TYPE)          /* typeid, typeid/T; a: the specialisation or 0 */ \
+    X(POLYMORPHIC_TYPE)     /* $T, $T/S, $T/interface S; token: the name; a: the specialisation or 0; b: POLYMORPHIC_* flags */ \
+    X(TYPEID_TYPE)          /* typeid, typeid/T, typeid/interface T; a: the specialisation or 0; b: POLYMORPHIC_* flags */ \
     X(FIELD)                /* a parameter, a result, a field: a: record [flags, names list, type or 0, default or 0, tag token or 0] */ \
     /* Statements */ \
     X(EXPRESSION_STATEMENT) /* a: the expression */ \
@@ -115,6 +115,11 @@ enum {
 // The flags of a procedure type.
 enum {
     PROCEDURE_DIVERGING = 1, // -> !
+};
+
+// The flags of a polymorphic type ($T/interface S) and typeid/interface S.
+enum {
+    POLYMORPHIC_INTERFACE = 1,
 };
 
 // The flags of a range for and of a switch.

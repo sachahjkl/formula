@@ -85,9 +85,19 @@ sum :: proc(values: []$T) -> T {
 Pair :: struct($T: typeid) { first, second: T }
 
 small :: proc(a: $T) -> T where size_of(T) <= 4 { return a }
+
+Has_XY :: struct { x, y: f32 }
+Slice_Like :: struct($E: typeid) { data: [^]E, len: int }
+
+norm2 :: proc(p: $T/interface Has_XY) -> f32 { return p.x * p.x + p.y * p.y }
+first :: proc(s: $T/interface Slice_Like($E)) -> E { return s.data[0] }
 ```
 
 Each set of type arguments makes one instance. The compiler deduces `$T` from the arguments.
+
+`$T/interface S` checks at compile time that `T` is a `struct` providing every field declared in `S` with a matching type, in any order, directly or through `using`. `S` can be a named `struct`, an unnamed `struct`, or a polymorphic `struct` template whose parameters are deduced from `T`. `interface` is a contextual keyword after `/` on `$T` or `typeid`, so it stays a valid identifier everywhere else.
+
+Unnamed `struct { ... }` types have structural identity: two unnamed records with the same field names, field types, order, and record flags (`#packed`, `#align(N)`, `#raw_union`, `using`) are the same type. Named declarations (`A :: struct { ... }`, `B :: struct { ... }`) remain nominal and distinct.
 
 ### The context
 

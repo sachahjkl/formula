@@ -11,7 +11,7 @@ static bool names_global_variable(Checker *c, u32 node);
 
 // The end of the text of a node: the end of its last token. diagnostic_end
 // keeps the line of the first token only.
-static u32 node_end(Source *s, u32 node) {
+u32 error_node_end(Source *s, u32 node) {
     u32 last = s->node_ends[node];
     u32 result = s->token_ends[s->node_tokens[node]];
     if (last > s->node_tokens[node] && last < s->token_count && s->token_ends[last] > result) result = s->token_ends[last];
@@ -21,7 +21,7 @@ static u32 node_end(Source *s, u32 node) {
 // The first token of the text of a node: an operator or a postfix form
 // starts at its left operand. A selector keeps its name: its errors are
 // about the field.
-static u32 node_start(Source *s, u32 node) {
+u32 error_node_start(Source *s, u32 node) {
     u32 result = s->node_tokens[node];
     u32 at = node;
     bool left = true;
@@ -44,9 +44,9 @@ void error_at(Checker *c, u32 node, const char *message) {
         speculation_fail();
     } else if (!c->unit_waits) {
         // A unit that waits checks again later: what it says now may come from its wait.
-        u32 token = node_start(s, node);
+        u32 token = error_node_start(s, node);
         diagnostic_begin(s, s->token_starts[token], message);
-        diagnostic_end(s, s->token_starts[token], node_end(s, node));
+        diagnostic_end(s, s->token_starts[token], error_node_end(s, node));
         s->error_count++;
     }
 }
@@ -56,13 +56,13 @@ void error_with_type(Checker *c, u32 node, const char *message, u32 type) {
     if (c->speculative) {
         speculation_fail();
     } else if (!c->unit_waits) {
-        u32 token = node_start(s, node);
+        u32 token = error_node_start(s, node);
         u32 offset = s->token_starts[token];
         // The message, then the type: "message: ^i32".
         diagnostic_begin(s, offset, message);
         output_c(s->diagnostics, ": ");
         type_print(c->types, type, s->diagnostics);
-        diagnostic_end(s, offset, node_end(s, node));
+        diagnostic_end(s, offset, error_node_end(s, node));
         s->error_count++;
     }
 }
@@ -738,7 +738,7 @@ static u32 check_enum_type(Checker *c, u32 node) {
     return result;
 }
 
-static u32 check_struct_type(Checker *c, u32 node, u32 result) {
+static u32 check_struct_type(Checker *c, u32 node, u32 named) {
     Source *s = c->source;
     Types *types = c->types;
     u32 fields_record = s->node_a[node];
@@ -747,18 +747,28 @@ static u32 check_struct_type(Checker *c, u32 node, u32 result) {
     u32 fields = record_field(s, fields_record, 3);
     u32 align_node = record_field(s, fields_record, 4);
     if (polymorphic != 0 && c->instance_depth == 0) error_at(c, node, "a record with parameters is a declaration at the level of the file");
-    if (flags & STRUCT_PACKED) types->flags[result] |= TYPE_FLAG_PACKED;
-    if (flags & STRUCT_RAW_UNION) types->flags[result] |= TYPE_FLAG_RAW_UNION;
-    // The types of the fields first: their own types can add fields.
+    u8 type_flags = 0;
+    if (flags & STRUCT_PACKED) type_flags |= TYPE_FLAG_PACKED;
+    if (flags & STRUCT_RAW_UNION) type_flags |= TYPE_FLAG_RAW_UNION;
+    // The types of the fields and any #align expression first: they can add
+    // fields of their own, which must not come between the fields of this one.
     for (u32 i = 0; i < list_count(s, fields); i++) {
         u32 field = list_items(s, fields)[i];
         u32 type_node = record_field(s, s->node_a[field], 2);
         u32 type = type_node != 0 ? check_type(c, type_node) : TYPE_INVALID;
-        if (type == result) error_at(c, type_node, "a record cannot hold itself: hold a pointer to it");
+        if (named != 0 && type == named) error_at(c, type_node, "a record cannot hold itself: hold a pointer to it");
         // A field has no default value, as in Odin: a record starts at zero.
         u32 default_node = record_field(s, s->node_a[field], 3);
         if (default_node != 0) error_at(c, default_node, "a field of a record has no default value: a record starts at zero");
         c->program->node_types[field] = type;
+    }
+    u32 align = 0;
+    if (align_node != 0) {
+        Operand value = check_expression(c, align_node, TYPE_INT);
+        if (value.mode == MODE_CONSTANT && c->program->constants.kinds[value.constant] == CONSTANT_INTEGER) {
+            align = (u32)c->program->constants.integers[value.constant].low;
+        }
+        if (align == 0 || (align & (align - 1)) != 0) error_at(c, align_node, "#align takes a power of two");
     }
     u32 first = type_fields_next(types);
     u32 count = 0;
@@ -773,21 +783,21 @@ static u32 check_struct_type(Checker *c, u32 node, u32 result) {
             }
             u32 f = type_field_add(types, name, c->program->node_types[field]);
             types->field_flags[f] = record_field(s, field_record, 0) & FIELD_USING;
-            types->field_nodes[f] = field;
+            // Unnamed structs are interned structurally, so AST node indices
+            // must not distinguish identical shapes.
+            types->field_nodes[f] = named != 0 ? field : 0;
             count++;
         }
     }
-    types->field_firsts[result] = first;
-    types->field_counts[result] = count;
-    u32 align = 0;
-    if (align_node != 0) {
-        Operand value = check_expression(c, align_node, TYPE_INT);
-        if (value.mode == MODE_CONSTANT && c->program->constants.kinds[value.constant] == CONSTANT_INTEGER) {
-            align = (u32)c->program->constants.integers[value.constant].low;
-        }
-        if (align == 0 || (align & (align - 1)) != 0) error_at(c, align_node, "#align takes a power of two");
+    u32 result = named;
+    if (named != 0) {
+        types->flags[named] |= type_flags;
+        types->field_firsts[named] = first;
+        types->field_counts[named] = count;
+        type_layout_struct(types, named, align);
+    } else {
+        result = type_struct(types, first, count, type_flags, align);
     }
-    type_layout_struct(types, result, align);
     return result;
 }
 
@@ -924,7 +934,7 @@ static u32 check_type_expression(Checker *c, u32 node, u32 named) {
         result = type_distinct(types, of);
         break;
     }
-    case NODE_STRUCT_TYPE: result = check_struct_type(c, node, named != 0 ? named : type_new(types, KIND_STRUCT)); break;
+    case NODE_STRUCT_TYPE: result = check_struct_type(c, node, named); break;
     case NODE_UNION_TYPE: result = check_union_type(c, node, named != 0 ? named : type_new(types, KIND_UNION)); break;
     case NODE_ENUM_TYPE: result = check_enum_type(c, node); break;
     case NODE_PROCEDURE_TYPE: result = check_procedure_type(c, node); break;
