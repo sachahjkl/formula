@@ -596,6 +596,44 @@ html_unescape :: proc(text: string) -> string {
 }
 
 formula_standard_hint :: proc(kind, tok: string) -> (title: string, hint: string, ok: bool) {
+	// Built-in primitive types can arrive as either "ty" or "kw" (for example `typeid`).
+	switch tok {
+	case "bool":
+		return "", "Boolean value (true or false, 1 byte).", true
+	case "b8", "b16", "b32", "b64":
+		return "", "Fixed-width boolean stored in an integer of the named bit width.", true
+	case "i8", "i16", "i32", "i64", "i128":
+		return "", "Signed two's-complement integer; arithmetic wraps on overflow.", true
+	case "u8", "u16", "u32", "u64", "u128", "byte":
+		return "", "Unsigned integer; arithmetic wraps on overflow.", true
+	case "int":
+		return "", "Signed machine-width integer (64-bit on x86-64).", true
+	case "uint":
+		return "", "Unsigned machine-width integer (64-bit on x86-64).", true
+	case "uintptr":
+		return "", "Unsigned integer wide enough to hold a memory address.", true
+	case "f32":
+		return "", "IEEE 754 single-precision (32-bit) floating-point number.", true
+	case "f64":
+		return "", "IEEE 754 double-precision (64-bit) floating-point number.", true
+	case "rune":
+		return "", "Unicode scalar value (32-bit signed code point).", true
+	case "string":
+		return "", "Immutable UTF-8 byte slice (pointer + byte length).", true
+	case "cstring":
+		return "", "NUL-terminated byte pointer for C and firmware borders.", true
+	case "rawptr":
+		return "", "Untyped memory address (equivalent to C void*).", true
+	case "typeid":
+		return "", "Unique compile-time and runtime type identifier.", true
+	case "builtin":
+		return "", "Compiler built-in procedure evaluated or lowered directly by formula.", true
+	}
+
+	if len(tok) >= 2 && tok[0] == '$' {
+		return "", "Polymorphic parameter deduced at each call site and monomorphized.", true
+	}
+
 	switch kind {
 	case "kw":
 		switch tok {
@@ -611,8 +649,12 @@ formula_standard_hint :: proc(kind, tok: string) -> (title: string, hint: string
 			return "", "Packed bitmask over a closed enum or integer range.", true
 		case "union":
 			return "", "Tagged union holding one variant value at a time.", true
+		case "distinct":
+			return "", "Defines a distinct named type with no implicit conversion from its underlying type.", true
 		case "switch":
 			return "", "Branches on values or union variants; dense integer switches compile to jump tables.", true
+		case "when":
+			return "", "Compile-time conditional branch; untaken branches are not lowered.", true
 		case "defer":
 			return "", "Runs at scope exit in reverse order, across every return path.", true
 		case "or_return":
@@ -629,6 +671,8 @@ formula_standard_hint :: proc(kind, tok: string) -> (title: string, hint: string
 			return "", "Overrides fields of the implicit context for the duration of this block.", true
 		case "import":
 			return "", "Imports a sibling folder or a named collection (\"collection:path\").", true
+		case "using":
+			return "", "Forwards fields of an embedded record into the enclosing scope or struct.", true
 		}
 	case "op":
 		switch tok {
@@ -647,15 +691,34 @@ formula_standard_hint :: proc(kind, tok: string) -> (title: string, hint: string
 			return "", "Extends the program's implicit context record with a field and default value.", true
 		case "#run":
 			return "", "Executes arbitrary Formula code during compilation.", true
-		}
-	case "ty":
-		switch tok {
-		case "int":
-			return "", "Signed machine-width integer (64-bit on x86-64).", true
-		case "typeid":
-			return "", "Compile-time type identity value.", true
-		case "$T", "$E":
-			return "", "Polymorphic type parameter deduced at each call site and monomorphized.", true
+		case "#packed":
+			return "", "Removes alignment padding between struct fields.", true
+		case "#raw_union":
+			return "", "Untagged C-style union where all fields overlap at offset 0.", true
+		case "#align":
+			return "", "Sets the minimum byte alignment of a record.", true
+		case "#simd":
+			return "", "First-class fixed-width SIMD vector type (#simd[N]T).", true
+		case "#soa":
+			return "", "Structure-of-arrays layout storing each field in its own contiguous array.", true
+		case "#no_bounds_check":
+			return "", "Disables runtime array and slice bounds checks inside the annotated block.", true
+		case "#partial":
+			return "", "Allows a switch over an enumeration or union to omit cases.", true
+		case "#force_inline":
+			return "", "Requires the compiler to inline calls to this procedure.", true
+		case "#force_no_inline":
+			return "", "Prevents the compiler from inlining calls to this procedure.", true
+		case "#load":
+			return "", "Embeds the bytes of a declared input file at compile time.", true
+		case "#insert":
+			return "", "Inserts generated Formula code produced at compile time.", true
+		case "#code":
+			return "", "Captures an AST block as a compile-time value.", true
+		case "#assert":
+			return "", "Fails compilation if the constant boolean condition is false.", true
+		case "#config":
+			return "", "Reads a compile-time configuration constant supplied by the build.", true
 		}
 	case "fn":
 		if tok == "size_of" {
@@ -750,6 +813,9 @@ formula_highlight_source :: proc(
 		}
 
 		cls := token_css_class(tok.k)
+		if raw == "typeid" {
+			cls = "tok-ty"
+		}
 		hint_title := ""
 		hint_text := ""
 		has_hint := false
@@ -937,7 +1003,7 @@ docs_render_markdown :: proc(compiler_path, doc: string, idx: ^Symbol_Index, cur
 			}
 			code := strings.to_string(code_b)
 			if lang == "formula" {
-				hl := formula_highlight_source(compiler_path, code, idx, current_mod, false) or_return
+				hl := formula_highlight_source(compiler_path, code, idx, current_mod, true) or_return
 				fmt.sbprintf(&b, "<pre><code>%s</code></pre>\n", hl)
 			} else {
 				fmt.sbprintf(&b, "<pre><code>%s</code></pre>\n", html_escape(code))
@@ -1029,8 +1095,8 @@ docs_render_module_body :: proc(compiler_path: string, mod: Doc_Module, idx: ^Sy
 			}
 			strings.write_string(&b, "</div>\n")
 
-			// Highlighted signature with clickable cross-references.
-			sig_hl := formula_highlight_source(compiler_path, d.signature, idx, mod.module, false, d.name) or_return
+			// Highlighted signature with clickable cross-references and tooltips.
+			sig_hl := formula_highlight_source(compiler_path, d.signature, idx, mod.module, true, d.name) or_return
 			fmt.sbprintf(&b, "<pre class=\"decl-sig\"><code>%s</code></pre>\n", sig_hl)
 
 			// Metadata line (layout, interfaces, where clauses, attributes).
@@ -1084,7 +1150,7 @@ docs_render_module_body :: proc(compiler_path: string, mod: Doc_Module, idx: ^Sy
 				}
 				strings.write_string(&b, "<th>Notes</th></tr></thead><tbody>\n")
 				for f in d.fields {
-					type_hl := formula_highlight_source(compiler_path, f.type, idx, mod.module, false) or_return
+					type_hl := formula_highlight_source(compiler_path, f.type, idx, mod.module, true) or_return
 					name_prefix := f.is_using ? "using " : ""
 					fmt.sbprintf(&b, "<tr><td><code>%s%s</code></td><td><code>%s</code></td>", name_prefix, html_escape(f.name), type_hl)
 					if !d.polymorphic {
@@ -1108,7 +1174,7 @@ docs_render_module_body :: proc(compiler_path: string, mod: Doc_Module, idx: ^Sy
 			if d.kind == "union" && len(d.variants) > 0 {
 				strings.write_string(&b, "<div class=\"table-wrap\"><table><thead><tr><th>Variant</th><th>Notes</th></tr></thead><tbody>\n")
 				for v in d.variants {
-					v_hl := formula_highlight_source(compiler_path, v.type, idx, mod.module, false) or_return
+					v_hl := formula_highlight_source(compiler_path, v.type, idx, mod.module, true) or_return
 					fmt.sbprintf(&b, "<tr><td><code>%s</code></td><td>%s</td></tr>\n", v_hl, docs_render_inline(v.doc, idx, mod.module))
 				}
 				strings.write_string(&b, "</tbody></table></div>\n")
