@@ -176,7 +176,6 @@ typedef struct Source {
 
     u8 *token_kinds;
     u32 *token_starts;
-    u32 *token_ends;
     u32 token_count;
     u32 token_capacity;
 
@@ -239,6 +238,7 @@ u32 word_end(Source *source, u32 offset);
 // The file, the line and the column of an offset of the text.
 void source_place(Source *source, u32 offset, u32 *file, u32 *line, u32 *column);
 u32 file_of_node(Source *source, u32 node);
+u32 token_end(Source *source, u32 token);
 Text token_text(Source *source, u32 token);
 
 // Appends a file to the text and to the arrays: its tokens, then its nodes.

@@ -5,7 +5,9 @@
 void *memcpy(void *destination, const void *source, u64 count) {
     u8 *to = destination;
     const u8 *from = source;
-    for (u64 i = 0; i < count; i++) to[i] = from[i];
+    u64 i = 0;
+    for (; i + 8 <= count; i += 8) *(u64 *)(to + i) = *(const u64 *)(from + i);
+    for (; i < count; i++) to[i] = from[i];
     return destination;
 }
 

@@ -75,6 +75,7 @@ At 1,000,000 lines per second, 9 effective cores and a serial part of 5% give 0.
 
 - **One thread reaches the debug goal of 1,000,000 lines per second.** The parallel compiler is then a margin, not the way to the goal.
 - **The cause of the gain was the zeroing of reused memory.** A push in a scratch arena zeroes the bytes that an earlier push touched. The tables of each procedure were large (an IR of 256 values, a table of 1,024 definitions), and their zeroing was 20% of the time. The first sizes are now small, and the arrays of the IR, which their writer fills, are not zeroed. An integer literal also divided by its base on 128 bits at each digit (16% of the time); it now takes a path of 64 bits.
+- **2026-12-02, the lexer under its plan.** First-byte `switch` dispatch, 8-byte SWAR scanning for horizontal whitespace and quoted strings, inline keyword comparison, skipping `lex_chunked` on one thread, and removing the `token_ends` array (rescanning token end offsets on demand in `token_end`) brought the lexer from 45.9 ms to 22.8 ms on one thread (22.8 ns per line, 43.8 million lines per second, about 103 cycles per line at 4.5 GHz — under the 150-cycle budget) and 10.3 ms across threads (97 million lines per second). Total single-thread compile (`lex to generate`) reached 558 ms (1.79 million lines per second).
 
 ## The measures
 

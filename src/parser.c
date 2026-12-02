@@ -552,9 +552,9 @@ static u32 parse_operand(Parser *p) {
     switch (peek(p)) {
     case TOKEN_NAME:
         p->token++;
-        if (text_equal(token_text(p->source, token), TEXT("map")) && peek(p) == TOKEN_LEFT_BRACKET) {
+        if (peek(p) == TOKEN_LEFT_BRACKET && text_equal(token_text(p->source, token), TEXT("map"))) {
             fail_at(p, token, "formula has no map type: use Map(K, V) of the base library, whose procedures take an allocator");
-        } else if (text_equal(token_text(p->source, token), TEXT("asm")) && peek(p) == TOKEN_LEFT_PARENTHESIS) {
+        } else if (peek(p) == TOKEN_LEFT_PARENTHESIS && text_equal(token_text(p->source, token), TEXT("asm"))) {
             fail_at(p, token, "inline assembly is not in formula: an intrinsic gives each instruction, as intrinsics.x86_cpuid");
         } else {
             result = node_add(p, NODE_NAME, token, 0, 0);
@@ -1594,9 +1594,12 @@ static u32 attributes_ahead(Parser *p) {
 // 'foreign' as a word of Odin: foreign name { ... } or foreign import.
 static bool foreign_at(Parser *p, u32 ahead) {
     bool result = false;
-    if (peek_at(p, ahead) == TOKEN_NAME && text_equal(token_text(p->source, p->token + ahead), TEXT("foreign"))) {
+    if (peek_at(p, ahead) == TOKEN_NAME) {
         Token_Kind next = peek_at(p, ahead + 1);
-        result = next == TOKEN_IMPORT || (next == TOKEN_NAME && peek_at(p, ahead + 2) == TOKEN_LEFT_BRACE);
+        if ((next == TOKEN_IMPORT || (next == TOKEN_NAME && peek_at(p, ahead + 2) == TOKEN_LEFT_BRACE)) &&
+            text_equal(token_text(p->source, p->token + ahead), TEXT("foreign"))) {
+            result = true;
+        }
     }
     return result;
 }

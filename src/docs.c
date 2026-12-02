@@ -211,7 +211,7 @@ int command_tokens(Arena *arena, int count, Text *arguments, Output *out, Output
                     Token_Kind k = (Token_Kind)source.token_kinds[i];
                     if (k == TOKEN_END) break;
                     u32 s = source.token_starts[i] - base;
-                    u32 e = source.token_ends[i] - base;
+                    u32 e = token_end(&source, i) - base;
                     if (s > limit) s = limit;
                     if (e > limit) e = limit;
                     if (s > cursor) emit_gap_comments(bytes.bytes, cursor, s, out, &first);
@@ -223,7 +223,7 @@ int command_tokens(Arena *arena, int count, Text *arguments, Output *out, Output
                     // Combine `#name` into one directive token.
                     if (k == TOKEN_HASH && i + 1 < tok_count && source.token_kinds[i + 1] == TOKEN_NAME) {
                         u32 ns = source.token_starts[i + 1] - base;
-                        u32 ne = source.token_ends[i + 1] - base;
+                        u32 ne = token_end(&source, i + 1) - base;
                         if (ns == e) {
                             emit_token_span(out, &first, "dir", s, ne);
                             cursor = ne;
@@ -234,7 +234,7 @@ int command_tokens(Arena *arena, int count, Text *arguments, Output *out, Output
                     // Combine `$Name` into one polymorphic type parameter token.
                     if (k == TOKEN_DOLLAR && i + 1 < tok_count && source.token_kinds[i + 1] == TOKEN_NAME) {
                         u32 ns = source.token_starts[i + 1] - base;
-                        u32 ne = source.token_ends[i + 1] - base;
+                        u32 ne = token_end(&source, i + 1) - base;
                         if (ns == e) {
                             emit_token_span(out, &first, "ty", s, ne);
                             cursor = ne;
@@ -245,7 +245,7 @@ int command_tokens(Arena *arena, int count, Text *arguments, Output *out, Output
                     // Combine `:=` into one operator token.
                     if (k == TOKEN_COLON && i + 1 < tok_count && source.token_kinds[i + 1] == TOKEN_EQUAL) {
                         u32 ns = source.token_starts[i + 1] - base;
-                        u32 ne = source.token_ends[i + 1] - base;
+                        u32 ne = token_end(&source, i + 1) - base;
                         if (ns == e) {
                             emit_token_span(out, &first, "op", s, ne);
                             cursor = ne;

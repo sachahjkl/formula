@@ -13,8 +13,11 @@ static bool names_global_variable(Checker *c, u32 node);
 // keeps the line of the first token only.
 u32 error_node_end(Source *s, u32 node) {
     u32 last = s->node_ends[node];
-    u32 result = s->token_ends[s->node_tokens[node]];
-    if (last > s->node_tokens[node] && last < s->token_count && s->token_ends[last] > result) result = s->token_ends[last];
+    u32 result = token_end(s, s->node_tokens[node]);
+    if (last > s->node_tokens[node] && last < s->token_count) {
+        u32 last_end = token_end(s, last);
+        if (last_end > result) result = last_end;
+    }
     return result;
 }
 
