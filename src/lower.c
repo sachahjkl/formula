@@ -4345,7 +4345,7 @@ static void lower_bit_set_for(Lowerer *l, u32 node) {
         words = wide_load(l, set);
     } else {
         Ir_Type set_type = ir_type_of(types, type);
-        u32 wide = ir_type_of(types, TYPE_U64);
+        Ir_Type wide = ir_type_of(types, TYPE_U64);
         bits = set_type == wide ? set : emit(l, IR_CONVERT, wide, set, IR_NO_VALUE, IR_NO_VALUE);
     }
     u32 counter = variable_new(l, IR_64);

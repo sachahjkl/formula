@@ -66,7 +66,7 @@ Site_Search_Entry :: struct {
 // and full internal link + anchor verification.
 site :: proc() -> bool {
 	compiler_ensure() or_return
-	compiler_path := "build/clang/formula"
+	compiler_path := compiler_path_for("clang")
 
 	if os.exists(SITE_OUTPUT) {
 		if err := os.remove_all(SITE_OUTPUT); err != nil {

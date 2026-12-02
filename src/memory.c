@@ -2,6 +2,7 @@
 // no C library, the compiler gives them itself.
 #include "base.h"
 
+#if !defined(_WIN32)
 void *memcpy(void *destination, const void *source, u64 count) {
     u8 *to = destination;
     const u8 *from = source;
@@ -41,6 +42,7 @@ int memcmp(const void *a, const void *b, u64 count) {
     }
     return 0;
 }
+#endif
 
 bool text_equal(Text a, Text b) {
     return a.count == b.count && memcmp(a.bytes, b.bytes, a.count) == 0;

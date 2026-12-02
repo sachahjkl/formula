@@ -27,10 +27,15 @@
 #include "output.c"
 #include "parser.c"
 #include "run.c"
-#include "runner_linux.c"
 #include "slp.c"
 #include "source_load.c"
+#if defined(_WIN32)
+#include "runner_windows.c"
+#include "system_windows.c"
+#else
+#include "runner_linux.c"
 #include "system_linux.c"
+#endif
 #include "test.c"
 #include "types.c"
 #include "vectorize.c"

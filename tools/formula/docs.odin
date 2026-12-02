@@ -118,7 +118,7 @@ Symbol_Index :: struct {
 
 // Ensures build/clang/formula exists and build/modus is translated when MODUS_SOURCE is set.
 compiler_ensure :: proc() -> bool {
-	if !os.exists("build/clang/formula") {
+	if !os.exists(compiler_path_for("clang")) {
 		sources := sources_collect() or_return
 		compiler_build(.Clang, false, sources) or_return
 	}

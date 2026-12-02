@@ -110,7 +110,7 @@ void x64_move_constant(Emitter *e, u8 destination, i64 value) {
         x64_rex(e, false, 0, 0, destination, false);
         x64_emit(e, (u8)(0xB8 + (destination & 7)));
         x64_emit_u32(e, (u32)value);
-    } else if (value >= -0x80000000L && value < 0) {
+    } else if (value >= (i64)-2147483647 - 1 && value < 0) {
         x64_rex(e, true, 0, 0, destination, false);
         x64_emit(e, 0xC7);
         x64_emit(e, (u8)(0xC0 | (destination & 7)));

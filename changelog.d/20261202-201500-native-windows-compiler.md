@@ -1,0 +1,3 @@
+type: Added
+
+**Native Windows x86-64 compiler (`formula.exe`) and Windows CI**: Added `src/system_windows.c` (on-demand committed virtual-memory arenas, UTF-16 Win32 file/directory I/O, TLS thread context, `WaitOnAddress` synchronization, and Win32 worker threads) and `src/runner_windows.c` (with a Win64-to-System-V in-memory call trampoline preserving `rdi`, `rsi`, `r15`, and `xmm6`–`xmm15`). Updated `tools/formula` to build and test `formula.exe` and execute `windows_system.exe` natively on Windows, backed by a `windows-2025` GitHub Actions CI job publishing verified `formula-windows-x64` artifacts.

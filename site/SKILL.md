@@ -9,7 +9,7 @@ Formula is a low-level, data-oriented systems programming language close to base
 
 ## Quick Start
 
-Enter the Nix development shell, build the compiler, and run a file in memory:
+Enter the Nix development shell on Linux (or a shell with `clang` and `odin` on Windows), build the compiler, and run a file in memory:
 
 ```bash
 nix develop

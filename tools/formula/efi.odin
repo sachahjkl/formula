@@ -10,27 +10,42 @@ import "core:strings"
 // here: efi-run, an opt-in command, runs it in QEMU.
 efi_test :: proc() -> bool {
 	files: [Compiler][]byte
-	for compiler in Compiler {
-		name := COMPILER_NAMES[compiler]
-		folder := fmt.tprintf("build/examples/%s", name)
-		state, output := command_to_file({fmt.tprintf("build/%s/formula", name), "--out", folder, "build", "examples/efi_hello/build.fm"}, fmt.tprintf("build/%s/build-output", name)) or_return
+	clang_formula := compiler_path_for("clang")
+	when ODIN_OS == .Windows {
+		state, output := command_to_file({clang_formula, "--out", "build/examples/clang", "build", "examples/efi_hello/build.fm"}, "build/clang/build-output") or_return
 		if state.exit_code != 0 {
-			fmt.eprintfln("formula: the build of examples/efi_hello by %s failed:\n%s", name, string(output))
+			fmt.eprintfln("formula: the build of examples/efi_hello by clang failed:\n%s", string(output))
 			return false
 		}
-		path := fmt.tprintf("%s/hello.efi", folder)
-		bytes, read_error := os.read_entire_file(path, context.allocator)
+		bytes, read_error := os.read_entire_file("build/examples/clang/hello.efi", context.allocator)
 		if read_error != nil {
-			fmt.eprintfln("formula: the build of examples/efi_hello wrote no %s: %v", path, read_error)
+			fmt.eprintfln("formula: the build of examples/efi_hello wrote no hello.efi: %v", read_error)
 			return false
 		}
-		files[compiler] = bytes
+		files[.Clang] = bytes
+	} else {
+		for compiler in Compiler {
+			name := COMPILER_NAMES[compiler]
+			folder := fmt.tprintf("build/examples/%s", name)
+			state, output := command_to_file({compiler_path_for(name), "--out", folder, "build", "examples/efi_hello/build.fm"}, fmt.tprintf("build/%s/build-output", name)) or_return
+			if state.exit_code != 0 {
+				fmt.eprintfln("formula: the build of examples/efi_hello by %s failed:\n%s", name, string(output))
+				return false
+			}
+			path := fmt.tprintf("%s/hello.efi", folder)
+			bytes, read_error := os.read_entire_file(path, context.allocator)
+			if read_error != nil {
+				fmt.eprintfln("formula: the build of examples/efi_hello wrote no %s: %v", path, read_error)
+				return false
+			}
+			files[compiler] = bytes
+		}
+		if string(files[.Clang]) != string(files[.Chibicc]) {
+			fmt.eprintln("formula: the outputs hello.efi of examples/efi_hello from clang and chibicc differ")
+			return false
+		}
 	}
-	if string(files[.Clang]) != string(files[.Chibicc]) {
-		fmt.eprintln("formula: the outputs hello.efi of examples/efi_hello from clang and chibicc differ")
-		return false
-	}
-	release_state, release_output := command_to_file({"build/clang/formula", "--release", "--out", "build/examples/release", "build", "examples/efi_hello/build.fm"}, "build/clang/build-output") or_return
+	release_state, release_output := command_to_file({clang_formula, "--release", "--out", "build/examples/release", "build", "examples/efi_hello/build.fm"}, "build/clang/build-output") or_return
 	if release_state.exit_code != 0 {
 		fmt.eprintfln("formula: the release build of examples/efi_hello failed:\n%s", string(release_output))
 		return false
@@ -43,7 +58,11 @@ efi_test :: proc() -> bool {
 	efi_headers_check(files[.Clang], "examples/efi_hello/hello.efi") or_return
 	efi_headers_check(release, "examples/efi_hello/hello.efi of the release mode") or_return
 	windows_pe_test() or_return
-	return modus_boot_test()
+	when ODIN_OS == .Windows {
+		return true
+	} else {
+		return modus_boot_test()
+	}
 }
 
 // Reads a NUL-terminated ASCII string from `bytes` starting at `at`, bounded by `limit`.
@@ -67,27 +86,42 @@ read_cstring :: proc(bytes: []byte, at: int) -> (text: string, ok: bool) {
 // 12), DLL imports, and base relocations.
 windows_pe_test :: proc() -> bool {
 	files: [Compiler][]byte
-	for compiler in Compiler {
-		name := COMPILER_NAMES[compiler]
-		folder := fmt.tprintf("build/examples/%s", name)
-		state, output := command_to_file({fmt.tprintf("build/%s/formula", name), "--out", folder, "build", "examples/windows_system/build.fm"}, fmt.tprintf("build/%s/build-output", name)) or_return
+	clang_formula := compiler_path_for("clang")
+	when ODIN_OS == .Windows {
+		state, output := command_to_file({clang_formula, "--out", "build/examples/clang", "build", "examples/windows_system/build.fm"}, "build/clang/build-output") or_return
 		if state.exit_code != 0 {
-			fmt.eprintfln("formula: the build of examples/windows_system by %s failed:\n%s", name, string(output))
+			fmt.eprintfln("formula: the build of examples/windows_system by clang failed:\n%s", string(output))
 			return false
 		}
-		path := fmt.tprintf("%s/windows_system.exe", folder)
-		bytes, read_error := os.read_entire_file(path, context.allocator)
+		bytes, read_error := os.read_entire_file("build/examples/clang/windows_system.exe", context.allocator)
 		if read_error != nil {
-			fmt.eprintfln("formula: the build of examples/windows_system wrote no %s: %v", path, read_error)
+			fmt.eprintfln("formula: the build of examples/windows_system wrote no windows_system.exe: %v", read_error)
 			return false
 		}
-		files[compiler] = bytes
+		files[.Clang] = bytes
+	} else {
+		for compiler in Compiler {
+			name := COMPILER_NAMES[compiler]
+			folder := fmt.tprintf("build/examples/%s", name)
+			state, output := command_to_file({compiler_path_for(name), "--out", folder, "build", "examples/windows_system/build.fm"}, fmt.tprintf("build/%s/build-output", name)) or_return
+			if state.exit_code != 0 {
+				fmt.eprintfln("formula: the build of examples/windows_system by %s failed:\n%s", name, string(output))
+				return false
+			}
+			path := fmt.tprintf("%s/windows_system.exe", folder)
+			bytes, read_error := os.read_entire_file(path, context.allocator)
+			if read_error != nil {
+				fmt.eprintfln("formula: the build of examples/windows_system wrote no %s: %v", path, read_error)
+				return false
+			}
+			files[compiler] = bytes
+		}
+		if string(files[.Clang]) != string(files[.Chibicc]) {
+			fmt.eprintln("formula: the outputs windows_system.exe of examples/windows_system from clang and chibicc differ")
+			return false
+		}
 	}
-	if string(files[.Clang]) != string(files[.Chibicc]) {
-		fmt.eprintln("formula: the outputs windows_system.exe of examples/windows_system from clang and chibicc differ")
-		return false
-	}
-	release_state, release_output := command_to_file({"build/clang/formula", "--release", "--out", "build/examples/release", "build", "examples/windows_system/build.fm"}, "build/clang/build-output") or_return
+	release_state, release_output := command_to_file({clang_formula, "--release", "--out", "build/examples/release", "build", "examples/windows_system/build.fm"}, "build/clang/build-output") or_return
 	if release_state.exit_code != 0 {
 		fmt.eprintfln("formula: the release build of examples/windows_system failed:\n%s", string(release_output))
 		return false
@@ -99,6 +133,15 @@ windows_pe_test :: proc() -> bool {
 	}
 	windows_pe_headers_check(files[.Clang], "examples/windows_system/windows_system.exe") or_return
 	windows_pe_headers_check(release, "examples/windows_system/windows_system.exe of the release mode") or_return
+	when ODIN_OS == .Windows {
+		for exe_path in ([2]string{"build/examples/clang/windows_system.exe", "build/examples/release/windows_system.exe"}) {
+			run_state, run_output := command_to_file({exe_path}, "build/examples/windows-run-output") or_return
+			if run_state.exit_code != 0 || string(run_output) != "windows imports ok\n" {
+				fmt.eprintfln("formula: %s gave exit code %d and output %q", exe_path, run_state.exit_code, string(run_output))
+				return false
+			}
+		}
+	}
 	return true
 }
 

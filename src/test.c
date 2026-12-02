@@ -158,6 +158,7 @@ static void test_file(Test_File *t, Arena *arena, Text text) {
     Text said = {diagnostics->bytes, diagnostics->count};
 
     bool expects_error = false;
+    bool skip_run_on_host = false;
     u32 directives = 0;
     Text rest = text;
     while (rest.count > 0) {
@@ -165,13 +166,17 @@ static void test_file(Test_File *t, Arena *arena, Text text) {
         while (end < rest.count && rest.bytes[end] != '\n') end++;
         Text line = trim((Text){rest.bytes, end});
         rest = end < rest.count ? text_after(rest, end + 1) : (Text){rest.bytes + rest.count, 0};
-        if (starts_with(line, TEXT("// error:"))) {
+        if (starts_with(line, TEXT("// host:"))) {
+#if defined(_WIN32)
+            if (text_equal(trim(text_after(line, 8)), TEXT("linux"))) skip_run_on_host = true;
+#endif
+        } else if (starts_with(line, TEXT("// error:"))) {
             expects_error = true;
             directives++;
             if (!contains(said, trim(text_after(line, 9)))) failure(t, line, "no diagnostic holds this text");
         } else if (starts_with(line, TEXT("// run:"))) {
             directives++;
-            if (compiled) check_run(t, program, line, trim(text_after(line, 7)));
+            if (compiled && !skip_run_on_host) check_run(t, program, line, trim(text_after(line, 7)));
         } else if (starts_with(line, TEXT("// code:"))) {
             directives++;
             if (compiled) check_code(t, arena, program, line, trim(text_after(line, 8)));
@@ -201,7 +206,7 @@ static void test_file(Test_File *t, Arena *arena, Text text) {
                 while (end < lines.count && lines.bytes[end] != '\n') end++;
                 Text line = trim((Text){lines.bytes, end});
                 lines = end < lines.count ? text_after(lines, end + 1) : (Text){lines.bytes + lines.count, 0};
-                if (starts_with(line, TEXT("// run:"))) check_run(t, optimized, line, trim(text_after(line, 7)));
+                if (starts_with(line, TEXT("// run:")) && !skip_run_on_host) check_run(t, optimized, line, trim(text_after(line, 7)));
                 if (starts_with(line, TEXT("// release code:"))) check_code(t, arena, optimized, line, trim(text_after(line, 16)));
             }
         }

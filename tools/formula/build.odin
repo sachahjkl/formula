@@ -19,6 +19,12 @@ CLANG_FLAGS :: []string {
 	"-fno-pic", "-fno-pie", "-Wall", "-Wextra", "-Werror", "-Isrc",
 }
 
+COMPILER_BINARY :: "formula.exe" when ODIN_OS == .Windows else "formula"
+
+compiler_path_for :: proc(folder_name: string) -> string {
+	return fmt.tprintf("build/%s/%s", folder_name, COMPILER_BINARY)
+}
+
 // Runs a command and waits for it. On a failure it prints the command line and its output.
 // If stdout is not nil, it receives the standard output.
 run :: proc(command: []string, stdout: ^[]byte = nil) -> bool {
@@ -66,7 +72,9 @@ sources_collect :: proc() -> (sources: []string, ok: bool) {
 				return nil, false
 			}
 		} else if strings.has_suffix(entry.name, "_linux.s") {
-			append(&list, entry.name)
+			when ODIN_OS != .Windows {
+				append(&list, entry.name)
+			}
 		}
 	}
 	return list[:], true
@@ -79,40 +87,56 @@ compiler_build :: proc(compiler: Compiler, release: bool, sources: []string, fol
 		fmt.eprintfln("formula: cannot create the folder %s: %v", object_folder, error)
 		return false
 	}
-	link: [dynamic]string
-	append(&link, "ld", "-static", "-nostdlib", "-e", "_start", "-o", fmt.tprintf("%s/formula", folder))
-	for source in sources {
-		input := fmt.tprintf("src/%s", source)
-		object := fmt.tprintf("%s/%s.o", object_folder, source)
-		if strings.has_suffix(source, ".s") {
-			run({"as", "-o", object, input}) or_return
-		} else if compiler == .Clang {
-			command: [dynamic]string
-			append(&command, "clang")
-			append(&command, ..CLANG_FLAGS)
-			if release {
-				append(&command, "-O2")
-			} else {
-				append(&command, "-O0", "-g")
-			}
-			append(&command, "-c", "-o", object, input)
-			run(command[:]) or_return
+	when ODIN_OS == .Windows {
+		command: [dynamic]string
+		append(&command, "clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Isrc")
+		if release {
+			append(&command, "-O2")
 		} else {
-			assembly := fmt.tprintf("%s/%s.s", object_folder, strings.trim_suffix(source, ".c"))
-			run({"chibicc", "-Isrc", "-S", "-o", assembly, input}) or_return
-			run({"as", "-o", object, assembly}) or_return
+			append(&command, "-O0", "-g")
 		}
-		append(&link, object)
+		append(&command, fmt.tprintf("src/%s", UNIT_FILE), "-o", fmt.tprintf("%s/%s", folder, COMPILER_BINARY), "-lkernel32", "-lsynchronization")
+		return run(command[:])
+	} else {
+		link: [dynamic]string
+		append(&link, "ld", "-static", "-nostdlib", "-e", "_start", "-o", fmt.tprintf("%s/%s", folder, COMPILER_BINARY))
+		for source in sources {
+			input := fmt.tprintf("src/%s", source)
+			object := fmt.tprintf("%s/%s.o", object_folder, source)
+			if strings.has_suffix(source, ".s") {
+				run({"as", "-o", object, input}) or_return
+			} else if compiler == .Clang {
+				command: [dynamic]string
+				append(&command, "clang")
+				append(&command, ..CLANG_FLAGS)
+				if release {
+					append(&command, "-O2")
+				} else {
+					append(&command, "-O0", "-g")
+				}
+				append(&command, "-c", "-o", object, input)
+				run(command[:]) or_return
+			} else {
+				assembly := fmt.tprintf("%s/%s.s", object_folder, strings.trim_suffix(source, ".c"))
+				run({"chibicc", "-Isrc", "-S", "-o", assembly, input}) or_return
+				run({"as", "-o", object, assembly}) or_return
+			}
+			append(&link, object)
+		}
+		return run(link[:])
 	}
-	return run(link[:])
 }
 
 build :: proc(release: bool) -> bool {
 	sources := sources_collect() or_return
-	for compiler in Compiler {
-		compiler_build(compiler, release, sources) or_return
+	when ODIN_OS == .Windows {
+		return compiler_build(.Clang, release, sources)
+	} else {
+		for compiler in Compiler {
+			compiler_build(compiler, release, sources) or_return
+		}
+		return true
 	}
-	return true
 }
 
 // Runs "formula code" on a file with its output and its diagnostics in one
@@ -120,7 +144,7 @@ build :: proc(release: bool) -> bool {
 // lost the end of the output of a process that ended under load.
 run_to_file :: proc(compiler: Compiler, path: string, release := false) -> (state: os.Process_State, output: []byte, ok: bool) {
 	output_path := fmt.tprintf("build/%s/code-output", COMPILER_NAMES[compiler])
-	formula := fmt.tprintf("build/%s/formula", COMPILER_NAMES[compiler])
+	formula := compiler_path_for(COMPILER_NAMES[compiler])
 	if release {
 		return command_to_file({formula, "--release", "code", path}, output_path)
 	}
@@ -179,15 +203,20 @@ command_to_file :: proc(command: []string, output_path: string) -> (state: os.Pr
 // The tests of each compiler, then the outputs of the two compilers for each tests/*.fm, byte for byte.
 test :: proc(release: bool) -> bool {
 	build(release) or_return
-	for compiler in Compiler {
-		run({fmt.tprintf("build/%s/formula", COMPILER_NAMES[compiler]), "test", "tests"}) or_return
+	clang_formula := compiler_path_for("clang")
+	when ODIN_OS == .Windows {
+		run({clang_formula, "test", "tests"}) or_return
+	} else {
+		for compiler in Compiler {
+			run({compiler_path_for(COMPILER_NAMES[compiler]), "test", "tests"}) or_return
+		}
 	}
 	// The compiler that ships is the clang one with -O2: its tests run too.
 	// The -O0 build hid a frame of two programs that passed the stack.
 	if !release {
 		sources := sources_collect() or_return
 		compiler_build(.Clang, true, sources, "clang-optimised") or_return
-		run({"build/clang-optimised/formula", "test", "tests"}) or_return
+		run({compiler_path_for("clang-optimised"), "test", "tests"}) or_return
 	}
 	entries := entries_sorted("tests") or_return
 	file_count := 0
@@ -201,24 +230,30 @@ test :: proc(release: bool) -> bool {
 		// then give the same diagnostic and the same exit code.
 		outputs: [Compiler][]byte
 		states: [Compiler]os.Process_State
-		for compiler in Compiler {
-			state, output := run_to_file(compiler, path) or_return
-			outputs[compiler] = transmute([]byte)fmt.tprintf("%d\n%s", state.exit_code, string(output))
-			states[compiler] = state
+		when ODIN_OS == .Windows {
+			state, output := run_to_file(.Clang, path) or_return
+			outputs[.Clang] = transmute([]byte)fmt.tprintf("%d\n%s", state.exit_code, string(output))
+			states[.Clang] = state
+		} else {
+			for compiler in Compiler {
+				state, output := run_to_file(compiler, path) or_return
+				outputs[compiler] = transmute([]byte)fmt.tprintf("%d\n%s", state.exit_code, string(output))
+				states[compiler] = state
+			}
+			if !outputs_same(path, "outputs of clang and chibicc", outputs[.Clang], outputs[.Chibicc]) {
+				fmt.eprintfln("clang: %v", states[.Clang])
+				fmt.eprintfln("chibicc: %v", states[.Chibicc])
+				return false
+			}
 		}
-		a, b := outputs[.Clang], outputs[.Chibicc]
-		if !outputs_same(path, "outputs of clang and chibicc", a, b) {
-			fmt.eprintfln("clang: %v", states[.Clang])
-			fmt.eprintfln("chibicc: %v", states[.Chibicc])
-			return false
-		}
+		a := outputs[.Clang]
 		// The same bytes on 1 thread, on 16 threads in a shuffled order of jobs,
 		// and with the lexer and the parse in chunks (16 tokens, 64 bytes), which
 		// each test file passes.
 		schedules := [3][]string{
-			{"build/clang/formula", "--threads", "1", "code", path},
-			{"build/clang/formula", "--threads", "16", "--schedule-seed", fmt.tprint(file_count), "code", path},
-			{"build/clang/formula", "--threads", "16", "--chunk-tokens", "16", "--schedule-seed", fmt.tprint(file_count + 1), "code", path},
+			{clang_formula, "--threads", "1", "code", path},
+			{clang_formula, "--threads", "16", "--schedule-seed", fmt.tprint(file_count), "code", path},
+			{clang_formula, "--threads", "16", "--chunk-tokens", "16", "--schedule-seed", fmt.tprint(file_count + 1), "code", path},
 		}
 		for schedule in schedules {
 			state, output := command_to_file(schedule, "build/clang/schedule-output") or_return
@@ -232,16 +267,21 @@ test :: proc(release: bool) -> bool {
 		// order of evaluation of C or a write into a moved array shows there
 		// first. The two compilers, then 1 thread vs 16 threads in a shuffled order.
 		release_outputs: [Compiler][]byte
-		for compiler in Compiler {
-			state, output := run_to_file(compiler, path, true) or_return
-			release_outputs[compiler] = transmute([]byte)fmt.tprintf("%d\n%s", state.exit_code, string(output))
+		when ODIN_OS == .Windows {
+			state, output := run_to_file(.Clang, path, true) or_return
+			release_outputs[.Clang] = transmute([]byte)fmt.tprintf("%d\n%s", state.exit_code, string(output))
+		} else {
+			for compiler in Compiler {
+				state, output := run_to_file(compiler, path, true) or_return
+				release_outputs[compiler] = transmute([]byte)fmt.tprintf("%d\n%s", state.exit_code, string(output))
+			}
+			outputs_same(path, "release outputs of clang and chibicc", release_outputs[.Clang], release_outputs[.Chibicc]) or_return
 		}
-		outputs_same(path, "release outputs of clang and chibicc", release_outputs[.Clang], release_outputs[.Chibicc]) or_return
-		single := []string{"build/clang/formula", "--release", "--threads", "1", "code", path}
+		single := []string{clang_formula, "--release", "--threads", "1", "code", path}
 		single_state, single_output := command_to_file(single, "build/clang/schedule-output") or_return
 		single_got := transmute([]byte)fmt.tprintf("%d\n%s", single_state.exit_code, string(single_output))
 		outputs_same(path, "release outputs on default threads and on 1 thread", release_outputs[.Clang], single_got) or_return
-		threaded := []string{"build/clang/formula", "--release", "--threads", "16", "--schedule-seed", fmt.tprint(file_count + 2), "code", path}
+		threaded := []string{clang_formula, "--release", "--threads", "16", "--schedule-seed", fmt.tprint(file_count + 2), "code", path}
 		threaded_state, threaded_output := command_to_file(threaded, "build/clang/schedule-output") or_return
 		threaded_got := transmute([]byte)fmt.tprintf("%d\n%s", threaded_state.exit_code, string(threaded_output))
 		outputs_same(path, "release outputs on 1 thread and on 16 threads in a shuffled order", single_got, threaded_got) or_return
@@ -250,13 +290,17 @@ test :: proc(release: bool) -> bool {
 		fmt.eprintln("formula: tests has no .fm file")
 		return false
 	}
-	// The example of the first module builds with the translated tree of modus.
-	translate() or_return
-	examples_test() or_return
-	efi_test() or_return
-	module_run_test() or_return
-	elf_symbols_test() or_return
-	return docs_verify()
+	when ODIN_OS == .Windows {
+		return efi_test()
+	} else {
+		// The example of the first module builds with the translated tree of modus.
+		translate() or_return
+		examples_test() or_return
+		efi_test() or_return
+		module_run_test() or_return
+		elf_symbols_test() or_return
+		return docs_verify()
+	}
 }
 
 // The loader of modus runs the module of examples/first_module: the host

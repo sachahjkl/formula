@@ -38,7 +38,7 @@ measure :: proc() -> bool {
 	build(true) or_return
 	corpus_write() or_return
 	output: []byte
-	run({"build/clang/formula", "measure", CORPUS_PATH}, &output) or_return
+	run({compiler_path_for("clang"), "measure", CORPUS_PATH}, &output) or_return
 	_, _ = os.write(os.stdout, output)
 	return true
 }

@@ -92,6 +92,12 @@ void *system_reserve(u64 size) {
     return (void *)address;
 }
 
+bool system_commit(void *address, u64 size) {
+    (void)address;
+    (void)size;
+    return true;
+}
+
 void system_release(void *address, u64 size) {
     system_call(LINUX_MUNMAP, (i64)address, (i64)size, 0, 0, 0, 0);
 }

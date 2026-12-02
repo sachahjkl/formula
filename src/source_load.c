@@ -16,11 +16,11 @@ static Text path_join(Arena *arena, Text a, Text b) {
     return result;
 }
 
-// The folder of a path: the part before its last '/', or ".".
+// The folder of a path: the part before its last '/' or '\', or ".".
 static Text folder_of(Text path) {
     Text result = TEXT(".");
     for (u64 i = path.count; i > 0; i--) {
-        if (path.bytes[i - 1] == '/') {
+        if (path.bytes[i - 1] == '/' || path.bytes[i - 1] == '\\') {
             result = (Text){path.bytes, i - 1};
             break;
         }
@@ -32,14 +32,15 @@ static Text folder_of(Text path) {
 static Text path_normalize(Arena *arena, Text path) {
     Text parts[256];
     u32 count = 0;
-    bool absolute = path.count > 0 && path.bytes[0] == '/';
+    bool has_drive = path.count >= 2 && path.bytes[1] == ':';
+    bool absolute = !has_drive && path.count > 0 && (path.bytes[0] == '/' || path.bytes[0] == '\\');
     u64 start = 0;
     for (u64 i = 0; i <= path.count; i++) {
-        if (i == path.count || path.bytes[i] == '/') {
+        if (i == path.count || path.bytes[i] == '/' || path.bytes[i] == '\\') {
             Text part = {path.bytes + start, i - start};
             if (part.count == 0 || text_equal(part, TEXT("."))) {
                 // Nothing.
-            } else if (text_equal(part, TEXT("..")) && count > 0 && !text_equal(parts[count - 1], TEXT(".."))) {
+            } else if (text_equal(part, TEXT("..")) && count > (has_drive ? 1u : 0u) && !text_equal(parts[count - 1], TEXT(".."))) {
                 count--;
             } else if (count < 256) {
                 parts[count++] = part;

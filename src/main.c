@@ -205,9 +205,21 @@ static int command_build(Arena *arena, int count, Text *arguments) {
 // The collection "formula": the library of the language, in FORMULA_ROOT/library,
 // or else beside the compiler, which builds into <root>/build/<name>/formula.
 // It is the first collection, so a --collection formula=folder replaces it.
+#if defined(_WIN32)
+u64 system_env_get(const char *name, u8 *bytes, u64 capacity);
+#endif
+
 static void library_collection(char **environment) {
     static u8 path[4096];
     u64 used = 0;
+#if defined(_WIN32)
+    (void)environment;
+    u64 env_length = system_env_get("FORMULA_ROOT", path, sizeof(path) - 16);
+    if (env_length > 0 && env_length + 8 < sizeof(path)) {
+        memcpy(path + env_length, "/library", 8);
+        used = env_length + 8;
+    }
+#else
     for (char **at = environment; *at != NULL && used == 0; at++) {
         Text variable = text_of_c(*at);
         Text name = TEXT("FORMULA_ROOT=");
@@ -218,13 +230,14 @@ static void library_collection(char **environment) {
             used += 8;
         }
     }
+#endif
     if (used == 0) {
         u64 length = system_executable_path(path, sizeof(path) - 16);
         // The folder of the compiler, then two folders up.
         u32 slashes = 0;
         while (length > 0 && slashes < 3) {
             length--;
-            if (path[length] == '/') slashes++;
+            if (path[length] == '/' || path[length] == '\\') slashes++;
         }
         if (slashes == 3) {
             memcpy(path + length, "/library", 8);
