@@ -728,7 +728,7 @@ site_render_framed_page :: proc(spec: Site_Page_Spec, nav: Site_Nav_Data) -> str
 <div class="bar-inner">
 <a class="bar-home" href="%s"><img src="%slogo.svg" width="24" height="24" alt="">Formula</a>
 <details class="bar-menu">
-<summary class="bar-menu-button"><span class="bar-menu-lines" aria-hidden="true"></span><span class="bar-menu-name">Menu</span></summary>
+<summary class="bar-menu-button" aria-label="Menu"><svg class="icon icon-menu" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16"/><path d="M4 6h16"/><path d="M4 18h16"/></svg><svg class="icon icon-close" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg><span class="bar-menu-name">Menu</span></summary>
 <div class="bar-menu-content">
 <nav class="bar-sections" aria-label="Sections">
 <ul>
@@ -738,14 +738,11 @@ site_render_framed_page :: proc(spec: Site_Page_Spec, nav: Site_Nav_Data) -> str
 <li><a href="%s">GitHub</a></li>
 </ul>
 </nav>
-<div class="bar-tools">
-<a class="bar-agent" href="%s" data-copy-url="%s/SKILL.md" title="Copy %s/SKILL.md">For agents</a>
 <div class="search" role="search">
 <label class="search-label" for="site-search-input">Search</label>
 <input id="site-search-input" type="search" placeholder="Search (/)" autocomplete="off">
 <div id="site-search-panel" class="search-panel" hidden>
 <ul id="site-search-list" class="search-list"></ul>
-</div>
 </div>
 </div>
 `,
@@ -755,9 +752,6 @@ site_render_framed_page :: proc(spec: Site_Page_Spec, nav: Site_Nav_Data) -> str
 		site_href(spec.path, "ref/index.html"), ref_cur,
 		site_href(spec.path, "notes/index.html"), notes_cur,
 		GITHUB_REPO,
-		site_href(spec.path, "SKILL.md"),
-		SITE_CANONICAL_BASE,
-		SITE_CANONICAL_BASE,
 	)
 
 	if spec.is_doc {

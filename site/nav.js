@@ -51,8 +51,7 @@
 		window.addEventListener("scroll", onScroll, { passive: true });
 	}
 
-	// Quiet "For agents" clipboard copy for https://formula.modus.systems/SKILL.md
-	// (falls back to opening the <a href="...SKILL.md"> link when JS or clipboard is unavailable).
+	// Copyable "For agents" prompt on the home page.
 	const copyText = async (text) => {
 		if (navigator.clipboard && navigator.clipboard.writeText) {
 			try {
@@ -78,24 +77,22 @@
 		}
 	};
 
-	for (const btn of document.querySelectorAll(".bar-agent[data-copy-url]")) {
-		const original = btn.textContent;
+	for (const btn of document.querySelectorAll(".agent-copy[data-copy-target]")) {
+		const label = btn.querySelector(".agent-copy-label");
+		const original = label ? label.textContent : btn.textContent;
 		let resetTimer = 0;
-		btn.addEventListener("click", async (e) => {
-			if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-			const url = btn.dataset.copyUrl;
-			if (!url) return;
-			e.preventDefault();
-			const ok = await copyText(url);
-			if (!ok) {
-				window.location.href = btn.href;
-				return;
-			}
-			btn.textContent = "Copied";
+		btn.addEventListener("click", async () => {
+			const target = document.getElementById(btn.dataset.copyTarget);
+			if (!target) return;
+			const ok = await copyText(target.textContent.trim());
+			if (!ok) return;
+			if (label) label.textContent = "Copied";
+			else btn.textContent = "Copied";
 			btn.dataset.copied = "true";
 			if (resetTimer) clearTimeout(resetTimer);
 			resetTimer = setTimeout(() => {
-				btn.textContent = original;
+				if (label) label.textContent = original;
+				else btn.textContent = original;
 				delete btn.dataset.copied;
 				resetTimer = 0;
 			}, 1800);
