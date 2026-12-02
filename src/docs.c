@@ -1135,6 +1135,7 @@ static bool builtin_doc_find(Builtin id, const char **sig, const char **doc, con
         {BUILTIN_HOST_MESSAGE_CHECKED, "message_checked :: proc(w: Workspace) -> int", "Returns the number of units checked in the completed round.", "Workspace", NULL},
         {BUILTIN_HOST_DECLARATION_COUNT, "declaration_count :: proc(w: Workspace) -> int", "Returns the number of file-level declarations in the workspace.", "Workspace", NULL},
         {BUILTIN_HOST_DECLARATION_NAME, "declaration_name :: proc(w: Workspace, index: int) -> string", "Returns the source name of a declaration.", "Workspace", NULL},
+        {BUILTIN_HOST_DECLARATION_MODULE, "declaration_module :: proc(w: Workspace, index: int) -> string", "Returns the source module name of a declaration.", "Workspace", NULL},
         {BUILTIN_HOST_DECLARATION_KIND, "declaration_kind :: proc(w: Workspace, index: int) -> Declaration_Kind", "Returns the Declaration_Kind of a declaration.", "Workspace", "Declaration_Kind"},
         {BUILTIN_HOST_DECLARATION_TYPE, "declaration_type :: proc(w: Workspace, index: int) -> string", "Returns the printed type of a declaration.", "Workspace", NULL},
         {BUILTIN_HOST_DECLARATION_ATTRIBUTE, "declaration_attribute :: proc(w: Workspace, index: int, name: string) -> (string, bool)", "Queries an attribute value on a declaration.", "Workspace", NULL},

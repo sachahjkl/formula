@@ -1,0 +1,466 @@
+module visualiser_linux
+
+// Native Linux x86-64 host for the Formula compilation visualiser.
+// Speaks raw X11 over a Unix domain socket (`/tmp/.X11-unix/X<N>`) through
+// `formula:linux` with zero Xlib, zero C library, and zero external linker.
+// When `TRACE_HEADLESS != 0`, runs the full verification pipeline without
+// opening any socket or window.
+
+import "formula:canvas"
+import "formula:linux"
+import "ui"
+
+Socket_Address_Unix :: struct {
+	family: u16,
+	path:   [108]u8,
+}
+
+X11_Connection :: struct {
+	socket_descriptor: i32,
+	resource_base:     u32,
+	root_window:       u32,
+	root_visual:       u32,
+	root_depth:        u8,
+	window_identifier: u32,
+	gc_identifier:     u32,
+}
+
+put_u16_le :: proc(buffer: []u8, offset: int, value: u16) {
+	buffer[offset + 0] = u8(value & 0xFF)
+	buffer[offset + 1] = u8((value >> 8) & 0xFF)
+}
+
+put_u32_le :: proc(buffer: []u8, offset: int, value: u32) {
+	buffer[offset + 0] = u8(value & 0xFF)
+	buffer[offset + 1] = u8((value >> 8) & 0xFF)
+	buffer[offset + 2] = u8((value >> 16) & 0xFF)
+	buffer[offset + 3] = u8((value >> 24) & 0xFF)
+}
+
+get_u16_le :: proc(buffer: []u8, offset: int) -> u16 {
+	return u16(buffer[offset]) | (u16(buffer[offset + 1]) << 8)
+}
+
+get_u16_be :: proc(buffer: []u8, offset: int) -> u16 {
+	return (u16(buffer[offset]) << 8) | u16(buffer[offset + 1])
+}
+
+get_u32_le :: proc(buffer: []u8, offset: int) -> u32 {
+	return u32(buffer[offset]) | (u32(buffer[offset + 1]) << 8) | (u32(buffer[offset + 2]) << 16) | (u32(buffer[offset + 3]) << 24)
+}
+
+write_all :: proc(descriptor: i32, data: []u8) -> bool {
+	offset := 0
+	for offset < len(data) {
+		written := linux.write_bytes(descriptor, data[offset:])
+		if written <= 0 do return false
+		offset += int(written)
+	}
+	return true
+}
+
+read_exact :: proc(descriptor: i32, buffer: []u8) -> bool {
+	offset := 0
+	for offset < len(buffer) {
+		read_count := linux.read_bytes(descriptor, buffer[offset:])
+		if read_count <= 0 do return false
+		offset += int(read_count)
+	}
+	return true
+}
+
+environment_lookup :: proc(environ: []u8, key: string, destination: []u8) -> int {
+	cursor := 0
+	for cursor < len(environ) {
+		entry_start := cursor
+		for cursor < len(environ) && environ[cursor] != 0 do cursor += 1
+		entry_length := cursor - entry_start
+		cursor += 1
+		if entry_length > len(key) && environ[entry_start + len(key)] == '=' {
+			matched := true
+			for index in 0 ..< len(key) {
+				if environ[entry_start + index] != key[index] {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				value_start := entry_start + len(key) + 1
+				value_length := entry_length - len(key) - 1
+				if value_length >= len(destination) do value_length = len(destination) - 1
+				for index in 0 ..< value_length {
+					destination[index] = environ[value_start + index]
+				}
+				destination[value_length] = 0
+				return value_length
+			}
+		}
+	}
+	return 0
+}
+
+// Reads MIT-MAGIC-COOKIE-1 from `.Xauthority` if available so X11 connects
+// cleanly on desktop Wayland/Xwayland and Xorg sessions as well as Xvfb.
+xauthority_read_cookie :: proc(path_bytes: []u8, auth_name: []u8, auth_data: []u8) -> (name_length: int, data_length: int) {
+	if len(path_bytes) == 0 || path_bytes[0] == 0 do return 0, 0
+	descriptor := linux.file_open(raw_data(path_bytes), linux.O_RDONLY | linux.O_CLOEXEC, 0)
+	if descriptor < 0 do return 0, 0
+	raw: [4096]u8
+	read_total := linux.read_bytes(i32(descriptor), raw[:])
+	_ = linux.file_close(i32(descriptor))
+	if read_total <= 0 do return 0, 0
+
+	cursor := 0
+	limit := int(read_total)
+	for cursor + 10 <= limit {
+		cursor += 2 // address family
+		if cursor + 2 > limit do break
+		address_length := int(get_u16_be(raw[:], cursor))
+		cursor += 2 + address_length
+		if cursor + 2 > limit do break
+		number_length := int(get_u16_be(raw[:], cursor))
+		cursor += 2 + number_length
+		if cursor + 2 > limit do break
+		entry_name_length := int(get_u16_be(raw[:], cursor))
+		cursor += 2
+		if cursor + entry_name_length + 2 > limit do break
+		name_start := cursor
+		cursor += entry_name_length
+		entry_data_length := int(get_u16_be(raw[:], cursor))
+		cursor += 2
+		if cursor + entry_data_length > limit do break
+		data_start := cursor
+		cursor += entry_data_length
+
+		if entry_name_length == 18 && entry_data_length > 0 && entry_name_length <= len(auth_name) && entry_data_length <= len(auth_data) {
+			for index in 0 ..< entry_name_length do auth_name[index] = raw[name_start + index]
+			for index in 0 ..< entry_data_length do auth_data[index] = raw[data_start + index]
+			return entry_name_length, entry_data_length
+		}
+	}
+	return 0, 0
+}
+
+x11_connect :: proc(connection: ^X11_Connection) -> bool {
+	// Parse DISPLAY and XAUTHORITY/HOME from /proc/self/environ.
+	environ_path := [19]u8{'/', 'p', 'r', 'o', 'c', '/', 's', 'e', 'l', 'f', '/', 'e', 'n', 'v', 'i', 'r', 'o', 'n', 0}
+	environ_buffer: [8192]u8
+	environ_length := 0
+	environ_descriptor := linux.file_open(&environ_path[0], linux.O_RDONLY | linux.O_CLOEXEC, 0)
+	if environ_descriptor >= 0 {
+		for environ_length < len(environ_buffer) {
+			chunk := linux.read_bytes(i32(environ_descriptor), environ_buffer[environ_length:])
+			if chunk <= 0 do break
+			environ_length += int(chunk)
+		}
+		_ = linux.file_close(i32(environ_descriptor))
+	}
+
+	display_value: [64]u8
+	display_length := environment_lookup(environ_buffer[:environ_length], "DISPLAY", display_value[:])
+	display_number: [16]u8
+	number_length := 0
+	if display_length > 0 {
+		colon := -1
+		for index in 0 ..< display_length {
+			if display_value[index] == ':' {
+				colon = index
+				break
+			}
+		}
+		if colon >= 0 {
+			for index := colon + 1; index < display_length && number_length < len(display_number) - 1; index += 1 {
+				character := display_value[index]
+				if character < '0' || character > '9' do break
+				display_number[number_length] = character
+				number_length += 1
+			}
+		}
+	}
+	if number_length == 0 {
+		display_number[0] = '0'
+		number_length = 1
+	}
+
+	address: Socket_Address_Unix
+	address.family = u16(linux.AF_UNIX)
+	prefix := "/tmp/.X11-unix/X"
+	cursor := 0
+	for index in 0 ..< len(prefix) {
+		address.path[cursor] = prefix[index]
+		cursor += 1
+	}
+	for index in 0 ..< number_length {
+		address.path[cursor] = display_number[index]
+		cursor += 1
+	}
+	address.path[cursor] = 0
+
+	descriptor := linux.socket_open(linux.AF_UNIX, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
+	if descriptor < 0 do return false
+	if linux.socket_connect(i32(descriptor), &address, u32(2 + cursor + 1)) != 0 {
+		_ = linux.file_close(i32(descriptor))
+		return false
+	}
+
+	auth_path: [256]u8
+	auth_path_length := environment_lookup(environ_buffer[:environ_length], "XAUTHORITY", auth_path[:])
+	if auth_path_length == 0 {
+		home_length := environment_lookup(environ_buffer[:environ_length], "HOME", auth_path[:])
+		suffix := "/.Xauthority"
+		if home_length > 0 && home_length + len(suffix) + 1 < len(auth_path) {
+			for index in 0 ..< len(suffix) do auth_path[home_length + index] = suffix[index]
+			auth_path[home_length + len(suffix)] = 0
+		}
+	}
+	auth_name: [32]u8
+	auth_data: [64]u8
+	name_length, data_length := xauthority_read_cookie(auth_path[:], auth_name[:], auth_data[:])
+
+	padded_name := (name_length + 3) & ~int(3)
+	padded_data := (data_length + 3) & ~int(3)
+	handshake: [128]u8
+	handshake[0] = 'l' // little-endian
+	put_u16_le(handshake[:], 2, 11) // X11 major
+	put_u16_le(handshake[:], 4, 0)  // X11 minor
+	put_u16_le(handshake[:], 6, u16(name_length))
+	put_u16_le(handshake[:], 8, u16(data_length))
+	for index in 0 ..< name_length do handshake[12 + index] = auth_name[index]
+	for index in 0 ..< data_length do handshake[12 + padded_name + index] = auth_data[index]
+	if !write_all(i32(descriptor), handshake[:12 + padded_name + padded_data]) {
+		_ = linux.file_close(i32(descriptor))
+		return false
+	}
+
+	reply_header: [8]u8
+	if !read_exact(i32(descriptor), reply_header[:]) || reply_header[0] != 1 {
+		_ = linux.file_close(i32(descriptor))
+		return false
+	}
+	additional_bytes := int(get_u16_le(reply_header[:], 6)) * 4
+	setup_memory, setup_ok := linux.memory_allocate(additional_bytes + 64)
+	if !setup_ok {
+		_ = linux.file_close(i32(descriptor))
+		return false
+	}
+	if !read_exact(i32(descriptor), setup_memory[:additional_bytes]) {
+		_ = linux.memory_free(setup_memory)
+		_ = linux.file_close(i32(descriptor))
+		return false
+	}
+
+	resource_base := get_u32_le(setup_memory, 4)
+	vendor_length := int(get_u16_le(setup_memory, 16))
+	format_count := int(setup_memory[21])
+	vendor_padded := (vendor_length + 3) & ~int(3)
+	screen_offset := 32 + vendor_padded + format_count * 8
+	if screen_offset + 40 > additional_bytes {
+		_ = linux.memory_free(setup_memory)
+		_ = linux.file_close(i32(descriptor))
+		return false
+	}
+	root_window := get_u32_le(setup_memory, screen_offset + 0)
+	root_visual := get_u32_le(setup_memory, screen_offset + 32)
+	root_depth := setup_memory[screen_offset + 38]
+	_ = linux.memory_free(setup_memory)
+
+	connection^ = X11_Connection{
+		socket_descriptor = i32(descriptor),
+		resource_base     = resource_base,
+		root_window       = root_window,
+		root_visual       = root_visual,
+		root_depth        = root_depth,
+		window_identifier = resource_base + 1,
+		gc_identifier     = resource_base + 2,
+	}
+
+	// CreateWindow (opcode 1, 9 dwords = 36 bytes: 1 value in mask = CWEventMask).
+	create_window: [36]u8
+	create_window[0] = 1
+	create_window[1] = root_depth
+	put_u16_le(create_window[:], 2, 9)
+	put_u32_le(create_window[:], 4, connection.window_identifier)
+	put_u32_le(create_window[:], 8, root_window)
+	put_u16_le(create_window[:], 12, 80)
+	put_u16_le(create_window[:], 14, 60)
+	put_u16_le(create_window[:], 16, u16(ui.WINDOW_WIDTH))
+	put_u16_le(create_window[:], 18, u16(ui.WINDOW_HEIGHT))
+	put_u16_le(create_window[:], 20, 0)
+	put_u16_le(create_window[:], 22, 1) // InputOutput
+	put_u32_le(create_window[:], 24, root_visual)
+	put_u32_le(create_window[:], 28, 0x00000800) // CWEventMask
+	// KeyPress(1) | ButtonPress(4) | PointerMotion(64) | Exposure(32768) | StructureNotify(131072)
+	put_u32_le(create_window[:], 32, 0x00028045)
+	if !write_all(connection.socket_descriptor, create_window[:]) do return false
+
+	// CreateGC (opcode 55, 4 dwords = 16 bytes).
+	create_gc: [16]u8
+	create_gc[0] = 55
+	put_u16_le(create_gc[:], 2, 4)
+	put_u32_le(create_gc[:], 4, connection.gc_identifier)
+	put_u32_le(create_gc[:], 8, connection.window_identifier)
+	put_u32_le(create_gc[:], 12, 0)
+	if !write_all(connection.socket_descriptor, create_gc[:]) do return false
+
+	// MapWindow (opcode 8, 2 dwords = 8 bytes).
+	map_window: [8]u8
+	map_window[0] = 8
+	put_u16_le(map_window[:], 2, 2)
+	put_u32_le(map_window[:], 4, connection.window_identifier)
+	return write_all(connection.socket_descriptor, map_window[:])
+}
+
+// Presents the 960x600 0x00RRGGBB surface in 16-row X11 ZPixmap PutImage strips
+// (61,464 bytes per strip, below the standard 262,140-byte X11 request limit).
+x11_present :: proc(connection: ^X11_Connection, pixels: []u32, strip_buffer: []u8) -> bool {
+	rows_per_strip :: 16
+	row_bytes := ui.WINDOW_WIDTH * 4
+	y := 0
+	for y < ui.WINDOW_HEIGHT {
+		strip_height := rows_per_strip
+		if y + strip_height > ui.WINDOW_HEIGHT do strip_height = ui.WINDOW_HEIGHT - y
+		data_bytes := strip_height * row_bytes
+		total_bytes := 24 + data_bytes
+		strip_buffer[0] = 72 // PutImage
+		strip_buffer[1] = 2  // ZPixmap
+		put_u16_le(strip_buffer, 2, u16(total_bytes / 4))
+		put_u32_le(strip_buffer, 4, connection.window_identifier)
+		put_u32_le(strip_buffer, 8, connection.gc_identifier)
+		put_u16_le(strip_buffer, 12, u16(ui.WINDOW_WIDTH))
+		put_u16_le(strip_buffer, 14, u16(strip_height))
+		put_u16_le(strip_buffer, 16, 0)
+		put_u16_le(strip_buffer, 18, u16(y))
+		strip_buffer[20] = 0 // left-pad
+		strip_buffer[21] = connection.root_depth
+		strip_buffer[22] = 0
+		strip_buffer[23] = 0
+		pixel_bytes := ([^]u8)(raw_data(pixels))
+		source_offset := y * row_bytes
+		copy(strip_buffer[24:24 + data_bytes], pixel_bytes[source_offset:source_offset + data_bytes])
+		if !write_all(connection.socket_descriptor, strip_buffer[:total_bytes]) do return false
+		y += strip_height
+	}
+	return true
+}
+
+entry :: proc() -> int {
+	pixel_count := ui.WINDOW_WIDTH * ui.WINDOW_HEIGHT
+	buffer_bytes, alloc_ok := linux.memory_allocate(pixel_count * 4)
+	if !alloc_ok do return 1
+	pixels := ([^]u32)(raw_data(buffer_bytes))[:pixel_count]
+
+	if TRACE_HEADLESS != 0 {
+		checksum, valid := ui.visualiser_run_headless(
+			TRACE_EVENTS[:],
+			TRACE_MODULE_NAMES[:],
+			TRACE_TEXT_BYTES,
+			TRACE_RODATA_BYTES,
+			TRACE_DATA_BYTES,
+			TRACE_REBASE_COUNT,
+			TRACE_PROCEDURE_TOTAL,
+			pixels,
+		)
+		_ = linux.memory_free(buffer_bytes)
+		if !valid || checksum == 0 do return 2
+		written := linux.write_standard_output("visualiser headless ok\n")
+		if written != 23 do return 3
+		return 0
+	}
+
+	connection: X11_Connection
+	if !x11_connect(&connection) {
+		_ = linux.write_standard_output("visualiser: unable to connect to X11 display\n")
+		_ = linux.memory_free(buffer_bytes)
+		return 4
+	}
+	strip_bytes, strip_ok := linux.memory_allocate(24 + 16 * ui.WINDOW_WIDTH * 4)
+	if !strip_ok {
+		_ = linux.file_close(connection.socket_descriptor)
+		_ = linux.memory_free(buffer_bytes)
+		return 5
+	}
+
+	state: ui.Visualiser_State
+	ui.visualiser_init(
+		&state,
+		TRACE_EVENTS[:],
+		TRACE_MODULE_NAMES[:],
+		TRACE_TEXT_BYTES,
+		TRACE_RODATA_BYTES,
+		TRACE_DATA_BYTES,
+		TRACE_REBASE_COUNT,
+		TRACE_PROCEDURE_TOTAL,
+		TRACE_SLOW_MILLISECONDS,
+	)
+	surface := canvas.Surface{pixels = pixels, width = ui.WINDOW_WIDTH, height = ui.WINDOW_HEIGHT}
+
+	running := true
+	previous_time := linux.monotonic_nanoseconds()
+	poll_list: [1]linux.Poll_Descriptor
+	event_packet: [32]u8
+
+	for running {
+		for {
+			poll_list[0] = linux.Poll_Descriptor{descriptor = connection.socket_descriptor, events = linux.POLLIN}
+			ready := linux.poll_wait(poll_list[:], 0)
+			if ready <= 0 do break
+			if (poll_list[0].returned_events & (linux.POLLERR | linux.POLLHUP)) != 0 {
+				running = false
+				break
+			}
+			if !read_exact(connection.socket_descriptor, event_packet[:]) {
+				running = false
+				break
+			}
+			event_code := event_packet[0] & 0x7F
+			if event_code == 2 {
+				// KeyPress (standard evdev/X11 keycodes: Esc=9, Q=24, R=27, Space=65, Plus=21, Minus=20, Up=111, Down=116).
+				keycode := event_packet[1]
+				if keycode == 9 || keycode == 24 {
+					running = false
+				} else if keycode == 65 {
+					state.paused = !state.paused
+				} else if keycode == 27 {
+					ui.visualiser_reset(&state)
+				} else if keycode == 111 || keycode == 21 {
+					ui.visualiser_adjust_speed(&state, 15)
+				} else if keycode == 116 || keycode == 20 {
+					ui.visualiser_adjust_speed(&state, -15)
+				}
+			} else if event_code == 4 {
+				// ButtonPress
+				pointer_x := int(i16(get_u16_le(event_packet[:], 24)))
+				pointer_y := int(i16(get_u16_le(event_packet[:], 26)))
+				ui.visualiser_pointer_click(&state, pointer_x, pointer_y)
+			} else if event_code == 6 {
+				// MotionNotify
+				pointer_x := int(i16(get_u16_le(event_packet[:], 24)))
+				pointer_y := int(i16(get_u16_le(event_packet[:], 26)))
+				ui.visualiser_pointer_move(&state, pointer_x, pointer_y)
+			} else if event_code == 17 {
+				// DestroyNotify
+				running = false
+			}
+		}
+		if !running do break
+
+		now := linux.monotonic_nanoseconds()
+		delta_milliseconds := int((now - previous_time) / 1_000_000)
+		if delta_milliseconds < 1 do delta_milliseconds = 16
+		previous_time = now
+
+		ui.visualiser_step(&state, delta_milliseconds)
+		ui.visualiser_render(&state, &surface)
+		if !x11_present(&connection, pixels, strip_bytes) do break
+
+		frame_elapsed := (linux.monotonic_nanoseconds() - now)
+		if frame_elapsed < 16_000_000 {
+			_ = linux.sleep_nanoseconds(16_000_000 - frame_elapsed)
+		}
+	}
+
+	_ = linux.memory_free(strip_bytes)
+	_ = linux.file_close(connection.socket_descriptor)
+	_ = linux.memory_free(buffer_bytes)
+	return 0
+}

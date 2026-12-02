@@ -1,0 +1,260 @@
+module trace
+
+// Compile-time trace recorder driven directly by `compiler.message_next`.
+// Compiles a multi-module target workspace, synthesizes missing symbols at
+// Typechecked_All (round 1 -> round 2), collects generated x86-64 procedure
+// sizes and section layouts, and returns generated Formula source declarations
+// to inject into the graphical visualiser via `compiler.code_add`.
+
+import "base:compiler"
+
+Text_Builder :: struct {
+	bytes: []u8,
+	used:  int,
+}
+
+builder_write :: proc(builder: ^Text_Builder, text: string) {
+	for index in 0 ..< len(text) {
+		builder.bytes[builder.used] = text[index]
+		builder.used += 1
+	}
+}
+
+builder_write_escaped :: proc(builder: ^Text_Builder, text: string) {
+	builder_write(builder, "\"")
+	for index in 0 ..< len(text) {
+		character := text[index]
+		if character == '"' || character == '\\' {
+			builder.bytes[builder.used] = '\\'
+			builder.used += 1
+		}
+		builder.bytes[builder.used] = character
+		builder.used += 1
+	}
+	builder_write(builder, "\"")
+}
+
+builder_write_int :: proc(builder: ^Text_Builder, value: int) {
+	buffer: [24]u8
+	length := 0
+	negative := value < 0
+	remaining := value
+	if negative do remaining = -remaining
+	if remaining == 0 {
+		buffer[0] = '0'
+		length = 1
+	} else {
+		for remaining > 0 {
+			buffer[length] = u8('0' + (remaining % 10))
+			remaining /= 10
+			length += 1
+		}
+		if negative {
+			buffer[length] = '-'
+			length += 1
+		}
+		for index in 0 ..< length / 2 {
+			other := length - 1 - index
+			held := buffer[index]
+			buffer[index] = buffer[other]
+			buffer[other] = held
+		}
+	}
+	builder_write(builder, string(buffer[:length]))
+}
+
+Recorded_Event :: struct {
+	kind:             int, // matches ui.Event_Kind
+	module_index:     int,
+	declaration_kind: int, // 0 Const, 1 Var, 2 Proc, 3 Type
+	round:            int,
+	metric:           int, // checked units or machine-code bytes
+	label:            string,
+}
+
+module_register :: proc(modules: []string, count: ^int, module_name: string) -> int {
+	for index in 0 ..< count^ {
+		if modules[index] == module_name do return index
+	}
+	if count^ >= len(modules) do return len(modules) - 1
+	index := count^
+	modules[index] = module_name
+	count^ = index + 1
+	return index
+}
+
+// Drives `target_root` through `compiler.message_next` and returns Formula
+// source text declaring the recorded compilation events and build metrics.
+collect_generated_source :: proc(target_root: string, slow_milliseconds: int, headless_mode: int) -> string {
+	workspace := compiler.workspace_create()
+	assert(compiler.workspace_begin(workspace, target_root))
+
+	modules: [16]string
+	module_count := 0
+	events: [256]Recorded_Event
+	event_count := 0
+
+	append_event :: proc(events: []Recorded_Event, count: ^int, event: Recorded_Event) {
+		if count^ < len(events) {
+			events[count^] = event
+			count^ += 1
+		}
+	}
+
+	round := 1
+	injected := false
+	declaration_total := 0
+	procedure_total := 0
+	text_bytes := 0
+	rodata_bytes := 0
+	data_bytes := 0
+	rebase_count := 0
+
+	for {
+		message := compiler.message_next(workspace)
+		if message == .Complete {
+			append_event(events[:], &event_count, Recorded_Event{
+				kind         = 5, // Build_Complete
+				module_index = -1,
+				round        = round,
+				metric       = declaration_total,
+				label        = "Complete",
+			})
+			break
+		}
+		if message == .Typechecked {
+			declaration_index := compiler.message_declaration(workspace)
+			module_name := compiler.declaration_module(workspace, declaration_index)
+			declaration_name := compiler.declaration_name(workspace, declaration_index)
+			declaration_kind := int(compiler.declaration_kind(workspace, declaration_index))
+			if len(module_name) == 0 do module_name = "app"
+			module_index := module_register(modules[:], &module_count, module_name)
+			declaration_total += 1
+			append_event(events[:], &event_count, Recorded_Event{
+				kind             = 0, // Declaration_Checked
+				module_index     = module_index,
+				declaration_kind = declaration_kind,
+				round            = round,
+				metric           = compiler.message_checked(workspace),
+				label            = declaration_name,
+			})
+		} else if message == .Phase {
+			phase := compiler.message_phase(workspace)
+			if phase == .Typechecked_All {
+				append_event(events[:], &event_count, Recorded_Event{
+					kind         = 1, // Phase_Reached
+					module_index = -1,
+					round        = round,
+					metric       = compiler.message_checked(workspace),
+					label        = round == 1 ? "Typechecked_All R1" : "Typechecked_All R2",
+				})
+				if !injected {
+					generated := Text_Builder{compiler.bytes_new(1024), 0}
+					builder_write(&generated, "GENERATED_SCENE_COUNT :: ")
+					builder_write_int(&generated, declaration_total)
+					builder_write(&generated, "\ngenerated_catalog_checksum :: proc() -> int {\n\treturn ")
+					builder_write_int(&generated, module_count * 100 + declaration_total)
+					builder_write(&generated, "\n}\n")
+					assert(compiler.code_add(workspace, string(generated.bytes[:generated.used])))
+					injected = true
+					app_index := module_register(modules[:], &module_count, "app")
+					append_event(events[:], &event_count, Recorded_Event{
+						kind         = 2, // Code_Injected
+						module_index = app_index,
+						round        = round,
+						metric       = generated.used,
+						label        = "code_add: GENERATED_SCENE_COUNT",
+					})
+					round = 2
+				}
+			} else if phase == .Generated_All {
+				append_event(events[:], &event_count, Recorded_Event{
+					kind         = 1, // Phase_Reached
+					module_index = -1,
+					round        = 3,
+					metric       = compiler.procedure_count(workspace),
+					label        = "Generated_All",
+				})
+				procedure_total = compiler.procedure_count(workspace)
+				recorded_procedures := 0
+				for index in 0 ..< procedure_total {
+					code_size := compiler.procedure_size(workspace, index)
+					procedure_name := compiler.procedure_name(workspace, index)
+					if code_size <= 0 || len(procedure_name) == 0 do continue
+					if recorded_procedures < 24 {
+						append_event(events[:], &event_count, Recorded_Event{
+							kind         = 3, // Procedure_Generated
+							module_index = recorded_procedures % module_count,
+							round        = 3,
+							metric       = code_size,
+							label        = procedure_name,
+						})
+						recorded_procedures += 1
+					}
+				}
+			}
+		} else if message == .Output {
+			image := compiler.output_image(workspace)
+			rebases := compiler.output_rebases(workspace)
+			rodata_start := compiler.output_rodata_start(workspace)
+			data_start := compiler.output_data_start(workspace)
+			text_bytes = rodata_start
+			rodata_bytes = data_start - rodata_start
+			data_bytes = len(image) - data_start
+			rebase_count = len(rebases)
+			append_event(events[:], &event_count, Recorded_Event{
+				kind         = 4, // Output_Ready
+				module_index = -1,
+				round        = 4,
+				metric       = len(image),
+				label        = "Output Image Ready",
+			})
+		}
+	}
+	assert(!compiler.workspace_failed(workspace))
+
+	output := Text_Builder{compiler.bytes_new(65536), 0}
+	builder_write(&output, "import \"ui\"\n\nTRACE_SLOW_MILLISECONDS :: ")
+	builder_write_int(&output, slow_milliseconds)
+	builder_write(&output, "\nTRACE_HEADLESS :: ")
+	builder_write_int(&output, headless_mode)
+	builder_write(&output, "\nTRACE_TEXT_BYTES :: ")
+	builder_write_int(&output, text_bytes)
+	builder_write(&output, "\nTRACE_RODATA_BYTES :: ")
+	builder_write_int(&output, rodata_bytes)
+	builder_write(&output, "\nTRACE_DATA_BYTES :: ")
+	builder_write_int(&output, data_bytes)
+	builder_write(&output, "\nTRACE_REBASE_COUNT :: ")
+	builder_write_int(&output, rebase_count)
+	builder_write(&output, "\nTRACE_PROCEDURE_TOTAL :: ")
+	builder_write_int(&output, procedure_total)
+	builder_write(&output, "\n\nTRACE_MODULE_NAMES := [")
+	builder_write_int(&output, module_count)
+	builder_write(&output, "]string{\n")
+	for index in 0 ..< module_count {
+		builder_write(&output, "\t")
+		builder_write_escaped(&output, modules[index])
+		builder_write(&output, ",\n")
+	}
+	builder_write(&output, "}\n\nTRACE_EVENTS := [")
+	builder_write_int(&output, event_count)
+	builder_write(&output, "]ui.Trace_Event{\n")
+	for index in 0 ..< event_count {
+		event := events[index]
+		builder_write(&output, "\tui.Trace_Event{kind = ui.Event_Kind(")
+		builder_write_int(&output, event.kind)
+		builder_write(&output, "), module_index = ")
+		builder_write_int(&output, event.module_index)
+		builder_write(&output, ", declaration_kind = ")
+		builder_write_int(&output, event.declaration_kind)
+		builder_write(&output, ", round = ")
+		builder_write_int(&output, event.round)
+		builder_write(&output, ", metric = ")
+		builder_write_int(&output, event.metric)
+		builder_write(&output, ", label = ")
+		builder_write_escaped(&output, event.label)
+		builder_write(&output, "},\n")
+	}
+	builder_write(&output, "}\n")
+	return string(output.bytes[:output.used])
+}

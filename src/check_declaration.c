@@ -427,6 +427,7 @@ static void compiler_module_create(Checker *c, u32 module) {
         {"procedure_start", BUILTIN_HOST_PROCEDURE_START},
         {"procedure_size", BUILTIN_HOST_PROCEDURE_SIZE},
         {"global_place", BUILTIN_HOST_GLOBAL_PLACE},
+        {"declaration_module", BUILTIN_HOST_DECLARATION_MODULE},
     };
     c->module_capacities[module] = 64;
     c->module_slots[module] = ARENA_PUSH_ARRAY(c->arena, u32, 64);

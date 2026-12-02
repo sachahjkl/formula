@@ -247,6 +247,7 @@ Built-in packages (`base:`):
 
 Standard library packages (`formula:` / `library/`):
 
+- `formula:canvas`: [https://formula.modus.systems/ref/canvas.html](https://formula.modus.systems/ref/canvas.html)
 - `formula:elf`: [https://formula.modus.systems/ref/elf.html](https://formula.modus.systems/ref/elf.html)
 - `formula:elf_wrapper`: [https://formula.modus.systems/ref/elf_wrapper.html](https://formula.modus.systems/ref/elf_wrapper.html)
 - `formula:linux`: [https://formula.modus.systems/ref/linux.html](https://formula.modus.systems/ref/linux.html)

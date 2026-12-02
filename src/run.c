@@ -458,6 +458,7 @@ static i64 host_call(Interpreter *in, Builtin builtin, const i64 *arguments, u32
     }
     case BUILTIN_HOST_DECLARATION_COUNT:
     case BUILTIN_HOST_DECLARATION_NAME:
+    case BUILTIN_HOST_DECLARATION_MODULE:
     case BUILTIN_HOST_DECLARATION_KIND:
     case BUILTIN_HOST_DECLARATION_TYPE:
     case BUILTIN_HOST_DECLARATION_ATTRIBUTE: {
@@ -474,6 +475,13 @@ static i64 host_call(Interpreter *in, Builtin builtin, const i64 *arguments, u32
             Entities *e = &p->entities;
             if (builtin == BUILTIN_HOST_DECLARATION_NAME) {
                 result = (i64)heap_slice(in, e->names[entity].bytes, e->names[entity].count, 1);
+            } else if (builtin == BUILTIN_HOST_DECLARATION_MODULE) {
+                Text module_name = {NULL, 0};
+                if (e->nodes[entity] != 0) {
+                    u32 file = file_of_node(&p->source, e->nodes[entity]);
+                    module_name = p->source.module_names[p->source.file_modules[file]];
+                }
+                result = (i64)heap_slice(in, module_name.bytes, module_name.count, 1);
             } else if (builtin == BUILTIN_HOST_DECLARATION_KIND) {
                 Entity_Kind kind = (Entity_Kind)e->kinds[entity];
                 result = kind == ENTITY_CONSTANT ? 0 : kind == ENTITY_VARIABLE ? 1 : kind == ENTITY_PROCEDURE ? 2 : kind == ENTITY_TYPE ? 3 : 4;

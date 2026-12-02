@@ -36,6 +36,7 @@ The compiler is written in C that chibicc compiles, targets x86-64 only, and giv
 - [features/modules.md](features/modules.md): the source module and the module it builds to, inclusion and imported modules, the pins of outside sources, the cache of modules by key
 - [features/context.md](features/context.md): the implicit context: its fields, how it travels in a register, its cost, and the system record of modus
 - [features/metaprogramming.md](features/metaprogramming.md): `#run`, `#insert`, the build program, its messages, the waves, the place of generated code, the modification mode, determinism and the interpreter
+- [features/visualiser.md](features/visualiser.md): the graphical compilation visualiser driven by `message_next`, `formula:canvas`, pure-Formula X11 and Win32 hosts, slow mode, and headless verification
 - [infrastructure/compiler_architecture.md](infrastructure/compiler_architecture.md): the pipeline, memory, interning, the IR, the optimisations, the backend and the rules of determinism
 - [infrastructure/units.md](infrastructure/units.md): the typecheck by units from the checker of today: the stable numbering of types and procedures, pending tables joined by key, waves, missing names as waits, and the layers
 - [infrastructure/state_machines.md](infrastructure/state_machines.md): the tables of transitions of the unit, the workspace, the wave, the windows of modification, a run of the interpreter and the arenas
