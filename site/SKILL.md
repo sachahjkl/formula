@@ -210,7 +210,7 @@ Formula builds executables and images through ordinary Formula programs run with
 2. Either compile directly with `compiler.workspace_compile(w, "program.fm")`, or drive compilation interactively with `compiler.workspace_begin(w, "program.fm")` and a `compiler.message_next(w)` loop (inspecting `.Typechecked`, `.Phase`, `.Complete`, and injecting code with `compiler.code_add(w, text)`).
 3. Emit a target artifact:
    - **Linux ELF executable**: `elf.write(w, "main", "out")` (`formula:elf`).
-   - **Windows PE / UEFI application**: `pe.write(w, "efi_main", bindings[:], "out.efi")` (`formula:pe`).
+   - **Windows PE32+ executable / UEFI application**: `pe.write_windows(w, "entry", pe.SUBSYSTEM_WINDOWS_CUI, imports[:], nil, "app.exe")` (with `formula:windows` Win32 `.idata` DLL imports and zero external linker) or `pe.write(w, "efi_main", bindings[:], "out.efi")` (`formula:pe`).
    - **Modus `.module` image**: `module_image.write(w, "entry", "Description.")` (`formula:module_image`) and optional host Linux ELF wrapper via `elf_wrapper.write(w, file, "out")` (`formula:elf_wrapper`, which binds `formula:linux` Linux syscall imports and emits ELF `.symtab`/`.strtab` symbols).
 
 ## Rules and Common Pitfalls
@@ -252,3 +252,4 @@ Standard library packages (`formula:` / `library/`):
 - `formula:linux`: [https://formula.modus.systems/ref/linux.html](https://formula.modus.systems/ref/linux.html)
 - `formula:module_image`: [https://formula.modus.systems/ref/module_image.html](https://formula.modus.systems/ref/module_image.html)
 - `formula:pe`: [https://formula.modus.systems/ref/pe.html](https://formula.modus.systems/ref/pe.html)
+- `formula:windows`: [https://formula.modus.systems/ref/windows.html](https://formula.modus.systems/ref/windows.html)

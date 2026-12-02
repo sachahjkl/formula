@@ -14,6 +14,7 @@ The compiler in C gives facts: the bytes of the segments, the exports, the symbo
 | The debug object of a module | The writer of modus, `modus:contract/debug_object`, translated, run by the build program | The stop reports and the debugger of modus |
 | The ELF wrapper of a module | A source module of formula, run by the build program | A Linux host: the tests of the compiler, the host tools |
 | An EFI application (PE32+) | `library/pe` (`formula:pe`), run by the build program | The firmware: the boot program of modus |
+| A Windows executable (PE32+ `.exe`) | `library/pe` (`formula:pe`) with `library/windows` (`formula:windows`), run by the build program | Native Windows x86-64 programs (`SUBSYSTEM_WINDOWS_CUI` / `SUBSYSTEM_WINDOWS_GUI`), cross-compiled with no external linker |
 
 ## One writer of the module format
 
@@ -77,6 +78,16 @@ The boot program of modus is an EFI application: a PE32+ file that the firmware 
 - **The bound code.** A declaration with no body (`boot_jump` of the boot program) is bound by its name to machine bytes that the build program gives (`pe.Binding`): the bytes go to `.bound`, on 16 bytes, and the place of the declaration in `.text` gets a `jmp rel32` to them. The code must hold no rebase.
 - **Tests.** `examples/efi_hello` prints a line on the console of the firmware through the table of the system, calls a declaration with no body bound to `mov eax, 42; ret`, then turns the machine off with the runtime services. `formula test` builds it, and `examples/modus_boot` (the boot program of modus, [translator.md](translator.md), "The boot program"), with the compilers of clang and chibicc, compares the files byte for byte and reads their headers back: the signatures, x86-64, PE32+, EFI_APPLICATION, the sections in their places, the entry in a section that runs, and each base relocation on a word that holds an address of the image. No firmware runs in `test`. The opt-in command `efi-run`, in the dev shell `nix develop .#efi` (QEMU and the OVMF firmware of Nixpkgs), runs each file in QEMU with no window, the console on the serial port: `hello.efi` prints "hello from formula" and turns the machine off; `boot.efi` starts and stops at the check of its placeholder key.
 - **Measure (2026-12-01).** `hello.efi` has 14,336 bytes; `efi-run` takes 36 s, most of it the 30 s bound of the run of `boot.efi`, which waits on its boot display.
+
+## A Windows executable
+
+`library/pe` also writes standalone native Windows x86-64 executables (`.exe`) directly from a Formula build program, with no `lld-link`, MSVC, or MinGW.
+
+- **Subsystems and versions.** `pe.file_windows` and `pe.write_windows` accept `SUBSYSTEM_WINDOWS_CUI` (3) or `SUBSYSTEM_WINDOWS_GUI` (2) and set `MajorOperatingSystemVersion` and `MajorSubsystemVersion` to 6.0 (leaving EFI output unchanged).
+- **DLL imports (`.idata`).** A module declares Win64 DLL procedures with no body (`foreign _ { WriteFile :: proc "win64" (...) -> i32 --- }`), as in `library/windows` (`formula:windows`). `pe.write_windows` emits a writable `.idata` section containing the Import Address Table (Data Directory 12), the Import Directory Table (Data Directory 1), the Import Lookup Table, DLL name strings, and 2-byte aligned Hint/Name entries. Each imported declaration in `.text` is patched in place with a 6-byte `jmp qword ptr [rip + iat_slot]` (`FF 25 rel32`).
+- **Entry stub.** A 32-byte position-independent entry stub in `.bound` aligns `rsp` on 16 bytes with 32 bytes of Win64 shadow space, loads the default Formula context into `r15` via RIP-relative `lea`, calls the Formula entry procedure, moves its exit code into `ecx`, and calls `ExitProcess` through the IAT (`kernel32.dll` / `ExitProcess` is added automatically if not already imported).
+- **Windows bindings (`formula:windows`).** `library/windows` provides canonical Win32 `kernel32.dll` declarations and constants alongside Formula wrappers with full English names for console I/O, files, virtual memory, monotonic time, sleep, process identity, and exit.
+- **Verification.** `formula test` builds `examples/windows_system` with both clang and chibicc (asserting byte-for-byte identity across debug and release) and structurally validates the PE32+ headers, subsystem, version fields, Data Directories 1, 5, and 12, `.idata` descriptors, ILT/IAT Hint/Name tables, and base relocations.
 
 ## Refused forms
 

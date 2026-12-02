@@ -42,7 +42,268 @@ efi_test :: proc() -> bool {
 	}
 	efi_headers_check(files[.Clang], "examples/efi_hello/hello.efi") or_return
 	efi_headers_check(release, "examples/efi_hello/hello.efi of the release mode") or_return
+	windows_pe_test() or_return
 	return modus_boot_test()
+}
+
+// Reads a NUL-terminated ASCII string from `bytes` starting at `at`, bounded by `limit`.
+read_cstring :: proc(bytes: []byte, at: int) -> (text: string, ok: bool) {
+	if at < 0 || at >= len(bytes) {
+		return "", false
+	}
+	end := at
+	for end < len(bytes) && bytes[end] != 0 {
+		end += 1
+	}
+	if end >= len(bytes) {
+		return "", false
+	}
+	return string(bytes[at:end]), true
+}
+
+// Cross-compiles examples/windows_system/build.fm with both clang and chibicc
+// (and --release), checks byte-for-byte identity, and structurally validates
+// PE32+ headers, subsystem, version fields, `.idata` (Data Directories 1 and
+// 12), DLL imports, and base relocations.
+windows_pe_test :: proc() -> bool {
+	files: [Compiler][]byte
+	for compiler in Compiler {
+		name := COMPILER_NAMES[compiler]
+		folder := fmt.tprintf("build/examples/%s", name)
+		state, output := command_to_file({fmt.tprintf("build/%s/formula", name), "--out", folder, "build", "examples/windows_system/build.fm"}, fmt.tprintf("build/%s/build-output", name)) or_return
+		if state.exit_code != 0 {
+			fmt.eprintfln("formula: the build of examples/windows_system by %s failed:\n%s", name, string(output))
+			return false
+		}
+		path := fmt.tprintf("%s/windows_system.exe", folder)
+		bytes, read_error := os.read_entire_file(path, context.allocator)
+		if read_error != nil {
+			fmt.eprintfln("formula: the build of examples/windows_system wrote no %s: %v", path, read_error)
+			return false
+		}
+		files[compiler] = bytes
+	}
+	if string(files[.Clang]) != string(files[.Chibicc]) {
+		fmt.eprintln("formula: the outputs windows_system.exe of examples/windows_system from clang and chibicc differ")
+		return false
+	}
+	release_state, release_output := command_to_file({"build/clang/formula", "--release", "--out", "build/examples/release", "build", "examples/windows_system/build.fm"}, "build/clang/build-output") or_return
+	if release_state.exit_code != 0 {
+		fmt.eprintfln("formula: the release build of examples/windows_system failed:\n%s", string(release_output))
+		return false
+	}
+	release, release_error := os.read_entire_file("build/examples/release/windows_system.exe", context.allocator)
+	if release_error != nil {
+		fmt.eprintfln("formula: the release build of examples/windows_system wrote no windows_system.exe: %v", release_error)
+		return false
+	}
+	windows_pe_headers_check(files[.Clang], "examples/windows_system/windows_system.exe") or_return
+	windows_pe_headers_check(release, "examples/windows_system/windows_system.exe of the release mode") or_return
+	return true
+}
+
+windows_pe_headers_check :: proc(bytes: []byte, name: string) -> bool {
+	fail :: proc(name: string, fact: string) -> bool {
+		fmt.eprintfln("formula: %s: %s", name, fact)
+		return false
+	}
+	if len(bytes) < 0x400 || bytes[0] != 'M' || bytes[1] != 'Z' {
+		return fail(name, "no DOS header")
+	}
+	pe := read_u32(bytes, 0x3C)
+	if pe < 0 || pe + 24 + 240 > len(bytes) || string(bytes[pe:pe + 4]) != "PE\x00\x00" {
+		return fail(name, "no PE signature")
+	}
+	if read_u16(bytes, pe + 4) != 0x8664 {
+		return fail(name, "the machine is not x86-64")
+	}
+	section_count := read_u16(bytes, pe + 6)
+	optional := pe + 24
+	if read_u16(bytes, pe + 20) != 240 || read_u16(bytes, optional) != 0x20B {
+		return fail(name, "the optional header is not of PE32+")
+	}
+	if read_u16(bytes, pe + 22) & 0x0001 != 0 {
+		return fail(name, "base relocations are marked stripped")
+	}
+	if read_u16(bytes, optional + 40) < 6 || read_u16(bytes, optional + 48) < 6 {
+		return fail(name, "Windows OS/subsystem major version must be at least 6")
+	}
+	if read_u16(bytes, optional + 68) != 3 {
+		return fail(name, "the subsystem is not IMAGE_SUBSYSTEM_WINDOWS_CUI (3)")
+	}
+	if read_u32(bytes, optional + 108) != 16 {
+		return fail(name, "the optional header does not have 16 data directories")
+	}
+	base := read_u64(bytes, optional + 24)
+	section_align := read_u32(bytes, optional + 32)
+	file_align := read_u32(bytes, optional + 36)
+	image_size := read_u32(bytes, optional + 56)
+	if base % 0x10000 != 0 || section_align != 0x1000 || file_align != 0x200 || image_size % section_align != 0 {
+		return fail(name, "the base or the alignments are not those of the writer")
+	}
+	table := optional + 240
+	if section_count < 0 || table + 40 * section_count > len(bytes) {
+		return fail(name, "the section table runs past the file")
+	}
+	sections := make([]Efi_Section, section_count)
+	next_place := read_u32(bytes, optional + 60)
+	next_place = (next_place + section_align - 1) &~ (section_align - 1)
+	have_idata := false
+	for &section, index in sections {
+		at := table + 40 * index
+		section = {
+			name      = strings.trim_right(string(bytes[at:at + 8]), "\x00"),
+			size      = read_u32(bytes, at + 8),
+			place     = read_u32(bytes, at + 12),
+			file_size = read_u32(bytes, at + 16),
+			file_at   = read_u32(bytes, at + 20),
+			flags     = read_u32(bytes, at + 36),
+		}
+		if section.place != next_place || section.file_at % file_align != 0 || section.file_at + section.file_size > len(bytes) || section.file_size < section.size {
+			return fail(name, fmt.tprintf("the section %s is out of its place", section.name))
+		}
+		if section.name == ".idata" {
+			have_idata = true
+			if (section.flags & 0xC0000000) != 0xC0000000 {
+				return fail(name, ".idata section is not readable and writable")
+			}
+		}
+		next_place = section.place + ((section.size + section_align - 1) &~ (section_align - 1))
+	}
+	if !have_idata {
+		return fail(name, "missing .idata section")
+	}
+	if next_place != image_size {
+		return fail(name, "the size of the image is not the end of its last section")
+	}
+
+	// Entry point lies in an executable section and starts with the Windows entry stub.
+	entry := read_u32(bytes, optional + 16)
+	entry_in_code := false
+	for section in sections {
+		if entry >= section.place && entry < section.place + section.size && section.flags & 0x20000000 != 0 {
+			entry_in_code = true
+		}
+	}
+	if !entry_in_code {
+		return fail(name, "the entry is not in a section that runs")
+	}
+	entry_file := efi_file_at(sections, entry, 32)
+	if entry_file < 0 || bytes[entry_file] != 0x31 || bytes[entry_file + 1] != 0xED || bytes[entry_file + 2] != 0x48 {
+		return fail(name, "entry point does not start with the Windows startup stub")
+	}
+
+	// Data Directories 1 (Import Directory Table) and 12 (Import Address Table).
+	idt_rva := read_u32(bytes, optional + 112 + 8 * 1)
+	idt_size := read_u32(bytes, optional + 112 + 8 * 1 + 4)
+	iat_rva := read_u32(bytes, optional + 112 + 8 * 12)
+	iat_size := read_u32(bytes, optional + 112 + 8 * 12 + 4)
+	idt_file := efi_file_at(sections, idt_rva, idt_size)
+	iat_file := efi_file_at(sections, iat_rva, iat_size)
+	if idt_size < 40 || idt_size % 20 != 0 || idt_file < 0 {
+		return fail(name, "Import Directory Table (Data Directory 1) is missing or malformed")
+	}
+	if iat_size < 16 || iat_size % 8 != 0 || iat_file < 0 {
+		return fail(name, "Import Address Table (Data Directory 12) is missing or malformed")
+	}
+
+	seen_kernel32 := false
+	required_names := [5]string{"CreateFileW", "WriteFile", "VirtualAlloc", "QueryPerformanceCounter", "ExitProcess"}
+	seen_required: [5]bool
+	for offset := 0; offset + 20 <= idt_size; offset += 20 {
+		ilt := read_u32(bytes, idt_file + offset + 0)
+		dll_name_rva := read_u32(bytes, idt_file + offset + 12)
+		first_thunk := read_u32(bytes, idt_file + offset + 16)
+		if ilt == 0 && dll_name_rva == 0 && first_thunk == 0 {
+			break
+		}
+		if first_thunk < iat_rva || first_thunk >= iat_rva + iat_size {
+			return fail(name, "descriptor FirstThunk is outside Data Directory 12 IAT range")
+		}
+		dll_name_file := efi_file_at(sections, dll_name_rva, 1)
+		dll_name, dll_ok := read_cstring(bytes, dll_name_file)
+		if !dll_ok {
+			return fail(name, "malformed DLL name in .idata")
+		}
+		if strings.equal_fold(dll_name, "kernel32.dll") {
+			seen_kernel32 = true
+		}
+		for thunk_index := 0; ; thunk_index += 1 {
+			ilt_file := efi_file_at(sections, ilt + thunk_index * 8, 8)
+			thunk_file := efi_file_at(sections, first_thunk + thunk_index * 8, 8)
+			if ilt_file < 0 || thunk_file < 0 {
+				return fail(name, "ILT or IAT thunk runs outside sections")
+			}
+			ilt_val := read_u64(bytes, ilt_file)
+			iat_val := read_u64(bytes, thunk_file)
+			if ilt_val != iat_val {
+				return fail(name, "on-disk ILT and IAT entries disagree")
+			}
+			if ilt_val == 0 {
+				break
+			}
+			hint_rva := int(ilt_val)
+			if hint_rva % 2 != 0 {
+				return fail(name, "Hint/Name entry is not 2-byte aligned")
+			}
+			hint_file := efi_file_at(sections, hint_rva, 3)
+			sym_name, sym_ok := read_cstring(bytes, hint_file + 2)
+			if hint_file < 0 || !sym_ok {
+				return fail(name, "malformed Hint/Name entry in .idata")
+			}
+			for req_name, req_idx in required_names {
+				if sym_name == req_name {
+					seen_required[req_idx] = true
+				}
+			}
+		}
+	}
+	if !seen_kernel32 {
+		return fail(name, "missing kernel32.dll import descriptor")
+	}
+	for req_name, req_idx in required_names {
+		if !seen_required[req_idx] {
+			return fail(name, fmt.tprintf("missing expected kernel32.dll import %q in .idata", req_name))
+		}
+	}
+
+	// Base relocations (Data Directory 5).
+	relocations := read_u32(bytes, optional + 112 + 8 * 5)
+	relocations_size := read_u32(bytes, optional + 112 + 8 * 5 + 4)
+	at := efi_file_at(sections, relocations, relocations_size)
+	if relocations_size == 0 || at < 0 {
+		return fail(name, "no base relocations in a section")
+	}
+	count := 0
+	end := at + relocations_size
+	for at < end {
+		page := read_u32(bytes, at)
+		block := read_u32(bytes, at + 4)
+		if page % section_align != 0 || block < 8 || block % 4 != 0 || at + block > end {
+			return fail(name, "a block of the base relocations is malformed")
+		}
+		for entry_at := at + 8; entry_at < at + block; entry_at += 2 {
+			word := read_u16(bytes, entry_at)
+			kind := word >> 12
+			if kind == 0 {
+				continue
+			}
+			target := efi_file_at(sections, page + (word & 0xFFF), 8)
+			if kind != 10 || target < 0 {
+				return fail(name, fmt.tprintf("the relocation at 0x%x does not name an address of the image", page + (word & 0xFFF)))
+			}
+			value := read_u64(bytes, target)
+			if value < base + 0x1000 || value >= base + u64(image_size) {
+				return fail(name, fmt.tprintf("the relocation at 0x%x does not name an address of the image", page + (word & 0xFFF)))
+			}
+			count += 1
+		}
+		at += block
+	}
+	if count == 0 {
+		return fail(name, "the base relocations name no word")
+	}
+	return true
 }
 
 // The inputs of the boot program of modus that its build gives (#load):
