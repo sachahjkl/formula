@@ -37,6 +37,7 @@ enum {
     WIN_PAGE_EXECUTE_READ = 0x20u,
     WIN_PAGE_EXECUTE_READWRITE = 0x40u,
     WIN_STACK_SIZE_PARAM_IS_A_RESERVATION = 0x00010000u,
+    WIN_ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004u,
     WIN_CP_UTF8 = 65001u,
 };
 
@@ -100,6 +101,8 @@ WIN_API i32 FindClose(void *find_file);
 WIN_API u32 GetModuleFileNameW(void *module_handle, u16 *file_name, u32 size);
 WIN_API u32 GetEnvironmentVariableA(const char *name, char *buffer, u32 size);
 WIN_API void *GetStdHandle(u32 standard_device);
+WIN_API i32 GetConsoleMode(void *console_handle, u32 *mode);
+WIN_API i32 SetConsoleMode(void *console_handle, u32 mode);
 WIN_API void *CreateThread(void *security_attributes, u64 stack_size, Win_Thread_Proc start_address, void *parameter, u32 creation_flags, u32 *thread_id);
 WIN_API u32 TlsAlloc(void);
 WIN_API void *TlsGetValue(u32 tls_index);
@@ -545,6 +548,19 @@ void system_write(int stream, Text text) {
             else done += written;
         }
     }
+}
+
+bool system_stream_is_terminal(int stream) {
+    void *handle = GetStdHandle(stream == SYSTEM_ERROR ? WIN_STD_ERROR_HANDLE : WIN_STD_OUTPUT_HANDLE);
+    u32 mode = 0;
+    bool result = false;
+    if (handle != NULL && handle != WIN_INVALID_HANDLE && GetConsoleMode(handle, &mode) != 0) {
+        if ((mode & WIN_ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0) {
+            SetConsoleMode(handle, mode | WIN_ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        }
+        result = true;
+    }
+    return result;
 }
 
 u64 system_clock_nanoseconds(void) {

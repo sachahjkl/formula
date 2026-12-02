@@ -88,6 +88,8 @@ compiler_build :: proc(compiler: Compiler, release: bool, sources: []string, fol
 		return false
 	}
 	when ODIN_OS == .Windows {
+		res_path := fmt.tprintf("%s/formula.res", object_folder)
+		run({"rc", "/nologo", "/fo", res_path, "src/formula.rc"}) or_return
 		command: [dynamic]string
 		append(&command, "clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Isrc")
 		if release {
@@ -95,7 +97,7 @@ compiler_build :: proc(compiler: Compiler, release: bool, sources: []string, fol
 		} else {
 			append(&command, "-O0", "-g")
 		}
-		append(&command, fmt.tprintf("src/%s", UNIT_FILE), "-o", fmt.tprintf("%s/%s", folder, COMPILER_BINARY), "-Wl,/STACK:16777216", "-lkernel32", "-lsynchronization")
+		append(&command, fmt.tprintf("src/%s", UNIT_FILE), res_path, "-o", fmt.tprintf("%s/%s", folder, COMPILER_BINARY), "-Wl,/STACK:16777216", "-lkernel32", "-lsynchronization")
 		return run(command[:])
 	} else {
 		link: [dynamic]string
@@ -291,6 +293,7 @@ test :: proc(release: bool) -> bool {
 		fmt.eprintln("formula: tests has no .fm file")
 		return false
 	}
+	cli_test() or_return
 	when ODIN_OS == .Windows {
 		return efi_test()
 	} else {
@@ -302,6 +305,51 @@ test :: proc(release: bool) -> bool {
 		elf_symbols_test() or_return
 		return docs_verify()
 	}
+}
+
+// Verifies CLI help formatting (clean plain text with zero ANSI escapes when
+// redirected), single-file `formula test <file.fm>`, and on Windows that
+// `formula.exe` embeds its PE32+ `.rsrc` icon and version info directory.
+cli_test :: proc() -> bool {
+	clang_formula := compiler_path_for("clang")
+	help_state, help_output := command_to_file({clang_formula, "--help"}, "build/clang/help-output") or_return
+	help_text := string(help_output)
+	if help_state.exit_code != 0 {
+		fmt.eprintfln("formula: --help exited with %d:\n%s", help_state.exit_code, help_text)
+		return false
+	}
+	if strings.contains(help_text, "\x1b") {
+		fmt.eprintln("formula: non-TTY --help output unexpectedly contained ANSI escape sequences")
+		return false
+	}
+	for required in ([4]string{"Usage", "Commands", "Options", "Examples"}) {
+		if !strings.contains(help_text, required) {
+			fmt.eprintfln("formula: --help output missing section %q", required)
+			return false
+		}
+	}
+	single_state, single_output := command_to_file({clang_formula, "test", "tests/arithmetic.fm"}, "build/clang/single-test-output") or_return
+	single_text := string(single_output)
+	if single_state.exit_code != 0 || single_text != "1 of 1 test files pass\n" || strings.contains(single_text, "\x1b") {
+		fmt.eprintfln("formula: single-file test gave exit %d and output %q", single_state.exit_code, single_text)
+		return false
+	}
+	when ODIN_OS == .Windows {
+		exe_bytes, read_error := os.read_entire_file(clang_formula, context.allocator)
+		if read_error != nil {
+			fmt.eprintfln("formula: cannot read %s: %v", clang_formula, read_error)
+			return false
+		}
+		pe := read_u32(exe_bytes, 0x3C)
+		optional := pe + 24
+		rsrc_rva := read_u32(exe_bytes, optional + 112 + 8 * 2)
+		rsrc_size := read_u32(exe_bytes, optional + 112 + 8 * 2 + 4)
+		if rsrc_rva <= 0 || rsrc_size <= 0 {
+			fmt.eprintfln("formula: %s is missing its PE32+ .rsrc icon/version resource directory", clang_formula)
+			return false
+		}
+	}
+	return true
 }
 
 // The loader of modus runs the module of examples/first_module: the host

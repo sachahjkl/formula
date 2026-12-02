@@ -55,8 +55,9 @@ typedef struct Test_File {
 
 static void failure(Test_File *t, Text line, const char *what) {
     t->failures++;
-    output_c(t->report, "FAIL ");
-    output_text(t->report, t->path);
+    output_styled(t->report, OUTPUT_ERROR, "FAIL");
+    output_c(t->report, " ");
+    output_styled_text(t->report, OUTPUT_LOCATION, t->path);
     output_c(t->report, ": ");
     output_text(t->report, line);
     output_c(t->report, ": ");
@@ -218,51 +219,98 @@ static void test_file(Test_File *t, Arena *arena, Text text) {
     }
 }
 
-int test_run(Text folder) {
+static Text parent_folder_of(Text path) {
+    u64 slash = path.count;
+    while (slash > 0 && path.bytes[slash - 1] != '/' && path.bytes[slash - 1] != '\\') slash--;
+    Text result = slash > 1 ? (Text){path.bytes, slash - 1} : TEXT(".");
+    return result;
+}
+
+static bool has_formula_extension(Text path) {
+    bool result = path.count >= 4 && memcmp(path.bytes + path.count - 3, ".fm", 3) == 0;
+    return result;
+}
+
+static bool test_run_single(Output *report, Text path) {
+    Arena arena;
+    if (!arena_create(&arena, (u64)1 << 34)) fault_stop(__FILE__, __LINE__, "the system refused to reserve memory");
+    Test_File t = {report, path, parent_folder_of(path), 0};
+    Text text;
+    if (!system_file_read(&arena, t.path, &text)) {
+        failure(&t, TEXT("(file)"), "cannot read the file");
+    } else {
+        test_file(&t, &arena, text);
+    }
+    bool passed = t.failures == 0;
+    arena_destroy(&arena);
+    output_flush(report);
+    return passed;
+}
+
+int test_run(Text target, Output_Format format) {
     Output report = {.stream = SYSTEM_OUT};
+    output_format_select(&report, format);
     Arena names_arena;
     Arena arena;
-    if (!arena_create(&names_arena, (u64)1 << 30)) {
-        output_c(&report, "formula test: the system refused to reserve memory\n");
-        output_flush(&report);
-        return 1;
-    }
-    Text *names;
-    u32 count;
-    if (!system_folder_list(&names_arena, folder, &names, &count)) {
-        output_c(&report, "formula test: cannot read the folder ");
-        output_text(&report, folder);
+    int result = 1;
+    if (has_formula_extension(target)) {
+        bool passed = test_run_single(&report, target);
+        output_style_begin(&report, passed ? OUTPUT_SUCCESS : OUTPUT_ERROR);
+        output_u64(&report, passed ? 1 : 0);
+        output_c(&report, " of 1 test files pass");
+        output_style_end(&report);
         output_c(&report, "\n");
         output_flush(&report);
-        return 1;
-    }
-    u32 files = 0;
-    u32 failed_files = 0;
-    for (u32 i = 0; i < count; i++) {
-        Text name = names[i];
-        if (name.count < 4 || memcmp(name.bytes + name.count - 3, ".fm", 3) != 0) continue;
-        // A fresh arena for each file: its pages come as zero, with no cost.
-        if (!arena_create(&arena, (u64)1 << 34)) fault_stop(__FILE__, __LINE__, "the system refused to reserve memory");
-        u8 *path_bytes = arena_push(&arena, folder.count + 1 + name.count, 1);
-        memcpy(path_bytes, folder.bytes, folder.count);
-        path_bytes[folder.count] = '/';
-        memcpy(path_bytes + folder.count + 1, name.bytes, name.count);
-        Test_File t = {&report, (Text){path_bytes, folder.count + 1 + name.count}, folder, 0};
-        Text text;
-        files++;
-        if (!system_file_read(&arena, t.path, &text)) {
-            failure(&t, TEXT("(file)"), "cannot read the file");
-        } else {
-            test_file(&t, &arena, text);
-        }
-        if (t.failures > 0) failed_files++;
-        arena_destroy(&arena);
+        result = passed ? 0 : 1;
+    } else if (!arena_create(&names_arena, (u64)1 << 30)) {
+        output_styled(&report, OUTPUT_ERROR, "error:");
+        output_c(&report, " formula test: the system refused to reserve memory\n");
         output_flush(&report);
+    } else {
+        Text *names;
+        u32 count;
+        if (!system_folder_list(&names_arena, target, &names, &count)) {
+            output_styled(&report, OUTPUT_ERROR, "error:");
+            output_c(&report, " formula test: cannot read ");
+            output_text(&report, target);
+            output_c(&report, "\n");
+            output_flush(&report);
+        } else {
+            u32 files = 0;
+            u32 failed_files = 0;
+            for (u32 i = 0; i < count; i++) {
+                Text name = names[i];
+                if (!has_formula_extension(name)) continue;
+                // A fresh arena for each file: its pages come as zero, with no cost.
+                if (!arena_create(&arena, (u64)1 << 34)) fault_stop(__FILE__, __LINE__, "the system refused to reserve memory");
+                u8 *path_bytes = arena_push(&arena, target.count + 1 + name.count, 1);
+                memcpy(path_bytes, target.bytes, target.count);
+                path_bytes[target.count] = '/';
+                memcpy(path_bytes + target.count + 1, name.bytes, name.count);
+                Test_File t = {&report, (Text){path_bytes, target.count + 1 + name.count}, target, 0};
+                Text text;
+                files++;
+                if (!system_file_read(&arena, t.path, &text)) {
+                    failure(&t, TEXT("(file)"), "cannot read the file");
+                } else {
+                    test_file(&t, &arena, text);
+                }
+                if (t.failures > 0) failed_files++;
+                arena_destroy(&arena);
+                output_flush(&report);
+            }
+            bool ok = failed_files == 0 && files > 0;
+            output_style_begin(&report, ok ? OUTPUT_SUCCESS : OUTPUT_ERROR);
+            output_u64(&report, files - failed_files);
+            output_c(&report, " of ");
+            output_u64(&report, files);
+            output_c(&report, " test files pass");
+            output_style_end(&report);
+            output_c(&report, "\n");
+            output_flush(&report);
+            result = ok ? 0 : 1;
+        }
+        arena_destroy(&names_arena);
     }
-    output_u64(&report, files - failed_files);
-    output_c(&report, " of ");
-    output_u64(&report, files);
-    output_c(&report, " test files pass\n");
-    output_flush(&report);
-    return failed_files == 0 && files > 0 ? 0 : 1;
+    return result;
 }

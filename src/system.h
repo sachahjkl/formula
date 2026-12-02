@@ -51,6 +51,9 @@ void system_thread_pointer_set(void *pointer);
 u32 system_processor_count(void);
 
 void system_write(int stream, Text text);
+// Whether the stream is connected to an interactive terminal (enables virtual
+// terminal sequences on Windows consoles).
+bool system_stream_is_terminal(int stream);
 // A clock for the measures only: no output of the compiler reads it.
 u64 system_clock_nanoseconds(void);
 void system_exit(int code);

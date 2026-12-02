@@ -13,6 +13,7 @@ enum {
     LINUX_MMAP = 9,
     LINUX_MPROTECT = 10,
     LINUX_MUNMAP = 11,
+    LINUX_IOCTL = 16,
     LINUX_MKDIR = 83,
     LINUX_READLINK = 89,
     LINUX_GETDENTS64 = 217,
@@ -83,7 +84,14 @@ enum {
     MAP_NORESERVE = 0x4000,
     SEEK_END = 2,
     SEEK_SET = 0,
+    LINUX_TCGETS = 0x5401,
 };
+
+bool system_stream_is_terminal(int stream) {
+    u8 termios[64];
+    bool result = system_call(LINUX_IOCTL, stream, LINUX_TCGETS, (i64)termios, 0, 0, 0) == 0;
+    return result;
+}
 
 void *system_reserve(u64 size) {
     i64 address = system_call(LINUX_MMAP, 0, (i64)size, PROTECTION_READ | PROTECTION_WRITE,

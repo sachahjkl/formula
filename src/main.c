@@ -2,7 +2,7 @@
 #include "runner.h"
 #include "system.h"
 
-int test_run(Text folder);
+int test_run(Text target, Output_Format format);
 void ir_print(Arena *arena, Program *program, u32 procedure, Output *out);
 int command_tokens(Arena *arena, int count, Text *arguments, Output *out, Output *err);
 int command_docs(Arena *arena, const Compile_Options *base_options, int count, Text *arguments, Output *out, Output *err);
@@ -11,10 +11,12 @@ static Output standard_output = {.stream = SYSTEM_OUT};
 static Output standard_error = {.stream = SYSTEM_ERROR};
 
 void fault_stop(const char *file, int line, const char *what) {
-    output_c(&standard_error, "formula: fault of the compiler at ");
+    output_styled(&standard_error, OUTPUT_ERROR, "formula: fault of the compiler at ");
+    output_style_begin(&standard_error, OUTPUT_LOCATION);
     output_c(&standard_error, file);
     output_c(&standard_error, ":");
     output_u64(&standard_error, (u64)line);
+    output_style_end(&standard_error);
     output_c(&standard_error, ": ");
     output_c(&standard_error, what);
     output_c(&standard_error, "\n");
@@ -22,18 +24,69 @@ void fault_stop(const char *file, int line, const char *what) {
     system_exit(3);
 }
 
-static int usage(void) {
-    output_c(&standard_error,
-             "usage: formula test <folder>\n"
-             "       formula run <file> [procedure] [integer arguments]\n"
-             "       formula code <file>\n"
-             "       formula measure <file>\n"
-             "       formula ir <file> [procedure]\n"
-             "       formula build <file>: runs the build program of the file\n"
-             "       formula docs [--private] <folder_or_file|base:...>: emits JSON documentation facts\n"
-             "       formula tokens <file>: emits JSON lexer token spans\n"
-             "options, before the command: --collection name=folder, --define NAME=value (for #config), --release (the optimisations), --threads N (0: one for each processor), --schedule-seed N, --chunk-tokens N (the parse of a large file in chunks), --out folder (the outputs of build)\n");
-    return 2;
+static void usage_row(Output *out, const char *name, const char *args, u32 width, const char *description) {
+    u32 name_len = (u32)text_of_c(name).count;
+    u32 args_len = (u32)text_of_c(args).count;
+    output_c(out, "  ");
+    output_styled(out, OUTPUT_COMMAND, name);
+    if (args_len > 0) {
+        output_c(out, " ");
+        output_styled(out, OUTPUT_MUTED, args);
+        name_len += 1 + args_len;
+    }
+    u32 padding = name_len < width ? width - name_len : 2;
+    for (u32 i = 0; i < padding; i++) output_c(out, " ");
+    output_c(out, description);
+    output_c(out, "\n");
+}
+
+static int usage(Output *out, int exit_code) {
+    output_styled(out, OUTPUT_ACCENT, "formula");
+    output_styled(out, OUTPUT_MUTED, "  -  ");
+    output_c(out, "low-level systems language and compiler\n\n");
+
+    output_styled(out, OUTPUT_HEADING, "Usage\n");
+    output_c(out, "  ");
+    output_styled(out, OUTPUT_COMMAND, "formula");
+    output_c(out, " ");
+    output_styled(out, OUTPUT_MUTED, "[options]");
+    output_c(out, " ");
+    output_styled(out, OUTPUT_HEADING, "<command>");
+    output_c(out, " ");
+    output_styled(out, OUTPUT_MUTED, "[arguments]");
+    output_c(out, "\n\n");
+
+    output_styled(out, OUTPUT_HEADING, "Commands\n");
+    usage_row(out, "build",   "<file>",                34, "Run a Formula build program");
+    usage_row(out, "run",     "<file> [proc] [args]",  34, "Compile and run a procedure in memory");
+    usage_row(out, "test",    "<folder|file>",         34, "Run test files in debug and release modes");
+    usage_row(out, "code",    "<file>",                34, "Print x86-64 machine code bytes");
+    usage_row(out, "ir",      "<file> [proc]",         34, "Print SSA intermediate representation");
+    usage_row(out, "measure", "<file>",                34, "Measure phase timings and lines per second");
+    usage_row(out, "docs",    "[--private] <target>",  34, "Emit JSON documentation facts");
+    usage_row(out, "tokens",  "<file>",                34, "Emit JSON lexer token spans");
+    usage_row(out, "help",    "",                      34, "Show this help message");
+    output_c(out, "\n");
+
+    output_styled(out, OUTPUT_HEADING, "Options");
+    output_styled(out, OUTPUT_MUTED, "  (before the command)\n");
+    usage_row(out, "--release",       "",                34, "Enable release optimizations");
+    usage_row(out, "--out",           "<folder>",        34, "Output folder for build (default: build/out)");
+    usage_row(out, "--collection",    "<name>=<folder>", 34, "Map an import collection to a folder");
+    usage_row(out, "--define",        "<NAME>=<value>",  34, "Set a compile-time #config value");
+    usage_row(out, "--threads",       "<N>",             34, "Worker threads (0: all processors)");
+    usage_row(out, "--schedule-seed", "<N>",             34, "Deterministic job shuffle seed");
+    usage_row(out, "--chunk-tokens",  "<N>",             34, "Lex/parse chunk size in tokens");
+    output_c(out, "\n");
+
+    output_styled(out, OUTPUT_HEADING, "Examples\n");
+    output_c(out, "  ");
+    output_styled(out, OUTPUT_MUTED, "formula --out build/out build examples/hello/build.fm\n");
+    output_c(out, "  ");
+    output_styled(out, OUTPUT_MUTED, "formula run examples/hello/main.fm\n");
+    output_c(out, "  ");
+    output_styled(out, OUTPUT_MUTED, "formula test tests/arithmetic.fm\n");
+    return exit_code;
 }
 
 static bool command_integer(Text text, i64 *value) {
@@ -62,7 +115,7 @@ static int command_run(Arena *arena, int count, Text *arguments) {
     int result = 1;
     Program program;
     if (count < 1) {
-        result = usage();
+        result = usage(&standard_error, 2);
     } else if (program_read(arena, arguments[0], &program)) {
         Text name = count >= 2 ? arguments[1] : TEXT("main");
         u32 procedure = procedure_find(&program, name);
@@ -75,17 +128,21 @@ static int command_run(Arena *arena, int count, Text *arguments) {
         }
         i64 value;
         if (procedure == NO_PROCEDURE) {
-            output_c(&standard_error, "formula: the program has no procedure ");
+            output_styled(&standard_error, OUTPUT_ERROR, "error:");
+            output_c(&standard_error, " the program has no procedure ");
             output_text(&standard_error, name);
             output_c(&standard_error, "\n");
         } else if (given != parameter_count || given > 6) {
-            output_c(&standard_error, "formula: the procedure takes ");
+            output_styled(&standard_error, OUTPUT_ERROR, "error:");
+            output_c(&standard_error, " the procedure takes ");
             output_u64(&standard_error, parameter_count);
             output_c(&standard_error, " arguments\n");
         } else if (!arguments_ok) {
-            output_c(&standard_error, "formula: an argument is not an integer\n");
+            output_styled(&standard_error, OUTPUT_ERROR, "error:");
+            output_c(&standard_error, " an argument is not an integer\n");
         } else if (!run(&program, procedure, values, &value)) {
-            output_c(&standard_error, "formula: the system refused executable memory\n");
+            output_styled(&standard_error, OUTPUT_ERROR, "error:");
+            output_c(&standard_error, " the system refused executable memory\n");
         } else {
             output_i64(&standard_output, value);
             output_c(&standard_output, "\n");
@@ -111,7 +168,7 @@ static int command_measure(Arena *arena, const Compile_Options *options, int cou
     Program program;
     memset(&program, 0, sizeof(program));
     if (count != 1) {
-        result = usage();
+        result = usage(&standard_error, 2);
     } else {
         source_create(arena, &program.source, &standard_error);
         program.source.options = options;
@@ -158,7 +215,7 @@ static int command_code(Arena *arena, int count, Text *arguments) {
     int result = 1;
     Program program;
     if (count != 1) {
-        result = usage();
+        result = usage(&standard_error, 2);
     } else if (program_read(arena, arguments[0], &program)) {
         for (u32 i = 0; i < program.procedure_count; i++) {
             output_text(&standard_output, procedure_name(&program, i));
@@ -178,7 +235,7 @@ static int command_ir(Arena *arena, int count, Text *arguments) {
     int result = 1;
     Program program;
     if (count < 1) {
-        result = usage();
+        result = usage(&standard_error, 2);
     } else if (program_read(arena, arguments[0], &program)) {
         for (u32 i = 0; i < program.procedure_count; i++) {
             if (count < 2 || text_equal(procedure_name(&program, i), arguments[1])) ir_print(arena, &program, i, &standard_output);
@@ -194,7 +251,7 @@ static int command_build(Arena *arena, int count, Text *arguments) {
     int result = 1;
     Program program;
     if (count != 1) {
-        result = usage();
+        result = usage(&standard_error, 2);
     } else {
         if (command_options.output_folder.count == 0) command_options.output_folder = TEXT("build/out");
         if (program_read(arena, arguments[0], &program)) result = 0;
@@ -252,13 +309,35 @@ static void library_collection(char **environment) {
     }
 }
 
+static bool environment_has_no_color(char **environment) {
+    bool result = false;
+#if defined(_WIN32)
+    (void)environment;
+    u8 buffer[16];
+    result = system_env_get("NO_COLOR", buffer, sizeof(buffer)) > 0;
+#else
+    Text prefix = TEXT("NO_COLOR=");
+    for (char **at = environment; *at != NULL && !result; at++) {
+        Text variable = text_of_c(*at);
+        if (variable.count > prefix.count && memcmp(variable.bytes, prefix.bytes, prefix.count) == 0) {
+            result = true;
+        }
+    }
+#endif
+    return result;
+}
+
 int formula_main(int argument_count, char **argument_values) {
     int result = 2;
     static Thread_Context main_thread;
     Text arguments[64];
     int count = 0;
     bool options_ok = true;
-    library_collection(argument_values + argument_count + 1);
+    char **environment = argument_values + argument_count + 1;
+    bool no_color = environment_has_no_color(environment);
+    output_format_select(&standard_output, !no_color && system_stream_is_terminal(SYSTEM_OUT) ? OUTPUT_FORMAT_ANSI : OUTPUT_FORMAT_PLAIN);
+    output_format_select(&standard_error, !no_color && system_stream_is_terminal(SYSTEM_ERROR) ? OUTPUT_FORMAT_ANSI : OUTPUT_FORMAT_PLAIN);
+    library_collection(environment);
     for (int i = 1; i < argument_count && count < 64; i++) {
         Text argument = text_of_c(argument_values[i]);
         if (count == 0 && text_equal(argument, TEXT("--collection")) && i + 1 < argument_count) {
@@ -305,20 +384,34 @@ int formula_main(int argument_count, char **argument_values) {
     }
     Arena arena;
     if (!thread_context_create(&main_thread) || !arena_create(&arena, (u64)1 << 36)) {
-        output_c(&standard_error, "formula: the system refused to reserve memory\n");
+        output_styled(&standard_error, OUTPUT_ERROR, "error:");
+        output_c(&standard_error, " the system refused to reserve memory\n");
         result = 1;
     } else {
         thread_context_select(&main_thread);
-        if (count < 1 || !options_ok) result = usage();
-        else if (text_equal(arguments[0], TEXT("test")) && count == 2) result = test_run(arguments[1]);
-        else if (text_equal(arguments[0], TEXT("run"))) result = command_run(&arena, count - 1, arguments + 1);
-        else if (text_equal(arguments[0], TEXT("measure"))) result = command_measure(&arena, &command_options, count - 1, arguments + 1);
-        else if (text_equal(arguments[0], TEXT("code"))) result = command_code(&arena, count - 1, arguments + 1);
-        else if (text_equal(arguments[0], TEXT("ir"))) result = command_ir(&arena, count - 1, arguments + 1);
-        else if (text_equal(arguments[0], TEXT("build"))) result = command_build(&arena, count - 1, arguments + 1);
-        else if (text_equal(arguments[0], TEXT("docs"))) result = command_docs(&arena, &command_options, count - 1, arguments + 1, &standard_output, &standard_error);
-        else if (text_equal(arguments[0], TEXT("tokens"))) result = command_tokens(&arena, count - 1, arguments + 1, &standard_output, &standard_error);
-        else result = usage();
+        if (count >= 1 && (text_equal(arguments[0], TEXT("-h")) || text_equal(arguments[0], TEXT("--help")) || text_equal(arguments[0], TEXT("help")))) {
+            result = usage(&standard_output, 0);
+        } else if (count < 1 || !options_ok) {
+            result = usage(&standard_error, 2);
+        } else if (text_equal(arguments[0], TEXT("test")) && count == 2) {
+            result = test_run(arguments[1], standard_output.format);
+        } else if (text_equal(arguments[0], TEXT("run"))) {
+            result = command_run(&arena, count - 1, arguments + 1);
+        } else if (text_equal(arguments[0], TEXT("measure"))) {
+            result = command_measure(&arena, &command_options, count - 1, arguments + 1);
+        } else if (text_equal(arguments[0], TEXT("code"))) {
+            result = command_code(&arena, count - 1, arguments + 1);
+        } else if (text_equal(arguments[0], TEXT("ir"))) {
+            result = command_ir(&arena, count - 1, arguments + 1);
+        } else if (text_equal(arguments[0], TEXT("build"))) {
+            result = command_build(&arena, count - 1, arguments + 1);
+        } else if (text_equal(arguments[0], TEXT("docs"))) {
+            result = command_docs(&arena, &command_options, count - 1, arguments + 1, &standard_output, &standard_error);
+        } else if (text_equal(arguments[0], TEXT("tokens"))) {
+            result = command_tokens(&arena, count - 1, arguments + 1, &standard_output, &standard_error);
+        } else {
+            result = usage(&standard_error, 2);
+        }
     }
     output_flush(&standard_output);
     output_flush(&standard_error);

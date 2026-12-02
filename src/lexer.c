@@ -108,12 +108,15 @@ void diagnostic_begin(Source *source, u32 offset, const char *message) {
     u32 column;
     source_place(source, offset, &file, &line, &column);
     Output *out = source->diagnostics;
+    output_style_begin(out, OUTPUT_LOCATION);
     output_text(out, source->file_count > 0 ? source->file_paths[file] : TEXT("(no file)"));
     output_c(out, ":");
     output_u64(out, line);
     output_c(out, ":");
     output_u64(out, column);
-    output_c(out, ": ");
+    output_c(out, ":");
+    output_style_end(out);
+    output_c(out, " ");
     output_c(out, message);
 }
 
@@ -142,22 +145,29 @@ void diagnostic_end(Source *source, u32 offset, u32 end) {
         // The gutter: the number of the line, then the same width of spaces.
         u32 width = 1;
         for (u32 n = line; n >= 10; n /= 10) width++;
+        output_style_begin(out, OUTPUT_MUTED);
         output_c(out, "  ");
         output_u64(out, line);
         output_c(out, " | ");
+        output_style_end(out);
         output_text(out, (Text){bytes + start, stop - start});
-        output_c(out, "\n  ");
+        output_c(out, "\n");
+        output_style_begin(out, OUTPUT_MUTED);
+        output_c(out, "  ");
         output_byte(out, ' ', width);
         output_c(out, " | ");
+        output_style_end(out);
         // A tab stays a tab so the caret stands under its byte; the bytes
         // that continue a UTF-8 character take no column.
         for (u32 i = start; i < offset; i++) {
             if ((bytes[i] & 0xC0) != 0x80) output_byte(out, bytes[i] == '\t' ? '\t' : ' ', 1);
         }
+        output_style_begin(out, OUTPUT_ERROR);
         output_c(out, "^");
         for (u32 i = offset + 1; i < end; i++) {
             if ((bytes[i] & 0xC0) != 0x80) output_c(out, "~");
         }
+        output_style_end(out);
         output_c(out, "\n");
     }
 }
