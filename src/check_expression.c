@@ -1755,6 +1755,11 @@ static Operand check_host(Checker *c, u32 node, Builtin builtin) {
         "WP",    // message_phase(w) -> Phase
         "Wb",    // workspace_failed(w) -> bool
         "Wi",    // message_checked(w) -> int: the units that the last round checked
+        "Wi",    // procedure_count(w) -> int
+        "Wis",   // procedure_name(w, i) -> string
+        "Wii",   // procedure_start(w, i) -> int
+        "Wii",   // procedure_size(w, i) -> int
+        "Wsi",   // global_place(w, name) -> int
     };
     const char *signature = signatures[builtin - BUILTIN_HOST_WORKSPACE_CREATE];
     u32 length = 0;
@@ -2032,6 +2037,11 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
     case BUILTIN_HOST_MESSAGE_PHASE:
     case BUILTIN_HOST_WORKSPACE_FAILED:
     case BUILTIN_HOST_MESSAGE_CHECKED:
+    case BUILTIN_HOST_PROCEDURE_COUNT:
+    case BUILTIN_HOST_PROCEDURE_NAME:
+    case BUILTIN_HOST_PROCEDURE_START:
+    case BUILTIN_HOST_PROCEDURE_SIZE:
+    case BUILTIN_HOST_GLOBAL_PLACE:
         result = check_host(c, node, builtin);
         break;
     case BUILTIN_SIMD_ADD: case BUILTIN_SIMD_SUB: case BUILTIN_SIMD_MUL: case BUILTIN_SIMD_DIV: case BUILTIN_SIMD_REM:

@@ -255,6 +255,7 @@ test :: proc(release: bool) -> bool {
 	examples_test() or_return
 	efi_test() or_return
 	module_run_test() or_return
+	elf_symbols_test() or_return
 	return docs_verify()
 }
 
@@ -286,9 +287,45 @@ module_run_test :: proc() -> bool {
 	}
 	file, file_error := os.read_entire_file(module_path, context.allocator)
 	wrapper, wrapper_error := os.read_entire_file("build/examples/clang/answer", context.allocator)
-	if file_error != nil || wrapper_error != nil || len(wrapper) < 0x1000 || string(wrapper[0x1000:]) != string(file) {
+	if file_error != nil || wrapper_error != nil || len(wrapper) < 0x1000 + len(file) || string(wrapper[0x1000:0x1000 + len(file)]) != string(file) {
 		fmt.eprintln("formula: the ELF wrapper answer does not hold answer.module byte for byte after its first page")
 		return false
+	}
+	sys_file, sys_file_error := os.read_entire_file("build/examples/clang/linux_system.module", context.allocator)
+	sys_wrapper, sys_wrapper_error := os.read_entire_file("build/examples/clang/linux_system", context.allocator)
+	if sys_file_error != nil || sys_wrapper_error != nil || len(sys_wrapper) < 0x1000 + len(sys_file) || string(sys_wrapper[0x1000:0x1000 + len(sys_file)]) != string(sys_file) {
+		fmt.eprintln("formula: the ELF wrapper linux_system does not hold linux_system.module byte for byte after its first page")
+		return false
+	}
+	return true
+}
+
+// Verifies that ELF executables and wrappers emit non-loaded `.symtab` / `.strtab`
+// sections so `readelf`, `nm`, `gdb`, and `perf` resolve procedure names.
+elf_symbols_test :: proc() -> bool {
+	Check :: struct {
+		path:    string,
+		symbols: []string,
+	}
+	checks := [?]Check{
+		{"build/examples/clang/hello", {"_start", "main", "write"}},
+		{"build/examples/clang/answer", {"_start", "entry"}},
+		{
+			"build/examples/clang/linux_system",
+			{"_start", "__formula_sys_open", "__formula_sys_mmap", "__formula_sys_poll", "entry", "test_files", "test_memory", "test_ipc"},
+		},
+	}
+	for check in checks {
+		out: []byte
+		run({"readelf", "-sW", check.path}, &out) or_return
+		text := string(out)
+		for sym in check.symbols {
+			needle := fmt.tprintf(" %s\n", sym)
+			if !strings.contains(text, needle) {
+				fmt.eprintfln("formula: %s is missing ELF symbol %q in readelf -sW output", check.path, sym)
+				return false
+			}
+		}
 	}
 	return true
 }
@@ -312,6 +349,7 @@ EXAMPLES := [?]Example {
 	{"examples/bounds", "bounds", 4, "sum:35: index 8 is out of the bounds 0..<8\n", nil},
 	// Its build program names the translated tree of modus with #collection.
 	{"examples/first_module", "answer", 42, "", {"answer.module"}},
+	{"examples/linux_system", "linux_system", 0, "system imports ok\n", {"linux_system.module"}},
 }
 
 examples_test :: proc() -> bool {

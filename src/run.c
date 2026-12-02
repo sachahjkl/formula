@@ -388,6 +388,62 @@ static i64 host_call(Interpreter *in, Builtin builtin, const i64 *arguments, u32
         }
         break;
     }
+    case BUILTIN_HOST_PROCEDURE_COUNT: {
+        Workspace *w = workspace_of(in, arguments[0], procedure, true);
+        if (w != NULL) result = (i64)w->program->procedure_count;
+        break;
+    }
+    case BUILTIN_HOST_PROCEDURE_NAME:
+    case BUILTIN_HOST_PROCEDURE_START:
+    case BUILTIN_HOST_PROCEDURE_SIZE: {
+        Workspace *w = workspace_of(in, arguments[0], procedure, true);
+        if (w != NULL) {
+            Program *p = w->program;
+            if (arguments[1] < 0 || arguments[1] >= (i64)p->procedure_count) {
+                fault(in, "this procedure does not exist", procedure);
+            } else {
+                u32 idx = (u32)arguments[1];
+                if (builtin == BUILTIN_HOST_PROCEDURE_NAME) {
+                    Text pname = procedure_name(p, idx);
+                    result = (i64)heap_slice(in, pname.bytes, pname.count, 1);
+                } else if (builtin == BUILTIN_HOST_PROCEDURE_START) {
+                    result = (i64)p->code_starts[idx];
+                } else {
+                    result = (i64)(p->code_ends[idx] - p->code_starts[idx]);
+                }
+            }
+        }
+        break;
+    }
+    case BUILTIN_HOST_GLOBAL_PLACE: {
+        Workspace *w = workspace_of(in, arguments[0], procedure, true);
+        result = -1;
+        if (w != NULL && run_bytes(in, (u64)arguments[1], 1, &name, procedure)) {
+            Program *p = w->program;
+            Entities *e = &p->entities;
+            Source *s = &p->source;
+            u32 found = 0;
+            // Prefer the root module, then fall back to imported modules (e.g. formula:system).
+            for (u32 entity = 1; entity < e->count && found == 0; entity++) {
+                bool in_root = e->nodes[entity] != 0 && s->file_modules[file_of_node(s, e->nodes[entity])] == 0;
+                if (e->kinds[entity] == ENTITY_VARIABLE && (e->flags[entity] & ENTITY_GLOBAL) &&
+                    p->global_offsets[entity] != 0 && in_root && text_equal(e->names[entity], name)) {
+                    found = entity;
+                }
+            }
+            for (u32 entity = 1; entity < e->count && found == 0; entity++) {
+                if (e->kinds[entity] == ENTITY_VARIABLE && (e->flags[entity] & ENTITY_GLOBAL) &&
+                    p->global_offsets[entity] != 0 && text_equal(e->names[entity], name)) {
+                    found = entity;
+                }
+            }
+            if (found != 0) {
+                u64 base = (e->flags[found] & ENTITY_RODATA) ? p->rodata_start : p->data_start;
+                result = (i64)(base + (p->global_offsets[found] - 1));
+            }
+        }
+        break;
+    }
     case BUILTIN_HOST_RODATA_START:
     case BUILTIN_HOST_DATA_START:
     case BUILTIN_HOST_CONTEXT_PLACE: {

@@ -3264,7 +3264,12 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
     case BUILTIN_HOST_MESSAGE_DECLARATION:
     case BUILTIN_HOST_MESSAGE_PHASE:
     case BUILTIN_HOST_WORKSPACE_FAILED:
-    case BUILTIN_HOST_MESSAGE_CHECKED: {
+    case BUILTIN_HOST_MESSAGE_CHECKED:
+    case BUILTIN_HOST_PROCEDURE_COUNT:
+    case BUILTIN_HOST_PROCEDURE_NAME:
+    case BUILTIN_HOST_PROCEDURE_START:
+    case BUILTIN_HOST_PROCEDURE_SIZE:
+    case BUILTIN_HOST_GLOBAL_PLACE: {
         // A procedure of the build program: the interpreter runs it.
         u32 values[8];
         for (u32 i = 0; i < count && i < 8; i++) values[i] = lower_expression(l, items[i]);
