@@ -88,7 +88,8 @@ fragment_name_check :: proc(path: string, name: string) {
 	}
 }
 
-fragment_text_check :: proc(path: string, text: string) {
+fragment_text_check :: proc(path: string, raw_text: string) {
+	text, _ := strings.replace_all(raw_text, "\r\n", "\n")
 	trimmed := strings.trim_right(text, "\n")
 	lines := strings.split(trimmed, "\n")
 	if !strings.has_suffix(text, "\n") {
