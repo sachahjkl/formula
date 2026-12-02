@@ -957,41 +957,6 @@ docs_render_markdown :: proc(compiler_path, doc: string, idx: ^Symbol_Index, cur
 	return strings.to_string(b), true
 }
 
-ref_page_header :: proc(b: ^strings.Builder, title, desc, canonical_tail: string) {
-	fmt.sbprintf(b, `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>%s · Reference · Formula Programming Language</title>
-<meta name="description" content="%s">
-<meta name="theme-color" content="#f7f5ef">
-<link rel="canonical" href="https://formula.modus.systems/ref/%s">
-<link rel="icon" href="../logo.svg" type="image/svg+xml">
-<link rel="stylesheet" href="../style.css">
-<script src="../hints.js" defer></script>
-<script src="../ref-search.js" defer></script>
-</head>
-<body>
-<main>
-<nav>
-<a href="../"><img src="../logo.svg" width="28" height="28" alt="formula"></a>
-<a href="../guide/">Guide</a>
-<a href="./" class="active">Reference</a>
-<a href="../notes/">Notes</a>
-<a href="https://github.com/sachahjkl/formula">GitHub</a>
-</nav>
-`, html_escape(title), html_escape(desc), canonical_tail)
-}
-
-ref_search_box :: proc(b: ^strings.Builder) {
-	strings.write_string(b, `<div class="ref-search">
-<input id="ref-search-input" type="search" placeholder="Search symbols and modules (press /)" aria-label="Search reference">
-<ul id="ref-search-results" class="ref-results"></ul>
-</div>
-`)
-}
-
 decl_kind_group :: proc(kind: string) -> int {
 	switch kind {
 	case "struct", "enum", "union", "bit_set", "distinct", "type":
@@ -1007,46 +972,53 @@ decl_kind_group :: proc(kind: string) -> int {
 	}
 }
 
-site_render_module_page :: proc(compiler_path: string, mod: Doc_Module, idx: ^Symbol_Index) -> (html: string, ok: bool) {
-	b := strings.builder_make()
-	first_doc := doc_first_sentence(mod.doc)
-	if first_doc == "" {
-		first_doc = fmt.tprintf("API reference for Formula module %s.", mod.path)
+// Builds the right-sidebar "On this page" outline for a Reference module page:
+// grouped by declaration kind, with every symbol in clean monospace under tree lines.
+docs_render_module_outline :: proc(mod: Doc_Module) -> string {
+	if len(mod.declarations) == 0 {
+		return ""
 	}
-	ref_page_header(&b, mod.path, first_doc, fmt.tprintf("%s.html", mod.slug))
-	ref_search_box(&b)
-	fmt.sbprintf(&b, "<h1>%s</h1>\n", html_escape(mod.path))
-	mod_md := docs_render_markdown(compiler_path, mod.doc, idx, mod.module) or_return
-	strings.write_string(&b, mod_md)
-
-	// Grouped TOC.
 	group_labels := [5]string{"Types", "Constants", "Variables", "Procedures", "Builtins"}
+	group_ids := [5]string{"group-types", "group-constants", "group-variables", "group-procedures", "group-builtins"}
 	groups: [5][dynamic]Doc_Decl
 	for d in mod.declarations {
-		g := decl_kind_group(d.kind)
-		append(&groups[g], d)
+		append(&groups[decl_kind_group(d.kind)], d)
 	}
-	if len(mod.declarations) > 0 {
-		strings.write_string(&b, "<div class=\"ref-toc\">\n")
-		for g := 0; g < 5; g += 1 {
-			if len(groups[g]) == 0 {
-				continue
-			}
-			fmt.sbprintf(&b, "<div class=\"ref-toc-group\"><span class=\"ref-toc-label\">%s:</span> ", group_labels[g])
-			for d in groups[g] {
-				fmt.sbprintf(&b, `<a href="#%s">%s</a> `, html_escape(d.name), html_escape(d.name))
-			}
-			strings.write_string(&b, "</div>\n")
-		}
-		strings.write_string(&b, "</div>\n")
-	}
-
-	// Render declarations grouped cleanly in TOC order.
+	b := strings.builder_make()
+	strings.write_string(&b, "<details class=\"outline\">\n<summary>On this page</summary>\n<p class=\"outline-title\" aria-hidden=\"true\">On this page</p>\n<ul class=\"tree-lines\">\n")
 	for g := 0; g < 5; g += 1 {
 		if len(groups[g]) == 0 {
 			continue
 		}
-		fmt.sbprintf(&b, "<h2>%s</h2>\n", group_labels[g])
+		fmt.sbprintf(&b, "<li>\n<a class=\"outline-group\" href=\"#%s\">%s</a>\n<ul class=\"tree-lines\">\n", group_ids[g], group_labels[g])
+		for d in groups[g] {
+			fmt.sbprintf(&b, "<li><a class=\"outline-symbol\" href=\"#%s\"><code>%s</code></a></li>\n", html_escape(d.name), html_escape(d.name))
+		}
+		strings.write_string(&b, "</ul>\n</li>\n")
+	}
+	strings.write_string(&b, "</ul>\n</details>\n")
+	return strings.to_string(b)
+}
+
+docs_render_module_body :: proc(compiler_path: string, mod: Doc_Module, idx: ^Symbol_Index) -> (html: string, ok: bool) {
+	b := strings.builder_make()
+	fmt.sbprintf(&b, "<h1>%s</h1>\n", html_escape(mod.path))
+	mod_md := docs_render_markdown(compiler_path, mod.doc, idx, mod.module) or_return
+	strings.write_string(&b, mod_md)
+
+	group_labels := [5]string{"Types", "Constants", "Variables", "Procedures", "Builtins"}
+	group_ids := [5]string{"group-types", "group-constants", "group-variables", "group-procedures", "group-builtins"}
+	groups: [5][dynamic]Doc_Decl
+	for d in mod.declarations {
+		append(&groups[decl_kind_group(d.kind)], d)
+	}
+
+	// Render declarations grouped cleanly matching the right-hand outline order.
+	for g := 0; g < 5; g += 1 {
+		if len(groups[g]) == 0 {
+			continue
+		}
+		fmt.sbprintf(&b, "<h2 id=\"%s\">%s</h2>\n", group_ids[g], group_labels[g])
 		for d in groups[g] {
 			fmt.sbprintf(&b, "<section class=\"decl\" id=\"%s\">\n", html_escape(d.name))
 			strings.write_string(&b, "<div class=\"decl-head\">\n")
@@ -1152,15 +1124,6 @@ site_render_module_page :: proc(compiler_path: string, mod: Doc_Module, idx: ^Sy
 			strings.write_string(&b, "</section>\n")
 		}
 	}
-
-	strings.write_string(&b, `<div class="pager">
-<a href="./">&larr; All modules</a>
-<a href="../guide/">Guide &rarr;</a>
-</div>
-</main>
-</body>
-</html>
-`)
 	return strings.to_string(b), true
 }
 
@@ -1186,17 +1149,15 @@ emit_reverse_refs :: proc(b: ^strings.Builder, label: string, targets: []Ref_Tar
 	strings.write_string(b, "</p>\n")
 }
 
-site_render_ref_index :: proc(modules: []Doc_Module) -> string {
+docs_render_ref_index_body :: proc(modules: []Doc_Module) -> (body: string, headings: []Page_Heading) {
 	b := strings.builder_make()
-	ref_page_header(&b, "Modules", "Compiler-generated reference for Formula built-in and standard library modules.", "")
 	strings.write_string(&b, "<h1>Reference</h1>\n")
 	strings.write_string(&b, "<p>Generated directly from the compiler front end (<code>formula docs</code>) and lexer (<code>formula tokens</code>). Hover any linked symbol for its signature and summary.</p>\n")
-	ref_search_box(&b)
 
-	// Built-in modules.
-	strings.write_string(&b, "<h2>Built-in modules</h2>\n<ul class=\"note-list\">\n")
+	// base: modules.
+	strings.write_string(&b, "<h2 id=\"base-modules\">Built-in modules (<code>base:</code>)</h2>\n<ul class=\"note-list\">\n")
 	for mod in modules {
-		if !strings.has_prefix(mod.path, "base:") {
+		if !strings.has_prefix(mod.path, "base:") && !strings.has_prefix(mod.path, "library/base/") {
 			continue
 		}
 		fmt.sbprintf(&b, "<li><a class=\"note-title\" href=\"./%s.html\">%s</a>", mod.slug, html_escape(mod.path))
@@ -1204,10 +1165,10 @@ site_render_ref_index :: proc(modules: []Doc_Module) -> string {
 	}
 	strings.write_string(&b, "</ul>\n")
 
-	// Library modules.
-	strings.write_string(&b, "<h2>Library modules</h2>\n<ul class=\"note-list\">\n")
+	// library/ modules.
+	strings.write_string(&b, "<h2 id=\"library-modules\">Library modules (<code>library/</code>)</h2>\n<ul class=\"note-list\">\n")
 	for mod in modules {
-		if strings.has_prefix(mod.path, "base:") {
+		if strings.has_prefix(mod.path, "base:") || strings.has_prefix(mod.path, "library/base/") {
 			continue
 		}
 		fmt.sbprintf(&b, "<li><a class=\"note-title\" href=\"./%s.html\">%s</a>", mod.slug, html_escape(mod.path))
@@ -1215,184 +1176,10 @@ site_render_ref_index :: proc(modules: []Doc_Module) -> string {
 	}
 	strings.write_string(&b, "</ul>\n")
 
-	strings.write_string(&b, `<div class="pager">
-<a href="../guide/">&larr; Guide</a>
-<a href="../notes/">Notes &rarr;</a>
-</div>
-</main>
-</body>
-</html>
-`)
-	return strings.to_string(b)
-}
-
-Search_Item :: struct {
-	label:     string,
-	name:      string,
-	module:    string,
-	kind:      string,
-	signature: string,
-	doc:       string,
-	url:       string,
-}
-
-site_render_search_index :: proc(modules: []Doc_Module) -> (data: []byte, ok: bool) {
-	items := make([dynamic]Search_Item)
-	for mod in modules {
-		append(&items, Search_Item{
-			label     = mod.path,
-			name      = mod.module,
-			module    = mod.path,
-			kind      = "module",
-			signature = fmt.tprintf("module %s", mod.module),
-			doc       = doc_first_sentence(mod.doc),
-			url       = fmt.tprintf("./%s.html", mod.slug),
-		})
-		for d in mod.declarations {
-			append(&items, Search_Item{
-				label     = fmt.tprintf("%s.%s", mod.module, d.name),
-				name      = d.name,
-				module    = mod.path,
-				kind      = d.kind,
-				signature = d.signature,
-				doc       = doc_first_sentence(d.doc),
-				url       = fmt.tprintf("./%s.html#%s", mod.slug, d.name),
-			})
-		}
-	}
-	out, err := json.marshal(items[:])
-	if err != nil {
-		fmt.eprintfln("formula: cannot marshal search-index.json: %v", err)
-		return nil, false
-	}
-	return out, true
-}
-
-// Verifies every internal relative href (and #anchor) across generated reference pages.
-site_verify_links :: proc(ref_dir: string) -> bool {
-	entries := entries_sorted(ref_dir) or_return
-	anchors := make(map[string]map[string]bool)
-	contents := make(map[string]string)
-
-	for entry in entries {
-		if entry.type != .Regular || !strings.has_suffix(entry.name, ".html") {
-			continue
-		}
-		path := fmt.tprintf("%s/%s", ref_dir, entry.name)
-		raw, err := os.read_entire_file(path, context.allocator)
-		if err != nil {
-			fmt.eprintfln("formula: cannot read %s: %v", path, err)
-			return false
-		}
-		text := string(raw)
-		contents[entry.name] = text
-		ids := make(map[string]bool)
-		at := 0
-		for {
-			rel := strings.index(text[at:], `id="`)
-			if rel < 0 {
-				break
-			}
-			s := at + rel + 4
-			e := strings.index_byte(text[s:], '"')
-			if e < 0 {
-				break
-			}
-			ids[text[s:s + e]] = true
-			at = s + e + 1
-		}
-		anchors[entry.name] = ids
-	}
-
-	ok := true
-	for name, text in contents {
-		at := 0
-		for {
-			rel := strings.index(text[at:], `href="`)
-			if rel < 0 {
-				break
-			}
-			s := at + rel + 6
-			e := strings.index_byte(text[s:], '"')
-			if e < 0 {
-				break
-			}
-			href := text[s:s + e]
-			at = s + e + 1
-			if strings.has_prefix(href, "http://") || strings.has_prefix(href, "https://") {
-				continue
-			}
-			target_file := name
-			target_anchor := ""
-			if hash := strings.index_byte(href, '#'); hash >= 0 {
-				file_part := href[:hash]
-				target_anchor = href[hash + 1:]
-				if file_part != "" {
-					target_file = strings.trim_prefix(file_part, "./")
-				}
-			} else {
-				target_file = strings.trim_prefix(href, "./")
-			}
-			if target_file == "" || strings.has_suffix(target_file, "/") {
-				check_path, _ := filepath.clean(fmt.tprintf("%s/%sindex.html", ref_dir, target_file))
-				if !os.exists(check_path) {
-					fmt.eprintfln("formula: broken link in %s/%s: %s (missing %s)", ref_dir, name, href, check_path)
-					ok = false
-				}
-				continue
-			}
-			if strings.has_prefix(target_file, "../") {
-				check_path, _ := filepath.clean(fmt.tprintf("%s/%s", ref_dir, target_file))
-				if !os.exists(check_path) {
-					fmt.eprintfln("formula: broken link in %s/%s: %s (missing %s)", ref_dir, name, href, check_path)
-					ok = false
-				}
-				continue
-			}
-			target_path := fmt.tprintf("%s/%s", ref_dir, target_file)
-			if !os.exists(target_path) {
-				fmt.eprintfln("formula: broken link in %s/%s: %s (missing %s)", ref_dir, name, href, target_path)
-				ok = false
-				continue
-			}
-			if target_anchor != "" {
-				if ids, has_file := anchors[target_file]; !has_file || !ids[target_anchor] {
-					fmt.eprintfln("formula: broken anchor in %s/%s: %s", ref_dir, name, href)
-					ok = false
-				}
-			}
-		}
-	}
-	return ok
-}
-
-site_generate_reference :: proc(compiler_path: string) -> bool {
-	ref_dir := fmt.tprintf("%s/ref", SITE_OUTPUT)
-	if err := os.make_directory_all(ref_dir); err != nil && err != .Exist {
-		fmt.eprintfln("formula: cannot create %s: %v", ref_dir, err)
-		return false
-	}
-	modules := docs_collect_modules(compiler_path) or_return
-	idx := docs_build_index(modules)
-	index_html := site_render_ref_index(modules)
-	if err := os.write_entire_file(fmt.tprintf("%s/index.html", ref_dir), transmute([]byte)index_html); err != nil {
-		fmt.eprintfln("formula: cannot write %s/index.html: %v", ref_dir, err)
-		return false
-	}
-	for mod in modules {
-		page_html := site_render_module_page(compiler_path, mod, &idx) or_return
-		out_path := fmt.tprintf("%s/%s.html", ref_dir, mod.slug)
-		if err := os.write_entire_file(out_path, transmute([]byte)page_html); err != nil {
-			fmt.eprintfln("formula: cannot write %s: %v", out_path, err)
-			return false
-		}
-	}
-	search_json := site_render_search_index(modules) or_return
-	if err := os.write_entire_file(fmt.tprintf("%s/search-index.json", ref_dir), search_json); err != nil {
-		fmt.eprintfln("formula: cannot write %s/search-index.json: %v", ref_dir, err)
-		return false
-	}
-	return site_verify_links(ref_dir)
+	h := make([dynamic]Page_Heading, 0, 2)
+	append(&h, Page_Heading{level = 2, id = "base-modules", title = "Built-in modules"})
+	append(&h, Page_Heading{level = 2, id = "library-modules", title = "Library modules"})
+	return strings.to_string(b), h[:]
 }
 
 // Extracts all fenced ```formula code blocks from a doc comment.

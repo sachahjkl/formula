@@ -30,12 +30,20 @@ The documentation system turns compiler facts and plain `//` comments into a sta
 - **`formula tokens <file>`** runs the real lexer (`lex`) plus exact comment scanning over the gaps between tokens, and writes deterministic JSON spans (`{"tokens":[{"k":"kw","s":0,"e":6},...]}`) with classes `kw`, `dir`, `ty`, `fn`, `lit`, `op`, `cm`, `ident`, `punct`.
 - **Determinism.** Both `clang` and `chibicc` builds produce identical bytes for `formula docs` and `formula tokens`.
 
-## Static site and reference generator (`tools/formula/site.odin`)
+## Static site and reference generator (`tools/formula/site.odin`, `tools/formula/docs.odin`)
 
-- `odin run tools/formula -- site` builds `build/clang/formula` if absent, translates `modus` if `MODUS_SOURCE` is set and `build/modus` is absent, copies `site/` into `build/site/`, highlights every `<pre class="formula">` block using `formula tokens` (attaching hover hints from `site/hints.js`), and generates `build/site/ref/`:
-  - `ref/index.html`: module directory with search.
-  - `ref/<module>.html`: module overview, table of contents grouped by kind, highlighted declarations with clickable cross-references and tooltips, struct field layout tables (name, type, offset, size, doc), reverse references ("Taken by", "Returned by", "Used in"), GitHub source links (`file#Lline`), and rendered examples.
-  - `ref/search-index.json` + vanilla JS `/` search box.
+- `odin run tools/formula -- site` builds `build/clang/formula` if absent, translates `modus` if `MODUS_SOURCE` is set and `build/modus` is absent, highlights every `<pre class="formula">` block using `formula tokens` (attaching hover hints from `site/hints.js`), generates `build/site/ref/`, wraps every page in one shared HTML frame, emits a site-wide `build/site/search-index.json`, and verifies every internal link and `#anchor` across the whole site.
+- **Two layouts, one archival paper identity (`site/style.css`):**
+  - **Presentation layout (`.layout-presentation`):** single-column `.page` for the home page (`index.html`), with the sticky top bar (`.bar`), site-wide search, and consistent footer (`.foot`).
+  - **Three-column documentation layout (`.layout-documentation`):** shared by Guide, Reference (`/ref/`), and Notes (`/notes/`):
+    - **Top bar (`.bar`):** sticky header with logo, `Formula`, primary links (`Guide`, `Reference`, `Notes`, `GitHub`), site-wide `/` search input, and a native `<details class="bar-menu">` mobile drawer under `720px`.
+    - **Left sidebar (`.tree`, `256px` fixed at `>= 720px`):** hierarchical navigation tree with CSS tree lines (`ul.tree-lines`) highlighting the active branch via `:has([aria-current])`, listing Guide sections, Reference modules grouped under `base:` and `library/` with symbol counts, and Notes articles.
+    - **Center column (`.text`):** `80ch` prose measure with full-width tables, code blocks, and SVG figures, breadcrumbs (`.crumbs`), and previous/next footer links (`.neighbours`).
+    - **Right sidebar (`.outline`, `240px` sticky at `>= 1100px`):** native `<details class="outline">` ("On this page") showing grouped monospace symbols on Reference pages and extracted `h2`/`h3` headings on Guide and Notes pages, with scroll-spy (`aria-current="location"`) in `site/nav.js`.
+- **Reference pages (`build/site/ref/`):**
+  - `ref/index.html`: module directory grouped by `base:` and `library/`.
+  - `ref/<module>.html`: module overview, highlighted declarations with clickable cross-references and hover tooltips, struct field layout tables (name, type, offset, size, doc), reverse references ("Taken by", "Returned by", "Used in"), GitHub source links (`file#Lline`), and rendered examples.
+- **Unified search (`build/site/search-index.json` + `site/nav.js`):** indexes Guide sections, Notes pages, and every Reference module and symbol so `/` search works from every page on the site.
 
 ## Refused forms
 
