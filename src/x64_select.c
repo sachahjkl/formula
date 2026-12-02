@@ -1799,5 +1799,6 @@ bool generate(Arena *arena, Program *program) {
         arena_destroy(&generation->piece_bytes[t]);
     }
     arena_destroy(&irs);
+    arena_destroy(&code);
     return result;
 }

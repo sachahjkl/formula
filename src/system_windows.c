@@ -119,7 +119,7 @@ typedef struct Win_Reserved_Range {
     volatile u64 end;
 } Win_Reserved_Range;
 
-#define WIN_RESERVED_RANGES_MOST 512
+#define WIN_RESERVED_RANGES_MOST 4096
 static Win_Reserved_Range win_reserved_ranges[WIN_RESERVED_RANGES_MOST];
 static volatile u32 win_ranges_lock;
 static volatile u32 win_veh_installed;

@@ -190,6 +190,8 @@ static void test_file(Test_File *t, Arena *arena, Text text) {
     if (!expects_error && !compiled) failure(t, TEXT("(file)"), "the file did not compile");
     if (t->failures > 0 && said.count > 0) output_text(t->report, said);
     source_destroy(&program->source);
+    arena_destroy(&program->rodata);
+    arena_destroy(&program->data);
     // The release mode: the same file, the same results of each run line.
     if (compiled && !expects_error) {
         Compile_Options release = options;
@@ -211,6 +213,8 @@ static void test_file(Test_File *t, Arena *arena, Text text) {
             }
         }
         source_destroy(&optimized->source);
+        arena_destroy(&optimized->rodata);
+        arena_destroy(&optimized->data);
     }
 }
 
