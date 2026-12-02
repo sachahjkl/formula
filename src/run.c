@@ -423,7 +423,7 @@ static i64 host_call(Interpreter *in, Builtin builtin, const i64 *arguments, u32
             Entities *e = &p->entities;
             Source *s = &p->source;
             u32 found = 0;
-            // Prefer the root module, then fall back to imported modules (e.g. formula:system).
+            // Prefer the root module, then fall back to imported modules (e.g. formula:linux).
             for (u32 entity = 1; entity < e->count && found == 0; entity++) {
                 bool in_root = e->nodes[entity] != 0 && s->file_modules[file_of_node(s, e->nodes[entity])] == 0;
                 if (e->kinds[entity] == ENTITY_VARIABLE && (e->flags[entity] & ENTITY_GLOBAL) &&

@@ -312,7 +312,7 @@ elf_symbols_test :: proc() -> bool {
 		{"build/examples/clang/answer", {"_start", "entry"}},
 		{
 			"build/examples/clang/linux_system",
-			{"_start", "__formula_sys_open", "__formula_sys_mmap", "__formula_sys_poll", "entry", "test_files", "test_memory", "test_ipc"},
+			{"_start", "__formula_linux_open", "__formula_linux_mmap", "__formula_linux_poll", "entry", "test_files", "test_memory", "test_interprocess"},
 		},
 	}
 	for check in checks {
@@ -349,7 +349,7 @@ EXAMPLES := [?]Example {
 	{"examples/bounds", "bounds", 4, "sum:35: index 8 is out of the bounds 0..<8\n", nil},
 	// Its build program names the translated tree of modus with #collection.
 	{"examples/first_module", "answer", 42, "", {"answer.module"}},
-	{"examples/linux_system", "linux_system", 0, "system imports ok\n", {"linux_system.module"}},
+	{"examples/linux_system", "linux_system", 0, "linux imports ok\n", {"linux_system.module"}},
 }
 
 examples_test :: proc() -> bool {

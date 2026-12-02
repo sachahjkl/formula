@@ -211,7 +211,7 @@ Formula builds executables and images through ordinary Formula programs run with
 3. Emit a target artifact:
    - **Linux ELF executable**: `elf.write(w, "main", "out")` (`formula:elf`).
    - **Windows PE / UEFI application**: `pe.write(w, "efi_main", bindings[:], "out.efi")` (`formula:pe`).
-   - **Modus `.module` image**: `module_image.write(w, "entry", "Description.")` (`formula:module_image`) and optional host Linux ELF wrapper via `elf_wrapper.write(w, file, "out")` (`formula:elf_wrapper`, which binds `formula:system` imports and emits ELF `.symtab`/`.strtab` symbols).
+   - **Modus `.module` image**: `module_image.write(w, "entry", "Description.")` (`formula:module_image`) and optional host Linux ELF wrapper via `elf_wrapper.write(w, file, "out")` (`formula:elf_wrapper`, which binds `formula:linux` Linux syscall imports and emits ELF `.symtab`/`.strtab` symbols).
 
 ## Rules and Common Pitfalls
 
@@ -222,6 +222,7 @@ Formula builds executables and images through ordinary Formula programs run with
 - **Explicit errors**: procedures return `(value, ok)` or `(value, err)` and propagate with `or_return`. There are no exceptions.
 - **Memory**: no hidden runtime GC or implicit heap allocations. Use stack buffers, slices, or explicit arenas.
 - **Bounds checks**: array and slice indexing traps on out-of-bounds access unless wrapped in `#no_bounds_check`.
+- **Naming**: use complete, descriptive English words in Formula-authored procedures, parameters, fields, and locals (`descriptor`, `buffer`, `timestamp`, `memory`, `monotonic_nanoseconds`) instead of terse abbreviations (`fd`, `buf`, `ts`, `mem`, `ns`); keep canonical foreign ABI names only inside dedicated binding modules such as `formula:linux`.
 - **Compiler test files (`formula test`)**: place assertions in top-level comments:
   - `// run: proc_name(1, 2) == 3` (decimal integer arguments, checked in both debug and `--release`)
   - `// code: proc_name: <hex bytes>` or `// release code: proc_name: <hex bytes>`
@@ -247,6 +248,6 @@ Standard library packages (`formula:` / `library/`):
 
 - `formula:elf`: [https://formula.modus.systems/ref/elf.html](https://formula.modus.systems/ref/elf.html)
 - `formula:elf_wrapper`: [https://formula.modus.systems/ref/elf_wrapper.html](https://formula.modus.systems/ref/elf_wrapper.html)
+- `formula:linux`: [https://formula.modus.systems/ref/linux.html](https://formula.modus.systems/ref/linux.html)
 - `formula:module_image`: [https://formula.modus.systems/ref/module_image.html](https://formula.modus.systems/ref/module_image.html)
 - `formula:pe`: [https://formula.modus.systems/ref/pe.html](https://formula.modus.systems/ref/pe.html)
-- `formula:system`: [https://formula.modus.systems/ref/system.html](https://formula.modus.systems/ref/system.html)
