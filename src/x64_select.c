@@ -1,0 +1,1641 @@
+// x86-64 instruction selection, switch jump tables, loop-head alignment,
+// procedure code generation, and parallel batch driver.
+#include "x64_internal.h"
+
+static u32 block_forward(Generator *g, u32 block) {
+    return g->forward != NULL && block < g->ir->block_count ? g->forward[block] : block;
+}
+
+static void patch_based(Generator *g, u32 at, u32 target, u32 base) {
+    if (g->patch_count == g->patch_capacity) fault_stop(__FILE__, __LINE__, "the jumps of a procedure passed their bound");
+    g->patches[g->patch_count].at = at;
+    g->patches[g->patch_count].target = block_forward(g, target);
+    g->patches[g->patch_count].base = base;
+    g->patch_count++;
+}
+
+static void patch_add(Generator *g, u32 at, u32 target) {
+    patch_based(g, at, target, at + 4);
+}
+
+static void jump_to(Generator *g, u32 block) {
+    x64_emit(g->e, 0xE9);
+    patch_add(g, x64_code_offset(g->e), block);
+    x64_emit_u32(g->e, 0);
+}
+
+static void jump_if(Generator *g, u8 condition, u32 block) {
+    x64_emit(g->e, 0x0F);
+    x64_emit(g->e, (u8)(0x80 | condition));
+    patch_add(g, x64_code_offset(g->e), block);
+    x64_emit_u32(g->e, 0);
+}
+
+// The instructions on floats: the operands in xmm0 and xmm1, the result in
+// its slot. Ordered comparisons are false for NaN, == is false and != true.
+static void emit_float(Generator *g, u32 v) {
+    Ir *ir = g->ir;
+    Emitter *e = g->e;
+    Ir_Op op = (Ir_Op)ir->ops[v];
+    Ir_Type type = (Ir_Type)ir->types[v];
+    u32 a = ir->a[v];
+    Ir_Type operand_type = (Ir_Type)ir->types[a];
+    u8 prefix = operand_type == IR_F32 ? 0xF3 : 0xF2;
+    switch (op) {
+    case IR_ADD:
+    case IR_SUBTRACT:
+    case IR_MULTIPLY:
+    case IR_DIVIDE: {
+        u8 opcode = op == IR_ADD ? 0x58 : op == IR_SUBTRACT ? 0x5C : op == IR_MULTIPLY ? 0x59 : 0x5E;
+        u32 b = ir->b[v];
+        u8 d = x64_is_xmm(g->locations[v].reg) ? (u8)(g->locations[v].reg - XMM0) : NO_REGISTER;
+        bool commutes = op == IR_ADD || op == IR_MULTIPLY;
+        if (g->release && d != NO_REGISTER && commutes && a != b && ir->ops[b] != IR_CONSTANT && g->locations[b].reg == XMM0 + d) {
+            u32 swapped = a;
+            a = b;
+            b = swapped;
+        }
+        bool b_in_d = ir->ops[b] != IR_CONSTANT && g->locations[b].reg == XMM0 + d && a != b;
+        if (g->release && d != NO_REGISTER && !b_in_d) {
+            u8 source = x64_float_operand(g, b, 1);
+            x64_load_float(g, d, a);
+            x64_sse_registers(e, prefix, opcode, d, source);
+        } else {
+            x64_load_float(g, 0, a);
+            x64_sse_registers(e, prefix, opcode, 0, x64_float_operand(g, b, 1));
+            x64_store_float(g, v, 0);
+        }
+        break;
+    }
+    case IR_NEGATE: {
+        // The sign bit flips.
+        x64_load_value(g, RAX, a);
+        x64_move_constant(e, RCX, operand_type == IR_F32 ? (i64)0x80000000 : (i64)((u64)1 << 63));
+        x64_register_register(e, 0x31, RAX, RCX);
+        x64_store_value(g, v, RAX);
+        break;
+    }
+    case IR_EQUAL:
+    case IR_NOT_EQUAL:
+    case IR_LESS:
+    case IR_LESS_EQUAL:
+    case IR_GREATER:
+    case IR_GREATER_EQUAL: {
+        // a < b is b > a: "above" after ucomis of b with a, false when unordered.
+        bool swap = op == IR_LESS || op == IR_LESS_EQUAL;
+        u32 first = swap ? ir->b[v] : a;
+        u8 first_register = 0;
+        if (g->release) first_register = x64_float_operand(g, first, 0);
+        else x64_load_float(g, 0, first);
+        x64_sse_registers(e, operand_type == IR_F64 ? 0x66 : 0, 0x2E, first_register, x64_float_operand(g, swap ? a : ir->b[v], 1));
+        u32 next = g->following;
+        bool ordered = op != IR_EQUAL && op != IR_NOT_EQUAL;
+        if (g->release && ordered && next != IR_NO_VALUE && ir->ops[next] == IR_BRANCH && ir->a[next] == v && g->interval_ends[v] <= g->positions[next]) {
+            g->fused = v;
+            g->fused_condition = (op == IR_LESS || op == IR_GREATER) ? CONDITION_ABOVE : CONDITION_ABOVE_EQUAL;
+            break;
+        }
+        if (op == IR_EQUAL || op == IR_NOT_EQUAL) {
+            x64_emit(e, 0x0F); x64_emit(e, op == IR_EQUAL ? 0x94 : 0x95); x64_emit(e, 0xC0);
+            x64_emit(e, 0x0F); x64_emit(e, op == IR_EQUAL ? 0x9B : 0x9A); x64_emit(e, 0xC1);
+            x64_emit(e, op == IR_EQUAL ? 0x20 : 0x08); x64_emit(e, 0xC8);
+        } else {
+            u8 condition = (op == IR_LESS || op == IR_GREATER) ? 0x97 : 0x93;
+            x64_emit(e, 0x0F); x64_emit(e, condition); x64_emit(e, 0xC0);
+        }
+        x64_canonical(e, RAX, IR_U8);
+        x64_store_value(g, v, RAX);
+        break;
+    }
+    case IR_CONVERT: {
+        bool from_float = ir_type_is_float(operand_type);
+        bool to_float = ir_type_is_float(type);
+        bool source_signed = (ir->b2[v] & 1) != 0;
+        bool target_signed = (ir->b2[v] & 2) != 0;
+        if (from_float && to_float) {
+            x64_load_float(g, 0, a);
+            if (operand_type != type) x64_sse_registers(e, operand_type == IR_F32 ? 0xF3 : 0xF2, 0x5A, 0, 0);
+            x64_store_float(g, v, 0);
+        } else if (to_float) {
+            u8 to_prefix = type == IR_F32 ? 0xF3 : 0xF2;
+            bool unsigned_wide = !source_signed && operand_type == IR_64;
+            if (g->release && !unsigned_wide && x64_is_xmm(g->locations[v].reg)) {
+                u8 d = (u8)(g->locations[v].reg - XMM0);
+                u8 source = x64_operand_register(g, a, RAX);
+                x64_sse_registers(e, 0, 0x57, d, d);
+                x64_emit(e, to_prefix); x64_rex(e, true, d, 0, source, false); x64_emit(e, 0x0F); x64_emit(e, 0x2A);
+                x64_emit(e, (u8)(0xC0 | ((d & 7) << 3) | (source & 7)));
+                break;
+            }
+            x64_load_value(g, RAX, a);
+            x64_sse_registers(e, 0, 0x57, 0, 0);
+            if (unsigned_wide) {
+                x64_register_register(e, 0x85, RAX, RAX);
+                u32 negative = x64_short_jump(e, 0x78);
+                x64_emit(e, to_prefix); x64_rex(e, true, 0, 0, RAX, false); x64_emit(e, 0x0F); x64_emit(e, 0x2A); x64_emit(e, 0xC0);
+                u32 done = x64_short_jump(e, 0xEB);
+                x64_short_land(e, negative);
+                x64_move(e, RCX, RAX);
+                x64_rex(e, true, 0, 0, RCX, false); x64_emit(e, 0xD1); x64_emit(e, (u8)(0xE8 | (RCX & 7)));
+                x64_rex(e, false, 0, 0, RAX, false); x64_emit(e, 0x83); x64_emit(e, (u8)(0xE0 | (RAX & 7))); x64_emit(e, 1);
+                x64_register_register(e, 0x09, RCX, RAX);
+                x64_emit(e, to_prefix); x64_rex(e, true, 0, 0, RCX, false); x64_emit(e, 0x0F); x64_emit(e, 0x2A); x64_emit(e, (u8)(0xC0 | (RCX & 7)));
+                x64_sse_registers(e, to_prefix, 0x58, 0, 0);
+                x64_short_land(e, done);
+            } else {
+                x64_emit(e, to_prefix); x64_rex(e, true, 0, 0, RAX, false); x64_emit(e, 0x0F); x64_emit(e, 0x2A); x64_emit(e, 0xC0);
+            }
+            x64_store_float(g, v, 0);
+        } else {
+            u8 from_prefix = operand_type == IR_F32 ? 0xF3 : 0xF2;
+            x64_load_float(g, 0, a);
+            if (!target_signed && type == IR_64) {
+                double limit = 9223372036854775808.0;
+                float limit_narrow = 9223372036854775808.0f;
+                i64 bits = 0;
+                if (operand_type == IR_F32) {
+                    u32 narrow_bits;
+                    memcpy(&narrow_bits, &limit_narrow, 4);
+                    bits = narrow_bits;
+                } else {
+                    memcpy(&bits, &limit, 8);
+                }
+                x64_move_constant(e, R11, bits);
+                x64_move_to_xmm(e, 1, R11);
+                x64_sse_registers(e, operand_type == IR_F64 ? 0x66 : 0, 0x2E, 0, 1);
+                u32 large = x64_short_jump(e, 0x73); // jae
+                x64_emit(e, from_prefix); x64_rex(e, true, 0, 0, 0, false); x64_emit(e, 0x0F); x64_emit(e, 0x2C); x64_emit(e, 0xC0);
+                u32 done = x64_short_jump(e, 0xEB);
+                x64_short_land(e, large);
+                x64_sse_registers(e, from_prefix, 0x5C, 0, 1);
+                x64_emit(e, from_prefix); x64_rex(e, true, 0, 0, 0, false); x64_emit(e, 0x0F); x64_emit(e, 0x2C); x64_emit(e, 0xC0);
+                x64_move_constant(e, RCX, (i64)((u64)1 << 63));
+                x64_register_register(e, 0x31, RAX, RCX);
+                x64_short_land(e, done);
+            } else {
+                x64_emit(e, from_prefix); x64_rex(e, true, 0, 0, 0, false); x64_emit(e, 0x0F); x64_emit(e, 0x2C); x64_emit(e, 0xC0);
+            }
+            x64_canonical(e, RAX, type);
+            x64_store_value(g, v, RAX);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static void emit_atomic(Generator *g, u32 v) {
+    Ir *ir = g->ir;
+    Emitter *e = g->e;
+    Ir_Type type = (Ir_Type)ir->types[v];
+    u32 kind = ir->b2[v] & 15;
+    u32 order = ir->b2[v] >> 4;
+    x64_load_value(g, R10, ir->a[v]);
+    if (kind == ATOMIC_CAS) {
+        x64_load_value(g, RAX, ir->b[v]);
+        x64_load_value(g, RCX, ir->c[v]);
+        x64_atomic_memory(e, type, true, true, 0xB0, RCX);
+        x64_emit(e, 0x0F); x64_emit(e, 0x94); x64_emit(e, 0xC2); // sete dl
+        x64_emit(e, 0x0F); x64_emit(e, 0xB6); x64_emit(e, 0xD2); // movzx edx, dl
+        x64_canonical(e, RAX, type);
+        x64_store_value(g, v, RAX);
+    } else {
+        x64_load_value(g, R11, ir->b[v]);
+        x64_move(e, RCX, R11);
+        switch (kind) {
+        case ATOMIC_STORE:
+            if (order == ORDER_SEQUENTIAL) x64_atomic_memory(e, type, false, false, 0x86, RCX);
+            else x64_atomic_memory(e, type, false, false, 0x88, RCX);
+            break;
+        case ATOMIC_ADD:
+        case ATOMIC_SUBTRACT:
+            if (kind == ATOMIC_SUBTRACT) {
+                x64_rex(e, true, 0, 0, RCX, false);
+                x64_emit(e, 0xF7);
+                x64_emit(e, (u8)(0xC0 | (3 << 3) | (RCX & 7))); // neg rcx
+            }
+            x64_atomic_memory(e, type, true, true, 0xC0, RCX);
+            x64_canonical(e, RCX, type);
+            x64_store_value(g, v, RCX);
+            break;
+        case ATOMIC_EXCHANGE:
+            x64_atomic_memory(e, type, false, false, 0x86, RCX);
+            x64_canonical(e, RCX, type);
+            x64_store_value(g, v, RCX);
+            break;
+        default: {
+            x64_atomic_memory(e, type, false, false, 0x8A, RAX);
+            u32 retry = x64_code_offset(e);
+            x64_move(e, RCX, RAX);
+            u8 opcode = kind == ATOMIC_OR ? 0x09 : kind == ATOMIC_XOR ? 0x31 : 0x21;
+            x64_register_register(e, opcode, RCX, R11);
+            if (kind == ATOMIC_NAND) {
+                x64_rex(e, true, 0, 0, RCX, false);
+                x64_emit(e, 0xF7);
+                x64_emit(e, (u8)(0xC0 | (2 << 3) | (RCX & 7))); // not rcx
+            }
+            x64_atomic_memory(e, type, true, true, 0xB0, RCX);
+            x64_emit(e, 0x75);
+            x64_emit(e, (u8)(retry - (x64_code_offset(e) + 1)));
+            x64_canonical(e, RAX, type);
+            x64_store_value(g, v, RAX);
+            break;
+        }
+        }
+    }
+}
+
+// The instructions of a kernel (IR_X86).
+static void emit_x86(Generator *g, u32 v) {
+    Ir *ir = g->ir;
+    Emitter *e = g->e;
+    Builtin builtin = (Builtin)(BUILTIN_X86_FIRST + ir->b2[v]);
+    u8 number = (u8)ir->constants[v];
+    u8 register_modrm = (u8)(0xC0 | ((number & 7) << 3));
+    switch (builtin) {
+    case BUILTIN_X86_IN_8:
+    case BUILTIN_X86_IN_16:
+    case BUILTIN_X86_IN_32:
+        x64_load_value(g, RDX, ir->a[v]);
+        if (builtin == BUILTIN_X86_IN_16) x64_emit(e, 0x66);
+        x64_emit(e, builtin == BUILTIN_X86_IN_8 ? 0xEC : 0xED);
+        x64_canonical(e, RAX, (Ir_Type)ir->types[v]);
+        x64_store_value(g, v, RAX);
+        break;
+    case BUILTIN_X86_OUT_8:
+    case BUILTIN_X86_OUT_16:
+    case BUILTIN_X86_OUT_32:
+        x64_load_value(g, RDX, ir->a[v]);
+        x64_load_value(g, RAX, ir->b[v]);
+        if (builtin == BUILTIN_X86_OUT_16) x64_emit(e, 0x66);
+        x64_emit(e, builtin == BUILTIN_X86_OUT_8 ? 0xEE : 0xEF);
+        break;
+    case BUILTIN_X86_RDMSR:
+        x64_load_value(g, RCX, ir->a[v]);
+        x64_emit(e, 0x0F); x64_emit(e, 0x32);
+        x64_store_value(g, v, RAX);
+        break;
+    case BUILTIN_X86_WRMSR:
+    case BUILTIN_X86_XSETBV:
+        x64_load_value(g, RCX, ir->a[v]);
+        x64_load_value(g, RAX, ir->b[v]);
+        x64_load_value(g, RDX, ir->c[v]);
+        if (builtin == BUILTIN_X86_WRMSR) {
+            x64_emit(e, 0x0F); x64_emit(e, 0x30);
+        } else {
+            x64_emit(e, 0x0F); x64_emit(e, 0x01); x64_emit(e, 0xD1);
+        }
+        break;
+    case BUILTIN_X86_READ_CR:
+    case BUILTIN_X86_READ_DR:
+        if (number >= 8) x64_emit(e, 0x44);
+        x64_emit(e, 0x0F); x64_emit(e, builtin == BUILTIN_X86_READ_CR ? 0x20 : 0x21); x64_emit(e, register_modrm);
+        x64_store_value(g, v, RAX);
+        break;
+    case BUILTIN_X86_WRITE_CR:
+    case BUILTIN_X86_WRITE_DR:
+        x64_load_value(g, RAX, ir->a[v]);
+        if (number >= 8) x64_emit(e, 0x44);
+        x64_emit(e, 0x0F); x64_emit(e, builtin == BUILTIN_X86_WRITE_CR ? 0x22 : 0x23); x64_emit(e, register_modrm);
+        break;
+    case BUILTIN_X86_CLI: x64_emit(e, 0xFA); break;
+    case BUILTIN_X86_STI: x64_emit(e, 0xFB); break;
+    case BUILTIN_X86_STAC: x64_emit(e, 0x0F); x64_emit(e, 0x01); x64_emit(e, 0xCB); break;
+    case BUILTIN_X86_CLAC: x64_emit(e, 0x0F); x64_emit(e, 0x01); x64_emit(e, 0xCA); break;
+    case BUILTIN_X86_INVLPG:
+        x64_load_value(g, RAX, ir->a[v]);
+        x64_emit(e, 0x0F); x64_emit(e, 0x01); x64_emit(e, 0x38);
+        break;
+    case BUILTIN_X86_CLFLUSH:
+        x64_load_value(g, RAX, ir->a[v]);
+        x64_emit(e, 0x0F); x64_emit(e, 0xAE); x64_emit(e, 0x38);
+        break;
+    case BUILTIN_X86_LIDT:
+        x64_load_value(g, RAX, ir->a[v]);
+        x64_emit(e, 0x0F); x64_emit(e, 0x01); x64_emit(e, 0x18);
+        break;
+    case BUILTIN_X86_LTR:
+        x64_load_value(g, RAX, ir->a[v]);
+        x64_emit(e, 0x0F); x64_emit(e, 0x00); x64_emit(e, 0xD8);
+        break;
+    case BUILTIN_X86_GS_LOAD:
+        x64_load_value(g, RAX, ir->a[v]);
+        x64_emit(e, 0x65); x64_emit(e, 0x48); x64_emit(e, 0x8B); x64_emit(e, 0x00);
+        x64_store_value(g, v, RAX);
+        break;
+    case BUILTIN_X86_DIV:
+        x64_load_value(g, RAX, ir->a[v]);
+        x64_load_value(g, RDX, ir->b[v]);
+        x64_load_value(g, R11, ir->c[v]);
+        x64_emit(e, 0x49); x64_emit(e, 0xF7); x64_emit(e, 0xF3);
+        x64_store_value(g, v, RAX);
+        break;
+    case BUILTIN_X86_REP_MOVSB:
+        x64_load_value(g, RAX, ir->a[v]);
+        x64_load_value(g, RDX, ir->b[v]);
+        x64_load_value(g, R11, ir->c[v]);
+        x64_push(e, RSI);
+        x64_push(e, RDI);
+        x64_move(e, RDI, RAX);
+        x64_move(e, RSI, RDX);
+        x64_move(e, RCX, R11);
+        x64_emit(e, 0xFC);
+        x64_emit(e, 0xF3); x64_emit(e, 0xA4);
+        x64_move(e, RAX, RDI);
+        x64_move(e, RDX, RSI);
+        x64_pop(e, RDI);
+        x64_pop(e, RSI);
+        x64_store_value(g, v, RAX);
+        break;
+    default:
+        break;
+    }
+}
+
+// Whether the block is only a test after its phis: a branch, after an
+// integer comparison or alone, and no load or store of a split value at its
+// start. A jump to it can run the test in its own place.
+static bool test_block(Generator *g, u32 block, u32 *compare, u32 *load_out, u32 jump) {
+    Ir *ir = g->ir;
+    U32_Array *list = &ir->block_instructions[block];
+    u32 first = 0;
+    bool result = block != g->order[0] && g->hole_load_counts[block] == 0 &&
+                  (g->switch_places == NULL || g->switch_places[block] == IR_NO_VALUE);
+    while (first < list->count && ir->ops[list->items[first]] == IR_PHI) {
+        if (g->hole_firsts[list->items[first]] != IR_NO_VALUE) result = false;
+        first++;
+    }
+    u32 rest = list->count - first;
+    u32 branch = ir_terminator(ir, block);
+    *load_out = IR_NO_VALUE;
+    u32 load = rest == 3 ? list->items[first] : IR_NO_VALUE;
+    if (result && load != IR_NO_VALUE && ir->ops[load] == IR_LOAD && !(ir->b2[load] & LOAD_VOLATILE) && g->folded_loads != NULL) {
+        u32 base = ir->a[load];
+        u32 index = ir->c[load];
+        bool base_before = ir->ops[base] == IR_PHI || ir->blocks[base] != block;
+        bool index_before = index == IR_NO_VALUE || ir->ops[index] == IR_PHI || ir->blocks[index] != block;
+        bool held = g->folded_loads[load] ||
+                    (jump != IR_NO_VALUE && g->hole_firsts[load] == IR_NO_VALUE && g->interval_starts[load] != 0xFFFFFFFFu &&
+                     (g->lenders == NULL || !g->lenders[load]) &&
+                     g->interval_starts[load] <= g->positions[jump] && g->interval_ends[load] >= g->positions[jump]);
+        if (base_before && index_before && held) {
+            *load_out = load;
+            first++;
+            rest--;
+        }
+    }
+    result = result && (rest == 1 || rest == 2) && branch != IR_NO_VALUE && ir->ops[branch] == IR_BRANCH;
+    *compare = IR_NO_VALUE;
+    if (result && rest == 2) {
+        u32 c = list->items[first];
+        Ir_Op op = (Ir_Op)ir->ops[c];
+        bool comparison = op == IR_EQUAL || op == IR_NOT_EQUAL || op == IR_LESS || op == IR_LESS_EQUAL || op == IR_GREATER || op == IR_GREATER_EQUAL;
+        result = comparison && ir->a[branch] == c && !ir_type_is_float((Ir_Type)ir->types[ir->a[c]]) && ir->types[ir->a[c]] != IR_V128 &&
+                 g->interval_ends[c] <= g->positions[branch];
+        if (result) *compare = c;
+    }
+    return result;
+}
+
+// Whether the block emits no byte on its way to the target.
+static bool edge_block_empty(Generator *g, u32 block, u32 target) {
+    Ir *ir = g->ir;
+    bool result = block != NO_BLOCK && block < ir->block_count;
+    U32_Array *list = result ? &ir->block_instructions[block] : NULL;
+    result = result && list->count == 1 && ir->ops[list->items[0]] == IR_JUMP && ir->a[list->items[0]] == target &&
+             g->hole_load_counts[block] == 0;
+    if (result) {
+        U32_Array *predecessors = &ir->block_predecessors[target];
+        u32 index = 0;
+        while (index < predecessors->count && predecessors->items[index] != block) index++;
+        U32_Array *phis = &ir->block_instructions[target];
+        result = index < predecessors->count;
+        for (u32 k = 0; k < phis->count && ir->ops[phis->items[k]] == IR_PHI && result; k++) {
+            u32 phi = phis->items[k];
+            if (g->locations[phi].reg == NO_REGISTER && g->locations[phi].offset == 0) continue;
+            u32 value = ir->extra.items[ir->c[phi] + 1 + index];
+            Ir_Op op = (Ir_Op)ir->ops[value];
+            bool placed = op != IR_CONSTANT && op != IR_SLOT && op != IR_DATA && op != IR_PROCEDURE;
+            result = placed && x64_location_equal(g->locations[phi], g->locations[value]);
+            if (result && g->hole_firsts[phi] != IR_NO_VALUE) result = false;
+        }
+    }
+    return result;
+}
+
+// The test of a link of a switch.
+static bool switch_link(Generator *g, u32 block, const u32 *use_counts, u32 *value, i64 *constant, u32 *taken, u32 *next) {
+    Ir *ir = g->ir;
+    U32_Array *list = &ir->block_instructions[block];
+    bool result = list->count >= 2;
+    u32 branch = result ? list->items[list->count - 1] : IR_NO_VALUE;
+    u32 test = result ? list->items[list->count - 2] : IR_NO_VALUE;
+    result = result && ir->ops[branch] == IR_BRANCH && ir->a[branch] == test && (ir->ops[test] == IR_EQUAL || ir->ops[test] == IR_NOT_EQUAL) &&
+             use_counts[test] == 1;
+    u32 a = result ? ir->a[test] : IR_NO_VALUE;
+    u32 b = result ? ir->b[test] : IR_NO_VALUE;
+    if (result && ir->ops[a] == IR_CONSTANT) {
+        u32 swapped = a;
+        a = b;
+        b = swapped;
+    }
+    result = result && ir->ops[b] == IR_CONSTANT && ir->ops[a] != IR_CONSTANT && !ir_type_is_float((Ir_Type)ir->types[a]) &&
+             ir->types[a] != IR_V128 && !g->folded_loads[a];
+    if (result) {
+        bool equal = ir->ops[test] == IR_EQUAL;
+        *value = a;
+        *constant = ir->constants[b];
+        *taken = equal ? ir->b[branch] : ir->c[branch];
+        *next = equal ? ir->c[branch] : ir->b[branch];
+    }
+    return result;
+}
+
+// The dense switches (release): a chain of at least 4 links on one value.
+static void switches_find(Generator *g, const u32 *use_counts, Arena *arena) {
+    Ir *ir = g->ir;
+    g->switch_places = ARENA_PUSH_ARRAY(arena, u32, ir->block_count + 1);
+    g->switch_links = ARENA_PUSH_ARRAY(arena, u8, ir->block_count + 1);
+    g->switches = (U32_Array){0};
+    u32 cases[64];
+    i64 constants[64];
+    for (u32 b = 0; b < ir->block_count; b++) g->switch_places[b] = IR_NO_VALUE;
+    for (u32 i = 0; i < g->order_count; i++) {
+        u32 head = g->order[i];
+        u32 value;
+        i64 constant;
+        u32 taken;
+        u32 next;
+        if (!switch_link(g, head, use_counts, &value, &constant, &taken, &next)) continue;
+        U32_Array *predecessors = &ir->block_predecessors[head];
+        bool inner = false;
+        if (predecessors->count == 1 && ir->block_instructions[head].count == 2) {
+            u32 other_value;
+            i64 other_constant;
+            u32 other_taken;
+            u32 other_next;
+            inner = switch_link(g, predecessors->items[0], use_counts, &other_value, &other_constant, &other_taken, &other_next) &&
+                    other_value == value && other_next == head;
+        }
+        if (inner) continue;
+        u32 count = 0;
+        u32 links[64];
+        bool more = true;
+        while (more) {
+            links[count] = next;
+            cases[count] = taken;
+            constants[count] = constant;
+            count++;
+            u32 link_value;
+            i64 link_constant;
+            u32 link_taken;
+            u32 link_next;
+            more = count < 64 && ir->block_instructions[next].count == 2 && ir->block_predecessors[next].count == 1 && g->hole_load_counts[next] == 0 &&
+                   switch_link(g, next, use_counts, &link_value, &link_constant, &link_taken, &link_next) && link_value == value;
+            if (more) {
+                constant = link_constant;
+                taken = link_taken;
+                next = link_next;
+            }
+        }
+        i64 least = constants[0];
+        i64 most = constants[0];
+        for (u32 c = 1; c < count; c++) {
+            if (constants[c] < least) least = constants[c];
+            if (constants[c] > most) most = constants[c];
+        }
+        u64 span = (u64)most - (u64)least + 1;
+        bool dense = count >= 4 && span <= 3 * (u64)count && least >= -0x7FFFFFFF && least <= 0x7FFFFFFF;
+        if (!dense) continue;
+        for (u32 c = 0; c + 1 < count; c++) g->switch_links[links[c]] = 1;
+        g->switch_places[head] = g->switches.count;
+        u32_array_push(arena, &g->switches, value);
+        u32_array_push(arena, &g->switches, (u32)(u64)least);
+        u32_array_push(arena, &g->switches, (u32)((u64)least >> 32));
+        u32_array_push(arena, &g->switches, (u32)span);
+        u32_array_push(arena, &g->switches, next);
+        u32 first = g->switches.count;
+        for (u64 s = 0; s < span; s++) u32_array_push(arena, &g->switches, next);
+        for (u32 c = count; c-- > 0;) g->switches.items[first + (u32)((u64)constants[c] - (u64)least)] = cases[c];
+    }
+}
+
+// The dispatch of a dense switch.
+static void switch_emit(Generator *g, u32 place) {
+    Emitter *e = g->e;
+    u32 value = g->switches.items[place];
+    i64 least = (i64)((u64)g->switches.items[place + 1] | ((u64)g->switches.items[place + 2] << 32));
+    u32 span = g->switches.items[place + 3];
+    u32 fallback = g->switches.items[place + 4];
+    x64_load_value(g, RAX, value);
+    if (least != 0) x64_register_immediate(e, 5, RAX, (i32)least);       // sub rax, least
+    x64_register_immediate(e, 7, RAX, (i32)(span - 1));                   // cmp rax, span - 1
+    jump_if(g, CONDITION_ABOVE, fallback);
+    x64_rex(e, true, R11, 0, 0, false);                                   // lea r11, [rip + table]
+    x64_emit(e, 0x8D);
+    x64_emit(e, (u8)(0x05 | ((R11 & 7) << 3)));
+    u32 lea_at = x64_code_offset(e);
+    x64_emit_u32(e, 0);
+    x64_emit(e, 0x49); x64_emit(e, 0x63); x64_emit(e, 0x04); x64_emit(e, 0x83); // movsxd rax, dword [r11 + rax * 4]
+    x64_register_register(e, 0x01, RAX, R11);                             // add rax, r11
+    x64_emit(e, 0xFF); x64_emit(e, 0xE0);                                 // jmp rax
+    while ((x64_code_offset(e) - g->procedure_start) % 4 != 0) x64_emit(e, 0xCC);
+    u32 table = x64_code_offset(e);
+    x64_write_u32_at(x64_code_at(e, lea_at), table - (lea_at + 4));
+    for (u32 s = 0; s < span; s++) {
+        patch_based(g, x64_code_offset(e), g->switches.items[place + 5 + s], table);
+        x64_emit_u32(e, 0);
+    }
+}
+
+// Whether the end of the block being emitted reaches the block with no jump.
+static bool falls_to(Generator *g, u32 block) {
+    block = block_forward(g, block);
+    u32 at = block < g->ir->block_count ? g->order_index[block] : NO_BLOCK;
+    return at != NO_BLOCK && at >= g->fall_first && at <= g->fall_last;
+}
+
+static void emit_instruction(Generator *g, u32 v, u32 next_block) {
+    Ir *ir = g->ir;
+    Emitter *e = g->e;
+    Ir_Op op = (Ir_Op)ir->ops[v];
+    Ir_Type type = (Ir_Type)ir->types[v];
+    bool is_signed = ir->b2[v] != 0;
+    bool float_operands = (op >= IR_ADD && op <= IR_GREATER_EQUAL) && ir->a[v] != IR_NO_VALUE && ir_type_is_float((Ir_Type)ir->types[ir->a[v]]);
+    if (float_operands || (op == IR_CONVERT && (ir_type_is_float(type) || ir_type_is_float((Ir_Type)ir->types[ir->a[v]])))) {
+        emit_float(g, v);
+        op = IR_NOP;
+    }
+    switch (op) {
+    case IR_PARAMETER:
+    case IR_PHI:
+    case IR_NOP:
+    case IR_CONSTANT:
+    case IR_SLOT:
+    case IR_DATA:
+    case IR_PROCEDURE:
+        break;
+    case IR_CONTEXT:
+        x64_store_value(g, v, R15);
+        break;
+    case IR_ATOMIC:
+        emit_atomic(g, v);
+        break;
+    case IR_FENCE:
+        if (ir->b2[v] == ORDER_SEQUENTIAL) {
+            x64_emit(e, 0x0F); x64_emit(e, 0xAE); x64_emit(e, 0xF0); // mfence
+        }
+        break;
+    case IR_CYCLES:
+        x64_emit(e, 0x0F); x64_emit(e, 0x31);
+        x64_emit(e, 0x48); x64_emit(e, 0xC1); x64_emit(e, 0xE2); x64_emit(e, 32);
+        x64_register_register(e, 0x09, RAX, RDX);
+        x64_store_value(g, v, RAX);
+        break;
+    case IR_XGETBV:
+        x64_load_value(g, RCX, ir->a[v]);
+        x64_emit(e, 0x0F); x64_emit(e, 0x01); x64_emit(e, 0xD0);
+        x64_canonical(e, RAX, IR_U32);
+        x64_store_value(g, v, RAX);
+        break;
+    case IR_RDRAND:
+    case IR_RDSEED:
+        x64_emit(e, 0x48); x64_emit(e, 0x0F); x64_emit(e, 0xC7); x64_emit(e, op == IR_RDRAND ? 0xF0 : 0xF8);
+        x64_emit(e, 0x0F); x64_emit(e, 0x92); x64_emit(e, 0xC2);
+        x64_emit(e, 0x0F); x64_emit(e, 0xB6); x64_emit(e, 0xD2);
+        x64_store_value(g, v, RAX);
+        break;
+    case IR_CPUID:
+        x64_load_value(g, RAX, ir->a[v]);
+        x64_load_value(g, RCX, ir->b[v]);
+        x64_emit(e, 0x53);
+        x64_emit(e, 0x0F); x64_emit(e, 0xA2);
+        x64_emit(e, 0x41); x64_emit(e, 0x89); x64_emit(e, 0xD2);
+        x64_emit(e, 0x89); x64_emit(e, 0xDA);
+        x64_emit(e, 0x5B);
+        x64_canonical(e, RAX, IR_U32);
+        x64_store_value(g, v, RAX);
+        break;
+    case IR_BREAKPOINT:
+        x64_emit(e, 0xCC);
+        break;
+    case IR_HOST:
+        x64_emit(e, 0x0F);
+        x64_emit(e, 0x0B);
+        break;
+    case IR_SYSCALL: {
+        static const u8 registers[7] = {RAX, RDI, RSI, RDX, R10, R8, R9};
+        u32 list = ir->c[v];
+        u32 count = ir->extra.items[list];
+        if (g->release) x64_crossing_save(g, v, false);
+        for (u32 i = 0; i < count; i++) {
+            x64_load_value(g, R11, ir->extra.items[list + 1 + i]);
+            x64_emit(e, 0x41);
+            x64_emit(e, 0x53);
+        }
+        for (u32 i = count; i > 0; i--) {
+            u8 reg = registers[i - 1];
+            if (reg >= 8) x64_emit(e, 0x41);
+            x64_emit(e, (u8)(0x58 | (reg & 7)));
+        }
+        x64_emit(e, 0x0F);
+        x64_emit(e, 0x05);
+        x64_store_value(g, v, RAX);
+        if (g->release) x64_crossing_save(g, v, true);
+        break;
+    }
+    case IR_SET_CONTEXT:
+        x64_load_value(g, R15, ir->a[v]);
+        break;
+    case IR_ADD:
+    case IR_SUBTRACT:
+    case IR_AND:
+    case IR_OR:
+    case IR_XOR:
+    case IR_MULTIPLY: {
+        u32 a = ir->a[v];
+        u32 b = ir->b[v];
+        u8 d = x64_result_register(g, v);
+        i32 immediate;
+        bool commutes = op != IR_SUBTRACT;
+        if (commutes && ((x64_register_of(g, b) == d && x64_register_of(g, a) != d) || (x64_immediate_of(ir, a, &immediate) && !x64_immediate_of(ir, b, &immediate)))) {
+            u32 swapped = a;
+            a = b;
+            b = swapped;
+        }
+        bool b_immediate = x64_immediate_of(ir, b, &immediate);
+        u8 rb = NO_REGISTER;
+        Ir_Op b_op = (Ir_Op)ir->ops[b];
+        bool b_in_frame = g->release && !b_immediate && x64_register_of(g, b) == NO_REGISTER && g->locations[b].offset != 0 &&
+                          b_op != IR_CONSTANT && b_op != IR_SLOT && b_op != IR_DATA && b_op != IR_PROCEDURE;
+        if (!b_immediate && !b_in_frame) {
+            rb = x64_register_of(g, b);
+            if (rb == NO_REGISTER || (rb == d && a != b)) {
+                x64_load_value(g, RCX, b);
+                rb = RCX;
+            }
+        }
+        x64_load_value(g, d, a);
+        bool wide = !(g->release && type == IR_U32);
+        if (b_in_frame) {
+            x64_rex(e, wide, d, 0, RBP, false);
+            if (op == IR_MULTIPLY) {
+                x64_emit(e, 0x0F);
+                x64_emit(e, 0xAF);
+            } else {
+                x64_emit(e, op == IR_ADD ? 0x03 : op == IR_SUBTRACT ? 0x2B : op == IR_AND ? 0x23 : op == IR_OR ? 0x0B : 0x33);
+            }
+            x64_memory_operand(e, d, RBP, g->locations[b].offset);
+        } else if (g->release && op == IR_MULTIPLY && b_immediate && immediate > 0 && (immediate & (immediate - 1)) == 0) {
+            u8 exponent = 0;
+            while (((i32)1 << exponent) != immediate) exponent++;
+            if (exponent > 0) {
+                x64_rex(e, wide, 0, 0, d, false);
+                x64_emit(e, 0xC1);
+                x64_emit(e, (u8)(0xE0 | (d & 7)));
+                x64_emit(e, exponent);
+            }
+        } else if (op == IR_MULTIPLY && b_immediate) {
+            x64_rex(e, wide, d, 0, d, false);
+            x64_emit(e, 0x69);
+            x64_emit(e, (u8)(0xC0 | ((d & 7) << 3) | (d & 7)));
+            x64_emit_u32(e, (u32)immediate);
+        } else if (op == IR_MULTIPLY) {
+            x64_rex(e, wide, d, 0, rb, false);
+            x64_emit(e, 0x0F);
+            x64_emit(e, 0xAF);
+            x64_emit(e, (u8)(0xC0 | ((d & 7) << 3) | (rb & 7)));
+        } else if (b_immediate) {
+            u8 extension = op == IR_ADD ? 0 : op == IR_SUBTRACT ? 5 : op == IR_AND ? 4 : op == IR_OR ? 1 : 6;
+            x64_register_immediate_sized(e, wide, extension, d, immediate);
+        } else {
+            u8 opcode = op == IR_ADD ? 0x01 : op == IR_SUBTRACT ? 0x29 : op == IR_AND ? 0x21 : op == IR_OR ? 0x09 : 0x31;
+            x64_register_register_sized(e, wide, opcode, d, rb);
+        }
+        if (wide) x64_canonical(e, d, type);
+        x64_store_value(g, v, d);
+        break;
+    }
+    case IR_VECTOR_LOAD:
+        if (g->release) {
+            Memory m = x64_memory_of(g, v);
+            u8 d = x64_is_xmm(g->locations[v].reg) ? (u8)(g->locations[v].reg - XMM0) : 0;
+            x64_sse_memory_operand(e, 0xF3, 0x6F, d, m);
+            x64_vector_to(g, g->locations[v], d);
+        } else {
+            x64_load_value(g, RAX, ir->a[v]);
+            x64_sse_memory(e, 0xF3, 0x6F, 0, RAX);
+            x64_vector_to(g, g->locations[v], 0);
+        }
+        break;
+    case IR_VECTOR_STORE:
+        if (g->release) {
+            u8 source = x64_vector_operand(g, ir->b[v], 0);
+            Memory m = x64_memory_of(g, v);
+            x64_sse_memory_operand(e, 0xF3, 0x7F, source, m);
+        } else {
+            x64_load_value(g, RAX, ir->a[v]);
+            x64_sse_memory(e, 0xF3, 0x7F, x64_vector_operand(g, ir->b[v], 0), RAX);
+        }
+        break;
+    case IR_VECTOR_VALUE: {
+        Vector_Op operation = (Vector_Op)ir->b2[v];
+        bool swap = operation == VECTOR_AND_NOT;
+        u32 a = ir->a[v];
+        u32 b = ir->b[v];
+        u8 d = g->release && x64_is_xmm(g->locations[v].reg) ? (u8)(g->locations[v].reg - XMM0) : NO_REGISTER;
+        bool commutes = operation == VECTOR_ADD || operation == VECTOR_MULTIPLY || operation == VECTOR_AND || operation == VECTOR_OR || operation == VECTOR_XOR;
+        bool b_in_d = d != NO_REGISTER && ir->ops[b] != IR_CONSTANT && g->locations[b].reg == XMM0 + d && a != b;
+        if (b_in_d && commutes) {
+            a = ir->b[v];
+            b = ir->a[v];
+            b_in_d = false;
+        }
+        if (d != NO_REGISTER && !swap && !b_in_d) {
+            u8 source = x64_vector_operand(g, b, 1);
+            x64_vector_load(g, d, a);
+            x64_sse_registers(e, x64_vector_prefix((Ir_Type)ir->c[v]), x64_vector_opcode((Ir_Type)ir->c[v], operation), d, source);
+        } else {
+            x64_vector_load(g, 0, swap ? ir->b[v] : ir->a[v]);
+            u8 source = x64_vector_operand(g, swap ? ir->a[v] : ir->b[v], 1);
+            x64_sse_registers(e, x64_vector_prefix((Ir_Type)ir->c[v]), x64_vector_opcode((Ir_Type)ir->c[v], operation), 0, source);
+            x64_vector_to(g, g->locations[v], 0);
+        }
+        break;
+    }
+    case IR_VECTOR_PAIR: {
+        u8 d = x64_is_xmm(g->locations[v].reg) ? (u8)(g->locations[v].reg - XMM0) : 0;
+        bool b_in_d = ir->ops[ir->b[v]] != IR_CONSTANT && g->locations[ir->b[v]].reg == XMM0 + d && ir->a[v] != ir->b[v];
+        if (b_in_d) d = 0;
+        u8 source = x64_float_operand(g, ir->b[v], 1);
+        x64_load_float(g, d, ir->a[v]);
+        x64_sse_registers(e, 0x66, 0x14, d, source);
+        x64_vector_to(g, g->locations[v], d);
+        break;
+    }
+    case IR_VECTOR_BROADCAST: {
+        Ir_Type lane = (Ir_Type)ir->c[v];
+        u8 d = x64_is_xmm(g->locations[v].reg) ? (u8)(g->locations[v].reg - XMM0) : 0;
+        if (ir_type_is_float(lane)) {
+            u8 source = x64_float_operand(g, ir->a[v], 1);
+            if (source != d) x64_move(e, (u8)(XMM0 + d), (u8)(XMM0 + source));
+            if (lane == IR_F64) {
+                x64_sse_registers(e, 0x66, 0x14, d, d);
+            } else {
+                x64_sse_registers(e, 0, 0xC6, d, d);
+                x64_emit(e, 0);
+            }
+        } else {
+            x64_load_value(g, RAX, ir->a[v]);
+            x64_move_to_xmm(e, d, RAX);
+            x64_sse_registers(e, 0x66, 0x70, d, d);
+            x64_emit(e, lane == IR_64 ? 0x44 : 0x00);
+        }
+        x64_vector_to(g, g->locations[v], d);
+        break;
+    }
+    case IR_VECTOR_EXTRACT: {
+        if (g->release && type == IR_F64) {
+            u8 d = x64_is_xmm(g->locations[v].reg) ? (u8)(g->locations[v].reg - XMM0) : 0;
+            u8 source = x64_vector_operand(g, ir->a[v], 1);
+            if (source != d) x64_move(e, (u8)(XMM0 + d), (u8)(XMM0 + source));
+            if (ir->c[v] == 1) x64_sse_registers(e, 0x66, 0x15, d, d);
+            if (!x64_is_xmm(g->locations[v].reg)) x64_store_float(g, v, d);
+            break;
+        }
+        u64 size = ir_size(type);
+        x64_sse_memory_at(e, 0xF3, 0x7F, x64_vector_operand(g, ir->a[v], 0), RBP, g->vector_scratch);
+        x64_memory_move(e, true, (u32)size, RAX, RBP, g->vector_scratch + (i32)(ir->c[v] * size));
+        x64_canonical(e, RAX, size == 1 ? (type == IR_S8 ? IR_S8 : IR_U8) : size == 2 ? (type == IR_S16 ? IR_S16 : IR_U16) : type);
+        x64_store_value(g, v, RAX);
+        break;
+    }
+    case IR_VECTOR_INSERT: {
+        Ir_Type lane_type = (Ir_Type)ir->types[ir->b[v]];
+        u64 size = ir_size(lane_type);
+        x64_sse_memory_at(e, 0xF3, 0x7F, x64_vector_operand(g, ir->a[v], 0), RBP, g->vector_scratch);
+        x64_load_value(g, RAX, ir->b[v]);
+        x64_memory_move(e, false, (u32)size, RAX, RBP, g->vector_scratch + (i32)(ir->c[v] * size));
+        x64_sse_memory_at(e, 0xF3, 0x6F, 0, RBP, g->vector_scratch);
+        x64_vector_to(g, g->locations[v], 0);
+        break;
+    }
+    case IR_VECTOR: {
+        Vector_Op operation = (Vector_Op)ir->b2[v];
+        bool swap = operation == VECTOR_AND_NOT;
+        x64_load_value(g, RAX, swap ? ir->c[v] : ir->b[v]);
+        x64_load_value(g, RCX, swap ? ir->b[v] : ir->c[v]);
+        x64_sse_memory(e, 0xF3, 0x6F, 0, RAX);
+        x64_sse_memory(e, 0xF3, 0x6F, 1, RCX);
+        u8 prefix = x64_vector_prefix(type);
+        u8 opcode = x64_vector_opcode(type, operation);
+        x64_sse_registers(e, prefix, opcode, 0, 1);
+        x64_load_value(g, RAX, ir->a[v]);
+        x64_sse_memory(e, 0xF3, 0x7F, 0, RAX);
+        break;
+    }
+    case IR_MULTIPLY_HIGH: {
+        x64_load_value(g, RAX, ir->a[v]);
+        u8 rb = x64_operand_register(g, ir->b[v], RCX);
+        x64_rex(e, true, 0, 0, rb, false);
+        x64_emit(e, 0xF7);
+        x64_emit(e, (u8)(0xE0 | (rb & 7)));
+        x64_store_value(g, v, RDX);
+        break;
+    }
+    case IR_DIVIDE:
+    case IR_REMAINDER: {
+        x64_load_value(g, RAX, ir->a[v]);
+        x64_load_value(g, RCX, ir->b[v]);
+        if (is_signed) {
+            x64_rex(e, true, 0, 0, RCX, false);
+            x64_emit(e, 0x83);
+            x64_emit(e, (u8)(0xF8 | (RCX & 7)));
+            x64_emit(e, 0xFF);
+            u32 general = x64_short_jump(e, 0x75);
+            if (op == IR_DIVIDE) x64_register_register(e, 0xF7, RAX, (u8)3);
+            else x64_move_constant(e, RDX, 0);
+            u32 done = x64_short_jump(e, 0xEB);
+            x64_short_land(e, general);
+            x64_rex(e, true, 0, 0, 0, false);
+            x64_emit(e, 0x99);
+            x64_rex(e, true, 0, 0, RCX, false);
+            x64_emit(e, 0xF7);
+            x64_emit(e, (u8)(0xC0 | (7 << 3) | (RCX & 7)));
+            x64_short_land(e, done);
+        } else {
+            x64_move_constant(e, RDX, 0);
+            x64_rex(e, true, 0, 0, RCX, false);
+            x64_emit(e, 0xF7);
+            x64_emit(e, (u8)(0xC0 | (6 << 3) | (RCX & 7)));
+        }
+        u8 result = op == IR_DIVIDE ? RAX : RDX;
+        x64_canonical(e, result, type);
+        x64_store_value(g, v, result);
+        break;
+    }
+    case IR_SHIFT_LEFT:
+    case IR_SHIFT_RIGHT: {
+        i32 count;
+        if (x64_immediate_of(ir, ir->b[v], &count) && count >= 0 && (u32)count < ir->c[v]) {
+            u8 d = x64_result_register(g, v);
+            bool wide = !(g->release && type == IR_U32);
+            x64_load_value(g, d, ir->a[v]);
+            x64_rex(e, wide, 0, 0, d, false);
+            x64_emit(e, 0xC1);
+            x64_emit(e, (u8)(0xC0 | ((op == IR_SHIFT_LEFT ? 4 : is_signed ? 7 : 5) << 3) | (d & 7)));
+            x64_emit(e, (u8)count);
+            if (wide) x64_canonical(e, d, type);
+            x64_store_value(g, v, d);
+            break;
+        }
+        x64_load_value(g, RAX, ir->a[v]);
+        x64_load_value(g, RCX, ir->b[v]);
+        u32 width = ir->c[v];
+        x64_rex(e, true, 0, 0, RCX, false);
+        x64_emit(e, 0x81);
+        x64_emit(e, (u8)(0xF8 | (RCX & 7)));
+        x64_emit_u32(e, width);
+        u32 in_range = x64_short_jump(e, 0x72);
+        if (op == IR_SHIFT_RIGHT && is_signed) x64_move_constant(e, RCX, 63);
+        else x64_move_constant(e, RAX, 0);
+        x64_short_land(e, in_range);
+        u8 extension = op == IR_SHIFT_LEFT ? 4 : is_signed ? 7 : 5;
+        x64_rex(e, true, 0, 0, RAX, false);
+        x64_emit(e, 0xD3);
+        x64_emit(e, (u8)(0xC0 | (extension << 3) | (RAX & 7)));
+        x64_canonical(e, RAX, type);
+        x64_store_value(g, v, RAX);
+        break;
+    }
+    case IR_ROTATE: {
+        i32 count = 0;
+        x64_immediate_of(ir, ir->b[v], &count);
+        u8 d = x64_result_register(g, v);
+        x64_load_value(g, d, ir->a[v]);
+        x64_rex(e, ir->c[v] == 64, 0, 0, d, false);
+        x64_emit(e, 0xC1);
+        x64_emit(e, (u8)(0xC0 | (1 << 3) | (d & 7)));
+        x64_emit(e, (u8)count);
+        x64_store_value(g, v, d);
+        break;
+    }
+    case IR_NEGATE:
+    case IR_NOT: {
+        u8 d = x64_result_register(g, v);
+        bool wide = !(g->release && type == IR_U32);
+        x64_load_value(g, d, ir->a[v]);
+        x64_rex(e, wide, 0, 0, d, false);
+        x64_emit(e, 0xF7);
+        x64_emit(e, (u8)(0xC0 | ((op == IR_NEGATE ? 3 : 2) << 3) | (d & 7)));
+        if (wide) x64_canonical(e, d, type);
+        x64_store_value(g, v, d);
+        break;
+    }
+    case IR_EQUAL:
+    case IR_NOT_EQUAL:
+    case IR_LESS:
+    case IR_LESS_EQUAL:
+    case IR_GREATER:
+    case IR_GREATER_EQUAL: {
+        u32 next = g->following;
+        bool select_fused = next != IR_NO_VALUE && ir->ops[next] == IR_SELECT && ir->a[next] == v &&
+                            g->interval_ends[v] <= g->positions[next] && !ir_type_is_float((Ir_Type)ir->types[next]);
+        i32 immediate;
+        bool a_folded = g->folded_loads != NULL && g->folded_loads[ir->a[v]];
+        bool b_folded = g->folded_loads != NULL && g->folded_loads[ir->b[v]];
+        if (a_folded || b_folded) {
+            u32 load = a_folded ? ir->a[v] : ir->b[v];
+            u32 other = a_folded ? ir->b[v] : ir->a[v];
+            Memory m = x64_memory_of(g, load);
+            u32 width = (u32)ir_size((Ir_Type)ir->types[load]);
+            if (a_folded && x64_immediate_of(ir, other, &immediate) && (width != 4 || ir->types[load] != IR_U32 || immediate >= 0)) {
+                bool small = immediate >= -128 && immediate <= 127;
+                if (width == 2) x64_emit(e, 0x66);
+                x64_memory_rex(e, width == 8, 0, m, false);
+                x64_emit(e, width == 1 ? 0x80 : small ? 0x83 : 0x81);
+                x64_memory_at(e, 7, m);
+                if (width == 1 || small) x64_emit(e, (u8)immediate);
+                else if (width == 2) { x64_emit(e, (u8)immediate); x64_emit(e, (u8)(immediate >> 8)); }
+                else x64_emit_u32(e, (u32)immediate);
+            } else {
+                u8 r = x64_operand_register(g, other, RCX);
+                if (width == 2) x64_emit(e, 0x66);
+                x64_memory_rex(e, width == 8, r, m, width == 1 && r >= 4);
+                x64_emit(e, width == 1 ? (a_folded ? 0x38 : 0x3A) : (a_folded ? 0x39 : 0x3B));
+                x64_memory_at(e, r, m);
+            }
+        } else {
+            u8 ra = x64_operand_register(g, ir->a[v], RAX);
+            if (x64_immediate_of(ir, ir->b[v], &immediate)) {
+                x64_register_immediate(e, 7, ra, immediate);
+            } else {
+                u8 rb = x64_operand_register(g, ir->b[v], RCX);
+                x64_register_register(e, 0x39, ra, rb);
+            }
+        }
+        u8 condition = x64_condition_of(op, is_signed);
+        if (select_fused) {
+            u8 select_register = x64_result_register(g, next);
+            u8 select_other = x64_register_of(g, ir->c[next]);
+            if (select_other == NO_REGISTER || select_other == select_register) {
+                x64_load_keeping_flags(g, RDX, ir->c[next]);
+                select_other = RDX;
+            }
+            x64_load_keeping_flags(g, select_register, ir->b[next]);
+            x64_rex(e, true, select_register, 0, select_other, false);
+            x64_emit(e, 0x0F);
+            x64_emit(e, (u8)(0x40 | (condition ^ 1)));
+            x64_emit(e, (u8)(0xC0 | ((select_register & 7) << 3) | (select_other & 7)));
+            x64_store_value(g, next, select_register);
+            g->fused_select = next;
+        } else if (next != IR_NO_VALUE && ir->ops[next] == IR_BRANCH && ir->a[next] == v && g->interval_ends[v] <= g->positions[next]) {
+            g->fused = v;
+            g->fused_condition = condition;
+        } else {
+            u8 d = x64_result_register(g, v);
+            x64_rex(e, false, 0, 0, d, d >= 4);
+            x64_emit(e, 0x0F);
+            x64_emit(e, (u8)(0x90 | condition));
+            x64_emit(e, (u8)(0xC0 | (d & 7)));
+            x64_canonical(e, d, IR_U8);
+            x64_store_value(g, v, d);
+        }
+        break;
+    }
+    case IR_CONVERT: {
+        u8 d = x64_result_register(g, v);
+        x64_load_value(g, d, ir->a[v]);
+        x64_canonical(e, d, type);
+        x64_store_value(g, v, d);
+        break;
+    }
+    case IR_SELECT: {
+        if (g->fused_select == v) {
+            g->fused_select = IR_NO_VALUE;
+            break;
+        }
+        u8 d = x64_result_register(g, v);
+        u8 condition = x64_register_of(g, ir->a[v]);
+        if (condition == NO_REGISTER || condition == d) {
+            x64_load_value(g, RDX, ir->a[v]);
+            condition = RDX;
+        }
+        bool keeps_c = g->release && ir->b[v] != ir->c[v] && ir->ops[ir->c[v]] != IR_CONSTANT && x64_register_of(g, ir->c[v]) == d;
+        u32 taken = keeps_c ? ir->b[v] : ir->c[v];
+        u8 other = x64_register_of(g, taken);
+        if (other == NO_REGISTER || other == d) {
+            x64_load_value(g, RCX, taken);
+            other = RCX;
+        }
+        if (!keeps_c) x64_load_value(g, d, ir->b[v]);
+        x64_register_register(e, 0x85, condition, condition);
+        x64_rex(e, true, d, 0, other, false);
+        x64_emit(e, 0x0F);
+        x64_emit(e, keeps_c ? 0x45 : 0x44);
+        x64_emit(e, (u8)(0xC0 | ((d & 7) << 3) | (other & 7)));
+        x64_store_value(g, v, d);
+        break;
+    }
+    case IR_LOAD: {
+        if (g->release) {
+            if (!g->folded_loads[v]) x64_emit_load(g, v);
+            break;
+        }
+        x64_load_value(g, RAX, ir->a[v]);
+        switch (type) {
+        case IR_S8: x64_rex(e, true, RAX, 0, RAX, false); x64_emit(e, 0x0F); x64_emit(e, 0xBE); break;
+        case IR_U8: x64_emit(e, 0x0F); x64_emit(e, 0xB6); break;
+        case IR_S16: x64_rex(e, true, RAX, 0, RAX, false); x64_emit(e, 0x0F); x64_emit(e, 0xBF); break;
+        case IR_U16: x64_emit(e, 0x0F); x64_emit(e, 0xB7); break;
+        case IR_S32: x64_rex(e, true, RAX, 0, RAX, false); x64_emit(e, 0x63); break;
+        case IR_U32: case IR_F32: x64_emit(e, 0x8B); break;
+        default: x64_rex(e, true, RAX, 0, RAX, false); x64_emit(e, 0x8B); break;
+        }
+        x64_memory_operand(e, RAX, RAX, 0);
+        x64_store_value(g, v, RAX);
+        break;
+    }
+    case IR_STORE: {
+        if (g->release) {
+            x64_emit_store(g, v);
+            break;
+        }
+        x64_load_value(g, RAX, ir->a[v]);
+        x64_load_value(g, RCX, ir->b[v]);
+        Ir_Type stored = (Ir_Type)ir->types[ir->b[v]];
+        switch (stored) {
+        case IR_S8: case IR_U8: x64_emit(e, 0x88); break;
+        case IR_S16: case IR_U16: x64_emit(e, 0x66); x64_emit(e, 0x89); break;
+        case IR_S32: case IR_U32: case IR_F32: x64_emit(e, 0x89); break;
+        default: x64_rex(e, true, RCX, 0, RAX, false); x64_emit(e, 0x89); break;
+        }
+        x64_memory_operand(e, RCX, RAX, 0);
+        break;
+    }
+    case IR_CALL:
+    case IR_CALL_INDIRECT: {
+        if (g->release) x64_crossing_save(g, v, false);
+        if (ir->b2[v] & CALL_WIN64) x64_call_win64(g, v);
+        else x64_call_sysv(g, v);
+        if (g->release) x64_crossing_save(g, v, true);
+        break;
+    }
+    case IR_RESULT: {
+        static const u8 result_registers[4] = {RAX, RDX, RCX, R10};
+        x64_store_value(g, v, result_registers[ir->b[v]]);
+        break;
+    }
+    case IR_JUMP: {
+        u32 target = ir->a[v];
+        U32_Array *instructions = &ir->block_instructions[target];
+        U32_Array *predecessors = &ir->block_predecessors[target];
+        u32 index = 0;
+        while (index < predecessors->count && predecessors->items[index] != ir->blocks[v]) index++;
+        Temp scratch = scratch_begin(&g->arena, 1);
+        Move *moves = ARENA_PUSH_ARRAY(scratch.arena, Move, instructions->count + 1);
+        u32 count = 0;
+        x64_vector_moves(g, instructions, index);
+        for (u32 i = 0; i < instructions->count && ir->ops[instructions->items[i]] == IR_PHI; i++) {
+            u32 phi = instructions->items[i];
+            if (g->locations[phi].reg == NO_REGISTER && g->locations[phi].offset == 0) continue;
+            if (ir->types[phi] == IR_V128) continue;
+            moves[count].destination = g->locations[phi];
+            moves[count].value = ir->extra.items[ir->c[phi] + 1 + index];
+            moves[count].from_reg = NO_REGISTER;
+            count++;
+        }
+        x64_parallel_move(g, moves, count);
+        scratch_end(scratch);
+        target = block_forward(g, target);
+        u32 compare = IR_NO_VALUE;
+        u32 tested_load = IR_NO_VALUE;
+        if (!falls_to(g, target) && g->release && test_block(g, target, &compare, &tested_load, v)) {
+            u32 branch = ir_terminator(ir, target);
+            if (tested_load != IR_NO_VALUE) {
+                g->following = compare;
+                emit_instruction(g, tested_load, next_block);
+            }
+            if (compare != IR_NO_VALUE) {
+                g->following = branch;
+                emit_instruction(g, compare, next_block);
+            }
+            g->following = IR_NO_VALUE;
+            emit_instruction(g, branch, next_block);
+        } else if (!falls_to(g, target)) {
+            jump_to(g, target);
+        }
+        break;
+    }
+    case IR_BRANCH: {
+        u8 condition = CONDITION_NOT_EQUAL;
+        if (g->fused == ir->a[v]) {
+            condition = g->fused_condition;
+            g->fused = IR_NO_VALUE;
+        } else {
+            u8 r = x64_operand_register(g, ir->a[v], RAX);
+            x64_register_register(e, 0x85, r, r);
+        }
+        if (falls_to(g, ir->c[v])) {
+            jump_if(g, condition, ir->b[v]);
+        } else if (falls_to(g, ir->b[v])) {
+            jump_if(g, (u8)(condition ^ 1), ir->c[v]);
+        } else {
+            jump_if(g, condition, ir->b[v]);
+            jump_to(g, ir->c[v]);
+        }
+        break;
+    }
+    case IR_RETURN: {
+        static const u8 result_registers[4] = {RAX, RDX, RCX, R8};
+        u32 list = ir->c[v];
+        u32 count = list == IR_NO_VALUE ? 0 : ir->extra.items[list];
+        if (count > 4) fault_stop(__FILE__, __LINE__, "more than 4 results come with the stack results");
+        Move moves[4];
+        u32 move_count = 0;
+        for (u32 i = 0; i < count; i++) {
+            u32 value = ir->extra.items[list + 1 + i];
+            if (ir_type_is_float((Ir_Type)ir->types[value])) {
+                x64_load_float(g, 0, value);
+                continue;
+            }
+            moves[move_count].destination = (Location){result_registers[i], 0};
+            moves[move_count].value = value;
+            moves[move_count].from_reg = NO_REGISTER;
+            move_count++;
+        }
+        x64_parallel_move(g, moves, move_count);
+        x64_epilogue(g);
+        break;
+    }
+    case IR_TRAP:
+        x64_emit(e, 0x0F);
+        x64_emit(e, 0x0B);
+        break;
+    case IR_COPY:
+        x64_load_value(g, RAX, ir->a[v]);
+        x64_load_value(g, RCX, ir->b[v]);
+        x64_copy_bytes(e, ir->c[v], false);
+        break;
+    case IR_ZERO:
+        x64_load_value(g, RAX, ir->a[v]);
+        x64_copy_bytes(e, ir->c[v], true);
+        break;
+    case IR_MOVE: {
+        x64_load_value(g, RAX, ir->a[v]);
+        x64_load_value(g, RDX, ir->b[v]);
+        x64_load_value(g, R11, ir->c[v]);
+        x64_push(e, RSI);
+        x64_push(e, RDI);
+        x64_move(e, RDI, RAX);
+        x64_move(e, RSI, RDX);
+        x64_move(e, RCX, R11);
+        x64_register_register(e, 0x29, RAX, RDX);
+        x64_register_register(e, 0x39, RAX, RCX);
+        u32 forward = x64_short_jump(e, 0x73);
+        x64_rex(e, true, RSI, 0, RSI, false);
+        x64_emit(e, 0x8D); x64_emit(e, 0x74); x64_emit(e, 0x0E); x64_emit(e, 0xFF);
+        x64_rex(e, true, RDI, 0, RDI, false);
+        x64_emit(e, 0x8D); x64_emit(e, 0x7C); x64_emit(e, 0x0F); x64_emit(e, 0xFF);
+        x64_emit(e, 0xFD);
+        x64_emit(e, 0xF3); x64_emit(e, 0xA4);
+        x64_emit(e, 0xFC);
+        u32 done = x64_short_jump(e, 0xEB);
+        x64_short_land(e, forward);
+        x64_emit(e, 0xF3); x64_emit(e, 0xA4);
+        x64_short_land(e, done);
+        x64_pop(e, RDI);
+        x64_pop(e, RSI);
+        break;
+    }
+    case IR_FILL:
+        x64_load_value(g, RDX, ir->a[v]);
+        x64_load_value(g, RCX, ir->b[v]);
+        x64_push(e, RDI);
+        x64_move(e, RDI, RDX);
+        x64_move_constant(e, RAX, 0);
+        x64_emit(e, 0xF3); x64_emit(e, 0xAA);
+        x64_pop(e, RDI);
+        break;
+    case IR_PAUSE:
+        x64_emit(e, 0xF3); x64_emit(e, 0x90);
+        break;
+    case IR_X86:
+        emit_x86(g, v);
+        break;
+    case IR_SQRT: {
+        if (g->release && x64_is_xmm(g->locations[v].reg)) {
+            u8 d = (u8)(g->locations[v].reg - XMM0);
+            u8 source = x64_float_operand(g, ir->a[v], 0);
+            if (source != d) x64_sse_registers(e, 0, 0x57, d, d);
+            x64_sse_registers(e, type == IR_F32 ? 0xF3 : 0xF2, 0x51, d, source);
+        } else {
+            x64_load_float(g, 0, ir->a[v]);
+            x64_sse_registers(e, type == IR_F32 ? 0xF3 : 0xF2, 0x51, 0, 0);
+            x64_store_float(g, v, 0);
+        }
+        break;
+    }
+    case IR_BOUNDS: {
+        u8 ra = x64_operand_register(g, ir->a[v], RAX);
+        i32 immediate;
+        if (x64_immediate_of(ir, ir->b[v], &immediate)) {
+            x64_register_immediate(e, 7, ra, immediate);
+        } else {
+            u8 rb = x64_operand_register(g, ir->b[v], RCX);
+            x64_register_register(e, 0x39, ra, rb);
+        }
+        if (ir->c[v] == IR_NO_VALUE) {
+            u32 inside = x64_short_jump(e, 0x72);
+            x64_emit(e, 0x0F);
+            x64_emit(e, 0x0B);
+            x64_short_land(e, inside);
+        } else {
+            x64_emit(e, 0x0F);
+            x64_emit(e, 0x83);
+            u32_array_push(g->arena, &g->failures, x64_code_offset(e));
+            u32_array_push(g->arena, &g->failures, v);
+            x64_emit_u32(e, 0);
+        }
+        break;
+    }
+    }
+}
+
+// The IR of a procedure, lowered and optimised, with its data in its piece.
+static void procedure_lower(Arena *arena, Program *program, u32 procedure, Ir *ir, Data_Piece *piece) {
+    lower(arena, program, procedure, ir, piece);
+    const Compile_Options *options = program->source.options;
+    if (piece->error_count == 0 && options != NULL && options->release) {
+        optimize_release(ir, program, procedure, arena, piece);
+    }
+}
+
+static u8 *loop_heads_find(Generator *g, Arena *arena) {
+    Ir *ir = g->ir;
+    u8 *result = ARENA_PUSH_ARRAY(arena, u8, ir->block_count + 1);
+    u32 *index = ARENA_PUSH_ARRAY(arena, u32, ir->block_count + 1);
+    for (u32 b = 0; b < ir->block_count; b++) index[b] = NO_BLOCK;
+    for (u32 i = 0; i < g->order_count; i++) index[g->order[i]] = i;
+    for (u32 i = 0; i < g->order_count; i++) {
+        u32 targets[2];
+        u32 count = ir_successors(ir, g->order[i], targets);
+        u32 last = ir_terminator(ir, g->order[i]);
+        for (u32 t = 0; t < count; t++) {
+            if (index[targets[t]] == NO_BLOCK || index[targets[t]] > i) continue;
+            u32 compare;
+            u32 tested_load;
+            bool runs_test = last != IR_NO_VALUE && ir->ops[last] == IR_JUMP && test_block(g, targets[t], &compare, &tested_load, last);
+            if (!runs_test) result[targets[t]] = 1;
+            if (runs_test) {
+                u32 tested[2];
+                u32 tested_count = ir_successors(ir, targets[t], tested);
+                for (u32 u = 0; u < tested_count; u++) {
+                    if (index[tested[u]] != NO_BLOCK && index[tested[u]] <= i) result[tested[u]] = 1;
+                }
+            }
+        }
+    }
+    return result;
+}
+
+static void generate_procedure(Generator *g, u32 procedure) {
+    Ir *ir = g->ir;
+    Emitter *e = g->e;
+    g->fused = IR_NO_VALUE;
+    g->fused_select = IR_NO_VALUE;
+    g->folded_loads = NULL;
+    g->lenders = NULL;
+    u32 procedure_start = x64_code_offset(e);
+    g->procedure_start = procedure_start;
+    x64_split_critical_edges(g);
+    Ir_Cfg cfg = {0};
+    const Ir_Cfg *cfg_ptr = NULL;
+    if (g->release) {
+        ir_cfg_compute(ir, g->arena, &cfg);
+        cfg_ptr = &cfg;
+    }
+    x64_order_blocks(g, cfg_ptr);
+    x64_allocate(g, cfg_ptr);
+    g->block_offsets = ARENA_PUSH_ARRAY(g->arena, u32, ir->block_count);
+    g->order_index = ARENA_PUSH_ARRAY(g->arena, u32, ir->block_count + 1);
+    for (u32 b = 0; b < ir->block_count; b++) g->order_index[b] = NO_BLOCK;
+    for (u32 i = 0; i < g->order_count; i++) g->order_index[g->order[i]] = i;
+    g->forward = NULL;
+    g->switch_places = NULL;
+    g->switch_links = NULL;
+    if (g->release) {
+        Temp scratch = scratch_begin(&g->arena, 1);
+        u32 *use_counts = ARENA_PUSH_ARRAY(scratch.arena, u32, ir->count + 1);
+        for (u32 b = 0; b < ir->block_count; b++) {
+            U32_Array *list = &ir->block_instructions[b];
+            for (u32 k = 0; k < list->count; k++) {
+                u32 v = list->items[k];
+                X64_FOR_EACH_OPERAND(ir, v, operand, { use_counts[operand]++; });
+            }
+        }
+        switches_find(g, use_counts, g->arena);
+        scratch_end(scratch);
+    }
+    u8 *loop_heads = g->release ? loop_heads_find(g, g->arena) : NULL;
+    u32 *reach = NULL;
+    if (g->release && g->order_count > 0) {
+        g->forward = ARENA_PUSH_ARRAY(g->arena, u32, ir->block_count + 1);
+        for (u32 b = 0; b < ir->block_count; b++) {
+            U32_Array *list = &ir->block_instructions[b];
+            u32 target = list->count == 1 && ir->ops[list->items[0]] == IR_JUMP ? ir->a[list->items[0]] : NO_BLOCK;
+            bool empty = b != g->order[0] && target != NO_BLOCK && target != b && g->order_index[b] != NO_BLOCK && !loop_heads[b] && edge_block_empty(g, b, target);
+            g->forward[b] = empty ? target : b;
+        }
+        for (u32 b = 0; b < ir->block_count; b++) {
+            u32 end = b;
+            u32 steps = 0;
+            while (g->forward[end] != end && steps < 16) {
+                end = g->forward[end];
+                steps++;
+            }
+            if (g->forward[end] != end) end = b;
+            g->forward[b] = end;
+        }
+        reach = ARENA_PUSH_ARRAY(g->arena, u32, g->order_count);
+        reach[g->order_count - 1] = g->order_count - 1;
+        for (u32 i = g->order_count - 1; i-- > 0;) {
+            u32 b = g->order[i];
+            bool silent = g->forward[b] != b || g->switch_links[b];
+            reach[i] = silent ? reach[i + 1] : i;
+        }
+    }
+    g->patch_capacity = ir->count * 2 + 16 + (g->release ? g->switches.count : 0);
+    g->patches = ARENA_PUSH_ARRAY(g->arena, Patch, g->patch_capacity);
+    g->patch_count = 0;
+
+    x64_prologue(g, procedure);
+
+    for (u32 i = 0; i < g->order_count; i++) {
+        u32 b = g->order[i];
+        u32 next = i + 1 < g->order_count ? g->order[i + 1] : NO_BLOCK;
+        g->fall_first = i + 1;
+        g->fall_last = reach != NULL && i + 1 < g->order_count ? reach[i + 1] : i + 1;
+        if (g->release && (g->switch_links[b] || g->forward[b] != b)) {
+            g->block_offsets[b] = x64_code_offset(e);
+            continue;
+        }
+        if (loop_heads != NULL && loop_heads[b]) x64_nops_align(e, procedure_start);
+        g->block_offsets[b] = x64_code_offset(e);
+        U32_Array *list = &ir->block_instructions[b];
+        if (g->release) {
+            for (u32 k = 0; k < list->count && ir->ops[list->items[k]] == IR_PHI; k++) {
+                u32 phi = list->items[k];
+                if (g->hole_firsts[phi] != IR_NO_VALUE && g->locations[phi].reg != NO_REGISTER) x64_slot_move(g, phi, false);
+            }
+            for (u32 k = 0; k < g->hole_load_counts[b]; k++) x64_slot_move(g, g->hole_loads.items[g->hole_load_firsts[b] + k], true);
+        }
+        u32 switch_place = g->release ? g->switch_places[b] : IR_NO_VALUE;
+        for (u32 k = 0; k < list->count; k++) {
+            u32 v = list->items[k];
+            g->following = k + 1 < list->count ? list->items[k + 1] : IR_NO_VALUE;
+            if (switch_place != IR_NO_VALUE && k + 2 >= list->count) {
+                if (k + 1 == list->count) switch_emit(g, switch_place);
+                continue;
+            }
+            emit_instruction(g, v, next);
+            if (g->release && ir->ops[v] != IR_PHI && g->hole_firsts[v] != IR_NO_VALUE && g->locations[v].reg != NO_REGISTER) x64_slot_move(g, v, false);
+        }
+    }
+    for (u32 f = 0; f + 1 < g->failures.count; f += 2) {
+        u32 at = g->failures.items[f];
+        u32 check = g->failures.items[f + 1];
+        i32 relative = (i32)(x64_code_offset(e) - (at + 4));
+        x64_write_u32_at(x64_code_at(e, at), (u32)relative);
+        x64_load_value(g, RAX, ir->a[check]);
+        x64_load_value(g, RCX, ir->b[check]);
+        x64_move(e, RDI, RAX);
+        x64_move(e, RSI, RCX);
+        x64_move_constant(e, RDX, ir->b2[check] & 1);
+        x64_rex(e, true, RCX, 0, 0, false);
+        x64_emit(e, 0x8D);
+        x64_emit(e, (u8)(0x05 | ((RCX & 7) << 3)));
+        Program *program = g->program;
+        u32_array_push(e->arena, &e->references, x64_code_offset(e));
+        u32_array_push(e->arena, &e->references, (ir->b2[check] & 2) ? SECTION_PIECE : SECTION_RODATA);
+        u32_array_push(e->arena, &e->references, ir->c[check]);
+        x64_emit_u32(e, 0);
+        x64_emit(e, 0xE8);
+        u32_array_push(e->arena, &e->call_offsets, x64_code_offset(e));
+        u32_array_push(e->arena, &e->call_offsets, program->bounds_failed_procedure);
+        x64_emit_u32(e, 0);
+        x64_emit(e, 0x0F);
+        x64_emit(e, 0x0B);
+    }
+    for (u32 p = 0; p < g->patch_count; p++) {
+        u32 at = g->patches[p].at;
+        i32 relative = (i32)(g->block_offsets[g->patches[p].target] - g->patches[p].base);
+        x64_write_u32_at(x64_code_at(e, at), (u32)relative);
+    }
+}
+
+#define GENERATE_BATCH 4096
+
+typedef struct Generation {
+    Program *program;
+    u32 first;
+    Ir *irs;
+    bool *lowered;
+    Emitter emitters[JOB_THREADS_MOST];
+    Arena codes[JOB_THREADS_MOST];
+    Arena lists[JOB_THREADS_MOST];
+    Arena piece_bytes[JOB_THREADS_MOST];
+    Data_Piece pieces[GENERATE_BATCH];
+    u64 piece_ends[GENERATE_BATCH];
+    u32 workers[GENERATE_BATCH];
+    u32 code_starts[GENERATE_BATCH];
+    u32 code_ends[GENERATE_BATCH];
+    u32 call_firsts[GENERATE_BATCH];
+    u32 call_ends[GENERATE_BATCH];
+    u32 reference_firsts[GENERATE_BATCH];
+    u32 reference_ends[GENERATE_BATCH];
+} Generation;
+
+static void piece_begin(Generation *generation, u32 worker, u32 index) {
+    Data_Piece *piece = &generation->pieces[index];
+    Arena *bytes = &generation->piece_bytes[worker];
+    bytes->used = (bytes->used + 15) & ~(u64)15;
+    piece->bytes = bytes;
+    piece->start = bytes->used;
+    piece->lists = &generation->lists[worker];
+    piece->pointers = (U32_Array){0};
+    piece->error_count = 0;
+}
+
+static void generate_job(void *argument, u32 worker, u32 index) {
+    Generation *generation = (Generation *)argument;
+    Program *program = generation->program;
+    u32 procedure = generation->first + index;
+    Emitter *e = &generation->emitters[worker];
+    Temp scratch = scratch_begin(NULL, 0);
+    Data_Piece *piece = &generation->pieces[index];
+    Ir local;
+    Ir *ir = &local;
+    if (generation->lowered[index]) {
+        ir = &generation->irs[index];
+    } else {
+        piece_begin(generation, worker, index);
+        procedure_lower(scratch.arena, program, procedure, ir, piece);
+        generation->piece_ends[index] = piece->bytes->used;
+    }
+    ir->arena = scratch.arena;
+    generation->workers[index] = worker;
+    generation->code_starts[index] = x64_code_offset(e);
+    generation->call_firsts[index] = e->call_offsets.count;
+    generation->reference_firsts[index] = e->references.count;
+    if (piece->error_count == 0) {
+        Generator generator = {0};
+        generator.program = program;
+        generator.ir = ir;
+        generator.arena = scratch.arena;
+        generator.e = e;
+        generator.keeps_context = program->procedure_context_uses[procedure] != 0 || program->procedure_context_pushes[procedure] != 0;
+        generator.win64 = program->types.call_forms[program->procedure_types[procedure]] == CALL_FORM_WIN64;
+        generator.release = program->source.options != NULL && program->source.options->release;
+        generate_procedure(&generator, procedure);
+    }
+    generation->code_ends[index] = x64_code_offset(e);
+    generation->call_ends[index] = e->call_offsets.count;
+    generation->reference_ends[index] = e->references.count;
+    scratch_end(scratch);
+}
+
+static void globals_place(Program *program) {
+    Entities *e = &program->entities;
+    Types *types = &program->types;
+    Source *s = &program->source;
+    for (u32 entity = 0; entity < e->count; entity++) {
+        u32 type = e->types[entity];
+        bool typed = type != TYPE_INVALID && e->nodes[entity] != 0 && s->node_kinds[e->nodes[entity]] == NODE_DECLARATION;
+        bool variable = e->kinds[entity] == ENTITY_VARIABLE && (e->flags[entity] & ENTITY_GLOBAL) && !(e->flags[entity] & ENTITY_ALIAS);
+        bool constant = e->kinds[entity] == ENTITY_CONSTANT && type_in_memory(types, type);
+        if (typed && (variable || constant)) data_global(program, entity);
+    }
+    program->data_frozen = true;
+}
+
+bool generate(Arena *arena, Program *program) {
+    Arena code;
+    Arena irs;
+    bool result = arena_create(&code, (u64)1 << 32) && arena_create(&irs, (u64)1 << 38);
+    const Compile_Options *options = program->source.options;
+    u32 threads = jobs_thread_count(options != NULL ? options->threads : 1);
+    u64 seed = options != NULL ? options->schedule_seed : 0;
+    bool release = options != NULL && options->release;
+    Generation *generation = ARENA_PUSH_ARRAY(arena, Generation, 1);
+    generation->program = program;
+    for (u32 t = 0; t < threads && result; t++) {
+        result = arena_create(&generation->codes[t], (u64)1 << 32) && arena_create(&generation->lists[t], (u64)1 << 32) &&
+                 arena_create(&generation->piece_bytes[t], (u64)1 << 32);
+        generation->emitters[t].code = &generation->codes[t];
+        generation->emitters[t].arena = &generation->lists[t];
+    }
+    globals_place(program);
+    if (release) call_counts_compute(program, arena);
+    U32_Array calls = {0};
+    u64 *piece_places = ARENA_PUSH_ARRAY(arena, u64, GENERATE_BATCH);
+    program->code_starts = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count + 1);
+    program->code_ends = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count + 1);
+    for (u32 first = 0; first < program->procedure_count && result; first += GENERATE_BATCH) {
+        u32 count = program->procedure_count - first < GENERATE_BATCH ? program->procedure_count - first : GENERATE_BATCH;
+        arena_reset(&irs);
+        for (u32 t = 0; t < threads; t++) {
+            arena_reset(&generation->codes[t]);
+            arena_reset(&generation->lists[t]);
+            arena_reset(&generation->piece_bytes[t]);
+            generation->emitters[t].call_offsets = (U32_Array){0};
+            generation->emitters[t].references = (U32_Array){0};
+        }
+        generation->first = first;
+        generation->irs = ARENA_PUSH_ARRAY(&irs, Ir, count);
+        generation->lowered = ARENA_PUSH_ARRAY(&irs, bool, count);
+        for (u32 i = 0; i < count; i++) {
+            if (program->procedure_snapshots[first + i] == NULL) continue;
+            piece_begin(generation, 0, i);
+            procedure_lower(&irs, program, first + i, &generation->irs[i], &generation->pieces[i]);
+            generation->piece_ends[i] = generation->piece_bytes[0].used;
+            generation->lowered[i] = true;
+        }
+        jobs_run(arena, threads, seed, count, generate_job, generation);
+        for (u32 i = 0; i < count; i++) {
+            Data_Piece *piece = &generation->pieces[i];
+            for (u32 k = 0; k < piece->error_count && k < DATA_PIECE_ERRORS; k++) {
+                u32 node = piece->error_nodes[k];
+                source_error(&program->source, program->source.token_starts[program->source.node_tokens[node]], piece->error_messages[k]);
+            }
+            if (piece->error_count != 0) result = false;
+            u64 size = generation->piece_ends[i] - piece->start;
+            u64 place = 0;
+            if (size > 0) {
+                place = data_reserve(program, SECTION_RODATA, size, 16);
+                memcpy(program->rodata.base + place, piece->bytes->base + piece->start, size);
+            }
+            piece_places[i] = place;
+            for (u32 k = 0; k + 2 < piece->pointers.count; k += 3) {
+                Section target = (Section)piece->pointers.items[k + 1];
+                u64 target_offset = piece->pointers.items[k + 2];
+                if (target == SECTION_PIECE) {
+                    target = SECTION_RODATA;
+                    target_offset += place;
+                }
+                data_pointer(program, SECTION_RODATA, place + piece->pointers.items[k], target, target_offset);
+            }
+        }
+        if (!result) break;
+        for (u32 i = 0; i < count; i++) {
+            u32 worker = generation->workers[i];
+            Emitter *e = &generation->emitters[worker];
+            u32 start = generation->code_starts[i];
+            u32 size = generation->code_ends[i] - start;
+            if (program->source.options != NULL && program->source.options->release) {
+                while (code.used % PROCEDURE_ALIGN != 0) *(u8 *)arena_push_uninitialized(&code, 1, 1) = 0xCC;
+            }
+            u32 placed = (u32)code.used;
+            if (size > 0) {
+                u8 *to = arena_push_uninitialized(&code, size, 1);
+                memcpy(to, e->code->base + start, size);
+            }
+            program->code_starts[first + i] = placed;
+            program->code_ends[first + i] = placed + size;
+            for (u32 k = generation->call_firsts[i]; k + 1 < generation->call_ends[i]; k += 2) {
+                u32_array_push(arena, &calls, e->call_offsets.items[k] - start + placed);
+                u32_array_push(arena, &calls, e->call_offsets.items[k + 1]);
+            }
+            for (u32 k = generation->reference_firsts[i]; k + 2 < generation->reference_ends[i]; k += 3) {
+                u32 section = e->references.items[k + 1];
+                u32 offset = e->references.items[k + 2];
+                if (section == SECTION_PIECE) {
+                    section = SECTION_RODATA;
+                    offset += (u32)piece_places[i];
+                }
+                u32_array_push(program->lists, &program->code_references, e->references.items[k] - start + placed);
+                u32_array_push(program->lists, &program->code_references, section);
+                u32_array_push(program->lists, &program->code_references, offset);
+            }
+        }
+    }
+    if (result) {
+        for (u32 i = 0; i + 1 < calls.count; i += 2) {
+            u32 at = calls.items[i];
+            u32 target = calls.items[i + 1];
+            x64_write_u32_at(code.base + at, (u32)(i32)(program->code_starts[target] - (at + 4)));
+        }
+        program->code = code.base;
+        program->code_size = (u32)code.used;
+        result = data_image(arena, program);
+    }
+    program->data_frozen = false;
+    for (u32 t = 0; t < threads; t++) {
+        arena_destroy(&generation->codes[t]);
+        arena_destroy(&generation->lists[t]);
+        arena_destroy(&generation->piece_bytes[t]);
+    }
+    arena_destroy(&irs);
+    return result;
+}

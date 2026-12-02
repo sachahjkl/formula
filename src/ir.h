@@ -99,6 +99,38 @@ typedef enum Ir_Op {
                       // or 64. The release mode only
 } Ir_Op;
 
+#define IR_OP_COUNT (IR_ROTATE + 1)
+
+// The kind of each operand field (a, b, c) of an IR instruction.
+typedef enum Ir_Field_Kind {
+    IR_FIELD_NONE = 0,
+    IR_FIELD_VALUE,
+    IR_FIELD_BLOCK,
+    IR_FIELD_LIST,
+    IR_FIELD_IMM,
+    IR_FIELD_TYPE,
+    IR_FIELD_PROC,
+} Ir_Field_Kind;
+
+// Static properties of an Ir_Op (ir_op_info).
+enum {
+    IR_OP_HAS_EFFECT = 1,
+    IR_OP_HAS_RESULT = 2,
+    IR_OP_TERMINATOR = 4,
+    IR_OP_CALL = 8,
+    IR_OP_COMMUTATIVE = 16,
+};
+
+typedef struct Ir_Op_Info {
+    const char *name;
+    u8 a;
+    u8 b;
+    u8 c;
+    u8 flags;
+} Ir_Op_Info;
+
+extern const Ir_Op_Info ir_op_info[IR_OP_COUNT];
+
 // The operations of IR_VECTOR on each lane.
 typedef enum Vector_Op {
     VECTOR_ADD = 0,
@@ -157,11 +189,99 @@ typedef struct Ir {
 } Ir;
 
 static inline bool ir_is_terminator(Ir_Op op) {
-    return op == IR_JUMP || op == IR_BRANCH || op == IR_RETURN || op == IR_TRAP;
+    return (ir_op_info[op].flags & IR_OP_TERMINATOR) != 0;
 }
 
 // The value that a value stands for, after the removal of trivial phis.
 u32 ir_resolve(Ir *ir, u32 value);
+static inline u32 ir_operand(Ir *ir, u32 value) {
+    return value == IR_NO_VALUE ? value : ir_resolve(ir, value);
+}
+
+// Unbounded operand iteration driven by ir_op_info: visits every resolved value
+// operand of instruction v (including all extra-list elements).
+#define IR_FOR_EACH_OPERAND(ir_, v_, op_var_, body_)                                                     \
+    do {                                                                                                 \
+        const Ir_Op_Info *info_ = &ir_op_info[(ir_)->ops[v_]];                                           \
+        if (info_->a == IR_FIELD_VALUE && (ir_)->a[v_] != IR_NO_VALUE && (ir_)->a[v_] < (ir_)->count) {  \
+            u32 op_var_ = ir_operand((ir_), (ir_)->a[v_]);                                               \
+            body_;                                                                                       \
+        }                                                                                                \
+        if (info_->b == IR_FIELD_VALUE && (ir_)->b[v_] != IR_NO_VALUE && (ir_)->b[v_] < (ir_)->count) {  \
+            u32 op_var_ = ir_operand((ir_), (ir_)->b[v_]);                                               \
+            body_;                                                                                       \
+        }                                                                                                \
+        if (info_->c == IR_FIELD_VALUE && (ir_)->c[v_] != IR_NO_VALUE && (ir_)->c[v_] < (ir_)->count) {  \
+            u32 op_var_ = ir_operand((ir_), (ir_)->c[v_]);                                               \
+            body_;                                                                                       \
+        }                                                                                                \
+        if (info_->c == IR_FIELD_LIST && (ir_)->c[v_] != IR_NO_VALUE) {                                  \
+            u32 list_ = (ir_)->c[v_];                                                                    \
+            u32 list_n_ = (ir_)->extra.items[list_];                                                     \
+            for (u32 list_i_ = 0; list_i_ < list_n_; list_i_++) {                                        \
+                u32 raw_ = (ir_)->extra.items[list_ + 1 + list_i_];                                      \
+                if (raw_ != IR_NO_VALUE && raw_ < (ir_)->count) {                                        \
+                    u32 op_var_ = ir_operand((ir_), raw_);                                               \
+                    body_;                                                                               \
+                }                                                                                        \
+            }                                                                                            \
+        }                                                                                                \
+    } while (0)
+
+// Shared IR core operations (src/ir.c).
+u64 ir_size(Ir_Type type);
+i64 ir_canonical(Ir_Type type, i64 value);
+bool ir_fold_binary(Ir_Op op, Ir_Type type, u32 width, bool is_signed, i64 x, i64 y, i64 *result);
+static inline bool ir_is_constant(Ir *ir, u32 value) {
+    return value != IR_NO_VALUE && value < ir->count && ir->ops[value] == IR_CONSTANT;
+}
+void ir_values_grow(Ir *ir, u32 extra);
+u32 ir_value_new(Ir *ir, Ir_Op op, Ir_Type type, u32 block);
+u32 ir_constant_new(Ir *ir, Ir_Type type, i64 value);
+u32 ir_block_add(Ir *ir);
+u32 ir_list_add(Ir *ir, u32 count);
+void ir_insert_before(Ir *ir, u32 block, u32 place, u32 value);
+void ir_nops_remove(Ir *ir);
+u32 ir_terminator(Ir *ir, u32 block);
+u32 ir_successors(Ir *ir, u32 block, u32 out[2]);
+bool ir_has_effect(Ir *ir, u32 v);
+
+// Decoded memory access for alias / load-forwarding / SLP passes (src/ir.c).
+typedef struct Ir_Access {
+    u32 base;
+    u32 index;
+    u32 scale;
+    i64 displacement;
+    u8 type;
+} Ir_Access;
+
+void ir_access_of(Ir *ir, u32 v, Ir_Access *out);
+bool ir_access_same(const Ir_Access *x, const Ir_Access *y);
+bool ir_access_apart(Ir *ir, const Ir_Access *x, const Ir_Access *y);
+
+// Shared CFG, dominators, and natural loops (src/ir_cfg.c).
+#define IR_CFG_BLOCKS_MOST 4096
+
+typedef struct Ir_Cfg {
+    u32 block_count;
+    u32 *order;             // reachable blocks in RPO
+    u32 *rpo;               // block -> RPO index, or IR_NO_VALUE
+    u32 *idom;              // block -> immediate dominator, or IR_NO_VALUE
+    u32 count;              // reachable block count
+
+    u32 loop_count;
+    u32 *loop_headers;      // loop -> header block (in RPO order of headers)
+    u32 *loop_outside;      // loop -> outside predecessor when outside_count == 1
+    u32 *loop_outside_count;// loop -> number of non-loop predecessors
+    u64 *loop_members;      // loop_count * block_words bitset of blocks in each loop
+    u32 block_words;        // (block_count + 63) / 64
+    u32 *block_depths;      // block -> natural loop nesting depth
+    u8 *block_cyclic;       // block -> 1 if block belongs to any natural loop
+} Ir_Cfg;
+
+void ir_cfg_compute(Ir *ir, Arena *arena, Ir_Cfg *out);
+bool ir_cfg_dominates(const Ir_Cfg *cfg, u32 a, u32 b);
+bool ir_cfg_in_loop(const Ir_Cfg *cfg, u32 loop, u32 block);
 
 // A value of this type lives in memory: an expression of it gives its address.
 bool type_in_memory(Types *types, u32 type);
@@ -212,8 +332,11 @@ void vectors_promote(Ir *ir);
 void constants_hoist(Ir *ir);
 // Value numbering over the dominator tree, and the motion of the pure
 // instructions of a loop that read nothing of the loop to its preheader.
+u8 *pure_loads_find(Ir *ir, Program *program, Arena *arena);
 void values_number(Ir *ir, Program *program);
+void values_number_with(Ir *ir, Program *program, const Ir_Cfg *cfg, const u8 *pure_loads);
 void invariants_hoist(Ir *ir, Program *program);
+void invariants_hoist_with(Ir *ir, Program *program, const Ir_Cfg *cfg, const u8 *pure_loads);
 // A comparison that only one select of its block reads moves just before it.
 void compares_sink(Ir *ir);
 // The additions of a constant to the address of a load or a store become its
@@ -224,6 +347,7 @@ void addresses_fold(Ir *ir);
 // A load takes the value of an earlier load or store of the same address
 // that dominates it, when nothing on a path between may write the address.
 void loads_forward(Ir *ir, Program *program);
+void loads_forward_with(Ir *ir, Program *program, const Ir_Cfg *cfg);
 // The counted loops whose body works element by element on arrays get a
 // loop of SSE2 vectors before the scalar loop, which runs the rest.
 void loops_vectorize(Ir *ir);

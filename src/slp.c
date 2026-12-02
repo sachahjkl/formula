@@ -49,41 +49,13 @@ typedef struct Pairing {
     u32 root_count;
 } Pairing;
 
-// The address of a load or a store: base, index, scale, displacement, width.
-typedef struct Pair_Address {
-    u32 base;
-    u32 index;
-    u32 scale;
-    i64 displacement;
-    u64 width;
-} Pair_Address;
-
-// By a pointer: a struct of more than 16 bytes is no return value
-// (bootstrap.md, "The C of the compiler").
-static void pair_address(Ir *ir, u32 v, Pair_Address *out) {
-    Pair_Address result;
-    result.base = operand(ir, ir->a[v]);
-    result.index = ir->c[v] == IR_NO_VALUE ? IR_NO_VALUE : operand(ir, ir->c[v]);
-    result.scale = ir->b2[v] >> ADDRESS_SCALE_SHIFT;
-    result.displacement = ir->constants[v];
-    Ir_Type type = ir->ops[v] == IR_LOAD ? (Ir_Type)ir->types[v] : (Ir_Type)ir->types[operand(ir, ir->b[v])];
-    result.width = ir_size(type);
-    *out = result;
-}
-
 // Two accesses that never meet: the same base and index, apart; or two slots.
 static bool pair_disjoint(Ir *ir, u32 x, u32 y) {
-    Pair_Address p;
-    Pair_Address q;
-    pair_address(ir, x, &p);
-    pair_address(ir, y, &q);
-    bool result = false;
-    if (p.base == q.base && p.index == q.index && p.scale == q.scale) {
-        result = p.displacement + (i64)p.width <= q.displacement || q.displacement + (i64)q.width <= p.displacement;
-    } else if (p.base != q.base && p.base < ir->count && q.base < ir->count && ir->ops[p.base] == IR_SLOT && ir->ops[q.base] == IR_SLOT) {
-        result = true;
-    }
-    return result;
+    Ir_Access p;
+    Ir_Access q;
+    ir_access_of(ir, x, &p);
+    ir_access_of(ir, y, &q);
+    return ir_access_apart(ir, &p, &q);
 }
 
 // Whether the access at one end of a range of the block can move to its
@@ -102,7 +74,7 @@ static bool pair_movable(Pairing *p, u32 access, u32 from, u32 to) {
             if (ir->ops[access] == IR_STORE && !pair_disjoint(ir, access, w)) result = false;
         } else if (op == IR_STORE && !(ir->b2[w] & STORE_VOLATILE)) {
             if (!pair_disjoint(ir, access, w)) result = false;
-        } else if (has_effect(op) || op == IR_LOAD) {
+        } else if (ir_has_effect(ir, w) || op == IR_LOAD) {
             result = false;
         }
     }
@@ -137,18 +109,18 @@ static u32 pair_node(Pairing *p, u32 v0, u32 v1, u32 depth) {
         if (v0 == v1) {
             n->kind = PAIR_BROADCAST;
         } else if (inside && op == IR_LOAD && ir->ops[v1] == IR_LOAD && !(ir->b2[v0] & LOAD_VOLATILE) && !(ir->b2[v1] & LOAD_VOLATILE)) {
-            Pair_Address a0;
-            Pair_Address a1;
-            pair_address(ir, v0, &a0);
-            pair_address(ir, v1, &a1);
+            Ir_Access a0;
+            Ir_Access a1;
+            ir_access_of(ir, v0, &a0);
+            ir_access_of(ir, v1, &a1);
             bool adjacent = a0.base == a1.base && a0.index == a1.index && a0.scale == a1.scale && a1.displacement == a0.displacement + 8;
             // The vector load sits at the earlier of the two: the later one moves up to it.
             u32 early = p->position[v0] < p->position[v1] ? v0 : v1;
             u32 late = early == v0 ? v1 : v0;
             if (adjacent && pair_movable(p, late, p->position[late] - 1, p->position[early] - 1)) n->kind = PAIR_LOAD;
         } else if (inside && pair_like_op(op) && ir->ops[v1] == op && depth < PAIR_DEPTH_MOST) {
-            u32 a = pair_node(p, operand(ir, ir->a[v0]), operand(ir, ir->a[v1]), depth + 1);
-            u32 b = a == IR_NO_VALUE ? IR_NO_VALUE : pair_node(p, operand(ir, ir->b[v0]), operand(ir, ir->b[v1]), depth + 1);
+            u32 a = pair_node(p, ir_operand(ir, ir->a[v0]), ir_operand(ir, ir->a[v1]), depth + 1);
+            u32 b = a == IR_NO_VALUE ? IR_NO_VALUE : pair_node(p, ir_operand(ir, ir->b[v0]), ir_operand(ir, ir->b[v1]), depth + 1);
             n = &p->nodes[result];
             if (a != IR_NO_VALUE && b != IR_NO_VALUE) {
                 n->kind = PAIR_OP;
@@ -322,7 +294,7 @@ static i32 pair_profit(Pairing *p) {
 }
 
 static u32 pair_emit_value(Ir *ir, U32_Array *out, Arena *scratch, u32 block, Ir_Op op, Ir_Type type, u32 a, u32 b, u32 c, u8 b2) {
-    u32 result = value_append(ir, op, type, block);
+    u32 result = ir_value_new(ir, op, type, block);
     ir->a[result] = a;
     ir->b[result] = b;
     ir->c[result] = c;
@@ -362,24 +334,24 @@ static void pair_roots_find(Pairing *p) {
     for (u32 k = 0; k < list->count; k++) stores += ir->ops[list->items[k]] == IR_STORE;
     for (u32 k = 0; k < list->count && p->root_count < PAIR_ROOTS_MOST; k++) {
         u32 v = list->items[k];
-        if (ir->ops[v] == IR_STORE && !(ir->b2[v] & STORE_VOLATILE) && stores <= PAIR_STORES_MOST && ir->types[operand(ir, ir->b[v])] == IR_F64) {
-            Pair_Address a0;
-            pair_address(ir, v, &a0);
+        if (ir->ops[v] == IR_STORE && !(ir->b2[v] & STORE_VOLATILE) && stores <= PAIR_STORES_MOST && ir->types[ir_operand(ir, ir->b[v])] == IR_F64) {
+            Ir_Access a0;
+            ir_access_of(ir, v, &a0);
             bool rooted = false;
             for (u32 r = 0; r < p->root_count; r++) rooted = rooted || p->roots[r].first == v || p->roots[r].second == v;
             for (u32 j = 0; j < list->count && !rooted; j++) {
                 u32 w = list->items[j];
-                if (w == v || ir->ops[w] != IR_STORE || (ir->b2[w] & STORE_VOLATILE) || ir->types[operand(ir, ir->b[w])] != IR_F64) continue;
+                if (w == v || ir->ops[w] != IR_STORE || (ir->b2[w] & STORE_VOLATILE) || ir->types[ir_operand(ir, ir->b[w])] != IR_F64) continue;
                 bool taken = false;
                 for (u32 r = 0; r < p->root_count; r++) taken = taken || p->roots[r].first == w || p->roots[r].second == w;
                 if (taken) continue;
-                Pair_Address a1;
-                pair_address(ir, w, &a1);
+                Ir_Access a1;
+                ir_access_of(ir, w, &a1);
                 bool adjacent = a0.base == a1.base && a0.index == a1.index && a0.scale == a1.scale && a1.displacement == a0.displacement + 8;
                 u32 early = k < j ? v : w;
                 u32 late = k < j ? w : v;
                 if (!adjacent || !pair_movable(p, early, p->position[early] - 1, p->position[late] - 1)) continue;
-                u32 child = pair_node(p, operand(ir, ir->b[v]), operand(ir, ir->b[w]), 0);
+                u32 child = pair_node(p, ir_operand(ir, ir->b[v]), ir_operand(ir, ir->b[w]), 0);
                 if (child == IR_NO_VALUE || p->root_count == PAIR_ROOTS_MOST) continue;
                 Pair_Root *root = &p->roots[p->root_count++];
                 root->kind = PAIR_ROOT_STORE;
@@ -391,8 +363,8 @@ static void pair_roots_find(Pairing *p) {
                 rooted = true;
             }
         } else if (ir->ops[v] == IR_ADD && ir->types[v] == IR_F64) {
-            u32 x0 = operand(ir, ir->a[v]);
-            u32 x1 = operand(ir, ir->b[v]);
+            u32 x0 = ir_operand(ir, ir->a[v]);
+            u32 x1 = ir_operand(ir, ir->b[v]);
             bool like = x0 != x1 && x0 < p->count && x1 < p->count && p->position[x0] != 0 && p->position[x1] != 0 && pair_like_op((Ir_Op)ir->ops[x0]) && ir->ops[x1] == ir->ops[x0];
             u32 child = like ? pair_node(p, x0, x1, 0) : IR_NO_VALUE;
             if (child != IR_NO_VALUE) {
@@ -463,8 +435,8 @@ static void pair_block(Pairing *p, Arena *scratch) {
                         if (early_of[i] != v) continue;
                         Pair_Node *n = &p->nodes[i];
                         u32 lane0 = n->lanes[0];
-                        u32 idx = ir->c[lane0] == IR_NO_VALUE ? IR_NO_VALUE : operand(ir, ir->c[lane0]);
-                        u32 load = pair_emit_value(ir, &out, scratch, p->block, IR_VECTOR_LOAD, IR_V128, operand(ir, ir->a[lane0]), IR_NO_VALUE, idx, (u8)(ir->b2[lane0] & ~LOAD_VOLATILE));
+                        u32 idx = ir->c[lane0] == IR_NO_VALUE ? IR_NO_VALUE : ir_operand(ir, ir->c[lane0]);
+                        u32 load = pair_emit_value(ir, &out, scratch, p->block, IR_VECTOR_LOAD, IR_V128, ir_operand(ir, ir->a[lane0]), IR_NO_VALUE, idx, (u8)(ir->b2[lane0] & ~LOAD_VOLATILE));
                         ir->constants[load] = ir->constants[lane0];
                         n->vector = load;
                     }
@@ -478,8 +450,8 @@ static void pair_block(Pairing *p, Arena *scratch) {
                     Pair_Root *root = &p->roots[root_index[v]];
                     u32 vector = pair_emit(p, &out, scratch, root->child);
                     u32 lane0 = root->lane_first == 0 ? root->first : root->second;
-                    u32 idx = ir->c[lane0] == IR_NO_VALUE ? IR_NO_VALUE : operand(ir, ir->c[lane0]);
-                    u32 store = pair_emit_value(ir, &out, scratch, p->block, IR_VECTOR_STORE, IR_VOID, operand(ir, ir->a[lane0]), vector, idx, (u8)(ir->b2[lane0] & ~STORE_VOLATILE));
+                    u32 idx = ir->c[lane0] == IR_NO_VALUE ? IR_NO_VALUE : ir_operand(ir, ir->c[lane0]);
+                    u32 store = pair_emit_value(ir, &out, scratch, p->block, IR_VECTOR_STORE, IR_VOID, ir_operand(ir, ir->a[lane0]), vector, idx, (u8)(ir->b2[lane0] & ~STORE_VOLATILE));
                     ir->constants[store] = ir->constants[lane0];
                     ir->ops[v] = IR_NOP;
                     ir->replacements[v] = IR_NO_VALUE;
@@ -521,17 +493,15 @@ void values_pair(Ir *ir) {
     p.uses = ARENA_PUSH_ARRAY(scratch.arena, u32, count + 1);
     p.covered = ARENA_PUSH_ARRAY(scratch.arena, u32, count + 1);
     p.scalar_used = ARENA_PUSH_ARRAY(scratch.arena, u8, count + 1);
-    u32 operands[512];
     bool any_f64 = false;
     for (u32 block = 0; block < ir->block_count; block++) {
         U32_Array *list = &ir->block_instructions[block];
         for (u32 k = 0; k < list->count; k++) {
             u32 v = list->items[k];
             if (ir->types[v] == IR_F64) any_f64 = true;
-            u32 n = operands_of(ir, v, operands, 512);
-            for (u32 i = 0; i < n; i++) {
-                if (operands[i] < count) p.uses[operands[i]]++;
-            }
+            IR_FOR_EACH_OPERAND(ir, v, x, {
+                if (x < count) p.uses[x]++;
+            });
         }
     }
     u32 blocks = ir->block_count;

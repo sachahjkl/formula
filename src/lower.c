@@ -69,12 +69,6 @@ static u32 slot_new(Lowerer *l, u64 size, u32 align);
 static void store_to(Lowerer *l, u32 address, u32 value, u32 type);
 static u32 load_from(Lowerer *l, u32 address, u32 type);
 
-u32 ir_resolve(Ir *ir, u32 value) {
-    u32 result = value;
-    while (result != IR_NO_VALUE && ir->ops[result] == IR_NOP && ir->replacements[result] != IR_NO_VALUE) result = ir->replacements[result];
-    return result;
-}
-
 Ir_Type ir_type_of(Types *types, u32 type) {
     Ir_Type result = IR_VOID;
     switch ((Type_Kind)types->kinds[type]) {
@@ -187,20 +181,7 @@ static bool type_signed(Types *types, u32 type) {
     } while (0)
 
 static void values_grow(Lowerer *l) {
-    Ir *ir = l->ir;
-    // Small first sizes: each procedure starts again, and the zeroing of
-    // reused scratch memory is paid for each byte that a push takes.
-    u32 capacity = ir->capacity == 0 ? 64 : ir->capacity * 2;
-    GROW(l->arena, ir->ops, u8, ir->count, capacity);
-    GROW(l->arena, ir->types, u8, ir->count, capacity);
-    GROW(l->arena, ir->b2, u8, ir->count, capacity);
-    GROW(l->arena, ir->a, u32, ir->count, capacity);
-    GROW(l->arena, ir->b, u32, ir->count, capacity);
-    GROW(l->arena, ir->c, u32, ir->count, capacity);
-    GROW(l->arena, ir->constants, i64, ir->count, capacity);
-    GROW(l->arena, ir->blocks, u32, ir->count, capacity);
-    GROW(l->arena, ir->replacements, u32, ir->count, capacity);
-    ir->capacity = capacity;
+    ir_values_grow(l->ir, 1);
 }
 
 static void blocks_grow(Lowerer *l) {
@@ -5119,42 +5100,4 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir, Data_Piece *pi
         else emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
     }
     ir_resolve_operands(ir);
-}
-
-// Resolves the operands through the removed phis, and removes those phis.
-void ir_resolve_operands(Ir *ir) {
-    for (u32 v = 0; v < ir->count; v++) {
-        Ir_Op op = (Ir_Op)ir->ops[v];
-        if (op == IR_NOP || op == IR_CONSTANT || op == IR_SLOT || op == IR_DATA || op == IR_PROCEDURE || op == IR_PARAMETER || op == IR_JUMP || op == IR_TRAP) continue;
-        if (op == IR_HOST) {
-            u32 list = ir->c[v];
-            for (u32 i = 0; i < ir->extra.items[list]; i++) ir->extra.items[list + 1 + i] = ir_resolve(ir, ir->extra.items[list + 1 + i]);
-            continue;
-        }
-        if (op == IR_ZERO) {
-            ir->a[v] = ir_resolve(ir, ir->a[v]);
-            continue;
-        }
-        bool a_is_value = op != IR_CALL;
-        bool b_is_value = op != IR_BRANCH && op != IR_RESULT && op != IR_CALL && op != IR_RETURN;
-        if (a_is_value && ir->a[v] != IR_NO_VALUE) ir->a[v] = ir_resolve(ir, ir->a[v]);
-        if (b_is_value && ir->b[v] != IR_NO_VALUE) ir->b[v] = ir_resolve(ir, ir->b[v]);
-        if (op == IR_SELECT || op == IR_MOVE || ((op == IR_ATOMIC || op == IR_X86 || op == IR_LOAD || op == IR_STORE ||
-            op == IR_VECTOR || op == IR_VECTOR_LOAD || op == IR_VECTOR_STORE) && ir->c[v] != IR_NO_VALUE)) ir->c[v] = ir_resolve(ir, ir->c[v]);
-        if (op == IR_PHI || op == IR_CALL || op == IR_RETURN || op == IR_CALL_INDIRECT || op == IR_SYSCALL || op == IR_HOST) {
-            u32 list = ir->c[v];
-            if (list != IR_NO_VALUE) {
-                for (u32 i = 0; i < ir->extra.items[list]; i++) ir->extra.items[list + 1 + i] = ir_resolve(ir, ir->extra.items[list + 1 + i]);
-            }
-        }
-    }
-    // Remove the phis that were replaced from the lists of their blocks.
-    for (u32 b = 0; b < ir->block_count; b++) {
-        U32_Array *list = &ir->block_instructions[b];
-        u32 kept = 0;
-        for (u32 i = 0; i < list->count; i++) {
-            if (ir->ops[list->items[i]] != IR_NOP) list->items[kept++] = list->items[i];
-        }
-        list->count = kept;
-    }
 }

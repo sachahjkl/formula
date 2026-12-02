@@ -12,63 +12,6 @@
 // size: its own code then goes unused.
 #define INLINE_ONCE_SIZE_MOST 160
 
-static void values_room(Ir *ir, u32 count) {
-    if (ir->count + count > ir->capacity) {
-        u32 capacity = ir->capacity == 0 ? 64 : ir->capacity;
-        while (capacity < ir->count + count) capacity *= 2;
-        Arena *a = ir->arena;
-        u8 *ops = ARENA_PUSH_ARRAY_UNINITIALIZED(a, u8, capacity); memcpy(ops, ir->ops, ir->count); ir->ops = ops;
-        u8 *types = ARENA_PUSH_ARRAY_UNINITIALIZED(a, u8, capacity); memcpy(types, ir->types, ir->count); ir->types = types;
-        u8 *b2 = ARENA_PUSH_ARRAY_UNINITIALIZED(a, u8, capacity); memcpy(b2, ir->b2, ir->count); ir->b2 = b2;
-        u32 *va = ARENA_PUSH_ARRAY_UNINITIALIZED(a, u32, capacity); memcpy(va, ir->a, 4 * ir->count); ir->a = va;
-        u32 *vb = ARENA_PUSH_ARRAY_UNINITIALIZED(a, u32, capacity); memcpy(vb, ir->b, 4 * ir->count); ir->b = vb;
-        u32 *vc = ARENA_PUSH_ARRAY_UNINITIALIZED(a, u32, capacity); memcpy(vc, ir->c, 4 * ir->count); ir->c = vc;
-        i64 *constants = ARENA_PUSH_ARRAY_UNINITIALIZED(a, i64, capacity); memcpy(constants, ir->constants, 8 * ir->count); ir->constants = constants;
-        u32 *blocks = ARENA_PUSH_ARRAY_UNINITIALIZED(a, u32, capacity); memcpy(blocks, ir->blocks, 4 * ir->count); ir->blocks = blocks;
-        u32 *replacements = ARENA_PUSH_ARRAY_UNINITIALIZED(a, u32, capacity); memcpy(replacements, ir->replacements, 4 * ir->count); ir->replacements = replacements;
-        ir->capacity = capacity;
-    }
-}
-
-static u32 block_add(Ir *ir) {
-    if (ir->block_count == ir->block_capacity) {
-        u32 capacity = ir->block_capacity == 0 ? 16 : ir->block_capacity * 2;
-        U32_Array *instructions = ARENA_PUSH_ARRAY_UNINITIALIZED(ir->arena, U32_Array, capacity);
-        U32_Array *predecessors = ARENA_PUSH_ARRAY_UNINITIALIZED(ir->arena, U32_Array, capacity);
-        memcpy(instructions, ir->block_instructions, sizeof(U32_Array) * ir->block_count);
-        memcpy(predecessors, ir->block_predecessors, sizeof(U32_Array) * ir->block_count);
-        ir->block_instructions = instructions;
-        ir->block_predecessors = predecessors;
-        ir->block_capacity = capacity;
-    }
-    u32 result = ir->block_count++;
-    ir->block_instructions[result] = (U32_Array){0};
-    ir->block_predecessors[result] = (U32_Array){0};
-    return result;
-}
-
-static u32 list_add(Ir *ir, u32 count) {
-    u32 result = ir->extra.count;
-    u32_array_push(ir->arena, &ir->extra, count);
-    for (u32 i = 0; i < count; i++) u32_array_push(ir->arena, &ir->extra, IR_NO_VALUE);
-    return result;
-}
-
-// Which fields of an instruction are values, blocks or lists.
-static bool a_is_value(Ir_Op op) {
-    return op != IR_NOP && op != IR_CONSTANT && op != IR_PARAMETER && op != IR_SLOT && op != IR_DATA && op != IR_PROCEDURE &&
-           op != IR_CALL && op != IR_JUMP && op != IR_HOST;
-}
-
-static bool b_is_value(Ir_Op op) {
-    return op != IR_NOP && op != IR_CONSTANT && op != IR_PARAMETER && op != IR_SLOT && op != IR_DATA && op != IR_PROCEDURE &&
-           op != IR_BRANCH && op != IR_RESULT && op != IR_RETURN && op != IR_JUMP;
-}
-
-static bool c_is_list(Ir_Op op) {
-    return op == IR_PHI || op == IR_CALL || op == IR_RETURN || op == IR_CALL_INDIRECT || op == IR_SYSCALL || op == IR_HOST;
-}
-
 static u32 instruction_count(Ir *ir) {
     u32 result = 0;
     for (u32 b = 0; b < ir->block_count; b++) result += ir->block_instructions[b].count;
@@ -93,7 +36,7 @@ static bool inlinable(Ir *callee, bool once) {
 static void inline_at(Ir *ir, Ir *callee, u32 call, u32 block, u32 place, Arena *scratch) {
     u32 arguments = ir->c[call];
     // The block after the call: the instructions after it.
-    u32 after = block_add(ir);
+    u32 after = ir_block_add(ir);
     U32_Array *list = &ir->block_instructions[block];
     for (u32 k = place + 1; k < list->count; k++) {
         u32_array_push(ir->arena, &ir->block_instructions[after], list->items[k]);
@@ -102,16 +45,9 @@ static void inline_at(Ir *ir, Ir *callee, u32 call, u32 block, u32 place, Arena 
     list = &ir->block_instructions[block];
     list->count = place;
     // The successors of the block now come from the block after.
-    U32_Array *moved = &ir->block_instructions[after];
-    u32 last = moved->count > 0 ? moved->items[moved->count - 1] : IR_NO_VALUE;
-    u32 successors[2] = {IR_NO_VALUE, IR_NO_VALUE};
-    if (last != IR_NO_VALUE && ir->ops[last] == IR_JUMP) successors[0] = ir->a[last];
-    if (last != IR_NO_VALUE && ir->ops[last] == IR_BRANCH) {
-        successors[0] = ir->b[last];
-        successors[1] = ir->c[last] != ir->b[last] ? ir->c[last] : IR_NO_VALUE;
-    }
-    for (u32 i = 0; i < 2; i++) {
-        if (successors[i] == IR_NO_VALUE) continue;
+    u32 successors[2];
+    u32 successor_count = ir_successors(ir, after, successors);
+    for (u32 i = 0; i < successor_count; i++) {
         U32_Array *predecessors = &ir->block_predecessors[successors[i]];
         for (u32 p = 0; p < predecessors->count; p++) {
             if (predecessors->items[p] == block) predecessors->items[p] = after;
@@ -120,8 +56,8 @@ static void inline_at(Ir *ir, Ir *callee, u32 call, u32 block, u32 place, Arena 
     // The values and the blocks of the callee, then their fields.
     u32 *values = ARENA_PUSH_ARRAY(scratch, u32, callee->count + 1);
     u32 *blocks = ARENA_PUSH_ARRAY(scratch, u32, callee->block_count + 1);
-    for (u32 b = 0; b < callee->block_count; b++) blocks[b] = block_add(ir);
-    values_room(ir, callee->count + 1);
+    for (u32 b = 0; b < callee->block_count; b++) blocks[b] = ir_block_add(ir);
+    ir_values_grow(ir, callee->count + 1);
     for (u32 v = 0; v < callee->count; v++) {
         if (callee->ops[v] == IR_PARAMETER) {
             values[v] = ir->extra.items[arguments + 1 + callee->a[v]];
@@ -146,19 +82,17 @@ static void inline_at(Ir *ir, Ir *callee, u32 call, u32 block, u32 place, Arena 
     for (u32 v = 0; v < callee->count; v++) {
         if (callee->ops[v] == IR_PARAMETER) continue;
         u32 n = values[v];
-        Ir_Op op = (Ir_Op)callee->ops[v];
-        if (a_is_value(op) && callee->a[v] != IR_NO_VALUE) ir->a[n] = values[callee->a[v]];
-        if (op == IR_JUMP) ir->a[n] = blocks[callee->a[v]];
-        if (b_is_value(op) && callee->b[v] != IR_NO_VALUE) ir->b[n] = values[callee->b[v]];
-        if (op == IR_BRANCH) {
-            ir->b[n] = blocks[callee->b[v]];
-            ir->c[n] = blocks[callee->c[v]];
-        }
-        if ((op == IR_SELECT || op == IR_ATOMIC || op == IR_VECTOR || op == IR_MOVE || op == IR_X86) && callee->c[v] != IR_NO_VALUE) ir->c[n] = values[callee->c[v]];
-        if (c_is_list(op) && callee->c[v] != IR_NO_VALUE) {
+        const Ir_Op_Info *info = &ir_op_info[callee->ops[v]];
+        if (info->a == IR_FIELD_VALUE && callee->a[v] != IR_NO_VALUE) ir->a[n] = values[callee->a[v]];
+        else if (info->a == IR_FIELD_BLOCK) ir->a[n] = blocks[callee->a[v]];
+        if (info->b == IR_FIELD_VALUE && callee->b[v] != IR_NO_VALUE) ir->b[n] = values[callee->b[v]];
+        else if (info->b == IR_FIELD_BLOCK) ir->b[n] = blocks[callee->b[v]];
+        if (info->c == IR_FIELD_VALUE && callee->c[v] != IR_NO_VALUE) ir->c[n] = values[callee->c[v]];
+        else if (info->c == IR_FIELD_BLOCK) ir->c[n] = blocks[callee->c[v]];
+        else if (info->c == IR_FIELD_LIST && callee->c[v] != IR_NO_VALUE) {
             u32 from = callee->c[v];
             u32 count = callee->extra.items[from];
-            u32 to = list_add(ir, count);
+            u32 to = ir_list_add(ir, count);
             for (u32 i = 0; i < count; i++) ir->extra.items[to + 1 + i] = values[callee->extra.items[from + 1 + i]];
             ir->c[n] = to;
         }
@@ -188,17 +122,8 @@ static void inline_at(Ir *ir, Ir *callee, u32 call, u32 block, u32 place, Arena 
         for (u32 p = 0; p < predecessors->count; p++) u32_array_push(ir->arena, &ir->block_predecessors[nb], blocks[predecessors->items[p]]);
     }
     // The block of the call jumps to the entry of the copy.
-    values_room(ir, 1);
-    u32 jump = ir->count++;
-    ir->ops[jump] = IR_JUMP;
-    ir->types[jump] = IR_VOID;
-    ir->b2[jump] = 0;
-    ir->constants[jump] = 0;
+    u32 jump = ir_value_new(ir, IR_JUMP, IR_VOID, block);
     ir->a[jump] = blocks[0];
-    ir->b[jump] = IR_NO_VALUE;
-    ir->c[jump] = IR_NO_VALUE;
-    ir->blocks[jump] = block;
-    ir->replacements[jump] = IR_NO_VALUE;
     u32_array_push(ir->arena, &ir->block_instructions[block], jump);
     u32_array_push(ir->arena, &ir->block_predecessors[blocks[0]], block);
     // The results: the one value of the one return, or a phi of the returns.
@@ -207,24 +132,12 @@ static void inline_at(Ir *ir, Ir *callee, u32 call, u32 block, u32 place, Arena 
         if (returns == 1) {
             results[i] = ir->extra.items[return_lists[0] + 1 + i];
         } else if (returns > 1) {
-            values_room(ir, 1);
-            u32 phi = ir->count++;
-            u32 list = list_add(ir, returns);
-            for (u32 r = 0; r < returns; r++) ir->extra.items[list + 1 + r] = ir->extra.items[return_lists[r] + 1 + i];
-            ir->ops[phi] = IR_PHI;
-            ir->types[phi] = ir->types[ir->extra.items[list + 1]];
-            ir->b2[phi] = 0;
-            ir->constants[phi] = 0;
-            ir->a[phi] = IR_NO_VALUE;
-            ir->b[phi] = IR_NO_VALUE;
-            ir->c[phi] = list;
-            ir->blocks[phi] = after;
-            ir->replacements[phi] = IR_NO_VALUE;
-            // The phis come first in their block.
-            U32_Array *after_list = &ir->block_instructions[after];
-            u32_array_push(ir->arena, after_list, phi);
-            for (u32 k = after_list->count - 1; k > 0; k--) after_list->items[k] = after_list->items[k - 1];
-            after_list->items[0] = phi;
+            u32 phi = ir_value_new(ir, IR_PHI, IR_VOID, after);
+            u32 phi_list = ir_list_add(ir, returns);
+            for (u32 r = 0; r < returns; r++) ir->extra.items[phi_list + 1 + r] = ir->extra.items[return_lists[r] + 1 + i];
+            ir->types[phi] = ir->types[ir->extra.items[phi_list + 1]];
+            ir->c[phi] = phi_list;
+            ir_insert_before(ir, after, 0, phi);
             results[i] = phi;
         }
     }
@@ -292,11 +205,19 @@ void optimize_release(Ir *ir, Program *program, u32 procedure, Arena *arena, Dat
     optimize_before_inlining(ir);
     inline_calls(ir, program, procedure, arena, piece);
     optimize(ir);
-    values_number(ir, program);
+    // Compute dominators, natural loops, and pure parameter loads once and
+    // share them across the CFG-preserving passes.
+    Temp scratch = scratch_begin(&arena, 1);
+    Ir_Cfg cfg;
+    bool have_cfg = ir->block_count > 0 && ir->block_count <= IR_CFG_BLOCKS_MOST;
+    if (have_cfg) ir_cfg_compute(ir, scratch.arena, &cfg);
+    u8 *pure_loads = have_cfg ? pure_loads_find(ir, program, scratch.arena) : NULL;
+    values_number_with(ir, program, have_cfg ? &cfg : NULL, pure_loads);
     rotations_fold(ir);
     addresses_fold(ir);
-    loads_forward(ir, program);
-    invariants_hoist(ir, program);
+    loads_forward_with(ir, program, have_cfg ? &cfg : NULL);
+    invariants_hoist_with(ir, program, have_cfg ? &cfg : NULL, pure_loads);
+    scratch_end(scratch);
     loops_vectorize(ir);
     values_pair(ir);
     constants_hoist(ir);

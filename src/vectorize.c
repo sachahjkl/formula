@@ -110,8 +110,8 @@ static bool lane_operand(Ir *ir, Vector_Loop *loop, u32 value) {
 // constant addend joins the displacement.
 static bool lane_access(Ir *ir, Vector_Loop *loop, u32 v, Ir_Type type, bool store) {
     bool result = loop->access_count < VECTOR_ACCESSES_MOST && lane_fits(loop, type) && ir->c[v] != IR_NO_VALUE;
-    u32 base = operand(ir, ir->a[v]);
-    u32 index = result ? operand(ir, ir->c[v]) : IR_NO_VALUE;
+    u32 base = ir_operand(ir, ir->a[v]);
+    u32 index = result ? ir_operand(ir, ir->c[v]) : IR_NO_VALUE;
     u32 scale = ir->b2[v] >> ADDRESS_SCALE_SHIFT;
     if (result) result = (1u << scale) == loop->lane_size && lane_invariant(ir, loop, base);
     if (result) result = index == loop->counter || lane_kind(loop, index) == LANE_INDEX || lane_kind(loop, index) == LANE_STEP;
@@ -123,10 +123,10 @@ static bool lane_access(Ir *ir, Vector_Loop *loop, u32 v, Ir_Type type, bool sto
         access->displacement = ir->constants[v];
         access->store = store;
         if (index != loop->counter) {
-            u32 x = operand(ir, ir->a[index]);
-            access->addend = x == loop->counter ? operand(ir, ir->b[index]) : x;
+            u32 x = ir_operand(ir, ir->a[index]);
+            access->addend = x == loop->counter ? ir_operand(ir, ir->b[index]) : x;
         }
-        if (is_constant(ir, access->addend)) {
+        if (ir_is_constant(ir, access->addend)) {
             i64 addend_value = ir->constants[access->addend];
             if (addend_value >= -0x1000000LL && addend_value <= 0x1000000LL) {
                 i64 moved = addend_value * (i64)loop->lane_size;
@@ -159,13 +159,13 @@ static bool loop_match(Ir *ir, u32 header, Vector_Loop *loop) {
     u32 compare = result ? items[1] : IR_NO_VALUE;
     u32 branch = result ? items[2] : IR_NO_VALUE;
     if (result) {
-        result = ir->types[phi] == IR_64 && ir->extra.items[ir->c[phi]] == 2 && operand(ir, ir->a[compare]) == phi &&
-                 operand(ir, ir->a[branch]) == compare;
+        result = ir->types[phi] == IR_64 && ir->extra.items[ir->c[phi]] == 2 && ir_operand(ir, ir->a[compare]) == phi &&
+                 ir_operand(ir, ir->a[branch]) == compare;
     }
     u32 body = result ? ir->b[branch] : IR_NO_VALUE;
     if (result) result = body != header && ir->c[branch] != header && ir->c[branch] != body && ir->block_predecessors[body].count == 1;
     if (result) {
-        u32 last = terminator(ir, body);
+        u32 last = ir_terminator(ir, body);
         result = last != IR_NO_VALUE && ir->ops[last] == IR_JUMP && ir->a[last] == header;
     }
     U32_Array *predecessors = &ir->block_predecessors[header];
@@ -179,7 +179,7 @@ static bool loop_match(Ir *ir, u32 header, Vector_Loop *loop) {
     }
     if (result) result = outside != IR_NO_VALUE && outside != header && predecessors->items[1 - outside_index] == body;
     if (result) {
-        u32 last = terminator(ir, outside);
+        u32 last = ir_terminator(ir, outside);
         result = last != IR_NO_VALUE && ir->ops[last] == IR_JUMP && ir->a[last] == header;
     }
     U32_Array *body_list = result ? &ir->block_instructions[body] : NULL;
@@ -188,8 +188,8 @@ static bool loop_match(Ir *ir, u32 header, Vector_Loop *loop) {
         loop->body = body;
         loop->preheader = outside;
         loop->counter = phi;
-        loop->start = operand(ir, ir->extra.items[ir->c[phi] + 1 + outside_index]);
-        loop->limit = operand(ir, ir->b[compare]);
+        loop->start = ir_operand(ir, ir->extra.items[ir->c[phi] + 1 + outside_index]);
+        loop->limit = ir_operand(ir, ir->b[compare]);
         loop->limit_signed = ir->b2[compare];
         loop->lane_size = 0;
         loop->invariant_count = 0;
@@ -200,9 +200,9 @@ static bool loop_match(Ir *ir, u32 header, Vector_Loop *loop) {
         loop->kinds[branch] = LANE_HEADER;
         for (u32 k = 0; k < body_list->count; k++) loop->kinds[body_list->items[k]] = LANE_OTHER;
         result = lane_invariant(ir, loop, loop->start) && lane_invariant(ir, loop, loop->limit);
-        u32 step = operand(ir, ir->extra.items[ir->c[phi] + 1 + (1 - outside_index)]);
+        u32 step = ir_operand(ir, ir->extra.items[ir->c[phi] + 1 + (1 - outside_index)]);
         result = result && step < loop->kind_count && ir->ops[step] == IR_ADD && loop->kinds[step] == LANE_OTHER && ir->types[step] == IR_64 &&
-                 operand(ir, ir->a[step]) == phi && is_constant(ir, operand(ir, ir->b[step])) && ir->constants[operand(ir, ir->b[step])] == 1;
+                 ir_operand(ir, ir->a[step]) == phi && ir_is_constant(ir, ir_operand(ir, ir->b[step])) && ir->constants[ir_operand(ir, ir->b[step])] == 1;
         if (result) loop->kinds[step] = LANE_STEP;
     }
     // The body, in order: each value it reads is classified before it.
@@ -219,21 +219,21 @@ static bool loop_match(Ir *ir, u32 header, Vector_Loop *loop) {
             result = (ir->b2[v] & LOAD_VOLATILE) == 0 && lane_access(ir, loop, v, type, false);
             loop->kinds[v] = LANE_VECTOR;
         } else if (op == IR_STORE) {
-            u32 value = operand(ir, ir->b[v]);
+            u32 value = ir_operand(ir, ir->b[v]);
             result = (ir->b2[v] & STORE_VOLATILE) == 0 && lane_operand(ir, loop, value) && lane_access(ir, loop, v, (Ir_Type)ir->types[value], true);
             stores = true;
         } else if (op == IR_BOUNDS) {
-            u32 length = operand(ir, ir->b[v]);
-            result = operand(ir, ir->a[v]) == loop->counter && lane_invariant(ir, loop, length) && loop->length_count < VECTOR_BOUNDS_MOST;
+            u32 length = ir_operand(ir, ir->b[v]);
+            result = ir_operand(ir, ir->a[v]) == loop->counter && lane_invariant(ir, loop, length) && loop->length_count < VECTOR_BOUNDS_MOST;
             if (result) loop->lengths[loop->length_count++] = length;
-        } else if (op == IR_ADD && type == IR_64 && (operand(ir, ir->a[v]) == loop->counter || operand(ir, ir->b[v]) == loop->counter)) {
-            u32 other = operand(ir, ir->a[v]) == loop->counter ? operand(ir, ir->b[v]) : operand(ir, ir->a[v]);
+        } else if (op == IR_ADD && type == IR_64 && (ir_operand(ir, ir->a[v]) == loop->counter || ir_operand(ir, ir->b[v]) == loop->counter)) {
+            u32 other = ir_operand(ir, ir->a[v]) == loop->counter ? ir_operand(ir, ir->b[v]) : ir_operand(ir, ir->a[v]);
             result = lane_invariant(ir, loop, other);
             loop->kinds[v] = LANE_INDEX;
         } else if (lane_vector_op(op, type, &operation)) {
-            result = lane_fits(loop, type) && lane_operand(ir, loop, operand(ir, ir->a[v])) && lane_operand(ir, loop, operand(ir, ir->b[v]));
+            result = lane_fits(loop, type) && lane_operand(ir, loop, ir_operand(ir, ir->a[v])) && lane_operand(ir, loop, ir_operand(ir, ir->b[v]));
             loop->kinds[v] = LANE_VECTOR;
-        } else if (!has_effect(op) && op != IR_PHI) {
+        } else if (!ir_has_effect(ir, v) && op != IR_PHI) {
             loop->kinds[v] = LANE_UNUSED;
         } else {
             result = false;
@@ -243,16 +243,13 @@ static bool loop_match(Ir *ir, u32 header, Vector_Loop *loop) {
     // no value of the body reads a value with no vector form.
     for (u32 k = 0; result && k < body_list->count; k++) {
         u32 v = body_list->items[k];
-        u32 operands[512];
-        u32 operand_count = operands_of(ir, v, operands, 512);
         bool address = ir->ops[v] == IR_LOAD || ir->ops[v] == IR_STORE;
-        u32 index = address ? operand(ir, ir->c[v]) : IR_NO_VALUE;
-        for (u32 i = 0; i < operand_count && result; i++) {
-            u32 x = operands[i];
+        u32 index = address ? ir_operand(ir, ir->c[v]) : IR_NO_VALUE;
+        IR_FOR_EACH_OPERAND(ir, v, x, {
             u8 kind = lane_kind(loop, x);
             if ((kind == LANE_INDEX || kind == LANE_STEP) && x != index) result = false;
             if (kind == LANE_UNUSED) result = false;
-        }
+        });
     }
     // The copies of the unrolled loop hold their vectors at once: fewer
     // copies for a body of many vectors, so they fit the 14 xmm registers.
@@ -300,17 +297,13 @@ static bool checks_plan(Vector_Loop *loop, u32 *pairs, u32 *pair_count) {
 
 // An instruction of the preheader, before its jump.
 static u32 preheader_emit(Ir *ir, u32 block, Ir_Op op, Ir_Type type, u32 a, u32 b, u32 c, u8 b2) {
-    u32 result = value_append(ir, op, type, block);
+    u32 result = ir_value_new(ir, op, type, block);
     ir->a[result] = a;
     ir->b[result] = b;
     ir->c[result] = c;
     ir->b2[result] = b2;
     U32_Array *list = &ir->block_instructions[block];
-    u32_array_push(ir->arena, list, result);
-    list = &ir->block_instructions[block];
-    u32 jump = list->items[list->count - 2];
-    list->items[list->count - 2] = result;
-    list->items[list->count - 1] = jump;
+    ir_insert_before(ir, block, list->count - 1, result);
     return result;
 }
 
@@ -320,13 +313,13 @@ static u32 preheader_emit(Ir *ir, u32 block, Ir_Op op, Ir_Type type, u32 a, u32 
 static u32 preheader_value(Ir *ir, u32 block, Ir_Op op, Ir_Type type, u32 a, u32 b, u32 c, u8 b2) {
     u32 result = IR_NO_VALUE;
     i64 folded;
-    bool a_constant = is_constant(ir, a);
-    bool b_constant = b != IR_NO_VALUE && is_constant(ir, b);
+    bool a_constant = ir_is_constant(ir, a);
+    bool b_constant = b != IR_NO_VALUE && ir_is_constant(ir, b);
     if (op == IR_SELECT && a_constant) {
         result = ir->constants[a] != 0 ? b : c;
     } else if (op != IR_SELECT && a_constant && b_constant &&
-               fold_binary(op, type, 64, b2 != 0, ir->constants[a], ir->constants[b], &folded)) {
-        result = constant_append(ir, type, canonical(type, folded));
+               ir_fold_binary(op, type, 64, b2 != 0, ir->constants[a], ir->constants[b], &folded)) {
+        result = ir_constant_new(ir, type, ir_canonical(type, folded));
     } else if (op == IR_ADD && a_constant && ir->constants[a] == 0) {
         result = b;
     } else if ((op == IR_ADD || op == IR_SUBTRACT) && b_constant && ir->constants[b] == 0) {
@@ -338,7 +331,7 @@ static u32 preheader_value(Ir *ir, u32 block, Ir_Op op, Ir_Type type, u32 a, u32
 }
 
 static u32 block_emit(Ir *ir, u32 block, Ir_Op op, Ir_Type type, u32 a, u32 b, u32 c, u8 b2) {
-    u32 result = value_append(ir, op, type, block);
+    u32 result = ir_value_new(ir, op, type, block);
     ir->a[result] = a;
     ir->b[result] = b;
     ir->c[result] = c;
@@ -356,7 +349,7 @@ static u32 access_start(Ir *ir, Vector_Loop *loop, u32 *starts, u32 i) {
     }
     if (starts[i] == IR_NO_VALUE && access->addend == IR_NO_VALUE) starts[i] = access->base;
     if (starts[i] == IR_NO_VALUE) {
-        u32 size = constant_append(ir, IR_64, loop->lane_size);
+        u32 size = ir_constant_new(ir, IR_64, loop->lane_size);
         u32 scaled = preheader_emit(ir, loop->preheader, IR_MULTIPLY, IR_64, access->addend, size, IR_NO_VALUE, 0);
         starts[i] = preheader_emit(ir, loop->preheader, IR_ADD, IR_64, access->base, scaled, IR_NO_VALUE, 0);
     }
@@ -410,7 +403,7 @@ static void vector_loop_emit(Ir *ir, Vector_Loop *loop, Vector_Emit *emit, u32 h
     u32_array_push(ir->arena, &ir->block_predecessors[header], entry);
     u32_array_push(ir->arena, &ir->block_predecessors[header], body);
     u32_array_push(ir->arena, &ir->block_predecessors[body], header);
-    u32 phi_list = list_add(ir, 2);
+    u32 phi_list = ir_list_add(ir, 2);
     u32 counter = block_emit(ir, header, IR_PHI, IR_64, IR_NO_VALUE, IR_NO_VALUE, phi_list, 0);
     u32 more = block_emit(ir, header, IR_NOT_EQUAL, IR_U8, counter, last, IR_NO_VALUE, 0);
     block_emit(ir, header, IR_BRANCH, IR_VOID, more, body, exit, 0);
@@ -425,7 +418,7 @@ static void vector_loop_emit(Ir *ir, Vector_Loop *loop, Vector_Emit *emit, u32 h
             if (op == IR_LOAD || op == IR_STORE) {
                 u32 i = access_of(loop, v);
                 u32 base = access_start(ir, loop, emit->starts, i);
-                u32 stored = operand(ir, ir->b[v]);
+                u32 stored = ir_operand(ir, ir->b[v]);
                 u32 value = IR_NO_VALUE;
                 if (op == IR_STORE) value = lane_vector(ir, loop, vectors, emit->broadcasts, &emit->broadcast_count, stored, (Ir_Type)ir->types[stored]);
                 u8 scale = (u8)(ir->b2[v] & ~LOAD_VOLATILE);
@@ -433,13 +426,13 @@ static void vector_loop_emit(Ir *ir, Vector_Loop *loop, Vector_Emit *emit, u32 h
                 ir->constants[access] = loop->accesses[i].displacement + 16 * (i64)copy;
                 if (op == IR_LOAD) vectors[v] = access;
             } else if (lane_kind(loop, v) == LANE_VECTOR && lane_vector_op(op, type, &operation)) {
-                u32 x = lane_vector(ir, loop, vectors, emit->broadcasts, &emit->broadcast_count, operand(ir, ir->a[v]), type);
-                u32 y = lane_vector(ir, loop, vectors, emit->broadcasts, &emit->broadcast_count, operand(ir, ir->b[v]), type);
+                u32 x = lane_vector(ir, loop, vectors, emit->broadcasts, &emit->broadcast_count, ir_operand(ir, ir->a[v]), type);
+                u32 y = lane_vector(ir, loop, vectors, emit->broadcasts, &emit->broadcast_count, ir_operand(ir, ir->b[v]), type);
                 vectors[v] = block_emit(ir, body, IR_VECTOR_VALUE, IR_V128, x, y, type, (u8)operation);
             }
         }
     }
-    u32 step_size = constant_append(ir, IR_64, lanes * copies);
+    u32 step_size = ir_constant_new(ir, IR_64, lanes * copies);
     u32 step = block_emit(ir, body, IR_ADD, IR_64, counter, step_size, IR_NO_VALUE, 0);
     block_emit(ir, body, IR_JUMP, IR_VOID, header, IR_NO_VALUE, IR_NO_VALUE, 0);
     ir->extra.items[phi_list + 1] = first;
@@ -450,10 +443,10 @@ static void vector_loop_emit(Ir *ir, Vector_Loop *loop, Vector_Emit *emit, u32 h
 // scalar loop when a turn holds width bytes of each: the same element, or
 // width bytes apart at least, so the bytes of one turn never meet.
 static u32 distance_apart(Ir *ir, u32 preheader, u32 distance, i64 width) {
-    u32 zero = constant_append(ir, IR_64, 0);
-    u32 below = constant_append(ir, IR_64, width - 1);
+    u32 zero = ir_constant_new(ir, IR_64, 0);
+    u32 below = ir_constant_new(ir, IR_64, width - 1);
     u32 shifted = preheader_value(ir, preheader, IR_ADD, IR_64, distance, below, IR_NO_VALUE, 0);
-    u32 span = constant_append(ir, IR_64, 2 * width - 2);
+    u32 span = ir_constant_new(ir, IR_64, 2 * width - 2);
     u32 far = preheader_value(ir, preheader, IR_GREATER, IR_U8, shifted, span, IR_NO_VALUE, 0);
     u32 same = preheader_value(ir, preheader, IR_EQUAL, IR_U8, distance, zero, IR_NO_VALUE, 0);
     return preheader_value(ir, preheader, IR_OR, IR_U8, far, same, IR_NO_VALUE, 0);
@@ -468,7 +461,7 @@ static void loop_rewrite(Ir *ir, Vector_Loop *loop, u32 *pairs, u32 pair_count, 
     u32 preheader = loop->preheader;
     // The count of turns, 0 when the loop runs none: the comparison of the
     // header, then the difference, exact in 64 bits when it holds.
-    u32 zero = constant_append(ir, IR_64, 0);
+    u32 zero = ir_constant_new(ir, IR_64, 0);
     u32 runs = preheader_value(ir, preheader, IR_LESS, IR_U8, loop->start, loop->limit, IR_NO_VALUE, loop->limit_signed);
     u32 difference = preheader_value(ir, preheader, IR_SUBTRACT, IR_64, loop->limit, loop->start, IR_NO_VALUE, 0);
     u32 count = preheader_value(ir, preheader, IR_SELECT, IR_64, runs, difference, zero, 0);
@@ -499,7 +492,7 @@ static void loop_rewrite(Ir *ir, Vector_Loop *loop, u32 *pairs, u32 pair_count, 
         u32 distance = preheader_value(ir, preheader, IR_SUBTRACT, IR_64, s_start, x_start, IR_NO_VALUE, 0);
         i64 apart_constant = loop->accesses[s].displacement - loop->accesses[x].displacement;
         if (apart_constant != 0) {
-            u32 displacement = constant_append(ir, IR_64, apart_constant);
+            u32 displacement = ir_constant_new(ir, IR_64, apart_constant);
             distance = preheader_value(ir, preheader, IR_ADD, IR_64, distance, displacement, IR_NO_VALUE, 0);
         }
         u32 apart = distance_apart(ir, preheader, distance, 16);
@@ -511,32 +504,32 @@ static void loop_rewrite(Ir *ir, Vector_Loop *loop, u32 *pairs, u32 pair_count, 
     }
     // A wide distance holds the narrow one, so the unrolled turns end
     // before the single ones.
-    u32 mask = constant_append(ir, IR_64, -(i64)lanes);
+    u32 mask = ir_constant_new(ir, IR_64, -(i64)lanes);
     u32 vector_count = preheader_value(ir, preheader, IR_AND, IR_64, count, mask, IR_NO_VALUE, 0);
     u32 end = preheader_value(ir, preheader, IR_ADD, IR_64, loop->start, vector_count, IR_NO_VALUE, 0);
     u32 wide_end = loop->start;
     if (copies > 1) {
-        u32 wide_mask = constant_append(ir, IR_64, -(i64)(lanes * copies));
+        u32 wide_mask = ir_constant_new(ir, IR_64, -(i64)(lanes * copies));
         u32 wide_vectors = preheader_value(ir, preheader, IR_AND, IR_64, wide_count, wide_mask, IR_NO_VALUE, 0);
         wide_end = preheader_value(ir, preheader, IR_ADD, IR_64, loop->start, wide_vectors, IR_NO_VALUE, 0);
     }
 
     emit.vectors = ARENA_PUSH_ARRAY(scratch, u32, (u64)loop->kind_count * copies + 1);
-    u32 jump = terminator(ir, preheader);
+    u32 jump = ir_terminator(ir, preheader);
     u32 entry = preheader;
     u32 vector_header = IR_NO_VALUE;
     if (copies > 1) {
-        u32 wide_header = block_add(ir);
-        u32 wide_body = block_add(ir);
-        vector_header = block_add(ir);
+        u32 wide_header = ir_block_add(ir);
+        u32 wide_body = ir_block_add(ir);
+        vector_header = ir_block_add(ir);
         ir->a[jump] = wide_header;
         vector_loop_emit(ir, loop, &emit, wide_header, wide_body, preheader, loop->start, wide_end, copies, vector_header);
         entry = wide_header;
     } else {
-        vector_header = block_add(ir);
+        vector_header = ir_block_add(ir);
         ir->a[jump] = vector_header;
     }
-    u32 vector_body = block_add(ir);
+    u32 vector_body = ir_block_add(ir);
     vector_loop_emit(ir, loop, &emit, vector_header, vector_body, entry, wide_end, end, 1, loop->header);
 
     // The scalar loop comes from the single vector header, at the end of the vector turns.
@@ -567,7 +560,7 @@ void loops_vectorize(Ir *ir) {
             for (u32 k = 0; k < list->count; k++) {
                 if (list->items[k] < loop.kind_count) loop.kinds[list->items[k]] = LANE_NONE;
             }
-            u32 last = terminator(ir, header);
+            u32 last = ir_terminator(ir, header);
             if (last != IR_NO_VALUE && ir->ops[last] == IR_BRANCH && ir->b[last] < ir->block_count) {
                 U32_Array *body_list = &ir->block_instructions[ir->b[last]];
                 for (u32 k = 0; k < body_list->count; k++) {

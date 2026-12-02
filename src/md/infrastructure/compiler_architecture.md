@@ -67,6 +67,7 @@ The compiler reads formula source and writes machine code for x86-64. In debug m
 - **One SSA form**, from the lowering to the selection of instructions. The interpreter of compile-time code runs it too.
 - **Built in SSA directly** by the algorithm of Braun et al. (2013, "Simple and Efficient Construction of Static Single Assignment Form"), with no pass over dominance frontiers.
 - **The layout:** one array of instructions for each procedure. An instruction has an opcode (`u8`), a type (`u8`, an index of a small table of machine types: `i8` to `i128`, `f32`, `f64`, vectors), and up to two operands as `u32` indexes. Calls and phi nodes keep their other operands in an extra array. Blocks are ranges of the array, with their predecessors in an extra array.
+- **One opcode table and one CFG analysis:** `src/ir.c` defines `ir_op_info[IR_OP_COUNT]` (opcode names, field kinds, and effect/result/call flags), `IR_FOR_EACH_OPERAND`, shared IR constructors, and decoded memory accesses (`Ir_Access`). `src/ir_cfg.c` computes reverse postorder, Cooper-Harvey-Kennedy dominators, and natural loops once into `Ir_Cfg`; value numbering, load forwarding, invariant motion, constant hoisting, block ordering, and register allocation all share it.
 - **Records do not live in values.** A local record is a stack slot. The optimisation "Scalar replacement" moves the fields that fit into values.
 
 ## The optimisations
@@ -92,6 +93,7 @@ Not in the set: vectorisation of other loops (reductions, conditions, strides, s
 
 ## The backend
 
+- **Four focused modules** sharing `src/x64_internal.h`: `src/x64_encode.c` (instruction encoding), `src/x64_abi.c` (SysV and Win64 `X64_Abi` descriptors, parallel moves, calls, prologues and epilogues), `src/x64_regalloc.c` (critical-edge splitting, loop-aware block ordering, liveness, and linear-scan allocation), and `src/x64_select.c` (instruction selection, jump tables, and parallel batch generation).
 - **Instruction selection by hand** for x86-64: a pass over each block that matches small trees of the SSA. It folds address forms (`base + index * scale + displacement`), compares into jumps, loads into the operand of an operation, and the zero extensions that the processor makes for free.
 - **Vectors**: SSE4.2 as the base, AVX2 when the options name it, AVX-512 when the options name it. The VEX form of each SSE instruction when AVX is on, so the code does not mix the two.
 - **The register allocator: linear scan on SSA**, after Wimmer and Franz (2010, "Linear Scan Register Allocation on SSA Form"): lifetime intervals from the order of the blocks, one location for each value. The debug form takes the first free register; the release form adds weights, hints, splitting at calls and holes at loops (below).
