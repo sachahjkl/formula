@@ -42,6 +42,8 @@ enum {
     ENTITY_REQUIRE_RESULTS = 2048, // @(require_results): a call uses its results
     ENTITY_RODATA = 4096,          // @(rodata): a variable of the file in constant data
     ENTITY_ALIAS = 8192,           // a field that using names: value_indexes holds the variable, constants the field
+    ENTITY_FORCE_INLINE = 16384,   // #force_inline on a procedure declaration
+    ENTITY_FORCE_NO_INLINE = 32768,// #force_no_inline on a procedure declaration
 };
 
 // The facts of the nodes of one procedure checked as an instance: one body
@@ -315,6 +317,9 @@ typedef struct Program {
     // from context_calls (a call inside a push_context is not there). NULL
     // until the code: the inlining copies a procedure called once.
     u32 *procedure_call_counts;
+    // Pre-lowered, optimized IR of small polymorphic instances that carry no
+    // piece-local data, so inline_calls can inline them safely on worker threads.
+    void **procedure_inlines;
 
     // The machine code of all procedures, one after the other.
     u8 *code;

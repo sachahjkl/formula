@@ -141,6 +141,8 @@ typedef enum Vector_Op {
     VECTOR_OR,
     VECTOR_XOR,
     VECTOR_AND_NOT,
+    VECTOR_SHIFT_LEFT,
+    VECTOR_SHIFT_RIGHT,
 } Vector_Op;
 
 // The kinds of IR_ATOMIC. Each one but STORE gives the value before it.

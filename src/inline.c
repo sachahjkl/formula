@@ -8,6 +8,7 @@
 // procedure past 4 times its own count.
 #define INLINE_DEPTH_MOST 3
 #define INLINE_GROWTH_MOST 1024
+#define INLINE_FORCE_GROWTH_MOST 8192
 // A procedure called once in the program goes into its caller up to this
 // size: its own code then goes unused.
 #define INLINE_ONCE_SIZE_MOST 160
@@ -18,10 +19,12 @@ static u32 instruction_count(Ir *ir) {
     return result;
 }
 
-// Whether the callee can go into a caller: small, and with no change of the
-// context, whose register the caller does not keep.
-static bool inlinable(Ir *callee, bool once) {
-    bool result = instruction_count(callee) <= (once ? INLINE_ONCE_SIZE_MOST : INLINE_SIZE_MOST);
+// Whether the callee can go into a caller: small (or #force_inline / single
+// call site), not #force_no_inline, and with no change of the context, whose
+// register the caller does not keep.
+static bool inlinable(Ir *callee, bool once, bool force_inline, bool force_no_inline) {
+    u32 limit = (once || force_inline) ? INLINE_ONCE_SIZE_MOST : INLINE_SIZE_MOST;
+    bool result = !force_no_inline && instruction_count(callee) <= limit;
     for (u32 b = 0; b < callee->block_count && result; b++) {
         U32_Array *list = &callee->block_instructions[b];
         for (u32 k = 0; k < list->count && result; k++) {
@@ -163,17 +166,29 @@ void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Pi
     u32 first_count = ir->count;
     for (u32 depth = 0; depth < INLINE_DEPTH_MOST && start < end; depth++) {
         for (u32 call = start; call < end; call++) {
-            if (ir->ops[call] != IR_CALL || ir->count - first_count > growth_most) continue;
+            if (ir->ops[call] != IR_CALL) continue;
             u32 callee_procedure = ir->a[call];
-            // An instance of a polymorphic procedure is not copied: its lowering
-            // writes its snapshot into the facts of the nodes that all of its
-            // instances share, which one thread does at a time.
-            if (callee_procedure == procedure || program->procedure_imports[callee_procedure] || program->procedure_snapshots[callee_procedure] != NULL) continue;
-            Ir *callee = ARENA_PUSH_ARRAY(scratch.arena, Ir, 1);
-            lower(scratch.arena, program, callee_procedure, callee, piece);
-            optimize(callee);
-            bool once = program->procedure_call_counts != NULL && program->procedure_call_counts[callee_procedure] == 1;
-            if (!inlinable(callee, once)) continue;
+            // An instance of a polymorphic procedure cannot be lowered on a worker
+            // thread because snapshot loading mutates shared node facts; use the
+            // immutable IR pre-lowered in call_counts_compute when available.
+            if (callee_procedure == procedure || program->procedure_imports[callee_procedure]) continue;
+            u32 callee_entity = program->procedure_entities[callee_procedure];
+            u32 callee_flags = callee_entity != 0 ? program->entities.flags[callee_entity] : 0;
+            bool force_no_inline = (callee_flags & ENTITY_FORCE_NO_INLINE) != 0;
+            bool force_inline = (callee_flags & ENTITY_FORCE_INLINE) != 0;
+            u32 cap = force_inline ? INLINE_FORCE_GROWTH_MOST : growth_most;
+            if (force_no_inline || ir->count - first_count > cap) continue;
+            Ir *callee = NULL;
+            if (program->procedure_snapshots[callee_procedure] != NULL) {
+                if (program->procedure_inlines != NULL) callee = (Ir *)program->procedure_inlines[callee_procedure];
+                if (callee == NULL) continue;
+            } else {
+                callee = ARENA_PUSH_ARRAY(scratch.arena, Ir, 1);
+                lower(scratch.arena, program, callee_procedure, callee, piece);
+                optimize(callee);
+                bool once = program->procedure_call_counts != NULL && program->procedure_call_counts[callee_procedure] == 1;
+                if (!inlinable(callee, once, force_inline, force_no_inline)) continue;
+            }
             // The place of the call in its block.
             u32 block = ir->blocks[call];
             U32_Array *list = &ir->block_instructions[block];
@@ -199,6 +214,53 @@ void call_counts_compute(Program *program, Arena *arena) {
         if (callee < program->procedure_count) counts[callee]++;
     }
     program->procedure_call_counts = counts;
+    // Pre-lower inlinable polymorphic instances sequentially on the main thread
+    // so parallel workers can inline them without touching shared snapshots.
+    void **inlines = ARENA_PUSH_ARRAY(arena, void *, program->procedure_count + 1);
+    Arena piece_bytes;
+    Arena piece_lists;
+    bool have_pieces = arena_create(&piece_bytes, (u64)1 << 24) && arena_create(&piece_lists, (u64)1 << 22);
+    Arena *conflicts[1] = {arena};
+    for (u32 p = 0; p < program->procedure_count && have_pieces; p++) {
+        if (program->procedure_snapshots[p] == NULL || program->procedure_imports[p]) continue;
+        u32 entity = program->procedure_entities[p];
+        u32 flags = entity != 0 ? program->entities.flags[entity] : 0;
+        bool force_no_inline = (flags & ENTITY_FORCE_NO_INLINE) != 0;
+        bool force_inline = (flags & ENTITY_FORCE_INLINE) != 0;
+        if (force_no_inline) continue;
+        arena_reset(&piece_bytes);
+        arena_reset(&piece_lists);
+        Temp scratch = scratch_begin(conflicts, 1);
+        Data_Piece piece = {0};
+        piece.bytes = &piece_bytes;
+        piece.start = 0;
+        piece.lists = &piece_lists;
+        Ir *trial = ARENA_PUSH_ARRAY(scratch.arena, Ir, 1);
+        lower(scratch.arena, program, p, trial, &piece);
+        bool clean = piece.error_count == 0 && piece_bytes.used == 0;
+        if (clean) {
+            optimize(trial);
+            bool once = counts[p] == 1;
+            if (inlinable(trial, once, force_inline, force_no_inline)) {
+                arena_reset(&piece_bytes);
+                arena_reset(&piece_lists);
+                Data_Piece saved_piece = {0};
+                saved_piece.bytes = &piece_bytes;
+                saved_piece.start = 0;
+                saved_piece.lists = &piece_lists;
+                Ir *saved = ARENA_PUSH_ARRAY(arena, Ir, 1);
+                lower(arena, program, p, saved, &saved_piece);
+                optimize(saved);
+                inlines[p] = saved;
+            }
+        }
+        scratch_end(scratch);
+    }
+    if (have_pieces) {
+        arena_destroy(&piece_bytes);
+        arena_destroy(&piece_lists);
+    }
+    program->procedure_inlines = inlines;
 }
 
 void optimize_release(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece) {

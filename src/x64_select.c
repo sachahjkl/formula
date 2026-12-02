@@ -31,6 +31,29 @@ static void jump_if(Generator *g, u8 condition, u32 block) {
     x64_emit_u32(g->e, 0);
 }
 
+static void x64_vector_shift(Generator *g, u8 d, Ir_Type lane, Vector_Op operation, u32 count) {
+    Emitter *e = g->e;
+    bool right = operation == VECTOR_SHIFT_RIGHT;
+    bool is_signed = lane == IR_S16 || lane == IR_S32;
+    u32 size = lane == IR_S16 || lane == IR_U16 ? 0 : lane == IR_S32 || lane == IR_U32 ? 1 : 2;
+    if (g->ir->ops[count] == IR_CONSTANT) {
+        u64 raw = (u64)g->ir->constants[count];
+        u8 imm = raw >= 64 ? 64 : (u8)raw;
+        static const u8 imm_opcodes[] = {0x71, 0x72, 0x73};
+        u8 subcode = right ? (is_signed ? 4 : 2) : 6;
+        x64_sse_registers(e, 0x66, imm_opcodes[size], subcode, d);
+        x64_emit(e, imm);
+    } else {
+        static const u8 left_opcodes[] = {0xF1, 0xF2, 0xF3};
+        static const u8 right_unsigned[] = {0xD1, 0xD2, 0xD3};
+        static const u8 right_signed[] = {0xE1, 0xE2, 0xE2};
+        u8 opcode = right ? (is_signed ? right_signed[size] : right_unsigned[size]) : left_opcodes[size];
+        x64_load_value(g, RAX, count);
+        x64_move_to_xmm(e, 1, RAX);
+        x64_sse_registers(e, 0x66, opcode, d, 1);
+    }
+}
+
 // The instructions on floats: the operands in xmm0 and xmm1, the result in
 // its slot. Ordered comparisons are false for NaN, == is false and != true.
 static void emit_float(Generator *g, u32 v) {
@@ -741,18 +764,24 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         break;
     case IR_VECTOR_VALUE: {
         Vector_Op operation = (Vector_Op)ir->b2[v];
+        bool shift = operation == VECTOR_SHIFT_LEFT || operation == VECTOR_SHIFT_RIGHT;
         bool swap = operation == VECTOR_AND_NOT;
         u32 a = ir->a[v];
         u32 b = ir->b[v];
         u8 d = g->release && x64_is_xmm(g->locations[v].reg) ? (u8)(g->locations[v].reg - XMM0) : NO_REGISTER;
         bool commutes = operation == VECTOR_ADD || operation == VECTOR_MULTIPLY || operation == VECTOR_AND || operation == VECTOR_OR || operation == VECTOR_XOR;
-        bool b_in_d = d != NO_REGISTER && ir->ops[b] != IR_CONSTANT && g->locations[b].reg == XMM0 + d && a != b;
+        bool b_in_d = !shift && d != NO_REGISTER && ir->ops[b] != IR_CONSTANT && g->locations[b].reg == XMM0 + d && a != b;
         if (b_in_d && commutes) {
             a = ir->b[v];
             b = ir->a[v];
             b_in_d = false;
         }
-        if (d != NO_REGISTER && !swap && !b_in_d) {
+        if (shift) {
+            u8 target = d != NO_REGISTER ? d : 0;
+            x64_vector_load(g, target, a);
+            x64_vector_shift(g, target, (Ir_Type)ir->c[v], operation, b);
+            if (d == NO_REGISTER) x64_vector_to(g, g->locations[v], 0);
+        } else if (d != NO_REGISTER && !swap && !b_in_d) {
             u8 source = x64_vector_operand(g, b, 1);
             x64_vector_load(g, d, a);
             x64_sse_registers(e, x64_vector_prefix((Ir_Type)ir->c[v]), x64_vector_opcode((Ir_Type)ir->c[v], operation), d, source);
@@ -796,43 +825,124 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         break;
     }
     case IR_VECTOR_EXTRACT: {
+        u64 size = ir_size(type);
+        u32 lane = ir->c[v];
         if (g->release && type == IR_F64) {
             u8 d = x64_is_xmm(g->locations[v].reg) ? (u8)(g->locations[v].reg - XMM0) : 0;
             u8 source = x64_vector_operand(g, ir->a[v], 1);
             if (source != d) x64_move(e, (u8)(XMM0 + d), (u8)(XMM0 + source));
-            if (ir->c[v] == 1) x64_sse_registers(e, 0x66, 0x15, d, d);
+            if (lane == 1) x64_sse_registers(e, 0x66, 0x15, d, d);
             if (!x64_is_xmm(g->locations[v].reg)) x64_store_float(g, v, d);
             break;
         }
-        u64 size = ir_size(type);
-        x64_sse_memory_at(e, 0xF3, 0x7F, x64_vector_operand(g, ir->a[v], 0), RBP, g->vector_scratch);
-        x64_memory_move(e, true, (u32)size, RAX, RBP, g->vector_scratch + (i32)(ir->c[v] * size));
-        x64_canonical(e, RAX, size == 1 ? (type == IR_S8 ? IR_S8 : IR_U8) : size == 2 ? (type == IR_S16 ? IR_S16 : IR_U16) : type);
+        if (g->release && type == IR_F32) {
+            u8 d = x64_is_xmm(g->locations[v].reg) ? (u8)(g->locations[v].reg - XMM0) : 0;
+            u8 source = x64_vector_operand(g, ir->a[v], 1);
+            if (lane == 0) {
+                if (source != d) x64_move(e, (u8)(XMM0 + d), (u8)(XMM0 + source));
+            } else {
+                x64_sse_registers(e, 0x66, 0x70, d, source);
+                x64_emit(e, (u8)lane);
+            }
+            if (!x64_is_xmm(g->locations[v].reg)) x64_store_float(g, v, d);
+            break;
+        }
+        // Keep lane extraction in SSE2 registers to avoid store-forwarding stalls.
+        u8 source = x64_vector_operand(g, ir->a[v], 0);
+        if (size == 1) {
+            x64_sse_registers(e, 0x66, 0xC5, RAX, source); // pextrw eax, xmm, lane/2
+            x64_emit(e, (u8)(lane >> 1));
+            if ((lane & 1) != 0) { x64_emit(e, 0xC1); x64_emit(e, 0xE8); x64_emit(e, 8); } // shr eax, 8
+            x64_canonical(e, RAX, type);
+        } else if (size == 2) {
+            x64_sse_registers(e, 0x66, 0xC5, RAX, source); // pextrw eax, xmm, lane
+            x64_emit(e, (u8)lane);
+            if (type == IR_S16) x64_canonical(e, RAX, IR_S16);
+        } else if (size == 4) {
+            if (lane != 0) {
+                x64_sse_registers(e, 0x66, 0x70, 0, source); // pshufd xmm0, xmm, lane
+                x64_emit(e, (u8)lane);
+                source = 0;
+            }
+            x64_sse_registers(e, 0x66, 0x7E, source, RAX); // movd eax, xmm
+            if (type == IR_S32) x64_canonical(e, RAX, IR_S32);
+        } else {
+            if (lane == 1) {
+                x64_sse_registers(e, 0x66, 0x70, 0, source); // pshufd xmm0, xmm, 0xEE
+                x64_emit(e, 0xEE);
+                source = 0;
+            }
+            x64_move_from_xmm(e, RAX, source); // movq rax, xmm
+        }
         x64_store_value(g, v, RAX);
         break;
     }
     case IR_VECTOR_INSERT: {
         Ir_Type lane_type = (Ir_Type)ir->types[ir->b[v]];
         u64 size = ir_size(lane_type);
-        x64_sse_memory_at(e, 0xF3, 0x7F, x64_vector_operand(g, ir->a[v], 0), RBP, g->vector_scratch);
-        x64_load_value(g, RAX, ir->b[v]);
-        x64_memory_move(e, false, (u32)size, RAX, RBP, g->vector_scratch + (i32)(ir->c[v] * size));
-        x64_sse_memory_at(e, 0xF3, 0x6F, 0, RBP, g->vector_scratch);
-        x64_vector_to(g, g->locations[v], 0);
+        u32 lane = ir->c[v];
+        if (size == 1) {
+            x64_sse_memory_at(e, 0xF3, 0x7F, x64_vector_operand(g, ir->a[v], 0), RBP, g->vector_scratch);
+            x64_load_value(g, RAX, ir->b[v]);
+            x64_memory_move(e, false, 1, RAX, RBP, g->vector_scratch + (i32)lane);
+            x64_sse_memory_at(e, 0xF3, 0x6F, 0, RBP, g->vector_scratch);
+            x64_vector_to(g, g->locations[v], 0);
+            break;
+        }
+        // Load the scalar before overwriting d so an allocated float lane cannot alias d.
+        u8 d = x64_is_xmm(g->locations[v].reg) ? (u8)(g->locations[v].reg - XMM0) : 0;
+        if (size == 2) {
+            x64_load_value(g, RAX, ir->b[v]);
+            x64_vector_load(g, d, ir->a[v]);
+            x64_sse_registers(e, 0x66, 0xC4, d, RAX); // pinsrw xmm_d, eax, lane
+            x64_emit(e, (u8)lane);
+        } else if (size == 4) {
+            if (lane_type == IR_F32) {
+                x64_load_float(g, 1, ir->b[v]);
+                x64_sse_registers(e, 0x66, 0x7E, 1, RAX); // movd eax, xmm1
+            } else {
+                x64_load_value(g, RAX, ir->b[v]);
+            }
+            x64_vector_load(g, d, ir->a[v]);
+            x64_sse_registers(e, 0x66, 0xC4, d, RAX); // pinsrw xmm_d, eax, 2*lane
+            x64_emit(e, (u8)(lane * 2));
+            x64_emit(e, 0xC1); x64_emit(e, 0xE8); x64_emit(e, 16); // shr eax, 16
+            x64_sse_registers(e, 0x66, 0xC4, d, RAX); // pinsrw xmm_d, eax, 2*lane+1
+            x64_emit(e, (u8)(lane * 2 + 1));
+        } else {
+            if (lane_type == IR_F64) {
+                x64_load_float(g, 1, ir->b[v]);
+            } else {
+                x64_load_value(g, RAX, ir->b[v]);
+                x64_move_to_xmm(e, 1, RAX);
+            }
+            x64_vector_load(g, d, ir->a[v]);
+            if (lane == 0) x64_sse_registers(e, 0xF2, 0x10, d, 1); // movsd xmm_d, xmm1
+            else x64_sse_registers(e, 0, 0x16, d, 1);              // movlhps xmm_d, xmm1
+        }
+        x64_vector_to(g, g->locations[v], d);
         break;
     }
     case IR_VECTOR: {
         Vector_Op operation = (Vector_Op)ir->b2[v];
-        bool swap = operation == VECTOR_AND_NOT;
-        x64_load_value(g, RAX, swap ? ir->c[v] : ir->b[v]);
-        x64_load_value(g, RCX, swap ? ir->b[v] : ir->c[v]);
-        x64_sse_memory(e, 0xF3, 0x6F, 0, RAX);
-        x64_sse_memory(e, 0xF3, 0x6F, 1, RCX);
-        u8 prefix = x64_vector_prefix(type);
-        u8 opcode = x64_vector_opcode(type, operation);
-        x64_sse_registers(e, prefix, opcode, 0, 1);
-        x64_load_value(g, RAX, ir->a[v]);
-        x64_sse_memory(e, 0xF3, 0x7F, 0, RAX);
+        if (operation == VECTOR_SHIFT_LEFT || operation == VECTOR_SHIFT_RIGHT) {
+            x64_load_value(g, RAX, ir->b[v]);
+            x64_sse_memory(e, 0xF3, 0x6F, 0, RAX);
+            x64_vector_shift(g, 0, type, operation, ir->c[v]);
+            x64_load_value(g, RAX, ir->a[v]);
+            x64_sse_memory(e, 0xF3, 0x7F, 0, RAX);
+        } else {
+            bool swap = operation == VECTOR_AND_NOT;
+            x64_load_value(g, RAX, swap ? ir->c[v] : ir->b[v]);
+            x64_load_value(g, RCX, swap ? ir->b[v] : ir->c[v]);
+            x64_sse_memory(e, 0xF3, 0x6F, 0, RAX);
+            x64_sse_memory(e, 0xF3, 0x6F, 1, RCX);
+            u8 prefix = x64_vector_prefix(type);
+            u8 opcode = x64_vector_opcode(type, operation);
+            x64_sse_registers(e, prefix, opcode, 0, 1);
+            x64_load_value(g, RAX, ir->a[v]);
+            x64_sse_memory(e, 0xF3, 0x7F, 0, RAX);
+        }
         break;
     }
     case IR_MULTIPLY_HIGH: {

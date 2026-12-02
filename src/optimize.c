@@ -234,6 +234,38 @@ static bool fold(Ir *ir) {
                 ir->b[v] = IR_NO_VALUE;
                 ir->c[v] = IR_NO_VALUE;
                 changed = true;
+            } else if (op == IR_VECTOR_EXTRACT) {
+                // Forward an extract through a chain of inserts, a broadcast, or a zero vector.
+                u32 vec = a;
+                u32 lane = ir->c[v];
+                u64 size = ir_size(type);
+                while (vec != IR_NO_VALUE) {
+                    if (ir->ops[vec] == IR_VECTOR_INSERT) {
+                        u32 inserted = operand(ir, ir->b[vec]);
+                        if (ir_size((Ir_Type)ir->types[inserted]) != size) break;
+                        if (ir->c[vec] == lane) {
+                            if (ir->types[inserted] == (u8)type) {
+                                replace(ir, v, inserted);
+                                changed = true;
+                            }
+                            break;
+                        }
+                        vec = operand(ir, ir->a[vec]);
+                    } else if (ir->ops[vec] == IR_VECTOR_BROADCAST) {
+                        u32 scalar = operand(ir, ir->a[vec]);
+                        if (ir->types[scalar] == (u8)type) {
+                            replace(ir, v, scalar);
+                            changed = true;
+                        }
+                        break;
+                    } else if (ir->ops[vec] == IR_CONSTANT && !is_float(type)) {
+                        make_constant(ir, v, 0);
+                        changed = true;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
             } else if (op == IR_PHI) {
                 // A phi whose operands are one value, or itself.
                 u32 operands = ir->c[v];
@@ -946,9 +978,11 @@ static void slot_shapes_find(Ir *ir, Arena *arena, Slot_Shapes *s) {
             u32 v = list->items[k];
             Ir_Op op = (Ir_Op)ir->ops[v];
             u64 offset;
-            u32 slot = op == IR_LOAD || op == IR_STORE ? slot_base(ir, ir->a[v], &offset) : IR_NO_VALUE;
+            bool is_access = op == IR_LOAD || op == IR_STORE || op == IR_VECTOR_LOAD || op == IR_VECTOR_STORE;
+            u32 slot = is_access ? slot_base(ir, ir->a[v], &offset) : IR_NO_VALUE;
             if (slot == IR_NO_VALUE) continue;
-            Ir_Type type = op == IR_LOAD ? (Ir_Type)ir->types[v] : (Ir_Type)ir->types[operand(ir, ir->b[v])];
+            Ir_Type type = (op == IR_VECTOR_LOAD || op == IR_VECTOR_STORE) ? IR_V128 :
+                           op == IR_LOAD ? (Ir_Type)ir->types[v] : (Ir_Type)ir->types[operand(ir, ir->b[v])];
             u32 i = s->count++;
             s->offsets[i] = offset;
             s->types[i] = (u8)type;
@@ -964,7 +998,7 @@ static Ir_Type copy_piece_type(Slot_Shapes *s, u32 slot, u64 offset, u64 size) {
     Ir_Type result = IR_VOID;
     for (u32 i = s->first[slot]; i != 0 && result == IR_VOID; i = s->next[i - 1]) {
         Ir_Type type = (Ir_Type)s->types[i - 1];
-        if (s->offsets[i - 1] == offset && type != IR_V128 && ir_size(type) <= size && offset % ir_size(type) == 0) result = type;
+        if (s->offsets[i - 1] == offset && ir_size(type) <= size && offset % ir_size(type) == 0) result = type;
     }
     return result;
 }
@@ -1014,7 +1048,9 @@ static void copies_split(Ir *ir, Arena *scratch) {
                 if (type == IR_VOID && target_slot < shaped) type = copy_piece_type(&shapes, target_slot, target_offset + at, size - at);
                 if (type == IR_VOID) {
                     u64 left = size - at;
-                    type = left >= 8 && at % 8 == 0 ? IR_64 : left >= 4 && at % 4 == 0 ? IR_U32 : left >= 2 && at % 2 == 0 ? IR_U16 : IR_U8;
+                    bool aligned16 = (source_slot != IR_NO_VALUE && ir->b[source_slot] >= 16) || (target_slot != IR_NO_VALUE && ir->b[target_slot] >= 16);
+                    type = left >= 16 && at % 16 == 0 && aligned16 ? IR_V128 :
+                           left >= 8 && at % 8 == 0 ? IR_64 : left >= 4 && at % 4 == 0 ? IR_U32 : left >= 2 && at % 2 == 0 ? IR_U16 : IR_U8;
                 }
                 types[pieces] = type;
                 offsets[pieces] = at;
@@ -1038,7 +1074,7 @@ static void copies_split(Ir *ir, Arena *scratch) {
                     ir->b[from] = step;
                     rebuilt[count++] = from;
                 }
-                loaded[i] = value_append(ir, IR_LOAD, types[i], block);
+                loaded[i] = value_append(ir, types[i] == IR_V128 ? IR_VECTOR_LOAD : IR_LOAD, types[i], block);
                 ir->a[loaded[i]] = from;
                 rebuilt[count++] = loaded[i];
             }
@@ -1052,7 +1088,7 @@ static void copies_split(Ir *ir, Arena *scratch) {
                     ir->b[to] = step;
                     rebuilt[count++] = to;
                 }
-                u32 store = value_append(ir, IR_STORE, IR_VOID, block);
+                u32 store = value_append(ir, types[i] == IR_V128 ? IR_VECTOR_STORE : IR_STORE, IR_VOID, block);
                 ir->a[store] = to;
                 ir->b[store] = loaded[i];
                 rebuilt[count++] = store;
@@ -1397,8 +1433,10 @@ void vectors_promote(Ir *ir) {
         for (u32 k = 0; k < list->count; k++) {
             u32 v = list->items[k];
             if (ir->ops[v] == IR_VECTOR) {
+                Vector_Op vop = (Vector_Op)ir->b2[v];
+                bool shift = vop == VECTOR_SHIFT_LEFT || vop == VECTOR_SHIFT_RIGHT;
                 u32 left = vector_emit(ir, &out, scratch.arena, IR_VECTOR_LOAD, IR_V128, block, operand(ir, ir->b[v]), IR_NO_VALUE, IR_NO_VALUE, 0);
-                u32 right = vector_emit(ir, &out, scratch.arena, IR_VECTOR_LOAD, IR_V128, block, operand(ir, ir->c[v]), IR_NO_VALUE, IR_NO_VALUE, 0);
+                u32 right = shift ? operand(ir, ir->c[v]) : vector_emit(ir, &out, scratch.arena, IR_VECTOR_LOAD, IR_V128, block, operand(ir, ir->c[v]), IR_NO_VALUE, IR_NO_VALUE, 0);
                 u32 value = vector_emit(ir, &out, scratch.arena, IR_VECTOR_VALUE, IR_V128, block, left, right, ir->types[v], ir->b2[v]);
                 vector_emit(ir, &out, scratch.arena, IR_VECTOR_STORE, IR_VOID, block, operand(ir, ir->a[v]), value, IR_NO_VALUE, 0);
                 ir->ops[v] = IR_NOP;
@@ -1945,24 +1983,24 @@ static bool access_clobbers(Ir *ir, u32 w, const Ir_Access *key, const u8 *priva
     bool result = false;
     bool private_key = key->base < ir->count && private_slots[key->base];
     if (private_key) {
-        if (op == IR_STORE) {
+        if (op == IR_STORE || op == IR_VECTOR_STORE) {
             Ir_Access written;
             ir_access_of(ir, w, &written);
-            result = (ir->b2[w] & STORE_VOLATILE) != 0 || (written.base == key->base && !ir_access_apart(ir, &written, key));
-        } else if (op == IR_VECTOR_STORE) {
-            result = operand(ir, ir->a[w]) == key->base;
+            bool vol = op == IR_STORE && (ir->b2[w] & STORE_VOLATILE) != 0;
+            result = vol || (written.base == key->base && !ir_access_apart(ir, &written, key));
         } else if (op == IR_FENCE || op == IR_ATOMIC || (op == IR_LOAD && (ir->b2[w] & LOAD_VOLATILE))) {
             result = true;
         }
-    } else if (op == IR_STORE) {
+    } else if (op == IR_STORE || op == IR_VECTOR_STORE) {
         // A store to a private slot reaches no other memory; a volatile store
         // acts as a barrier.
         Ir_Access written;
         ir_access_of(ir, w, &written);
         bool private_store = written.base < ir->count && private_slots[written.base];
-        result = (ir->b2[w] & STORE_VOLATILE) != 0 || (!private_store && !ir_access_apart(ir, &written, key));
-    } else if (op == IR_LOAD) {
-        result = (ir->b2[w] & LOAD_VOLATILE) != 0;
+        bool vol = op == IR_STORE && (ir->b2[w] & STORE_VOLATILE) != 0;
+        result = vol || (!private_store && !ir_access_apart(ir, &written, key));
+    } else if (op == IR_LOAD || op == IR_VECTOR_LOAD) {
+        result = op == IR_LOAD && (ir->b2[w] & LOAD_VOLATILE) != 0;
     } else if (op == IR_BOUNDS || op == IR_JUMP || op == IR_BRANCH || op == IR_RETURN || op == IR_TRAP || op == IR_DIVIDE ||
                op == IR_REMAINDER || op == IR_PARAMETER) {
         result = false;
@@ -1994,7 +2032,8 @@ void loads_forward_with(Ir *ir, Program *program, const Ir_Cfg *cfg) {
             U32_Array *list = &ir->block_instructions[block];
             for (u32 k = 0; k < list->count; k++) {
                 u32 load = list->items[k];
-                if (ir->ops[load] != IR_LOAD || (ir->b2[load] & LOAD_VOLATILE)) continue;
+                bool is_load = (ir->ops[load] == IR_LOAD && !(ir->b2[load] & LOAD_VOLATILE)) || ir->ops[load] == IR_VECTOR_LOAD;
+                if (!is_load) continue;
                 Ir_Access key;
                 ir_access_of(ir, load, &key);
                 // Up the dominators: the latest access of the key, unless a
@@ -2010,7 +2049,8 @@ void loads_forward_with(Ir *ir, Program *program, const Ir_Cfg *cfg) {
                     for (u32 j = end; j > 0 && found == IR_NO_VALUE && !stopped; j--) {
                         u32 w = own->items[j - 1];
                         Ir_Op op = (Ir_Op)ir->ops[w];
-                        bool same = (op == IR_LOAD && !(ir->b2[w] & LOAD_VOLATILE)) || (op == IR_STORE && !(ir->b2[w] & STORE_VOLATILE));
+                        bool same = (op == IR_LOAD && !(ir->b2[w] & LOAD_VOLATILE)) || (op == IR_STORE && !(ir->b2[w] & STORE_VOLATILE)) ||
+                                    op == IR_VECTOR_LOAD || op == IR_VECTOR_STORE;
                         Ir_Access other;
                         if (same) ir_access_of(ir, w, &other);
                         if (same && ir_access_same(&other, &key)) {
@@ -2080,7 +2120,7 @@ void loads_forward_with(Ir *ir, Program *program, const Ir_Cfg *cfg) {
                     }
                 }
                 if (clean) {
-                    u32 value = ir->ops[found] == IR_LOAD ? found : operand(ir, ir->b[found]);
+                    u32 value = (ir->ops[found] == IR_LOAD || ir->ops[found] == IR_VECTOR_LOAD) ? found : operand(ir, ir->b[found]);
                     replace(ir, load, value);
                     any = true;
                 }

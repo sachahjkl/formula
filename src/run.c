@@ -916,19 +916,22 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
                 break;
             case IR_VECTOR: {
                 // The lanes one by one, as the scalar operations of the IR give them.
+                Vector_Op operation = (Vector_Op)ir->b2[v];
+                bool shift = operation == VECTOR_SHIFT_LEFT || operation == VECTOR_SHIFT_RIGHT;
                 u8 *to = memory_at(in, (u64)x, 16, true, procedure);
                 u8 *left = memory_at(in, (u64)y, 16, false, procedure);
-                u8 *right = memory_at(in, (u64)values[ir->c[v]], 16, false, procedure);
+                u8 *right = shift ? left : memory_at(in, (u64)values[ir->c[v]], 16, false, procedure);
+                u64 shift_count = shift ? (u64)values[ir->c[v]] : 0;
                 if (to != NULL && left != NULL && right != NULL) {
                     u64 size = type_size(type);
+                    u64 bits = size * 8;
                     u8 lanes[16];
                     for (u64 at = 0; at + size <= 16; at += size) {
                         u64 p = 0;
                         u64 q = 0;
                         memcpy(&p, left + at, size);
-                        memcpy(&q, right + at, size);
+                        if (!shift) memcpy(&q, right + at, size);
                         u64 r = 0;
-                        Vector_Op operation = (Vector_Op)ir->b2[v];
                         if (ir_type_is_float(type)) {
                             static const Ir_Op float_ops[] = {IR_ADD, IR_SUBTRACT, IR_MULTIPLY, IR_DIVIDE};
                             r = (u64)float_binary(float_ops[operation], type, (i64)p, (i64)q);
@@ -941,6 +944,15 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
                             case VECTOR_OR: r = p | q; break;
                             case VECTOR_XOR: r = p ^ q; break;
                             case VECTOR_AND_NOT: r = p & ~q; break;
+                            case VECTOR_SHIFT_LEFT: r = shift_count >= bits ? 0 : (p << shift_count); break;
+                            case VECTOR_SHIFT_RIGHT:
+                                if (type == IR_S16 || type == IR_S32) {
+                                    i64 sp = type == IR_S16 ? (i64)(i16)p : (i64)(i32)p;
+                                    r = (u64)(sp >> (shift_count >= bits ? bits - 1 : shift_count));
+                                } else {
+                                    r = shift_count >= bits ? 0 : (p >> shift_count);
+                                }
+                                break;
                             default: break;
                             }
                         }

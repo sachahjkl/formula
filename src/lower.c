@@ -1408,6 +1408,43 @@ static u32 lane_extreme(Lowerer *l, bool least, u32 element, u32 x, u32 y) {
     return result;
 }
 
+// If a vector expression broadcasts one scalar to all lanes (Four(c),
+// cast(Four)c, or a constant literal with equal lanes), returns that scalar
+// node so SSE2 uniform shifts can avoid per-lane lowering.
+static u32 uniform_vector_scalar(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Types *types = l->types;
+    u32 result = 0;
+    if (s->node_kinds[node] == NODE_CAST && s->token_kinds[s->node_tokens[node]] != TOKEN_TRANSMUTE) {
+        u32 inner = s->node_b[node];
+        if (types->kinds[program->node_types[inner]] != KIND_SIMD) result = inner;
+    } else if (s->node_kinds[node] == NODE_CALL && program->node_modes[s->node_a[node]] == MODE_TYPE && list_count(s, s->node_b[node]) == 1) {
+        u32 inner = list_items(s, s->node_b[node])[0];
+        if (types->kinds[program->node_types[inner]] != KIND_SIMD) result = inner;
+    } else if (s->node_kinds[node] == NODE_COMPOUND && types->kinds[program->node_types[node]] == KIND_SIMD) {
+        u32 list = s->node_b[node];
+        u32 count = list_count(s, list);
+        u32 vector = program->node_types[node];
+        if (count == types->counts[vector] && count > 0) {
+            u32 first = list_items(s, list)[0];
+            bool same = s->node_kinds[first] != NODE_FIELD_VALUE && program->node_modes[first] == MODE_CONSTANT &&
+                        program->constants.kinds[program->node_constants[first]] == CONSTANT_INTEGER;
+            u64 expected = same ? program->constants.integers[program->node_constants[first]].low : 0;
+            for (u32 i = 1; i < count && same; i++) {
+                u32 item = list_items(s, list)[i];
+                if (s->node_kinds[item] == NODE_FIELD_VALUE || program->node_modes[item] != MODE_CONSTANT ||
+                    program->constants.kinds[program->node_constants[item]] != CONSTANT_INTEGER ||
+                    program->constants.integers[program->node_constants[item]].low != expected) {
+                    same = false;
+                }
+            }
+            if (same) result = first;
+        }
+    }
+    return result;
+}
+
 static u32 lower_vector_intrinsic(Lowerer *l, u32 node, Builtin builtin) {
     Source *s = l->s;
     Types *types = l->types;
@@ -1426,6 +1463,18 @@ static u32 lower_vector_intrinsic(Lowerer *l, u32 node, Builtin builtin) {
     case BUILTIN_SIMD_AND: case BUILTIN_SIMD_OR: case BUILTIN_SIMD_XOR: case BUILTIN_SIMD_AND_NOT: case BUILTIN_SIMD_SHL: case BUILTIN_SIMD_SHR: {
         static const Token_Kind tokens[] = {TOKEN_PLUS, TOKEN_MINUS, TOKEN_STAR, TOKEN_SLASH, TOKEN_PERCENT, TOKEN_AND, TOKEN_OR,
                                             TOKEN_TILDE, TOKEN_AND_NOT, TOKEN_SHIFT_LEFT, TOKEN_SHIFT_RIGHT};
+        u32 shift_scalar = (builtin == BUILTIN_SIMD_SHL || builtin == BUILTIN_SIMD_SHR) ? uniform_vector_scalar(l, items[1]) : 0;
+        u64 lane_size = types->sizes[element];
+        bool sse_shift = shift_scalar != 0 && vector_in_sse(l, vector) && types->kinds[element] == KIND_INTEGER &&
+                         (lane_size == 2 || lane_size == 4 || (lane_size == 8 && (builtin == BUILTIN_SIMD_SHL || !type_signed(types, element))));
+        if (sse_shift) {
+            u32 shift = lower_expression(l, shift_scalar);
+            if (l->ir->types[shift] != IR_64) shift = emit(l, IR_CONVERT, IR_64, shift, IR_NO_VALUE, IR_NO_VALUE);
+            result = vector_new(l, vector);
+            u32 v = emit(l, IR_VECTOR, type, result, a, shift);
+            l->ir->b2[v] = (u8)(builtin == BUILTIN_SIMD_SHL ? VECTOR_SHIFT_LEFT : VECTOR_SHIFT_RIGHT);
+            break;
+        }
         u32 b = lower_expression(l, items[1]);
         u32 counts = program->node_types[items[1]];
         if (counts != vector) {

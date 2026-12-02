@@ -1166,6 +1166,8 @@ void resolve_entity(Checker *c, u32 entity) {
             while (inner != 0 && s->node_kinds[inner] == NODE_TAGGED &&
                    (text_equal(token_text(s, s->node_tokens[inner]), TEXT("force_inline")) ||
                     text_equal(token_text(s, s->node_tokens[inner]), TEXT("force_no_inline")))) {
+                if (text_equal(token_text(s, s->node_tokens[inner]), TEXT("force_inline"))) e->flags[entity] |= ENTITY_FORCE_INLINE;
+                else e->flags[entity] |= ENTITY_FORCE_NO_INLINE;
                 inner = s->node_a[inner];
             }
             Node_Kind kind = inner != 0 ? (Node_Kind)s->node_kinds[inner] : NODE_NONE;

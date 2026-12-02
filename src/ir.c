@@ -280,11 +280,21 @@ bool ir_has_effect(Ir *ir, u32 v) {
 
 void ir_access_of(Ir *ir, u32 v, Ir_Access *out) {
     Ir_Access result;
+    Ir_Op op = (Ir_Op)ir->ops[v];
     result.base = ir_operand(ir, ir->a[v]);
     result.index = ir->c[v] == IR_NO_VALUE ? IR_NO_VALUE : ir_operand(ir, ir->c[v]);
     result.scale = ir->b2[v] >> ADDRESS_SCALE_SHIFT;
     result.displacement = ir->constants[v];
-    result.type = ir->ops[v] == IR_LOAD ? ir->types[v] : ir->types[ir_operand(ir, ir->b[v])];
+    if (result.index == IR_NO_VALUE && result.base < ir->count && ir->ops[result.base] == IR_ADD) {
+        u32 a = ir_operand(ir, ir->a[result.base]);
+        u32 b = ir_operand(ir, ir->b[result.base]);
+        if (b < ir->count && ir->ops[b] == IR_CONSTANT) {
+            result.base = a;
+            result.displacement += ir->constants[b];
+        }
+    }
+    if (op == IR_VECTOR_LOAD || op == IR_VECTOR_STORE) result.type = IR_V128;
+    else result.type = op == IR_LOAD ? ir->types[v] : ir->types[ir_operand(ir, ir->b[v])];
     *out = result;
 }
 
