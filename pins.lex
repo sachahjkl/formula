@@ -1,8 +1,8 @@
 {
   modus = {
     address = "https://github.com/sachahjkl/modus",
-    commit = "0c0d0a8b8094885129d374e8e5c6e2bc56756703",
-    nix_archive_hash = "sha256-rzbACCGhbIYpV0renSV6ZQ0aOE+FWGdqJG7brov1dn4=",
-    tree = blake3:05da6c7b99d4c808f6bda101b6c03dc7898d72e566d30d949b5f0f1b0b4f4840,
+    commit = "b95bffe2976df63f8db318b7d155992afbf20bcd",
+    nix_archive_hash = "sha256-oYXgTni9OAIIU+dVjRuFPXMR/781UmzekdXDt7Ro6SU=",
+    tree = blake3:f4661c87cbc59cb7842c5f095ff07d6d94ade62b374fc3dfa0bab5306248644e,
   },
 }

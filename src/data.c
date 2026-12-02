@@ -107,7 +107,9 @@ static u32 constant_value(Program *program, u32 node) {
         result = constant_value(program, value);
     } else if (!scalar && s->node_kinds[node] == NODE_INDEX) {
         u32 base = constant_value(program, s->node_a[node]);
-        u64 wanted = k->integers[program->node_constants[s->node_b[node]]].low;
+        // The keys and the index of an enumerated array count from its least member.
+        u64 lowest = type_enumerated_lowest(&program->types, program->node_types[s->node_a[node]]);
+        u64 wanted = k->integers[program->node_constants[s->node_b[node]]].low - lowest;
         u32 found = 0;
         if (base != 0 && s->node_kinds[base] == NODE_COMPOUND) {
             u32 elements = s->node_b[base];
@@ -115,7 +117,7 @@ static u32 constant_value(Program *program, u32 node) {
             for (u32 i = 0; i < list_count(s, elements); i++) {
                 u32 item = list_items(s, elements)[i];
                 bool named = s->node_kinds[item] == NODE_FIELD_VALUE;
-                if (named) next = k->integers[program->node_constants[s->node_a[item]]].low;
+                if (named) next = k->integers[program->node_constants[s->node_a[item]]].low - lowest;
                 if (next == wanted) found = named ? s->node_b[item] : item;
                 next++;
             }
@@ -211,7 +213,8 @@ void data_write(Program *program, Section section, u64 offset, u32 type, u32 nod
                 u32 field = named ? program->node_entities[item] : types->field_firsts[type] + i;
                 data_write(program, section, offset + types->field_offsets[field], types->field_types[field], value);
             } else {
-                if (named) next = k->integers[program->node_constants[s->node_a[item]]].low;
+                // The key of an enumerated array counts from its least member.
+                if (named) next = k->integers[program->node_constants[s->node_a[item]]].low - type_enumerated_lowest(types, type);
                 u32 element = types->elements[type];
                 data_write(program, section, offset + next * types->sizes[element], element, value);
                 next++;

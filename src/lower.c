@@ -611,21 +611,6 @@ static u32 string_address(Lowerer *l, Text bytes, bool value) {
     return data_address(l, section, offset);
 }
 
-// The least member of the enumeration that indexes an array, or 0.
-static u64 enumerated_lowest(Types *types, u32 array_type) {
-    u64 result = 0;
-    u32 index_type = types->bases[array_type];
-    if (index_type != 0 && types->field_counts[index_type] > 0) {
-        u32 first = types->field_firsts[index_type];
-        Int128 least = types->field_values[first];
-        for (u32 m = 1; m < types->field_counts[index_type]; m++) {
-            if (int128_compare(types->field_values[first + m], least, true) < 0) least = types->field_values[first + m];
-        }
-        result = least.low;
-    }
-    return result;
-}
-
 static u32 slot_new(Lowerer *l, u64 size, u32 align) {
     return value_new(l, IR_SLOT, IR_64, (u32)(size == 0 ? 1 : size), align == 0 ? 1 : align, IR_NO_VALUE, 0);
 }
@@ -2436,9 +2421,8 @@ static u32 lower_address(Lowerer *l, u32 node) {
                 bounds_check(l, node, index, count, false);
             }
             if (types->bases[type] != 0) {
-                // An enumerated array: the index counts from the first member.
-                u32 first = types->field_firsts[types->bases[type]];
-                i64 lowest = (i64)types->field_values[first].low;
+                // An enumerated array: the index counts from the least member.
+                i64 lowest = (i64)type_enumerated_lowest(types, type);
                 if (lowest != 0) index = binary_value(l, IR_SUBTRACT, IR_64, index, constant(l, IR_64, lowest), true);
             }
             u32 scaled = binary_value(l, IR_MULTIPLY, IR_64, index, constant(l, IR_64, (i64)types->sizes[element]), false);
@@ -2532,7 +2516,7 @@ static u32 lower_address(Lowerer *l, u32 node) {
                 address = address_add(l, slot, types->field_offsets[field]);
                 element_type = types->field_types[field];
             } else {
-                if (named) next = program->constants.integers[program->node_constants[s->node_a[item]]].low - enumerated_lowest(types, type);
+                if (named) next = program->constants.integers[program->node_constants[s->node_a[item]]].low - type_enumerated_lowest(types, type);
                 element_type = types->elements[type];
                 address = address_add(l, slot, next * types->sizes[element_type]);
                 next++;

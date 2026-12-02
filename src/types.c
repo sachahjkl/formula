@@ -477,6 +477,22 @@ bool type_is_numeric(Types *types, u32 type) {
     return type_is_integer(types, type) || type_is_float(types, type);
 }
 
+// The least member of the enumeration that indexes an enumerated array, or
+// 0 for another array: element i of the array holds the member lowest + i.
+u64 type_enumerated_lowest(Types *types, u32 array_type) {
+    u64 result = 0;
+    u32 index_type = types->bases[array_type];
+    if (index_type != 0 && types->field_counts[index_type] > 0) {
+        u32 first = types->field_firsts[index_type];
+        Int128 least = types->field_values[first];
+        for (u32 m = 1; m < types->field_counts[index_type]; m++) {
+            if (int128_compare(types->field_values[first + m], least, true) < 0) least = types->field_values[first + m];
+        }
+        result = least.low;
+    }
+    return result;
+}
+
 bool type_is_untyped(Types *types, u32 type) {
     Type_Kind kind = (Type_Kind)types->kinds[type];
     return kind >= KIND_UNTYPED_INTEGER && kind <= KIND_UNTYPED_NIL;

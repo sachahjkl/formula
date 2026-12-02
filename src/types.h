@@ -188,6 +188,7 @@ bool type_is_float(Types *types, u32 type);
 bool type_is_boolean(Types *types, u32 type);
 bool type_is_numeric(Types *types, u32 type);
 bool type_is_untyped(Types *types, u32 type);
+u64 type_enumerated_lowest(Types *types, u32 array_type);
 bool type_is_pointer_like(Types *types, u32 type);
 // The type that an untyped constant takes with no other type: int, f64, bool, string, rune.
 u32 type_default(Types *types, u32 type);
