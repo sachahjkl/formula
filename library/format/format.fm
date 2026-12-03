@@ -1,0 +1,1839 @@
+module format
+
+// Freestanding, zero-OS-dependency number formatting, strict zero-allocation
+// parsing, and Rust/Python-style template formatting. Works identically in
+// `#run`, Linux, Windows, UEFI, and Modus.
+//
+// ```formula
+// module example
+//
+// import "formula:format"
+// import "formula:memory"
+//
+// main :: proc() -> int {
+// 	backing: [512]u8
+// 	arena := memory.arena_make(backing[:])
+// 	args := [3]format.Value{
+// 		format.value("formula"),
+// 		format.value(42),
+// 		format.value(3.14159),
+// 	}
+// 	text, ok := format.format_arena(&arena, "{0}: n={1:04x}, pi={2:.2f}", args[:])
+// 	assert(ok && text == "formula: n=002a, pi=3.14")
+//
+// 	parsed_int, int_ok := format.parse_int_base("-ff", 16)
+// 	assert(int_ok && parsed_int == -255)
+// 	parsed_float, float_ok := format.parse_f64("3.14")
+// 	assert(float_ok && parsed_float == 3.14)
+// 	return 0
+// }
+// ```
+
+import "formula:io"
+import "formula:memory"
+import "formula:strings"
+import "formula:utf8"
+
+// Distinct Unicode code point wrapper for formatting as a UTF-8 character (`{:c}`).
+Rune :: distinct u32
+
+// Distinct address wrapper for formatting as a hexadecimal pointer (`{:p}`).
+Pointer :: distinct uintptr
+
+// Dynamically-typed formatting argument passed to template formatters.
+Value :: union {
+	bool,
+	i64,
+	u64,
+	f64,
+	string,
+	[]u8,
+	Rune,
+	Pointer,
+}
+
+// ============================================================================
+// Value Constructors
+// ============================================================================
+
+value_bool :: proc "contextless" (v: bool) -> Value { return v }
+value_i64 :: proc "contextless" (v: i64) -> Value { return v }
+value_u64 :: proc "contextless" (v: u64) -> Value { return v }
+value_int :: proc "contextless" (v: int) -> Value { return i64(v) }
+value_uint :: proc "contextless" (v: uint) -> Value { return u64(v) }
+value_i32 :: proc "contextless" (v: i32) -> Value { return i64(v) }
+value_i16 :: proc "contextless" (v: i16) -> Value { return i64(v) }
+value_i8 :: proc "contextless" (v: i8) -> Value { return i64(v) }
+value_u32 :: proc "contextless" (v: u32) -> Value { return u64(v) }
+value_u16 :: proc "contextless" (v: u16) -> Value { return u64(v) }
+value_u8 :: proc "contextless" (v: u8) -> Value { return u64(v) }
+value_uintptr :: proc "contextless" (v: uintptr) -> Value { return u64(v) }
+value_f64 :: proc "contextless" (v: f64) -> Value { return v }
+value_f32 :: proc "contextless" (v: f32) -> Value { return f64(v) }
+value_string :: proc "contextless" (v: string) -> Value { return v }
+value_bytes :: proc "contextless" (v: []u8) -> Value { return v }
+value_rune :: proc "contextless" (v: Rune) -> Value { return v }
+value_char :: proc "contextless" (v: rune) -> Value { return Rune(u32(v)) }
+value_pointer :: proc "contextless" (v: Pointer) -> Value { return v }
+value_rawptr :: proc "contextless" (v: rawptr) -> Value { return Pointer(uintptr(v)) }
+
+// Wraps an unambiguous concrete value into a tagged `Value` for template formatting.
+value :: proc{
+	value_bool,
+	value_i64,
+	value_u64,
+	value_int,
+	value_uint,
+	value_i32,
+	value_i16,
+	value_i8,
+	value_u32,
+	value_u16,
+	value_u8,
+	value_uintptr,
+	value_f64,
+	value_f32,
+	value_string,
+	value_bytes,
+	value_rune,
+	value_char,
+	value_pointer,
+	value_rawptr,
+}
+
+// ============================================================================
+// Internal Output Sink Abstraction
+// ============================================================================
+
+@(private)
+Sink :: struct {
+	builder: ^strings.String_Builder,
+	writer:  ^io.Slice_Writer,
+}
+
+@(private)
+sink_write_bytes :: proc "contextless" (sink: ^Sink, data: []u8) -> bool {
+	if len(data) == 0 do return true
+	if sink.builder != nil {
+		return strings.builder_append_bytes(sink.builder, data)
+	}
+	if sink.writer != nil {
+		res := io.slice_writer_write(sink.writer, data)
+		return res.status == .Ok
+	}
+	return false
+}
+
+@(private)
+sink_write_byte :: proc "contextless" (sink: ^Sink, b: u8) -> bool {
+	if sink.builder != nil {
+		return strings.builder_append_byte(sink.builder, b)
+	}
+	if sink.writer != nil {
+		return io.slice_writer_write_byte(sink.writer, b) == .Ok
+	}
+	return false
+}
+
+@(private)
+sink_write_string :: proc "contextless" (sink: ^Sink, text: string) -> bool {
+	return sink_write_bytes(sink, transmute([]u8)text)
+}
+
+@(private)
+sink_write_repeated_byte :: proc "contextless" (sink: ^Sink, b: u8, count: int) -> bool {
+	for _ in 0 ..< count {
+		if !sink_write_byte(sink, b) do return false
+	}
+	return true
+}
+
+@(private)
+sink_write_repeated_bytes :: proc "contextless" (sink: ^Sink, pattern: []u8, count: int) -> bool {
+	for _ in 0 ..< count {
+		if !sink_write_bytes(sink, pattern) do return false
+	}
+	return true
+}
+
+// ============================================================================
+// Exact Fixed-Buffer Multiprecision Decimal (IEEE 754 f64 <-> Decimal)
+// ============================================================================
+
+// 800 digits exceeds the 768-digit exact decimal bound of IEEE 754 binary64
+// (5^1074 has 751 digits) so every finite f64 and every halfway boundary is exact.
+@(private)
+MAX_DECIMAL_DIGITS :: 800
+
+@(private)
+Decimal :: struct {
+	digits:        [MAX_DECIMAL_DIGITS]u8, // ASCII '0'..'9', no leading/trailing zeros
+	count:         int,                    // number of active digits in digits[0..<count]
+	decimal_point: int,                    // value = 0.<digits> * 10^decimal_point
+	truncated:     bool,                   // true if non-zero digits beyond capacity were dropped
+}
+
+@(private)
+decimal_trim :: proc "contextless" (d: ^Decimal) {
+	for d.count > 0 && d.digits[d.count - 1] == '0' {
+		d.count -= 1
+	}
+	if d.count == 0 {
+		d.decimal_point = 0
+	}
+}
+
+@(private)
+decimal_from_u64 :: proc "contextless" (v: u64) -> Decimal {
+	d: Decimal
+	if v == 0 do return d
+	rev: [24]u8
+	n := 0
+	cur := v
+	for cur > 0 {
+		rev[n] = u8('0' + (cur % 10))
+		n += 1
+		cur /= 10
+	}
+	for i in 0 ..< n {
+		d.digits[i] = rev[n - 1 - i]
+	}
+	d.count = n
+	d.decimal_point = n
+	decimal_trim(&d)
+	return d
+}
+
+// Divides d by 2^shift in-place (shift >= 0).
+@(private)
+decimal_right_shift :: proc "contextless" (d: ^Decimal, shift: int) {
+	remaining := shift
+	for remaining > 0 && d.count > 0 {
+		k := remaining
+		if k > 56 do k = 56
+		remaining -= k
+		mask := (u64(1) << u64(k)) - 1
+		rem := u64(0)
+		w := 0
+		for r in 0 ..< d.count {
+			n := rem * 10 + u64(d.digits[r] - '0')
+			q := n >> u64(k)
+			rem = n & mask
+			if w == 0 && q == 0 {
+				d.decimal_point -= 1
+			} else {
+				d.digits[w] = u8('0' + q)
+				w += 1
+			}
+		}
+		for rem > 0 {
+			n := rem * 10
+			q := n >> u64(k)
+			rem = n & mask
+			if w == 0 && q == 0 {
+				d.decimal_point -= 1
+			} else if w < MAX_DECIMAL_DIGITS {
+				d.digits[w] = u8('0' + q)
+				w += 1
+			} else {
+				if q > 0 || rem > 0 do d.truncated = true
+				break
+			}
+		}
+		d.count = w
+		decimal_trim(d)
+	}
+}
+
+// Multiplies d by 2^shift in-place (shift >= 0).
+@(private)
+decimal_left_shift :: proc "contextless" (d: ^Decimal, shift: int) {
+	remaining := shift
+	for remaining > 0 && d.count > 0 {
+		k := remaining
+		if k > 56 do k = 56
+		remaining -= k
+		carry := u64(0)
+		for r := d.count - 1; r >= 0; r -= 1 {
+			n := (u64(d.digits[r] - '0') << u64(k)) + carry
+			d.digits[r] = u8('0' + (n % 10))
+			carry = n / 10
+		}
+		if carry > 0 {
+			rev: [24]u8
+			p := 0
+			for carry > 0 {
+				rev[p] = u8('0' + (carry % 10))
+				p += 1
+				carry /= 10
+			}
+			keep := d.count
+			if keep + p > MAX_DECIMAL_DIGITS {
+				new_keep := MAX_DECIMAL_DIGITS - p
+				for i in new_keep ..< keep {
+					if d.digits[i] != '0' do d.truncated = true
+				}
+				keep = new_keep
+			}
+			for i := keep - 1; i >= 0; i -= 1 {
+				d.digits[i + p] = d.digits[i]
+			}
+			for i in 0 ..< p {
+				d.digits[i] = rev[p - 1 - i]
+			}
+			d.count = keep + p
+			d.decimal_point += p
+		}
+		decimal_trim(d)
+	}
+}
+
+@(private)
+decimal_from_binary :: proc "contextless" (mantissa: u64, exp2: int) -> Decimal {
+	d := decimal_from_u64(mantissa)
+	if exp2 > 0 {
+		decimal_left_shift(&d, exp2)
+	} else if exp2 < 0 {
+		decimal_right_shift(&d, -exp2)
+	}
+	return d
+}
+
+@(private)
+decimal_round_up :: proc "contextless" (d: ^Decimal, nd: int) {
+	if nd <= 0 {
+		d.digits[0] = '1'
+		d.count = 1
+		d.decimal_point += 1
+		return
+	}
+	for i := nd - 1; i >= 0; i -= 1 {
+		if d.digits[i] < '9' {
+			d.digits[i] += 1
+			d.count = i + 1
+			return
+		}
+	}
+	d.digits[0] = '1'
+	d.count = 1
+	d.decimal_point += 1
+}
+
+// Rounds d to at most nd significant digits using exact IEEE 754 round-half-to-even.
+@(private)
+decimal_round_even :: proc "contextless" (d: ^Decimal, nd: int) {
+	if nd < 0 {
+		d.count = 0
+		d.decimal_point = 0
+		return
+	}
+	if nd >= d.count do return
+
+	round_up := false
+	if d.digits[nd] > '5' {
+		round_up = true
+	} else if d.digits[nd] == '5' {
+		has_tail := d.truncated
+		if !has_tail {
+			for i in nd + 1 ..< d.count {
+				if d.digits[i] != '0' {
+					has_tail = true
+					break
+				}
+			}
+		}
+		if has_tail {
+			round_up = true
+		} else if nd > 0 && ((d.digits[nd - 1] - '0') & 1) == 1 {
+			round_up = true
+		}
+	}
+
+	if round_up {
+		decimal_round_up(d, nd)
+	} else {
+		d.count = nd
+		decimal_trim(d)
+	}
+}
+
+// Compares a small normalized decimal (digits, count, dp) against a full Decimal.
+// Returns -1 if small < other, 0 if equal, +1 if small > other.
+@(private)
+decimal_compare_small :: proc "contextless" (digits: []u8, count: int, dp: int, other: ^Decimal) -> int {
+	if count == 0 && other.count == 0 do return 0
+	if count == 0 do return -1
+	if other.count == 0 do return 1
+	if dp != other.decimal_point {
+		if dp < other.decimal_point do return -1
+		return 1
+	}
+	limit := count
+	if other.count > limit do limit = other.count
+	for i in 0 ..< limit {
+		da := u8('0')
+		if i < count do da = digits[i]
+		db := u8('0')
+		if i < other.count do db = other.digits[i]
+		if da != db {
+			if da < db do return -1
+			return 1
+		}
+	}
+	if other.truncated do return -1
+	return 0
+}
+
+// Normalizes digits[0..<n] in place by stripping leading/trailing zeros and adjusting dp.
+@(private)
+small_decimal_normalize :: proc "contextless" (buf: []u8, n: int, dp: int) -> (out_count: int, out_dp: int) {
+	start := 0
+	for start < n && buf[start] == '0' {
+		start += 1
+	}
+	end := n
+	for end > start && buf[end - 1] == '0' {
+		end -= 1
+	}
+	if start >= end do return 0, 0
+	count := end - start
+	if start > 0 {
+		for i in 0 ..< count {
+			buf[i] = buf[start + i]
+		}
+	}
+	return count, dp - start
+}
+
+// Rounds d to the shortest decimal digit string that parses back to the exact
+// same IEEE 754 binary64 value (mantissa * 2^exp2).
+@(private)
+decimal_round_shortest :: proc "contextless" (d: ^Decimal, mantissa: u64, exp2: int) {
+	if d.count == 0 do return
+	upper := decimal_from_binary(mantissa * 2 + 1, exp2 - 1)
+	lower: Decimal
+	if mantissa == (u64(1) << 52) && exp2 > -1074 {
+		lower = decimal_from_binary(mantissa * 4 - 1, exp2 - 2)
+	} else {
+		lower = decimal_from_binary(mantissa * 2 - 1, exp2 - 1)
+	}
+	inclusive := (mantissa & 1) == 0
+	base_dp := upper.decimal_point
+	d_shift := base_dp - d.decimal_point
+
+	down_buf: [24]u8
+	up_buf: [24]u8
+
+	for k in 0 ..< 20 {
+		for j in 0 ..= k {
+			idx := j - d_shift
+			if idx >= 0 && idx < d.count {
+				down_buf[j] = d.digits[idx]
+			} else {
+				down_buf[j] = '0'
+			}
+			up_buf[j] = down_buf[j]
+		}
+		last_down_digit := down_buf[k]
+
+		// Normalize down candidate.
+		down_count, down_dp := small_decimal_normalize(down_buf[:], k + 1, base_dp)
+
+		// Compute up = down + 1 ULP at position k.
+		up_len := k + 1
+		up_dp_raw := base_dp
+		carried := true
+		for j := k; j >= 0; j -= 1 {
+			if up_buf[j] < '9' {
+				up_buf[j] += 1
+				carried = false
+				break
+			}
+			up_buf[j] = '0'
+		}
+		if carried {
+			for j := up_len; j > 0; j -= 1 {
+				up_buf[j] = up_buf[j - 1]
+			}
+			up_buf[0] = '1'
+			up_len += 1
+			up_dp_raw += 1
+		}
+		up_count, up_dp := small_decimal_normalize(up_buf[:], up_len, up_dp_raw)
+
+		cmp_down := decimal_compare_small(down_buf[:], down_count, down_dp, &lower)
+		down_ok := cmp_down > 0 || (inclusive && cmp_down == 0)
+		cmp_up := decimal_compare_small(up_buf[:], up_count, up_dp, &upper)
+		up_ok := cmp_up < 0 || (inclusive && cmp_up == 0)
+
+		if down_ok && up_ok {
+			next_idx := (k + 1) - d_shift
+			next_digit := u8('0')
+			if next_idx >= 0 && next_idx < d.count {
+				next_digit = d.digits[next_idx]
+			}
+			choose_up := false
+			if next_digit > '5' {
+				choose_up = true
+			} else if next_digit == '5' {
+				has_tail := d.truncated
+				if !has_tail {
+					start_tail := next_idx + 1
+					if start_tail < 0 do start_tail = 0
+					for m in start_tail ..< d.count {
+						if d.digits[m] != '0' {
+							has_tail = true
+							break
+						}
+					}
+				}
+				if has_tail {
+					choose_up = true
+				} else if ((last_down_digit - '0') & 1) == 1 {
+					choose_up = true
+				}
+			}
+			if choose_up {
+				for i in 0 ..< up_count do d.digits[i] = up_buf[i]
+				d.count = up_count
+				d.decimal_point = up_dp
+			} else {
+				for i in 0 ..< down_count do d.digits[i] = down_buf[i]
+				d.count = down_count
+				d.decimal_point = down_dp
+			}
+			return
+		} else if down_ok {
+			for i in 0 ..< down_count do d.digits[i] = down_buf[i]
+			d.count = down_count
+			d.decimal_point = down_dp
+			return
+		} else if up_ok {
+			for i in 0 ..< up_count do d.digits[i] = up_buf[i]
+			d.count = up_count
+			d.decimal_point = up_dp
+			return
+		}
+	}
+}
+
+@(private)
+Float_Class :: enum u8 {
+	Finite = 0,
+	Zero   = 1,
+	Inf    = 2,
+	NaN    = 3,
+}
+
+@(private)
+decode_f64 :: proc "contextless" (v: f64) -> (class: Float_Class, negative: bool, mantissa: u64, exp2: int) {
+	bits := transmute(u64)v
+	negative = (bits >> 63) != 0
+	raw_exp := int((bits >> 52) & 0x7FF)
+	raw_frac := bits & ((u64(1) << 52) - 1)
+	if raw_exp == 0x7FF {
+		if raw_frac != 0 do return .NaN, negative, 0, 0
+		return .Inf, negative, 0, 0
+	}
+	if raw_exp == 0 {
+		if raw_frac == 0 do return .Zero, negative, 0, 0
+		return .Finite, negative, raw_frac, -1074
+	}
+	return .Finite, negative, (u64(1) << 52) | raw_frac, raw_exp - 1075
+}
+
+// ============================================================================
+// Integer Formatting (Bases 2..36)
+// ============================================================================
+
+@(private)
+DIGITS_LOWER :: "0123456789abcdefghijklmnopqrstuvwxyz"
+
+@(private)
+DIGITS_UPPER :: "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+@(private)
+format_uint_digits :: proc "contextless" (buf: ^[64]u8, v: u64, base: int, uppercase: bool) -> (digits: []u8, ok: bool) {
+	if base < 2 || base > 36 do return nil, false
+	alphabet := transmute([]u8)string(DIGITS_LOWER)
+	if uppercase do alphabet = transmute([]u8)string(DIGITS_UPPER)
+
+	if v == 0 {
+		buf[63] = '0'
+		return buf[63:64], true
+	}
+	ubase := u64(base)
+	pos := 64
+	cur := v
+	for cur > 0 {
+		pos -= 1
+		buf[pos] = alphabet[cur % ubase]
+		cur /= ubase
+	}
+	return buf[pos:64], true
+}
+
+@(private)
+format_uint_sink :: proc "contextless" (sink: ^Sink, v: u64, base: int, uppercase: bool) -> bool {
+	buf: [64]u8
+	digits, ok := format_uint_digits(&buf, v, base, uppercase)
+	if !ok do return false
+	return sink_write_bytes(sink, digits)
+}
+
+@(private)
+format_int_sink :: proc "contextless" (sink: ^Sink, v: i64, base: int, uppercase: bool) -> bool {
+	if base < 2 || base > 36 do return false
+	if v < 0 {
+		if !sink_write_byte(sink, '-') do return false
+		// Avoid signed overflow on MIN_I64 (-9223372036854775808).
+		magnitude := u64(-(v + 1)) + 1
+		return format_uint_sink(sink, magnitude, base, uppercase)
+	}
+	return format_uint_sink(sink, u64(v), base, uppercase)
+}
+
+// Formats a signed 64-bit integer in base 2..36 into destination.
+format_int_slice :: proc "contextless" (destination: []u8, v: i64, base: int = 10, uppercase: bool = false) -> (written: []u8, ok: bool) {
+	writer := io.slice_writer_make(destination)
+	sink := Sink{writer = &writer}
+	if !format_int_sink(&sink, v, base, uppercase) do return nil, false
+	return io.slice_writer_written(&writer), true
+}
+
+// Appends a signed 64-bit integer formatted in base 2..36 to builder.
+format_int_builder :: proc "contextless" (builder: ^strings.String_Builder, v: i64, base: int = 10, uppercase: bool = false) -> bool {
+	if builder == nil do return false
+	sink := Sink{builder = builder}
+	return format_int_sink(&sink, v, base, uppercase)
+}
+
+// Writes a signed 64-bit integer formatted in base 2..36 into writer.
+format_int_writer :: proc "contextless" (writer: ^io.Slice_Writer, v: i64, base: int = 10, uppercase: bool = false) -> bool {
+	if writer == nil do return false
+	sink := Sink{writer = writer}
+	return format_int_sink(&sink, v, base, uppercase)
+}
+
+// Formats a signed 64-bit integer in base 2..36 (handling minimum i64) into a
+// `[]u8`, `^strings.String_Builder`, or `^io.Slice_Writer`.
+format_int :: proc{format_int_slice, format_int_builder, format_int_writer}
+
+// Formats an unsigned 64-bit integer in base 2..36 into destination.
+format_uint_slice :: proc "contextless" (destination: []u8, v: u64, base: int = 10, uppercase: bool = false) -> (written: []u8, ok: bool) {
+	writer := io.slice_writer_make(destination)
+	sink := Sink{writer = &writer}
+	if !format_uint_sink(&sink, v, base, uppercase) do return nil, false
+	return io.slice_writer_written(&writer), true
+}
+
+// Appends an unsigned 64-bit integer formatted in base 2..36 to builder.
+format_uint_builder :: proc "contextless" (builder: ^strings.String_Builder, v: u64, base: int = 10, uppercase: bool = false) -> bool {
+	if builder == nil do return false
+	sink := Sink{builder = builder}
+	return format_uint_sink(&sink, v, base, uppercase)
+}
+
+// Writes an unsigned 64-bit integer formatted in base 2..36 into writer.
+format_uint_writer :: proc "contextless" (writer: ^io.Slice_Writer, v: u64, base: int = 10, uppercase: bool = false) -> bool {
+	if writer == nil do return false
+	sink := Sink{writer = writer}
+	return format_uint_sink(&sink, v, base, uppercase)
+}
+
+// Formats an unsigned 64-bit integer in base 2..36 into a `[]u8`,
+// `^strings.String_Builder`, or `^io.Slice_Writer`.
+format_uint :: proc{format_uint_slice, format_uint_builder, format_uint_writer}
+
+// ============================================================================
+// Floating-Point Formatting (Fixed, Scientific, General)
+// ============================================================================
+
+@(private)
+Float_Mode :: enum u8 {
+	Fixed      = 0,
+	Scientific = 1,
+	General    = 2,
+}
+
+@(private)
+Float_Plan :: struct {
+	class:       Float_Class,
+	negative:    bool,
+	use_sci:     bool,
+	uppercase:   bool,
+	frac_digits: int,  // exact fractional digits to emit (after decimal point)
+	exponent:    int,  // scientific exponent (when use_sci == true)
+	body_length: int,  // exact byte length of unsigned body (excluding sign)
+	decimal:     Decimal,
+}
+
+@(private)
+float_prepare :: proc "contextless" (v: f64, mode: Float_Mode, precision: int, uppercase: bool) -> Float_Plan {
+	plan: Float_Plan
+	plan.uppercase = uppercase
+	class, negative, mantissa, exp2 := decode_f64(v)
+	plan.class = class
+	plan.negative = negative
+
+	if class == .NaN {
+		plan.body_length = 3 // "NaN"
+		return plan
+	}
+	if class == .Inf {
+		plan.body_length = 3 // "Inf"
+		return plan
+	}
+
+	if class == .Finite {
+		plan.decimal = decimal_from_binary(mantissa, exp2)
+	}
+
+	switch mode {
+	case .Fixed:
+		p := precision
+		if p < 0 do p = 6
+		if class == .Finite {
+			decimal_round_even(&plan.decimal, plan.decimal.decimal_point + p)
+		}
+		plan.use_sci = false
+		plan.frac_digits = p
+		int_len := 1
+		if plan.decimal.count > 0 && plan.decimal.decimal_point > 0 {
+			int_len = plan.decimal.decimal_point
+		}
+		plan.body_length = int_len
+		if p > 0 do plan.body_length += 1 + p
+
+	case .Scientific:
+		p := precision
+		if p < 0 do p = 6
+		if class == .Finite {
+			decimal_round_even(&plan.decimal, p + 1)
+		}
+		plan.use_sci = true
+		plan.frac_digits = p
+		if plan.decimal.count > 0 {
+			plan.exponent = plan.decimal.decimal_point - 1
+		} else {
+			plan.exponent = 0
+		}
+		plan.body_length = float_sci_body_length(p, plan.exponent)
+
+	case .General:
+		shortest := precision < 0
+		sig := precision
+		if shortest {
+			if class == .Finite {
+				decimal_round_shortest(&plan.decimal, mantissa, exp2)
+			}
+			sig = 6
+		} else {
+			if sig == 0 do sig = 1
+			if class == .Finite {
+				decimal_round_even(&plan.decimal, sig)
+			}
+		}
+
+		exp := 0
+		if plan.decimal.count > 0 {
+			exp = plan.decimal.decimal_point - 1
+		}
+		if plan.decimal.count > 0 && (exp < -4 || exp >= sig) {
+			plan.use_sci = true
+			plan.exponent = exp
+			plan.frac_digits = plan.decimal.count - 1
+			if plan.frac_digits < 0 do plan.frac_digits = 0
+			plan.body_length = float_sci_body_length(plan.frac_digits, plan.exponent)
+		} else {
+			plan.use_sci = false
+			frac := plan.decimal.count - plan.decimal.decimal_point
+			if frac < 0 do frac = 0
+			if plan.decimal.count == 0 do frac = 0
+			plan.frac_digits = frac
+			int_len := 1
+			if plan.decimal.count > 0 && plan.decimal.decimal_point > 0 {
+				int_len = plan.decimal.decimal_point
+			}
+			plan.body_length = int_len
+			if frac > 0 do plan.body_length += 1 + frac
+		}
+	}
+	return plan
+}
+
+@(private)
+float_sci_body_length :: proc "contextless" (frac_digits: int, exponent: int) -> int {
+	abs_exp := exponent
+	if abs_exp < 0 do abs_exp = -abs_exp
+	exp_digits := 2
+	if abs_exp >= 100 do exp_digits = 3
+	if abs_exp >= 1000 do exp_digits = 4
+	length := 1 + 2 + exp_digits // leading digit + "e+"/"e-" + exponent digits
+	if frac_digits > 0 do length += 1 + frac_digits
+	return length
+}
+
+@(private)
+float_emit_body :: proc "contextless" (sink: ^Sink, plan: ^Float_Plan) -> bool {
+	if plan.class == .NaN {
+		return sink_write_string(sink, "NaN")
+	}
+	if plan.class == .Inf {
+		return sink_write_string(sink, "Inf")
+	}
+
+	d := &plan.decimal
+	if plan.use_sci {
+		lead := u8('0')
+		if d.count > 0 do lead = d.digits[0]
+		if !sink_write_byte(sink, lead) do return false
+		if plan.frac_digits > 0 {
+			if !sink_write_byte(sink, '.') do return false
+			for i in 0 ..< plan.frac_digits {
+				ch := u8('0')
+				if i + 1 < d.count do ch = d.digits[i + 1]
+				if !sink_write_byte(sink, ch) do return false
+			}
+		}
+		exp_ch := u8('e')
+		if plan.uppercase do exp_ch = 'E'
+		if !sink_write_byte(sink, exp_ch) do return false
+		abs_exp := plan.exponent
+		if abs_exp < 0 {
+			if !sink_write_byte(sink, '-') do return false
+			abs_exp = -abs_exp
+		} else {
+			if !sink_write_byte(sink, '+') do return false
+		}
+		if abs_exp < 10 {
+			if !sink_write_byte(sink, '0') do return false
+			return sink_write_byte(sink, u8('0' + abs_exp))
+		}
+		exp_buf: [16]u8
+		pos := 16
+		cur := abs_exp
+		for cur > 0 {
+			pos -= 1
+			exp_buf[pos] = u8('0' + (cur % 10))
+			cur /= 10
+		}
+		return sink_write_bytes(sink, exp_buf[pos:16])
+	}
+
+	// Fixed-point emission.
+	if d.count == 0 || d.decimal_point <= 0 {
+		if !sink_write_byte(sink, '0') do return false
+	} else {
+		for i in 0 ..< d.decimal_point {
+			ch := u8('0')
+			if i < d.count do ch = d.digits[i]
+			if !sink_write_byte(sink, ch) do return false
+		}
+	}
+	if plan.frac_digits > 0 {
+		if !sink_write_byte(sink, '.') do return false
+		for i in 0 ..< plan.frac_digits {
+			digit_index := d.decimal_point + i
+			ch := u8('0')
+			if digit_index >= 0 && digit_index < d.count {
+				ch = d.digits[digit_index]
+			}
+			if !sink_write_byte(sink, ch) do return false
+		}
+	}
+	return true
+}
+
+@(private)
+float_emit_plain :: proc "contextless" (sink: ^Sink, v: f64, mode: Float_Mode, precision: int, uppercase: bool) -> bool {
+	plan := float_prepare(v, mode, precision, uppercase)
+	if plan.class == .NaN {
+		return sink_write_string(sink, "NaN")
+	}
+	if plan.class == .Inf {
+		if plan.negative {
+			return sink_write_string(sink, "-Inf")
+		}
+		return sink_write_string(sink, "+Inf")
+	}
+	if plan.negative {
+		if !sink_write_byte(sink, '-') do return false
+	}
+	return float_emit_body(sink, &plan)
+}
+
+// Formats v in fixed-point decimal notation with precision fractional digits into destination.
+format_float_fixed_slice :: proc "contextless" (destination: []u8, v: f64, precision: int = 6) -> (written: []u8, ok: bool) {
+	if precision < 0 do return nil, false
+	writer := io.slice_writer_make(destination)
+	sink := Sink{writer = &writer}
+	if !float_emit_plain(&sink, v, .Fixed, precision, false) do return nil, false
+	return io.slice_writer_written(&writer), true
+}
+
+// Appends v formatted in fixed-point decimal notation with precision fractional digits to builder.
+format_float_fixed_builder :: proc "contextless" (builder: ^strings.String_Builder, v: f64, precision: int = 6) -> bool {
+	if builder == nil || precision < 0 do return false
+	sink := Sink{builder = builder}
+	return float_emit_plain(&sink, v, .Fixed, precision, false)
+}
+
+// Writes v formatted in fixed-point decimal notation with precision fractional digits into writer.
+format_float_fixed_writer :: proc "contextless" (writer: ^io.Slice_Writer, v: f64, precision: int = 6) -> bool {
+	if writer == nil || precision < 0 do return false
+	sink := Sink{writer = writer}
+	return float_emit_plain(&sink, v, .Fixed, precision, false)
+}
+
+// Formats a 64-bit float in fixed-point decimal notation (handling NaN, +Inf,
+// -Inf, -0.0, and exact round-half-to-even) into a `[]u8`,
+// `^strings.String_Builder`, or `^io.Slice_Writer`.
+format_float_fixed :: proc{format_float_fixed_slice, format_float_fixed_builder, format_float_fixed_writer}
+
+// Formats v in scientific notation with precision fractional digits into destination.
+format_float_scientific_slice :: proc "contextless" (destination: []u8, v: f64, precision: int = 6, uppercase: bool = false) -> (written: []u8, ok: bool) {
+	if precision < 0 do return nil, false
+	writer := io.slice_writer_make(destination)
+	sink := Sink{writer = &writer}
+	if !float_emit_plain(&sink, v, .Scientific, precision, uppercase) do return nil, false
+	return io.slice_writer_written(&writer), true
+}
+
+// Appends v formatted in scientific notation with precision fractional digits to builder.
+format_float_scientific_builder :: proc "contextless" (builder: ^strings.String_Builder, v: f64, precision: int = 6, uppercase: bool = false) -> bool {
+	if builder == nil || precision < 0 do return false
+	sink := Sink{builder = builder}
+	return float_emit_plain(&sink, v, .Scientific, precision, uppercase)
+}
+
+// Writes v formatted in scientific notation with precision fractional digits into writer.
+format_float_scientific_writer :: proc "contextless" (writer: ^io.Slice_Writer, v: f64, precision: int = 6, uppercase: bool = false) -> bool {
+	if writer == nil || precision < 0 do return false
+	sink := Sink{writer = writer}
+	return float_emit_plain(&sink, v, .Scientific, precision, uppercase)
+}
+
+// Formats a 64-bit float in scientific notation (e/E, handling NaN, +Inf,
+// -Inf, -0.0, and exact round-half-to-even) into a `[]u8`,
+// `^strings.String_Builder`, or `^io.Slice_Writer`.
+format_float_scientific :: proc{format_float_scientific_slice, format_float_scientific_builder, format_float_scientific_writer}
+
+// Formats v in general notation (shortest round-trip when precision < 0, or
+// precision significant digits otherwise) into destination.
+format_float_general_slice :: proc "contextless" (destination: []u8, v: f64, precision: int = -1, uppercase: bool = false) -> (written: []u8, ok: bool) {
+	writer := io.slice_writer_make(destination)
+	sink := Sink{writer = &writer}
+	if !float_emit_plain(&sink, v, .General, precision, uppercase) do return nil, false
+	return io.slice_writer_written(&writer), true
+}
+
+// Appends v formatted in general notation (shortest round-trip when precision < 0) to builder.
+format_float_general_builder :: proc "contextless" (builder: ^strings.String_Builder, v: f64, precision: int = -1, uppercase: bool = false) -> bool {
+	if builder == nil do return false
+	sink := Sink{builder = builder}
+	return float_emit_plain(&sink, v, .General, precision, uppercase)
+}
+
+// Writes v formatted in general notation (shortest round-trip when precision < 0) into writer.
+format_float_general_writer :: proc "contextless" (writer: ^io.Slice_Writer, v: f64, precision: int = -1, uppercase: bool = false) -> bool {
+	if writer == nil do return false
+	sink := Sink{writer = writer}
+	return float_emit_plain(&sink, v, .General, precision, uppercase)
+}
+
+// Formats a 64-bit float in general notation (shortest exact round-trip by
+// default when `precision < 0`, or fixed/scientific with `precision` significant
+// digits) into a `[]u8`, `^strings.String_Builder`, or `^io.Slice_Writer`.
+format_float_general :: proc{format_float_general_slice, format_float_general_builder, format_float_general_writer}
+
+// ============================================================================
+// Strict Zero-Allocation Parsing
+// ============================================================================
+
+// Strictly parses `"true"` or `"false"`. Rejects whitespace, case variants, and digits.
+parse_bool :: proc "contextless" (text: string) -> (result: bool, ok: bool) {
+	if text == "true" do return true, true
+	if text == "false" do return false, true
+	return false, false
+}
+
+@(private)
+parse_digit_base :: proc "contextless" (ch: u8, base: int) -> (digit: u64, ok: bool) {
+	val := u64(0)
+	if ch >= '0' && ch <= '9' {
+		val = u64(ch - '0')
+	} else if ch >= 'a' && ch <= 'z' {
+		val = u64(10 + ch - 'a')
+	} else if ch >= 'A' && ch <= 'Z' {
+		val = u64(10 + ch - 'A')
+	} else {
+		return 0, false
+	}
+	if val >= u64(base) do return 0, false
+	return val, true
+}
+
+// Strictly parses a signed 64-bit integer in base 2..36 from text.
+// Accepts optional leading `+` or `-`, handles minimum i64, and rejects overflow or extra bytes.
+parse_int_base :: proc "contextless" (text: string, base: int) -> (result: i64, ok: bool) {
+	if base < 2 || base > 36 do return 0, false
+	bytes := transmute([]u8)text
+	if len(bytes) == 0 do return 0, false
+	index := 0
+	negative := false
+	if bytes[0] == '-' {
+		negative = true
+		index = 1
+	} else if bytes[0] == '+' {
+		index = 1
+	}
+	if index >= len(bytes) do return 0, false
+
+	limit := u64(9223372036854775807)
+	if negative do limit = u64(9223372036854775808)
+	ubase := u64(base)
+	accumulator := u64(0)
+	for index < len(bytes) {
+		digit, digit_ok := parse_digit_base(bytes[index], base)
+		if !digit_ok do return 0, false
+		if accumulator > (limit - digit) / ubase do return 0, false
+		accumulator = accumulator * ubase + digit
+		index += 1
+	}
+	if negative {
+		if accumulator == u64(9223372036854775808) do return i64(-9223372036854775807) - 1, true
+		return -i64(accumulator), true
+	}
+	return i64(accumulator), true
+}
+
+// Strictly parses a signed decimal 64-bit integer from text.
+parse_int :: proc "contextless" (text: string) -> (result: i64, ok: bool) {
+	return parse_int_base(text, 10)
+}
+
+// Strictly parses an unsigned 64-bit integer in base 2..36 from text.
+// Rejects signs, whitespace, prefixes, overflow, and non-digit bytes.
+parse_uint_base :: proc "contextless" (text: string, base: int) -> (result: u64, ok: bool) {
+	if base < 2 || base > 36 do return 0, false
+	bytes := transmute([]u8)text
+	if len(bytes) == 0 do return 0, false
+	max_u64 := ~u64(0)
+	ubase := u64(base)
+	accumulator := u64(0)
+	for ch in bytes {
+		digit, digit_ok := parse_digit_base(ch, base)
+		if !digit_ok do return 0, false
+		if accumulator > (max_u64 - digit) / ubase do return 0, false
+		accumulator = accumulator * ubase + digit
+	}
+	return accumulator, true
+}
+
+// Strictly parses an unsigned decimal 64-bit integer from text.
+parse_uint :: proc "contextless" (text: string) -> (result: u64, ok: bool) {
+	return parse_uint_base(text, 10)
+}
+
+@(private)
+F64_POS_INF_BITS :: u64(0x7FF0_0000_0000_0000)
+
+@(private)
+F64_NEG_INF_BITS :: u64(0xFFF0_0000_0000_0000)
+
+@(private)
+F64_QNAN_BITS :: u64(0x7FF8_0000_0000_0000)
+
+@(private)
+F64_NEG_ZERO_BITS :: u64(0x8000_0000_0000_0000)
+
+// Strictly parses an IEEE 754 64-bit floating-point number with exact 0-ULP
+// round-to-nearest-even conversion. Accepts decimal notation, optional sign,
+// exponent (`e`/`E`), and ASCII case-insensitive NaN, Inf, and Infinity.
+// Rejects leading/trailing whitespace, malformed syntax, and finite overflow.
+parse_f64 :: proc "contextless" (text: string) -> (result: f64, ok: bool) {
+	bytes := transmute([]u8)text
+	if len(bytes) == 0 do return 0.0, false
+
+	index := 0
+	negative := false
+	if bytes[0] == '-' {
+		negative = true
+		index = 1
+	} else if bytes[0] == '+' {
+		index = 1
+	}
+	if index >= len(bytes) do return 0.0, false
+
+	tail := text[index:]
+	if strings.ascii_equal_fold(tail, "nan") {
+		return transmute(f64)F64_QNAN_BITS, true
+	}
+	if strings.ascii_equal_fold(tail, "inf") || strings.ascii_equal_fold(tail, "infinity") {
+		if negative do return transmute(f64)F64_NEG_INF_BITS, true
+		return transmute(f64)F64_POS_INF_BITS, true
+	}
+
+	d: Decimal
+	saw_dot := false
+	saw_digit := false
+	dp := 0
+
+	for index < len(bytes) {
+		ch := bytes[index]
+		if ch >= '0' && ch <= '9' {
+			saw_digit = true
+			if ch == '0' && d.count == 0 {
+				if saw_dot do dp -= 1
+			} else {
+				if d.count < MAX_DECIMAL_DIGITS {
+					d.digits[d.count] = ch
+					d.count += 1
+				} else if ch != '0' {
+					d.truncated = true
+				}
+				if !saw_dot do dp += 1
+			}
+			index += 1
+		} else if ch == '.' && !saw_dot {
+			saw_dot = true
+			index += 1
+		} else {
+			break
+		}
+	}
+
+	if !saw_digit do return 0.0, false
+
+	exp_value := 0
+	if index < len(bytes) && (bytes[index] == 'e' || bytes[index] == 'E') {
+		index += 1
+		if index >= len(bytes) do return 0.0, false
+		exp_neg := false
+		if bytes[index] == '-' {
+			exp_neg = true
+			index += 1
+		} else if bytes[index] == '+' {
+			index += 1
+		}
+		if index >= len(bytes) do return 0.0, false
+		exp_mag := 0
+		for index < len(bytes) {
+			ch := bytes[index]
+			if ch < '0' || ch > '9' do return 0.0, false
+			// Clamp magnitude to prevent int overflow while still validating all digits.
+			if exp_mag < 1000000 {
+				exp_mag = exp_mag * 10 + int(ch - '0')
+			}
+			index += 1
+		}
+		if exp_neg {
+			exp_value = -exp_mag
+		} else {
+			exp_value = exp_mag
+		}
+	}
+
+	// Reject any trailing unparsed bytes.
+	if index != len(bytes) do return 0.0, false
+
+	// Exact zero preserves sign (-0.0 vs +0.0).
+	decimal_trim(&d)
+	if d.count == 0 {
+		if negative do return transmute(f64)F64_NEG_ZERO_BITS, true
+		return 0.0, true
+	}
+
+	d.decimal_point = dp + exp_value
+	if d.decimal_point > 310 {
+		if negative do return transmute(f64)F64_NEG_INF_BITS, false
+		return transmute(f64)F64_POS_INF_BITS, false
+	}
+	if d.decimal_point < -325 {
+		if negative do return transmute(f64)F64_NEG_ZERO_BITS, true
+		return 0.0, true
+	}
+
+	// Normalize d into [1, 2) tracking binary exponent exp2.
+	exp2 := 0
+	for d.decimal_point > 1 {
+		step := (d.decimal_point - 1) * 3
+		if step > 56 do step = 56
+		decimal_right_shift(&d, step)
+		exp2 += step
+	}
+	for d.decimal_point < 1 {
+		step := (1 - d.decimal_point) * 3
+		if step > 56 do step = 56
+		decimal_left_shift(&d, step)
+		exp2 -= step
+	}
+	for d.decimal_point > 1 || (d.decimal_point == 1 && d.digits[0] >= '2') {
+		decimal_right_shift(&d, 1)
+		exp2 += 1
+	}
+
+	if exp2 > 1023 {
+		if negative do return transmute(f64)F64_NEG_INF_BITS, false
+		return transmute(f64)F64_POS_INF_BITS, false
+	}
+	if exp2 < -1075 {
+		if negative do return transmute(f64)F64_NEG_ZERO_BITS, true
+		return 0.0, true
+	}
+
+	biased_exp := 0
+	if exp2 >= -1022 {
+		// Normal binary64: shift left by 52 so integer part is in [2^52, 2^53).
+		decimal_left_shift(&d, 52)
+		biased_exp = exp2 + 1023
+	} else {
+		// Subnormal binary64: shift by exp2 + 1074 (in [-1, 51]).
+		sub_shift := exp2 + 1074
+		if sub_shift > 0 {
+			decimal_left_shift(&d, sub_shift)
+		} else if sub_shift < 0 {
+			decimal_right_shift(&d, -sub_shift)
+		}
+		biased_exp = 0
+	}
+
+	// Extract integer mantissa from d.digits[0..<d.decimal_point].
+	mantissa := u64(0)
+	if d.decimal_point > 0 {
+		for i in 0 ..< d.decimal_point {
+			digit := u64(0)
+			if i < d.count do digit = u64(d.digits[i] - '0')
+			mantissa = mantissa * 10 + digit
+		}
+	}
+
+	// Exact round-half-to-even from fractional part at d.decimal_point.
+	round_up := false
+	frac_idx := d.decimal_point
+	if frac_idx < 0 {
+		// Value < 0.1, never rounds up.
+		round_up = false
+	} else if frac_idx < d.count {
+		first_frac := d.digits[frac_idx]
+		if first_frac > '5' {
+			round_up = true
+		} else if first_frac == '5' {
+			has_tail := d.truncated
+			if !has_tail {
+				for i in frac_idx + 1 ..< d.count {
+					if d.digits[i] != '0' {
+						has_tail = true
+						break
+					}
+				}
+			}
+			if has_tail || (mantissa & 1) == 1 {
+				round_up = true
+			}
+		}
+	}
+
+	if round_up {
+		mantissa += 1
+		if biased_exp == 0 && mantissa == (u64(1) << 52) {
+			biased_exp = 1
+		} else if mantissa == (u64(1) << 53) {
+			mantissa >>= 1
+			biased_exp += 1
+			if biased_exp >= 0x7FF {
+				if negative do return transmute(f64)F64_NEG_INF_BITS, false
+				return transmute(f64)F64_POS_INF_BITS, false
+			}
+		}
+	}
+
+	sign_bit := u64(0)
+	if negative do sign_bit = u64(1) << 63
+	frac_bits := mantissa & ((u64(1) << 52) - 1)
+	packed := sign_bit | (u64(biased_exp) << 52) | frac_bits
+	return transmute(f64)packed, true
+}
+
+// ============================================================================
+// Template Formatting Engine
+// ============================================================================
+
+@(private)
+Align_Kind :: enum u8 {
+	None   = 0,
+	Left   = 1,
+	Right  = 2,
+	Center = 3,
+}
+
+@(private)
+Sign_Kind :: enum u8 {
+	Minus = 0, // '-' only on negative (default)
+	Plus  = 1, // '+' on non-negative, '-' on negative
+	Space = 2, // ' ' on non-negative, '-' on negative
+}
+
+@(private)
+Format_Spec :: struct {
+	fill:          [4]u8,
+	fill_len:      int,
+	align:         Align_Kind,
+	sign:          Sign_Kind,
+	has_sign:      bool,
+	zero_pad:      bool,
+	width:         int,
+	precision:     int,
+	has_precision: bool,
+	kind:          u8, // 0 = default, else d/x/X/b/o/f/e/E/g/G/s/p/c
+}
+
+@(private)
+is_align_char :: proc "contextless" (ch: u8) -> bool {
+	return ch == '<' || ch == '>' || ch == '^'
+}
+
+@(private)
+align_from_char :: proc "contextless" (ch: u8) -> Align_Kind {
+	if ch == '<' do return .Left
+	if ch == '>' do return .Right
+	if ch == '^' do return .Center
+	return .None
+}
+
+@(private)
+parse_spec :: proc "contextless" (raw: []u8) -> (spec: Format_Spec, ok: bool) {
+	spec.fill[0] = ' '
+	spec.fill_len = 1
+	pos := 0
+	end := len(raw)
+	if pos >= end do return spec, true
+
+	// Optional [fill]align: check if a UTF-8 rune is immediately followed by <, >, or ^.
+	_, rune_width := utf8.decode_rune_bytes(raw[pos:end])
+	if rune_width > 0 && pos + rune_width < end && is_align_char(raw[pos + rune_width]) {
+		for i in 0 ..< rune_width {
+			spec.fill[i] = raw[pos + i]
+		}
+		spec.fill_len = rune_width
+		spec.align = align_from_char(raw[pos + rune_width])
+		pos += rune_width + 1
+	} else if is_align_char(raw[pos]) {
+		spec.align = align_from_char(raw[pos])
+		pos += 1
+	}
+
+	// Optional sign (+, -, space).
+	if pos < end {
+		if raw[pos] == '+' {
+			spec.sign = .Plus
+			spec.has_sign = true
+			pos += 1
+		} else if raw[pos] == '-' {
+			spec.sign = .Minus
+			spec.has_sign = true
+			pos += 1
+		} else if raw[pos] == ' ' {
+			spec.sign = .Space
+			spec.has_sign = true
+			pos += 1
+		}
+	}
+
+	// Optional zero-pad flag.
+	if pos < end && raw[pos] == '0' {
+		spec.zero_pad = true
+		pos += 1
+	}
+
+	// Optional width.
+	for pos < end && raw[pos] >= '0' && raw[pos] <= '9' {
+		digit := int(raw[pos] - '0')
+		if spec.width > (1000000 - digit) / 10 do return {}, false
+		spec.width = spec.width * 10 + digit
+		pos += 1
+	}
+
+	// Optional .precision.
+	if pos < end && raw[pos] == '.' {
+		pos += 1
+		if pos >= end || raw[pos] < '0' || raw[pos] > '9' do return {}, false
+		spec.has_precision = true
+		for pos < end && raw[pos] >= '0' && raw[pos] <= '9' {
+			digit := int(raw[pos] - '0')
+			if spec.precision > (1000000 - digit) / 10 do return {}, false
+			spec.precision = spec.precision * 10 + digit
+			pos += 1
+		}
+	}
+
+	// Optional single-byte type specifier.
+	if pos < end {
+		ch := raw[pos]
+		switch ch {
+		case 'd', 'x', 'X', 'b', 'o', 'f', 'e', 'E', 'g', 'G', 's', 'p', 'c':
+			spec.kind = ch
+			pos += 1
+		case:
+			return {}, false
+		}
+	}
+
+	if pos != end do return {}, false
+	return spec, true
+}
+
+@(private)
+emit_padded_parts :: proc "contextless" (
+	sink:           ^Sink,
+	spec:           ^Format_Spec,
+	prefix:         []u8,
+	body:           []u8,
+	body_width:     int,
+	default_align:  Align_Kind,
+	allow_zero_pad: bool,
+) -> bool {
+	total_width := len(prefix) + body_width
+	pad := spec.width - total_width
+	if pad <= 0 {
+		if !sink_write_bytes(sink, prefix) do return false
+		return sink_write_bytes(sink, body)
+	}
+
+	if spec.zero_pad && spec.align == .None && allow_zero_pad {
+		if !sink_write_bytes(sink, prefix) do return false
+		if !sink_write_repeated_byte(sink, '0', pad) do return false
+		return sink_write_bytes(sink, body)
+	}
+
+	effective_align := spec.align
+	if effective_align == .None do effective_align = default_align
+	fill := spec.fill[:spec.fill_len]
+
+	switch effective_align {
+	case .Left:
+		if !sink_write_bytes(sink, prefix) do return false
+		if !sink_write_bytes(sink, body) do return false
+		return sink_write_repeated_bytes(sink, fill, pad)
+	case .Right, .None:
+		if !sink_write_repeated_bytes(sink, fill, pad) do return false
+		if !sink_write_bytes(sink, prefix) do return false
+		return sink_write_bytes(sink, body)
+	case .Center:
+		left_pad := pad / 2
+		right_pad := pad - left_pad
+		if !sink_write_repeated_bytes(sink, fill, left_pad) do return false
+		if !sink_write_bytes(sink, prefix) do return false
+		if !sink_write_bytes(sink, body) do return false
+		return sink_write_repeated_bytes(sink, fill, right_pad)
+	}
+	return false
+}
+
+@(private)
+emit_padded_float :: proc "contextless" (
+	sink:   ^Sink,
+	spec:   ^Format_Spec,
+	prefix: []u8,
+	plan:   ^Float_Plan,
+) -> bool {
+	total_width := len(prefix) + plan.body_length
+	pad := spec.width - total_width
+	if pad <= 0 {
+		if !sink_write_bytes(sink, prefix) do return false
+		return float_emit_body(sink, plan)
+	}
+
+	allow_zero_pad := plan.class == .Finite || plan.class == .Zero
+	if spec.zero_pad && spec.align == .None && allow_zero_pad {
+		if !sink_write_bytes(sink, prefix) do return false
+		if !sink_write_repeated_byte(sink, '0', pad) do return false
+		return float_emit_body(sink, plan)
+	}
+
+	effective_align := spec.align
+	if effective_align == .None do effective_align = .Right
+	fill := spec.fill[:spec.fill_len]
+
+	switch effective_align {
+	case .Left:
+		if !sink_write_bytes(sink, prefix) do return false
+		if !float_emit_body(sink, plan) do return false
+		return sink_write_repeated_bytes(sink, fill, pad)
+	case .Right, .None:
+		if !sink_write_repeated_bytes(sink, fill, pad) do return false
+		if !sink_write_bytes(sink, prefix) do return false
+		return float_emit_body(sink, plan)
+	case .Center:
+		left_pad := pad / 2
+		right_pad := pad - left_pad
+		if !sink_write_repeated_bytes(sink, fill, left_pad) do return false
+		if !sink_write_bytes(sink, prefix) do return false
+		if !float_emit_body(sink, plan) do return false
+		return sink_write_repeated_bytes(sink, fill, right_pad)
+	}
+	return false
+}
+
+@(private)
+truncate_utf8_runes :: proc "contextless" (data: []u8, max_runes: int) -> (slice: []u8, rune_count: int) {
+	if max_runes <= 0 do return data[:0], 0
+	offset := 0
+	count := 0
+	for offset < len(data) && count < max_runes {
+		_, width := utf8.decode_rune_bytes(data[offset:])
+		if width <= 0 do break
+		offset += width
+		count += 1
+	}
+	return data[:offset], count
+}
+
+@(private)
+format_integer_value :: proc "contextless" (sink: ^Sink, spec: ^Format_Spec, negative: bool, magnitude: u64, allow_pointer: bool) -> bool {
+	if spec.has_precision do return false
+
+	if spec.kind == 'c' {
+		if spec.has_sign || spec.zero_pad do return false
+		if negative || magnitude > u64(utf8.MAXIMUM_RUNE) do return false
+		code_point := u32(magnitude)
+		if !utf8.is_valid_rune(code_point) do return false
+		encoded, width := utf8.encode_rune(code_point)
+		return emit_padded_parts(sink, spec, nil, encoded[:width], 1, .Left, false)
+	}
+
+	if spec.kind == 'p' {
+		if !allow_pointer || spec.has_sign do return false
+		buf: [64]u8
+		digits, ok := format_uint_digits(&buf, magnitude, 16, false)
+		if !ok do return false
+		prefix := [2]u8{'0', 'x'}
+		return emit_padded_parts(sink, spec, prefix[:], digits, len(digits), .Left, true)
+	}
+
+	base := 10
+	uppercase := false
+	switch spec.kind {
+	case 0, 'd':
+		base = 10
+	case 'x':
+		base = 16
+	case 'X':
+		base = 16
+		uppercase = true
+	case 'b':
+		base = 2
+	case 'o':
+		base = 8
+	case:
+		return false
+	}
+
+	buf: [64]u8
+	digits, ok := format_uint_digits(&buf, magnitude, base, uppercase)
+	if !ok do return false
+
+	sign_buf: [1]u8
+	prefix: []u8
+	if negative {
+		sign_buf[0] = '-'
+		prefix = sign_buf[:]
+	} else if spec.sign == .Plus {
+		sign_buf[0] = '+'
+		prefix = sign_buf[:]
+	} else if spec.sign == .Space {
+		sign_buf[0] = ' '
+		prefix = sign_buf[:]
+	}
+	return emit_padded_parts(sink, spec, prefix, digits, len(digits), .Right, true)
+}
+
+@(private)
+format_value_with_spec :: proc "contextless" (sink: ^Sink, arg: Value, spec: ^Format_Spec) -> bool {
+	switch v in arg {
+	case nil:
+		if spec.kind != 0 && spec.kind != 's' do return false
+		if spec.has_sign || spec.zero_pad do return false
+		text := transmute([]u8)string("nil")
+		width := len(text)
+		if spec.has_precision && spec.precision < width {
+			text = text[:spec.precision]
+			width = spec.precision
+		}
+		return emit_padded_parts(sink, spec, nil, text, width, .Left, false)
+
+	case bool:
+		if spec.kind != 0 && spec.kind != 's' do return false
+		if spec.has_sign || spec.zero_pad || spec.has_precision do return false
+		text := transmute([]u8)string("false")
+		if v do text = transmute([]u8)string("true")
+		return emit_padded_parts(sink, spec, nil, text, len(text), .Left, false)
+
+	case i64:
+		negative := v < 0
+		magnitude := u64(v)
+		if negative {
+			magnitude = u64(-(v + 1)) + 1
+		}
+		return format_integer_value(sink, spec, negative, magnitude, false)
+
+	case u64:
+		return format_integer_value(sink, spec, false, v, true)
+
+	case f64:
+		mode := Float_Mode.General
+		uppercase := false
+		precision := -1
+		switch spec.kind {
+		case 0:
+			if spec.has_precision {
+				mode = .Fixed
+				precision = spec.precision
+			} else {
+				mode = .General
+				precision = -1
+			}
+		case 'f':
+			mode = .Fixed
+			if spec.has_precision {
+				precision = spec.precision
+			} else {
+				precision = 6
+			}
+		case 'e':
+			mode = .Scientific
+			if spec.has_precision {
+				precision = spec.precision
+			} else {
+				precision = 6
+			}
+		case 'E':
+			mode = .Scientific
+			uppercase = true
+			if spec.has_precision {
+				precision = spec.precision
+			} else {
+				precision = 6
+			}
+		case 'g':
+			mode = .General
+			if spec.has_precision {
+				precision = spec.precision
+			} else {
+				precision = 6
+			}
+		case 'G':
+			mode = .General
+			uppercase = true
+			if spec.has_precision {
+				precision = spec.precision
+			} else {
+				precision = 6
+			}
+		case:
+			return false
+		}
+
+		plan := float_prepare(v, mode, precision, uppercase)
+		sign_buf: [1]u8
+		prefix: []u8
+		if plan.class == .NaN {
+			prefix = nil
+		} else if plan.class == .Inf {
+			if plan.negative {
+				sign_buf[0] = '-'
+			} else if spec.sign == .Space {
+				sign_buf[0] = ' '
+			} else {
+				sign_buf[0] = '+'
+			}
+			prefix = sign_buf[:]
+		} else if plan.negative {
+			sign_buf[0] = '-'
+			prefix = sign_buf[:]
+		} else if spec.sign == .Plus {
+			sign_buf[0] = '+'
+			prefix = sign_buf[:]
+		} else if spec.sign == .Space {
+			sign_buf[0] = ' '
+			prefix = sign_buf[:]
+		}
+		return emit_padded_float(sink, spec, prefix, &plan)
+
+	case string:
+		if spec.kind != 0 && spec.kind != 's' do return false
+		if spec.has_sign || spec.zero_pad do return false
+		data := transmute([]u8)v
+		display_width := 0
+		if spec.has_precision {
+			data, display_width = truncate_utf8_runes(data, spec.precision)
+		} else {
+			display_width = utf8.rune_count_bytes(data)
+		}
+		return emit_padded_parts(sink, spec, nil, data, display_width, .Left, false)
+
+	case []u8:
+		if spec.kind != 0 && spec.kind != 's' do return false
+		if spec.has_sign || spec.zero_pad do return false
+		data := v
+		if spec.has_precision && spec.precision < len(data) {
+			data = data[:spec.precision]
+		}
+		return emit_padded_parts(sink, spec, nil, data, len(data), .Left, false)
+
+	case Rune:
+		if spec.kind != 0 && spec.kind != 'c' do return false
+		if spec.has_sign || spec.zero_pad || spec.has_precision do return false
+		encoded, width := utf8.encode_rune(u32(v))
+		return emit_padded_parts(sink, spec, nil, encoded[:width], 1, .Left, false)
+
+	case Pointer:
+		if spec.has_sign || spec.has_precision do return false
+		buf: [64]u8
+		switch spec.kind {
+		case 0, 'p':
+			digits, ok := format_uint_digits(&buf, u64(v), 16, false)
+			if !ok do return false
+			prefix := [2]u8{'0', 'x'}
+			return emit_padded_parts(sink, spec, prefix[:], digits, len(digits), .Left, true)
+		case 'x':
+			digits, ok := format_uint_digits(&buf, u64(v), 16, false)
+			if !ok do return false
+			return emit_padded_parts(sink, spec, nil, digits, len(digits), .Right, true)
+		case 'X':
+			digits, ok := format_uint_digits(&buf, u64(v), 16, true)
+			if !ok do return false
+			return emit_padded_parts(sink, spec, nil, digits, len(digits), .Right, true)
+		case:
+			return false
+		}
+	}
+	return false
+}
+
+@(private)
+write_template_sink :: proc "contextless" (sink: ^Sink, template: string, args: []Value) -> bool {
+	bytes := transmute([]u8)template
+	pos := 0
+	literal_start := 0
+	next_auto_index := 0
+
+	for pos < len(bytes) {
+		ch := bytes[pos]
+		if ch == '{' {
+			if pos > literal_start {
+				if !sink_write_bytes(sink, bytes[literal_start:pos]) do return false
+			}
+			if pos + 1 < len(bytes) && bytes[pos + 1] == '{' {
+				if !sink_write_byte(sink, '{') do return false
+				pos += 2
+				literal_start = pos
+				continue
+			}
+
+			// Find matching closing '}'.
+			close := pos + 1
+			for close < len(bytes) && bytes[close] != '}' {
+				if bytes[close] == '{' do return false
+				close += 1
+			}
+			if close >= len(bytes) do return false
+
+			inside := bytes[pos + 1 : close]
+			colon := -1
+			for i in 0 ..< len(inside) {
+				if inside[i] == ':' {
+					colon = i
+					break
+				}
+			}
+
+			index_bytes := inside
+			spec_bytes: []u8
+			if colon >= 0 {
+				index_bytes = inside[:colon]
+				spec_bytes = inside[colon + 1:]
+			}
+
+			arg_index := 0
+			if len(index_bytes) == 0 {
+				arg_index = next_auto_index
+				next_auto_index += 1
+			} else {
+				for b in index_bytes {
+					if b < '0' || b > '9' do return false
+					digit := int(b - '0')
+					if arg_index > (1000000 - digit) / 10 do return false
+					arg_index = arg_index * 10 + digit
+				}
+			}
+			if arg_index < 0 || arg_index >= len(args) do return false
+
+			spec, spec_ok := parse_spec(spec_bytes)
+			if !spec_ok do return false
+			if !format_value_with_spec(sink, args[arg_index], &spec) do return false
+
+			pos = close + 1
+			literal_start = pos
+		} else if ch == '}' {
+			if pos > literal_start {
+				if !sink_write_bytes(sink, bytes[literal_start:pos]) do return false
+			}
+			if pos + 1 < len(bytes) && bytes[pos + 1] == '}' {
+				if !sink_write_byte(sink, '}') do return false
+				pos += 2
+				literal_start = pos
+				continue
+			}
+			return false
+		} else {
+			pos += 1
+		}
+	}
+
+	if literal_start < len(bytes) {
+		if !sink_write_bytes(sink, bytes[literal_start:]) do return false
+	}
+	return true
+}
+
+// Formats template with args directly into builder.
+// Returns false on malformed templates, out-of-range indices, incompatible specs, or OOM.
+write_template_builder :: proc "contextless" (builder: ^strings.String_Builder, template: string, args: []Value) -> bool {
+	if builder == nil do return false
+	sink := Sink{builder = builder}
+	return write_template_sink(&sink, template, args)
+}
+
+// Formats template with args directly into writer.
+// Returns false on malformed templates, out-of-range indices, incompatible specs, or buffer full.
+write_template_slice_writer :: proc "contextless" (writer: ^io.Slice_Writer, template: string, args: []Value) -> bool {
+	if writer == nil do return false
+	sink := Sink{writer = writer}
+	return write_template_sink(&sink, template, args)
+}
+
+// Formats template with args into either a `^strings.String_Builder` or an `^io.Slice_Writer`.
+write_template :: proc{write_template_builder, write_template_slice_writer}
+
+// Formats template with args into a newly allocated string inside arena.
+// Rewinds arena to its entry mark and returns `("", false)` on error.
+format_arena :: proc "contextless" (arena: ^memory.Arena, template: string, args: []Value) -> (text: string, ok: bool) {
+	if arena == nil do return "", false
+	mark := memory.arena_mark(arena)
+	builder := strings.builder_make(arena)
+	if !write_template_builder(&builder, template, args) {
+		memory.arena_reset(arena, mark)
+		return "", false
+	}
+	return strings.builder_to_string(&builder), true
+}
+
+// Formats template with args directly into caller-owned destination without allocation.
+// Returns `(nil, false)` on malformed templates, incompatible specs, or insufficient buffer space.
+format_slice :: proc "contextless" (destination: []u8, template: string, args: []Value) -> (written: []u8, ok: bool) {
+	writer := io.slice_writer_make(destination)
+	if !write_template_slice_writer(&writer, template, args) do return nil, false
+	return io.slice_writer_written(&writer), true
+}

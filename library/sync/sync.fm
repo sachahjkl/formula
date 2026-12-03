@@ -1,0 +1,339 @@
+module sync
+
+// Freestanding, zero-initialization-is-valid (ZII) synchronization primitives
+// built strictly on Formula's `Atomic(T)` and `base:intrinsics`: `Spin_Lock`,
+// `Ticket_Lock`, `Once` (`Once_State`), `Wait_Group`, `Seq_Lock`, and the
+// wait-free bounded power-of-two `Spsc_Ring($Element)`. Zero OS imports and
+// zero hidden allocations; works identically in `#run`, Linux, Windows, UEFI,
+// and Modus.
+//
+// ```formula
+// module example
+//
+// import "formula:sync"
+//
+// main :: proc() -> int {
+// 	lock: sync.Spin_Lock
+// 	assert(sync.spin_lock_try_acquire(&lock))
+// 	assert(sync.spin_lock_is_locked(&lock))
+// 	sync.spin_lock_release(&lock)
+// 	assert(!sync.spin_lock_is_locked(&lock))
+//
+// 	once: sync.Once
+// 	initialized := 0
+// 	if sync.once_begin(&once) {
+// 		initialized += 1
+// 		sync.once_complete(&once)
+// 	}
+// 	assert(sync.once_is_done(&once) && !sync.once_begin(&once) && initialized == 1)
+//
+// 	storage: [4]u32
+// 	ring, ok := sync.spsc_make(storage[:])
+// 	assert(ok && sync.spsc_capacity(&ring) == 4 && sync.spsc_is_empty(&ring))
+// 	assert(sync.spsc_try_push(&ring, 10) && sync.spsc_try_push(&ring, 20))
+// 	first, popped := sync.spsc_try_pop(&ring)
+// 	assert(popped && first == 10 && sync.spsc_count(&ring) == 1)
+// 	return 0
+// }
+// ```
+
+import "base:intrinsics"
+
+// ============================================================================
+// Spin_Lock
+// ============================================================================
+
+// Unfair test-and-test-and-set mutual exclusion spin lock.
+// The zero value is unlocked and ready for immediate use.
+Spin_Lock :: struct {
+	locked: Atomic(u32),
+}
+
+// Acquires lock, spinning with `intrinsics.cpu_relax()` until available.
+spin_lock_acquire :: proc "contextless" (lock: ^Spin_Lock) {
+	if lock == nil do return
+	for {
+		_, acquired := lock.locked.compare_exchange(0, 1, .Acquire, .Relaxed)
+		if acquired do return
+		for lock.locked.load(.Relaxed) != 0 {
+			intrinsics.cpu_relax()
+		}
+	}
+}
+
+// Attempts to acquire lock once without spinning, returning true on success.
+spin_lock_try_acquire :: proc "contextless" (lock: ^Spin_Lock) -> bool {
+	if lock == nil do return false
+	_, acquired := lock.locked.compare_exchange(0, 1, .Acquire, .Relaxed)
+	return acquired
+}
+
+// Releases lock with release memory ordering.
+spin_lock_release :: proc "contextless" (lock: ^Spin_Lock) {
+	if lock == nil do return
+	lock.locked.store(0, .Release)
+}
+
+// Reports whether lock is currently held.
+spin_lock_is_locked :: proc "contextless" (lock: ^Spin_Lock) -> bool {
+	if lock == nil do return false
+	return lock.locked.load(.Acquire) != 0
+}
+
+// ============================================================================
+// Ticket_Lock
+// ============================================================================
+
+// Fair FIFO ticket spin lock that grants ownership in arrival order.
+// The zero value is unlocked and ready for immediate use.
+Ticket_Lock :: struct {
+	next_ticket: Atomic(u32),
+	now_serving: Atomic(u32),
+}
+
+// Acquires lock in strict FIFO order, spinning until its ticket is served.
+ticket_lock_acquire :: proc "contextless" (lock: ^Ticket_Lock) {
+	if lock == nil do return
+	ticket := lock.next_ticket.add(1, .Relaxed)
+	for lock.now_serving.load(.Acquire) != ticket {
+		intrinsics.cpu_relax()
+	}
+}
+
+// Attempts to acquire lock immediately without taking a queued ticket.
+ticket_lock_try_acquire :: proc "contextless" (lock: ^Ticket_Lock) -> bool {
+	if lock == nil do return false
+	serving := lock.now_serving.load(.Acquire)
+	_, acquired := lock.next_ticket.compare_exchange(serving, serving + 1, .Acquire, .Relaxed)
+	return acquired
+}
+
+// Releases lock and advances `now_serving` to wake the next queued waiter.
+ticket_lock_release :: proc "contextless" (lock: ^Ticket_Lock) {
+	if lock == nil do return
+	serving := lock.now_serving.load(.Relaxed)
+	lock.now_serving.store(serving + 1, .Release)
+}
+
+// ============================================================================
+// Once
+// ============================================================================
+
+// Lifecycle state of a one-time initialization guard (`Once`).
+Once_State :: enum u32 {
+	Uninitialized = 0,
+	Running       = 1,
+	Done          = 2,
+}
+
+// One-time initialization guard safe for concurrent callers.
+// The zero value is `.Uninitialized` and ready for immediate use.
+Once :: struct {
+	state: Atomic(Once_State),
+}
+
+// Claims one-time initialization of once.
+// Returns true for exactly one caller, which must finish by calling `once_complete`.
+// Concurrent callers spin until `once_complete` runs and then return false.
+once_begin :: proc "contextless" (once: ^Once) -> bool {
+	if once == nil do return false
+	if once.state.load(.Acquire) == .Done do return false
+	_, claimed := once.state.compare_exchange(.Uninitialized, .Running, .Acquire, .Acquire)
+	if claimed do return true
+	for once.state.load(.Acquire) != .Done {
+		intrinsics.cpu_relax()
+	}
+	return false
+}
+
+// Publishes completion of once with release ordering, unblocking waiting callers.
+once_complete :: proc "contextless" (once: ^Once) {
+	if once == nil do return
+	once.state.store(.Done, .Release)
+}
+
+// Reports whether once has completed initialization.
+once_is_done :: proc "contextless" (once: ^Once) -> bool {
+	if once == nil do return false
+	return once.state.load(.Acquire) == .Done
+}
+
+// ============================================================================
+// Wait_Group
+// ============================================================================
+
+// Counter barrier that waits until a dynamic set of tasks finishes.
+// The zero value has count 0 and is ready for immediate use.
+Wait_Group :: struct {
+	counter: Atomic(int),
+}
+
+// Adds delta to group's active task count.
+wait_group_add :: proc "contextless" (group: ^Wait_Group, delta: int) {
+	if group == nil || delta == 0 do return
+	_ = group.counter.add(delta, .Acq_Rel)
+}
+
+// Decrements group's active task count by one with release ordering.
+wait_group_done :: proc "contextless" (group: ^Wait_Group) {
+	if group == nil do return
+	_ = group.counter.sub(1, .Acq_Rel)
+}
+
+// Returns the current active task count of group.
+wait_group_count :: proc "contextless" (group: ^Wait_Group) -> int {
+	if group == nil do return 0
+	return group.counter.load(.Acquire)
+}
+
+// Spins until group's active task count reaches zero or less.
+wait_group_wait :: proc "contextless" (group: ^Wait_Group) {
+	if group == nil do return
+	for group.counter.load(.Acquire) > 0 {
+		intrinsics.cpu_relax()
+	}
+}
+
+// ============================================================================
+// Seq_Lock
+// ============================================================================
+
+// Optimistic sequence lock for lock-free concurrent readers and serialized writers.
+// Even sequence numbers indicate consistent state; odd values indicate an active write.
+// The zero value is consistent (sequence 0) and ready for immediate use.
+Seq_Lock :: struct {
+	sequence: Atomic(u64),
+}
+
+// Enters a write critical section, serializing concurrent writers and marking the
+// sequence odd before protected fields are modified.
+seq_lock_write_begin :: proc "contextless" (lock: ^Seq_Lock) {
+	if lock == nil do return
+	for {
+		current := lock.sequence.load(.Relaxed)
+		if (current & 1) != 0 {
+			intrinsics.cpu_relax()
+			continue
+		}
+		_, acquired := lock.sequence.compare_exchange(current, current + 1, .Acquire, .Relaxed)
+		if acquired {
+			// Ensure readers observe the odd sequence before any payload store.
+			intrinsics.atomic_thread_fence(.Release)
+			return
+		}
+	}
+}
+
+// Exits a write critical section, publishing all payload stores and advancing
+// the sequence to the next even number.
+seq_lock_write_end :: proc "contextless" (lock: ^Seq_Lock) {
+	if lock == nil do return
+	current := lock.sequence.load(.Relaxed)
+	lock.sequence.store(current + 1, .Release)
+}
+
+// Waits for a consistent (even) sequence number and returns it to begin an
+// optimistic read section.
+seq_lock_read_begin :: proc "contextless" (lock: ^Seq_Lock) -> u64 {
+	if lock == nil do return 0
+	for {
+		seq := lock.sequence.load(.Acquire)
+		if (seq & 1) == 0 do return seq
+		intrinsics.cpu_relax()
+	}
+}
+
+// Validates an optimistic read that started at start_sequence.
+// Returns true if a writer started or completed concurrently and the reader must retry.
+seq_lock_read_retry :: proc "contextless" (lock: ^Seq_Lock, start_sequence: u64) -> bool {
+	if lock == nil do return false
+	// Prevent payload loads from reordering past the closing sequence check.
+	intrinsics.atomic_thread_fence(.Acquire)
+	return lock.sequence.load(.Relaxed) != start_sequence
+}
+
+// ============================================================================
+// Spsc_Ring
+// ============================================================================
+
+// Wait-free bounded single-producer single-consumer ring buffer backed by a
+// caller-owned power-of-two slice. Uses acquire/release monotonic 64-bit indices
+// separated by cache-line padding to avoid false sharing.
+// The zero value has capacity 0, is empty and full, and rejects pushes/pops cleanly.
+Spsc_Ring :: struct($Element: typeid) {
+	buffer:    []Element,
+	mask:      u64,
+	head:      Atomic(u64),
+	_pad_head: [56]u8,
+	tail:      Atomic(u64),
+}
+
+// Creates an empty `Spsc_Ring` over storage.
+// Returns false when len(storage) is zero or not a power of two.
+spsc_make :: proc "contextless" (storage: []$Element) -> (ring: Spsc_Ring(Element), ok: bool) {
+	length := len(storage)
+	if length <= 0 || (length & (length - 1)) != 0 {
+		return Spsc_Ring(Element){}, false
+	}
+	return Spsc_Ring(Element){
+		buffer = storage,
+		mask   = u64(length - 1),
+	}, true
+}
+
+// Attempts to push value into ring from the producer side.
+// Returns false when ring is nil, uninitialized, or full.
+spsc_try_push :: proc "contextless" (ring: ^Spsc_Ring($Element), value: Element) -> bool {
+	if ring == nil || len(ring.buffer) == 0 do return false
+	capacity := u64(len(ring.buffer))
+	tail := ring.tail.load(.Relaxed)
+	head := ring.head.load(.Acquire)
+	if tail - head >= capacity do return false
+	ring.buffer[int(tail & ring.mask)] = value
+	ring.tail.store(tail + 1, .Release)
+	return true
+}
+
+// Attempts to pop the oldest element from ring on the consumer side.
+// Returns `(zero, false)` when ring is nil, uninitialized, or empty.
+spsc_try_pop :: proc "contextless" (ring: ^Spsc_Ring($Element)) -> (value: Element, ok: bool) {
+	zero: Element
+	if ring == nil || len(ring.buffer) == 0 do return zero, false
+	head := ring.head.load(.Relaxed)
+	tail := ring.tail.load(.Acquire)
+	if head == tail do return zero, false
+	value = ring.buffer[int(head & ring.mask)]
+	ring.head.store(head + 1, .Release)
+	return value, true
+}
+
+// Returns the approximate number of elements currently buffered in ring.
+spsc_count :: proc "contextless" (ring: ^Spsc_Ring($Element)) -> int {
+	if ring == nil || len(ring.buffer) == 0 do return 0
+	head := ring.head.load(.Acquire)
+	tail := ring.tail.load(.Acquire)
+	diff := tail - head
+	capacity := u64(len(ring.buffer))
+	if diff > capacity do return int(capacity)
+	return int(diff)
+}
+
+// Returns the fixed power-of-two capacity of ring.
+spsc_capacity :: proc "contextless" (ring: ^Spsc_Ring($Element)) -> int {
+	if ring == nil do return 0
+	return len(ring.buffer)
+}
+
+// Reports whether ring currently holds zero elements.
+spsc_is_empty :: proc "contextless" (ring: ^Spsc_Ring($Element)) -> bool {
+	if ring == nil || len(ring.buffer) == 0 do return true
+	return ring.head.load(.Acquire) == ring.tail.load(.Acquire)
+}
+
+// Reports whether ring is currently full (or has capacity 0).
+spsc_is_full :: proc "contextless" (ring: ^Spsc_Ring($Element)) -> bool {
+	if ring == nil || len(ring.buffer) == 0 do return true
+	head := ring.head.load(.Acquire)
+	tail := ring.tail.load(.Acquire)
+	return tail - head >= u64(len(ring.buffer))
+}
