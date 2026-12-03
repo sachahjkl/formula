@@ -1,0 +1,533 @@
+module module_run
+
+// Loads a Modus v9 `.module` file in this Linux process, validates the format
+// contract (header, table directory, segments, W^X, imports, RELR rebases,
+// own-hash place, record stream places, and entry export), maps `memory_size`
+// via `formula:linux`, copies segments, applies RELR rebases, writes the
+// BLAKE3 hash into the own-hash place when present, writes record stream
+// indexes, applies W^X segment protections, calls the entry export as
+// `proc "c" () -> i64`, prints `entry gave <result>\n`, and exits with
+// `int(result)` (125 on validation or load refusal, 2 on invalid arguments).
+//
+// usage: module_run <file.module>
+
+import "formula:crypto"
+import "formula:format"
+import "formula:linux"
+import "formula:memory"
+import "formula:os"
+
+EXIT_USAGE   :: 2
+EXIT_REFUSAL :: 125
+
+PAGE_SIZE                   :: u64(4096)
+HASH_SIZE                   :: u64(32)
+HEADER_SIZE                 :: u64(48)
+MODULE_VERSION              :: u32(9)
+MACHINE_X86_64              :: u32(1)
+TABLE_COUNT_KNOWN           :: 20
+CATEGORY_MAXIMUM            :: u8(7)
+PROCESSES_MAXIMUM           :: u8(1)
+SUBJECT_VALID_MASK          :: u16(0x0FFF)
+REBASE_WORD_SIZE            :: u32(8)
+REBASE_WORD_BYTES           :: u64(8)
+REBASE_BITMAP_LOCATIONS     :: u64(63)
+RECORD_STREAM_INDEX_MAXIMUM :: u32(64)
+RECORD_STREAM_PLACE_SIZE    :: u64(4)
+MAX_MEMORY_SIZE             :: u64(1) << 40
+
+TABLE_SEGMENTS       :: 1
+TABLE_IMPORTS        :: 2
+TABLE_IMPORT_SLOTS   :: 3
+TABLE_EXPORTS        :: 4
+TABLE_REBASES        :: 5
+TABLE_OWN_HASH       :: 13
+TABLE_RECORD_OUTPUTS :: 14
+TABLE_RECORD_INPUTS  :: 15
+
+SEGMENT_READ                 :: u32(1)
+SEGMENT_WRITE                :: u32(2)
+SEGMENT_EXECUTE              :: u32(4)
+SEGMENT_READ_ONLY_AFTER_LOAD :: u32(8)
+
+RECORD_OUTPUT_PLACE_OFFSET :: u32(32)
+RECORD_INPUT_PLACE_OFFSET  :: u32(40)
+
+Table_Entry :: struct {
+	offset:      u64,
+	count:       u32,
+	record_size: u32,
+}
+
+Segment :: struct {
+	file_offset:   u64,
+	file_size:     u64,
+	memory_offset: u64,
+	memory_size:   u64,
+	flags:         u32,
+}
+
+Entry_Procedure :: #type proc "c" () -> i64
+
+read_u16_le :: proc "contextless" (bytes: []u8, offset: int) -> u16 {
+	return u16(bytes[offset]) | (u16(bytes[offset + 1]) << 8)
+}
+
+read_u32_le :: proc "contextless" (bytes: []u8, offset: int) -> u32 {
+	return u32(bytes[offset]) |
+		(u32(bytes[offset + 1]) << 8) |
+		(u32(bytes[offset + 2]) << 16) |
+		(u32(bytes[offset + 3]) << 24)
+}
+
+read_u64_le :: proc "contextless" (bytes: []u8, offset: int) -> u64 {
+	return u64(read_u32_le(bytes, offset)) | (u64(read_u32_le(bytes, offset + 4)) << 32)
+}
+
+write_u32_le :: proc "contextless" (bytes: []u8, offset: int, value: u32) {
+	bytes[offset + 0] = u8(value & 0xFF)
+	bytes[offset + 1] = u8((value >> 8) & 0xFF)
+	bytes[offset + 2] = u8((value >> 16) & 0xFF)
+	bytes[offset + 3] = u8((value >> 24) & 0xFF)
+}
+
+write_u64_le :: proc "contextless" (bytes: []u8, offset: int, value: u64) {
+	write_u32_le(bytes, offset, u32(value & 0xFFFF_FFFF))
+	write_u32_le(bytes, offset + 4, u32((value >> 32) & 0xFFFF_FFFF))
+}
+
+// Reads a little-endian u32 field from a variable-width table record,
+// zero-extending any bytes past `record_size` (matching Modus v9 forward
+// compatibility semantics).
+read_record_u32 :: proc "contextless" (bytes: []u8, record_offset: u64, record_size: u32, field_offset: u32) -> u32 {
+	value: u32 = 0
+	for byte_index in u32(0) ..< 4 {
+		relative := field_offset + byte_index
+		if relative >= record_size do break
+		value |= u32(bytes[int(record_offset) + int(relative)]) << (8 * byte_index)
+	}
+	return value
+}
+
+// Reads a little-endian u64 field from a variable-width table record,
+// zero-extending any bytes past `record_size`.
+read_record_u64 :: proc "contextless" (bytes: []u8, record_offset: u64, record_size: u32, field_offset: u32) -> u64 {
+	value: u64 = 0
+	for byte_index in u32(0) ..< 8 {
+		relative := field_offset + byte_index
+		if relative >= record_size do break
+		value |= u64(bytes[int(record_offset) + int(relative)]) << u64(8 * byte_index)
+	}
+	return value
+}
+
+// Overflow-safe check that `[offset, offset + count)` lies within `[start, start + size)`.
+range_contains :: proc "contextless" (start: u64, size: u64, offset: u64, count: u64) -> bool {
+	if offset < start do return false
+	relative := offset - start
+	return relative <= size && size - relative >= count
+}
+
+// Overflow-safe check that two byte ranges share at least one byte.
+ranges_overlap :: proc "contextless" (first_start: u64, first_size: u64, second_start: u64, second_size: u64) -> bool {
+	if first_start <= second_start {
+		return second_start - first_start < first_size
+	}
+	return first_start - second_start < second_size
+}
+
+// Returns true when `[offset, offset + count)` lies inside one segment with
+// Write and without Execute.
+range_is_writable :: proc "contextless" (segments: []Segment, offset: u64, count: u64) -> bool {
+	for segment in segments {
+		if range_contains(segment.memory_offset, segment.memory_size, offset, count) {
+			return (segment.flags & SEGMENT_WRITE) != 0 && (segment.flags & SEGMENT_EXECUTE) == 0
+		}
+	}
+	return false
+}
+
+// Returns true when `[offset, offset + count)` lies inside one segment that
+// stays writable after loading (Write, no Execute, no Read_Only_After_Load).
+range_is_persistently_writable :: proc "contextless" (segments: []Segment, offset: u64, count: u64) -> bool {
+	for segment in segments {
+		if range_contains(segment.memory_offset, segment.memory_size, offset, count) {
+			return (segment.flags & SEGMENT_WRITE) != 0 &&
+				(segment.flags & SEGMENT_EXECUTE) == 0 &&
+				(segment.flags & SEGMENT_READ_ONLY_AFTER_LOAD) == 0
+		}
+	}
+	return false
+}
+
+location_overlaps_stream_places :: proc "contextless" (places: []u64, location: u64) -> bool {
+	for place in places {
+		if ranges_overlap(location, REBASE_WORD_BYTES, place, RECORD_STREAM_PLACE_SIZE) {
+			return true
+		}
+	}
+	return false
+}
+
+// Prints a formatted refusal to standard error and returns EXIT_REFUSAL (125).
+fail_message :: proc(arena: ^memory.Arena, file_path: string, reason: string) -> int {
+	values := [2]format.Value{format.value(file_path), format.value(reason)}
+	if line, ok := format.format_arena(arena, "module_run: {}: {}\n", values[:]); ok {
+		_ = os.write_standard_error(line)
+	} else {
+		_ = os.write_standard_error("module_run: refusal\n")
+	}
+	return EXIT_REFUSAL
+}
+
+// Validates that every RELR rebase target lies in a writable non-executable
+// segment and does not collide with any record stream place.
+validate_rebases :: proc "contextless" (file_bytes: []u8, rebases_table: Table_Entry, segments: []Segment, stream_places: []u64) -> bool {
+	cursor: u64 = 0
+	for word_index in u32(0) ..< rebases_table.count {
+		word_offset := int(rebases_table.offset + u64(word_index) * REBASE_WORD_BYTES)
+		word := read_u64_le(file_bytes, word_offset)
+		if (word & 1) == 0 {
+			if !range_is_writable(segments, word, REBASE_WORD_BYTES) do return false
+			if location_overlaps_stream_places(stream_places, word) do return false
+			if word > ~u64(0) - REBASE_WORD_BYTES do return false
+			cursor = word + REBASE_WORD_BYTES
+			continue
+		}
+		for bit := u64(1); bit <= REBASE_BITMAP_LOCATIONS; bit += 1 {
+			if ((word >> bit) & 1) != 0 {
+				delta := REBASE_WORD_BYTES * (bit - 1)
+				if cursor > ~u64(0) - delta do return false
+				location := cursor + delta
+				if !range_is_writable(segments, location, REBASE_WORD_BYTES) do return false
+				if location_overlaps_stream_places(stream_places, location) do return false
+			}
+		}
+		step := REBASE_WORD_BYTES * REBASE_BITMAP_LOCATIONS
+		if cursor > ~u64(0) - step do return false
+		cursor += step
+	}
+	return true
+}
+
+// Applies all validated RELR rebases by adding `base_address` to each 64-bit word.
+apply_rebases :: proc "contextless" (file_bytes: []u8, rebases_table: Table_Entry, mapped_memory: []u8, base_address: u64) {
+	cursor: u64 = 0
+	for word_index in u32(0) ..< rebases_table.count {
+		word_offset := int(rebases_table.offset + u64(word_index) * REBASE_WORD_BYTES)
+		word := read_u64_le(file_bytes, word_offset)
+		if (word & 1) == 0 {
+			target := int(word)
+			write_u64_le(mapped_memory, target, read_u64_le(mapped_memory, target) + base_address)
+			cursor = word + REBASE_WORD_BYTES
+			continue
+		}
+		for bit := u64(1); bit <= REBASE_BITMAP_LOCATIONS; bit += 1 {
+			if ((word >> bit) & 1) != 0 {
+				target := int(cursor + REBASE_WORD_BYTES * (bit - 1))
+				write_u64_le(mapped_memory, target, read_u64_le(mapped_memory, target) + base_address)
+			}
+		}
+		cursor += REBASE_WORD_BYTES * REBASE_BITMAP_LOCATIONS
+	}
+}
+
+main :: proc() -> int {
+	slab, slab_ok := os.memory_allocate(64 * 1024 * 1024)
+	if !slab_ok {
+		_ = os.write_standard_error("module_run: cannot allocate working arena\n")
+		return EXIT_REFUSAL
+	}
+	defer _ = os.memory_free(slab)
+	arena := memory.arena_make(slab)
+
+	arguments, arguments_ok := os.command_line_arguments(&arena)
+	if !arguments_ok || len(arguments) != 2 {
+		_ = os.write_standard_error("usage: module_run <file.module>\n")
+		return EXIT_USAGE
+	}
+
+	file_path := arguments[1]
+	file_bytes, read_ok := os.read_entire_file(&arena, file_path)
+	if !read_ok {
+		return fail_message(&arena, file_path, "cannot read the file")
+	}
+
+	// 1. Validate the 48-byte Modus v9 header.
+	if u64(len(file_bytes)) < HEADER_SIZE {
+		return fail_message(&arena, file_path, "validate: Too_Small")
+	}
+	if file_bytes[0] != 'M' || file_bytes[1] != 'O' || file_bytes[2] != 'D' || file_bytes[3] != 'U' ||
+	   file_bytes[4] != 'L' || file_bytes[5] != 'E' || file_bytes[6] != 0 || file_bytes[7] != 0 {
+		return fail_message(&arena, file_path, "validate: Bad_Magic")
+	}
+	version := read_u32_le(file_bytes, 8)
+	if version != MODULE_VERSION {
+		return fail_message(&arena, file_path, "validate: Unknown_Version")
+	}
+	header_size := read_u32_le(file_bytes, 12)
+	must_understand := read_u64_le(file_bytes, 16)
+	machine := read_u32_le(file_bytes, 24)
+	table_count := read_u32_le(file_bytes, 28)
+	memory_size := read_u64_le(file_bytes, 32)
+	entry_export := read_u32_le(file_bytes, 40)
+	category := file_bytes[44]
+	processes := file_bytes[45]
+	subjects := read_u16_le(file_bytes, 46)
+
+	if must_understand != 0 {
+		return fail_message(&arena, file_path, "validate: Unknown_Feature")
+	}
+	if machine != MACHINE_X86_64 {
+		return fail_message(&arena, file_path, "validate: Unknown_Machine")
+	}
+	if category > CATEGORY_MAXIMUM || (subjects & ~SUBJECT_VALID_MASK) != 0 {
+		return fail_message(&arena, file_path, "validate: Unknown_Category")
+	}
+	if processes > PROCESSES_MAXIMUM || (entry_export == 0 && processes != 0) {
+		return fail_message(&arena, file_path, "validate: Unknown_Processes")
+	}
+	if memory_size == 0 || (memory_size % PAGE_SIZE) != 0 || memory_size > MAX_MEMORY_SIZE {
+		return fail_message(&arena, file_path, "validate: Bad_Segment")
+	}
+	if u64(header_size) < HEADER_SIZE || u64(header_size) > u64(len(file_bytes)) {
+		return fail_message(&arena, file_path, "validate: Bad_Table")
+	}
+	directory_bytes := u64(table_count) * 16
+	if directory_bytes > u64(len(file_bytes)) - u64(header_size) {
+		return fail_message(&arena, file_path, "validate: Bad_Table")
+	}
+
+	// 2. Validate the table directory.
+	tables: [TABLE_COUNT_KNOWN]Table_Entry
+	known_tables := int(table_count)
+	if known_tables > TABLE_COUNT_KNOWN {
+		known_tables = TABLE_COUNT_KNOWN
+	}
+	for table_index in 0 ..< known_tables {
+		entry_offset := int(u64(header_size) + u64(table_index) * 16)
+		entry := Table_Entry{
+			offset      = read_u64_le(file_bytes, entry_offset + 0),
+			count       = read_u32_le(file_bytes, entry_offset + 8),
+			record_size = read_u32_le(file_bytes, entry_offset + 12),
+		}
+		table_bytes := u64(entry.count) * u64(entry.record_size)
+		if entry.offset > u64(len(file_bytes)) || table_bytes > u64(len(file_bytes)) - entry.offset {
+			return fail_message(&arena, file_path, "validate: Bad_Table")
+		}
+		if entry.count != 0 && entry.record_size == 0 {
+			return fail_message(&arena, file_path, "validate: Bad_Table")
+		}
+		tables[table_index] = entry
+	}
+	rebases_table := tables[TABLE_REBASES]
+	if rebases_table.count != 0 && rebases_table.record_size != REBASE_WORD_SIZE {
+		return fail_message(&arena, file_path, "validate: Bad_Table")
+	}
+
+	// 3. Validate segments (page alignment, bounds, and W^X).
+	segments_table := tables[TABLE_SEGMENTS]
+	segment_count := int(segments_table.count) - 1 if segments_table.count > 1 else 0
+	segments, segments_ok := memory.arena_allocate_slice(&arena, Segment, segment_count)
+	if !segments_ok {
+		return fail_message(&arena, file_path, "cannot allocate segment table")
+	}
+	for index in 0 ..< segment_count {
+		record_offset := segments_table.offset + u64(index + 1) * u64(segments_table.record_size)
+		segment := Segment{
+			file_offset   = read_record_u64(file_bytes, record_offset, segments_table.record_size, 0),
+			file_size     = read_record_u64(file_bytes, record_offset, segments_table.record_size, 8),
+			memory_offset = read_record_u64(file_bytes, record_offset, segments_table.record_size, 16),
+			memory_size   = read_record_u64(file_bytes, record_offset, segments_table.record_size, 24),
+			flags         = read_record_u32(file_bytes, record_offset, segments_table.record_size, 32),
+		}
+		if (segment.memory_offset % PAGE_SIZE) != 0 || (segment.memory_size % PAGE_SIZE) != 0 {
+			return fail_message(&arena, file_path, "validate: Bad_Segment")
+		}
+		if segment.file_size > 0 && (segment.file_offset % PAGE_SIZE) != 0 {
+			return fail_message(&arena, file_path, "validate: Bad_Segment")
+		}
+		if segment.memory_offset > memory_size || segment.memory_size > memory_size - segment.memory_offset {
+			return fail_message(&arena, file_path, "validate: Bad_Segment")
+		}
+		if segment.file_size > segment.memory_size {
+			return fail_message(&arena, file_path, "validate: Bad_Segment")
+		}
+		if segment.file_offset > u64(len(file_bytes)) || segment.file_size > u64(len(file_bytes)) - segment.file_offset {
+			return fail_message(&arena, file_path, "validate: Bad_Segment")
+		}
+		if (segment.flags & SEGMENT_EXECUTE) != 0 && (segment.flags & (SEGMENT_WRITE | SEGMENT_READ_ONLY_AFTER_LOAD)) != 0 {
+			return fail_message(&arena, file_path, "validate: Bad_Segment")
+		}
+		segments[index] = segment
+	}
+
+	// 4. Validate export table bound.
+	exports_table := tables[TABLE_EXPORTS]
+	exports_bound := exports_table.count if exports_table.count > 1 else u32(1)
+	if entry_export >= exports_bound {
+		return fail_message(&arena, file_path, "validate: Bad_Export")
+	}
+
+	// 5. Validate own-hash place if present.
+	own_hash_table := tables[TABLE_OWN_HASH]
+	has_own_hash := own_hash_table.count > 1
+	own_hash_offset: u64 = 0
+	if has_own_hash {
+		own_hash_record_offset := own_hash_table.offset + u64(own_hash_table.record_size)
+		own_hash_offset = read_record_u64(file_bytes, own_hash_record_offset, own_hash_table.record_size, 0)
+		if !range_is_writable(segments, own_hash_offset, HASH_SIZE) {
+			return fail_message(&arena, file_path, "validate: Bad_Own_Hash_Place")
+		}
+	}
+
+	// 6. Validate record stream counts and places.
+	record_outputs_table := tables[TABLE_RECORD_OUTPUTS]
+	record_inputs_table := tables[TABLE_RECORD_INPUTS]
+	record_output_count := record_outputs_table.count - 1 if record_outputs_table.count > 1 else u32(0)
+	record_input_count := record_inputs_table.count - 1 if record_inputs_table.count > 1 else u32(0)
+	if record_output_count > RECORD_STREAM_INDEX_MAXIMUM || record_input_count > RECORD_STREAM_INDEX_MAXIMUM {
+		return fail_message(&arena, file_path, "validate: Too_Many_Record_Streams")
+	}
+	stream_places_storage: [128]u64
+	stream_place_count := 0
+	for row_index in u32(1) ..= record_output_count {
+		record_offset := record_outputs_table.offset + u64(row_index) * u64(record_outputs_table.record_size)
+		place := read_record_u64(file_bytes, record_offset, record_outputs_table.record_size, RECORD_OUTPUT_PLACE_OFFSET)
+		if place == 0 do continue
+		if (place % RECORD_STREAM_PLACE_SIZE) != 0 || !range_is_persistently_writable(segments, place, RECORD_STREAM_PLACE_SIZE) {
+			return fail_message(&arena, file_path, "validate: Bad_Record_Stream_Place")
+		}
+		if has_own_hash && ranges_overlap(own_hash_offset, HASH_SIZE, place, RECORD_STREAM_PLACE_SIZE) {
+			return fail_message(&arena, file_path, "validate: Bad_Record_Stream_Place")
+		}
+		for existing_index in 0 ..< stream_place_count {
+			if stream_places_storage[existing_index] == place {
+				return fail_message(&arena, file_path, "validate: Bad_Record_Stream_Place")
+			}
+		}
+		stream_places_storage[stream_place_count] = place
+		stream_place_count += 1
+	}
+	for row_index in u32(1) ..= record_input_count {
+		record_offset := record_inputs_table.offset + u64(row_index) * u64(record_inputs_table.record_size)
+		place := read_record_u64(file_bytes, record_offset, record_inputs_table.record_size, RECORD_INPUT_PLACE_OFFSET)
+		if place == 0 do continue
+		if (place % RECORD_STREAM_PLACE_SIZE) != 0 || !range_is_persistently_writable(segments, place, RECORD_STREAM_PLACE_SIZE) {
+			return fail_message(&arena, file_path, "validate: Bad_Record_Stream_Place")
+		}
+		if has_own_hash && ranges_overlap(own_hash_offset, HASH_SIZE, place, RECORD_STREAM_PLACE_SIZE) {
+			return fail_message(&arena, file_path, "validate: Bad_Record_Stream_Place")
+		}
+		for existing_index in 0 ..< stream_place_count {
+			if stream_places_storage[existing_index] == place {
+				return fail_message(&arena, file_path, "validate: Bad_Record_Stream_Place")
+			}
+		}
+		stream_places_storage[stream_place_count] = place
+		stream_place_count += 1
+	}
+	stream_places := stream_places_storage[:stream_place_count]
+
+	// 7. Refuse modules with imports or import slots: this host binds none.
+	imports_table := tables[TABLE_IMPORTS]
+	if imports_table.count > 1 {
+		import_values := [1]format.Value{format.value(imports_table.count - 1)}
+		reason, reason_ok := format.format_arena(&arena, "the module has {} imports; module_run binds none", import_values[:])
+		if reason_ok {
+			return fail_message(&arena, file_path, reason)
+		}
+		return fail_message(&arena, file_path, "the module has imports; module_run binds none")
+	}
+	import_slots_table := tables[TABLE_IMPORT_SLOTS]
+	if import_slots_table.count > 1 {
+		return fail_message(&arena, file_path, "bind: the module has import slots; module_run binds none")
+	}
+
+	// 8. Validate all RELR rebase locations before mapping memory.
+	if !validate_rebases(file_bytes, rebases_table, segments, stream_places) {
+		return fail_message(&arena, file_path, "rebase: Bad_Rebase")
+	}
+
+	// 9. Validate the entry export points into an executable segment.
+	if entry_export == 0 {
+		return fail_message(&arena, file_path, "the module has no entry export")
+	}
+	entry_record_offset := exports_table.offset + u64(entry_export) * u64(exports_table.record_size)
+	entry_offset := read_record_u64(file_bytes, entry_record_offset, exports_table.record_size, 0)
+	if entry_offset >= memory_size {
+		return fail_message(&arena, file_path, "the module has no valid entry export")
+	}
+	entry_executable := false
+	for segment in segments {
+		if (segment.flags & SEGMENT_EXECUTE) != 0 && range_contains(segment.memory_offset, segment.memory_size, entry_offset, 1) {
+			entry_executable = true
+			break
+		}
+	}
+	if !entry_executable {
+		return fail_message(&arena, file_path, "the entry export is not in an executable segment")
+	}
+
+	// 10. Map memory, copy segments, rebase, write own-hash and stream indexes, and apply W^X.
+	mapped_memory, map_ok := linux.memory_allocate(int(memory_size))
+	if !map_ok || u64(len(mapped_memory)) < memory_size {
+		return fail_message(&arena, file_path, "cannot reserve memory")
+	}
+	defer _ = linux.memory_free(mapped_memory)
+
+	for segment in segments {
+		if segment.file_size > 0 {
+			destination := mapped_memory[int(segment.memory_offset) : int(segment.memory_offset + segment.file_size)]
+			source := file_bytes[int(segment.file_offset) : int(segment.file_offset + segment.file_size)]
+			_ = memory.bytes_copy(destination, source)
+		}
+	}
+
+	base_address := uintptr(raw_data(mapped_memory))
+	apply_rebases(file_bytes, rebases_table, mapped_memory, u64(base_address))
+
+	if has_own_hash {
+		digest := crypto.blake3_hash(file_bytes)
+		_ = memory.bytes_copy(mapped_memory[int(own_hash_offset) : int(own_hash_offset + HASH_SIZE)], digest[:])
+	}
+
+	for row_index in u32(1) ..= record_output_count {
+		record_offset := record_outputs_table.offset + u64(row_index) * u64(record_outputs_table.record_size)
+		place := read_record_u64(file_bytes, record_offset, record_outputs_table.record_size, RECORD_OUTPUT_PLACE_OFFSET)
+		if place != 0 {
+			write_u32_le(mapped_memory, int(place), row_index)
+		}
+	}
+	for row_index in u32(1) ..= record_input_count {
+		record_offset := record_inputs_table.offset + u64(row_index) * u64(record_inputs_table.record_size)
+		place := read_record_u64(file_bytes, record_offset, record_inputs_table.record_size, RECORD_INPUT_PLACE_OFFSET)
+		if place != 0 {
+			write_u32_le(mapped_memory, int(place), row_index)
+		}
+	}
+
+	for segment in segments {
+		if segment.memory_size == 0 do continue
+		protection: i32 = linux.PROT_NONE
+		if (segment.flags & SEGMENT_READ) != 0 do protection |= linux.PROT_READ
+		if (segment.flags & SEGMENT_WRITE) != 0 && (segment.flags & SEGMENT_READ_ONLY_AFTER_LOAD) == 0 {
+			protection |= linux.PROT_WRITE
+		}
+		if (segment.flags & SEGMENT_EXECUTE) != 0 do protection |= linux.PROT_EXEC
+		segment_memory := mapped_memory[int(segment.memory_offset) : int(segment.memory_offset + segment.memory_size)]
+		if !linux.memory_protect(segment_memory, protection) {
+			return fail_message(&arena, file_path, "cannot protect segment")
+		}
+	}
+
+	// 11. Invoke the entry export (`proc "contextless" () -> i64` matches x86-64 C ABI).
+	entry_procedure := transmute(Entry_Procedure)(rawptr(base_address + uintptr(entry_offset)))
+	result := entry_procedure()
+
+	output_values := [1]format.Value{format.value(result)}
+	if line, ok := format.format_arena(&arena, "entry gave {}\n", output_values[:]); ok {
+		_ = os.write_standard_output(line)
+	}
+	return int(result)
+}
