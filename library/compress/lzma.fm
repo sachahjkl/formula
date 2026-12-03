@@ -1,0 +1,1673 @@
+module compress
+
+// Pure-Formula LZMA1 (`lzma1_compress`, `lzma1_decompress`,
+// `lzma1_decompress_into`), standalone LZMA container (`lzma_alone_compress`,
+// `lzma_alone_decompress`), and LZMA2 chunked stream (`lzma2_compress`,
+// `lzma2_decompress`, `lzma2_decompress_into`) codecs with adaptive 2048-scale
+// range coding, hash-chain match finding, and strict bounds checking. Zero OS
+// imports.
+
+import "base:intrinsics"
+import "formula:memory"
+
+// Standard LZMA range coder normalization threshold (2^24).
+RC_TOP_VALUE :: u32(1 << 24)
+
+// Standard LZMA bit probability model bit width (11 bits, scale 2048).
+RC_BIT_MODEL_TOTAL_BITS :: u32(11)
+
+// Standard LZMA bit probability model total (2048).
+RC_BIT_MODEL_TOTAL :: u32(1 << 11)
+
+// Standard LZMA adaptive probability update shift count.
+RC_NUM_MOVE_BITS :: u32(5)
+
+// Initial neutral probability (half of `RC_BIT_MODEL_TOTAL`).
+RC_INITIAL_PROBABILITY :: u16(RC_BIT_MODEL_TOTAL >> 1)
+
+// Default LZMA literal context bits (`lc = 3`).
+LZMA_DEFAULT_LC :: u8(3)
+
+// Default LZMA literal position bits (`lp = 0`).
+LZMA_DEFAULT_LP :: u8(0)
+
+// Default LZMA position bits (`pb = 2`).
+LZMA_DEFAULT_PB :: u8(2)
+
+// Default LZMA dictionary size in bytes (64 KiB).
+LZMA_DEFAULT_DICTIONARY_SIZE :: u32(65536)
+
+// Minimum valid LZMA dictionary size in bytes (4 KiB).
+LZMA_MINIMUM_DICTIONARY_SIZE :: u32(4096)
+
+// Byte length of the standalone LZMA container header (props + dict + unpacked size).
+LZMA_ALONE_HEADER_SIZE :: 13
+
+// Sentinel unpacked size indicating an unknown length terminated by an end marker.
+LZMA_UNKNOWN_SIZE :: ~u64(0)
+
+// Decoded LZMA1 5-byte property block.
+Lzma_Properties :: struct {
+	lc:              u8,  // literal context bits (0..8)
+	lp:              u8,  // literal position bits (0..4)
+	pb:              u8,  // position bits (0..4)
+	dictionary_size: u32, // sliding dictionary size in bytes
+}
+
+// Configuration for LZMA1 and standalone LZMA compression.
+// Zero value selects default `lc = 3`, `lp = 0`, `pb = 2`, 64 KiB dictionary.
+Lzma_Options :: struct {
+	lc:               u8,   // literal context bits (0..8); when all three are zero defaults apply
+	lp:               u8,   // literal position bits (0..4)
+	pb:               u8,   // position bits (0..4)
+	use_custom_props: bool, // honor explicit `lc`, `lp`, `pb` even if all zero
+	dictionary_size:  u32,  // dictionary size in bytes (0 defaults to `LZMA_DEFAULT_DICTIONARY_SIZE`)
+	write_end_marker: bool, // emit LZMA end-of-stream marker (distance 0xFFFFFFFF)
+}
+
+// Configuration for LZMA2 chunked stream compression.
+// Zero value selects default `lc = 3`, `lp = 0`, `pb = 2`, 64 KiB dictionary.
+Lzma2_Options :: struct {
+	lc:               u8,   // literal context bits (lc + lp <= 4)
+	lp:               u8,   // literal position bits (lc + lp <= 4)
+	pb:               u8,   // position bits (0..4)
+	use_custom_props: bool, // honor explicit `lc`, `lp`, `pb` even if all zero
+	dictionary_size:  u32,  // dictionary size in bytes (0 defaults to `LZMA_DEFAULT_DICTIONARY_SIZE`)
+}
+
+// ============================================================================
+// LZMA Properties and Dictionary Encoding
+// ============================================================================
+
+// Encodes `lc`, `lp`, and `pb` into the single LZMA properties byte.
+lzma_encode_properties_byte :: proc "contextless" (lc: u8, lp: u8, pb: u8) -> (encoded: u8, ok: bool) {
+	if lc > 8 || lp > 4 || pb > 4 do return 0, false
+	return u8((int(pb) * 5 + int(lp)) * 9 + int(lc)), true
+}
+
+// Decodes an LZMA properties byte into `lc`, `lp`, and `pb`.
+lzma_decode_properties_byte :: proc "contextless" (encoded: u8) -> (lc: u8, lp: u8, pb: u8, ok: bool) {
+	if encoded >= 225 do return 0, 0, 0, false
+	value := int(encoded)
+	lc_value := value % 9
+	value /= 9
+	lp_value := value % 5
+	pb_value := value / 5
+	return u8(lc_value), u8(lp_value), u8(pb_value), true
+}
+
+// Encodes `Lzma_Properties` into the standard 5-byte LZMA property block.
+lzma_encode_properties :: proc "contextless" (properties: Lzma_Properties) -> (encoded: [5]u8, ok: bool) {
+	props_byte, byte_ok := lzma_encode_properties_byte(properties.lc, properties.lp, properties.pb)
+	if !byte_ok do return encoded, false
+	dictionary_size := properties.dictionary_size
+	if dictionary_size < LZMA_MINIMUM_DICTIONARY_SIZE do dictionary_size = LZMA_MINIMUM_DICTIONARY_SIZE
+	encoded[0] = props_byte
+	write_u32_le_at(encoded[:], 1, dictionary_size)
+	return encoded, true
+}
+
+// Decodes a standard 5-byte LZMA property block into `Lzma_Properties`.
+lzma_decode_properties :: proc "contextless" (encoded: [5]u8) -> (properties: Lzma_Properties, ok: bool) {
+	lc, lp, pb, byte_ok := lzma_decode_properties_byte(encoded[0])
+	if !byte_ok do return Lzma_Properties{}, false
+	dictionary_size := read_u32_le_at(encoded[:], 1)
+	if dictionary_size < LZMA_MINIMUM_DICTIONARY_SIZE do dictionary_size = LZMA_MINIMUM_DICTIONARY_SIZE
+	return Lzma_Properties{
+		lc              = lc,
+		lp              = lp,
+		pb              = pb,
+		dictionary_size = dictionary_size,
+	}, true
+}
+
+// Decodes a 1-byte LZMA2 dictionary size property (0..40) into bytes.
+lzma2_decode_dictionary_size :: proc "contextless" (property: u8) -> (dictionary_size: u32, ok: bool) {
+	if property > 40 do return 0, false
+	if property == 40 do return u32(0xFFFF_FFFF), true
+	base := u32(2 | (property & 1))
+	shift := u32(property / 2 + 11)
+	return base << shift, true
+}
+
+// Encodes a dictionary size in bytes into the smallest LZMA2 dictionary property byte (0..40).
+lzma2_encode_dictionary_size :: proc "contextless" (dictionary_size: u32) -> u8 {
+	target := dictionary_size
+	if target < LZMA_MINIMUM_DICTIONARY_SIZE do target = LZMA_MINIMUM_DICTIONARY_SIZE
+	for property in u8(0) ..= u8(40) {
+		decoded, valid := lzma2_decode_dictionary_size(property)
+		if valid && decoded >= target {
+			return property
+		}
+	}
+	return 40
+}
+
+// ============================================================================
+// Internal Growable Byte Buffer (Arena-Backed)
+// ============================================================================
+
+@(private)
+Codec_Byte_Writer :: struct {
+	arena:    ^memory.Arena,
+	data:     [^]u8,
+	length:   int,
+	capacity: int,
+	failed:   bool,
+}
+
+@(private)
+codec_writer_reserve :: proc "contextless" (writer: ^Codec_Byte_Writer, additional: int) -> bool {
+	if writer == nil || writer.failed || writer.arena == nil || additional < 0 do return false
+	needed := writer.length + additional
+	if needed <= writer.capacity do return true
+	new_capacity := writer.capacity
+	if new_capacity < 1024 do new_capacity = 1024
+	for new_capacity < needed {
+		if new_capacity > (1 << 29) {
+			writer.failed = true
+			return false
+		}
+		new_capacity *= 2
+	}
+	buffer, allocated := memory.arena_allocate_bytes(writer.arena, new_capacity, 1)
+	if !allocated {
+		writer.failed = true
+		return false
+	}
+	if writer.length > 0 && writer.data != nil {
+		_ = memory.bytes_copy(buffer[:writer.length], writer.data[:writer.length])
+	}
+	writer.data = raw_data(buffer)
+	writer.capacity = new_capacity
+	return true
+}
+
+@(private)
+codec_writer_push_byte :: proc "contextless" (writer: ^Codec_Byte_Writer, value: u8) -> bool {
+	if writer.length >= writer.capacity {
+		if !codec_writer_reserve(writer, 1) do return false
+	}
+	writer.data[writer.length] = value
+	writer.length += 1
+	return true
+}
+
+@(private)
+codec_writer_push_bytes :: proc "contextless" (writer: ^Codec_Byte_Writer, bytes: []u8) -> bool {
+	if len(bytes) == 0 do return true
+	if !codec_writer_reserve(writer, len(bytes)) do return false
+	_ = memory.bytes_copy(writer.data[writer.length : writer.length + len(bytes)], bytes)
+	writer.length += len(bytes)
+	return true
+}
+
+@(private)
+codec_writer_slice :: proc "contextless" (writer: ^Codec_Byte_Writer) -> []u8 {
+	if writer == nil || writer.length == 0 || writer.data == nil do return nil
+	return writer.data[:writer.length]
+}
+
+// ============================================================================
+// LZMA Range Encoder & Range Decoder
+// ============================================================================
+
+@(private)
+Lzma_Range_Encoder :: struct {
+	output:     ^Codec_Byte_Writer,
+	low:        u64,
+	range:      u32,
+	cache:      u8,
+	cache_size: u64,
+}
+
+@(private)
+lzma_rc_encoder_init :: proc "contextless" (encoder: ^Lzma_Range_Encoder, output: ^Codec_Byte_Writer) {
+	encoder.output = output
+	encoder.low = 0
+	encoder.range = u32(0xFFFF_FFFF)
+	encoder.cache = 0
+	encoder.cache_size = 1
+}
+
+@(private)
+lzma_rc_shift_low :: proc "contextless" (encoder: ^Lzma_Range_Encoder) {
+	low_u32 := u32(encoder.low & 0xFFFF_FFFF)
+	carry := u32(encoder.low >> 32)
+	if low_u32 < u32(0xFF00_0000) || carry != 0 {
+		temp := encoder.cache
+		for {
+			_ = codec_writer_push_byte(encoder.output, u8((u32(temp) + carry) & 0xFF))
+			temp = 0xFF
+			encoder.cache_size -= 1
+			if encoder.cache_size == 0 do break
+		}
+		encoder.cache = u8((low_u32 >> 24) & 0xFF)
+	}
+	encoder.cache_size += 1
+	encoder.low = u64(low_u32 << 8)
+}
+
+@(private)
+lzma_rc_encode_bit :: proc "contextless" (encoder: ^Lzma_Range_Encoder, probability: ^u16, bit: u32) {
+	prob_value := u32(probability^)
+	bound := (encoder.range >> RC_BIT_MODEL_TOTAL_BITS) * prob_value
+	if bit == 0 {
+		encoder.range = bound
+		probability^ = u16(prob_value + ((RC_BIT_MODEL_TOTAL - prob_value) >> RC_NUM_MOVE_BITS))
+	} else {
+		encoder.low += u64(bound)
+		encoder.range -= bound
+		probability^ = u16(prob_value - (prob_value >> RC_NUM_MOVE_BITS))
+	}
+	if encoder.range < RC_TOP_VALUE {
+		encoder.range <<= 8
+		lzma_rc_shift_low(encoder)
+	}
+}
+
+@(private)
+lzma_rc_encode_direct_bits :: proc "contextless" (encoder: ^Lzma_Range_Encoder, value: u32, bit_count: u32) {
+	for shift := int(bit_count) - 1; shift >= 0; shift -= 1 {
+		encoder.range >>= 1
+		if ((value >> u32(shift)) & 1) != 0 {
+			encoder.low += u64(encoder.range)
+		}
+		if encoder.range < RC_TOP_VALUE {
+			encoder.range <<= 8
+			lzma_rc_shift_low(encoder)
+		}
+	}
+}
+
+@(private)
+lzma_rc_encoder_flush :: proc "contextless" (encoder: ^Lzma_Range_Encoder) {
+	for _ in 0 ..< 5 {
+		lzma_rc_shift_low(encoder)
+	}
+}
+
+@(private)
+Lzma_Range_Decoder :: struct {
+	source:    []u8,
+	position:  int,
+	range:     u32,
+	code:      u32,
+	corrupted: bool,
+}
+
+@(private)
+lzma_rc_decoder_init :: proc "contextless" (decoder: ^Lzma_Range_Decoder, source: []u8) -> bool {
+	if len(source) < 5 do return false
+	if source[0] != 0 do return false
+	decoder.source = source
+	decoder.position = 5
+	decoder.range = u32(0xFFFF_FFFF)
+	decoder.code = (u32(source[1]) << 24) |
+		(u32(source[2]) << 16) |
+		(u32(source[3]) << 8) |
+		u32(source[4])
+	decoder.corrupted = false
+	return true
+}
+
+@(private)
+lzma_rc_decoder_normalize :: proc "contextless" (decoder: ^Lzma_Range_Decoder) {
+	if decoder.range < RC_TOP_VALUE {
+		decoder.range <<= 8
+		if decoder.position >= len(decoder.source) {
+			decoder.corrupted = true
+			return
+		}
+		decoder.code = (decoder.code << 8) | u32(decoder.source[decoder.position])
+		decoder.position += 1
+	}
+}
+
+@(private)
+lzma_rc_decode_bit :: proc "contextless" (decoder: ^Lzma_Range_Decoder, probability: ^u16) -> u32 {
+	prob_value := u32(probability^)
+	bound := (decoder.range >> RC_BIT_MODEL_TOTAL_BITS) * prob_value
+	if decoder.code < bound {
+		decoder.range = bound
+		probability^ = u16(prob_value + ((RC_BIT_MODEL_TOTAL - prob_value) >> RC_NUM_MOVE_BITS))
+		lzma_rc_decoder_normalize(decoder)
+		return 0
+	}
+	decoder.range -= bound
+	decoder.code -= bound
+	probability^ = u16(prob_value - (prob_value >> RC_NUM_MOVE_BITS))
+	lzma_rc_decoder_normalize(decoder)
+	return 1
+}
+
+@(private)
+lzma_rc_decode_direct_bits :: proc "contextless" (decoder: ^Lzma_Range_Decoder, bit_count: u32) -> u32 {
+	result: u32 = 0
+	for _ in 0 ..< int(bit_count) {
+		decoder.range >>= 1
+		result <<= 1
+		if decoder.code >= decoder.range {
+			decoder.code -= decoder.range
+			result |= 1
+		}
+		lzma_rc_decoder_normalize(decoder)
+	}
+	return result
+}
+
+// ============================================================================
+// LZMA1 Probability Model and State Machine
+// ============================================================================
+
+@(private)
+LZMA_NUM_STATES :: 12
+@(private)
+LZMA_NUM_POS_BITS_MAX :: 4
+@(private)
+LZMA_NUM_POS_STATES_MAX :: 1 << LZMA_NUM_POS_BITS_MAX
+@(private)
+LZMA_MATCH_MIN_LEN :: 2
+@(private)
+LZMA_MATCH_MAX_LEN :: 273
+@(private)
+LZMA_END_POS_MODEL_INDEX :: 14
+@(private)
+LZMA_NUM_FULL_DISTANCES :: 1 << (LZMA_END_POS_MODEL_INDEX >> 1)
+@(private)
+LZMA_ALIGN_BITS :: 4
+@(private)
+LZMA_ALIGN_TABLE_SIZE :: 1 << LZMA_ALIGN_BITS
+@(private)
+LZMA_LEN_LOW_BITS :: 3
+@(private)
+LZMA_LEN_MID_BITS :: 3
+@(private)
+LZMA_LEN_HIGH_BITS :: 8
+@(private)
+LZMA_LEN_LOW_SYMBOLS :: 1 << LZMA_LEN_LOW_BITS
+@(private)
+LZMA_LEN_MID_SYMBOLS :: 1 << LZMA_LEN_MID_BITS
+@(private)
+LZMA_LEN_HIGH_SYMBOLS :: 1 << LZMA_LEN_HIGH_BITS
+@(private)
+LZMA_LITERAL_SUBCODER_SIZE :: 0x300
+@(private)
+LZMA_HASH_BITS :: 12
+@(private)
+LZMA_HASH_SIZE :: 1 << LZMA_HASH_BITS
+@(private)
+LZMA_MAX_CHAIN_STEPS :: 24
+
+@(private)
+Lzma_Length_Model :: struct {
+	choice:  u16,
+	choice2: u16,
+	low:     [LZMA_NUM_POS_STATES_MAX * LZMA_LEN_LOW_SYMBOLS]u16,
+	mid:     [LZMA_NUM_POS_STATES_MAX * LZMA_LEN_MID_SYMBOLS]u16,
+	high:    [LZMA_LEN_HIGH_SYMBOLS]u16,
+}
+
+@(private)
+Lzma_Model :: struct {
+	lc:              u8,
+	lp:              u8,
+	pb:              u8,
+	pos_mask:        u32,
+	lp_mask:         u32,
+	state:           u32,
+	rep0:            u32,
+	rep1:            u32,
+	rep2:            u32,
+	rep3:            u32,
+	is_match:        [LZMA_NUM_STATES * LZMA_NUM_POS_STATES_MAX]u16,
+	is_rep:          [LZMA_NUM_STATES]u16,
+	is_rep_g0:       [LZMA_NUM_STATES]u16,
+	is_rep_g1:       [LZMA_NUM_STATES]u16,
+	is_rep_g2:       [LZMA_NUM_STATES]u16,
+	is_rep0_long:    [LZMA_NUM_STATES * LZMA_NUM_POS_STATES_MAX]u16,
+	pos_slot:        [4 * 64]u16,
+	spec_pos:        [LZMA_NUM_FULL_DISTANCES - LZMA_END_POS_MODEL_INDEX + 1]u16,
+	align:           [LZMA_ALIGN_TABLE_SIZE]u16,
+	match_length:    Lzma_Length_Model,
+	rep_length:      Lzma_Length_Model,
+	literals:        []u16,
+}
+
+@(private)
+lzma_fill_probabilities :: proc "contextless" (slice: []u16) {
+	for index in 0 ..< len(slice) {
+		slice[index] = RC_INITIAL_PROBABILITY
+	}
+}
+
+@(private)
+lzma_length_model_reset :: proc "contextless" (model: ^Lzma_Length_Model) {
+	model.choice = RC_INITIAL_PROBABILITY
+	model.choice2 = RC_INITIAL_PROBABILITY
+	lzma_fill_probabilities(model.low[:])
+	lzma_fill_probabilities(model.mid[:])
+	lzma_fill_probabilities(model.high[:])
+}
+
+@(private)
+lzma_model_reset_state :: proc "contextless" (model: ^Lzma_Model) {
+	model.state = 0
+	model.rep0 = 0
+	model.rep1 = 0
+	model.rep2 = 0
+	model.rep3 = 0
+	lzma_fill_probabilities(model.is_match[:])
+	lzma_fill_probabilities(model.is_rep[:])
+	lzma_fill_probabilities(model.is_rep_g0[:])
+	lzma_fill_probabilities(model.is_rep_g1[:])
+	lzma_fill_probabilities(model.is_rep_g2[:])
+	lzma_fill_probabilities(model.is_rep0_long[:])
+	lzma_fill_probabilities(model.pos_slot[:])
+	lzma_fill_probabilities(model.spec_pos[:])
+	lzma_fill_probabilities(model.align[:])
+	lzma_length_model_reset(&model.match_length)
+	lzma_length_model_reset(&model.rep_length)
+	lzma_fill_probabilities(model.literals)
+}
+
+@(private)
+lzma_model_configure :: proc "contextless" (
+	arena: ^memory.Arena,
+	model: ^Lzma_Model,
+	lc:    u8,
+	lp:    u8,
+	pb:    u8,
+) -> bool {
+	if lc > 8 || lp > 4 || pb > 4 do return false
+	needed_literals := LZMA_LITERAL_SUBCODER_SIZE << (u32(lc) + u32(lp))
+	if len(model.literals) < needed_literals {
+		literal_probs, allocated := memory.arena_allocate_slice(arena, u16, needed_literals)
+		if !allocated do return false
+		model.literals = literal_probs
+	}
+	model.lc = lc
+	model.lp = lp
+	model.pb = pb
+	model.pos_mask = (u32(1) << u32(pb)) - 1
+	model.lp_mask = (u32(1) << u32(lp)) - 1
+	lzma_model_reset_state(model)
+	return true
+}
+
+@(private)
+lzma_state_after_literal :: proc "contextless" (state: u32) -> u32 {
+	if state < 4 do return 0
+	if state < 10 do return state - 3
+	return state - 6
+}
+
+@(private)
+lzma_state_after_match :: proc "contextless" (state: u32) -> u32 {
+	return 7 if state < 7 else 10
+}
+
+@(private)
+lzma_state_after_rep :: proc "contextless" (state: u32) -> u32 {
+	return 8 if state < 7 else 11
+}
+
+@(private)
+lzma_state_after_short_rep :: proc "contextless" (state: u32) -> u32 {
+	return 9 if state < 7 else 11
+}
+
+@(private)
+lzma_length_to_pos_state :: proc "contextless" (length: u32) -> u32 {
+	adjusted := length - LZMA_MATCH_MIN_LEN
+	if adjusted < 4 do return adjusted
+	return 3
+}
+
+@(private)
+lzma_get_pos_slot :: proc "contextless" (distance: u32) -> u32 {
+	if distance < 4 do return distance
+	high_bit := u32(31) - intrinsics.count_leading_zeros(distance)
+	return (high_bit << 1) + ((distance >> (high_bit - 1)) & 1)
+}
+
+@(private)
+lzma_encode_bit_tree :: proc "contextless" (
+	encoder:   ^Lzma_Range_Encoder,
+	probs:     []u16,
+	base:      int,
+	bit_count: u32,
+	symbol:    u32,
+) {
+	model_index: u32 = 1
+	for shift := int(bit_count) - 1; shift >= 0; shift -= 1 {
+		bit := (symbol >> u32(shift)) & 1
+		lzma_rc_encode_bit(encoder, &probs[base + int(model_index)], bit)
+		model_index = (model_index << 1) | bit
+	}
+}
+
+@(private)
+lzma_decode_bit_tree :: proc "contextless" (
+	decoder:   ^Lzma_Range_Decoder,
+	probs:     []u16,
+	base:      int,
+	bit_count: u32,
+) -> u32 {
+	model_index: u32 = 1
+	for _ in 0 ..< int(bit_count) {
+		bit := lzma_rc_decode_bit(decoder, &probs[base + int(model_index)])
+		model_index = (model_index << 1) | bit
+	}
+	return model_index - (u32(1) << bit_count)
+}
+
+@(private)
+lzma_encode_reverse_bit_tree :: proc "contextless" (
+	encoder:   ^Lzma_Range_Encoder,
+	probs:     []u16,
+	base:      int,
+	bit_count: u32,
+	symbol:    u32,
+) {
+	model_index: u32 = 1
+	value := symbol
+	for _ in 0 ..< int(bit_count) {
+		bit := value & 1
+		lzma_rc_encode_bit(encoder, &probs[base + int(model_index)], bit)
+		model_index = (model_index << 1) | bit
+		value >>= 1
+	}
+}
+
+@(private)
+lzma_decode_reverse_bit_tree :: proc "contextless" (
+	decoder:   ^Lzma_Range_Decoder,
+	probs:     []u16,
+	base:      int,
+	bit_count: u32,
+) -> u32 {
+	model_index: u32 = 1
+	result: u32 = 0
+	for index in 0 ..< int(bit_count) {
+		bit := lzma_rc_decode_bit(decoder, &probs[base + int(model_index)])
+		model_index = (model_index << 1) | bit
+		result |= bit << u32(index)
+	}
+	return result
+}
+
+@(private)
+lzma_encode_length :: proc "contextless" (
+	encoder:   ^Lzma_Range_Encoder,
+	length_m:  ^Lzma_Length_Model,
+	length:    u32,
+	pos_state: u32,
+) {
+	symbol := length - LZMA_MATCH_MIN_LEN
+	if symbol < LZMA_LEN_LOW_SYMBOLS {
+		lzma_rc_encode_bit(encoder, &length_m.choice, 0)
+		lzma_encode_bit_tree(encoder, length_m.low[:], int(pos_state) * LZMA_LEN_LOW_SYMBOLS, LZMA_LEN_LOW_BITS, symbol)
+	} else if symbol < LZMA_LEN_LOW_SYMBOLS + LZMA_LEN_MID_SYMBOLS {
+		lzma_rc_encode_bit(encoder, &length_m.choice, 1)
+		lzma_rc_encode_bit(encoder, &length_m.choice2, 0)
+		lzma_encode_bit_tree(
+			encoder,
+			length_m.mid[:],
+			int(pos_state) * LZMA_LEN_MID_SYMBOLS,
+			LZMA_LEN_MID_BITS,
+			symbol - LZMA_LEN_LOW_SYMBOLS,
+		)
+	} else {
+		lzma_rc_encode_bit(encoder, &length_m.choice, 1)
+		lzma_rc_encode_bit(encoder, &length_m.choice2, 1)
+		lzma_encode_bit_tree(
+			encoder,
+			length_m.high[:],
+			0,
+			LZMA_LEN_HIGH_BITS,
+			symbol - LZMA_LEN_LOW_SYMBOLS - LZMA_LEN_MID_SYMBOLS,
+		)
+	}
+}
+
+@(private)
+lzma_decode_length :: proc "contextless" (
+	decoder:   ^Lzma_Range_Decoder,
+	length_m:  ^Lzma_Length_Model,
+	pos_state: u32,
+) -> u32 {
+	if lzma_rc_decode_bit(decoder, &length_m.choice) == 0 {
+		return LZMA_MATCH_MIN_LEN +
+			lzma_decode_bit_tree(decoder, length_m.low[:], int(pos_state) * LZMA_LEN_LOW_SYMBOLS, LZMA_LEN_LOW_BITS)
+	}
+	if lzma_rc_decode_bit(decoder, &length_m.choice2) == 0 {
+		return LZMA_MATCH_MIN_LEN + LZMA_LEN_LOW_SYMBOLS +
+			lzma_decode_bit_tree(decoder, length_m.mid[:], int(pos_state) * LZMA_LEN_MID_SYMBOLS, LZMA_LEN_MID_BITS)
+	}
+	return LZMA_MATCH_MIN_LEN + LZMA_LEN_LOW_SYMBOLS + LZMA_LEN_MID_SYMBOLS +
+		lzma_decode_bit_tree(decoder, length_m.high[:], 0, LZMA_LEN_HIGH_BITS)
+}
+
+@(private)
+lzma_literal_base :: proc "contextless" (model: ^Lzma_Model, position: u32, previous_byte: u8) -> int {
+	lit_state := ((position & model.lp_mask) << u32(model.lc)) + (u32(previous_byte) >> (8 - u32(model.lc)))
+	return int(lit_state) * LZMA_LITERAL_SUBCODER_SIZE
+}
+
+@(private)
+lzma_encode_literal :: proc "contextless" (
+	encoder:       ^Lzma_Range_Encoder,
+	model:         ^Lzma_Model,
+	position:      u32,
+	previous_byte: u8,
+	literal:       u8,
+	match_byte:    u8,
+) {
+	base := lzma_literal_base(model, position, previous_byte)
+	symbol: u32 = 1
+	if model.state < 7 {
+		for shift := 7; shift >= 0; shift -= 1 {
+			bit := (u32(literal) >> u32(shift)) & 1
+			lzma_rc_encode_bit(encoder, &model.literals[base + int(symbol)], bit)
+			symbol = (symbol << 1) | bit
+		}
+	} else {
+		same_prefix := true
+		for shift := 7; shift >= 0; shift -= 1 {
+			bit := (u32(literal) >> u32(shift)) & 1
+			prob_index := int(symbol)
+			if same_prefix {
+				match_bit := (u32(match_byte) >> u32(shift)) & 1
+				prob_index += int((1 + match_bit) << 8)
+				if match_bit != bit {
+					same_prefix = false
+				}
+			}
+			lzma_rc_encode_bit(encoder, &model.literals[base + prob_index], bit)
+			symbol = (symbol << 1) | bit
+		}
+	}
+}
+
+@(private)
+lzma_decode_literal :: proc "contextless" (
+	decoder:       ^Lzma_Range_Decoder,
+	model:         ^Lzma_Model,
+	position:      u32,
+	previous_byte: u8,
+	match_byte:    u8,
+) -> u8 {
+	base := lzma_literal_base(model, position, previous_byte)
+	symbol: u32 = 1
+	if model.state < 7 {
+		for symbol < 0x100 {
+			bit := lzma_rc_decode_bit(decoder, &model.literals[base + int(symbol)])
+			symbol = (symbol << 1) | bit
+		}
+	} else {
+		same_prefix := true
+		for shift := 7; shift >= 0; shift -= 1 {
+			prob_index := int(symbol)
+			match_bit: u32 = 0
+			if same_prefix {
+				match_bit = (u32(match_byte) >> u32(shift)) & 1
+				prob_index += int((1 + match_bit) << 8)
+			}
+			bit := lzma_rc_decode_bit(decoder, &model.literals[base + prob_index])
+			if same_prefix && bit != match_bit {
+				same_prefix = false
+			}
+			symbol = (symbol << 1) | bit
+		}
+	}
+	return u8(symbol & 0xFF)
+}
+
+@(private)
+lzma_encode_distance :: proc "contextless" (
+	encoder:  ^Lzma_Range_Encoder,
+	model:    ^Lzma_Model,
+	distance: u32,
+	length:   u32,
+) {
+	pos_state := lzma_length_to_pos_state(length)
+	pos_slot := lzma_get_pos_slot(distance)
+	lzma_encode_bit_tree(encoder, model.pos_slot[:], int(pos_slot_base(pos_state)), 6, pos_slot)
+	if pos_slot >= 4 {
+		footer_bits := (pos_slot >> 1) - 1
+		base := (2 | (pos_slot & 1)) << footer_bits
+		pos_reduced := distance - base
+		if pos_slot < LZMA_END_POS_MODEL_INDEX {
+			lzma_encode_reverse_bit_tree(
+				encoder,
+				model.spec_pos[:],
+				int(base) - int(pos_slot),
+				footer_bits,
+				pos_reduced,
+			)
+		} else {
+			lzma_rc_encode_direct_bits(encoder, pos_reduced >> LZMA_ALIGN_BITS, footer_bits - LZMA_ALIGN_BITS)
+			lzma_encode_reverse_bit_tree(encoder, model.align[:], 0, LZMA_ALIGN_BITS, pos_reduced & 0x0F)
+		}
+	}
+}
+
+@(private)
+pos_slot_base :: proc "contextless" (pos_state: u32) -> u32 {
+	return pos_state * 64
+}
+
+@(private)
+lzma_decode_distance :: proc "contextless" (
+	decoder: ^Lzma_Range_Decoder,
+	model:   ^Lzma_Model,
+	length:  u32,
+) -> u32 {
+	pos_state := lzma_length_to_pos_state(length)
+	pos_slot := lzma_decode_bit_tree(decoder, model.pos_slot[:], int(pos_slot_base(pos_state)), 6)
+	if pos_slot < 4 do return pos_slot
+	footer_bits := (pos_slot >> 1) - 1
+	distance := (2 | (pos_slot & 1)) << footer_bits
+	if pos_slot < LZMA_END_POS_MODEL_INDEX {
+		distance += lzma_decode_reverse_bit_tree(
+			decoder,
+			model.spec_pos[:],
+			int(distance) - int(pos_slot),
+			footer_bits,
+		)
+	} else {
+		distance += lzma_rc_decode_direct_bits(decoder, footer_bits - LZMA_ALIGN_BITS) << LZMA_ALIGN_BITS
+		distance += lzma_decode_reverse_bit_tree(decoder, model.align[:], 0, LZMA_ALIGN_BITS)
+	}
+	return distance
+}
+
+// ============================================================================
+// LZMA1 Core Encoder and Decoder
+// ============================================================================
+
+@(private)
+lzma_hash3 :: proc "contextless" (data: []u8, position: int) -> int {
+	value := u32(data[position]) | (u32(data[position + 1]) << 8) | (u32(data[position + 2]) << 16)
+	return int(((value * u32(2654435761)) >> (32 - LZMA_HASH_BITS)) & (LZMA_HASH_SIZE - 1))
+}
+
+@(private)
+lzma_match_length_at :: proc "contextless" (data: []u8, position: int, candidate: int, limit: int) -> int {
+	matched := 0
+	for matched < limit && data[candidate + matched] == data[position + matched] {
+		matched += 1
+	}
+	return matched
+}
+
+@(private)
+lzma1_encode_window :: proc "contextless" (
+	arena:            ^memory.Arena,
+	output:           ^Codec_Byte_Writer,
+	model:            ^Lzma_Model,
+	full_source:      []u8,
+	chunk_start:      int,
+	chunk_end:        int,
+	dictionary_size:  u32,
+	write_end_marker: bool,
+) -> Compress_Error {
+	encoder: Lzma_Range_Encoder
+	lzma_rc_encoder_init(&encoder, output)
+
+	chunk_length := chunk_end - chunk_start
+
+	head_table, head_ok := memory.arena_allocate_slice(arena, i32, LZMA_HASH_SIZE)
+	if !head_ok do return .Out_Of_Memory
+	for index in 0 ..< LZMA_HASH_SIZE {
+		head_table[index] = -1
+	}
+
+	window_start := chunk_start - int(dictionary_size)
+	if window_start < 0 do window_start = 0
+	chain_span := chunk_end - window_start
+	chain_table, chain_ok := memory.arena_allocate_slice(arena, i32, chain_span)
+	if !chain_ok do return .Out_Of_Memory
+	for index in 0 ..< chain_span {
+		chain_table[index] = -1
+	}
+
+	// Pre-seed hash chains from the existing dictionary prefix for multi-chunk LZMA2 continuity.
+	if chunk_start > window_start {
+		seed_limit := chunk_start - 2
+		for seed_pos := window_start; seed_pos < seed_limit; seed_pos += 1 {
+			bucket := lzma_hash3(full_source, seed_pos)
+			chain_table[seed_pos - window_start] = head_table[bucket]
+			head_table[bucket] = i32(seed_pos)
+		}
+	}
+
+	position := chunk_start
+	for position < chunk_end {
+		pos_state := u32(position) & model.pos_mask
+		remaining := chunk_end - position
+		max_len := remaining
+		if max_len > LZMA_MATCH_MAX_LEN do max_len = LZMA_MATCH_MAX_LEN
+
+		// Evaluate repeat distances first.
+		best_rep_index := -1
+		best_rep_length := 0
+		reps := [4]u32{model.rep0, model.rep1, model.rep2, model.rep3}
+		for rep_index in 0 ..< 4 {
+			distance := int(reps[rep_index]) + 1
+			if distance <= position && distance <= int(dictionary_size) {
+				matched := lzma_match_length_at(full_source, position, position - distance, max_len)
+				if matched > best_rep_length {
+					best_rep_length = matched
+					best_rep_index = rep_index
+				}
+			}
+		}
+
+		// Evaluate LZ77 hash-chain matches (minimum length 3).
+		best_match_length := 0
+		best_match_distance := u32(0)
+		if remaining >= 3 {
+			bucket := lzma_hash3(full_source, position)
+			candidate := int(head_table[bucket])
+			chain_table[position - window_start] = head_table[bucket]
+			head_table[bucket] = i32(position)
+
+			steps := 0
+			for candidate >= window_start && steps < LZMA_MAX_CHAIN_STEPS {
+				distance := position - candidate
+				if distance <= 0 || distance > int(dictionary_size) do break
+				if full_source[candidate] == full_source[position] &&
+					full_source[candidate + 1] == full_source[position + 1] &&
+					full_source[candidate + 2] == full_source[position + 2] {
+					matched := 3 + lzma_match_length_at(full_source, position + 3, candidate + 3, max_len - 3)
+					if matched > best_match_length {
+						best_match_length = matched
+						best_match_distance = u32(distance - 1)
+						if matched == max_len do break
+					}
+				}
+				candidate = int(chain_table[candidate - window_start])
+				steps += 1
+			}
+		}
+
+		// Decide between rep match, short rep0, normal match, or literal.
+		use_rep := best_rep_length >= 2 && best_rep_length + 1 >= best_match_length
+		use_short_rep := !use_rep && best_match_length < 3 && best_rep_index == 0 && best_rep_length >= 1
+		use_match := !use_rep && !use_short_rep && best_match_length >= 3
+
+		if use_rep {
+			lzma_rc_encode_bit(&encoder, &model.is_match[int(model.state) * LZMA_NUM_POS_STATES_MAX + int(pos_state)], 1)
+			lzma_rc_encode_bit(&encoder, &model.is_rep[model.state], 1)
+			if best_rep_index == 0 {
+				lzma_rc_encode_bit(&encoder, &model.is_rep_g0[model.state], 0)
+				lzma_rc_encode_bit(&encoder, &model.is_rep0_long[int(model.state) * LZMA_NUM_POS_STATES_MAX + int(pos_state)], 1)
+			} else {
+				lzma_rc_encode_bit(&encoder, &model.is_rep_g0[model.state], 1)
+				if best_rep_index == 1 {
+					lzma_rc_encode_bit(&encoder, &model.is_rep_g1[model.state], 0)
+					chosen := model.rep1
+					model.rep1 = model.rep0
+					model.rep0 = chosen
+				} else {
+					lzma_rc_encode_bit(&encoder, &model.is_rep_g1[model.state], 1)
+					if best_rep_index == 2 {
+						lzma_rc_encode_bit(&encoder, &model.is_rep_g2[model.state], 0)
+						chosen := model.rep2
+						model.rep2 = model.rep1
+						model.rep1 = model.rep0
+						model.rep0 = chosen
+					} else {
+						lzma_rc_encode_bit(&encoder, &model.is_rep_g2[model.state], 1)
+						chosen := model.rep3
+						model.rep3 = model.rep2
+						model.rep2 = model.rep1
+						model.rep1 = model.rep0
+						model.rep0 = chosen
+					}
+				}
+			}
+			lzma_encode_length(&encoder, &model.rep_length, u32(best_rep_length), pos_state)
+			model.state = lzma_state_after_rep(model.state)
+
+			// Insert skipped positions into the hash chain.
+			advance := best_rep_length
+			for skip := 1; skip < advance && position + skip + 2 < chunk_end; skip += 1 {
+				skip_pos := position + skip
+				bucket := lzma_hash3(full_source, skip_pos)
+				chain_table[skip_pos - window_start] = head_table[bucket]
+				head_table[bucket] = i32(skip_pos)
+			}
+			position += advance
+		} else if use_short_rep {
+			lzma_rc_encode_bit(&encoder, &model.is_match[int(model.state) * LZMA_NUM_POS_STATES_MAX + int(pos_state)], 1)
+			lzma_rc_encode_bit(&encoder, &model.is_rep[model.state], 1)
+			lzma_rc_encode_bit(&encoder, &model.is_rep_g0[model.state], 0)
+			lzma_rc_encode_bit(&encoder, &model.is_rep0_long[int(model.state) * LZMA_NUM_POS_STATES_MAX + int(pos_state)], 0)
+			model.state = lzma_state_after_short_rep(model.state)
+			position += 1
+		} else if use_match {
+			lzma_rc_encode_bit(&encoder, &model.is_match[int(model.state) * LZMA_NUM_POS_STATES_MAX + int(pos_state)], 1)
+			lzma_rc_encode_bit(&encoder, &model.is_rep[model.state], 0)
+			model.state = lzma_state_after_match(model.state)
+			lzma_encode_length(&encoder, &model.match_length, u32(best_match_length), pos_state)
+			lzma_encode_distance(&encoder, model, best_match_distance, u32(best_match_length))
+			model.rep3 = model.rep2
+			model.rep2 = model.rep1
+			model.rep1 = model.rep0
+			model.rep0 = best_match_distance
+
+			advance := best_match_length
+			for skip := 1; skip < advance && position + skip + 2 < chunk_end; skip += 1 {
+				skip_pos := position + skip
+				bucket := lzma_hash3(full_source, skip_pos)
+				chain_table[skip_pos - window_start] = head_table[bucket]
+				head_table[bucket] = i32(skip_pos)
+			}
+			position += advance
+		} else {
+			lzma_rc_encode_bit(&encoder, &model.is_match[int(model.state) * LZMA_NUM_POS_STATES_MAX + int(pos_state)], 0)
+			previous_byte := u8(0)
+			if position > 0 do previous_byte = full_source[position - 1]
+			match_byte := u8(0)
+			if model.state >= 7 && int(model.rep0) + 1 <= position {
+				match_byte = full_source[position - int(model.rep0) - 1]
+			}
+			lzma_encode_literal(&encoder, model, u32(position), previous_byte, full_source[position], match_byte)
+			model.state = lzma_state_after_literal(model.state)
+			position += 1
+		}
+
+		if output.failed do return .Out_Of_Memory
+	}
+
+	if write_end_marker || chunk_length == 0 {
+		// Note: when chunk_length == 0 and !write_end_marker, flush alone produces a valid 5-byte empty stream.
+		if write_end_marker {
+			pos_state := u32(position) & model.pos_mask
+			lzma_rc_encode_bit(&encoder, &model.is_match[int(model.state) * LZMA_NUM_POS_STATES_MAX + int(pos_state)], 1)
+			lzma_rc_encode_bit(&encoder, &model.is_rep[model.state], 0)
+			model.state = lzma_state_after_match(model.state)
+			lzma_encode_length(&encoder, &model.match_length, LZMA_MATCH_MIN_LEN, pos_state)
+			lzma_encode_distance(&encoder, model, u32(0xFFFF_FFFF), LZMA_MATCH_MIN_LEN)
+		}
+	}
+
+	lzma_rc_encoder_flush(&encoder)
+	if output.failed do return .Out_Of_Memory
+	return .None
+}
+
+@(private)
+lzma1_decode_chunk :: proc "contextless" (
+	destination:     []u8,
+	output_position: ^int,
+	dict_origin:     int,
+	dictionary_size: u32,
+	source:          []u8,
+	model:           ^Lzma_Model,
+	target_end:      int,
+	allow_end_mark:  bool,
+	require_exact:   bool,
+) -> Compress_Error {
+	decoder: Lzma_Range_Decoder
+	if !lzma_rc_decoder_init(&decoder, source) do return .Truncated_Input
+
+	hit_end_marker := false
+	for {
+		current := output_position^
+		if !allow_end_mark && current >= target_end do break
+		if allow_end_mark && target_end >= 0 && current >= target_end {
+			// Stop if target size reached and range code finished cleanly.
+			if decoder.code == 0 && decoder.position == len(source) do break
+		}
+
+		pos_state := u32(current - dict_origin) & model.pos_mask
+		is_match_bit := lzma_rc_decode_bit(&decoder, &model.is_match[int(model.state) * LZMA_NUM_POS_STATES_MAX + int(pos_state)])
+		if decoder.corrupted do return .Truncated_Input
+
+		if is_match_bit == 0 {
+			if current >= len(destination) do return .Output_Too_Small
+			if target_end >= 0 && current >= target_end do return .Invalid_Data
+			previous_byte := u8(0)
+			if current > dict_origin do previous_byte = destination[current - 1]
+			match_byte := u8(0)
+			if model.state >= 7 {
+				distance := int(model.rep0) + 1
+				if distance > current - dict_origin || distance > int(dictionary_size) do return .Invalid_Data
+				match_byte = destination[current - distance]
+			}
+			literal := lzma_decode_literal(&decoder, model, u32(current - dict_origin), previous_byte, match_byte)
+			if decoder.corrupted do return .Truncated_Input
+			destination[current] = literal
+			output_position^ = current + 1
+			model.state = lzma_state_after_literal(model.state)
+		} else {
+			match_length: u32 = 0
+			is_rep_bit := lzma_rc_decode_bit(&decoder, &model.is_rep[model.state])
+			if decoder.corrupted do return .Truncated_Input
+
+			if is_rep_bit == 1 {
+				if current == dict_origin do return .Invalid_Data
+				if lzma_rc_decode_bit(&decoder, &model.is_rep_g0[model.state]) == 0 {
+					if lzma_rc_decode_bit(&decoder, &model.is_rep0_long[int(model.state) * LZMA_NUM_POS_STATES_MAX + int(pos_state)]) == 0 {
+						model.state = lzma_state_after_short_rep(model.state)
+						match_length = 1
+					}
+				} else {
+					distance: u32 = 0
+					if lzma_rc_decode_bit(&decoder, &model.is_rep_g1[model.state]) == 0 {
+						distance = model.rep1
+					} else {
+						if lzma_rc_decode_bit(&decoder, &model.is_rep_g2[model.state]) == 0 {
+							distance = model.rep2
+						} else {
+							distance = model.rep3
+							model.rep3 = model.rep2
+						}
+						model.rep2 = model.rep1
+					}
+					model.rep1 = model.rep0
+					model.rep0 = distance
+				}
+				if decoder.corrupted do return .Truncated_Input
+
+				if match_length == 0 {
+					match_length = lzma_decode_length(&decoder, &model.rep_length, pos_state)
+					if decoder.corrupted do return .Truncated_Input
+					model.state = lzma_state_after_rep(model.state)
+				}
+			} else {
+				model.rep3 = model.rep2
+				model.rep2 = model.rep1
+				model.rep1 = model.rep0
+				match_length = lzma_decode_length(&decoder, &model.match_length, pos_state)
+				model.state = lzma_state_after_match(model.state)
+				distance := lzma_decode_distance(&decoder, model, match_length)
+				if decoder.corrupted do return .Truncated_Input
+				if distance == u32(0xFFFF_FFFF) {
+					if !allow_end_mark do return .Invalid_Data
+					hit_end_marker = true
+					break
+				}
+				model.rep0 = distance
+			}
+
+			dist_bytes := u64(model.rep0) + 1
+			if dist_bytes > u64(current - dict_origin) || dist_bytes > u64(dictionary_size) {
+				return .Invalid_Data
+			}
+			len_int := int(match_length)
+			if current + len_int > len(destination) do return .Output_Too_Small
+			if target_end >= 0 && current + len_int > target_end do return .Invalid_Data
+
+			source_index := current - int(dist_bytes)
+			for step in 0 ..< len_int {
+				destination[current + step] = destination[source_index + step]
+			}
+			output_position^ = current + len_int
+		}
+	}
+
+	if decoder.corrupted do return .Truncated_Input
+	if decoder.code != 0 do return .Invalid_Data
+	if require_exact && decoder.position != len(source) do return .Invalid_Data
+	if !hit_end_marker && target_end >= 0 && output_position^ != target_end do return .Invalid_Data
+	return .None
+}
+
+// ============================================================================
+// Public LZMA1 and Standalone LZMA APIs
+// ============================================================================
+
+@(private)
+lzma_resolve_options :: proc "contextless" (options: Lzma_Options) -> (properties: Lzma_Properties, ok: bool) {
+	lc := options.lc
+	lp := options.lp
+	pb := options.pb
+	if !options.use_custom_props && lc == 0 && lp == 0 && pb == 0 {
+		lc = LZMA_DEFAULT_LC
+		lp = LZMA_DEFAULT_LP
+		pb = LZMA_DEFAULT_PB
+	}
+	if lc > 8 || lp > 4 || pb > 4 do return Lzma_Properties{}, false
+	dictionary_size := options.dictionary_size
+	if dictionary_size == 0 do dictionary_size = LZMA_DEFAULT_DICTIONARY_SIZE
+	if dictionary_size < LZMA_MINIMUM_DICTIONARY_SIZE do dictionary_size = LZMA_MINIMUM_DICTIONARY_SIZE
+	return Lzma_Properties{
+		lc              = lc,
+		lp              = lp,
+		pb              = pb,
+		dictionary_size = dictionary_size,
+	}, true
+}
+
+// Compresses source as a raw LZMA1 stream into newly allocated bytes in arena,
+// returning both the compressed stream and its standard 5-byte property block.
+lzma1_compress :: proc "contextless" (
+	arena:   ^memory.Arena,
+	source:  []u8,
+	options: Lzma_Options = {},
+) -> (compressed: []u8, properties: [5]u8, error: Compress_Error) {
+	if arena == nil do return nil, properties, .Invalid_Argument
+	resolved, opts_ok := lzma_resolve_options(options)
+	if !opts_ok do return nil, properties, .Invalid_Argument
+	encoded_props, props_ok := lzma_encode_properties(resolved)
+	if !props_ok do return nil, properties, .Invalid_Argument
+
+	start_mark := memory.arena_mark(arena)
+	model, model_ok := memory.arena_allocate(arena, Lzma_Model)
+	if !model_ok {
+		memory.arena_reset(arena, start_mark)
+		return nil, properties, .Out_Of_Memory
+	}
+	if !lzma_model_configure(arena, model, resolved.lc, resolved.lp, resolved.pb) {
+		memory.arena_reset(arena, start_mark)
+		return nil, properties, .Out_Of_Memory
+	}
+
+	writer := Codec_Byte_Writer{arena = arena}
+	encode_error := lzma1_encode_window(
+		arena,
+		&writer,
+		model,
+		source,
+		0,
+		len(source),
+		resolved.dictionary_size,
+		options.write_end_marker,
+	)
+	if encode_error != .None {
+		memory.arena_reset(arena, start_mark)
+		return nil, properties, encode_error
+	}
+
+	raw_out := codec_writer_slice(&writer)
+	written := len(raw_out)
+	if written > 0 {
+		_ = memory.bytes_copy(arena.buffer[start_mark.used : start_mark.used + written], raw_out)
+	}
+	arena.used = start_mark.used + written
+	return arena.buffer[start_mark.used : start_mark.used + written], encoded_props, .None
+}
+
+// Decompresses a raw LZMA1 stream with a 5-byte property block into destination.
+// When unpacked_size equals `LZMA_UNKNOWN_SIZE`, decompression stops at the LZMA end marker.
+lzma1_decompress_into :: proc "contextless" (
+	arena:         ^memory.Arena,
+	destination:   []u8,
+	source:        []u8,
+	properties:    [5]u8,
+	unpacked_size: u64 = LZMA_UNKNOWN_SIZE,
+) -> (written: int, error: Compress_Error) {
+	if arena == nil do return 0, .Invalid_Argument
+	decoded_props, props_ok := lzma_decode_properties(properties)
+	if !props_ok do return 0, .Invalid_Header
+
+	allow_end_mark := unpacked_size == LZMA_UNKNOWN_SIZE
+	target_end := -1
+	if !allow_end_mark {
+		if unpacked_size > u64(len(destination)) do return 0, .Output_Too_Small
+		target_end = int(unpacked_size)
+	}
+
+	scratch_mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, scratch_mark)
+
+	model, model_ok := memory.arena_allocate(arena, Lzma_Model)
+	if !model_ok do return 0, .Out_Of_Memory
+	if !lzma_model_configure(arena, model, decoded_props.lc, decoded_props.lp, decoded_props.pb) {
+		return 0, .Out_Of_Memory
+	}
+
+	output_position := 0
+	decode_error := lzma1_decode_chunk(
+		destination,
+		&output_position,
+		0,
+		decoded_props.dictionary_size,
+		source,
+		model,
+		target_end,
+		allow_end_mark,
+		false,
+	)
+	if decode_error != .None do return 0, decode_error
+	return output_position, .None
+}
+
+// Decompresses a raw LZMA1 stream with a 5-byte property block into newly allocated bytes in arena.
+lzma1_decompress :: proc "contextless" (
+	arena:               ^memory.Arena,
+	source:              []u8,
+	properties:          [5]u8,
+	unpacked_size:       u64 = LZMA_UNKNOWN_SIZE,
+	maximum_output_size: int = 0,
+) -> (decompressed: []u8, error: Compress_Error) {
+	if arena == nil || maximum_output_size < 0 do return nil, .Invalid_Argument
+	decoded_props, props_ok := lzma_decode_properties(properties)
+	if !props_ok do return nil, .Invalid_Header
+
+	start_mark := memory.arena_mark(arena)
+	model, model_ok := memory.arena_allocate(arena, Lzma_Model)
+	if !model_ok {
+		memory.arena_reset(arena, start_mark)
+		return nil, .Out_Of_Memory
+	}
+	if !lzma_model_configure(arena, model, decoded_props.lc, decoded_props.lp, decoded_props.pb) {
+		memory.arena_reset(arena, start_mark)
+		return nil, .Out_Of_Memory
+	}
+
+	allow_end_mark := unpacked_size == LZMA_UNKNOWN_SIZE
+	capacity := memory.arena_remaining(arena)
+	target_end := -1
+	if !allow_end_mark {
+		if maximum_output_size > 0 && unpacked_size > u64(maximum_output_size) {
+			memory.arena_reset(arena, start_mark)
+			return nil, .Output_Too_Small
+		}
+		if unpacked_size > u64(capacity) {
+			memory.arena_reset(arena, start_mark)
+			return nil, .Out_Of_Memory
+		}
+		capacity = int(unpacked_size)
+		target_end = int(unpacked_size)
+	} else if maximum_output_size > 0 && maximum_output_size < capacity {
+		capacity = maximum_output_size
+	}
+
+	output_buffer, out_ok := memory.arena_allocate_bytes(arena, capacity, 1)
+	if !out_ok {
+		memory.arena_reset(arena, start_mark)
+		return nil, .Out_Of_Memory
+	}
+
+	output_position := 0
+	decode_error := lzma1_decode_chunk(
+		output_buffer,
+		&output_position,
+		0,
+		decoded_props.dictionary_size,
+		source,
+		model,
+		target_end,
+		allow_end_mark,
+		false,
+	)
+	if decode_error != .None {
+		memory.arena_reset(arena, start_mark)
+		return nil, decode_error
+	}
+
+	if output_position > 0 {
+		_ = memory.bytes_copy(arena.buffer[start_mark.used : start_mark.used + output_position], output_buffer[:output_position])
+	}
+	arena.used = start_mark.used + output_position
+	return arena.buffer[start_mark.used : start_mark.used + output_position], .None
+}
+
+// Compresses source as a standalone 13-byte-header LZMA container into arena.
+lzma_alone_compress :: proc "contextless" (
+	arena:   ^memory.Arena,
+	source:  []u8,
+	options: Lzma_Options = {},
+) -> (compressed: []u8, error: Compress_Error) {
+	if arena == nil do return nil, .Invalid_Argument
+	start_mark := memory.arena_mark(arena)
+
+	raw_stream, props_bytes, encode_error := lzma1_compress(arena, source, options)
+	if encode_error != .None {
+		memory.arena_reset(arena, start_mark)
+		return nil, encode_error
+	}
+
+	total_size := LZMA_ALONE_HEADER_SIZE + len(raw_stream)
+	if memory.arena_remaining(arena) < total_size {
+		// Reclaim via temporary shift: make sure total_size fits from start_mark.
+		if len(arena.buffer) - start_mark.used < total_size {
+			memory.arena_reset(arena, start_mark)
+			return nil, .Out_Of_Memory
+		}
+	}
+
+	// Shift raw_stream right by LZMA_ALONE_HEADER_SIZE in place (overlap-safe) and prepend header.
+	if len(arena.buffer) - start_mark.used < total_size {
+		memory.arena_reset(arena, start_mark)
+		return nil, .Out_Of_Memory
+	}
+	destination := arena.buffer[start_mark.used : start_mark.used + total_size]
+	if len(raw_stream) > 0 {
+		_ = memory.bytes_copy(destination[LZMA_ALONE_HEADER_SIZE:total_size], raw_stream)
+	}
+	_ = memory.bytes_copy(destination[:5], props_bytes[:])
+	header_size_field := u64(len(source))
+	if options.write_end_marker {
+		header_size_field = LZMA_UNKNOWN_SIZE
+	}
+	write_u64_le_at(destination, 5, header_size_field)
+	arena.used = start_mark.used + total_size
+	return destination, .None
+}
+
+// Decompresses a standalone 13-byte-header LZMA container into newly allocated bytes in arena.
+lzma_alone_decompress :: proc "contextless" (
+	arena:               ^memory.Arena,
+	source:              []u8,
+	maximum_output_size: int = 0,
+) -> (decompressed: []u8, error: Compress_Error) {
+	if arena == nil || maximum_output_size < 0 do return nil, .Invalid_Argument
+	if len(source) < LZMA_ALONE_HEADER_SIZE + 5 do return nil, .Truncated_Input
+
+	props_bytes: [5]u8
+	_ = memory.bytes_copy(props_bytes[:], source[:5])
+	unpacked_size := read_u64_le_at(source, 5)
+	return lzma1_decompress(arena, source[LZMA_ALONE_HEADER_SIZE:], props_bytes, unpacked_size, maximum_output_size)
+}
+
+// ============================================================================
+// LZMA2 Chunked Stream Codec
+// ============================================================================
+
+@(private)
+LZMA2_CHUNK_MAX_UNPACKED :: 65536
+@(private)
+LZMA2_CHUNK_MAX_PACKED :: 65536
+
+// Compresses source into a standard LZMA2 chunked stream inside arena,
+// returning both the LZMA2 byte stream and its 1-byte dictionary property.
+lzma2_compress :: proc "contextless" (
+	arena:   ^memory.Arena,
+	source:  []u8,
+	options: Lzma2_Options = {},
+) -> (compressed: []u8, dictionary_property: u8, error: Compress_Error) {
+	if arena == nil do return nil, 0, .Invalid_Argument
+
+	lc := options.lc
+	lp := options.lp
+	pb := options.pb
+	if !options.use_custom_props && lc == 0 && lp == 0 && pb == 0 {
+		lc = LZMA_DEFAULT_LC
+		lp = LZMA_DEFAULT_LP
+		pb = LZMA_DEFAULT_PB
+	}
+	if int(lc) + int(lp) > 4 || pb > 4 do return nil, 0, .Invalid_Argument
+	props_byte, props_ok := lzma_encode_properties_byte(lc, lp, pb)
+	if !props_ok do return nil, 0, .Invalid_Argument
+
+	requested_dict := options.dictionary_size
+	if requested_dict == 0 do requested_dict = LZMA_DEFAULT_DICTIONARY_SIZE
+	dict_prop := lzma2_encode_dictionary_size(requested_dict)
+	dictionary_size, dict_ok := lzma2_decode_dictionary_size(dict_prop)
+	if !dict_ok do return nil, 0, .Invalid_Argument
+
+	start_mark := memory.arena_mark(arena)
+	model, model_ok := memory.arena_allocate(arena, Lzma_Model)
+	if !model_ok {
+		memory.arena_reset(arena, start_mark)
+		return nil, 0, .Out_Of_Memory
+	}
+	if !lzma_model_configure(arena, model, lc, lp, pb) {
+		memory.arena_reset(arena, start_mark)
+		return nil, 0, .Out_Of_Memory
+	}
+
+	stream_writer := Codec_Byte_Writer{arena = arena}
+	dict_initialized := false
+	props_initialized := false
+
+	offset := 0
+	for offset < len(source) {
+		chunk_len := len(source) - offset
+		if chunk_len > LZMA2_CHUNK_MAX_UNPACKED do chunk_len = LZMA2_CHUNK_MAX_UNPACKED
+		chunk_end := offset + chunk_len
+
+		// Reset LZMA probability state per chunk while preserving the sliding dictionary.
+		lzma_model_reset_state(model)
+
+		chunk_mark := memory.arena_mark(arena)
+		chunk_writer := Codec_Byte_Writer{arena = arena}
+		encode_err := lzma1_encode_window(
+			arena,
+			&chunk_writer,
+			model,
+			source,
+			offset,
+			chunk_end,
+			dictionary_size,
+			false,
+		)
+		packed := codec_writer_slice(&chunk_writer)
+		use_lzma := encode_err == .None && len(packed) > 0 && len(packed) <= LZMA2_CHUNK_MAX_PACKED && len(packed) < chunk_len
+
+		if use_lzma {
+			reset_mode := u8(1) // reset state only, keep dictionary and properties
+			if !dict_initialized {
+				reset_mode = 3 // reset dictionary + state + properties
+			} else if !props_initialized {
+				reset_mode = 2 // reset state + properties
+			}
+			unpacked_minus_one := u32(chunk_len - 1)
+			packed_minus_one := u32(len(packed) - 1)
+			control := u8(0x80) | (reset_mode << 5) | u8((unpacked_minus_one >> 16) & 0x1F)
+
+			header_bytes: [6]u8
+			header_bytes[0] = control
+			header_bytes[1] = u8((unpacked_minus_one >> 8) & 0xFF)
+			header_bytes[2] = u8(unpacked_minus_one & 0xFF)
+			header_bytes[3] = u8((packed_minus_one >> 8) & 0xFF)
+			header_bytes[4] = u8(packed_minus_one & 0xFF)
+			header_len := 5
+			if reset_mode >= 2 {
+				header_bytes[5] = props_byte
+				header_len = 6
+			}
+
+			// Copy packed bytes into stream_writer before rewinding chunk scratch.
+			if !codec_writer_push_bytes(&stream_writer, header_bytes[:header_len]) ||
+				!codec_writer_push_bytes(&stream_writer, packed) {
+				memory.arena_reset(arena, start_mark)
+				return nil, 0, .Out_Of_Memory
+			}
+			dict_initialized = true
+			props_initialized = true
+		} else {
+			memory.arena_reset(arena, chunk_mark)
+			control := u8(0x02) // uncompressed, keep dictionary
+			if !dict_initialized {
+				control = u8(0x01) // uncompressed, reset dictionary
+			}
+			unpacked_minus_one := u32(chunk_len - 1)
+			header_bytes := [3]u8{
+				control,
+				u8((unpacked_minus_one >> 8) & 0xFF),
+				u8(unpacked_minus_one & 0xFF),
+			}
+			if !codec_writer_push_bytes(&stream_writer, header_bytes[:]) ||
+				!codec_writer_push_bytes(&stream_writer, source[offset:chunk_end]) {
+				memory.arena_reset(arena, start_mark)
+				return nil, 0, .Out_Of_Memory
+			}
+			dict_initialized = true
+		}
+
+		offset = chunk_end
+	}
+
+	// Emit mandatory LZMA2 end-of-stream marker (0x00).
+	if !codec_writer_push_byte(&stream_writer, 0x00) {
+		memory.arena_reset(arena, start_mark)
+		return nil, 0, .Out_Of_Memory
+	}
+
+	raw_out := codec_writer_slice(&stream_writer)
+	written := len(raw_out)
+	if written > 0 {
+		_ = memory.bytes_copy(arena.buffer[start_mark.used : start_mark.used + written], raw_out)
+	}
+	arena.used = start_mark.used + written
+	return arena.buffer[start_mark.used : start_mark.used + written], dict_prop, .None
+}
+
+// Decompresses a standard LZMA2 chunked stream from source into destination.
+lzma2_decompress_into :: proc "contextless" (
+	arena:               ^memory.Arena,
+	destination:         []u8,
+	source:              []u8,
+	dictionary_property: u8 = 0,
+) -> (written: int, error: Compress_Error) {
+	if arena == nil do return 0, .Invalid_Argument
+	dictionary_size, dict_ok := lzma2_decode_dictionary_size(dictionary_property)
+	if !dict_ok do return 0, .Invalid_Header
+	if len(source) == 0 do return 0, .Truncated_Input
+
+	scratch_mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, scratch_mark)
+
+	model, model_ok := memory.arena_allocate(arena, Lzma_Model)
+	if !model_ok do return 0, .Out_Of_Memory
+
+	// Pre-allocate literal table for maximum LZMA2 lc + lp = 4 (16 * 768 = 12288 u16s).
+	max_literals := LZMA_LITERAL_SUBCODER_SIZE << 4
+	literal_probs, lit_ok := memory.arena_allocate_slice(arena, u16, max_literals)
+	if !lit_ok do return 0, .Out_Of_Memory
+	model.literals = literal_probs
+
+	cursor := 0
+	output_position := 0
+	dict_origin := 0
+	need_dict_reset := true
+	need_props := true
+	saw_end_marker := false
+
+	for cursor < len(source) {
+		control := source[cursor]
+		cursor += 1
+
+		if control == 0x00 {
+			saw_end_marker = true
+			break
+		}
+
+		if control == 0x01 || control == 0x02 {
+			if control == 0x01 {
+				need_dict_reset = false
+				dict_origin = output_position
+			} else if need_dict_reset {
+				return 0, .Invalid_Data
+			}
+			if cursor + 2 > len(source) do return 0, .Truncated_Input
+			chunk_len := (int(source[cursor]) << 8 | int(source[cursor + 1])) + 1
+			cursor += 2
+			if cursor + chunk_len > len(source) do return 0, .Truncated_Input
+			if output_position + chunk_len > len(destination) do return 0, .Output_Too_Small
+			_ = memory.bytes_copy(destination[output_position : output_position + chunk_len], source[cursor : cursor + chunk_len])
+			cursor += chunk_len
+			output_position += chunk_len
+			continue
+		}
+
+		if control < 0x80 do return 0, .Invalid_Data
+
+		reset_mode := (control >> 5) & 0x03
+		if cursor + 4 > len(source) do return 0, .Truncated_Input
+		unpacked_len := ((int(control & 0x1F) << 16) | (int(source[cursor]) << 8) | int(source[cursor + 1])) + 1
+		packed_len := ((int(source[cursor + 2]) << 8) | int(source[cursor + 3])) + 1
+		cursor += 4
+
+		if reset_mode == 3 {
+			need_dict_reset = false
+			dict_origin = output_position
+		} else if need_dict_reset {
+			return 0, .Invalid_Data
+		}
+
+		if reset_mode >= 2 {
+			if cursor >= len(source) do return 0, .Truncated_Input
+			props_byte := source[cursor]
+			cursor += 1
+			lc, lp, pb, props_ok := lzma_decode_properties_byte(props_byte)
+			if !props_ok || int(lc) + int(lp) > 4 do return 0, .Invalid_Header
+			model.lc = lc
+			model.lp = lp
+			model.pb = pb
+			model.pos_mask = (u32(1) << u32(pb)) - 1
+			model.lp_mask = (u32(1) << u32(lp)) - 1
+			lzma_model_reset_state(model)
+			need_props = false
+		} else {
+			if need_props do return 0, .Invalid_Data
+			if reset_mode == 1 {
+				lzma_model_reset_state(model)
+			}
+		}
+
+		if cursor + packed_len > len(source) do return 0, .Truncated_Input
+		if output_position + unpacked_len > len(destination) do return 0, .Output_Too_Small
+
+		chunk_payload := source[cursor : cursor + packed_len]
+		cursor += packed_len
+
+		target_end := output_position + unpacked_len
+		decode_err := lzma1_decode_chunk(
+			destination,
+			&output_position,
+			dict_origin,
+			dictionary_size,
+			chunk_payload,
+			model,
+			target_end,
+			false,
+			true,
+		)
+		if decode_err != .None do return 0, decode_err
+	}
+
+	if !saw_end_marker do return 0, .Truncated_Input
+	if cursor != len(source) do return 0, .Invalid_Data
+	return output_position, .None
+}
+
+// Decompresses a standard LZMA2 chunked stream into newly allocated bytes in arena.
+lzma2_decompress :: proc "contextless" (
+	arena:               ^memory.Arena,
+	source:              []u8,
+	dictionary_property: u8 = 0,
+	maximum_output_size: int = 0,
+) -> (decompressed: []u8, error: Compress_Error) {
+	if arena == nil || maximum_output_size < 0 do return nil, .Invalid_Argument
+	if _, dict_ok := lzma2_decode_dictionary_size(dictionary_property); !dict_ok {
+		return nil, .Invalid_Header
+	}
+
+	// Reserve headroom for the LZMA2 decoder scratch (~32 KiB) while leaving the rest for output.
+	start_mark := memory.arena_mark(arena)
+	remaining := memory.arena_remaining(arena)
+	scratch_reserve := 40960
+	if remaining <= scratch_reserve do return nil, .Out_Of_Memory
+
+	capacity := remaining - scratch_reserve
+	if maximum_output_size > 0 && maximum_output_size < capacity {
+		capacity = maximum_output_size
+	}
+
+	output_buffer, allocated := memory.arena_allocate_bytes(arena, capacity, 1)
+	if !allocated {
+		memory.arena_reset(arena, start_mark)
+		return nil, .Out_Of_Memory
+	}
+
+	written, decode_err := lzma2_decompress_into(arena, output_buffer, source, dictionary_property)
+	if decode_err != .None {
+		memory.arena_reset(arena, start_mark)
+		if decode_err == .Output_Too_Small && (maximum_output_size == 0 || capacity < maximum_output_size) {
+			return nil, .Out_Of_Memory
+		}
+		return nil, decode_err
+	}
+
+	arena.used = start_mark.used + written
+	return arena.buffer[start_mark.used : start_mark.used + written], .None
+}

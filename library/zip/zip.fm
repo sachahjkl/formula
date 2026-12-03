@@ -2,9 +2,10 @@ module zip
 
 // Freestanding PKZIP archive reader (`zip_open`, `zip_find_entry`,
 // `zip_extract_entry`, `zip_extract_by_name`) and writer (`zip_writer_init`,
-// `zip_write_entry`, `zip_writer_finish`) supporting Stored and Deflated
-// entries via `formula:compress` with full IEEE CRC-32 verification. Zero OS
-// imports and strict bounds checks against truncated or hostile archives.
+// `zip_write_entry`, `zip_writer_finish`) supporting Stored, Deflated, Bzip2,
+// LZMA, and PPMd entries via `formula:compress` with full IEEE CRC-32
+// verification. Zero OS imports and strict bounds checks against truncated or
+// hostile archives.
 //
 // ```formula
 // module example
@@ -46,6 +47,9 @@ ZIP_FLAG_UTF8 :: u16(0x0800)
 
 // General purpose bit flag indicating an encrypted entry.
 ZIP_FLAG_ENCRYPTED :: u16(0x0001)
+
+// General purpose bit flag indicating an LZMA end-of-stream marker is present.
+ZIP_FLAG_LZMA_EOS :: u16(0x0002)
 
 // Complete standard PKWARE APPNOTE compression method identifiers.
 Compression_Method :: enum u16 {
@@ -302,9 +306,27 @@ zip_find_entry :: proc "contextless" (archive: ^Zip_Archive, name: string) -> (i
 	return -1, false
 }
 
+@(private)
+zip_version_needed :: proc "contextless" (method: Compression_Method) -> u16 {
+	switch method {
+	case .Stored:   return 10
+	case .Deflated: return 20
+	case .Bzip2:    return 46
+	case .Lzma:     return 63
+	case .Ppmd:     return 63
+	case .Shrunk, .Reduced_1, .Reduced_2, .Reduced_3, .Reduced_4, .Imploded,
+		.Deflate64, .Pkware_Dcl, .Ibm_Terse, .Ibm_Lz77, .Zstd, .Mp3, .Xz,
+		.Jpeg, .Wavpack, .Ae_x:
+		return 20
+	}
+	return 20
+}
+
 // Extracts and verifies entry index from archive into newly allocated bytes in arena.
-// Supports `Compression_Method.Stored` and `Compression_Method.Deflated` and
-// validates the Local File Header, uncompressed length, and IEEE CRC-32 checksum.
+// Supports `Compression_Method.Stored`, `Compression_Method.Deflated`,
+// `Compression_Method.Bzip2`, `Compression_Method.Lzma`, and
+// `Compression_Method.Ppmd` and validates the Local File Header, uncompressed
+// length, and IEEE CRC-32 checksum.
 zip_extract_entry :: proc "contextless" (
 	arena:   ^memory.Arena,
 	archive: ^Zip_Archive,
@@ -345,25 +367,80 @@ zip_extract_entry :: proc "contextless" (
 	if expected_size < 0 do return nil, .Invalid_Header
 
 	start_mark := memory.arena_mark(arena)
-	output, allocated := memory.arena_allocate_bytes(arena, expected_size, 1)
-	if !allocated do return nil, .Out_Of_Memory
+	output: []u8
 
 	if entry.compression_method == .Stored {
 		if int(entry.compressed_size) != expected_size {
-			memory.arena_reset(arena, start_mark)
 			return nil, .Invalid_Header
 		}
+		buf, allocated := memory.arena_allocate_bytes(arena, expected_size, 1)
+		if !allocated do return nil, .Out_Of_Memory
 		if expected_size > 0 {
-			_ = memory.bytes_copy(output, compressed_payload)
+			_ = memory.bytes_copy(buf, compressed_payload)
 		}
+		output = buf
 	} else if entry.compression_method == .Deflated {
-		written, inflate_error := compress.deflate_decompress_into(output, compressed_payload)
+		buf, allocated := memory.arena_allocate_bytes(arena, expected_size, 1)
+		if !allocated do return nil, .Out_Of_Memory
+		written, inflate_error := compress.deflate_decompress_into(buf, compressed_payload)
 		if inflate_error != .None || written != expected_size {
 			memory.arena_reset(arena, start_mark)
 			return nil, .Compression_Failed
 		}
+		output = buf
+	} else if entry.compression_method == .Bzip2 {
+		decoded, bz_error := compress.bzip2_decompress(arena, compressed_payload, expected_size)
+		if bz_error != .None || len(decoded) != expected_size {
+			memory.arena_reset(arena, start_mark)
+			if bz_error == .Out_Of_Memory do return nil, .Out_Of_Memory
+			return nil, .Compression_Failed
+		}
+		output = decoded
+	} else if entry.compression_method == .Lzma {
+		// PKWARE APPNOTE 5.8.8: 2-byte LZMA version + 2-byte props size (5) + 5-byte LZMA props + stream.
+		if len(compressed_payload) < 9 {
+			return nil, .Truncated_Archive
+		}
+		props_size := zip_read_u16_le(compressed_payload, 2)
+		if props_size != 5 {
+			return nil, .Invalid_Header
+		}
+		lzma_props: [5]u8
+		_ = memory.bytes_copy(lzma_props[:], compressed_payload[4:9])
+		unpacked_target := u64(expected_size)
+		if (entry.general_purpose_flags & ZIP_FLAG_LZMA_EOS) != 0 {
+			unpacked_target = compress.LZMA_UNKNOWN_SIZE
+		}
+		decoded, lzma_error := compress.lzma1_decompress(arena, compressed_payload[9:], lzma_props, unpacked_target, expected_size)
+		if lzma_error != .None || len(decoded) != expected_size {
+			memory.arena_reset(arena, start_mark)
+			if lzma_error == .Out_Of_Memory do return nil, .Out_Of_Memory
+			return nil, .Compression_Failed
+		}
+		output = decoded
+	} else if entry.compression_method == .Ppmd {
+		// PKWARE APPNOTE 4.4.4: 2-byte LE PPMd parameter header + PPMd stream.
+		if len(compressed_payload) < 2 {
+			return nil, .Truncated_Archive
+		}
+		packed_params := zip_read_u16_le(compressed_payload, 0)
+		order, mem_mb, restoration, params_ok := compress.ppmd_unpack_params(packed_params)
+		if !params_ok {
+			return nil, .Invalid_Header
+		}
+		options := compress.Ppmd_Options{
+			order            = order,
+			memory_megabytes = mem_mb,
+			restoration      = restoration,
+		}
+		decoded, ppmd_error := compress.ppmd_decompress(arena, compressed_payload[2:], options, expected_size)
+		if ppmd_error != .None || len(decoded) != expected_size {
+			memory.arena_reset(arena, start_mark)
+			if ppmd_error == .Out_Of_Memory do return nil, .Out_Of_Memory
+			return nil, .Compression_Failed
+		}
+		output = decoded
 	} else {
-		memory.arena_reset(arena, start_mark)
 		return nil, .Unsupported_Method
 	}
 
@@ -434,8 +511,9 @@ zip_writer_init :: proc "contextless" (arena: ^memory.Arena) -> Zip_Writer {
 	return Zip_Writer{arena = arena}
 }
 
-// Appends one file entry to writer using `Compression_Method.Stored` or
-// `Compression_Method.Deflated`.
+// Appends one file entry to writer using `Compression_Method.Stored`,
+// `Compression_Method.Deflated`, `Compression_Method.Bzip2`,
+// `Compression_Method.Lzma`, or `Compression_Method.Ppmd`.
 zip_write_entry :: proc "contextless" (
 	writer:            ^Zip_Writer,
 	name:              string,
@@ -447,7 +525,9 @@ zip_write_entry :: proc "contextless" (
 	if writer == nil || writer.arena == nil || writer.finished do return .Invalid_Argument
 	if len(name) == 0 || len(name) > 0xFFFF do return .Invalid_Argument
 	if u64(len(data)) > u64(0xFFFF_FFFF) do return .Unsupported_Feature
-	if method != .Stored && method != .Deflated do return .Unsupported_Method
+	if method != .Stored && method != .Deflated && method != .Bzip2 && method != .Lzma && method != .Ppmd {
+		return .Unsupported_Method
+	}
 
 	if !zip_writer_reserve_entries(writer, writer.entry_count + 1) do return .Out_Of_Memory
 
@@ -464,6 +544,49 @@ zip_write_entry :: proc "contextless" (
 			return .Compression_Failed
 		}
 		payload = deflated
+	} else if method == .Bzip2 {
+		compressed, bz_error := compress.bzip2_compress(writer.arena, data)
+		if bz_error != .None {
+			if bz_error == .Out_Of_Memory do return .Out_Of_Memory
+			return .Compression_Failed
+		}
+		payload = compressed
+	} else if method == .Lzma {
+		raw_lzma, lzma_props, lzma_error := compress.lzma1_compress(writer.arena, data)
+		if lzma_error != .None {
+			if lzma_error == .Out_Of_Memory do return .Out_Of_Memory
+			return .Compression_Failed
+		}
+		framed, alloc_ok := memory.arena_allocate_bytes(writer.arena, 9 + len(raw_lzma), 1)
+		if !alloc_ok do return .Out_Of_Memory
+		framed[0] = 9  // LZMA SDK major version
+		framed[1] = 20 // LZMA SDK minor version
+		zip_write_u16_le(framed, 2, 5)
+		_ = memory.bytes_copy(framed[4:9], lzma_props[:])
+		if len(raw_lzma) > 0 {
+			_ = memory.bytes_copy(framed[9:], raw_lzma)
+		}
+		payload = framed
+	} else if method == .Ppmd {
+		options := compress.Ppmd_Options{
+			order            = compress.PPMD_DEFAULT_ORDER,
+			memory_megabytes = compress.PPMD_DEFAULT_MEMORY_MB,
+			restoration      = .Restart,
+		}
+		packed_params, params_ok := compress.ppmd_pack_params(options.order, options.memory_megabytes, options.restoration)
+		if !params_ok do return .Compression_Failed
+		raw_ppmd, ppmd_error := compress.ppmd_compress(writer.arena, data, options)
+		if ppmd_error != .None {
+			if ppmd_error == .Out_Of_Memory do return .Out_Of_Memory
+			return .Compression_Failed
+		}
+		framed, alloc_ok := memory.arena_allocate_bytes(writer.arena, 2 + len(raw_ppmd), 1)
+		if !alloc_ok do return .Out_Of_Memory
+		zip_write_u16_le(framed, 0, packed_params)
+		if len(raw_ppmd) > 0 {
+			_ = memory.bytes_copy(framed[2:], raw_ppmd)
+		}
+		payload = framed
 	}
 
 	if u64(len(payload)) > u64(0xFFFF_FFFF) do return .Unsupported_Feature
@@ -475,7 +598,7 @@ zip_write_entry :: proc "contextless" (
 	if !zip_writer_reserve_bytes(writer, writer.length + record_size) do return .Out_Of_Memory
 
 	header := writer.data[writer.length : writer.length + 30]
-	version_needed := u16(20) if method == .Deflated else u16(10)
+	version_needed := zip_version_needed(method)
 	flags := ZIP_FLAG_UTF8
 
 	zip_write_u32_le(header, 0, ZIP_LOCAL_HEADER_SIGNATURE)
@@ -535,7 +658,7 @@ zip_writer_finish :: proc "contextless" (writer: ^Zip_Writer, comment: string = 
 		entry := writer.entries[index]
 		name_bytes := transmute([]u8)entry.name
 		header := writer.data[writer.length : writer.length + 46]
-		version_needed := u16(20) if entry.compression_method == .Deflated else u16(10)
+		version_needed := zip_version_needed(entry.compression_method)
 
 		zip_write_u32_le(header, 0, ZIP_CENTRAL_HEADER_SIGNATURE)
 		zip_write_u16_le(header, 4, u16(0x0314)) // version made by: Unix, PKZIP 2.0
