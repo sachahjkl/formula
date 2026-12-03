@@ -5,7 +5,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 
-FORMULA_VERSION :: "0.1.0"
+FORMULA_VERSION :: "0.2.0"
 
 // Self-contained examples included in portable release archives (excludes
 // examples/modus_boot and examples/first_module, which require a Modus checkout).

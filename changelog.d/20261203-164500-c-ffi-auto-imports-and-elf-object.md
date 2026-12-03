@@ -1,3 +1,0 @@
-type: Added
-
-**Auto-discovered foreign imports and relocatable ELF64 object output**: `base:compiler` exposes referenced foreign procedures (`foreign_count`, `foreign_name`, `foreign_place`, `procedure_is_foreign`) and code-to-data references (`output_code_references`) on `compiler.Workspace`; `formula:elf` (`file_dynamic`, `write_dynamic`) and `formula:pe` (`file_windows`, `write_windows`) auto-populate referenced foreign imports when `procedures` is empty and omit unreferenced symbols when `procedures` is provided; `formula:elf` adds `file_object` and `write_object` to emit relocatable Linux x86-64 `ET_REL` object files (`.text`, `.rodata`, `.data`, `.rela.*`, `.note.GNU-stack`, `.symtab`, `.strtab`, `.shstrtab`) for linking against C objects and static `.a` archives.

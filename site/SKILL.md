@@ -51,7 +51,7 @@ Subcommands:
 | `formula measure <file>` | Print per-phase compiler timings. |
 | `formula docs [--private] <path\|base:...>` | Emit compiler-backed JSON documentation facts for a module or built-in package. |
 | `formula tokens <file>` | Emit lexer token spans and syntax classes as JSON. |
-| `formula version` / `--version` | Print compiler version (`formula 0.1.0`). |
+| `formula version` / `--version` | Print compiler version (`formula 0.2.0`). |
 
 Project automation tool (`odin run tools/formula -- <command>`):
 
