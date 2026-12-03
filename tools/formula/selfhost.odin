@@ -160,7 +160,7 @@ selfhost_test :: proc() -> bool {
 			source:          string,
 			expected_stdout: string,
 		}
-		positives := [8]Positive_Test{
+		positives := [12]Positive_Test{
 			{"arithmetic", "selfhost/tests/arithmetic.fm", ""},
 			{"features", "selfhost/tests/features.fm", ""},
 			{"stdlib_blake3", "selfhost/tests/stdlib_blake3.fm", "selfhost blake3 ok (crc=0xCBF43926)\n"},
@@ -169,6 +169,10 @@ selfhost_test :: proc() -> bool {
 			{"unions_bitsets_distinct", "selfhost/tests/unions_bitsets_distinct.fm", ""},
 			{"polymorphism", "selfhost/tests/polymorphism.fm", ""},
 			{"optimize", "selfhost/tests/optimize.fm", ""},
+			{"defer_wave2", "selfhost/tests/defer_wave2.fm", ""},
+			{"or_forms", "selfhost/tests/or_forms.fm", ""},
+			{"comptime_run_assert", "selfhost/tests/comptime_run_assert.fm", ""},
+			{"simd_sse2", "selfhost/tests/simd_sse2.fm", ""},
 		}
 		for pt in positives {
 			out_bin := fmt.tprintf("build/selfhost/tests/%s", pt.name)
@@ -186,7 +190,7 @@ selfhost_test :: proc() -> bool {
 		}
 
 		// 6. Negative error tests: stage2 must reject invalid code with non-zero exit & diagnostics.
-		negatives := [7]string{
+		negatives := [14]string{
 			"selfhost/tests/error_undeclared.fm",
 			"selfhost/tests/error_assert.fm",
 			"selfhost/tests/error_arity.fm",
@@ -194,6 +198,13 @@ selfhost_test :: proc() -> bool {
 			"selfhost/tests/error_union_variant.fm",
 			"selfhost/tests/error_poly_recursion.fm",
 			"selfhost/tests/error_poly_proc_recursion.fm",
+			"selfhost/tests/error_or_return_mismatch.fm",
+			"selfhost/tests/error_or_break_outside_loop.fm",
+			"selfhost/tests/error_run_impure.fm",
+			"selfhost/tests/error_run_assert_fail.fm",
+			"selfhost/tests/error_simd_mismatch.fm",
+			"selfhost/tests/error_simd_invalid_lanes.fm",
+			"selfhost/tests/error_simd_float_bitwise.fm",
 		}
 		for neg in negatives {
 			n_state, n_out := command_to_file({"build/selfhost/stage2", "check", neg}, "build/selfhost/tests/neg.log") or_return
