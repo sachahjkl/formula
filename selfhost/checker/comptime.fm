@@ -5,6 +5,7 @@ module checker
 // pure helper procedures deterministically with bounded steps and call depth,
 // rejecting syscalls, foreign calls, global mutations, and runtime traps.
 
+import "base:intrinsics"
 import "formula:memory"
 import "../lexer"
 import "../parser"
@@ -180,6 +181,15 @@ ct_coerce :: proc(ev: ^Ct_Eval, v: Ct_Value, dst_type: u32, file_index: u32, tok
 	}
 	if dt.kind == .String && v.kind == .String {
 		return Ct_Value{kind = .String, type_id = dst_type, str_val = v.str_val}
+	}
+	if dt.kind == .Simd && v.kind != .Aggregate {
+		first := ct_pool_alloc(ev, dt.array_length, file_index, tok)
+		if ev.had_error do return Ct_Value{}
+		elem := ct_coerce(ev, v, dt.element_type, file_index, tok)
+		for i in 0 ..< dt.array_length {
+			ev.pool[first + i] = elem
+		}
+		return Ct_Value{kind = .Aggregate, type_id = dst_type, first_elem = first, elem_count = dt.array_length}
 	}
 	if v.kind == .Aggregate {
 		out := ct_clone_value(ev, v, file_index, tok)
@@ -917,6 +927,9 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, expected: u32) ->
 		}
 		ensure_type_layout(p, tid)
 		t := p.types[tid]
+		if n.b == parser.NO_NODE {
+			return ct_zero_value(ev, tid, file_index, n.token)
+		}
 		if t.kind == .Bit_Set {
 			mask := u64(0)
 			cur := n.b
@@ -1115,18 +1128,34 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, expected: u32) ->
 			if p.symbols[sym].kind == .Proc {
 				return ct_eval_proc_call(ev, file_index, sym, n.b, n.token)
 			}
+			if p.symbols[sym].kind == .Proc_Group {
+				return ct_eval_proc_group_call(ev, file_index, sym, n.b, n.token)
+			}
+		} else if callee.kind == .Type_Simd && n.b != parser.NO_NODE {
+			tid := resolve_type_node(p, file_index, n.a)
+			av := ct_eval_expr(ev, file_index, n.b, p.types[tid].element_type)
+			if ev.had_error do return Ct_Value{}
+			return ct_coerce(ev, av, tid, file_index, n.token)
 		} else if callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && f.ast.nodes[callee.a].kind == .Expr_Ident {
 			mod_name := node_tok_text(p, file_index, f.ast.nodes[callee.a].token)
 			proc_name := node_tok_text(p, file_index, callee.token)
 			tmod, is_imp := lookup_import(p, file_index, mod_name)
 			if is_imp {
 				if p.modules[tmod].is_intrinsics {
-					ct_fail(ev, file_index, n.token, "#run cannot execute impure intrinsic")
-					return Ct_Value{}
+					return ct_eval_intrinsic(ev, file_index, proc_name, n.b, expected, n.token)
 				}
 				sym := lookup_module_symbol(p, tmod, proc_name)
+				if sym != 0 && p.symbols[sym].kind == .Type && n.b != parser.NO_NODE {
+					tid := resolve_type_symbol(p, sym)
+					av := ct_eval_expr(ev, file_index, n.b, TYPE_INVALID)
+					if ev.had_error do return Ct_Value{}
+					return ct_coerce(ev, av, tid, file_index, n.token)
+				}
 				if sym != 0 && p.symbols[sym].kind == .Proc {
 					return ct_eval_proc_call(ev, file_index, sym, n.b, n.token)
+				}
+				if sym != 0 && p.symbols[sym].kind == .Proc_Group {
+					return ct_eval_proc_group_call(ev, file_index, sym, n.b, n.token)
 				}
 			}
 		}
@@ -1135,6 +1164,263 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, expected: u32) ->
 	}
 	ct_fail(ev, file_index, n.token, "unsupported expression in #run")
 	return Ct_Value{}
+}
+
+ct_eval_intrinsic :: proc(ev: ^Ct_Eval, file_index: u32, name: string, arg_list: u32, expected: u32, tok: u32) -> Ct_Value {
+	p := ev.program
+	f := &p.files[file_index]
+	bi := intrinsic_lookup(name)
+	if bi == BUILTIN_CTZ || bi == BUILTIN_CLZ || bi == BUILTIN_COUNT_ONES || bi == BUILTIN_BYTE_SWAP {
+		av := ct_eval_expr(ev, file_index, arg_list, expected)
+		if ev.had_error do return Ct_Value{}
+		tid := av.type_id
+		if tid == TYPE_INVALID || tid == TYPE_UNTYPED_INT {
+			tid = expected if (expected != TYPE_INVALID && type_is_integer(p, expected) && expected != TYPE_UNTYPED_INT) else TYPE_INT
+		}
+		sz := p.types[type_unwrap_distinct(p, tid)].size
+		bits := u64(sz) * 8
+		mask := u64(0xFFFFFFFFFFFFFFFF)
+		if sz == 1 do mask = 0xFF
+		else if sz == 2 do mask = 0xFFFF
+		else if sz == 4 do mask = 0xFFFFFFFF
+		v := u64(av.int_val) & mask
+		out := u64(0)
+		if bi == BUILTIN_COUNT_ONES {
+			tmp := v
+			for tmp != 0 {
+				tmp &= tmp - 1
+				out += 1
+			}
+		} else if bi == BUILTIN_CTZ {
+			if v == 0 {
+				out = bits
+			} else {
+				tmp := v
+				for (tmp & 1) == 0 {
+					tmp >>= 1
+					out += 1
+				}
+			}
+		} else if bi == BUILTIN_CLZ {
+			if v == 0 {
+				out = bits
+			} else {
+				hi := u64(1) << (bits - 1)
+				tmp := v
+				for (tmp & hi) == 0 {
+					tmp <<= 1
+					out += 1
+				}
+			}
+		} else {
+			if sz == 1 do out = v
+			else if sz == 2 do out = ((v & 0xFF) << 8) | ((v >> 8) & 0xFF)
+			else if sz == 4 do out = ((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >> 8) & 0xFF00) | ((v >> 24) & 0xFF)
+			else {
+				for b in 0 ..< u64(8) {
+					out |= ((v >> (b * 8)) & 0xFF) << ((7 - b) * 8)
+				}
+			}
+		}
+		return Ct_Value{kind = .Int, type_id = tid, int_val = ct_normalize_int(p, tid, i64(out))}
+	}
+	if bi == BUILTIN_SQRT {
+		av := ct_eval_expr(ev, file_index, arg_list, expected)
+		if ev.had_error do return Ct_Value{}
+		tid := av.type_id
+		if tid == TYPE_INVALID || !type_is_float(p, tid) || tid == TYPE_UNTYPED_FLOAT {
+			tid = expected if (expected != TYPE_INVALID && type_is_float(p, expected) && expected != TYPE_UNTYPED_FLOAT) else TYPE_F64
+		}
+		fv := av.float_val if av.kind == .Float else f64(av.int_val)
+		if p.types[type_unwrap_distinct(p, tid)].size == 4 {
+			return Ct_Value{kind = .Float, type_id = tid, float_val = f64(intrinsics.sqrt(f32(fv)))}
+		}
+		return Ct_Value{kind = .Float, type_id = tid, float_val = intrinsics.sqrt(fv)}
+	}
+	if bi == BUILTIN_SIMD_BIT_AND || bi == BUILTIN_SIMD_BIT_OR {
+		a1 := arg_list
+		a2 := f.ast.nodes[a1].next
+		v1 := ct_eval_expr(ev, file_index, a1, TYPE_INVALID)
+		v2 := ct_eval_expr(ev, file_index, a2, v1.type_id)
+		if ev.had_error do return Ct_Value{}
+		op := lexer.Token_Kind.Ampersand if bi == BUILTIN_SIMD_BIT_AND else lexer.Token_Kind.Pipe
+		return ct_apply_simd_binary(ev, file_index, tok, op, v1, v2)
+	}
+	if bi == BUILTIN_SIMD_LANES_EQ {
+		a1 := arg_list
+		a2 := f.ast.nodes[a1].next
+		v1 := ct_eval_expr(ev, file_index, a1, TYPE_INVALID)
+		v2 := ct_eval_expr(ev, file_index, a2, v1.type_id)
+		if ev.had_error do return Ct_Value{}
+		mt := simd_mask_vector_type(p, v1.type_id)
+		me := p.types[mt].element_type
+		first := ct_pool_alloc(ev, v1.elem_count, file_index, tok)
+		if ev.had_error do return Ct_Value{}
+		for i in 0 ..< v1.elem_count {
+			e1 := ev.pool[v1.first_elem + i]
+			e2 := ev.pool[v2.first_elem + i]
+			eq := (e1.float_val == e2.float_val) if e1.kind == .Float else (e1.int_val == e2.int_val)
+			ev.pool[first + i] = Ct_Value{kind = .Int, type_id = me, int_val = ct_normalize_int(p, me, -1 if eq else 0)}
+		}
+		return Ct_Value{kind = .Aggregate, type_id = mt, first_elem = first, elem_count = v1.elem_count}
+	}
+	if bi == BUILTIN_SIMD_EXTRACT_MSBS {
+		v1 := ct_eval_expr(ev, file_index, arg_list, TYPE_INVALID)
+		if ev.had_error do return Ct_Value{}
+		lanes := v1.elem_count
+		es := p.types[p.types[v1.type_id].element_type].size
+		msb_shift := u64(es * 8 - 1)
+		bits := u64(0)
+		for i in 0 ..< lanes {
+			if ((u64(ev.pool[v1.first_elem + i].int_val) >> msb_shift) & 1) != 0 {
+				bits |= u64(1) << u64(i)
+			}
+		}
+		backing := TYPE_U64
+		if lanes <= 8 do backing = TYPE_U8
+		else if lanes <= 16 do backing = TYPE_U16
+		else if lanes <= 32 do backing = TYPE_U32
+		bt := type_bit_set(p, TYPE_INT, backing, 0)
+		return Ct_Value{kind = .Int, type_id = bt, int_val = ct_normalize_int(p, bt, i64(bits))}
+	}
+	if bi == BUILTIN_SIMD_SHUFFLE {
+		a1 := arg_list
+		a2 := f.ast.nodes[a1].next
+		v1 := ct_eval_expr(ev, file_index, a1, TYPE_INVALID)
+		v2 := ct_eval_expr(ev, file_index, a2, v1.type_id)
+		if ev.had_error do return Ct_Value{}
+		idx_nodes: [32]u32
+		count := u32(0)
+		cur := f.ast.nodes[a2].next
+		for cur != parser.NO_NODE && count < 32 {
+			idx_nodes[count] = cur
+			count += 1
+			cur = f.ast.nodes[cur].next
+		}
+		first := ct_pool_alloc(ev, count, file_index, tok)
+		if ev.had_error do return Ct_Value{}
+		for i in 0 ..< count {
+			iv := ct_eval_expr(ev, file_index, idx_nodes[i], TYPE_INT)
+			if ev.had_error do return Ct_Value{}
+			idx := u32(iv.int_val)
+			if idx < v1.elem_count {
+				ev.pool[first + i] = ev.pool[v1.first_elem + idx]
+			} else {
+				ev.pool[first + i] = ev.pool[v2.first_elem + (idx - v1.elem_count)]
+			}
+		}
+		res_t := type_simd(p, p.types[v1.type_id].element_type, count)
+		return Ct_Value{kind = .Aggregate, type_id = res_t, first_elem = first, elem_count = count}
+	}
+	ct_fail(ev, file_index, tok, "#run cannot execute impure intrinsic")
+	return Ct_Value{}
+}
+
+ct_eval_proc_group_call :: proc(ev: ^Ct_Eval, file_index: u32, group_sym: u32, arg_list: u32, call_tok: u32) -> Ct_Value {
+	p := ev.program
+	f := &p.files[file_index]
+	gsym := p.symbols[group_sym]
+
+	arg_nodes: [32]u32
+	arg_vals: [32]Ct_Value
+	argc := 0
+	cur := arg_list
+	for cur != parser.NO_NODE && argc < 32 {
+		an := f.ast.nodes[cur]
+		val_node := an.a if an.kind == .Field_Init else cur
+		arg_nodes[argc] = cur
+		arg_vals[argc] = ct_eval_expr(ev, file_index, val_node, TYPE_INVALID)
+		if ev.had_error do return Ct_Value{}
+		argc += 1
+		cur = an.next
+	}
+
+	exact_count := 0
+	exact_winner := u32(0)
+	assign_count := 0
+	assign_winner := u32(0)
+	for m in 0 ..< gsym.member_count {
+		cand := p.group_members[gsym.first_member + m]
+		msym := p.symbols[cand]
+		if msym.kind != .Proc || msym.is_polymorphic || msym.type_id == TYPE_INVALID do continue
+		pt := p.types[msym.type_id]
+		given: [32]bool
+		seen_named := false
+		pos := u32(0)
+		ok := true
+		exact := true
+		for i in 0 ..< argc {
+			an := f.ast.nodes[arg_nodes[i]]
+			tidx := u32(0)
+			if an.kind == .Field_Init {
+				seen_named = true
+				pname := node_tok_text(p, file_index, an.token)
+				found := false
+				for k in 0 ..< pt.field_count {
+					if p.fields[pt.first_field + k].name == pname {
+						tidx = k
+						found = true
+						break
+					}
+				}
+				if !found {
+					ok = false
+					break
+				}
+			} else {
+				if seen_named || pos >= pt.field_count {
+					ok = false
+					break
+				}
+				tidx = pos
+				pos += 1
+			}
+			if tidx >= 32 || given[tidx] {
+				ok = false
+				break
+			}
+			given[tidx] = true
+			param_t := p.fields[pt.first_field + tidx].type_id
+			at := arg_vals[i].type_id
+			if at != param_t {
+				if !types_assignable(p, param_t, at) {
+					ok = false
+					break
+				}
+				exact = false
+			}
+		}
+		if ok {
+			for k in 0 ..< pt.field_count {
+				if !given[k] && !p.fields[pt.first_field + k].has_default {
+					ok = false
+					break
+				}
+			}
+		}
+		if ok {
+			if exact {
+				exact_count += 1
+				exact_winner = cand
+			}
+			assign_count += 1
+			assign_winner = cand
+		}
+	}
+	chosen := u32(0)
+	if exact_count == 1 do chosen = exact_winner
+	else if exact_count > 1 {
+		ct_fail(ev, file_index, call_tok, "ambiguous call to procedure group in #run")
+		return Ct_Value{}
+	} else if assign_count == 1 do chosen = assign_winner
+	else if assign_count > 1 {
+		ct_fail(ev, file_index, call_tok, "ambiguous call to procedure group in #run")
+		return Ct_Value{}
+	} else {
+		ct_fail(ev, file_index, call_tok, "no procedure in group matches arguments in #run")
+		return Ct_Value{}
+	}
+	return ct_eval_proc_call(ev, file_index, chosen, arg_list, call_tok)
 }
 
 ct_eval_proc_call :: proc(ev: ^Ct_Eval, file_index: u32, sym_id: u32, arg_list: u32, call_tok: u32) -> Ct_Value {
@@ -1148,16 +1434,64 @@ ct_eval_proc_call :: proc(ev: ^Ct_Eval, file_index: u32, sym_id: u32, arg_list: 
 	}
 	pt := p.types[sym.type_id]
 	args: [32]Ct_Value
-	argc := u32(0)
+	given: [32]bool
+	seen_named := false
+	pos_idx := u32(0)
 	cur := arg_list
-	for cur != parser.NO_NODE && argc < 32 {
-		param_t := p.fields[pt.first_field + argc].type_id if argc < pt.field_count else TYPE_INVALID
-		args[argc] = ct_eval_expr(ev, file_index, cur, param_t)
+	for cur != parser.NO_NODE {
+		an := f.ast.nodes[cur]
+		target_idx := u32(0)
+		val_node := cur
+		if an.kind == .Field_Init {
+			seen_named = true
+			pname := node_tok_text(p, file_index, an.token)
+			found := false
+			for k in 0 ..< pt.field_count {
+				if p.fields[pt.first_field + k].name == pname {
+					target_idx = k
+					found = true
+					break
+				}
+			}
+			if !found {
+				ct_fail(ev, file_index, an.token, "unknown named parameter in #run call")
+				return Ct_Value{}
+			}
+			val_node = an.a
+		} else {
+			if seen_named {
+				ct_fail(ev, file_index, an.token, "positional argument cannot follow named argument in #run call")
+				return Ct_Value{}
+			}
+			if pos_idx >= pt.field_count {
+				ct_fail(ev, file_index, call_tok, "too many arguments in #run procedure call")
+				return Ct_Value{}
+			}
+			target_idx = pos_idx
+			pos_idx += 1
+		}
+		if target_idx >= 32 || given[target_idx] {
+			ct_fail(ev, file_index, an.token, "duplicate argument for parameter in #run call")
+			return Ct_Value{}
+		}
+		given[target_idx] = true
+		param_t := p.fields[pt.first_field + target_idx].type_id
+		args[target_idx] = ct_eval_expr(ev, file_index, val_node, param_t)
 		if ev.had_error do return Ct_Value{}
-		argc += 1
-		cur = f.ast.nodes[cur].next
+		cur = an.next
 	}
-	return ct_call_proc(ev, sym_id, args[:argc], file_index, call_tok)
+	for i in 0 ..< pt.field_count {
+		if !given[i] {
+			pf := p.fields[pt.first_field + i]
+			if !pf.has_default {
+				ct_fail(ev, file_index, call_tok, "missing required argument in #run procedure call")
+				return Ct_Value{}
+			}
+			args[i] = ct_eval_expr(ev, pf.default_file, pf.default_node, pf.type_id)
+			if ev.had_error do return Ct_Value{}
+		}
+	}
+	return ct_call_proc(ev, sym_id, args[:pt.field_count], file_index, call_tok)
 }
 
 ct_read_const_symbol :: proc(ev: ^Ct_Eval, sym_id: u32, expected: u32, file_index: u32, tok: u32) -> Ct_Value {

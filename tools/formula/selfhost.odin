@@ -160,7 +160,7 @@ selfhost_test :: proc() -> bool {
 			source:          string,
 			expected_stdout: string,
 		}
-		positives := [12]Positive_Test{
+		positives := [15]Positive_Test{
 			{"arithmetic", "selfhost/tests/arithmetic.fm", ""},
 			{"features", "selfhost/tests/features.fm", ""},
 			{"stdlib_blake3", "selfhost/tests/stdlib_blake3.fm", "selfhost blake3 ok (crc=0xCBF43926)\n"},
@@ -173,6 +173,9 @@ selfhost_test :: proc() -> bool {
 			{"or_forms", "selfhost/tests/or_forms.fm", ""},
 			{"comptime_run_assert", "selfhost/tests/comptime_run_assert.fm", ""},
 			{"simd_sse2", "selfhost/tests/simd_sse2.fm", ""},
+			{"proc_groups_named_args", "selfhost/tests/proc_groups_named_args.fm", ""},
+			{"intrinsics_wave3", "selfhost/tests/intrinsics_wave3.fm", ""},
+			{"stdlib_modern", "selfhost/tests/stdlib_modern.fm", ""},
 		}
 		for pt in positives {
 			out_bin := fmt.tprintf("build/selfhost/tests/%s", pt.name)
@@ -190,7 +193,7 @@ selfhost_test :: proc() -> bool {
 		}
 
 		// 6. Negative error tests: stage2 must reject invalid code with non-zero exit & diagnostics.
-		negatives := [14]string{
+		negatives := [20]string{
 			"selfhost/tests/error_undeclared.fm",
 			"selfhost/tests/error_assert.fm",
 			"selfhost/tests/error_arity.fm",
@@ -205,6 +208,12 @@ selfhost_test :: proc() -> bool {
 			"selfhost/tests/error_simd_mismatch.fm",
 			"selfhost/tests/error_simd_invalid_lanes.fm",
 			"selfhost/tests/error_simd_float_bitwise.fm",
+			"selfhost/tests/error_proc_group_ambiguous.fm",
+			"selfhost/tests/error_proc_group_no_match.fm",
+			"selfhost/tests/error_named_arg_unknown.fm",
+			"selfhost/tests/error_missing_required_param.fm",
+			"selfhost/tests/error_named_arg_duplicate.fm",
+			"selfhost/tests/error_positional_after_named.fm",
 		}
 		for neg in negatives {
 			n_state, n_out := command_to_file({"build/selfhost/stage2", "check", neg}, "build/selfhost/tests/neg.log") or_return
