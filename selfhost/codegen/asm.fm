@@ -1,0 +1,1084 @@
+module codegen
+
+// First-class inline x86-64 assembly procedure lowering (`asm(...) -> (...) [ ... ] { ... }`)
+// for the self-hosting Formula compiler (`selfhost/`).
+// Parses register/flag constraints and clobbers, deterministically assigns physical GPRs,
+// preserves callee-saved registers, encodes x86-64 instructions directly into `cg.code`,
+// and marshals parameters/results per the active target ABI (Linux/Modus or Win64).
+
+import "formula:memory"
+import "../lexer"
+import "../parser"
+import "../checker"
+
+ASM_NO_REG :: u8(0xFF)
+ASM_MAX_IO :: 16
+
+Asm_Op_Kind :: enum u8 {
+	None = 0,
+	Gpr,
+	Ctrl,
+	Dbg,
+	Imm,
+	Mem,
+}
+
+Asm_Operand :: struct {
+	kind:       Asm_Op_Kind,
+	reg:        u8,   // GPR 0..15, CR 0..15, or DR 0..7
+	width:      u8,   // 1, 2, 4, 8 (or 0 if inferred)
+	imm:        i64,
+	seg_prefix: u8,   // 0=none, 0x64=%fs, 0x65=%gs
+	base_reg:   u8,   // GPR 0..15 or ASM_NO_REG
+	index_reg:  u8,   // GPR 0..15 or ASM_NO_REG
+	scale:      u8,   // 0, 1, 2, 3
+	disp:       i32,
+}
+
+Asm_Bind :: struct {
+	pinned_reg:   u8,
+	assigned_reg: u8,
+	reg_width:    u8,
+	flag_cc:      u8, // ASM_NO_REG if not a flag output
+	tied_to:      u8, // partner param/result index or ASM_NO_REG
+}
+
+asm_is_word :: proc(kind: lexer.Token_Kind) -> bool {
+	return kind == .Identifier || (kind >= .Keyword_Module && kind <= .Keyword_Or_Continue)
+}
+
+asm_eq_ci :: proc(a: string, b: string) -> bool {
+	ab := transmute([]u8)a
+	bb := transmute([]u8)b
+	if len(ab) != len(bb) do return false
+	for i in 0 ..< len(ab) {
+		ca := ab[i]
+		cb := bb[i]
+		if ca >= 'A' && ca <= 'Z' do ca += 32
+		if cb >= 'A' && cb <= 'Z' do cb += 32
+		if ca != cb do return false
+	}
+	return true
+}
+
+asm_parse_gpr :: proc(name: string) -> (reg: u8, width: u8, ok: bool) {
+	if asm_eq_ci(name, "rax") do return REG_RAX, 8, true
+	if asm_eq_ci(name, "rcx") do return REG_RCX, 8, true
+	if asm_eq_ci(name, "rdx") do return REG_RDX, 8, true
+	if asm_eq_ci(name, "rbx") do return REG_RBX, 8, true
+	if asm_eq_ci(name, "rsp") do return REG_RSP, 8, true
+	if asm_eq_ci(name, "rbp") do return REG_RBP, 8, true
+	if asm_eq_ci(name, "rsi") do return REG_RSI, 8, true
+	if asm_eq_ci(name, "rdi") do return REG_RDI, 8, true
+	if asm_eq_ci(name, "r8")  do return REG_R8, 8, true
+	if asm_eq_ci(name, "r9")  do return REG_R9, 8, true
+	if asm_eq_ci(name, "r10") do return REG_R10, 8, true
+	if asm_eq_ci(name, "r11") do return REG_R11, 8, true
+	if asm_eq_ci(name, "r12") do return REG_R12, 8, true
+	if asm_eq_ci(name, "r13") do return REG_R13, 8, true
+	if asm_eq_ci(name, "r14") do return REG_R14, 8, true
+	if asm_eq_ci(name, "r15") do return REG_R15, 8, true
+
+	if asm_eq_ci(name, "eax")  do return REG_RAX, 4, true
+	if asm_eq_ci(name, "ecx")  do return REG_RCX, 4, true
+	if asm_eq_ci(name, "edx")  do return REG_RDX, 4, true
+	if asm_eq_ci(name, "ebx")  do return REG_RBX, 4, true
+	if asm_eq_ci(name, "esp")  do return REG_RSP, 4, true
+	if asm_eq_ci(name, "ebp")  do return REG_RBP, 4, true
+	if asm_eq_ci(name, "esi")  do return REG_RSI, 4, true
+	if asm_eq_ci(name, "edi")  do return REG_RDI, 4, true
+	if asm_eq_ci(name, "r8d")  do return REG_R8, 4, true
+	if asm_eq_ci(name, "r9d")  do return REG_R9, 4, true
+	if asm_eq_ci(name, "r10d") do return REG_R10, 4, true
+	if asm_eq_ci(name, "r11d") do return REG_R11, 4, true
+	if asm_eq_ci(name, "r12d") do return REG_R12, 4, true
+	if asm_eq_ci(name, "r13d") do return REG_R13, 4, true
+	if asm_eq_ci(name, "r14d") do return REG_R14, 4, true
+	if asm_eq_ci(name, "r15d") do return REG_R15, 4, true
+
+	if asm_eq_ci(name, "ax")   do return REG_RAX, 2, true
+	if asm_eq_ci(name, "cx")   do return REG_RCX, 2, true
+	if asm_eq_ci(name, "dx")   do return REG_RDX, 2, true
+	if asm_eq_ci(name, "bx")   do return REG_RBX, 2, true
+	if asm_eq_ci(name, "sp")   do return REG_RSP, 2, true
+	if asm_eq_ci(name, "bp")   do return REG_RBP, 2, true
+	if asm_eq_ci(name, "si")   do return REG_RSI, 2, true
+	if asm_eq_ci(name, "di")   do return REG_RDI, 2, true
+	if asm_eq_ci(name, "r8w")  do return REG_R8, 2, true
+	if asm_eq_ci(name, "r9w")  do return REG_R9, 2, true
+	if asm_eq_ci(name, "r10w") do return REG_R10, 2, true
+	if asm_eq_ci(name, "r11w") do return REG_R11, 2, true
+	if asm_eq_ci(name, "r12w") do return REG_R12, 2, true
+	if asm_eq_ci(name, "r13w") do return REG_R13, 2, true
+	if asm_eq_ci(name, "r14w") do return REG_R14, 2, true
+	if asm_eq_ci(name, "r15w") do return REG_R15, 2, true
+
+	if asm_eq_ci(name, "al")   do return REG_RAX, 1, true
+	if asm_eq_ci(name, "cl")   do return REG_RCX, 1, true
+	if asm_eq_ci(name, "dl")   do return REG_RDX, 1, true
+	if asm_eq_ci(name, "bl")   do return REG_RBX, 1, true
+	if asm_eq_ci(name, "spl")  do return REG_RSP, 1, true
+	if asm_eq_ci(name, "bpl")  do return REG_RBP, 1, true
+	if asm_eq_ci(name, "sil")  do return REG_RSI, 1, true
+	if asm_eq_ci(name, "dil")  do return REG_RDI, 1, true
+	if asm_eq_ci(name, "r8b")  do return REG_R8, 1, true
+	if asm_eq_ci(name, "r9b")  do return REG_R9, 1, true
+	if asm_eq_ci(name, "r10b") do return REG_R10, 1, true
+	if asm_eq_ci(name, "r11b") do return REG_R11, 1, true
+	if asm_eq_ci(name, "r12b") do return REG_R12, 1, true
+	if asm_eq_ci(name, "r13b") do return REG_R13, 1, true
+	if asm_eq_ci(name, "r14b") do return REG_R14, 1, true
+	if asm_eq_ci(name, "r15b") do return REG_R15, 1, true
+
+	return 0, 0, false
+}
+
+asm_parse_ctrl_or_dbg :: proc(name: string) -> (is_ctrl: bool, is_dbg: bool, idx: u8) {
+	if asm_eq_ci(name, "cr0") do return true, false, 0
+	if asm_eq_ci(name, "cr2") do return true, false, 2
+	if asm_eq_ci(name, "cr3") do return true, false, 3
+	if asm_eq_ci(name, "cr4") do return true, false, 4
+	if asm_eq_ci(name, "cr8") do return true, false, 8
+	if asm_eq_ci(name, "dr0") do return false, true, 0
+	if asm_eq_ci(name, "dr1") do return false, true, 1
+	if asm_eq_ci(name, "dr2") do return false, true, 2
+	if asm_eq_ci(name, "dr3") do return false, true, 3
+	if asm_eq_ci(name, "dr6") do return false, true, 6
+	if asm_eq_ci(name, "dr7") do return false, true, 7
+	return false, false, 0
+}
+
+asm_parse_flag_cc :: proc(name: string) -> (cc: u8, ok: bool) {
+	if asm_eq_ci(name, "o")  do return 0x00, true
+	if asm_eq_ci(name, "no") do return 0x01, true
+	if asm_eq_ci(name, "c") || asm_eq_ci(name, "cf") || asm_eq_ci(name, "b") || asm_eq_ci(name, "nae") do return CC_B, true
+	if asm_eq_ci(name, "nc") || asm_eq_ci(name, "ae") || asm_eq_ci(name, "nb") do return CC_AE, true
+	if asm_eq_ci(name, "z") || asm_eq_ci(name, "zf") || asm_eq_ci(name, "e") do return CC_E, true
+	if asm_eq_ci(name, "nz") || asm_eq_ci(name, "ne") do return CC_NE, true
+	if asm_eq_ci(name, "be") || asm_eq_ci(name, "na") do return CC_BE, true
+	if asm_eq_ci(name, "a") || asm_eq_ci(name, "nbe") do return CC_A, true
+	if asm_eq_ci(name, "s")  do return 0x08, true
+	if asm_eq_ci(name, "ns") do return 0x09, true
+	if asm_eq_ci(name, "p")  do return CC_P, true
+	if asm_eq_ci(name, "np") do return CC_NP, true
+	if asm_eq_ci(name, "l") || asm_eq_ci(name, "nge") do return CC_L, true
+	if asm_eq_ci(name, "ge") || asm_eq_ci(name, "nl") do return CC_GE, true
+	if asm_eq_ci(name, "le") || asm_eq_ci(name, "ng") do return CC_LE, true
+	if asm_eq_ci(name, "g") || asm_eq_ci(name, "nle") do return CC_G, true
+	return 0, false
+}
+
+asm_tok_has_newline :: proc(src: string, t1: lexer.Token, t2: lexer.Token) -> bool {
+	start := int(t1.start + t1.length)
+	end := int(t2.start)
+	bytes := transmute([]u8)src
+	if start < 0 do start = 0
+	if end > len(bytes) do end = len(bytes)
+	for i := start; i < end; i += 1 {
+		if bytes[i] == '\n' do return true
+	}
+	return false
+}
+
+asm_find_param :: proc(p: ^checker.Program, pt: checker.Type_Info, name: string) -> i32 {
+	for i in u32(0) ..< pt.field_count {
+		if p.fields[pt.first_field + i].name == name do return i32(i)
+	}
+	return -1
+}
+
+asm_find_result :: proc(p: ^checker.Program, pt: checker.Type_Info, name: string) -> i32 {
+	for i in u32(0) ..< pt.return_count {
+		if p.fields[pt.first_return + i].name == name do return i32(i)
+	}
+	return -1
+}
+
+asm_emit_mem_operand :: proc(buf: ^Byte_Buffer, reg_field: u8, mem: Asm_Operand) {
+	if mem.base_reg == ASM_NO_REG && mem.index_reg == ASM_NO_REG {
+		// Absolute disp32 via SIB 0x25 (used for `[%gs: disp]` / `[%fs: disp]`).
+		emit_modrm(buf, 0, reg_field, 4)
+		emit_u8(buf, 0x25)
+		emit_i32(buf, mem.disp)
+		return
+	}
+	if mem.index_reg != ASM_NO_REG {
+		emit_mem_sib(buf, reg_field, mem.base_reg, mem.index_reg, mem.scale, mem.disp)
+		return
+	}
+	emit_mem_disp32(buf, reg_field, mem.base_reg, mem.disp)
+}
+
+asm_emit_mem_prefix_rex :: proc(buf: ^Byte_Buffer, w: bool, force_rex: bool, reg_field: u8, mem: Asm_Operand) {
+	if mem.seg_prefix != 0 do emit_u8(buf, mem.seg_prefix)
+	x := mem.index_reg if mem.index_reg != ASM_NO_REG else u8(0)
+	b := mem.base_reg if mem.base_reg != ASM_NO_REG else u8(0)
+	if force_rex {
+		emit_rex_force(buf, w, reg_field, x, b)
+	} else {
+		emit_rex(buf, w, reg_field, x, b)
+	}
+}
+
+asm_parse_operand :: proc(
+	p:        ^checker.Program,
+	fi:       u32,
+	pt:       checker.Type_Info,
+	pbinds:   ^[ASM_MAX_IO]Asm_Bind,
+	rbinds:   ^[ASM_MAX_IO]Asm_Bind,
+	cursor:   ^u32,
+	line_end: u32,
+) -> (op: Asm_Operand, ok: bool) {
+	f := &p.files[fi]
+	if cursor^ >= line_end do return Asm_Operand{}, false
+
+	// Optional explicit memory size keyword (`byte`, `word`, `dword`, `qword`, optional `ptr`).
+	forced_width := u8(0)
+	t0 := f.ast.tokens[cursor^]
+	if t0.kind == .Identifier {
+		s0 := lexer.token_text(f.ast.source, t0)
+		if asm_eq_ci(s0, "byte") do forced_width = 1
+		else if asm_eq_ci(s0, "word") do forced_width = 2
+		else if asm_eq_ci(s0, "dword") do forced_width = 4
+		else if asm_eq_ci(s0, "qword") do forced_width = 8
+		if forced_width != 0 {
+			cursor^ += 1
+			if cursor^ < line_end && f.ast.tokens[cursor^].kind == .Identifier && asm_eq_ci(lexer.token_text(f.ast.source, f.ast.tokens[cursor^]), "ptr") {
+				cursor^ += 1
+			}
+		}
+	}
+	if cursor^ >= line_end do return Asm_Operand{}, false
+
+	tok := f.ast.tokens[cursor^]
+	// Memory operand `[ ... ]`.
+	if tok.kind == .Left_Bracket {
+		cursor^ += 1
+		mem := Asm_Operand{
+			kind      = .Mem,
+			width     = forced_width,
+			base_reg  = ASM_NO_REG,
+			index_reg = ASM_NO_REG,
+		}
+		sign := i32(1)
+		for cursor^ < line_end && f.ast.tokens[cursor^].kind != .Right_Bracket {
+			ct := f.ast.tokens[cursor^]
+			if ct.kind == .Plus {
+				sign = 1
+				cursor^ += 1
+				continue
+			}
+			if ct.kind == .Minus {
+				sign = -1
+				cursor^ += 1
+				continue
+			}
+			if ct.kind == .Percent {
+				cursor^ += 1
+				if cursor^ < line_end {
+					rname := lexer.token_text(f.ast.source, f.ast.tokens[cursor^])
+					cursor^ += 1
+					if cursor^ < line_end && f.ast.tokens[cursor^].kind == .Colon {
+						cursor^ += 1
+						if asm_eq_ci(rname, "fs") do mem.seg_prefix = 0x64
+						else if asm_eq_ci(rname, "gs") do mem.seg_prefix = 0x65
+						continue
+					}
+					gpr, _, gok := asm_parse_gpr(rname)
+					if gok {
+						if mem.base_reg == ASM_NO_REG do mem.base_reg = gpr
+						else do mem.index_reg = gpr
+					}
+				}
+				continue
+			}
+			if ct.kind == .Dollar {
+				cursor^ += 1
+				if cursor^ >= line_end do break
+				ct = f.ast.tokens[cursor^]
+			}
+			if ct.kind == .Identifier {
+				nm := lexer.token_text(f.ast.source, ct)
+				cursor^ += 1
+				reg := ASM_NO_REG
+				pi := asm_find_param(p, pt, nm)
+				if pi >= 0 && pi < ASM_MAX_IO {
+					reg = pbinds[pi].assigned_reg
+				} else {
+					ri := asm_find_result(p, pt, nm)
+					if ri >= 0 && ri < ASM_MAX_IO do reg = rbinds[ri].assigned_reg
+				}
+				if cursor^ + 1 < line_end && f.ast.tokens[cursor^].kind == .Star && f.ast.tokens[cursor^ + 1].kind == .Integer {
+					sv, _ := lexer.parse_integer_literal(lexer.token_text(f.ast.source, f.ast.tokens[cursor^ + 1]))
+					cursor^ += 2
+					mem.index_reg = reg
+					if sv == 2 do mem.scale = 1
+					else if sv == 4 do mem.scale = 2
+					else if sv == 8 do mem.scale = 3
+				} else if mem.base_reg == ASM_NO_REG {
+					mem.base_reg = reg
+				} else {
+					mem.index_reg = reg
+				}
+				continue
+			}
+			if ct.kind == .Integer {
+				iv, _ := lexer.parse_integer_literal(lexer.token_text(f.ast.source, ct))
+				cursor^ += 1
+				mem.disp += sign * i32(iv)
+				continue
+			}
+			cursor^ += 1
+		}
+		if cursor^ < line_end && f.ast.tokens[cursor^].kind == .Right_Bracket {
+			cursor^ += 1
+		}
+		return mem, true
+	}
+
+	// Physical register `%reg` / `%crN` / `%drN`.
+	if tok.kind == .Percent {
+		cursor^ += 1
+		if cursor^ >= line_end do return Asm_Operand{}, false
+		rname := lexer.token_text(f.ast.source, f.ast.tokens[cursor^])
+		cursor^ += 1
+		if gpr, w, gok := asm_parse_gpr(rname); gok {
+			return Asm_Operand{kind = .Gpr, reg = gpr, width = w}, true
+		}
+		is_c, is_d, idx := asm_parse_ctrl_or_dbg(rname)
+		if is_c do return Asm_Operand{kind = .Ctrl, reg = idx, width = 8}, true
+		if is_d do return Asm_Operand{kind = .Dbg, reg = idx, width = 8}, true
+		return Asm_Operand{}, false
+	}
+
+	// Signed or unsigned immediate integer.
+	if tok.kind == .Minus && cursor^ + 1 < line_end && f.ast.tokens[cursor^ + 1].kind == .Integer {
+		iv, _ := lexer.parse_integer_literal(lexer.token_text(f.ast.source, f.ast.tokens[cursor^ + 1]))
+		cursor^ += 2
+		return Asm_Operand{kind = .Imm, imm = -i64(iv)}, true
+	}
+	if tok.kind == .Integer {
+		iv, _ := lexer.parse_integer_literal(lexer.token_text(f.ast.source, tok))
+		cursor^ += 1
+		return Asm_Operand{kind = .Imm, imm = i64(iv)}, true
+	}
+
+	// Named parameter or result (`name` or `$name`).
+	if tok.kind == .Dollar {
+		cursor^ += 1
+		if cursor^ >= line_end do return Asm_Operand{}, false
+		tok = f.ast.tokens[cursor^]
+	}
+	if tok.kind == .Identifier {
+		nm := lexer.token_text(f.ast.source, tok)
+		cursor^ += 1
+		pi := asm_find_param(p, pt, nm)
+		if pi >= 0 && pi < ASM_MAX_IO {
+			w := pbinds[pi].reg_width
+			if w == 0 do w = u8(p.types[p.fields[pt.first_field + u32(pi)].type_id].size)
+			return Asm_Operand{kind = .Gpr, reg = pbinds[pi].assigned_reg, width = w}, true
+		}
+		ri := asm_find_result(p, pt, nm)
+		if ri >= 0 && ri < ASM_MAX_IO {
+			w := rbinds[ri].reg_width
+			if w == 0 do w = u8(p.types[p.fields[pt.first_return + u32(ri)].type_id].size)
+			return Asm_Operand{kind = .Gpr, reg = rbinds[ri].assigned_reg, width = w}, true
+		}
+		if gpr, w, gok := asm_parse_gpr(nm); gok {
+			return Asm_Operand{kind = .Gpr, reg = gpr, width = w}, true
+		}
+	}
+	return Asm_Operand{}, false
+}
+
+asm_emit_alu_op :: proc(buf: ^Byte_Buffer, base_op: u8, subop: u8, dst: Asm_Operand, src: Asm_Operand) {
+	w := dst.width
+	if w == 0 do w = src.width
+	if w == 0 do w = 8
+
+	if dst.kind == .Gpr && src.kind == .Gpr {
+		if w == 2 do emit_u8(buf, 0x66)
+		if w == 1 {
+			if dst.reg >= 4 || src.reg >= 4 do emit_rex_force(buf, false, src.reg, 0, dst.reg)
+			emit_u8(buf, base_op - 1)
+			emit_modrm(buf, 3, src.reg, dst.reg)
+		} else {
+			emit_rex(buf, w == 8, src.reg, 0, dst.reg)
+			emit_u8(buf, base_op)
+			emit_modrm(buf, 3, src.reg, dst.reg)
+		}
+		return
+	}
+	if dst.kind == .Gpr && src.kind == .Imm {
+		if w == 2 do emit_u8(buf, 0x66)
+		if w == 1 {
+			if dst.reg >= 4 do emit_rex_force(buf, false, 0, 0, dst.reg)
+			emit_u8(buf, 0x80)
+			emit_modrm(buf, 3, subop, dst.reg)
+			emit_u8(buf, u8(src.imm))
+		} else if src.imm >= -128 && src.imm <= 127 {
+			emit_rex(buf, w == 8, 0, 0, dst.reg)
+			emit_u8(buf, 0x83)
+			emit_modrm(buf, 3, subop, dst.reg)
+			emit_u8(buf, u8(i8(src.imm)))
+		} else {
+			emit_rex(buf, w == 8, 0, 0, dst.reg)
+			emit_u8(buf, 0x81)
+			emit_modrm(buf, 3, subop, dst.reg)
+			if w == 2 do emit_u16(buf, u16(src.imm))
+			else do emit_i32(buf, i32(src.imm))
+		}
+		return
+	}
+	if dst.kind == .Mem && src.kind == .Gpr {
+		if w == 2 do emit_u8(buf, 0x66)
+		asm_emit_mem_prefix_rex(buf, w == 8, w == 1 && src.reg >= 4, src.reg, dst)
+		emit_u8(buf, (base_op - 1) if w == 1 else base_op)
+		asm_emit_mem_operand(buf, src.reg, dst)
+		return
+	}
+	if dst.kind == .Gpr && src.kind == .Mem {
+		if w == 2 do emit_u8(buf, 0x66)
+		asm_emit_mem_prefix_rex(buf, w == 8, w == 1 && dst.reg >= 4, dst.reg, src)
+		emit_u8(buf, (base_op + 1) if w == 1 else (base_op + 2))
+		asm_emit_mem_operand(buf, dst.reg, src)
+		return
+	}
+}
+
+asm_emit_instruction :: proc(
+	cg:        ^Codegen,
+	mnem:      string,
+	op_count:  int,
+	op0:       Asm_Operand,
+	op1:       Asm_Operand,
+	rax_width: u8,
+) {
+	buf := &cg.code
+	// Zero-operand and prefix x86-64 instructions.
+	if asm_eq_ci(mnem, "cpuid")  { emit_u8(buf, 0x0F); emit_u8(buf, 0xA2); return }
+	if asm_eq_ci(mnem, "rdtsc")  { emit_u8(buf, 0x0F); emit_u8(buf, 0x31); return }
+	if asm_eq_ci(mnem, "rdtscp") { emit_u8(buf, 0x0F); emit_u8(buf, 0x01); emit_u8(buf, 0xF9); return }
+	if asm_eq_ci(mnem, "rdmsr")  { emit_u8(buf, 0x0F); emit_u8(buf, 0x32); return }
+	if asm_eq_ci(mnem, "wrmsr")  { emit_u8(buf, 0x0F); emit_u8(buf, 0x30); return }
+	if asm_eq_ci(mnem, "xgetbv") { emit_u8(buf, 0x0F); emit_u8(buf, 0x01); emit_u8(buf, 0xD0); return }
+	if asm_eq_ci(mnem, "xsetbv") { emit_u8(buf, 0x0F); emit_u8(buf, 0x01); emit_u8(buf, 0xD1); return }
+	if asm_eq_ci(mnem, "pause")  { emit_u8(buf, 0xF3); emit_u8(buf, 0x90); return }
+	if asm_eq_ci(mnem, "nop")    { emit_u8(buf, 0x90); return }
+	if asm_eq_ci(mnem, "hlt")    { emit_u8(buf, 0xF4); return }
+	if asm_eq_ci(mnem, "cli")    { emit_u8(buf, 0xFA); return }
+	if asm_eq_ci(mnem, "sti")    { emit_u8(buf, 0xFB); return }
+	if asm_eq_ci(mnem, "cld")    { emit_u8(buf, 0xFC); return }
+	if asm_eq_ci(mnem, "std")    { emit_u8(buf, 0xFD); return }
+	if asm_eq_ci(mnem, "stac")   { emit_u8(buf, 0x0F); emit_u8(buf, 0x01); emit_u8(buf, 0xCB); return }
+	if asm_eq_ci(mnem, "clac")   { emit_u8(buf, 0x0F); emit_u8(buf, 0x01); emit_u8(buf, 0xCA); return }
+	if asm_eq_ci(mnem, "lfence") { emit_u8(buf, 0x0F); emit_u8(buf, 0xAE); emit_u8(buf, 0xE8); return }
+	if asm_eq_ci(mnem, "mfence") { emit_u8(buf, 0x0F); emit_u8(buf, 0xAE); emit_u8(buf, 0xF0); return }
+	if asm_eq_ci(mnem, "sfence") { emit_u8(buf, 0x0F); emit_u8(buf, 0xAE); emit_u8(buf, 0xF8); return }
+	if asm_eq_ci(mnem, "syscall") { emit_u8(buf, 0x0F); emit_u8(buf, 0x05); return }
+	if asm_eq_ci(mnem, "swapgs") { emit_u8(buf, 0x0F); emit_u8(buf, 0x01); emit_u8(buf, 0xF8); return }
+	if asm_eq_ci(mnem, "ud2")    { emit_u8(buf, 0x0F); emit_u8(buf, 0x0B); return }
+	if asm_eq_ci(mnem, "int3")   { emit_u8(buf, 0xCC); return }
+	if asm_eq_ci(mnem, "wbinvd") { emit_u8(buf, 0x0F); emit_u8(buf, 0x09); return }
+	if asm_eq_ci(mnem, "invd")   { emit_u8(buf, 0x0F); emit_u8(buf, 0x08); return }
+	if asm_eq_ci(mnem, "pushfq") { emit_u8(buf, 0x9C); return }
+	if asm_eq_ci(mnem, "popfq")  { emit_u8(buf, 0x9D); return }
+	if asm_eq_ci(mnem, "cdq")    { emit_u8(buf, 0x99); return }
+	if asm_eq_ci(mnem, "cqo")    { emit_u8(buf, 0x48); emit_u8(buf, 0x99); return }
+	if asm_eq_ci(mnem, "rep")    { emit_u8(buf, 0xF3); return }
+	if asm_eq_ci(mnem, "repne")  { emit_u8(buf, 0xF2); return }
+	if asm_eq_ci(mnem, "lock")   { emit_u8(buf, 0xF0); return }
+	if asm_eq_ci(mnem, "movsb")  { emit_u8(buf, 0xA4); return }
+	if asm_eq_ci(mnem, "movsw")  { emit_u8(buf, 0x66); emit_u8(buf, 0xA5); return }
+	if asm_eq_ci(mnem, "movsd")  { emit_u8(buf, 0xA5); return }
+	if asm_eq_ci(mnem, "movsq")  { emit_u8(buf, 0x48); emit_u8(buf, 0xA5); return }
+	if asm_eq_ci(mnem, "stosb")  { emit_u8(buf, 0xAA); return }
+	if asm_eq_ci(mnem, "stosw")  { emit_u8(buf, 0x66); emit_u8(buf, 0xAB); return }
+	if asm_eq_ci(mnem, "stosd")  { emit_u8(buf, 0xAB); return }
+	if asm_eq_ci(mnem, "stosq")  { emit_u8(buf, 0x48); emit_u8(buf, 0xAB); return }
+	if asm_eq_ci(mnem, "lodsb")  { emit_u8(buf, 0xAC); return }
+	if asm_eq_ci(mnem, "lodsw")  { emit_u8(buf, 0x66); emit_u8(buf, 0xAD); return }
+	if asm_eq_ci(mnem, "lodsd")  { emit_u8(buf, 0xAD); return }
+	if asm_eq_ci(mnem, "lodsq")  { emit_u8(buf, 0x48); emit_u8(buf, 0xAD); return }
+	if asm_eq_ci(mnem, "scasb")  { emit_u8(buf, 0xAE); return }
+	if asm_eq_ci(mnem, "cmpsb")  { emit_u8(buf, 0xA6); return }
+
+	// Port I/O: `in` / `out` (0-op inferred from `%al`/`%ax`/`%eax` or explicit 2-op).
+	if asm_eq_ci(mnem, "in") {
+		w := rax_width
+		if op_count >= 1 && op0.width != 0 do w = op0.width
+		if w == 0 do w = 1
+		if op_count == 2 && op1.kind == .Imm {
+			if w == 2 do emit_u8(buf, 0x66)
+			emit_u8(buf, 0xE4 if w == 1 else 0xE5)
+			emit_u8(buf, u8(op1.imm))
+		} else {
+			if w == 2 do emit_u8(buf, 0x66)
+			emit_u8(buf, 0xEC if w == 1 else 0xED)
+		}
+		return
+	}
+	if asm_eq_ci(mnem, "out") {
+		w := rax_width
+		if op_count == 2 && op1.width != 0 do w = op1.width
+		if w == 0 do w = 1
+		if op_count == 2 && op0.kind == .Imm {
+			if w == 2 do emit_u8(buf, 0x66)
+			emit_u8(buf, 0xE6 if w == 1 else 0xE7)
+			emit_u8(buf, u8(op0.imm))
+		} else {
+			if w == 2 do emit_u8(buf, 0x66)
+			emit_u8(buf, 0xEE if w == 1 else 0xEF)
+		}
+		return
+	}
+
+	// `mov` (including control `%cr0..%cr8`, debug `%dr0..%dr7`, segment memory `[%gs: disp]`, GPR, imm).
+	if asm_eq_ci(mnem, "mov") && op_count == 2 {
+		if op0.kind == .Gpr && op1.kind == .Ctrl {
+			emit_rex(buf, false, op1.reg, 0, op0.reg)
+			emit_u8(buf, 0x0F); emit_u8(buf, 0x20)
+			emit_modrm(buf, 3, op1.reg, op0.reg)
+			return
+		}
+		if op0.kind == .Ctrl && op1.kind == .Gpr {
+			emit_rex(buf, false, op0.reg, 0, op1.reg)
+			emit_u8(buf, 0x0F); emit_u8(buf, 0x22)
+			emit_modrm(buf, 3, op0.reg, op1.reg)
+			return
+		}
+		if op0.kind == .Gpr && op1.kind == .Dbg {
+			emit_rex(buf, false, op1.reg, 0, op0.reg)
+			emit_u8(buf, 0x0F); emit_u8(buf, 0x21)
+			emit_modrm(buf, 3, op1.reg, op0.reg)
+			return
+		}
+		if op0.kind == .Dbg && op1.kind == .Gpr {
+			emit_rex(buf, false, op0.reg, 0, op1.reg)
+			emit_u8(buf, 0x0F); emit_u8(buf, 0x23)
+			emit_modrm(buf, 3, op0.reg, op1.reg)
+			return
+		}
+		w := op0.width
+		if w == 0 do w = op1.width
+		if w == 0 do w = 8
+		if op0.kind == .Gpr && op1.kind == .Gpr {
+			if w == 2 do emit_u8(buf, 0x66)
+			if w == 1 {
+				if op0.reg >= 4 || op1.reg >= 4 do emit_rex_force(buf, false, op1.reg, 0, op0.reg)
+				emit_u8(buf, 0x88)
+				emit_modrm(buf, 3, op1.reg, op0.reg)
+			} else {
+				emit_rex(buf, w == 8, op1.reg, 0, op0.reg)
+				emit_u8(buf, 0x89)
+				emit_modrm(buf, 3, op1.reg, op0.reg)
+			}
+			return
+		}
+		if op0.kind == .Gpr && op1.kind == .Imm {
+			emit_mov_ri64(buf, op0.reg, u64(op1.imm))
+			return
+		}
+		if op0.kind == .Gpr && op1.kind == .Mem {
+			if w == 2 do emit_u8(buf, 0x66)
+			asm_emit_mem_prefix_rex(buf, w == 8, w == 1 && op0.reg >= 4, op0.reg, op1)
+			emit_u8(buf, 0x8A if w == 1 else 0x8B)
+			asm_emit_mem_operand(buf, op0.reg, op1)
+			return
+		}
+		if op0.kind == .Mem && op1.kind == .Gpr {
+			if w == 2 do emit_u8(buf, 0x66)
+			asm_emit_mem_prefix_rex(buf, w == 8, w == 1 && op1.reg >= 4, op1.reg, op0)
+			emit_u8(buf, 0x88 if w == 1 else 0x89)
+			asm_emit_mem_operand(buf, op1.reg, op0)
+			return
+		}
+		return
+	}
+
+	// `lea dst, [mem]`
+	if asm_eq_ci(mnem, "lea") && op_count == 2 && op0.kind == .Gpr && op1.kind == .Mem {
+		asm_emit_mem_prefix_rex(buf, true, false, op0.reg, op1)
+		emit_u8(buf, 0x8D)
+		asm_emit_mem_operand(buf, op0.reg, op1)
+		return
+	}
+
+	// Binary ALU instructions.
+	if asm_eq_ci(mnem, "add") && op_count == 2 { asm_emit_alu_op(buf, 0x01, 0, op0, op1); return }
+	if asm_eq_ci(mnem, "or")  && op_count == 2 { asm_emit_alu_op(buf, 0x09, 1, op0, op1); return }
+	if asm_eq_ci(mnem, "and") && op_count == 2 { asm_emit_alu_op(buf, 0x21, 4, op0, op1); return }
+	if asm_eq_ci(mnem, "sub") && op_count == 2 { asm_emit_alu_op(buf, 0x29, 5, op0, op1); return }
+	if asm_eq_ci(mnem, "xor") && op_count == 2 { asm_emit_alu_op(buf, 0x31, 6, op0, op1); return }
+	if asm_eq_ci(mnem, "cmp") && op_count == 2 { asm_emit_alu_op(buf, 0x39, 7, op0, op1); return }
+	if asm_eq_ci(mnem, "test") && op_count == 2 && op0.kind == .Gpr && op1.kind == .Gpr {
+		emit_test_rr(buf, op0.reg, op1.reg)
+		return
+	}
+
+	// Shifts and rotates.
+	if (asm_eq_ci(mnem, "shl") || asm_eq_ci(mnem, "shr") || asm_eq_ci(mnem, "sar") || asm_eq_ci(mnem, "rol") || asm_eq_ci(mnem, "ror")) && op_count == 2 && op0.kind == .Gpr {
+		sub := u8(4)
+		if asm_eq_ci(mnem, "shr") do sub = 5
+		else if asm_eq_ci(mnem, "sar") do sub = 7
+		else if asm_eq_ci(mnem, "rol") do sub = 0
+		else if asm_eq_ci(mnem, "ror") do sub = 1
+		if op1.kind == .Imm {
+			emit_shift_imm8(buf, sub, op0.reg, u8(op1.imm))
+		} else {
+			emit_shift_cl(buf, sub, op0.reg)
+		}
+		return
+	}
+
+	// Single-operand instructions.
+	if op_count == 1 {
+		if asm_eq_ci(mnem, "rdrand") && op0.kind == .Gpr {
+			emit_rex(buf, op0.width == 8, 0, 0, op0.reg)
+			emit_u8(buf, 0x0F); emit_u8(buf, 0xC7); emit_modrm(buf, 3, 6, op0.reg)
+			return
+		}
+		if asm_eq_ci(mnem, "rdseed") && op0.kind == .Gpr {
+			emit_rex(buf, op0.width == 8, 0, 0, op0.reg)
+			emit_u8(buf, 0x0F); emit_u8(buf, 0xC7); emit_modrm(buf, 3, 7, op0.reg)
+			return
+		}
+		if asm_eq_ci(mnem, "bswap") && op0.kind == .Gpr {
+			if op0.width == 4 do emit_bswap_r32(buf, op0.reg)
+			else do emit_bswap_r64(buf, op0.reg)
+			return
+		}
+		if asm_eq_ci(mnem, "div") && op0.kind == .Gpr {
+			emit_rex(buf, op0.width != 4, 0, 0, op0.reg)
+			emit_u8(buf, 0xF7); emit_modrm(buf, 3, 6, op0.reg)
+			return
+		}
+		if asm_eq_ci(mnem, "idiv") && op0.kind == .Gpr {
+			emit_rex(buf, op0.width != 4, 0, 0, op0.reg)
+			emit_u8(buf, 0xF7); emit_modrm(buf, 3, 7, op0.reg)
+			return
+		}
+		if asm_eq_ci(mnem, "mul") && op0.kind == .Gpr {
+			emit_mul_r(buf, op0.reg)
+			return
+		}
+		if asm_eq_ci(mnem, "neg") && op0.kind == .Gpr { emit_neg(buf, op0.reg); return }
+		if asm_eq_ci(mnem, "not") && op0.kind == .Gpr { emit_not(buf, op0.reg); return }
+		if asm_eq_ci(mnem, "inc") && op0.kind == .Gpr {
+			emit_rex(buf, true, 0, 0, op0.reg); emit_u8(buf, 0xFF); emit_modrm(buf, 3, 0, op0.reg); return
+		}
+		if asm_eq_ci(mnem, "dec") && op0.kind == .Gpr {
+			emit_rex(buf, true, 0, 0, op0.reg); emit_u8(buf, 0xFF); emit_modrm(buf, 3, 1, op0.reg); return
+		}
+		if asm_eq_ci(mnem, "push") && op0.kind == .Gpr { emit_push(buf, op0.reg); return }
+		if asm_eq_ci(mnem, "pop")  && op0.kind == .Gpr { emit_pop(buf, op0.reg); return }
+		if asm_eq_ci(mnem, "invlpg") && op0.kind == .Mem {
+			asm_emit_mem_prefix_rex(buf, false, false, 7, op0)
+			emit_u8(buf, 0x0F); emit_u8(buf, 0x01); asm_emit_mem_operand(buf, 7, op0); return
+		}
+		if asm_eq_ci(mnem, "clflush") && op0.kind == .Mem {
+			asm_emit_mem_prefix_rex(buf, false, false, 7, op0)
+			emit_u8(buf, 0x0F); emit_u8(buf, 0xAE); asm_emit_mem_operand(buf, 7, op0); return
+		}
+		if asm_eq_ci(mnem, "clwb") && op0.kind == .Mem {
+			emit_u8(buf, 0x66)
+			asm_emit_mem_prefix_rex(buf, false, false, 6, op0)
+			emit_u8(buf, 0x0F); emit_u8(buf, 0xAE); asm_emit_mem_operand(buf, 6, op0); return
+		}
+		if asm_eq_ci(mnem, "lgdt") && op0.kind == .Mem {
+			asm_emit_mem_prefix_rex(buf, false, false, 2, op0)
+			emit_u8(buf, 0x0F); emit_u8(buf, 0x01); asm_emit_mem_operand(buf, 2, op0); return
+		}
+		if asm_eq_ci(mnem, "lidt") && op0.kind == .Mem {
+			asm_emit_mem_prefix_rex(buf, false, false, 3, op0)
+			emit_u8(buf, 0x0F); emit_u8(buf, 0x01); asm_emit_mem_operand(buf, 3, op0); return
+		}
+		if asm_eq_ci(mnem, "sgdt") && op0.kind == .Mem {
+			asm_emit_mem_prefix_rex(buf, false, false, 0, op0)
+			emit_u8(buf, 0x0F); emit_u8(buf, 0x01); asm_emit_mem_operand(buf, 0, op0); return
+		}
+		if asm_eq_ci(mnem, "sidt") && op0.kind == .Mem {
+			asm_emit_mem_prefix_rex(buf, false, false, 1, op0)
+			emit_u8(buf, 0x0F); emit_u8(buf, 0x01); asm_emit_mem_operand(buf, 1, op0); return
+		}
+		if asm_eq_ci(mnem, "ltr") && op0.kind == .Gpr {
+			emit_rex(buf, false, 0, 0, op0.reg)
+			emit_u8(buf, 0x0F); emit_u8(buf, 0x00); emit_modrm(buf, 3, 3, op0.reg); return
+		}
+	}
+}
+
+// Emits a complete x86-64 inline `asm(...)` procedure for `sym_id`.
+emit_asm_procedure :: proc(cg: ^Codegen, sym_id: u32) {
+	p := cg.program
+	sym := &p.symbols[sym_id]
+	fi := sym.file_index
+	f := &p.files[fi]
+	decl := f.ast.nodes[sym.decl_node]
+	asm_node := f.ast.nodes[decl.c]
+	pt := p.types[sym.type_id]
+
+	proc_start := cg.code.length
+	sym.code_offset = proc_start
+	cg.code.branch_count = 0
+	buf_reset_peephole(&cg.code)
+
+	pbinds: [ASM_MAX_IO]Asm_Bind
+	rbinds: [ASM_MAX_IO]Asm_Bind
+	for i in 0 ..< ASM_MAX_IO {
+		pbinds[i] = Asm_Bind{pinned_reg = ASM_NO_REG, assigned_reg = ASM_NO_REG, flag_cc = ASM_NO_REG, tied_to = ASM_NO_REG}
+		rbinds[i] = Asm_Bind{pinned_reg = ASM_NO_REG, assigned_reg = ASM_NO_REG, flag_cc = ASM_NO_REG, tied_to = ASM_NO_REG}
+	}
+
+	clobber_mask := u32(0)
+	touched_mask := u32(0)
+	rax_width := u8(0)
+
+	// 1. Parse constraint list `[c_start ..< c_end]`.
+	cur := asm_node.a
+	for cur < asm_node.b {
+		tok := f.ast.tokens[cur]
+		if tok.kind == .Comma {
+			cur += 1
+			continue
+		}
+		if tok.kind == .Directive {
+			dname := lexer.token_text(f.ast.source, tok)
+			cur += 1
+			if dname == "#clobber" && cur < asm_node.b {
+				if f.ast.tokens[cur].kind == .Percent && cur + 1 < asm_node.b {
+					rname := lexer.token_text(f.ast.source, f.ast.tokens[cur + 1])
+					if gpr, _, gok := asm_parse_gpr(rname); gok {
+						clobber_mask |= u32(1) << gpr
+					}
+					cur += 2
+				} else {
+					cur += 1
+				}
+			}
+			continue
+		}
+		if tok.kind == .Identifier {
+			first_name := lexer.token_text(f.ast.source, tok)
+			cur += 1
+			second_name := ""
+			has_tie := false
+			if cur < asm_node.b && f.ast.tokens[cur].kind == .Arrow {
+				cur += 1
+				if cur < asm_node.b && f.ast.tokens[cur].kind == .Identifier {
+					second_name = lexer.token_text(f.ast.source, f.ast.tokens[cur])
+					has_tie = true
+					cur += 1
+				}
+			}
+			if cur < asm_node.b && f.ast.tokens[cur].kind == .Assign {
+				cur += 1
+				if cur < asm_node.b && f.ast.tokens[cur].kind == .Percent {
+					cur += 1
+					if cur < asm_node.b {
+						rname := lexer.token_text(f.ast.source, f.ast.tokens[cur])
+						cur += 1
+						if asm_eq_ci(rname, "flags") && cur + 1 < asm_node.b && f.ast.tokens[cur].kind == .Dot {
+							cc_name := lexer.token_text(f.ast.source, f.ast.tokens[cur + 1])
+							cur += 2
+							if cc, cok := asm_parse_flag_cc(cc_name); cok {
+								ri := asm_find_result(p, pt, first_name)
+								if ri >= 0 && ri < ASM_MAX_IO {
+									rbinds[ri].flag_cc = cc
+								}
+							}
+						} else if gpr, rw, gok := asm_parse_gpr(rname); gok {
+							if gpr == REG_RAX && rw != 0 do rax_width = rw
+							touched_mask |= u32(1) << gpr
+							if has_tie {
+								pi := asm_find_param(p, pt, first_name)
+								ri := asm_find_result(p, pt, second_name)
+								if pi >= 0 && pi < ASM_MAX_IO {
+									pbinds[pi].pinned_reg = gpr
+									pbinds[pi].reg_width = rw
+									if ri >= 0 && ri < ASM_MAX_IO do pbinds[pi].tied_to = u8(ri)
+								}
+								if ri >= 0 && ri < ASM_MAX_IO {
+									rbinds[ri].pinned_reg = gpr
+									rbinds[ri].reg_width = rw
+									if pi >= 0 && pi < ASM_MAX_IO do rbinds[ri].tied_to = u8(pi)
+								}
+							} else {
+								pi := asm_find_param(p, pt, first_name)
+								if pi >= 0 && pi < ASM_MAX_IO {
+									pbinds[pi].pinned_reg = gpr
+									pbinds[pi].reg_width = rw
+								} else {
+									ri := asm_find_result(p, pt, first_name)
+									if ri >= 0 && ri < ASM_MAX_IO {
+										rbinds[ri].pinned_reg = gpr
+										rbinds[ri].reg_width = rw
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			continue
+		}
+		cur += 1
+	}
+
+	// 2. Pre-scan body tokens `[b_start ..< b_end]` for implicit & explicit physical register clobbers.
+	scan := asm_node.c
+	for scan < asm_node.d {
+		st := f.ast.tokens[scan]
+		if st.kind == .Percent && scan + 1 < asm_node.d {
+			rname := lexer.token_text(f.ast.source, f.ast.tokens[scan + 1])
+			if gpr, rw, gok := asm_parse_gpr(rname); gok {
+				touched_mask |= u32(1) << gpr
+				if gpr == REG_RAX && rax_width == 0 do rax_width = rw
+			}
+			scan += 2
+			continue
+		}
+		if asm_is_word(st.kind) {
+			w := lexer.token_text(f.ast.source, st)
+			if asm_eq_ci(w, "cpuid") {
+				touched_mask |= (u32(1) << REG_RAX) | (u32(1) << REG_RBX) | (u32(1) << REG_RCX) | (u32(1) << REG_RDX)
+			} else if asm_eq_ci(w, "rdtsc") || asm_eq_ci(w, "in") || asm_eq_ci(w, "out") || asm_eq_ci(w, "div") || asm_eq_ci(w, "idiv") || asm_eq_ci(w, "mul") {
+				touched_mask |= (u32(1) << REG_RAX) | (u32(1) << REG_RDX)
+			} else if asm_eq_ci(w, "rdtscp") || asm_eq_ci(w, "rdmsr") || asm_eq_ci(w, "wrmsr") || asm_eq_ci(w, "xgetbv") || asm_eq_ci(w, "xsetbv") {
+				touched_mask |= (u32(1) << REG_RAX) | (u32(1) << REG_RCX) | (u32(1) << REG_RDX)
+			} else if asm_eq_ci(w, "movsb") || asm_eq_ci(w, "movsw") || asm_eq_ci(w, "movsd") || asm_eq_ci(w, "movsq") ||
+			          asm_eq_ci(w, "stosb") || asm_eq_ci(w, "stosw") || asm_eq_ci(w, "stosd") || asm_eq_ci(w, "stosq") ||
+			          asm_eq_ci(w, "lodsb") || asm_eq_ci(w, "lodsw") || asm_eq_ci(w, "lodsd") || asm_eq_ci(w, "lodsq") {
+				touched_mask |= (u32(1) << REG_RAX) | (u32(1) << REG_RCX) | (u32(1) << REG_RSI) | (u32(1) << REG_RDI)
+			}
+		}
+		scan += 1
+	}
+
+	// 3. Assign GPRs deterministically to all parameters and results.
+	pool := [14]u8{REG_RAX, REG_RCX, REG_RDX, REG_RSI, REG_RDI, REG_R8, REG_R9, REG_R10, REG_R11, REG_RBX, REG_R12, REG_R13, REG_R14, REG_R15}
+	used_mask := touched_mask | clobber_mask
+
+	for pi in u32(0) ..< pt.field_count {
+		if pi >= ASM_MAX_IO do break
+		if pbinds[pi].pinned_reg != ASM_NO_REG {
+			pbinds[pi].assigned_reg = pbinds[pi].pinned_reg
+			used_mask |= u32(1) << pbinds[pi].assigned_reg
+		}
+	}
+	for ri in u32(0) ..< pt.return_count {
+		if ri >= ASM_MAX_IO do break
+		if rbinds[ri].pinned_reg != ASM_NO_REG {
+			rbinds[ri].assigned_reg = rbinds[ri].pinned_reg
+			used_mask |= u32(1) << rbinds[ri].assigned_reg
+		}
+	}
+	for pi in u32(0) ..< pt.field_count {
+		if pi >= ASM_MAX_IO do break
+		if pbinds[pi].assigned_reg == ASM_NO_REG {
+			for r in pool {
+				if (used_mask & (u32(1) << r)) == 0 {
+					pbinds[pi].assigned_reg = r
+					used_mask |= u32(1) << r
+					break
+				}
+			}
+		}
+	}
+	for ri in u32(0) ..< pt.return_count {
+		if ri >= ASM_MAX_IO do break
+		if rbinds[ri].assigned_reg == ASM_NO_REG {
+			for r in pool {
+				if (used_mask & (u32(1) << r)) == 0 {
+					rbinds[ri].assigned_reg = r
+					used_mask |= u32(1) << r
+					break
+				}
+			}
+		}
+	}
+
+	// 4. Determine callee-saved registers to preserve across the asm body.
+	callee_regs: [8]u8
+	callee_count := u32(0)
+	if cg.target == .Windows {
+		if (used_mask & (u32(1) << REG_RDI)) != 0 { callee_regs[callee_count] = REG_RDI; callee_count += 1 }
+		if (used_mask & (u32(1) << REG_RSI)) != 0 { callee_regs[callee_count] = REG_RSI; callee_count += 1 }
+	}
+	cs_pool := [5]u8{REG_RBX, REG_R12, REG_R13, REG_R14, REG_R15}
+	for cr in cs_pool {
+		if (used_mask & (u32(1) << cr)) != 0 {
+			callee_regs[callee_count] = cr
+			callee_count += 1
+		}
+	}
+
+	// Reserve scratch frame: `[rbp - 8]` = return buffer ptr, `[rbp - 16 .. -144]` = temp param/result slots.
+	scratch_bytes := u32(160)
+	emit_push(&cg.code, REG_RBP)
+	emit_mov_rr(&cg.code, REG_RBP, REG_RSP)
+	emit_sub_ri32(&cg.code, REG_RSP, i32(scratch_bytes))
+	for ci in u32(0) ..< callee_count {
+		emit_push(&cg.code, callee_regs[ci])
+	}
+	if (callee_count & 1) != 0 {
+		emit_sub_ri32(&cg.code, REG_RSP, 8)
+	}
+
+	// Marshal incoming ABI parameters into their assigned registers.
+	if cg.target == .Windows {
+		uses_sret := win64_uses_sret(p, sym.type_id)
+		first_slot := u32(1) if uses_sret else u32(0)
+		if uses_sret {
+			emit_store_mem(&cg.code, REG_RBP, -8, REG_RCX, 8)
+		}
+		// Spill Win64 register args into scratch frame first to avoid register-move cycles.
+		emit_store_mem(&cg.code, REG_RBP, -16, REG_RCX, 8)
+		emit_store_mem(&cg.code, REG_RBP, -24, REG_RDX, 8)
+		emit_store_mem(&cg.code, REG_RBP, -32, REG_R8, 8)
+		emit_store_mem(&cg.code, REG_RBP, -40, REG_R9, 8)
+		for pi in u32(0) ..< pt.field_count {
+			if pi >= ASM_MAX_IO do break
+			pf := p.fields[pt.first_field + pi]
+			sz := p.types[pf.type_id].size
+			slot := first_slot + pi
+			if slot < 4 {
+				emit_load_mem(&cg.code, pbinds[pi].assigned_reg, REG_RBP, -i32(16 + slot * 8), sz, scalar_load_signed(p, pf.type_id))
+			} else {
+				emit_load_mem(&cg.code, pbinds[pi].assigned_reg, REG_RBP, i32(16 + slot * 8), sz, scalar_load_signed(p, pf.type_id))
+			}
+		}
+	} else {
+		if pt.return_type != checker.TYPE_VOID {
+			emit_store_mem(&cg.code, REG_RBP, -8, REG_RDI, 8)
+		}
+		for pi in u32(0) ..< pt.field_count {
+			if pi >= ASM_MAX_IO do break
+			pf := p.fields[pt.first_field + pi]
+			off := param_block_offset(p, sym.type_id, pi)
+			emit_load_mem(&cg.code, pbinds[pi].assigned_reg, REG_RBP, 16 + i32(off), p.types[pf.type_id].size, scalar_load_signed(p, pf.type_id))
+		}
+	}
+
+	// 5. Emit x86-64 instructions from body `[b_start ..< b_end]`.
+	// Disable peephole rewriting inside raw asm blocks so emitted machine bytes are exact.
+	saved_peep := cg.code.peephole_enabled
+	cg.code.peephole_enabled = false
+	ic := asm_node.c
+	for ic < asm_node.d {
+		if f.ast.tokens[ic].kind == .Semicolon {
+			ic += 1
+			continue
+		}
+		// Find end of this instruction (semicolon or newline).
+		line_end := ic + 1
+		for line_end < asm_node.d {
+			if f.ast.tokens[line_end].kind == .Semicolon do break
+			if asm_tok_has_newline(f.ast.source, f.ast.tokens[line_end - 1], f.ast.tokens[line_end]) do break
+			line_end += 1
+		}
+		// Emit any inline prefixes (`rep`, `repne`, `lock`) on the same line.
+		for ic < line_end && f.ast.tokens[ic].kind == .Identifier {
+			w := lexer.token_text(f.ast.source, f.ast.tokens[ic])
+			if asm_eq_ci(w, "rep") {
+				emit_u8(&cg.code, 0xF3)
+				ic += 1
+			} else if asm_eq_ci(w, "repne") {
+				emit_u8(&cg.code, 0xF2)
+				ic += 1
+			} else if asm_eq_ci(w, "lock") {
+				emit_u8(&cg.code, 0xF0)
+				ic += 1
+			} else {
+				break
+			}
+		}
+		if ic < line_end && asm_is_word(f.ast.tokens[ic].kind) {
+			mnem := lexer.token_text(f.ast.source, f.ast.tokens[ic])
+			ic += 1
+			op0 := Asm_Operand{}
+			op1 := Asm_Operand{}
+			op_count := 0
+			if ic < line_end {
+				o0, ok0 := asm_parse_operand(p, fi, pt, &pbinds, &rbinds, &ic, line_end)
+				if ok0 {
+					op0 = o0
+					op_count = 1
+				}
+			}
+			if ic < line_end && f.ast.tokens[ic].kind == .Comma {
+				ic += 1
+				o1, ok1 := asm_parse_operand(p, fi, pt, &pbinds, &rbinds, &ic, line_end)
+				if ok1 {
+					op1 = o1
+					op_count = 2
+				}
+			}
+			asm_emit_instruction(cg, mnem, op_count, op0, op1, rax_width)
+		}
+		ic = line_end
+		if ic < asm_node.d && f.ast.tokens[ic].kind == .Semicolon {
+			ic += 1
+		}
+	}
+
+	// 6. Capture any `%flags.<cc>` outputs immediately before any flag-modifying instructions.
+	for ri in u32(0) ..< pt.return_count {
+		if ri >= ASM_MAX_IO do break
+		if rbinds[ri].flag_cc != ASM_NO_REG {
+			r := rbinds[ri].assigned_reg
+			if r >= 4 do emit_rex_force(&cg.code, false, 0, 0, r)
+			emit_u8(&cg.code, 0x0F)
+			emit_u8(&cg.code, 0x90 + rbinds[ri].flag_cc)
+			emit_modrm(&cg.code, 3, 0, r)
+			emit_rex_force(&cg.code, false, r, 0, r)
+			emit_u8(&cg.code, 0x0F)
+			emit_u8(&cg.code, 0xB6)
+			emit_modrm(&cg.code, 3, r, r)
+		}
+	}
+
+	// Spill all result registers into `[rbp - 16 - ri*8]` (zero register clobbers!).
+	for ri in u32(0) ..< pt.return_count {
+		if ri >= ASM_MAX_IO do break
+		emit_store_mem(&cg.code, REG_RBP, -i32(16 + ri * 8), rbinds[ri].assigned_reg, 8)
+	}
+
+	// Write results to caller's return buffer (or RAX for Win64 single scalar return).
+	if cg.target == .Windows && pt.return_count == 1 && is_scalar_type(p, pt.return_type) {
+		rf := p.fields[pt.first_return]
+		emit_load_mem(&cg.code, REG_RAX, REG_RBP, -16, p.types[rf.type_id].size, scalar_load_signed(p, rf.type_id))
+	} else if pt.return_count == 1 {
+		rf := p.fields[pt.first_return]
+		sz := p.types[rf.type_id].size
+		emit_load_mem(&cg.code, REG_RDI, REG_RBP, -8, 8, false)
+		emit_load_mem(&cg.code, REG_RAX, REG_RBP, -16, sz, scalar_load_signed(p, rf.type_id))
+		emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, sz)
+		if cg.target == .Windows do emit_mov_rr(&cg.code, REG_RAX, REG_RDI)
+	} else if pt.return_count > 1 {
+		tup := p.types[pt.return_type]
+		emit_load_mem(&cg.code, REG_RDI, REG_RBP, -8, 8, false)
+		for ri in u32(0) ..< pt.return_count {
+			if ri >= ASM_MAX_IO do break
+			fld := p.fields[tup.first_field + ri]
+			sz := p.types[fld.type_id].size
+			emit_load_mem(&cg.code, REG_RAX, REG_RBP, -i32(16 + ri * 8), sz, scalar_load_signed(p, fld.type_id))
+			emit_store_mem(&cg.code, REG_RDI, i32(fld.offset), REG_RAX, sz)
+		}
+		if cg.target == .Windows do emit_mov_rr(&cg.code, REG_RAX, REG_RDI)
+	}
+
+	cg.code.peephole_enabled = saved_peep
+
+	// 7. Restore callee-saved registers and return.
+	if callee_count > 0 {
+		emit_lea_mem(&cg.code, REG_RSP, REG_RBP, -i32(scratch_bytes + callee_count * 8))
+		for ci := int(callee_count) - 1; ci >= 0; ci -= 1 {
+			emit_pop(&cg.code, callee_regs[ci])
+		}
+	}
+	emit_mov_rr(&cg.code, REG_RSP, REG_RBP)
+	emit_pop(&cg.code, REG_RBP)
+	emit_ret(&cg.code)
+	sym.code_size = cg.code.length - sym.code_offset
+}
