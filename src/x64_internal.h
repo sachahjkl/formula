@@ -61,6 +61,7 @@ typedef struct Emitter {
     Arena *arena;              // for the list of calls, which outlives each procedure
     U32_Array call_offsets;    // pairs: offset of a rel32, procedure
     U32_Array references;      // three words each: offset in the code, section, offset
+    bool no_simd;              // forbid implicit SSE/XMM instructions (e.g. movdqu copies)
 } Emitter;
 
 // The memory operand of a load or a store of the release mode:

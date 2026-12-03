@@ -2259,6 +2259,7 @@ bool generate(Arena *arena, Program *program) {
     u32 threads = jobs_thread_count(options != NULL ? options->threads : 1);
     u64 seed = options != NULL ? options->schedule_seed : 0;
     bool release = options != NULL && options->release;
+    bool no_simd = options != NULL && options->no_simd;
     Generation *generation = ARENA_PUSH_ARRAY(arena, Generation, 1);
     generation->program = program;
     for (u32 t = 0; t < threads && result; t++) {
@@ -2266,6 +2267,7 @@ bool generate(Arena *arena, Program *program) {
                  arena_create(&generation->piece_bytes[t], (u64)1 << 32);
         generation->emitters[t].code = &generation->codes[t];
         generation->emitters[t].arena = &generation->lists[t];
+        generation->emitters[t].no_simd = no_simd;
     }
     program->data_frozen = true;
     if (release) call_counts_compute(program, arena);

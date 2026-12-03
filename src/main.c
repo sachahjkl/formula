@@ -74,6 +74,7 @@ static int usage(Output *out, int exit_code) {
     output_styled(out, OUTPUT_HEADING, "Options");
     output_styled(out, OUTPUT_MUTED, "  (before the command, or after build)\n");
     usage_row(out, "--release",       "",                34, "Enable release optimizations");
+    usage_row(out, "--no-simd",       "",                34, "Disable implicit SSE/XMM codegen (for kernels)");
     usage_row(out, "--impure",        "",                34, "Allow native host #run (OS calls, foreign DLLs)");
     usage_row(out, "--out",           "<folder>",        34, "Output folder for build (default: build/out)");
     usage_row(out, "--collection",    "<name>=<folder>", 34, "Map an import collection to a folder");
@@ -394,6 +395,8 @@ int formula_main(int argument_count, char **argument_values) {
             }
         } else if (accept_option && text_equal(argument, TEXT("--release"))) {
             command_options.release = true;
+        } else if (accept_option && text_equal(argument, TEXT("--no-simd"))) {
+            command_options.no_simd = true;
         } else if (accept_option && text_equal(argument, TEXT("--impure"))) {
             command_options.impure = true;
         } else if (accept_option && (text_equal(argument, TEXT("--threads")) || text_equal(argument, TEXT("--schedule-seed")) || text_equal(argument, TEXT("--chunk-tokens"))) && i + 1 < argument_count) {

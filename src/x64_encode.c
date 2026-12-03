@@ -280,7 +280,7 @@ void x64_copy_bytes(Emitter *e, u32 count, bool zero) {
     if (zero) x64_move_constant(e, R11, 0);
     // A copy of 16-byte pieces up to 128 bytes: movdqu, so a vector that one
     // store of 16 bytes wrote reads back whole (store forwarding).
-    if (!zero && count <= 128) {
+    if (!zero && !e->no_simd && count <= 128) {
         while (count >= 16) {
             x64_sse_memory_at(e, 0xF3, 0x6F, 0, RCX, (i32)offset);
             x64_sse_memory_at(e, 0xF3, 0x7F, 0, RAX, (i32)offset);

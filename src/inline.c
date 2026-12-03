@@ -318,8 +318,10 @@ void optimize_release(Ir *ir, Program *program, u32 procedure, Arena *arena, Dat
     if (have_cfg) ivs_strength_reduce_with(ir, &cfg);
     scratch_end(scratch);
     optimize_fold(ir);
-    loops_vectorize(ir);
-    values_pair(ir);
+    if (program->source.options == NULL || !program->source.options->no_simd) {
+        loops_vectorize(ir);
+        values_pair(ir);
+    }
     phi_blocks_collapse(ir);
     constants_hoist(ir);
     compares_sink(ir);

@@ -1502,7 +1502,7 @@ static Operand run_expression_native(Checker *c, u32 node, u32 expression, u32 t
     }
 
     // Emit native x86-64 code for every reachable procedure and the entry thunk.
-    Emitter emitter = {&jit_code, &jit_arena, {0}, {0}};
+    Emitter emitter = {&jit_code, &jit_arena, {0}, {0}, program->source.options != NULL && program->source.options->no_simd};
     u32 entry_offset = 0;
     if (ok) {
         for (u32 i = 0; i < queue.count && ok; i++) {
