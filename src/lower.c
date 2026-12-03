@@ -4066,13 +4066,9 @@ static u32 lower_call(Lowerer *l, u32 node) {
             }
             values[index] = lower_expression(l, nodes[index]);
         }
-        for (u32 p = first_default; p < parameter_count; p++) {
-            bool given = false;
-            for (u32 i = 0; i < count; i++) {
-                u32 argument = passed[i];
-                if (s->node_kinds[argument] == NODE_FIELD_VALUE && nodes[p] == s->node_b[argument]) given = true;
-            }
-            if (!given) {
+        u32 start_default = spread_results ? first_default : 0;
+        for (u32 p = start_default; p < parameter_count; p++) {
+            if (nodes[p] == 0) {
                 // The default: a constant, or the place of this call.
                 u32 default_node = types->field_nodes[first + p];
                 u32 parameter_type = types->field_types[first + p];

@@ -64,7 +64,8 @@ efi_test :: proc() -> bool {
 	when ODIN_OS == .Windows {
 		return true
 	} else {
-		return modus_boot_test()
+		modus_boot_test() or_return
+		return modus_host_tests()
 	}
 }
 

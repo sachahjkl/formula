@@ -136,6 +136,12 @@ static bool unify_pattern_checked(Checker *c, Bindings *bindings, u32 pattern, u
     case NODE_SLICE_TYPE:
         if (types->kinds[type] == KIND_SLICE) result = unify_pattern_checked(c, bindings, s->node_a[pattern], types->elements[type], argument, report);
         break;
+    case NODE_BIT_SET_TYPE:
+        if (types->kinds[type] == KIND_BIT_SET) {
+            result = unify_pattern_checked(c, bindings, s->node_a[pattern], types->elements[type], argument, report);
+            if (result && s->node_b[pattern] != 0) result = unify_pattern_checked(c, bindings, s->node_b[pattern], types->bases[type], argument, report);
+        }
+        break;
     case NODE_ARRAY_TYPE:
         if (types->kinds[type] == KIND_ARRAY && types->bases[type] != 0 && s->node_kinds[s->node_a[pattern]] == NODE_POLYMORPHIC_TYPE) {
             // [$E]T of an enumerated array: E takes the index type, as in Odin.
@@ -984,6 +990,9 @@ static bool pattern_matches(Checker *c, Bindings *bindings, u32 pattern, u32 typ
     case NODE_SLICE_TYPE:
         result = types->kinds[type] == KIND_SLICE && pattern_matches(c, bindings, s->node_a[pattern], types->elements[type]);
         break;
+    case NODE_BIT_SET_TYPE:
+        result = types->kinds[type] == KIND_BIT_SET && pattern_matches(c, bindings, s->node_a[pattern], types->elements[type]);
+        break;
     case NODE_ARRAY_TYPE:
         result = types->kinds[type] == KIND_ARRAY && pattern_matches(c, bindings, s->node_b[pattern], types->elements[type]);
         break;
@@ -1172,8 +1181,11 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
             given[index] = value;
         }
     }
-    // The bindings: from $T: typeid and $N: int, then from the types of the arguments.
+    // The bindings: from $T: typeid and $N: int, then from concrete argument types,
+    // then from untyped argument types (so f(0, u32(1)) binds $T = u32, not int).
     Bindings bindings = {0};
+    bool deferred[256];
+    for (u32 i = 0; i < parameter_count; i++) deferred[i] = false;
     for (u32 p = 0; p < parameter_count && ok; p++) {
         u32 value = given[p];
         if (value == 0) {
@@ -1229,7 +1241,12 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
             // and {...} find theirs. It is checked in the file of the
             // declaration, with no local of the caller in scope.
             u32 place = TYPE_INVALID;
-            if (type_is_plain(s, procedure_node, parameters, parameter_count, parameters[p].type_node)) {
+            Binding *already_bound = NULL;
+            bool is_poly_param = s->node_kinds[parameters[p].type_node] == NODE_POLYMORPHIC_TYPE;
+            if (is_poly_param) {
+                already_bound = binding_find(&bindings, token_text(s, s->node_tokens[parameters[p].type_node]));
+                if (already_bound != NULL && already_bound->is_type) place = already_bound->type;
+            } else if (type_is_plain(s, procedure_node, parameters, parameter_count, parameters[p].type_node)) {
                 u32 saved_first = c->local_first;
                 c->local_first = c->local_count;
                 c->current_file = declaration_file;
@@ -1237,13 +1254,49 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
                 c->current_file = call_file;
                 c->local_first = saved_first;
             }
-            Operand operand = check_expression(c, value, place);
-            if (operand.mode == MODE_INVALID) ok = false;
-            else {
-                c->current_file = declaration_file;
-                ok = unify_pattern(c, &bindings, parameters[p].type_node, type_default(types, operand.type), value);
-                c->current_file = call_file;
+            bool has_later_same = false;
+            if (is_poly_param) {
+                Text pname = token_text(s, s->node_tokens[parameters[p].type_node]);
+                for (u32 q = p + 1; q < parameter_count && !has_later_same; q++) {
+                    if (given[q] != 0 && parameters[q].type_node != 0 && s->node_kinds[parameters[q].type_node] == NODE_POLYMORPHIC_TYPE &&
+                        text_equal(token_text(s, s->node_tokens[parameters[q].type_node]), pname)) {
+                        has_later_same = true;
+                    }
+                }
             }
+            // If this argument needs a place type (.Name or {}) or is untyped and a later
+            // parameter shares the same $T, defer to pass 2 so the concrete argument binds $T first.
+            bool needs_place = is_poly_param && already_bound == NULL && has_later_same &&
+                               (s->node_kinds[value] == NODE_IMPLICIT_SELECTOR || (s->node_kinds[value] == NODE_COMPOUND && s->node_a[value] == 0));
+            if (needs_place) {
+                deferred[p] = true;
+            } else {
+                Operand operand = check_expression(c, value, place);
+                if (operand.mode == MODE_INVALID) ok = false;
+                else if (is_poly_param && type_is_untyped(types, operand.type) && (already_bound != NULL || has_later_same)) {
+                    deferred[p] = true;
+                } else {
+                    c->current_file = declaration_file;
+                    ok = unify_pattern(c, &bindings, parameters[p].type_node, type_default(types, operand.type), value);
+                    c->current_file = call_file;
+                }
+            }
+        }
+    }
+    // Pass 2: resolve deferred untyped / place-dependent arguments against bindings from pass 1.
+    for (u32 p = 0; p < parameter_count && ok; p++) {
+        if (!deferred[p]) continue;
+        u32 value = given[p];
+        Binding *bound = binding_find(&bindings, token_text(s, s->node_tokens[parameters[p].type_node]));
+        u32 place = bound != NULL && bound->is_type ? bound->type : TYPE_INVALID;
+        Operand operand = check_expression(c, value, place);
+        if (operand.mode == MODE_INVALID) ok = false;
+        else if (bound != NULL && bound->is_type && type_is_untyped(types, operand.type)) {
+            // Untyped constant converts to bound->type during argument checking below.
+        } else {
+            c->current_file = declaration_file;
+            ok = unify_pattern(c, &bindings, parameters[p].type_node, type_default(types, operand.type), value);
+            c->current_file = call_file;
         }
     }
     u32 procedure = ok ? instance_make(c, entity, &bindings, call_file) : NO_PROCEDURE;

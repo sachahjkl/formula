@@ -58,6 +58,7 @@ Project automation tool (`odin run tools/formula -- <command>`):
 - `build [--release]`: Build `build/clang/formula` and `build/chibicc/formula`.
 - `test [--release]`: Run both compilers' tests, check byte equality, translate modus, build examples, verify the three-stage self-hosting bootstrap (`stage2 == stage3`), verify docs, and build the site.
 - `selfhost_test`: Run the three-stage self-hosting bootstrap (`stage0 -> stage1 -> stage2 == stage3`) and verification test battery.
+- `modus_tests`: Translate freestanding Modus `*_test.odin` suites with `formula:testing` and execute 16 core Modus test packages across `clang`, `chibicc`, and `--release`.
 - `site`: Build the static site into `build/site` and verify all links, anchors, and `SKILL.md`.
 - `bench [--runs N] [--cycles] [name...]`: Benchmark release code against C, Rust, and Odin.
 - `efi-run`: Run EFI examples in headless QEMU/OVMF (`nix develop .#efi`).
@@ -264,4 +265,5 @@ Standard library packages (`formula:` / `library/`):
 - `formula:pe`: [https://formula.modus.systems/ref/pe.html](https://formula.modus.systems/ref/pe.html)
 - `formula:sort`: [https://formula.modus.systems/ref/sort.html](https://formula.modus.systems/ref/sort.html)
 - `formula:strings`: [https://formula.modus.systems/ref/strings.html](https://formula.modus.systems/ref/strings.html)
+- `formula:testing`: [https://formula.modus.systems/ref/testing.html](https://formula.modus.systems/ref/testing.html)
 - `formula:windows`: [https://formula.modus.systems/ref/windows.html](https://formula.modus.systems/ref/windows.html)

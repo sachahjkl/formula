@@ -73,7 +73,7 @@ BUILTIN_PROCEDURES :: []string {
 }
 
 part_of :: proc(relative: string) -> (part: Part, ok: bool) {
-	if strings.has_suffix(relative, "_test.odin") {
+	if strings.has_suffix(relative, "_test.odin") || strings.contains(filepath.base(relative), "_test_") {
 		return .Tests, true
 	}
 	if strings.has_prefix(relative, "tools/") {
@@ -445,6 +445,7 @@ Converter :: struct {
 	runtime_name:    string, // the name of the import of base:runtime in the file, or ""
 	runtime_import:  ^ast.Import_Decl,
 	uses_runtime:    bool,   // a name of base:runtime that formula keeps there: heap_alloc, heap_free
+	testing_name:    string, // the name of the import of core:testing (rewritten to formula:testing), or ""
 	loads:           [dynamic]string, // the files that a #load of the file names, from the folder of the file
 }
 
@@ -655,6 +656,19 @@ convert_visit :: proc(visitor: ^ast.Visitor, node: ^ast.Node) -> ^ast.Visitor {
 				append(&converter.loads, strings.trim(literal.tok.text, "\""))
 			}
 		}
+		// testing.expectf(t, cond, format, args...) -> testing.expect(t, cond, format)
+		if converter.testing_name != "" && len(n.args) >= 3 {
+			if sel, is_sel := n.expr.derived.(^ast.Selector_Expr); is_sel && sel.field != nil && sel.field.name == "expectf" {
+				if ident, is_ident := sel.expr.derived.(^ast.Ident); is_ident && ident.name == converter.testing_name {
+					append(&converter.edits, Edit{sel.field.pos.offset, sel.field.end.offset, "expect"})
+					append(&converter.edits, Edit{n.args[2].end.offset, n.close.offset, ""})
+					ast.walk(visitor, n.args[0])
+					ast.walk(visitor, n.args[1])
+					ast.walk(visitor, n.args[2])
+					return nil
+				}
+			}
+		}
 	case ^ast.Asm_Template:
 		if asm_convert(converter, n) {
 			return nil
@@ -714,6 +728,10 @@ file_convert :: proc(fullpath: string, loads: ^[dynamic]string) -> (text: string
 				converter.runtime_name = name
 				converter.runtime_import = import_declaration
 			}
+			if path == "core:testing" {
+				converter.testing_name = name
+				append(&converter.edits, Edit{import_declaration.relpath.pos.offset, import_declaration.relpath.pos.offset + len(import_declaration.relpath.text), "\"formula:testing\""})
+			}
 		}
 	}
 	// package name: module name.
@@ -766,16 +784,84 @@ file_convert :: proc(fullpath: string, loads: ^[dynamic]string) -> (text: string
 	return strings.to_string(builder), true
 }
 
-// convert: each file of src that is not a test, to the same path under the
-// output folder, with .fm for .odin.
-convert :: proc(root: string, output: string) {
+// Returns true when an Odin test file is freestanding Formula-compatible:
+// imports no core:* package other than core:testing, and uses no [dynamic]T,
+// map[K]V, or Odin runtime heap builtins (make, delete, append, new).
+test_file_standalone :: proc(fullpath: string) -> bool {
+	source, error := os.read_entire_file(fullpath, context.allocator)
+	if error != nil {
+		return false
+	}
+	file := ast.new(ast.File, tokenizer.Pos{}, tokenizer.Pos{})
+	file.pkg = ast.new(ast.Package, tokenizer.Pos{}, tokenizer.Pos{})
+	file.src = string(source)
+	file.fullpath = fullpath
+	p := parser.default_parser()
+	p.err = error_ignore
+	p.warn = error_ignore
+	if !parser.parse_file(&p, file) || p.error_count > 0 {
+		return false
+	}
+	for declaration in file.decls {
+		if import_declaration, is_import := declaration.derived.(^ast.Import_Decl); is_import {
+			_, path := import_name(import_declaration)
+			if strings.has_prefix(path, "core:") && path != "core:testing" {
+				return false
+			}
+		}
+	}
+	Scan :: struct {
+		unsupported: bool,
+	}
+	scan_visit :: proc(visitor: ^ast.Visitor, node: ^ast.Node) -> ^ast.Visitor {
+		if node == nil {
+			return nil
+		}
+		scan := (^Scan)(visitor.data)
+		if scan.unsupported {
+			return nil
+		}
+		#partial switch n in node.derived {
+		case ^ast.Dynamic_Array_Type, ^ast.Map_Type:
+			scan.unsupported = true
+			return nil
+		case ^ast.Call_Expr:
+			if ident, is_ident := n.expr.derived.(^ast.Ident); is_ident {
+				switch ident.name {
+				case "make", "delete", "append", "new", "new_clone", "free", "free_all", "reserve", "clear":
+					scan.unsupported = true
+					return nil
+				}
+			}
+		}
+		return visitor
+	}
+	scan: Scan
+	v := ast.Visitor{visit = scan_visit, data = &scan}
+	for declaration in file.decls {
+		ast.walk(&v, declaration)
+	}
+	return !scan.unsupported
+}
+
+// convert: each file of src (plus standalone core:testing *_test.odin files when include_tests is true)
+// to the same path under the output folder, with .fm for .odin.
+convert :: proc(root: string, output: string, include_tests := false) {
 	files: [dynamic]string
 	files_collect(fmt.tprintf("%s/src", root), &files)
 	refused := 0
 	written := 0
 	for fullpath in files {
 		relative := strings.trim_prefix(strings.trim_prefix(fullpath, root), "/")
-		if part, ok := part_of(relative); !ok || part != .Src {
+		part, ok := part_of(relative)
+		if !ok {
+			continue
+		}
+		if part == .Tests {
+			if !include_tests {
+				continue
+			}
+		} else if part != .Src {
 			continue
 		}
 		arena: virtual.Arena
@@ -784,9 +870,14 @@ convert :: proc(root: string, output: string) {
 			os.exit(1)
 		}
 		context.allocator = virtual.arena_allocator(&arena)
+		if part == .Tests && !test_file_standalone(fullpath) {
+			free_all(context.temp_allocator)
+			virtual.arena_destroy(&arena)
+			continue
+		}
 		loads: [dynamic]string
-		text, ok := file_convert(fullpath, &loads)
-		if !ok {
+		text, converted := file_convert(fullpath, &loads)
+		if !converted {
 			fmt.eprintfln("translate: the parser refused %s", relative)
 			refused += 1
 		} else {
@@ -836,12 +927,17 @@ convert :: proc(root: string, output: string) {
 
 main :: proc() {
 	if len(os.args) == 4 && os.args[1] == "convert" {
-		convert(strings.trim_right(os.args[2], "/"), strings.trim_right(os.args[3], "/"))
+		convert(strings.trim_right(os.args[2], "/"), strings.trim_right(os.args[3], "/"), false)
+		return
+	}
+	if len(os.args) == 4 && os.args[1] == "convert-tests" {
+		convert(strings.trim_right(os.args[2], "/"), strings.trim_right(os.args[3], "/"), true)
 		return
 	}
 	if len(os.args) != 3 || os.args[1] != "report" {
 		fmt.eprintln("usage: translate report <root of modus>")
 		fmt.eprintln("       translate convert <root of modus> <output folder>")
+		fmt.eprintln("       translate convert-tests <root of modus> <output folder>")
 		os.exit(2)
 	}
 	root := strings.trim_right(os.args[2], "/")
