@@ -515,7 +515,7 @@ docs_build_index :: proc(modules: []Doc_Module) -> Symbol_Index {
 			entry.kind = decl.kind
 			entry.signature = decl.signature
 			entry.first_sentence = doc_first_sentence(decl.doc)
-			entry.url = fmt.tprintf("./%s.html#%s", mod.slug, decl.name)
+			entry.url = fmt.tprintf("../%s/#%s", mod.slug, decl.name)
 			qual := fmt.tprintf("%s.%s", mod.module, decl.name)
 			idx.by_qualified[qual] = entry
 			if _, ok := idx.by_name[decl.name]; !ok {
@@ -530,7 +530,7 @@ docs_build_index :: proc(modules: []Doc_Module) -> Symbol_Index {
 	// Build reverse references ("Taken by", "Returned by", "Used in").
 	for mod in modules {
 		for decl in mod.declarations {
-			self_url := fmt.tprintf("./%s.html#%s", mod.slug, decl.name)
+			self_url := fmt.tprintf("../%s/#%s", mod.slug, decl.name)
 			src := Ref_Target{
 				label          = fmt.tprintf("%s.%s", mod.module, decl.name),
 				url            = self_url,
@@ -808,7 +808,7 @@ formula_highlight_source :: proc(
 				if target := symbol_resolve(idx, current_mod, fmt.tprintf("%s.%s", mod_name, sym_name)); target != nil {
 					mod_slug, has_mod := idx.modules[mod_name]
 					if has_mod {
-						fmt.sbprintf(&b, `<a class="ref-link" href="./%s.html">%s</a>`, mod_slug, html_escape(mod_name))
+						fmt.sbprintf(&b, `<a class="ref-link" href="../%s/">%s</a>`, mod_slug, html_escape(mod_name))
 					} else {
 						strings.write_string(&b, html_escape(mod_name))
 					}
@@ -1435,7 +1435,7 @@ library_module_layer :: proc(path: string) -> int {
 	switch name {
 	case "elf", "elf_wrapper", "pe", "module_image":
 		return 1
-	case "os", "linux", "threads", "windows":
+	case "os", "linux", "modus", "threads", "windows":
 		return 2
 	case:
 		return 0
@@ -1453,7 +1453,7 @@ docs_render_ref_index_body :: proc(modules: []Doc_Module) -> (body: string, head
 		if !strings.has_prefix(mod.path, "base:") && !strings.has_prefix(mod.path, "library/base/") {
 			continue
 		}
-		fmt.sbprintf(&b, "<li><a class=\"note-title\" href=\"./%s.html\">%s</a>", mod.slug, html_escape(mod.path))
+		fmt.sbprintf(&b, "<li><a class=\"note-title\" href=\"./%s/\">%s</a>", mod.slug, html_escape(mod.path))
 		fmt.sbprintf(&b, "<p class=\"note-desc\">%s</p></li>\n", docs_annotate_terms(doc_first_sentence(mod.doc)))
 	}
 	strings.write_string(&b, "</ul>\n")
@@ -1480,7 +1480,7 @@ docs_render_ref_index_body :: proc(modules: []Doc_Module) -> (body: string, head
 				continue
 			}
 			label := fmt.tprintf("formula:%s", strings.trim_prefix(mod.path, "library/"))
-			fmt.sbprintf(&b, "<li><a class=\"note-title\" href=\"./%s.html\">%s</a>", mod.slug, html_escape(label))
+			fmt.sbprintf(&b, "<li><a class=\"note-title\" href=\"./%s/\">%s</a>", mod.slug, html_escape(label))
 			fmt.sbprintf(&b, "<p class=\"note-desc\">%s</p></li>\n", docs_annotate_terms(doc_first_sentence(mod.doc)))
 		}
 		strings.write_string(&b, "</ul>\n")
@@ -1704,23 +1704,32 @@ docs_verify :: proc() -> bool {
 	}
 	// 3. Build the full static site (syntax highlighting + reference pages + internal link check).
 	site() or_return
-	// Verify glossary <abbr> tooltips were rendered into generated reference HTML.
-	handles_html, h_err := os.read_entire_file("build/site/ref/handles.html", context.allocator)
+	// Verify glossary <abbr> tooltips and clean <title> escaping were rendered into generated HTML.
+	handles_html, h_err := os.read_entire_file("build/site/ref/handles/index.html", context.allocator)
 	if h_err != nil {
-		fmt.eprintfln("formula: cannot read generated ref/handles.html: %v", h_err)
+		fmt.eprintfln("formula: cannot read generated ref/handles/index.html: %v", h_err)
 		return false
 	}
 	if !strings.contains(string(handles_html), ">ABA-safe</abbr>") {
-		fmt.eprintln("formula: expected <abbr> tooltip for ABA-safe in build/site/ref/handles.html")
+		fmt.eprintln("formula: expected <abbr> tooltip for ABA-safe in build/site/ref/handles/index.html")
 		return false
 	}
-	random_html, r_err := os.read_entire_file("build/site/ref/random.html", context.allocator)
+	random_html, r_err := os.read_entire_file("build/site/ref/random/index.html", context.allocator)
 	if r_err != nil {
-		fmt.eprintfln("formula: cannot read generated ref/random.html: %v", r_err)
+		fmt.eprintfln("formula: cannot read generated ref/random/index.html: %v", r_err)
 		return false
 	}
 	if !strings.contains(string(random_html), ">ZII</abbr>") {
-		fmt.eprintln("formula: expected <abbr> tooltip for ZII in build/site/ref/random.html")
+		fmt.eprintln("formula: expected <abbr> tooltip for ZII in build/site/ref/random/index.html")
+		return false
+	}
+	sources_html, s_err := os.read_entire_file("build/site/sources/index.html", context.allocator)
+	if s_err != nil {
+		fmt.eprintfln("formula: cannot read generated sources/index.html: %v", s_err)
+		return false
+	}
+	if strings.contains(string(sources_html), "&amp;amp;") {
+		fmt.eprintln("formula: double-escaped &amp;amp; found in build/site/sources/index.html")
 		return false
 	}
 	return true

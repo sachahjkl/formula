@@ -102,8 +102,8 @@ site :: proc() -> bool {
 	// Build sequential list of documentation pages for clean Prev/Next neighbours.
 	ref_index_body, ref_index_headings := docs_render_ref_index_body(modules)
 
-	first_mod_link := len(modules) > 0 ? Site_Neighbour{title = modules[0].path, path = fmt.tprintf("ref/%s.html", modules[0].slug)} : Site_Neighbour{title = "Notes", path = "notes/index.html"}
-	last_mod_link := len(modules) > 0 ? Site_Neighbour{title = modules[len(modules) - 1].path, path = fmt.tprintf("ref/%s.html", modules[len(modules) - 1].slug)} : Site_Neighbour{title = "Reference", path = "ref/index.html"}
+	first_mod_link := len(modules) > 0 ? Site_Neighbour{title = modules[0].path, path = fmt.tprintf("ref/%s/index.html", modules[0].slug)} : Site_Neighbour{title = "Notes", path = "notes/index.html"}
+	last_mod_link := len(modules) > 0 ? Site_Neighbour{title = modules[len(modules) - 1].path, path = fmt.tprintf("ref/%s/index.html", modules[len(modules) - 1].slug)} : Site_Neighbour{title = "Reference", path = "ref/index.html"}
 
 	pages := make([dynamic]Site_Page_Spec)
 
@@ -155,10 +155,10 @@ site :: proc() -> bool {
 		if first_doc == "" {
 			first_doc = fmt.tprintf("API reference for Formula module %s.", mod.path)
 		}
-		prev_n := i == 0 ? Site_Neighbour{title = "Reference", path = "ref/index.html"} : Site_Neighbour{title = modules[i - 1].path, path = fmt.tprintf("ref/%s.html", modules[i - 1].slug)}
-		next_n := i + 1 < len(modules) ? Site_Neighbour{title = modules[i + 1].path, path = fmt.tprintf("ref/%s.html", modules[i + 1].slug)} : Site_Neighbour{title = "Notes", path = "notes/index.html"}
+		prev_n := i == 0 ? Site_Neighbour{title = "Reference", path = "ref/index.html"} : Site_Neighbour{title = modules[i - 1].path, path = fmt.tprintf("ref/%s/index.html", modules[i - 1].slug)}
+		next_n := i + 1 < len(modules) ? Site_Neighbour{title = modules[i + 1].path, path = fmt.tprintf("ref/%s/index.html", modules[i + 1].slug)} : Site_Neighbour{title = "Notes", path = "notes/index.html"}
 		append(&pages, Site_Page_Spec{
-			path        = fmt.tprintf("ref/%s.html", mod.slug),
+			path        = fmt.tprintf("ref/%s/index.html", mod.slug),
 			title       = fmt.tprintf("%s · Reference · Formula Programming Language", mod.path),
 			short_title = mod.path,
 			description = first_doc,
@@ -184,10 +184,10 @@ site :: proc() -> bool {
 		outline     = site_render_outline_headings(notes_idx_src.headings),
 		crumbs      = {{title = "Formula", path = "index.html"}},
 		prev        = last_mod_link,
-		next        = {title = "Compiler Speed", path = "notes/speed.html"},
+		next        = {title = "Compiler Speed", path = "notes/speed/index.html"},
 	})
 	append(&pages, Site_Page_Spec{
-		path        = "notes/speed.html",
+		path        = "notes/speed/index.html",
 		title       = speed_src.title,
 		short_title = "Compiler Speed",
 		description = speed_src.description,
@@ -197,10 +197,10 @@ site :: proc() -> bool {
 		outline     = site_render_outline_headings(speed_src.headings),
 		crumbs      = {{title = "Formula", path = "index.html"}, {title = "Notes", path = "notes/index.html"}},
 		prev        = {title = "Notes", path = "notes/index.html"},
-		next        = {title = "Release Benchmarks", path = "notes/benchmarks.html"},
+		next        = {title = "Release Benchmarks", path = "notes/benchmarks/index.html"},
 	})
 	append(&pages, Site_Page_Spec{
-		path        = "notes/benchmarks.html",
+		path        = "notes/benchmarks/index.html",
 		title       = bench_src.title,
 		short_title = "Release Benchmarks",
 		description = bench_src.description,
@@ -209,11 +209,11 @@ site :: proc() -> bool {
 		body        = bench_src.body,
 		outline     = site_render_outline_headings(bench_src.headings),
 		crumbs      = {{title = "Formula", path = "index.html"}, {title = "Notes", path = "notes/index.html"}},
-		prev        = {title = "Compiler Speed", path = "notes/speed.html"},
-		next        = {title = "Architecture", path = "notes/architecture.html"},
+		prev        = {title = "Compiler Speed", path = "notes/speed/index.html"},
+		next        = {title = "Architecture", path = "notes/architecture/index.html"},
 	})
 	append(&pages, Site_Page_Spec{
-		path        = "notes/architecture.html",
+		path        = "notes/architecture/index.html",
 		title       = arch_src.title,
 		short_title = "Architecture",
 		description = arch_src.description,
@@ -222,11 +222,11 @@ site :: proc() -> bool {
 		body        = arch_src.body,
 		outline     = site_render_outline_headings(arch_src.headings),
 		crumbs      = {{title = "Formula", path = "index.html"}, {title = "Notes", path = "notes/index.html"}},
-		prev        = {title = "Release Benchmarks", path = "notes/benchmarks.html"},
-		next        = {title = "Sources & Credits", path = "sources.html"},
+		prev        = {title = "Release Benchmarks", path = "notes/benchmarks/index.html"},
+		next        = {title = "Sources & Credits", path = "sources/index.html"},
 	})
 	append(&pages, Site_Page_Spec{
-		path        = "sources.html",
+		path        = "sources/index.html",
 		title       = sources_src.title,
 		short_title = "Sources & Credits",
 		description = sources_src.description,
@@ -235,7 +235,7 @@ site :: proc() -> bool {
 		body        = sources_src.body,
 		outline     = site_render_outline_headings(sources_src.headings),
 		crumbs      = {{title = "Formula", path = "index.html"}},
-		prev        = {title = "Architecture", path = "notes/architecture.html"},
+		prev        = {title = "Architecture", path = "notes/architecture/index.html"},
 	})
 
 	// 4. Write all framed HTML pages.
@@ -286,9 +286,9 @@ site :: proc() -> bool {
 		path:  string,
 		src:   Source_Page,
 	}{
-		{"Compiler Speed", "notes/speed.html", speed_src},
-		{"Release Benchmarks", "notes/benchmarks.html", bench_src},
-		{"Architecture", "notes/architecture.html", arch_src},
+		{"Compiler Speed", "notes/speed/", speed_src},
+		{"Release Benchmarks", "notes/benchmarks/", bench_src},
+		{"Architecture", "notes/architecture/", arch_src},
 	}
 	for np in note_pages {
 		append(&search_entries, Site_Search_Entry{
@@ -317,7 +317,7 @@ site :: proc() -> bool {
 		section = "sources",
 		kind    = "sources",
 		doc     = sources_src.description,
-		path    = "sources.html",
+		path    = "sources/",
 	})
 	for h in sources_src.headings {
 		if h.level == 2 {
@@ -326,7 +326,7 @@ site :: proc() -> bool {
 				name    = h.title,
 				section = "sources",
 				kind    = "sources",
-				path    = fmt.tprintf("sources.html#%s", h.id),
+				path    = fmt.tprintf("sources/#%s", h.id),
 			})
 		}
 	}
@@ -338,7 +338,7 @@ site :: proc() -> bool {
 			kind      = "module",
 			signature = fmt.tprintf("module %s", mod.module),
 			doc       = doc_first_sentence(mod.doc),
-			path      = fmt.tprintf("ref/%s.html", mod.slug),
+			path      = fmt.tprintf("ref/%s/", mod.slug),
 		})
 		for d in mod.declarations {
 			append(&search_entries, Site_Search_Entry{
@@ -348,7 +348,7 @@ site :: proc() -> bool {
 				kind      = d.kind,
 				signature = d.signature,
 				doc       = doc_first_sentence(d.doc),
-				path      = fmt.tprintf("ref/%s.html#%s", mod.slug, d.name),
+				path      = fmt.tprintf("ref/%s/#%s", mod.slug, d.name),
 			})
 		}
 	}
@@ -384,8 +384,8 @@ site_read_source_page :: proc(file_path, compiler_path: string, extract_headings
 		return {}, false
 	}
 	text := string(raw)
-	page.title = html_extract_tag(text, "<title>", "</title>")
-	page.description = html_extract_meta_desc(text)
+	page.title = html_unescape(html_extract_tag(text, "<title>", "</title>"))
+	page.description = html_unescape(html_extract_meta_desc(text))
 	body := html_extract_tag(text, "<main>", "</main>")
 	if body == "" {
 		fmt.eprintfln("formula: %s has no <main>...</main>", file_path)
@@ -614,7 +614,7 @@ site_render_tree :: proc(from_page: string, nav: Site_Nav_Data) -> string {
 		if !strings.has_prefix(mod.path, "base:") && !strings.has_prefix(mod.path, "library/base/") {
 			continue
 		}
-		mod_page := fmt.tprintf("ref/%s.html", mod.slug)
+		mod_page := fmt.tprintf("ref/%s/index.html", mod.slug)
 		cur := from_page == mod_page ? ` aria-current="page"` : ""
 		label := strings.has_prefix(mod.path, "library/base/") ? fmt.tprintf("base:%s", strings.trim_prefix(mod.path, "library/base/")) : mod.path
 		fmt.sbprintf(
@@ -639,7 +639,7 @@ site_render_tree :: proc(from_page: string, nav: Site_Nav_Data) -> string {
 			if library_module_layer(mod.path) != layer {
 				continue
 			}
-			mod_page := fmt.tprintf("ref/%s.html", mod.slug)
+			mod_page := fmt.tprintf("ref/%s/index.html", mod.slug)
 			cur := from_page == mod_page ? ` aria-current="page"` : ""
 			label := strings.trim_prefix(mod.path, "library/")
 			fmt.sbprintf(
@@ -662,9 +662,9 @@ site_render_tree :: proc(from_page: string, nav: Site_Nav_Data) -> string {
 		title: string,
 		path:  string,
 	}{
-		{"Compiler Speed", "notes/speed.html"},
-		{"Release Benchmarks", "notes/benchmarks.html"},
-		{"Architecture", "notes/architecture.html"},
+		{"Compiler Speed", "notes/speed/index.html"},
+		{"Release Benchmarks", "notes/benchmarks/index.html"},
+		{"Architecture", "notes/architecture/index.html"},
 	}
 	for nl in note_links {
 		cur := from_page == nl.path ? ` aria-current="page"` : ""
@@ -673,8 +673,8 @@ site_render_tree :: proc(from_page: string, nav: Site_Nav_Data) -> string {
 	strings.write_string(&b, "</ul>\n</li>\n")
 
 	// Sources & Credits branch.
-	sources_cur := from_page == "sources.html" ? ` aria-current="page"` : ""
-	fmt.sbprintf(&b, "<li>\n<a href=\"%s\"%s>Sources &amp; Credits</a>\n</li>\n", site_href(from_page, "sources.html"), sources_cur)
+	sources_cur := from_page == "sources/index.html" ? ` aria-current="page"` : ""
+	fmt.sbprintf(&b, "<li>\n<a href=\"%s\"%s>Sources &amp; Credits</a>\n</li>\n", site_href(from_page, "sources/index.html"), sources_cur)
 
 	strings.write_string(&b, "</ul>\n</nav>\n")
 	return strings.to_string(b)
@@ -796,7 +796,7 @@ site_render_framed_page :: proc(spec: Site_Page_Spec, nav: Site_Nav_Data) -> str
 		site_href(spec.path, "guide/index.html"), guide_cur,
 		site_href(spec.path, "ref/index.html"), ref_cur,
 		site_href(spec.path, "notes/index.html"), notes_cur,
-		site_href(spec.path, "sources.html"), sources_cur,
+		site_href(spec.path, "sources/index.html"), sources_cur,
 		GITHUB_REPO,
 	)
 
@@ -851,7 +851,7 @@ site_render_framed_page :: proc(spec: Site_Page_Spec, nav: Site_Nav_Data) -> str
 		site_href(spec.path, "guide/index.html"),
 		site_href(spec.path, "ref/index.html"),
 		site_href(spec.path, "notes/index.html"),
-		site_href(spec.path, "sources.html"),
+		site_href(spec.path, "sources/index.html"),
 		site_href(spec.path, "SKILL.md"),
 		GITHUB_REPO,
 	)
@@ -1065,7 +1065,7 @@ site_verify_skill :: proc(root_dir: string, modules: []Doc_Module) -> bool {
 	}
 
 	for mod in modules {
-		expected := fmt.tprintf("%s/ref/%s.html", SITE_CANONICAL_BASE, mod.slug)
+		expected := fmt.tprintf("%s/ref/%s/", SITE_CANONICAL_BASE, mod.slug)
 		if !strings.contains(text, expected) {
 			fmt.eprintfln("formula: site/SKILL.md is missing reference link for %s (%s)", mod.path, expected)
 			ok = false

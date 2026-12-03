@@ -226,8 +226,9 @@ self_tool :: proc() -> bool {
 	if !strings.contains(root_idx_text, "Freestanding core") ||
 	   !strings.contains(root_idx_text, "Executable &amp; system formats") ||
 	   !strings.contains(root_idx_text, "Host OS") ||
-	   !strings.contains(root_idx_text, "ref/utf8.html") ||
-	   !strings.contains(root_idx_text, "ref/format.html") {
+	   !strings.contains(root_idx_text, "ref/utf8/") ||
+	   !strings.contains(root_idx_text, "ref/format/") ||
+	   !strings.contains(root_idx_text, "ref/modus/") {
 		fmt.eprintln("formula: build/formula_fm_site/index.html missing expected sections or module links")
 		return false
 	}
@@ -238,10 +239,11 @@ self_tool :: proc() -> bool {
 		return false
 	}
 	ref_idx_text := string(ref_idx_bytes)
-	if !strings.contains(ref_idx_text, "utf8.html") ||
-	   !strings.contains(ref_idx_text, "format.html") ||
-	   !strings.contains(ref_idx_text, "sync.html") ||
-	   !strings.contains(ref_idx_text, "threads.html") ||
+	if !strings.contains(ref_idx_text, "utf8/") ||
+	   !strings.contains(ref_idx_text, "format/") ||
+	   !strings.contains(ref_idx_text, "sync/") ||
+	   !strings.contains(ref_idx_text, "threads/") ||
+	   !strings.contains(ref_idx_text, "modus/") ||
 	   !strings.contains(ref_idx_text, "Freestanding core") ||
 	   !strings.contains(ref_idx_text, "Executable &amp; system formats") ||
 	   !strings.contains(ref_idx_text, "Host OS") {
@@ -249,9 +251,9 @@ self_tool :: proc() -> bool {
 		return false
 	}
 
-	utf8_site_bytes, utf8_site_err := os.read_entire_file("build/formula_fm_site/ref/utf8.html", context.allocator)
+	utf8_site_bytes, utf8_site_err := os.read_entire_file("build/formula_fm_site/ref/utf8/index.html", context.allocator)
 	if utf8_site_err != nil {
-		fmt.eprintfln("formula: build/formula_fm_site/ref/utf8.html missing: %v", utf8_site_err)
+		fmt.eprintfln("formula: build/formula_fm_site/ref/utf8/index.html missing: %v", utf8_site_err)
 		return false
 	}
 	utf8_site_text := string(utf8_site_bytes)
