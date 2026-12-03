@@ -973,7 +973,7 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
             u32 b = ir->b[v];
             i64 x = a != IR_NO_VALUE && a < ir->count ? values[a] : 0;
             i64 y = b != IR_NO_VALUE && b < ir->count ? values[b] : 0;
-            bool is_signed = ir->b2[v] != 0;
+            bool is_signed = (ir->b2[v] & 1) != 0;
             Ir_Type operand_type = a != IR_NO_VALUE && a < ir->count ? (Ir_Type)ir->types[a] : IR_VOID;
             if (++in->steps > RUN_STEPS_MOST) fault(in, "the run passed its bound of 2^32 instructions", procedure);
             switch (op) {

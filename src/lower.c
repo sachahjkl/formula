@@ -2992,18 +2992,28 @@ static u32 lower_or(Lowerer *l, u32 node) {
     return result;
 }
 
-// The count of the set bits of a word, by the halves of each width: the
+// The count of the set bits of a word, by SWAR popcount: the
 // baseline of x86-64 has no popcnt.
 static u32 bits_counted(Lowerer *l, u32 x) {
-    static const i64 masks[3] = {0x5555555555555555, 0x3333333333333333, 0x0F0F0F0F0F0F0F0F};
-    for (u32 step = 0; step < 3; step++) {
-        u32 shift = constant(l, IR_64, (i64)1 << step);
-        u32 mask = constant(l, IR_64, masks[step]);
-        u32 shifted = emit(l, IR_SHIFT_RIGHT, IR_64, x, shift, 64);
-        u32 low = binary_value(l, IR_AND, IR_64, x, mask, false);
-        u32 high = binary_value(l, IR_AND, IR_64, shifted, mask, false);
-        x = binary_value(l, IR_ADD, IR_64, low, high, false);
-    }
+    u32 s1 = constant(l, IR_64, 1);
+    u32 m1 = constant(l, IR_64, 0x5555555555555555);
+    u32 sh1 = emit(l, IR_SHIFT_RIGHT, IR_64, x, s1, 64);
+    u32 masked1 = binary_value(l, IR_AND, IR_64, sh1, m1, false);
+    x = binary_value(l, IR_SUBTRACT, IR_64, x, masked1, false);
+
+    u32 s2 = constant(l, IR_64, 2);
+    u32 m2 = constant(l, IR_64, 0x3333333333333333);
+    u32 sh2 = emit(l, IR_SHIFT_RIGHT, IR_64, x, s2, 64);
+    u32 low2 = binary_value(l, IR_AND, IR_64, x, m2, false);
+    u32 high2 = binary_value(l, IR_AND, IR_64, sh2, m2, false);
+    x = binary_value(l, IR_ADD, IR_64, low2, high2, false);
+
+    u32 s4 = constant(l, IR_64, 4);
+    u32 m4 = constant(l, IR_64, 0x0F0F0F0F0F0F0F0F);
+    u32 sh4 = emit(l, IR_SHIFT_RIGHT, IR_64, x, s4, 64);
+    u32 sum4 = binary_value(l, IR_ADD, IR_64, x, sh4, false);
+    x = binary_value(l, IR_AND, IR_64, sum4, m4, false);
+
     u32 spread = constant(l, IR_64, 0x0101010101010101);
     u32 product = binary_value(l, IR_MULTIPLY, IR_64, x, spread, false);
     u32 top = constant(l, IR_64, 56);

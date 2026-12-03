@@ -112,11 +112,41 @@ static bool known_multiple_of_power(Ir *ir, u32 a, u32 power) {
 // (unless the dividend is already a multiple of 2^k, where the shift alone is
 // exact). A narrower signed one keeps its division: its logical shift would
 // see the sign bits above its width. Gives whether v changed.
+// Compute Granlund-Montgomery unsigned 64-bit magic multiplier for divisor d in [3, 2^63 - 1].
+static bool unsigned_div_magic(u64 d, u64 *mult_out, u32 *shift_out, bool *add_out) {
+    bool ok = false;
+    if (d >= 3 && d < ((u64)1 << 63) && (d & (d - 1)) != 0) {
+        Int128 d128 = int128_from_u64(d);
+        Int128 two64 = {0, 1};
+        Int128 rem64 = {0, 0};
+        int128_divide(two64, d128, false, &rem64);
+        u64 nc = ~(u64)0 - rem64.low;
+        Int128 nc128 = int128_from_u64(nc);
+        for (u32 p = 64; p <= 127 && !ok; p++) {
+            Int128 pow2 = {0, (u64)1 << (p - 64)};
+            Int128 rem_p = {0, 0};
+            int128_divide(pow2, d128, false, &rem_p);
+            u64 delta = rem_p.low == 0 ? 0 : d - rem_p.low;
+            Int128 rhs = int128_multiply(nc128, int128_from_u64(delta));
+            if (int128_compare(pow2, rhs, false) > 0) {
+                Int128 numer = int128_add(pow2, int128_from_u64(delta));
+                Int128 rem_m = {0, 0};
+                Int128 m = int128_divide(numer, d128, false, &rem_m);
+                *mult_out = m.low;
+                *shift_out = p - 64;
+                *add_out = m.high != 0;
+                ok = true;
+            }
+        }
+    }
+    return ok;
+}
+
 static bool power_divide(Ir *ir, u32 v, u32 block, u32 place) {
     bool result = false;
     Ir_Op op = (Ir_Op)ir->ops[v];
     Ir_Type type = (Ir_Type)ir->types[v];
-    bool is_signed = ir->b2[v] != 0;
+    bool is_signed = (ir->b2[v] & 1) != 0;
     u32 a = operand(ir, ir->a[v]);
     u64 divisor = (u64)ir->constants[operand(ir, ir->b[v])];
     u32 power = 0;
@@ -133,6 +163,110 @@ static bool power_divide(Ir *ir, u32 v, u32 block, u32 place) {
         ir->c[v] = op == IR_DIVIDE ? width : IR_NO_VALUE;
         ir->b2[v] = 0;
         result = true;
+    } else if (!exact && !is_signed && type == IR_64 && ir->types[a] == IR_64 && divisor >= 3 && divisor < ((u64)1 << 63)) {
+        u64 mult = 0;
+        u32 shift = 0;
+        bool add_flag = false;
+        if (unsigned_div_magic(divisor, &mult, &shift, &add_flag)) {
+            u32 mc = ir_constant_new(ir, IR_64, (i64)mult);
+            u32 t = ir_value_new(ir, IR_MULTIPLY_HIGH, IR_64, block);
+            ir->a[t] = a;
+            ir->b[t] = mc;
+            ir_insert_before(ir, block, place, t);
+            place++;
+            u32 q = t;
+            if (add_flag) {
+                u32 diff = ir_value_new(ir, IR_SUBTRACT, IR_64, block);
+                ir->a[diff] = a;
+                ir->b[diff] = t;
+                ir_insert_before(ir, block, place, diff);
+                place++;
+                u32 one = ir_constant_new(ir, IR_64, 1);
+                u32 half = ir_value_new(ir, IR_SHIFT_RIGHT, IR_64, block);
+                ir->a[half] = diff;
+                ir->b[half] = one;
+                ir->c[half] = 64;
+                ir->b2[half] = 0;
+                ir_insert_before(ir, block, place, half);
+                place++;
+                u32 sum = ir_value_new(ir, IR_ADD, IR_64, block);
+                ir->a[sum] = t;
+                ir->b[sum] = half;
+                ir_insert_before(ir, block, place, sum);
+                place++;
+                if (op == IR_DIVIDE) {
+                    if (shift > 1) {
+                        u32 sc = ir_constant_new(ir, IR_64, (i64)(shift - 1));
+                        ir->ops[v] = IR_SHIFT_RIGHT;
+                        ir->a[v] = sum;
+                        ir->b[v] = sc;
+                        ir->c[v] = 64;
+                        ir->b2[v] = 0;
+                    } else {
+                        replace(ir, v, sum);
+                    }
+                } else {
+                    q = sum;
+                    if (shift > 1) {
+                        u32 sc = ir_constant_new(ir, IR_64, (i64)(shift - 1));
+                        u32 qv = ir_value_new(ir, IR_SHIFT_RIGHT, IR_64, block);
+                        ir->a[qv] = sum;
+                        ir->b[qv] = sc;
+                        ir->c[qv] = 64;
+                        ir->b2[qv] = 0;
+                        ir_insert_before(ir, block, place, qv);
+                        place++;
+                        q = qv;
+                    }
+                    u32 dc = ir_constant_new(ir, IR_64, (i64)divisor);
+                    u32 prod = ir_value_new(ir, IR_MULTIPLY, IR_64, block);
+                    ir->a[prod] = q;
+                    ir->b[prod] = dc;
+                    ir_insert_before(ir, block, place, prod);
+                    ir->ops[v] = IR_SUBTRACT;
+                    ir->a[v] = a;
+                    ir->b[v] = prod;
+                    ir->c[v] = IR_NO_VALUE;
+                    ir->b2[v] = 0;
+                }
+            } else {
+                if (op == IR_DIVIDE) {
+                    if (shift > 0) {
+                        u32 sc = ir_constant_new(ir, IR_64, (i64)shift);
+                        ir->ops[v] = IR_SHIFT_RIGHT;
+                        ir->a[v] = t;
+                        ir->b[v] = sc;
+                        ir->c[v] = 64;
+                        ir->b2[v] = 0;
+                    } else {
+                        replace(ir, v, t);
+                    }
+                } else {
+                    if (shift > 0) {
+                        u32 sc = ir_constant_new(ir, IR_64, (i64)shift);
+                        u32 qv = ir_value_new(ir, IR_SHIFT_RIGHT, IR_64, block);
+                        ir->a[qv] = t;
+                        ir->b[qv] = sc;
+                        ir->c[qv] = 64;
+                        ir->b2[qv] = 0;
+                        ir_insert_before(ir, block, place, qv);
+                        place++;
+                        q = qv;
+                    }
+                    u32 dc = ir_constant_new(ir, IR_64, (i64)divisor);
+                    u32 prod = ir_value_new(ir, IR_MULTIPLY, IR_64, block);
+                    ir->a[prod] = q;
+                    ir->b[prod] = dc;
+                    ir_insert_before(ir, block, place, prod);
+                    ir->ops[v] = IR_SUBTRACT;
+                    ir->a[v] = a;
+                    ir->b[v] = prod;
+                    ir->c[v] = IR_NO_VALUE;
+                    ir->b2[v] = 0;
+                }
+            }
+            result = true;
+        }
     } else if (exact && is_signed && op == IR_DIVIDE && type == IR_64 && power < 63 && known_multiple_of_power(ir, a, power)) {
         u32 power_constant = ir_constant_new(ir, type, (i64)power);
         ir->ops[v] = IR_SHIFT_RIGHT;
@@ -183,7 +317,7 @@ static u32 convert_round_trip(Ir *ir, u32 v, u32 inner) {
         bool fits = false;
         if (bits != 0 && x < ir->count && ir->types[x] == ir->types[v] && ir->types[x] == IR_64) {
             u32 y = operand(ir, ir->b[x]);
-            if (ir->ops[x] == IR_SHIFT_RIGHT && ir->b2[x] == 0 && is_constant(ir, y)) {
+            if (ir->ops[x] == IR_SHIFT_RIGHT && (ir->b2[x] & 1) == 0 && is_constant(ir, y)) {
                 fits = (u64)ir->constants[y] >= 64 - bits && (u64)ir->constants[y] < 64;
             } else if (ir->ops[x] == IR_AND && is_constant(ir, y)) {
                 fits = ir->constants[y] >= 0 && (u64)ir->constants[y] <= ((u64)1 << bits) - 1;
@@ -198,7 +332,7 @@ static u32 convert_round_trip(Ir *ir, u32 v, u32 inner) {
 // logical shift right of x by the same k, or 0 when v is not that form.
 static i64 shift_pair_mask(Ir *ir, u32 v, u32 a, u32 b) {
     i64 result = 0;
-    bool left = ir->types[v] == IR_64 && is_constant(ir, b) && a < ir->count && ir->ops[a] == IR_SHIFT_RIGHT && ir->types[a] == IR_64 && ir->b2[a] == 0;
+    bool left = ir->types[v] == IR_64 && is_constant(ir, b) && a < ir->count && ir->ops[a] == IR_SHIFT_RIGHT && ir->types[a] == IR_64 && (ir->b2[a] & 1) == 0;
     u32 right = left ? operand(ir, ir->b[a]) : IR_NO_VALUE;
     if (left && is_constant(ir, right) && ir->constants[right] == ir->constants[b] && ir->constants[b] > 0 && ir->constants[b] < 64) {
         result = (i64)(~(u64)0 << ir->constants[b]);
@@ -214,7 +348,7 @@ static bool fold(Ir *ir) {
             u32 v = list->items[k];
             Ir_Op op = (Ir_Op)ir->ops[v];
             Ir_Type type = (Ir_Type)ir->types[v];
-            bool is_signed = ir->b2[v] != 0;
+            bool is_signed = (ir->b2[v] & 1) != 0;
             u32 a = (op == IR_CALL || op == IR_JUMP) ? IR_NO_VALUE : operand(ir, ir->a[v]);
             u32 b = (op == IR_BRANCH || op == IR_RESULT || op == IR_CALL || op == IR_RETURN || op == IR_JUMP) ? IR_NO_VALUE : operand(ir, ir->b[v]);
             bool floats = is_float(type) || (a != IR_NO_VALUE && is_float((Ir_Type)ir->types[a])) || (b != IR_NO_VALUE && is_float((Ir_Type)ir->types[b]));
@@ -348,6 +482,23 @@ static bool fold(Ir *ir) {
                 }
             } else if (op == IR_SELECT && is_constant(ir, a)) {
                 replace(ir, v, ir->constants[a] != 0 ? b : operand(ir, ir->c[v]));
+                changed = true;
+            } else if (op == IR_SELECT && b == operand(ir, ir->c[v]) && b < ir->count) {
+                replace(ir, v, b);
+                changed = true;
+            } else if (op == IR_SELECT && !floats && type != IR_V128 && a < ir->count &&
+                       ir->ops[a] >= IR_EQUAL && ir->ops[a] <= IR_GREATER_EQUAL &&
+                       is_constant(ir, b) && is_constant(ir, operand(ir, ir->c[v])) &&
+                       ir->constants[b] == 1 && ir->constants[operand(ir, ir->c[v])] == 0) {
+                if (ir->types[a] == (u8)type) {
+                    replace(ir, v, a);
+                } else {
+                    ir->ops[v] = IR_CONVERT;
+                    ir->a[v] = a;
+                    ir->b[v] = IR_NO_VALUE;
+                    ir->c[v] = IR_NO_VALUE;
+                    ir->b2[v] = 0;
+                }
                 changed = true;
             } else if (op == IR_BOUNDS && is_constant(ir, a) && is_constant(ir, b) && (u64)ir->constants[a] < (u64)ir->constants[b]) {
                 // A check that the constants prove.
@@ -750,14 +901,56 @@ static bool branches_convert(Ir *ir) {
             merge = ir->a[mt];
             if (ir->block_predecessors[merge].count > 2) shared_merge = true;
         }
-        if (shared_merge && condition < ir->count) {
-            bool from_load = ir->ops[condition] == IR_LOAD;
-            if (!from_load && ir->ops[condition] >= IR_EQUAL && ir->ops[condition] <= IR_GREATER_EQUAL) {
+        if (condition < ir->count) {
+            u32 cond_load = IR_NO_VALUE;
+            if (ir->ops[condition] == IR_LOAD) {
+                cond_load = condition;
+            } else if (ir->ops[condition] >= IR_EQUAL && ir->ops[condition] <= IR_GREATER_EQUAL) {
                 u32 ca = operand(ir, ir->a[condition]);
                 u32 cb = operand(ir, ir->b[condition]);
-                from_load = (ca < ir->count && ir->ops[ca] == IR_LOAD) || (cb < ir->count && ir->ops[cb] == IR_LOAD);
+                if (ca < ir->count && ir->ops[ca] == IR_LOAD) cond_load = ca;
+                else if (cb < ir->count && ir->ops[cb] == IR_LOAD) cond_load = cb;
             }
-            if (from_load) continue;
+            if (cond_load != IR_NO_VALUE) {
+                if (shared_merge) continue;
+                // Do not if-convert a load-dependent branch that feeds back into
+                // the address of the load across a loop back-edge: a cmov puts the
+                // L1 load latency into the loop-carried dependency cycle.
+                bool load_cycle = false;
+                u32 check_bb = join;
+                for (u32 hop = 0; hop < 3 && !load_cycle; hop++) {
+                    U32_Array *jl = &ir->block_instructions[check_bb];
+                    for (u32 pk = 0; pk < jl->count && ir->ops[jl->items[pk]] == IR_PHI && !load_cycle; pk++) {
+                        u32 phi = jl->items[pk];
+                        // Check if cond_load's address depends on phi (directly or via 1-2 arithmetic ops).
+                        u32 addr = operand(ir, ir->a[cond_load]);
+                        u32 idx = ir->c[cond_load] != IR_NO_VALUE ? operand(ir, ir->c[cond_load]) : IR_NO_VALUE;
+                        u32 probes[2] = {addr, idx};
+                        for (u32 pi = 0; pi < 2 && !load_cycle; pi++) {
+                            u32 cur = probes[pi];
+                            for (u32 step = 0; step < 3 && cur < ir->count && !load_cycle; step++) {
+                                if (cur == phi) {
+                                    load_cycle = true;
+                                } else if (ir->ops[cur] == IR_ADD || ir->ops[cur] == IR_SUBTRACT || ir->ops[cur] == IR_MULTIPLY ||
+                                           ir->ops[cur] == IR_SHIFT_LEFT || ir->ops[cur] == IR_CONVERT) {
+                                    u32 pa = operand(ir, ir->a[cur]);
+                                    u32 pb = (ir->ops[cur] == IR_CONVERT) ? IR_NO_VALUE : operand(ir, ir->b[cur]);
+                                    if (pa == phi || pb == phi) load_cycle = true;
+                                    else cur = pa;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!load_cycle && jl->count > 0 && ir->ops[jl->items[jl->count - 1]] == IR_JUMP) {
+                        check_bb = ir->a[jl->items[jl->count - 1]];
+                    } else {
+                        break;
+                    }
+                }
+                if (load_cycle) continue;
+            }
         }
         // The block that enters the join on each side.
         u32 from[2] = {arms[0] ? sides[0] : block, arms[1] ? sides[1] : block};
@@ -1557,6 +1750,586 @@ static void copies_split(Ir *ir, Arena *scratch) {
     temp_end(shapes_temp);
 }
 
+static bool block_is_predecessor(Ir *ir, u32 block, u32 pred) {
+    U32_Array *preds = &ir->block_predecessors[block];
+    bool found = false;
+    for (u32 i = 0; i < preds->count && !found; i++) {
+        if (preds->items[i] == pred) found = true;
+    }
+    return found;
+}
+
+static bool phi_operands_match(Ir *ir, u32 target, u32 pred_a, u32 pred_b) {
+    u32 pcount = ir->block_predecessors[target].count;
+    u32 idx_a = predecessor_index(ir, target, pred_a);
+    u32 idx_b = predecessor_index(ir, target, pred_b);
+    bool match = idx_a < pcount && idx_b < pcount;
+    U32_Array *list = &ir->block_instructions[target];
+    for (u32 k = 0; match && k < list->count && ir->ops[list->items[k]] == IR_PHI; k++) {
+        u32 phi = list->items[k];
+        u32 va = operand(ir, ir->extra.items[ir->c[phi] + 1 + idx_a]);
+        u32 vb = operand(ir, ir->extra.items[ir->c[phi] + 1 + idx_b]);
+        bool same = va == vb;
+        if (!same && is_constant(ir, va) && is_constant(ir, vb)) {
+            same = ir->types[va] == ir->types[vb] && ir->constants[va] == ir->constants[vb];
+        }
+        if (!same) match = false;
+    }
+    return match;
+}
+
+// Parse a single integer comparison `x <op> c` (canonicalizing `c <op> x`).
+static bool parse_const_cmp(Ir *ir, u32 cmp, u32 *x_out, Ir_Op *op_out, i64 *c_out, bool *signed_out) {
+    bool ok = false;
+    Ir_Op op = (Ir_Op)ir->ops[cmp];
+    if (op >= IR_EQUAL && op <= IR_GREATER_EQUAL) {
+        u32 a = operand(ir, ir->a[cmp]);
+        u32 b = operand(ir, ir->b[cmp]);
+        if (a < ir->count && b < ir->count && !is_float((Ir_Type)ir->types[a]) && ir->types[a] != IR_V128) {
+            if (!is_constant(ir, a) && is_constant(ir, b)) {
+                *x_out = a;
+                *op_out = op;
+                *c_out = ir->constants[b];
+                *signed_out = (ir->b2[cmp] & 1) != 0;
+                ok = true;
+            } else if (is_constant(ir, a) && !is_constant(ir, b)) {
+                Ir_Op flipped = op == IR_LESS ? IR_GREATER : op == IR_LESS_EQUAL ? IR_GREATER_EQUAL :
+                                op == IR_GREATER ? IR_LESS : op == IR_GREATER_EQUAL ? IR_LESS_EQUAL : op;
+                *x_out = b;
+                *op_out = flipped;
+                *c_out = ir->constants[a];
+                *signed_out = (ir->b2[cmp] & 1) != 0;
+                ok = true;
+            }
+        }
+    }
+    return ok;
+}
+
+// Whether block B is a pure continuation test (sole pred A, only cmp + branch on x vs const).
+static bool continuation_test_block(Ir *ir, u32 block, u32 expected_pred, u32 expected_x, const u32 *use_counts,
+                                    u32 *cmp_out, Ir_Op *op_out, i64 *c_out, bool *signed_out, u32 *true_out, u32 *false_out) {
+    bool ok = false;
+    if (block != 0 && block < ir->block_count && ir->block_predecessors[block].count == 1 &&
+        ir->block_predecessors[block].items[0] == expected_pred) {
+        U32_Array *list = &ir->block_instructions[block];
+        u32 cmp = IR_NO_VALUE;
+        u32 br = IR_NO_VALUE;
+        bool clean = true;
+        for (u32 k = 0; k < list->count && clean; k++) {
+            u32 w = list->items[k];
+            Ir_Op wop = (Ir_Op)ir->ops[w];
+            if (wop == IR_NOP || wop == IR_CONSTANT) continue;
+            if (cmp == IR_NO_VALUE && wop >= IR_EQUAL && wop <= IR_GREATER_EQUAL) {
+                cmp = w;
+            } else if (cmp != IR_NO_VALUE && br == IR_NO_VALUE && wop == IR_BRANCH && operand(ir, ir->a[w]) == cmp) {
+                br = w;
+            } else {
+                clean = false;
+            }
+        }
+        if (clean && cmp != IR_NO_VALUE && br != IR_NO_VALUE && use_counts[cmp] == 1 &&
+            ir->b[br] != ir->c[br] && ir->b[br] != block && ir->c[br] != block) {
+            u32 x = IR_NO_VALUE;
+            if (parse_const_cmp(ir, cmp, &x, op_out, c_out, signed_out) && x == expected_x) {
+                *cmp_out = cmp;
+                *true_out = ir->b[br];
+                *false_out = ir->c[br];
+                ok = true;
+            }
+        }
+    }
+    return ok;
+}
+
+static bool bound_extract(Ir_Op op, i64 c, bool is_signed, bool *is_lower, i64 *bound) {
+    bool ok = false;
+    i64 i64_min = (i64)((u64)1 << 63);
+    i64 i64_max = (i64)(((u64)1 << 63) - 1);
+    if (op == IR_GREATER_EQUAL) {
+        *is_lower = true;
+        *bound = c;
+        ok = true;
+    } else if (op == IR_GREATER) {
+        if ((is_signed && c < i64_max) || (!is_signed && (u64)c < ~(u64)0)) {
+            *is_lower = true;
+            *bound = (i64)((u64)c + 1);
+            ok = true;
+        }
+    } else if (op == IR_LESS_EQUAL) {
+        *is_lower = false;
+        *bound = c;
+        ok = true;
+    } else if (op == IR_LESS) {
+        if ((is_signed && c > i64_min) || (!is_signed && (u64)c > 0)) {
+            *is_lower = false;
+            *bound = (i64)((u64)c - 1);
+            ok = true;
+        }
+    }
+    return ok;
+}
+
+// Replace predecessor old_pred with new_pred in target's predecessor list.
+static void pred_replace(Ir *ir, u32 target, u32 old_pred, u32 new_pred) {
+    U32_Array *preds = &ir->block_predecessors[target];
+    for (u32 i = 0; i < preds->count; i++) {
+        if (preds->items[i] == old_pred) {
+            preds->items[i] = new_pred;
+            break;
+        }
+    }
+}
+
+// Add new_pred to target's predecessor list, duplicating copy_from's phi operands.
+static void pred_duplicate(Ir *ir, u32 target, u32 copy_from, u32 new_pred) {
+    u32 pcount = ir->block_predecessors[target].count;
+    u32 idx = predecessor_index(ir, target, copy_from);
+    if (idx < pcount) {
+        u32_array_push(ir->arena, &ir->block_predecessors[target], new_pred);
+        U32_Array *list = &ir->block_instructions[target];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 phi = list->items[k];
+            if (ir->ops[phi] != IR_PHI) continue;
+            u32 old_c = ir->c[phi];
+            u32 old_n = ir->extra.items[old_c];
+            u32 new_c = ir->extra.count;
+            u32_array_push(ir->arena, &ir->extra, old_n + 1);
+            for (u32 o = 0; o < old_n; o++) {
+                u32 opnd = ir->extra.items[old_c + 1 + o];
+                u32_array_push(ir->arena, &ir->extra, opnd);
+            }
+            u32 dup = ir->extra.items[old_c + 1 + idx];
+            u32_array_push(ir->arena, &ir->extra, dup);
+            ir->c[phi] = new_c;
+        }
+    }
+}
+
+// Fold multi-block constant comparisons on one integer value:
+// 1. Small-span equality chains (k >= 3, span < 64) -> range check + bitmask shift.
+// 2. 1-bit-difference equality pairs (`x == c1 || x == c2`) -> `(x | diff) == (c1 | diff)`.
+// 3. Contiguous range tests (`x >= lo && x <= hi`, `x < lo || x > hi`) -> `u64(x - lo) <= (hi - lo)`.
+static bool branches_fold_tests(Ir *ir, Arena *scratch) {
+    bool changed = false;
+    u32 *use_counts = ARENA_PUSH_ARRAY(scratch, u32, ir->count + 1);
+    for (u32 b = 0; b < ir->block_count; b++) {
+        U32_Array *list = &ir->block_instructions[b];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 w = list->items[k];
+            IR_FOR_EACH_OPERAND(ir, w, opnd, {
+                u32 r = operand(ir, opnd);
+                if (r < ir->count) use_counts[r]++;
+            });
+        }
+    }
+    for (u32 b = 0; b < ir->block_count; b++) {
+        u32 br1 = terminator(ir, b);
+        if (br1 == IR_NO_VALUE || ir->ops[br1] != IR_BRANCH || ir->b[br1] == ir->c[br1]) continue;
+        u32 cmp1 = operand(ir, ir->a[br1]);
+        if (cmp1 >= ir->count || ir->blocks[cmp1] != b || use_counts[cmp1] != 1) continue;
+        u32 x = IR_NO_VALUE;
+        Ir_Op op1 = IR_NOP;
+        i64 c1 = 0;
+        bool s1 = false;
+        if (!parse_const_cmp(ir, cmp1, &x, &op1, &c1, &s1)) continue;
+        u32 t1 = ir->b[br1];
+        u32 f1 = ir->c[br1];
+
+        // Case 1: Equality chain `x == c0 || x == c1 || ...` (k >= 3, span < 64) to same yes_bb.
+        if (op1 == IR_EQUAL) {
+            u32 chain_blocks[32];
+            i64 chain_vals[32];
+            u32 chain_count = 1;
+            chain_blocks[0] = b;
+            chain_vals[0] = c1;
+            u32 yes_bb = t1;
+            u32 cur = f1;
+            u32 no_bb = f1;
+            while (chain_count < 32) {
+                u32 cmp_n = IR_NO_VALUE;
+                Ir_Op op_n = IR_NOP;
+                i64 c_n = 0;
+                bool s_n = false;
+                u32 tn = 0, fn = 0;
+                if (!continuation_test_block(ir, cur, chain_blocks[chain_count - 1], x, use_counts,
+                                             &cmp_n, &op_n, &c_n, &s_n, &tn, &fn)) break;
+                if (op_n != IR_EQUAL || tn != yes_bb || fn == yes_bb) break;
+                if (!phi_operands_match(ir, yes_bb, b, cur)) break;
+                chain_blocks[chain_count] = cur;
+                chain_vals[chain_count] = c_n;
+                chain_count++;
+                no_bb = fn;
+                cur = fn;
+            }
+            if (chain_count >= 3 && no_bb != yes_bb && !block_is_predecessor(ir, no_bb, b) &&
+                !block_is_predecessor(ir, no_bb, chain_blocks[1])) {
+                bool valid_span = true;
+                i64 min_v = chain_vals[0];
+                i64 max_v = chain_vals[0];
+                for (u32 ci = 1; ci < chain_count; ci++) {
+                    if (chain_vals[ci] < min_v) min_v = chain_vals[ci];
+                    if (chain_vals[ci] > max_v) max_v = chain_vals[ci];
+                }
+                u64 raw_span = (u64)max_v - (u64)min_v;
+                if (raw_span >= 64) valid_span = false;
+                i64 base = (min_v >= 0 && max_v < 64) ? 0 : min_v;
+                u64 span = (u64)max_v - (u64)base;
+                if (span >= 64 || base < (i64)-2147483647 || base > (i64)2147483647) valid_span = false;
+                if (valid_span) {
+                    u64 mask = 0;
+                    for (u32 ci = 0; ci < chain_count; ci++) {
+                        mask |= (u64)1 << ((u64)chain_vals[ci] - (u64)base);
+                    }
+                    u32 mask_bb = chain_blocks[1];
+                    u32 last_bb = chain_blocks[chain_count - 1];
+                    // Rewrite b: range check `u64(x - base) <= span ? mask_bb : no_bb`.
+                    // When base == 0 and x is already unsigned, compare x directly so we
+                    // do not create a second wide register live across the loop.
+                    Ir_Type xtype = (Ir_Type)ir->types[x];
+                    bool x_unsigned = xtype == IR_U8 || xtype == IR_U16 || xtype == IR_U32 || xtype == IR_64;
+                    u32 br1_pos = ir->block_instructions[b].count - 1;
+                    u32 shifted = x;
+                    Ir_Type cmp_type = xtype;
+                    if (base != 0 || !x_unsigned) {
+                        u32 wide_x = x;
+                        if (xtype != IR_64) {
+                            u32 conv = value_append(ir, IR_CONVERT, IR_64, b);
+                            ir->a[conv] = x;
+                            ir_insert_before(ir, b, br1_pos, conv);
+                            br1_pos++;
+                            wide_x = conv;
+                        }
+                        shifted = wide_x;
+                        if (base != 0) {
+                            u32 base_c = ir_constant_new(ir, IR_64, base);
+                            u32 sub = value_append(ir, IR_SUBTRACT, IR_64, b);
+                            ir->a[sub] = wide_x;
+                            ir->b[sub] = base_c;
+                            ir_insert_before(ir, b, br1_pos, sub);
+                            br1_pos++;
+                            shifted = sub;
+                        }
+                        cmp_type = IR_64;
+                    }
+                    u32 span_c = ir_constant_new(ir, cmp_type, (i64)span);
+                    u32 in_range = value_append(ir, IR_LESS_EQUAL, IR_U8, b);
+                    ir->a[in_range] = shifted;
+                    ir->b[in_range] = span_c;
+                    ir->b2[in_range] = 0; // unsigned
+                    ir_insert_before(ir, b, br1_pos, in_range);
+                    ir->a[br1] = in_range;
+                    ir->b[br1] = mask_bb;
+                    ir->c[br1] = no_bb;
+                    ir->ops[cmp1] = IR_NOP;
+                    // Update CFG edges: drop b, b2..last from yes_bb; wire b and mask_bb to no_bb.
+                    edge_remove(ir, b, yes_bb);
+                    for (u32 ci = 2; ci < chain_count; ci++) {
+                        edge_remove(ir, chain_blocks[ci], yes_bb);
+                    }
+                    pred_replace(ir, no_bb, last_bb, b);
+                    pred_duplicate(ir, no_bb, b, mask_bb);
+                    // Rewrite mask_bb: `((mask >> shifted) & 1) != 0 ? yes_bb : no_bb`.
+                    U32_Array *mlist = &ir->block_instructions[mask_bb];
+                    for (u32 mk = 0; mk < mlist->count; mk++) ir->ops[mlist->items[mk]] = IR_NOP;
+                    mlist->count = 0;
+                    u32 shift_amt = shifted;
+                    if (ir->types[shift_amt] != IR_64) {
+                        u32 sconv = value_append(ir, IR_CONVERT, IR_64, mask_bb);
+                        ir->a[sconv] = shift_amt;
+                        u32_array_push(ir->arena, &ir->block_instructions[mask_bb], sconv);
+                        shift_amt = sconv;
+                    }
+                    u32 mask_c = ir_constant_new(ir, IR_64, (i64)mask);
+                    u32 sh = value_append(ir, IR_SHIFT_RIGHT, IR_64, mask_bb);
+                    ir->a[sh] = mask_c;
+                    ir->b[sh] = shift_amt;
+                    ir->c[sh] = 64;
+                    ir->b2[sh] = 2; // SHIFT_IN_RANGE (shifted <= span < 64)
+                    u32_array_push(ir->arena, &ir->block_instructions[mask_bb], sh);
+                    u32 one_c = ir_constant_new(ir, IR_64, 1);
+                    u32 bit = value_append(ir, IR_AND, IR_64, mask_bb);
+                    ir->a[bit] = sh;
+                    ir->b[bit] = one_c;
+                    u32_array_push(ir->arena, &ir->block_instructions[mask_bb], bit);
+                    u32 zero_c = ir_constant_new(ir, IR_64, 0);
+                    u32 cond = value_append(ir, IR_NOT_EQUAL, IR_U8, mask_bb);
+                    ir->a[cond] = bit;
+                    ir->b[cond] = zero_c;
+                    u32_array_push(ir->arena, &ir->block_instructions[mask_bb], cond);
+                    u32 mbr = value_append(ir, IR_BRANCH, IR_VOID, mask_bb);
+                    ir->a[mbr] = cond;
+                    ir->b[mbr] = yes_bb;
+                    ir->c[mbr] = no_bb;
+                    u32_array_push(ir->arena, &ir->block_instructions[mask_bb], mbr);
+                    // Clear dead chain blocks b2..last.
+                    for (u32 ci = 2; ci < chain_count; ci++) {
+                        U32_Array *dead = &ir->block_instructions[chain_blocks[ci]];
+                        for (u32 dk = 0; dk < dead->count; dk++) ir->ops[dead->items[dk]] = IR_NOP;
+                        dead->count = 0;
+                        ir->block_predecessors[chain_blocks[ci]].count = 0;
+                    }
+                    changed = true;
+                    break;
+                }
+            }
+        }
+
+        // Check 2-block patterns (A -> B):
+        // Either A's true edge goes to B (&&), or A's false edge goes to B (||).
+        for (u32 side = 0; side < 2 && !changed; side++) {
+            u32 next_bb = side == 0 ? f1 : t1;
+            u32 common_bb = side == 0 ? t1 : f1;
+            u32 cmp2 = IR_NO_VALUE;
+            Ir_Op op2 = IR_NOP;
+            i64 c2 = 0;
+            bool s2 = false;
+            u32 t2 = 0, f2 = 0;
+            if (!continuation_test_block(ir, next_bb, b, x, use_counts, &cmp2, &op2, &c2, &s2, &t2, &f2)) continue;
+            if (t2 != common_bb && f2 != common_bb) continue;
+            u32 other_bb = t2 == common_bb ? f2 : t2;
+            if (other_bb == common_bb || block_is_predecessor(ir, other_bb, b)) continue;
+            if (!phi_operands_match(ir, common_bb, b, next_bb)) continue;
+
+            // Case 2: 1-bit-difference equality pair: `(x == c1) || (x == c2)` (or `!= && !=`).
+            bool is_or_eq = side == 0 && op1 == IR_EQUAL && op2 == IR_EQUAL && t2 == common_bb;
+            bool is_and_ne = side == 1 && op1 == IR_NOT_EQUAL && op2 == IR_NOT_EQUAL && f2 == common_bb;
+            if (is_or_eq || is_and_ne) {
+                u64 diff = (u64)c1 ^ (u64)c2;
+                if (diff != 0 && (diff & (diff - 1)) == 0 && diff <= 0x7FFFFFFFULL) {
+                    u64 merged = (u64)c1 | diff;
+                    if ((i64)merged >= (i64)-2147483647 - 1 && (i64)merged <= (i64)2147483647) {
+                        Ir_Type xtype = (Ir_Type)ir->types[x];
+                        u32 br1_pos = ir->block_instructions[b].count - 1;
+                        u32 diff_c = ir_constant_new(ir, xtype, (i64)diff);
+                        u32 masked = value_append(ir, IR_OR, xtype, b);
+                        ir->a[masked] = x;
+                        ir->b[masked] = diff_c;
+                        ir_insert_before(ir, b, br1_pos, masked);
+                        br1_pos++;
+                        u32 target_c = ir_constant_new(ir, xtype, (i64)merged);
+                        u32 cmp_new = value_append(ir, is_or_eq ? IR_EQUAL : IR_NOT_EQUAL, IR_U8, b);
+                        ir->a[cmp_new] = masked;
+                        ir->b[cmp_new] = target_c;
+                        ir->b2[cmp_new] = 0;
+                        ir_insert_before(ir, b, br1_pos, cmp_new);
+                        ir->a[br1] = cmp_new;
+                        ir->b[br1] = is_or_eq ? common_bb : other_bb;
+                        ir->c[br1] = is_or_eq ? other_bb : common_bb;
+                        ir->ops[cmp1] = IR_NOP;
+                        edge_remove(ir, next_bb, common_bb);
+                        pred_replace(ir, other_bb, next_bb, b);
+                        U32_Array *dead = &ir->block_instructions[next_bb];
+                        for (u32 dk = 0; dk < dead->count; dk++) ir->ops[dead->items[dk]] = IR_NOP;
+                        dead->count = 0;
+                        ir->block_predecessors[next_bb].count = 0;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+
+            // Case 3: Contiguous range test `x >= lo && x <= hi` or `x < lo || x > hi`.
+            if (s1 == s2 && op1 >= IR_LESS && op1 <= IR_GREATER_EQUAL && op2 >= IR_LESS && op2 <= IR_GREATER_EQUAL) {
+                // Normalize both tests to the condition that reaches the "inside" target:
+                // - If side == 1 (A true -> B), B runs when cmp1 is TRUE; if t2 == other_bb (&&), inside is other_bb when cmp1 && cmp2.
+                // - If side == 0 (A false -> B), B runs when cmp1 is FALSE; if f2 == other_bb (||), inside is other_bb when !cmp1 && !cmp2.
+                bool want_and = (side == 1 && f2 == common_bb);
+                bool want_or = (side == 0 && t2 == common_bb);
+                if (want_and || want_or) {
+                    Ir_Op eff1 = want_and ? op1 : (op1 == IR_LESS ? IR_GREATER_EQUAL : op1 == IR_LESS_EQUAL ? IR_GREATER :
+                                                   op1 == IR_GREATER ? IR_LESS_EQUAL : IR_LESS);
+                    Ir_Op eff2 = want_and ? op2 : (op2 == IR_LESS ? IR_GREATER_EQUAL : op2 == IR_LESS_EQUAL ? IR_GREATER :
+                                                   op2 == IR_GREATER ? IR_LESS_EQUAL : IR_LESS);
+                    bool lo1 = false, lo2 = false;
+                    i64 b1 = 0, b2 = 0;
+                    if (bound_extract(eff1, c1, s1, &lo1, &b1) && bound_extract(eff2, c2, s1, &lo2, &b2) && lo1 != lo2) {
+                        i64 lo = lo1 ? b1 : b2;
+                        i64 hi = lo1 ? b2 : b1;
+                        bool ordered = s1 ? (lo <= hi) : ((u64)lo <= (u64)hi);
+                        u64 span = (u64)hi - (u64)lo;
+                        if (ordered && span <= 0x7FFFFFFFULL && lo >= (i64)-2147483647 && lo <= (i64)2147483647) {
+                            u32 inside_bb = other_bb;
+                            u32 outside_bb = common_bb;
+                            u32 br1_pos = ir->block_instructions[b].count - 1;
+                            u32 wide_x = x;
+                            if (ir->types[x] != IR_64) {
+                                u32 conv = value_append(ir, IR_CONVERT, IR_64, b);
+                                ir->a[conv] = x;
+                                ir_insert_before(ir, b, br1_pos, conv);
+                                br1_pos++;
+                                wide_x = conv;
+                            }
+                            u32 shifted = wide_x;
+                            if (lo != 0) {
+                                u32 lo_c = ir_constant_new(ir, IR_64, lo);
+                                u32 sub = value_append(ir, IR_SUBTRACT, IR_64, b);
+                                ir->a[sub] = wide_x;
+                                ir->b[sub] = lo_c;
+                                ir_insert_before(ir, b, br1_pos, sub);
+                                br1_pos++;
+                                shifted = sub;
+                            }
+                            u32 span_c = ir_constant_new(ir, IR_64, (i64)span);
+                            u32 cmp_new = value_append(ir, want_and ? IR_LESS_EQUAL : IR_GREATER, IR_U8, b);
+                            ir->a[cmp_new] = shifted;
+                            ir->b[cmp_new] = span_c;
+                            ir->b2[cmp_new] = 0; // unsigned
+                            ir_insert_before(ir, b, br1_pos, cmp_new);
+                            ir->a[br1] = cmp_new;
+                            ir->b[br1] = want_and ? inside_bb : outside_bb;
+                            ir->c[br1] = want_and ? outside_bb : inside_bb;
+                            ir->ops[cmp1] = IR_NOP;
+                            edge_remove(ir, next_bb, outside_bb);
+                            pred_replace(ir, inside_bb, next_bb, b);
+                            U32_Array *dead = &ir->block_instructions[next_bb];
+                            for (u32 dk = 0; dk < dead->count; dk++) ir->ops[dead->items[dk]] = IR_NOP;
+                            dead->count = 0;
+                            ir->block_predecessors[next_bb].count = 0;
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return changed;
+}
+
+// Collapse empty phi-only jump blocks into their jump target (e.g., cascading
+// if/else-if joins feeding a loop header) to eliminate trampoline moves and
+// enable back-edge test inversion.
+void phi_blocks_collapse(Ir *ir) {
+    if (ir->block_count <= 2) return;
+    Temp scratch = scratch_begin(&ir->arena, 1);
+    bool changed = true;
+    for (u32 round = 0; round < 16 && changed; round++) {
+        changed = false;
+        u32 blocks = ir->block_count;
+        u32 *jump_target = ARENA_PUSH_ARRAY(scratch.arena, u32, blocks + 1);
+        for (u32 b = 0; b < blocks; b++) jump_target[b] = NO_BLOCK;
+        for (u32 b = 1; b < blocks; b++) {
+            U32_Array *preds = &ir->block_predecessors[b];
+            U32_Array *list = &ir->block_instructions[b];
+            if (preds->count == 0 || list->count < 2) continue;
+            u32 last = list->items[list->count - 1];
+            if (ir->ops[last] != IR_JUMP) continue;
+            u32 target = ir->a[last];
+            if (target == b || target == 0 || target >= blocks) continue;
+            bool phis_only = true;
+            u32 phi_count = 0;
+            for (u32 k = 0; k + 1 < list->count && phis_only; k++) {
+                Ir_Op op = (Ir_Op)ir->ops[list->items[k]];
+                if (op == IR_PHI) phi_count++;
+                else if (op != IR_NOP) phis_only = false;
+            }
+            if (phis_only && phi_count > 0) jump_target[b] = target;
+        }
+        // Check that every phi of a candidate block M is only read by phis of
+        // M's jump target at M's predecessor slot.
+        u8 *bad_block = ARENA_PUSH_ARRAY(scratch.arena, u8, blocks + 1);
+        for (u32 b = 0; b < blocks; b++) {
+            U32_Array *list = &ir->block_instructions[b];
+            for (u32 k = 0; k < list->count; k++) {
+                u32 w = list->items[k];
+                if (ir->ops[w] == IR_PHI) {
+                    u32 ops = ir->c[w];
+                    u32 cnt = ir->extra.items[ops];
+                    U32_Array *preds = &ir->block_predecessors[b];
+                    for (u32 o = 0; o < cnt; o++) {
+                        u32 x = operand(ir, ir->extra.items[ops + 1 + o]);
+                        if (x < ir->count && ir->ops[x] == IR_PHI) {
+                            u32 xb = ir->blocks[x];
+                            if (xb < blocks && jump_target[xb] != NO_BLOCK) {
+                                if (jump_target[xb] != b || o >= preds->count || preds->items[o] != xb) {
+                                    bad_block[xb] = 1;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    IR_FOR_EACH_OPERAND(ir, w, opnd, {
+                        u32 x = operand(ir, opnd);
+                        if (x < ir->count && ir->ops[x] == IR_PHI) {
+                            u32 xb = ir->blocks[x];
+                            if (xb < blocks && jump_target[xb] != NO_BLOCK) bad_block[xb] = 1;
+                        }
+                    });
+                }
+            }
+        }
+        for (u32 m = 1; m < blocks && !changed; m++) {
+            u32 target = jump_target[m];
+            if (target == NO_BLOCK || bad_block[m]) continue;
+            U32_Array *mpreds = &ir->block_predecessors[m];
+            U32_Array *tpreds = &ir->block_predecessors[target];
+            if (tpreds->count - 1 + mpreds->count > 64) continue;
+            u32 m_idx = predecessor_index(ir, target, m);
+            if (m_idx == IR_NO_VALUE) continue;
+            bool ok = true;
+            for (u32 i = 0; i < mpreds->count && ok; i++) {
+                u32 p = mpreds->items[i];
+                if (p == m || block_is_predecessor(ir, target, p)) ok = false;
+                for (u32 j = 0; j < i && ok; j++) {
+                    if (mpreds->items[j] == p) ok = false;
+                }
+            }
+            if (!ok) continue;
+            // Rebuild target's predecessor list with m replaced by m's predecessors.
+            u32 old_tcount = tpreds->count;
+            u32 mcount = mpreds->count;
+            u32 *old_tpreds = ARENA_PUSH_ARRAY(scratch.arena, u32, old_tcount + 1);
+            for (u32 i = 0; i < old_tcount; i++) old_tpreds[i] = tpreds->items[i];
+            tpreds->count = 0;
+            for (u32 i = 0; i < m_idx; i++) u32_array_push(ir->arena, tpreds, old_tpreds[i]);
+            for (u32 i = 0; i < mcount; i++) u32_array_push(ir->arena, tpreds, mpreds->items[i]);
+            for (u32 i = m_idx + 1; i < old_tcount; i++) u32_array_push(ir->arena, tpreds, old_tpreds[i]);
+            // Rebuild each phi of target, expanding m's slot.
+            U32_Array *tlist = &ir->block_instructions[target];
+            for (u32 k = 0; k < tlist->count; k++) {
+                u32 q = tlist->items[k];
+                if (ir->ops[q] != IR_PHI) continue;
+                u32 old_c = ir->c[q];
+                u32 val = operand(ir, ir->extra.items[old_c + 1 + m_idx]);
+                bool from_m = val < ir->count && ir->ops[val] == IR_PHI && ir->blocks[val] == m;
+                u32 new_c = ir->extra.count;
+                u32_array_push(ir->arena, &ir->extra, old_tcount - 1 + mcount);
+                for (u32 i = 0; i < m_idx; i++) {
+                    u32_array_push(ir->arena, &ir->extra, ir->extra.items[old_c + 1 + i]);
+                }
+                for (u32 i = 0; i < mcount; i++) {
+                    u32 expanded = from_m ? ir->extra.items[ir->c[val] + 1 + i] : val;
+                    u32_array_push(ir->arena, &ir->extra, expanded);
+                }
+                for (u32 i = m_idx + 1; i < old_tcount; i++) {
+                    u32_array_push(ir->arena, &ir->extra, ir->extra.items[old_c + 1 + i]);
+                }
+                ir->c[q] = new_c;
+            }
+            // Redirect each predecessor of m straight to target.
+            for (u32 i = 0; i < mcount; i++) {
+                u32 p = mpreds->items[i];
+                u32 pterm = terminator(ir, p);
+                if (pterm == IR_NO_VALUE) continue;
+                if (ir->ops[pterm] == IR_JUMP && ir->a[pterm] == m) {
+                    ir->a[pterm] = target;
+                } else if (ir->ops[pterm] == IR_BRANCH) {
+                    if (ir->b[pterm] == m) ir->b[pterm] = target;
+                    if (ir->c[pterm] == m) ir->c[pterm] = target;
+                }
+            }
+            // Clear m.
+            U32_Array *mlist = &ir->block_instructions[m];
+            for (u32 k = 0; k < mlist->count; k++) ir->ops[mlist->items[k]] = IR_NOP;
+            mlist->count = 0;
+            mpreds->count = 0;
+            changed = true;
+        }
+    }
+    scratch_end(scratch);
+}
+
 static void scalar_replace(Ir *ir, Arena *scratch) {
     copy_forward(ir, scratch);
     zeros_fold(ir);
@@ -1589,6 +2362,11 @@ static void optimize_rounds(Ir *ir, bool convert) {
         ir_nops_remove(ir);
         if (branches_thread(ir)) changed = true;
         ir_nops_remove(ir);
+        if (convert && branches_fold_tests(ir, scratch.arena)) {
+            unreachable_remove(ir, scratch.arena);
+            ir_nops_remove(ir);
+            changed = true;
+        }
         // If-conversion waits for a round where nothing else changes (or the
         // last two rounds): the threading of a branch on a phi of constants
         // must see the branch first.
@@ -2487,9 +3265,11 @@ void values_number_with(Ir *ir, Program *program, const Ir_Cfg *cfg, const u8 *p
                 if (!numbered_op((Ir_Op)ir->ops[v]) && !pure[v]) continue;
                 u32 slot = numbering_hash(ir, v) & (capacity - 1);
                 u32 found = IR_NO_VALUE;
+                bool is_cmp = ir->ops[v] >= IR_EQUAL && ir->ops[v] <= IR_GREATER_EQUAL;
                 while (slots[slot] != 0 && found == IR_NO_VALUE) {
                     u32 w = slots[slot] - 1;
-                    if (ir->ops[w] != IR_NOP && numbering_equal(ir, v, w) && ir_cfg_dominates(cfg, ir->blocks[w], block)) found = w;
+                    if (ir->ops[w] != IR_NOP && (!is_cmp || ir->blocks[w] == block) &&
+                        numbering_equal(ir, v, w) && ir_cfg_dominates(cfg, ir->blocks[w], block)) found = w;
                     slot = (slot + 1) & (capacity - 1);
                 }
                 if (found != IR_NO_VALUE) {
@@ -2676,6 +3456,495 @@ void invariants_hoist(Ir *ir, Program *program) {
     }
 }
 
+// Loop induction-variable strength reduction: turns `base + i * C` for a
+// non-SIB-scale constant C (not in {1, 2, 4, 8}) on a linear loop induction
+// variable `i` into a pointer phi stepped by `stride * C` at the latch.
+void ivs_strength_reduce_with(Ir *ir, const Ir_Cfg *cfg) {
+    if (cfg == NULL || cfg->loop_count == 0) return;
+    Temp scratch = scratch_begin(&ir->arena, 1);
+    bool any = false;
+    for (u32 l = cfg->loop_count; l > 0; l--) {
+        u32 loop = l - 1;
+        if (cfg->loop_outside_count[loop] != 1) continue;
+        u32 header = cfg->loop_headers[loop];
+        u32 outside = cfg->loop_outside[loop];
+        u32 out_term = terminator(ir, outside);
+        if (out_term == IR_NO_VALUE || ir->ops[out_term] != IR_JUMP || ir->a[out_term] != header) continue;
+        U32_Array *hpreds = &ir->block_predecessors[header];
+        if (hpreds->count != 2) continue;
+        u32 out_idx = hpreds->items[0] == outside ? 0 : (hpreds->items[1] == outside ? 1 : 2);
+        if (out_idx >= 2) continue;
+        u32 back_idx = 1 - out_idx;
+        u32 latch = hpreds->items[back_idx];
+        u32 latch_term = terminator(ir, latch);
+        if (latch_term == IR_NO_VALUE || !ir_cfg_in_loop(cfg, loop, latch)) continue;
+
+        // Find basic linear IVs in header: `i = phi(init, i + stride)`.
+        u32 iv_phis[8];
+        u32 iv_inits[8];
+        i64 iv_strides[8];
+        u32 iv_count = 0;
+        U32_Array *hlist = &ir->block_instructions[header];
+        for (u32 k = 0; k < hlist->count && ir->ops[hlist->items[k]] == IR_PHI && iv_count < 8; k++) {
+            u32 phi = hlist->items[k];
+            if (ir->types[phi] != IR_64) continue;
+            u32 init_v = operand(ir, ir->extra.items[ir->c[phi] + 1 + out_idx]);
+            u32 back_v = operand(ir, ir->extra.items[ir->c[phi] + 1 + back_idx]);
+            if (back_v >= ir->count || ir->ops[back_v] != IR_ADD || ir->types[back_v] != IR_64) continue;
+            u32 ba = operand(ir, ir->a[back_v]);
+            u32 bb = operand(ir, ir->b[back_v]);
+            if (ba == phi && is_constant(ir, bb) && ir->constants[bb] != 0) {
+                iv_phis[iv_count] = phi;
+                iv_inits[iv_count] = init_v;
+                iv_strides[iv_count] = ir->constants[bb];
+                iv_count++;
+            } else if (bb == phi && is_constant(ir, ba) && ir->constants[ba] != 0) {
+                iv_phis[iv_count] = phi;
+                iv_inits[iv_count] = init_v;
+                iv_strides[iv_count] = ir->constants[ba];
+                iv_count++;
+            }
+        }
+        if (iv_count == 0) continue;
+
+        // Count uses of each instruction in the procedure so we only reduce
+        // `mul` when it feeds `base + mul` cleanly.
+        u32 val_limit = ir->count;
+        u32 *mul_uses = ARENA_PUSH_ARRAY(scratch.arena, u32, val_limit + 1);
+        for (u32 b = 0; b < ir->block_count; b++) {
+            U32_Array *bl = &ir->block_instructions[b];
+            for (u32 k = 0; k < bl->count; k++) {
+                u32 w = bl->items[k];
+                IR_FOR_EACH_OPERAND(ir, w, opnd, {
+                    u32 r = operand(ir, opnd);
+                    if (r < val_limit) mul_uses[r]++;
+                });
+            }
+        }
+
+        u32 reduced = 0;
+        for (u32 j = 0; j < cfg->count && reduced < 2; j++) {
+            u32 block = cfg->order[j];
+            if (!ir_cfg_in_loop(cfg, loop, block)) continue;
+            U32_Array *bl = &ir->block_instructions[block];
+            for (u32 k = 0; k < bl->count && reduced < 2; k++) {
+                u32 addr = bl->items[k];
+                if (addr >= val_limit || ir->ops[addr] != IR_ADD || ir->types[addr] != IR_64) continue;
+                u32 aa = operand(ir, ir->a[addr]);
+                u32 ab = operand(ir, ir->b[addr]);
+                u32 mul = IR_NO_VALUE;
+                u32 base = IR_NO_VALUE;
+                if (aa < val_limit && ir->ops[aa] == IR_MULTIPLY && ir->types[aa] == IR_64 && mul_uses[aa] == 1) {
+                    mul = aa;
+                    base = ab;
+                } else if (ab < val_limit && ir->ops[ab] == IR_MULTIPLY && ir->types[ab] == IR_64 && mul_uses[ab] == 1) {
+                    mul = ab;
+                    base = aa;
+                }
+                if (mul == IR_NO_VALUE || base >= val_limit) continue;
+                bool base_inv = ir->ops[base] == IR_CONSTANT || ir->ops[base] == IR_SLOT ||
+                                ir->ops[base] == IR_DATA || ir->ops[base] == IR_PROCEDURE ||
+                                !ir_cfg_in_loop(cfg, loop, ir->blocks[base]);
+                if (!base_inv) continue;
+                u32 ma = operand(ir, ir->a[mul]);
+                u32 mb = operand(ir, ir->b[mul]);
+                u32 iv_idx = iv_count;
+                i64 factor = 0;
+                for (u32 ii = 0; ii < iv_count && iv_idx == iv_count; ii++) {
+                    if (ma == iv_phis[ii] && is_constant(ir, mb)) {
+                        iv_idx = ii;
+                        factor = ir->constants[mb];
+                    } else if (mb == iv_phis[ii] && is_constant(ir, ma)) {
+                        iv_idx = ii;
+                        factor = ir->constants[ma];
+                    }
+                }
+                if (iv_idx == iv_count) continue;
+                // Skip scales already folded into x86 SIB addressing (1, 2, 4, 8).
+                if (factor == 0 || factor == 1 || factor == 2 || factor == 4 || factor == 8) continue;
+                i64 step_delta = iv_strides[iv_idx] * factor;
+                if (step_delta < (i64)-2147483647 || step_delta > (i64)2147483647) continue;
+
+                // Build iv_init in preheader, iv phi in header, iv_next in latch.
+                u32 iv_init = base;
+                u32 init_v = iv_inits[iv_idx];
+                if (!(is_constant(ir, init_v) && ir->constants[init_v] == 0)) {
+                    u32 fc = ir_constant_new(ir, IR_64, factor);
+                    u32 off = ir_value_new(ir, IR_MULTIPLY, IR_64, outside);
+                    ir->a[off] = init_v;
+                    ir->b[off] = fc;
+                    ir_insert_before(ir, outside, ir->block_instructions[outside].count - 1, off);
+                    u32 sum = ir_value_new(ir, IR_ADD, IR_64, outside);
+                    ir->a[sum] = base;
+                    ir->b[sum] = off;
+                    ir_insert_before(ir, outside, ir->block_instructions[outside].count - 1, sum);
+                    iv_init = sum;
+                }
+                u32 iv = ir_value_new(ir, IR_PHI, IR_64, header);
+                u32 delta_c = ir_constant_new(ir, IR_64, step_delta);
+                u32 iv_next = ir_value_new(ir, IR_ADD, IR_64, latch);
+                ir->a[iv_next] = iv;
+                ir->b[iv_next] = delta_c;
+                ir_insert_before(ir, latch, ir->block_instructions[latch].count - 1, iv_next);
+                u32 extra_at = ir->extra.count;
+                u32_array_push(ir->arena, &ir->extra, 2);
+                u32_array_push(ir->arena, &ir->extra, out_idx == 0 ? iv_init : iv_next);
+                u32_array_push(ir->arena, &ir->extra, out_idx == 0 ? iv_next : iv_init);
+                ir->c[iv] = extra_at;
+                ir_insert_before(ir, header, 0, iv);
+                replace(ir, addr, iv);
+                ir->ops[mul] = IR_NOP;
+                bl = &ir->block_instructions[block];
+                reduced++;
+                any = true;
+            }
+        }
+    }
+    if (any) {
+        ir_nops_remove(ir);
+        ir_resolve_operands(ir);
+    }
+    scratch_end(scratch);
+}
+
+// Unsigned interval [lo, hi] for sound range analysis (lo > hi means empty/bottom).
+typedef struct Range {
+    u64 lo;
+    u64 hi;
+} Range;
+
+static u64 type_unsigned_max(Ir_Type type) {
+    u64 result = ~(u64)0;
+    if (type == IR_U8) result = 0xFFULL;
+    else if (type == IR_U16) result = 0xFFFFULL;
+    else if (type == IR_U32) result = 0xFFFFFFFFULL;
+    return result;
+}
+
+static void range_refine_cmp(Ir *ir, u32 cmp, bool taken, u32 var, const Range *ranges, Range *r) {
+    u32 x = IR_NO_VALUE;
+    Ir_Op op = IR_NOP;
+    i64 c = 0;
+    bool is_signed = false;
+    if (!parse_const_cmp(ir, cmp, &x, &op, &c, &is_signed)) return;
+    if (!taken) {
+        op = op == IR_EQUAL ? IR_NOT_EQUAL : op == IR_NOT_EQUAL ? IR_EQUAL :
+             op == IR_LESS ? IR_GREATER_EQUAL : op == IR_LESS_EQUAL ? IR_GREATER :
+             op == IR_GREATER ? IR_LESS_EQUAL : IR_LESS;
+    }
+    // For signed comparisons, only refine unsigned ranges when both the value and
+    // constant are non-negative (or c >= 0 for < / <= when r->hi <= INT64_MAX).
+    u64 i64_max = ((u64)1 << 63) - 1;
+    bool usable = !is_signed || (c >= 0 && r->hi <= i64_max);
+    if (!usable) return;
+    u64 uc = (u64)c;
+    if (x == var) {
+        if (op == IR_EQUAL) {
+            if (uc > r->lo) r->lo = uc;
+            if (uc < r->hi) r->hi = uc;
+        } else if (op == IR_LESS) {
+            if (uc == 0) { r->lo = 1; r->hi = 0; }
+            else if (uc - 1 < r->hi) r->hi = uc - 1;
+        } else if (op == IR_LESS_EQUAL) {
+            if (uc < r->hi) r->hi = uc;
+        } else if (op == IR_GREATER) {
+            if (uc == ~(u64)0) { r->lo = 1; r->hi = 0; }
+            else if (uc + 1 > r->lo) r->lo = uc + 1;
+        } else if (op == IR_GREATER_EQUAL) {
+            if (uc > r->lo) r->lo = uc;
+        }
+    } else if (!is_signed && x < ir->count && ir->ops[x] == IR_ADD && ir->types[x] == IR_64) {
+        // Refine `var + k <op> c` when `var + k` cannot overflow u64.
+        u32 xa = operand(ir, ir->a[x]);
+        u32 xb = operand(ir, ir->b[x]);
+        u64 k = 0;
+        bool match = false;
+        if (xa == var && is_constant(ir, xb)) { k = (u64)ir->constants[xb]; match = true; }
+        else if (xb == var && is_constant(ir, xa)) { k = (u64)ir->constants[xa]; match = true; }
+        if (match && r->hi <= ~(u64)0 - k) {
+            if (op == IR_LESS_EQUAL && uc >= k) {
+                if (uc - k < r->hi) r->hi = uc - k;
+            } else if (op == IR_LESS && uc > k) {
+                if (uc - k - 1 < r->hi) r->hi = uc - k - 1;
+            } else if (op == IR_GREATER && uc >= k) {
+                if (uc - k + 1 > r->lo) r->lo = uc - k + 1;
+            } else if (op == IR_GREATER_EQUAL && uc >= k) {
+                if (uc - k > r->lo) r->lo = uc - k;
+            }
+        }
+    } else if (!is_signed && x < ir->count && ir->ops[x] == IR_SUBTRACT && ir->types[x] == IR_64) {
+        // Refine `u64(var - lo) <= span` (from range-folded comparisons!) back onto `var`.
+        u32 xa = operand(ir, ir->a[x]);
+        u32 xb = operand(ir, ir->b[x]);
+        if (xa < ir->count && ir->ops[xa] == IR_CONVERT && operand(ir, ir->a[xa]) == var) xa = var;
+        if (xa == var && is_constant(ir, xb)) {
+            u64 lo = (u64)ir->constants[xb];
+            if (op == IR_LESS_EQUAL && lo <= ~(u64)0 - uc) {
+                if (lo > r->lo) r->lo = lo;
+                if (lo + uc < r->hi) r->hi = lo + uc;
+            } else if (op == IR_LESS && uc > 0 && lo <= ~(u64)0 - (uc - 1)) {
+                if (lo > r->lo) r->lo = lo;
+                if (lo + uc - 1 < r->hi) r->hi = lo + uc - 1;
+            }
+        }
+    }
+    (void)ranges;
+}
+
+static Range range_at_block(Ir *ir, const Ir_Cfg *cfg, u32 block, u32 var, const Range *ranges) {
+    Range r = var < ir->count ? ranges[var] : (Range){0, ~(u64)0};
+    if (var < ir->count && r.lo <= r.hi) {
+        u32 cur = block;
+        for (u32 step = 0; step < 8 && cur != 0 && cur < ir->block_count; step++) {
+            if (ir->block_predecessors[cur].count == 1) {
+                u32 pred = ir->block_predecessors[cur].items[0];
+                u32 term = terminator(ir, pred);
+                if (term != IR_NO_VALUE && ir->ops[term] == IR_BRANCH && ir->b[term] != ir->c[term]) {
+                    u32 cmp = operand(ir, ir->a[term]);
+                    bool taken = ir->b[term] == cur;
+                    range_refine_cmp(ir, cmp, taken, var, ranges, &r);
+                }
+            }
+            u32 up = cfg->idom[cur];
+            if (up == cur) break;
+            cur = up;
+        }
+    }
+    return r;
+}
+
+static Range range_on_edge(Ir *ir, const Ir_Cfg *cfg, u32 pred, u32 succ, u32 var, const Range *ranges) {
+    Range r = range_at_block(ir, cfg, pred, var, ranges);
+    if (var < ir->count && r.lo <= r.hi) {
+        u32 term = terminator(ir, pred);
+        if (term != IR_NO_VALUE && ir->ops[term] == IR_BRANCH && ir->b[term] != ir->c[term]) {
+            u32 cmp = operand(ir, ir->a[term]);
+            bool taken = ir->b[term] == succ;
+            range_refine_cmp(ir, cmp, taken, var, ranges, &r);
+        }
+    }
+    return r;
+}
+
+static Range range_eval(Ir *ir, const Ir_Cfg *cfg, u32 block, u32 v, const Range *ranges) {
+    Ir_Op op = (Ir_Op)ir->ops[v];
+    Ir_Type type = (Ir_Type)ir->types[v];
+    Range r = {0, type_unsigned_max(type)};
+    if (op == IR_CONSTANT) {
+        u64 val = (u64)ir->constants[v] & type_unsigned_max(type);
+        r.lo = val;
+        r.hi = val;
+    } else if (op == IR_CONVERT) {
+        u32 a = operand(ir, ir->a[v]);
+        Ir_Type src_type = (Ir_Type)ir->types[a];
+        Range ra = range_at_block(ir, cfg, block, a, ranges);
+        bool src_unsigned = src_type == IR_U8 || src_type == IR_U16 || src_type == IR_U32;
+        bool dst_unsigned = type == IR_U8 || type == IR_U16 || type == IR_U32 || type == IR_64;
+        if (ra.lo <= ra.hi && dst_unsigned) {
+            if (src_unsigned && ir_size(type) >= ir_size(src_type)) {
+                r = ra;
+            } else if (ra.hi <= type_unsigned_max(type)) {
+                r = ra;
+            }
+        }
+    } else if (op == IR_AND) {
+        Range ra = range_at_block(ir, cfg, block, operand(ir, ir->a[v]), ranges);
+        Range rb = range_at_block(ir, cfg, block, operand(ir, ir->b[v]), ranges);
+        if (ra.lo <= ra.hi && rb.lo <= rb.hi) {
+            r.lo = 0;
+            r.hi = ra.hi < rb.hi ? ra.hi : rb.hi;
+        }
+    } else if (op == IR_SHIFT_RIGHT && (ir->b2[v] & 1) == 0) {
+        Range ra = range_at_block(ir, cfg, block, operand(ir, ir->a[v]), ranges);
+        u32 b = operand(ir, ir->b[v]);
+        if (ra.lo <= ra.hi) {
+            if (is_constant(ir, b)) {
+                u64 s = (u64)ir->constants[b];
+                if (s >= ir->c[v]) { r.lo = 0; r.hi = 0; }
+                else { r.lo = ra.lo >> s; r.hi = ra.hi >> s; }
+            } else {
+                r.lo = 0;
+                r.hi = ra.hi;
+            }
+        }
+    } else if (op == IR_ADD && (type == IR_64 || type == IR_U32 || type == IR_U16 || type == IR_U8)) {
+        Range ra = range_at_block(ir, cfg, block, operand(ir, ir->a[v]), ranges);
+        Range rb = range_at_block(ir, cfg, block, operand(ir, ir->b[v]), ranges);
+        u64 lim = type_unsigned_max(type);
+        if (ra.lo <= ra.hi && rb.lo <= rb.hi && ra.hi <= lim && rb.hi <= lim - ra.hi) {
+            r.lo = ra.lo + rb.lo;
+            r.hi = ra.hi + rb.hi;
+        }
+    } else if (op == IR_SUBTRACT && (type == IR_64 || type == IR_U32 || type == IR_U16 || type == IR_U8)) {
+        Range ra = range_at_block(ir, cfg, block, operand(ir, ir->a[v]), ranges);
+        Range rb = range_at_block(ir, cfg, block, operand(ir, ir->b[v]), ranges);
+        if (ra.lo <= ra.hi && rb.lo <= rb.hi && ra.lo >= rb.hi && ra.hi <= type_unsigned_max(type)) {
+            r.lo = ra.lo - rb.hi;
+            r.hi = ra.hi - rb.lo;
+        }
+    } else if (op == IR_MULTIPLY && type == IR_64) {
+        Range ra = range_at_block(ir, cfg, block, operand(ir, ir->a[v]), ranges);
+        Range rb = range_at_block(ir, cfg, block, operand(ir, ir->b[v]), ranges);
+        if (ra.lo <= ra.hi && rb.lo <= rb.hi) {
+            if (rb.hi == 0 || ra.hi == 0) {
+                r.lo = 0;
+                r.hi = 0;
+            } else if (ra.hi <= (~(u64)0) / rb.hi) {
+                r.lo = ra.lo * rb.lo;
+                r.hi = ra.hi * rb.hi;
+            }
+        }
+    } else if (op == IR_SELECT) {
+        Range ra = range_at_block(ir, cfg, block, operand(ir, ir->b[v]), ranges);
+        Range rb = range_at_block(ir, cfg, block, operand(ir, ir->c[v]), ranges);
+        if (ra.lo <= ra.hi && rb.lo <= rb.hi) {
+            r.lo = ra.lo < rb.lo ? ra.lo : rb.lo;
+            r.hi = ra.hi > rb.hi ? ra.hi : rb.hi;
+        }
+    } else if (op == IR_PHI) {
+        u32 ops = ir->c[v];
+        u32 cnt = ir->extra.items[ops];
+        U32_Array *preds = &ir->block_predecessors[block];
+        Range joined = {1, 0}; // empty
+        for (u32 o = 0; o < cnt && o < preds->count; o++) {
+            u32 x = operand(ir, ir->extra.items[ops + 1 + o]);
+            Range rx = range_on_edge(ir, cfg, preds->items[o], block, x, ranges);
+            if (rx.lo > rx.hi) continue;
+            if (joined.lo > joined.hi) {
+                joined = rx;
+            } else {
+                if (rx.lo < joined.lo) joined.lo = rx.lo;
+                if (rx.hi > joined.hi) joined.hi = rx.hi;
+            }
+        }
+        r = joined;
+    }
+    return r;
+}
+
+// Sound unsigned interval range analysis with branch-edge refinement and
+// verified post-fixed-point widening. Marks in-range variable shifts
+// (SHIFT_IN_RANGE), removes provably safe bounds checks, and simplifies
+// non-underflowing narrow subtracts widened to 64-bit.
+void ranges_analyze_with(Ir *ir, const Ir_Cfg *cfg) {
+    if (cfg == NULL || ir->count == 0) return;
+    Temp scratch = scratch_begin(&ir->arena, 1);
+    u32 n = ir->count;
+    Range *ranges = ARENA_PUSH_ARRAY(scratch.arena, Range, n + 1);
+    for (u32 v = 0; v < n; v++) {
+        if (ir->ops[v] == IR_PHI) {
+            ranges[v] = (Range){1, 0}; // bottom for optimistic loop convergence
+        } else if (ir->ops[v] == IR_CONSTANT) {
+            u64 val = (u64)ir->constants[v] & type_unsigned_max((Ir_Type)ir->types[v]);
+            ranges[v] = (Range){val, val};
+        } else {
+            ranges[v] = (Range){0, type_unsigned_max((Ir_Type)ir->types[v])};
+        }
+    }
+    // Optimistic propagation (4 rounds), then widen any non-converged phi to top
+    // and re-propagate to a verified sound post-fixed-point.
+    for (u32 round = 0; round < 4; round++) {
+        bool changed = false;
+        for (u32 i = 0; i < cfg->count; i++) {
+            u32 block = cfg->order[i];
+            U32_Array *list = &ir->block_instructions[block];
+            for (u32 k = 0; k < list->count; k++) {
+                u32 v = list->items[k];
+                if (ir->ops[v] == IR_NOP || ir->types[v] == IR_VOID || is_float((Ir_Type)ir->types[v]) || ir->types[v] == IR_V128) continue;
+                Range next = range_eval(ir, cfg, block, v, ranges);
+                if (next.lo != ranges[v].lo || next.hi != ranges[v].hi) {
+                    ranges[v] = next;
+                    changed = true;
+                }
+            }
+        }
+        if (!changed) break;
+    }
+    // Verify post-fixed-point: widen any value whose re-evaluated range is not
+    // contained in its current range, repeating until sound.
+    for (u32 fix = 0; fix < 8; fix++) {
+        bool widened = false;
+        for (u32 i = 0; i < cfg->count; i++) {
+            u32 block = cfg->order[i];
+            U32_Array *list = &ir->block_instructions[block];
+            for (u32 k = 0; k < list->count; k++) {
+                u32 v = list->items[k];
+                if (ir->ops[v] == IR_NOP || ir->types[v] == IR_VOID || is_float((Ir_Type)ir->types[v]) || ir->types[v] == IR_V128) continue;
+                Range next = range_eval(ir, cfg, block, v, ranges);
+                bool uncontained = next.lo <= next.hi &&
+                                   (ranges[v].lo > ranges[v].hi || next.lo < ranges[v].lo || next.hi > ranges[v].hi);
+                if (uncontained) {
+                    ranges[v] = (Range){0, type_unsigned_max((Ir_Type)ir->types[v])};
+                    widened = true;
+                }
+            }
+        }
+        if (!widened) break;
+    }
+    // Any remaining bottom phi becomes top so no unreachable/unsettled value is trusted.
+    for (u32 v = 0; v < n; v++) {
+        if (ranges[v].lo > ranges[v].hi) ranges[v] = (Range){0, type_unsigned_max((Ir_Type)ir->types[v])};
+    }
+
+    bool any_change = false;
+    for (u32 i = 0; i < cfg->count; i++) {
+        u32 block = cfg->order[i];
+        U32_Array *list = &ir->block_instructions[block];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 v = list->items[k];
+            Ir_Op op = (Ir_Op)ir->ops[v];
+            if (op == IR_SHIFT_LEFT || op == IR_SHIFT_RIGHT) {
+                u32 b = operand(ir, ir->b[v]);
+                if (!is_constant(ir, b)) {
+                    Range rb = range_at_block(ir, cfg, block, b, ranges);
+                    if (rb.lo <= rb.hi && rb.hi < (u64)ir->c[v]) {
+                        ir->b2[v] |= 2; // SHIFT_IN_RANGE
+                    }
+                }
+            } else if (op == IR_BOUNDS) {
+                Range ri = range_at_block(ir, cfg, block, operand(ir, ir->a[v]), ranges);
+                Range rl = range_at_block(ir, cfg, block, operand(ir, ir->b[v]), ranges);
+                if (ri.lo <= ri.hi && rl.lo <= rl.hi && ri.hi < rl.lo) {
+                    ir->ops[v] = IR_NOP;
+                    ir->replacements[v] = IR_NO_VALUE;
+                    any_change = true;
+                }
+            } else if (op == IR_CONVERT && ir->types[v] == IR_64) {
+                // `i64(u8(a - c))` when `a >= c` (no unsigned underflow) -> `i64(a) - c`,
+                // eliminating the narrow movzx and allowing GVN to share with range checks.
+                u32 sub = operand(ir, ir->a[v]);
+                if (sub < n && ir->ops[sub] == IR_SUBTRACT && ir->types[sub] == IR_U8 && ir->blocks[sub] == block) {
+                    u32 sa = operand(ir, ir->a[sub]);
+                    u32 sb = operand(ir, ir->b[sub]);
+                    if (sa < n && is_constant(ir, sb)) {
+                        u64 c = (u64)ir->constants[sb] & 0xFFULL;
+                        Range rsa = range_at_block(ir, cfg, block, sa, ranges);
+                        if (rsa.lo <= rsa.hi && rsa.lo >= c && rsa.hi <= 0xFFULL) {
+                            u32 w = ir_value_new(ir, IR_CONVERT, IR_64, block);
+                            ir->a[w] = sa;
+                            ir_insert_before(ir, block, k, w);
+                            k++;
+                            u32 c64 = ir_constant_new(ir, IR_64, (i64)c);
+                            ir->ops[v] = IR_SUBTRACT;
+                            ir->a[v] = w;
+                            ir->b[v] = c64;
+                            ir->c[v] = IR_NO_VALUE;
+                            ir->b2[v] = 0;
+                            list = &ir->block_instructions[block];
+                            any_change = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (any_change) {
+        ir_nops_remove(ir);
+        ir_resolve_operands(ir);
+    }
+    scratch_end(scratch);
+}
+
 // The address of a load or a store that is a word plus a constant becomes
 // the word, with the constant as the displacement of the instruction: x86
 // adds it for free, and the addition no longer holds a register. Only
@@ -2734,7 +4003,7 @@ static u32 index_scaled(Ir *ir, u32 value, u32 *scale) {
 // gives the right shift, else IR_NO_VALUE.
 static u32 rotation_of(Ir *ir, u32 v, u32 x, u32 y) {
     u32 result = IR_NO_VALUE;
-    bool shifts = x < ir->count && y < ir->count && ir->ops[x] == IR_SHIFT_RIGHT && ir->b2[x] == 0 && ir->ops[y] == IR_SHIFT_LEFT;
+    bool shifts = x < ir->count && y < ir->count && ir->ops[x] == IR_SHIFT_RIGHT && (ir->b2[x] & 1) == 0 && ir->ops[y] == IR_SHIFT_LEFT;
     u32 width = shifts ? ir->c[x] : 0;
     Ir_Type type = (Ir_Type)ir->types[v];
     bool sized = shifts && ir->c[y] == width && (width == 32 || width == 64) && ir_size(type) * 8 == width && ir->types[x] == type &&

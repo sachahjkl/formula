@@ -265,7 +265,9 @@ void x64_emit_store(Generator *g, u32 v) {
         else if (width == 2) { x64_emit(e, (u8)immediate); x64_emit(e, (u8)(immediate >> 8)); }
         else x64_emit_u32(e, (u32)immediate);
     } else {
-        u8 source = x64_address_register(g, value, RCX);
+        u8 source = (g->release && g->rax_value == value && m.base != RAX && m.index != RAX)
+                        ? RAX
+                        : x64_address_register(g, value, RCX);
         // mov [memory], source of the width.
         if (width == 2) x64_emit(e, 0x66);
         x64_memory_rex(e, width == 8, source, m, width == 1 && source >= 4);

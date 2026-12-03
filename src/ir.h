@@ -34,7 +34,7 @@ typedef enum Ir_Op {
     IR_ADD, IR_SUBTRACT, IR_MULTIPLY,
     IR_DIVIDE, IR_REMAINDER, // signed by the type of the operands, in b2: 1 when signed
     IR_AND, IR_OR, IR_XOR,
-    IR_SHIFT_LEFT, IR_SHIFT_RIGHT, // a by b; b2: 1 for an arithmetic right shift; c: the width in bits
+    IR_SHIFT_LEFT, IR_SHIFT_RIGHT, // a by b; b2: bit 0 = arithmetic right shift, bit 1 = shift count proven < width; c: width in bits
     IR_NEGATE, IR_NOT,
     IR_EQUAL, IR_NOT_EQUAL, IR_LESS, IR_LESS_EQUAL, IR_GREATER, IR_GREATER_EQUAL, // b2: 1 when signed
     IR_CONVERT,       // a to the type of the value
@@ -357,6 +357,9 @@ void compares_sink(Ir *ir);
 // displacement, which the backend writes in the instruction.
 void rotations_fold(Ir *ir);
 void dead_values_remove(Ir *ir);
+void phi_blocks_collapse(Ir *ir);
+void ranges_analyze_with(Ir *ir, const Ir_Cfg *cfg);
+void ivs_strength_reduce_with(Ir *ir, const Ir_Cfg *cfg);
 void addresses_fold(Ir *ir);
 // A load takes the value of an earlier load or store of the same address
 // that dominates it, when nothing on a path between may write the address.

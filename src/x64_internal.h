@@ -112,12 +112,18 @@ typedef struct Generator {
     // The release mode: the holes of the values split at loops.
     u32 *hole_firsts;    // for each value, its first hole, or IR_NO_VALUE
     U32_Array holes;     // four words each (HOLE_START to HOLE_LOOP)
+    u8 *hole_def_store;  // 1 if value v needs its hole store at its definition
+    u32 *hole_save_firsts;
+    u32 *hole_save_counts;
+    U32_Array hole_saves;
     u32 *hole_load_firsts;
     u32 *hole_load_counts;
     U32_Array hole_loads;
     u32 following;       // the instruction after the one emitted, in its block
     u8 *folded_loads;    // NULL in debug
-    u8 *carry_fused;     // NULL in debug: 1=cmp skipped, 2=ext skipped, 3=adc 0, 4=setb, 5=hsum skipped, 6=adc b_hi
+    u8 *folded_shifts;   // NULL in debug: scale (1..3) of shift/mul folded into following add's lea
+    u8 *folded_tests;    // NULL in debug: 1=and folded into test, 2=convert of folded and
+    u8 *carry_fused;     // NULL in debug: 1=cmp skipped, 2=ext skipped, 3=adc 0, 4=setb, 5=hsum skipped, 6=adc b_hi, 7=add carry producer
     u8 *lenders;         // NULL in debug
     u32 *switch_places;
     U32_Array switches;

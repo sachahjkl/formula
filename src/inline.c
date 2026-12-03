@@ -280,17 +280,22 @@ void optimize_release(Ir *ir, Program *program, u32 procedure, Arena *arena, Dat
     Temp scratch = scratch_begin(&arena, 1);
     Ir_Cfg cfg;
     bool have_cfg = ir->block_count > 0 && ir->block_count <= IR_CFG_BLOCKS_MOST;
-    if (have_cfg) ir_cfg_compute(ir, scratch.arena, &cfg);
+    if (have_cfg) {
+        ir_cfg_compute(ir, scratch.arena, &cfg);
+        ranges_analyze_with(ir, &cfg);
+    }
     u8 *pure_loads = have_cfg ? pure_loads_find(ir, program, scratch.arena) : NULL;
     values_number_with(ir, program, have_cfg ? &cfg : NULL, pure_loads);
     rotations_fold(ir);
     addresses_fold(ir);
     loads_forward_with(ir, program, have_cfg ? &cfg : NULL);
     invariants_hoist_with(ir, program, have_cfg ? &cfg : NULL, pure_loads);
+    if (have_cfg) ivs_strength_reduce_with(ir, &cfg);
     scratch_end(scratch);
     optimize_fold(ir);
     loops_vectorize(ir);
     values_pair(ir);
+    phi_blocks_collapse(ir);
     constants_hoist(ir);
     compares_sink(ir);
     dead_values_remove(ir);
