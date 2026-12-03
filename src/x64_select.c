@@ -2231,6 +2231,7 @@ bool generate(Arena *arena, Program *program) {
     globals_place(program);
     if (release) call_counts_compute(program, arena);
     U32_Array calls = {0};
+    U32_Array call_callers = {0};
     u64 *piece_places = ARENA_PUSH_ARRAY(arena, u64, GENERATE_BATCH);
     program->code_starts = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count + 1);
     program->code_ends = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count + 1);
@@ -2298,6 +2299,7 @@ bool generate(Arena *arena, Program *program) {
             for (u32 k = generation->call_firsts[i]; k + 1 < generation->call_ends[i]; k += 2) {
                 u32_array_push(arena, &calls, e->call_offsets.items[k] - start + placed);
                 u32_array_push(arena, &calls, e->call_offsets.items[k + 1]);
+                u32_array_push(arena, &call_callers, first + i);
             }
             for (u32 k = generation->reference_firsts[i]; k + 2 < generation->reference_ends[i]; k += 3) {
                 u32 section = e->references.items[k + 1];
@@ -2313,25 +2315,81 @@ bool generate(Arena *arena, Program *program) {
         }
     }
     if (result) {
-        u8 *foreign_used = ARENA_PUSH_ARRAY(arena, u8, program->procedure_count + 1);
+        u32 proc_count = program->procedure_count;
+        u32 edge_count = call_callers.count;
+        u32 *edge_counts = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
         for (u32 i = 0; i + 1 < calls.count; i += 2) {
             u32 at = calls.items[i];
             u32 target = calls.items[i + 1];
             x64_write_u32_at(code.base + at, (u32)(i32)(program->code_starts[target] - (at + 4)));
-            if (target < program->procedure_count && program->procedure_imports[target]) {
-                foreign_used[target] = 1;
+            u32 caller = call_callers.items[i >> 1];
+            if (caller < proc_count && target < proc_count) edge_counts[caller]++;
+        }
+
+        // Build per-procedure outgoing call adjacency (CSR) so foreign discovery
+        // only collects imports reachable from the root module, exports, or data
+        // tables instead of pulling dead platform-specific wrappers (such as
+        // `formula:windows` when `formula:os` compiles for Linux).
+        u32 *edge_offsets = ARENA_PUSH_ARRAY(arena, u32, proc_count + 2);
+        for (u32 p = 0; p < proc_count; p++) edge_offsets[p + 1] = edge_offsets[p] + edge_counts[p];
+        u32 *edge_cursor = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
+        for (u32 p = 0; p < proc_count; p++) edge_cursor[p] = edge_offsets[p];
+        u32 *edge_targets = ARENA_PUSH_ARRAY(arena, u32, edge_count + 1);
+        for (u32 e_idx = 0; e_idx < edge_count; e_idx++) {
+            u32 caller = call_callers.items[e_idx];
+            u32 target = calls.items[(e_idx << 1) + 1];
+            if (caller < proc_count && target < proc_count) {
+                edge_targets[edge_cursor[caller]++] = target;
             }
+        }
+
+        u8 *reachable = ARENA_PUSH_ARRAY(arena, u8, proc_count + 1);
+        u8 *foreign_used = ARENA_PUSH_ARRAY(arena, u8, proc_count + 1);
+        u32 *queue = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
+        u32 q_head = 0, q_tail = 0;
+        Source *src = &program->source;
+        for (u32 p = 0; p < proc_count; p++) {
+            if (program->procedure_imports[p]) continue;
+            u32 node = program->procedure_nodes[p];
+            u32 entity = program->procedure_entities[p];
+            bool is_root = (node != 0 && src->file_modules[file_of_node(src, node)] == 0) ||
+                           (entity != 0 && (program->entities.flags[entity] & ENTITY_EXPORT) != 0);
+            if (is_root && !reachable[p]) {
+                reachable[p] = 1;
+                queue[q_tail++] = p;
+            }
+        }
+        if (program->bounds_failed_procedure < proc_count && !program->procedure_imports[program->bounds_failed_procedure] &&
+            !reachable[program->bounds_failed_procedure]) {
+            reachable[program->bounds_failed_procedure] = 1;
+            queue[q_tail++] = program->bounds_failed_procedure;
         }
         for (u32 i = 0; i + 3 < program->data_pointers.count; i += 4) {
             u32 target_section = program->data_pointers.items[i + 2];
             u32 target_offset = program->data_pointers.items[i + 3];
-            if (target_section == SECTION_PROCEDURE && target_offset < program->procedure_count &&
-                program->procedure_imports[target_offset]) {
-                foreign_used[target_offset] = 1;
+            if (target_section == SECTION_PROCEDURE && target_offset < proc_count) {
+                if (program->procedure_imports[target_offset]) {
+                    foreign_used[target_offset] = 1;
+                } else if (!reachable[target_offset]) {
+                    reachable[target_offset] = 1;
+                    queue[q_tail++] = target_offset;
+                }
+            }
+        }
+        while (q_head < q_tail) {
+            u32 p = queue[q_head++];
+            for (u32 k = edge_offsets[p]; k < edge_offsets[p + 1]; k++) {
+                u32 target = edge_targets[k];
+                if (program->procedure_imports[target]) {
+                    foreign_used[target] = 1;
+                } else if (!reachable[target]) {
+                    reachable[target] = 1;
+                    queue[q_tail++] = target;
+                }
             }
         }
         program->foreign_procedures = (U32_Array){0};
-        for (u32 p = 0; p < program->procedure_count; p++) {
+        for (u32 p = 0; p < proc_count; p++) {
             if (foreign_used[p]) u32_array_push(program->lists, &program->foreign_procedures, p);
         }
         program->code = code.base;

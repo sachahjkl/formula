@@ -145,9 +145,11 @@
       # rustc builds the Rust programs of the command bench; it links with
       # the cc of the shell. perf and taskset count the user cycles of
       # bench --cycles on one processor.
-      packages = preCommitCheck.enabledPackages ++ [odin pkgs.rustc pkgs.perf pkgs.util-linux] ++ compilerBuildTools;
+      packages = preCommitCheck.enabledPackages ++ [odin pkgs.raylib pkgs.rustc pkgs.perf pkgs.util-linux] ++ compilerBuildTools;
       # The source of modus that the command translate converts.
       MODUS_SOURCE = modus;
+      # Library directory of the pinned Raylib 5.5 shared object for examples/raylib.
+      RAYLIB_LIB = "${pkgs.raylib}/lib";
       # The C compiler of the command bench: the clang of the shell is plain
       # for the compiler, and the C programs of bench need a C library.
       BENCHMARK_CC = "${pkgs.llvmPackages_18.clang}/bin/clang";
@@ -186,13 +188,14 @@
       # test builds tools/module_run with the modus source of MODUS_SOURCE and
       # runs the first module with it. The tool writes build/, so it runs on a
       # writable copy of the source.
-      project = pkgs.runCommand "formula-project" {nativeBuildInputs = [odin] ++ compilerBuildTools;} ''
+      project = pkgs.runCommand "formula-project" {nativeBuildInputs = [odin pkgs.raylib] ++ compilerBuildTools;} ''
         export HOME=$TMPDIR
         odin build ${./tools/formula} -out:$TMPDIR/formula -vet -strict-style
         cp -r ${./.} $TMPDIR/source
         chmod -R u+w $TMPDIR/source
         cd $TMPDIR/source
         export MODUS_SOURCE=${modus}
+        export RAYLIB_LIB=${pkgs.raylib}/lib
         $TMPDIR/formula check
         $TMPDIR/formula test
         touch $out
