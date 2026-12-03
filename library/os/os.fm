@@ -18,8 +18,11 @@ module os
 
 import "base:compiler"
 import "base:target"
+import "formula:collections"
 import "formula:linux"
 import "formula:memory"
+import "formula:sort"
+import "formula:strings"
 import "formula:windows"
 
 // Logical standard stream selector for `stream_is_terminal`.
@@ -27,6 +30,12 @@ Standard_Stream :: enum u8 {
 	Input  = 0,
 	Output = 1,
 	Error  = 2,
+}
+
+// One directory entry returned by `list_directory` (excluding `.` and `..`).
+Directory_Entry :: struct {
+	name:         string, // entry base name in UTF-8
+	is_directory: bool,   // true when the entry is a directory
 }
 
 USE_WINDOWS :: target.OS == .Windows || (compiler.HOST_OS == .Windows && target.OS == .Linux)
@@ -278,5 +287,562 @@ exit_process :: proc(exit_code: int) {
 		windows.process_exit(u32(exit_code))
 	} else when USE_LINUX {
 		linux.process_exit(i32(exit_code))
+	}
+}
+
+@(private)
+directory_entry_less :: proc(left: Directory_Entry, right: Directory_Entry) -> bool {
+	return memory.bytes_compare(transmute([]u8)left.name, transmute([]u8)right.name) < 0
+}
+
+@(private)
+utf16_to_utf8 :: proc(arena: ^memory.Arena, wide: [^]u16) -> (text: string, ok: bool) {
+	if arena == nil || wide == nil do return "", false
+	builder := strings.builder_make(arena)
+	cursor := 0
+	for wide[cursor] != 0 {
+		unit := u32(wide[cursor])
+		cursor += 1
+		code_point := unit
+		if unit >= 0xD800 && unit <= 0xDBFF {
+			next := u32(wide[cursor])
+			if next >= 0xDC00 && next <= 0xDFFF {
+				code_point = 0x10000 + ((unit - 0xD800) << 10) + (next - 0xDC00)
+				cursor += 1
+			} else {
+				code_point = strings.UTF8_REPLACEMENT_RUNE
+			}
+		} else if unit >= 0xDC00 && unit <= 0xDFFF {
+			code_point = strings.UTF8_REPLACEMENT_RUNE
+		}
+		if !strings.builder_append_rune(&builder, code_point) do return "", false
+	}
+	return strings.builder_to_string(&builder), true
+}
+
+@(private)
+utf8_to_utf16_alloc :: proc(arena: ^memory.Arena, text: string, normalize_separators: bool) -> (wide: []u16, ok: bool) {
+	if arena == nil do return nil, false
+	bytes := transmute([]u8)text
+	units := collections.array_make(arena, u16)
+	cursor := 0
+	for cursor < len(bytes) {
+		code_point, width := strings.utf8_decode(text[cursor:])
+		if width <= 0 do break
+		cursor += width
+		if normalize_separators && code_point == '/' do code_point = '\\'
+		if code_point <= 0xFFFF {
+			if !collections.array_append(&units, u16(code_point)) do return nil, false
+		} else {
+			adjusted := code_point - 0x10000
+			if !collections.array_append(&units, u16(0xD800 | (adjusted >> 10))) do return nil, false
+			if !collections.array_append(&units, u16(0xDC00 | (adjusted & 0x3FF))) do return nil, false
+		}
+	}
+	if !collections.array_append(&units, u16(0)) do return nil, false
+	return collections.array_slice(&units), true
+}
+
+@(private)
+parse_windows_command_line :: proc(arena: ^memory.Arena, command_line: string) -> (args: []string, ok: bool) {
+	if arena == nil do return nil, false
+	bytes := transmute([]u8)command_line
+	result := collections.array_make(arena, string)
+	cursor := 0
+	for {
+		for cursor < len(bytes) && (bytes[cursor] == ' ' || bytes[cursor] == '\t') {
+			cursor += 1
+		}
+		if cursor >= len(bytes) do break
+		builder := strings.builder_make(arena)
+		in_quotes := false
+		for cursor < len(bytes) {
+			ch := bytes[cursor]
+			if !in_quotes && (ch == ' ' || ch == '\t') do break
+			if ch == '\\' {
+				slashes := 0
+				for cursor < len(bytes) && bytes[cursor] == '\\' {
+					slashes += 1
+					cursor += 1
+				}
+				if cursor < len(bytes) && bytes[cursor] == '"' {
+					if !strings.builder_append_repeated(&builder, '\\', slashes / 2) do return nil, false
+					if (slashes & 1) == 1 {
+						if !strings.builder_append_byte(&builder, '"') do return nil, false
+					} else {
+						in_quotes = !in_quotes
+					}
+					cursor += 1
+				} else {
+					if !strings.builder_append_repeated(&builder, '\\', slashes) do return nil, false
+				}
+			} else if ch == '"' {
+				if in_quotes && cursor + 1 < len(bytes) && bytes[cursor + 1] == '"' {
+					if !strings.builder_append_byte(&builder, '"') do return nil, false
+					cursor += 2
+				} else {
+					in_quotes = !in_quotes
+					cursor += 1
+				}
+			} else {
+				if !strings.builder_append_byte(&builder, ch) do return nil, false
+				cursor += 1
+			}
+		}
+		if !collections.array_append(&result, strings.builder_to_string(&builder)) do return nil, false
+	}
+	return collections.array_slice(&result), true
+}
+
+@(private)
+append_windows_argument :: proc(builder: ^strings.String_Builder, argument: string) -> bool {
+	bytes := transmute([]u8)argument
+	needs_quotes := len(bytes) == 0
+	for ch in bytes {
+		if ch == ' ' || ch == '\t' || ch == '"' {
+			needs_quotes = true
+			break
+		}
+	}
+	if !needs_quotes {
+		return strings.builder_append_string(builder, argument)
+	}
+	if !strings.builder_append_byte(builder, '"') do return false
+	backslashes := 0
+	for ch in bytes {
+		if ch == '\\' {
+			backslashes += 1
+		} else if ch == '"' {
+			if !strings.builder_append_repeated(builder, '\\', backslashes * 2 + 1) do return false
+			if !strings.builder_append_byte(builder, '"') do return false
+			backslashes = 0
+		} else {
+			if backslashes > 0 {
+				if !strings.builder_append_repeated(builder, '\\', backslashes) do return false
+				backslashes = 0
+			}
+			if !strings.builder_append_byte(builder, ch) do return false
+		}
+	}
+	if backslashes > 0 {
+		if !strings.builder_append_repeated(builder, '\\', backslashes * 2) do return false
+	}
+	return strings.builder_append_byte(builder, '"')
+}
+
+@(private)
+linux_read_streaming_file :: proc(arena: ^memory.Arena, path: string) -> (bytes: []u8, ok: bool) {
+	when USE_LINUX {
+		if arena == nil || len(path) == 0 do return nil, false
+		c_path: [512]u8
+		if !utf8_path_to_cstring(path, c_path[:]) do return nil, false
+		descriptor := linux.file_open(&c_path[0], linux.O_RDONLY | linux.O_CLOEXEC, 0)
+		if descriptor < 0 do return nil, false
+		start := arena.used
+		total := 0
+		for {
+			remaining := len(arena.buffer) - (start + total)
+			if remaining <= 0 {
+				_ = linux.file_close(i32(descriptor))
+				return nil, false
+			}
+			chunk_len := remaining
+			if chunk_len > 16384 do chunk_len = 16384
+			count := linux.read_bytes(i32(descriptor), arena.buffer[start + total : start + total + chunk_len])
+			if count == linux.EINTR do continue
+			if count < 0 {
+				_ = linux.file_close(i32(descriptor))
+				return nil, false
+			}
+			if count == 0 do break
+			total += int(count)
+		}
+		_ = linux.file_close(i32(descriptor))
+		arena.used = start + total
+		return arena.buffer[start : start + total], true
+	} else {
+		return nil, false
+	}
+}
+
+@(private)
+linux_cstring_alloc :: proc(arena: ^memory.Arena, text: string) -> (ptr: [^]u8, ok: bool) {
+	if arena == nil do return nil, false
+	buffer, allocated := memory.arena_allocate_bytes(arena, len(text) + 1, 1)
+	if !allocated do return nil, false
+	if len(text) > 0 {
+		_ = memory.bytes_copy(buffer[:len(text)], transmute([]u8)text)
+	}
+	buffer[len(text)] = 0
+	return raw_data(buffer), true
+}
+
+@(private)
+linux_child_is_directory :: proc(parent_path: string, child_name: string) -> bool {
+	when USE_LINUX {
+		joined: [1024]u8
+		parent_bytes := transmute([]u8)parent_path
+		child_bytes := transmute([]u8)child_name
+		need_slash := len(parent_bytes) > 0 && parent_bytes[len(parent_bytes) - 1] != '/'
+		total := len(parent_bytes) + (1 if need_slash else 0) + len(child_bytes) + 1
+		if total > len(joined) do return false
+		cursor := 0
+		for index in 0 ..< len(parent_bytes) {
+			joined[cursor] = parent_bytes[index]
+			cursor += 1
+		}
+		if need_slash {
+			joined[cursor] = '/'
+			cursor += 1
+		}
+		for index in 0 ..< len(child_bytes) {
+			joined[cursor] = child_bytes[index]
+			cursor += 1
+		}
+		joined[cursor] = 0
+		status: linux.File_Status
+		if linux.file_status(&joined[0], &status) != 0 do return false
+		return (status.mode & linux.S_IFMT) == linux.S_IFDIR
+	} else {
+		return false
+	}
+}
+
+@(private)
+linux_is_executable_file :: proc(path_cstr: [^]u8) -> bool {
+	when USE_LINUX {
+		status: linux.File_Status
+		if linux.file_status(path_cstr, &status) != 0 do return false
+		if (status.mode & linux.S_IFMT) == linux.S_IFDIR do return false
+		return (status.mode & 0o111) != 0
+	} else {
+		return false
+	}
+}
+
+// Returns the process command-line arguments allocated inside arena.
+// On Linux, reads NUL-delimited entries from `/proc/self/cmdline`; on Windows,
+// decodes and splits GetCommandLineW into UTF-8 arguments.
+command_line_arguments :: proc(arena: ^memory.Arena) -> (args: []string, ok: bool) {
+	if arena == nil do return nil, false
+	when USE_WINDOWS {
+		raw_wide := windows.command_line_utf16()
+		if raw_wide == nil do return nil, false
+		utf8_line, decoded := utf16_to_utf8(arena, raw_wide)
+		if !decoded do return nil, false
+		return parse_windows_command_line(arena, utf8_line)
+	} else when USE_LINUX {
+		raw, read_ok := linux_read_streaming_file(arena, "/proc/self/cmdline")
+		if !read_ok do return nil, false
+		if len(raw) == 0 do return nil, true
+		list := collections.array_make(arena, string)
+		start := 0
+		for index in 0 ..< len(raw) {
+			if raw[index] == 0 {
+				if !collections.array_append(&list, transmute(string)(raw[start:index])) do return nil, false
+				start = index + 1
+			}
+		}
+		if start < len(raw) {
+			if !collections.array_append(&list, transmute(string)(raw[start:])) do return nil, false
+		}
+		return collections.array_slice(&list), true
+	} else {
+		return nil, false
+	}
+}
+
+// Reports whether a file or directory exists at path.
+path_exists :: proc(path: string) -> bool {
+	if len(path) == 0 do return false
+	when USE_WINDOWS {
+		wide_path: [1024]u16
+		if !utf8_path_to_utf16(path, wide_path[:]) do return false
+		return windows.file_attributes(&wide_path[0]) != windows.INVALID_FILE_ATTRIBUTES
+	} else when USE_LINUX {
+		c_path: [1024]u8
+		if !utf8_path_to_cstring(path, c_path[:]) do return false
+		status: linux.File_Status
+		return linux.file_status(&c_path[0], &status) == 0
+	} else {
+		return false
+	}
+}
+
+// Reports whether path exists and refers to a directory.
+is_directory :: proc(path: string) -> bool {
+	if len(path) == 0 do return false
+	when USE_WINDOWS {
+		wide_path: [1024]u16
+		if !utf8_path_to_utf16(path, wide_path[:]) do return false
+		attrs := windows.file_attributes(&wide_path[0])
+		return attrs != windows.INVALID_FILE_ATTRIBUTES && (attrs & windows.FILE_ATTRIBUTE_DIRECTORY) != 0
+	} else when USE_LINUX {
+		c_path: [1024]u8
+		if !utf8_path_to_cstring(path, c_path[:]) do return false
+		status: linux.File_Status
+		if linux.file_status(&c_path[0], &status) != 0 do return false
+		return (status.mode & linux.S_IFMT) == linux.S_IFDIR
+	} else {
+		return false
+	}
+}
+
+// Creates a single directory at path. Returns false if creation fails or path already exists.
+make_directory :: proc(path: string) -> bool {
+	if len(path) == 0 do return false
+	when USE_WINDOWS {
+		wide_path: [1024]u16
+		if !utf8_path_to_utf16(path, wide_path[:]) do return false
+		return windows.directory_create(&wide_path[0])
+	} else when USE_LINUX {
+		c_path: [1024]u8
+		if !utf8_path_to_cstring(path, c_path[:]) do return false
+		return linux.directory_create(&c_path[0], 0o755) == 0
+	} else {
+		return false
+	}
+}
+
+// Lists directory entries at path (skipping `.` and `..`), sorted by UTF-8 name,
+// allocating entry names and the returned slice inside arena.
+list_directory :: proc(arena: ^memory.Arena, path: string) -> (entries: []Directory_Entry, ok: bool) {
+	if arena == nil || len(path) == 0 do return nil, false
+	when USE_WINDOWS {
+		pattern_builder := strings.builder_make(arena)
+		if !strings.builder_append_string(&pattern_builder, path) do return nil, false
+		last := path[len(path) - 1]
+		if last != '/' && last != '\\' {
+			if !strings.builder_append_byte(&pattern_builder, '\\') do return nil, false
+		}
+		if !strings.builder_append_byte(&pattern_builder, '*') do return nil, false
+		wide_pattern: [1024]u16
+		if !utf8_path_to_utf16(strings.builder_to_string(&pattern_builder), wide_pattern[:]) do return nil, false
+
+		find_data: windows.Find_Data_W
+		find_handle, found := windows.find_first_file(&wide_pattern[0], &find_data)
+		if !found {
+			if windows.last_error() == windows.ERROR_FILE_NOT_FOUND && is_directory(path) {
+				return nil, true
+			}
+			return nil, false
+		}
+
+		list := collections.array_make(arena, Directory_Entry)
+		for {
+			name_utf8, decoded := utf16_to_utf8(arena, &find_data.file_name[0])
+			if !decoded {
+				_ = windows.find_close(find_handle)
+				return nil, false
+			}
+			if name_utf8 != "." && name_utf8 != ".." {
+				entry := Directory_Entry{
+					name         = name_utf8,
+					is_directory = (find_data.file_attributes & windows.FILE_ATTRIBUTE_DIRECTORY) != 0,
+				}
+				if !collections.array_append(&list, entry) {
+					_ = windows.find_close(find_handle)
+					return nil, false
+				}
+			}
+			if !windows.find_next_file(find_handle, &find_data) do break
+		}
+		_ = windows.find_close(find_handle)
+		result := collections.array_slice(&list)
+		sort.sort_slice(result, directory_entry_less)
+		return result, true
+	} else when USE_LINUX {
+		c_path: [1024]u8
+		if !utf8_path_to_cstring(path, c_path[:]) do return nil, false
+		descriptor := linux.file_open(&c_path[0], linux.O_RDONLY | linux.O_DIRECTORY | linux.O_CLOEXEC, 0)
+		if descriptor < 0 do return nil, false
+
+		list := collections.array_make(arena, Directory_Entry)
+		buffer: [8192]u8
+		for {
+			count := linux.directory_read_entries(i32(descriptor), buffer[:])
+			if count == linux.EINTR do continue
+			if count < 0 {
+				_ = linux.file_close(i32(descriptor))
+				return nil, false
+			}
+			if count == 0 do break
+			offset := 0
+			for offset < int(count) {
+				if offset + 19 > int(count) do break
+				record_length := int(buffer[offset + 16]) | (int(buffer[offset + 17]) << 8)
+				if record_length <= 19 || offset + record_length > int(count) do break
+				entry_type := buffer[offset + 18]
+				name_start := offset + 19
+				name_end := name_start
+				for name_end < offset + record_length && buffer[name_end] != 0 {
+					name_end += 1
+				}
+				raw_name := transmute(string)(buffer[name_start:name_end])
+				if raw_name != "." && raw_name != ".." {
+					entry_is_dir := false
+					if entry_type == linux.DT_DIR {
+						entry_is_dir = true
+					} else if entry_type == linux.DT_UNKNOWN || entry_type == linux.DT_LNK {
+						entry_is_dir = linux_child_is_directory(path, raw_name)
+					}
+					cloned_name, cloned_ok := memory.arena_clone_string(arena, raw_name)
+					if !cloned_ok {
+						_ = linux.file_close(i32(descriptor))
+						return nil, false
+					}
+					if !collections.array_append(&list, Directory_Entry{name = cloned_name, is_directory = entry_is_dir}) {
+						_ = linux.file_close(i32(descriptor))
+						return nil, false
+					}
+				}
+				offset += record_length
+			}
+		}
+		_ = linux.file_close(i32(descriptor))
+		result := collections.array_slice(&list)
+		sort.sort_slice(result, directory_entry_less)
+		return result, true
+	} else {
+		return nil, false
+	}
+}
+
+// Executes a child process with executable and arguments, waits for completion,
+// and returns its exit code. Resolves bare executable names through the PATH
+// environment variable.
+run_process :: proc(arena: ^memory.Arena, executable: string, arguments: []string) -> (exit_code: int, ok: bool) {
+	if arena == nil || len(executable) == 0 do return -1, false
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+	when USE_WINDOWS {
+		builder := strings.builder_make(arena)
+		// Normalize forward slashes in the executable path for Windows CreateProcessW.
+		exe_builder := strings.builder_make(arena)
+		exe_bytes := transmute([]u8)executable
+		for ch in exe_bytes {
+			out_ch := ch
+			if out_ch == '/' do out_ch = '\\'
+			if !strings.builder_append_byte(&exe_builder, out_ch) do return -1, false
+		}
+		if !append_windows_argument(&builder, strings.builder_to_string(&exe_builder)) do return -1, false
+		for arg in arguments {
+			if !strings.builder_append_byte(&builder, ' ') do return -1, false
+			if !append_windows_argument(&builder, arg) do return -1, false
+		}
+		wide_command, wide_ok := utf8_to_utf16_alloc(arena, strings.builder_to_string(&builder), false)
+		if !wide_ok || len(wide_command) == 0 do return -1, false
+
+		startup: windows.Startup_Info_W
+		startup.cb = u32(size_of(windows.Startup_Info_W))
+		info: windows.Process_Information
+		if !windows.process_create(nil, raw_data(wide_command), true, 0, &startup, &info) {
+			return -1, false
+		}
+		_ = windows.file_close(info.thread_handle)
+		wait_status := windows.wait_single_object(info.process_handle, windows.INFINITE)
+		code, code_ok := windows.process_exit_code(info.process_handle)
+		_ = windows.file_close(info.process_handle)
+		if wait_status != windows.WAIT_OBJECT_0 || !code_ok do return -1, false
+		return int(code), true
+	} else when USE_LINUX {
+		// Read current environment so child inherits PATH and variables.
+		env_raw, env_ok := linux_read_streaming_file(arena, "/proc/self/environ")
+		env_ptrs := collections.array_make(arena, [^]u8)
+		path_env := ""
+		if env_ok && len(env_raw) > 0 {
+			// Ensure NUL termination on the final entry.
+			env_buffer := env_raw
+			if env_raw[len(env_raw) - 1] != 0 {
+				copy_buf, alloc_ok := memory.arena_allocate_bytes(arena, len(env_raw) + 1, 1)
+				if !alloc_ok do return -1, false
+				_ = memory.bytes_copy(copy_buf[:len(env_raw)], env_raw)
+				copy_buf[len(env_raw)] = 0
+				env_buffer = copy_buf
+			}
+			start := 0
+			for index in 0 ..< len(env_buffer) {
+				if env_buffer[index] == 0 {
+					if index > start {
+						entry_text := transmute(string)(env_buffer[start:index])
+						if strings.has_prefix(entry_text, "PATH=") {
+							path_env = entry_text[5:]
+						}
+						if !collections.array_append(&env_ptrs, &env_buffer[start]) do return -1, false
+					}
+					start = index + 1
+				}
+			}
+		}
+		if !collections.array_append(&env_ptrs, nil) do return -1, false
+
+		// Resolve executable path (direct if containing `/`, else search `PATH`).
+		resolved_cstr: [^]u8 = nil
+		if strings.index_byte(executable, '/') >= 0 {
+			candidate, alloc_ok := linux_cstring_alloc(arena, executable)
+			if !alloc_ok do return -1, false
+			if !linux_is_executable_file(candidate) do return -1, false
+			resolved_cstr = candidate
+		} else {
+			search_path := path_env
+			if len(search_path) == 0 do search_path = "/usr/local/bin:/usr/bin:/bin"
+			dirs, split_ok := strings.split_byte(arena, search_path, ':')
+			if !split_ok do return -1, false
+			for dir in dirs {
+				probe_mark := memory.arena_mark(arena)
+				cand_builder := strings.builder_make(arena)
+				if len(dir) > 0 {
+					if !strings.builder_append_string(&cand_builder, dir) do return -1, false
+					if dir[len(dir) - 1] != '/' {
+						if !strings.builder_append_byte(&cand_builder, '/') do return -1, false
+					}
+				}
+				if !strings.builder_append_string(&cand_builder, executable) do return -1, false
+				candidate, alloc_ok := linux_cstring_alloc(arena, strings.builder_to_string(&cand_builder))
+				if !alloc_ok do return -1, false
+				if linux_is_executable_file(candidate) {
+					resolved_cstr = candidate
+					break
+				}
+				memory.arena_reset(arena, probe_mark)
+			}
+			if resolved_cstr == nil do return -1, false
+		}
+
+		// Build NUL-terminated argv array.
+		argv_slice, argv_ok := memory.arena_allocate_slice(arena, [^]u8, len(arguments) + 2)
+		if !argv_ok do return -1, false
+		argv0, argv0_ok := linux_cstring_alloc(arena, executable)
+		if !argv0_ok do return -1, false
+		argv_slice[0] = argv0
+		for index in 0 ..< len(arguments) {
+			arg_cstr, arg_ok := linux_cstring_alloc(arena, arguments[index])
+			if !arg_ok do return -1, false
+			argv_slice[index + 1] = arg_cstr
+		}
+		argv_slice[len(arguments) + 1] = nil
+
+		env_slice := collections.array_slice(&env_ptrs)
+		child_pid := linux.process_fork()
+		if child_pid < 0 do return -1, false
+		if child_pid == 0 {
+			_ = linux.process_execute(resolved_cstr, raw_data(argv_slice), raw_data(env_slice))
+			linux.process_exit(127)
+			return 127, false
+		}
+
+		wait_status: i32 = 0
+		for {
+			waited := linux.process_wait(i32(child_pid), &wait_status, 0)
+			if waited == linux.EINTR do continue
+			if waited < 0 do return -1, false
+			break
+		}
+		if (wait_status & 0x7F) == 0 {
+			return int((wait_status >> 8) & 0xFF), true
+		}
+		return 128 + int(wait_status & 0x7F), true
+	} else {
+		return -1, false
 	}
 }

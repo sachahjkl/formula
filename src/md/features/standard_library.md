@@ -61,11 +61,13 @@ Thin, honest platform layers for hosted programs and opt-in `--impure` `#run` to
   - `write_standard_output` / `write_standard_error`
   - `stream_is_terminal`
   - `monotonic_nanoseconds`
+  - `command_line_arguments`
+  - `path_exists` / `is_directory` / `make_directory` / `list_directory` (`Directory_Entry`)
   - `read_entire_file` / `write_entire_file`
-  - `exit_process`
+  - `run_process` / `exit_process`
   Dispatch selects `formula:windows` when `target.OS == .Windows` or when running under `--impure` `#run` on a Windows host (`compiler.HOST_OS == .Windows && target.OS == .Linux`); selects `formula:linux` on Linux; and compiles to clean failure stubs under `.Freestanding` or `.Modus` without pulling in Linux or Windows symbols. Pure builds never see host OS differences because `compiler.HOST_OS` is `.Unknown` unless `--impure` is passed.
-- **`formula:linux`** (`library/linux/`): canonical x86-64 Linux syscall ABI bindings and constants used by `formula:os` and Linux executables.
-- **`formula:windows`** (`library/windows/`): canonical Win32 x86-64 `kernel32.dll`, `user32.dll`, and `gdi32.dll` bindings used by `formula:os`, Windows PE32+ executables, and live GUI tools.
+- **`formula:linux`** (`library/linux/`): canonical x86-64 Linux syscall ABI bindings and constants used by `formula:os`, `elf_wrapper` modules, and standalone `formula:elf` executables (dispatching through `linux_slots` when bound by `elf_wrapper` or `--impure` `#run`, and falling back to direct `intrinsics.syscall` in standalone ELF binaries and tests; includes `File_Status`/`file_status`, `directory_read_entries`, `process_fork`, `process_execute`, and `process_wait`).
+- **`formula:windows`** (`library/windows/`): canonical Win32 x86-64 `kernel32.dll`, `user32.dll`, and `gdi32.dll` bindings used by `formula:os`, Windows PE32+ executables, and live GUI tools (including `Find_Data_W`, `Startup_Info_W`, `Process_Information`, `GetFileAttributesW`, `FindFirstFileW`/`FindNextFileW`/`FindClose`, `CreateProcessW`, `WaitForSingleObject`, and `GetExitCodeProcess`).
 
 ## Portable discovery
 
@@ -87,4 +89,4 @@ The `formula` binary locates `library/` automatically with zero configuration:
 - **Hidden global heap allocator.** Keeping arenas explicit means Layer 1 works identically in `#run`, kernels, bootloaders, and CLI tools with zero runtime startup code.
 - **Hidden global mutable state.** PRNG state, handle pools, and interners stay explicit values passed by pointer so `#run` remains pure and multi-threaded programs share no mutable globals.
 - **Radians-first trigonometry and conflated time/color scalars.** Raw `f64` angles lose exact quarter turns and invite degree/radian bugs; raw integer timestamps invite monotonic/wall-clock mixups; untyped RGB tuples invite sRGB/linear blending bugs. Explicit domain types prevent these errors at compile time.
-- **POSIX / libc emulation.** `formula:os` exposes only whole-file, standard-stream, clock, virtual-memory, and exit primitives with explicit errors, keeping platform boundaries thin and honest.
+- **POSIX / libc emulation.** `formula:os` exposes only whole-file, directory listing/stat/mkdir, command-line argument, child process, standard-stream, clock, virtual-memory, and exit primitives with explicit errors, keeping platform boundaries thin and honest.

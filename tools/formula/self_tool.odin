@@ -1,0 +1,182 @@
+package formula_tool
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+
+// Compiles the pure-Formula project tool (`tools/formula_fm/`) into `build/formula_fm`
+// (Linux ELF64) and `build/formula_fm.exe` (Windows PE32+), verifies dual-compiler
+// determinism on Linux, PE32+ header integrity, positive `check`/`modules`/`help`
+// execution, and negative diagnostics on malformed repository files.
+self_tool :: proc() -> bool {
+	if !os.exists(compiler_path_for("clang")) {
+		sources := sources_collect() or_return
+		compiler_build(.Clang, false, sources) or_return
+	}
+	when ODIN_OS != .Windows {
+		if !os.exists(compiler_path_for("chibicc")) {
+			sources := sources_collect() or_return
+			compiler_build(.Chibicc, false, sources) or_return
+		}
+	}
+
+	if err := os.make_directory_all("build/self_tool"); err != nil && err != .Exist {
+		fmt.eprintfln("formula: cannot create build/self_tool: %v", err)
+		return false
+	}
+
+	clang_formula := compiler_path_for("clang")
+	host_bin: string
+	release_bin: string
+
+	when ODIN_OS == .Windows {
+		// 1. Build native Windows PE32+ tool (debug + release) and validate PE headers.
+		st, out := command_to_file({clang_formula, "--define", "TARGET_OS=Windows", "--out", "build", "build", "tools/formula_fm/build.fm"}, "build/self_tool/build-win.log") or_return
+		if st.exit_code != 0 {
+			fmt.eprintfln("formula: build of tools/formula_fm (Windows) failed:\n%s", string(out))
+			return false
+		}
+		exe_bytes, exe_err := os.read_entire_file("build/formula_fm.exe", context.allocator)
+		if exe_err != nil {
+			fmt.eprintfln("formula: build/formula_fm.exe missing: %v", exe_err)
+			return false
+		}
+		windows_pe_headers_check(exe_bytes, "build/formula_fm.exe") or_return
+
+		rel_st, rel_out := command_to_file({clang_formula, "--release", "--define", "TARGET_OS=Windows", "--out", "build/self_tool/release", "build", "tools/formula_fm/build.fm"}, "build/self_tool/build-win-release.log") or_return
+		if rel_st.exit_code != 0 {
+			fmt.eprintfln("formula: release build of tools/formula_fm (Windows) failed:\n%s", string(rel_out))
+			return false
+		}
+		rel_bytes, rel_err := os.read_entire_file("build/self_tool/release/formula_fm.exe", context.allocator)
+		if rel_err != nil {
+			fmt.eprintfln("formula: build/self_tool/release/formula_fm.exe missing: %v", rel_err)
+			return false
+		}
+		windows_pe_headers_check(rel_bytes, "build/self_tool/release/formula_fm.exe") or_return
+
+		// 2. Cross-compile Linux ELF64 tool and check ELF64 header.
+		elf_st, elf_out := command_to_file({clang_formula, "--out", "build", "build", "tools/formula_fm/build.fm"}, "build/self_tool/build-linux.log") or_return
+		if elf_st.exit_code != 0 {
+			fmt.eprintfln("formula: cross-build of tools/formula_fm (Linux) failed:\n%s", string(elf_out))
+			return false
+		}
+		elf_bytes, elf_err := os.read_entire_file("build/formula_fm", context.allocator)
+		if elf_err != nil || len(elf_bytes) < 64 || elf_bytes[0] != 0x7F || elf_bytes[1] != 'E' || elf_bytes[2] != 'L' || elf_bytes[3] != 'F' {
+			fmt.eprintln("formula: cross-compiled build/formula_fm has missing or invalid ELF64 header")
+			return false
+		}
+
+		host_bin = "build/formula_fm.exe"
+		release_bin = "build/self_tool/release/formula_fm.exe"
+	} else {
+		// 1. Build Linux ELF64 tool with both clang and chibicc and assert byte equality.
+		st, out := command_to_file({clang_formula, "--out", "build", "build", "tools/formula_fm/build.fm"}, "build/self_tool/build-clang.log") or_return
+		if st.exit_code != 0 {
+			fmt.eprintfln("formula: clang build of tools/formula_fm failed:\n%s", string(out))
+			return false
+		}
+		ch_st, ch_out := command_to_file({compiler_path_for("chibicc"), "--out", "build/self_tool/chibicc", "build", "tools/formula_fm/build.fm"}, "build/self_tool/build-chibicc.log") or_return
+		if ch_st.exit_code != 0 {
+			fmt.eprintfln("formula: chibicc build of tools/formula_fm failed:\n%s", string(ch_out))
+			return false
+		}
+		clang_bytes, clang_err := os.read_entire_file("build/formula_fm", context.allocator)
+		chibicc_bytes, chibicc_err := os.read_entire_file("build/self_tool/chibicc/formula_fm", context.allocator)
+		if clang_err != nil || chibicc_err != nil {
+			fmt.eprintln("formula: failed to read built formula_fm binaries")
+			return false
+		}
+		if string(clang_bytes) != string(chibicc_bytes) {
+			fmt.eprintln("formula: tools/formula_fm binaries built by clang and chibicc differ")
+			return false
+		}
+
+		// 2. Build release Linux ELF64 tool.
+		rel_st, rel_out := command_to_file({clang_formula, "--release", "--out", "build/self_tool/release", "build", "tools/formula_fm/build.fm"}, "build/self_tool/build-release.log") or_return
+		if rel_st.exit_code != 0 {
+			fmt.eprintfln("formula: release build of tools/formula_fm failed:\n%s", string(rel_out))
+			return false
+		}
+
+		// 3. Cross-compile Windows PE32+ tool and structurally validate its headers.
+		win_st, win_out := command_to_file({clang_formula, "--define", "TARGET_OS=Windows", "--out", "build", "build", "tools/formula_fm/build.fm"}, "build/self_tool/build-win.log") or_return
+		if win_st.exit_code != 0 {
+			fmt.eprintfln("formula: Windows cross-build of tools/formula_fm failed:\n%s", string(win_out))
+			return false
+		}
+		win_bytes, win_err := os.read_entire_file("build/formula_fm.exe", context.allocator)
+		if win_err != nil {
+			fmt.eprintfln("formula: cross-compiled build/formula_fm.exe missing: %v", win_err)
+			return false
+		}
+		windows_pe_headers_check(win_bytes, "build/formula_fm.exe") or_return
+
+		host_bin = "build/formula_fm"
+		release_bin = "build/self_tool/release/formula_fm"
+	}
+
+	// 4. Execute `check`, `modules`, and `help` on the real repository.
+	check_st, check_out := command_to_file({host_bin, "check"}, "build/self_tool/check.log") or_return
+	if check_st.exit_code != 0 || !strings.contains(string(check_out), "check ok") {
+		fmt.eprintfln("formula: %s check failed (exit %d):\n%s", host_bin, check_st.exit_code, string(check_out))
+		return false
+	}
+	rel_check_st, rel_check_out := command_to_file({release_bin, "check"}, "build/self_tool/check-release.log") or_return
+	if rel_check_st.exit_code != 0 || string(rel_check_out) != string(check_out) {
+		fmt.eprintfln("formula: %s check differed or failed (exit %d):\n%s", release_bin, rel_check_st.exit_code, string(rel_check_out))
+		return false
+	}
+
+	mod_st, mod_out := command_to_file({host_bin, "modules"}, "build/self_tool/modules.log") or_return
+	mod_text := string(mod_out)
+	if mod_st.exit_code != 0 || !strings.contains(mod_text, "formula:os") || !strings.contains(mod_text, "formula:memory") || !strings.contains(mod_text, "formula:strings") {
+		fmt.eprintfln("formula: %s modules failed (exit %d):\n%s", host_bin, mod_st.exit_code, mod_text)
+		return false
+	}
+
+	help_st, help_out := command_to_file({host_bin, "help"}, "build/self_tool/help.log") or_return
+	if help_st.exit_code != 0 || !strings.contains(string(help_out), "usage: formula_fm") {
+		fmt.eprintfln("formula: %s help failed (exit %d):\n%s", host_bin, help_st.exit_code, string(help_out))
+		return false
+	}
+
+	// 5. Negative check: verify malformed repository triggers exit 1 and clear diagnostics.
+	bad_root := "build/self_tool/bad_repo"
+	bad_fragments := fmt.tprintf("%s/changelog.d", bad_root)
+	if os.exists(bad_root) {
+		_ = os.remove_all(bad_root)
+	}
+	if err := os.make_directory_all(bad_fragments); err != nil && err != .Exist {
+		fmt.eprintfln("formula: cannot create %s: %v", bad_fragments, err)
+		return false
+	}
+	defer _ = os.remove_all(bad_root)
+
+	if err := os.write_entire_file(fmt.tprintf("%s/CHANGELOG.md", bad_root), transmute([]byte)string("# Wrong\n")); err != nil {
+		fmt.eprintfln("formula: cannot write bad CHANGELOG.md: %v", err)
+		return false
+	}
+	if err := os.write_entire_file(fmt.tprintf("%s/bad-fragment.md", bad_fragments), transmute([]byte)string("type: Unknown\n\nno bold\n")); err != nil {
+		fmt.eprintfln("formula: cannot write bad fragment: %v", err)
+		return false
+	}
+	if err := os.write_entire_file(fmt.tprintf("%s/ROADMAP.md", bad_root), transmute([]byte)string("# Roadmap\n\n## Now\n\nnot a bullet\n")); err != nil {
+		fmt.eprintfln("formula: cannot write bad ROADMAP.md: %v", err)
+		return false
+	}
+
+	bad_st, bad_out := command_to_file({host_bin, "check", bad_root}, "build/self_tool/bad-check.log") or_return
+	bad_text := string(bad_out)
+	if bad_st.exit_code != 1 ||
+	   !strings.contains(bad_text, "the title is not # Changelog") ||
+	   !strings.contains(bad_text, "the name is not <yyyymmdd-hhmmss>-<subject>.md") ||
+	   !strings.contains(bad_text, "line 1 is not type:") ||
+	   !strings.contains(bad_text, "the line is not an entry of the form - **summary**: text") {
+		fmt.eprintfln("formula: %s check on malformed repo must fail with diagnostics (exit %d):\n%s", host_bin, bad_st.exit_code, bad_text)
+		return false
+	}
+
+	fmt.printfln("self_tool: %s verified (%s)", host_bin, strings.trim_space(string(check_out)))
+	return true
+}

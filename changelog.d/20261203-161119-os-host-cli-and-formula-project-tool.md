@@ -1,0 +1,3 @@
+type: Added
+
+**Host CLI primitives in `formula:os` and the first pure-Formula project tool (`tools/formula_fm/`)**: expanded `formula:os` (backed by `formula:linux` and `formula:windows`) with portable `command_line_arguments`, `path_exists`, `is_directory`, `make_directory`, `list_directory` (`Directory_Entry`), and `run_process`, with direct Linux syscall fallback for standalone `formula:elf` binaries and safe freestanding/Modus stubs. Added `tools/formula_fm/` (compiled by Formula itself to native Linux ELF64 and Windows PE32+ executables) implementing `check` (validating `CHANGELOG.md`, `changelog.d/*.md`, and `ROADMAP.md`), `modules`, and `help`, verified on both Linux and Windows by `odin run tools/formula -- self_tool` and `test`.
