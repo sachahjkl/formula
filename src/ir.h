@@ -409,7 +409,7 @@ void dead_values_remove(Ir *ir);
 void phi_blocks_collapse(Ir *ir);
 void ranges_analyze_with(Ir *ir, const Ir_Cfg *cfg);
 void ivs_strength_reduce_with(Ir *ir, const Ir_Cfg *cfg);
-void addresses_fold(Ir *ir);
+void addresses_fold(Ir *ir, bool no_simd);
 // A load takes the value of an earlier load or store of the same address
 // that dominates it, when nothing on a path between may write the address.
 void loads_forward(Ir *ir, Program *program);

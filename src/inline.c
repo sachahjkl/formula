@@ -365,8 +365,9 @@ void optimize_release(Ir *ir, Program *program, u32 procedure, Arena *arena, Dat
     }
     u8 *pure_loads = (have_cfg && has_load) ? pure_loads_find(ir, program, scratch.arena) : NULL;
     bool gvn_changed = values_number_with(ir, program, have_cfg ? &cfg : NULL, pure_loads);
+    bool no_simd = program->source.options != NULL && program->source.options->no_simd;
     if (has_shift) rotations_fold(ir);
-    if (has_mem) addresses_fold(ir);
+    if (has_mem) addresses_fold(ir, no_simd);
     if (has_load) loads_forward_with(ir, program, have_cfg ? &cfg : NULL);
     if (have_cfg && cfg.loop_count > 0) {
         invariants_hoist_with(ir, program, &cfg, pure_loads);
@@ -375,7 +376,7 @@ void optimize_release(Ir *ir, Program *program, u32 procedure, Arena *arena, Dat
     scratch_end(scratch);
     bool multi = ir->block_count > 1;
     if (multi || gvn_changed || has_mem || has_bounds || has_branch || has_shift || has_range_target) optimize_fold(ir);
-    if (program->source.options == NULL || !program->source.options->no_simd) {
+    if (!no_simd) {
         if (multi) loops_vectorize(ir);
         if (has_f64) values_pair(ir);
     }

@@ -2015,7 +2015,9 @@ static void generate_procedure(Generator *g, u32 procedure) {
     g->forward = NULL;
     g->switch_places = NULL;
     g->switch_links = NULL;
-    if (g->release && ir->block_count >= 5) {
+    // Omit inline .text switch jump tables under --no-simd so linear kernel
+    // disassemblers (e.g. llvm-objdump -d) never decode table data as x87/SIMD.
+    if (g->release && !g->e->no_simd && ir->block_count >= 5) {
         Temp scratch = scratch_begin(&g->arena, 1);
         u32 *use_counts = ARENA_PUSH_ARRAY(scratch.arena, u32, ir->count + 1);
         for (u32 b = 0; b < ir->block_count; b++) {

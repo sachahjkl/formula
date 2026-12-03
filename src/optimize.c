@@ -4099,26 +4099,29 @@ void rotations_fold(Ir *ir) {
     }
 }
 
-void addresses_fold(Ir *ir) {
+void addresses_fold(Ir *ir, bool no_simd) {
     // Lower remaining non-volatile 16-byte copies to a single 128-bit vector
-    // load/store pair so both ends participate in indexed address folding.
-    for (u32 block = 0; block < ir->block_count; block++) {
-        for (u32 k = 0; k < ir->block_instructions[block].count; k++) {
-            u32 v = ir->block_instructions[block].items[k];
-            if (ir->ops[v] != IR_COPY || (ir->b2[v] & COPY_VOLATILE) || ir->c[v] != 16) continue;
-            u32 dst = operand(ir, ir->a[v]);
-            u32 src = operand(ir, ir->b[v]);
-            u32 vec = value_append(ir, IR_VECTOR_LOAD, IR_V128, block);
-            ir->a[vec] = src;
-            ir_insert_before(ir, block, k, vec);
-            k++;
-            ir->ops[v] = IR_VECTOR_STORE;
-            ir->types[v] = IR_VOID;
-            ir->a[v] = dst;
-            ir->b[v] = vec;
-            ir->c[v] = IR_NO_VALUE;
-            ir->b2[v] = 0;
-            ir->constants[v] = 0;
+    // load/store pair so both ends participate in indexed address folding,
+    // unless --no-simd forbids implicit XMM instructions (for kernels).
+    if (!no_simd) {
+        for (u32 block = 0; block < ir->block_count; block++) {
+            for (u32 k = 0; k < ir->block_instructions[block].count; k++) {
+                u32 v = ir->block_instructions[block].items[k];
+                if (ir->ops[v] != IR_COPY || (ir->b2[v] & COPY_VOLATILE) || ir->c[v] != 16) continue;
+                u32 dst = operand(ir, ir->a[v]);
+                u32 src = operand(ir, ir->b[v]);
+                u32 vec = value_append(ir, IR_VECTOR_LOAD, IR_V128, block);
+                ir->a[vec] = src;
+                ir_insert_before(ir, block, k, vec);
+                k++;
+                ir->ops[v] = IR_VECTOR_STORE;
+                ir->types[v] = IR_VOID;
+                ir->a[v] = dst;
+                ir->b[v] = vec;
+                ir->c[v] = IR_NO_VALUE;
+                ir->b2[v] = 0;
+                ir->constants[v] = 0;
+            }
         }
     }
     Temp scratch = scratch_begin(&ir->arena, 1);
