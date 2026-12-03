@@ -1,0 +1,1964 @@
+module commands
+
+// Host output, example, ABI, CLI, Raylib, HTTP/WebSocket, self-tool, and
+// documentation verification tests executed by `formula_fm test` and `self_tool`.
+
+import "formula:collections"
+import "formula:format"
+import "formula:json"
+import "formula:memory"
+import "formula:os"
+import "formula:path"
+import "formula:strings"
+
+// ---------------------------------------------------------------------------
+// PE32+ Windows Executable Structural Verification
+// ---------------------------------------------------------------------------
+
+windows_pe_headers_check :: proc(arena: ^memory.Arena, bytes: []u8, label: string, required_imports: []string) -> bool {
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	if len(bytes) < 0x400 || bytes[0] != 'M' || bytes[1] != 'Z' {
+		return pe_fail(arena, label, "no DOS header")
+	}
+	pe_off := int(read_u32_le(bytes, 0x3C))
+	if pe_off < 0 || pe_off + 24 + 240 > len(bytes) ||
+	   bytes[pe_off] != 'P' || bytes[pe_off + 1] != 'E' || bytes[pe_off + 2] != 0 || bytes[pe_off + 3] != 0 {
+		return pe_fail(arena, label, "no PE signature")
+	}
+	if read_u16_le(bytes, pe_off + 4) != 0x8664 {
+		return pe_fail(arena, label, "the machine is not x86-64")
+	}
+	section_count := read_u16_le(bytes, pe_off + 6)
+	optional := pe_off + 24
+	if read_u16_le(bytes, pe_off + 20) != 240 || read_u16_le(bytes, optional) != 0x020B {
+		return pe_fail(arena, label, "the optional header is not of PE32+")
+	}
+	if (read_u16_le(bytes, pe_off + 22) & 0x0001) != 0 {
+		return pe_fail(arena, label, "base relocations are marked stripped")
+	}
+	if read_u16_le(bytes, optional + 40) < 6 || read_u16_le(bytes, optional + 48) < 6 {
+		return pe_fail(arena, label, "Windows OS/subsystem major version must be at least 6")
+	}
+	if read_u16_le(bytes, optional + 68) != 3 {
+		return pe_fail(arena, label, "the subsystem is not IMAGE_SUBSYSTEM_WINDOWS_CUI (3)")
+	}
+	if read_u32_le(bytes, optional + 108) != 16 {
+		return pe_fail(arena, label, "the optional header does not have 16 data directories")
+	}
+	base := read_u64_le(bytes, optional + 24)
+	section_align := int(read_u32_le(bytes, optional + 32))
+	file_align := int(read_u32_le(bytes, optional + 36))
+	image_size := int(read_u32_le(bytes, optional + 56))
+	headers_size := int(read_u32_le(bytes, optional + 60))
+	if (base % 0x10000) != 0 || section_align != 0x1000 || file_align != 0x200 || (image_size % section_align) != 0 {
+		return pe_fail(arena, label, "the base or the alignments are not those of the writer")
+	}
+	table := optional + 240
+	if section_count < 0 || table + 40 * section_count > len(bytes) {
+		return pe_fail(arena, label, "the section table runs past the file")
+	}
+	sections, alloc_ok := memory.arena_allocate_slice(arena, Pe_Section, section_count)
+	if !alloc_ok do return false
+
+	next_place := align_up_int(headers_size, section_align)
+	have_idata := false
+	for index in 0 ..< section_count {
+		at := table + 40 * index
+		sec := Pe_Section{
+			name      = trim_right_zero_bytes(bytes[at : at + 8]),
+			size      = int(read_u32_le(bytes, at + 8)),
+			place     = int(read_u32_le(bytes, at + 12)),
+			file_size = int(read_u32_le(bytes, at + 16)),
+			file_at   = int(read_u32_le(bytes, at + 20)),
+			flags     = read_u32_le(bytes, at + 36),
+		}
+		sections[index] = sec
+		if sec.place != next_place || (sec.file_at % file_align) != 0 || sec.file_at + sec.file_size > len(bytes) || sec.file_size < sec.size {
+			return pe_fail(arena, label, "a section is out of its place")
+		}
+		if sec.name == ".idata" {
+			have_idata = true
+			if (sec.flags & 0xC0000000) != 0xC0000000 {
+				return pe_fail(arena, label, ".idata section is not readable and writable")
+			}
+		}
+		next_place = sec.place + align_up_int(sec.size, section_align)
+	}
+	if !have_idata {
+		return pe_fail(arena, label, "missing .idata section")
+	}
+	if next_place != image_size {
+		return pe_fail(arena, label, "the size of the image is not the end of its last section")
+	}
+
+	entry := int(read_u32_le(bytes, optional + 16))
+	entry_in_code := false
+	for section in sections {
+		if entry >= section.place && entry < section.place + section.size && (section.flags & 0x20000000) != 0 {
+			entry_in_code = true
+		}
+	}
+	if !entry_in_code {
+		return pe_fail(arena, label, "the entry is not in a section that runs")
+	}
+	entry_file := pe_file_at(sections, entry, 32)
+	if entry_file < 0 || bytes[entry_file] != 0x31 || bytes[entry_file + 1] != 0xED || bytes[entry_file + 2] != 0x48 {
+		return pe_fail(arena, label, "entry point does not start with the Windows startup stub")
+	}
+
+	idt_rva := int(read_u32_le(bytes, optional + 112 + 8 * 1))
+	idt_size := int(read_u32_le(bytes, optional + 112 + 8 * 1 + 4))
+	iat_rva := int(read_u32_le(bytes, optional + 112 + 8 * 12))
+	iat_size := int(read_u32_le(bytes, optional + 112 + 8 * 12 + 4))
+	idt_file := pe_file_at(sections, idt_rva, idt_size)
+	iat_file := pe_file_at(sections, iat_rva, iat_size)
+	if idt_size < 40 || (idt_size % 20) != 0 || idt_file < 0 {
+		return pe_fail(arena, label, "Import Directory Table (Data Directory 1) is missing or malformed")
+	}
+	if iat_size < 16 || (iat_size % 8) != 0 || iat_file < 0 {
+		return pe_fail(arena, label, "Import Address Table (Data Directory 12) is missing or malformed")
+	}
+
+	default_req := [4]string{"CreateFileW", "WriteFile", "VirtualAlloc", "ExitProcess"}
+	req_names := required_imports if len(required_imports) > 0 else default_req[:]
+	seen_req, sr_ok := memory.arena_allocate_slice(arena, bool, len(req_names))
+	if !sr_ok do return false
+	seen_kernel32 := false
+
+	for offset := 0; offset + 20 <= idt_size; offset += 20 {
+		ilt := int(read_u32_le(bytes, idt_file + offset + 0))
+		dll_name_rva := int(read_u32_le(bytes, idt_file + offset + 12))
+		first_thunk := int(read_u32_le(bytes, idt_file + offset + 16))
+		if ilt == 0 && dll_name_rva == 0 && first_thunk == 0 do break
+		if first_thunk < iat_rva || first_thunk >= iat_rva + iat_size {
+			return pe_fail(arena, label, "descriptor FirstThunk is outside Data Directory 12 IAT range")
+		}
+		dll_file := pe_file_at(sections, dll_name_rva, 1)
+		dll_name, dll_ok := read_cstring_at(bytes, dll_file)
+		if !dll_ok {
+			return pe_fail(arena, label, "malformed DLL name in .idata")
+		}
+		if strings.ascii_equal_fold(dll_name, "kernel32.dll") {
+			seen_kernel32 = true
+		}
+		for thunk_idx := 0; ; thunk_idx += 1 {
+			ilt_file := pe_file_at(sections, ilt + thunk_idx * 8, 8)
+			thunk_file := pe_file_at(sections, first_thunk + thunk_idx * 8, 8)
+			if ilt_file < 0 || thunk_file < 0 {
+				return pe_fail(arena, label, "ILT or IAT thunk runs outside sections")
+			}
+			ilt_val := read_u64_le(bytes, ilt_file)
+			iat_val := read_u64_le(bytes, thunk_file)
+			if ilt_val != iat_val {
+				return pe_fail(arena, label, "on-disk ILT and IAT entries disagree")
+			}
+			if ilt_val == 0 do break
+			hint_rva := int(ilt_val)
+			if (hint_rva % 2) != 0 {
+				return pe_fail(arena, label, "Hint/Name entry is not 2-byte aligned")
+			}
+			hint_file := pe_file_at(sections, hint_rva, 3)
+			sym_name, sym_ok := read_cstring_at(bytes, hint_file + 2)
+			if hint_file < 0 || !sym_ok {
+				return pe_fail(arena, label, "malformed Hint/Name entry in .idata")
+			}
+			for r_idx in 0 ..< len(req_names) {
+				if sym_name == req_names[r_idx] {
+					seen_req[r_idx] = true
+				}
+			}
+		}
+	}
+	if !seen_kernel32 {
+		return pe_fail(arena, label, "missing kernel32.dll import descriptor")
+	}
+	for r_idx in 0 ..< len(req_names) {
+		if !seen_req[r_idx] {
+			return pe_fail(arena, label, "missing expected import in .idata")
+		}
+	}
+
+	relocations := int(read_u32_le(bytes, optional + 112 + 8 * 5))
+	relocations_size := int(read_u32_le(bytes, optional + 112 + 8 * 5 + 4))
+	if relocations != 0 || relocations_size != 0 {
+		at := pe_file_at(sections, relocations, relocations_size)
+		if relocations_size == 0 || at < 0 {
+			return pe_fail(arena, label, "no base relocations in a section")
+		}
+		count := 0
+		end := at + relocations_size
+		for at < end {
+			page := int(read_u32_le(bytes, at))
+			block := int(read_u32_le(bytes, at + 4))
+			if (page % section_align) != 0 || block < 8 || (block % 4) != 0 || at + block > end {
+				return pe_fail(arena, label, "a block of the base relocations is malformed")
+			}
+			for entry_at := at + 8; entry_at < at + block; entry_at += 2 {
+				word := read_u16_le(bytes, entry_at)
+				kind := word >> 12
+				if kind == 0 do continue
+				target := pe_file_at(sections, page + (word & 0xFFF), 8)
+				if kind != 10 || target < 0 {
+					return pe_fail(arena, label, "a relocation does not name an address of the image")
+				}
+				value := read_u64_le(bytes, target)
+				if value < base + 0x1000 || value >= base + u64(image_size) {
+					return pe_fail(arena, label, "a relocation target is outside the image")
+				}
+				count += 1
+			}
+			at += block
+		}
+		if count == 0 {
+			return pe_fail(arena, label, "the base relocations name no word")
+		}
+	}
+	return true
+}
+
+windows_pe_test :: proc(arena: ^memory.Arena, repo_root: string) -> bool {
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	clang_bin, cb_ok := compiler_path_in(arena, repo_root, "clang")
+	win_build, wb_ok := join_repo_path(arena, repo_root, "examples/windows_system/build.fm")
+	clang_out, co_ok := join_repo_path(arena, repo_root, "build/examples/clang")
+	rel_out, ro_ok := join_repo_path(arena, repo_root, "build/examples/release")
+	if !cb_ok || !wb_ok || !co_ok || !ro_ok do return false
+	if !make_directory_all(arena, clang_out) || !make_directory_all(arena, rel_out) do return false
+
+	c_args := [4]string{"--out", clang_out, "build", win_build}
+	c_res, c_ok := os.run_process_capture(arena, clang_bin, c_args[:])
+	if !c_ok || c_res.exit_code != 0 {
+		write_stderr("formula: the build of examples/windows_system by clang failed\n")
+		write_stderr(transmute(string)c_res.stdout_bytes)
+		write_stderr(transmute(string)c_res.stderr_bytes)
+		return false
+	}
+	c_exe_path, cep_ok := path.join(arena, clang_out, "windows_system.exe")
+	if !cep_ok do return false
+	c_bytes, cr_ok := os.read_entire_file(arena, c_exe_path)
+	if !cr_ok {
+		write_error_line(arena, "the build of examples/windows_system wrote no ", c_exe_path)
+		return false
+	}
+
+	when !os.USE_WINDOWS {
+		chibicc_bin, hb_ok := compiler_path_in(arena, repo_root, "chibicc")
+		chibicc_out, ho_ok := join_repo_path(arena, repo_root, "build/examples/chibicc")
+		if !hb_ok || !ho_ok do return false
+		if !make_directory_all(arena, chibicc_out) do return false
+
+		h_args := [4]string{"--out", chibicc_out, "build", win_build}
+		h_res, h_ok := os.run_process_capture(arena, chibicc_bin, h_args[:])
+		if !h_ok || h_res.exit_code != 0 {
+			write_stderr("formula: the build of examples/windows_system by chibicc failed\n")
+			return false
+		}
+		h_exe_path, hep_ok := path.join(arena, chibicc_out, "windows_system.exe")
+		if !hep_ok do return false
+		h_bytes, hr_ok := os.read_entire_file(arena, h_exe_path)
+		if !hr_ok || !memory.bytes_equal(c_bytes, h_bytes) {
+			write_stderr("formula: the outputs windows_system.exe of examples/windows_system from clang and chibicc differ\n")
+			return false
+		}
+	}
+
+	r_args := [5]string{"--release", "--out", rel_out, "build", win_build}
+	r_res, r_ok := os.run_process_capture(arena, clang_bin, r_args[:])
+	if !r_ok || r_res.exit_code != 0 {
+		write_stderr("formula: the release build of examples/windows_system failed\n")
+		return false
+	}
+	r_exe_path, rep_ok := path.join(arena, rel_out, "windows_system.exe")
+	if !rep_ok do return false
+	r_bytes, rr_ok := os.read_entire_file(arena, r_exe_path)
+	if !rr_ok {
+		write_error_line(arena, "the release build of examples/windows_system wrote no ", r_exe_path)
+		return false
+	}
+
+	win_required := [5]string{"CreateFileW", "WriteFile", "VirtualAlloc", "QueryPerformanceCounter", "ExitProcess"}
+	if !windows_pe_headers_check(arena, c_bytes, "examples/windows_system/windows_system.exe", win_required[:]) do return false
+	if !windows_pe_headers_check(arena, r_bytes, "examples/windows_system/windows_system.exe (release)", win_required[:]) do return false
+
+	when os.USE_WINDOWS {
+		exes := [2]string{c_exe_path, r_exe_path}
+		for exe_path in exes {
+			run_res, run_ok := os.run_process_capture(arena, exe_path, nil)
+			norm_out, n_ok := normalize_crlf(arena, transmute(string)run_res.stdout_bytes)
+			if !run_ok || !n_ok || run_res.exit_code != 0 || norm_out != "windows imports ok\n" {
+				write_error_line(arena, "windows_system.exe failed: ", exe_path)
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// Live `--impure` Visualiser, `stdlib_os`, `image_gen`, and `http_server`
+// ---------------------------------------------------------------------------
+
+visualiser_test :: proc(arena: ^memory.Arena, repo_root: string) -> bool {
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	clang_bin, cb_ok := compiler_path_in(arena, repo_root, "clang")
+	vis_dir, vd_ok := join_repo_path(arena, repo_root, "examples/visualiser")
+	hello_fm, hf_ok := join_repo_path(arena, repo_root, "examples/hello/hello.fm")
+	if !cb_ok || !vd_ok || !hf_ok do return false
+
+	// 1. Pure build without --impure must fail with 'requires --impure'.
+	pure_args := [2]string{"build", vis_dir}
+	pure_res, pure_ok := os.run_process_capture(arena, clang_bin, pure_args[:])
+	pure_comb, pc_ok := combine_process_output(arena, pure_res)
+	if !pure_ok || !pc_ok || pure_res.exit_code == 0 || !strings.contains(pure_comb, "requires --impure") {
+		write_stderr("formula: pure build of examples/visualiser must fail with 'requires --impure'\n")
+		return false
+	}
+
+	// 2. Live --impure headless visualiser (clang, and chibicc on Linux).
+	live_args := [7]string{"build", "--impure", "--define", "HEADLESS=1", "--define", "SLOW_MS=0", vis_dir}
+	c_res, c_ok := os.run_process_capture(arena, clang_bin, live_args[:])
+	c_out, cn_ok := normalize_crlf(arena, transmute(string)c_res.stdout_bytes)
+	if !c_ok || !cn_ok || c_res.exit_code != 0 || c_out != "visualiser live headless ok\n" {
+		write_stderr("formula: live visualiser by clang failed\n")
+		write_stderr(transmute(string)c_res.stdout_bytes)
+		write_stderr(transmute(string)c_res.stderr_bytes)
+		return false
+	}
+
+	when !os.USE_WINDOWS {
+		chibicc_bin, hb_ok := compiler_path_in(arena, repo_root, "chibicc")
+		if !hb_ok do return false
+		h_res, h_ok := os.run_process_capture(arena, chibicc_bin, live_args[:])
+		if !h_ok || h_res.exit_code != 0 || transmute(string)h_res.stdout_bytes != "visualiser live headless ok\n" {
+			write_stderr("formula: live visualiser by chibicc failed\n")
+			return false
+		}
+	}
+
+	// 3. --release mode and external TARGET.
+	rel_args := [8]string{"--release", "build", "--impure", "--define", "HEADLESS=1", "--define", "SLOW_MS=0", vis_dir}
+	r_res, r_ok := os.run_process_capture(arena, clang_bin, rel_args[:])
+	r_out, rn_ok := normalize_crlf(arena, transmute(string)r_res.stdout_bytes)
+	if !r_ok || !rn_ok || r_res.exit_code != 0 || r_out != "visualiser live headless ok\n" {
+		write_stderr("formula: release live visualiser failed\n")
+		return false
+	}
+
+	target_args := [1]format.Value{format.value(hello_fm)}
+	target_def, td_ok := format.format_arena(arena, "TARGET={}", target_args[:])
+	if !td_ok do return false
+	ext_args := [9]string{"build", "--impure", "--define", "HEADLESS=1", "--define", "SLOW_MS=0", "--define", target_def, vis_dir}
+	e_res, e_ok := os.run_process_capture(arena, clang_bin, ext_args[:])
+	e_out, en_ok := normalize_crlf(arena, transmute(string)e_res.stdout_bytes)
+	if !e_ok || !en_ok || e_res.exit_code != 0 || e_out != "visualiser live headless ok\n" {
+		write_stderr("formula: live visualiser with external TARGET failed\n")
+		return false
+	}
+	return true
+}
+
+stdlib_os_test :: proc(arena: ^memory.Arena, repo_root: string) -> bool {
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	clang_bin, cb_ok := compiler_path_in(arena, repo_root, "clang")
+	os_build, ob_ok := join_repo_path(arena, repo_root, "examples/stdlib_os/build.fm")
+	if !cb_ok || !ob_ok do return false
+
+	args := [3]string{"build", "--impure", os_build}
+	c_res, c_ok := os.run_process_capture(arena, clang_bin, args[:])
+	c_out, cn_ok := normalize_crlf(arena, transmute(string)c_res.stdout_bytes)
+	if !c_ok || !cn_ok || c_res.exit_code != 0 || c_out != "stdlib os smoke ok\n" {
+		write_stderr("formula: stdlib_os smoke by clang failed\n")
+		write_stderr(transmute(string)c_res.stdout_bytes)
+		write_stderr(transmute(string)c_res.stderr_bytes)
+		return false
+	}
+
+	when !os.USE_WINDOWS {
+		chibicc_bin, hb_ok := compiler_path_in(arena, repo_root, "chibicc")
+		if !hb_ok do return false
+		h_res, h_ok := os.run_process_capture(arena, chibicc_bin, args[:])
+		if !h_ok || h_res.exit_code != 0 || transmute(string)h_res.stdout_bytes != "stdlib os smoke ok\n" {
+			write_stderr("formula: stdlib_os smoke by chibicc failed\n")
+			return false
+		}
+	}
+	return true
+}
+
+image_gen_test :: proc(arena: ^memory.Arena, repo_root: string) -> bool {
+	when os.USE_WINDOWS {
+		return true
+	} else {
+		mark := memory.arena_mark(arena)
+		defer memory.arena_reset(arena, mark)
+
+		clang_bin, cb_ok := compiler_path_in(arena, repo_root, "clang")
+		chibicc_bin, hb_ok := compiler_path_in(arena, repo_root, "chibicc")
+		img_build, ib_ok := join_repo_path(arena, repo_root, "examples/image_gen/build.fm")
+		clang_out, co_ok := join_repo_path(arena, repo_root, "build/examples/image_gen/clang")
+		chibicc_out, ho_ok := join_repo_path(arena, repo_root, "build/examples/image_gen/chibicc")
+		rel_out, ro_ok := join_repo_path(arena, repo_root, "build/examples/image_gen/release")
+		if !cb_ok || !hb_ok || !ib_ok || !co_ok || !ho_ok || !ro_ok do return false
+		if !make_directory_all(arena, clang_out) || !make_directory_all(arena, chibicc_out) || !make_directory_all(arena, rel_out) do return false
+
+		c_args := [4]string{"--out", clang_out, "build", img_build}
+		h_args := [4]string{"--out", chibicc_out, "build", img_build}
+		r_args := [5]string{"--release", "--out", rel_out, "build", img_build}
+		c_res, c_ok := os.run_process_capture(arena, clang_bin, c_args[:])
+		h_res, h_ok := os.run_process_capture(arena, chibicc_bin, h_args[:])
+		r_res, r_ok := os.run_process_capture(arena, clang_bin, r_args[:])
+		if !c_ok || c_res.exit_code != 0 || !h_ok || h_res.exit_code != 0 || !r_ok || r_res.exit_code != 0 {
+			write_stderr("formula: the build of examples/image_gen failed\n")
+			return false
+		}
+
+		c_bin, cbp_ok := path.join(arena, clang_out, "image_gen")
+		h_bin, hbp_ok := path.join(arena, chibicc_out, "image_gen")
+		r_bin, rbp_ok := path.join(arena, rel_out, "image_gen")
+		if !cbp_ok || !hbp_ok || !rbp_ok do return false
+		c_bytes, cr_ok := os.read_entire_file(arena, c_bin)
+		h_bytes, hr_ok := os.read_entire_file(arena, h_bin)
+		if !cr_ok || !hr_ok || !memory.bytes_equal(c_bytes, h_bytes) {
+			write_stderr("formula: the outputs image_gen of examples/image_gen from clang and chibicc differ\n")
+			return false
+		}
+
+		bins := [2]string{c_bin, r_bin}
+		for bin_path in bins {
+			run_res, run_ok := os.run_process_capture(arena, bin_path, nil)
+			comb, cm_ok := combine_process_output(arena, run_res)
+			if !run_ok || !cm_ok || run_res.exit_code != 0 ||
+			   !strings.contains(comb, "level=INFO msg=\"image_gen complete\"") ||
+			   !strings.contains(comb, "image_gen ok: 128x128 png=") ||
+			   !strings.contains(comb, " qoi=") {
+				write_error_line(arena, "examples/image_gen execution failed: ", bin_path)
+				write_stderr(comb)
+				return false
+			}
+		}
+
+		png_path, pp_ok := join_repo_path(arena, repo_root, "build/examples/image_gen/pattern.png")
+		qoi_path, qp_ok := join_repo_path(arena, repo_root, "build/examples/image_gen/pattern.qoi")
+		if !pp_ok || !qp_ok do return false
+		png_bytes, pr_ok := os.read_entire_file(arena, png_path)
+		if !pr_ok || len(png_bytes) < 33 ||
+		   png_bytes[0] != 0x89 || png_bytes[1] != 'P' || png_bytes[2] != 'N' || png_bytes[3] != 'G' ||
+		   png_bytes[4] != '\r' || png_bytes[5] != '\n' || png_bytes[6] != 0x1A || png_bytes[7] != '\n' {
+			write_stderr("formula: examples/image_gen did not emit a valid pattern.png\n")
+			return false
+		}
+		qoi_bytes, qr_ok := os.read_entire_file(arena, qoi_path)
+		if !qr_ok || len(qoi_bytes) < 22 ||
+		   qoi_bytes[0] != 'q' || qoi_bytes[1] != 'o' || qoi_bytes[2] != 'i' || qoi_bytes[3] != 'f' {
+			write_stderr("formula: examples/image_gen did not emit a valid pattern.qoi\n")
+			return false
+		}
+		return true
+	}
+}
+
+http_server_test :: proc(arena: ^memory.Arena, repo_root: string) -> bool {
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	clang_bin, cb_ok := compiler_path_in(arena, repo_root, "clang")
+	http_build, hb_ok := join_repo_path(arena, repo_root, "examples/http_server/build.fm")
+	if !cb_ok || !hb_ok do return false
+
+	expected_stdout :: "http_server loopback ok\n"
+
+	// 1. Linux standalone ELF64 build + loopback test.
+	when !os.USE_WINDOWS {
+		chibicc_bin, chb_ok := compiler_path_in(arena, repo_root, "chibicc")
+		c_dir, cd_ok := join_repo_path(arena, repo_root, "build/examples/http_server/clang")
+		h_dir, hd_ok := join_repo_path(arena, repo_root, "build/examples/http_server/chibicc")
+		r_dir, rd_ok := join_repo_path(arena, repo_root, "build/examples/http_server/release")
+		if !chb_ok || !cd_ok || !hd_ok || !rd_ok do return false
+		if !make_directory_all(arena, c_dir) || !make_directory_all(arena, h_dir) || !make_directory_all(arena, r_dir) do return false
+
+		c_args := [4]string{"--out", c_dir, "build", http_build}
+		h_args := [4]string{"--out", h_dir, "build", http_build}
+		r_args := [5]string{"--release", "--out", r_dir, "build", http_build}
+		c_res, c_ok := os.run_process_capture(arena, clang_bin, c_args[:])
+		h_res, h_ok := os.run_process_capture(arena, chibicc_bin, h_args[:])
+		r_res, r_ok := os.run_process_capture(arena, clang_bin, r_args[:])
+		if !c_ok || c_res.exit_code != 0 || !h_ok || h_res.exit_code != 0 || !r_ok || r_res.exit_code != 0 {
+			write_stderr("formula: the build of examples/http_server failed\n")
+			return false
+		}
+		c_bin, cbp_ok := path.join(arena, c_dir, "http_server")
+		h_bin, hbp_ok := path.join(arena, h_dir, "http_server")
+		r_bin, rbp_ok := path.join(arena, r_dir, "http_server")
+		if !cbp_ok || !hbp_ok || !rbp_ok do return false
+		c_bytes, cr_ok := os.read_entire_file(arena, c_bin)
+		h_bytes, hr_ok := os.read_entire_file(arena, h_bin)
+		if !cr_ok || !hr_ok || !memory.bytes_equal(c_bytes, h_bytes) {
+			write_stderr("formula: the outputs http_server from clang and chibicc differ\n")
+			return false
+		}
+		bins := [2]string{c_bin, r_bin}
+		st_args := [1]string{"--self-test"}
+		for bin_path in bins {
+			run_res, run_ok := os.run_process_capture(arena, bin_path, st_args[:])
+			if !run_ok || run_res.exit_code != 0 || transmute(string)run_res.stdout_bytes != expected_stdout {
+				write_error_line(arena, "http_server --self-test failed: ", bin_path)
+				write_stderr(transmute(string)run_res.stdout_bytes)
+				write_stderr(transmute(string)run_res.stderr_bytes)
+				return false
+			}
+		}
+	}
+
+	// 2. Windows PE32+ cross-compile build + `.idata` check (`kernel32.dll` + `ws2_32.dll`).
+	wc_dir, wcd_ok := join_repo_path(arena, repo_root, "build/examples/http_server/windows-clang")
+	wr_dir, wrd_ok := join_repo_path(arena, repo_root, "build/examples/http_server/windows-release")
+	if !wcd_ok || !wrd_ok do return false
+	if !make_directory_all(arena, wc_dir) || !make_directory_all(arena, wr_dir) do return false
+
+	wc_args := [6]string{"--define", "TARGET_OS=Windows", "--out", wc_dir, "build", http_build}
+	wc_res, wc_ok := os.run_process_capture(arena, clang_bin, wc_args[:])
+	if !wc_ok || wc_res.exit_code != 0 {
+		write_stderr("formula: the Windows build of examples/http_server failed\n")
+		return false
+	}
+	wc_exe, wce_ok := path.join(arena, wc_dir, "http_server.exe")
+	if !wce_ok do return false
+	wc_bytes, wcr_ok := os.read_entire_file(arena, wc_exe)
+	if !wcr_ok {
+		write_error_line(arena, "Windows build of examples/http_server wrote no ", wc_exe)
+		return false
+	}
+
+	when !os.USE_WINDOWS {
+		chibicc_win_bin, chwb_ok := compiler_path_in(arena, repo_root, "chibicc")
+		wh_dir, whd_ok := join_repo_path(arena, repo_root, "build/examples/http_server/windows-chibicc")
+		if !chwb_ok || !whd_ok do return false
+		if !make_directory_all(arena, wh_dir) do return false
+		wh_args := [6]string{"--define", "TARGET_OS=Windows", "--out", wh_dir, "build", http_build}
+		wh_res, wh_ok := os.run_process_capture(arena, chibicc_win_bin, wh_args[:])
+		if !wh_ok || wh_res.exit_code != 0 {
+			write_stderr("formula: the Windows build of examples/http_server by chibicc failed\n")
+			return false
+		}
+		wh_exe, whe_ok := path.join(arena, wh_dir, "http_server.exe")
+		if !whe_ok do return false
+		wh_bytes, whr_ok := os.read_entire_file(arena, wh_exe)
+		if !whr_ok || !memory.bytes_equal(wc_bytes, wh_bytes) {
+			write_stderr("formula: the outputs http_server.exe from clang and chibicc differ\n")
+			return false
+		}
+	}
+
+	wr_args := [7]string{"--release", "--define", "TARGET_OS=Windows", "--out", wr_dir, "build", http_build}
+	wr_res, wr_ok := os.run_process_capture(arena, clang_bin, wr_args[:])
+	if !wr_ok || wr_res.exit_code != 0 {
+		write_stderr("formula: the Windows release build of examples/http_server failed\n")
+		return false
+	}
+	wr_exe, wre_ok := path.join(arena, wr_dir, "http_server.exe")
+	if !wre_ok do return false
+	wr_bytes, wrr_ok := os.read_entire_file(arena, wr_exe)
+	if !wrr_ok do return false
+
+	req_win := [10]string{
+		"ExitProcess", "CreateThread", "WSAStartup", "socket", "bind",
+		"listen", "accept", "connect", "send", "WSAPoll",
+	}
+	if !windows_pe_headers_check(arena, wc_bytes, "examples/http_server/http_server.exe (debug)", req_win[:]) do return false
+	if !windows_pe_headers_check(arena, wr_bytes, "examples/http_server/http_server.exe (release)", req_win[:]) do return false
+
+	when os.USE_WINDOWS {
+		exes := [2]string{wc_exe, wr_exe}
+		st_args := [1]string{"--self-test"}
+		for exe_path in exes {
+			run_res, run_ok := os.run_process_capture(arena, exe_path, st_args[:])
+			norm_out, n_ok := normalize_crlf(arena, transmute(string)run_res.stdout_bytes)
+			if !run_ok || !n_ok || run_res.exit_code != 0 || norm_out != expected_stdout {
+				write_error_line(arena, "http_server.exe --self-test failed: ", exe_path)
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// Raylib 5.5 Verification (ELF dynamic, ET_REL linked, and Windows PE32+)
+// ---------------------------------------------------------------------------
+
+elf_interpreter_from_file :: proc(arena: ^memory.Arena, file_path: string) -> (interpreter: string, ok: bool) {
+	mark := memory.arena_mark(arena)
+	bytes, read_ok := os.read_entire_file(arena, file_path)
+	if !read_ok || len(bytes) < 64 {
+		memory.arena_reset(arena, mark)
+		return "", false
+	}
+	if bytes[0] != 0x7F || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F' || bytes[4] != 2 {
+		memory.arena_reset(arena, mark)
+		return "", false
+	}
+	phoff := int(read_u64_le(bytes, 32))
+	phentsize := read_u16_le(bytes, 54)
+	phnum := read_u16_le(bytes, 56)
+	if phoff < 0 || phentsize < 56 || phnum <= 0 || phoff + phentsize * phnum > len(bytes) {
+		memory.arena_reset(arena, mark)
+		return "", false
+	}
+	for i in 0 ..< phnum {
+		at := phoff + i * phentsize
+		if read_u32_le(bytes, at) == 3 {
+			offset := int(read_u64_le(bytes, at + 8))
+			interp, i_ok := read_cstring_at(bytes, offset)
+			if !i_ok || len(interp) == 0 {
+				memory.arena_reset(arena, mark)
+				return "", false
+			}
+			buf: [512]u8
+			n := len(interp)
+			if n > len(buf) do n = len(buf)
+			_ = memory.bytes_copy(buf[:n], transmute([]u8)interp[:n])
+			memory.arena_reset(arena, mark)
+			return memory.arena_clone_string(arena, transmute(string)(buf[:n]))
+		}
+	}
+	memory.arena_reset(arena, mark)
+	return "", false
+}
+
+host_elf_interpreter :: proc(arena: ^memory.Arena) -> (interpreter: string, ok: bool) {
+	when !os.USE_LINUX {
+		return "", false
+	} else {
+		if env_interp, has_env := os.environment_get(arena, "ELF_INTERPRETER"); has_env && len(env_interp) > 0 {
+			return env_interp, true
+		}
+		if interp, found := elf_interpreter_from_file(arena, "/proc/self/exe"); found {
+			return interp, true
+		}
+		// `formula_fm` is statically linked (no PT_INTERP), so probe a standard
+		// dynamically linked host binary on `PATH` (works on NixOS, Nix sandbox, and FHS Linux).
+		path_env, has_path := os.environment_get(arena, "PATH")
+		if has_path && len(path_env) > 0 {
+			if dirs, sp_ok := strings.split_byte(arena, path_env, ':'); sp_ok {
+				probes := [4]string{"sh", "readelf", "clang", "env"}
+				for prog in probes {
+					for dir in dirs {
+						if len(dir) == 0 do continue
+						p_mark := memory.arena_mark(arena)
+						cand, j_ok := path.join(arena, dir, prog)
+						if j_ok && os.path_exists(cand) && !os.is_directory(cand) {
+							if interp, found := elf_interpreter_from_file(arena, cand); found {
+								return interp, true
+							}
+						}
+						memory.arena_reset(arena, p_mark)
+					}
+				}
+			}
+		}
+		return "", false
+	}
+}
+
+raylib_elf_check :: proc(arena: ^memory.Arena, dyn_bytes: []u8, obj_bytes: []u8, label: string) -> bool {
+	if len(dyn_bytes) < 64 || dyn_bytes[0] != 0x7F || dyn_bytes[1] != 'E' || dyn_bytes[2] != 'L' || dyn_bytes[3] != 'F' || read_u16_le(dyn_bytes, 16) != 2 {
+		return pe_fail(arena, label, "dynamic output is not an ELF64 ET_EXEC")
+	}
+	dyn_shoff := int(read_u64_le(dyn_bytes, 40))
+	dyn_shnum := read_u16_le(dyn_bytes, 60)
+	if dyn_shoff <= 0 || dyn_shnum < 7 || dyn_shoff + dyn_shnum * 64 > len(dyn_bytes) {
+		return pe_fail(arena, label, "dynamic output has malformed section headers")
+	}
+	dynsym_size := int(read_u64_le(dyn_bytes, dyn_shoff + 5 * 64 + 32))
+	dynstr_off := int(read_u64_le(dyn_bytes, dyn_shoff + 6 * 64 + 24))
+	dynstr_size := int(read_u64_le(dyn_bytes, dyn_shoff + 6 * 64 + 32))
+	if dynsym_size != 25 * 24 {
+		return pe_fail(arena, label, "expected 24 auto-discovered dynamic imports (25 .dynsym entries)")
+	}
+	if dynstr_off < 0 || dynstr_off + dynstr_size > len(dyn_bytes) {
+		return pe_fail(arena, label, "dynamic output has out-of-bounds .dynstr")
+	}
+	dynstr := transmute(string)(dyn_bytes[dynstr_off : dynstr_off + dynstr_size])
+	req_dyn := [3]string{"libraylib.so\x00", "GenImageColor\x00", "InitWindow\x00"}
+	for req in req_dyn {
+		if !strings.contains(dynstr, req) {
+			return pe_fail(arena, label, "dynamic output is missing expected symbol")
+		}
+	}
+	forb_dyn := [2]string{"DrawCube\x00", "CreateFileW\x00"}
+	for forb in forb_dyn {
+		if strings.contains(dynstr, forb) {
+			return pe_fail(arena, label, "dynamic output imported unused symbol")
+		}
+	}
+
+	if len(obj_bytes) < 64 || obj_bytes[0] != 0x7F || obj_bytes[1] != 'E' || obj_bytes[2] != 'L' || obj_bytes[3] != 'F' || read_u16_le(obj_bytes, 16) != 1 || read_u16_le(obj_bytes, 56) != 0 {
+		return pe_fail(arena, label, "object output is not an ELF64 ET_REL")
+	}
+	obj_shoff := int(read_u64_le(obj_bytes, 40))
+	obj_shnum := read_u16_le(obj_bytes, 60)
+	obj_shstrndx := read_u16_le(obj_bytes, 62)
+	if obj_shoff <= 0 || obj_shnum < 8 || obj_shstrndx >= obj_shnum || obj_shoff + obj_shnum * 64 > len(obj_bytes) {
+		return pe_fail(arena, label, "object output has malformed section headers")
+	}
+	shstr_off := int(read_u64_le(obj_bytes, obj_shoff + obj_shstrndx * 64 + 24))
+	shstr_size := int(read_u64_le(obj_bytes, obj_shoff + obj_shstrndx * 64 + 32))
+	if shstr_off < 0 || shstr_off + shstr_size > len(obj_bytes) || !strings.contains(transmute(string)(obj_bytes[shstr_off : shstr_off + shstr_size]), ".note.GNU-stack\x00") {
+		return pe_fail(arena, label, "object output is missing .note.GNU-stack")
+	}
+	undef_count := 0
+	seen_main := false
+	for s in 0 ..< obj_shnum {
+		hdr := obj_shoff + s * 64
+		if read_u32_le(obj_bytes, hdr + 4) != 2 do continue
+		sym_off := int(read_u64_le(obj_bytes, hdr + 24))
+		sym_size := int(read_u64_le(obj_bytes, hdr + 32))
+		str_idx := int(read_u32_le(obj_bytes, hdr + 40))
+		first_global := int(read_u32_le(obj_bytes, hdr + 44))
+		str_off := int(read_u64_le(obj_bytes, obj_shoff + str_idx * 64 + 24))
+		str_size := int(read_u64_le(obj_bytes, obj_shoff + str_idx * 64 + 32))
+		if sym_off < 0 || sym_off + sym_size > len(obj_bytes) || str_off < 0 || str_off + str_size > len(obj_bytes) {
+			return pe_fail(arena, label, "object output has out-of-bounds .symtab/.strtab")
+		}
+		strtab := transmute(string)(obj_bytes[str_off : str_off + str_size])
+		for forb in forb_dyn {
+			if strings.contains(strtab, forb) {
+				return pe_fail(arena, label, "object output emitted unused symbol")
+			}
+		}
+		count := sym_size / 24
+		for i := 1; i < count; i += 1 {
+			ent := sym_off + i * 24
+			name_off := int(read_u32_le(obj_bytes, ent + 0))
+			bind := obj_bytes[ent + 4] >> 4
+			shndx := read_u16_le(obj_bytes, ent + 6)
+			if i < first_global && bind != 0 {
+				return pe_fail(arena, label, "non-local symbol before .symtab sh_info")
+			}
+			if i >= first_global && bind == 0 {
+				return pe_fail(arena, label, "local symbol at or after .symtab sh_info")
+			}
+			if shndx == 0 do undef_count += 1
+			if bind == 1 && shndx != 0 && name_off > 0 {
+				sym_name, name_ok := read_cstring_at(obj_bytes, str_off + name_off)
+				if name_ok && sym_name == "main" do seen_main = true
+			}
+		}
+	}
+	if !seen_main || undef_count != 24 {
+		return pe_fail(arena, label, "object output expected global main and 24 SHN_UNDEF symbols")
+	}
+	return true
+}
+
+raylib_windows_pe_check :: proc(arena: ^memory.Arena, bytes: []u8, label: string) -> bool {
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	if len(bytes) < 0x400 || bytes[0] != 'M' || bytes[1] != 'Z' {
+		return pe_fail(arena, label, "no DOS header")
+	}
+	pe_off := int(read_u32_le(bytes, 0x3C))
+	if pe_off < 0 || pe_off + 24 + 240 > len(bytes) ||
+	   bytes[pe_off] != 'P' || bytes[pe_off + 1] != 'E' || bytes[pe_off + 2] != 0 || bytes[pe_off + 3] != 0 {
+		return pe_fail(arena, label, "no PE signature")
+	}
+	if read_u16_le(bytes, pe_off + 4) != 0x8664 {
+		return pe_fail(arena, label, "the machine is not x86-64")
+	}
+	section_count := read_u16_le(bytes, pe_off + 6)
+	optional := pe_off + 24
+	if read_u16_le(bytes, pe_off + 20) != 240 || read_u16_le(bytes, optional) != 0x020B {
+		return pe_fail(arena, label, "the optional header is not of PE32+")
+	}
+	if read_u16_le(bytes, optional + 68) != 3 {
+		return pe_fail(arena, label, "the subsystem is not IMAGE_SUBSYSTEM_WINDOWS_CUI (3)")
+	}
+	section_align := int(read_u32_le(bytes, optional + 32))
+	file_align := int(read_u32_le(bytes, optional + 36))
+	if section_align != 0x1000 || file_align != 0x200 {
+		return pe_fail(arena, label, "unexpected PE32+ alignments")
+	}
+	table := optional + 240
+	if section_count < 0 || table + 40 * section_count > len(bytes) {
+		return pe_fail(arena, label, "the section table runs past the file")
+	}
+	sections, alloc_ok := memory.arena_allocate_slice(arena, Pe_Section, section_count)
+	if !alloc_ok do return false
+	for index in 0 ..< section_count {
+		at := table + 40 * index
+		sec := Pe_Section{
+			name      = trim_right_zero_bytes(bytes[at : at + 8]),
+			size      = int(read_u32_le(bytes, at + 8)),
+			place     = int(read_u32_le(bytes, at + 12)),
+			file_size = int(read_u32_le(bytes, at + 16)),
+			file_at   = int(read_u32_le(bytes, at + 20)),
+			flags     = read_u32_le(bytes, at + 36),
+		}
+		sections[index] = sec
+		if (sec.file_at % file_align) != 0 || sec.file_at + sec.file_size > len(bytes) || sec.file_size < sec.size {
+			return pe_fail(arena, label, "a section is out of its place")
+		}
+	}
+
+	idt_rva := int(read_u32_le(bytes, optional + 112 + 8 * 1))
+	idt_size := int(read_u32_le(bytes, optional + 112 + 8 * 1 + 4))
+	iat_rva := int(read_u32_le(bytes, optional + 112 + 8 * 12))
+	iat_size := int(read_u32_le(bytes, optional + 112 + 8 * 12 + 4))
+	idt_file := pe_file_at(sections, idt_rva, idt_size)
+	iat_file := pe_file_at(sections, iat_rva, iat_size)
+	if idt_size < 60 || (idt_size % 20) != 0 || idt_file < 0 || iat_size < 16 || iat_file < 0 {
+		return pe_fail(arena, label, "Import Directory Table or IAT is missing or malformed")
+	}
+
+	seen_kernel32 := false
+	seen_raylib := false
+	kernel32_count := 0
+	raylib_count := 0
+	required_rl := [4]string{"InitWindow", "GenImageColor", "GetImageColor", "UnloadImage"}
+	seen_req_rl: [4]bool
+	seen_exit := false
+
+	for offset := 0; offset + 20 <= idt_size; offset += 20 {
+		ilt := int(read_u32_le(bytes, idt_file + offset + 0))
+		dll_rva := int(read_u32_le(bytes, idt_file + offset + 12))
+		first_thunk := int(read_u32_le(bytes, idt_file + offset + 16))
+		if ilt == 0 && dll_rva == 0 && first_thunk == 0 do break
+		dll_file := pe_file_at(sections, dll_rva, 1)
+		dll_name, dll_ok := read_cstring_at(bytes, dll_file)
+		if !dll_ok do return pe_fail(arena, label, "malformed DLL name in .idata")
+		is_k32 := strings.ascii_equal_fold(dll_name, "kernel32.dll")
+		is_rl := strings.ascii_equal_fold(dll_name, "raylib.dll")
+		if is_k32 do seen_kernel32 = true
+		if is_rl do seen_raylib = true
+		for thunk_idx := 0; ; thunk_idx += 1 {
+			ilt_file := pe_file_at(sections, ilt + thunk_idx * 8, 8)
+			thunk_file := pe_file_at(sections, first_thunk + thunk_idx * 8, 8)
+			if ilt_file < 0 || thunk_file < 0 do return pe_fail(arena, label, "ILT or IAT thunk runs outside sections")
+			ilt_val := read_u64_le(bytes, ilt_file)
+			iat_val := read_u64_le(bytes, thunk_file)
+			if ilt_val != iat_val do return pe_fail(arena, label, "on-disk ILT and IAT entries disagree")
+			if ilt_val == 0 do break
+			hint_file := pe_file_at(sections, int(ilt_val), 3)
+			sym_name, sym_ok := read_cstring_at(bytes, hint_file + 2)
+			if hint_file < 0 || !sym_ok do return pe_fail(arena, label, "malformed Hint/Name entry in .idata")
+			if is_k32 {
+				kernel32_count += 1
+				if sym_name == "ExitProcess" do seen_exit = true
+				if sym_name == "CreateThread" do return pe_fail(arena, label, "imported unused kernel32.dll symbol CreateThread")
+			}
+			if is_rl {
+				raylib_count += 1
+				if sym_name == "DrawCube" do return pe_fail(arena, label, "imported unused raylib.dll symbol DrawCube")
+				for idx in 0 ..< 4 {
+					if sym_name == required_rl[idx] do seen_req_rl[idx] = true
+				}
+			}
+		}
+	}
+	if !seen_kernel32 || !seen_exit || kernel32_count != 4 {
+		return pe_fail(arena, label, "expected kernel32.dll with 4 minimal imports including ExitProcess")
+	}
+	if !seen_raylib || raylib_count != 24 {
+		return pe_fail(arena, label, "expected raylib.dll with 24 minimal imports")
+	}
+	for idx in 0 ..< 4 {
+		if !seen_req_rl[idx] do return pe_fail(arena, label, "missing expected raylib.dll import")
+	}
+	return true
+}
+
+raylib_windows_test :: proc(arena: ^memory.Arena, repo_root: string) -> bool {
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	clang_bin, cb_ok := compiler_path_in(arena, repo_root, "clang")
+	rl_build, rb_ok := join_repo_path(arena, repo_root, "examples/raylib/build.fm")
+	wc_dir, wcd_ok := join_repo_path(arena, repo_root, "build/examples/raylib/windows-clang")
+	wr_dir, wrd_ok := join_repo_path(arena, repo_root, "build/examples/raylib/windows-release")
+	if !cb_ok || !rb_ok || !wcd_ok || !wrd_ok do return false
+	if !make_directory_all(arena, wc_dir) || !make_directory_all(arena, wr_dir) do return false
+
+	wc_args := [6]string{"--define", "TARGET_OS=Windows", "--out", wc_dir, "build", rl_build}
+	wc_res, wc_ok := os.run_process_capture(arena, clang_bin, wc_args[:])
+	if !wc_ok || wc_res.exit_code != 0 {
+		write_stderr("formula: the Windows build of examples/raylib failed\n")
+		return false
+	}
+	wc_exe, wce_ok := path.join(arena, wc_dir, "raylib_demo.exe")
+	if !wce_ok do return false
+	wc_bytes, wcr_ok := os.read_entire_file(arena, wc_exe)
+	if !wcr_ok do return false
+
+	when !os.USE_WINDOWS {
+		chibicc_bin, chb_ok := compiler_path_in(arena, repo_root, "chibicc")
+		wh_dir, whd_ok := join_repo_path(arena, repo_root, "build/examples/raylib/windows-chibicc")
+		if !chb_ok || !whd_ok do return false
+		if !make_directory_all(arena, wh_dir) do return false
+		wh_args := [6]string{"--define", "TARGET_OS=Windows", "--out", wh_dir, "build", rl_build}
+		wh_res, wh_ok := os.run_process_capture(arena, chibicc_bin, wh_args[:])
+		if !wh_ok || wh_res.exit_code != 0 {
+			write_stderr("formula: the Windows build of examples/raylib by chibicc failed\n")
+			return false
+		}
+		wh_exe, whe_ok := path.join(arena, wh_dir, "raylib_demo.exe")
+		if !whe_ok do return false
+		wh_bytes, whr_ok := os.read_entire_file(arena, wh_exe)
+		if !whr_ok || !memory.bytes_equal(wc_bytes, wh_bytes) {
+			write_stderr("formula: the outputs raylib_demo.exe from clang and chibicc differ\n")
+			return false
+		}
+	}
+
+	wr_args := [7]string{"--release", "--define", "TARGET_OS=Windows", "--out", wr_dir, "build", rl_build}
+	wr_res, wr_ok := os.run_process_capture(arena, clang_bin, wr_args[:])
+	if !wr_ok || wr_res.exit_code != 0 {
+		write_stderr("formula: the Windows release build of examples/raylib failed\n")
+		return false
+	}
+	wr_exe, wre_ok := path.join(arena, wr_dir, "raylib_demo.exe")
+	if !wre_ok do return false
+	wr_bytes, wrr_ok := os.read_entire_file(arena, wr_exe)
+	if !wrr_ok do return false
+
+	if !raylib_windows_pe_check(arena, wc_bytes, "examples/raylib/raylib_demo.exe (debug)") do return false
+	return raylib_windows_pe_check(arena, wr_bytes, "examples/raylib/raylib_demo.exe (release)")
+}
+
+raylib_build_args :: proc(arena: ^memory.Arena, release: bool, out_dir: string, def_interp: string, has_rl_lib: bool, def_rl: string, rl_build: string) -> (args: []string, ok: bool) {
+	cmd := collections.array_make(arena, string)
+	if release {
+		if !collections.array_append(&cmd, "--release") do return nil, false
+	}
+	head := [4]string{"--out", out_dir, "--define", def_interp}
+	for item in head {
+		if !collections.array_append(&cmd, item) do return nil, false
+	}
+	if has_rl_lib {
+		if !collections.array_append(&cmd, "--define") || !collections.array_append(&cmd, def_rl) do return nil, false
+	}
+	if !collections.array_append(&cmd, "build") || !collections.array_append(&cmd, rl_build) do return nil, false
+	return collections.array_slice(&cmd), true
+}
+
+raylib_test :: proc(arena: ^memory.Arena, repo_root: string) -> bool {
+	when os.USE_WINDOWS {
+		return raylib_windows_test(arena, repo_root)
+	} else {
+		mark := memory.arena_mark(arena)
+		defer memory.arena_reset(arena, mark)
+
+		interp, interp_ok := host_elf_interpreter(arena)
+		if !interp_ok || len(interp) == 0 {
+			interp = "/lib64/ld-linux-x86-64.so.2"
+		}
+		interp_args := [1]format.Value{format.value(interp)}
+		def_interp, di_ok := format.format_arena(arena, "ELF_INTERPRETER={}", interp_args[:])
+		if !di_ok do return false
+
+		raylib_lib, has_rl_lib := os.environment_get(arena, "RAYLIB_LIB")
+		has_rl_lib = has_rl_lib && len(raylib_lib) > 0
+		def_rl := ""
+		if has_rl_lib {
+			rl_args := [1]format.Value{format.value(raylib_lib)}
+			formatted, dr_ok := format.format_arena(arena, "RAYLIB_LIB={}", rl_args[:])
+			if !dr_ok do return false
+			def_rl = formatted
+		}
+
+		clang_bin, cb_ok := compiler_path_in(arena, repo_root, "clang")
+		chibicc_bin, hb_ok := compiler_path_in(arena, repo_root, "chibicc")
+		rl_build, rb_ok := join_repo_path(arena, repo_root, "examples/raylib/build.fm")
+		c_dir, cd_ok := join_repo_path(arena, repo_root, "build/examples/raylib/clang")
+		h_dir, hd_ok := join_repo_path(arena, repo_root, "build/examples/raylib/chibicc")
+		r_dir, rd_ok := join_repo_path(arena, repo_root, "build/examples/raylib/release")
+		if !cb_ok || !hb_ok || !rb_ok || !cd_ok || !hd_ok || !rd_ok do return false
+		if !make_directory_all(arena, c_dir) || !make_directory_all(arena, h_dir) || !make_directory_all(arena, r_dir) do return false
+
+		c_args, ca_ok := raylib_build_args(arena, false, c_dir, def_interp, has_rl_lib, def_rl, rl_build)
+		h_args, ha_ok := raylib_build_args(arena, false, h_dir, def_interp, has_rl_lib, def_rl, rl_build)
+		r_args, ra_ok := raylib_build_args(arena, true, r_dir, def_interp, has_rl_lib, def_rl, rl_build)
+		if !ca_ok || !ha_ok || !ra_ok do return false
+
+		c_res, c_ok := os.run_process_capture(arena, clang_bin, c_args)
+		h_res, h_ok := os.run_process_capture(arena, chibicc_bin, h_args)
+		r_res, r_ok := os.run_process_capture(arena, clang_bin, r_args)
+		if !c_ok || c_res.exit_code != 0 || !h_ok || h_res.exit_code != 0 || !r_ok || r_res.exit_code != 0 {
+			write_stderr("formula: the build of examples/raylib failed\n")
+			return false
+		}
+
+		c_dyn_p, p1 := path.join(arena, c_dir, "raylib_demo")
+		c_obj_p, p2 := path.join(arena, c_dir, "raylib_demo.o")
+		c_gen_p, p3 := path.join(arena, c_dir, "raylib.fm")
+		h_dyn_p, p4 := path.join(arena, h_dir, "raylib_demo")
+		h_obj_p, p5 := path.join(arena, h_dir, "raylib_demo.o")
+		h_gen_p, p6 := path.join(arena, h_dir, "raylib.fm")
+		r_dyn_p, p7 := path.join(arena, r_dir, "raylib_demo")
+		r_obj_p, p8 := path.join(arena, r_dir, "raylib_demo.o")
+		if !p1 || !p2 || !p3 || !p4 || !p5 || !p6 || !p7 || !p8 do return false
+
+		c_dyn, r1 := os.read_entire_file(arena, c_dyn_p)
+		c_obj, r2 := os.read_entire_file(arena, c_obj_p)
+		c_gen, r3 := os.read_entire_file(arena, c_gen_p)
+		h_dyn, r4 := os.read_entire_file(arena, h_dyn_p)
+		h_obj, r5 := os.read_entire_file(arena, h_obj_p)
+		h_gen, r6 := os.read_entire_file(arena, h_gen_p)
+		r_dyn, r7 := os.read_entire_file(arena, r_dyn_p)
+		r_obj, r8 := os.read_entire_file(arena, r_obj_p)
+		if !r1 || !r2 || !r3 || !r4 || !r5 || !r6 || !r7 || !r8 {
+			write_stderr("formula: examples/raylib did not write expected outputs\n")
+			return false
+		}
+		if !memory.bytes_equal(c_gen, h_gen) {
+			write_stderr("formula: the generated raylib.fm from clang and chibicc differ\n")
+			return false
+		}
+		if !memory.bytes_equal(c_dyn, h_dyn) {
+			write_stderr("formula: the outputs raylib_demo from clang and chibicc differ\n")
+			return false
+		}
+		if !memory.bytes_equal(c_obj, h_obj) {
+			write_stderr("formula: the outputs raylib_demo.o from clang and chibicc differ\n")
+			return false
+		}
+
+		if !raylib_elf_check(arena, c_dyn, c_obj, "examples/raylib (debug)") do return false
+		if !raylib_elf_check(arena, r_dyn, r_obj, "examples/raylib (release)") do return false
+
+		c_linked_p, lp1 := path.join(arena, c_dir, "raylib_demo_linked")
+		r_linked_p, lp2 := path.join(arena, r_dir, "raylib_demo_linked")
+		if !lp1 || !lp2 do return false
+
+		folders := [2]string{c_dir, r_dir}
+		for folder in folders {
+			obj_p, op_ok := path.join(arena, folder, "raylib_demo.o")
+			out_p, outp_ok := path.join(arena, folder, "raylib_demo_linked")
+			if !op_ok || !outp_ok do return false
+			link_cmd := collections.array_make(arena, string)
+			if !collections.array_append(&link_cmd, "-no-pie") || !collections.array_append(&link_cmd, obj_p) do return false
+			if has_rl_lib {
+				la := [1]format.Value{format.value(raylib_lib)}
+				l_flag, lf_ok := format.format_arena(arena, "-L{}", la[:])
+				rpath_flag, rf_ok := format.format_arena(arena, "-Wl,-rpath,{}", la[:])
+				if !lf_ok || !rf_ok do return false
+				if !collections.array_append(&link_cmd, l_flag) || !collections.array_append(&link_cmd, rpath_flag) do return false
+			}
+			tail := [3]string{"-lraylib", "-o", out_p}
+			for item in tail {
+				if !collections.array_append(&link_cmd, item) do return false
+			}
+			if !run_checked_process(arena, "cc", collections.array_slice(&link_cmd)) do return false
+		}
+
+		expected_stdout :: "raylib 5.5 headless ok: image=64x64 red=(230,41,55,255) blue=(0,121,241,255) bg=(80,80,80,255) hsv=(0,255,0,255) alpha=127 overlap=12x8\n"
+		bins := [4]string{c_dyn_p, r_dyn_p, c_linked_p, r_linked_p}
+		hl_args := [1]string{"--headless"}
+		for bin_path in bins {
+			run_res, run_ok := os.run_process_capture(arena, bin_path, hl_args[:])
+			if !run_ok || run_res.exit_code != 0 || transmute(string)run_res.stdout_bytes != expected_stdout {
+				write_error_line(arena, "raylib --headless failed: ", bin_path)
+				write_stderr(transmute(string)run_res.stdout_bytes)
+				write_stderr(transmute(string)run_res.stderr_bytes)
+				return false
+			}
+		}
+
+		return raylib_windows_test(arena, repo_root)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// CLI, Examples, and ELF Symbol Verification
+// ---------------------------------------------------------------------------
+
+cli_test :: proc(arena: ^memory.Arena, repo_root: string) -> bool {
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	clang_bin, cb_ok := compiler_path_in(arena, repo_root, "clang")
+	arith_fm, af_ok := join_repo_path(arena, repo_root, "tests/arithmetic.fm")
+	if !cb_ok || !af_ok do return false
+
+	help_args := [1]string{"--help"}
+	help_res, h_ok := os.run_process_capture(arena, clang_bin, help_args[:])
+	help_text := transmute(string)help_res.stdout_bytes
+	if !h_ok || help_res.exit_code != 0 || strings.contains(help_text, "\x1b") {
+		write_stderr("formula: --help failed or contained ANSI escapes on non-TTY\n")
+		return false
+	}
+	req_help := [4]string{"Usage", "Commands", "Options", "Examples"}
+	for req in req_help {
+		if !strings.contains(help_text, req) {
+			write_error_line(arena, "--help output missing section ", req)
+			return false
+		}
+	}
+
+	ver_args := [1]string{"--version"}
+	ver_res, v_ok := os.run_process_capture(arena, clang_bin, ver_args[:])
+	ver_text, vn_ok := normalize_crlf(arena, transmute(string)ver_res.stdout_bytes)
+	ev_args := [1]format.Value{format.value(FORMULA_VERSION)}
+	expected_ver, ev_ok := format.format_arena(arena, "formula {}\n", ev_args[:])
+	if !v_ok || !vn_ok || !ev_ok || ver_res.exit_code != 0 || ver_text != expected_ver || strings.contains(ver_text, "\x1b") {
+		write_stderr("formula: --version gave unexpected output\n")
+		return false
+	}
+
+	single_args := [2]string{"test", arith_fm}
+	s_res, s_ok := os.run_process_capture(arena, clang_bin, single_args[:])
+	s_text, sn_ok := normalize_crlf(arena, transmute(string)s_res.stdout_bytes)
+	if !s_ok || !sn_ok || s_res.exit_code != 0 || s_text != "1 of 1 test files pass\n" || strings.contains(s_text, "\x1b") {
+		write_stderr("formula: single-file test gave unexpected output\n")
+		return false
+	}
+
+	when os.USE_WINDOWS {
+		exe_bytes, r_ok := os.read_entire_file(arena, clang_bin)
+		if !r_ok || len(exe_bytes) < 0x100 {
+			write_error_line(arena, "cannot read ", clang_bin)
+			return false
+		}
+		pe_off := int(read_u32_le(exe_bytes, 0x3C))
+		optional := pe_off + 24
+		rsrc_rva := read_u32_le(exe_bytes, optional + 112 + 8 * 2)
+		rsrc_size := read_u32_le(exe_bytes, optional + 112 + 8 * 2 + 4)
+		if rsrc_rva == 0 || rsrc_size == 0 {
+			write_error_line(arena, "missing PE32+ .rsrc icon/version resource directory in ", clang_bin)
+			return false
+		}
+	}
+	return true
+}
+
+Example_Spec :: struct {
+	folder:        string,
+	program:       string,
+	exit_code:     int,
+	output:        string,
+	extra_output:  string,
+	needs_modus:   bool,
+}
+
+examples_test :: proc(arena: ^memory.Arena, repo_root: string) -> bool {
+	when os.USE_WINDOWS {
+		return true
+	} else {
+		mark := memory.arena_mark(arena)
+		defer memory.arena_reset(arena, mark)
+
+		clang_bin, cb_ok := compiler_path_in(arena, repo_root, "clang")
+		chibicc_bin, hb_ok := compiler_path_in(arena, repo_root, "chibicc")
+		c_dir, cd_ok := join_repo_path(arena, repo_root, "build/examples/clang")
+		h_dir, hd_ok := join_repo_path(arena, repo_root, "build/examples/chibicc")
+		r_dir, rd_ok := join_repo_path(arena, repo_root, "build/examples/release")
+		modus_dir, md_ok := join_repo_path(arena, repo_root, "build/modus")
+		if !cb_ok || !hb_ok || !cd_ok || !hd_ok || !rd_ok || !md_ok do return false
+		if !make_directory_all(arena, c_dir) || !make_directory_all(arena, h_dir) || !make_directory_all(arena, r_dir) do return false
+		has_modus := os.is_directory(modus_dir)
+
+		specs := [6]Example_Spec{
+			{"examples/hello", "hello", 7, "hello from formula\n", "", false},
+			{"examples/commands", "commands", 2, "hello: hello\ngoodbye: goodbye\n", "", false},
+			{"examples/assert", "assert", 3, "check:34: the value is 10 or more\n", "", false},
+			{"examples/bounds", "bounds", 4, "sum:35: index 8 is out of the bounds 0..<8\n", "", false},
+			{"examples/first_module", "answer", 42, "", "answer.module", true},
+			{"examples/linux_system", "linux_system", 0, "linux imports ok\n", "linux_system.module", true},
+		}
+
+		release_differs := false
+		for spec in specs {
+			if spec.needs_modus && !has_modus do continue
+			ex_mark := memory.arena_mark(arena)
+
+			ex_dir, ed_ok := join_repo_path(arena, repo_root, spec.folder)
+			ex_build, eb_ok := path.join(arena, ex_dir, "build.fm")
+			if !ed_ok || !eb_ok {
+				memory.arena_reset(arena, ex_mark)
+				return false
+			}
+
+			c_args := [4]string{"--out", c_dir, "build", ex_build}
+			h_args := [4]string{"--out", h_dir, "build", ex_build}
+			r_args := [5]string{"--release", "--out", r_dir, "build", ex_build}
+			c_res, c_ok := os.run_process_capture(arena, clang_bin, c_args[:])
+			h_res, h_ok := os.run_process_capture(arena, chibicc_bin, h_args[:])
+			if !c_ok || c_res.exit_code != 0 || !h_ok || h_res.exit_code != 0 {
+				write_error_line(arena, "the build of example failed: ", spec.folder)
+				memory.arena_reset(arena, ex_mark)
+				return false
+			}
+
+			c_prog, cp_ok := path.join(arena, c_dir, spec.program)
+			h_prog, hp_ok := path.join(arena, h_dir, spec.program)
+			if !cp_ok || !hp_ok {
+				memory.arena_reset(arena, ex_mark)
+				return false
+			}
+			c_bytes, cr_ok := os.read_entire_file(arena, c_prog)
+			h_bytes, hr_ok := os.read_entire_file(arena, h_prog)
+			if !cr_ok || !hr_ok || !memory.bytes_equal(c_bytes, h_bytes) {
+				write_error_line(arena, "example output from clang and chibicc differs: ", spec.folder)
+				memory.arena_reset(arena, ex_mark)
+				return false
+			}
+			if len(spec.extra_output) > 0 {
+				c_ex, cex_ok := path.join(arena, c_dir, spec.extra_output)
+				h_ex, hex_ok := path.join(arena, h_dir, spec.extra_output)
+				if !cex_ok || !hex_ok {
+					memory.arena_reset(arena, ex_mark)
+					return false
+				}
+				cex_b, cer_ok := os.read_entire_file(arena, c_ex)
+				hex_b, her_ok := os.read_entire_file(arena, h_ex)
+				if !cer_ok || !her_ok || !memory.bytes_equal(cex_b, hex_b) {
+					write_error_line(arena, "extra example output from clang and chibicc differs: ", spec.extra_output)
+					memory.arena_reset(arena, ex_mark)
+					return false
+				}
+			}
+
+			run_res, run_ok := os.run_process_capture(arena, c_prog, nil)
+			run_comb, rc_ok := combine_process_output(arena, run_res)
+			if !run_ok || !rc_ok || run_res.exit_code != spec.exit_code || run_comb != spec.output {
+				write_error_line(arena, "example gave wrong exit code or output: ", spec.folder)
+				write_stderr(run_comb)
+				memory.arena_reset(arena, ex_mark)
+				return false
+			}
+
+			r_res, r_ok := os.run_process_capture(arena, clang_bin, r_args[:])
+			if !r_ok || r_res.exit_code != 0 {
+				write_error_line(arena, "the release build of example failed: ", spec.folder)
+				memory.arena_reset(arena, ex_mark)
+				return false
+			}
+			r_prog, rp_ok := path.join(arena, r_dir, spec.program)
+			if !rp_ok {
+				memory.arena_reset(arena, ex_mark)
+				return false
+			}
+			rr_res, rr_ok := os.run_process_capture(arena, r_prog, nil)
+			rr_comb, rrc_ok := combine_process_output(arena, rr_res)
+			if !rr_ok || !rrc_ok || rr_res.exit_code != spec.exit_code || rr_comb != spec.output {
+				write_error_line(arena, "release example gave wrong exit code or output: ", spec.folder)
+				memory.arena_reset(arena, ex_mark)
+				return false
+			}
+			if r_bytes, rb_ok := os.read_entire_file(arena, r_prog); rb_ok {
+				if !memory.bytes_equal(c_bytes, r_bytes) {
+					release_differs = true
+				}
+			}
+			memory.arena_reset(arena, ex_mark)
+		}
+
+		if !release_differs {
+			write_stderr("formula: each release build of the examples equals its debug build\n")
+			return false
+		}
+		return true
+	}
+}
+
+elf_check_symbols :: proc(arena: ^memory.Arena, bin_path: string, syms: []string) -> bool {
+	args := [2]string{"-sW", bin_path}
+	res, ok := os.run_process_capture(arena, "readelf", args[:])
+	if !ok || res.exit_code != 0 {
+		write_error_line(arena, "readelf -sW failed on ", bin_path)
+		return false
+	}
+	text := transmute(string)res.stdout_bytes
+	for sym in syms {
+		n_args := [1]format.Value{format.value(sym)}
+		needle, n_ok := format.format_arena(arena, " {}\n", n_args[:])
+		if !n_ok || !strings.contains(text, needle) {
+			write_error_line(arena, "missing ELF symbol in readelf -sW output: ", sym)
+			return false
+		}
+	}
+	return true
+}
+
+elf_symbols_test :: proc(arena: ^memory.Arena, repo_root: string) -> bool {
+	when os.USE_WINDOWS {
+		return true
+	} else {
+		mark := memory.arena_mark(arena)
+		defer memory.arena_reset(arena, mark)
+
+		hello_p, hp_ok := join_repo_path(arena, repo_root, "build/examples/clang/hello")
+		sys_p, sp_ok := join_repo_path(arena, repo_root, "build/examples/clang/linux_system")
+		if !hp_ok || !sp_ok do return false
+
+		hello_syms := [3]string{"_start", "main", "write"}
+		if !elf_check_symbols(arena, hello_p, hello_syms[:]) do return false
+
+		if os.path_exists(sys_p) {
+			sys_syms := [8]string{"_start", "__formula_linux_open", "__formula_linux_mmap", "__formula_linux_poll", "entry", "test_files", "test_memory", "test_interprocess"}
+			if !elf_check_symbols(arena, sys_p, sys_syms[:]) do return false
+		}
+
+		ans_p, ap_ok := join_repo_path(arena, repo_root, "build/examples/clang/answer")
+		if ap_ok && os.path_exists(ans_p) {
+			ans_syms := [2]string{"_start", "entry"}
+			if !elf_check_symbols(arena, ans_p, ans_syms[:]) do return false
+		}
+		return true
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Self-Tool Verification (`self_tool`)
+// ---------------------------------------------------------------------------
+
+// Verifies compiling `tools/formula_fm` into standalone Linux ELF64 and Windows
+// PE32+ binaries (clang == chibicc on Linux, plus `--release`) and exercising
+// its subcommands (`check`, `modules`, `help`, `docs`, single-file `test`,
+// `site`, `release-changelog`, `package`, `bench` on Linux, and negative `check`).
+command_self_tool :: proc(arena: ^memory.Arena, repo_root: string) -> int {
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	clang_bin, clang_ok := selfhost_ensure_stage0(arena, repo_root, false)
+	if !clang_ok {
+		write_stderr("formula: cannot locate or build clang compiler for self_tool\n")
+		return 1
+	}
+
+	st_root, sr_ok := join_repo_path(arena, repo_root, "build/self_tool")
+	fm_build, fb_ok := join_repo_path(arena, repo_root, "tools/formula_fm/build.fm")
+	if !sr_ok || !fb_ok do return 1
+	if !make_directory_all(arena, st_root) do return 1
+
+	c_out, co_ok := path.join(arena, st_root, "clang")
+	rel_out, ro_ok := path.join(arena, st_root, "release")
+	if !co_ok || !ro_ok do return 1
+	if !make_directory_all(arena, c_out) || !make_directory_all(arena, rel_out) do return 1
+
+	host_bin := ""
+	release_bin := ""
+
+	when os.USE_WINDOWS {
+		w_args := [6]string{"--define", "TARGET_OS=Windows", "--out", c_out, "build", fm_build}
+		w_res, w_ok := os.run_process_capture(arena, clang_bin, w_args[:])
+		if !w_ok || w_res.exit_code != 0 {
+			write_stderr("formula: build of tools/formula_fm (Windows) failed\n")
+			write_stderr(transmute(string)w_res.stdout_bytes)
+			write_stderr(transmute(string)w_res.stderr_bytes)
+			return 1
+		}
+		hb, hb_ok := path.join(arena, c_out, "formula_fm.exe")
+		if !hb_ok do return 1
+		host_bin = hb
+		exe_b, exer_ok := os.read_entire_file(arena, host_bin)
+		if !exer_ok || !windows_pe_headers_check(arena, exe_b, host_bin, nil) do return 1
+
+		wr_args := [7]string{"--release", "--define", "TARGET_OS=Windows", "--out", rel_out, "build", fm_build}
+		wr_res, wr_ok := os.run_process_capture(arena, clang_bin, wr_args[:])
+		if !wr_ok || wr_res.exit_code != 0 {
+			write_stderr("formula: release build of tools/formula_fm (Windows) failed\n")
+			return 1
+		}
+		rb, rb_ok := path.join(arena, rel_out, "formula_fm.exe")
+		if !rb_ok do return 1
+		release_bin = rb
+		rel_b, relr_ok := os.read_entire_file(arena, release_bin)
+		if !relr_ok || !windows_pe_headers_check(arena, rel_b, release_bin, nil) do return 1
+
+		l_args := [4]string{"--out", c_out, "build", fm_build}
+		l_res, l_ok := os.run_process_capture(arena, clang_bin, l_args[:])
+		if !l_ok || l_res.exit_code != 0 {
+			write_stderr("formula: cross-build of tools/formula_fm (Linux) failed\n")
+			return 1
+		}
+		elf_p, ep_ok := path.join(arena, c_out, "formula_fm")
+		if !ep_ok do return 1
+		elf_b, er_ok := os.read_entire_file(arena, elf_p)
+		if !er_ok || len(elf_b) < 64 || elf_b[0] != 0x7F || elf_b[1] != 'E' || elf_b[2] != 'L' || elf_b[3] != 'F' {
+			write_stderr("formula: cross-compiled formula_fm has missing or invalid ELF64 header\n")
+			return 1
+		}
+	} else {
+		chibicc_bin, ch_ok := selfhost_ensure_stage0(arena, repo_root, true)
+		if !ch_ok do return 1
+		h_out, ho_ok := path.join(arena, st_root, "chibicc")
+		if !ho_ok || !make_directory_all(arena, h_out) do return 1
+
+		c_args := [4]string{"--out", c_out, "build", fm_build}
+		h_args := [4]string{"--out", h_out, "build", fm_build}
+		c_res, c_ok := os.run_process_capture(arena, clang_bin, c_args[:])
+		h_res, h_ok := os.run_process_capture(arena, chibicc_bin, h_args[:])
+		if !c_ok || c_res.exit_code != 0 || !h_ok || h_res.exit_code != 0 {
+			write_stderr("formula: build of tools/formula_fm failed\n")
+			write_stderr(transmute(string)c_res.stderr_bytes)
+			return 1
+		}
+		hb, hb_ok := path.join(arena, c_out, "formula_fm")
+		chb, chb_ok := path.join(arena, h_out, "formula_fm")
+		if !hb_ok || !chb_ok do return 1
+		host_bin = hb
+		c_bytes, cr_ok := os.read_entire_file(arena, host_bin)
+		h_bytes, hr_ok := os.read_entire_file(arena, chb)
+		if !cr_ok || !hr_ok || !memory.bytes_equal(c_bytes, h_bytes) {
+			write_stderr("formula: tools/formula_fm binaries built by clang and chibicc differ\n")
+			return 1
+		}
+
+		r_args := [5]string{"--release", "--out", rel_out, "build", fm_build}
+		r_res, r_ok := os.run_process_capture(arena, clang_bin, r_args[:])
+		if !r_ok || r_res.exit_code != 0 {
+			write_stderr("formula: release build of tools/formula_fm failed\n")
+			return 1
+		}
+		rb, rb_ok := path.join(arena, rel_out, "formula_fm")
+		if !rb_ok do return 1
+		release_bin = rb
+
+		w_args := [6]string{"--define", "TARGET_OS=Windows", "--out", c_out, "build", fm_build}
+		w_res, w_ok := os.run_process_capture(arena, clang_bin, w_args[:])
+		if !w_ok || w_res.exit_code != 0 {
+			write_stderr("formula: Windows cross-build of tools/formula_fm failed\n")
+			return 1
+		}
+		w_exe, we_ok := path.join(arena, c_out, "formula_fm.exe")
+		if !we_ok do return 1
+		w_bytes, wr_ok := os.read_entire_file(arena, w_exe)
+		if !wr_ok || !windows_pe_headers_check(arena, w_bytes, w_exe, nil) do return 1
+	}
+
+	// Execute `check`, `modules`, `help`, `docs`, single-file `test`, `site`,
+	// `release-changelog`, `package`, `bench` (Linux), and negative `check`.
+	chk_args := [2]string{"check", repo_root}
+	chk_res, chk_ok := os.run_process_capture(arena, host_bin, chk_args[:])
+	chk_text := transmute(string)chk_res.stdout_bytes
+	if !chk_ok || chk_res.exit_code != 0 || !strings.contains(chk_text, "check ok") {
+		write_stderr("formula: self_tool check failed\n")
+		return 1
+	}
+	rchk_res, rchk_ok := os.run_process_capture(arena, release_bin, chk_args[:])
+	if !rchk_ok || rchk_res.exit_code != 0 || transmute(string)rchk_res.stdout_bytes != chk_text {
+		write_stderr("formula: self_tool release check differed\n")
+		return 1
+	}
+
+	mod_args := [2]string{"modules", repo_root}
+	mod_res, mod_ok := os.run_process_capture(arena, host_bin, mod_args[:])
+	mod_text := transmute(string)mod_res.stdout_bytes
+	if !mod_ok || mod_res.exit_code != 0 ||
+	   !strings.contains(mod_text, "formula:os") ||
+	   !strings.contains(mod_text, "formula:memory") ||
+	   !strings.contains(mod_text, "formula:strings") ||
+	   !strings.contains(mod_text, "formula:threads") {
+		write_stderr("formula: self_tool modules failed\n")
+		return 1
+	}
+
+	help_args := [1]string{"help"}
+	help_res, help_ok := os.run_process_capture(arena, host_bin, help_args[:])
+	help_text := transmute(string)help_res.stdout_bytes
+	if !help_ok || help_res.exit_code != 0 ||
+	   !strings.contains(help_text, "usage: formula_fm") ||
+	   !strings.contains(help_text, "measure") ||
+	   !strings.contains(help_text, "efi-run") ||
+	   !strings.contains(help_text, "fuzz") ||
+	   !strings.contains(help_text, "site") {
+		write_stderr("formula: self_tool help failed or missing commands\n")
+		return 1
+	}
+
+	utf8_mod, um_ok := join_repo_path(arena, repo_root, "library/utf8")
+	if !um_ok do return 1
+	docs_args := [2]string{"docs", utf8_mod}
+	docs_res, docs_ok := os.run_process_capture(arena, host_bin, docs_args[:])
+	docs_text := transmute(string)docs_res.stdout_bytes
+	if !docs_ok || docs_res.exit_code != 0 ||
+	   !strings.contains(docs_text, "<!DOCTYPE html>") ||
+	   !strings.contains(docs_text, "module utf8") ||
+	   !strings.contains(docs_text, "is_ascii") ||
+	   !strings.contains(docs_text, "proc_group") ||
+	   !strings.contains(docs_text, "Overloads") ||
+	   !strings.contains(docs_text, "</html>") {
+		write_stderr("formula: self_tool docs library/utf8 failed\n")
+		return 1
+	}
+
+	test_utf8_args := [3]string{"test", repo_root, "tests/stdlib_utf8.fm"}
+	tu_res, tu_ok := os.run_process_capture(arena, host_bin, test_utf8_args[:])
+	if !tu_ok || tu_res.exit_code != 0 || !strings.contains(transmute(string)tu_res.stdout_bytes, "1 of 1 test files pass") {
+		write_stderr("formula: self_tool targeted test failed\n")
+		return 1
+	}
+
+	// Test `release-changelog` on an isolated temporary repository copy.
+	rel_repo, rr_ok := path.join(arena, st_root, "release_repo")
+	rel_frags, rf_ok := path.join(arena, rel_repo, "changelog.d")
+	if !rr_ok || !rf_ok do return 1
+	if os.path_exists(rel_repo) do _ = remove_tree(arena, rel_repo)
+	if !make_directory_all(arena, rel_frags) do return 1
+	defer _ = remove_tree(arena, rel_repo)
+
+	rc_p, _ := path.join(arena, rel_repo, "CHANGELOG.md")
+	rm_p, _ := path.join(arena, rel_repo, "ROADMAP.md")
+	fr_p, _ := path.join(arena, rel_frags, "README.md")
+	fa_p, _ := path.join(arena, rel_frags, "20261203-100000-new-feature.md")
+	ff_p, _ := path.join(arena, rel_frags, "20261203-100100-bug-fix.md")
+	if !os.write_entire_file(rc_p, transmute([]u8)string("# Changelog\n\n## [Unreleased]\n\n## [0.1.0] - 2026-01-01\n\n### Added\n\n- **Initial release**: baseline compiler.\n")) ||
+	   !os.write_entire_file(rm_p, transmute([]u8)string("# Roadmap\n\n## Now\n\n- **Next item**: planned work.\n\n## Next\n\n## Later\n")) ||
+	   !os.write_entire_file(fr_p, transmute([]u8)string("# changelog.d\n")) ||
+	   !os.write_entire_file(fa_p, transmute([]u8)string("type: Added\n\n**New feature**: does a useful thing.\n")) ||
+	   !os.write_entire_file(ff_p, transmute([]u8)string("type: Fixed\n\n**Bug fix**: resolves a corner case.\n")) {
+		write_stderr("formula: cannot seed temp repo for release-changelog test\n")
+		return 1
+	}
+	rlc_args := [4]string{"release-changelog", "0.3.0", "2026-12-03", rel_repo}
+	rlc_res, rlc_ok := os.run_process_capture(arena, host_bin, rlc_args[:])
+	if !rlc_ok || rlc_res.exit_code != 0 || !strings.contains(transmute(string)rlc_res.stdout_bytes, "assembled CHANGELOG.md for 0.3.0 (2 fragments)") {
+		write_stderr("formula: self_tool release-changelog failed\n")
+		return 1
+	}
+	if os.path_exists(fa_p) || os.path_exists(ff_p) || !os.path_exists(fr_p) {
+		write_stderr("formula: self_tool release-changelog did not clean up fragments\n")
+		return 1
+	}
+	rchk2_args := [2]string{"check", rel_repo}
+	rchk2_res, rchk2_ok := os.run_process_capture(arena, host_bin, rchk2_args[:])
+	if !rchk2_ok || rchk2_res.exit_code != 0 || !strings.contains(transmute(string)rchk2_res.stdout_bytes, "check ok (0 fragments") {
+		write_stderr("formula: self_tool check after release-changelog failed\n")
+		return 1
+	}
+
+	// Test `package` into an isolated temp directory.
+	pkg_dist, pd_ok := path.join(arena, st_root, "pkg_dist")
+	if !pd_ok do return 1
+	if os.path_exists(pkg_dist) do _ = remove_tree(arena, pkg_dist)
+	defer _ = remove_tree(arena, pkg_dist)
+	pkg_args := [3]string{"package", repo_root, pkg_dist}
+	pkg_res, pkg_ok := os.run_process_capture(arena, host_bin, pkg_args[:])
+	pkg_text := transmute(string)pkg_res.stdout_bytes
+	if !pkg_ok || pkg_res.exit_code != 0 ||
+	   !strings.contains(pkg_text, "formula: packaged ") ||
+	   !strings.contains(pkg_text, "sha256=") ||
+	   !strings.contains(pkg_text, "formula: standalone archive smoke test passed") {
+		write_stderr("formula: self_tool package failed\n")
+		write_stderr(pkg_text)
+		write_stderr(transmute(string)pkg_res.stderr_bytes)
+		return 1
+	}
+
+	// Test `bench` on 1 fast benchmark (`matmul`) on Linux.
+	when !os.USE_WINDOWS {
+		bench_args := [5]string{"bench", "--runs", "1", repo_root, "matmul"}
+		b_res, b_ok := os.run_process_capture(arena, host_bin, bench_args[:])
+		b_text := transmute(string)b_res.stdout_bytes
+		if !b_ok || b_res.exit_code != 0 ||
+		   !strings.contains(b_text, "| matmul |") ||
+		   !strings.contains(b_text, "7540191140") {
+			write_stderr("formula: self_tool bench matmul failed\n")
+			return 1
+		}
+	}
+
+	// Negative `check` on malformed repository.
+	bad_root, br_ok := path.join(arena, st_root, "bad_repo")
+	bad_frags, bf_ok := path.join(arena, bad_root, "changelog.d")
+	if !br_ok || !bf_ok do return 1
+	if os.path_exists(bad_root) do _ = remove_tree(arena, bad_root)
+	if !make_directory_all(arena, bad_frags) do return 1
+	defer _ = remove_tree(arena, bad_root)
+
+	bc_p, _ := path.join(arena, bad_root, "CHANGELOG.md")
+	bfr_p, _ := path.join(arena, bad_frags, "bad-fragment.md")
+	brm_p, _ := path.join(arena, bad_root, "ROADMAP.md")
+	_ = os.write_entire_file(bc_p, transmute([]u8)string("# Wrong\n"))
+	_ = os.write_entire_file(bfr_p, transmute([]u8)string("type: Unknown\n\nno bold\n"))
+	_ = os.write_entire_file(brm_p, transmute([]u8)string("# Roadmap\n\n## Now\n\nnot a bullet\n"))
+	bad_args := [2]string{"check", bad_root}
+	bad_res, bad_ok := os.run_process_capture(arena, host_bin, bad_args[:])
+	bad_text := transmute(string)bad_res.stderr_bytes
+	if !bad_ok || bad_res.exit_code != 1 ||
+	   !strings.contains(bad_text, "the title is not # Changelog") ||
+	   !strings.contains(bad_text, "the name is not <yyyymmdd-hhmmss>-<subject>.md") ||
+	   !strings.contains(bad_text, "line 1 is not type:") ||
+	   !strings.contains(bad_text, "the line is not an entry of the form - **summary**: text") {
+		write_stderr("formula: self_tool negative check did not emit expected diagnostics\n")
+		return 1
+	}
+
+	sum_args := [2]format.Value{format.value(host_bin), format.value(strings.trim_space(chk_text))}
+	if line, ok := format.format_arena(arena, "self_tool: {} verified ({})\n", sum_args[:]); ok {
+		write_stdout(line)
+	}
+	return 0
+}
+
+// ---------------------------------------------------------------------------
+// Documentation, Example Execution, Reference Check, and Site Verification
+// ---------------------------------------------------------------------------
+
+docs_is_ident_char :: proc "contextless" (ch: u8) -> bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+}
+
+docs_is_upper_ident :: proc "contextless" (text: string) -> bool {
+	if len(text) < 2 || text[0] < 'A' || text[0] > 'Z' do return false
+	for i := 1; i < len(text); i += 1 {
+		if !docs_is_ident_char(text[i]) do return false
+	}
+	return true
+}
+
+docs_extract_fenced_examples :: proc(arena: ^memory.Arena, doc: string, out: ^collections.Dynamic_Array(string)) -> bool {
+	if len(doc) == 0 do return true
+	lines, ok := split_lines_like_odin(arena, doc)
+	if !ok do return false
+	i := 0
+	for i < len(lines) {
+		trimmed := strings.trim_space(lines[i])
+		if strings.has_prefix(trimmed, "```formula") {
+			i += 1
+			b := strings.builder_make(arena)
+			for i < len(lines) && !strings.has_prefix(strings.trim_space(lines[i]), "```") {
+				if len(strings.builder_to_string(&b)) > 0 {
+					if !strings.builder_append_byte(&b, '\n') do return false
+				}
+				if !strings.builder_append_string(&b, lines[i]) do return false
+				i += 1
+			}
+			if !collections.array_append(out, strings.builder_to_string(&b)) do return false
+		}
+		i += 1
+	}
+	return true
+}
+
+docs_run_example_snippet :: proc(arena: ^memory.Arena, clang_bin: string, repo_root: string, has_modus: bool, modus_coll: string, ex_path: string, snippet: string) -> bool {
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	src := snippet
+	if !strings.has_prefix(strings.trim_space(src), "module ") {
+		b := strings.builder_make(arena)
+		if !strings.builder_append_string(&b, "module _doc_example\n\n") ||
+		   !strings.builder_append_string(&b, src) ||
+		   !strings.builder_append_byte(&b, '\n') {
+			return false
+		}
+		src = strings.builder_to_string(&b)
+	}
+	if !os.write_entire_file(ex_path, transmute([]u8)src) {
+		write_error_line(arena, "cannot write doc example ", ex_path)
+		return false
+	}
+	cmd := collections.array_make(arena, string)
+	if has_modus {
+		if !collections.array_append(&cmd, "--collection") || !collections.array_append(&cmd, modus_coll) do return false
+	}
+	if !collections.array_append(&cmd, "run") || !collections.array_append(&cmd, ex_path) do return false
+	res, ok := os.run_process_capture(arena, clang_bin, collections.array_slice(&cmd))
+	if !ok || res.exit_code != 0 {
+		write_error_line(arena, "doc example failed: ", ex_path)
+		write_stderr(transmute(string)res.stdout_bytes)
+		write_stderr(transmute(string)res.stderr_bytes)
+		return false
+	}
+	_ = repo_root
+	return true
+}
+
+docs_symbol_exists :: proc(qualified_list: []string, bare_list: []string, current_mod: string, code: string) -> bool {
+	if dot := strings.index_byte(code, '.'); dot > 0 && dot + 1 < len(code) {
+		for q in qualified_list {
+			if q == code do return true
+		}
+		return false
+	}
+	for b in bare_list {
+		if b == code do return true
+	}
+	_ = current_mod
+	return false
+}
+
+docs_check_inline_refs :: proc(arena: ^memory.Arena, where_label: string, doc: string, mod_names: []string, qualified_list: []string, bare_list: []string, current_mod: string) -> bool {
+	if len(doc) == 0 do return true
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	lines, ok := split_lines_like_odin(arena, doc)
+	if !ok do return false
+	in_fence := false
+	all_ok := true
+	for line in lines {
+		trimmed := strings.trim_space(line)
+		if strings.has_prefix(trimmed, "```") {
+			in_fence = !in_fence
+			continue
+		}
+		if in_fence do continue
+		at := 0
+		for at < len(line) {
+			rel := strings.index_byte(line[at:], '`')
+			if rel < 0 do break
+			tick := at + rel
+			end_rel := strings.index_byte(line[tick + 1:], '`')
+			if end_rel < 0 do break
+			code := line[tick + 1 : tick + 1 + end_rel]
+			at = tick + 1 + end_rel + 1
+			if dot := strings.index_byte(code, '.'); dot > 0 && dot + 1 < len(code) {
+				mod_part := code[:dot]
+				sym_part := code[dot + 1:]
+				known_mod := false
+				for mn in mod_names {
+					if mn == mod_part {
+						known_mod = true
+						break
+					}
+				}
+				if known_mod {
+					all_ident := true
+					for k in 0 ..< len(sym_part) {
+						if !docs_is_ident_char(sym_part[k]) do all_ident = false
+					}
+					if all_ident && !docs_symbol_exists(qualified_list, bare_list, current_mod, code) {
+						err_args := [2]format.Value{format.value(where_label), format.value(code)}
+						if msg, fmt_ok := format.format_arena(arena, "formula: {}: unresolved symbol reference `{}`\n", err_args[:]); fmt_ok {
+							write_stderr(msg)
+						}
+						all_ok = false
+					}
+				}
+			} else if docs_is_upper_ident(code) && code != "Context" {
+				if !docs_symbol_exists(qualified_list, bare_list, current_mod, code) {
+					err_args := [2]format.Value{format.value(where_label), format.value(code)}
+					if msg, fmt_ok := format.format_arena(arena, "formula: {}: unresolved symbol reference `{}`\n", err_args[:]); fmt_ok {
+						write_stderr(msg)
+					}
+					all_ok = false
+				}
+			}
+		}
+	}
+	return all_ok
+}
+
+// Verifies dual-compiler `tokens`/`docs` determinism, checks doc symbol refs,
+// runs all fenced ```formula examples in `library/` and `site/SKILL.md`, and
+// builds + verifies the static site.
+docs_verify :: proc(arena: ^memory.Arena, repo_root: string) -> bool {
+	when os.USE_WINDOWS {
+		return true
+	} else {
+		slab, slab_ok := os.memory_allocate(32 * 1024 * 1024)
+		if !slab_ok {
+			write_stderr("formula: cannot allocate docs_verify working arena\n")
+			return false
+		}
+		defer _ = os.memory_free(slab)
+		work := memory.arena_make(slab)
+
+		clang_bin, cb_ok := compiler_path_in(&work, repo_root, "clang")
+		chibicc_bin, hb_ok := compiler_path_in(&work, repo_root, "chibicc")
+		if !cb_ok || !hb_ok do return false
+
+		// 1. Dual-compiler byte equality for `formula tokens library/elf/elf.fm`.
+		elf_fm, ef_ok := join_repo_path(&work, repo_root, "library/elf/elf.fm")
+		if !ef_ok do return false
+		tok_args := [2]string{"tokens", elf_fm}
+		ta_res, ta_ok := os.run_process_capture(&work, clang_bin, tok_args[:])
+		tb_res, tb_ok := os.run_process_capture(&work, chibicc_bin, tok_args[:])
+		if !ta_ok || !tb_ok || ta_res.exit_code != 0 || tb_res.exit_code != 0 {
+			write_stderr("formula: formula tokens failed\n")
+			return false
+		}
+		if !outputs_equal_report(&work, "library/elf/elf.fm", "tokens JSON of clang and chibicc", ta_res.stdout_bytes, tb_res.stdout_bytes) {
+			return false
+		}
+
+		// 2. Discover all base:* and library/* targets.
+		modus_dir, md_ok := join_repo_path(&work, repo_root, "build/modus")
+		has_modus := md_ok && os.is_directory(modus_dir)
+		modus_coll := ""
+		if has_modus {
+			mlib, ml_ok := path.join(&work, modus_dir, "library/modus")
+			if !ml_ok do return false
+			ca := [1]format.Value{format.value(mlib)}
+			mc, mc_ok := format.format_arena(&work, "modus={}", ca[:])
+			if !mc_ok do return false
+			modus_coll = mc
+		}
+
+		targets := collections.array_make(&work, string)
+		builtins := [5]string{"base:builtin", "base:compiler", "base:intrinsics", "base:target", "base:runtime"}
+		for b in builtins {
+			if !collections.array_append(&targets, b) do return false
+		}
+		lib_mods, lm_ok := discover_library_modules(&work, &work, repo_root, has_modus)
+		if !lm_ok do return false
+		for m in lib_mods {
+			target_path, tp_ok := join_repo_path(&work, repo_root, m.rel_target)
+			if !tp_ok do return false
+			if !collections.array_append(&targets, target_path) do return false
+		}
+		target_list := collections.array_slice(&targets)
+
+		// 3. Dual-compiler `docs` JSON byte equality + symbol index & doc collection.
+		mod_names := collections.array_make(&work, string)
+		qualified_syms := collections.array_make(&work, string)
+		bare_syms := collections.array_make(&work, string)
+		doc_texts := collections.array_make(&work, string)
+		doc_labels := collections.array_make(&work, string)
+		doc_mods := collections.array_make(&work, string)
+		examples := collections.array_make(&work, string)
+
+		for target in target_list {
+			cmd := collections.array_make(&work, string)
+			if has_modus {
+				if !collections.array_append(&cmd, "--collection") || !collections.array_append(&cmd, modus_coll) do return false
+			}
+			if !collections.array_append(&cmd, "docs") || !collections.array_append(&cmd, target) do return false
+			cmd_slice := collections.array_slice(&cmd)
+
+			a_res, a_ok := os.run_process_capture(&work, clang_bin, cmd_slice)
+			b_res, b_ok := os.run_process_capture(&work, chibicc_bin, cmd_slice)
+			if !a_ok || !b_ok || a_res.exit_code != 0 || b_res.exit_code != 0 {
+				write_error_line(&work, "formula docs failed for ", target)
+				return false
+			}
+			if !outputs_equal_report(&work, target, "docs JSON of clang and chibicc", a_res.stdout_bytes, b_res.stdout_bytes) {
+				return false
+			}
+
+			tape, parse_err := json.tape_parse(&work, transmute(string)a_res.stdout_bytes)
+			if parse_err.kind != .None {
+				write_error_line(&work, "invalid docs JSON for ", target)
+				return false
+			}
+			root := json.tape_root(&tape)
+			m_name := tape_get_string(&tape, root, "module")
+			m_path := tape_get_string(&tape, root, "path")
+			m_doc := tape_get_string(&tape, root, "doc")
+			if len(m_name) > 0 {
+				_ = collections.array_append(&mod_names, m_name)
+			}
+			if len(m_doc) > 0 {
+				_ = collections.array_append(&doc_texts, m_doc)
+				_ = collections.array_append(&doc_labels, m_path)
+				_ = collections.array_append(&doc_mods, m_name)
+				if !docs_extract_fenced_examples(&work, m_doc, &examples) do return false
+			}
+
+			decls_node, has_decls := json.tape_object_get(&tape, root, "declarations")
+			if has_decls && json.tape_kind(&tape, decls_node) == .Array {
+				d_node, has_d := json.tape_array_first(&tape, decls_node)
+				for has_d {
+					if json.tape_kind(&tape, d_node) == .Object {
+						d_name := tape_get_string(&tape, d_node, "name")
+						d_doc := tape_get_string(&tape, d_node, "doc")
+						if len(d_name) > 0 {
+							_ = collections.array_append(&bare_syms, d_name)
+							qa := [2]format.Value{format.value(m_name), format.value(d_name)}
+							if q, q_ok := format.format_arena(&work, "{}.{}", qa[:]); q_ok {
+								_ = collections.array_append(&qualified_syms, q)
+							}
+						}
+						if len(d_doc) > 0 {
+							la := [2]format.Value{format.value(m_path), format.value(d_name)}
+							lbl, _ := format.format_arena(&work, "{}.{}", la[:])
+							_ = collections.array_append(&doc_texts, d_doc)
+							_ = collections.array_append(&doc_labels, lbl)
+							_ = collections.array_append(&doc_mods, m_name)
+							if !docs_extract_fenced_examples(&work, d_doc, &examples) do return false
+						}
+					}
+					d_node, has_d = json.tape_array_next(&tape, decls_node, d_node)
+				}
+			}
+		}
+
+		// 4. Verify all inline symbol references across all collected docs.
+		mod_name_slice := collections.array_slice(&mod_names)
+		qual_slice := collections.array_slice(&qualified_syms)
+		bare_slice := collections.array_slice(&bare_syms)
+		dt_slice := collections.array_slice(&doc_texts)
+		dl_slice := collections.array_slice(&doc_labels)
+		dm_slice := collections.array_slice(&doc_mods)
+		for i in 0 ..< len(dt_slice) {
+			if !docs_check_inline_refs(&work, dl_slice[i], dt_slice[i], mod_name_slice, qual_slice, bare_slice, dm_slice[i]) {
+				return false
+			}
+		}
+
+		// 5. Execute all fenced ```formula doc examples + site/SKILL.md examples.
+		tmp_dir, td_ok := join_repo_path(&work, repo_root, "build/tmp")
+		if !td_ok || !make_directory_all(&work, tmp_dir) do return false
+
+		ex_slice := collections.array_slice(&examples)
+		if len(ex_slice) == 0 {
+			write_stderr("formula: expected at least one runnable ```formula doc example\n")
+			return false
+		}
+		for i in 0 ..< len(ex_slice) {
+			ea := [2]format.Value{format.value(tmp_dir), format.value(i + 1)}
+			ex_path, ep_ok := format.format_arena(&work, "{}/doc_example_{}.fm", ea[:])
+			if !ep_ok do return false
+			if !docs_run_example_snippet(&work, clang_bin, repo_root, has_modus, modus_coll, ex_path, ex_slice[i]) {
+				return false
+			}
+		}
+
+		skill_path, sp_ok := join_repo_path(&work, repo_root, "site/SKILL.md")
+		if !sp_ok do return false
+		skill_bytes, sr_ok := os.read_entire_file(&work, skill_path)
+		if !sr_ok {
+			write_error_line(&work, "cannot read ", skill_path)
+			return false
+		}
+		skill_examples := collections.array_make(&work, string)
+		if !docs_extract_fenced_examples(&work, transmute(string)skill_bytes, &skill_examples) do return false
+		sk_slice := collections.array_slice(&skill_examples)
+		if len(sk_slice) == 0 {
+			write_stderr("formula: expected at least one runnable ```formula example in site/SKILL.md\n")
+			return false
+		}
+		for i in 0 ..< len(sk_slice) {
+			sa := [2]format.Value{format.value(tmp_dir), format.value(i + 1)}
+			sk_path, skp_ok := format.format_arena(&work, "{}/skill_example_{}.fm", sa[:])
+			if !skp_ok do return false
+			if !docs_run_example_snippet(&work, clang_bin, repo_root, has_modus, modus_coll, sk_path, sk_slice[i]) {
+				return false
+			}
+		}
+
+		// 6. Build the full static site into `build/site` and verify key generated pages.
+		if command_site(&work, repo_root, "") != 0 {
+			return false
+		}
+		required_pages := [8]string{
+			"build/site/index.html",
+			"build/site/style.css",
+			"build/site/SKILL.md",
+			"build/site/guide/index.html",
+			"build/site/notes/index.html",
+			"build/site/sources/index.html",
+			"build/site/ref/index.html",
+			"build/site/ref/utf8/index.html",
+		}
+		for rel_page in required_pages {
+			p, p_ok := join_repo_path(&work, repo_root, rel_page)
+			if !p_ok || !os.path_exists(p) {
+				write_error_line(&work, "expected generated site file missing: ", rel_page)
+				return false
+			}
+		}
+		return true
+	}
+}

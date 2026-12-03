@@ -1,0 +1,406 @@
+module commands
+
+// Modus integration commands: `translate` (converts pinned `MODUS_SOURCE`
+// via `tools/translate` or `FORMULA_TRANSLATE`), `modus_tests` (executes 16
+// freestanding translated Modus `@(test)` suites across clang debug, chibicc
+// debug, and clang `--release`), and `module_run_test` (validates and executes
+// `answer.module` and checks ELF wrapper byte-for-byte embedding).
+
+import "formula:collections"
+import "formula:format"
+import "formula:memory"
+import "formula:os"
+import "formula:path"
+import "formula:sort"
+import "formula:strings"
+
+MODUS_TEST_PACKAGE_COUNT :: 16
+
+modus_test_package_name :: proc "contextless" (index: int) -> string {
+	switch index {
+	case 0:  return "library/modus/contract/operation"
+	case 1:  return "library/modus/calendar"
+	case 2:  return "library/modus/contract/draw_record"
+	case 3:  return "library/modus/contract/byte_order"
+	case 4:  return "library/modus/contract/call_outcome"
+	case 5:  return "library/modus/contract/boot_info"
+	case 6:  return "library/modus/contract/text_encoding"
+	case 7:  return "library/modus/contract/datagram"
+	case 8:  return "library/modus/contract/errors"
+	case 9:  return "library/modus/contract/layout_measure"
+	case 10: return "library/modus/instruction_sets"
+	case 11: return "library/internal/compositor/clipboard"
+	case 12: return "library/internal/compositor/capture_filter"
+	case 13: return "library/internal/clock/clock_model"
+	case 14: return "library/internal/scheduler/share_order"
+	case 15: return "library/internal/storage/block_runs"
+	}
+	return ""
+}
+
+string_less_lex :: proc(left: string, right: string) -> bool {
+	return left < right
+}
+
+// Returns true when `MODUS_SOURCE` is set and a translator binary is available
+// (`FORMULA_TRANSLATE`, existing `build/translate`, or `odin` in `PATH`).
+can_translate_modus :: proc(arena: ^memory.Arena, repo_root: string) -> bool {
+	when os.USE_WINDOWS {
+		return false
+	} else {
+		mark := memory.arena_mark(arena)
+		defer memory.arena_reset(arena, mark)
+
+		source, has_src := os.environment_get(arena, "MODUS_SOURCE")
+		if !has_src || len(source) == 0 do return false
+		if env_bin, has_env := os.environment_get(arena, "FORMULA_TRANSLATE"); has_env && len(env_bin) > 0 && os.path_exists(env_bin) {
+			return true
+		}
+		if built_bin, ok := join_repo_path(arena, repo_root, "build/translate"); ok && os.path_exists(built_bin) {
+			return true
+		}
+		return executable_in_path(arena, "odin")
+	}
+}
+
+resolve_translator_binary :: proc(arena: ^memory.Arena, repo_root: string) -> (binary_path: string, ok: bool) {
+	if env_bin, has_env := os.environment_get(arena, "FORMULA_TRANSLATE"); has_env && len(env_bin) > 0 && os.path_exists(env_bin) {
+		return env_bin, true
+	}
+	built_bin, bb_ok := join_repo_path(arena, repo_root, "build/translate")
+	if !bb_ok do return "", false
+	if os.path_exists(built_bin) && !os.is_directory(built_bin) {
+		return built_bin, true
+	}
+	if !executable_in_path(arena, "odin") {
+		return "", false
+	}
+	build_dir, bd_ok := join_repo_path(arena, repo_root, "build")
+	tools_translate, tt_ok := join_repo_path(arena, repo_root, "tools/translate")
+	if !bd_ok || !tt_ok do return "", false
+	if !make_directory_all(arena, build_dir) do return "", false
+
+	out_args := [1]format.Value{format.value(built_bin)}
+	out_flag, of_ok := format.format_arena(arena, "-out:{}", out_args[:])
+	if !of_ok do return "", false
+
+	odin_args := [3]string{"build", tools_translate, out_flag}
+	if !run_checked_process(arena, "odin", odin_args[:]) do return "", false
+	return built_bin, true
+}
+
+// `translate [root]`
+command_translate :: proc(arena: ^memory.Arena, repo_root: string) -> int {
+	when os.USE_WINDOWS {
+		write_stderr("formula: translate is supported on Linux hosts only\n")
+		return 1
+	} else {
+		source, found := os.environment_get(arena, "MODUS_SOURCE")
+		if !found || len(source) == 0 {
+			write_stderr("formula: MODUS_SOURCE names no source of modus: run the command in the dev shell (nix develop)\n")
+			return 1
+		}
+		translator, tr_ok := resolve_translator_binary(arena, repo_root)
+		if !tr_ok {
+			write_stderr("formula: cannot locate FORMULA_TRANSLATE or odin to build tools/translate\n")
+			return 1
+		}
+		modus_dir, md_ok := join_repo_path(arena, repo_root, "build/modus")
+		if !md_ok do return 1
+		if os.path_exists(modus_dir) {
+			if !remove_tree(arena, modus_dir) {
+				write_error_line(arena, "cannot remove ", modus_dir)
+				return 1
+			}
+		}
+		args := [3]string{"convert", source, modus_dir}
+		if !run_checked_process(arena, translator, args[:]) do return 1
+		return 0
+	}
+}
+
+// Extracts all `@(test)` procedure names in deterministic sorted order from `*_test.fm` files.
+modus_collect_test_procs :: proc(arena: ^memory.Arena, folder: string) -> (module_name: string, procs: []string, ok: bool) {
+	entries, list_ok := os.list_directory(arena, folder)
+	if !list_ok {
+		write_error_line(arena, "cannot read the folder ", folder)
+		return "", nil, false
+	}
+
+	found_procs := collections.array_make(arena, string)
+	mod_name := ""
+	for entry in entries {
+		if entry.is_directory || !strings.has_suffix(entry.name, ".fm") || entry.name == "_formula_host_test.fm" {
+			continue
+		}
+		file_path, fp_ok := path.join(arena, folder, entry.name)
+		if !fp_ok do return "", nil, false
+		bytes, read_ok := os.read_entire_file(arena, file_path)
+		if !read_ok {
+			write_error_line(arena, "cannot read ", file_path)
+			return "", nil, false
+		}
+		lines, sp_ok := split_lines_like_odin(arena, transmute(string)bytes)
+		if !sp_ok do return "", nil, false
+
+		if len(mod_name) == 0 {
+			for line in lines {
+				trimmed := strings.trim_space(line)
+				if strings.has_prefix(trimmed, "module ") {
+					mod_name = strings.trim_space(trimmed[len("module "):])
+					break
+				}
+			}
+		}
+		if !strings.has_suffix(entry.name, "_test.fm") do continue
+
+		for i := 0; i + 1 < len(lines); i += 1 {
+			if strings.trim_space(lines[i]) != "@(test)" do continue
+			next := strings.trim_space(lines[i + 1])
+			sep := strings.index_string(next, "::")
+			if sep <= 0 do continue
+			rhs := strings.trim_space(next[sep + 2:])
+			if !strings.has_prefix(rhs, "proc") do continue
+			name := strings.trim_space(next[:sep])
+			if len(name) > 0 {
+				if !collections.array_append(&found_procs, name) do return "", nil, false
+			}
+		}
+	}
+
+	result := collections.array_slice(&found_procs)
+	sort.sort_slice(result, string_less_lex)
+	return mod_name, result, true
+}
+
+// `modus_tests [root]`
+command_modus_tests :: proc(arena: ^memory.Arena, repo_root: string) -> int {
+	when os.USE_WINDOWS {
+		return 0
+	} else {
+		source, found := os.environment_get(arena, "MODUS_SOURCE")
+		if !found || len(source) == 0 {
+			write_stderr("formula: MODUS_SOURCE is not set; skipping modus_tests outside nix develop\n")
+			return 0
+		}
+		translator, tr_ok := resolve_translator_binary(arena, repo_root)
+		if !tr_ok {
+			write_stderr("formula: neither FORMULA_TRANSLATE nor odin is available; skipping modus_tests\n")
+			return 0
+		}
+
+		clang_bin, clang_ok := selfhost_ensure_stage0(arena, repo_root, false)
+		chibicc_bin, chibicc_ok := selfhost_ensure_stage0(arena, repo_root, true)
+		if !clang_ok || !chibicc_ok {
+			write_stderr("formula: cannot locate or build clang and chibicc compilers for modus_tests\n")
+			return 1
+		}
+
+		tests_folder, tf_ok := join_repo_path(arena, repo_root, "build/modus_tests")
+		if !tf_ok do return 1
+		if os.path_exists(tests_folder) {
+			if !remove_tree(arena, tests_folder) {
+				write_error_line(arena, "cannot remove ", tests_folder)
+				return 1
+			}
+		}
+		conv_args := [3]string{"convert-tests", source, tests_folder}
+		if !run_checked_process(arena, translator, conv_args[:]) do return 1
+
+		modus_coll_args := [1]format.Value{format.value(tests_folder)}
+		modus_coll, mc_ok := format.format_arena(arena, "modus={}/library/modus", modus_coll_args[:])
+		internal_coll, ic_ok := format.format_arena(arena, "internal={}/library/internal", modus_coll_args[:])
+		modulus_coll, modc_ok := format.format_arena(arena, "modulus={}/modulus", modus_coll_args[:])
+		if !mc_ok || !ic_ok || !modc_ok do return 1
+
+		total_procs := 0
+		total_checks := 0
+		for pkg_idx in 0 ..< MODUS_TEST_PACKAGE_COUNT {
+			pkg_mark := memory.arena_mark(arena)
+			pkg := modus_test_package_name(pkg_idx)
+			pkg_dir, pd_ok := path.join(arena, tests_folder, pkg)
+			if !pd_ok {
+				memory.arena_reset(arena, pkg_mark)
+				return 1
+			}
+			mod_name, procs, col_ok := modus_collect_test_procs(arena, pkg_dir)
+			if !col_ok || len(mod_name) == 0 || len(procs) == 0 {
+				write_error_line(arena, "no @(test) procedures found in ", pkg_dir)
+				memory.arena_reset(arena, pkg_mark)
+				return 1
+			}
+
+			runner := strings.builder_make(arena)
+			if !strings.builder_append_string(&runner, "module ") ||
+			   !strings.builder_append_string(&runner, mod_name) ||
+			   !strings.builder_append_string(&runner, "\n\nimport _ft \"formula:testing\"\n\n_formula_run_host_tests :: proc() -> int {\n\tstate: _ft.T\n") {
+				memory.arena_reset(arena, pkg_mark)
+				return 1
+			}
+			for proc_name in procs {
+				if !strings.builder_append_string(&runner, "\t") ||
+				   !strings.builder_append_string(&runner, proc_name) ||
+				   !strings.builder_append_string(&runner, "(&state)\n") {
+					memory.arena_reset(arena, pkg_mark)
+					return 1
+				}
+			}
+			if !strings.builder_append_string(&runner, "\tif state.failed != 0 do return -state.failed\n\treturn state.checks\n}\n") {
+				memory.arena_reset(arena, pkg_mark)
+				return 1
+			}
+
+			runner_path, rp_ok := path.join(arena, pkg_dir, "_formula_host_test.fm")
+			if !rp_ok || !os.write_entire_file(runner_path, strings.builder_to_bytes(&runner)) {
+				write_error_line(arena, "cannot write ", runner_path)
+				memory.arena_reset(arena, pkg_mark)
+				return 1
+			}
+
+			expected_checks: i64 = -1
+			for spec_idx in 0 ..< 3 {
+				spec_mark := memory.arena_mark(arena)
+				comp_bin := clang_bin
+				is_rel := false
+				if spec_idx == 1 {
+					comp_bin = chibicc_bin
+				} else if spec_idx == 2 {
+					is_rel = true
+				}
+
+				cmd := collections.array_make(arena, string)
+				if is_rel {
+					if !collections.array_append(&cmd, "--release") {
+						_ = os.remove_file(runner_path)
+						memory.arena_reset(arena, pkg_mark)
+						return 1
+					}
+				}
+				tail := [11]string{
+					"--collection", modus_coll,
+					"--collection", internal_coll,
+					"--collection", modulus_coll,
+					"--define", "TARGET_OS=Linux",
+					"run", pkg_dir, "_formula_run_host_tests",
+				}
+				for item in tail {
+					if !collections.array_append(&cmd, item) {
+						_ = os.remove_file(runner_path)
+						memory.arena_reset(arena, pkg_mark)
+						return 1
+					}
+				}
+
+				res, run_ok := os.run_process_capture(arena, comp_bin, collections.array_slice(&cmd))
+				out_trimmed := strings.trim_space(transmute(string)res.stdout_bytes)
+				checks, parsed := strings.parse_int(out_trimmed)
+				if !run_ok || res.exit_code != 0 || !parsed || checks < 0 {
+					write_error_line(arena, "modus host test failed: ", pkg)
+					write_stderr(transmute(string)res.stdout_bytes)
+					write_stderr(transmute(string)res.stderr_bytes)
+					_ = os.remove_file(runner_path)
+					memory.arena_reset(arena, pkg_mark)
+					return 1
+				}
+				if expected_checks < 0 {
+					expected_checks = checks
+				} else if checks != expected_checks {
+					write_error_line(arena, "modus host test check count mismatch: ", pkg)
+					_ = os.remove_file(runner_path)
+					memory.arena_reset(arena, pkg_mark)
+					return 1
+				}
+				memory.arena_reset(arena, spec_mark)
+			}
+
+			_ = os.remove_file(runner_path)
+			total_procs += len(procs)
+			total_checks += int(expected_checks)
+			memory.arena_reset(arena, pkg_mark)
+		}
+
+		sum_args := [3]format.Value{format.value(MODUS_TEST_PACKAGE_COUNT), format.value(total_procs), format.value(total_checks)}
+		if line, ok := format.format_arena(arena, "modus_tests: {} packages, {} @(test) procedures, {} assertions PASSED (clang debug == chibicc debug == clang --release)\n", sum_args[:]); ok {
+			write_stdout(line)
+		}
+		return 0
+	}
+}
+
+// Verifies that `answer.module` executes via the Modus v9 loader returning 42,
+// that ELF wrappers embed their `.module` payloads byte-for-byte after offset 0x1000,
+// and (when `odin` is in PATH) also runs `tools/module_run`.
+module_run_test :: proc(arena: ^memory.Arena, repo_root: string) -> bool {
+	when os.USE_WINDOWS {
+		return true
+	} else {
+		mark := memory.arena_mark(arena)
+		defer memory.arena_reset(arena, mark)
+
+		modus_dir, md_ok := join_repo_path(arena, repo_root, "build/modus")
+		if !md_ok || !os.is_directory(modus_dir) {
+			return true
+		}
+
+		// 1. Verify `linux_system` ELF wrapper contains `linux_system.module` at +0x1000.
+		sys_mod_path, smp_ok := join_repo_path(arena, repo_root, "build/examples/clang/linux_system.module")
+		sys_wrap_path, swp_ok := join_repo_path(arena, repo_root, "build/examples/clang/linux_system")
+		if !smp_ok || !swp_ok do return false
+		sys_file, sf_ok := os.read_entire_file(arena, sys_mod_path)
+		sys_wrapper, sw_ok := os.read_entire_file(arena, sys_wrap_path)
+		if !sf_ok || !sw_ok || len(sys_wrapper) < 0x1000 + len(sys_file) ||
+		   !memory.bytes_equal(sys_wrapper[0x1000 : 0x1000 + len(sys_file)], sys_file) {
+			write_stderr("formula: the ELF wrapper linux_system does not hold linux_system.module byte for byte after its first page\n")
+			return false
+		}
+
+		// 2. Verify `answer.module` + `answer` ELF wrapper.
+
+		ans_mod_path, amp_ok := join_repo_path(arena, repo_root, "build/examples/clang/answer.module")
+		ans_wrap_path, awp_ok := join_repo_path(arena, repo_root, "build/examples/clang/answer")
+		if !amp_ok || !awp_ok do return false
+		ans_file, af_ok := os.read_entire_file(arena, ans_mod_path)
+		ans_wrapper, aw_ok := os.read_entire_file(arena, ans_wrap_path)
+		if !af_ok || !aw_ok || len(ans_wrapper) < 0x1000 + len(ans_file) ||
+		   !memory.bytes_equal(ans_wrapper[0x1000 : 0x1000 + len(ans_file)], ans_file) {
+			write_stderr("formula: the ELF wrapper answer does not hold answer.module byte for byte after its first page\n")
+			return false
+		}
+
+		// Execute `answer.module` directly with our pure-Formula Modus v9 loader!
+		_, _, entry_result, run_ok := modus_v9_validate_and_run(arena, ans_file, false)
+		if !run_ok || entry_result != 42 {
+			write_stderr("formula: pure-Formula Modus v9 loader failed to execute answer.module (expected 42)\n")
+			return false
+		}
+
+		// If `MODUS_SOURCE` and `odin` are present, also cross-check with `tools/module_run`.
+		source, has_src := os.environment_get(arena, "MODUS_SOURCE")
+		if has_src && len(source) > 0 && executable_in_path(arena, "odin") {
+			mr_dir, mrd_ok := join_repo_path(arena, repo_root, "build/module_run")
+			mr_bin, mrb_ok := join_repo_path(arena, repo_root, "build/module_run/module_run")
+			mr_src, mrs_ok := join_repo_path(arena, repo_root, "tools/module_run")
+			if !mrd_ok || !mrb_ok || !mrs_ok do return false
+			if !make_directory_all(arena, mr_dir) do return false
+
+			coll_args := [1]format.Value{format.value(source)}
+			coll_flag, cf_ok := format.format_arena(arena, "-collection:modus={}/src/library/modus", coll_args[:])
+			out_args := [1]format.Value{format.value(mr_bin)}
+			out_flag, of_ok := format.format_arena(arena, "-out:{}", out_args[:])
+			if !cf_ok || !of_ok do return false
+
+			odin_args := [6]string{"build", mr_src, coll_flag, out_flag, "-vet", "-strict-style"}
+			if !run_checked_process(arena, "odin", odin_args[:]) do return false
+
+			run_args := [1]string{ans_mod_path}
+			res, mr_ok := os.run_process_capture(arena, mr_bin, run_args[:])
+			if !mr_ok || res.exit_code != 42 || transmute(string)res.stdout_bytes != "entry gave 42\n" {
+				write_stderr("formula: module_run answer.module gave unexpected exit code or output\n")
+				write_stderr(transmute(string)res.stdout_bytes)
+				write_stderr(transmute(string)res.stderr_bytes)
+				return false
+			}
+		}
+		return true
+	}
+}

@@ -30,9 +30,9 @@ The documentation system turns compiler facts and plain `//` comments into a sta
 - **`formula tokens <file>`** runs the real lexer (`lex`) plus exact comment scanning over the gaps between tokens, and writes deterministic JSON spans (`{"tokens":[{"k":"kw","s":0,"e":6},...]}`) with classes `kw`, `dir`, `ty`, `fn`, `lit`, `op`, `cm`, `ident`, `punct`.
 - **Determinism.** Both `clang` and `chibicc` builds produce identical bytes for `formula docs` and `formula tokens`.
 
-## Static site and reference generator (`tools/formula/site.odin`, `tools/formula/docs.odin`)
+## Static site and reference generator (`tools/formula_fm/commands/site_cmd.fm`, `tools/formula_fm/commands/docs_cmd.fm`)
 
-- `odin run tools/formula -- site` builds `build/clang/formula` if absent, translates `modus` if `MODUS_SOURCE` is set and `build/modus` is absent, highlights every `<pre class="formula">` block using `formula tokens` (attaching hover hints from `site/hints.js`), generates `build/site/ref/`, wraps every page in one shared HTML frame, emits a site-wide `build/site/search-index.json`, and verifies every internal link and `#anchor` across the whole site.
+- `./build/formula_fm site` generates `build/site/ref/` from `formula docs`, copies static assets (`style.css`, `hints.js`, `nav.js`, `og.png`, `SKILL.md`, `logo.svg`, `wordmark.svg`), frames hand-written pages (`index.html`, `guide/`, `notes/`, `sources/`) in a shared HTML layout, and emits `build/site/search-index.json`.
 - **Two layouts, one archival paper identity (`site/style.css`):**
   - **Presentation layout (`.layout-presentation`):** single-column `.page` for the home page (`index.html`), with the sticky top bar (`.bar`), site-wide search, and consistent footer (`.foot`).
   - **Three-column documentation layout (`.layout-documentation`):** shared by Guide, Reference (`/ref/`), and Notes (`/notes/`):
@@ -48,4 +48,4 @@ The documentation system turns compiler facts and plain `//` comments into a sta
 ## Refused forms
 
 - **A second parser in Odin or JavaScript.** A regex or secondary parser drifts from the compiler on contextual keywords (`interface`, `module`), polymorphic types, and struct layouts. `formula docs` and `formula tokens` keep one lexer, one parser, and one typechecker.
-- **External static site generators or JS frameworks.** The site is plain HTML, CSS, and small vanilla JS built directly by `tools/formula -- site`, matching the archival paper aesthetic of `site/style.css`.
+- **External static site generators or JS frameworks.** The site is plain HTML, CSS, and small vanilla JS built directly by `./build/formula_fm site`, matching the archival paper aesthetic of `site/style.css`.

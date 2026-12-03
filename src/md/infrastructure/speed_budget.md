@@ -47,7 +47,7 @@ At 1,000,000 lines per second, 9 effective cores and a serial part of 5% give 0.
 
 ## Measured
 
-**2026-12-02, the scalar core, memory types, unions, polymorphism, floats and source modules** (commit c508440). The measure ran on one thread. The compiler was built by clang `-O2`. The corpus is the corpus of `odin run tools/formula -- measure`: 1,000,000 lines, 5,076,922 tokens and 3,769,229 nodes, which give 9,153,837 bytes of code. The figures are the best of the runs. The machine had other work, with a load of 20 to 35 on 16 threads, and a run under that load takes 2 to 4 times as long.
+**2026-12-02, the scalar core, memory types, unions, polymorphism, floats and source modules** (commit c508440). The measure ran on one thread. The compiler was built by clang `-O2`. The corpus is the corpus of `./build/formula_fm measure`: 1,000,000 lines, 5,076,922 tokens and 3,769,229 nodes, which give 9,153,837 bytes of code. The figures are the best of the runs. The machine had other work, with a load of 20 to 35 on 16 threads, and a run under that load takes 2 to 4 times as long.
 
 | Phase | Plan (ns per line at 4.5 GHz) | Time | Lines per second | ns per line | Measure against plan |
 |---|---|---|---|---|---|

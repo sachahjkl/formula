@@ -4,15 +4,26 @@ formula is a compiler for a low-level, data-oriented language close to base Odin
 
 ## Commands
 
-Run the project tool from the root of the repository, in the dev shell (`nix develop`): `odin run tools/formula -- <command>`.
+Bootstrap the compiler and pure-Formula project tool (`tools/formula_fm/`) from the root of the repository, in the dev shell (`nix develop`):
 
-- `check`: checks the format of the fragments in `changelog.d/` and of `ROADMAP.md`.
-- `build [--release]`: builds the compiler with clang into `build/clang/formula` and with chibicc into `build/chibicc/formula`. `--release` builds the clang compiler with `-O2`.
-- `test [--release]`: builds, runs the tests of each compiler, then checks that both give the same bytes for each `tests/*.fm`. It then translates modus and builds the examples.
-- `sanitize`: opt-in on Linux, in the dev shell (`nix develop`): builds the compiler with `-DFORMULA_SANITIZE` (ASan + UBSan through `BENCHMARK_CC` and `src/system_sanitize_linux.c`) into `build/sanitize/formula`, then runs the tests, multi-threaded schedules, examples, and doc commands under the sanitizers.
-- `fuzz [--count N] [--seed S] [--sanitize]`: runs the deterministic crash fuzzer (lexer, parser, checker, lowering, ASan+UBSan with `--sanitize`) and the CSmith-style differential optimizer/backend fuzzer (`debug == release == #run == chibicc`, plus byte-identical `code` between clang and chibicc).
-- `translate`: converts the source of modus that `MODUS_SOURCE` names (the pin, exported by the dev shell) into `build/modus`. A build program that imports modus names it with `#collection modus "<path to build/modus/library/modus>"`.
-- `efi-run`: opt-in, in the dev shell `nix develop .#efi`: runs `examples/efi_hello` and the boot program of modus (`examples/modus_boot`) in QEMU with the OVMF firmware, with no window. `test` does not run it.
+```sh
+mkdir -p build/clang
+clang -std=c11 -ffreestanding -fno-builtin -nostdinc -fno-stack-protector -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Isrc -c -o build/clang/formula.o src/formula.c
+as -o build/clang/system_linux.o src/system_linux.s
+ld -static -nostdlib -e _start -o build/clang/formula build/clang/formula.o build/clang/system_linux.o
+./build/clang/formula --out build build tools/formula_fm/build.fm
+```
+
+Then run `./build/formula_fm <command>`:
+
+- `check`: checks the format of `CHANGELOG.md`, the fragments in `changelog.d/`, and `ROADMAP.md`.
+- `build [--release] [--clang|--chibicc]`: builds the compiler with clang into `build/clang/formula` and with chibicc into `build/chibicc/formula`. `--release` builds the clang compiler with `-O2`.
+- `test [--release]`: builds, runs the tests of each compiler, checks byte-for-byte determinism across compilers/threads/release for each `tests/*.fm`, runs examples, self-hosting, Raylib, Modus integration tests (when `MODUS_SOURCE` and a translator are available), and docs/site checks.
+- `sanitize`: opt-in on Linux, in the dev shell (`nix develop`): builds the compiler with `-DFORMULA_SANITIZE` (ASan + UBSan through `BENCHMARK_CC` and `src/system_sanitize_linux.c`) into `build/fm-sanitize/formula`, then runs tests, multi-threaded schedules, and doc commands under sanitizers.
+- `fuzz [--count N] [--seed S] [--sanitize]`: runs the deterministic crash fuzzer and differential optimizer/backend fuzzer (`debug == release == #run == chibicc`).
+- `measure`: generates a 1,000,000-line corpus (`build/corpus.fm`) and times every phase of the `-O2` compiler.
+- `translate`: converts the source of modus that `MODUS_SOURCE` names into `build/modus` (via `FORMULA_TRANSLATE` or `tools/translate`).
+- `efi-run`: opt-in, in the dev shell `nix develop .#efi`: runs `examples/efi_hello` and the boot program of modus (`examples/modus_boot`) in QEMU with OVMF firmware, with no window. `test` does not run it.
 
 ## Language of the work
 

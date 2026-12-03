@@ -1,6 +1,6 @@
 # Benchmarks
 
-Twenty-seven programs: fifteen written in formula, C, Rust and Odin, plus a twelve-benchmark adversarial compiler gauntlet written in formula and C. They show where the code of the release mode of formula is slower than the code of mature compilers. `odin run tools/formula -- bench` builds them, checks that each language gives the same result, and times them ([../src/md/infrastructure/benchmarks.md](../src/md/infrastructure/benchmarks.md)).
+Twenty-seven programs: fifteen written in formula, C, Rust and Odin, plus a twelve-benchmark adversarial compiler gauntlet written in formula and C. They show where the code of the release mode of formula is slower than the code of mature compilers. `./build/formula_fm bench` builds them, checks that each run gives the same result, and times them ([../src/md/infrastructure/benchmarks.md](../src/md/infrastructure/benchmarks.md)).
 
 ## The programs
 
@@ -24,7 +24,7 @@ Twenty-seven programs: fifteen written in formula, C, Rust and Odin, plus a twel
 
 ## Adversarial compiler gauntlet (formula vs C)
 
-Twelve targeted stress programs comparing `formula --release` against `clang -O3 -march=x86-64` (`odin run tools/formula -- bench --cycles regpressure sroa_alias cfg_dfa bitpack simd_scan json_scan chacha20 ecs_soa expr_vm ray_bvh graph_dijkstra bigint_mul`).
+Twelve targeted stress programs comparing `formula --release` against `clang -O3 -march=x86-64` (`./build/formula_fm bench regpressure sroa_alias cfg_dfa bitpack simd_scan json_scan chacha20 ecs_soa expr_vm ray_bvh graph_dijkstra bigint_mul`).
 
 | Program | Work | What it measures | Cycle ratio vs C (`bench --cycles`, CPU 2, least of 5) |
 |---|---|---|---|

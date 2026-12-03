@@ -9,19 +9,24 @@ Formula is a low-level, data-oriented systems programming language close to base
 
 ## Quick Start
 
-Enter the Nix development shell on Linux (or a shell with `clang` and `odin` on Windows), build the compiler, and run a file in memory:
+Enter the Nix development shell on Linux (or an MSVC + `clang` shell on Windows), bootstrap the compiler and `formula_fm` project tool, and run a file in memory:
 
 ```bash
 nix develop
-odin run tools/formula -- build
+mkdir -p build/clang
+clang -std=c11 -ffreestanding -fno-builtin -nostdinc -fno-stack-protector -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Isrc -c -o build/clang/formula.o src/formula.c
+as -o build/clang/system_linux.o src/system_linux.s
+ld -static -nostdlib -e _start -o build/clang/formula build/clang/formula.o build/clang/system_linux.o
+./build/clang/formula --out build build tools/formula_fm/build.fm
+./build/formula_fm build
 ./build/clang/formula run hello.fm
 ```
 
-Run the full test suite (clang and chibicc byte equality, all `tests/*.fm`, modus translation, examples, docs, and site):
+Run the full test suite (clang and chibicc byte equality, all `tests/*.fm`, modus translation, examples, self-hosting, docs, and site):
 
 ```bash
-odin run tools/formula -- test
-odin run tools/formula -- test --release
+./build/formula_fm test
+./build/formula_fm test --release
 ```
 
 ## CLI Reference
@@ -53,16 +58,18 @@ Subcommands:
 | `formula tokens <file>` | Emit lexer token spans and syntax classes as JSON. |
 | `formula version` / `--version` | Print compiler version (`formula 0.2.0`). |
 
-Project automation tool (`odin run tools/formula -- <command>`):
+Project automation tool (`./build/formula_fm <command>`, compiled from `tools/formula_fm/`):
 
-- `check`: Validate `changelog.d/` fragments and `ROADMAP.md`.
-- `build [--release]`: Build `build/clang/formula` and `build/chibicc/formula`.
-- `test [--release]`: Run both compilers' tests, check byte equality, translate modus, build examples, verify the three-stage self-hosting bootstrap (`stage2 == stage3`), verify docs, and build the site.
+- `check`: Validate `CHANGELOG.md`, `changelog.d/` fragments, and `ROADMAP.md`.
+- `build [--release] [--clang|--chibicc]`: Build `build/clang/formula` and `build/chibicc/formula`.
+- `test [--release]`: Run both compilers' tests, check byte equality, translate modus (when available), build examples, verify the three-stage + release + Modus v9 self-hosting bootstrap (`stage2 == stage3`), verify docs, and build the site.
 - `package`: Build the optimised release binary, stage a portable archive (`formula-<ver>-<os>-x64.tar.gz` / `.zip` + `.sha256`) bundling `library/` and `examples/`, and run a standalone extracted smoke test with `FORMULA_ROOT` unset.
-- `selfhost_test`: Run the three-stage self-hosting bootstrap (`stage0 -> stage1 -> stage2 == stage3`) and verification test battery.
+- `selfhost_test`: Run the three-stage + release + Modus v9 self-hosting bootstrap (`stage0 -> stage1 -> stage2 == stage3`) and verification test battery.
 - `modus_tests`: Translate freestanding Modus `*_test.odin` suites with `formula:testing` and execute 16 core Modus test packages across `clang`, `chibicc`, and `--release`.
-- `site`: Build the static site into `build/site` and verify all links, anchors, and `SKILL.md`.
-- `bench [--runs N] [--cycles] [name...]`: Benchmark release code against C, Rust, and Odin.
+- `measure`: Generate the 1,000,000-line corpus and time every compiler phase.
+- `fuzz [--count N] [--seed S] [--sanitize]`: Run deterministic crash and differential fuzzing.
+- `site`: Build the static site into `build/site`.
+- `bench [--runs N] [name...]`: Benchmark release code in Formula.
 - `efi-run`: Run EFI examples in headless QEMU/OVMF (`nix develop .#efi`).
 
 ## Language Syntax and Core Constructs

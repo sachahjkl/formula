@@ -31,10 +31,14 @@ Portable x86-64 archives bundle the compiler binary, the complete `library/` sta
 
 ## Build
 
-```
+```sh
 nix develop
-odin run tools/formula -- build
-odin run tools/formula -- test
+mkdir -p build/clang
+clang -std=c11 -ffreestanding -fno-builtin -nostdinc -fno-stack-protector -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Isrc -c -o build/clang/formula.o src/formula.c
+as -o build/clang/system_linux.o src/system_linux.s
+ld -static -nostdlib -e _start -o build/clang/formula build/clang/formula.o build/clang/system_linux.o
+./build/clang/formula --out build build tools/formula_fm/build.fm
+./build/formula_fm test
 ```
 
 ## Documentation

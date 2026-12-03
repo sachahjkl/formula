@@ -56,7 +56,7 @@
     # modus builds it, with the patches that it chooses.
     chibicc = pkgs.callPackage "${modus}/src/outside/chibicc/chibicc_host.nix" {};
 
-    # The tools that the command build of tools/formula runs. The wrapped clang
+    # The tools that the command build of tools/formula_fm runs. The wrapped clang
     # adds the include folders of a C library and -nostdlibinc, which -nostdinc
     # with -Werror refuses; the compiler has no C library, so clang is plain.
     compilerBuildTools = [chibicc pkgs.llvmPackages_18.clang-unwrapped pkgs.binutils-unwrapped];
@@ -183,21 +183,24 @@
         export HOME=$TMPDIR
         odin build ${./tools/translate} -out:$out -vet -strict-style
       '';
-      # The project tool checks the changelog fragments and the roadmap, then
-      # builds the compiler with clang and chibicc and runs its tests; the
-      # test builds tools/module_run with the modus source of MODUS_SOURCE and
-      # runs the first module with it. The tool writes build/, so it runs on a
-      # writable copy of the source.
-      project = pkgs.runCommand "formula-project" {nativeBuildInputs = [odin pkgs.raylib] ++ compilerBuildTools;} ''
+      # The pure-Formula project tool (zero Odin) checks the changelog fragments
+      # and the roadmap, builds the compiler with clang and chibicc, and runs
+      # the full test, example, self-hosting, Raylib, and docs/site suite. The
+      # tool writes build/, so it runs on a writable copy of the source.
+      project = pkgs.runCommand "formula-project" {nativeBuildInputs = compilerBuildTools ++ [pkgs.raylib pkgs.stdenv.cc];} ''
         export HOME=$TMPDIR
-        odin build ${./tools/formula} -out:$TMPDIR/formula -vet -strict-style
         cp -r ${./.} $TMPDIR/source
         chmod -R u+w $TMPDIR/source
         cd $TMPDIR/source
-        export MODUS_SOURCE=${modus}
+        mkdir -p build/clang
+        clang -std=c11 -ffreestanding -fno-builtin -nostdinc -fno-stack-protector \
+          -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Isrc -c -o build/clang/formula.o src/formula.c
+        as -o build/clang/system_linux.o src/system_linux.s
+        ld -static -nostdlib -e _start -o build/clang/formula build/clang/formula.o build/clang/system_linux.o
+        ./build/clang/formula --out build build tools/formula_fm/build.fm
         export RAYLIB_LIB=${pkgs.raylib}/lib
-        $TMPDIR/formula check
-        $TMPDIR/formula test
+        ./build/formula_fm check
+        ./build/formula_fm test
         touch $out
       '';
     };

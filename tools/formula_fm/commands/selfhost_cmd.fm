@@ -7,13 +7,15 @@ module commands
 // and negative `selfhost/tests/` batteries, verifies deterministic Windows
 // PE32+ output, and compiles and runs `formula_fm_stage2`.
 
+import "formula:collections"
 import "formula:format"
+import "formula:linux"
 import "formula:memory"
 import "formula:os"
 import "formula:path"
 import "formula:strings"
 
-SELFHOST_POSITIVE_COUNT :: 18
+SELFHOST_POSITIVE_COUNT :: 19
 SELFHOST_NEGATIVE_COUNT :: 22
 
 Selfhost_Pe_Section :: struct {
@@ -66,6 +68,7 @@ selfhost_positive_name :: proc "contextless" (index: int) -> string {
 	case 15: return "metaprog_insert_code"
 	case 16: return "regalloc_loops"
 	case 17: return "modus_module_parity"
+	case 18: return "release_bench"
 	}
 	return ""
 }
@@ -90,6 +93,7 @@ selfhost_positive_source :: proc "contextless" (index: int) -> string {
 	case 15: return "selfhost/tests/metaprog_insert_code.fm"
 	case 16: return "selfhost/tests/regalloc_loops.fm"
 	case 17: return "selfhost/tests/modus_module_parity.fm"
+	case 18: return "selfhost/tests/release_bench.fm"
 	}
 	return ""
 }
@@ -321,15 +325,360 @@ selfhost_pe32plus_check :: proc(arena: ^memory.Arena, bytes: []u8) -> bool {
 	return true
 }
 
+Modus_Table_Dir :: struct {
+	offset:      u64,
+	count:       u32,
+	record_size: u32,
+}
+
+Modus_Seg :: struct {
+	file_off: u64,
+	file_sz:  u64,
+	mem_off:  u64,
+	mem_sz:   u64,
+	flags:    u32,
+}
+
+Modus_Fn0 :: #type proc "c" () -> i64
+Modus_Fn1 :: #type proc "c" (i64) -> i64
+Modus_Fn2 :: #type proc "c" (i64, i64) -> i64
+Modus_Fn3 :: #type proc "c" (i64, i64, i64) -> i64
+
+// Structurally validates a Modus v9 `.module` binary, maps it into memory on Linux,
+// applies RELR rebasing and W^X protection, and runs either the full `modus_export_module`
+// test battery (`run_export_battery = true`) or its entry export (`run_export_battery = false`).
+modus_v9_validate_and_run :: proc(arena: ^memory.Arena, bytes: []u8, run_export_battery: bool) -> (export_count: int, rebase_count: int, entry_result: i64, ok: bool) {
+	when !os.USE_LINUX {
+		return 0, 0, 0, true
+	} else {
+		mark := memory.arena_mark(arena)
+		defer memory.arena_reset(arena, mark)
+
+		if len(bytes) < 48 {
+			write_stderr("formula: .module is shorter than 48-byte Header\n")
+			return 0, 0, 0, false
+		}
+		if bytes[0] != 'M' || bytes[1] != 'O' || bytes[2] != 'D' || bytes[3] != 'U' ||
+		   bytes[4] != 'L' || bytes[5] != 'E' || bytes[6] != 0 || bytes[7] != 0 {
+			write_stderr("formula: .module has invalid magic\n")
+			return 0, 0, 0, false
+		}
+		version := int(read_u32_le(bytes, 8))
+		header_size := int(read_u32_le(bytes, 12))
+		must_understand := read_u64_le(bytes, 16)
+		machine := int(read_u32_le(bytes, 24))
+		table_count := int(read_u32_le(bytes, 28))
+		memory_size := read_u64_le(bytes, 32)
+		entry_export := int(read_u32_le(bytes, 40))
+		category := bytes[44]
+		processes := bytes[45]
+		subjects := read_u16_le(bytes, 46)
+
+		if version != 9 || header_size != 48 || must_understand != 0 || machine != 1 || table_count != 20 {
+			write_stderr("formula: .module header mismatch\n")
+			return 0, 0, 0, false
+		}
+		if memory_size == 0 || (memory_size % 4096) != 0 || category > 7 || processes > 1 || subjects != 0 {
+			write_stderr("formula: .module memory_size/category/processes invalid\n")
+			return 0, 0, 0, false
+		}
+		if header_size + table_count * 16 > len(bytes) {
+			write_stderr("formula: .module table directory runs past EOF\n")
+			return 0, 0, 0, false
+		}
+
+		dirs: [20]Modus_Table_Dir
+		for ti in 0 ..< 20 {
+			at := header_size + ti * 16
+			dirs[ti] = Modus_Table_Dir{
+				offset      = read_u64_le(bytes, at + 0),
+				count       = read_u32_le(bytes, at + 8),
+				record_size = read_u32_le(bytes, at + 12),
+			}
+			tbl_bytes := u64(dirs[ti].count) * u64(dirs[ti].record_size)
+			if dirs[ti].offset > u64(len(bytes)) || tbl_bytes > u64(len(bytes)) - dirs[ti].offset {
+				write_stderr("formula: .module table out of bounds\n")
+				return 0, 0, 0, false
+			}
+			if dirs[ti].count != 0 && dirs[ti].record_size == 0 {
+				write_stderr("formula: .module table has zero record_size\n")
+				return 0, 0, 0, false
+			}
+		}
+
+		if dirs[1].count < 2 || dirs[1].record_size != 40 ||
+		   dirs[4].count < 2 || dirs[4].record_size != 16 ||
+		   dirs[7].count < 1 || dirs[7].record_size != 1 || bytes[int(dirs[7].offset)] != 0 ||
+		   (dirs[5].count != 0 && dirs[5].record_size != 8) {
+			write_stderr("formula: .module core table sizes do not match Modus v9 contract\n")
+			return 0, 0, 0, false
+		}
+		if entry_export == 0 || u32(entry_export) >= dirs[4].count {
+			write_stderr("formula: .module entry_export out of bounds\n")
+			return 0, 0, 0, false
+		}
+		if run_export_battery {
+			if dirs[6].count != dirs[4].count || dirs[6].record_size != 180 ||
+			   dirs[8].count != 2 || dirs[8].record_size != 16 ||
+			   dirs[11].count != 2 || dirs[11].record_size != 40 {
+				write_stderr("formula: selfhost .module Functions/Documentation/Floor tables invalid\n")
+				return 0, 0, 0, false
+			}
+			floor_at := int(dirs[11].offset) + 40
+			floor_pages := read_u64_le(bytes, floor_at + 0)
+			floor_procs := read_u64_le(bytes, floor_at + 8)
+			floor_threads := read_u64_le(bytes, floor_at + 16)
+			if floor_pages < memory_size / 4096 + 16 || floor_procs < 1 || floor_threads < 1 {
+				write_stderr("formula: selfhost .module Floor record values are invalid\n")
+				return 0, 0, 0, false
+			}
+		}
+
+		seg_count := int(dirs[1].count) - 1
+		segs, seg_alloc_ok := memory.arena_allocate_slice(arena, Modus_Seg, seg_count)
+		if !seg_alloc_ok do return 0, 0, 0, false
+
+		prev_end := u64(0)
+		for si in 0 ..< seg_count {
+			at := int(dirs[1].offset) + (si + 1) * 40
+			s := Modus_Seg{
+				file_off = read_u64_le(bytes, at + 0),
+				file_sz  = read_u64_le(bytes, at + 8),
+				mem_off  = read_u64_le(bytes, at + 16),
+				mem_sz   = read_u64_le(bytes, at + 24),
+				flags    = read_u32_le(bytes, at + 32),
+			}
+			if (s.mem_off % 4096) != 0 || (s.mem_sz % 4096) != 0 || (s.file_off % 4096) != 0 ||
+			   s.file_sz > s.mem_sz || s.file_off + s.file_sz > u64(len(bytes)) ||
+			   s.mem_off + s.mem_sz > memory_size || (si > 0 && s.mem_off < prev_end) {
+				write_stderr("formula: .module segment has invalid bounds/alignment\n")
+				return 0, 0, 0, false
+			}
+			if (s.flags & 4) != 0 && (s.flags & (2 | 8)) != 0 {
+				write_stderr("formula: .module segment violates W^X\n")
+				return 0, 0, 0, false
+			}
+			segs[si] = s
+			prev_end = s.mem_off + s.mem_sz
+		}
+
+		rebases := collections.array_make(arena, u64)
+		relr_cursor := u64(0)
+		for wi := 0; wi < int(dirs[5].count); wi += 1 {
+			word := read_u64_le(bytes, int(dirs[5].offset) + wi * 8)
+			if (word & 1) == 0 {
+				if !collections.array_append(&rebases, word) do return 0, 0, 0, false
+				relr_cursor = word + 8
+			} else {
+				for bit := u64(1); bit <= 63; bit += 1 {
+					if ((word >> bit) & 1) != 0 {
+						if !collections.array_append(&rebases, relr_cursor + 8 * (bit - 1)) do return 0, 0, 0, false
+					}
+				}
+				relr_cursor += 8 * 63
+			}
+		}
+		rebase_slice := collections.array_slice(&rebases)
+		for ridx in 0 ..< len(rebase_slice) {
+			off := rebase_slice[ridx]
+			if (off % 8) != 0 || (ridx > 0 && off <= rebase_slice[ridx - 1]) {
+				write_stderr("formula: .module RELR rebase is unaligned or out of order\n")
+				return 0, 0, 0, false
+			}
+			in_writable := false
+			for s in segs {
+				if off >= s.mem_off && off - s.mem_off + 8 <= s.mem_sz {
+					in_writable = (s.flags & 2) != 0 && (s.flags & 4) == 0
+					break
+				}
+			}
+			if !in_writable {
+				write_stderr("formula: .module RELR rebase is not inside a writable non-exec segment\n")
+				return 0, 0, 0, false
+			}
+		}
+		if run_export_battery && len(rebase_slice) != 12 {
+			write_stderr("formula: selfhost .module expected 12 RELR rebases for MONTH_NAMES\n")
+			return 0, 0, 0, false
+		}
+
+		exp_count := int(dirs[4].count) - 1
+		str_off := int(dirs[7].offset)
+		str_len := int(dirs[7].count)
+
+		leap_off: u64 = 0
+		dim_off: u64 = 0
+		epoch_off: u64 = 0
+		mname_off: u64 = 0
+		fdiv_off: u64 = 0
+		bump_off: u64 = 0
+		entry_off: u64 = 0
+		has_leap := false
+		has_dim := false
+		has_epoch := false
+		has_mname := false
+		has_fdiv := false
+		has_bump := false
+		has_entry := false
+
+		for ei := 1; ei <= exp_count; ei += 1 {
+			e_at := int(dirs[4].offset) + ei * 16
+			code_off := read_u64_le(bytes, e_at + 0)
+			fn_idx := int(read_u32_le(bytes, e_at + 8))
+			in_exec := false
+			for s in segs {
+				if (s.flags & 4) != 0 && code_off >= s.mem_off && code_off - s.mem_off < s.mem_sz {
+					in_exec = true
+					break
+				}
+			}
+			if !in_exec {
+				write_stderr("formula: .module export code_offset outside Execute segment\n")
+				return 0, 0, 0, false
+			}
+			if ei == entry_export {
+				entry_off = code_off
+				has_entry = true
+			}
+			if run_export_battery {
+				if fn_idx != ei {
+					write_stderr("formula: selfhost .module export function index mismatch\n")
+					return 0, 0, 0, false
+				}
+				f_at := int(dirs[6].offset) + fn_idx * 180
+				n_off := int(read_u32_le(bytes, f_at + 0))
+				n_cnt := int(read_u32_le(bytes, f_at + 4))
+				p_cnt := bytes[f_at + 64]
+				if n_off + n_cnt > str_len || p_cnt > 12 {
+					write_stderr("formula: selfhost .module function name/param bounds invalid\n")
+					return 0, 0, 0, false
+				}
+				fname := transmute(string)(bytes[str_off + n_off : str_off + n_off + n_cnt])
+				if fname == "calendar_is_leap_year" {
+					leap_off = code_off
+					has_leap = true
+				} else if fname == "calendar_days_in_month" {
+					dim_off = code_off
+					has_dim = true
+				} else if fname == "calendar_date_to_epoch_days" {
+					epoch_off = code_off
+					has_epoch = true
+				} else if fname == "calendar_month_name_signature" {
+					mname_off = code_off
+					has_mname = true
+				} else if fname == "math_floor_div" {
+					fdiv_off = code_off
+					has_fdiv = true
+				} else if fname == "counter_bump" {
+					bump_off = code_off
+					has_bump = true
+				} else if fname == "entry" {
+					entry_off = code_off
+					has_entry = true
+				}
+			}
+		}
+
+		mapped, map_ok := linux.memory_allocate(int(memory_size))
+		if !map_ok || len(mapped) < int(memory_size) {
+			write_stderr("formula: .module mmap failed\n")
+			return 0, 0, 0, false
+		}
+		defer _ = linux.memory_free(mapped)
+
+		base := uintptr(raw_data(mapped))
+		for s in segs {
+			if s.file_sz > 0 {
+				dst := mapped[int(s.mem_off) : int(s.mem_off + s.file_sz)]
+				src := bytes[int(s.file_off) : int(s.file_off + s.file_sz)]
+				_ = memory.bytes_copy(dst, src)
+			}
+		}
+		for off in rebase_slice {
+			at := int(off)
+			val := read_u64_le(mapped, at) + u64(base)
+			mapped[at + 0] = u8(val & 0xFF)
+			mapped[at + 1] = u8((val >> 8) & 0xFF)
+			mapped[at + 2] = u8((val >> 16) & 0xFF)
+			mapped[at + 3] = u8((val >> 24) & 0xFF)
+			mapped[at + 4] = u8((val >> 32) & 0xFF)
+			mapped[at + 5] = u8((val >> 40) & 0xFF)
+			mapped[at + 6] = u8((val >> 48) & 0xFF)
+			mapped[at + 7] = u8((val >> 56) & 0xFF)
+		}
+		for s in segs {
+			prot: i32 = linux.PROT_NONE
+			if (s.flags & 1) != 0 do prot = prot | linux.PROT_READ
+			if (s.flags & 4) != 0 do prot = prot | linux.PROT_EXEC
+			if (s.flags & 2) != 0 && (s.flags & 8) == 0 do prot = prot | linux.PROT_WRITE
+			seg_mem := mapped[int(s.mem_off) : int(s.mem_off + s.mem_sz)]
+			if !linux.memory_protect(seg_mem, prot) {
+				write_stderr("formula: .module mprotect failed\n")
+				return 0, 0, 0, false
+			}
+		}
+
+		if !has_entry {
+			write_stderr("formula: .module is missing entry export\n")
+			return 0, 0, 0, false
+		}
+		fn_entry := transmute(Modus_Fn0)(rawptr(base + uintptr(entry_off)))
+		if !run_export_battery {
+			res := fn_entry()
+			return exp_count, len(rebase_slice), res, true
+		}
+
+		if !has_leap || !has_dim || !has_epoch || !has_mname || !has_fdiv || !has_bump {
+			write_stderr("formula: selfhost .module is missing one or more expected @(export) procedures\n")
+			return 0, 0, 0, false
+		}
+		fn_leap  := transmute(Modus_Fn1)(rawptr(base + uintptr(leap_off)))
+		fn_dim   := transmute(Modus_Fn2)(rawptr(base + uintptr(dim_off)))
+		fn_epoch := transmute(Modus_Fn3)(rawptr(base + uintptr(epoch_off)))
+		fn_mname := transmute(Modus_Fn1)(rawptr(base + uintptr(mname_off)))
+		fn_fdiv  := transmute(Modus_Fn2)(rawptr(base + uintptr(fdiv_off)))
+		fn_bump  := transmute(Modus_Fn1)(rawptr(base + uintptr(bump_off)))
+
+		if fn_leap(2024) != 1 || fn_leap(1900) != 0 || fn_leap(2000) != 1 || fn_leap(2025) != 0 {
+			write_stderr("formula: selfhost .module live call calendar_is_leap_year returned wrong result\n")
+			return 0, 0, 0, false
+		}
+		if fn_dim(2024, 2) != 29 || fn_dim(2025, 2) != 28 || fn_dim(2025, 12) != 31 || fn_dim(2025, 13) != 0 {
+			write_stderr("formula: selfhost .module live call calendar_days_in_month returned wrong result\n")
+			return 0, 0, 0, false
+		}
+		if fn_epoch(1970, 1, 1) != 0 || fn_epoch(2024, 2, 29) != 19782 || fn_epoch(2025, 2, 29) != -1 {
+			write_stderr("formula: selfhost .module live call calendar_date_to_epoch_days returned wrong result\n")
+			return 0, 0, 0, false
+		}
+		if fn_mname(2) != 8070 || fn_mname(12) != 8068 {
+			write_stderr("formula: selfhost .module live call calendar_month_name_signature failed (RELR rebase check)\n")
+			return 0, 0, 0, false
+		}
+		if fn_fdiv(-7, 3) != -3 || fn_fdiv(7, 3) != 2 || fn_fdiv(-6, 3) != -2 {
+			write_stderr("formula: selfhost .module live call math_floor_div returned wrong result\n")
+			return 0, 0, 0, false
+		}
+		entry_val := fn_entry()
+		if entry_val != 42 {
+			write_stderr("formula: selfhost .module live call entry() did not return 42\n")
+			return 0, 0, 0, false
+		}
+		if fn_bump(8) != 50 {
+			write_stderr("formula: selfhost .module live call counter_bump(8) did not return 50\n")
+			return 0, 0, 0, false
+		}
+		return exp_count, len(rebase_slice), entry_val, true
+	}
+}
+
 selfhost_ensure_stage0 :: proc(arena: ^memory.Arena, repo_root: string, use_chibicc: bool) -> (binary_path: string, ok: bool) {
 	existing, found := find_compiler_for_toolchain(arena, repo_root, use_chibicc)
 	if found {
 		return existing, true
 	}
-	if command_build(arena, repo_root, false, use_chibicc) != 0 {
-		return "", false
-	}
-	return find_compiler_for_toolchain(arena, repo_root, use_chibicc)
+	folder := "build/chibicc" if use_chibicc else "build/clang"
+	return build_compiler_into(arena, repo_root, false, use_chibicc, folder)
 }
 
 // `selfhost_test [root]`
@@ -500,7 +849,9 @@ command_selfhost_test :: proc(arena: ^memory.Arena, repo_root: string) -> int {
 			stage2_sha = cloned_sha
 		}
 
-		// 5. Positive execution battery compiled & run with stage2.
+		// 5. Positive execution battery compiled & run with stage2 (debug AND --release).
+		bench_debug_ms := 0.0
+		bench_release_ms := 0.0
 		for idx in 0 ..< SELFHOST_POSITIVE_COUNT {
 			pt_mark := memory.arena_mark(arena)
 			pt_name := selfhost_positive_name(idx)
@@ -519,7 +870,9 @@ command_selfhost_test :: proc(arena: ^memory.Arena, repo_root: string) -> int {
 				memory.arena_reset(arena, pt_mark)
 				return 1
 			}
+			rt0 := os.monotonic_nanoseconds()
 			r_res, r_ok := os.run_process_capture(arena, pt_bin, nil)
+			rt_ms := f64(os.monotonic_nanoseconds() - rt0) / 1_000_000.0
 			expected_out := selfhost_positive_stdout(idx)
 			actual_out := transmute(string)r_res.stdout_bytes
 			if !r_ok || r_res.exit_code != 0 || actual_out != expected_out {
@@ -530,6 +883,37 @@ command_selfhost_test :: proc(arena: ^memory.Arena, repo_root: string) -> int {
 				memory.arena_reset(arena, pt_mark)
 				return 1
 			}
+			if pt_name == "release_bench" do bench_debug_ms = rt_ms
+
+			rel_name_args := [1]format.Value{format.value(pt_name)}
+			rel_name, rn_ok := format.format_arena(arena, "{}_release", rel_name_args[:])
+			rel_bin, rb_bin_ok := path.join(arena, tests_out, rel_name)
+			if !rn_ok || !rb_bin_ok {
+				memory.arena_reset(arena, pt_mark)
+				return 1
+			}
+			rb_args := [5]string{"--release", "build", pt_src, "-o", rel_bin}
+			rb_res, rb_ok := os.run_process_capture(arena, stage2_bin, rb_args[:])
+			if !rb_ok || rb_res.exit_code != 0 {
+				write_error_line(arena, "stage2 --release failed to compile ", pt_src)
+				write_stderr(transmute(string)rb_res.stdout_bytes)
+				write_stderr(transmute(string)rb_res.stderr_bytes)
+				memory.arena_reset(arena, pt_mark)
+				return 1
+			}
+			rrt0 := os.monotonic_nanoseconds()
+			rr_res, rr_ok := os.run_process_capture(arena, rel_bin, nil)
+			rrt_ms := f64(os.monotonic_nanoseconds() - rrt0) / 1_000_000.0
+			rel_actual_out := transmute(string)rr_res.stdout_bytes
+			if !rr_ok || rr_res.exit_code != 0 || rel_actual_out != expected_out {
+				err_args := [3]format.Value{format.value(rel_bin), format.value(rr_res.exit_code), format.value(rel_actual_out)}
+				if msg, ok := format.format_arena(arena, "formula: stage2 --release binary {} failed (exit={}, stdout={})\n", err_args[:]); ok {
+					write_stderr(msg)
+				}
+				memory.arena_reset(arena, pt_mark)
+				return 1
+			}
+			if pt_name == "release_bench" do bench_release_ms = rrt_ms
 			memory.arena_reset(arena, pt_mark)
 		}
 
@@ -676,8 +1060,142 @@ command_selfhost_test :: proc(arena: ^memory.Arena, repo_root: string) -> int {
 			fm_chk_summary = cloned_chk
 		}
 
+		// 9. Native `--release` fixed point: `stage2 --release` -> `stage3_release`,
+		//    `stage3_release --release` -> `stage4_release`, asserting `stage3_release == stage4_release`.
+		stage3_rel_bin, s3rb_ok := path.join(arena, out_root, "stage3_release")
+		stage4_rel_bin, s4rb_ok := path.join(arena, out_root, "stage4_release")
+		if !s3rb_ok || !s4rb_ok do return 1
+
+		t3r := os.monotonic_nanoseconds()
+		{
+			m := memory.arena_mark(arena)
+			defer memory.arena_reset(arena, m)
+			s3r_args := [5]string{"--release", "build", driver_dir, "-o", stage3_rel_bin}
+			s3r_res, s3r_ok := os.run_process_capture(arena, stage2_bin, s3r_args[:])
+			if !s3r_ok || s3r_res.exit_code != 0 {
+				write_stderr("formula: stage2 --release -> stage3_release failed\n")
+				write_stderr(transmute(string)s3r_res.stdout_bytes)
+				write_stderr(transmute(string)s3r_res.stderr_bytes)
+				return 1
+			}
+		}
+		d_s2_s3r_ms := f64(os.monotonic_nanoseconds() - t3r) / 1_000_000.0
+
+		t4r := os.monotonic_nanoseconds()
+		{
+			m := memory.arena_mark(arena)
+			defer memory.arena_reset(arena, m)
+			s4r_args := [5]string{"--release", "build", driver_dir, "-o", stage4_rel_bin}
+			s4r_res, s4r_ok := os.run_process_capture(arena, stage3_rel_bin, s4r_args[:])
+			if !s4r_ok || s4r_res.exit_code != 0 {
+				write_stderr("formula: stage3_release --release -> stage4_release failed\n")
+				write_stderr(transmute(string)s4r_res.stdout_bytes)
+				write_stderr(transmute(string)s4r_res.stderr_bytes)
+				return 1
+			}
+		}
+		d_s3r_s4r_ms := f64(os.monotonic_nanoseconds() - t4r) / 1_000_000.0
+
+		stage3_rel_size := 0
+		stage3_rel_sha := ""
+		{
+			rel_mark := memory.arena_mark(arena)
+			s3r_bytes, s3rr_ok := os.read_entire_file(arena, stage3_rel_bin)
+			s4r_bytes, s4rr_ok := os.read_entire_file(arena, stage4_rel_bin)
+			if !s3rr_ok || !s4rr_ok || !memory.bytes_equal(s3r_bytes, s4r_bytes) {
+				memory.arena_reset(arena, rel_mark)
+				write_stderr("formula: selfhost --release fixed point FAILED (stage3_release != stage4_release)\n")
+				return 1
+			}
+			if len(s3r_bytes) >= stage2_size {
+				memory.arena_reset(arena, rel_mark)
+				write_stderr("formula: selfhost --release binary must be smaller than debug stage2\n")
+				return 1
+			}
+			if !selfhost_elf_symbols_check(arena, s3r_bytes) {
+				memory.arena_reset(arena, rel_mark)
+				return 1
+			}
+			stage3_rel_size = len(s3r_bytes)
+			memory.arena_reset(arena, rel_mark)
+			cloned_rel_sha, _, rsha_ok := sha256_hex_file(arena, stage3_rel_bin)
+			if !rsha_ok do return 1
+			stage3_rel_sha = cloned_rel_sha
+		}
+
+		// 10. Native Modus v9 `.module` emission (`--target modus`, debug & `--release`):
+		//     determinism check, structural validation, and live mmap + RELR + W^X execution.
+		mod_rel_size := 0
+		mod_rel_sha := ""
+		mod_exp_count := 0
+		mod_rb_count := 0
+		{
+			mod_mark := memory.arena_mark(arena)
+			mod_src, ms_ok := join_repo_path(arena, repo_root, "selfhost/tests/modus_export_module.fm")
+			mod_dbg_a, mda_ok := path.join(arena, tests_out, "modus_export_dbg_a.module")
+			mod_dbg_b, mdb_ok := path.join(arena, tests_out, "modus_export_dbg_b.module")
+			mod_rel_a, mra_ok := path.join(arena, tests_out, "modus_export_rel_a.module")
+			mod_rel_b, mrb_ok := path.join(arena, tests_out, "modus_export_rel_b.module")
+			if !ms_ok || !mda_ok || !mdb_ok || !mra_ok || !mrb_ok {
+				memory.arena_reset(arena, mod_mark)
+				return 1
+			}
+			da_args := [6]string{"build", mod_src, "--target", "modus", "-o", mod_dbg_a}
+			db_args := [6]string{"build", mod_src, "--target", "modus", "-o", mod_dbg_b}
+			ra_args := [7]string{"--release", "build", mod_src, "--target", "modus", "-o", mod_rel_a}
+			rb_args := [7]string{"--release", "build", mod_src, "--target", "modus", "-o", mod_rel_b}
+			da_res, da_ok := os.run_process_capture(arena, stage2_bin, da_args[:])
+			db_res, db_ok := os.run_process_capture(arena, stage2_bin, db_args[:])
+			ra_res, ra_ok := os.run_process_capture(arena, stage2_bin, ra_args[:])
+			rb_res, rb_ok := os.run_process_capture(arena, stage2_bin, rb_args[:])
+			if !da_ok || !db_ok || !ra_ok || !rb_ok ||
+			   da_res.exit_code != 0 || db_res.exit_code != 0 || ra_res.exit_code != 0 || rb_res.exit_code != 0 {
+				write_stderr("formula: stage2 --target modus failed\n")
+				memory.arena_reset(arena, mod_mark)
+				return 1
+			}
+			dbg_a_bytes, dar_ok := os.read_entire_file(arena, mod_dbg_a)
+			dbg_b_bytes, dbr_ok := os.read_entire_file(arena, mod_dbg_b)
+			rel_a_bytes, rar_ok := os.read_entire_file(arena, mod_rel_a)
+			rel_b_bytes, rbr_ok := os.read_entire_file(arena, mod_rel_b)
+			if !dar_ok || !dbr_ok || !memory.bytes_equal(dbg_a_bytes, dbg_b_bytes) ||
+			   !rar_ok || !rbr_ok || !memory.bytes_equal(rel_a_bytes, rel_b_bytes) {
+				write_stderr("formula: stage2 --target modus .module output is missing or non-deterministic\n")
+				memory.arena_reset(arena, mod_mark)
+				return 1
+			}
+			exp_dbg, rb_dbg, _, ok_dbg := modus_v9_validate_and_run(arena, dbg_a_bytes, true)
+			if !ok_dbg {
+				memory.arena_reset(arena, mod_mark)
+				return 1
+			}
+			exp_rel, rb_rel, _, ok_rel := modus_v9_validate_and_run(arena, rel_a_bytes, true)
+			if !ok_rel || exp_dbg != exp_rel || rb_dbg != rb_rel {
+				memory.arena_reset(arena, mod_mark)
+				return 1
+			}
+			mod_rel_size = len(rel_a_bytes)
+			mod_exp_count = exp_rel
+			mod_rb_count = rb_rel
+			memory.arena_reset(arena, mod_mark)
+			cloned_mod_sha, _, msha_ok := sha256_hex_file(arena, mod_rel_a)
+			if !msha_ok do return 1
+			mod_rel_sha = cloned_mod_sha
+		}
+
+		size_reduction_pct := 100.0 * f64(stage2_size - stage3_rel_size) / f64(stage2_size)
+		bench_speedup := bench_debug_ms / bench_release_ms if bench_release_ms > 0.0 else 1.0
+
 		fp_args := [2]format.Value{format.value(stage2_size), format.value(stage2_sha)}
 		if line, ok := format.format_arena(arena, "selfhost: FIXED POINT VERIFIED (stage2 == stage3, {} bytes, sha256={})\n", fp_args[:]); ok {
+			write_stdout(line)
+		}
+		rfp_args := [3]format.Value{format.value(stage3_rel_size), format.value(size_reduction_pct), format.value(stage3_rel_sha)}
+		if line, ok := format.format_arena(arena, "selfhost: RELEASE FIXED POINT VERIFIED (stage3_release == stage4_release, {} bytes, -{:.1f}% vs debug, sha256={})\n", rfp_args[:]); ok {
+			write_stdout(line)
+		}
+		mod_args := [4]format.Value{format.value(mod_rel_size), format.value(mod_exp_count), format.value(mod_rb_count), format.value(mod_rel_sha)}
+		if line, ok := format.format_arena(arena, "selfhost: MODUS .module VERIFIED (v9, {} bytes, {} @(export) procs executed live, {} RELR rebases, sha256={})\n", mod_args[:]); ok {
 			write_stdout(line)
 		}
 		pe_args := [2]format.Value{format.value(pe_size), format.value(pe_sha)}
@@ -688,14 +1206,19 @@ command_selfhost_test :: proc(arena: ^memory.Arena, repo_root: string) -> int {
 		if line, ok := format.format_arena(arena, "selfhost: formula_fm_stage2 VERIFIED ({} bytes, {}, {} stdlib modules)\n", fm_args[:]); ok {
 			write_stdout(line)
 		}
-		stat_args := [5]format.Value{
+		stat_args := [10]format.Value{
 			format.value(stage1_size),
 			format.value(d_s1_s2_ms),
 			format.value(d_s2_s3_ms),
+			format.value(d_s2_s3r_ms),
+			format.value(d_s3r_s4r_ms),
+			format.value(bench_debug_ms),
+			format.value(bench_release_ms),
+			format.value(bench_speedup),
 			format.value(SELFHOST_POSITIVE_COUNT),
 			format.value(SELFHOST_NEGATIVE_COUNT),
 		}
-		if line, ok := format.format_arena(arena, "selfhost: stage1={}B (clang==chibicc), stage1->stage2={:.1f}ms, stage2->stage3={:.1f}ms, {} positive + {} negative tests passed\n", stat_args[:]); ok {
+		if line, ok := format.format_arena(arena, "selfhost: stage1={}B (clang==chibicc), s1->s2={:.1f}ms, s2->s3={:.1f}ms, s2->s3_rel={:.1f}ms, s3_rel->s4_rel={:.1f}ms, bench={:.1f}ms->{:.1f}ms ({:.2f}x), {} positive (dbg+rel) + {} negative passed\n", stat_args[:]); ok {
 			write_stdout(line)
 		}
 		return 0

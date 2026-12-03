@@ -1,0 +1,452 @@
+module commands
+
+// Verifies emitted EFI PE32+ binaries (`examples/efi_hello` and
+// `examples/modus_boot`) and provides the opt-in `efi-run` command to boot
+// them headless in QEMU under OVMF firmware (`nix develop .#efi`).
+
+import "formula:collections"
+import "formula:format"
+import "formula:memory"
+import "formula:os"
+import "formula:path"
+import "formula:strings"
+
+Pe_Section :: struct {
+	name:      string,
+	place:     int,
+	size:      int,
+	file_at:   int,
+	file_size: int,
+	flags:     u32,
+}
+
+// Returns the file offset covering `[place, place + size)` inside `sections`, or -1.
+pe_file_at :: proc "contextless" (sections: []Pe_Section, place: int, size: int) -> int {
+	for section in sections {
+		if place >= section.place && place + size <= section.place + section.size {
+			return section.file_at + place - section.place
+		}
+	}
+	return -1
+}
+
+pe_fail :: proc(arena: ^memory.Arena, label: string, fact: string) -> bool {
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	args := [2]format.Value{format.value(label), format.value(fact)}
+	if msg, ok := format.format_arena(arena, "formula: {}: {}\n", args[:]); ok {
+		write_stderr(msg)
+	}
+	return false
+}
+
+// Validates PE32+ EFI application headers, section alignments, entry point,
+// and base relocations (Data Directory 5).
+efi_headers_check :: proc(arena: ^memory.Arena, bytes: []u8, label: string) -> bool {
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	if len(bytes) < 0x400 || bytes[0] != 'M' || bytes[1] != 'Z' {
+		return pe_fail(arena, label, "no DOS header")
+	}
+	pe_off := int(read_u32_le(bytes, 0x3C))
+	if pe_off < 0 || pe_off + 24 + 240 > len(bytes) ||
+	   bytes[pe_off] != 'P' || bytes[pe_off + 1] != 'E' || bytes[pe_off + 2] != 0 || bytes[pe_off + 3] != 0 {
+		return pe_fail(arena, label, "no PE signature")
+	}
+	if read_u16_le(bytes, pe_off + 4) != 0x8664 {
+		return pe_fail(arena, label, "the machine is not x86-64")
+	}
+	section_count := read_u16_le(bytes, pe_off + 6)
+	optional := pe_off + 24
+	if read_u16_le(bytes, pe_off + 20) != 240 || read_u16_le(bytes, optional) != 0x020B {
+		return pe_fail(arena, label, "the optional header is not of PE32+")
+	}
+	if (read_u16_le(bytes, pe_off + 22) & 0x0001) != 0 {
+		return pe_fail(arena, label, "base relocations are marked stripped")
+	}
+	if read_u16_le(bytes, optional + 68) != 10 {
+		return pe_fail(arena, label, "the subsystem is not EFI_APPLICATION (10)")
+	}
+	if read_u32_le(bytes, optional + 108) != 16 {
+		return pe_fail(arena, label, "the optional header does not have 16 data directories")
+	}
+	base := read_u64_le(bytes, optional + 24)
+	section_align := int(read_u32_le(bytes, optional + 32))
+	file_align := int(read_u32_le(bytes, optional + 36))
+	image_size := int(read_u32_le(bytes, optional + 56))
+	headers_size := int(read_u32_le(bytes, optional + 60))
+	if (base % 0x10000) != 0 || section_align != 0x1000 || file_align != 0x200 || (image_size % section_align) != 0 {
+		return pe_fail(arena, label, "the base or the alignments are not those of the writer")
+	}
+
+	table := optional + 240
+	if section_count < 0 || table + 40 * section_count > len(bytes) {
+		return pe_fail(arena, label, "the section table runs past the file")
+	}
+	sections, alloc_ok := memory.arena_allocate_slice(arena, Pe_Section, section_count)
+	if !alloc_ok do return false
+
+	next_place := align_up_int(headers_size, section_align)
+	for index in 0 ..< section_count {
+		at := table + 40 * index
+		sec := Pe_Section{
+			name      = trim_right_zero_bytes(bytes[at : at + 8]),
+			size      = int(read_u32_le(bytes, at + 8)),
+			place     = int(read_u32_le(bytes, at + 12)),
+			file_size = int(read_u32_le(bytes, at + 16)),
+			file_at   = int(read_u32_le(bytes, at + 20)),
+			flags     = read_u32_le(bytes, at + 36),
+		}
+		sections[index] = sec
+		if sec.place != next_place || (sec.file_at % file_align) != 0 || sec.file_at + sec.file_size > len(bytes) || sec.file_size < sec.size {
+			return pe_fail(arena, label, "a section is out of its place")
+		}
+		next_place = sec.place + align_up_int(sec.size, section_align)
+	}
+	if next_place != image_size {
+		return pe_fail(arena, label, "the size of the image is not the end of its last section")
+	}
+
+	entry := int(read_u32_le(bytes, optional + 16))
+	entry_in_code := false
+	for section in sections {
+		if entry >= section.place && entry < section.place + section.size && (section.flags & 0x20000000) != 0 {
+			entry_in_code = true
+		}
+	}
+	if !entry_in_code {
+		return pe_fail(arena, label, "the entry is not in a section that runs")
+	}
+
+	relocations := int(read_u32_le(bytes, optional + 112 + 8 * 5))
+	relocations_size := int(read_u32_le(bytes, optional + 112 + 8 * 5 + 4))
+	if relocations != 0 || relocations_size != 0 {
+		at := pe_file_at(sections, relocations, relocations_size)
+		if relocations_size == 0 || at < 0 {
+			return pe_fail(arena, label, "no base relocations in a section")
+		}
+		count := 0
+		end := at + relocations_size
+		for at < end {
+			page := int(read_u32_le(bytes, at))
+			block := int(read_u32_le(bytes, at + 4))
+			if (page % section_align) != 0 || block < 8 || (block % 4) != 0 || at + block > end {
+				return pe_fail(arena, label, "a block of the base relocations is malformed")
+			}
+			for entry_at := at + 8; entry_at < at + block; entry_at += 2 {
+				word := read_u16_le(bytes, entry_at)
+				kind := word >> 12
+				if kind == 0 do continue
+				target := pe_file_at(sections, page + (word & 0xFFF), 8)
+				if kind != 10 || target < 0 {
+					return pe_fail(arena, label, "a relocation does not name an address of the image")
+				}
+				value := read_u64_le(bytes, target)
+				if value < base + 0x1000 || value >= base + u64(image_size) {
+					return pe_fail(arena, label, "a relocation target is outside the image")
+				}
+				count += 1
+			}
+			at += block
+		}
+		if count == 0 {
+			return pe_fail(arena, label, "the base relocations name no word")
+		}
+	}
+	return true
+}
+
+// Verifies `examples/efi_hello` across clang, chibicc (Linux), and `--release`.
+efi_test :: proc(arena: ^memory.Arena, repo_root: string) -> bool {
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	clang_bin, cb_ok := compiler_path_in(arena, repo_root, "clang")
+	if !cb_ok do return false
+	efi_build, eb_ok := join_repo_path(arena, repo_root, "examples/efi_hello/build.fm")
+	if !eb_ok do return false
+	clang_out, co_ok := join_repo_path(arena, repo_root, "build/examples/clang")
+	if !co_ok do return false
+	if !make_directory_all(arena, clang_out) do return false
+
+	c_args := [4]string{"--out", clang_out, "build", efi_build}
+	c_res, c_ok := os.run_process_capture(arena, clang_bin, c_args[:])
+	if !c_ok || c_res.exit_code != 0 {
+		write_stderr("formula: the build of examples/efi_hello by clang failed\n")
+		write_stderr(transmute(string)c_res.stdout_bytes)
+		write_stderr(transmute(string)c_res.stderr_bytes)
+		return false
+	}
+	clang_efi_path, cep_ok := path.join(arena, clang_out, "hello.efi")
+	if !cep_ok do return false
+	clang_bytes, cr_ok := os.read_entire_file(arena, clang_efi_path)
+	if !cr_ok {
+		write_error_line(arena, "the build of examples/efi_hello wrote no ", clang_efi_path)
+		return false
+	}
+
+	when !os.USE_WINDOWS {
+		chibicc_bin, hb_ok := compiler_path_in(arena, repo_root, "chibicc")
+		if !hb_ok do return false
+		chibicc_out, ho_ok := join_repo_path(arena, repo_root, "build/examples/chibicc")
+		if !ho_ok do return false
+		if !make_directory_all(arena, chibicc_out) do return false
+
+		h_args := [4]string{"--out", chibicc_out, "build", efi_build}
+		h_res, h_ok := os.run_process_capture(arena, chibicc_bin, h_args[:])
+		if !h_ok || h_res.exit_code != 0 {
+			write_stderr("formula: the build of examples/efi_hello by chibicc failed\n")
+			write_stderr(transmute(string)h_res.stdout_bytes)
+			write_stderr(transmute(string)h_res.stderr_bytes)
+			return false
+		}
+		chibicc_efi_path, hep_ok := path.join(arena, chibicc_out, "hello.efi")
+		if !hep_ok do return false
+		chibicc_bytes, hr_ok := os.read_entire_file(arena, chibicc_efi_path)
+		if !hr_ok {
+			write_error_line(arena, "the build of examples/efi_hello wrote no ", chibicc_efi_path)
+			return false
+		}
+		if !memory.bytes_equal(clang_bytes, chibicc_bytes) {
+			write_stderr("formula: the outputs hello.efi of examples/efi_hello from clang and chibicc differ\n")
+			return false
+		}
+	}
+
+	rel_out, ro_ok := join_repo_path(arena, repo_root, "build/examples/release")
+	if !ro_ok do return false
+	if !make_directory_all(arena, rel_out) do return false
+	r_args := [5]string{"--release", "--out", rel_out, "build", efi_build}
+	r_res, r_ok := os.run_process_capture(arena, clang_bin, r_args[:])
+	if !r_ok || r_res.exit_code != 0 {
+		write_stderr("formula: the release build of examples/efi_hello failed\n")
+		write_stderr(transmute(string)r_res.stdout_bytes)
+		write_stderr(transmute(string)r_res.stderr_bytes)
+		return false
+	}
+	rel_efi_path, rep_ok := path.join(arena, rel_out, "hello.efi")
+	if !rep_ok do return false
+	rel_bytes, rr_ok := os.read_entire_file(arena, rel_efi_path)
+	if !rr_ok {
+		write_error_line(arena, "the release build of examples/efi_hello wrote no ", rel_efi_path)
+		return false
+	}
+
+	if !efi_headers_check(arena, clang_bytes, "examples/efi_hello/hello.efi") do return false
+	return efi_headers_check(arena, rel_bytes, "examples/efi_hello/hello.efi of the release mode")
+}
+
+// Writes placeholder inputs for `examples/modus_boot` and builds the compiler argument list.
+modus_boot_args :: proc(arena: ^memory.Arena, repo_root: string, out_folder: string) -> (args: []string, ok: bool) {
+	inputs_dir, id_ok := join_repo_path(arena, repo_root, "build/modus_boot_inputs")
+	if !id_ok do return nil, false
+	if !make_directory_all(arena, inputs_dir) {
+		write_error_line(arena, "cannot create ", inputs_dir)
+		return nil, false
+	}
+	zero64: [64]u8
+	zero40: [40]u8
+	k_path, kp_ok := path.join(arena, inputs_dir, "kernel.module")
+	b_path, bp_ok := path.join(arena, inputs_dir, "boot.image")
+	s_path, sp_ok := path.join(arena, inputs_dir, "system_key.bin")
+	if !kp_ok || !bp_ok || !sp_ok do return nil, false
+	if !os.write_entire_file(k_path, zero64[:]) ||
+	   !os.write_entire_file(b_path, zero64[:]) ||
+	   !os.write_entire_file(s_path, zero40[:]) {
+		write_error_line(arena, "cannot write modus_boot placeholder inputs under ", inputs_dir)
+		return nil, false
+	}
+
+	modus_root, mr_ok := join_repo_path(arena, repo_root, "build/modus")
+	if !mr_ok do return nil, false
+	modus_lib, ml_ok := path.join(arena, modus_root, "library/modus")
+	internal_lib, il_ok := path.join(arena, modus_root, "library/internal")
+	modulus_lib, modl_ok := path.join(arena, modus_root, "modulus")
+	boot_build, bb_ok := join_repo_path(arena, repo_root, "examples/modus_boot/build.fm")
+	if !ml_ok || !il_ok || !modl_ok || !bb_ok do return nil, false
+
+	c_modus_args := [1]format.Value{format.value(modus_lib)}
+	c_modus, cm_ok := format.format_arena(arena, "modus={}", c_modus_args[:])
+	c_internal_args := [1]format.Value{format.value(internal_lib)}
+	c_internal, ci_ok := format.format_arena(arena, "internal={}", c_internal_args[:])
+	c_modulus_args := [1]format.Value{format.value(modulus_lib)}
+	c_modulus, cmod_ok := format.format_arena(arena, "modulus={}", c_modulus_args[:])
+	if !cm_ok || !ci_ok || !cmod_ok do return nil, false
+
+	list := collections.array_make(arena, string)
+	items := [18]string{
+		"--collection", c_modus,
+		"--collection", c_internal,
+		"--collection", c_modulus,
+		"--define", "TARGET_OS=Freestanding",
+		"--define", "KERNEL_MODULE=../../../build/modus_boot_inputs/kernel.module",
+		"--define", "BOOT_IMAGE=../../../build/modus_boot_inputs/boot.image",
+		"--define", "SYSTEM_KEY=../../../build/modus_boot_inputs/system_key.bin",
+		"--out", out_folder,
+		"build", boot_build,
+	}
+	for item in items {
+		if !collections.array_append(&list, item) do return nil, false
+	}
+	return collections.array_slice(&list), true
+}
+
+// Verifies `examples/modus_boot` across clang and chibicc (Linux) when `build/modus` exists.
+modus_boot_test :: proc(arena: ^memory.Arena, repo_root: string) -> bool {
+	when os.USE_WINDOWS {
+		return true
+	} else {
+		mark := memory.arena_mark(arena)
+		defer memory.arena_reset(arena, mark)
+
+		modus_dir, md_ok := join_repo_path(arena, repo_root, "build/modus")
+		if !md_ok || !os.is_directory(modus_dir) {
+			return true
+		}
+
+		clang_bin, cb_ok := compiler_path_in(arena, repo_root, "clang")
+		chibicc_bin, hb_ok := compiler_path_in(arena, repo_root, "chibicc")
+		clang_out, co_ok := join_repo_path(arena, repo_root, "build/examples/clang")
+		chibicc_out, ho_ok := join_repo_path(arena, repo_root, "build/examples/chibicc")
+		if !cb_ok || !hb_ok || !co_ok || !ho_ok do return false
+		if !make_directory_all(arena, clang_out) || !make_directory_all(arena, chibicc_out) do return false
+
+		c_args, ca_ok := modus_boot_args(arena, repo_root, clang_out)
+		h_args, ha_ok := modus_boot_args(arena, repo_root, chibicc_out)
+		if !ca_ok || !ha_ok do return false
+
+		c_res, c_ok := os.run_process_capture(arena, clang_bin, c_args)
+		if !c_ok || c_res.exit_code != 0 {
+			write_stderr("formula: the build of examples/modus_boot by clang failed\n")
+			write_stderr(transmute(string)c_res.stdout_bytes)
+			write_stderr(transmute(string)c_res.stderr_bytes)
+			return false
+		}
+		h_res, h_ok := os.run_process_capture(arena, chibicc_bin, h_args)
+		if !h_ok || h_res.exit_code != 0 {
+			write_stderr("formula: the build of examples/modus_boot by chibicc failed\n")
+			write_stderr(transmute(string)h_res.stdout_bytes)
+			write_stderr(transmute(string)h_res.stderr_bytes)
+			return false
+		}
+
+		c_boot_path, cbp_ok := path.join(arena, clang_out, "boot.efi")
+		h_boot_path, hbp_ok := path.join(arena, chibicc_out, "boot.efi")
+		if !cbp_ok || !hbp_ok do return false
+		c_bytes, cr_ok := os.read_entire_file(arena, c_boot_path)
+		h_bytes, hr_ok := os.read_entire_file(arena, h_boot_path)
+		if !cr_ok || !hr_ok {
+			write_stderr("formula: the build of examples/modus_boot wrote no boot.efi\n")
+			return false
+		}
+		if !memory.bytes_equal(c_bytes, h_bytes) {
+			write_stderr("formula: the outputs boot.efi of examples/modus_boot from clang and chibicc differ\n")
+			return false
+		}
+		return efi_headers_check(arena, c_bytes, "examples/modus_boot/boot.efi")
+	}
+}
+
+efi_firmware_run :: proc(arena: ^memory.Arena, repo_root: string, firmware: string, compiler_bin: string, build_args: []string, efi_name: string, timeout_seconds: int) -> (exit_code: int, output: string, ok: bool) {
+	boot_dir, bd_ok := join_repo_path(arena, repo_root, "build/efi_run/volume/EFI/BOOT")
+	vol_dir, vd_ok := join_repo_path(arena, repo_root, "build/efi_run/volume")
+	if !bd_ok || !vd_ok do return 0, "", false
+	if !make_directory_all(arena, boot_dir) {
+		write_error_line(arena, "cannot create ", boot_dir)
+		return 0, "", false
+	}
+
+	b_res, b_ok := os.run_process_capture(arena, compiler_bin, build_args)
+	if !b_ok || b_res.exit_code != 0 {
+		write_error_line(arena, "the build failed for ", efi_name)
+		write_stderr(transmute(string)b_res.stdout_bytes)
+		write_stderr(transmute(string)b_res.stderr_bytes)
+		return 0, "", false
+	}
+
+	built_efi, be_ok := path.join(arena, boot_dir, efi_name)
+	target_efi, te_ok := path.join(arena, boot_dir, "BOOTX64.EFI")
+	if !be_ok || !te_ok do return 0, "", false
+	if !os.copy_file(arena, built_efi, target_efi) {
+		write_error_line(arena, "cannot copy BOOTX64.EFI from ", built_efi)
+		return 0, "", false
+	}
+	_ = os.remove_file(built_efi)
+
+	sec_args := [1]format.Value{format.value(timeout_seconds)}
+	sec_str, sec_ok := format.format_arena(arena, "{}", sec_args[:])
+	drive_args := [1]format.Value{format.value(vol_dir)}
+	drive_str, drv_ok := format.format_arena(arena, "format=raw,file=fat:rw:{}", drive_args[:])
+	if !sec_ok || !drv_ok do return 0, "", false
+
+	qemu_args := [14]string{
+		sec_str, "qemu-system-x86_64",
+		"-machine", "q35,accel=kvm:tcg",
+		"-m", "512",
+		"-nographic", "-no-reboot",
+		"-net", "none",
+		"-bios", firmware,
+		"-drive", drive_str,
+	}
+	r_res, r_ok := os.run_process_capture(arena, "timeout", qemu_args[:])
+	if !r_ok {
+		write_stderr("formula: cannot launch timeout/qemu-system-x86_64\n")
+		return 0, "", false
+	}
+	combined, comb_ok := combine_process_output(arena, r_res)
+	if !comb_ok do return 0, "", false
+	return r_res.exit_code, combined, true
+}
+
+// `efi-run [root]`: opt-in QEMU + OVMF firmware verification (`nix develop .#efi`).
+command_efi_run :: proc(arena: ^memory.Arena, repo_root: string) -> int {
+	when os.USE_WINDOWS {
+		write_stderr("formula: efi-run is supported on Linux hosts only\n")
+		return 1
+	} else when os.USE_LINUX {
+		firmware, found := os.environment_get(arena, "OVMF_FD")
+		if !found || len(firmware) == 0 {
+			write_stderr("formula: OVMF_FD names no firmware: run the command in the dev shell efi (nix develop .#efi)\n")
+			return 1
+		}
+		clang_bin, build_ok := build_compiler_into(arena, repo_root, false, false, "build/clang")
+		if !build_ok do return 1
+
+		// Translate Modus if available so `examples/modus_boot` can also run.
+		if can_translate_modus(arena, repo_root) {
+			if command_translate(arena, repo_root) != 0 do return 1
+		}
+
+		boot_dir, bd_ok := join_repo_path(arena, repo_root, "build/efi_run/volume/EFI/BOOT")
+		hello_build, hb_ok := join_repo_path(arena, repo_root, "examples/efi_hello/build.fm")
+		if !bd_ok || !hb_ok do return 1
+
+		hello_args := [4]string{"--out", boot_dir, "build", hello_build}
+		h_code, h_out, h_ok := efi_firmware_run(arena, repo_root, firmware, clang_bin, hello_args[:], "hello.efi", 120)
+		if !h_ok || h_code != 0 || !strings.contains(h_out, "hello from formula") {
+			write_stderr("formula: QEMU ran examples/efi_hello without expected output\n")
+			write_stderr(h_out)
+			return 1
+		}
+		write_stdout("efi-run: the firmware ran examples/efi_hello: hello from formula\n")
+
+		modus_dir, md_ok := join_repo_path(arena, repo_root, "build/modus")
+		if md_ok && os.is_directory(modus_dir) {
+			boot_args, ba_ok := modus_boot_args(arena, repo_root, boot_dir)
+			if !ba_ok do return 1
+			_, b_out, b_ok := efi_firmware_run(arena, repo_root, firmware, clang_bin, boot_args, "boot.efi", 30)
+			if !b_ok || !strings.contains(b_out, "boot program: started") || !strings.contains(b_out, "the key number of the boot program is not 1 to 64") {
+				write_stderr("formula: QEMU ran examples/modus_boot without expected output\n")
+				write_stderr(b_out)
+				return 1
+			}
+			write_stdout("efi-run: the firmware ran the boot program of modus up to the check of its placeholder key\n")
+		}
+		return 0
+	} else {
+		write_stderr("formula: efi-run is unsupported on freestanding targets\n")
+		return 1
+	}
+}
