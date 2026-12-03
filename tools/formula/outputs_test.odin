@@ -868,3 +868,136 @@ windows_pe_headers_check :: proc(bytes: []byte, name: string, required_imports: 
 	}
 	return true
 }
+
+// End-to-end verification of `examples/http_server` (`formula:net`, `formula:socket`,
+// `formula:http`, `formula:websocket`, `formula:threads`):
+// 1. On Linux: builds standalone static ELF64 `http_server` with clang, chibicc, and
+//    --release, verifies clang == chibicc byte-for-byte identity, and runs live
+//    `./http_server --self-test` (debug + release) asserting `"http_server loopback ok\n"`.
+// 2. Cross-compiles `--define TARGET_OS=Windows` (clang, chibicc on Linux, --release),
+//    verifies byte-for-byte identity, and structurally validates PE32+ headers plus
+//    `kernel32.dll` and `ws2_32.dll` `.idata` imports (and runs `--self-test` on Windows).
+http_server_test :: proc() -> bool {
+	clang_formula := compiler_path_for("clang")
+	expected_stdout :: "http_server loopback ok\n"
+
+	// 1. Linux standalone static ELF64 build + live loopback HTTP/1.1 + WebSocket + UDP test.
+	when ODIN_OS != .Windows {
+		elf_files: [Compiler][]byte
+		for compiler in Compiler {
+			name := COMPILER_NAMES[compiler]
+			folder := fmt.tprintf("build/examples/http_server/%s", name)
+			state, output := command_to_file({compiler_path_for(name), "--out", folder, "build", "examples/http_server/build.fm"}, fmt.tprintf("build/%s/http-server-build-output", name)) or_return
+			if state.exit_code != 0 {
+				fmt.eprintfln("formula: the build of examples/http_server by %s failed:\n%s", name, string(output))
+				return false
+			}
+			bin_path := fmt.tprintf("%s/http_server", folder)
+			bytes, read_err := os.read_entire_file(bin_path, context.allocator)
+			if read_err != nil {
+				fmt.eprintfln("formula: examples/http_server wrote no %s: %v", bin_path, read_err)
+				return false
+			}
+			elf_files[compiler] = bytes
+		}
+		if string(elf_files[.Clang]) != string(elf_files[.Chibicc]) {
+			fmt.eprintln("formula: the outputs http_server of examples/http_server from clang and chibicc differ")
+			return false
+		}
+
+		rel_folder :: "build/examples/http_server/release"
+		rel_state, rel_output := command_to_file({clang_formula, "--release", "--out", rel_folder, "build", "examples/http_server/build.fm"}, "build/clang/http-server-release-build-output") or_return
+		if rel_state.exit_code != 0 {
+			fmt.eprintfln("formula: the release build of examples/http_server failed:\n%s", string(rel_output))
+			return false
+		}
+		if !os.exists(rel_folder + "/http_server") {
+			fmt.eprintln("formula: the release build of examples/http_server wrote no http_server")
+			return false
+		}
+
+		for bin_path in ([2]string{"build/examples/http_server/clang/http_server", rel_folder + "/http_server"}) {
+			run_state, run_output := command_to_file({bin_path, "--self-test"}, "build/examples/http_server/run-output") or_return
+			if run_state.exit_code != 0 || string(run_output) != expected_stdout {
+				fmt.eprintfln("formula: %s --self-test exited with %d and output %q", bin_path, run_state.exit_code, string(run_output))
+				return false
+			}
+		}
+	}
+
+	// 2. Windows PE32+ cross-compile build + `.idata` check (`kernel32.dll` + `ws2_32.dll`).
+	exe_files: [Compiler][]byte
+	when ODIN_OS == .Windows {
+		win_folder :: "build/examples/http_server/windows-clang"
+		state, output := command_to_file({clang_formula, "--define", "TARGET_OS=Windows", "--out", win_folder, "build", "examples/http_server/build.fm"}, "build/clang/http-server-win-build-output") or_return
+		if state.exit_code != 0 {
+			fmt.eprintfln("formula: the Windows build of examples/http_server failed:\n%s", string(output))
+			return false
+		}
+		bytes, read_err := os.read_entire_file(win_folder + "/http_server.exe", context.allocator)
+		if read_err != nil {
+			fmt.eprintfln("formula: Windows build of examples/http_server wrote no http_server.exe: %v", read_err)
+			return false
+		}
+		exe_files[.Clang] = bytes
+	} else {
+		for compiler in Compiler {
+			name := COMPILER_NAMES[compiler]
+			win_folder := fmt.tprintf("build/examples/http_server/windows-%s", name)
+			state, output := command_to_file({compiler_path_for(name), "--define", "TARGET_OS=Windows", "--out", win_folder, "build", "examples/http_server/build.fm"}, fmt.tprintf("build/%s/http-server-win-build-output", name)) or_return
+			if state.exit_code != 0 {
+				fmt.eprintfln("formula: the Windows build of examples/http_server by %s failed:\n%s", name, string(output))
+				return false
+			}
+			exe_path := fmt.tprintf("%s/http_server.exe", win_folder)
+			bytes, read_err := os.read_entire_file(exe_path, context.allocator)
+			if read_err != nil {
+				fmt.eprintfln("formula: Windows build of examples/http_server wrote no %s: %v", exe_path, read_err)
+				return false
+			}
+			exe_files[compiler] = bytes
+		}
+		if string(exe_files[.Clang]) != string(exe_files[.Chibicc]) {
+			fmt.eprintln("formula: the outputs http_server.exe of examples/http_server from clang and chibicc differ")
+			return false
+		}
+	}
+
+	win_rel_folder :: "build/examples/http_server/windows-release"
+	win_rel_state, win_rel_output := command_to_file({clang_formula, "--release", "--define", "TARGET_OS=Windows", "--out", win_rel_folder, "build", "examples/http_server/build.fm"}, "build/clang/http-server-win-release-build-output") or_return
+	if win_rel_state.exit_code != 0 {
+		fmt.eprintfln("formula: the Windows release build of examples/http_server failed:\n%s", string(win_rel_output))
+		return false
+	}
+	win_rel_bytes, win_rel_err := os.read_entire_file(win_rel_folder + "/http_server.exe", context.allocator)
+	if win_rel_err != nil {
+		fmt.eprintfln("formula: Windows release build of examples/http_server wrote no http_server.exe: %v", win_rel_err)
+		return false
+	}
+
+	required_win_imports := [10]string{
+		"ExitProcess",
+		"CreateThread",
+		"WSAStartup",
+		"socket",
+		"bind",
+		"listen",
+		"accept",
+		"connect",
+		"send",
+		"WSAPoll",
+	}
+	windows_pe_headers_check(exe_files[.Clang], "examples/http_server/http_server.exe (debug)", required_win_imports[:]) or_return
+	windows_pe_headers_check(win_rel_bytes, "examples/http_server/http_server.exe (release)", required_win_imports[:]) or_return
+
+	when ODIN_OS == .Windows {
+		for exe_path in ([2]string{"build/examples/http_server/windows-clang/http_server.exe", win_rel_folder + "/http_server.exe"}) {
+			run_state, run_output := command_to_file({exe_path, "--self-test"}, "build/examples/http_server/win-run-output") or_return
+			if run_state.exit_code != 0 || string(run_output) != expected_stdout {
+				fmt.eprintfln("formula: %s --self-test exited with %d and output %q", exe_path, run_state.exit_code, string(run_output))
+				return false
+			}
+		}
+	}
+	return true
+}

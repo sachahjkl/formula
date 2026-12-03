@@ -299,6 +299,7 @@ test :: proc(release: bool) -> bool {
 		windows_pe_test() or_return
 		visualiser_test() or_return
 		stdlib_os_test() or_return
+		http_server_test() or_return
 		selfhost_test() or_return
 		self_tool() or_return
 		return raylib_windows_test()
@@ -312,6 +313,7 @@ test :: proc(release: bool) -> bool {
 		visualiser_test() or_return
 		stdlib_os_test() or_return
 		image_gen_test() or_return
+		http_server_test() or_return
 		selfhost_test() or_return
 		self_tool() or_return
 		raylib_test() or_return
