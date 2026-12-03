@@ -1,0 +1,595 @@
+module codegen
+
+// Local optimization pass for the self-hosting Formula compiler (`selfhost/`).
+// Performs type-exact integer and floating-point constant folding, algebraic
+// identity elimination, power-of-two multiply/divide/modulo strength reduction,
+// and dead-branch elimination for constant `if` / ternary / short-circuit logic.
+
+import "../lexer"
+import "../parser"
+import "../checker"
+
+// Returns true when evaluating `node` has no observable side effects or traps.
+expr_is_pure :: proc(cg: ^Codegen, node: u32) -> bool {
+	if node == parser.NO_NODE do return true
+	p := cg.program
+	f := &p.files[cg.file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Int || n.kind == .Expr_Float || n.kind == .Expr_Char || n.kind == .Expr_Bool || n.kind == .Expr_Nil || n.kind == .Expr_String {
+		return true
+	}
+	if n.kind == .Expr_Ident {
+		return true
+	}
+	if n.kind == .Expr_Unary {
+		return expr_is_pure(cg, n.a)
+	}
+	if n.kind == .Expr_Cast || n.kind == .Expr_Transmute {
+		return expr_is_pure(cg, n.b)
+	}
+	if n.kind == .Expr_Ternary {
+		return expr_is_pure(cg, n.a) && expr_is_pure(cg, n.b) && expr_is_pure(cg, n.c)
+	}
+	if n.kind == .Expr_Binary {
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Slash || tk == .Percent {
+			rv, rok := fold_const_int_typed(cg, n.b)
+			if !rok || rv == 0 do return false
+		}
+		return expr_is_pure(cg, n.a) && expr_is_pure(cg, n.b)
+	}
+	if n.kind == .Expr_Call {
+		sym := f.node_symbols[node]
+		if sym == checker.BUILTIN_SYMBOL_BASE + checker.BUILTIN_SIZE_OF || sym == checker.BUILTIN_SYMBOL_BASE + checker.BUILTIN_ALIGN_OF {
+			return true
+		}
+		if sym >= 0x20000000 && sym < checker.BUILTIN_SYMBOL_BASE {
+			return expr_is_pure(cg, n.b)
+		}
+	}
+	return false
+}
+
+// Normalizes a 64-bit integer value to match `emit_extend` for type `tid`.
+normalize_scalar_bits :: proc(p: ^checker.Program, tid: u32, raw: u64) -> u64 {
+	if tid == checker.TYPE_INVALID do return raw
+	cur := checker.type_unwrap_distinct(p, tid)
+	t := p.types[cur]
+	if t.kind == .Bool || t.kind == .Untyped_Bool {
+		return 1 if raw != 0 else 0
+	}
+	if t.kind == .Bit_Set {
+		if t.size == 1 do return u64(u8(raw))
+		if t.size == 2 do return u64(u16(raw))
+		if t.size == 4 do return u64(u32(raw))
+		return raw
+	}
+	signed := checker.type_is_signed(p, cur)
+	if t.size == 1 {
+		if signed do return u64(i64(i8(raw)))
+		return u64(u8(raw))
+	}
+	if t.size == 2 {
+		if signed do return u64(i64(i16(raw)))
+		return u64(u16(raw))
+	}
+	if t.size == 4 {
+		if signed do return u64(i64(i32(raw)))
+		return u64(u32(raw))
+	}
+	return raw
+}
+
+// Returns `(shift, true)` when `value` is an exact power of two `2^shift` (`0 <= shift <= 62`).
+power_of_two_shift :: proc(value: u64) -> (shift: u8, ok: bool) {
+	if value == 0 || (value & (value - 1)) != 0 do return 0, false
+	if value > (u64(1) << 62) do return 0, false
+	k := u8(0)
+	cur := value
+	for cur > 1 {
+		cur >>= 1
+		k += 1
+	}
+	return k, true
+}
+
+// Folds a constant floating-point expression respecting f32 vs f64 precision (memoized O(1) per node).
+fold_const_float_typed :: proc(cg: ^Codegen, node: u32) -> (value: f64, ok: bool) {
+	if node == parser.NO_NODE do return f64(0), false
+	if int(node) < len(cg.fold_node_gen) && cg.fold_node_gen[node] == cg.fold_gen {
+		if cg.fold_kind[node] == 2 do return transmute(f64)cg.fold_value[node], true
+		return f64(0), false
+	}
+	val, res_ok := fold_const_float_uncached(cg, node)
+	if int(node) < len(cg.fold_node_gen) {
+		cg.fold_node_gen[node] = cg.fold_gen
+		if res_ok {
+			cg.fold_kind[node] = 2
+			cg.fold_value[node] = transmute(u64)val
+		} else {
+			cg.fold_kind[node] = 0
+		}
+	}
+	return val, res_ok
+}
+
+fold_const_float_uncached :: proc(cg: ^Codegen, node: u32) -> (value: f64, ok: bool) {
+	if node == parser.NO_NODE do return f64(0), false
+	p := cg.program
+	f := &p.files[cg.file_index]
+	n := f.ast.nodes[node]
+	tid := f.node_types[node]
+	if tid == checker.TYPE_INVALID || !checker.type_is_float(p, tid) do return f64(0), false
+	is_f32 := p.types[checker.type_unwrap_distinct(p, tid)].size == 4
+
+	if n.kind == .Expr_Float {
+		fv, parsed := lexer.parse_float_literal(checker.node_tok_text(p, cg.file_index, n.token))
+		if !parsed do return f64(0), false
+		if is_f32 do return f64(f32(fv)), true
+		return fv, true
+	}
+	if n.kind == .Expr_Int {
+		iv, parsed := lexer.parse_integer_literal(checker.node_tok_text(p, cg.file_index, n.token))
+		if !parsed do return f64(0), false
+		fv := f64(i64(iv))
+		if is_f32 do return f64(f32(fv)), true
+		return fv, true
+	}
+	if n.kind == .Expr_Ident || (n.kind == .Expr_Selector && n.a != parser.NO_NODE && f.node_types[n.a] == checker.TYPE_INVALID) {
+		sym := f.node_symbols[node]
+		if sym > 0 && sym < checker.BUILTIN_SYMBOL_BASE && p.symbols[sym].kind == .Const {
+			s := p.symbols[sym]
+			if !s.const_evaluated || s.const_is_string || s.const_is_array do return f64(0), false
+			fv := transmute(f64)u64(s.const_value) if s.const_is_float else f64(s.const_value)
+			if is_f32 do return f64(f32(fv)), true
+			return fv, true
+		}
+		return f64(0), false
+	}
+	if n.kind == .Expr_Unary {
+		tk := f.ast.tokens[n.token].kind
+		fv, fok := fold_const_float_typed(cg, n.a)
+		if !fok do return f64(0), false
+		if tk == .Minus do fv = -fv
+		else if tk != .Plus do return f64(0), false
+		if is_f32 do return f64(f32(fv)), true
+		return fv, true
+	}
+	if n.kind == .Expr_Binary {
+		tk := f.ast.tokens[n.token].kind
+		lv, lok := fold_const_float_typed(cg, n.a)
+		rv, rok := fold_const_float_typed(cg, n.b)
+		if !lok || !rok do return f64(0), false
+		if is_f32 {
+			lf := f32(lv)
+			rf := f32(rv)
+			if tk == .Plus do return f64(lf + rf), true
+			if tk == .Minus do return f64(lf - rf), true
+			if tk == .Star do return f64(lf * rf), true
+			if tk == .Slash {
+				if rf == f32(0) do return f64(0), false
+				return f64(lf / rf), true
+			}
+			return f64(0), false
+		}
+		if tk == .Plus do return lv + rv, true
+		if tk == .Minus do return lv - rv, true
+		if tk == .Star do return lv * rv, true
+		if tk == .Slash {
+			if rv == f64(0) do return f64(0), false
+			return lv / rv, true
+		}
+		return f64(0), false
+	}
+	if n.kind == .Expr_Call {
+		sym := f.node_symbols[node]
+		if sym >= 0x20000000 && sym < checker.BUILTIN_SYMBOL_BASE && n.b != parser.NO_NODE {
+			src_t := f.node_types[n.b]
+			if checker.type_is_float(p, src_t) {
+				fv, fok := fold_const_float_typed(cg, n.b)
+				if !fok do return f64(0), false
+				if is_f32 do return f64(f32(fv)), true
+				return fv, true
+			}
+			if checker.type_is_integer(p, src_t) {
+				iv, iok := fold_const_int_typed(cg, n.b)
+				if !iok do return f64(0), false
+				signed := checker.type_is_signed(p, src_t)
+				if !signed && p.types[checker.type_unwrap_distinct(p, src_t)].size == 8 && (iv >> 63) != 0 {
+					return f64(0), false
+				}
+				fv := f64(i64(iv))
+				if is_f32 do return f64(f32(fv)), true
+				return fv, true
+			}
+		}
+	}
+	return f64(0), false
+}
+
+// Folds a compile-time constant integer, boolean, enum, or bit_set expression with exact width & signedness (memoized O(1) per node).
+fold_const_int_typed :: proc(cg: ^Codegen, node: u32) -> (value: u64, ok: bool) {
+	if node == parser.NO_NODE do return 0, false
+	if int(node) < len(cg.fold_node_gen) && cg.fold_node_gen[node] == cg.fold_gen {
+		if cg.fold_kind[node] == 1 do return cg.fold_value[node], true
+		return 0, false
+	}
+	val, res_ok := fold_const_int_uncached(cg, node)
+	if int(node) < len(cg.fold_node_gen) {
+		cg.fold_node_gen[node] = cg.fold_gen
+		if res_ok {
+			cg.fold_kind[node] = 1
+			cg.fold_value[node] = val
+		} else {
+			cg.fold_kind[node] = 0
+		}
+	}
+	return val, res_ok
+}
+
+fold_const_int_uncached :: proc(cg: ^Codegen, node: u32) -> (value: u64, ok: bool) {
+	if node == parser.NO_NODE do return 0, false
+	p := cg.program
+	f := &p.files[cg.file_index]
+	n := f.ast.nodes[node]
+	tid := f.node_types[node]
+	if tid != checker.TYPE_INVALID && checker.type_is_float(p, tid) do return 0, false
+
+	if n.kind == .Expr_Int {
+		v, parsed := lexer.parse_integer_literal(checker.node_tok_text(p, cg.file_index, n.token))
+		if !parsed do return 0, false
+		return normalize_scalar_bits(p, tid, v), true
+	}
+	if n.kind == .Expr_Char {
+		v, parsed := lexer.unescape_character(checker.node_tok_text(p, cg.file_index, n.token))
+		if !parsed do return 0, false
+		return normalize_scalar_bits(p, tid, v), true
+	}
+	if n.kind == .Expr_Bool {
+		if f.ast.tokens[n.token].kind == .Keyword_True do return 1, true
+		return 0, true
+	}
+	if n.kind == .Expr_Nil {
+		return 0, true
+	}
+	if n.kind == .Expr_Ident {
+		sym := f.node_symbols[node]
+		if sym > 0 && sym < checker.BUILTIN_SYMBOL_BASE && p.symbols[sym].kind == .Const {
+			s := p.symbols[sym]
+			if !s.const_evaluated || s.const_is_string || s.const_is_array || s.const_is_float do return 0, false
+			return normalize_scalar_bits(p, tid, u64(s.const_value)), true
+		}
+		return 0, false
+	}
+	if n.kind == .Expr_Selector {
+		if tid != checker.TYPE_INVALID && p.types[tid].kind == .Enum {
+			if n.a == parser.NO_NODE || f.node_types[n.a] == checker.TYPE_INVALID {
+				ev, found := checker.lookup_enum_member(p, tid, checker.node_tok_text(p, cg.file_index, n.token))
+				if found do return normalize_scalar_bits(p, tid, u64(ev)), true
+			}
+		}
+		if n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident && f.node_types[n.a] == checker.TYPE_INVALID {
+			sym := f.node_symbols[node]
+			if sym > 0 && sym < checker.BUILTIN_SYMBOL_BASE && p.symbols[sym].kind == .Const {
+				s := p.symbols[sym]
+				if !s.const_evaluated || s.const_is_string || s.const_is_array || s.const_is_float do return 0, false
+				return normalize_scalar_bits(p, tid, u64(s.const_value)), true
+			}
+		}
+		return 0, false
+	}
+	if n.kind == .Expr_Call {
+		sym := f.node_symbols[node]
+		if sym == checker.BUILTIN_SYMBOL_BASE + checker.BUILTIN_SIZE_OF {
+			return u64(p.types[f.node_types[n.b]].size), true
+		}
+		if sym == checker.BUILTIN_SYMBOL_BASE + checker.BUILTIN_ALIGN_OF {
+			return u64(p.types[f.node_types[n.b]].align), true
+		}
+		if sym >= 0x20000000 && sym < checker.BUILTIN_SYMBOL_BASE && n.b != parser.NO_NODE {
+			target_t := sym - 0x20000000
+			src_t := f.node_types[n.b]
+			if !checker.type_is_float(p, target_t) && !checker.type_is_float(p, src_t) && is_scalar_type(p, target_t) && is_scalar_type(p, src_t) {
+				v, vok := fold_const_int_typed(cg, n.b)
+				if !vok do return 0, false
+				return normalize_scalar_bits(p, target_t, v), true
+			}
+		}
+		return 0, false
+	}
+	if n.kind == .Expr_Unary {
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Ampersand do return 0, false
+		v, vok := fold_const_int_typed(cg, n.a)
+		if !vok do return 0, false
+		if tk == .Minus do return normalize_scalar_bits(p, tid, u64(-i64(v))), true
+		if tk == .Plus do return normalize_scalar_bits(p, tid, v), true
+		if tk == .Tilde do return normalize_scalar_bits(p, tid, ~v), true
+		if tk == .Bang do return 1 if v == 0 else 0, true
+		return 0, false
+	}
+	if n.kind == .Expr_Ternary {
+		cv, cok := fold_const_int_typed(cg, n.a)
+		if !cok do return 0, false
+		if cv != 0 do return fold_const_int_typed(cg, n.b)
+		return fold_const_int_typed(cg, n.c)
+	}
+	if n.kind == .Expr_Binary {
+		tk := f.ast.tokens[n.token].kind
+		lt := f.node_types[n.a]
+		rt := f.node_types[n.b]
+		if tk == .Logical_And {
+			lv, lok := fold_const_int_typed(cg, n.a)
+			if lok && lv == 0 do return 0, true
+			rv, rok := fold_const_int_typed(cg, n.b)
+			if lok && rok do return 1 if (lv != 0 && rv != 0) else 0, true
+			return 0, false
+		}
+		if tk == .Logical_Or {
+			lv, lok := fold_const_int_typed(cg, n.a)
+			if lok && lv != 0 do return 1, true
+			rv, rok := fold_const_int_typed(cg, n.b)
+			if lok && rok do return 1 if (lv != 0 || rv != 0) else 0, true
+			return 0, false
+		}
+		if checker.type_is_string(p, lt) || checker.type_is_string(p, rt) do return 0, false
+		if (lt != checker.TYPE_INVALID && (p.types[lt].kind == .Slice || p.types[lt].kind == .Union || p.types[lt].kind == .Bit_Set)) {
+			return 0, false
+		}
+		if (rt != checker.TYPE_INVALID && (p.types[rt].kind == .Slice || p.types[rt].kind == .Union || p.types[rt].kind == .Bit_Set)) {
+			return 0, false
+		}
+		// Constant float comparisons.
+		if checker.type_is_float(p, lt) || checker.type_is_float(p, rt) {
+			lf, lfok := fold_const_float_typed(cg, n.a)
+			rf, rfok := fold_const_float_typed(cg, n.b)
+			if !lfok || !rfok do return 0, false
+			if tk == .Equal_Equal do return 1 if lf == rf else 0, true
+			if tk == .Bang_Equal do return 1 if lf != rf else 0, true
+			if tk == .Less do return 1 if lf < rf else 0, true
+			if tk == .Less_Equal do return 1 if lf <= rf else 0, true
+			if tk == .Greater do return 1 if lf > rf else 0, true
+			if tk == .Greater_Equal do return 1 if lf >= rf else 0, true
+			return 0, false
+		}
+		lv, lok := fold_const_int_typed(cg, n.a)
+		rv, rok := fold_const_int_typed(cg, n.b)
+		if !lok || !rok do return 0, false
+
+		op_type := lt
+		if op_type == checker.TYPE_UNTYPED_INT && rt != checker.TYPE_INVALID do op_type = rt
+		signed := checker.type_is_signed(p, op_type)
+
+		if tk == .Plus do return normalize_scalar_bits(p, tid, lv + rv), true
+		if tk == .Minus do return normalize_scalar_bits(p, tid, lv - rv), true
+		if tk == .Star do return normalize_scalar_bits(p, tid, lv * rv), true
+		if tk == .Slash {
+			if rv == 0 do return 0, false
+			if signed {
+				min_i64 := i64(-9223372036854775807) - 1
+				if i64(lv) == min_i64 && i64(rv) == -1 do return 0, false
+				return normalize_scalar_bits(p, tid, u64(i64(lv) / i64(rv))), true
+			}
+			return normalize_scalar_bits(p, tid, lv / rv), true
+		}
+		if tk == .Percent {
+			if rv == 0 do return 0, false
+			if signed {
+				min_i64 := i64(-9223372036854775807) - 1
+				if i64(lv) == min_i64 && i64(rv) == -1 do return 0, false
+				return normalize_scalar_bits(p, tid, u64(i64(lv) % i64(rv))), true
+			}
+			return normalize_scalar_bits(p, tid, lv % rv), true
+		}
+		if tk == .Ampersand do return normalize_scalar_bits(p, tid, lv & rv), true
+		if tk == .Pipe do return normalize_scalar_bits(p, tid, lv | rv), true
+		if tk == .Tilde do return normalize_scalar_bits(p, tid, lv ~ rv), true
+		if tk == .Ampersand_Tilde do return normalize_scalar_bits(p, tid, lv &~ rv), true
+		if tk == .Shift_Left {
+			if rv >= 64 do return 0, false
+			return normalize_scalar_bits(p, tid, lv << rv), true
+		}
+		if tk == .Shift_Right {
+			if rv >= 64 do return 0, false
+			if signed do return normalize_scalar_bits(p, tid, u64(i64(lv) >> rv)), true
+			return normalize_scalar_bits(p, tid, lv >> rv), true
+		}
+		if tk == .Equal_Equal do return 1 if lv == rv else 0, true
+		if tk == .Bang_Equal do return 1 if lv != rv else 0, true
+		if tk == .Less {
+			if signed do return 1 if i64(lv) < i64(rv) else 0, true
+			return 1 if lv < rv else 0, true
+		}
+		if tk == .Less_Equal {
+			if signed do return 1 if i64(lv) <= i64(rv) else 0, true
+			return 1 if lv <= rv else 0, true
+		}
+		if tk == .Greater {
+			if signed do return 1 if i64(lv) > i64(rv) else 0, true
+			return 1 if lv > rv else 0, true
+		}
+		if tk == .Greater_Equal {
+			if signed do return 1 if i64(lv) >= i64(rv) else 0, true
+			return 1 if lv >= rv else 0, true
+		}
+	}
+	return 0, false
+}
+
+// Attempts constant folding, algebraic identities, and power-of-two shift reductions for `Expr_Binary`.
+// Returns true if machine code was emitted into RAX.
+try_emit_optimized_binary :: proc(cg: ^Codegen, node: u32) -> bool {
+	p := cg.program
+	f := &p.files[cg.file_index]
+	n := f.ast.nodes[node]
+	tid := f.node_types[node]
+	tk := f.ast.tokens[n.token].kind
+
+	// 1. Full constant folding (integer / bool / float).
+	if checker.type_is_float(p, tid) {
+		fv, fok := fold_const_float_typed(cg, node)
+		if fok {
+			emit_float_bits_const(cg, fv, tid)
+			return true
+		}
+		return false
+	}
+	folded, ok := fold_const_int_typed(cg, node)
+	if ok {
+		emit_mov_ri64(&cg.code, REG_RAX, folded)
+		return true
+	}
+
+	// Short-circuit algebraic simplification when left side is constant.
+	if tk == .Logical_And {
+		lv, lok := fold_const_int_typed(cg, n.a)
+		if lok {
+			if lv == 0 {
+				emit_mov_ri64(&cg.code, REG_RAX, 0)
+			} else {
+				emit_expr_scalar(cg, n.b)
+				emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+				emit_setcc_al(&cg.code, CC_NE)
+			}
+			return true
+		}
+		return false
+	}
+	if tk == .Logical_Or {
+		lv, lok := fold_const_int_typed(cg, n.a)
+		if lok {
+			if lv != 0 {
+				emit_mov_ri64(&cg.code, REG_RAX, 1)
+			} else {
+				emit_expr_scalar(cg, n.b)
+				emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+				emit_setcc_al(&cg.code, CC_NE)
+			}
+			return true
+		}
+		return false
+	}
+
+	// 2. Integer algebraic identities & power-of-two strength reductions.
+	lt := f.node_types[n.a]
+	rt := f.node_types[n.b]
+	op_type := lt
+	if op_type == checker.TYPE_UNTYPED_INT && rt != checker.TYPE_INVALID do op_type = rt
+	if !checker.type_is_integer(p, op_type) do return false
+
+	signed := checker.type_is_signed(p, op_type)
+	res_size := p.types[tid].size
+
+	lv, lok := fold_const_int_typed(cg, n.a)
+	rv, rok := fold_const_int_typed(cg, n.b)
+
+	// Identities: x+0, 0+x, x-0, x|0, 0|x, x~0, 0~x, x&~0, x<<0, x>>0, x*1, 1*x, x/1.
+	if rok && rv == 0 && (tk == .Plus || tk == .Minus || tk == .Pipe || tk == .Tilde || tk == .Ampersand_Tilde || tk == .Shift_Left || tk == .Shift_Right) {
+		emit_expr_scalar(cg, n.a)
+		emit_extend(&cg.code, REG_RAX, res_size, signed)
+		return true
+	}
+	if lok && lv == 0 && (tk == .Plus || tk == .Pipe || tk == .Tilde) {
+		emit_expr_scalar(cg, n.b)
+		emit_extend(&cg.code, REG_RAX, res_size, signed)
+		return true
+	}
+	if rok && rv == 1 && (tk == .Star || tk == .Slash) {
+		emit_expr_scalar(cg, n.a)
+		emit_extend(&cg.code, REG_RAX, res_size, signed)
+		return true
+	}
+	if lok && lv == 1 && tk == .Star {
+		emit_expr_scalar(cg, n.b)
+		emit_extend(&cg.code, REG_RAX, res_size, signed)
+		return true
+	}
+
+	// Zero-absorbing identities (only when non-constant operand is side-effect free).
+	if rok && rv == 0 && (tk == .Star || tk == .Ampersand) && expr_is_pure(cg, n.a) {
+		emit_mov_ri64(&cg.code, REG_RAX, 0)
+		return true
+	}
+	if lok && lv == 0 && (tk == .Star || tk == .Ampersand) && expr_is_pure(cg, n.b) {
+		emit_mov_ri64(&cg.code, REG_RAX, 0)
+		return true
+	}
+	if rok && rv == 1 && tk == .Percent && expr_is_pure(cg, n.a) {
+		emit_mov_ri64(&cg.code, REG_RAX, 0)
+		return true
+	}
+
+	// Immediate shifts: `x << k`, `x >> k`.
+	if rok && rv < 64 && tk == .Shift_Left {
+		emit_expr_scalar(cg, n.a)
+		emit_shift_imm8(&cg.code, 4, REG_RAX, u8(rv))
+		emit_extend(&cg.code, REG_RAX, res_size, signed)
+		return true
+	}
+	if rok && rv < 64 && tk == .Shift_Right {
+		emit_expr_scalar(cg, n.a)
+		emit_shift_imm8(&cg.code, 7 if signed else 5, REG_RAX, u8(rv))
+		emit_extend(&cg.code, REG_RAX, res_size, signed)
+		return true
+	}
+
+	// Power-of-two multiply: `x * 2^k` or `2^k * x` -> `shl rax, k`.
+	if tk == .Star {
+		if rok {
+			k, pok := power_of_two_shift(rv)
+			if pok && k > 0 {
+				emit_expr_scalar(cg, n.a)
+				emit_shift_imm8(&cg.code, 4, REG_RAX, k)
+				emit_extend(&cg.code, REG_RAX, res_size, signed)
+				return true
+			}
+		}
+		if lok {
+			k, pok := power_of_two_shift(lv)
+			if pok && k > 0 {
+				emit_expr_scalar(cg, n.b)
+				emit_shift_imm8(&cg.code, 4, REG_RAX, k)
+				emit_extend(&cg.code, REG_RAX, res_size, signed)
+				return true
+			}
+		}
+	}
+
+	// Power-of-two divide: unsigned -> `shr rax, k`; signed -> branchless bias + `sar rax, k`.
+	if tk == .Slash && rok {
+		k, pok := power_of_two_shift(rv)
+		if pok && k > 0 {
+			emit_expr_scalar(cg, n.a)
+			if !signed {
+				emit_shift_imm8(&cg.code, 5, REG_RAX, k)
+				emit_extend(&cg.code, REG_RAX, res_size, false)
+				return true
+			}
+			if i64(rv) > 0 && k < 63 {
+				// Exact truncating signed division by 2^k:
+				// rdx = rax; sar rdx, 63; shr rdx, 64 - k; add rax, rdx; sar rax, k
+				emit_mov_rr(&cg.code, REG_RDX, REG_RAX)
+				emit_shift_imm8(&cg.code, 7, REG_RDX, 63)
+				emit_shift_imm8(&cg.code, 5, REG_RDX, u8(64) - k)
+				emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RDX)
+				emit_shift_imm8(&cg.code, 7, REG_RAX, k)
+				emit_extend(&cg.code, REG_RAX, res_size, true)
+				return true
+			}
+		}
+	}
+
+	// Power-of-two unsigned modulo: `x % 2^k` -> `and rax, (2^k - 1)`.
+	if tk == .Percent && rok && !signed {
+		k, pok := power_of_two_shift(rv)
+		if pok && k > 0 {
+			emit_expr_scalar(cg, n.a)
+			emit_mov_ri64(&cg.code, REG_RCX, rv - 1)
+			emit_alu_rr(&cg.code, 0x21, REG_RAX, REG_RCX)
+			emit_extend(&cg.code, REG_RAX, res_size, false)
+			return true
+		}
+	}
+
+	return false
+}

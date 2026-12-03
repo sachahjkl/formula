@@ -160,11 +160,15 @@ selfhost_test :: proc() -> bool {
 			source:          string,
 			expected_stdout: string,
 		}
-		positives := [4]Positive_Test{
+		positives := [8]Positive_Test{
 			{"arithmetic", "selfhost/tests/arithmetic.fm", ""},
 			{"features", "selfhost/tests/features.fm", ""},
 			{"stdlib_blake3", "selfhost/tests/stdlib_blake3.fm", "selfhost blake3 ok (crc=0xCBF43926)\n"},
 			{"multi", "selfhost/tests/multi/main.fm", ""},
+			{"floats", "selfhost/tests/floats.fm", ""},
+			{"unions_bitsets_distinct", "selfhost/tests/unions_bitsets_distinct.fm", ""},
+			{"polymorphism", "selfhost/tests/polymorphism.fm", ""},
+			{"optimize", "selfhost/tests/optimize.fm", ""},
 		}
 		for pt in positives {
 			out_bin := fmt.tprintf("build/selfhost/tests/%s", pt.name)
@@ -182,10 +186,14 @@ selfhost_test :: proc() -> bool {
 		}
 
 		// 6. Negative error tests: stage2 must reject invalid code with non-zero exit & diagnostics.
-		negatives := [3]string{
+		negatives := [7]string{
 			"selfhost/tests/error_undeclared.fm",
 			"selfhost/tests/error_assert.fm",
 			"selfhost/tests/error_arity.fm",
+			"selfhost/tests/error_distinct.fm",
+			"selfhost/tests/error_union_variant.fm",
+			"selfhost/tests/error_poly_recursion.fm",
+			"selfhost/tests/error_poly_proc_recursion.fm",
 		}
 		for neg in negatives {
 			n_state, n_out := command_to_file({"build/selfhost/stage2", "check", neg}, "build/selfhost/tests/neg.log") or_return
@@ -197,8 +205,8 @@ selfhost_test :: proc() -> bool {
 		}
 
 		fmt.printfln("selfhost: FIXED POINT VERIFIED (stage2 == stage3, %d bytes, sha256=%s)", len(s2_bytes), sha256_hex(s2_bytes))
-		fmt.printfln("selfhost: stage1=%dB (clang==chibicc), stage1->stage2=%.1fms, stage2->stage3=%.1fms, 4 positive + 3 negative tests passed",
-			len(stage1_files[.Clang]), d_s1_s2, d_s2_s3)
+		fmt.printfln("selfhost: stage1=%dB (clang==chibicc), stage1->stage2=%.1fms, stage2->stage3=%.1fms, %d positive + %d negative tests passed",
+			len(stage1_files[.Clang]), d_s1_s2, d_s2_s3, len(positives), len(negatives))
 		return true
 	}
 }

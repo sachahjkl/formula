@@ -1,0 +1,3 @@
+type: Added
+
+**Self-hosting compiler parity (`selfhost/`)**: the Formula-in-Formula compiler now supports `f32`/`f64` SSE2 arithmetic, comparisons, and conversions, tagged `union` types with `switch v in u` and `u.(T)` assertions, `bit_set` types with `in`/`not_in` and `card`, strict `distinct` type checking, polymorphic procedures and structs with monomorphization caching and a 32-level recursion guard, and local constant folding, algebraic identities, power-of-two shift reductions, and dead-branch elimination while keeping its Linux x86-64 `stage2 == stage3` fixed point (8 positive and 7 negative tests verified on `stage2`).
