@@ -310,7 +310,7 @@ selfhost_test :: proc() -> bool {
 			source:          string,
 			expected_stdout: string,
 		}
-		positives := [18]Positive_Test{
+		positives := [19]Positive_Test{
 			{"arithmetic", "selfhost/tests/arithmetic.fm", ""},
 			{"features", "selfhost/tests/features.fm", ""},
 			{"stdlib_blake3", "selfhost/tests/stdlib_blake3.fm", "selfhost blake3 ok (crc=0xCBF43926)\n"},
@@ -329,7 +329,10 @@ selfhost_test :: proc() -> bool {
 			{"metaprog_insert_code", "selfhost/tests/metaprog_insert_code.fm", ""},
 			{"regalloc_loops", "selfhost/tests/regalloc_loops.fm", ""},
 			{"modus_module_parity", "selfhost/tests/modus_module_parity.fm", ""},
+			{"release_bench", "selfhost/tests/release_bench.fm", ""},
 		}
+		bench_debug_ms := 0.0
+		bench_release_ms := 0.0
 		for pt in positives {
 			out_bin := fmt.tprintf("build/selfhost/tests/%s", pt.name)
 			b_state, b_out := command_to_file({"build/selfhost/stage2", "build", pt.source, "-o", out_bin}, fmt.tprintf("build/selfhost/tests/%s-build.log", pt.name)) or_return
@@ -337,12 +340,32 @@ selfhost_test :: proc() -> bool {
 				fmt.eprintfln("formula: stage2 failed to compile %s:\n%s", pt.source, string(b_out))
 				return false
 			}
+			rt0 := time.now()
 			r_state, r_out := command_to_file({out_bin}, fmt.tprintf("build/selfhost/tests/%s-run.log", pt.name)) or_return
+			rt_ms := time.duration_milliseconds(time.since(rt0))
 			if r_state.exit_code != 0 || string(r_out) != pt.expected_stdout {
 				fmt.eprintfln("formula: stage2 binary %s gave exit=%d stdout=%q (expected exit=0 stdout=%q)",
 					out_bin, r_state.exit_code, string(r_out), pt.expected_stdout)
 				return false
 			}
+			if pt.name == "release_bench" do bench_debug_ms = rt_ms
+
+			// Also compile & execute every positive test under `stage2 --release`.
+			rel_bin := fmt.tprintf("build/selfhost/tests/%s_release", pt.name)
+			rb_state, rb_out := command_to_file({"build/selfhost/stage2", "--release", "build", pt.source, "-o", rel_bin}, fmt.tprintf("build/selfhost/tests/%s-rel-build.log", pt.name)) or_return
+			if rb_state.exit_code != 0 {
+				fmt.eprintfln("formula: stage2 --release failed to compile %s:\n%s", pt.source, string(rb_out))
+				return false
+			}
+			rrt0 := time.now()
+			rr_state, rr_out := command_to_file({rel_bin}, fmt.tprintf("build/selfhost/tests/%s-rel-run.log", pt.name)) or_return
+			rrt_ms := time.duration_milliseconds(time.since(rrt0))
+			if rr_state.exit_code != 0 || string(rr_out) != pt.expected_stdout {
+				fmt.eprintfln("formula: stage2 --release binary %s gave exit=%d stdout=%q (expected exit=0 stdout=%q)",
+					rel_bin, rr_state.exit_code, string(rr_out), pt.expected_stdout)
+				return false
+			}
+			if pt.name == "release_bench" do bench_release_ms = rrt_ms
 		}
 
 		// 6. Negative error tests: stage2 must reject invalid code with non-zero exit & diagnostics.
@@ -442,11 +465,75 @@ selfhost_test :: proc() -> bool {
 			return false
 		}
 
+		// 9. Native `--release` fixed point: `stage2 --release` -> `stage3_release`,
+		//    `stage3_release --release` -> `stage4_release`, asserting `stage3_release == stage4_release`.
+		t3r := time.now()
+		s3r_state, s3r_out := command_to_file({"build/selfhost/stage2", "--release", "build", "selfhost/driver", "-o", "build/selfhost/stage3_release"}, "build/selfhost/stage3_release.log") or_return
+		d_s2_s3r := time.duration_milliseconds(time.since(t3r))
+		if s3r_state.exit_code != 0 {
+			fmt.eprintfln("formula: stage2 --release -> stage3_release failed (exit %d):\n%s", s3r_state.exit_code, string(s3r_out))
+			return false
+		}
+		t4r := time.now()
+		s4r_state, s4r_out := command_to_file({"build/selfhost/stage3_release", "--release", "build", "selfhost/driver", "-o", "build/selfhost/stage4_release"}, "build/selfhost/stage4_release.log") or_return
+		d_s3r_s4r := time.duration_milliseconds(time.since(t4r))
+		if s4r_state.exit_code != 0 {
+			fmt.eprintfln("formula: stage3_release --release -> stage4_release failed (exit %d):\n%s", s4r_state.exit_code, string(s4r_out))
+			return false
+		}
+		s3r_bytes, s3r_err := os.read_entire_file("build/selfhost/stage3_release", context.allocator)
+		s4r_bytes, s4r_err := os.read_entire_file("build/selfhost/stage4_release", context.allocator)
+		if s3r_err != nil || s4r_err != nil || string(s3r_bytes) != string(s4r_bytes) {
+			fmt.eprintfln("formula: selfhost --release fixed point FAILED! stage3_release (%dB, %s) != stage4_release (%dB, %s)",
+				len(s3r_bytes), sha256_hex(s3r_bytes), len(s4r_bytes), sha256_hex(s4r_bytes))
+			return false
+		}
+		if len(s3r_bytes) >= len(s2_bytes) {
+			fmt.eprintfln("formula: selfhost --release binary (%dB) must be smaller than debug stage2 (%dB)", len(s3r_bytes), len(s2_bytes))
+			return false
+		}
+		selfhost_elf_symbols_check(s3r_bytes) or_return
+
+		// 10. Native Modus v9 `.module` emission (`--target modus`, both debug and `--release`):
+		//     determinism check, full structural validation, and live mmap + RELR rebase + W^X execution.
+		mod_dbg_a := "build/selfhost/tests/modus_export_dbg_a.module"
+		mod_dbg_b := "build/selfhost/tests/modus_export_dbg_b.module"
+		mod_rel_a := "build/selfhost/tests/modus_export_rel_a.module"
+		mod_rel_b := "build/selfhost/tests/modus_export_rel_b.module"
+		md1, md1_out := command_to_file({"build/selfhost/stage2", "build", "selfhost/tests/modus_export_module.fm", "--target", "modus", "-o", mod_dbg_a}, "build/selfhost/tests/modus-dbg-a.log") or_return
+		md2, md2_out := command_to_file({"build/selfhost/stage2", "build", "selfhost/tests/modus_export_module.fm", "--target", "modus", "-o", mod_dbg_b}, "build/selfhost/tests/modus-dbg-b.log") or_return
+		mr1, mr1_out := command_to_file({"build/selfhost/stage2", "--release", "build", "selfhost/tests/modus_export_module.fm", "--target", "modus", "-o", mod_rel_a}, "build/selfhost/tests/modus-rel-a.log") or_return
+		mr2, mr2_out := command_to_file({"build/selfhost/stage2", "--release", "build", "selfhost/tests/modus_export_module.fm", "--target", "modus", "-o", mod_rel_b}, "build/selfhost/tests/modus-rel-b.log") or_return
+		if md1.exit_code != 0 || md2.exit_code != 0 || mr1.exit_code != 0 || mr2.exit_code != 0 {
+			fmt.eprintfln("formula: stage2 --target modus failed:\n%s\n%s\n%s\n%s",
+				string(md1_out), string(md2_out), string(mr1_out), string(mr2_out))
+			return false
+		}
+		mod_dbg_bytes_a, mod_dbg_err_a := os.read_entire_file(mod_dbg_a, context.allocator)
+		mod_dbg_bytes_b, mod_dbg_err_b := os.read_entire_file(mod_dbg_b, context.allocator)
+		mod_rel_bytes_a, mod_rel_err_a := os.read_entire_file(mod_rel_a, context.allocator)
+		mod_rel_bytes_b, mod_rel_err_b := os.read_entire_file(mod_rel_b, context.allocator)
+		if mod_dbg_err_a != nil || mod_dbg_err_b != nil || string(mod_dbg_bytes_a) != string(mod_dbg_bytes_b) ||
+		   mod_rel_err_a != nil || mod_rel_err_b != nil || string(mod_rel_bytes_a) != string(mod_rel_bytes_b) {
+			fmt.eprintln("formula: stage2 --target modus .module output is missing or non-deterministic")
+			return false
+		}
+		mod_exp_dbg, mod_rb_dbg, mod_ok_dbg := selfhost_modus_module_check(mod_dbg_bytes_a)
+		if !mod_ok_dbg do return false
+		mod_exp_rel, mod_rb_rel, mod_ok_rel := selfhost_modus_module_check(mod_rel_bytes_a)
+		if !mod_ok_rel || mod_exp_dbg != mod_exp_rel || mod_rb_dbg != mod_rb_rel do return false
+
+		size_reduction_pct := 100.0 * f64(len(s2_bytes) - len(s3r_bytes)) / f64(len(s2_bytes))
+		bench_speedup := bench_debug_ms / bench_release_ms if bench_release_ms > 0 else 1.0
 		fmt.printfln("selfhost: FIXED POINT VERIFIED (stage2 == stage3, %d bytes, sha256=%s)", len(s2_bytes), sha256_hex(s2_bytes))
+		fmt.printfln("selfhost: RELEASE FIXED POINT VERIFIED (stage3_release == stage4_release, %d bytes, -%.1f%% vs debug, sha256=%s)",
+			len(s3r_bytes), size_reduction_pct, sha256_hex(s3r_bytes))
+		fmt.printfln("selfhost: MODUS .module VERIFIED (v9, %d bytes, %d @(export) procs executed live, %d RELR rebases, sha256=%s)",
+			len(mod_rel_bytes_a), mod_exp_rel, mod_rb_rel, sha256_hex(mod_rel_bytes_a))
 		fmt.printfln("selfhost: PE32+ VERIFIED (%d bytes, sha256=%s, kernel32.dll/ExitProcess)", len(pe_bytes_a), sha256_hex(pe_bytes_a))
 		fmt.printfln("selfhost: formula_fm_stage2 VERIFIED (%d bytes, %s, %d stdlib modules)", len(fm_bytes), strings.trim_space(fm_chk_text), len(mod_lines))
-		fmt.printfln("selfhost: stage1=%dB (clang==chibicc), stage1->stage2=%.1fms, stage2->stage3=%.1fms, %d positive + %d negative tests passed",
-			len(stage1_files[.Clang]), d_s1_s2, d_s2_s3, len(positives), len(negatives))
+		fmt.printfln("selfhost: stage1=%dB (clang==chibicc), s1->s2=%.1fms, s2->s3=%.1fms, s2->s3_rel=%.1fms, s3_rel->s4_rel=%.1fms, bench=%.1fms->%.1fms (%.2fx), %d positive (dbg+rel) + %d negative passed",
+			len(stage1_files[.Clang]), d_s1_s2, d_s2_s3, d_s2_s3r, d_s3r_s4r, bench_debug_ms, bench_release_ms, bench_speedup, len(positives), len(negatives))
 		return true
 	}
 }

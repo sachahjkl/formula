@@ -22,9 +22,19 @@ Local_Reg_Info :: struct {
 	is_param:     bool,
 	is_named_ret: bool,
 	in_defer:     bool,
+	addr_taken:   bool,
 	first_pos:    u32,
 	last_pos:     u32,
 	weight:       u32,
+	read_count:   u32,
+	write_count:  u32,
+	init_node:    u32,
+	init_file:    u32,
+	const_known:  bool,
+	const_val:    u64,
+	copy_known:   bool,
+	copy_src_lid: u32,
+	is_dead:      bool,
 	crosses_call: bool,
 	reg:          u8,
 }
@@ -43,12 +53,60 @@ Regalloc_State :: struct {
 	saved_count:    u32,
 }
 
+// Resolves copy-propagated local aliases to the underlying local id (or returns `lid` unchanged).
+opt_resolve_local :: proc(cg: ^Codegen, lid: u32) -> u32 {
+	if !cg.release || lid < cg.regalloc.first_local do return lid
+	rel := lid - cg.regalloc.first_local
+	if rel >= cg.regalloc.local_count || rel >= u32(REGALLOC_MAX_LOCALS) do return lid
+	if cg.regalloc.locals[rel].copy_known {
+		return cg.regalloc.locals[rel].copy_src_lid
+	}
+	return lid
+}
+
+// Returns `(val, true)` if local `lid` is known to hold a compile-time constant integer/scalar.
+opt_local_const :: proc(cg: ^Codegen, lid: u32) -> (val: u64, ok: bool) {
+	if !cg.release || lid < cg.regalloc.first_local do return 0, false
+	rel := lid - cg.regalloc.first_local
+	if rel >= cg.regalloc.local_count || rel >= u32(REGALLOC_MAX_LOCALS) do return 0, false
+	info := cg.regalloc.locals[rel]
+	if info.const_known do return info.const_val, true
+	if cg.bb_const_valid[rel] do return cg.bb_const_val[rel], true
+	return 0, false
+}
+
+// Returns true when stores to local `lid` can be skipped (dead, constant-folded, or copy-propagated).
+opt_local_skip_store :: proc(cg: ^Codegen, lid: u32) -> bool {
+	if !cg.release || lid < cg.regalloc.first_local do return false
+	rel := lid - cg.regalloc.first_local
+	if rel >= cg.regalloc.local_count || rel >= u32(REGALLOC_MAX_LOCALS) do return false
+	info := cg.regalloc.locals[rel]
+	return info.is_dead || info.const_known || info.copy_known
+}
+
 // Returns the physical register assigned to local `lid`, or `REG_NONE` if on the stack.
 local_reg :: proc(cg: ^Codegen, lid: u32) -> u8 {
-	if lid < cg.regalloc.first_local do return REG_NONE
-	rel := lid - cg.regalloc.first_local
+	resolved := opt_resolve_local(cg, lid)
+	if resolved < cg.regalloc.first_local do return REG_NONE
+	rel := resolved - cg.regalloc.first_local
 	if rel >= cg.regalloc.local_count || rel >= u32(REGALLOC_MAX_LOCALS) do return REG_NONE
 	return cg.regalloc.locals[rel].reg
+}
+
+ra_touch_read :: proc(ra: ^Regalloc_State, lid: u32) {
+	ra_touch(ra, lid)
+	if lid < ra.first_local do return
+	rel := lid - ra.first_local
+	if rel >= ra.local_count || rel >= u32(REGALLOC_MAX_LOCALS) do return
+	ra.locals[rel].read_count += 1
+}
+
+ra_touch_write :: proc(ra: ^Regalloc_State, lid: u32) {
+	ra_touch(ra, lid)
+	if lid < ra.first_local do return
+	rel := lid - ra.first_local
+	if rel >= ra.local_count || rel >= u32(REGALLOC_MAX_LOCALS) do return
+	ra.locals[rel].write_count += 1
 }
 
 ra_touch :: proc(ra: ^Regalloc_State, lid: u32) {
@@ -77,6 +135,7 @@ ra_disqualify :: proc(ra: ^Regalloc_State, lid: u32) {
 	rel := lid - ra.first_local
 	if rel >= ra.local_count || rel >= u32(REGALLOC_MAX_LOCALS) do return
 	ra.locals[rel].eligible = false
+	ra.locals[rel].addr_taken = true
 }
 
 ra_record_call :: proc(ra: ^Regalloc_State) {
@@ -117,7 +176,7 @@ ra_walk_expr :: proc(p: ^checker.Program, ra: ^Regalloc_State, fi: u32, node: u3
 	if n.kind == .Expr_Ident {
 		sym := f.node_symbols[node]
 		if sym >= checker.LOCAL_SYMBOL_BASE {
-			ra_touch(ra, sym - checker.LOCAL_SYMBOL_BASE)
+			ra_touch_read(ra, sym - checker.LOCAL_SYMBOL_BASE)
 		}
 		return
 	}
@@ -164,6 +223,15 @@ ra_walk_expr :: proc(p: ^checker.Program, ra: ^Regalloc_State, fi: u32, node: u3
 		return
 	}
 	if n.kind == .Expr_Slice {
+		if n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident {
+			bt := f.node_types[n.a]
+			if bt == checker.TYPE_INVALID || p.types[bt].kind != .Pointer {
+				sym := f.node_symbols[n.a]
+				if sym >= checker.LOCAL_SYMBOL_BASE {
+					ra_disqualify(ra, sym - checker.LOCAL_SYMBOL_BASE)
+				}
+			}
+		}
 		ra_walk_expr(p, ra, fi, n.a)
 		ra_walk_expr(p, ra, fi, n.b)
 		ra_walk_expr(p, ra, fi, n.c)
@@ -268,17 +336,29 @@ ra_walk_stmt :: proc(p: ^checker.Program, ra: ^Regalloc_State, fi: u32, node: u3
 	}
 	if n.kind == .Stmt_Var_Decl {
 		if n.c != parser.NO_NODE do ra_walk_expr(p, ra, fi, n.c)
+		is_single := f.ast.nodes[n.a].next == parser.NO_NODE
 		cur := n.a
 		for cur != parser.NO_NODE {
 			sym := f.node_symbols[cur]
 			if sym >= checker.LOCAL_SYMBOL_BASE {
-				ra_touch(ra, sym - checker.LOCAL_SYMBOL_BASE)
+				lid := sym - checker.LOCAL_SYMBOL_BASE
+				ra_touch_write(ra, lid)
+				if !is_single {
+					ra_touch_write(ra, lid)
+				} else if lid >= ra.first_local {
+					rel := lid - ra.first_local
+					if rel < ra.local_count && rel < u32(REGALLOC_MAX_LOCALS) && ra.locals[rel].write_count == 1 {
+						ra.locals[rel].init_node = n.c
+						ra.locals[rel].init_file = fi
+					}
+				}
 			}
 			cur = f.ast.nodes[cur].next
 		}
 		return
 	}
 	if n.kind == .Stmt_Assign {
+		tk := f.ast.tokens[n.token].kind
 		is_secure := (n.flags & parser.NODE_FLAG_SECURE) != 0
 		if is_secure && n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident {
 			sym := f.node_symbols[n.a]
@@ -288,8 +368,21 @@ ra_walk_stmt :: proc(p: ^checker.Program, ra: ^Regalloc_State, fi: u32, node: u3
 		}
 		cur := n.a
 		for cur != parser.NO_NODE {
-			ra_walk_expr(p, ra, fi, cur)
-			cur = f.ast.nodes[cur].next
+			cn := f.ast.nodes[cur]
+			if cn.kind == .Expr_Ident {
+				sym := f.node_symbols[cur]
+				if sym >= checker.LOCAL_SYMBOL_BASE {
+					lid := sym - checker.LOCAL_SYMBOL_BASE
+					if tk != .Assign {
+						ra_touch_read(ra, lid)
+					} else {
+						ra_touch(ra, lid)
+					}
+				}
+			} else {
+				ra_walk_expr(p, ra, fi, cur)
+			}
+			cur = cn.next
 		}
 		ra_walk_expr(p, ra, fi, n.b)
 		// Re-touch LHS locals after RHS so a local updated by `x += call()` stays live across the call.
@@ -299,7 +392,7 @@ ra_walk_stmt :: proc(p: ^checker.Program, ra: ^Regalloc_State, fi: u32, node: u3
 			if cn.kind == .Expr_Ident {
 				sym := f.node_symbols[cur]
 				if sym >= checker.LOCAL_SYMBOL_BASE {
-					ra_touch(ra, sym - checker.LOCAL_SYMBOL_BASE)
+					ra_touch_write(ra, sym - checker.LOCAL_SYMBOL_BASE)
 				}
 			}
 			cur = cn.next
@@ -345,10 +438,11 @@ ra_walk_stmt :: proc(p: ^checker.Program, ra: ^Regalloc_State, fi: u32, node: u3
 		lid := f.node_symbols[node] - checker.LOCAL_SYMBOL_BASE
 		loop_start := ra.pos
 		ra.loop_depth += 1
-		ra_touch(ra, lid)
+		ra_touch_write(ra, lid)
+		ra_touch_read(ra, lid)
 		ra_walk_expr(p, ra, fi, n.b)
 		ra_walk_stmt(p, ra, fi, n.c)
-		ra_touch(ra, lid)
+		ra_touch_write(ra, lid)
 		ra.loop_depth -= 1
 		ra_extend_loop_ranges(ra, loop_start, ra.pos)
 		return
@@ -358,11 +452,13 @@ ra_walk_stmt :: proc(p: ^checker.Program, ra: ^Regalloc_State, fi: u32, node: u3
 		ilid := vlid + 1
 		loop_start := ra.pos
 		ra.loop_depth += 1
-		ra_touch(ra, ilid)
+		ra_touch_write(ra, ilid)
+		ra_touch_read(ra, ilid)
 		ra_walk_expr(p, ra, fi, n.b)
-		ra_touch(ra, vlid)
+		ra_touch_write(ra, vlid)
+		ra_touch_write(ra, vlid)
 		ra_walk_stmt(p, ra, fi, n.c)
-		ra_touch(ra, ilid)
+		ra_touch_write(ra, ilid)
 		ra.loop_depth -= 1
 		ra_extend_loop_ranges(ra, loop_start, ra.pos)
 		return
@@ -449,6 +545,7 @@ allocate_proc_registers :: proc(cg: ^Codegen, sym_id: u32) {
 		if pi < limit {
 			ra.locals[pi].seen = true
 			ra.locals[pi].is_param = true
+			ra.locals[pi].write_count = 1
 			ra.locals[pi].first_pos = 0
 			ra.locals[pi].last_pos = 0
 		}
@@ -460,6 +557,7 @@ allocate_proc_registers :: proc(cg: ^Codegen, sym_id: u32) {
 			if named_idx < limit {
 				ra.locals[named_idx].seen = true
 				ra.locals[named_idx].is_named_ret = true
+				ra.locals[named_idx].write_count = 1
 				ra.locals[named_idx].first_pos = 0
 			}
 			named_idx += 1
@@ -469,6 +567,97 @@ allocate_proc_registers :: proc(cg: ^Codegen, sym_id: u32) {
 	// Walk procedure body to collect live intervals, loop weights, call sites, and address-taken locals.
 	ra_walk_stmt(p, ra, sym.file_index, decl.c)
 	max_pos := ra.pos + 1
+
+	// In `--release` mode, run procedure-wide constant propagation, copy propagation,
+	// and dead scalar local elimination before assigning physical registers.
+	if cg.release {
+		saved_fi := cg.file_index
+		for _ in 0 ..< 4 {
+			changed := false
+			for i in 0 ..< limit {
+				info := &ra.locals[i]
+				if !info.eligible || info.addr_taken || info.is_param || info.is_named_ret || info.in_defer || info.write_count != 1 {
+					continue
+				}
+				loc := p.locals[sym.first_local + i]
+				is_flt := checker.type_is_float(p, loc.type_id)
+				if !info.const_known && !is_flt {
+					if info.init_node == parser.NO_NODE {
+						info.const_known = true
+						info.const_val = 0
+						changed = true
+					} else {
+						cg.file_index = info.init_file
+						cg.fold_gen += 1
+						cv, cok := fold_const_int_typed(cg, info.init_node)
+						if cok {
+							info.const_known = true
+							info.const_val = normalize_scalar_bits(p, loc.type_id, cv)
+							changed = true
+						}
+					}
+				}
+				if !info.const_known && !info.copy_known && info.init_node != parser.NO_NODE {
+					inf := &p.files[info.init_file]
+					init_n := inf.ast.nodes[info.init_node]
+					if init_n.kind == .Expr_Ident {
+						ssym := inf.node_symbols[info.init_node]
+						if ssym >= checker.LOCAL_SYMBOL_BASE {
+							src_lid := ssym - checker.LOCAL_SYMBOL_BASE
+							if src_lid >= sym.first_local && src_lid < sym.first_local + limit {
+								src_rel := src_lid - sym.first_local
+								if src_rel != i {
+									if ra.locals[src_rel].copy_known {
+										src_lid = ra.locals[src_rel].copy_src_lid
+										src_rel = src_lid - sym.first_local
+									}
+									src_info := ra.locals[src_rel]
+									src_loc := p.locals[src_lid]
+									src_flt := checker.type_is_float(p, src_loc.type_id)
+									if src_info.const_known && !is_flt && !src_flt {
+										info.const_known = true
+										info.const_val = normalize_scalar_bits(p, loc.type_id, src_info.const_val)
+										changed = true
+									} else if src_info.eligible && !src_info.addr_taken && !src_info.is_named_ret && !src_info.in_defer && src_info.write_count == 1 {
+										if p.types[loc.type_id].size == p.types[src_loc.type_id].size &&
+										   scalar_load_signed(p, loc.type_id) == scalar_load_signed(p, src_loc.type_id) &&
+										   is_flt == src_flt {
+											info.copy_known = true
+											info.copy_src_lid = src_lid
+											changed = true
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			if !changed do break
+		}
+		cg.file_index = saved_fi
+		cg.fold_gen += 1
+
+		// Extend source live ranges for copy-propagated locals and mark dead/folded locals ineligible for registers.
+		for i in 0 ..< limit {
+			info := &ra.locals[i]
+			if info.copy_known {
+				src_rel := info.copy_src_lid - sym.first_local
+				src_info := &ra.locals[src_rel]
+				if !src_info.seen || info.first_pos < src_info.first_pos do src_info.first_pos = info.first_pos
+				if info.last_pos > src_info.last_pos do src_info.last_pos = info.last_pos
+				src_info.seen = true
+				src_info.read_count += info.read_count
+				if src_info.weight < 0x40000000 do src_info.weight += info.weight
+				info.eligible = false
+			} else if info.const_known {
+				info.eligible = false
+			} else if info.eligible && !info.addr_taken && !info.is_param && !info.is_named_ret && !info.in_defer && info.read_count == 0 {
+				info.is_dead = true
+				info.eligible = false
+			}
+		}
+	}
 
 	// Extend named returns & defer-captured locals to procedure end; compute call-crossing flags.
 	for i in 0 ..< limit {
@@ -514,7 +703,8 @@ allocate_proc_registers :: proc(cg: ^Codegen, sym_id: u32) {
 		order[j] = key
 	}
 
-	caller_pool := [3]u8{REG_R11, REG_R8, REG_R9}
+	caller_pool := [4]u8{REG_R11, REG_R8, REG_R9, REG_R10}
+	caller_pool_len := 4 if cg.release else 3
 	callee_pool := [5]u8{REG_RBX, REG_R12, REG_R13, REG_R14, REG_R15}
 	callee_used: [5]bool
 
@@ -525,7 +715,8 @@ allocate_proc_registers :: proc(cg: ^Codegen, sym_id: u32) {
 
 		// Tier 1: zero-overhead caller-saved scratch registers for non-call-crossing live ranges.
 		if !info.crosses_call {
-			for r in caller_pool {
+			for ri in 0 ..< caller_pool_len {
+				r := caller_pool[ri]
 				if cg.target == .Windows && info.is_param && (r == REG_R8 || r == REG_R9) {
 					continue
 				}

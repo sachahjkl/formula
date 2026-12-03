@@ -50,12 +50,51 @@ ELF_BASE        :: u64(0x400000)
 ELF_TEXT_VADDR  :: u64(0x401000)
 ELF_STUB_OFFSET :: u32(0x800)
 
+Peephole_Kind :: enum u8 {
+	None      = 0,
+	Store_Rbp = 1,
+	Load_Rbp  = 2,
+	Mov_RR    = 3,
+	Push_R    = 4,
+	Mov_Zero  = 5,
+}
+
+Proc_Branch :: struct {
+	opcode_off:     u32,
+	patch_off:      u32,
+	target_off:     u32,
+	new_opcode_rel: u32,
+	is_jcc:         bool,
+	cc:             u8,
+	patched:        bool,
+	action:         u8, // 0 = keep, 1 = delete, 2 = shorten
+}
+
 // Growable byte buffer backed by a `memory.Arena`.
 Byte_Buffer :: struct {
-	arena:    ^memory.Arena,
-	data:     [^]u8,
-	length:   u32,
-	capacity: u32,
+	arena:            ^memory.Arena,
+	data:             [^]u8,
+	length:           u32,
+	capacity:         u32,
+	peephole_enabled: bool,
+	last_kind:        Peephole_Kind,
+	last_reg:         u8,
+	last_src:         u8,
+	last_signed:      bool,
+	last_size:        u32,
+	last_disp:        i32,
+	last_start:       u32,
+	label_boundary:   u32,
+	track_branches:   bool,
+	branches:         []Proc_Branch,
+	branch_count:     u32,
+}
+
+buf_reset_peephole :: proc(buf: ^Byte_Buffer) {
+	buf.last_kind = .None
+	if buf.length > buf.label_boundary {
+		buf.label_boundary = buf.length
+	}
 }
 
 buf_make :: proc(arena: ^memory.Arena, initial_capacity: u32) -> (buf: Byte_Buffer, ok: bool) {
@@ -83,12 +122,14 @@ buf_reserve :: proc(buf: ^Byte_Buffer, extra: u32) -> bool {
 }
 
 emit_u8 :: proc(buf: ^Byte_Buffer, v: u8) {
+	buf.last_kind = .None
 	if !buf_reserve(buf, 1) do return
 	buf.data[buf.length] = v
 	buf.length += 1
 }
 
 emit_u16 :: proc(buf: ^Byte_Buffer, v: u16) {
+	buf.last_kind = .None
 	if !buf_reserve(buf, 2) do return
 	buf.data[buf.length] = u8(v & 0xFF)
 	buf.data[buf.length + 1] = u8((v >> 8) & 0xFF)
@@ -96,6 +137,7 @@ emit_u16 :: proc(buf: ^Byte_Buffer, v: u16) {
 }
 
 emit_u32 :: proc(buf: ^Byte_Buffer, v: u32) {
+	buf.last_kind = .None
 	if !buf_reserve(buf, 4) do return
 	buf.data[buf.length] = u8(v & 0xFF)
 	buf.data[buf.length + 1] = u8((v >> 8) & 0xFF)
@@ -172,12 +214,27 @@ emit_mem_disp32 :: proc(buf: ^Byte_Buffer, reg: u8, base: u8, disp: i32) {
 
 // push reg
 emit_push :: proc(buf: ^Byte_Buffer, reg: u8) {
+	start := buf.length
 	if (reg & 8) != 0 do emit_u8(buf, 0x41)
 	emit_u8(buf, 0x50 + (reg & 7))
+	if buf.peephole_enabled {
+		buf.last_kind = .Push_R
+		buf.last_reg = reg
+		buf.last_start = start
+	}
 }
 
 // pop reg
 emit_pop :: proc(buf: ^Byte_Buffer, reg: u8) {
+	if buf.peephole_enabled && buf.last_kind == .Push_R && buf.last_start >= buf.label_boundary {
+		src := buf.last_reg
+		buf.length = buf.last_start
+		buf.last_kind = .None
+		if reg != src {
+			emit_mov_rr(buf, reg, src)
+		}
+		return
+	}
 	if (reg & 8) != 0 do emit_u8(buf, 0x41)
 	emit_u8(buf, 0x58 + (reg & 7))
 }
@@ -185,18 +242,35 @@ emit_pop :: proc(buf: ^Byte_Buffer, reg: u8) {
 // mov dst, src (64-bit)
 emit_mov_rr :: proc(buf: ^Byte_Buffer, dst: u8, src: u8) {
 	if dst == src do return
+	if buf.peephole_enabled && buf.last_kind == .Mov_RR {
+		if (buf.last_reg == dst && buf.last_src == src) || (buf.last_reg == src && buf.last_src == dst) {
+			return
+		}
+	}
 	emit_rex(buf, true, src, 0, dst)
 	emit_u8(buf, 0x89)
 	emit_modrm(buf, 3, src, dst)
+	if buf.peephole_enabled {
+		buf.last_kind = .Mov_RR
+		buf.last_reg = dst
+		buf.last_src = src
+	}
 }
 
-// mov dst, imm64 (using compact xor r32,r32 / mov r32,imm32 when value fits in 32 bits)
+// mov dst, imm64 (using compact xor r32,r32 / mov r32,imm32 / mov r64,simm32 when possible)
 emit_mov_ri64 :: proc(buf: ^Byte_Buffer, dst: u8, imm: u64) {
 	if imm == 0 {
+		if buf.peephole_enabled && buf.last_kind == .Mov_Zero && buf.last_reg == dst {
+			return
+		}
 		// xor r32, r32 (clears upper 32 bits)
 		emit_rex(buf, false, dst, 0, dst)
 		emit_u8(buf, 0x31)
 		emit_modrm(buf, 3, dst, dst)
+		if buf.peephole_enabled {
+			buf.last_kind = .Mov_Zero
+			buf.last_reg = dst
+		}
 		return
 	}
 	if imm <= 0xFFFFFFFF {
@@ -204,6 +278,14 @@ emit_mov_ri64 :: proc(buf: ^Byte_Buffer, dst: u8, imm: u64) {
 		emit_rex(buf, false, 0, 0, dst)
 		emit_u8(buf, 0xB8 + (dst & 7))
 		emit_u32(buf, u32(imm))
+		return
+	}
+	if buf.peephole_enabled && i64(imm) >= -2147483648 && i64(imm) < 0 {
+		// mov r64, sign-extended imm32 (7 bytes instead of 10)
+		emit_rex(buf, true, 0, 0, dst)
+		emit_u8(buf, 0xC7)
+		emit_modrm(buf, 3, 0, dst)
+		emit_i32(buf, i32(i64(imm)))
 		return
 	}
 	emit_rex(buf, true, 0, 0, dst)
@@ -220,6 +302,16 @@ emit_mov_ri64_patchable :: proc(buf: ^Byte_Buffer, dst: u8, imm: u64) -> u32 {
 	return patch_at
 }
 
+// Emits 7-byte position-independent `lea dst, [rip + disp32]` returning patch offset of disp32.
+emit_lea_rip32 :: proc(buf: ^Byte_Buffer, dst: u8) -> u32 {
+	emit_rex(buf, true, dst, 0, 0)
+	emit_u8(buf, 0x8D)
+	emit_modrm(buf, 0, dst, 5)
+	patch_at := buf.length
+	emit_i32(buf, 0)
+	return patch_at
+}
+
 // lea dst, [base + disp]
 emit_lea_mem :: proc(buf: ^Byte_Buffer, dst: u8, base: u8, disp: i32) {
 	emit_rex(buf, true, dst, 0, base)
@@ -229,6 +321,18 @@ emit_lea_mem :: proc(buf: ^Byte_Buffer, dst: u8, base: u8, disp: i32) {
 
 // Loads 1/2/4/8-byte scalar from `[base + disp]` into `dst`, zero- or sign-extending to 64 bits.
 emit_load_mem :: proc(buf: ^Byte_Buffer, dst: u8, base: u8, disp: i32, size: u32, is_signed: bool) {
+	if buf.peephole_enabled && base == REG_RBP {
+		if buf.last_kind == .Store_Rbp && buf.last_disp == disp && buf.last_size == 8 && size == 8 {
+			if dst == buf.last_reg do return
+			emit_mov_rr(buf, dst, buf.last_reg)
+			return
+		}
+		if buf.last_kind == .Load_Rbp && buf.last_disp == disp && buf.last_size == size && buf.last_signed == is_signed {
+			if dst == buf.last_reg do return
+			emit_mov_rr(buf, dst, buf.last_reg)
+			return
+		}
+	}
 	if size == 8 {
 		emit_rex(buf, true, dst, 0, base)
 		emit_u8(buf, 0x8B)
@@ -274,6 +378,13 @@ emit_load_mem :: proc(buf: ^Byte_Buffer, dst: u8, base: u8, disp: i32, size: u32
 			emit_mem_disp32(buf, dst, base, disp)
 		}
 	}
+	if buf.peephole_enabled && base == REG_RBP {
+		buf.last_kind = .Load_Rbp
+		buf.last_reg = dst
+		buf.last_disp = disp
+		buf.last_size = size
+		buf.last_signed = is_signed
+	}
 }
 
 // Stores 1/2/4/8-byte scalar from `src` into `[base + disp]`.
@@ -298,6 +409,12 @@ emit_store_mem :: proc(buf: ^Byte_Buffer, base: u8, disp: i32, src: u8, size: u3
 		}
 		emit_u8(buf, 0x88)
 		emit_mem_disp32(buf, src, base, disp)
+	}
+	if buf.peephole_enabled && base == REG_RBP {
+		buf.last_kind = .Store_Rbp
+		buf.last_reg = src
+		buf.last_disp = disp
+		buf.last_size = size
 	}
 }
 
@@ -357,6 +474,20 @@ emit_sub_ri32 :: proc(buf: ^Byte_Buffer, dst: u8, imm: i32) {
 	emit_i32(buf, imm)
 }
 
+// Immediate 64-bit ALU reg, imm32: subop 0=add, 1=or, 4=and, 5=sub, 6=xor, 7=cmp.
+emit_alu_ri32 :: proc(buf: ^Byte_Buffer, subop: u8, dst: u8, imm: i32) {
+	emit_rex(buf, true, 0, 0, dst)
+	if imm >= -128 && imm <= 127 {
+		emit_u8(buf, 0x83)
+		emit_modrm(buf, 3, subop, dst)
+		emit_u8(buf, u8(i8(imm)))
+		return
+	}
+	emit_u8(buf, 0x81)
+	emit_modrm(buf, 3, subop, dst)
+	emit_i32(buf, imm)
+}
+
 // Binary ALU reg, reg: opcode 0x01 add, 0x29 sub, 0x21 and, 0x09 or, 0x31 xor, 0x39 cmp
 emit_alu_rr :: proc(buf: ^Byte_Buffer, opcode: u8, dst: u8, src: u8) {
 	emit_rex(buf, true, src, 0, dst)
@@ -372,9 +503,15 @@ emit_imul_rr :: proc(buf: ^Byte_Buffer, dst: u8, src: u8) {
 	emit_modrm(buf, 3, dst, src)
 }
 
-// imul dst, src, imm32 (64-bit)
+// imul dst, src, imm32 (64-bit; compact imm8 form when -128 <= imm <= 127)
 emit_imul_rri32 :: proc(buf: ^Byte_Buffer, dst: u8, src: u8, imm: i32) {
 	emit_rex(buf, true, dst, 0, src)
+	if buf.peephole_enabled && imm >= -128 && imm <= 127 {
+		emit_u8(buf, 0x6B)
+		emit_modrm(buf, 3, dst, src)
+		emit_u8(buf, u8(i8(imm)))
+		return
+	}
 	emit_u8(buf, 0x69)
 	emit_modrm(buf, 3, dst, src)
 	emit_i32(buf, imm)
@@ -681,25 +818,61 @@ emit_setcc_al :: proc(buf: ^Byte_Buffer, cc: u8) {
 
 // jmp rel32, returning patch offset of rel32.
 emit_jmp :: proc(buf: ^Byte_Buffer) -> u32 {
+	op_off := buf.length
 	emit_u8(buf, 0xE9)
 	patch := buf.length
 	emit_u32(buf, 0)
+	if buf.track_branches && int(buf.branch_count) < len(buf.branches) {
+		buf.branches[buf.branch_count] = Proc_Branch{
+			opcode_off = op_off,
+			patch_off  = patch,
+			is_jcc     = false,
+		}
+		buf.branch_count += 1
+	}
 	return patch
 }
 
 // jcc rel32, returning patch offset of rel32.
 emit_jcc :: proc(buf: ^Byte_Buffer, cc: u8) -> u32 {
+	op_off := buf.length
 	emit_u8(buf, 0x0F)
 	emit_u8(buf, 0x80 + cc)
 	patch := buf.length
 	emit_u32(buf, 0)
+	if buf.track_branches && int(buf.branch_count) < len(buf.branches) {
+		buf.branches[buf.branch_count] = Proc_Branch{
+			opcode_off = op_off,
+			patch_off  = patch,
+			is_jcc     = true,
+			cc         = cc,
+		}
+		buf.branch_count += 1
+	}
 	return patch
+}
+
+// Patches a rel32 branch at `patch_offset` to jump to `target_offset` without branch tracking side effects.
+patch_rel32_raw :: proc(buf: ^Byte_Buffer, patch_offset: u32, target_offset: u32) {
+	rel := i32(target_offset) - i32(patch_offset + 4)
+	patch_u32(buf, patch_offset, u32(rel))
 }
 
 // Patches a rel32 branch at `patch_offset` to jump to `target_offset`.
 patch_rel32 :: proc(buf: ^Byte_Buffer, patch_offset: u32, target_offset: u32) {
-	rel := i32(target_offset) - i32(patch_offset + 4)
-	patch_u32(buf, patch_offset, u32(rel))
+	patch_rel32_raw(buf, patch_offset, target_offset)
+	if target_offset == buf.length {
+		buf_reset_peephole(buf)
+	}
+	if buf.track_branches {
+		for i := int(buf.branch_count) - 1; i >= 0; i -= 1 {
+			if buf.branches[i].patch_off == patch_offset {
+				buf.branches[i].target_off = target_offset
+				buf.branches[i].patched = true
+				break
+			}
+		}
+	}
 }
 
 // call rel32, returning patch offset of rel32.
@@ -846,6 +1019,13 @@ emit_copy_bytes_const :: proc(buf: ^Byte_Buffer, size: u32) {
 // Emits zeroing of `size` bytes at `[rdi]`.
 emit_zero_bytes_const :: proc(buf: ^Byte_Buffer, size: u32) {
 	if size == 0 do return
+	if buf.peephole_enabled && size <= 32 && (size % 8) == 0 {
+		emit_mov_ri64(buf, REG_RAX, 0)
+		for off := u32(0); off < size; off += 8 {
+			emit_store_mem(buf, REG_RDI, i32(off), REG_RAX, 8)
+		}
+		return
+	}
 	emit_mov_ri64(buf, REG_RAX, 0)
 	emit_mov_ri64(buf, REG_RCX, u64(size))
 	emit_rep_stosb(buf)

@@ -1,0 +1,668 @@
+module codegen
+
+// Native Modus v9 `.module` binary writer for the self-hosting Formula compiler
+// (`selfhost/`). Compiles freestanding Formula modules (with `@(export)`
+// procedures, `entry`, `@(rodata)` tables, and globals) directly into valid
+// position-independent Modus `.module` binaries with 48-byte Header, 20-entry
+// Table Directory, page-aligned W^X segments, SysV x86-64 export thunks,
+// 180-byte Function descriptors, RELR Rebase table, Documentation, and Floor.
+
+import "formula:memory"
+import "../checker"
+
+MODUS_PAGE_SIZE    :: u64(4096)
+MODUS_STACK_PAGES  :: u64(16)
+MODUS_FORMAT_VER   :: u32(9)
+MODUS_HEADER_SIZE  :: u32(48)
+MODUS_MACHINE_X64  :: u32(1)
+MODUS_TABLE_COUNT  :: u32(20)
+MODUS_PARAM_CAP    :: u32(12)
+
+// Modus Table_Kind indices in the 20-entry table directory.
+MODUS_TBL_NONE          :: 0
+MODUS_TBL_SEGMENTS      :: 1
+MODUS_TBL_IMPORTS       :: 2
+MODUS_TBL_IMPORT_SLOTS  :: 3
+MODUS_TBL_EXPORTS       :: 4
+MODUS_TBL_REBASES       :: 5
+MODUS_TBL_FUNCTIONS     :: 6
+MODUS_TBL_STRINGS       :: 7
+MODUS_TBL_DOCUMENTATION :: 8
+MODUS_TBL_RECORDS       :: 9
+MODUS_TBL_FIELDS        :: 10
+MODUS_TBL_FLOOR         :: 11
+
+// Modus Segment_Flags bitmask.
+MODUS_SEG_READ  :: u32(1 << 0)
+MODUS_SEG_WRITE :: u32(1 << 1)
+MODUS_SEG_EXEC  :: u32(1 << 2)
+MODUS_SEG_ROAL  :: u32(1 << 3) // Read_Only_After_Load
+
+// Modus Module_Category values.
+MODUS_CAT_LIBRARY :: u8(5)
+MODUS_CAT_TEST    :: u8(7)
+
+// Modus Function parameter/result Type values.
+MODUS_TYPE_NONE    :: u8(0)
+MODUS_TYPE_INTEGER :: u8(1)
+
+Modus_Table_Entry :: struct {
+	offset:      u64,
+	count:       u32,
+	record_size: u32,
+}
+
+Modus_Export_Item :: struct {
+	symbol_id:    u32,
+	export_name:  string,
+	thunk_offset: u32,
+}
+
+Modus_Segment_Item :: struct {
+	memory_offset: u64,
+	memory_size:   u64,
+	flags:         u32,
+	data:          []u8,
+	file_offset:   u64,
+	stored_len:    u64,
+}
+
+modus_align_u64 :: proc(value: u64, alignment: u64) -> u64 {
+	return (value + alignment - 1) & ~(alignment - 1)
+}
+
+modus_put_u16 :: proc(bytes: []u8, at: int, value: u64) {
+	bytes[at] = u8(value & 0xFF)
+	bytes[at + 1] = u8((value >> 8) & 0xFF)
+}
+
+modus_put_u32 :: proc(bytes: []u8, at: int, value: u64) {
+	for index in 0 ..< 4 {
+		bytes[at + index] = u8((value >> u64(8 * index)) & 0xFF)
+	}
+}
+
+modus_put_u64 :: proc(bytes: []u8, at: int, value: u64) {
+	for index in 0 ..< 8 {
+		bytes[at + index] = u8((value >> u64(8 * index)) & 0xFF)
+	}
+}
+
+modus_trimmed_length :: proc(data: []u8) -> u64 {
+	count := len(data)
+	for count > 0 && data[count - 1] == 0 {
+		count -= 1
+	}
+	return u64(count)
+}
+
+// Encodes sorted 8-byte-aligned memory offsets into Modus RELR 64-bit words.
+// If `output` is empty, counts the words without writing.
+modus_encode_relr :: proc(offsets: []u64, output: []u8, output_offset: int) -> u64 {
+	word_count := u64(0)
+	index := 0
+	for index < len(offsets) {
+		if len(output) > 0 {
+			modus_put_u64(output, output_offset + int(word_count * 8), offsets[index])
+		}
+		word_count += 1
+		cursor := offsets[index] + 8
+		index += 1
+		for {
+			bitmap := u64(0)
+			for index < len(offsets) {
+				distance := offsets[index] - cursor
+				if distance >= 8 * 63 || (distance % 8) != 0 {
+					break
+				}
+				bitmap |= u64(1) << (distance / 8 + 1)
+				index += 1
+			}
+			if bitmap == 0 do break
+			if len(output) > 0 {
+				modus_put_u64(output, output_offset + int(word_count * 8), bitmap | 1)
+			}
+			word_count += 1
+			cursor += 8 * 63
+		}
+	}
+	return word_count
+}
+
+// Emits a SysV x86-64 ABI trampoline for an exported procedure so external Modus
+// callers pass arguments in RDI/RSI/RDX/RCX/R8/R9 (or XMM0..XMM7) and receive
+// the return value in RAX (or XMM0), forwarding seamlessly to the internal ABI.
+emit_modus_export_thunk :: proc(cg: ^Codegen, symbol_id: u32) -> u32 {
+	program := cg.program
+	symbol := program.symbols[symbol_id]
+	proc_type := program.types[symbol.type_id]
+
+	buf_reset_peephole(&cg.code)
+	thunk_offset := cg.code.length
+
+	has_return := proc_type.return_type != checker.TYPE_VOID
+	return_size := type_size_safe(program, proc_type.return_type) if has_return else u32(0)
+	return_alloc := u32(memory.align_forward(int(return_size), 16)) if has_return else u32(0)
+	if has_return && return_alloc < 16 do return_alloc = 16
+
+	param_total := param_block_total(program, symbol.type_id)
+	block_size := u32(memory.align_forward(int(param_total), 16))
+	total_frame := return_alloc + block_size
+
+	emit_push(&cg.code, REG_RBP)
+	emit_mov_rr(&cg.code, REG_RBP, REG_RSP)
+	if total_frame > 0 {
+		emit_sub_ri32(&cg.code, REG_RSP, i32(total_frame))
+	}
+
+	sysv_gprs := [6]u8{REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9}
+	gpr_index := 0
+	xmm_index := 0
+	stack_arg_offset := i32(16)
+
+	for param_index in 0 ..< proc_type.field_count {
+		param_field := program.fields[proc_type.first_field + param_index]
+		param_type := program.types[param_field.type_id]
+		dest_offset := i32(param_block_offset(program, symbol.type_id, param_index))
+
+		if is_scalar_type(program, param_field.type_id) {
+			if checker.type_is_float(program, param_field.type_id) {
+				if xmm_index < 8 {
+					if param_type.size == 4 {
+						emit_movd_gpr_xmm(&cg.code, REG_RAX, u8(xmm_index))
+					} else {
+						emit_movq_gpr_xmm(&cg.code, REG_RAX, u8(xmm_index))
+					}
+					emit_store_mem(&cg.code, REG_RSP, dest_offset, REG_RAX, param_type.size)
+					xmm_index += 1
+				} else {
+					emit_load_mem(&cg.code, REG_RAX, REG_RBP, stack_arg_offset, param_type.size, false)
+					emit_store_mem(&cg.code, REG_RSP, dest_offset, REG_RAX, param_type.size)
+					stack_arg_offset += 8
+				}
+			} else {
+				if gpr_index < 6 {
+					emit_store_mem(&cg.code, REG_RSP, dest_offset, sysv_gprs[gpr_index], param_type.size)
+					gpr_index += 1
+				} else {
+					emit_load_mem(&cg.code, REG_RAX, REG_RBP, stack_arg_offset, param_type.size, scalar_load_signed(program, param_field.type_id))
+					emit_store_mem(&cg.code, REG_RSP, dest_offset, REG_RAX, param_type.size)
+					stack_arg_offset += 8
+				}
+			}
+		} else {
+			word_count := (param_type.size + 7) / 8
+			if param_type.size <= 16 && gpr_index + int(word_count) <= 6 {
+				emit_store_mem(&cg.code, REG_RSP, dest_offset, sysv_gprs[gpr_index], 8)
+				gpr_index += 1
+				if word_count == 2 {
+					emit_store_mem(&cg.code, REG_RSP, dest_offset + 8, sysv_gprs[gpr_index], 8)
+					gpr_index += 1
+				}
+			} else {
+				// Copy multi-word aggregate passed on the SysV stack.
+				for word_idx in u32(0) ..< word_count {
+					emit_load_mem(&cg.code, REG_RAX, REG_RBP, stack_arg_offset + i32(word_idx * 8), 8, false)
+					emit_store_mem(&cg.code, REG_RSP, dest_offset + i32(word_idx * 8), REG_RAX, 8)
+				}
+				stack_arg_offset += i32(word_count * 8)
+			}
+		}
+	}
+
+	if has_return {
+		emit_lea_mem(&cg.code, REG_RDI, REG_RBP, -i32(return_alloc))
+	}
+	call_patch := emit_call_rel32(&cg.code)
+	add_patch(cg, .Call_Rel32, call_patch, symbol_id)
+
+	if has_return {
+		if is_scalar_type(program, proc_type.return_type) {
+			emit_load_mem(&cg.code, REG_RAX, REG_RBP, -i32(return_alloc), return_size, scalar_load_signed(program, proc_type.return_type))
+			if checker.type_is_float(program, proc_type.return_type) {
+				if return_size == 4 {
+					emit_movd_xmm_gpr(&cg.code, XMM_0, REG_RAX)
+				} else {
+					emit_movq_xmm_gpr(&cg.code, XMM_0, REG_RAX)
+				}
+			}
+		} else if return_size <= 16 {
+			emit_load_mem(&cg.code, REG_RAX, REG_RBP, -i32(return_alloc), 8, false)
+			if return_size > 8 {
+				emit_load_mem(&cg.code, REG_RDX, REG_RBP, -i32(return_alloc) + 8, 8, false)
+			}
+		} else {
+			emit_mov_ri64(&cg.code, REG_RAX, 0)
+		}
+	} else {
+		emit_mov_ri64(&cg.code, REG_RAX, 0)
+	}
+
+	emit_mov_rr(&cg.code, REG_RSP, REG_RBP)
+	emit_pop(&cg.code, REG_RBP)
+	emit_ret(&cg.code)
+	return thunk_offset
+}
+
+modus_add_table :: proc(dir: ^[MODUS_TABLE_COUNT]Modus_Table_Entry, cur: ^u64, kind: int, count: u64, record_size: u64) {
+	off := modus_align_u64(cur^, 8)
+	dir[kind] = Modus_Table_Entry{offset = off, count = u32(count), record_size = u32(record_size)}
+	cur^ = off + count * record_size
+}
+
+// Writes a Modus v9 `.module` file directly from compiled segments, exports, and RELR rebases.
+write_modus_module_file :: proc(
+	arena:        ^memory.Arena,
+	program:      ^checker.Program,
+	text_bytes:   []u8,
+	rodata_bytes: []u8,
+	data_size:    u32,
+	exports:      []Modus_Export_Item,
+	entry_export: u32,
+	rebase_offs:  []u64,
+	output_path:  string,
+) -> bool {
+	// 1. Build contiguous page-aligned segments matching Modus W^X rules.
+	segments: [3]Modus_Segment_Item
+	segment_count := 0
+
+	text_mem_size := modus_align_u64(u64(len(text_bytes)), MODUS_PAGE_SIZE)
+	if text_mem_size == 0 do text_mem_size = MODUS_PAGE_SIZE
+	segments[segment_count] = Modus_Segment_Item{
+		memory_offset = 0,
+		memory_size   = text_mem_size,
+		flags         = MODUS_SEG_READ | MODUS_SEG_EXEC,
+		data          = text_bytes,
+	}
+	segment_count += 1
+	memory_cursor := text_mem_size
+
+	if len(rodata_bytes) > 0 {
+		rodata_mem_size := modus_align_u64(u64(len(rodata_bytes)), MODUS_PAGE_SIZE)
+		rodata_flags := MODUS_SEG_READ
+		if len(rebase_offs) > 0 {
+			for roff in rebase_offs {
+				if roff >= memory_cursor && roff - memory_cursor < rodata_mem_size {
+					rodata_flags = MODUS_SEG_READ | MODUS_SEG_WRITE | MODUS_SEG_ROAL
+					break
+				}
+			}
+		}
+		segments[segment_count] = Modus_Segment_Item{
+			memory_offset = memory_cursor,
+			memory_size   = rodata_mem_size,
+			flags         = rodata_flags,
+			data          = rodata_bytes,
+		}
+		segment_count += 1
+		memory_cursor += rodata_mem_size
+	}
+
+	if data_size > 0 {
+		data_mem_size := modus_align_u64(u64(data_size), MODUS_PAGE_SIZE)
+		segments[segment_count] = Modus_Segment_Item{
+			memory_offset = memory_cursor,
+			memory_size   = data_mem_size,
+			flags         = MODUS_SEG_READ | MODUS_SEG_WRITE,
+			data          = nil,
+		}
+		segment_count += 1
+		memory_cursor += data_mem_size
+	}
+	total_memory_size := memory_cursor
+
+	// 2. Compute string table size (offset 0 is always NUL byte).
+	module_about := "Formula freestanding Modus module."
+	if program.module_count > 0 && len(program.modules[0].name) > 0 {
+		module_about = program.modules[0].name
+	}
+	string_bytes := u64(1)
+	for exp in exports {
+		string_bytes += u64(len(exp.export_name))
+		proc_type := program.types[program.symbols[exp.symbol_id].type_id]
+		param_limit := proc_type.field_count
+		if param_limit > MODUS_PARAM_CAP do param_limit = MODUS_PARAM_CAP
+		for pi in 0 ..< param_limit {
+			pname := program.fields[proc_type.first_field + pi].name
+			if len(pname) == 0 do pname = "arg"
+			string_bytes += u64(len(pname))
+		}
+	}
+	string_bytes += u64(len(module_about))
+
+	// 3. Count RELR rebase words.
+	rebase_words := modus_encode_relr(rebase_offs, nil, 0)
+
+	// 4. Plan 20-entry Table Directory in exact `module_file_writer` order.
+	directory: [MODUS_TABLE_COUNT]Modus_Table_Entry
+	cursor := u64(MODUS_HEADER_SIZE) + u64(MODUS_TABLE_COUNT) * 16
+
+	modus_add_table(&directory, &cursor, MODUS_TBL_SEGMENTS, u64(segment_count) + 1, 40)
+	modus_add_table(&directory, &cursor, MODUS_TBL_IMPORTS, 1, 32)
+	modus_add_table(&directory, &cursor, MODUS_TBL_IMPORT_SLOTS, 1, 16)
+	modus_add_table(&directory, &cursor, MODUS_TBL_EXPORTS, u64(len(exports)) + 1, 16)
+	modus_add_table(&directory, &cursor, MODUS_TBL_REBASES, rebase_words, 8)
+	modus_add_table(&directory, &cursor, MODUS_TBL_FUNCTIONS, u64(len(exports)) + 1, 180)
+	modus_add_table(&directory, &cursor, MODUS_TBL_RECORDS, 1, 24)
+	modus_add_table(&directory, &cursor, MODUS_TBL_FIELDS, 1, 24)
+	modus_add_table(&directory, &cursor, MODUS_TBL_STRINGS, string_bytes, 1)
+	modus_add_table(&directory, &cursor, MODUS_TBL_DOCUMENTATION, 2, 16)
+	if entry_export != 0 {
+		modus_add_table(&directory, &cursor, MODUS_TBL_FLOOR, 2, 40)
+	}
+
+	// 5. Assign page-aligned file offsets for segment payloads.
+	for si in 0 ..< segment_count {
+		cursor = modus_align_u64(cursor, MODUS_PAGE_SIZE)
+		segments[si].file_offset = cursor
+		segments[si].stored_len = modus_trimmed_length(segments[si].data)
+		cursor += segments[si].stored_len
+	}
+	total_file_size := int(cursor)
+
+	file, alloc_ok := memory.arena_allocate_bytes(arena, total_file_size, 8)
+	if !alloc_ok do return false
+
+	// 6. Write 48-byte Header.
+	file[0] = 'M'
+	file[1] = 'O'
+	file[2] = 'D'
+	file[3] = 'U'
+	file[4] = 'L'
+	file[5] = 'E'
+	file[6] = 0
+	file[7] = 0
+	modus_put_u32(file, 8, u64(MODUS_FORMAT_VER))
+	modus_put_u32(file, 12, u64(MODUS_HEADER_SIZE))
+	modus_put_u64(file, 16, 0) // must_understand
+	modus_put_u32(file, 24, u64(MODUS_MACHINE_X64))
+	modus_put_u32(file, 28, u64(MODUS_TABLE_COUNT))
+	modus_put_u64(file, 32, total_memory_size)
+	modus_put_u32(file, 40, u64(entry_export))
+	file[44] = MODUS_CAT_TEST if entry_export != 0 else MODUS_CAT_LIBRARY
+	file[45] = 0 // Module_Processes.Any
+	modus_put_u16(file, 46, 0) // Subjects
+
+	// 7. Write 20-entry Table Directory at offset 48.
+	for ti in 0 ..< int(MODUS_TABLE_COUNT) {
+		at := int(MODUS_HEADER_SIZE) + ti * 16
+		modus_put_u64(file, at + 0, directory[ti].offset)
+		modus_put_u32(file, at + 8, u64(directory[ti].count))
+		modus_put_u32(file, at + 12, u64(directory[ti].record_size))
+	}
+
+	// 8. Write Segment records and copy segment bytes.
+	seg_table_off := int(directory[MODUS_TBL_SEGMENTS].offset)
+	for si in 0 ..< segment_count {
+		seg := segments[si]
+		rec := seg_table_off + (si + 1) * 40
+		modus_put_u64(file, rec + 0, seg.file_offset)
+		modus_put_u64(file, rec + 8, seg.stored_len)
+		modus_put_u64(file, rec + 16, seg.memory_offset)
+		modus_put_u64(file, rec + 24, seg.memory_size)
+		modus_put_u32(file, rec + 32, u64(seg.flags))
+		modus_put_u32(file, rec + 36, 0)
+		if seg.stored_len > 0 {
+			_ = memory.bytes_copy(file[int(seg.file_offset) : int(seg.file_offset + seg.stored_len)], seg.data[:int(seg.stored_len)])
+		}
+	}
+
+	// 9. Write RELR Rebase table.
+	if rebase_words > 0 {
+		_ = modus_encode_relr(rebase_offs, file, int(directory[MODUS_TBL_REBASES].offset))
+	}
+
+	// 10. Write Exports, Functions (180 bytes each), and String table.
+	str_base := int(directory[MODUS_TBL_STRINGS].offset)
+	str_cursor := u32(1)
+	exp_table_off := int(directory[MODUS_TBL_EXPORTS].offset)
+	fn_table_off := int(directory[MODUS_TBL_FUNCTIONS].offset)
+
+	for exp, idx in exports {
+		rec_num := idx + 1
+		e_at := exp_table_off + rec_num * 16
+		modus_put_u64(file, e_at + 0, u64(exp.thunk_offset))
+		modus_put_u32(file, e_at + 8, u64(rec_num))
+		modus_put_u32(file, e_at + 12, 0)
+
+		f_at := fn_table_off + rec_num * 180
+		name_off := str_cursor
+		if len(exp.export_name) > 0 {
+			_ = memory.bytes_copy(file[str_base + int(str_cursor) : str_base + int(str_cursor) + len(exp.export_name)], transmute([]u8)exp.export_name)
+			str_cursor += u32(len(exp.export_name))
+		}
+		modus_put_u32(file, f_at + 0, u64(name_off))
+		modus_put_u32(file, f_at + 4, u64(len(exp.export_name)))
+		modus_put_u32(file, f_at + 8, 0)  // about_offset
+		modus_put_u32(file, f_at + 12, 0) // about_count
+
+		proc_type := program.types[program.symbols[exp.symbol_id].type_id]
+		param_count := proc_type.field_count
+		if param_count > MODUS_PARAM_CAP do param_count = MODUS_PARAM_CAP
+		file[f_at + 64] = u8(param_count)
+		file[f_at + 65] = MODUS_TYPE_NONE if proc_type.return_type == checker.TYPE_VOID else MODUS_TYPE_INTEGER
+
+		for pi in 0 ..< param_count {
+			pname := program.fields[proc_type.first_field + pi].name
+			if len(pname) == 0 do pname = "arg"
+			poff := str_cursor
+			_ = memory.bytes_copy(file[str_base + int(str_cursor) : str_base + int(str_cursor) + len(pname)], transmute([]u8)pname)
+			str_cursor += u32(len(pname))
+			modus_put_u32(file, f_at + 16 + int(pi) * 4, u64(poff))
+			file[f_at + 66 + int(pi)] = MODUS_TYPE_INTEGER
+			file[f_at + 78 + int(pi)] = u8(len(pname))
+		}
+	}
+
+	// 11. Write Documentation record 1.
+	doc_at := int(directory[MODUS_TBL_DOCUMENTATION].offset) + 16
+	about_off := str_cursor
+	if len(module_about) > 0 {
+		_ = memory.bytes_copy(file[str_base + int(str_cursor) : str_base + int(str_cursor) + len(module_about)], transmute([]u8)module_about)
+		str_cursor += u32(len(module_about))
+	}
+	modus_put_u32(file, doc_at + 0, u64(about_off))
+	modus_put_u32(file, doc_at + 4, u64(len(module_about)))
+
+	// 12. Write Floor record 1 when module has an entry export.
+	if entry_export != 0 {
+		floor_at := int(directory[MODUS_TBL_FLOOR].offset) + 40
+		memory_pages := total_memory_size / MODUS_PAGE_SIZE
+		modus_put_u64(file, floor_at + 0, memory_pages + MODUS_STACK_PAGES)
+		modus_put_u64(file, floor_at + 8, 1)  // processes
+		modus_put_u64(file, floor_at + 16, 1) // threads
+		modus_put_u64(file, floor_at + 24, 0) // screen_pictures
+		modus_put_u64(file, floor_at + 32, 0) // wiring_pages
+	}
+
+	return checker.sys_write_file(arena, output_path, file, false)
+}
+
+// Compiles a checked freestanding Formula module directly into a Modus v9 `.module` binary.
+compile_to_modus :: proc(arena: ^memory.Arena, program: ^checker.Program, output_path: string, release: bool = false) -> bool {
+	// 1. Collect exported procedures in deterministic symbol order.
+	exports_buf: [256]Modus_Export_Item
+	roots_buf: [256]u32
+	export_count := 0
+	entry_export := u32(0)
+
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		s := program.symbols[sid]
+		if s.module_index == 0 && s.kind == .Proc && s.checked && !s.is_polymorphic && s.is_export {
+			if export_count < len(exports_buf) {
+				exports_buf[export_count] = Modus_Export_Item{
+					symbol_id   = sid,
+					export_name = s.name,
+				}
+				roots_buf[export_count] = sid
+				export_count += 1
+				if s.name == "entry" {
+					entry_export = u32(export_count)
+				}
+			}
+		}
+	}
+
+	// Fallback if no procedure carries `@(export)`: export root `entry` or `main` as `entry`.
+	if export_count == 0 {
+		fallback_sid := checker.lookup_module_symbol(program, 0, "entry")
+		if fallback_sid == 0 do fallback_sid = program.entry_symbol
+		if fallback_sid == 0 || !program.symbols[fallback_sid].checked {
+			checker.program_error(program, 0xFFFFFFFF, 0, "modus module has no @(export), 'entry', or 'main' procedure")
+			return false
+		}
+		exports_buf[0] = Modus_Export_Item{
+			symbol_id   = fallback_sid,
+			export_name = "entry",
+		}
+		roots_buf[0] = fallback_sid
+		export_count = 1
+		entry_export = 1
+	}
+
+	// 2. Initialize Codegen with position-independent `.Modus` target.
+	code_buf, ok1 := buf_make(arena, 1048576)
+	ro_buf, ok2 := buf_make(arena, 262144)
+	p_bytes, ok3 := memory.arena_allocate_bytes(arena, 131072 * size_of(Patch), align_of(Patch))
+	max_nodes := u32(64)
+	for fi in 0 ..< int(program.file_count) {
+		if program.files[fi].ast.node_count > max_nodes {
+			max_nodes = program.files[fi].ast.node_count
+		}
+	}
+	fg_bytes, ok4 := memory.arena_allocate_bytes(arena, int(max_nodes + 1) * size_of(u32), align_of(u32))
+	fk_bytes, ok5 := memory.arena_allocate_bytes(arena, int(max_nodes + 1) * size_of(u8), 1)
+	fv_bytes, ok6 := memory.arena_allocate_bytes(arena, int(max_nodes + 1) * size_of(u64), align_of(u64))
+	r_bytes, ok7 := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(bool), 1)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 do return false
+
+	compact_slice: []u32
+	if release {
+		br_bytes, ok8 := memory.arena_allocate_bytes(arena, 8192 * size_of(Proc_Branch), align_of(Proc_Branch))
+		cm_bytes, ok9 := memory.arena_allocate_bytes(arena, 65536 * size_of(u32), align_of(u32))
+		if !ok8 || !ok9 do return false
+		code_buf.peephole_enabled = true
+		code_buf.track_branches = true
+		code_buf.branches = ([^]Proc_Branch)(raw_data(br_bytes))[:8192]
+		compact_slice = ([^]u32)(raw_data(cm_bytes))[:65536]
+	}
+
+	cg := Codegen{
+		arena         = arena,
+		program       = program,
+		target        = .Modus,
+		release       = release,
+		code          = code_buf,
+		rodata        = ro_buf,
+		patches       = ([^]Patch)(raw_data(p_bytes))[:131072],
+		fold_gen      = 1,
+		fold_node_gen = ([^]u32)(raw_data(fg_bytes))[:max_nodes + 1],
+		fold_kind     = ([^]u8)(raw_data(fk_bytes))[:max_nodes + 1],
+		fold_value    = ([^]u64)(raw_data(fv_bytes))[:max_nodes + 1],
+		compact_map   = compact_slice,
+	}
+
+	// 3. Lay out globals and `@(rodata)` constant arrays.
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		s := &program.symbols[sid]
+		if s.kind == .Global && !s.is_polymorphic {
+			t := program.types[s.type_id]
+			al := t.align
+			if al < 1 do al = 1
+			cg.data_size = u32(memory.align_forward(int(cg.data_size), int(al)))
+			s.global_offset = cg.data_size
+			cg.data_size += t.size
+		} else if s.kind == .Const && s.const_is_array {
+			emit_constant_array_rodata(&cg, sid)
+		}
+	}
+
+	// 4. Compute reachable procedures from all exports and emit code + SysV export thunks.
+	reachable_slice := ([^]bool)(raw_data(r_bytes))[:program.symbol_count + 1]
+	compute_reachable_procs(&cg, roots_buf[:export_count], reachable_slice)
+
+	saved_track := cg.code.track_branches
+	cg.code.track_branches = false
+	emit_str_eq_helper(&cg)
+	cg.code.track_branches = saved_track
+
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		s := &program.symbols[sid]
+		if !reachable_slice[sid] do continue
+		if s.kind == .Proc && s.checked {
+			emit_procedure(&cg, sid)
+		} else if s.kind == .Proc && s.is_foreign {
+			s.code_offset = cg.code.length
+			emit_ud2(&cg.code)
+			s.code_size = cg.code.length - s.code_offset
+		}
+	}
+
+	cg.code.track_branches = false
+	for ei in 0 ..< export_count {
+		exports_buf[ei].thunk_offset = emit_modus_export_thunk(&cg, exports_buf[ei].symbol_id)
+	}
+
+	// 5. Compute relative segment memory offsets (base = 0) and resolve PIC relocations + rebases.
+	text_mem_size := modus_align_u64(u64(cg.code.length), MODUS_PAGE_SIZE)
+	if text_mem_size == 0 do text_mem_size = MODUS_PAGE_SIZE
+	rodata_mem_off := text_mem_size
+	rodata_mem_size := modus_align_u64(u64(cg.rodata.length), MODUS_PAGE_SIZE) if cg.rodata.length > 0 else u64(0)
+	data_mem_off := rodata_mem_off + rodata_mem_size
+
+	rebase_cap := int(cg.patch_count) + 1
+	rb_bytes, rb_ok := memory.arena_allocate_bytes(arena, rebase_cap * size_of(u64), align_of(u64))
+	if !rb_ok do return false
+	rebase_list := ([^]u64)(raw_data(rb_bytes))[:rebase_cap]
+	rebase_count := 0
+
+	for i in 0 ..< cg.patch_count {
+		pt := cg.patches[i]
+		if pt.kind == .Call_Rel32 {
+			target_off := program.symbols[pt.target].code_offset
+			patch_rel32_raw(&cg.code, pt.code_offset, target_off)
+		} else if pt.kind == .Call_Str_Eq {
+			patch_rel32_raw(&cg.code, pt.code_offset, cg.str_eq_offset)
+		} else if pt.kind == .Proc_Rip32 {
+			target_off := u64(program.symbols[pt.target].code_offset)
+			next_off := u64(pt.code_offset + 4)
+			patch_u32(&cg.code, pt.code_offset, u32(i32(i64(target_off) - i64(next_off))))
+		} else if pt.kind == .Rodata_Rip32 {
+			target_off := rodata_mem_off + u64(pt.target)
+			next_off := u64(pt.code_offset + 4)
+			patch_u32(&cg.code, pt.code_offset, u32(i32(i64(target_off) - i64(next_off))))
+		} else if pt.kind == .Data_Rip32 {
+			target_off := data_mem_off + u64(pt.target)
+			next_off := u64(pt.code_offset + 4)
+			patch_u32(&cg.code, pt.code_offset, u32(i32(i64(target_off) - i64(next_off))))
+		} else if pt.kind == .Rodata_Ptr64 {
+			// Store base-0 memory offset in `.rodata` and register 8-byte location in RELR Rebases.
+			patch_u64(&cg.rodata, pt.code_offset, rodata_mem_off + u64(pt.target))
+			rebase_list[rebase_count] = rodata_mem_off + u64(pt.code_offset)
+			rebase_count += 1
+		}
+	}
+
+	// Insertion-sort rebase offsets ascending (required by Modus RELR contract).
+	for i := 1; i < rebase_count; i += 1 {
+		key := rebase_list[i]
+		j := i
+		for j > 0 && rebase_list[j - 1] > key {
+			rebase_list[j] = rebase_list[j - 1]
+			j -= 1
+		}
+		rebase_list[j] = key
+	}
+
+	return write_modus_module_file(
+		arena,
+		program,
+		cg.code.data[:cg.code.length],
+		cg.rodata.data[:cg.rodata.length],
+		cg.data_size,
+		exports_buf[:export_count],
+		entry_export,
+		rebase_list[:rebase_count],
+		output_path,
+	)
+}
