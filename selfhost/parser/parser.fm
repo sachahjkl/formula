@@ -22,6 +22,7 @@ NODE_FLAG_OK_ASSERT       :: u16(1 << 8)
 NODE_FLAG_BIT_SET_RANGE   :: u16(1 << 9)
 NODE_FLAG_OR_SINGLE       :: u16(1 << 10)
 NODE_FLAG_SECURE          :: u16(1 << 11)
+NODE_FLAG_CODE_BLOCK      :: u16(1 << 12)
 
 Node_Kind :: enum u16 {
 	Invalid = 0,
@@ -40,6 +41,7 @@ Node_Kind :: enum u16 {
 	Decl_Distinct,   // token = name, a = underlying type
 	Decl_Assert,     // a = cond expr
 	Decl_Foreign,    // a = decl list
+	Decl_Insert,     // a = insert expr (string or Code)
 
 	// Declaration sub-nodes
 	Field,           // token = name, a = type, b = default expr (or 0)
@@ -68,6 +70,7 @@ Node_Kind :: enum u16 {
 	Stmt_Switch,     // a = subject expr (or 0), b = case list
 	Switch_Case,     // a = match expr list (0 for default), b = body stmt list
 	Stmt_Defer,      // a = deferred stmt
+	Stmt_Insert,     // a = insert expr (string or Code)
 	Stmt_Break,
 	Stmt_Continue,
 
@@ -93,6 +96,8 @@ Node_Kind :: enum u16 {
 	Field_Init,      // token = field name, a = value expr
 	Expr_Ternary,    // a = cond expr, b = then expr, c = else expr
 	Expr_Run,        // a = compile-time evaluated expr
+	Expr_Code,       // a = start/open tok, b = end/close tok, c = expr node (if non-block)
+	Expr_Insert,     // a = insert expr (string or Code)
 	Expr_Or_Else,    // a = fallible expr, b = fallback expr
 	Expr_Or_Return,  // a = fallible expr
 	Expr_Or_Break,   // a = fallible expr
@@ -242,6 +247,18 @@ parse_param_list :: proc(p: ^Parser, close_kind: lexer.Token_Kind, is_poly: ^boo
 	tail := NO_NODE
 	for peek_kind(p) != close_kind && peek_kind(p) != .End_Of_File && !p.had_error {
 		if peek_kind(p) == .Keyword_Using do _ = advance(p)
+		// Allow `#insert <expr>` inside struct field lists.
+		if (close_kind == .Right_Brace || close_kind == .End_Of_File) && peek_kind(p) == .Directive && token_str(p, p.cursor) == "#insert" {
+			dir_tok := advance(p)
+			expr := parse_expression(p, true)
+			ins := node_new(p, .Decl_Insert, dir_tok)
+			p.nodes[ins].a = expr
+			list_append(p, &head, &tail, ins)
+			if peek_kind(p) == .Comma || peek_kind(p) == .Semicolon {
+				_ = advance(p)
+			}
+			continue
+		}
 
 		// Collect one or more comma-separated names before `:`, OR an unnamed type (for return lists).
 		names_start := p.cursor
@@ -587,6 +604,47 @@ parse_primary :: proc(p: ^Parser, allow_compound: bool) -> u32 {
 			_ = advance(p)
 			inner := parse_expression(p, allow_compound)
 			node := node_new(p, .Expr_Run, tok)
+			p.nodes[node].a = inner
+			return node
+		}
+		if dname == "#code" {
+			_ = advance(p)
+			if peek_kind(p) == .Left_Brace {
+				open_tok := advance(p)
+				depth := 1
+				for depth > 0 && peek_kind(p) != .End_Of_File {
+					if peek_kind(p) == .Left_Brace {
+						depth += 1
+					} else if peek_kind(p) == .Right_Brace {
+						depth -= 1
+						if depth == 0 do break
+					}
+					_ = advance(p)
+				}
+				if depth != 0 {
+					parser_fail(p, "unclosed '{' in #code block")
+					return NO_NODE
+				}
+				close_tok := advance(p)
+				node := node_new(p, .Expr_Code, tok)
+				p.nodes[node].flags |= NODE_FLAG_CODE_BLOCK
+				p.nodes[node].a = open_tok
+				p.nodes[node].b = close_tok
+				return node
+			}
+			start_tok := p.cursor
+			inner := parse_expression(p, allow_compound)
+			end_tok := p.cursor - 1 if p.cursor > start_tok else start_tok
+			node := node_new(p, .Expr_Code, tok)
+			p.nodes[node].a = start_tok
+			p.nodes[node].b = end_tok
+			p.nodes[node].c = inner
+			return node
+		}
+		if dname == "#insert" {
+			_ = advance(p)
+			inner := parse_expression(p, allow_compound)
+			node := node_new(p, .Expr_Insert, tok)
 			p.nodes[node].a = inner
 			return node
 		}
@@ -986,6 +1044,12 @@ parse_statement :: proc(p: ^Parser) -> u32 {
 			if inner != NO_NODE do p.nodes[inner].flags |= NODE_FLAG_SECURE
 			return inner
 		}
+		if dir_name == "#insert" {
+			expr := parse_expression(p, true)
+			node := node_new(p, .Stmt_Insert, dir_tok)
+			p.nodes[node].a = expr
+			return node
+		}
 		// Transparent statement directives such as #no_bounds_check.
 		return parse_statement(p)
 	}
@@ -1231,6 +1295,12 @@ parse_declaration :: proc(p: ^Parser) -> u32 {
 			p.nodes[node].b = msg
 			return node
 		}
+		if name == "#insert" {
+			expr := parse_expression(p, true)
+			node := node_new(p, .Decl_Insert, dir_tok)
+			p.nodes[node].a = expr
+			return node
+		}
 		parser_fail(p, "unsupported top-level directive")
 		return NO_NODE
 	}
@@ -1467,6 +1537,169 @@ parse_file :: proc(arena: ^memory.Arena, source: string, token_list: lexer.Token
 		node_count  = p.node_count,
 		root        = root,
 		module_name = module_name,
+		had_error   = p.had_error,
+		error_token = p.error_token,
+		error_text  = p.error_text,
+	}
+	return result, !p.had_error
+}
+
+// Extracts the raw source text captured by an `Expr_Code` node.
+code_node_source :: proc(ast: Ast, node: u32) -> string {
+	n := ast.nodes[node]
+	if int(n.a) >= len(ast.tokens) || int(n.b) >= len(ast.tokens) do return ""
+	t_start := ast.tokens[n.a]
+	t_end := ast.tokens[n.b]
+	if (n.flags & NODE_FLAG_CODE_BLOCK) != 0 {
+		start := int(t_start.start + t_start.length)
+		end := int(t_end.start)
+		if start < 0 || end > len(ast.source) || start > end do return ""
+		return ast.source[start:end]
+	}
+	start := int(t_start.start)
+	end := int(t_end.start + t_end.length)
+	if start < 0 || end > len(ast.source) || start > end do return ""
+	return ast.source[start:end]
+}
+
+// Parses a `#insert` declaration fragment (0 or more top-level declarations without `module` header).
+parse_decls_fragment :: proc(arena: ^memory.Arena, source: string, token_list: lexer.Token_List) -> (ast: Ast, ok: bool) {
+	capacity := token_list.count * 2 + 16
+	raw_bytes, alloc_ok := memory.arena_allocate_bytes(arena, capacity * size_of(Ast_Node), align_of(Ast_Node))
+	if !alloc_ok do return Ast{}, false
+	nodes := ([^]Ast_Node)(raw_data(raw_bytes))[:capacity]
+	p := Parser{
+		arena      = arena,
+		source     = source,
+		tokens     = token_list.tokens,
+		cursor     = 0,
+		nodes      = nodes,
+		node_count = 1,
+	}
+	root := node_new(&p, .File, 0)
+	head := NO_NODE
+	tail := NO_NODE
+	for peek_kind(&p) != .End_Of_File && !p.had_error {
+		skip_semicolons(&p)
+		if peek_kind(&p) == .End_Of_File do break
+		decl := parse_declaration(&p)
+		list_append(&p, &head, &tail, decl)
+		skip_semicolons(&p)
+	}
+	p.nodes[root].a = head
+	result := Ast{
+		source      = source,
+		tokens      = token_list.tokens,
+		nodes       = nodes[:p.node_count],
+		node_count  = p.node_count,
+		root        = root,
+		had_error   = p.had_error,
+		error_token = p.error_token,
+		error_text  = p.error_text,
+	}
+	return result, !p.had_error
+}
+
+// Parses a `#insert` struct-field fragment (0 or more struct fields).
+parse_fields_fragment :: proc(arena: ^memory.Arena, source: string, token_list: lexer.Token_List) -> (ast: Ast, ok: bool) {
+	capacity := token_list.count * 2 + 16
+	raw_bytes, alloc_ok := memory.arena_allocate_bytes(arena, capacity * size_of(Ast_Node), align_of(Ast_Node))
+	if !alloc_ok do return Ast{}, false
+	nodes := ([^]Ast_Node)(raw_data(raw_bytes))[:capacity]
+	p := Parser{
+		arena      = arena,
+		source     = source,
+		tokens     = token_list.tokens,
+		cursor     = 0,
+		nodes      = nodes,
+		node_count = 1,
+	}
+	root := node_new(&p, .File, 0)
+	dummy := false
+	fields := parse_param_list(&p, .End_Of_File, &dummy)
+	skip_semicolons(&p)
+	if !p.had_error && peek_kind(&p) != .End_Of_File {
+		parser_fail(&p, "unexpected token in #insert struct fields")
+	}
+	p.nodes[root].a = fields
+	result := Ast{
+		source      = source,
+		tokens      = token_list.tokens,
+		nodes       = nodes[:p.node_count],
+		node_count  = p.node_count,
+		root        = root,
+		had_error   = p.had_error,
+		error_token = p.error_token,
+		error_text  = p.error_text,
+	}
+	return result, !p.had_error
+}
+
+// Parses a `#insert` statement fragment (0 or more statements).
+parse_stmts_fragment :: proc(arena: ^memory.Arena, source: string, token_list: lexer.Token_List) -> (ast: Ast, ok: bool) {
+	capacity := token_list.count * 2 + 16
+	raw_bytes, alloc_ok := memory.arena_allocate_bytes(arena, capacity * size_of(Ast_Node), align_of(Ast_Node))
+	if !alloc_ok do return Ast{}, false
+	nodes := ([^]Ast_Node)(raw_data(raw_bytes))[:capacity]
+	p := Parser{
+		arena      = arena,
+		source     = source,
+		tokens     = token_list.tokens,
+		cursor     = 0,
+		nodes      = nodes,
+		node_count = 1,
+	}
+	root := node_new(&p, .Stmt_Block, 0)
+	head := NO_NODE
+	tail := NO_NODE
+	for peek_kind(&p) != .End_Of_File && !p.had_error {
+		skip_semicolons(&p)
+		if peek_kind(&p) == .End_Of_File do break
+		stmt := parse_statement(&p)
+		list_append(&p, &head, &tail, stmt)
+		skip_semicolons(&p)
+	}
+	p.nodes[root].a = head
+	result := Ast{
+		source      = source,
+		tokens      = token_list.tokens,
+		nodes       = nodes[:p.node_count],
+		node_count  = p.node_count,
+		root        = root,
+		had_error   = p.had_error,
+		error_token = p.error_token,
+		error_text  = p.error_text,
+	}
+	return result, !p.had_error
+}
+
+// Parses a `#insert` expression fragment (exactly one expression).
+parse_expr_fragment :: proc(arena: ^memory.Arena, source: string, token_list: lexer.Token_List) -> (ast: Ast, ok: bool) {
+	capacity := token_list.count * 2 + 16
+	raw_bytes, alloc_ok := memory.arena_allocate_bytes(arena, capacity * size_of(Ast_Node), align_of(Ast_Node))
+	if !alloc_ok do return Ast{}, false
+	nodes := ([^]Ast_Node)(raw_data(raw_bytes))[:capacity]
+	p := Parser{
+		arena      = arena,
+		source     = source,
+		tokens     = token_list.tokens,
+		cursor     = 0,
+		nodes      = nodes,
+		node_count = 1,
+	}
+	root := node_new(&p, .File, 0)
+	expr := parse_expression(&p, true)
+	skip_semicolons(&p)
+	if !p.had_error && peek_kind(&p) != .End_Of_File {
+		parser_fail(&p, "unexpected tokens after #insert expression")
+	}
+	p.nodes[root].a = expr
+	result := Ast{
+		source      = source,
+		tokens      = token_list.tokens,
+		nodes       = nodes[:p.node_count],
+		node_count  = p.node_count,
+		root        = root,
 		had_error   = p.had_error,
 		error_token = p.error_token,
 		error_text  = p.error_text,

@@ -61,6 +61,156 @@ selfhost_elf_symbols_check :: proc(bytes: []byte) -> bool {
 	return true
 }
 
+// Verifies a PE32+ Windows x86-64 executable emitted by `stage2 --target windows`:
+// checks DOS/PE32+ headers, `IMAGE_FILE_MACHINE_AMD64`, section alignments (`.text`,
+// `.rdata`, `.data`, `.idata`), Win64 entry stub calling `main` + `ExitProcess`,
+// matching on-disk ILT/IAT tables, and `kernel32.dll`/`ExitProcess` import.
+selfhost_pe32plus_check :: proc(bytes: []byte) -> bool {
+	if len(bytes) < 512 || bytes[0] != 'M' || bytes[1] != 'Z' {
+		fmt.eprintln("formula: selfhost PE32+ output is missing DOS MZ signature")
+		return false
+	}
+	pe_off := int(read_u32(bytes, 60))
+	if pe_off < 64 || pe_off + 24 + 240 > len(bytes) {
+		fmt.eprintln("formula: selfhost PE32+ e_lfanew is out of bounds")
+		return false
+	}
+	if bytes[pe_off] != 'P' || bytes[pe_off + 1] != 'E' || bytes[pe_off + 2] != 0 || bytes[pe_off + 3] != 0 {
+		fmt.eprintln("formula: selfhost PE32+ output is missing PE\\0\\0 signature")
+		return false
+	}
+	coff := pe_off + 4
+	if read_u16(bytes, coff + 0) != 0x8664 {
+		fmt.eprintln("formula: selfhost PE32+ machine is not IMAGE_FILE_MACHINE_AMD64 (0x8664)")
+		return false
+	}
+	section_count := int(read_u16(bytes, coff + 2))
+	opt_size := int(read_u16(bytes, coff + 16))
+	if section_count < 4 || opt_size != 240 {
+		fmt.eprintfln("formula: selfhost PE32+ expected >=4 sections and 240B optional header, got %d / %d", section_count, opt_size)
+		return false
+	}
+	opt := coff + 20
+	if read_u16(bytes, opt + 0) != 0x020B {
+		fmt.eprintln("formula: selfhost PE32+ optional header magic is not PE32+ (0x020B)")
+		return false
+	}
+	if read_u16(bytes, opt + 68) != 3 {
+		fmt.eprintln("formula: selfhost PE32+ subsystem is not IMAGE_SUBSYSTEM_WINDOWS_CUI (3)")
+		return false
+	}
+	if read_u32(bytes, opt + 108) != 16 {
+		fmt.eprintln("formula: selfhost PE32+ optional header does not expose 16 data directories")
+		return false
+	}
+	image_base := read_u64(bytes, opt + 24)
+	section_align := read_u32(bytes, opt + 32)
+	file_align := read_u32(bytes, opt + 36)
+	image_size := read_u32(bytes, opt + 56)
+	headers_size := read_u32(bytes, opt + 60)
+	entry_rva := read_u32(bytes, opt + 16)
+	if image_base % 0x10000 != 0 || section_align != 0x1000 || file_align != 0x200 || image_size % section_align != 0 {
+		fmt.eprintln("formula: selfhost PE32+ base or section/file alignment is invalid")
+		return false
+	}
+
+	table := opt + 240
+	if table + section_count * 40 > len(bytes) {
+		fmt.eprintln("formula: selfhost PE32+ section table runs past end of file")
+		return false
+	}
+	sections := make([]Efi_Section, section_count)
+	next_rva := (headers_size + section_align - 1) &~ (section_align - 1)
+	seen_text := false
+	seen_idata := false
+	for &sec, idx in sections {
+		at := table + idx * 40
+		sec = {
+			name      = strings.trim_right(string(bytes[at : at + 8]), "\x00"),
+			size      = read_u32(bytes, at + 8),
+			place     = read_u32(bytes, at + 12),
+			file_size = read_u32(bytes, at + 16),
+			file_at   = read_u32(bytes, at + 20),
+			flags     = read_u32(bytes, at + 36),
+		}
+		if sec.place != next_rva || sec.file_at % file_align != 0 || sec.file_size % file_align != 0 || sec.file_at + sec.file_size > len(bytes) || sec.file_size < sec.size {
+			fmt.eprintfln("formula: selfhost PE32+ section %q has malformed alignment or bounds", sec.name)
+			return false
+		}
+		if sec.name == ".text" {
+			seen_text = true
+			if (sec.flags & 0x20000000) == 0 {
+				fmt.eprintln("formula: selfhost PE32+ .text section is not executable")
+				return false
+			}
+		} else if sec.name == ".idata" {
+			seen_idata = true
+			if (sec.flags & 0xC0000000) != 0xC0000000 {
+				fmt.eprintln("formula: selfhost PE32+ .idata section is not readable and writable")
+				return false
+			}
+		}
+		next_rva = sec.place + ((sec.size + section_align - 1) &~ (section_align - 1))
+	}
+	if !seen_text || !seen_idata || next_rva != image_size {
+		fmt.eprintln("formula: selfhost PE32+ is missing .text/.idata or SizeOfImage mismatches sections")
+		return false
+	}
+
+	// Validate Data Directory 1 (Import Directory Table) and Data Directory 12 (IAT).
+	idt_rva := read_u32(bytes, opt + 112 + 8 * 1)
+	idt_size := read_u32(bytes, opt + 112 + 8 * 1 + 4)
+	iat_rva := read_u32(bytes, opt + 112 + 8 * 12)
+	iat_size := read_u32(bytes, opt + 112 + 8 * 12 + 4)
+	idt_file := efi_file_at(sections, idt_rva, idt_size)
+	iat_file := efi_file_at(sections, iat_rva, iat_size)
+	if idt_size < 40 || idt_size % 20 != 0 || idt_file < 0 || iat_size < 16 || iat_size % 8 != 0 || iat_file < 0 {
+		fmt.eprintln("formula: selfhost PE32+ Import Directory Table or IAT is malformed")
+		return false
+	}
+
+	// Validate Win64 entry stub bytes and its RIP-relative ExitProcess IAT call target.
+	entry_file := efi_file_at(sections, entry_rva, 32)
+	if entry_file < 0 || bytes[entry_file] != 0x31 || bytes[entry_file + 1] != 0xED || bytes[entry_file + 2] != 0x48 || bytes[entry_file + 0x0E] != 0xE8 || bytes[entry_file + 0x15] != 0xFF || bytes[entry_file + 0x16] != 0x15 {
+		fmt.eprintln("formula: selfhost PE32+ entry stub bytes are malformed")
+		return false
+	}
+	exit_disp := i32(read_u32(bytes, entry_file + 0x17))
+	exit_target_rva := entry_rva + 0x1B + int(exit_disp)
+	if exit_target_rva != iat_rva {
+		fmt.eprintfln("formula: selfhost PE32+ entry stub ExitProcess target RVA 0x%x != IAT RVA 0x%x", exit_target_rva, iat_rva)
+		return false
+	}
+
+	// Verify kernel32.dll -> ExitProcess import descriptor and ILT == IAT agreement.
+	ilt_rva := read_u32(bytes, idt_file + 0)
+	dll_rva := read_u32(bytes, idt_file + 12)
+	first_thunk := read_u32(bytes, idt_file + 16)
+	if first_thunk != iat_rva {
+		fmt.eprintln("formula: selfhost PE32+ import descriptor FirstThunk does not match IAT RVA")
+		return false
+	}
+	dll_file := efi_file_at(sections, dll_rva, 1)
+	dll_name, dll_ok := read_cstring(bytes, dll_file)
+	if !dll_ok || !strings.equal_fold(dll_name, "kernel32.dll") {
+		fmt.eprintfln("formula: selfhost PE32+ expected kernel32.dll import, got %q", dll_name)
+		return false
+	}
+	ilt_file := efi_file_at(sections, ilt_rva, 16)
+	if ilt_file < 0 || read_u64(bytes, ilt_file) != read_u64(bytes, iat_file) || read_u64(bytes, ilt_file + 8) != 0 || read_u64(bytes, iat_file + 8) != 0 {
+		fmt.eprintln("formula: selfhost PE32+ ILT and IAT entries disagree or lack null terminator")
+		return false
+	}
+	hint_rva := int(read_u64(bytes, ilt_file))
+	hint_file := efi_file_at(sections, hint_rva, 3)
+	sym_name, sym_ok := read_cstring(bytes, hint_file + 2)
+	if hint_file < 0 || hint_rva % 2 != 0 || !sym_ok || sym_name != "ExitProcess" {
+		fmt.eprintfln("formula: selfhost PE32+ expected ExitProcess import, got %q", sym_name)
+		return false
+	}
+	return true
+}
+
 // Three-stage self-hosting bootstrap verification:
 //   Stage 0 (C compiler: clang & chibicc) -> build/selfhost/stage1 (byte-identical)
 //   Stage 1 (stage1)                      -> build/selfhost/stage2
@@ -160,7 +310,7 @@ selfhost_test :: proc() -> bool {
 			source:          string,
 			expected_stdout: string,
 		}
-		positives := [15]Positive_Test{
+		positives := [17]Positive_Test{
 			{"arithmetic", "selfhost/tests/arithmetic.fm", ""},
 			{"features", "selfhost/tests/features.fm", ""},
 			{"stdlib_blake3", "selfhost/tests/stdlib_blake3.fm", "selfhost blake3 ok (crc=0xCBF43926)\n"},
@@ -176,6 +326,8 @@ selfhost_test :: proc() -> bool {
 			{"proc_groups_named_args", "selfhost/tests/proc_groups_named_args.fm", ""},
 			{"intrinsics_wave3", "selfhost/tests/intrinsics_wave3.fm", ""},
 			{"stdlib_modern", "selfhost/tests/stdlib_modern.fm", ""},
+			{"metaprog_insert_code", "selfhost/tests/metaprog_insert_code.fm", ""},
+			{"regalloc_loops", "selfhost/tests/regalloc_loops.fm", ""},
 		}
 		for pt in positives {
 			out_bin := fmt.tprintf("build/selfhost/tests/%s", pt.name)
@@ -193,7 +345,7 @@ selfhost_test :: proc() -> bool {
 		}
 
 		// 6. Negative error tests: stage2 must reject invalid code with non-zero exit & diagnostics.
-		negatives := [20]string{
+		negatives := [22]string{
 			"selfhost/tests/error_undeclared.fm",
 			"selfhost/tests/error_assert.fm",
 			"selfhost/tests/error_arity.fm",
@@ -214,6 +366,8 @@ selfhost_test :: proc() -> bool {
 			"selfhost/tests/error_missing_required_param.fm",
 			"selfhost/tests/error_named_arg_duplicate.fm",
 			"selfhost/tests/error_positional_after_named.fm",
+			"selfhost/tests/error_insert_syntax.fm",
+			"selfhost/tests/error_insert_non_string.fm",
 		}
 		for neg in negatives {
 			n_state, n_out := command_to_file({"build/selfhost/stage2", "check", neg}, "build/selfhost/tests/neg.log") or_return
@@ -224,7 +378,25 @@ selfhost_test :: proc() -> bool {
 			}
 		}
 
+		// 7. PE32+ Windows x86-64 target structural + determinism verification via `stage2 --target windows`.
+		pe_out_a := "build/selfhost/tests/regalloc_loops.exe"
+		pe_out_b := "build/selfhost/tests/regalloc_loops_b.exe"
+		pe_s1, pe_log1 := command_to_file({"build/selfhost/stage2", "build", "selfhost/tests/regalloc_loops.fm", "--target", "windows", "-o", pe_out_a}, "build/selfhost/tests/pe-a.log") or_return
+		pe_s2, pe_log2 := command_to_file({"build/selfhost/stage2", "build", "selfhost/tests/regalloc_loops.fm", "--target", "windows", "-o", pe_out_b}, "build/selfhost/tests/pe-b.log") or_return
+		if pe_s1.exit_code != 0 || pe_s2.exit_code != 0 {
+			fmt.eprintfln("formula: stage2 --target windows failed:\n%s\n%s", string(pe_log1), string(pe_log2))
+			return false
+		}
+		pe_bytes_a, pe_err_a := os.read_entire_file(pe_out_a, context.allocator)
+		pe_bytes_b, pe_err_b := os.read_entire_file(pe_out_b, context.allocator)
+		if pe_err_a != nil || pe_err_b != nil || string(pe_bytes_a) != string(pe_bytes_b) {
+			fmt.eprintln("formula: stage2 --target windows PE32+ output is missing or non-deterministic")
+			return false
+		}
+		selfhost_pe32plus_check(pe_bytes_a) or_return
+
 		fmt.printfln("selfhost: FIXED POINT VERIFIED (stage2 == stage3, %d bytes, sha256=%s)", len(s2_bytes), sha256_hex(s2_bytes))
+		fmt.printfln("selfhost: PE32+ VERIFIED (%d bytes, sha256=%s, kernel32.dll/ExitProcess)", len(pe_bytes_a), sha256_hex(pe_bytes_a))
 		fmt.printfln("selfhost: stage1=%dB (clang==chibicc), stage1->stage2=%.1fms, stage2->stage3=%.1fms, %d positive + %d negative tests passed",
 			len(stage1_files[.Clang]), d_s1_s2, d_s2_s3, len(positives), len(negatives))
 		return true
