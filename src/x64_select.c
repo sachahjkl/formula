@@ -2232,6 +2232,8 @@ bool generate(Arena *arena, Program *program) {
     if (release) call_counts_compute(program, arena);
     U32_Array calls = {0};
     U32_Array call_callers = {0};
+    U32_Array ref_callers = {0};
+    U32_Array ref_targets = {0};
     u64 *piece_places = ARENA_PUSH_ARRAY(arena, u64, GENERATE_BATCH);
     program->code_starts = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count + 1);
     program->code_ends = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count + 1);
@@ -2311,12 +2313,18 @@ bool generate(Arena *arena, Program *program) {
                 u32_array_push(program->lists, &program->code_references, e->references.items[k] - start + placed);
                 u32_array_push(program->lists, &program->code_references, section);
                 u32_array_push(program->lists, &program->code_references, offset);
+                if (section == SECTION_PROCEDURE) {
+                    u32_array_push(arena, &ref_callers, first + i);
+                    u32_array_push(arena, &ref_targets, offset);
+                }
             }
         }
     }
     if (result) {
         u32 proc_count = program->procedure_count;
-        u32 edge_count = call_callers.count;
+        u32 call_edge_count = call_callers.count;
+        u32 ref_edge_count = ref_callers.count;
+        u32 edge_count = call_edge_count + ref_edge_count;
         u32 *edge_counts = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
         for (u32 i = 0; i + 1 < calls.count; i += 2) {
             u32 at = calls.items[i];
@@ -2325,19 +2333,31 @@ bool generate(Arena *arena, Program *program) {
             u32 caller = call_callers.items[i >> 1];
             if (caller < proc_count && target < proc_count) edge_counts[caller]++;
         }
+        for (u32 r_idx = 0; r_idx < ref_edge_count; r_idx++) {
+            u32 caller = ref_callers.items[r_idx];
+            u32 target = ref_targets.items[r_idx];
+            if (caller < proc_count && target < proc_count) edge_counts[caller]++;
+        }
 
-        // Build per-procedure outgoing call adjacency (CSR) so foreign discovery
-        // only collects imports reachable from the root module, exports, or data
-        // tables instead of pulling dead platform-specific wrappers (such as
-        // `formula:windows` when `formula:os` compiles for Linux).
+        // Build per-procedure outgoing call and procedure-address adjacency (CSR)
+        // so foreign discovery only collects imports reachable from the root module,
+        // exports, or data tables instead of pulling dead platform-specific wrappers
+        // (such as `formula:windows` when `formula:os` compiles for Linux).
         u32 *edge_offsets = ARENA_PUSH_ARRAY(arena, u32, proc_count + 2);
         for (u32 p = 0; p < proc_count; p++) edge_offsets[p + 1] = edge_offsets[p] + edge_counts[p];
         u32 *edge_cursor = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
         for (u32 p = 0; p < proc_count; p++) edge_cursor[p] = edge_offsets[p];
         u32 *edge_targets = ARENA_PUSH_ARRAY(arena, u32, edge_count + 1);
-        for (u32 e_idx = 0; e_idx < edge_count; e_idx++) {
+        for (u32 e_idx = 0; e_idx < call_edge_count; e_idx++) {
             u32 caller = call_callers.items[e_idx];
             u32 target = calls.items[(e_idx << 1) + 1];
+            if (caller < proc_count && target < proc_count) {
+                edge_targets[edge_cursor[caller]++] = target;
+            }
+        }
+        for (u32 r_idx = 0; r_idx < ref_edge_count; r_idx++) {
+            u32 caller = ref_callers.items[r_idx];
+            u32 target = ref_targets.items[r_idx];
             if (caller < proc_count && target < proc_count) {
                 edge_targets[edge_cursor[caller]++] = target;
             }

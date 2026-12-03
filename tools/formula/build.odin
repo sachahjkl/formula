@@ -295,12 +295,26 @@ test :: proc(release: bool) -> bool {
 	}
 	cli_test() or_return
 	when ODIN_OS == .Windows {
-		return efi_test()
+		efi_test() or_return
+		windows_pe_test() or_return
+		visualiser_test() or_return
+		stdlib_os_test() or_return
+		selfhost_test() or_return
+		self_tool() or_return
+		return raylib_windows_test()
 	} else {
 		// The example of the first module builds with the translated tree of modus.
 		translate() or_return
 		examples_test() or_return
 		efi_test() or_return
+		modus_boot_test() or_return
+		windows_pe_test() or_return
+		visualiser_test() or_return
+		stdlib_os_test() or_return
+		selfhost_test() or_return
+		self_tool() or_return
+		raylib_test() or_return
+		modus_host_tests() or_return
 		module_run_test() or_return
 		elf_symbols_test() or_return
 		return docs_verify()
