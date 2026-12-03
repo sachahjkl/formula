@@ -255,17 +255,21 @@ Standard library packages (`formula:` / `library/`):
 
 Freestanding core (zero OS imports — pure `#run`, Linux, Windows, UEFI, Modus):
 
+- `formula:bytes`: [https://formula.modus.systems/ref/bytes.html](https://formula.modus.systems/ref/bytes.html)
 - `formula:canvas`: [https://formula.modus.systems/ref/canvas.html](https://formula.modus.systems/ref/canvas.html)
 - `formula:collections`: [https://formula.modus.systems/ref/collections.html](https://formula.modus.systems/ref/collections.html)
+- `formula:color`: [https://formula.modus.systems/ref/color.html](https://formula.modus.systems/ref/color.html)
+- `formula:handles`: [https://formula.modus.systems/ref/handles.html](https://formula.modus.systems/ref/handles.html)
 - `formula:hash`: [https://formula.modus.systems/ref/hash.html](https://formula.modus.systems/ref/hash.html)
 - `formula:math`: [https://formula.modus.systems/ref/math.html](https://formula.modus.systems/ref/math.html)
 - `formula:memory`: [https://formula.modus.systems/ref/memory.html](https://formula.modus.systems/ref/memory.html)
 - `formula:output`: [https://formula.modus.systems/ref/output.html](https://formula.modus.systems/ref/output.html)
 - `formula:path`: [https://formula.modus.systems/ref/path.html](https://formula.modus.systems/ref/path.html)
+- `formula:random`: [https://formula.modus.systems/ref/random.html](https://formula.modus.systems/ref/random.html)
 - `formula:sort`: [https://formula.modus.systems/ref/sort.html](https://formula.modus.systems/ref/sort.html)
 - `formula:strings`: [https://formula.modus.systems/ref/strings.html](https://formula.modus.systems/ref/strings.html)
+- `formula:temporal`: [https://formula.modus.systems/ref/temporal.html](https://formula.modus.systems/ref/temporal.html)
 - `formula:testing`: [https://formula.modus.systems/ref/testing.html](https://formula.modus.systems/ref/testing.html)
-- `formula:time`: [https://formula.modus.systems/ref/time.html](https://formula.modus.systems/ref/time.html)
 
 Executable & system formats:
 

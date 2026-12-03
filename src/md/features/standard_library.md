@@ -2,7 +2,15 @@
 
 ## Purpose
 
-The `formula:` collection (`library/`) gives Formula programs a self-contained, arena-oriented standard library that compiles with zero C library, zero garbage collector, and identical bytes across clang, chibicc, Linux, and Windows. It serves freestanding/Modus modules, hosted Linux and Windows tools, build programs, and the self-hosted Formula compiler from one codebase.
+The `formula:` collection (`library/`) gives Formula programs a self-contained, deeply data-oriented, arena-first standard library that compiles with zero C library, zero garbage collector, zero global mutable state, and byte-identical output across clang, chibicc, Linux, and Windows. It serves freestanding/Modus modules, hosted Linux and Windows tools, build programs, and the self-hosted Formula compiler from one codebase.
+
+## Design principles
+
+1. **Zero-is-initialization (ZII):** the zero value of every struct, handle, duration, interval, generator, cursor, and pool is valid or unambiguously empty/invalid.
+2. **Explicit memory ownership:** every allocation takes an explicit `^memory.Arena` (or OS virtual memory call in `formula:os`). Caller-buffer and zero-allocation slice paths come first whenever the output bound is known.
+3. **Zero global mutable state:** random generators, string interners, handle pools, and binary cursors live in explicit caller-owned values, keeping `#run` deterministic and multi-threaded code contention-free.
+4. **Non-conflatable domain types:** angles use `math.Turns` instead of raw floats; time separates `Duration`, `Monotonic_Instant`, `Instant`, `Plain_Date`, `Plain_Time`, `Plain_Date_Time`, `Utc_Offset`, and `Offset_Date_Time`; colors separate `Srgb8`, `Linear_Rgb`, `Oklab`, and `Oklch`; binary cursors require explicit endianness (`_le` / `_be`).
+5. **One mechanism per concept:** pre-1.0, obsolete shims are deleted rather than kept alongside better designs (`formula:temporal` replaces `formula:time`; turns-first trig replaces radians-first trig in `formula:math`).
 
 ## Layered architecture
 
@@ -13,14 +21,29 @@ Every Layer 1 module depends only on `base:builtin`, `base:intrinsics`, and lowe
 - **`formula:memory`** (`library/memory/`): fixed-buffer `Arena` allocator (`arena_make`, `arena_mark`, `arena_reset`, `arena_clear`, `arena_allocate`, `arena_allocate_bytes`, `arena_allocate_slice`, `arena_clone_bytes`, `arena_clone_string`), power-of-two alignment helpers (`align_forward`, `is_power_of_two`), and explicit byte slice primitives (`bytes_zero`, `bytes_fill`, `bytes_copy`, `bytes_equal`, `bytes_compare`).
 - **`formula:hash`** (`library/hash/`): deterministic 64-bit FNV-1a (`fnv1a_64`, `fnv1a_64_string`), IEEE CRC32 (`crc32`), and pure-Formula BLAKE3 (`blake3`, `blake3_string`, `blake3_hex`) verified against the official BLAKE3 test vectors.
 - **`formula:strings`** (`library/strings/`): FPU-free arena-backed `String_Builder`, decimal/signed/hex integer formatting, padding helpers (`builder_append_repeated`, `builder_append_padded_left`, `builder_append_padded_right`), integer parsing, prefix/suffix/index/contains/trim/split operations, UTF-8 rune decode/encode (`utf8_decode`, `utf8_encode`), and ASCII case helpers (`ascii_lower`, `ascii_upper`, `ascii_equal_fold`).
-- **`formula:collections`** (`library/collections/`): polymorphic arena-backed `Dynamic_Array($Element)` (append, pop, reserve, slice, clear), polymorphic open-addressing `Hash_Map($Key, $Value)` with linear probing and power-of-two growth, and a string-keyed `String_Interner` returning stable `u32` identifiers for compilers and symbol tables.
+- **`formula:collections`** (`library/collections/`): polymorphic arena-backed `Dynamic_Array($Element)` (append, pop, reserve, slice, clear), polymorphic open-addressing `Hash_Map($Key, $Value)` with linear probing and power-of-two growth, string-keyed `String_Interner` returning stable `u32` identifiers, power-of-two circular `Ring_Buffer($Element)`, and word-at-a-time `Bit_Array`.
 - **`formula:sort`** (`library/sort/`): deterministic polymorphic sorting (`sort_slice` using bottom-up / in-place heapsort + insertion sort for $O(n \log n)$ worst-case time and zero recursion/heap allocations) and binary search (`binary_search`).
-- **`formula:math`** (`library/math/`): integer/float clamping, min/max/abs, power-of-two rounding, bit counting (`leading_zeros`, `trailing_zeros`, `population_count`), fixed-angle / Taylor `sine` and `cosine`, `square_root`, and value types `Vector2`, `Vector3`, `Vector4`, and `Matrix4`.
+- **`formula:math`** (`library/math/`): turns-first trigonometry (`Turns :: distinct f64`, exact quarter-turn range reduction where cardinal angles produce exact `0.0`, `1.0`, and `-1.0`; `sine`, `cosine`, `sine_cosine`, `tangent`, `arc_tangent_2`, `wrap_turns`, `shortest_turn_delta`, `lerp_turns`, and explicit radian/degree boundary adapters), scalar interpolation (`lerp`, `remap`, `smooth_step`, `smoother_step`), bit counting (`leading_zeros`, `trailing_zeros`, `population_count`, `next_power_of_two`), geometric algebra rotors (`Rotor2`, `Rotor3`), column-major `Matrix4` (turns-based rotations, perspective, look-at, transpose), vectors (`Vector2`, `Vector3`, `Vector4`), and axis-aligned bounding boxes (`Aabb2`, `Aabb3`).
+- **`formula:temporal`** (`library/temporal/`): Temporal-grade, zero-allocation, ZII time and civil calendar arithmetic replacing `formula:time`: signed nanosecond `Duration`, strictly monotonic `Monotonic_Instant`, 128-bit Unix-epoch `Instant`, proleptic Gregorian `Plain_Date` (Howard Hinnant $O(1)$ civil/epoch-day conversion, ISO 8601 `Weekday` and `Iso_Week`, `Overflow_Policy` `.Reject`/`.Constrain` month/year arithmetic), `Plain_Time`, `Plain_Date_Time`, validated `Utc_Offset`, `Offset_Date_Time`, half-open `Date_Interval` and `Instant_Interval`, and zero-allocation / builder-backed RFC 3339 and ISO 8601 parsing and formatting.
+- **`formula:handles`** (`library/handles/`): ZII generational `Handle` (`index`, `generation`; zero value is invalid) and polymorphic dense-packed `Pool($Element)` backed by an explicit `memory.Arena` with $O(1)$ insert, swap-remove, ABA-safe lookup, generation wrap protection (never wrapping to zero), and contiguous `pool_values` slice iteration.
+- **`formula:random`** (`library/random/`): explicit-state deterministic PRNGs (`Splitmix64` seed expander and `Xoshiro256_Plus_Plus` `Generator`), Lemire's unbiased multiply-high bounded integer sampling (`next_bounded_u64`, `next_range_i64`), exact 53-bit unit floats (`next_unit_f64`), Fisher-Yates `shuffle_slice`, and RFC 9562 UUIDv7 generation and formatting (`uuid_v7_bytes`, `uuid_format`).
+- **`formula:color`** (`library/color/`): non-conflatable perceptual color spaces (`Srgb8`, `Linear_Rgb`, `Oklab`, and turns-hue `Oklch`), exact IEC 61966-2-1 sRGB transfer functions, Bjorn Ottosson's OKLab/OKLCH transforms with Newton-Raphson cube root, linear-light alpha `over` compositing, perceptual `lerp_oklab` and shortest-turn `lerp_oklch`, and WCAG relative luminance and contrast ratio.
+- **`formula:bytes`** (`library/bytes/`): zero-copy, bounds-checked, explicit-endian binary cursors (`Byte_Reader`, `Byte_Writer` with `u8`/`u16`/`u32`/`u64` little/big endian, byte slices, and unsigned LEB128 / signed zigzag varints) plus strict canonical RFC 4648 hexadecimal, Base64, and Base64URL encoders and decoders over caller buffers or an explicit `memory.Arena`.
 - **`formula:output`** (`library/output/`): semantic CLI output adapter (`Output_Style`: `Plain`, `Heading`, `Accent`, `Command`, `Muted`, `Location`, `Error`, `Success`; `Output_Format`: `Plain`, `Ansi`, `Runs`) writing to a `strings.String_Builder` with integer/float formatting (`write_int`, `write_uint`, `write_float`, `append_float`) and optionally recording `(offset, length, style)` `Style_Run` spans for rich terminals and Modus panes.
 - **`formula:path`** (`library/path/`): cross-platform POSIX `/` and Windows `\` path manipulation (`is_separator`, `is_absolute`, `base_name`, `parent`, `extension`, `stem`, `join`, `normalize`). Slicing helpers perform zero allocations; `join` and `normalize` allocate into an explicit `memory.Arena`.
-- **`formula:time`** (`library/time/`): freestanding nanosecond `Duration` arithmetic and unit conversions (`NANOSECOND`, `MICROSECOND`, `MILLISECOND`, `SECOND`, `MINUTE`, `HOUR`, `from_*`, `to_*`, `to_milliseconds_f64`, `to_seconds_f64`, `elapsed`, `duration_add`, `duration_subtract`).
 - **`formula:testing`** (`library/testing/`): freestanding unit test harness (`T`, `expect`, `expect_value`, `fail`, `fail_now`, `failed`) matching Modus `testing` assertions with zero heap allocations.
 - **`formula:canvas`** (`library/canvas/`): freestanding 32-bit BGRA pixel framebuffer (`Surface`, `Color`, `Rect`), filled/stroked geometry, alpha blending, and embedded 8x8 bitmap font rendering shared across Linux X11 and Windows GDI.
+
+### Planned Phase 2+ modules
+
+Tracked in `ROADMAP.md`, following the same zero-OS, arena-explicit, ZII conventions:
+
+- **`formula:json`**: zero-copy tape/DOM JSON parser and arena/builder writer with exact RFC 8259 string unescaping and strict UTF-8 validation.
+- **`formula:compress`**: pure-Formula LZ4 block and frame compression and decompression over caller slices.
+- **`formula:command_line`**: zero-allocation declarative flag and subcommand parser over `[]string` argument slices.
+- **`formula:utf8`**: SWAR and `#simd` accelerated UTF-8 validation, rune counting, and ASCII fast paths.
+- **`formula:io`**: pull/push byte stream adapters, buffered readers/writers, and fixed-buffer pipe helpers without virtual dispatch overhead.
+- **`formula:simd`**: portable `#simd` lane helpers, masked reductions, and branchless vector utilities built on `base:intrinsics`.
 
 ### Layer 2: Executable & system formats
 
@@ -64,4 +87,6 @@ The `formula` binary locates `library/` automatically with zero configuration:
 ## Refused forms
 
 - **Hidden global heap allocator.** Keeping arenas explicit means Layer 1 works identically in `#run`, kernels, bootloaders, and CLI tools with zero runtime startup code.
+- **Hidden global mutable state.** PRNG state, handle pools, and interners stay explicit values passed by pointer so `#run` remains pure and multi-threaded programs share no mutable globals.
+- **Radians-first trigonometry and conflated time/color scalars.** Raw `f64` angles lose exact quarter turns and invite degree/radian bugs; raw integer timestamps invite monotonic/wall-clock mixups; untyped RGB tuples invite sRGB/linear blending bugs. Explicit domain types prevent these errors at compile time.
 - **POSIX / libc emulation.** `formula:os` exposes only whole-file, standard-stream, clock, virtual-memory, and exit primitives with explicit errors, keeping platform boundaries thin and honest.

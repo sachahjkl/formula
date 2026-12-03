@@ -104,7 +104,7 @@
 
         import "formula:memory"
         import "formula:path"
-        import "formula:time"
+        import "formula:temporal"
 
         // run: check_pkg() == 1
         check_pkg :: proc() -> int {
@@ -112,7 +112,7 @@
           arena := memory.arena_make(backing[:])
           joined, ok := path.join(&arena, "a/b", "main.fm")
           if !ok || joined != "a/b/main.fm" do return 0
-          if time.to_milliseconds(time.SECOND) != 1000 do return 0
+          if temporal.to_milliseconds(temporal.SECOND) != 1000 do return 0
           return 1
         }
         EOF

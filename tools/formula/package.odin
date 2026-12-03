@@ -161,7 +161,7 @@ import "formula:memory"
 import "formula:output"
 import "formula:path"
 import "formula:strings"
-import "formula:time"
+import "formula:temporal"
 
 // run: verify() == 1
 verify :: proc() -> int {
@@ -170,8 +170,8 @@ verify :: proc() -> int {
 	joined, ok := path.join(&arena, "a/b", "main.fm")
 	if !ok || joined != "a/b/main.fm" do return 0
 	if path.extension(joined) != ".fm" do return 0
-	d := time.elapsed(100, 100 + 5 * i64(time.MILLISECOND))
-	if time.to_milliseconds(d) != 5 do return 0
+	elapsed := temporal.monotonic_elapsed(temporal.Monotonic_Instant(100), temporal.Monotonic_Instant(100 + 5 * i64(temporal.MILLISECOND)))
+	if temporal.to_milliseconds(elapsed) != 5 do return 0
 	builder := strings.builder_make(&arena)
 	if !output.append_float(&builder, 1.25, 2) do return 0
 	if strings.builder_to_string(&builder) != "1.25" do return 0
