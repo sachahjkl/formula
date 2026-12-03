@@ -588,16 +588,22 @@ static bool lex_text(Token_Sink *sink, Source *source, u32 i, u32 stop, u32 coun
             break;
         case '+':
             if (text[i + 1] == '=') { kind = TOKEN_PLUS_EQUAL; i += 2; }
+            else if (text[i + 1] == '|') { kind = TOKEN_PLUS_BAR; i += 2; }
+            else if (text[i + 1] == '?') { kind = TOKEN_PLUS_QUESTION; i += 2; }
             else { kind = TOKEN_PLUS; i++; }
             break;
         case '-':
             if (text[i + 1] == '>') { kind = TOKEN_ARROW; i += 2; }
             else if (text[i + 1] == '-' && text[i + 2] == '-') { kind = TOKEN_UNDEFINED; i += 3; }
             else if (text[i + 1] == '=') { kind = TOKEN_MINUS_EQUAL; i += 2; }
+            else if (text[i + 1] == '|') { kind = TOKEN_MINUS_BAR; i += 2; }
+            else if (text[i + 1] == '?') { kind = TOKEN_MINUS_QUESTION; i += 2; }
             else { kind = TOKEN_MINUS; i++; }
             break;
         case '*':
             if (text[i + 1] == '=') { kind = TOKEN_STAR_EQUAL; i += 2; }
+            else if (text[i + 1] == '|') { kind = TOKEN_STAR_BAR; i += 2; }
+            else if (text[i + 1] == '?') { kind = TOKEN_STAR_QUESTION; i += 2; }
             else { kind = TOKEN_STAR; i++; }
             break;
         case '/':

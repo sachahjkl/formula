@@ -1,6 +1,6 @@
 # Constructs over intrinsics
 
-Status: **Decided by the owner on 2026-12-01, not implemented.** The decisions:
+Status: **Core constructs implemented (2026-12-03).** Implemented: `^volatile T` and `[^]volatile T`, `Atomic(T)` prelude polymorphic record (default `.Seq_Cst`, `.load`/`.store`/`.add`/`.sub`/`.and`/`.or`/`.xor`/`.nand`/`.exchange`/`.compare_exchange`, and atomic `=`/`+=`/`-=`/`&=`/`|=`/`~=`), saturating (`+|`, `-|`, `*|`) and checked (`+?`, `-?`, `*?`) integer operators, `bit_set` `.first` and `.last`, `#secure x = {}`, big-endian prelude types (`u16be`..`i64be`) with bounds-checked `read(bytes, T)`/`write(bytes, value)`, `#simd[N]T` comparisons (`#simd[N]bool`), `select`, `reduce`, horizontal `min`/`max`, `bits(mask)`, vector saturating operators, and `for #simd` contract checking (`#reduce`, `#no_vectorize`). Remaining later layers: element-wise slice ops, `#soa` vector loops, and `#simd[auto]`. The decisions:
 
 1. The contract loop is `for #simd`: the promise is on one loop, at its place, not on a whole procedure.
 2. `Atomic(T)` is a polymorphic record of the prelude. The compiler knows the type only to lower its accesses; the type system gets no special case.

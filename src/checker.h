@@ -99,6 +99,7 @@ typedef struct Checker {
     u32 target_first;   // the first target of the body that is checked: a body inside another one keeps the targets below
     u32 defer_depth;
     u32 push_depth;     // the push_context blocks around the code that is checked
+    u32 simd_loop_depth;// nested for #simd contract loops
     bool bounds_off;    // #no_bounds_check holds: no index check reads the context
 
     // For each procedure: its body is checked.

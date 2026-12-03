@@ -1363,6 +1363,20 @@ u32 instantiate_record(Checker *c, u32 call, u32 entity) {
             // A speculation made no type of the shared table: no instance names it.
             if (!c->speculative) instance_add(c, entity, words, word_count, result);
             check_record_instance(c, struct_node, result);
+            if (s->prelude_module != 0 && s->file_modules[file_of_node(s, struct_node)] == s->prelude_module &&
+                text_equal(e->names[entity], TEXT("Atomic")) && types->field_counts[result] == 1) {
+                u32 inner = types->field_types[types->field_firsts[result]];
+                Type_Kind ik = (Type_Kind)types->kinds[inner];
+                u64 isize = types->sizes[inner];
+                bool valid_atomic = (ik == KIND_INTEGER || ik == KIND_BOOLEAN || ik == KIND_ENUM || ik == KIND_POINTER ||
+                                     ik == KIND_MULTI_POINTER || ik == KIND_RAWPTR || ik == KIND_BIT_SET) &&
+                                    (isize == 1 || isize == 2 || isize == 4 || isize == 8);
+                if (!valid_atomic) {
+                    error_with_type(c, call, "Atomic(T) takes a 1, 2, 4 or 8 byte integer, boolean, enum, pointer or bit_set, not", inner);
+                } else {
+                    types->flags[result] |= TYPE_FLAG_ATOMIC;
+                }
+            }
             c->current_file = call_file;
             bindings_leave(c, saved);
             scratch_end(scratch);

@@ -95,7 +95,8 @@ Imports bind directories or collections:
 - Primitive types: `bool`, `u8`, `u16`, `u32`, `u64`, `u128`, `i8`, `i16`, `i32`, `i64`, `i128`, `int`, `uint`, `uintptr`, `f32`, `f64`, `string`, `rawptr`, `typeid`.
 - SIMD vectors: `#simd[N]T` (16-byte SSE2 vectors such as `#simd[4]u32`, `#simd[4]f32`, `#simd[2]f64`).
 - Arrays and slices: fixed `[N]T`, length-inferred `[?]T{...}`, enumerated `[Enum]T`, slice `[]T`, slicing `a[lo:hi]`.
-- Pointers: single pointer `^T`, multi-pointer `[^]T` (supports indexing `p[i]`), `^volatile T`.
+- Pointers: single pointer `^T`, multi-pointer `[^]T` (supports indexing `p[i]`), `^volatile T`, and `[^]volatile T` (volatile accesses survive `--release`; stripping `volatile` requires an explicit `cast`).
+- Constructs over intrinsics: `Atomic(T)` prelude record (`.load`, `.store`, `.add`, `.sub`, `.and`, `.or`, `.xor`, `.exchange`, `.compare_exchange`, and atomic `=`/`+=`/`-=`/`&=`/`|=`/`~=`, `.Seq_Cst` by default), saturating (`+|`, `-|`, `*|`) and checked (`+?`, `-?`, `*?`, returning `(T, bool)` for `or_return`/`or_else`), `bit_set` `.first`/`.last`, `#secure x = {}` non-elidable zero store, bounds-checked endian `read(bytes, T)`/`write(bytes, value)` with `u16le`..`i64be`, vector comparisons/`select`/`reduce`/`min`/`max`/`bits`, and `for #simd` contract loops (`#reduce`, `#no_vectorize`).
 - Structs, `using`, unions, enums, bit sets, distinct types:
   - Named `struct` declarations have nominal identity; unnamed `struct { ... }` types share canonical structural identity.
   - `using field: Inner` promotes fields of `Inner` into the outer struct.

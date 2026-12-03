@@ -510,6 +510,7 @@ static void integer_range_note(Checker *c, u32 type) {
 }
 
 static bool assignable(Checker *c, Operand operand, u32 type);
+static u32 results_type(Checker *c, const u32 *results, u32 count);
 
 u32 variable_type_default(Checker *c, u32 node, u32 type) {
     Source *s = c->source;
@@ -614,11 +615,18 @@ bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *pl
         Type_Kind from = (Type_Kind)types->kinds[operand->type];
         Type_Kind to = (Type_Kind)types->kinds[type];
         // The implicit conversions of Odin: a pointer to rawptr, a pointer and a
-        // multi-pointer of one element to each other.
-        bool implicit = (from == KIND_POINTER && to == KIND_RAWPTR) ||
-                        (from == KIND_POINTER && to == KIND_MULTI_POINTER && types->elements[operand->type] == types->elements[type]) ||
-                        (from == KIND_MULTI_POINTER && to == KIND_POINTER && types->elements[operand->type] == types->elements[type]) ||
-                        (from == KIND_MULTI_POINTER && to == KIND_RAWPTR);
+        // multi-pointer of one element to each other. Adding volatile is implicit;
+        // stripping volatile requires an explicit cast or transmute.
+        bool drops_volatile = ((types->flags[operand->type] & TYPE_FLAG_VOLATILE) != 0) &&
+                              ((types->flags[type] & TYPE_FLAG_VOLATILE) == 0);
+        bool same_element = types->elements[operand->type] == types->elements[type];
+        bool implicit = !drops_volatile && (
+                        (from == KIND_POINTER && to == KIND_RAWPTR) ||
+                        (from == KIND_POINTER && to == KIND_POINTER && same_element) ||
+                        (from == KIND_MULTI_POINTER && to == KIND_MULTI_POINTER && same_element) ||
+                        (from == KIND_POINTER && to == KIND_MULTI_POINTER && same_element) ||
+                        (from == KIND_MULTI_POINTER && to == KIND_POINTER && same_element) ||
+                        (from == KIND_MULTI_POINTER && to == KIND_RAWPTR));
         // Two procedure types that differ only in names and default values.
         if (from == KIND_PROCEDURE && to == KIND_PROCEDURE && types->field_counts[operand->type] == types->field_counts[type] &&
             types->result_counts[operand->type] == types->result_counts[type] && types->call_forms[operand->type] == types->call_forms[type] &&
@@ -841,8 +849,9 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
     bool comparison = is_comparison(op);
     bool shift = op == TOKEN_SHIFT_LEFT || op == TOKEN_SHIFT_RIGHT;
     bool logical = op == TOKEN_AND_AND || op == TOKEN_OR_OR;
+    bool checked_op = op == TOKEN_PLUS_QUESTION || op == TOKEN_MINUS_QUESTION || op == TOKEN_STAR_QUESTION;
     // An untyped operand takes the expected type through an arithmetic operator.
-    u32 hint = comparison || logical ? TYPE_INVALID : expected;
+    u32 hint = comparison || logical || checked_op ? TYPE_INVALID : expected;
     bool membership = op == TOKEN_IN || op == TOKEN_NOT_IN;
     Operand left;
     Operand right;
@@ -888,12 +897,19 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
         u32 element = types->elements[type];
         bool is_integer = type_is_integer(types, element);
         bool numeric = op == TOKEN_PLUS || op == TOKEN_MINUS || op == TOKEN_STAR || op == TOKEN_SLASH;
+        bool saturating = op == TOKEN_PLUS_BAR || op == TOKEN_MINUS_BAR || op == TOKEN_STAR_BAR;
         bool integer_only = op == TOKEN_PERCENT || op == TOKEN_PERCENT_PERCENT || op == TOKEN_AND || op == TOKEN_OR || op == TOKEN_TILDE ||
-                            op == TOKEN_AND_NOT || shift;
+                            op == TOKEN_AND_NOT || shift || saturating;
         if (left.type != right.type) {
             error_with_type(c, node, "an operator on vectors takes two vectors of one type, and the left one is", left.type);
         } else if (comparison) {
-            error_at(c, node, "vectors compare lane by lane with simd_lanes_eq and its neighbours");
+            if (!is_integer && !type_is_float(types, element) && !type_is_boolean(types, element)) {
+                error_with_type(c, node, "this comparison does not take vectors of the type", type);
+            } else if (type_is_boolean(types, element) && op != TOKEN_EQUAL_EQUAL && op != TOKEN_NOT_EQUAL) {
+                error_with_type(c, node, "this comparison does not take boolean vectors", type);
+            } else {
+                result = value_operand(type_simd(types, TYPE_BOOL, types->counts[type]));
+            }
         } else if (!(numeric && (is_integer || type_is_float(types, element))) && !(integer_only && is_integer)) {
             error_with_type(c, node, "this operator does not take vectors of the type", type);
         } else {
@@ -1055,6 +1071,47 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
                 memcpy(bytes, x.bytes, x.count);
                 memcpy(bytes + x.count, y.bytes, y.count);
                 result = constant_operand(type, constant_string(c, (Text){bytes, x.count + y.count}));
+            }
+        } else if (op == TOKEN_PLUS_BAR || op == TOKEN_MINUS_BAR || op == TOKEN_STAR_BAR ||
+                   op == TOKEN_PLUS_QUESTION || op == TOKEN_MINUS_QUESTION || op == TOKEN_STAR_QUESTION) {
+            bool is_checked = op == TOKEN_PLUS_QUESTION || op == TOKEN_MINUS_QUESTION || op == TOKEN_STAR_QUESTION;
+            if (!type_is_integer(types, type)) {
+                error_with_type(c, node, "saturating and checked operators take integers, not", type);
+            } else {
+                if (type_is_untyped(types, type)) {
+                    u32 to = type_default(types, type);
+                    convert_to(c, left_node, &left, to, "the operand");
+                    convert_to(c, right_node, &right, to, "the operand");
+                    type = to;
+                }
+                if (types->sizes[type] > 8) {
+                    error_with_type(c, node, "saturating and checked operators take integers up to 64 bits, not", type);
+                } else if (is_checked) {
+                    u32 pair_fields[2] = {type, TYPE_BOOL};
+                    u32 proc_t = results_type(c, pair_fields, 2);
+                    result = value_operand(type_tuple(types, types->field_firsts[proc_t], 2));
+                } else if (both_constant && k->kinds[left.constant] == CONSTANT_INTEGER) {
+                    u32 bits = (u32)types->sizes[type] * 8;
+                    bool is_signed = type_is_signed(types, type);
+                    Int128 a = k->integers[left.constant];
+                    Int128 b = k->integers[right.constant];
+                    Int128 lo = is_signed ? int128_negate(int128_shift_left(int128_from_u64(1), bits - 1)) : int128_from_u64(0);
+                    Int128 hi = is_signed ? int128_subtract(int128_shift_left(int128_from_u64(1), bits - 1), int128_from_u64(1))
+                                          : int128_truncate(int128_from_i64(-1), bits, false);
+                    Int128 exact = op == TOKEN_PLUS_BAR ? int128_add(a, b) : op == TOKEN_MINUS_BAR ? int128_subtract(a, b) : int128_multiply(a, b);
+                    Int128 clamped = exact;
+                    if (!is_signed) {
+                        if (op == TOKEN_MINUS_BAR && int128_compare(a, b, false) < 0) clamped = lo;
+                        else if (int128_compare(exact, hi, false) > 0) clamped = hi;
+                        else if (bits == 64 && exact.high != 0) clamped = hi;
+                    } else {
+                        if (int128_compare(exact, lo, true) < 0) clamped = lo;
+                        else if (int128_compare(exact, hi, true) > 0) clamped = hi;
+                    }
+                    result = constant_operand(type, constant_integer(c, clamped));
+                } else {
+                    result = value_operand(type);
+                }
             }
         } else {
             bool set_arithmetic = kind == KIND_BIT_SET && (op == TOKEN_PLUS || op == TOKEN_MINUS);
@@ -2202,6 +2259,14 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
                     if (builtin == BUILTIN_MAX ? order > 0 : order < 0) v = types->field_values[first + m];
                 }
                 result = constant_operand(operand.type, constant_integer(c, v));
+            } else if (operand.mode != MODE_TYPE && types->kinds[operand.type] == KIND_SIMD) {
+                // min(v) / max(v) on a vector: horizontal minimum or maximum lane.
+                u32 element = types->elements[operand.type];
+                if (!type_is_numeric(types, element)) {
+                    error_with_type(c, items[0], "min and max on a vector take numeric lanes, not", operand.type);
+                } else {
+                    result = value_operand(element);
+                }
             } else if (operand.mode != MODE_TYPE || !type_is_integer(types, operand.type)) {
                 error_at(c, items[0], "min and max of one argument take an integer type or an enumeration");
             } else {
@@ -2398,6 +2463,126 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
         }
         break;
     }
+    case BUILTIN_READ: {
+        // read(bytes, T) -> T: bounds-checked unaligned read honoring endianness of T.
+        if (count != 2) {
+            error_at(c, node, "read takes a byte slice or array and a type");
+        } else {
+            Operand bytes = check_expression(c, items[0], TYPE_INVALID);
+            u32 target = check_type(c, items[1]);
+            if (bytes.mode != MODE_INVALID && target != TYPE_INVALID) {
+                u32 bt = bytes.type;
+                if (types->kinds[bt] == KIND_POINTER && types->kinds[types->elements[bt]] == KIND_ARRAY) bt = types->elements[bt];
+                Type_Kind bk = (Type_Kind)types->kinds[bt];
+                bool valid_bytes = bk == KIND_STRING || ((bk == KIND_SLICE || bk == KIND_ARRAY) && types->elements[bt] == TYPE_U8);
+                Type_Kind tk = (Type_Kind)types->kinds[target];
+                bool valid_target = (tk == KIND_INTEGER || tk == KIND_FLOAT || tk == KIND_BOOLEAN) &&
+                                    (types->sizes[target] == 1 || types->sizes[target] == 2 || types->sizes[target] == 4 || types->sizes[target] == 8);
+                if (!valid_bytes) error_with_type(c, items[0], "read takes []u8, string or [N]u8, not", bytes.type);
+                else if (!valid_target) error_with_type(c, items[1], "read takes a 1, 2, 4 or 8 byte integer, float or bool type, not", target);
+                else result = value_operand(target);
+            }
+        }
+        break;
+    }
+    case BUILTIN_WRITE: {
+        // write(bytes, value): bounds-checked unaligned write honoring endianness of value.
+        if (count != 2) {
+            error_at(c, node, "write takes a byte slice or array and a value");
+        } else {
+            Operand bytes = check_expression(c, items[0], TYPE_INVALID);
+            Operand val = check_expression(c, items[1], TYPE_INVALID);
+            if (bytes.mode != MODE_INVALID && val.mode != MODE_INVALID) {
+                if (type_is_untyped(types, val.type)) convert_to(c, items[1], &val, type_default(types, val.type), "the value");
+                u32 bt = bytes.type;
+                if (types->kinds[bt] == KIND_POINTER && types->kinds[types->elements[bt]] == KIND_ARRAY) bt = types->elements[bt];
+                Type_Kind bk = (Type_Kind)types->kinds[bt];
+                bool valid_bytes = (bk == KIND_SLICE && types->elements[bt] == TYPE_U8) ||
+                                   (bk == KIND_ARRAY && types->elements[bt] == TYPE_U8 && (bytes.mode == MODE_VARIABLE || types->kinds[bytes.type] == KIND_POINTER));
+                Type_Kind vk = (Type_Kind)types->kinds[val.type];
+                bool valid_val = (vk == KIND_INTEGER || vk == KIND_FLOAT || vk == KIND_BOOLEAN) &&
+                                 (types->sizes[val.type] == 1 || types->sizes[val.type] == 2 || types->sizes[val.type] == 4 || types->sizes[val.type] == 8);
+                if (!valid_bytes) error_with_type(c, items[0], "write takes []u8 or a mutable [N]u8, not", bytes.type);
+                else if (!valid_val) error_with_type(c, items[1], "write takes a 1, 2, 4 or 8 byte integer, float or bool value, not", val.type);
+                else result = (Operand){MODE_NO_VALUE, TYPE_VOID, 0};
+            }
+        }
+        break;
+    }
+    case BUILTIN_SELECT: {
+        // select(mask, a, b) -> #simd[N]T
+        if (count != 3) {
+            error_at(c, node, "select takes a mask vector and two vectors");
+        } else {
+            Operand mask = check_expression(c, items[0], TYPE_INVALID);
+            Operand a = check_expression(c, items[1], expected);
+            Operand b = check_expression(c, items[2], a.mode != MODE_INVALID ? a.type : expected);
+            if (a.mode != MODE_INVALID && b.mode != MODE_INVALID && types->kinds[a.type] == KIND_SIMD && types->kinds[b.type] != KIND_SIMD && type_is_untyped(types, b.type)) {
+                convert_to(c, items[2], &b, a.type, "the vector has the type");
+            }
+            if (a.mode != MODE_INVALID && b.mode != MODE_INVALID && types->kinds[b.type] == KIND_SIMD && types->kinds[a.type] != KIND_SIMD && type_is_untyped(types, a.type)) {
+                convert_to(c, items[1], &a, b.type, "the vector has the type");
+            }
+            if (mask.mode != MODE_INVALID && a.mode != MODE_INVALID && b.mode != MODE_INVALID) {
+                u32 mt = mask.type;
+                u32 at = a.type;
+                if (types->kinds[at] != KIND_SIMD || a.type != b.type) {
+                    error_at(c, node, "select takes two vectors of the same type");
+                } else if (types->kinds[mt] != KIND_SIMD || types->counts[mt] != types->counts[at] ||
+                           (!type_is_boolean(types, types->elements[mt]) && !type_is_integer(types, types->elements[mt]))) {
+                    error_with_type(c, items[0], "select mask must be a boolean or integer vector with the same lane count, not", mt);
+                } else {
+                    result = value_operand(at);
+                }
+            }
+        }
+        break;
+    }
+    case BUILTIN_REDUCE: {
+        // reduce(op, v) -> T
+        if (count != 2 || s->node_kinds[items[0]] != NODE_UNARY || s->node_a[items[0]] != 0) {
+            error_at(c, node, "reduce takes an operator (+, *, &, |, ~) and a vector");
+        } else {
+            Token_Kind rop = (Token_Kind)s->token_kinds[s->node_tokens[items[0]]];
+            Operand v = check_expression(c, items[1], TYPE_INVALID);
+            if (v.mode != MODE_INVALID) {
+                if (types->kinds[v.type] != KIND_SIMD) {
+                    error_with_type(c, items[1], "reduce takes a vector, not", v.type);
+                } else {
+                    u32 element = types->elements[v.type];
+                    bool bitwise = rop == TOKEN_AND || rop == TOKEN_OR || rop == TOKEN_TILDE;
+                    if (bitwise && !type_is_integer(types, element) && !type_is_boolean(types, element)) {
+                        error_with_type(c, items[1], "bitwise reduce takes an integer or boolean vector, not", v.type);
+                    } else if (!bitwise && !type_is_numeric(types, element)) {
+                        error_with_type(c, items[1], "arithmetic reduce takes a numeric vector, not", v.type);
+                    } else {
+                        result = value_operand(element);
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case BUILTIN_BITS: {
+        // bits(mask) -> bit_set[0..<N]
+        if (count != 1) {
+            error_at(c, node, "bits takes one mask vector");
+        } else {
+            Operand mask = check_expression(c, items[0], TYPE_INVALID);
+            if (mask.mode != MODE_INVALID) {
+                u32 mt = mask.type;
+                if (types->kinds[mt] != KIND_SIMD || types->counts[mt] == 0 || types->counts[mt] > 64 ||
+                    (!type_is_boolean(types, types->elements[mt]) && !type_is_integer(types, types->elements[mt]))) {
+                    error_with_type(c, items[0], "bits takes a boolean or integer vector of 1 to 64 lanes, not", mt);
+                } else {
+                    u64 lanes = types->counts[mt];
+                    u32 backing = lanes <= 8 ? TYPE_U8 : lanes <= 16 ? TYPE_U16 : lanes <= 32 ? TYPE_U32 : TYPE_U64;
+                    result = value_operand(type_bit_set(types, TYPE_INT, backing, 0, lanes));
+                }
+            }
+        }
+        break;
+    }
     default:
         error_at(c, node, "this built-in procedure comes with a later layer of the compiler");
         break;
@@ -2431,10 +2616,16 @@ static bool assignable(Checker *c, Operand operand, u32 type) {
         }
     } else {
         Type_Kind from = (Type_Kind)types->kinds[operand.type];
-        result = (from == KIND_POINTER && to == KIND_RAWPTR) ||
-                 (from == KIND_POINTER && to == KIND_MULTI_POINTER && types->elements[operand.type] == types->elements[type]) ||
-                 (from == KIND_MULTI_POINTER && to == KIND_POINTER && types->elements[operand.type] == types->elements[type]) ||
-                 (from == KIND_MULTI_POINTER && to == KIND_RAWPTR);
+        bool drops_volatile = ((types->flags[operand.type] & TYPE_FLAG_VOLATILE) != 0) &&
+                              ((types->flags[type] & TYPE_FLAG_VOLATILE) == 0);
+        bool same_element = types->elements[operand.type] == types->elements[type];
+        result = !drops_volatile && (
+                 (from == KIND_POINTER && to == KIND_RAWPTR) ||
+                 (from == KIND_POINTER && to == KIND_POINTER && same_element) ||
+                 (from == KIND_MULTI_POINTER && to == KIND_MULTI_POINTER && same_element) ||
+                 (from == KIND_POINTER && to == KIND_MULTI_POINTER && same_element) ||
+                 (from == KIND_MULTI_POINTER && to == KIND_POINTER && same_element) ||
+                 (from == KIND_MULTI_POINTER && to == KIND_RAWPTR));
         for (u32 i = 0; to == KIND_UNION && i < types->field_counts[type]; i++) {
             if (types->field_types[types->field_firsts[type] + i] == operand.type) result = true;
         }
@@ -2509,6 +2700,62 @@ static u32 group_choose(Checker *c, u32 call, u32 group) {
     return result;
 }
 
+static Operand check_atomic_method(Checker *c, u32 node, u32 callee_node, Builtin builtin, u32 inner) {
+    Source *s = c->source;
+    u32 arguments = s->node_b[node];
+    u32 count = list_count(s, arguments);
+    u32 *items = list_items(s, arguments);
+    Operand result = invalid();
+    switch (builtin) {
+    case BUILTIN_ATOMIC_LOAD:
+        if (count > 1) {
+            error_at(c, node, "Atomic.load takes at most one argument: an optional memory order");
+        } else {
+            atomic_orders(c, items, 0, count);
+            result = value_operand(inner);
+        }
+        break;
+    case BUILTIN_ATOMIC_STORE:
+    case BUILTIN_ATOMIC_ADD:
+    case BUILTIN_ATOMIC_SUBTRACT:
+    case BUILTIN_ATOMIC_AND:
+    case BUILTIN_ATOMIC_OR:
+    case BUILTIN_ATOMIC_XOR:
+    case BUILTIN_ATOMIC_NAND:
+    case BUILTIN_ATOMIC_EXCHANGE: {
+        if (count < 1 || count > 2) {
+            error_at(c, node, "this Atomic operation takes a value and an optional memory order");
+        } else {
+            check_value_of_type(c, items[0], inner, "the value has the type");
+            atomic_orders(c, items, 1, count);
+            bool stores = builtin == BUILTIN_ATOMIC_STORE;
+            bool arithmetic = builtin != BUILTIN_ATOMIC_EXCHANGE && !stores;
+            if (arithmetic && c->types->kinds[inner] != KIND_INTEGER) {
+                error_with_type(c, node, "this Atomic operation takes an integer Atomic(T), not", inner);
+            } else {
+                result = stores ? (Operand){MODE_NO_VALUE, TYPE_VOID, 0} : value_operand(inner);
+            }
+        }
+        break;
+    }
+    case BUILTIN_ATOMIC_CAS: {
+        if (count < 2 || count > 4) {
+            error_at(c, node, "Atomic.compare_exchange takes expected, desired and up to two optional memory orders");
+        } else {
+            check_value_of_type(c, items[0], inner, "the expected value has the type");
+            check_value_of_type(c, items[1], inner, "the new value has the type");
+            atomic_orders(c, items, 2, count);
+            u32 results[2] = {inner, TYPE_BOOL};
+            c->program->node_types[callee_node] = results_type(c, results, 2);
+            result = value_operand(type_tuple(c->types, c->types->field_firsts[c->program->node_types[callee_node]], 2));
+        }
+        break;
+    }
+    default: break;
+    }
+    return result;
+}
+
 static Operand check_call(Checker *c, u32 node, u32 expected) {
     Source *s = c->source;
     Types *types = c->types;
@@ -2548,8 +2795,12 @@ static Operand check_call(Checker *c, u32 node, u32 expected) {
             context_call(c, instance, node);
         }
     } else if (callee.mode == MODE_BUILTIN) {
-        u32 entity = c->program->node_entities[callee_node];
-        result = check_builtin(c, node, (Builtin)e->procedures[entity], expected);
+        if (s->node_kinds[callee_node] == NODE_SELECTOR && c->program->node_entities[callee_node] == 0) {
+            result = check_atomic_method(c, node, callee_node, (Builtin)callee.constant, callee.type);
+        } else {
+            u32 entity = c->program->node_entities[callee_node];
+            result = check_builtin(c, node, (Builtin)e->procedures[entity], expected);
+        }
     } else if (callee.mode == MODE_TYPE) {
         if (count != 1 || s->node_kinds[items[0]] == NODE_FIELD_VALUE) error_at(c, node, "a conversion takes one value");
         else result = check_conversion(c, node, callee.type, items[0], false);

@@ -22,6 +22,12 @@
     X(PLUS, "'+'") \
     X(MINUS, "'-'") \
     X(STAR, "'*'") \
+    X(PLUS_BAR, "'+|'") \
+    X(MINUS_BAR, "'-|'") \
+    X(STAR_BAR, "'*|'") \
+    X(PLUS_QUESTION, "'+?'") \
+    X(MINUS_QUESTION, "'-?'") \
+    X(STAR_QUESTION, "'*?'") \
     X(SLASH, "'/'") \
     X(PERCENT, "'%'") \
     X(PERCENT_PERCENT, "'%%'") \

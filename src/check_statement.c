@@ -253,45 +253,57 @@ static void check_assign(Checker *c, u32 node) {
             Operand left;
             if (check_target(c, target, &left) && left.type != TYPE_INVALID) {
                 Token_Kind binary = compound_operator(op);
-                bool shift = binary == TOKEN_SHIFT_LEFT || binary == TOKEN_SHIFT_RIGHT;
-                bool logical = binary == TOKEN_AND_AND || binary == TOKEN_OR_OR;
-                Operand right = shift ? check_expression(c, value, TYPE_INVALID)
-                              : check_value_of_type(c, value, left.type, "the value has the type");
-                Type_Kind kind = (Type_Kind)types->kinds[left.type];
-                bool is_integer = kind == KIND_INTEGER;
-                bool allowed = false;
-                // A vector or an array: the operator on each lane, as for a op b.
-                bool lanes = (kind == KIND_SIMD || (kind == KIND_ARRAY && types->bases[left.type] == 0)) && !shift && !logical;
-                if (lanes) {
-                    u32 element = types->elements[left.type];
-                    is_integer = type_is_integer(types, element);
-                    kind = type_is_float(types, element) ? KIND_FLOAT : is_integer ? KIND_INTEGER : KIND_INVALID;
+                if (types->kinds[left.type] == KIND_STRUCT && (types->flags[left.type] & TYPE_FLAG_ATOMIC) != 0) {
+                    u32 inner = types->field_types[types->field_firsts[left.type]];
+                    Operand right = check_value_of_type(c, value, inner, "the value has the type");
+                    bool valid_op = binary == TOKEN_PLUS || binary == TOKEN_MINUS || binary == TOKEN_AND || binary == TOKEN_OR || binary == TOKEN_TILDE;
+                    if (!valid_op) {
+                        error_at(c, node, "Atomic(T) compound assignment supports +=, -=, &=, |= and ~=");
+                    } else if (types->kinds[inner] != KIND_INTEGER) {
+                        error_with_type(c, node, "Atomic(T) compound assignment requires an integer Atomic(T), not", inner);
+                    }
+                    (void)right;
+                } else {
+                    bool shift = binary == TOKEN_SHIFT_LEFT || binary == TOKEN_SHIFT_RIGHT;
+                    bool logical = binary == TOKEN_AND_AND || binary == TOKEN_OR_OR;
+                    Operand right = shift ? check_expression(c, value, TYPE_INVALID)
+                                  : check_value_of_type(c, value, left.type, "the value has the type");
+                    Type_Kind kind = (Type_Kind)types->kinds[left.type];
+                    bool is_integer = kind == KIND_INTEGER;
+                    bool allowed = false;
+                    // A vector or an array: the operator on each lane, as for a op b.
+                    bool lanes = (kind == KIND_SIMD || (kind == KIND_ARRAY && types->bases[left.type] == 0)) && !shift && !logical;
+                    if (lanes) {
+                        u32 element = types->elements[left.type];
+                        is_integer = type_is_integer(types, element);
+                        kind = type_is_float(types, element) ? KIND_FLOAT : is_integer ? KIND_INTEGER : KIND_INVALID;
+                    }
+                    switch (binary) {
+                    case TOKEN_PLUS: case TOKEN_MINUS:
+                        allowed = is_integer || kind == KIND_FLOAT || kind == KIND_BIT_SET;
+                        break;
+                    case TOKEN_STAR: case TOKEN_SLASH:
+                        allowed = is_integer || kind == KIND_FLOAT;
+                        break;
+                    case TOKEN_PERCENT: case TOKEN_PERCENT_PERCENT:
+                        allowed = is_integer;
+                        break;
+                    case TOKEN_AND: case TOKEN_OR: case TOKEN_TILDE: case TOKEN_AND_NOT:
+                        allowed = is_integer || kind == KIND_BIT_SET || kind == KIND_BOOLEAN;
+                        break;
+                    case TOKEN_SHIFT_LEFT: case TOKEN_SHIFT_RIGHT:
+                        allowed = is_integer && right.mode != MODE_INVALID && type_is_integer(types, right.type) &&
+                                  (!type_is_signed(types, right.type) || type_is_untyped(types, right.type));
+                        if (allowed && type_is_untyped(types, right.type)) convert_to(c, value, &right, TYPE_UINT, "the count of the shift");
+                        break;
+                    case TOKEN_AND_AND: case TOKEN_OR_OR:
+                        allowed = kind == KIND_BOOLEAN;
+                        break;
+                    default: break;
+                    }
+                    (void)logical;
+                    if (!allowed && right.mode != MODE_INVALID) error_with_type(c, node, "this operator does not take values of the type", left.type);
                 }
-                switch (binary) {
-                case TOKEN_PLUS: case TOKEN_MINUS:
-                    allowed = is_integer || kind == KIND_FLOAT || kind == KIND_BIT_SET;
-                    break;
-                case TOKEN_STAR: case TOKEN_SLASH:
-                    allowed = is_integer || kind == KIND_FLOAT;
-                    break;
-                case TOKEN_PERCENT: case TOKEN_PERCENT_PERCENT:
-                    allowed = is_integer;
-                    break;
-                case TOKEN_AND: case TOKEN_OR: case TOKEN_TILDE: case TOKEN_AND_NOT:
-                    allowed = is_integer || kind == KIND_BIT_SET || kind == KIND_BOOLEAN;
-                    break;
-                case TOKEN_SHIFT_LEFT: case TOKEN_SHIFT_RIGHT:
-                    allowed = is_integer && right.mode != MODE_INVALID && type_is_integer(types, right.type) &&
-                              (!type_is_signed(types, right.type) || type_is_untyped(types, right.type));
-                    if (allowed && type_is_untyped(types, right.type)) convert_to(c, value, &right, TYPE_UINT, "the count of the shift");
-                    break;
-                case TOKEN_AND_AND: case TOKEN_OR_OR:
-                    allowed = kind == KIND_BOOLEAN;
-                    break;
-                default: break;
-                }
-                (void)logical;
-                if (!allowed && right.mode != MODE_INVALID) error_with_type(c, node, "this operator does not take values of the type", left.type);
             }
         }
     } else if (value_count == 1 && target_count > 1) {
@@ -322,6 +334,9 @@ static void check_assign(Checker *c, u32 node) {
                 if (left.type == TYPE_INVALID) {
                     Operand right = check_expression(c, value, TYPE_INVALID);
                     convert_to(c, value, &right, type_default(types, right.type), "the value");
+                } else if (types->kinds[left.type] == KIND_STRUCT && (types->flags[left.type] & TYPE_FLAG_ATOMIC) != 0) {
+                    u32 inner = types->field_types[types->field_firsts[left.type]];
+                    check_value_of_type(c, value, inner, "the value has the type");
                 } else {
                     check_value_of_type(c, value, left.type, "the value has the type");
                 }
@@ -484,6 +499,8 @@ static void check_for(Checker *c, u32 node) {
     scope_close(c, mark);
 }
 
+static void check_simd_contract_stmt(Checker *c, u32 node);
+
 static void check_range_for(Checker *c, u32 node) {
     Source *s = c->source;
     Types *types = c->types;
@@ -572,10 +589,121 @@ static void check_range_for(Checker *c, u32 node) {
         c->program->node_entities[name_node] = entity;
         scope_declare_local(c, entity, name_node);
     }
+    if ((flags & LOOP_SIMD) != 0) {
+        if (s->node_kinds[expression] != NODE_RANGE) {
+            error_at(c, expression, "for #simd requires a counted integer range (a..<b or a..=b)");
+        } else if (flags & LOOP_REVERSE) {
+            error_at(c, node, "for #simd cannot be combined with #reverse");
+        }
+    }
     target_push(c, node, label_entity_of(c, label), true);
+    if ((flags & LOOP_SIMD) != 0) c->simd_loop_depth++;
     check_statement(c, body);
+    if ((flags & LOOP_SIMD) != 0) {
+        c->simd_loop_depth--;
+        check_simd_contract_stmt(c, body);
+    }
     c->target_count--;
     scope_close(c, mark);
+}
+
+// Validates the contract of `for #simd`: no opaque calls, no nested loops,
+// no early exits (`break`/`continue`/`return`/`defer`), and no non-select branches.
+static void check_simd_contract_expr(Checker *c, u32 node) {
+    Source *s = c->source;
+    if (node != 0) {
+        switch ((Node_Kind)s->node_kinds[node]) {
+        case NODE_CALL: {
+            u32 callee = s->node_a[node];
+            u8 mode = c->program->node_modes[callee];
+            if (mode != MODE_BUILTIN && mode != MODE_TYPE) {
+                error_at(c, node, "for #simd refuses calls to non-builtin procedures");
+            }
+            u32 args = s->node_b[node];
+            for (u32 i = 0; i < list_count(s, args); i++) check_simd_contract_expr(c, list_items(s, args)[i]);
+            break;
+        }
+        case NODE_UNARY:
+        case NODE_ADDRESS:
+        case NODE_DEREFERENCE:
+        case NODE_AUTO_CAST:
+        case NODE_SELECTOR:
+            check_simd_contract_expr(c, s->node_a[node]);
+            break;
+        case NODE_BINARY:
+        case NODE_INDEX:
+        case NODE_CAST:
+            check_simd_contract_expr(c, s->node_a[node]);
+            check_simd_contract_expr(c, s->node_b[node]);
+            break;
+        case NODE_TERNARY: {
+            u32 f = s->node_a[node];
+            check_simd_contract_expr(c, record_field(s, f, 0));
+            check_simd_contract_expr(c, record_field(s, f, 1));
+            check_simd_contract_expr(c, record_field(s, f, 2));
+            break;
+        }
+        default: break;
+        }
+    }
+}
+
+static void check_simd_contract_stmt(Checker *c, u32 node) {
+    Source *s = c->source;
+    if (node != 0) {
+        switch ((Node_Kind)s->node_kinds[node]) {
+        case NODE_BLOCK: {
+            u32 stmts = s->node_a[node];
+            for (u32 i = 0; i < list_count(s, stmts); i++) check_simd_contract_stmt(c, list_items(s, stmts)[i]);
+            break;
+        }
+        case NODE_EXPRESSION_STATEMENT:
+            check_simd_contract_expr(c, s->node_a[node]);
+            break;
+        case NODE_ASSIGN: {
+            u32 targets = s->node_a[node];
+            u32 values = s->node_b[node];
+            for (u32 i = 0; i < list_count(s, targets); i++) check_simd_contract_expr(c, list_items(s, targets)[i]);
+            for (u32 i = 0; i < list_count(s, values); i++) check_simd_contract_expr(c, list_items(s, values)[i]);
+            break;
+        }
+        case NODE_DECLARATION: {
+            u32 values = record_field(s, s->node_a[node], 3);
+            for (u32 i = 0; i < list_count(s, values); i++) check_simd_contract_expr(c, list_items(s, values)[i]);
+            break;
+        }
+        case NODE_TAGGED: {
+            Text name = token_text(s, s->node_tokens[node]);
+            if (!text_equal(name, TEXT("reduce"))) check_simd_contract_stmt(c, s->node_a[node]);
+            break;
+        }
+        case NODE_IF:
+            if (s->token_kinds[s->node_tokens[node]] == TOKEN_WHEN) {
+                u32 f = s->node_a[node];
+                if (c->program->constants.integers[c->program->node_constants[record_field(s, f, 1)]].low != 0) {
+                    check_simd_contract_stmt(c, record_field(s, f, 2));
+                } else {
+                    check_simd_contract_stmt(c, record_field(s, f, 3));
+                }
+            } else {
+                error_at(c, node, "for #simd refuses branches: use a ternary or select instead");
+            }
+            break;
+        case NODE_FOR:
+        case NODE_RANGE_FOR:
+            error_at(c, node, "for #simd refuses nested loops");
+            break;
+        case NODE_SWITCH:
+            error_at(c, node, "for #simd refuses switch statements");
+            break;
+        case NODE_BRANCH:
+        case NODE_RETURN:
+        case NODE_DEFER:
+            error_at(c, node, "for #simd refuses early exits and defer");
+            break;
+        default: break;
+        }
+    }
 }
 
 static void check_switch_cases(Checker *c, u32 node, u32 tag, u32 tag_type, bool tag_ok, u32 union_type);
@@ -916,13 +1044,43 @@ void check_statement(Checker *c, u32 node) {
     case NODE_RETURN: check_return(c, node); break;
     case NODE_BRANCH: check_branch(c, node); break;
     case NODE_TAGGED: {
-        // #no_bounds_check and #bounds_check hold for their statement, as in the lowering.
+        // #no_bounds_check, #bounds_check, #secure, and #reduce(op) target.
         Text name = token_text(s, s->node_tokens[node]);
-        bool saved = c->bounds_off;
-        if (text_equal(name, TEXT("no_bounds_check"))) c->bounds_off = true;
-        if (text_equal(name, TEXT("bounds_check"))) c->bounds_off = false;
-        check_statement(c, s->node_a[node]);
-        c->bounds_off = saved;
+        if (text_equal(name, TEXT("secure"))) {
+            u32 inner = s->node_a[node];
+            if (s->node_kinds[inner] != NODE_ASSIGN || s->token_kinds[s->node_tokens[inner]] != TOKEN_EQUAL ||
+                list_count(s, s->node_a[inner]) != 1 || list_count(s, s->node_b[inner]) != 1) {
+                error_at(c, node, "#secure takes a single assignment statement such as #secure x = {}");
+            } else {
+                check_statement(c, inner);
+                u32 target = list_items(s, s->node_a[inner])[0];
+                if (s->node_kinds[target] == NODE_NAME && c->program->node_entities[target] != 0) {
+                    u32 ent = c->program->node_entities[target];
+                    if (c->program->entities.kinds[ent] == ENTITY_VARIABLE) {
+                        c->program->entities.flags[ent] |= ENTITY_ADDRESS_TAKEN;
+                    }
+                }
+            }
+        } else if (text_equal(name, TEXT("reduce"))) {
+            if (c->simd_loop_depth == 0) {
+                error_at(c, node, "#reduce is only valid inside a for #simd loop");
+            } else {
+                Operand target = check_expression(c, s->node_a[node], TYPE_INVALID);
+                if (target.mode != MODE_INVALID) {
+                    if (target.mode != MODE_VARIABLE) {
+                        error_at(c, s->node_a[node], "#reduce takes a mutable variable");
+                    } else if (!type_is_numeric(c->types, target.type)) {
+                        error_with_type(c, s->node_a[node], "#reduce takes a numeric variable, not", target.type);
+                    }
+                }
+            }
+        } else {
+            bool saved = c->bounds_off;
+            if (text_equal(name, TEXT("no_bounds_check"))) c->bounds_off = true;
+            if (text_equal(name, TEXT("bounds_check"))) c->bounds_off = false;
+            check_statement(c, s->node_a[node]);
+            c->bounds_off = saved;
+        }
         break;
     }
     case NODE_USING: check_using(c, node); break;

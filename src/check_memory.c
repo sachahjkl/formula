@@ -178,6 +178,59 @@ static Operand check_value_selector(Checker *c, u32 node) {
             result.mode = swizzle_count == 1 ? mode : MODE_VALUE;
             result.type = swizzle_count == 1 ? element : (kind == KIND_SIMD ? type_simd(types, element, swizzle_count) : type_array(types, element, swizzle_count, 0));
             result.constant = swizzle_count | (swizzle << 4);
+        } else if (kind == KIND_BIT_SET && (text_equal(name, TEXT("first")) || text_equal(name, TEXT("last")))) {
+            bool is_first = text_equal(name, TEXT("first"));
+            u32 element = types->elements[type];
+            if (operand.mode == MODE_CONSTANT && program->constants.kinds[operand.constant] == CONSTANT_INTEGER) {
+                Int128 bits = program->constants.integers[operand.constant];
+                if (bits.low == 0 && bits.high == 0) {
+                    error_at(c, node, "this bit set is empty: it has no first or last element");
+                } else {
+                    u64 pos = 0;
+                    if (is_first) {
+                        u64 w = bits.low != 0 ? bits.low : bits.high;
+                        u64 base_bit = bits.low != 0 ? 0 : 64;
+                        while (((w >> pos) & 1) == 0) pos++;
+                        pos += base_bit;
+                    } else {
+                        u64 w = bits.high != 0 ? bits.high : bits.low;
+                        u64 base_bit = bits.high != 0 ? 64 : 0;
+                        pos = 63;
+                        while (pos > 0 && ((w >> pos) & 1) == 0) pos--;
+                        pos += base_bit;
+                    }
+                    result.mode = MODE_CONSTANT;
+                    result.type = element;
+                    result.constant = constant_integer(c, int128_from_u64(types->counts[type] + pos));
+                }
+            } else {
+                result.mode = MODE_VALUE;
+                result.type = element;
+            }
+        } else if (kind == KIND_STRUCT && (types->flags[type] & TYPE_FLAG_ATOMIC) != 0) {
+            Builtin atomic_method = BUILTIN_NONE;
+            if (text_equal(name, TEXT("load"))) atomic_method = BUILTIN_ATOMIC_LOAD;
+            else if (text_equal(name, TEXT("store"))) atomic_method = BUILTIN_ATOMIC_STORE;
+            else if (text_equal(name, TEXT("add"))) atomic_method = BUILTIN_ATOMIC_ADD;
+            else if (text_equal(name, TEXT("sub"))) atomic_method = BUILTIN_ATOMIC_SUBTRACT;
+            else if (text_equal(name, TEXT("and"))) atomic_method = BUILTIN_ATOMIC_AND;
+            else if (text_equal(name, TEXT("or"))) atomic_method = BUILTIN_ATOMIC_OR;
+            else if (text_equal(name, TEXT("xor"))) atomic_method = BUILTIN_ATOMIC_XOR;
+            else if (text_equal(name, TEXT("nand"))) atomic_method = BUILTIN_ATOMIC_NAND;
+            else if (text_equal(name, TEXT("exchange"))) atomic_method = BUILTIN_ATOMIC_EXCHANGE;
+            else if (text_equal(name, TEXT("compare_exchange"))) atomic_method = BUILTIN_ATOMIC_CAS;
+            if (atomic_method != BUILTIN_NONE) {
+                if (mode != MODE_VARIABLE) {
+                    error_at(c, operand_node, "an atomic operation requires an addressable Atomic(T) variable or pointer");
+                } else {
+                    program->node_entities[node] = 0;
+                    result.mode = MODE_BUILTIN;
+                    result.type = types->field_types[types->field_firsts[type]];
+                    result.constant = (u32)atomic_method;
+                }
+            } else {
+                error_at(c, node, "an Atomic(T) value has no plain field access: use .load(), .store(), .add(), .sub(), .and(), .or(), .xor(), .exchange(), .compare_exchange() or op=");
+            }
         } else if (kind != KIND_STRUCT && kind != KIND_UNION) {
             error_with_type(c, node, "a selector takes a record, and this value is of the type", operand.type);
         } else {

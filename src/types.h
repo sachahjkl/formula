@@ -49,6 +49,9 @@ enum {
     TYPE_FLAG_NO_NIL = 64,
     TYPE_FLAG_SHARED_NIL = 128,
     TYPE_FLAG_NIL_TAG = 256,     // a union of one pointer: nil is no value, any other pointer the variant
+    TYPE_FLAG_VOLATILE = 512,    // ^volatile T or [^]volatile T: every access is volatile
+    TYPE_FLAG_ATOMIC = 1024,     // Atomic(T) prelude record: accesses are atomic only
+    TYPE_FLAG_BIG_ENDIAN = 2048, // u16be..i64be prelude distinct integers: big-endian byte order
 };
 
 // The call forms of a procedure type.
@@ -153,7 +156,9 @@ bool types_create(Types *types, Arena *arena, u32 node_count);
 
 // The structural types: the same shape gives the same index.
 u32 type_pointer(Types *types, u32 element);
+u32 type_pointer_volatile(Types *types, u32 element);
 u32 type_multi_pointer(Types *types, u32 element);
+u32 type_multi_pointer_volatile(Types *types, u32 element);
 u32 type_slice(Types *types, u32 element);
 u32 type_array(Types *types, u32 element, u64 count, u32 index_type);
 u32 type_simd(Types *types, u32 element, u64 count);

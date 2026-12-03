@@ -6,7 +6,7 @@
 // The last type and the last fields take the writes of a speculation that failed.
 #define TYPES_TRASH_FIELDS 1024
 
-static u32 type_raw(Types *types, Type_Kind kind, u64 size, u32 align, u8 flags) {
+static u32 type_raw(Types *types, Type_Kind kind, u64 size, u32 align, u16 flags) {
     u32 result;
     if (types->frozen) {
         speculation_fail();
@@ -22,7 +22,7 @@ static u32 type_raw(Types *types, Type_Kind kind, u64 size, u32 align, u8 flags)
     return result;
 }
 
-static void builtin(Types *types, u32 expected, const char *name, Type_Kind kind, u64 size, u32 align, u8 flags) {
+static void builtin(Types *types, u32 expected, const char *name, Type_Kind kind, u64 size, u32 align, u16 flags) {
     u32 type = type_raw(types, kind, size, align, flags);
     ASSERT(type == expected);
     types->names[type] = text_of_c(name);
@@ -100,7 +100,7 @@ static u64 align_forward(u64 value, u64 align) {
 }
 
 // The hash of a structural shape. FNV-1a over the words of the shape.
-static u32 shape_hash(Types *types, Type_Kind kind, u32 element, u64 count, u32 base, u32 first, u32 field_count, u32 result_count, u8 flags, u8 call_form) {
+static u32 shape_hash(Types *types, Type_Kind kind, u32 element, u64 count, u32 base, u32 first, u32 field_count, u32 result_count, u16 flags, u8 call_form) {
     u64 words[8] = {kind, element, count, base, field_count, result_count, flags, call_form};
     u32 hash = 2166136261u;
     for (u32 i = 0; i < 8; i++) {
@@ -123,7 +123,7 @@ static u32 shape_hash(Types *types, Type_Kind kind, u32 element, u64 count, u32 
     return hash;
 }
 
-static bool shape_equal(Types *types, u32 type, Type_Kind kind, u32 element, u64 count, u32 base, u32 first, u32 field_count, u32 result_count, u8 flags, u8 call_form) {
+static bool shape_equal(Types *types, u32 type, Type_Kind kind, u32 element, u64 count, u32 base, u32 first, u32 field_count, u32 result_count, u16 flags, u8 call_form) {
     bool result = types->kinds[type] == kind && types->elements[type] == element && types->counts[type] == count &&
                   types->bases[type] == base && types->field_counts[type] == field_count &&
                   types->result_counts[type] == result_count && types->flags[type] == flags &&
@@ -141,7 +141,7 @@ static bool shape_equal(Types *types, u32 type, Type_Kind kind, u32 element, u64
 }
 
 // Finds the shape, or makes it. A new shape takes the fields at first.
-static bool shape_equal(Types *types, u32 type, Type_Kind kind, u32 element, u64 count, u32 base, u32 first, u32 field_count, u32 result_count, u8 flags, u8 call_form);
+static bool shape_equal(Types *types, u32 type, Type_Kind kind, u32 element, u64 count, u32 base, u32 first, u32 field_count, u32 result_count, u16 flags, u8 call_form);
 
 static Types_Pending *pending_of(void) {
     return (Types_Pending *)((Thread_Context *)system_thread_pointer())->pending_types;
@@ -164,7 +164,7 @@ void types_pending_unit(Types_Pending *pending) {
 // A structural type that the shared table does not hold, in a speculation:
 // the pending one of the unit with this shape, or a new one in the range of
 // the thread; with no room, the speculation fails.
-static u32 pending_intern(Types *types, u32 hash, Type_Kind kind, u32 element, u64 count, u32 base, u32 first, u32 field_count, u32 result_count, u8 flags, u8 call_form, bool *created) {
+static u32 pending_intern(Types *types, u32 hash, Type_Kind kind, u32 element, u64 count, u32 base, u32 first, u32 field_count, u32 result_count, u16 flags, u8 call_form, bool *created) {
     Types_Pending *p = pending_of();
     u32 result = types->capacity - 1;
     *created = false;
@@ -207,7 +207,7 @@ static u32 pending_intern(Types *types, u32 hash, Type_Kind kind, u32 element, u
     return result;
 }
 
-static u32 shape_intern(Types *types, Type_Kind kind, u32 element, u64 count, u32 base, u32 first, u32 field_count, u32 result_count, u8 flags, u8 call_form, bool *created) {
+static u32 shape_intern(Types *types, Type_Kind kind, u32 element, u64 count, u32 base, u32 first, u32 field_count, u32 result_count, u16 flags, u8 call_form, bool *created) {
     if (types->intern_count * 2 >= types->intern_capacity) fault_stop(__FILE__, __LINE__, "the interned types passed their bound");
     u32 mask = types->intern_capacity - 1;
     u32 slot = shape_hash(types, kind, element, count, base, first, field_count, result_count, flags, call_form) & mask;
@@ -248,9 +248,25 @@ u32 type_pointer(Types *types, u32 element) {
     return result;
 }
 
+u32 type_pointer_volatile(Types *types, u32 element) {
+    bool created;
+    u32 result = shape_intern(types, KIND_POINTER, element, 0, 0, 0, 0, 0, TYPE_FLAG_VOLATILE, 0, &created);
+    types->sizes[result] = 8;
+    types->aligns[result] = 8;
+    return result;
+}
+
 u32 type_multi_pointer(Types *types, u32 element) {
     bool created;
     u32 result = shape_intern(types, KIND_MULTI_POINTER, element, 0, 0, 0, 0, 0, 0, 0, &created);
+    types->sizes[result] = 8;
+    types->aligns[result] = 8;
+    return result;
+}
+
+u32 type_multi_pointer_volatile(Types *types, u32 element) {
+    bool created;
+    u32 result = shape_intern(types, KIND_MULTI_POINTER, element, 0, 0, 0, 0, 0, TYPE_FLAG_VOLATILE, 0, &created);
     types->sizes[result] = 8;
     types->aligns[result] = 8;
     return result;
@@ -536,11 +552,11 @@ void type_print(Types *types, u32 type, Output *output) {
     } else {
         switch (kind) {
         case KIND_POINTER:
-            output_c(output, "^");
+            output_c(output, (types->flags[type] & TYPE_FLAG_VOLATILE) ? "^volatile " : "^");
             type_print(types, types->elements[type], output);
             break;
         case KIND_MULTI_POINTER:
-            output_c(output, "[^]");
+            output_c(output, (types->flags[type] & TYPE_FLAG_VOLATILE) ? "[^]volatile " : "[^]");
             type_print(types, types->elements[type], output);
             break;
         case KIND_SLICE:
@@ -643,7 +659,7 @@ void types_pending_join(Types *types, u32 first, u32 end, u32 *map, u32 map_base
         }
         bool created;
         u32 result = shape_intern(types, (Type_Kind)types->kinds[t], element, types->counts[t], base, fields, types->field_counts[t], types->result_counts[t],
-                                  (u8)types->flags[t], types->call_forms[t], &created);
+                                  types->flags[t], types->call_forms[t], &created);
         if (created) {
             types->sizes[result] = types->sizes[t];
             types->aligns[result] = types->aligns[t];

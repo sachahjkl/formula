@@ -387,10 +387,29 @@ static void universe_create(Checker *c) {
         {"ensure", BUILTIN_ASSERT}, {"ensure_contextless", BUILTIN_ASSERT}, {"assert_contextless", BUILTIN_ASSERT},
         {"panic_contextless", BUILTIN_PANIC},
         {"context_default", BUILTIN_CONTEXT_DEFAULT}, {"enum_valid", BUILTIN_ENUM_VALID}, {"typeid_of", BUILTIN_TYPEID_OF},
+        {"read", BUILTIN_READ}, {"write", BUILTIN_WRITE}, {"select", BUILTIN_SELECT}, {"reduce", BUILTIN_REDUCE}, {"bits", BUILTIN_BITS},
         // copy_slice and copy_from_string: the names of Odin for the two forms of copy.
         {"copy", BUILTIN_COPY}, {"copy_slice", BUILTIN_COPY}, {"copy_from_string", BUILTIN_COPY},
     };
     for (u32 i = 0; i < COUNT_OF(builtins); i++) universe_add(c, ENTITY_BUILTIN, builtins[i].name, TYPE_INVALID, 0, builtins[i].builtin);
+    // Atomic_Memory_Order: its values are the orders of ir.h, available to Atomic(T) and base:intrinsics.
+    static const char *const orders[] = {"Relaxed", "Consume", "Acquire", "Release", "Acq_Rel", "Seq_Cst"};
+    Types *types = c->types;
+    u32 order = type_new(types, KIND_ENUM);
+    types->names[order] = TEXT("Atomic_Memory_Order");
+    types->bases[order] = TYPE_INT;
+    types->sizes[order] = 8;
+    types->aligns[order] = 8;
+    types->flags[order] = TYPE_FLAG_SIGNED;
+    u32 first = type_fields_next(types);
+    for (u32 i = 0; i < COUNT_OF(orders); i++) {
+        u32 f = type_field_add(types, text_of_c(orders[i]), order);
+        types->field_values[f] = int128_from_u64(i);
+    }
+    types->field_firsts[order] = first;
+    types->field_counts[order] = COUNT_OF(orders);
+    c->program->order_type = order;
+    universe_add(c, ENTITY_TYPE, "Atomic_Memory_Order", order, 0, 0);
 }
 
 // The scope of "base:compiler": the procedures of the build program.
@@ -553,24 +572,9 @@ static void intrinsics_create(Checker *c, u32 first) {
             c->program->entities.procedures[entity] = intrinsics[i].builtin;
             table_insert(c, c->module_slots[module], 256, entity);
         }
-        // Atomic_Memory_Order: its values are the orders of ir.h.
-        static const char *const orders[] = {"Relaxed", "Consume", "Acquire", "Release", "Acq_Rel", "Seq_Cst"};
-        Types *types = c->types;
-        u32 order = type_new(types, KIND_ENUM);
-        types->names[order] = TEXT("Atomic_Memory_Order");
-        types->bases[order] = TYPE_INT;
-        types->sizes[order] = 8;
-        types->aligns[order] = 8;
-        types->flags[order] = TYPE_FLAG_SIGNED;
-        u32 first = type_fields_next(types);
-        for (u32 i = 0; i < COUNT_OF(orders); i++) {
-            u32 f = type_field_add(types, text_of_c(orders[i]), order);
-            types->field_values[f] = int128_from_u64(i);
-        }
-        types->field_firsts[order] = first;
-        types->field_counts[order] = COUNT_OF(orders);
-        c->program->order_type = order;
-        u32 entity = entity_add(c, ENTITY_TYPE, types->names[order], 0);
+        // Atomic_Memory_Order: shared with universe so both Atomic(T) and intrinsics use one type.
+        u32 order = c->program->order_type;
+        u32 entity = entity_add(c, ENTITY_TYPE, c->types->names[order], 0);
         c->program->entities.states[entity] = ENTITY_RESOLVED;
         c->program->entities.types[entity] = order;
         table_insert(c, c->module_slots[module], 256, entity);
@@ -877,8 +881,16 @@ static u32 check_type_expression(Checker *c, u32 node, u32 named) {
     Types *types = c->types;
     u32 result = TYPE_INVALID;
     switch ((Node_Kind)s->node_kinds[node]) {
-    case NODE_POINTER_TYPE: result = type_pointer(types, check_type(c, s->node_a[node])); break;
-    case NODE_MULTI_POINTER_TYPE: result = type_multi_pointer(types, check_type(c, s->node_a[node])); break;
+    case NODE_POINTER_TYPE: {
+        u32 element = check_type(c, s->node_a[node]);
+        result = s->node_b[node] != 0 ? type_pointer_volatile(types, element) : type_pointer(types, element);
+        break;
+    }
+    case NODE_MULTI_POINTER_TYPE: {
+        u32 element = check_type(c, s->node_a[node]);
+        result = s->node_b[node] != 0 ? type_multi_pointer_volatile(types, element) : type_multi_pointer(types, element);
+        break;
+    }
     case NODE_SLICE_TYPE: result = type_slice(types, check_type(c, s->node_a[node])); break;
     case NODE_ARRAY_TYPE: {
         u32 element = check_type(c, s->node_b[node]);
@@ -1946,6 +1958,17 @@ Checker *check_begin(Arena *arena, Program *program, bool waits) {
     if (bounds != 0) {
         resolve_entity(c, bounds - 1);
         program->bounds_failed_procedure = e->procedures[bounds - 1];
+    }
+    // Tag prelude big-endian integer types so typed read/write byte-swaps them.
+    if (s->prelude_module != 0) {
+        static const char *const be_names[] = {"u16be", "u32be", "u64be", "i16be", "i32be", "i64be"};
+        for (u32 i = 0; i < COUNT_OF(be_names); i++) {
+            u32 ent = module_lookup(c, s->prelude_module, text_of_c(be_names[i]));
+            if (ent != 0) {
+                resolve_entity(c, ent - 1);
+                c->types->flags[e->types[ent - 1]] |= TYPE_FLAG_BIG_ENDIAN;
+            }
+        }
     }
     units_check(c, true);
     return c;

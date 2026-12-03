@@ -68,6 +68,10 @@ static u32 lower_expression(Lowerer *l, u32 node);
 static u32 slot_new(Lowerer *l, u64 size, u32 align);
 static void store_to(Lowerer *l, u32 address, u32 value, u32 type);
 static u32 load_from(Lowerer *l, u32 address, u32 type);
+static u32 overflow_word(Lowerer *l, Builtin builtin, u32 a, u32 b, bool is_signed, u32 *overflowed);
+static u32 bits_operation(Lowerer *l, Builtin builtin, u32 x, u32 bits);
+static u32 word_unsigned(Lowerer *l, u32 value, u32 bits);
+static void bounds_check(Lowerer *l, u32 node, u32 index, u32 limit, bool slice);
 
 Ir_Type ir_type_of(Types *types, u32 type) {
     Ir_Type result = IR_VOID;
@@ -601,23 +605,81 @@ static u32 address_add(Lowerer *l, u32 base, u64 offset) {
     return result;
 }
 
-// Writes a value of the type to the address: a store, or a copy of memory.
-static void store_to(Lowerer *l, u32 address, u32 value, u32 type) {
-    if (type_in_memory(l->types, type)) emit(l, IR_COPY, IR_VOID, address, value, (u32)l->types->sizes[type]);
-    else emit(l, IR_STORE, IR_VOID, address, value, IR_NO_VALUE);
-}
-
-// Reads a value of the type at the address: a load, or the address itself.
-static u32 load_from(Lowerer *l, u32 address, u32 type) {
-    u32 result = address;
-    if (!type_in_memory(l->types, type)) result = emit(l, IR_LOAD, ir_type_of(l->types, type), address, IR_NO_VALUE, IR_NO_VALUE);
+// Returns true when an lvalue expression accesses memory through a ^volatile or [^]volatile pointer.
+static bool lvalue_is_volatile(Lowerer *l, u32 node) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Types *types = l->types;
+    bool result = false;
+    Node_Kind kind = (Node_Kind)s->node_kinds[node];
+    if (kind == NODE_DEREFERENCE) {
+        u32 ptr_type = program->node_types[s->node_a[node]];
+        result = (types->flags[ptr_type] & TYPE_FLAG_VOLATILE) != 0;
+    } else if (kind == NODE_SELECTOR) {
+        u32 base = s->node_a[node];
+        u32 base_type = program->node_types[base];
+        if (types->kinds[base_type] == KIND_POINTER && (types->flags[base_type] & TYPE_FLAG_VOLATILE) != 0) result = true;
+        else result = lvalue_is_volatile(l, base);
+    } else if (kind == NODE_INDEX) {
+        u32 base = s->node_a[node];
+        u32 base_type = program->node_types[base];
+        if ((types->kinds[base_type] == KIND_POINTER || types->kinds[base_type] == KIND_MULTI_POINTER) &&
+            (types->flags[base_type] & TYPE_FLAG_VOLATILE) != 0) result = true;
+        else result = lvalue_is_volatile(l, base);
+    }
     return result;
 }
 
-// The result i of a call: in a register, or in the record of the hidden pointer.
+// Writes a value of the type to the address: a store, or a copy of memory.
+static void store_to_volatile(Lowerer *l, u32 address, u32 value, u32 type, bool is_volatile) {
+    if (type_in_memory(l->types, type)) {
+        u32 copy = emit(l, IR_COPY, IR_VOID, address, value, (u32)l->types->sizes[type]);
+        if (is_volatile) l->ir->b2[copy] |= COPY_VOLATILE;
+    } else {
+        u32 store = emit(l, IR_STORE, IR_VOID, address, value, IR_NO_VALUE);
+        if (is_volatile) l->ir->b2[store] |= STORE_VOLATILE;
+    }
+}
+
+static void store_to(Lowerer *l, u32 address, u32 value, u32 type) {
+    store_to_volatile(l, address, value, type, false);
+}
+
+// Reads a value of the type at the address: a load, or the address itself (or volatile copy).
+static u32 load_from_volatile(Lowerer *l, u32 address, u32 type, bool is_volatile) {
+    u32 result = address;
+    if (type_in_memory(l->types, type)) {
+        if (is_volatile) {
+            result = slot_new(l, l->types->sizes[type], l->types->aligns[type]);
+            u32 copy = emit(l, IR_COPY, IR_VOID, result, address, (u32)l->types->sizes[type]);
+            l->ir->b2[copy] |= COPY_VOLATILE;
+        }
+    } else {
+        result = emit(l, IR_LOAD, ir_type_of(l->types, type), address, IR_NO_VALUE, IR_NO_VALUE);
+        if (is_volatile) l->ir->b2[result] |= LOAD_VOLATILE;
+    }
+    return result;
+}
+
+static u32 load_from(Lowerer *l, u32 address, u32 type) {
+    return load_from_volatile(l, address, type, false);
+}
+
+static u32 tuple_source_type(Lowerer *l, u32 node) {
+    u32 result = l->program->node_types[node];
+    if (l->s->node_kinds[node] == NODE_CALL) {
+        u32 callee = l->program->node_types[l->s->node_a[node]];
+        if (l->types->kinds[callee] == KIND_PROCEDURE) result = callee;
+    }
+    return result;
+}
+
+// The result i of a call or tuple expression: in a register, or in the record of the hidden pointer.
 static u32 call_result(Lowerer *l, u32 call, u32 callee_type, u32 i) {
     Types *types = l->types;
-    u32 first = types->field_firsts[callee_type] + types->field_counts[callee_type];
+    u32 first = types->kinds[callee_type] == KIND_TUPLE
+              ? types->field_firsts[callee_type]
+              : types->field_firsts[callee_type] + types->field_counts[callee_type];
     u32 type = types->field_types[first + i];
     u32 result;
     // A call with a hidden pointer of its results; an intrinsic gives its results in registers.
@@ -1715,6 +1777,51 @@ static u32 slice_empty(Lowerer *l, u32 slice) {
     return binary_value(l, IR_OR, IR_U8, no_data, no_element, false);
 }
 
+// Checked arithmetic (+?, -?, *?): returns wrapped result and sets *overflowed (1 on overflow).
+static u32 checked_integer(Lowerer *l, Builtin builtin, u32 int_type, u32 a, u32 b, u32 *overflowed) {
+    Types *types = l->types;
+    u32 bits = (u32)types->sizes[int_type] * 8;
+    bool is_signed = type_signed(types, int_type);
+    Ir_Type ir_type = ir_type_of(types, int_type);
+    u32 result;
+    if (bits == 64) {
+        result = overflow_word(l, builtin, a, b, is_signed, overflowed);
+    } else {
+        Ir_Op op = builtin == BUILTIN_OVERFLOW_ADD ? IR_ADD : builtin == BUILTIN_OVERFLOW_SUB ? IR_SUBTRACT : IR_MULTIPLY;
+        u32 wide_a = emit(l, IR_CONVERT, IR_64, a, IR_NO_VALUE, IR_NO_VALUE);
+        u32 wide_b = emit(l, IR_CONVERT, IR_64, b, IR_NO_VALUE, IR_NO_VALUE);
+        u32 exact = binary_value(l, op, IR_64, wide_a, wide_b, is_signed);
+        result = emit(l, IR_CONVERT, ir_type, exact, IR_NO_VALUE, IR_NO_VALUE);
+        u32 back = emit(l, IR_CONVERT, IR_64, result, IR_NO_VALUE, IR_NO_VALUE);
+        *overflowed = binary_value(l, IR_NOT_EQUAL, IR_U8, exact, back, false);
+    }
+    return result;
+}
+
+// Saturating integer arithmetic (+|, -|, *|) for any integer type up to 64 bits.
+static u32 saturating_integer(Lowerer *l, Token_Kind op, u32 int_type, u32 a, u32 b) {
+    u32 result;
+    if (op == TOKEN_PLUS_BAR || op == TOKEN_MINUS_BAR) {
+        result = lane_saturating(l, op == TOKEN_PLUS_BAR, int_type, a, b);
+    } else {
+        Types *types = l->types;
+        Ir_Type ir_type = ir_type_of(types, int_type);
+        u32 overflowed;
+        u32 wrapped = checked_integer(l, BUILTIN_OVERFLOW_MUL, int_type, a, b, &overflowed);
+        u32 greatest = constant(l, ir_type, element_greatest(types, int_type));
+        u32 limit = greatest;
+        if (type_signed(types, int_type)) {
+            u32 xored = binary_value(l, IR_XOR, IR_64, a, b, false);
+            u32 zero = constant(l, IR_64, 0);
+            u32 negative = binary_value(l, IR_LESS, IR_U8, xored, zero, true);
+            u32 least = constant(l, ir_type, element_least(types, int_type));
+            limit = emit(l, IR_SELECT, ir_type, negative, least, greatest);
+        }
+        result = emit(l, IR_SELECT, ir_type, overflowed, limit, wrapped);
+    }
+    return result;
+}
+
 static u32 lower_binary(Lowerer *l, u32 node) {
     Source *s = l->s;
     Types *types = l->types;
@@ -1733,7 +1840,41 @@ static u32 lower_binary(Lowerer *l, u32 node) {
         if (type_wide(types, operand_type) && op != TOKEN_IN && op != TOKEN_NOT_IN) {
             result = wide_operation(l, op, operand_type, a, b, l->program->node_types[right_node]);
         } else if (types->kinds[operand_type] == KIND_SIMD) {
-            result = vector_binary(l, op, operand_type, a, b);
+            u32 out_type = l->program->node_types[node];
+            u32 element = types->elements[operand_type];
+            u64 lanes = types->counts[operand_type];
+            if (op == TOKEN_EQUAL_EQUAL || op == TOKEN_NOT_EQUAL || op == TOKEN_LESS ||
+                op == TOKEN_LESS_EQUAL || op == TOKEN_GREATER || op == TOKEN_GREATER_EQUAL) {
+                result = vector_new(l, out_type);
+                Ir_Op cmp = comparison_op(op);
+                bool elem_signed = type_signed(types, element);
+                for (u64 lane = 0; lane < lanes; lane++) {
+                    u32 x = lane_load(l, a, element, (u32)lane);
+                    u32 y = lane_load(l, b, element, (u32)lane);
+                    u32 holds = binary_value(l, cmp, IR_U8, x, y, elem_signed);
+                    lane_store(l, result, TYPE_BOOL, (u32)lane, holds);
+                }
+            } else if (op == TOKEN_PLUS_BAR || op == TOKEN_MINUS_BAR || op == TOKEN_STAR_BAR) {
+                result = vector_new(l, operand_type);
+                for (u64 lane = 0; lane < lanes; lane++) {
+                    u32 x = lane_load(l, a, element, (u32)lane);
+                    u32 y = lane_load(l, b, element, (u32)lane);
+                    u32 sat = saturating_integer(l, op, element, x, y);
+                    lane_store(l, result, element, (u32)lane, sat);
+                }
+            } else {
+                result = vector_binary(l, op, operand_type, a, b);
+            }
+        } else if (op == TOKEN_PLUS_BAR || op == TOKEN_MINUS_BAR || op == TOKEN_STAR_BAR) {
+            result = saturating_integer(l, op, operand_type, a, b);
+        } else if (op == TOKEN_PLUS_QUESTION || op == TOKEN_MINUS_QUESTION || op == TOKEN_STAR_QUESTION) {
+            Builtin ob = op == TOKEN_PLUS_QUESTION ? BUILTIN_OVERFLOW_ADD : op == TOKEN_MINUS_QUESTION ? BUILTIN_OVERFLOW_SUB : BUILTIN_OVERFLOW_MUL;
+            u32 overflowed;
+            result = checked_integer(l, ob, operand_type, a, b, &overflowed);
+            u32 zero = constant(l, IR_U8, 0);
+            u32 ok_val = binary_value(l, IR_EQUAL, IR_U8, overflowed, zero, false);
+            l->pair_first = result + 1;
+            l->pair_second = ok_val;
         } else if (types->kinds[l->program->node_types[node]] == KIND_ARRAY) {
             result = array_binary(l, op, l->program->node_types[node], a, b, operand_type, l->program->node_types[right_node]);
         } else if ((op == TOKEN_EQUAL_EQUAL || op == TOKEN_NOT_EQUAL) && (types->kinds[operand_type] == KIND_ARRAY || types->kinds[operand_type] == KIND_STRUCT)) {
@@ -2071,9 +2212,78 @@ static u32 lower_expression_inner(Lowerer *l, u32 node) {
             break;
         case NODE_DEREFERENCE:
         case NODE_SELECTOR:
-        case NODE_INDEX:
-            result = load_from(l, lower_address(l, node), program->node_types[node]);
+        case NODE_INDEX: {
+            if (s->node_kinds[node] == NODE_SELECTOR) {
+                u32 base = s->node_a[node];
+                u32 base_type = program->node_types[base];
+                if (l->types->kinds[base_type] == KIND_POINTER) base_type = l->types->elements[base_type];
+                Text field_name = token_text(s, s->node_tokens[node]);
+                if (l->types->kinds[base_type] == KIND_BIT_SET && (text_equal(field_name, TEXT("first")) || text_equal(field_name, TEXT("last")))) {
+                    bool is_first = text_equal(field_name, TEXT("first"));
+                    u32 set_val = lower_expression(l, base);
+                    u32 bit_pos;
+                    if (type_wide(l->types, base_type)) {
+                        Wide halves = wide_load(l, set_val);
+                        u32 zero = constant(l, IR_64, 0);
+                        u32 both = binary_value(l, IR_OR, IR_64, halves.low, halves.high, false);
+                        u32 empty = binary_value(l, IR_EQUAL, IR_U8, both, zero, false);
+                        u32 trap_block = block_new(l);
+                        u32 ok_block = block_new(l);
+                        branch(l, empty, trap_block, ok_block);
+                        seal_block(l, trap_block);
+                        seal_block(l, ok_block);
+                        l->block = trap_block;
+                        emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+                        l->block = ok_block;
+                        u32 sixty_four = constant(l, IR_64, 64);
+                        if (is_first) {
+                            u32 lo_zero = binary_value(l, IR_EQUAL, IR_U8, halves.low, zero, false);
+                            u32 lo_tz = bits_operation(l, BUILTIN_COUNT_TRAILING_ZEROS, halves.low, 64);
+                            u32 hi_tz = bits_operation(l, BUILTIN_COUNT_TRAILING_ZEROS, halves.high, 64);
+                            u32 hi_pos = binary_value(l, IR_ADD, IR_64, hi_tz, sixty_four, false);
+                            bit_pos = emit(l, IR_SELECT, IR_64, lo_zero, hi_pos, lo_tz);
+                        } else {
+                            u32 hi_zero = binary_value(l, IR_EQUAL, IR_U8, halves.high, zero, false);
+                            u32 hi_lz = bits_operation(l, BUILTIN_COUNT_LEADING_ZEROS, halves.high, 64);
+                            u32 lo_lz = bits_operation(l, BUILTIN_COUNT_LEADING_ZEROS, halves.low, 64);
+                            u32 c127 = constant(l, IR_64, 127);
+                            u32 c63 = constant(l, IR_64, 63);
+                            u32 hi_pos = binary_value(l, IR_SUBTRACT, IR_64, c127, hi_lz, false);
+                            u32 lo_pos = binary_value(l, IR_SUBTRACT, IR_64, c63, lo_lz, false);
+                            bit_pos = emit(l, IR_SELECT, IR_64, hi_zero, lo_pos, hi_pos);
+                        }
+                    } else {
+                        u32 bits = (u32)l->types->sizes[base_type] * 8;
+                        u32 x = word_unsigned(l, set_val, bits);
+                        u32 zero = constant(l, IR_64, 0);
+                        u32 empty = binary_value(l, IR_EQUAL, IR_U8, x, zero, false);
+                        u32 trap_block = block_new(l);
+                        u32 ok_block = block_new(l);
+                        branch(l, empty, trap_block, ok_block);
+                        seal_block(l, trap_block);
+                        seal_block(l, ok_block);
+                        l->block = trap_block;
+                        emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+                        l->block = ok_block;
+                        if (is_first) {
+                            bit_pos = bits_operation(l, BUILTIN_COUNT_TRAILING_ZEROS, x, bits);
+                        } else {
+                            u32 lz = bits_operation(l, BUILTIN_COUNT_LEADING_ZEROS, x, bits);
+                            u32 top = constant(l, IR_64, (i64)(bits - 1));
+                            bit_pos = binary_value(l, IR_SUBTRACT, IR_64, top, lz, false);
+                        }
+                    }
+                    u32 lowest = constant(l, IR_64, (i64)l->types->counts[base_type]);
+                    u32 elem_val = binary_value(l, IR_ADD, IR_64, bit_pos, lowest, false);
+                    result = emit(l, IR_CONVERT, node_ir_type(l, node), elem_val, IR_NO_VALUE, IR_NO_VALUE);
+                    break;
+                }
+            }
+            bool is_vol = lvalue_is_volatile(l, node);
+            u32 addr = lower_address(l, node);
+            result = load_from_volatile(l, addr, program->node_types[node], is_vol);
             break;
+        }
         case NODE_COMPOUND:
             if (l->types->kinds[program->node_types[node]] == KIND_BIT_SET && type_wide(l->types, program->node_types[node])) {
                 // A set of 128 bits: each bit goes to its word.
@@ -2687,7 +2897,7 @@ static u32 lower_or(Lowerer *l, u32 node) {
     bool single = types->kinds[tuple] != KIND_TUPLE && !assertion;
     u32 count = single ? 1 : assertion ? 2 : types->field_counts[tuple];
     u32 first = types->field_firsts[tuple];
-    u32 callee_type = assertion ? TYPE_INVALID : program->node_types[s->node_a[call_node]];
+    u32 callee_type = assertion ? TYPE_INVALID : tuple_source_type(l, call_node);
     u32 call;
     u32 last;
     u32 asserted = IR_NO_VALUE;
@@ -3357,13 +3567,25 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
     }
     case BUILTIN_MIN:
     case BUILTIN_MAX: {
-        Ir_Type type = node_ir_type(l, node);
-        bool is_signed = type_signed(l->types, l->program->node_types[node]);
-        result = lower_expression(l, items[0]);
-        for (u32 i = 1; i < count; i++) {
-            u32 next = lower_expression(l, items[i]);
-            u32 less = binary_value(l, IR_LESS, IR_U8, next, result, is_signed);
-            result = builtin == BUILTIN_MIN ? emit(l, IR_SELECT, type, less, next, result) : emit(l, IR_SELECT, type, less, result, next);
+        if (count == 1 && l->types->kinds[l->program->node_types[items[0]]] == KIND_SIMD) {
+            u32 vec_type = l->program->node_types[items[0]];
+            u32 element = l->types->elements[vec_type];
+            u64 lanes = l->types->counts[vec_type];
+            u32 a = lower_expression(l, items[0]);
+            result = lane_load(l, a, element, 0);
+            for (u64 lane = 1; lane < lanes; lane++) {
+                u32 x = lane_load(l, a, element, (u32)lane);
+                result = lane_extreme(l, builtin == BUILTIN_MIN, element, result, x);
+            }
+        } else {
+            Ir_Type type = node_ir_type(l, node);
+            bool is_signed = type_signed(l->types, l->program->node_types[node]);
+            result = lower_expression(l, items[0]);
+            for (u32 i = 1; i < count; i++) {
+                u32 next = lower_expression(l, items[i]);
+                u32 less = binary_value(l, IR_LESS, IR_U8, next, result, is_signed);
+                result = builtin == BUILTIN_MIN ? emit(l, IR_SELECT, type, less, next, result) : emit(l, IR_SELECT, type, less, result, next);
+            }
         }
         break;
     }
@@ -3377,6 +3599,136 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
         } else {
             result = value;
         }
+        break;
+    }
+    case BUILTIN_READ: {
+        Types *types = l->types;
+        u32 bt = l->program->node_types[items[0]];
+        u32 target = l->program->node_types[node];
+        u64 size = types->sizes[target];
+        u32 raw_bytes = lower_expression(l, items[0]);
+        u32 data_ptr;
+        u32 length;
+        if (types->kinds[bt] == KIND_POINTER) {
+            u32 arr = types->elements[bt];
+            data_ptr = raw_bytes;
+            length = constant(l, IR_64, (i64)types->counts[arr]);
+        } else if (types->kinds[bt] == KIND_ARRAY) {
+            data_ptr = raw_bytes;
+            length = constant(l, IR_64, (i64)types->counts[bt]);
+        } else {
+            data_ptr = emit(l, IR_LOAD, IR_64, raw_bytes, IR_NO_VALUE, IR_NO_VALUE);
+            u32 len_addr = address_add(l, raw_bytes, 8);
+            length = emit(l, IR_LOAD, IR_64, len_addr, IR_NO_VALUE, IR_NO_VALUE);
+        }
+        u32 last_index = constant(l, IR_64, (i64)(size - 1));
+        bounds_check(l, node, last_index, length, false);
+        result = load_from(l, data_ptr, target);
+        if ((types->flags[target] & TYPE_FLAG_BIG_ENDIAN) != 0 && size > 1) {
+            u32 bits = (u32)size * 8;
+            u32 u = word_unsigned(l, result, bits);
+            u32 swapped = bits_operation(l, BUILTIN_BYTE_SWAP, u, bits);
+            result = emit(l, IR_CONVERT, ir_type_of(types, target), swapped, IR_NO_VALUE, IR_NO_VALUE);
+        }
+        break;
+    }
+    case BUILTIN_WRITE: {
+        Types *types = l->types;
+        u32 bt = l->program->node_types[items[0]];
+        u32 val_type = l->program->node_types[items[1]];
+        u64 size = types->sizes[val_type];
+        u32 raw_bytes = lower_expression(l, items[0]);
+        u32 value = lower_expression(l, items[1]);
+        u32 data_ptr;
+        u32 length;
+        if (types->kinds[bt] == KIND_POINTER) {
+            u32 arr = types->elements[bt];
+            data_ptr = raw_bytes;
+            length = constant(l, IR_64, (i64)types->counts[arr]);
+        } else if (types->kinds[bt] == KIND_ARRAY) {
+            data_ptr = raw_bytes;
+            length = constant(l, IR_64, (i64)types->counts[bt]);
+        } else {
+            data_ptr = emit(l, IR_LOAD, IR_64, raw_bytes, IR_NO_VALUE, IR_NO_VALUE);
+            u32 len_addr = address_add(l, raw_bytes, 8);
+            length = emit(l, IR_LOAD, IR_64, len_addr, IR_NO_VALUE, IR_NO_VALUE);
+        }
+        u32 last_index = constant(l, IR_64, (i64)(size - 1));
+        bounds_check(l, node, last_index, length, false);
+        if ((types->flags[val_type] & TYPE_FLAG_BIG_ENDIAN) != 0 && size > 1) {
+            u32 bits = (u32)size * 8;
+            u32 u = word_unsigned(l, value, bits);
+            u32 swapped = bits_operation(l, BUILTIN_BYTE_SWAP, u, bits);
+            value = emit(l, IR_CONVERT, ir_type_of(types, val_type), swapped, IR_NO_VALUE, IR_NO_VALUE);
+        }
+        store_to(l, data_ptr, value, val_type);
+        break;
+    }
+    case BUILTIN_SELECT: {
+        Types *types = l->types;
+        u32 mask_type = l->program->node_types[items[0]];
+        u32 mask_elem = types->elements[mask_type];
+        Ir_Type mask_ir = ir_type_of(types, mask_elem);
+        u32 vec_type = l->program->node_types[items[1]];
+        u32 val_elem = types->elements[vec_type];
+        Ir_Type val_ir = ir_type_of(types, val_elem);
+        u64 lanes = types->counts[vec_type];
+        u32 m = lower_expression(l, items[0]);
+        u32 a = lower_expression(l, items[1]);
+        u32 b = lower_expression(l, items[2]);
+        result = vector_new(l, vec_type);
+        for (u64 lane = 0; lane < lanes; lane++) {
+            u32 cond = lane_load(l, m, mask_elem, (u32)lane);
+            u32 zero = constant(l, mask_ir, 0);
+            u32 holds = binary_value(l, IR_NOT_EQUAL, IR_U8, cond, zero, false);
+            u32 first = lane_load(l, a, val_elem, (u32)lane);
+            u32 second = lane_load(l, b, val_elem, (u32)lane);
+            u32 chosen = emit(l, IR_SELECT, val_ir, holds, first, second);
+            lane_store(l, result, val_elem, (u32)lane, chosen);
+        }
+        break;
+    }
+    case BUILTIN_REDUCE: {
+        Types *types = l->types;
+        Token_Kind rop = (Token_Kind)l->s->token_kinds[l->s->node_tokens[items[0]]];
+        u32 vec_type = l->program->node_types[items[1]];
+        u32 element = types->elements[vec_type];
+        u64 lanes = types->counts[vec_type];
+        u32 v = lower_expression(l, items[1]);
+        result = lane_load(l, v, element, 0);
+        for (u64 lane = 1; lane < lanes; lane++) {
+            u32 x = lane_load(l, v, element, (u32)lane);
+            result = lane_operation(l, rop, element, result, x);
+        }
+        break;
+    }
+    case BUILTIN_BITS: {
+        Types *types = l->types;
+        u32 mask_type = l->program->node_types[items[0]];
+        u32 element = types->elements[mask_type];
+        u64 lanes = types->counts[mask_type];
+        bool is_bool = types->kinds[element] == KIND_BOOLEAN;
+        u32 top = (u32)types->sizes[element] * 8 - 1;
+        u32 m = lower_expression(l, items[0]);
+        u32 word = constant(l, IR_64, 0);
+        for (u64 lane = 0; lane < lanes; lane++) {
+            u32 x = lane_load(l, m, element, (u32)lane);
+            u32 bit;
+            if (is_bool) {
+                u32 wide = emit(l, IR_CONVERT, IR_64, x, IR_NO_VALUE, IR_NO_VALUE);
+                u32 zero = constant(l, IR_64, 0);
+                u32 nz = binary_value(l, IR_NOT_EQUAL, IR_U8, wide, zero, false);
+                bit = emit(l, IR_CONVERT, IR_64, nz, IR_NO_VALUE, IR_NO_VALUE);
+            } else {
+                u32 wide = emit(l, IR_CONVERT, IR_64, x, IR_NO_VALUE, IR_NO_VALUE);
+                u32 shifted = word_shift(l, IR_SHIFT_RIGHT, wide, top, false);
+                u32 one = constant(l, IR_64, 1);
+                bit = binary_value(l, IR_AND, IR_64, shifted, one, false);
+            }
+            u32 placed = word_shift(l, IR_SHIFT_LEFT, bit, (u32)lane, false);
+            word = binary_value(l, IR_OR, IR_64, word, placed, false);
+        }
+        result = emit(l, IR_CONVERT, node_ir_type(l, node), word, IR_NO_VALUE, IR_NO_VALUE);
         break;
     }
     default:
@@ -3576,6 +3928,37 @@ static u32 slice_literal(Lowerer *l, u32 node, u32 type) {
     return result;
 }
 
+static u32 lower_atomic_method(Lowerer *l, u32 node, u32 callee, Builtin builtin) {
+    Source *s = l->s;
+    Program *program = l->program;
+    Types *types = l->types;
+    u32 receiver = s->node_a[callee];
+    u32 recv_type = program->node_types[receiver];
+    u32 addr = types->kinds[recv_type] == KIND_POINTER ? lower_expression(l, receiver) : lower_address(l, receiver);
+    u32 atomic_type = types->kinds[recv_type] == KIND_POINTER ? types->elements[recv_type] : recv_type;
+    u32 inner = types->field_types[types->field_firsts[atomic_type]];
+    Ir_Type ir_type = ir_type_of(types, inner);
+    u32 arguments = s->node_b[node];
+    u32 count = list_count(s, arguments);
+    u32 *items = list_items(s, arguments);
+    u32 result = IR_NO_VALUE;
+    if (builtin == BUILTIN_ATOMIC_LOAD) {
+        result = emit(l, IR_LOAD, ir_type, addr, IR_NO_VALUE, IR_NO_VALUE);
+        l->ir->b2[result] = LOAD_VOLATILE;
+    } else {
+        static const u8 kinds[] = {ATOMIC_STORE, ATOMIC_ADD, ATOMIC_SUBTRACT, ATOMIC_AND, ATOMIC_OR, ATOMIC_XOR, ATOMIC_NAND, ATOMIC_EXCHANGE, ATOMIC_CAS};
+        u32 kind = kinds[builtin - BUILTIN_ATOMIC_STORE];
+        u32 order_index = kind == ATOMIC_CAS ? 2 : 1;
+        u32 order = order_index < count ? (u32)program->constants.integers[program->node_constants[items[order_index]]].low : ORDER_SEQUENTIAL;
+        u32 value = lower_expression(l, items[0]);
+        u32 replacement = kind == ATOMIC_CAS ? lower_expression(l, items[1]) : IR_NO_VALUE;
+        result = emit(l, IR_ATOMIC, kind == ATOMIC_STORE ? IR_VOID : ir_type, addr, value, replacement);
+        l->ir->b2[result] = (u8)(kind | (order << 4));
+        if (kind == ATOMIC_STORE) l->ir->types[result] = (u8)ir_type;
+    }
+    return result;
+}
+
 static u32 lower_call(Lowerer *l, u32 node) {
     Source *s = l->s;
     Program *program = l->program;
@@ -3583,8 +3966,12 @@ static u32 lower_call(Lowerer *l, u32 node) {
     u32 callee = s->node_a[node];
     u32 result = IR_NO_VALUE;
     if (program->node_modes[callee] == MODE_BUILTIN) {
-        u32 entity = program->node_entities[callee];
-        result = lower_builtin(l, node, (Builtin)program->entities.procedures[entity]);
+        if (s->node_kinds[callee] == NODE_SELECTOR && program->node_entities[callee] == 0) {
+            result = lower_atomic_method(l, node, callee, (Builtin)program->node_constants[callee]);
+        } else {
+            u32 entity = program->node_entities[callee];
+            result = lower_builtin(l, node, (Builtin)program->entities.procedures[entity]);
+        }
     } else if (program->node_modes[callee] == MODE_TYPE) {
         result = lower_conversion(l, node, list_items(s, s->node_b[node])[0]);
     } else {
@@ -3647,11 +4034,11 @@ static u32 lower_call(Lowerer *l, u32 node) {
         // A call with several results as the one argument: its results are
         // the first arguments, and the defaults follow them.
         u32 first_default = count;
-        bool spread_results = count == 1 && s->node_kinds[passed[0]] == NODE_CALL && types->kinds[program->node_types[passed[0]]] == KIND_TUPLE;
+        bool spread_results = count == 1 && types->kinds[program->node_types[passed[0]]] == KIND_TUPLE;
         if (spread_results) {
             u32 inner = passed[0];
             u32 inner_call = lower_expression(l, inner);
-            u32 inner_type = program->node_types[s->node_a[inner]];
+            u32 inner_type = tuple_source_type(l, inner);
             first_default = types->field_counts[program->node_types[inner]];
             for (u32 i = 0; i < first_default; i++) values[i] = call_result(l, inner_call, inner_type, i);
             count = 0;
@@ -3839,10 +4226,22 @@ static void lower_assign(Lowerer *l, u32 node) {
     u32 count = list_count(s, targets);
     Temp scratch = scratch_begin(&l->arena, 1);
     u32 *computed = ARENA_PUSH_ARRAY(scratch.arena, u32, count + 1);
+    bool atomic_done = false;
     if (op != TOKEN_EQUAL) {
         u32 target = list_items(s, targets)[0];
         u32 value_node = list_items(s, values)[0];
         u32 type = program->node_types[target];
+        if (types->kinds[type] == KIND_STRUCT && (types->flags[type] & TYPE_FLAG_ATOMIC) != 0) {
+            u32 inner = types->field_types[types->field_firsts[type]];
+            Ir_Type ir_type = ir_type_of(types, inner);
+            u32 addr = lower_address(l, target);
+            u32 rhs = lower_expression(l, value_node);
+            u8 kind = op == TOKEN_PLUS_EQUAL ? ATOMIC_ADD : op == TOKEN_MINUS_EQUAL ? ATOMIC_SUBTRACT :
+                      op == TOKEN_AND_EQUAL ? ATOMIC_AND : op == TOKEN_OR_EQUAL ? ATOMIC_OR : ATOMIC_XOR;
+            u32 ins = emit(l, IR_ATOMIC, ir_type, addr, rhs, IR_NO_VALUE);
+            l->ir->b2[ins] = (u8)(kind | (ORDER_SEQUENTIAL << 4));
+            atomic_done = true;
+        } else {
         Ir_Type ir_type = ir_type_of(types, type);
         bool is_signed = type_signed(types, type);
         u32 current = lower_expression(l, target);
@@ -3936,18 +4335,33 @@ static void lower_assign(Lowerer *l, u32 node) {
         }
         }
         computed[0] = result;
+        }
     } else if (list_count(s, values) == 1 && count > 1) {
         u32 value_node = list_items(s, values)[0];
         u32 call_node = value_node;
         Node_Kind value_kind = (Node_Kind)s->node_kinds[value_node];
         if (value_kind == NODE_OR_RETURN || value_kind == NODE_OR_BRANCH) call_node = s->node_a[value_node];
         u32 call = lower_expression(l, value_node);
-        u32 callee_type = program->node_types[s->node_a[call_node]];
+        u32 callee_type = tuple_source_type(l, call_node);
         for (u32 i = 0; i < count; i++) computed[i] = call_result(l, call, callee_type, i);
     } else {
+        if (count == 1) {
+            u32 target = list_items(s, targets)[0];
+            u32 ttype = program->node_types[target];
+            if (types->kinds[ttype] == KIND_STRUCT && (types->flags[ttype] & TYPE_FLAG_ATOMIC) != 0) {
+                u32 inner = types->field_types[types->field_firsts[ttype]];
+                Ir_Type ir_type = ir_type_of(types, inner);
+                u32 addr = lower_address(l, target);
+                u32 rhs = lower_expression(l, list_items(s, values)[0]);
+                u32 ins = emit(l, IR_ATOMIC, IR_VOID, addr, rhs, IR_NO_VALUE);
+                l->ir->b2[ins] = (u8)(ATOMIC_STORE | (ORDER_SEQUENTIAL << 4));
+                l->ir->types[ins] = (u8)ir_type;
+                atomic_done = true;
+            }
+        }
         // All values first, then the targets: a, b = b, a swaps. A value in
         // memory is copied first when several targets take values.
-        for (u32 i = 0; i < count; i++) {
+        for (u32 i = 0; !atomic_done && i < count; i++) {
             u32 value_node = list_items(s, values)[i];
             u32 type = program->node_types[list_items(s, targets)[i]];
             computed[i] = lower_expression(l, value_node);
@@ -3958,7 +4372,7 @@ static void lower_assign(Lowerer *l, u32 node) {
             }
         }
     }
-    for (u32 i = 0; i < count; i++) {
+    for (u32 i = 0; !atomic_done && i < count; i++) {
         u32 target = list_items(s, targets)[i];
         if (s->node_kinds[target] == NODE_NAME && text_equal(token_text(s, s->node_tokens[target]), TEXT("_"))) continue;
         u32 entity = s->node_kinds[target] == NODE_NAME ? program->node_entities[target] : 0;
@@ -3970,7 +4384,8 @@ static void lower_assign(Lowerer *l, u32 node) {
         } else if (soa_element(l, target, &soa, &soa_base, &soa_index)) {
             soa_scatter(l, soa, soa_base, soa_index, computed[i]);
         } else {
-            store_to(l, lower_address(l, target), computed[i], program->node_types[target]);
+            u32 addr = lower_address(l, target);
+            store_to_volatile(l, addr, computed[i], program->node_types[target], lvalue_is_volatile(l, target));
         }
     }
     scratch_end(scratch);
@@ -4000,7 +4415,7 @@ static void lower_declaration(Lowerer *l, u32 node) {
             Node_Kind value_kind = (Node_Kind)s->node_kinds[value_node];
             if (value_kind == NODE_OR_RETURN || value_kind == NODE_OR_BRANCH) call_node = s->node_a[value_node];
             u32 call = lower_expression(l, value_node);
-            u32 callee_type = program->node_types[s->node_a[call_node]];
+            u32 callee_type = tuple_source_type(l, call_node);
             for (u32 i = 0; i < name_count; i++) computed[i] = call_result(l, call, callee_type, i);
         } else {
             for (u32 i = 0; i < name_count; i++) {
@@ -4916,7 +5331,7 @@ static void lower_return(Lowerer *l, u32 node) {
     if (count == 1 && result_count > 1) {
         u32 value_node = list_items(s, values)[0];
         u32 call = lower_expression(l, value_node);
-        u32 callee_type = program->node_types[s->node_a[value_node]];
+        u32 callee_type = tuple_source_type(l, value_node);
         for (u32 i = 0; i < result_count; i++) computed[i] = call_result(l, call, callee_type, i);
     } else if (count == 0 && result_count > 0) {
         // Named results: their values now.
@@ -4933,9 +5348,9 @@ static void lower_return(Lowerer *l, u32 node) {
         u32 at = 0;
         for (u32 i = 0; i < count; i++) {
             u32 value_node = list_items(s, values)[i];
-            if (s->node_kinds[value_node] == NODE_CALL && types->kinds[program->node_types[value_node]] == KIND_TUPLE) {
+            if (types->kinds[program->node_types[value_node]] == KIND_TUPLE) {
                 u32 call = lower_expression(l, value_node);
-                u32 callee_type = program->node_types[s->node_a[value_node]];
+                u32 callee_type = tuple_source_type(l, value_node);
                 u32 tuple = program->node_types[value_node];
                 for (u32 r = 0; r < types->field_counts[tuple]; r++) computed[at++] = call_result(l, call, callee_type, r);
             } else {
@@ -5038,13 +5453,31 @@ static void lower_statement(Lowerer *l, u32 node) {
     case NODE_RETURN: lower_return(l, node); break;
     case NODE_BRANCH: lower_branch(l, node); break;
     case NODE_TAGGED: {
-        // #no_bounds_check and #bounds_check hold for their statement.
+        // #no_bounds_check, #bounds_check, #secure, and #reduce.
         Text name = token_text(s, s->node_tokens[node]);
-        bool saved = l->bounds_off;
-        if (text_equal(name, TEXT("no_bounds_check"))) l->bounds_off = true;
-        if (text_equal(name, TEXT("bounds_check"))) l->bounds_off = false;
-        lower_statement(l, s->node_a[node]);
-        l->bounds_off = saved;
+        if (text_equal(name, TEXT("secure"))) {
+            u32 assign = s->node_a[node];
+            u32 target = list_items(s, s->node_a[assign])[0];
+            u32 val_node = list_items(s, s->node_b[assign])[0];
+            u32 type = l->program->node_types[target];
+            u32 addr = lower_address(l, target);
+            bool zero_lit = s->node_kinds[val_node] == NODE_COMPOUND && list_count(s, s->node_b[val_node]) == 0;
+            if (zero_lit) {
+                u32 bytes = constant(l, IR_64, (i64)l->types->sizes[type]);
+                emit(l, IR_FILL, IR_VOID, addr, bytes, IR_NO_VALUE);
+            } else {
+                u32 val = lower_expression(l, val_node);
+                store_to_volatile(l, addr, val, type, true);
+            }
+        } else if (text_equal(name, TEXT("reduce"))) {
+            // Contract marker checked in check_statement; body already updates target.
+        } else {
+            bool saved = l->bounds_off;
+            if (text_equal(name, TEXT("no_bounds_check"))) l->bounds_off = true;
+            if (text_equal(name, TEXT("bounds_check"))) l->bounds_off = false;
+            lower_statement(l, s->node_a[node]);
+            l->bounds_off = saved;
+        }
         break;
     }
     default:

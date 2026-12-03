@@ -416,6 +416,13 @@ static u32 parse_bit_set_type(Parser *p) {
 }
 
 // '[' starts an array, a slice, a multi-pointer, or an enumerated array.
+static bool token_starts_type(Token_Kind kind) {
+    return kind == TOKEN_NAME || kind == TOKEN_STRUCT || kind == TOKEN_DISTINCT ||
+           kind == TOKEN_UNION || kind == TOKEN_ENUM || kind == TOKEN_BIT_SET ||
+           kind == TOKEN_PROC || kind == TOKEN_CARET || kind == TOKEN_LEFT_BRACKET ||
+           kind == TOKEN_HASH || kind == TOKEN_DOLLAR || kind == TOKEN_TYPEID;
+}
+
 static u32 parse_bracket_type(Parser *p) {
     u32 result = 0;
     u32 token = p->token++;
@@ -424,8 +431,13 @@ static u32 parse_bracket_type(Parser *p) {
         result = node_add(p, NODE_SLICE_TYPE, token, element, 0);
     } else if (peek(p) == TOKEN_CARET && peek_at(p, 1) == TOKEN_RIGHT_BRACKET) {
         p->token += 2;
+        u32 is_volatile = 0;
+        if (peek_name(p, "volatile") && token_starts_type(peek_at(p, 1))) {
+            p->token++;
+            is_volatile = 1;
+        }
         u32 element = parse_type(p);
-        result = node_add(p, NODE_MULTI_POINTER_TYPE, token, element, 0);
+        result = node_add(p, NODE_MULTI_POINTER_TYPE, token, element, is_volatile);
     } else if (peek(p) == TOKEN_QUESTION && peek_at(p, 1) == TOKEN_RIGHT_BRACKET) {
         p->token += 2;
         u32 element = parse_type(p);
@@ -599,8 +611,13 @@ static u32 parse_operand(Parser *p) {
     case TOKEN_LEFT_BRACKET: result = parse_bracket_type(p); break;
     case TOKEN_CARET: {
         p->token++;
+        u32 is_volatile = 0;
+        if (peek_name(p, "volatile") && token_starts_type(peek_at(p, 1))) {
+            p->token++;
+            is_volatile = 1;
+        }
         u32 element = parse_type(p);
-        result = node_add(p, NODE_POINTER_TYPE, token, element, 0);
+        result = node_add(p, NODE_POINTER_TYPE, token, element, is_volatile);
         break;
     }
     case TOKEN_DISTINCT: {
@@ -692,7 +709,29 @@ static u32 parse_postfix(Parser *p, u32 operand) {
         switch (peek(p)) {
         case TOKEN_LEFT_PARENTHESIS: {
             p->token++;
-            u32 arguments = parse_element_list(p, TOKEN_RIGHT_PARENTHESIS);
+            u32 arguments = 0;
+            Token_Kind first_kind = peek(p);
+            bool reduce_op = s->node_kinds[operand] == NODE_NAME &&
+                             text_equal(token_text(s, s->node_tokens[operand]), TEXT("reduce")) &&
+                             (first_kind == TOKEN_PLUS || first_kind == TOKEN_STAR || first_kind == TOKEN_AND || first_kind == TOKEN_OR || first_kind == TOKEN_TILDE) &&
+                             peek_at(p, 1) == TOKEN_COMMA;
+            if (reduce_op) {
+                i32 saved_level = p->expression_level;
+                p->expression_level = saved_level < 0 ? 0 : saved_level + 1;
+                u32 mark = list_begin(p);
+                u32 op_token = p->token++;
+                list_push(p, node_add(p, NODE_UNARY, op_token, 0, 0));
+                p->token++; // ','
+                while (peek(p) != TOKEN_RIGHT_PARENTHESIS && peek(p) != TOKEN_END && !p->failed) {
+                    list_push(p, parse_expression(p));
+                    if (!accept(p, TOKEN_COMMA)) break;
+                }
+                p->expression_level = saved_level;
+                expect(p, TOKEN_RIGHT_PARENTHESIS, "expected ')' after arguments");
+                arguments = list_end(p, mark);
+            } else {
+                arguments = parse_element_list(p, TOKEN_RIGHT_PARENTHESIS);
+            }
             operand = node_add(p, NODE_CALL, token, operand, arguments);
             break;
         }
@@ -733,15 +772,23 @@ static u32 parse_postfix(Parser *p, u32 operand) {
             operand = node_add(p, NODE_DEREFERENCE, token, operand, 0);
             break;
         case TOKEN_OR_RETURN:
-            p->token++;
-            operand = node_add(p, NODE_OR_RETURN, token, operand, 0);
+            if (s->node_kinds[operand] == NODE_CALL || s->node_kinds[operand] == NODE_TYPE_ASSERTION) {
+                p->token++;
+                operand = node_add(p, NODE_OR_RETURN, token, operand, 0);
+            } else {
+                more = false;
+            }
             break;
         case TOKEN_OR_BREAK:
         case TOKEN_OR_CONTINUE: {
-            p->token++;
-            u32 label = 0;
-            if (peek(p) == TOKEN_NAME) label = node_add(p, NODE_NAME, p->token++, 0, 0);
-            operand = node_add(p, NODE_OR_BRANCH, token, operand, label);
+            if (s->node_kinds[operand] == NODE_CALL || s->node_kinds[operand] == NODE_TYPE_ASSERTION) {
+                p->token++;
+                u32 label = 0;
+                if (peek(p) == TOKEN_NAME) label = node_add(p, NODE_NAME, p->token++, 0, 0);
+                operand = node_add(p, NODE_OR_BRANCH, token, operand, label);
+            } else {
+                more = false;
+            }
             break;
         }
         case TOKEN_LEFT_BRACE:
@@ -815,6 +862,9 @@ static int binary_precedence(Token_Kind kind) {
     case TOKEN_IF:
     case TOKEN_WHEN:
     case TOKEN_OR_ELSE:
+    case TOKEN_OR_RETURN:
+    case TOKEN_OR_BREAK:
+    case TOKEN_OR_CONTINUE:
         result = 1;
         break;
     case TOKEN_ELLIPSIS:
@@ -843,11 +893,17 @@ static int binary_precedence(Token_Kind kind) {
         break;
     case TOKEN_PLUS:
     case TOKEN_MINUS:
+    case TOKEN_PLUS_BAR:
+    case TOKEN_MINUS_BAR:
+    case TOKEN_PLUS_QUESTION:
+    case TOKEN_MINUS_QUESTION:
     case TOKEN_OR:
     case TOKEN_TILDE:
         result = 7;
         break;
     case TOKEN_STAR:
+    case TOKEN_STAR_BAR:
+    case TOKEN_STAR_QUESTION:
     case TOKEN_SLASH:
     case TOKEN_PERCENT:
     case TOKEN_PERCENT_PERCENT:
@@ -891,6 +947,12 @@ static u32 parse_binary(Parser *p, int precedence) {
         } else if (kind == TOKEN_OR_ELSE) {
             u32 right = parse_binary(p, next);
             left = node_add(p, NODE_OR_ELSE, operator_token, left, right);
+        } else if (kind == TOKEN_OR_RETURN) {
+            left = node_add(p, NODE_OR_RETURN, operator_token, left, 0);
+        } else if (kind == TOKEN_OR_BREAK || kind == TOKEN_OR_CONTINUE) {
+            u32 label = 0;
+            if (peek(p) == TOKEN_NAME) label = node_add(p, NODE_NAME, p->token++, 0, 0);
+            left = node_add(p, NODE_OR_BRANCH, operator_token, left, label);
         } else if (kind == TOKEN_RANGE_HALF || kind == TOKEN_RANGE_FULL || kind == TOKEN_ELLIPSIS) {
             u32 right = parse_binary(p, next);
             left = node_add(p, NODE_RANGE, operator_token, left, right);
@@ -1255,6 +1317,10 @@ static u32 parse_for(Parser *p, u32 label, u32 flags) {
     u32 result = 0;
     u32 token = p->token++;
     Source *s = p->source;
+    if (peek(p) == TOKEN_HASH && text_equal(token_text(s, p->token + 1), TEXT("simd"))) {
+        p->token += 2;
+        flags |= LOOP_SIMD;
+    }
     i32 saved = p->expression_level;
     p->expression_level = -1;
     if (peek(p) == TOKEN_LEFT_BRACE || peek(p) == TOKEN_DO) {
@@ -1513,15 +1579,31 @@ static u32 parse_statement(Parser *p) {
             p->token += 2;
             if (peek(p) != TOKEN_SWITCH) fail(p, "#partial comes before a switch");
             else result = parse_switch(p, 0, SWITCH_PARTIAL);
-        } else if (text_equal(name, TEXT("reverse")) || text_equal(name, TEXT("unroll"))) {
+        } else if (text_equal(name, TEXT("reverse")) || text_equal(name, TEXT("unroll")) || text_equal(name, TEXT("no_vectorize"))) {
             p->token += 2;
             if (peek(p) != TOKEN_FOR) fail(p, "this directive comes before a for");
-            else result = parse_for(p, 0, text_equal(name, TEXT("reverse")) ? LOOP_REVERSE : LOOP_UNROLL);
-        } else if (text_equal(name, TEXT("no_bounds_check")) || text_equal(name, TEXT("bounds_check"))) {
+            else result = parse_for(p, 0, text_equal(name, TEXT("reverse")) ? LOOP_REVERSE : text_equal(name, TEXT("unroll")) ? LOOP_UNROLL : LOOP_NO_VECTORIZE);
+        } else if (text_equal(name, TEXT("no_bounds_check")) || text_equal(name, TEXT("bounds_check")) || text_equal(name, TEXT("secure"))) {
             u32 name_token = p->token + 1;
             p->token += 2;
             u32 statement = parse_statement(p);
             result = node_add(p, NODE_TAGGED, name_token, statement, 0);
+        } else if (text_equal(name, TEXT("reduce"))) {
+            u32 name_token = p->token + 1;
+            p->token += 2;
+            if (expect(p, TOKEN_LEFT_PARENTHESIS, "expected '(' after #reduce")) {
+                u32 op_token = p->token;
+                Token_Kind op_kind = peek(p);
+                if (op_kind == TOKEN_PLUS || op_kind == TOKEN_STAR || op_kind == TOKEN_AND || op_kind == TOKEN_OR || op_kind == TOKEN_TILDE) {
+                    p->token++;
+                    if (expect(p, TOKEN_RIGHT_PARENTHESIS, "expected ')' after the reduction operator")) {
+                        u32 target = parse_expression(p);
+                        result = node_add(p, NODE_TAGGED, name_token, target, op_token);
+                    }
+                } else {
+                    fail(p, "expected a reduction operator (+, *, &, |, ~) in #reduce");
+                }
+            }
         } else {
             result = parse_simple_statement(p, 0, 0);
         }

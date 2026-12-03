@@ -130,6 +130,8 @@ enum {
     SWITCH_TYPE = 8, // switch v in x
     LOOP_REFERENCE = 16, // for &x in xs
     SWITCH_REFERENCE = 32, // switch &v in x: v is the variant in x itself
+    LOOP_SIMD = 64, // for #simd i in 0..<n: contract loop
+    LOOP_NO_VECTORIZE = 128, // #no_vectorize for ...: opt out of vectorisation
 };
 
 #define FILE_MOST 65536
