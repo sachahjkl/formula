@@ -16,6 +16,7 @@ typedef struct Job_Worker {
     Thread_Context context;
     System_Thread thread;
     u32 index;
+    u32 start_epoch;
     u8 *stack;
 } Job_Worker;
 
@@ -40,7 +41,7 @@ static void job_loop(Job_Batch *batch, u32 worker) {
 
 static void job_worker_entry(void *argument) {
     Job_Worker *worker = (Job_Worker *)argument;
-    u32 seen = 0;
+    u32 seen = worker->start_epoch;
     for (;;) {
         u32 epoch = job_epoch;
         while (epoch == seen) {
@@ -81,6 +82,7 @@ void jobs_run(Arena *arena, u32 threads, u64 seed, u32 count, Job_Work *work, vo
     while (job_started < threads) {
         Job_Worker *worker = &job_workers[job_started];
         worker->index = job_started;
+        worker->start_epoch = job_epoch;
         worker->stack = (u8 *)system_reserve(WORKER_STACK_SIZE);
         bool ready = worker->stack != NULL && thread_context_create(&worker->context);
         if (!ready || !system_thread_start(&worker->thread, job_worker_entry, worker, worker->stack + WORKER_STACK_SIZE, &worker->context)) break;

@@ -102,6 +102,7 @@ WIN_API void *FindFirstFileW(const u16 *file_name, Win_Find_Data_W *find_file_da
 WIN_API i32 FindNextFileW(void *find_file, Win_Find_Data_W *find_file_data);
 WIN_API i32 FindClose(void *find_file);
 WIN_API u32 GetModuleFileNameW(void *module_handle, u16 *file_name, u32 size);
+WIN_API void *GetModuleHandleA(const char *module_name);
 WIN_API void *LoadLibraryA(const char *library_file_name);
 WIN_API void *GetProcAddress(void *module_handle, const char *procedure_name);
 WIN_API u32 GetEnvironmentVariableA(const char *name, char *buffer, u32 size);
@@ -178,8 +179,12 @@ static i32 win_arena_exception_handler(Win_Exception_Pointers *info) {
                 result = WIN_EXCEPTION_CONTINUE_EXECUTION;
             }
         } else {
+            u64 image_base = (u64)GetModuleHandleA(NULL);
+            u64 rip = (u64)record->exception_address;
             system_write(SYSTEM_ERROR, TEXT("formula: unhandled access violation at rip="));
-            win_hex_write(SYSTEM_ERROR, (u64)record->exception_address);
+            win_hex_write(SYSTEM_ERROR, rip);
+            system_write(SYSTEM_ERROR, TEXT(" rva="));
+            win_hex_write(SYSTEM_ERROR, rip >= image_base ? rip - image_base : 0);
             system_write(SYSTEM_ERROR, TEXT(" address="));
             win_hex_write(SYSTEM_ERROR, fault_address);
             system_write(SYSTEM_ERROR, TEXT(" access="));

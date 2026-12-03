@@ -28,6 +28,7 @@ typedef struct Workspace {
     // The messages: the state of the loop of message_next. The check stays
     // between the rounds (src/md/infrastructure/units.md, layer 3).
     Text root;
+    u8 root_storage[4096];
     u32 state;
     u32 cursor;             // the next declaration of the wave
     u32 added_at_check;     // the texts that the check has
@@ -212,11 +213,37 @@ static void workspace_declarations(Workspace *w, Checker *waits) {
     }
 }
 
+static void workspace_release_program(Workspace *w) {
+    if (w->program != NULL && (w->compiled || w->checked)) {
+        source_destroy(&w->program->source);
+        arena_destroy(&w->program->rodata);
+        arena_destroy(&w->program->data);
+    }
+}
+
+// Reclaims the previous compile's arenas before a workspace begins a new
+// compile so repeated live recompiles stay flat in virtual and physical memory.
+static void workspace_reset_arena(Workspace *w) {
+    workspace_release_program(w);
+    arena_destroy(&w->arena);
+    if (!arena_create(&w->arena, (u64)1 << 36)) fault_stop(__FILE__, __LINE__, "the system refused the memory of a workspace");
+    w->program = ARENA_PUSH_ARRAY(&w->arena, Program, 1);
+    w->compiled = false;
+    w->checked = false;
+    w->declarations = (U32_Array){0};
+    w->checker = NULL;
+    w->sent = NULL;
+    w->checked_units = 0;
+}
+
 // A compile of the root of the workspace with all of its added texts, from
 // the sources. A check makes no code. The declarations of the root module are kept.
 static bool workspace_run(Interpreter *in, Workspace *w, bool check_only) {
+    if (w->compiled || w->checked) {
+        w->added_count = 0;
+        workspace_reset_arena(w);
+    }
     workspace_options(in, w, check_only);
-    if (w->compiled || w->checked) source_destroy(&w->program->source);
     bool result = compile(&w->arena, w->root, &w->options, in->program->source.diagnostics, w->program);
     w->compiled = result && !check_only;
     w->checked = result;
@@ -255,8 +282,8 @@ static i64 message_next(Interpreter *in, Workspace *w, u32 procedure) {
         switch (w->state) {
         case MESSAGES_CHECK: {
             // The first round: the sources and the texts added before it.
+            if (w->compiled || w->checked) workspace_reset_arena(w);
             workspace_options(in, w, true);
-            if (w->compiled || w->checked) source_destroy(&w->program->source);
             w->compiled = false;
             w->checked = true;
             w->checker = NULL;
@@ -364,36 +391,41 @@ static i64 host_call(Interpreter *in, Builtin builtin, const i64 *arguments, u32
             } else if (name.count == 0) {
                 fault(in, "the root of a workspace is empty", procedure);
             } else {
+                Temp root_scratch = scratch_begin(NULL, 0);
                 Text resolved;
                 if (!inside) {
-                    u8 *copy = arena_push(&w->arena, name.count + 1, 1);
-                    memcpy(copy, name.bytes, name.count);
-                    resolved = (Text){copy, name.count};
+                    resolved = name;
                 } else {
-                    resolved = text_join(&w->arena, folder, name);
+                    resolved = text_join(root_scratch.arena, folder, name);
                     if (impure) {
-                        Temp probe = scratch_begin(NULL, 0);
                         Text probe_bytes;
                         Text *probe_names;
                         u32 probe_count;
-                        bool joined_ok = system_file_read(probe.arena, resolved, &probe_bytes) ||
-                                         system_folder_list(probe.arena, resolved, &probe_names, &probe_count);
+                        bool joined_ok = system_file_read(root_scratch.arena, resolved, &probe_bytes) ||
+                                         system_folder_list(root_scratch.arena, resolved, &probe_names, &probe_count);
                         bool direct_ok = !joined_ok &&
-                                         (system_file_read(probe.arena, name, &probe_bytes) ||
-                                          system_folder_list(probe.arena, name, &probe_names, &probe_count));
-                        scratch_end(probe);
-                        if (direct_ok) {
-                            u8 *copy = arena_push(&w->arena, name.count + 1, 1);
-                            memcpy(copy, name.bytes, name.count);
-                            resolved = (Text){copy, name.count};
-                        }
+                                         (system_file_read(root_scratch.arena, name, &probe_bytes) ||
+                                          system_folder_list(root_scratch.arena, name, &probe_names, &probe_count));
+                        if (direct_ok) resolved = name;
                     }
                 }
-                w->root = resolved;
+                if (resolved.count >= sizeof(w->root_storage)) {
+                    scratch_end(root_scratch);
+                    fault(in, "the root path of a workspace is too long", procedure);
+                    break;
+                }
+                memcpy(w->root_storage, resolved.bytes, resolved.count);
+                w->root_storage[resolved.count] = 0;
+                w->root = (Text){w->root_storage, resolved.count};
+                scratch_end(root_scratch);
                 if (builtin == BUILTIN_HOST_WORKSPACE_BEGIN) {
                     // The messages start at the first message_next. When reusing
-                    // a workspace that already ran, clear its previous additions.
-                    if (w->compiled || w->checked) w->added_count = 0;
+                    // a workspace that already ran, clear its previous additions
+                    // and reclaim its arenas immediately.
+                    if (w->compiled || w->checked) {
+                        w->added_count = 0;
+                        workspace_reset_arena(w);
+                    }
                     w->added_at_check = 0;
                     w->state = MESSAGES_CHECK;
                     w->rounds = 0;
@@ -1235,7 +1267,7 @@ void interpreter_destroy(Checker *c) {
         arena_destroy(&in->data);
         arena_destroy(&in->heap);
         for (u32 i = 0; i < in->workspace_count; i++) {
-            if (in->workspaces[i].compiled || in->workspaces[i].checked) source_destroy(&in->workspaces[i].program->source);
+            workspace_release_program(&in->workspaces[i]);
             arena_destroy(&in->workspaces[i].arena);
         }
     }
