@@ -255,6 +255,7 @@ Standard library packages (`formula:` / `library/`):
 
 Freestanding core (zero OS imports — pure `#run`, Linux, Windows, UEFI, Modus):
 
+- `formula:audio`: [https://formula.modus.systems/ref/audio/](https://formula.modus.systems/ref/audio/)
 - `formula:bytes`: [https://formula.modus.systems/ref/bytes/](https://formula.modus.systems/ref/bytes/)
 - `formula:canvas`: [https://formula.modus.systems/ref/canvas/](https://formula.modus.systems/ref/canvas/)
 - `formula:collections`: [https://formula.modus.systems/ref/collections/](https://formula.modus.systems/ref/collections/)
@@ -263,6 +264,7 @@ Freestanding core (zero OS imports — pure `#run`, Linux, Windows, UEFI, Modus)
 - `formula:compress`: [https://formula.modus.systems/ref/compress/](https://formula.modus.systems/ref/compress/)
 - `formula:crypto`: [https://formula.modus.systems/ref/crypto/](https://formula.modus.systems/ref/crypto/)
 - `formula:encoding`: [https://formula.modus.systems/ref/encoding/](https://formula.modus.systems/ref/encoding/)
+- `formula:font`: [https://formula.modus.systems/ref/font/](https://formula.modus.systems/ref/font/)
 - `formula:format`: [https://formula.modus.systems/ref/format/](https://formula.modus.systems/ref/format/)
 - `formula:geometry`: [https://formula.modus.systems/ref/geometry/](https://formula.modus.systems/ref/geometry/)
 - `formula:glob`: [https://formula.modus.systems/ref/glob/](https://formula.modus.systems/ref/glob/)
@@ -283,10 +285,12 @@ Freestanding core (zero OS imports — pure `#run`, Linux, Windows, UEFI, Modus)
 - `formula:sort`: [https://formula.modus.systems/ref/sort/](https://formula.modus.systems/ref/sort/)
 - `formula:strings`: [https://formula.modus.systems/ref/strings/](https://formula.modus.systems/ref/strings/)
 - `formula:sync`: [https://formula.modus.systems/ref/sync/](https://formula.modus.systems/ref/sync/)
+- `formula:tar`: [https://formula.modus.systems/ref/tar/](https://formula.modus.systems/ref/tar/)
 - `formula:temporal`: [https://formula.modus.systems/ref/temporal/](https://formula.modus.systems/ref/temporal/)
 - `formula:testing`: [https://formula.modus.systems/ref/testing/](https://formula.modus.systems/ref/testing/)
 - `formula:utf8`: [https://formula.modus.systems/ref/utf8/](https://formula.modus.systems/ref/utf8/)
 - `formula:websocket`: [https://formula.modus.systems/ref/websocket/](https://formula.modus.systems/ref/websocket/)
+- `formula:zip`: [https://formula.modus.systems/ref/zip/](https://formula.modus.systems/ref/zip/)
 
 Executable & system formats:
 

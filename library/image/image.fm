@@ -38,7 +38,7 @@ module image
 // }
 // ```
 
-import "formula:hash"
+import "formula:compress"
 import "formula:memory"
 
 // Maximum width or height accepted by image encoders and decoders.
@@ -464,601 +464,24 @@ qoi_decode :: proc "contextless" (arena: ^memory.Arena, data: []u8) -> (image: I
 }
 
 // ============================================================================
-// Internal RFC 1950 (Zlib / Adler-32) & RFC 1951 (Deflate / Inflate)
+// PNG Codec (uses `formula:compress` for Zlib/Deflate and IEEE CRC-32)
 // ============================================================================
 
 @(private)
-ADLER32_MODULO :: u32(65521)
-
-@(private)
-adler32_bytes :: proc "contextless" (data: []u8) -> u32 {
-	sum_low := u32(1)
-	sum_high := u32(0)
-	offset := 0
-	length := len(data)
-	for offset < length {
-		chunk := length - offset
-		if chunk > 5552 do chunk = 5552
-		for index in 0 ..< chunk {
-			sum_low += u32(data[offset + index])
-			sum_high += sum_low
-		}
-		sum_low %= ADLER32_MODULO
-		sum_high %= ADLER32_MODULO
-		offset += chunk
+image_error_from_compress :: proc "contextless" (error: compress.Compress_Error) -> Image_Error {
+	switch error {
+	case .None:               return .None
+	case .Invalid_Argument:   return .Invalid_Argument
+	case .Invalid_Header:     return .Invalid_Data
+	case .Invalid_Data:       return .Invalid_Data
+	case .Invalid_Checksum:   return .Invalid_Checksum
+	case .Unsupported_Format: return .Unsupported_Format
+	case .Truncated_Input:    return .Truncated_Input
+	case .Output_Too_Small:   return .Invalid_Data
+	case .Out_Of_Memory:      return .Out_Of_Memory
 	}
-	return (sum_high << 16) | sum_low
+	return .Invalid_Data
 }
-
-@(private)
-DEFLATE_HASH_SIZE :: 4096
-
-@(private)
-DEFLATE_WINDOW_SIZE :: 32768
-
-@(private)
-DEFLATE_LENGTH_BASE :: [29]u16{
-	3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
-	35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
-}
-
-@(private)
-DEFLATE_LENGTH_EXTRA :: [29]u8{
-	0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
-	3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-}
-
-@(private)
-DEFLATE_DISTANCE_BASE :: [30]u16{
-	1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
-	257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-}
-
-@(private)
-DEFLATE_DISTANCE_EXTRA :: [30]u8{
-	0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
-	7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
-}
-
-@(private)
-DEFLATE_CODE_LENGTH_ORDER :: [19]u8{
-	16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-}
-
-@(private)
-Bit_Writer :: struct {
-	destination: []u8,
-	position:    int,
-	bit_buffer:  u32,
-	bit_count:   u32,
-	overflow:    bool,
-}
-
-@(private)
-bit_writer_write :: proc "contextless" (writer: ^Bit_Writer, value: u32, count: u32) {
-	if writer.overflow do return
-	writer.bit_buffer |= value << writer.bit_count
-	writer.bit_count += count
-	for writer.bit_count >= 8 {
-		if writer.position >= len(writer.destination) {
-			writer.overflow = true
-			return
-		}
-		writer.destination[writer.position] = u8(writer.bit_buffer & 0xFF)
-		writer.position += 1
-		writer.bit_buffer >>= 8
-		writer.bit_count -= 8
-	}
-}
-
-@(private)
-bit_writer_flush :: proc "contextless" (writer: ^Bit_Writer) {
-	if writer.overflow do return
-	if writer.bit_count > 0 {
-		if writer.position >= len(writer.destination) {
-			writer.overflow = true
-			return
-		}
-		writer.destination[writer.position] = u8(writer.bit_buffer & 0xFF)
-		writer.position += 1
-		writer.bit_buffer = 0
-		writer.bit_count = 0
-	}
-}
-
-@(private)
-reverse_bits :: proc "contextless" (code: u32, bit_count: u32) -> u32 {
-	result := u32(0)
-	value := code
-	for _ in 0 ..< bit_count {
-		result = (result << 1) | (value & 1)
-		value >>= 1
-	}
-	return result
-}
-
-@(private)
-deflate_emit_fixed_literal :: proc "contextless" (writer: ^Bit_Writer, symbol: int) {
-	if symbol <= 143 {
-		bit_writer_write(writer, reverse_bits(u32(0x30 + symbol), 8), 8)
-	} else if symbol <= 255 {
-		bit_writer_write(writer, reverse_bits(u32(0x190 + (symbol - 144)), 9), 9)
-	} else if symbol <= 279 {
-		bit_writer_write(writer, reverse_bits(u32(symbol - 256), 7), 7)
-	} else {
-		bit_writer_write(writer, reverse_bits(u32(0xC0 + (symbol - 280)), 8), 8)
-	}
-}
-
-@(private)
-deflate_emit_match :: proc "contextless" (writer: ^Bit_Writer, match_length: int, distance: int) {
-	length_slot := 28
-	if match_length < 258 {
-		for index in 0 ..< 28 {
-			if match_length < int(DEFLATE_LENGTH_BASE[index + 1]) {
-				length_slot = index
-				break
-			}
-		}
-	}
-	deflate_emit_fixed_literal(writer, 257 + length_slot)
-	length_extra_bits := u32(DEFLATE_LENGTH_EXTRA[length_slot])
-	if length_extra_bits > 0 {
-		bit_writer_write(writer, u32(match_length - int(DEFLATE_LENGTH_BASE[length_slot])), length_extra_bits)
-	}
-
-	distance_slot := 29
-	for index in 0 ..< 29 {
-		if distance < int(DEFLATE_DISTANCE_BASE[index + 1]) {
-			distance_slot = index
-			break
-		}
-	}
-	bit_writer_write(writer, reverse_bits(u32(distance_slot), 5), 5)
-	distance_extra_bits := u32(DEFLATE_DISTANCE_EXTRA[distance_slot])
-	if distance_extra_bits > 0 {
-		bit_writer_write(writer, u32(distance - int(DEFLATE_DISTANCE_BASE[distance_slot])), distance_extra_bits)
-	}
-}
-
-@(private)
-deflate_hash3 :: proc "contextless" (source: []u8, offset: int) -> int {
-	packed := (u32(source[offset]) << 16) | (u32(source[offset + 1]) << 8) | u32(source[offset + 2])
-	return int((packed * u32(2654435761)) >> 20)
-}
-
-@(private)
-zlib_stored_max_size :: proc "contextless" (raw_length: int) -> int {
-	block_count := 1
-	if raw_length > 0 {
-		block_count = (raw_length + 65534) / 65535
-	}
-	return 2 + raw_length + block_count * 5 + 4
-}
-
-@(private)
-zlib_compress_stored :: proc "contextless" (destination: []u8, source: []u8) -> (written: int, ok: bool) {
-	required := zlib_stored_max_size(len(source))
-	if len(destination) < required do return 0, false
-
-	// Zlib header: CMF=0x78 (deflate, 32 KiB window), FLG=0x01 (check bits valid).
-	destination[0] = 0x78
-	destination[1] = 0x01
-	position := 2
-
-	if len(source) == 0 {
-		destination[position] = 0x01 // BFINAL=1, BTYPE=00
-		write_u16_le(destination, position + 1, 0)
-		write_u16_le(destination, position + 3, 0xFFFF)
-		position += 5
-	} else {
-		offset := 0
-		for offset < len(source) {
-			chunk := len(source) - offset
-			if chunk > 65535 do chunk = 65535
-			is_final := offset + chunk >= len(source)
-			destination[position] = u8(1) if is_final else u8(0)
-			write_u16_le(destination, position + 1, u16(chunk))
-			write_u16_le(destination, position + 3, ~u16(chunk))
-			position += 5
-			_ = memory.bytes_copy(destination[position : position + chunk], source[offset : offset + chunk])
-			position += chunk
-			offset += chunk
-		}
-	}
-
-	write_u32_be(destination, position, adler32_bytes(source))
-	return position + 4, true
-}
-
-// Compresses `source` into a valid RFC 1950 Zlib stream (fixed-Huffman LZ77
-// Deflate with automatic stored-block fallback if incompressible).
-@(private)
-zlib_compress :: proc "contextless" (
-	destination: []u8,
-	source:      []u8,
-	hash_table:  ^[DEFLATE_HASH_SIZE]u32,
-) -> (written: int, ok: bool) {
-	stored_limit := zlib_stored_max_size(len(source))
-	if len(destination) < stored_limit do return 0, false
-	if len(source) == 0 do return zlib_compress_stored(destination, source)
-
-	for index in 0 ..< DEFLATE_HASH_SIZE {
-		hash_table[index] = 0
-	}
-
-	destination[0] = 0x78
-	destination[1] = 0x01
-	// Reserve 4 bytes at the tail for the Adler-32 trailer.
-	writer := Bit_Writer{
-		destination = destination[2 : stored_limit - 4],
-		position    = 0,
-	}
-
-	// BFINAL = 1 (1 bit), BTYPE = 01 fixed Huffman (2 bits).
-	bit_writer_write(&writer, 1, 1)
-	bit_writer_write(&writer, 1, 2)
-
-	source_length := len(source)
-	cursor := 0
-	for cursor < source_length && !writer.overflow {
-		best_length := 0
-		best_distance := 0
-
-		if cursor + 3 <= source_length {
-			bucket := deflate_hash3(source, cursor)
-			stored := hash_table[bucket]
-			hash_table[bucket] = u32(cursor + 1)
-
-			if stored != 0 {
-				candidate := int(stored) - 1
-				distance := cursor - candidate
-				if distance > 0 && distance <= DEFLATE_WINDOW_SIZE {
-					limit := source_length - cursor
-					if limit > 258 do limit = 258
-					matched := 0
-					for matched < limit && source[candidate + matched] == source[cursor + matched] {
-						matched += 1
-					}
-					if matched >= 3 {
-						best_length = matched
-						best_distance = distance
-					}
-				}
-			}
-		}
-
-		if best_length >= 3 {
-			deflate_emit_match(&writer, best_length, best_distance)
-			// Update hash entries for intermediate positions inside short matches.
-			update_end := cursor + best_length
-			if update_end > source_length - 2 do update_end = source_length - 2
-			for step := cursor + 1; step < update_end; step += 1 {
-				hash_table[deflate_hash3(source, step)] = u32(step + 1)
-			}
-			cursor += best_length
-		} else {
-			deflate_emit_fixed_literal(&writer, int(source[cursor]))
-			cursor += 1
-		}
-	}
-
-	// End-of-block symbol (256) and byte alignment.
-	deflate_emit_fixed_literal(&writer, 256)
-	bit_writer_flush(&writer)
-
-	if writer.overflow {
-		return zlib_compress_stored(destination, source)
-	}
-
-	total_without_trailer := 2 + writer.position
-	write_u32_be(destination, total_without_trailer, adler32_bytes(source))
-	return total_without_trailer + 4, true
-}
-
-@(private)
-Bit_Reader :: struct {
-	source:     []u8,
-	position:   int,
-	bit_buffer: u32,
-	bit_count:  u32,
-}
-
-@(private)
-bit_reader_read_bits :: proc "contextless" (reader: ^Bit_Reader, count: u32) -> (value: u32, ok: bool) {
-	for reader.bit_count < count {
-		if reader.position >= len(reader.source) do return 0, false
-		reader.bit_buffer |= u32(reader.source[reader.position]) << reader.bit_count
-		reader.position += 1
-		reader.bit_count += 8
-	}
-	mask := (u32(1) << count) - 1
-	result := reader.bit_buffer & mask
-	reader.bit_buffer >>= count
-	reader.bit_count -= count
-	return result, true
-}
-
-@(private)
-bit_reader_align_byte :: proc "contextless" (reader: ^Bit_Reader) {
-	discard := reader.bit_count & 7
-	reader.bit_buffer >>= discard
-	reader.bit_count -= discard
-}
-
-@(private)
-bit_reader_read_aligned_u16_le :: proc "contextless" (reader: ^Bit_Reader) -> (value: u16, ok: bool) {
-	low, low_ok := bit_reader_read_bits(reader, 8)
-	if !low_ok do return 0, false
-	high, high_ok := bit_reader_read_bits(reader, 8)
-	if !high_ok do return 0, false
-	return u16(low) | (u16(high) << 8), true
-}
-
-@(private)
-Huffman_Table :: struct {
-	counts:  [16]u16,
-	symbols: [288]u16,
-}
-
-@(private)
-huffman_build :: proc "contextless" (table: ^Huffman_Table, code_lengths: []u8) -> bool {
-	for index in 0 ..< 16 {
-		table.counts[index] = 0
-	}
-	for length in code_lengths {
-		if length > 15 do return false
-		table.counts[length] += 1
-	}
-	if int(table.counts[0]) == len(code_lengths) {
-		return true
-	}
-
-	left := 1
-	for bits in 1 ..= 15 {
-		left <<= 1
-		left -= int(table.counts[bits])
-		if left < 0 do return false
-	}
-
-	offsets: [16]u16
-	offsets[1] = 0
-	for bits in 1 ..< 15 {
-		offsets[bits + 1] = offsets[bits] + table.counts[bits]
-	}
-
-	for symbol in 0 ..< len(code_lengths) {
-		length := code_lengths[symbol]
-		if length != 0 {
-			table.symbols[offsets[length]] = u16(symbol)
-			offsets[length] += 1
-		}
-	}
-	return true
-}
-
-@(private)
-huffman_decode :: proc "contextless" (reader: ^Bit_Reader, table: ^Huffman_Table) -> (symbol: u16, ok: bool) {
-	code := 0
-	first := 0
-	index := 0
-	for bits in 1 ..= 15 {
-		bit, bit_ok := bit_reader_read_bits(reader, 1)
-		if !bit_ok do return 0, false
-		code |= int(bit)
-		count := int(table.counts[bits])
-		if code - count < first {
-			return table.symbols[index + (code - first)], true
-		}
-		index += count
-		first += count
-		first <<= 1
-		code <<= 1
-	}
-	return 0, false
-}
-
-@(private)
-deflate_build_fixed_tables :: proc "contextless" (literal_table: ^Huffman_Table, distance_table: ^Huffman_Table) -> bool {
-	literal_lengths: [288]u8
-	for symbol in 0 ..< 144 do literal_lengths[symbol] = 8
-	for symbol in 144 ..< 256 do literal_lengths[symbol] = 9
-	for symbol in 256 ..< 280 do literal_lengths[symbol] = 7
-	for symbol in 280 ..< 288 do literal_lengths[symbol] = 8
-	if !huffman_build(literal_table, literal_lengths[:]) do return false
-
-	distance_lengths: [32]u8
-	for symbol in 0 ..< 32 do distance_lengths[symbol] = 5
-	return huffman_build(distance_table, distance_lengths[:])
-}
-
-@(private)
-deflate_decode_huffman_block :: proc "contextless" (
-	reader:         ^Bit_Reader,
-	destination:    []u8,
-	output_cursor:  ^int,
-	literal_table:  ^Huffman_Table,
-	distance_table: ^Huffman_Table,
-) -> Image_Error {
-	for {
-		symbol, sym_ok := huffman_decode(reader, literal_table)
-		if !sym_ok do return .Invalid_Data
-
-		if symbol < 256 {
-			if output_cursor^ >= len(destination) do return .Invalid_Data
-			destination[output_cursor^] = u8(symbol)
-			output_cursor^ += 1
-		} else if symbol == 256 {
-			return .None
-		} else {
-			if symbol > 285 do return .Invalid_Data
-			length_slot := int(symbol - 257)
-			match_length := int(DEFLATE_LENGTH_BASE[length_slot])
-			extra_length_bits := u32(DEFLATE_LENGTH_EXTRA[length_slot])
-			if extra_length_bits > 0 {
-				extra_value, extra_ok := bit_reader_read_bits(reader, extra_length_bits)
-				if !extra_ok do return .Truncated_Input
-				match_length += int(extra_value)
-			}
-
-			distance_symbol, dist_ok := huffman_decode(reader, distance_table)
-			if !dist_ok || distance_symbol > 29 do return .Invalid_Data
-			distance := int(DEFLATE_DISTANCE_BASE[distance_symbol])
-			extra_distance_bits := u32(DEFLATE_DISTANCE_EXTRA[distance_symbol])
-			if extra_distance_bits > 0 {
-				extra_value, extra_ok := bit_reader_read_bits(reader, extra_distance_bits)
-				if !extra_ok do return .Truncated_Input
-				distance += int(extra_value)
-			}
-
-			if distance <= 0 || distance > output_cursor^ || distance > DEFLATE_WINDOW_SIZE {
-				return .Invalid_Data
-			}
-			if match_length > len(destination) - output_cursor^ {
-				return .Invalid_Data
-			}
-
-			for _ in 0 ..< match_length {
-				destination[output_cursor^] = destination[output_cursor^ - distance]
-				output_cursor^ += 1
-			}
-		}
-	}
-}
-
-@(private)
-zlib_decompress :: proc "contextless" (destination: []u8, source: []u8) -> (written: int, error: Image_Error) {
-	if len(source) < 6 do return 0, .Truncated_Input
-	compression_method_flags := source[0]
-	flags := source[1]
-	if (compression_method_flags & 0x0F) != 8 do return 0, .Unsupported_Format
-	if (compression_method_flags >> 4) > 7 do return 0, .Invalid_Data
-	if ((u32(compression_method_flags) << 8) | u32(flags)) % 31 != 0 do return 0, .Invalid_Data
-	if (flags & 0x20) != 0 do return 0, .Unsupported_Format
-
-	reader := Bit_Reader{
-		source   = source[2 : len(source) - 4],
-		position = 0,
-	}
-	output_cursor := 0
-	literal_table: Huffman_Table
-	distance_table: Huffman_Table
-	code_length_table: Huffman_Table
-
-	for {
-		final_flag, final_ok := bit_reader_read_bits(&reader, 1)
-		if !final_ok do return 0, .Truncated_Input
-		block_type, type_ok := bit_reader_read_bits(&reader, 2)
-		if !type_ok do return 0, .Truncated_Input
-
-		if block_type == 0 {
-			// Uncompressed stored block.
-			bit_reader_align_byte(&reader)
-			block_length, len_ok := bit_reader_read_aligned_u16_le(&reader)
-			if !len_ok do return 0, .Truncated_Input
-			complement, comp_ok := bit_reader_read_aligned_u16_le(&reader)
-			if !comp_ok do return 0, .Truncated_Input
-			if block_length != ~complement do return 0, .Invalid_Data
-
-			count := int(block_length)
-			if count > len(destination) - output_cursor do return 0, .Invalid_Data
-			for _ in 0 ..< count {
-				byte_value, byte_ok := bit_reader_read_bits(&reader, 8)
-				if !byte_ok do return 0, .Truncated_Input
-				destination[output_cursor] = u8(byte_value)
-				output_cursor += 1
-			}
-		} else if block_type == 1 {
-			// Fixed Huffman block.
-			if !deflate_build_fixed_tables(&literal_table, &distance_table) do return 0, .Invalid_Data
-			block_error := deflate_decode_huffman_block(&reader, destination, &output_cursor, &literal_table, &distance_table)
-			if block_error != .None do return 0, block_error
-		} else if block_type == 2 {
-			// Dynamic Huffman block.
-			literal_count_bits, hlit_ok := bit_reader_read_bits(&reader, 5)
-			distance_count_bits, hdist_ok := bit_reader_read_bits(&reader, 5)
-			code_count_bits, hclen_ok := bit_reader_read_bits(&reader, 4)
-			if !hlit_ok || !hdist_ok || !hclen_ok do return 0, .Truncated_Input
-
-			literal_count := int(literal_count_bits) + 257
-			distance_count := int(distance_count_bits) + 1
-			code_count := int(code_count_bits) + 4
-			if literal_count > 286 || distance_count > 30 do return 0, .Invalid_Data
-
-			code_lengths: [19]u8
-			for index in 0 ..< code_count {
-				bits_val, bits_ok := bit_reader_read_bits(&reader, 3)
-				if !bits_ok do return 0, .Truncated_Input
-				code_lengths[DEFLATE_CODE_LENGTH_ORDER[index]] = u8(bits_val)
-			}
-			if !huffman_build(&code_length_table, code_lengths[:]) do return 0, .Invalid_Data
-
-			combined_lengths: [320]u8
-			total_symbols := literal_count + distance_count
-			symbol_index := 0
-			for symbol_index < total_symbols {
-				sym, sym_ok := huffman_decode(&reader, &code_length_table)
-				if !sym_ok do return 0, .Invalid_Data
-				if sym < 16 {
-					combined_lengths[symbol_index] = u8(sym)
-					symbol_index += 1
-				} else if sym == 16 {
-					if symbol_index == 0 do return 0, .Invalid_Data
-					extra, extra_ok := bit_reader_read_bits(&reader, 2)
-					if !extra_ok do return 0, .Truncated_Input
-					repeat := 3 + int(extra)
-					if symbol_index + repeat > total_symbols do return 0, .Invalid_Data
-					previous_length := combined_lengths[symbol_index - 1]
-					for _ in 0 ..< repeat {
-						combined_lengths[symbol_index] = previous_length
-						symbol_index += 1
-					}
-				} else if sym == 17 {
-					extra, extra_ok := bit_reader_read_bits(&reader, 3)
-					if !extra_ok do return 0, .Truncated_Input
-					repeat := 3 + int(extra)
-					if symbol_index + repeat > total_symbols do return 0, .Invalid_Data
-					for _ in 0 ..< repeat {
-						combined_lengths[symbol_index] = 0
-						symbol_index += 1
-					}
-				} else if sym == 18 {
-					extra, extra_ok := bit_reader_read_bits(&reader, 7)
-					if !extra_ok do return 0, .Truncated_Input
-					repeat := 11 + int(extra)
-					if symbol_index + repeat > total_symbols do return 0, .Invalid_Data
-					for _ in 0 ..< repeat {
-						combined_lengths[symbol_index] = 0
-						symbol_index += 1
-					}
-				} else {
-					return 0, .Invalid_Data
-				}
-			}
-
-			// End-of-block symbol 256 must have a non-zero code length.
-			if combined_lengths[256] == 0 do return 0, .Invalid_Data
-			if !huffman_build(&literal_table, combined_lengths[:literal_count]) do return 0, .Invalid_Data
-			if !huffman_build(&distance_table, combined_lengths[literal_count : total_symbols]) do return 0, .Invalid_Data
-
-			block_error := deflate_decode_huffman_block(&reader, destination, &output_cursor, &literal_table, &distance_table)
-			if block_error != .None do return 0, block_error
-		} else {
-			return 0, .Invalid_Data
-		}
-
-		if final_flag == 1 do break
-	}
-
-	expected_adler := read_u32_be(source, len(source) - 4)
-	actual_adler := adler32_bytes(destination[:output_cursor])
-	if actual_adler != expected_adler do return 0, .Invalid_Checksum
-	return output_cursor, .None
-}
-
-// ============================================================================
-// PNG Codec
-// ============================================================================
 
 @(private)
 PNG_SIGNATURE :: [8]u8{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}
@@ -1109,7 +532,7 @@ png_parse_ihdr :: proc "contextless" (data: []u8) -> (header: Image_Header, colo
 	if !png_chunk_type_equals(data, 12, 'I', 'H', 'D', 'R') do return Image_Header{}, 0, .Invalid_Header
 
 	expected_crc := read_u32_be(data, 12 + 4 + 13)
-	actual_crc := hash.crc32_bytes(data[12 : 12 + 4 + 13], 0)
+	actual_crc := compress.crc32(data[12 : 12 + 4 + 13])
 	if actual_crc != expected_crc do return Image_Header{}, 0, .Invalid_Checksum
 
 	raw_width := read_u32_be(data, 16)
@@ -1212,7 +635,7 @@ png_write_chunk :: proc "contextless" (
 	if len(payload) > 0 {
 		_ = memory.bytes_copy(destination[type_offset + 4 : type_offset + 4 + len(payload)], payload)
 	}
-	crc := hash.crc32_bytes(destination[type_offset : type_offset + 4 + len(payload)], 0)
+	crc := compress.crc32(destination[type_offset : type_offset + 4 + len(payload)])
 	write_u32_be(destination, type_offset + 4 + len(payload), crc)
 	position^ += 12 + len(payload)
 }
@@ -1229,7 +652,7 @@ png_encode :: proc "contextless" (arena: ^memory.Arena, image: Image) -> (encode
 	row_bytes := image.width * 4
 	filtered_row_stride := 1 + row_bytes
 	filtered_total_size := image.height * filtered_row_stride
-	max_zlib_size := zlib_stored_max_size(filtered_total_size)
+	max_zlib_size := compress.zlib_compress_bound(filtered_total_size)
 	// PNG layout: 8 signature + 25 IHDR + (12 + zlib) IDAT + 12 IEND.
 	max_png_size := 8 + 25 + 12 + max_zlib_size + 12
 
@@ -1245,11 +668,6 @@ png_encode :: proc "contextless" (arena: ^memory.Arena, image: Image) -> (encode
 	}
 	candidate_row, candidate_ok := memory.arena_allocate_bytes(arena, row_bytes, 1)
 	if !candidate_ok {
-		memory.arena_reset(arena, start_mark)
-		return nil, .Out_Of_Memory
-	}
-	hash_table, table_ok := memory.arena_allocate(arena, [DEFLATE_HASH_SIZE]u32)
-	if !table_ok {
 		memory.arena_reset(arena, start_mark)
 		return nil, .Out_Of_Memory
 	}
@@ -1302,15 +720,15 @@ png_encode :: proc "contextless" (arena: ^memory.Arena, image: Image) -> (encode
 	output[idat_type_offset + 2] = 'A'
 	output[idat_type_offset + 3] = 'T'
 
-	compressed_length, comp_ok := zlib_compress(output[idat_payload_offset : idat_payload_offset + max_zlib_size], filtered, hash_table)
+	compressed_length, zlib_error := compress.zlib_compress_into(output[idat_payload_offset : idat_payload_offset + max_zlib_size], filtered, arena)
 	memory.arena_reset(arena, scratch_mark)
-	if !comp_ok {
+	if zlib_error != .None {
 		memory.arena_reset(arena, start_mark)
-		return nil, .Invalid_Data
+		return nil, image_error_from_compress(zlib_error)
 	}
 
 	write_u32_be(output, idat_header_offset, u32(compressed_length))
-	idat_crc := hash.crc32_bytes(output[idat_type_offset : idat_payload_offset + compressed_length], 0)
+	idat_crc := compress.crc32(output[idat_type_offset : idat_payload_offset + compressed_length])
 	write_u32_be(output, idat_payload_offset + compressed_length, idat_crc)
 	position = idat_payload_offset + compressed_length + 4
 
@@ -1349,7 +767,7 @@ png_decode :: proc "contextless" (arena: ^memory.Arena, data: []u8) -> (image: I
 		if chunk_length > len(data) - payload_offset - 4 do return Image{}, .Truncated_Input
 
 		expected_crc := read_u32_be(data, payload_offset + chunk_length)
-		actual_crc := hash.crc32_bytes(data[type_offset : payload_offset + chunk_length], 0)
+		actual_crc := compress.crc32(data[type_offset : payload_offset + chunk_length])
 		if actual_crc != expected_crc do return Image{}, .Invalid_Checksum
 
 		if png_chunk_type_equals(data, type_offset, 'I', 'D', 'A', 'T') {
@@ -1427,10 +845,10 @@ png_decode :: proc "contextless" (arena: ^memory.Arena, data: []u8) -> (image: I
 		return Image{}, .Out_Of_Memory
 	}
 
-	inflated_length, zlib_error := zlib_decompress(inflated, idat_stream)
+	inflated_length, zlib_error := compress.zlib_decompress_into(inflated, idat_stream)
 	if zlib_error != .None {
 		memory.arena_reset(arena, start_mark)
-		return Image{}, zlib_error
+		return Image{}, image_error_from_compress(zlib_error)
 	}
 	if inflated_length != expected_inflated_size {
 		memory.arena_reset(arena, start_mark)
