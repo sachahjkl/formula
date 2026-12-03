@@ -558,6 +558,138 @@ static u32 parse_procedure(Parser *p, u32 tag_list_mark, bool has_tags) {
     return result;
 }
 
+static u32 parse_asm_procedure(Parser *p) {
+    u32 result = 0;
+    u32 token = p->token;
+    u32 first_node = p->ranged ? p->node_next : p->source->node_count;
+    p->token++; // 'asm'
+    u32 convention = 0;
+    if (peek(p) == TOKEN_STRING) convention = p->token++;
+    u32 type = 0;
+    if (expect(p, TOKEN_LEFT_PARENTHESIS, "expected '(' to start the asm parameters")) {
+        u32 parameters = parse_field_list(p, TOKEN_RIGHT_PARENTHESIS, true);
+        u32 results = 0;
+        u32 flags = 0;
+        if (!p->failed && accept(p, TOKEN_ARROW)) {
+            if (accept(p, TOKEN_NOT)) {
+                flags |= PROCEDURE_DIVERGING;
+                results = empty_list(p);
+            } else if (peek(p) == TOKEN_LEFT_PARENTHESIS) {
+                p->token++;
+                results = parse_field_list(p, TOKEN_RIGHT_PARENTHESIS, true);
+            } else {
+                u32 type_token = p->token;
+                i32 saved_level = p->expression_level;
+                p->expression_level = -2;
+                u32 ret_type = parse_unary(p);
+                p->expression_level = saved_level;
+                if (!p->failed) {
+                    u32 mark = list_begin(p);
+                    u32 names = empty_list(p);
+                    u32 field_record[5] = {0, names, ret_type, 0, 0};
+                    list_push(p, node_add(p, NODE_FIELD, type_token, record_make(p, 5, field_record), 0));
+                    results = list_end(p, mark);
+                }
+            }
+        } else if (!p->failed) {
+            results = empty_list(p);
+        }
+        if (!p->failed) {
+            u32 type_record[4] = {convention, parameters, results, flags};
+            type = node_add(p, NODE_PROCEDURE_TYPE, token, record_make(p, 4, type_record), 0);
+        }
+    }
+    u32 body_token = 0;
+    u32 spec_start = 0;
+    u32 spec_end = 0;
+    u32 body_start = 0;
+    u32 body_end = 0;
+    if (!p->failed) {
+        u32 look = p->token;
+        while (p->source->token_kinds[look] == TOKEN_SEMICOLON) look++;
+        if (p->source->token_kinds[look] == TOKEN_LEFT_BRACKET) {
+            p->token = look;
+            body_token = p->token++;
+            spec_start = p->token;
+            while (peek(p) != TOKEN_RIGHT_BRACKET && peek(p) != TOKEN_END && !p->failed) {
+                skip_semicolons(p);
+                if (peek(p) == TOKEN_RIGHT_BRACKET) break;
+                if (accept(p, TOKEN_HASH)) {
+                    u32 dir = p->token;
+                    if (expect(p, TOKEN_NAME, "expected an asm directive after '#'")) {
+                        Text d = token_text(p->source, dir);
+                        if (text_equal(d, TEXT("volatile"))) {
+                            // Valid directive.
+                        } else if (text_equal(d, TEXT("clobber"))) {
+                            if (accept(p, TOKEN_PERCENT)) {
+                                expect(p, TOKEN_NAME, "expected a register name after '%'");
+                            } else if (peek_name(p, "memory")) {
+                                p->token++;
+                            } else {
+                                fail(p, "expected 'memory' or a register name after '#clobber'");
+                            }
+                        } else {
+                            fail_at(p, dir, "unknown asm directive: expected '#volatile' or '#clobber'");
+                        }
+                    }
+                } else if (peek(p) == TOKEN_NAME) {
+                    p->token++;
+                    bool tied = accept(p, TOKEN_ARROW);
+                    if (tied) expect(p, TOKEN_NAME, "expected a result name after '->'");
+                    if (!p->failed && (!tied || peek(p) == TOKEN_EQUAL)) {
+                        if (expect(p, TOKEN_EQUAL, "expected '=' or '->' in asm constraint")) {
+                            if (expect(p, TOKEN_PERCENT, "expected '%' before register name in asm constraint")) {
+                                if (expect(p, TOKEN_NAME, "expected a register name after '%'")) {
+                                    if (accept(p, TOKEN_PERIOD)) {
+                                        expect(p, TOKEN_NAME, "expected a flag name after '.'");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    fail(p, "expected an asm constraint or directive");
+                }
+                if (!p->failed) {
+                    skip_semicolons(p);
+                    if (peek(p) != TOKEN_RIGHT_BRACKET && !accept(p, TOKEN_COMMA)) {
+                        fail(p, "expected ',' or ']' after asm constraint");
+                    }
+                }
+            }
+            spec_end = p->token;
+            if (!p->failed) expect(p, TOKEN_RIGHT_BRACKET, "expected ']' to close asm constraints");
+        }
+    }
+    if (!p->failed) {
+        u32 look = p->token;
+        while (p->source->token_kinds[look] == TOKEN_SEMICOLON) look++;
+        if (p->source->token_kinds[look] == TOKEN_LEFT_BRACE) p->token = look;
+        if (body_token == 0) body_token = p->token;
+        if (expect(p, TOKEN_LEFT_BRACE, "expected '{' to start the asm body")) {
+            body_start = p->token;
+            while (peek(p) != TOKEN_RIGHT_BRACE && peek(p) != TOKEN_END && !p->failed) {
+                if (peek(p) == TOKEN_LEFT_BRACE) {
+                    fail(p, "unexpected '{' inside asm body");
+                } else {
+                    p->token++;
+                }
+            }
+            body_end = p->token;
+            if (!p->failed) expect(p, TOKEN_RIGHT_BRACE, "expected '}' to close the asm body");
+        }
+    }
+    if (!p->failed) {
+        u32 asm_record[4] = {spec_start, spec_end, body_start, body_end};
+        u32 body = node_add(p, NODE_ASM_BODY, body_token, record_make(p, 4, asm_record), 0);
+        u32 tags = empty_list(p);
+        u32 where = empty_list(p);
+        u32 fields[4] = {body, tags, where, first_node};
+        result = node_add(p, NODE_PROCEDURE, token, type, record_make(p, 4, fields));
+    }
+    return result;
+}
+
 static u32 parse_operand(Parser *p) {
     u32 result = 0;
     u32 token = p->token;
@@ -567,7 +699,8 @@ static u32 parse_operand(Parser *p) {
         if (peek(p) == TOKEN_LEFT_BRACKET && text_equal(token_text(p->source, token), TEXT("map"))) {
             fail_at(p, token, "formula has no map type: use Map(K, V) of the base library, whose procedures take an allocator");
         } else if (peek(p) == TOKEN_LEFT_PARENTHESIS && text_equal(token_text(p->source, token), TEXT("asm"))) {
-            fail_at(p, token, "inline assembly is not in formula: an intrinsic gives each instruction, as intrinsics.x86_cpuid");
+            p->token = token;
+            result = parse_asm_procedure(p);
         } else {
             result = node_add(p, NODE_NAME, token, 0, 0);
         }
@@ -736,6 +869,10 @@ static u32 parse_postfix(Parser *p, u32 operand) {
             break;
         }
         case TOKEN_LEFT_BRACKET: {
+            if (p->expression_level <= -2) {
+                more = false;
+                break;
+            }
             p->token++;
             p->expression_level++;
             u32 low = 0;

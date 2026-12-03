@@ -3121,7 +3121,7 @@ static bool numbered_op(Ir_Op op) {
 // when it takes its address (lower), so the call leaves its bytes unchanged.
 static bool argument_in_memory(Ir *ir, Program *program, u32 call, u32 place) {
     bool result = false;
-    if (ir->ops[call] == IR_CALL && !program->procedure_imports[ir->a[call]]) {
+    if (ir->ops[call] == IR_CALL && !program->procedure_imports[ir->a[call]] && !procedure_is_asm(program, ir->a[call])) {
         Types *types = &program->types;
         u32 type = program->procedure_types[ir->a[call]];
         if (!type_call_is_sysv_c(types, type) && !type_call_is_win64(types, type)) {
@@ -4226,7 +4226,7 @@ static u8 *private_slots_find(Ir *ir, Program *program, Arena *arena) {
 
 // Whether the instruction may write the memory of the key. A private slot
 // meets only the stores to itself.
-static bool access_clobbers(Ir *ir, u32 w, const Ir_Access *key, const u8 *private_slots) {
+static bool access_clobbers(Ir *ir, Program *program, u32 w, const Ir_Access *key, const u8 *private_slots) {
     Ir_Op op = (Ir_Op)ir->ops[w];
     bool result = false;
     bool private_key = key->base < ir->count && private_slots[key->base];
@@ -4236,7 +4236,8 @@ static bool access_clobbers(Ir *ir, u32 w, const Ir_Access *key, const u8 *priva
             ir_access_of(ir, w, &written);
             bool vol = op == IR_STORE && (ir->b2[w] & STORE_VOLATILE) != 0;
             result = vol || (written.base == key->base && !ir_access_apart(ir, &written, key));
-        } else if (op == IR_FENCE || op == IR_ATOMIC || (op == IR_LOAD && (ir->b2[w] & LOAD_VOLATILE))) {
+        } else if (op == IR_FENCE || op == IR_ATOMIC || (op == IR_LOAD && (ir->b2[w] & LOAD_VOLATILE)) ||
+                   (op == IR_CALL && procedure_asm_clobbers_memory(program, ir->a[w]))) {
             result = true;
         }
     } else if (op == IR_STORE || op == IR_VECTOR_STORE) {
@@ -4258,10 +4259,10 @@ static bool access_clobbers(Ir *ir, u32 w, const Ir_Access *key, const u8 *priva
     return result;
 }
 
-static bool block_clobbers(Ir *ir, u32 block, u32 from, u32 to, const Ir_Access *key, const u8 *private_slots) {
+static bool block_clobbers(Ir *ir, Program *program, u32 block, u32 from, u32 to, const Ir_Access *key, const u8 *private_slots) {
     U32_Array *list = &ir->block_instructions[block];
     bool result = false;
-    for (u32 k = from; k < to && k < list->count && !result; k++) result = access_clobbers(ir, list->items[k], key, private_slots);
+    for (u32 k = from; k < to && k < list->count && !result; k++) result = access_clobbers(ir, program, list->items[k], key, private_slots);
     return result;
 }
 
@@ -4305,7 +4306,7 @@ void loads_forward_with(Ir *ir, Program *program, const Ir_Cfg *cfg) {
                             found = w;
                             found_block = at;
                             found_place = j - 1;
-                        } else if (access_clobbers(ir, w, &key, private_slots)) {
+                        } else if (access_clobbers(ir, program, w, &key, private_slots)) {
                             stopped = true;
                         }
                     }
@@ -4361,10 +4362,10 @@ void loads_forward_with(Ir *ir, Program *program, const Ir_Cfg *cfg) {
                     // The rest of the block of the access, the start of the
                     // block of the load, and each block between, whole.
                     U32_Array *found_list = &ir->block_instructions[found_block];
-                    if (block_clobbers(ir, found_block, found_place + 1, found_list->count, &key, private_slots)) clean = false;
-                    if (clean && block_clobbers(ir, block, 0, k, &key, private_slots)) clean = false;
+                    if (block_clobbers(ir, program, found_block, found_place + 1, found_list->count, &key, private_slots)) clean = false;
+                    if (clean && block_clobbers(ir, program, block, 0, k, &key, private_slots)) clean = false;
                     for (u32 b = 0; b < blocks && clean; b++) {
-                        if (forward[b] == stamp && backward[b] == stamp && block_clobbers(ir, b, 0, ir->block_instructions[b].count, &key, private_slots)) clean = false;
+                        if (forward[b] == stamp && backward[b] == stamp && block_clobbers(ir, program, b, 0, ir->block_instructions[b].count, &key, private_slots)) clean = false;
                     }
                 }
                 if (clean) {

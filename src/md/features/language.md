@@ -96,8 +96,24 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 - **A `foreign` block of Odin is a list of declarations of its scope.** `foreign _ { ... }` and `foreign name { ... }` parse at the level of the file and in a block, as in a `when`. Each declaration keeps the attributes of the block before its own (`@(link_prefix)`, for the build program). A procedure type with no call form takes the one of `@(default_calling_convention)`. The name of the library and `foreign import name "path"` (or `{"a", "b"}`) are read and dropped: the build binds a declaration with no body by its name, never by a library of the host.
 - **An attribute on an import** (`@(require) import "x"`) is read and dropped: each import is a part of the build.
 - **Attributes.** The compiler acts on the attributes that it knows (`@(export)`, `@(private)`, `@(link_name)`, `@(rodata)`, `@(require_results)`, `@(optimization_mode)`, `@(enable_target_feature)`, `@(static)`). It keeps each other attribute on its declaration, with no check, for the build program: `@(log_fact)` of modus is read by the build program of modus, not by the compiler.
-- **Intrinsics first, inline assembly later.** An instruction that the language does not give is an intrinsic: `x86_cpuid(leaf, subleaf) -> (eax, ebx, ecx, edx)`, `x86_xgetbv(register) -> (low, high)`, `x86_rdrand() -> (value, ok)`, `x86_rdseed() -> (value, ok)`. At compile time they stop the run: their values depend on the host. The parser stops at `asm(` with the diagnostic "inline assembly is not in formula". The 35 uses of `asm()` of the fork of Odin in modus become intrinsics.
-- **The instructions of a kernel are intrinsics too**, one for each instruction or fixed sequence that modus runs. Each one takes its operands in the registers of the instruction, and the optimiser never removes or moves it:
+- **First-class inline assembly (`asm(...)`) procedures and intrinsics.** Low-level processor instructions are written either as intrinsics (`base:intrinsics`, e.g. `x86_cpuid`, `x86_xgetbv`, `x86_rdrand`, `x86_rdseed`) or directly as typed `asm(...)` procedures in the syntax of Modus:
+
+  ```
+  name :: asm(param1: T1, param2: T2) -> (out1: R1, out2: R2) [
+      param1 = %reg,
+      param2 -> out1 = %reg,
+      out2 = %flags.c,
+      #volatile,
+      #clobber memory,
+      #clobber %flags,
+      #clobber %rbx,
+  ] {
+      instruction operands...
+  }
+  ```
+
+  An `asm(...)` procedure has a normal procedure type (0 or more scalar/pointer parameters and 0, 1, or multiple results), explicit register or flag bindings (`name = %reg`, `in -> out = %reg`, `out = %flags.<cc>`), optional `#volatile` and `#clobber` directives, and an x86-64 Intel-syntax instruction body where operands reference parameters/results (`name` or `$name`), physical registers (`%rax`, `%cr0`, `%dr6`, etc.), immediates, and memory operands (`[base + index * scale + disp]`, `[%gs: 16]`, `[%fs: 0]`). The backend allocates free registers for unpinned operands, preserves any callee-saved registers that the template pins or clobbers, emits exact x86-64 machine code bytes, and canonicalises narrow results. Calls to `asm(...)` procedures are never inlined, eliminated, merged, or hoisted, and `#clobber memory` acts as a full memory barrier in the optimiser. At compile time (`#run`), `asm(...)` procedures stop the interpreter with a diagnostic because their behaviour depends on the target processor.
+- **The instructions of a kernel also exist as intrinsics**, one for each instruction or fixed sequence that modus runs. Each one takes its operands in the registers of the instruction, and the optimiser never removes or moves it:
 
   | Intrinsic | Instruction |
   |---|---|
@@ -114,7 +130,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
   | `x86_div(low, high, divisor: u64) -> (quotient, remainder: u64)` | `div` of rdx:rax: the processor faults on a divisor of 0 and on a quotient past 64 bits |
   | `x86_rep_movsb(destination, source, count: u64) -> (destination_end, source_end, count_left: u64)` | `cld`, then `rep movsb`: upward, one byte after the other |
 
-  N, the number of a register, is a constant: one intrinsic for each class of register, not one for each register. `x86_div` and `x86_rep_movsb` run at compile time with the results of the instruction; each other one stops the run, because it needs the processor of the target in its kernel mode. `stac` and `clac` around a copy are two calls: `x86_stac()`, then `x86_rep_movsb`, then `x86_clac()`. An intrinsic needs a change of the compiler for each new instruction, so inline assembly with declared inputs, outputs and clobbers, as the `asm()` of the fork has, is a later step (`ROADMAP.md`, "Maybe"). The declarations let the allocator and the optimiser keep their facts around the block.
+  N, the number of a register, is a constant: one intrinsic for each class of register, not one for each register. `x86_div` and `x86_rep_movsb` run at compile time with the results of the instruction; each other one stops the run, because it needs the processor of the target in its kernel mode. `stac` and `clac` around a copy are two calls: `x86_stac()`, then `x86_rep_movsb`, then `x86_clac()`.
 - **No closure, no capture, no overload by type.** A procedure group (`proc{a, b}`) is an explicit list, as Odin.
 
 ## Polymorphism

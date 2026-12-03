@@ -178,7 +178,7 @@ void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Pi
             // An instance of a polymorphic procedure cannot be lowered on a worker
             // thread because snapshot loading mutates shared node facts; use the
             // immutable IR pre-lowered in call_counts_compute when available.
-            if (callee_procedure == procedure || program->procedure_imports[callee_procedure]) continue;
+            if (callee_procedure == procedure || program->procedure_imports[callee_procedure] || procedure_is_asm(program, callee_procedure)) continue;
             u32 callee_entity = program->procedure_entities[callee_procedure];
             u32 callee_flags = callee_entity != 0 ? program->entities.flags[callee_entity] : 0;
             bool force_no_inline = (callee_flags & ENTITY_FORCE_NO_INLINE) != 0;
@@ -229,7 +229,7 @@ void call_counts_compute(Program *program, Arena *arena) {
     bool have_pieces = arena_create(&piece_bytes, (u64)1 << 24) && arena_create(&piece_lists, (u64)1 << 22);
     Arena *conflicts[1] = {arena};
     for (u32 p = 0; p < program->procedure_count && have_pieces; p++) {
-        if (program->procedure_snapshots[p] == NULL || program->procedure_imports[p]) continue;
+        if (program->procedure_snapshots[p] == NULL || program->procedure_imports[p] || procedure_is_asm(program, p)) continue;
         u32 entity = program->procedure_entities[p];
         u32 flags = entity != 0 ? program->entities.flags[entity] : 0;
         bool force_no_inline = (flags & ENTITY_FORCE_NO_INLINE) != 0;

@@ -604,6 +604,7 @@ u32 procedure_register(Checker *c, u32 node, u32 entity, u32 type) {
             c->procedure_complete[result] = 0;
             c->procedure_waiting[result] = 0;
             program->procedure_imports[result] = 0;
+            program->procedure_asms[result] = NULL;
             program->procedure_context_uses[result] = 0;
             program->procedure_context_pushes[result] = 0;
         }
@@ -1718,10 +1719,12 @@ static void bodies_speculate(Checker *c) {
     u32 count = 0;
     for (u32 p = 0; p < total; p++) {
         bool literal = s->node_kinds[program->procedure_nodes[p]] == NODE_PROCEDURE;
+        u32 body = literal ? record_field(s, s->node_b[program->procedure_nodes[p]], 0) : 0;
+        bool is_asm = body != 0 && s->node_kinds[body] == NODE_ASM_BODY;
         // A body whose declaration waits waits with it, on one thread.
         u32 entity = program->procedure_entities[p];
         bool waits = entity != 0 && e->states[entity] == ENTITY_WAITING;
-        if (!c->procedure_done[p] && !program->procedure_imports[p] && program->procedure_snapshots[p] == NULL && literal && !waits) work->procedures[count++] = p;
+        if (!c->procedure_done[p] && !program->procedure_imports[p] && !is_asm && program->procedure_snapshots[p] == NULL && literal && !waits) work->procedures[count++] = p;
     }
     work->entity_starts = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
     work->entity_limits = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
@@ -1933,6 +1936,7 @@ Checker *check_begin(Arena *arena, Program *program, bool waits) {
     program->procedure_entity_ends = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
     program->procedure_snapshots = ARENA_PUSH_ARRAY(arena, Snapshot *, PROCEDURE_CAPACITY);
     program->procedure_imports = ARENA_PUSH_ARRAY(arena, u8, PROCEDURE_CAPACITY);
+    program->procedure_asms = ARENA_PUSH_ARRAY(arena, void *, PROCEDURE_CAPACITY);
     program->procedure_context_uses = ARENA_PUSH_ARRAY(arena, u32, PROCEDURE_CAPACITY);
     program->procedure_context_pushes = ARENA_PUSH_ARRAY(arena, u8, PROCEDURE_CAPACITY);
 

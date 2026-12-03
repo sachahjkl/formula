@@ -2182,15 +2182,19 @@ static void generate_job(void *argument, u32 worker, u32 index) {
     generation->call_firsts[index] = e->call_offsets.count;
     generation->reference_firsts[index] = e->references.count;
     if (piece->error_count == 0) {
-        Generator generator = {0};
-        generator.program = program;
-        generator.ir = ir;
-        generator.arena = scratch.arena;
-        generator.e = e;
-        generator.keeps_context = program->procedure_context_uses[procedure] != 0 || program->procedure_context_pushes[procedure] != 0;
-        generator.win64 = type_call_is_win64(&program->types, program->procedure_types[procedure]);
-        generator.release = program->source.options != NULL && program->source.options->release;
-        generate_procedure(&generator, procedure);
+        if (procedure_is_asm(program, procedure)) {
+            x64_emit_asm_procedure(program, procedure, e);
+        } else {
+            Generator generator = {0};
+            generator.program = program;
+            generator.ir = ir;
+            generator.arena = scratch.arena;
+            generator.e = e;
+            generator.keeps_context = program->procedure_context_uses[procedure] != 0 || program->procedure_context_pushes[procedure] != 0;
+            generator.win64 = type_call_is_win64(&program->types, program->procedure_types[procedure]);
+            generator.release = program->source.options != NULL && program->source.options->release;
+            generate_procedure(&generator, procedure);
+        }
     }
     generation->code_ends[index] = x64_code_offset(e);
     generation->call_ends[index] = e->call_offsets.count;
@@ -2428,19 +2432,23 @@ bool generate(Arena *arena, Program *program) {
 }
 
 void x64_generate_jit_ir(Arena *arena, Program *program, Ir *ir, u32 procedure, Emitter *emitter, void *host_trampoline, void *host_interpreter) {
-    Generator generator = {0};
-    generator.program = program;
-    generator.ir = ir;
-    generator.arena = arena;
-    generator.e = emitter;
-    // Always preserve r15 as Formula's context pointer during --impure #run,
-    // because whole-program check_context has not run yet during typecheck.
-    generator.keeps_context = true;
-    generator.win64 = procedure != NO_PROCEDURE && type_call_is_win64(&program->types, program->procedure_types[procedure]);
-    generator.release = false;
-    generator.host_trampoline = host_trampoline;
-    generator.host_interpreter = host_interpreter;
-    generator.current_procedure = procedure;
-    ir->arena = arena;
-    generate_procedure(&generator, procedure);
+    if (procedure != NO_PROCEDURE && procedure_is_asm(program, procedure)) {
+        x64_emit_asm_procedure(program, procedure, emitter);
+    } else {
+        Generator generator = {0};
+        generator.program = program;
+        generator.ir = ir;
+        generator.arena = arena;
+        generator.e = emitter;
+        // Always preserve r15 as Formula's context pointer during --impure #run,
+        // because whole-program check_context has not run yet during typecheck.
+        generator.keeps_context = true;
+        generator.win64 = procedure != NO_PROCEDURE && type_call_is_win64(&program->types, program->procedure_types[procedure]);
+        generator.release = false;
+        generator.host_trampoline = host_trampoline;
+        generator.host_interpreter = host_interpreter;
+        generator.current_procedure = procedure;
+        ir->arena = arena;
+        generate_procedure(&generator, procedure);
+    }
 }

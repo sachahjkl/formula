@@ -6005,9 +6005,12 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir, Data_Piece *pi
         }
     }
     if (sysv_c) scratch_end(sysv_scratch);
-    // An import: the build binds it; until then a call of it traps.
-    if (imported) emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
-    else lower_block(l, s->node_a[body]);
+    // An import or inline asm procedure has no statement body to lower.
+    if (imported || (body != 0 && s->node_kinds[body] == NODE_ASM_BODY)) {
+        emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+    } else {
+        lower_block(l, s->node_a[body]);
+    }
     if (l->block != NO_BLOCK) {
         // The end of a body with no result returns; a body with one cannot reach here.
         u32 values[1] = {0};

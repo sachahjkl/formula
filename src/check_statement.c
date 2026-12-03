@@ -1152,9 +1152,13 @@ static void check_body(Checker *c, u32 procedure) {
             if (types->field_flags[first + i] & FIELD_USING) using_declare(c, entity, type_node);
         }
     }
-    check_statement_list(c, s->node_a[body]);
-    if (types->result_counts[type] > 0 && !terminates(c, body)) {
-        error_at(c, body, "the procedure has a result, so its body must end with a return");
+    if (s->node_kinds[body] == NODE_ASM_BODY) {
+        asm_check_procedure(c, procedure, body);
+    } else {
+        check_statement_list(c, s->node_a[body]);
+        if (types->result_counts[type] > 0 && !terminates(c, body)) {
+            error_at(c, body, "the procedure has a result, so its body must end with a return");
+        }
     }
 
     program->procedure_entity_ends[procedure] = c->speculative ? c->entity_next : program->entities.count;

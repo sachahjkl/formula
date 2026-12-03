@@ -307,6 +307,7 @@ typedef struct Program {
     u32 *procedure_entity_ends;
     Snapshot **procedure_snapshots;   // NULL, or the facts of an instance
     u8 *procedure_imports;            // 1: a declaration with no body, which the build binds
+    void **procedure_asms;            // NULL, or Asm_Proc * for an inline asm(...) procedure
     // The instances of polymorphic procedures: four words each: entity,
     // first word of the key, count of words, procedure. The keys are in instance_keys.
     U32_Array instances;
@@ -403,5 +404,11 @@ static inline u32 named_procedure(Program *program, u32 node) {
     bool instance = (program->entities.flags[entity] & ENTITY_POLYMORPHIC) && program->node_constants[node] != 0;
     return instance ? program->node_constants[node] - 1 : program->entities.procedures[entity];
 }
+
+static inline bool procedure_is_asm(const Program *program, u32 procedure) {
+    return program->procedure_asms != NULL && procedure < program->procedure_count && program->procedure_asms[procedure] != NULL;
+}
+
+bool procedure_asm_clobbers_memory(const Program *program, u32 procedure);
 
 #endif

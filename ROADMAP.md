@@ -32,7 +32,6 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 - **Native execution of pure compile-time code**: opt-in `--impure` already JIT-compiles `#run` to native x86-64 under W^X for interactive host tools such as `examples/visualiser/`; accelerating pure `#run` waits for a measure that shows the SSA interpreter above 10% of a Modus build ([src/md/features/metaprogramming.md](src/md/features/metaprogramming.md)).
 - **ARM64**: the module contract of Modus names it as a second target. Waits for a decision of the owner after the x86-64 switch.
-- **Inline assembly**: blocks with declared inputs, outputs, and clobbers so a new instruction needs no compiler change. Waits for a use that an intrinsic does not cover ([src/md/features/language.md](src/md/features/language.md)).
 - **A debug backend in one pass** (the form of TPDE, 2025) or **copy-and-patch stencils**: contradicts [src/md/infrastructure/compiler_architecture.md](src/md/infrastructure/compiler_architecture.md), "Refused forms". Waits for a measure showing code generation above half of a 16-thread Modus debug build.
 - **Incremental builds by declaration**: contradicts [src/md/infrastructure/compiler_architecture.md](src/md/infrastructure/compiler_architecture.md), "Refused forms". Waits for a measure showing a 16-thread Modus debug build above 2 s.
 - **The checker writes the IR** (the form of SemIR of Carbon): waits for a measure showing lowering above 15% of a debug build.

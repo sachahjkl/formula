@@ -254,4 +254,7 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg);
 // x64_select.c
 void x64_generate_jit_ir(Arena *arena, Program *program, Ir *ir, u32 procedure, Emitter *emitter, void *host_trampoline, void *host_interpreter);
 
+// x64_asm.c
+void x64_emit_asm_procedure(Program *program, u32 procedure, Emitter *e);
+
 #endif

@@ -45,6 +45,7 @@
     X(DIRECTIVE)            /* #name, #name(args); token: the name; a: list of arguments or 0 */ \
     X(TAGGED)               /* #name expression, as #simd[4]f32 or #force_inline proc; token: the name; a: the expression */ \
     X(PROCEDURE)            /* a: the procedure type; b: record [body or 0, tags list, where list, first node] */ \
+    X(ASM_BODY)             /* asm body: token: '[' or '{'; a: record [spec_start, spec_end, body_start, body_end] */ \
     X(PROCEDURE_GROUP)      /* proc{a, b}; a: list of procedures */ \
     X(RANGE)                /* a..<b, a..=b; token: the operator; a, b: the ends */ \
     /* Types */ \

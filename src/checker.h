@@ -272,5 +272,6 @@ bool check_end(Checker *c);
 u32 procedure_register(Checker *c, u32 node, u32 entity, u32 type);
 u32 check_procedure_type(Checker *c, u32 node);
 void check_procedure_body(Checker *c, u32 procedure);
+void asm_check_procedure(Checker *c, u32 procedure, u32 body_node);
 
 #endif

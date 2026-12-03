@@ -385,50 +385,6 @@ TARGET_CONSTANTS :: [][2]string {
 // The import name of base:target in a translated file: not a name of modus.
 TARGET_IMPORT :: "build_target"
 
-// The asm procedures of modus, by their shape (asm_shape), and the body that
-// does the same with the intrinsics of formula. In a body, $I is the import
-// of base:intrinsics, $pN the parameter N, $aN the parameter N as a rawptr,
-// $rN the name of the result N and $tN its type. Each line of a body is a
-// line of the procedure.
-ASM_INTRINSICS :: [][2]string {
-	{"cpuid (%eax %ecx) -> (%eax %ebx %ecx %edx)", "return $I.x86_cpuid($p0, $p1)"},
-	{"xgetbv (%ecx) -> (%eax %edx)", "return $I.x86_xgetbv($p0)"},
-	{"rdrand r0 () -> (- %flags.c)", "return $I.x86_rdrand()"},
-	{"rdseed r0 () -> (- %flags.c)", "return $I.x86_rdseed()"},
-	// out and in leave dx and al as they were: the tied results are the inputs.
-	{"out (%dx %al) -> (%dx %al)", "$I.x86_out_8($p0, $p1)\nreturn $p0, $p1"},
-	{"in (%dx %al) -> (%dx %al)", "return $p0, $I.x86_in_8($p0)"},
-	{"rdmsr (%ecx) -> (%eax %edx)", "return $I.x86_rdmsr($p0)"},
-	{"wrmsr (%ecx %eax %edx) -> ()", "$I.x86_wrmsr($p0, $p1, $p2)"},
-	{"xsetbv (%ecx %eax %edx) -> ()", "$I.x86_xsetbv($p0, $p1, $p2)"},
-	{"mov r0, %cr0 () -> (-)", "return $I.x86_read_cr(0)"},
-	{"mov r0, %cr2 () -> (-)", "return $I.x86_read_cr(2)"},
-	{"mov r0, %cr3 () -> (-)", "return $I.x86_read_cr(3)"},
-	{"mov r0, %cr4 () -> (-)", "return $I.x86_read_cr(4)"},
-	{"mov %cr0, p0 (-) -> ()", "$I.x86_write_cr(0, $p0)"},
-	{"mov %cr3, p0 (-) -> ()", "$I.x86_write_cr(3, $p0)"},
-	{"mov %cr4, p0 (-) -> ()", "$I.x86_write_cr(4, $p0)"},
-	{"mov r0, %dr6 () -> (-)", "return $I.x86_read_dr(6)"},
-	{"mov %dr0, p0 (-) -> ()", "$I.x86_write_dr(0, $p0)"},
-	{"mov %dr1, p0 (-) -> ()", "$I.x86_write_dr(1, $p0)"},
-	{"mov %dr2, p0 (-) -> ()", "$I.x86_write_dr(2, $p0)"},
-	{"mov %dr3, p0 (-) -> ()", "$I.x86_write_dr(3, $p0)"},
-	{"mov %dr6, p0 (-) -> ()", "$I.x86_write_dr(6, $p0)"},
-	{"mov %dr7, p0 (-) -> ()", "$I.x86_write_dr(7, $p0)"},
-	{"invlpg [p0] (-) -> ()", "$I.x86_invlpg($a0)"},
-	{"clflush [p0] (-) -> ()", "$I.x86_clflush($a0)"},
-	{"lidt [p0] (-) -> ()", "$I.x86_lidt($a0)"},
-	{"ltr p0 (-) -> ()", "$I.x86_ltr($p0)"},
-	{"mov r0, [%gs: 16] () -> (-)", "return ($t0)($I.x86_gs_load(16))"},
-	{"div p2 (%rax %rdx -) -> (%rax %rdx)", "return $I.x86_div($p0, $p1, $p2)"},
-	{"cli () -> ()", "$I.x86_cli()"},
-	{"cld; rep; movsb (%rdi %rsi %rcx) -> (%rdi %rsi %rcx)", "return $I.x86_rep_movsb($p0, $p1, $p2)"},
-	{"stac; cld; rep; movsb; clac (%rdi %rsi %rcx) -> (%rdi %rsi %rcx)", "$I.x86_stac()\n$r0, $r1, $r2 = $I.x86_rep_movsb($p0, $p1, $p2)\n$I.x86_clac()\nreturn $r0, $r1, $r2"},
-}
-
-// The import name of base:intrinsics when a file has none: not a name of modus.
-INTRINSICS_IMPORT :: "formula_intrinsics"
-
 // The names of base:runtime that are names of formula: the translator writes
 // the name of formula, and base:runtime of formula holds the rest.
 RUNTIME_NAMES :: [][2]string {
@@ -440,207 +396,11 @@ Converter :: struct {
 	edits:           [dynamic]Edit,
 	uses_target:     bool,
 	source:          string,
-	intrinsics_name: string, // the name of the import of base:intrinsics in the file, or ""
-	uses_intrinsics: bool,   // an asm procedure became a call of an intrinsic in a file with no such import
 	runtime_name:    string, // the name of the import of base:runtime in the file, or ""
 	runtime_import:  ^ast.Import_Decl,
 	uses_runtime:    bool,   // a name of base:runtime that formula keeps there: heap_alloc, heap_free
 	testing_name:    string, // the name of the import of core:testing (rewritten to formula:testing), or ""
 	loads:           [dynamic]string, // the files that a #load of the file names, from the folder of the file
-}
-
-// A parameter or a result of an asm procedure: its name ("" for a result
-// with none) and the text of its type.
-Asm_Name :: struct {
-	name: string,
-	type: string,
-}
-
-asm_names :: proc(converter: ^Converter, fields: ^ast.Field_List) -> []Asm_Name {
-	names: [dynamic]Asm_Name
-	if fields != nil {
-		for field in fields.list {
-			type := field.type == nil ? "" : converter.source[field.type.pos.offset:field.type.end.offset]
-			if len(field.names) == 0 {
-				append(&names, Asm_Name{"", type})
-			}
-			for name in field.names {
-				append(&names, Asm_Name{expression_name(name), type})
-			}
-		}
-	}
-	return names[:]
-}
-
-// An operand of an instruction: pN or rN for a parameter or a result, a
-// register with its %, a memory operand in brackets.
-asm_operand :: proc(converter: ^Converter, expression: ^ast.Expr, parameters, results: []Asm_Name) -> string {
-	#partial switch e in expression.derived {
-	case ^ast.Ident:
-		for parameter, index in parameters {
-			if parameter.name == e.name {
-				return fmt.aprintf("p%d", index)
-			}
-		}
-		for result, index in results {
-			if result.name == e.name {
-				return fmt.aprintf("r%d", index)
-			}
-		}
-		return e.name
-	case ^ast.Asm_Register:
-		name := strings.trim_prefix(e.name, "%")
-		if e.flag != "" {
-			return fmt.aprintf("%%%s.%s", name, e.flag)
-		}
-		return fmt.aprintf("%%%s", name)
-	case ^ast.Asm_Memory_Operand:
-		parts: [dynamic]string
-		if e.segment_override != nil {
-			append(&parts, fmt.aprintf("%s:", asm_operand(converter, e.segment_override, parameters, results)))
-		}
-		for part in ([]^ast.Expr{e.base, e.index, e.scale, e.disp}) {
-			if part != nil {
-				append(&parts, asm_operand(converter, part, parameters, results))
-			}
-		}
-		return fmt.aprintf("[%s]", strings.join(parts[:], " "))
-	}
-	return converter.source[expression.pos.offset:expression.end.offset]
-}
-
-// The shape of a template: its instructions with their operands, then the
-// register of each parameter and of each result, "-" for none.
-asm_shape :: proc(converter: ^Converter, template: ^ast.Asm_Template, parameters, results: []Asm_Name) -> (shape: string, ok: bool) {
-	instructions: [dynamic]string
-	for statement in template.instructions {
-		instruction, is_instruction := statement.derived.(^ast.Asm_Instruction)
-		if !is_instruction || instruction.name == nil {
-			return "", false
-		}
-		operands: [dynamic]string
-		for operand in instruction.operands {
-			append(&operands, asm_operand(converter, operand, parameters, results))
-		}
-		text := instruction.name.name
-		if len(operands) > 0 {
-			text = fmt.aprintf("%s %s", text, strings.join(operands[:], ", "))
-		}
-		append(&instructions, text)
-	}
-	parameter_registers := make([]string, len(parameters))
-	result_registers := make([]string, len(results))
-	for &register in parameter_registers {
-		register = "-"
-	}
-	for &register in result_registers {
-		register = "-"
-	}
-	for spec in template.specs {
-		if spec.value == nil {
-			continue
-		}
-		register := asm_operand(converter, spec.value, parameters, results)
-		for name in ([]^ast.Ident{spec.name, spec.tied_name}) {
-			if name == nil {
-				continue
-			}
-			for parameter, index in parameters {
-				if parameter.name == name.name {
-					parameter_registers[index] = register
-				}
-			}
-			for result, index in results {
-				if result.name == name.name {
-					result_registers[index] = register
-				}
-			}
-		}
-	}
-	shape = fmt.aprintf("%s (%s) -> (%s)", strings.join(instructions[:], "; "), strings.join(parameter_registers, " "), strings.join(result_registers, " "))
-	return shape, true
-}
-
-// The body of ASM_INTRINSICS with its names, or ok false when it names a
-// parameter or a result that the procedure lacks.
-asm_body :: proc(pattern: string, prefix: string, parameters, results: []Asm_Name) -> (body: string, ok: bool) {
-	builder := strings.builder_make()
-	for index := 0; index < len(pattern); index += 1 {
-		c := pattern[index]
-		if c == '\n' {
-			strings.write_string(&builder, "\n\t")
-		} else if c != '$' || index + 1 >= len(pattern) {
-			strings.write_byte(&builder, c)
-		} else if pattern[index + 1] == 'I' {
-			strings.write_string(&builder, prefix)
-			index += 1
-		} else {
-			if index + 2 >= len(pattern) {
-				return "", false
-			}
-			kind := pattern[index + 1]
-			number := int(pattern[index + 2] - '0')
-			names := kind == 'p' || kind == 'a' ? parameters : results
-			if number < 0 || number >= len(names) || (kind != 't' && names[number].name == "") {
-				return "", false
-			}
-			switch kind {
-			case 'p', 'r':
-				strings.write_string(&builder, names[number].name)
-			case 'a':
-				if names[number].type == "rawptr" {
-					strings.write_string(&builder, names[number].name)
-				} else {
-					fmt.sbprintf(&builder, "rawptr(uintptr(%s))", names[number].name)
-				}
-			case 't':
-				strings.write_string(&builder, names[number].type)
-			case:
-				return "", false
-			}
-			index += 2
-		}
-	}
-	return strings.to_string(builder), true
-}
-
-// asm(...) -> (...) [ ... ] { instructions }, for a shape of ASM_INTRINSICS:
-// a procedure of the same signature that calls the intrinsics.
-asm_convert :: proc(converter: ^Converter, template: ^ast.Asm_Template) -> bool {
-	if template.type == nil {
-		return false
-	}
-	parameters := asm_names(converter, template.type.params)
-	results := asm_names(converter, template.type.results)
-	shape, shaped := asm_shape(converter, template, parameters, results)
-	if !shaped {
-		return false
-	}
-	pattern := ""
-	for pair in ASM_INTRINSICS {
-		if shape == pair[0] {
-			pattern = pair[1]
-		}
-	}
-	if pattern == "" {
-		return false
-	}
-	prefix := converter.intrinsics_name
-	if prefix == "" {
-		prefix = INTRINSICS_IMPORT
-	}
-	body, named := asm_body(pattern, prefix, parameters, results)
-	if !named {
-		return false
-	}
-	if prefix == INTRINSICS_IMPORT {
-		converter.uses_intrinsics = true
-	}
-	signature := converter.source[template.type.pos.offset:template.type.end.offset]
-	signature = strings.trim_prefix(strings.trim_space(signature), "asm")
-	text := fmt.aprintf("proc \"contextless\" %s {{\n\t%s\n}}", strings.trim_space(signature), body)
-	append(&converter.edits, Edit{template.pos.offset, template.end.offset, text})
-	return true
 }
 
 convert_visit :: proc(visitor: ^ast.Visitor, node: ^ast.Node) -> ^ast.Visitor {
@@ -670,9 +430,12 @@ convert_visit :: proc(visitor: ^ast.Visitor, node: ^ast.Node) -> ^ast.Visitor {
 			}
 		}
 	case ^ast.Asm_Template:
-		if asm_convert(converter, n) {
-			return nil
+		// Formula supports Modus's asm(...) procedures natively: translate only
+		// parameter and return types and preserve constraints and body verbatim.
+		if n.type != nil {
+			ast.walk(visitor, n.type)
 		}
+		return nil
 	case ^ast.Selector_Expr:
 		if name, is_ident := n.expr.derived.(^ast.Ident); is_ident && n.field != nil && converter.runtime_name != "" && name.name == converter.runtime_name {
 			for pair in RUNTIME_NAMES {
@@ -721,9 +484,6 @@ file_convert :: proc(fullpath: string, loads: ^[dynamic]string) -> (text: string
 	for declaration in file.decls {
 		if import_declaration, is_import := declaration.derived.(^ast.Import_Decl); is_import {
 			name, path := import_name(import_declaration)
-			if path == "base:intrinsics" {
-				converter.intrinsics_name = name
-			}
 			if path == "base:runtime" {
 				converter.runtime_name = name
 				converter.runtime_import = import_declaration
@@ -757,17 +517,12 @@ file_convert :: proc(fullpath: string, loads: ^[dynamic]string) -> (text: string
 		}
 		append(&converter.edits, Edit{start, end, ""})
 	}
-	if converter.uses_target || converter.uses_intrinsics {
+	if converter.uses_target {
 		// The imports go after the line of the module.
 		name_end := file.pkg_token.pos.offset + len("package")
 		line_end := strings.index_byte(file.src[name_end:], '\n')
 		at := line_end < 0 ? len(file.src) : name_end + line_end
-		if converter.uses_target {
-			append(&converter.edits, Edit{at, at, fmt.aprintf("\n\nimport %s \"base:target\"", TARGET_IMPORT)})
-		}
-		if converter.uses_intrinsics {
-			append(&converter.edits, Edit{at, at, fmt.aprintf("\n\nimport %s \"base:intrinsics\"", INTRINSICS_IMPORT)})
-		}
+		append(&converter.edits, Edit{at, at, fmt.aprintf("\n\nimport %s \"base:target\"", TARGET_IMPORT)})
 	}
 	for name in converter.loads {
 		append(loads, name)

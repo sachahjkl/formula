@@ -104,33 +104,7 @@ Attributes that the language must keep:
 
 Each item is changed by hand once, in the Odin source of modus, or gets a rule; the translator stays a printer:
 
-- **Inline assembly**: `asm()` of the fork of Odin, 35 procedures in 6 files (`boot/trust.odin`, `instruction_sets`, `random/entropy` with `rdrand` and `rdseed`, two demonstration modules, `modulus/instructions_amd64.odin`). Decision: an intrinsic for each instruction or fixed sequence that the 35 use, not inline assembly in formula.
-  - **Done for the 35**: the translator writes each `asm` procedure as a `"contextless"` procedure with the same signature, whose body calls the intrinsics of formula ([../features/language.md](../features/language.md), "Procedures"). It adds the import `formula_intrinsics` when the file has no import of `base:intrinsics`.
-  - **The key is the shape of the template, not its name**: the instructions in order with their operands, then the register of each parameter and of each result. A parameter in an operand is `pN` and a result `rN`, by place in the signature; `-` is a parameter or a result with no register. The registers are part of the key because the intrinsic takes its operands in those registers: a template that binds them in another order has another shape, and no rule.
-  - **A template with no rule stays `asm`**, which the compiler refuses with its place. The translator does not guess an instruction.
-
-  | Shape | Body |
-  |---|---|
-  | `cpuid (%eax %ecx) -> (%eax %ebx %ecx %edx)` | `return x86_cpuid(p0, p1)` |
-  | `xgetbv (%ecx) -> (%eax %edx)` | `return x86_xgetbv(p0)` |
-  | `rdrand r0 () -> (- %flags.c)`, the same with `rdseed` | `return x86_rdrand()`, `return x86_rdseed()` |
-  | `out (%dx %al) -> (%dx %al)` | `x86_out_8(p0, p1)`, then `return p0, p1`: the tied results are the inputs, which `out` keeps |
-  | `in (%dx %al) -> (%dx %al)` | `return p0, x86_in_8(p0)` |
-  | `rdmsr (%ecx) -> (%eax %edx)` | `return x86_rdmsr(p0)` |
-  | `wrmsr (%ecx %eax %edx) -> ()`, the same with `xsetbv` | `x86_wrmsr(p0, p1, p2)`, `x86_xsetbv(p0, p1, p2)` |
-  | `mov r0, %crN () -> (-)` for cr0, cr2, cr3, cr4 | `return x86_read_cr(N)` |
-  | `mov %crN, p0 (-) -> ()` for cr0, cr3, cr4 | `x86_write_cr(N, p0)` |
-  | `mov r0, %dr6 () -> (-)` | `return x86_read_dr(6)` |
-  | `mov %drN, p0 (-) -> ()` for dr0 to dr3, dr6, dr7 | `x86_write_dr(N, p0)` |
-  | `invlpg [p0] (-) -> ()`, the same with `clflush` and `lidt` | `x86_invlpg(p0)`, with `rawptr(uintptr(p0))` when p0 is not a `rawptr` |
-  | `ltr p0 (-) -> ()` | `x86_ltr(p0)` |
-  | `mov r0, [%gs: 16] () -> (-)` | `return (T0)(x86_gs_load(16))`, T0 the type of the result |
-  | `div p2 (%rax %rdx -) -> (%rax %rdx)` | `return x86_div(p0, p1, p2)` |
-  | `cli () -> ()` | `x86_cli()` |
-  | `cld; rep; movsb (%rdi %rsi %rcx) -> (%rdi %rsi %rcx)` | `return x86_rep_movsb(p0, p1, p2)` |
-  | `stac; cld; rep; movsb; clac (%rdi %rsi %rcx) -> (%rdi %rsi %rcx)` | `x86_stac()`, the three results from `x86_rep_movsb(p0, p1, p2)`, `x86_clac()`, then the return of the three |
-
-  - **What stays**: the 6 files hold no other template. The folder `modulus` still fails for another reason: the files of WebAssembly. `boot` compiles (section "The boot program").
+- **Inline assembly**: `asm()` of the fork of Odin, 34 procedures in 5 files (`boot/trust.odin`, `instruction_sets`, `random/entropy` with `rdrand` and `rdseed`, `fault_ring`, `modulus/instructions_amd64.odin`). Formula supports `asm(...)` procedures natively ([../features/language.md](../features/language.md), "Procedures"), so the translator preserves every `asm(...)` declaration directly without rewriting it into `base:intrinsics` wrappers (only translating reserved names or target constants in parameter and return types if present).
 - **Declarations with no body** (`foreign _ { name :: proc "c" (...) --- }`): 41 blocks in 34 files. Each one names an export of another module (`days_in_month` of `imports`) or a procedure of an assembly file of the runtime (`system_enter`). formula keeps the declaration with no body; the build program binds it to an import of a module or to the runtime. The translator keeps the `foreign` blocks: formula reads them as lists of declarations, with the attributes of the block on each. Decision: `foreign import name "path"` (5 in modus, each an assembly file of the runtime or the name of a module) is read and dropped, not kept as a record for the build program. The build program of modus knows the assembly files of the runtime and the modules that it builds, so the path adds no fact; a declaration with no body is bound by its name (`@(link_name)` when it has one).
 - **The assembly files of the runtime** (`src/runtime/memory.asm`, `enter.asm`): assembled by NASM today. They become assembly of modus that `assemble` reads, or procedures with intrinsics.
 - **`core:` in `src`**: 4 files. `aes_impl.odin` of the copy of the cryptography of Odin, two tests of AMD64 vectors whose names do not end in `_test.odin`, and `outside/projects/core_probe`, a probe of `core:` for outside modules. Each one changes in Odin, or stays out of the translation.

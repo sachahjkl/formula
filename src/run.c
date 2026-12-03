@@ -858,6 +858,8 @@ static Ir *procedure_ir(Interpreter *in, u32 procedure) {
             fault(in, "it calls a procedure that waits on a name", procedure);
         } else if (program->procedure_imports[procedure]) {
             fault(in, "it calls a foreign procedure: compile-time host calls require --impure", procedure);
+        } else if (procedure_is_asm(program, procedure)) {
+            fault(in, "inline assembly cannot run at compile time", procedure);
         } else if (!c->procedure_complete[procedure]) {
             fault(in, "it calls a procedure whose check is not complete: a #run inside it", procedure);
         } else if (program->source.error_count != errors) {

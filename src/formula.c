@@ -43,6 +43,7 @@
 #include "types.c"
 #include "vectorize.c"
 #include "x64_abi.c"
+#include "x64_asm.c"
 #include "x64_encode.c"
 #include "x64_regalloc.c"
 #include "x64_select.c"
