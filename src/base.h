@@ -7,7 +7,11 @@
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
+#if defined(FORMULA_SANITIZE)
+typedef unsigned long u64;
+#else
 typedef unsigned long long u64;
+#endif
 typedef signed char i8;
 typedef short i16;
 typedef int i32;
@@ -16,7 +20,9 @@ typedef _Bool bool;
 
 #define true 1
 #define false 0
+#ifndef NULL
 #define NULL ((void *)0)
+#endif
 
 #define COUNT_OF(array) (sizeof(array) / sizeof((array)[0]))
 

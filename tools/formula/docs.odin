@@ -196,14 +196,24 @@ docs_discover_targets :: proc() -> (targets: []string, ok: bool) {
 }
 
 docs_run_command :: proc(compiler_path, target: string) -> (output: []byte, ok: bool) {
+	if err := os.make_directory_all("build/tmp"); err != nil && err != .Exist {
+		fmt.eprintfln("formula: cannot create build/tmp: %v", err)
+		return nil, false
+	}
 	cmd: [dynamic]string
 	append(&cmd, compiler_path)
 	if os.exists(MODUS_FOLDER) {
 		append(&cmd, "--collection", fmt.tprintf("modus=%s/library/modus", MODUS_FOLDER))
 	}
 	append(&cmd, "docs", target)
-	run(cmd[:], &output) or_return
-	return output, true
+	// Redirect through a file rather than a pipe: under load a pipe reader can
+	// lose the tail of a fast-exiting child process's stdout.
+	state, out := command_to_file(cmd[:], "build/tmp/docs_output.json") or_return
+	if state.exit_code != 0 {
+		fmt.eprintfln("formula: formula docs %s failed (exit %d):\n%s", target, state.exit_code, string(out))
+		return nil, false
+	}
+	return out, true
 }
 
 // Decodes one module JSON emitted by `formula docs`.
@@ -756,8 +766,13 @@ formula_highlight_source :: proc(
 		fmt.eprintfln("formula: cannot write %s: %v", tmp_path, err)
 		return "", false
 	}
-	out_bytes: []byte
-	run({compiler_path, "tokens", tmp_path}, &out_bytes) or_return
+	// Redirect through a file rather than a pipe: under load a pipe reader can
+	// lose the tail of a fast-exiting child process's stdout.
+	tok_state, out_bytes := command_to_file({compiler_path, "tokens", tmp_path}, "build/tmp/tokens_output.json") or_return
+	if tok_state.exit_code != 0 {
+		fmt.eprintfln("formula: formula tokens failed (exit %d):\n%s", tok_state.exit_code, string(out_bytes))
+		return "", false
+	}
 	resp: Token_Response
 	if err := json.unmarshal(out_bytes, &resp); err != nil {
 		fmt.eprintfln("formula: invalid JSON from formula tokens: %v", err)

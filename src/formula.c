@@ -34,6 +34,9 @@
 #include "system_windows.c"
 #else
 #include "runner_linux.c"
+#if defined(FORMULA_SANITIZE)
+#include "system_sanitize_linux.c"
+#endif
 #include "system_linux.c"
 #endif
 #include "test.c"

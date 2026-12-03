@@ -1,5 +1,11 @@
 #include "arena.h"
 #include "system.h"
+#if defined(FORMULA_SANITIZE)
+void __asan_poison_memory_region(void const volatile *addr, u64 size);
+void __asan_unpoison_memory_region(void const volatile *addr, u64 size);
+#define ASAN_POISON_MEMORY_REGION(addr, size) __asan_poison_memory_region((addr), (size))
+#define ASAN_UNPOISON_MEMORY_REGION(addr, size) __asan_unpoison_memory_region((addr), (size))
+#endif
 
 bool arena_create(Arena *arena, u64 reserved) {
     arena->base = system_reserve(reserved);
@@ -10,14 +16,25 @@ bool arena_create(Arena *arena, u64 reserved) {
 }
 
 void arena_destroy(Arena *arena) {
-    if (arena->base != NULL) system_release(arena->base, arena->reserved);
+    if (arena->base != NULL) {
+#if defined(FORMULA_SANITIZE)
+        // Round up to the 8-byte ASan shadow granule so munmap never leaves
+        // stale poison for a later mmap that reuses this address range.
+        if (arena->touched > 0) ASAN_UNPOISON_MEMORY_REGION(arena->base, (arena->touched + 7) & ~(u64)7);
+#endif
+        system_release(arena->base, arena->reserved);
+    }
     arena->base = NULL;
     arena->used = 0;
     arena->reserved = 0;
+    arena->touched = 0;
 }
 
 void arena_reset(Arena *arena) {
     // The pages stay; the next pushes zero what they take.
+#if defined(FORMULA_SANITIZE)
+    if (arena->base != NULL && arena->used > 0) ASAN_POISON_MEMORY_REGION(arena->base, (arena->used + 7) & ~(u64)7);
+#endif
     arena->used = 0;
 }
 
@@ -27,6 +44,9 @@ void *arena_push(Arena *arena, u64 size, u64 alignment) {
     if (start + size > arena->reserved) fault_stop(__FILE__, __LINE__, "an arena is full");
     arena->used = start + size;
     u8 *memory = arena->base + start;
+#if defined(FORMULA_SANITIZE)
+    if (start + size > from) ASAN_UNPOISON_MEMORY_REGION(arena->base + from, (start + size) - from);
+#endif
     // Only the bytes that an earlier push gave are set to zero again: a large
     // table that a phase reserves costs nothing until it is written. The
     // padding of the alignment too: a reader that copies a range of the arena
@@ -41,9 +61,13 @@ void *arena_push(Arena *arena, u64 size, u64 alignment) {
 }
 
 void *arena_push_uninitialized(Arena *arena, u64 size, u64 alignment) {
-    u64 start = (arena->used + alignment - 1) & ~(alignment - 1);
+    u64 from = arena->used;
+    u64 start = (from + alignment - 1) & ~(alignment - 1);
     if (start + size > arena->reserved) fault_stop(__FILE__, __LINE__, "an arena is full");
     arena->used = start + size;
+#if defined(FORMULA_SANITIZE)
+    if (start + size > from) ASAN_UNPOISON_MEMORY_REGION(arena->base + from, (start + size) - from);
+#endif
     if (start + size > arena->touched) arena->touched = start + size;
     return arena->base + start;
 }
@@ -54,6 +78,12 @@ Temp temp_begin(Arena *arena) {
 }
 
 void temp_end(Temp temp) {
+#if defined(FORMULA_SANITIZE)
+    if (temp.arena->base != NULL && temp.arena->used > temp.used) {
+        u64 end = (temp.arena->used + 7) & ~(u64)7;
+        ASAN_POISON_MEMORY_REGION(temp.arena->base + temp.used, end - temp.used);
+    }
+#endif
     temp.arena->used = temp.used;
 }
 

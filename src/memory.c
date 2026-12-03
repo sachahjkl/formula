@@ -2,12 +2,14 @@
 // no C library, the compiler gives them itself.
 #include "base.h"
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(FORMULA_SANITIZE)
 void *memcpy(void *destination, const void *source, u64 count) {
     u8 *to = destination;
     const u8 *from = source;
     u64 i = 0;
-    for (; i + 8 <= count; i += 8) *(u64 *)(to + i) = *(const u64 *)(from + i);
+    if ((((u64)to | (u64)from) & 7) == 0) {
+        for (; i + 8 <= count; i += 8) *(u64 *)(to + i) = *(const u64 *)(from + i);
+    }
     for (; i < count; i++) to[i] = from[i];
     return destination;
 }
@@ -37,15 +39,17 @@ void *memset(void *destination, int value, u64 count) {
 int memcmp(const void *a, const void *b, u64 count) {
     const u8 *x = a;
     const u8 *y = b;
-    for (u64 i = 0; i < count; i++) {
-        if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    int result = 0;
+    for (u64 i = 0; i < count && result == 0; i++) {
+        if (x[i] != y[i]) result = x[i] < y[i] ? -1 : 1;
     }
-    return 0;
+    return result;
 }
 #endif
 
 bool text_equal(Text a, Text b) {
-    return a.count == b.count && memcmp(a.bytes, b.bytes, a.count) == 0;
+    bool result = a.count == b.count && (a.count == 0 || memcmp(a.bytes, b.bytes, a.count) == 0);
+    return result;
 }
 
 u32 text_hash(Text text) {

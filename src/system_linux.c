@@ -36,6 +36,7 @@ enum {
     FUTEX_WAKE_PRIVATE = 129,
 };
 
+#if !defined(FORMULA_SANITIZE)
 bool system_thread_start(System_Thread *thread, void (*procedure)(void *), void *argument, u8 *stack_top, void *thread_pointer) {
     thread->id = 1;
     i64 id = system_thread_clone(CLONE_THREAD_FLAGS, stack_top, &thread->id, &thread->id, thread_pointer, procedure, argument);
@@ -52,6 +53,7 @@ void system_thread_join(System_Thread *thread) {
         id = thread->id;
     }
 }
+#endif
 
 void system_wait(volatile u32 *address, u32 expected) {
     system_call(LINUX_FUTEX, (i64)address, FUTEX_WAIT_PRIVATE, expected, 0, 0, 0);
@@ -61,9 +63,11 @@ void system_wake(volatile u32 *address, u32 count) {
     system_call(LINUX_FUTEX, (i64)address, FUTEX_WAKE_PRIVATE, count, 0, 0, 0);
 }
 
+#if !defined(FORMULA_SANITIZE)
 void system_thread_pointer_set(void *pointer) {
     system_call(LINUX_ARCH_PRCTL, ARCH_SET_FS, (i64)pointer, 0, 0, 0, 0);
 }
+#endif
 
 u32 system_processor_count(void) {
     u64 mask[16] = {0};
@@ -344,8 +348,10 @@ u64 system_clock_nanoseconds(void) {
     return (u64)time[0] * 1000000000u + (u64)time[1];
 }
 
+#if !defined(FORMULA_SANITIZE)
 void system_exit(int code) {
     system_call(LINUX_EXIT_GROUP, code, 0, 0, 0, 0, 0);
     for (;;) {
     }
 }
+#endif
