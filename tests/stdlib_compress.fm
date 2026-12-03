@@ -1,0 +1,222 @@
+module stdlib_compress
+
+// Unit tests for formula:compress XXHash32, LZ4 block codec (including RLE
+// overlap, multi-byte length encoding, and hostile inputs), and standard LZ4
+// Frame Format (0x184D2204) with header/block/content checksum verification.
+
+import "formula:compress"
+import "formula:memory"
+
+// run: test_xxhash32_vectors() == 1
+test_xxhash32_vectors :: proc() -> int {
+	// Official XXHash32 test vectors.
+	empty: []u8
+	if compress.xxhash32(empty, 0) != 0x02CC5D05 do return 0
+	if compress.xxhash32(empty, 0x9E3779B1) != 0x36B78AE7 do return 0
+	if compress.xxhash32(transmute([]u8)string("a"), 0) != 0x550D7456 do return 0
+	if compress.xxhash32(transmute([]u8)string("abc"), 0) != 0x32D153FF do return 0
+
+	// 16+ byte input exercising the 4-lane stripe loop.
+	stripe := transmute([]u8)string("Nobody inspects the spammish repetition")
+	if compress.xxhash32(stripe, 0) != 0xE2293B2F do return 0
+	return 1
+}
+
+// run: test_lz4_block_roundtrips() == 1
+test_lz4_block_roundtrips :: proc() -> int {
+	backing: [131072]u8
+	arena := memory.arena_make(backing[:])
+
+	// Empty input.
+	empty: []u8
+	empty_out: [16]u8
+	c_empty, ok_ce := compress.lz4_compress_block(&arena, empty_out[:], empty)
+	if !ok_ce || c_empty != 0 do return 0
+	d_empty, ok_de := compress.lz4_decompress_block(empty_out[:], empty)
+	if !ok_de || d_empty != 0 do return 0
+
+	// Short literals-only input (< 13 bytes).
+	short := transmute([]u8)string("hello world!")
+	short_comp, ok_sc := compress.lz4_compress_block_arena(&arena, short)
+	if !ok_sc do return 0
+	short_dec: [32]u8
+	sd_len, ok_sd := compress.lz4_decompress_block(short_dec[:], short_comp)
+	if !ok_sd || sd_len != len(short) || !memory.bytes_equal(short_dec[:sd_len], short) do return 0
+
+	// Highly repetitive RLE-style data (offset == 1 and long match > 270 bytes for 255-extension).
+	rle_src: [1024]u8
+	for i in 0 ..< 1024 {
+		rle_src[i] = 'A'
+	}
+	rle_comp, ok_rc := compress.lz4_compress_block_arena(&arena, rle_src[:])
+	if !ok_rc || len(rle_comp) >= 64 do return 0
+	rle_dec: [1024]u8
+	rd_len, ok_rd := compress.lz4_decompress_block(rle_dec[:], rle_comp)
+	if !ok_rd || rd_len != 1024 || !memory.bytes_equal(rle_dec[:], rle_src[:]) do return 0
+
+	// Periodic 13-byte pattern (offset >= 8, exercises 8-byte non-overlapping fast match copy).
+	pattern_src: [2048]u8
+	seed_text := transmute([]u8)string("formula_lz4! ")
+	for i in 0 ..< 2048 {
+		pattern_src[i] = seed_text[i % len(seed_text)]
+	}
+	table: [compress.LZ4_HASH_TABLE_SIZE]u32
+	comp_buf: [2500]u8
+	p_clen, ok_pc := compress.lz4_compress_block_with_table(comp_buf[:], pattern_src[:], &table)
+	if !ok_pc || p_clen >= 128 do return 0
+	pattern_dec: [2048]u8
+	p_dlen, ok_pd := compress.lz4_decompress_block(pattern_dec[:], comp_buf[:p_clen])
+	if !ok_pd || p_dlen != 2048 || !memory.bytes_equal(pattern_dec[:], pattern_src[:]) do return 0
+
+	// Pseudo-random incompressible data verifies compress_bound and lossless round-trip.
+	rand_src: [512]u8
+	state: u32 = 0x12345678
+	for i in 0 ..< 512 {
+		state = state * 1664525 + 1013904223
+		rand_src[i] = u8(state >> 24)
+	}
+	bound := compress.lz4_compress_bound(len(rand_src))
+	if bound < len(rand_src) do return 0
+	rand_comp, ok_randc := compress.lz4_compress_block_arena(&arena, rand_src[:])
+	if !ok_randc || len(rand_comp) > bound do return 0
+	rand_dec: [512]u8
+	rand_dlen, ok_randd := compress.lz4_decompress_block(rand_dec[:], rand_comp)
+	if !ok_randd || rand_dlen != 512 || !memory.bytes_equal(rand_dec[:], rand_src[:]) do return 0
+	return 1
+}
+
+// run: test_lz4_block_hostile_inputs() == 1
+test_lz4_block_hostile_inputs :: proc() -> int {
+	out: [32]u8
+
+	// Truncated extended literal length.
+	bad1 := [1]u8{0xF0}
+	if _, ok := compress.lz4_decompress_block(out[:], bad1[:]); ok do return 0
+
+	// Truncated literal payload.
+	bad2 := [3]u8{0x50, 'a', 'b'}
+	if _, ok := compress.lz4_decompress_block(out[:], bad2[:]); ok do return 0
+
+	// Non-zero match nibble at end of block with missing offset.
+	bad3 := [2]u8{0x11, 'a'}
+	if _, ok := compress.lz4_decompress_block(out[:], bad3[:]); ok do return 0
+
+	// Truncated 1-byte offset.
+	bad4 := [3]u8{0x11, 'a', 0x01}
+	if _, ok := compress.lz4_decompress_block(out[:], bad4[:]); ok do return 0
+
+	// Zero offset (forbidden).
+	bad5 := [4]u8{0x10, 'a', 0x00, 0x00}
+	if _, ok := compress.lz4_decompress_block(out[:], bad5[:]); ok do return 0
+
+	// Backward offset beyond bytes written so far.
+	bad6 := [4]u8{0x10, 'a', 0x02, 0x00}
+	if _, ok := compress.lz4_decompress_block(out[:], bad6[:]); ok do return 0
+
+	// Truncated extended match length.
+	bad7 := [4]u8{0x1F, 'a', 0x01, 0x00}
+	if _, ok := compress.lz4_decompress_block(out[:], bad7[:]); ok do return 0
+
+	// Match length overflowing destination capacity (1 + 19 + 40 = 60 > 32).
+	bad8 := [5]u8{0x1F, 'a', 0x01, 0x00, 40}
+	if _, ok := compress.lz4_decompress_block(out[:], bad8[:]); ok do return 0
+
+	// Literal length 0xFF flood attempting integer/capacity overflow.
+	bad9 := [6]u8{0xF0, 0xFF, 0xFF, 0xFF, 0xFF, 0x00}
+	if _, ok := compress.lz4_decompress_block(out[:], bad9[:]); ok do return 0
+
+	// Destination too small during compression.
+	tiny: [2]u8
+	table: [compress.LZ4_HASH_TABLE_SIZE]u32
+	if _, ok := compress.lz4_compress_block_with_table(tiny[:], transmute([]u8)string("too long"), &table); ok do return 0
+	return 1
+}
+
+// run: test_lz4_frame_format() == 1
+test_lz4_frame_format :: proc() -> int {
+	backing: [131072]u8
+	arena := memory.arena_make(backing[:])
+
+	// Empty frame with all checksums and content size.
+	full_opts := compress.Lz4_Frame_Options{
+		include_content_size     = true,
+		include_content_checksum = true,
+		include_block_checksum   = true,
+	}
+	empty: []u8
+	empty_frame, ok_ef := compress.lz4_frame_compress(&arena, empty, full_opts)
+	if !ok_ef do return 0
+	// Verify magic bytes LE: 04 22 4D 18.
+	if len(empty_frame) < 11 || empty_frame[0] != 0x04 || empty_frame[1] != 0x22 || empty_frame[2] != 0x4D || empty_frame[3] != 0x18 {
+		return 0
+	}
+	sz0, has0, hdr0 := compress.lz4_frame_content_size(empty_frame)
+	if !hdr0 || !has0 || sz0 != 0 do return 0
+	empty_out: [8]u8
+	ed_len, ok_ed := compress.lz4_frame_decompress(empty_out[:], empty_frame)
+	if !ok_ed || ed_len != 0 do return 0
+
+	// Compressible payload with all frame options.
+	payload: [1500]u8
+	phrase := transmute([]u8)string("Formula LZ4 Frame Format test payload! ")
+	for i in 0 ..< 1500 {
+		payload[i] = phrase[i % len(phrase)]
+	}
+	framed, ok_fc := compress.lz4_frame_compress(&arena, payload[:], full_opts)
+	if !ok_fc || len(framed) >= 200 do return 0
+	fsize, fhas, fh_ok := compress.lz4_frame_content_size(framed)
+	if !fh_ok || !fhas || fsize != 1500 do return 0
+
+	restored, ok_fd := compress.lz4_frame_decompress_arena(&arena, framed)
+	if !ok_fd || len(restored) != 1500 || !memory.bytes_equal(restored, payload[:]) do return 0
+
+	// Incompressible payload triggers uncompressed block fallback inside frame.
+	incomp: [256]u8
+	state: u32 = 0xCAFEBABE
+	for i in 0 ..< 256 {
+		state = state * 1664525 + 1013904223
+		incomp[i] = u8(state >> 24)
+	}
+	incomp_frame, ok_ic := compress.lz4_frame_compress(&arena, incomp[:])
+	if !ok_ic do return 0
+	incomp_dec: [256]u8
+	id_len, ok_id := compress.lz4_frame_decompress(incomp_dec[:], incomp_frame)
+	if !ok_id || id_len != 256 || !memory.bytes_equal(incomp_dec[:], incomp[:]) do return 0
+
+	// Tamper checks: bad magic, bad header checksum, bad content checksum, truncated, trailing byte.
+	tampered: [256]u8
+	if len(framed) + 1 > len(tampered) do return 0
+	_ = memory.bytes_copy(tampered[:len(framed)], framed)
+	scratch_out: [1500]u8
+
+	// 1. Corrupt magic.
+	tampered[0] ~= 0xFF
+	if _, ok := compress.lz4_frame_decompress(scratch_out[:], tampered[:len(framed)]); ok do return 0
+	tampered[0] ~= 0xFF
+
+	// 2. Corrupt header checksum (at byte 14 when C.Size is included: 4 magic + 2 FLG/BD + 8 size = 14).
+	tampered[14] ~= 0x01
+	if _, ok := compress.lz4_frame_decompress(scratch_out[:], tampered[:len(framed)]); ok do return 0
+	tampered[14] ~= 0x01
+
+	// 3. Corrupt content checksum (last byte of frame).
+	tampered[len(framed) - 1] ~= 0x01
+	if _, ok := compress.lz4_frame_decompress(scratch_out[:], tampered[:len(framed)]); ok do return 0
+	tampered[len(framed) - 1] ~= 0x01
+
+	// 4. Truncated frame.
+	if _, ok := compress.lz4_frame_decompress(scratch_out[:], tampered[:len(framed) - 2]); ok do return 0
+
+	// 5. Trailing garbage byte.
+	tampered[len(framed)] = 0xAA
+	if _, ok := compress.lz4_frame_decompress(scratch_out[:], tampered[:len(framed) + 1]); ok do return 0
+	return 1
+}
+
+CT_COMPRESS_STDLIB :: #run (
+	test_xxhash32_vectors() == 1 &&
+	test_lz4_block_roundtrips() == 1 &&
+	test_lz4_block_hostile_inputs() == 1 &&
+	test_lz4_frame_format() == 1
+)
+#assert(CT_COMPRESS_STDLIB)

@@ -33,17 +33,12 @@ Every Layer 1 module depends only on `base:builtin`, `base:intrinsics`, and lowe
 - **`formula:path`** (`library/path/`): cross-platform POSIX `/` and Windows `\` path manipulation (`is_separator`, `is_absolute`, `base_name`, `parent`, `extension`, `stem`, `join`, `normalize`). Slicing helpers perform zero allocations; `join` and `normalize` allocate into an explicit `memory.Arena`.
 - **`formula:testing`** (`library/testing/`): freestanding unit test harness (`T`, `expect`, `expect_value`, `fail`, `fail_now`, `failed`) matching Modus `testing` assertions with zero heap allocations.
 - **`formula:canvas`** (`library/canvas/`): freestanding 32-bit BGRA pixel framebuffer (`Surface`, `Color`, `Rect`), filled/stroked geometry, alpha blending, and embedded 8x8 bitmap font rendering shared across Linux X11 and Windows GDI.
-
-### Planned Phase 2+ modules
-
-Tracked in `ROADMAP.md`, following the same zero-OS, arena-explicit, ZII conventions:
-
-- **`formula:json`**: zero-copy tape/DOM JSON parser and arena/builder writer with exact RFC 8259 string unescaping and strict UTF-8 validation.
-- **`formula:compress`**: pure-Formula LZ4 block and frame compression and decompression over caller slices.
-- **`formula:command_line`**: zero-allocation declarative flag and subcommand parser over `[]string` argument slices.
-- **`formula:utf8`**: SWAR and `#simd` accelerated UTF-8 validation, rune counting, and ASCII fast paths.
-- **`formula:io`**: pull/push byte stream adapters, buffered readers/writers, and fixed-buffer pipe helpers without virtual dispatch overhead.
-- **`formula:simd`**: portable `#simd` lane helpers, masked reductions, and branchless vector utilities built on `base:intrinsics`.
+- **`formula:simd`** (`library/simd/`): portable `#simd` lane utilities built on `base:intrinsics` for 16-byte (`Vector_U8_16`), 4-lane (`u32`, `i32`, `f32`), and 2-lane (`u64`, `f64`) vectors: `splat`, unaligned loads/stores, bitmask extraction (`mask_u8`, `equal_mask_u8`), SIMD byte search (`first_matching_byte`, `find_byte`, `find_any_byte_2`, `find_any_byte_4`), horizontal reductions (`sum`, `min`, `max`, `any_true`, `all_true`), branchless `clamp` and `select_lanes`, and scalar/vector byte-swap helpers.
+- **`formula:utf8`** (`library/utf8/`): SWAR (64-bit word) and `#simd[16]u8` accelerated RFC 3629 UTF-8 validation (`is_valid`, `validate_prefix`), ASCII fast paths (`is_ascii`, `count_ascii_prefix`), rune counting (`rune_count`, `count_non_continuation_bytes`), rune codec (`decode_rune`, `decode_last_rune`, `encode_rune`, `encode_rune_into`, `rune_width`, `REPLACEMENT_RUNE`), and double-ended `Rune_Iterator`.
+- **`formula:io`** (`library/io/`): concrete, zero-virtual-dispatch, caller-buffer pull/push byte stream adapters (`Slice_Reader`, `Slice_Writer`, `Counting_Writer`, circular `Fixed_Pipe`, static-dispatch `Buffered_Reader($Source)` and `Buffered_Writer($Sink)`), explicit `Read_Result` / `Write_Result` / `Io_Status`, and `read_exact` / `write_all` / `copy_buffer` helpers.
+- **`formula:json`** (`library/json/`): zero-copy RFC 8259 streaming `Scanner` (`Token`, `Token_Kind`, `Parse_Error` with byte offset and 1-based line/column), strict UTF-8 validation via `formula:utf8`, `\uXXXX` and UTF-16 surrogate pair unescaping (`unescape_string_into`, `unescape_string`), flat `Tape` builder and $O(1)$-skippable `Value_Index` navigation, and zero-hidden-allocation streaming `Writer` targeting `strings.String_Builder` or `io.Slice_Writer` with canonical escaping and optional pretty indentation.
+- **`formula:compress`** (`library/compress/`): pure-Formula XXHash32 (`xxhash32`), LZ4 block codec (`lz4_compress_bound`, `lz4_compress_block_with_table`, `lz4_compress_block`, `lz4_decompress_block` with fast match copy and strict bounds checking against hostile or truncated inputs), and standard LZ4 Frame Format (`0x184D2204`, `lz4_frame_compress`, `lz4_frame_decompress`, `lz4_frame_decompress_arena`, `lz4_frame_content_size`).
+- **`formula:command_line`** (`library/command_line/`): zero-allocation declarative flag and subcommand parser over `[]string` (`Flag_Spec` for `Bool`, `Int`, `Uint`, `String`, `Count`; `Command_Spec`; short `-v`, `-abc`, `-n4` and long `--out=path`, `--out path`, `--no-flag`, `--` terminator forms; closed `Outcome_Kind` and `Parse_Outcome`), plus help-text formatters targeting `strings.String_Builder` and `formula:output`.
 
 ### Layer 2: Executable & system formats
 

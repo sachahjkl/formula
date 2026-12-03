@@ -1,0 +1,559 @@
+module command_line
+
+// Zero-allocation declarative command-line flag and subcommand parser over
+// `[]string`, with short (`-v`, `-abc`, `-n4`) and long (`--out=path`,
+// `--out path`, `--no-flag`, `--` terminator) forms, structured `Parse_Outcome`,
+// and help-text formatters targeting `strings.String_Builder` and `formula:output`.
+// Zero OS imports.
+//
+// ```formula
+// module example
+//
+// import "formula:command_line"
+//
+// main :: proc() -> int {
+// 	verbose := 0
+// 	output_path := ""
+// 	color := true
+// 	flags := [3]command_line.Flag_Spec{
+// 		{long_name = "verbose", short_name = 'v', kind = .Count, count_target = &verbose},
+// 		{long_name = "out", short_name = 'o', kind = .String, value_name = "PATH", string_target = &output_path},
+// 		{long_name = "color", kind = .Bool, bool_target = &color},
+// 	}
+// 	spec := command_line.Command_Spec{
+// 		name              = "demo",
+// 		flags             = flags[:],
+// 		allow_positionals = true,
+// 	}
+// 	argv := [5]string{"-vv", "--out=app.bin", "--no-color", "--", "-literal"}
+// 	positionals: [4]string
+// 	outcome := command_line.parse(&spec, argv[:], positionals[:])
+// 	assert(outcome.kind == .Ok && verbose == 2 && output_path == "app.bin" && !color)
+// 	assert(outcome.positional_count == 1 && positionals[0] == "-literal")
+// 	return 0
+// }
+// ```
+
+import "formula:output"
+import "formula:strings"
+
+// Value type accepted by a declarative `Flag_Spec`.
+Flag_Kind :: enum u8 {
+	Bool   = 0,
+	Int    = 1,
+	Uint   = 2,
+	String = 3,
+	Count  = 4,
+}
+
+// Declarative specification for one short and/or long CLI flag.
+Flag_Spec :: struct {
+	long_name:     string,  // long flag name without leading `--`
+	short_name:    u8,      // single ASCII byte without leading `-`, or 0 if none
+	kind:          Flag_Kind,
+	value_name:    string,  // placeholder printed in help text (e.g. "PATH", "N")
+	description:   string,  // one-line description printed in help text
+	bool_target:   ^bool,   // destination for `.Bool`
+	int_target:    ^i64,    // destination for `.Int`
+	uint_target:   ^u64,    // destination for `.Uint`
+	string_target: ^string, // destination for `.String`
+	count_target:  ^int,    // destination for `.Count`
+	was_set:       ^bool,   // optional indicator set to true when the flag is parsed
+}
+
+// Declarative specification for one subcommand inside `Command_Spec`.
+Subcommand_Spec :: struct {
+	name:    string,
+	summary: string,
+	command: ^Command_Spec,
+}
+
+// Declarative specification for a command, its flags, and optional subcommands.
+Command_Spec :: struct {
+	name:              string,
+	summary:           string,
+	usage:             string,
+	flags:             []Flag_Spec,
+	subcommands:       []Subcommand_Spec,
+	allow_positionals: bool,
+}
+
+// Closed outcome classification returned by `parse`.
+Outcome_Kind :: enum u8 {
+	Ok                    = 0,
+	Help_Requested        = 1,
+	Unknown_Flag          = 2,
+	Missing_Value         = 3,
+	Invalid_Value         = 4,
+	Unexpected_Positional = 5,
+	Unknown_Subcommand    = 6,
+}
+
+// Structured result of `parse` with zero allocations.
+Parse_Outcome :: struct {
+	kind:                 Outcome_Kind,
+	argument_index:       int,      // offending or help argument index in arguments, or -1
+	offending_argument:   string,   // slice element at argument_index when applicable
+	subcommand_index:     int,      // matched index inside spec.subcommands, or -1
+	subcommand_name:      string,   // matched subcommand name
+	subcommand_arguments: []string, // remaining arguments after the matched subcommand
+	positional_count:     int,      // total positional arguments encountered
+}
+
+find_long_flag :: proc "contextless" (flags: []Flag_Spec, name: string) -> int {
+	if len(name) == 0 do return -1
+	for index in 0 ..< len(flags) {
+		if flags[index].long_name == name do return index
+	}
+	return -1
+}
+
+find_short_flag :: proc "contextless" (flags: []Flag_Spec, short_name: u8) -> int {
+	if short_name == 0 do return -1
+	for index in 0 ..< len(flags) {
+		if flags[index].short_name == short_name do return index
+	}
+	return -1
+}
+
+apply_flag_value :: proc "contextless" (flag: ^Flag_Spec, value: string) -> bool {
+	switch flag.kind {
+	case .Bool:
+		if value == "true" || value == "1" {
+			if flag.bool_target != nil do flag.bool_target^ = true
+		} else if value == "false" || value == "0" {
+			if flag.bool_target != nil do flag.bool_target^ = false
+		} else {
+			return false
+		}
+	case .Int:
+		parsed, ok := strings.parse_int(value)
+		if !ok do return false
+		if flag.int_target != nil do flag.int_target^ = parsed
+	case .Uint:
+		parsed, ok := strings.parse_uint(value)
+		if !ok do return false
+		if flag.uint_target != nil do flag.uint_target^ = parsed
+	case .String:
+		if flag.string_target != nil do flag.string_target^ = value
+	case .Count:
+		return false
+	}
+	if flag.was_set != nil do flag.was_set^ = true
+	return true
+}
+
+// Parses arguments according to spec with zero allocations.
+// Positional arguments are written into caller-provided positionals up to len(positionals).
+parse :: proc "contextless" (
+	spec:        ^Command_Spec,
+	arguments:   []string,
+	positionals: []string = nil,
+) -> Parse_Outcome {
+	outcome := Parse_Outcome{
+		kind             = .Ok,
+		argument_index   = -1,
+		subcommand_index = -1,
+	}
+	if spec == nil do return outcome
+
+	after_terminator := false
+	index := 0
+	for index < len(arguments) {
+		arg := arguments[index]
+		arg_bytes := transmute([]u8)arg
+
+		if !after_terminator && arg == "--" {
+			after_terminator = true
+			index += 1
+			continue
+		}
+
+		// Long flag: `--...`
+		if !after_terminator && len(arg_bytes) > 2 && arg_bytes[0] == '-' && arg_bytes[1] == '-' {
+			body := arg[2:]
+			name, inline_value, has_inline := strings.cut_byte(body, '=')
+
+			if !has_inline && name == "help" && find_long_flag(spec.flags, "help") < 0 {
+				outcome.kind = .Help_Requested
+				outcome.argument_index = index
+				outcome.offending_argument = arg
+				return outcome
+			}
+
+			flag_index := find_long_flag(spec.flags, name)
+			if flag_index < 0 {
+				// Support `--no-<bool-flag>` negation when no inline `=` value is supplied.
+				if !has_inline && strings.has_prefix(name, "no-") {
+					base_name := strings.trim_prefix(name, "no-")
+					neg_index := find_long_flag(spec.flags, base_name)
+					if neg_index >= 0 && spec.flags[neg_index].kind == .Bool {
+						flag := &spec.flags[neg_index]
+						if flag.bool_target != nil do flag.bool_target^ = false
+						if flag.was_set != nil do flag.was_set^ = true
+						index += 1
+						continue
+					}
+				}
+				outcome.kind = .Unknown_Flag
+				outcome.argument_index = index
+				outcome.offending_argument = arg
+				return outcome
+			}
+
+			flag := &spec.flags[flag_index]
+			if has_inline {
+				if !apply_flag_value(flag, inline_value) {
+					outcome.kind = .Invalid_Value
+					outcome.argument_index = index
+					outcome.offending_argument = arg
+					return outcome
+				}
+				index += 1
+				continue
+			}
+
+			switch flag.kind {
+			case .Bool:
+				if flag.bool_target != nil do flag.bool_target^ = true
+				if flag.was_set != nil do flag.was_set^ = true
+				index += 1
+			case .Count:
+				if flag.count_target != nil do flag.count_target^ += 1
+				if flag.was_set != nil do flag.was_set^ = true
+				index += 1
+			case .Int, .Uint, .String:
+				if index + 1 >= len(arguments) {
+					outcome.kind = .Missing_Value
+					outcome.argument_index = index
+					outcome.offending_argument = arg
+					return outcome
+				}
+				next_arg := arguments[index + 1]
+				if !apply_flag_value(flag, next_arg) {
+					outcome.kind = .Invalid_Value
+					outcome.argument_index = index + 1
+					outcome.offending_argument = next_arg
+					return outcome
+				}
+				index += 2
+			}
+			continue
+		}
+
+		// Short flag cluster: `-x`, `-abc`, `-n4`, `-n 4`. Single `-` is a positional.
+		if !after_terminator && len(arg_bytes) > 1 && arg_bytes[0] == '-' {
+			pos := 1
+			consumed_next := false
+			for pos < len(arg_bytes) {
+				short_byte := arg_bytes[pos]
+				flag_index := find_short_flag(spec.flags, short_byte)
+				if flag_index < 0 {
+					if short_byte == 'h' {
+						outcome.kind = .Help_Requested
+						outcome.argument_index = index
+						outcome.offending_argument = arg
+						return outcome
+					}
+					outcome.kind = .Unknown_Flag
+					outcome.argument_index = index
+					outcome.offending_argument = arg
+					return outcome
+				}
+
+				flag := &spec.flags[flag_index]
+				switch flag.kind {
+				case .Bool:
+					if flag.bool_target != nil do flag.bool_target^ = true
+					if flag.was_set != nil do flag.was_set^ = true
+					pos += 1
+				case .Count:
+					if flag.count_target != nil do flag.count_target^ += 1
+					if flag.was_set != nil do flag.was_set^ = true
+					pos += 1
+				case .Int, .Uint, .String:
+					if pos + 1 < len(arg_bytes) {
+						inline_value := arg[pos + 1:]
+						if !apply_flag_value(flag, inline_value) {
+							outcome.kind = .Invalid_Value
+							outcome.argument_index = index
+							outcome.offending_argument = arg
+							return outcome
+						}
+					} else {
+						if index + 1 >= len(arguments) {
+							outcome.kind = .Missing_Value
+							outcome.argument_index = index
+							outcome.offending_argument = arg
+							return outcome
+						}
+						next_arg := arguments[index + 1]
+						if !apply_flag_value(flag, next_arg) {
+							outcome.kind = .Invalid_Value
+							outcome.argument_index = index + 1
+							outcome.offending_argument = next_arg
+							return outcome
+						}
+						consumed_next = true
+					}
+					pos = len(arg_bytes)
+				}
+			}
+			if consumed_next {
+				index += 2
+			} else {
+				index += 1
+			}
+			continue
+		}
+
+		// Subcommand dispatch when subcommands are declared (and before `--`).
+		if !after_terminator && len(spec.subcommands) > 0 {
+			matched := -1
+			for sub_idx in 0 ..< len(spec.subcommands) {
+				if spec.subcommands[sub_idx].name == arg {
+					matched = sub_idx
+					break
+				}
+			}
+			if matched < 0 {
+				outcome.kind = .Unknown_Subcommand
+				outcome.argument_index = index
+				outcome.offending_argument = arg
+				return outcome
+			}
+			outcome.subcommand_index = matched
+			outcome.subcommand_name = arg
+			outcome.subcommand_arguments = arguments[index + 1:]
+			return outcome
+		}
+
+		// Positional argument.
+		if !spec.allow_positionals {
+			outcome.kind = .Unexpected_Positional
+			outcome.argument_index = index
+			outcome.offending_argument = arg
+			return outcome
+		}
+		if outcome.positional_count < len(positionals) {
+			positionals[outcome.positional_count] = arg
+		}
+		outcome.positional_count += 1
+		index += 1
+	}
+
+	return outcome
+}
+
+default_value_placeholder :: proc "contextless" (flag: Flag_Spec) -> string {
+	if len(flag.value_name) > 0 do return flag.value_name
+	switch flag.kind {
+	case .Int:    return "INT"
+	case .Uint:   return "UINT"
+	case .String: return "VALUE"
+	case .Bool, .Count:
+		return ""
+	}
+	return ""
+}
+
+flag_signature_width :: proc "contextless" (flag: Flag_Spec) -> int {
+	width := 0
+	if flag.short_name != 0 do width += 2 // "-x"
+	if len(flag.long_name) > 0 {
+		if flag.short_name != 0 do width += 2 // ", "
+		width += 2 + len(flag.long_name) // "--name"
+	}
+	placeholder := default_value_placeholder(flag)
+	if len(placeholder) > 0 do width += 1 + len(placeholder)
+	return width
+}
+
+// Formats declarative usage, options, and subcommands into a `strings.String_Builder`.
+format_help_builder :: proc "contextless" (builder: ^strings.String_Builder, spec: ^Command_Spec) -> bool {
+	if builder == nil || spec == nil do return false
+
+	if len(spec.name) > 0 {
+		if !strings.builder_append_string(builder, "Usage: ") do return false
+		if !strings.builder_append_string(builder, spec.name) do return false
+		if len(spec.flags) > 0 {
+			if !strings.builder_append_string(builder, " [OPTIONS]") do return false
+		}
+		if len(spec.subcommands) > 0 {
+			if !strings.builder_append_string(builder, " <COMMAND>") do return false
+		}
+		if len(spec.usage) > 0 {
+			if !strings.builder_append_byte(builder, ' ') do return false
+			if !strings.builder_append_string(builder, spec.usage) do return false
+		}
+		if !strings.builder_append_byte(builder, '\n') do return false
+	}
+
+	if len(spec.summary) > 0 {
+		if !strings.builder_append_byte(builder, '\n') do return false
+		if !strings.builder_append_string(builder, spec.summary) do return false
+		if !strings.builder_append_byte(builder, '\n') do return false
+	}
+
+	if len(spec.subcommands) > 0 {
+		if !strings.builder_append_string(builder, "\nCommands:\n") do return false
+		column_width := 0
+		for sub in spec.subcommands {
+			if len(sub.name) > column_width do column_width = len(sub.name)
+		}
+		for sub in spec.subcommands {
+			if !strings.builder_append_string(builder, "  ") do return false
+			if !strings.builder_append_padded_right(builder, sub.name, column_width + 2) do return false
+			if !strings.builder_append_string(builder, sub.summary) do return false
+			if !strings.builder_append_byte(builder, '\n') do return false
+		}
+	}
+
+	if len(spec.flags) > 0 {
+		if !strings.builder_append_string(builder, "\nOptions:\n") do return false
+		column_width := 0
+		for flag in spec.flags {
+			w := flag_signature_width(flag)
+			if w > column_width do column_width = w
+		}
+		for flag in spec.flags {
+			if !strings.builder_append_string(builder, "  ") do return false
+			written_width := flag_signature_width(flag)
+			if flag.short_name != 0 {
+				if !strings.builder_append_byte(builder, '-') do return false
+				if !strings.builder_append_byte(builder, flag.short_name) do return false
+			}
+			if len(flag.long_name) > 0 {
+				if flag.short_name != 0 {
+					if !strings.builder_append_string(builder, ", ") do return false
+				}
+				if !strings.builder_append_string(builder, "--") do return false
+				if !strings.builder_append_string(builder, flag.long_name) do return false
+			}
+			placeholder := default_value_placeholder(flag)
+			if len(placeholder) > 0 {
+				if !strings.builder_append_byte(builder, ' ') do return false
+				if !strings.builder_append_string(builder, placeholder) do return false
+			}
+			if len(flag.description) > 0 {
+				pad := column_width + 2 - written_width
+				if pad < 2 do pad = 2
+				if !strings.builder_append_repeated(builder, ' ', pad) do return false
+				if !strings.builder_append_string(builder, flag.description) do return false
+			}
+			if !strings.builder_append_byte(builder, '\n') do return false
+		}
+	}
+	return true
+}
+
+// Formats declarative usage, options, and subcommands into a semantic `output.Output_Writer`.
+format_help_output :: proc(writer: ^output.Output_Writer, spec: ^Command_Spec) -> bool {
+	if writer == nil || spec == nil do return false
+
+	if len(spec.name) > 0 {
+		if !output.write_styled(writer, .Heading, "Usage: ") do return false
+		if !output.write_styled(writer, .Command, spec.name) do return false
+		if len(spec.flags) > 0 {
+			if !output.write_plain(writer, " [OPTIONS]") do return false
+		}
+		if len(spec.subcommands) > 0 {
+			if !output.write_plain(writer, " <COMMAND>") do return false
+		}
+		if len(spec.usage) > 0 {
+			if !output.write_plain(writer, " ") do return false
+			if !output.write_plain(writer, spec.usage) do return false
+		}
+		if !output.write_newline(writer) do return false
+	}
+
+	if len(spec.summary) > 0 {
+		if !output.write_newline(writer) do return false
+		if !output.write_plain(writer, spec.summary) do return false
+		if !output.write_newline(writer) do return false
+	}
+
+	if len(spec.subcommands) > 0 {
+		if !output.write_newline(writer) do return false
+		if !output.write_styled(writer, .Heading, "Commands:") do return false
+		if !output.write_newline(writer) do return false
+		column_width := 0
+		for sub in spec.subcommands {
+			if len(sub.name) > column_width do column_width = len(sub.name)
+		}
+		for sub in spec.subcommands {
+			if !output.write_plain(writer, "  ") do return false
+			if !output.write_styled(writer, .Command, sub.name) do return false
+			pad := column_width + 2 - len(sub.name)
+			if !strings.builder_append_repeated(&writer.builder, ' ', pad) do return false
+			if !output.write_plain(writer, sub.summary) do return false
+			if !output.write_newline(writer) do return false
+		}
+	}
+
+	if len(spec.flags) > 0 {
+		if !output.write_newline(writer) do return false
+		if !output.write_styled(writer, .Heading, "Options:") do return false
+		if !output.write_newline(writer) do return false
+		column_width := 0
+		for flag in spec.flags {
+			w := flag_signature_width(flag)
+			if w > column_width do column_width = w
+		}
+		for flag in spec.flags {
+			if !output.write_plain(writer, "  ") do return false
+			written_width := flag_signature_width(flag)
+			if !output.style_begin(writer, .Command) do return false
+			if flag.short_name != 0 {
+				if !strings.builder_append_byte(&writer.builder, '-') do return false
+				if !strings.builder_append_byte(&writer.builder, flag.short_name) do return false
+			}
+			if len(flag.long_name) > 0 {
+				if flag.short_name != 0 {
+					if !output.write_plain(writer, ", ") do return false
+				}
+				if !output.write_plain(writer, "--") do return false
+				if !output.write_plain(writer, flag.long_name) do return false
+			}
+			if !output.style_end(writer) do return false
+			placeholder := default_value_placeholder(flag)
+			if len(placeholder) > 0 {
+				if !output.write_plain(writer, " ") do return false
+				if !output.write_styled(writer, .Muted, placeholder) do return false
+			}
+			if len(flag.description) > 0 {
+				pad := column_width + 2 - written_width
+				if pad < 2 do pad = 2
+				if !strings.builder_append_repeated(&writer.builder, ' ', pad) do return false
+				if !output.write_plain(writer, flag.description) do return false
+			}
+			if !output.write_newline(writer) do return false
+		}
+	}
+	return true
+}
+
+// Formats a concise diagnostic message for a non-`.Ok` `Parse_Outcome` into builder.
+format_outcome_error :: proc "contextless" (builder: ^strings.String_Builder, outcome: Parse_Outcome) -> bool {
+	if builder == nil do return false
+	switch outcome.kind {
+	case .Ok, .Help_Requested:
+		return true
+	case .Unknown_Flag:
+		if !strings.builder_append_string(builder, "unknown flag: ") do return false
+		return strings.builder_append_string(builder, outcome.offending_argument)
+	case .Missing_Value:
+		if !strings.builder_append_string(builder, "missing value for flag: ") do return false
+		return strings.builder_append_string(builder, outcome.offending_argument)
+	case .Invalid_Value:
+		if !strings.builder_append_string(builder, "invalid value: ") do return false
+		return strings.builder_append_string(builder, outcome.offending_argument)
+	case .Unexpected_Positional:
+		if !strings.builder_append_string(builder, "unexpected argument: ") do return false
+		return strings.builder_append_string(builder, outcome.offending_argument)
+	case .Unknown_Subcommand:
+		if !strings.builder_append_string(builder, "unknown command: ") do return false
+		return strings.builder_append_string(builder, outcome.offending_argument)
+	}
+	return false
+}
