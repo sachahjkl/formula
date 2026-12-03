@@ -1,3 +1,0 @@
-type: Added
-
-**Freestanding Deflate/Zlib/Gzip, tar, zip, audio, and font standard library modules**: added RFC 1951 Deflate/Inflate (stored, fixed Huffman, and dynamic Huffman with LZ77), RFC 1950 Zlib, RFC 1952 Gzip, IEEE CRC-32, and Adler-32 to `formula:compress` (reused by `formula:image`), plus `formula:tar` (POSIX ustar, PAX extended/global, and GNU long-name reader/writer), `formula:zip` (PKZIP Stored and Deflated reader/writer with complete PKWARE method enum), `formula:audio` (RIFF WAVE 8/16/24/32-bit integer and IEEE float PCM, waveform generators, mixing, and linear resampling), `formula:font` (TrueType/OpenType SFNT parser, glyph metrics, UTF-8 text measurement, and scanline anti-aliased rasterizer), and the runnable `examples/media_kit/` demo.

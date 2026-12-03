@@ -66,7 +66,7 @@
     # discovers `formula:*` automatically with no environment variables.
     formulaPackage = pkgs.stdenvNoCC.mkDerivation {
       pname = "formula";
-      version = "0.2.0";
+      version = "0.3.0";
       src = pkgs.lib.cleanSource ./.;
       nativeBuildInputs = [
         pkgs.llvmPackages_18.clang-unwrapped
@@ -98,7 +98,7 @@
         runHook preInstallCheck
         unset FORMULA_ROOT
         cd "$TMPDIR"
-        test "$($out/bin/formula --version)" = "formula 0.2.0"
+        test "$($out/bin/formula --version)" = "formula 0.3.0"
         cat > "$TMPDIR/nix_smoke.fm" <<'EOF'
         module nix_smoke
 

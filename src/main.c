@@ -2,7 +2,7 @@
 #include "runner.h"
 #include "system.h"
 
-#define FORMULA_VERSION "0.2.0"
+#define FORMULA_VERSION "0.3.0"
 
 int test_run(Text target, Output_Format format, const Collections *collections);
 void ir_print(Arena *arena, Program *program, u32 procedure, Output *out);

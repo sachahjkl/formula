@@ -1,3 +1,0 @@
-type: Added
-
-**Pure-Formula TLS 1.3 (`formula:tls`) and key-exchange cryptography (`formula:crypto`)**: added freestanding SHA-512, HKDF-SHA256 (RFC 5869), constant-time X25519 (RFC 7748), AES-128-GCM (NIST SP 800-38D), and Ed25519 (RFC 8032) primitives to `formula:crypto`, plus the `formula:tls` module implementing complete IANA/RFC 8446 protocol enumerations, the TLS 1.3 record layer and key schedule, DER/X.509 certificate parsing and self-signed Ed25519 generation, freestanding client and server handshake state machines for both AES-128-GCM and ChaCha20-Poly1305, and a `Tls_Stream` wrapper over `formula:socket`.
