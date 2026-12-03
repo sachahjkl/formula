@@ -75,6 +75,7 @@ const Ir_Op_Info ir_op_info[IR_OP_COUNT] = {
     [IR_CLZ]              = {"clz",              IR_FIELD_VALUE, IR_FIELD_NONE,  IR_FIELD_IMM,   IR_OP_HAS_RESULT},
     [IR_CTZ]              = {"ctz",              IR_FIELD_VALUE, IR_FIELD_NONE,  IR_FIELD_IMM,   IR_OP_HAS_RESULT},
     [IR_VECTOR_MASK]      = {"vector_mask",      IR_FIELD_VALUE, IR_FIELD_NONE,  IR_FIELD_IMM,   IR_OP_HAS_RESULT},
+    [IR_BITCAST]          = {"bitcast",          IR_FIELD_VALUE, IR_FIELD_NONE,  IR_FIELD_NONE,  IR_OP_HAS_RESULT},
 };
 
 u64 ir_size(Ir_Type type) {

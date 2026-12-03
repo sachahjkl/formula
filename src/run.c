@@ -1050,6 +1050,9 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
                 values[v] = (i64)count;
                 break;
             }
+            case IR_BITCAST:
+                values[v] = type == IR_F32 ? (i64)(u32)x : run_canonical(type, x);
+                break;
             case IR_VECTOR_MASK: {
                 if (ir->b2[v] != 0) {
                     fault(in, "a vector value of the release mode in a run", procedure);

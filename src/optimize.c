@@ -325,9 +325,27 @@ static bool fold(Ir *ir) {
             } else if (op == IR_CONVERT && !floats && is_constant(ir, a)) {
                 make_constant(ir, v, ir->constants[a]);
                 changed = true;
+            } else if (op == IR_CONVERT && !is_constant(ir, a) && ir->types[a] == type) {
+                replace(ir, v, a);
+                changed = true;
             } else if (op == IR_CONVERT && !floats && convert_round_trip(ir, v, a) != IR_NO_VALUE) {
                 replace(ir, v, convert_round_trip(ir, v, a));
                 changed = true;
+            } else if (op == IR_BITCAST) {
+                if (is_constant(ir, a)) {
+                    i64 bits = type == IR_F32 ? (i64)(u32)ir->constants[a] : ir->constants[a];
+                    make_constant(ir, v, bits);
+                    changed = true;
+                } else if (a < ir->count && ir->types[a] == type) {
+                    replace(ir, v, a);
+                    changed = true;
+                } else if (a < ir->count && ir->ops[a] == IR_BITCAST && ir_size((Ir_Type)ir->types[a]) == ir_size(type)) {
+                    u32 inner = operand(ir, ir->a[a]);
+                    if (inner < ir->count && ir->types[inner] == type) {
+                        replace(ir, v, inner);
+                        changed = true;
+                    }
+                }
             } else if (op == IR_SELECT && is_constant(ir, a)) {
                 replace(ir, v, ir->constants[a] != 0 ? b : operand(ir, ir->c[v]));
                 changed = true;
@@ -518,7 +536,7 @@ static u32 value_append(Ir *ir, Ir_Op op, Ir_Type type, u32 block) {
 // no effect, no trap, no read of memory.
 static bool speculable(Ir_Op op) {
     return (op >= IR_ADD && op <= IR_GREATER_EQUAL && op != IR_DIVIDE && op != IR_REMAINDER) || op == IR_NEGATE || op == IR_NOT ||
-           op == IR_CONVERT || op == IR_SELECT || op == IR_MULTIPLY_HIGH || op == IR_FLOAT_MIN || op == IR_FLOAT_MAX ||
+           op == IR_CONVERT || op == IR_BITCAST || op == IR_SELECT || op == IR_MULTIPLY_HIGH || op == IR_FLOAT_MIN || op == IR_FLOAT_MAX ||
            op == IR_BYTE_SWAP || op == IR_CLZ || op == IR_CTZ || op == IR_CONSTANT || op == IR_DATA || op == IR_PROCEDURE;
 }
 
@@ -910,11 +928,18 @@ static bool slot_offset(Ir *ir, u32 slot, u32 address, u64 *offset) {
     return result;
 }
 
+static Ir_Type carrier_type_of(u64 size) {
+    return size == 1 ? IR_U8 : size == 2 ? IR_U16 : size == 4 ? IR_U32 : IR_64;
+}
+
 // The fields of a slot that can become values, or false when an address
-// of it escapes or two accesses overlap with two shapes.
+// of it escapes or two accesses overlap incompatibly. Same-width overlapping
+// types (e.g. union payloads i64/f64) share an integer carrier via IR_BITCAST;
+// sub-word integer loads contained in a wider stored field extract from it.
 static bool promotable(Ir *ir, u32 slot, Promotion *p) {
     bool result = true;
     p->field_count = 0;
+    // Pass 1: check escapes and collect field shapes from stores.
     for (u32 block = 0; block < ir->block_count && result; block++) {
         U32_Array *list = &ir->block_instructions[block];
         for (u32 k = 0; k < list->count && result; k++) {
@@ -923,32 +948,41 @@ static bool promotable(Ir *ir, u32 slot, Promotion *p) {
             u64 offset;
             bool address_of_slot = op == IR_ADD && operand(ir, ir->a[v]) == slot && is_constant(ir, operand(ir, ir->b[v]));
             if (address_of_slot) continue;
-            bool plain_access = (op == IR_LOAD && !(ir->b2[v] & LOAD_VOLATILE)) ||
-                                (op == IR_STORE && !(ir->b2[v] & STORE_VOLATILE)) ||
-                                op == IR_VECTOR_LOAD || op == IR_VECTOR_STORE;
-            if (plain_access && slot_offset(ir, slot, ir->a[v], &offset)) {
-                bool reads = op == IR_LOAD || op == IR_VECTOR_LOAD;
-                Ir_Type type = reads ? (Ir_Type)ir->types[v] : (Ir_Type)ir->types[operand(ir, ir->b[v])];
-                if (!reads && (operand(ir, ir->b[v]) == slot)) result = false;
-                u32 found = FIELDS_MOST;
-                for (u32 f = 0; f < p->field_count && result; f++) {
-                    bool overlap = offset < p->offsets[f] + ir_size((Ir_Type)p->types[f]) && p->offsets[f] < offset + ir_size(type);
-                    if (p->offsets[f] == offset && p->types[f] == type) found = f;
-                    else if (overlap) result = false;
-                }
-                if (result && found == FIELDS_MOST) {
-                    if (p->field_count == FIELDS_MOST) {
-                        result = false;
-                    } else {
-                        p->offsets[p->field_count] = offset;
-                        p->types[p->field_count] = (u8)type;
-                        p->field_count++;
+            bool plain_load = (op == IR_LOAD && !(ir->b2[v] & LOAD_VOLATILE)) || op == IR_VECTOR_LOAD;
+            if (plain_load && slot_offset(ir, slot, ir->a[v], &offset)) continue;
+            bool plain_store = (op == IR_STORE && !(ir->b2[v] & STORE_VOLATILE)) || op == IR_VECTOR_STORE;
+            if (plain_store && slot_offset(ir, slot, ir->a[v], &offset)) {
+                u32 stored = operand(ir, ir->b[v]);
+                u64 ignored;
+                if (stored == slot || slot_offset(ir, slot, stored, &ignored)) {
+                    result = false;
+                } else {
+                    Ir_Type type = (Ir_Type)ir->types[stored];
+                    u64 size = ir_size(type);
+                    u32 found = FIELDS_MOST;
+                    for (u32 f = 0; f < p->field_count && result; f++) {
+                        u64 foff = p->offsets[f];
+                        u64 fsize = ir_size((Ir_Type)p->types[f]);
+                        bool overlap = offset < foff + fsize && foff < offset + size;
+                        if (foff == offset && fsize == size) {
+                            found = f;
+                            if (p->types[f] != type) {
+                                if (size <= 8) p->types[f] = (u8)carrier_type_of(size);
+                                else result = false;
+                            }
+                        } else if (overlap) {
+                            result = false;
+                        }
                     }
-                }
-                // The stored value may not be an address of the slot.
-                if (!reads) {
-                    u64 ignored;
-                    if (slot_offset(ir, slot, ir->b[v], &ignored)) result = false;
+                    if (result && found == FIELDS_MOST) {
+                        if (p->field_count == FIELDS_MOST) {
+                            result = false;
+                        } else {
+                            p->offsets[p->field_count] = offset;
+                            p->types[p->field_count] = (u8)type;
+                            p->field_count++;
+                        }
+                    }
                 }
                 continue;
             }
@@ -958,6 +992,46 @@ static bool promotable(Ir *ir, u32 slot, Promotion *p) {
                 u64 ignored;
                 if (slot_offset(ir, slot, x, &ignored)) result = false;
             });
+        }
+    }
+    // Pass 2: match loads against stored fields (allowing same-width bitcasts
+    // and sub-word integer extractions) or add read-only fields.
+    for (u32 block = 0; block < ir->block_count && result; block++) {
+        U32_Array *list = &ir->block_instructions[block];
+        for (u32 k = 0; k < list->count && result; k++) {
+            u32 v = list->items[k];
+            Ir_Op op = (Ir_Op)ir->ops[v];
+            u64 offset;
+            bool plain_load = (op == IR_LOAD && !(ir->b2[v] & LOAD_VOLATILE)) || op == IR_VECTOR_LOAD;
+            if (!plain_load || !slot_offset(ir, slot, ir->a[v], &offset)) continue;
+            Ir_Type type = (Ir_Type)ir->types[v];
+            u64 size = ir_size(type);
+            u32 found = FIELDS_MOST;
+            for (u32 f = 0; f < p->field_count && result; f++) {
+                u64 foff = p->offsets[f];
+                u64 fsize = ir_size((Ir_Type)p->types[f]);
+                bool overlap = offset < foff + fsize && foff < offset + size;
+                if (foff == offset && fsize == size) {
+                    if (p->types[f] == type || size <= 8) found = f;
+                    else result = false;
+                } else if (offset >= foff && offset + size <= foff + fsize && size < fsize && fsize <= 8 && !is_float(type)) {
+                    // Sub-word integer read: keep carrier unsigned integer so logical shifts zero-fill.
+                    found = f;
+                    Ir_Type carrier = carrier_type_of(fsize);
+                    if (p->types[f] != carrier) p->types[f] = (u8)carrier;
+                } else if (overlap) {
+                    result = false;
+                }
+            }
+            if (result && found == FIELDS_MOST) {
+                if (p->field_count == FIELDS_MOST) {
+                    result = false;
+                } else {
+                    p->offsets[p->field_count] = offset;
+                    p->types[p->field_count] = (u8)type;
+                    p->field_count++;
+                }
+            }
         }
     }
     return result && p->field_count > 0;
@@ -1009,10 +1083,12 @@ static u32 promotion_entry(Promotion *p, u32 field, u32 block) {
     return result;
 }
 
-static u32 field_of(Promotion *p, u64 offset, Ir_Type type) {
+static u32 field_containing(Promotion *p, u64 offset, u64 size) {
     u32 result = FIELDS_MOST;
     for (u32 f = 0; f < p->field_count; f++) {
-        if (p->offsets[f] == offset && p->types[f] == type) result = f;
+        u64 foff = p->offsets[f];
+        u64 fsize = ir_size((Ir_Type)p->types[f]);
+        if (offset >= foff && offset + size <= foff + fsize) result = f;
     }
     return result;
 }
@@ -1029,18 +1105,28 @@ static bool promote(Ir *ir, u32 slot, Arena *scratch) {
         p.end = ARENA_PUSH_ARRAY(scratch, u32, cells + 1);
         // The value of each field at the end of each block that writes it.
         for (u32 block = 0; block < ir->block_count; block++) {
-            U32_Array *list = &ir->block_instructions[block];
-            for (u32 k = 0; k < list->count; k++) {
-                u32 v = list->items[k];
+            for (u32 k = 0; k < ir->block_instructions[block].count; k++) {
+                u32 v = ir->block_instructions[block].items[k];
                 Ir_Op op = (Ir_Op)ir->ops[v];
                 u64 offset;
                 if ((op == IR_STORE || op == IR_VECTOR_STORE) && slot_offset(ir, slot, ir->a[v], &offset)) {
                     u32 value = operand(ir, ir->b[v]);
-                    u32 f = field_of(&p, offset, (Ir_Type)ir->types[value]);
+                    Ir_Type vtype = (Ir_Type)ir->types[value];
+                    u32 f = field_containing(&p, offset, ir_size(vtype));
+                    Ir_Type ftype = (Ir_Type)p.types[f];
+                    if (vtype != ftype) {
+                        Ir_Op coerce_op = (is_float(vtype) || is_float(ftype)) ? IR_BITCAST : IR_CONVERT;
+                        u32 coerced = value_append(ir, coerce_op, ftype, block);
+                        ir->a[coerced] = value;
+                        ir_insert_before(ir, block, k, coerced);
+                        ir->b[v] = coerced;
+                        value = coerced;
+                        k++;
+                    }
                     p.end[f * ir->block_count + block] = value + 1;
                 } else if (op == IR_ZERO && operand(ir, ir->a[v]) == slot) {
                     for (u32 f = 0; f < p.field_count; f++) {
-                        u32 zero = value_append(ir, IR_CONSTANT, (Ir_Type)p.types[f], block);
+                        u32 zero = ir_constant_new(ir, (Ir_Type)p.types[f], 0);
                         p.end[f * ir->block_count + block] = zero + 1;
                     }
                 }
@@ -1050,28 +1136,59 @@ static bool promote(Ir *ir, u32 slot, Arena *scratch) {
         u32 *current = ARENA_PUSH_ARRAY(scratch, u32, p.field_count + 1);
         for (u32 block = 0; block < ir->block_count; block++) {
             for (u32 f = 0; f < p.field_count; f++) current[f] = IR_NO_VALUE;
-            U32_Array *list = &ir->block_instructions[block];
-            for (u32 k = 0; k < list->count; k++) {
-                u32 v = list->items[k];
+            for (u32 k = 0; k < ir->block_instructions[block].count; k++) {
+                u32 v = ir->block_instructions[block].items[k];
                 Ir_Op op = (Ir_Op)ir->ops[v];
                 u64 offset;
                 if ((op == IR_STORE || op == IR_VECTOR_STORE) && slot_offset(ir, slot, ir->a[v], &offset)) {
                     u32 value = operand(ir, ir->b[v]);
-                    current[field_of(&p, offset, (Ir_Type)ir->types[value])] = value;
+                    u32 f = field_containing(&p, offset, ir_size((Ir_Type)ir->types[value]));
+                    current[f] = value;
                     ir->ops[v] = IR_NOP;
                 } else if (op == IR_ZERO && operand(ir, ir->a[v]) == slot) {
-                    for (u32 f = 0; f < p.field_count; f++) current[f] = p.end[f * ir->block_count + block] - 1;
+                    for (u32 f = 0; f < p.field_count; f++) current[f] = ir_constant_new(ir, (Ir_Type)p.types[f], 0);
                     ir->ops[v] = IR_NOP;
                 } else if ((op == IR_LOAD || op == IR_VECTOR_LOAD) && slot_offset(ir, slot, ir->a[v], &offset)) {
-                    u32 f = field_of(&p, offset, (Ir_Type)ir->types[v]);
+                    Ir_Type ltype = (Ir_Type)ir->types[v];
+                    u32 f = field_containing(&p, offset, ir_size(ltype));
                     u32 value = current[f] != IR_NO_VALUE ? current[f] : promotion_entry(&p, f, block);
-                    // The list may have grown with phis: find the load again.
-                    list = &ir->block_instructions[block];
-                    replace(ir, v, value);
+                    // The list may have grown with phis: resync k to v.
+                    U32_Array *list = &ir->block_instructions[block];
+                    while (k < list->count && list->items[k] != v) k++;
+                    Ir_Type ftype = (Ir_Type)p.types[f];
+                    u64 foff = p.offsets[f];
+                    if (offset == foff && ltype == ftype) {
+                        replace(ir, v, value);
+                    } else if (offset == foff && ir_size(ltype) == ir_size(ftype)) {
+                        ir->ops[v] = (is_float(ltype) || is_float(ftype)) ? IR_BITCAST : IR_CONVERT;
+                        ir->a[v] = value;
+                        ir->b[v] = IR_NO_VALUE;
+                        ir->c[v] = IR_NO_VALUE;
+                        ir->b2[v] = 0;
+                        ir->constants[v] = 0;
+                    } else {
+                        u32 src = value;
+                        if (offset > foff) {
+                            u32 shift_amt = ir_constant_new(ir, ftype, (i64)((offset - foff) * 8));
+                            u32 shifted = value_append(ir, IR_SHIFT_RIGHT, ftype, block);
+                            ir->a[shifted] = value;
+                            ir->b[shifted] = shift_amt;
+                            ir->c[shifted] = (u32)(ir_size(ftype) * 8);
+                            ir->b2[shifted] = 0;
+                            ir_insert_before(ir, block, k, shifted);
+                            k++;
+                            src = shifted;
+                        }
+                        ir->ops[v] = IR_CONVERT;
+                        ir->a[v] = src;
+                        ir->b[v] = IR_NO_VALUE;
+                        ir->c[v] = IR_NO_VALUE;
+                        ir->b2[v] = 0;
+                        ir->constants[v] = 0;
+                    }
                 }
             }
         }
-        // The last value of a block that writes after its zeroing stays its end.
         ir->replacements[slot] = IR_NO_VALUE;
     }
     return result;
@@ -1154,6 +1271,108 @@ static void copy_forward(Ir *ir, Arena *scratch) {
     }
 }
 
+// Offset of address from an arbitrary SSA pointer ptr: ptr or ptr + constant.
+static bool ptr_offset(Ir *ir, u32 ptr, u32 address, u64 *offset) {
+    bool result = false;
+    address = operand(ir, address);
+    if (address == ptr) {
+        *offset = 0;
+        result = true;
+    } else if (address != IR_NO_VALUE && ir->ops[address] == IR_ADD) {
+        u32 x = operand(ir, ir->a[address]);
+        u32 y = operand(ir, ir->b[address]);
+        if (x == ptr && is_constant(ir, y)) {
+            *offset = (u64)ir->constants[y];
+            result = true;
+        } else if (y == ptr && is_constant(ir, x)) {
+            *offset = (u64)ir->constants[x];
+            result = true;
+        }
+    }
+    return result;
+}
+
+// Fold IR_ZERO(ptr, 8 or 16) followed by word-aligned stores into 64-bit
+// stores (widening unsigned sub-word values to 64-bit zero-extended stores),
+// eliminating redundant zeroing and enabling address folding and store forwarding.
+static void zeros_fold(Ir *ir) {
+    for (u32 block = 0; block < ir->block_count; block++) {
+        for (u32 k = 0; k < ir->block_instructions[block].count; k++) {
+            u32 v = ir->block_instructions[block].items[k];
+            if (ir->ops[v] != IR_ZERO || (ir->c[v] != 8 && ir->c[v] != 16)) continue;
+            u32 ptr = operand(ir, ir->a[v]);
+            if (ptr == IR_NO_VALUE || ir->ops[ptr] == IR_SLOT) continue;
+            u32 words = ir->c[v] / 8;
+            u32 word_store[2] = {IR_NO_VALUE, IR_NO_VALUE};
+            bool ok = true;
+            U32_Array *list = &ir->block_instructions[block];
+            for (u32 j = k + 1; j < list->count && ok; j++) {
+                u32 w = list->items[j];
+                Ir_Op wop = (Ir_Op)ir->ops[w];
+                if (wop == IR_STORE && !(ir->b2[w] & STORE_VOLATILE)) {
+                    u64 off = 0;
+                    if (!ptr_offset(ir, ptr, ir->a[w], &off)) break;
+                    if (off != 0 && !(words == 2 && off == 8)) {
+                        ok = false;
+                        break;
+                    }
+                    u32 idx = (u32)(off / 8);
+                    u32 val = operand(ir, ir->b[w]);
+                    Ir_Type vt = (Ir_Type)ir->types[val];
+                    bool widenable = vt == IR_64 || vt == IR_F64 || vt == IR_U8 || vt == IR_U16 || vt == IR_U32;
+                    if (!widenable || word_store[idx] != IR_NO_VALUE) {
+                        ok = false;
+                        break;
+                    }
+                    word_store[idx] = w;
+                } else if (wop == IR_LOAD || wop == IR_VECTOR_LOAD || ir_has_effect(ir, w)) {
+                    break;
+                }
+            }
+            if (!ok || (word_store[0] == IR_NO_VALUE && word_store[1] == IR_NO_VALUE)) continue;
+            for (u32 idx = 0; idx < words; idx++) {
+                if (word_store[idx] != IR_NO_VALUE) {
+                    u32 w = word_store[idx];
+                    u32 val = operand(ir, ir->b[w]);
+                    Ir_Type vt = (Ir_Type)ir->types[val];
+                    if (vt != IR_64 && vt != IR_F64) {
+                        if (is_constant(ir, val)) {
+                            u32 wide = ir_constant_new(ir, IR_64, ir_canonical(vt, ir->constants[val]));
+                            ir->b[w] = wide;
+                        } else {
+                            u32 wide = value_append(ir, IR_CONVERT, IR_64, block);
+                            ir->a[wide] = val;
+                            U32_Array *bl = &ir->block_instructions[block];
+                            u32 pos = k + 1;
+                            while (pos < bl->count && bl->items[pos] != w) pos++;
+                            ir_insert_before(ir, block, pos, wide);
+                            ir->b[w] = wide;
+                        }
+                    }
+                } else {
+                    u32 zero_val = ir_constant_new(ir, IR_64, 0);
+                    u32 at = ptr;
+                    if (idx == 1) {
+                        u32 eight = ir_constant_new(ir, IR_64, 8);
+                        at = value_append(ir, IR_ADD, IR_64, block);
+                        ir->a[at] = ptr;
+                        ir->b[at] = eight;
+                        ir_insert_before(ir, block, k, at);
+                        k++;
+                    }
+                    u32 st = value_append(ir, IR_STORE, IR_VOID, block);
+                    ir->a[st] = at;
+                    ir->b[st] = zero_val;
+                    ir_insert_before(ir, block, k, st);
+                    k++;
+                }
+            }
+            ir->ops[v] = IR_NOP;
+            ir->replacements[v] = IR_NO_VALUE;
+        }
+    }
+}
+
 #define COPY_SPLIT_MOST 64
 
 // The loads and stores of each slot at a constant offset, as lists by slot:
@@ -1163,6 +1382,7 @@ typedef struct Slot_Shapes {
     u32 *next;        // by access: the next access of its slot + 1, or 0
     u64 *offsets;
     u8 *types;
+    u8 *stores;       // 1 if store, 0 if load
     u32 count;
 } Slot_Shapes;
 
@@ -1173,6 +1393,7 @@ static void slot_shapes_find(Ir *ir, Arena *arena, Slot_Shapes *s) {
     s->next = ARENA_PUSH_ARRAY(arena, u32, ir->count + 1);
     s->offsets = ARENA_PUSH_ARRAY(arena, u64, ir->count + 1);
     s->types = ARENA_PUSH_ARRAY(arena, u8, ir->count + 1);
+    s->stores = ARENA_PUSH_ARRAY(arena, u8, ir->count + 1);
     s->count = 0;
     for (u32 block = 0; block < ir->block_count; block++) {
         U32_Array *list = &ir->block_instructions[block];
@@ -1188,21 +1409,42 @@ static void slot_shapes_find(Ir *ir, Arena *arena, Slot_Shapes *s) {
             u32 i = s->count++;
             s->offsets[i] = offset;
             s->types[i] = (u8)type;
+            s->stores[i] = (op == IR_STORE || op == IR_VECTOR_STORE) ? 1 : 0;
             s->next[i] = s->first[slot];
             s->first[slot] = i + 1;
         }
     }
 }
 
-// The type of an access of the slot that starts at the offset and fits in
-// size bytes, or IR_VOID: the piece of a split copy takes the shape of a field.
+// Widest aligned access of the slot starting at offset that fits in size bytes
+// (preferring integer over float on equal size so union payloads copy in GPRs).
 static Ir_Type copy_piece_type(Slot_Shapes *s, u32 slot, u64 offset, u64 size) {
     Ir_Type result = IR_VOID;
-    for (u32 i = s->first[slot]; i != 0 && result == IR_VOID; i = s->next[i - 1]) {
+    u64 best_size = 0;
+    for (u32 i = s->first[slot]; i != 0; i = s->next[i - 1]) {
         Ir_Type type = (Ir_Type)s->types[i - 1];
-        if (s->offsets[i - 1] == offset && ir_size(type) <= size && offset % ir_size(type) == 0) result = type;
+        u64 tsize = ir_size(type);
+        if (s->offsets[i - 1] == offset && tsize <= size && offset % tsize == 0) {
+            if (tsize > best_size || (tsize == best_size && is_float(result) && !is_float(type))) {
+                result = type;
+                best_size = tsize;
+            }
+        }
     }
     return result;
+}
+
+// Whether slot has any access strictly inside (offset, offset + span) or a
+// narrower store at offset that would conflict with widening offset to span.
+static bool slot_blocks_widen(Slot_Shapes *s, u32 slot, u64 offset, u64 span) {
+    bool blocked = false;
+    for (u32 i = s->first[slot]; i != 0 && !blocked; i = s->next[i - 1]) {
+        u64 aoff = s->offsets[i - 1];
+        u64 asize = ir_size((Ir_Type)s->types[i - 1]);
+        if ((aoff > offset && aoff < offset + span) || (aoff < offset && aoff + asize > offset)) blocked = true;
+        if (aoff == offset && s->stores[i - 1] && asize < span) blocked = true;
+    }
+    return blocked;
 }
 
 // The slot of an address that is a slot or a slot plus a constant, or IR_NO_VALUE.
@@ -1248,6 +1490,13 @@ static void copies_split(Ir *ir, Arena *scratch) {
                 Ir_Type type = IR_VOID;
                 if (source_slot < shaped) type = copy_piece_type(&shapes, source_slot, source_offset + at, size - at);
                 if (type == IR_VOID && target_slot < shaped) type = copy_piece_type(&shapes, target_slot, target_offset + at, size - at);
+                if (type != IR_VOID && ir_size(type) < 8 && size - at >= 8 && at % 8 == 0 &&
+                    (source_slot == IR_NO_VALUE || (source_offset + at) % 8 == 0) &&
+                    (target_slot == IR_NO_VALUE || (target_offset + at) % 8 == 0)) {
+                    bool blocked = (source_slot < shaped && slot_blocks_widen(&shapes, source_slot, source_offset + at, 8)) ||
+                                   (target_slot < shaped && slot_blocks_widen(&shapes, target_slot, target_offset + at, 8));
+                    if (!blocked) type = IR_64;
+                }
                 if (type == IR_VOID) {
                     u64 left = size - at;
                     bool aligned16 = (source_slot != IR_NO_VALUE && ir->b[source_slot] >= 16) || (target_slot != IR_NO_VALUE && ir->b[target_slot] >= 16);
@@ -1310,6 +1559,7 @@ static void copies_split(Ir *ir, Arena *scratch) {
 
 static void scalar_replace(Ir *ir, Arena *scratch) {
     copy_forward(ir, scratch);
+    zeros_fold(ir);
     copies_split(ir, scratch);
     u32 count = ir->count;
     for (u32 v = 0; v < count; v++) {
@@ -2306,13 +2556,13 @@ void invariants_hoist_with(Ir *ir, Program *program, const Ir_Cfg *cfg, const u8
                 }
             }
             if (store_free) {
-                memset(header_bases, 0, ir->count + 1);
+                memset(header_bases, 0, pure_count + 1);
                 U32_Array *hlist = &ir->block_instructions[header];
                 for (u32 k = 0; k < hlist->count; k++) {
                     u32 w = hlist->items[k];
                     if (ir->ops[w] == IR_LOAD && !(ir->b2[w] & LOAD_VOLATILE) && ir->c[w] == IR_NO_VALUE) {
                         u32 base = operand(ir, ir->a[w]);
-                        if (base < ir->count) header_bases[base] = 1;
+                        if (base < pure_count) header_bases[base] = 1;
                     }
                 }
             }
@@ -2327,7 +2577,7 @@ void invariants_hoist_with(Ir *ir, Program *program, const Ir_Cfg *cfg, const u8
                 for (u32 k = 0; k < list->count; k++) {
                     u32 v = list->items[k];
                     bool safe_load = store_free && ir->ops[v] == IR_LOAD && !(ir->b2[v] & LOAD_VOLATILE) && ir->c[v] == IR_NO_VALUE &&
-                                     (block == header || (operand(ir, ir->a[v]) < ir->count && header_bases[operand(ir, ir->a[v])]));
+                                     (block == header || (operand(ir, ir->a[v]) < pure_count && header_bases[operand(ir, ir->a[v])]));
                     bool invariant = (numbered_op((Ir_Op)ir->ops[v]) || (v < pure_count && pure[v]) || safe_load) && moved < INVARIANTS_MOST;
                     if (invariant) {
                         IR_FOR_EACH_OPERAND(ir, v, x, {
@@ -2346,6 +2596,70 @@ void invariants_hoist_with(Ir *ir, Program *program, const Ir_Cfg *cfg, const u8
                     }
                 }
                 list->count = kept;
+            }
+            // Reassociate folded indexed memory accesses `[base + (inv + var) * scale]`
+            // into `[(base + inv * scale) + var * scale]` with the invariant shifted base
+            // hoisted into the preheader (exact in 64-bit modular arithmetic).
+            u32 hoist_bases[16];
+            u32 hoist_invs[16];
+            u32 hoist_scales[16];
+            u32 hoist_results[16];
+            u32 hoist_count = 0;
+            for (u32 j = 0; j < cfg->count; j++) {
+                u32 block = cfg->order[j];
+                if (!ir_cfg_in_loop(cfg, loop, block)) continue;
+                U32_Array *list = &ir->block_instructions[block];
+                for (u32 k = 0; k < list->count; k++) {
+                    u32 v = list->items[k];
+                    Ir_Op op = (Ir_Op)ir->ops[v];
+                    if (op != IR_LOAD && op != IR_STORE && op != IR_VECTOR_LOAD && op != IR_VECTOR_STORE) continue;
+                    if (ir->c[v] == IR_NO_VALUE) continue;
+                    u32 base = operand(ir, ir->a[v]);
+                    u32 idx = operand(ir, ir->c[v]);
+                    if (base >= ir->count || idx >= ir->count || ir->ops[base] == IR_SLOT) continue;
+                    bool base_const = ir->ops[base] == IR_CONSTANT || ir->ops[base] == IR_DATA || ir->ops[base] == IR_PROCEDURE;
+                    if (!base_const && ir_cfg_in_loop(cfg, loop, ir->blocks[base])) continue;
+                    if (ir->ops[idx] != IR_ADD || ir->types[idx] != IR_64 || !ir_cfg_in_loop(cfg, loop, ir->blocks[idx])) continue;
+                    u32 ia = operand(ir, ir->a[idx]);
+                    u32 ib = operand(ir, ir->b[idx]);
+                    if (ia >= ir->count || ib >= ir->count || is_constant(ir, ia) || is_constant(ir, ib)) continue;
+                    bool ia_in = ir_cfg_in_loop(cfg, loop, ir->blocks[ia]);
+                    bool ib_in = ir_cfg_in_loop(cfg, loop, ir->blocks[ib]);
+                    if (ia_in == ib_in) continue;
+                    u32 inv = ia_in ? ib : ia;
+                    u32 var = ia_in ? ia : ib;
+                    u32 scale = (u32)(ir->b2[v] >> ADDRESS_SCALE_SHIFT);
+                    u32 shifted = IR_NO_VALUE;
+                    for (u32 h = 0; h < hoist_count && shifted == IR_NO_VALUE; h++) {
+                        if (hoist_bases[h] == base && hoist_invs[h] == inv && hoist_scales[h] == scale) shifted = hoist_results[h];
+                    }
+                    if (shifted == IR_NO_VALUE && hoist_count < 16) {
+                        u32 addend = inv;
+                        if (scale > 0) {
+                            u32 sc = ir_constant_new(ir, IR_64, (i64)scale);
+                            u32 sh = ir_value_new(ir, IR_SHIFT_LEFT, IR_64, outside);
+                            ir->a[sh] = inv;
+                            ir->b[sh] = sc;
+                            ir->c[sh] = 64;
+                            ir_insert_before(ir, outside, ir->block_instructions[outside].count - 1, sh);
+                            addend = sh;
+                        }
+                        shifted = ir_value_new(ir, IR_ADD, IR_64, outside);
+                        ir->a[shifted] = base;
+                        ir->b[shifted] = addend;
+                        ir_insert_before(ir, outside, ir->block_instructions[outside].count - 1, shifted);
+                        hoist_bases[hoist_count] = base;
+                        hoist_invs[hoist_count] = inv;
+                        hoist_scales[hoist_count] = scale;
+                        hoist_results[hoist_count] = shifted;
+                        hoist_count++;
+                        list = &ir->block_instructions[block];
+                    }
+                    if (shifted != IR_NO_VALUE) {
+                        ir->a[v] = shifted;
+                        ir->c[v] = var;
+                    }
+                }
             }
         }
         scratch_end(scratch);
@@ -2467,6 +2781,27 @@ void rotations_fold(Ir *ir) {
 }
 
 void addresses_fold(Ir *ir) {
+    // Lower remaining non-volatile 16-byte copies to a single 128-bit vector
+    // load/store pair so both ends participate in indexed address folding.
+    for (u32 block = 0; block < ir->block_count; block++) {
+        for (u32 k = 0; k < ir->block_instructions[block].count; k++) {
+            u32 v = ir->block_instructions[block].items[k];
+            if (ir->ops[v] != IR_COPY || (ir->b2[v] & COPY_VOLATILE) || ir->c[v] != 16) continue;
+            u32 dst = operand(ir, ir->a[v]);
+            u32 src = operand(ir, ir->b[v]);
+            u32 vec = value_append(ir, IR_VECTOR_LOAD, IR_V128, block);
+            ir->a[vec] = src;
+            ir_insert_before(ir, block, k, vec);
+            k++;
+            ir->ops[v] = IR_VECTOR_STORE;
+            ir->types[v] = IR_VOID;
+            ir->a[v] = dst;
+            ir->b[v] = vec;
+            ir->c[v] = IR_NO_VALUE;
+            ir->b2[v] = 0;
+            ir->constants[v] = 0;
+        }
+    }
     Temp scratch = scratch_begin(&ir->arena, 1);
     // Track values that have uses other than the address operand of a load/store
     // so an already-live sum (e.g. a returned pointer) is not unfolded into two
@@ -2476,7 +2811,7 @@ void addresses_fold(Ir *ir) {
         U32_Array *list = &ir->block_instructions[block];
         for (u32 k = 0; k < list->count; k++) {
             u32 w = list->items[k];
-            bool is_mem = ir->ops[w] == IR_LOAD || ir->ops[w] == IR_STORE;
+            bool is_mem = ir->ops[w] == IR_LOAD || ir->ops[w] == IR_STORE || ir->ops[w] == IR_VECTOR_LOAD || ir->ops[w] == IR_VECTOR_STORE;
             u32 addr_op = is_mem ? operand(ir, ir->a[w]) : IR_NO_VALUE;
             bool skipped = false;
             IR_FOR_EACH_OPERAND(ir, w, x, {
@@ -2493,7 +2828,8 @@ void addresses_fold(Ir *ir) {
         U32_Array *list = &ir->block_instructions[block];
         for (u32 k = 0; k < list->count; k++) {
             u32 v = list->items[k];
-            if ((ir->ops[v] != IR_LOAD && ir->ops[v] != IR_STORE) || ir->c[v] != IR_NO_VALUE) continue;
+            bool is_mem = ir->ops[v] == IR_LOAD || ir->ops[v] == IR_STORE || ir->ops[v] == IR_VECTOR_LOAD || ir->ops[v] == IR_VECTOR_STORE;
+            if (!is_mem || ir->c[v] != IR_NO_VALUE) continue;
             u32 address = operand(ir, ir->a[v]);
             i64 displacement = ir->constants[v];
             u32 index = IR_NO_VALUE;

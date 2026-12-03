@@ -1,0 +1,3 @@
+type: Changed
+
+**Release optimizer for tagged unions, 128-bit carry chains, and high register pressure**: release builds add `IR_BITCAST` union scalarization, `IR_ZERO` word widening, and 16-byte vector copy address folding (`expr_vm` 2.63x to 0.96x of C), fuse 64-bit/128-bit `add`/`adc` carry chains with memory-operand `mul`, hole-covered coalescing, and loop-invariant indexed-base reassociation (`bigint_mul` 1.75x to 0.89x of C), and add spilled-slot coalescing, caller-saved coalescing, 1-gap `rcx` chaining, and intra-block `rax` spill caching (`regpressure` 1.55x to 0.86x of C, `chacha20` 1.91x to 1.08x of C).

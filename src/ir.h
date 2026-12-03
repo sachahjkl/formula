@@ -103,9 +103,10 @@ typedef enum Ir_Op {
     IR_CLZ,           // a: unsigned word with zeros above c bits; c: width in bits (returns c if 0)
     IR_CTZ,           // a: unsigned word with zeros above c bits; c: width in bits (returns c if 0)
     IR_VECTOR_MASK,   // a: address (b2=0) or v128 value (b2=1) of 16 bytes; c=0 MSB mask, c=1 bool non-zero mask
+    IR_BITCAST,       // a: value of same byte width; reinterprets raw bits as the result type (e.g. i64 <-> f64, u32 <-> f32)
 } Ir_Op;
 
-#define IR_OP_COUNT (IR_VECTOR_MASK + 1)
+#define IR_OP_COUNT (IR_BITCAST + 1)
 
 // The kind of each operand field (a, b, c) of an IR instruction.
 typedef enum Ir_Field_Kind {

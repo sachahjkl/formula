@@ -117,6 +117,7 @@ typedef struct Generator {
     U32_Array hole_loads;
     u32 following;       // the instruction after the one emitted, in its block
     u8 *folded_loads;    // NULL in debug
+    u8 *carry_fused;     // NULL in debug: 1=cmp skipped, 2=ext skipped, 3=adc 0, 4=setb, 5=hsum skipped, 6=adc b_hi
     u8 *lenders;         // NULL in debug
     u32 *switch_places;
     U32_Array switches;
@@ -131,6 +132,7 @@ typedef struct Generator {
     u8 fused_condition;
     u32 fused_select;
     u32 fused_mul_high;
+    u32 rax_value;
     i32 vector_scratch;
 
     u32 *block_offsets;

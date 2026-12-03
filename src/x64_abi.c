@@ -48,15 +48,24 @@ void x64_load_value(Generator *g, u8 reg, u32 value) {
         x64_emit_u32(e, 0);
     } else if (g->locations[value].reg != NO_REGISTER) {
         x64_move(e, reg, g->locations[value].reg);
+    } else if (g->release && g->rax_value == value) {
+        x64_move(e, reg, RAX);
     } else {
         x64_load_frame(e, reg, g->locations[value].offset);
+    }
+    if (reg == RAX && !(g->release && g->rax_value == value && op != IR_CONSTANT && op != IR_SLOT && op != IR_PROCEDURE && op != IR_DATA && g->locations[value].reg == NO_REGISTER)) {
+        g->rax_value = IR_NO_VALUE;
     }
 }
 
 void x64_store_value(Generator *g, u32 value, u8 reg) {
     Location location = g->locations[value];
-    if (location.reg != NO_REGISTER) x64_move(g->e, location.reg, reg);
-    else if (location.offset != 0) x64_store_frame(g->e, location.offset, reg);
+    if (location.reg != NO_REGISTER) {
+        x64_move(g->e, location.reg, reg);
+        if (location.reg == RAX) g->rax_value = IR_NO_VALUE;
+    } else if (location.offset != 0) {
+        x64_store_frame(g->e, location.offset, reg);
+    }
 }
 
 // x64_load_value with no write of the flags: 0 is a mov of an immediate, not an xor.
@@ -66,6 +75,7 @@ void x64_load_keeping_flags(Generator *g, u8 reg, u32 value) {
         x64_rex(e, false, 0, 0, reg, false);
         x64_emit(e, (u8)(0xB8 + (reg & 7)));
         x64_emit_u32(e, 0);
+        if (reg == RAX) g->rax_value = IR_NO_VALUE;
     } else {
         x64_load_value(g, reg, value);
     }
@@ -289,6 +299,7 @@ static u8 free_temporary(Move *moves, u32 count, bool release) {
 }
 
 void x64_parallel_move(Generator *g, Move *moves, u32 count) {
+    g->rax_value = IR_NO_VALUE;
     Emitter *e = g->e;
     u32 remaining = 0;
     for (u32 i = 0; i < count; i++) {
