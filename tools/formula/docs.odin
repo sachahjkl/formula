@@ -69,6 +69,7 @@ Doc_Decl :: struct {
 	fields:        []Doc_Field,
 	backing:       string,
 	members:       []Doc_Enum_Member,
+	group_members: []string,
 	variants:      []Doc_Variant,
 	call_form:     string,
 	params:        []Doc_Param,
@@ -310,6 +311,11 @@ docs_parse_module :: proc(raw: []byte, slug: string) -> (mod: Doc_Module, ok: bo
 							}
 							d.members = members[:]
 						}
+					}
+				} else if d.kind == "proc_group" {
+					d.group_members = json_str_array(dobj, "members")
+					if len(d.group_members) == 0 {
+						d.group_members = d.refs
 					}
 				}
 				if vv, has_v := dobj["variants"]; has_v {
@@ -1159,16 +1165,44 @@ decl_kind_group :: proc(kind: string) -> int {
 	}
 }
 
+// Maps declaration names in mod and assigns each concrete procedure that belongs
+// to a proc_group in mod to its first owning group so it renders nested inside
+// that group's overload list instead of duplicating as a standalone section.
+docs_group_ownership :: proc(mod: Doc_Module) -> (by_name: map[string]Doc_Decl, owned_by_group: map[string]string) {
+	by_name = make(map[string]Doc_Decl, len(mod.declarations))
+	for d in mod.declarations {
+		by_name[d.name] = d
+	}
+	owned_by_group = make(map[string]string)
+	for d in mod.declarations {
+		if d.kind != "proc_group" {
+			continue
+		}
+		for member_name in d.group_members {
+			if member, exists := by_name[member_name]; exists && member.kind == "proc" {
+				if !(member_name in owned_by_group) {
+					owned_by_group[member_name] = d.name
+				}
+			}
+		}
+	}
+	return by_name, owned_by_group
+}
+
 // Builds the right-sidebar "On this page" outline for a Reference module page:
 // grouped by declaration kind, with every symbol in clean monospace under tree lines.
 docs_render_module_outline :: proc(mod: Doc_Module) -> string {
 	if len(mod.declarations) == 0 {
 		return ""
 	}
+	_, owned_by_group := docs_group_ownership(mod)
 	group_labels := [5]string{"Types", "Constants", "Variables", "Procedures", "Builtins"}
 	group_ids := [5]string{"group-types", "group-constants", "group-variables", "group-procedures", "group-builtins"}
 	groups: [5][dynamic]Doc_Decl
 	for d in mod.declarations {
+		if d.name in owned_by_group {
+			continue
+		}
 		append(&groups[decl_kind_group(d.kind)], d)
 	}
 	b := strings.builder_make()
@@ -1179,7 +1213,18 @@ docs_render_module_outline :: proc(mod: Doc_Module) -> string {
 		}
 		fmt.sbprintf(&b, "<li>\n<a class=\"outline-group\" href=\"#%s\">%s</a>\n<ul class=\"tree-lines\">\n", group_ids[g], group_labels[g])
 		for d in groups[g] {
-			fmt.sbprintf(&b, "<li><a class=\"outline-symbol\" href=\"#%s\"><code>%s</code></a></li>\n", html_escape(d.name), html_escape(d.name))
+			if d.kind == "proc_group" && len(d.group_members) > 0 {
+				fmt.sbprintf(
+					&b,
+					"<li><a class=\"outline-symbol\" href=\"#%s\"><code>%s</code><span class=\"outline-count\" title=\"%d overloads\">%d</span></a></li>\n",
+					html_escape(d.name),
+					html_escape(d.name),
+					len(d.group_members),
+					len(d.group_members),
+				)
+			} else {
+				fmt.sbprintf(&b, "<li><a class=\"outline-symbol\" href=\"#%s\"><code>%s</code></a></li>\n", html_escape(d.name), html_escape(d.name))
+			}
 		}
 		strings.write_string(&b, "</ul>\n</li>\n")
 	}
@@ -1193,10 +1238,14 @@ docs_render_module_body :: proc(compiler_path: string, mod: Doc_Module, idx: ^Sy
 	mod_md := docs_render_markdown(compiler_path, mod.doc, idx, mod.module) or_return
 	strings.write_string(&b, mod_md)
 
+	by_name, owned_by_group := docs_group_ownership(mod)
 	group_labels := [5]string{"Types", "Constants", "Variables", "Procedures", "Builtins"}
 	group_ids := [5]string{"group-types", "group-constants", "group-variables", "group-procedures", "group-builtins"}
 	groups: [5][dynamic]Doc_Decl
 	for d in mod.declarations {
+		if d.name in owned_by_group {
+			continue
+		}
 		append(&groups[decl_kind_group(d.kind)], d)
 	}
 
@@ -1210,57 +1259,100 @@ docs_render_module_body :: proc(compiler_path: string, mod: Doc_Module, idx: ^Sy
 			fmt.sbprintf(&b, "<section class=\"decl\" id=\"%s\">\n", html_escape(d.name))
 			strings.write_string(&b, "<div class=\"decl-head\">\n")
 			fmt.sbprintf(&b, "<h3><a href=\"#%s\">%s</a></h3>\n", html_escape(d.name), html_escape(d.name))
-			fmt.sbprintf(&b, "<span class=\"decl-kind\">%s</span>\n", html_escape(d.kind))
+			if d.kind == "proc_group" {
+				fmt.sbprintf(&b, "<span class=\"decl-kind decl-kind-group\">proc group &middot; %d overloads</span>\n", len(d.group_members))
+			} else {
+				fmt.sbprintf(&b, "<span class=\"decl-kind\">%s</span>\n", html_escape(d.kind))
+			}
 			if d.file != "" && !strings.has_prefix(d.file, "base:") {
 				fmt.sbprintf(&b, "<a class=\"decl-src\" href=\"%s/%s#L%d\">%s:%d</a>\n", GITHUB_BLOB, d.file, d.line, html_escape(filepath.base(d.file)), d.line)
 			}
 			strings.write_string(&b, "</div>\n")
 
-			// Highlighted signature with clickable cross-references and tooltips.
-			sig_hl := formula_highlight_source(compiler_path, d.signature, idx, mod.module, true, d.name) or_return
-			fmt.sbprintf(&b, "<pre class=\"decl-sig\"><code>%s</code></pre>\n", sig_hl)
+			if d.kind == "proc_group" && len(d.group_members) > 0 {
+				// Group summary comes first, followed by its concrete overloads.
+				if strings.trim_space(d.doc) != "" {
+					dmd := docs_render_markdown(compiler_path, d.doc, idx, mod.module) or_return
+					strings.write_string(&b, dmd)
+				}
+				group_first := doc_first_sentence(d.doc)
+				strings.write_string(&b, "<div class=\"overload-list\">\n")
+				for member_name in d.group_members {
+					if m, exists := by_name[member_name]; exists {
+						if owned_by_group[member_name] == d.name {
+							fmt.sbprintf(&b, "<div class=\"overload-item\" id=\"%s\">\n", html_escape(m.name))
+						} else {
+							strings.write_string(&b, "<div class=\"overload-item\">\n")
+						}
+						strings.write_string(&b, "<div class=\"overload-head\">\n")
+						fmt.sbprintf(&b, "<a class=\"overload-name\" href=\"#%s\">%s</a>\n", html_escape(m.name), html_escape(m.name))
+						for attr in m.attributes {
+							fmt.sbprintf(&b, "<span class=\"overload-attr\"><code>%s</code></span>\n", html_escape(attr))
+						}
+						if m.file != "" && !strings.has_prefix(m.file, "base:") {
+							fmt.sbprintf(&b, "<a class=\"decl-src\" href=\"%s/%s#L%d\">%s:%d</a>\n", GITHUB_BLOB, m.file, m.line, html_escape(filepath.base(m.file)), m.line)
+						}
+						strings.write_string(&b, "</div>\n")
+						overload_sig := strings.trim_prefix(m.signature, fmt.tprintf("%s :: ", m.name))
+						msig_hl := formula_highlight_source(compiler_path, overload_sig, idx, mod.module, true, m.name) or_return
+						fmt.sbprintf(&b, "<pre class=\"decl-sig overload-sig\"><code>%s</code></pre>\n", msig_hl)
+						if strings.trim_space(m.doc) != "" && (group_first == "" || doc_first_sentence(m.doc) != group_first) {
+							mmd := docs_render_markdown(compiler_path, m.doc, idx, mod.module) or_return
+							fmt.sbprintf(&b, "<div class=\"overload-doc\">%s</div>\n", mmd)
+						}
+						strings.write_string(&b, "</div>\n")
+					} else {
+						fmt.sbprintf(&b, "<div class=\"overload-item\"><div class=\"overload-head\"><code>%s</code></div></div>\n", html_escape(member_name))
+					}
+				}
+				strings.write_string(&b, "</div>\n")
+			} else {
+				// Highlighted signature with clickable cross-references and tooltips.
+				sig_hl := formula_highlight_source(compiler_path, d.signature, idx, mod.module, true, d.name) or_return
+				fmt.sbprintf(&b, "<pre class=\"decl-sig\"><code>%s</code></pre>\n", sig_hl)
 
-			// Metadata line (layout, interfaces, where clauses, attributes).
-			meta := strings.builder_make()
-			if d.kind == "struct" && !d.polymorphic {
-				fmt.sbprintf(&meta, "Size: %d bytes, alignment: %d bytes", d.size, d.align)
-				if d.packed {
-					strings.write_string(&meta, ", #packed")
+				// Metadata line (layout, interfaces, where clauses, attributes).
+				meta := strings.builder_make()
+				if d.kind == "struct" && !d.polymorphic {
+					fmt.sbprintf(&meta, "Size: %d bytes, alignment: %d bytes", d.size, d.align)
+					if d.packed {
+						strings.write_string(&meta, ", #packed")
+					}
+					if d.raw_union {
+						strings.write_string(&meta, ", #raw_union")
+					}
+				} else if d.kind == "enum" && d.backing != "" {
+					fmt.sbprintf(&meta, "Backing type: <code>%s</code> (%d bytes)", html_escape(d.backing), d.size)
+				} else if d.kind == "union" && !d.polymorphic && d.size > 0 {
+					fmt.sbprintf(&meta, "Size: %d bytes, alignment: %d bytes", d.size, d.align)
 				}
-				if d.raw_union {
-					strings.write_string(&meta, ", #raw_union")
+				for iface in d.interfaces {
+					if strings.builder_len(meta) > 0 {
+						strings.write_string(&meta, " &middot; ")
+					}
+					fmt.sbprintf(&meta, "Constraint: <code>$%s/interface %s</code>", html_escape(iface.param), html_escape(iface.iface))
 				}
-			} else if d.kind == "enum" && d.backing != "" {
-				fmt.sbprintf(&meta, "Backing type: <code>%s</code> (%d bytes)", html_escape(d.backing), d.size)
-			} else if d.kind == "union" && !d.polymorphic && d.size > 0 {
-				fmt.sbprintf(&meta, "Size: %d bytes, alignment: %d bytes", d.size, d.align)
-			}
-			for iface in d.interfaces {
+				for wc in d.where_clauses {
+					if strings.builder_len(meta) > 0 {
+						strings.write_string(&meta, " &middot; ")
+					}
+					fmt.sbprintf(&meta, "<code>where %s</code>", html_escape(wc))
+				}
+				for attr in d.attributes {
+					if strings.builder_len(meta) > 0 {
+						strings.write_string(&meta, " &middot; ")
+					}
+					fmt.sbprintf(&meta, "<code>%s</code>", html_escape(attr))
+				}
 				if strings.builder_len(meta) > 0 {
-					strings.write_string(&meta, " &middot; ")
+					fmt.sbprintf(&b, "<p class=\"decl-meta\">%s</p>\n", strings.to_string(meta))
 				}
-				fmt.sbprintf(&meta, "Constraint: <code>$%s/interface %s</code>", html_escape(iface.param), html_escape(iface.iface))
-			}
-			for wc in d.where_clauses {
-				if strings.builder_len(meta) > 0 {
-					strings.write_string(&meta, " &middot; ")
-				}
-				fmt.sbprintf(&meta, "<code>where %s</code>", html_escape(wc))
-			}
-			for attr in d.attributes {
-				if strings.builder_len(meta) > 0 {
-					strings.write_string(&meta, " &middot; ")
-				}
-				fmt.sbprintf(&meta, "<code>%s</code>", html_escape(attr))
-			}
-			if strings.builder_len(meta) > 0 {
-				fmt.sbprintf(&b, "<p class=\"decl-meta\">%s</p>\n", strings.to_string(meta))
-			}
 
-			// Doc comment.
-			if strings.trim_space(d.doc) != "" {
-				dmd := docs_render_markdown(compiler_path, d.doc, idx, mod.module) or_return
-				strings.write_string(&b, dmd)
+				// Doc comment.
+				if strings.trim_space(d.doc) != "" {
+					dmd := docs_render_markdown(compiler_path, d.doc, idx, mod.module) or_return
+					strings.write_string(&b, dmd)
+				}
 			}
 
 			// Struct field layout table.
