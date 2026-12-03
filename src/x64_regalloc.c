@@ -2,11 +2,30 @@
 // holes, register coalescing, and linear-scan register allocation.
 #include "x64_internal.h"
 
+static u32 ctz32(u32 x) {
+    u32 n = 0;
+    if ((x & 0xFFFFu) == 0) { n += 16; x >>= 16; }
+    if ((x & 0xFFu) == 0) { n += 8; x >>= 8; }
+    if ((x & 0xFu) == 0) { n += 4; x >>= 4; }
+    if ((x & 0x3u) == 0) { n += 2; x >>= 2; }
+    if ((x & 1u) == 0) n += 1;
+    return n;
+}
+
+static u32 ctz64(u64 x) {
+    u32 lo = (u32)x;
+    return lo != 0 ? ctz32(lo) : 32 + ctz32((u32)(x >> 32));
+}
+
 // An edge from a block with two successors to a block with phis gets a block
 // of its own, where the moves of the phis go.
 void x64_split_critical_edges(Generator *g) {
     Ir *ir = g->ir;
     u32 original = ir->block_count;
+    if (original <= 1) {
+        u32 term = original == 1 ? ir_terminator(ir, 0) : IR_NO_VALUE;
+        if (term == IR_NO_VALUE || ir->ops[term] != IR_BRANCH) return;
+    }
     for (u32 b = 0; b < original; b++) {
         u32 terminator = ir_terminator(ir, b);
         if (terminator == IR_NO_VALUE || ir->ops[terminator] != IR_BRANCH) continue;
@@ -36,10 +55,16 @@ void x64_split_critical_edges(Generator *g) {
 
 void x64_order_blocks(Generator *g, const Ir_Cfg *cfg) {
     Ir *ir = g->ir;
+    if (ir->block_count == 1) {
+        g->order = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, u32, 1);
+        g->order[0] = 0;
+        g->order_count = 1;
+        return;
+    }
     Temp scratch = scratch_begin(&g->arena, 1);
     u8 *visited = ARENA_PUSH_ARRAY(scratch.arena, u8, ir->block_count);
-    u32 *stack = ARENA_PUSH_ARRAY(scratch.arena, u32, ir->block_count * 2 + 2);
-    u32 *postorder = ARENA_PUSH_ARRAY(scratch.arena, u32, ir->block_count);
+    u32 *stack = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, ir->block_count * 2 + 2);
+    u32 *postorder = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, ir->block_count);
     u32 post_count = 0;
     u32 *innermost = NULL;
     if (g->release && cfg != NULL && cfg->loop_count > 0) {
@@ -108,7 +133,7 @@ void x64_order_blocks(Generator *g, const Ir_Cfg *cfg) {
             depth--;
         }
     }
-    g->order = ARENA_PUSH_ARRAY(g->arena, u32, post_count);
+    g->order = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, u32, post_count);
     for (u32 i = 0; i < post_count; i++) g->order[i] = postorder[post_count - 1 - i];
     g->order_count = post_count;
     scratch_end(scratch);
@@ -360,7 +385,7 @@ static u8 register_hint(Generator *g, u32 v, const u32 *phi_users, const u8 *par
     Ir *ir = g->ir;
     Ir_Op op = (Ir_Op)ir->ops[v];
     u8 result = NO_REGISTER;
-    u32 phi = phi_users[v];
+    u32 phi = phi_users != NULL ? phi_users[v] : IR_NO_VALUE;
     if (phi != IR_NO_VALUE && g->locations[phi].reg != NO_REGISTER) result = g->locations[phi].reg;
     if (result == NO_REGISTER && op == IR_PARAMETER && param_arrivals != NULL && ir->a[v] < param_total) {
         result = param_arrivals[ir->a[v]];
@@ -403,10 +428,12 @@ static bool register_shared(Generator *g, u32 v, u32 holder, u8 reg, const u64 *
     u32 b = ir->blocks[v];
     u32 start = g->interval_starts[v];
     bool unsaved_caller = reg == R10 || reg == R11 || reg == RDX;
+    bool call_ok = call_costs == NULL || (call_costs[holder] == 0 && call_costs[v] == 0);
+    bool v_no_call = call_costs == NULL || call_costs[v] == 0;
     bool result = b < ir->block_count && start >= g->block_starts[b] && g->interval_ends[v] <= g->block_ends[b] &&
-                  g->hole_firsts[holder] == IR_NO_VALUE && ir->ops[holder] != IR_PARAMETER &&
-                  (!unsaved_caller || (call_costs[holder] == 0 && call_costs[v] == 0)) && call_costs[v] == 0 &&
-                  !bit_get(live_out + (u64)words * b, holder) && (ir->blocks[holder] != b || g->positions[holder] <= start);
+                  (g->hole_firsts == NULL || g->hole_firsts[holder] == IR_NO_VALUE) && ir->ops[holder] != IR_PARAMETER &&
+                  (!unsaved_caller || call_ok) && v_no_call &&
+                  (live_out == NULL || !bit_get(live_out + (u64)words * b, holder)) && (ir->blocks[holder] != b || g->positions[holder] <= start);
     U32_Array *list = result ? &ir->block_instructions[b] : NULL;
     for (u32 k = 0; result && k < list->count; k++) {
         u32 w = list->items[k];
@@ -422,7 +449,7 @@ static bool live_after_definition(Generator *g, u32 x, u32 v, const u64 *live_in
     u32 b = ir->blocks[v];
     bool result = false;
     if (ir->ops[v] == IR_PHI) {
-        result = bit_get(live_in + (u64)words * b, x) || (ir->ops[x] == IR_PHI && ir->blocks[x] == b && x != v);
+        result = (live_in != NULL && bit_get(live_in + (u64)words * b, x)) || (ir->ops[x] == IR_PHI && ir->blocks[x] == b && x != v);
     } else {
         U32_Array *list = &ir->block_instructions[b];
         bool after = false;
@@ -436,12 +463,13 @@ static bool live_after_definition(Generator *g, u32 x, u32 v, const u64 *live_in
             }
             if (w == v) after = true;
         }
-        if (!result && !redefined) result = bit_get(live_out + (u64)words * b, x);
+        if (!result && !redefined && live_out != NULL) result = bit_get(live_out + (u64)words * b, x);
     }
     return result;
 }
 
 static bool has_hole_covering(Generator *g, u32 holder, u32 start, u32 end) {
+    if (g->hole_firsts == NULL) return false;
     bool covered = false;
     for (u32 h = g->hole_firsts[holder]; h != IR_NO_VALUE && !covered; h = g->holes.items[h + HOLE_NEXT]) {
         if (g->holes.items[h + HOLE_START] <= start && end <= g->holes.items[h + HOLE_END]) covered = true;
@@ -457,8 +485,10 @@ static bool registers_coalesce(Generator *g, u32 v, u32 holder, u8 reg, const u6
     // call-crossing value; rsi/rdi/r8/r9/xmm save each live value around calls
     // independently, so non-interfering values can share them safely.
     bool unsaved_caller = reg == R10 || reg == R11 || reg == RDX;
-    bool result = ir->blocks[v] < ir->block_count && ir->blocks[holder] < ir->block_count && g->hole_firsts[holder] == IR_NO_VALUE &&
-                  (!unsaved_caller || (call_costs[holder] == 0 && call_costs[v] == 0)) && ir->ops[holder] != IR_PARAMETER;
+    bool call_ok = call_costs == NULL || (call_costs[holder] == 0 && call_costs[v] == 0);
+    bool result = ir->blocks[v] < ir->block_count && ir->blocks[holder] < ir->block_count &&
+                  (g->hole_firsts == NULL || g->hole_firsts[holder] == IR_NO_VALUE) &&
+                  (!unsaved_caller || call_ok) && ir->ops[holder] != IR_PARAMETER;
     if (result) result = !live_after_definition(g, holder, v, live_in, live_out, words) && !live_after_definition(g, v, holder, live_in, live_out, words);
     return result;
 }
@@ -1044,86 +1074,89 @@ static void x64_allocate_slots(Generator *g, Arena *scratch, u32 max_position, u
         }
     }
 
-    // Forward reachability from uses.
-    bool fchanged = true;
-    while (fchanged) {
-        fchanged = false;
+    // Forward+backward CFG liveness (skipped for single-block acyclic procedures).
+    u32 single_targets[2];
+    bool single_acyclic = g->order_count == 1 && ir_successors(ir, g->order[0], single_targets) == 0;
+    if (!single_acyclic) {
+        // Forward reachability from uses.
+        bool fchanged = true;
+        while (fchanged) {
+            fchanged = false;
+            for (u32 i = 0; i < g->order_count; i++) {
+                u32 b = g->order[i];
+                u64 *rin = reach_in + (u64)b * awords;
+                u64 *rout = reach_out + (u64)b * awords;
+                u64 *ub = use_bits + (u64)b * awords;
+                U32_Array *preds = &ir->block_predecessors[b];
+                for (u32 p = 0; p < preds->count; p++) {
+                    u32 pred = preds->items[p];
+                    if (pred < blocks) {
+                        u64 *prout = reach_out + (u64)pred * awords;
+                        for (u32 w = 0; w < awords; w++) rin[w] |= prout[w];
+                    }
+                }
+                for (u32 w = 0; w < awords; w++) {
+                    u64 next = rin[w] | ub[w];
+                    if (next != rout[w]) {
+                        rout[w] = next;
+                        fchanged = true;
+                    }
+                }
+            }
+        }
+
+        // Backward reachability to uses.
+        bool bchanged = true;
+        while (bchanged) {
+            bchanged = false;
+            for (u32 i = g->order_count; i > 0; i--) {
+                u32 b = g->order[i - 1];
+                u64 *lin = live_in + (u64)b * awords;
+                u64 *lout = live_out + (u64)b * awords;
+                u64 *ub = use_bits + (u64)b * awords;
+                u32 targets[2];
+                u32 tcount = ir_successors(ir, b, targets);
+                for (u32 t = 0; t < tcount; t++) {
+                    u64 *tlin = live_in + (u64)targets[t] * awords;
+                    for (u32 w = 0; w < awords; w++) lout[w] |= tlin[w];
+                }
+                for (u32 w = 0; w < awords; w++) {
+                    u64 next = lout[w] | ub[w];
+                    if (next != lin[w]) {
+                        lin[w] = next;
+                        bchanged = true;
+                    }
+                }
+            }
+        }
+
+        // Extend intervals across every block where (reach && live) holds (automatically
+        // spans entire loop bodies for any slot used across or inside loops).
         for (u32 i = 0; i < g->order_count; i++) {
             u32 b = g->order[i];
             u64 *rin = reach_in + (u64)b * awords;
             u64 *rout = reach_out + (u64)b * awords;
-            u64 *ub = use_bits + (u64)b * awords;
-            U32_Array *preds = &ir->block_predecessors[b];
-            for (u32 p = 0; p < preds->count; p++) {
-                u32 pred = preds->items[p];
-                if (pred < blocks) {
-                    u64 *prout = reach_out + (u64)pred * awords;
-                    for (u32 w = 0; w < awords; w++) rin[w] |= prout[w];
-                }
-            }
-            for (u32 w = 0; w < awords; w++) {
-                u64 next = rin[w] | ub[w];
-                if (next != rout[w]) {
-                    rout[w] = next;
-                    fchanged = true;
-                }
-            }
-        }
-    }
-
-    // Backward reachability to uses.
-    bool bchanged = true;
-    while (bchanged) {
-        bchanged = false;
-        for (u32 i = g->order_count; i > 0; i--) {
-            u32 b = g->order[i - 1];
             u64 *lin = live_in + (u64)b * awords;
             u64 *lout = live_out + (u64)b * awords;
-            u64 *ub = use_bits + (u64)b * awords;
-            u32 targets[2];
-            u32 tcount = ir_successors(ir, b, targets);
-            for (u32 t = 0; t < tcount; t++) {
-                u64 *tlin = live_in + (u64)targets[t] * awords;
-                for (u32 w = 0; w < awords; w++) lout[w] |= tlin[w];
-            }
+            u32 bstart = g->block_starts[b];
+            u32 bend = g->block_ends[b];
             for (u32 w = 0; w < awords; w++) {
-                u64 next = lout[w] | ub[w];
-                if (next != lin[w]) {
-                    lin[w] = next;
-                    bchanged = true;
+                u64 in_live = rin[w] & lin[w];
+                while (in_live != 0) {
+                    u32 bit = ctz64(in_live);
+                    u32 ai = (w << 6) + bit;
+                    if (bstart < slot_start[ai]) slot_start[ai] = bstart;
+                    if (bstart > slot_end[ai]) slot_end[ai] = bstart;
+                    in_live &= in_live - 1;
                 }
-            }
-        }
-    }
-
-    // Extend intervals across every block where (reach && live) holds (automatically
-    // spans entire loop bodies for any slot used across or inside loops).
-    for (u32 i = 0; i < g->order_count; i++) {
-        u32 b = g->order[i];
-        u64 *rin = reach_in + (u64)b * awords;
-        u64 *rout = reach_out + (u64)b * awords;
-        u64 *lin = live_in + (u64)b * awords;
-        u64 *lout = live_out + (u64)b * awords;
-        u32 bstart = g->block_starts[b];
-        u32 bend = g->block_ends[b];
-        for (u32 w = 0; w < awords; w++) {
-            u64 in_live = rin[w] & lin[w];
-            while (in_live != 0) {
-                u32 bit = 0;
-                while (((in_live >> bit) & 1) == 0) bit++;
-                u32 ai = (w << 6) + bit;
-                if (bstart < slot_start[ai]) slot_start[ai] = bstart;
-                if (bstart > slot_end[ai]) slot_end[ai] = bstart;
-                in_live &= in_live - 1;
-            }
-            u64 out_live = rout[w] & lout[w];
-            while (out_live != 0) {
-                u32 bit = 0;
-                while (((out_live >> bit) & 1) == 0) bit++;
-                u32 ai = (w << 6) + bit;
-                if (bend < slot_start[ai]) slot_start[ai] = bend;
-                if (bend > slot_end[ai]) slot_end[ai] = bend;
-                out_live &= out_live - 1;
+                u64 out_live = rout[w] & lout[w];
+                while (out_live != 0) {
+                    u32 bit = ctz64(out_live);
+                    u32 ai = (w << 6) + bit;
+                    if (bend < slot_start[ai]) slot_start[ai] = bend;
+                    if (bend > slot_end[ai]) slot_end[ai] = bend;
+                    out_live &= out_live - 1;
+                }
             }
         }
     }
@@ -1206,15 +1239,46 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
     Ir *ir = g->ir;
     u32 n = ir->count;
     u32 words = (n + 63) / 64;
-    g->positions = ARENA_PUSH_ARRAY(g->arena, u32, n);
-    g->block_starts = ARENA_PUSH_ARRAY(g->arena, u32, ir->block_count);
-    g->block_ends = ARENA_PUSH_ARRAY(g->arena, u32, ir->block_count);
-    g->interval_starts = ARENA_PUSH_ARRAY(g->arena, u32, n);
-    g->interval_ends = ARENA_PUSH_ARRAY(g->arena, u32, n);
-    g->locations = ARENA_PUSH_ARRAY(g->arena, Location, n);
-    for (u32 v = 0; v < n; v++) g->locations[v].reg = NO_REGISTER;
+    g->positions = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, u32, n);
+    g->block_starts = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, u32, ir->block_count);
+    g->block_ends = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, u32, ir->block_count);
+    g->interval_starts = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, u32, n);
+    g->interval_ends = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, u32, n);
+    g->locations = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, Location, n);
+    bool has_slots = false;
+    bool has_v128 = false;
+    for (u32 v = 0; v < n; v++) {
+        g->locations[v].reg = NO_REGISTER;
+        g->locations[v].offset = 0;
+        g->interval_starts[v] = 0xFFFFFFFFu;
+        g->interval_ends[v] = 0;
+        if (ir->ops[v] == IR_SLOT) has_slots = true;
+        if (ir->types[v] == IR_V128) has_v128 = true;
+    }
 
     // Positions: two for each instruction, in the order of the blocks.
+    // Collect opcode flags, calls, and release clobber sites in this same pass.
+    Temp scratch = scratch_begin(&g->arena, 1);
+    u32 calls_buf[16];
+    u32 *calls = calls_buf;
+    u32 calls_cap = 16;
+    u32 call_count = 0;
+    u32 r10_w_buf[16], r10_b_buf[16];
+    u32 *r10_writes = r10_w_buf, *r10_write_blocks = r10_b_buf;
+    u32 r10_cap = 16, r10_write_count = 0;
+    u32 rdx_w_buf[16], rdx_b_buf[16];
+    u32 *rdx_writes = rdx_w_buf, *rdx_write_blocks = rdx_b_buf;
+    u32 rdx_cap = 16, rdx_write_count = 0;
+    u32 r11_w_buf[16], r11_b_buf[16];
+    u32 *r11_writes = r11_w_buf, *r11_write_blocks = r11_b_buf;
+    u32 r11_cap = 16, r11_write_count = 0;
+    bool has_phis = false;
+    bool has_loads = false;
+    bool has_add64 = false;
+    bool has_mul64 = false;
+    bool has_shift_or_mul = false;
+    bool has_and = false;
+    bool has_cmp = false;
     u32 position = 2;
     for (u32 i = 0; i < g->order_count; i++) {
         u32 b = g->order[i];
@@ -1223,63 +1287,150 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
         U32_Array *list = &ir->block_instructions[b];
         for (u32 k = 0; k < list->count; k++) {
             u32 v = list->items[k];
-            g->positions[v] = ir->ops[v] == IR_PHI ? g->block_starts[b] : position;
-            if (ir->ops[v] != IR_PHI) position += 2;
+            Ir_Op op = (Ir_Op)ir->ops[v];
+            u32 pos = op == IR_PHI ? g->block_starts[b] : position;
+            g->positions[v] = pos;
+            if (op != IR_PHI) position += 2;
+            if (x64_is_call(op)) {
+                if (call_count == calls_cap) {
+                    u32 ncap = n + 1;
+                    u32 *nc = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, ncap);
+                    memcpy(nc, calls, sizeof(u32) * call_count);
+                    calls = nc;
+                    calls_cap = ncap;
+                }
+                calls[call_count++] = pos;
+            }
+            if (g->release) {
+                if (x64_is_call(op) || op == IR_RESULT || op == IR_ATOMIC || op == IR_CPUID) {
+                    if (r10_write_count == r10_cap) {
+                        u32 ncap = n + 1;
+                        u32 *nw = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, ncap);
+                        u32 *nb = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, ncap);
+                        memcpy(nw, r10_writes, sizeof(u32) * r10_write_count);
+                        memcpy(nb, r10_write_blocks, sizeof(u32) * r10_write_count);
+                        r10_writes = nw;
+                        r10_write_blocks = nb;
+                        r10_cap = ncap;
+                    }
+                    r10_writes[r10_write_count] = pos;
+                    r10_write_blocks[r10_write_count] = b;
+                    r10_write_count++;
+                }
+                u32 next = k + 1 < list->count ? list->items[k + 1] : IR_NO_VALUE;
+                if (rdx_writes_at(ir, v, next)) {
+                    if (rdx_write_count == rdx_cap) {
+                        u32 ncap = n + 1;
+                        u32 *nw = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, ncap);
+                        u32 *nb = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, ncap);
+                        memcpy(nw, rdx_writes, sizeof(u32) * rdx_write_count);
+                        memcpy(nb, rdx_write_blocks, sizeof(u32) * rdx_write_count);
+                        rdx_writes = nw;
+                        rdx_write_blocks = nb;
+                        rdx_cap = ncap;
+                    }
+                    rdx_writes[rdx_write_count] = pos;
+                    rdx_write_blocks[rdx_write_count] = b;
+                    rdx_write_count++;
+                }
+                if (r11_writes_at(ir, v)) {
+                    if (r11_write_count == r11_cap) {
+                        u32 ncap = n + 1;
+                        u32 *nw = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, ncap);
+                        u32 *nb = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, ncap);
+                        memcpy(nw, r11_writes, sizeof(u32) * r11_write_count);
+                        memcpy(nb, r11_write_blocks, sizeof(u32) * r11_write_count);
+                        r11_writes = nw;
+                        r11_write_blocks = nb;
+                        r11_cap = ncap;
+                    }
+                    r11_writes[r11_write_count] = pos;
+                    r11_write_blocks[r11_write_count] = b;
+                    r11_write_count++;
+                }
+            }
+            if (op == IR_PHI) has_phis = true;
+            else if (op == IR_LOAD) has_loads = true;
+            else if (op == IR_ADD && ir->types[v] == IR_64) has_add64 = true;
+            else if (op == IR_MULTIPLY) {
+                has_shift_or_mul = true;
+                if (ir->types[v] == IR_64) has_mul64 = true;
+            } else if (op == IR_SHIFT_LEFT) has_shift_or_mul = true;
+            else if (op == IR_AND) has_and = true;
+            else if (op == IR_EQUAL || op == IR_NOT_EQUAL || op == IR_LESS || op == IR_LESS_EQUAL || op == IR_GREATER || op == IR_GREATER_EQUAL) has_cmp = true;
         }
         g->block_ends[b] = position;
         position += 2;
     }
 
-    // Liveness by blocks, to a fixed point.
-    Temp scratch = scratch_begin(&g->arena, 1);
-    u64 *live_in = ARENA_PUSH_ARRAY(scratch.arena, u64, (u64)words * ir->block_count);
-    u64 *live_out = ARENA_PUSH_ARRAY(scratch.arena, u64, (u64)words * ir->block_count);
-    u64 *live = ARENA_PUSH_ARRAY(scratch.arena, u64, words + 1);
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (u32 i = g->order_count; i > 0; i--) {
-            u32 b = g->order[i - 1];
-            u64 *out = live_out + (u64)words * b;
-            u32 targets[2];
-            u32 count = ir_successors(ir, b, targets);
-            for (u32 t = 0; t < count; t++) {
-                u32 target = targets[t];
-                u64 *in = live_in + (u64)words * target;
-                for (u32 w = 0; w < words; w++) out[w] |= in[w];
-                // The operands of the phis of the target that come from this block.
-                U32_Array *predecessors = &ir->block_predecessors[target];
-                u32 index = 0;
-                while (index < predecessors->count && predecessors->items[index] != b) index++;
-                U32_Array *list = &ir->block_instructions[target];
-                for (u32 k = 0; k < list->count && ir->ops[list->items[k]] == IR_PHI; k++) {
-                    u32 operand = ir->extra.items[ir->c[list->items[k]] + 1 + index];
-                    if (x64_has_location(ir, operand)) bit_set(out, operand);
+    // Liveness by blocks, to a fixed point (trivially empty for 1-block acyclic procedures).
+    u32 single_targets[2];
+    bool single_acyclic = g->order_count == 1 && g->order[0] == 0 && ir_successors(ir, 0, single_targets) == 0;
+    u64 *live_in = NULL;
+    u64 *live_out = NULL;
+    if (single_acyclic) {
+        if (g->release && call_count > 0) {
+            live_in = ARENA_PUSH_ARRAY(scratch.arena, u64, words + 1);
+            live_out = live_in;
+        }
+    } else {
+        live_in = ARENA_PUSH_ARRAY(scratch.arena, u64, (u64)words * ir->block_count);
+        live_out = ARENA_PUSH_ARRAY(scratch.arena, u64, (u64)words * ir->block_count);
+        u64 *live = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u64, words + 1);
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (u32 i = g->order_count; i > 0; i--) {
+                u32 b = g->order[i - 1];
+                u64 *out = live_out + (u64)words * b;
+                u32 targets[2];
+                u32 count = ir_successors(ir, b, targets);
+                for (u32 t = 0; t < count; t++) {
+                    u32 target = targets[t];
+                    u64 *in = live_in + (u64)words * target;
+                    for (u32 w = 0; w < words; w++) out[w] |= in[w];
+                    // The operands of the phis of the target that come from this block.
+                    U32_Array *predecessors = &ir->block_predecessors[target];
+                    u32 index = 0;
+                    while (index < predecessors->count && predecessors->items[index] != b) index++;
+                    U32_Array *list = &ir->block_instructions[target];
+                    for (u32 k = 0; k < list->count && ir->ops[list->items[k]] == IR_PHI; k++) {
+                        u32 operand = ir->extra.items[ir->c[list->items[k]] + 1 + index];
+                        if (x64_has_location(ir, operand)) bit_set(out, operand);
+                    }
                 }
-            }
-            for (u32 w = 0; w < words; w++) live[w] = out[w];
-            U32_Array *list = &ir->block_instructions[b];
-            for (u32 k = list->count; k > 0; k--) {
-                u32 v = list->items[k - 1];
-                live[v >> 6] &= ~((u64)1 << (v & 63));
-                if (ir->ops[v] != IR_PHI) X64_FOR_EACH_OPERAND(ir, v, operand, { bit_set(live, operand); });
-            }
-            u64 *in = live_in + (u64)words * b;
-            for (u32 w = 0; w < words; w++) {
-                if (in[w] != live[w]) {
-                    in[w] = live[w];
-                    changed = true;
+                for (u32 w = 0; w < words; w++) live[w] = out[w];
+                U32_Array *list = &ir->block_instructions[b];
+                for (u32 k = list->count; k > 0; k--) {
+                    u32 v = list->items[k - 1];
+                    live[v >> 6] &= ~((u64)1 << (v & 63));
+                    if (ir->ops[v] != IR_PHI) X64_FOR_EACH_OPERAND(ir, v, operand, { bit_set(live, operand); });
+                }
+                u64 *in = live_in + (u64)words * b;
+                for (u32 w = 0; w < words; w++) {
+                    if (in[w] != live[w]) {
+                        in[w] = live[w];
+                        changed = true;
+                    }
                 }
             }
         }
     }
 
-    // One interval for each value: from its definition to its last use, and
-    // over each block where it is live in or live out.
-    for (u32 v = 0; v < n; v++) {
-        g->interval_starts[v] = 0xFFFFFFFFu;
-        g->interval_ends[v] = 0;
+    u8 used_buf[64];
+    u8 *used = NULL;
+    if (g->release) {
+        if (n < 64) {
+            for (u32 v = 0; v <= n; v++) used_buf[v] = 0;
+            used = used_buf;
+        } else {
+            used = ARENA_PUSH_ARRAY(scratch.arena, u8, n + 1);
+        }
     }
+
+    // One interval for each value: from its definition to its last use, and
+    // over each block where it is live in or live out. Also record `used[]`
+    // in release mode in the same pass.
     for (u32 i = 0; i < g->order_count; i++) {
         u32 b = g->order[i];
         U32_Array *list = &ir->block_instructions[b];
@@ -1291,16 +1442,42 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
             }
             if (ir->ops[v] != IR_PHI) {
                 u32 at = g->positions[v];
-                X64_FOR_EACH_OPERAND(ir, v, operand, {
-                    if (at > g->interval_ends[operand]) g->interval_ends[operand] = at;
-                });
+                if (g->release) {
+                    X64_FOR_EACH_OPERAND(ir, v, operand, {
+                        if (at > g->interval_ends[operand]) g->interval_ends[operand] = at;
+                        used[operand] = 1;
+                    });
+                } else {
+                    X64_FOR_EACH_OPERAND(ir, v, operand, {
+                        if (at > g->interval_ends[operand]) g->interval_ends[operand] = at;
+                    });
+                }
+            } else if (g->release) {
+                for (u32 o = 0; o < ir->extra.items[ir->c[v]]; o++) {
+                    u32 operand = ir->extra.items[ir->c[v] + 1 + o];
+                    if (operand < n) used[operand] = 1;
+                }
             }
         }
-        u64 *in = live_in + (u64)words * b;
-        u64 *out = live_out + (u64)words * b;
-        for (u32 v = 0; v < n; v++) {
-            if (bit_get(in, v) && g->block_starts[b] < g->interval_starts[v]) g->interval_starts[v] = g->block_starts[b];
-            if (bit_get(out, v) && g->block_ends[b] > g->interval_ends[v]) g->interval_ends[v] = g->block_ends[b];
+        if (!single_acyclic) {
+            u64 *in = live_in + (u64)words * b;
+            u64 *out = live_out + (u64)words * b;
+            u32 bstart = g->block_starts[b];
+            u32 bend = g->block_ends[b];
+            for (u32 w = 0; w < words; w++) {
+                u64 iw = in[w];
+                while (iw != 0) {
+                    u32 v = (w << 6) + ctz64(iw);
+                    if (v < n && bstart < g->interval_starts[v]) g->interval_starts[v] = bstart;
+                    iw &= iw - 1;
+                }
+                u64 ow = out[w];
+                while (ow != 0) {
+                    u32 v = (w << 6) + ctz64(ow);
+                    if (v < n && bend > g->interval_ends[v]) g->interval_ends[v] = bend;
+                    ow &= ow - 1;
+                }
+            }
         }
     }
 
@@ -1312,54 +1489,6 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
         if (ir->ops[v] == IR_PARAMETER && g->interval_starts[v] != 0xFFFFFFFFu) g->interval_starts[v] = g->block_starts[g->order[0]];
     }
 
-    u32 call_count = 0;
-    u32 *calls = ARENA_PUSH_ARRAY(scratch.arena, u32, n + 1);
-    for (u32 i = 0; i < g->order_count; i++) {
-        U32_Array *list = &ir->block_instructions[g->order[i]];
-        for (u32 k = 0; k < list->count; k++) {
-            if (x64_is_call((Ir_Op)ir->ops[list->items[k]])) calls[call_count++] = g->positions[list->items[k]];
-        }
-    }
-    u32 r10_write_count = 0;
-    u32 *r10_writes = ARENA_PUSH_ARRAY(scratch.arena, u32, n + 1);
-    u32 *r10_write_blocks = ARENA_PUSH_ARRAY(scratch.arena, u32, n + 1);
-    for (u32 i = 0; i < g->order_count && g->release; i++) {
-        u32 b = g->order[i];
-        U32_Array *list = &ir->block_instructions[b];
-        for (u32 k = 0; k < list->count; k++) {
-            u32 op = ir->ops[list->items[k]];
-            if (x64_is_call((Ir_Op)op) || op == IR_RESULT || op == IR_ATOMIC || op == IR_CPUID) {
-                r10_writes[r10_write_count] = g->positions[list->items[k]];
-                r10_write_blocks[r10_write_count] = b;
-                r10_write_count++;
-            }
-        }
-    }
-    u32 rdx_write_count = 0;
-    u32 *rdx_writes = ARENA_PUSH_ARRAY(scratch.arena, u32, n + 1);
-    u32 *rdx_write_blocks = ARENA_PUSH_ARRAY(scratch.arena, u32, n + 1);
-    u32 r11_write_count = 0;
-    u32 *r11_writes = ARENA_PUSH_ARRAY(scratch.arena, u32, n + 1);
-    u32 *r11_write_blocks = ARENA_PUSH_ARRAY(scratch.arena, u32, n + 1);
-    for (u32 i = 0; i < g->order_count && g->release; i++) {
-        u32 b = g->order[i];
-        U32_Array *list = &ir->block_instructions[b];
-        for (u32 k = 0; k < list->count; k++) {
-            u32 w = list->items[k];
-            u32 next = k + 1 < list->count ? list->items[k + 1] : IR_NO_VALUE;
-            if (rdx_writes_at(ir, w, next)) {
-                rdx_writes[rdx_write_count] = g->positions[w];
-                rdx_write_blocks[rdx_write_count] = b;
-                rdx_write_count++;
-            }
-            if (r11_writes_at(ir, w)) {
-                r11_writes[r11_write_count] = g->positions[w];
-                r11_write_blocks[r11_write_count] = b;
-                r11_write_count++;
-            }
-        }
-    }
-
     u64 *weights = NULL;
     u64 *call_costs = NULL;
     u32 *phi_users = NULL;
@@ -1367,39 +1496,32 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
     Loops loops = {0};
     if (g->release) {
         depth = cfg->block_depths;
-        call_costs = ARENA_PUSH_ARRAY(scratch.arena, u64, n + 1);
-        calls_crossed(g, live_out, words, depth, call_costs, scratch.arena);
-        weights = spill_weights(g, depth, scratch.arena);
-        // Copies of hoisted constants weigh the least: under pressure they spill first.
-        for (u32 v = 0; v < n; v++) {
-            u32 a = ir->a[v];
-            if (ir->ops[v] == IR_CONVERT && a < n && ir->ops[a] == IR_CONSTANT && ir->types[a] == ir->types[v]) weights[v] = 1;
+        if (call_count > 0) {
+            call_costs = ARENA_PUSH_ARRAY(scratch.arena, u64, n + 1);
+            calls_crossed(g, live_out, words, depth, call_costs, scratch.arena);
+            weights = spill_weights(g, depth, scratch.arena);
+            for (u32 v = 0; v < n; v++) {
+                u32 a = ir->a[v];
+                if (ir->ops[v] == IR_CONVERT && a < n && ir->ops[a] == IR_CONSTANT && ir->types[a] == ir->types[v]) weights[v] = 1;
+            }
+        } else {
+            g->crossing_first = NULL;
+            g->crossing_count = NULL;
+            g->crossing = (U32_Array){0};
         }
-        phi_users = phi_users_find(g, scratch.arena);
-        loops_find(g, cfg, words, scratch.arena, &loops);
-        g->hole_firsts = ARENA_PUSH_ARRAY(g->arena, u32, n + 1);
+        if (has_phis) phi_users = phi_users_find(g, scratch.arena);
+        if (cfg->loop_count > 0) loops_find(g, cfg, words, scratch.arena, &loops);
+        if (loops.count > 0) {
+            g->hole_firsts = ARENA_PUSH_ARRAY_UNINITIALIZED(g->arena, u32, n + 1);
+            for (u32 v = 0; v < n; v++) g->hole_firsts[v] = IR_NO_VALUE;
+        } else {
+            g->hole_firsts = NULL;
+        }
         g->lenders = ARENA_PUSH_ARRAY(g->arena, u8, n + 1);
-        for (u32 v = 0; v < n; v++) g->hole_firsts[v] = IR_NO_VALUE;
         g->holes = (U32_Array){0};
     }
-
-    u8 *used = ARENA_PUSH_ARRAY(scratch.arena, u8, n + 1);
-    for (u32 i = 0; i < g->order_count && g->release; i++) {
-        U32_Array *list = &ir->block_instructions[g->order[i]];
-        for (u32 k = 0; k < list->count; k++) {
-            u32 v = list->items[k];
-            if (ir->ops[v] == IR_PHI) {
-                for (u32 o = 0; o < ir->extra.items[ir->c[v]]; o++) {
-                    u32 operand = ir->extra.items[ir->c[v] + 1 + o];
-                    if (operand < n) used[operand] = 1;
-                }
-            } else {
-                X64_FOR_EACH_OPERAND(ir, v, operand, { used[operand] = 1; });
-            }
-        }
-    }
     // Comparisons fused into a following branch or integer select write no register.
-    for (u32 i = 0; i < g->order_count && g->release; i++) {
+    for (u32 i = 0; i < g->order_count && g->release && has_cmp; i++) {
         U32_Array *list = &ir->block_instructions[g->order[i]];
         for (u32 k = 0; k + 1 < list->count; k++) {
             u32 v = list->items[k];
@@ -1417,8 +1539,8 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
     // Fuse 64-bit unsigned carry chains:
     //   s = add a, b; c = (s < a); ext = convert(c); hi = add h, ext -> adc h, 0
     //   (or with hsum = add a_hi, b_hi before hi -> adc a_hi, b_hi; or standalone setb).
-    if (g->release) g->carry_fused = ARENA_PUSH_ARRAY(g->arena, u8, n + 1);
-    for (u32 i = 0; i < g->order_count && g->release; i++) {
+    if (g->release && has_add64 && has_cmp) g->carry_fused = ARENA_PUSH_ARRAY(g->arena, u8, n + 1);
+    for (u32 i = 0; i < g->order_count && g->carry_fused != NULL; i++) {
         U32_Array *list = &ir->block_instructions[g->order[i]];
         for (u32 k = 0; k + 1 < list->count; k++) {
             u32 s = list->items[k];
@@ -1498,14 +1620,14 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
     }
     // Loads read only by a following compatible comparison, integer ALU, or
     // fused mul+mul_high pair fold into its memory operand.
-    if (g->release) g->folded_loads = ARENA_PUSH_ARRAY(g->arena, u8, n + 1);
-    for (u32 i = 0; i < g->order_count && g->release; i++) {
+    if (g->release && has_loads) g->folded_loads = ARENA_PUSH_ARRAY(g->arena, u8, n + 1);
+    for (u32 i = 0; i < g->order_count && g->folded_loads != NULL; i++) {
         U32_Array *list = &ir->block_instructions[g->order[i]];
         for (u32 k = 0; k + 1 < list->count; k++) {
             u32 v = list->items[k];
             u32 next = list->items[k + 1];
             if (ir->ops[v] != IR_LOAD || (ir->b2[v] & LOAD_VOLATILE)) continue;
-            if (g->carry_fused[next] >= 1 && g->carry_fused[next] <= 6) continue;
+            if (g->carry_fused != NULL && g->carry_fused[next] >= 1 && g->carry_fused[next] <= 6) continue;
             Ir_Type type = (Ir_Type)ir->types[v];
             if (ir_type_is_float(type) || type == IR_V128) continue;
             Ir_Op op = (Ir_Op)ir->ops[next];
@@ -1526,7 +1648,7 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
                 if ((ir->a[mh] == ir->a[next] && ir->b[mh] == ir->b[next]) || (ir->a[mh] == ir->b[next] && ir->b[mh] == ir->a[next])) {
                     max_end = g->positions[mh];
                 }
-            } else if (op == IR_ADD && type == IR_64) {
+            } else if (op == IR_ADD && type == IR_64 && g->carry_fused != NULL) {
                 u32 kc = next_emitted_index(ir, list, k + 1);
                 if (kc < list->count && (g->carry_fused[list->items[kc]] == 1 || g->carry_fused[list->items[kc]] == 4)) {
                     max_end = g->positions[list->items[kc]];
@@ -1540,8 +1662,8 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
     }
     // Single-use shl by 1..3 (or mul by 2/4/8) feeding an immediately following
     // add folds into a 3-address lea [base + idx*scale].
-    if (g->release) g->folded_shifts = ARENA_PUSH_ARRAY(g->arena, u8, n + 1);
-    for (u32 i = 0; i < g->order_count && g->release; i++) {
+    if (g->release && has_shift_or_mul) g->folded_shifts = ARENA_PUSH_ARRAY(g->arena, u8, n + 1);
+    for (u32 i = 0; i < g->order_count && g->folded_shifts != NULL; i++) {
         U32_Array *list = &ir->block_instructions[g->order[i]];
         for (u32 k = 0; k + 1 < list->count; k++) {
             u32 v = list->items[k];
@@ -1549,7 +1671,7 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
             Ir_Type vtype = (Ir_Type)ir->types[v];
             if (!used[v] || (vtype != IR_64 && vtype != IR_U32)) continue;
             if (vop != IR_SHIFT_LEFT && vop != IR_MULTIPLY) continue;
-            if (g->folded_loads[ir->a[v]] || g->folded_loads[ir->b[v]]) continue;
+            if (g->folded_loads != NULL && (g->folded_loads[ir->a[v]] || g->folded_loads[ir->b[v]])) continue;
             u8 scale = 0;
             i32 imm;
             if (vop == IR_SHIFT_LEFT && x64_immediate_of(ir, ir->b[v], &imm) && imm >= 1 && imm <= 3) {
@@ -1575,8 +1697,8 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
             u32 nk = next_emitted_index(ir, list, k);
             if (nk >= list->count) continue;
             u32 next = list->items[nk];
-            if (ir->ops[next] != IR_ADD || (Ir_Type)ir->types[next] != vtype || g->carry_fused[next] != 0) continue;
-            if (g->folded_loads[ir->a[next]] || g->folded_loads[ir->b[next]]) continue;
+            if (ir->ops[next] != IR_ADD || (Ir_Type)ir->types[next] != vtype || (g->carry_fused != NULL && g->carry_fused[next] != 0)) continue;
+            if (g->folded_loads != NULL && (g->folded_loads[ir->a[next]] || g->folded_loads[ir->b[next]])) continue;
             if ((ir->a[next] == v) == (ir->b[next] == v)) continue;
             if (g->interval_ends[v] > g->positions[next]) continue;
             u32 other = ir->a[next] == v ? ir->b[next] : ir->a[next];
@@ -1589,15 +1711,15 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
     }
     // Single-use bitwise AND (optionally through a widening/mask-preserving convert)
     // feeding == 0 or != 0 folds into a single x86 test instruction.
-    if (g->release) g->folded_tests = ARENA_PUSH_ARRAY(g->arena, u8, n + 1);
-    for (u32 i = 0; i < g->order_count && g->release; i++) {
+    if (g->release && has_and && has_cmp) g->folded_tests = ARENA_PUSH_ARRAY(g->arena, u8, n + 1);
+    for (u32 i = 0; i < g->order_count && g->folded_tests != NULL; i++) {
         U32_Array *list = &ir->block_instructions[g->order[i]];
         for (u32 k = 0; k + 1 < list->count; k++) {
             u32 v = list->items[k];
             if (!used[v] || ir->ops[v] != IR_AND) continue;
             Ir_Type vtype = (Ir_Type)ir->types[v];
             if (ir_type_is_float(vtype) || vtype == IR_V128) continue;
-            if (g->folded_loads[ir->a[v]] || g->folded_loads[ir->b[v]]) continue;
+            if (g->folded_loads != NULL && (g->folded_loads[ir->a[v]] || g->folded_loads[ir->b[v]])) continue;
             u32 a = ir->a[v];
             u32 b = ir->b[v];
             if (a >= n || b >= n || ir->ops[a] == IR_CONSTANT || ir->ops[a] == IR_SLOT ||
@@ -1632,7 +1754,7 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
             if (nc >= list->count) continue;
             u32 cmp = list->items[nc];
             if (ir->ops[cmp] != IR_EQUAL && ir->ops[cmp] != IR_NOT_EQUAL) continue;
-            if (g->carry_fused[cmp] != 0) continue;
+            if (g->carry_fused != NULL && g->carry_fused[cmp] != 0) continue;
             bool match_a = ir->a[cmp] == tested && ir->ops[ir->b[cmp]] == IR_CONSTANT && ir->constants[ir->b[cmp]] == 0;
             bool match_b = ir->b[cmp] == tested && ir->ops[ir->a[cmp]] == IR_CONSTANT && ir->constants[ir->a[cmp]] == 0;
             if (!match_a && !match_b) continue;
@@ -1648,6 +1770,7 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
         }
     }
     const X64_Abi *abi = x64_abi_get(g->win64);
+    u8 param_arrivals_buf[16];
     u8 *param_arrivals = NULL;
     u32 param_total = 0;
     if (g->release && g->current_procedure != NO_PROCEDURE && g->program != NULL) {
@@ -1657,7 +1780,7 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
             u32 max_args = types->field_counts[proc_type] * 2 + 2;
             Sysv_Arg *args = ARENA_PUSH_ARRAY(scratch.arena, Sysv_Arg, max_args);
             param_total = sysv_plan_call(types, proc_type, NULL, args, NULL);
-            param_arrivals = ARENA_PUSH_ARRAY(scratch.arena, u8, param_total + 1);
+            param_arrivals = param_total <= 16 ? param_arrivals_buf : ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u8, param_total + 1);
             for (u32 pi = 0; pi < param_total; pi++) {
                 if (args[pi].kind == SYSV_ARG_REG) {
                     param_arrivals[pi] = args[pi].reg_class == SYSV_SSE ? (u8)(XMM0 + args[pi].reg_index) : abi->int_args[args[pi].reg_index];
@@ -1668,23 +1791,25 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
         } else {
             u32 shift = results_in_memory(types, proc_type) ? 1 : 0;
             param_total = types->field_counts[proc_type] + shift;
-            param_arrivals = ARENA_PUSH_ARRAY(scratch.arena, u8, param_total + 1);
-            u32 integer_next = 0;
-            u32 float_next = 0;
-            for (u32 pi = 0; pi < param_total; pi++) {
-                bool pfloat = pi >= shift && types->kinds[types->field_types[types->field_firsts[proc_type] + pi - shift]] == KIND_FLOAT;
-                param_arrivals[pi] = NO_REGISTER;
-                if (abi->positional_args) {
-                    if (pi < abi->int_arg_count) param_arrivals[pi] = pfloat ? (u8)(XMM0 + pi) : abi->int_args[pi];
-                } else if (pfloat) {
-                    if (float_next < abi->float_arg_count) param_arrivals[pi] = (u8)(XMM0 + float_next++);
-                } else if (integer_next < abi->int_arg_count) {
-                    param_arrivals[pi] = abi->int_args[integer_next++];
+            if (param_total > 0) {
+                param_arrivals = param_total <= 16 ? param_arrivals_buf : ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u8, param_total + 1);
+                u32 integer_next = 0;
+                u32 float_next = 0;
+                for (u32 pi = 0; pi < param_total; pi++) {
+                    bool pfloat = pi >= shift && types->kinds[types->field_types[types->field_firsts[proc_type] + pi - shift]] == KIND_FLOAT;
+                    param_arrivals[pi] = NO_REGISTER;
+                    if (abi->positional_args) {
+                        if (pi < abi->int_arg_count) param_arrivals[pi] = pfloat ? (u8)(XMM0 + pi) : abi->int_args[pi];
+                    } else if (pfloat) {
+                        if (float_next < abi->float_arg_count) param_arrivals[pi] = (u8)(XMM0 + float_next++);
+                    } else if (integer_next < abi->int_arg_count) {
+                        param_arrivals[pi] = abi->int_args[integer_next++];
+                    }
                 }
             }
         }
     }
-    u32 *sorted = ARENA_PUSH_ARRAY(scratch.arena, u32, n + 1);
+    u32 *sorted = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, n + 1);
     u32 sorted_count = 0;
     for (u32 v = 0; v < n; v++) {
         bool unused = g->release && !used[v];
@@ -1702,36 +1827,57 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
         sorted[j] = key;
     }
     u32 holder[32];
-    for (u32 r = 0; r < 32; r++) holder[r] = IR_NO_VALUE;
+    u32 active_regs = 0;
+    u32 shared_regs = 0;
     u32 shared_end[32];
-    for (u32 r = 0; r < 32; r++) shared_end[r] = 0;
     u32 sharers[32][SHARERS_MOST];
     u32 sharer_counts[32];
-    for (u32 r = 0; r < 32; r++) sharer_counts[r] = 0;
-    bool used_callee[5] = {false, false, false, false, false};
+    if (g->release) {
+        for (u32 r = 0; r < 32; r++) {
+            holder[r] = IR_NO_VALUE;
+            shared_end[r] = 0;
+            sharer_counts[r] = 0;
+        }
+    }
+    u32 used_reg_mask = 0;
     u32 callee_limit = g->keeps_context ? 4 : 5;
     u32 spill_offset = 0;
+    bool has_spills = false;
     // Pack stack slots using live-range coloring before spilled scalar registers.
-    x64_allocate_slots(g, scratch.arena, position, &spill_offset);
+    if (has_slots) x64_allocate_slots(g, scratch.arena, position, &spill_offset);
     for (u32 i = 0; i < sorted_count; i++) {
         u32 v = sorted[i];
         u32 start = g->interval_starts[v];
         u32 end = g->interval_ends[v];
-        // Free the registers whose values ended, and drop expired sharers.
-        for (u32 r = 0; r < 32; r++) {
-            if (holder[r] != IR_NO_VALUE && g->interval_ends[holder[r]] <= start) holder[r] = IR_NO_VALUE;
-            u32 kept = 0;
-            for (u32 s = 0; s < sharer_counts[r]; s++) {
-                if (g->interval_ends[sharers[r][s]] > start) sharers[r][kept++] = sharers[r][s];
+        // Free only occupied registers whose values ended, and drop expired sharers.
+        u32 am = active_regs;
+        while (am != 0) {
+            u32 r = ctz32(am);
+            am &= am - 1;
+            if (g->interval_ends[holder[r]] <= start) {
+                holder[r] = IR_NO_VALUE;
+                active_regs &= ~(1u << r);
             }
-            sharer_counts[r] = kept;
+        }
+        if (shared_regs != 0) {
+            u32 sm = shared_regs;
+            while (sm != 0) {
+                u32 r = ctz32(sm);
+                sm &= sm - 1;
+                u32 kept = 0;
+                for (u32 s = 0; s < sharer_counts[r]; s++) {
+                    if (g->interval_ends[sharers[r][s]] > start) sharers[r][kept++] = sharers[r][s];
+                }
+                sharer_counts[r] = kept;
+                if (kept == 0) shared_regs &= ~(1u << r);
+            }
         }
         bool crosses = false;
         for (u32 k = 0; k < call_count && !crosses && !g->release; k++) {
             if (calls[k] > start && calls[k] < end) crosses = true;
         }
         bool saved_across = false;
-        if (g->release) {
+        if (g->release && call_costs != NULL) {
             crosses = call_costs[v] > 0;
             saved_across = crosses && call_costs[v] < weights[v] && ir->types[v] != IR_V128;
         }
@@ -1751,7 +1897,7 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
         }
         if (is_float) crosses = true;
         bool phi_prefers_callee = false;
-        if (g->release && !crosses && !is_float && ir->ops[v] == IR_PHI) {
+        if (g->release && call_costs != NULL && !crosses && !is_float && ir->ops[v] == IR_PHI) {
             u32 operands = ir->c[v];
             for (u32 o = 0; o < ir->extra.items[operands] && !phi_prefers_callee; o++) {
                 u32 x = ir->extra.items[operands + 1 + o];
@@ -1784,11 +1930,12 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
             // value and has no already-allocated parent phi), never let a
             // caller-saved hint preempt a free callee-saved register.
             bool hint_caller = hint == RSI || hint == RDI || hint == R8 || hint == R9 || hint == R10 || hint == R11 || hint == RDX;
-            bool phi_override = phi_prefers_callee && (phi_users[v] == IR_NO_VALUE || g->locations[phi_users[v]].reg == NO_REGISTER);
+            u32 phi_u = phi_users != NULL ? phi_users[v] : IR_NO_VALUE;
+            bool phi_override = phi_prefers_callee && (phi_u == IR_NO_VALUE || g->locations[phi_u].reg == NO_REGISTER);
             bool free_callee = false;
             for (u32 k = 0; k < callee_limit && (crosses || phi_override) && !is_float && hint_caller && !free_callee; k++) {
                 u8 r = x64_callee_saved[k];
-                if (holder[r] == IR_NO_VALUE && shared_end[r] <= start) free_callee = true;
+                if ((active_regs & (1u << r)) == 0 && shared_end[r] <= start) free_callee = true;
             }
             if (free_callee) hint = NO_REGISTER;
             for (u32 k = 0; k < allowed_count && chosen == NO_REGISTER; k++) {
@@ -1799,7 +1946,7 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
                     if (g->interval_ends[sharer] > start) fits = registers_coalesce(g, v, sharer, hint, live_in, live_out, words, call_costs);
                 }
                 if (!fits) continue;
-                if (holder[hint] == IR_NO_VALUE) {
+                if ((active_regs & (1u << hint)) == 0) {
                     chosen = hint;
                 } else if (sharer_counts[hint] < SHARERS_MOST && (has_hole_covering(g, holder[hint], start, end) ||
                            register_shared(g, v, holder[hint], hint, live_out, words, call_costs) ||
@@ -1815,29 +1962,46 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
                 }
             }
         }
-        u8 avoided = NO_REGISTER;
-        if (g->release && (ir->ops[v] == IR_SUBTRACT || ir->ops[v] == IR_DIVIDE) && ir->b[v] != IR_NO_VALUE && x64_has_location(ir, ir->b[v]) &&
-            ir->a[v] != ir->b[v]) {
-            avoided = g->locations[ir->b[v]].reg;
-        }
-        for (u32 k = 0; k < allowed_count && chosen == NO_REGISTER; k++) {
-            if (holder[allowed[k]] == IR_NO_VALUE && shared_end[allowed[k]] <= start && allowed[k] != avoided) chosen = allowed[k];
-        }
-        for (u32 k = 0; k < allowed_count && chosen == NO_REGISTER; k++) {
-            if (holder[allowed[k]] == IR_NO_VALUE && shared_end[allowed[k]] <= start) chosen = allowed[k];
+        if (g->release) {
+            u8 avoided = NO_REGISTER;
+            if ((ir->ops[v] == IR_SUBTRACT || ir->ops[v] == IR_DIVIDE) && ir->b[v] != IR_NO_VALUE && x64_has_location(ir, ir->b[v]) &&
+                ir->a[v] != ir->b[v]) {
+                avoided = g->locations[ir->b[v]].reg;
+            }
+            for (u32 k = 0; k < allowed_count && chosen == NO_REGISTER; k++) {
+                u8 r = allowed[k];
+                if ((active_regs & (1u << r)) == 0 && shared_end[r] <= start && r != avoided) chosen = r;
+            }
+            for (u32 k = 0; k < allowed_count && chosen == NO_REGISTER; k++) {
+                u8 r = allowed[k];
+                if ((active_regs & (1u << r)) == 0 && shared_end[r] <= start) chosen = r;
+            }
+        } else {
+            for (u32 k = 0; k < allowed_count && chosen == NO_REGISTER; k++) {
+                u8 r = allowed[k];
+                if ((active_regs & (1u << r)) == 0) chosen = r;
+            }
         }
         if (chosen == NO_REGISTER && g->release) {
+            if (weights == NULL) {
+                weights = spill_weights(g, depth, scratch.arena);
+                for (u32 wv = 0; wv < n; wv++) {
+                    u32 wa = ir->a[wv];
+                    if (ir->ops[wv] == IR_CONVERT && wa < n && ir->ops[wa] == IR_CONSTANT && ir->types[wa] == ir->types[wv]) weights[wv] = 1;
+                }
+            }
             u32 victim = IR_NO_VALUE;
             u8 victim_register = NO_REGISTER;
             for (u32 k = 0; k < allowed_count; k++) {
-                u32 h = holder[allowed[k]];
-                if (h == IR_NO_VALUE || shared_end[allowed[k]] > start) continue;
+                u8 r = allowed[k];
+                if ((active_regs & (1u << r)) == 0 || shared_end[r] > start) continue;
+                u32 h = holder[r];
                 bool lighter = victim == IR_NO_VALUE || weights[h] < weights[victim] ||
                                (weights[h] == weights[victim] && (g->interval_ends[h] > g->interval_ends[victim] ||
                                                                  (g->interval_ends[h] == g->interval_ends[victim] && h > victim)));
                 if (lighter) {
                     victim = h;
-                    victim_register = allowed[k];
+                    victim_register = r;
                 }
             }
             u32 hole_holder = IR_NO_VALUE;
@@ -1845,15 +2009,17 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
             u8 hole_register = NO_REGISTER;
             u64 hole_best = 0;
             for (u32 k = 0; k < allowed_count && loops.count > 0; k++) {
-                u32 h = holder[allowed[k]];
-                if (h == IR_NO_VALUE || shared_end[allowed[k]] > start || ir->types[h] == IR_V128) continue;
+                u8 r = allowed[k];
+                if ((active_regs & (1u << r)) == 0 || shared_end[r] > start) continue;
+                u32 h = holder[r];
+                if (ir->types[h] == IR_V128) continue;
                 u32 loop = hole_loop_find(g, &loops, words, h, start, end);
                 if (loop == IR_NO_VALUE) continue;
                 u64 cost = hole_cost(g, cfg, &loops, loop, h, live_in, words, depth);
                 if (hole_holder == IR_NO_VALUE || cost < hole_best) {
                     hole_holder = h;
                     hole_loop = loop;
-                    hole_register = allowed[k];
+                    hole_register = r;
                     hole_best = cost;
                 }
             }
@@ -1878,7 +2044,9 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
                     spill_offset += victim_vector ? 16 : 8;
                     g->locations[victim].offset = -(i32)spill_offset;
                 }
+                has_spills = true;
                 holder[victim_register] = IR_NO_VALUE;
+                active_regs &= ~(1u << victim_register);
                 chosen = victim_register;
             }
         }
@@ -1891,38 +2059,40 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
                 }
                 sharer_counts[chosen] = kept;
                 if (kept < SHARERS_MOST) sharers[chosen][sharer_counts[chosen]++] = v;
+                if (sharer_counts[chosen] > 0) shared_regs |= (1u << chosen);
             } else {
                 holder[chosen] = v;
+                active_regs |= (1u << chosen);
             }
             g->locations[v].reg = chosen;
-            for (u32 k = 0; k < 5; k++) {
-                if (x64_callee_saved[k] == chosen) used_callee[k] = true;
-            }
+            used_reg_mask |= (1u << chosen);
         } else if (g->release && !is_vector) {
             g->locations[v].offset = -1;
+            has_spills = true;
         } else {
             spill_offset += is_vector ? 16 : 8;
             g->locations[v].offset = -(i32)spill_offset;
+            has_spills = true;
         }
     }
     // An integer call result (or fused 64-bit mul low result) consumed only by
     // the immediately following store or register ALU op stays in rax.
-    for (u32 i = 0; i < g->order_count && g->release; i++) {
+    for (u32 i = 0; i < g->order_count && g->release && (call_count > 0 || has_mul64); i++) {
         U32_Array *list = &ir->block_instructions[g->order[i]];
         for (u32 k = 0; k + 1 < list->count; k++) {
             u32 v = list->items[k];
             bool is_call_res = ir->ops[v] == IR_CALL && ir->types[v] != IR_VOID && !ir_type_is_float((Ir_Type)ir->types[v]) && ir->types[v] != IR_V128 &&
-                               g->crossing_count[v] == 0;
+                               (g->crossing_count == NULL || g->crossing_count[v] == 0);
             bool is_fused_mul = ir->ops[v] == IR_MULTIPLY && ir->types[v] == IR_64 && k + 2 < list->count &&
                                 ir->ops[list->items[k + 1]] == IR_MULTIPLY_HIGH &&
                                 ((ir->a[list->items[k + 1]] == ir->a[v] && ir->b[list->items[k + 1]] == ir->b[v]) ||
                                  (ir->a[list->items[k + 1]] == ir->b[v] && ir->b[list->items[k + 1]] == ir->a[v])) &&
                                 g->locations[v].reg != RDX && g->locations[list->items[k + 1]].reg != RAX;
             if (!is_call_res && !is_fused_mul) continue;
-            if (g->locations[v].reg == NO_REGISTER || g->hole_firsts[v] != IR_NO_VALUE || g->lenders[v]) continue;
+            if (g->locations[v].reg == NO_REGISTER || (g->hole_firsts != NULL && g->hole_firsts[v] != IR_NO_VALUE) || g->lenders[v]) continue;
             u32 next = list->items[is_fused_mul ? k + 2 : k + 1];
-            if (g->interval_ends[v] > g->positions[next] || (g->carry_fused[next] >= 1 && g->carry_fused[next] <= 6)) continue;
-            if (g->folded_shifts[v] || g->folded_tests[v]) continue;
+            if (g->interval_ends[v] > g->positions[next] || (g->carry_fused != NULL && g->carry_fused[next] >= 1 && g->carry_fused[next] <= 6)) continue;
+            if ((g->folded_shifts != NULL && g->folded_shifts[v]) || (g->folded_tests != NULL && g->folded_tests[v])) continue;
             Ir_Op nop = (Ir_Op)ir->ops[next];
             bool keep_rax = false;
             if (nop == IR_STORE && ir->b[next] == v && ir->a[next] != v && ir->c[next] == IR_NO_VALUE) {
@@ -1931,8 +2101,8 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
             } else if ((nop == IR_ADD || nop == IR_SUBTRACT || nop == IR_AND || nop == IR_OR || nop == IR_XOR) &&
                        !ir_type_is_float((Ir_Type)ir->types[next]) && ir->types[next] != IR_V128 &&
                        g->locations[next].reg != NO_REGISTER && g->locations[next].reg != RAX &&
-                       !g->folded_loads[ir->a[next]] && !g->folded_loads[ir->b[next]] &&
-                       !g->folded_shifts[ir->a[next]] && !g->folded_shifts[ir->b[next]] &&
+                       (g->folded_loads == NULL || (!g->folded_loads[ir->a[next]] && !g->folded_loads[ir->b[next]])) &&
+                       (g->folded_shifts == NULL || (!g->folded_shifts[ir->a[next]] && !g->folded_shifts[ir->b[next]])) &&
                        (ir->a[next] == v) != (ir->b[next] == v)) {
                 u32 other = ir->a[next] == v ? ir->b[next] : ir->a[next];
                 keep_rax = ir->ops[other] == IR_CONSTANT || (g->locations[other].reg != NO_REGISTER && g->locations[other].reg != RAX);
@@ -1943,14 +2113,18 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
     // A spilled integer temporary whose sole remaining use is the very next
     // ALU/rotate/shift/unary instruction stays in rax instead of storing to
     // the frame and immediately stalling on a store-forwarding reload.
-    for (u32 i = 0; i < g->order_count && g->release; i++) {
+    for (u32 i = 0; i < g->order_count && g->release && has_spills; i++) {
         U32_Array *list = &ir->block_instructions[g->order[i]];
         for (u32 k = 0; k + 1 < list->count; k++) {
             u32 v = list->items[k];
             Ir_Op vop = (Ir_Op)ir->ops[v];
             if (ir->types[v] == IR_VOID || ir_type_is_float((Ir_Type)ir->types[v]) || ir->types[v] == IR_V128) continue;
             if (g->locations[v].reg != NO_REGISTER || g->locations[v].offset == 0) continue;
-            if (g->hole_firsts[v] != IR_NO_VALUE || g->lenders[v] || g->folded_loads[v] || g->folded_shifts[v] || g->folded_tests[v] || (g->carry_fused[v] >= 1 && g->carry_fused[v] <= 6)) continue;
+            if ((g->hole_firsts != NULL && g->hole_firsts[v] != IR_NO_VALUE) || g->lenders[v] ||
+                (g->folded_loads != NULL && g->folded_loads[v]) ||
+                (g->folded_shifts != NULL && g->folded_shifts[v]) ||
+                (g->folded_tests != NULL && g->folded_tests[v]) ||
+                (g->carry_fused != NULL && g->carry_fused[v] >= 1 && g->carry_fused[v] <= 6)) continue;
             bool eligible = vop == IR_ADD || vop == IR_SUBTRACT || vop == IR_MULTIPLY || vop == IR_AND || vop == IR_OR ||
                             vop == IR_XOR || vop == IR_SHIFT_LEFT || vop == IR_SHIFT_RIGHT || vop == IR_ROTATE ||
                             vop == IR_NEGATE || vop == IR_NOT || vop == IR_CONVERT || vop == IR_BYTE_SWAP ||
@@ -1965,7 +2139,10 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
             }
             if (nk >= list->count) continue;
             u32 next = list->items[nk];
-            if ((g->carry_fused[next] >= 1 && g->carry_fused[next] <= 6) || g->folded_shifts[next] || g->folded_tests[next] || g->interval_ends[v] > g->positions[next]) continue;
+            if ((g->carry_fused != NULL && g->carry_fused[next] >= 1 && g->carry_fused[next] <= 6) ||
+                (g->folded_shifts != NULL && g->folded_shifts[next]) ||
+                (g->folded_tests != NULL && g->folded_tests[next]) ||
+                g->interval_ends[v] > g->positions[next]) continue;
             Ir_Op nop = (Ir_Op)ir->ops[next];
             bool keep_rax = false;
             if ((nop == IR_ROTATE || nop == IR_NEGATE || nop == IR_NOT || nop == IR_BYTE_SWAP) && ir->a[next] == v) {
@@ -1976,8 +2153,8 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
                 keep_rax = true;
             } else if ((nop == IR_ADD || nop == IR_SUBTRACT || nop == IR_AND || nop == IR_OR || nop == IR_XOR || nop == IR_MULTIPLY) &&
                        !ir_type_is_float((Ir_Type)ir->types[next]) && ir->types[next] != IR_V128 &&
-                       !g->folded_loads[ir->a[next]] && !g->folded_loads[ir->b[next]] &&
-                       !g->folded_shifts[ir->a[next]] && !g->folded_shifts[ir->b[next]] &&
+                       (g->folded_loads == NULL || (!g->folded_loads[ir->a[next]] && !g->folded_loads[ir->b[next]])) &&
+                       (g->folded_shifts == NULL || (!g->folded_shifts[ir->a[next]] && !g->folded_shifts[ir->b[next]])) &&
                        (ir->a[next] == v) != (ir->b[next] == v)) {
                 bool next_mul_fused = nop == IR_MULTIPLY && nk + 1 < list->count && ir->ops[list->items[nk + 1]] == IR_MULTIPLY_HIGH;
                 if (!next_mul_fused) keep_rax = true;
@@ -1994,7 +2171,7 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
     // A spilled integer binary temporary whose sole remaining use is two emitted
     // instructions away (with a single rcx-preserving instruction in between,
     // such as a constant rotate) stays in rcx instead of spilling and stalling.
-    for (u32 i = 0; i < g->order_count && g->release; i++) {
+    for (u32 i = 0; i < g->order_count && g->release && has_spills; i++) {
         U32_Array *list = &ir->block_instructions[g->order[i]];
         u32 rcx_busy_until = 0;
         for (u32 k = 0; k + 2 < list->count; k++) {
@@ -2003,9 +2180,15 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
             Ir_Op vop = (Ir_Op)ir->ops[v];
             if (ir->types[v] == IR_VOID || ir_type_is_float((Ir_Type)ir->types[v]) || ir->types[v] == IR_V128) continue;
             if (g->locations[v].reg != NO_REGISTER || g->locations[v].offset != -1) continue;
-            if (g->hole_firsts[v] != IR_NO_VALUE || g->lenders[v] || g->folded_loads[v] || g->folded_shifts[v] || g->folded_tests[v] || (g->carry_fused[v] >= 1 && g->carry_fused[v] <= 6)) continue;
+            if ((g->hole_firsts != NULL && g->hole_firsts[v] != IR_NO_VALUE) || g->lenders[v] ||
+                (g->folded_loads != NULL && g->folded_loads[v]) ||
+                (g->folded_shifts != NULL && g->folded_shifts[v]) ||
+                (g->folded_tests != NULL && g->folded_tests[v]) ||
+                (g->carry_fused != NULL && g->carry_fused[v] >= 1 && g->carry_fused[v] <= 6)) continue;
             bool v_bin = vop == IR_ADD || vop == IR_SUBTRACT || vop == IR_AND || vop == IR_OR || vop == IR_XOR || vop == IR_MULTIPLY;
-            if (!v_bin || g->folded_loads[ir->a[v]] || g->folded_loads[ir->b[v]] || g->folded_shifts[ir->a[v]] || g->folded_shifts[ir->b[v]]) continue;
+            if (!v_bin ||
+                (g->folded_loads != NULL && (g->folded_loads[ir->a[v]] || g->folded_loads[ir->b[v]])) ||
+                (g->folded_shifts != NULL && (g->folded_shifts[ir->a[v]] || g->folded_shifts[ir->b[v]]))) continue;
             if (!rcx_safe_operand(g, ir->a[v]) || !rcx_safe_operand(g, ir->b[v])) continue;
             u32 nk = k + 1;
             while (nk < list->count) {
@@ -2015,7 +2198,10 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
             }
             if (nk >= list->count) continue;
             u32 mid = list->items[nk];
-            if (g->locations[mid].reg == RCX || (g->carry_fused[mid] >= 1 && g->carry_fused[mid] <= 6) || g->folded_shifts[mid] || g->folded_tests[mid]) continue;
+            if (g->locations[mid].reg == RCX ||
+                (g->carry_fused != NULL && g->carry_fused[mid] >= 1 && g->carry_fused[mid] <= 6) ||
+                (g->folded_shifts != NULL && g->folded_shifts[mid]) ||
+                (g->folded_tests != NULL && g->folded_tests[mid])) continue;
             Ir_Op mop = (Ir_Op)ir->ops[mid];
             bool mid_safe = false;
             if ((mop == IR_ROTATE || mop == IR_NEGATE || mop == IR_NOT || mop == IR_BYTE_SWAP) && !ir_type_is_float((Ir_Type)ir->types[mid])) {
@@ -2035,12 +2221,16 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
             }
             if (nk2 >= list->count) continue;
             u32 next2 = list->items[nk2];
-            if ((g->carry_fused[next2] >= 1 && g->carry_fused[next2] <= 6) || g->folded_shifts[next2] || g->folded_tests[next2] || g->interval_ends[v] > g->positions[next2]) continue;
+            if ((g->carry_fused != NULL && g->carry_fused[next2] >= 1 && g->carry_fused[next2] <= 6) ||
+                (g->folded_shifts != NULL && g->folded_shifts[next2]) ||
+                (g->folded_tests != NULL && g->folded_tests[next2]) ||
+                g->interval_ends[v] > g->positions[next2]) continue;
             Ir_Op n2op = (Ir_Op)ir->ops[next2];
             bool n2_comm = n2op == IR_ADD || n2op == IR_AND || n2op == IR_OR || n2op == IR_XOR || n2op == IR_MULTIPLY;
             if (!n2_comm || ir_type_is_float((Ir_Type)ir->types[next2]) || ir->types[next2] == IR_V128) continue;
-            if (g->locations[next2].reg == RCX || g->folded_loads[ir->a[next2]] || g->folded_loads[ir->b[next2]] ||
-                g->folded_shifts[ir->a[next2]] || g->folded_shifts[ir->b[next2]]) continue;
+            if (g->locations[next2].reg == RCX ||
+                (g->folded_loads != NULL && (g->folded_loads[ir->a[next2]] || g->folded_loads[ir->b[next2]])) ||
+                (g->folded_shifts != NULL && (g->folded_shifts[ir->a[next2]] || g->folded_shifts[ir->b[next2]]))) continue;
             if ((ir->a[next2] == v) == (ir->b[next2] == v)) continue;
             bool n2_mul_fused = n2op == IR_MULTIPLY && nk2 + 1 < list->count && ir->ops[list->items[nk2 + 1]] == IR_MULTIPLY_HIGH;
             u32 other = ir->a[next2] == v ? ir->b[next2] : ir->a[next2];
@@ -2053,11 +2243,11 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
     }
     // Coalesce stack slots of non-interfering spilled values along phi and
     // two-operand chains to eliminate back-edge memory-to-memory copies.
-    if (g->release) {
-        u32 *val_slot = ARENA_PUSH_ARRAY(scratch.arena, u32, n + 1);
-        u32 *slot_head = ARENA_PUSH_ARRAY(scratch.arena, u32, sorted_count + 1);
-        u32 *slot_next = ARENA_PUSH_ARRAY(scratch.arena, u32, n + 1);
-        i32 *slot_offsets = ARENA_PUSH_ARRAY(scratch.arena, i32, sorted_count + 1);
+    if (g->release && has_spills) {
+        u32 *val_slot = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, n + 1);
+        u32 *slot_head = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, sorted_count + 1);
+        u32 *slot_next = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, n + 1);
+        i32 *slot_offsets = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, i32, sorted_count + 1);
         for (u32 v = 0; v < n; v++) {
             val_slot[v] = IR_NO_VALUE;
             slot_next[v] = IR_NO_VALUE;
@@ -2067,7 +2257,7 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
             u32 v = sorted[i];
             if (g->locations[v].reg != NO_REGISTER || g->locations[v].offset != -1) continue;
             u32 chosen_slot = IR_NO_VALUE;
-            u32 phi = phi_users[v];
+            u32 phi = phi_users != NULL ? phi_users[v] : IR_NO_VALUE;
             if (phi != IR_NO_VALUE && val_slot[phi] != IR_NO_VALUE &&
                 slot_compatible(g, v, val_slot[phi], slot_head, slot_next, live_in, live_out, words)) {
                 chosen_slot = val_slot[phi];
@@ -2107,7 +2297,7 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
     }
     g->saved_count = 0;
     for (u32 k = 0; k < 5; k++) {
-        if (used_callee[k]) g->saved[g->saved_count++] = x64_callee_saved[k];
+        if (used_reg_mask & (1u << x64_callee_saved[k])) g->saved[g->saved_count++] = x64_callee_saved[k];
     }
     if (g->win64) {
         g->saved[g->saved_count++] = RSI;
@@ -2115,7 +2305,7 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
         if (g->keeps_context) g->saved[g->saved_count++] = R15;
     }
     u8 *hole_needs_slot = NULL;
-    if (g->release) {
+    if (g->release && g->holes.count > 0) {
         u32 blocks = ir->block_count;
         g->hole_def_store = ARENA_PUSH_ARRAY(g->arena, u8, n + 1);
         g->hole_save_firsts = ARENA_PUSH_ARRAY(g->arena, u32, blocks + 1);
@@ -2195,24 +2385,26 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
             g->hole_saves.items[g->hole_save_firsts[pre] + sfill[pre]++] = save_pairs.items[i + 1];
         }
     }
-    for (u32 v = 0; v < n && g->release; v++) {
-        u8 reg = g->locations[v].reg;
-        bool caller_saved_register = reg == RSI || reg == RDI || reg == R8 || reg == R9 || x64_is_xmm(reg);
-        bool split = reg != NO_REGISTER && hole_needs_slot[v] != 0;
-        if ((caller_saved_register && call_costs[v] > 0) || split) {
-            spill_offset += 8;
-            g->locations[v].offset = -(i32)spill_offset;
+    if (g->release && (call_costs != NULL || hole_needs_slot != NULL)) {
+        for (u32 v = 0; v < n; v++) {
+            u8 reg = g->locations[v].reg;
+            bool caller_saved_register = reg == RSI || reg == RDI || reg == R8 || reg == R9 || x64_is_xmm(reg);
+            bool split = reg != NO_REGISTER && hole_needs_slot != NULL && hole_needs_slot[v] != 0;
+            if ((caller_saved_register && call_costs != NULL && call_costs[v] > 0) || split) {
+                spill_offset += 8;
+                g->locations[v].offset = -(i32)spill_offset;
+            }
         }
     }
-    for (u32 v = 0; v < n; v++) {
-        if (g->locations[v].offset != 0) g->locations[v].offset -= (i32)(8 * g->saved_count);
+    if (g->saved_count > 0 && spill_offset > 0) {
+        for (u32 v = 0; v < n; v++) {
+            if (g->locations[v].offset != 0) g->locations[v].offset -= (i32)(8 * g->saved_count);
+        }
     }
     g->vector_scratch = 0;
-    for (u32 v = 0; v < n && g->vector_scratch == 0; v++) {
-        if (ir->types[v] == IR_V128) {
-            spill_offset += 16;
-            g->vector_scratch = -(i32)(spill_offset + 8 * g->saved_count);
-        }
+    if (has_v128) {
+        spill_offset += 16;
+        g->vector_scratch = -(i32)(spill_offset + 8 * g->saved_count);
     }
     if (abi->xmm_callee_count > 0) {
         spill_offset += 16 * abi->xmm_callee_count;

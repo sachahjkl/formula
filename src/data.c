@@ -19,6 +19,7 @@ void data_create(Arena *arena, Program *program) {
     u32_array_push(arena, &program->strings, 0);
     // One word for each entity: its offset + 1, or 0 before its first use.
     program->global_offsets = ARENA_PUSH_ARRAY(arena, u64, program->entities.capacity + 1);
+    program->global_placed = (U32_Array){0};
 }
 
 u64 data_reserve(Program *program, Section section, u64 size, u32 align) {
@@ -226,6 +227,7 @@ u64 data_global(Program *program, u32 entity) {
         Section section = e->kinds[entity] == ENTITY_CONSTANT || (e->flags[entity] & ENTITY_RODATA) ? SECTION_RODATA : SECTION_DATA;
         u64 offset = data_reserve(program, section, types->sizes[type], types->aligns[type]);
         program->global_offsets[entity] = offset + 1;
+        u32_array_push(program->lists, &program->global_placed, entity);
         u32 declaration = e->nodes[entity];
         u32 values = record_field(s, s->node_a[declaration], 3);
         u32 index = e->value_indexes[entity];
@@ -261,14 +263,19 @@ void data_context_default(Program *program) {
 void data_reset_for_generate(Program *program) {
     arena_reset(&program->rodata);
     arena_reset(&program->data);
+    if (program->strings.count > 2) {
+        memset(program->string_slots, 0, sizeof(u32) * program->string_capacity);
+    }
     program->strings = (U32_Array){0};
     u32_array_push(program->lists, &program->strings, 0);
     u32_array_push(program->lists, &program->strings, 0);
-    memset(program->string_slots, 0, sizeof(u32) * program->string_capacity);
     program->data_pointers = (U32_Array){0};
     program->code_references = (U32_Array){0};
     program->rebases = (U32_Array){0};
-    memset(program->global_offsets, 0, sizeof(u64) * (program->entities.capacity + 1));
+    for (u32 i = 0; i < program->global_placed.count; i++) {
+        program->global_offsets[program->global_placed.items[i]] = 0;
+    }
+    program->global_placed.count = 0;
     data_context_default(program);
 }
 

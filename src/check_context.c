@@ -16,10 +16,17 @@ static u32 record_of_two(Checker *c, const char *name, const char *first, u32 fi
 }
 
 static void universe_type(Checker *c, u32 type) {
-    u32 entity = entity_add(c, ENTITY_TYPE, c->types->names[type], 0);
+    Text name = c->types->names[type];
+    u32 entity = entity_add(c, ENTITY_TYPE, name, 0);
     c->program->entities.states[entity] = ENTITY_RESOLVED;
     c->program->entities.types[entity] = type;
     table_insert(c, c->universe_slots, c->universe_capacity, entity);
+    for (u32 m = 0; m < c->module_scope_count; m++) {
+        if (module_lookup(c, m, name) != 0) c->module_shadows_universe[m] = 1;
+    }
+    for (u32 f = 0; f < c->source->file_count; f++) {
+        if (c->file_slots[f] != NULL && c->file_counts[f] > 0) c->file_shadows_universe[f] = 1;
+    }
 }
 
 // The record Context: the base fields, then the fields of each #add_context,
@@ -45,7 +52,7 @@ void context_create(Checker *c) {
     u32 added[256];
     u32 added_types[256];
     u32 added_count = 0;
-    for (u32 at = 0; at < c->file_lists.count; at += 2) {
+    for (u32 at = 0; c->has_file_expressions && at < c->file_lists.count; at += 2) {
         u32 file = c->file_lists.items[at];
         c->current_file = file;
         u32 declarations = c->file_lists.items[at + 1];
@@ -133,6 +140,14 @@ void context_close(Checker *c) {
     Program *program = c->program;
     Types *types = c->types;
     u32 count = program->procedure_count;
+    bool any_use = false;
+    for (u32 p = 0; p < count; p++) {
+        if (program->procedure_context_uses[p] != 0) {
+            any_use = true;
+            break;
+        }
+    }
+    if (!any_use) return;
     U32_Array *calls = &program->context_calls;
     u32 call_count = calls->count / 3;
     Temp scratch = scratch_begin(&c->arena, 1);

@@ -106,7 +106,11 @@ static u32 list_begin(Parser *p) {
 }
 
 static void list_push(Parser *p, u32 item) {
-    u32_array_push(p->arena, &p->stack, item);
+    if (p->stack.count < p->stack.capacity) {
+        p->stack.items[p->stack.count++] = item;
+    } else {
+        u32_array_push(p->arena, &p->stack, item);
+    }
 }
 
 // A word of extra: at the end of extra, or in the range of a chunk.
@@ -115,7 +119,12 @@ static void extra_add(Parser *p, u32 word) {
         if (p->extra_next == p->extra_limit) fault_stop(__FILE__, __LINE__, "the extra words of a chunk passed their bound");
         p->source->extra.items[p->extra_next++] = word;
     } else {
-        u32_array_push(p->arena, &p->source->extra, word);
+        U32_Array *extra = &p->source->extra;
+        if (extra->count < extra->capacity) {
+            extra->items[extra->count++] = word;
+        } else {
+            u32_array_push(p->arena, extra, word);
+        }
     }
 }
 
@@ -124,10 +133,32 @@ static u32 extra_place(Parser *p) {
 }
 
 static u32 list_end(Parser *p, u32 mark) {
-    u32 index = extra_place(p);
     u32 count = p->stack.count - mark;
-    extra_add(p, count);
-    for (u32 i = 0; i < count; i++) extra_add(p, p->stack.items[mark + i]);
+    u32 index;
+    if (p->ranged) {
+        if (p->extra_next + count + 1 > p->extra_limit) fault_stop(__FILE__, __LINE__, "the extra words of a chunk passed their bound");
+        index = p->extra_next;
+        u32 *dst = p->source->extra.items + index;
+        dst[0] = count;
+        for (u32 i = 0; i < count; i++) dst[1 + i] = p->stack.items[mark + i];
+        p->extra_next = index + count + 1;
+    } else {
+        U32_Array *extra = &p->source->extra;
+        u32 needed = extra->count + count + 1;
+        if (needed > extra->capacity) {
+            u32 capacity = extra->capacity == 0 ? 64 : extra->capacity * 2;
+            while (capacity < needed) capacity *= 2;
+            u32 *items = ARENA_PUSH_ARRAY_UNINITIALIZED(p->arena, u32, capacity);
+            if (extra->count > 0) memcpy(items, extra->items, sizeof(u32) * extra->count);
+            extra->items = items;
+            extra->capacity = capacity;
+        }
+        index = extra->count;
+        u32 *dst = extra->items + index;
+        dst[0] = count;
+        for (u32 i = 0; i < count; i++) dst[1 + i] = p->stack.items[mark + i];
+        extra->count = needed;
+    }
     p->stack.count = mark;
     return index;
 }
@@ -2119,7 +2150,9 @@ static void declarations_parse_chunked(Parser *p, u32 file) {
     u32 chunk_count = 0;
     const Compile_Options *options = s->options;
     u32 chunk_tokens = options != NULL && options->chunk_tokens != 0 ? options->chunk_tokens : CHUNK_TOKENS_DEFAULT;
-    if (end - p->token >= 2 * chunk_tokens) {
+    u32 threads = jobs_thread_count(options != NULL ? options->threads : 1);
+    bool use_chunks = threads > 1 || (options != NULL && options->chunk_tokens != 0);
+    if (use_chunks && end - p->token >= 2 * chunk_tokens) {
         u32 most = (end - p->token) / chunk_tokens + 2;
         Chunk *chunks = ARENA_PUSH_ARRAY(p->arena, Chunk, most);
         u32 depth = 0;
@@ -2191,6 +2224,26 @@ static void declarations_parse_chunked(Parser *p, u32 file) {
         p->token = end;
         (void)file;
     } else {
+        // Pre-size extra and the parser list stack once to avoid repeated
+        // reallocations and copies on large single-threaded files.
+        u32 tokens = end - p->token;
+        if (tokens > 64) {
+            u32 room = s->extra.count + tokens * 4 + 256;
+            if (room > s->extra.capacity) {
+                if (room < s->extra.capacity * 2) room = s->extra.capacity * 2;
+                u32 *items = ARENA_PUSH_ARRAY_UNINITIALIZED(p->arena, u32, room);
+                if (s->extra.count > 0) memcpy(items, s->extra.items, sizeof(u32) * s->extra.count);
+                s->extra.items = items;
+                s->extra.capacity = room;
+            }
+            u32 stack_room = p->stack.count + tokens / 16 + 256;
+            if (stack_room > p->stack.capacity) {
+                u32 *items = ARENA_PUSH_ARRAY_UNINITIALIZED(p->arena, u32, stack_room);
+                if (p->stack.count > 0) memcpy(items, p->stack.items, sizeof(u32) * p->stack.count);
+                p->stack.items = items;
+                p->stack.capacity = stack_room;
+            }
+        }
         declarations_parse(p);
     }
 }

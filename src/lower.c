@@ -53,18 +53,20 @@ typedef struct Lowerer {
     u32 pair_first;
     u32 pair_second;
 
-    Target targets[TARGET_MOST];
     u32 target_count;
-    u32 defers[DEFER_MOST];
-    // For a push_context, the context to restore at its exits; else IR_NO_VALUE.
-    u32 defer_contexts[DEFER_MOST];
-    // For a local stack slot in a nested scope, the slot whose lifetime ends here; else IR_NO_VALUE.
-    u32 defer_slots[DEFER_MOST];
     u32 defer_count;
     // Nesting depth of lexical scopes: 1 is the procedure body root block; >1 is a nested scope.
     u32 scope_depth;
     // #no_bounds_check on the procedure or the block around: no check of an index.
     bool bounds_off;
+
+    // Fixed-capacity stacks kept at the tail so lower() zeroes only the header above.
+    Target targets[TARGET_MOST];
+    u32 defers[DEFER_MOST];
+    // For a push_context, the context to restore at its exits; else IR_NO_VALUE.
+    u32 defer_contexts[DEFER_MOST];
+    // For a local stack slot in a nested scope, the slot whose lifetime ends here; else IR_NO_VALUE.
+    u32 defer_slots[DEFER_MOST];
 } Lowerer;
 
 static void lower_statement(Lowerer *l, u32 node);
@@ -5922,8 +5924,9 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir, Data_Piece *pi
         memcpy(program->node_conversions + snapshot->first, snapshot->conversions, sizeof(u32) * snapshot->count);
     }
 
-    Lowerer lowerer = {0};
+    Lowerer lowerer;
     Lowerer *l = &lowerer;
+    memset(l, 0, (u64)((u8 *)&l->targets[0] - (u8 *)l));
     l->program = program;
     l->piece = piece;
     l->s = s;
@@ -5933,14 +5936,27 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir, Data_Piece *pi
     l->procedure = procedure;
     l->entity_first = program->procedure_entity_firsts[procedure];
     l->entity_end = program->procedure_entity_ends[procedure];
-    l->entity_variables = ARENA_PUSH_ARRAY(arena, u32, l->entity_end - l->entity_first + 1);
-    l->entity_slots = ARENA_PUSH_ARRAY(arena, u32, l->entity_end - l->entity_first + 1);
+    u32 entity_vars_buf[16];
+    u32 entity_slots_buf[16];
+    if (l->entity_end > l->entity_first) {
+        u32 span = l->entity_end - l->entity_first + 1;
+        if (span <= 16) {
+            for (u32 i = 0; i < span; i++) {
+                entity_vars_buf[i] = 0;
+                entity_slots_buf[i] = 0;
+            }
+            l->entity_variables = entity_vars_buf;
+            l->entity_slots = entity_slots_buf;
+        } else {
+            l->entity_variables = ARENA_PUSH_ARRAY(arena, u32, span);
+            l->entity_slots = ARENA_PUSH_ARRAY(arena, u32, span);
+        }
+    }
     u32 body = record_field(s, s->node_b[node], 0);
     u32 tags = record_field(s, s->node_b[node], 1);
     for (u32 i = 0; i < list_count(s, tags); i++) {
         if (text_equal(token_text(s, s->node_tokens[list_items(s, tags)[i]]), TEXT("no_bounds_check"))) l->bounds_off = true;
     }
-    definitions_grow(l);
     bool imported = program->procedure_imports[procedure] != 0;
 
     u32 entry = block_new(l);

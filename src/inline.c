@@ -187,16 +187,26 @@ static void inline_at(Ir *ir, Ir *callee, u32 call, u32 block, u32 place, Arena 
     ir->replacements[call] = results[0];
 }
 
-void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece) {
+static bool inline_calls_run(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece) {
+    bool has_call = false;
+    for (u32 v = 0; v < ir->count; v++) {
+        if (ir->ops[v] == IR_CALL) {
+            has_call = true;
+            break;
+        }
+    }
+    if (!has_call) return false;
     Temp scratch = scratch_begin(&arena, 1);
     // Rounds by depth: the first takes the calls of the caller as lowered, each
     // next one the calls in the copies of the round before, in the order of
     // their values. The depth and the growth bound a recursion.
+    bool inlined_any = false;
     u32 start = 0;
     u32 end = ir->count;
     u32 growth_most = INLINE_GROWTH_MOST + 4 * ir->count;
     u32 first_count = ir->count;
     for (u32 depth = 0; depth < INLINE_DEPTH_MOST && start < end; depth++) {
+        bool round_inlined = false;
         for (u32 call = start; call < end; call++) {
             if (ir->ops[call] != IR_CALL) continue;
             u32 callee_procedure = ir->a[call];
@@ -228,14 +238,23 @@ void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Pi
             for (u32 k = 0; k < list->count; k++) {
                 if (list->items[k] == call) place = k;
             }
-            if (place < list->count) inline_at(ir, callee, call, block, place, scratch.arena);
+            if (place < list->count) {
+                inline_at(ir, callee, call, block, place, scratch.arena);
+                round_inlined = true;
+                inlined_any = true;
+            }
         }
         // The arguments of a call in a copy can name a result that the round replaced.
-        ir_resolve_operands(ir);
+        if (round_inlined) ir_resolve_operands(ir);
         start = end;
         end = ir->count;
     }
     scratch_end(scratch);
+    return inlined_any;
+}
+
+void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece) {
+    inline_calls_run(ir, program, procedure, arena, piece);
 }
 
 void call_counts_compute(Program *program, Arena *arena) {
@@ -297,9 +316,44 @@ void call_counts_compute(Program *program, Arena *arena) {
 
 void optimize_release(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece) {
     optimize_before_inlining(ir);
-    inline_calls(ir, program, procedure, arena, piece);
-    optimize(ir);
-    if (tail_calls_eliminate(ir, procedure)) optimize(ir);
+    bool inlined_any = inline_calls_run(ir, program, procedure, arena, piece);
+    if (inlined_any || ir->block_count > 1) optimize(ir);
+    bool has_call = false;
+    for (u32 v = 0; v < ir->count; v++) {
+        if (ir->ops[v] == IR_CALL) {
+            has_call = true;
+            break;
+        }
+    }
+    if (has_call && tail_calls_eliminate(ir, procedure)) optimize(ir);
+    // Scan IR opcodes/types once so guaranteed no-op passes are skipped in O(1).
+    bool has_load = false;
+    bool has_mem = false;
+    bool has_bounds = false;
+    bool has_branch = false;
+    bool has_shift = false;
+    bool has_range_target = false;
+    bool has_f64 = false;
+    for (u32 v = 0; v < ir->count; v++) {
+        Ir_Op op = (Ir_Op)ir->ops[v];
+        if (op == IR_LOAD || op == IR_VECTOR_LOAD) {
+            has_load = true;
+            has_mem = true;
+        } else if (op == IR_STORE || op == IR_VECTOR_STORE || op == IR_COPY) {
+            has_mem = true;
+        } else if (op == IR_BOUNDS) {
+            has_bounds = true;
+            has_range_target = true;
+        } else if (op == IR_BRANCH) {
+            has_branch = true;
+        } else if (op == IR_SHIFT_LEFT || op == IR_SHIFT_RIGHT) {
+            has_shift = true;
+            has_range_target = true;
+        } else if (op == IR_CONVERT && ir->types[v] == IR_64) {
+            has_range_target = true;
+        }
+        if (ir->types[v] == IR_F64) has_f64 = true;
+    }
     // Compute dominators, natural loops, and pure parameter loads once and
     // share them across the CFG-preserving passes.
     Temp scratch = scratch_begin(&arena, 1);
@@ -307,23 +361,30 @@ void optimize_release(Ir *ir, Program *program, u32 procedure, Arena *arena, Dat
     bool have_cfg = ir->block_count > 0 && ir->block_count <= IR_CFG_BLOCKS_MOST;
     if (have_cfg) {
         ir_cfg_compute(ir, scratch.arena, &cfg);
-        ranges_analyze_with(ir, &cfg);
+        if (has_range_target) ranges_analyze_with(ir, &cfg);
     }
-    u8 *pure_loads = have_cfg ? pure_loads_find(ir, program, scratch.arena) : NULL;
-    values_number_with(ir, program, have_cfg ? &cfg : NULL, pure_loads);
-    rotations_fold(ir);
-    addresses_fold(ir);
-    loads_forward_with(ir, program, have_cfg ? &cfg : NULL);
-    invariants_hoist_with(ir, program, have_cfg ? &cfg : NULL, pure_loads);
-    if (have_cfg) ivs_strength_reduce_with(ir, &cfg);
+    u8 *pure_loads = (have_cfg && has_load) ? pure_loads_find(ir, program, scratch.arena) : NULL;
+    bool gvn_changed = values_number_with(ir, program, have_cfg ? &cfg : NULL, pure_loads);
+    if (has_shift) rotations_fold(ir);
+    if (has_mem) addresses_fold(ir);
+    if (has_load) loads_forward_with(ir, program, have_cfg ? &cfg : NULL);
+    if (have_cfg && cfg.loop_count > 0) {
+        invariants_hoist_with(ir, program, &cfg, pure_loads);
+        ivs_strength_reduce_with(ir, &cfg);
+    }
     scratch_end(scratch);
-    optimize_fold(ir);
+    bool multi = ir->block_count > 1;
+    if (multi || gvn_changed || has_mem || has_bounds || has_branch || has_shift || has_range_target) optimize_fold(ir);
     if (program->source.options == NULL || !program->source.options->no_simd) {
-        loops_vectorize(ir);
-        values_pair(ir);
+        if (multi) loops_vectorize(ir);
+        if (has_f64) values_pair(ir);
     }
-    phi_blocks_collapse(ir);
-    constants_hoist(ir);
-    compares_sink(ir);
-    dead_values_remove(ir);
+    if (ir->block_count > 1) {
+        phi_blocks_collapse(ir);
+        constants_hoist(ir);
+        compares_sink(ir);
+    }
+    if (ir->block_count > 1 || gvn_changed || has_mem || has_bounds || has_branch || has_shift || has_range_target || has_f64) {
+        dead_values_remove(ir);
+    }
 }

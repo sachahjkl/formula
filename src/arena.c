@@ -147,8 +147,8 @@ Temp scratch_begin(Arena **conflicts, u32 conflict_count) {
 
 void u32_array_push(Arena *arena, U32_Array *array, u32 value) {
     if (array->count == array->capacity) {
-        u32 capacity = array->capacity == 0 ? 64 : array->capacity * 2;
-        u32 *items = ARENA_PUSH_ARRAY(arena, u32, capacity);
+        u32 capacity = array->capacity == 0 ? 16 : array->capacity * 2;
+        u32 *items = ARENA_PUSH_ARRAY_UNINITIALIZED(arena, u32, capacity);
         if (array->count > 0) memcpy(items, array->items, sizeof(u32) * array->count);
         array->items = items;
         array->capacity = capacity;

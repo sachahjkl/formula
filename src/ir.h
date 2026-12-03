@@ -397,7 +397,7 @@ void constants_hoist(Ir *ir);
 // instructions of a loop that read nothing of the loop to its preheader.
 u8 *pure_loads_find(Ir *ir, Program *program, Arena *arena);
 void values_number(Ir *ir, Program *program);
-void values_number_with(Ir *ir, Program *program, const Ir_Cfg *cfg, const u8 *pure_loads);
+bool values_number_with(Ir *ir, Program *program, const Ir_Cfg *cfg, const u8 *pure_loads);
 void invariants_hoist(Ir *ir, Program *program);
 void invariants_hoist_with(Ir *ir, Program *program, const Ir_Cfg *cfg, const u8 *pure_loads);
 // A comparison that only one select of its block reads moves just before it.

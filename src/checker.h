@@ -76,6 +76,10 @@ typedef struct Checker {
     u32 **file_slots;
     u32 *file_capacities;
     u32 *file_counts;
+    // Whether a module or file declared any name that also lives in universe_slots:
+    // when 0, scope_lookup probes L1-hot universe_slots before the large module table.
+    u8 *module_shadows_universe;
+    u8 *file_shadows_universe;
     // The file whose code is checked: its imports and its module are in scope.
     u32 current_file;
 
@@ -147,6 +151,8 @@ typedef struct Checker {
     bool rechecking;          // a round checks units again: a literal takes its procedure back
     u32 module_scope_count;   // the source modules that have a scope
     u32 file_list_done;       // the lists of file_lists whose statements are checked
+    bool has_file_expansions; // any file-level when or #insert seen in collect_list
+    bool has_file_expressions;// any file-level expression statement (#assert/#add_context/#insert)
 } Checker;
 
 // Diagnostics. Each one names the place of the token of the node.

@@ -1052,8 +1052,18 @@ static bool branches_convert(Ir *ir) {
 
 // The values that nothing uses go, from the instructions with an effect back.
 static void dead_remove(Ir *ir, Arena *scratch) {
-    u8 *live = ARENA_PUSH_ARRAY(scratch, u8, ir->count + 1);
-    u32 *work = ARENA_PUSH_ARRAY(scratch, u32, ir->count + 1);
+    u8 live_buf[64];
+    u32 work_buf[64];
+    u8 *live;
+    u32 *work;
+    if (ir->count < 64) {
+        for (u32 i = 0; i <= ir->count; i++) live_buf[i] = 0;
+        live = live_buf;
+        work = work_buf;
+    } else {
+        live = ARENA_PUSH_ARRAY(scratch, u8, ir->count + 1);
+        work = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch, u32, ir->count + 1);
+    }
     u32 work_count = 0;
     for (u32 block = 0; block < ir->block_count; block++) {
         U32_Array *list = &ir->block_instructions[block];
@@ -2360,18 +2370,30 @@ static void optimize_rounds(Ir *ir, bool convert) {
     bool folded = true;
     for (u32 round = 0; round < ROUNDS_MOST && folded; round++) {
         folded = fold(ir);
-        ir_nops_remove(ir);
+        if (folded) ir_nops_remove(ir);
     }
-    vectors_promote(ir);
-    scalar_replace(ir, scratch.arena);
-    bool changed = true;
+    bool has_slot = false;
+    bool has_copy = false;
+    bool has_vector = false;
+    for (u32 v = 0; v < ir->count; v++) {
+        Ir_Op op = (Ir_Op)ir->ops[v];
+        if (op == IR_SLOT) has_slot = true;
+        else if (op == IR_COPY) has_copy = true;
+        else if (op == IR_VECTOR || op == IR_VECTOR_LOAD || op == IR_VECTOR_STORE || op == IR_VECTOR_VALUE) has_vector = true;
+    }
+    if (has_vector || has_slot) vectors_promote(ir);
+    if (has_slot || has_copy) scalar_replace(ir, scratch.arena);
+    bool changed = ir->block_count > 1 || has_vector || has_slot || has_copy;
     for (u32 round = 0; round < ROUNDS_MOST && changed; round++) {
         changed = fold(ir);
-        if (unreachable_remove(ir, scratch.arena)) changed = true;
-        ir_nops_remove(ir);
-        if (branches_thread(ir)) changed = true;
-        ir_nops_remove(ir);
-        if (convert && branches_fold_tests(ir, scratch.arena)) {
+        bool multi = ir->block_count > 1;
+        if (multi && unreachable_remove(ir, scratch.arena)) changed = true;
+        if (changed) ir_nops_remove(ir);
+        if (multi && branches_thread(ir)) {
+            changed = true;
+            ir_nops_remove(ir);
+        }
+        if (convert && multi && branches_fold_tests(ir, scratch.arena)) {
             unreachable_remove(ir, scratch.arena);
             ir_nops_remove(ir);
             changed = true;
@@ -2379,12 +2401,12 @@ static void optimize_rounds(Ir *ir, bool convert) {
         // If-conversion waits for a round where nothing else changes (or the
         // last two rounds): the threading of a branch on a phi of constants
         // must see the branch first.
-        bool convert_now = convert && (!changed || round + 2 >= ROUNDS_MOST);
+        bool convert_now = convert && multi && (!changed || round + 2 >= ROUNDS_MOST);
         if (convert_now && branches_convert(ir)) changed = true;
-        if (blocks_merge(ir)) changed = true;
-        ir_nops_remove(ir);
+        if (multi && blocks_merge(ir)) changed = true;
+        if (changed) ir_nops_remove(ir);
     }
-    if (unreachable_remove(ir, scratch.arena)) ir_nops_remove(ir);
+    if (ir->block_count > 1 && unreachable_remove(ir, scratch.arena)) ir_nops_remove(ir);
     dead_remove(ir, scratch.arena);
     ir_resolve_operands(ir);
     scratch_end(scratch);
@@ -2403,10 +2425,13 @@ void optimize_fold(Ir *ir) {
     bool changed = true;
     for (u32 round = 0; round < 4 && changed; round++) {
         changed = fold(ir);
-        if (unreachable_remove(ir, scratch.arena)) changed = true;
-        ir_nops_remove(ir);
-        if (blocks_merge(ir)) changed = true;
-        ir_nops_remove(ir);
+        bool multi = ir->block_count > 1;
+        if (multi && unreachable_remove(ir, scratch.arena)) changed = true;
+        if (changed) ir_nops_remove(ir);
+        if (multi && blocks_merge(ir)) {
+            changed = true;
+            ir_nops_remove(ir);
+        }
     }
     dead_remove(ir, scratch.arena);
     ir_resolve_operands(ir);
@@ -3259,22 +3284,30 @@ static bool numbering_equal(Ir *ir, u32 v, u32 w) {
            operand_same(ir, ir->a[v], ir->a[w]) && operand_same(ir, ir->b[v], ir->b[w]) && same_c;
 }
 
-void values_number_with(Ir *ir, Program *program, const Ir_Cfg *cfg, const u8 *pure_loads) {
+bool values_number_with(Ir *ir, Program *program, const Ir_Cfg *cfg, const u8 *pure_loads) {
+    (void)program;
+    bool replaced = false;
     if (cfg != NULL && ir->block_count > 0) {
-        Temp scratch = scratch_begin(&ir->arena, 1);
-        const u8 *pure = pure_loads != NULL ? pure_loads : pure_loads_find(ir, program, scratch.arena);
         // Open addressing of the values that a later one may take; a slot
         // holds the value + 1. Past half full, the numbering stops.
-        u32 capacity = 1024;
+        u32 capacity = 32;
         while (capacity < 2 * ir->count && capacity < NUMBERING_SLOTS_MOST) capacity *= 2;
-        u32 *slots = ARENA_PUSH_ARRAY(scratch.arena, u32, capacity);
+        u32 small_slots[32];
+        Temp scratch = {0};
+        u32 *slots = small_slots;
+        if (capacity <= 32) {
+            memset(small_slots, 0, sizeof(small_slots));
+        } else {
+            scratch = scratch_begin(&ir->arena, 1);
+            slots = ARENA_PUSH_ARRAY(scratch.arena, u32, capacity);
+        }
         u32 used = 0;
         for (u32 i = 0; i < cfg->count; i++) {
             u32 block = cfg->order[i];
             U32_Array *list = &ir->block_instructions[block];
             for (u32 k = 0; k < list->count; k++) {
                 u32 v = list->items[k];
-                if (!numbered_op((Ir_Op)ir->ops[v]) && !pure[v]) continue;
+                if (!numbered_op((Ir_Op)ir->ops[v]) && (pure_loads == NULL || !pure_loads[v])) continue;
                 u32 slot = numbering_hash(ir, v) & (capacity - 1);
                 u32 found = IR_NO_VALUE;
                 bool is_cmp = ir->ops[v] >= IR_EQUAL && ir->ops[v] <= IR_GREATER_EQUAL;
@@ -3286,6 +3319,7 @@ void values_number_with(Ir *ir, Program *program, const Ir_Cfg *cfg, const u8 *p
                 }
                 if (found != IR_NO_VALUE) {
                     replace(ir, v, found);
+                    replaced = true;
                 } else if (used * 2 < capacity) {
                     while (slots[slot] != 0) slot = (slot + 1) & (capacity - 1);
                     slots[slot] = v + 1;
@@ -3293,10 +3327,13 @@ void values_number_with(Ir *ir, Program *program, const Ir_Cfg *cfg, const u8 *p
                 }
             }
         }
-        ir_nops_remove(ir);
-        ir_resolve_operands(ir);
-        scratch_end(scratch);
+        if (replaced) {
+            ir_nops_remove(ir);
+            ir_resolve_operands(ir);
+        }
+        if (capacity > 32) scratch_end(scratch);
     }
+    return replaced;
 }
 
 void values_number(Ir *ir, Program *program) {
@@ -3304,7 +3341,8 @@ void values_number(Ir *ir, Program *program) {
         Temp scratch = scratch_begin(&ir->arena, 1);
         Ir_Cfg cfg;
         ir_cfg_compute(ir, scratch.arena, &cfg);
-        values_number_with(ir, program, &cfg, NULL);
+        u8 *pure_loads = pure_loads_find(ir, program, scratch.arena);
+        values_number_with(ir, program, &cfg, pure_loads);
         scratch_end(scratch);
     }
 }

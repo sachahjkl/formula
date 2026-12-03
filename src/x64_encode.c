@@ -11,16 +11,28 @@ u32 x64_code_offset(Emitter *e) {
 }
 
 void x64_emit(Emitter *e, u8 byte) {
-    u8 *p = arena_push(e->code, 1, 1);
+    u8 *p = arena_push_uninitialized(e->code, 1, 1);
     *p = byte;
 }
 
 void x64_emit_u32(Emitter *e, u32 value) {
-    for (u32 i = 0; i < 4; i++) x64_emit(e, (u8)(value >> (8 * i)));
+    u8 *p = arena_push_uninitialized(e->code, 4, 1);
+    p[0] = (u8)(value);
+    p[1] = (u8)(value >> 8);
+    p[2] = (u8)(value >> 16);
+    p[3] = (u8)(value >> 24);
 }
 
 void x64_emit_u64(Emitter *e, u64 value) {
-    for (u32 i = 0; i < 8; i++) x64_emit(e, (u8)(value >> (8 * i)));
+    u8 *p = arena_push_uninitialized(e->code, 8, 1);
+    p[0] = (u8)(value);
+    p[1] = (u8)(value >> 8);
+    p[2] = (u8)(value >> 16);
+    p[3] = (u8)(value >> 24);
+    p[4] = (u8)(value >> 32);
+    p[5] = (u8)(value >> 40);
+    p[6] = (u8)(value >> 48);
+    p[7] = (u8)(value >> 56);
 }
 
 void x64_write_u32_at(u8 *bytes, u32 value) {
@@ -52,9 +64,18 @@ void x64_memory_operand(Emitter *e, u8 reg, u8 base, i32 displacement) {
 // op r/m64, r64 with two registers.
 // wide: the 64-bit form (REX.W); the 32-bit form zero-extends its result.
 void x64_register_register_sized(Emitter *e, bool wide, u8 opcode, u8 destination, u8 source) {
-    x64_rex(e, wide, source, 0, destination, false);
-    x64_emit(e, opcode);
-    x64_emit(e, (u8)(0xC0 | ((source & 7) << 3) | (destination & 7)));
+    u8 rex = (u8)(0x40 | (wide ? 8 : 0) | ((source >> 3) << 2) | (destination >> 3));
+    u8 modrm = (u8)(0xC0 | ((source & 7) << 3) | (destination & 7));
+    if (rex != 0x40) {
+        u8 *p = arena_push_uninitialized(e->code, 3, 1);
+        p[0] = rex;
+        p[1] = opcode;
+        p[2] = modrm;
+    } else {
+        u8 *p = arena_push_uninitialized(e->code, 2, 1);
+        p[0] = opcode;
+        p[1] = modrm;
+    }
 }
 
 void x64_register_register(Emitter *e, u8 opcode, u8 destination, u8 source) {

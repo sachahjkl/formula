@@ -352,6 +352,8 @@ typedef struct Program {
     U32_Array data_pointers;   // four words each: section, offset, target section, target offset
     U32_Array code_references; // three words each: offset in the code, section, offset
     u64 *global_offsets;       // for each entity of the file in data or rodata: its offset + 1, or 0
+    U32_Array global_placed;   // entities with non-zero global_offsets, for O(placed) reset
+    U32_Array global_variables; // file-level variable entities, for O(globals) reachability seeding
     u32 *string_slots;         // the interned strings of rodata, by hash of their bytes
     u32 string_capacity;
     U32_Array strings;         // two words each: offset in rodata, count of bytes

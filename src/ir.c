@@ -141,7 +141,7 @@ u32 ir_resolve(Ir *ir, u32 value) {
 
 void ir_values_grow(Ir *ir, u32 extra) {
     if (ir->count + extra > ir->capacity) {
-        u32 capacity = ir->capacity == 0 ? 64 : ir->capacity;
+        u32 capacity = ir->capacity == 0 ? 32 : ir->capacity;
         while (capacity < ir->count + extra) capacity *= 2;
         Arena *a = ir->arena;
         u8 *ops = ARENA_PUSH_ARRAY_UNINITIALIZED(a, u8, capacity);
@@ -244,6 +244,14 @@ void ir_nops_remove(Ir *ir) {
 }
 
 void ir_resolve_operands(Ir *ir) {
+    bool any_nop = false;
+    for (u32 v = 0; v < ir->count; v++) {
+        if (ir->ops[v] == IR_NOP) {
+            any_nop = true;
+            break;
+        }
+    }
+    if (!any_nop) return;
     for (u32 v = 0; v < ir->count; v++) {
         const Ir_Op_Info *info = &ir_op_info[ir->ops[v]];
         if (info->a == IR_FIELD_VALUE && ir->a[v] != IR_NO_VALUE) ir->a[v] = ir_resolve(ir, ir->a[v]);

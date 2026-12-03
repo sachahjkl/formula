@@ -9,6 +9,7 @@ typedef struct Job_Batch {
     const u32 *order;
     u32 count;
     u32 threads;       // the workers below this index take jobs
+    u32 stride;        // items claimed per atomic increment to cut contention
     volatile u32 next;
 } Job_Batch;
 
@@ -31,11 +32,21 @@ static volatile u32 job_epoch;
 static volatile u32 job_running;
 
 static void job_loop(Job_Batch *batch, u32 worker) {
-    bool more = worker < batch->threads;
-    while (more) {
-        u32 claimed = system_atomic_add(&batch->next, 1);
-        more = claimed < batch->count;
-        if (more) batch->work(batch->argument, worker, batch->order[claimed]);
+    if (worker < batch->threads) {
+        u32 count = batch->count;
+        u32 stride = batch->stride;
+        const u32 *order = batch->order;
+        for (;;) {
+            u32 start = system_atomic_add(&batch->next, stride);
+            if (start >= count) break;
+            u32 end = start + stride;
+            if (end > count) end = count;
+            if (order != NULL) {
+                for (u32 i = start; i < end; i++) batch->work(batch->argument, worker, order[i]);
+            } else {
+                for (u32 i = start; i < end; i++) batch->work(batch->argument, worker, i);
+            }
+        }
     }
 }
 
@@ -62,10 +73,16 @@ u32 jobs_thread_count(u32 asked) {
 }
 
 void jobs_run(Arena *arena, u32 threads, u64 seed, u32 count, Job_Work *work, void *argument) {
+    if (count == 0) return;
+    if (threads <= 1 && seed == 0) {
+        for (u32 i = 0; i < count; i++) work(argument, 0, i);
+        return;
+    }
     Temp temp = temp_begin(arena);
-    u32 *order = ARENA_PUSH_ARRAY_UNINITIALIZED(arena, u32, count + 1);
-    for (u32 i = 0; i < count; i++) order[i] = i;
+    u32 *order = NULL;
     if (seed != 0) {
+        order = ARENA_PUSH_ARRAY_UNINITIALIZED(arena, u32, count + 1);
+        for (u32 i = 0; i < count; i++) order[i] = i;
         // Fisher and Yates with xorshift: a schedule that a seed repeats.
         u64 state = seed;
         for (u32 i = count; i > 1; i--) {
@@ -78,6 +95,11 @@ void jobs_run(Arena *arena, u32 threads, u64 seed, u32 count, Job_Work *work, vo
             order[j] = held;
         }
     }
+    if (threads <= 1) {
+        for (u32 i = 0; i < count; i++) work(argument, 0, order[i]);
+        temp_end(temp);
+        return;
+    }
     // The workers that the batch lacks start now, and stay.
     while (job_started < threads) {
         Job_Worker *worker = &job_workers[job_started];
@@ -88,7 +110,8 @@ void jobs_run(Arena *arena, u32 threads, u64 seed, u32 count, Job_Work *work, vo
         if (!ready || !system_thread_start(&worker->thread, job_worker_entry, worker, worker->stack + WORKER_STACK_SIZE, &worker->context)) break;
         job_started++;
     }
-    Job_Batch batch = {work, argument, order, count, threads, 0};
+    u32 stride = seed != 0 ? 1 : (count >= threads * 64 ? 16 : (count >= threads * 16 ? 4 : 1));
+    Job_Batch batch = {work, argument, order, count, threads, stride, 0};
     if (job_started > 1) {
         job_batch = &batch;
         system_atomic_add(&job_running, job_started - 1);

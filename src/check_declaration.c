@@ -199,14 +199,18 @@ u32 entity_add(Checker *c, Entity_Kind kind, Text name, u32 node) {
         result = e->count++;
     }
     e->kinds[result] = (u8)kind;
-    e->states[result] = ENTITY_UNRESOLVED;
     e->names[result] = name;
     e->nodes[result] = node;
-    e->value_indexes[result] = 0;
-    e->types[result] = TYPE_INVALID;
-    e->constants[result] = 0;
-    e->flags[result] = 0;
     e->procedures[result] = NO_PROCEDURE;
+    // Fresh arena pages are already zeroed (ENTITY_UNRESOLVED == 0, TYPE_INVALID == 0);
+    // only reset the shared trash slot when speculation overflows.
+    if (result == e->capacity - 1) {
+        e->states[result] = ENTITY_UNRESOLVED;
+        e->value_indexes[result] = 0;
+        e->types[result] = TYPE_INVALID;
+        e->constants[result] = 0;
+        e->flags[result] = 0;
+    }
     return result;
 }
 
@@ -223,9 +227,6 @@ static u32 constant_add(Checker *c, Constant_Kind kind) {
         result = k->count++;
     }
     k->kinds[result] = (u8)kind;
-    k->integers[result] = int128_from_u64(0);
-    k->floats[result] = 0;
-    k->strings[result] = (Text){NULL, 0};
     return result;
 }
 
@@ -260,9 +261,10 @@ u32 constant_string(Checker *c, Text value) {
 }
 
 // A table of names: open addressing; a slot holds an entity + 1.
-bool table_insert(Checker *c, u32 *slots, u32 capacity, u32 entity) {
+static bool table_insert_hashed(Checker *c, u32 *slots, u32 capacity, u32 entity, u32 hash) {
     Text name = c->program->entities.names[entity];
-    u32 slot = text_hash(name) & (capacity - 1);
+    u32 mask = capacity - 1;
+    u32 slot = hash & mask;
     bool result = true;
     bool done = false;
     while (!done) {
@@ -274,14 +276,19 @@ bool table_insert(Checker *c, u32 *slots, u32 capacity, u32 entity) {
             result = false;
             done = true;
         } else {
-            slot = (slot + 1) & (capacity - 1);
+            slot = (slot + 1) & mask;
         }
     }
     return result;
 }
 
-static u32 table_find(Checker *c, u32 *slots, u32 capacity, Text name) {
-    u32 slot = text_hash(name) & (capacity - 1);
+bool table_insert(Checker *c, u32 *slots, u32 capacity, u32 entity) {
+    return table_insert_hashed(c, slots, capacity, entity, text_hash(c->program->entities.names[entity]));
+}
+
+static u32 table_find_hashed(Checker *c, u32 *slots, u32 capacity, Text name, u32 hash) {
+    u32 mask = capacity - 1;
+    u32 slot = hash & mask;
     u32 result = 0;
     bool done = false;
     while (!done) {
@@ -292,10 +299,14 @@ static u32 table_find(Checker *c, u32 *slots, u32 capacity, Text name) {
             result = held;
             done = true;
         } else {
-            slot = (slot + 1) & (capacity - 1);
+            slot = (slot + 1) & mask;
         }
     }
     return result;
+}
+
+static u32 table_find(Checker *c, u32 *slots, u32 capacity, Text name) {
+    return table_find_hashed(c, slots, capacity, name, text_hash(name));
 }
 
 u32 module_lookup(Checker *c, u32 module, Text name) {
@@ -317,11 +328,19 @@ u32 scope_lookup(Checker *c, Text name) {
         u32 entity = c->imports.items[c->file_import_firsts[file] + i];
         if (text_equal(c->program->entities.names[entity], name)) result = entity + 1;
     }
-    // @(private="file"): the table of the file, before its source module.
-    if (result == 0 && c->file_slots[file] != NULL) result = table_find(c, c->file_slots[file], c->file_capacities[file], name);
-    if (result == 0) result = module_lookup(c, c->source->file_modules[file], name);
-    if (result == 0) result = table_find(c, c->universe_slots, c->universe_capacity, name);
-    if (result == 0 && c->source->prelude_module != 0) result = module_lookup(c, c->source->prelude_module, name);
+    if (result == 0) {
+        u32 hash = text_hash(name);
+        u32 module = c->source->file_modules[file];
+        bool unshadowed = !c->file_shadows_universe[file] && !c->module_shadows_universe[module];
+        if (unshadowed) result = table_find_hashed(c, c->universe_slots, c->universe_capacity, name, hash);
+        // @(private="file"): the table of the file, before its source module.
+        if (result == 0 && c->file_slots[file] != NULL) result = table_find_hashed(c, c->file_slots[file], c->file_capacities[file], name, hash);
+        if (result == 0 && c->module_capacities[module] > 0) result = table_find_hashed(c, c->module_slots[module], c->module_capacities[module], name, hash);
+        if (result == 0 && !unshadowed) result = table_find_hashed(c, c->universe_slots, c->universe_capacity, name, hash);
+        if (result == 0 && c->source->prelude_module != 0 && c->module_capacities[c->source->prelude_module] > 0) {
+            result = table_find_hashed(c, c->module_slots[c->source->prelude_module], c->module_capacities[c->source->prelude_module], name, hash);
+        }
+    }
     return result;
 }
 
@@ -649,9 +668,16 @@ u32 check_procedure_type(Checker *c, u32 node) {
     }
     // Check the types first: a field type can be a procedure type, whose
     // own fields must not come between the fields of this one.
-    Temp scratch = scratch_begin(&c->arena, 1);
     u32 parameter_field_count = list_count(s, parameters);
-    u32 *default_constants = parameter_field_count > 0 ? ARENA_PUSH_ARRAY(scratch.arena, u32, parameter_field_count) : NULL;
+    u32 default_buf[16];
+    Temp scratch = {0};
+    u32 *default_constants = NULL;
+    if (parameter_field_count > 16) {
+        scratch = scratch_begin(&c->arena, 1);
+        default_constants = ARENA_PUSH_ARRAY(scratch.arena, u32, parameter_field_count);
+    } else if (parameter_field_count > 0) {
+        default_constants = default_buf;
+    }
     u32 lists[2] = {parameters, results};
     for (u32 l = 0; l < 2; l++) {
         for (u32 i = 0; i < list_count(s, lists[l]); i++) {
@@ -719,7 +745,7 @@ u32 check_procedure_type(Checker *c, u32 node) {
             }
         }
     }
-    scratch_end(scratch);
+    if (parameter_field_count > 16) scratch_end(scratch);
     // The Microsoft convention returns one value: several results have no place there.
     if (call_form == CALL_FORM_WIN64 && counts[1] > 1) error_at(c, node, "a procedure of the form \"win64\" has at most one result");
     u32 result = type_procedure(types, first, counts[0], counts[1], type_flags, call_form);
@@ -1163,14 +1189,7 @@ void resolve_entity(Checker *c, u32 entity) {
         error_at(c, e->nodes[entity], "this declaration depends on itself");
         e->types[entity] = TYPE_INVALID;
         e->states[entity] = ENTITY_RESOLVED;
-    } else if ((e->flags[entity] & ENTITY_GLOBAL) && pointed_records_resolve(c, entity)) {
-        // The record that the procedure type points to resolved it.
     } else {
-        // A declaration of a file is a unit of its own; a local one is a part of its body.
-        bool global = (e->flags[entity] & ENTITY_GLOBAL) != 0;
-        Unit_Save saved = {0};
-        if (global) unit_enter(c, UNIT_ENTITY, entity, 0, &saved);
-        e->states[entity] = ENTITY_RESOLVING;
         u32 declaration = e->nodes[entity];
         u32 declaration_record = s->node_a[declaration];
         u32 flags = record_field(s, declaration_record, 0);
@@ -1178,6 +1197,20 @@ void resolve_entity(Checker *c, u32 entity) {
         u32 values = record_field(s, declaration_record, 3);
         u32 index = e->value_indexes[entity];
         u32 value = index < list_count(s, values) ? list_items(s, values)[index] : 0;
+        bool global = (e->flags[entity] & ENTITY_GLOBAL) != 0;
+        if (global && (flags & DECLARATION_CONSTANT) && value != 0 &&
+            (s->node_kinds[value] == NODE_PROCEDURE_TYPE || s->node_kinds[value] == NODE_TAGGED) &&
+            pointed_records_resolve(c, entity)) {
+            // The record that the procedure type points to resolved it.
+            return;
+        }
+        // A declaration of a file is a unit of its own; a local one is a part of its body.
+        Unit_Save saved = {0};
+        if (global) {
+            if (c->waits_enabled) unit_enter(c, UNIT_ENTITY, entity, 0, &saved);
+            else c->units_checked++;
+        }
+        e->states[entity] = ENTITY_RESOLVING;
         // A local declaration is checked where it stands; this saves the
         // locals of the procedure that asked.
         u32 saved_local_count = c->local_count;
@@ -1313,7 +1346,7 @@ void resolve_entity(Checker *c, u32 entity) {
             c->current_file = saved_file;
         }
         e->states[entity] = ENTITY_RESOLVED;
-        if (global) unit_leave(c, saved);
+        if (global && c->waits_enabled) unit_leave(c, saved);
     }
 }
 
@@ -1335,8 +1368,13 @@ static bool file_insert(Checker *c, u32 file, u32 entity) {
         c->file_slots[file] = slots;
         c->file_capacities[file] = capacity;
     }
-    bool result = table_insert(c, c->file_slots[file], c->file_capacities[file], entity);
-    if (result) c->file_counts[file]++;
+    Text name = c->program->entities.names[entity];
+    u32 hash = text_hash(name);
+    bool result = table_insert_hashed(c, c->file_slots[file], c->file_capacities[file], entity, hash);
+    if (result) {
+        c->file_counts[file]++;
+        if (!c->file_shadows_universe[file] && table_find_hashed(c, c->universe_slots, c->universe_capacity, name, hash) != 0) c->file_shadows_universe[file] = 1;
+    }
     return result;
 }
 
@@ -1350,8 +1388,13 @@ static bool module_insert(Checker *c, u32 module, u32 entity) {
         c->module_slots[module] = slots;
         c->module_capacities[module] = capacity;
     }
-    bool result = table_insert(c, c->module_slots[module], c->module_capacities[module], entity);
-    if (result) c->module_counts[module]++;
+    Text name = c->program->entities.names[entity];
+    u32 hash = text_hash(name);
+    bool result = table_insert_hashed(c, c->module_slots[module], c->module_capacities[module], entity, hash);
+    if (result) {
+        c->module_counts[module]++;
+        if (!c->module_shadows_universe[module] && table_find_hashed(c, c->universe_slots, c->universe_capacity, name, hash) != 0) c->module_shadows_universe[module] = 1;
+    }
     return result;
 }
 
@@ -1390,6 +1433,7 @@ static void file_lists_push(Checker *c, u32 file, u32 list) {
 }
 
 static void file_level_expand(Checker *c, u32 file, u32 list) {
+    if (!c->has_file_expansions) return;
     Source *s = c->source;
     Constants *k = &c->program->constants;
     c->current_file = file;
@@ -1464,7 +1508,7 @@ static void module_scopes_create(Checker *c) {
     Source *s = c->source;
     u32 first = c->module_scope_count;
     for (u32 file = 0; file < s->file_count; file++) {
-        if (s->file_modules[file] >= first) c->module_capacities[s->file_modules[file]] += list_count(s, s->node_a[s->file_roots[file]]) * 4;
+        if (s->file_modules[file] >= first) c->module_capacities[s->file_modules[file]] += list_count(s, s->node_a[s->file_roots[file]]) * 2 + 16;
     }
     for (u32 module = first; module < s->module_count; module++) {
         u32 capacity = 64;
@@ -1480,6 +1524,7 @@ static void module_scopes_create(Checker *c) {
 static u32 declaration_flags(Checker *c, u32 declaration) {
     Source *s = c->source;
     u32 result = 0;
+    if (record_field(s, s->node_a[declaration], 4) == 0) return result;
     u32 private_attribute = declaration_attribute(s, declaration, TEXT("private"));
     if (private_attribute != 0) {
         bool file = s->node_kinds[private_attribute] == NODE_FIELD_VALUE;
@@ -1521,6 +1566,7 @@ static void collect_list(Checker *c, u32 file, u32 declarations) {
                 u32 entity = entity_add(c, (flags & DECLARATION_CONSTANT) ? ENTITY_CONSTANT : ENTITY_VARIABLE, token_text(s, s->node_tokens[name_node]), node);
                 c->program->entities.value_indexes[entity] = n;
                 c->program->entities.flags[entity] |= ENTITY_GLOBAL | attribute_flags;
+                if (!(flags & DECLARATION_CONSTANT)) u32_array_push(c->arena, &c->program->global_variables, entity);
                 c->program->node_entities[name_node] = entity;
                 if (attribute_flags & ENTITY_FILE_PRIVATE) {
                     if (!file_insert(c, file, entity)) error_at(c, name_node, "a declaration of this file has this name already");
@@ -1552,6 +1598,10 @@ static void collect_list(Checker *c, u32 file, u32 declarations) {
             u32_array_push(c->arena, &c->imports, entity);
         } else if (kind == NODE_IF) {
             // A when: its branch is collected once the declarations of all files are.
+            c->has_file_expansions = true;
+        } else if (kind == NODE_EXPRESSION_STATEMENT) {
+            c->has_file_expressions = true;
+            if (is_insert(s, node)) c->has_file_expansions = true;
         }
     }
 }
@@ -1715,7 +1765,7 @@ static void bodies_speculate(Checker *c) {
     u32 total = program->procedure_count;
     Speculation *work = ARENA_PUSH_ARRAY(c->arena, Speculation, 1);
     work->main = c;
-    work->procedures = ARENA_PUSH_ARRAY(c->arena, u32, total + 1);
+    work->procedures = ARENA_PUSH_ARRAY_UNINITIALIZED(c->arena, u32, total + 1);
     u32 count = 0;
     for (u32 p = 0; p < total; p++) {
         bool literal = s->node_kinds[program->procedure_nodes[p]] == NODE_PROCEDURE;
@@ -1726,18 +1776,18 @@ static void bodies_speculate(Checker *c) {
         bool waits = entity != 0 && e->states[entity] == ENTITY_WAITING;
         if (!c->procedure_done[p] && !program->procedure_imports[p] && !is_asm && program->procedure_snapshots[p] == NULL && literal && !waits) work->procedures[count++] = p;
     }
-    work->entity_starts = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
-    work->entity_limits = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
-    work->entity_ends = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
-    work->constant_starts = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
-    work->constant_limits = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
-    work->constant_ends = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
-    work->call_workers = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
-    work->call_firsts = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
-    work->call_ends = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
-    work->failed = ARENA_PUSH_ARRAY(c->arena, bool, count + 1);
-    work->type_firsts = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
-    work->type_ends = ARENA_PUSH_ARRAY(c->arena, u32, count + 1);
+    work->entity_starts = ARENA_PUSH_ARRAY_UNINITIALIZED(c->arena, u32, count + 1);
+    work->entity_limits = ARENA_PUSH_ARRAY_UNINITIALIZED(c->arena, u32, count + 1);
+    work->entity_ends = ARENA_PUSH_ARRAY_UNINITIALIZED(c->arena, u32, count + 1);
+    work->constant_starts = ARENA_PUSH_ARRAY_UNINITIALIZED(c->arena, u32, count + 1);
+    work->constant_limits = ARENA_PUSH_ARRAY_UNINITIALIZED(c->arena, u32, count + 1);
+    work->constant_ends = ARENA_PUSH_ARRAY_UNINITIALIZED(c->arena, u32, count + 1);
+    work->call_workers = ARENA_PUSH_ARRAY_UNINITIALIZED(c->arena, u32, count + 1);
+    work->call_firsts = ARENA_PUSH_ARRAY_UNINITIALIZED(c->arena, u32, count + 1);
+    work->call_ends = ARENA_PUSH_ARRAY_UNINITIALIZED(c->arena, u32, count + 1);
+    work->failed = ARENA_PUSH_ARRAY_UNINITIALIZED(c->arena, bool, count + 1);
+    work->type_firsts = ARENA_PUSH_ARRAY_UNINITIALIZED(c->arena, u32, count + 1);
+    work->type_ends = ARENA_PUSH_ARRAY_UNINITIALIZED(c->arena, u32, count + 1);
     // The ranges, in the order of the procedures, from the ends of the arrays.
     u64 entity_at = e->count;
     u64 constant_at = k->count;
@@ -1745,10 +1795,10 @@ static void bodies_speculate(Checker *c) {
         u32 p = work->procedures[i];
         u32 nodes = program->procedure_nodes[p] - procedure_first_node(c, p) + 1;
         work->entity_starts[i] = (u32)entity_at;
-        entity_at += (u64)nodes / SPECULATION_NODES_PER_ENTITY + 8;
+        entity_at += (u64)nodes / SPECULATION_NODES_PER_ENTITY + 4;
         work->entity_limits[i] = (u32)entity_at;
         work->constant_starts[i] = (u32)constant_at;
-        constant_at += (u64)nodes / SPECULATION_NODES_PER_CONSTANT + 8;
+        constant_at += (u64)nodes / SPECULATION_NODES_PER_CONSTANT + 2;
         work->constant_limits[i] = (u32)constant_at;
     }
     bool room = entity_at < e->capacity - 1 && constant_at < k->capacity - 1;
@@ -1776,7 +1826,7 @@ static void bodies_speculate(Checker *c) {
             p->field_limit = p->field_next + field_share;
             p->capacity = 4096;
             p->slots = ARENA_PUSH_ARRAY(c->arena, u32, p->capacity);
-            p->used = ARENA_PUSH_ARRAY(c->arena, u32, p->capacity);
+            p->used = ARENA_PUSH_ARRAY_UNINITIALIZED(c->arena, u32, p->capacity);
         }
         u32 region_end = region_base + type_share * threads;
         types->frozen = true;
@@ -1785,20 +1835,24 @@ static void bodies_speculate(Checker *c) {
         types_pending_select(NULL);
         e->count = (u32)entity_at;
         k->count = (u32)constant_at;
-        // The pending types of the bodies that passed, in the order of the
-        // procedures: into the shared table, then their indices rewritten.
-        u32 *map = ARENA_PUSH_ARRAY_UNINITIALIZED(c->arena, u32, region_end - region_base + 1);
-        u8 *rewritten = ARENA_PUSH_ARRAY(c->arena, u8, (u32)(constant_at - work->constant_starts[0]) + 1);
+        // Join pending types and context calls in one pass in procedure order.
+        u32 *map = NULL;
+        u8 *rewritten = NULL;
         for (u32 i = 0; i < count; i++) {
-            if (work->failed[i] || work->type_ends[i] == work->type_firsts[i]) continue;
-            types_pending_join(types, work->type_firsts[i], work->type_ends[i], map, region_base, region_end);
-            pending_rewrite(c, work, i, map, region_base, region_end, rewritten);
-        }
-        // The context calls of the bodies that passed, in the order of the procedures.
-        for (u32 i = 0; i < count; i++) {
-            if (!work->failed[i]) c->units_checked++;
-            U32_Array *calls = &work->calls[work->call_workers[i]];
-            for (u32 j = work->call_firsts[i]; j < work->call_ends[i]; j++) u32_array_push(c->arena, &program->context_calls, calls->items[j]);
+            if (work->failed[i]) continue;
+            c->units_checked++;
+            if (work->type_ends[i] != work->type_firsts[i]) {
+                if (map == NULL) {
+                    map = ARENA_PUSH_ARRAY_UNINITIALIZED(c->arena, u32, region_end - region_base + 1);
+                    rewritten = ARENA_PUSH_ARRAY(c->arena, u8, (u32)(constant_at - work->constant_starts[0]) + 1);
+                }
+                types_pending_join(types, work->type_firsts[i], work->type_ends[i], map, region_base, region_end);
+                pending_rewrite(c, work, i, map, region_base, region_end, rewritten);
+            }
+            if (work->call_firsts[i] != work->call_ends[i]) {
+                U32_Array *calls = &work->calls[work->call_workers[i]];
+                for (u32 j = work->call_firsts[i]; j < work->call_ends[i]; j++) u32_array_push(c->arena, &program->context_calls, calls->items[j]);
+            }
         }
     }
 }
@@ -1819,7 +1873,7 @@ static void units_check(Checker *c, bool speculate) {
     // ones of the new lists.
     for (u32 i = 0; i + 1 < c->statement_rechecks.count; i += 2) check_statement_unit(c, c->statement_rechecks.items[i], c->statement_rechecks.items[i + 1]);
     c->statement_rechecks.count = 0;
-    for (u32 at = c->file_list_done; at < c->file_lists.count; at += 2) {
+    for (u32 at = c->file_list_done; c->has_file_expressions && at < c->file_lists.count; at += 2) {
         u32 file = c->file_lists.items[at];
         u32 declarations = c->file_lists.items[at + 1];
         for (u32 i = 0; i < list_count(s, declarations); i++) {
@@ -1950,6 +2004,8 @@ Checker *check_begin(Arena *arena, Program *program, bool waits) {
     c->file_capacities = ARENA_PUSH_ARRAY(arena, u32, FILE_MOST);
     c->file_counts = ARENA_PUSH_ARRAY(arena, u32, FILE_MOST);
     c->module_counts = ARENA_PUSH_ARRAY(arena, u32, MODULE_MOST);
+    c->module_shadows_universe = ARENA_PUSH_ARRAY(arena, u8, MODULE_MOST);
+    c->file_shadows_universe = ARENA_PUSH_ARRAY(arena, u8, FILE_MOST);
     module_scopes_create(c);
     c->universe_capacity = 128;
     c->universe_slots = ARENA_PUSH_ARRAY(arena, u32, c->universe_capacity);

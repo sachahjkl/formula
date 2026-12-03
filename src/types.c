@@ -53,8 +53,9 @@ bool types_create(Types *types, Arena *arena, u32 node_count) {
     types->field_flags = ARENA_PUSH_ARRAY(arena, u32, FIELDS_CAPACITY);
     types->field_values = ARENA_PUSH_ARRAY(arena, Int128, FIELDS_CAPACITY);
     types->field_nodes = ARENA_PUSH_ARRAY(arena, u32, FIELDS_CAPACITY);
-    types->intern_capacity = 64;
-    while (types->intern_capacity < TYPES_CAPACITY * 2) types->intern_capacity *= 2;
+    // Start the shape intern table small (L1-hot) and double on demand instead
+    // of reserving 2*TYPES_CAPACITY upfront, since most programs intern few types.
+    types->intern_capacity = 1024;
     types->intern_slots = ARENA_PUSH_ARRAY(arena, u32, types->intern_capacity);
     // The field 0 is "no field".
     types->field_count = 1;
@@ -99,26 +100,39 @@ static u64 align_forward(u64 value, u64 align) {
     return (value + align - 1) & ~(align - 1);
 }
 
-// The hash of a structural shape. FNV-1a over the words of the shape.
+static u32 hash_mix32(u32 h, u32 v) {
+    h ^= v;
+    h *= 0x9E3779B1u;
+    h ^= h >> 16;
+    return h;
+}
+
+// The hash of a structural shape: word-level mixing over the shape fields.
 static u32 shape_hash(Types *types, Type_Kind kind, u32 element, u64 count, u32 base, u32 first, u32 field_count, u32 result_count, u16 flags, u8 call_form) {
-    u64 words[8] = {kind, element, count, base, field_count, result_count, flags, call_form};
     u32 hash = 2166136261u;
-    for (u32 i = 0; i < 8; i++) {
-        for (u32 b = 0; b < 8; b++) hash = (hash ^ (u8)(words[i] >> (8 * b))) * 16777619u;
-    }
+    hash = hash_mix32(hash, (u32)kind | ((u32)call_form << 8) | ((u32)flags << 16));
+    hash = hash_mix32(hash, element);
+    hash = hash_mix32(hash, (u32)count);
+    hash = hash_mix32(hash, (u32)(count >> 32));
+    hash = hash_mix32(hash, base);
+    hash = hash_mix32(hash, field_count | (result_count << 16));
     // The names and the default values are a part of the shape: a body reads
     // its parameters by these names, and a call takes these defaults.
-    for (u32 i = 0; i < field_count + result_count; i++) {
-        u32 t = types->field_types[first + i];
-        u32 f = types->field_flags[first + i];
-        u32 n = types->field_nodes[first + i];
-        u64 v = types->field_values[first + i].low;
-        Text name = types->field_names[first + i];
-        for (u32 b = 0; b < 4; b++) hash = (hash ^ (u8)(t >> (8 * b))) * 16777619u;
-        for (u32 b = 0; b < 4; b++) hash = (hash ^ (u8)(f >> (8 * b))) * 16777619u;
-        for (u32 b = 0; b < 4; b++) hash = (hash ^ (u8)(n >> (8 * b))) * 16777619u;
-        for (u32 b = 0; b < 8; b++) hash = (hash ^ (u8)(v >> (8 * b))) * 16777619u;
-        for (u64 b = 0; b < name.count; b++) hash = (hash ^ name.bytes[b]) * 16777619u;
+    u32 total_fields = field_count + result_count;
+    for (u32 i = 0; i < total_fields; i++) {
+        u32 idx = first + i;
+        hash = hash_mix32(hash, types->field_types[idx]);
+        u32 f = types->field_flags[idx];
+        u32 n = types->field_nodes[idx];
+        u64 v = types->field_values[idx].low;
+        if (f != 0) hash = hash_mix32(hash, f);
+        if (n != 0) hash = hash_mix32(hash, n);
+        if (v != 0) {
+            hash = hash_mix32(hash, (u32)v);
+            hash = hash_mix32(hash, (u32)(v >> 32));
+        }
+        Text name = types->field_names[idx];
+        if (name.count > 0) hash = hash_mix32(hash, text_hash(name));
     }
     return hash;
 }
@@ -207,16 +221,36 @@ static u32 pending_intern(Types *types, u32 hash, Type_Kind kind, u32 element, u
     return result;
 }
 
+static void intern_grow(Types *types) {
+    u32 old_cap = types->intern_capacity;
+    if (old_cap >= (1u << 29)) fault_stop(__FILE__, __LINE__, "the interned types passed their bound");
+    u32 new_cap = old_cap * 2;
+    u32 *old_slots = types->intern_slots;
+    u32 *new_slots = ARENA_PUSH_ARRAY(types->arena, u32, new_cap);
+    u32 mask = new_cap - 1;
+    for (u32 i = 0; i < old_cap; i++) {
+        u32 t = old_slots[i];
+        if (t == 0) continue;
+        u32 h = shape_hash(types, (Type_Kind)types->kinds[t], types->elements[t], types->counts[t], types->bases[t],
+                           types->field_firsts[t], types->field_counts[t], types->result_counts[t], types->flags[t], types->call_forms[t]);
+        u32 s = h & mask;
+        while (new_slots[s] != 0) s = (s + 1) & mask;
+        new_slots[s] = t;
+    }
+    types->intern_slots = new_slots;
+    types->intern_capacity = new_cap;
+}
+
 static u32 shape_intern(Types *types, Type_Kind kind, u32 element, u64 count, u32 base, u32 first, u32 field_count, u32 result_count, u16 flags, u8 call_form, bool *created) {
-    if (types->intern_count * 2 >= types->intern_capacity) fault_stop(__FILE__, __LINE__, "the interned types passed their bound");
+    if (!types->frozen && types->intern_count * 2 >= types->intern_capacity) intern_grow(types);
     u32 mask = types->intern_capacity - 1;
-    u32 slot = shape_hash(types, kind, element, count, base, first, field_count, result_count, flags, call_form) & mask;
+    u32 hash = shape_hash(types, kind, element, count, base, first, field_count, result_count, flags, call_form);
+    u32 slot = hash & mask;
     u32 result = 0;
     *created = false;
     while (result == 0) {
         u32 held = types->intern_slots[slot];
         if (held == 0 && types->frozen) {
-            u32 hash = shape_hash(types, kind, element, count, base, first, field_count, result_count, flags, call_form);
             result = pending_intern(types, hash, kind, element, count, base, first, field_count, result_count, flags, call_form, created);
             break;
         } else if (held == 0) {

@@ -29,9 +29,9 @@ void ir_cfg_compute(Ir *ir, Arena *arena, Ir_Cfg *out) {
     u32 block_words = (blocks + 63) / 64;
     if (block_words == 0) block_words = 1;
     out->block_count = blocks;
-    out->order = ARENA_PUSH_ARRAY(arena, u32, blocks + 1);
-    out->rpo = ARENA_PUSH_ARRAY(arena, u32, blocks + 1);
-    out->idom = ARENA_PUSH_ARRAY(arena, u32, blocks + 1);
+    out->order = ARENA_PUSH_ARRAY_UNINITIALIZED(arena, u32, blocks + 1);
+    out->rpo = ARENA_PUSH_ARRAY_UNINITIALIZED(arena, u32, blocks + 1);
+    out->idom = ARENA_PUSH_ARRAY_UNINITIALIZED(arena, u32, blocks + 1);
     out->count = 0;
     out->loop_count = 0;
     out->loop_headers = NULL;
@@ -41,17 +41,27 @@ void ir_cfg_compute(Ir *ir, Arena *arena, Ir_Cfg *out) {
     out->block_words = block_words;
     out->block_depths = ARENA_PUSH_ARRAY(arena, u32, blocks + 1);
     out->block_cyclic = ARENA_PUSH_ARRAY(arena, u8, blocks + 1);
+    if (blocks == 1) {
+        u32 targets[2];
+        if (ir_successors(ir, 0, targets) == 0) {
+            out->order[0] = 0;
+            out->rpo[0] = 0;
+            out->idom[0] = 0;
+            out->count = 1;
+            return;
+        }
+    }
     for (u32 b = 0; b < blocks; b++) {
         out->rpo[b] = IR_NO_VALUE;
         out->idom[b] = IR_NO_VALUE;
     }
     if (blocks > 0) {
         Temp scratch = scratch_begin(&arena, 1);
-        u32 *post = ARENA_PUSH_ARRAY(scratch.arena, u32, blocks + 1);
+        u32 *post = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, blocks + 1);
         u32 post_count = 0;
         u8 *seen = ARENA_PUSH_ARRAY(scratch.arena, u8, blocks + 1);
-        u32 *stack = ARENA_PUSH_ARRAY(scratch.arena, u32, blocks + 1);
-        u8 *step = ARENA_PUSH_ARRAY(scratch.arena, u8, blocks + 1);
+        u32 *stack = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, blocks + 1);
+        u8 *step = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u8, blocks + 1);
         u32 depth = 0;
         seen[0] = 1;
         stack[depth] = 0;
