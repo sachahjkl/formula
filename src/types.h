@@ -120,7 +120,18 @@ typedef struct Types {
     // speculation of its thread and gives the last type or the last fields,
     // which nothing reads.
     bool frozen;
+    // True when TARGET_OS is Windows, so CALL_FORM_C uses Win64 ABI rules.
+    bool target_windows;
 } Types;
+
+static inline bool type_call_is_win64(const Types *types, u32 procedure_type) {
+    u8 form = types->call_forms[procedure_type];
+    return form == CALL_FORM_WIN64 || (form == CALL_FORM_C && types->target_windows);
+}
+
+static inline bool type_call_is_sysv_c(const Types *types, u32 procedure_type) {
+    return types->call_forms[procedure_type] == CALL_FORM_C && !types->target_windows;
+}
 
 // The structural types that a speculative check makes on a thread
 // (src/md/infrastructure/units.md, layer 1): ranges of the arrays of the

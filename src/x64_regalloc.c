@@ -1097,20 +1097,34 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
     if (g->release && g->current_procedure != NO_PROCEDURE && g->program != NULL) {
         Types *types = &g->program->types;
         u32 proc_type = g->program->procedure_types[g->current_procedure];
-        u32 shift = results_in_memory(types, proc_type) ? 1 : 0;
-        param_total = types->field_counts[proc_type] + shift;
-        param_arrivals = ARENA_PUSH_ARRAY(scratch.arena, u8, param_total + 1);
-        u32 integer_next = 0;
-        u32 float_next = 0;
-        for (u32 pi = 0; pi < param_total; pi++) {
-            bool pfloat = pi >= shift && types->kinds[types->field_types[types->field_firsts[proc_type] + pi - shift]] == KIND_FLOAT;
-            param_arrivals[pi] = NO_REGISTER;
-            if (abi->positional_args) {
-                if (pi < abi->int_arg_count) param_arrivals[pi] = pfloat ? (u8)(XMM0 + pi) : abi->int_args[pi];
-            } else if (pfloat) {
-                if (float_next < abi->float_arg_count) param_arrivals[pi] = (u8)(XMM0 + float_next++);
-            } else if (integer_next < abi->int_arg_count) {
-                param_arrivals[pi] = abi->int_args[integer_next++];
+        if (type_call_is_sysv_c(types, proc_type)) {
+            u32 max_args = types->field_counts[proc_type] * 2 + 2;
+            Sysv_Arg *args = ARENA_PUSH_ARRAY(scratch.arena, Sysv_Arg, max_args);
+            param_total = sysv_plan_call(types, proc_type, NULL, args, NULL);
+            param_arrivals = ARENA_PUSH_ARRAY(scratch.arena, u8, param_total + 1);
+            for (u32 pi = 0; pi < param_total; pi++) {
+                if (args[pi].kind == SYSV_ARG_REG) {
+                    param_arrivals[pi] = args[pi].reg_class == SYSV_SSE ? (u8)(XMM0 + args[pi].reg_index) : abi->int_args[args[pi].reg_index];
+                } else {
+                    param_arrivals[pi] = NO_REGISTER;
+                }
+            }
+        } else {
+            u32 shift = results_in_memory(types, proc_type) ? 1 : 0;
+            param_total = types->field_counts[proc_type] + shift;
+            param_arrivals = ARENA_PUSH_ARRAY(scratch.arena, u8, param_total + 1);
+            u32 integer_next = 0;
+            u32 float_next = 0;
+            for (u32 pi = 0; pi < param_total; pi++) {
+                bool pfloat = pi >= shift && types->kinds[types->field_types[types->field_firsts[proc_type] + pi - shift]] == KIND_FLOAT;
+                param_arrivals[pi] = NO_REGISTER;
+                if (abi->positional_args) {
+                    if (pi < abi->int_arg_count) param_arrivals[pi] = pfloat ? (u8)(XMM0 + pi) : abi->int_args[pi];
+                } else if (pfloat) {
+                    if (float_next < abi->float_arg_count) param_arrivals[pi] = (u8)(XMM0 + float_next++);
+                } else if (integer_next < abi->int_arg_count) {
+                    param_arrivals[pi] = abi->int_args[integer_next++];
+                }
             }
         }
     }

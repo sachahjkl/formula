@@ -3124,9 +3124,11 @@ static bool argument_in_memory(Ir *ir, Program *program, u32 call, u32 place) {
     if (ir->ops[call] == IR_CALL && !program->procedure_imports[ir->a[call]]) {
         Types *types = &program->types;
         u32 type = program->procedure_types[ir->a[call]];
-        u32 shift = results_in_memory(types, type) ? 1 : 0;
-        u32 index = place - shift;
-        if (place >= shift && index < types->field_counts[type]) result = type_in_memory(types, types->field_types[types->field_firsts[type] + index]);
+        if (!type_call_is_sysv_c(types, type) && !type_call_is_win64(types, type)) {
+            u32 shift = results_in_memory(types, type) ? 1 : 0;
+            u32 index = place - shift;
+            if (place >= shift && index < types->field_counts[type]) result = type_in_memory(types, types->field_types[types->field_firsts[type] + index]);
+        }
     }
     return result;
 }

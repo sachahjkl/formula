@@ -168,8 +168,8 @@ typedef enum Atomic_Kind {
 
 // The flags in b2 of IR_PARAMETER, IR_LOAD, IR_STORE and IR_COPY.
 enum { PARAMETER_IN_MEMORY = 1, LOAD_VOLATILE = 1, STORE_VOLATILE = 1, COPY_VOLATILE = 1, ADDRESS_SCALE_SHIFT = 1 };
-// The flag in b2 of IR_CALL and IR_CALL_INDIRECT: the Microsoft x64 convention.
-enum { CALL_WIN64 = 1 };
+// The flags in b2 of IR_CALL and IR_CALL_INDIRECT.
+enum { CALL_WIN64 = 1, CALL_SYSV_C = 2 };
 
 // The orders of Atomic_Memory_Order, as their values.
 enum { ORDER_RELAXED = 0, ORDER_CONSUME, ORDER_ACQUIRE, ORDER_RELEASE, ORDER_ACQUIRE_RELEASE, ORDER_SEQUENTIAL };
@@ -304,6 +304,54 @@ bool results_in_memory(Types *types, u32 procedure_type);
 // IR_VOID for any other type.
 Ir_Type win64_register_type(Types *types, u32 type);
 u64 results_layout(Types *types, u32 procedure_type, u64 *offsets, u32 *align);
+
+// AMD64 System V ABI eightbyte classification for `proc "c"` on non-Windows targets.
+typedef enum Sysv_Class {
+    SYSV_NO_CLASS = 0,
+    SYSV_INTEGER = 1,
+    SYSV_SSE = 2,
+    SYSV_MEMORY = 3,
+} Sysv_Class;
+
+enum { SYSV_COUNT_MEMORY = 0xFF };
+
+typedef struct Sysv_Type {
+    u8 classes[2]; // Sysv_Class per eightbyte
+    u8 sizes[2];   // byte width of each eightbyte (1..8)
+    u8 count;      // 0 = empty/void, 1 or 2 = register eightbytes, SYSV_COUNT_MEMORY = memory
+} Sysv_Type;
+
+typedef enum Sysv_Arg_Kind {
+    SYSV_ARG_REG = 0,          // GP (reg_class=SYSV_INTEGER, reg_index=0..5) or XMM (SYSV_SSE, 0..7)
+    SYSV_ARG_STACK_SCALAR = 1, // 8-byte scalar slot at stack_offset
+    SYSV_ARG_STACK_MEMORY = 2, // by-value aggregate of byte_size bytes at stack_offset (IR arg is address)
+} Sysv_Arg_Kind;
+
+typedef struct Sysv_Arg {
+    u8 kind;
+    u8 reg_class;
+    u8 reg_index;
+    u32 stack_offset;
+    u32 byte_size;
+} Sysv_Arg;
+
+typedef enum Sysv_Param_Kind {
+    SYSV_PARAM_SCALAR = 0,
+    SYSV_PARAM_REG_AGGREGATE = 1,
+    SYSV_PARAM_MEMORY = 2,
+    SYSV_PARAM_EMPTY = 3,
+} Sysv_Param_Kind;
+
+typedef struct Sysv_Param {
+    u32 ir_first;
+    u8 ir_count;
+    u8 kind;
+    Sysv_Type info;
+} Sysv_Param;
+
+Sysv_Type sysv_classify_type(Types *types, u32 type);
+Ir_Type sysv_eightbyte_ir_type(u8 cls, u8 size);
+u32 sysv_plan_call(Types *types, u32 procedure_type, Sysv_Param *params, Sysv_Arg *args, u32 *stack_bytes_out);
 
 // Lowers one procedure into the IR, in the arena.
 // The data that the lowering of one procedure makes on a thread of the

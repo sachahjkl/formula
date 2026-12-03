@@ -1696,8 +1696,22 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         break;
     }
     case IR_RESULT: {
-        static const u8 result_registers[4] = {RAX, RDX, RCX, R10};
-        x64_store_value(g, v, result_registers[ir->b[v]]);
+        u32 call_v = ir->a[v];
+        u32 idx = ir->b[v];
+        bool is_call_op = ir->ops[call_v] == IR_CALL || ir->ops[call_v] == IR_CALL_INDIRECT;
+        bool is_sysv_c = is_call_op && (ir->b2[call_v] & CALL_SYSV_C) != 0;
+        if (ir_type_is_float(type)) {
+            u8 xmm = ir_type_is_float((Ir_Type)ir->types[call_v]) ? 1 : 0;
+            x64_store_float(g, v, xmm);
+        } else if (idx == 1 && is_call_op && ir_type_is_float((Ir_Type)ir->types[call_v])) {
+            if (is_sysv_c) x64_canonical(e, RAX, type);
+            x64_store_value(g, v, RAX);
+        } else {
+            static const u8 result_registers[4] = {RAX, RDX, RCX, R10};
+            u8 reg = result_registers[idx];
+            if (is_sysv_c) x64_canonical(e, reg, type);
+            x64_store_value(g, v, reg);
+        }
         break;
     }
     case IR_JUMP: {
@@ -1774,13 +1788,17 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         if (count > 4) fault_stop(__FILE__, __LINE__, "more than 4 results come with the stack results");
         Move moves[4];
         u32 move_count = 0;
+        u32 int_index = 0;
+        u32 float_index = 0;
         for (u32 i = 0; i < count; i++) {
             u32 value = ir->extra.items[list + 1 + i];
             if (ir_type_is_float((Ir_Type)ir->types[value])) {
-                x64_load_float(g, 0, value);
+                // XMM0 and XMM1 are scratch registers never allocated by regalloc,
+                // so loading float results directly cannot clobber another return operand.
+                x64_load_float(g, (u8)float_index++, value);
                 continue;
             }
-            moves[move_count].destination = (Location){result_registers[i], 0};
+            moves[move_count].destination = (Location){result_registers[int_index++], 0};
             moves[move_count].value = value;
             moves[move_count].from_reg = NO_REGISTER;
             move_count++;
@@ -2170,7 +2188,7 @@ static void generate_job(void *argument, u32 worker, u32 index) {
         generator.arena = scratch.arena;
         generator.e = e;
         generator.keeps_context = program->procedure_context_uses[procedure] != 0 || program->procedure_context_pushes[procedure] != 0;
-        generator.win64 = program->types.call_forms[program->procedure_types[procedure]] == CALL_FORM_WIN64;
+        generator.win64 = type_call_is_win64(&program->types, program->procedure_types[procedure]);
         generator.release = program->source.options != NULL && program->source.options->release;
         generate_procedure(&generator, procedure);
     }
@@ -2324,7 +2342,7 @@ void x64_generate_jit_ir(Arena *arena, Program *program, Ir *ir, u32 procedure, 
     // Always preserve r15 as Formula's context pointer during --impure #run,
     // because whole-program check_context has not run yet during typecheck.
     generator.keeps_context = true;
-    generator.win64 = procedure != NO_PROCEDURE && program->types.call_forms[program->procedure_types[procedure]] == CALL_FORM_WIN64;
+    generator.win64 = procedure != NO_PROCEDURE && type_call_is_win64(&program->types, program->procedure_types[procedure]);
     generator.release = false;
     generator.host_trampoline = host_trampoline;
     generator.host_interpreter = host_interpreter;

@@ -1893,6 +1893,7 @@ Checker *check_begin(Arena *arena, Program *program, bool waits) {
     u32 CONSTANT_CAPACITY = room * 4 + 256;
     u32 PROCEDURE_CAPACITY = room + 16;
     types_create(&program->types, arena, room);
+    program->types.target_windows = text_equal(target_system(&program->source), TEXT("Windows"));
     Entities *e = &program->entities;
     e->capacity = ENTITY_CAPACITY;
     e->kinds = ARENA_PUSH_ARRAY(arena, u8, ENTITY_CAPACITY);

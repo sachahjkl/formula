@@ -548,63 +548,81 @@ void x64_call_win64(Generator *g, u32 v) {
     }
 }
 
-void x64_call_sysv(Generator *g, u32 v) {
+static void x64_call_sysv_c(Generator *g, u32 v) {
     const X64_Abi *abi = x64_abi_get(false);
     Ir *ir = g->ir;
     Emitter *e = g->e;
+    Types *types = &g->program->types;
     Ir_Op op = (Ir_Op)ir->ops[v];
     Ir_Type type = (Ir_Type)ir->types[v];
+    u32 callee_type = (u32)ir->constants[v];
     u32 list = ir->c[v];
     u32 count = ir->extra.items[list];
-    u32 integer_count = 0;
-    u32 float_count = 0;
-    for (u32 i = 0; i < count; i++) {
-        if (ir_type_is_float((Ir_Type)ir->types[ir->extra.items[list + 1 + i]])) float_count++;
-        else integer_count++;
-    }
-    if (float_count > abi->float_arg_count) fault_stop(__FILE__, __LINE__, "more than 8 float arguments come with the stack floats");
-    u32 stack_words = integer_count > abi->int_arg_count ? integer_count - abi->int_arg_count : 0;
-    u32 stack_bytes = (stack_words * 8 + 15) & ~(u32)15;
+
+    Temp scratch = scratch_begin(&g->arena, 1);
+    u32 max_args = types->field_counts[callee_type] * 2 + 2;
+    Sysv_Arg *args = ARENA_PUSH_ARRAY(scratch.arena, Sysv_Arg, max_args);
+    u32 stack_bytes = 0;
+    u32 planned = sysv_plan_call(types, callee_type, NULL, args, &stack_bytes);
+    ASSERT(planned == count);
+
     if (stack_bytes > 0) {
         x64_rex(e, true, 0, 0, RSP, false);
         x64_emit(e, 0x81);
         x64_emit(e, (u8)(0xE8 | (RSP & 7)));
         x64_emit_u32(e, stack_bytes);
-        u32 seen = 0;
-        u32 word = 0;
         for (u32 i = 0; i < count; i++) {
             u32 argument = ir->extra.items[list + 1 + i];
-            if (ir_type_is_float((Ir_Type)ir->types[argument])) continue;
-            if (seen++ < abi->int_arg_count) continue;
-            x64_load_value(g, R11, argument);
-            x64_memory_move(e, false, 8, R11, RSP, (i32)(8 * word++));
+            if (args[i].kind == SYSV_ARG_STACK_SCALAR) {
+                i32 place = (i32)args[i].stack_offset;
+                if (ir_type_is_float((Ir_Type)ir->types[argument])) {
+                    x64_load_float(g, 0, argument);
+                    x64_sse_memory_at(e, ir->types[argument] == IR_F32 ? 0xF3 : 0xF2, 0x11, 0, RSP, place);
+                } else {
+                    x64_load_value(g, R11, argument);
+                    x64_memory_move(e, false, 8, R11, RSP, place);
+                }
+            } else if (args[i].kind == SYSV_ARG_STACK_MEMORY) {
+                // Load source address into rcx before setting dest [rsp + offset] in rax.
+                x64_load_value(g, RCX, argument);
+                x64_rex(e, true, RAX, 0, RSP, false);
+                x64_emit(e, 0x8D);
+                x64_memory_operand(e, RAX, RSP, (i32)args[i].stack_offset);
+                g->rax_value = IR_NO_VALUE;
+                x64_copy_bytes(e, args[i].byte_size, false);
+            }
         }
     }
-    // The floats first: their loads use r11, which the moves below may hold.
-    u32 xmm = 0;
+
+    // Load XMM argument registers first: x64_load_float uses r11 as scratch.
+    u32 xmm_used = 0;
     for (u32 i = 0; i < count; i++) {
-        u32 argument = ir->extra.items[list + 1 + i];
-        if (ir_type_is_float((Ir_Type)ir->types[argument])) x64_load_float(g, (u8)xmm++, argument);
+        if (args[i].kind == SYSV_ARG_REG && args[i].reg_class == SYSV_SSE) {
+            x64_load_float(g, args[i].reg_index, ir->extra.items[list + 1 + i]);
+            if ((u32)args[i].reg_index + 1 > xmm_used) xmm_used = (u32)args[i].reg_index + 1;
+        }
     }
+
     Move moves[7];
     u32 move_count = 0;
-    u32 integer_index = 0;
-    for (u32 i = 0; i < count && integer_index < abi->int_arg_count; i++) {
-        u32 argument = ir->extra.items[list + 1 + i];
-        if (ir_type_is_float((Ir_Type)ir->types[argument])) continue;
-        moves[move_count].destination = (Location){abi->int_args[integer_index++], 0};
-        moves[move_count].value = argument;
-        moves[move_count].from_reg = NO_REGISTER;
-        move_count++;
+    for (u32 i = 0; i < count; i++) {
+        if (args[i].kind == SYSV_ARG_REG && args[i].reg_class == SYSV_INTEGER) {
+            moves[move_count].destination = (Location){abi->int_args[args[i].reg_index], 0};
+            moves[move_count].value = ir->extra.items[list + 1 + i];
+            moves[move_count].from_reg = NO_REGISTER;
+            move_count++;
+        }
     }
     if (op == IR_CALL_INDIRECT) {
-        // The address of the procedure goes to r10 with the arguments, so no move breaks it.
         moves[move_count].destination = (Location){R10, 0};
         moves[move_count].value = ir->a[v];
         moves[move_count].from_reg = NO_REGISTER;
         move_count++;
     }
     x64_parallel_move(g, moves, move_count);
+    // SysV ABI: al carries the number of vector registers used (for variadic C callees).
+    x64_move_constant(e, RAX, (i64)xmm_used);
+
     if (op == IR_CALL_INDIRECT) {
         x64_emit(e, 0x41);
         x64_emit(e, 0xFF);
@@ -621,11 +639,99 @@ void x64_call_sysv(Generator *g, u32 v) {
         x64_emit(e, (u8)(0xC0 | (RSP & 7)));
         x64_emit_u32(e, stack_bytes);
     }
-    // The fourth result comes in r8, which holds values: keep it in r10.
-    // The release mode moves it only when a result reads it.
     if (!g->release || x64_fourth_result_read(ir, v)) x64_move(e, R10, R8);
-    if (ir_type_is_float(type)) x64_store_float(g, v, 0);
-    else x64_store_value(g, v, RAX);
+    if (ir_type_is_float(type)) {
+        x64_store_float(g, v, 0);
+    } else if (type != IR_VOID) {
+        // C callees do not guarantee sign/zero extension above narrow return types.
+        x64_canonical(e, RAX, type);
+        x64_store_value(g, v, RAX);
+    }
+    scratch_end(scratch);
+}
+
+void x64_call_sysv(Generator *g, u32 v) {
+    if (g->ir->b2[v] & CALL_SYSV_C) {
+        x64_call_sysv_c(g, v);
+    } else {
+        const X64_Abi *abi = x64_abi_get(false);
+        Ir *ir = g->ir;
+        Emitter *e = g->e;
+        Ir_Op op = (Ir_Op)ir->ops[v];
+        Ir_Type type = (Ir_Type)ir->types[v];
+        u32 list = ir->c[v];
+        u32 count = ir->extra.items[list];
+        u32 integer_count = 0;
+        u32 float_count = 0;
+        for (u32 i = 0; i < count; i++) {
+            if (ir_type_is_float((Ir_Type)ir->types[ir->extra.items[list + 1 + i]])) float_count++;
+            else integer_count++;
+        }
+        if (float_count > abi->float_arg_count) fault_stop(__FILE__, __LINE__, "more than 8 float arguments come with the stack floats");
+        u32 stack_words = integer_count > abi->int_arg_count ? integer_count - abi->int_arg_count : 0;
+        u32 stack_bytes = (stack_words * 8 + 15) & ~(u32)15;
+        if (stack_bytes > 0) {
+            x64_rex(e, true, 0, 0, RSP, false);
+            x64_emit(e, 0x81);
+            x64_emit(e, (u8)(0xE8 | (RSP & 7)));
+            x64_emit_u32(e, stack_bytes);
+            u32 seen = 0;
+            u32 word = 0;
+            for (u32 i = 0; i < count; i++) {
+                u32 argument = ir->extra.items[list + 1 + i];
+                if (ir_type_is_float((Ir_Type)ir->types[argument])) continue;
+                if (seen++ < abi->int_arg_count) continue;
+                x64_load_value(g, R11, argument);
+                x64_memory_move(e, false, 8, R11, RSP, (i32)(8 * word++));
+            }
+        }
+        // The floats first: their loads use r11, which the moves below may hold.
+        u32 xmm = 0;
+        for (u32 i = 0; i < count; i++) {
+            u32 argument = ir->extra.items[list + 1 + i];
+            if (ir_type_is_float((Ir_Type)ir->types[argument])) x64_load_float(g, (u8)xmm++, argument);
+        }
+        Move moves[7];
+        u32 move_count = 0;
+        u32 integer_index = 0;
+        for (u32 i = 0; i < count && integer_index < abi->int_arg_count; i++) {
+            u32 argument = ir->extra.items[list + 1 + i];
+            if (ir_type_is_float((Ir_Type)ir->types[argument])) continue;
+            moves[move_count].destination = (Location){abi->int_args[integer_index++], 0};
+            moves[move_count].value = argument;
+            moves[move_count].from_reg = NO_REGISTER;
+            move_count++;
+        }
+        if (op == IR_CALL_INDIRECT) {
+            // The address of the procedure goes to r10 with the arguments, so no move breaks it.
+            moves[move_count].destination = (Location){R10, 0};
+            moves[move_count].value = ir->a[v];
+            moves[move_count].from_reg = NO_REGISTER;
+            move_count++;
+        }
+        x64_parallel_move(g, moves, move_count);
+        if (op == IR_CALL_INDIRECT) {
+            x64_emit(e, 0x41);
+            x64_emit(e, 0xFF);
+            x64_emit(e, (u8)(0xD0 | (R10 & 7)));
+        } else {
+            x64_emit(e, 0xE8);
+            u32_array_push(e->arena, &e->call_offsets, x64_code_offset(e));
+            u32_array_push(e->arena, &e->call_offsets, ir->a[v]);
+            x64_emit_u32(e, 0);
+        }
+        if (stack_bytes > 0) {
+            x64_rex(e, true, 0, 0, RSP, false);
+            x64_emit(e, 0x81);
+            x64_emit(e, (u8)(0xC0 | (RSP & 7)));
+            x64_emit_u32(e, stack_bytes);
+        }
+        // The fourth result comes in r8, which holds values: keep it in r10.
+        // The release mode moves it only when a result reads it.
+        if (!g->release || x64_fourth_result_read(ir, v)) x64_move(e, R10, R8);
+        if (ir_type_is_float(type)) x64_store_float(g, v, 0);
+        else x64_store_value(g, v, RAX);
+    }
 }
 
 void x64_prologue(Generator *g, u32 procedure) {
@@ -653,59 +759,106 @@ void x64_prologue(Generator *g, u32 procedure) {
         Program *program = g->program;
         Types *types = &program->types;
         u32 procedure_type = program->procedure_types[procedure];
-        u32 shift = results_in_memory(types, procedure_type) ? 1 : 0;
-        u32 total = types->field_counts[procedure_type] + shift;
         Temp param_scratch = scratch_begin(&g->arena, 1);
-        u8 *arrivals = ARENA_PUSH_ARRAY(param_scratch.arena, u8, total + 1);
-        i32 *stack_places = ARENA_PUSH_ARRAY(param_scratch.arena, i32, total + 1);
-        u32 integer_next = 0;
-        u32 float_next = 0;
-        for (u32 i = 0; i < total; i++) {
-            bool is_float = i >= shift && types->kinds[types->field_types[types->field_firsts[procedure_type] + i - shift]] == KIND_FLOAT;
-            arrivals[i] = NO_REGISTER;
-            stack_places[i] = 0;
-            if (abi->positional_args) {
-                if (i < abi->int_arg_count) arrivals[i] = is_float ? (u8)(XMM0 + i) : abi->int_args[i];
-                else stack_places[i] = (i32)(16 + abi->shadow_space + 8 * (i - abi->int_arg_count));
-            } else if (is_float) {
-                if (float_next >= abi->float_arg_count) fault_stop(__FILE__, __LINE__, "more than 8 float parameters come with the stack floats");
-                arrivals[i] = (u8)(XMM0 + float_next++);
-            } else if (integer_next < abi->int_arg_count) {
-                arrivals[i] = abi->int_args[integer_next++];
-            } else {
-                stack_places[i] = (i32)(16 + 8 * (integer_next++ - abi->int_arg_count));
+        if (type_call_is_sysv_c(types, procedure_type)) {
+            u32 max_args = types->field_counts[procedure_type] * 2 + 2;
+            Sysv_Arg *args = ARENA_PUSH_ARRAY(param_scratch.arena, Sysv_Arg, max_args);
+            u32 total = sysv_plan_call(types, procedure_type, NULL, args, NULL);
+            Move moves[6];
+            u32 count = 0;
+            for (u32 k = 0; k < entry_list->count; k++) {
+                u32 v = entry_list->items[k];
+                if (ir->ops[v] != IR_PARAMETER || (g->locations[v].reg == NO_REGISTER && g->locations[v].offset == 0)) continue;
+                u32 idx = ir->a[v];
+                ASSERT(idx < total);
+                if (args[idx].kind == SYSV_ARG_REG) {
+                    if (args[idx].reg_class == SYSV_SSE) {
+                        u8 arrival = (u8)(XMM0 + args[idx].reg_index);
+                        if (x64_is_xmm(g->locations[v].reg)) x64_move(e, g->locations[v].reg, arrival);
+                        else x64_sse_frame(e, ir->types[v] == IR_F32 ? 0xF3 : 0xF2, 0x11, args[idx].reg_index, g->locations[v].offset);
+                    } else {
+                        moves[count].destination = g->locations[v];
+                        moves[count].value = v;
+                        moves[count].from_reg = abi->int_args[args[idx].reg_index];
+                        count++;
+                    }
+                }
             }
-        }
-        Move moves[6];
-        u32 count = 0;
-        for (u32 k = 0; k < entry_list->count; k++) {
-            u32 v = entry_list->items[k];
-            if (ir->ops[v] != IR_PARAMETER || (g->locations[v].reg == NO_REGISTER && g->locations[v].offset == 0)) continue;
-            u8 arrival = arrivals[ir->a[v]];
-            if (x64_is_xmm(arrival)) {
-                if (x64_is_xmm(g->locations[v].reg)) x64_move(e, g->locations[v].reg, arrival);
-                else x64_sse_frame(e, ir->types[v] == IR_F32 ? 0xF3 : 0xF2, 0x11, (u8)(arrival - XMM0), g->locations[v].offset);
-            } else if (arrival != NO_REGISTER) {
-                moves[count].destination = g->locations[v];
-                moves[count].value = v;
-                moves[count].from_reg = arrival;
-                count++;
+            for (u32 i = 0; i < count; i++) x64_canonical(e, moves[i].from_reg, (Ir_Type)ir->types[moves[i].value]);
+            x64_parallel_move(g, moves, count);
+            for (u32 k = 0; k < entry_list->count; k++) {
+                u32 v = entry_list->items[k];
+                if (ir->ops[v] != IR_PARAMETER || (g->locations[v].reg == NO_REGISTER && g->locations[v].offset == 0)) continue;
+                u32 idx = ir->a[v];
+                if (args[idx].kind == SYSV_ARG_STACK_SCALAR) {
+                    i32 place = (i32)(16 + args[idx].stack_offset);
+                    if (ir_type_is_float((Ir_Type)ir->types[v])) {
+                        x64_sse_frame(e, ir->types[v] == IR_F32 ? 0xF3 : 0xF2, 0x10, 0, place);
+                        x64_store_float(g, v, 0);
+                    } else {
+                        x64_load_frame(e, RAX, place);
+                        x64_canonical(e, RAX, (Ir_Type)ir->types[v]);
+                        x64_store_value(g, v, RAX);
+                    }
+                } else if (args[idx].kind == SYSV_ARG_STACK_MEMORY) {
+                    x64_lea_frame(e, RAX, (i32)(16 + args[idx].stack_offset));
+                    x64_store_value(g, v, RAX);
+                }
             }
-        }
-        for (u32 i = 0; i < count; i++) x64_canonical(e, moves[i].from_reg, (Ir_Type)ir->types[moves[i].value]);
-        x64_parallel_move(g, moves, count);
-        // The parameters on the stack: above the return address and the saved rbp.
-        for (u32 k = 0; k < entry_list->count; k++) {
-            u32 v = entry_list->items[k];
-            if (ir->ops[v] != IR_PARAMETER || arrivals[ir->a[v]] != NO_REGISTER) continue;
-            if (g->locations[v].reg == NO_REGISTER && g->locations[v].offset == 0) continue;
-            if (ir_type_is_float((Ir_Type)ir->types[v])) {
-                x64_sse_frame(e, ir->types[v] == IR_F32 ? 0xF3 : 0xF2, 0x10, 0, stack_places[ir->a[v]]);
-                x64_store_float(g, v, 0);
-            } else {
-                x64_load_frame(e, R11, stack_places[ir->a[v]]);
-                x64_canonical(e, R11, (Ir_Type)ir->types[v]);
-                x64_store_value(g, v, R11);
+        } else {
+            u32 shift = results_in_memory(types, procedure_type) ? 1 : 0;
+            u32 total = types->field_counts[procedure_type] + shift;
+            u8 *arrivals = ARENA_PUSH_ARRAY(param_scratch.arena, u8, total + 1);
+            i32 *stack_places = ARENA_PUSH_ARRAY(param_scratch.arena, i32, total + 1);
+            u32 integer_next = 0;
+            u32 float_next = 0;
+            for (u32 i = 0; i < total; i++) {
+                bool is_float = i >= shift && types->kinds[types->field_types[types->field_firsts[procedure_type] + i - shift]] == KIND_FLOAT;
+                arrivals[i] = NO_REGISTER;
+                stack_places[i] = 0;
+                if (abi->positional_args) {
+                    if (i < abi->int_arg_count) arrivals[i] = is_float ? (u8)(XMM0 + i) : abi->int_args[i];
+                    else stack_places[i] = (i32)(16 + abi->shadow_space + 8 * (i - abi->int_arg_count));
+                } else if (is_float) {
+                    if (float_next >= abi->float_arg_count) fault_stop(__FILE__, __LINE__, "more than 8 float parameters come with the stack floats");
+                    arrivals[i] = (u8)(XMM0 + float_next++);
+                } else if (integer_next < abi->int_arg_count) {
+                    arrivals[i] = abi->int_args[integer_next++];
+                } else {
+                    stack_places[i] = (i32)(16 + 8 * (integer_next++ - abi->int_arg_count));
+                }
+            }
+            Move moves[6];
+            u32 count = 0;
+            for (u32 k = 0; k < entry_list->count; k++) {
+                u32 v = entry_list->items[k];
+                if (ir->ops[v] != IR_PARAMETER || (g->locations[v].reg == NO_REGISTER && g->locations[v].offset == 0)) continue;
+                u8 arrival = arrivals[ir->a[v]];
+                if (x64_is_xmm(arrival)) {
+                    if (x64_is_xmm(g->locations[v].reg)) x64_move(e, g->locations[v].reg, arrival);
+                    else x64_sse_frame(e, ir->types[v] == IR_F32 ? 0xF3 : 0xF2, 0x11, (u8)(arrival - XMM0), g->locations[v].offset);
+                } else if (arrival != NO_REGISTER) {
+                    moves[count].destination = g->locations[v];
+                    moves[count].value = v;
+                    moves[count].from_reg = arrival;
+                    count++;
+                }
+            }
+            for (u32 i = 0; i < count; i++) x64_canonical(e, moves[i].from_reg, (Ir_Type)ir->types[moves[i].value]);
+            x64_parallel_move(g, moves, count);
+            // The parameters on the stack: above the return address and the saved rbp.
+            for (u32 k = 0; k < entry_list->count; k++) {
+                u32 v = entry_list->items[k];
+                if (ir->ops[v] != IR_PARAMETER || arrivals[ir->a[v]] != NO_REGISTER) continue;
+                if (g->locations[v].reg == NO_REGISTER && g->locations[v].offset == 0) continue;
+                if (ir_type_is_float((Ir_Type)ir->types[v])) {
+                    x64_sse_frame(e, ir->types[v] == IR_F32 ? 0xF3 : 0xF2, 0x10, 0, stack_places[ir->a[v]]);
+                    x64_store_float(g, v, 0);
+                } else {
+                    x64_load_frame(e, R11, stack_places[ir->a[v]]);
+                    x64_canonical(e, R11, (Ir_Type)ir->types[v]);
+                    x64_store_value(g, v, R11);
+                }
             }
         }
         scratch_end(param_scratch);

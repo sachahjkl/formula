@@ -137,6 +137,260 @@ Ir_Type win64_register_type(Types *types, u32 type) {
     return result;
 }
 
+static u8 sysv_merge_class(u8 a, u8 b) {
+    u8 result = SYSV_MEMORY;
+    if (a == b) result = a;
+    else if (a == SYSV_NO_CLASS) result = b;
+    else if (b == SYSV_NO_CLASS) result = a;
+    else if (a == SYSV_MEMORY || b == SYSV_MEMORY) result = SYSV_MEMORY;
+    else if (a == SYSV_INTEGER || b == SYSV_INTEGER) result = SYSV_INTEGER;
+    else result = SYSV_SSE;
+    return result;
+}
+
+static void sysv_classify_fields(Types *types, u32 type, u64 offset, u8 classes[2], bool *memory) {
+    if (*memory) {
+        // Already MEMORY: nothing more to classify.
+    } else {
+        Type_Kind kind = (Type_Kind)types->kinds[type];
+        switch (kind) {
+        case KIND_INTEGER:
+        case KIND_ENUM:
+        case KIND_BOOLEAN:
+        case KIND_BIT_SET: {
+            u64 size = types->sizes[type];
+            if (size == 16) {
+                if (offset != 0) *memory = true;
+                else {
+                    classes[0] = sysv_merge_class(classes[0], SYSV_INTEGER);
+                    classes[1] = sysv_merge_class(classes[1], SYSV_INTEGER);
+                }
+            } else if (size > 0) {
+                if ((offset % size) != 0 || offset + size > 16) *memory = true;
+                else classes[offset / 8] = sysv_merge_class(classes[offset / 8], SYSV_INTEGER);
+            }
+            break;
+        }
+        case KIND_POINTER:
+        case KIND_MULTI_POINTER:
+        case KIND_RAWPTR:
+        case KIND_PROCEDURE:
+        case KIND_CSTRING:
+        case KIND_TYPEID:
+            if ((offset % 8) != 0 || offset + 8 > 16) *memory = true;
+            else classes[offset / 8] = sysv_merge_class(classes[offset / 8], SYSV_INTEGER);
+            break;
+        case KIND_FLOAT: {
+            u64 size = types->sizes[type];
+            if (size > 0) {
+                if ((offset % size) != 0 || offset + size > 16) *memory = true;
+                else classes[offset / 8] = sysv_merge_class(classes[offset / 8], SYSV_SSE);
+            }
+            break;
+        }
+        case KIND_STRUCT: {
+            u32 first = types->field_firsts[type];
+            u32 count = types->field_counts[type];
+            for (u32 i = 0; i < count && !*memory; i++) {
+                sysv_classify_fields(types, types->field_types[first + i], offset + types->field_offsets[first + i], classes, memory);
+            }
+            break;
+        }
+        case KIND_ARRAY: {
+            u32 element = types->elements[type];
+            u64 element_size = types->sizes[element];
+            u64 count = types->counts[type];
+            for (u64 i = 0; i < count && !*memory; i++) {
+                sysv_classify_fields(types, element, offset + i * element_size, classes, memory);
+            }
+            break;
+        }
+        case KIND_SLICE:
+        case KIND_STRING:
+            if (offset != 0) *memory = true;
+            else {
+                classes[0] = sysv_merge_class(classes[0], SYSV_INTEGER);
+                classes[1] = sysv_merge_class(classes[1], SYSV_INTEGER);
+            }
+            break;
+        default:
+            *memory = true;
+            break;
+        }
+    }
+}
+
+Sysv_Type sysv_classify_type(Types *types, u32 type) {
+    Sysv_Type result = {{SYSV_NO_CLASS, SYSV_NO_CLASS}, {0, 0}, 0};
+    u64 size = types->sizes[type];
+    if (!type_in_memory(types, type)) {
+        if (type != TYPE_VOID && size > 0) {
+            result.classes[0] = types->kinds[type] == KIND_FLOAT ? SYSV_SSE : SYSV_INTEGER;
+            result.sizes[0] = (u8)size;
+            result.count = 1;
+        }
+    } else if (size == 0) {
+        result.count = 0;
+    } else if (size > 16) {
+        result.classes[0] = SYSV_MEMORY;
+        result.count = SYSV_COUNT_MEMORY;
+    } else {
+        u8 classes[2] = {SYSV_NO_CLASS, SYSV_NO_CLASS};
+        bool memory = false;
+        sysv_classify_fields(types, type, 0, classes, &memory);
+        if (memory || classes[0] == SYSV_MEMORY || classes[1] == SYSV_MEMORY) {
+            result.classes[0] = SYSV_MEMORY;
+            result.count = SYSV_COUNT_MEMORY;
+        } else {
+            u8 eb_count = size > 8 ? 2 : 1;
+            if (eb_count == 2 && classes[1] == SYSV_NO_CLASS) eb_count = 1;
+            if (classes[0] == SYSV_NO_CLASS) {
+                if (eb_count == 1) {
+                    result.count = 0;
+                } else {
+                    result.classes[0] = SYSV_MEMORY;
+                    result.count = SYSV_COUNT_MEMORY;
+                }
+            } else {
+                result.classes[0] = classes[0];
+                result.classes[1] = eb_count == 2 ? classes[1] : SYSV_NO_CLASS;
+                result.sizes[0] = (u8)(size > 8 ? 8 : size);
+                result.sizes[1] = eb_count == 2 ? (u8)(size - 8) : 0;
+                result.count = eb_count;
+            }
+        }
+    }
+    return result;
+}
+
+Ir_Type sysv_eightbyte_ir_type(u8 cls, u8 size) {
+    Ir_Type result = IR_64;
+    if (cls == SYSV_SSE) {
+        result = size <= 4 ? IR_F32 : IR_F64;
+    } else {
+        result = size == 1 ? IR_U8 : size == 2 ? IR_U16 : size == 4 ? IR_U32 : IR_64;
+    }
+    return result;
+}
+
+u32 sysv_plan_call(Types *types, u32 procedure_type, Sysv_Param *params, Sysv_Arg *args, u32 *stack_bytes_out) {
+    u32 first = types->field_firsts[procedure_type];
+    u32 param_count = types->field_counts[procedure_type];
+    u32 gp = 0;
+    u32 xmm = 0;
+    u32 stack_offset = 0;
+    u32 ir_index = 0;
+
+    if (results_in_memory(types, procedure_type)) {
+        if (args != NULL) {
+            args[ir_index].kind = SYSV_ARG_REG;
+            args[ir_index].reg_class = SYSV_INTEGER;
+            args[ir_index].reg_index = (u8)gp;
+            args[ir_index].stack_offset = 0;
+            args[ir_index].byte_size = 8;
+        }
+        gp++;
+        ir_index++;
+    }
+
+    for (u32 p = 0; p < param_count; p++) {
+        u32 pt = types->field_types[first + p];
+        Sysv_Type st = sysv_classify_type(types, pt);
+        Sysv_Param sp;
+        sp.ir_first = ir_index;
+        sp.ir_count = 0;
+        sp.kind = SYSV_PARAM_SCALAR;
+        sp.info = st;
+
+        if (!type_in_memory(types, pt)) {
+            sp.ir_count = 1;
+            sp.kind = SYSV_PARAM_SCALAR;
+            bool is_sse = st.classes[0] == SYSV_SSE;
+            if (is_sse && xmm < 8) {
+                if (args != NULL) {
+                    args[ir_index].kind = SYSV_ARG_REG;
+                    args[ir_index].reg_class = SYSV_SSE;
+                    args[ir_index].reg_index = (u8)xmm;
+                    args[ir_index].stack_offset = 0;
+                    args[ir_index].byte_size = st.sizes[0];
+                }
+                xmm++;
+            } else if (!is_sse && gp < 6) {
+                if (args != NULL) {
+                    args[ir_index].kind = SYSV_ARG_REG;
+                    args[ir_index].reg_class = SYSV_INTEGER;
+                    args[ir_index].reg_index = (u8)gp;
+                    args[ir_index].stack_offset = 0;
+                    args[ir_index].byte_size = st.sizes[0];
+                }
+                gp++;
+            } else {
+                if (args != NULL) {
+                    args[ir_index].kind = SYSV_ARG_STACK_SCALAR;
+                    args[ir_index].reg_class = st.classes[0];
+                    args[ir_index].reg_index = 0xFF;
+                    args[ir_index].stack_offset = stack_offset;
+                    args[ir_index].byte_size = st.sizes[0];
+                }
+                stack_offset += 8;
+            }
+            ir_index++;
+        } else if (st.count == 0) {
+            sp.ir_count = 0;
+            sp.kind = SYSV_PARAM_EMPTY;
+        } else {
+            bool in_regs = false;
+            if (st.count == 1 || st.count == 2) {
+                u32 need_gp = 0;
+                u32 need_xmm = 0;
+                for (u32 e = 0; e < st.count; e++) {
+                    if (st.classes[e] == SYSV_SSE) need_xmm++;
+                    else if (st.classes[e] == SYSV_INTEGER) need_gp++;
+                }
+                if (gp + need_gp <= 6 && xmm + need_xmm <= 8) in_regs = true;
+            }
+            if (in_regs) {
+                sp.ir_count = st.count;
+                sp.kind = SYSV_PARAM_REG_AGGREGATE;
+                for (u32 e = 0; e < st.count; e++) {
+                    bool is_sse = st.classes[e] == SYSV_SSE;
+                    if (args != NULL) {
+                        args[ir_index].kind = SYSV_ARG_REG;
+                        args[ir_index].reg_class = st.classes[e];
+                        args[ir_index].reg_index = (u8)(is_sse ? xmm : gp);
+                        args[ir_index].stack_offset = 0;
+                        args[ir_index].byte_size = st.sizes[e];
+                    }
+                    if (is_sse) xmm++;
+                    else gp++;
+                    ir_index++;
+                }
+            } else {
+                // SysV §3.2.3: if not enough registers remain, spill whole aggregate to stack
+                // without consuming remaining GP or XMM registers.
+                u32 align = types->aligns[pt] > 8 ? types->aligns[pt] : 8;
+                stack_offset = (stack_offset + align - 1) & ~(align - 1);
+                u32 size = (u32)types->sizes[pt];
+                u32 rounded = (size + 7) & ~(u32)7;
+                sp.ir_count = 1;
+                sp.kind = SYSV_PARAM_MEMORY;
+                if (args != NULL) {
+                    args[ir_index].kind = SYSV_ARG_STACK_MEMORY;
+                    args[ir_index].reg_class = SYSV_MEMORY;
+                    args[ir_index].reg_index = 0xFF;
+                    args[ir_index].stack_offset = stack_offset;
+                    args[ir_index].byte_size = size;
+                }
+                stack_offset += rounded;
+                ir_index++;
+            }
+        }
+        if (params != NULL) params[p] = sp;
+    }
+    if (stack_bytes_out != NULL) *stack_bytes_out = (stack_offset + 15) & ~(u32)15;
+    return ir_index;
+}
+
 bool results_in_memory(Types *types, u32 procedure_type) {
     u32 first = types->field_firsts[procedure_type] + types->field_counts[procedure_type];
     u32 count = types->result_counts[procedure_type];
@@ -148,8 +402,13 @@ bool results_in_memory(Types *types, u32 procedure_type) {
         // registers of the results are the integer registers.
         if (type_in_memory(types, type) || (count > 1 && types->kinds[type] == KIND_FLOAT)) result = true;
     }
-    // The call form "win64" has one result: a record of 1, 2, 4 or 8 bytes comes in rax.
-    if (types->call_forms[procedure_type] == CALL_FORM_WIN64 && count == 1 && win64_register_type(types, types->field_types[first]) != IR_VOID) result = false;
+    // The call form "win64" (and "c" on Windows) returns a 1, 2, 4 or 8 byte record in rax.
+    if (type_call_is_win64(types, procedure_type) && count == 1 && win64_register_type(types, types->field_types[first]) != IR_VOID) result = false;
+    // The call form "c" on SysV returns <= 16-byte non-MEMORY aggregates in rax/rdx/xmm0/xmm1.
+    if (type_call_is_sysv_c(types, procedure_type) && count == 1) {
+        Sysv_Type st = sysv_classify_type(types, types->field_types[first]);
+        if (st.count != SYSV_COUNT_MEMORY) result = false;
+    }
     return result;
 }
 
@@ -628,6 +887,34 @@ static bool lvalue_is_volatile(Lowerer *l, u32 node) {
         else result = lvalue_is_volatile(l, base);
     }
     return result;
+}
+
+static u32 sysv_load_eightbyte(Lowerer *l, u32 base, u64 offset, u8 size, u8 cls) {
+    u32 address = address_add(l, base, offset);
+    Ir_Type ir_type = sysv_eightbyte_ir_type(cls, size);
+    u32 result;
+    if (cls == SYSV_SSE || size == 1 || size == 2 || size == 4 || size == 8) {
+        result = emit(l, IR_LOAD, ir_type, address, IR_NO_VALUE, IR_NO_VALUE);
+    } else {
+        // Non-power-of-two integer eightbyte (3, 5, 6, or 7 bytes): copy into a zeroed
+        // 8-byte slot so the 64-bit load never reads past the struct boundary.
+        u32 scratch = slot_new(l, 8, 8);
+        emit(l, IR_ZERO, IR_VOID, scratch, IR_NO_VALUE, 8);
+        emit(l, IR_COPY, IR_VOID, scratch, address, size);
+        result = emit(l, IR_LOAD, IR_64, scratch, IR_NO_VALUE, IR_NO_VALUE);
+    }
+    return result;
+}
+
+static void sysv_store_eightbyte(Lowerer *l, u32 base, u64 offset, u8 size, u8 cls, u32 value) {
+    u32 address = address_add(l, base, offset);
+    if (cls == SYSV_SSE || size == 1 || size == 2 || size == 4 || size == 8) {
+        emit(l, IR_STORE, IR_VOID, address, value, IR_NO_VALUE);
+    } else {
+        u32 scratch = slot_new(l, 8, 8);
+        emit(l, IR_STORE, IR_VOID, scratch, value, IR_NO_VALUE);
+        emit(l, IR_COPY, IR_VOID, address, scratch, size);
+    }
 }
 
 // Writes a value of the type to the address: a store, or a copy of memory.
@@ -4103,10 +4390,11 @@ static u32 lower_call(Lowerer *l, u32 node) {
                 values[variadic_index] = slice;
             }
         }
-        // The call form "win64": a value in memory of 1, 2, 4 or 8 bytes goes
+        // The call form "win64" (and "c" on Windows): a value in memory of 1, 2, 4 or 8 bytes goes
         // as its bytes in a register; another one by the address of a copy,
         // which the callee may write, as the Microsoft convention says.
-        bool win64 = types->call_forms[type] == CALL_FORM_WIN64;
+        bool win64 = type_call_is_win64(types, type);
+        bool sysv_c = type_call_is_sysv_c(types, type);
         for (u32 p = 0; p < parameter_count && win64; p++) {
             u32 parameter_type = types->field_types[first + p];
             if (values[p] == IR_NO_VALUE || !type_in_memory(types, parameter_type)) continue;
@@ -4122,7 +4410,36 @@ static u32 lower_call(Lowerer *l, u32 node) {
         u32 result_count = types->result_counts[type];
         u32 hidden = IR_NO_VALUE;
         u32 list;
-        if (results_in_memory(types, type)) {
+        if (sysv_c) {
+            Sysv_Param *plan = ARENA_PUSH_ARRAY(scratch.arena, Sysv_Param, parameter_count + 1);
+            u32 ir_arg_count = sysv_plan_call(types, type, plan, NULL, NULL);
+            u32 *expanded = ARENA_PUSH_ARRAY(scratch.arena, u32, ir_arg_count + 1);
+            u32 at = 0;
+            if (results_in_memory(types, type)) {
+                u64 offsets[256];
+                u32 align;
+                u64 size = results_layout(types, type, offsets, &align);
+                hidden = slot_new(l, size, align);
+                expanded[at++] = hidden;
+            }
+            for (u32 p = 0; p < parameter_count; p++) {
+                u32 parameter_type = types->field_types[first + p];
+                if (plan[p].kind == SYSV_PARAM_EMPTY) continue;
+                if (plan[p].kind == SYSV_PARAM_SCALAR) {
+                    expanded[at++] = values[p];
+                } else if (plan[p].kind == SYSV_PARAM_REG_AGGREGATE) {
+                    for (u32 e = 0; e < plan[p].info.count; e++) {
+                        expanded[at++] = sysv_load_eightbyte(l, values[p], (u64)e * 8, plan[p].info.sizes[e], plan[p].info.classes[e]);
+                    }
+                } else {
+                    // SYSV_PARAM_MEMORY: pass address of a copy; x64_call_sysv copies it onto the stack.
+                    u32 copy = slot_new(l, types->sizes[parameter_type], types->aligns[parameter_type]);
+                    emit(l, IR_COPY, IR_VOID, copy, values[p], (u32)types->sizes[parameter_type]);
+                    expanded[at++] = copy;
+                }
+            }
+            list = list_make(l, at, expanded);
+        } else if (results_in_memory(types, type)) {
             // The caller gives the memory of the results as a hidden first argument.
             u64 offsets[256];
             u32 align;
@@ -4140,14 +4457,40 @@ static u32 lower_call(Lowerer *l, u32 node) {
         // A record result of "win64" in rax: its bytes go to a slot, which is its value.
         Ir_Type result_register = win64 && result_count == 1 && hidden == IR_NO_VALUE ? win64_register_type(types, types->field_types[first + parameter_count]) : IR_VOID;
         if (result_register != IR_VOID) result_type = result_register;
+        bool sysv_reg_result = sysv_c && result_count == 1 && hidden == IR_NO_VALUE && type_in_memory(types, types->field_types[first + parameter_count]);
+        Sysv_Type sysv_rt = {{SYSV_NO_CLASS, SYSV_NO_CLASS}, {0, 0}, 0};
+        if (sysv_reg_result) {
+            sysv_rt = sysv_classify_type(types, types->field_types[first + parameter_count]);
+            result_type = sysv_rt.count > 0 ? sysv_eightbyte_ir_type(sysv_rt.classes[0], sysv_rt.sizes[0]) : IR_VOID;
+        }
         if (direct) result = emit(l, IR_CALL, result_type, target, hidden, list);
         else result = emit(l, IR_CALL_INDIRECT, result_type, callee_value, hidden, list);
         if (win64) l->ir->b2[result] = CALL_WIN64;
+        else if (sysv_c) {
+            l->ir->b2[result] = CALL_SYSV_C;
+            l->ir->constants[result] = (i64)type;
+        }
         if (hidden != IR_NO_VALUE && result_count == 1) result = call_result(l, result, type, 0);
         if (result_register != IR_VOID) {
             u32 result_type_index = types->field_types[first + parameter_count];
             u32 slot = slot_new(l, types->sizes[result_type_index], types->aligns[result_type_index]);
             emit(l, IR_STORE, IR_VOID, slot, result, IR_NO_VALUE);
+            result = slot;
+        } else if (sysv_reg_result) {
+            u32 result_type_index = types->field_types[first + parameter_count];
+            // Capture IR_RESULT immediately after the call before any store clobbers result registers.
+            u32 second = IR_NO_VALUE;
+            if (sysv_rt.count == 2) {
+                Ir_Type second_type = sysv_eightbyte_ir_type(sysv_rt.classes[1], sysv_rt.sizes[1]);
+                second = emit(l, IR_RESULT, second_type, result, 1, IR_NO_VALUE);
+            }
+            u32 slot = slot_new(l, types->sizes[result_type_index], types->aligns[result_type_index]);
+            if (sysv_rt.count >= 1) {
+                sysv_store_eightbyte(l, slot, 0, sysv_rt.sizes[0], sysv_rt.classes[0], result);
+            }
+            if (sysv_rt.count == 2) {
+                sysv_store_eightbyte(l, slot, 8, sysv_rt.sizes[1], sysv_rt.classes[1], second);
+            }
             result = slot;
         }
         if (types->flags[type] & TYPE_FLAG_DIVERGING) emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
@@ -5377,8 +5720,10 @@ static void return_values(Lowerer *l, u32 *computed) {
     }
     // The values are taken before the defers run, as in Odin.
     run_defers(l, 0);
-    // A record result of "win64" in rax: its bytes, from its copy.
-    if (l->hidden_results == IR_NO_VALUE && types->call_forms[type] == CALL_FORM_WIN64 && result_count == 1) {
+    // A record result of "win64" (or "c" on Windows) in rax: its bytes, from its copy.
+    bool win64 = type_call_is_win64(types, type);
+    bool sysv_c = type_call_is_sysv_c(types, type);
+    if (l->hidden_results == IR_NO_VALUE && win64 && result_count == 1) {
         Ir_Type in_register = win64_register_type(types, types->field_types[first]);
         if (in_register != IR_VOID) computed[0] = emit(l, IR_LOAD, in_register, computed[0], IR_NO_VALUE, IR_NO_VALUE);
     }
@@ -5390,6 +5735,13 @@ static void return_values(Lowerer *l, u32 *computed) {
         for (u32 i = 0; i < result_count; i++) store_to(l, address_add(l, l->hidden_results, offsets[i]), computed[i], types->field_types[first + i]);
         u32 hidden_list[1] = {l->hidden_results};
         list = list_make(l, 1, hidden_list);
+    } else if (sysv_c && result_count == 1 && type_in_memory(types, types->field_types[first])) {
+        Sysv_Type rt = sysv_classify_type(types, types->field_types[first]);
+        u32 packed[2] = {0, 0};
+        for (u32 e = 0; e < rt.count; e++) {
+            packed[e] = sysv_load_eightbyte(l, computed[0], (u64)e * 8, rt.sizes[e], rt.classes[e]);
+        }
+        list = list_make(l, rt.count, packed);
     } else {
         list = list_make(l, result_count, computed);
     }
@@ -5567,11 +5919,49 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir, Data_Piece *pi
         u32 parameter_type = types->field_types[types->field_firsts[type] + i];
         if (ir_type_of(types, parameter_type) == IR_VOID && !type_in_memory(types, parameter_type)) lower_error(l, node, "parameters of this type come with a later layer of the compiler");
     }
+    bool win64 = type_call_is_win64(types, type);
+    bool sysv_c = type_call_is_sysv_c(types, type);
+    Temp sysv_scratch = {0};
+    Sysv_Param *sysv_plan = NULL;
+    if (sysv_c) {
+        sysv_scratch = scratch_begin(&l->arena, 1);
+        sysv_plan = ARENA_PUSH_ARRAY(sysv_scratch.arena, Sysv_Param, parameter_count + 1);
+        sysv_plan_call(types, type, sysv_plan, NULL, NULL);
+    }
     for (u32 entity = l->entity_first; entity < l->entity_end; entity++) {
         if (e->procedures[entity] == procedure && (e->flags[entity] & (ENTITY_PARAMETER | ENTITY_RESULT)) && e->kinds[entity] == ENTITY_VARIABLE) {
             u32 index = e->value_indexes[entity];
             u32 entity_type = e->types[entity];
-            if (index < parameter_count && types->call_forms[type] == CALL_FORM_WIN64 && win64_register_type(types, entity_type) != IR_VOID) {
+            if (index < parameter_count && sysv_c) {
+                Sysv_Param sp = sysv_plan[index];
+                if (sp.kind == SYSV_PARAM_EMPTY) {
+                    u32 slot = slot_new(l, 1, 1);
+                    l->entity_slots[entity - l->entity_first] = slot + 1;
+                } else if (sp.kind == SYSV_PARAM_REG_AGGREGATE) {
+                    u32 slot = slot_new(l, types->sizes[entity_type], types->aligns[entity_type]);
+                    for (u32 eb = 0; eb < sp.info.count; eb++) {
+                        Ir_Type eb_type = sysv_eightbyte_ir_type(sp.info.classes[eb], sp.info.sizes[eb]);
+                        u32 bits = emit(l, IR_PARAMETER, eb_type, sp.ir_first + eb, IR_NO_VALUE, IR_NO_VALUE);
+                        sysv_store_eightbyte(l, slot, (u64)eb * 8, sp.info.sizes[eb], sp.info.classes[eb], bits);
+                    }
+                    l->entity_slots[entity - l->entity_first] = slot + 1;
+                } else if (sp.kind == SYSV_PARAM_MEMORY) {
+                    u32 value = emit(l, IR_PARAMETER, IR_64, sp.ir_first, IR_NO_VALUE, IR_NO_VALUE);
+                    if (!(e->flags[entity] & ENTITY_ADDRESS_TAKEN)) {
+                        l->ir->b2[value] = PARAMETER_IN_MEMORY;
+                    } else {
+                        u32 copy = slot_new(l, types->sizes[entity_type], types->aligns[entity_type]);
+                        emit(l, IR_COPY, IR_VOID, copy, value, (u32)types->sizes[entity_type]);
+                        value = copy;
+                    }
+                    l->entity_slots[entity - l->entity_first] = value + 1;
+                } else {
+                    local_create(l, entity);
+                    Ir_Type ir_type = ir_type_of(types, entity_type);
+                    u32 value = emit(l, IR_PARAMETER, ir_type, sp.ir_first, IR_NO_VALUE, IR_NO_VALUE);
+                    local_write(l, entity, value);
+                }
+            } else if (index < parameter_count && win64 && win64_register_type(types, entity_type) != IR_VOID) {
                 // A record of "win64" in a register: its bytes go to a slot, its place.
                 u32 bits = emit(l, IR_PARAMETER, win64_register_type(types, entity_type), index + shift, IR_NO_VALUE, IR_NO_VALUE);
                 u32 slot = slot_new(l, types->sizes[entity_type], types->aligns[entity_type]);
@@ -5609,6 +5999,7 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir, Data_Piece *pi
             }
         }
     }
+    if (sysv_c) scratch_end(sysv_scratch);
     // An import: the build binds it; until then a call of it traps.
     if (imported) emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
     else lower_block(l, s->node_a[body]);

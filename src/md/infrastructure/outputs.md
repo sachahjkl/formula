@@ -15,6 +15,7 @@ The compiler in C gives facts: the bytes of the segments, the exports, the symbo
 | The ELF wrapper of a module | A source module of formula, run by the build program | A Linux host: the tests of the compiler, the host tools |
 | An EFI application (PE32+) | `library/pe` (`formula:pe`), run by the build program | The firmware: the boot program of modus |
 | A Windows executable (PE32+ `.exe`) | `library/pe` (`formula:pe`) with `library/windows` (`formula:windows`), run by the build program | Native Windows x86-64 programs (`SUBSYSTEM_WINDOWS_CUI` / `SUBSYSTEM_WINDOWS_GUI`), cross-compiled with no external linker |
+| A dynamic Linux executable (ELF64) | `library/elf` (`elf.file_dynamic`, `elf.write_dynamic`), run by the build program | Linux x86-64 programs dynamically linking C `.so` shared libraries (`PT_INTERP`, `PT_DYNAMIC`, `.dynsym`, `.dynstr`, `.hash`, `.rela.dyn`, `.got`) with no external linker |
 
 ## One writer of the module format
 
