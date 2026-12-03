@@ -743,10 +743,34 @@ void x64_prologue(Generator *g, u32 procedure) {
     x64_move(e, RBP, RSP);
     for (u32 i = 0; i < g->saved_count; i++) x64_push(e, g->saved[i]);
     if (g->frame_size > 0) {
+        if (g->frame_size >= 4096) x64_move(e, R11, RSP);
         x64_rex(e, true, 0, 0, RSP, false);
         x64_emit(e, 0x81);
         x64_emit(e, (u8)(0xE8 | (RSP & 7)));
         x64_emit_u32(e, g->frame_size);
+        if (g->frame_size >= 4096) {
+            // Probe every 4 KiB guard page in descending order so Windows
+            // (and guard-page stacks on Modus) commit the full frame cleanly
+            // without triggering STATUS_ACCESS_VIOLATION.
+            u32 probe_loop = x64_code_offset(e);
+            x64_rex(e, true, 0, 0, R11, false);
+            x64_emit(e, 0x81);
+            x64_emit(e, (u8)(0xE8 | (R11 & 7)));
+            x64_emit_u32(e, 4096);
+            x64_register_register(e, 0x39, R11, RSP);
+            u32 probe_done = x64_short_jump(e, 0x76);
+            x64_rex(e, false, 0, 0, R11, false);
+            x64_emit(e, 0xF6);
+            x64_emit(e, (u8)(R11 & 7));
+            x64_emit(e, 0x00);
+            x64_emit(e, 0xEB);
+            x64_emit(e, (u8)(probe_loop - (x64_code_offset(e) + 1)));
+            x64_short_land(e, probe_done);
+            x64_emit(e, 0xF6);
+            x64_emit(e, 0x04);
+            x64_emit(e, 0x24);
+            x64_emit(e, 0x00);
+        }
     }
     // movdqu xmm6 to xmm15 to the frame on win64.
     for (u32 k = 0; k < abi->xmm_callee_count; k++) {
