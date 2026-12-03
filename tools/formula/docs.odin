@@ -946,21 +946,127 @@ site_highlight_html :: proc(compiler_path, html: string) -> (result: string, ok:
 	return strings.to_string(b), true
 }
 
-// Renders inline markdown text (backtick symbol refs -> clickable links + hover tooltips).
+Glossary_Term :: struct {
+	term:  string,
+	title: string,
+	hint:  string,
+}
+
+// Technical acronyms and jargon annotated with <abbr> + copyable hover tooltips in reference prose.
+// Ordered longest-first when one term is a prefix of another (e.g. ABA-safe before ABA, Base64URL before Base64).
+@(rodata)
+DOCS_GLOSSARY_TERMS := [?]Glossary_Term{
+	{"ABA-safe",      "ABA-safe (generational handle)", "Rejects stale handles whose slot was freed and reused by comparing a monotonic generation counter."},
+	{"ABA",           "ABA problem",                    "A bug where a freed slot is reused at the same index, tricking a stale reference into accessing a new element."},
+	{"Base64URL",     "RFC 4648 Base64URL",             "URL- and filename-safe Base64 alphabet using '-' and '_' instead of '+' and '/'."},
+	{"Base64",        "RFC 4648 Base64",                "Binary-to-text encoding representing every 3 raw bytes as 4 printable ASCII characters."},
+	{"IEC 61966-2-1", "IEC 61966-2-1",                  "International standard defining the sRGB color space and its piecewise electro-optical transfer function."},
+	{"IEEE 754",      "IEEE 754",                       "Standard for binary floating-point representation, rounding, signed zeros, infinities, and NaN."},
+	{"ISO 8601",      "ISO 8601",                       "International standard for Gregorian calendar dates, week dates, durations, and UTC offsets."},
+	{"RFC 3339",      "RFC 3339",                       "Internet profile of ISO 8601 for unambiguous UTC and offset date-time timestamps."},
+	{"RFC 3629",      "RFC 3629",                       "UTF-8 encoding standard forbidding overlong sequences, UTF-16 surrogates, and code points above U+10FFFF."},
+	{"RFC 4648",      "RFC 4648",                       "Standard defining canonical Base16 (hex), Base32, Base64, and Base64URL encodings."},
+	{"RFC 8259",      "RFC 8259",                       "JSON data interchange format specification: grammar, numbers, UTF-8 encoding, and string escapes."},
+	{"RFC 9562",      "RFC 9562",                       "UUID specification including time-ordered millisecond-precision UUIDv7."},
+	{"XXHash32",      "XXHash32",                       "Fast non-cryptographic 32-bit hash used for LZ4 frame header and content checksums."},
+	{"BLAKE3",        "BLAKE3",                         "Fast, parallelizable cryptographic 256-bit hash function used for content addressing and verification."},
+	{"FNV-1a",        "FNV-1a",                         "Fowler-Noll-Vo 1a non-cryptographic hash mixing each byte via XOR then prime multiplication."},
+	{"LEB128",        "LEB128",                         "Little-Endian Base 128 variable-length integer encoding using 7 payload bits and 1 continuation bit per byte."},
+	{"UUIDv7",        "UUIDv7 (RFC 9562)",              "128-bit identifier prefixed by a 48-bit Unix millisecond timestamp so IDs sort chronologically."},
+	{"UTF-16",        "UTF-16",                         "Variable-width 16-bit Unicode encoding using surrogate pairs for code points above U+FFFF."},
+	{"UTF-8",         "UTF-8",                          "Variable-width 1-to-4-byte Unicode encoding backward-compatible with 7-bit ASCII."},
+	{"ASCII",         "ASCII",                          "7-bit character set covering bytes 0x00 through 0x7F."},
+	{"OKLCH",         "OKLCH",                          "Cylindrical form of OKLab using lightness (L), chroma (C), and hue angle (H) for perceptual gradients."},
+	{"OKLab",         "OKLab",                          "Perceptually uniform color space by Bjorn Ottosson where Euclidean distance matches human perception."},
+	{"sRGB",          "sRGB",                           "Gamma-encoded standard RGB color space used by displays and 8-bit image formats."},
+	{"WCAG",          "WCAG",                           "Web Content Accessibility Guidelines defining relative luminance and text contrast ratios."},
+	{"SWAR",          "SWAR (SIMD Within A Register)",  "Bitwise parallel processing of multiple bytes inside a single general-purpose 64-bit integer register."},
+	{"SIMD",          "SIMD",                           "Single Instruction, Multiple Data: executes one operation across several vector lanes simultaneously."},
+	{"SSE2",          "SSE2",                           "128-bit x86-64 baseline SIMD instruction set guaranteed on every 64-bit x86 processor."},
+	{"PRNG",          "PRNG",                           "Pseudo-Random Number Generator producing a deterministic sequence from an explicit seed state."},
+	{"CRC32",         "CRC32",                          "32-bit Cyclic Redundancy Check (IEEE 802.3 polynomial) for detecting accidental data corruption."},
+	{"ELF64",         "ELF64",                          "64-bit Executable and Linkable Format used for Linux binaries and object files."},
+	{"PE32+",         "PE32+",                          "64-bit Portable Executable format used for Windows executables and UEFI applications."},
+	{"POSIX",         "POSIX",                          "Portable Operating System Interface family of Unix system-call and C library standards."},
+	{"UEFI",          "UEFI",                           "Unified Extensible Firmware Interface modern x86-64 boot firmware environment."},
+	{"RELR",          "RELR",                           "Compact relative relocation format encoding base-address fixups in a bitmap stream."},
+	{"BGRA",          "BGRA",                           "32-bit pixel layout storing Blue, Green, Red, and Alpha bytes in little-endian memory order."},
+	{"AABB",          "AABB",                           "Axis-Aligned Bounding Box defined by minimum and maximum coordinates along each axis."},
+	{"UBSan",         "UndefinedBehaviorSanitizer",     "Runtime instrumentation detecting shifts out of range, null dereferences, and signed overflows."},
+	{"ASan",          "AddressSanitizer",               "Runtime memory error detector catching out-of-bounds accesses and use-after-free bugs."},
+	{"SROA",          "Scalar Replacement of Aggregates", "Compiler optimization breaking small stack structs into independent scalar registers."},
+	{"LICM",          "Loop-Invariant Code Motion",     "Compiler optimization hoisting computations that never change inside a loop before the loop."},
+	{"ZII",           "Zero Is Initialization",         "Design rule where a zero-filled struct or handle is immediately valid or unambiguously empty."},
+	{"LZ4",           "LZ4",                            "Fast byte-oriented lossless compression format using literal runs and backward match copies."},
+	{"RLE",           "Run-Length Encoding",            "Encoding repeated byte patterns via overlapping backward copies of a short distance."},
+	{"W^X",           "Write XOR Execute",              "Security policy ensuring a memory page is never simultaneously writable and executable."},
+	{"ABI",           "Application Binary Interface",   "Low-level rules for calling conventions, register usage, struct layout, and syscall numbers."},
+	{"FPU",           "Floating-Point Unit",            "Hardware execution unit for IEEE 754 floating-point instructions."},
+	{"GDI",           "Windows GDI",                    "Win32 Graphics Device Interface used to blit software framebuffers into native windows."},
+	{"X11",           "X11",                            "X Window System protocol used for native Linux window creation, events, and pixel blitting."},
+	{"UTC",           "Coordinated Universal Time",     "Primary global time standard with zero offset and no daylight saving shifts."},
+	{"NaN",           "Not a Number",                   "IEEE 754 sentinel value produced by undefined floating-point operations such as 0.0 / 0.0."},
+	{"DLL",           "Dynamic-Link Library",           "Windows shared library imported via a PE32+ import directory table."},
+	{"SSA",           "Static Single Assignment",       "Intermediate representation where every value is assigned exactly once."},
+}
+
+docs_is_term_word_byte :: proc(ch: byte) -> bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-'
+}
+
+// HTML-escapes plain prose and wraps recognized technical terms in <abbr data-hint="..."> tooltips.
+docs_annotate_terms :: proc(text: string) -> string {
+	b := strings.builder_make()
+	i := 0
+	for i < len(text) {
+		matched := false
+		if i == 0 || !docs_is_term_word_byte(text[i - 1]) {
+			for entry in DOCS_GLOSSARY_TERMS {
+				tlen := len(entry.term)
+				if i + tlen <= len(text) && text[i:i + tlen] == entry.term {
+					if i + tlen == len(text) || !docs_is_term_word_byte(text[i + tlen]) {
+						esc_hint := html_escape(entry.hint)
+						esc_title := html_escape(entry.title)
+						esc_term := html_escape(entry.term)
+						fmt.sbprintf(&b, `<abbr title="%s" data-hint="%s" data-hint-title="%s">%s</abbr>`, esc_hint, esc_hint, esc_title, esc_term)
+						i += tlen
+						matched = true
+						break
+					}
+				}
+			}
+		}
+		if !matched {
+			ch := text[i]
+			switch ch {
+			case '&': strings.write_string(&b, "&amp;")
+			case '<': strings.write_string(&b, "&lt;")
+			case '>': strings.write_string(&b, "&gt;")
+			case '"': strings.write_string(&b, "&quot;")
+			case:     strings.write_byte(&b, ch)
+			}
+			i += 1
+		}
+	}
+	return strings.to_string(b)
+}
+
+// Renders inline markdown text (backtick symbol refs -> clickable links + hover tooltips,
+// and recognized technical terms -> <abbr> hover tooltips).
 docs_render_inline :: proc(text: string, idx: ^Symbol_Index, current_mod: string) -> string {
 	b := strings.builder_make()
 	at := 0
 	for at < len(text) {
 		rel := strings.index_byte(text[at:], '`')
 		if rel < 0 {
-			strings.write_string(&b, html_escape(text[at:]))
+			strings.write_string(&b, docs_annotate_terms(text[at:]))
 			break
 		}
 		tick := at + rel
-		strings.write_string(&b, html_escape(text[at:tick]))
+		strings.write_string(&b, docs_annotate_terms(text[at:tick]))
 		end_rel := strings.index_byte(text[tick + 1:], '`')
 		if end_rel < 0 {
-			strings.write_string(&b, html_escape(text[tick:]))
+			strings.write_string(&b, docs_annotate_terms(text[tick:]))
 			break
 		}
 		code_end := tick + 1 + end_rel
@@ -1256,7 +1362,7 @@ docs_render_ref_index_body :: proc(modules: []Doc_Module) -> (body: string, head
 			continue
 		}
 		fmt.sbprintf(&b, "<li><a class=\"note-title\" href=\"./%s.html\">%s</a>", mod.slug, html_escape(mod.path))
-		fmt.sbprintf(&b, "<p class=\"note-desc\">%s</p></li>\n", html_escape(doc_first_sentence(mod.doc)))
+		fmt.sbprintf(&b, "<p class=\"note-desc\">%s</p></li>\n", docs_annotate_terms(doc_first_sentence(mod.doc)))
 	}
 	strings.write_string(&b, "</ul>\n")
 
@@ -1283,7 +1389,7 @@ docs_render_ref_index_body :: proc(modules: []Doc_Module) -> (body: string, head
 			}
 			label := fmt.tprintf("formula:%s", strings.trim_prefix(mod.path, "library/"))
 			fmt.sbprintf(&b, "<li><a class=\"note-title\" href=\"./%s.html\">%s</a>", mod.slug, html_escape(label))
-			fmt.sbprintf(&b, "<p class=\"note-desc\">%s</p></li>\n", html_escape(doc_first_sentence(mod.doc)))
+			fmt.sbprintf(&b, "<p class=\"note-desc\">%s</p></li>\n", docs_annotate_terms(doc_first_sentence(mod.doc)))
 		}
 		strings.write_string(&b, "</ul>\n")
 	}
@@ -1505,5 +1611,16 @@ docs_verify :: proc() -> bool {
 		return false
 	}
 	// 3. Build the full static site (syntax highlighting + reference pages + internal link check).
-	return site()
+	site() or_return
+	// Verify glossary <abbr> tooltips were rendered into generated reference HTML.
+	handles_html, h_err := os.read_entire_file("build/site/reference/handles.html", context.allocator)
+	if h_err != nil {
+		fmt.eprintfln("formula: cannot read generated reference/handles.html: %v", h_err)
+		return false
+	}
+	if !strings.contains(string(handles_html), ">ABA-safe</abbr>") || !strings.contains(string(handles_html), ">ZII</abbr>") {
+		fmt.eprintln("formula: expected <abbr> tooltips for ABA-safe and ZII in build/site/reference/handles.html")
+		return false
+	}
+	return true
 }
