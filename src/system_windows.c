@@ -336,6 +336,12 @@ void *system_reserve(u64 size) {
     return result;
 }
 
+void system_commit(void *address, u64 size) {
+    if (address != NULL && size > 0) {
+        VirtualAlloc(address, size, WIN_MEM_COMMIT, WIN_PAGE_READWRITE);
+    }
+}
+
 void system_release(void *address, u64 size) {
     (void)size;
     if (address != NULL) {

@@ -91,7 +91,7 @@ compiler_build :: proc(compiler: Compiler, release: bool, sources: []string, fol
 		res_path := fmt.tprintf("%s/formula.res", object_folder)
 		run({"rc", "/nologo", "/fo", res_path, "src/formula.rc"}) or_return
 		command: [dynamic]string
-		append(&command, "clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Isrc")
+		append(&command, "clang", "-std=c11", "-fno-builtin", "-Wall", "-Wextra", "-Werror", "-Isrc")
 		if release {
 			append(&command, "-O2")
 		} else {

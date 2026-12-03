@@ -2639,6 +2639,11 @@ static bool assignable(Checker *c, Operand operand, u32 type) {
 static u32 group_choose(Checker *c, u32 call, u32 group) {
     Source *s = c->source;
     Types *types = c->types;
+    if (c->speculative) {
+        // Checking group members records facts on nodes outside this body.
+        speculation_fail();
+        return 0;
+    }
     u32 arguments = s->node_b[call];
     u32 count = list_count(s, arguments);
     u32 members = s->node_a[group];

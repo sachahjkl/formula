@@ -34,10 +34,24 @@ typedef struct Text {
 
 #define TEXT(literal) ((Text){(const u8 *)(literal), sizeof(literal) - 1})
 
+#if defined(_WIN32)
+// Route memory primitives to our scalar/SSE2 implementations on Windows so
+// MSVC CRT's AVX2 memcpy/memset never fault inside VEH demand-commit arenas
+// with live upper YMM registers.
+void *formula_memcpy(void *destination, const void *source, u64 count);
+void *formula_memmove(void *destination, const void *source, u64 count);
+void *formula_memset(void *destination, int value, u64 count);
+int formula_memcmp(const void *a, const void *b, u64 count);
+#define memcpy formula_memcpy
+#define memmove formula_memmove
+#define memset formula_memset
+#define memcmp formula_memcmp
+#else
 void *memcpy(void *destination, const void *source, u64 count);
 void *memmove(void *destination, const void *source, u64 count);
 void *memset(void *destination, int value, u64 count);
 int memcmp(const void *a, const void *b, u64 count);
+#endif
 
 bool text_equal(Text a, Text b);
 Text text_of_c(const char *bytes);

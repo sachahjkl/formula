@@ -243,56 +243,70 @@ static u32 shape_intern(Types *types, Type_Kind kind, u32 element, u64 count, u3
 u32 type_pointer(Types *types, u32 element) {
     bool created;
     u32 result = shape_intern(types, KIND_POINTER, element, 0, 0, 0, 0, 0, 0, 0, &created);
-    types->sizes[result] = 8;
-    types->aligns[result] = 8;
+    if (created) {
+        types->sizes[result] = 8;
+        types->aligns[result] = 8;
+    }
     return result;
 }
 
 u32 type_pointer_volatile(Types *types, u32 element) {
     bool created;
     u32 result = shape_intern(types, KIND_POINTER, element, 0, 0, 0, 0, 0, TYPE_FLAG_VOLATILE, 0, &created);
-    types->sizes[result] = 8;
-    types->aligns[result] = 8;
+    if (created) {
+        types->sizes[result] = 8;
+        types->aligns[result] = 8;
+    }
     return result;
 }
 
 u32 type_multi_pointer(Types *types, u32 element) {
     bool created;
     u32 result = shape_intern(types, KIND_MULTI_POINTER, element, 0, 0, 0, 0, 0, 0, 0, &created);
-    types->sizes[result] = 8;
-    types->aligns[result] = 8;
+    if (created) {
+        types->sizes[result] = 8;
+        types->aligns[result] = 8;
+    }
     return result;
 }
 
 u32 type_multi_pointer_volatile(Types *types, u32 element) {
     bool created;
     u32 result = shape_intern(types, KIND_MULTI_POINTER, element, 0, 0, 0, 0, 0, TYPE_FLAG_VOLATILE, 0, &created);
-    types->sizes[result] = 8;
-    types->aligns[result] = 8;
+    if (created) {
+        types->sizes[result] = 8;
+        types->aligns[result] = 8;
+    }
     return result;
 }
 
 u32 type_slice(Types *types, u32 element) {
     bool created;
     u32 result = shape_intern(types, KIND_SLICE, element, 0, 0, 0, 0, 0, 0, 0, &created);
-    types->sizes[result] = 16;
-    types->aligns[result] = 8;
+    if (created) {
+        types->sizes[result] = 16;
+        types->aligns[result] = 8;
+    }
     return result;
 }
 
 u32 type_array(Types *types, u32 element, u64 count, u32 index_type) {
     bool created;
     u32 result = shape_intern(types, KIND_ARRAY, element, count, index_type, 0, 0, 0, 0, 0, &created);
-    types->sizes[result] = types->sizes[element] * count;
-    types->aligns[result] = types->aligns[element];
+    if (created) {
+        types->sizes[result] = types->sizes[element] * count;
+        types->aligns[result] = types->aligns[element];
+    }
     return result;
 }
 
 u32 type_simd(Types *types, u32 element, u64 count) {
     bool created;
     u32 result = shape_intern(types, KIND_SIMD, element, count, 0, 0, 0, 0, 0, 0, &created);
-    types->sizes[result] = types->sizes[element] * count;
-    types->aligns[result] = (u32)types->sizes[result];
+    if (created) {
+        types->sizes[result] = types->sizes[element] * count;
+        types->aligns[result] = (u32)types->sizes[result];
+    }
     return result;
 }
 
@@ -363,10 +377,12 @@ static void pending_fields_back(Types *types, u32 first_field, u32 count, bool c
 u32 type_procedure(Types *types, u32 first_field, u32 parameter_count, u32 result_count, u8 flags, u8 call_form) {
     bool created;
     u32 result = shape_intern(types, KIND_PROCEDURE, 0, 0, 0, first_field, parameter_count, result_count, flags, call_form, &created);
-    types->sizes[result] = 8;
-    types->aligns[result] = 8;
+    if (created) {
+        types->sizes[result] = 8;
+        types->aligns[result] = 8;
+    }
     // An equal shape exists: the new fields are not needed.
-    if (!created && first_field + parameter_count + result_count == types->field_count) types->field_count = first_field;
+    if (!created && !types->frozen && first_field + parameter_count + result_count == types->field_count) types->field_count = first_field;
     pending_fields_back(types, first_field, parameter_count + result_count, created);
     return result;
 }
@@ -383,7 +399,7 @@ u32 type_struct(Types *types, u32 first_field, u32 field_count, u8 flags, u32 al
     bool created;
     u32 result = shape_intern(types, KIND_STRUCT, 0, align_override, 0, first_field, field_count, 0, flags, 0, &created);
     if (created) type_layout_struct(types, result, align_override);
-    if (!created && first_field + field_count == types->field_count) types->field_count = first_field;
+    if (!created && !types->frozen && first_field + field_count == types->field_count) types->field_count = first_field;
     pending_fields_back(types, first_field, field_count, created);
     return result;
 }

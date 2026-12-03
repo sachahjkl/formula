@@ -11,6 +11,8 @@ typedef struct Arena {
     u64 reserved;
     // The bytes past this mark were never given: the system gives them as zero.
     u64 touched;
+    // Contiguous prefix [0, committed) already backed by committed pages on Windows.
+    u64 committed;
 } Arena;
 
 bool arena_create(Arena *arena, u64 reserved);

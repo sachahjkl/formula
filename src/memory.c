@@ -2,7 +2,7 @@
 // no C library, the compiler gives them itself.
 #include "base.h"
 
-#if !defined(_WIN32) && !defined(FORMULA_SANITIZE)
+#if !defined(FORMULA_SANITIZE)
 void *memcpy(void *destination, const void *source, u64 count) {
     u8 *to = destination;
     const u8 *from = source;

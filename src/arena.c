@@ -12,6 +12,7 @@ bool arena_create(Arena *arena, u64 reserved) {
     arena->used = 0;
     arena->reserved = reserved;
     arena->touched = 0;
+    arena->committed = 0;
     return arena->base != NULL;
 }
 
@@ -28,6 +29,7 @@ void arena_destroy(Arena *arena) {
     arena->used = 0;
     arena->reserved = 0;
     arena->touched = 0;
+    arena->committed = 0;
 }
 
 void arena_reset(Arena *arena) {
@@ -38,12 +40,34 @@ void arena_reset(Arena *arena) {
     arena->used = 0;
 }
 
+#if defined(_WIN32)
+// Pre-commit small allocations (<= 64 KiB) so compiler-emitted struct copies
+// never fault into VEH on uncommitted pages; sparse multi-megabyte tables stay
+// demand-committed.
+static void arena_commit_small(Arena *arena, u64 start, u64 size) {
+    if (size <= ((u64)1 << 16)) {
+        u64 chunk = (u64)1 << 16;
+        u64 commit_start = start & ~(chunk - 1);
+        u64 commit_end = (start + size + chunk - 1) & ~(chunk - 1);
+        if (commit_end > arena->reserved) commit_end = arena->reserved;
+        if (commit_end > arena->committed) {
+            u64 from_commit = commit_start > arena->committed ? commit_start : arena->committed;
+            if (commit_end > from_commit) system_commit(arena->base + from_commit, commit_end - from_commit);
+            if (commit_start <= arena->committed) arena->committed = commit_end;
+        }
+    }
+}
+#endif
+
 void *arena_push(Arena *arena, u64 size, u64 alignment) {
     u64 from = arena->used;
     u64 start = (from + alignment - 1) & ~(alignment - 1);
     if (start + size > arena->reserved) fault_stop(__FILE__, __LINE__, "an arena is full");
     arena->used = start + size;
     u8 *memory = arena->base + start;
+#if defined(_WIN32)
+    arena_commit_small(arena, start, size);
+#endif
 #if defined(FORMULA_SANITIZE)
     if (start + size > from) ASAN_UNPOISON_MEMORY_REGION(arena->base + from, (start + size) - from);
 #endif
@@ -65,6 +89,9 @@ void *arena_push_uninitialized(Arena *arena, u64 size, u64 alignment) {
     u64 start = (from + alignment - 1) & ~(alignment - 1);
     if (start + size > arena->reserved) fault_stop(__FILE__, __LINE__, "an arena is full");
     arena->used = start + size;
+#if defined(_WIN32)
+    arena_commit_small(arena, start, size);
+#endif
 #if defined(FORMULA_SANITIZE)
     if (start + size > from) ASAN_UNPOISON_MEMORY_REGION(arena->base + from, (start + size) - from);
 #endif

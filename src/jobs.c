@@ -43,10 +43,10 @@ static void job_worker_entry(void *argument) {
     Job_Worker *worker = (Job_Worker *)argument;
     u32 seen = worker->start_epoch;
     for (;;) {
-        u32 epoch = job_epoch;
+        u32 epoch = system_atomic_add(&job_epoch, 0);
         while (epoch == seen) {
             system_wait(&job_epoch, seen);
-            epoch = job_epoch;
+            epoch = system_atomic_add(&job_epoch, 0);
         }
         seen = epoch;
         job_loop(job_batch, worker->index);
@@ -82,7 +82,7 @@ void jobs_run(Arena *arena, u32 threads, u64 seed, u32 count, Job_Work *work, vo
     while (job_started < threads) {
         Job_Worker *worker = &job_workers[job_started];
         worker->index = job_started;
-        worker->start_epoch = job_epoch;
+        worker->start_epoch = system_atomic_add(&job_epoch, 0);
         worker->stack = (u8 *)system_reserve(WORKER_STACK_SIZE);
         bool ready = worker->stack != NULL && thread_context_create(&worker->context);
         if (!ready || !system_thread_start(&worker->thread, job_worker_entry, worker, worker->stack + WORKER_STACK_SIZE, &worker->context)) break;
@@ -91,16 +91,16 @@ void jobs_run(Arena *arena, u32 threads, u64 seed, u32 count, Job_Work *work, vo
     Job_Batch batch = {work, argument, order, count, threads, 0};
     if (job_started > 1) {
         job_batch = &batch;
-        job_running = job_started - 1;
+        system_atomic_add(&job_running, job_started - 1);
         system_atomic_add(&job_epoch, 1);
         system_wake(&job_epoch, JOB_THREADS_MOST);
     }
     job_loop(&batch, 0);
     if (job_started > 1) {
-        u32 running = job_running;
+        u32 running = system_atomic_add(&job_running, 0);
         while (running != 0) {
             system_wait(&job_running, running);
-            running = job_running;
+            running = system_atomic_add(&job_running, 0);
         }
     }
     temp_end(temp);

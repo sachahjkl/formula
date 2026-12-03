@@ -605,16 +605,21 @@ u32 procedure_register(Checker *c, u32 node, u32 entity, u32 type) {
     }
     if (result != NO_PROCEDURE) {
         // Taken back.
+        program->procedure_nodes[result] = node;
+        program->procedure_entities[result] = entity;
+        program->procedure_types[result] = type;
     } else if (c->speculative) {
+        // Registering a new procedure mutates shared program tables, so fail
+        // speculation without touching the sentinel slot from worker threads.
         speculation_fail();
         result = program->procedure_capacity - 1;
     } else {
         if (program->procedure_count == program->procedure_capacity - 1) fault_stop(__FILE__, __LINE__, "the procedures passed their bound");
         result = program->procedure_count++;
+        program->procedure_nodes[result] = node;
+        program->procedure_entities[result] = entity;
+        program->procedure_types[result] = type;
     }
-    program->procedure_nodes[result] = node;
-    program->procedure_entities[result] = entity;
-    program->procedure_types[result] = type;
     return result;
 }
 

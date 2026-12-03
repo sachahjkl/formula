@@ -9,6 +9,9 @@
 // first write. Gives NULL when the system refuses.
 void *system_reserve(u64 size);
 void system_release(void *address, u64 size);
+#if defined(_WIN32)
+void system_commit(void *address, u64 size);
+#endif
 
 // Memory that holds code to run, for the in-memory runner of the tests:
 // writable first, then each range gets its access.
