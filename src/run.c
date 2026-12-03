@@ -466,6 +466,47 @@ static i64 host_call(Interpreter *in, Builtin builtin, const i64 *arguments, u32
         if (w != NULL) result = (i64)heap_slice(in, w->program->rebases.items, w->program->rebases.count, 4);
         break;
     }
+    case BUILTIN_HOST_OUTPUT_CODE_REFERENCES: {
+        Workspace *w = workspace_of(in, arguments[0], procedure, true);
+        if (w != NULL) result = (i64)heap_slice(in, w->program->code_references.items, w->program->code_references.count, 4);
+        break;
+    }
+    case BUILTIN_HOST_FOREIGN_COUNT: {
+        Workspace *w = workspace_of(in, arguments[0], procedure, true);
+        if (w != NULL) result = (i64)w->program->foreign_procedures.count;
+        break;
+    }
+    case BUILTIN_HOST_FOREIGN_NAME:
+    case BUILTIN_HOST_FOREIGN_PLACE: {
+        Workspace *w = workspace_of(in, arguments[0], procedure, true);
+        if (w != NULL) {
+            Program *p = w->program;
+            if (arguments[1] < 0 || arguments[1] >= (i64)p->foreign_procedures.count) {
+                fault(in, "this foreign procedure does not exist", procedure);
+            } else {
+                u32 idx = p->foreign_procedures.items[arguments[1]];
+                if (builtin == BUILTIN_HOST_FOREIGN_NAME) {
+                    Text pname = procedure_name(p, idx);
+                    result = (i64)heap_slice(in, pname.bytes, pname.count, 1);
+                } else {
+                    result = (i64)p->code_starts[idx];
+                }
+            }
+        }
+        break;
+    }
+    case BUILTIN_HOST_PROCEDURE_IS_FOREIGN: {
+        Workspace *w = workspace_of(in, arguments[0], procedure, true);
+        if (w != NULL) {
+            Program *p = w->program;
+            if (arguments[1] < 0 || arguments[1] >= (i64)p->procedure_count) {
+                fault(in, "this procedure does not exist", procedure);
+            } else {
+                result = p->procedure_imports[arguments[1]] ? 1 : 0;
+            }
+        }
+        break;
+    }
     case BUILTIN_HOST_PROCEDURE_PLACE: {
         Workspace *w = workspace_of(in, arguments[0], procedure, true);
         result = -1;

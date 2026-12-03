@@ -1818,6 +1818,11 @@ static Operand check_host(Checker *c, u32 node, Builtin builtin) {
         "Wii",   // procedure_size(w, i) -> int
         "Wsi",   // global_place(w, name) -> int
         "Wis",   // declaration_module(w, i) -> string
+        "Wi",    // foreign_count(w) -> int
+        "Wis",   // foreign_name(w, i) -> string
+        "Wii",   // foreign_place(w, i) -> int
+        "Wib",   // procedure_is_foreign(w, i) -> bool
+        "Ww",    // output_code_references(w) -> []u32
     };
     const char *signature = signatures[builtin - BUILTIN_HOST_WORKSPACE_CREATE];
     u32 length = 0;
@@ -2101,6 +2106,11 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
     case BUILTIN_HOST_PROCEDURE_SIZE:
     case BUILTIN_HOST_GLOBAL_PLACE:
     case BUILTIN_HOST_DECLARATION_MODULE:
+    case BUILTIN_HOST_FOREIGN_COUNT:
+    case BUILTIN_HOST_FOREIGN_NAME:
+    case BUILTIN_HOST_FOREIGN_PLACE:
+    case BUILTIN_HOST_PROCEDURE_IS_FOREIGN:
+    case BUILTIN_HOST_OUTPUT_CODE_REFERENCES:
         result = check_host(c, node, builtin);
         break;
     case BUILTIN_SIMD_ADD: case BUILTIN_SIMD_SUB: case BUILTIN_SIMD_MUL: case BUILTIN_SIMD_DIV: case BUILTIN_SIMD_REM:

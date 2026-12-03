@@ -2313,10 +2313,26 @@ bool generate(Arena *arena, Program *program) {
         }
     }
     if (result) {
+        u8 *foreign_used = ARENA_PUSH_ARRAY(arena, u8, program->procedure_count + 1);
         for (u32 i = 0; i + 1 < calls.count; i += 2) {
             u32 at = calls.items[i];
             u32 target = calls.items[i + 1];
             x64_write_u32_at(code.base + at, (u32)(i32)(program->code_starts[target] - (at + 4)));
+            if (target < program->procedure_count && program->procedure_imports[target]) {
+                foreign_used[target] = 1;
+            }
+        }
+        for (u32 i = 0; i + 3 < program->data_pointers.count; i += 4) {
+            u32 target_section = program->data_pointers.items[i + 2];
+            u32 target_offset = program->data_pointers.items[i + 3];
+            if (target_section == SECTION_PROCEDURE && target_offset < program->procedure_count &&
+                program->procedure_imports[target_offset]) {
+                foreign_used[target_offset] = 1;
+            }
+        }
+        program->foreign_procedures = (U32_Array){0};
+        for (u32 p = 0; p < program->procedure_count; p++) {
+            if (foreign_used[p]) u32_array_push(program->lists, &program->foreign_procedures, p);
         }
         program->code = code.base;
         program->code_size = (u32)code.used;

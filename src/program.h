@@ -174,6 +174,11 @@ typedef enum Builtin {
     BUILTIN_HOST_PROCEDURE_SIZE,
     BUILTIN_HOST_GLOBAL_PLACE,
     BUILTIN_HOST_DECLARATION_MODULE,
+    BUILTIN_HOST_FOREIGN_COUNT,
+    BUILTIN_HOST_FOREIGN_NAME,
+    BUILTIN_HOST_FOREIGN_PLACE,
+    BUILTIN_HOST_PROCEDURE_IS_FOREIGN,
+    BUILTIN_HOST_OUTPUT_CODE_REFERENCES,
     BUILTIN_SIMD_ADD,
     BUILTIN_SIMD_SUB,
     BUILTIN_SIMD_MUL,
@@ -358,6 +363,7 @@ typedef struct Program {
     u64 rodata_start;
     u64 data_start;
     U32_Array rebases;
+    U32_Array foreign_procedures; // referenced foreign procedure indices in code order
 } Program;
 
 // The procedure that a name at the level of the file declares, or NO_PROCEDURE.

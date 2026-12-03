@@ -447,14 +447,19 @@ static void compiler_module_create(Checker *c, u32 module) {
         {"procedure_size", BUILTIN_HOST_PROCEDURE_SIZE},
         {"global_place", BUILTIN_HOST_GLOBAL_PLACE},
         {"declaration_module", BUILTIN_HOST_DECLARATION_MODULE},
+        {"foreign_count", BUILTIN_HOST_FOREIGN_COUNT},
+        {"foreign_name", BUILTIN_HOST_FOREIGN_NAME},
+        {"foreign_place", BUILTIN_HOST_FOREIGN_PLACE},
+        {"procedure_is_foreign", BUILTIN_HOST_PROCEDURE_IS_FOREIGN},
+        {"output_code_references", BUILTIN_HOST_OUTPUT_CODE_REFERENCES},
     };
-    c->module_capacities[module] = 64;
-    c->module_slots[module] = ARENA_PUSH_ARRAY(c->arena, u32, 64);
+    c->module_capacities[module] = 128;
+    c->module_slots[module] = ARENA_PUSH_ARRAY(c->arena, u32, 128);
     for (u32 i = 0; i < COUNT_OF(procedures); i++) {
         u32 entity = entity_add(c, ENTITY_BUILTIN, text_of_c(procedures[i].name), 0);
         c->program->entities.states[entity] = ENTITY_RESOLVED;
         c->program->entities.procedures[entity] = procedures[i].builtin;
-        table_insert(c, c->module_slots[module], 64, entity);
+        table_insert(c, c->module_slots[module], 128, entity);
     }
 }
 

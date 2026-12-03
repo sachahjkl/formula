@@ -65,6 +65,7 @@ efi_test :: proc() -> bool {
 	when ODIN_OS == .Windows {
 		return true
 	} else {
+		raylib_poc_test() or_return
 		modus_boot_test() or_return
 		return modus_host_tests()
 	}
@@ -219,6 +220,213 @@ stdlib_os_test :: proc() -> bool {
 				fmt.eprintfln("formula: stdlib_os smoke by %s gave exit %d and output %q", name, state.exit_code, string(output))
 				return false
 			}
+		}
+	}
+	return true
+}
+
+// Reads the PT_INTERP dynamic linker path from `/proc/self/exe` so dynamic
+// ELF tests execute on both standard Linux and NixOS.
+host_elf_interpreter :: proc() -> (interpreter: string, ok: bool) {
+	bytes, read_error := os.read_entire_file("/proc/self/exe", context.allocator)
+	if read_error != nil || len(bytes) < 64 {
+		return "", false
+	}
+	if bytes[0] != 0x7F || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F' || bytes[4] != 2 {
+		return "", false
+	}
+	phoff := int(read_u64(bytes, 32))
+	phentsize := read_u16(bytes, 54)
+	phnum := read_u16(bytes, 56)
+	if phoff < 0 || phentsize < 56 || phnum <= 0 || phoff + phentsize * phnum > len(bytes) {
+		return "", false
+	}
+	for i in 0 ..< phnum {
+		at := phoff + i * phentsize
+		if read_u32(bytes, at) == 3 { // PT_INTERP
+			offset := int(read_u64(bytes, at + 8))
+			return read_cstring(bytes, offset)
+		}
+	}
+	return "", false
+}
+
+// Validates the emitted dynamic ELF executable (`ET_EXEC`) and relocatable ELF
+// object (`ET_REL`) of `examples/raylib_poc`, ensuring auto-discovered imports
+// emit exactly 15 symbols and omit unused `CloseWindow`.
+raylib_poc_elf_check :: proc(dyn_bytes: []byte, obj_bytes: []byte, label: string) -> bool {
+	fail :: proc(label: string, fact: string) -> bool {
+		fmt.eprintfln("formula: %s: %s", label, fact)
+		return false
+	}
+	// Check dynamic ET_EXEC `.dynsym` count (1 + 15 = 16) and `.dynstr`.
+	if len(dyn_bytes) < 64 || dyn_bytes[0] != 0x7F || dyn_bytes[1] != 'E' || dyn_bytes[2] != 'L' || dyn_bytes[3] != 'F' || read_u16(dyn_bytes, 16) != 2 {
+		return fail(label, "dynamic output is not an ELF64 ET_EXEC")
+	}
+	dyn_shoff := int(read_u64(dyn_bytes, 40))
+	dyn_shnum := read_u16(dyn_bytes, 60)
+	if dyn_shoff <= 0 || dyn_shnum < 7 || dyn_shoff + dyn_shnum * 64 > len(dyn_bytes) {
+		return fail(label, "dynamic output has malformed section headers")
+	}
+	dynsym_size := int(read_u64(dyn_bytes, dyn_shoff + 5 * 64 + 32))
+	dynstr_off := int(read_u64(dyn_bytes, dyn_shoff + 6 * 64 + 24))
+	dynstr_size := int(read_u64(dyn_bytes, dyn_shoff + 6 * 64 + 32))
+	if dynsym_size != 16 * 24 {
+		return fail(label, fmt.tprintf("expected 15 auto-discovered dynamic imports (16 .dynsym entries), got %d", dynsym_size / 24))
+	}
+	if dynstr_off < 0 || dynstr_off + dynstr_size > len(dyn_bytes) || strings.contains(string(dyn_bytes[dynstr_off:dynstr_off + dynstr_size]), "CloseWindow\x00") {
+		return fail(label, "dynamic output imported unused symbol CloseWindow")
+	}
+
+	// Check relocatable ET_REL `.symtab` (15 SHN_UNDEF symbols, global `main`, no `CloseWindow`).
+	if len(obj_bytes) < 64 || obj_bytes[0] != 0x7F || obj_bytes[1] != 'E' || obj_bytes[2] != 'L' || obj_bytes[3] != 'F' || read_u16(obj_bytes, 16) != 1 || read_u16(obj_bytes, 56) != 0 {
+		return fail(label, "object output is not an ELF64 ET_REL")
+	}
+	obj_shoff := int(read_u64(obj_bytes, 40))
+	obj_shnum := read_u16(obj_bytes, 60)
+	obj_shstrndx := read_u16(obj_bytes, 62)
+	if obj_shoff <= 0 || obj_shnum < 8 || obj_shstrndx >= obj_shnum || obj_shoff + obj_shnum * 64 > len(obj_bytes) {
+		return fail(label, "object output has malformed section headers")
+	}
+	shstr_off := int(read_u64(obj_bytes, obj_shoff + obj_shstrndx * 64 + 24))
+	shstr_size := int(read_u64(obj_bytes, obj_shoff + obj_shstrndx * 64 + 32))
+	if shstr_off < 0 || shstr_off + shstr_size > len(obj_bytes) || !strings.contains(string(obj_bytes[shstr_off:shstr_off + shstr_size]), ".note.GNU-stack\x00") {
+		return fail(label, "object output is missing .note.GNU-stack")
+	}
+	undef_count := 0
+	seen_main := false
+	for s in 0 ..< obj_shnum {
+		hdr := obj_shoff + s * 64
+		if read_u32(obj_bytes, hdr + 4) != 2 { // SHT_SYMTAB
+			continue
+		}
+		sym_off := int(read_u64(obj_bytes, hdr + 24))
+		sym_size := int(read_u64(obj_bytes, hdr + 32))
+		str_idx := read_u32(obj_bytes, hdr + 40)
+		first_global := read_u32(obj_bytes, hdr + 44)
+		str_off := int(read_u64(obj_bytes, obj_shoff + str_idx * 64 + 24))
+		str_size := int(read_u64(obj_bytes, obj_shoff + str_idx * 64 + 32))
+		if sym_off < 0 || sym_off + sym_size > len(obj_bytes) || str_off < 0 || str_off + str_size > len(obj_bytes) {
+			return fail(label, "object output has out-of-bounds .symtab/.strtab")
+		}
+		if strings.contains(string(obj_bytes[str_off:str_off + str_size]), "CloseWindow\x00") {
+			return fail(label, "object output emitted unused symbol CloseWindow")
+		}
+		count := sym_size / 24
+		for i in 1 ..< count {
+			ent := sym_off + i * 24
+			name_off := read_u32(obj_bytes, ent + 0)
+			bind := obj_bytes[ent + 4] >> 4
+			shndx := read_u16(obj_bytes, ent + 6)
+			if i < first_global && bind != 0 {
+				return fail(label, "non-local symbol before .symtab sh_info")
+			}
+			if i >= first_global && bind == 0 {
+				return fail(label, "local symbol at or after .symtab sh_info")
+			}
+			if shndx == 0 {
+				undef_count += 1
+			}
+			if bind == 1 && shndx != 0 && name_off > 0 {
+				sym_name, name_ok := read_cstring(obj_bytes, str_off + name_off)
+				if name_ok && sym_name == "main" {
+					seen_main = true
+				}
+			}
+		}
+	}
+	if !seen_main || undef_count != 15 {
+		return fail(label, fmt.tprintf("object output expected global main and 15 SHN_UNDEF symbols, got main=%v undef=%d", seen_main, undef_count))
+	}
+	return true
+}
+
+// End-to-end Linux C FFI verification for `examples/raylib_poc`:
+// 1. Builds `raylib_poc` (zero-linker dynamic ELF with auto-discovered imports)
+//    and `raylib_poc.o` (`ET_REL` object) with clang, chibicc, and --release,
+//    checking byte-for-byte identity between clang and chibicc.
+// 2. Compiles `mock_raylib.c` into both `libmockraylib.so` and static archive
+//    `libmockraylib.a`, links `raylib_poc.o` + `libmockraylib.a` with `cc -no-pie`,
+//    and executes both dynamic and static binaries (debug + release) -> exit 0.
+raylib_poc_test :: proc() -> bool {
+	interpreter, interp_ok := host_elf_interpreter()
+	if !interp_ok {
+		interpreter = "/lib64/ld-linux-x86-64.so.2"
+	}
+	define_interp := fmt.tprintf("ELF_INTERPRETER=%s", interpreter)
+	dyn_files: [Compiler][]byte
+	obj_files: [Compiler][]byte
+	for compiler in Compiler {
+		name := COMPILER_NAMES[compiler]
+		folder := fmt.tprintf("build/examples/raylib_poc/%s", name)
+		state, output := command_to_file({compiler_path_for(name), "--out", folder, "--define", define_interp, "build", "examples/raylib_poc/build.fm"}, fmt.tprintf("build/%s/raylib-poc-build-output", name)) or_return
+		if state.exit_code != 0 {
+			fmt.eprintfln("formula: the build of examples/raylib_poc by %s failed:\n%s", name, string(output))
+			return false
+		}
+		dyn_path := fmt.tprintf("%s/raylib_poc", folder)
+		obj_path := fmt.tprintf("%s/raylib_poc.o", folder)
+		dyn_bytes, dyn_err := os.read_entire_file(dyn_path, context.allocator)
+		if dyn_err != nil {
+			fmt.eprintfln("formula: examples/raylib_poc wrote no %s: %v", dyn_path, dyn_err)
+			return false
+		}
+		obj_bytes, obj_err := os.read_entire_file(obj_path, context.allocator)
+		if obj_err != nil {
+			fmt.eprintfln("formula: examples/raylib_poc wrote no %s: %v", obj_path, obj_err)
+			return false
+		}
+		dyn_files[compiler] = dyn_bytes
+		obj_files[compiler] = obj_bytes
+	}
+	if string(dyn_files[.Clang]) != string(dyn_files[.Chibicc]) {
+		fmt.eprintln("formula: the outputs raylib_poc of examples/raylib_poc from clang and chibicc differ")
+		return false
+	}
+	if string(obj_files[.Clang]) != string(obj_files[.Chibicc]) {
+		fmt.eprintln("formula: the outputs raylib_poc.o of examples/raylib_poc from clang and chibicc differ")
+		return false
+	}
+
+	release_folder :: "build/examples/raylib_poc/release"
+	rel_state, rel_output := command_to_file({compiler_path_for("clang"), "--release", "--out", release_folder, "--define", define_interp, "build", "examples/raylib_poc/build.fm"}, "build/clang/raylib-poc-release-build-output") or_return
+	if rel_state.exit_code != 0 {
+		fmt.eprintfln("formula: the release build of examples/raylib_poc failed:\n%s", string(rel_output))
+		return false
+	}
+	rel_dyn, rel_dyn_err := os.read_entire_file(release_folder + "/raylib_poc", context.allocator)
+	if rel_dyn_err != nil {
+		fmt.eprintfln("formula: release examples/raylib_poc wrote no raylib_poc: %v", rel_dyn_err)
+		return false
+	}
+	rel_obj, rel_obj_err := os.read_entire_file(release_folder + "/raylib_poc.o", context.allocator)
+	if rel_obj_err != nil {
+		fmt.eprintfln("formula: release examples/raylib_poc wrote no raylib_poc.o: %v", rel_obj_err)
+		return false
+	}
+
+	raylib_poc_elf_check(dyn_files[.Clang], obj_files[.Clang], "examples/raylib_poc (debug)") or_return
+	raylib_poc_elf_check(rel_dyn, rel_obj, "examples/raylib_poc (release)") or_return
+
+	// Build shared `.so` and static archive `.a` from `mock_raylib.c`, link and execute both debug & release.
+	clang_folder :: "build/examples/raylib_poc/clang"
+	run({"cc", "-O2", "-shared", "-fPIC", "examples/raylib_poc/mock_raylib.c", "-o", clang_folder + "/libmockraylib.so"}) or_return
+	run({"cc", "-O2", "-shared", "-fPIC", "examples/raylib_poc/mock_raylib.c", "-o", release_folder + "/libmockraylib.so"}) or_return
+	run({"cc", "-O2", "-c", "examples/raylib_poc/mock_raylib.c", "-o", clang_folder + "/mock_raylib.o"}) or_return
+	run({"ar", "rcs", clang_folder + "/libmockraylib.a", clang_folder + "/mock_raylib.o"}) or_return
+	run({"cc", "-no-pie", clang_folder + "/raylib_poc.o", clang_folder + "/libmockraylib.a", "-o", clang_folder + "/raylib_poc_static"}) or_return
+	run({"cc", "-no-pie", release_folder + "/raylib_poc.o", clang_folder + "/libmockraylib.a", "-o", release_folder + "/raylib_poc_static"}) or_return
+
+	for bin_path in ([4]string{
+		clang_folder + "/raylib_poc",
+		release_folder + "/raylib_poc",
+		clang_folder + "/raylib_poc_static",
+		release_folder + "/raylib_poc_static",
+	}) {
+		run_state, run_output := command_to_file({bin_path}, "build/examples/raylib_poc/run-output") or_return
+		if run_state.exit_code != 0 {
+			fmt.eprintfln("formula: %s exited with %d:\n%s", bin_path, run_state.exit_code, string(run_output))
+			return false
 		}
 	}
 	return true

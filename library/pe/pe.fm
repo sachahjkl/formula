@@ -95,9 +95,8 @@ WINDOWS_STUB_EXIT :: 0x1A    // ends at 0x1E
 
 // Internal resolved DLL import entry during Windows PE32+ emission.
 Resolved_Import :: struct {
-	procedure_name:    string,
-	declaration_place: int,
-	iat_rva:           int,
+	procedure_name: string,
+	iat_rva:        int,
 }
 
 // Internal resolved DLL library entry during Windows PE32+ emission.
@@ -306,11 +305,30 @@ file :: proc(workspace: compiler.Workspace, entry: string, bindings: []Binding) 
 	return result
 }
 
+// Reports whether `name` is handled by a custom machine-code `Binding`.
+binding_contains :: proc "contextless" (bindings: []Binding, name: string) -> bool {
+	for binding in bindings {
+		if strings_equal(binding.name, name) do return true
+	}
+	return false
+}
+
+// Reports whether `name` matches any referenced foreign procedure in `workspace`.
+foreign_referenced :: proc(workspace: compiler.Workspace, foreign_total: int, name: string) -> bool {
+	for index in 0 ..< foreign_total {
+		if strings_equal(compiler.foreign_name(workspace, index), name) do return true
+	}
+	return false
+}
+
 // Builds a standalone Windows x86-64 PE32+ executable for `workspace` with
 // `subsystem` (`SUBSYSTEM_WINDOWS_CUI` or `SUBSYSTEM_WINDOWS_GUI`), `.idata`
 // DLL imports from `imports`, optional `bindings`, and a startup stub that
 // initializes the Formula context in r15, calls `entry`, and exits via
-// ExitProcess.
+// ExitProcess. When a single `Import_Library` has empty `procedures`, all
+// referenced non-bound foreign procedures in `workspace` are imported
+// automatically; when `procedures` is non-empty, only symbols referenced by
+// `workspace` are emitted into `.idata`.
 file_windows :: proc(workspace: compiler.Workspace, entry: string, subsystem: int, imports: []Import_Library, bindings: []Binding) -> []u8 {
 	result: []u8
 	main := compiler.procedure_place(workspace, entry)
@@ -332,10 +350,11 @@ file_windows :: proc(workspace: compiler.Workspace, entry: string, subsystem: in
 		if index > 0 && places[index] <= places[index - 1] do ok = false
 	}
 
-	// Resolve active DLL imports present in `workspace`, ensuring kernel32.dll
-	// ExitProcess is always present for the Windows entry stub.
+	// Resolve active referenced DLL imports present in `workspace`, ensuring
+	// kernel32.dll ExitProcess is always present for the Windows entry stub.
+	foreign_total := compiler.foreign_count(workspace)
 	library_capacity := len(imports) + 1
-	import_capacity := 1
+	import_capacity := foreign_total + 1
 	for library in imports do import_capacity += len(library.procedures)
 	libraries_bytes := compiler.bytes_new(library_capacity * size_of(Resolved_Library))
 	imports_bytes := compiler.bytes_new(import_capacity * size_of(Resolved_Import))
@@ -349,29 +368,44 @@ file_windows :: proc(workspace: compiler.Workspace, entry: string, subsystem: in
 		if len(library.library_name) == 0 do ok = false
 		is_kernel32 := ascii_equal_fold(library.library_name, "kernel32.dll")
 		first := import_count
-		for procedure_name in library.procedures {
-			if len(procedure_name) == 0 do continue
-			declaration := compiler.procedure_place(workspace, procedure_name)
-			if declaration < 0 do continue
-			duplicate := false
-			for existing in first ..< import_count {
-				if strings_equal(resolved_imports[existing].procedure_name, procedure_name) do duplicate = true
+		if len(library.procedures) == 0 && len(imports) == 1 {
+			for foreign_index in 0 ..< foreign_total {
+				procedure_name := compiler.foreign_name(workspace, foreign_index)
+				if len(procedure_name) == 0 || binding_contains(bindings, procedure_name) do continue
+				duplicate := false
+				for existing in 0 ..< import_count {
+					if strings_equal(resolved_imports[existing].procedure_name, procedure_name) do duplicate = true
+				}
+				if duplicate do continue
+				if is_kernel32 && strings_equal(procedure_name, "ExitProcess") {
+					exit_process_index = import_count
+				}
+				resolved_imports[import_count] = Resolved_Import{
+					procedure_name = procedure_name,
+				}
+				import_count += 1
 			}
-			if duplicate do continue
-			if is_kernel32 && strings_equal(procedure_name, "ExitProcess") {
-				exit_process_index = import_count
+		} else {
+			for procedure_name in library.procedures {
+				if len(procedure_name) == 0 || !foreign_referenced(workspace, foreign_total, procedure_name) do continue
+				duplicate := false
+				for existing in 0 ..< import_count {
+					if strings_equal(resolved_imports[existing].procedure_name, procedure_name) do duplicate = true
+				}
+				if duplicate do continue
+				if is_kernel32 && strings_equal(procedure_name, "ExitProcess") {
+					exit_process_index = import_count
+				}
+				resolved_imports[import_count] = Resolved_Import{
+					procedure_name = procedure_name,
+				}
+				import_count += 1
 			}
-			resolved_imports[import_count] = Resolved_Import{
-				procedure_name = procedure_name,
-				declaration_place = declaration,
-			}
-			import_count += 1
 		}
 		if is_kernel32 && exit_process_index < 0 {
 			exit_process_index = import_count
 			resolved_imports[import_count] = Resolved_Import{
 				procedure_name = "ExitProcess",
-				declaration_place = compiler.procedure_place(workspace, "ExitProcess"),
 			}
 			import_count += 1
 		}
@@ -388,7 +422,6 @@ file_windows :: proc(workspace: compiler.Workspace, entry: string, subsystem: in
 		exit_process_index = import_count
 		resolved_imports[import_count] = Resolved_Import{
 			procedure_name = "ExitProcess",
-			declaration_place = -1,
 		}
 		resolved_libraries[library_count] = Resolved_Library{
 			library_name = "kernel32.dll",
@@ -498,18 +531,27 @@ file_windows :: proc(workspace: compiler.Workspace, entry: string, subsystem: in
 			ilt_cursor += 8
 		}
 
-		// Patch each imported declaration in `.text` with `jmp qword ptr [rip + iat_rva]`.
-		for import_index in 0 ..< import_count {
-			declaration := resolved_imports[import_index].declaration_place
-			if declaration < 0 do continue
-			if declaration + 6 > rodata {
+		// Patch each referenced foreign declaration in `.text` that matches an
+		// imported DLL procedure with `jmp qword ptr [rip + iat_rva]`.
+		for foreign_index in 0 ..< foreign_total {
+			foreign_name := compiler.foreign_name(workspace, foreign_index)
+			matched := -1
+			for import_index in 0 ..< import_count {
+				if strings_equal(resolved_imports[import_index].procedure_name, foreign_name) {
+					matched = import_index
+					break
+				}
+			}
+			if matched < 0 do continue
+			declaration := compiler.foreign_place(workspace, foreign_index)
+			if declaration < 0 || declaration + 6 > rodata {
 				ok = false
 				break
 			}
 			jump_at := HEADERS_SIZE + declaration
 			result[jump_at + 0] = 0xFF
 			result[jump_at + 1] = 0x25
-			put_u32(result, jump_at + 2, resolved_imports[import_index].iat_rva - (IMAGE_PLACE + declaration + 6))
+			put_u32(result, jump_at + 2, resolved_imports[matched].iat_rva - (IMAGE_PLACE + declaration + 6))
 		}
 
 		// Emit the 32-byte Windows entry stub at the start of `.bound`, followed
