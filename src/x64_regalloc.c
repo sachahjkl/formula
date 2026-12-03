@@ -467,7 +467,7 @@ static u32 next_emitted_index(Ir *ir, const U32_Array *list, u32 k) {
     u32 nk = k + 1;
     while (nk < list->count) {
         Ir_Op skip_op = (Ir_Op)ir->ops[list->items[nk]];
-        if (skip_op == IR_NOP || skip_op == IR_CONSTANT || skip_op == IR_SLOT || skip_op == IR_DATA || skip_op == IR_PROCEDURE) nk++;
+        if (skip_op == IR_NOP || skip_op == IR_CONSTANT || skip_op == IR_SLOT || skip_op == IR_SLOT_END || skip_op == IR_DATA || skip_op == IR_PROCEDURE) nk++;
         else break;
     }
     return nk;
@@ -644,6 +644,562 @@ static u64 hole_cost(Generator *g, const Ir_Cfg *cfg, const Loops *loops, u32 lo
         }
     }
     return result;
+}
+
+// Live-range stack-slot coloring for IR_SLOT frame allocations: computes slot
+// provenance, escape status, local points-to dependencies, forward+backward CFG
+// liveness (covering loops and lexical block exits), and deterministically packs
+// non-overlapping slots largest-first to minimize stack frame size.
+static bool slot_address_passthrough(Ir_Op op) {
+    return op == IR_ADD || op == IR_SUBTRACT || op == IR_OR || op == IR_AND || op == IR_XOR ||
+           op == IR_CONVERT || op == IR_BITCAST || op == IR_SELECT || op == IR_PHI;
+}
+
+static bool slot_is_compare(Ir_Op op) {
+    return op == IR_EQUAL || op == IR_NOT_EQUAL || op == IR_LESS || op == IR_LESS_EQUAL ||
+           op == IR_GREATER || op == IR_GREATER_EQUAL;
+}
+
+static bool slot_call_arg_in_memory(Program *program, u32 callee, u32 place) {
+    bool result = false;
+    if (callee < program->procedure_count && !program->procedure_imports[callee]) {
+        Types *types = &program->types;
+        u32 type = program->procedure_types[callee];
+        if (!type_call_is_sysv_c(types, type) && !type_call_is_win64(types, type)) {
+            u32 shift = results_in_memory(types, type) ? 1 : 0;
+            u32 index = place - shift;
+            if (place >= shift && index < types->field_counts[type]) {
+                result = type_in_memory(types, types->field_types[types->field_firsts[type] + index]);
+            }
+        }
+    }
+    return result;
+}
+
+static void slot_origin_merge(u32 *dest, u32 src, u8 *escape, u32 slot_count, bool *changed) {
+    const u32 SLOT_MULTI = 0xFFFFFFFEu;
+    if (src == IR_NO_VALUE) {
+        // Nothing to propagate.
+    } else if (src == SLOT_MULTI) {
+        if (*dest < slot_count) escape[*dest] = 2;
+        if (*dest != SLOT_MULTI) {
+            *dest = SLOT_MULTI;
+            *changed = true;
+        }
+    } else if (*dest == IR_NO_VALUE) {
+        *dest = src;
+        *changed = true;
+    } else if (*dest != src) {
+        if (*dest < slot_count) escape[*dest] = 2;
+        escape[src] = 2;
+        if (*dest != SLOT_MULTI) {
+            *dest = SLOT_MULTI;
+            *changed = true;
+        }
+    }
+}
+
+static void x64_allocate_slots(Generator *g, Arena *scratch, u32 max_position, u32 *spill_offset_out) {
+    Ir *ir = g->ir;
+    Program *program = g->program;
+    u32 n = ir->count;
+    u32 *slot_index = ARENA_PUSH_ARRAY(scratch, u32, n + 1);
+    u32 *slot_values = ARENA_PUSH_ARRAY(scratch, u32, n + 1);
+    u32 slot_count = 0;
+    for (u32 v = 0; v < n; v++) {
+        if (ir->ops[v] == IR_SLOT) {
+            slot_index[v] = slot_count;
+            slot_values[slot_count++] = v;
+        } else {
+            slot_index[v] = IR_NO_VALUE;
+        }
+    }
+    if (slot_count == 0) {
+        *spill_offset_out = 0;
+        return;
+    }
+
+    u32 *origin = ARENA_PUSH_ARRAY(scratch, u32, n + 1);
+    for (u32 v = 0; v < n; v++) origin[v] = slot_index[v];
+    // slot_points[si]: tracks which slot address was stored inside slot si
+    // (IR_NO_VALUE, a single slot index, or SLOT_MULTI).
+    u32 *slot_points = ARENA_PUSH_ARRAY(scratch, u32, slot_count + 1);
+    for (u32 si = 0; si < slot_count; si++) slot_points[si] = IR_NO_VALUE;
+
+    // escape[si]: 0 = non-escaping, 1 = call-pointer-escaped (bounded by IR_SLOT_END if nested),
+    // 2 = hard-escaped (stored to non-local memory, returned, volatile/#secure, multi-slot merge).
+    u8 *escape = ARENA_PUSH_ARRAY(scratch, u8, slot_count + 1);
+    u8 *contents_escaped = ARENA_PUSH_ARRAY(scratch, u8, slot_count + 1);
+    u8 *has_slot_end = ARENA_PUSH_ARRAY(scratch, u8, slot_count + 1);
+    u8 *used_any = ARENA_PUSH_ARRAY(scratch, u8, slot_count + 1);
+
+    // 1. Propagate slot provenance across address arithmetic, conversions, selects,
+    // phis, and store->load / copy chains through local slots (e.g. raw_data(arr[:])
+    // or copies_split 8-byte loads/stores of slices/structs holding stack pointers).
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (u32 i = 0; i < g->order_count; i++) {
+            U32_Array *list = &ir->block_instructions[g->order[i]];
+            for (u32 k = 0; k < list->count; k++) {
+                u32 v = list->items[k];
+                Ir_Op op = (Ir_Op)ir->ops[v];
+                if (slot_address_passthrough(op)) {
+                    IR_FOR_EACH_OPERAND(ir, v, u, {
+                        if (u < n && origin[u] != IR_NO_VALUE) {
+                            slot_origin_merge(&origin[v], origin[u], escape, slot_count, &changed);
+                        }
+                    });
+                } else if (op == IR_STORE || op == IR_VECTOR_STORE) {
+                    u32 dst = ir_operand(ir, ir->a[v]);
+                    u32 val = ir_operand(ir, ir->b[v]);
+                    if (dst < n && origin[dst] < slot_count && val < n && origin[val] != IR_NO_VALUE) {
+                        slot_origin_merge(&slot_points[origin[dst]], origin[val], escape, slot_count, &changed);
+                    }
+                } else if (op == IR_COPY || op == IR_MOVE) {
+                    u32 dst = ir_operand(ir, ir->a[v]);
+                    u32 src = ir_operand(ir, ir->b[v]);
+                    if (dst < n && origin[dst] < slot_count && src < n && origin[src] < slot_count) {
+                        slot_origin_merge(&slot_points[origin[dst]], slot_points[origin[src]], escape, slot_count, &changed);
+                    }
+                } else if (op == IR_LOAD) {
+                    u32 addr = ir_operand(ir, ir->a[v]);
+                    if (addr < n && origin[addr] < slot_count && slot_points[origin[addr]] != IR_NO_VALUE && ir->types[v] == IR_64) {
+                        slot_origin_merge(&origin[v], slot_points[origin[addr]], escape, slot_count, &changed);
+                    }
+                } else if (op == IR_VECTOR_LOAD) {
+                    u32 addr = ir_operand(ir, ir->a[v]);
+                    if (addr < n && origin[addr] < slot_count && slot_points[origin[addr]] != IR_NO_VALUE) {
+                        u32 sp = slot_points[origin[addr]];
+                        if (sp < slot_count && escape[sp] < 2) escape[sp] = 2;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Analyze uses, escapes, volatile/#secure barriers, and local points-to edges.
+    U32_Array pt_from = {0};
+    U32_Array pt_to = {0};
+    U32_Array copy_from = {0};
+    U32_Array copy_to = {0};
+    for (u32 i = 0; i < g->order_count; i++) {
+        U32_Array *list = &ir->block_instructions[g->order[i]];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 v = list->items[k];
+            Ir_Op op = (Ir_Op)ir->ops[v];
+            if (op == IR_SLOT_END) {
+                u32 s = ir_operand(ir, ir->a[v]);
+                if (s < n && origin[s] < slot_count) has_slot_end[origin[s]] = 1;
+                continue;
+            }
+            if (op == IR_STORE || op == IR_VECTOR_STORE) {
+                bool vol = op == IR_STORE && (ir->b2[v] & STORE_VOLATILE) != 0;
+                u32 dst = ir_operand(ir, ir->a[v]);
+                u32 val = ir_operand(ir, ir->b[v]);
+                u32 idx = ir_operand(ir, ir->c[v]);
+                if (dst < n && origin[dst] < slot_count) {
+                    used_any[origin[dst]] = 1;
+                    if (vol) escape[origin[dst]] = 2;
+                }
+                if (idx < n && origin[idx] < slot_count) {
+                    used_any[origin[idx]] = 1;
+                    if (vol) escape[origin[idx]] = 2;
+                }
+                if (val < n && origin[val] < slot_count) {
+                    u32 src_si = origin[val];
+                    used_any[src_si] = 1;
+                    if (dst < n && origin[dst] < slot_count && !vol) {
+                        u32_array_push(scratch, &pt_from, origin[dst]);
+                        u32_array_push(scratch, &pt_to, src_si);
+                    } else {
+                        escape[src_si] = 2;
+                    }
+                }
+            } else if (op == IR_LOAD || op == IR_VECTOR_LOAD || op == IR_VECTOR_MASK) {
+                bool vol = op == IR_LOAD && (ir->b2[v] & LOAD_VOLATILE) != 0;
+                IR_FOR_EACH_OPERAND(ir, v, u, {
+                    if (u < n && origin[u] < slot_count) {
+                        used_any[origin[u]] = 1;
+                        if (vol) escape[origin[u]] = 2;
+                    }
+                });
+            } else if (op == IR_COPY || op == IR_MOVE) {
+                bool vol = op == IR_COPY && (ir->b2[v] & COPY_VOLATILE) != 0;
+                u32 dst = ir_operand(ir, ir->a[v]);
+                u32 src = ir_operand(ir, ir->b[v]);
+                if (dst < n && origin[dst] < slot_count) {
+                    used_any[origin[dst]] = 1;
+                    if (vol) escape[origin[dst]] = 2;
+                }
+                if (src < n && origin[src] < slot_count) {
+                    used_any[origin[src]] = 1;
+                    if (vol) escape[origin[src]] = 2;
+                    if (dst < n && origin[dst] < slot_count) {
+                        u32_array_push(scratch, &copy_to, origin[dst]);
+                        u32_array_push(scratch, &copy_from, origin[src]);
+                    } else {
+                        contents_escaped[origin[src]] = 2;
+                    }
+                }
+                if (op == IR_MOVE) {
+                    u32 cnt = ir_operand(ir, ir->c[v]);
+                    if (cnt < n && origin[cnt] < slot_count) {
+                        used_any[origin[cnt]] = 1;
+                        escape[origin[cnt]] = 2;
+                    }
+                }
+            } else if (op == IR_ZERO || op == IR_VECTOR) {
+                IR_FOR_EACH_OPERAND(ir, v, u, {
+                    if (u < n && origin[u] < slot_count) used_any[origin[u]] = 1;
+                });
+            } else if (op == IR_FILL) {
+                // #secure / mem_zero_volatile: never merge or share slot.
+                IR_FOR_EACH_OPERAND(ir, v, u, {
+                    if (u < n && origin[u] < slot_count) {
+                        used_any[origin[u]] = 1;
+                        escape[origin[u]] = 2;
+                    }
+                });
+            } else if (op == IR_CALL || op == IR_CALL_INDIRECT) {
+                u32 callee = op == IR_CALL ? ir->a[v] : NO_PROCEDURE;
+                bool hidden_ret = op == IR_CALL && callee < program->procedure_count &&
+                                  results_in_memory(&program->types, program->procedure_types[callee]);
+                if (op == IR_CALL_INDIRECT) {
+                    u32 fn = ir_operand(ir, ir->a[v]);
+                    u32 res_slot = ir_operand(ir, ir->b[v]);
+                    if (fn < n && origin[fn] < slot_count) {
+                        used_any[origin[fn]] = 1;
+                        escape[origin[fn]] = 2;
+                    }
+                    if (res_slot < n && origin[res_slot] < slot_count) used_any[origin[res_slot]] = 1;
+                }
+                u32 arg_list = ir->c[v];
+                if (arg_list != IR_NO_VALUE) {
+                    u32 arg_count = ir->extra.items[arg_list];
+                    for (u32 ai = 0; ai < arg_count; ai++) {
+                        u32 arg = ir_operand(ir, ir->extra.items[arg_list + 1 + ai]);
+                        if (arg >= n || origin[arg] >= slot_count) continue;
+                        u32 si = origin[arg];
+                        used_any[si] = 1;
+                        if (hidden_ret && ai == 0) {
+                            // Compiler-created hidden return slot: callee only writes results.
+                        } else if (op == IR_CALL && slot_call_arg_in_memory(program, callee, ai)) {
+                            // Read-only by-value memory parameter: slot address never escapes,
+                            // though pointers stored inside the value may be read by the callee.
+                            if (contents_escaped[si] < 1) contents_escaped[si] = 1;
+                        } else {
+                            if (escape[si] < 1) escape[si] = 1;
+                            if (contents_escaped[si] < 1) contents_escaped[si] = 1;
+                        }
+                    }
+                }
+            } else if (slot_address_passthrough(op) || slot_is_compare(op)) {
+                IR_FOR_EACH_OPERAND(ir, v, u, {
+                    if (u < n && origin[u] < slot_count) used_any[origin[u]] = 1;
+                });
+            } else {
+                IR_FOR_EACH_OPERAND(ir, v, u, {
+                    if (u < n && origin[u] < slot_count) {
+                        used_any[origin[u]] = 1;
+                        escape[origin[u]] = 2;
+                    }
+                });
+            }
+        }
+    }
+
+    // 3. Propagate local points-to and copy containment so any slot whose address
+    // was stored into another local slot stays live throughout its holder's lifetime.
+    u32 swords = (slot_count + 63) / 64;
+    u64 *pt_bits = NULL;
+    if (pt_from.count > 0) {
+        if (slot_count <= 512) {
+            pt_bits = ARENA_PUSH_ARRAY(scratch, u64, (u64)slot_count * swords);
+            for (u32 e = 0; e < pt_from.count; e++) {
+                bit_set(pt_bits + (u64)pt_from.items[e] * swords, pt_to.items[e]);
+            }
+            bool pt_changed = true;
+            while (pt_changed) {
+                pt_changed = false;
+                for (u32 e = 0; e < copy_from.count; e++) {
+                    u64 *dst_bits = pt_bits + (u64)copy_to.items[e] * swords;
+                    u64 *src_bits = pt_bits + (u64)copy_from.items[e] * swords;
+                    for (u32 w = 0; w < swords; w++) {
+                        u64 next = dst_bits[w] | src_bits[w];
+                        if (next != dst_bits[w]) {
+                            dst_bits[w] = next;
+                            pt_changed = true;
+                        }
+                    }
+                }
+                for (u32 s = 0; s < slot_count; s++) {
+                    u64 *s_bits = pt_bits + (u64)s * swords;
+                    for (u32 t = 0; t < slot_count; t++) {
+                        if (!bit_get(s_bits, t)) continue;
+                        u64 *t_bits = pt_bits + (u64)t * swords;
+                        for (u32 w = 0; w < swords; w++) {
+                            u64 next = s_bits[w] | t_bits[w];
+                            if (next != s_bits[w]) {
+                                s_bits[w] = next;
+                                pt_changed = true;
+                            }
+                        }
+                        if (contents_escaped[s] > escape[t]) {
+                            escape[t] = contents_escaped[s];
+                            pt_changed = true;
+                        }
+                        if (contents_escaped[s] > contents_escaped[t]) {
+                            contents_escaped[t] = contents_escaped[s];
+                            pt_changed = true;
+                        }
+                        if (escape[s] > escape[t]) {
+                            escape[t] = escape[s];
+                            pt_changed = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Large frame fallback: conservatively hard-escape pointed-to targets.
+            for (u32 e = 0; e < pt_to.count; e++) escape[pt_to.items[e]] = 2;
+        }
+    }
+
+    // 4. Compact to active (referenced) slots only; unreferenced slots take 0 bytes.
+    u32 *active_of = ARENA_PUSH_ARRAY(scratch, u32, slot_count + 1);
+    u32 *active_slot = ARENA_PUSH_ARRAY(scratch, u32, slot_count + 1);
+    u32 active_count = 0;
+    for (u32 si = 0; si < slot_count; si++) {
+        if (used_any[si]) {
+            active_of[si] = active_count;
+            active_slot[active_count++] = si;
+        } else {
+            active_of[si] = IR_NO_VALUE;
+        }
+    }
+    if (active_count == 0) {
+        *spill_offset_out = 0;
+        return;
+    }
+
+    // 5. Compute per-block active slot uses and exact forward+backward CFG liveness.
+    u32 blocks = ir->block_count;
+    u32 awords = (active_count + 63) / 64;
+    u64 *use_bits = ARENA_PUSH_ARRAY(scratch, u64, (u64)blocks * awords);
+    u64 *reach_in = ARENA_PUSH_ARRAY(scratch, u64, (u64)blocks * awords);
+    u64 *reach_out = ARENA_PUSH_ARRAY(scratch, u64, (u64)blocks * awords);
+    u64 *live_in = ARENA_PUSH_ARRAY(scratch, u64, (u64)blocks * awords);
+    u64 *live_out = ARENA_PUSH_ARRAY(scratch, u64, (u64)blocks * awords);
+    u32 *slot_start = ARENA_PUSH_ARRAY(scratch, u32, active_count + 1);
+    u32 *slot_end = ARENA_PUSH_ARRAY(scratch, u32, active_count + 1);
+    for (u32 ai = 0; ai < active_count; ai++) {
+        slot_start[ai] = 0xFFFFFFFFu;
+        slot_end[ai] = 0;
+    }
+    for (u32 i = 0; i < g->order_count; i++) {
+        u32 b = g->order[i];
+        u64 *ub = use_bits + (u64)b * awords;
+        U32_Array *list = &ir->block_instructions[b];
+        for (u32 k = 0; k < list->count; k++) {
+            u32 v = list->items[k];
+            Ir_Op op = (Ir_Op)ir->ops[v];
+            u32 at = g->positions[v];
+            if (op == IR_SLOT_END) {
+                u32 s = ir_operand(ir, ir->a[v]);
+                if (s < n && origin[s] < slot_count) {
+                    u32 si = origin[s];
+                    u32 ai = active_of[si];
+                    // Extend call-pointer-escaped nested-scope slots through their scope end.
+                    if (ai != IR_NO_VALUE && escape[si] == 1) {
+                        bit_set(ub, ai);
+                        if (at < slot_start[ai]) slot_start[ai] = at;
+                        if (at > slot_end[ai]) slot_end[ai] = at;
+                    }
+                }
+                continue;
+            }
+            IR_FOR_EACH_OPERAND(ir, v, u, {
+                if (u < n && origin[u] < slot_count) {
+                    u32 si = origin[u];
+                    u32 ai = active_of[si];
+                    if (ai != IR_NO_VALUE) {
+                        bit_set(ub, ai);
+                        if (at < slot_start[ai]) slot_start[ai] = at;
+                        if (at > slot_end[ai]) slot_end[ai] = at;
+                        if (pt_bits != NULL) {
+                            u64 *s_bits = pt_bits + (u64)si * swords;
+                            for (u32 t = 0; t < slot_count; t++) {
+                                if (bit_get(s_bits, t) && active_of[t] != IR_NO_VALUE) {
+                                    u32 tai = active_of[t];
+                                    bit_set(ub, tai);
+                                    if (at < slot_start[tai]) slot_start[tai] = at;
+                                    if (at > slot_end[tai]) slot_end[tai] = at;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    // Forward reachability from uses.
+    bool fchanged = true;
+    while (fchanged) {
+        fchanged = false;
+        for (u32 i = 0; i < g->order_count; i++) {
+            u32 b = g->order[i];
+            u64 *rin = reach_in + (u64)b * awords;
+            u64 *rout = reach_out + (u64)b * awords;
+            u64 *ub = use_bits + (u64)b * awords;
+            U32_Array *preds = &ir->block_predecessors[b];
+            for (u32 p = 0; p < preds->count; p++) {
+                u32 pred = preds->items[p];
+                if (pred < blocks) {
+                    u64 *prout = reach_out + (u64)pred * awords;
+                    for (u32 w = 0; w < awords; w++) rin[w] |= prout[w];
+                }
+            }
+            for (u32 w = 0; w < awords; w++) {
+                u64 next = rin[w] | ub[w];
+                if (next != rout[w]) {
+                    rout[w] = next;
+                    fchanged = true;
+                }
+            }
+        }
+    }
+
+    // Backward reachability to uses.
+    bool bchanged = true;
+    while (bchanged) {
+        bchanged = false;
+        for (u32 i = g->order_count; i > 0; i--) {
+            u32 b = g->order[i - 1];
+            u64 *lin = live_in + (u64)b * awords;
+            u64 *lout = live_out + (u64)b * awords;
+            u64 *ub = use_bits + (u64)b * awords;
+            u32 targets[2];
+            u32 tcount = ir_successors(ir, b, targets);
+            for (u32 t = 0; t < tcount; t++) {
+                u64 *tlin = live_in + (u64)targets[t] * awords;
+                for (u32 w = 0; w < awords; w++) lout[w] |= tlin[w];
+            }
+            for (u32 w = 0; w < awords; w++) {
+                u64 next = lout[w] | ub[w];
+                if (next != lin[w]) {
+                    lin[w] = next;
+                    bchanged = true;
+                }
+            }
+        }
+    }
+
+    // Extend intervals across every block where (reach && live) holds (automatically
+    // spans entire loop bodies for any slot used across or inside loops).
+    for (u32 i = 0; i < g->order_count; i++) {
+        u32 b = g->order[i];
+        u64 *rin = reach_in + (u64)b * awords;
+        u64 *rout = reach_out + (u64)b * awords;
+        u64 *lin = live_in + (u64)b * awords;
+        u64 *lout = live_out + (u64)b * awords;
+        u32 bstart = g->block_starts[b];
+        u32 bend = g->block_ends[b];
+        for (u32 w = 0; w < awords; w++) {
+            u64 in_live = rin[w] & lin[w];
+            while (in_live != 0) {
+                u32 bit = 0;
+                while (((in_live >> bit) & 1) == 0) bit++;
+                u32 ai = (w << 6) + bit;
+                if (bstart < slot_start[ai]) slot_start[ai] = bstart;
+                if (bstart > slot_end[ai]) slot_end[ai] = bstart;
+                in_live &= in_live - 1;
+            }
+            u64 out_live = rout[w] & lout[w];
+            while (out_live != 0) {
+                u32 bit = 0;
+                while (((out_live >> bit) & 1) == 0) bit++;
+                u32 ai = (w << 6) + bit;
+                if (bend < slot_start[ai]) slot_start[ai] = bend;
+                if (bend > slot_end[ai]) slot_end[ai] = bend;
+                out_live &= out_live - 1;
+            }
+        }
+    }
+
+    for (u32 ai = 0; ai < active_count; ai++) {
+        u32 si = active_slot[ai];
+        if (escape[si] >= 2) {
+            slot_start[ai] = 0;
+            slot_end[ai] = max_position;
+        } else if (escape[si] == 1 && !has_slot_end[si]) {
+            slot_end[ai] = max_position;
+        }
+    }
+
+    // 6. Sort active slots largest-first (tie-break by value index) and pack greedily.
+    u32 *slot_sizes = ARENA_PUSH_ARRAY(scratch, u32, active_count + 1);
+    u32 *order = ARENA_PUSH_ARRAY(scratch, u32, active_count + 1);
+    for (u32 ai = 0; ai < active_count; ai++) {
+        u32 v = slot_values[active_slot[ai]];
+        u32 raw = ir->a[v] < 8 ? 8 : ir->a[v];
+        slot_sizes[ai] = (raw + 7) & ~(u32)7;
+        order[ai] = ai;
+    }
+    for (u32 i = 1; i < active_count; i++) {
+        u32 key = order[i];
+        u32 key_size = slot_sizes[key];
+        u32 key_v = slot_values[active_slot[key]];
+        u32 j = i;
+        while (j > 0) {
+            u32 prev = order[j - 1];
+            u32 prev_size = slot_sizes[prev];
+            u32 prev_v = slot_values[active_slot[prev]];
+            if (prev_size < key_size || (prev_size == key_size && prev_v > key_v)) {
+                order[j] = prev;
+                j--;
+            } else {
+                break;
+            }
+        }
+        order[j] = key;
+    }
+
+    u32 *placed_base = ARENA_PUSH_ARRAY(scratch, u32, active_count + 1);
+    u32 max_end = 0;
+    for (u32 i = 0; i < active_count; i++) {
+        u32 ai = order[i];
+        u32 sz = slot_sizes[ai];
+        u32 s_start = slot_start[ai];
+        u32 s_end = slot_end[ai];
+        u32 cand = 0;
+        if (i < 1024) {
+            bool conflict = true;
+            while (conflict) {
+                conflict = false;
+                for (u32 j = 0; j < i; j++) {
+                    u32 pj = order[j];
+                    if (s_start <= slot_end[pj] && slot_start[pj] <= s_end) {
+                        u32 pbase = placed_base[pj];
+                        u32 pend = pbase + slot_sizes[pj];
+                        if (cand < pend && pbase < cand + sz) {
+                            cand = (pend + 7) & ~(u32)7;
+                            conflict = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            cand = max_end;
+        }
+        placed_base[ai] = cand;
+        u32 end = cand + sz;
+        if (end > max_end) max_end = end;
+        u32 v = slot_values[active_slot[ai]];
+        g->locations[v].offset = -(i32)end;
+    }
+    *spill_offset_out = max_end;
 }
 
 void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
@@ -1155,14 +1711,8 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
     bool used_callee[5] = {false, false, false, false, false};
     u32 callee_limit = g->keeps_context ? 4 : 5;
     u32 spill_offset = 0;
-    // The slots of the address-taken variables first.
-    for (u32 v = 0; v < n; v++) {
-        if (ir->ops[v] == IR_SLOT) {
-            u32 size = ir->a[v] < 8 ? 8 : ir->a[v];
-            spill_offset = (spill_offset + size + 7) & ~(u32)7;
-            g->locations[v].offset = -(i32)spill_offset;
-        }
-    }
+    // Pack stack slots using live-range coloring before spilled scalar registers.
+    x64_allocate_slots(g, scratch.arena, position, &spill_offset);
     for (u32 i = 0; i < sorted_count; i++) {
         u32 v = sorted[i];
         u32 start = g->interval_starts[v];
@@ -1410,7 +1960,7 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
             u32 nk = k + 1;
             while (nk < list->count) {
                 Ir_Op skip_op = (Ir_Op)ir->ops[list->items[nk]];
-                if (skip_op == IR_NOP || skip_op == IR_CONSTANT || skip_op == IR_SLOT || skip_op == IR_DATA || skip_op == IR_PROCEDURE) nk++;
+                if (skip_op == IR_NOP || skip_op == IR_CONSTANT || skip_op == IR_SLOT || skip_op == IR_SLOT_END || skip_op == IR_DATA || skip_op == IR_PROCEDURE) nk++;
                 else break;
             }
             if (nk >= list->count) continue;
@@ -1460,7 +2010,7 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
             u32 nk = k + 1;
             while (nk < list->count) {
                 Ir_Op skip_op = (Ir_Op)ir->ops[list->items[nk]];
-                if (skip_op == IR_NOP || skip_op == IR_CONSTANT || skip_op == IR_SLOT || skip_op == IR_DATA || skip_op == IR_PROCEDURE) nk++;
+                if (skip_op == IR_NOP || skip_op == IR_CONSTANT || skip_op == IR_SLOT || skip_op == IR_SLOT_END || skip_op == IR_DATA || skip_op == IR_PROCEDURE) nk++;
                 else break;
             }
             if (nk >= list->count) continue;
@@ -1480,7 +2030,7 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
             u32 nk2 = nk + 1;
             while (nk2 < list->count) {
                 Ir_Op skip_op = (Ir_Op)ir->ops[list->items[nk2]];
-                if (skip_op == IR_NOP || skip_op == IR_CONSTANT || skip_op == IR_SLOT || skip_op == IR_DATA || skip_op == IR_PROCEDURE) nk2++;
+                if (skip_op == IR_NOP || skip_op == IR_CONSTANT || skip_op == IR_SLOT || skip_op == IR_SLOT_END || skip_op == IR_DATA || skip_op == IR_PROCEDURE) nk2++;
                 else break;
             }
             if (nk2 >= list->count) continue;

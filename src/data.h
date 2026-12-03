@@ -17,6 +17,9 @@ typedef enum Section {
     // The target of a pointer in the data that is a procedure: the offset is
     // the procedure, whose place the image gives.
     SECTION_PROCEDURE = 4,
+    // Deferred reference to a global entity during parallel lowering: the
+    // offset is the entity index, resolved after reachability places live globals.
+    SECTION_GLOBAL = 5,
 } Section;
 
 // The addresses of the interpreter of compile-time code: each section at a
@@ -31,8 +34,6 @@ void data_create(Arena *arena, Program *program);
 // The offset in rodata of the bytes, with a 0 after them for a cstring. Two
 // equal strings have one offset.
 u64 data_string_bytes(Program *program, Text bytes);
-// The offset in rodata of a string value: a pointer to its bytes and its count.
-u64 data_string_value(Program *program, Text bytes);
 // Writes the address of the target place at the offset: a pointer inside the data.
 void data_pointer(Program *program, Section section, u64 offset, Section target, u64 target_offset);
 // Writes a constant of the type, from the node of its value, at the place in
@@ -47,6 +48,11 @@ u64 data_global(Program *program, u32 entity);
 u64 data_bytes(Program *program, u32 constant, u32 align);
 // The default context, in rodata, from the defaults of #add_context.
 void data_context_default(Program *program);
+// Resets section data before final reachability-driven placement in generate().
+void data_reset_for_generate(Program *program);
+// Collects procedure indices referenced by a constant initializer node without
+// mutating section buffers.
+void data_collect_procedures(Program *program, u32 type, u32 node, Arena *arena, U32_Array *out);
 // Lays the image out from the code and the sections, and resolves the references.
 bool data_image(Arena *arena, Program *program);
 

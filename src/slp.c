@@ -74,6 +74,8 @@ static bool pair_movable(Pairing *p, u32 access, u32 from, u32 to) {
             if (ir->ops[access] == IR_STORE && !pair_disjoint(ir, access, w)) result = false;
         } else if (op == IR_STORE && !(ir->b2[w] & STORE_VOLATILE)) {
             if (!pair_disjoint(ir, access, w)) result = false;
+        } else if (op == IR_SLOT_END) {
+            // Lifetime marker: no memory or side effect.
         } else if (ir_has_effect(ir, w) || op == IR_LOAD) {
             result = false;
         }

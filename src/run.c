@@ -1020,7 +1020,7 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
             Ir_Type operand_type = a != IR_NO_VALUE && a < ir->count ? (Ir_Type)ir->types[a] : IR_VOID;
             if (++in->steps > RUN_STEPS_MOST) fault(in, "the run passed its bound of 2^32 instructions", procedure);
             switch (op) {
-            case IR_NOP: case IR_CONSTANT: case IR_SLOT: case IR_DATA: case IR_PROCEDURE: case IR_PHI: break;
+            case IR_NOP: case IR_CONSTANT: case IR_SLOT: case IR_DATA: case IR_PROCEDURE: case IR_PHI: case IR_SLOT_END: break;
             case IR_PARAMETER: values[v] = a < argument_count ? run_canonical(type, arguments[a]) : 0; break;
             case IR_ADD: case IR_SUBTRACT: case IR_MULTIPLY:
                 if (ir_type_is_float(operand_type)) values[v] = float_binary(op, operand_type, x, y);
@@ -1235,7 +1235,22 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
                 if ((u64)x >= (u64)y && ir->c[v] != IR_NO_VALUE && in->program->bounds_failed_procedure != NO_PROCEDURE) {
                     // bounds_failed with the index, the limit, the kind and the place; its
                     // handler may fault first, and the first fault stays.
-                    i64 passed[4] = {x, y, ir->b2[v] & 1, (i64)(VIRTUAL_RODATA + ir->c[v])};
+                    u32 meta = ir->c[v];
+                    u64 file_ptr = VIRTUAL_RODATA + ir->extra.items[meta + 1];
+                    u64 file_len = ir->extra.items[meta + 2];
+                    u32 line = ir->extra.items[meta + 3];
+                    u32 column = ir->extra.items[meta + 4];
+                    u64 proc_ptr = VIRTUAL_RODATA + ir->extra.items[meta + 5];
+                    u64 proc_len = ir->extra.items[meta + 6];
+                    u8 *place = arena_push(&in->heap, 40, 8);
+                    memcpy(place + 0, &file_ptr, 8);
+                    memcpy(place + 8, &file_len, 8);
+                    memcpy(place + 16, &line, 4);
+                    memcpy(place + 20, &column, 4);
+                    memcpy(place + 24, &proc_ptr, 8);
+                    memcpy(place + 32, &proc_len, 8);
+                    u64 place_addr = VIRTUAL_HEAP + (u64)(place - in->heap.base);
+                    i64 passed[4] = {x, y, ir->b2[v] & 1, (i64)place_addr};
                     i64 returned[4] = {0, 0, 0, 0};
                     call(in, in->program->bounds_failed_procedure, passed, 4, returned, procedure);
                 }

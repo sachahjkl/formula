@@ -434,6 +434,7 @@ static bool edge_block_empty(Generator *g, u32 block, u32 target) {
     result = result && list->count >= 1 && ir->ops[list->items[list->count - 1]] == IR_JUMP && ir->a[list->items[list->count - 1]] == target;
     for (u32 k = 0; result && k + 1 < list->count; k++) {
         u32 phi = list->items[k];
+        if (ir->ops[phi] == IR_SLOT_END) continue;
         if (ir->ops[phi] != IR_PHI || (g->hole_def_store != NULL && g->hole_def_store[phi] != 0)) result = false;
     }
     if (result) {
@@ -680,6 +681,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     case IR_NOP:
     case IR_CONSTANT:
     case IR_SLOT:
+    case IR_SLOT_END:
     case IR_DATA:
     case IR_PROCEDURE:
     case IR_FLOAT_MIN:
@@ -1945,7 +1947,7 @@ static u32 rax_value_next(Generator *g, u32 v, u32 prev_rax) {
     u32 result = IR_NO_VALUE;
     if (!g->release) {
         result = IR_NO_VALUE;
-    } else if (op == IR_NOP || op == IR_CONSTANT || op == IR_SLOT || op == IR_DATA || op == IR_PROCEDURE ||
+    } else if (op == IR_NOP || op == IR_CONSTANT || op == IR_SLOT || op == IR_SLOT_END || op == IR_DATA || op == IR_PROCEDURE ||
                (g->carry_fused != NULL && (g->carry_fused[v] == 1 || g->carry_fused[v] == 2 || g->carry_fused[v] == 5))) {
         result = prev_rax;
     } else if (g->locations[v].reg == NO_REGISTER && g->locations[v].offset != 0 &&
@@ -2105,14 +2107,40 @@ static void generate_procedure(Generator *g, u32 procedure) {
         x64_move(e, RDI, RAX);
         x64_move(e, RSI, RCX);
         x64_move_constant(e, RDX, ir->b2[check] & 1);
-        x64_rex(e, true, RCX, 0, 0, false);
-        x64_emit(e, 0x8D);
-        x64_emit(e, (u8)(0x05 | ((RCX & 7) << 3)));
         Program *program = g->program;
+        u32 meta = ir->c[check];
+        u32 file_off = ir->extra.items[meta + 1];
+        u32 file_len = ir->extra.items[meta + 2];
+        u32 line = ir->extra.items[meta + 3];
+        u32 column = ir->extra.items[meta + 4];
+        u32 proc_off = ir->extra.items[meta + 5];
+        u32 proc_len = ir->extra.items[meta + 6];
+        u32 section = (ir->b2[check] & 2) ? SECTION_PIECE : SECTION_RODATA;
+        // Build Source_Place (40 bytes) on the stack with RIP-relative pointers to raw UTF-8 bytes.
+        x64_register_immediate(e, 5, RSP, 48);
+        x64_rex(e, true, RAX, 0, 0, false);
+        x64_emit(e, 0x8D);
+        x64_emit(e, (u8)(0x05 | ((RAX & 7) << 3)));
         u32_array_push(e->arena, &e->references, x64_code_offset(e));
-        u32_array_push(e->arena, &e->references, (ir->b2[check] & 2) ? SECTION_PIECE : SECTION_RODATA);
-        u32_array_push(e->arena, &e->references, ir->c[check]);
+        u32_array_push(e->arena, &e->references, section);
+        u32_array_push(e->arena, &e->references, file_off);
         x64_emit_u32(e, 0);
+        x64_memory_move(e, false, 8, RAX, RSP, 0);
+        x64_move_constant(e, RAX, (i64)file_len);
+        x64_memory_move(e, false, 8, RAX, RSP, 8);
+        x64_move_constant(e, RAX, (i64)((u64)line | ((u64)column << 32)));
+        x64_memory_move(e, false, 8, RAX, RSP, 16);
+        x64_rex(e, true, RAX, 0, 0, false);
+        x64_emit(e, 0x8D);
+        x64_emit(e, (u8)(0x05 | ((RAX & 7) << 3)));
+        u32_array_push(e->arena, &e->references, x64_code_offset(e));
+        u32_array_push(e->arena, &e->references, section);
+        u32_array_push(e->arena, &e->references, proc_off);
+        x64_emit_u32(e, 0);
+        x64_memory_move(e, false, 8, RAX, RSP, 24);
+        x64_move_constant(e, RAX, (i64)proc_len);
+        x64_memory_move(e, false, 8, RAX, RSP, 32);
+        x64_move(e, RCX, RSP);
         x64_emit(e, 0xE8);
         u32_array_push(e->arena, &e->call_offsets, x64_code_offset(e));
         u32_array_push(e->arena, &e->call_offsets, program->bounds_failed_procedure);
@@ -2202,24 +2230,31 @@ static void generate_job(void *argument, u32 worker, u32 index) {
     scratch_end(scratch);
 }
 
-static void globals_place(Program *program) {
-    Entities *e = &program->entities;
-    Types *types = &program->types;
-    Source *s = &program->source;
-    for (u32 entity = 0; entity < e->count; entity++) {
-        u32 type = e->types[entity];
-        bool typed = type != TYPE_INVALID && e->nodes[entity] != 0 && s->node_kinds[e->nodes[entity]] == NODE_DECLARATION;
-        bool variable = e->kinds[entity] == ENTITY_VARIABLE && (e->flags[entity] & ENTITY_GLOBAL) && !(e->flags[entity] & ENTITY_ALIAS);
-        bool constant = e->kinds[entity] == ENTITY_CONSTANT && type_in_memory(types, type);
-        if (typed && (variable || constant)) data_global(program, entity);
+static void reach_mark_procedure(Program *program, u32 target, u8 *reachable, u8 *foreign_used, u32 *queue, u32 *q_tail) {
+    if (target < program->procedure_count) {
+        if (program->procedure_imports[target]) {
+            foreign_used[target] = 1;
+        } else if (!reachable[target]) {
+            reachable[target] = 1;
+            queue[(*q_tail)++] = target;
+        }
     }
-    program->data_frozen = true;
+}
+
+static void reach_mark_global(Program *program, u32 entity, u8 *global_used, u32 *glob_queue, u32 *g_tail) {
+    if (entity < program->entities.count && !global_used[entity]) {
+        global_used[entity] = 1;
+        glob_queue[(*g_tail)++] = entity;
+    }
 }
 
 bool generate(Arena *arena, Program *program) {
+    Arena raw_code;
+    Arena piece_pool;
     Arena code;
     Arena irs;
-    bool result = arena_create(&code, (u64)1 << 32) && arena_create(&irs, (u64)1 << 38);
+    bool result = arena_create(&raw_code, (u64)1 << 32) && arena_create(&piece_pool, (u64)1 << 32) &&
+                  arena_create(&code, (u64)1 << 32) && arena_create(&irs, (u64)1 << 38);
     const Compile_Options *options = program->source.options;
     u32 threads = jobs_thread_count(options != NULL ? options->threads : 1);
     u64 seed = options != NULL ? options->schedule_seed : 0;
@@ -2232,17 +2267,27 @@ bool generate(Arena *arena, Program *program) {
         generation->emitters[t].code = &generation->codes[t];
         generation->emitters[t].arena = &generation->lists[t];
     }
-    globals_place(program);
+    program->data_frozen = true;
     if (release) call_counts_compute(program, arena);
-    U32_Array calls = {0};
-    U32_Array call_callers = {0};
-    U32_Array ref_callers = {0};
-    U32_Array ref_targets = {0};
-    u64 *piece_places = ARENA_PUSH_ARRAY(arena, u64, GENERATE_BATCH);
-    program->code_starts = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count + 1);
-    program->code_ends = ARENA_PUSH_ARRAY(arena, u32, program->procedure_count + 1);
-    for (u32 first = 0; first < program->procedure_count && result; first += GENERATE_BATCH) {
-        u32 count = program->procedure_count - first < GENERATE_BATCH ? program->procedure_count - first : GENERATE_BATCH;
+    u32 proc_count = program->procedure_count;
+    u64 old_context_offset = program->context_default_offset;
+    u64 *raw_piece_starts = ARENA_PUSH_ARRAY(arena, u64, proc_count + 1);
+    u64 *raw_piece_ends = ARENA_PUSH_ARRAY(arena, u64, proc_count + 1);
+    U32_Array raw_piece_pointers = {0};
+    u32 *raw_piece_ptr_firsts = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
+    u32 *raw_piece_ptr_ends = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
+    u32 *raw_code_starts = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
+    u32 *raw_code_ends = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
+    U32_Array raw_calls = {0};
+    u32 *raw_call_firsts = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
+    u32 *raw_call_ends = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
+    U32_Array raw_refs = {0};
+    u32 *raw_ref_firsts = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
+    u32 *raw_ref_ends = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
+    program->code_starts = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
+    program->code_ends = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
+    for (u32 first = 0; first < proc_count && result; first += GENERATE_BATCH) {
+        u32 count = proc_count - first < GENERATE_BATCH ? proc_count - first : GENERATE_BATCH;
         arena_reset(&irs);
         for (u32 t = 0; t < threads; t++) {
             arena_reset(&generation->codes[t]);
@@ -2263,6 +2308,7 @@ bool generate(Arena *arena, Program *program) {
         }
         jobs_run(arena, threads, seed, count, generate_job, generation);
         for (u32 i = 0; i < count; i++) {
+            u32 p = first + i;
             Data_Piece *piece = &generation->pieces[i];
             for (u32 k = 0; k < piece->error_count && k < DATA_PIECE_ERRORS; k++) {
                 u32 node = piece->error_nodes[k];
@@ -2272,145 +2318,199 @@ bool generate(Arena *arena, Program *program) {
             u64 size = generation->piece_ends[i] - piece->start;
             u64 place = 0;
             if (size > 0) {
-                place = data_reserve(program, SECTION_RODATA, size, 16);
-                memcpy(program->rodata.base + place, piece->bytes->base + piece->start, size);
+                u8 *to = arena_push_uninitialized(&piece_pool, size, 16);
+                place = (u64)(to - piece_pool.base);
+                memcpy(to, piece->bytes->base + piece->start, size);
             }
-            piece_places[i] = place;
+            raw_piece_starts[p] = place;
+            raw_piece_ends[p] = place + size;
+            raw_piece_ptr_firsts[p] = raw_piece_pointers.count;
             for (u32 k = 0; k + 2 < piece->pointers.count; k += 3) {
-                Section target = (Section)piece->pointers.items[k + 1];
-                u64 target_offset = piece->pointers.items[k + 2];
-                if (target == SECTION_PIECE) {
-                    target = SECTION_RODATA;
-                    target_offset += place;
-                }
-                data_pointer(program, SECTION_RODATA, place + piece->pointers.items[k], target, target_offset);
+                u32_array_push(arena, &raw_piece_pointers, piece->pointers.items[k]);
+                u32_array_push(arena, &raw_piece_pointers, piece->pointers.items[k + 1]);
+                u32_array_push(arena, &raw_piece_pointers, piece->pointers.items[k + 2]);
             }
+            raw_piece_ptr_ends[p] = raw_piece_pointers.count;
         }
         if (!result) break;
         for (u32 i = 0; i < count; i++) {
+            u32 p = first + i;
             u32 worker = generation->workers[i];
             Emitter *e = &generation->emitters[worker];
             u32 start = generation->code_starts[i];
             u32 size = generation->code_ends[i] - start;
-            if (program->source.options != NULL && program->source.options->release) {
-                while (code.used % PROCEDURE_ALIGN != 0) *(u8 *)arena_push_uninitialized(&code, 1, 1) = 0xCC;
-            }
-            u32 placed = (u32)code.used;
+            u32 placed = (u32)raw_code.used;
             if (size > 0) {
-                u8 *to = arena_push_uninitialized(&code, size, 1);
+                u8 *to = arena_push_uninitialized(&raw_code, size, 1);
                 memcpy(to, e->code->base + start, size);
             }
-            program->code_starts[first + i] = placed;
-            program->code_ends[first + i] = placed + size;
+            raw_code_starts[p] = placed;
+            raw_code_ends[p] = placed + size;
+            raw_call_firsts[p] = raw_calls.count;
             for (u32 k = generation->call_firsts[i]; k + 1 < generation->call_ends[i]; k += 2) {
-                u32_array_push(arena, &calls, e->call_offsets.items[k] - start + placed);
-                u32_array_push(arena, &calls, e->call_offsets.items[k + 1]);
-                u32_array_push(arena, &call_callers, first + i);
+                u32_array_push(arena, &raw_calls, e->call_offsets.items[k] - start);
+                u32_array_push(arena, &raw_calls, e->call_offsets.items[k + 1]);
             }
+            raw_call_ends[p] = raw_calls.count;
+            raw_ref_firsts[p] = raw_refs.count;
             for (u32 k = generation->reference_firsts[i]; k + 2 < generation->reference_ends[i]; k += 3) {
-                u32 section = e->references.items[k + 1];
-                u32 offset = e->references.items[k + 2];
-                if (section == SECTION_PIECE) {
-                    section = SECTION_RODATA;
-                    offset += (u32)piece_places[i];
-                }
-                u32_array_push(program->lists, &program->code_references, e->references.items[k] - start + placed);
-                u32_array_push(program->lists, &program->code_references, section);
-                u32_array_push(program->lists, &program->code_references, offset);
-                if (section == SECTION_PROCEDURE) {
-                    u32_array_push(arena, &ref_callers, first + i);
-                    u32_array_push(arena, &ref_targets, offset);
-                }
+                u32_array_push(arena, &raw_refs, e->references.items[k] - start);
+                u32_array_push(arena, &raw_refs, e->references.items[k + 1]);
+                u32_array_push(arena, &raw_refs, e->references.items[k + 2]);
             }
+            raw_ref_ends[p] = raw_refs.count;
         }
     }
+    program->data_frozen = false;
     if (result) {
-        u32 proc_count = program->procedure_count;
-        u32 call_edge_count = call_callers.count;
-        u32 ref_edge_count = ref_callers.count;
-        u32 edge_count = call_edge_count + ref_edge_count;
-        u32 *edge_counts = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
-        for (u32 i = 0; i + 1 < calls.count; i += 2) {
-            u32 at = calls.items[i];
-            u32 target = calls.items[i + 1];
-            x64_write_u32_at(code.base + at, (u32)(i32)(program->code_starts[target] - (at + 4)));
-            u32 caller = call_callers.items[i >> 1];
-            if (caller < proc_count && target < proc_count) edge_counts[caller]++;
-        }
-        for (u32 r_idx = 0; r_idx < ref_edge_count; r_idx++) {
-            u32 caller = ref_callers.items[r_idx];
-            u32 target = ref_targets.items[r_idx];
-            if (caller < proc_count && target < proc_count) edge_counts[caller]++;
-        }
-
-        // Build per-procedure outgoing call and procedure-address adjacency (CSR)
-        // so foreign discovery only collects imports reachable from the root module,
-        // exports, or data tables instead of pulling dead platform-specific wrappers
-        // (such as `formula:windows` when `formula:os` compiles for Linux).
-        u32 *edge_offsets = ARENA_PUSH_ARRAY(arena, u32, proc_count + 2);
-        for (u32 p = 0; p < proc_count; p++) edge_offsets[p + 1] = edge_offsets[p] + edge_counts[p];
-        u32 *edge_cursor = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
-        for (u32 p = 0; p < proc_count; p++) edge_cursor[p] = edge_offsets[p];
-        u32 *edge_targets = ARENA_PUSH_ARRAY(arena, u32, edge_count + 1);
-        for (u32 e_idx = 0; e_idx < call_edge_count; e_idx++) {
-            u32 caller = call_callers.items[e_idx];
-            u32 target = calls.items[(e_idx << 1) + 1];
-            if (caller < proc_count && target < proc_count) {
-                edge_targets[edge_cursor[caller]++] = target;
-            }
-        }
-        for (u32 r_idx = 0; r_idx < ref_edge_count; r_idx++) {
-            u32 caller = ref_callers.items[r_idx];
-            u32 target = ref_targets.items[r_idx];
-            if (caller < proc_count && target < proc_count) {
-                edge_targets[edge_cursor[caller]++] = target;
-            }
-        }
-
+        // Reset section arenas to drop compile-time #run artifacts, then place
+        // only reachable globals, pieces, and procedures in deterministic order.
+        data_reset_for_generate(program);
+        Entities *entities = &program->entities;
+        Source *src = &program->source;
         u8 *reachable = ARENA_PUSH_ARRAY(arena, u8, proc_count + 1);
         u8 *foreign_used = ARENA_PUSH_ARRAY(arena, u8, proc_count + 1);
-        u32 *queue = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
+        u8 *global_used = ARENA_PUSH_ARRAY(arena, u8, entities->count + 1);
+        u32 *proc_queue = ARENA_PUSH_ARRAY(arena, u32, proc_count + 1);
+        u32 *glob_queue = ARENA_PUSH_ARRAY(arena, u32, entities->count + 1);
         u32 q_head = 0, q_tail = 0;
-        Source *src = &program->source;
+        u32 g_head = 0, g_tail = 0;
+
         for (u32 p = 0; p < proc_count; p++) {
             if (program->procedure_imports[p]) continue;
             u32 node = program->procedure_nodes[p];
             u32 entity = program->procedure_entities[p];
             bool is_root = (node != 0 && src->file_modules[file_of_node(src, node)] == 0) ||
-                           (entity != 0 && (program->entities.flags[entity] & ENTITY_EXPORT) != 0);
-            if (is_root && !reachable[p]) {
-                reachable[p] = 1;
-                queue[q_tail++] = p;
-            }
+                           (entity != 0 && (entities->flags[entity] & ENTITY_EXPORT) != 0);
+            if (is_root) reach_mark_procedure(program, p, reachable, foreign_used, proc_queue, &q_tail);
         }
-        if (program->bounds_failed_procedure < proc_count && !program->procedure_imports[program->bounds_failed_procedure] &&
-            !reachable[program->bounds_failed_procedure]) {
-            reachable[program->bounds_failed_procedure] = 1;
-            queue[q_tail++] = program->bounds_failed_procedure;
+        if (program->bounds_failed_procedure < proc_count && !program->procedure_imports[program->bounds_failed_procedure]) {
+            reach_mark_procedure(program, program->bounds_failed_procedure, reachable, foreign_used, proc_queue, &q_tail);
+        }
+        for (u32 entity = 0; entity < entities->count; entity++) {
+            u32 type = entities->types[entity];
+            bool typed = type != TYPE_INVALID && entities->nodes[entity] != 0 && src->node_kinds[entities->nodes[entity]] == NODE_DECLARATION;
+            bool variable = entities->kinds[entity] == ENTITY_VARIABLE && (entities->flags[entity] & ENTITY_GLOBAL) && !(entities->flags[entity] & ENTITY_ALIAS);
+            if (!typed || !variable) continue;
+            bool is_root_global = src->file_modules[file_of_node(src, entities->nodes[entity])] == 0 ||
+                                  (entities->flags[entity] & ENTITY_EXPORT) != 0;
+            if (is_root_global) reach_mark_global(program, entity, global_used, glob_queue, &g_tail);
         }
         for (u32 i = 0; i + 3 < program->data_pointers.count; i += 4) {
-            u32 target_section = program->data_pointers.items[i + 2];
-            u32 target_offset = program->data_pointers.items[i + 3];
-            if (target_section == SECTION_PROCEDURE && target_offset < proc_count) {
-                if (program->procedure_imports[target_offset]) {
-                    foreign_used[target_offset] = 1;
-                } else if (!reachable[target_offset]) {
-                    reachable[target_offset] = 1;
-                    queue[q_tail++] = target_offset;
+            if (program->data_pointers.items[i + 2] == SECTION_PROCEDURE) {
+                reach_mark_procedure(program, program->data_pointers.items[i + 3], reachable, foreign_used, proc_queue, &q_tail);
+            }
+        }
+
+        U32_Array glob_procs = {0};
+        while (q_head < q_tail || g_head < g_tail) {
+            while (q_head < q_tail) {
+                u32 p = proc_queue[q_head++];
+                for (u32 k = raw_call_firsts[p]; k + 1 < raw_call_ends[p]; k += 2) {
+                    reach_mark_procedure(program, raw_calls.items[k + 1], reachable, foreign_used, proc_queue, &q_tail);
+                }
+                for (u32 k = raw_ref_firsts[p]; k + 2 < raw_ref_ends[p]; k += 3) {
+                    u32 sec = raw_refs.items[k + 1];
+                    u32 off = raw_refs.items[k + 2];
+                    if (sec == SECTION_PROCEDURE) reach_mark_procedure(program, off, reachable, foreign_used, proc_queue, &q_tail);
+                    else if (sec == SECTION_GLOBAL) reach_mark_global(program, off, global_used, glob_queue, &g_tail);
+                }
+                for (u32 k = raw_piece_ptr_firsts[p]; k + 2 < raw_piece_ptr_ends[p]; k += 3) {
+                    u32 sec = raw_piece_pointers.items[k + 1];
+                    u32 off = raw_piece_pointers.items[k + 2];
+                    if (sec == SECTION_PROCEDURE) reach_mark_procedure(program, off, reachable, foreign_used, proc_queue, &q_tail);
+                    else if (sec == SECTION_GLOBAL) reach_mark_global(program, off, global_used, glob_queue, &g_tail);
+                }
+            }
+            while (g_head < g_tail) {
+                u32 entity = glob_queue[g_head++];
+                u32 declaration = entities->nodes[entity];
+                if (declaration != 0 && src->node_kinds[declaration] == NODE_DECLARATION) {
+                    u32 values = record_field(src, src->node_a[declaration], 3);
+                    u32 idx = entities->value_indexes[entity];
+                    u32 value = idx < list_count(src, values) ? list_items(src, values)[idx] : 0;
+                    if (value != 0 && src->node_kinds[value] != NODE_UNDEFINED) {
+                        glob_procs.count = 0;
+                        data_collect_procedures(program, entities->types[entity], value, arena, &glob_procs);
+                        for (u32 i = 0; i < glob_procs.count; i++) {
+                            reach_mark_procedure(program, glob_procs.items[i], reachable, foreign_used, proc_queue, &q_tail);
+                        }
+                    }
                 }
             }
         }
-        while (q_head < q_tail) {
-            u32 p = queue[q_head++];
-            for (u32 k = edge_offsets[p]; k < edge_offsets[p + 1]; k++) {
-                u32 target = edge_targets[k];
-                if (program->procedure_imports[target]) {
-                    foreign_used[target] = 1;
-                } else if (!reachable[target]) {
-                    reachable[target] = 1;
-                    queue[q_tail++] = target;
-                }
+
+        // Place live globals in ascending entity order for deterministic layout.
+        for (u32 entity = 0; entity < entities->count; entity++) {
+            if (global_used[entity]) data_global(program, entity);
+        }
+
+        // Compact reachable procedures (and foreign import stubs) in ascending
+        // procedure order, remapping piece and global references cleanly.
+        U32_Array final_calls = {0};
+        for (u32 p = 0; p < proc_count; p++) {
+            bool keep = reachable[p] != 0 || program->procedure_imports[p] != 0;
+            if (!keep) {
+                program->code_starts[p] = 0;
+                program->code_ends[p] = 0;
+                continue;
             }
+            u64 piece_size = raw_piece_ends[p] - raw_piece_starts[p];
+            u64 piece_place = 0;
+            if (piece_size > 0) {
+                piece_place = data_reserve(program, SECTION_RODATA, piece_size, 16);
+                memcpy(program->rodata.base + piece_place, piece_pool.base + raw_piece_starts[p], piece_size);
+            }
+            for (u32 k = raw_piece_ptr_firsts[p]; k + 2 < raw_piece_ptr_ends[p]; k += 3) {
+                Section target = (Section)raw_piece_pointers.items[k + 1];
+                u64 target_offset = raw_piece_pointers.items[k + 2];
+                if (target == SECTION_PIECE) {
+                    target = SECTION_RODATA;
+                    target_offset += piece_place;
+                } else if (target == SECTION_GLOBAL) {
+                    u32 ent = (u32)target_offset;
+                    target = entities->kinds[ent] == ENTITY_CONSTANT || (entities->flags[ent] & ENTITY_RODATA) ? SECTION_RODATA : SECTION_DATA;
+                    target_offset = program->global_offsets[ent] - 1;
+                }
+                data_pointer(program, SECTION_RODATA, piece_place + raw_piece_pointers.items[k], target, target_offset);
+            }
+            u32 size = raw_code_ends[p] - raw_code_starts[p];
+            if (release) {
+                while (code.used % PROCEDURE_ALIGN != 0) *(u8 *)arena_push_uninitialized(&code, 1, 1) = 0xCC;
+            }
+            u32 placed = (u32)code.used;
+            if (size > 0) {
+                u8 *to = arena_push_uninitialized(&code, size, 1);
+                memcpy(to, raw_code.base + raw_code_starts[p], size);
+            }
+            program->code_starts[p] = placed;
+            program->code_ends[p] = placed + size;
+            for (u32 k = raw_call_firsts[p]; k + 1 < raw_call_ends[p]; k += 2) {
+                u32_array_push(arena, &final_calls, raw_calls.items[k] + placed);
+                u32_array_push(arena, &final_calls, raw_calls.items[k + 1]);
+            }
+            for (u32 k = raw_ref_firsts[p]; k + 2 < raw_ref_ends[p]; k += 3) {
+                u32 section = raw_refs.items[k + 1];
+                u32 offset = raw_refs.items[k + 2];
+                if (section == SECTION_PIECE) {
+                    section = SECTION_RODATA;
+                    offset += (u32)piece_place;
+                } else if (section == SECTION_GLOBAL) {
+                    u32 ent = offset;
+                    section = entities->kinds[ent] == ENTITY_CONSTANT || (entities->flags[ent] & ENTITY_RODATA) ? SECTION_RODATA : SECTION_DATA;
+                    offset = (u32)(program->global_offsets[ent] - 1);
+                } else if (section == SECTION_RODATA && offset == (u32)old_context_offset) {
+                    offset = (u32)program->context_default_offset;
+                }
+                u32_array_push(program->lists, &program->code_references, raw_refs.items[k] + placed);
+                u32_array_push(program->lists, &program->code_references, section);
+                u32_array_push(program->lists, &program->code_references, offset);
+            }
+        }
+        for (u32 i = 0; i + 1 < final_calls.count; i += 2) {
+            u32 at = final_calls.items[i];
+            u32 target = final_calls.items[i + 1];
+            x64_write_u32_at(code.base + at, (u32)(i32)(program->code_starts[target] - (at + 4)));
         }
         program->foreign_procedures = (U32_Array){0};
         for (u32 p = 0; p < proc_count; p++) {
@@ -2420,7 +2520,6 @@ bool generate(Arena *arena, Program *program) {
         program->code_size = (u32)code.used;
         result = data_image(arena, program);
     }
-    program->data_frozen = false;
     for (u32 t = 0; t < threads; t++) {
         arena_destroy(&generation->codes[t]);
         arena_destroy(&generation->lists[t]);
@@ -2428,6 +2527,8 @@ bool generate(Arena *arena, Program *program) {
     }
     arena_destroy(&irs);
     arena_destroy(&code);
+    arena_destroy(&piece_pool);
+    arena_destroy(&raw_code);
     return result;
 }
 

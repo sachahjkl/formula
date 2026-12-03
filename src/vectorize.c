@@ -233,6 +233,8 @@ static bool loop_match(Ir *ir, u32 header, Vector_Loop *loop) {
         } else if (lane_vector_op(op, type, &operation)) {
             result = lane_fits(loop, type) && lane_operand(ir, loop, ir_operand(ir, ir->a[v])) && lane_operand(ir, loop, ir_operand(ir, ir->b[v]));
             loop->kinds[v] = LANE_VECTOR;
+        } else if (op == IR_SLOT_END) {
+            // Lifetime marker: no memory or side effect.
         } else if (!ir_has_effect(ir, v) && op != IR_PHI) {
             loop->kinds[v] = LANE_UNUSED;
         } else {

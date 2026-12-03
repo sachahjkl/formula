@@ -1060,6 +1060,10 @@ static void dead_remove(Ir *ir, Arena *scratch) {
         for (u32 k = 0; k < list->count; k++) {
             u32 v = list->items[k];
             if (ir_has_effect(ir, v) && !live[v]) {
+                if (ir->ops[v] == IR_SLOT_END) {
+                    u32 s = operand(ir, ir->a[v]);
+                    if (s >= ir->count || ir->ops[s] != IR_SLOT) continue;
+                }
                 live[v] = 1;
                 work[work_count++] = v;
             }
@@ -1180,6 +1184,7 @@ static bool promotable(Ir *ir, u32 slot, Promotion *p) {
                 continue;
             }
             if (op == IR_ZERO && operand(ir, ir->a[v]) == slot && ir->c[v] == ir->a[slot]) continue;
+            if (op == IR_SLOT_END && operand(ir, ir->a[v]) == slot) continue;
             // Any other use of the slot or of an address in it: it escapes.
             IR_FOR_EACH_OPERAND(ir, v, x, {
                 u64 ignored;
@@ -1341,6 +1346,8 @@ static bool promote(Ir *ir, u32 slot, Arena *scratch) {
                 } else if (op == IR_ZERO && operand(ir, ir->a[v]) == slot) {
                     for (u32 f = 0; f < p.field_count; f++) current[f] = ir_constant_new(ir, (Ir_Type)p.types[f], 0);
                     ir->ops[v] = IR_NOP;
+                } else if (op == IR_SLOT_END && operand(ir, ir->a[v]) == slot) {
+                    ir->ops[v] = IR_NOP;
                 } else if ((op == IR_LOAD || op == IR_VECTOR_LOAD) && slot_offset(ir, slot, ir->a[v], &offset)) {
                     Ir_Type ltype = (Ir_Type)ir->types[v];
                     u32 f = field_containing(&p, offset, ir_size(ltype));
@@ -1410,7 +1417,7 @@ static void copy_forward(Ir *ir, Arena *scratch) {
                     u64 offset;
                     bool write = (op == IR_STORE && !(ir->b2[v] & STORE_VOLATILE) && slot_offset(ir, source, ir->a[v], &offset)) || (op == IR_ZERO && operand(ir, ir->a[v]) == source);
                     bool address = op == IR_ADD && operand(ir, ir->a[v]) == source && is_constant(ir, operand(ir, ir->b[v]));
-                    if (address) continue;
+                    if (address || (op == IR_SLOT_END && operand(ir, ir->a[v]) == source)) continue;
                     if (write) {
                         if (b != block || j > k) alone = false;
                         if (op == IR_STORE && slot_offset(ir, source, ir->b[v], &offset)) alone = false;
@@ -1518,6 +1525,8 @@ static void zeros_fold(Ir *ir) {
                         break;
                     }
                     word_store[idx] = w;
+                } else if (wop == IR_SLOT_END) {
+                    continue;
                 } else if (wop == IR_LOAD || wop == IR_VECTOR_LOAD || ir_has_effect(ir, w)) {
                     break;
                 }
@@ -2900,7 +2909,7 @@ void dead_values_remove(Ir *ir) {
         for (u32 k = 0; k < list->count; k++) {
             u32 v = list->items[k];
             Ir_Op op = (Ir_Op)ir->ops[v];
-            bool plain_write = op == IR_ZERO || (op == IR_STORE && !(ir->b2[v] & STORE_VOLATILE));
+            bool plain_write = op == IR_ZERO || op == IR_SLOT_END || (op == IR_STORE && !(ir->b2[v] & STORE_VOLATILE));
             u32 destination = plain_write ? operand(ir, ir->a[v]) : IR_NO_VALUE;
             bool seen = false;
             IR_FOR_EACH_OPERAND(ir, v, x, {
@@ -2916,7 +2925,7 @@ void dead_values_remove(Ir *ir) {
         for (u32 k = 0; k < list->count; k++) {
             u32 v = list->items[k];
             Ir_Op op = (Ir_Op)ir->ops[v];
-            bool plain_write = op == IR_ZERO || (op == IR_STORE && !(ir->b2[v] & STORE_VOLATILE));
+            bool plain_write = op == IR_ZERO || op == IR_SLOT_END || (op == IR_STORE && !(ir->b2[v] & STORE_VOLATILE));
             u32 destination = plain_write ? operand(ir, ir->a[v]) : IR_NO_VALUE;
             if (destination < n && unread[destination]) ir->ops[v] = IR_NOP;
         }
@@ -2999,6 +3008,7 @@ static bool vector_slot(Ir *ir, u32 slot) {
             }
             if ((op == IR_COPY && !(ir->b2[v] & COPY_VOLATILE) && ir->c[v] == 16) && (operand(ir, ir->a[v]) == slot || operand(ir, ir->b[v]) == slot)) continue;
             if (op == IR_ZERO && operand(ir, ir->a[v]) == slot && ir->c[v] == 16) continue;
+            if (op == IR_SLOT_END && operand(ir, ir->a[v]) == slot) continue;
             bool plain_access = (op == IR_LOAD && !(ir->b2[v] & LOAD_VOLATILE)) || (op == IR_STORE && !(ir->b2[v] & STORE_VOLATILE));
             if (plain_access && slot_offset(ir, slot, ir->a[v], &offset)) {
                 Ir_Type type = op == IR_LOAD ? (Ir_Type)ir->types[v] : (Ir_Type)ir->types[operand(ir, ir->b[v])];
@@ -4251,7 +4261,7 @@ static bool access_clobbers(Ir *ir, Program *program, u32 w, const Ir_Access *ke
     } else if (op == IR_LOAD || op == IR_VECTOR_LOAD) {
         result = op == IR_LOAD && (ir->b2[w] & LOAD_VOLATILE) != 0;
     } else if (op == IR_BOUNDS || op == IR_JUMP || op == IR_BRANCH || op == IR_RETURN || op == IR_TRAP || op == IR_DIVIDE ||
-               op == IR_REMAINDER || op == IR_PARAMETER) {
+               op == IR_REMAINDER || op == IR_PARAMETER || op == IR_SLOT_END) {
         result = false;
     } else {
         result = ir_has_effect(ir, w);

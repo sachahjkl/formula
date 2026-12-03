@@ -58,7 +58,11 @@ typedef struct Lowerer {
     u32 defers[DEFER_MOST];
     // For a push_context, the context to restore at its exits; else IR_NO_VALUE.
     u32 defer_contexts[DEFER_MOST];
+    // For a local stack slot in a nested scope, the slot whose lifetime ends here; else IR_NO_VALUE.
+    u32 defer_slots[DEFER_MOST];
     u32 defer_count;
+    // Nesting depth of lexical scopes: 1 is the procedure body root block; >1 is a nested scope.
+    u32 scope_depth;
     // #no_bounds_check on the procedure or the block around: no check of an index.
     bool bounds_off;
 } Lowerer;
@@ -740,6 +744,11 @@ static void local_create(Lowerer *l, u32 entity) {
     if ((e->flags[entity] & ENTITY_ADDRESS_TAKEN) || type_in_memory(l->types, type)) {
         u32 slot = slot_new(l, l->types->sizes[type], l->types->aligns[type]);
         l->entity_slots[entity - l->entity_first] = slot + 1;
+        if (l->scope_depth > 1 && l->defer_count < DEFER_MOST) {
+            l->defer_contexts[l->defer_count] = IR_NO_VALUE;
+            l->defer_slots[l->defer_count] = slot;
+            l->defers[l->defer_count++] = 0;
+        }
     } else {
         u32 variable = variable_new(l, ir_type_of(l->types, type));
         l->entity_variables[entity - l->entity_first] = variable + 1;
@@ -781,6 +790,18 @@ static u32 data_address(Lowerer *l, Section section, u64 offset) {
     return value_new(l, IR_DATA, IR_64, section, (u32)offset, IR_NO_VALUE, 0);
 }
 
+static u32 global_address(Lowerer *l, u32 entity) {
+    u32 result;
+    if (l->piece != NULL) {
+        result = data_address(l, SECTION_GLOBAL, entity);
+    } else {
+        Entities *e = &l->program->entities;
+        Section section = e->kinds[entity] == ENTITY_CONSTANT || (e->flags[entity] & ENTITY_RODATA) ? SECTION_RODATA : SECTION_DATA;
+        result = data_address(l, section, data_global(l->program, entity));
+    }
+    return result;
+}
+
 // The data of the lowering: in the piece of the procedure on a thread of the
 // parallel phase, in rodata with no piece. Each one gives its section.
 static u64 piece_reserve(Data_Piece *piece, u64 size, u64 align) {
@@ -790,16 +811,6 @@ static u64 piece_reserve(Data_Piece *piece, u64 size, u64 align) {
 
 static u8 *piece_at(Data_Piece *piece, u64 offset) {
     return piece->bytes->base + piece->start + offset;
-}
-
-static void lower_data_pointer(Lowerer *l, u64 place, Section target, u64 target_offset) {
-    if (l->piece != NULL) {
-        u32_array_push(l->piece->lists, &l->piece->pointers, (u32)place);
-        u32_array_push(l->piece->lists, &l->piece->pointers, target);
-        u32_array_push(l->piece->lists, &l->piece->pointers, (u32)target_offset);
-    } else {
-        data_pointer(l->program, SECTION_RODATA, place, target, target_offset);
-    }
 }
 
 static u64 lower_reserve(Lowerer *l, u64 size, u64 align, Section *section, u8 **at) {
@@ -830,27 +841,9 @@ static u64 lower_string_bytes(Lowerer *l, Text bytes, Section *section) {
     return result;
 }
 
-// A string value: a pointer to its bytes and its count.
-static u64 lower_string_value(Lowerer *l, Text bytes, Section *section) {
-    u64 result;
-    if (l->piece != NULL) {
-        Section bytes_section;
-        u64 data = lower_string_bytes(l, bytes, &bytes_section);
-        u8 *at;
-        result = lower_reserve(l, 16, 8, section, &at);
-        u64 count = bytes.count;
-        memcpy(at + 8, &count, 8);
-        lower_data_pointer(l, result, bytes_section, data);
-    } else {
-        result = data_string_value(l->program, bytes);
-        *section = SECTION_RODATA;
-    }
-    return result;
-}
-
-static u32 string_address(Lowerer *l, Text bytes, bool value) {
+static u32 string_bytes_address(Lowerer *l, Text bytes) {
     Section section;
-    u64 offset = value ? lower_string_value(l, bytes, &section) : lower_string_bytes(l, bytes, &section);
+    u64 offset = lower_string_bytes(l, bytes, &section);
     return data_address(l, section, offset);
 }
 
@@ -862,6 +855,18 @@ static u32 address_add(Lowerer *l, u32 base, u64 offset) {
     u32 result = base;
     if (offset != 0) result = binary_value(l, IR_ADD, IR_64, base, constant(l, IR_64, (i64)offset), false);
     return result;
+}
+
+// Builds a 16-byte string header (ptr, len) in a stack slot using a RIP-relative
+// pointer to raw UTF-8 bytes in .rodata so string literals emit zero .rodata rebases.
+static u32 string_value(Lowerer *l, Text bytes) {
+    u32 slot = slot_new(l, 16, 8);
+    u32 data = string_bytes_address(l, bytes);
+    emit(l, IR_STORE, IR_VOID, slot, data, IR_NO_VALUE);
+    u32 length = constant(l, IR_64, (i64)bytes.count);
+    u32 len_at = address_add(l, slot, 8);
+    emit(l, IR_STORE, IR_VOID, len_at, length, IR_NO_VALUE);
+    return slot;
 }
 
 // Returns true when an lvalue expression accesses memory through a ^volatile or [^]volatile pointer.
@@ -2383,12 +2388,15 @@ static u32 lower_constant_value(Lowerer *l, u32 type, u32 index) {
         if (l->types->kinds[type] == KIND_SLICE) {
             // #load(name, []T): the bytes, and their count of elements.
             result = slot_new(l, 16, 8);
-            u32 data = string_address(l, bytes, false);
+            u32 data = string_bytes_address(l, bytes);
             emit(l, IR_STORE, IR_VOID, result, data, IR_NO_VALUE);
             u32 length = constant(l, IR_64, (i64)(bytes.count / l->types->sizes[l->types->elements[type]]));
-            emit(l, IR_STORE, IR_VOID, address_add(l, result, 8), length, IR_NO_VALUE);
+            u32 len_at = address_add(l, result, 8);
+            emit(l, IR_STORE, IR_VOID, len_at, length, IR_NO_VALUE);
+        } else if (l->types->kinds[type] == KIND_CSTRING) {
+            result = string_bytes_address(l, bytes);
         } else {
-            result = string_address(l, bytes, l->types->kinds[type] != KIND_CSTRING);
+            result = string_value(l, bytes);
         }
     } else if (program->constants.kinds[index] == CONSTANT_BYTES) {
         // A value in memory from a #run: its bytes in rodata.
@@ -2950,18 +2958,20 @@ static u32 lower_address(Lowerer *l, u32 node) {
             if (entity_is_local(l, base)) {
                 holder = local_read(l, base);
             } else {
-                Section section = (program->entities.flags[base] & ENTITY_RODATA) ? SECTION_RODATA : SECTION_DATA;
-                u32 place = data_address(l, section, data_global(program, base));
+                u32 place = global_address(l, base);
                 holder = load_from(l, place, base_type);
             }
             result = address_add(l, holder, types->field_offsets[program->entities.constants[entity]]);
         } else if (entity_is_local(l, entity) && l->entity_slots[entity - l->entity_first] != 0) {
             result = l->entity_slots[entity - l->entity_first] - 1;
         } else if (kind == ENTITY_VARIABLE && (program->entities.flags[entity] & ENTITY_GLOBAL)) {
-            Section section = (program->entities.flags[entity] & ENTITY_RODATA) ? SECTION_RODATA : SECTION_DATA;
-            result = data_address(l, section, data_global(program, entity));
+            result = global_address(l, entity);
         } else if (kind == ENTITY_CONSTANT) {
-            result = data_address(l, SECTION_RODATA, data_global(program, entity));
+            if (program->entities.constants[entity] != 0) {
+                result = lower_constant_value(l, program->entities.types[entity], program->entities.constants[entity]);
+            } else {
+                result = global_address(l, entity);
+            }
         } else {
             lower_error(l, node, "this variable has no address in this layer of the compiler");
         }
@@ -4071,14 +4081,24 @@ static u32 place_value(Lowerer *l, u32 node, u32 place_type) {
     u32 slot = slot_new(l, types->sizes[place_type], types->aligns[place_type]);
     u32 first = types->field_firsts[place_type];
     Text procedure = l->procedure != NO_PROCEDURE ? procedure_name(program, l->procedure) : TEXT("");
-    u32 file_text = string_address(l, s->file_paths[file], true);
-    emit(l, IR_COPY, IR_VOID, address_add(l, slot, types->field_offsets[first]), file_text, 16);
+    u32 file_data = string_bytes_address(l, s->file_paths[file]);
+    u32 file_at = address_add(l, slot, types->field_offsets[first]);
+    emit(l, IR_STORE, IR_VOID, file_at, file_data, IR_NO_VALUE);
+    u32 file_len = constant(l, IR_64, (i64)s->file_paths[file].count);
+    u32 file_len_at = address_add(l, file_at, 8);
+    emit(l, IR_STORE, IR_VOID, file_len_at, file_len, IR_NO_VALUE);
     u32 line_value = constant(l, IR_S32, (i64)line);
-    emit(l, IR_STORE, IR_VOID, address_add(l, slot, types->field_offsets[first + 1]), line_value, IR_NO_VALUE);
+    u32 line_at = address_add(l, slot, types->field_offsets[first + 1]);
+    emit(l, IR_STORE, IR_VOID, line_at, line_value, IR_NO_VALUE);
     u32 column_value = constant(l, IR_S32, (i64)column);
-    emit(l, IR_STORE, IR_VOID, address_add(l, slot, types->field_offsets[first + 2]), column_value, IR_NO_VALUE);
-    u32 procedure_text = string_address(l, procedure, true);
-    emit(l, IR_COPY, IR_VOID, address_add(l, slot, types->field_offsets[first + 3]), procedure_text, 16);
+    u32 column_at = address_add(l, slot, types->field_offsets[first + 2]);
+    emit(l, IR_STORE, IR_VOID, column_at, column_value, IR_NO_VALUE);
+    u32 proc_data = string_bytes_address(l, procedure);
+    u32 proc_at = address_add(l, slot, types->field_offsets[first + 3]);
+    emit(l, IR_STORE, IR_VOID, proc_at, proc_data, IR_NO_VALUE);
+    u32 proc_len = constant(l, IR_64, (i64)procedure.count);
+    u32 proc_len_at = address_add(l, proc_at, 8);
+    emit(l, IR_STORE, IR_VOID, proc_len_at, proc_len, IR_NO_VALUE);
     return slot;
 }
 
@@ -4109,7 +4129,7 @@ static void assertion_failed(Lowerer *l, u32 node, u32 message_node) {
         seal_block(l, call_block);
         l->block = call_block;
         u32 values[2];
-        values[0] = message_node != 0 ? lower_expression(l, message_node) : string_address(l, TEXT(""), true);
+        values[0] = message_node != 0 ? lower_expression(l, message_node) : string_value(l, TEXT(""));
         values[1] = place_value(l, node, place_type);
         u32 list = list_make(l, 2, values);
         emit(l, IR_CALL_INDIRECT, IR_VOID, handler, IR_NO_VALUE, list);
@@ -4120,35 +4140,30 @@ static void assertion_failed(Lowerer *l, u32 node, u32 message_node) {
     emit(l, IR_TRAP, IR_VOID, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
 }
 
-// A Source_Place of a node in rodata: the file, the line, the column and the
-// procedure, with their strings.
-static u64 place_data(Lowerer *l, u32 node, u32 place_type, Section *section) {
+// Records raw UTF-8 file/procedure string offsets and source coordinates in
+// ir->extra (6 words) so the cold bounds_failed stub constructs Source_Place
+// on the stack with RIP-relative pointers and zero .rodata rebases.
+static u32 bounds_place_meta(Lowerer *l, u32 node, Section *section) {
     Source *s = l->s;
     Program *program = l->program;
-    Types *types = l->types;
     u32 file;
     u32 line;
     u32 column;
     source_place(s, s->token_starts[s->node_tokens[node]], &file, &line, &column);
     Text procedure = l->procedure != NO_PROCEDURE ? procedure_name(program, l->procedure) : TEXT("");
-    u32 first = types->field_firsts[place_type];
     Section file_section;
     u64 file_bytes = lower_string_bytes(l, s->file_paths[file], &file_section);
     Section procedure_section;
     u64 procedure_bytes = lower_string_bytes(l, procedure, &procedure_section);
-    u8 *at;
-    u64 result = lower_reserve(l, types->sizes[place_type], types->aligns[place_type], section, &at);
-    u64 file_count = s->file_paths[file].count;
-    u64 procedure_count = procedure.count;
-    i32 line_value = (i32)line;
-    i32 column_value = (i32)column;
-    lower_data_pointer(l, result + types->field_offsets[first], file_section, file_bytes);
-    memcpy(at + types->field_offsets[first] + 8, &file_count, 8);
-    memcpy(at + types->field_offsets[first + 1], &line_value, 4);
-    memcpy(at + types->field_offsets[first + 2], &column_value, 4);
-    lower_data_pointer(l, result + types->field_offsets[first + 3], procedure_section, procedure_bytes);
-    memcpy(at + types->field_offsets[first + 3] + 8, &procedure_count, 8);
-    return result;
+    *section = file_section;
+    u32 meta = ir_list_add(l->ir, 6);
+    l->ir->extra.items[meta + 1] = (u32)file_bytes;
+    l->ir->extra.items[meta + 2] = (u32)s->file_paths[file].count;
+    l->ir->extra.items[meta + 3] = line;
+    l->ir->extra.items[meta + 4] = column;
+    l->ir->extra.items[meta + 5] = (u32)procedure_bytes;
+    l->ir->extra.items[meta + 6] = (u32)procedure.count;
+    return meta;
 }
 
 // A bounds check: index < limit, unsigned. In a procedure that holds the
@@ -4169,11 +4184,10 @@ static void bounds_check(Lowerer *l, u32 node, u32 index, u32 limit, bool slice)
         u32 place = IR_NO_VALUE;
         Section section = SECTION_RODATA;
         if (keeps) {
-            u32 callee_type = program->procedure_types[callee];
-            place = (u32)place_data(l, node, types->field_types[types->field_firsts[callee_type] + 3], &section);
+            place = bounds_place_meta(l, node, &section);
         }
         u32 check = emit(l, IR_BOUNDS, IR_VOID, index, limit, place);
-        // b2: 1 for a bound of a slice, 2 when the place is in the piece of the procedure.
+        // b2: 1 for a bound of a slice, 2 when the raw strings are in the piece of the procedure.
         l->ir->b2[check] = (u8)((slice ? 1 : 0) | (section == SECTION_PIECE ? 2 : 0));
     }
 }
@@ -4509,8 +4523,13 @@ static void run_defers(Lowerer *l, u32 down_to) {
         u32 saved = l->defer_count;
         // A defer inside a defer runs at the end of the inner one only.
         l->defer_count = i - 1;
-        if (l->defer_contexts[i - 1] != IR_NO_VALUE) emit(l, IR_SET_CONTEXT, IR_VOID, l->defer_contexts[i - 1], IR_NO_VALUE, IR_NO_VALUE);
-        else lower_statement(l, l->defers[i - 1]);
+        if (l->defer_slots[i - 1] != IR_NO_VALUE) {
+            if (l->block != NO_BLOCK) emit(l, IR_SLOT_END, IR_VOID, l->defer_slots[i - 1], IR_NO_VALUE, IR_NO_VALUE);
+        } else if (l->defer_contexts[i - 1] != IR_NO_VALUE) {
+            emit(l, IR_SET_CONTEXT, IR_VOID, l->defer_contexts[i - 1], IR_NO_VALUE, IR_NO_VALUE);
+        } else {
+            lower_statement(l, l->defers[i - 1]);
+        }
         l->defer_count = saved;
     }
 }
@@ -4544,8 +4563,11 @@ static void lower_push_context(Lowerer *l, u32 node) {
     u32 defers = l->defer_count;
     if (l->defer_count == DEFER_MOST) fault_stop(__FILE__, __LINE__, "defers past their bound");
     l->defer_contexts[l->defer_count] = saved;
+    l->defer_slots[l->defer_count] = IR_NO_VALUE;
     l->defers[l->defer_count++] = node;
+    l->scope_depth++;
     lower_statement(l, s->node_b[node]);
+    l->scope_depth--;
     if (l->block != NO_BLOCK) run_defers(l, defers);
     l->defer_count = defers;
 }
@@ -4553,7 +4575,9 @@ static void lower_push_context(Lowerer *l, u32 node) {
 static void lower_block(Lowerer *l, u32 list) {
     Source *s = l->s;
     u32 defers = l->defer_count;
+    l->scope_depth++;
     for (u32 i = 0; i < list_count(s, list); i++) lower_statement(l, list_items(s, list)[i]);
+    l->scope_depth--;
     if (l->block != NO_BLOCK) run_defers(l, defers);
     l->defer_count = defers;
 }
@@ -4766,11 +4790,9 @@ static void lower_declaration(Lowerer *l, u32 node) {
                 if (i < value_count && s->node_kinds[list_items(s, values)[i]] != NODE_UNDEFINED) {
                     computed[i] = lower_expression(l, list_items(s, values)[i]);
                 } else if (type_in_memory(types, program->entities.types[entity])) {
-                    // The zero value of a value in memory; --- leaves the bytes.
-                    u32 entity_type = program->entities.types[entity];
-                    u32 zero = slot_new(l, types->sizes[entity_type], types->aligns[entity_type]);
-                    if (i >= value_count) emit(l, IR_ZERO, IR_VOID, zero, IR_NO_VALUE, (u32)types->sizes[entity_type]);
-                    computed[i] = zero;
+                    // Defer zeroing directly into the local's own slot instead of
+                    // allocating a second full-size temporary slot + IR_COPY.
+                    computed[i] = i >= value_count ? IR_NO_VALUE : (IR_NO_VALUE - 1);
                 } else {
                     // The zero value; --- leaves the bits, and 0 is a choice of those.
                     computed[i] = constant(l, type, 0);
@@ -4782,7 +4804,14 @@ static void lower_declaration(Lowerer *l, u32 node) {
             local_create(l, entity);
             u32 entity_type = program->entities.types[entity];
             if (ir_type_of(types, entity_type) == IR_VOID && !type_in_memory(types, entity_type)) lower_error(l, list_items(s, names)[i], "variables of this type come with a later layer of the compiler");
-            local_write(l, entity, computed[i]);
+            if (computed[i] == IR_NO_VALUE) {
+                u32 slot = l->entity_slots[entity - l->entity_first] - 1;
+                if (types->sizes[entity_type] > 0) emit(l, IR_ZERO, IR_VOID, slot, IR_NO_VALUE, (u32)types->sizes[entity_type]);
+            } else if (computed[i] == IR_NO_VALUE - 1) {
+                // Uninitialized (---): leave the slot bytes as-is.
+            } else {
+                local_write(l, entity, computed[i]);
+            }
         }
         scratch_end(scratch);
     }
@@ -4807,6 +4836,7 @@ static void lower_if(Lowerer *l, u32 node) {
     u32 then_body = record_field(s, fields, 2);
     u32 else_body = record_field(s, fields, 3);
     u32 defers = l->defer_count;
+    l->scope_depth++;
     if (init != 0) lower_statement(l, init);
     if (program->node_modes[condition] == MODE_CONSTANT) {
         // A constant condition, and each when: only the taken branch.
@@ -4831,6 +4861,7 @@ static void lower_if(Lowerer *l, u32 node) {
         seal_block(l, join);
         l->block = l->ir->block_predecessors[join].count > 0 ? join : NO_BLOCK;
     }
+    l->scope_depth--;
     if (l->block != NO_BLOCK) run_defers(l, defers);
     l->defer_count = defers;
 }
@@ -4843,6 +4874,7 @@ static void lower_for(Lowerer *l, u32 node) {
     u32 post = record_field(s, fields, 2);
     u32 body = record_field(s, fields, 3);
     u32 defers = l->defer_count;
+    l->scope_depth++;
     if (init != 0) lower_statement(l, init);
     u32 head = block_new(l);
     u32 body_block = block_new(l);
@@ -4865,6 +4897,7 @@ static void lower_for(Lowerer *l, u32 node) {
     seal_block(l, head);
     seal_block(l, exit);
     l->block = l->ir->block_predecessors[exit].count > 0 ? exit : NO_BLOCK;
+    l->scope_depth--;
     if (l->block != NO_BLOCK) run_defers(l, defers);
     l->defer_count = defers;
 }
@@ -5534,8 +5567,10 @@ static void lower_switch_plain(Lowerer *l, u32 node);
 
 // The checker marks a switch with patterns by the mode of its node.
 static void lower_switch(Lowerer *l, u32 node) {
+    l->scope_depth++;
     if (l->program->node_modes[node] == MODE_VALUE) lower_switch_patterns(l, node);
     else lower_switch_plain(l, node);
+    l->scope_depth--;
 }
 
 // A switch of today: a test for each value of each case, in their order.
@@ -5797,6 +5832,7 @@ static void lower_statement(Lowerer *l, u32 node) {
     case NODE_DEFER:
         if (l->defer_count == DEFER_MOST) fault_stop(__FILE__, __LINE__, "defers past their bound");
         l->defer_contexts[l->defer_count] = IR_NO_VALUE;
+        l->defer_slots[l->defer_count] = IR_NO_VALUE;
         l->defers[l->defer_count++] = s->node_a[node];
         break;
     case NODE_PUSH_CONTEXT: lower_push_context(l, node); break;

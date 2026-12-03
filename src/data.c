@@ -82,15 +82,6 @@ u64 data_string_bytes(Program *program, Text bytes) {
     return result;
 }
 
-u64 data_string_value(Program *program, Text bytes) {
-    u64 data = data_string_bytes(program, bytes);
-    u64 result = data_reserve(program, SECTION_RODATA, 16, 8);
-    data_pointer(program, SECTION_RODATA, result, SECTION_RODATA, data);
-    u64 count = bytes.count;
-    memcpy(program->rodata.base + result + 8, &count, 8);
-    return result;
-}
-
 // The value node of a constant aggregate, through the names of constants and
 // the constant indexes of arrays; 0 for an element that its literal leaves out.
 static u32 constant_value(Program *program, u32 node) {
@@ -264,6 +255,64 @@ void data_context_default(Program *program) {
         u32 field = program->context_defaults.items[i];
         u64 offset = program->context_default_offset + types->field_offsets[field];
         data_write(program, SECTION_RODATA, offset, types->field_types[field], program->context_defaults.items[i + 1]);
+    }
+}
+
+void data_reset_for_generate(Program *program) {
+    arena_reset(&program->rodata);
+    arena_reset(&program->data);
+    program->strings = (U32_Array){0};
+    u32_array_push(program->lists, &program->strings, 0);
+    u32_array_push(program->lists, &program->strings, 0);
+    memset(program->string_slots, 0, sizeof(u32) * program->string_capacity);
+    program->data_pointers = (U32_Array){0};
+    program->code_references = (U32_Array){0};
+    program->rebases = (U32_Array){0};
+    memset(program->global_offsets, 0, sizeof(u64) * (program->entities.capacity + 1));
+    data_context_default(program);
+}
+
+void data_collect_procedures(Program *program, u32 type, u32 node, Arena *arena, U32_Array *out) {
+    Source *s = &program->source;
+    Types *types = &program->types;
+    node = constant_value(program, node);
+    u32 named = node != 0 && node_names_entity(program, node) ? program->node_entities[node] : 0xFFFFFFFFu;
+    Entity_Kind named_kind = named != 0xFFFFFFFFu ? (Entity_Kind)program->entities.kinds[named] : ENTITY_NONE;
+    if (node == 0 || named_kind == ENTITY_NIL || program->node_types[node] == TYPE_UNTYPED_NIL) {
+        // Zero or nil.
+    } else if (named_kind == ENTITY_PROCEDURE) {
+        u32 proc = named_procedure(program, node);
+        if (proc != NO_PROCEDURE) u32_array_push(arena, out, proc);
+    } else if (s->node_kinds[node] == NODE_PROCEDURE) {
+        u32 procedure = NO_PROCEDURE;
+        for (u32 p = 0; p < program->procedure_count; p++) {
+            if (program->procedure_nodes[p] == node) procedure = p;
+        }
+        if (procedure != NO_PROCEDURE) u32_array_push(arena, out, procedure);
+    } else if (program->node_modes[node] == MODE_CONSTANT) {
+        // Scalar/string/bytes constant: no procedure reference.
+    } else if (s->node_kinds[node] == NODE_COMPOUND && types->kinds[type] == KIND_SLICE) {
+        u32 elements = s->node_b[node];
+        u32 element = types->elements[type];
+        for (u32 i = 0; i < list_count(s, elements); i++) {
+            u32 item = list_items(s, elements)[i];
+            bool is_named = s->node_kinds[item] == NODE_FIELD_VALUE;
+            data_collect_procedures(program, element, is_named ? s->node_b[item] : item, arena, out);
+        }
+    } else if (s->node_kinds[node] == NODE_COMPOUND) {
+        u32 elements = s->node_b[node];
+        for (u32 i = 0; i < list_count(s, elements); i++) {
+            u32 item = list_items(s, elements)[i];
+            bool is_named = s->node_kinds[item] == NODE_FIELD_VALUE;
+            u32 value = is_named ? s->node_b[item] : item;
+            if (types->kinds[type] == KIND_STRUCT) {
+                u32 field = is_named ? program->node_entities[item] : types->field_firsts[type] + i;
+                data_collect_procedures(program, types->field_types[field], value, arena, out);
+            } else {
+                u32 element = types->elements[type];
+                data_collect_procedures(program, element, value, arena, out);
+            }
+        }
     }
 }
 

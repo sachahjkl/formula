@@ -830,41 +830,44 @@ windows_pe_headers_check :: proc(bytes: []byte, name: string, required_imports: 
 		}
 	}
 
-	// Base relocations (Data Directory 5).
+	// Base relocations (Data Directory 5). Fully position-independent images
+	// with zero-rebase string literals omit .reloc (both RVA and size are 0).
 	relocations := read_u32(bytes, optional + 112 + 8 * 5)
 	relocations_size := read_u32(bytes, optional + 112 + 8 * 5 + 4)
-	at := efi_file_at(sections, relocations, relocations_size)
-	if relocations_size == 0 || at < 0 {
-		return fail(name, "no base relocations in a section")
-	}
-	count := 0
-	end := at + relocations_size
-	for at < end {
-		page := read_u32(bytes, at)
-		block := read_u32(bytes, at + 4)
-		if page % section_align != 0 || block < 8 || block % 4 != 0 || at + block > end {
-			return fail(name, "a block of the base relocations is malformed")
+	if relocations != 0 || relocations_size != 0 {
+		at := efi_file_at(sections, relocations, relocations_size)
+		if relocations_size == 0 || at < 0 {
+			return fail(name, "no base relocations in a section")
 		}
-		for entry_at := at + 8; entry_at < at + block; entry_at += 2 {
-			word := read_u16(bytes, entry_at)
-			kind := word >> 12
-			if kind == 0 {
-				continue
+		count := 0
+		end := at + relocations_size
+		for at < end {
+			page := read_u32(bytes, at)
+			block := read_u32(bytes, at + 4)
+			if page % section_align != 0 || block < 8 || block % 4 != 0 || at + block > end {
+				return fail(name, "a block of the base relocations is malformed")
 			}
-			target := efi_file_at(sections, page + (word & 0xFFF), 8)
-			if kind != 10 || target < 0 {
-				return fail(name, fmt.tprintf("the relocation at 0x%x does not name an address of the image", page + (word & 0xFFF)))
+			for entry_at := at + 8; entry_at < at + block; entry_at += 2 {
+				word := read_u16(bytes, entry_at)
+				kind := word >> 12
+				if kind == 0 {
+					continue
+				}
+				target := efi_file_at(sections, page + (word & 0xFFF), 8)
+				if kind != 10 || target < 0 {
+					return fail(name, fmt.tprintf("the relocation at 0x%x does not name an address of the image", page + (word & 0xFFF)))
+				}
+				value := read_u64(bytes, target)
+				if value < base + 0x1000 || value >= base + u64(image_size) {
+					return fail(name, fmt.tprintf("the relocation at 0x%x does not name an address of the image", page + (word & 0xFFF)))
+				}
+				count += 1
 			}
-			value := read_u64(bytes, target)
-			if value < base + 0x1000 || value >= base + u64(image_size) {
-				return fail(name, fmt.tprintf("the relocation at 0x%x does not name an address of the image", page + (word & 0xFFF)))
-			}
-			count += 1
+			at += block
 		}
-		at += block
-	}
-	if count == 0 {
-		return fail(name, "the base relocations name no word")
+		if count == 0 {
+			return fail(name, "the base relocations name no word")
+		}
 	}
 	return true
 }

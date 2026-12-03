@@ -18,7 +18,12 @@
 
 static u32 instruction_count(Ir *ir) {
     u32 result = 0;
-    for (u32 b = 0; b < ir->block_count; b++) result += ir->block_instructions[b].count;
+    for (u32 b = 0; b < ir->block_count; b++) {
+        U32_Array *list = &ir->block_instructions[b];
+        for (u32 k = 0; k < list->count; k++) {
+            if (ir->ops[list->items[k]] != IR_SLOT_END) result++;
+        }
+    }
     return result;
 }
 
@@ -105,6 +110,12 @@ static void inline_at(Ir *ir, Ir *callee, u32 call, u32 block, u32 place, Arena 
             u32 to = ir_list_add(ir, count);
             for (u32 i = 0; i < count; i++) ir->extra.items[to + 1 + i] = values[callee->extra.items[from + 1 + i]];
             ir->c[n] = to;
+        } else if (callee->ops[v] == IR_BOUNDS && callee->c[v] != IR_NO_VALUE) {
+            u32 from = callee->c[v];
+            u32 count = callee->extra.items[from];
+            u32 to = ir_list_add(ir, count);
+            for (u32 i = 0; i < count; i++) ir->extra.items[to + 1 + i] = callee->extra.items[from + 1 + i];
+            ir->c[n] = to;
         }
     }
     // The blocks: their instructions, their predecessors; a return jumps to the block after.
@@ -149,6 +160,20 @@ static void inline_at(Ir *ir, Ir *callee, u32 call, u32 block, u32 place, Arena 
             ir->c[phi] = phi_list;
             ir_insert_before(ir, after, 0, phi);
             results[i] = phi;
+        }
+    }
+    // End lifetimes of all stack slots created inside the inlined callee so
+    // sequential calls to the same inlined helper reuse stack frame space.
+    if (returns > 0) {
+        u32 insert_at = 0;
+        U32_Array *after_list = &ir->block_instructions[after];
+        while (insert_at < after_list->count && ir->ops[after_list->items[insert_at]] == IR_PHI) insert_at++;
+        for (u32 v = 0; v < callee->count; v++) {
+            if (callee->ops[v] == IR_SLOT) {
+                u32 end_v = ir_value_new(ir, IR_SLOT_END, IR_VOID, after);
+                ir->a[end_v] = values[v];
+                ir_insert_before(ir, after, insert_at++, end_v);
+            }
         }
     }
     // The call and its results become the values of the copy.
