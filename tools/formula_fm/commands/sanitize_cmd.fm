@@ -1,0 +1,177 @@
+module commands
+
+// Compiles Formula's C compiler with AddressSanitizer + UndefinedBehaviorSanitizer
+// (`-DFORMULA_SANITIZE -fsanitize=address,undefined -fno-sanitize-recover=all`)
+// using `BENCHMARK_CC` (falling back to `clang`), then executes `tests/*.fm`,
+// multi-threaded chunked schedules, and `tokens`/`docs` under sanitizers.
+
+import "formula:format"
+import "formula:memory"
+import "formula:os"
+import "formula:path"
+import "formula:strings"
+
+sanitize_output_has_error :: proc "contextless" (stdout_text: string, stderr_text: string) -> bool {
+	return strings.contains(stdout_text, "AddressSanitizer") ||
+		strings.contains(stdout_text, "LeakSanitizer") ||
+		strings.contains(stdout_text, "runtime error:") ||
+		strings.contains(stderr_text, "AddressSanitizer") ||
+		strings.contains(stderr_text, "LeakSanitizer") ||
+		strings.contains(stderr_text, "runtime error:")
+}
+
+// `sanitize [root]`
+command_sanitize :: proc(arena: ^memory.Arena, repo_root: string) -> int {
+	when os.USE_WINDOWS {
+		write_stderr("formula: sanitize is supported on Linux hosts only\n")
+		return 1
+	} else when os.USE_LINUX {
+		cc, found_cc := os.environment_get(arena, "BENCHMARK_CC")
+		if !found_cc || len(cc) == 0 {
+			cc = "clang"
+		}
+
+		src_dir, src_ok := join_repo_path(arena, repo_root, "src")
+		if !src_ok do return 1
+		_, sources_ok := collect_compiler_sources(arena, src_dir)
+		if !sources_ok do return 1
+
+		out_dir, out_ok := join_repo_path(arena, repo_root, "build/fm-sanitize")
+		if !out_ok do return 1
+		if !make_directory_all(arena, out_dir) {
+			write_error_line(arena, "cannot create the folder ", out_dir)
+			return 1
+		}
+
+		sanitize_bin, bin_ok := path.join(arena, out_dir, "formula")
+		unit_path, unit_ok := path.join(arena, src_dir, UNIT_FILE)
+		include_flag, inc_ok := append_include_flag(arena, src_dir)
+		if !bin_ok || !unit_ok || !inc_ok do return 1
+
+		cc_args := [15]string{
+			"-std=c11",
+			"-DFORMULA_SANITIZE",
+			"-fsanitize=address,undefined",
+			"-fno-sanitize-recover=all",
+			"-fno-omit-frame-pointer",
+			"-Wall",
+			"-Wextra",
+			"-Werror",
+			include_flag,
+			"-O1",
+			"-g",
+			unit_path,
+			"-lpthread",
+			"-o",
+			sanitize_bin,
+		}
+		if !run_checked_process(arena, cc, cc_args[:]) do return 1
+
+		tests_dir, tests_ok := join_repo_path(arena, repo_root, "tests")
+		if !tests_ok do return 1
+
+		// 1. Run full test suite under ASan + UBSan.
+		{
+			m := memory.arena_mark(arena)
+			defer memory.arena_reset(arena, m)
+			test_args := [2]string{"test", tests_dir}
+			res, ok := os.run_process_capture(arena, sanitize_bin, test_args[:])
+			out_text := transmute(string)res.stdout_bytes
+			err_text := transmute(string)res.stderr_bytes
+			if len(out_text) > 0 do write_stdout(out_text)
+			if len(err_text) > 0 do write_stderr(err_text)
+			if !ok || res.exit_code != 0 || sanitize_output_has_error(out_text, err_text) {
+				write_stderr("formula: sanitize test suite failed\n")
+				return 1
+			}
+		}
+
+		// 2. Run multi-threaded and chunked schedules across every `tests/*.fm`.
+		entries, list_ok := os.list_directory(arena, tests_dir)
+		if !list_ok {
+			write_error_line(arena, "cannot read the folder ", tests_dir)
+			return 1
+		}
+		file_count := 0
+		for entry in entries {
+			if entry.is_directory || !strings.has_suffix(entry.name, ".fm") do continue
+			file_count += 1
+			file_mark := memory.arena_mark(arena)
+
+			fm_path, p_ok := path.join(arena, tests_dir, entry.name)
+			if !p_ok {
+				memory.arena_reset(arena, file_mark)
+				return 1
+			}
+			seed_a_args := [1]format.Value{format.value(file_count)}
+			seed_a, sa_ok := format.format_arena(arena, "{}", seed_a_args[:])
+			seed_b_args := [1]format.Value{format.value(file_count + 1)}
+			seed_b, sb_ok := format.format_arena(arena, "{}", seed_b_args[:])
+			if !sa_ok || !sb_ok {
+				memory.arena_reset(arena, file_mark)
+				return 1
+			}
+
+			dbg_args := [8]string{"--threads", "16", "--chunk-tokens", "16", "--schedule-seed", seed_a, "code", fm_path}
+			dbg_res, dbg_ok := os.run_process_capture(arena, sanitize_bin, dbg_args[:])
+			dbg_out := transmute(string)dbg_res.stdout_bytes
+			dbg_err := transmute(string)dbg_res.stderr_bytes
+			if !dbg_ok || (dbg_res.exit_code != 0 && dbg_res.exit_code != 1) || sanitize_output_has_error(dbg_out, dbg_err) {
+				write_error_line(arena, "sanitizer failure (debug schedule) on ", fm_path)
+				write_stderr(dbg_out)
+				write_stderr(dbg_err)
+				memory.arena_reset(arena, file_mark)
+				return 1
+			}
+
+			rel_args := [7]string{"--release", "--threads", "16", "--schedule-seed", seed_b, "code", fm_path}
+			rel_res, rel_ok := os.run_process_capture(arena, sanitize_bin, rel_args[:])
+			rel_out := transmute(string)rel_res.stdout_bytes
+			rel_err := transmute(string)rel_res.stderr_bytes
+			if !rel_ok || (rel_res.exit_code != 0 && rel_res.exit_code != 1) || sanitize_output_has_error(rel_out, rel_err) {
+				write_error_line(arena, "sanitizer failure (release schedule) on ", fm_path)
+				write_stderr(rel_out)
+				write_stderr(rel_err)
+				memory.arena_reset(arena, file_mark)
+				return 1
+			}
+			memory.arena_reset(arena, file_mark)
+		}
+		if file_count == 0 {
+			write_stderr("formula: tests has no .fm file\n")
+			return 1
+		}
+
+		// 3. Exercise `tokens` and `docs` under ASan + UBSan.
+		{
+			m := memory.arena_mark(arena)
+			defer memory.arena_reset(arena, m)
+			elf_fm, ef_ok := join_repo_path(arena, repo_root, "library/elf/elf.fm")
+			elf_dir, ed_ok := join_repo_path(arena, repo_root, "library/elf")
+			if !ef_ok || !ed_ok do return 1
+
+			tok_args := [2]string{"tokens", elf_fm}
+			tok_res, tok_ok := os.run_process_capture(arena, sanitize_bin, tok_args[:])
+			if !tok_ok || tok_res.exit_code != 0 || sanitize_output_has_error(transmute(string)tok_res.stdout_bytes, transmute(string)tok_res.stderr_bytes) {
+				write_stderr("formula: sanitize tokens failed\n")
+				return 1
+			}
+
+			doc_args := [2]string{"docs", elf_dir}
+			doc_res, doc_ok := os.run_process_capture(arena, sanitize_bin, doc_args[:])
+			if !doc_ok || doc_res.exit_code != 0 || sanitize_output_has_error(transmute(string)doc_res.stdout_bytes, transmute(string)doc_res.stderr_bytes) {
+				write_stderr("formula: sanitize docs failed\n")
+				return 1
+			}
+		}
+
+		done_args := [1]format.Value{format.value(file_count)}
+		if summary, ok := format.format_arena(arena, "formula: sanitize passed ({} test files, multi-threaded schedules, docs/tokens)\n", done_args[:]); ok {
+			write_stdout(summary)
+		}
+		return 0
+	} else {
+		write_stderr("formula: sanitize is unsupported on freestanding targets\n")
+		return 1
+	}
+}

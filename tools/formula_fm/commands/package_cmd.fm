@@ -1,0 +1,336 @@
+module commands
+
+// Builds the optimised release compiler, stages a portable self-contained
+// archive (`formula-<version>-<os>-x64/` with binary, `library/`, `examples/`,
+// `README.md`, and `LICENSE`), computes SHA-256 directly in pure Formula using
+// `formula:crypto` + `formula:encoding`, writes `.sha256` files, and runs an
+// extracted standalone smoke test (`formula --version`, `formula test`, and
+// `formula run`).
+
+import "formula:collections"
+import "formula:format"
+import "formula:memory"
+import "formula:os"
+import "formula:path"
+import "formula:strings"
+
+package_release_example_name :: proc "contextless" (index: int) -> string {
+	switch index {
+	case 0: return "assert"
+	case 1: return "bounds"
+	case 2: return "commands"
+	case 3: return "efi_hello"
+	case 4: return "hello"
+	case 5: return "linux_system"
+	case 6: return "stdlib_os"
+	case 7: return "visualiser"
+	case 8: return "windows_system"
+	}
+	return ""
+}
+
+PACKAGE_RELEASE_EXAMPLE_COUNT :: 9
+
+package_write_sha256_file :: proc(arena: ^memory.Arena, archive_path: string) -> (hex_digest: string, size_bytes: int, ok: bool) {
+	digest, byte_len, hash_ok := sha256_hex_file(arena, archive_path)
+	if !hash_ok {
+		write_error_line(arena, "cannot hash ", archive_path)
+		return "", 0, false
+	}
+
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	base := path.base_name(archive_path)
+	line_args := [2]format.Value{format.value(digest), format.value(base)}
+	line, line_ok := format.format_arena(arena, "{}  {}\n", line_args[:])
+	if !line_ok do return "", 0, false
+
+	sha_builder := strings.builder_make(arena)
+	if !strings.builder_append_string(&sha_builder, archive_path) do return "", 0, false
+	if !strings.builder_append_string(&sha_builder, ".sha256") do return "", 0, false
+	sha_path := strings.builder_to_string(&sha_builder)
+
+	if !os.write_entire_file(sha_path, transmute([]u8)line) {
+		write_error_line(arena, "cannot write ", sha_path)
+		return "", 0, false
+	}
+	return digest, byte_len, true
+}
+
+// Runs an executable during standalone smoke tests with `FORMULA_ROOT` cleared
+// on Linux when set so portable `library/` auto-discovery is genuinely tested.
+package_run_smoke_cmd :: proc(arena: ^memory.Arena, executable: string, arguments: []string) -> (result: os.Process_Output, ok: bool) {
+	when os.USE_LINUX {
+		env_mark := memory.arena_mark(arena)
+		_, has_formula_root := os.environment_get(arena, "FORMULA_ROOT")
+		memory.arena_reset(arena, env_mark)
+		if has_formula_root {
+			wrapped := collections.array_make(arena, string)
+			if !collections.array_append(&wrapped, "-u") do return {}, false
+			if !collections.array_append(&wrapped, "FORMULA_ROOT") do return {}, false
+			if !collections.array_append(&wrapped, executable) do return {}, false
+			for arg in arguments {
+				if !collections.array_append(&wrapped, arg) do return {}, false
+			}
+			return os.run_process_capture(arena, "env", collections.array_slice(&wrapped))
+		}
+	}
+	return os.run_process_capture(arena, executable, arguments)
+}
+
+package_temp_base :: proc(arena: ^memory.Arena) -> (dir: string, ok: bool) {
+	when os.USE_WINDOWS {
+		if val, found := os.environment_get(arena, "TEMP"); found && len(val) > 0 {
+			return val, true
+		}
+		if val, found := os.environment_get(arena, "TMP"); found && len(val) > 0 {
+			return val, true
+		}
+		return memory.arena_clone_string(arena, ".")
+	} else {
+		if val, found := os.environment_get(arena, "TMPDIR"); found && len(val) > 0 {
+			return val, true
+		}
+		return memory.arena_clone_string(arena, "/tmp")
+	}
+}
+
+package_smoke_test :: proc(arena: ^memory.Arena, archive_path: string, bundle_name: string) -> bool {
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	tmp_base, tmp_ok := package_temp_base(arena)
+	if !tmp_ok do return false
+
+	smoke_name_args := [1]format.Value{format.value(FORMULA_VERSION)}
+	smoke_folder_name, name_ok := format.format_arena(arena, "formula-fm-package-smoke-{}", smoke_name_args[:])
+	if !name_ok do return false
+	smoke_root, root_ok := path.join(arena, tmp_base, smoke_folder_name)
+	if !root_ok do return false
+
+	if os.path_exists(smoke_root) {
+		_ = remove_tree(arena, smoke_root)
+	}
+	if !make_directory_all(arena, smoke_root) {
+		write_error_line(arena, "cannot create ", smoke_root)
+		return false
+	}
+	defer _ = remove_tree(arena, smoke_root)
+
+	when os.USE_WINDOWS {
+		extract_args := [4]string{"-xf", archive_path, "-C", smoke_root}
+		if !run_checked_process(arena, "tar", extract_args[:]) do return false
+	} else {
+		extract_args := [4]string{"-xzf", archive_path, "-C", smoke_root}
+		if !run_checked_process(arena, "tar", extract_args[:]) do return false
+	}
+
+	extracted, ext_ok := path.join(arena, smoke_root, bundle_name)
+	if !ext_ok do return false
+	exe_path, exe_ok := path.join(arena, extracted, compiler_binary_name())
+	if !exe_ok do return false
+
+	// 1. Verify `formula --version`.
+	ver_mark := memory.arena_mark(arena)
+	ver_args := [1]string{"--version"}
+	ver_res, ver_ok := package_run_smoke_cmd(arena, exe_path, ver_args[:])
+	if !ver_ok {
+		write_error_line(arena, "smoke --version failed to launch ", exe_path)
+		return false
+	}
+	got_ver, norm_ok := normalize_crlf(arena, transmute(string)ver_res.stdout_bytes)
+	expected_args := [1]format.Value{format.value(FORMULA_VERSION)}
+	expected_ver, exp_ok := format.format_arena(arena, "formula {}\n", expected_args[:])
+	if !norm_ok || !exp_ok || ver_res.exit_code != 0 || got_ver != expected_ver {
+		err_args := [3]format.Value{format.value(ver_res.exit_code), format.value(got_ver), format.value(transmute(string)ver_res.stderr_bytes)}
+		if msg, fmt_ok := format.format_arena(arena, "formula: smoke --version failed (exit={}, stdout={}, stderr={})\n", err_args[:]); fmt_ok {
+			write_stderr(msg)
+		}
+		return false
+	}
+	memory.arena_reset(arena, ver_mark)
+
+	// 2. Write a standalone test outside the extracted bundle to verify portable `library/` discovery.
+	std_mark := memory.arena_mark(arena)
+	smoke_fm, smoke_fm_ok := path.join(arena, smoke_root, "stdlib_smoke.fm")
+	if !smoke_fm_ok do return false
+	smoke_src := "module smoke\n\nimport \"formula:crypto\"\nimport \"formula:encoding\"\nimport \"formula:memory\"\nimport \"formula:path\"\nimport \"formula:strings\"\n\n// run: verify() == 1\nverify :: proc() -> int {\n\tbacking: [1024]u8\n\tarena := memory.arena_make(backing[:])\n\tjoined, ok := path.join(&arena, \"a/b\", \"main.fm\")\n\tif !ok || joined != \"a/b/main.fm\" do return 0\n\tif path.extension(joined) != \".fm\" do return 0\n\tdigest := crypto.sha256_hash(\"formula\")\n\thex_buf: [64]u8\n\twritten, hex_err := encoding.hex_encode(hex_buf[:], digest[:])\n\tif hex_err != .None || len(written) != 64 do return 0\n\tif !strings.has_prefix(joined, \"a/\") do return 0\n\treturn 1\n}\n\n#assert(#run verify() == 1)\n"
+	if !os.write_entire_file(smoke_fm, transmute([]u8)smoke_src) {
+		write_error_line(arena, "cannot write ", smoke_fm)
+		return false
+	}
+	test_args := [2]string{"test", smoke_fm}
+	std_res, std_ok := package_run_smoke_cmd(arena, exe_path, test_args[:])
+	std_out := transmute(string)std_res.stdout_bytes
+	std_err := transmute(string)std_res.stderr_bytes
+	if !std_ok || std_res.exit_code != 0 || !strings.contains(std_out, "1 of 1 test files pass") {
+		err_args := [3]format.Value{format.value(std_res.exit_code), format.value(std_out), format.value(std_err)}
+		if msg, fmt_ok := format.format_arena(arena, "formula: smoke stdlib test failed (exit={})\n{}\n{}\n", err_args[:]); fmt_ok {
+			write_stderr(msg)
+		}
+		return false
+	}
+	memory.arena_reset(arena, std_mark)
+
+	// 3. Cross-platform `formula:os` live `--impure` smoke test from bundled examples.
+	os_mark := memory.arena_mark(arena)
+	os_tmp, os_tmp_ok := path.join(arena, smoke_root, "os_roundtrip.tmp")
+	os_example, os_ex_ok := path.join(arena, extracted, "examples/stdlib_os/build.fm")
+	if !os_tmp_ok || !os_ex_ok do return false
+	if os.path_exists(os_example) {
+		define_args := [1]format.Value{format.value(os_tmp)}
+		define_flag, def_ok := format.format_arena(arena, "TEMP_FILE={}", define_args[:])
+		if !def_ok do return false
+		os_args := [5]string{"build", "--impure", "--define", define_flag, os_example}
+		os_res, os_ok := package_run_smoke_cmd(arena, exe_path, os_args[:])
+		os_out := transmute(string)os_res.stdout_bytes
+		os_err := transmute(string)os_res.stderr_bytes
+		if !os_ok || os_res.exit_code != 0 || !strings.contains(os_out, "stdlib os smoke ok") {
+			err_args := [3]format.Value{format.value(os_res.exit_code), format.value(os_out), format.value(os_err)}
+			if msg, fmt_ok := format.format_arena(arena, "formula: smoke stdlib_os failed (exit={})\n{}\n{}\n", err_args[:]); fmt_ok {
+				write_stderr(msg)
+			}
+			return false
+		}
+	}
+	memory.arena_reset(arena, os_mark)
+
+	// 4. On Linux, run `examples/hello/hello.fm` in memory via `formula run`.
+	when !os.USE_WINDOWS {
+		hello_mark := memory.arena_mark(arena)
+		hello_fm, hello_ok := path.join(arena, extracted, "examples/hello/hello.fm")
+		if !hello_ok do return false
+		run_args := [2]string{"run", hello_fm}
+		hello_res, run_ok := package_run_smoke_cmd(arena, exe_path, run_args[:])
+		hello_out := transmute(string)hello_res.stdout_bytes
+		hello_err := transmute(string)hello_res.stderr_bytes
+		if !run_ok || hello_res.exit_code != 0 || hello_out != "hello from formula\n7\n" {
+			err_args := [3]format.Value{format.value(hello_res.exit_code), format.value(hello_out), format.value(hello_err)}
+			if msg, fmt_ok := format.format_arena(arena, "formula: smoke hello.fm failed (exit={}, stdout={}, stderr={})\n", err_args[:]); fmt_ok {
+				write_stderr(msg)
+			}
+			return false
+		}
+		memory.arena_reset(arena, hello_mark)
+	}
+
+	ok_args := [1]format.Value{format.value(path.base_name(archive_path))}
+	if msg, fmt_ok := format.format_arena(arena, "formula: standalone archive smoke test passed ({})\n", ok_args[:]); fmt_ok {
+		write_stdout(msg)
+	}
+	return true
+}
+
+// `package [root] [out_dir]`
+command_package :: proc(arena: ^memory.Arena, repo_root: string, out_dir_arg: string) -> int {
+	// 1. Build the release compiler binary (`build/fm-clang/formula[.exe]`).
+	if command_build(arena, repo_root, true, false) != 0 {
+		return 1
+	}
+
+	platform := "linux-x64"
+	ext := "tar.gz"
+	when os.USE_WINDOWS {
+		platform = "windows-x64"
+		ext = "zip"
+	}
+
+	dist_dir := out_dir_arg
+	if len(dist_dir) == 0 {
+		joined, join_ok := join_repo_path(arena, repo_root, "build/dist")
+		if !join_ok do return 1
+		dist_dir = joined
+	}
+
+	if os.path_exists(dist_dir) {
+		if !remove_tree(arena, dist_dir) {
+			write_error_line(arena, "cannot clean ", dist_dir)
+			return 1
+		}
+	}
+
+	bundle_args := [2]format.Value{format.value(FORMULA_VERSION), format.value(platform)}
+	bundle_name, bundle_ok := format.format_arena(arena, "formula-{}-{}", bundle_args[:])
+	if !bundle_ok do return 1
+
+	stage_dir, stage_ok := path.join(arena, dist_dir, bundle_name)
+	if !stage_ok do return 1
+	if !make_directory_all(arena, stage_dir) {
+		write_error_line(arena, "cannot create ", stage_dir)
+		return 1
+	}
+
+	// 2. Stage compiler binary, full `library/`, self-contained `examples/`, README.md, LICENSE.
+	compiler_dir, comp_dir_ok := join_repo_path(arena, repo_root, "build/fm-clang")
+	if !comp_dir_ok do return 1
+	compiler_src, comp_src_ok := path.join(arena, compiler_dir, compiler_binary_name())
+	compiler_dst, comp_dst_ok := path.join(arena, stage_dir, compiler_binary_name())
+	if !comp_src_ok || !comp_dst_ok do return 1
+	if !copy_file_mode(arena, compiler_src, compiler_dst, true) do return 1
+
+	lib_src, lib_src_ok := join_repo_path(arena, repo_root, "library")
+	lib_dst, lib_dst_ok := path.join(arena, stage_dir, "library")
+	if !lib_src_ok || !lib_dst_ok do return 1
+	if !copy_tree(arena, lib_src, lib_dst) do return 1
+
+	examples_src_root, ex_src_root_ok := join_repo_path(arena, repo_root, "examples")
+	examples_dst_root, ex_dst_root_ok := path.join(arena, stage_dir, "examples")
+	if !ex_src_root_ok || !ex_dst_root_ok do return 1
+	for idx in 0 ..< PACKAGE_RELEASE_EXAMPLE_COUNT {
+		ex_name := package_release_example_name(idx)
+		ex_mark := memory.arena_mark(arena)
+		ex_src, src_ok := path.join(arena, examples_src_root, ex_name)
+		ex_dst, dst_ok := path.join(arena, examples_dst_root, ex_name)
+		if !src_ok || !dst_ok do return 1
+		if os.path_exists(ex_src) {
+			if !copy_tree(arena, ex_src, ex_dst) do return 1
+		}
+		memory.arena_reset(arena, ex_mark)
+	}
+
+	readme_src, readme_src_ok := join_repo_path(arena, repo_root, "README.md")
+	readme_dst, readme_dst_ok := path.join(arena, stage_dir, "README.md")
+	if readme_src_ok && readme_dst_ok && os.path_exists(readme_src) {
+		if !copy_file_mode(arena, readme_src, readme_dst, false) do return 1
+	}
+
+	license_src, lic_src_ok := join_repo_path(arena, repo_root, "LICENSE")
+	license_dst, lic_dst_ok := path.join(arena, stage_dir, "LICENSE")
+	if lic_src_ok && lic_dst_ok && os.path_exists(license_src) {
+		if !copy_file_mode(arena, license_src, license_dst, false) do return 1
+	}
+
+	// 3. Pack versioned and stable archives.
+	ver_arch_args := [3]format.Value{format.value(dist_dir), format.value(bundle_name), format.value(ext)}
+	versioned_archive, va_ok := format.format_arena(arena, "{}/{}.{}", ver_arch_args[:])
+	stable_arch_args := [3]format.Value{format.value(dist_dir), format.value(platform), format.value(ext)}
+	stable_archive, sa_ok := format.format_arena(arena, "{}/formula-{}.{}", stable_arch_args[:])
+	if !va_ok || !sa_ok do return 1
+
+	when os.USE_WINDOWS {
+		tar_args := [6]string{"-a", "-cf", versioned_archive, "-C", dist_dir, bundle_name}
+		if !run_checked_process(arena, "tar", tar_args[:]) do return 1
+	} else {
+		tar_args := [5]string{"-czf", versioned_archive, "-C", dist_dir, bundle_name}
+		if !run_checked_process(arena, "tar", tar_args[:]) do return 1
+	}
+	if !copy_file_mode(arena, versioned_archive, stable_archive, false) do return 1
+
+	// 4. Write pure-Formula SHA-256 digests alongside both archives.
+	digest, size_bytes, sha_ok := package_write_sha256_file(arena, versioned_archive)
+	if !sha_ok do return 1
+	_, _, stable_sha_ok := package_write_sha256_file(arena, stable_archive)
+	if !stable_sha_ok do return 1
+
+	pkg_args := [3]format.Value{format.value(versioned_archive), format.value(size_bytes), format.value(digest)}
+	if msg, fmt_ok := format.format_arena(arena, "formula: packaged {} ({} bytes, sha256={})\n", pkg_args[:]); fmt_ok {
+		write_stdout(msg)
+	}
+
+	// 5. Run standalone extracted smoke test.
+	if !package_smoke_test(arena, versioned_archive, bundle_name) {
+		return 1
+	}
+	return 0
+}

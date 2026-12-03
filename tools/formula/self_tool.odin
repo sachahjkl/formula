@@ -6,9 +6,9 @@ import "core:strings"
 
 // Compiles the pure-Formula project tool (`tools/formula_fm/`) into `build/formula_fm`
 // (Linux ELF64) and `build/formula_fm.exe` (Windows PE32+), verifies dual-compiler
-// determinism on Linux, PE32+ header integrity, positive `check`/`modules`/`docs`/
-// `site`/`test`/`build`/`help` execution, and negative diagnostics on malformed
-// repository files.
+// determinism on Linux, PE32+ header integrity, positive `check`/`release-changelog`/
+// `modules`/`docs`/`site`/`test`/`build`/`package`/`bench`/`help` execution, and
+// negative diagnostics on malformed repository files.
 self_tool :: proc() -> bool {
 	if !os.exists(compiler_path_for("clang")) {
 		sources := sources_collect() or_return
@@ -141,8 +141,21 @@ self_tool :: proc() -> bool {
 	}
 
 	help_st, help_out := command_to_file({host_bin, "help"}, "build/self_tool/help.log") or_return
-	if help_st.exit_code != 0 || !strings.contains(string(help_out), "usage: formula_fm") {
-		fmt.eprintfln("formula: %s help failed (exit %d):\n%s", host_bin, help_st.exit_code, string(help_out))
+	help_text := string(help_out)
+	if help_st.exit_code != 0 ||
+	   !strings.contains(help_text, "usage: formula_fm") ||
+	   !strings.contains(help_text, "check") ||
+	   !strings.contains(help_text, "release-changelog") ||
+	   !strings.contains(help_text, "modules") ||
+	   !strings.contains(help_text, "build") ||
+	   !strings.contains(help_text, "test") ||
+	   !strings.contains(help_text, "package") ||
+	   !strings.contains(help_text, "selfhost_test") ||
+	   !strings.contains(help_text, "sanitize") ||
+	   !strings.contains(help_text, "bench") ||
+	   !strings.contains(help_text, "docs") ||
+	   !strings.contains(help_text, "site") {
+		fmt.eprintfln("formula: %s help failed or missing commands (exit %d):\n%s", host_bin, help_st.exit_code, help_text)
 		return false
 	}
 
@@ -267,6 +280,99 @@ self_tool :: proc() -> bool {
 	   strings.contains(utf8_site_text, `<section class="decl" id="is_ascii_string">`) {
 		fmt.eprintln("formula: build/formula_fm_site/ref/utf8.html missing inline proc_group overloads, anchors, or outline")
 		return false
+	}
+
+	// 4f. Execute `release-changelog` on an isolated temporary repository copy.
+	rel_repo := "build/self_tool/release_repo"
+	rel_fragments := fmt.tprintf("%s/changelog.d", rel_repo)
+	if os.exists(rel_repo) {
+		_ = os.remove_all(rel_repo)
+	}
+	if err := os.make_directory_all(rel_fragments); err != nil && err != .Exist {
+		fmt.eprintfln("formula: cannot create %s: %v", rel_fragments, err)
+		return false
+	}
+	defer _ = os.remove_all(rel_repo)
+
+	rel_changelog_init := "# Changelog\n\n## [Unreleased]\n\n## [0.1.0] - 2026-01-01\n\n### Added\n\n- **Initial release**: baseline compiler.\n"
+	rel_roadmap_init := "# Roadmap\n\n## Now\n\n- **Next item**: planned work.\n\n## Next\n\n## Later\n"
+	frag_added_path := fmt.tprintf("%s/20261203-100000-new-feature.md", rel_fragments)
+	frag_fixed_path := fmt.tprintf("%s/20261203-100100-bug-fix.md", rel_fragments)
+	frag_readme_path := fmt.tprintf("%s/README.md", rel_fragments)
+	if os.write_entire_file(fmt.tprintf("%s/CHANGELOG.md", rel_repo), transmute([]byte)string(rel_changelog_init)) != nil ||
+	   os.write_entire_file(fmt.tprintf("%s/ROADMAP.md", rel_repo), transmute([]byte)string(rel_roadmap_init)) != nil ||
+	   os.write_entire_file(frag_readme_path, transmute([]byte)string("# changelog.d\n")) != nil ||
+	   os.write_entire_file(frag_added_path, transmute([]byte)string("type: Added\n\n**New feature**: does a useful thing.\n")) != nil ||
+	   os.write_entire_file(frag_fixed_path, transmute([]byte)string("type: Fixed\n\n**Bug fix**: resolves a corner case.\n")) != nil {
+		fmt.eprintln("formula: cannot seed temp repo for release-changelog test")
+		return false
+	}
+
+	rel_cmd_st, rel_cmd_out := command_to_file({host_bin, "release-changelog", "0.3.0", "2026-12-03", rel_repo}, "build/self_tool/release-changelog.log") or_return
+	if rel_cmd_st.exit_code != 0 || !strings.contains(string(rel_cmd_out), "assembled CHANGELOG.md for 0.3.0 (2 fragments)") {
+		fmt.eprintfln("formula: %s release-changelog failed (exit %d):\n%s", host_bin, rel_cmd_st.exit_code, string(rel_cmd_out))
+		return false
+	}
+	rel_after_bytes, rel_after_err := os.read_entire_file(fmt.tprintf("%s/CHANGELOG.md", rel_repo), context.allocator)
+	if rel_after_err != nil {
+		fmt.eprintfln("formula: cannot read updated temp CHANGELOG.md: %v", rel_after_err)
+		return false
+	}
+	rel_after := string(rel_after_bytes)
+	if !strings.contains(rel_after, "## [Unreleased]\n\n## [0.3.0] - 2026-12-03\n") ||
+	   !strings.contains(rel_after, "### Added\n\n- **New feature**: does a useful thing.\n") ||
+	   !strings.contains(rel_after, "### Fixed\n\n- **Bug fix**: resolves a corner case.\n") ||
+	   !strings.contains(rel_after, "## [0.1.0] - 2026-01-01") ||
+	   os.exists(frag_added_path) ||
+	   os.exists(frag_fixed_path) ||
+	   !os.exists(frag_readme_path) {
+		fmt.eprintfln("formula: %s release-changelog produced unexpected CHANGELOG.md or fragment state:\n%s", host_bin, rel_after)
+		return false
+	}
+	rel_recheck_st, rel_recheck_out := command_to_file({host_bin, "check", rel_repo}, "build/self_tool/release-recheck.log") or_return
+	if rel_recheck_st.exit_code != 0 || !strings.contains(string(rel_recheck_out), "check ok (0 fragments") {
+		fmt.eprintfln("formula: %s check after release-changelog failed (exit %d):\n%s", host_bin, rel_recheck_st.exit_code, string(rel_recheck_out))
+		return false
+	}
+
+	// 4g. Execute `package` smoke test via formula_fm and verify SHA-256 parity.
+	pkg_dist := "build/self_tool/pkg_dist"
+	if os.exists(pkg_dist) {
+		_ = os.remove_all(pkg_dist)
+	}
+	defer _ = os.remove_all(pkg_dist)
+	pkg_st, pkg_out := command_to_file({host_bin, "package", ".", pkg_dist}, "build/self_tool/package.log") or_return
+	pkg_text := string(pkg_out)
+	if pkg_st.exit_code != 0 ||
+	   !strings.contains(pkg_text, "formula: packaged ") ||
+	   !strings.contains(pkg_text, "sha256=") ||
+	   !strings.contains(pkg_text, "formula: standalone archive smoke test passed") {
+		fmt.eprintfln("formula: %s package failed (exit %d):\n%s", host_bin, pkg_st.exit_code, pkg_text)
+		return false
+	}
+	when ODIN_OS == .Windows {
+		pkg_archive := fmt.tprintf("%s/formula-%s-windows-x64.zip", pkg_dist, FORMULA_VERSION)
+	} else {
+		pkg_archive := fmt.tprintf("%s/formula-%s-linux-x64.tar.gz", pkg_dist, FORMULA_VERSION)
+	}
+	pkg_bytes, pkg_read_err := os.read_entire_file(pkg_archive, context.allocator)
+	pkg_sha_bytes, pkg_sha_err := os.read_entire_file(fmt.tprintf("%s.sha256", pkg_archive), context.allocator)
+	if pkg_read_err != nil || pkg_sha_err != nil || !strings.has_prefix(string(pkg_sha_bytes), sha256_hex(pkg_bytes)) {
+		fmt.eprintfln("formula: %s package archive or .sha256 digest mismatch", host_bin)
+		return false
+	}
+
+	// 4h. Execute `bench` on 1 fast benchmark (`matmul`) on Linux.
+	when ODIN_OS != .Windows {
+		bench_st, bench_out := command_to_file({host_bin, "bench", "--runs", "1", ".", "matmul"}, "build/self_tool/bench.log") or_return
+		bench_text := string(bench_out)
+		if bench_st.exit_code != 0 ||
+		   !strings.contains(bench_text, "| matmul |") ||
+		   !strings.contains(bench_text, "7540191140") ||
+		   !strings.contains(bench_text, "ms)") {
+			fmt.eprintfln("formula: %s bench matmul failed (exit %d):\n%s", host_bin, bench_st.exit_code, bench_text)
+			return false
+		}
 	}
 
 	// 5. Negative check: verify malformed repository triggers exit 1 and clear diagnostics.
