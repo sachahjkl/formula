@@ -233,6 +233,7 @@ u8 x64_vector_opcode(Ir_Type lane, Vector_Op operation) {
         case VECTOR_OR: result = 0xEB; break;
         case VECTOR_XOR: result = 0xEF; break;
         case VECTOR_AND_NOT: result = 0xDF; break;
+        case VECTOR_EQUAL: result = 0x74; break; // pcmpeqb: lowering keeps it to 8-bit lanes
         default: break;
         }
     }

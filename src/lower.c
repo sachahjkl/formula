@@ -1843,7 +1843,11 @@ static u32 lower_binary(Lowerer *l, u32 node) {
             u32 out_type = l->program->node_types[node];
             u32 element = types->elements[operand_type];
             u64 lanes = types->counts[operand_type];
-            if (op == TOKEN_EQUAL_EQUAL || op == TOKEN_NOT_EQUAL || op == TOKEN_LESS ||
+            if (op == TOKEN_EQUAL_EQUAL && types->sizes[operand_type] == 16 && types->sizes[element] == 1 && types->kinds[element] == KIND_INTEGER) {
+                result = vector_new(l, out_type);
+                u32 instruction = emit(l, IR_VECTOR, IR_U8, result, a, b);
+                l->ir->b2[instruction] = (u8)VECTOR_EQUAL;
+            } else if (op == TOKEN_EQUAL_EQUAL || op == TOKEN_NOT_EQUAL || op == TOKEN_LESS ||
                 op == TOKEN_LESS_EQUAL || op == TOKEN_GREATER || op == TOKEN_GREATER_EQUAL) {
                 result = vector_new(l, out_type);
                 Ir_Op cmp = comparison_op(op);
@@ -3067,37 +3071,11 @@ static u32 bits_operation(Lowerer *l, Builtin builtin, u32 x, u32 bits) {
     if (builtin == BUILTIN_COUNT_ONES) {
         word = bits_counted(l, x);
     } else if (builtin == BUILTIN_COUNT_TRAILING_ZEROS) {
-        // The ones below the lowest set bit; the width for 0.
-        u32 negated = emit(l, IR_NEGATE, IR_64, x, IR_NO_VALUE, IR_NO_VALUE);
-        u32 lowest = binary_value(l, IR_AND, IR_64, x, negated, false);
-        u32 one = constant(l, IR_64, 1);
-        u32 below = binary_value(l, IR_SUBTRACT, IR_64, lowest, one, false);
-        u32 counted = bits_counted(l, below);
-        u32 zero = constant(l, IR_64, 0);
-        u32 is_zero = binary_value(l, IR_EQUAL, IR_U8, x, zero, false);
-        u32 width = constant(l, IR_64, bits);
-        word = emit(l, IR_SELECT, IR_64, is_zero, width, counted);
+        word = emit(l, IR_CTZ, IR_64, x, IR_NO_VALUE, bits);
     } else if (builtin == BUILTIN_COUNT_LEADING_ZEROS) {
-        // Each bit below the highest set bit set too: the width less their count.
-        u32 smeared = x;
-        for (u32 shift = 1; shift < bits; shift *= 2) {
-            u32 shifted = word_shift(l, IR_SHIFT_RIGHT, smeared, shift, false);
-            smeared = binary_value(l, IR_OR, IR_64, smeared, shifted, false);
-        }
-        u32 counted = bits_counted(l, smeared);
-        u32 width = constant(l, IR_64, bits);
-        word = binary_value(l, IR_SUBTRACT, IR_64, width, counted, false);
+        word = emit(l, IR_CLZ, IR_64, x, IR_NO_VALUE, bits);
     } else {
-        // Byte i goes to byte n - 1 - i.
-        u32 bytes = bits / 8;
-        word = constant(l, IR_64, 0);
-        for (u32 i = 0; i < bytes; i++) {
-            u32 shifted = word_shift(l, IR_SHIFT_RIGHT, x, 8 * i, false);
-            u32 mask = constant(l, IR_64, 0xFF);
-            u32 byte = binary_value(l, IR_AND, IR_64, shifted, mask, false);
-            u32 placed = word_shift(l, IR_SHIFT_LEFT, byte, 8 * (bytes - 1 - i), false);
-            word = binary_value(l, IR_OR, IR_64, word, placed, false);
-        }
+        word = emit(l, IR_BYTE_SWAP, IR_64, x, IR_NO_VALUE, bits);
     }
     return word;
 }
@@ -3247,19 +3225,24 @@ static u32 lower_odin_intrinsic(Lowerer *l, u32 node, Builtin builtin) {
         u32 vector = program->node_types[items[0]];
         u32 element = types->elements[vector];
         u32 lanes = (u32)types->counts[vector];
-        u32 top = (u32)types->sizes[element] * 8 - 1;
         u32 a = lower_expression(l, items[0]);
-        u32 word = constant(l, IR_64, 0);
-        for (u32 lane = 0; lane < lanes; lane++) {
-            u32 x = lane_load(l, a, element, lane);
-            u32 wide = emit(l, IR_CONVERT, IR_64, x, IR_NO_VALUE, IR_NO_VALUE);
-            u32 shifted = word_shift(l, IR_SHIFT_RIGHT, wide, top, false);
-            u32 one = constant(l, IR_64, 1);
-            u32 bit = binary_value(l, IR_AND, IR_64, shifted, one, false);
-            u32 placed = word_shift(l, IR_SHIFT_LEFT, bit, lane, false);
-            word = binary_value(l, IR_OR, IR_64, word, placed, false);
+        if (lanes == 16 && types->sizes[element] == 1) {
+            u32 word = emit(l, IR_VECTOR_MASK, IR_64, a, IR_NO_VALUE, 0);
+            result = emit(l, IR_CONVERT, node_ir_type(l, node), word, IR_NO_VALUE, IR_NO_VALUE);
+        } else {
+            u32 top = (u32)types->sizes[element] * 8 - 1;
+            u32 word = constant(l, IR_64, 0);
+            for (u32 lane = 0; lane < lanes; lane++) {
+                u32 x = lane_load(l, a, element, lane);
+                u32 wide = emit(l, IR_CONVERT, IR_64, x, IR_NO_VALUE, IR_NO_VALUE);
+                u32 shifted = word_shift(l, IR_SHIFT_RIGHT, wide, top, false);
+                u32 one = constant(l, IR_64, 1);
+                u32 bit = binary_value(l, IR_AND, IR_64, shifted, one, false);
+                u32 placed = word_shift(l, IR_SHIFT_LEFT, bit, lane, false);
+                word = binary_value(l, IR_OR, IR_64, word, placed, false);
+            }
+            result = emit(l, IR_CONVERT, node_ir_type(l, node), word, IR_NO_VALUE, IR_NO_VALUE);
         }
-        result = emit(l, IR_CONVERT, node_ir_type(l, node), word, IR_NO_VALUE, IR_NO_VALUE);
         break;
     }
     default:
@@ -3708,27 +3691,32 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
         u32 element = types->elements[mask_type];
         u64 lanes = types->counts[mask_type];
         bool is_bool = types->kinds[element] == KIND_BOOLEAN;
-        u32 top = (u32)types->sizes[element] * 8 - 1;
         u32 m = lower_expression(l, items[0]);
-        u32 word = constant(l, IR_64, 0);
-        for (u64 lane = 0; lane < lanes; lane++) {
-            u32 x = lane_load(l, m, element, (u32)lane);
-            u32 bit;
-            if (is_bool) {
-                u32 wide = emit(l, IR_CONVERT, IR_64, x, IR_NO_VALUE, IR_NO_VALUE);
-                u32 zero = constant(l, IR_64, 0);
-                u32 nz = binary_value(l, IR_NOT_EQUAL, IR_U8, wide, zero, false);
-                bit = emit(l, IR_CONVERT, IR_64, nz, IR_NO_VALUE, IR_NO_VALUE);
-            } else {
-                u32 wide = emit(l, IR_CONVERT, IR_64, x, IR_NO_VALUE, IR_NO_VALUE);
-                u32 shifted = word_shift(l, IR_SHIFT_RIGHT, wide, top, false);
-                u32 one = constant(l, IR_64, 1);
-                bit = binary_value(l, IR_AND, IR_64, shifted, one, false);
+        if (lanes == 16 && types->sizes[element] == 1) {
+            u32 word = emit(l, IR_VECTOR_MASK, IR_64, m, IR_NO_VALUE, is_bool ? 1 : 0);
+            result = emit(l, IR_CONVERT, node_ir_type(l, node), word, IR_NO_VALUE, IR_NO_VALUE);
+        } else {
+            u32 top = (u32)types->sizes[element] * 8 - 1;
+            u32 word = constant(l, IR_64, 0);
+            for (u64 lane = 0; lane < lanes; lane++) {
+                u32 x = lane_load(l, m, element, (u32)lane);
+                u32 bit;
+                if (is_bool) {
+                    u32 wide = emit(l, IR_CONVERT, IR_64, x, IR_NO_VALUE, IR_NO_VALUE);
+                    u32 zero = constant(l, IR_64, 0);
+                    u32 nz = binary_value(l, IR_NOT_EQUAL, IR_U8, wide, zero, false);
+                    bit = emit(l, IR_CONVERT, IR_64, nz, IR_NO_VALUE, IR_NO_VALUE);
+                } else {
+                    u32 wide = emit(l, IR_CONVERT, IR_64, x, IR_NO_VALUE, IR_NO_VALUE);
+                    u32 shifted = word_shift(l, IR_SHIFT_RIGHT, wide, top, false);
+                    u32 one = constant(l, IR_64, 1);
+                    bit = binary_value(l, IR_AND, IR_64, shifted, one, false);
+                }
+                u32 placed = word_shift(l, IR_SHIFT_LEFT, bit, (u32)lane, false);
+                word = binary_value(l, IR_OR, IR_64, word, placed, false);
             }
-            u32 placed = word_shift(l, IR_SHIFT_LEFT, bit, (u32)lane, false);
-            word = binary_value(l, IR_OR, IR_64, word, placed, false);
+            result = emit(l, IR_CONVERT, node_ir_type(l, node), word, IR_NO_VALUE, IR_NO_VALUE);
         }
-        result = emit(l, IR_CONVERT, node_ir_type(l, node), word, IR_NO_VALUE, IR_NO_VALUE);
         break;
     }
     default:

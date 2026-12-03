@@ -69,6 +69,12 @@ const Ir_Op_Info ir_op_info[IR_OP_COUNT] = {
     [IR_VECTOR_BROADCAST] = {"vector_broadcast", IR_FIELD_VALUE, IR_FIELD_NONE,  IR_FIELD_TYPE,  IR_OP_HAS_RESULT},
     [IR_VECTOR_PAIR]      = {"vector_pair",      IR_FIELD_VALUE, IR_FIELD_VALUE, IR_FIELD_NONE,  IR_OP_HAS_RESULT},
     [IR_ROTATE]           = {"rotate",           IR_FIELD_VALUE, IR_FIELD_VALUE, IR_FIELD_IMM,   IR_OP_HAS_RESULT},
+    [IR_FLOAT_MIN]        = {"float_min",        IR_FIELD_VALUE, IR_FIELD_VALUE, IR_FIELD_NONE,  IR_OP_HAS_RESULT},
+    [IR_FLOAT_MAX]        = {"float_max",        IR_FIELD_VALUE, IR_FIELD_VALUE, IR_FIELD_NONE,  IR_OP_HAS_RESULT},
+    [IR_BYTE_SWAP]        = {"byte_swap",        IR_FIELD_VALUE, IR_FIELD_NONE,  IR_FIELD_IMM,   IR_OP_HAS_RESULT},
+    [IR_CLZ]              = {"clz",              IR_FIELD_VALUE, IR_FIELD_NONE,  IR_FIELD_IMM,   IR_OP_HAS_RESULT},
+    [IR_CTZ]              = {"ctz",              IR_FIELD_VALUE, IR_FIELD_NONE,  IR_FIELD_IMM,   IR_OP_HAS_RESULT},
+    [IR_VECTOR_MASK]      = {"vector_mask",      IR_FIELD_VALUE, IR_FIELD_NONE,  IR_FIELD_IMM,   IR_OP_HAS_RESULT},
 };
 
 u64 ir_size(Ir_Type type) {

@@ -213,11 +213,16 @@ static bool rdx_writes_at(Ir *ir, u32 w, u32 next) {
     bool result = true;
     switch (op) {
     case IR_CONSTANT: case IR_PARAMETER: case IR_PHI: case IR_SLOT: case IR_DATA: case IR_PROCEDURE: case IR_CONTEXT:
-    case IR_ADD: case IR_SUBTRACT: case IR_MULTIPLY: case IR_AND: case IR_OR: case IR_XOR:
+    case IR_ADD: case IR_SUBTRACT: case IR_AND: case IR_OR: case IR_XOR:
     case IR_SHIFT_LEFT: case IR_SHIFT_RIGHT: case IR_ROTATE: case IR_NEGATE: case IR_NOT: case IR_CONVERT:
     case IR_LOAD: case IR_STORE: case IR_VECTOR_LOAD: case IR_VECTOR_STORE: case IR_VECTOR_VALUE: case IR_VECTOR_EXTRACT:
-    case IR_VECTOR_INSERT: case IR_VECTOR_BROADCAST: case IR_VECTOR_PAIR: case IR_JUMP: case IR_BRANCH: case IR_BOUNDS: case IR_SQRT:
+    case IR_VECTOR_INSERT: case IR_VECTOR_BROADCAST: case IR_VECTOR_PAIR: case IR_VECTOR_MASK:
+    case IR_FLOAT_MIN: case IR_FLOAT_MAX: case IR_BYTE_SWAP: case IR_CLZ: case IR_CTZ:
+    case IR_JUMP: case IR_BRANCH: case IR_BOUNDS: case IR_SQRT:
         result = false;
+        break;
+    case IR_MULTIPLY:
+        result = next != IR_NO_VALUE && ir->ops[next] == IR_MULTIPLY_HIGH;
         break;
     case IR_DIVIDE: case IR_REMAINDER:
         result = !ir_type_is_float((Ir_Type)ir->types[w]);
@@ -271,6 +276,7 @@ static bool r11_writes_at(Ir *ir, u32 w) {
         result = ir->c[w] != IR_NO_VALUE;
         break;
     case IR_VECTOR_VALUE: case IR_VECTOR_EXTRACT: case IR_VECTOR_INSERT: case IR_VECTOR_BROADCAST: case IR_VECTOR_PAIR:
+    case IR_VECTOR_MASK: case IR_BYTE_SWAP: case IR_CLZ: case IR_CTZ:
         result = false;
         break;
     default:
@@ -306,7 +312,7 @@ static u8 register_hint(Generator *g, u32 v, const u32 *phi_users) {
     }
     bool two_operand = op == IR_ADD || op == IR_SUBTRACT || op == IR_AND || op == IR_OR || op == IR_XOR || op == IR_MULTIPLY ||
                        op == IR_DIVIDE || op == IR_NEGATE || op == IR_NOT || op == IR_CONVERT || op == IR_SHIFT_LEFT || op == IR_SHIFT_RIGHT ||
-                       op == IR_ROTATE;
+                       op == IR_ROTATE || op == IR_FLOAT_MIN || op == IR_FLOAT_MAX || op == IR_BYTE_SWAP;
     if (result == NO_REGISTER && two_operand) {
         u32 a = ir->a[v];
         if (a != IR_NO_VALUE && x64_has_location(ir, a) && g->interval_ends[a] <= g->positions[v]) result = g->locations[a].reg;
@@ -953,6 +959,56 @@ void x64_allocate(Generator *g, const Ir_Cfg *cfg) {
                 keep_rax = ir->ops[other] == IR_CONSTANT || (g->locations[other].reg != NO_REGISTER && g->locations[other].reg != RAX);
             }
             if (keep_rax) g->locations[v].reg = RAX;
+        }
+    }
+    // A spilled integer temporary whose sole remaining use is the very next
+    // ALU/rotate/shift/unary instruction stays in rax instead of storing to
+    // the frame and immediately stalling on a store-forwarding reload.
+    for (u32 i = 0; i < g->order_count && g->release; i++) {
+        U32_Array *list = &ir->block_instructions[g->order[i]];
+        for (u32 k = 0; k + 1 < list->count; k++) {
+            u32 v = list->items[k];
+            Ir_Op vop = (Ir_Op)ir->ops[v];
+            if (ir->types[v] == IR_VOID || ir_type_is_float((Ir_Type)ir->types[v]) || ir->types[v] == IR_V128) continue;
+            if (g->locations[v].reg != NO_REGISTER || g->locations[v].offset == 0) continue;
+            if (g->hole_firsts[v] != IR_NO_VALUE || g->lenders[v] || g->folded_loads[v]) continue;
+            bool eligible = vop == IR_ADD || vop == IR_SUBTRACT || vop == IR_MULTIPLY || vop == IR_AND || vop == IR_OR ||
+                            vop == IR_XOR || vop == IR_SHIFT_LEFT || vop == IR_SHIFT_RIGHT || vop == IR_ROTATE ||
+                            vop == IR_NEGATE || vop == IR_NOT || vop == IR_CONVERT || vop == IR_BYTE_SWAP ||
+                            vop == IR_CLZ || vop == IR_CTZ || vop == IR_LOAD;
+            if (!eligible) continue;
+            // Skip zero-code IR definitions (constants/slots/nops) between v and its immediate consumer.
+            u32 nk = k + 1;
+            while (nk < list->count) {
+                Ir_Op skip_op = (Ir_Op)ir->ops[list->items[nk]];
+                if (skip_op == IR_NOP || skip_op == IR_CONSTANT || skip_op == IR_SLOT || skip_op == IR_DATA || skip_op == IR_PROCEDURE) nk++;
+                else break;
+            }
+            if (nk >= list->count) continue;
+            u32 next = list->items[nk];
+            if (g->interval_ends[v] > g->positions[next]) continue;
+            Ir_Op nop = (Ir_Op)ir->ops[next];
+            bool keep_rax = false;
+            if ((nop == IR_ROTATE || nop == IR_NEGATE || nop == IR_NOT || nop == IR_BYTE_SWAP) && ir->a[next] == v) {
+                keep_rax = !ir_type_is_float((Ir_Type)ir->types[next]);
+            } else if (nop == IR_CONVERT && ir->a[next] == v && !ir_type_is_float((Ir_Type)ir->types[next])) {
+                keep_rax = true;
+            } else if ((nop == IR_SHIFT_LEFT || nop == IR_SHIFT_RIGHT) && ir->a[next] == v && ir->b[next] != v) {
+                keep_rax = true;
+            } else if ((nop == IR_ADD || nop == IR_SUBTRACT || nop == IR_AND || nop == IR_OR || nop == IR_XOR || nop == IR_MULTIPLY) &&
+                       !ir_type_is_float((Ir_Type)ir->types[next]) && ir->types[next] != IR_V128 &&
+                       !g->folded_loads[ir->a[next]] && !g->folded_loads[ir->b[next]] &&
+                       (ir->a[next] == v) != (ir->b[next] == v)) {
+                bool next_mul_fused = nop == IR_MULTIPLY && nk + 1 < list->count && ir->ops[list->items[nk + 1]] == IR_MULTIPLY_HIGH;
+                if (!next_mul_fused) keep_rax = true;
+            } else if (nop == IR_STORE && ir->b[next] == v && ir->a[next] != v && ir->c[next] == IR_NO_VALUE) {
+                u32 base = ir->a[next];
+                keep_rax = ir->ops[base] == IR_SLOT || (g->locations[base].reg != NO_REGISTER && g->locations[base].reg != RAX);
+            }
+            if (keep_rax) {
+                g->locations[v].reg = RAX;
+                g->locations[v].offset = 0;
+            }
         }
     }
     g->saved_count = 0;

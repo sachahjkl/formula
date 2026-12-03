@@ -45,6 +45,7 @@ The compiler is written in C that chibicc compiles, targets x86-64 only, and giv
 - [infrastructure/outputs.md](infrastructure/outputs.md): the compiler writes no format; the writer of modus, the ELF wrapper of a module on Linux, the EFI application of the boot program, the in-memory runner of the tests
 - [infrastructure/translator.md](infrastructure/translator.md): the translator from the Odin of modus, its rules, and what needs a person
 - [infrastructure/benchmarks.md](infrastructure/benchmarks.md): the benchmarks against C, Rust and Odin: their purpose, what each program stresses, the method (wall time or user cycles) and the two columns of formula
+- [infrastructure/fuzzing.md](infrastructure/fuzzing.md): deterministic crash fuzzing (ASan+UBSan) and differential optimizer/backend fuzzing (`debug == release == #run == chibicc`)
 - [infrastructure/bootstrap.md](infrastructure/bootstrap.md): why the compiler stays in C that chibicc compiles, and the checks of the chain
 - [infrastructure/selfhost.md](infrastructure/selfhost.md): the self-hosting Formula compiler (`selfhost/`), its five modules, and the three-stage byte-for-byte fixed-point bootstrap (`stage2 == stage3`)
 - [infrastructure/documentation.md](infrastructure/documentation.md): compiler-backed doc facts (`formula docs`), lexer token spans (`formula tokens`), doc comments, runnable examples, and the static reference generator

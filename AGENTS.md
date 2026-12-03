@@ -10,6 +10,7 @@ Run the project tool from the root of the repository, in the dev shell (`nix dev
 - `build [--release]`: builds the compiler with clang into `build/clang/formula` and with chibicc into `build/chibicc/formula`. `--release` builds the clang compiler with `-O2`.
 - `test [--release]`: builds, runs the tests of each compiler, then checks that both give the same bytes for each `tests/*.fm`. It then translates modus and builds the examples.
 - `sanitize`: opt-in on Linux, in the dev shell (`nix develop`): builds the compiler with `-DFORMULA_SANITIZE` (ASan + UBSan through `BENCHMARK_CC` and `src/system_sanitize_linux.c`) into `build/sanitize/formula`, then runs the tests, multi-threaded schedules, examples, and doc commands under the sanitizers.
+- `fuzz [--count N] [--seed S] [--sanitize]`: runs the deterministic crash fuzzer (lexer, parser, checker, lowering, ASan+UBSan with `--sanitize`) and the CSmith-style differential optimizer/backend fuzzer (`debug == release == #run == chibicc`, plus byte-identical `code` between clang and chibicc).
 - `translate`: converts the source of modus that `MODUS_SOURCE` names (the pin, exported by the dev shell) into `build/modus`. A build program that imports modus names it with `#collection modus "<path to build/modus/library/modus>"`.
 - `efi-run`: opt-in, in the dev shell `nix develop .#efi`: runs `examples/efi_hello` and the boot program of modus (`examples/modus_boot`) in QEMU with the OVMF firmware, with no window. `test` does not run it.
 

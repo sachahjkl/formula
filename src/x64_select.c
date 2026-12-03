@@ -68,8 +68,10 @@ static void emit_float(Generator *g, u32 v) {
     case IR_ADD:
     case IR_SUBTRACT:
     case IR_MULTIPLY:
-    case IR_DIVIDE: {
-        u8 opcode = op == IR_ADD ? 0x58 : op == IR_SUBTRACT ? 0x5C : op == IR_MULTIPLY ? 0x59 : 0x5E;
+    case IR_DIVIDE:
+    case IR_FLOAT_MIN:
+    case IR_FLOAT_MAX: {
+        u8 opcode = op == IR_ADD ? 0x58 : op == IR_SUBTRACT ? 0x5C : op == IR_MULTIPLY ? 0x59 : op == IR_DIVIDE ? 0x5E : op == IR_FLOAT_MIN ? 0x5D : 0x5F;
         u32 b = ir->b[v];
         u8 d = x64_is_xmm(g->locations[v].reg) ? (u8)(g->locations[v].reg - XMM0) : NO_REGISTER;
         bool commutes = op == IR_ADD || op == IR_MULTIPLY;
@@ -601,7 +603,8 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     Ir_Op op = (Ir_Op)ir->ops[v];
     Ir_Type type = (Ir_Type)ir->types[v];
     bool is_signed = ir->b2[v] != 0;
-    bool float_operands = (op >= IR_ADD && op <= IR_GREATER_EQUAL) && ir->a[v] != IR_NO_VALUE && ir_type_is_float((Ir_Type)ir->types[ir->a[v]]);
+    bool float_operands = ((op >= IR_ADD && op <= IR_GREATER_EQUAL) || op == IR_FLOAT_MIN || op == IR_FLOAT_MAX) &&
+                          ir->a[v] != IR_NO_VALUE && ir_type_is_float((Ir_Type)ir->types[ir->a[v]]);
     if (float_operands || (op == IR_CONVERT && (ir_type_is_float(type) || ir_type_is_float((Ir_Type)ir->types[ir->a[v]])))) {
         emit_float(g, v);
         op = IR_NOP;
@@ -614,6 +617,8 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     case IR_SLOT:
     case IR_DATA:
     case IR_PROCEDURE:
+    case IR_FLOAT_MIN:
+    case IR_FLOAT_MAX:
         break;
     case IR_CONTEXT:
         x64_store_value(g, v, R15);
@@ -736,6 +741,21 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     case IR_OR:
     case IR_XOR:
     case IR_MULTIPLY: {
+        // Fuse adjacent 64-bit multiply + multiply_high on identical operands into one mul.
+        u32 next = g->following;
+        if (op == IR_MULTIPLY && g->release && type == IR_64 && next != IR_NO_VALUE && ir->ops[next] == IR_MULTIPLY_HIGH &&
+            ((ir->a[next] == ir->a[v] && ir->b[next] == ir->b[v]) || (ir->a[next] == ir->b[v] && ir->b[next] == ir->a[v])) &&
+            x64_register_of(g, v) != RDX) {
+            x64_load_value(g, RAX, ir->a[v]);
+            u8 rb = x64_operand_register(g, ir->b[v], RCX);
+            x64_rex(e, true, 0, 0, rb, false);
+            x64_emit(e, 0xF7);
+            x64_emit(e, (u8)(0xE0 | (rb & 7)));
+            x64_store_value(g, v, RAX);
+            x64_store_value(g, next, RDX);
+            g->fused_mul_high = next;
+            break;
+        }
         u32 a = ir->a[v];
         u32 b = ir->b[v];
         u8 d = x64_result_register(g, v);
@@ -855,7 +875,7 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
         u32 a = ir->a[v];
         u32 b = ir->b[v];
         u8 d = g->release && x64_is_xmm(g->locations[v].reg) ? (u8)(g->locations[v].reg - XMM0) : NO_REGISTER;
-        bool commutes = operation == VECTOR_ADD || operation == VECTOR_MULTIPLY || operation == VECTOR_AND || operation == VECTOR_OR || operation == VECTOR_XOR;
+        bool commutes = operation == VECTOR_ADD || operation == VECTOR_MULTIPLY || operation == VECTOR_AND || operation == VECTOR_OR || operation == VECTOR_XOR || operation == VECTOR_EQUAL;
         bool b_in_d = !shift && d != NO_REGISTER && ir->ops[b] != IR_CONSTANT && g->locations[b].reg == XMM0 + d && a != b;
         if (b_in_d && commutes) {
             a = ir->b[v];
@@ -871,11 +891,23 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
             u8 source = x64_vector_operand(g, b, 1);
             x64_vector_load(g, d, a);
             x64_sse_registers(e, x64_vector_prefix((Ir_Type)ir->c[v]), x64_vector_opcode((Ir_Type)ir->c[v], operation), d, source);
+            if (operation == VECTOR_EQUAL) {
+                // Convert pcmpeqb 0xFF/0x00 mask to canonical 0x01/0x00 bool lanes via 0 - mask.
+                x64_sse_registers(e, 0x66, 0xEF, 1, 1);
+                x64_sse_registers(e, 0x66, 0xF8, 1, d);
+                x64_move(e, (u8)(XMM0 + d), (u8)(XMM0 + 1));
+            }
         } else {
             x64_vector_load(g, 0, swap ? ir->b[v] : ir->a[v]);
             u8 source = x64_vector_operand(g, swap ? ir->a[v] : ir->b[v], 1);
             x64_sse_registers(e, x64_vector_prefix((Ir_Type)ir->c[v]), x64_vector_opcode((Ir_Type)ir->c[v], operation), 0, source);
-            x64_vector_to(g, g->locations[v], 0);
+            if (operation == VECTOR_EQUAL) {
+                x64_sse_registers(e, 0x66, 0xEF, 1, 1);
+                x64_sse_registers(e, 0x66, 0xF8, 1, 0);
+                x64_vector_to(g, g->locations[v], 1);
+            } else {
+                x64_vector_to(g, g->locations[v], 0);
+            }
         }
         break;
     }
@@ -1026,12 +1058,102 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
             u8 prefix = x64_vector_prefix(type);
             u8 opcode = x64_vector_opcode(type, operation);
             x64_sse_registers(e, prefix, opcode, 0, 1);
+            if (operation == VECTOR_EQUAL) {
+                x64_sse_registers(e, 0x66, 0xEF, 1, 1);
+                x64_sse_registers(e, 0x66, 0xF8, 1, 0);
+                x64_move(e, XMM0, (u8)(XMM0 + 1));
+            }
             x64_load_value(g, RAX, ir->a[v]);
             x64_sse_memory(e, 0xF3, 0x7F, 0, RAX);
         }
         break;
     }
+    case IR_VECTOR_MASK: {
+        u8 src;
+        if (ir->b2[v] == 0) {
+            x64_load_value(g, RAX, ir->a[v]);
+            x64_sse_memory(e, 0xF3, 0x6F, 0, RAX);
+            src = 0;
+        } else {
+            src = x64_vector_operand(g, ir->a[v], 0);
+        }
+        u8 d = x64_result_register(g, v);
+        if (ir->c[v] != 0) {
+            // Bool lanes: mark zero bytes with pcmpeqb against zero, then invert mask.
+            x64_sse_registers(e, 0x66, 0xEF, 1, 1);
+            x64_sse_registers(e, 0x66, 0x74, 1, src);
+            x64_sse_registers(e, 0x66, 0xD7, d, 1);
+            x64_register_immediate(e, 6, d, 0xFFFF);
+        } else {
+            x64_sse_registers(e, 0x66, 0xD7, d, src);
+        }
+        x64_store_value(g, v, d);
+        break;
+    }
+    case IR_BYTE_SWAP: {
+        u32 bits = ir->c[v];
+        u8 d = x64_result_register(g, v);
+        x64_load_value(g, d, ir->a[v]);
+        if (bits == 64) {
+            x64_rex(e, true, 0, 0, d, false);
+            x64_emit(e, 0x0F);
+            x64_emit(e, (u8)(0xC8 | (d & 7)));
+        } else if (bits == 32) {
+            x64_rex(e, false, 0, 0, d, false);
+            x64_emit(e, 0x0F);
+            x64_emit(e, (u8)(0xC8 | (d & 7)));
+        } else if (bits == 16) {
+            x64_emit(e, 0x66);
+            x64_rex(e, false, 0, 0, d, false);
+            x64_emit(e, 0xC1);
+            x64_emit(e, (u8)(0xC0 | (d & 7)));
+            x64_emit(e, 8);
+            x64_canonical(e, d, IR_U16);
+        } else {
+            x64_canonical(e, d, IR_U8);
+        }
+        x64_store_value(g, v, d);
+        break;
+    }
+    case IR_CTZ: {
+        u32 bits = ir->c[v];
+        u8 d = x64_result_register(g, v);
+        u8 src = x64_operand_register(g, ir->a[v], RAX);
+        x64_move_constant(e, RCX, (i64)bits);
+        x64_rex(e, true, d, 0, src, false);
+        x64_emit(e, 0x0F);
+        x64_emit(e, 0xBC);
+        x64_emit(e, (u8)(0xC0 | ((d & 7) << 3) | (src & 7)));
+        x64_rex(e, true, d, 0, RCX, false);
+        x64_emit(e, 0x0F);
+        x64_emit(e, 0x44);
+        x64_emit(e, (u8)(0xC0 | ((d & 7) << 3) | (RCX & 7)));
+        x64_store_value(g, v, d);
+        break;
+    }
+    case IR_CLZ: {
+        u32 bits = ir->c[v];
+        u8 d = x64_result_register(g, v);
+        u8 src = x64_operand_register(g, ir->a[v], RAX);
+        // If src == 0, cmove loads (2 * bits - 1) so xor (bits - 1) yields bits.
+        x64_move_constant(e, RCX, (i64)(bits * 2 - 1));
+        x64_rex(e, true, d, 0, src, false);
+        x64_emit(e, 0x0F);
+        x64_emit(e, 0xBD);
+        x64_emit(e, (u8)(0xC0 | ((d & 7) << 3) | (src & 7)));
+        x64_rex(e, true, d, 0, RCX, false);
+        x64_emit(e, 0x0F);
+        x64_emit(e, 0x44);
+        x64_emit(e, (u8)(0xC0 | ((d & 7) << 3) | (RCX & 7)));
+        x64_register_immediate(e, 6, d, (i32)(bits - 1));
+        x64_store_value(g, v, d);
+        break;
+    }
     case IR_MULTIPLY_HIGH: {
+        if (g->fused_mul_high == v) {
+            g->fused_mul_high = IR_NO_VALUE;
+            break;
+        }
         x64_load_value(g, RAX, ir->a[v]);
         u8 rb = x64_operand_register(g, ir->b[v], RCX);
         x64_rex(e, true, 0, 0, rb, false);
@@ -1510,6 +1632,7 @@ static void generate_procedure(Generator *g, u32 procedure) {
     Emitter *e = g->e;
     g->fused = IR_NO_VALUE;
     g->fused_select = IR_NO_VALUE;
+    g->fused_mul_high = IR_NO_VALUE;
     g->folded_loads = NULL;
     g->lenders = NULL;
     u32 procedure_start = x64_code_offset(e);

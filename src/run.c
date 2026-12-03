@@ -1007,6 +1007,66 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
                 values[v] = run_canonical(type, (i64)(((bits >> count) | (bits << (width - count))) & mask));
                 break;
             }
+            case IR_FLOAT_MIN:
+            case IR_FLOAT_MAX: {
+                if (type == IR_F32) {
+                    float fx = bits_f32(x);
+                    float fy = bits_f32(y);
+                    bool take_x = op == IR_FLOAT_MIN ? fx < fy : fx > fy;
+                    values[v] = take_x ? x : y;
+                } else {
+                    double fx = bits_f64(x);
+                    double fy = bits_f64(y);
+                    bool take_x = op == IR_FLOAT_MIN ? fx < fy : fx > fy;
+                    values[v] = take_x ? x : y;
+                }
+                break;
+            }
+            case IR_BYTE_SWAP: {
+                u32 bytes = ir->c[v] / 8;
+                u64 src = (u64)x;
+                u64 out = 0;
+                for (u32 bi = 0; bi < bytes; bi++) {
+                    out |= ((src >> (8 * bi)) & 0xFFu) << (8 * (bytes - 1 - bi));
+                }
+                values[v] = run_canonical(type, (i64)out);
+                break;
+            }
+            case IR_CTZ: {
+                u32 width = ir->c[v];
+                u64 mask = width == 64 ? ~(u64)0 : ((u64)1 << width) - 1;
+                u64 val = (u64)x & mask;
+                u32 count = 0;
+                while (count < width && ((val >> count) & 1u) == 0) count++;
+                values[v] = (i64)count;
+                break;
+            }
+            case IR_CLZ: {
+                u32 width = ir->c[v];
+                u64 mask = width == 64 ? ~(u64)0 : ((u64)1 << width) - 1;
+                u64 val = (u64)x & mask;
+                u32 count = 0;
+                while (count < width && ((val >> (width - 1 - count)) & 1u) == 0) count++;
+                values[v] = (i64)count;
+                break;
+            }
+            case IR_VECTOR_MASK: {
+                if (ir->b2[v] != 0) {
+                    fault(in, "a vector value of the release mode in a run", procedure);
+                } else {
+                    u8 *src = memory_at(in, (u64)x, 16, false, procedure);
+                    if (src != NULL) {
+                        u64 word = 0;
+                        bool bool_mode = ir->c[v] != 0;
+                        for (u32 lane = 0; lane < 16; lane++) {
+                            u64 bit = bool_mode ? (src[lane] != 0 ? 1u : 0u) : ((u64)(src[lane] >> 7) & 1u);
+                            word |= bit << lane;
+                        }
+                        values[v] = (i64)word;
+                    }
+                }
+                break;
+            }
             case IR_SHIFT_LEFT:
             case IR_SHIFT_RIGHT: {
                 u64 count = (u64)y;
@@ -1101,6 +1161,7 @@ static void execute(Interpreter *in, Ir *ir, u32 procedure, const i64 *arguments
                             case VECTOR_OR: r = p | q; break;
                             case VECTOR_XOR: r = p ^ q; break;
                             case VECTOR_AND_NOT: r = p & ~q; break;
+                            case VECTOR_EQUAL: r = p == q ? 1u : 0u; break;
                             case VECTOR_SHIFT_LEFT: r = shift_count >= bits ? 0 : (p << shift_count); break;
                             case VECTOR_SHIFT_RIGHT:
                                 if (type == IR_S16 || type == IR_S32) {

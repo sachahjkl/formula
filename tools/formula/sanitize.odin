@@ -7,10 +7,8 @@ import "core:strings"
 SANITIZE_FOLDER :: "build/sanitize"
 SANITIZE_COMPILER :: "build/sanitize/formula"
 
-// Builds the compiler on Linux with AddressSanitizer + UndefinedBehaviorSanitizer
-// (-DFORMULA_SANITIZE) using BENCHMARK_CC (the libc-backed clang from the dev shell),
-// then exercises the test suite, multi-threaded schedules, examples, and doc commands.
-sanitize :: proc() -> bool {
+// Builds the ASan + UBSan compiler binary into build/sanitize/formula.
+sanitize_build :: proc() -> bool {
 	when ODIN_OS == .Windows {
 		fmt.eprintln("formula: sanitize is supported on Linux hosts only")
 		return false
@@ -45,6 +43,19 @@ sanitize :: proc() -> bool {
 			"-o",
 			SANITIZE_COMPILER,
 		}) or_return
+		return true
+	}
+}
+
+// Builds the compiler on Linux with AddressSanitizer + UndefinedBehaviorSanitizer
+// (-DFORMULA_SANITIZE) using BENCHMARK_CC (the libc-backed clang from the dev shell),
+// then exercises the test suite, multi-threaded schedules, examples, and doc commands.
+sanitize :: proc() -> bool {
+	when ODIN_OS == .Windows {
+		fmt.eprintln("formula: sanitize is supported on Linux hosts only")
+		return false
+	} else {
+		sanitize_build() or_return
 
 		// 1. Full test suite (debug + release, in-memory runner, error tests, #run).
 		run({SANITIZE_COMPILER, "test", "tests"}) or_return

@@ -3,6 +3,8 @@
 #include "checker.h"
 
 #define BINDING_MOST 32
+// Caps recursive polymorphic instantiation (e.g. Box($T) containing Box(^T)).
+#define INSTANCE_DEPTH_MAX 64
 
 typedef struct Binding {
     Text name;
@@ -1068,36 +1070,40 @@ static u32 instance_make(Checker *c, u32 entity, Bindings *bindings, u32 call_fi
     u32 word_count = key_of(c, bindings, words);
     u32 procedure = instance_find(c, entity, words, word_count);
     if (procedure == NO_PROCEDURE) {
-        Temp scratch = scratch_begin(&c->arena, 1);
-        Saved_Scope saved = bindings_enter(c, bindings, scratch.arena);
-        bool saved_skip = c->skip_compile_time_parameters;
-        c->skip_compile_time_parameters = true;
-        c->current_file = file_of_node(s, procedure_node);
-        u32 type = check_procedure_type(c, type_node);
-        c->skip_compile_time_parameters = saved_skip;
-        // The where clauses, with the bindings: each is a true constant.
-        u32 where = record_field(s, s->node_b[procedure_node], 2);
-        bool where_ok = true;
-        for (u32 i = 0; i < list_count(s, where); i++) {
-            u32 clause = list_items(s, where)[i];
-            Operand condition = check_expression(c, clause, TYPE_BOOL);
-            if (condition.mode != MODE_CONSTANT || program->constants.integers[condition.constant].low == 0) {
-                error_at(c, clause, "this where clause does not hold for the arguments of this call");
-                where_ok = false;
+        if (c->instance_depth >= INSTANCE_DEPTH_MAX) {
+            error_at(c, procedure_node, "polymorphic instantiation exceeds the maximum nesting depth");
+        } else {
+            Temp scratch = scratch_begin(&c->arena, 1);
+            Saved_Scope saved = bindings_enter(c, bindings, scratch.arena);
+            bool saved_skip = c->skip_compile_time_parameters;
+            c->skip_compile_time_parameters = true;
+            c->current_file = file_of_node(s, procedure_node);
+            u32 type = check_procedure_type(c, type_node);
+            c->skip_compile_time_parameters = saved_skip;
+            // The where clauses, with the bindings: each is a true constant.
+            u32 where = record_field(s, s->node_b[procedure_node], 2);
+            bool where_ok = true;
+            for (u32 i = 0; i < list_count(s, where); i++) {
+                u32 clause = list_items(s, where)[i];
+                Operand condition = check_expression(c, clause, TYPE_BOOL);
+                if (condition.mode != MODE_CONSTANT || program->constants.integers[condition.constant].low == 0) {
+                    error_at(c, clause, "this where clause does not hold for the arguments of this call");
+                    where_ok = false;
+                }
             }
-        }
-        if (where_ok) {
-            procedure = procedure_register(c, procedure_node, entity, type);
-            // A speculation fails here and its procedure is the slot of trash:
-            // the shared table of instances must never name it.
-            if (!c->speculative) {
-                instance_add(c, entity, words, word_count, procedure);
-                check_procedure_body(c, procedure);
+            if (where_ok) {
+                procedure = procedure_register(c, procedure_node, entity, type);
+                // A speculation fails here and its procedure is the slot of trash:
+                // the shared table of instances must never name it.
+                if (!c->speculative) {
+                    instance_add(c, entity, words, word_count, procedure);
+                    check_procedure_body(c, procedure);
+                }
             }
+            c->current_file = call_file;
+            bindings_leave(c, saved);
+            scratch_end(scratch);
         }
-        c->current_file = call_file;
-        bindings_leave(c, saved);
-        scratch_end(scratch);
     }
     return procedure;
 }
@@ -1403,6 +1409,8 @@ u32 instantiate_record(Checker *c, u32 call, u32 entity) {
         u32 found = instance_find(c, entity, words, word_count);
         if (found != NO_PROCEDURE) {
             result = found;
+        } else if (c->instance_depth >= INSTANCE_DEPTH_MAX) {
+            error_at(c, call, "polymorphic instantiation exceeds the maximum nesting depth");
         } else {
             Temp scratch = scratch_begin(&c->arena, 1);
             Saved_Scope saved = bindings_enter(c, &bindings, scratch.arena);

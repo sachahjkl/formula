@@ -25,11 +25,23 @@ Each program stresses one part of the code generator that the others do not, so 
 | `bfs` | A queue and loads near each other in memory |
 | `interp` | A `switch` on the operation of an instruction in a hot loop |
 | `lz` | Unaligned loads, byte comparisons and a table of places |
+| `regpressure` | 24+ simultaneous live variables across inner loops and function calls: spilling, live-range splitting, and register coalescing |
+| `sroa_alias` | Small (`<= 16B`) and large (`> 16B`) value structs, struct returns, slice-of-structs, and aliasing pointer stores: SROA, copy/load forwarding, and alias analysis |
+| `cfg_dfa` | Dense `switch` state-machine transitions, multi-exit loops, and bitset dispatch: jump tables, phi lowering, and block layout |
+| `bitpack` | Dense bit-packing/unpacking, varint/LEB128 decode, `bswap`, `popcnt`, `clz`, `ctz`, and rotates: bit-twiddling instruction selection and carry chains |
+| `simd_scan` | `#simd` and `for #simd` byte scanning and reduction against `clang` auto-vectorization |
+| `json_scan` | Zero-copy branchy JSON tokenizer/scanner with escaped strings and integer/float scanning: bounds-check elimination and branch layout |
+| `chacha20` | 16-register ARX quarter-round cipher kernel over a multi-megabyte buffer: exact 16-register pressure, 32-bit rotates, loop unrolling, and inlining |
+| `ecs_soa` | Structure-of-Arrays entity physics and collision pass with generational handle indirection: induction variables, LICM, and bounds checks |
+| `expr_vm` | Tagged `union` bytecode VM with dense `switch` dispatch and value stack: tagged union layout, switch tables, and hot loop regalloc |
+| `ray_bvh` | 3D ray-AABB slab intersection and BVH traversal in `f32`/`f64`: branchless FP min/max, if-conversion/cmov, and FP register pressure |
+| `graph_dijkstra` | Binary-heap priority queue and CSR adjacency graph shortest path: nested indexing and heap sift-down branches |
+| `bigint_mul` | Multi-limb big integer multiplication and carry chains using `u128`: `mul`/`adc` 128-bit codegen |
 
 ## The decisions
 
 - **Whole programs with real algorithms.** A difference of time then comes from code that a user writes, not from one operation.
-- **One algorithm, four idiomatic programs.** A difference of time is then a difference of code generation, not of algorithm. A program in a language uses the normal forms of that language, so the bench does not measure formula against C written as formula. Where the normal form of a language is a different allocator (`trees`), the README of the benchmarks says which one each language uses.
+- **One algorithm, idiomatic programs.** The first 15 benchmarks have four languages (C, Rust, Odin, formula). The 12 adversarial gauntlet benchmarks (`regpressure`, `sroa_alias`, `cfg_dfa`, `bitpack`, `simd_scan`, `json_scan`, `chacha20`, `ecs_soa`, `expr_vm`, `ray_bvh`, `graph_dijkstra`, `bigint_mul`) compare formula directly against C (`clang`), and `bench` skips missing `.rs` or `.odin` files automatically. A difference of time is then a difference of code generation, not of algorithm. A program in a language uses the normal forms of that language, so the bench does not measure formula against C written as formula. Where the normal form of a language is a different allocator (`trees`), the README of the benchmarks says which one each language uses.
 - **The inputs come from the program.** One generator with one seed, in each program: no input file, and the same input in each language.
 - **The same result is a condition.** `bench` stops when a language gives another result: a fast wrong program measures nothing.
 - **The least cost of N runs.** The noise of a host only adds cost.

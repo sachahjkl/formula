@@ -11,7 +11,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 
-USAGE :: "usage: formula check | build [--release] | test [--release] | sanitize | package | release-changelog <version> <date> | selfhost_test | modus_tests | translate | measure | site | bench [--runs N] [--cycles] [name...] | efi-run"
+USAGE :: "usage: formula check | build [--release] | test [--release] | sanitize | fuzz [--count N] [--seed S] [--sanitize] | package | release-changelog <version> <date> | selfhost_test | modus_tests | translate | measure | site | bench [--runs N] [--cycles] [name...] | efi-run"
 
 // The entries of a folder in the order of their names, so each run does the same steps.
 entries_sorted :: proc(folder: string) -> (entries: []os.File_Info, ok: bool) {
@@ -64,6 +64,9 @@ main :: proc() {
 	command := os.args[1]
 	if command == "bench" {
 		os.exit(bench_main(os.args[2:]) ? 0 : 1)
+	}
+	if command == "fuzz" {
+		os.exit(fuzz_main(os.args[2:]) ? 0 : 1)
 	}
 	if command == "release-changelog" {
 		if len(os.args) != 4 {

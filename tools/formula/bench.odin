@@ -29,6 +29,18 @@ BENCHMARKS := [?]Benchmark {
 	{"bfs", false},
 	{"interp", false},
 	{"lz", false},
+	{"regpressure", false},
+	{"sroa_alias", false},
+	{"cfg_dfa", false},
+	{"bitpack", false},
+	{"simd_scan", false},
+	{"json_scan", false},
+	{"chacha20", false},
+	{"ecs_soa", false},
+	{"expr_vm", false},
+	{"ray_bvh", false},
+	{"graph_dijkstra", false},
+	{"bigint_mul", false},
 }
 
 // C is first: it is the reference of the results and of the ratios.
@@ -84,13 +96,29 @@ slice_of :: proc(items: ..string) -> []string {
 	return result
 }
 
-// Builds a benchmark in each language with the optimised flags of each.
+bench_language_present :: proc(name: string, language: Language) -> bool {
+	switch language {
+	case .C, .Formula, .Formula_Run:
+		return true
+	case .Rust:
+		return os.exists(fmt.tprintf("benchmarks/%s/%s.rs", name, name))
+	case .Odin:
+		return os.exists(fmt.tprintf("benchmarks/%s/%s.odin", name, name))
+	}
+	return false
+}
+
+// Builds a benchmark in each available language with the optimised flags of each.
 bench_build :: proc(name: string, cc: string) -> bool {
 	source := fmt.tprintf("benchmarks/%s/%s", name, name)
 	run({BENCH_COMPILER, "--release", "--out", BENCH_FOLDER + "/formula", "build", fmt.tprintf("benchmarks/%s/build.fm", name)}) or_return
 	run({cc, "-O3", "-march=x86-64", "-o", fmt.tprintf("%s/c/%s", BENCH_FOLDER, name), fmt.tprintf("%s.c", source), "-lm"}) or_return
-	run({"rustc", "--edition", "2021", "-C", "opt-level=3", "-C", "target-cpu=x86-64", "-o", fmt.tprintf("%s/rust/%s", BENCH_FOLDER, name), fmt.tprintf("%s.rs", source)}) or_return
-	run({"odin", "build", fmt.tprintf("%s.odin", source), "-file", "-o:speed", fmt.tprintf("-out:%s/odin/%s", BENCH_FOLDER, name)}) or_return
+	if bench_language_present(name, .Rust) {
+		run({"rustc", "--edition", "2021", "-C", "opt-level=3", "-C", "target-cpu=x86-64", "-o", fmt.tprintf("%s/rust/%s", BENCH_FOLDER, name), fmt.tprintf("%s.rs", source)}) or_return
+	}
+	if bench_language_present(name, .Odin) {
+		run({"odin", "build", fmt.tprintf("%s.odin", source), "-file", "-o:speed", fmt.tprintf("-out:%s/odin/%s", BENCH_FOLDER, name)}) or_return
+	}
 	return true
 }
 
@@ -251,8 +279,13 @@ bench :: proc(options: Bench_Options) -> bool {
 		if !bench_selected(options, benchmark.name) do continue
 		bench_build(benchmark.name, cc) or_return
 		least: [Language]f64
+		present: [Language]bool
 		reference: string
 		for language in Language {
+			if !bench_language_present(benchmark.name, language) {
+				continue
+			}
+			present[language] = true
 			command := bench_command(language, benchmark.name)
 			for index in 0..<options.runs {
 				cost, line := bench_run(command, options.cycles, processor) or_return
@@ -269,7 +302,9 @@ bench :: proc(options: Bench_Options) -> bool {
 		}
 		fmt.sbprintf(&table, "| %s | %s |", benchmark.name, reference)
 		for language in Language {
-			if options.cycles {
+			if !present[language] {
+				strings.write_string(&table, " — |")
+			} else if options.cycles {
 				fmt.sbprintf(&table, " %.0f (%.2fx) |", least[language] / 1e6, least[language] / least[.C])
 			} else {
 				fmt.sbprintf(&table, " %.3f s (%.2fx) |", least[language], least[language] / least[.C])

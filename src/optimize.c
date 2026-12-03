@@ -219,6 +219,17 @@ static bool fold(Ir *ir) {
             u32 b = (op == IR_BRANCH || op == IR_RESULT || op == IR_CALL || op == IR_RETURN || op == IR_JUMP) ? IR_NO_VALUE : operand(ir, ir->b[v]);
             bool floats = is_float(type) || (a != IR_NO_VALUE && is_float((Ir_Type)ir->types[a])) || (b != IR_NO_VALUE && is_float((Ir_Type)ir->types[b]));
             if (op >= IR_ADD && op <= IR_GREATER_EQUAL && op != IR_DIVIDE && op != IR_REMAINDER && op != IR_NEGATE && op != IR_NOT && !floats) {
+                // Canonicalize commutative integer ops so constants sit on the right:
+                // enables 0*x, 0+x, 1*x, 0&x, 0|x, 0^x folding and x86 immediate encoding.
+                bool commutes = op == IR_ADD || op == IR_MULTIPLY || op == IR_AND || op == IR_OR || op == IR_XOR;
+                if (commutes && is_constant(ir, a) && !is_constant(ir, b)) {
+                    u32 swapped = a;
+                    a = b;
+                    b = swapped;
+                    ir->a[v] = a;
+                    ir->b[v] = b;
+                    changed = true;
+                }
                 i64 value;
                 if (is_constant(ir, a) && is_constant(ir, b) && ir_fold_binary(op, type, ir->c[v], is_signed, ir->constants[a], ir->constants[b], &value)) {
                     make_constant(ir, v, value);
@@ -285,6 +296,28 @@ static bool fold(Ir *ir) {
             } else if (op == IR_MULTIPLY_HIGH && is_constant(ir, a) && is_constant(ir, b)) {
                 make_constant(ir, v, (i64)int128_multiply(int128_from_u64((u64)ir->constants[a]), int128_from_u64((u64)ir->constants[b])).high);
                 changed = true;
+            } else if (op == IR_MULTIPLY_HIGH && ((is_constant(ir, a) && ir->constants[a] == 0) || (is_constant(ir, b) && ir->constants[b] == 0))) {
+                make_constant(ir, v, 0);
+                changed = true;
+            } else if (op == IR_BYTE_SWAP && is_constant(ir, a)) {
+                u32 bytes = ir->c[v] / 8;
+                u64 src = (u64)ir->constants[a];
+                u64 swapped = 0;
+                for (u32 bi = 0; bi < bytes; bi++) swapped |= ((src >> (8 * bi)) & 0xFFu) << (8 * (bytes - 1 - bi));
+                make_constant(ir, v, (i64)swapped);
+                changed = true;
+            } else if ((op == IR_CTZ || op == IR_CLZ) && is_constant(ir, a)) {
+                u32 width = ir->c[v];
+                u64 mask = width == 64 ? ~(u64)0 : ((u64)1 << width) - 1;
+                u64 val = (u64)ir->constants[a] & mask;
+                u32 count = 0;
+                if (op == IR_CTZ) {
+                    while (count < width && ((val >> count) & 1u) == 0) count++;
+                } else {
+                    while (count < width && ((val >> (width - 1 - count)) & 1u) == 0) count++;
+                }
+                make_constant(ir, v, (i64)count);
+                changed = true;
             } else if ((op == IR_NEGATE || op == IR_NOT) && !floats && is_constant(ir, a)) {
                 i64 x = ir->constants[a];
                 make_constant(ir, v, op == IR_NEGATE ? (i64)(0 - (u64)x) : ~x);
@@ -346,18 +379,31 @@ static bool fold(Ir *ir) {
                     }
                 }
             } else if (op == IR_PHI) {
-                // A phi whose operands are one value, or itself.
+                // A phi whose operands are one value, equal constants, or itself.
                 u32 operands = ir->c[v];
                 u32 same = IR_NO_VALUE;
                 bool trivial = true;
                 for (u32 i = 0; i < ir->extra.items[operands] && trivial; i++) {
                     u32 x = operand(ir, ir->extra.items[operands + 1 + i]);
                     if (x == v || x == same) continue;
-                    if (same != IR_NO_VALUE) trivial = false;
+                    if (same != IR_NO_VALUE) {
+                        bool same_const = is_constant(ir, x) && is_constant(ir, same) &&
+                                          ir->types[x] == ir->types[same] && ir->constants[x] == ir->constants[same];
+                        if (same_const) continue;
+                        trivial = false;
+                    }
                     same = x;
                 }
                 if (trivial && same != IR_NO_VALUE) {
-                    replace(ir, v, same);
+                    if (is_constant(ir, same)) {
+                        // A constant folded inside one incoming block does not dominate
+                        // the join and can be cleared when that block becomes unreachable.
+                        // Emit a blockless constant so the phi becomes IR_NOP and stays valid.
+                        u32 fresh = ir_constant_new(ir, (Ir_Type)ir->types[v], ir_canonical((Ir_Type)ir->types[v], ir->constants[same]));
+                        replace(ir, v, fresh);
+                    } else {
+                        replace(ir, v, same);
+                    }
                     changed = true;
                 }
             }
@@ -472,7 +518,8 @@ static u32 value_append(Ir *ir, Ir_Op op, Ir_Type type, u32 block) {
 // no effect, no trap, no read of memory.
 static bool speculable(Ir_Op op) {
     return (op >= IR_ADD && op <= IR_GREATER_EQUAL && op != IR_DIVIDE && op != IR_REMAINDER) || op == IR_NEGATE || op == IR_NOT ||
-           op == IR_CONVERT || op == IR_SELECT || op == IR_MULTIPLY_HIGH || op == IR_CONSTANT || op == IR_DATA || op == IR_PROCEDURE;
+           op == IR_CONVERT || op == IR_SELECT || op == IR_MULTIPLY_HIGH || op == IR_FLOAT_MIN || op == IR_FLOAT_MAX ||
+           op == IR_BYTE_SWAP || op == IR_CLZ || op == IR_CTZ || op == IR_CONSTANT || op == IR_DATA || op == IR_PROCEDURE;
 }
 
 // The join that one side of a branch from the block reaches: the side itself,
@@ -698,17 +745,40 @@ static bool branches_convert(Ir *ir) {
         u32 from[2] = {arms[0] ? sides[0] : block, arms[1] ? sides[1] : block};
         u32 index[2] = {predecessor_index(ir, join, from[0]), predecessor_index(ir, join, from[1])};
         U32_Array *phis = &ir->block_instructions[join];
-        bool integers = index[0] < ir->block_predecessors[join].count && index[1] < ir->block_predecessors[join].count;
+        bool valid_edges = index[0] < ir->block_predecessors[join].count && index[1] < ir->block_predecessors[join].count;
+        bool integers = valid_edges;
         u32 join_phis = 0;
         for (u32 k = 0; k < phis->count && integers && ir->ops[phis->items[k]] == IR_PHI; k++) {
             if (is_float((Ir_Type)ir->types[phis->items[k]])) integers = false;
             join_phis++;
         }
+        // Match exact IEEE-754 float min/max: (a < b ? a : b) -> minsd/minss,
+        // (a > b ? a : b) -> maxsd/maxss (bit-identical for NaN and signed zero).
+        bool float_minmax = false;
+        Ir_Op minmax_op = IR_NOP;
+        if (!integers && valid_edges && phis->count >= 1 && ir->ops[phis->items[0]] == IR_PHI &&
+            (phis->count == 1 || ir->ops[phis->items[1]] != IR_PHI) &&
+            is_float((Ir_Type)ir->types[phis->items[0]]) &&
+            (ir->ops[condition] == IR_LESS || ir->ops[condition] == IR_GREATER)) {
+            u32 phi = phis->items[0];
+            u32 operands = ir->c[phi];
+            u32 true_val = operand(ir, ir->extra.items[operands + 1 + index[0]]);
+            u32 false_val = operand(ir, ir->extra.items[operands + 1 + index[1]]);
+            u32 cond_a = operand(ir, ir->a[condition]);
+            u32 cond_b = operand(ir, ir->b[condition]);
+            bool same_a = true_val == cond_a || (is_constant(ir, true_val) && is_constant(ir, cond_a) && ir->types[true_val] == ir->types[cond_a] && ir->constants[true_val] == ir->constants[cond_a]);
+            bool same_b = false_val == cond_b || (is_constant(ir, false_val) && is_constant(ir, cond_b) && ir->types[false_val] == ir->types[cond_b] && ir->constants[false_val] == ir->constants[cond_b]);
+            if (same_a && same_b && ir->types[true_val] == ir->types[phi] && ir->types[false_val] == ir->types[phi]) {
+                float_minmax = true;
+                minmax_op = ir->ops[condition] == IR_LESS ? IR_FLOAT_MIN : IR_FLOAT_MAX;
+                join_phis = 1;
+            }
+        }
         // Each phi costs a select and keeps both of its values live: past
         // two, the branch costs less unless it mispredicts. The state of a
         // tokenizer (in a word or not) changes three values on a branch that
         // the processor predicts well.
-        if (!integers || join_phis > 2) continue;
+        if ((!integers && !float_minmax) || join_phis > 2) continue;
         // The instructions of the arms move before the branch, then a select
         // for each phi, then the branch becomes a jump to the join.
         U32_Array *list = &ir->block_instructions[block];
@@ -728,10 +798,18 @@ static bool branches_convert(Ir *ir) {
         for (u32 k = 0; k < phi_count; k++) {
             u32 phi = ir->block_instructions[join].items[k];
             u32 operands = ir->c[phi];
-            u32 select = ir_value_new(ir, IR_SELECT, (Ir_Type)ir->types[phi], block);
-            ir->a[select] = condition;
-            ir->b[select] = operand(ir, ir->extra.items[operands + 1 + index[0]]);
-            ir->c[select] = operand(ir, ir->extra.items[operands + 1 + index[1]]);
+            u32 true_val = operand(ir, ir->extra.items[operands + 1 + index[0]]);
+            u32 false_val = operand(ir, ir->extra.items[operands + 1 + index[1]]);
+            u32 select = ir_value_new(ir, float_minmax ? minmax_op : IR_SELECT, (Ir_Type)ir->types[phi], block);
+            if (float_minmax) {
+                ir->a[select] = true_val;
+                ir->b[select] = false_val;
+                ir->c[select] = IR_NO_VALUE;
+            } else {
+                ir->a[select] = condition;
+                ir->b[select] = true_val;
+                ir->c[select] = false_val;
+            }
             u32_array_push(ir->arena, &ir->block_instructions[block], select);
         }
         ir->ops[last] = IR_JUMP;
@@ -1928,6 +2006,13 @@ void vectors_promote(Ir *ir) {
                 vector_emit(ir, &out, scratch.arena, IR_VECTOR_STORE, IR_VOID, block, operand(ir, ir->a[v]), value, IR_NO_VALUE, 0);
                 ir->ops[v] = IR_NOP;
                 ir->replacements[v] = IR_NO_VALUE;
+                changed = true;
+                any = true;
+            } else if (ir->ops[v] == IR_VECTOR_MASK && ir->b2[v] == 0) {
+                u32 vec = vector_emit(ir, &out, scratch.arena, IR_VECTOR_LOAD, IR_V128, block, operand(ir, ir->a[v]), IR_NO_VALUE, IR_NO_VALUE, 0);
+                ir->a[v] = vec;
+                ir->b2[v] = 1;
+                u32_array_push(scratch.arena, &out, v);
                 changed = true;
                 any = true;
             } else {

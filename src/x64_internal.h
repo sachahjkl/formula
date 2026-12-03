@@ -130,6 +130,7 @@ typedef struct Generator {
     U32_Array failures;
     u8 fused_condition;
     u32 fused_select;
+    u32 fused_mul_high;
     i32 vector_scratch;
 
     u32 *block_offsets;

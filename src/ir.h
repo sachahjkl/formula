@@ -97,9 +97,15 @@ typedef enum Ir_Op {
     IR_VECTOR_PAIR,   // a, b: two f64; the vector of a in lane 0 and b in lane 1. The release mode only
     IR_ROTATE,        // a rotated right by b, a constant from 1 to c - 1; c: the width in bits, 32
                       // or 64. The release mode only
+    IR_FLOAT_MIN,     // a, b: floats of the same type; a < b ? a : b (matches SSE2 minsd/minss)
+    IR_FLOAT_MAX,     // a, b: floats of the same type; a > b ? a : b (matches SSE2 maxsd/maxss)
+    IR_BYTE_SWAP,     // a: unsigned word with zeros above c bits; c: width in bits (8, 16, 32, 64)
+    IR_CLZ,           // a: unsigned word with zeros above c bits; c: width in bits (returns c if 0)
+    IR_CTZ,           // a: unsigned word with zeros above c bits; c: width in bits (returns c if 0)
+    IR_VECTOR_MASK,   // a: address (b2=0) or v128 value (b2=1) of 16 bytes; c=0 MSB mask, c=1 bool non-zero mask
 } Ir_Op;
 
-#define IR_OP_COUNT (IR_ROTATE + 1)
+#define IR_OP_COUNT (IR_VECTOR_MASK + 1)
 
 // The kind of each operand field (a, b, c) of an IR instruction.
 typedef enum Ir_Field_Kind {
@@ -143,6 +149,7 @@ typedef enum Vector_Op {
     VECTOR_AND_NOT,
     VECTOR_SHIFT_LEFT,
     VECTOR_SHIFT_RIGHT,
+    VECTOR_EQUAL,
 } Vector_Op;
 
 // The kinds of IR_ATOMIC. Each one but STORE gives the value before it.
