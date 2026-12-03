@@ -1,0 +1,226 @@
+module commands
+
+// Compiles Formula's C bootstrap compiler (`src/formula.c` + platform assembly)
+// directly from pure Formula using `os.list_directory` and `os.run_process`,
+// matching the exact compiler and linker flags in `tools/formula/build.odin`.
+
+import "formula:collections"
+import "formula:memory"
+import "formula:os"
+import "formula:path"
+import "formula:strings"
+
+UNIT_FILE :: "formula.c"
+
+run_checked_process :: proc(arena: ^memory.Arena, executable: string, arguments: []string) -> bool {
+	exit_code, ok := os.run_process(arena, executable, arguments)
+	if ok && exit_code == 0 do return true
+
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	err := strings.builder_make(arena)
+	_ = strings.builder_append_string(&err, "formula: command failed (")
+	if !ok {
+		_ = strings.builder_append_string(&err, "cannot launch")
+	} else {
+		_ = strings.builder_append_string(&err, "exit ")
+		_ = strings.builder_append_int(&err, i64(exit_code))
+	}
+	_ = strings.builder_append_string(&err, "): ")
+	_ = strings.builder_append_string(&err, executable)
+	for arg in arguments {
+		_ = strings.builder_append_byte(&err, ' ')
+		_ = strings.builder_append_string(&err, arg)
+	}
+	_ = strings.builder_append_byte(&err, '\n')
+	write_stderr(strings.builder_to_string(&err))
+	return false
+}
+
+// Enumerates `<repo_root>/src`, verifies every C source file (except `*_modus.c`
+// and `formula.c`) is included by `src/formula.c`, and collects the build inputs.
+collect_compiler_sources :: proc(arena: ^memory.Arena, src_dir: string) -> (sources: []string, ok: bool) {
+	entries, list_ok := os.list_directory(arena, src_dir)
+	if !list_ok {
+		write_error_line(arena, "cannot read the folder ", src_dir)
+		return nil, false
+	}
+
+	unit_path, unit_path_ok := path.join(arena, src_dir, UNIT_FILE)
+	if !unit_path_ok do return nil, false
+	unit_bytes, unit_ok := os.read_entire_file(arena, unit_path)
+	if !unit_ok {
+		write_error_line(arena, "cannot read ", unit_path)
+		return nil, false
+	}
+	unit_text := transmute(string)unit_bytes
+
+	list := collections.array_make(arena, string)
+	if !collections.array_append(&list, UNIT_FILE) do return nil, false
+
+	for entry in entries {
+		if entry.is_directory do continue
+		if strings.has_suffix(entry.name, ".c") && !strings.has_suffix(entry.name, "_modus.c") && entry.name != UNIT_FILE {
+			probe_mark := memory.arena_mark(arena)
+			inc_builder := strings.builder_make(arena)
+			if !strings.builder_append_string(&inc_builder, "#include \"") do return nil, false
+			if !strings.builder_append_string(&inc_builder, entry.name) do return nil, false
+			if !strings.builder_append_byte(&inc_builder, '"') do return nil, false
+			needle := strings.builder_to_string(&inc_builder)
+			included := strings.contains(unit_text, needle)
+			memory.arena_reset(arena, probe_mark)
+			if !included {
+				err := strings.builder_make(arena)
+				_ = strings.builder_append_string(&err, "formula: ")
+				_ = strings.builder_append_string(&err, unit_path)
+				_ = strings.builder_append_string(&err, " does not include ")
+				_ = strings.builder_append_string(&err, entry.name)
+				_ = strings.builder_append_byte(&err, '\n')
+				write_stderr(strings.builder_to_string(&err))
+				return nil, false
+			}
+		} else if strings.has_suffix(entry.name, "_linux.s") {
+			when !os.USE_WINDOWS {
+				if !collections.array_append(&list, entry.name) do return nil, false
+			}
+		}
+	}
+	return collections.array_slice(&list), true
+}
+
+append_include_flag :: proc(arena: ^memory.Arena, src_dir: string) -> (flag: string, ok: bool) {
+	builder := strings.builder_make(arena)
+	if !strings.builder_append_string(&builder, "-I") do return "", false
+	if !strings.builder_append_string(&builder, src_dir) do return "", false
+	return strings.builder_to_string(&builder), true
+}
+
+// `build [root] [--release] [--chibicc]`
+command_build :: proc(arena: ^memory.Arena, repo_root: string, release: bool, use_chibicc: bool) -> int {
+	src_dir, src_dir_ok := join_repo_path(arena, repo_root, "src")
+	if !src_dir_ok do return 1
+
+	sources, sources_ok := collect_compiler_sources(arena, src_dir)
+	if !sources_ok do return 1
+
+	folder_rel := "build/fm-chibicc" if use_chibicc else "build/fm-clang"
+	out_dir, out_dir_ok := join_repo_path(arena, repo_root, folder_rel)
+	if !out_dir_ok do return 1
+	obj_dir, obj_dir_ok := path.join(arena, out_dir, "obj")
+	if !obj_dir_ok do return 1
+
+	if !make_directory_all(arena, obj_dir) {
+		write_error_line(arena, "cannot create the folder ", obj_dir)
+		return 1
+	}
+
+	binary_path, bin_ok := path.join(arena, out_dir, compiler_binary_name())
+	if !bin_ok do return 1
+	include_flag, inc_ok := append_include_flag(arena, src_dir)
+	if !inc_ok do return 1
+
+	when os.USE_WINDOWS {
+		if use_chibicc {
+			write_stderr("formula: --chibicc is supported on Linux hosts only\n")
+			return 1
+		}
+		res_path, res_ok := path.join(arena, obj_dir, "formula.res")
+		if !res_ok do return 1
+		rc_path, rc_ok := path.join(arena, src_dir, "formula.rc")
+		if !rc_ok do return 1
+		rc_args := [4]string{"/nologo", "/fo", res_path, rc_path}
+		if !run_checked_process(arena, "rc", rc_args[:]) do return 1
+
+		unit_path, unit_ok := path.join(arena, src_dir, UNIT_FILE)
+		if !unit_ok do return 1
+		cmd := collections.array_make(arena, string)
+		base_flags := [7]string{"-std=c11", "-fno-builtin", "-Wall", "-Wextra", "-Werror", include_flag, "-O2" if release else "-O0"}
+		for flag in base_flags {
+			if !collections.array_append(&cmd, flag) do return 1
+		}
+		if !release {
+			if !collections.array_append(&cmd, "-g") do return 1
+		}
+		tail := [7]string{unit_path, res_path, "-o", binary_path, "-Wl,/STACK:16777216", "-lkernel32", "-lsynchronization"}
+		for arg in tail {
+			if !collections.array_append(&cmd, arg) do return 1
+		}
+		if !run_checked_process(arena, "clang", collections.array_slice(&cmd)) do return 1
+	} else when os.USE_LINUX {
+		link_args := collections.array_make(arena, string)
+		link_head := [6]string{"-static", "-nostdlib", "-e", "_start", "-o", binary_path}
+		for item in link_head {
+			if !collections.array_append(&link_args, item) do return 1
+		}
+
+		for source in sources {
+			input_path, in_ok := path.join(arena, src_dir, source)
+			if !in_ok do return 1
+
+			obj_name_builder := strings.builder_make(arena)
+			if !strings.builder_append_string(&obj_name_builder, source) do return 1
+			if !strings.builder_append_string(&obj_name_builder, ".o") do return 1
+			object_path, obj_ok := path.join(arena, obj_dir, strings.builder_to_string(&obj_name_builder))
+			if !obj_ok do return 1
+
+			if strings.has_suffix(source, ".s") {
+				as_args := [3]string{"-o", object_path, input_path}
+				if !run_checked_process(arena, "as", as_args[:]) do return 1
+			} else if use_chibicc {
+				asm_name_builder := strings.builder_make(arena)
+				if !strings.builder_append_string(&asm_name_builder, path.stem(source)) do return 1
+				if !strings.builder_append_string(&asm_name_builder, ".s") do return 1
+				asm_path, asm_ok := path.join(arena, obj_dir, strings.builder_to_string(&asm_name_builder))
+				if !asm_ok do return 1
+
+				chibicc_args := [5]string{include_flag, "-S", "-o", asm_path, input_path}
+				if !run_checked_process(arena, "chibicc", chibicc_args[:]) do return 1
+				as_args := [3]string{"-o", object_path, asm_path}
+				if !run_checked_process(arena, "as", as_args[:]) do return 1
+			} else {
+				cc_args := collections.array_make(arena, string)
+				clang_flags := [11]string{
+					"-std=c11",
+					"-ffreestanding",
+					"-fno-builtin",
+					"-nostdinc",
+					"-fno-stack-protector",
+					"-fno-pic",
+					"-fno-pie",
+					"-Wall",
+					"-Wextra",
+					"-Werror",
+					include_flag,
+				}
+				for flag in clang_flags {
+					if !collections.array_append(&cc_args, flag) do return 1
+				}
+				if release {
+					if !collections.array_append(&cc_args, "-O2") do return 1
+				} else {
+					if !collections.array_append(&cc_args, "-O0") do return 1
+					if !collections.array_append(&cc_args, "-g") do return 1
+				}
+				tail := [4]string{"-c", "-o", object_path, input_path}
+				for arg in tail {
+					if !collections.array_append(&cc_args, arg) do return 1
+				}
+				if !run_checked_process(arena, "clang", collections.array_slice(&cc_args)) do return 1
+			}
+			if !collections.array_append(&link_args, object_path) do return 1
+		}
+
+		if !run_checked_process(arena, "ld", collections.array_slice(&link_args)) do return 1
+	} else {
+		write_stderr("formula: build is unsupported on freestanding targets\n")
+		return 1
+	}
+
+	out := strings.builder_make(arena)
+	_ = strings.builder_append_string(&out, "build ok: ")
+	_ = strings.builder_append_string(&out, binary_path)
+	_ = strings.builder_append_byte(&out, '\n')
+	write_stdout(strings.builder_to_string(&out))
+	return 0
+}

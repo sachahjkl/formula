@@ -1435,7 +1435,7 @@ library_module_layer :: proc(path: string) -> int {
 	switch name {
 	case "elf", "elf_wrapper", "pe", "module_image":
 		return 1
-	case "os", "linux", "windows":
+	case "os", "linux", "threads", "windows":
 		return 2
 	case:
 		return 0

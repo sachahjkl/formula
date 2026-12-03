@@ -38,6 +38,13 @@ Directory_Entry :: struct {
 	is_directory: bool,   // true when the entry is a directory
 }
 
+// Captured exit status and standard stream bytes returned by `run_process_capture`.
+Process_Output :: struct {
+	exit_code:    int,  // child process exit code (or 128 + signal on Linux)
+	stdout_bytes: []u8, // bytes read from child standard output
+	stderr_bytes: []u8, // bytes read from child standard error
+}
+
 USE_WINDOWS :: target.OS == .Windows || (compiler.HOST_OS == .Windows && target.OS == .Linux)
 USE_LINUX   :: !USE_WINDOWS && (target.OS == .Linux || compiler.HOST_OS == .Linux)
 
@@ -588,6 +595,103 @@ is_directory :: proc(path: string) -> bool {
 	}
 }
 
+// Deletes the regular file at path. Returns false if removal fails.
+remove_file :: proc(path: string) -> bool {
+	if len(path) == 0 do return false
+	when USE_WINDOWS {
+		wide_path: [1024]u16
+		if !utf8_path_to_utf16(path, wide_path[:]) do return false
+		return windows.file_delete(&wide_path[0])
+	} else when USE_LINUX {
+		c_path: [1024]u8
+		if !utf8_path_to_cstring(path, c_path[:]) do return false
+		return linux.file_unlink(&c_path[0]) == 0
+	} else {
+		return false
+	}
+}
+
+// Returns the byte length of the regular file at path. Returns false for missing
+// paths or directories.
+file_size :: proc(path: string) -> (size: i64, ok: bool) {
+	if len(path) == 0 do return 0, false
+	when USE_WINDOWS {
+		wide_path: [1024]u16
+		if !utf8_path_to_utf16(path, wide_path[:]) do return 0, false
+		handle, opened := windows.file_open(&wide_path[0], windows.GENERIC_READ, windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL)
+		if !opened do return 0, false
+		length, size_ok := windows.file_size(handle)
+		_ = windows.file_close(handle)
+		if !size_ok || length < 0 do return 0, false
+		return length, true
+	} else when USE_LINUX {
+		c_path: [1024]u8
+		if !utf8_path_to_cstring(path, c_path[:]) do return 0, false
+		status: linux.File_Status
+		if linux.file_status(&c_path[0], &status) != 0 do return 0, false
+		if (status.mode & linux.S_IFMT) == linux.S_IFDIR do return 0, false
+		return status.size, true
+	} else {
+		return 0, false
+	}
+}
+
+// Copies the entire contents of source_path to destination_path using arena as
+// temporary scratch space (rewound before returning).
+copy_file :: proc(arena: ^memory.Arena, source_path: string, destination_path: string) -> bool {
+	if arena == nil || len(source_path) == 0 || len(destination_path) == 0 do return false
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+	bytes, read_ok := read_entire_file(arena, source_path)
+	if !read_ok do return false
+	return write_entire_file(destination_path, bytes)
+}
+
+// Looks up environment variable name and returns its value allocated in arena.
+environment_get :: proc(arena: ^memory.Arena, name: string) -> (value: string, found: bool) {
+	if arena == nil || len(name) == 0 do return "", false
+	when USE_WINDOWS {
+		wide_name, name_ok := utf8_to_utf16_alloc(arena, name, false)
+		if !name_ok || len(wide_name) == 0 do return "", false
+		needed := windows.environment_variable_utf16(raw_data(wide_name), nil)
+		if needed == 0 {
+			if windows.last_error() == windows.ERROR_ENVVAR_NOT_FOUND do return "", false
+			return "", true
+		}
+		wide_buf, buf_ok := memory.arena_allocate_slice(arena, u16, int(needed) + 1)
+		if !buf_ok do return "", false
+		written := windows.environment_variable_utf16(raw_data(wide_name), wide_buf)
+		if written == 0 && windows.last_error() == windows.ERROR_ENVVAR_NOT_FOUND do return "", false
+		decoded, decoded_ok := utf16_to_utf8(arena, raw_data(wide_buf))
+		if !decoded_ok do return "", false
+		return decoded, true
+	} else when USE_LINUX {
+		raw, read_ok := linux_read_streaming_file(arena, "/proc/self/environ")
+		if !read_ok || len(raw) == 0 do return "", false
+		start := 0
+		for index in 0 ..< len(raw) {
+			if raw[index] == 0 {
+				if index > start {
+					entry := transmute(string)(raw[start:index])
+					if len(entry) > len(name) && strings.has_prefix(entry, name) && entry[len(name)] == '=' {
+						return entry[len(name) + 1:], true
+					}
+				}
+				start = index + 1
+			}
+		}
+		if start < len(raw) {
+			entry := transmute(string)(raw[start:])
+			if len(entry) > len(name) && strings.has_prefix(entry, name) && entry[len(name)] == '=' {
+				return entry[len(name) + 1:], true
+			}
+		}
+		return "", false
+	} else {
+		return "", false
+	}
+}
+
 // Creates a single directory at path. Returns false if creation fails or path already exists.
 make_directory :: proc(path: string) -> bool {
 	if len(path) == 0 do return false
@@ -708,6 +812,149 @@ list_directory :: proc(arena: ^memory.Arena, path: string) -> (entries: []Direct
 	}
 }
 
+@(private)
+build_windows_command_line :: proc(arena: ^memory.Arena, executable: string, arguments: []string) -> (wide_command: []u16, ok: bool) {
+	builder := strings.builder_make(arena)
+	// Normalize forward slashes in the executable path for Windows CreateProcessW.
+	exe_builder := strings.builder_make(arena)
+	exe_bytes := transmute([]u8)executable
+	for ch in exe_bytes {
+		out_ch := ch
+		if out_ch == '/' do out_ch = '\\'
+		if !strings.builder_append_byte(&exe_builder, out_ch) do return nil, false
+	}
+	if !append_windows_argument(&builder, strings.builder_to_string(&exe_builder)) do return nil, false
+	for arg in arguments {
+		if !strings.builder_append_byte(&builder, ' ') do return nil, false
+		if !append_windows_argument(&builder, arg) do return nil, false
+	}
+	return utf8_to_utf16_alloc(arena, strings.builder_to_string(&builder), false)
+}
+
+@(private)
+linux_prepare_exec :: proc(arena: ^memory.Arena, executable: string, arguments: []string) -> (resolved: [^]u8, argv: [][^]u8, envp: [][^]u8, ok: bool) {
+	when USE_LINUX {
+		// Read current environment so child inherits PATH and variables.
+		env_raw, env_ok := linux_read_streaming_file(arena, "/proc/self/environ")
+		env_ptrs := collections.array_make(arena, [^]u8)
+		path_env := ""
+		if env_ok && len(env_raw) > 0 {
+			// Ensure NUL termination on the final entry.
+			env_buffer := env_raw
+			if env_raw[len(env_raw) - 1] != 0 {
+				copy_buf, alloc_ok := memory.arena_allocate_bytes(arena, len(env_raw) + 1, 1)
+				if !alloc_ok do return nil, nil, nil, false
+				_ = memory.bytes_copy(copy_buf[:len(env_raw)], env_raw)
+				copy_buf[len(env_raw)] = 0
+				env_buffer = copy_buf
+			}
+			start := 0
+			for index in 0 ..< len(env_buffer) {
+				if env_buffer[index] == 0 {
+					if index > start {
+						entry_text := transmute(string)(env_buffer[start:index])
+						if strings.has_prefix(entry_text, "PATH=") {
+							path_env = entry_text[5:]
+						}
+						if !collections.array_append(&env_ptrs, &env_buffer[start]) do return nil, nil, nil, false
+					}
+					start = index + 1
+				}
+			}
+		}
+		if !collections.array_append(&env_ptrs, nil) do return nil, nil, nil, false
+
+		// Resolve executable path (direct if containing `/`, else search `PATH`).
+		resolved_cstr: [^]u8 = nil
+		if strings.index_byte(executable, '/') >= 0 {
+			candidate, alloc_ok := linux_cstring_alloc(arena, executable)
+			if !alloc_ok do return nil, nil, nil, false
+			if !linux_is_executable_file(candidate) do return nil, nil, nil, false
+			resolved_cstr = candidate
+		} else {
+			search_path := path_env
+			if len(search_path) == 0 do search_path = "/usr/local/bin:/usr/bin:/bin"
+			dirs, split_ok := strings.split_byte(arena, search_path, ':')
+			if !split_ok do return nil, nil, nil, false
+			for dir in dirs {
+				probe_mark := memory.arena_mark(arena)
+				cand_builder := strings.builder_make(arena)
+				if len(dir) > 0 {
+					if !strings.builder_append_string(&cand_builder, dir) do return nil, nil, nil, false
+					if dir[len(dir) - 1] != '/' {
+						if !strings.builder_append_byte(&cand_builder, '/') do return nil, nil, nil, false
+					}
+				}
+				if !strings.builder_append_string(&cand_builder, executable) do return nil, nil, nil, false
+				candidate, alloc_ok := linux_cstring_alloc(arena, strings.builder_to_string(&cand_builder))
+				if !alloc_ok do return nil, nil, nil, false
+				if linux_is_executable_file(candidate) {
+					resolved_cstr = candidate
+					break
+				}
+				memory.arena_reset(arena, probe_mark)
+			}
+			if resolved_cstr == nil do return nil, nil, nil, false
+		}
+
+		// Build NUL-terminated argv array.
+		argv_slice, argv_ok := memory.arena_allocate_slice(arena, [^]u8, len(arguments) + 2)
+		if !argv_ok do return nil, nil, nil, false
+		argv0, argv0_ok := linux_cstring_alloc(arena, executable)
+		if !argv0_ok do return nil, nil, nil, false
+		argv_slice[0] = argv0
+		for index in 0 ..< len(arguments) {
+			arg_cstr, arg_ok := linux_cstring_alloc(arena, arguments[index])
+			if !arg_ok do return nil, nil, nil, false
+			argv_slice[index + 1] = arg_cstr
+		}
+		argv_slice[len(arguments) + 1] = nil
+		return resolved_cstr, argv_slice, collections.array_slice(&env_ptrs), true
+	} else {
+		return nil, nil, nil, false
+	}
+}
+
+@(private)
+linux_decode_wait_status :: proc "contextless" (wait_status: i32) -> int {
+	if (wait_status & 0x7F) == 0 {
+		return int((wait_status >> 8) & 0xFF)
+	}
+	return 128 + int(wait_status & 0x7F)
+}
+
+@(private)
+linux_set_nonblocking :: proc(descriptor: i32) {
+	when USE_LINUX {
+		flags := linux.descriptor_fcntl(descriptor, linux.F_GETFL, 0)
+		if flags >= 0 {
+			_ = linux.descriptor_fcntl(descriptor, linux.F_SETFL, u64(flags) | u64(linux.O_NONBLOCK))
+		}
+	}
+}
+
+@(private)
+linux_drain_pipe :: proc(descriptor: i32, builder: ^strings.String_Builder, scratch: []u8) -> (still_open: bool, ok: bool) {
+	when USE_LINUX {
+		for {
+			count := linux.read_bytes(descriptor, scratch)
+			if count > 0 {
+				if !strings.builder_append_bytes(builder, scratch[:int(count)]) do return true, false
+			} else if count == 0 {
+				return false, true
+			} else if count == linux.EINTR {
+				continue
+			} else if count == linux.EAGAIN {
+				return true, true
+			} else {
+				return false, true
+			}
+		}
+	} else {
+		return false, false
+	}
+}
+
 // Executes a child process with executable and arguments, waits for completion,
 // and returns its exit code. Resolves bare executable names through the PATH
 // environment variable.
@@ -716,21 +963,7 @@ run_process :: proc(arena: ^memory.Arena, executable: string, arguments: []strin
 	mark := memory.arena_mark(arena)
 	defer memory.arena_reset(arena, mark)
 	when USE_WINDOWS {
-		builder := strings.builder_make(arena)
-		// Normalize forward slashes in the executable path for Windows CreateProcessW.
-		exe_builder := strings.builder_make(arena)
-		exe_bytes := transmute([]u8)executable
-		for ch in exe_bytes {
-			out_ch := ch
-			if out_ch == '/' do out_ch = '\\'
-			if !strings.builder_append_byte(&exe_builder, out_ch) do return -1, false
-		}
-		if !append_windows_argument(&builder, strings.builder_to_string(&exe_builder)) do return -1, false
-		for arg in arguments {
-			if !strings.builder_append_byte(&builder, ' ') do return -1, false
-			if !append_windows_argument(&builder, arg) do return -1, false
-		}
-		wide_command, wide_ok := utf8_to_utf16_alloc(arena, strings.builder_to_string(&builder), false)
+		wide_command, wide_ok := build_windows_command_line(arena, executable, arguments)
 		if !wide_ok || len(wide_command) == 0 do return -1, false
 
 		startup: windows.Startup_Info_W
@@ -746,83 +979,9 @@ run_process :: proc(arena: ^memory.Arena, executable: string, arguments: []strin
 		if wait_status != windows.WAIT_OBJECT_0 || !code_ok do return -1, false
 		return int(code), true
 	} else when USE_LINUX {
-		// Read current environment so child inherits PATH and variables.
-		env_raw, env_ok := linux_read_streaming_file(arena, "/proc/self/environ")
-		env_ptrs := collections.array_make(arena, [^]u8)
-		path_env := ""
-		if env_ok && len(env_raw) > 0 {
-			// Ensure NUL termination on the final entry.
-			env_buffer := env_raw
-			if env_raw[len(env_raw) - 1] != 0 {
-				copy_buf, alloc_ok := memory.arena_allocate_bytes(arena, len(env_raw) + 1, 1)
-				if !alloc_ok do return -1, false
-				_ = memory.bytes_copy(copy_buf[:len(env_raw)], env_raw)
-				copy_buf[len(env_raw)] = 0
-				env_buffer = copy_buf
-			}
-			start := 0
-			for index in 0 ..< len(env_buffer) {
-				if env_buffer[index] == 0 {
-					if index > start {
-						entry_text := transmute(string)(env_buffer[start:index])
-						if strings.has_prefix(entry_text, "PATH=") {
-							path_env = entry_text[5:]
-						}
-						if !collections.array_append(&env_ptrs, &env_buffer[start]) do return -1, false
-					}
-					start = index + 1
-				}
-			}
-		}
-		if !collections.array_append(&env_ptrs, nil) do return -1, false
+		resolved_cstr, argv_slice, env_slice, prep_ok := linux_prepare_exec(arena, executable, arguments)
+		if !prep_ok do return -1, false
 
-		// Resolve executable path (direct if containing `/`, else search `PATH`).
-		resolved_cstr: [^]u8 = nil
-		if strings.index_byte(executable, '/') >= 0 {
-			candidate, alloc_ok := linux_cstring_alloc(arena, executable)
-			if !alloc_ok do return -1, false
-			if !linux_is_executable_file(candidate) do return -1, false
-			resolved_cstr = candidate
-		} else {
-			search_path := path_env
-			if len(search_path) == 0 do search_path = "/usr/local/bin:/usr/bin:/bin"
-			dirs, split_ok := strings.split_byte(arena, search_path, ':')
-			if !split_ok do return -1, false
-			for dir in dirs {
-				probe_mark := memory.arena_mark(arena)
-				cand_builder := strings.builder_make(arena)
-				if len(dir) > 0 {
-					if !strings.builder_append_string(&cand_builder, dir) do return -1, false
-					if dir[len(dir) - 1] != '/' {
-						if !strings.builder_append_byte(&cand_builder, '/') do return -1, false
-					}
-				}
-				if !strings.builder_append_string(&cand_builder, executable) do return -1, false
-				candidate, alloc_ok := linux_cstring_alloc(arena, strings.builder_to_string(&cand_builder))
-				if !alloc_ok do return -1, false
-				if linux_is_executable_file(candidate) {
-					resolved_cstr = candidate
-					break
-				}
-				memory.arena_reset(arena, probe_mark)
-			}
-			if resolved_cstr == nil do return -1, false
-		}
-
-		// Build NUL-terminated argv array.
-		argv_slice, argv_ok := memory.arena_allocate_slice(arena, [^]u8, len(arguments) + 2)
-		if !argv_ok do return -1, false
-		argv0, argv0_ok := linux_cstring_alloc(arena, executable)
-		if !argv0_ok do return -1, false
-		argv_slice[0] = argv0
-		for index in 0 ..< len(arguments) {
-			arg_cstr, arg_ok := linux_cstring_alloc(arena, arguments[index])
-			if !arg_ok do return -1, false
-			argv_slice[index + 1] = arg_cstr
-		}
-		argv_slice[len(arguments) + 1] = nil
-
-		env_slice := collections.array_slice(&env_ptrs)
 		child_pid := linux.process_fork()
 		if child_pid < 0 do return -1, false
 		if child_pid == 0 {
@@ -838,11 +997,222 @@ run_process :: proc(arena: ^memory.Arena, executable: string, arguments: []strin
 			if waited < 0 do return -1, false
 			break
 		}
-		if (wait_status & 0x7F) == 0 {
-			return int((wait_status >> 8) & 0xFF), true
-		}
-		return 128 + int(wait_status & 0x7F), true
+		return linux_decode_wait_status(wait_status), true
 	} else {
 		return -1, false
+	}
+}
+
+// Executes a child process, captures both standard output and standard error
+// into arena without pipe deadlocks, waits for completion, and returns the
+// captured output and exit code.
+run_process_capture :: proc(arena: ^memory.Arena, executable: string, arguments: []string) -> (result: Process_Output, ok: bool) {
+	if arena == nil || len(executable) == 0 do return {}, false
+	when USE_WINDOWS {
+		wide_command, wide_ok := build_windows_command_line(arena, executable, arguments)
+		if !wide_ok || len(wide_command) == 0 do return {}, false
+
+		out_read, out_write, out_pipe_ok := windows.pipe_create(true)
+		if !out_pipe_ok do return {}, false
+		err_read, err_write, err_pipe_ok := windows.pipe_create(true)
+		if !err_pipe_ok {
+			_ = windows.file_close(out_read)
+			_ = windows.file_close(out_write)
+			return {}, false
+		}
+		if !windows.handle_set_inheritable(out_read, false) || !windows.handle_set_inheritable(err_read, false) {
+			_ = windows.file_close(out_read)
+			_ = windows.file_close(out_write)
+			_ = windows.file_close(err_read)
+			_ = windows.file_close(err_write)
+			return {}, false
+		}
+
+		startup: windows.Startup_Info_W
+		startup.cb = u32(size_of(windows.Startup_Info_W))
+		startup.flags = windows.STARTF_USESTDHANDLES
+		startup.std_input = windows.standard_handle(windows.STD_INPUT_HANDLE)
+		startup.std_output = out_write
+		startup.std_error = err_write
+
+		info: windows.Process_Information
+		created := windows.process_create(nil, raw_data(wide_command), true, 0, &startup, &info)
+		// Close parent copies of write ends immediately so pipes reach EOF when child exits.
+		_ = windows.file_close(out_write)
+		_ = windows.file_close(err_write)
+		if !created {
+			_ = windows.file_close(out_read)
+			_ = windows.file_close(err_read)
+			return {}, false
+		}
+		_ = windows.file_close(info.thread_handle)
+
+		out_builder := strings.builder_make(arena)
+		err_builder := strings.builder_make(arena)
+		out_open := true
+		err_open := true
+		alloc_failed := false
+		chunk: [8192]u8
+
+		for out_open || err_open {
+			did_read := false
+			if out_open {
+				avail, peek_ok := windows.pipe_available_bytes(out_read)
+				if !peek_ok {
+					out_open = false
+				} else if avail > 0 {
+					to_read := int(avail)
+					if to_read > len(chunk) do to_read = len(chunk)
+					n, read_ok := windows.read_bytes(out_read, chunk[:to_read])
+					if !read_ok || n == 0 {
+						out_open = false
+					} else {
+						did_read = true
+						if !strings.builder_append_bytes(&out_builder, chunk[:int(n)]) {
+							alloc_failed = true
+							break
+						}
+					}
+				}
+			}
+			if err_open {
+				avail, peek_ok := windows.pipe_available_bytes(err_read)
+				if !peek_ok {
+					err_open = false
+				} else if avail > 0 {
+					to_read := int(avail)
+					if to_read > len(chunk) do to_read = len(chunk)
+					n, read_ok := windows.read_bytes(err_read, chunk[:to_read])
+					if !read_ok || n == 0 {
+						err_open = false
+					} else {
+						did_read = true
+						if !strings.builder_append_bytes(&err_builder, chunk[:int(n)]) {
+							alloc_failed = true
+							break
+						}
+					}
+				}
+			}
+			if !did_read && (out_open || err_open) {
+				windows.sleep_milliseconds(1)
+			}
+		}
+
+		_ = windows.file_close(out_read)
+		_ = windows.file_close(err_read)
+		wait_status := windows.wait_single_object(info.process_handle, windows.INFINITE)
+		code, code_ok := windows.process_exit_code(info.process_handle)
+		_ = windows.file_close(info.process_handle)
+		if alloc_failed || wait_status != windows.WAIT_OBJECT_0 || !code_ok do return {}, false
+		return Process_Output{
+			exit_code    = int(code),
+			stdout_bytes = strings.builder_to_bytes(&out_builder),
+			stderr_bytes = strings.builder_to_bytes(&err_builder),
+		}, true
+	} else when USE_LINUX {
+		resolved_cstr, argv_slice, env_slice, prep_ok := linux_prepare_exec(arena, executable, arguments)
+		if !prep_ok do return {}, false
+
+		out_read, out_write, out_pipe_ok := linux.pipe_open(linux.O_CLOEXEC)
+		if !out_pipe_ok do return {}, false
+		err_read, err_write, err_pipe_ok := linux.pipe_open(linux.O_CLOEXEC)
+		if !err_pipe_ok {
+			_ = linux.file_close(out_read)
+			_ = linux.file_close(out_write)
+			return {}, false
+		}
+
+		child_pid := linux.process_fork()
+		if child_pid < 0 {
+			_ = linux.file_close(out_read)
+			_ = linux.file_close(out_write)
+			_ = linux.file_close(err_read)
+			_ = linux.file_close(err_write)
+			return {}, false
+		}
+		if child_pid == 0 {
+			_ = linux.file_close(out_read)
+			_ = linux.file_close(err_read)
+			_ = linux.descriptor_duplicate(out_write, linux.STDOUT)
+			_ = linux.descriptor_duplicate(err_write, linux.STDERR)
+			if out_write != linux.STDOUT && out_write != linux.STDERR do _ = linux.file_close(out_write)
+			if err_write != linux.STDOUT && err_write != linux.STDERR do _ = linux.file_close(err_write)
+			_ = linux.process_execute(resolved_cstr, raw_data(argv_slice), raw_data(env_slice))
+			linux.process_exit(127)
+			return {}, false
+		}
+
+		// Close parent copies of write ends immediately so pipes reach EOF when child exits.
+		_ = linux.file_close(out_write)
+		_ = linux.file_close(err_write)
+		linux_set_nonblocking(out_read)
+		linux_set_nonblocking(err_read)
+
+		out_builder := strings.builder_make(arena)
+		err_builder := strings.builder_make(arena)
+		out_open := true
+		err_open := true
+		failed := false
+		chunk: [8192]u8
+
+		for out_open || err_open {
+			fds: [2]linux.Poll_Descriptor
+			fd_count := 0
+			out_slot := -1
+			err_slot := -1
+			if out_open {
+				out_slot = fd_count
+				fds[fd_count] = linux.Poll_Descriptor{descriptor = out_read, events = linux.POLLIN}
+				fd_count += 1
+			}
+			if err_open {
+				err_slot = fd_count
+				fds[fd_count] = linux.Poll_Descriptor{descriptor = err_read, events = linux.POLLIN}
+				fd_count += 1
+			}
+			ready := linux.poll_wait(fds[:fd_count], -1)
+			if ready == linux.EINTR do continue
+			if ready < 0 {
+				failed = true
+				break
+			}
+			if out_slot >= 0 && fds[out_slot].returned_events != 0 {
+				still_open, drain_ok := linux_drain_pipe(out_read, &out_builder, chunk[:])
+				if !drain_ok {
+					failed = true
+					break
+				}
+				out_open = still_open
+			}
+			if err_slot >= 0 && fds[err_slot].returned_events != 0 {
+				still_open, drain_ok := linux_drain_pipe(err_read, &err_builder, chunk[:])
+				if !drain_ok {
+					failed = true
+					break
+				}
+				err_open = still_open
+			}
+		}
+
+		_ = linux.file_close(out_read)
+		_ = linux.file_close(err_read)
+
+		wait_status: i32 = 0
+		wait_ok := true
+		for {
+			waited := linux.process_wait(i32(child_pid), &wait_status, 0)
+			if waited == linux.EINTR do continue
+			if waited < 0 do wait_ok = false
+			break
+		}
+		if failed || !wait_ok do return {}, false
+		return Process_Output{
+			exit_code    = linux_decode_wait_status(wait_status),
+			stdout_bytes = strings.builder_to_bytes(&out_builder),
+			stderr_bytes = strings.builder_to_bytes(&err_builder),
+		}, true
+	} else {
+		return {}, false
 	}
 }

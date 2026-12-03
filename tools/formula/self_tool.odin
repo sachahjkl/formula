@@ -6,8 +6,8 @@ import "core:strings"
 
 // Compiles the pure-Formula project tool (`tools/formula_fm/`) into `build/formula_fm`
 // (Linux ELF64) and `build/formula_fm.exe` (Windows PE32+), verifies dual-compiler
-// determinism on Linux, PE32+ header integrity, positive `check`/`modules`/`help`
-// execution, and negative diagnostics on malformed repository files.
+// determinism on Linux, PE32+ header integrity, positive `check`/`modules`/`docs`/
+// `test`/`build`/`help` execution, and negative diagnostics on malformed repository files.
 self_tool :: proc() -> bool {
 	if !os.exists(compiler_path_for("clang")) {
 		sources := sources_collect() or_return
@@ -130,7 +130,11 @@ self_tool :: proc() -> bool {
 
 	mod_st, mod_out := command_to_file({host_bin, "modules"}, "build/self_tool/modules.log") or_return
 	mod_text := string(mod_out)
-	if mod_st.exit_code != 0 || !strings.contains(mod_text, "formula:os") || !strings.contains(mod_text, "formula:memory") || !strings.contains(mod_text, "formula:strings") {
+	if mod_st.exit_code != 0 ||
+	   !strings.contains(mod_text, "formula:os") ||
+	   !strings.contains(mod_text, "formula:memory") ||
+	   !strings.contains(mod_text, "formula:strings") ||
+	   !strings.contains(mod_text, "formula:threads") {
 		fmt.eprintfln("formula: %s modules failed (exit %d):\n%s", host_bin, mod_st.exit_code, mod_text)
 		return false
 	}
@@ -138,6 +142,58 @@ self_tool :: proc() -> bool {
 	help_st, help_out := command_to_file({host_bin, "help"}, "build/self_tool/help.log") or_return
 	if help_st.exit_code != 0 || !strings.contains(string(help_out), "usage: formula_fm") {
 		fmt.eprintfln("formula: %s help failed (exit %d):\n%s", host_bin, help_st.exit_code, string(help_out))
+		return false
+	}
+
+	// 4b. Execute `docs library/utf8` (stdout + output file) and verify HTML + proc_group overloads.
+	docs_st, docs_out := command_to_file({host_bin, "docs", "library/utf8"}, "build/self_tool/docs-utf8.html") or_return
+	docs_text := string(docs_out)
+	if docs_st.exit_code != 0 ||
+	   !strings.contains(docs_text, "<!DOCTYPE html>") ||
+	   !strings.contains(docs_text, "module utf8") ||
+	   !strings.contains(docs_text, "is_ascii") ||
+	   !strings.contains(docs_text, "proc_group") ||
+	   !strings.contains(docs_text, "Overloads") ||
+	   !strings.contains(docs_text, "is_ascii_bytes") ||
+	   !strings.contains(docs_text, "is_ascii_string") ||
+	   !strings.contains(docs_text, "</html>") {
+		fmt.eprintfln("formula: %s docs library/utf8 failed or incomplete (exit %d):\n%s", host_bin, docs_st.exit_code, docs_text)
+		return false
+	}
+
+	docs_file_path := "build/self_tool/utf8-written.html"
+	docs_file_st, docs_file_out := command_to_file({host_bin, "docs", "library/utf8", docs_file_path}, "build/self_tool/docs-file.log") or_return
+	if docs_file_st.exit_code != 0 || !strings.contains(string(docs_file_out), "docs ok:") {
+		fmt.eprintfln("formula: %s docs file output failed (exit %d):\n%s", host_bin, docs_file_st.exit_code, string(docs_file_out))
+		return false
+	}
+	docs_written, docs_written_err := os.read_entire_file(docs_file_path, context.allocator)
+	if docs_written_err != nil || string(docs_written) != docs_text {
+		fmt.eprintfln("formula: %s docs written file differs from stdout HTML", host_bin)
+		return false
+	}
+
+	// 4c. Execute `test . tests/stdlib_utf8.fm` via formula_fm.
+	test_st, test_out := command_to_file({host_bin, "test", ".", "tests/stdlib_utf8.fm"}, "build/self_tool/test-utf8.log") or_return
+	if test_st.exit_code != 0 || !strings.contains(string(test_out), "1 of 1 test files pass") {
+		fmt.eprintfln("formula: %s test . tests/stdlib_utf8.fm failed (exit %d):\n%s", host_bin, test_st.exit_code, string(test_out))
+		return false
+	}
+
+	// 4d. Execute `build` via formula_fm and verify the produced Formula compiler runs tests.
+	fm_build_st, fm_build_out := command_to_file({host_bin, "build"}, "build/self_tool/fm-build.log") or_return
+	if fm_build_st.exit_code != 0 || !strings.contains(string(fm_build_out), "build ok:") {
+		fmt.eprintfln("formula: %s build failed (exit %d):\n%s", host_bin, fm_build_st.exit_code, string(fm_build_out))
+		return false
+	}
+	fm_compiler := compiler_path_for("fm-clang")
+	if !os.exists(fm_compiler) {
+		fmt.eprintfln("formula: %s build did not produce %s", host_bin, fm_compiler)
+		return false
+	}
+	fm_ver_st, fm_ver_out := command_to_file({fm_compiler, "--version"}, "build/self_tool/fm-version.log") or_return
+	if fm_ver_st.exit_code != 0 || !strings.contains(string(fm_ver_out), "formula ") {
+		fmt.eprintfln("formula: %s --version failed (exit %d):\n%s", fm_compiler, fm_ver_st.exit_code, string(fm_ver_out))
 		return false
 	}
 

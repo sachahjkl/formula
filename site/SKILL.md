@@ -293,4 +293,5 @@ Host OS:
 
 - `formula:linux`: [https://formula.modus.systems/ref/linux.html](https://formula.modus.systems/ref/linux.html)
 - `formula:os`: [https://formula.modus.systems/ref/os.html](https://formula.modus.systems/ref/os.html)
+- `formula:threads`: [https://formula.modus.systems/ref/threads.html](https://formula.modus.systems/ref/threads.html)
 - `formula:windows`: [https://formula.modus.systems/ref/windows.html](https://formula.modus.systems/ref/windows.html)

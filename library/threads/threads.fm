@@ -1,0 +1,237 @@
+module threads
+
+// Portable host OS worker threads built cleanly over `formula:linux` (`clone` +
+// `futex`) and `formula:windows` (`CreateThread` + `WaitForSingleObject`) with
+// zero POSIX or Win32 type leaks. Selects Windows when targeting Windows or
+// running `--impure` `#run` on Windows, Linux on Linux, and safe failure stubs
+// on freestanding/Modus targets.
+//
+// ```formula
+// module example
+//
+// import "formula:threads"
+//
+// main :: proc() -> int {
+// 	empty: threads.Thread
+// 	assert(!threads.thread_join(&empty))
+// 	return 0
+// }
+// ```
+
+import "base:compiler"
+import "base:target"
+import "formula:linux"
+import "formula:windows"
+
+// Entry procedure executed on a newly spawned worker thread.
+Thread_Entry :: #type proc "contextless" (user_data: rawptr)
+
+// Portable handle to a joinable host OS worker thread.
+// The zero value represents an inactive or already-joined thread.
+Thread :: struct {
+	handle:  rawptr, // OS thread handle on Windows, or thread control pointer on Linux
+	backing: []u8,   // owned virtual memory backing released by `thread_join`
+}
+
+USE_WINDOWS :: target.OS == .Windows || (compiler.HOST_OS == .Windows && target.OS == .Linux)
+USE_LINUX   :: !USE_WINDOWS && (target.OS == .Linux || compiler.HOST_OS == .Linux)
+
+@(private)
+LINUX_THREAD_PAGE_SIZE :: 4096
+
+@(private)
+LINUX_THREAD_STACK_SIZE :: 512 * 1024
+
+@(private)
+LINUX_THREAD_TOTAL_SIZE :: LINUX_THREAD_PAGE_SIZE + LINUX_THREAD_STACK_SIZE
+
+@(private)
+LINUX_THREAD_CLONE_FLAGS :: linux.CLONE_VM |
+	linux.CLONE_FS |
+	linux.CLONE_FILES |
+	linux.CLONE_SIGHAND |
+	linux.CLONE_THREAD |
+	linux.CLONE_SYSVSEM |
+	linux.CLONE_PARENT_SETTID |
+	linux.CLONE_CHILD_CLEARTID
+
+@(private)
+Linux_Thread_Control :: struct {
+	tid: Atomic(u32),
+}
+#assert(size_of(Linux_Thread_Control) == 4)
+
+@(private)
+Linux_Clone_Procedure :: #type proc "c" (
+	flags:      u64,
+	stack_top:  uintptr,
+	parent_tid: ^u32,
+	child_tid:  ^u32,
+	entry:      rawptr,
+	user_data:  rawptr,
+) -> i64
+
+// Position-independent x86-64 Linux `clone` trampoline:
+//   sub $16, %rsi           ; reserve 16 bytes on child stack (16-byte aligned)
+//   mov %r8, (%rsi)         ; child stack[0] = entry
+//   mov %r9, 8(%rsi)        ; child stack[8] = user_data
+//   mov %rcx, %r10          ; syscall arg4 = child_tid
+//   xor %r8d, %r8d          ; syscall arg5 = 0 (no TLS)
+//   mov $56, %eax           ; SYS_clone
+//   syscall
+//   test %rax, %rax
+//   jnz .Lparent            ; parent returns child TID (>0) or negative errno
+//   xor %ebp, %ebp          ; child clears frame pointer
+//   pop %rax                ; entry
+//   pop %rdi                ; user_data (SysV arg0; rsp now 16-byte aligned)
+//   call *%rax              ; invoke Thread_Entry(user_data)
+//   mov $60, %eax           ; SYS_exit (terminates only this thread)
+//   xor %edi, %edi          ; exit status 0
+//   syscall
+//   ud2
+// .Lparent:
+//   ret
+@(private)
+LINUX_CLONE_TRAMPOLINE :: [47]u8{
+	0x48, 0x83, 0xEE, 0x10,
+	0x4C, 0x89, 0x06,
+	0x4C, 0x89, 0x4E, 0x08,
+	0x49, 0x89, 0xCA,
+	0x45, 0x31, 0xC0,
+	0xB8, 0x38, 0x00, 0x00, 0x00,
+	0x0F, 0x05,
+	0x48, 0x85, 0xC0,
+	0x75, 0x11,
+	0x31, 0xED,
+	0x58,
+	0x5F,
+	0xFF, 0xD0,
+	0xB8, 0x3C, 0x00, 0x00, 0x00,
+	0x31, 0xFF,
+	0x0F, 0x05,
+	0x0F, 0x0B,
+	0xC3,
+}
+
+@(private)
+Windows_Thread_Start :: struct {
+	entry:     Thread_Entry,
+	user_data: rawptr,
+}
+
+@(private)
+windows_thread_trampoline :: proc "win64" (raw: rawptr) -> u32 {
+	start := (^Windows_Thread_Start)(raw)
+	if start != nil && start.entry != nil {
+		start.entry(start.user_data)
+	}
+	return 0
+}
+
+// Spawns a new host OS worker thread running `entry(user_data)`.
+// Returns a joinable `Thread` handle that must be joined via `thread_join`.
+thread_spawn :: proc(entry: Thread_Entry, user_data: rawptr) -> (thread: Thread, ok: bool) {
+	if entry == nil do return {}, false
+	when USE_WINDOWS {
+		backing, alloc_ok := windows.memory_allocate(size_of(Windows_Thread_Start))
+		if !alloc_ok do return {}, false
+		start := (^Windows_Thread_Start)(raw_data(backing))
+		start.entry = entry
+		start.user_data = user_data
+		handle, created := windows.thread_create(windows_thread_trampoline, rawptr(start))
+		if !created {
+			_ = windows.memory_free(backing)
+			return {}, false
+		}
+		return Thread{
+			handle  = rawptr(handle),
+			backing = backing,
+		}, true
+	} else when USE_LINUX {
+		region, alloc_ok := linux.memory_allocate(LINUX_THREAD_TOTAL_SIZE)
+		if !alloc_ok do return {}, false
+
+		// Page 0 holds the read-execute clone trampoline (W^X compliant and acts as stack guard).
+		trampoline := LINUX_CLONE_TRAMPOLINE
+		for index in 0 ..< len(trampoline) {
+			region[index] = trampoline[index]
+		}
+		if !linux.memory_protect(region[:LINUX_THREAD_PAGE_SIZE], linux.PROT_READ | linux.PROT_EXEC) {
+			_ = linux.memory_free(region)
+			return {}, false
+		}
+
+		// Place Thread_Control at the top 64 bytes of the mapping so its address stays
+		// stable even when the returned `Thread` value is copied or moved.
+		control_offset := len(region) - 64
+		stack_top := uintptr(raw_data(region)) + uintptr(control_offset)
+		control := (^Linux_Thread_Control)(stack_top)
+		control.tid.store(1, .Release)
+		tid_ptr := (^u32)(rawptr(&control.tid))
+
+		clone_fn := transmute(Linux_Clone_Procedure)(raw_data(region))
+		child_tid := clone_fn(
+			LINUX_THREAD_CLONE_FLAGS,
+			stack_top,
+			tid_ptr,
+			tid_ptr,
+			transmute(rawptr)entry,
+			user_data,
+		)
+		if child_tid <= 0 {
+			_ = linux.memory_free(region)
+			return {}, false
+		}
+		return Thread{
+			handle  = rawptr(control),
+			backing = region,
+		}, true
+	} else {
+		return {}, false
+	}
+}
+
+// Blocks until `thread` finishes executing, releases its OS resources and stack,
+// and resets `thread` to the zero value.
+thread_join :: proc(thread: ^Thread) -> bool {
+	if thread == nil || thread.handle == nil do return false
+	when USE_WINDOWS {
+		handle := windows.Handle(thread.handle)
+		wait_status := windows.wait_single_object(handle, windows.INFINITE)
+		closed := windows.file_close(handle)
+		freed := windows.memory_free(thread.backing)
+		thread.handle = nil
+		thread.backing = nil
+		return wait_status == windows.WAIT_OBJECT_0 && closed && freed
+	} else when USE_LINUX {
+		control := (^Linux_Thread_Control)(thread.handle)
+		tid_ptr := (^u32)(rawptr(&control.tid))
+		for {
+			current := control.tid.load(.Acquire)
+			if current == 0 do break
+			_ = linux.futex_wait(tid_ptr, current)
+		}
+		freed := linux.memory_free(thread.backing)
+		thread.handle = nil
+		thread.backing = nil
+		return freed
+	} else {
+		return false
+	}
+}
+
+// Suspends execution of the calling thread for at least `milliseconds` milliseconds.
+sleep_milliseconds :: proc(milliseconds: i64) {
+	if milliseconds <= 0 do return
+	when USE_WINDOWS {
+		remaining := milliseconds
+		for remaining > 0 {
+			chunk := remaining
+			if chunk > i64(0x7FFF_FFFF) do chunk = i64(0x7FFF_FFFF)
+			windows.sleep_milliseconds(u32(chunk))
+			remaining -= chunk
+		}
+	} else when USE_LINUX {
+		_ = linux.sleep_nanoseconds(milliseconds * 1_000_000)
+	}
+}
