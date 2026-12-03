@@ -1,3 +1,0 @@
-type: Added
-
-**Foreign blocks and more forms of Odin**: `foreign _ { ... }` and `foreign name { ... }` blocks give their declarations to the scope around them, with the attributes of the block and its `default_calling_convention`; `foreign import` and attributes on an import (`@(require) import`) are accepted and dropped; `#sparse[E]T` and `#partial [E]T{...}` are accepted; a procedure type in the place of a type takes no body, so `[E]proc() -> bool { .A = proc() -> bool {...} }` is a literal; `for (.A in flags) && x {` is a loop with a condition; a new line can come before the `)` of an expression; and `asm(` gets the diagnostic "inline assembly is not in formula".

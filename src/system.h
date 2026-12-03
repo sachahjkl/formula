@@ -24,6 +24,8 @@ typedef struct Arena Arena;
 bool system_file_read(Arena *arena, Text path, Text *content);
 // The path of the running executable in bytes: its length, or 0.
 u64 system_executable_path(u8 *bytes, u64 capacity);
+// Whether a folder exists at path.
+bool system_directory_exists(Text path);
 
 // Writes a whole file, and creates the folders of its path. An executable
 // file gets the mode 0755, the others 0644.

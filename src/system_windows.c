@@ -11,6 +11,7 @@ int formula_main(int argument_count, char **argument_values);
 
 #define WIN_API __declspec(dllimport)
 #define WIN_INVALID_HANDLE ((void *)(i64)-1)
+#define WIN_INVALID_FILE_ATTRIBUTES ((u32)0xFFFFFFFFu)
 #define WIN_TLS_OUT_OF_INDEXES 0xFFFFFFFFu
 #define WIN_INFINITE 0xFFFFFFFFu
 #define WIN_EXCEPTION_ACCESS_VIOLATION 0xC0000005u
@@ -27,6 +28,7 @@ enum {
     WIN_FILE_SHARE_DELETE = 0x00000004u,
     WIN_CREATE_ALWAYS = 2u,
     WIN_OPEN_EXISTING = 3u,
+    WIN_FILE_ATTRIBUTE_DIRECTORY = 0x00000010u,
     WIN_FILE_ATTRIBUTE_NORMAL = 0x00000080u,
     WIN_MEM_COMMIT = 0x00001000u,
     WIN_MEM_RESERVE = 0x00002000u,
@@ -93,6 +95,7 @@ WIN_API void *CreateFileW(const u16 *file_name, u32 desired_access, u32 share_mo
 WIN_API i32 ReadFile(void *file_handle, void *buffer, u32 bytes_to_read, u32 *bytes_read, void *overlapped);
 WIN_API i32 WriteFile(void *file_handle, const void *buffer, u32 bytes_to_write, u32 *bytes_written, void *overlapped);
 WIN_API i32 CloseHandle(void *object_handle);
+WIN_API u32 GetFileAttributesW(const u16 *file_name);
 WIN_API i32 GetFileSizeEx(void *file_handle, i64 *file_size);
 WIN_API i32 CreateDirectoryW(const u16 *path_name, void *security_attributes);
 WIN_API void *FindFirstFileW(const u16 *file_name, Win_Find_Data_W *find_file_data);
@@ -420,6 +423,17 @@ u64 system_executable_path(u8 *bytes, u64 capacity) {
             bytes[count] = 0;
             result = (u64)count;
         }
+    }
+    return result;
+}
+
+bool system_directory_exists(Text path) {
+    bool result = false;
+    u16 wide[4096];
+    u32 wide_count = win_utf8_to_wide(path, wide, COUNT_OF(wide), true);
+    if (wide_count > 0) {
+        u32 attributes = GetFileAttributesW(wide);
+        result = attributes != WIN_INVALID_FILE_ATTRIBUTES && (attributes & WIN_FILE_ATTRIBUTE_DIRECTORY) != 0;
     }
     return result;
 }

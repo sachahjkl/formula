@@ -1,3 +1,0 @@
-type: Changed
-
-**Close the release benchmark gaps against C (`clang -O2`).** Added `r11` register allocation, associative-accumulator and direct tail-call elimination, exact power-of-two signed division, folded ALU memory operands, `(j +- c) * scale` displacement folding, store-free loop load hoisting, widening-convert canonicalization elision, zero-based switch register indexing, callee-saved preference for call-crossing phis, direct `rax` call-result consumption, multi-predecessor load-branch if-conversion guard, and broader helper inlining. All 15 release benchmarks now run within 0.92x to 1.17x of C (`sha256` 1.61x to 1.13x, `interp` 1.49x to 1.01x, `trees` 1.30x to 1.02x, `spectral` 1.29x to 1.05x, `nqueens` 1.22x to 1.08x, `knucleotide` 1.23x to 1.14x).

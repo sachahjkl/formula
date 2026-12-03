@@ -328,6 +328,13 @@ cli_test :: proc() -> bool {
 			return false
 		}
 	}
+	ver_state, ver_output := command_to_file({clang_formula, "--version"}, "build/clang/version-output") or_return
+	ver_text, _ := strings.replace_all(string(ver_output), "\r\n", "\n")
+	expected_ver := fmt.tprintf("formula %s\n", FORMULA_VERSION)
+	if ver_state.exit_code != 0 || ver_text != expected_ver || strings.contains(ver_text, "\x1b") {
+		fmt.eprintfln("formula: --version gave exit %d and output %q", ver_state.exit_code, ver_text)
+		return false
+	}
 	single_state, single_output := command_to_file({clang_formula, "test", "tests/arithmetic.fm"}, "build/clang/single-test-output") or_return
 	single_text := string(single_output)
 	if single_state.exit_code != 0 || single_text != "1 of 1 test files pass\n" || strings.contains(single_text, "\x1b") {

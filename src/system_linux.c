@@ -187,6 +187,22 @@ u64 system_executable_path(u8 *bytes, u64 capacity) {
     return result;
 }
 
+bool system_directory_exists(Text path) {
+    bool result = false;
+    if (path.count > 0 && path.count < 4096) {
+        char name[4096];
+        memcpy(name, path.bytes, path.count);
+        name[path.count] = 0;
+        // O_RDONLY | O_DIRECTORY
+        i64 folder = system_call(LINUX_OPEN, (i64)name, 0x10000, 0, 0, 0, 0);
+        if (folder >= 0) {
+            system_call(LINUX_CLOSE, folder, 0, 0, 0, 0, 0);
+            result = true;
+        }
+    }
+    return result;
+}
+
 bool system_file_read(Arena *arena, Text path, Text *content) {
     char *name = arena_push(arena, path.count + 1, 1);
     memcpy(name, path.bytes, path.count);

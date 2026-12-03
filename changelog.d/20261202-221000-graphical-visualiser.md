@@ -1,3 +1,0 @@
-type: Added
-
-**Graphical compilation visualiser (`examples/visualiser/`) and `formula:canvas`**. Added a pure-Formula 2D pixel framebuffer and bitmap font library (`formula:canvas`), Win32 `user32.dll`/`gdi32.dll` windowing bindings in `formula:windows`, `compiler.declaration_module` in `base:compiler`, and a live graphical compilation visualiser driven by `compiler.message_next` inside `#run` that displays phases, modules, declaration units, `code_add` rounds, x86-64 procedure sizes, and a concurrent interactive orbital field on Linux (raw X11 Unix socket) and Windows (Win32 `StretchDIBits`), with configurable slow mode (`SLOW_MS`) and headless verification (`HEADLESS=1`).

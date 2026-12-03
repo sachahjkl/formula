@@ -2,6 +2,8 @@
 #include "runner.h"
 #include "system.h"
 
+#define FORMULA_VERSION "0.1.0"
+
 int test_run(Text target, Output_Format format, const Collections *collections);
 void ir_print(Arena *arena, Program *program, u32 procedure, Output *out);
 int command_tokens(Arena *arena, int count, Text *arguments, Output *out, Output *err);
@@ -42,7 +44,7 @@ static void usage_row(Output *out, const char *name, const char *args, u32 width
 
 static int usage(Output *out, int exit_code) {
     output_styled(out, OUTPUT_ACCENT, "formula");
-    output_styled(out, OUTPUT_MUTED, "  -  ");
+    output_styled(out, OUTPUT_MUTED, " " FORMULA_VERSION "  -  ");
     output_c(out, "low-level systems language and compiler\n\n");
 
     output_styled(out, OUTPUT_HEADING, "Usage\n");
@@ -65,6 +67,7 @@ static int usage(Output *out, int exit_code) {
     usage_row(out, "measure", "<file>",                34, "Measure phase timings and lines per second");
     usage_row(out, "docs",    "[--private] <target>",  34, "Emit JSON documentation facts");
     usage_row(out, "tokens",  "<file>",                34, "Emit JSON lexer token spans");
+    usage_row(out, "version", "",                      34, "Show compiler version");
     usage_row(out, "help",    "",                      34, "Show this help message");
     output_c(out, "\n");
 
@@ -84,7 +87,7 @@ static int usage(Output *out, int exit_code) {
     output_c(out, "  ");
     output_styled(out, OUTPUT_MUTED, "formula --out build/out build examples/hello/build.fm\n");
     output_c(out, "  ");
-    output_styled(out, OUTPUT_MUTED, "formula run examples/hello/main.fm\n");
+    output_styled(out, OUTPUT_MUTED, "formula run examples/hello/hello.fm\n");
     output_c(out, "  ");
     output_styled(out, OUTPUT_MUTED, "formula test tests/arithmetic.fm\n");
     return exit_code;
@@ -267,6 +270,20 @@ static int command_build(Arena *arena, int count, Text *arguments) {
 u64 system_env_get(const char *name, u8 *bytes, u64 capacity);
 #endif
 
+static bool library_probe(u8 *path, u64 prefix_len, const char *suffix, u64 *used) {
+    Text tail = text_of_c(suffix);
+    bool found = false;
+    if (prefix_len + tail.count < 4096) {
+        memcpy(path + prefix_len, tail.bytes, tail.count);
+        Text candidate = {path, prefix_len + tail.count};
+        if (system_directory_exists(candidate)) {
+            *used = candidate.count;
+            found = true;
+        }
+    }
+    return found;
+}
+
 static void library_collection(char **environment) {
     static u8 path[4096];
     u64 used = 0;
@@ -290,16 +307,26 @@ static void library_collection(char **environment) {
     }
 #endif
     if (used == 0) {
-        u64 length = system_executable_path(path, sizeof(path) - 16);
-        // The folder of the compiler, then two folders up.
-        u32 slashes = 0;
-        while (length > 0 && slashes < 3) {
-            length--;
-            if (path[length] == '/' || path[length] == '\\') slashes++;
+        u64 exe_len = system_executable_path(path, sizeof(path) - 32);
+        // Probe portable archive (<exe_dir>/library), Nix/FHS (<exe_dir>/../share/formula/library),
+        // parent (<exe_dir>/../library), and in-repo build (<exe_dir>/../../library).
+        u64 cuts[3] = {0, 0, 0};
+        u32 found_slashes = 0;
+        u64 cursor = exe_len;
+        while (cursor > 0 && found_slashes < 3) {
+            cursor--;
+            if (path[cursor] == '/' || path[cursor] == '\\') {
+                cuts[found_slashes++] = cursor;
+            }
         }
-        if (slashes == 3) {
-            memcpy(path + length, "/library", 8);
-            used = length + 8;
+        bool located = false;
+        if (found_slashes >= 1) located = library_probe(path, cuts[0], "/library", &used);
+        if (!located && found_slashes >= 2) located = library_probe(path, cuts[1], "/share/formula/library", &used);
+        if (!located && found_slashes >= 2) located = library_probe(path, cuts[1], "/library", &used);
+        if (!located && found_slashes >= 3) located = library_probe(path, cuts[2], "/library", &used);
+        if (!located && found_slashes >= 3) {
+            memcpy(path + cuts[2], "/library", 8);
+            used = cuts[2] + 8;
         }
     }
     Collections *collections = &command_options.collections;
@@ -395,6 +422,9 @@ int formula_main(int argument_count, char **argument_values) {
         thread_context_select(&main_thread);
         if (count >= 1 && (text_equal(arguments[0], TEXT("-h")) || text_equal(arguments[0], TEXT("--help")) || text_equal(arguments[0], TEXT("help")))) {
             result = usage(&standard_output, 0);
+        } else if (count >= 1 && (text_equal(arguments[0], TEXT("-V")) || text_equal(arguments[0], TEXT("--version")) || text_equal(arguments[0], TEXT("version")))) {
+            output_c(&standard_output, "formula " FORMULA_VERSION "\n");
+            result = 0;
         } else if (count < 1 || !options_ok) {
             result = usage(&standard_error, 2);
         } else if (text_equal(arguments[0], TEXT("test")) && count == 2) {

@@ -45,18 +45,20 @@ Subcommands:
 |---|---|
 | `formula run <file> [proc] [int args...]` | Compile and execute `proc` (`main` by default) in memory with up to 6 integer arguments. |
 | `formula build [--impure] <file\|folder>` | Execute a build program (`build.fm` or a module folder) that uses `base:compiler` inside `#run`. Pass `--impure` for live host tooling such as `examples/visualiser`. |
-| `formula test <folder>` | Run all `.fm` test files in `<folder>` (checks `// run:`, `// code:`, `// release code:`, `// error:`). |
+| `formula test <folder\|file>` | Run all `.fm` test files in `<folder>` or a single `.fm` file (checks `// run:`, `// code:`, `// release code:`, `// error:`). |
 | `formula code <file>` | Print generated x86-64 machine code per procedure in hexadecimal. |
 | `formula ir <file> [proc]` | Print SSA IR per procedure (debug or `--release`). |
 | `formula measure <file>` | Print per-phase compiler timings. |
 | `formula docs [--private] <path\|base:...>` | Emit compiler-backed JSON documentation facts for a module or built-in package. |
 | `formula tokens <file>` | Emit lexer token spans and syntax classes as JSON. |
+| `formula version` / `--version` | Print compiler version (`formula 0.1.0`). |
 
 Project automation tool (`odin run tools/formula -- <command>`):
 
 - `check`: Validate `changelog.d/` fragments and `ROADMAP.md`.
 - `build [--release]`: Build `build/clang/formula` and `build/chibicc/formula`.
 - `test [--release]`: Run both compilers' tests, check byte equality, translate modus, build examples, verify the three-stage self-hosting bootstrap (`stage2 == stage3`), verify docs, and build the site.
+- `package`: Build the optimised release binary, stage a portable archive (`formula-<ver>-<os>-x64.tar.gz` / `.zip` + `.sha256`) bundling `library/` and `examples/`, and run a standalone extracted smoke test with `FORMULA_ROOT` unset.
 - `selfhost_test`: Run the three-stage self-hosting bootstrap (`stage0 -> stage1 -> stage2 == stage3`) and verification test battery.
 - `modus_tests`: Translate freestanding Modus `*_test.odin` suites with `formula:testing` and execute 16 core Modus test packages across `clang`, `chibicc`, and `--release`.
 - `site`: Build the static site into `build/site` and verify all links, anchors, and `SKILL.md`.
@@ -251,19 +253,29 @@ Built-in packages (`base:`):
 
 Standard library packages (`formula:` / `library/`):
 
+Freestanding core (zero OS imports — pure `#run`, Linux, Windows, UEFI, Modus):
+
 - `formula:canvas`: [https://formula.modus.systems/ref/canvas.html](https://formula.modus.systems/ref/canvas.html)
 - `formula:collections`: [https://formula.modus.systems/ref/collections.html](https://formula.modus.systems/ref/collections.html)
-- `formula:elf`: [https://formula.modus.systems/ref/elf.html](https://formula.modus.systems/ref/elf.html)
-- `formula:elf_wrapper`: [https://formula.modus.systems/ref/elf_wrapper.html](https://formula.modus.systems/ref/elf_wrapper.html)
 - `formula:hash`: [https://formula.modus.systems/ref/hash.html](https://formula.modus.systems/ref/hash.html)
-- `formula:linux`: [https://formula.modus.systems/ref/linux.html](https://formula.modus.systems/ref/linux.html)
 - `formula:math`: [https://formula.modus.systems/ref/math.html](https://formula.modus.systems/ref/math.html)
 - `formula:memory`: [https://formula.modus.systems/ref/memory.html](https://formula.modus.systems/ref/memory.html)
-- `formula:module_image`: [https://formula.modus.systems/ref/module_image.html](https://formula.modus.systems/ref/module_image.html)
-- `formula:os`: [https://formula.modus.systems/ref/os.html](https://formula.modus.systems/ref/os.html)
 - `formula:output`: [https://formula.modus.systems/ref/output.html](https://formula.modus.systems/ref/output.html)
-- `formula:pe`: [https://formula.modus.systems/ref/pe.html](https://formula.modus.systems/ref/pe.html)
+- `formula:path`: [https://formula.modus.systems/ref/path.html](https://formula.modus.systems/ref/path.html)
 - `formula:sort`: [https://formula.modus.systems/ref/sort.html](https://formula.modus.systems/ref/sort.html)
 - `formula:strings`: [https://formula.modus.systems/ref/strings.html](https://formula.modus.systems/ref/strings.html)
 - `formula:testing`: [https://formula.modus.systems/ref/testing.html](https://formula.modus.systems/ref/testing.html)
+- `formula:time`: [https://formula.modus.systems/ref/time.html](https://formula.modus.systems/ref/time.html)
+
+Executable & system formats:
+
+- `formula:elf`: [https://formula.modus.systems/ref/elf.html](https://formula.modus.systems/ref/elf.html)
+- `formula:elf_wrapper`: [https://formula.modus.systems/ref/elf_wrapper.html](https://formula.modus.systems/ref/elf_wrapper.html)
+- `formula:module_image`: [https://formula.modus.systems/ref/module_image.html](https://formula.modus.systems/ref/module_image.html)
+- `formula:pe`: [https://formula.modus.systems/ref/pe.html](https://formula.modus.systems/ref/pe.html)
+
+Host OS:
+
+- `formula:linux`: [https://formula.modus.systems/ref/linux.html](https://formula.modus.systems/ref/linux.html)
+- `formula:os`: [https://formula.modus.systems/ref/os.html](https://formula.modus.systems/ref/os.html)
 - `formula:windows`: [https://formula.modus.systems/ref/windows.html](https://formula.modus.systems/ref/windows.html)

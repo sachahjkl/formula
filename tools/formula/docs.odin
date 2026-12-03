@@ -1215,6 +1215,20 @@ emit_reverse_refs :: proc(b: ^strings.Builder, label: string, targets: []Ref_Tar
 	strings.write_string(b, "</p>\n")
 }
 
+// Classifies a `library/...` module into its 3 standard library layers:
+// 0 = Freestanding core, 1 = Executable & system formats, 2 = Host OS.
+library_module_layer :: proc(path: string) -> int {
+	name := strings.trim_prefix(path, "library/")
+	switch name {
+	case "elf", "elf_wrapper", "pe", "module_image":
+		return 1
+	case "os", "linux", "windows":
+		return 2
+	case:
+		return 0
+	}
+}
+
 docs_render_ref_index_body :: proc(modules: []Doc_Module) -> (body: string, headings: []Page_Heading) {
 	b := strings.builder_make()
 	strings.write_string(&b, "<h1>Reference</h1>\n")
@@ -1231,20 +1245,39 @@ docs_render_ref_index_body :: proc(modules: []Doc_Module) -> (body: string, head
 	}
 	strings.write_string(&b, "</ul>\n")
 
-	// library/ modules.
-	strings.write_string(&b, "<h2 id=\"library-modules\">Library modules (<code>library/</code>)</h2>\n<ul class=\"note-list\">\n")
-	for mod in modules {
-		if strings.has_prefix(mod.path, "base:") || strings.has_prefix(mod.path, "library/base/") {
-			continue
-		}
-		fmt.sbprintf(&b, "<li><a class=\"note-title\" href=\"./%s.html\">%s</a>", mod.slug, html_escape(mod.path))
-		fmt.sbprintf(&b, "<p class=\"note-desc\">%s</p></li>\n", html_escape(doc_first_sentence(mod.doc)))
+	// library/ modules grouped into 3 clean layers.
+	layer_ids := [3]string{"core-modules", "format-modules", "host-modules"}
+	layer_titles := [3]string{
+		"Freestanding core",
+		"Executable & system formats",
+		"Host OS",
 	}
-	strings.write_string(&b, "</ul>\n")
+	layer_descs := [3]string{
+		"Zero OS imports: works identically in pure <code>#run</code>, Linux, Windows, UEFI, and Modus modules.",
+		"Direct x86-64 binary emitters and wrappers driven from Formula build programs with no external assembler or linker.",
+		"Portable host OS layer (<code>formula:os</code>) and canonical platform ABI bindings.",
+	}
+	for layer in 0 ..< 3 {
+		fmt.sbprintf(&b, "<h2 id=\"%s\">%s</h2>\n<p>%s</p>\n<ul class=\"note-list\">\n", layer_ids[layer], html_escape(layer_titles[layer]), layer_descs[layer])
+		for mod in modules {
+			if strings.has_prefix(mod.path, "base:") || strings.has_prefix(mod.path, "library/base/") {
+				continue
+			}
+			if library_module_layer(mod.path) != layer {
+				continue
+			}
+			label := fmt.tprintf("formula:%s", strings.trim_prefix(mod.path, "library/"))
+			fmt.sbprintf(&b, "<li><a class=\"note-title\" href=\"./%s.html\">%s</a>", mod.slug, html_escape(label))
+			fmt.sbprintf(&b, "<p class=\"note-desc\">%s</p></li>\n", html_escape(doc_first_sentence(mod.doc)))
+		}
+		strings.write_string(&b, "</ul>\n")
+	}
 
-	h := make([dynamic]Page_Heading, 0, 2)
+	h := make([dynamic]Page_Heading, 0, 4)
 	append(&h, Page_Heading{level = 2, id = "base-modules", title = "Built-in modules"})
-	append(&h, Page_Heading{level = 2, id = "library-modules", title = "Library modules"})
+	append(&h, Page_Heading{level = 2, id = "core-modules", title = "Freestanding core"})
+	append(&h, Page_Heading{level = 2, id = "format-modules", title = "Executable & system formats"})
+	append(&h, Page_Heading{level = 2, id = "host-modules", title = "Host OS"})
 	return strings.to_string(b), h[:]
 }
 

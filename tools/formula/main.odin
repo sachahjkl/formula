@@ -11,7 +11,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 
-USAGE :: "usage: formula check | build [--release] | test [--release] | selfhost_test | modus_tests | translate | measure | site | bench [--runs N] [--cycles] [name...] | efi-run"
+USAGE :: "usage: formula check | build [--release] | test [--release] | package | release-changelog <version> <date> | selfhost_test | modus_tests | translate | measure | site | bench [--runs N] [--cycles] [name...] | efi-run"
 
 // The entries of a folder in the order of their names, so each run does the same steps.
 entries_sorted :: proc(folder: string) -> (entries: []os.File_Info, ok: bool) {
@@ -65,9 +65,16 @@ main :: proc() {
 	if command == "bench" {
 		os.exit(bench_main(os.args[2:]) ? 0 : 1)
 	}
+	if command == "release-changelog" {
+		if len(os.args) != 4 {
+			fmt.eprintln(USAGE)
+			os.exit(2)
+		}
+		os.exit(release_changelog(os.args[2], os.args[3]) ? 0 : 1)
+	}
 	release := false
 	for option in os.args[2:] {
-		if option != "--release" || command == "check" || command == "selfhost_test" || command == "modus_tests" || command == "translate" || command == "measure" || command == "site" || command == "efi-run" {
+		if option != "--release" || command == "check" || command == "package" || command == "selfhost_test" || command == "modus_tests" || command == "translate" || command == "measure" || command == "site" || command == "efi-run" {
 			fmt.eprintln(USAGE)
 			os.exit(2)
 		}
@@ -81,6 +88,8 @@ main :: proc() {
 		ok = build(release)
 	case "test":
 		ok = test(release)
+	case "package":
+		ok = package_release()
 	case "selfhost_test":
 		ok = selfhost_test()
 	case "modus_tests":

@@ -1,3 +1,0 @@
-type: Changed
-
-**Modern styled CLI usage, semantic output adapter, single-file `formula test`, and Windows executable icon**. Added a semantic `Output_Style` / `Output_Format` adapter (`plain`, `ANSI`, and Modus-ready structured runs) with automatic terminal detection (`ioctl(TCGETS)` on Linux, `GetConsoleMode` + `ENABLE_VIRTUAL_TERMINAL_PROCESSING` on Windows) and `NO_COLOR` support; redesigned `formula --help` with aligned two-column sections and styled diagnostics; added single-file `formula test <file.fm>` support; and embedded the Formula `f(x)` multi-resolution icon (`src/formula.ico`) and `VS_VERSION_INFO` metadata (`src/formula.rc`) into `formula.exe` on Windows.

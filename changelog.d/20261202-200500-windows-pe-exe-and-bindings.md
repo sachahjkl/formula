@@ -1,3 +1,0 @@
-type: Added
-
-**Standalone Windows PE32+ `.exe` cross-compilation (`formula:pe` and `formula:windows`)**: `formula:pe` now writes native Windows x86-64 executables (`pe.file_windows` and `pe.write_windows`) with `SUBSYSTEM_WINDOWS_CUI` (3) and `SUBSYSTEM_WINDOWS_GUI` (2), a PE32+ `.idata` DLL import section (Data Directories 1 and 12), IAT jump thunks in `.text`, and a position-independent Windows entry stub with zero external linker. Added `formula:windows` with Win32 `kernel32.dll` bindings and wrappers for console I/O, files, virtual memory, monotonic time, sleep, and process control, tested by `examples/windows_system`.

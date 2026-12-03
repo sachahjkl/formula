@@ -1,3 +1,0 @@
-type: Added
-
-**Opt-in `--impure` native `#run` and live compile-time visualiser**. Added `--impure` (`formula build --impure`) to JIT-compile `#run` call graphs to native x86-64 under strict W^X (`RX` code, `R` rodata, `RW` data) with direct `base:compiler` bridging, dynamic Windows DLL import binding, Linux `linux_slots` binding, and `compiler.HOST_OS`, while keeping pure `#run` strictly sandboxed by default. Converted `examples/visualiser/` to run live inside `#run` during compilation (`formula build --impure examples/visualiser`) with `--define TARGET=<path>`, live `R` recompile, slow mode (`SLOW_MS`), and headless verification (`HEADLESS=1`).

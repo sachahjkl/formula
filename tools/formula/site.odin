@@ -628,25 +628,31 @@ site_render_tree :: proc(from_page: string, nav: Site_Nav_Data) -> string {
 	}
 	strings.write_string(&b, "</ul>\n</li>\n")
 
-	// library/ group
-	strings.write_string(&b, "<li>\n<span class=\"tree-group\">library/</span>\n<ul class=\"tree-lines\">\n")
-	for mod in nav.modules {
-		if strings.has_prefix(mod.path, "base:") || strings.has_prefix(mod.path, "library/base/") {
-			continue
+	// library/ groups (3 layers).
+	tree_layer_labels := [3]string{"core", "formats", "host"}
+	for layer in 0 ..< 3 {
+		fmt.sbprintf(&b, "<li>\n<span class=\"tree-group\">formula: (%s)</span>\n<ul class=\"tree-lines\">\n", tree_layer_labels[layer])
+		for mod in nav.modules {
+			if strings.has_prefix(mod.path, "base:") || strings.has_prefix(mod.path, "library/base/") {
+				continue
+			}
+			if library_module_layer(mod.path) != layer {
+				continue
+			}
+			mod_page := fmt.tprintf("ref/%s.html", mod.slug)
+			cur := from_page == mod_page ? ` aria-current="page"` : ""
+			label := strings.trim_prefix(mod.path, "library/")
+			fmt.sbprintf(
+				&b,
+				"<li><a class=\"tree-mono\" href=\"%s\"%s><span>%s</span><span class=\"tree-count\">%d</span></a></li>\n",
+				site_href(from_page, mod_page),
+				cur,
+				html_escape(label),
+				len(mod.declarations),
+			)
 		}
-		mod_page := fmt.tprintf("ref/%s.html", mod.slug)
-		cur := from_page == mod_page ? ` aria-current="page"` : ""
-		label := strings.trim_prefix(mod.path, "library/")
-		fmt.sbprintf(
-			&b,
-			"<li><a class=\"tree-mono\" href=\"%s\"%s><span>%s</span><span class=\"tree-count\">%d</span></a></li>\n",
-			site_href(from_page, mod_page),
-			cur,
-			html_escape(label),
-			len(mod.declarations),
-		)
+		strings.write_string(&b, "</ul>\n</li>\n")
 	}
-	strings.write_string(&b, "</ul>\n</li>\n")
 	strings.write_string(&b, "</ul>\n</li>\n")
 
 	// Notes branch.

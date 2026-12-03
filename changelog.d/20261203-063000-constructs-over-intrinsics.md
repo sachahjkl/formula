@@ -1,3 +1,0 @@
-type: Added
-
-**Constructs over intrinsics (`^volatile T`, `Atomic(T)`, saturating/checked arithmetic, `bit_set` `.first`/`.last`, `#secure`, typed endian `read`/`write`, `#simd` operations and `for #simd`)**. Added volatile pointer types (`^volatile T`, `[^]volatile T`), the prelude `Atomic(T)` record with default sequential memory order and explicit order methods, saturating (`+|`, `-|`, `*|`) and checked (`+?`, `-?`, `*?`) integer operators, `bit_set` `.first` and `.last`, non-elidable `#secure x = {}`, big-endian prelude types (`u16be`..`i64be`) with bounds-checked `read`/`write`, `#simd[N]T` comparisons (`#simd[N]bool`), `select`/`reduce`/`min`/`max`/`bits`, and `for #simd` contract checking (`#reduce`, `#no_vectorize`).

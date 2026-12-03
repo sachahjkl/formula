@@ -20,6 +20,15 @@ $ formula run hello.fm
 - Code that runs at compile time with `#run`.
 - The same output, byte for byte, for the same input.
 
+## Download
+
+Portable x86-64 archives bundle the compiler binary, the complete `library/` standard library, and `examples/` with zero external dependencies:
+
+- **Linux x86-64**: [formula-linux-x64.tar.gz](https://github.com/sachahjkl/formula/releases/latest/download/formula-linux-x64.tar.gz)
+- **Windows x86-64**: [formula-windows-x64.zip](https://github.com/sachahjkl/formula/releases/latest/download/formula-windows-x64.zip)
+- **Nix**: `nix run github:sachahjkl/formula -- --version`
+- **All releases & checksums**: [GitHub Releases](https://github.com/sachahjkl/formula/releases)
+
 ## Build
 
 ```
@@ -30,6 +39,7 @@ odin run tools/formula -- test
 
 ## Documentation
 
+- [Website & Reference](https://formula.modus.systems/)
 - [Guide](docs/README.md)
 - [Design](src/md/README.md)
 - [Roadmap](ROADMAP.md)

@@ -1,3 +1,0 @@
-type: Added
-
-**ELF wrapper Linux syscall imports (`formula:linux`) and ELF symbol tables**: Linux-hosted Formula modules can now import `formula:linux` for files, memory (`mmap`/`munmap`/`mprotect`), monotonic time and sleep, pipes, sockets, polling, `ioctl`/`fcntl`, and process control; `formula:module_image` emits `.Imports` and `.Import_Slots` records and `formula:elf_wrapper` binds them to position-independent Linux x86-64 syscall shims at startup. Both `formula:elf_wrapper` and `formula:elf` now also append ELF64 `.symtab` and `.strtab` sections so `gdb`, `perf`, `nm`, and `readelf` resolve Formula procedure names.

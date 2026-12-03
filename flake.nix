@@ -61,6 +61,73 @@
     # with -Werror refuses; the compiler has no C library, so clang is plain.
     compilerBuildTools = [chibicc pkgs.llvmPackages_18.clang-unwrapped pkgs.binutils-unwrapped];
 
+    # The portable release compiler binary bundled with the complete standard
+    # library (`share/formula/library`) so `nix run github:sachahjkl/formula`
+    # discovers `formula:*` automatically with no environment variables.
+    formulaPackage = pkgs.stdenvNoCC.mkDerivation {
+      pname = "formula";
+      version = "0.1.0";
+      src = pkgs.lib.cleanSource ./.;
+      nativeBuildInputs = [
+        pkgs.llvmPackages_18.clang-unwrapped
+        pkgs.binutils-unwrapped
+      ];
+      buildPhase = ''
+        runHook preBuild
+        clang -std=c11 -ffreestanding -fno-builtin -nostdinc -fno-stack-protector \
+          -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Isrc -c -o formula.o src/formula.c
+        as -o system_linux.o src/system_linux.s
+        ld -static -nostdlib -e _start -o formula formula.o system_linux.o
+        runHook postBuild
+      '';
+      installPhase = ''
+        runHook preInstall
+        mkdir -p $out/bin $out/share/formula/library $out/share/formula/examples $out/share/doc/formula
+        cp formula $out/bin/formula
+        chmod 0755 $out/bin/formula
+        cp -r library/. $out/share/formula/library/
+        for ex in assert bounds commands efi_hello hello linux_system stdlib_os visualiser windows_system; do
+          cp -r "examples/$ex" "$out/share/formula/examples/$ex"
+          rm -rf "$out/share/formula/examples/$ex/build"
+        done
+        cp README.md LICENSE $out/share/doc/formula/
+        runHook postInstall
+      '';
+      doInstallCheck = true;
+      installCheckPhase = ''
+        runHook preInstallCheck
+        unset FORMULA_ROOT
+        cd "$TMPDIR"
+        test "$($out/bin/formula --version)" = "formula 0.1.0"
+        cat > "$TMPDIR/nix_smoke.fm" <<'EOF'
+        module nix_smoke
+
+        import "formula:memory"
+        import "formula:path"
+        import "formula:time"
+
+        // run: check_pkg() == 1
+        check_pkg :: proc() -> int {
+          backing: [512]u8
+          arena := memory.arena_make(backing[:])
+          joined, ok := path.join(&arena, "a/b", "main.fm")
+          if !ok || joined != "a/b/main.fm" do return 0
+          if time.to_milliseconds(time.SECOND) != 1000 do return 0
+          return 1
+        }
+        EOF
+        $out/bin/formula test "$TMPDIR/nix_smoke.fm"
+        runHook postInstallCheck
+      '';
+      meta = {
+        description = "A low-level, data-oriented programming language";
+        homepage = "https://formula.modus.systems/";
+        license = pkgs.lib.licenses.mit;
+        mainProgram = "formula";
+        platforms = ["x86_64-linux"];
+      };
+    };
+
     # The C hooks come with the first source of the compiler (ROADMAP.md).
     preCommitCheck = inputs.git-hooks.lib.${system}.run {
       package = pkgs.prek;
@@ -87,6 +154,17 @@
       inherit (preCommitCheck) shellHook;
     };
   in {
+    packages.${system} = {
+      default = formulaPackage;
+      formula = formulaPackage;
+    };
+
+    apps.${system}.default = {
+      type = "app";
+      program = "${formulaPackage}/bin/formula";
+      inherit (formulaPackage) meta;
+    };
+
     checks.${system} = {
       pre-commit = preCommitCheck;
       # The copy of the reader of the pins is the reader of the pinned modus,
