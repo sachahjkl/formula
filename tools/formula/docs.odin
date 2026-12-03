@@ -1613,13 +1613,22 @@ docs_verify :: proc() -> bool {
 	// 3. Build the full static site (syntax highlighting + reference pages + internal link check).
 	site() or_return
 	// Verify glossary <abbr> tooltips were rendered into generated reference HTML.
-	handles_html, h_err := os.read_entire_file("build/site/reference/handles.html", context.allocator)
+	handles_html, h_err := os.read_entire_file("build/site/ref/handles.html", context.allocator)
 	if h_err != nil {
-		fmt.eprintfln("formula: cannot read generated reference/handles.html: %v", h_err)
+		fmt.eprintfln("formula: cannot read generated ref/handles.html: %v", h_err)
 		return false
 	}
-	if !strings.contains(string(handles_html), ">ABA-safe</abbr>") || !strings.contains(string(handles_html), ">ZII</abbr>") {
-		fmt.eprintln("formula: expected <abbr> tooltips for ABA-safe and ZII in build/site/reference/handles.html")
+	if !strings.contains(string(handles_html), ">ABA-safe</abbr>") {
+		fmt.eprintln("formula: expected <abbr> tooltip for ABA-safe in build/site/ref/handles.html")
+		return false
+	}
+	random_html, r_err := os.read_entire_file("build/site/ref/random.html", context.allocator)
+	if r_err != nil {
+		fmt.eprintfln("formula: cannot read generated ref/random.html: %v", r_err)
+		return false
+	}
+	if !strings.contains(string(random_html), ">ZII</abbr>") {
+		fmt.eprintln("formula: expected <abbr> tooltip for ZII in build/site/ref/random.html")
 		return false
 	}
 	return true
