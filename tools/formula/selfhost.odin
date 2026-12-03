@@ -310,7 +310,7 @@ selfhost_test :: proc() -> bool {
 			source:          string,
 			expected_stdout: string,
 		}
-		positives := [17]Positive_Test{
+		positives := [18]Positive_Test{
 			{"arithmetic", "selfhost/tests/arithmetic.fm", ""},
 			{"features", "selfhost/tests/features.fm", ""},
 			{"stdlib_blake3", "selfhost/tests/stdlib_blake3.fm", "selfhost blake3 ok (crc=0xCBF43926)\n"},
@@ -328,6 +328,7 @@ selfhost_test :: proc() -> bool {
 			{"stdlib_modern", "selfhost/tests/stdlib_modern.fm", ""},
 			{"metaprog_insert_code", "selfhost/tests/metaprog_insert_code.fm", ""},
 			{"regalloc_loops", "selfhost/tests/regalloc_loops.fm", ""},
+			{"modus_module_parity", "selfhost/tests/modus_module_parity.fm", ""},
 		}
 		for pt in positives {
 			out_bin := fmt.tprintf("build/selfhost/tests/%s", pt.name)
@@ -395,8 +396,55 @@ selfhost_test :: proc() -> bool {
 		}
 		selfhost_pe32plus_check(pe_bytes_a) or_return
 
+		// 8. Compile and run `tools/formula_fm` directly with `stage2` (zero C compiler).
+		fm_bin := "build/selfhost/formula_fm_stage2"
+		fm_b_state, fm_b_out := command_to_file({"build/selfhost/stage2", "build", "tools/formula_fm/main.fm", "-o", fm_bin}, "build/selfhost/formula_fm_stage2-build.log") or_return
+		if fm_b_state.exit_code != 0 {
+			fmt.eprintfln("formula: stage2 failed to compile tools/formula_fm/main.fm:\n%s", string(fm_b_out))
+			return false
+		}
+		fm_bytes, fm_err := os.read_entire_file(fm_bin, context.allocator)
+		if fm_err != nil || len(fm_bytes) < 64 || fm_bytes[0] != 0x7F || fm_bytes[1] != 'E' || fm_bytes[2] != 'L' || fm_bytes[3] != 'F' {
+			fmt.eprintln("formula: stage2 formula_fm_stage2 output is missing or not ELF64")
+			return false
+		}
+		fm_chk_state, fm_chk_out := command_to_file({fm_bin, "check"}, "build/selfhost/formula_fm_stage2-check.log") or_return
+		fm_chk_text := string(fm_chk_out)
+		if fm_chk_state.exit_code != 0 || !strings.has_prefix(fm_chk_text, "check ok (") || !strings.contains(fm_chk_text, "CHANGELOG.md, ROADMAP.md)\n") {
+			fmt.eprintfln("formula: formula_fm_stage2 check failed (exit=%d): %q", fm_chk_state.exit_code, fm_chk_text)
+			return false
+		}
+		fm_mod_state, fm_mod_out := command_to_file({fm_bin, "modules"}, "build/selfhost/formula_fm_stage2-modules.log") or_return
+		fm_mod_text := string(fm_mod_out)
+		if fm_mod_state.exit_code != 0 {
+			fmt.eprintfln("formula: formula_fm_stage2 modules failed (exit=%d): %q", fm_mod_state.exit_code, fm_mod_text)
+			return false
+		}
+		mod_lines := strings.split_lines(strings.trim_right(fm_mod_text, "\r\n"))
+		if len(mod_lines) < 20 {
+			fmt.eprintfln("formula: formula_fm_stage2 modules returned too few modules (%d)", len(mod_lines))
+			return false
+		}
+		prev_mod := ""
+		has_format, has_os, has_sync := false, false, false
+		for line in mod_lines {
+			if !strings.has_prefix(line, "formula:") || (len(prev_mod) > 0 && line <= prev_mod) {
+				fmt.eprintfln("formula: formula_fm_stage2 modules output is not sorted formula:* list (got %q after %q)", line, prev_mod)
+				return false
+			}
+			if line == "formula:format" do has_format = true
+			if line == "formula:os" do has_os = true
+			if line == "formula:sync" do has_sync = true
+			prev_mod = line
+		}
+		if !has_format || !has_os || !has_sync {
+			fmt.eprintln("formula: formula_fm_stage2 modules output is missing expected core modules")
+			return false
+		}
+
 		fmt.printfln("selfhost: FIXED POINT VERIFIED (stage2 == stage3, %d bytes, sha256=%s)", len(s2_bytes), sha256_hex(s2_bytes))
 		fmt.printfln("selfhost: PE32+ VERIFIED (%d bytes, sha256=%s, kernel32.dll/ExitProcess)", len(pe_bytes_a), sha256_hex(pe_bytes_a))
+		fmt.printfln("selfhost: formula_fm_stage2 VERIFIED (%d bytes, %s, %d stdlib modules)", len(fm_bytes), strings.trim_space(fm_chk_text), len(mod_lines))
 		fmt.printfln("selfhost: stage1=%dB (clang==chibicc), stage1->stage2=%.1fms, stage2->stage3=%.1fms, %d positive + %d negative tests passed",
 			len(stage1_files[.Clang]), d_s1_s2, d_s2_s3, len(positives), len(negatives))
 		return true
