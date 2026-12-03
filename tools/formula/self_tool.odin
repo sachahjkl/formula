@@ -7,7 +7,8 @@ import "core:strings"
 // Compiles the pure-Formula project tool (`tools/formula_fm/`) into `build/formula_fm`
 // (Linux ELF64) and `build/formula_fm.exe` (Windows PE32+), verifies dual-compiler
 // determinism on Linux, PE32+ header integrity, positive `check`/`modules`/`docs`/
-// `test`/`build`/`help` execution, and negative diagnostics on malformed repository files.
+// `site`/`test`/`build`/`help` execution, and negative diagnostics on malformed
+// repository files.
 self_tool :: proc() -> bool {
 	if !os.exists(compiler_path_for("clang")) {
 		sources := sources_collect() or_return
@@ -197,6 +198,75 @@ self_tool :: proc() -> bool {
 		return false
 	}
 
+	// 4e. Execute `site . build/formula_fm_site` via formula_fm and verify generated
+	// static reference site, categorized indices, stylesheet copy, inline proc_group
+	// overloads with preserved member anchors, and right-hand outline badges.
+	site_out_dir := "build/formula_fm_site"
+	if os.exists(site_out_dir) {
+		_ = os.remove_all(site_out_dir)
+	}
+	site_st, site_out := command_to_file({host_bin, "site", ".", site_out_dir}, "build/self_tool/site.log") or_return
+	site_summary := strings.trim_space(string(site_out))
+	if site_st.exit_code != 0 || !strings.contains(site_summary, "site ok:") {
+		fmt.eprintfln("formula: %s site . %s failed (exit %d):\n%s", host_bin, site_out_dir, site_st.exit_code, site_summary)
+		return false
+	}
+
+	if !os.exists("build/formula_fm_site/style.css") {
+		fmt.eprintln("formula: build/formula_fm_site/style.css missing after formula_fm site")
+		return false
+	}
+
+	root_idx_bytes, root_idx_err := os.read_entire_file("build/formula_fm_site/index.html", context.allocator)
+	if root_idx_err != nil {
+		fmt.eprintfln("formula: build/formula_fm_site/index.html missing: %v", root_idx_err)
+		return false
+	}
+	root_idx_text := string(root_idx_bytes)
+	if !strings.contains(root_idx_text, "Freestanding core") ||
+	   !strings.contains(root_idx_text, "Executable &amp; system formats") ||
+	   !strings.contains(root_idx_text, "Host OS") ||
+	   !strings.contains(root_idx_text, "ref/utf8.html") ||
+	   !strings.contains(root_idx_text, "ref/format.html") {
+		fmt.eprintln("formula: build/formula_fm_site/index.html missing expected sections or module links")
+		return false
+	}
+
+	ref_idx_bytes, ref_idx_err := os.read_entire_file("build/formula_fm_site/ref/index.html", context.allocator)
+	if ref_idx_err != nil {
+		fmt.eprintfln("formula: build/formula_fm_site/ref/index.html missing: %v", ref_idx_err)
+		return false
+	}
+	ref_idx_text := string(ref_idx_bytes)
+	if !strings.contains(ref_idx_text, "utf8.html") ||
+	   !strings.contains(ref_idx_text, "format.html") ||
+	   !strings.contains(ref_idx_text, "sync.html") ||
+	   !strings.contains(ref_idx_text, "threads.html") ||
+	   !strings.contains(ref_idx_text, "Freestanding core") ||
+	   !strings.contains(ref_idx_text, "Executable &amp; system formats") ||
+	   !strings.contains(ref_idx_text, "Host OS") {
+		fmt.eprintln("formula: build/formula_fm_site/ref/index.html missing expected module links or categories")
+		return false
+	}
+
+	utf8_site_bytes, utf8_site_err := os.read_entire_file("build/formula_fm_site/ref/utf8.html", context.allocator)
+	if utf8_site_err != nil {
+		fmt.eprintfln("formula: build/formula_fm_site/ref/utf8.html missing: %v", utf8_site_err)
+		return false
+	}
+	utf8_site_text := string(utf8_site_bytes)
+	if !strings.contains(utf8_site_text, `id="is_ascii"`) ||
+	   !strings.contains(utf8_site_text, `id="is_ascii_bytes"`) ||
+	   !strings.contains(utf8_site_text, `id="is_ascii_string"`) ||
+	   !strings.contains(utf8_site_text, "overload-list") ||
+	   !strings.contains(utf8_site_text, "On this page") ||
+	   !strings.contains(utf8_site_text, "outline-count") ||
+	   strings.contains(utf8_site_text, `<section class="decl" id="is_ascii_bytes">`) ||
+	   strings.contains(utf8_site_text, `<section class="decl" id="is_ascii_string">`) {
+		fmt.eprintln("formula: build/formula_fm_site/ref/utf8.html missing inline proc_group overloads, anchors, or outline")
+		return false
+	}
+
 	// 5. Negative check: verify malformed repository triggers exit 1 and clear diagnostics.
 	bad_root := "build/self_tool/bad_repo"
 	bad_fragments := fmt.tprintf("%s/changelog.d", bad_root)
@@ -233,6 +303,6 @@ self_tool :: proc() -> bool {
 		return false
 	}
 
-	fmt.printfln("self_tool: %s verified (%s)", host_bin, strings.trim_space(string(check_out)))
+	fmt.printfln("self_tool: %s verified (%s; %s)", host_bin, strings.trim_space(string(check_out)), site_summary)
 	return true
 }
