@@ -1,0 +1,763 @@
+module stdlib_image_glob_log
+
+// Exhaustive compile-time (#run) and runtime tests for Layer 1 freestanding
+// modules `formula:image` (PNG, QOI, PPM, BMP), `formula:glob` (linear-time
+// plain + path + case-insensitive glob matching), and `formula:log`
+// (context-scoped structured leveled logging).
+
+import "formula:format"
+import "formula:glob"
+import "formula:hash"
+import "formula:image"
+import "formula:log"
+import "formula:memory"
+
+// ============================================================================
+// Helper: Build Synthetic PNGs (custom filter / color type / split IDAT / BTYPE)
+// ============================================================================
+
+write_u32_be :: proc "contextless" (destination: []u8, offset: int, value: u32) {
+	destination[offset] = u8((value >> 24) & 0xFF)
+	destination[offset + 1] = u8((value >> 16) & 0xFF)
+	destination[offset + 2] = u8((value >> 8) & 0xFF)
+	destination[offset + 3] = u8(value & 0xFF)
+}
+
+write_u16_le :: proc "contextless" (destination: []u8, offset: int, value: u16) {
+	destination[offset] = u8(value & 0xFF)
+	destination[offset + 1] = u8((value >> 8) & 0xFF)
+}
+
+compute_adler32 :: proc "contextless" (data: []u8) -> u32 {
+	low := u32(1)
+	high := u32(0)
+	for byte_value in data {
+		low = (low + u32(byte_value)) % 65521
+		high = (high + low) % 65521
+	}
+	return (high << 16) | low
+}
+
+append_png_chunk :: proc "contextless" (
+	output:   []u8,
+	position: ^int,
+	type_a:   u8,
+	type_b:   u8,
+	type_c:   u8,
+	type_d:   u8,
+	payload:  []u8,
+) {
+	write_u32_be(output, position^, u32(len(payload)))
+	type_offset := position^ + 4
+	output[type_offset] = type_a
+	output[type_offset + 1] = type_b
+	output[type_offset + 2] = type_c
+	output[type_offset + 3] = type_d
+	if len(payload) > 0 {
+		_ = memory.bytes_copy(output[type_offset + 4 : type_offset + 4 + len(payload)], payload)
+	}
+	crc := hash.crc32_bytes(output[type_offset : type_offset + 4 + len(payload)], 0)
+	write_u32_be(output, type_offset + 4 + len(payload), crc)
+	position^ += 12 + len(payload)
+}
+
+paeth_predict :: proc "contextless" (left: u8, above: u8, upper_left: u8) -> u8 {
+	a := int(left)
+	b := int(above)
+	c := int(upper_left)
+	p := a + b - c
+	da := p - a
+	if da < 0 do da = -da
+	db := p - b
+	if db < 0 do db = -db
+	dc := p - c
+	if dc < 0 do dc = -dc
+	if da <= db && da <= dc do return left
+	if db <= dc do return above
+	return upper_left
+}
+
+// Builds a valid stored-zlib PNG with explicit color_type, explicit filter_type,
+// optional ancillary chunk, and optional splitting of IDAT into `idat_splits` chunks.
+build_synthetic_png :: proc "contextless" (
+	arena:       ^memory.Arena,
+	width:       int,
+	height:      int,
+	color_type:  u8,
+	channels:    int,
+	raw_rows:    []u8,
+	filter_type: u8,
+	idat_splits: int,
+	add_text:    bool,
+) -> []u8 {
+	row_bytes := width * channels
+	filtered_len := height * (1 + row_bytes)
+	filtered, ok_f := memory.arena_allocate_bytes(arena, filtered_len, 1)
+	if !ok_f do return nil
+
+	for row in 0 ..< height {
+		base := row * (1 + row_bytes)
+		filtered[base] = filter_type
+		for index in 0 ..< row_bytes {
+			raw := raw_rows[row * row_bytes + index]
+			left := u8(0)
+			if index >= channels do left = raw_rows[row * row_bytes + index - channels]
+			above := u8(0)
+			if row > 0 do above = raw_rows[(row - 1) * row_bytes + index]
+			upper_left := u8(0)
+			if row > 0 && index >= channels do upper_left = raw_rows[(row - 1) * row_bytes + index - channels]
+
+			predictor := u8(0)
+			switch filter_type {
+			case 0: predictor = 0
+			case 1: predictor = left
+			case 2: predictor = above
+			case 3: predictor = u8((int(left) + int(above)) >> 1)
+			case 4: predictor = paeth_predict(left, above, upper_left)
+			}
+			filtered[base + 1 + index] = raw - predictor
+		}
+	}
+
+	// Stored Zlib stream: 2 header + 5 stored block header + filtered + 4 Adler-32.
+	zlib_len := 2 + 5 + filtered_len + 4
+	zlib_bytes, ok_z := memory.arena_allocate_bytes(arena, zlib_len, 1)
+	if !ok_z do return nil
+	zlib_bytes[0] = 0x78
+	zlib_bytes[1] = 0x01
+	zlib_bytes[2] = 0x01
+	write_u16_le(zlib_bytes, 3, u16(filtered_len))
+	write_u16_le(zlib_bytes, 5, ~u16(filtered_len))
+	_ = memory.bytes_copy(zlib_bytes[7 : 7 + filtered_len], filtered)
+	write_u32_be(zlib_bytes, 7 + filtered_len, compute_adler32(filtered))
+
+	output, ok_o := memory.arena_allocate_bytes(arena, 8 + 25 + 64 + zlib_len + idat_splits * 12 + 12, 1)
+	if !ok_o do return nil
+	sig := [8]u8{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}
+	_ = memory.bytes_copy(output[:8], sig[:])
+	position := 8
+
+	ihdr: [13]u8
+	write_u32_be(ihdr[:], 0, u32(width))
+	write_u32_be(ihdr[:], 4, u32(height))
+	ihdr[8] = 8
+	ihdr[9] = color_type
+	append_png_chunk(output, &position, 'I', 'H', 'D', 'R', ihdr[:])
+
+	if add_text {
+		note := transmute([]u8)string("Comment\x00formula")
+		append_png_chunk(output, &position, 't', 'E', 'X', 't', note)
+	}
+
+	splits := idat_splits
+	if splits < 1 do splits = 1
+	offset := 0
+	for part in 0 ..< splits {
+		remaining := zlib_len - offset
+		take := remaining
+		if part + 1 < splits {
+			take = remaining / (splits - part)
+		}
+		append_png_chunk(output, &position, 'I', 'D', 'A', 'T', zlib_bytes[offset : offset + take])
+		offset += take
+	}
+
+	append_png_chunk(output, &position, 'I', 'E', 'N', 'D', nil)
+	return output[:position]
+}
+
+// ============================================================================
+// 1. PNG Tests
+// ============================================================================
+
+// run: test_png_roundtrips() == 1
+test_png_roundtrips :: proc() -> int {
+	backing: [262144]u8
+	arena := memory.arena_make(backing[:])
+
+	// 1x1 edge case.
+	one, err_one := image.image_make(&arena, 1, 1)
+	if err_one != .None do return 0
+	if !image.image_pixel_set(&one, 0, 0, 12, 34, 56, 78) do return 0
+	png_one, enc_one := image.png_encode(&arena, one)
+	if enc_one != .None do return 0
+	hdr_one, hdr_err := image.png_decode_header(png_one)
+	if hdr_err != .None || hdr_one.width != 1 || hdr_one.height != 1 || hdr_one.channels != 4 || hdr_one.bit_depth != 8 do return 0
+	dec_one, dec_one_err := image.png_decode(&arena, png_one)
+	if dec_one_err != .None || !memory.bytes_equal(dec_one.pixels, one.pixels) do return 0
+
+	// Solid 16x16 image.
+	solid, err_s := image.image_make(&arena, 16, 16)
+	if err_s != .None do return 0
+	for y in 0 ..< 16 {
+		for x in 0 ..< 16 {
+			_ = image.image_pixel_set(&solid, x, y, 42, 120, 210, 255)
+		}
+	}
+	png_solid, enc_s := image.png_encode(&arena, solid)
+	if enc_s != .None do return 0
+	// Highly compressible solid image should shrink well below raw 1024 bytes.
+	if len(png_solid) >= 256 do return 0
+	dec_solid, dec_s := image.png_decode(&arena, png_solid)
+	if dec_s != .None || !memory.bytes_equal(dec_solid.pixels, solid.pixels) do return 0
+
+	// Smooth gradient + alpha transparency (odd dimensions 17x13).
+	grad, err_g := image.image_make(&arena, 17, 13)
+	if err_g != .None do return 0
+	for y in 0 ..< 13 {
+		for x in 0 ..< 17 {
+			_ = image.image_pixel_set(&grad, x, y, u8(x * 15), u8(y * 19), u8((x + y) * 8), u8((x * 7 + y * 13) & 255))
+		}
+	}
+	png_grad, enc_g := image.png_encode(&arena, grad)
+	if enc_g != .None do return 0
+	dec_grad, dec_g := image.png_decode(&arena, png_grad)
+	if dec_g != .None || dec_grad.width != 17 || dec_grad.height != 13 || !memory.bytes_equal(dec_grad.pixels, grad.pixels) do return 0
+
+	// Checkerboard 16x16.
+	check, err_c := image.image_make(&arena, 16, 16)
+	if err_c != .None do return 0
+	for y in 0 ..< 16 {
+		for x in 0 ..< 16 {
+			if ((x + y) & 1) == 0 {
+				_ = image.image_pixel_set(&check, x, y, 255, 255, 255, 255)
+			} else {
+				_ = image.image_pixel_set(&check, x, y, 16, 24, 32, 128)
+			}
+		}
+	}
+	png_check, enc_c := image.png_encode(&arena, check)
+	if enc_c != .None do return 0
+	dec_check, dec_c := image.png_decode(&arena, png_check)
+	if dec_c != .None || !memory.bytes_equal(dec_check.pixels, check.pixels) do return 0
+
+	// Pseudo-random incompressible noise 16x16 (verifies stored-block fallback and exactness).
+	noise, err_n := image.image_make(&arena, 16, 16)
+	if err_n != .None do return 0
+	state := u32(0xCAFEBABE)
+	for index in 0 ..< len(noise.pixels) {
+		state = state * 1664525 + 1013904223
+		noise.pixels[index] = u8(state >> 24)
+	}
+	png_noise, enc_n := image.png_encode(&arena, noise)
+	if enc_n != .None do return 0
+	dec_noise, dec_n := image.png_decode(&arena, png_noise)
+	if dec_n != .None || !memory.bytes_equal(dec_noise.pixels, noise.pixels) do return 0
+
+	return 1
+}
+
+// run: test_png_filters_color_types_and_chunks() == 1
+test_png_filters_color_types_and_chunks :: proc() -> int {
+	backing: [131072]u8
+	arena := memory.arena_make(backing[:])
+
+	// Test every single PNG scanline filter (0=None, 1=Sub, 2=Up, 3=Average, 4=Paeth)
+	// on an 8x6 RGBA image with varying values and wrap-arounds.
+	rgba_raw: [8 * 6 * 4]u8
+	for y in 0 ..< 6 {
+		for x in 0 ..< 8 {
+			off := (y * 8 + x) * 4
+			rgba_raw[off] = u8((x * 37 + y * 53) & 255)
+			rgba_raw[off + 1] = u8((255 - x * 29 + y * 17) & 255)
+			rgba_raw[off + 2] = u8((x * y * 11 + 19) & 255)
+			rgba_raw[off + 3] = u8((x * 31 + y * 41) & 255)
+		}
+	}
+	for filter_type in u8(0) ..= u8(4) {
+		mark := memory.arena_mark(&arena)
+		png_bytes := build_synthetic_png(&arena, 8, 6, 6, 4, rgba_raw[:], filter_type, 3, true)
+		if len(png_bytes) == 0 do return 0
+		decoded, dec_err := image.png_decode(&arena, png_bytes)
+		if dec_err != .None || decoded.width != 8 || decoded.height != 6 do return 0
+		if !memory.bytes_equal(decoded.pixels, rgba_raw[:]) do return 0
+		memory.arena_reset(&arena, mark)
+	}
+
+	// Color type 0: 8-bit Grayscale (4x3).
+	gray_raw := [12]u8{0, 50, 100, 150, 200, 255, 17, 34, 68, 136, 170, 221}
+	png_gray := build_synthetic_png(&arena, 4, 3, 0, 1, gray_raw[:], 4, 2, false)
+	hdr_g, hdr_g_err := image.png_decode_header(png_gray)
+	if hdr_g_err != .None || hdr_g.channels != 1 do return 0
+	dec_gray, dec_g_err := image.png_decode(&arena, png_gray)
+	if dec_g_err != .None do return 0
+	for index in 0 ..< 12 {
+		g := gray_raw[index]
+		off := index * 4
+		if dec_gray.pixels[off] != g || dec_gray.pixels[off + 1] != g || dec_gray.pixels[off + 2] != g || dec_gray.pixels[off + 3] != 255 {
+			return 0
+		}
+	}
+
+	// Color type 2: 8-bit RGB (3x2).
+	rgb_raw := [18]u8{10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 255, 0, 128}
+	png_rgb := build_synthetic_png(&arena, 3, 2, 2, 3, rgb_raw[:], 1, 1, false)
+	hdr_rgb, hdr_rgb_err := image.png_decode_header(png_rgb)
+	if hdr_rgb_err != .None || hdr_rgb.channels != 3 do return 0
+	dec_rgb, dec_rgb_err := image.png_decode(&arena, png_rgb)
+	if dec_rgb_err != .None do return 0
+	for index in 0 ..< 6 {
+		if dec_rgb.pixels[index * 4] != rgb_raw[index * 3] do return 0
+		if dec_rgb.pixels[index * 4 + 1] != rgb_raw[index * 3 + 1] do return 0
+		if dec_rgb.pixels[index * 4 + 2] != rgb_raw[index * 3 + 2] do return 0
+		if dec_rgb.pixels[index * 4 + 3] != 255 do return 0
+	}
+
+	// Color type 4: 8-bit Grayscale + Alpha (3x2).
+	ga_raw := [12]u8{10, 255, 50, 128, 90, 0, 140, 64, 200, 200, 255, 1}
+	png_ga := build_synthetic_png(&arena, 3, 2, 4, 2, ga_raw[:], 3, 2, false)
+	hdr_ga, hdr_ga_err := image.png_decode_header(png_ga)
+	if hdr_ga_err != .None || hdr_ga.channels != 2 do return 0
+	dec_ga, dec_ga_err := image.png_decode(&arena, png_ga)
+	if dec_ga_err != .None do return 0
+	for index in 0 ..< 6 {
+		g := ga_raw[index * 2]
+		a := ga_raw[index * 2 + 1]
+		off := index * 4
+		if dec_ga.pixels[off] != g || dec_ga.pixels[off + 1] != g || dec_ga.pixels[off + 2] != g || dec_ga.pixels[off + 3] != a {
+			return 0
+		}
+	}
+
+	// Dynamic Huffman (BTYPE=2) Zlib stream inside a 16x4 grayscale PNG.
+	dyn_zlib := [37]u8{
+		0x78, 0x01, 0x05, 0xC1, 0x01, 0x01, 0x00, 0x00, 0x08, 0x02, 0xA0, 0xFE, 0x2F, 0x43, 0x3D, 0x15,
+		0x9C, 0xD0, 0x21, 0x74, 0x9C, 0x0E, 0xA1, 0x43, 0x1C, 0x42, 0x87, 0xD0, 0x5D, 0xE8, 0x10, 0x3A,
+		0x3C, 0xAA, 0xEE, 0x32, 0x31,
+	}
+	dyn_png: [128]u8
+	sig := [8]u8{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}
+	_ = memory.bytes_copy(dyn_png[:8], sig[:])
+	dyn_pos := 8
+	dyn_ihdr: [13]u8
+	write_u32_be(dyn_ihdr[:], 0, 16)
+	write_u32_be(dyn_ihdr[:], 4, 4)
+	dyn_ihdr[8] = 8
+	dyn_ihdr[9] = 0
+	append_png_chunk(dyn_png[:], &dyn_pos, 'I', 'H', 'D', 'R', dyn_ihdr[:])
+	append_png_chunk(dyn_png[:], &dyn_pos, 'I', 'D', 'A', 'T', dyn_zlib[:])
+	append_png_chunk(dyn_png[:], &dyn_pos, 'I', 'E', 'N', 'D', nil)
+	dec_dyn, dec_dyn_err := image.png_decode(&arena, dyn_png[:dyn_pos])
+	if dec_dyn_err != .None || dec_dyn.width != 16 || dec_dyn.height != 4 do return 0
+	palette := [8]u8{200, 200, 200, 201, 202, 200, 200, 203}
+	for y in 0 ..< 4 {
+		for x in 0 ..< 16 {
+			expected_gray := palette[(x * 3 + y) % 8]
+			off := (y * 16 + x) * 4
+			if dec_dyn.pixels[off] != expected_gray || dec_dyn.pixels[off + 1] != expected_gray || dec_dyn.pixels[off + 2] != expected_gray || dec_dyn.pixels[off + 3] != 255 {
+				return 0
+			}
+		}
+	}
+
+	return 1
+}
+
+// run: test_png_hostile_and_corruption() == 1
+test_png_hostile_and_corruption :: proc() -> int {
+	backing: [65536]u8
+	arena := memory.arena_make(backing[:])
+
+	source, err_m := image.image_make(&arena, 4, 4)
+	if err_m != .None do return 0
+	for index in 0 ..< len(source.pixels) do source.pixels[index] = u8(index * 7)
+	valid_png, err_e := image.png_encode(&arena, source)
+	if err_e != .None do return 0
+
+	// Bad signature.
+	bad_sig, ok_bs := memory.arena_clone_bytes(&arena, valid_png)
+	if !ok_bs do return 0
+	bad_sig[0] = 0x00
+	if _, err := image.png_decode(&arena, bad_sig); err != .Invalid_Signature do return 0
+
+	// Flip a bit in IHDR payload -> CRC mismatch.
+	bad_ihdr, ok_bi := memory.arena_clone_bytes(&arena, valid_png)
+	if !ok_bi do return 0
+	bad_ihdr[20] ~= 0x01
+	if _, err := image.png_decode(&arena, bad_ihdr); err != .Invalid_Checksum do return 0
+
+	// Flip a bit in IDAT payload -> CRC mismatch.
+	bad_idat, ok_bd := memory.arena_clone_bytes(&arena, valid_png)
+	if !ok_bd do return 0
+	bad_idat[8 + 25 + 10] ~= 0x80
+	if _, err := image.png_decode(&arena, bad_idat); err != .Invalid_Checksum do return 0
+
+	// Flip a bit in IEND CRC -> CRC mismatch.
+	bad_iend, ok_be := memory.arena_clone_bytes(&arena, valid_png)
+	if !ok_be do return 0
+	bad_iend[len(bad_iend) - 1] ~= 0x01
+	if _, err := image.png_decode(&arena, bad_iend); err != .Invalid_Checksum do return 0
+
+	// Truncation at various prefixes must never panic and must return an error.
+	cuts := [9]int{0, 1, 7, 8, 12, 32, 40, len(valid_png) / 2, len(valid_png) - 1}
+	for cut in cuts {
+		if cut < len(valid_png) {
+			if _, err := image.png_decode(&arena, valid_png[:cut]); err == .None do return 0
+		}
+	}
+
+	// Hostile overflow dimensions (65536 x 65536 -> 16 GiB) with valid IHDR CRC.
+	hostile: [8 + 25 + 12]u8
+	sig := [8]u8{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}
+	_ = memory.bytes_copy(hostile[:8], sig[:])
+	pos := 8
+	ihdr: [13]u8
+	write_u32_be(ihdr[:], 0, 65536)
+	write_u32_be(ihdr[:], 4, 65536)
+	ihdr[8] = 8
+	ihdr[9] = 6
+	append_png_chunk(hostile[:], &pos, 'I', 'H', 'D', 'R', ihdr[:])
+	append_png_chunk(hostile[:], &pos, 'I', 'E', 'N', 'D', nil)
+	if _, err := image.png_decode(&arena, hostile[:pos]); err != .Invalid_Dimensions do return 0
+
+	// Unsupported interlace method (Adam7 = 1) with valid IHDR CRC.
+	interlaced: [8 + 25 + 12]u8
+	_ = memory.bytes_copy(interlaced[:8], sig[:])
+	pos = 8
+	ihdr_adam7: [13]u8
+	write_u32_be(ihdr_adam7[:], 0, 4)
+	write_u32_be(ihdr_adam7[:], 4, 4)
+	ihdr_adam7[8] = 8
+	ihdr_adam7[9] = 6
+	ihdr_adam7[12] = 1
+	append_png_chunk(interlaced[:], &pos, 'I', 'H', 'D', 'R', ihdr_adam7[:])
+	append_png_chunk(interlaced[:], &pos, 'I', 'E', 'N', 'D', nil)
+	if _, err := image.png_decode(&arena, interlaced[:pos]); err != .Unsupported_Format do return 0
+
+	return 1
+}
+
+// ============================================================================
+// 2. QOI Tests
+// ============================================================================
+
+// run: test_qoi_roundtrips_and_hostile() == 1
+test_qoi_roundtrips_and_hostile :: proc() -> int {
+	backing: [262144]u8
+	arena := memory.arena_make(backing[:])
+
+	// Exercise all QOI opcodes in one carefully crafted RGBA image:
+	// - RUN > 62 identical pixels (tests 62-pixel chunk splitting)
+	// - DIFF (including 0 <-> 255 wrap-around!)
+	// - LUMA (medium delta_green and luma_red/blue)
+	// - INDEX (repeating earlier palette colors)
+	// - RGB (large RGB jump with same alpha)
+	// - RGBA (alpha change)
+	img, err_m := image.image_make(&arena, 16, 12) // 192 pixels
+	if err_m != .None do return 0
+	// First 70 pixels identical -> RUN(62) + RUN(8)
+	for i in 0 ..< 70 {
+		_ = image.image_pixel_set(&img, i % 16, i / 16, 10, 20, 30, 255)
+	}
+	// DIFF steps including wrap around 0 -> 255 -> 0
+	_ = image.image_pixel_set(&img, 70 % 16, 70 / 16, 11, 19, 31, 255)
+	_ = image.image_pixel_set(&img, 71 % 16, 71 / 16, 0, 0, 0, 255)
+	_ = image.image_pixel_set(&img, 72 % 16, 72 / 16, 255, 254, 1, 255)
+	// LUMA step: dg = +20, dr = +25 (dr-dg = +5), db = +15 (db-dg = -5)
+	_ = image.image_pixel_set(&img, 73 % 16, 73 / 16, 24, 18, 16, 255)
+	// RGB large jump (same alpha 255)
+	_ = image.image_pixel_set(&img, 74 % 16, 74 / 16, 200, 100, 50, 255)
+	// RGBA alpha change
+	_ = image.image_pixel_set(&img, 75 % 16, 75 / 16, 200, 100, 50, 128)
+	// INDEX hit back to (10, 20, 30, 255) and (200, 100, 50, 128)
+	for i in 76 ..< 192 {
+		switch i % 4 {
+		case 0: _ = image.image_pixel_set(&img, i % 16, i / 16, 10, 20, 30, 255)
+		case 1: _ = image.image_pixel_set(&img, i % 16, i / 16, 200, 100, 50, 128)
+		case 2: _ = image.image_pixel_set(&img, i % 16, i / 16, u8(i * 3), u8(i * 5), u8(i * 7), u8(255 - i))
+		case 3: _ = image.image_pixel_set(&img, i % 16, i / 16, 255, 254, 1, 255)
+		}
+	}
+
+	// 4-channel RGBA round-trip.
+	qoi4, enc4 := image.qoi_encode(&arena, img, 4, 0)
+	if enc4 != .None do return 0
+	hdr4, hdr4_err := image.qoi_decode_header(qoi4)
+	if hdr4_err != .None || hdr4.width != 16 || hdr4.height != 12 || hdr4.channels != 4 || hdr4.bit_depth != 8 do return 0
+	dec4, dec4_err := image.qoi_decode(&arena, qoi4)
+	if dec4_err != .None || !memory.bytes_equal(dec4.pixels, img.pixels) do return 0
+
+	// 3-channel RGB round-trip (alpha forced to 255 on decode).
+	qoi3, enc3 := image.qoi_encode(&arena, img, 3, 1)
+	if enc3 != .None do return 0
+	hdr3, hdr3_err := image.qoi_decode_header(qoi3)
+	if hdr3_err != .None || hdr3.channels != 3 do return 0
+	dec3, dec3_err := image.qoi_decode(&arena, qoi3)
+	if dec3_err != .None do return 0
+	for p in 0 ..< 192 {
+		off := p * 4
+		if dec3.pixels[off] != img.pixels[off] || dec3.pixels[off + 1] != img.pixels[off + 1] || dec3.pixels[off + 2] != img.pixels[off + 2] || dec3.pixels[off + 3] != 255 {
+			return 0
+		}
+	}
+
+	// Hostile QOI inputs.
+	bad_magic, ok_bm := memory.arena_clone_bytes(&arena, qoi4)
+	if !ok_bm do return 0
+	bad_magic[0] = 'X'
+	if _, err := image.qoi_decode(&arena, bad_magic); err != .Invalid_Signature do return 0
+
+	bad_end, ok_be := memory.arena_clone_bytes(&arena, qoi4)
+	if !ok_be do return 0
+	bad_end[len(bad_end) - 1] = 2
+	if _, err := image.qoi_decode(&arena, bad_end); err != .Invalid_Data do return 0
+
+	bad_chan, ok_bc := memory.arena_clone_bytes(&arena, qoi4)
+	if !ok_bc do return 0
+	bad_chan[12] = 5
+	if _, err := image.qoi_decode(&arena, bad_chan); err != .Invalid_Header do return 0
+
+	// Truncations must return errors without panic.
+	for cut in ([6]int{0, 4, 14, 21, len(qoi4) / 2, len(qoi4) - 1}) {
+		if cut < len(qoi4) {
+			if _, err := image.qoi_decode(&arena, qoi4[:cut]); err == .None do return 0
+		}
+	}
+
+	return 1
+}
+
+// ============================================================================
+// 3. PPM & BMP Tests
+// ============================================================================
+
+// run: test_ppm_and_bmp_roundtrips() == 1
+test_ppm_and_bmp_roundtrips :: proc() -> int {
+	backing: [131072]u8
+	arena := memory.arena_make(backing[:])
+
+	// Odd width 7x5 exercises 24-bit BMP 4-byte row padding!
+	img, err_m := image.image_make(&arena, 7, 5)
+	if err_m != .None do return 0
+	for y in 0 ..< 5 {
+		for x in 0 ..< 7 {
+			_ = image.image_pixel_set(&img, x, y, u8(x * 35), u8(y * 50), u8((x + y) * 20), u8(100 + x * 10 + y * 5))
+		}
+	}
+
+	// PPM round-trip (RGB exact, alpha becomes 255).
+	ppm_bytes, ppm_enc_err := image.ppm_encode(&arena, img)
+	if ppm_enc_err != .None do return 0
+	ppm_dec, ppm_dec_err := image.ppm_decode(&arena, ppm_bytes)
+	if ppm_dec_err != .None || ppm_dec.width != 7 || ppm_dec.height != 5 do return 0
+	for p in 0 ..< 35 {
+		off := p * 4
+		if ppm_dec.pixels[off] != img.pixels[off] || ppm_dec.pixels[off + 1] != img.pixels[off + 1] || ppm_dec.pixels[off + 2] != img.pixels[off + 2] || ppm_dec.pixels[off + 3] != 255 {
+			return 0
+		}
+	}
+	// PPM with comment lines.
+	ppm_comment := transmute([]u8)string("P6\n# formula test\n2 1\n255\n\x10\x20\x30\x40\x50\x60")
+	ppm_c_dec, ppm_c_err := image.ppm_decode(&arena, ppm_comment)
+	if ppm_c_err != .None || ppm_c_dec.width != 2 || ppm_c_dec.height != 1 do return 0
+	if ppm_c_dec.pixels[0] != 0x10 || ppm_c_dec.pixels[4] != 0x40 || ppm_c_dec.pixels[7] != 255 do return 0
+	// Hostile PPM.
+	if _, err := image.ppm_decode(&arena, ppm_bytes[:len(ppm_bytes) - 1]); err != .Truncated_Input do return 0
+	if _, err := image.ppm_decode(&arena, transmute([]u8)string("P3\n1 1\n255\n")); err != .Invalid_Signature do return 0
+
+	// BMP 32-bit round-trip (exact RGBA).
+	bmp32, bmp32_enc := image.bmp_encode(&arena, img, 32)
+	if bmp32_enc != .None do return 0
+	dec32, bmp32_dec := image.bmp_decode(&arena, bmp32)
+	if bmp32_dec != .None || !memory.bytes_equal(dec32.pixels, img.pixels) do return 0
+
+	// BMP 24-bit round-trip (padded rows, RGB exact, alpha 255).
+	bmp24, bmp24_enc := image.bmp_encode(&arena, img, 24)
+	if bmp24_enc != .None do return 0
+	dec24, bmp24_dec := image.bmp_decode(&arena, bmp24)
+	if bmp24_dec != .None || dec24.width != 7 || dec24.height != 5 do return 0
+	for p in 0 ..< 35 {
+		off := p * 4
+		if dec24.pixels[off] != img.pixels[off] || dec24.pixels[off + 1] != img.pixels[off + 1] || dec24.pixels[off + 2] != img.pixels[off + 2] || dec24.pixels[off + 3] != 255 {
+			return 0
+		}
+	}
+
+	// Top-down BMP (negative height -2 in BITMAPINFOHEADER).
+	top_down, ok_td := memory.arena_clone_bytes(&arena, bmp32)
+	if !ok_td do return 0
+	// Flip height from +5 to -5 and verify row 0 now matches bottom row of original.
+	neg5 := transmute(u32)i32(-5)
+	top_down[22] = u8(neg5 & 0xFF)
+	top_down[23] = u8((neg5 >> 8) & 0xFF)
+	top_down[24] = u8((neg5 >> 16) & 0xFF)
+	top_down[25] = u8((neg5 >> 24) & 0xFF)
+	dec_td, td_err := image.bmp_decode(&arena, top_down)
+	if td_err != .None || dec_td.height != 5 do return 0
+	r_top, g_top, b_top, a_top, ok_top := image.image_pixel_get(&dec_td, 0, 0)
+	r_bot, g_bot, b_bot, a_bot, ok_bot := image.image_pixel_get(&img, 0, 4)
+	if !ok_top || !ok_bot || r_top != r_bot || g_top != g_bot || b_top != b_bot || a_top != a_bot do return 0
+
+	// Hostile BMP.
+	if _, err := image.bmp_decode(&arena, bmp32[:len(bmp32) - 1]); err != .Truncated_Input do return 0
+	if _, err := image.bmp_decode(&arena, bmp32[:10]); err != .Truncated_Input do return 0
+	bad_bmp, ok_bb := memory.arena_clone_bytes(&arena, bmp32)
+	if !ok_bb do return 0
+	bad_bmp[0] = 'X'
+	if _, err := image.bmp_decode(&arena, bad_bmp); err != .Invalid_Signature do return 0
+
+	return 1
+}
+
+// ============================================================================
+// 4. Glob Tests (Plain, Path **, Character Classes, Escapes, Adversarial)
+// ============================================================================
+
+// run: test_glob_matching() == 1
+test_glob_matching :: proc() -> int {
+	// Plain mode.
+	if !glob.match("", "") do return 0
+	if glob.match("", "a") do return 0
+	if !glob.match("*", "") do return 0
+	if !glob.match("*", "a/b/c") do return 0
+	if !glob.match("*.fm", "src/main.fm") do return 0
+	if !glob.match("a?c", "abc") do return 0
+	if glob.match("a?c", "ac") do return 0
+	if !glob.match("file_[0-9]?.txt", "file_42.txt") do return 0
+	if glob.match("file_[0-9]?.txt", "file_a2.txt") do return 0
+	if !glob.match("[abc]", "b") do return 0
+	if glob.match("[abc]", "d") do return 0
+	if !glob.match("[!a-z]", "5") do return 0
+	if glob.match("[!a-z]", "m") do return 0
+	if !glob.match("[^0-9]", "x") do return 0
+	if glob.match("[^0-9]", "7") do return 0
+	if !glob.match("[]a]", "]") do return 0
+	if !glob.match("[a-]", "-") do return 0
+	if glob.match("[abc", "a") do return 0 // unclosed bracket
+
+	// Escapes.
+	if !glob.match(`a\*b\?c\[d\\`, `a*b?c[d\`) do return 0
+	if glob.match(`a\*b`, "axb") do return 0
+	if glob.match(`abc\`, "abc") do return 0 // dangling trailing backslash
+
+	// Path mode (`*`, `?`, `[...]` never cross `/`; `**` crosses segments).
+	if !glob.match_path("src/*.fm", "src/main.fm") do return 0
+	if glob.match_path("src/*.fm", "src/sub/main.fm") do return 0
+	if glob.match_path("src?main.fm", "src/main.fm") do return 0
+	if glob.match_path("src[/]main.fm", "src/main.fm") do return 0
+	if !glob.match_path("**/*.fm", "main.fm") do return 0
+	if !glob.match_path("**/*.fm", "src/main.fm") do return 0
+	if !glob.match_path("**/*.fm", "src/a/b/c/main.fm") do return 0
+	if !glob.match_path("a/**/b", "a/b") do return 0
+	if !glob.match_path("a/**/b", "a/x/b") do return 0
+	if !glob.match_path("a/**/b", "a/x/y/z/b") do return 0
+	if glob.match_path("a/**/b", "ax/b") do return 0
+	if !glob.match_path("**/foo", "foo") do return 0
+	if !glob.match_path("**/foo", "dir/foo") do return 0
+	if glob.match_path("**/foo", "xfoo") do return 0
+	if !glob.match_path("src/**", "src/a/b/c.fm") do return 0
+	if !glob.match_path("**/a*/b", "a1/a2/b") do return 0
+	if !glob.match_path("a/**/b/**/c", "a/x/b/y/z/c") do return 0
+
+	// Case-insensitive mode.
+	if !glob.match_case_insensitive("README.*", "readme.md") do return 0
+	if !glob.match_case_insensitive("src/[a-z]*.FM", "SRC/Main.fm") do return 0
+	if !glob.match_path_case_insensitive("SRC/**/*.FM", "src/Core/Parser.fm") do return 0
+	if glob.match_path_case_insensitive("SRC/*.FM", "src/Core/Parser.fm") do return 0
+
+	// Catastrophic backtracking resistance: instant linear-time termination.
+	sixty_four_a := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if glob.match("a*a*a*a*a*a*a*a*a*a*a*a*b", sixty_four_a) do return 0
+	if glob.match_path("a**a**a**a**a**a**a**a**b", sixty_four_a) do return 0
+	if glob.match_path("**/a*a*a*a*a*a*a*b", "aaaaaaaa/aaaaaaaa/aaaaaaaa/aaaaaaaa") do return 0
+	if !glob.match("a*a*a*a*a*a*a*a*a*a*a*a*a", sixty_four_a) do return 0
+
+	return 1
+}
+
+// ============================================================================
+// 5. Structured Contextual Logger Tests
+// ============================================================================
+
+Log_Capture :: struct {
+	arena:  ^memory.Arena,
+	lines:  [8]string,
+	levels: [8]log.Level,
+	count:  int,
+}
+
+capture_sink :: proc(level: log.Level, message: string, fields: []log.Field, user_data: rawptr) {
+	state := (^Log_Capture)(user_data)
+	if state == nil || state.count >= len(state.lines) do return
+	line, ok := log.format_record(state.arena, level, message, fields)
+	if !ok do return
+	state.lines[state.count] = line
+	state.levels[state.count] = level
+	state.count += 1
+}
+
+// run: test_structured_logging() == 1
+test_structured_logging :: proc() -> int {
+	backing: [16384]u8
+	arena := memory.arena_make(backing[:])
+
+	// Default zero-initialized logger is a silent no-op.
+	if log.is_enabled(.Info) do return 0
+	log.info("must be ignored safely")
+
+	capture := Log_Capture{arena = &arena}
+	outer_logger := log.Logger{
+		min_level = .Info,
+		write     = capture_sink,
+		user_data = &capture,
+	}
+
+	push_context(structured_logger = outer_logger) {
+		if log.is_enabled(.Trace) || log.is_enabled(.Debug) do return 0
+		if !log.is_enabled(.Info) || !log.is_enabled(.Warning) || !log.is_enabled(.Error) do return 0
+
+		log.trace("filtered trace")
+		log.debug("filtered debug")
+		info_fields := [4]log.Field{
+			log.field("width", 128),
+			log.field("ok", true),
+			log.field("format", "png"),
+			log.field("note", "hello \"world\""),
+		}
+		log.info("encode complete", info_fields[:])
+		log.warning("low_space")
+
+		// Nested silent logger suppresses everything, then restores outer logger.
+		silent_logger := log.Logger{
+			min_level = .Silent,
+			write     = capture_sink,
+			user_data = &capture,
+		}
+		push_context(structured_logger = silent_logger) {
+			if log.is_enabled(.Error) do return 0
+			log.error("suppressed inside silent scope")
+		}
+
+		err_fields := [1]log.Field{
+			log.Field{key = "code", value = format.value(404)},
+		}
+		log.error("missing", err_fields[:])
+	}
+
+	// Restored back to default no-op outside push_context.
+	if log.is_enabled(.Error) do return 0
+	log.error("ignored after scope exit")
+
+	if capture.count != 3 do return 0
+	if capture.levels[0] != .Info || capture.levels[1] != .Warning || capture.levels[2] != .Error do return 0
+	if capture.lines[0] != `level=INFO msg="encode complete" width=128 ok=true format=png note="hello \"world\""` do return 0
+	if capture.lines[1] != "level=WARN msg=low_space" do return 0
+	if capture.lines[2] != "level=ERROR msg=missing code=404" do return 0
+
+	// Direct zero-allocation slice formatting.
+	slice_buffer: [128]u8
+	slice_fields := [2]log.Field{log.field("bytes", 4096), log.field("ratio", 0.5)}
+	written, ok_slice := log.format_record_slice(slice_buffer[:], .Debug, "stats", slice_fields[:])
+	if !ok_slice || transmute(string)written != "level=DEBUG msg=stats bytes=4096 ratio=0.5" do return 0
+
+	return 1
+}
+
+// Verify all three freestanding modules also execute identically inside `#run`!
+#assert(#run test_png_roundtrips() == 1)
+#assert(#run test_png_filters_color_types_and_chunks() == 1)
+#assert(#run test_png_hostile_and_corruption() == 1)
+#assert(#run test_qoi_roundtrips_and_hostile() == 1)
+#assert(#run test_ppm_and_bmp_roundtrips() == 1)
+#assert(#run test_glob_matching() == 1)
+#assert(#run test_structured_logging() == 1)

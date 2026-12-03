@@ -144,6 +144,64 @@ stdlib_os_test :: proc() -> bool {
 	return true
 }
 
+// Builds and executes `examples/image_gen` (clang, chibicc byte equality, and
+// `--release`), asserting pixel-exact PNG/QOI round-trip output, structured
+// `formula:log` output, and valid on-disk PNG and QOI headers.
+image_gen_test :: proc() -> bool {
+	files: [Compiler][]byte
+	for compiler in Compiler {
+		name := COMPILER_NAMES[compiler]
+		folder := fmt.tprintf("build/examples/image_gen/%s", name)
+		state, output := command_to_file({compiler_path_for(name), "--out", folder, "build", "examples/image_gen/build.fm"}, fmt.tprintf("build/%s/image-gen-build-output", name)) or_return
+		if state.exit_code != 0 {
+			fmt.eprintfln("formula: the build of examples/image_gen by %s failed:\n%s", name, string(output))
+			return false
+		}
+		path := fmt.tprintf("%s/image_gen", folder)
+		bytes, read_error := os.read_entire_file(path, context.allocator)
+		if read_error != nil {
+			fmt.eprintfln("formula: the build of examples/image_gen wrote no %s: %v", path, read_error)
+			return false
+		}
+		files[compiler] = bytes
+	}
+	if string(files[.Clang]) != string(files[.Chibicc]) {
+		fmt.eprintln("formula: the outputs image_gen of examples/image_gen from clang and chibicc differ")
+		return false
+	}
+
+	release_folder :: "build/examples/image_gen/release"
+	rel_state, rel_output := command_to_file({compiler_path_for("clang"), "--release", "--out", release_folder, "build", "examples/image_gen/build.fm"}, "build/clang/image-gen-release-build-output") or_return
+	if rel_state.exit_code != 0 {
+		fmt.eprintfln("formula: the release build of examples/image_gen failed:\n%s", string(rel_output))
+		return false
+	}
+
+	for bin_path in ([2]string{"build/examples/image_gen/clang/image_gen", release_folder + "/image_gen"}) {
+		run_state, run_output := command_to_file({bin_path}, "build/examples/image_gen/run-output") or_return
+		text := string(run_output)
+		if run_state.exit_code != 0 ||
+		   !strings.contains(text, "level=INFO msg=\"image_gen complete\"") ||
+		   !strings.contains(text, "image_gen ok: 128x128 png=") ||
+		   !strings.contains(text, " qoi=") {
+			fmt.eprintfln("formula: %s gave exit %d and output %q", bin_path, run_state.exit_code, text)
+			return false
+		}
+	}
+
+	png_bytes, png_err := os.read_entire_file("build/examples/image_gen/pattern.png", context.allocator)
+	if png_err != nil || len(png_bytes) < 33 || string(png_bytes[:8]) != "\x89PNG\r\n\x1a\n" {
+		fmt.eprintln("formula: examples/image_gen did not emit a valid pattern.png")
+		return false
+	}
+	qoi_bytes, qoi_err := os.read_entire_file("build/examples/image_gen/pattern.qoi", context.allocator)
+	if qoi_err != nil || len(qoi_bytes) < 22 || string(qoi_bytes[:4]) != "qoif" {
+		fmt.eprintln("formula: examples/image_gen did not emit a valid pattern.qoi")
+		return false
+	}
+	return true
+}
+
 // Reads the PT_INTERP dynamic linker path from `/proc/self/exe` so dynamic
 // ELF tests execute on both standard Linux and NixOS.
 host_elf_interpreter :: proc() -> (interpreter: string, ok: bool) {
