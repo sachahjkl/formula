@@ -772,6 +772,8 @@ static u32 check_enum_type(Checker *c, u32 node) {
     for (u32 i = 0; i < member_count; i++) type_field_add(types, (Text){NULL, 0}, result);
     types->field_firsts[result] = first;
     types->field_counts[result] = member_count;
+    u32 saved_enum_type = c->current_enum_type;
+    c->current_enum_type = result;
     for (u32 i = 0; i < member_count; i++) {
         u32 member = list_items(s, members)[i];
         u32 name_node = member;
@@ -781,6 +783,7 @@ static u32 check_enum_type(Checker *c, u32 node) {
             if (value.mode != MODE_CONSTANT || c->program->constants.kinds[value.constant] != CONSTANT_INTEGER) {
                 error_at(c, s->node_b[member], "the value of a member is an integer constant");
             } else {
+                if (types->kinds[value.type] == KIND_ENUM) value.type = backing;
                 convert_to(c, s->node_b[member], &value, backing, "a member of the enumeration");
                 next = c->program->constants.integers[value.constant];
             }
@@ -798,6 +801,7 @@ static u32 check_enum_type(Checker *c, u32 node) {
         }
         next = int128_add(next, int128_from_u64(1));
     }
+    c->current_enum_type = saved_enum_type;
     return result;
 }
 
@@ -1432,7 +1436,13 @@ void resolve_entity(Checker *c, u32 entity) {
                 }
                 // X: T : value gives T to its value, so {7, 7} and .Name find theirs.
                 u32 declared = type_node != 0 ? check_type(c, type_node) : TYPE_INVALID;
+                u32 saved_enum_type = c->current_enum_type;
+                u32 saved_enum_entity = c->current_enum_entity;
+                c->current_enum_type = TYPE_INVALID;
+                c->current_enum_entity = s->node_kinds[value] == NODE_ENUM_TYPE ? entity + 1 : 0;
                 Operand operand = check_expression(c, value, declared);
+                c->current_enum_type = saved_enum_type;
+                c->current_enum_entity = saved_enum_entity;
                 if (operand.mode == MODE_TYPE) {
                     e->kinds[entity] = ENTITY_TYPE;
                     u32 type = operand.type;

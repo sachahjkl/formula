@@ -1225,8 +1225,17 @@ static Operand check_name(Checker *c, u32 node) {
     Source *s = c->source;
     Text name = token_text(s, s->node_tokens[node]);
     Operand result = invalid();
-    u32 found = scope_lookup(c, name);
-    if (text_equal(name, TEXT("_"))) {
+    u32 enum_field = c->current_enum_type != TYPE_INVALID ? field_find(c->types, c->current_enum_type, name) : 0;
+    u32 found = enum_field == 0 ? scope_lookup(c, name) : 0;
+    if (enum_field != 0) {
+        u32 constant = constant_integer(c, c->types->field_values[enum_field]);
+        result = constant_operand(c->types->bases[c->current_enum_type], constant);
+        record(c, node, result);
+    } else if (c->current_enum_type != TYPE_INVALID && found != 0 && found == c->current_enum_entity) {
+        result.mode = MODE_TYPE;
+        result.type = c->current_enum_type;
+        record(c, node, result);
+    } else if (text_equal(name, TEXT("_"))) {
         error_at(c, node, "_ is no value: it only takes values in an assignment");
         record(c, node, result);
     } else if (found == 0 && c->waits_enabled && !c->speculative && c->unit_kind != UNIT_NONE) {

@@ -145,7 +145,7 @@ static Operand check_value_selector(Checker *c, u32 node) {
                 error_with_type(c, node, "the enumeration has no member of this name", operand.type);
             } else {
                 result.mode = MODE_CONSTANT;
-                result.type = operand.type;
+                result.type = (operand.type == c->current_enum_type && c->current_enum_type != TYPE_INVALID) ? types->bases[c->current_enum_type] : operand.type;
                 result.constant = constant_integer(c, types->field_values[field]);
             }
         }
@@ -279,6 +279,9 @@ Operand check_implicit_selector(Checker *c, u32 node, u32 expected) {
         }
         if (count == 1) expected = found;
     }
+    if ((expected == TYPE_INVALID || types->kinds[expected] != KIND_ENUM) && c->current_enum_type != TYPE_INVALID) {
+        expected = c->current_enum_type;
+    }
     if (expected == TYPE_INVALID || types->kinds[expected] != KIND_ENUM) {
         error_at(c, node, ".Name needs an enumeration type from its place");
     } else {
@@ -287,7 +290,7 @@ Operand check_implicit_selector(Checker *c, u32 node, u32 expected) {
             error_with_type(c, node, "the enumeration has no member of this name", expected);
         } else {
             result.mode = MODE_CONSTANT;
-            result.type = expected;
+            result.type = (expected == c->current_enum_type && c->current_enum_type != TYPE_INVALID) ? types->bases[c->current_enum_type] : expected;
             result.constant = constant_integer(c, types->field_values[field]);
         }
     }

@@ -161,6 +161,9 @@ typedef struct Checker {
     bool draining_deferred;
     U32_Array deferred_records;
     U32_Array deferred_arrays;
+    // Active enumeration whose members are being evaluated: earlier members are in scope.
+    u32 current_enum_type;
+    u32 current_enum_entity;
 } Checker;
 
 // Diagnostics. Each one names the place of the token of the node.
