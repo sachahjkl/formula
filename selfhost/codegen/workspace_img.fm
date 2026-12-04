@@ -1,0 +1,742 @@
+module codegen
+
+// Live-range stack-slot coloring for large local variables and flat relocatable
+// `[text | rodata | data]` workspace image emission for `base:compiler`.
+
+import "formula:memory"
+import "../lexer"
+import "../parser"
+import "../checker"
+
+STACK_COLOR_MAX_LOCALS :: 256
+STACK_COLOR_MIN_BYTES  :: u32(64)
+
+Stack_Local_Range :: struct {
+	first_tick:       u32,
+	last_tick:        u32,
+	decl_block_depth: u32,
+	decl_block_start: u32,
+	decl_block_end:   u32,
+	addr_taken:       bool,
+	in_defer:         bool,
+	is_secure:        bool,
+	pinned:           bool,
+}
+
+Stack_Color_Scan :: struct {
+	p:           ^checker.Program,
+	fi:          u32,
+	first_local: u32,
+	local_count: u32,
+	tick:        u32,
+	block_depth: u32,
+	in_defer:    bool,
+	ranges:      [STACK_COLOR_MAX_LOCALS]Stack_Local_Range,
+}
+
+stack_scan_touch :: proc(sc: ^Stack_Color_Scan, lid: u32, addr: bool) {
+	if lid < sc.first_local do return
+	idx := lid - sc.first_local
+	if idx >= sc.local_count || idx >= STACK_COLOR_MAX_LOCALS do return
+	r := &sc.ranges[idx]
+	if r.first_tick == 0 {
+		r.first_tick = sc.tick
+		r.decl_block_depth = sc.block_depth
+	}
+	if sc.tick > r.last_tick do r.last_tick = sc.tick
+	if addr do r.addr_taken = true
+	if sc.in_defer do r.in_defer = true
+}
+
+stack_scan_expr :: proc(sc: ^Stack_Color_Scan, node: u32, addr_ctx: bool) {
+	if node == parser.NO_NODE do return
+	f := &sc.p.files[sc.fi]
+	n := f.ast.nodes[node]
+	sym := f.node_symbols[node]
+	if n.kind == .Expr_Ident {
+		if sym >= checker.LOCAL_SYMBOL_BASE {
+			stack_scan_touch(sc, sym - checker.LOCAL_SYMBOL_BASE, addr_ctx)
+		}
+		return
+	}
+	if n.kind == .Expr_Unary {
+		tk := f.ast.tokens[n.token].kind
+		stack_scan_expr(sc, n.a, addr_ctx || tk == .Ampersand)
+		return
+	}
+	if n.kind == .Expr_Slice {
+		stack_scan_expr(sc, n.a, true)
+		stack_scan_expr(sc, n.b, false)
+		stack_scan_expr(sc, n.c, false)
+		return
+	}
+	if n.kind == .Expr_Index {
+		stack_scan_expr(sc, n.a, addr_ctx)
+		stack_scan_expr(sc, n.b, false)
+		return
+	}
+	if n.kind == .Expr_Selector {
+		stack_scan_expr(sc, n.a, addr_ctx)
+		return
+	}
+	if n.kind == .Expr_Binary || n.kind == .Expr_Or_Else || n.kind == .Expr_Is || n.kind == .Switch_Range {
+		if n.kind == .Expr_Is && sym >= checker.LOCAL_SYMBOL_BASE {
+			stack_scan_touch(sc, sym - checker.LOCAL_SYMBOL_BASE, true)
+			stack_scan_touch(sc, sym - checker.LOCAL_SYMBOL_BASE + 1, true)
+		}
+		stack_scan_expr(sc, n.a, false)
+		stack_scan_expr(sc, n.b, false)
+		return
+	}
+	if n.kind == .Expr_Ternary {
+		stack_scan_expr(sc, n.a, false)
+		stack_scan_expr(sc, n.b, false)
+		stack_scan_expr(sc, n.c, false)
+		return
+	}
+	if n.kind == .Expr_Call {
+		stack_scan_expr(sc, n.a, false)
+		arg := n.b
+		for arg != parser.NO_NODE {
+			an := f.ast.nodes[arg]
+			if an.kind == .Field_Init do stack_scan_expr(sc, an.a, false)
+			else do stack_scan_expr(sc, arg, false)
+			arg = an.next
+		}
+		return
+	}
+	if n.kind == .Expr_Compound {
+		el := n.b
+		for el != parser.NO_NODE {
+			en := f.ast.nodes[el]
+			if en.kind == .Field_Init {
+				stack_scan_expr(sc, en.a, false)
+				stack_scan_expr(sc, en.b, false)
+			} else {
+				stack_scan_expr(sc, el, false)
+			}
+			el = en.next
+		}
+		return
+	}
+	if n.kind == .Expr_Cast || n.kind == .Expr_Transmute || n.kind == .Expr_Deref || n.kind == .Expr_Type_Assert || n.kind == .Expr_Maybe_Unwrap || n.kind == .Expr_Or_Return || n.kind == .Expr_Or_Break || n.kind == .Expr_Or_Continue {
+		stack_scan_expr(sc, n.a, false)
+		stack_scan_expr(sc, n.b, false)
+		return
+	}
+}
+
+stack_scan_stmt :: proc(sc: ^Stack_Color_Scan, node: u32) {
+	if node == parser.NO_NODE do return
+	f := &sc.p.files[sc.fi]
+	n := f.ast.nodes[node]
+	sc.tick += 1
+
+	if n.kind == .Stmt_Block {
+		sc.block_depth += 1
+		bstart := sc.tick
+		depth_here := sc.block_depth
+		s := n.a
+		for s != parser.NO_NODE {
+			stack_scan_stmt(sc, s)
+			s = f.ast.nodes[s].next
+		}
+		sc.tick += 1
+		bend := sc.tick
+		for i in u32(0) ..< sc.local_count {
+			if i >= STACK_COLOR_MAX_LOCALS do break
+			if sc.ranges[i].decl_block_depth == depth_here && sc.ranges[i].first_tick >= bstart && sc.ranges[i].decl_block_end == 0 {
+				sc.ranges[i].decl_block_start = bstart
+				sc.ranges[i].decl_block_end = bend
+			}
+		}
+		sc.block_depth -= 1
+		return
+	}
+	if n.kind == .Stmt_Var_Decl {
+		cur := n.a
+		for cur != parser.NO_NODE {
+			sym := f.node_symbols[cur]
+			if sym >= checker.LOCAL_SYMBOL_BASE {
+				lid := sym - checker.LOCAL_SYMBOL_BASE
+				if (n.flags & parser.NODE_FLAG_SECURE) != 0 {
+					idx := lid - sc.first_local
+					if idx < sc.local_count && idx < STACK_COLOR_MAX_LOCALS do sc.ranges[idx].is_secure = true
+				}
+				stack_scan_touch(sc, lid, false)
+			}
+			cur = f.ast.nodes[cur].next
+		}
+		stack_scan_expr(sc, n.c, false)
+		return
+	}
+	if n.kind == .Stmt_Assign {
+		if (n.flags & parser.NODE_FLAG_SECURE) != 0 {
+			it := n.a
+			for it != parser.NO_NODE {
+				ln := f.ast.nodes[it]
+				if ln.kind == .Expr_Ident {
+					sym := f.node_symbols[it]
+					if sym >= checker.LOCAL_SYMBOL_BASE {
+						idx := sym - checker.LOCAL_SYMBOL_BASE - sc.first_local
+						if idx < sc.local_count && idx < STACK_COLOR_MAX_LOCALS do sc.ranges[idx].is_secure = true
+					}
+				}
+				it = ln.next
+			}
+		}
+		it := n.a
+		for it != parser.NO_NODE {
+			stack_scan_expr(sc, it, false)
+			it = f.ast.nodes[it].next
+		}
+		rb := n.b
+		for rb != parser.NO_NODE {
+			stack_scan_expr(sc, rb, false)
+			rb = f.ast.nodes[rb].next
+		}
+		return
+	}
+	if n.kind == .Stmt_Return {
+		it := n.a
+		for it != parser.NO_NODE {
+			stack_scan_expr(sc, it, false)
+			it = f.ast.nodes[it].next
+		}
+		return
+	}
+	if n.kind == .Stmt_Expr {
+		stack_scan_expr(sc, n.a, false)
+		return
+	}
+	if n.kind == .Stmt_If {
+		stack_scan_stmt(sc, n.d)
+		stack_scan_expr(sc, n.a, false)
+		stack_scan_stmt(sc, n.b)
+		stack_scan_stmt(sc, n.c)
+		return
+	}
+	if n.kind == .Stmt_For || n.kind == .Stmt_For_Range || n.kind == .Stmt_For_In {
+		loop_start := sc.tick
+		if n.kind == .Stmt_For {
+			stack_scan_stmt(sc, n.a)
+			stack_scan_expr(sc, n.b, false)
+			stack_scan_stmt(sc, n.c)
+			stack_scan_stmt(sc, n.d)
+		} else if n.kind == .Stmt_For_Range {
+			sym := f.node_symbols[node]
+			if sym >= checker.LOCAL_SYMBOL_BASE do stack_scan_touch(sc, sym - checker.LOCAL_SYMBOL_BASE, false)
+			stack_scan_expr(sc, n.a, false)
+			stack_scan_expr(sc, n.b, false)
+			stack_scan_stmt(sc, n.c)
+		} else {
+			sym := f.node_symbols[node]
+			if sym >= checker.LOCAL_SYMBOL_BASE {
+				stack_scan_touch(sc, sym - checker.LOCAL_SYMBOL_BASE, false)
+				stack_scan_touch(sc, sym - checker.LOCAL_SYMBOL_BASE + 1, false)
+			}
+			stack_scan_expr(sc, n.b, false)
+			stack_scan_stmt(sc, n.c)
+		}
+		sc.tick += 1
+		loop_end := sc.tick
+		// Any local declared before this loop and touched inside it is live for the whole loop.
+		for i in u32(0) ..< sc.local_count {
+			if i >= STACK_COLOR_MAX_LOCALS do break
+			if sc.ranges[i].first_tick > 0 && sc.ranges[i].first_tick < loop_start && sc.ranges[i].last_tick >= loop_start {
+				if loop_end > sc.ranges[i].last_tick do sc.ranges[i].last_tick = loop_end
+			}
+		}
+		return
+	}
+	if n.kind == .Stmt_Switch {
+		stack_scan_stmt(sc, n.c)
+		stack_scan_expr(sc, n.a, false)
+		c := n.b
+		for c != parser.NO_NODE {
+			cn := f.ast.nodes[c]
+			val := cn.a
+			for val != parser.NO_NODE {
+				stack_scan_expr(sc, val, false)
+				val = f.ast.nodes[val].next
+			}
+			stack_scan_expr(sc, cn.c, false)
+			st := cn.b
+			for st != parser.NO_NODE {
+				stack_scan_stmt(sc, st)
+				st = f.ast.nodes[st].next
+			}
+			c = cn.next
+		}
+		return
+	}
+	if n.kind == .Stmt_Defer {
+		saved := sc.in_defer
+		sc.in_defer = true
+		stack_scan_stmt(sc, n.a)
+		sc.in_defer = saved
+		return
+	}
+	if n.kind == .Stmt_Labeled {
+		stack_scan_stmt(sc, n.a)
+		return
+	}
+	if n.kind == .Stmt_Push_Context {
+		stack_scan_expr(sc, n.a, false)
+		stack_scan_stmt(sc, n.b)
+		return
+	}
+}
+
+// Re-packs non-overlapping large local variables (`>= 64` bytes) onto shared stack slots
+// while preserving pinned/escaping/defer/loop-carried/secure locals intact.
+color_proc_stack_slots :: proc(p: ^checker.Program, sym_id: u32) {
+	sym := &p.symbols[sym_id]
+	if sym.local_count == 0 || sym.local_count > STACK_COLOR_MAX_LOCALS do return
+	// Quick pre-check: only run when at least 2 large locals exist (zero cost on ordinary procs).
+	large_count := u32(0)
+	for li in u32(0) ..< sym.local_count {
+		loc := p.locals[sym.first_local + li]
+		if !loc.is_param && !loc.is_ref && loc.static_symbol == 0 {
+			if p.types[loc.type_id].size >= STACK_COLOR_MIN_BYTES do large_count += 1
+		}
+	}
+	if large_count < 2 do return
+
+	f := &p.files[sym.file_index]
+	decl := f.ast.nodes[sym.decl_node]
+	if decl.c == parser.NO_NODE do return
+
+	sc := Stack_Color_Scan{
+		p           = p,
+		fi          = sym.file_index,
+		first_local = sym.first_local,
+		local_count = sym.local_count,
+		tick        = 1,
+	}
+	stack_scan_stmt(&sc, decl.c)
+
+	// Classify each local as pinned vs colorable and extend child-block addr-taken ranges.
+	// Only locals touched in this procedure's own AST (`first_tick > 0`) may ever be moved;
+	// monomorphized callees instantiated during body checking have `first_tick == 0` and stay untouched.
+	colorable_count := u32(0)
+	for li in u32(0) ..< sym.local_count {
+		loc := p.locals[sym.first_local + li]
+		sz := p.types[loc.type_id].size
+		r := &sc.ranges[li]
+		if loc.is_param || loc.is_ref || loc.static_symbol != 0 || sz < STACK_COLOR_MIN_BYTES || r.in_defer || r.is_secure || r.first_tick == 0 {
+			r.pinned = true
+			continue
+		}
+		if r.addr_taken {
+			// Address taken at top-level proc scope may escape via a global pointer; pin it.
+			// Inside a nested child block (`decl_block_depth >= 2`), extend liveness to the block end.
+			if r.decl_block_depth < 2 || r.decl_block_end == 0 {
+				r.pinned = true
+				continue
+			}
+			if r.decl_block_start < r.first_tick do r.first_tick = r.decl_block_start
+			if r.decl_block_end > r.last_tick do r.last_tick = r.decl_block_end
+		}
+		colorable_count += 1
+	}
+	if colorable_count < 2 do return
+
+	// Skip re-packing if polymorphic callees interleaved locals into this proc's local range.
+	pt := p.types[sym.type_id]
+	own_header_count := pt.field_count + pt.return_count
+	for li in own_header_count ..< sym.local_count {
+		if p.locals[sym.first_local + li].is_param do return
+	}
+
+	// Preserve existing param/named-return/untouched slots; only re-pack locals belonging to this proc (`first_tick > 0`).
+	frame_used := u32(16) // [rbp - 8] reserved for hidden return pointer
+	for li in u32(0) ..< sym.local_count {
+		if li < own_header_count || sc.ranges[li].first_tick == 0 {
+			loc := p.locals[sym.first_local + li]
+			if loc.stack_offset < 0 && u32(-loc.stack_offset) > frame_used {
+				frame_used = u32(-loc.stack_offset)
+			}
+		}
+	}
+	for li in u32(0) ..< sym.local_count {
+		if !sc.ranges[li].pinned || sc.ranges[li].first_tick == 0 || li < own_header_count do continue
+		loc := &p.locals[sym.first_local + li]
+		if loc.static_symbol != 0 do continue
+		sz := u32(8) if loc.is_ref else p.types[loc.type_id].size
+		al := u32(8) if loc.is_ref else p.types[loc.type_id].align
+		if sz < 8 do sz = 8
+		if al < 8 do al = 8
+		frame_used = u32(memory.align_forward(int(frame_used + sz), int(al)))
+		loc.stack_offset = -i32(frame_used)
+	}
+
+	slot_offsets: [64]i32
+	slot_sizes:   [64]u32
+	slot_aligns:  [64]u32
+	slot_count := u32(0)
+	assigned_slot: [STACK_COLOR_MAX_LOCALS]i32
+	for li in u32(0) ..< sym.local_count do assigned_slot[li] = -1
+
+	for li in u32(0) ..< sym.local_count {
+		if sc.ranges[li].pinned do continue
+		loc := &p.locals[sym.first_local + li]
+		sz := p.types[loc.type_id].size
+		al := p.types[loc.type_id].align
+		if sz < 8 do sz = 8
+		if al < 8 do al = 8
+		r := sc.ranges[li]
+
+		chosen := -1
+		for si in 0 ..< int(slot_count) {
+			if slot_sizes[si] < sz || slot_aligns[si] < al do continue
+			conflicts := false
+			for prev in u32(0) ..< li {
+				if assigned_slot[prev] == i32(si) {
+					pr := sc.ranges[prev]
+					if !(r.last_tick < pr.first_tick || r.first_tick > pr.last_tick) {
+						conflicts = true
+						break
+					}
+				}
+			}
+			if !conflicts {
+				chosen = si
+				break
+			}
+		}
+		if chosen >= 0 {
+			assigned_slot[li] = i32(chosen)
+			loc.stack_offset = slot_offsets[chosen]
+		} else if slot_count < 64 {
+			frame_used = u32(memory.align_forward(int(frame_used + sz), int(al)))
+			off := -i32(frame_used)
+			slot_offsets[slot_count] = off
+			slot_sizes[slot_count] = sz
+			slot_aligns[slot_count] = al
+			assigned_slot[li] = i32(slot_count)
+			loc.stack_offset = off
+			slot_count += 1
+		} else {
+			frame_used = u32(memory.align_forward(int(frame_used + sz), int(al)))
+			loc.stack_offset = -i32(frame_used)
+		}
+	}
+
+	sym.frame_size = u32(memory.align_forward(int(frame_used) + 16, 16))
+}
+
+ws_put_u64 :: proc(buf: []u8, at: u32, val: u64) {
+	if int(at) + 8 > len(buf) do return
+	for i in u32(0) ..< 8 {
+		buf[at + i] = u8((val >> (i * 8)) & 0xFF)
+	}
+}
+
+ws_put_u32 :: proc(buf: []u8, at: u32, val: u32) {
+	if int(at) + 4 > len(buf) do return
+	buf[at + 0] = u8(val & 0xFF)
+	buf[at + 1] = u8((val >> 8) & 0xFF)
+	buf[at + 2] = u8((val >> 16) & 0xFF)
+	buf[at + 3] = u8((val >> 24) & 0xFF)
+}
+
+// Compiles a type-checked workspace `Program` into a flat relocatable `[text | rodata | data]`
+// image with zero `.rodata` rebases, RIP-relative `.text` code references, and foreign stub discovery.
+compile_workspace_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: bool, no_simd: bool) -> checker.Workspace_Compile_Output {
+	fail := checker.Workspace_Compile_Output{ok = false}
+
+	code_buf, ok1 := buf_make(arena, 1048576)
+	ro_buf, ok2 := buf_make(arena, 262144)
+	p_bytes, ok3 := memory.arena_allocate_bytes(arena, 131072 * size_of(Patch), align_of(Patch))
+	max_nodes := u32(64)
+	for fi in 0 ..< int(program.file_count) {
+		if program.files[fi].ast.node_count > max_nodes {
+			max_nodes = program.files[fi].ast.node_count
+		}
+	}
+	fg_bytes, ok4 := memory.arena_allocate_bytes(arena, int(max_nodes + 1) * size_of(u32), align_of(u32))
+	fk_bytes, ok5 := memory.arena_allocate_bytes(arena, int(max_nodes + 1) * size_of(u8), 1)
+	fv_bytes, ok6 := memory.arena_allocate_bytes(arena, int(max_nodes + 1) * size_of(u64), align_of(u64))
+	rs_bytes, ok_rs := memory.arena_allocate_bytes(arena, RODATA_STR_BUCKETS * size_of(Rodata_Str_Entry), align_of(Rodata_Str_Entry))
+	r_bytes, rok := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(bool), 1)
+	ic_bytes, ok_ic := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1), 1)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok_rs || !rok || !ok_ic do return fail
+
+	compact_slice: []u32
+	if release {
+		br_bytes, ok7 := memory.arena_allocate_bytes(arena, 8192 * size_of(Proc_Branch), align_of(Proc_Branch))
+		cm_bytes, ok8 := memory.arena_allocate_bytes(arena, 65536 * size_of(u32), align_of(u32))
+		if !ok7 || !ok8 do return fail
+		code_buf.peephole_enabled = true
+		code_buf.track_branches = true
+		code_buf.branches = ([^]Proc_Branch)(raw_data(br_bytes))[:8192]
+		compact_slice = ([^]u32)(raw_data(cm_bytes))[:65536]
+	}
+
+	cg := Codegen{
+		arena             = arena,
+		program           = program,
+		target            = .Linux,
+		release           = release,
+		no_simd           = no_simd,
+		use_rip_rel       = true,
+		code              = code_buf,
+		rodata            = ro_buf,
+		patches           = ([^]Patch)(raw_data(p_bytes))[:131072],
+		fold_node_gen     = ([^]u32)(raw_data(fg_bytes))[:max_nodes + 1],
+		fold_kind         = ([^]u8)(raw_data(fk_bytes))[:max_nodes + 1],
+		fold_value        = ([^]u64)(raw_data(fv_bytes))[:max_nodes + 1],
+		compact_map       = compact_slice,
+		rodata_strs       = ([^]Rodata_Str_Entry)(raw_data(rs_bytes))[:RODATA_STR_BUCKETS],
+		inline_cache      = ic_bytes[:program.symbol_count + 1],
+	}
+	reachable_slice := ([^]bool)(raw_data(r_bytes))[:program.symbol_count + 1]
+	cg.reachable = reachable_slice
+
+	// Build reachability root set: entry, all `@(export)` procs, and all root-module non-foreign procs & globals.
+	root_bytes, ok_rt := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(u32), align_of(u32))
+	if !ok_rt do return fail
+	roots := ([^]u32)(raw_data(root_bytes))[:program.symbol_count + 1]
+	root_count := 0
+	if program.entry_symbol != 0 {
+		roots[root_count] = program.entry_symbol
+		root_count += 1
+	}
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		s := program.symbols[sid]
+		if s.is_polymorphic do continue
+		if s.kind == .Proc && !s.is_foreign && (s.is_export || s.module_index == 0) {
+			roots[root_count] = sid
+			root_count += 1
+		} else if s.kind == .Global && s.module_index == 0 {
+			roots[root_count] = sid
+			root_count += 1
+		}
+	}
+	compute_reachable_procs(&cg, roots[:root_count], reachable_slice)
+
+	// Reserve default Context bytes at the start of `.rodata` (always non-empty so `rodata_sym != 0`).
+	ctx_ro_off := cg.rodata.length
+	ctx_ro_size := u32(64)
+	if program.context_type != checker.TYPE_INVALID {
+		csz := program.types[program.context_type].size
+		if csz > ctx_ro_size do ctx_ro_size = csz
+	}
+	for _ in u32(0) ..< ctx_ro_size {
+		emit_u8(&cg.rodata, 0)
+	}
+
+	// Lay out reachable globals in `.data` and constant arrays in `.rodata`.
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		if !reachable_slice[sid] do continue
+		s := &program.symbols[sid]
+		if s.kind == .Global && !s.is_polymorphic {
+			t := program.types[s.type_id]
+			al := t.align
+			if al < 1 do al = 1
+			cg.data_size = u32(memory.align_forward(int(cg.data_size), int(al)))
+			s.global_offset = cg.data_size
+			cg.data_size += t.size
+		} else if s.kind == .Const && s.const_is_array {
+			emit_constant_array_rodata(&cg, sid)
+		}
+	}
+	if program.has_context_use && program.context_type != checker.TYPE_INVALID {
+		ctx_sz := program.types[program.context_type].size
+		cg.data_size = u32(memory.align_forward(int(cg.data_size), 8))
+		cg.ctx_ptr_data_off = cg.data_size
+		cg.data_size += 8
+		cg.ctx_sp_data_off = cg.data_size
+		cg.data_size += 8
+		cg.ctx_def_data_off = cg.data_size
+		cg.data_size += u32(memory.align_forward(int(ctx_sz), 8))
+		cg.ctx_frame_stride = u32(memory.align_forward(int(8 + ctx_sz), 8))
+		cg.ctx_frames_data_off = cg.data_size
+		cg.data_size += 32 * cg.ctx_frame_stride
+		cg.has_ctx_runtime = true
+	}
+
+	// Emit built-in runtime helper (if needed), all reachable checked procedures, and all declared foreign stubs.
+	if cg.uses_str_eq {
+		saved_track := cg.code.track_branches
+		cg.code.track_branches = false
+		emit_str_eq_helper(&cg)
+		cg.code.track_branches = saved_track
+	}
+
+	ps_bytes, ok_ps := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(u32), align_of(u32))
+	fs_bytes, ok_fs := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(u32), align_of(u32))
+	if !ok_ps || !ok_fs do return fail
+	proc_syms := ([^]u32)(raw_data(ps_bytes))[:program.symbol_count + 1]
+	foreign_syms := ([^]u32)(raw_data(fs_bytes))[:program.symbol_count + 1]
+	proc_count := 0
+	foreign_count := 0
+
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		s := &program.symbols[sid]
+		if s.kind == .Proc && s.checked && reachable_slice[sid] {
+			emit_procedure(&cg, sid)
+			proc_syms[proc_count] = sid
+			proc_count += 1
+		} else if s.kind == .Proc && s.is_foreign {
+			// Emit 6-byte patchable stub (`jmp rel32; int3`) so `elf.file_dynamic` and `elf.file_object` can patch it.
+			s.code_offset = cg.code.length
+			emit_u8(&cg.code, 0xE9)
+			emit_u32(&cg.code, 0)
+			emit_u8(&cg.code, 0xCC)
+			s.code_size = cg.code.length - s.code_offset
+			proc_syms[proc_count] = sid
+			proc_count += 1
+			if reachable_slice[sid] {
+				foreign_syms[foreign_count] = sid
+				foreign_count += 1
+			}
+		}
+	}
+
+	// Pre-intern static string literal global initializers into `.rodata` before finalizing section offsets.
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		if !reachable_slice[sid] do continue
+		s := program.symbols[sid]
+		if s.kind != .Global || s.is_polymorphic || s.is_static_local do continue
+		gf := &program.files[s.file_index]
+		gd := gf.ast.nodes[s.decl_node]
+		if gd.b == parser.NO_NODE do continue
+		gt := program.types[checker.type_unwrap_distinct(program, s.type_id)]
+		if gt.kind == .String {
+			sv, sok := checker.eval_const_string(program, s.file_index, gd.b)
+			if sok {
+				_ = rodata_add_string(&cg, sv)
+			}
+		}
+	}
+
+	// Compute flat `[text | rodata | data]` section offsets (page-aligned for ELF/PE segments).
+	rodata_start := u32(memory.align_forward(int(cg.code.length), 0x1000))
+	if rodata_start == 0 do rodata_start = 0x1000
+	rodata_aligned := u32(memory.align_forward(int(cg.rodata.length), 0x1000))
+	if rodata_aligned == 0 do rodata_aligned = 0x1000
+	data_start := rodata_start + rodata_aligned
+	data_bytes := u32(memory.align_forward(int(cg.data_size), 0x1000))
+	if data_bytes == 0 do data_bytes = 0x1000
+	total_image := data_start + data_bytes
+
+	image, ok_img := memory.arena_allocate_bytes(arena, int(total_image), 16)
+	rb_bytes, ok_rb := memory.arena_allocate_bytes(arena, int(cg.patch_count + program.symbol_count + 64) * size_of(u32), align_of(u32))
+	cr_bytes, ok_cr := memory.arena_allocate_bytes(arena, int(cg.patch_count + 16) * 3 * size_of(u32), align_of(u32))
+	if !ok_img || !ok_rb || !ok_cr do return fail
+	rebases := ([^]u32)(raw_data(rb_bytes))[:cg.patch_count + program.symbol_count + 64]
+	code_refs := ([^]u32)(raw_data(cr_bytes))[:(cg.patch_count + 16) * 3]
+	rebase_count := 0
+	cref_count := 0
+
+	// Resolve all patches relative to flat image base 0 and record `code_references` & `rebases`.
+	cg.code.track_branches = false
+	for i in u32(0) ..< cg.patch_count {
+		pt := cg.patches[i]
+		if pt.kind == .Call_Rel32 {
+			target_off := program.symbols[pt.target].code_offset
+			patch_rel32_raw(&cg.code, pt.code_offset, target_off)
+		} else if pt.kind == .Call_Str_Eq {
+			patch_rel32_raw(&cg.code, pt.code_offset, cg.str_eq_offset)
+		} else if pt.kind == .Proc_Rip32 {
+			target_off := program.symbols[pt.target].code_offset
+			next_off := pt.code_offset + 4
+			patch_u32(&cg.code, pt.code_offset, u32(i32(i64(target_off) - i64(next_off))))
+		} else if pt.kind == .Rodata_Rip32 {
+			target_off := rodata_start + pt.target
+			next_off := pt.code_offset + 4
+			patch_u32(&cg.code, pt.code_offset, u32(i32(i64(target_off) - i64(next_off))))
+			code_refs[cref_count * 3 + 0] = pt.code_offset
+			code_refs[cref_count * 3 + 1] = 1
+			code_refs[cref_count * 3 + 2] = pt.target
+			cref_count += 1
+		} else if pt.kind == .Data_Rip32 {
+			target_off := data_start + pt.target
+			next_off := pt.code_offset + 4
+			patch_u32(&cg.code, pt.code_offset, u32(i32(i64(target_off) - i64(next_off))))
+			code_refs[cref_count * 3 + 0] = pt.code_offset
+			code_refs[cref_count * 3 + 1] = 2
+			code_refs[cref_count * 3 + 2] = pt.target
+			cref_count += 1
+		} else if pt.kind == .Rodata_Ptr64 {
+			patch_u64(&cg.rodata, pt.code_offset, u64(rodata_start + pt.target))
+			rebases[rebase_count] = rodata_start + pt.code_offset
+			rebase_count += 1
+		} else if pt.kind == .Proc_Addr64 {
+			patch_u64(&cg.code, pt.code_offset, u64(program.symbols[pt.target].code_offset))
+		} else if pt.kind == .Rodata_64 {
+			patch_u64(&cg.code, pt.code_offset, u64(rodata_start + pt.target))
+		} else if pt.kind == .Data_64 {
+			patch_u64(&cg.code, pt.code_offset, u64(data_start + pt.target))
+		}
+	}
+
+	// Copy `.text` and `.rodata` into flat image (`.data` is already zero-initialized by arena).
+	if cg.code.length > 0 {
+		_ = memory.bytes_copy(image[:cg.code.length], cg.code.data[:cg.code.length])
+	}
+	if cg.rodata.length > 0 {
+		_ = memory.bytes_copy(image[rodata_start : rodata_start + cg.rodata.length], cg.rodata.data[:cg.rodata.length])
+	}
+
+	// Populate static `.data` global initializers and record their `.data` rebases (string pointers & proc-pointer tables).
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		if !reachable_slice[sid] do continue
+		s := program.symbols[sid]
+		if s.kind != .Global || s.is_polymorphic || s.is_static_local do continue
+		gf := &program.files[s.file_index]
+		gd := gf.ast.nodes[s.decl_node]
+		if gd.b == parser.NO_NODE do continue
+		gt := program.types[checker.type_unwrap_distinct(program, s.type_id)]
+		base_at := data_start + s.global_offset
+		if gt.kind == .String {
+			sv, sok := checker.eval_const_string(program, s.file_index, gd.b)
+			if sok {
+				str_off := rodata_add_string(&cg, sv)
+				ws_put_u64(image, base_at, u64(rodata_start + str_off))
+				ws_put_u64(image, base_at + 8, u64(len(sv)))
+				rebases[rebase_count] = base_at
+				rebase_count += 1
+			}
+		} else if gt.kind == .Array {
+			el_t := program.types[checker.type_unwrap_distinct(program, gt.element_type)]
+			init_n := gf.ast.nodes[gd.b]
+			if el_t.kind == .Proc && init_n.kind == .Expr_Compound {
+				el := init_n.b
+				idx := u32(0)
+				for el != parser.NO_NODE && idx < gt.array_length {
+					esym := gf.node_symbols[el]
+					if esym > 0 && esym < checker.BUILTIN_SYMBOL_BASE && program.symbols[esym].kind == .Proc {
+						at := base_at + idx * 8
+						ws_put_u64(image, at, u64(program.symbols[esym].code_offset))
+						rebases[rebase_count] = at
+						rebase_count += 1
+					}
+					idx += 1
+					el = gf.ast.nodes[el].next
+				}
+			}
+		} else if gt.kind == .Proc {
+			esym := gf.node_symbols[gd.b]
+			if esym > 0 && esym < checker.BUILTIN_SYMBOL_BASE && program.symbols[esym].kind == .Proc {
+				ws_put_u64(image, base_at, u64(program.symbols[esym].code_offset))
+				rebases[rebase_count] = base_at
+				rebase_count += 1
+			}
+		}
+	}
+
+	return checker.Workspace_Compile_Output{
+		image           = image[:total_image],
+		rebases         = rebases[:rebase_count],
+		code_references = code_refs[:cref_count * 3],
+		rodata_start    = rodata_start,
+		data_start      = data_start,
+		context_place   = i64(rodata_start + ctx_ro_off),
+		proc_syms       = proc_syms[:proc_count],
+		foreign_syms    = foreign_syms[:foreign_count],
+		ok              = true,
+	}
+}

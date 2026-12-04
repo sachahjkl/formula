@@ -1,0 +1,3 @@
+type: Added
+
+**Self-hosting compiler Wave 8 parity**: `selfhost/` now supports `#soa` arrays and slices, `interface` constraints, `#sparse[Enum]T`, value-parameterized and specialized polymorphism, pattern-matching `switch` and `is` bindings, `for #simd`/`#reduce`, iterator and `#reverse` loops, tuple-to-argument unpacking, 128-bit `bit_set` and `enum` values, extended SIMD/overflow/kernel `base:intrinsics`, live-range stack-slot coloring, full negative diagnostics, CLI `docs`/`tokens`/`measure`/`ir` commands, and `base:compiler` workspaces capable of running `selfhost/build.fm` directly, reaching 206/206 `check` and 204/206 native debug and `--release` `test` passes across `tests/*.fm` while maintaining bit-exact debug and release bootstrap fixed points.

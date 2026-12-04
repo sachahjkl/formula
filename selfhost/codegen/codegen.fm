@@ -31,9 +31,9 @@ Patch :: struct {
 Loop_State :: struct {
 	continue_target:  u32,
 	continue_is_back: bool,
-	continue_patches: [32]u32,
+	continue_patches: [128]u32,
 	continue_count:   u32,
-	break_patches:    [32]u32,
+	break_patches:    [128]u32,
 	break_count:      u32,
 	defer_depth:      u32,
 	label:            string,
@@ -73,6 +73,7 @@ Codegen :: struct {
 	proc_symbol:    u32,
 	proc_type:      u32,
 	is_entry_main:  bool,
+	in_global_init: bool,
 	frame_size:     u32,
 	stack_delta:    i32,
 	scope_depth:    u32,
@@ -80,7 +81,7 @@ Codegen :: struct {
 	defer_count:    u32,
 	loops:          [32]Loop_State,
 	loop_depth:     u32,
-	return_patches: [256]u32,
+	return_patches: [2048]u32,
 	return_count:   u32,
 	// Generation-stamped O(1) constant-folding memoization table per file.
 	fold_gen:       u32,
@@ -117,10 +118,11 @@ Codegen :: struct {
 	pending_label:     string,
 	fallthrough_patches: [16]u32,
 	fallthrough_count: u32,
+	use_rip_rel:       bool,
 }
 
 emit_addr_patchable :: proc(cg: ^Codegen, dst_reg: u8, kind: Patch_Kind, target: u32) {
-	if cg.target == .Modus || cg.release {
+	if cg.target == .Modus || cg.release || cg.use_rip_rel {
 		at := emit_lea_rip32(&cg.code, dst_reg)
 		rip_kind := Patch_Kind.Proc_Rip32
 		if kind == .Rodata_64 do rip_kind = .Rodata_Rip32
@@ -178,7 +180,7 @@ is_scalar_type :: proc(p: ^checker.Program, tid: u32) -> bool {
 	t := p.types[cur]
 	if t.size > 8 do return false
 	k := t.kind
-	return k == .Bool || k == .Int || k == .Float || k == .Enum || k == .Bit_Set || k == .Pointer || k == .Rawptr || k == .Proc || k == .Nil || k == .Untyped_Int || k == .Untyped_Float || k == .Untyped_Bool
+	return k == .Bool || k == .Int || k == .Float || k == .Enum || k == .Bit_Set || k == .Pointer || k == .Rawptr || k == .Proc || k == .Nil || k == .Untyped_Int || k == .Untyped_Float || k == .Untyped_Bool || k == .Typeid || k == .Cstring
 }
 
 is_int128_type :: proc(p: ^checker.Program, tid: u32) -> bool {
@@ -186,6 +188,13 @@ is_int128_type :: proc(p: ^checker.Program, tid: u32) -> bool {
 	cur := checker.type_unwrap_distinct(p, tid)
 	t := p.types[cur]
 	return t.kind == .Int && t.size == 16
+}
+
+is_wide_bitset_type :: proc(p: ^checker.Program, tid: u32) -> bool {
+	if tid == checker.TYPE_INVALID do return false
+	cur := checker.type_unwrap_distinct(p, tid)
+	t := p.types[cur]
+	return t.kind == .Bit_Set && t.size == 16
 }
 
 // Stores 64-bit scalar in RAX widened to 128 bits at `[dst_reg + 0..15]`.
@@ -326,6 +335,169 @@ emit_int128_binary_stack :: proc(cg: ^Codegen, tk: lexer.Token_Kind, is_signed: 
 		patch_rel32(&cg.code, j_done2, done_pos)
 		emit_store_mem(&cg.code, dst_reg, 0, REG_RAX, 8)
 		emit_store_mem(&cg.code, dst_reg, 8, REG_RDX, 8)
+		return
+	}
+	if tk == .Slash || tk == .Slash_Assign || tk == .Percent || tk == .Percent_Assign || tk == .Percent_Percent || tk == .Percent_Percent_Assign {
+		// 128-bit restoring binary division/modulo using only scratch regs (RAX, RCX, RDX, RSI, RDI) + 80B stack.
+		// On entry: [rsp+0..15] = orig_a, [rsp+16..31] = orig_b, dst_reg = destination address.
+		cg_push(cg, dst_reg)
+		cg_sub_rsp(cg, 80)
+		// [rsp+0..15] = n/q, [rsp+16..31] = d, [rsp+32..47] = r, [rsp+48..55] = loop_cnt, [rsp+56..63] = sign_flags
+		// [rsp+80] = saved dst_reg, [rsp+88..103] = orig_a, [rsp+104..119] = orig_b.
+		emit_load_mem(&cg.code, REG_RAX, REG_RSP, 88, 8, false)
+		emit_load_mem(&cg.code, REG_RDX, REG_RSP, 96, 8, false)
+		emit_store_mem(&cg.code, REG_RSP, 0, REG_RAX, 8)
+		emit_store_mem(&cg.code, REG_RSP, 8, REG_RDX, 8)
+		emit_load_mem(&cg.code, REG_RAX, REG_RSP, 104, 8, false)
+		emit_load_mem(&cg.code, REG_RDX, REG_RSP, 112, 8, false)
+		emit_store_mem(&cg.code, REG_RSP, 16, REG_RAX, 8)
+		emit_store_mem(&cg.code, REG_RSP, 24, REG_RDX, 8)
+		emit_mov_ri64(&cg.code, REG_RAX, 0)
+		emit_store_mem(&cg.code, REG_RSP, 32, REG_RAX, 8)
+		emit_store_mem(&cg.code, REG_RSP, 40, REG_RAX, 8)
+		emit_store_mem(&cg.code, REG_RSP, 56, REG_RAX, 8)
+
+		if is_signed {
+			// Check sign of n (bit 0 of sign_flags).
+			emit_load_mem(&cg.code, REG_RDX, REG_RSP, 8, 8, false)
+			emit_test_rr(&cg.code, REG_RDX, REG_RDX)
+			j_npos := emit_jcc(&cg.code, CC_GE)
+			emit_mov_ri64(&cg.code, REG_RCX, 1)
+			emit_store_mem(&cg.code, REG_RSP, 56, REG_RCX, 8)
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+			emit_not(&cg.code, REG_RAX)
+			emit_not(&cg.code, REG_RDX)
+			emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RCX)
+			emit_mov_ri64(&cg.code, REG_RCX, 0)
+			emit_alu_rr(&cg.code, 0x11, REG_RDX, REG_RCX)
+			emit_store_mem(&cg.code, REG_RSP, 0, REG_RAX, 8)
+			emit_store_mem(&cg.code, REG_RSP, 8, REG_RDX, 8)
+			patch_rel32(&cg.code, j_npos, cg.code.length)
+
+			// Check sign of d (bit 1 of sign_flags).
+			emit_load_mem(&cg.code, REG_RDX, REG_RSP, 24, 8, false)
+			emit_test_rr(&cg.code, REG_RDX, REG_RDX)
+			j_dpos := emit_jcc(&cg.code, CC_GE)
+			emit_load_mem(&cg.code, REG_RCX, REG_RSP, 56, 8, false)
+			emit_mov_ri64(&cg.code, REG_RAX, 2)
+			emit_alu_rr(&cg.code, 0x09, REG_RCX, REG_RAX)
+			emit_store_mem(&cg.code, REG_RSP, 56, REG_RCX, 8)
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 16, 8, false)
+			emit_not(&cg.code, REG_RAX)
+			emit_not(&cg.code, REG_RDX)
+			emit_mov_ri64(&cg.code, REG_RCX, 1)
+			emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RCX)
+			emit_mov_ri64(&cg.code, REG_RCX, 0)
+			emit_alu_rr(&cg.code, 0x11, REG_RDX, REG_RCX)
+			emit_store_mem(&cg.code, REG_RSP, 16, REG_RAX, 8)
+			emit_store_mem(&cg.code, REG_RSP, 24, REG_RDX, 8)
+			patch_rel32(&cg.code, j_dpos, cg.code.length)
+		}
+
+		emit_mov_ri64(&cg.code, REG_RAX, 128)
+		emit_store_mem(&cg.code, REG_RSP, 48, REG_RAX, 8)
+		div_loop := cg.code.length
+		// Shift 256-bit (r_hi:r_lo:n_hi:n_lo) left by 1 bit.
+		emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+		emit_load_mem(&cg.code, REG_RDX, REG_RSP, 8, 8, false)
+		emit_load_mem(&cg.code, REG_RCX, REG_RSP, 32, 8, false)
+		emit_load_mem(&cg.code, REG_RSI, REG_RSP, 40, 8, false)
+		emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RAX) // add rax, rax (CF = old n_lo.63)
+		emit_alu_rr(&cg.code, 0x11, REG_RDX, REG_RDX) // adc rdx, rdx (CF = old n_hi.63)
+		emit_alu_rr(&cg.code, 0x11, REG_RCX, REG_RCX) // adc rcx, rcx (CF = old r_lo.63)
+		emit_alu_rr(&cg.code, 0x11, REG_RSI, REG_RSI) // adc rsi, rsi
+		emit_store_mem(&cg.code, REG_RSP, 0, REG_RAX, 8)
+		emit_store_mem(&cg.code, REG_RSP, 8, REG_RDX, 8)
+		emit_store_mem(&cg.code, REG_RSP, 32, REG_RCX, 8)
+		emit_store_mem(&cg.code, REG_RSP, 40, REG_RSI, 8)
+
+		// Compute r - d into (RCX, RSI); if no borrow (CC_AE), commit r = r - d and n_lo |= 1.
+		emit_load_mem(&cg.code, REG_RAX, REG_RSP, 16, 8, false)
+		emit_load_mem(&cg.code, REG_RDX, REG_RSP, 24, 8, false)
+		emit_alu_rr(&cg.code, 0x29, REG_RCX, REG_RAX) // sub rcx, d_lo
+		emit_alu_rr(&cg.code, 0x19, REG_RSI, REG_RDX) // sbb rsi, d_hi
+		j_borrow := emit_jcc(&cg.code, CC_B)
+		emit_store_mem(&cg.code, REG_RSP, 32, REG_RCX, 8)
+		emit_store_mem(&cg.code, REG_RSP, 40, REG_RSI, 8)
+		emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+		emit_mov_ri64(&cg.code, REG_RCX, 1)
+		emit_alu_rr(&cg.code, 0x09, REG_RAX, REG_RCX)
+		emit_store_mem(&cg.code, REG_RSP, 0, REG_RAX, 8)
+		patch_rel32(&cg.code, j_borrow, cg.code.length)
+
+		emit_load_mem(&cg.code, REG_RAX, REG_RSP, 48, 8, false)
+		emit_sub_ri32(&cg.code, REG_RAX, 1)
+		emit_store_mem(&cg.code, REG_RSP, 48, REG_RAX, 8)
+		emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+		j_cont := emit_jcc(&cg.code, CC_NE)
+		patch_rel32(&cg.code, j_cont, div_loop)
+
+		is_quot := tk == .Slash || tk == .Slash_Assign
+		is_floor := tk == .Percent_Percent || tk == .Percent_Percent_Assign
+		if is_quot {
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+			emit_load_mem(&cg.code, REG_RDX, REG_RSP, 8, 8, false)
+			if is_signed {
+				// Negate q if n_neg != d_neg (sign_flags == 1 || sign_flags == 2).
+				emit_load_mem(&cg.code, REG_RCX, REG_RSP, 56, 8, false)
+				emit_alu_ri32(&cg.code, 7, REG_RCX, 1)
+				j_neg1 := emit_jcc(&cg.code, CC_E)
+				emit_alu_ri32(&cg.code, 7, REG_RCX, 2)
+				j_qdone := emit_jcc(&cg.code, CC_NE)
+				patch_rel32(&cg.code, j_neg1, cg.code.length)
+				emit_not(&cg.code, REG_RAX)
+				emit_not(&cg.code, REG_RDX)
+				emit_mov_ri64(&cg.code, REG_RCX, 1)
+				emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RCX)
+				emit_mov_ri64(&cg.code, REG_RCX, 0)
+				emit_alu_rr(&cg.code, 0x11, REG_RDX, REG_RCX)
+				patch_rel32(&cg.code, j_qdone, cg.code.length)
+			}
+		} else {
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 32, 8, false)
+			emit_load_mem(&cg.code, REG_RDX, REG_RSP, 40, 8, false)
+			if is_signed {
+				// Truncated remainder takes the sign of dividend n (sign_flags & 1).
+				emit_load_mem(&cg.code, REG_RCX, REG_RSP, 56, 8, false)
+				emit_mov_ri64(&cg.code, REG_RSI, 1)
+				emit_alu_rr(&cg.code, 0x21, REG_RCX, REG_RSI)
+				emit_test_rr(&cg.code, REG_RCX, REG_RCX)
+				j_rpos := emit_jcc(&cg.code, CC_E)
+				emit_not(&cg.code, REG_RAX)
+				emit_not(&cg.code, REG_RDX)
+				emit_mov_ri64(&cg.code, REG_RCX, 1)
+				emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RCX)
+				emit_mov_ri64(&cg.code, REG_RCX, 0)
+				emit_alu_rr(&cg.code, 0x11, REG_RDX, REG_RCX)
+				patch_rel32(&cg.code, j_rpos, cg.code.length)
+
+				if is_floor {
+					// If r != 0 && (n_neg != d_neg), r += orig_b.
+					emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
+					emit_alu_rr(&cg.code, 0x09, REG_RCX, REG_RDX)
+					emit_test_rr(&cg.code, REG_RCX, REG_RCX)
+					j_rz := emit_jcc(&cg.code, CC_E)
+					emit_load_mem(&cg.code, REG_RCX, REG_RSP, 56, 8, false)
+					emit_alu_ri32(&cg.code, 7, REG_RCX, 1)
+					j_fadd := emit_jcc(&cg.code, CC_E)
+					emit_alu_ri32(&cg.code, 7, REG_RCX, 2)
+					j_fdone := emit_jcc(&cg.code, CC_NE)
+					patch_rel32(&cg.code, j_fadd, cg.code.length)
+					emit_load_mem(&cg.code, REG_RCX, REG_RSP, 104, 8, false)
+					emit_load_mem(&cg.code, REG_RSI, REG_RSP, 112, 8, false)
+					emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RCX)
+					emit_alu_rr(&cg.code, 0x11, REG_RDX, REG_RSI)
+					patch_rel32(&cg.code, j_rz, cg.code.length)
+					patch_rel32(&cg.code, j_fdone, cg.code.length)
+				}
+			}
+		}
+
+		emit_load_mem(&cg.code, REG_RDI, REG_RSP, 80, 8, false)
+		emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+		emit_store_mem(&cg.code, REG_RDI, 8, REG_RDX, 8)
+		cg_add_rsp(cg, 80)
+		cg_pop(cg, REG_RDI)
 		return
 	}
 }
@@ -593,6 +765,25 @@ emit_simd_binary_xmm :: proc(cg: ^Codegen, simd_type: u32, tk: lexer.Token_Kind)
 		emit_sse2_packed_rr(&cg.code, 0xD4, XMM_0, XMM_2)        // paddq xmm0, xmm2
 		return
 	}
+	if tk == .Slash || tk == .Slash_Assign || tk == .Percent || tk == .Percent_Assign {
+		signed := checker.type_is_signed(p, st.element_type)
+		is_rem := tk == .Percent || tk == .Percent_Assign
+		cg_sub_rsp(cg, 32)
+		emit_movdqu_store(&cg.code, REG_RSP, 0, XMM_0)
+		emit_movdqu_store(&cg.code, REG_RSP, 16, XMM_1)
+		for lane in u32(0) ..< st.array_length {
+			off := i32(lane * elem_size)
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, off, elem_size, signed)
+			emit_load_mem(&cg.code, REG_RCX, REG_RSP, 16 + off, elem_size, signed)
+			if signed do emit_idiv_r(&cg.code, REG_RCX)
+			else do emit_div_r(&cg.code, REG_RCX)
+			res_reg := REG_RDX if is_rem else REG_RAX
+			emit_store_mem(&cg.code, REG_RSP, off, res_reg, elem_size)
+		}
+		emit_movdqu_load(&cg.code, XMM_0, REG_RSP, 0)
+		cg_add_rsp(cg, 32)
+		return
+	}
 }
 
 // Emits baseline 128-bit SSE2 unary vector operation on `XMM_0` -> `XMM_0`.
@@ -671,11 +862,37 @@ emit_scalar_minmax :: proc(cg: ^Codegen, is_min: bool, elem_t: u32) {
 	patch_rel32(&cg.code, j_keep, cg.code.length)
 }
 
-// Emits the base data pointer of a byte slice, string, array, or array pointer into RAX.
+// Resolves pointer target, value argument nodes, and element type for both
+// method-style (`atomic_var.add(v)`) and intrinsic-style (`intrinsics.atomic_add(&x, v)`) calls.
+atomic_call_info :: proc(cg: ^Codegen, call_node: u32) -> (is_method: bool, inner_type: u32, val1: u32, val2: u32) {
+	p := cg.program
+	f := &p.files[cg.file_index]
+	n := f.ast.nodes[call_node]
+	if f.node_types[n.a] != checker.TYPE_INVALID && p.types[f.node_types[n.a]].kind == .Atomic {
+		inner := p.types[f.node_types[n.a]].element_type
+		v1 := n.b
+		v2 := f.ast.nodes[v1].next if v1 != parser.NO_NODE else parser.NO_NODE
+		return true, inner, v1, v2
+	}
+	ptr_arg := n.b
+	ptr_t := f.node_types[ptr_arg]
+	inner := p.types[ptr_t].element_type if ptr_t != checker.TYPE_INVALID else checker.TYPE_INT
+	v1 := f.ast.nodes[ptr_arg].next if ptr_arg != parser.NO_NODE else parser.NO_NODE
+	v2 := f.ast.nodes[v1].next if v1 != parser.NO_NODE else parser.NO_NODE
+	return false, inner, v1, v2
+}
+
+// Emits the address of the atomic target into RAX.
 emit_atomic_addr_rax :: proc(cg: ^Codegen, call_node: u32) {
 	p := cg.program
 	f := &p.files[cg.file_index]
-	sel := f.ast.nodes[f.ast.nodes[call_node].a]
+	n := f.ast.nodes[call_node]
+	if f.node_types[n.a] == checker.TYPE_INVALID || p.types[f.node_types[n.a]].kind != .Atomic {
+		// `intrinsics.atomic_*(&x, ...)`: first argument is pointer.
+		emit_expr_scalar(cg, n.b)
+		return
+	}
+	sel := f.ast.nodes[n.a]
 	base := sel.a
 	bt := f.node_types[base]
 	if bt != checker.TYPE_INVALID && p.types[bt].kind == .Pointer {
@@ -719,7 +936,10 @@ rodata_emit_ct_value :: proc(cg: ^Codegen, tid: u32, cv: checker.Ct_Value) {
 		if t.size == 1 do emit_u8(&cg.rodata, u8(v))
 		else if t.size == 2 do emit_u16(&cg.rodata, u16(v))
 		else if t.size == 4 do emit_u32(&cg.rodata, u32(v))
-		else do emit_u64(&cg.rodata, v)
+		else if t.size == 16 {
+			emit_u64(&cg.rodata, v)
+			emit_u64(&cg.rodata, cv.int_hi)
+		} else do emit_u64(&cg.rodata, v)
 		return
 	}
 	if t.kind == .Array || t.kind == .Simd {
@@ -925,6 +1145,11 @@ emit_load_local :: proc(cg: ^Codegen, dst_reg: u8, lid: u32) {
 	}
 	p := cg.program
 	loc := p.locals[resolved]
+	if loc.static_symbol != 0 {
+		emit_addr_patchable(cg, dst_reg, .Data_64, p.symbols[loc.static_symbol].global_offset)
+		emit_load_mem(&cg.code, dst_reg, dst_reg, 0, p.types[loc.type_id].size, scalar_load_signed(p, loc.type_id))
+		return
+	}
 	if loc.is_ref {
 		emit_load_mem(&cg.code, dst_reg, REG_RBP, local_stack_offset(cg, resolved), 8, false)
 		emit_load_mem(&cg.code, dst_reg, dst_reg, 0, p.types[loc.type_id].size, scalar_load_signed(p, loc.type_id))
@@ -938,9 +1163,16 @@ emit_store_local :: proc(cg: ^Codegen, lid: u32, src_reg: u8) {
 	p := cg.program
 	loc := p.locals[lid]
 	sz := p.types[loc.type_id].size
+	if loc.static_symbol != 0 {
+		addr_reg := REG_RCX if src_reg != REG_RCX else REG_RDX
+		emit_addr_patchable(cg, addr_reg, .Data_64, p.symbols[loc.static_symbol].global_offset)
+		emit_store_mem(&cg.code, addr_reg, 0, src_reg, sz)
+		return
+	}
 	if loc.is_ref {
-		emit_load_mem(&cg.code, REG_R11, REG_RBP, local_stack_offset(cg, lid), 8, false)
-		emit_store_mem(&cg.code, REG_R11, 0, src_reg, sz)
+		addr_reg := REG_RCX if src_reg != REG_RCX else REG_RDX
+		emit_load_mem(&cg.code, addr_reg, REG_RBP, local_stack_offset(cg, lid), 8, false)
+		emit_store_mem(&cg.code, addr_reg, 0, src_reg, sz)
 		return
 	}
 	r := local_reg(cg, lid)
@@ -1000,7 +1232,9 @@ emit_addr :: proc(cg: ^Codegen, node: u32) {
 		sym := f.node_symbols[node]
 		if sym >= checker.LOCAL_SYMBOL_BASE {
 			lid := sym - checker.LOCAL_SYMBOL_BASE
-			if p.locals[lid].is_ref {
+			if p.locals[lid].static_symbol != 0 {
+				emit_addr_patchable(cg, REG_RAX, .Data_64, p.symbols[p.locals[lid].static_symbol].global_offset)
+			} else if p.locals[lid].is_ref {
 				emit_load_mem(&cg.code, REG_RAX, REG_RBP, local_stack_offset(cg, lid), 8, false)
 			} else {
 				emit_lea_mem(&cg.code, REG_RAX, REG_RBP, local_stack_offset(cg, lid))
@@ -1041,13 +1275,20 @@ emit_addr :: proc(cg: ^Codegen, node: u32) {
 	}
 
 	if n.kind == .Expr_Type_Assert || n.kind == .Expr_Maybe_Unwrap {
-		base_t := f.node_types[n.a]
+		base_t := checker.type_unwrap_distinct(p, f.node_types[n.a])
 		union_type := base_t
 		if p.types[base_t].kind == .Pointer {
-			union_type = p.types[base_t].element_type
+			union_type = checker.type_unwrap_distinct(p, p.types[base_t].element_type)
 			emit_expr_scalar(cg, n.a)
-		} else {
+		} else if is_lvalue(cg, n.a) {
 			emit_addr(cg, n.a)
+		} else {
+			ut_sz := u32(memory.align_forward(int(p.types[union_type].size), 16))
+			if ut_sz < 16 do ut_sz = 16
+			cg_sub_rsp(cg, ut_sz)
+			emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+			emit_expr_into(cg, n.a, REG_RDI)
+			emit_mov_rr(&cg.code, REG_RAX, REG_RSP)
 		}
 		ut := p.types[union_type]
 		emit_mov_rr(&cg.code, REG_RDX, REG_RAX)
@@ -1086,8 +1327,45 @@ emit_addr :: proc(cg: ^Codegen, node: u32) {
 				}
 			}
 		}
+		// Struct field access on `#soa` element (`p[i].field` / `s[i].field`).
+		if n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Index {
+			idx_n := f.ast.nodes[n.a]
+			raw_bt := checker.type_unwrap_distinct(p, f.node_types[idx_n.a])
+			is_ptr_soa := p.types[raw_bt].kind == .Pointer && !p.types[raw_bt].is_multi
+			soa_tid := checker.type_unwrap_distinct(p, p.types[raw_bt].element_type) if is_ptr_soa else raw_bt
+			soa_t := p.types[soa_tid]
+			if soa_t.is_soa {
+				st := p.types[soa_t.element_type]
+				fname := checker.node_tok_text(p, cg.file_index, n.token)
+				fi := u32(0)
+				fsz := u32(1)
+				for k in u32(0) ..< st.field_count {
+					if p.fields[st.first_field + k].name == fname {
+						fi = k
+						fsz = p.types[p.fields[st.first_field + k].type_id].size
+						break
+					}
+				}
+				if soa_t.kind == .Array {
+					if is_ptr_soa do emit_expr_scalar(cg, idx_n.a)
+					else do emit_addr(cg, idx_n.a)
+					col_off := p.fields[soa_t.first_field + fi].offset
+					if col_off != 0 do emit_add_ri32(&cg.code, REG_RAX, i32(col_off))
+				} else {
+					if is_ptr_soa do emit_expr_scalar(cg, idx_n.a)
+					else do emit_addr(cg, idx_n.a)
+					emit_load_mem(&cg.code, REG_RAX, REG_RAX, i32(fi * 8), 8, false)
+				}
+				cg_push(cg, REG_RAX)
+				emit_expr_scalar(cg, idx_n.b)
+				emit_scale_reg(cg, REG_RAX, fsz)
+				cg_pop(cg, REG_RCX)
+				emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RCX)
+				return
+			}
+		}
 		// Struct field access (auto-deref if base is a pointer).
-		bt := f.node_types[n.a]
+		bt := checker.type_unwrap_distinct(p, f.node_types[n.a])
 		if p.types[bt].kind == .Pointer {
 			emit_expr_scalar(cg, n.a)
 		} else {
@@ -1101,15 +1379,20 @@ emit_addr :: proc(cg: ^Codegen, node: u32) {
 	}
 
 	if n.kind == .Expr_Index {
-		bt := f.node_types[n.a]
+		bt := checker.type_unwrap_distinct(p, f.node_types[n.a])
 		t := p.types[bt]
 		elem_type := t.element_type
 		arr_low := i64(0)
 		if t.kind == .Array && t.index_enum != 0 do arr_low = t.array_low
 		if t.kind == .String do elem_type = checker.TYPE_U8
-		else if t.kind == .Pointer && p.types[t.element_type].kind == .Array {
-			elem_type = p.types[t.element_type].element_type
-			if p.types[t.element_type].index_enum != 0 do arr_low = p.types[t.element_type].array_low
+		else if t.kind == .Pointer && !t.is_multi {
+			pt_el := p.types[checker.type_unwrap_distinct(p, t.element_type)]
+			if pt_el.kind == .Array || pt_el.kind == .Slice {
+				elem_type = pt_el.element_type
+				if pt_el.kind == .Array && pt_el.index_enum != 0 do arr_low = pt_el.array_low
+			} else if pt_el.kind == .String {
+				elem_type = checker.TYPE_U8
+			}
 		}
 		elem_size := p.types[elem_type].size
 
@@ -1118,6 +1401,12 @@ emit_addr :: proc(cg: ^Codegen, node: u32) {
 			emit_addr(cg, n.a)
 		} else if t.kind == .Pointer {
 			emit_expr_scalar(cg, n.a)
+			if !t.is_multi {
+				pt_el := p.types[checker.type_unwrap_distinct(p, t.element_type)]
+				if pt_el.kind == .Slice || pt_el.kind == .String {
+					emit_load_mem(&cg.code, REG_RAX, REG_RAX, 0, 8, false)
+				}
+			}
 		} else {
 			// Slice or string: first 8 bytes at [addr] is the data pointer.
 			if is_lvalue(cg, n.a) {
@@ -1149,9 +1438,19 @@ emit_addr :: proc(cg: ^Codegen, node: u32) {
 			}
 		}
 		cg_push(cg, REG_RAX) // save base ptr
-		emit_expr_scalar(cg, n.b) // index in RAX
+		idx_t := f.node_types[n.b]
+		if idx_t != checker.TYPE_INVALID && p.types[idx_t].size == 16 {
+			cg_sub_rsp(cg, 16)
+			emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+			emit_expr_into(cg, n.b, REG_RDI)
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+			cg_add_rsp(cg, 16)
+		} else {
+			emit_expr_scalar(cg, n.b) // index in RAX
+		}
 		if arr_low != 0 {
-			emit_sub_ri32(&cg.code, REG_RAX, i32(arr_low))
+			emit_mov_ri64(&cg.code, REG_RCX, u64(arr_low))
+			emit_alu_rr(&cg.code, 0x29, REG_RAX, REG_RCX)
 		}
 		emit_scale_reg(cg, REG_RAX, elem_size)
 		cg_pop(cg, REG_RCX) // base ptr
@@ -1467,7 +1766,7 @@ try_emit_sib_index_load :: proc(cg: ^Codegen, node: u32) -> bool {
 	}
 
 	// Case 2: pointer local in a register (`preg`).
-	if t.kind == .Pointer {
+	if t.kind == .Pointer && p.types[checker.type_unwrap_distinct(p, t.element_type)].kind != .Slice && p.types[checker.type_unwrap_distinct(p, t.element_type)].kind != .String {
 		preg := expr_local_reg(cg, n.a)
 		if preg != REG_NONE {
 			cidx, cok := fold_const_int_typed(cg, n.b)
@@ -1583,6 +1882,12 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 	if n.kind == .Expr_Bool {
 		if f.ast.tokens[n.token].kind == .Keyword_True do emit_mov_ri64(&cg.code, REG_RAX, 1)
 		else do emit_mov_ri64(&cg.code, REG_RAX, 0)
+		return
+	}
+	if n.kind == .Expr_String {
+		s, _ := lexer.unescape_string(cg.arena, checker.node_tok_text(p, cg.file_index, n.token))
+		ro_off := rodata_add_string(cg, s)
+		emit_addr_patchable(cg, REG_RAX, .Rodata_64, ro_off)
 		return
 	}
 	if n.kind == .Expr_Nil {
@@ -1707,6 +2012,49 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 			member := checker.node_tok_text(p, cg.file_index, n.token)
 			if member == "first" || member == "last" {
 				bt := p.types[checker.type_unwrap_distinct(p, f.node_types[n.a])]
+				if bt.size == 16 {
+					cg_sub_rsp(cg, 16)
+					emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+					emit_expr_into(cg, n.a, REG_RDI)
+					emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+					emit_load_mem(&cg.code, REG_RDX, REG_RSP, 8, 8, false)
+					cg_add_rsp(cg, 16)
+					if member == "first" {
+						emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+						j_lo_nz := emit_jcc(&cg.code, CC_NE)
+						emit_test_rr(&cg.code, REG_RDX, REG_RDX)
+						j_hi_nz := emit_jcc(&cg.code, CC_NE)
+						emit_mov_ri64(&cg.code, REG_RAX, 0)
+						j_done1 := emit_jmp(&cg.code)
+						patch_rel32(&cg.code, j_hi_nz, cg.code.length)
+						emit_bsf_rr(&cg.code, REG_RAX, REG_RDX)
+						emit_add_ri32(&cg.code, REG_RAX, 64)
+						j_done2 := emit_jmp(&cg.code)
+						patch_rel32(&cg.code, j_lo_nz, cg.code.length)
+						emit_bsf_rr(&cg.code, REG_RAX, REG_RAX)
+						patch_rel32(&cg.code, j_done1, cg.code.length)
+						patch_rel32(&cg.code, j_done2, cg.code.length)
+					} else {
+						emit_test_rr(&cg.code, REG_RDX, REG_RDX)
+						j_hi_nz := emit_jcc(&cg.code, CC_NE)
+						emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+						j_lo_nz := emit_jcc(&cg.code, CC_NE)
+						emit_mov_ri64(&cg.code, REG_RAX, 0)
+						j_done1 := emit_jmp(&cg.code)
+						patch_rel32(&cg.code, j_lo_nz, cg.code.length)
+						emit_bsr_rr(&cg.code, REG_RAX, REG_RAX)
+						j_done2 := emit_jmp(&cg.code)
+						patch_rel32(&cg.code, j_hi_nz, cg.code.length)
+						emit_bsr_rr(&cg.code, REG_RAX, REG_RDX)
+						emit_add_ri32(&cg.code, REG_RAX, 64)
+						patch_rel32(&cg.code, j_done1, cg.code.length)
+						patch_rel32(&cg.code, j_done2, cg.code.length)
+					}
+					if bt.bit_set_low != 0 {
+						emit_add_ri32(&cg.code, REG_RAX, i32(bt.bit_set_low))
+					}
+					return
+				}
 				emit_expr_scalar(cg, n.a)
 				emit_extend(&cg.code, REG_RAX, bt.size, false)
 				emit_test_rr(&cg.code, REG_RAX, REG_RAX)
@@ -1785,6 +2133,22 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				}
 			}
 		}
+		// Non-lvalue struct base (e.g. `call().field`): materialize to temporary stack slot.
+		if n.a != parser.NO_NODE && f.node_types[n.a] != checker.TYPE_INVALID {
+			bt := checker.type_unwrap_distinct(p, f.node_types[n.a])
+			if p.types[bt].kind == .Struct && !is_lvalue(cg, n.a) {
+				sym := f.node_symbols[node]
+				field_off := p.fields[sym].offset
+				spill := u32(memory.align_forward(int(p.types[bt].size), 16))
+				if spill < 16 do spill = 16
+				cg_sub_rsp(cg, spill)
+				emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+				emit_expr_into(cg, n.a, REG_RDI)
+				emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(field_off), p.types[tid].size, scalar_load_signed(p, tid))
+				cg_add_rsp(cg, spill)
+				return
+			}
+		}
 		emit_addr(cg, node)
 		emit_load_mem(&cg.code, REG_RAX, REG_RAX, 0, p.types[tid].size, scalar_load_signed(p, tid))
 		return
@@ -1793,6 +2157,32 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 		if try_emit_sib_index_load(cg, node) do return
 		emit_addr(cg, node)
 		emit_load_mem(&cg.code, REG_RAX, REG_RAX, 0, p.types[tid].size, scalar_load_signed(p, tid))
+		return
+	}
+	if n.kind == .Expr_Is {
+		subj_lid := f.node_symbols[node] - checker.LOCAL_SYMBOL_BASE
+		ptr_lid := subj_lid + 1
+		subj_loc := p.locals[subj_lid]
+		ptr_loc := p.locals[ptr_lid]
+		subj_t := f.node_types[n.a]
+		if is_lvalue(cg, n.a) {
+			emit_addr(cg, n.a)
+			emit_store_mem(&cg.code, REG_RBP, ptr_loc.stack_offset, REG_RAX, 8)
+		} else {
+			emit_lea_mem(&cg.code, REG_RDI, REG_RBP, subj_loc.stack_offset)
+			emit_expr_to_type(cg, n.a, REG_RDI, subj_t)
+			emit_lea_mem(&cg.code, REG_RAX, REG_RBP, subj_loc.stack_offset)
+			emit_store_mem(&cg.code, REG_RBP, ptr_loc.stack_offset, REG_RAX, 8)
+		}
+		fail_patches: [64]u32
+		fail_count := 0
+		emit_pattern_match(cg, n.b, subj_t, ptr_loc.stack_offset, 0, fail_patches[:], &fail_count)
+		emit_mov_ri64(&cg.code, REG_RAX, 1)
+		j_done := emit_jmp(&cg.code)
+		fail_pos := cg.code.length
+		for fi in 0 ..< fail_count do patch_rel32(&cg.code, fail_patches[fi], fail_pos)
+		emit_mov_ri64(&cg.code, REG_RAX, 0)
+		patch_rel32(&cg.code, j_done, cg.code.length)
 		return
 	}
 	if n.kind == .Expr_Deref || n.kind == .Expr_Type_Assert || n.kind == .Expr_Maybe_Unwrap {
@@ -2007,6 +2397,9 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 			emit_load_mem(&cg.code, REG_RSI, REG_RSP, 8, 8, false)  // len1
 			emit_load_mem(&cg.code, REG_RDX, REG_RSP, 16, 8, false) // ptr2
 			emit_load_mem(&cg.code, REG_RCX, REG_RSP, 24, 8, false) // len2
+			cg_push(cg, REG_R8)
+			cg_push(cg, REG_R9)
+			cg_push(cg, REG_R10)
 			emit_mov_rr(&cg.code, REG_R8, REG_RSI)
 			emit_alu_rr(&cg.code, 0x39, REG_RCX, REG_R8)
 			j_keep := emit_jcc(&cg.code, CC_AE)
@@ -2034,6 +2427,9 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 			else if tk == .Less_Equal do emit_setcc_al(&cg.code, CC_BE)
 			else if tk == .Greater do emit_setcc_al(&cg.code, CC_A)
 			else do emit_setcc_al(&cg.code, CC_AE)
+			cg_pop(cg, REG_R10)
+			cg_pop(cg, REG_R9)
+			cg_pop(cg, REG_R8)
 			cg_add_rsp(cg, 32)
 			return
 		}
@@ -2093,8 +2489,8 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 			emit_load_mem(&cg.code, REG_RAX, REG_RDI, 0, 1, false)
 			emit_lea_mem(&cg.code, REG_RSI, REG_RSP, i32(as))
 			emit_alu_rr(&cg.code, 0x01, REG_RSI, REG_RCX)
-			emit_load_mem(&cg.code, REG_R8, REG_RSI, 0, 1, false)
-			emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_R8)
+			emit_load_mem(&cg.code, REG_RSI, REG_RSI, 0, 1, false)
+			emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RSI)
 			j_ne := emit_jcc(&cg.code, CC_NE)
 			emit_add_ri32(&cg.code, REG_RCX, 1)
 			j_eq_back := emit_jmp(&cg.code)
@@ -2110,7 +2506,31 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 		}
 		// Bit_Set membership: `elem in set` / `elem not_in set`.
 		if tk == .Keyword_In || tk == .Keyword_Not_In {
-			bt := p.types[rt]
+			bt := p.types[checker.type_unwrap_distinct(p, rt)]
+			if bt.size == 16 {
+				cg_sub_rsp(cg, 16)
+				emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+				emit_expr_into(cg, n.b, REG_RDI)
+				emit_expr_scalar(cg, n.a)
+				if bt.bit_set_low != 0 {
+					emit_sub_ri32(&cg.code, REG_RAX, i32(bt.bit_set_low))
+				}
+				emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
+				emit_alu_ri32(&cg.code, 7, REG_RCX, 64)
+				j_hi := emit_jcc(&cg.code, CC_AE)
+				emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+				j_test := emit_jmp(&cg.code)
+				patch_rel32(&cg.code, j_hi, cg.code.length)
+				emit_sub_ri32(&cg.code, REG_RCX, 64)
+				emit_load_mem(&cg.code, REG_RAX, REG_RSP, 8, 8, false)
+				patch_rel32(&cg.code, j_test, cg.code.length)
+				cg_add_rsp(cg, 16)
+				emit_mov_ri64(&cg.code, REG_RDX, 1)
+				emit_shift_cl(&cg.code, 4, REG_RDX)
+				emit_test_rr(&cg.code, REG_RAX, REG_RDX)
+				emit_setcc_al(&cg.code, CC_NE if tk == .Keyword_In else CC_E)
+				return
+			}
 			emit_expr_scalar(cg, n.a)
 			if bt.bit_set_low != 0 {
 				emit_sub_ri32(&cg.code, REG_RAX, i32(bt.bit_set_low))
@@ -2122,6 +2542,78 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 			emit_shift_cl(&cg.code, 4, REG_RDX) // rdx = 1 << elem
 			emit_test_rr(&cg.code, REG_RAX, REG_RDX)
 			emit_setcc_al(&cg.code, CC_NE if tk == .Keyword_In else CC_E)
+			return
+		}
+
+		// 128-bit bit_set comparisons (`==`, `!=`, `<=`, `<`, `>=`, `>`).
+		if is_wide_bitset_type(p, lt) || is_wide_bitset_type(p, rt) {
+			cmp_t := lt if is_wide_bitset_type(p, lt) else rt
+			cg_sub_rsp(cg, 32)
+			emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+			emit_expr_to_type(cg, n.a, REG_RDI, cmp_t)
+			emit_lea_mem(&cg.code, REG_RDI, REG_RSP, 16)
+			emit_expr_to_type(cg, n.b, REG_RDI, cmp_t)
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+			emit_load_mem(&cg.code, REG_RDX, REG_RSP, 8, 8, false)
+			emit_load_mem(&cg.code, REG_RCX, REG_RSP, 16, 8, false)
+			emit_load_mem(&cg.code, REG_RSI, REG_RSP, 24, 8, false)
+			cg_add_rsp(cg, 32)
+			if tk == .Equal_Equal || tk == .Bang_Equal {
+				emit_alu_rr(&cg.code, 0x31, REG_RAX, REG_RCX)
+				emit_alu_rr(&cg.code, 0x31, REG_RDX, REG_RSI)
+				emit_alu_rr(&cg.code, 0x09, REG_RAX, REG_RDX)
+				emit_setcc_al(&cg.code, CC_E if tk == .Equal_Equal else CC_NE)
+			} else if tk == .Less_Equal || tk == .Less {
+				// (a &~ b) == 0  [and a != b for `<`]
+				emit_mov_rr(&cg.code, REG_RDI, REG_RAX)
+				emit_alu_rr(&cg.code, 0x31, REG_RDI, REG_RCX) // a_lo ^ b_lo
+				emit_not(&cg.code, REG_RCX)
+				emit_alu_rr(&cg.code, 0x21, REG_RAX, REG_RCX) // a_lo &~ b_lo
+				emit_mov_rr(&cg.code, REG_RCX, REG_RDX)
+				emit_alu_rr(&cg.code, 0x31, REG_RCX, REG_RSI) // a_hi ^ b_hi
+				emit_alu_rr(&cg.code, 0x09, REG_RDI, REG_RCX) // diff = (a_lo^b_lo) | (a_hi^b_hi)
+				emit_not(&cg.code, REG_RSI)
+				emit_alu_rr(&cg.code, 0x21, REG_RDX, REG_RSI) // a_hi &~ b_hi
+				emit_alu_rr(&cg.code, 0x09, REG_RAX, REG_RDX) // extra = (a &~ b)
+				if tk == .Less_Equal {
+					emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+					emit_setcc_al(&cg.code, CC_E)
+				} else {
+					emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+					j_false := emit_jcc(&cg.code, CC_NE)
+					emit_test_rr(&cg.code, REG_RDI, REG_RDI)
+					emit_setcc_al(&cg.code, CC_NE)
+					j_done := emit_jmp(&cg.code)
+					patch_rel32(&cg.code, j_false, cg.code.length)
+					emit_mov_ri64(&cg.code, REG_RAX, 0)
+					patch_rel32(&cg.code, j_done, cg.code.length)
+				}
+			} else {
+				// `>=` / `>`: (b &~ a) == 0  [and a != b for `>`]
+				emit_mov_rr(&cg.code, REG_RDI, REG_RCX)
+				emit_alu_rr(&cg.code, 0x31, REG_RDI, REG_RAX) // diff_lo
+				emit_not(&cg.code, REG_RAX)
+				emit_alu_rr(&cg.code, 0x21, REG_RCX, REG_RAX) // b_lo &~ a_lo
+				emit_mov_rr(&cg.code, REG_RAX, REG_RSI)
+				emit_alu_rr(&cg.code, 0x31, REG_RAX, REG_RDX) // diff_hi
+				emit_alu_rr(&cg.code, 0x09, REG_RDI, REG_RAX) // diff
+				emit_not(&cg.code, REG_RDX)
+				emit_alu_rr(&cg.code, 0x21, REG_RSI, REG_RDX) // b_hi &~ a_hi
+				emit_alu_rr(&cg.code, 0x09, REG_RCX, REG_RSI) // extra = (b &~ a)
+				if tk == .Greater_Equal {
+					emit_test_rr(&cg.code, REG_RCX, REG_RCX)
+					emit_setcc_al(&cg.code, CC_E)
+				} else {
+					emit_test_rr(&cg.code, REG_RCX, REG_RCX)
+					j_false := emit_jcc(&cg.code, CC_NE)
+					emit_test_rr(&cg.code, REG_RDI, REG_RDI)
+					emit_setcc_al(&cg.code, CC_NE)
+					j_done := emit_jmp(&cg.code)
+					patch_rel32(&cg.code, j_false, cg.code.length)
+					emit_mov_ri64(&cg.code, REG_RAX, 0)
+					patch_rel32(&cg.code, j_done, cg.code.length)
+				}
+			}
 			return
 		}
 
@@ -2558,7 +3050,29 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 						return
 					}
 				}
-				// String or slice: load offset +8 (length).
+				if p.types[at].kind == .Pointer && !p.types[at].is_multi {
+					pt_el := p.types[checker.type_unwrap_distinct(p, p.types[at].element_type)]
+					if pt_el.kind == .Array {
+						emit_mov_ri64(&cg.code, REG_RAX, u64(pt_el.array_length))
+						return
+					}
+					if pt_el.kind == .Slice || pt_el.kind == .String {
+						emit_expr_scalar(cg, n.b)
+						emit_load_mem(&cg.code, REG_RAX, REG_RAX, 8, 8, false)
+						return
+					}
+				}
+				// String or slice: load offset +8 (length), or `field_count * 8` for `#soa[]T`.
+				if p.types[at].kind == .Slice && p.types[at].is_soa {
+					slot_sz := u32(memory.align_forward(int(p.types[at].size), 16))
+					if slot_sz < 16 do slot_sz = 16
+					cg_sub_rsp(cg, slot_sz)
+					emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+					emit_expr_into(cg, n.b, REG_RDI)
+					emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(p.types[at].field_count * 8), 8, true)
+					cg_add_rsp(cg, slot_sz)
+					return
+				}
 				cg_sub_rsp(cg, 16)
 				emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
 				emit_expr_into(cg, n.b, REG_RDI)
@@ -2592,6 +3106,35 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				return
 			}
 			if bi == checker.BUILTIN_CARD {
+				if is_wide_bitset_type(p, f.node_types[n.b]) {
+					cg_sub_rsp(cg, 16)
+					emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+					emit_expr_into(cg, n.b, REG_RDI)
+					emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+					emit_load_mem(&cg.code, REG_RSI, REG_RSP, 8, 8, false)
+					cg_add_rsp(cg, 16)
+					emit_mov_ri64(&cg.code, REG_RCX, 0)
+					loop1 := cg.code.length
+					emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+					j_d1 := emit_jcc(&cg.code, CC_E)
+					emit_lea_mem(&cg.code, REG_RDX, REG_RAX, -1)
+					emit_alu_rr(&cg.code, 0x21, REG_RAX, REG_RDX)
+					emit_add_ri32(&cg.code, REG_RCX, 1)
+					j_b1 := emit_jmp(&cg.code)
+					patch_rel32(&cg.code, j_b1, loop1)
+					patch_rel32(&cg.code, j_d1, cg.code.length)
+					loop2 := cg.code.length
+					emit_test_rr(&cg.code, REG_RSI, REG_RSI)
+					j_d2 := emit_jcc(&cg.code, CC_E)
+					emit_lea_mem(&cg.code, REG_RDX, REG_RSI, -1)
+					emit_alu_rr(&cg.code, 0x21, REG_RSI, REG_RDX)
+					emit_add_ri32(&cg.code, REG_RCX, 1)
+					j_b2 := emit_jmp(&cg.code)
+					patch_rel32(&cg.code, j_b2, loop2)
+					patch_rel32(&cg.code, j_d2, cg.code.length)
+					emit_mov_rr(&cg.code, REG_RAX, REG_RCX)
+					return
+				}
 				// Portable Kernighan popcount loop (no SSE4.2/POPCNT CPUID dependency).
 				emit_expr_scalar(cg, n.b)
 				emit_mov_ri64(&cg.code, REG_RCX, 0)
@@ -2667,13 +3210,34 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				emit_load_mem(&cg.code, REG_RSI, REG_RSP, 16, 8, false)
 				emit_load_mem(&cg.code, REG_RDX, REG_RSP, 24, 8, true)
 				cg_add_rsp(cg, 32)
-				// rcx = min(rcx, rdx)
+				// rcx = min(rcx, rdx) (element count returned in RAX); byte count = rcx * elem_size.
 				emit_alu_rr(&cg.code, 0x39, REG_RCX, REG_RDX)
 				j_keep := emit_jcc(&cg.code, CC_LE)
 				emit_mov_rr(&cg.code, REG_RCX, REG_RDX)
 				patch_rel32(&cg.code, j_keep, cg.code.length)
 				emit_mov_rr(&cg.code, REG_RAX, REG_RCX)
+				dst_t := p.types[checker.type_unwrap_distinct(p, f.node_types[a1])]
+				elem_sz := p.types[dst_t.element_type].size if dst_t.kind == .Slice else u32(1)
+				if elem_sz > 1 {
+					emit_scale_reg(cg, REG_RCX, elem_sz)
+				}
+				emit_alu_rr(&cg.code, 0x39, REG_RSI, REG_RDI) // cmp rsi, rdi
+				j_fwd := emit_jcc(&cg.code, CC_AE)
+				emit_test_rr(&cg.code, REG_RCX, REG_RCX)
+				j_done1 := emit_jcc(&cg.code, CC_E)
+				emit_alu_rr(&cg.code, 0x01, REG_RDI, REG_RCX)
+				emit_sub_ri32(&cg.code, REG_RDI, 1)
+				emit_alu_rr(&cg.code, 0x01, REG_RSI, REG_RCX)
+				emit_sub_ri32(&cg.code, REG_RSI, 1)
+				emit_u8(&cg.code, 0xFD) // std
 				emit_rep_movsb(&cg.code)
+				emit_u8(&cg.code, 0xFC) // cld
+				j_done2 := emit_jmp(&cg.code)
+				patch_rel32(&cg.code, j_fwd, cg.code.length)
+				emit_rep_movsb(&cg.code)
+				end_pos := cg.code.length
+				patch_rel32(&cg.code, j_done1, end_pos)
+				patch_rel32(&cg.code, j_done2, end_pos)
 				gvn_invalidate_mem(cg)
 				return
 			}
@@ -2708,7 +3272,7 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				return
 			}
 			if bi == checker.BUILTIN_ATOMIC_LOAD {
-				inner := p.types[f.node_types[n.a]].element_type
+				_, inner, _, _ := atomic_call_info(cg, node)
 				sz := p.types[inner].size
 				signed := scalar_load_signed(p, inner)
 				emit_atomic_addr_rax(cg, node)
@@ -2717,11 +3281,11 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				return
 			}
 			if bi == checker.BUILTIN_ATOMIC_STORE {
-				inner := p.types[f.node_types[n.a]].element_type
+				_, inner, v1, _ := atomic_call_info(cg, node)
 				sz := p.types[inner].size
 				emit_atomic_addr_rax(cg, node)
 				cg_push(cg, REG_RAX)
-				emit_expr_scalar(cg, n.b)
+				emit_expr_scalar(cg, v1)
 				cg_pop(cg, REG_RSI)
 				emit_store_mem(&cg.code, REG_RSI, 0, REG_RAX, sz)
 				emit_mfence(&cg.code)
@@ -2729,24 +3293,24 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				return
 			}
 			if bi == checker.BUILTIN_ATOMIC_EXCHANGE {
-				inner := p.types[f.node_types[n.a]].element_type
+				_, inner, v1, _ := atomic_call_info(cg, node)
 				sz := p.types[inner].size
 				signed := scalar_load_signed(p, inner)
 				emit_atomic_addr_rax(cg, node)
 				cg_push(cg, REG_RAX)
-				emit_expr_scalar(cg, n.b)
+				emit_expr_scalar(cg, v1)
 				cg_pop(cg, REG_RSI)
 				emit_xchg_rsi_rax(&cg.code, sz)
 				emit_extend(&cg.code, REG_RAX, sz, signed)
 				return
 			}
 			if bi == checker.BUILTIN_ATOMIC_ADD || bi == checker.BUILTIN_ATOMIC_SUB {
-				inner := p.types[f.node_types[n.a]].element_type
+				_, inner, v1, _ := atomic_call_info(cg, node)
 				sz := p.types[inner].size
 				signed := scalar_load_signed(p, inner)
 				emit_atomic_addr_rax(cg, node)
 				cg_push(cg, REG_RAX)
-				emit_expr_scalar(cg, n.b)
+				emit_expr_scalar(cg, v1)
 				if bi == checker.BUILTIN_ATOMIC_SUB do emit_neg(&cg.code, REG_RAX)
 				emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
 				cg_pop(cg, REG_RSI)
@@ -2755,25 +3319,61 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				emit_extend(&cg.code, REG_RAX, sz, signed)
 				return
 			}
-			if bi == checker.BUILTIN_ATOMIC_AND || bi == checker.BUILTIN_ATOMIC_OR || bi == checker.BUILTIN_ATOMIC_XOR {
-				inner := p.types[f.node_types[n.a]].element_type
+			if bi == checker.BUILTIN_ATOMIC_AND || bi == checker.BUILTIN_ATOMIC_OR || bi == checker.BUILTIN_ATOMIC_XOR || bi == checker.BUILTIN_ATOMIC_NAND {
+				_, inner, v1, _ := atomic_call_info(cg, node)
 				sz := p.types[inner].size
 				signed := scalar_load_signed(p, inner)
 				emit_atomic_addr_rax(cg, node)
 				cg_push(cg, REG_RAX)
-				emit_expr_scalar(cg, n.b)
+				emit_expr_scalar(cg, v1)
 				emit_mov_rr(&cg.code, REG_RDX, REG_RAX)
 				cg_pop(cg, REG_RSI)
 				emit_load_mem(&cg.code, REG_RAX, REG_RSI, 0, sz, false)
 				retry_pos := cg.code.length
 				emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
-				if bi == checker.BUILTIN_ATOMIC_AND do emit_alu_rr(&cg.code, 0x21, REG_RCX, REG_RDX)
-				else if bi == checker.BUILTIN_ATOMIC_OR do emit_alu_rr(&cg.code, 0x09, REG_RCX, REG_RDX)
-				else do emit_alu_rr(&cg.code, 0x31, REG_RCX, REG_RDX)
+				if bi == checker.BUILTIN_ATOMIC_AND || bi == checker.BUILTIN_ATOMIC_NAND {
+					emit_alu_rr(&cg.code, 0x21, REG_RCX, REG_RDX)
+					if bi == checker.BUILTIN_ATOMIC_NAND do emit_not(&cg.code, REG_RCX)
+				} else if bi == checker.BUILTIN_ATOMIC_OR {
+					emit_alu_rr(&cg.code, 0x09, REG_RCX, REG_RDX)
+				} else {
+					emit_alu_rr(&cg.code, 0x31, REG_RCX, REG_RDX)
+				}
 				emit_lock_cmpxchg_rsi_rcx(&cg.code, sz)
 				j_retry := emit_jcc(&cg.code, CC_NE)
 				patch_rel32(&cg.code, j_retry, retry_pos)
 				emit_extend(&cg.code, REG_RAX, sz, signed)
+				return
+			}
+			if bi == checker.BUILTIN_HAS_TARGET_FEATURE {
+				spec, sok := checker.eval_const_string(p, cg.file_index, n.b)
+				emit_mov_ri64(&cg.code, REG_RAX, 1 if (sok && checker.eval_has_target_feature(spec)) else 0)
+				return
+			}
+			if bi == checker.BUILTIN_READ_CYCLE_COUNTER {
+				// rdtsc -> edx:eax
+				emit_u8(&cg.code, 0x0F)
+				emit_u8(&cg.code, 0x31)
+				emit_shift_imm8(&cg.code, 4, REG_RDX, 32)
+				emit_alu_rr(&cg.code, 0x09, REG_RAX, REG_RDX)
+				return
+			}
+			if bi == checker.BUILTIN_SIMD_EXTRACT {
+				a1 := n.b
+				a2 := f.ast.nodes[a1].next
+				vt := p.types[f.node_types[a1]]
+				elem_t := vt.element_type
+				es := p.types[elem_t].size
+				signed := scalar_load_signed(p, elem_t)
+				buf_sz := u32(32) if vt.size > 16 else u32(16)
+				cg_sub_rsp(cg, buf_sz)
+				emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+				emit_expr_into(cg, a1, REG_RDI)
+				emit_expr_scalar(cg, a2)
+				emit_scale_reg(cg, REG_RAX, es)
+				emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RSP)
+				emit_load_mem(&cg.code, REG_RAX, REG_RAX, 0, es, signed)
+				cg_add_rsp(cg, buf_sz)
 				return
 			}
 			if bi == checker.BUILTIN_READ {
@@ -2890,13 +3490,29 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				}
 				return
 			}
-			if bi == checker.BUILTIN_SIMD_EXTRACT_MSBS {
+			if bi == checker.BUILTIN_SIMD_EXTRACT_MSBS || bi == checker.BUILTIN_BITS {
 				vt := p.types[f.node_types[n.b]]
-				cg_sub_rsp(cg, 16)
+				et := p.types[vt.element_type]
+				buf_sz := u32(32) if vt.size > 16 else u32(16)
+				cg_sub_rsp(cg, buf_sz)
 				emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
 				emit_expr_into(cg, n.b, REG_RDI)
+				if et.kind == .Bool {
+					emit_mov_ri64(&cg.code, REG_RCX, 0)
+					for lane in u32(0) ..< vt.array_length {
+						emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(lane), 1, false)
+						emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+						j_zero := emit_jcc(&cg.code, CC_E)
+						emit_mov_ri64(&cg.code, REG_RDX, u64(1) << u64(lane))
+						emit_alu_rr(&cg.code, 0x09, REG_RCX, REG_RDX)
+						patch_rel32(&cg.code, j_zero, cg.code.length)
+					}
+					emit_mov_rr(&cg.code, REG_RAX, REG_RCX)
+					cg_add_rsp(cg, buf_sz)
+					return
+				}
 				emit_movdqu_load(&cg.code, XMM_0, REG_RSP, 0)
-				cg_add_rsp(cg, 16)
+				cg_add_rsp(cg, buf_sz)
 				if vt.array_length == 16 {
 					emit_pmovmskb(&cg.code, REG_RAX, XMM_0)
 				} else if vt.array_length == 8 {
@@ -2978,15 +3594,36 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				a1 := n.b
 				a2 := f.ast.nodes[a1].next
 				if a2 == parser.NO_NODE {
-					mv, _ := checker.eval_type_min_max(p, tid, bi == checker.BUILTIN_MAX)
-					emit_mov_ri64(&cg.code, REG_RAX, u64(mv))
+					at := f.node_types[a1]
+					if at != checker.TYPE_INVALID && p.types[at].kind == .Simd {
+						vt := p.types[at]
+						es := p.types[vt.element_type].size
+						signed := scalar_load_signed(p, vt.element_type)
+						slot_sz := u32(32) if vt.size > 16 else u32(16)
+						cg_sub_rsp(cg, slot_sz)
+						emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+						emit_expr_into(cg, a1, REG_RDI)
+						emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, es, signed)
+						for lane := u32(1); lane < vt.array_length; lane += 1 {
+							emit_load_mem(&cg.code, REG_RCX, REG_RSP, i32(lane * es), es, signed)
+							emit_scalar_minmax(cg, bi == checker.BUILTIN_MIN, vt.element_type)
+						}
+						cg_add_rsp(cg, slot_sz)
+					} else {
+						mv, _ := checker.eval_type_min_max(p, tid, bi == checker.BUILTIN_MAX)
+						emit_mov_ri64(&cg.code, REG_RAX, u64(mv))
+					}
 				} else {
 					emit_expr_scalar(cg, a1)
-					cg_push(cg, REG_RAX)
-					emit_expr_scalar(cg, a2)
-					emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
-					cg_pop(cg, REG_RAX)
-					emit_scalar_minmax(cg, bi == checker.BUILTIN_MIN, tid)
+					cur := a2
+					for cur != parser.NO_NODE {
+						cg_push(cg, REG_RAX)
+						emit_expr_scalar(cg, cur)
+						emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
+						cg_pop(cg, REG_RAX)
+						emit_scalar_minmax(cg, bi == checker.BUILTIN_MIN, tid)
+						cur = f.ast.nodes[cur].next
+					}
 				}
 				return
 			}
@@ -3065,9 +3702,14 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				val_t := f.node_types[a2]
 				emit_expr_scalar(cg, a1)
 				cg_push(cg, REG_RAX)
-				emit_expr_scalar(cg, a2)
-				cg_pop(cg, REG_RDI)
-				emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, p.types[val_t].size)
+				if is_scalar_type(p, val_t) {
+					emit_expr_scalar(cg, a2)
+					cg_pop(cg, REG_RDI)
+					emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, p.types[val_t].size)
+				} else {
+					cg_pop(cg, REG_RDI)
+					emit_expr_into(cg, a2, REG_RDI)
+				}
 				gvn_invalidate_mem(cg)
 				return
 			}
@@ -3112,7 +3754,15 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 		}
 
 		// Small-procedure inlining in `--release` mode for leaf scalar/void procedures.
-		if cg.release && cg.inline_depth == 0 && cg.inline_frame_base != 0 && sym > 0 && sym < checker.CT_SYMBOL_BASE && opt_can_inline_cached(cg, sym, cg.loop_depth > 0) {
+		has_tuple_arg := false
+		for ta := n.b; ta != parser.NO_NODE; ta = f.ast.nodes[ta].next {
+			tat := f.node_types[ta]
+			if tat != checker.TYPE_INVALID && p.types[tat].kind == .Tuple {
+				has_tuple_arg = true
+				break
+			}
+		}
+		if cg.release && !has_tuple_arg && cg.inline_depth == 0 && cg.inline_frame_base != 0 && sym > 0 && sym < checker.CT_SYMBOL_BASE && opt_can_inline_cached(cg, sym, cg.loop_depth > 0) {
 			emit_inlined_call(cg, node, sym)
 			return
 		}
@@ -3124,7 +3774,7 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 			cpt := p.types[p.symbols[sym].type_id]
 			if cpt.field_count > 0 && p.fields[cpt.first_field + cpt.field_count - 1].is_variadic do has_var = true
 		}
-		if cg.release && cg.target != .Windows && !has_var && sym > 0 && sym < checker.CT_SYMBOL_BASE && p.symbols[sym].kind == .Proc {
+		if cg.release && !has_tuple_arg && cg.target != .Windows && !has_var && sym > 0 && sym < checker.CT_SYMBOL_BASE && p.symbols[sym].kind == .Proc {
 			emit_call_direct_scalar(cg, node, sym, tid, ret_size)
 		} else if ret_size == 0 {
 			emit_call_common(cg, node, 0)
@@ -3217,11 +3867,15 @@ emit_call_direct_scalar :: proc(cg: ^Codegen, call_node: u32, callee_sym: u32, r
 		pf := p.fields[pt.first_field + i]
 		off := param_block_offset(p, callee_type, i)
 		emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(off))
-		cg.file_index = pf.default_file
-		cg.fold_gen += 1
-		emit_expr_to_type(cg, pf.default_node, REG_RDI, pf.type_id)
-		cg.file_index = saved_file
-		cg.fold_gen += 1
+		if pf.is_caller_location {
+			emit_source_place(cg, saved_file, p.files[saved_file].ast.nodes[call_node].token, REG_RDI)
+		} else {
+			cg.file_index = pf.default_file
+			cg.fold_gen += 1
+			emit_expr_to_type(cg, pf.default_node, REG_RDI, pf.type_id)
+			cg.file_index = saved_file
+			cg.fold_gen += 1
+		}
 	}
 
 	if ret_size > 0 {
@@ -3484,19 +4138,26 @@ emit_call_win64 :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8) {
 		if i < 64 && given[i] do continue
 		pf := p.fields[pt.first_field + i]
 		slot_off := i32((first_param_slot + i) * 8)
-		cg.file_index = pf.default_file
-		cg.fold_gen += 1
-		if is_scalar_type(p, pf.type_id) {
-			emit_lea_mem(&cg.code, REG_RDI, REG_RSP, slot_off)
-			emit_expr_to_type(cg, pf.default_node, REG_RDI, pf.type_id)
-		} else {
+		if pf.is_caller_location {
 			emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(agg_offsets[i]))
-			emit_expr_to_type(cg, pf.default_node, REG_RDI, pf.type_id)
+			emit_source_place(cg, saved_file, p.files[saved_file].ast.nodes[call_node].token, REG_RDI)
 			emit_lea_mem(&cg.code, REG_RAX, REG_RSP, i32(agg_offsets[i]))
 			emit_store_mem(&cg.code, REG_RSP, slot_off, REG_RAX, 8)
+		} else {
+			cg.file_index = pf.default_file
+			cg.fold_gen += 1
+			if is_scalar_type(p, pf.type_id) {
+				emit_lea_mem(&cg.code, REG_RDI, REG_RSP, slot_off)
+				emit_expr_to_type(cg, pf.default_node, REG_RDI, pf.type_id)
+			} else {
+				emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(agg_offsets[i]))
+				emit_expr_to_type(cg, pf.default_node, REG_RDI, pf.type_id)
+				emit_lea_mem(&cg.code, REG_RAX, REG_RSP, i32(agg_offsets[i]))
+				emit_store_mem(&cg.code, REG_RSP, slot_off, REG_RAX, 8)
+			}
+			cg.file_index = saved_file
+			cg.fold_gen += 1
 		}
-		cg.file_index = saved_file
-		cg.fold_gen += 1
 	}
 
 	// Load indirect callee into R10 and sret return pointer (if any) into slot 0.
@@ -3660,22 +4321,46 @@ emit_call_common :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8) {
 			pos_idx += 1
 		}
 		if target_idx < pt.field_count && target_idx < 64 {
-			given[target_idx] = true
 			pf := p.fields[pt.first_field + target_idx]
-			off := param_block_offset(p, callee_type, target_idx)
-			if cg.release && is_scalar_type(p, pf.type_id) && p.types[pf.type_id].kind != .Union {
-				sz := p.types[pf.type_id].size
-				if sz == 0 do sz = 8
-				arg_reg := expr_local_reg(cg, val_node)
-				if arg_reg != REG_NONE {
-					emit_store_mem(&cg.code, REG_RSP, i32(off), arg_reg, sz)
-				} else {
-					emit_expr_scalar(cg, val_node)
-					emit_store_mem(&cg.code, REG_RSP, i32(off), REG_RAX, sz)
+			val_t := f.node_types[val_node]
+			if an.kind != .Field_Init && val_t != checker.TYPE_INVALID && p.types[val_t].kind == .Tuple && p.types[pf.type_id].kind != .Tuple {
+				vtup := p.types[val_t]
+				tmp_sz := u32(memory.align_forward(int(vtup.size), 16))
+				if tmp_sz < 16 do tmp_sz = 16
+				cg_sub_rsp(cg, tmp_sz)
+				emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+				emit_expr_into(cg, val_node, REG_RDI)
+				for k in 0 ..< vtup.field_count {
+					pidx := target_idx + k
+					if pidx < pt.field_count && pidx < 64 {
+						given[pidx] = true
+						tf := p.fields[vtup.first_field + k]
+						tpf := p.fields[pt.first_field + pidx]
+						poff := param_block_offset(p, callee_type, pidx)
+						emit_lea_mem(&cg.code, REG_RSI, REG_RSP, i32(tf.offset))
+						emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(tmp_sz + poff))
+						emit_copy_bytes_const(&cg.code, p.types[tpf.type_id].size)
+					}
 				}
+				cg_add_rsp(cg, tmp_sz)
+				if vtup.field_count > 1 do pos_idx += vtup.field_count - 1
 			} else {
-				emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(off))
-				emit_expr_to_type(cg, val_node, REG_RDI, pf.type_id)
+				given[target_idx] = true
+				off := param_block_offset(p, callee_type, target_idx)
+				if cg.release && is_scalar_type(p, pf.type_id) && p.types[pf.type_id].kind != .Union {
+					sz := p.types[pf.type_id].size
+					if sz == 0 do sz = 8
+					arg_reg := expr_local_reg(cg, val_node)
+					if arg_reg != REG_NONE {
+						emit_store_mem(&cg.code, REG_RSP, i32(off), arg_reg, sz)
+					} else {
+						emit_expr_scalar(cg, val_node)
+						emit_store_mem(&cg.code, REG_RSP, i32(off), REG_RAX, sz)
+					}
+				} else {
+					emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(off))
+					emit_expr_to_type(cg, val_node, REG_RDI, pf.type_id)
+				}
 			}
 		}
 		raw_idx += 1
@@ -3714,11 +4399,15 @@ emit_call_common :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8) {
 		pf := p.fields[pt.first_field + i]
 		off := param_block_offset(p, callee_type, i)
 		emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(off))
-		cg.file_index = pf.default_file
-		cg.fold_gen += 1
-		emit_expr_to_type(cg, pf.default_node, REG_RDI, pf.type_id)
-		cg.file_index = saved_file
-		cg.fold_gen += 1
+		if pf.is_caller_location {
+			emit_source_place(cg, saved_file, p.files[saved_file].ast.nodes[call_node].token, REG_RDI)
+		} else {
+			cg.file_index = pf.default_file
+			cg.fold_gen += 1
+			emit_expr_to_type(cg, pf.default_node, REG_RDI, pf.type_id)
+			cg.file_index = saved_file
+			cg.fold_gen += 1
+		}
 	}
 
 	// Load return pointer into RDI and callee pointer (if indirect) into R10.
@@ -3750,21 +4439,30 @@ emit_expr_to_type :: proc(cg: ^Codegen, node: u32, dst_reg: u8, dst_type: u32) {
 	src_type := f.node_types[node]
 	if dst_type != checker.TYPE_INVALID && p.types[dst_type].kind == .Union && src_type != dst_type {
 		ut := p.types[dst_type]
-		cg_push(cg, dst_reg)
-		emit_mov_rr(&cg.code, REG_RDI, dst_reg)
-		emit_zero_bytes_const(&cg.code, ut.size)
 		if src_type == checker.TYPE_NIL || f.ast.nodes[node].kind == .Expr_Nil {
+			cg_push(cg, dst_reg)
+			emit_mov_rr(&cg.code, REG_RDI, dst_reg)
+			emit_zero_bytes_const(&cg.code, ut.size)
 			cg_pop(cg, REG_RDI)
 			return
 		}
+		tmp_sz := u32(memory.align_forward(int(ut.size), 16))
+		if tmp_sz < 16 do tmp_sz = 16
+		cg_push(cg, dst_reg)
+		cg_sub_rsp(cg, tmp_sz)
+		emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+		emit_zero_bytes_const(&cg.code, ut.size)
 		vidx, _, _ := checker.union_find_variant(p, dst_type, src_type)
-		emit_load_mem(&cg.code, REG_RDI, REG_RSP, 0, 8, false)
+		emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
 		emit_expr_into(cg, node, REG_RDI)
 		if ut.tag_size > 0 {
-			emit_load_mem(&cg.code, REG_RDI, REG_RSP, 0, 8, false)
 			emit_mov_ri64(&cg.code, REG_RAX, u64(vidx + 1))
-			emit_store_mem(&cg.code, REG_RDI, i32(ut.tag_offset), REG_RAX, ut.tag_size)
+			emit_store_mem(&cg.code, REG_RSP, i32(ut.tag_offset), REG_RAX, ut.tag_size)
 		}
+		emit_mov_rr(&cg.code, REG_RSI, REG_RSP)
+		emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(tmp_sz), 8, false)
+		emit_copy_bytes_const(&cg.code, ut.size)
+		cg_add_rsp(cg, tmp_sz)
 		cg_pop(cg, REG_RDI)
 		return
 	}
@@ -3775,7 +4473,49 @@ emit_expr_to_type :: proc(cg: ^Codegen, node: u32, dst_reg: u8, dst_type: u32) {
 		emit_int128_store_from_rax(cg, src_type, REG_RDI)
 		return
 	}
+	if dst_type != checker.TYPE_INVALID && (p.types[checker.type_unwrap_distinct(p, dst_type)].kind == .Simd || p.types[checker.type_unwrap_distinct(p, dst_type)].kind == .Array) && is_scalar_type(p, src_type) {
+		dt := p.types[checker.type_unwrap_distinct(p, dst_type)]
+		elem_t := dt.element_type
+		es := p.types[checker.type_unwrap_distinct(p, elem_t)].size
+		cg_push(cg, dst_reg)
+		emit_expr_scalar(cg, node)
+		if src_type != checker.TYPE_INVALID && src_type != elem_t {
+			emit_scalar_convert(cg, src_type, elem_t)
+		}
+		cg_pop(cg, REG_RDI)
+		for i in u32(0) ..< dt.array_length {
+			emit_store_mem(&cg.code, REG_RDI, i32(i * es), REG_RAX, es)
+		}
+		return
+	}
 	emit_expr_into(cg, node, dst_reg)
+}
+
+// Emits `Source_Place{file, line, column, procedure}` (40B) for `(loc_file, loc_tok)` into `[dst_reg]`.
+emit_source_place :: proc(cg: ^Codegen, loc_file: u32, loc_tok: u32, dst_reg: u8) {
+	p := cg.program
+	lf := &p.files[loc_file]
+	loc := lexer.location_of(lf.ast.source, int(lf.ast.tokens[loc_tok].start))
+	file_ro := rodata_add_string(cg, lf.path)
+	proc_s := p.symbols[cg.proc_symbol].name if cg.proc_symbol > 0 else ""
+	proc_ro := rodata_add_string(cg, proc_s)
+	cg_push(cg, dst_reg)
+	emit_mov_rr(&cg.code, REG_RDI, dst_reg)
+	emit_zero_bytes_const(&cg.code, p.types[p.place_type].size)
+	emit_load_mem(&cg.code, REG_RDI, REG_RSP, 0, 8, false)
+	emit_addr_patchable(cg, REG_RAX, .Rodata_64, file_ro)
+	emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+	emit_mov_ri64(&cg.code, REG_RAX, u64(len(lf.path)))
+	emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
+	emit_mov_ri64(&cg.code, REG_RAX, u64(loc.line))
+	emit_store_mem(&cg.code, REG_RDI, 16, REG_RAX, 4)
+	emit_mov_ri64(&cg.code, REG_RAX, u64(loc.column))
+	emit_store_mem(&cg.code, REG_RDI, 20, REG_RAX, 4)
+	emit_addr_patchable(cg, REG_RAX, .Rodata_64, proc_ro)
+	emit_store_mem(&cg.code, REG_RDI, 24, REG_RAX, 8)
+	emit_mov_ri64(&cg.code, REG_RAX, u64(len(proc_s)))
+	emit_store_mem(&cg.code, REG_RDI, 32, REG_RAX, 8)
+	cg_pop(cg, REG_RDI)
 }
 
 // Evaluates any expression (scalar or aggregate) and writes its value to `[dst_reg]`.
@@ -3808,13 +4548,98 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 		return
 	}
 
+	// 128-bit bit_set expressions (`bit_set[0..<128; u128]`).
+	if is_wide_bitset_type(p, tid) {
+		bt := p.types[checker.type_unwrap_distinct(p, tid)]
+		if n.kind == .Expr_Compound {
+			cg_push(cg, dst_reg)
+			emit_mov_ri64(&cg.code, REG_RAX, 0)
+			emit_store_mem(&cg.code, dst_reg, 0, REG_RAX, 8)
+			emit_store_mem(&cg.code, dst_reg, 8, REG_RAX, 8)
+			cur := n.b
+			for cur != parser.NO_NODE {
+				emit_expr_scalar(cg, cur)
+				if bt.bit_set_low != 0 {
+					emit_sub_ri32(&cg.code, REG_RAX, i32(bt.bit_set_low))
+				}
+				emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
+				emit_load_mem(&cg.code, REG_RDI, REG_RSP, 0, 8, false)
+				emit_alu_ri32(&cg.code, 7, REG_RCX, 64)
+				j_hi := emit_jcc(&cg.code, CC_AE)
+				emit_mov_ri64(&cg.code, REG_RDX, 1)
+				emit_shift_cl(&cg.code, 4, REG_RDX)
+				emit_load_mem(&cg.code, REG_RAX, REG_RDI, 0, 8, false)
+				emit_alu_rr(&cg.code, 0x09, REG_RAX, REG_RDX)
+				emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+				j_next := emit_jmp(&cg.code)
+				patch_rel32(&cg.code, j_hi, cg.code.length)
+				emit_sub_ri32(&cg.code, REG_RCX, 64)
+				emit_mov_ri64(&cg.code, REG_RDX, 1)
+				emit_shift_cl(&cg.code, 4, REG_RDX)
+				emit_load_mem(&cg.code, REG_RAX, REG_RDI, 8, 8, false)
+				emit_alu_rr(&cg.code, 0x09, REG_RAX, REG_RDX)
+				emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
+				patch_rel32(&cg.code, j_next, cg.code.length)
+				cur = f.ast.nodes[cur].next
+			}
+			cg_pop(cg, REG_RDI)
+			return
+		}
+		if n.kind == .Expr_Unary && f.ast.tokens[n.token].kind == .Tilde {
+			cg_push(cg, dst_reg)
+			emit_expr_to_type(cg, n.a, dst_reg, tid)
+			cg_pop(cg, REG_RDI)
+			emit_load_mem(&cg.code, REG_RAX, REG_RDI, 0, 8, false)
+			emit_load_mem(&cg.code, REG_RDX, REG_RDI, 8, 8, false)
+			emit_not(&cg.code, REG_RAX)
+			emit_not(&cg.code, REG_RDX)
+			emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+			emit_store_mem(&cg.code, REG_RDI, 8, REG_RDX, 8)
+			return
+		}
+		if n.kind == .Expr_Binary {
+			tk := f.ast.tokens[n.token].kind
+			cg_push(cg, dst_reg)
+			cg_sub_rsp(cg, 32)
+			emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+			emit_expr_to_type(cg, n.a, REG_RDI, tid)
+			emit_lea_mem(&cg.code, REG_RDI, REG_RSP, 16)
+			emit_expr_to_type(cg, n.b, REG_RDI, tid)
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+			emit_load_mem(&cg.code, REG_RDX, REG_RSP, 8, 8, false)
+			emit_load_mem(&cg.code, REG_RCX, REG_RSP, 16, 8, false)
+			emit_load_mem(&cg.code, REG_RSI, REG_RSP, 24, 8, false)
+			emit_load_mem(&cg.code, REG_RDI, REG_RSP, 32, 8, false)
+			if tk == .Plus || tk == .Pipe {
+				emit_alu_rr(&cg.code, 0x09, REG_RAX, REG_RCX)
+				emit_alu_rr(&cg.code, 0x09, REG_RDX, REG_RSI)
+			} else if tk == .Ampersand {
+				emit_alu_rr(&cg.code, 0x21, REG_RAX, REG_RCX)
+				emit_alu_rr(&cg.code, 0x21, REG_RDX, REG_RSI)
+			} else if tk == .Tilde {
+				emit_alu_rr(&cg.code, 0x31, REG_RAX, REG_RCX)
+				emit_alu_rr(&cg.code, 0x31, REG_RDX, REG_RSI)
+			} else if tk == .Minus || tk == .Ampersand_Tilde {
+				emit_not(&cg.code, REG_RCX)
+				emit_not(&cg.code, REG_RSI)
+				emit_alu_rr(&cg.code, 0x21, REG_RAX, REG_RCX)
+				emit_alu_rr(&cg.code, 0x21, REG_RDX, REG_RSI)
+			}
+			emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+			emit_store_mem(&cg.code, REG_RDI, 8, REG_RDX, 8)
+			cg_add_rsp(cg, 32)
+			cg_pop(cg, REG_RDI)
+			return
+		}
+	}
+
 	// 128-bit integer expressions (`u128` / `i128`).
 	if is_int128_type(p, tid) {
 		if n.kind == .Expr_Int {
-			v, _ := lexer.parse_integer_literal(checker.node_tok_text(p, cg.file_index, n.token))
-			emit_mov_ri64(&cg.code, REG_RAX, v)
+			lo, hi, _, _ := lexer.parse_u128_literal(checker.node_tok_text(p, cg.file_index, n.token))
+			emit_mov_ri64(&cg.code, REG_RAX, lo)
 			emit_store_mem(&cg.code, dst_reg, 0, REG_RAX, 8)
-			emit_mov_ri64(&cg.code, REG_RAX, 0)
+			emit_mov_ri64(&cg.code, REG_RAX, hi)
 			emit_store_mem(&cg.code, dst_reg, 8, REG_RAX, 8)
 			return
 		}
@@ -3878,6 +4703,87 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 		}
 		if n.kind == .Expr_Call {
 			sym := f.node_symbols[node]
+			if sym >= checker.BUILTIN_SYMBOL_BASE && sym < checker.LOCAL_SYMBOL_BASE {
+				bi := sym - checker.BUILTIN_SYMBOL_BASE
+				if bi == checker.BUILTIN_CTZ || bi == checker.BUILTIN_CLZ || bi == checker.BUILTIN_COUNT_ONES || bi == checker.BUILTIN_BYTE_SWAP {
+					cg_push(cg, dst_reg)
+					cg_sub_rsp(cg, 16)
+					emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+					emit_expr_into(cg, n.b, REG_RDI)
+					emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+					emit_load_mem(&cg.code, REG_RSI, REG_RSP, 8, 8, false)
+					cg_add_rsp(cg, 16)
+					if bi == checker.BUILTIN_BYTE_SWAP {
+						emit_bswap_r64(&cg.code, REG_RAX)
+						emit_bswap_r64(&cg.code, REG_RSI)
+						cg_pop(cg, REG_RDI)
+						emit_store_mem(&cg.code, REG_RDI, 0, REG_RSI, 8)
+						emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
+						return
+					}
+					if bi == checker.BUILTIN_COUNT_ONES {
+						emit_mov_ri64(&cg.code, REG_RCX, 0)
+						l1 := cg.code.length
+						emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+						jd1 := emit_jcc(&cg.code, CC_E)
+						emit_lea_mem(&cg.code, REG_RDX, REG_RAX, -1)
+						emit_alu_rr(&cg.code, 0x21, REG_RAX, REG_RDX)
+						emit_add_ri32(&cg.code, REG_RCX, 1)
+						jb1 := emit_jmp(&cg.code)
+						patch_rel32(&cg.code, jb1, l1)
+						patch_rel32(&cg.code, jd1, cg.code.length)
+						l2 := cg.code.length
+						emit_test_rr(&cg.code, REG_RSI, REG_RSI)
+						jd2 := emit_jcc(&cg.code, CC_E)
+						emit_lea_mem(&cg.code, REG_RDX, REG_RSI, -1)
+						emit_alu_rr(&cg.code, 0x21, REG_RSI, REG_RDX)
+						emit_add_ri32(&cg.code, REG_RCX, 1)
+						jb2 := emit_jmp(&cg.code)
+						patch_rel32(&cg.code, jb2, l2)
+						patch_rel32(&cg.code, jd2, cg.code.length)
+						emit_mov_rr(&cg.code, REG_RAX, REG_RCX)
+					} else if bi == checker.BUILTIN_CTZ {
+						emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+						j_lo := emit_jcc(&cg.code, CC_NE)
+						emit_test_rr(&cg.code, REG_RSI, REG_RSI)
+						j_hi := emit_jcc(&cg.code, CC_NE)
+						emit_mov_ri64(&cg.code, REG_RAX, 128)
+						jd1 := emit_jmp(&cg.code)
+						patch_rel32(&cg.code, j_hi, cg.code.length)
+						emit_bsf_rr(&cg.code, REG_RAX, REG_RSI)
+						emit_add_ri32(&cg.code, REG_RAX, 64)
+						jd2 := emit_jmp(&cg.code)
+						patch_rel32(&cg.code, j_lo, cg.code.length)
+						emit_bsf_rr(&cg.code, REG_RAX, REG_RAX)
+						patch_rel32(&cg.code, jd1, cg.code.length)
+						patch_rel32(&cg.code, jd2, cg.code.length)
+					} else {
+						// CLZ 128-bit
+						emit_test_rr(&cg.code, REG_RSI, REG_RSI)
+						j_hi := emit_jcc(&cg.code, CC_NE)
+						emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+						j_lo := emit_jcc(&cg.code, CC_NE)
+						emit_mov_ri64(&cg.code, REG_RAX, 128)
+						jd1 := emit_jmp(&cg.code)
+						patch_rel32(&cg.code, j_lo, cg.code.length)
+						emit_bsr_rr(&cg.code, REG_RCX, REG_RAX)
+						emit_mov_ri64(&cg.code, REG_RAX, 127)
+						emit_alu_rr(&cg.code, 0x29, REG_RAX, REG_RCX)
+						jd2 := emit_jmp(&cg.code)
+						patch_rel32(&cg.code, j_hi, cg.code.length)
+						emit_bsr_rr(&cg.code, REG_RCX, REG_RSI)
+						emit_mov_ri64(&cg.code, REG_RAX, 63)
+						emit_alu_rr(&cg.code, 0x29, REG_RAX, REG_RCX)
+						patch_rel32(&cg.code, jd1, cg.code.length)
+						patch_rel32(&cg.code, jd2, cg.code.length)
+					}
+					cg_pop(cg, REG_RDI)
+					emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+					emit_mov_ri64(&cg.code, REG_RAX, 0)
+					emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
+					return
+				}
+			}
 			if sym >= 0x20000000 && sym < checker.BUILTIN_SYMBOL_BASE {
 				src_t := f.node_types[n.b]
 				if is_scalar_type(p, src_t) {
@@ -3952,11 +4858,16 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 			}
 			ro_off := rodata_add_string(cg, s)
 			if p.types[tid].kind == .String || p.types[tid].kind == .Slice {
+				elem_count := u64(len(s))
+				if p.types[tid].kind == .Slice {
+					esz := p.types[p.types[tid].element_type].size
+					if esz > 1 do elem_count = elem_count / u64(esz)
+				}
 				cg_push(cg, dst_reg)
 				emit_addr_patchable(cg, REG_RAX, .Rodata_64, ro_off)
 				cg_pop(cg, REG_RDI)
 				emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
-				emit_mov_ri64(&cg.code, REG_RAX, u64(len(s)))
+				emit_mov_ri64(&cg.code, REG_RAX, elem_count)
 				emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
 			} else {
 				// Typed `#load(path, [N]u8)` — copy raw bytes from `.rodata` into `dst_reg`.
@@ -3968,27 +4879,7 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 			return
 		}
 		// `#location()` / `#caller_location` -> `Source_Place{file, line, column, procedure}` (40B).
-		loc := lexer.location_of(f.ast.source, int(f.ast.tokens[n.token].start))
-		file_ro := rodata_add_string(cg, f.path)
-		proc_s := p.symbols[cg.proc_symbol].name if cg.proc_symbol > 0 else ""
-		proc_ro := rodata_add_string(cg, proc_s)
-		cg_push(cg, dst_reg)
-		emit_mov_rr(&cg.code, REG_RDI, dst_reg)
-		emit_zero_bytes_const(&cg.code, p.types[tid].size)
-		emit_load_mem(&cg.code, REG_RDI, REG_RSP, 0, 8, false)
-		emit_addr_patchable(cg, REG_RAX, .Rodata_64, file_ro)
-		emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
-		emit_mov_ri64(&cg.code, REG_RAX, u64(len(f.path)))
-		emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
-		emit_mov_ri64(&cg.code, REG_RAX, u64(loc.line))
-		emit_store_mem(&cg.code, REG_RDI, 16, REG_RAX, 4)
-		emit_mov_ri64(&cg.code, REG_RAX, u64(loc.column))
-		emit_store_mem(&cg.code, REG_RDI, 20, REG_RAX, 4)
-		emit_addr_patchable(cg, REG_RAX, .Rodata_64, proc_ro)
-		emit_store_mem(&cg.code, REG_RDI, 24, REG_RAX, 8)
-		emit_mov_ri64(&cg.code, REG_RAX, u64(len(proc_s)))
-		emit_store_mem(&cg.code, REG_RDI, 32, REG_RAX, 8)
-		cg_pop(cg, REG_RDI)
+		emit_source_place(cg, cg.file_index, n.token, dst_reg)
 		return
 	}
 	if n.kind == .Expr_Binary && checker.type_is_string(p, tid) && f.ast.tokens[n.token].kind == .Plus {
@@ -4068,18 +4959,173 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 	}
 	if n.kind == .Expr_Binary && tid != checker.TYPE_INVALID && p.types[tid].kind == .Simd {
 		tk := f.ast.tokens[n.token].kind
+		vt := p.types[tid]
+		if tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal {
+			// `#simd[N]T <cmp> #simd[N]T` -> `#simd[N]bool` (0 or 1 per lane).
+			lt := p.types[f.node_types[n.a]]
+			elem_t := lt.element_type
+			es := p.types[elem_t].size
+			signed := scalar_load_signed(p, elem_t)
+			is_flt := checker.type_is_float(p, elem_t)
+			slot_sz := u32(32) if lt.size > 16 else u32(16)
+			cg_push(cg, dst_reg)
+			cg_sub_rsp(cg, slot_sz * 2)
+			emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+			emit_expr_into(cg, n.a, REG_RDI)
+			emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz))
+			emit_expr_to_type(cg, n.b, REG_RDI, f.node_types[n.a])
+			emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz * 2), 8, false)
+			cc := CC_E
+			if tk == .Bang_Equal do cc = CC_NE
+			else if tk == .Less do cc = CC_L if signed else CC_B
+			else if tk == .Less_Equal do cc = CC_LE if signed else CC_BE
+			else if tk == .Greater do cc = CC_G if signed else CC_A
+			else if tk == .Greater_Equal do cc = CC_GE if signed else CC_AE
+			for lane in u32(0) ..< lt.array_length {
+				emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(lane * es), es, signed)
+				emit_load_mem(&cg.code, REG_RCX, REG_RSP, i32(slot_sz + lane * es), es, signed)
+				if is_flt {
+					emit_float_binary(cg, tk, es == 8)
+				} else {
+					emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RCX)
+					emit_setcc_al(&cg.code, cc)
+				}
+				emit_store_mem(&cg.code, REG_RDI, i32(lane), REG_RAX, 1)
+			}
+			cg_add_rsp(cg, slot_sz * 2)
+			cg_pop(cg, REG_RDI)
+			return
+		}
+		if tk == .Plus_Pipe || tk == .Minus_Pipe || tk == .Star_Pipe {
+			elem_t := vt.element_type
+			es := p.types[elem_t].size
+			signed := scalar_load_signed(p, elem_t)
+			slot_sz := u32(32) if vt.size > 16 else u32(16)
+			cg_push(cg, dst_reg)
+			cg_sub_rsp(cg, slot_sz * 2)
+			emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+			emit_expr_to_type(cg, n.a, REG_RDI, tid)
+			emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz))
+			emit_expr_to_type(cg, n.b, REG_RDI, tid)
+			emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz * 2), 8, false)
+			min_v, _ := checker.eval_type_min_max(p, elem_t, false)
+			max_v, _ := checker.eval_type_min_max(p, elem_t, true)
+			for lane in u32(0) ..< vt.array_length {
+				emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(lane * es), es, signed)
+				emit_load_mem(&cg.code, REG_RCX, REG_RSP, i32(slot_sz + lane * es), es, signed)
+				if es < 8 {
+					if tk == .Plus_Pipe do emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RCX)
+					else if tk == .Minus_Pipe do emit_alu_rr(&cg.code, 0x29, REG_RAX, REG_RCX)
+					else do emit_imul_rr(&cg.code, REG_RAX, REG_RCX)
+					emit_mov_ri64(&cg.code, REG_RDX, u64(min_v))
+					emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RDX)
+					j_lo := emit_jcc(&cg.code, CC_GE)
+					emit_mov_rr(&cg.code, REG_RAX, REG_RDX)
+					patch_rel32(&cg.code, j_lo, cg.code.length)
+					emit_mov_ri64(&cg.code, REG_RDX, u64(max_v))
+					emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RDX)
+					j_hi := emit_jcc(&cg.code, CC_LE)
+					emit_mov_rr(&cg.code, REG_RAX, REG_RDX)
+					patch_rel32(&cg.code, j_hi, cg.code.length)
+				} else if !signed {
+					if tk == .Plus_Pipe {
+						emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RCX)
+						j_nc := emit_jcc(&cg.code, CC_AE)
+						emit_mov_ri64(&cg.code, REG_RAX, ~u64(0))
+						patch_rel32(&cg.code, j_nc, cg.code.length)
+					} else if tk == .Minus_Pipe {
+						emit_alu_rr(&cg.code, 0x29, REG_RAX, REG_RCX)
+						j_nc := emit_jcc(&cg.code, CC_AE)
+						emit_mov_ri64(&cg.code, REG_RAX, 0)
+						patch_rel32(&cg.code, j_nc, cg.code.length)
+					} else {
+						emit_mul_r(&cg.code, REG_RCX)
+						emit_test_rr(&cg.code, REG_RDX, REG_RDX)
+						j_ok := emit_jcc(&cg.code, CC_E)
+						emit_mov_ri64(&cg.code, REG_RAX, ~u64(0))
+						patch_rel32(&cg.code, j_ok, cg.code.length)
+					}
+				} else {
+					if tk == .Plus_Pipe {
+						emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RCX)
+					} else if tk == .Minus_Pipe {
+						emit_alu_rr(&cg.code, 0x29, REG_RAX, REG_RCX)
+					} else {
+						emit_imul_rr(&cg.code, REG_RAX, REG_RCX)
+					}
+					j_no := emit_jcc(&cg.code, u8(0x01))
+					emit_mov_ri64(&cg.code, REG_RAX, u64(max_v))
+					emit_test_rr(&cg.code, REG_RCX, REG_RCX)
+					j_pos := emit_jcc(&cg.code, CC_GE if tk == .Plus_Pipe else CC_L)
+					emit_mov_ri64(&cg.code, REG_RAX, u64(min_v))
+					patch_rel32(&cg.code, j_pos, cg.code.length)
+					patch_rel32(&cg.code, j_no, cg.code.length)
+				}
+				emit_store_mem(&cg.code, REG_RDI, i32(lane * es), REG_RAX, es)
+			}
+			cg_add_rsp(cg, slot_sz * 2)
+			cg_pop(cg, REG_RDI)
+			return
+		}
+		if tk == .Shift_Left || tk == .Shift_Right {
+			elem_t := vt.element_type
+			es := p.types[elem_t].size
+			es2 := p.types[p.types[f.node_types[n.b]].element_type].size if p.types[f.node_types[n.b]].kind == .Simd else es
+			signed := scalar_load_signed(p, elem_t)
+			slot_sz := u32(32) if vt.size > 16 else u32(16)
+			cg_push(cg, dst_reg)
+			cg_sub_rsp(cg, slot_sz * 2)
+			emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+			emit_expr_into(cg, n.a, REG_RDI)
+			emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz))
+			emit_expr_to_type(cg, n.b, REG_RDI, f.node_types[n.b] if p.types[f.node_types[n.b]].kind == .Simd else tid)
+			emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz * 2), 8, false)
+			for lane in u32(0) ..< vt.array_length {
+				emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(lane * es), es, signed)
+				emit_load_mem(&cg.code, REG_RCX, REG_RSP, i32(slot_sz + lane * es2), es2, false)
+				emit_alu_ri32(&cg.code, 7, REG_RCX, i32(es * 8))
+				j_ov := emit_jcc(&cg.code, CC_AE)
+				if tk == .Shift_Left do emit_shift_cl(&cg.code, 4, REG_RAX)
+				else if signed do emit_shift_cl(&cg.code, 7, REG_RAX)
+				else do emit_shift_cl(&cg.code, 5, REG_RAX)
+				j_dn := emit_jmp(&cg.code)
+				patch_rel32(&cg.code, j_ov, cg.code.length)
+				if tk == .Shift_Right && signed do emit_shift_imm8(&cg.code, 7, REG_RAX, 63)
+				else do emit_mov_ri64(&cg.code, REG_RAX, 0)
+				patch_rel32(&cg.code, j_dn, cg.code.length)
+				emit_store_mem(&cg.code, REG_RDI, i32(lane * es), REG_RAX, es)
+			}
+			cg_add_rsp(cg, slot_sz * 2)
+			cg_pop(cg, REG_RDI)
+			return
+		}
+		slot_sz := u32(32) if vt.size > 16 else u32(16)
 		cg_push(cg, dst_reg)
-		cg_sub_rsp(cg, 32)
+		cg_sub_rsp(cg, slot_sz * 2)
 		emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
-		emit_expr_into(cg, n.a, REG_RDI)
-		emit_lea_mem(&cg.code, REG_RDI, REG_RSP, 16)
-		emit_expr_into(cg, n.b, REG_RDI)
+		emit_expr_to_type(cg, n.a, REG_RDI, tid)
+		emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz))
+		emit_expr_to_type(cg, n.b, REG_RDI, tid)
 		emit_movdqu_load(&cg.code, XMM_0, REG_RSP, 0)
-		emit_movdqu_load(&cg.code, XMM_1, REG_RSP, 16)
+		emit_movdqu_load(&cg.code, XMM_1, REG_RSP, i32(slot_sz))
 		emit_simd_binary_xmm(cg, tid, tk)
-		emit_load_mem(&cg.code, REG_RDI, REG_RSP, 32, 8, false)
-		emit_movdqu_store(&cg.code, REG_RDI, 0, XMM_0)
-		cg_add_rsp(cg, 32)
+		if vt.size < 16 {
+			emit_movdqu_store(&cg.code, REG_RSP, 0, XMM_0)
+			emit_mov_rr(&cg.code, REG_RSI, REG_RSP)
+			emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz * 2), 8, false)
+			emit_copy_bytes_const(&cg.code, vt.size)
+		} else {
+			emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz * 2), 8, false)
+			emit_movdqu_store(&cg.code, REG_RDI, 0, XMM_0)
+			if vt.size == 32 {
+				emit_movdqu_load(&cg.code, XMM_0, REG_RSP, 16)
+				emit_movdqu_load(&cg.code, XMM_1, REG_RSP, i32(slot_sz + 16))
+				emit_simd_binary_xmm(cg, tid, tk)
+				emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz * 2), 8, false)
+				emit_movdqu_store(&cg.code, REG_RDI, 16, XMM_0)
+			}
+		}
+		cg_add_rsp(cg, slot_sz * 2)
 		cg_pop(cg, REG_RDI)
 		return
 	}
@@ -4106,6 +5152,19 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 		emit_mov_ri64(&cg.code, REG_RAX, u64(len(s)))
 		emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
 		return
+	}
+	if n.kind == .Expr_Selector && tid != checker.TYPE_INVALID && p.types[tid].kind == .Enum && p.types[tid].size == 16 && (n.a == parser.NO_NODE || f.node_types[n.a] == checker.TYPE_INVALID) {
+		member := checker.node_tok_text(p, cg.file_index, n.token)
+		et := p.types[tid]
+		for ei := et.first_field; ei < et.first_field + et.field_count; ei += 1 {
+			if p.enum_values[ei].name == member {
+				emit_mov_ri64(&cg.code, REG_RAX, u64(p.enum_values[ei].value))
+				emit_store_mem(&cg.code, dst_reg, 0, REG_RAX, 8)
+				emit_mov_ri64(&cg.code, REG_RAX, p.enum_values[ei].value_hi)
+				emit_store_mem(&cg.code, dst_reg, 8, REG_RAX, 8)
+				return
+			}
+		}
 	}
 	if n.kind == .Expr_Ident || (n.kind == .Expr_Selector && n.a != parser.NO_NODE && f.node_types[n.a] == checker.TYPE_INVALID) {
 		sym := f.node_symbols[node]
@@ -4140,6 +5199,63 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 		emit_copy_bytes_const(&cg.code, p.types[tid].size)
 		return
 	}
+	if n.kind == .Expr_Index {
+		raw_bt := checker.type_unwrap_distinct(p, f.node_types[n.a])
+		is_ptr_soa := p.types[raw_bt].kind == .Pointer && !p.types[raw_bt].is_multi
+		soa_tid := checker.type_unwrap_distinct(p, p.types[raw_bt].element_type) if is_ptr_soa else raw_bt
+		soa_t := p.types[soa_tid]
+		if soa_t.is_soa {
+			// Gather all fields of element `i` from `#soa` columns into `[dst_reg]`.
+			st := p.types[soa_t.element_type]
+			cg_push(cg, dst_reg)
+			if is_ptr_soa do emit_expr_scalar(cg, n.a)
+			else do emit_addr(cg, n.a)
+			cg_push(cg, REG_RAX) // base addr of soa array or soa slice header
+			emit_expr_scalar(cg, n.b)
+			cg_push(cg, REG_RAX) // index i at [rsp+0], base at [rsp+8], dst at [rsp+16]
+			for fi in u32(0) ..< st.field_count {
+				sf := p.fields[st.first_field + fi]
+				fsz := p.types[sf.type_id].size
+				emit_load_mem(&cg.code, REG_RSI, REG_RSP, 8, 8, false)
+				if soa_t.kind == .Array {
+					col_off := p.fields[soa_t.first_field + fi].offset
+					if col_off != 0 do emit_add_ri32(&cg.code, REG_RSI, i32(col_off))
+				} else {
+					emit_load_mem(&cg.code, REG_RSI, REG_RSI, i32(fi * 8), 8, false)
+				}
+				emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, true)
+				emit_scale_reg(cg, REG_RAX, fsz)
+				emit_alu_rr(&cg.code, 0x01, REG_RSI, REG_RAX)
+				emit_load_mem(&cg.code, REG_RDI, REG_RSP, 16, 8, false)
+				if sf.offset != 0 do emit_add_ri32(&cg.code, REG_RDI, i32(sf.offset))
+				emit_copy_bytes_const(&cg.code, fsz)
+			}
+			cg_add_rsp(cg, 16)
+			cg_pop(cg, REG_RDI)
+			return
+		}
+	}
+	if n.kind == .Expr_Selector {
+		if n.a != parser.NO_NODE && f.node_types[n.a] != checker.TYPE_INVALID {
+			bt := checker.type_unwrap_distinct(p, f.node_types[n.a])
+			if p.types[bt].kind == .Struct && !is_lvalue(cg, n.a) {
+				sym := f.node_symbols[node]
+				field_off := p.fields[sym].offset
+				spill := u32(memory.align_forward(int(p.types[bt].size), 16))
+				if spill < 16 do spill = 16
+				cg_push(cg, dst_reg)
+				cg_sub_rsp(cg, spill)
+				emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+				emit_expr_into(cg, n.a, REG_RDI)
+				emit_lea_mem(&cg.code, REG_RSI, REG_RSP, i32(field_off))
+				emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(spill), 8, false)
+				emit_copy_bytes_const(&cg.code, p.types[tid].size)
+				cg_add_rsp(cg, spill)
+				cg_pop(cg, REG_RDI)
+				return
+			}
+		}
+	}
 	if n.kind == .Expr_Selector || n.kind == .Expr_Deref || n.kind == .Expr_Index {
 		cg_push(cg, dst_reg)
 		emit_addr(cg, node)
@@ -4158,13 +5274,21 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 			emit_mov_rr(&cg.code, REG_RDI, dst_reg)
 			emit_zero_bytes_const(&cg.code, tup.size)
 
-			base_t := f.node_types[n.a]
+			base_t := checker.type_unwrap_distinct(p, f.node_types[n.a])
 			union_type := base_t
+			spilled_bytes := u32(0)
 			if p.types[base_t].kind == .Pointer {
-				union_type = p.types[base_t].element_type
+				union_type = checker.type_unwrap_distinct(p, p.types[base_t].element_type)
 				emit_expr_scalar(cg, n.a)
-			} else {
+			} else if is_lvalue(cg, n.a) {
 				emit_addr(cg, n.a)
+			} else {
+				spilled_bytes = u32(memory.align_forward(int(p.types[union_type].size), 16))
+				if spilled_bytes < 16 do spilled_bytes = 16
+				cg_sub_rsp(cg, spilled_bytes)
+				emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+				emit_expr_into(cg, n.a, REG_RDI)
+				emit_mov_rr(&cg.code, REG_RAX, REG_RSP)
 			}
 			ut := p.types[union_type]
 			emit_mov_rr(&cg.code, REG_RSI, REG_RAX)
@@ -4182,13 +5306,14 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 			}
 
 			// Matched: copy payload to `[dst + 0]` and store `ok = 1`.
-			emit_load_mem(&cg.code, REG_RDI, REG_RSP, 0, 8, false)
+			emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(spilled_bytes), 8, false)
 			emit_copy_bytes_const(&cg.code, p.types[val_t].size)
-			emit_load_mem(&cg.code, REG_RDI, REG_RSP, 0, 8, false)
+			emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(spilled_bytes), 8, false)
 			emit_mov_ri64(&cg.code, REG_RAX, 1)
 			emit_store_mem(&cg.code, REG_RDI, i32(ok_off), REG_RAX, 1)
 
 			patch_rel32(&cg.code, j_miss, cg.code.length)
+			if spilled_bytes > 0 do cg_add_rsp(cg, spilled_bytes)
 			cg_pop(cg, REG_RDI)
 			return
 		}
@@ -4201,6 +5326,37 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 		return
 	}
 	if n.kind == .Expr_Transmute || n.kind == .Expr_Cast {
+		if n.kind == .Expr_Cast && tid != checker.TYPE_INVALID && p.types[tid].kind == .Simd {
+			src_t := f.node_types[n.b]
+			if src_t != checker.TYPE_INVALID && p.types[src_t].kind == .Simd && src_t != tid {
+				st := p.types[src_t]
+				dt := p.types[tid]
+				ses := p.types[st.element_type].size
+				des := p.types[dt.element_type].size
+				ssigned := scalar_load_signed(p, st.element_type)
+				buf_sz := u32(32) if st.size > 16 else u32(16)
+				cg_push(cg, dst_reg)
+				cg_sub_rsp(cg, buf_sz)
+				emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+				emit_expr_into(cg, n.b, REG_RDI)
+				emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(buf_sz), 8, false)
+				for lane in u32(0) ..< dt.array_length {
+					emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(lane * ses), ses, ssigned)
+					emit_scalar_convert(cg, st.element_type, dt.element_type)
+					emit_store_mem(&cg.code, REG_RDI, i32(lane * des), REG_RAX, des)
+				}
+				cg_add_rsp(cg, buf_sz)
+				cg_pop(cg, REG_RDI)
+				return
+			}
+		}
+		if f.ast.nodes[n.b].kind == .Expr_Nil {
+			cg_push(cg, dst_reg)
+			emit_mov_rr(&cg.code, REG_RDI, dst_reg)
+			emit_zero_bytes_const(&cg.code, p.types[tid].size)
+			cg_pop(cg, REG_RDI)
+			return
+		}
 		// e.g. `transmute([]u8)str` or `transmute(string)bytes` (same 16-byte layout).
 		emit_expr_into(cg, n.b, dst_reg)
 		return
@@ -4209,6 +5365,29 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 		sym := f.node_symbols[node]
 		if sym >= 0x20000000 && sym < checker.BUILTIN_SYMBOL_BASE {
 			target_t := sym - 0x20000000
+			if checker.type_is_string(p, target_t) && f.node_types[n.b] != checker.TYPE_INVALID && p.types[checker.type_unwrap_distinct(p, f.node_types[n.b])].kind == .Cstring {
+				// `string(c)` from `cstring`: compute NUL-terminated length in a byte loop.
+				cg_push(cg, dst_reg)
+				emit_expr_scalar(cg, n.b) // RAX = ptr
+				emit_mov_ri64(&cg.code, REG_RCX, 0) // RCX = len
+				emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+				j_null := emit_jcc(&cg.code, CC_E)
+				len_loop := cg.code.length
+				emit_mov_rr(&cg.code, REG_RDX, REG_RAX)
+				emit_alu_rr(&cg.code, 0x01, REG_RDX, REG_RCX)
+				emit_load_mem(&cg.code, REG_RDX, REG_RDX, 0, 1, false)
+				emit_test_rr(&cg.code, REG_RDX, REG_RDX)
+				j_end := emit_jcc(&cg.code, CC_E)
+				emit_add_ri32(&cg.code, REG_RCX, 1)
+				j_back := emit_jmp(&cg.code)
+				patch_rel32(&cg.code, j_back, len_loop)
+				patch_rel32(&cg.code, j_null, cg.code.length)
+				patch_rel32(&cg.code, j_end, cg.code.length)
+				cg_pop(cg, REG_RDI)
+				emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+				emit_store_mem(&cg.code, REG_RDI, 8, REG_RCX, 8)
+				return
+			}
 			if p.types[target_t].kind == .Simd && is_scalar_type(p, f.node_types[n.b]) {
 				// Splat scalar into all lanes of 128-bit `#simd[N]T`.
 				st := p.types[target_t]
@@ -4248,12 +5427,12 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 		}
 		if sym >= checker.BUILTIN_SYMBOL_BASE && sym < checker.LOCAL_SYMBOL_BASE {
 			bi := sym - checker.BUILTIN_SYMBOL_BASE
-			if bi == checker.BUILTIN_UNALIGNED_LOAD {
+			if bi == checker.BUILTIN_UNALIGNED_LOAD || bi == checker.BUILTIN_VOLATILE_LOAD {
 				cg_push(cg, dst_reg)
 				emit_expr_scalar(cg, n.b)
 				emit_mov_rr(&cg.code, REG_RSI, REG_RAX)
 				cg_pop(cg, REG_RDI)
-				if p.types[tid].kind == .Simd {
+				if p.types[tid].kind == .Simd && p.types[tid].size == 16 {
 					emit_movdqu_load(&cg.code, XMM_0, REG_RSI, 0)
 					emit_movdqu_store(&cg.code, REG_RDI, 0, XMM_0)
 				} else {
@@ -4261,23 +5440,28 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 				}
 				return
 			}
-			if bi == checker.BUILTIN_SIMD_BIT_AND || bi == checker.BUILTIN_SIMD_BIT_OR || bi == checker.BUILTIN_SIMD_LANES_EQ {
+			if bi == checker.BUILTIN_SIMD_BIT_AND || bi == checker.BUILTIN_SIMD_BIT_OR || bi == checker.BUILTIN_SIMD_BIT_XOR || bi == checker.BUILTIN_SIMD_LANES_EQ || bi == checker.BUILTIN_SIMD_ADD {
 				a1 := n.b
 				a2 := f.ast.nodes[a1].next
+				vt := p.types[f.node_types[a1]]
+				slot_sz := u32(32) if vt.size > 16 else u32(16)
 				cg_push(cg, dst_reg)
-				cg_sub_rsp(cg, 32)
+				cg_sub_rsp(cg, slot_sz * 2)
 				emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
 				emit_expr_into(cg, a1, REG_RDI)
-				emit_lea_mem(&cg.code, REG_RDI, REG_RSP, 16)
-				emit_expr_into(cg, a2, REG_RDI)
+				emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz))
+				emit_expr_to_type(cg, a2, REG_RDI, f.node_types[a1])
 				emit_movdqu_load(&cg.code, XMM_0, REG_RSP, 0)
-				emit_movdqu_load(&cg.code, XMM_1, REG_RSP, 16)
+				emit_movdqu_load(&cg.code, XMM_1, REG_RSP, i32(slot_sz))
 				if bi == checker.BUILTIN_SIMD_BIT_AND {
 					emit_sse2_packed_rr(&cg.code, 0xDB, XMM_0, XMM_1) // pand
 				} else if bi == checker.BUILTIN_SIMD_BIT_OR {
 					emit_sse2_packed_rr(&cg.code, 0xEB, XMM_0, XMM_1) // por
+				} else if bi == checker.BUILTIN_SIMD_BIT_XOR {
+					emit_sse2_packed_rr(&cg.code, 0xEF, XMM_0, XMM_1) // pxor
+				} else if bi == checker.BUILTIN_SIMD_ADD {
+					emit_simd_binary_xmm(cg, f.node_types[a1], .Plus)
 				} else {
-					vt := p.types[f.node_types[a1]]
 					et := p.types[vt.element_type]
 					if et.kind == .Float {
 						emit_cmpp_rr_imm8(&cg.code, et.size == 8, XMM_0, XMM_1, 0) // cmpeqps/cmpeqpd
@@ -4294,10 +5478,226 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 						emit_sse2_packed_rr(&cg.code, 0xDB, XMM_0, XMM_1) // pand
 					}
 				}
-				emit_load_mem(&cg.code, REG_RDI, REG_RSP, 32, 8, false)
-				emit_movdqu_store(&cg.code, REG_RDI, 0, XMM_0)
-				cg_add_rsp(cg, 32)
+				if vt.size < 16 {
+					emit_movdqu_store(&cg.code, REG_RSP, 0, XMM_0)
+					emit_mov_rr(&cg.code, REG_RSI, REG_RSP)
+					emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz * 2), 8, false)
+					emit_copy_bytes_const(&cg.code, vt.size)
+				} else {
+					emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz * 2), 8, false)
+					emit_movdqu_store(&cg.code, REG_RDI, 0, XMM_0)
+				}
+				cg_add_rsp(cg, slot_sz * 2)
 				cg_pop(cg, REG_RDI)
+				return
+			}
+			if bi == checker.BUILTIN_SIMD_MIN || bi == checker.BUILTIN_SIMD_MAX || bi == checker.BUILTIN_SIMD_SAT_ADD || bi == checker.BUILTIN_SIMD_SAT_SUB {
+				a1 := n.b
+				a2 := f.ast.nodes[a1].next
+				vt := p.types[tid]
+				elem_t := vt.element_type
+				es := p.types[elem_t].size
+				signed := scalar_load_signed(p, elem_t)
+				slot_sz := u32(32) if vt.size > 16 else u32(16)
+				cg_push(cg, dst_reg)
+				cg_sub_rsp(cg, slot_sz * 2)
+				emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+				emit_expr_into(cg, a1, REG_RDI)
+				emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz))
+				emit_expr_to_type(cg, a2, REG_RDI, tid)
+				emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz * 2), 8, false)
+				for lane in u32(0) ..< vt.array_length {
+					emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(lane * es), es, signed)
+					emit_load_mem(&cg.code, REG_RCX, REG_RSP, i32(slot_sz + lane * es), es, signed)
+					if bi == checker.BUILTIN_SIMD_MIN || bi == checker.BUILTIN_SIMD_MAX {
+						emit_scalar_minmax(cg, bi == checker.BUILTIN_SIMD_MIN, elem_t)
+					} else {
+						min_v, _ := checker.eval_type_min_max(p, elem_t, false)
+						max_v, _ := checker.eval_type_min_max(p, elem_t, true)
+						emit_extend(&cg.code, REG_RAX, es, signed)
+						emit_extend(&cg.code, REG_RCX, es, signed)
+						if es < 8 {
+							if bi == checker.BUILTIN_SIMD_SAT_ADD do emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RCX)
+							else do emit_alu_rr(&cg.code, 0x29, REG_RAX, REG_RCX)
+							emit_mov_ri64(&cg.code, REG_RDX, u64(min_v))
+							emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RDX)
+							j_ok1 := emit_jcc(&cg.code, CC_GE)
+							emit_mov_rr(&cg.code, REG_RAX, REG_RDX)
+							patch_rel32(&cg.code, j_ok1, cg.code.length)
+							emit_mov_ri64(&cg.code, REG_RDX, u64(max_v))
+							emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RDX)
+							j_ok2 := emit_jcc(&cg.code, CC_LE)
+							emit_mov_rr(&cg.code, REG_RAX, REG_RDX)
+							patch_rel32(&cg.code, j_ok2, cg.code.length)
+						} else {
+							if bi == checker.BUILTIN_SIMD_SAT_ADD do emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RCX)
+							else do emit_alu_rr(&cg.code, 0x29, REG_RAX, REG_RCX)
+							j_no := emit_jcc(&cg.code, u8(0x01) if signed else CC_AE)
+							if !signed {
+								emit_mov_ri64(&cg.code, REG_RAX, u64(max_v) if bi == checker.BUILTIN_SIMD_SAT_ADD else u64(0))
+							} else {
+								emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+								j_neg := emit_jcc(&cg.code, CC_L)
+								emit_mov_ri64(&cg.code, REG_RAX, u64(min_v))
+								j_sd := emit_jmp(&cg.code)
+								patch_rel32(&cg.code, j_neg, cg.code.length)
+								emit_mov_ri64(&cg.code, REG_RAX, u64(max_v))
+								patch_rel32(&cg.code, j_sd, cg.code.length)
+							}
+							patch_rel32(&cg.code, j_no, cg.code.length)
+						}
+					}
+					emit_store_mem(&cg.code, REG_RDI, i32(lane * es), REG_RAX, es)
+				}
+				cg_add_rsp(cg, slot_sz * 2)
+				cg_pop(cg, REG_RDI)
+				return
+			}
+			if bi == checker.BUILTIN_SIMD_ABS {
+				vt := p.types[tid]
+				elem_t := vt.element_type
+				es := p.types[elem_t].size
+				signed := scalar_load_signed(p, elem_t)
+				is_flt := checker.type_is_float(p, elem_t)
+				slot_sz := u32(32) if vt.size > 16 else u32(16)
+				cg_push(cg, dst_reg)
+				cg_sub_rsp(cg, slot_sz)
+				emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+				emit_expr_into(cg, n.b, REG_RDI)
+				emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz), 8, false)
+				for lane in u32(0) ..< vt.array_length {
+					emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(lane * es), es, signed)
+					if is_flt {
+						mask := u64(0x7FFFFFFF) if es == 4 else u64(0x7FFFFFFFFFFFFFFF)
+						emit_mov_ri64(&cg.code, REG_RCX, mask)
+						emit_alu_rr(&cg.code, 0x21, REG_RAX, REG_RCX)
+					} else if signed {
+						emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+						j_pos := emit_jcc(&cg.code, CC_GE)
+						emit_neg(&cg.code, REG_RAX)
+						patch_rel32(&cg.code, j_pos, cg.code.length)
+					}
+					emit_store_mem(&cg.code, REG_RDI, i32(lane * es), REG_RAX, es)
+				}
+				cg_add_rsp(cg, slot_sz)
+				cg_pop(cg, REG_RDI)
+				return
+			}
+			if bi == checker.BUILTIN_SIMD_REPLACE {
+				a1 := n.b
+				a2 := f.ast.nodes[a1].next
+				a3 := f.ast.nodes[a2].next
+				vt := p.types[tid]
+				elem_t := vt.element_type
+				es := p.types[elem_t].size
+				cg_push(cg, dst_reg)
+				emit_expr_into(cg, a1, dst_reg)
+				emit_expr_scalar(cg, a2)
+				cg_push(cg, REG_RAX)
+				emit_expr_scalar(cg, a3)
+				cg_pop(cg, REG_RCX)
+				cg_pop(cg, REG_RDI)
+				emit_scale_reg(cg, REG_RCX, es)
+				emit_alu_rr(&cg.code, 0x01, REG_RDI, REG_RCX)
+				emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, es)
+				return
+			}
+			if bi == checker.BUILTIN_OVERFLOW_ADD || bi == checker.BUILTIN_OVERFLOW_SUB || bi == checker.BUILTIN_OVERFLOW_MUL {
+				a1 := n.b
+				a2 := f.ast.nodes[a1].next
+				tup := p.types[tid]
+				val_t := p.fields[tup.first_field].type_id
+				ok_off := p.fields[tup.first_field + 1].offset
+				sz := p.types[checker.type_unwrap_distinct(p, val_t)].size
+				signed := checker.type_is_signed(p, val_t)
+				cg_push(cg, dst_reg)
+				emit_expr_scalar(cg, a1)
+				cg_push(cg, REG_RAX)
+				emit_expr_scalar(cg, a2)
+				emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
+				cg_pop(cg, REG_RAX)
+				if bi == checker.BUILTIN_OVERFLOW_ADD || bi == checker.BUILTIN_OVERFLOW_SUB {
+					op := u8(0x01) if bi == checker.BUILTIN_OVERFLOW_ADD else u8(0x29)
+					if sz < 8 {
+						sh := u8(64 - sz * 8)
+						emit_shift_imm8(&cg.code, 4, REG_RAX, sh)
+						emit_shift_imm8(&cg.code, 4, REG_RCX, sh)
+						emit_alu_rr(&cg.code, op, REG_RAX, REG_RCX)
+						emit_setcc_low8(&cg.code, u8(0x00) if signed else CC_B, REG_RDX)
+						emit_shift_imm8(&cg.code, 7 if signed else 5, REG_RAX, sh)
+					} else {
+						emit_alu_rr(&cg.code, op, REG_RAX, REG_RCX)
+						emit_setcc_low8(&cg.code, u8(0x00) if signed else CC_B, REG_RDX)
+					}
+				} else {
+					if sz < 8 {
+						emit_extend(&cg.code, REG_RAX, sz, signed)
+						emit_extend(&cg.code, REG_RCX, sz, signed)
+						emit_imul_rr(&cg.code, REG_RAX, REG_RCX)
+						emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
+						emit_extend(&cg.code, REG_RCX, sz, signed)
+						emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RCX)
+						emit_setcc_low8(&cg.code, CC_NE, REG_RDX)
+					} else if !signed {
+						emit_u8(&cg.code, 0x48)
+						emit_u8(&cg.code, 0xF7)
+						emit_u8(&cg.code, 0xE0 | REG_RCX)
+						emit_setcc_low8(&cg.code, u8(0x00), REG_RDX)
+					} else {
+						emit_imul_rr(&cg.code, REG_RAX, REG_RCX)
+						emit_setcc_low8(&cg.code, u8(0x00), REG_RDX)
+					}
+				}
+				cg_pop(cg, REG_RDI)
+				emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, sz)
+				emit_store_mem(&cg.code, REG_RDI, i32(ok_off), REG_RDX, 1)
+				return
+			}
+			if bi == checker.BUILTIN_X86_RDRAND || bi == checker.BUILTIN_X86_RDSEED {
+				cg_push(cg, dst_reg)
+				emit_u8(&cg.code, 0x48)
+				emit_u8(&cg.code, 0x0F)
+				emit_u8(&cg.code, 0xC7)
+				emit_u8(&cg.code, 0xF0 if bi == checker.BUILTIN_X86_RDRAND else 0xF8)
+				emit_setcc_low8(&cg.code, CC_B, REG_RDX)
+				cg_pop(cg, REG_RDI)
+				emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+				emit_store_mem(&cg.code, REG_RDI, 8, REG_RDX, 1)
+				return
+			}
+			if bi == checker.BUILTIN_X86_XGETBV {
+				cg_push(cg, dst_reg)
+				emit_expr_scalar(cg, n.b)
+				emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
+				emit_u8(&cg.code, 0x0F)
+				emit_u8(&cg.code, 0x01)
+				emit_u8(&cg.code, 0xD0)
+				cg_pop(cg, REG_RDI)
+				emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 4)
+				emit_store_mem(&cg.code, REG_RDI, 4, REG_RDX, 4)
+				return
+			}
+			if bi == checker.BUILTIN_X86_REP_MOVSB {
+				a1 := n.b
+				a2 := f.ast.nodes[a1].next
+				a3 := f.ast.nodes[a2].next
+				cg_push(cg, dst_reg)
+				emit_expr_scalar(cg, a1)
+				cg_push(cg, REG_RAX)
+				emit_expr_scalar(cg, a2)
+				cg_push(cg, REG_RAX)
+				emit_expr_scalar(cg, a3)
+				emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
+				cg_pop(cg, REG_RSI)
+				cg_pop(cg, REG_RDI)
+				emit_u8(&cg.code, 0xF3)
+				emit_u8(&cg.code, 0xA4)
+				emit_mov_rr(&cg.code, REG_RAX, REG_RDI)
+				cg_pop(cg, REG_RDI)
+				emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+				emit_store_mem(&cg.code, REG_RDI, 8, REG_RSI, 8)
+				emit_store_mem(&cg.code, REG_RDI, 16, REG_RCX, 8)
+				gvn_invalidate_mem(cg)
 				return
 			}
 			if bi == checker.BUILTIN_SIMD_SHUFFLE {
@@ -4387,13 +5787,10 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 				return
 			}
 			if bi == checker.BUILTIN_ATOMIC_CAS {
-				atomic_t := f.node_types[n.a]
-				inner := p.types[atomic_t].element_type
+				_, inner, a1, a2 := atomic_call_info(cg, node)
 				sz := p.types[inner].size
 				tup := p.types[tid]
 				ok_off := p.fields[tup.first_field + 1].offset
-				a1 := n.b
-				a2 := f.ast.nodes[a1].next
 				cg_push(cg, dst_reg)
 				emit_atomic_addr_rax(cg, node)
 				cg_push(cg, REG_RAX)
@@ -4408,6 +5805,30 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 				cg_pop(cg, REG_RDI)
 				emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, sz)
 				emit_store_mem(&cg.code, REG_RDI, i32(ok_off), REG_RDX, 1)
+				return
+			}
+			if bi == checker.BUILTIN_X86_CPUID {
+				// x86_cpuid(eax_leaf, ecx_subleaf) -> (u32, u32, u32, u32)
+				a1 := n.b
+				a2 := f.ast.nodes[a1].next if a1 != parser.NO_NODE else parser.NO_NODE
+				cg_push(cg, dst_reg)
+				emit_expr_scalar(cg, a1)
+				cg_push(cg, REG_RAX)
+				if a2 != parser.NO_NODE do emit_expr_scalar(cg, a2)
+				else do emit_mov_ri64(&cg.code, REG_RAX, 0)
+				emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
+				cg_pop(cg, REG_RAX)
+				cg_push(cg, REG_RBX)
+				// cpuid: 0F A2 (outputs in EAX, EBX, ECX, EDX)
+				emit_u8(&cg.code, 0x0F)
+				emit_u8(&cg.code, 0xA2)
+				emit_mov_rr(&cg.code, REG_RSI, REG_RBX)
+				cg_pop(cg, REG_RBX)
+				cg_pop(cg, REG_RDI)
+				emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 4)
+				emit_store_mem(&cg.code, REG_RDI, 4, REG_RSI, 4)
+				emit_store_mem(&cg.code, REG_RDI, 8, REG_RCX, 4)
+				emit_store_mem(&cg.code, REG_RDI, 12, REG_RDX, 4)
 				return
 			}
 			if bi == checker.BUILTIN_CONTEXT_DEFAULT {
@@ -4466,28 +5887,45 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 				vt := p.types[f.node_types[a1]]
 				elem_t := vt.element_type
 				es := p.types[elem_t].size
+				es2 := p.types[p.types[f.node_types[a2]].element_type].size if p.types[f.node_types[a2]].kind == .Simd else es
 				signed := scalar_load_signed(p, elem_t)
 				is_flt := checker.type_is_float(p, elem_t)
+				slot_sz := u32(32) if vt.size > 16 else u32(16)
 				cg_push(cg, dst_reg)
-				cg_sub_rsp(cg, 32)
+				cg_sub_rsp(cg, slot_sz * 2)
 				emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
 				emit_expr_into(cg, a1, REG_RDI)
-				emit_lea_mem(&cg.code, REG_RDI, REG_RSP, 16)
-				emit_expr_into(cg, a2, REG_RDI)
-				emit_load_mem(&cg.code, REG_RDI, REG_RSP, 32, 8, false)
+				emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz))
+				if bi == checker.BUILTIN_SIMD_SHIFT {
+					emit_expr_into(cg, a2, REG_RDI)
+				} else {
+					emit_expr_to_type(cg, a2, REG_RDI, f.node_types[a1])
+				}
+				emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz * 2), 8, false)
 				for lane in u32(0) ..< vt.array_length {
 					emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(lane * es), es, signed)
-					emit_load_mem(&cg.code, REG_RCX, REG_RSP, i32(16 + lane * es), es, signed)
 					if bi == checker.BUILTIN_SIMD_SHIFT {
-						if iname == "simd_shl" {
+						emit_load_mem(&cg.code, REG_RCX, REG_RSP, i32(slot_sz + lane * es2), es2, false)
+						emit_alu_ri32(&cg.code, 7, REG_RCX, i32(es * 8))
+						j_ov := emit_jcc(&cg.code, CC_AE)
+						if iname == "simd_shl" || iname == "simd_shl_masked" {
 							emit_shift_cl(&cg.code, 4, REG_RAX)
 						} else if signed {
 							emit_shift_cl(&cg.code, 7, REG_RAX)
 						} else {
 							emit_shift_cl(&cg.code, 5, REG_RAX)
 						}
+						j_dn := emit_jmp(&cg.code)
+						patch_rel32(&cg.code, j_ov, cg.code.length)
+						if (iname == "simd_shr" || iname == "simd_shr_masked") && signed {
+							emit_shift_imm8(&cg.code, 7, REG_RAX, 63)
+						} else {
+							emit_mov_ri64(&cg.code, REG_RAX, 0)
+						}
+						patch_rel32(&cg.code, j_dn, cg.code.length)
 						emit_store_mem(&cg.code, REG_RDI, i32(lane * es), REG_RAX, es)
 					} else {
+						emit_load_mem(&cg.code, REG_RCX, REG_RSP, i32(slot_sz + lane * es), es, signed)
 						tk := lexer.Token_Kind.Bang_Equal
 						if iname == "simd_lanes_lt" do tk = .Less
 						else if iname == "simd_lanes_le" do tk = .Less_Equal
@@ -4508,7 +5946,7 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 						emit_store_mem(&cg.code, REG_RDI, i32(lane * es), REG_RAX, es)
 					}
 				}
-				cg_add_rsp(cg, 32)
+				cg_add_rsp(cg, slot_sz * 2)
 				cg_pop(cg, REG_RDI)
 				return
 			}
@@ -4540,6 +5978,53 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 		return
 	}
 	if n.kind == .Expr_Slice {
+		if tid != checker.TYPE_INVALID && p.types[tid].is_soa {
+			// Produce `#soa[]T` slice: `{col_ptr_0 + lo*sz0, ..., col_ptr_{k-1} + lo*sz_{k-1}, hi - lo}` at `[dst_reg]`.
+			res_t := p.types[tid]
+			st := p.types[res_t.element_type]
+			raw_bt := checker.type_unwrap_distinct(p, f.node_types[n.a])
+			is_ptr_soa := p.types[raw_bt].kind == .Pointer && !p.types[raw_bt].is_multi
+			soa_tid := checker.type_unwrap_distinct(p, p.types[raw_bt].element_type) if is_ptr_soa else raw_bt
+			soa_t := p.types[soa_tid]
+			cg_push(cg, dst_reg)
+			if is_ptr_soa do emit_expr_scalar(cg, n.a)
+			else do emit_addr(cg, n.a)
+			cg_push(cg, REG_RAX) // base addr at [rsp+0]
+			if n.b != parser.NO_NODE do emit_expr_scalar(cg, n.b)
+			else do emit_mov_ri64(&cg.code, REG_RAX, 0)
+			cg_push(cg, REG_RAX) // lo at [rsp+0], base at [rsp+8], dst at [rsp+16]
+			if n.c != parser.NO_NODE {
+				emit_expr_scalar(cg, n.c)
+			} else if soa_t.kind == .Array {
+				emit_mov_ri64(&cg.code, REG_RAX, u64(soa_t.array_length))
+			} else {
+				emit_load_mem(&cg.code, REG_RAX, REG_RSP, 8, 8, false)
+				emit_load_mem(&cg.code, REG_RAX, REG_RAX, i32(st.field_count * 8), 8, true)
+			}
+			// RAX = hi; compute hi - lo and store at [dst + k*8].
+			emit_load_mem(&cg.code, REG_RCX, REG_RSP, 0, 8, true)
+			emit_alu_rr(&cg.code, 0x29, REG_RAX, REG_RCX)
+			emit_load_mem(&cg.code, REG_RDI, REG_RSP, 16, 8, false)
+			emit_store_mem(&cg.code, REG_RDI, i32(st.field_count * 8), REG_RAX, 8)
+			for fi in u32(0) ..< st.field_count {
+				fsz := p.types[p.fields[st.first_field + fi].type_id].size
+				emit_load_mem(&cg.code, REG_RSI, REG_RSP, 8, 8, false)
+				if soa_t.kind == .Array {
+					col_off := p.fields[soa_t.first_field + fi].offset
+					if col_off != 0 do emit_add_ri32(&cg.code, REG_RSI, i32(col_off))
+				} else {
+					emit_load_mem(&cg.code, REG_RSI, REG_RSI, i32(fi * 8), 8, false)
+				}
+				emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, true)
+				emit_scale_reg(cg, REG_RAX, fsz)
+				emit_alu_rr(&cg.code, 0x01, REG_RSI, REG_RAX)
+				emit_load_mem(&cg.code, REG_RDI, REG_RSP, 16, 8, false)
+				emit_store_mem(&cg.code, REG_RDI, i32(fi * 8), REG_RSI, 8)
+			}
+			cg_add_rsp(cg, 16)
+			cg_pop(cg, REG_RDI)
+			return
+		}
 		// Produce `{ptr = base + lo * elem_size, len = hi - lo}` at `[dst_reg]`.
 		cg_push(cg, dst_reg)
 		bt := f.node_types[n.a]
@@ -4548,8 +6033,11 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 		if t.kind == .Slice || t.kind == .Array {
 			elem_size = p.types[t.element_type].size
 		} else if t.kind == .Pointer {
-			if p.types[t.element_type].kind == .Array {
-				elem_size = p.types[p.types[t.element_type].element_type].size
+			pt_el := p.types[checker.type_unwrap_distinct(p, t.element_type)]
+			if !t.is_multi && (pt_el.kind == .Array || pt_el.kind == .Slice) {
+				elem_size = p.types[pt_el.element_type].size
+			} else if !t.is_multi && pt_el.kind == .String {
+				elem_size = 1
 			} else {
 				elem_size = p.types[t.element_type].size
 			}
@@ -4564,13 +6052,21 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 			emit_store_mem(&cg.code, REG_RSP, 8, REG_RAX, 8)
 		} else if t.kind == .Pointer {
 			emit_expr_scalar(cg, n.a)
-			emit_store_mem(&cg.code, REG_RSP, 0, REG_RAX, 8)
-			if p.types[t.element_type].kind == .Array {
-				emit_mov_ri64(&cg.code, REG_RAX, u64(p.types[t.element_type].array_length))
+			pt_el := p.types[checker.type_unwrap_distinct(p, t.element_type)]
+			if !t.is_multi && (pt_el.kind == .Slice || pt_el.kind == .String) {
+				emit_load_mem(&cg.code, REG_RDX, REG_RAX, 8, 8, false)
+				emit_load_mem(&cg.code, REG_RAX, REG_RAX, 0, 8, false)
+				emit_store_mem(&cg.code, REG_RSP, 0, REG_RAX, 8)
+				emit_store_mem(&cg.code, REG_RSP, 8, REG_RDX, 8)
 			} else {
-				emit_mov_ri64(&cg.code, REG_RAX, 0)
+				emit_store_mem(&cg.code, REG_RSP, 0, REG_RAX, 8)
+				if !t.is_multi && pt_el.kind == .Array {
+					emit_mov_ri64(&cg.code, REG_RAX, u64(pt_el.array_length))
+				} else {
+					emit_mov_ri64(&cg.code, REG_RAX, 0)
+				}
+				emit_store_mem(&cg.code, REG_RSP, 8, REG_RAX, 8)
 			}
-			emit_store_mem(&cg.code, REG_RSP, 8, REG_RAX, 8)
 		} else {
 			emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
 			emit_expr_into(cg, n.a, REG_RDI)
@@ -4598,35 +6094,108 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 		return
 	}
 	if n.kind == .Expr_Compound {
-		t := p.types[tid]
+		utid := checker.type_unwrap_distinct(p, tid)
+		t := p.types[utid]
 		if t.kind == .Slice {
-			// Allocate backing array on stack (stays alive until statement end via rsp reset).
-			count := u32(0)
+			// Compute slice length including keyed initializers (`2 = 7, 4 = 5`).
+			max_len := u32(0)
+			pos_idx := u32(0)
 			cur := n.b
 			for cur != parser.NO_NODE {
-				count += 1
-				cur = f.ast.nodes[cur].next
+				en := f.ast.nodes[cur]
+				if en.kind == .Field_Init && (en.flags & parser.NODE_FLAG_KEYED_INIT) != 0 {
+					kv, kok := checker.eval_const_int(p, cg.file_index, en.b)
+					if kok && kv >= 0 {
+						kidx := u32(kv)
+						if kidx + 1 > max_len do max_len = kidx + 1
+						pos_idx = kidx + 1
+					}
+				} else {
+					if pos_idx + 1 > max_len do max_len = pos_idx + 1
+					pos_idx += 1
+				}
+				cur = en.next
 			}
-			elem_size := p.types[t.element_type].size
-			backing_bytes := u32(memory.align_forward(int(count * elem_size), 16))
-			if backing_bytes < 16 do backing_bytes = 16
+			if max_len == 0 {
+				emit_mov_ri64(&cg.code, REG_RAX, 0)
+				emit_store_mem(&cg.code, dst_reg, 0, REG_RAX, 8)
+				emit_store_mem(&cg.code, dst_reg, 8, REG_RAX, 8)
+				return
+			}
+			elem_t := p.types[t.element_type]
+			elem_size := elem_t.size
+			elem_align := elem_t.align
+			if elem_align < 1 do elem_align = 1
+			total_bytes := max_len * elem_size
+
 			cg_push(cg, dst_reg)
-			cg_sub_rsp(cg, backing_bytes)
-			// Save slice {ptr=rsp, len=count} into saved dst_reg (at [rsp + backing_bytes]).
-			emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(backing_bytes), 8, false)
-			emit_store_mem(&cg.code, REG_RDI, 0, REG_RSP, 8)
-			emit_mov_ri64(&cg.code, REG_RAX, u64(count))
-			emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
-			// Populate each element into `[rsp + idx * elem_size]`.
-			idx := u32(0)
+			// Obtain persistent backing address in RAX:
+			// - `.data` when inside a global initializer (`cg.in_global_init`)
+			// - procedure-frame hidden local slot (`f.node_symbols[node]`) inside procedures.
+			backing_is_data := false
+			backing_data_off := u32(0)
+			backing_stack_off := i32(0)
+			if cg.in_global_init {
+				backing_is_data = true
+				cg.data_size = u32(memory.align_forward(int(cg.data_size), int(elem_align)))
+				backing_data_off = cg.data_size
+				cg.data_size += total_bytes
+				emit_addr_patchable(cg, REG_RAX, .Data_64, backing_data_off)
+			} else if f.node_symbols[node] >= checker.LOCAL_SYMBOL_BASE {
+				sl_lid := f.node_symbols[node] - checker.LOCAL_SYMBOL_BASE
+				backing_stack_off = local_stack_offset(cg, sl_lid)
+				emit_lea_mem(&cg.code, REG_RAX, REG_RBP, backing_stack_off)
+			} else {
+				// Fallback stack allocation if ever reached without checker slot.
+				b_align := u32(memory.align_forward(int(total_bytes), 16))
+				if b_align < 16 do b_align = 16
+				cg_sub_rsp(cg, b_align)
+				emit_mov_rr(&cg.code, REG_RAX, REG_RSP)
+			}
+
+			// Zero the backing array first (handles sparse keyed slice literals).
+			cg_push(cg, REG_RAX) // [rsp] = backing_ptr, [rsp+8] = dst_reg
+			emit_mov_rr(&cg.code, REG_RDI, REG_RAX)
+			emit_zero_bytes_const(&cg.code, total_bytes)
+
+			// Write `{ptr = backing_ptr, len = max_len}` into saved `dst_reg`.
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+			emit_load_mem(&cg.code, REG_RDI, REG_RSP, 8, 8, false)
+			emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+			emit_mov_ri64(&cg.code, REG_RCX, u64(max_len))
+			emit_store_mem(&cg.code, REG_RDI, 8, REG_RCX, 8)
+
+			// Populate each element into `[backing_ptr + target_idx * elem_size]`.
+			pos_idx = 0
 			cur = n.b
 			for cur != parser.NO_NODE {
-				emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(idx * elem_size))
-				emit_expr_to_type(cg, cur, REG_RDI, t.element_type)
-				idx += 1
-				cur = f.ast.nodes[cur].next
+				en := f.ast.nodes[cur]
+				target_idx := pos_idx
+				val_node := cur
+				if en.kind == .Field_Init && (en.flags & parser.NODE_FLAG_KEYED_INIT) != 0 {
+					kv, kok := checker.eval_const_int(p, cg.file_index, en.b)
+					if kok && kv >= 0 {
+						target_idx = u32(kv)
+						pos_idx = target_idx + 1
+					}
+					val_node = en.a
+				} else {
+					pos_idx += 1
+				}
+				if backing_is_data {
+					emit_addr_patchable(cg, REG_RDI, .Data_64, backing_data_off + target_idx * elem_size)
+				} else if backing_stack_off != 0 {
+					emit_lea_mem(&cg.code, REG_RDI, REG_RBP, backing_stack_off + i32(target_idx * elem_size))
+				} else {
+					emit_load_mem(&cg.code, REG_RDI, REG_RSP, 0, 8, false)
+					off := target_idx * elem_size
+					if off != 0 do emit_add_ri32(&cg.code, REG_RDI, i32(off))
+				}
+				emit_expr_to_type(cg, val_node, REG_RDI, t.element_type)
+				cur = en.next
 			}
-			// Keep backing bytes alive until statement boundary (`lea rsp, [rbp - frame_size]`).
+			cg_pop(cg, REG_RAX)
+			cg_pop(cg, REG_RDI)
 			return
 		}
 
@@ -4821,7 +6390,7 @@ try_emit_fast_scalar_store :: proc(cg: ^Codegen, lhs_node: u32, rhs_node: u32, l
 			}
 		}
 
-		if t.kind == .Pointer {
+		if t.kind == .Pointer && p.types[checker.type_unwrap_distinct(p, t.element_type)].kind != .Slice && p.types[checker.type_unwrap_distinct(p, t.element_type)].kind != .String {
 			preg := expr_local_reg(cg, ln.a)
 			if preg != REG_NONE {
 				cidx, cok := fold_const_int_typed(cg, ln.b)
@@ -4891,10 +6460,9 @@ emit_branch_cond :: proc(cg: ^Codegen, node: u32, jump_on_true: bool) -> u32 {
 				rt := f.node_types[n.b]
 				op_type := lt
 				if (op_type == checker.TYPE_UNTYPED_INT || op_type == checker.TYPE_UNTYPED_FLOAT) && rt != checker.TYPE_INVALID do op_type = rt
-				is_special := checker.type_is_string(p, lt) || checker.type_is_string(p, rt) ||
+				is_special := !is_scalar_type(p, lt) || !is_scalar_type(p, rt) ||
+				              checker.type_is_string(p, lt) || checker.type_is_string(p, rt) ||
 				              checker.type_is_float(p, op_type) || checker.type_is_float(p, lt) || checker.type_is_float(p, rt) ||
-				              (lt != checker.TYPE_INVALID && (p.types[lt].kind == .Slice || p.types[lt].kind == .Union || p.types[lt].kind == .Simd)) ||
-				              (rt != checker.TYPE_INVALID && (p.types[rt].kind == .Slice || p.types[rt].kind == .Union || p.types[rt].kind == .Simd)) ||
 				              p.types[checker.type_unwrap_distinct(p, op_type)].kind == .Bit_Set
 				if !is_special {
 					signed := checker.type_is_signed(p, op_type)
@@ -5097,6 +6665,10 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 		if f.ast.nodes[n.a].next == parser.NO_NODE {
 			lid := f.node_symbols[n.a] - checker.LOCAL_SYMBOL_BASE
 			loc := p.locals[lid]
+			if loc.static_symbol != 0 {
+				// `@(static)` locals are initialized once at program startup in `.data`.
+				return
+			}
 			if cg.release && opt_local_skip_store(cg, lid) {
 				if n.c != parser.NO_NODE && !expr_is_pure(cg, n.c) {
 					emit_expr_scalar(cg, n.c)
@@ -5350,6 +6922,45 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 			reset_statement_stack(cg)
 			return
 		}
+		if lhs_node.kind == .Expr_Index && tk == .Assign {
+			raw_bt := checker.type_unwrap_distinct(p, f.node_types[lhs_node.a])
+			is_ptr_soa := p.types[raw_bt].kind == .Pointer && !p.types[raw_bt].is_multi
+			soa_tid := checker.type_unwrap_distinct(p, p.types[raw_bt].element_type) if is_ptr_soa else raw_bt
+			soa_t := p.types[soa_tid]
+			if soa_t.is_soa {
+				// Scatter struct RHS into all `#soa` columns at index `lhs_node.b`.
+				st := p.types[soa_t.element_type]
+				tmp_sz := u32(memory.align_forward(int(st.size), 16))
+				if tmp_sz < 16 do tmp_sz = 16
+				cg_sub_rsp(cg, tmp_sz)
+				emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+				emit_expr_to_type(cg, n.b, REG_RDI, soa_t.element_type)
+				if is_ptr_soa do emit_expr_scalar(cg, lhs_node.a)
+				else do emit_addr(cg, lhs_node.a)
+				cg_push(cg, REG_RAX) // base at [rsp+8] after index push
+				emit_expr_scalar(cg, lhs_node.b)
+				cg_push(cg, REG_RAX) // idx at [rsp+0], base at [rsp+8], tmp at [rsp+16]
+				for fi in u32(0) ..< st.field_count {
+					sf := p.fields[st.first_field + fi]
+					fsz := p.types[sf.type_id].size
+					emit_load_mem(&cg.code, REG_RDI, REG_RSP, 8, 8, false)
+					if soa_t.kind == .Array {
+						col_off := p.fields[soa_t.first_field + fi].offset
+						if col_off != 0 do emit_add_ri32(&cg.code, REG_RDI, i32(col_off))
+					} else {
+						emit_load_mem(&cg.code, REG_RDI, REG_RDI, i32(fi * 8), 8, false)
+					}
+					emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, true)
+					emit_scale_reg(cg, REG_RAX, fsz)
+					emit_alu_rr(&cg.code, 0x01, REG_RDI, REG_RAX)
+					emit_lea_mem(&cg.code, REG_RSI, REG_RSP, i32(16 + sf.offset))
+					emit_copy_bytes_const(&cg.code, fsz)
+				}
+				gvn_invalidate_mem(cg)
+				reset_statement_stack(cg)
+				return
+			}
+		}
 		if lhs_node.kind == .Expr_Ident && checker.node_tok_text(p, cg.file_index, lhs_node.token) == "_" {
 			rt := f.node_types[n.b]
 			if is_scalar_type(p, rt) || rt == checker.TYPE_VOID {
@@ -5401,7 +7012,7 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 				reset_statement_stack(cg)
 				return
 			}
-			if lhs_is_local && cg.release && is_scalar_type(p, lt) && p.types[lt].kind != .Union {
+			if lhs_is_local && cg.release && is_scalar_type(p, lt) && p.types[lt].kind != .Union && p.locals[lhs_lid].static_symbol == 0 {
 				emit_expr_scalar(cg, n.b)
 				emit_store_mem(&cg.code, REG_RBP, local_stack_offset(cg, lhs_lid), REG_RAX, p.types[lt].size)
 				gvn_invalidate_local(cg, lhs_lid)
@@ -5415,9 +7026,25 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 				reset_statement_stack(cg)
 				return
 			}
-			emit_addr(cg, n.a)
-			emit_mov_rr(&cg.code, REG_RDI, REG_RAX)
-			emit_expr_to_type(cg, n.b, REG_RDI, lt)
+			if !is_scalar_type(p, lt) && (f.ast.nodes[n.b].kind == .Expr_Compound || f.ast.nodes[n.b].kind == .Expr_Slice || f.ast.nodes[n.b].kind == .Expr_Ternary) {
+				// Stage aggregate literal/slice RHS on stack so self-referential assignments (`q = Quat{-q.x, ...}`) do not clobber LHS before reading.
+				tmp_sz := u32(memory.align_forward(int(p.types[lt].size), 16))
+				if tmp_sz < 16 do tmp_sz = 16
+				emit_addr(cg, n.a)
+				cg_push(cg, REG_RAX)
+				cg_sub_rsp(cg, tmp_sz)
+				emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+				emit_expr_to_type(cg, n.b, REG_RDI, lt)
+				emit_mov_rr(&cg.code, REG_RSI, REG_RSP)
+				emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(tmp_sz), 8, false)
+				emit_copy_bytes_const(&cg.code, p.types[lt].size)
+				cg_add_rsp(cg, tmp_sz)
+				cg_pop(cg, REG_RAX)
+			} else {
+				emit_addr(cg, n.a)
+				emit_mov_rr(&cg.code, REG_RDI, REG_RAX)
+				emit_expr_to_type(cg, n.b, REG_RDI, lt)
+			}
 			if lhs_is_local && cg.release {
 				gvn_invalidate_local(cg, lhs_lid)
 				if new_bb_valid do opt_bb_set_const(cg, lhs_lid, new_bb_val)
@@ -5544,10 +7171,21 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 			else if tk == .Slash_Assign {
 				if signed do emit_idiv_r(&cg.code, REG_RCX)
 				else do emit_div_r(&cg.code, REG_RCX)
-			} else if tk == .Percent_Assign {
+			} else if tk == .Percent_Assign || tk == .Percent_Percent_Assign {
 				if signed do emit_idiv_r(&cg.code, REG_RCX)
 				else do emit_div_r(&cg.code, REG_RCX)
 				emit_mov_rr(&cg.code, REG_RAX, REG_RDX)
+				if tk == .Percent_Percent_Assign && signed {
+					emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+					j_ok := emit_jcc(&cg.code, CC_E)
+					emit_mov_rr(&cg.code, REG_RDX, REG_RAX)
+					emit_alu_rr(&cg.code, 0x31, REG_RDX, REG_RCX)
+					emit_test_rr(&cg.code, REG_RDX, REG_RDX)
+					j_same := emit_jcc(&cg.code, CC_GE)
+					emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RCX)
+					patch_rel32(&cg.code, j_ok, cg.code.length)
+					patch_rel32(&cg.code, j_same, cg.code.length)
+				}
 			} else if tk == .Ampersand_Assign do emit_alu_rr(&cg.code, 0x21, REG_RAX, REG_RCX)
 			else if tk == .Pipe_Assign do emit_alu_rr(&cg.code, 0x09, REG_RAX, REG_RCX)
 			else if tk == .Tilde_Assign do emit_alu_rr(&cg.code, 0x31, REG_RAX, REG_RCX)
@@ -5560,6 +7198,40 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 				else do emit_shift_cl(&cg.code, 5, REG_RAX)
 			}
 			emit_store_local(cg, lid, REG_RAX)
+			reset_statement_stack(cg)
+			return
+		}
+		// Compound 128-bit bit_set assignment (`+=`, `|=`, `-=`, `&~=`, `&=`, `~=`).
+		if is_wide_bitset_type(p, lt) {
+			emit_addr(cg, n.a)
+			cg_push(cg, REG_RAX) // save lhs addr at [rsp + 16]
+			cg_sub_rsp(cg, 16)
+			emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+			emit_expr_to_type(cg, n.b, REG_RDI, lt)
+			emit_load_mem(&cg.code, REG_RDI, REG_RSP, 16, 8, false)
+			emit_load_mem(&cg.code, REG_RAX, REG_RDI, 0, 8, false)
+			emit_load_mem(&cg.code, REG_RDX, REG_RDI, 8, 8, false)
+			emit_load_mem(&cg.code, REG_RCX, REG_RSP, 0, 8, false)
+			emit_load_mem(&cg.code, REG_RSI, REG_RSP, 8, 8, false)
+			if tk == .Plus_Assign || tk == .Pipe_Assign {
+				emit_alu_rr(&cg.code, 0x09, REG_RAX, REG_RCX)
+				emit_alu_rr(&cg.code, 0x09, REG_RDX, REG_RSI)
+			} else if tk == .Minus_Assign || tk == .Ampersand_Tilde_Assign {
+				emit_not(&cg.code, REG_RCX)
+				emit_not(&cg.code, REG_RSI)
+				emit_alu_rr(&cg.code, 0x21, REG_RAX, REG_RCX)
+				emit_alu_rr(&cg.code, 0x21, REG_RDX, REG_RSI)
+			} else if tk == .Ampersand_Assign {
+				emit_alu_rr(&cg.code, 0x21, REG_RAX, REG_RCX)
+				emit_alu_rr(&cg.code, 0x21, REG_RDX, REG_RSI)
+			} else if tk == .Tilde_Assign {
+				emit_alu_rr(&cg.code, 0x31, REG_RAX, REG_RCX)
+				emit_alu_rr(&cg.code, 0x31, REG_RDX, REG_RSI)
+			}
+			emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+			emit_store_mem(&cg.code, REG_RDI, 8, REG_RDX, 8)
+			cg_add_rsp(cg, 16)
+			cg_pop(cg, REG_RAX)
 			reset_statement_stack(cg)
 			return
 		}
@@ -5595,17 +7267,65 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 		}
 		// Compound `#simd` vector assignment (`+=`, `-=`, `*=`, `/=`, `&=`, `|=`, `~=`, `&~=`).
 		if lt != checker.TYPE_INVALID && p.types[lt].kind == .Simd {
+			vt := p.types[lt]
+			slot_sz := u32(32) if vt.size > 16 else u32(16)
 			emit_addr(cg, n.a)
-			cg_push(cg, REG_RAX) // save lhs addr at [rsp + 16]
-			cg_sub_rsp(cg, 16)
+			cg_push(cg, REG_RAX)
+			cg_sub_rsp(cg, slot_sz)
 			emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
-			emit_expr_into(cg, n.b, REG_RDI)
-			emit_load_mem(&cg.code, REG_RDI, REG_RSP, 16, 8, false)
+			emit_expr_to_type(cg, n.b, REG_RDI, lt)
+			emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz), 8, false)
 			emit_movdqu_load(&cg.code, XMM_0, REG_RDI, 0)
 			emit_movdqu_load(&cg.code, XMM_1, REG_RSP, 0)
 			emit_simd_binary_xmm(cg, lt, tk)
-			emit_movdqu_store(&cg.code, REG_RDI, 0, XMM_0)
-			cg_add_rsp(cg, 16)
+			if vt.size < 16 {
+				emit_movdqu_store(&cg.code, REG_RSP, 0, XMM_0)
+				emit_mov_rr(&cg.code, REG_RSI, REG_RSP)
+				emit_copy_bytes_const(&cg.code, vt.size)
+			} else {
+				emit_movdqu_store(&cg.code, REG_RDI, 0, XMM_0)
+				if vt.size == 32 {
+					emit_movdqu_load(&cg.code, XMM_0, REG_RDI, 16)
+					emit_movdqu_load(&cg.code, XMM_1, REG_RSP, 16)
+					emit_simd_binary_xmm(cg, lt, tk)
+					emit_movdqu_store(&cg.code, REG_RDI, 16, XMM_0)
+				}
+			}
+			cg_add_rsp(cg, slot_sz)
+			cg_pop(cg, REG_RAX)
+			reset_statement_stack(cg)
+			return
+		}
+		// Compound fixed-array element-wise assignment (`values += [3]i64{10, 20, 30}`).
+		if lt != checker.TYPE_INVALID && p.types[lt].kind == .Array {
+			at := p.types[lt]
+			elem_t := at.element_type
+			es := p.types[elem_t].size
+			signed := scalar_load_signed(p, elem_t)
+			is_flt := checker.type_is_float(p, elem_t)
+			slot_sz := u32(memory.align_forward(int(at.size), 16))
+			if slot_sz < 16 do slot_sz = 16
+			emit_addr(cg, n.a)
+			cg_push(cg, REG_RAX)
+			cg_sub_rsp(cg, slot_sz)
+			emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+			emit_expr_to_type(cg, n.b, REG_RDI, lt)
+			emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(slot_sz), 8, false)
+			for idx in u32(0) ..< at.array_length {
+				emit_load_mem(&cg.code, REG_RAX, REG_RDI, i32(idx * es), es, signed)
+				emit_load_mem(&cg.code, REG_RCX, REG_RSP, i32(idx * es), es, signed)
+				if is_flt {
+					emit_float_binary(cg, tk, es == 8)
+				} else if tk == .Plus_Assign {
+					emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RCX)
+				} else if tk == .Minus_Assign {
+					emit_alu_rr(&cg.code, 0x29, REG_RAX, REG_RCX)
+				} else if tk == .Star_Assign {
+					emit_imul_rr(&cg.code, REG_RAX, REG_RCX)
+				}
+				emit_store_mem(&cg.code, REG_RDI, i32(idx * es), REG_RAX, es)
+			}
+			cg_add_rsp(cg, slot_sz)
 			cg_pop(cg, REG_RAX)
 			reset_statement_stack(cg)
 			return
@@ -5644,10 +7364,21 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 		else if tk == .Slash_Assign {
 			if signed do emit_idiv_r(&cg.code, REG_RCX)
 			else do emit_div_r(&cg.code, REG_RCX)
-		} else if tk == .Percent_Assign {
+		} else if tk == .Percent_Assign || tk == .Percent_Percent_Assign {
 			if signed do emit_idiv_r(&cg.code, REG_RCX)
 			else do emit_div_r(&cg.code, REG_RCX)
 			emit_mov_rr(&cg.code, REG_RAX, REG_RDX)
+			if tk == .Percent_Percent_Assign && signed {
+				emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+				j_ok := emit_jcc(&cg.code, CC_E)
+				emit_mov_rr(&cg.code, REG_RDX, REG_RAX)
+				emit_alu_rr(&cg.code, 0x31, REG_RDX, REG_RCX)
+				emit_test_rr(&cg.code, REG_RDX, REG_RDX)
+				j_same := emit_jcc(&cg.code, CC_GE)
+				emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RCX)
+				patch_rel32(&cg.code, j_ok, cg.code.length)
+				patch_rel32(&cg.code, j_same, cg.code.length)
+			}
 		} else if tk == .Ampersand_Assign do emit_alu_rr(&cg.code, 0x21, REG_RAX, REG_RCX)
 		else if tk == .Pipe_Assign do emit_alu_rr(&cg.code, 0x09, REG_RAX, REG_RCX)
 		else if tk == .Tilde_Assign do emit_alu_rr(&cg.code, 0x31, REG_RAX, REG_RCX)
@@ -5713,11 +7444,33 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 					idx := u32(0)
 					cur := n.a
 					for cur != parser.NO_NODE {
-						off := p.fields[tup.first_field + idx].offset
-						emit_load_mem(&cg.code, REG_RDI, REG_RBP, -8, 8, false)
-						if off != 0 do emit_add_ri32(&cg.code, REG_RDI, i32(off))
-						emit_expr_to_type(cg, cur, REG_RDI, p.fields[tup.first_field + idx].type_id)
-						idx += 1
+						ct := f.node_types[cur]
+						if ct != checker.TYPE_INVALID && p.types[ct].kind == .Tuple && idx < tup.field_count && p.types[p.fields[tup.first_field + idx].type_id].kind != .Tuple {
+							ctup := p.types[ct]
+							tmp_sz := u32(memory.align_forward(int(ctup.size), 16))
+							if tmp_sz < 16 do tmp_sz = 16
+							cg_sub_rsp(cg, tmp_sz)
+							emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+							emit_expr_into(cg, cur, REG_RDI)
+							for k in 0 ..< ctup.field_count {
+								if idx + k < tup.field_count {
+									off := p.fields[tup.first_field + idx + k].offset
+									src_off := p.fields[ctup.first_field + k].offset
+									emit_lea_mem(&cg.code, REG_RSI, REG_RSP, i32(src_off))
+									emit_load_mem(&cg.code, REG_RDI, REG_RBP, -8, 8, false)
+									if off != 0 do emit_add_ri32(&cg.code, REG_RDI, i32(off))
+									emit_copy_bytes_const(&cg.code, p.types[p.fields[tup.first_field + idx + k].type_id].size)
+								}
+							}
+							cg_add_rsp(cg, tmp_sz)
+							idx += ctup.field_count
+						} else {
+							off := p.fields[tup.first_field + idx].offset
+							emit_load_mem(&cg.code, REG_RDI, REG_RBP, -8, 8, false)
+							if off != 0 do emit_add_ri32(&cg.code, REG_RDI, i32(off))
+							emit_expr_to_type(cg, cur, REG_RDI, p.fields[tup.first_field + idx].type_id)
+							idx += 1
+						}
 						cur = f.ast.nodes[cur].next
 					}
 				}
@@ -5886,10 +7639,82 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 	}
 	if n.kind == .Stmt_For_Range {
 		inclusive := (n.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0
+		is_reverse := (n.flags & parser.NODE_FLAG_REVERSE) != 0
 		lid := f.node_symbols[node] - checker.LOCAL_SYMBOL_BASE
 		loc := p.locals[lid]
 		iter_type := loc.type_id
 		signed := checker.type_is_signed(p, iter_type)
+		if is_reverse {
+			cg.scope_depth += 1
+			sz := p.types[iter_type].size
+			// Evaluate start and end once; store start on stack so reverse loop handles unsigned 0 cleanly.
+			emit_expr_scalar(cg, n.a)
+			cg_push(cg, REG_RAX) // [rsp] = start (loop lower bound)
+			emit_expr_scalar(cg, n.b)
+			// RAX = end, RCX = start
+			emit_load_mem(&cg.code, REG_RCX, REG_RSP, 0, 8, false)
+			emit_alu_rr(&cg.code, 0x39, REG_RCX, REG_RAX) // cmp start, end
+			empty_cc := CC_G if (inclusive && signed) else (CC_A if inclusive else (CC_GE if signed else CC_AE))
+			j_empty := emit_jcc(&cg.code, empty_cc)
+			if !inclusive {
+				emit_sub_ri32(&cg.code, REG_RAX, 1)
+			}
+			emit_store_local(cg, lid, REG_RAX)
+			gvn_invalidate_local(cg, lid)
+
+			loop_idx := cg.loop_depth
+			cg.loop_depth += 1
+			iter_depth := cg.scope_depth + 1
+			cg.loops[loop_idx] = Loop_State{
+				continue_is_back = false,
+				defer_depth      = iter_depth,
+				label            = cg.pending_label,
+			}
+			cg.pending_label = ""
+
+			opt_bb_invalidate_all(cg)
+			gvn_invalidate_non_licm(cg)
+			buf_reset_peephole(&cg.code)
+			body_pos := cg.code.length
+
+			cg.scope_depth = iter_depth
+			emit_stmt(cg, n.c)
+			emit_defers_down_to(cg, iter_depth, true)
+			cg.scope_depth -= 1
+
+			opt_bb_invalidate_all(cg)
+			gvn_invalidate_non_licm(cg)
+			buf_reset_peephole(&cg.code)
+			step_pos := cg.code.length
+			for i in 0 ..< cg.loops[loop_idx].continue_count {
+				patch_rel32(&cg.code, cg.loops[loop_idx].continue_patches[i], step_pos)
+			}
+			// If i == start, exit loop; otherwise i -= 1 and jump back to body.
+			emit_load_local(cg, REG_RAX, lid)
+			emit_load_mem(&cg.code, REG_RCX, REG_RSP, 0, 8, false)
+			emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RCX)
+			j_done := emit_jcc(&cg.code, CC_E)
+			emit_sub_ri32(&cg.code, REG_RAX, 1)
+			if sz < 8 do emit_extend(&cg.code, REG_RAX, sz, signed)
+			emit_store_local(cg, lid, REG_RAX)
+			j_back := emit_jmp(&cg.code)
+			patch_rel32(&cg.code, j_back, body_pos)
+
+			opt_bb_invalidate_all(cg)
+			buf_reset_peephole(&cg.code)
+			end_pos := cg.code.length
+			patch_rel32(&cg.code, j_empty, end_pos)
+			patch_rel32(&cg.code, j_done, end_pos)
+			for i in 0 ..< cg.loops[loop_idx].break_count {
+				patch_rel32(&cg.code, cg.loops[loop_idx].break_patches[i], end_pos)
+			}
+			cg_add_rsp(cg, 8)
+			gvn_invalidate_non_licm(cg)
+			cg.loop_depth -= 1
+			emit_defers_down_to(cg, cg.scope_depth, true)
+			cg.scope_depth -= 1
+			return
+		}
 		if cg.release {
 			sv, sok := fold_const_int_typed(cg, n.a)
 			ev, eok := fold_const_int_typed(cg, n.b)
@@ -6109,8 +7934,8 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 			licm_mark_written(cg, &licm_info, ilid)
 			licm_analyze_stmt(cg, &licm_info, n.c)
 
-			// Hoist slice/string header `{ptr, len}` ONCE into the preheader when iterable is loop-invariant.
-			if it.kind != .Array && cg.gvn_frame_base != 0 && cg.gvn_next_slot + 2 <= GVN_SPILL_SLOTS {
+			// Hoist slice header `{ptr, len}` ONCE into the preheader when iterable is loop-invariant.
+			if it.kind == .Slice && (n.flags & parser.NODE_FLAG_REVERSE) == 0 && cg.gvn_frame_base != 0 && cg.gvn_next_slot + 2 <= GVN_SPILL_SLOTS {
 				bn := f.ast.nodes[n.b]
 				can_hoist_iter := false
 				if bn.kind == .Expr_Ident && f.node_symbols[n.b] >= checker.LOCAL_SYMBOL_BASE {
@@ -6147,7 +7972,55 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 		// Load iterable length into RCX and base ptr into RDX.
 		is_ptr_arr := it.kind == .Pointer && p.types[it.element_type].kind == .Array
 		arr_t := p.types[it.element_type] if is_ptr_arr else it
-		if it.kind == .Bit_Set {
+		if it.kind == .Bit_Set && it.size == 16 {
+			// Iterate set bits in 128-bit bit_set stored in 16-byte `iloc` stack slot.
+			emit_lea_mem(&cg.code, REG_RDI, REG_RBP, iloc.stack_offset)
+			emit_expr_into(cg, n.b, REG_RDI)
+			reset_statement_stack(cg)
+			cond_pos = cg.code.length
+			emit_load_mem(&cg.code, REG_RAX, REG_RBP, iloc.stack_offset, 8, false)
+			emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+			j_lo_nz := emit_jcc(&cg.code, CC_NE)
+			emit_load_mem(&cg.code, REG_RAX, REG_RBP, iloc.stack_offset + 8, 8, false)
+			emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+			j_exit := emit_jcc(&cg.code, CC_E)
+			emit_bsf_rr(&cg.code, REG_RDX, REG_RAX)
+			emit_add_ri32(&cg.code, REG_RDX, 64)
+			j_have_bit := emit_jmp(&cg.code)
+			patch_rel32(&cg.code, j_lo_nz, cg.code.length)
+			emit_bsf_rr(&cg.code, REG_RDX, REG_RAX)
+			patch_rel32(&cg.code, j_have_bit, cg.code.length)
+			if it.bit_set_low != 0 do emit_add_ri32(&cg.code, REG_RDX, i32(it.bit_set_low))
+			emit_store_local(cg, vlid, REG_RDX)
+			cg.scope_depth = iter_depth
+			emit_stmt(cg, n.c)
+			emit_defers_down_to(cg, iter_depth, true)
+			cg.scope_depth -= 1
+			step_pos := cg.code.length
+			for i in 0 ..< cg.loops[loop_idx].continue_count {
+				patch_rel32(&cg.code, cg.loops[loop_idx].continue_patches[i], step_pos)
+			}
+			emit_load_mem(&cg.code, REG_RAX, REG_RBP, iloc.stack_offset, 8, false)
+			emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+			j_clear_hi := emit_jcc(&cg.code, CC_E)
+			emit_lea_mem(&cg.code, REG_RDX, REG_RAX, -1)
+			emit_alu_rr(&cg.code, 0x21, REG_RAX, REG_RDX)
+			emit_store_mem(&cg.code, REG_RBP, iloc.stack_offset, REG_RAX, 8)
+			j_back1 := emit_jmp(&cg.code)
+			patch_rel32(&cg.code, j_clear_hi, cg.code.length)
+			emit_load_mem(&cg.code, REG_RAX, REG_RBP, iloc.stack_offset + 8, 8, false)
+			emit_lea_mem(&cg.code, REG_RDX, REG_RAX, -1)
+			emit_alu_rr(&cg.code, 0x21, REG_RAX, REG_RDX)
+			emit_store_mem(&cg.code, REG_RBP, iloc.stack_offset + 8, REG_RAX, 8)
+			j_back2 := emit_jmp(&cg.code)
+			patch_rel32(&cg.code, j_back1, cond_pos)
+			patch_rel32(&cg.code, j_back2, cond_pos)
+			end_pos := cg.code.length
+			patch_rel32(&cg.code, j_exit, end_pos)
+			for i in 0 ..< cg.loops[loop_idx].break_count {
+				patch_rel32(&cg.code, cg.loops[loop_idx].break_patches[i], end_pos)
+			}
+		} else if it.kind == .Bit_Set {
 			// Iterate set bits in 64-bit bit_set using `bsf` and `mask &= mask - 1`.
 			emit_expr_scalar(cg, n.b)
 			emit_extend(&cg.code, REG_RAX, it.size, false)
@@ -6214,20 +8087,190 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 			for i in 0 ..< cg.loops[loop_idx].break_count {
 				patch_rel32(&cg.code, cg.loops[loop_idx].break_patches[i], end_pos)
 			}
-		} else if it.kind == .Array || is_ptr_arr {
-			emit_mov_ri64(&cg.code, REG_RCX, u64(arr_t.array_length))
-			if ireg != REG_NONE {
-				emit_alu_rr(&cg.code, 0x39, ireg, REG_RCX)
+		} else if it.kind == .Tuple {
+			// Iterator loop: call `n.b` returning `(V, bool)` or `(V, I, bool)` each iteration.
+			cg.loops[loop_idx].continue_is_back = true
+			cg.loops[loop_idx].continue_target = cond_pos
+			tmp_sz := u32(memory.align_forward(int(it.size), 16))
+			if tmp_sz < 16 do tmp_sz = 16
+			cg_sub_rsp(cg, tmp_sz)
+			emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+			emit_expr_into(cg, n.b, REG_RDI)
+			f0 := p.fields[it.first_field]
+			if vreg != REG_NONE {
+				emit_load_mem(&cg.code, vreg, REG_RSP, i32(f0.offset), p.types[f0.type_id].size, scalar_load_signed(p, f0.type_id))
 			} else {
-				emit_load_mem(&cg.code, REG_RAX, REG_RBP, iloc.stack_offset, 8, true)
-				emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RCX)
+				emit_lea_mem(&cg.code, REG_RSI, REG_RSP, i32(f0.offset))
+				emit_lea_mem(&cg.code, REG_RDI, REG_RBP, vloc.stack_offset)
+				emit_copy_bytes_const(&cg.code, p.types[f0.type_id].size)
 			}
+			if it.field_count >= 3 {
+				f1 := p.fields[it.first_field + 1]
+				if ireg != REG_NONE {
+					emit_load_mem(&cg.code, ireg, REG_RSP, i32(f1.offset), p.types[f1.type_id].size, scalar_load_signed(p, f1.type_id))
+				} else {
+					emit_lea_mem(&cg.code, REG_RSI, REG_RSP, i32(f1.offset))
+					emit_lea_mem(&cg.code, REG_RDI, REG_RBP, iloc.stack_offset)
+					emit_copy_bytes_const(&cg.code, p.types[f1.type_id].size)
+				}
+			}
+			ok_off := p.fields[it.first_field + it.field_count - 1].offset
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(ok_off), 1, false)
+			cg_add_rsp(cg, tmp_sz)
+			emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+			j_exit := emit_jcc(&cg.code, CC_E)
+			cg.scope_depth = iter_depth
+			emit_stmt(cg, n.c)
+			emit_defers_down_to(cg, iter_depth, true)
+			cg.scope_depth -= 1
+			opt_bb_invalidate_all(cg)
+			gvn_invalidate_non_licm(cg)
+			buf_reset_peephole(&cg.code)
+			j_back := emit_jmp(&cg.code)
+			patch_rel32(&cg.code, j_back, cond_pos)
+			opt_bb_invalidate_all(cg)
+			buf_reset_peephole(&cg.code)
+			end_pos := cg.code.length
+			patch_rel32(&cg.code, j_exit, end_pos)
+			for i in 0 ..< cg.loops[loop_idx].break_count {
+				patch_rel32(&cg.code, cg.loops[loop_idx].break_patches[i], end_pos)
+			}
+		} else if it.kind == .String {
+			// UTF-8 rune iteration over string with byte index `i`.
+			cg_sub_rsp(cg, 16)
+			emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+			emit_expr_into(cg, n.b, REG_RDI)
+			emit_load_mem(&cg.code, REG_RSI, REG_RSP, 0, 8, false)
+			emit_load_mem(&cg.code, REG_RCX, REG_RSP, 8, 8, true)
+			cg_add_rsp(cg, 16)
+			emit_load_local(cg, REG_RAX, ilid)
+			emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RCX)
 			j_exit := emit_jcc(&cg.code, CC_GE)
+			// Decode UTF-8 at [rsi + rax] into RDX (rune code point).
+			emit_alu_rr(&cg.code, 0x01, REG_RSI, REG_RAX)
+			emit_load_mem(&cg.code, REG_RDX, REG_RSI, 0, 1, false)
+			emit_alu_ri32(&cg.code, 7, REG_RDX, 0x80)
+			j_done_1 := emit_jcc(&cg.code, CC_L)
+			emit_alu_ri32(&cg.code, 7, REG_RDX, 0xE0)
+			j_try_3 := emit_jcc(&cg.code, CC_GE)
+			// 2-byte sequence: ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+			emit_alu_ri32(&cg.code, 4, REG_RDX, 0x1F)
+			emit_shift_imm8(&cg.code, 4, REG_RDX, 6)
+			emit_load_mem(&cg.code, REG_RCX, REG_RSI, 1, 1, false)
+			emit_alu_ri32(&cg.code, 4, REG_RCX, 0x3F)
+			emit_alu_rr(&cg.code, 0x09, REG_RDX, REG_RCX)
+			j_done_2 := emit_jmp(&cg.code)
+			patch_rel32(&cg.code, j_try_3, cg.code.length)
+			emit_alu_ri32(&cg.code, 7, REG_RDX, 0xF0)
+			j_try_4 := emit_jcc(&cg.code, CC_GE)
+			// 3-byte sequence: ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+			emit_alu_ri32(&cg.code, 4, REG_RDX, 0x0F)
+			emit_shift_imm8(&cg.code, 4, REG_RDX, 12)
+			emit_load_mem(&cg.code, REG_RCX, REG_RSI, 1, 1, false)
+			emit_alu_ri32(&cg.code, 4, REG_RCX, 0x3F)
+			emit_shift_imm8(&cg.code, 4, REG_RCX, 6)
+			emit_alu_rr(&cg.code, 0x09, REG_RDX, REG_RCX)
+			emit_load_mem(&cg.code, REG_RCX, REG_RSI, 2, 1, false)
+			emit_alu_ri32(&cg.code, 4, REG_RCX, 0x3F)
+			emit_alu_rr(&cg.code, 0x09, REG_RDX, REG_RCX)
+			j_done_3 := emit_jmp(&cg.code)
+			patch_rel32(&cg.code, j_try_4, cg.code.length)
+			// 4-byte sequence: ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+			emit_alu_ri32(&cg.code, 4, REG_RDX, 0x07)
+			emit_shift_imm8(&cg.code, 4, REG_RDX, 18)
+			emit_load_mem(&cg.code, REG_RCX, REG_RSI, 1, 1, false)
+			emit_alu_ri32(&cg.code, 4, REG_RCX, 0x3F)
+			emit_shift_imm8(&cg.code, 4, REG_RCX, 12)
+			emit_alu_rr(&cg.code, 0x09, REG_RDX, REG_RCX)
+			emit_load_mem(&cg.code, REG_RCX, REG_RSI, 2, 1, false)
+			emit_alu_ri32(&cg.code, 4, REG_RCX, 0x3F)
+			emit_shift_imm8(&cg.code, 4, REG_RCX, 6)
+			emit_alu_rr(&cg.code, 0x09, REG_RDX, REG_RCX)
+			emit_load_mem(&cg.code, REG_RCX, REG_RSI, 3, 1, false)
+			emit_alu_ri32(&cg.code, 4, REG_RCX, 0x3F)
+			emit_alu_rr(&cg.code, 0x09, REG_RDX, REG_RCX)
+			done_decode := cg.code.length
+			patch_rel32(&cg.code, j_done_1, done_decode)
+			patch_rel32(&cg.code, j_done_2, done_decode)
+			patch_rel32(&cg.code, j_done_3, done_decode)
+			emit_store_local(cg, vlid, REG_RDX)
+			reset_statement_stack(cg)
+			cg.scope_depth = iter_depth
+			emit_stmt(cg, n.c)
+			emit_defers_down_to(cg, iter_depth, true)
+			cg.scope_depth -= 1
+			opt_bb_invalidate_all(cg)
+			gvn_invalidate_non_licm(cg)
+			buf_reset_peephole(&cg.code)
+			step_pos := cg.code.length
+			for i in 0 ..< cg.loops[loop_idx].continue_count {
+				patch_rel32(&cg.code, cg.loops[loop_idx].continue_patches[i], step_pos)
+			}
+			// Recompute UTF-8 byte width at [ptr + i] to advance i.
+			cg_sub_rsp(cg, 16)
+			emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+			emit_expr_into(cg, n.b, REG_RDI)
+			emit_load_mem(&cg.code, REG_RSI, REG_RSP, 0, 8, false)
+			cg_add_rsp(cg, 16)
+			emit_load_local(cg, REG_RAX, ilid)
+			emit_alu_rr(&cg.code, 0x01, REG_RSI, REG_RAX)
+			emit_load_mem(&cg.code, REG_RDX, REG_RSI, 0, 1, false)
+			emit_mov_ri64(&cg.code, REG_RCX, 1)
+			emit_alu_ri32(&cg.code, 7, REG_RDX, 0xC0)
+			j_w1 := emit_jcc(&cg.code, CC_L)
+			emit_mov_ri64(&cg.code, REG_RCX, 2)
+			emit_alu_ri32(&cg.code, 7, REG_RDX, 0xE0)
+			j_w2 := emit_jcc(&cg.code, CC_L)
+			emit_mov_ri64(&cg.code, REG_RCX, 3)
+			emit_alu_ri32(&cg.code, 7, REG_RDX, 0xF0)
+			j_w3 := emit_jcc(&cg.code, CC_L)
+			emit_mov_ri64(&cg.code, REG_RCX, 4)
+			done_w := cg.code.length
+			patch_rel32(&cg.code, j_w1, done_w)
+			patch_rel32(&cg.code, j_w2, done_w)
+			patch_rel32(&cg.code, j_w3, done_w)
+			emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RCX)
+			emit_store_local(cg, ilid, REG_RAX)
+			j_back := emit_jmp(&cg.code)
+			patch_rel32(&cg.code, j_back, cond_pos)
+			opt_bb_invalidate_all(cg)
+			buf_reset_peephole(&cg.code)
+			end_pos := cg.code.length
+			patch_rel32(&cg.code, j_exit, end_pos)
+			for i in 0 ..< cg.loops[loop_idx].break_count {
+				patch_rel32(&cg.code, cg.loops[loop_idx].break_patches[i], end_pos)
+			}
+		} else if it.kind == .Array || is_ptr_arr {
+			is_rev := (n.flags & parser.NODE_FLAG_REVERSE) != 0
+			arr_low := arr_t.array_low if arr_t.index_enum != 0 else i64(0)
+			if is_rev {
+				emit_mov_ri64(&cg.code, REG_RAX, u64(arr_low + i64(arr_t.array_length) - 1))
+				emit_store_local(cg, ilid, REG_RAX)
+			} else if arr_low != 0 {
+				emit_mov_ri64(&cg.code, REG_RAX, u64(arr_low))
+				emit_store_local(cg, ilid, REG_RAX)
+			}
+			cond_pos = cg.code.length
+			if is_rev {
+				emit_mov_ri64(&cg.code, REG_RCX, u64(arr_low))
+				emit_load_local(cg, REG_RAX, ilid)
+				emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RCX)
+			} else {
+				emit_mov_ri64(&cg.code, REG_RCX, u64(arr_low + i64(arr_t.array_length)))
+				if ireg != REG_NONE {
+					emit_alu_rr(&cg.code, 0x39, ireg, REG_RCX)
+				} else {
+					emit_load_mem(&cg.code, REG_RAX, REG_RBP, iloc.stack_offset, 8, true)
+					emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RCX)
+				}
+			}
+			j_exit := emit_jcc(&cg.code, CC_L if is_rev else CC_GE)
 
 			if is_ptr_arr do emit_expr_scalar(cg, n.b)
 			else do emit_addr(cg, n.b)
 			emit_mov_rr(&cg.code, REG_RSI, REG_RAX)
 			emit_load_local(cg, REG_RAX, ilid)
+			if arr_low != 0 do emit_add_ri32(&cg.code, REG_RAX, i32(-arr_low))
 			emit_scale_reg(cg, REG_RAX, elem_size)
 			emit_alu_rr(&cg.code, 0x01, REG_RSI, REG_RAX)
 			if vloc.is_ref {
@@ -6252,11 +8295,12 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 			for i in 0 ..< cg.loops[loop_idx].continue_count {
 				patch_rel32(&cg.code, cg.loops[loop_idx].continue_patches[i], step_pos)
 			}
+			step_delta := i32(-1) if is_rev else i32(1)
 			if ireg != REG_NONE {
-				emit_add_ri32(&cg.code, ireg, 1)
+				emit_add_ri32(&cg.code, ireg, step_delta)
 			} else {
 				emit_load_mem(&cg.code, REG_RAX, REG_RBP, iloc.stack_offset, 8, true)
-				emit_add_ri32(&cg.code, REG_RAX, 1)
+				emit_add_ri32(&cg.code, REG_RAX, step_delta)
 				emit_store_mem(&cg.code, REG_RBP, iloc.stack_offset, REG_RAX, 8)
 			}
 			j_back := emit_jmp(&cg.code)
@@ -6442,17 +8486,379 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 		return
 	}
 	if n.kind == .Stmt_Switch {
-		opt_bb_invalidate_all(cg)
-		gvn_invalidate_non_licm(cg)
-		buf_reset_peephole(&cg.code)
-		if n.c != parser.NO_NODE {
-			cg.scope_depth += 1
-			emit_stmt(cg, n.c)
-		}
-		subj_lid := f.node_symbols[node] - checker.LOCAL_SYMBOL_BASE
-		subj_loc := p.locals[subj_lid]
+		emit_stmt_switch(cg, node)
+		return
+	}
+}
 
-		if (n.flags & parser.NODE_FLAG_TYPE_SWITCH) != 0 {
+// Recursively emits match checks and bindings for `pat_node` against value at `[ [rbp + ptr_slot_off] + byte_off ]`.
+emit_pattern_match :: proc(
+	cg:           ^Codegen,
+	pat_node:     u32,
+	subj_type:    u32,
+	ptr_slot_off: i32,
+	byte_off:     u32,
+	fail_patches: []u32,
+	fail_count:   ^int,
+) {
+	if pat_node == parser.NO_NODE || subj_type == checker.TYPE_INVALID do return
+	p := cg.program
+	f := &p.files[cg.file_index]
+	pn := f.ast.nodes[pat_node]
+	ut := checker.type_unwrap_distinct(p, subj_type)
+	st := p.types[ut]
+
+	// Wildcard `_`.
+	if pn.kind == .Expr_Ident && checker.node_tok_text(p, cg.file_index, pn.token) == "_" {
+		return
+	}
+
+	// Reference binding `&r`.
+	if pn.kind == .Expr_Unary && f.ast.tokens[pn.token].kind == .Ampersand && pn.a != parser.NO_NODE && f.node_symbols[pn.a] >= checker.LOCAL_SYMBOL_BASE {
+		rlid := f.node_symbols[pn.a] - checker.LOCAL_SYMBOL_BASE
+		rloc := p.locals[rlid]
+		emit_load_mem(&cg.code, REG_RAX, REG_RBP, ptr_slot_off, 8, false)
+		if byte_off != 0 do emit_add_ri32(&cg.code, REG_RAX, i32(byte_off))
+		emit_store_mem(&cg.code, REG_RBP, rloc.stack_offset, REG_RAX, 8)
+		return
+	}
+
+	// Value binding by copy.
+	if pn.kind == .Expr_Ident && f.node_symbols[pat_node] >= checker.LOCAL_SYMBOL_BASE {
+		lid := f.node_symbols[pat_node] - checker.LOCAL_SYMBOL_BASE
+		loc := p.locals[lid]
+		emit_load_mem(&cg.code, REG_RSI, REG_RBP, ptr_slot_off, 8, false)
+		if byte_off != 0 do emit_add_ri32(&cg.code, REG_RSI, i32(byte_off))
+		if is_scalar_type(p, loc.type_id) {
+			emit_load_mem(&cg.code, REG_RAX, REG_RSI, 0, p.types[loc.type_id].size, scalar_load_signed(p, loc.type_id))
+			emit_store_local(cg, lid, REG_RAX)
+		} else {
+			emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
+			emit_copy_bytes_const(&cg.code, p.types[loc.type_id].size)
+		}
+		return
+	}
+
+	// Range pattern `lo ..< hi` or `lo ..= hi`.
+	if pn.kind == .Switch_Range {
+		signed := scalar_load_signed(p, subj_type)
+		sz := st.size
+		emit_load_mem(&cg.code, REG_RSI, REG_RBP, ptr_slot_off, 8, false)
+		emit_load_mem(&cg.code, REG_RAX, REG_RSI, i32(byte_off), sz, signed)
+		cg_push(cg, REG_RAX)
+		emit_expr_scalar(cg, pn.a)
+		emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
+		emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, true)
+		emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RCX)
+		j_lo_ok := emit_jcc(&cg.code, CC_GE if signed else CC_AE)
+		cg_add_rsp(cg, 8)
+		j_f1 := emit_jmp(&cg.code)
+		if fail_count^ < len(fail_patches) { fail_patches[fail_count^] = j_f1; fail_count^ += 1 }
+		patch_rel32(&cg.code, j_lo_ok, cg.code.length)
+		emit_expr_scalar(cg, pn.b)
+		emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
+		cg_pop(cg, REG_RAX)
+		emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RCX)
+		inc := (pn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0
+		fail_cc := (CC_G if inc else CC_GE) if signed else (CC_A if inc else CC_AE)
+		j_f2 := emit_jcc(&cg.code, fail_cc)
+		if fail_count^ < len(fail_patches) { fail_patches[fail_count^] = j_f2; fail_count^ += 1 }
+		return
+	}
+
+	// Union variant pattern (`nil`, `Type`, `Type{...}`, `Type(inner)`).
+	if st.kind == .Union && f.node_symbols[pat_node] >= 0x50000000 {
+		vtag := f.node_symbols[pat_node] - 0x50000000
+		emit_load_mem(&cg.code, REG_RSI, REG_RBP, ptr_slot_off, 8, false)
+		if st.tag_size == 0 {
+			emit_load_mem(&cg.code, REG_RAX, REG_RSI, i32(byte_off), 8, false)
+			emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+			j_f := emit_jcc(&cg.code, CC_NE if vtag == 0 else CC_E)
+			if fail_count^ < len(fail_patches) { fail_patches[fail_count^] = j_f; fail_count^ += 1 }
+		} else {
+			emit_load_mem(&cg.code, REG_RAX, REG_RSI, i32(byte_off + st.tag_offset), st.tag_size, false)
+			emit_alu_ri32(&cg.code, 7, REG_RAX, i32(vtag))
+			j_f := emit_jcc(&cg.code, CC_NE)
+			if fail_count^ < len(fail_patches) { fail_patches[fail_count^] = j_f; fail_count^ += 1 }
+		}
+		if vtag == 0 do return
+		vt := f.node_types[pat_node]
+		if pn.kind == .Expr_Call && pn.b != parser.NO_NODE {
+			emit_pattern_match(cg, pn.b, vt, ptr_slot_off, byte_off, fail_patches, fail_count)
+		} else if pn.kind == .Expr_Compound {
+			vst := p.types[checker.type_unwrap_distinct(p, vt)]
+			it := pn.b
+			for it != parser.NO_NODE {
+				itn := f.ast.nodes[it]
+				if itn.kind == .Field_Init {
+					fld := p.fields[f.node_symbols[it]]
+					emit_pattern_match(cg, itn.a, fld.type_id, ptr_slot_off, byte_off + fld.offset, fail_patches, fail_count)
+				} else if itn.kind == .Expr_Ident {
+					fname := checker.node_tok_text(p, cg.file_index, itn.token)
+					for k := vst.first_field; k < vst.first_field + vst.field_count; k += 1 {
+						if p.fields[k].name == fname {
+							emit_pattern_match(cg, it, p.fields[k].type_id, ptr_slot_off, byte_off + p.fields[k].offset, fail_patches, fail_count)
+							break
+						}
+					}
+				}
+				it = itn.next
+			}
+		}
+		return
+	}
+
+	// Struct compound pattern.
+	if st.kind == .Struct && pn.kind == .Expr_Compound {
+		it := pn.b
+		for it != parser.NO_NODE {
+			itn := f.ast.nodes[it]
+			if itn.kind == .Field_Init {
+				fld := p.fields[f.node_symbols[it]]
+				emit_pattern_match(cg, itn.a, fld.type_id, ptr_slot_off, byte_off + fld.offset, fail_patches, fail_count)
+			} else if itn.kind == .Expr_Ident {
+				fname := checker.node_tok_text(p, cg.file_index, itn.token)
+				for k := st.first_field; k < st.first_field + st.field_count; k += 1 {
+					if p.fields[k].name == fname {
+						emit_pattern_match(cg, it, p.fields[k].type_id, ptr_slot_off, byte_off + p.fields[k].offset, fail_patches, fail_count)
+						break
+					}
+				}
+			}
+			it = itn.next
+		}
+		return
+	}
+
+	// Array compound pattern.
+	if st.kind == .Array && pn.kind == .Expr_Compound {
+		esz := p.types[st.element_type].size
+		idx := u32(0)
+		it := pn.b
+		for it != parser.NO_NODE {
+			emit_pattern_match(cg, it, st.element_type, ptr_slot_off, byte_off + idx * esz, fail_patches, fail_count)
+			idx += 1
+			it = f.ast.nodes[it].next
+		}
+		return
+	}
+
+	// Constant / literal value equality comparison.
+	if checker.type_is_string(p, subj_type) {
+		// Compare subject string at `[base + byte_off]` with pattern string.
+		cg_sub_rsp(cg, 32)
+		emit_load_mem(&cg.code, REG_RSI, REG_RBP, ptr_slot_off, 8, false)
+		emit_load_mem(&cg.code, REG_RAX, REG_RSI, i32(byte_off), 8, false)
+		emit_store_mem(&cg.code, REG_RSP, 0, REG_RAX, 8)
+		emit_load_mem(&cg.code, REG_RAX, REG_RSI, i32(byte_off + 8), 8, true)
+		emit_store_mem(&cg.code, REG_RSP, 8, REG_RAX, 8)
+		emit_lea_mem(&cg.code, REG_RDI, REG_RSP, 16)
+		emit_expr_into(cg, pat_node, REG_RDI)
+		emit_load_mem(&cg.code, REG_RCX, REG_RSP, 8, 8, true)
+		emit_load_mem(&cg.code, REG_RDX, REG_RSP, 24, 8, true)
+		emit_alu_rr(&cg.code, 0x39, REG_RCX, REG_RDX)
+		j_len_ne := emit_jcc(&cg.code, CC_NE)
+		emit_load_mem(&cg.code, REG_RSI, REG_RSP, 0, 8, false)
+		emit_load_mem(&cg.code, REG_RDI, REG_RSP, 16, 8, false)
+		loop_pos := cg.code.length
+		emit_test_rr(&cg.code, REG_RCX, REG_RCX)
+		j_eq_ok := emit_jcc(&cg.code, CC_E)
+		emit_load_mem(&cg.code, REG_RAX, REG_RSI, 0, 1, false)
+		emit_load_mem(&cg.code, REG_RDX, REG_RDI, 0, 1, false)
+		emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RDX)
+		j_byte_ne := emit_jcc(&cg.code, CC_NE)
+		emit_add_ri32(&cg.code, REG_RSI, 1)
+		emit_add_ri32(&cg.code, REG_RDI, 1)
+		emit_sub_ri32(&cg.code, REG_RCX, 1)
+		j_lp := emit_jmp(&cg.code)
+		patch_rel32(&cg.code, j_lp, loop_pos)
+		ne_pos := cg.code.length
+		patch_rel32(&cg.code, j_len_ne, ne_pos)
+		patch_rel32(&cg.code, j_byte_ne, ne_pos)
+		cg_add_rsp(cg, 32)
+		j_fail := emit_jmp(&cg.code)
+		if fail_count^ < len(fail_patches) { fail_patches[fail_count^] = j_fail; fail_count^ += 1 }
+		patch_rel32(&cg.code, j_eq_ok, cg.code.length)
+		cg_add_rsp(cg, 32)
+		return
+	}
+
+	if checker.type_is_float(p, subj_type) {
+		is_f64 := st.size != 4
+		emit_expr_scalar(cg, pat_node)
+		cg_push(cg, REG_RAX)
+		emit_load_mem(&cg.code, REG_RSI, REG_RBP, ptr_slot_off, 8, false)
+		emit_load_mem(&cg.code, REG_RAX, REG_RSI, i32(byte_off), st.size, false)
+		cg_pop(cg, REG_RCX)
+		emit_float_binary(cg, .Equal_Equal, is_f64)
+		emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+		j_f := emit_jcc(&cg.code, CC_E)
+		if fail_count^ < len(fail_patches) { fail_patches[fail_count^] = j_f; fail_count^ += 1 }
+		return
+	}
+
+	// Scalar integer / bool / enum / pointer equality.
+	signed := scalar_load_signed(p, subj_type)
+	emit_expr_scalar(cg, pat_node)
+	cg_push(cg, REG_RAX)
+	emit_load_mem(&cg.code, REG_RSI, REG_RBP, ptr_slot_off, 8, false)
+	emit_load_mem(&cg.code, REG_RAX, REG_RSI, i32(byte_off), st.size, signed)
+	cg_pop(cg, REG_RCX)
+	emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RCX)
+	j_f := emit_jcc(&cg.code, CC_NE)
+	if fail_count^ < len(fail_patches) { fail_patches[fail_count^] = j_f; fail_count^ += 1 }
+}
+
+// Emits a pattern `Stmt_Switch` (`NODE_FLAG_PATTERN_SWITCH`).
+emit_pattern_switch :: proc(cg: ^Codegen, node: u32) {
+	p := cg.program
+	f := &p.files[cg.file_index]
+	n := f.ast.nodes[node]
+	subj_lid := f.node_symbols[node] - checker.LOCAL_SYMBOL_BASE
+	ptr_lid := subj_lid + 1
+	subj_loc := p.locals[subj_lid]
+	ptr_loc := p.locals[ptr_lid]
+	subj_type := f.node_types[node]
+	is_ts := (n.flags & parser.NODE_FLAG_TYPE_SWITCH) != 0
+	by_ref := (n.flags & parser.NODE_FLAG_BY_REF) != 0
+	subj_expr_t := f.node_types[n.a]
+
+	// Materialize subject (or store direct pointer when lvalue / pointer so `&r` mutates in place).
+	if is_ts && p.types[subj_expr_t].kind == .Pointer {
+		emit_expr_scalar(cg, n.a)
+		emit_store_mem(&cg.code, REG_RBP, ptr_loc.stack_offset, REG_RAX, 8)
+	} else if is_lvalue(cg, n.a) {
+		emit_addr(cg, n.a)
+		emit_store_mem(&cg.code, REG_RBP, ptr_loc.stack_offset, REG_RAX, 8)
+	} else {
+		emit_lea_mem(&cg.code, REG_RDI, REG_RBP, subj_loc.stack_offset)
+		emit_expr_to_type(cg, n.a, REG_RDI, subj_type)
+		emit_lea_mem(&cg.code, REG_RAX, REG_RBP, subj_loc.stack_offset)
+		emit_store_mem(&cg.code, REG_RBP, ptr_loc.stack_offset, REG_RAX, 8)
+	}
+	reset_statement_stack(cg)
+
+	sw_loop_idx := cg.loop_depth
+	cg.loop_depth += 1
+	cg.loops[sw_loop_idx] = Loop_State{
+		defer_depth = cg.scope_depth,
+		label       = cg.pending_label,
+	}
+	cg.pending_label = ""
+
+	end_patches: [64]u32
+	end_count := 0
+	default_node := parser.NO_NODE
+	saved_ft_count := cg.fallthrough_count
+	cg.fallthrough_count = 0
+
+	c := n.b
+	for c != parser.NO_NODE {
+		cn := f.ast.nodes[c]
+		if cn.a == parser.NO_NODE {
+			default_node = c
+			c = cn.next
+			continue
+		}
+		hit_patches: [32]u32
+		hit_count := 0
+		m := cn.a
+		for m != parser.NO_NODE {
+			fail_patches: [64]u32
+			fail_count := 0
+			emit_pattern_match(cg, m, subj_type, ptr_loc.stack_offset, 0, fail_patches[:], &fail_count)
+			if is_ts && f.node_symbols[c] >= checker.LOCAL_SYMBOL_BASE {
+				blid := f.node_symbols[c] - checker.LOCAL_SYMBOL_BASE
+				bloc := p.locals[blid]
+				emit_load_mem(&cg.code, REG_RSI, REG_RBP, ptr_loc.stack_offset, 8, false)
+				if by_ref {
+					emit_store_mem(&cg.code, REG_RBP, bloc.stack_offset, REG_RSI, 8)
+				} else if is_scalar_type(p, bloc.type_id) {
+					emit_load_mem(&cg.code, REG_RAX, REG_RSI, 0, p.types[bloc.type_id].size, scalar_load_signed(p, bloc.type_id))
+					emit_store_local(cg, blid, REG_RAX)
+				} else {
+					emit_lea_mem(&cg.code, REG_RDI, REG_RBP, bloc.stack_offset)
+					emit_copy_bytes_const(&cg.code, p.types[bloc.type_id].size)
+				}
+			}
+			if cn.c != parser.NO_NODE {
+				j_gfail := emit_branch_cond(cg, cn.c, false)
+				if fail_count < len(fail_patches) { fail_patches[fail_count] = j_gfail; fail_count += 1 }
+			}
+			j_hit := emit_jmp(&cg.code)
+			if hit_count < len(hit_patches) { hit_patches[hit_count] = j_hit; hit_count += 1 }
+			next_alt := cg.code.length
+			for fi in 0 ..< fail_count do patch_rel32(&cg.code, fail_patches[fi], next_alt)
+			m = f.ast.nodes[m].next
+		}
+		j_skip := emit_jmp(&cg.code)
+		body_pos := cg.code.length
+		for hi in 0 ..< hit_count do patch_rel32(&cg.code, hit_patches[hi], body_pos)
+		for fi in 0 ..< cg.fallthrough_count do patch_rel32(&cg.code, cg.fallthrough_patches[fi], body_pos)
+		cg.fallthrough_count = 0
+		cg.scope_depth += 1
+		opt_bb_invalidate_all(cg)
+		s := cn.b
+		for s != parser.NO_NODE {
+			emit_stmt(cg, s)
+			s = f.ast.nodes[s].next
+		}
+		emit_defers_down_to(cg, cg.scope_depth, true)
+		cg.scope_depth -= 1
+		j_end := emit_jmp(&cg.code)
+		if end_count < len(end_patches) { end_patches[end_count] = j_end; end_count += 1 }
+		patch_rel32(&cg.code, j_skip, cg.code.length)
+		c = cn.next
+	}
+	if default_node != parser.NO_NODE {
+		def_pos := cg.code.length
+		for fi in 0 ..< cg.fallthrough_count do patch_rel32(&cg.code, cg.fallthrough_patches[fi], def_pos)
+		cg.fallthrough_count = 0
+		opt_bb_invalidate_all(cg)
+		cg.scope_depth += 1
+		s := f.ast.nodes[default_node].b
+		for s != parser.NO_NODE {
+			emit_stmt(cg, s)
+			s = f.ast.nodes[s].next
+		}
+		emit_defers_down_to(cg, cg.scope_depth, true)
+		cg.scope_depth -= 1
+	}
+	opt_bb_invalidate_all(cg)
+	gvn_invalidate_non_licm(cg)
+	buf_reset_peephole(&cg.code)
+	done_pos := cg.code.length
+	for fi in 0 ..< cg.fallthrough_count do patch_rel32(&cg.code, cg.fallthrough_patches[fi], done_pos)
+	cg.fallthrough_count = saved_ft_count
+	for ei in 0 ..< end_count do patch_rel32(&cg.code, end_patches[ei], done_pos)
+	for bi in 0 ..< cg.loops[sw_loop_idx].break_count do patch_rel32(&cg.code, cg.loops[sw_loop_idx].break_patches[bi], done_pos)
+	cg.loop_depth -= 1
+	if n.c != parser.NO_NODE {
+		emit_defers_down_to(cg, cg.scope_depth, true)
+		cg.scope_depth -= 1
+	}
+	reset_statement_stack(cg)
+}
+
+emit_stmt_switch :: proc(cg: ^Codegen, node: u32) {
+	p := cg.program
+	f := &p.files[cg.file_index]
+	n := f.ast.nodes[node]
+	opt_bb_invalidate_all(cg)
+	gvn_invalidate_non_licm(cg)
+	buf_reset_peephole(&cg.code)
+	if n.c != parser.NO_NODE {
+		cg.scope_depth += 1
+		emit_stmt(cg, n.c)
+	}
+	if (n.flags & parser.NODE_FLAG_PATTERN_SWITCH) != 0 {
+		emit_pattern_switch(cg, node)
+		return
+	}
+	subj_lid := f.node_symbols[node] - checker.LOCAL_SYMBOL_BASE
+	subj_loc := p.locals[subj_lid]
+
+	if (n.flags & parser.NODE_FLAG_TYPE_SWITCH) != 0 {
 			union_type := f.node_types[node]
 			ut := p.types[union_type]
 			by_ref := (n.flags & parser.NODE_FLAG_BY_REF) != 0
@@ -6577,10 +8983,16 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 			return
 		}
 
-		// Evaluate scalar switch subject once into its dedicated hidden local slot.
+		// Evaluate switch subject once into its dedicated hidden local slot.
+		subj_is_string := n.a != parser.NO_NODE && checker.type_is_string(p, f.node_types[n.a])
 		if n.a != parser.NO_NODE {
-			emit_expr_scalar(cg, n.a)
-			emit_store_mem(&cg.code, REG_RBP, subj_loc.stack_offset, REG_RAX, 8)
+			if subj_is_string {
+				emit_lea_mem(&cg.code, REG_RDI, REG_RBP, subj_loc.stack_offset)
+				emit_expr_into(cg, n.a, REG_RDI)
+			} else {
+				emit_expr_scalar(cg, n.a)
+				emit_store_mem(&cg.code, REG_RBP, subj_loc.stack_offset, REG_RAX, 8)
+			}
 			reset_statement_stack(cg)
 		}
 		sw_loop_idx := cg.loop_depth
@@ -6609,7 +9021,30 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 			m := cn.a
 			for m != parser.NO_NODE {
 				mn := f.ast.nodes[m]
-				if mn.kind == .Switch_Range && n.a != parser.NO_NODE {
+				if subj_is_string {
+					cg_sub_rsp(cg, 16)
+					emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+					emit_expr_into(cg, m, REG_RDI)
+					emit_load_mem(&cg.code, REG_RDI, REG_RBP, subj_loc.stack_offset, 8, false)
+					emit_load_mem(&cg.code, REG_RSI, REG_RBP, subj_loc.stack_offset + 8, 8, false)
+					emit_load_mem(&cg.code, REG_RDX, REG_RSP, 0, 8, false)
+					emit_load_mem(&cg.code, REG_RCX, REG_RSP, 8, 8, false)
+					pad := u32(0)
+					if (cg.stack_delta & 15) != 0 {
+						pad = 8
+						cg_sub_rsp(cg, 8)
+					}
+					call_at := emit_call_rel32(&cg.code)
+					add_patch(cg, .Call_Str_Eq, call_at, 0)
+					gvn_invalidate_call(cg)
+					if pad != 0 do cg_add_rsp(cg, pad)
+					cg_add_rsp(cg, 16)
+					emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+					if hit_count < 16 {
+						hit_patches[hit_count] = emit_jcc(&cg.code, CC_NE)
+						hit_count += 1
+					}
+				} else if mn.kind == .Switch_Range && n.a != parser.NO_NODE {
 					emit_expr_scalar(cg, mn.a)
 					emit_load_mem(&cg.code, REG_RCX, REG_RBP, subj_loc.stack_offset, 8, false)
 					emit_alu_rr(&cg.code, 0x39, REG_RCX, REG_RAX)
@@ -6693,13 +9128,104 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 			cg.scope_depth -= 1
 		}
 		return
+}
+
+// Recursively writes a compile-time constant expression of type `tid` into `cg.rodata` at `base_off`.
+write_const_expr_to_rodata :: proc(cg: ^Codegen, fi: u32, tid: u32, node: u32, base_off: u32) {
+	p := cg.program
+	f := &p.files[fi]
+	utid := checker.type_unwrap_distinct(p, tid)
+	t := p.types[utid]
+	if node == parser.NO_NODE do return
+	n := f.ast.nodes[node]
+	if t.kind == .String {
+		sv, sok := checker.eval_const_string(p, fi, node)
+		if sok && len(sv) > 0 {
+			s_off := rodata_add_string(cg, sv)
+			add_patch(cg, .Rodata_Ptr64, base_off, s_off)
+			patch_u64(&cg.rodata, base_off + 8, u64(len(sv)))
+		}
+		return
+	}
+	if t.kind == .Struct && n.kind == .Expr_Compound {
+		pos := u32(0)
+		cur := n.b
+		for cur != parser.NO_NODE {
+			en := f.ast.nodes[cur]
+			if en.kind == .Field_Init {
+				fname := checker.node_tok_text(p, fi, en.token)
+				fid, found := checker.lookup_struct_field(p, utid, fname)
+				if found {
+					fld := p.fields[fid]
+					write_const_expr_to_rodata(cg, fi, fld.type_id, en.a, base_off + fld.offset)
+				}
+			} else if pos < t.field_count {
+				fld := p.fields[t.first_field + pos]
+				write_const_expr_to_rodata(cg, fi, fld.type_id, cur, base_off + fld.offset)
+				pos += 1
+			}
+			cur = en.next
+		}
+		return
+	}
+	if (t.kind == .Array || t.kind == .Simd) && n.kind == .Expr_Compound {
+		elem_size := p.types[t.element_type].size
+		idx := u32(0)
+		cur := n.b
+		for cur != parser.NO_NODE {
+			en := f.ast.nodes[cur]
+			target_idx := idx
+			val_node := cur
+			if en.kind == .Field_Init && (en.flags & parser.NODE_FLAG_KEYED_INIT) != 0 {
+				kv := i64(0)
+				if en.b != parser.NO_NODE {
+					if t.index_enum != 0 && f.ast.nodes[en.b].kind == .Expr_Selector && f.ast.nodes[en.b].a == parser.NO_NODE {
+						ev, _ := checker.lookup_enum_member(p, t.index_enum, checker.node_tok_text(p, fi, f.ast.nodes[en.b].token))
+						kv = ev - t.array_low
+					} else {
+						cval, _ := checker.eval_const_int(p, fi, en.b)
+						kv = cval - (t.array_low if t.index_enum != 0 else 0)
+					}
+				}
+				target_idx = u32(kv)
+				idx = target_idx + 1
+				val_node = en.a
+			} else {
+				idx += 1
+			}
+			if target_idx < t.array_length {
+				write_const_expr_to_rodata(cg, fi, t.element_type, val_node, base_off + target_idx * elem_size)
+			}
+			cur = en.next
+		}
+		return
+	}
+	if checker.type_is_float(p, utid) {
+		fv, _ := checker.eval_const_float(p, fi, node)
+		if t.size == 4 {
+			patch_u32(&cg.rodata, base_off, transmute(u32)f32(fv))
+		} else {
+			patch_u64(&cg.rodata, base_off, transmute(u64)fv)
+		}
+		return
+	}
+	v, _ := checker.eval_const_int(p, fi, node)
+	if t.size == 1 {
+		cg.rodata.data[base_off] = u8(v)
+	} else if t.size == 2 {
+		cg.rodata.data[base_off] = u8(v & 0xFF)
+		cg.rodata.data[base_off + 1] = u8((u64(v) >> 8) & 0xFF)
+	} else if t.size == 4 {
+		patch_u32(&cg.rodata, base_off, u32(v))
+	} else if t.size == 8 {
+		patch_u64(&cg.rodata, base_off, u64(v))
 	}
 }
 
 emit_constant_array_rodata :: proc(cg: ^Codegen, sym_id: u32) {
 	p := cg.program
 	sym := &p.symbols[sym_id]
-	arr_t := p.types[sym.type_id]
+	arr_t := p.types[checker.type_unwrap_distinct(p, sym.type_id)]
 	al := arr_t.align
 	if al < 1 do al = 1
 	for (cg.rodata.length % al) != 0 {
@@ -6715,63 +9241,9 @@ emit_constant_array_rodata :: proc(cg: ^Codegen, sym_id: u32) {
 
 	f := &p.files[sym.file_index]
 	decl := f.ast.nodes[sym.decl_node]
-	comp := f.ast.nodes[decl.b]
-	elem_t := p.types[arr_t.element_type]
-
-	if elem_t.kind == .String {
-		// Pre-emit string byte payloads before the contiguous string-header table.
-		str_offs: [256]u32
-		str_lens: [256]u64
-		count := u32(0)
-		cur := comp.b
-		for cur != parser.NO_NODE && count < 256 {
-			sv, _ := checker.eval_const_string(p, sym.file_index, cur)
-			str_offs[count] = rodata_add_string(cg, sv)
-			str_lens[count] = u64(len(sv))
-			count += 1
-			cur = f.ast.nodes[cur].next
-		}
-		for (cg.rodata.length % al) != 0 {
-			emit_u8(&cg.rodata, 0)
-		}
-		sym.rodata_offset = cg.rodata.length
-		for i in 0 ..< count {
-			pat := cg.rodata.length
-			emit_u64(&cg.rodata, 0)
-			if str_lens[i] > 0 {
-				add_patch(cg, .Rodata_Ptr64, pat, str_offs[i])
-			}
-			emit_u64(&cg.rodata, str_lens[i])
-		}
-		for i := count; i < arr_t.array_length; i += 1 {
-			emit_u64(&cg.rodata, 0)
-			emit_u64(&cg.rodata, 0)
-		}
-		return
-	}
-
-	written := u32(0)
-	cur := comp.b
-	for cur != parser.NO_NODE {
-		if checker.type_is_float(p, arr_t.element_type) {
-			fv, _ := checker.eval_const_float(p, sym.file_index, cur)
-			if elem_t.size == 4 do emit_u32(&cg.rodata, transmute(u32)f32(fv))
-			else do emit_u64(&cg.rodata, transmute(u64)fv)
-		} else {
-			v, _ := checker.eval_const_int(p, sym.file_index, cur)
-			if elem_t.size == 1 do emit_u8(&cg.rodata, u8(v))
-			else if elem_t.size == 2 do emit_u16(&cg.rodata, u16(v))
-			else if elem_t.size == 4 do emit_u32(&cg.rodata, u32(v))
-			else do emit_u64(&cg.rodata, u64(v))
-		}
-		written += 1
-		cur = f.ast.nodes[cur].next
-	}
-	// Zero-fill any omitted trailing lanes/elements (e.g. `#simd[4]i32{1, 2}`).
-	for written < arr_t.array_length {
-		for _ in 0 ..< elem_t.size do emit_u8(&cg.rodata, 0)
-		written += 1
-	}
+	base_off := cg.rodata.length
+	for _ in 0 ..< arr_t.size do emit_u8(&cg.rodata, 0)
+	write_const_expr_to_rodata(cg, sym.file_index, sym.type_id, decl.b, base_off)
 }
 
 emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
@@ -6807,7 +9279,9 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 		cg.bb_const_valid[i] = false
 	}
 
-	// Run deterministic linear-scan register allocation (and `--release` local opt passes).
+	// Run live-range stack-slot coloring for large locals, then register allocation & CSE.
+	color_proc_stack_slots(p, sym_id)
+	cg.frame_size = sym.frame_size
 	cg.rsi_in_use = false
 	cg.inline_depth = 0
 	allocate_proc_registers(cg, sym_id)
@@ -6853,22 +9327,25 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 		if pt.field_count >= 2 {
 			emit_store_local(cg, sym.first_local + 1, arg1_reg)
 		}
-		// Initialize reachable globals that have explicit initializers.
+		// Initialize reachable globals and `@(static)` locals that have explicit initializers.
 		saved_fi_init := cg.file_index
+		cg.in_global_init = true
 		for gsid := u32(1); gsid < p.symbol_count; gsid += 1 {
 			if int(gsid) < len(cg.reachable) && !cg.reachable[gsid] do continue
 			gs := p.symbols[gsid]
 			if gs.kind == .Global && !gs.is_polymorphic {
 				gdecl := p.files[gs.file_index].ast.nodes[gs.decl_node]
-				if gdecl.b != parser.NO_NODE {
+				init_expr := gdecl.c if gs.is_static_local else gdecl.b
+				if init_expr != parser.NO_NODE {
 					cg.file_index = gs.file_index
 					cg.fold_gen += 1
 					emit_addr_patchable(cg, REG_RDI, .Data_64, gs.global_offset)
-					emit_expr_to_type(cg, gdecl.b, REG_RDI, gs.type_id)
+					emit_expr_to_type(cg, init_expr, REG_RDI, gs.type_id)
 					reset_statement_stack(cg)
 				}
 			}
 		}
+		cg.in_global_init = false
 		// Initialize implicit `context` runtime (`#add_context` defaults + stack pointer) if used.
 		if cg.has_ctx_runtime {
 			ctx_tid := p.context_type
