@@ -6,6 +6,16 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-04
+
+### Changed
+
+- **Data-driven calling conventions (stage 1) and self-hosted compiler fixes**: replaced scattered calling-convention booleans and hardcoded register tables in `src/checker/` and `src/codegen/` with a single typed `Calling_Convention` enum and `Abi_Descriptor` table (`src/codegen/abi.fm`). Also fixed local `const` compound arrays and structs inside procedures (emitting them into `.rodata` with string relocations), module-qualified distinct integer and float constant conversions, and argument clobbering across nested inlined calls in `--release` mode.
+
+### Fixed
+
+- **Self-hosted compiler parity and reference site fixes**: the self-hosted compiler now flattens multi-hop aliases, accepts `"cdecl"`, `"system"`, and `"sysv"` calling conventions in procedure-type casts, and compiles Modus's `modustool` while preserving byte-for-byte `stage2 == stage3` and `stage3_release == stage4_release` fixed points. The static site generator also syntax-highlights fenced Formula blocks in documentation comments and uses a separate temporary arena so large module pages no longer lose their document header.
+
 ## [0.4.2] - 2026-12-04
 
 ### Added
