@@ -47,7 +47,7 @@ The tests of the backend run its code with no file. The test harness of the comp
 
 ## The first executable
 
-- **A build program writes it.** `library/elf/elf.fm` is formula code: it takes the image of a workspace from `base:compiler`, applies its rebases at the fixed address `0x401000`, and writes a static executable of Linux with three segments (code, constant data, data) and a stub. The stub aligns the stack, puts the address of the default context in `r15`, calls the entry and exits with its result. `examples/hello` is the test: the compilers built by clang and by chibicc write the same bytes, and the program prints its line.
+- **A build program writes it.** `library/elf/elf.fm` is formula code: it takes the image of a workspace from `base:compiler`, applies its rebases at the fixed address `0x401000`, and writes a static executable of Linux with three segments (code, constant data, data) and a stub. The stub aligns the stack, puts the address of the default context in `r15`, calls the entry and exits with its result. Trailing zero bytes in `.data` (beyond the last non-zero byte and last `.data` rebase) are omitted from the file and mapped as `.bss` (`p_memsz > p_filesz` in static/dynamic ELF and `elf_wrapper`, `VirtualSize > SizeOfRawData` in PE32+, `SHT_NOBITS` `.bss` for zero-only `.data` in `ET_REL`, and trimmed segment payloads in Modus `.module`). `examples/hello` is the test: the compilers built by clang and by chibicc write the same bytes, and the program prints its line.
 - **It is not the ELF wrapper of a module.** It writes the image itself, with no module file. The system calls come through `intrinsics.syscall`.
 
 ## The first module

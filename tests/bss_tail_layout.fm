@@ -1,0 +1,223 @@
+module bss_tail_layout
+
+// Verifies two-pass writable global placement (initialized/pointer globals
+// first, zero-initialized globals at the tail of `.data`) and `.bss` elision
+// across ELF64 (static, dynamic, ET_REL) and PE32+ (Windows and EFI) writers.
+
+import "base:compiler"
+import "formula:elf"
+import "formula:pe"
+
+Zero_Pair :: struct {
+	first:  i64,
+	second: [1024]u8,
+}
+
+// Declare a 4 MiB zero-initialized buffer BEFORE non-zero initialized globals.
+large_zero_before: [4 * 1024 * 1024]u8
+explicit_zero_before: Zero_Pair = Zero_Pair{}
+
+first_procedure :: proc() -> int {
+	return 77
+}
+
+sentinel_integer: i64 = 0x123456789ABCDEF0
+sentinel_text: string = "bss-tail-ok"
+sentinel_slice: []i32 = []i32{11, 22, 33}
+sentinel_proc: proc() -> int = first_procedure
+sentinel_neg_zero: f64 = -0.0
+large_zero_after: [65536]u8
+
+// run: test_runtime_globals() == 1
+test_runtime_globals :: proc() -> int {
+	if large_zero_before[0] != 0 do return 0
+	if large_zero_before[2 * 1024 * 1024] != 0 do return 0
+	if large_zero_before[4 * 1024 * 1024 - 1] != 0 do return 0
+	if explicit_zero_before.first != 0 || explicit_zero_before.second[1023] != 0 do return 0
+	if large_zero_after[0] != 0 || large_zero_after[65535] != 0 do return 0
+
+	if sentinel_integer != 0x123456789ABCDEF0 do return 0
+	if sentinel_text != "bss-tail-ok" do return 0
+	if len(sentinel_slice) != 3 || sentinel_slice[0] != 11 || sentinel_slice[1] != 22 || sentinel_slice[2] != 33 do return 0
+	if sentinel_proc() != 77 do return 0
+	if transmute(u64)sentinel_neg_zero != 0x8000_0000_0000_0000 do return 0
+
+	// Ensure the `.bss` tail is mapped writable and retains stores.
+	large_zero_before[0] = 0x5A
+	large_zero_before[4 * 1024 * 1024 - 1] = 0xA5
+	large_zero_after[65535] = 0x33
+	if large_zero_before[0] != 0x5A || large_zero_before[4 * 1024 * 1024 - 1] != 0xA5 || large_zero_after[65535] != 0x33 do return 0
+	large_zero_before[0] = 0
+	large_zero_before[4 * 1024 * 1024 - 1] = 0
+	large_zero_after[65535] = 0
+	return 1
+}
+
+get_u16 :: proc "contextless" (bytes: []u8, at: int) -> int {
+	return int(bytes[at]) | (int(bytes[at + 1]) << 8)
+}
+
+get_u32 :: proc "contextless" (bytes: []u8, at: int) -> int {
+	return get_u16(bytes, at) | (get_u16(bytes, at + 2) << 16)
+}
+
+get_u64 :: proc "contextless" (bytes: []u8, at: int) -> int {
+	value := 0
+	for index in 0 ..< 8 do value |= int(bytes[at + index]) << uint(8 * index)
+	return value
+}
+
+pe_section_equals :: proc "contextless" (bytes: []u8, at: int, name: string) -> bool {
+	if len(name) > 8 do return false
+	for index in 0 ..< len(name) {
+		if bytes[at + index] != name[index] do return false
+	}
+	for index in len(name) ..< 8 {
+		if bytes[at + index] != 0 do return false
+	}
+	return true
+}
+
+verify_emitters :: proc() -> int {
+	// Case A: 4 MiB zero-initialized global declared BEFORE non-zero initialized
+	// globals (including a procedure pointer to code offset 0 and `-0.0`).
+	w1 := compiler.workspace_create()
+	if !compiler.workspace_begin(w1, "arithmetic.fm") do return 1
+	added1 := false
+	for {
+		kind := compiler.message_next(w1)
+		if kind == .Complete do break
+		if kind == .Phase && compiler.message_phase(w1) == .Typechecked_All && !added1 {
+			source := "bss_big: [4 * 1024 * 1024]u8\n" +
+				"bss_init_int: i64 = 0x1122334455667788\n" +
+				"bss_init_str: string = \"packed-first\"\n" +
+				"bss_init_fn: proc(int, int) -> int = divide\n" +
+				"bss_init_neg_zero: f64 = -0.0\n" +
+				"bss_entry :: proc() -> int {\n" +
+				"\treturn int(bss_big[0]) + int(bss_big[4 * 1024 * 1024 - 1]) + int(bss_init_int) + int(bss_init_str[0]) + bss_init_fn(10, 2) + int(transmute(u64)bss_init_neg_zero >> 63)\n" +
+				"}\n"
+			if !compiler.code_add(w1, source) do return 2
+			added1 = true
+		}
+	}
+	if compiler.workspace_failed(w1) do return 3
+
+	img1 := compiler.output_image(w1)
+	reb1 := compiler.output_rebases(w1)
+	data1 := compiler.output_data_start(w1)
+	data_mem1 := len(img1) - data1
+	data_init1 := elf.data_initialized_size(img1, data1, reb1)
+	if data_mem1 < 4 * 1024 * 1024 do return 4
+	if data_init1 <= 0 || data_init1 >= 4096 do return 5
+
+	// Dynamic ELF64 stays tiny (< 64 KiB) with `.data` as last PT_LOAD (`p_memsz > p_filesz`).
+	empty_elf_libs: [0]elf.Import_Library
+	dyn1 := elf.file_dynamic(w1, "bss_entry", empty_elf_libs[:])
+	if len(dyn1) < 64 || len(dyn1) >= 64 * 1024 do return 6
+	phoff1 := get_u64(dyn1, 32)
+	phnum1 := get_u16(dyn1, 56)
+	last_load_filesz := -1
+	last_load_memsz := -1
+	for index in 0 ..< phnum1 {
+		ph := phoff1 + index * 56
+		if get_u32(dyn1, ph) == elf.PT_LOAD {
+			last_load_filesz = get_u64(dyn1, ph + 32)
+			last_load_memsz = get_u64(dyn1, ph + 40)
+		}
+	}
+	if last_load_memsz < 4 * 1024 * 1024 do return 7
+	if last_load_filesz <= 0 || last_load_filesz >= 4096 do return 8
+
+	// Windows PE32+ and EFI PE32+ stay tiny (< 64 KiB) with `.data` VirtualSize >= 4 MiB and SizeOfRawData == 512.
+	empty_pe_libs: [0]pe.Import_Library
+	pe_win1 := pe.file_windows(w1, "bss_entry", pe.SUBSYSTEM_WINDOWS_CUI, empty_pe_libs[:], nil)
+	if len(pe_win1) < pe.HEADERS_SIZE || len(pe_win1) >= 64 * 1024 do return 9
+	sec_count1 := get_u16(pe_win1, pe.PE_AT + 6)
+	found_data_win := false
+	for index in 0 ..< sec_count1 {
+		at := pe.SECTIONS_AT + index * 40
+		if pe_section_equals(pe_win1, at, ".data") {
+			found_data_win = true
+			vsize := get_u32(pe_win1, at + 8)
+			rsize := get_u32(pe_win1, at + 16)
+			if vsize < 4 * 1024 * 1024 || rsize == 0 || rsize > pe.FILE_ALIGN do return 10
+		}
+	}
+	if !found_data_win do return 11
+
+	pe_efi1 := pe.file(w1, "bss_entry", nil)
+	if len(pe_efi1) < pe.HEADERS_SIZE || len(pe_efi1) >= 64 * 1024 do return 12
+
+	// Case B: Pure zero-initialized `.data` (4 MiB zero buffer, zero initialized globals).
+	w2 := compiler.workspace_create()
+	if !compiler.workspace_begin(w2, "arithmetic.fm") do return 13
+	added2 := false
+	for {
+		kind := compiler.message_next(w2)
+		if kind == .Complete do break
+		if kind == .Phase && compiler.message_phase(w2) == .Typechecked_All && !added2 {
+			source := "pure_bss: [4 * 1024 * 1024]u8\n" +
+				"pure_bss_entry :: proc() -> int {\n" +
+				"\treturn int(pure_bss[0]) + int(pure_bss[4 * 1024 * 1024 - 1])\n" +
+				"}\n"
+			if !compiler.code_add(w2, source) do return 14
+			added2 = true
+		}
+	}
+	if compiler.workspace_failed(w2) do return 15
+
+	dyn2 := elf.file_dynamic(w2, "pure_bss_entry", empty_elf_libs[:])
+	if len(dyn2) < 64 || len(dyn2) >= 64 * 1024 do return 16
+	phoff2 := get_u64(dyn2, 32)
+	phnum2 := get_u16(dyn2, 56)
+	last_load_filesz2 := -1
+	last_load_memsz2 := -1
+	for index in 0 ..< phnum2 {
+		ph := phoff2 + index * 56
+		if get_u32(dyn2, ph) == elf.PT_LOAD {
+			last_load_filesz2 = get_u64(dyn2, ph + 32)
+			last_load_memsz2 = get_u64(dyn2, ph + 40)
+		}
+	}
+	if last_load_memsz2 < 4 * 1024 * 1024 || last_load_filesz2 != 0 do return 17
+
+	pe_win2 := pe.file_windows(w2, "pure_bss_entry", pe.SUBSYSTEM_WINDOWS_CUI, empty_pe_libs[:], nil)
+	if len(pe_win2) < pe.HEADERS_SIZE || len(pe_win2) >= 64 * 1024 do return 18
+	sec_count2 := get_u16(pe_win2, pe.PE_AT + 6)
+	found_zero_pe := false
+	for index in 0 ..< sec_count2 {
+		at := pe.SECTIONS_AT + index * 40
+		if pe_section_equals(pe_win2, at, ".data") {
+			found_zero_pe = true
+			vsize := get_u32(pe_win2, at + 8)
+			rsize := get_u32(pe_win2, at + 16)
+			rat := get_u32(pe_win2, at + 20)
+			if vsize < 4 * 1024 * 1024 || rsize != 0 || rat != 0 do return 19
+		}
+	}
+	if !found_zero_pe do return 20
+
+	// Relocatable ELF64 object (`ET_REL`) emits SHT_NOBITS `.bss` for pure-zero `.data`.
+	obj2 := elf.file_object(w2, "pure_bss_entry")
+	if len(obj2) < 64 || len(obj2) >= 64 * 1024 do return 21
+	shoff2 := get_u64(obj2, 40)
+	shnum2 := get_u16(obj2, 60)
+	found_nobits := false
+	for index in 0 ..< shnum2 {
+		hdr := shoff2 + index * 64
+		if get_u32(obj2, hdr + 4) == elf.SHT_NOBITS && get_u64(obj2, hdr + 32) >= 4 * 1024 * 1024 {
+			found_nobits = true
+		}
+	}
+	if !found_nobits do return 22
+
+	return 0
+}
+
+EMITTERS_RESULT :: #run verify_emitters()
+#assert(EMITTERS_RESULT == 0)
+
+// run: test_emitters_result() == 0
+test_emitters_result :: proc() -> int {
+	return EMITTERS_RESULT
+}

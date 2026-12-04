@@ -192,6 +192,37 @@ workspace_symbols :: proc(workspace: compiler.Workspace, text_address: int, outp
 	return count
 }
 
+// Returns the byte count of initialized prefix in `image[data_start:]`
+// covering the last non-zero byte and any `.data` rebase slot. Trailing zero
+// bytes beyond this length are omitted from the file and zero-mapped as `.bss`.
+data_initialized_size :: proc "contextless" (image: []u8, data_start: int, rebases: []u32) -> int {
+	end := len(image)
+	if end > data_start {
+		base := raw_data(image)
+		for end - data_start >= 64 {
+			words := ([^]u64)(&base[end - 64])
+			combined := words[0] | words[1] | words[2] | words[3] | words[4] | words[5] | words[6] | words[7]
+			if combined != 0 do break
+			end -= 64
+		}
+		for end - data_start >= 8 {
+			if (^u64)(&base[end - 8])^ != 0 do break
+			end -= 8
+		}
+		for end > data_start && image[end - 1] == 0 {
+			end -= 1
+		}
+	}
+	for place in rebases {
+		position := int(place)
+		if position >= data_start && position + 8 > end {
+			end = position + 8
+		}
+	}
+	if end > len(image) do end = len(image)
+	return end - data_start
+}
+
 // Emits a static Linux x86-64 ELF executable for `workspace` calling `entry` into output `name`.
 // Returns false if `entry` does not exist in `workspace` or writing the output fails.
 write :: proc(workspace: compiler.Workspace, entry: string, name: string) -> bool {
@@ -221,12 +252,15 @@ write :: proc(workspace: compiler.Workspace, entry: string, name: string) -> boo
 	symbols[0] = Symbol{name = "_start", address = BASE + STUB, size = len(stub), section = SECTION_STUB}
 	symbol_count := workspace_symbols(workspace, IMAGE, symbols, 1)
 
-	prefix_size := 0x1000 + len(image)
+	data_memory_size := len(image) - data
+	data_file_size := data_initialized_size(image, data, rebases)
+	image_file_size := data + data_file_size
+	prefix_size := 0x1000 + image_file_size
 	total_size := symbol_table_total_size(prefix_size, symbols[:symbol_count])
 	file := compiler.bytes_new(total_size)
 
 	// The image at its address: each rebase adds the address of the image.
-	copy(file[0x1000:], image)
+	copy(file[0x1000:prefix_size], image[:image_file_size])
 	for place in rebases {
 		at := 0x1000 + int(place)
 		put_u64(file, at, get_u64(file, at) + IMAGE)
@@ -251,7 +285,7 @@ write :: proc(workspace: compiler.Workspace, entry: string, name: string) -> boo
 
 	segment(file, 0, 5, 0, BASE, 0x1000 + rodata)
 	segment(file, 1, 4, 0x1000 + rodata, IMAGE + rodata, data - rodata)
-	segment(file, 2, 6, 0x1000 + data, IMAGE + data, len(image) - data)
+	program_header(file, 2, PT_LOAD, 6, 0x1000 + data, IMAGE + data, data_file_size, data_memory_size, 0x1000)
 
 	// The stub: argc/argv in rdi/rsi, aligned stack, context in r15, call entry, then exit_group.
 	for index in 0 ..< len(stub) do file[STUB + index] = stub[index]
@@ -466,9 +500,10 @@ file_dynamic :: proc(
 		0x0F, 0x05,                         // 25 syscall
 	}
 
-	// Layout dynamic read-only segment (page-aligned after the Formula image):
-	// `.hash`, `.dynsym`, `.dynstr`, `.rela.dyn`.
-	dynamic_ro_offset := align_up(0x1000 + len(image), 0x1000)
+	// Layout dynamic read-only and read-write segments immediately after page 0
+	// so the Formula image (with `.data` + `.bss` tail) sits last in both file
+	// and virtual address order, letting the Linux loader map `.bss` via brk.
+	dynamic_ro_offset := 0x1000
 	hash_offset := dynamic_ro_offset
 	hash_size := (4 + import_count) * 4 // nbucket(1), nchain(1+N), bucket[1], chain[1+N]
 	dynsym_offset := align_up(hash_offset + hash_size, 8)
@@ -506,15 +541,22 @@ file_dynamic :: proc(
 	if got_size == 0 do got_size = 8
 	dynamic_rw_size := (got_offset + got_size) - dynamic_rw_offset
 
+	// Layout Formula image after `dynamic_rw`, omitting trailing `.bss` zeroes.
+	image_offset := align_up(dynamic_rw_offset + dynamic_rw_size, 0x1000)
+	image_address := BASE + image_offset
+	data_memory_size := len(image) - data
+	data_file_size := data_initialized_size(image, data, rebases)
+	image_file_size := data + data_file_size
+
 	// Collect non-loaded `.symtab` symbols for tooling (`readelf`, `nm`, `gdb`, `perf`).
 	maximum_symbols := 1 + compiler.procedure_count(workspace)
 	symbol_bytes := compiler.bytes_new(maximum_symbols * size_of(Symbol))
 	symbols := ([^]Symbol)(raw_data(symbol_bytes))[:maximum_symbols]
 	symbols[0] = Symbol{name = "_start", address = BASE + STUB, size = len(stub), section = 2}
-	symbol_count := workspace_symbols(workspace, IMAGE, symbols, 1)
+	symbol_count := workspace_symbols(workspace, image_address, symbols, 1)
 	for index in 1 ..< symbol_count do symbols[index].section = 3
 
-	prefix_size := dynamic_rw_offset + dynamic_rw_size
+	prefix_size := image_offset + image_file_size
 	strtab_offset := prefix_size
 	strtab_size := 1
 	for index in 0 ..< symbol_count do strtab_size += len(symbols[index].name) + 1
@@ -528,11 +570,11 @@ file_dynamic :: proc(
 	if ok {
 		result = compiler.bytes_new(total_size)
 
-		// Copy Formula image at `0x1000` and apply fixed-address rebases.
-		copy(result[0x1000:], image)
+		// Copy Formula image prefix at `image_offset` and apply fixed-address rebases.
+		copy(result[image_offset:prefix_size], image[:image_file_size])
 		for place in rebases {
-			at := 0x1000 + int(place)
-			put_u64(result, at, get_u64(result, at) + IMAGE)
+			at := image_offset + int(place)
+			put_u64(result, at, get_u64(result, at) + image_address)
 		}
 
 		// Write `.interp` string inside page 0.
@@ -541,8 +583,8 @@ file_dynamic :: proc(
 		// Write `.stub` (`_start`): argc/argv, 16-byte stack alignment, default context in r15,
 		// call `entry`, then exit_group.
 		for index in 0 ..< len(stub) do result[STUB + index] = stub[index]
-		put_u64(result, STUB + 17, IMAGE + context_place)
-		put_u32(result, STUB + 26, (IMAGE + main) - (BASE + STUB + 30))
+		put_u64(result, STUB + 17, image_address + context_place)
+		put_u32(result, STUB + 26, (image_address + main) - (BASE + STUB + 30))
 
 		// Write `.hash`: nbucket = 1, nchain = 1 + import_count (all symbols are SHN_UNDEF).
 		put_u32(result, hash_offset + 0, 1)
@@ -593,10 +635,10 @@ file_dynamic :: proc(
 				ok = false
 				break
 			}
-			jump_at := 0x1000 + declaration
+			jump_at := image_offset + declaration
 			result[jump_at + 0] = 0xFF
 			result[jump_at + 1] = 0x25
-			put_u32(result, jump_at + 2, resolved_imports[matched].got_address - (IMAGE + declaration + 6))
+			put_u32(result, jump_at + 2, resolved_imports[matched].got_address - (image_address + declaration + 6))
 		}
 
 		// Write `.dynamic`.
@@ -633,29 +675,35 @@ file_dynamic :: proc(
 		dyn_cursor += 16
 		dynamic_entry(result, dyn_cursor, DT_NULL, 0)
 
-		// Write program headers (count varies only when `.rodata` or `.data` is empty).
-		phdr_count := 5
+		// Write program headers in strictly ascending virtual address order,
+		// with `.data` + `.bss` as the final PT_LOAD segment.
+		phdr_count := 6
+		if rodata > 0 do phdr_count += 1
 		if data > rodata do phdr_count += 1
-		if len(image) > data do phdr_count += 1
+		if data_memory_size > 0 do phdr_count += 1
 		phdr_index := 0
 		program_header(result, phdr_index, PT_PHDR, 4, 64, BASE + 64, phdr_count * 56, phdr_count * 56, 8)
 		phdr_index += 1
 		program_header(result, phdr_index, PT_INTERP, 4, INTERP_OFFSET, BASE + INTERP_OFFSET, len(interpreter) + 1, len(interpreter) + 1, 1)
 		phdr_index += 1
-		program_header(result, phdr_index, PT_LOAD, 5, 0, BASE, 0x1000 + rodata, 0x1000 + rodata, 0x1000)
+		program_header(result, phdr_index, PT_LOAD, 5, 0, BASE, 0x1000, 0x1000, 0x1000)
 		phdr_index += 1
-		if data > rodata {
-			program_header(result, phdr_index, PT_LOAD, 4, 0x1000 + rodata, IMAGE + rodata, data - rodata, data - rodata, 0x1000)
-			phdr_index += 1
-		}
-		if len(image) > data {
-			program_header(result, phdr_index, PT_LOAD, 6, 0x1000 + data, IMAGE + data, len(image) - data, len(image) - data, 0x1000)
-			phdr_index += 1
-		}
 		program_header(result, phdr_index, PT_LOAD, 4, dynamic_ro_offset, BASE + dynamic_ro_offset, dynamic_ro_size, dynamic_ro_size, 0x1000)
 		phdr_index += 1
 		program_header(result, phdr_index, PT_LOAD, 6, dynamic_rw_offset, BASE + dynamic_rw_offset, dynamic_rw_size, dynamic_rw_size, 0x1000)
 		phdr_index += 1
+		if rodata > 0 {
+			program_header(result, phdr_index, PT_LOAD, 5, image_offset, image_address, rodata, rodata, 0x1000)
+			phdr_index += 1
+		}
+		if data > rodata {
+			program_header(result, phdr_index, PT_LOAD, 4, image_offset + rodata, image_address + rodata, data - rodata, data - rodata, 0x1000)
+			phdr_index += 1
+		}
+		if data_memory_size > 0 {
+			program_header(result, phdr_index, PT_LOAD, 6, image_offset + data, image_address + data, data_file_size, data_memory_size, 0x1000)
+			phdr_index += 1
+		}
 		program_header(result, phdr_index, PT_DYNAMIC, 6, dynamic_offset, BASE + dynamic_offset, dynamic_size, dynamic_size, 8)
 		phdr_index += 1
 
@@ -705,7 +753,7 @@ file_dynamic :: proc(
 		section_header(result, section_headers_offset + 0 * 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 		section_header(result, section_headers_offset + 1 * 64, 1, 1, 2, BASE + INTERP_OFFSET, INTERP_OFFSET, len(interpreter) + 1, 0, 0, 1, 0)
 		section_header(result, section_headers_offset + 2 * 64, 9, 1, 6, BASE + STUB, STUB, len(stub), 0, 0, 16, 0)
-		section_header(result, section_headers_offset + 3 * 64, 15, 1, 6, IMAGE, 0x1000, rodata, 0, 0, 16, 0)
+		section_header(result, section_headers_offset + 3 * 64, 15, 1, 6, image_address, image_offset, rodata, 0, 0, 16, 0)
 		section_header(result, section_headers_offset + 4 * 64, 21, 5, 2, BASE + hash_offset, hash_offset, hash_size, 5, 0, 8, 4)
 		section_header(result, section_headers_offset + 5 * 64, 27, 11, 2, BASE + dynsym_offset, dynsym_offset, dynsym_size, 6, 1, 8, 24)
 		section_header(result, section_headers_offset + 6 * 64, 35, 3, 2, BASE + dynstr_offset, dynstr_offset, dynstr_size, 0, 0, 1, 0)
@@ -742,6 +790,7 @@ SHT_PROGBITS :: 1
 SHT_SYMTAB   :: 2
 SHT_STRTAB   :: 3
 SHT_RELA     :: 4
+SHT_NOBITS   :: 8
 
 // ELF64 section header flags (Elf64_Shdr.sh_flags).
 SHF_WRITE     :: 1
@@ -782,13 +831,14 @@ OBJECT_SHSTRTAB :: [?]u8{
 	'.', 't', 'e', 'x', 't', 0,                                                     // 1
 	'.', 'r', 'o', 'd', 'a', 't', 'a', 0,                                           // 7
 	'.', 'd', 'a', 't', 'a', 0,                                                     // 15
-	'.', 'r', 'e', 'l', 'a', '.', 't', 'e', 'x', 't', 0,                            // 21
-	'.', 'r', 'e', 'l', 'a', '.', 'r', 'o', 'd', 'a', 't', 'a', 0,                  // 32
-	'.', 'r', 'e', 'l', 'a', '.', 'd', 'a', 't', 'a', 0,                            // 45
-	'.', 'n', 'o', 't', 'e', '.', 'G', 'N', 'U', '-', 's', 't', 'a', 'c', 'k', 0,   // 56
-	'.', 's', 'y', 'm', 't', 'a', 'b', 0,                                           // 72
-	'.', 's', 't', 'r', 't', 'a', 'b', 0,                                           // 80
-	'.', 's', 'h', 's', 't', 'r', 't', 'a', 'b', 0,                                 // 88
+	'.', 'b', 's', 's', 0,                                                          // 21
+	'.', 'r', 'e', 'l', 'a', '.', 't', 'e', 'x', 't', 0,                            // 26
+	'.', 'r', 'e', 'l', 'a', '.', 'r', 'o', 'd', 'a', 't', 'a', 0,                  // 37
+	'.', 'r', 'e', 'l', 'a', '.', 'd', 'a', 't', 'a', 0,                            // 50
+	'.', 'n', 'o', 't', 'e', '.', 'G', 'N', 'U', '-', 's', 't', 'a', 'c', 'k', 0,   // 61
+	'.', 's', 'y', 'm', 't', 'a', 'b', 0,                                           // 77
+	'.', 's', 't', 'r', 't', 'a', 'b', 0,                                           // 85
+	'.', 's', 'h', 's', 't', 'r', 't', 'a', 'b', 0,                                 // 93
 }
 
 // Writes one ELF64 Elf64_Rela relocation entry (24 bytes) at byte offset `at`.
@@ -862,6 +912,7 @@ file_object :: proc(workspace: compiler.Workspace, entry: string = "") -> []u8 {
 
 	rodata_size := data_start - rodata_start
 	data_size := len(image) - data_start
+	data_is_bss := data_size > 0 && data_initialized_size(image, data_start, rebases) == 0
 
 	rela_text_count := code_ref_count + foreign_total + (1 if has_entry else 0)
 	rela_rodata_count := 0
@@ -1051,16 +1102,20 @@ file_object :: proc(workspace: compiler.Workspace, entry: string = "") -> []u8 {
 
 	data_offset := 0
 	if data_shndx > 0 {
-		data_offset = align_up(cursor, 16)
-		sections[data_shndx] = Object_Section{name_offset = 15, kind = SHT_PROGBITS, flags = SHF_ALLOC | SHF_WRITE, offset = data_offset, size = data_size, align = 16}
-		cursor = data_offset + data_size
+		if data_is_bss {
+			sections[data_shndx] = Object_Section{name_offset = 21, kind = SHT_NOBITS, flags = SHF_ALLOC | SHF_WRITE, offset = cursor, size = data_size, align = 16}
+		} else {
+			data_offset = align_up(cursor, 16)
+			sections[data_shndx] = Object_Section{name_offset = 15, kind = SHT_PROGBITS, flags = SHF_ALLOC | SHF_WRITE, offset = data_offset, size = data_size, align = 16}
+			cursor = data_offset + data_size
+		}
 	}
 
 	rela_text_offset := 0
 	if rela_text_shndx > 0 {
 		rela_text_offset = align_up(cursor, 8)
 		rela_text_size := rela_text_count * 24
-		sections[rela_text_shndx] = Object_Section{name_offset = 21, kind = SHT_RELA, flags = SHF_INFO_LINK, offset = rela_text_offset, size = rela_text_size, link = symtab_shndx, info = text_shndx, align = 8, entsize = 24}
+		sections[rela_text_shndx] = Object_Section{name_offset = 26, kind = SHT_RELA, flags = SHF_INFO_LINK, offset = rela_text_offset, size = rela_text_size, link = symtab_shndx, info = text_shndx, align = 8, entsize = 24}
 		cursor = rela_text_offset + rela_text_size
 	}
 
@@ -1068,7 +1123,7 @@ file_object :: proc(workspace: compiler.Workspace, entry: string = "") -> []u8 {
 	if rela_rodata_shndx > 0 {
 		rela_rodata_offset = align_up(cursor, 8)
 		rela_rodata_size := rela_rodata_count * 24
-		sections[rela_rodata_shndx] = Object_Section{name_offset = 32, kind = SHT_RELA, flags = SHF_INFO_LINK, offset = rela_rodata_offset, size = rela_rodata_size, link = symtab_shndx, info = rodata_shndx, align = 8, entsize = 24}
+		sections[rela_rodata_shndx] = Object_Section{name_offset = 37, kind = SHT_RELA, flags = SHF_INFO_LINK, offset = rela_rodata_offset, size = rela_rodata_size, link = symtab_shndx, info = rodata_shndx, align = 8, entsize = 24}
 		cursor = rela_rodata_offset + rela_rodata_size
 	}
 
@@ -1076,23 +1131,23 @@ file_object :: proc(workspace: compiler.Workspace, entry: string = "") -> []u8 {
 	if rela_data_shndx > 0 {
 		rela_data_offset = align_up(cursor, 8)
 		rela_data_size := rela_data_count * 24
-		sections[rela_data_shndx] = Object_Section{name_offset = 45, kind = SHT_RELA, flags = SHF_INFO_LINK, offset = rela_data_offset, size = rela_data_size, link = symtab_shndx, info = data_shndx, align = 8, entsize = 24}
+		sections[rela_data_shndx] = Object_Section{name_offset = 50, kind = SHT_RELA, flags = SHF_INFO_LINK, offset = rela_data_offset, size = rela_data_size, link = symtab_shndx, info = data_shndx, align = 8, entsize = 24}
 		cursor = rela_data_offset + rela_data_size
 	}
 
-	sections[gnu_stack_shndx] = Object_Section{name_offset = 56, kind = SHT_PROGBITS, flags = 0, offset = cursor, size = 0, align = 1}
+	sections[gnu_stack_shndx] = Object_Section{name_offset = 61, kind = SHT_PROGBITS, flags = 0, offset = cursor, size = 0, align = 1}
 
 	symtab_offset := align_up(cursor, 8)
 	symtab_size := sym_count * 24
-	sections[symtab_shndx] = Object_Section{name_offset = 72, kind = SHT_SYMTAB, flags = 0, offset = symtab_offset, size = symtab_size, link = strtab_shndx, info = first_global_sym, align = 8, entsize = 24}
+	sections[symtab_shndx] = Object_Section{name_offset = 77, kind = SHT_SYMTAB, flags = 0, offset = symtab_offset, size = symtab_size, link = strtab_shndx, info = first_global_sym, align = 8, entsize = 24}
 	cursor = symtab_offset + symtab_size
 
 	strtab_offset := cursor
-	sections[strtab_shndx] = Object_Section{name_offset = 80, kind = SHT_STRTAB, flags = 0, offset = strtab_offset, size = strtab_size, align = 1}
+	sections[strtab_shndx] = Object_Section{name_offset = 85, kind = SHT_STRTAB, flags = 0, offset = strtab_offset, size = strtab_size, align = 1}
 	cursor = strtab_offset + strtab_size
 
 	shstrtab_offset := cursor
-	sections[shstrtab_shndx] = Object_Section{name_offset = 88, kind = SHT_STRTAB, flags = 0, offset = shstrtab_offset, size = len(shstrtab), align = 1}
+	sections[shstrtab_shndx] = Object_Section{name_offset = 93, kind = SHT_STRTAB, flags = 0, offset = shstrtab_offset, size = len(shstrtab), align = 1}
 	cursor = shstrtab_offset + len(shstrtab)
 
 	section_headers_offset := align_up(cursor, 8)
@@ -1101,10 +1156,10 @@ file_object :: proc(workspace: compiler.Workspace, entry: string = "") -> []u8 {
 	if ok {
 		result = compiler.bytes_new(total_size)
 
-		// Copy `.text`, `.rodata`, and `.data`.
+		// Copy `.text`, `.rodata`, and initialized `.data`.
 		if text_base_size > 0 do copy(result[text_offset:text_offset + text_base_size], image[0:text_base_size])
 		if rodata_shndx > 0 do copy(result[rodata_offset:rodata_offset + rodata_size], image[rodata_start:data_start])
-		if data_shndx > 0 do copy(result[data_offset:data_offset + data_size], image[data_start:len(image)])
+		if data_shndx > 0 && !data_is_bss do copy(result[data_offset:data_offset + data_size], image[data_start:len(image)])
 
 		// Emit `.rela.text` entries and patch `.text`.
 		rela_text_cursor := rela_text_offset

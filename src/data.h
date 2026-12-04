@@ -44,6 +44,10 @@ u64 data_reserve(Program *program, Section section, u64 size, u32 align);
 // The offset of a variable of the file in data, or of a constant in memory
 // in rodata: its bytes are placed at its first use.
 u64 data_global(Program *program, u32 entity);
+// Reports whether a writable global variable is purely zero-initialized with
+// no non-zero bytes and no data relocations, so generate() can pack it at the
+// tail of .data for .bss elision.
+bool data_global_is_zero(Program *program, u32 entity);
 // The offset in rodata of the bytes of a constant of the kind CONSTANT_BYTES.
 u64 data_bytes(Program *program, u32 constant, u32 align);
 // The default context, in rodata, from the defaults of #add_context.

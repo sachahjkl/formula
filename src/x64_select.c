@@ -2829,7 +2829,9 @@ bool generate(Arena *arena, Program *program) {
             }
         }
 
-        // Place live globals in ascending entity order for deterministic layout.
+        // Place live globals in deterministic ascending entity order partitioned
+        // into two passes: rodata and initialized/pointer writable globals first,
+        // then zero-initialized writable globals at the tail of .data (.bss).
         if (g_tail > 0) {
             for (u32 i = 1; i < g_tail; i++) {
                 u32 key = glob_queue[i];
@@ -2840,7 +2842,12 @@ bool generate(Arena *arena, Program *program) {
                 }
                 glob_queue[j] = key;
             }
-            for (u32 i = 0; i < g_tail; i++) data_global(program, glob_queue[i]);
+            for (u32 i = 0; i < g_tail; i++) {
+                if (!data_global_is_zero(program, glob_queue[i])) data_global(program, glob_queue[i]);
+            }
+            for (u32 i = 0; i < g_tail; i++) {
+                if (data_global_is_zero(program, glob_queue[i])) data_global(program, glob_queue[i]);
+            }
         }
 
         bool all_kept = q_tail + import_count == proc_count;

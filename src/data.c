@@ -215,6 +215,109 @@ void data_write(Program *program, Section section, u64 offset, u32 type, u32 nod
     }
 }
 
+static bool data_node_is_zero(Program *program, u32 type, u32 node) {
+    Source *s = &program->source;
+    Types *types = &program->types;
+    Constants *k = &program->constants;
+    bool result = true;
+    node = constant_value(program, node);
+    u32 named = node != 0 && node_names_entity(program, node) ? program->node_entities[node] : 0xFFFFFFFFu;
+    Entity_Kind named_kind = named != 0xFFFFFFFFu ? (Entity_Kind)program->entities.kinds[named] : ENTITY_NONE;
+    if (node == 0 || named_kind == ENTITY_NIL || program->node_types[node] == TYPE_UNTYPED_NIL) {
+        result = true;
+    } else if (named_kind == ENTITY_PROCEDURE) {
+        result = false;
+    } else if (s->node_kinds[node] == NODE_PROCEDURE) {
+        for (u32 p = 0; p < program->procedure_count; p++) {
+            if (program->procedure_nodes[p] == node) result = false;
+        }
+    } else if (program->node_modes[node] == MODE_CONSTANT) {
+        u32 constant = program->node_constants[node];
+        if (k->kinds[constant] == CONSTANT_BYTES) {
+            Text bytes = k->strings[constant];
+            for (u64 b = 0; b < bytes.count; b++) {
+                if (bytes.bytes[b] != 0) {
+                    result = false;
+                    break;
+                }
+            }
+        } else if (k->kinds[constant] == CONSTANT_STRING) {
+            // Even an empty string literal emits a data_pointer rebase to rodata.
+            result = false;
+        } else if (k->kinds[constant] == CONSTANT_FLOAT) {
+            double value = k->floats[constant];
+            if (types->sizes[type] == 4) {
+                float narrow = (float)value;
+                u32 bits = 0;
+                memcpy(&bits, &narrow, 4);
+                result = bits == 0;
+            } else {
+                u64 bits = 0;
+                memcpy(&bits, &value, 8);
+                result = bits == 0;
+            }
+        } else {
+            Int128 value = k->integers[constant];
+            u64 size = types->sizes[type];
+            for (u64 b = 0; b < size && b < 16; b++) {
+                u8 byte = (u8)(b < 8 ? value.low >> (8 * b) : value.high >> (8 * (b - 8)));
+                if (byte != 0) {
+                    result = false;
+                    break;
+                }
+            }
+        }
+    } else if (s->node_kinds[node] == NODE_COMPOUND && types->kinds[type] == KIND_SLICE) {
+        u32 elements = s->node_b[node];
+        u64 length = 0;
+        u64 next = 0;
+        for (u32 i = 0; i < list_count(s, elements); i++) {
+            u32 item = list_items(s, elements)[i];
+            if (s->node_kinds[item] == NODE_FIELD_VALUE) next = k->integers[program->node_constants[s->node_a[item]]].low;
+            next++;
+            if (next > length) length = next;
+        }
+        // Any non-empty slice literal writes a backing array pointer and length.
+        result = length == 0;
+    } else if (s->node_kinds[node] == NODE_COMPOUND) {
+        u32 elements = s->node_b[node];
+        for (u32 i = 0; i < list_count(s, elements); i++) {
+            u32 item = list_items(s, elements)[i];
+            bool is_named = s->node_kinds[item] == NODE_FIELD_VALUE;
+            u32 value = is_named ? s->node_b[item] : item;
+            u32 child_type = types->elements[type];
+            if (types->kinds[type] == KIND_STRUCT) {
+                u32 field = is_named ? program->node_entities[item] : types->field_firsts[type] + i;
+                child_type = types->field_types[field];
+            }
+            if (!data_node_is_zero(program, child_type, value)) {
+                result = false;
+                break;
+            }
+        }
+    }
+    return result;
+}
+
+bool data_global_is_zero(Program *program, u32 entity) {
+    Source *s = &program->source;
+    Entities *e = &program->entities;
+    bool result = false;
+    bool is_rodata = e->kinds[entity] == ENTITY_CONSTANT || (e->flags[entity] & ENTITY_RODATA) != 0;
+    if (!is_rodata) {
+        u32 declaration = e->nodes[entity];
+        u32 values = record_field(s, s->node_a[declaration], 3);
+        u32 index = e->value_indexes[entity];
+        u32 value = index < list_count(s, values) ? list_items(s, values)[index] : 0;
+        if (value == 0 || s->node_kinds[value] == NODE_UNDEFINED) {
+            result = true;
+        } else {
+            result = data_node_is_zero(program, e->types[entity], value);
+        }
+    }
+    return result;
+}
+
 u64 data_global(Program *program, u32 entity) {
     Source *s = &program->source;
     Types *types = &program->types;
