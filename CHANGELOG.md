@@ -6,6 +6,20 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-04
+
+### Added
+
+- **Typed compile-time `@(...)` notes and `base:compiler` introspection**: Attach any compile-time constant Formula struct, expression, or zero-sized marker type via `@(...)` to top-level declarations, struct fields, enum variants, and procedure parameters, and query typed note values, fields, variants, and source spans from `#run` and `#insert` with zero runtime overhead (`compiler.type_field_note`, `compiler.type_note`, `compiler.enum_variant_note`, `compiler.type_source_span`, plus `json.Field` and `json.Skip`).
+- **First-class compile-time `Scope`, `#scope_caller`, and `#expand` macros**: Hygienic inline `#expand` procedures now support explicit compile-time-only `Scope` parameters defaulted to `#scope_caller`, composable multi-level scope forwarding, upward (`c.name`) and exact-scope (`c.#local.name`) lookup for reads/writes/address-of, caller-block `defer` attachment, value-returning and polymorphic `#expand` macros, and full execution in debug, `--release`, and `#run`.
+- **Windows x86-64 COFF `.obj` emission (`formula:pe`)**: Added `pe.file_object` and `pe.write_object` to emit deterministic Microsoft PE/COFF x86-64 relocatable object files with `.text`/`.rdata`/`.data` sections, `IMAGE_REL_AMD64_ADDR64` and `IMAGE_REL_AMD64_REL32` relocations, COFF symbol and long-name string tables, and optional Win64 entry wrappers verified with `llvm-objdump` and `lld-link`.
+- **User-defined calling conventions (`formula:abi`, `proc #abi(Descriptor)`) and C variadic calls (`#c_vararg`)**: Added `formula:abi` with predefined descriptors (`Formula`, `Contextless`, `SysV`, `Win64`, `C`, `Preserve_All`, `Naked`, `Interrupt`, `Syscall`), structural ABI identity for procedure types, full x86-64 codegen for custom register lists, preserved GPR/XMM sets, and `iretq`/`sysretq`/naked exits, plus `#c_vararg` / `...` calls following SysV (`al = xmm_count`, `f32 -> f64`) and Win64 (shadow register mirroring) rules.
+
+### Changed
+
+- **Pure-Formula `--release` SROA, XMM allocation, and SSE2 lowering**: Added sound Scalar Replacement of Aggregates (non-escaping local structs up to 16 scalar leaves and local slices), Tier 0 XMM register allocation, direct SSE2 scalar float and `#simd` lowering (gated on `!no_simd`), rotate idiom recognition, and element-address GVN/LICM in `src/codegen/`, delivering a 3.17x geometric-mean speedup across 8 `bench/` workloads (0.84x–2.39x of `clang -O2`, 8/8 exact checksum parity) while keeping `stage2 == stage3` and `stage3_release == stage4_release` byte-exact.
+- **Formula documentation, guide, `SKILL.md`, and reference site refresh**: Updated the guide, `SKILL.md`, `README.md`, notes, and reference generator to document typed `@(...)` notes, first-class `Scope` / `#scope_caller` / `#expand`, `formula:abi` + `proc #abi(Descriptor)`, `#c_vararg`, COFF `.obj` emission, and all 5 `base:` + 51 `formula:` modules in direct, factual prose with zero broken links.
+
 ## [0.4.3] - 2026-12-04
 
 ### Changed
