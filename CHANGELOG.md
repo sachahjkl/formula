@@ -6,6 +6,16 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-04
+
+### Removed
+
+- **Retired `tools/translate` and Odin compiler dependency**: Removed `tools/translate/main.odin`, the `sachahjkl/Odin` compiler from `flake.nix` and the dev shell, and the `formula_fm translate` subcommand. Formula now pins zero-Odin Modus (`e65c59be88a71bd4d16db7741668796a3b4d858a`) and stages native `.fm` Modus sources directly in `formula_fm modus_stage` and `formula_fm modus_tests` with zero Odin tools or compiler dependencies.
+
+### Fixed
+
+- **Self-hosted compiler compatibility and code generation**: The pure-Formula compiler now supports `--out <dir>`, `formula code <target>`, `#run` workspace builds with standard library imports, `&&=` and `||=` with short-circuit evaluation, comma-separated `where` clauses on polymorphic types, diverging `-> !` signatures, untyped `size_of` and `align_of` results, same-file `@(private = "file")` types, nested procedure scopes, variadic `proc "contextless"` calls, large `switch` case lists, `continue` inside `switch`, by-reference `for &elem` mutations in `--release` mode, and indexed assignment live ranges across calls in `--release` mode.
+
 ## [0.4.0] - 2026-12-04
 
 ### Added

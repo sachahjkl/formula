@@ -1,3 +1,0 @@
-type: Fixed
-
-**Self-hosted compiler compatibility and code generation**: The pure-Formula compiler now supports `--out <dir>`, `formula code <target>`, `#run` workspace builds with standard library imports, `&&=` and `||=` with short-circuit evaluation, comma-separated `where` clauses on polymorphic types, diverging `-> !` signatures, untyped `size_of` and `align_of` results, same-file `@(private = "file")` types, nested procedure scopes, variadic `proc "contextless"` calls, large `switch` case lists, `continue` inside `switch`, by-reference `for &elem` mutations in `--release` mode, and indexed assignment live ranges across calls in `--release` mode.
