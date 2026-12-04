@@ -84,6 +84,27 @@ Process :: struct {
 	running: bool,   // true while the process is active
 }
 
+// Portable operating-system error categories.
+Error :: enum i32 {
+	None = 0,
+	Not_Found,
+	Permission_Denied,
+	Already_Exists,
+	Invalid_Argument,
+	IO_Error,
+	Unsupported,
+}
+
+// Declarative child process launch description with optional standard stream redirections.
+Process_Desc :: struct {
+	working_dir: string,
+	command:     []string,
+	env:         []string,
+	stdin:       ^File,
+	stdout:      ^File,
+	stderr:      ^File,
+}
+
 USE_WINDOWS :: target.OS == .Windows || (compiler.HOST_OS == .Windows && target.OS == .Linux)
 USE_MODUS   :: target.OS == .Modus
 USE_LINUX   :: !USE_WINDOWS && !USE_MODUS && (target.OS == .Linux || compiler.HOST_OS == .Linux)
@@ -1173,6 +1194,29 @@ unset_env :: proc(key: string) -> bool {
 	}
 }
 
+@(private)
+linux_environ_scan :: proc "contextless" (raw: []u8, name: string) -> (value: string, found: bool) {
+	start := 0
+	for index in 0 ..< len(raw) {
+		if raw[index] == 0 {
+			if index > start {
+				entry := transmute(string)(raw[start:index])
+				if len(entry) > len(name) && strings.has_prefix(entry, name) && entry[len(name)] == '=' {
+					return entry[len(name) + 1:], true
+				}
+			}
+			start = index + 1
+		}
+	}
+	if start < len(raw) {
+		entry := transmute(string)(raw[start:])
+		if len(entry) > len(name) && strings.has_prefix(entry, name) && entry[len(name)] == '=' {
+			return entry[len(name) + 1:], true
+		}
+	}
+	return "", false
+}
+
 // Looks up environment variable name and returns its value allocated in arena.
 environment_get :: proc(arena: ^memory.Arena, name: string) -> (value: string, found: bool) {
 	if arena == nil || len(name) == 0 do return "", false
@@ -1197,28 +1241,124 @@ environment_get :: proc(arena: ^memory.Arena, name: string) -> (value: string, f
 		}
 		raw, read_ok := linux_read_streaming_file(arena, "/proc/self/environ")
 		if !read_ok || len(raw) == 0 do return "", false
-		start := 0
-		for index in 0 ..< len(raw) {
-			if raw[index] == 0 {
-				if index > start {
-					entry := transmute(string)(raw[start:index])
-					if len(entry) > len(name) && strings.has_prefix(entry, name) && entry[len(name)] == '=' {
-						return entry[len(name) + 1:], true
-					}
-				}
-				start = index + 1
-			}
-		}
-		if start < len(raw) {
-			entry := transmute(string)(raw[start:])
-			if len(entry) > len(name) && strings.has_prefix(entry, name) && entry[len(name)] == '=' {
-				return entry[len(name) + 1:], true
-			}
-		}
-		return "", false
+		return linux_environ_scan(raw, name)
 	} else {
 		return "", false
 	}
+}
+
+// Looks up environment variable key and returns its value allocated with allocator.
+// Handles arbitrary value sizes on Linux and Windows; returns empty and false on Modus.
+lookup_env :: proc(allocator: Allocator, key: string) -> (value: string, found: bool) {
+	if allocator.procedure == nil || len(key) == 0 do return "", false
+	when USE_WINDOWS {
+		key_stack: [2048]u8
+		key_heap: []u8
+		key_backing := key_stack[:]
+		key_needed := (len(key) + 4) * 4
+		if key_needed > len(key_stack) {
+			alloc_buf, alloc_ok := memory_allocate(key_needed)
+			if !alloc_ok do return "", false
+			key_heap = alloc_buf
+			key_backing = key_heap
+		}
+		defer {
+			if len(key_heap) > 0 do _ = memory_free(key_heap)
+		}
+		key_arena := memory.arena_make(key_backing)
+		wide_name, name_ok := utf8_to_utf16_alloc(&key_arena, key, false)
+		if !name_ok || len(wide_name) == 0 do return "", false
+		needed := windows.environment_variable_utf16(raw_data(wide_name), nil)
+		if needed == 0 {
+			if windows.last_error() == windows.ERROR_ENVVAR_NOT_FOUND do return "", false
+			return "", true
+		}
+		scratch_needed := (len(key) + 4) * 4 + (int(needed) + 2) * 8 + 256
+		val_stack: [4096]u8
+		val_heap: []u8
+		val_backing := val_stack[:]
+		if scratch_needed > len(val_stack) {
+			alloc_buf, alloc_ok := memory_allocate(scratch_needed)
+			if !alloc_ok do return "", false
+			val_heap = alloc_buf
+			val_backing = val_heap
+		}
+		defer {
+			if len(val_heap) > 0 do _ = memory_free(val_heap)
+		}
+		val_arena := memory.arena_make(val_backing)
+		got, got_found := environment_get(&val_arena, key)
+		if !got_found do return "", false
+		return strings.clone(allocator, got)
+	} else when USE_LINUX {
+		temp_alloc := heap_allocator()
+		ov_handled := false
+		ov_found := false
+		ov_copy := ""
+		linux_env_lock_acquire()
+		entries := collections.array_alloc_slice(&linux_env_overrides)
+		for entry in entries {
+			if entry.key == key {
+				ov_handled = true
+				if !entry.unset {
+					if len(entry.value) == 0 {
+						ov_found = true
+					} else {
+						cloned, clone_ok := strings.clone(temp_alloc, entry.value)
+						if clone_ok {
+							ov_copy = cloned
+							ov_found = true
+						}
+					}
+				}
+				break
+			}
+		}
+		linux_env_lock_release()
+		if ov_handled {
+			defer memory.allocator_free_string(temp_alloc, ov_copy)
+			if !ov_found do return "", false
+			return strings.clone(allocator, ov_copy)
+		}
+
+		c_path: [64]u8
+		if !utf8_path_to_cstring("/proc/self/environ", c_path[:]) do return "", false
+		descriptor := linux.file_open(&c_path[0], linux.O_RDONLY | linux.O_CLOEXEC, 0)
+		if descriptor < 0 do return "", false
+
+		raw := collections.array_alloc_make(temp_alloc, u8, 8192)
+		defer collections.array_alloc_destroy(&raw)
+
+		chunk: [8192]u8
+		for {
+			count := linux.read_bytes(i32(descriptor), chunk[:])
+			if count == linux.EINTR do continue
+			if count < 0 {
+				_ = linux.file_close(i32(descriptor))
+				return "", false
+			}
+			if count == 0 do break
+			if !collections.array_alloc_append_slice(&raw, chunk[:int(count)]) {
+				_ = linux.file_close(i32(descriptor))
+				return "", false
+			}
+		}
+		_ = linux.file_close(i32(descriptor))
+
+		got, got_found := linux_environ_scan(collections.array_alloc_slice(&raw), key)
+		if !got_found do return "", false
+		return strings.clone(allocator, got)
+	} else {
+		return "", false
+	}
+}
+
+// Looks up environment variable key and returns its value allocated with allocator,
+// or an empty string if unset or if allocation fails.
+get_env :: proc(allocator: Allocator, key: string) -> string {
+	value, found := lookup_env(allocator, key)
+	if !found do return ""
+	return value
 }
 
 // Returns all KEY=VALUE environment entries of the current process allocated with allocator.
