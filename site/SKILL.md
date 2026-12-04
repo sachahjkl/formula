@@ -1,76 +1,81 @@
 ---
 name: formula
-description: Write, compile, test, and build programs in the Formula programming language (low-level, data-oriented, Jai-style context, #run compile-time execution, and structural $T/interface polymorphism).
+description: Write, check, compile, test, and build programs in the Formula programming language (data-oriented types, read-only context, #run metaprogramming, @(...) typed notes, #expand macros with Scope, proc #abi(Descriptor), and direct ELF64/PE32+/COFF/Modus emission).
 ---
 
 # Formula Programming Language
 
-Formula is a low-level, data-oriented systems programming language close to base Odin with a Jai-style read-only `context`, `#run` compile-time execution, and programmable build workspaces. The compiler emits identical output bytes across its clang and chibicc builds, thread counts, and job schedules.
+Formula is a low-level, data-oriented systems programming language with explicit memory, a read-only `context`, `#run` compile-time execution, typed `@(...)` notes, hygienic `#expand` macros with `Scope`, data-driven calling conventions (`formula:abi`), and programmable build workspaces. The primary compiler lives in `src/` in pure Formula and reaches cryptographic self-hosting fixed points (`stage2 == stage3` in debug and `stage3_release == stage4_release` in `--release`).
 
 ## Quick Start
 
-Enter the Nix development shell on Linux (or an MSVC + `clang` shell on Windows), bootstrap the compiler and `formula_fm` project tool, and run a file in memory:
+Build the self-hosted `formula` compiler with Nix or use an installed release binary:
+
+```bash
+nix build .#default
+./result/bin/formula version
+./result/bin/formula check hello.fm
+./result/bin/formula run hello.fm
+./result/bin/formula test tests
+```
+
+For repository development inside `nix develop`, build and run the pure-Formula project tool (`./build/formula_fm`):
 
 ```bash
 nix develop
-mkdir -p build/clang
-clang -std=c11 -ffreestanding -fno-builtin -nostdinc -fno-stack-protector -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Ibootstrap -c -o build/clang/formula.o bootstrap/formula.c
-as -o build/clang/system_linux.o bootstrap/system_linux.s
-ld -static -nostdlib -e _start -o build/clang/formula build/clang/formula.o build/clang/system_linux.o
-./build/clang/formula --out build build tools/formula_fm/build.fm
-./build/formula_fm build
-./build/clang/formula run hello.fm
-```
-
-Run the full test suite (clang and chibicc byte equality, all `tests/*.fm`, modus translation, examples, self-hosting, docs, and site):
-
-```bash
 ./build/formula_fm test
 ./build/formula_fm test --release
 ```
 
 ## CLI Reference
 
-Global options go **before** the subcommand:
+### Self-Hosted Compiler (`formula`)
+
+Flags can appear before or after the subcommand:
 
 | Option | Purpose |
 |---|---|
-| `--release` | Enable optimising passes (inlining, SROA, GVN, LICM, SSE2/SLP vectorisation, tail-call elimination, `r11`/`rdx` register allocation). |
-| `--collection name=folder` | Bind `import "name:path"` to `folder`. Repeat for multiple collections. |
-| `--define NAME=value` | Define a compile-time constant read by `#config(NAME, default)`. |
-| `--out folder` | Output directory for `formula build`. |
-| `--impure` | Opt-in native W^X x86-64 execution for `#run` (allows host OS syscalls, foreign DLL imports, and live GUI tooling; pure builds forbid host I/O by default). |
-| `--threads N` | Worker thread count (`0` uses all processors). |
-| `--schedule-seed N` | Deterministically shuffle worker claims (for determinism verification). |
-| `--chunk-tokens N` | Token threshold for parallel file chunking. |
+| `--release`, `-O2` | Enable release optimizations (inlining, SROA, GVN, LICM, SSE2/SLP vectorization, tail-call elimination, register allocation). |
+| `--no-simd` | Disable implicit SIMD and XMM instructions (required for OS kernels). |
+| `--target linux\|windows\|modus` | Select the target OS (`--target=...` also accepted). |
+| `-o <path>`, `--out <path>` | Set the output executable path or the build output directory (`--out=...` also accepted). |
+| `--collection name=folder` | Bind `import "name:path"` to `folder` (`--collection=...` also accepted). Repeat for multiple collections. |
+| `--define NAME=value`, `-D NAME=value` | Define a compile-time constant read by `#config(NAME, default)`. Bare `-D NAME` sets `true`. |
+| `--private` | Include private declarations in `formula docs` output. |
+| `--` | Pass all remaining arguments directly to the executed program in `formula run`. |
 
 Subcommands:
 
 | Command | Action |
 |---|---|
-| `formula run <file> [proc] [int args...]` | Compile and execute `proc` (`main` by default) in memory with up to 6 integer arguments. |
-| `formula build [--impure] <file\|folder>` | Execute a build program (`build.fm` or a module folder) that uses `base:compiler` inside `#run`. Pass `--impure` for live host tooling such as `examples/visualiser`. |
-| `formula test <folder\|file>` | Run all `.fm` test files in `<folder>` or a single `.fm` file (checks `// run:`, `// code:`, `// release code:`, `// error:`). |
-| `formula code <file>` | Print generated x86-64 machine code per procedure in hexadecimal. |
-| `formula ir <file> [proc]` | Print SSA IR per procedure (debug or `--release`). |
-| `formula measure <file>` | Print per-phase compiler timings. |
-| `formula docs [--private] <path\|base:...>` | Emit compiler-backed JSON documentation facts for a module or built-in package. |
+| `formula check <root>` | Parse and typecheck a `.fm` file or module directory without emitting output. |
+| `formula run <file> [proc] [args...]` | Compile and execute `proc` (`main` by default). |
+| `formula build <root> [-o <path>] [--target ...]` | Compile an executable or Modus `.module`, or run a `build.fm` build program with top-level `#run`. |
+| `formula test <file\|dir>` | Run one `.fm` test file or every `.fm` test file in a directory (`// run:`, `// code:`, `// release code:`, `// error:`). |
+| `formula docs [--private] <target>` | Emit JSON API documentation for a module directory or `base:` package. |
 | `formula tokens <file>` | Emit lexer token spans and syntax classes as JSON. |
-| `formula version` / `--version` | Print compiler version (`formula 0.4.1`). |
+| `formula code <root>` | Print generated x86-64 machine code per procedure in hexadecimal. |
+| `formula ir <file> [proc]` | Print SSA IR per procedure (debug or `--release`). |
+| `formula measure <file>` | Print compile time per compiler phase. |
+| `formula version` / `--version` / `-V` | Print compiler version (`formula 0.4.3`). |
 
-Project automation tool (`./build/formula_fm <command>`, compiled from `tools/formula_fm/`):
+Note: the C11 bootstrap compiler (`bootstrap/formula.c`) additionally accepts `--impure` (opt-in native W^X x86-64 `#run` for host GUI tooling such as `examples/visualiser`), `--threads N`, `--schedule-seed N`, and `--chunk-tokens N`.
+
+### Project Tool (`./build/formula_fm <command>`)
+
+Compiled from `tools/formula_fm/`:
 
 - `check`: Validate `CHANGELOG.md`, `changelog.d/` fragments, and `ROADMAP.md`.
 - `build [--release] [--clang|--chibicc]`: Build `build/clang/formula` and `build/chibicc/formula`.
-- `test [--release]`: Run both compilers' tests, check byte equality, translate modus (when available), build examples, verify the three-stage + release + Modus v9 self-hosting bootstrap (`stage2 == stage3`), verify docs, and build the site.
-- `package`: Build the optimised release binary, stage a portable archive (`formula-<ver>-<os>-x64.tar.gz` / `.zip` + `.sha256`) bundling `library/` and `examples/`, and run a standalone extracted smoke test with `FORMULA_ROOT` unset.
-- `selfhost_test`: Run the three-stage + release + Modus v9 self-hosting bootstrap (`stage0 -> stage1 -> stage2 == stage3`) and verification test battery.
-- `modus_tests`: Translate freestanding Modus `*_test.odin` suites with `formula:testing` and execute 16 core Modus test packages across `clang`, `chibicc`, and `--release`.
-- `measure`: Generate the 1,000,000-line corpus and time every compiler phase.
+- `test [--release]`: Verify dual-compiler byte equality, all `tests/*.fm` files, Modus translation, examples, self-hosting fixed points, docs, and static site generation.
+- `package`: Build the release binary, stage portable `.tar.gz`/`.zip` archives with `library/` and `examples/`, and run an extracted smoke test.
+- `selfhost_test`: Verify the 3-stage + release + PE32+ + Modus v9 + `formula_fm_stage2` bootstrap chain.
+- `modus_tests`: Run freestanding Modus `@(test)` suites.
+- `measure`: Generate the 1,000,000-line corpus and time each phase.
 - `fuzz [--count N] [--seed S] [--sanitize]`: Run deterministic crash and differential fuzzing.
-- `site`: Build the static site into `build/site`.
-- `bench [--runs N] [name...]`: Benchmark release code in Formula.
-- `efi-run`: Run EFI examples in headless QEMU/OVMF (`nix develop .#efi`).
+- `site [root] [out_dir]`: Build the static site (honors `FORMULA_BIN`).
+- `bench [--runs N] [name...]`: Run Formula `--release` benchmarks.
+- `efi-run`: Boot EFI examples headless in QEMU/OVMF (`nix develop .#efi`).
 
 ## Language Syntax and Core Constructs
 
@@ -93,25 +98,25 @@ Imports bind directories or collections:
 
 - `import "sub"` — relative directory `sub` (bound as `sub`).
 - `import alias "sub"` — explicit local alias.
-- `import "base:intrinsics"` — built-in collection `base:`.
+- `import "base:intrinsics"` — built-in `base:` package.
 - `import "formula:elf"` — built-in `library/` collection `formula:`.
-- `#collection name "relative/path"` — declare a collection for the whole build.
+- `#collection name "relative/path"` — declare a collection for the build.
 
 ### Declarations and Types
 
 - `X :: expr` declares a compile-time constant, type, or procedure.
 - `x := expr` declares a mutable variable with inferred type.
 - `x: T` declares a zero-initialized mutable variable of type `T`.
-- Primitive types: `bool`, `u8`, `u16`, `u32`, `u64`, `u128`, `i8`, `i16`, `i32`, `i64`, `i128`, `int`, `uint`, `uintptr`, `f32`, `f64`, `string`, `rawptr`, `typeid`.
+- Primitive types: `bool`, `u8`, `u16`, `u32`, `u64`, `u128`, `i8`, `i16`, `i32`, `i64`, `i128`, `int`, `uint`, `uintptr`, `f32`, `f64`, `string`, `cstring`, `rawptr`, `typeid`, `any`.
 - SIMD vectors: `#simd[N]T` (16-byte SSE2 vectors such as `#simd[4]u32`, `#simd[4]f32`, `#simd[2]f64`).
 - Arrays and slices: fixed `[N]T`, length-inferred `[?]T{...}`, enumerated `[Enum]T`, slice `[]T`, slicing `a[lo:hi]`.
-- Pointers: single pointer `^T`, multi-pointer `[^]T` (supports indexing `p[i]`), `^volatile T`, and `[^]volatile T` (volatile accesses survive `--release`; stripping `volatile` requires an explicit `cast`).
-- Constructs over intrinsics: `Atomic(T)` prelude record (`.load`, `.store`, `.add`, `.sub`, `.and`, `.or`, `.xor`, `.exchange`, `.compare_exchange`, and atomic `=`/`+=`/`-=`/`&=`/`|=`/`~=`, `.Seq_Cst` by default), saturating (`+|`, `-|`, `*|`) and checked (`+?`, `-?`, `*?`, returning `(T, bool)` for `or_return`/`or_else`), `bit_set` `.first`/`.last`, `#secure x = {}` non-elidable zero store, bounds-checked endian `read(bytes, T)`/`write(bytes, value)` with `u16le`..`i64be`, vector comparisons/`select`/`reduce`/`min`/`max`/`bits`, and `for #simd` contract loops (`#reduce`, `#no_vectorize`).
+- Pointers: single pointer `^T`, multi-pointer `[^]T` (supports `p[i]`), `^volatile T`, `[^]volatile T` (stripping `volatile` requires an explicit cast).
+- Systems constructs: `Atomic(T)` prelude record, saturating (`+|`, `-|`, `*|`) and checked (`+?`, `-?`, `*?`, returning `(T, bool)`) operators, `bit_set` `.first`/`.last`, `#secure x = {}`, endian `read`/`write` (`u16le`..`i64be`), `for #simd` loops, and inline `asm(...)` procedures.
 - Structs, `using`, unions, enums, bit sets, distinct types:
-  - Named `struct` declarations have nominal identity; unnamed `struct { ... }` types share canonical structural identity.
+  - Named `struct` declarations are nominal. Unnamed `struct { ... }` types share structural identity.
   - `using field: Inner` promotes fields of `Inner` into the outer struct.
-  - `#packed` removes struct padding.
-  - `enum` (optional backing integer: `enum u8 { ... }`), `bit_set[Enum]`, `union { A, B }`, `distinct T`.
+  - `#packed`, `#align(N)`, and `#raw_union` control memory layout.
+  - `enum` (optional backing integer: `enum u8 { ... }`), `bit_set[Enum]`, `union { A, B }`, `union #no_nil { ... }`, `distinct T`.
 
 ### Procedures, Overloads, and Polymorphism
 
@@ -133,12 +138,6 @@ Slice_Like :: struct($E: typeid) {
 	len:  int,
 }
 
-My_Buf :: struct {
-	data: [^]int,
-	len:  int,
-	cap:  int,
-}
-
 sum_xy :: proc(p: $T/interface Has_XY) -> i32 {
 	return p.x + p.y
 }
@@ -150,100 +149,183 @@ first_elem :: proc(s: $T/interface Slice_Like($E)) -> E {
 double_i32 :: proc(x: i32) -> i32 { return x * 2 }
 double_int :: proc(x: int) -> int { return x * 2 }
 double :: proc{double_i32, double_int}
-
-main :: proc() -> int {
-	p := Point3{Has_XY{3, 4}, 5}
-	assert(sum_xy(p) == 7)
-	nums := [3]int{10, 20, 30}
-	buf := My_Buf{&nums[0], 3, 3}
-	assert(first_elem(buf) == 10)
-	assert(double(i32(6)) == 12)
-	assert(double(int(21)) == 42)
-	return 0
-}
 ```
 
 - Multiple return values and named returns: `divide :: proc(a, b: int) -> (q: int, ok: bool)`.
-- Calling conventions: default `"formula"`, `"c"`, `"contextless"`, `"win64"`.
-- Attributes: `@(force_inline)`, `@(force_no_inline)`, `@(private)`, or custom `@(tag)` queried by build programs via `compiler.declaration_attribute`.
-- Polymorphism: `$T` type parameters, `struct($T: typeid)`, `where` constraints, and `$T/interface S` structural interface matching (including fields reachable through `using` and polymorphic interface templates like `$T/interface Slice_Like($E)`).
-- Procedure overload sets: `name :: proc{a, b}` dispatches by argument types, `where`, and `$T/interface` satisfaction.
+- Polymorphism: `$T` type parameters, `struct($T: typeid)`, `where` clauses, and `$T/interface S` structural matching (including fields reachable through `using` and polymorphic templates such as `$T/interface Slice_Like($E)`).
+- Procedure groups: `name :: proc{a, b}` dispatches by argument types, `where`, and `$T/interface` satisfaction.
+- Directives and built-in attributes: `#force_inline`, `#force_no_inline`, `@(private)`, `@(test)`, `@(cold)`.
 
 ### Control Flow
 
 - `if cond { ... } else { ... }`, single-statement `if cond do stmt`.
 - Ternary expressions: `a if cond else b` and `cond ? a : b`.
 - `for i in 0..<n`, `for i in 0..=n`, `for val, idx in slice`, `for cond { ... }`, `for { ... }`.
-- `switch x { case A: ... case B, C: ... case: ... }` — no implicit fallthrough.
+- `switch x { case A: ... case B, C: ... case: ... }` with no implicit fallthrough.
 - `defer stmt` runs on scope exit in reverse order.
-- `v := fallible() or_return` returns early when the trailing `bool` or error result indicates failure.
-- `#no_bounds_check` disables slice/array bounds checks for one statement or block.
+- `v := fallible() or_return` (plus `or_else`, `or_break`, `or_continue`).
+- `#no_bounds_check` disables bounds checks for one statement or block.
 
-### Implicit Context and Compile-Time Execution
+### Implicit Context and `#run`
 
-```formula
-module ctx_run_demo
-
-#add_context scale: int = 1
-
-scaled :: proc(x: int) -> int { return x * context.scale }
-
-compute_sum :: proc(n: int) -> int {
-	total := 0
-	for i in 0..<n do total += i * i
-	return total
-}
-
-SUM4 :: #run compute_sum(4)
-#assert(SUM4 == 14)
-
-main :: proc() -> int {
-	a := scaled(5)
-	b := 0
-	push_context(scale = 4) {
-		b = scaled(5)
-	}
-	assert(a == 5 && b == 20 && SUM4 == 14)
-	return 0
-}
-```
-
-- `context` is read-only inside procedures and passed in `r15` only through call graphs that read it.
-- `#run expr` evaluates Formula code at compile time.
-- `#insert` splices generated code or `#code` blocks at compile time.
+- `#add_context field: T = default` extends `Context`.
+- `context` is read-only inside procedures. Change it for a lexical block with `push_context(field = value) { ... }`.
+- The compiler passes `context` in `r15` only through call subgraphs that read it.
+- `#run expr` evaluates pure Formula code at compile time.
+- `#insert` splices a compile-time `string` or `Code` (`#code { ... }`) value.
 - `#load("path")` embeds file bytes at compile time.
 - `#assert(cond)` checks a compile-time invariant.
 - `#config(NAME, default)` reads `--define NAME=value`.
 
-## Build Programs (`build.fm`)
+### Typed Compile-Time Notes (`@(...)`) and `base:compiler` Introspection
 
-Formula builds executables and images through ordinary Formula programs run with `formula build build.fm`:
+Attach any compile-time constant Formula value via `@(...)` to top-level declarations (`struct`, `enum`, `union`, `distinct`, `proc`, `const`, `var`), struct fields, enum variants, or procedure parameters. Zero-sized marker structs accept shorthand `@(json.Skip)` instead of `@(json.Skip{})`. Multiple notes stack on separate lines or in one comma-separated `@(json.Skip, Ui_Hidden)`.
+
+```formula
+module notes_demo
+
+import "base:compiler"
+import "formula:json"
+
+Doc :: struct { summary: string }
+
+@(Doc{summary = "Editor preferences"})
+Editor_Prefs :: struct {
+	@(json.Field{name = "font_size", omit_empty = true})
+	font_size: f32,
+
+	@(json.Skip)
+	dirty_generation: u64,
+}
+
+verify :: proc() -> int {
+	doc, ok := compiler.type_note(Editor_Prefs, Doc)
+	assert(ok && doc.summary == "Editor preferences")
+	f, fok := compiler.type_field_note(Editor_Prefs, 0, json.Field)
+	assert(fok && f.name == "font_size" && f.omit_empty)
+	assert(compiler.type_field_has_note(Editor_Prefs, 1, json.Skip))
+	file, start, end := compiler.type_source_span(Editor_Prefs)
+	assert(len(file) > 0 && end > start)
+	return 1
+}
+
+#assert(#run verify() == 1)
+```
+
+Key `base:compiler` introspection calls (usable with concrete types, `$T: typeid`, or `typeid_of(type_of(fn))` for procedure parameters):
+
+- Type metadata: `compiler.type_name(T)`, `compiler.type_note_count(T)`, `compiler.type_has_note(T, Note_Type)`, `compiler.type_note(T, Note_Type) -> (Note_Type, bool)`, `compiler.type_source_span(T) -> (file, start, end)`.
+- Struct fields / proc params: `compiler.type_field_count(T)`, `compiler.type_field_name(T, i)`, `compiler.type_field_type(T, i)`, `compiler.type_field_type_name(T, i)`, `compiler.type_field_note_count(T, i)`, `compiler.type_field_has_note(T, i, Note_Type)`, `compiler.type_field_note(T, i, Note_Type) -> (Note_Type, bool)`.
+- Enum variants: `compiler.enum_variant_count(E)`, `compiler.enum_variant_name(E, i)`, `compiler.enum_variant_value(E, i)`, `compiler.enum_variant_note_count(E, i)`, `compiler.enum_variant_has_note(E, i, Note_Type)`, `compiler.enum_variant_note(E, i, Note_Type) -> (Note_Type, bool)`.
+- Workspace declarations: `compiler.declaration_note_count(w, i)`, `compiler.declaration_source_span(w, i) -> (file, start, end)`.
+
+Notes use their `typeid` as namespace and emit zero bytes into `.rodata` unless explicitly materialized into runtime data.
+
+### Compile-Time `Scope`, `#scope_caller`, and `#expand` Macros
+
+Procedures marked `#expand` (postfix `proc(...) #expand` or prefix `#expand proc(...)`) expand inline at the call site with full hygiene by default. Macro locals never shadow or mutate caller variables. To access caller bindings, take a compile-time `Scope` parameter defaulted to `#scope_caller`:
+
+```formula
+module scope_demo
+
+MODULE_BIAS :: 100
+
+alpha :: proc(c1 := #scope_caller) #expand {
+	value := 19
+	beta(c1)
+}
+
+beta :: proc(c1: Scope, c2 := #scope_caller) #expand {
+	c1.result = c1.value + c2.value
+}
+
+read_scopes :: proc(c := #scope_caller) -> int #expand {
+	p := &c.#local.inner_val
+	p^ += 1
+	return c.outer_val + c.#local.inner_val + c.MODULE_BIAS
+}
+
+scoped_bump :: proc(c := #scope_caller) #expand {
+	tag := 9
+	c.log = c.log * 10 + 1
+	defer { c.log = c.log * 10 + tag }
+}
+```
+
+Rules:
+
+- `Scope` is compile-time-only; storing it in a runtime struct or returning it from a runtime procedure is a compile error.
+- `c.name` resolves upward from scope `c` through enclosing blocks and module declarations.
+- `c.#local.name` checks only scope `c` itself and errors if `name` is absent from that exact block.
+- `defer` inside `#expand` attaches to the caller's enclosing block (LIFO order relative to caller `defer` statements).
+- `#expand` supports polymorphic `$T` parameters, value-returning `return` statements, and multi-level scope forwarding (`c1: Scope` passed to nested `#expand` calls).
+
+### Data-Driven Calling Conventions (`formula:abi`, `proc #abi(Descriptor)`)
+
+Calling conventions are compile-time `abi.Descriptor` constants in `formula:abi`:
+
+- Predefined descriptors: `abi.Formula`, `abi.Contextless`, `abi.C`, `abi.SysV`, `abi.Win64`, `abi.Preserve_All`, `abi.Naked`, `abi.Interrupt`, `abi.Syscall`.
+- Structural procedure type identity: two procedure types with equal canonical `abi.Descriptor` fields have the same `typeid`. `proc "win64" (u64) -> u64` and `proc #abi(abi.Win64) (u64) -> u64` are identical types.
+- Custom conventions define a compile-time `abi.Descriptor` constant specifying `architecture`, `integer_arguments`, `float_arguments`, `slot_pairing` (`.Independent` or `.Shared`), `integer_returns`, `float_returns`, `preserved_registers` (`abi.Register_Set`), `shadow_space`, `stack_alignment`, `aggregate_rule`, `indirect_return_mode`, `indirect_return_register`, `indirect_return_in_return_register`, `context_mode`, `variadic_arguments_rule`, and `return_kind` (`.Return`, `.Interrupt_Return`, `.Syscall_Return`, `.Naked`).
+
+```formula
+import "formula:abi"
+
+cold_path :: #force_no_inline proc #abi(abi.Preserve_All) (x: u64, y: u64) -> u64 {
+	return x + y
+}
+
+#assert(typeid_of(proc "win64" (u64) -> u64) == typeid_of(proc #abi(abi.Win64) (u64) -> u64))
+```
+
+### C FFI and `#c_vararg`
+
+Declare external symbols in `foreign _ { ... }` or `foreign lib_alias { ... }` (with `foreign import lib_alias "libname.so"`):
+
+```formula
+foreign import libc "libc.so.6"
+
+foreign libc {
+	printf :: proc "c" (fmt: cstring, #c_vararg args: ..any) -> i32 ---
+}
+```
+
+- All `#c_vararg` parameter forms (`#c_vararg args: ..any`, `args: ..#c_vararg any`, `args: #c_vararg ..any`, and `...` shorthand) produce the same canonical procedure type.
+- The backend automatically promotes `f32` to `f64` in C variadic calls, sets `al = xmm_count` on SysV AMD64, and mirrors XMM arguments into paired integer registers on Win64.
+
+## Build Programs (`build.fm`) and Output Formats
+
+Formula builds executables, objects, and OS modules through Formula programs run with `formula build build.fm`:
 
 1. Create a workspace: `w := compiler.workspace_create()`.
-2. Either compile directly with `compiler.workspace_compile(w, "program.fm")`, or drive compilation interactively with `compiler.workspace_begin(w, "program.fm")` and a `compiler.message_next(w)` loop (inspecting `.Typechecked`, `.Phase`, `.Complete`, and injecting code with `compiler.code_add(w, text)`).
-3. Emit a target artifact:
-   - **Linux ELF executable**: `elf.write(w, "main", "out")` (`formula:elf`).
-   - **Windows PE32+ executable / UEFI application**: `pe.write_windows(w, "entry", pe.SUBSYSTEM_WINDOWS_CUI, imports[:], nil, "app.exe")` (with `formula:windows` Win32 `.idata` DLL imports and zero external linker) or `pe.write(w, "efi_main", bindings[:], "out.efi")` (`formula:pe`).
-   - **Modus `.module` image**: `module_image.write(w, "entry", "Description.")` (`formula:module_image`) and optional host Linux ELF wrapper via `elf_wrapper.write(w, file, "out")` (`formula:elf_wrapper`, which binds `formula:linux` Linux syscall imports and emits ELF `.symtab`/`.strtab` symbols).
+2. Compile directly with `compiler.workspace_compile(w, "program.fm")`, or run an interactive message loop with `compiler.workspace_begin(w, "program.fm")`, `compiler.message_next(w)` (`.Typechecked`, `.Phase`, `.Complete`), and `compiler.code_add(w, text)`.
+3. Emit the target binary with no external assembler or linker:
+   - **Linux static ELF64**: `elf.write(w, "main", "out")` (`formula:elf`).
+   - **Linux dynamic ELF64**: `elf.write_dynamic(w, "main", "out", libs[:], interpreter, rpath)` (`formula:elf`, `procedures = nil` auto-discovers referenced foreign symbols).
+   - **Linux relocatable ELF64 object (`.o`)**: `elf.write_object(w, "out.o", "main")` (omit `entry` or pass `""` for library mode).
+   - **Windows PE32+ executable (`.exe`)**: `pe.write_windows(w, "main", pe.SUBSYSTEM_WINDOWS_CUI, imports[:], nil, "app.exe")` (`formula:pe` + `formula:windows`).
+   - **Windows relocatable COFF object (`.obj`)**: `pe.write_object(w, "app.obj", "main")` (or `pe.file_object(w, entry)`; omit `entry` for library mode, linkable with `lld-link` or MSVC `link.exe`).
+   - **UEFI PE32+ application (`.efi`)**: `pe.write(w, "efi_main", bindings[:], "out.efi")` (`formula:pe`).
+   - **Modus `.module` image**: `module_image.write(w, "entry", "Description.")` (`formula:module_image`) and optional host Linux wrapper `elf_wrapper.write(w, file, "out")` (`formula:elf_wrapper`).
 
 ## Rules and Common Pitfalls
 
 - **Bitwise NOT on untyped constants**: `~3` is rejected because untyped constants have no width. Write `~int(3)` or `~u32(3)`.
-- **No implicit narrowing or mixed-sign conversions**: use explicit casts (`int(x)`, `u32(x)`, `f64(x)`) or `transmute(T)x` for same-size reinterpretation.
+- **Explicit conversions**: no implicit narrowing or mixed-sign conversions. Use `int(x)`, `u32(x)`, `f64(x)`, or `transmute(T)x`.
 - **Zero-initialization**: uninitialized variables `x: T` start at all-zero bytes.
 - **Read-only `context`**: never assign `context.field = v`; open a `push_context(field = v) { ... }` block.
 - **Explicit errors**: procedures return `(value, ok)` or `(value, err)` and propagate with `or_return`. There are no exceptions.
-- **Memory**: no hidden runtime GC or implicit heap allocations. Use stack buffers, slices, or explicit arenas.
+- **Memory**: no hidden GC or implicit heap allocations. Use stack buffers, slices, or explicit arenas (`formula:memory`).
 - **Bounds checks**: array and slice indexing traps on out-of-bounds access unless wrapped in `#no_bounds_check`.
-- **Naming**: use complete, descriptive English words in Formula-authored procedures, parameters, fields, and locals (`descriptor`, `buffer`, `timestamp`, `memory`, `monotonic_nanoseconds`) instead of terse abbreviations (`fd`, `buf`, `ts`, `mem`, `ns`); keep canonical foreign ABI names only inside dedicated binding modules such as `formula:linux`.
-- **Compiler test files (`formula test`)**: place assertions in top-level comments:
-  - `// run: proc_name(1, 2) == 3` (decimal integer arguments, checked in both debug and `--release`)
+- **Naming**: use complete English words in Formula procedures, parameters, fields, and locals (`descriptor`, `buffer`, `timestamp`, `memory`) instead of terse abbreviations (`fd`, `buf`, `ts`, `mem`); keep foreign ABI names only in platform binding modules.
+- **Compiler test files (`formula test`)**:
+  - `// run: proc_name(1, 2) == 3` (checked in both debug and `--release`)
   - `// code: proc_name: <hex bytes>` or `// release code: proc_name: <hex bytes>`
   - `// error: <line>:<col>: <message>`
 
 ## Reference Index
 
-Compiler-generated documentation for all built-in and library modules lives at `https://formula.modus.systems/ref/`:
+Compiler-generated documentation for all 5 `base:` packages and 51 `formula:` modules lives at `https://formula.modus.systems/ref/`:
 
 - Guide: [https://formula.modus.systems/guide/](https://formula.modus.systems/guide/)
 - Reference index: [https://formula.modus.systems/ref/](https://formula.modus.systems/ref/)
@@ -260,8 +342,9 @@ Built-in packages (`base:`):
 
 Standard library packages (`formula:` / `library/`):
 
-Freestanding core (zero OS imports — pure `#run`, Linux, Windows, UEFI, Modus):
+Freestanding core (41 modules, no OS imports — pure `#run`, Linux, Windows, UEFI, Modus):
 
+- `formula:abi`: [https://formula.modus.systems/ref/abi/](https://formula.modus.systems/ref/abi/)
 - `formula:audio`: [https://formula.modus.systems/ref/audio/](https://formula.modus.systems/ref/audio/)
 - `formula:bytes`: [https://formula.modus.systems/ref/bytes/](https://formula.modus.systems/ref/bytes/)
 - `formula:canvas`: [https://formula.modus.systems/ref/canvas/](https://formula.modus.systems/ref/canvas/)
@@ -281,11 +364,13 @@ Freestanding core (zero OS imports — pure `#run`, Linux, Windows, UEFI, Modus)
 - `formula:image`: [https://formula.modus.systems/ref/image/](https://formula.modus.systems/ref/image/)
 - `formula:io`: [https://formula.modus.systems/ref/io/](https://formula.modus.systems/ref/io/)
 - `formula:json`: [https://formula.modus.systems/ref/json/](https://formula.modus.systems/ref/json/)
+- `formula:lexer`: [https://formula.modus.systems/ref/lexer/](https://formula.modus.systems/ref/lexer/)
 - `formula:log`: [https://formula.modus.systems/ref/log/](https://formula.modus.systems/ref/log/)
 - `formula:math`: [https://formula.modus.systems/ref/math/](https://formula.modus.systems/ref/math/)
 - `formula:memory`: [https://formula.modus.systems/ref/memory/](https://formula.modus.systems/ref/memory/)
 - `formula:net`: [https://formula.modus.systems/ref/net/](https://formula.modus.systems/ref/net/)
 - `formula:output`: [https://formula.modus.systems/ref/output/](https://formula.modus.systems/ref/output/)
+- `formula:parser`: [https://formula.modus.systems/ref/parser/](https://formula.modus.systems/ref/parser/)
 - `formula:path`: [https://formula.modus.systems/ref/path/](https://formula.modus.systems/ref/path/)
 - `formula:random`: [https://formula.modus.systems/ref/random/](https://formula.modus.systems/ref/random/)
 - `formula:sevenz`: [https://formula.modus.systems/ref/sevenz/](https://formula.modus.systems/ref/sevenz/)
@@ -301,14 +386,14 @@ Freestanding core (zero OS imports — pure `#run`, Linux, Windows, UEFI, Modus)
 - `formula:websocket`: [https://formula.modus.systems/ref/websocket/](https://formula.modus.systems/ref/websocket/)
 - `formula:zip`: [https://formula.modus.systems/ref/zip/](https://formula.modus.systems/ref/zip/)
 
-Executable & system formats:
+Executable and system formats (4 modules):
 
 - `formula:elf`: [https://formula.modus.systems/ref/elf/](https://formula.modus.systems/ref/elf/)
 - `formula:elf_wrapper`: [https://formula.modus.systems/ref/elf_wrapper/](https://formula.modus.systems/ref/elf_wrapper/)
 - `formula:module_image`: [https://formula.modus.systems/ref/module_image/](https://formula.modus.systems/ref/module_image/)
 - `formula:pe`: [https://formula.modus.systems/ref/pe/](https://formula.modus.systems/ref/pe/)
 
-Host OS:
+Host OS (6 modules):
 
 - `formula:linux`: [https://formula.modus.systems/ref/linux/](https://formula.modus.systems/ref/linux/)
 - `formula:modus`: [https://formula.modus.systems/ref/modus/](https://formula.modus.systems/ref/modus/)

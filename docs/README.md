@@ -1,51 +1,57 @@
-# formula: the guide
+# Formula Guide
 
-This guide gives the steps to build the compiler, run a first program, and read the main forms of the language. The design and its reasons are in [../src/md/README.md](../src/md/README.md).
+This guide explains how to build the self-hosted Formula compiler, run a first program, and use the core language features. Design decisions and refused alternatives live in [../src/md/README.md](../src/md/README.md).
 
-## Build the compiler
+## Build and run
 
-1. Enter the development shell: `nix develop`.
-2. Bootstrap the C11 seed (`bootstrap/`) and pure-Formula project tool (`build/formula_fm`), then build the pure-Formula compiler (`src/`):
-   ```sh
-   mkdir -p build/clang
-   clang -std=c11 -ffreestanding -fno-builtin -nostdinc -fno-stack-protector -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Ibootstrap -c -o build/clang/formula.o bootstrap/formula.c
-   as -o build/clang/system_linux.o bootstrap/system_linux.s
-   ld -static -nostdlib -e _start -o build/clang/formula build/clang/formula.o build/clang/system_linux.o
-   ./build/clang/formula --out build build tools/formula_fm/build.fm
-   ```
-3. Build and verify the full self-hosting chain (`stage0 -> stage1 -> stage2 == stage3` and `stage3_release == stage4_release`): `./build/formula_fm selfhost_test`.
-4. Run the full verification suite: `./build/formula_fm test`.
-
-## Run a first program
+1. Build the compiler with Nix: `nix build .#default`.
+2. Check the compiler version: `./result/bin/formula version`.
+3. Run the compiler test suite: `./result/bin/formula test tests`.
 
 Write `hello.fm`:
 
-```
+```formula
 module hello
 
-main :: proc() -> int { return 42 }
+main :: proc() -> int {
+	return 42
+}
 ```
 
-Then run it: `build/clang/formula run hello.fm`. The compiler compiles the file, runs `main` in memory, and writes its result.
+Compile and run it with `formula run hello.fm`. To typecheck without emitting output, run `formula check hello.fm`. If you bootstrap from a cold start without an existing Formula binary, follow the C11 seed steps in [../README.md](../README.md).
 
-## The commands
+## Commands
 
-| Command | What it does |
+| Command | Action |
 |---|---|
-| `formula run <file> [procedure] [integers]` | Compiles, then calls the procedure (`main` by default) with up to 6 integer arguments, and writes its result |
-| `formula code <file>` | Writes the machine code of each procedure in hexadecimal |
-| `formula ir <file> [procedure]` | Writes the SSA IR of each procedure |
-| `formula measure <file>` | Writes the time of each phase |
-| `formula test <folder>` | Runs the test files of the folder |
+| `formula check <root>` | Parses and typechecks a source file or module directory without emitting output. |
+| `formula run <file> [proc] [args...]` | Compiles and runs `proc` (`main` by default). |
+| `formula build <root> [-o <path>]` | Compiles an executable or Modus `.module`, or runs a `build.fm` build program with top-level `#run`. |
+| `formula test <file\|dir>` | Runs one `.fm` test file or every `.fm` test file in a directory. |
+| `formula docs [--private] <target>` | Emits JSON API documentation for a module directory or `base:` package. |
+| `formula tokens <file>` | Emits lexer token spans and syntax classes as JSON. |
+| `formula code <root>` | Prints generated x86-64 machine code per procedure in hexadecimal. |
+| `formula ir <file> [proc]` | Prints SSA IR per procedure. |
+| `formula measure <file>` | Prints compile time for each compiler phase. |
+| `formula version` | Prints the compiler version. |
 
-The option `--collection name=folder`, before the command, gives a collection for `import "name:path"`.
+Key flags:
 
-## A tour of the language
+- `--release` (or `-O2`): enables release optimization passes.
+- `--no-simd`: disables implicit SIMD and XMM instructions.
+- `--target linux|windows|modus`: selects the target OS.
+- `--collection name=folder`: binds `import "name:path"`.
+- `--define NAME=value` (or `-D NAME=value`): defines a `#config(NAME, default)` constant.
+- `-o <path>` (or `--out <path>`): sets the output file or build output directory.
+
+## Language tour
 
 ### Procedures and values
 
-```
-add :: proc(a, b: int) -> int { return a + b }
+```formula
+add :: proc(a, b: int) -> int {
+	return a + b
+}
 
 divide :: proc(a, b: int) -> (quotient: int, ok: bool) {
 	if b == 0 do return 0, false
@@ -53,37 +59,39 @@ divide :: proc(a, b: int) -> (quotient: int, ok: bool) {
 }
 ```
 
-`::` declares a constant: a procedure, a type or a value. `:=` declares a variable with the type of its value. `x: T` declares a variable of the type `T`, set to zero.
+`::` declares a constant, procedure, or type. `:=` declares a variable with inferred type. `x: T` declares a zero-initialized variable of type `T`.
 
 ### Types
 
-```
+```formula
 Vector :: struct { x, y: f32 }
-Color :: enum { Red, Green, Blue }
+Color  :: enum { Red, Green, Blue }
 Colors :: bit_set[Color]
-Shape :: union { Circle, Square }
+Shape  :: union { Circle, Square }
 
 values := [4]int{1, 2, 3, 4}
-part := values[1:3]          // a slice
-names := [Color]string{.Red = "red", .Green = "green", .Blue = "blue"}
+part   := values[1:3]
+names  := [Color]string{.Red = "red", .Green = "green", .Blue = "blue"}
 ```
+
+Named `struct` declarations are nominal. Unnamed `struct { ... }` types share structural identity when their field names, types, order, and layout flags match.
 
 ### Control flow
 
-```
+```formula
 for i in 0..<10 { ... }
 for value, index in part { ... }
 switch color {
 case .Red: ...
 case: ...
 }
-defer close(file)            // runs at the end of the scope
+defer close(file)
 value := parse(text) or_return
 ```
 
 ### Polymorphism
 
-```
+```formula
 sum :: proc(values: []$T) -> T {
 	total: T
 	for v in values do total += v
@@ -91,7 +99,6 @@ sum :: proc(values: []$T) -> T {
 }
 
 Pair :: struct($T: typeid) { first, second: T }
-
 small :: proc(a: $T) -> T where size_of(T) <= 4 { return a }
 
 Has_XY :: struct { x, y: f32 }
@@ -101,15 +108,11 @@ norm2 :: proc(p: $T/interface Has_XY) -> f32 { return p.x * p.x + p.y * p.y }
 first :: proc(s: $T/interface Slice_Like($E)) -> E { return s.data[0] }
 ```
 
-Each set of type arguments makes one instance. The compiler deduces `$T` from the arguments.
+Each distinct set of type arguments produces one monomorphic instance. `$T/interface S` checks at compile time that `T` is a `struct` providing every field in `S`, directly or through `using`.
 
-`$T/interface S` checks at compile time that `T` is a `struct` providing every field declared in `S` with a matching type, in any order, directly or through `using`. `S` can be a named `struct`, an unnamed `struct`, or a polymorphic `struct` template whose parameters are deduced from `T`. `interface` is a contextual keyword after `/` on `$T` or `typeid`, so it stays a valid identifier everywhere else.
+### The implicit context
 
-Unnamed `struct { ... }` types have structural identity: two unnamed records with the same field names, field types, order, and record flags (`#packed`, `#align(N)`, `#raw_union`, `using`) are the same type. Named declarations (`A :: struct { ... }`, `B :: struct { ... }`) remain nominal and distinct.
-
-### The context
-
-```
+```formula
 #add_context depth: int = 7
 
 inner :: proc() -> int { return context.depth }
@@ -122,30 +125,74 @@ outer :: proc() -> int {
 }
 ```
 
-`context` is read-only. A change is a `push_context` and holds for its block. A procedure of the form `"c"` or `"contextless"` has no context at its entry.
+`context` is read-only inside procedures. Change it for a block with `push_context`. Procedures marked `"c"` or `"contextless"` receive no context.
+
+### Typed compile-time notes (`@(...)`)
+
+Attach any compile-time constant value to declarations, struct fields, enum variants, or procedure parameters with `@(...)`, and inspect them at compile time through `base:compiler`:
+
+```formula
+import "base:compiler"
+import "formula:json"
+
+Editor_Prefs :: struct {
+	@(json.Field{name = "font_size", omit_empty = true})
+	font_size: f32,
+
+	@(json.Skip)
+	dirty_generation: u64,
+}
+```
+
+Query notes at compile time with `compiler.type_note`, `compiler.type_field_note`, `compiler.type_field_has_note`, `compiler.enum_variant_note`, `compiler.type_source_span`, and `#insert #run`. Unread notes emit zero bytes into `.rodata`.
+
+### Compile-time `Scope` and `#expand` macros
+
+Mark a procedure `#expand` to expand it inline at each call site with hygienic locals. Accept a compile-time `Scope` parameter defaulted to `#scope_caller` to read or update caller bindings explicitly:
+
+```formula
+alpha :: proc(c1 := #scope_caller) #expand {
+	value := 19
+	beta(c1)
+}
+
+beta :: proc(c1: Scope, c2 := #scope_caller) #expand {
+	c1.result = c1.value + c2.value
+}
+```
+
+`c.name` searches upward through enclosing scopes. `c.#local.name` checks only scope `c` itself. `defer` inside `#expand` attaches to the caller's enclosing block.
+
+### Data-driven calling conventions (`formula:abi`)
+
+Specify calling conventions as compile-time `abi.Descriptor` constants with `proc #abi(Descriptor)`. Predefined descriptors include `abi.Win64`, `abi.SysV`, `abi.C`, `abi.Formula`, `abi.Contextless`, `abi.Preserve_All`, `abi.Interrupt`, `abi.Syscall`, and `abi.Naked`. Procedure types compare descriptors structurally, so `proc "win64" (u64) -> u64` and `proc #abi(abi.Win64) (u64) -> u64` are identical types.
+
+### C FFI and object emission
+
+Declare external C procedures with `foreign import` and `proc "c"`. Use `#c_vararg args: ..any` or `...` for C variadic parameters. Build programs emit executables and relocatable objects directly with `elf.write`, `elf.write_dynamic`, `elf.write_object`, `pe.write`, `pe.write_windows`, and `pe.write_object` (Windows COFF `.obj`).
 
 ### Source modules
 
-```
+```formula
 module game
 
-import "geometry"              // a folder next to this source module
-import s "shapes:square"       // a collection, with a name of its own
+import "geometry"
+import s "shapes:square"
 import "base:intrinsics"
 
 area :: proc(v: geometry.Vector) -> f32 { return v.x * v.y }
 ```
 
-All the `.fm` files of a folder are one source module, and each starts with the same `module` name.
+All `.fm` files in one directory form one source module and start with the same `module` header.
 
-## Tests of the compiler
+## Compiler tests
 
-A test is a `.fm` file in `tests/`. Comments at the start of a line say what to expect:
+A compiler test is a `.fm` file in `tests/`. Top-level comments state the expected behavior:
 
-```
+```formula
 // run: add(1, 2) == 3
 // code: add: 48 8d 04 37 c3
 // error: 4:12: this name is not declared
 ```
 
-A file with an `error` line must not compile. A file with no `error` line must compile.
+A file with an `error` line must fail to compile with that diagnostic. A file without an `error` line must compile and pass all `run` and `code` checks.
