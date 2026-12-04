@@ -1,0 +1,428 @@
+module strconv
+
+// Freestanding string-to-value parsing and caller-buffer/builder formatting
+// for integers, floats, and booleans. Zero OS imports and zero hidden
+// allocations; works in `#run`, Linux, Windows, UEFI, and Modus modules.
+//
+// ```formula
+// module example
+//
+// import "formula:strconv"
+//
+// main :: proc() -> int {
+// 	number, ok := strconv.parse_int("-42")
+// 	assert(ok && number == -42)
+// 	hex_value, hex_ok := strconv.parse_u64("ff", 16)
+// 	assert(hex_ok && hex_value == 255)
+// 	ratio, float_ok := strconv.parse_f64("3.25e2")
+// 	assert(float_ok && ratio == 325.0)
+// 	flag, bool_ok := strconv.parse_bool("true")
+// 	assert(bool_ok && flag)
+//
+// 	buffer: [64]u8
+// 	formatted, fmt_ok := strconv.format_int(buffer[:], -255, 16)
+// 	assert(fmt_ok && formatted == "-ff")
+// 	return 0
+// }
+// ```
+
+import "formula:strings"
+
+@(private)
+digit_value :: proc "contextless" (character: u8) -> int {
+	if character >= '0' && character <= '9' do return int(character - '0')
+	if character >= 'a' && character <= 'z' do return 10 + int(character - 'a')
+	if character >= 'A' && character <= 'Z' do return 10 + int(character - 'A')
+	return -1
+}
+
+// Parses an unsigned 64-bit integer from text in the given radix (2..36, or 0 for 0x/0b/0o auto-detection).
+parse_u64 :: proc "contextless" (text: string, base: int = 10) -> (value: u64, ok: bool) {
+	bytes := transmute([]u8)text
+	if len(bytes) == 0 do return 0, false
+	if base != 0 && (base < 2 || base > 36) do return 0, false
+
+	index := 0
+	if bytes[0] == '+' {
+		index = 1
+		if index >= len(bytes) do return 0, false
+	}
+
+	radix := base
+	if radix == 0 {
+		radix = 10
+		if bytes[index] == '0' && index + 1 < len(bytes) {
+			prefix := bytes[index + 1]
+			if prefix == 'x' || prefix == 'X' {
+				radix = 16
+				index += 2
+			} else if prefix == 'b' || prefix == 'B' {
+				radix = 2
+				index += 2
+			} else if prefix == 'o' || prefix == 'O' {
+				radix = 8
+				index += 2
+			}
+		}
+	}
+	if index >= len(bytes) do return 0, false
+
+	max_u64 := ~u64(0)
+	u_radix := u64(radix)
+	accumulator := u64(0)
+	for index < len(bytes) {
+		digit := digit_value(bytes[index])
+		if digit < 0 || digit >= radix do return 0, false
+		u_digit := u64(digit)
+		if accumulator > (max_u64 - u_digit) / u_radix do return 0, false
+		accumulator = accumulator * u_radix + u_digit
+		index += 1
+	}
+	return accumulator, true
+}
+
+// Parses a signed 64-bit integer from text in the given radix (2..36, or 0 for prefix auto-detection).
+parse_i64 :: proc "contextless" (text: string, base: int = 10) -> (value: i64, ok: bool) {
+	bytes := transmute([]u8)text
+	if len(bytes) == 0 do return 0, false
+	if base != 0 && (base < 2 || base > 36) do return 0, false
+
+	index := 0
+	negative := false
+	if bytes[0] == '-' {
+		negative = true
+		index = 1
+	} else if bytes[0] == '+' {
+		index = 1
+	}
+	if index >= len(bytes) do return 0, false
+
+	magnitude, parsed_ok := parse_u64(text[index:], base)
+	if !parsed_ok do return 0, false
+
+	max_positive := u64(9223372036854775807)
+	max_negative := u64(9223372036854775808)
+	if negative {
+		if magnitude > max_negative do return 0, false
+		if magnitude == max_negative do return i64(-9223372036854775807) - 1, true
+		return -i64(magnitude), true
+	}
+	if magnitude > max_positive do return 0, false
+	return i64(magnitude), true
+}
+
+// Parses a signed platform-width integer from text in the given radix (2..36, or 0 for prefix auto-detection).
+parse_int :: proc "contextless" (text: string, base: int = 10) -> (value: int, ok: bool) {
+	parsed, parsed_ok := parse_i64(text, base)
+	if !parsed_ok do return 0, false
+	return int(parsed), true
+}
+
+@(private)
+scale_by_power_of_ten :: proc "contextless" (value: f64, exponent: int) -> f64 {
+	if value == 0.0 || exponent == 0 do return value
+	result := value
+	remaining := exponent
+	negative_exp := false
+	if remaining < 0 {
+		negative_exp = true
+		remaining = -remaining
+	}
+	if remaining > 350 {
+		if negative_exp do return 0.0
+		return transmute(f64)u64(0x7FF0_0000_0000_0000)
+	}
+	factor := 10.0
+	for remaining > 0 {
+		if (remaining & 1) != 0 {
+			if negative_exp {
+				result /= factor
+			} else {
+				result *= factor
+			}
+		}
+		remaining >>= 1
+		if remaining > 0 {
+			factor *= factor
+		}
+	}
+	return result
+}
+
+// Parses a 64-bit floating-point number from decimal or scientific notation (plus special infinity and not-a-number tokens).
+parse_f64 :: proc "contextless" (text: string) -> (value: f64, ok: bool) {
+	bytes := transmute([]u8)text
+	if len(bytes) == 0 do return 0.0, false
+
+	index := 0
+	negative := false
+	if bytes[0] == '-' {
+		negative = true
+		index = 1
+	} else if bytes[0] == '+' {
+		index = 1
+	}
+	if index >= len(bytes) do return 0.0, false
+
+	rest := text[index:]
+	if strings.ascii_equal_fold(rest, "nan") {
+		return transmute(f64)u64(0x7FF8_0000_0000_0000), true
+	}
+	if strings.ascii_equal_fold(rest, "inf") || strings.ascii_equal_fold(rest, "infinity") {
+		bits := u64(0x7FF0_0000_0000_0000)
+		if negative do bits |= u64(1) << 63
+		return transmute(f64)bits, true
+	}
+
+	mantissa := u64(0)
+	significant_digits := 0
+	total_digits := 0
+	decimal_exponent := 0
+
+	for index < len(bytes) && bytes[index] >= '0' && bytes[index] <= '9' {
+		digit := u64(bytes[index] - '0')
+		total_digits += 1
+		if significant_digits < 19 {
+			if mantissa != 0 || digit != 0 {
+				mantissa = mantissa * 10 + digit
+				significant_digits += 1
+			}
+		} else {
+			decimal_exponent += 1
+		}
+		index += 1
+	}
+
+	if index < len(bytes) && bytes[index] == '.' {
+		index += 1
+		for index < len(bytes) && bytes[index] >= '0' && bytes[index] <= '9' {
+			digit := u64(bytes[index] - '0')
+			total_digits += 1
+			if significant_digits < 19 {
+				if mantissa != 0 || digit != 0 {
+					mantissa = mantissa * 10 + digit
+					significant_digits += 1
+				}
+				decimal_exponent -= 1
+			}
+			index += 1
+		}
+	}
+
+	if total_digits == 0 do return 0.0, false
+
+	if index < len(bytes) && (bytes[index] == 'e' || bytes[index] == 'E') {
+		index += 1
+		exp_negative := false
+		if index < len(bytes) && bytes[index] == '-' {
+			exp_negative = true
+			index += 1
+		} else if index < len(bytes) && bytes[index] == '+' {
+			index += 1
+		}
+		exp_digits := 0
+		exp_value := 0
+		for index < len(bytes) && bytes[index] >= '0' && bytes[index] <= '9' {
+			if exp_value < 100000 {
+				exp_value = exp_value * 10 + int(bytes[index] - '0')
+			}
+			exp_digits += 1
+			index += 1
+		}
+		if exp_digits == 0 do return 0.0, false
+		if exp_negative do decimal_exponent -= exp_value
+		else do decimal_exponent += exp_value
+	}
+
+	if index != len(bytes) do return 0.0, false
+
+	result := f64(mantissa)
+	result = scale_by_power_of_ten(result, decimal_exponent)
+	if negative {
+		if result == 0.0 {
+			return transmute(f64)(u64(1) << 63), true
+		}
+		result = -result
+	}
+	return result, true
+}
+
+// Parses a 32-bit floating-point number from text.
+parse_f32 :: proc "contextless" (text: string) -> (value: f32, ok: bool) {
+	parsed, parsed_ok := parse_f64(text)
+	if !parsed_ok do return 0.0, false
+	return f32(parsed), true
+}
+
+// Parses a boolean literal ("true", "false", "1", "0", "t", "f", case-insensitive) from text.
+parse_bool :: proc "contextless" (text: string) -> (value: bool, ok: bool) {
+	if text == "1" || strings.ascii_equal_fold(text, "true") || strings.ascii_equal_fold(text, "t") {
+		return true, true
+	}
+	if text == "0" || strings.ascii_equal_fold(text, "false") || strings.ascii_equal_fold(text, "f") {
+		return false, true
+	}
+	return false, false
+}
+
+// Formats an unsigned 64-bit integer into caller-provided buffer in the given radix (2..36).
+format_uint :: proc "contextless" (buffer: []u8, value: u64, base: int = 10) -> (text: string, ok: bool) {
+	if base < 2 || base > 36 do return "", false
+	alphabet := "0123456789abcdefghijklmnopqrstuvwxyz"
+	alphabet_bytes := transmute([]u8)alphabet
+	digits: [64]u8
+	count := 0
+	u_base := u64(base)
+	current := value
+	if current == 0 {
+		digits[0] = '0'
+		count = 1
+	} else {
+		for current > 0 {
+			digits[count] = alphabet_bytes[current % u_base]
+			count += 1
+			current /= u_base
+		}
+	}
+	if count > len(buffer) do return "", false
+	for index in 0 ..< count {
+		buffer[index] = digits[count - 1 - index]
+	}
+	return transmute(string)(buffer[:count]), true
+}
+
+// Formats a signed 64-bit integer into caller-provided buffer in the given radix (2..36).
+format_int :: proc "contextless" (buffer: []u8, value: i64, base: int = 10) -> (text: string, ok: bool) {
+	if base < 2 || base > 36 do return "", false
+	if value < 0 {
+		if len(buffer) < 2 do return "", false
+		buffer[0] = '-'
+		magnitude := u64(-(value + 1)) + 1
+		rest, rest_ok := format_uint(buffer[1:], magnitude, base)
+		if !rest_ok do return "", false
+		return transmute(string)(buffer[:1 + len(rest)]), true
+	}
+	return format_uint(buffer, u64(value), base)
+}
+
+// Formats a 64-bit floating-point number into caller-provided buffer with precision fractional digits (0..12).
+format_float :: proc "contextless" (buffer: []u8, value: f64, precision: int = 6) -> (text: string, ok: bool) {
+	bits := transmute(u64)value
+	exponent := (bits >> 52) & 0x7FF
+	mantissa := bits & 0x000F_FFFF_FFFF_FFFF
+	negative := (bits >> 63) != 0
+
+	if exponent == 0x7FF {
+		special := "Inf"
+		if mantissa != 0 {
+			special = "NaN"
+		} else if negative {
+			special = "-Inf"
+		}
+		if len(special) > len(buffer) do return "", false
+		special_bytes := transmute([]u8)special
+		for index in 0 ..< len(special_bytes) {
+			buffer[index] = special_bytes[index]
+		}
+		return transmute(string)(buffer[:len(special_bytes)]), true
+	}
+
+	digits := precision
+	if digits < 0 do digits = 0
+	if digits > 12 do digits = 12
+
+	cursor := 0
+	magnitude := value
+	if negative {
+		if cursor >= len(buffer) do return "", false
+		buffer[cursor] = '-'
+		cursor += 1
+		magnitude = -magnitude
+	}
+
+	// Use scientific notation when magnitude exceeds exact fixed-point integer range.
+	if magnitude >= 1e15 {
+		sci_exp := 0
+		normalized := magnitude
+		for normalized >= 10.0 {
+			normalized /= 10.0
+			sci_exp += 1
+		}
+		mant_text, mant_ok := format_float(buffer[cursor:], normalized, digits)
+		if !mant_ok do return "", false
+		cursor += len(mant_text)
+		if cursor + 2 > len(buffer) do return "", false
+		buffer[cursor] = 'e'
+		cursor += 1
+		buffer[cursor] = '+'
+		cursor += 1
+		exp_text, exp_ok := format_uint(buffer[cursor:], u64(sci_exp), 10)
+		if !exp_ok do return "", false
+		cursor += len(exp_text)
+		return transmute(string)(buffer[:cursor]), true
+	}
+
+	whole := u64(magnitude)
+	remainder := magnitude - f64(whole)
+	scale := u64(1)
+	for _ in 0 ..< digits {
+		scale *= 10
+	}
+	frac := u64(remainder * f64(scale) + 0.5)
+	if frac >= scale {
+		frac -= scale
+		whole += 1
+	}
+
+	whole_text, whole_ok := format_uint(buffer[cursor:], whole, 10)
+	if !whole_ok do return "", false
+	cursor += len(whole_text)
+
+	if digits == 0 do return transmute(string)(buffer[:cursor]), true
+	if cursor + 1 + digits > len(buffer) do return "", false
+	buffer[cursor] = '.'
+	cursor += 1
+
+	divisor := scale / 10
+	for _ in 0 ..< digits {
+		digit := (frac / divisor) % 10
+		buffer[cursor] = u8('0' + digit)
+		cursor += 1
+		divisor /= 10
+	}
+	return transmute(string)(buffer[:cursor]), true
+}
+
+// Appends signed 64-bit value formatted in radix base (2..36) to builder.
+write_int :: proc "contextless" (builder: ^strings.String_Builder, value: i64, base: int = 10) -> bool {
+	if builder == nil do return false
+	scratch: [80]u8
+	formatted, ok := format_int(scratch[:], value, base)
+	if !ok do return false
+	return strings.builder_append_string(builder, formatted)
+}
+
+// Appends unsigned 64-bit value formatted in radix base (2..36) to builder.
+write_uint :: proc "contextless" (builder: ^strings.String_Builder, value: u64, base: int = 10) -> bool {
+	if builder == nil do return false
+	scratch: [80]u8
+	formatted, ok := format_uint(scratch[:], value, base)
+	if !ok do return false
+	return strings.builder_append_string(builder, formatted)
+}
+
+// Appends 64-bit floating-point value with precision fractional digits to builder.
+write_float :: proc "contextless" (builder: ^strings.String_Builder, value: f64, precision: int = 6) -> bool {
+	if builder == nil do return false
+	scratch: [96]u8
+	formatted, ok := format_float(scratch[:], value, precision)
+	if !ok do return false
+	return strings.builder_append_string(builder, formatted)
+}
+
+// Appends "true" or "false" to builder.
+write_bool :: proc "contextless" (builder: ^strings.String_Builder, value: bool) -> bool {
+	if builder == nil do return false
+	if value do return strings.builder_append_string(builder, "true")
+	return strings.builder_append_string(builder, "false")
+}
