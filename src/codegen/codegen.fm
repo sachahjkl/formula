@@ -154,6 +154,8 @@ Codegen :: struct {
 	fallthrough_patches: [16]u32,
 	fallthrough_count: u32,
 	use_rip_rel:       bool,
+	flt_const_cache:   [FLT_CONST_CACHE_MAX]Float_Const_Entry,
+	flt_const_count:   u32,
 }
 
 emit_addr_patchable :: proc(cg: ^Codegen, dst_reg: u8, kind: Patch_Kind, target: u32) {
@@ -1172,13 +1174,19 @@ emit_load_local :: proc(cg: ^Codegen, dst_reg: u8, lid: u32) {
 		}
 	}
 	resolved := opt_resolve_local(cg, lid)
+	p := cg.program
+	loc := p.locals[resolved]
+	xr := local_xmm(cg, resolved)
+	if xr != REG_NONE {
+		if p.types[loc.type_id].size == 4 do emit_movd_gpr_xmm(&cg.code, dst_reg, xr)
+		else do emit_movq_gpr_xmm(&cg.code, dst_reg, xr)
+		return
+	}
 	r := local_reg(cg, resolved)
 	if r != REG_NONE {
 		emit_mov_rr(&cg.code, dst_reg, r)
 		return
 	}
-	p := cg.program
-	loc := p.locals[resolved]
 	if loc.static_symbol != 0 {
 		emit_addr_patchable(cg, dst_reg, .Data_64, p.symbols[loc.static_symbol].global_offset)
 		emit_load_mem(&cg.code, dst_reg, dst_reg, 0, p.types[loc.type_id].size, scalar_load_signed(p, loc.type_id))
@@ -1209,6 +1217,12 @@ emit_store_local :: proc(cg: ^Codegen, lid: u32, src_reg: u8) {
 		emit_store_mem(&cg.code, addr_reg, 0, src_reg, sz)
 		return
 	}
+	xr := local_xmm(cg, lid)
+	if xr != REG_NONE {
+		if sz == 4 do emit_movd_xmm_gpr(&cg.code, xr, src_reg)
+		else do emit_movq_xmm_gpr(&cg.code, xr, src_reg)
+		return
+	}
 	r := local_reg(cg, lid)
 	if r != REG_NONE {
 		emit_mov_rr(&cg.code, r, src_reg)
@@ -1220,7 +1234,7 @@ emit_store_local :: proc(cg: ^Codegen, lid: u32, src_reg: u8) {
 	emit_store_mem(&cg.code, REG_RBP, local_stack_offset(cg, lid), src_reg, sz)
 }
 
-// Returns the allocated register for `node` if it is a register-allocated scalar local `Expr_Ident`.
+// Returns the allocated GPR (0..15) for `node` if it is a GPR-allocated scalar local `Expr_Ident`.
 expr_local_reg :: proc(cg: ^Codegen, node: u32) -> u8 {
 	if node == parser.NO_NODE do return REG_NONE
 	f := &cg.program.files[cg.file_index]
@@ -1234,6 +1248,17 @@ expr_local_reg :: proc(cg: ^Codegen, node: u32) -> u8 {
 		if cok do return REG_NONE
 	}
 	return local_reg(cg, lid)
+}
+
+// Returns the allocated XMM index (0..15) for `node` if it is an XMM-allocated float local `Expr_Ident`.
+expr_local_xmm :: proc(cg: ^Codegen, node: u32) -> u8 {
+	if node == parser.NO_NODE do return REG_NONE
+	f := &cg.program.files[cg.file_index]
+	n := f.ast.nodes[node]
+	if n.kind != .Expr_Ident do return REG_NONE
+	sym := f.node_symbols[node]
+	if sym < checker.LOCAL_SYMBOL_BASE do return REG_NONE
+	return local_xmm(cg, sym - checker.LOCAL_SYMBOL_BASE)
 }
 
 // Emits the address of an lvalue expression into RAX.
@@ -1427,6 +1452,16 @@ emit_addr :: proc(cg: ^Codegen, node: u32) {
 	}
 
 	if n.kind == .Expr_Index {
+		if cg.release && cg.inline_depth == 0 {
+			ikey, iok := gvn_build_index_addr_key(cg, node)
+			if iok {
+				gidx, ghit := gvn_lookup(cg, ikey)
+				if ghit {
+					gvn_emit_load(cg, gidx, REG_RAX)
+					return
+				}
+			}
+		}
 		bt := checker.type_unwrap_distinct(p, f.node_types[n.a])
 		t := p.types[bt]
 		elem_type := t.element_type
@@ -1457,7 +1492,16 @@ emit_addr :: proc(cg: ^Codegen, node: u32) {
 			}
 		} else {
 			// Slice or string: first 8 bytes at [addr] is the data pointer.
-			if is_lvalue(cg, n.a) {
+			if cg.release && t.kind == .Slice && f.ast.nodes[n.a].kind == .Expr_Ident && f.node_symbols[n.a] >= checker.LOCAL_SYMBOL_BASE {
+				slid := f.node_symbols[n.a] - checker.LOCAL_SYMBOL_BASE
+				if sroa_local_kind(cg, slid) == .Slice {
+					srel := slid - cg.regalloc.first_local
+					emit_sroa_leaf_load_gpr(cg, REG_RAX, i32(cg.regalloc.sroa_first[srel]))
+				} else {
+					emit_addr(cg, n.a)
+					emit_load_mem(&cg.code, REG_RAX, REG_RAX, 0, 8, false)
+				}
+			} else if is_lvalue(cg, n.a) {
 				emit_addr(cg, n.a)
 				emit_load_mem(&cg.code, REG_RAX, REG_RAX, 0, 8, false)
 			} else {
@@ -1477,11 +1521,16 @@ emit_addr :: proc(cg: ^Codegen, node: u32) {
 					return
 				}
 			}
-			idx_reg := expr_local_reg(cg, n.b)
+			idx_reg := expr_scalar_gpr(cg, n.b)
 			if idx_reg != REG_NONE {
 				emit_mov_rr(&cg.code, REG_RCX, idx_reg)
 				emit_scale_reg(cg, REG_RCX, elem_size)
 				emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RCX)
+				if cg.inline_depth == 0 {
+					if ikey, gok := gvn_build_index_addr_key(cg, node); gok {
+						gvn_insert(cg, ikey, REG_RAX, true, 0, false)
+					}
+				}
 				return
 			}
 		}
@@ -1503,6 +1552,11 @@ emit_addr :: proc(cg: ^Codegen, node: u32) {
 		emit_scale_reg(cg, REG_RAX, elem_size)
 		cg_pop(cg, REG_RCX) // base ptr
 		emit_alu_rr(&cg.code, 0x01, REG_RAX, REG_RCX) // add rax, rcx
+		if cg.release && cg.inline_depth == 0 {
+			if ikey, gok := gvn_build_index_addr_key(cg, node); gok {
+				gvn_insert(cg, ikey, REG_RAX, true, 0, false)
+			}
+		}
 		return
 	}
 
@@ -1575,6 +1629,9 @@ emit_store_named_returns :: proc(cg: ^Codegen, skip_last: bool) {
 		loc := p.locals[lid]
 		if cg.is_entry_main || abi_returns_scalar_in_register(cg) {
 			emit_load_local(cg, REG_RAX, lid)
+		} else if local_xmm(cg, lid) != REG_NONE {
+			emit_load_mem(&cg.code, REG_RDI, REG_RBP, -8, 8, false)
+			emit_movsf_store(&cg.code, REG_RDI, 0, local_xmm(cg, lid), p.types[loc.type_id].size != 4)
 		} else if local_reg(cg, lid) != REG_NONE {
 			emit_load_mem(&cg.code, REG_RDI, REG_RBP, -8, 8, false)
 			emit_store_mem(&cg.code, REG_RDI, 0, local_reg(cg, lid), p.types[loc.type_id].size)
@@ -1598,7 +1655,9 @@ emit_store_named_returns :: proc(cg: ^Codegen, skip_last: bool) {
 			off := p.fields[tup.first_field + ri].offset
 			emit_load_mem(&cg.code, REG_RDI, REG_RBP, -8, 8, false)
 			if off != 0 do emit_add_ri32(&cg.code, REG_RDI, i32(off))
-			if local_reg(cg, lid) != REG_NONE {
+			if local_xmm(cg, lid) != REG_NONE {
+				emit_movsf_store(&cg.code, REG_RDI, 0, local_xmm(cg, lid), p.types[loc.type_id].size != 4)
+			} else if local_reg(cg, lid) != REG_NONE {
 				emit_store_mem(&cg.code, REG_RDI, 0, local_reg(cg, lid), p.types[loc.type_id].size)
 			} else {
 				emit_lea_mem(&cg.code, REG_RSI, REG_RBP, loc.stack_offset)
@@ -1623,6 +1682,9 @@ emit_sync_named_returns_from_buffer :: proc(cg: ^Codegen) {
 		loc := p.locals[lid]
 		if cg.is_entry_main || abi_returns_scalar_in_register(cg) {
 			emit_store_local(cg, lid, REG_RAX)
+		} else if local_xmm(cg, lid) != REG_NONE {
+			emit_load_mem(&cg.code, REG_RSI, REG_RBP, -8, 8, false)
+			emit_movsf_load(&cg.code, local_xmm(cg, lid), REG_RSI, 0, p.types[loc.type_id].size != 4)
 		} else if local_reg(cg, lid) != REG_NONE {
 			emit_load_mem(&cg.code, REG_RSI, REG_RBP, -8, 8, false)
 			emit_load_mem(&cg.code, local_reg(cg, lid), REG_RSI, 0, p.types[loc.type_id].size, scalar_load_signed(p, loc.type_id))
@@ -1643,7 +1705,9 @@ emit_sync_named_returns_from_buffer :: proc(cg: ^Codegen) {
 			off := p.fields[tup.first_field + ri].offset
 			emit_load_mem(&cg.code, REG_RSI, REG_RBP, -8, 8, false)
 			if off != 0 do emit_add_ri32(&cg.code, REG_RSI, i32(off))
-			if local_reg(cg, lid) != REG_NONE {
+			if local_xmm(cg, lid) != REG_NONE {
+				emit_movsf_load(&cg.code, local_xmm(cg, lid), REG_RSI, 0, p.types[loc.type_id].size != 4)
+			} else if local_reg(cg, lid) != REG_NONE {
 				emit_load_mem(&cg.code, local_reg(cg, lid), REG_RSI, 0, p.types[loc.type_id].size, scalar_load_signed(p, loc.type_id))
 			} else {
 				emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
@@ -1829,6 +1893,37 @@ emit_or_expr :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 	if dst_reg != 0 do cg_add_rsp(cg, 8)
 }
 
+// Peels `reg`, `reg + const`, `reg - const`, or `const + reg` for single-instruction SIB indexing.
+peel_reg_plus_const :: proc(cg: ^Codegen, node: u32) -> (reg: u8, delta: i64, ok: bool) {
+	r := expr_scalar_gpr(cg, node)
+	if r != REG_NONE do return r, 0, true
+	if node == parser.NO_NODE do return REG_NONE, 0, false
+	f := &cg.program.files[cg.file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Binary {
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Plus || tk == .Minus {
+			ar := expr_scalar_gpr(cg, n.a)
+			if ar != REG_NONE {
+				cv, cok := fold_const_int_typed(cg, n.b)
+				if cok {
+					d := i64(cv)
+					if tk == .Minus do d = -d
+					return ar, d, true
+				}
+			}
+			if tk == .Plus {
+				br := expr_scalar_gpr(cg, n.b)
+				if br != REG_NONE {
+					cv, cok := fold_const_int_typed(cg, n.a)
+					if cok do return br, i64(cv), true
+				}
+			}
+		}
+	}
+	return REG_NONE, 0, false
+}
+
 // Fast SIB indexed scalar load (`--release`): emits a single `mov dst, [base + index*scale + disp]`.
 try_emit_sib_index_load :: proc(cg: ^Codegen, node: u32) -> bool {
 	if !cg.release do return false
@@ -1863,17 +1958,20 @@ try_emit_sib_index_load :: proc(cg: ^Codegen, node: u32) -> bool {
 					return true
 				}
 			}
-			ireg := expr_local_reg(cg, n.b)
-			if ireg != REG_NONE && (ireg & 7) != 4 {
-				emit_load_sib(&cg.code, REG_RAX, REG_RBP, ireg, scale, aoff, sz, signed)
-				return true
+			ireg, idelta, iok := peel_reg_plus_const(cg, n.b)
+			if iok && (ireg & 7) != 4 {
+				boff := i64(aoff) + idelta * i64(sz)
+				if boff >= -2147483648 && boff <= 2147483647 {
+					emit_load_sib(&cg.code, REG_RAX, REG_RBP, ireg, scale, i32(boff), sz, signed)
+					return true
+				}
 			}
 		}
 	}
 
 	// Case 2: pointer local in a register (`preg`).
 	if t.kind == .Pointer && p.types[checker.type_unwrap_distinct(p, t.element_type)].kind != .Slice && p.types[checker.type_unwrap_distinct(p, t.element_type)].kind != .String {
-		preg := expr_local_reg(cg, n.a)
+		preg := expr_scalar_gpr(cg, n.a)
 		if preg != REG_NONE {
 			cidx, cok := fold_const_int_typed(cg, n.b)
 			if cok {
@@ -1883,33 +1981,72 @@ try_emit_sib_index_load :: proc(cg: ^Codegen, node: u32) -> bool {
 					return true
 				}
 			}
-			ireg := expr_local_reg(cg, n.b)
-			if ireg != REG_NONE && (ireg & 7) != 4 {
-				emit_load_sib(&cg.code, REG_RAX, preg, ireg, scale, 0, sz, signed)
-				return true
+			ireg, idelta, iok := peel_reg_plus_const(cg, n.b)
+			if iok && (ireg & 7) != 4 {
+				boff := idelta * i64(sz)
+				if boff >= -2147483648 && boff <= 2147483647 {
+					emit_load_sib(&cg.code, REG_RAX, preg, ireg, scale, i32(boff), sz, signed)
+					return true
+				}
 			}
 		}
 	}
 
-	// Case 3: local slice or string at `[rbp + slice_off]` indexed by register or constant.
+	// Case 3: local slice or string (SROA register base or stack `[rbp + slice_off]`) indexed by register +/- const or constant.
 	if (t.kind == .Slice || t.kind == .String) && base_n.kind == .Expr_Ident && f.node_symbols[n.a] >= checker.LOCAL_SYMBOL_BASE {
 		slid := f.node_symbols[n.a] - checker.LOCAL_SYMBOL_BASE
 		if !p.locals[slid].is_ref && p.locals[slid].static_symbol == 0 {
+			is_sroa_slice := t.kind == .Slice && sroa_local_kind(cg, slid) == .Slice
+			ptr_leaf := i32(cg.regalloc.sroa_first[slid - cg.regalloc.first_local]) if is_sroa_slice else i32(-1)
+			breg := sroa_leaf_gpr(cg, ptr_leaf) if is_sroa_slice else REG_NONE
 			soff := local_stack_offset(cg, slid)
 			cidx, cok := fold_const_int_typed(cg, n.b)
 			if cok {
 				boff := i64(cidx) * i64(sz)
 				if boff >= -2147483648 && boff <= 2147483647 {
-					emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
-					emit_load_mem(&cg.code, REG_RAX, REG_RCX, i32(boff), sz, signed)
+					if breg != REG_NONE {
+						emit_load_mem(&cg.code, REG_RAX, breg, i32(boff), sz, signed)
+					} else if is_sroa_slice {
+						emit_sroa_leaf_load_gpr(cg, REG_RCX, ptr_leaf)
+						emit_load_mem(&cg.code, REG_RAX, REG_RCX, i32(boff), sz, signed)
+					} else {
+						emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
+						emit_load_mem(&cg.code, REG_RAX, REG_RCX, i32(boff), sz, signed)
+					}
 					return true
 				}
 			}
-			ireg := expr_local_reg(cg, n.b)
-			if ireg != REG_NONE && (ireg & 7) != 4 {
-				emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
-				emit_load_sib(&cg.code, REG_RAX, REG_RCX, ireg, scale, 0, sz, signed)
-				return true
+			ireg, idelta, iok := peel_reg_plus_const(cg, n.b)
+			if iok && (ireg & 7) != 4 {
+				boff := idelta * i64(sz)
+				if boff >= -2147483648 && boff <= 2147483647 {
+					if breg != REG_NONE {
+						emit_load_sib(&cg.code, REG_RAX, breg, ireg, scale, i32(boff), sz, signed)
+					} else if is_sroa_slice {
+						emit_sroa_leaf_load_gpr(cg, REG_RCX, ptr_leaf)
+						emit_load_sib(&cg.code, REG_RAX, REG_RCX, ireg, scale, i32(boff), sz, signed)
+					} else {
+						emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
+						emit_load_sib(&cg.code, REG_RAX, REG_RCX, ireg, scale, i32(boff), sz, signed)
+					}
+					return true
+				}
+			}
+		}
+	}
+
+	// Case 4: module-level constant array in `.rodata` (`K[i]`).
+	if t.kind == .Array && t.array_low == 0 && base_n.kind == .Expr_Ident && f.node_symbols[n.a] > 0 && f.node_symbols[n.a] < checker.CT_SYMBOL_BASE {
+		cs := p.symbols[f.node_symbols[n.a]]
+		if cs.kind == .Const && cs.const_is_array {
+			ireg, idelta, iok := peel_reg_plus_const(cg, n.b)
+			if iok && (ireg & 7) != 4 {
+				boff := idelta * i64(sz)
+				if boff >= -2147483648 && boff <= 2147483647 {
+					emit_addr_patchable(cg, REG_RCX, .Rodata_64, cs.rodata_offset)
+					emit_load_sib(&cg.code, REG_RAX, REG_RCX, ireg, scale, i32(boff), sz, signed)
+					return true
+				}
 			}
 		}
 	}
@@ -2409,12 +2546,12 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				}
 			}
 		}
-		// Struct scalar field access (peeled single-instruction load in `--release` for local structs & pointer bases).
+		// Struct scalar field access (SROA leaf or peeled single-instruction load in `--release`).
 		if cg.release && n.a != parser.NO_NODE {
 			base, off, is_ptr, pok := peel_selector_chain(cg, node)
 			if pok {
 				if is_ptr {
-					preg := expr_local_reg(cg, base)
+					preg := expr_scalar_gpr(cg, base)
 					if preg != REG_NONE {
 						emit_load_mem(&cg.code, REG_RAX, preg, off, p.types[tid].size, scalar_load_signed(p, tid))
 						return
@@ -2426,6 +2563,13 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				bn := f.ast.nodes[base]
 				if bn.kind == .Expr_Ident && f.node_symbols[base] >= checker.LOCAL_SYMBOL_BASE {
 					lid := f.node_symbols[base] - checker.LOCAL_SYMBOL_BASE
+					if sroa_is_bound_struct(cg, lid) {
+						lidx := sroa_find_leaf(cg, lid, u32(off), p.types[tid].size)
+						if lidx >= 0 {
+							emit_sroa_leaf_load_gpr(cg, REG_RAX, lidx)
+							return
+						}
+					}
 					if !p.locals[lid].is_ref && p.locals[lid].static_symbol == 0 {
 						emit_load_mem(&cg.code, REG_RAX, REG_RBP, local_stack_offset(cg, lid) + off, p.types[tid].size, scalar_load_signed(p, tid))
 						return
@@ -2973,13 +3117,20 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 		op_type := lt
 		if (op_type == checker.TYPE_UNTYPED_INT || op_type == checker.TYPE_UNTYPED_FLOAT) && rt != checker.TYPE_INVALID do op_type = rt
 		is_flt_op := checker.type_is_float(p, op_type) || checker.type_is_float(p, lt) || checker.type_is_float(p, rt)
+		if cg.release && !cg.no_simd && is_flt_op && (tk == .Plus || tk == .Minus || tk == .Star || tk == .Slash) {
+			is_f64 := p.types[op_type].size != 4
+			emit_expr_float_xmm(cg, node, XMM_0, 1, is_f64)
+			if is_f64 do emit_movq_gpr_xmm(&cg.code, REG_RAX, XMM_0)
+			else do emit_movd_gpr_xmm(&cg.code, REG_RAX, XMM_0)
+			return
+		}
 		is_bs_op := !is_flt_op && p.types[checker.type_unwrap_distinct(p, op_type)].kind == .Bit_Set
 		can_direct_rhs := cg.release && !is_flt_op && !is_bs_op && tk != .Slash && tk != .Percent && tk != .Percent_Percent && tk != .Plus_Pipe && tk != .Minus_Pipe && tk != .Star_Pipe && tk != .Shift_Left && tk != .Shift_Right && tk != .Ampersand_Tilde
 		rhs_op_reg := REG_RCX
 		rhs_imm_cmp := false
 		rhs_imm_val := i32(0)
 
-		rhs_reg := expr_local_reg(cg, n.b)
+		rhs_reg := expr_scalar_gpr(cg, n.b)
 		if rhs_reg != REG_NONE {
 			emit_expr_scalar(cg, n.a)
 			if can_direct_rhs {
@@ -2998,33 +3149,84 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 					emit_mov_ri64(&cg.code, REG_RCX, rv_const)
 				}
 			} else {
-				lhs_reg := expr_local_reg(cg, n.a) if (cg.release && !is_bs_op) else REG_NONE
-				if lhs_reg != REG_NONE && expr_is_pure(cg, n.b) {
-					emit_expr_scalar(cg, n.b)
-					if can_direct_rhs && (tk == .Plus || tk == .Star || tk == .Ampersand || tk == .Pipe || tk == .Tilde) {
-						rhs_op_reg = lhs_reg
-					} else {
-						emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
-						emit_mov_rr(&cg.code, REG_RAX, lhs_reg)
+				// Direct spilled-local or spilled-SROA-leaf RHS: avoid `push rax / pop rax` completely!
+				rhs_mem_ok := false
+				rhs_mem_off := i32(0)
+				rhs_mem_sz := u32(0)
+				rhs_mem_signed := false
+				if cg.release && !is_bs_op {
+					bn := f.ast.nodes[n.b]
+					if bn.kind == .Expr_Ident && f.node_symbols[n.b] >= checker.LOCAL_SYMBOL_BASE {
+						rlid := opt_resolve_local(cg, f.node_symbols[n.b] - checker.LOCAL_SYMBOL_BASE)
+						if !p.locals[rlid].is_ref && p.locals[rlid].static_symbol == 0 && local_raw_reg(cg, rlid) == REG_NONE {
+							rhs_mem_ok = true
+							rhs_mem_off = local_stack_offset(cg, rlid)
+							rhs_mem_sz = p.types[p.locals[rlid].type_id].size
+							rhs_mem_signed = scalar_load_signed(p, p.locals[rlid].type_id)
+						}
+					} else if bn.kind == .Expr_Selector && bn.a != parser.NO_NODE {
+						sbase, soff, sis_ptr, spok := sroa_peel_selector(p, cg.file_index, n.b)
+						if spok && !sis_ptr && f.ast.nodes[sbase].kind == .Expr_Ident && f.node_symbols[sbase] >= checker.LOCAL_SYMBOL_BASE {
+							slid := f.node_symbols[sbase] - checker.LOCAL_SYMBOL_BASE
+							if sroa_is_bound_struct(cg, slid) {
+								lidx := sroa_find_leaf(cg, slid, soff, p.types[rt].size)
+								if lidx >= 0 && sroa_leaf_gpr(cg, lidx) == REG_NONE && sroa_leaf_xmm(cg, lidx) == REG_NONE {
+									rhs_mem_ok = true
+									rhs_mem_off = sroa_leaf_stack_off(cg, lidx)
+									rhs_mem_sz = p.types[rt].size
+									rhs_mem_signed = scalar_load_signed(p, rt)
+								}
+							} else if !p.locals[slid].is_ref && p.locals[slid].static_symbol == 0 {
+								rhs_mem_ok = true
+								rhs_mem_off = local_stack_offset(cg, slid) + i32(soff)
+								rhs_mem_sz = p.types[rt].size
+								rhs_mem_signed = scalar_load_signed(p, rt)
+							}
+						}
 					}
-				} else if cg.release && !is_bs_op && !cg.rsi_in_use && expr_is_rsi_safe(cg, n.b) {
+				}
+				if rhs_mem_ok {
 					emit_expr_scalar(cg, n.a)
-					emit_mov_rr(&cg.code, REG_RSI, REG_RAX)
-					cg.rsi_in_use = true
-					emit_expr_scalar(cg, n.b)
-					cg.rsi_in_use = false
-					if can_direct_rhs && (tk == .Plus || tk == .Star || tk == .Ampersand || tk == .Pipe || tk == .Tilde) {
-						rhs_op_reg = REG_RSI
-					} else {
-						emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
-						emit_mov_rr(&cg.code, REG_RAX, REG_RSI)
+					if can_direct_rhs && rhs_mem_sz == 8 && (tk == .Plus || tk == .Minus || tk == .Ampersand || tk == .Pipe || tk == .Tilde) {
+						alu_op := u8(0x03)
+						if tk == .Minus do alu_op = 0x2B
+						else if tk == .Ampersand do alu_op = 0x23
+						else if tk == .Pipe do alu_op = 0x0B
+						else if tk == .Tilde do alu_op = 0x33
+						emit_alu_rm(&cg.code, alu_op, REG_RAX, REG_RBP, rhs_mem_off)
+						emit_extend(&cg.code, REG_RAX, p.types[tid].size, checker.type_is_signed(p, op_type))
+						return
 					}
+					emit_load_mem(&cg.code, REG_RCX, REG_RBP, rhs_mem_off, rhs_mem_sz, rhs_mem_signed)
 				} else {
-					emit_expr_scalar(cg, n.a)
-					cg_push(cg, REG_RAX)
-					emit_expr_scalar(cg, n.b)
-					emit_mov_rr(&cg.code, REG_RCX, REG_RAX) // right in RCX
-					cg_pop(cg, REG_RAX)                     // left in RAX
+					lhs_reg := expr_scalar_gpr(cg, n.a) if (cg.release && !is_bs_op) else REG_NONE
+					if lhs_reg != REG_NONE && expr_is_pure(cg, n.b) {
+						emit_expr_scalar(cg, n.b)
+						if can_direct_rhs && (tk == .Plus || tk == .Star || tk == .Ampersand || tk == .Pipe || tk == .Tilde) {
+							rhs_op_reg = lhs_reg
+						} else {
+							emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
+							emit_mov_rr(&cg.code, REG_RAX, lhs_reg)
+						}
+					} else if cg.release && !is_bs_op && !cg.rsi_in_use && expr_is_rsi_safe(cg, n.b) {
+						emit_expr_scalar(cg, n.a)
+						emit_mov_rr(&cg.code, REG_RSI, REG_RAX)
+						cg.rsi_in_use = true
+						emit_expr_scalar(cg, n.b)
+						cg.rsi_in_use = false
+						if can_direct_rhs && (tk == .Plus || tk == .Star || tk == .Ampersand || tk == .Pipe || tk == .Tilde) {
+							rhs_op_reg = REG_RSI
+						} else {
+							emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
+							emit_mov_rr(&cg.code, REG_RAX, REG_RSI)
+						}
+					} else {
+						emit_expr_scalar(cg, n.a)
+						cg_push(cg, REG_RAX)
+						emit_expr_scalar(cg, n.b)
+						emit_mov_rr(&cg.code, REG_RCX, REG_RAX) // right in RCX
+						cg_pop(cg, REG_RAX)                     // left in RAX
+					}
 				}
 			}
 		} else {
@@ -3390,6 +3592,19 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 					cg_add_rsp(cg, slot_sz)
 					return
 				}
+				if cg.release && f.ast.nodes[n.b].kind == .Expr_Ident && f.node_symbols[n.b] >= checker.LOCAL_SYMBOL_BASE {
+					slid := f.node_symbols[n.b] - checker.LOCAL_SYMBOL_BASE
+					if sroa_local_kind(cg, slid) == .Slice {
+						srel := slid - cg.regalloc.first_local
+						emit_sroa_leaf_load_gpr(cg, REG_RAX, i32(cg.regalloc.sroa_first[srel]) + 1)
+						return
+					}
+				}
+				if cg.release && is_lvalue(cg, n.b) {
+					emit_addr(cg, n.b)
+					emit_load_mem(&cg.code, REG_RAX, REG_RAX, 8, 8, true)
+					return
+				}
 				cg_sub_rsp(cg, 16)
 				emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
 				emit_expr_into(cg, n.b, REG_RDI)
@@ -3401,6 +3616,19 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				at := f.node_types[n.b]
 				if p.types[at].kind == .Array {
 					emit_addr(cg, n.b)
+					return
+				}
+				if cg.release && f.ast.nodes[n.b].kind == .Expr_Ident && f.node_symbols[n.b] >= checker.LOCAL_SYMBOL_BASE {
+					slid := f.node_symbols[n.b] - checker.LOCAL_SYMBOL_BASE
+					if sroa_local_kind(cg, slid) == .Slice {
+						srel := slid - cg.regalloc.first_local
+						emit_sroa_leaf_load_gpr(cg, REG_RAX, i32(cg.regalloc.sroa_first[srel]))
+						return
+					}
+				}
+				if cg.release && is_lvalue(cg, n.b) {
+					emit_addr(cg, n.b)
+					emit_load_mem(&cg.code, REG_RAX, REG_RAX, 0, 8, false)
 					return
 				}
 				cg_sub_rsp(cg, 16)
@@ -3452,8 +3680,14 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 					emit_mov_rr(&cg.code, REG_RAX, REG_RCX)
 					return
 				}
-				// Portable Kernighan popcount loop (no SSE4.2/POPCNT CPUID dependency).
+				// Portable SWAR popcount in `--release` (no POPCNT CPUID dependency); Kernighan loop in debug.
 				emit_expr_scalar(cg, n.b)
+				if cg.release {
+					bt := f.node_types[n.b]
+					bsz := p.types[checker.type_unwrap_distinct(p, bt)].size
+					emit_swar_popcount_rax(cg, bsz)
+					return
+				}
 				emit_mov_ri64(&cg.code, REG_RCX, 0)
 				loop_pos := cg.code.length
 				emit_test_rr(&cg.code, REG_RAX, REG_RAX)
@@ -3808,6 +4042,9 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				return
 			}
 			if bi == checker.BUILTIN_SIMD_EXTRACT_MSBS || bi == checker.BUILTIN_BITS {
+				if try_emit_bits_simd16_bool_sse2(cg, n.b) {
+					return
+				}
 				vt := p.types[f.node_types[n.b]]
 				et := p.types[vt.element_type]
 				buf_sz := u32(32) if vt.size > 16 else u32(16)
@@ -4162,7 +4399,9 @@ emit_expand_call :: proc(cg: ^Codegen, call_node: u32, is_into: bool, dst_reg: u
 			emit_lea_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, ab.local_id))
 			emit_source_place(cg, inst.call_file, inst.call_token, REG_RDI)
 		} else if ab.arg_node == parser.NO_NODE {
-			if local_reg(cg, ab.local_id) != REG_NONE {
+			if local_xmm(cg, ab.local_id) != REG_NONE {
+				emit_xorps_rr(&cg.code, local_xmm(cg, ab.local_id), local_xmm(cg, ab.local_id))
+			} else if local_reg(cg, ab.local_id) != REG_NONE {
 				emit_mov_ri64(&cg.code, local_reg(cg, ab.local_id), 0)
 			} else {
 				emit_lea_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, ab.local_id))
@@ -4172,7 +4411,7 @@ emit_expand_call :: proc(cg: ^Codegen, call_node: u32, is_into: bool, dst_reg: u
 			saved_arg_fi := cg.file_index
 			cg.file_index = ab.arg_file
 			cg.fold_gen += 1
-			if local_reg(cg, ab.local_id) != REG_NONE {
+			if local_reg(cg, ab.local_id) != REG_NONE || local_xmm(cg, ab.local_id) != REG_NONE {
 				emit_expr_scalar(cg, ab.arg_node)
 				emit_store_local(cg, ab.local_id, REG_RAX)
 			} else {
@@ -4197,7 +4436,9 @@ emit_expand_call :: proc(cg: ^Codegen, call_node: u32, is_into: bool, dst_reg: u
 					gvn_invalidate_local(cg, rlid)
 					opt_bb_clear_local(cg, rlid)
 				}
-				if local_reg(cg, rlid) != REG_NONE {
+				if local_xmm(cg, rlid) != REG_NONE {
+					emit_xorps_rr(&cg.code, local_xmm(cg, rlid), local_xmm(cg, rlid))
+				} else if local_reg(cg, rlid) != REG_NONE {
 					emit_mov_ri64(&cg.code, local_reg(cg, rlid), 0)
 				} else {
 					emit_lea_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, rlid))
@@ -4448,6 +4689,29 @@ emit_inlined_call :: proc(cg: ^Codegen, call_node: u32, callee_sym: u32) {
 		}
 	}
 
+	// Fast path: 2-param unsigned rotate helper with constant shift -> single `rol`/`ror` (zero stack spill!).
+	if cg.release && pt.field_count == 2 {
+		is_left, is_64, rok := opt_match_rotate_body(p, callee_sym)
+		if rok {
+			saved_fi_r := cg.file_index
+			cg.file_index = param_files[1]
+			cg.fold_gen += 1
+			kv, kok := fold_const_int_typed(cg, param_nodes[1])
+			w := u64(64) if is_64 else u64(32)
+			if kok && kv > 0 && kv < w {
+				cg.file_index = param_files[0]
+				cg.fold_gen += 1
+				emit_expr_scalar(cg, param_nodes[0])
+				emit_rotate_imm8(&cg.code, u8(0) if is_left else u8(1), REG_RAX, u8(kv), is_64)
+				cg.file_index = saved_fi_r
+				cg.fold_gen += 1
+				return
+			}
+			cg.file_index = saved_fi_r
+			cg.fold_gen += 1
+		}
+	}
+
 	// Evaluate each argument in the caller's context before entering the inline frame.
 	// Stage earlier spilled arguments on the stack so nested inlined calls inside later
 	// argument expressions cannot overwrite `cg.inline_frame_base` slots.
@@ -4459,6 +4723,14 @@ emit_inlined_call :: proc(cg: ^Codegen, call_node: u32, callee_sym: u32) {
 		pf := p.fields[pt.first_field + i]
 		plid := csym.first_local + i
 		p_written := inline_stmt_writes_local(p, csym.file_index, cdecl.c, plid)
+		rem_pure := true
+		for j := i + 1; j < pt.field_count; j += 1 {
+			cg.file_index = param_files[j]
+			if !expr_is_pure(cg, param_nodes[j]) {
+				rem_pure = false
+				break
+			}
+		}
 		cg.file_index = param_files[i]
 		cg.fold_gen += 1
 		arg_node := param_nodes[i]
@@ -4470,14 +4742,27 @@ emit_inlined_call :: proc(cg: ^Codegen, call_node: u32, callee_sym: u32) {
 				fr.const_val[i] = normalize_scalar_bits(p, pf.type_id, cv)
 				continue
 			}
-			areg := expr_local_reg(cg, arg_node)
+			areg := expr_scalar_gpr(cg, arg_node)
 			if areg != REG_NONE {
 				is_callee_saved := areg == REG_RBX || areg == REG_R12 || areg == REG_R13 || areg == REG_R14 || areg == REG_R15
-				if is_callee_saved || i + 1 == pt.field_count {
+				if is_callee_saved || rem_pure {
 					arg_t := p.files[cg.file_index].node_types[arg_node]
 					if !checker.type_is_float(p, arg_t) && p.types[arg_t].size == p.types[pf.type_id].size {
 						if p.types[pf.type_id].size == 8 || scalar_load_signed(p, arg_t) == scalar_load_signed(p, pf.type_id) {
 							fr.regs[i] = areg
+							continue
+						}
+					}
+				}
+			}
+			af := &p.files[cg.file_index]
+			if rem_pure && af.ast.nodes[arg_node].kind == .Expr_Ident && af.node_symbols[arg_node] >= checker.LOCAL_SYMBOL_BASE {
+				clid := opt_resolve_local(cg, af.node_symbols[arg_node] - checker.LOCAL_SYMBOL_BASE)
+				if !p.locals[clid].is_ref && p.locals[clid].static_symbol == 0 && local_raw_reg(cg, clid) == REG_NONE {
+					arg_t := af.node_types[arg_node]
+					if !checker.type_is_float(p, arg_t) && p.types[arg_t].size == p.types[pf.type_id].size {
+						if p.types[pf.type_id].size == 8 || scalar_load_signed(p, arg_t) == scalar_load_signed(p, pf.type_id) {
+							fr.slot_offsets[i] = local_stack_offset(cg, clid)
 							continue
 						}
 					}
@@ -5602,7 +5887,12 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 		sz := p.types[tid].size
 		if sz == 0 do sz = 8
 		if cg.release {
-			sreg := expr_local_reg(cg, node)
+			sxmm := expr_scalar_xmm(cg, node)
+			if sxmm != REG_NONE {
+				emit_movsf_store(&cg.code, dst_reg, 0, sxmm, sz != 4)
+				return
+			}
+			sreg := expr_scalar_gpr(cg, node)
 			if sreg != REG_NONE {
 				emit_store_mem(&cg.code, dst_reg, 0, sreg, sz)
 				return
@@ -6166,6 +6456,9 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 		tk := f.ast.tokens[n.token].kind
 		vt := p.types[tid]
 		if tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal {
+			if try_emit_simd16_eq_sse2(cg, node, dst_reg) {
+				return
+			}
 			// `#simd[N]T <cmp> #simd[N]T` -> `#simd[N]bool` (0 or 1 per lane).
 			lt := p.types[f.node_types[n.a]]
 			elem_t := lt.element_type
@@ -6400,6 +6693,13 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 				return
 			}
 		}
+		if n.kind == .Expr_Ident && sym >= checker.LOCAL_SYMBOL_BASE {
+			lid := sym - checker.LOCAL_SYMBOL_BASE
+			if sroa_local_kind(cg, lid) != .None {
+				emit_sroa_materialize_range(cg, lid, 0, p.types[tid].size, dst_reg)
+				return
+			}
+		}
 		cg_push(cg, dst_reg)
 		emit_addr(cg, node)
 		emit_mov_rr(&cg.code, REG_RSI, REG_RAX)
@@ -6444,6 +6744,16 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 		}
 	}
 	if n.kind == .Expr_Selector {
+		if cg.release && n.a != parser.NO_NODE {
+			sbase, soff, sis_ptr, spok := sroa_peel_selector(p, cg.file_index, node)
+			if spok && !sis_ptr && f.ast.nodes[sbase].kind == .Expr_Ident && f.node_symbols[sbase] >= checker.LOCAL_SYMBOL_BASE {
+				slid := f.node_symbols[sbase] - checker.LOCAL_SYMBOL_BASE
+				if sroa_local_kind(cg, slid) == .Struct {
+					emit_sroa_materialize_range(cg, slid, soff, p.types[tid].size, dst_reg)
+					return
+				}
+			}
+		}
 		if n.a != parser.NO_NODE && f.node_types[n.a] != checker.TYPE_INVALID {
 			bt := checker.type_unwrap_distinct(p, f.node_types[n.a])
 			if p.types[bt].kind == .Struct && !is_lvalue(cg, n.a) {
@@ -6573,6 +6883,10 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 		sym := f.node_symbols[node]
 		if sym >= checker.EXPAND_SYMBOL_BASE && sym < checker.BUILTIN_SYMBOL_BASE {
 			emit_expand_call(cg, node, true, dst_reg)
+			return
+		}
+		if cg.release && cg.inline_depth == 0 && cg.inline_frame_base != 0 && sym > 0 && sym < checker.CT_SYMBOL_BASE && opt_can_inline_struct_proc(p, sym) {
+			emit_inlined_struct_call(cg, node, sym, dst_reg, 0xFFFFFFFF, 0, tid)
 			return
 		}
 		if sym >= 0x20000000 && sym < checker.EXPAND_SYMBOL_BASE {
@@ -7285,6 +7599,16 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 				}
 				emit_store_mem(&cg.code, REG_RSP, 8, REG_RAX, 8)
 			}
+		} else if cg.release && t.kind == .Slice && f.ast.nodes[n.a].kind == .Expr_Ident && f.node_symbols[n.a] >= checker.LOCAL_SYMBOL_BASE && sroa_local_kind(cg, f.node_symbols[n.a] - checker.LOCAL_SYMBOL_BASE) == .Slice {
+			slid := f.node_symbols[n.a] - checker.LOCAL_SYMBOL_BASE
+			srel := slid - cg.regalloc.first_local
+			first := i32(cg.regalloc.sroa_first[srel])
+			emit_sroa_leaf_load_gpr(cg, REG_RAX, first)
+			emit_store_mem(&cg.code, REG_RSP, 0, REG_RAX, 8)
+			if n.c == parser.NO_NODE {
+				emit_sroa_leaf_load_gpr(cg, REG_RAX, first + 1)
+				emit_store_mem(&cg.code, REG_RSP, 8, REG_RAX, 8)
+			}
 		} else {
 			emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
 			emit_expr_into(cg, n.a, REG_RDI)
@@ -7417,10 +7741,81 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 			return
 		}
 
-		// Struct or fixed array: zero destination, then write each initializer.
+		// Struct or fixed array: skip redundant zero-fill in `--release` when every byte of a packed/no-padding struct is initialized.
+		skip_zero := false
+		all_fields_rdi_safe := false
+		if cg.release && t.kind == .Struct && !t.is_raw_union && t.field_count > 0 && t.field_count <= 32 {
+			fmask := u32(0)
+			fbytes := u32(0)
+			rdi_ok := true
+			cpos := u32(0)
+			ccur := n.b
+			for ccur != parser.NO_NODE {
+				en := f.ast.nodes[ccur]
+				fid := u32(0)
+				val_n := ccur
+				valid := false
+				if en.kind == .Field_Init {
+					fid = f.node_symbols[ccur]
+					val_n = en.a
+					if fid >= t.first_field && fid < t.first_field + t.field_count do valid = true
+				} else if cpos < t.field_count {
+					fid = t.first_field + cpos
+					cpos += 1
+					valid = true
+				}
+				if valid {
+					fi := fid - t.first_field
+					bit := u32(1) << fi
+					if (fmask & bit) == 0 {
+						fmask |= bit
+						fbytes += type_size_safe(p, p.fields[fid].type_id)
+					}
+					ft := p.fields[fid].type_id
+					if !is_scalar_type(p, ft) || !expr_is_rsi_safe(cg, val_n) {
+						rdi_ok = false
+					}
+				} else {
+					rdi_ok = false
+				}
+				ccur = en.next
+			}
+			all_mask := ~u32(0) if t.field_count == 32 else ((u32(1) << t.field_count) - 1)
+			if fmask == all_mask && fbytes == t.size {
+				skip_zero = true
+				all_fields_rdi_safe = rdi_ok
+			}
+		}
+
+		if all_fields_rdi_safe {
+			if dst_reg != REG_RDI do emit_mov_rr(&cg.code, REG_RDI, dst_reg)
+			pos := u32(0)
+			cur := n.b
+			for cur != parser.NO_NODE {
+				en := f.ast.nodes[cur]
+				fid := f.node_symbols[cur] if en.kind == .Field_Init else (t.first_field + pos)
+				val_n := en.a if en.kind == .Field_Init else cur
+				if en.kind != .Field_Init do pos += 1
+				fld := p.fields[fid]
+				fsz := p.types[fld.type_id].size
+				if fsz == 0 do fsz = 8
+				sreg := expr_scalar_gpr(cg, val_n)
+				if sreg != REG_NONE {
+					emit_store_mem(&cg.code, REG_RDI, i32(fld.offset), sreg, fsz)
+				} else {
+					emit_expr_scalar(cg, val_n)
+					emit_store_mem(&cg.code, REG_RDI, i32(fld.offset), REG_RAX, fsz)
+				}
+				cur = en.next
+			}
+			return
+		}
+
 		cg_push(cg, dst_reg)
-		emit_mov_rr(&cg.code, REG_RDI, dst_reg)
-		emit_zero_bytes_const(&cg.code, t.size)
+		if !skip_zero {
+			emit_mov_rr(&cg.code, REG_RDI, dst_reg)
+			emit_zero_bytes_const(&cg.code, t.size)
+		}
 
 		if t.kind == .Struct {
 			pos := u32(0)
@@ -7552,10 +7947,16 @@ try_emit_fast_scalar_store :: proc(cg: ^Codegen, lhs_node: u32, rhs_node: u32, l
 		base, off, is_ptr, pok := peel_selector_chain(cg, lhs_node)
 		if pok {
 			if is_ptr {
-				preg := expr_local_reg(cg, base)
+				preg := expr_scalar_gpr(cg, base)
 				if preg != REG_NONE {
-					sreg := expr_local_reg(cg, rhs_node)
-					if sreg != REG_NONE {
+					sxmm := expr_scalar_xmm(cg, rhs_node)
+					sreg := expr_scalar_gpr(cg, rhs_node)
+					if sxmm != REG_NONE && (sz == 4 || sz == 8) {
+						emit_movsf_store(&cg.code, preg, off, sxmm, sz != 4)
+					} else if !cg.no_simd && checker.type_is_float(p, lt) && (sz == 4 || sz == 8) {
+						emit_expr_float_xmm(cg, rhs_node, XMM_0, 1, sz != 4)
+						emit_movsf_store(&cg.code, preg, off, XMM_0, sz != 4)
+					} else if sreg != REG_NONE {
 						emit_store_mem(&cg.code, preg, off, sreg, sz)
 					} else {
 						emit_expr_scalar(cg, rhs_node)
@@ -7567,8 +7968,8 @@ try_emit_fast_scalar_store :: proc(cg: ^Codegen, lhs_node: u32, rhs_node: u32, l
 				bn := f.ast.nodes[base]
 				if bn.kind == .Expr_Ident && f.node_symbols[base] >= checker.LOCAL_SYMBOL_BASE {
 					lid := f.node_symbols[base] - checker.LOCAL_SYMBOL_BASE
-					if !p.locals[lid].is_ref && p.locals[lid].static_symbol == 0 {
-						sreg := expr_local_reg(cg, rhs_node)
+					if !p.locals[lid].is_ref && p.locals[lid].static_symbol == 0 && sroa_local_kind(cg, lid) == .None {
+						sreg := expr_scalar_gpr(cg, rhs_node)
 						if sreg != REG_NONE {
 							emit_store_mem(&cg.code, REG_RBP, local_stack_offset(cg, lid) + off, sreg, sz)
 						} else {
@@ -7600,7 +8001,7 @@ try_emit_fast_scalar_store :: proc(cg: ^Codegen, lhs_node: u32, rhs_node: u32, l
 				if cok {
 					boff := i64(aoff) + i64(cidx) * i64(sz)
 					if boff >= -2147483648 && boff <= 2147483647 {
-						sreg := expr_local_reg(cg, rhs_node)
+						sreg := expr_scalar_gpr(cg, rhs_node)
 						if sreg != REG_NONE {
 							emit_store_mem(&cg.code, REG_RBP, i32(boff), sreg, sz)
 						} else {
@@ -7610,9 +8011,9 @@ try_emit_fast_scalar_store :: proc(cg: ^Codegen, lhs_node: u32, rhs_node: u32, l
 						return true
 					}
 				}
-				ireg := expr_local_reg(cg, ln.b)
+				ireg := expr_scalar_gpr(cg, ln.b)
 				if ireg != REG_NONE && (ireg & 7) != 4 {
-					sreg := expr_local_reg(cg, rhs_node)
+					sreg := expr_scalar_gpr(cg, rhs_node)
 					if sreg != REG_NONE {
 						emit_store_sib(&cg.code, REG_RBP, ireg, scale, aoff, sreg, sz)
 					} else {
@@ -7625,13 +8026,13 @@ try_emit_fast_scalar_store :: proc(cg: ^Codegen, lhs_node: u32, rhs_node: u32, l
 		}
 
 		if t.kind == .Pointer && p.types[checker.type_unwrap_distinct(p, t.element_type)].kind != .Slice && p.types[checker.type_unwrap_distinct(p, t.element_type)].kind != .String {
-			preg := expr_local_reg(cg, ln.a)
+			preg := expr_scalar_gpr(cg, ln.a)
 			if preg != REG_NONE {
 				cidx, cok := fold_const_int_typed(cg, ln.b)
 				if cok {
 					boff := i64(cidx) * i64(sz)
 					if boff >= -2147483648 && boff <= 2147483647 {
-						sreg := expr_local_reg(cg, rhs_node)
+						sreg := expr_scalar_gpr(cg, rhs_node)
 						if sreg != REG_NONE {
 							emit_store_mem(&cg.code, preg, i32(boff), sreg, sz)
 						} else {
@@ -7641,9 +8042,9 @@ try_emit_fast_scalar_store :: proc(cg: ^Codegen, lhs_node: u32, rhs_node: u32, l
 						return true
 					}
 				}
-				ireg := expr_local_reg(cg, ln.b)
+				ireg := expr_scalar_gpr(cg, ln.b)
 				if ireg != REG_NONE && (ireg & 7) != 4 {
-					sreg := expr_local_reg(cg, rhs_node)
+					sreg := expr_scalar_gpr(cg, rhs_node)
 					if sreg != REG_NONE {
 						emit_store_sib(&cg.code, preg, ireg, scale, 0, sreg, sz)
 					} else {
@@ -7658,16 +8059,62 @@ try_emit_fast_scalar_store :: proc(cg: ^Codegen, lhs_node: u32, rhs_node: u32, l
 		if t.kind == .Slice && base_n.kind == .Expr_Ident && f.node_symbols[ln.a] >= checker.LOCAL_SYMBOL_BASE {
 			slid := f.node_symbols[ln.a] - checker.LOCAL_SYMBOL_BASE
 			if !p.locals[slid].is_ref && p.locals[slid].static_symbol == 0 {
+				is_sroa_slice := sroa_local_kind(cg, slid) == .Slice
+				ptr_leaf := i32(cg.regalloc.sroa_first[slid - cg.regalloc.first_local]) if is_sroa_slice else i32(-1)
+				breg := sroa_leaf_gpr(cg, ptr_leaf) if is_sroa_slice else REG_NONE
 				soff := local_stack_offset(cg, slid)
-				ireg := expr_local_reg(cg, ln.b)
+				cidx, cok := fold_const_int_typed(cg, ln.b)
+				if cok {
+					boff := i64(cidx) * i64(sz)
+					if boff >= -2147483648 && boff <= 2147483647 {
+						sxmm := expr_scalar_xmm(cg, rhs_node)
+						sreg := expr_scalar_gpr(cg, rhs_node)
+						if breg != REG_NONE {
+							if sxmm != REG_NONE && (sz == 4 || sz == 8) {
+								emit_movsf_store(&cg.code, breg, i32(boff), sxmm, sz != 4)
+							} else if sreg != REG_NONE {
+								emit_store_mem(&cg.code, breg, i32(boff), sreg, sz)
+							} else {
+								emit_expr_scalar(cg, rhs_node)
+								emit_store_mem(&cg.code, breg, i32(boff), REG_RAX, sz)
+							}
+							return true
+						}
+					}
+				}
+				ireg := expr_scalar_gpr(cg, ln.b)
 				if ireg != REG_NONE && (ireg & 7) != 4 {
-					sreg := expr_local_reg(cg, rhs_node)
-					if sreg != REG_NONE {
-						emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
+					sxmm := expr_scalar_xmm(cg, rhs_node)
+					sreg := expr_scalar_gpr(cg, rhs_node)
+					if breg != REG_NONE {
+						if sxmm != REG_NONE && (sz == 4 || sz == 8) {
+							emit_movsf_store_sib(&cg.code, breg, ireg, scale, 0, sxmm, sz != 4)
+						} else if !cg.no_simd && checker.type_is_float(p, lt) && (sz == 4 || sz == 8) {
+							emit_expr_float_xmm(cg, rhs_node, XMM_0, 1, sz != 4)
+							emit_movsf_store_sib(&cg.code, breg, ireg, scale, 0, XMM_0, sz != 4)
+						} else if sreg != REG_NONE {
+							emit_store_sib(&cg.code, breg, ireg, scale, 0, sreg, sz)
+						} else {
+							emit_expr_scalar(cg, rhs_node)
+							emit_store_sib(&cg.code, breg, ireg, scale, 0, REG_RAX, sz)
+						}
+					} else if sxmm != REG_NONE && (sz == 4 || sz == 8) {
+						if is_sroa_slice do emit_sroa_leaf_load_gpr(cg, REG_RCX, ptr_leaf)
+						else do emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
+						emit_movsf_store_sib(&cg.code, REG_RCX, ireg, scale, 0, sxmm, sz != 4)
+					} else if !cg.no_simd && checker.type_is_float(p, lt) && (sz == 4 || sz == 8) {
+						emit_expr_float_xmm(cg, rhs_node, XMM_0, 1, sz != 4)
+						if is_sroa_slice do emit_sroa_leaf_load_gpr(cg, REG_RCX, ptr_leaf)
+						else do emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
+						emit_movsf_store_sib(&cg.code, REG_RCX, ireg, scale, 0, XMM_0, sz != 4)
+					} else if sreg != REG_NONE {
+						if is_sroa_slice do emit_sroa_leaf_load_gpr(cg, REG_RCX, ptr_leaf)
+						else do emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
 						emit_store_sib(&cg.code, REG_RCX, ireg, scale, 0, sreg, sz)
 					} else {
 						emit_expr_scalar(cg, rhs_node)
-						emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
+						if is_sroa_slice do emit_sroa_leaf_load_gpr(cg, REG_RCX, ptr_leaf)
+						else do emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
 						emit_store_sib(&cg.code, REG_RCX, ireg, scale, 0, REG_RAX, sz)
 					}
 					return true
@@ -7696,14 +8143,41 @@ emit_branch_cond :: proc(cg: ^Codegen, node: u32, jump_on_true: bool) -> u32 {
 				rt := f.node_types[n.b]
 				op_type := lt
 				if (op_type == checker.TYPE_UNTYPED_INT || op_type == checker.TYPE_UNTYPED_FLOAT) && rt != checker.TYPE_INVALID do op_type = rt
+				is_flt_cmp := is_scalar_type(p, lt) && is_scalar_type(p, rt) &&
+				              (checker.type_is_float(p, op_type) || checker.type_is_float(p, lt) || checker.type_is_float(p, rt))
+				if !cg.no_simd && is_flt_cmp && (tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal) {
+					is_f64 := p.types[op_type].size != 4
+					axmm := expr_scalar_xmm(cg, n.a)
+					bxmm := expr_scalar_xmm(cg, n.b)
+					if axmm != REG_NONE && bxmm != REG_NONE {
+						if tk == .Greater || tk == .Greater_Equal do emit_ucomi(&cg.code, is_f64, axmm, bxmm)
+						else do emit_ucomi(&cg.code, is_f64, bxmm, axmm)
+					} else {
+						emit_expr_float_xmm(cg, n.a, XMM_0, 1, is_f64)
+						if float_expr_is_xmm_safe(cg, n.b) {
+							emit_expr_float_xmm(cg, n.b, XMM_1, 2, is_f64)
+						} else {
+							cg_sub_rsp(cg, 16)
+							emit_movsf_store(&cg.code, REG_RSP, 0, XMM_0, is_f64)
+							emit_expr_float_xmm(cg, n.b, XMM_1, 2, is_f64)
+							emit_movsf_load(&cg.code, XMM_0, REG_RSP, 0, is_f64)
+							cg_add_rsp(cg, 16)
+						}
+						reset_statement_stack(cg)
+						if tk == .Greater || tk == .Greater_Equal do emit_ucomi(&cg.code, is_f64, XMM_0, XMM_1)
+						else do emit_ucomi(&cg.code, is_f64, XMM_1, XMM_0)
+					}
+					true_cc := CC_A if (tk == .Greater || tk == .Less) else CC_AE
+					return emit_jcc(&cg.code, true_cc if jump_on_true else (true_cc ~ 1))
+				}
 				is_special := !is_scalar_type(p, lt) || !is_scalar_type(p, rt) ||
 				              checker.type_is_string(p, lt) || checker.type_is_string(p, rt) ||
 				              checker.type_is_float(p, op_type) || checker.type_is_float(p, lt) || checker.type_is_float(p, rt) ||
 				              p.types[checker.type_unwrap_distinct(p, op_type)].kind == .Bit_Set
 				if !is_special {
 					signed := checker.type_is_signed(p, op_type)
-					lhs_reg := expr_local_reg(cg, n.a)
-					rhs_reg := expr_local_reg(cg, n.b)
+					lhs_reg := expr_scalar_gpr(cg, n.a)
+					rhs_reg := expr_scalar_gpr(cg, n.b)
 					rv, rok := fold_const_int_typed(cg, n.b)
 					rv_imm := rok && u64(i64(i32(rv))) == rv
 					if lhs_reg == REG_NONE && cg.inline_depth == 0 {
@@ -7754,7 +8228,7 @@ emit_branch_cond :: proc(cg: ^Codegen, node: u32, jump_on_true: bool) -> u32 {
 				}
 			}
 		}
-		lreg := expr_local_reg(cg, node)
+		lreg := expr_scalar_gpr(cg, node)
 		if lreg != REG_NONE {
 			emit_test_rr(&cg.code, lreg, lreg)
 			return emit_jcc(&cg.code, CC_NE if jump_on_true else CC_E)
@@ -7919,7 +8393,14 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 				}
 				return
 			}
+			if cg.release && sroa_local_kind(cg, lid) != .None {
+				gvn_invalidate_local(cg, lid)
+				emit_sroa_assign_range(cg, lid, 0, loc.type_id, n.c, false)
+				reset_statement_stack(cg)
+				return
+			}
 			reg := local_reg(cg, lid)
+			xreg := local_xmm(cg, lid)
 			if cg.release {
 				gvn_invalidate_local(cg, lid)
 				if n.c == parser.NO_NODE {
@@ -7930,7 +8411,22 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 					else do opt_bb_clear_local(cg, lid)
 				}
 			}
-			if reg != REG_NONE {
+			if xreg != REG_NONE {
+				if n.c != parser.NO_NODE {
+					is_f64 := p.types[loc.type_id].size != 4
+					if cg.release && !cg.no_simd {
+						if !try_emit_float_direct_load_or_op(cg, n.c, xreg, XMM_0, 0, is_f64) {
+							emit_expr_float_xmm(cg, n.c, XMM_0, 1, is_f64)
+							emit_movaps_rr(&cg.code, xreg, XMM_0)
+						}
+					} else {
+						emit_expr_scalar(cg, n.c)
+						emit_store_local(cg, lid, REG_RAX)
+					}
+				} else {
+					emit_xorps_rr(&cg.code, xreg, xreg)
+				}
+			} else if reg != REG_NONE {
 				if n.c != parser.NO_NODE {
 					if cg.release {
 						cv, cok := fold_const_int_typed(cg, n.c)
@@ -7947,12 +8443,21 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 				}
 			} else if cg.release && is_scalar_type(p, loc.type_id) && p.types[loc.type_id].kind != .Union {
 				sz := p.types[loc.type_id].size
-				if n.c != parser.NO_NODE {
-					emit_expr_scalar(cg, n.c)
+				if !cg.no_simd && checker.type_is_float(p, loc.type_id) && (sz == 4 || sz == 8) {
+					if n.c != parser.NO_NODE {
+						emit_expr_float_xmm(cg, n.c, XMM_0, 1, sz != 4)
+					} else {
+						emit_xorps_rr(&cg.code, XMM_0, XMM_0)
+					}
+					emit_movsf_store(&cg.code, REG_RBP, local_stack_offset(cg, lid), XMM_0, sz != 4)
 				} else {
-					emit_mov_ri64(&cg.code, REG_RAX, 0)
+					if n.c != parser.NO_NODE {
+						emit_expr_scalar(cg, n.c)
+					} else {
+						emit_mov_ri64(&cg.code, REG_RAX, 0)
+					}
+					emit_store_mem(&cg.code, REG_RBP, local_stack_offset(cg, lid), REG_RAX, sz)
 				}
-				emit_store_mem(&cg.code, REG_RBP, local_stack_offset(cg, lid), REG_RAX, sz)
 			} else {
 				emit_lea_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, lid))
 				if n.c != parser.NO_NODE {
@@ -7970,8 +8475,11 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 				opt_bb_clear_local(cg, lid)
 				gvn_invalidate_local(cg, lid)
 				if loc.name != "_" {
+					xreg := local_xmm(cg, lid)
 					reg := local_reg(cg, lid)
-					if reg != REG_NONE {
+					if xreg != REG_NONE {
+						emit_xorps_rr(&cg.code, xreg, xreg)
+					} else if reg != REG_NONE {
 						emit_mov_ri64(&cg.code, reg, 0)
 					} else {
 						emit_lea_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, lid))
@@ -7991,7 +8499,8 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 				gvn_invalidate_local(cg, lid)
 				if loc.name != "_" {
 					reg := local_reg(cg, lid)
-					if reg != REG_NONE {
+					xreg := local_xmm(cg, lid)
+					if reg != REG_NONE || xreg != REG_NONE {
 						emit_expr_scalar(cg, rcur)
 						emit_store_local(cg, lid, REG_RAX)
 					} else {
@@ -8022,8 +8531,11 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 				gvn_invalidate_local(cg, lid)
 				if loc.name != "_" && !(cg.release && opt_local_skip_store(cg, lid)) {
 					field := p.fields[tup.first_field + idx]
+					xreg := local_xmm(cg, lid)
 					reg := local_reg(cg, lid)
-					if reg != REG_NONE {
+					if xreg != REG_NONE {
+						emit_movsf_load(&cg.code, xreg, REG_RSP, i32(field.offset), p.types[field.type_id].size != 4)
+					} else if reg != REG_NONE {
 						emit_load_mem(&cg.code, reg, REG_RSP, i32(field.offset), p.types[field.type_id].size, scalar_load_signed(p, loc.type_id))
 					} else {
 						emit_lea_mem(&cg.code, REG_RSI, REG_RSP, i32(field.offset))
@@ -8084,8 +8596,11 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 						} else {
 							gvn_invalidate_mem(cg)
 						}
+						lhs_xr := expr_local_xmm(cg, cur)
 						lhs_r := expr_local_reg(cg, cur)
-						if lhs_r != REG_NONE {
+						if lhs_xr != REG_NONE {
+							emit_movsf_load(&cg.code, lhs_xr, REG_RSP, i32(roffs[k]), rsizes[k] != 4)
+						} else if lhs_r != REG_NONE {
 							lid := f.node_symbols[cur] - checker.LOCAL_SYMBOL_BASE
 							emit_load_mem(&cg.code, lhs_r, REG_RSP, i32(roffs[k]), rsizes[k], scalar_load_signed(p, p.locals[lid].type_id))
 						} else {
@@ -8122,8 +8637,11 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 					} else {
 						gvn_invalidate_mem(cg)
 					}
+					lhs_xr := expr_local_xmm(cg, cur)
 					lhs_r := expr_local_reg(cg, cur)
-					if lhs_r != REG_NONE {
+					if lhs_xr != REG_NONE {
+						emit_movsf_load(&cg.code, lhs_xr, REG_RSP, i32(field.offset), p.types[field.type_id].size != 4)
+					} else if lhs_r != REG_NONE {
 						lid := f.node_symbols[cur] - checker.LOCAL_SYMBOL_BASE
 						emit_load_mem(&cg.code, lhs_r, REG_RSP, i32(field.offset), p.types[field.type_id].size, scalar_load_signed(p, p.locals[lid].type_id))
 					} else {
@@ -8222,6 +8740,7 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 		lhs_is_local := lhs_node.kind == .Expr_Ident && f.node_symbols[n.a] >= checker.LOCAL_SYMBOL_BASE
 		lhs_lid := (f.node_symbols[n.a] - checker.LOCAL_SYMBOL_BASE) if lhs_is_local else u32(0)
 		lhs_reg := local_reg(cg, lhs_lid) if lhs_is_local else REG_NONE
+		lhs_xmm := local_xmm(cg, lhs_lid) if lhs_is_local else REG_NONE
 		if tk == .Assign {
 			if lhs_is_local && cg.release && opt_local_skip_store(cg, lhs_lid) {
 				if !expr_is_pure(cg, n.b) {
@@ -8240,6 +8759,24 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 					new_bb_val = cv
 				}
 			}
+			if lhs_xmm != REG_NONE {
+				is_f64 := p.types[lt].size != 4
+				if cg.release && !cg.no_simd {
+					if !try_emit_float_direct_load_or_op(cg, n.b, lhs_xmm, XMM_0, 0, is_f64) {
+						emit_expr_float_xmm(cg, n.b, XMM_0, 1, is_f64)
+						emit_movaps_rr(&cg.code, lhs_xmm, XMM_0)
+					}
+				} else {
+					emit_expr_scalar(cg, n.b)
+					emit_store_local(cg, lhs_lid, REG_RAX)
+				}
+				if lhs_is_local && cg.release {
+					gvn_invalidate_local(cg, lhs_lid)
+					opt_bb_clear_local(cg, lhs_lid)
+				}
+				reset_statement_stack(cg)
+				return
+			}
 			if lhs_reg != REG_NONE {
 				if cg.release && new_bb_valid && !checker.type_is_float(p, lt) {
 					emit_mov_ri64(&cg.code, lhs_reg, normalize_scalar_bits(p, lt, new_bb_val))
@@ -8256,13 +8793,63 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 				return
 			}
 			if lhs_is_local && cg.release && is_scalar_type(p, lt) && p.types[lt].kind != .Union && !p.locals[lhs_lid].is_ref && p.locals[lhs_lid].static_symbol == 0 {
-				emit_expr_scalar(cg, n.b)
-				emit_store_mem(&cg.code, REG_RBP, local_stack_offset(cg, lhs_lid), REG_RAX, p.types[lt].size)
+				sz := p.types[lt].size
+				if !cg.no_simd && checker.type_is_float(p, lt) && (sz == 4 || sz == 8) {
+					emit_expr_float_xmm(cg, n.b, XMM_0, 1, sz != 4)
+					emit_movsf_store(&cg.code, REG_RBP, local_stack_offset(cg, lhs_lid), XMM_0, sz != 4)
+				} else {
+					emit_expr_scalar(cg, n.b)
+					emit_store_mem(&cg.code, REG_RBP, local_stack_offset(cg, lhs_lid), REG_RAX, sz)
+				}
 				gvn_invalidate_local(cg, lhs_lid)
 				if new_bb_valid do opt_bb_set_const(cg, lhs_lid, new_bb_val)
 				else do opt_bb_clear_local(cg, lhs_lid)
 				reset_statement_stack(cg)
 				return
+			}
+			if lhs_is_local && cg.release && sroa_local_kind(cg, lhs_lid) != .None {
+				emit_sroa_assign_range(cg, lhs_lid, 0, lt, n.b, true)
+				gvn_invalidate_local(cg, lhs_lid)
+				reset_statement_stack(cg)
+				return
+			}
+			if !lhs_is_local && cg.release && lhs_node.kind == .Expr_Selector && lhs_node.a != parser.NO_NODE {
+				sbase, soff, sis_ptr, spok := sroa_peel_selector(p, cg.file_index, n.a)
+				if spok && !sis_ptr && f.ast.nodes[sbase].kind == .Expr_Ident && f.node_symbols[sbase] >= checker.LOCAL_SYMBOL_BASE {
+					slid := f.node_symbols[sbase] - checker.LOCAL_SYMBOL_BASE
+					if sroa_local_kind(cg, slid) == .Struct {
+						if is_scalar_type(p, lt) {
+							lidx := sroa_find_leaf(cg, slid, soff, p.types[lt].size)
+							if lidx >= 0 {
+								if sroa_leaf_is_dead(cg, lidx) {
+									if !expr_is_pure(cg, n.b) do emit_expr_scalar(cg, n.b)
+								} else {
+									sxmm := expr_scalar_xmm(cg, n.b)
+									sreg := expr_scalar_gpr(cg, n.b)
+									if sxmm != REG_NONE {
+										emit_sroa_leaf_store_xmm(cg, lidx, sxmm)
+									} else if !cg.no_simd && checker.type_is_float(p, lt) && (p.types[lt].size == 4 || p.types[lt].size == 8) {
+										emit_expr_float_xmm(cg, n.b, XMM_0, 1, p.types[lt].size != 4)
+										emit_sroa_leaf_store_xmm(cg, lidx, XMM_0)
+									} else if sreg != REG_NONE {
+										emit_sroa_leaf_store_gpr(cg, lidx, sreg)
+									} else {
+										emit_expr_scalar(cg, n.b)
+										emit_sroa_leaf_store_gpr(cg, lidx, REG_RAX)
+									}
+								}
+								gvn_invalidate_local(cg, slid)
+								reset_statement_stack(cg)
+								return
+							}
+						} else {
+							emit_sroa_assign_range(cg, slid, soff, lt, n.b, true)
+							gvn_invalidate_local(cg, slid)
+							reset_statement_stack(cg)
+							return
+						}
+					}
+				}
 			}
 			if !lhs_is_local && try_emit_fast_scalar_store(cg, n.a, n.b, lt) {
 				gvn_invalidate_mem(cg)
@@ -8307,6 +8894,22 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 		} else if !lhs_is_local {
 			gvn_invalidate_mem(cg)
 		}
+		// Compound scalar assignment on an SROA struct leaf (`v.x += expr`).
+		if !lhs_is_local && cg.release && lhs_node.kind == .Expr_Selector && lhs_node.a != parser.NO_NODE && tk != .Logical_And_Assign && tk != .Logical_Or_Assign {
+			sbase, soff, sis_ptr, spok := sroa_peel_selector(p, cg.file_index, n.a)
+			if spok && !sis_ptr && f.ast.nodes[sbase].kind == .Expr_Ident && f.node_symbols[sbase] >= checker.LOCAL_SYMBOL_BASE {
+				slid := f.node_symbols[sbase] - checker.LOCAL_SYMBOL_BASE
+				if sroa_local_kind(cg, slid) == .Struct && is_scalar_type(p, lt) {
+					lidx := sroa_find_leaf(cg, slid, soff, p.types[lt].size)
+					if lidx >= 0 {
+						emit_sroa_leaf_compound_assign(cg, lidx, tk, lt, n.b)
+						gvn_invalidate_local(cg, slid)
+						reset_statement_stack(cg)
+						return
+					}
+				}
+			}
+		}
 		// Short-circuit compound logical assignment `&&=` and `||=`.
 		if tk == .Logical_And_Assign || tk == .Logical_Or_Assign {
 			skip_cc := CC_E if tk == .Logical_And_Assign else CC_NE
@@ -8336,6 +8939,31 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 			opt_bb_invalidate_all(cg)
 			gvn_invalidate_non_licm(cg)
 			buf_reset_peephole(&cg.code)
+			reset_statement_stack(cg)
+			return
+		}
+		// Compound scalar assignment to XMM-allocated float local.
+		if lhs_xmm != REG_NONE {
+			sz := p.types[lt].size
+			is_f64 := sz != 4
+			op := u8(0x58)
+			if tk == .Minus_Assign do op = 0x5C
+			else if tk == .Star_Assign do op = 0x59
+			else if tk == .Slash_Assign do op = 0x5E
+			if cg.release && !cg.no_simd {
+				if try_emit_float_direct_load_or_op(cg, n.b, lhs_xmm, XMM_0, op, is_f64) {
+					reset_statement_stack(cg)
+					return
+				}
+				emit_expr_float_xmm(cg, n.b, XMM_0, 1, is_f64)
+				emit_sse_binop(&cg.code, is_f64, op, lhs_xmm, XMM_0)
+				reset_statement_stack(cg)
+				return
+			}
+			emit_expr_scalar(cg, n.b)
+			if is_f64 do emit_movq_xmm_gpr(&cg.code, XMM_1, REG_RAX)
+			else do emit_movd_xmm_gpr(&cg.code, XMM_1, REG_RAX)
+			emit_sse_binop(&cg.code, is_f64, op, lhs_xmm, XMM_1)
 			reset_statement_stack(cg)
 			return
 		}
@@ -8476,6 +9104,11 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 				else do emit_shift_cl(&cg.code, 5, REG_RAX)
 			}
 			emit_store_local(cg, lid, REG_RAX)
+			reset_statement_stack(cg)
+			return
+		}
+		// Direct SSE2 compound float assignment to memory (`row_c[j] += ...`, `bodies[i].vx -= ...`).
+		if try_emit_float_compound_mem_assign(cg, n.a, n.b, tk, lt) {
 			reset_statement_stack(cg)
 			return
 		}
@@ -9092,6 +9725,9 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 		reset_statement_stack(cg)
 		gvn_invalidate_local(cg, lid)
 
+		// 4-wide SSE2 vectorized main loop for `for #simd` (falls through to scalar loop for 0..3 tail).
+		_ = try_emit_simd_for_range_vec(cg, node, lid, ireg, n.b)
+
 		loop_idx := cg.loop_depth
 		cg.loop_depth += 1
 		iter_depth := cg.scope_depth + 1
@@ -9118,7 +9754,7 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 			licm_analyze_stmt(cg, &licm_info, n.c)
 
 			// Hoist non-trivial loop-invariant range upper bound `n.b` (e.g. `len(s)` or `a * b`) into preheader.
-			if expr_local_reg(cg, n.b) == REG_NONE {
+			if expr_scalar_gpr(cg, n.b) == REG_NONE {
 				_, eok := fold_const_int_typed(cg, n.b)
 				if !eok && expr_is_pure(cg, n.b) {
 					eb_key, eb_ok := gvn_build_key(cg, n.b)
@@ -9172,7 +9808,7 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 			}
 			end_handled = true
 		} else if cg.release && ireg != REG_NONE {
-			end_reg := expr_local_reg(cg, n.b)
+			end_reg := expr_scalar_gpr(cg, n.b)
 			if end_reg != REG_NONE {
 				emit_alu_rr(&cg.code, 0x39, ireg, end_reg)
 				end_handled = true
@@ -9253,6 +9889,7 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 		it := p.types[iter_t]
 		ireg := local_reg(cg, ilid)
 		vreg := local_reg(cg, vlid)
+		vxmm := local_xmm(cg, vlid)
 
 		is_ptr_arr := it.kind == .Pointer && p.types[it.element_type].kind == .Array
 		arr_t := p.types[it.element_type] if is_ptr_arr else it
@@ -9314,11 +9951,20 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 					slice_ptr_off = -i32(cg.gvn_frame_base + cg.gvn_next_slot * 8)
 					slice_len_off = -i32(cg.gvn_frame_base + (cg.gvn_next_slot + 1) * 8)
 					cg.gvn_next_slot += 2
-					emit_addr(cg, n.b)
-					emit_load_mem(&cg.code, REG_RCX, REG_RAX, 0, 8, false)
-					emit_store_mem(&cg.code, REG_RBP, slice_ptr_off, REG_RCX, 8)
-					emit_load_mem(&cg.code, REG_RCX, REG_RAX, 8, 8, true)
-					emit_store_mem(&cg.code, REG_RBP, slice_len_off, REG_RCX, 8)
+					hslid := f.node_symbols[n.b] - checker.LOCAL_SYMBOL_BASE
+					if sroa_local_kind(cg, hslid) == .Slice {
+						hfirst := i32(cg.regalloc.sroa_first[hslid - cg.regalloc.first_local])
+						emit_sroa_leaf_load_gpr(cg, REG_RCX, hfirst)
+						emit_store_mem(&cg.code, REG_RBP, slice_ptr_off, REG_RCX, 8)
+						emit_sroa_leaf_load_gpr(cg, REG_RCX, hfirst + 1)
+						emit_store_mem(&cg.code, REG_RBP, slice_len_off, REG_RCX, 8)
+					} else {
+						emit_addr(cg, n.b)
+						emit_load_mem(&cg.code, REG_RCX, REG_RAX, 0, 8, false)
+						emit_store_mem(&cg.code, REG_RBP, slice_ptr_off, REG_RCX, 8)
+						emit_load_mem(&cg.code, REG_RCX, REG_RAX, 8, 8, true)
+						emit_store_mem(&cg.code, REG_RBP, slice_len_off, REG_RCX, 8)
+					}
 					reset_statement_stack(cg)
 					hoisted_slice = true
 				}
@@ -9458,7 +10104,9 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 			emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
 			emit_expr_into(cg, n.b, REG_RDI)
 			f0 := p.fields[it.first_field]
-			if vreg != REG_NONE {
+			if vxmm != REG_NONE {
+				emit_movsf_load(&cg.code, vxmm, REG_RSP, i32(f0.offset), p.types[f0.type_id].size != 4)
+			} else if vreg != REG_NONE {
 				emit_load_mem(&cg.code, vreg, REG_RSP, i32(f0.offset), p.types[f0.type_id].size, scalar_load_signed(p, f0.type_id))
 			} else {
 				emit_lea_mem(&cg.code, REG_RSI, REG_RSP, i32(f0.offset))
@@ -9644,6 +10292,8 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 			emit_alu_rr(&cg.code, 0x01, REG_RSI, REG_RAX)
 			if vloc.is_ref {
 				emit_store_mem(&cg.code, REG_RBP, vloc.stack_offset, REG_RSI, 8)
+			} else if vxmm != REG_NONE {
+				emit_movsf_load(&cg.code, vxmm, REG_RSI, 0, elem_size != 4)
 			} else if vreg != REG_NONE {
 				emit_load_mem(&cg.code, vreg, REG_RSI, 0, elem_size, scalar_load_signed(p, vloc.type_id))
 			} else {
@@ -9695,7 +10345,10 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 				j_exit := emit_jcc(&cg.code, CC_GE)
 
 				emit_load_mem(&cg.code, REG_RSI, REG_RBP, slice_ptr_off, 8, false)
-				if !vloc.is_ref && vreg != REG_NONE && ireg != REG_NONE && (ireg & 7) != 4 && (elem_size == 1 || elem_size == 2 || elem_size == 4 || elem_size == 8) {
+				if !vloc.is_ref && vxmm != REG_NONE && ireg != REG_NONE && (ireg & 7) != 4 && (elem_size == 4 || elem_size == 8) {
+					sc := u8(2) if elem_size == 4 else u8(3)
+					emit_movsf_load_sib(&cg.code, vxmm, REG_RSI, ireg, sc, 0, elem_size != 4)
+				} else if !vloc.is_ref && vreg != REG_NONE && ireg != REG_NONE && (ireg & 7) != 4 && (elem_size == 1 || elem_size == 2 || elem_size == 4 || elem_size == 8) {
 					sc := u8(0)
 					if elem_size == 2 do sc = 1
 					else if elem_size == 4 do sc = 2
@@ -9707,6 +10360,8 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 					emit_alu_rr(&cg.code, 0x01, REG_RSI, REG_RAX)
 					if vloc.is_ref {
 						emit_store_mem(&cg.code, REG_RBP, vloc.stack_offset, REG_RSI, 8)
+					} else if vxmm != REG_NONE {
+						emit_movsf_load(&cg.code, vxmm, REG_RSI, 0, elem_size != 4)
 					} else if vreg != REG_NONE {
 						emit_load_mem(&cg.code, vreg, REG_RSI, 0, elem_size, scalar_load_signed(p, vloc.type_id))
 					} else {
@@ -9762,6 +10417,8 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 				emit_alu_rr(&cg.code, 0x01, REG_RSI, REG_RAX)
 				if vloc.is_ref {
 					emit_store_mem(&cg.code, REG_RBP, vloc.stack_offset, REG_RSI, 8)
+				} else if vxmm != REG_NONE {
+					emit_movsf_load(&cg.code, vxmm, REG_RSI, 0, elem_size != 4)
 				} else if vreg != REG_NONE {
 					emit_load_mem(&cg.code, vreg, REG_RSI, 0, elem_size, scalar_load_signed(p, vloc.type_id))
 				} else {
@@ -10897,14 +11554,21 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 					}
 				} else {
 					emit_mov_rr(&cg.code, REG_RSI, abi_integer_argument_register(&proc_abi, slot))
-					emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
-					emit_copy_bytes_const(&cg.code, sz)
+					if sroa_local_kind(cg, lid) != .None {
+						emit_sroa_load_range_from_ptr(cg, lid, 0, sz, REG_RSI)
+					} else {
+						emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
+						emit_copy_bytes_const(&cg.code, sz)
+					}
 				}
 			} else {
 				stack_off := i32(16 + u32(proc_abi.shadow_space) + (slot - reg_limit) * 8)
 				if is_scalar_type(p, loc.type_id) {
+					xreg := local_xmm(cg, lid)
 					reg := local_reg(cg, lid)
-					if reg != REG_NONE {
+					if xreg != REG_NONE {
+						emit_movsf_load(&cg.code, xreg, REG_RBP, stack_off, sz != 4)
+					} else if reg != REG_NONE {
 						emit_load_mem(&cg.code, reg, REG_RBP, stack_off, sz, scalar_load_signed(p, loc.type_id))
 					} else {
 						emit_load_mem(&cg.code, REG_RAX, REG_RBP, stack_off, sz, scalar_load_signed(p, loc.type_id))
@@ -10912,8 +11576,12 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 					}
 				} else {
 					emit_load_mem(&cg.code, REG_RSI, REG_RBP, stack_off, 8, false)
-					emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
-					emit_copy_bytes_const(&cg.code, sz)
+					if sroa_local_kind(cg, lid) != .None {
+						emit_sroa_load_range_from_ptr(cg, lid, 0, sz, REG_RSI)
+					} else {
+						emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
+						emit_copy_bytes_const(&cg.code, sz)
+					}
 				}
 			}
 		}
@@ -10924,7 +11592,9 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 			if len(rf.name) > 0 {
 				lid := sym.first_local + named_idx
 				loc := p.locals[lid]
-				if local_reg(cg, lid) != REG_NONE {
+				if local_xmm(cg, lid) != REG_NONE {
+					emit_xorps_rr(&cg.code, local_xmm(cg, lid), local_xmm(cg, lid))
+				} else if local_reg(cg, lid) != REG_NONE {
 					emit_mov_ri64(&cg.code, local_reg(cg, lid), 0)
 				} else {
 					emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
@@ -10974,8 +11644,11 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 				} else {
 					stack_off := i32(16 + u32(proc_abi.shadow_space) + stack_idx * 8)
 					stack_idx += 1
+					xreg := local_xmm(cg, lid)
 					reg := local_reg(cg, lid)
-					if reg != REG_NONE {
+					if xreg != REG_NONE {
+						emit_movsf_load(&cg.code, xreg, REG_RBP, stack_off, sz != 4)
+					} else if reg != REG_NONE {
 						emit_load_mem(&cg.code, reg, REG_RBP, stack_off, sz, false)
 					} else {
 						emit_load_mem(&cg.code, REG_RAX, REG_RBP, stack_off, sz, false)
@@ -11006,8 +11679,12 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 					emit_load_mem(&cg.code, REG_RSI, REG_RBP, i32(16 + u32(proc_abi.shadow_space) + stack_idx * 8), 8, false)
 					stack_idx += 1
 				}
-				emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
-				emit_copy_bytes_const(&cg.code, sz)
+				if sroa_local_kind(cg, lid) != .None {
+					emit_sroa_load_range_from_ptr(cg, lid, 0, sz, REG_RSI)
+				} else {
+					emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
+					emit_copy_bytes_const(&cg.code, sz)
+				}
 			}
 		}
 		if int_reg_count > 0 {
@@ -11020,7 +11697,9 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 			if len(rf.name) > 0 {
 				lid := sym.first_local + named_idx
 				loc := p.locals[lid]
-				if local_reg(cg, lid) != REG_NONE {
+				if local_xmm(cg, lid) != REG_NONE {
+					emit_xorps_rr(&cg.code, local_xmm(cg, lid), local_xmm(cg, lid))
+				} else if local_reg(cg, lid) != REG_NONE {
 					emit_mov_ri64(&cg.code, local_reg(cg, lid), 0)
 				} else {
 					emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
@@ -11039,13 +11718,19 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 			lid := sym.first_local + pi
 			loc := p.locals[lid]
 			off := param_block_offset(p, sym.type_id, pi)
+			xreg := local_xmm(cg, lid)
 			reg := local_reg(cg, lid)
-			if reg != REG_NONE {
+			if xreg != REG_NONE {
+				emit_movsf_load(&cg.code, xreg, REG_RBP, 16 + i32(off), p.types[loc.type_id].size != 4)
+			} else if reg != REG_NONE {
 				emit_load_mem(&cg.code, reg, REG_RBP, 16 + i32(off), p.types[loc.type_id].size, scalar_load_signed(p, loc.type_id))
 			} else if cg.release && is_scalar_type(p, loc.type_id) {
 				sz := p.types[loc.type_id].size
 				emit_load_mem(&cg.code, REG_RAX, REG_RBP, 16 + i32(off), sz, scalar_load_signed(p, loc.type_id))
 				emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
+			} else if sroa_local_kind(cg, lid) != .None {
+				emit_lea_mem(&cg.code, REG_RSI, REG_RBP, 16 + i32(off))
+				emit_sroa_load_range_from_ptr(cg, lid, 0, p.types[loc.type_id].size, REG_RSI)
 			} else {
 				emit_lea_mem(&cg.code, REG_RSI, REG_RBP, 16 + i32(off))
 				emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
@@ -11059,7 +11744,9 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 			if len(rf.name) > 0 {
 				lid := sym.first_local + named_idx
 				loc := p.locals[lid]
-				if local_reg(cg, lid) != REG_NONE {
+				if local_xmm(cg, lid) != REG_NONE {
+					emit_xorps_rr(&cg.code, local_xmm(cg, lid), local_xmm(cg, lid))
+				} else if local_reg(cg, lid) != REG_NONE {
 					emit_mov_ri64(&cg.code, local_reg(cg, lid), 0)
 				} else {
 					emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)

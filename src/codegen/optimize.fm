@@ -645,6 +645,36 @@ try_emit_optimized_binary :: proc(cg: ^Codegen, node: u32) -> bool {
 		return true
 	}
 
+	// Rotate idiom recognition: `(x << k) | (x >> (W - k))` / `(x >> k) | (x << (W - k))` for u32/u64.
+	if cg.release && !signed && (res_size == 4 || res_size == 8) && (tk == .Pipe || tk == .Tilde || tk == .Plus) {
+		an := f.ast.nodes[n.a]
+		bn := f.ast.nodes[n.b]
+		if an.kind == .Expr_Binary && bn.kind == .Expr_Binary {
+			atk := f.ast.tokens[an.token].kind
+			btk := f.ast.tokens[bn.token].kind
+			is_lr := atk == .Shift_Left && btk == .Shift_Right
+			is_rl := atk == .Shift_Right && btk == .Shift_Left
+			if is_lr || is_rl {
+				shl_n := an if is_lr else bn
+				shr_n := bn if is_lr else an
+				if f.ast.nodes[shl_n.a].kind == .Expr_Ident && f.ast.nodes[shr_n.a].kind == .Expr_Ident {
+					lsym := f.node_symbols[shl_n.a]
+					rsym := f.node_symbols[shr_n.a]
+					if lsym >= checker.LOCAL_SYMBOL_BASE && lsym == rsym {
+						w := u64(res_size * 8)
+						lk, lok2 := fold_const_int_typed(cg, shl_n.b)
+						rk, rok2 := fold_const_int_typed(cg, shr_n.b)
+						if lok2 && rok2 && lk > 0 && lk < w && lk + rk == w {
+							emit_expr_scalar(cg, shl_n.a)
+							emit_rotate_imm8(&cg.code, 0, REG_RAX, u8(lk), res_size == 8)
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+
 	// Power-of-two & LEA small-factor multiply: `x * 2^k` -> `shl`, `x * 3/5/9` -> `lea`, `x * -1` -> `neg`.
 	if tk == .Star {
 		if rok {
@@ -1434,6 +1464,9 @@ Inline_Frame :: struct {
 	const_valid:       [INLINE_MAX_LOCALS]bool,
 	const_val:         [INLINE_MAX_LOCALS]u64,
 	slot_offsets:      [INLINE_MAX_LOCALS]i32,
+	sroa_param_mode:   [8]u8, // 0 = none, 1 = caller SROA local (lid + off), 2 = stack copy at slot_offsets[i]
+	sroa_param_lid:    [8]u32,
+	sroa_param_off:    [8]u32,
 	return_patches:    [32]u32,
 	return_count:      u32,
 	saved_stack_delta: i32,
@@ -1441,6 +1474,67 @@ Inline_Frame :: struct {
 	saved_proc_symbol: u32,
 	saved_proc_type:   u32,
 	saved_is_main:     bool,
+}
+
+// Matches a 2-param unsigned rotate helper `proc(v: u32/u64, s: u32/u64) -> u32/u64 { return (v << s) | (v >> (W - s)) }`.
+opt_match_rotate_body :: proc(p: ^checker.Program, sym_id: u32) -> (is_left: bool, is_64: bool, ok: bool) {
+	if sym_id == 0 || sym_id >= p.symbol_count do return false, false, false
+	s := p.symbols[sym_id]
+	if s.kind != .Proc || !s.checked || s.is_foreign || s.is_polymorphic || s.is_asm do return false, false, false
+	pt := p.types[s.type_id]
+	if pt.field_count != 2 || pt.return_count != 1 || pt.is_c_vararg do return false, false, false
+	rt := pt.return_type
+	if !checker.type_is_integer(p, rt) || checker.type_is_signed(p, rt) do return false, false, false
+	rsz := p.types[rt].size
+	if rsz != 4 && rsz != 8 do return false, false, false
+	if p.fields[pt.first_field].type_id != rt do return false, false, false
+	decl := p.files[s.file_index].ast.nodes[s.decl_node]
+	if (decl.flags & parser.NODE_FLAG_FORCE_NO_INLINE) != 0 || decl.c == parser.NO_NODE do return false, false, false
+	cf := &p.files[s.file_index]
+	body := cf.ast.nodes[decl.c]
+	if body.kind != .Stmt_Block || body.a == parser.NO_NODE do return false, false, false
+	st := cf.ast.nodes[body.a]
+	if st.next != parser.NO_NODE || st.kind != .Stmt_Return || st.a == parser.NO_NODE do return false, false, false
+	rn := cf.ast.nodes[st.a]
+	if rn.kind != .Expr_Binary do return false, false, false
+	rtk := cf.ast.tokens[rn.token].kind
+	if rtk != .Pipe && rtk != .Plus && rtk != .Tilde do return false, false, false
+	an := cf.ast.nodes[rn.a]
+	bn := cf.ast.nodes[rn.b]
+	if an.kind != .Expr_Binary || bn.kind != .Expr_Binary do return false, false, false
+	atk := cf.ast.tokens[an.token].kind
+	btk := cf.ast.tokens[bn.token].kind
+	is_lr := atk == .Shift_Left && btk == .Shift_Right
+	is_rl := atk == .Shift_Right && btk == .Shift_Left
+	if !is_lr && !is_rl do return false, false, false
+	shl_n := an if is_lr else bn
+	shr_n := bn if is_lr else an
+	p0_sym := checker.LOCAL_SYMBOL_BASE + s.first_local
+	p1_sym := p0_sym + 1
+	if cf.ast.nodes[shl_n.a].kind != .Expr_Ident || cf.node_symbols[shl_n.a] != p0_sym do return false, false, false
+	if cf.ast.nodes[shr_n.a].kind != .Expr_Ident || cf.node_symbols[shr_n.a] != p0_sym do return false, false, false
+	w := i64(rsz * 8)
+	// Case A: `(p0 << p1) | (p0 >> (W - p1))` -> rotate left by `p1`.
+	if cf.ast.nodes[shl_n.b].kind == .Expr_Ident && cf.node_symbols[shl_n.b] == p1_sym {
+		sub_n := cf.ast.nodes[shr_n.b]
+		if sub_n.kind == .Expr_Binary && cf.ast.tokens[sub_n.token].kind == .Minus {
+			wv, wok := checker.eval_const_int(p, s.file_index, sub_n.a)
+			if wok && wv == w && cf.ast.nodes[sub_n.b].kind == .Expr_Ident && cf.node_symbols[sub_n.b] == p1_sym {
+				return true, rsz == 8, true
+			}
+		}
+	}
+	// Case B: `(p0 >> p1) | (p0 << (W - p1))` -> rotate right by `p1`.
+	if cf.ast.nodes[shr_n.b].kind == .Expr_Ident && cf.node_symbols[shr_n.b] == p1_sym {
+		sub_n := cf.ast.nodes[shl_n.b]
+		if sub_n.kind == .Expr_Binary && cf.ast.tokens[sub_n.token].kind == .Minus {
+			wv, wok := checker.eval_const_int(p, s.file_index, sub_n.a)
+			if wok && wv == w && cf.ast.nodes[sub_n.b].kind == .Expr_Ident && cf.node_symbols[sub_n.b] == p1_sym {
+				return false, rsz == 8, true
+			}
+		}
+	}
+	return false, false, false
 }
 
 Licm_Loop_Info :: struct {
@@ -1462,6 +1556,29 @@ expr_is_rsi_safe :: proc(cg: ^Codegen, node: u32, depth: int = 0) -> bool {
 	if n.kind == .Expr_Int || n.kind == .Expr_Char || n.kind == .Expr_Bool || n.kind == .Expr_Nil || n.kind == .Expr_Ident {
 		return true
 	}
+	if n.kind == .Expr_Selector && n.a != parser.NO_NODE {
+		base, _, is_ptr, pok := sroa_peel_selector(p, cg.file_index, node)
+		if pok && !is_ptr && f.ast.nodes[base].kind == .Expr_Ident && f.node_symbols[base] >= checker.LOCAL_SYMBOL_BASE {
+			return true
+		}
+		return false
+	}
+	if n.kind == .Expr_Index && n.a != parser.NO_NODE && n.b != parser.NO_NODE {
+		bt := f.node_types[n.a]
+		if bt != checker.TYPE_INVALID {
+			t := p.types[checker.type_unwrap_distinct(p, bt)]
+			if (t.kind == .Array && t.array_low == 0) || t.kind == .Slice {
+				an := f.ast.nodes[n.a]
+				if an.kind == .Expr_Ident && f.node_symbols[n.a] >= checker.LOCAL_SYMBOL_BASE {
+					if expr_scalar_gpr(cg, n.b) != REG_NONE do return true
+					if _, cok := fold_const_int_typed(cg, n.b); cok do return true
+				} else if an.kind == .Expr_Ident && f.node_symbols[n.a] > 0 && f.node_symbols[n.a] < checker.CT_SYMBOL_BASE && p.symbols[f.node_symbols[n.a]].kind == .Const {
+					if expr_scalar_gpr(cg, n.b) != REG_NONE do return true
+				}
+			}
+		}
+		return false
+	}
 	if n.kind == .Expr_Unary {
 		tk := f.ast.tokens[n.token].kind
 		if tk == .Ampersand do return false
@@ -1482,6 +1599,20 @@ expr_is_rsi_safe :: proc(cg: ^Codegen, node: u32, depth: int = 0) -> bool {
 			if !is_scalar_type(p, src_t) || checker.type_is_float(p, src_t) do return false
 			return expr_is_rsi_safe(cg, n.b, depth + 1)
 		}
+		if cg.release && cg.inline_depth == 0 && sym > 0 && sym < checker.CT_SYMBOL_BASE && n.b != parser.NO_NODE {
+			_, is64, rok := opt_match_rotate_body(p, sym)
+			if rok {
+				arg0 := n.b
+				arg1 := f.ast.nodes[arg0].next
+				if arg1 != parser.NO_NODE && f.ast.nodes[arg0].kind != .Field_Init && f.ast.nodes[arg1].kind != .Field_Init {
+					kv, kok := fold_const_int_typed(cg, arg1)
+					w := u64(64) if is64 else u64(32)
+					if kok && kv > 0 && kv < w {
+						return expr_is_rsi_safe(cg, arg0, depth + 1)
+					}
+				}
+			}
+		}
 		return false
 	}
 	if n.kind == .Expr_Binary {
@@ -1493,7 +1624,7 @@ expr_is_rsi_safe :: proc(cg: ^Codegen, node: u32, depth: int = 0) -> bool {
 			return false
 		}
 		// Only allow if RHS is a reg local or constant (so inner binary won't touch RSI).
-		if expr_local_reg(cg, n.b) != REG_NONE {
+		if expr_scalar_gpr(cg, n.b) != REG_NONE {
 			return expr_is_rsi_safe(cg, n.a, depth + 1)
 		}
 		_, rok := fold_const_int_typed(cg, n.b)
@@ -1703,6 +1834,69 @@ gvn_build_key :: proc(cg: ^Codegen, node: u32) -> (entry: Gvn_Entry, ok: bool) {
 	return gvn_build_key_depth(cg, node, 0)
 }
 
+// Builds a pure address GVN key (`op = 4`, `reads_mem = false`) for `base[idx]` when
+// `base` is a non-address-taken local slice/array/pointer with `elem_size > 8` and `idx` is a local.
+gvn_build_index_addr_key :: proc(cg: ^Codegen, node: u32) -> (entry: Gvn_Entry, ok: bool) {
+	if !cg.release || cg.inline_depth > 0 || node == parser.NO_NODE do return Gvn_Entry{}, false
+	p := cg.program
+	f := &p.files[cg.file_index]
+	n := f.ast.nodes[node]
+	if n.kind != .Expr_Index || n.a == parser.NO_NODE || n.b == parser.NO_NODE do return Gvn_Entry{}, false
+	bt := f.node_types[n.a]
+	if bt == checker.TYPE_INVALID do return Gvn_Entry{}, false
+	t := p.types[checker.type_unwrap_distinct(p, bt)]
+	if t.is_soa do return Gvn_Entry{}, false
+	if t.kind != .Slice && t.kind != .Array && t.kind != .Pointer do return Gvn_Entry{}, false
+	if t.kind == .Array && t.index_enum != 0 && t.array_low != 0 do return Gvn_Entry{}, false
+	elem_type := t.element_type
+	if t.kind == .Pointer && !t.is_multi {
+		pe := p.types[checker.type_unwrap_distinct(p, t.element_type)]
+		if pe.kind == .Slice || pe.kind == .Array || pe.kind == .String do return Gvn_Entry{}, false
+	}
+	elem_size := type_size_safe(p, elem_type)
+	if elem_size <= 8 do return Gvn_Entry{}, false
+
+	an := f.ast.nodes[n.a]
+	bn := f.ast.nodes[n.b]
+	if an.kind != .Expr_Ident || bn.kind != .Expr_Ident do return Gvn_Entry{}, false
+	asym := f.node_symbols[n.a]
+	bsym := f.node_symbols[n.b]
+	if asym < checker.LOCAL_SYMBOL_BASE || bsym < checker.LOCAL_SYMBOL_BASE do return Gvn_Entry{}, false
+	base_lid := asym - checker.LOCAL_SYMBOL_BASE
+	idx_lid := opt_resolve_local(cg, bsym - checker.LOCAL_SYMBOL_BASE)
+	if base_lid < cg.regalloc.first_local || idx_lid < cg.regalloc.first_local do return Gvn_Entry{}, false
+	brel := base_lid - cg.regalloc.first_local
+	irel := idx_lid - cg.regalloc.first_local
+	if brel >= cg.regalloc.real_local_count || irel >= cg.regalloc.real_local_count do return Gvn_Entry{}, false
+	if p.locals[base_lid].is_ref || p.locals[base_lid].static_symbol != 0 || cg.regalloc.locals[brel].addr_taken do return Gvn_Entry{}, false
+	if p.locals[idx_lid].is_ref || p.locals[idx_lid].static_symbol != 0 || cg.regalloc.locals[irel].addr_taken do return Gvn_Entry{}, false
+
+	deps: [4]u32
+	dep_count := u8(0)
+	if !gvn_add_dep(&deps, &dep_count, base_lid) do return Gvn_Entry{}, false
+	if !gvn_add_dep(&deps, &dep_count, idx_lid) do return Gvn_Entry{}, false
+
+	h := u64(0xCBF29CE484222325)
+	h = gvn_mix_u64(h, 4)
+	h = gvn_mix_u64(h, u64(base_lid))
+	h = gvn_mix_u64(h, u64(idx_lid))
+	h = gvn_mix_u64(h, u64(elem_size))
+	return Gvn_Entry{
+		hash       = h,
+		file_index = cg.file_index,
+		op         = 4,
+		sub        = u16(elem_size),
+		a_kind     = 1,
+		b_kind     = 1,
+		a          = u64(base_lid),
+		b          = u64(idx_lid),
+		res_type   = elem_size,
+		deps       = deps,
+		dep_count  = dep_count,
+		reads_mem  = false,
+	}, true
+}
+
 gvn_keys_equal :: proc(x: Gvn_Entry, y: Gvn_Entry) -> bool {
 	return x.hash == y.hash && x.op == y.op && x.sub == y.sub &&
 	       x.a_kind == y.a_kind && x.b_kind == y.b_kind &&
@@ -1733,6 +1927,11 @@ cse_scan_expr :: proc(cg: ^Codegen, seen_hashes: ^[128]u64, seen_counts: ^[128]u
 	n := f.ast.nodes[node]
 	if n.kind == .Expr_Binary || n.kind == .Expr_Unary || n.kind == .Expr_Selector {
 		key, ok := gvn_build_key(cg, node)
+		if ok {
+			cse_scan_record(cg, seen_hashes, seen_counts, seen_len, key.hash)
+		}
+	} else if n.kind == .Expr_Index {
+		key, ok := gvn_build_index_addr_key(cg, node)
 		if ok {
 			cse_scan_record(cg, seen_hashes, seen_counts, seen_len, key.hash)
 		}
@@ -1772,6 +1971,7 @@ cse_scan_stmt :: proc(cg: ^Codegen, seen_hashes: ^[128]u64, seen_counts: ^[128]u
 	} else if n.kind == .Stmt_Var_Decl {
 		if n.c != parser.NO_NODE do cse_scan_expr(cg, seen_hashes, seen_counts, seen_len, n.c)
 	} else if n.kind == .Stmt_Assign {
+		cse_scan_expr(cg, seen_hashes, seen_counts, seen_len, n.a)
 		cse_scan_expr(cg, seen_hashes, seen_counts, seen_len, n.b)
 	} else if n.kind == .Stmt_Expr {
 		cse_scan_expr(cg, seen_hashes, seen_counts, seen_len, n.a)
@@ -2176,6 +2376,17 @@ licm_collect_and_hoist_expr :: proc(cg: ^Codegen, info: ^Licm_Loop_Info, node: u
 			}
 			return
 		}
+	} else if n.kind == .Expr_Index {
+		key, ok := gvn_build_index_addr_key(cg, node)
+		if ok && licm_key_is_invariant(cg, info, key) {
+			if _, exists := gvn_lookup(cg, key); !exists {
+				emit_addr(cg, node)
+				reset_statement_stack(cg)
+				gvn_insert(cg, key, REG_RAX, !info.has_call, u8(cg.loop_depth), true)
+				hoisted^ += 1
+			}
+			return
+		}
 	}
 	if n.kind == .Expr_Binary || n.kind == .Expr_Index {
 		licm_collect_and_hoist_expr(cg, info, n.a, hoisted, hoist_limit)
@@ -2208,6 +2419,7 @@ licm_collect_and_hoist_stmt :: proc(cg: ^Codegen, info: ^Licm_Loop_Info, node: u
 	} else if n.kind == .Stmt_Var_Decl {
 		if n.c != parser.NO_NODE do licm_collect_and_hoist_expr(cg, info, n.c, hoisted, hoist_limit)
 	} else if n.kind == .Stmt_Assign {
+		licm_collect_and_hoist_expr(cg, info, n.a, hoisted, hoist_limit)
 		licm_collect_and_hoist_expr(cg, info, n.b, hoisted, hoist_limit)
 	} else if n.kind == .Stmt_Expr {
 		licm_collect_and_hoist_expr(cg, info, n.a, hoisted, hoist_limit)

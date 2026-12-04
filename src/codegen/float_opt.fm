@@ -1,0 +1,764 @@
+module codegen
+
+// Direct SSE2 scalar floating-point code generation for `--release` (gated on `!cg.no_simd`).
+//
+// Evaluates `f32`/`f64` expressions, assignments, compound updates, and ordered
+// comparisons directly in `XMM_0..XMM_3` and XMM-allocated locals (`XMM_4..XMM_15`),
+// eliminating GPR-XMM domain crossings (`movq rax, xmm` / `push rax` / `pop rax`)
+// and emitting single-instruction reg-mem and reg-SIB SSE2 arithmetic.
+
+import "formula:memory"
+import "formula:lexer"
+import "formula:parser"
+import "../checker"
+
+FLT_CONST_CACHE_MAX :: 64
+
+Float_Const_Entry :: struct {
+	bits:   u64,
+	ro_off: u32,
+	is_f64: bool,
+	used:   bool,
+}
+
+// Interns a 32-bit or 64-bit IEEE-754 bit pattern in `.rodata` and returns its offset.
+rodata_intern_float_bits :: proc(cg: ^Codegen, bits: u64, is_f64: bool) -> u32 {
+	for i in u32(0) ..< cg.flt_const_count {
+		e := cg.flt_const_cache[i]
+		if e.used && e.is_f64 == is_f64 && e.bits == bits {
+			return e.ro_off
+		}
+	}
+	al := u32(8) if is_f64 else u32(4)
+	for (cg.rodata.length % al) != 0 do emit_u8(&cg.rodata, 0)
+	ro_off := cg.rodata.length
+	if is_f64 {
+		emit_u64(&cg.rodata, bits)
+	} else {
+		emit_u32(&cg.rodata, u32(bits))
+	}
+	if cg.flt_const_count < FLT_CONST_CACHE_MAX {
+		cg.flt_const_cache[cg.flt_const_count] = Float_Const_Entry{
+			bits   = bits,
+			ro_off = ro_off,
+			is_f64 = is_f64,
+			used   = true,
+		}
+		cg.flt_const_count += 1
+	}
+	return ro_off
+}
+
+// Loads IEEE-754 bit pattern `bits` directly into `dst_xmm`.
+emit_float_const_xmm :: proc(cg: ^Codegen, dst_xmm: u8, bits: u64, is_f64: bool) {
+	if bits == 0 {
+		emit_xorps_rr(&cg.code, dst_xmm, dst_xmm)
+		return
+	}
+	ro_off := rodata_intern_float_bits(cg, bits, is_f64)
+	at := emit_movsf_rip32(&cg.code, dst_xmm, is_f64)
+	add_patch(cg, .Rodata_Rip32, at, ro_off)
+}
+
+// Returns `(bits, true)` if `node` is a compile-time float constant (literal or `const` symbol).
+float_node_const_bits :: proc(cg: ^Codegen, node: u32, is_f64: bool) -> (bits: u64, ok: bool) {
+	if node == parser.NO_NODE do return 0, false
+	p := cg.program
+	f := &p.files[cg.file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Float {
+		fv, _ := lexer.parse_float_literal(checker.node_tok_text(p, cg.file_index, n.token))
+		if is_f64 do return transmute(u64)fv, true
+		f32v := f32(fv)
+		return u64(transmute(u32)f32v), true
+	}
+	if n.kind == .Expr_Int {
+		iv, _ := lexer.parse_integer_literal(checker.node_tok_text(p, cg.file_index, n.token))
+		fv := f64(i64(iv))
+		if is_f64 do return transmute(u64)fv, true
+		f32v := f32(fv)
+		return u64(transmute(u32)f32v), true
+	}
+	if n.kind == .Expr_Ident {
+		sym := f.node_symbols[node]
+		if sym > 0 && sym < checker.CT_SYMBOL_BASE {
+			s := p.symbols[sym]
+			if s.kind == .Const {
+				fv := transmute(f64)u64(s.const_value) if s.const_is_float else f64(s.const_value)
+				if is_f64 do return transmute(u64)fv, true
+				f32v := f32(fv)
+				return u64(transmute(u32)f32v), true
+			}
+		}
+	}
+	if n.kind == .Expr_Selector && n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident && f.node_types[n.a] == checker.TYPE_INVALID {
+		sym := f.node_symbols[node]
+		if sym > 0 && sym < p.symbol_count {
+			s := p.symbols[sym]
+			if s.kind == .Const {
+				fv := transmute(f64)u64(s.const_value) if s.const_is_float else f64(s.const_value)
+				if is_f64 do return transmute(u64)fv, true
+				f32v := f32(fv)
+				return u64(transmute(u32)f32v), true
+			}
+		}
+	}
+	if n.kind == .Expr_Unary && f.ast.tokens[n.token].kind == .Minus {
+		b, bok := float_node_const_bits(cg, n.a, is_f64)
+		if bok {
+			mask := u64(0x80000000_00000000) if is_f64 else u64(0x80000000)
+			return b ~ mask, true
+		}
+	}
+	return 0, false
+}
+
+// Returns true when computing the address of lvalue `node` via `emit_addr` is pure integer
+// arithmetic and guaranteed never to clobber `XMM_0..XMM_3`.
+float_addr_is_xmm_safe :: proc(cg: ^Codegen, node: u32) -> bool {
+	if node == parser.NO_NODE do return false
+	p := cg.program
+	f := &p.files[cg.file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Ident {
+		sym := f.node_symbols[node]
+		return sym >= checker.LOCAL_SYMBOL_BASE || (sym > 0 && sym < checker.CT_SYMBOL_BASE && p.symbols[sym].kind == .Global)
+	}
+	if n.kind == .Expr_Deref {
+		return float_int_expr_is_xmm_safe(cg, n.a)
+	}
+	if n.kind == .Expr_Selector {
+		if n.a == parser.NO_NODE do return false
+		if f.ast.nodes[n.a].kind == .Expr_Ident && f.node_types[n.a] == checker.TYPE_INVALID do return true
+		bt := f.node_types[n.a]
+		if bt == checker.TYPE_INVALID do return false
+		btu := checker.type_unwrap_distinct(p, bt)
+		if p.types[btu].kind == .Pointer {
+			return float_int_expr_is_xmm_safe(cg, n.a)
+		}
+		if f.ast.nodes[n.a].kind == .Expr_Index {
+			idx_n := f.ast.nodes[n.a]
+			rbt := checker.type_unwrap_distinct(p, f.node_types[idx_n.a])
+			if p.types[rbt].is_soa || (p.types[rbt].kind == .Pointer && p.types[checker.type_unwrap_distinct(p, p.types[rbt].element_type)].is_soa) {
+				return false
+			}
+		}
+		return float_addr_is_xmm_safe(cg, n.a)
+	}
+	if n.kind == .Expr_Index {
+		if n.a == parser.NO_NODE || n.b == parser.NO_NODE do return false
+		bt := f.node_types[n.a]
+		if bt == checker.TYPE_INVALID do return false
+		t := p.types[checker.type_unwrap_distinct(p, bt)]
+		if t.is_soa do return false
+		idx_t := f.node_types[n.b]
+		if idx_t == checker.TYPE_INVALID || !is_scalar_type(p, idx_t) || checker.type_is_float(p, idx_t) do return false
+		if !float_int_expr_is_xmm_safe(cg, n.b) do return false
+		if t.kind == .Pointer {
+			return float_int_expr_is_xmm_safe(cg, n.a)
+		}
+		if t.kind == .Slice || t.kind == .Array || t.kind == .String {
+			return float_addr_is_xmm_safe(cg, n.a)
+		}
+		return false
+	}
+	return false
+}
+
+// Returns true when integer/pointer expression `node` does not clobber `XMM_0..XMM_3`.
+float_int_expr_is_xmm_safe :: proc(cg: ^Codegen, node: u32) -> bool {
+	if node == parser.NO_NODE do return true
+	p := cg.program
+	f := &p.files[cg.file_index]
+	n := f.ast.nodes[node]
+	tid := f.node_types[node]
+	if tid != checker.TYPE_INVALID && checker.type_is_float(p, tid) do return false
+	if n.kind == .Expr_Int || n.kind == .Expr_Char || n.kind == .Expr_Bool || n.kind == .Expr_Nil || n.kind == .Expr_Ident {
+		return true
+	}
+	if n.kind == .Expr_Unary {
+		return float_int_expr_is_xmm_safe(cg, n.a)
+	}
+	if n.kind == .Expr_Binary {
+		lt := f.node_types[n.a]
+		rt := f.node_types[n.b]
+		if lt == checker.TYPE_INVALID || rt == checker.TYPE_INVALID do return false
+		if !is_scalar_type(p, lt) || !is_scalar_type(p, rt) || checker.type_is_float(p, lt) || checker.type_is_float(p, rt) do return false
+		return float_int_expr_is_xmm_safe(cg, n.a) && float_int_expr_is_xmm_safe(cg, n.b)
+	}
+	if n.kind == .Expr_Selector {
+		return float_addr_is_xmm_safe(cg, node)
+	}
+	if n.kind == .Expr_Index {
+		return float_addr_is_xmm_safe(cg, node)
+	}
+	if n.kind == .Expr_Cast || n.kind == .Expr_Transmute {
+		st := f.node_types[n.b]
+		if st == checker.TYPE_INVALID || !is_scalar_type(p, st) || checker.type_is_float(p, st) do return false
+		return float_int_expr_is_xmm_safe(cg, n.b)
+	}
+	if n.kind == .Expr_Call {
+		sym := f.node_symbols[node]
+		if sym >= 0x20000000 && sym < checker.EXPAND_SYMBOL_BASE && n.b != parser.NO_NODE {
+			st := f.node_types[n.b]
+			if st != checker.TYPE_INVALID && is_scalar_type(p, st) && !checker.type_is_float(p, st) {
+				return float_int_expr_is_xmm_safe(cg, n.b)
+			}
+		}
+		if sym == checker.BUILTIN_SYMBOL_BASE + checker.BUILTIN_LEN || sym == checker.BUILTIN_SYMBOL_BASE + checker.BUILTIN_RAW_DATA {
+			if n.b != parser.NO_NODE && f.ast.nodes[n.b].kind == .Expr_Ident && f.node_symbols[n.b] >= checker.LOCAL_SYMBOL_BASE {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Returns true when evaluating float expression `node` via `emit_expr_float_xmm`
+// will NOT clobber `XMM_0..XMM_3` slots below its own `dst_xmm`.
+float_expr_is_xmm_safe :: proc(cg: ^Codegen, node: u32) -> bool {
+	if node == parser.NO_NODE do return true
+	p := cg.program
+	f := &p.files[cg.file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Float || n.kind == .Expr_Int || n.kind == .Expr_Ident {
+		return true
+	}
+	if n.kind == .Expr_Unary {
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Minus || tk == .Plus {
+			return float_expr_is_xmm_safe(cg, n.a)
+		}
+		return false
+	}
+	if n.kind == .Expr_Binary {
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Plus || tk == .Minus || tk == .Star || tk == .Slash {
+			return float_expr_is_xmm_safe(cg, n.a) && float_expr_is_xmm_safe(cg, n.b)
+		}
+		return false
+	}
+	if n.kind == .Expr_Selector {
+		if n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident && f.node_types[n.a] == checker.TYPE_INVALID {
+			return true
+		}
+		base, _, is_ptr, pok := sroa_peel_selector(p, cg.file_index, node)
+		if pok && !is_ptr && f.ast.nodes[base].kind == .Expr_Ident && f.node_symbols[base] >= checker.LOCAL_SYMBOL_BASE {
+			return true
+		}
+		return float_addr_is_xmm_safe(cg, node)
+	}
+	if n.kind == .Expr_Index {
+		return float_addr_is_xmm_safe(cg, node)
+	}
+	if n.kind == .Expr_Cast {
+		st := f.node_types[n.b]
+		if st == checker.TYPE_INVALID || !is_scalar_type(p, st) do return false
+		if checker.type_is_float(p, st) do return float_expr_is_xmm_safe(cg, n.b)
+		if checker.type_is_signed(p, st) || p.types[st].size < 8 {
+			return float_int_expr_is_xmm_safe(cg, n.b)
+		}
+		return false
+	}
+	if n.kind == .Expr_Call {
+		sym := f.node_symbols[node]
+		if sym >= 0x20000000 && sym < checker.EXPAND_SYMBOL_BASE && n.b != parser.NO_NODE {
+			st := f.node_types[n.b]
+			if st == checker.TYPE_INVALID || !is_scalar_type(p, st) do return false
+			if checker.type_is_float(p, st) do return float_expr_is_xmm_safe(cg, n.b)
+			if checker.type_is_signed(p, st) || p.types[st].size < 8 {
+				return float_int_expr_is_xmm_safe(cg, n.b)
+			}
+			return false
+		}
+		if sym == checker.BUILTIN_SYMBOL_BASE + checker.BUILTIN_SQRT && n.b != parser.NO_NODE {
+			return float_expr_is_xmm_safe(cg, n.b)
+		}
+		if sym == checker.BUILTIN_SYMBOL_BASE + checker.BUILTIN_ABS && n.b != parser.NO_NODE {
+			return float_expr_is_xmm_safe(cg, n.b)
+		}
+	}
+	return false
+}
+
+// Emits either a direct load into `dst_xmm` (`op == 0`) or a direct SSE2 reg-reg / reg-mem / reg-SIB
+// binary operation `op dst_xmm, src` (`op != 0`: 0x58 add, 0x5C sub, 0x59 mul, 0x5E div).
+// Never clobbers any XMM register other than `dst_xmm` (and `scratch_xmm` when loading a GPR/const for `op != 0`).
+try_emit_float_direct_load_or_op :: proc(cg: ^Codegen, node: u32, dst_xmm: u8, scratch_xmm: u8, op: u8, is_f64: bool) -> bool {
+	if node == parser.NO_NODE do return false
+	p := cg.program
+	f := &p.files[cg.file_index]
+	n := f.ast.nodes[node]
+	sz := u32(8) if is_f64 else u32(4)
+
+	// 1. Float constant.
+	bits, cok := float_node_const_bits(cg, node, is_f64)
+	if cok {
+		if op == 0 {
+			emit_float_const_xmm(cg, dst_xmm, bits, is_f64)
+			return true
+		}
+		if scratch_xmm < 16 {
+			emit_float_const_xmm(cg, scratch_xmm, bits, is_f64)
+			emit_sse_binop(&cg.code, is_f64, op, dst_xmm, scratch_xmm)
+			return true
+		}
+		return false
+	}
+
+	// 2. XMM-allocated scalar local or SROA float leaf.
+	sxmm := expr_scalar_xmm(cg, node)
+	if sxmm != REG_NONE {
+		if op == 0 {
+			if dst_xmm != sxmm do emit_movaps_rr(&cg.code, dst_xmm, sxmm)
+		} else {
+			emit_sse_binop(&cg.code, is_f64, op, dst_xmm, sxmm)
+		}
+		return true
+	}
+
+	// 3. GPR-allocated scalar local or SROA float leaf.
+	sgpr := expr_scalar_gpr(cg, node)
+	if sgpr != REG_NONE {
+		if op == 0 {
+			if is_f64 do emit_movq_xmm_gpr(&cg.code, dst_xmm, sgpr)
+			else do emit_movd_xmm_gpr(&cg.code, dst_xmm, sgpr)
+			return true
+		}
+		if scratch_xmm < 16 {
+			if is_f64 do emit_movq_xmm_gpr(&cg.code, scratch_xmm, sgpr)
+			else do emit_movd_xmm_gpr(&cg.code, scratch_xmm, sgpr)
+			emit_sse_binop(&cg.code, is_f64, op, dst_xmm, scratch_xmm)
+			return true
+		}
+		return false
+	}
+
+	// 4. Stack-allocated float local `[rbp + off]` (direct reg-mem SSE2 op!).
+	if n.kind == .Expr_Ident && f.node_symbols[node] >= checker.LOCAL_SYMBOL_BASE {
+		lid := f.node_symbols[node] - checker.LOCAL_SYMBOL_BASE
+		if !p.locals[lid].is_ref && p.locals[lid].static_symbol == 0 {
+			off := local_stack_offset(cg, lid)
+			if op == 0 do emit_movsf_load(&cg.code, dst_xmm, REG_RBP, off, is_f64)
+			else do emit_sse_binop_mem(&cg.code, is_f64, op, dst_xmm, REG_RBP, off)
+			return true
+		}
+	}
+
+	// 5. Selector chain (`ptr.field`, local struct field, spilled SROA leaf, or `bodies[j].field`).
+	if n.kind == .Expr_Selector && n.a != parser.NO_NODE {
+		base, off, is_ptr, pok := peel_selector_chain(cg, node)
+		if pok {
+			if is_ptr {
+				preg := expr_scalar_gpr(cg, base)
+				if preg != REG_NONE {
+					if op == 0 do emit_movsf_load(&cg.code, dst_xmm, preg, off, is_f64)
+					else do emit_sse_binop_mem(&cg.code, is_f64, op, dst_xmm, preg, off)
+					return true
+				}
+				if float_int_expr_is_xmm_safe(cg, base) {
+					emit_expr_scalar(cg, base)
+					if op == 0 do emit_movsf_load(&cg.code, dst_xmm, REG_RAX, off, is_f64)
+					else do emit_sse_binop_mem(&cg.code, is_f64, op, dst_xmm, REG_RAX, off)
+					return true
+				}
+			} else {
+				bn := f.ast.nodes[base]
+				if bn.kind == .Expr_Ident && f.node_symbols[base] >= checker.LOCAL_SYMBOL_BASE {
+					lid := f.node_symbols[base] - checker.LOCAL_SYMBOL_BASE
+					if sroa_is_bound_struct(cg, lid) {
+						lidx := sroa_find_leaf(cg, lid, u32(off), sz)
+						if lidx >= 0 {
+							soff := sroa_leaf_stack_off(cg, lidx)
+							if op == 0 do emit_movsf_load(&cg.code, dst_xmm, REG_RBP, soff, is_f64)
+							else do emit_sse_binop_mem(&cg.code, is_f64, op, dst_xmm, REG_RBP, soff)
+							return true
+						}
+					}
+					if !p.locals[lid].is_ref && p.locals[lid].static_symbol == 0 {
+						soff := local_stack_offset(cg, lid) + off
+						if op == 0 do emit_movsf_load(&cg.code, dst_xmm, REG_RBP, soff, is_f64)
+						else do emit_sse_binop_mem(&cg.code, is_f64, op, dst_xmm, REG_RBP, soff)
+						return true
+					}
+				}
+				if bn.kind == .Expr_Index && cg.release && cg.inline_depth == 0 && cg.gvn_valid_mask != 0 {
+					ikey, iok := gvn_build_index_addr_key(cg, base)
+					if iok {
+						gidx, ghit := gvn_lookup(cg, ikey)
+						if ghit && cg.gvn_entries[gidx].in_reg {
+							gr := cg.gvn_entries[gidx].reg
+							if op == 0 do emit_movsf_load(&cg.code, dst_xmm, gr, off, is_f64)
+							else do emit_sse_binop_mem(&cg.code, is_f64, op, dst_xmm, gr, off)
+							return true
+						}
+					}
+				}
+				if float_addr_is_xmm_safe(cg, base) {
+					emit_addr(cg, base)
+					if op == 0 do emit_movsf_load(&cg.code, dst_xmm, REG_RAX, off, is_f64)
+					else do emit_sse_binop_mem(&cg.code, is_f64, op, dst_xmm, REG_RAX, off)
+					return true
+				}
+			}
+		}
+	}
+
+	// 6. Indexed slice / array / pointer load (`row_b[j]`, `pos_x[i]`, `arr[i]`, `ptr[i]`).
+	if n.kind == .Expr_Index && n.a != parser.NO_NODE && n.b != parser.NO_NODE {
+		sc := u8(3) if is_f64 else u8(2)
+		bt := f.node_types[n.a]
+		t := p.types[checker.type_unwrap_distinct(p, bt)]
+		base_n := f.ast.nodes[n.a]
+
+		// 6a. Local fixed array `[N]f64` / `[N]f32`.
+		if t.kind == .Array && t.array_low == 0 && base_n.kind == .Expr_Ident && f.node_symbols[n.a] >= checker.LOCAL_SYMBOL_BASE {
+			alid := f.node_symbols[n.a] - checker.LOCAL_SYMBOL_BASE
+			if !p.locals[alid].is_ref && p.locals[alid].static_symbol == 0 {
+				aoff := local_stack_offset(cg, alid)
+				cidx, iok := fold_const_int_typed(cg, n.b)
+				if iok {
+					boff := i64(aoff) + i64(cidx) * i64(sz)
+					if boff >= -2147483648 && boff <= 2147483647 {
+						if op == 0 do emit_movsf_load(&cg.code, dst_xmm, REG_RBP, i32(boff), is_f64)
+						else do emit_sse_binop_mem(&cg.code, is_f64, op, dst_xmm, REG_RBP, i32(boff))
+						return true
+					}
+				}
+				ireg := expr_scalar_gpr(cg, n.b)
+				if ireg != REG_NONE && (ireg & 7) != 4 {
+					if op == 0 do emit_movsf_load_sib(&cg.code, dst_xmm, REG_RBP, ireg, sc, aoff, is_f64)
+					else do emit_sse_binop_sib(&cg.code, is_f64, op, dst_xmm, REG_RBP, ireg, sc, aoff)
+					return true
+				}
+			}
+		}
+
+		// 6b. Pointer in register (`preg`).
+		if t.kind == .Pointer && p.types[checker.type_unwrap_distinct(p, t.element_type)].kind != .Slice && p.types[checker.type_unwrap_distinct(p, t.element_type)].kind != .String {
+			preg := expr_scalar_gpr(cg, n.a)
+			if preg != REG_NONE {
+				cidx, iok := fold_const_int_typed(cg, n.b)
+				if iok {
+					boff := i64(cidx) * i64(sz)
+					if boff >= -2147483648 && boff <= 2147483647 {
+						if op == 0 do emit_movsf_load(&cg.code, dst_xmm, preg, i32(boff), is_f64)
+						else do emit_sse_binop_mem(&cg.code, is_f64, op, dst_xmm, preg, i32(boff))
+						return true
+					}
+				}
+				ireg := expr_scalar_gpr(cg, n.b)
+				if ireg != REG_NONE && (ireg & 7) != 4 {
+					if op == 0 do emit_movsf_load_sib(&cg.code, dst_xmm, preg, ireg, sc, 0, is_f64)
+					else do emit_sse_binop_sib(&cg.code, is_f64, op, dst_xmm, preg, ireg, sc, 0)
+					return true
+				}
+			}
+		}
+
+		// 6c. Local slice (SROA register base or stack `[rbp + off]`).
+		if t.kind == .Slice && base_n.kind == .Expr_Ident && f.node_symbols[n.a] >= checker.LOCAL_SYMBOL_BASE {
+			slid := f.node_symbols[n.a] - checker.LOCAL_SYMBOL_BASE
+			if !p.locals[slid].is_ref && p.locals[slid].static_symbol == 0 {
+				is_sroa := sroa_local_kind(cg, slid) == .Slice
+				ptr_leaf := i32(cg.regalloc.sroa_first[slid - cg.regalloc.first_local]) if is_sroa else i32(-1)
+				breg := sroa_leaf_gpr(cg, ptr_leaf) if is_sroa else REG_NONE
+				soff := local_stack_offset(cg, slid)
+				cidx, iok := fold_const_int_typed(cg, n.b)
+				if iok {
+					boff := i64(cidx) * i64(sz)
+					if boff >= -2147483648 && boff <= 2147483647 {
+						base_r := breg
+						if base_r == REG_NONE {
+							if is_sroa do emit_sroa_leaf_load_gpr(cg, REG_RCX, ptr_leaf)
+							else do emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
+							base_r = REG_RCX
+						}
+						if op == 0 do emit_movsf_load(&cg.code, dst_xmm, base_r, i32(boff), is_f64)
+						else do emit_sse_binop_mem(&cg.code, is_f64, op, dst_xmm, base_r, i32(boff))
+						return true
+					}
+				}
+				ireg := expr_scalar_gpr(cg, n.b)
+				if ireg != REG_NONE && (ireg & 7) != 4 {
+					base_r := breg
+					if base_r == REG_NONE {
+						if is_sroa do emit_sroa_leaf_load_gpr(cg, REG_RCX, ptr_leaf)
+						else do emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
+						base_r = REG_RCX
+					}
+					if op == 0 do emit_movsf_load_sib(&cg.code, dst_xmm, base_r, ireg, sc, 0, is_f64)
+					else do emit_sse_binop_sib(&cg.code, is_f64, op, dst_xmm, base_r, ireg, sc, 0)
+					return true
+				}
+			}
+		}
+
+		// 6d. General XMM-safe indexed load.
+		if float_addr_is_xmm_safe(cg, node) {
+			emit_addr(cg, node)
+			if op == 0 do emit_movsf_load(&cg.code, dst_xmm, REG_RAX, 0, is_f64)
+			else do emit_sse_binop_mem(&cg.code, is_f64, op, dst_xmm, REG_RAX, 0)
+			return true
+		}
+	}
+
+	return false
+}
+
+// Evaluates float expression `node` directly into `dst_xmm` using scratch registers `[scratch_next..3]`.
+// Caller must guarantee `cg.release && !cg.no_simd` and `dst_xmm` is not aliased inside `node`
+// when `dst_xmm >= 4` (or pass `dst_xmm = XMM_0, scratch_next = 1`).
+emit_expr_float_xmm :: proc(cg: ^Codegen, node: u32, dst_xmm: u8, scratch_next: u8, is_f64: bool) {
+	p := cg.program
+	f := &p.files[cg.file_index]
+	n := f.ast.nodes[node]
+
+	// Fast path: constants, locals, SROA leaves, direct memory/SIB loads.
+	if try_emit_float_direct_load_or_op(cg, node, dst_xmm, scratch_next, 0, is_f64) {
+		return
+	}
+
+	// Unary `+` / `-`.
+	if n.kind == .Expr_Unary {
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Plus {
+			emit_expr_float_xmm(cg, n.a, dst_xmm, scratch_next, is_f64)
+			return
+		}
+		if tk == .Minus {
+			emit_expr_float_xmm(cg, n.a, dst_xmm, scratch_next, is_f64)
+			mask := u64(0x80000000_00000000) if is_f64 else u64(0x80000000)
+			if scratch_next <= 3 {
+				emit_float_const_xmm(cg, scratch_next, mask, is_f64)
+				emit_xorps_rr(&cg.code, dst_xmm, scratch_next)
+			} else {
+				// Use scratch XMM_0 by spilling/restoring if all 4 scratch regs are occupied.
+				cg_sub_rsp(cg, 16)
+				emit_movsf_store(&cg.code, REG_RSP, 0, XMM_0, is_f64)
+				emit_float_const_xmm(cg, XMM_0, mask, is_f64)
+				emit_xorps_rr(&cg.code, dst_xmm, XMM_0)
+				emit_movsf_load(&cg.code, XMM_0, REG_RSP, 0, is_f64)
+				cg_add_rsp(cg, 16)
+			}
+			return
+		}
+	}
+
+	// Binary `+`, `-`, `*`, `/`.
+	if n.kind == .Expr_Binary {
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Plus || tk == .Minus || tk == .Star || tk == .Slash {
+			op := u8(0x58)
+			if tk == .Minus do op = 0x5C
+			else if tk == .Star do op = 0x59
+			else if tk == .Slash do op = 0x5E
+
+			// Commutative reorder when RHS may clobber XMM (e.g. `sum + eval_a(i, j)`): evaluate RHS first!
+			if (tk == .Plus || tk == .Star) && !float_expr_is_xmm_safe(cg, n.b) && float_expr_is_xmm_safe(cg, n.a) {
+				emit_expr_float_xmm(cg, n.b, dst_xmm, scratch_next, is_f64)
+				tmp := scratch_next if scratch_next <= 3 else u8(0xFF)
+				if try_emit_float_direct_load_or_op(cg, n.a, dst_xmm, tmp, op, is_f64) {
+					return
+				}
+				if scratch_next <= 3 {
+					emit_expr_float_xmm(cg, n.a, scratch_next, scratch_next + 1, is_f64)
+					emit_sse_binop(&cg.code, is_f64, op, dst_xmm, scratch_next)
+					return
+				}
+				cg_sub_rsp(cg, 16)
+				emit_movsf_store(&cg.code, REG_RSP, 0, dst_xmm, is_f64)
+				emit_expr_float_xmm(cg, n.a, XMM_0, 1, is_f64)
+				emit_movsf_load(&cg.code, XMM_1, REG_RSP, 0, is_f64)
+				emit_sse_binop(&cg.code, is_f64, op, XMM_1, XMM_0)
+				if dst_xmm != XMM_1 do emit_movaps_rr(&cg.code, dst_xmm, XMM_1)
+				cg_add_rsp(cg, 16)
+				return
+			}
+
+			emit_expr_float_xmm(cg, n.a, dst_xmm, scratch_next, is_f64)
+			tmp := scratch_next if scratch_next <= 3 else u8(0xFF)
+			if try_emit_float_direct_load_or_op(cg, n.b, dst_xmm, tmp, op, is_f64) {
+				return
+			}
+			if float_expr_is_xmm_safe(cg, n.b) && scratch_next <= 3 {
+				emit_expr_float_xmm(cg, n.b, scratch_next, scratch_next + 1, is_f64)
+				emit_sse_binop(&cg.code, is_f64, op, dst_xmm, scratch_next)
+				return
+			}
+			// Spill `dst_xmm` across RHS evaluation (deep expression or RHS containing call).
+			cg_sub_rsp(cg, 16)
+			emit_movsf_store(&cg.code, REG_RSP, 0, dst_xmm, is_f64)
+			emit_expr_float_xmm(cg, n.b, XMM_0, 1, is_f64)
+			emit_movsf_load(&cg.code, XMM_1, REG_RSP, 0, is_f64)
+			emit_sse_binop(&cg.code, is_f64, op, XMM_1, XMM_0)
+			if dst_xmm != XMM_1 do emit_movaps_rr(&cg.code, dst_xmm, XMM_1)
+			cg_add_rsp(cg, 16)
+			return
+		}
+	}
+
+	// Scalar float conversion (`f64(expr)`, `f32(expr)`, `cast(f64)expr`, `cast(f32)expr`).
+	is_conv_call := n.kind == .Expr_Call && f.node_symbols[node] >= 0x20000000 && f.node_symbols[node] < checker.EXPAND_SYMBOL_BASE && n.b != parser.NO_NODE
+	if is_conv_call || (n.kind == .Expr_Cast && n.b != parser.NO_NODE) {
+		arg := n.b
+		st := f.node_types[arg]
+		if st != checker.TYPE_INVALID && is_scalar_type(p, st) {
+			if checker.type_is_float(p, st) {
+				src_f64 := p.types[st].size != 4
+				emit_expr_float_xmm(cg, arg, dst_xmm, scratch_next, src_f64)
+				if src_f64 && !is_f64 {
+					emit_cvtsd2ss(&cg.code, dst_xmm, dst_xmm)
+				} else if !src_f64 && is_f64 {
+					emit_cvtss2sd(&cg.code, dst_xmm, dst_xmm)
+				}
+				return
+			}
+			// Signed integer or narrow unsigned integer (< 8 bytes, zero-extended to positive i64): single `cvtsi2sd`/`cvtsi2ss`!
+			if checker.type_is_signed(p, st) || p.types[st].size < 8 {
+				sg := expr_scalar_gpr(cg, arg)
+				if sg != REG_NONE {
+					emit_cvtsi2sf(&cg.code, is_f64, dst_xmm, sg)
+					return
+				}
+				emit_expr_scalar(cg, arg)
+				if p.types[st].size < 8 {
+					emit_extend(&cg.code, REG_RAX, p.types[st].size, checker.type_is_signed(p, st))
+				}
+				emit_cvtsi2sf(&cg.code, is_f64, dst_xmm, REG_RAX)
+				return
+			}
+		}
+	}
+
+	// Builtins `intrinsics.sqrt(x)` and `abs(x)`.
+	if n.kind == .Expr_Call && n.b != parser.NO_NODE {
+		sym := f.node_symbols[node]
+		if sym == checker.BUILTIN_SYMBOL_BASE + checker.BUILTIN_SQRT {
+			emit_expr_float_xmm(cg, n.b, dst_xmm, scratch_next, is_f64)
+			emit_sse_binop(&cg.code, is_f64, 0x51, dst_xmm, dst_xmm)
+			return
+		}
+		if sym == checker.BUILTIN_SYMBOL_BASE + checker.BUILTIN_ABS {
+			emit_expr_float_xmm(cg, n.b, dst_xmm, scratch_next, is_f64)
+			mask := u64(0x7FFFFFFF_FFFFFFFF) if is_f64 else u64(0x7FFFFFFF)
+			if scratch_next <= 3 {
+				emit_float_const_xmm(cg, scratch_next, mask, is_f64)
+				emit_sse_ps_rr(&cg.code, 0x54, dst_xmm, scratch_next)
+			} else {
+				cg_sub_rsp(cg, 16)
+				emit_movsf_store(&cg.code, REG_RSP, 0, XMM_0, is_f64)
+				emit_float_const_xmm(cg, XMM_0, mask, is_f64)
+				emit_sse_ps_rr(&cg.code, 0x54, dst_xmm, XMM_0)
+				emit_movsf_load(&cg.code, XMM_0, REG_RSP, 0, is_f64)
+				cg_add_rsp(cg, 16)
+			}
+			return
+		}
+	}
+
+	// Fallback: evaluate via standard scalar path (`RAX`) and move into `dst_xmm`.
+	emit_expr_scalar(cg, node)
+	if is_f64 do emit_movq_xmm_gpr(&cg.code, dst_xmm, REG_RAX)
+	else do emit_movd_xmm_gpr(&cg.code, dst_xmm, REG_RAX)
+}
+
+// Emits a direct SSE2 compound float assignment (`+=`, `-=`, `*=`, `/=`) to a memory LHS
+// (`row_c[j] += a_ik * row_b[j]`, `bodies[i].vx -= dx * mag`, `ptr.field += ...`).
+try_emit_float_compound_mem_assign :: proc(cg: ^Codegen, lhs_node: u32, rhs_node: u32, tk: lexer.Token_Kind, lt: u32) -> bool {
+	if !cg.release || cg.no_simd do return false
+	p := cg.program
+	if !checker.type_is_float(p, lt) do return false
+	sz := p.types[lt].size
+	if sz != 4 && sz != 8 do return false
+	is_f64 := sz != 4
+	op := u8(0)
+	if tk == .Plus_Assign do op = 0x58
+	else if tk == .Minus_Assign do op = 0x5C
+	else if tk == .Star_Assign do op = 0x59
+	else if tk == .Slash_Assign do op = 0x5E
+	else do return false
+
+	f := &p.files[cg.file_index]
+	ln := f.ast.nodes[lhs_node]
+
+	// Fast Case 1: Indexed slice `s[j] op= rhs` (SROA register base or stack slice).
+	if ln.kind == .Expr_Index && ln.a != parser.NO_NODE && ln.b != parser.NO_NODE {
+		sc := u8(3) if is_f64 else u8(2)
+		bt := f.node_types[ln.a]
+		t := p.types[checker.type_unwrap_distinct(p, bt)]
+		base_n := f.ast.nodes[ln.a]
+		if t.kind == .Slice && base_n.kind == .Expr_Ident && f.node_symbols[ln.a] >= checker.LOCAL_SYMBOL_BASE {
+			slid := f.node_symbols[ln.a] - checker.LOCAL_SYMBOL_BASE
+			if !p.locals[slid].is_ref && p.locals[slid].static_symbol == 0 {
+				ireg := expr_scalar_gpr(cg, ln.b)
+				if ireg != REG_NONE && (ireg & 7) != 4 {
+					is_sroa := sroa_local_kind(cg, slid) == .Slice
+					ptr_leaf := i32(cg.regalloc.sroa_first[slid - cg.regalloc.first_local]) if is_sroa else i32(-1)
+					breg := sroa_leaf_gpr(cg, ptr_leaf) if is_sroa else REG_NONE
+					soff := local_stack_offset(cg, slid)
+					if tk == .Plus_Assign || tk == .Star_Assign {
+						// Commutative: compute `rhs` into `XMM_0`, fold `op xmm0, [base + idx*scale]`, store!
+						emit_expr_float_xmm(cg, rhs_node, XMM_0, 1, is_f64)
+						base_r := breg
+						if base_r == REG_NONE {
+							if is_sroa do emit_sroa_leaf_load_gpr(cg, REG_RCX, ptr_leaf)
+							else do emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
+							base_r = REG_RCX
+						}
+						emit_sse_binop_sib(&cg.code, is_f64, op, XMM_0, base_r, ireg, sc, 0)
+						emit_movsf_store_sib(&cg.code, base_r, ireg, sc, 0, XMM_0, is_f64)
+					} else {
+						emit_expr_float_xmm(cg, rhs_node, XMM_1, 2, is_f64)
+						base_r := breg
+						if base_r == REG_NONE {
+							if is_sroa do emit_sroa_leaf_load_gpr(cg, REG_RCX, ptr_leaf)
+							else do emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
+							base_r = REG_RCX
+						}
+						emit_movsf_load_sib(&cg.code, XMM_0, base_r, ireg, sc, 0, is_f64)
+						emit_sse_binop(&cg.code, is_f64, op, XMM_0, XMM_1)
+						emit_movsf_store_sib(&cg.code, base_r, ireg, sc, 0, XMM_0, is_f64)
+					}
+					return true
+				}
+			}
+		}
+	}
+
+	// Fast Case 2: Any XMM-safe float memory lvalue (`bodies[i].vx -= dx * mag`, `ptr.field += rhs`, stack float local).
+	if ln.kind == .Expr_Ident && f.node_symbols[lhs_node] >= checker.LOCAL_SYMBOL_BASE {
+		lid := f.node_symbols[lhs_node] - checker.LOCAL_SYMBOL_BASE
+		if !p.locals[lid].is_ref && p.locals[lid].static_symbol == 0 && local_raw_reg(cg, lid) == REG_NONE {
+			off := local_stack_offset(cg, lid)
+			if tk == .Plus_Assign || tk == .Star_Assign {
+				emit_expr_float_xmm(cg, rhs_node, XMM_0, 1, is_f64)
+				emit_sse_binop_mem(&cg.code, is_f64, op, XMM_0, REG_RBP, off)
+				emit_movsf_store(&cg.code, REG_RBP, off, XMM_0, is_f64)
+			} else {
+				emit_expr_float_xmm(cg, rhs_node, XMM_1, 2, is_f64)
+				emit_movsf_load(&cg.code, XMM_0, REG_RBP, off, is_f64)
+				emit_sse_binop(&cg.code, is_f64, op, XMM_0, XMM_1)
+				emit_movsf_store(&cg.code, REG_RBP, off, XMM_0, is_f64)
+			}
+			return true
+		}
+	}
+	if float_addr_is_xmm_safe(cg, lhs_node) {
+		if tk == .Plus_Assign || tk == .Star_Assign {
+			emit_expr_float_xmm(cg, rhs_node, XMM_0, 1, is_f64)
+			emit_addr(cg, lhs_node)
+			emit_sse_binop_mem(&cg.code, is_f64, op, XMM_0, REG_RAX, 0)
+			emit_movsf_store(&cg.code, REG_RAX, 0, XMM_0, is_f64)
+		} else {
+			emit_expr_float_xmm(cg, rhs_node, XMM_1, 2, is_f64)
+			emit_addr(cg, lhs_node)
+			emit_movsf_load(&cg.code, XMM_0, REG_RAX, 0, is_f64)
+			emit_sse_binop(&cg.code, is_f64, op, XMM_0, XMM_1)
+			emit_movsf_store(&cg.code, REG_RAX, 0, XMM_0, is_f64)
+		}
+		return true
+	}
+
+	return false
+}
