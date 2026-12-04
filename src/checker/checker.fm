@@ -209,10 +209,15 @@ type_pointer :: proc(p: ^Program, elem: u32, is_multi: bool) -> u32 {
 }
 
 type_pointer_vol :: proc(p: ^Program, elem: u32, is_multi: bool, is_volatile: bool) -> u32 {
-	for i := TYPE_FIRST_USER; i < p.type_count; i += 1 {
-		t := p.types[i]
-		if t.kind == .Pointer && t.element_type == elem && t.is_multi == is_multi && t.is_volatile == is_volatile {
-			return i
+	if !is_volatile && elem < p.type_count {
+		cached := p.types[elem].multi_ptr_type if is_multi else p.types[elem].ptr_type
+		if cached != 0 do return cached
+	} else {
+		for i := TYPE_FIRST_USER; i < p.type_count; i += 1 {
+			t := p.types[i]
+			if t.kind == .Pointer && t.element_type == elem && t.is_multi == is_multi && t.is_volatile == is_volatile {
+				return i
+			}
 		}
 	}
 	id := p.type_count
@@ -226,13 +231,16 @@ type_pointer_vol :: proc(p: ^Program, elem: u32, is_multi: bool, is_volatile: bo
 		element_type = elem,
 		layout_done  = true,
 	}
+	if !is_volatile && elem < p.type_count {
+		if is_multi do p.types[elem].multi_ptr_type = id
+		else do p.types[elem].ptr_type = id
+	}
 	return id
 }
 
 type_slice :: proc(p: ^Program, elem: u32) -> u32 {
-	for i := TYPE_FIRST_USER; i < p.type_count; i += 1 {
-		t := p.types[i]
-		if t.kind == .Slice && !t.is_soa && t.element_type == elem do return i
+	if elem < p.type_count && p.types[elem].slice_type != 0 {
+		return p.types[elem].slice_type
 	}
 	id := p.type_count
 	p.type_count += 1
@@ -242,6 +250,9 @@ type_slice :: proc(p: ^Program, elem: u32) -> u32 {
 		align        = 8,
 		element_type = elem,
 		layout_done  = true,
+	}
+	if elem < p.type_count {
+		p.types[elem].slice_type = id
 	}
 	return id
 }
@@ -1295,12 +1306,24 @@ instantiate_poly_struct :: proc(p: ^Program, template_sym: u32, args: []u32, cal
 	return tid
 }
 
+MODULE_SYM_BUCKETS :: u32(1024)
+
+symbol_name_bucket :: proc(name: string) -> u32 {
+	bytes := transmute([]u8)name
+	h := u32(2166136261)
+	for b in bytes {
+		h = (h ~ u32(b)) * 16777619
+	}
+	return h & (MODULE_SYM_BUCKETS - 1)
+}
+
 module_add_symbol :: proc(p: ^Program, module_index: u32, info: Symbol_Info) -> u32 {
 	sid := p.symbol_count
 	p.symbol_count += 1
 	p.symbols[sid] = info
 	p.symbols[sid].module_index = module_index
 	p.symbols[sid].next_module_sym = 0
+	p.symbols[sid].next_hash_sym = 0
 	mod := &p.modules[module_index]
 	if mod.first_symbol == 0 {
 		mod.first_symbol = sid
@@ -1310,6 +1333,24 @@ module_add_symbol :: proc(p: ^Program, module_index: u32, info: Symbol_Info) -> 
 		mod.last_symbol = sid
 	}
 	mod.symbol_count += 1
+	if len(mod.sym_hash_heads) == 0 && p.arena != nil {
+		hb, ok1 := memory.arena_allocate_bytes(p.arena, int(MODULE_SYM_BUCKETS) * size_of(u32), align_of(u32))
+		tb, ok2 := memory.arena_allocate_bytes(p.arena, int(MODULE_SYM_BUCKETS) * size_of(u32), align_of(u32))
+		if ok1 && ok2 {
+			mod.sym_hash_heads = ([^]u32)(raw_data(hb))[:MODULE_SYM_BUCKETS]
+			mod.sym_hash_tails = ([^]u32)(raw_data(tb))[:MODULE_SYM_BUCKETS]
+		}
+	}
+	if len(mod.sym_hash_heads) == int(MODULE_SYM_BUCKETS) {
+		b := symbol_name_bucket(info.name)
+		if mod.sym_hash_heads[b] == 0 {
+			mod.sym_hash_heads[b] = sid
+			mod.sym_hash_tails[b] = sid
+		} else {
+			p.symbols[mod.sym_hash_tails[b]].next_hash_sym = sid
+			mod.sym_hash_tails[b] = sid
+		}
+	}
 	return sid
 }
 
@@ -1322,7 +1363,17 @@ resolve_symbol_alias :: proc(p: ^Program, sid: u32) -> u32 {
 }
 
 lookup_module_symbol :: proc(p: ^Program, module_index: u32, name: string) -> u32 {
-	sid := p.modules[module_index].first_symbol
+	mod := &p.modules[module_index]
+	if len(mod.sym_hash_heads) == int(MODULE_SYM_BUCKETS) {
+		sid := mod.sym_hash_heads[symbol_name_bucket(name)]
+		for sid != 0 {
+			s := p.symbols[sid]
+			if s.name == name && !s.is_private_file do return resolve_symbol_alias(p, sid)
+			sid = s.next_hash_sym
+		}
+		return 0
+	}
+	sid := mod.first_symbol
 	for sid != 0 {
 		s := p.symbols[sid]
 		if s.name == name && !s.is_private_file do return resolve_symbol_alias(p, sid)
@@ -1333,8 +1384,28 @@ lookup_module_symbol :: proc(p: ^Program, module_index: u32, name: string) -> u3
 
 lookup_module_symbol_in_file :: proc(p: ^Program, module_index: u32, file_index: u32, name: string) -> u32 {
 	orig_fi := p.files[file_index].origin_file if int(file_index) < int(p.file_count) else file_index
+	mod := &p.modules[module_index]
+	if len(mod.sym_hash_heads) == int(MODULE_SYM_BUCKETS) {
+		pub_match := u32(0)
+		sid := mod.sym_hash_heads[symbol_name_bucket(name)]
+		for sid != 0 {
+			s := p.symbols[sid]
+			if s.name == name {
+				if s.is_private_file {
+					if p.files[s.file_index].origin_file == orig_fi {
+						return resolve_symbol_alias(p, sid)
+					}
+				} else if pub_match == 0 {
+					pub_match = sid
+				}
+			}
+			sid = s.next_hash_sym
+		}
+		if pub_match != 0 do return resolve_symbol_alias(p, pub_match)
+		return 0
+	}
 	// File-private declarations take precedence inside their own file.
-	sid := p.modules[module_index].first_symbol
+	sid := mod.first_symbol
 	for sid != 0 {
 		s := p.symbols[sid]
 		if s.name == name && s.is_private_file && p.files[s.file_index].origin_file == orig_fi {
@@ -1920,32 +1991,77 @@ lookup_struct_field_deep :: proc(p: ^Program, struct_type: u32, name: string) ->
 	return TYPE_INVALID, 0, false
 }
 
-type_contains_scope_depth :: proc(p: ^Program, tid: u32, depth: u32) -> bool {
-	if tid == TYPE_INVALID || tid >= p.type_count || depth > 16 do return false
+type_contains_scope_dfs :: proc(p: ^Program, tid: u32, gen: u32, all_final: ^bool, visited: []u32, visited_count: ^u32) -> bool {
+	if tid == TYPE_INVALID || tid >= p.type_count do return false
 	if tid == TYPE_SCOPE do return true
-	t := p.types[tid]
+	t := &p.types[tid]
 	if t.kind == .Scope do return true
+	if t.scope_state == 1 do return false
+	if t.scope_state == 2 do return true
+	if t.scope_visit_gen == gen do return false
+	t.scope_visit_gen = gen
+	if (t.kind == .Struct || t.kind == .Union || t.kind == .Distinct) && (!t.layout_done || t.layout_busy) {
+		all_final^ = false
+	}
+	if int(visited_count^) < len(visited) {
+		visited[visited_count^] = tid
+		visited_count^ += 1
+	}
 	if t.kind == .Pointer || t.kind == .Slice || t.kind == .Array || t.kind == .Simd || t.kind == .Distinct || t.kind == .Atomic {
-		return type_contains_scope_depth(p, t.element_type, depth + 1)
+		return type_contains_scope_dfs(p, t.element_type, gen, all_final, visited, visited_count)
 	}
 	if t.kind == .Struct || t.kind == .Union || t.kind == .Tuple {
 		for i in u32(0) ..< t.field_count {
-			if type_contains_scope_depth(p, p.fields[t.first_field + i].type_id, depth + 1) do return true
+			if type_contains_scope_dfs(p, p.fields[t.first_field + i].type_id, gen, all_final, visited, visited_count) do return true
 		}
 	}
 	if t.kind == .Proc {
 		for i in u32(0) ..< t.field_count {
-			if type_contains_scope_depth(p, p.fields[t.first_field + i].type_id, depth + 1) do return true
+			if type_contains_scope_dfs(p, p.fields[t.first_field + i].type_id, gen, all_final, visited, visited_count) do return true
 		}
 		for i in u32(0) ..< t.return_count {
-			if type_contains_scope_depth(p, p.fields[t.first_return + i].type_id, depth + 1) do return true
+			if type_contains_scope_dfs(p, p.fields[t.first_return + i].type_id, gen, all_final, visited, visited_count) do return true
 		}
 	}
 	return false
 }
 
 type_contains_scope :: proc(p: ^Program, tid: u32) -> bool {
-	return type_contains_scope_depth(p, tid, 0)
+	if tid == TYPE_INVALID || tid >= p.type_count do return false
+	if tid == TYPE_SCOPE do return true
+	state := p.types[tid].scope_state
+	if state == 1 do return false
+	if state == 2 do return true
+	p.scope_visit_gen += 1
+	gen := p.scope_visit_gen
+	all_final := true
+	visited: [256]u32
+	visited_count := u32(0)
+	if type_contains_scope_dfs(p, tid, gen, &all_final, visited[:], &visited_count) {
+		p.types[tid].scope_state = 2
+		return true
+	}
+	if all_final {
+		// Every reachable type is finalized and none reaches Scope, so all visited nodes are clean.
+		p.types[tid].scope_state = 1
+		for i in u32(0) ..< visited_count {
+			p.types[visited[i]].scope_state = 1
+		}
+	}
+	return false
+}
+
+// Returns the index of the variadic parameter in procedure type `proc_type`, or `0xFFFFFFFF` if none.
+proc_variadic_index :: proc(p: ^Program, proc_type: u32) -> (vidx: u32, found: bool) {
+	if proc_type == TYPE_INVALID || proc_type >= p.type_count do return 0xFFFFFFFF, false
+	pt := p.types[proc_type]
+	if pt.kind != .Proc do return 0xFFFFFFFF, false
+	for i in u32(0) ..< pt.field_count {
+		if p.fields[pt.first_field + i].is_variadic {
+			return i, true
+		}
+	}
+	return 0xFFFFFFFF, false
 }
 
 ast_type_mentions_scope :: proc(p: ^Program, fi: u32, node: u32) -> bool {
@@ -1993,6 +2109,7 @@ prelude_type_lookup :: proc(p: ^Program, name: string) -> u32 {
 	if name == "Source_Place" do return p.place_type
 	if name == "Allocator" do return p.allocator_type
 	if name == "Logger" do return p.logger_type
+	if name == "cstring16" do return type_pointer(p, TYPE_U16, true)
 	return TYPE_INVALID
 }
 
@@ -5279,7 +5396,7 @@ collect_poly_names_in_type :: proc(p: ^Program, file_index: u32, node: u32, name
 	} else if n.kind == .Type_Pointer || n.kind == .Type_Slice {
 		collect_poly_names_in_type(p, file_index, n.a, names, count)
 	} else if n.kind == .Type_Array || n.kind == .Type_Simd {
-		if n.kind == .Type_Array && (n.flags & parser.NODE_FLAG_POLYMORPHIC) != 0 {
+		if (n.flags & parser.NODE_FLAG_POLYMORPHIC) != 0 {
 			collect_poly_names_in_type(p, file_index, n.a, names, count)
 		}
 		collect_poly_names_in_type(p, file_index, n.b, names, count)
@@ -5637,7 +5754,23 @@ unify_poly_type :: proc(
 	}
 	if pn.kind == .Type_Simd {
 		if ak != .Simd do return false
-		return unify_poly_type(p, template_file, pn.b, p.types[arg_type].element_type, bindings, binding_count, true)
+		at := p.types[arg_type]
+		if (pn.flags & parser.NODE_FLAG_POLYMORPHIC) != 0 && pn.a != parser.NO_NODE {
+			pname := node_tok_text(p, template_file, tf.ast.nodes[pn.a].token)
+			found := false
+			for bi in 0 ..< int(binding_count^) {
+				if bindings[bi].name == pname {
+					if !bindings[bi].is_value || bindings[bi].const_val != i64(at.array_length) do return false
+					found = true
+					break
+				}
+			}
+			if !found && int(binding_count^) < len(bindings) {
+				bindings[binding_count^] = Poly_Binding{name = pname, type_id = TYPE_INT, is_value = true, const_val = i64(at.array_length)}
+				binding_count^ += 1
+			}
+		}
+		return unify_poly_type(p, template_file, pn.b, at.element_type, bindings, binding_count, true)
 	}
 	return true
 }
@@ -5660,8 +5793,16 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 		tparam_count += 1
 		cur = tf.ast.nodes[cur].next
 	}
-	last_tp_type := tf.ast.nodes[tparams[tparam_count - 1]].a if tparam_count > 0 else parser.NO_NODE
-	has_variadic := last_tp_type != parser.NO_NODE && (tf.ast.nodes[last_tp_type].flags & parser.NODE_FLAG_VARIADIC) != 0
+	var_idx := u32(0xFFFFFFFF)
+	has_variadic := false
+	for i in u32(0) ..< tparam_count {
+		tp_type := tf.ast.nodes[tparams[i]].a
+		if tp_type != parser.NO_NODE && (tf.ast.nodes[tp_type].flags & parser.NODE_FLAG_VARIADIC) != 0 {
+			var_idx = i
+			has_variadic = true
+			break
+		}
+	}
 	cargs: [32]u32
 	has_arg: [32]bool
 	pos_idx := u32(0)
@@ -5685,10 +5826,10 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 			}
 			cargs[tidx] = an.a
 			has_arg[tidx] = true
-		} else if has_variadic && pos_idx >= tparam_count - 1 {
-			if !has_arg[tparam_count - 1] {
-				cargs[tparam_count - 1] = cur
-				has_arg[tparam_count - 1] = true
+		} else if has_variadic && pos_idx >= var_idx {
+			if !has_arg[var_idx] {
+				cargs[var_idx] = cur
+				has_arg[var_idx] = true
 			}
 		} else {
 			if pos_idx >= tparam_count {
@@ -5702,7 +5843,7 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 		cur = an.next
 	}
 	for i in 0 ..< tparam_count {
-		if !has_arg[i] && tf.ast.nodes[tparams[i]].b == parser.NO_NODE && !(has_variadic && i == tparam_count - 1) {
+		if !has_arg[i] && tf.ast.nodes[tparams[i]].b == parser.NO_NODE && !(has_variadic && i == var_idx) {
 			program_error(p, bc.file_index, cn.token, "too few arguments in polymorphic call")
 			return 0, false
 		}
@@ -5769,7 +5910,7 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 					binding_count += 1
 				}
 			}
-		} else if has_variadic && i == tparam_count - 1 {
+		} else if has_variadic && i == var_idx {
 			continue
 		} else {
 			exp_t := TYPE_INVALID
@@ -5803,14 +5944,14 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 
 	// Two-pass unification: concrete argument types first, then untyped literals.
 	for i in 0 ..< tparam_count {
-		if !has_arg[i] || deferred_arg[i] || (comptime_mask & (u32(1) << i)) != 0 || (has_variadic && i == tparam_count - 1) do continue
+		if !has_arg[i] || deferred_arg[i] || (comptime_mask & (u32(1) << i)) != 0 || (has_variadic && i == var_idx) do continue
 		if !unify_poly_type(p, tsym.file_index, tf.ast.nodes[tparams[i]].a, arg_types[i], bindings[:], &binding_count, false) {
 			program_error(p, bc.file_index, cf.ast.nodes[cargs[i]].token, "argument does not match polymorphic parameter type")
 			return 0, false
 		}
 	}
 	for i in 0 ..< tparam_count {
-		if !has_arg[i] || deferred_arg[i] || (comptime_mask & (u32(1) << i)) != 0 || (has_variadic && i == tparam_count - 1) do continue
+		if !has_arg[i] || deferred_arg[i] || (comptime_mask & (u32(1) << i)) != 0 || (has_variadic && i == var_idx) do continue
 		if !unify_poly_type(p, tsym.file_index, tf.ast.nodes[tparams[i]].a, arg_types[i], bindings[:], &binding_count, true) {
 			program_error(p, bc.file_index, cf.ast.nodes[cargs[i]].token, "argument does not match polymorphic parameter type")
 			return 0, false
@@ -5852,12 +5993,13 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 		for i in 0 ..< tparam_count {
 			if (comptime_mask & (u32(1) << i)) != 0 do continue
 			if has_arg[i] {
-				if has_variadic && i == tparam_count - 1 {
+				if has_variadic && i == var_idx {
 					vslice := p.fields[inst_pt.first_field + rt_idx].type_id
 					velem := p.types[vslice].element_type
 					vc := cargs[i]
 					for vc != parser.NO_NODE {
 						van := cf.ast.nodes[vc]
+						if van.kind == .Field_Init do break
 						if (van.flags & parser.NODE_FLAG_VARIADIC) != 0 {
 							_ = check_expr(bc, vc, vslice)
 						} else {
@@ -6036,12 +6178,13 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 	for i in 0 ..< tparam_count {
 		if (comptime_mask & (u32(1) << i)) != 0 do continue
 		if has_arg[i] {
-			if has_variadic && i == tparam_count - 1 {
+			if has_variadic && i == var_idx {
 				vslice := p.fields[inst_pt.first_field + rt_idx].type_id
 				velem := p.types[vslice].element_type
 				vc := cargs[i]
 				for vc != parser.NO_NODE {
 					van := cf.ast.nodes[vc]
+					if van.kind == .Field_Init do break
 					if (van.flags & parser.NODE_FLAG_VARIADIC) != 0 {
 						_ = check_expr(bc, vc, vslice)
 					} else {
@@ -6857,6 +7000,7 @@ bind_call_args_checked :: proc(bc: ^Body_Checker, call_node: u32, proc_type: u32
 	given: [64]bool
 	seen_named := false
 	pos_idx := u32(0)
+	vidx, has_var := proc_variadic_index(p, proc_type)
 	arg := cn.b
 	for arg != parser.NO_NODE {
 		an := f.ast.nodes[arg]
@@ -6883,9 +7027,8 @@ bind_call_args_checked :: proc(bc: ^Body_Checker, call_node: u32, proc_type: u32
 				program_error(p, bc.file_index, an.token, "positional argument cannot follow named argument")
 				return false
 			}
-			// Handle trailing variadic parameter `..T` or C variadic `#c_vararg`.
-			if pt.field_count > 0 && p.fields[pt.first_field + pt.field_count - 1].is_variadic && pos_idx >= pt.field_count - 1 {
-				vidx := pt.field_count - 1
+			// Handle variadic parameter `..T` (trailing or before defaulted parameters) or C variadic `#c_vararg`.
+			if has_var && pos_idx >= vidx {
 				given[vidx] = true
 				vpf := p.fields[pt.first_field + vidx]
 				if vpf.is_c_vararg {
@@ -7007,6 +7150,7 @@ match_proc_candidate :: proc(
 	seen_named := false
 	pos_idx := u32(0)
 	all_exact := true
+	vidx, has_var := proc_variadic_index(p, msym.type_id)
 
 	for i in 0 ..< len(arg_nodes) {
 		an := f.ast.nodes[arg_nodes[i]]
@@ -7026,7 +7170,25 @@ match_proc_candidate :: proc(
 			if !found do return false, false
 			val_node = an.a
 		} else {
-			if seen_named || pos_idx >= pt.field_count do return false, false
+			if seen_named do return false, false
+			if has_var && pos_idx >= vidx {
+				given[vidx] = true
+				vpf := p.fields[pt.first_field + vidx]
+				vslice := vpf.type_id
+				exp_vt := vslice if (an.flags & parser.NODE_FLAG_VARIADIC) != 0 else p.types[vslice].element_type
+				if arg_needs_exp[i] {
+					all_exact = false
+				} else {
+					at := arg_types[i]
+					if at == TYPE_INVALID do return false, false
+					if at != exp_vt {
+						if !types_assignable(p, exp_vt, at) do return false, false
+						if type_default_concrete(p, at) != exp_vt do all_exact = false
+					}
+				}
+				continue
+			}
+			if pos_idx >= pt.field_count do return false, false
 			target_idx = pos_idx
 			pos_idx += 1
 		}
@@ -7053,7 +7215,8 @@ match_proc_candidate :: proc(
 		}
 	}
 	for k in 0 ..< pt.field_count {
-		if !given[k] && !p.fields[pt.first_field + k].has_default do return false, false
+		pf := p.fields[pt.first_field + k]
+		if !given[k] && !pf.has_default && !pf.is_variadic do return false, false
 	}
 	return true, all_exact
 }
@@ -10662,16 +10825,31 @@ register_decl_list :: proc(p: ^Program, mi: u32, fi: u32, head: u32) {
 		if n.kind == .Decl_Struct || n.kind == .Decl_Enum || n.kind == .Decl_Union || n.kind == .Decl_Distinct || n.kind == .Decl_Const || n.kind == .Decl_Var || n.kind == .Decl_Proc || n.kind == .Decl_Proc_Group {
 			dname := node_tok_text(p, fi, n.token)
 			if len(dname) > 0 && dname != "_" {
-				esid := p.modules[mi].first_symbol
-				for esid != 0 {
-					es := p.symbols[esid]
-					if es.name == dname {
-						if (!es.is_private_file && !is_priv_file) || (es.is_private_file && is_priv_file && es.file_index == fi) {
-							program_error(p, fi, n.token, "duplicate declaration name in module")
-							break
+				mod := &p.modules[mi]
+				if len(mod.sym_hash_heads) == int(MODULE_SYM_BUCKETS) {
+					esid := mod.sym_hash_heads[symbol_name_bucket(dname)]
+					for esid != 0 {
+						es := p.symbols[esid]
+						if es.name == dname {
+							if (!es.is_private_file && !is_priv_file) || (es.is_private_file && is_priv_file && es.file_index == fi) {
+								program_error(p, fi, n.token, "duplicate declaration name in module")
+								break
+							}
 						}
+						esid = es.next_hash_sym
 					}
-					esid = es.next_module_sym
+				} else {
+					esid := mod.first_symbol
+					for esid != 0 {
+						es := p.symbols[esid]
+						if es.name == dname {
+							if (!es.is_private_file && !is_priv_file) || (es.is_private_file && is_priv_file && es.file_index == fi) {
+								program_error(p, fi, n.token, "duplicate declaration name in module")
+								break
+							}
+						}
+						esid = es.next_module_sym
+					}
 				}
 			}
 		}

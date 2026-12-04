@@ -1042,7 +1042,13 @@ bool polymorphic_fits(Checker *c, u32 entity, u32 arguments, const Operand *oper
         }
         if (index >= parameter_count) {
             // Past the last parameter: only a variadic one takes it.
-            result = parameter_count > 0 && (parameters[parameter_count - 1].flags & FIELD_VARIADIC);
+            result = false;
+            for (u32 p = 0; p < parameter_count; p++) {
+                if (parameters[p].flags & FIELD_VARIADIC) {
+                    result = true;
+                    break;
+                }
+            }
         } else if (operands[i].mode == MODE_TYPE && (parameters[index].flags & FIELD_POLYMORPHIC_NAME) &&
                    parameters[index].type_node != 0 && s->node_kinds[parameters[index].type_node] == NODE_TYPEID_TYPE) {
             result = bind_type_checked(c, &bindings, 0, token_text(s, s->node_tokens[parameters[index].name]), operands[i].type, false);
@@ -1165,8 +1171,14 @@ u32 instantiate_procedure(Checker *c, u32 call, u32 callee, u32 entity, Operand 
     u32 call_file = c->current_file;
     u32 declaration_file = file_of_node(s, procedure_node);
     bool ok = true;
-    // A last parameter ..T takes the positional arguments from its place on.
-    u32 variadic = parameter_count > 0 && (parameters[parameter_count - 1].flags & FIELD_VARIADIC) ? parameter_count - 1 : 0xFFFFFFFFu;
+    // A variadic parameter ..T takes the positional arguments from its place on.
+    u32 variadic = 0xFFFFFFFFu;
+    for (u32 p = 0; p < parameter_count; p++) {
+        if (parameters[p].flags & FIELD_VARIADIC) {
+            variadic = p;
+            break;
+        }
+    }
     // The arguments by position and by name, as for any call.
     for (u32 i = 0; i < argument_count && ok; i++) {
         u32 argument = list_items(s, arguments)[i];

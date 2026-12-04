@@ -4422,8 +4422,16 @@ static u32 lower_call(Lowerer *l, u32 node) {
         }
         // The elements of a variadic parameter: the positional arguments from
         // its place on. They leave the list, and become one slice.
-        bool variadic = (types->flags[type] & TYPE_FLAG_VARIADIC) != 0 && parameter_count > 0;
-        u32 variadic_index = parameter_count - 1;
+        u32 variadic_index = 0xFFFFFFFFu;
+        if ((types->flags[type] & TYPE_FLAG_VARIADIC) != 0) {
+            for (u32 p = 0; p < parameter_count; p++) {
+                if ((types->field_flags[first + p] & FIELD_VARIADIC) != 0) {
+                    variadic_index = p;
+                    break;
+                }
+            }
+        }
+        bool variadic = variadic_index != 0xFFFFFFFFu;
         u32 *elements = ARENA_PUSH_ARRAY(scratch.arena, u32, count + 1);
         u32 element_count = 0;
         if (variadic) {
@@ -4490,7 +4498,7 @@ static u32 lower_call(Lowerer *l, u32 node) {
                 else values[p] = lower_expression(l, default_node);
             }
         }
-        if (variadic) {
+        if (variadic && nodes[variadic_index] == 0) {
             u32 slice_type = types->field_types[first + variadic_index];
             bool spread = element_count == 1 && s->node_kinds[elements[0]] == NODE_UNARY && s->token_kinds[s->node_tokens[elements[0]]] == TOKEN_ELLIPSIS;
             if (spread) {

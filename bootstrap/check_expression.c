@@ -2842,10 +2842,18 @@ static Operand check_call(Checker *c, u32 node, u32 expected) {
         u32 result_count = types->result_counts[type];
         bool ok = true;
         bool named = false;
-        // A variadic procedure: the positional arguments from its last
+        // A variadic procedure: positional arguments from its variadic
         // parameter on are its elements, or one spread ..xs is its slice.
-        bool variadic = (types->flags[type] & TYPE_FLAG_VARIADIC) != 0 && parameter_count > 0;
-        u32 variadic_index = variadic ? parameter_count - 1 : 0xFFFFFFFFu;
+        u32 variadic_index = 0xFFFFFFFFu;
+        if ((types->flags[type] & TYPE_FLAG_VARIADIC) != 0) {
+            for (u32 p = 0; p < parameter_count; p++) {
+                if ((types->field_flags[first + p] & FIELD_VARIADIC) != 0) {
+                    variadic_index = p;
+                    break;
+                }
+            }
+        }
+        bool variadic = variadic_index != 0xFFFFFFFFu;
         // The argument for each parameter: positional first, then by name.
         u32 given[256];
         for (u32 i = 0; i < parameter_count && i < 256; i++) given[i] = 0;
@@ -2863,7 +2871,7 @@ static Operand check_call(Checker *c, u32 node, u32 expected) {
                 if (named) {
                     error_at(c, argument, "an argument by position comes before the arguments by name");
                     ok = false;
-                } else if (spread && (i != variadic_index || count != parameter_count)) {
+                } else if (spread && (i != variadic_index || (i + 1 < count && s->node_kinds[items[i + 1]] != NODE_FIELD_VALUE))) {
                     error_at(c, argument, "..xs is the one argument of the variadic parameter");
                     ok = false;
                 } else if (spread) {
