@@ -31,12 +31,29 @@ Patch :: struct {
 Loop_State :: struct {
 	continue_target:  u32,
 	continue_is_back: bool,
-	continue_patches: [128]u32,
+	is_switch:        bool,
+	continue_patches: []u32,
 	continue_count:   u32,
-	break_patches:    [128]u32,
+	break_patches:    []u32,
 	break_count:      u32,
 	defer_depth:      u32,
 	label:            string,
+}
+
+push_patch :: proc(cg: ^Codegen, list: ^[]u32, count: ^u32, offset: u32) {
+	c := int(count^)
+	if c >= len(list^) {
+		new_cap := 16 if len(list^) == 0 else len(list^) * 2
+		raw, ok := memory.arena_allocate_bytes(cg.arena, new_cap * 4, 4)
+		if !ok do return
+		next := ([^]u32)(raw_data(raw))[:new_cap]
+		for i in 0 ..< c {
+			next[i] = list^[i]
+		}
+		list^ = next
+	}
+	list^[c] = offset
+	count^ += 1
 }
 
 Defer_Entry :: struct {
@@ -1332,7 +1349,7 @@ emit_addr :: proc(cg: ^Codegen, node: u32) {
 		sym := f.node_symbols[node]
 		// Imported module global or constant array (`mod.GLOBAL`).
 		if n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident && f.node_types[n.a] == checker.TYPE_INVALID {
-			if sym > 0 && sym < checker.BUILTIN_SYMBOL_BASE {
+			if sym > 0 && sym < p.symbol_count {
 				s := p.symbols[sym]
 				if s.kind == .Global {
 					emit_addr_patchable(cg, REG_RAX, .Data_64, s.global_offset)
@@ -1518,7 +1535,7 @@ is_lvalue :: proc(cg: ^Codegen, node: u32) -> bool {
 		if n.a == parser.NO_NODE do return false
 		if f.ast.nodes[n.a].kind == .Expr_Ident && f.node_types[n.a] == checker.TYPE_INVALID {
 			sym := f.node_symbols[node]
-			if sym > 0 && sym < checker.BUILTIN_SYMBOL_BASE {
+			if sym > 0 && sym < cg.program.symbol_count {
 				s := cg.program.symbols[sym]
 				return s.kind == .Global || (s.kind == .Const && s.const_is_array)
 			}
@@ -1703,22 +1720,31 @@ emit_or_expr :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 	} else {
 		// `or_break` or `or_continue`.
 		saved_delta := cg.stack_delta
-		if cg.loop_depth > 0 {
-			ls := &cg.loops[cg.loop_depth - 1]
+		target_idx := -1
+		if n.kind == .Expr_Or_Break {
+			if cg.loop_depth > 0 {
+				target_idx = int(cg.loop_depth) - 1
+			}
+		} else {
+			for li := int(cg.loop_depth) - 1; li >= 0; li -= 1 {
+				if !cg.loops[li].is_switch {
+					target_idx = li
+					break
+				}
+			}
+		}
+		if target_idx >= 0 {
+			ls := &cg.loops[target_idx]
 			reset_statement_stack(cg)
 			emit_defers_down_to(cg, ls.defer_depth, false)
 			j := emit_jmp(&cg.code)
 			if n.kind == .Expr_Or_Break {
-				if int(ls.break_count) < len(ls.break_patches) {
-					ls.break_patches[ls.break_count] = j
-					ls.break_count += 1
-				}
+				push_patch(cg, &ls.break_patches, &ls.break_count, j)
 			} else {
 				if ls.continue_is_back {
 					patch_rel32(&cg.code, j, ls.continue_target)
-				} else if int(ls.continue_count) < len(ls.continue_patches) {
-					ls.continue_patches[ls.continue_count] = j
-					ls.continue_count += 1
+				} else {
+					push_patch(cg, &ls.continue_patches, &ls.continue_count, j)
 				}
 			}
 		}
@@ -1766,19 +1792,21 @@ try_emit_sib_index_load :: proc(cg: ^Codegen, node: u32) -> bool {
 	// Case 1: local fixed array `[N]T` at `[rbp + stack_offset]`.
 	if t.kind == .Array && t.array_low == 0 && base_n.kind == .Expr_Ident && f.node_symbols[n.a] >= checker.LOCAL_SYMBOL_BASE {
 		alid := f.node_symbols[n.a] - checker.LOCAL_SYMBOL_BASE
-		aoff := local_stack_offset(cg, alid)
-		cidx, cok := fold_const_int_typed(cg, n.b)
-		if cok {
-			boff := i64(aoff) + i64(cidx) * i64(sz)
-			if boff >= -2147483648 && boff <= 2147483647 {
-				emit_load_mem(&cg.code, REG_RAX, REG_RBP, i32(boff), sz, signed)
+		if !p.locals[alid].is_ref && p.locals[alid].static_symbol == 0 {
+			aoff := local_stack_offset(cg, alid)
+			cidx, cok := fold_const_int_typed(cg, n.b)
+			if cok {
+				boff := i64(aoff) + i64(cidx) * i64(sz)
+				if boff >= -2147483648 && boff <= 2147483647 {
+					emit_load_mem(&cg.code, REG_RAX, REG_RBP, i32(boff), sz, signed)
+					return true
+				}
+			}
+			ireg := expr_local_reg(cg, n.b)
+			if ireg != REG_NONE && (ireg & 7) != 4 {
+				emit_load_sib(&cg.code, REG_RAX, REG_RBP, ireg, scale, aoff, sz, signed)
 				return true
 			}
-		}
-		ireg := expr_local_reg(cg, n.b)
-		if ireg != REG_NONE && (ireg & 7) != 4 {
-			emit_load_sib(&cg.code, REG_RAX, REG_RBP, ireg, scale, aoff, sz, signed)
-			return true
 		}
 	}
 
@@ -1805,21 +1833,23 @@ try_emit_sib_index_load :: proc(cg: ^Codegen, node: u32) -> bool {
 	// Case 3: local slice or string at `[rbp + slice_off]` indexed by register or constant.
 	if (t.kind == .Slice || t.kind == .String) && base_n.kind == .Expr_Ident && f.node_symbols[n.a] >= checker.LOCAL_SYMBOL_BASE {
 		slid := f.node_symbols[n.a] - checker.LOCAL_SYMBOL_BASE
-		soff := local_stack_offset(cg, slid)
-		cidx, cok := fold_const_int_typed(cg, n.b)
-		if cok {
-			boff := i64(cidx) * i64(sz)
-			if boff >= -2147483648 && boff <= 2147483647 {
+		if !p.locals[slid].is_ref && p.locals[slid].static_symbol == 0 {
+			soff := local_stack_offset(cg, slid)
+			cidx, cok := fold_const_int_typed(cg, n.b)
+			if cok {
+				boff := i64(cidx) * i64(sz)
+				if boff >= -2147483648 && boff <= 2147483647 {
+					emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
+					emit_load_mem(&cg.code, REG_RAX, REG_RCX, i32(boff), sz, signed)
+					return true
+				}
+			}
+			ireg := expr_local_reg(cg, n.b)
+			if ireg != REG_NONE && (ireg & 7) != 4 {
 				emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
-				emit_load_mem(&cg.code, REG_RAX, REG_RCX, i32(boff), sz, signed)
+				emit_load_sib(&cg.code, REG_RAX, REG_RCX, ireg, scale, 0, sz, signed)
 				return true
 			}
-		}
-		ireg := expr_local_reg(cg, n.b)
-		if ireg != REG_NONE && (ireg & 7) != 4 {
-			emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
-			emit_load_sib(&cg.code, REG_RAX, REG_RCX, ireg, scale, 0, sz, signed)
-			return true
 		}
 	}
 
@@ -2288,10 +2318,14 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				}
 			}
 		}
-		// Imported module constant, proc, or global (`mod.sym`).
+		// Imported module constant, proc, typeid, or global (`mod.sym`).
 		if n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident && f.node_types[n.a] == checker.TYPE_INVALID {
 			sym := f.node_symbols[node]
-			if sym > 0 && sym < checker.BUILTIN_SYMBOL_BASE {
+			if sym >= 0x20000000 && sym < checker.BUILTIN_SYMBOL_BASE {
+				emit_mov_ri64(&cg.code, REG_RAX, u64(sym - 0x20000000))
+				return
+			}
+			if sym > 0 && sym < p.symbol_count {
 				s := p.symbols[sym]
 				if s.kind == .Const {
 					if s.const_is_float {
@@ -2331,8 +2365,10 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				bn := f.ast.nodes[base]
 				if bn.kind == .Expr_Ident && f.node_symbols[base] >= checker.LOCAL_SYMBOL_BASE {
 					lid := f.node_symbols[base] - checker.LOCAL_SYMBOL_BASE
-					emit_load_mem(&cg.code, REG_RAX, REG_RBP, local_stack_offset(cg, lid) + off, p.types[tid].size, scalar_load_signed(p, tid))
-					return
+					if !p.locals[lid].is_ref && p.locals[lid].static_symbol == 0 {
+						emit_load_mem(&cg.code, REG_RAX, REG_RBP, local_stack_offset(cg, lid) + off, p.types[tid].size, scalar_load_signed(p, tid))
+						return
+					}
 				}
 			}
 		}
@@ -3761,12 +3797,13 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				emit_expr_scalar(cg, n.b)
 				if etid != checker.TYPE_INVALID && p.types[etid].kind == .Enum {
 					et := p.types[etid]
-					hit_j: [64]u32
+					hit_stack: [64]u32
+					hit_j := alloc_patch_slice(cg, int(et.field_count), hit_stack[:])
 					hit_n := 0
 					for ei := et.first_field; ei < et.first_field + et.field_count; ei += 1 {
 						emit_mov_ri64(&cg.code, REG_RCX, u64(p.enum_values[ei].value))
 						emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RCX)
-						if hit_n < 64 {
+						if hit_n < len(hit_j) {
 							hit_j[hit_n] = emit_jcc(&cg.code, CC_E)
 							hit_n += 1
 						}
@@ -4238,7 +4275,7 @@ emit_call_win64 :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8) {
 	f := &p.files[cg.file_index]
 	n := f.ast.nodes[call_node]
 	callee_sym := f.node_symbols[call_node]
-	is_direct := callee_sym > 0 && callee_sym < checker.BUILTIN_SYMBOL_BASE && p.symbols[callee_sym].kind == .Proc
+	is_direct := callee_sym > 0 && callee_sym < p.symbol_count && p.symbols[callee_sym].kind == .Proc
 	callee_type := p.symbols[callee_sym].type_id if is_direct else f.node_types[n.a]
 	comptime_mask := p.symbols[callee_sym].comptime_arg_mask if is_direct else u32(0)
 	pt := p.types[callee_type]
@@ -4258,6 +4295,47 @@ emit_call_win64 :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8) {
 	slots_bytes := u32(memory.align_forward(int(slot_count * 8), 16))
 
 	// Reserve stack temp copies for any non-scalar (aggregate) arguments passed by pointer per Win64 ABI.
+	has_variadic := pt.field_count > 0 && p.fields[pt.first_field + pt.field_count - 1].is_variadic
+	fixed_count := pt.field_count - 1 if has_variadic else pt.field_count
+	var_count := u32(0)
+	var_first_arg := parser.NO_NODE
+	var_is_spread := false
+	var_elem_t := checker.TYPE_INVALID
+	var_elem_sz := u32(0)
+	var_buf_bytes := u32(0)
+	if has_variadic {
+		vpf := p.fields[pt.first_field + fixed_count]
+		var_elem_t = p.types[vpf.type_id].element_type
+		var_elem_sz = p.types[var_elem_t].size
+		scan := n.b
+		r_i := u32(0)
+		p_i := u32(0)
+		for scan != parser.NO_NODE {
+			sn := f.ast.nodes[scan]
+			if sn.kind != .Field_Init && (comptime_mask & (u32(1) << r_i)) != 0 {
+				r_i += 1
+				scan = sn.next
+				continue
+			}
+			if sn.kind != .Field_Init {
+				if p_i >= fixed_count {
+					if var_first_arg == parser.NO_NODE {
+						var_first_arg = scan
+						if (sn.flags & parser.NODE_FLAG_VARIADIC) != 0 do var_is_spread = true
+					}
+					var_count += 1
+				}
+				p_i += 1
+			}
+			r_i += 1
+			scan = sn.next
+		}
+		if !var_is_spread && var_count > 0 {
+			var_buf_bytes = u32(memory.align_forward(int(var_count * var_elem_sz), 16))
+			if var_buf_bytes < 16 do var_buf_bytes = 16
+		}
+	}
+
 	agg_offsets: [64]u32
 	agg_total := u32(0)
 	for i in 0 ..< pt.field_count {
@@ -4270,6 +4348,8 @@ emit_call_win64 :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8) {
 			agg_total += asz
 		}
 	}
+	var_buf_off := slots_bytes + agg_total
+	agg_total += var_buf_bytes
 
 	raw_push := slots_bytes + agg_total
 	align_pad := u32(0)
@@ -4290,6 +4370,9 @@ emit_call_win64 :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8) {
 			raw_idx += 1
 			arg = an.next
 			continue
+		}
+		if has_variadic && an.kind != .Field_Init && pos_idx >= fixed_count {
+			break
 		}
 		target_idx := u32(0)
 		val_node := arg
@@ -4322,6 +4405,35 @@ emit_call_win64 :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8) {
 		}
 		raw_idx += 1
 		arg = an.next
+	}
+	if has_variadic && fixed_count < 64 {
+		given[fixed_count] = true
+		vpf := p.fields[pt.first_field + fixed_count]
+		aoff := i32(agg_offsets[fixed_count])
+		slot_off := i32((first_param_slot + fixed_count) * 8)
+		if var_is_spread && var_first_arg != parser.NO_NODE {
+			emit_lea_mem(&cg.code, REG_RDI, REG_RSP, aoff)
+			emit_expr_to_type(cg, var_first_arg, REG_RDI, vpf.type_id)
+		} else if var_count == 0 {
+			emit_mov_ri64(&cg.code, REG_RAX, 0)
+			emit_store_mem(&cg.code, REG_RSP, aoff, REG_RAX, 8)
+			emit_store_mem(&cg.code, REG_RSP, aoff + 8, REG_RAX, 8)
+		} else {
+			vcur := var_first_arg
+			vk := u32(0)
+			for vcur != parser.NO_NODE && vk < var_count {
+				emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(var_buf_off + vk * var_elem_sz))
+				emit_expr_to_type(cg, vcur, REG_RDI, var_elem_t)
+				vk += 1
+				vcur = f.ast.nodes[vcur].next
+			}
+			emit_lea_mem(&cg.code, REG_RAX, REG_RSP, i32(var_buf_off))
+			emit_store_mem(&cg.code, REG_RSP, aoff, REG_RAX, 8)
+			emit_mov_ri64(&cg.code, REG_RAX, u64(var_count))
+			emit_store_mem(&cg.code, REG_RSP, aoff + 8, REG_RAX, 8)
+		}
+		emit_lea_mem(&cg.code, REG_RAX, REG_RSP, aoff)
+		emit_store_mem(&cg.code, REG_RSP, slot_off, REG_RAX, 8)
 	}
 
 	// Evaluate omitted default arguments.
@@ -4411,7 +4523,7 @@ emit_call_sysv :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8) {
 	f := &p.files[cg.file_index]
 	n := f.ast.nodes[call_node]
 	callee_sym := f.node_symbols[call_node]
-	is_direct := callee_sym > 0 && callee_sym < checker.BUILTIN_SYMBOL_BASE && p.symbols[callee_sym].kind == .Proc
+	is_direct := callee_sym > 0 && callee_sym < p.symbol_count && p.symbols[callee_sym].kind == .Proc
 	callee_type := p.symbols[callee_sym].type_id if is_direct else f.node_types[n.a]
 	comptime_mask := p.symbols[callee_sym].comptime_arg_mask if is_direct else u32(0)
 	pt := p.types[callee_type]
@@ -4468,6 +4580,49 @@ emit_call_sysv :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8) {
 	}
 
 	// If callee uses hidden sret but caller ignores return value, reserve a scratch sret buffer.
+	has_variadic := pt.field_count > 0 && p.fields[pt.first_field + pt.field_count - 1].is_variadic
+	fixed_count := pt.field_count - 1 if has_variadic else pt.field_count
+	var_count := u32(0)
+	var_first_arg := parser.NO_NODE
+	var_is_spread := false
+	var_elem_t := checker.TYPE_INVALID
+	var_elem_sz := u32(0)
+	var_buf_bytes := u32(0)
+	if has_variadic {
+		vpf := p.fields[pt.first_field + fixed_count]
+		var_elem_t = p.types[vpf.type_id].element_type
+		var_elem_sz = p.types[var_elem_t].size
+		scan := n.b
+		r_i := u32(0)
+		p_i := u32(0)
+		for scan != parser.NO_NODE {
+			sn := f.ast.nodes[scan]
+			if sn.kind != .Field_Init && (comptime_mask & (u32(1) << r_i)) != 0 {
+				r_i += 1
+				scan = sn.next
+				continue
+			}
+			if sn.kind != .Field_Init {
+				if p_i >= fixed_count {
+					if var_first_arg == parser.NO_NODE {
+						var_first_arg = scan
+						if (sn.flags & parser.NODE_FLAG_VARIADIC) != 0 do var_is_spread = true
+					}
+					var_count += 1
+				}
+				p_i += 1
+			}
+			r_i += 1
+			scan = sn.next
+		}
+		if !var_is_spread && var_count > 0 {
+			var_buf_bytes = u32(memory.align_forward(int(var_count * var_elem_sz), 16))
+			if var_buf_bytes < 16 do var_buf_bytes = 16
+		}
+	}
+	var_buf_rel := agg_total
+	agg_total += var_buf_bytes
+
 	discard_sret_off := u32(0)
 	if uses_sret && !has_ret {
 		discard_sret_off = agg_total
@@ -4499,6 +4654,9 @@ emit_call_sysv :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8) {
 			raw_idx += 1
 			arg = an.next
 			continue
+		}
+		if has_variadic && an.kind != .Field_Init && pos_idx >= fixed_count {
+			break
 		}
 		target_idx := u32(0)
 		val_node := arg
@@ -4534,6 +4692,37 @@ emit_call_sysv :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8) {
 		}
 		raw_idx += 1
 		arg = an.next
+	}
+	if has_variadic && fixed_count < 64 {
+		given[fixed_count] = true
+		vpf := p.fields[pt.first_field + fixed_count]
+		aoff := i32(agg_base_off + agg_offsets[fixed_count])
+		slot_off := i32(param_slot[fixed_count] * 8)
+		if param_kind[fixed_count] == 0 do slot_off = i32(gpr_stage_off + param_slot[fixed_count] * 8)
+		else if param_kind[fixed_count] == 1 do slot_off = i32(xmm_stage_off + param_slot[fixed_count] * 8)
+		if var_is_spread && var_first_arg != parser.NO_NODE {
+			emit_lea_mem(&cg.code, REG_RDI, REG_RSP, aoff)
+			emit_expr_to_type(cg, var_first_arg, REG_RDI, vpf.type_id)
+		} else if var_count == 0 {
+			emit_mov_ri64(&cg.code, REG_RAX, 0)
+			emit_store_mem(&cg.code, REG_RSP, aoff, REG_RAX, 8)
+			emit_store_mem(&cg.code, REG_RSP, aoff + 8, REG_RAX, 8)
+		} else {
+			vcur := var_first_arg
+			vk := u32(0)
+			for vcur != parser.NO_NODE && vk < var_count {
+				emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(agg_base_off + var_buf_rel + vk * var_elem_sz))
+				emit_expr_to_type(cg, vcur, REG_RDI, var_elem_t)
+				vk += 1
+				vcur = f.ast.nodes[vcur].next
+			}
+			emit_lea_mem(&cg.code, REG_RAX, REG_RSP, i32(agg_base_off + var_buf_rel))
+			emit_store_mem(&cg.code, REG_RSP, aoff, REG_RAX, 8)
+			emit_mov_ri64(&cg.code, REG_RAX, u64(var_count))
+			emit_store_mem(&cg.code, REG_RSP, aoff + 8, REG_RAX, 8)
+		}
+		emit_lea_mem(&cg.code, REG_RAX, REG_RSP, aoff)
+		emit_store_mem(&cg.code, REG_RSP, slot_off, REG_RAX, 8)
 	}
 
 	// Evaluate omitted default arguments.
@@ -4628,7 +4817,7 @@ emit_call_common :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8) {
 	f := &p.files[cg.file_index]
 	n := f.ast.nodes[call_node]
 	callee_sym := f.node_symbols[call_node]
-	is_direct := callee_sym > 0 && callee_sym < checker.BUILTIN_SYMBOL_BASE && p.symbols[callee_sym].kind == .Proc
+	is_direct := callee_sym > 0 && callee_sym < p.symbol_count && p.symbols[callee_sym].kind == .Proc
 	callee_type := p.symbols[callee_sym].type_id if is_direct else f.node_types[n.a]
 	if abi_uses_sysv(cg, callee_type) {
 		emit_call_sysv(cg, call_node, ret_ptr_reg)
@@ -6878,14 +7067,16 @@ try_emit_fast_scalar_store :: proc(cg: ^Codegen, lhs_node: u32, rhs_node: u32, l
 				bn := f.ast.nodes[base]
 				if bn.kind == .Expr_Ident && f.node_symbols[base] >= checker.LOCAL_SYMBOL_BASE {
 					lid := f.node_symbols[base] - checker.LOCAL_SYMBOL_BASE
-					sreg := expr_local_reg(cg, rhs_node)
-					if sreg != REG_NONE {
-						emit_store_mem(&cg.code, REG_RBP, local_stack_offset(cg, lid) + off, sreg, sz)
-					} else {
-						emit_expr_scalar(cg, rhs_node)
-						emit_store_mem(&cg.code, REG_RBP, local_stack_offset(cg, lid) + off, REG_RAX, sz)
+					if !p.locals[lid].is_ref && p.locals[lid].static_symbol == 0 {
+						sreg := expr_local_reg(cg, rhs_node)
+						if sreg != REG_NONE {
+							emit_store_mem(&cg.code, REG_RBP, local_stack_offset(cg, lid) + off, sreg, sz)
+						} else {
+							emit_expr_scalar(cg, rhs_node)
+							emit_store_mem(&cg.code, REG_RBP, local_stack_offset(cg, lid) + off, REG_RAX, sz)
+						}
+						return true
 					}
-					return true
 				}
 			}
 		}
@@ -6901,33 +7092,35 @@ try_emit_fast_scalar_store :: proc(cg: ^Codegen, lhs_node: u32, rhs_node: u32, l
 		t := p.types[bt]
 		base_n := f.ast.nodes[ln.a]
 
-		if t.kind == .Array && base_n.kind == .Expr_Ident && f.node_symbols[ln.a] >= checker.LOCAL_SYMBOL_BASE {
+		if t.kind == .Array && t.array_low == 0 && base_n.kind == .Expr_Ident && f.node_symbols[ln.a] >= checker.LOCAL_SYMBOL_BASE {
 			alid := f.node_symbols[ln.a] - checker.LOCAL_SYMBOL_BASE
-			aoff := local_stack_offset(cg, alid)
-			cidx, cok := fold_const_int_typed(cg, ln.b)
-			if cok {
-				boff := i64(aoff) + i64(cidx) * i64(sz)
-				if boff >= -2147483648 && boff <= 2147483647 {
+			if !p.locals[alid].is_ref && p.locals[alid].static_symbol == 0 {
+				aoff := local_stack_offset(cg, alid)
+				cidx, cok := fold_const_int_typed(cg, ln.b)
+				if cok {
+					boff := i64(aoff) + i64(cidx) * i64(sz)
+					if boff >= -2147483648 && boff <= 2147483647 {
+						sreg := expr_local_reg(cg, rhs_node)
+						if sreg != REG_NONE {
+							emit_store_mem(&cg.code, REG_RBP, i32(boff), sreg, sz)
+						} else {
+							emit_expr_scalar(cg, rhs_node)
+							emit_store_mem(&cg.code, REG_RBP, i32(boff), REG_RAX, sz)
+						}
+						return true
+					}
+				}
+				ireg := expr_local_reg(cg, ln.b)
+				if ireg != REG_NONE && (ireg & 7) != 4 {
 					sreg := expr_local_reg(cg, rhs_node)
 					if sreg != REG_NONE {
-						emit_store_mem(&cg.code, REG_RBP, i32(boff), sreg, sz)
+						emit_store_sib(&cg.code, REG_RBP, ireg, scale, aoff, sreg, sz)
 					} else {
 						emit_expr_scalar(cg, rhs_node)
-						emit_store_mem(&cg.code, REG_RBP, i32(boff), REG_RAX, sz)
+						emit_store_sib(&cg.code, REG_RBP, ireg, scale, aoff, REG_RAX, sz)
 					}
 					return true
 				}
-			}
-			ireg := expr_local_reg(cg, ln.b)
-			if ireg != REG_NONE && (ireg & 7) != 4 {
-				sreg := expr_local_reg(cg, rhs_node)
-				if sreg != REG_NONE {
-					emit_store_sib(&cg.code, REG_RBP, ireg, scale, aoff, sreg, sz)
-				} else {
-					emit_expr_scalar(cg, rhs_node)
-					emit_store_sib(&cg.code, REG_RBP, ireg, scale, aoff, REG_RAX, sz)
-				}
-				return true
 			}
 		}
 
@@ -6964,19 +7157,21 @@ try_emit_fast_scalar_store :: proc(cg: ^Codegen, lhs_node: u32, rhs_node: u32, l
 
 		if t.kind == .Slice && base_n.kind == .Expr_Ident && f.node_symbols[ln.a] >= checker.LOCAL_SYMBOL_BASE {
 			slid := f.node_symbols[ln.a] - checker.LOCAL_SYMBOL_BASE
-			soff := local_stack_offset(cg, slid)
-			ireg := expr_local_reg(cg, ln.b)
-			if ireg != REG_NONE && (ireg & 7) != 4 {
-				sreg := expr_local_reg(cg, rhs_node)
-				if sreg != REG_NONE {
-					emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
-					emit_store_sib(&cg.code, REG_RCX, ireg, scale, 0, sreg, sz)
-				} else {
-					emit_expr_scalar(cg, rhs_node)
-					emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
-					emit_store_sib(&cg.code, REG_RCX, ireg, scale, 0, REG_RAX, sz)
+			if !p.locals[slid].is_ref && p.locals[slid].static_symbol == 0 {
+				soff := local_stack_offset(cg, slid)
+				ireg := expr_local_reg(cg, ln.b)
+				if ireg != REG_NONE && (ireg & 7) != 4 {
+					sreg := expr_local_reg(cg, rhs_node)
+					if sreg != REG_NONE {
+						emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
+						emit_store_sib(&cg.code, REG_RCX, ireg, scale, 0, sreg, sz)
+					} else {
+						emit_expr_scalar(cg, rhs_node)
+						emit_load_mem(&cg.code, REG_RCX, REG_RBP, soff, 8, false)
+						emit_store_sib(&cg.code, REG_RCX, ireg, scale, 0, REG_RAX, sz)
+					}
+					return true
 				}
-				return true
 			}
 		}
 	}
@@ -7553,7 +7748,7 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 				reset_statement_stack(cg)
 				return
 			}
-			if lhs_is_local && cg.release && is_scalar_type(p, lt) && p.types[lt].kind != .Union && p.locals[lhs_lid].static_symbol == 0 {
+			if lhs_is_local && cg.release && is_scalar_type(p, lt) && p.types[lt].kind != .Union && !p.locals[lhs_lid].is_ref && p.locals[lhs_lid].static_symbol == 0 {
 				emit_expr_scalar(cg, n.b)
 				emit_store_mem(&cg.code, REG_RBP, local_stack_offset(cg, lhs_lid), REG_RAX, p.types[lt].size)
 				gvn_invalidate_local(cg, lhs_lid)
@@ -7599,8 +7794,43 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 		if lhs_is_local && cg.release {
 			opt_bb_clear_local(cg, lhs_lid)
 			gvn_invalidate_local(cg, lhs_lid)
+			if p.locals[lhs_lid].is_ref || p.locals[lhs_lid].static_symbol != 0 {
+				gvn_invalidate_mem(cg)
+			}
 		} else if !lhs_is_local {
 			gvn_invalidate_mem(cg)
+		}
+		// Short-circuit compound logical assignment `&&=` and `||=`.
+		if tk == .Logical_And_Assign || tk == .Logical_Or_Assign {
+			skip_cc := CC_E if tk == .Logical_And_Assign else CC_NE
+			if lhs_reg != REG_NONE {
+				emit_test_rr(&cg.code, lhs_reg, lhs_reg)
+				j_skip := emit_jcc(&cg.code, skip_cc)
+				emit_expr_scalar(cg, n.b)
+				emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+				emit_setcc_al(&cg.code, CC_NE)
+				emit_mov_rr(&cg.code, lhs_reg, REG_RAX)
+				patch_rel32(&cg.code, j_skip, cg.code.length)
+			} else {
+				emit_addr(cg, n.a)
+				cg_push(cg, REG_RAX)
+				sz := p.types[lt].size
+				emit_load_mem(&cg.code, REG_RCX, REG_RAX, 0, sz, false)
+				emit_test_rr(&cg.code, REG_RCX, REG_RCX)
+				j_skip := emit_jcc(&cg.code, skip_cc)
+				emit_expr_scalar(cg, n.b)
+				emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+				emit_setcc_al(&cg.code, CC_NE)
+				emit_load_mem(&cg.code, REG_RDI, REG_RSP, 0, 8, false)
+				emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, sz)
+				patch_rel32(&cg.code, j_skip, cg.code.length)
+				cg_pop(cg, REG_RAX)
+			}
+			opt_bb_invalidate_all(cg)
+			gvn_invalidate_non_licm(cg)
+			buf_reset_peephole(&cg.code)
+			reset_statement_stack(cg)
+			return
 		}
 		// Compound scalar assignment to register-allocated local (direct ALU / immediate / strength reduction).
 		if lhs_reg != REG_NONE {
@@ -8107,6 +8337,8 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 		return
 	}
 	if n.kind == .Stmt_For {
+		loop_label := cg.pending_label
+		cg.pending_label = ""
 		cg.scope_depth += 1
 		if n.a != parser.NO_NODE do emit_stmt(cg, n.a)
 		if cg.release && n.b != parser.NO_NODE {
@@ -8123,6 +8355,7 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 		cg.loops[loop_idx] = Loop_State{
 			continue_is_back = n.c == parser.NO_NODE,
 			defer_depth      = iter_depth,
+			label            = loop_label,
 		}
 		saved_gvn_count := cg.gvn_count
 		saved_gvn_mask := cg.gvn_valid_mask
@@ -9011,33 +9244,39 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 			ls := &cg.loops[target_idx]
 			emit_defers_down_to(cg, ls.defer_depth, false)
 			j := emit_jmp(&cg.code)
-			if int(ls.break_count) < len(ls.break_patches) {
-				ls.break_patches[ls.break_count] = j
-				ls.break_count += 1
-			}
+			push_patch(cg, &ls.break_patches, &ls.break_count, j)
 		}
 		return
 	}
 	if n.kind == .Stmt_Continue {
 		if cg.loop_depth > 0 {
-			target_idx := int(cg.loop_depth) - 1
+			target_idx := -1
 			if n.a != 0 {
 				lbl := checker.node_tok_text(p, cg.file_index, n.a - 1)
 				for li := int(cg.loop_depth) - 1; li >= 0; li -= 1 {
-					if cg.loops[li].label == lbl {
+					if !cg.loops[li].is_switch && cg.loops[li].label == lbl {
+						target_idx = li
+						break
+					}
+				}
+			} else {
+				// Skip switch frames on cg.loops; continue always targets the enclosing loop.
+				for li := int(cg.loop_depth) - 1; li >= 0; li -= 1 {
+					if !cg.loops[li].is_switch {
 						target_idx = li
 						break
 					}
 				}
 			}
-			ls := &cg.loops[target_idx]
-			emit_defers_down_to(cg, ls.defer_depth, false)
-			j := emit_jmp(&cg.code)
-			if ls.continue_is_back {
-				patch_rel32(&cg.code, j, ls.continue_target)
-			} else if int(ls.continue_count) < len(ls.continue_patches) {
-				ls.continue_patches[ls.continue_count] = j
-				ls.continue_count += 1
+			if target_idx >= 0 {
+				ls := &cg.loops[target_idx]
+				emit_defers_down_to(cg, ls.defer_depth, false)
+				j := emit_jmp(&cg.code)
+				if ls.continue_is_back {
+					patch_rel32(&cg.code, j, ls.continue_target)
+				} else {
+					push_patch(cg, &ls.continue_patches, &ls.continue_count, j)
+				}
 			}
 		}
 		return
@@ -9298,12 +9537,14 @@ emit_pattern_switch :: proc(cg: ^Codegen, node: u32) {
 	sw_loop_idx := cg.loop_depth
 	cg.loop_depth += 1
 	cg.loops[sw_loop_idx] = Loop_State{
+		is_switch   = true,
 		defer_depth = cg.scope_depth,
 		label       = cg.pending_label,
 	}
 	cg.pending_label = ""
 
-	end_patches: [64]u32
+	end_stack: [64]u32
+	end_patches := alloc_patch_slice(cg, count_node_list(f, n.b), end_stack[:])
 	end_count := 0
 	default_node := parser.NO_NODE
 	saved_ft_count := cg.fallthrough_count
@@ -9317,7 +9558,8 @@ emit_pattern_switch :: proc(cg: ^Codegen, node: u32) {
 			c = cn.next
 			continue
 		}
-		hit_patches: [32]u32
+		hit_stack: [32]u32
+		hit_patches := alloc_patch_slice(cg, count_node_list(f, cn.a), hit_stack[:])
 		hit_count := 0
 		m := cn.a
 		for m != parser.NO_NODE {
@@ -9404,11 +9646,14 @@ emit_stmt_switch :: proc(cg: ^Codegen, node: u32) {
 	opt_bb_invalidate_all(cg)
 	gvn_invalidate_non_licm(cg)
 	buf_reset_peephole(&cg.code)
+	sw_label := cg.pending_label
+	cg.pending_label = ""
 	if n.c != parser.NO_NODE {
 		cg.scope_depth += 1
 		emit_stmt(cg, n.c)
 	}
 	if (n.flags & parser.NODE_FLAG_PATTERN_SWITCH) != 0 {
+		cg.pending_label = sw_label
 		emit_pattern_switch(cg, node)
 		return
 	}
@@ -9436,7 +9681,15 @@ emit_stmt_switch :: proc(cg: ^Codegen, node: u32) {
 			}
 			reset_statement_stack(cg)
 
-			end_patches: [64]u32
+			sw_loop_idx := cg.loop_depth
+			cg.loop_depth += 1
+			cg.loops[sw_loop_idx] = Loop_State{
+				is_switch   = true,
+				defer_depth = cg.scope_depth + 1,
+				label       = sw_label,
+			}
+			end_stack: [64]u32
+			end_patches := alloc_patch_slice(cg, count_node_list(f, n.b), end_stack[:])
 			end_count := 0
 			default_node := parser.NO_NODE
 			c := n.b
@@ -9454,14 +9707,15 @@ emit_stmt_switch :: proc(cg: ^Codegen, node: u32) {
 				} else {
 					emit_load_mem(&cg.code, REG_RCX, REG_RBP, subj_loc.stack_offset + i32(ut.tag_offset), ut.tag_size, false)
 				}
-				hit_patches: [16]u32
+				hit_stack: [32]u32
+				hit_patches := alloc_patch_slice(cg, count_node_list(f, cn.a), hit_stack[:])
 				hit_count := 0
 				m := cn.a
 				for m != parser.NO_NODE {
 					tag_val := f.node_symbols[m]
 					emit_mov_ri64(&cg.code, REG_RAX, u64(tag_val))
 					emit_alu_rr(&cg.code, 0x39, REG_RCX, REG_RAX)
-					if hit_count < 16 {
+					if hit_count < len(hit_patches) {
 						hit_patches[hit_count] = emit_jcc(&cg.code, CC_E)
 						hit_count += 1
 					}
@@ -9499,7 +9753,7 @@ emit_stmt_switch :: proc(cg: ^Codegen, node: u32) {
 				emit_defers_down_to(cg, cg.scope_depth, true)
 				cg.scope_depth -= 1
 				opt_bb_invalidate_all(cg)
-				if end_count < 64 {
+				if end_count < len(end_patches) {
 					end_patches[end_count] = emit_jmp(&cg.code)
 					end_count += 1
 				}
@@ -9537,6 +9791,12 @@ emit_stmt_switch :: proc(cg: ^Codegen, node: u32) {
 			buf_reset_peephole(&cg.code)
 			done_pos := cg.code.length
 			for ei in 0 ..< end_count do patch_rel32(&cg.code, end_patches[ei], done_pos)
+			for bi in 0 ..< cg.loops[sw_loop_idx].break_count do patch_rel32(&cg.code, cg.loops[sw_loop_idx].break_patches[bi], done_pos)
+			cg.loop_depth -= 1
+			if n.c != parser.NO_NODE {
+				emit_defers_down_to(cg, cg.scope_depth, true)
+				cg.scope_depth -= 1
+			}
 			return
 		}
 
@@ -9555,11 +9815,12 @@ emit_stmt_switch :: proc(cg: ^Codegen, node: u32) {
 		sw_loop_idx := cg.loop_depth
 		cg.loop_depth += 1
 		cg.loops[sw_loop_idx] = Loop_State{
+			is_switch   = true,
 			defer_depth = cg.scope_depth + 1,
-			label       = cg.pending_label,
+			label       = sw_label,
 		}
-		cg.pending_label = ""
-		end_patches: [64]u32
+		end_stack: [64]u32
+		end_patches := alloc_patch_slice(cg, count_node_list(f, n.b), end_stack[:])
 		end_count := 0
 		default_node := parser.NO_NODE
 		saved_ft_count := cg.fallthrough_count
@@ -9573,7 +9834,8 @@ emit_stmt_switch :: proc(cg: ^Codegen, node: u32) {
 				continue
 			}
 			// Match any expression or range in cn.a.
-			hit_patches: [16]u32
+			hit_stack: [32]u32
+			hit_patches := alloc_patch_slice(cg, count_node_list(f, cn.a), hit_stack[:])
 			hit_count := 0
 			m := cn.a
 			for m != parser.NO_NODE {
@@ -9597,7 +9859,7 @@ emit_stmt_switch :: proc(cg: ^Codegen, node: u32) {
 					if pad != 0 do cg_add_rsp(cg, pad)
 					cg_add_rsp(cg, 16)
 					emit_test_rr(&cg.code, REG_RAX, REG_RAX)
-					if hit_count < 16 {
+					if hit_count < len(hit_patches) {
 						hit_patches[hit_count] = emit_jcc(&cg.code, CC_NE)
 						hit_count += 1
 					}
@@ -9610,7 +9872,7 @@ emit_stmt_switch :: proc(cg: ^Codegen, node: u32) {
 					emit_load_mem(&cg.code, REG_RCX, REG_RBP, subj_loc.stack_offset, 8, false)
 					emit_alu_rr(&cg.code, 0x39, REG_RCX, REG_RAX)
 					hi_cc := CC_LE if (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 else CC_L
-					if hit_count < 16 {
+					if hit_count < len(hit_patches) {
 						hit_patches[hit_count] = emit_jcc(&cg.code, hi_cc)
 						hit_count += 1
 					}
@@ -9620,13 +9882,13 @@ emit_stmt_switch :: proc(cg: ^Codegen, node: u32) {
 					if n.a != parser.NO_NODE {
 						emit_load_mem(&cg.code, REG_RCX, REG_RBP, subj_loc.stack_offset, 8, false)
 						emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RCX)
-						if hit_count < 16 {
+						if hit_count < len(hit_patches) {
 							hit_patches[hit_count] = emit_jcc(&cg.code, CC_E)
 							hit_count += 1
 						}
 					} else {
 						emit_test_rr(&cg.code, REG_RAX, REG_RAX)
-						if hit_count < 16 {
+						if hit_count < len(hit_patches) {
 							hit_patches[hit_count] = emit_jcc(&cg.code, CC_NE)
 							hit_count += 1
 						}
@@ -9650,7 +9912,7 @@ emit_stmt_switch :: proc(cg: ^Codegen, node: u32) {
 			emit_defers_down_to(cg, cg.scope_depth, true)
 			cg.scope_depth -= 1
 			opt_bb_invalidate_all(cg)
-			if end_count < 64 {
+			if end_count < len(end_patches) {
 				end_patches[end_count] = emit_jmp(&cg.code)
 				end_count += 1
 			}
@@ -9685,6 +9947,23 @@ emit_stmt_switch :: proc(cg: ^Codegen, node: u32) {
 			cg.scope_depth -= 1
 		}
 		return
+}
+
+count_node_list :: proc(f: ^checker.Source_File, head: u32) -> int {
+	count := 0
+	cur := head
+	for cur != parser.NO_NODE {
+		count += 1
+		cur = f.ast.nodes[cur].next
+	}
+	return count
+}
+
+alloc_patch_slice :: proc(cg: ^Codegen, count: int, stack_buf: []u32) -> []u32 {
+	if count <= len(stack_buf) do return stack_buf
+	raw, ok := memory.arena_allocate_bytes(cg.arena, count * size_of(u32), align_of(u32))
+	if !ok do return stack_buf
+	return ([^]u32)(raw_data(raw))[:count]
 }
 
 // Recursively writes a compile-time constant expression of type `tid` into `cg.rodata` at `base_off`.
