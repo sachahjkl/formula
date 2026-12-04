@@ -2715,8 +2715,12 @@ static u32 lower_expression_inner(Lowerer *l, u32 node) {
         case NODE_DIRECTIVE: result = place_value(l, node, program->node_types[node]); break;
         case NODE_PROCEDURE: {
             u32 procedure = NO_PROCEDURE;
-            for (u32 p = 0; p < program->procedure_count; p++) {
-                if (program->procedure_nodes[p] == node) procedure = p;
+            if (program->node_entities[node] > 0) {
+                procedure = program->node_entities[node] - 1;
+            } else {
+                for (u32 p = 0; p < program->procedure_count; p++) {
+                    if (program->procedure_nodes[p] == node) procedure = p;
+                }
             }
             result = value_new(l, IR_PROCEDURE, IR_64, procedure, IR_NO_VALUE, IR_NO_VALUE, 0);
             break;
@@ -3983,7 +3987,7 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
             }
         } else {
             u32 value = lower_expression(l, items[0]);
-            if (type_signed(l->types, l->program->node_types[node])) {
+            if (type_signed(l->types, l->program->node_types[node]) || type_is_float(l->types, l->program->node_types[node])) {
                 u32 negative = binary_value(l, IR_LESS, IR_U8, value, constant(l, type, 0), true);
                 u32 negated = emit(l, IR_NEGATE, type, value, IR_NO_VALUE, IR_NO_VALUE);
                 result = emit(l, IR_SELECT, type, negative, negated, value);

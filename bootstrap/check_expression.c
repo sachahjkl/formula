@@ -3046,16 +3046,23 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
     }
     case NODE_PROCEDURE: {
         u32 type = check_procedure_type(c, s->node_a[node]);
+        u32 proc_id = NO_PROCEDURE;
         if (record_field(s, s->node_b[node], 0) == 0) {
             error_at(c, node, "a procedure with no body is a declaration at the level of the file");
         } else {
             u32 procedure = procedure_register(c, node, 0, type);
             // A literal inside a body is checked where it stands, so it sees
-            // the constants and types of the scopes around it.
-            if (c->procedure != NO_PROCEDURE) check_procedure_body(c, procedure);
+            // the constants and types of the scopes around it. Snapshot it so
+            // multiple polymorphic instantiations keep distinct typed bodies.
+            if (c->procedure != NO_PROCEDURE) {
+                check_procedure_body(c, procedure);
+                snapshot_take(c, procedure);
+            }
+            proc_id = procedure;
             result = value_operand(type);
         }
         record(c, node, result);
+        if (proc_id != NO_PROCEDURE) c->program->node_entities[node] = proc_id + 1;
         break;
     }
     case NODE_POINTER_TYPE:
