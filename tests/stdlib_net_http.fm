@@ -509,11 +509,136 @@ test_http_modern_query_sse_etag_range :: proc() -> int {
 	return 1
 }
 
+run_sse_stream_suite :: proc(one_byte_at_a_time: bool) -> bool {
+	slab: [16384]u8
+	arena := memory.arena_make(slab[:])
+	parser: http.Sse_Parser
+	http.sse_parser_init(&parser, &arena)
+
+	// Build a comprehensive WHATWG EventSource stream exercising:
+	// - Leading UTF-8 BOM (0xEF 0xBB 0xBF)
+	// - Comment lines starting with ':'
+	// - Event with no data (must reset event type and emit nothing)
+	// - Multi-line data joined with '\n', single leading space stripped, second space & tab preserved
+	// - Custom event type, id persistence, NUL-id ignored, empty id clearing
+	// - Valid and invalid retry fields
+	// - Mixed LF, CRLF, and bare CR line endings
+	// - Bare "data" line without colon (emits empty data event)
+	bom := [3]u8{0xEF, 0xBB, 0xBF}
+	body := ": leading comment\r\n" +
+		"event: discarded\n\n" +
+		"data: hello\r\n" +
+		"data:  two spaces\r" +
+		"data:\ttabbed\n" +
+		": inline comment\n" +
+		"id: evt-1\n" +
+		"retry: 2500\r\n" +
+		"\r\n" +
+		"event: delta\r" +
+		"id: bad\x00id\n" +
+		"retry: not-a-number\n" +
+		"data:chunk-a\r\n" +
+		"data: chunk-b:with:colons\r\r" +
+		"id:\n" +
+		"data\n\n" +
+		"data: incomplete-at-eof"
+
+	if one_byte_at_a_time {
+		for index in 0 ..< len(bom) {
+			if http.sse_parser_feed(&parser, bom[index : index + 1]) != .None do return false
+		}
+		raw_body := transmute([]u8)body
+		for index in 0 ..< len(raw_body) {
+			if http.sse_parser_feed(&parser, raw_body[index : index + 1]) != .None do return false
+		}
+	} else {
+		if http.sse_parser_feed(&parser, bom[:]) != .None do return false
+		if http.sse_parser_feed(&parser, transmute([]u8)body) != .None do return false
+	}
+
+	// Event 1: default "message" type (discarded event reset), multi-line data, id="evt-1", retry=2500.
+	ev1, ok1 := http.sse_parser_next_event(&parser)
+	if !ok1 do return false
+	if ev1.event != "message" do return false
+	if ev1.data != "hello\n two spaces\n\ttabbed" do return false
+	if ev1.id != "evt-1" do return false
+	if ev1.retry_milliseconds != 2500 do return false
+
+	// Event 2: custom "delta" event, NUL id ignored so "evt-1" persists, invalid retry ignored (-1 on event).
+	ev2, ok2 := http.sse_parser_next_event(&parser)
+	if !ok2 do return false
+	if ev2.event != "delta" do return false
+	if ev2.data != "chunk-a\nchunk-b:with:colons" do return false
+	if ev2.id != "evt-1" do return false
+	if ev2.retry_milliseconds != -1 do return false
+
+	// Event 3: empty id clears last_event_id, bare "data" dispatches empty payload.
+	ev3, ok3 := http.sse_parser_next_event(&parser)
+	if !ok3 do return false
+	if ev3.event != "message" || ev3.data != "" || ev3.id != "" || ev3.retry_milliseconds != -1 do return false
+
+	// No fourth event (trailing incomplete event without blank line must not dispatch).
+	if _, ok4 := http.sse_parser_next_event(&parser); ok4 do return false
+	if parser.retry_milliseconds != 2500 do return false
+
+	// Round-trip against http.write_sse_event.
+	wire_buf: [256]u8
+	wire, w_err := http.write_sse_event(wire_buf[:], "first\nsecond", "token", "99", 750)
+	if w_err != .None do return false
+	if one_byte_at_a_time {
+		// Terminate previous incomplete line cleanly with two newlines first.
+		reset_nl := [2]u8{'\n', '\n'}
+		if http.sse_parser_feed(&parser, reset_nl[:]) != .None do return false
+		_, _ = http.sse_parser_next_event(&parser)
+		for index in 0 ..< len(wire) {
+			if http.sse_parser_feed(&parser, wire[index : index + 1]) != .None do return false
+		}
+	} else {
+		if http.sse_parser_feed(&parser, transmute([]u8)string("\n\n")) != .None do return false
+		_, _ = http.sse_parser_next_event(&parser)
+		if http.sse_parser_feed(&parser, wire) != .None do return false
+	}
+	ev_rt, ok_rt := http.sse_parser_next_event(&parser)
+	if !ok_rt do return false
+	if ev_rt.event != "token" || ev_rt.data != "first\nsecond" || ev_rt.id != "99" || ev_rt.retry_milliseconds != 750 {
+		return false
+	}
+	return true
+}
+
+// run: test_http_sse_parser_and_resolv() == 1
+test_http_sse_parser_and_resolv :: proc() -> int {
+	if !run_sse_stream_suite(false) do return -1
+	if !run_sse_stream_suite(true) do return -2
+
+	// Verify non-BOM leading 0xEF byte is replayed without loss under 1-byte feeding.
+	slab: [2048]u8
+	arena := memory.arena_make(slab[:])
+	parser: http.Sse_Parser
+	http.sse_parser_init(&parser, &arena)
+	non_bom := [?]u8{0xEF, ':', 'x', '\n', 'd', 'a', 't', 'a', ':', ' ', 'o', 'k', '\n', '\n'}
+	for index in 0 ..< len(non_bom) {
+		if http.sse_parser_feed(&parser, non_bom[index : index + 1]) != .None do return -3
+	}
+	ev, ok := http.sse_parser_next_event(&parser)
+	if !ok || ev.event != "message" || ev.data != "ok" do return -4
+
+	// Freestanding resolv.conf parser check.
+	resolv_text := "# generated\nsearch localdomain\nnameserver 127.0.0.53 # systemd\nnameserver ::1\n\tnameserver\t9.9.9.9\r\n; nameserver 4.2.2.1\nnameserver 1.1.1.1\n"
+	servers: [4]net.Ip4
+	count := http.parse_resolv_conf_nameservers(resolv_text, servers[:])
+	if count != 3 do return -5
+	if servers[0] != (net.Ip4{127, 0, 0, 53}) do return -6
+	if servers[1] != (net.Ip4{9, 9, 9, 9}) do return -7
+	if servers[2] != (net.Ip4{1, 1, 1, 1}) do return -8
+	return 1
+}
+
 // Compile-time `#run` verification proving all three modules are 100% freestanding!
 COMPTIME_NET_OK  :: #run test_net_ip4_and_ip6() + test_net_socket_address_and_cidr() + test_net_url_and_percent() + test_net_dns_codec()
-COMPTIME_HTTP_OK :: #run test_http_request_and_response() + test_http_chunked_and_hostile() + test_http_modern_query_sse_etag_range()
+COMPTIME_HTTP_OK :: #run test_http_request_and_response() + test_http_chunked_and_hostile() + test_http_modern_query_sse_etag_range() + test_http_sse_parser_and_resolv()
 COMPTIME_WS_OK   :: #run test_websocket_rfc6455()
 
 #assert(COMPTIME_NET_OK == 4)
-#assert(COMPTIME_HTTP_OK == 3)
+#assert(COMPTIME_HTTP_OK == 4)
 #assert(COMPTIME_WS_OK == 1)

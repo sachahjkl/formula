@@ -1,0 +1,463 @@
+// host: linux
+module stdlib_http_client
+
+// Live loopback integration tests for `formula:http` host client and DNS resolver:
+// 1. Loopback TCP mock HTTP/1.1 server covering GET, POST, PUT, DELETE (204),
+//    custom request/response headers, Transfer-Encoding: chunked with extensions
+//    and trailers, close-delimited EOF bodies, and live incremental SSE streaming.
+// 2. Loopback TLS 1.3 mock HTTPS server testing `http_get` over `https://localhost:<port>/secure`
+//    for both AES-128-GCM-SHA256 and ChaCha20-Poly1305-SHA256 with hostname verification.
+// 3. Loopback UDP mock DNS server verifying `dns_query_a` and `resolve_host`.
+
+import "formula:crypto"
+import "formula:format"
+import "formula:http"
+import "formula:memory"
+import "formula:net"
+import "formula:socket"
+import "formula:threads"
+import "formula:tls"
+
+// ============================================================================
+// 1. Loopback TCP Mock HTTP/1.1 Server (GET, POST, PUT, DELETE, Chunked, EOF, SSE)
+// ============================================================================
+
+Http_Mock_Context :: struct {
+	listener:         socket.Tcp_Listener,
+	expected_count:   int,
+	handled_count:    int,
+	saw_custom_token: bool,
+	ok:               bool,
+}
+
+g_mock_req_buf: [4096]u8
+g_mock_resp_buf: [4096]u8
+
+mock_http_server_worker :: proc "contextless" (user_data: rawptr) {
+	ctx := (^Http_Mock_Context)(user_data)
+	for _ in 0 ..< ctx.expected_count {
+		client, _, acc_err := socket.tcp_accept(ctx.listener)
+		if acc_err != .None do return
+		_ = socket.tcp_set_timeout_ms(client, 5000)
+
+		total := 0
+		headers: [32]http.Header
+		req: http.Request
+		parsed_ok := false
+		for total < len(g_mock_req_buf) {
+			count, r_err := socket.tcp_read(client, g_mock_req_buf[total:])
+			if r_err != .None || count <= 0 do break
+			total += count
+			p_req, p_err := http.parse_request(g_mock_req_buf[:total], headers[:])
+			if p_err == .None {
+				req = p_req
+				parsed_ok = true
+				break
+			}
+			if p_err != .Incomplete do break
+		}
+		if !parsed_ok {
+			socket.tcp_close(&client)
+			return
+		}
+
+		if req.method == .Get && req.target == "/hello?mode=fast" {
+			token, found := http.header_get(req.headers, "X-Client-Token")
+			if found && token == "secret-42" {
+				ctx.saw_custom_token = true
+			}
+			resp_headers := [2]http.Header{
+				{name = "Content-Type", value = "text/plain"},
+				{name = "X-Server-Tag", value = "formula-1"},
+			}
+			wire, w_err := http.write_response(g_mock_resp_buf[:], .Ok, resp_headers[:], transmute([]u8)string("hello from mock"))
+			if w_err != .None {
+				socket.tcp_close(&client)
+				return
+			}
+			_ = socket.tcp_write_all(client, wire)
+		} else if req.method == .Post && req.target == "/echo" {
+			ct, ct_found := http.header_get(req.headers, "Content-Type")
+			resp_headers := [1]http.Header{
+				{name = "X-Echo-Type", value = ct if ct_found else ""},
+			}
+			wire, w_err := http.write_response(g_mock_resp_buf[:], .Created, resp_headers[:], req.body)
+			if w_err != .None {
+				socket.tcp_close(&client)
+				return
+			}
+			_ = socket.tcp_write_all(client, wire)
+		} else if req.method == .Put && req.target == "/item/7" {
+			wire, w_err := http.write_response(g_mock_resp_buf[:], .Ok, nil, req.body)
+			if w_err != .None {
+				socket.tcp_close(&client)
+				return
+			}
+			_ = socket.tcp_write_all(client, wire)
+		} else if req.method == .Delete && req.target == "/item/7" {
+			wire, w_err := http.write_response(g_mock_resp_buf[:], .No_Content, nil, nil)
+			if w_err != .None {
+				socket.tcp_close(&client)
+				return
+			}
+			_ = socket.tcp_write_all(client, wire)
+		} else if req.method == .Get && req.target == "/chunked" {
+			// Split across multiple TCP writes to exercise incremental chunked decoding.
+			part1 := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n5;ext=1\r\nhello\r\n"
+			part2 := "1\r\n \r\n7\r\nchunked\r\n0\r\nX-Trailer: done\r\n\r\n"
+			_ = socket.tcp_write_all(client, transmute([]u8)part1)
+			_ = socket.tcp_write_all(client, transmute([]u8)part2)
+		} else if req.method == .Get && req.target == "/eof" {
+			raw_eof := "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nclose-delimited payload"
+			_ = socket.tcp_write_all(client, transmute([]u8)raw_eof)
+		} else if req.method == .Get && req.target == "/sse" {
+			head := "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+			_ = socket.tcp_write_all(client, transmute([]u8)head)
+
+			chunk1_body := ": stream open\nevent: token\nid: 1\nretry: 1200\ndata: alpha"
+			chunk2_body := "\ndata: beta\n\ndata: gamma\n\n"
+			enc1, e1 := http.encode_chunked(g_mock_resp_buf[:], transmute([]u8)chunk1_body, 11)
+			if e1 == .None {
+				// Strip terminating "0\r\n\r\n" from first piece so second piece stays in same stream.
+				_ = socket.tcp_write_all(client, enc1[:len(enc1) - 5])
+			}
+			enc2, e2 := http.encode_chunked(g_mock_resp_buf[:], transmute([]u8)chunk2_body, 9)
+			if e2 == .None {
+				_ = socket.tcp_write_all(client, enc2)
+			}
+		} else {
+			wire, _ := http.write_response(g_mock_resp_buf[:], .Not_Found, nil, nil)
+			_ = socket.tcp_write_all(client, wire)
+		}
+
+		socket.tcp_close(&client)
+		ctx.handled_count += 1
+	}
+	ctx.ok = ctx.handled_count == ctx.expected_count
+}
+
+format_local_url :: proc(arena: ^memory.Arena, scheme: string, host: string, port: u16, path: string) -> (url: string, ok: bool) {
+	args := [4]format.Value{format.value(scheme), format.value(host), format.value(int(port)), format.value(path)}
+	return format.format_arena(arena, "{}://{}:{}{}", args[:])
+}
+
+// run: test_http_client_loopback_tcp() == 1
+test_http_client_loopback_tcp :: proc() -> int {
+	listener, l_err := socket.tcp_listen(net.socket_address(net.IP4_LOOPBACK, 0))
+	if l_err != .None do return -1
+	defer socket.tcp_close(&listener)
+
+	bound, b_err := socket.tcp_local_address(listener)
+	if b_err != .None || bound.port == 0 do return -2
+
+	ctx := Http_Mock_Context{
+		listener       = listener,
+		expected_count = 7,
+	}
+	worker, spawn_ok := threads.thread_spawn(mock_http_server_worker, rawptr(&ctx))
+	if !spawn_ok do return -3
+
+	slab: [65536]u8
+	arena := memory.arena_make(slab[:])
+
+	// 1. GET with custom header and query string.
+	url_get, ok_u1 := format_local_url(&arena, "http", "127.0.0.1", bound.port, "/hello?mode=fast")
+	if !ok_u1 do return -4
+	custom_headers := [1]http.Header{{name = "X-Client-Token", value = "secret-42"}}
+	resp_get, err_get := http.http_get(&arena, url_get, http.Client_Options{headers = custom_headers[:], timeout_milliseconds = 5000})
+	if err_get != .None || resp_get.status != .Ok || transmute(string)resp_get.body != "hello from mock" {
+		_ = threads.thread_join(&worker)
+		return -5
+	}
+	tag, tag_found := http.header_get(resp_get.headers, "x-server-tag")
+	if !tag_found || tag != "formula-1" {
+		_ = threads.thread_join(&worker)
+		return -6
+	}
+
+	// 2. POST JSON payload echoed back with 201 Created.
+	url_post, _ := format_local_url(&arena, "http", "localhost", bound.port, "/echo")
+	payload := `{"hello":"tower","n":7}`
+	resp_post, err_post := http.http_post(&arena, url_post, "application/json", transmute([]u8)payload, http.Client_Options{timeout_milliseconds = 5000})
+	if err_post != .None || resp_post.status != .Created || transmute(string)resp_post.body != payload {
+		_ = threads.thread_join(&worker)
+		return -7
+	}
+	echo_ct, echo_ct_ok := http.header_get(resp_post.headers, "X-Echo-Type")
+	if !echo_ct_ok || echo_ct != "application/json" {
+		_ = threads.thread_join(&worker)
+		return -8
+	}
+
+	// 3. PUT + DELETE (204 No Content).
+	url_item, _ := format_local_url(&arena, "http", "127.0.0.1", bound.port, "/item/7")
+	resp_put, err_put := http.http_request(&arena, .Put, url_item, transmute([]u8)string("updated"), http.Client_Options{timeout_milliseconds = 5000})
+	if err_put != .None || resp_put.status != .Ok || transmute(string)resp_put.body != "updated" {
+		_ = threads.thread_join(&worker)
+		return -9
+	}
+	resp_del, err_del := http.http_request(&arena, .Delete, url_item, nil, http.Client_Options{timeout_milliseconds = 5000})
+	if err_del != .None || resp_del.status != .No_Content || len(resp_del.body) != 0 {
+		_ = threads.thread_join(&worker)
+		return -10
+	}
+
+	// 4. Chunked response with chunk extensions and trailers.
+	url_chunked, _ := format_local_url(&arena, "http", "127.0.0.1", bound.port, "/chunked")
+	resp_chunked, err_chunked := http.http_get(&arena, url_chunked, http.Client_Options{timeout_milliseconds = 5000})
+	if err_chunked != .None || resp_chunked.status != .Ok || transmute(string)resp_chunked.body != "hello chunked" {
+		_ = threads.thread_join(&worker)
+		return -11
+	}
+
+	// 5. Close-delimited EOF body.
+	url_eof, _ := format_local_url(&arena, "http", "127.0.0.1", bound.port, "/eof")
+	resp_eof, err_eof := http.http_get(&arena, url_eof, http.Client_Options{timeout_milliseconds = 5000})
+	if err_eof != .None || resp_eof.status != .Ok || transmute(string)resp_eof.body != "close-delimited payload" {
+		_ = threads.thread_join(&worker)
+		return -12
+	}
+
+	// 6. Live incremental SSE streaming over chunked HTTP/1.1.
+	url_sse, _ := format_local_url(&arena, "http", "127.0.0.1", bound.port, "/sse")
+	stream, open_err := http.http_stream_open(&arena, .Get, url_sse, nil, http.Client_Options{timeout_milliseconds = 5000})
+	if open_err != .None || stream.status != .Ok {
+		_ = threads.thread_join(&worker)
+		return -13
+	}
+	parser: http.Sse_Parser
+	http.sse_parser_init(&parser, &arena)
+	sse_chunk: [16]u8
+	for {
+		count, done, r_err := http.http_stream_read(&stream, sse_chunk[:])
+		if r_err != .None {
+			http.http_stream_close(&stream)
+			_ = threads.thread_join(&worker)
+			return -14
+		}
+		if count > 0 {
+			if http.sse_parser_feed(&parser, sse_chunk[:count]) != .None {
+				http.http_stream_close(&stream)
+				_ = threads.thread_join(&worker)
+				return -15
+			}
+		}
+		if done do break
+	}
+	http.http_stream_close(&stream)
+
+	ev1, ok1 := http.sse_parser_next_event(&parser)
+	ev2, ok2 := http.sse_parser_next_event(&parser)
+	_, ok3 := http.sse_parser_next_event(&parser)
+
+	if !threads.thread_join(&worker) do return -16
+	if !ctx.ok || !ctx.saw_custom_token do return -17
+	if !ok1 || ev1.event != "token" || ev1.data != "alpha\nbeta" || ev1.id != "1" || ev1.retry_milliseconds != 1200 {
+		return -18
+	}
+	if !ok2 || ev2.event != "message" || ev2.data != "gamma" || ev2.id != "1" || ev2.retry_milliseconds != -1 {
+		return -19
+	}
+	if ok3 do return -20
+	return 1
+}
+
+// ============================================================================
+// 2. Loopback TLS 1.3 Mock HTTPS Server (https://localhost:<port>/secure)
+// ============================================================================
+
+Https_Mock_Context :: struct {
+	listener:    socket.Tcp_Listener,
+	server_seed: crypto.Ed25519_Seed,
+	cert_len:    int,
+	ok:          bool,
+}
+
+g_https_cert: [1024]u8
+g_https_server_stream: tls.Tls_Stream
+g_https_req_buf: [2048]u8
+g_https_resp_buf: [2048]u8
+
+mock_https_server_worker :: proc "contextless" (user_data: rawptr) {
+	ctx := (^Https_Mock_Context)(user_data)
+	accepted, _, acc_err := socket.tcp_accept(ctx.listener)
+	if acc_err != .None do return
+	_ = socket.tcp_set_timeout_ms(accepted, 5000)
+
+	entropy: [64]u8
+	for i in 0 ..< 64 do entropy[i] = u8(0x41 + i)
+
+	if tls.tls_accept(
+		&g_https_server_stream,
+		accepted,
+		ctx.server_seed,
+		g_https_cert[:ctx.cert_len],
+		entropy,
+		"http/1.1",
+	) != .None {
+		socket.tcp_close(&accepted)
+		return
+	}
+	defer tls.tls_close(&g_https_server_stream)
+
+	total := 0
+	headers: [16]http.Header
+	req: http.Request
+	parsed_ok := false
+	for total < len(g_https_req_buf) {
+		n, r_err := tls.tls_read(&g_https_server_stream, g_https_req_buf[total:])
+		if r_err != .None || n <= 0 do return
+		total += n
+		p_req, p_err := http.parse_request(g_https_req_buf[:total], headers[:])
+		if p_err == .None {
+			req = p_req
+			parsed_ok = true
+			break
+		}
+		if p_err != .Incomplete do return
+	}
+	if !parsed_ok || req.method != .Get || req.target != "/secure" do return
+
+	resp_headers := [2]http.Header{
+		{name = "Content-Type", value = "text/plain"},
+		{name = "X-Tls", value = "1.3"},
+	}
+	wire_resp, w_err := http.write_response(g_https_resp_buf[:], .Ok, resp_headers[:], transmute([]u8)string("encrypted https ok!"))
+	if w_err != .None do return
+	written, tw_err := tls.tls_write(&g_https_server_stream, wire_resp)
+	if tw_err != .None || written != len(wire_resp) do return
+	ctx.ok = true
+}
+
+run_https_get_suite :: proc(suite: tls.Cipher_Suite) -> bool {
+	seed: crypto.Ed25519_Seed
+	for i in 0 ..< 32 do seed[i] = u8(0x60 + i)
+	der, der_err := tls.x509_make_self_signed_ed25519(g_https_cert[:], seed, "localhost", "localhost")
+	if der_err != .None do return false
+
+	listener, l_err := socket.tcp_listen(net.socket_address(net.IP4_LOOPBACK, 0))
+	if l_err != .None do return false
+	defer socket.tcp_close(&listener)
+
+	bound, b_err := socket.tcp_local_address(listener)
+	if b_err != .None || bound.port == 0 do return false
+
+	ctx := Https_Mock_Context{
+		listener    = listener,
+		server_seed = seed,
+		cert_len    = len(der),
+	}
+	worker, spawn_ok := threads.thread_spawn(mock_https_server_worker, rawptr(&ctx))
+	if !spawn_ok do return false
+
+	slab: [32768]u8
+	arena := memory.arena_make(slab[:])
+	url, u_ok := format_local_url(&arena, "https", "localhost", bound.port, "/secure")
+	if !u_ok {
+		_ = threads.thread_join(&worker)
+		return false
+	}
+
+	resp, err := http.http_get(&arena, url, http.Client_Options{
+		timeout_milliseconds = 5000,
+		verify_tls_hostname  = true,
+		tls_cipher_suite     = suite,
+	})
+	joined := threads.thread_join(&worker)
+	if !joined || !ctx.ok || err != .None do return false
+	if resp.status != .Ok do return false
+	if transmute(string)resp.body != "encrypted https ok!" do return false
+	tls_hdr, found := http.header_get(resp.headers, "x-tls")
+	if !found || tls_hdr != "1.3" do return false
+	return true
+}
+
+// run: test_http_client_loopback_https_tls13() == 1
+test_http_client_loopback_https_tls13 :: proc() -> int {
+	if !run_https_get_suite(.Tls_Aes_128_Gcm_Sha256) do return -1
+	if !run_https_get_suite(.Tls_Chacha20_Poly1305_Sha256) do return -2
+	return 1
+}
+
+// ============================================================================
+// 3. Loopback UDP Mock DNS Resolver Test
+// ============================================================================
+
+Dns_Mock_Context :: struct {
+	udp: socket.Udp_Socket,
+	ok:  bool,
+}
+
+mock_dns_server_worker :: proc "contextless" (user_data: rawptr) {
+	ctx := (^Dns_Mock_Context)(user_data)
+	query_buf: [512]u8
+	received, peer, r_err := socket.udp_recv_from(ctx.udp, query_buf[:])
+	if r_err != .None || received < net.DNS_HEADER_SIZE do return
+
+	hdr, h_err := net.dns_decode_header(query_buf[:received])
+	if h_err != .None || hdr.question_count != 1 do return
+
+	name_buf: [256]u8
+	qname, after_qname, n_err := net.dns_decode_name(query_buf[:received], net.DNS_HEADER_SIZE, name_buf[:])
+	if n_err != .None || qname != "api.formula.test" do return
+	if after_qname + 4 > received do return
+
+	// Build minimal RFC 1035 response echoing the question and adding A=203.0.113.77.
+	reply: [512]u8
+	question_end := after_qname + 4
+	for i in 0 ..< question_end {
+		reply[i] = query_buf[i]
+	}
+	// Flags: QR=1, RD=1, RA=1 (0x8180), ANCOUNT=1.
+	reply[2] = 0x81
+	reply[3] = 0x80
+	reply[6] = 0x00
+	reply[7] = 0x01
+	cursor := question_end
+	// Pointer to offset 12 (0xC0 0x0C), TYPE=A (1), CLASS=IN (1), TTL=60, RDLEN=4, 203.0.113.77
+	answer := [16]u8{
+		0xC0, 0x0C,
+		0x00, 0x01,
+		0x00, 0x01,
+		0x00, 0x00, 0x00, 0x3C,
+		0x00, 0x04,
+		203, 0, 113, 77,
+	}
+	for b in answer {
+		reply[cursor] = b
+		cursor += 1
+	}
+	sent, s_err := socket.udp_send_to(ctx.udp, reply[:cursor], peer)
+	if s_err != .None || sent != cursor do return
+	ctx.ok = true
+}
+
+// run: test_dns_loopback_udp_resolver() == 1
+test_dns_loopback_udp_resolver :: proc() -> int {
+	// Verify literal and localhost paths first.
+	ip4_res, e4 := http.resolve_host("192.0.2.10")
+	if e4 != .None || !net.ip_equal(ip4_res, net.Ip4{192, 0, 2, 10}) do return -1
+	ip6_res, e6 := http.resolve_host("::1")
+	if e6 != .None || !net.ip_equal(ip6_res, net.IP6_LOOPBACK) do return -2
+	local_res, el := http.resolve_host("LocalHost")
+	if el != .None || !net.ip_equal(local_res, net.IP4_LOOPBACK) do return -3
+
+	// Spin up loopback UDP mock DNS server and test dns_query_a end-to-end.
+	udp, bind_err := socket.udp_bind(net.socket_address(net.IP4_LOOPBACK, 0))
+	if bind_err != .None do return -4
+	defer socket.udp_close(&udp)
+	_ = socket.udp_set_timeout_ms(udp, 5000)
+
+	bound, addr_err := socket.udp_local_address(udp)
+	if addr_err != .None || bound.port == 0 do return -5
+
+	ctx := Dns_Mock_Context{udp = udp}
+	worker, spawn_ok := threads.thread_spawn(mock_dns_server_worker, rawptr(&ctx))
+	if !spawn_ok do return -6
+
+	resolved, q_err := http.dns_query_a("api.formula.test", bound, 5000)
+	joined := threads.thread_join(&worker)
+	if !joined || !ctx.ok || q_err != .None do return -7
+	if resolved != (net.Ip4{203, 0, 113, 77}) do return -8
+	return 1
+}
