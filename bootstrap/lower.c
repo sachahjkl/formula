@@ -5727,8 +5727,12 @@ static void lower_switch_plain(Lowerer *l, u32 node) {
                 u32 low = lower_expression(l, s->node_a[expression]);
                 u32 high = lower_expression(l, s->node_b[expression]);
                 bool inclusive = s->token_kinds[s->node_tokens[expression]] == TOKEN_RANGE_FULL;
-                u32 above = binary_value(l, IR_GREATER_EQUAL, IR_U8, tag, low, is_signed);
-                u32 below = binary_value(l, inclusive ? IR_LESS_EQUAL : IR_LESS, IR_U8, tag, high, is_signed);
+                u32 above = type_wide(types, tag_type)
+                    ? wide_operation(l, TOKEN_GREATER_EQUAL, tag_type, tag, low, tag_type)
+                    : binary_value(l, IR_GREATER_EQUAL, IR_U8, tag, low, is_signed);
+                u32 below = type_wide(types, tag_type)
+                    ? wide_operation(l, inclusive ? TOKEN_LESS_EQUAL : TOKEN_LESS, tag_type, tag, high, tag_type)
+                    : binary_value(l, inclusive ? IR_LESS_EQUAL : IR_LESS, IR_U8, tag, high, is_signed);
                 matched = binary_value(l, IR_AND, IR_U8, above, below, false);
             } else if (tag == IR_NO_VALUE) {
                 matched = lower_expression(l, expression);
@@ -5739,6 +5743,9 @@ static void lower_switch_plain(Lowerer *l, u32 node) {
             } else if (types->kinds[tag_type] == KIND_STRING) {
                 u32 value = lower_expression(l, expression);
                 matched = lower_string_compare(l, TOKEN_EQUAL_EQUAL, tag, value);
+            } else if (type_wide(types, tag_type)) {
+                u32 value = lower_expression(l, expression);
+                matched = wide_operation(l, TOKEN_EQUAL_EQUAL, tag_type, tag, value, tag_type);
             } else {
                 u32 value = lower_expression(l, expression);
                 matched = binary_value(l, IR_EQUAL, IR_U8, tag, value, is_signed);
@@ -5851,9 +5858,14 @@ static void return_values(Lowerer *l, u32 *computed) {
     Types *types = l->types;
     u32 type = program->procedure_types[l->procedure];
     u32 result_count = types->result_counts[type];
-    // A value in memory is copied before the defers run: they can change it.
+    // A value in memory is copied before the defers run: they can change or free it.
     u32 first = types->field_firsts[type] + types->field_counts[type];
-    if (l->hidden_results == IR_NO_VALUE) {
+    if (l->hidden_results != IR_NO_VALUE) {
+        u64 offsets[256];
+        u32 align;
+        results_layout(types, type, offsets, &align);
+        for (u32 i = 0; i < result_count; i++) store_to(l, address_add(l, l->hidden_results, offsets[i]), computed[i], types->field_types[first + i]);
+    } else {
         for (u32 i = 0; i < result_count; i++) {
             u32 result_type = types->field_types[first + i];
             if (type_in_memory(types, result_type)) {
@@ -5885,10 +5897,6 @@ static void return_values(Lowerer *l, u32 *computed) {
     }
     u32 list;
     if (l->hidden_results != IR_NO_VALUE) {
-        u64 offsets[256];
-        u32 align;
-        results_layout(types, type, offsets, &align);
-        for (u32 i = 0; i < result_count; i++) store_to(l, address_add(l, l->hidden_results, offsets[i]), computed[i], types->field_types[first + i]);
         u32 hidden_list[1] = {l->hidden_results};
         list = list_make(l, 1, hidden_list);
     } else if (sysv_c && result_count == 1 && type_in_memory(types, types->field_types[first])) {

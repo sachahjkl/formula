@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://formula.modus.systems/">Website &amp; Reference</a> &middot;
   <a href="https://formula.modus.systems/guide/">Guide</a> &middot;
-  <a href="https://formula.modus.systems/ref/">Standard Library (48 modules)</a> &middot;
+  <a href="https://formula.modus.systems/ref/">Standard Library (50 modules)</a> &middot;
   <a href="https://formula.modus.systems/SKILL.md">SKILL.md</a> &middot;
   <a href="https://github.com/sachahjkl/formula/releases">Releases</a>
 </p>
@@ -55,8 +55,8 @@ Formula combines Odin-style data-oriented syntax with a Jai-style implicit conte
 ## Compiler Architecture
 
 - **[`src/`](src/) — Primary Compiler (Pure Formula)**:
-  - `src/lexer/` — UTF-8 tokenizer and literal parser
-  - `src/parser/` — Flat-arena AST parser
+  - `library/lexer/` (`formula:lexer`) — Freestanding UTF-8 tokenizer and literal parser, shared with the standard library
+  - `library/parser/` (`formula:parser`) — Freestanding flat-arena AST parser, shared with the standard library
   - `src/checker/` — Type checker, polymorphic instantiator, `#run` / `#insert` interpreter, and `base:compiler` workspace runtime
   - `src/codegen/` — Native x86-64 code generator, register allocator, SSA/peephole release optimizer (`--release`), inline `asm(...)` assembler, and ELF64 / PE32+ / Modus v9 `.module` emitters
   - `src/driver/` — CLI (`build`, `check`, `run`, `test`, `docs`, `tokens`, `measure`, `ir`, `version`)
@@ -97,12 +97,12 @@ formula --no-simd build kernel/build.fm   # forbid implicit XMM/SIMD instruction
 formula docs library/http                 # emit JSON API documentation
 ```
 
-## Standard Library (48 Modules)
+## Standard Library (50 Modules)
 
 The standard library is split into three strict layers with zero hidden global state:
 
-- **Layer 1 — Freestanding Core (38 modules, zero OS imports — runs in `#run`, Linux, Windows, UEFI, and Modus)**:
-  `memory`, `strings`, `bytes`, `utf8`, `format`, `io`, `collections`, `sort` (66 procedures: `hodgepodge_sort`, `pdq_sort`, `power_sort`, `tim_sort`, `drift_sort`, `smooth_sort`, radix, selection, and binary search), `handles`, `hash`, `math`, `geometry`, `color`, `canvas`, `simd`, `random`, `temporal`, `encoding`, `json`, `command_line`, `glob`, `log`, `testing`, `sync`, `output`, `path`, `crypto` (SHA-256, SHA-512, HMAC, HKDF, BLAKE3, ChaCha20-Poly1305, AES-128-GCM, X25519, Ed25519), `compress` (LZ4, XXHash32, Deflate/Inflate, Zlib, Gzip, LZMA1, LZMA2, XZ, Bzip2, PPMd, CRC-32, Adler-32), `sevenz` (7z archive codec), `image` (PNG, QOI, PPM, BMP), `audio` (WAV PCM/float, waveforms, DSP, resampling), `font` (TrueType/OpenType SFNT parser and anti-aliased rasterizer), `tar`, `zip` (Store, Deflate, Bzip2, LZMA, PPMd), `net` (IPv4/IPv6, CIDR, URL, DNS), `http` (full HTTP/1.1 + HTTPS TLS 1.3 client, WHATWG SSE, UDP DNS, chunked encoding, ETag, Range), `websocket` (RFC 6455), and `tls` (RFC 8446 TLS 1.3 + DER/X.509).
+- **Layer 1 — Freestanding Core (40 modules, zero OS imports — runs in `#run`, Linux, Windows, UEFI, and Modus)**:
+  `memory`, `strings`, `bytes`, `utf8`, `format`, `io`, `collections`, `sort` (66 procedures: `hodgepodge_sort`, `pdq_sort`, `power_sort`, `tim_sort`, `drift_sort`, `smooth_sort`, radix, selection, and binary search), `handles`, `hash`, `math`, `geometry`, `color`, `canvas`, `simd`, `random`, `temporal`, `encoding`, `json`, `lexer` (Formula tokenizer and literal parser), `parser` (Formula flat-arena AST parser), `command_line`, `glob`, `log`, `testing`, `sync`, `output`, `path`, `crypto` (SHA-256, SHA-512, HMAC, HKDF, BLAKE3, ChaCha20-Poly1305, AES-128-GCM, X25519, Ed25519), `compress` (LZ4, XXHash32, Deflate/Inflate, Zlib, Gzip, LZMA1, LZMA2, XZ, Bzip2, PPMd, CRC-32, Adler-32), `sevenz` (7z archive codec), `image` (PNG, QOI, PPM, BMP), `audio` (WAV PCM/float, waveforms, DSP, resampling), `font` (TrueType/OpenType SFNT parser and anti-aliased rasterizer), `tar`, `zip` (Store, Deflate, Bzip2, LZMA, PPMd), `net` (IPv4/IPv6, CIDR, URL, DNS), `http` (full HTTP/1.1 + HTTPS TLS 1.3 client, WHATWG SSE, UDP DNS, chunked encoding, ETag, Range), `websocket` (RFC 6455), and `tls` (RFC 8446 TLS 1.3 + DER/X.509).
 - **Layer 2 — Binary Output Formats (4 modules, freestanding)**:
   `elf` (static ELF64, dynamic ELF64, relocatable `ET_REL` `.o`), `elf_wrapper`, `pe` (Windows PE32+ and UEFI `.efi`), and `module_image` (Modus v9 `.module`).
 - **Layer 3 — Platform & Host Services (6 modules)**:
