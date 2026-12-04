@@ -149,6 +149,12 @@ first_elem :: proc(s: $T/interface Slice_Like($E)) -> E {
 double_i32 :: proc(x: i32) -> i32 { return x * 2 }
 double_int :: proc(x: int) -> int { return x * 2 }
 double :: proc{double_i32, double_int}
+
+main :: proc() -> int {
+	p := Point3{Has_XY{3, 4}, 5}
+	assert(sum_xy(p) == 7 && double(i32(4)) == 8)
+	return 0
+}
 ```
 
 - Multiple return values and named returns: `divide :: proc(a, b: int) -> (q: int, ok: bool)`.
@@ -210,6 +216,8 @@ verify :: proc() -> int {
 }
 
 #assert(#run verify() == 1)
+
+main :: proc() -> int { return 0 }
 ```
 
 Key `base:compiler` introspection calls (usable with concrete types, `$T: typeid`, or `typeid_of(type_of(fn))` for procedure parameters):
@@ -250,6 +258,14 @@ scoped_bump :: proc(c := #scope_caller) #expand {
 	c.log = c.log * 10 + 1
 	defer { c.log = c.log * 10 + tag }
 }
+
+main :: proc() -> int {
+	value := 23
+	result := 0
+	alpha()
+	assert(result == 42)
+	return 0
+}
 ```
 
 Rules:
@@ -276,6 +292,11 @@ cold_path :: #force_no_inline proc #abi(abi.Preserve_All) (x: u64, y: u64) -> u6
 }
 
 #assert(typeid_of(proc "win64" (u64) -> u64) == typeid_of(proc #abi(abi.Win64) (u64) -> u64))
+
+main :: proc() -> int {
+	assert(cold_path(20, 22) == 42)
+	return 0
+}
 ```
 
 ### C FFI and `#c_vararg`
@@ -288,6 +309,8 @@ foreign import libc "libc.so.6"
 foreign libc {
 	printf :: proc "c" (fmt: cstring, #c_vararg args: ..any) -> i32 ---
 }
+
+main :: proc() -> int { return 0 }
 ```
 
 - All `#c_vararg` parameter forms (`#c_vararg args: ..any`, `args: ..#c_vararg any`, `args: #c_vararg ..any`, and `...` shorthand) produce the same canonical procedure type.
