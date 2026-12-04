@@ -35,7 +35,7 @@
     # `src/build.fm` -> `stage2_release == stage3_release` fixed point.
     formulaPackage = pkgs.stdenvNoCC.mkDerivation {
       pname = "formula";
-      version = "0.4.1";
+      version = "0.4.2";
       src = pkgs.lib.cleanSource ./.;
       nativeBuildInputs = [
         pkgs.llvmPackages_18.clang-unwrapped
@@ -73,7 +73,7 @@
         runHook preInstallCheck
         unset FORMULA_ROOT
         cd "$TMPDIR"
-        test "$($out/bin/formula --version)" = "formula 0.4.1"
+        test "$($out/bin/formula --version)" = "formula 0.4.2"
         cat > "$TMPDIR/nix_smoke.fm" <<'EOF'
         module nix_smoke
 

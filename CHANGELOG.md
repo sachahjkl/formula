@@ -6,6 +6,18 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-04
+
+### Added
+
+- **Standard library `formula:lexer` and `formula:parser`:** Exposed the freestanding Formula tokenizer and flat-arena AST parser in the standard library (50 modules total, Layer 1 freestanding) as the single source of truth shared directly with the self-hosting compiler, plus `parser.parse_source` convenience entry point.
+
+### Fixed
+
+- **Named return variables assigned before `defer` blocks**: Explicit `return expr` and `or_return` statements now assign named return variables prior to executing `defer` blocks across `bootstrap/lower.c`, `src/codegen/codegen.fm`, and `#run` compile-time evaluation, so `defer if err != .None { ... }` cleanup guards observe the returned value while preserving capture-before-defer return semantics.
+- **128-bit integer `switch` matching:** `switch` statements over `i128` and `u128` values now compare both 64-bit halves for literal cases and inclusive/exclusive ranges across code generation, compile-time `#run`, and the bootstrap compiler, and unsigned integer ranges use unsigned comparisons.
+- **Directory `formula run <dir> <proc>`, float `abs`, and polymorphic procedure literals:** `formula run <dir> <proc>` now loads directory modules in the self-hosted CLI driver; the bootstrap compiler now handles `abs(f32)`/`abs(f64)` and preserves distinct specialized procedure literals across polymorphic instantiations.
+
 ## [0.4.1] - 2026-12-04
 
 ### Removed
