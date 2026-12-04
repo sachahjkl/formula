@@ -1,0 +1,259 @@
+module os
+
+import "formula:memory"
+
+// Default OS block size (64 KiB) used by `Growing_Arena` when not specified.
+DEFAULT_GROWING_ARENA_BLOCK_SIZE :: 65536
+
+@(private)
+Growing_Arena_Block :: struct {
+	previous: ^Growing_Arena_Block,
+	capacity: int,
+	used:     int,
+}
+
+// Dynamically growing linear arena backed by chained OS virtual memory blocks.
+// Zero-initialized values are ready to use with a 64 KiB default block size.
+Growing_Arena :: struct {
+	current:    ^Growing_Arena_Block, // active head block of the chain
+	block_size: int,                  // minimum byte size for newly allocated blocks
+	temp_count: int,                  // active nested temporary scope depth
+}
+
+// Saved restoration point inside a `Growing_Arena`, restored by `growing_arena_temp_end`.
+Growing_Arena_Temp :: struct {
+	arena: ^Growing_Arena,
+	block: ^Growing_Arena_Block,
+	used:  int,
+}
+
+@(private)
+growing_arena_push_block :: proc(arena: ^Growing_Arena, minimum_capacity: int) -> bool {
+	if arena == nil || minimum_capacity <= 0 do return false
+	header_size :: size_of(Growing_Arena_Block)
+	target_size := arena.block_size
+	if target_size <= 0 do target_size = DEFAULT_GROWING_ARENA_BLOCK_SIZE
+	if target_size < minimum_capacity do target_size = minimum_capacity
+	if target_size < header_size + 16 do target_size = header_size + 16
+
+	region, allocated := memory_allocate(target_size)
+	if !allocated || len(region) < minimum_capacity do return false
+
+	block := (^Growing_Arena_Block)(raw_data(region))
+	block^ = Growing_Arena_Block{
+		previous = arena.current,
+		capacity = len(region),
+		used     = header_size,
+	}
+	arena.current = block
+	return true
+}
+
+@(private)
+growing_arena_allocate_raw :: proc(arena: ^Growing_Arena, size: int, alignment: int) -> (data: []u8, ok: bool) {
+	if arena == nil || size < 0 do return nil, false
+	if size == 0 do return nil, true
+	effective_alignment := alignment
+	if effective_alignment <= 0 do effective_alignment = 1
+	if !memory.is_power_of_two(effective_alignment) do return nil, false
+
+	mask := uintptr(effective_alignment - 1)
+	if arena.current != nil {
+		base_address := uintptr(arena.current)
+		aligned_address := (base_address + uintptr(arena.current.used) + mask) &~ mask
+		start_offset := int(aligned_address - base_address)
+		if start_offset >= arena.current.used && start_offset <= arena.current.capacity && size <= arena.current.capacity - start_offset {
+			slice := ([^]u8)(arena.current)[start_offset : start_offset + size]
+			arena.current.used = start_offset + size
+			return slice, true
+		}
+	}
+
+	header_size :: size_of(Growing_Arena_Block)
+	align_padding := effective_alignment - 1
+	if size > int(0x7FFF_FFFF_FFFF_FFFF) - header_size - align_padding do return nil, false
+	minimum_block := header_size + align_padding + size
+	if !growing_arena_push_block(arena, minimum_block) do return nil, false
+
+	block := arena.current
+	base_address := uintptr(block)
+	aligned_address := (base_address + uintptr(block.used) + mask) &~ mask
+	start_offset := int(aligned_address - base_address)
+	if start_offset < block.used || start_offset > block.capacity || size > block.capacity - start_offset {
+		return nil, false
+	}
+	slice := ([^]u8)(block)[start_offset : start_offset + size]
+	block.used = start_offset + size
+	return slice, true
+}
+
+// Initializes arena with a starting OS virtual memory block of at least block_size bytes.
+growing_arena_init :: proc(arena: ^Growing_Arena, block_size: int = 65536) -> bool {
+	if arena == nil || block_size < 0 do return false
+	effective_size := block_size
+	if effective_size == 0 do effective_size = DEFAULT_GROWING_ARENA_BLOCK_SIZE
+	minimum_size := size_of(Growing_Arena_Block) + 16
+	if effective_size < minimum_size do effective_size = minimum_size
+
+	arena.current = nil
+	arena.block_size = effective_size
+	arena.temp_count = 0
+	return growing_arena_push_block(arena, effective_size)
+}
+
+// Rewinds arena to empty, releasing extra chained blocks back to the OS while keeping the base block warm.
+growing_arena_free_all :: proc(arena: ^Growing_Arena) {
+	if arena == nil do return
+	if arena.current == nil {
+		arena.temp_count = 0
+		return
+	}
+	for arena.current.previous != nil {
+		old_block := arena.current
+		arena.current = old_block.previous
+		_ = memory_free(([^]u8)(old_block)[:old_block.capacity])
+	}
+	arena.current.used = size_of(Growing_Arena_Block)
+	arena.temp_count = 0
+}
+
+// Releases every OS virtual memory block owned by arena and resets it to its zero state.
+growing_arena_destroy :: proc(arena: ^Growing_Arena) {
+	if arena == nil do return
+	for arena.current != nil {
+		old_block := arena.current
+		arena.current = old_block.previous
+		_ = memory_free(([^]u8)(old_block)[:old_block.capacity])
+	}
+	arena.block_size = 0
+	arena.temp_count = 0
+}
+
+// Begins a temporary allocation scope inside arena, to be closed with `growing_arena_temp_end`.
+growing_arena_temp_begin :: proc(arena: ^Growing_Arena) -> Growing_Arena_Temp {
+	if arena == nil do return Growing_Arena_Temp{}
+	arena.temp_count += 1
+	saved_used := 0
+	if arena.current != nil do saved_used = arena.current.used
+	return Growing_Arena_Temp{
+		arena = arena,
+		block = arena.current,
+		used  = saved_used,
+	}
+}
+
+// Rewinds a `Growing_Arena` back to temp, freeing any extra blocks allocated during the temporary scope.
+growing_arena_temp_end :: proc(temp: Growing_Arena_Temp) {
+	arena := temp.arena
+	if arena == nil do return
+	for arena.current != nil && arena.current != temp.block {
+		old_block := arena.current
+		arena.current = old_block.previous
+		_ = memory_free(([^]u8)(old_block)[:old_block.capacity])
+	}
+	if arena.current != nil && arena.current == temp.block {
+		header_size :: size_of(Growing_Arena_Block)
+		target := temp.used
+		if target < header_size do target = header_size
+		if target <= arena.current.used {
+			arena.current.used = target
+		}
+	}
+	if arena.temp_count > 0 do arena.temp_count -= 1
+}
+
+@(private)
+growing_arena_allocator_proc :: proc(
+	allocator_data: rawptr,
+	mode:           memory.Allocator_Mode,
+	size:           int,
+	alignment:      int,
+	old_memory:     rawptr,
+	old_size:       int,
+) -> (data: []u8, ok: bool) {
+	arena := (^Growing_Arena)(allocator_data)
+	if arena == nil do return nil, false
+
+	switch mode {
+	case .Allocate:
+		slice, allocated := growing_arena_allocate_raw(arena, size, alignment)
+		if !allocated || len(slice) == 0 do return slice, allocated
+		memory.bytes_zero(slice)
+		return slice, true
+
+	case .Allocate_Non_Zeroed:
+		return growing_arena_allocate_raw(arena, size, alignment)
+
+	case .Resize, .Resize_Non_Zeroed:
+		if size < 0 do return nil, false
+		if size == 0 {
+			if old_memory != nil && old_size > 0 && arena.current != nil {
+				base_address := uintptr(arena.current)
+				data_start := base_address + uintptr(size_of(Growing_Arena_Block))
+				old_address := uintptr(old_memory)
+				if old_address >= data_start && old_address + uintptr(old_size) == base_address + uintptr(arena.current.used) {
+					arena.current.used = int(old_address - base_address)
+				}
+			}
+			return nil, true
+		}
+		if old_memory == nil || old_size <= 0 {
+			slice, allocated := growing_arena_allocate_raw(arena, size, alignment)
+			if !allocated || len(slice) == 0 do return slice, allocated
+			if mode == .Resize do memory.bytes_zero(slice)
+			return slice, true
+		}
+		if arena.current != nil {
+			base_address := uintptr(arena.current)
+			data_start := base_address + uintptr(size_of(Growing_Arena_Block))
+			old_address := uintptr(old_memory)
+			if old_address >= data_start && old_address + uintptr(old_size) == base_address + uintptr(arena.current.used) {
+				start_offset := int(old_address - base_address)
+				if size <= arena.current.capacity - start_offset {
+					arena.current.used = start_offset + size
+					grown := ([^]u8)(arena.current)[start_offset : start_offset + size]
+					if mode == .Resize && size > old_size {
+						memory.bytes_zero(grown[old_size:size])
+					}
+					return grown, true
+				}
+			}
+		}
+		fresh, allocated := growing_arena_allocate_raw(arena, size, alignment)
+		if !allocated do return nil, false
+		copy_count := old_size
+		if size < copy_count do copy_count = size
+		if copy_count > 0 {
+			_ = memory.bytes_copy(fresh[:copy_count], ([^]u8)(old_memory)[:copy_count])
+		}
+		if mode == .Resize && size > copy_count {
+			memory.bytes_zero(fresh[copy_count:size])
+		}
+		return fresh, true
+
+	case .Free:
+		if old_memory != nil && old_size > 0 && arena.current != nil {
+			base_address := uintptr(arena.current)
+			data_start := base_address + uintptr(size_of(Growing_Arena_Block))
+			old_address := uintptr(old_memory)
+			if old_address >= data_start && old_address + uintptr(old_size) == base_address + uintptr(arena.current.used) {
+				arena.current.used = int(old_address - base_address)
+			}
+		}
+		return nil, true
+
+	case .Free_All:
+		growing_arena_free_all(arena)
+		return nil, true
+	}
+	return nil, false
+}
+
+// Returns an Allocator backed by arena.
+growing_arena_allocator :: proc(arena: ^Growing_Arena) -> Allocator {
+	if arena == nil do return Allocator{}
+	return Allocator{
+		procedure = transmute(rawptr)growing_arena_allocator_proc,
+		data      = rawptr(arena),
+	}
+}
