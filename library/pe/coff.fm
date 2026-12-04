@@ -1,0 +1,590 @@
+module pe
+
+// Relocatable Windows x86-64 COFF object file (`.obj`) writer (`file_object`,
+// `write_object`). Converts a compiled `compiler.Workspace` image into standard
+// Microsoft PE/COFF sections (`.text`, `.rdata`, `.data`), `IMAGE_RELOCATION`
+// tables (`IMAGE_REL_AMD64_ADDR64` and `IMAGE_REL_AMD64_REL32`), a COFF symbol
+// table, and a COFF string table suitable for linking with `lld-link` or MSVC
+// `link.exe`.
+
+import "base:compiler"
+
+// Standard Microsoft PE/COFF x86-64 machine identifier.
+IMAGE_FILE_MACHINE_AMD64 :: 0x8664
+
+// COFF file, section, relocation, and symbol table record sizes in bytes.
+COFF_HEADER_SIZE         :: 20
+COFF_SECTION_HEADER_SIZE :: 40
+COFF_RELOCATION_SIZE     :: 10
+COFF_SYMBOL_SIZE         :: 18
+
+// COFF section characteristic flags for relocatable x86-64 `.obj` sections.
+IMAGE_SCN_CNT_CODE             :: 0x00000020
+IMAGE_SCN_CNT_INITIALIZED_DATA :: 0x00000040
+IMAGE_SCN_LNK_NRELOC_OVFL      :: 0x01000000
+IMAGE_SCN_ALIGN_16BYTES        :: 0x00500000
+IMAGE_SCN_MEM_EXECUTE          :: 0x20000000
+IMAGE_SCN_MEM_READ             :: 0x40000000
+IMAGE_SCN_MEM_WRITE            :: 0x80000000
+
+COFF_TEXT_FLAGS  :: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_ALIGN_16BYTES
+COFF_RDATA_FLAGS :: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_ALIGN_16BYTES
+COFF_DATA_FLAGS  :: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_ALIGN_16BYTES
+
+// x86-64 COFF relocation types (`IMAGE_RELOCATION.Type`).
+IMAGE_REL_AMD64_ADDR64 :: 0x0001
+IMAGE_REL_AMD64_REL32  :: 0x0004
+
+// COFF symbol section numbers, derived types, and storage classes.
+IMAGE_SYM_UNDEFINED      :: 0
+IMAGE_SYM_TYPE_NULL      :: 0x0000
+IMAGE_SYM_DTYPE_FUNCTION :: 0x0020
+IMAGE_SYM_CLASS_EXTERNAL :: 2
+IMAGE_SYM_CLASS_STATIC   :: 3
+
+// Byte length of the synthesized Win64 C-ABI `main` entry wrapper in `.text`.
+COFF_ENTRY_WRAPPER_SIZE :: 25
+
+// One COFF section header record built during `file_object`.
+Coff_Section :: struct {
+	name:         string,
+	raw_size:     int,
+	raw_offset:   int,
+	reloc_offset: int,
+	reloc_count:  int,
+	flags:        int,
+}
+
+// One COFF symbol table entry collected during `file_object`.
+Coff_Symbol :: struct {
+	name:          string,
+	value:         int,
+	section:       int,
+	type_field:    int,
+	storage_class: u8,
+}
+
+// Returns the number of 10-byte relocation records written for `reloc_count`,
+// accounting for the leading overflow sentinel required when `>= 0xFFFF`.
+coff_reloc_table_entries :: proc "contextless" (reloc_count: int) -> int {
+	if reloc_count >= 0xFFFF do return reloc_count + 1
+	return reloc_count
+}
+
+// Writes one 10-byte COFF `IMAGE_RELOCATION` entry at byte offset `at`.
+put_coff_reloc :: proc "contextless" (bytes: []u8, at: int, virtual_address: int, symbol_index: int, reloc_type: int) {
+	put_u32(bytes, at + 0, virtual_address)
+	put_u32(bytes, at + 4, symbol_index)
+	put_u16(bytes, at + 8, reloc_type)
+}
+
+// Copies NUL-terminated ASCII `text` into `bytes` at `at` and returns the next offset.
+put_coff_string :: proc "contextless" (bytes: []u8, at: int, text: string) -> int {
+	for index in 0 ..< len(text) do bytes[at + index] = text[index]
+	bytes[at + len(text)] = 0
+	return at + len(text) + 1
+}
+
+// Writes one 40-byte COFF `IMAGE_SECTION_HEADER` record at byte offset `at`.
+put_coff_section_header :: proc "contextless" (bytes: []u8, at: int, section: Coff_Section) {
+	name_len := len(section.name)
+	if name_len > 8 do name_len = 8
+	for char_index in 0 ..< name_len do bytes[at + char_index] = section.name[char_index]
+	put_u32(bytes, at + 8, 0) // VirtualSize is 0 in COFF object files
+	put_u32(bytes, at + 12, 0) // VirtualAddress is 0 in COFF object files
+	put_u32(bytes, at + 16, section.raw_size)
+	put_u32(bytes, at + 20, section.raw_offset)
+	put_u32(bytes, at + 24, section.reloc_offset)
+	put_u32(bytes, at + 28, 0) // PointerToLinenumbers
+	if section.reloc_count >= 0xFFFF {
+		put_u16(bytes, at + 32, 0xFFFF)
+		put_u32(bytes, at + 36, section.flags | IMAGE_SCN_LNK_NRELOC_OVFL)
+	} else {
+		put_u16(bytes, at + 32, section.reloc_count)
+		put_u32(bytes, at + 36, section.flags)
+	}
+	put_u16(bytes, at + 34, 0) // NumberOfLinenumbers
+}
+
+// Builds a standard Microsoft PE/COFF x86-64 relocatable object file (`.obj`)
+// from `workspace` for linking with `lld-link`, MSVC `link.exe`, or static
+// `.lib` archives. Emits `.text`, optional `.rdata` and `.data`, per-section
+// COFF relocation tables (`IMAGE_REL_AMD64_ADDR64` and `IMAGE_REL_AMD64_REL32`),
+// a COFF symbol table, and a COFF string table. Referenced foreign procedures
+// become undefined external symbols with `IMAGE_REL_AMD64_REL32` jump stubs.
+// When `entry` is non-empty, appends a Win64 C-ABI `main` wrapper that
+// preserves non-volatile `r15`, allocates 32 bytes of shadow space, loads
+// Formula's default `Context` into `r15`, and calls `entry`.
+file_object :: proc(workspace: compiler.Workspace, entry: string = "") -> []u8 {
+	result: []u8
+	image := compiler.output_image(workspace)
+	rebases := compiler.output_rebases(workspace)
+	code_refs := compiler.output_code_references(workspace)
+	rodata_start := compiler.output_rodata_start(workspace)
+	data_start := compiler.output_data_start(workspace)
+	context_place := compiler.output_context_place(workspace)
+	proc_count := compiler.procedure_count(workspace)
+	foreign_total := compiler.foreign_count(workspace)
+
+	ok := rodata_start >= 0 && data_start >= rodata_start && len(image) >= data_start && len(code_refs) % 3 == 0
+
+	// Compute the active `.text` byte extent before any optional `main` wrapper.
+	text_base_size := 0
+	for index in 0 ..< proc_count {
+		end := compiler.procedure_start(workspace, index) + compiler.procedure_size(workspace, index)
+		if end > text_base_size do text_base_size = end
+	}
+	code_ref_count := len(code_refs) / 3
+	for ref_index in 0 ..< code_ref_count {
+		code_offset := int(code_refs[3 * ref_index + 0])
+		if code_offset < 0 || code_offset + 4 > rodata_start do ok = false
+		if code_offset + 4 > text_base_size do text_base_size = code_offset + 4
+	}
+	for place in rebases {
+		p := int(place)
+		if p < 0 || p + 8 > len(image) {
+			ok = false
+			continue
+		}
+		if p < rodata_start && p + 8 > text_base_size do text_base_size = p + 8
+		target := get_u64(image, p)
+		if target < rodata_start && target > text_base_size do text_base_size = target
+	}
+	if text_base_size == 0 && rodata_start > 0 do text_base_size = rodata_start
+	if text_base_size > rodata_start do ok = false
+
+	has_entry := len(entry) > 0
+	entry_place := -1
+	wrapper_offset := 0
+	text_size := text_base_size
+	if has_entry {
+		entry_place = compiler.procedure_place(workspace, entry)
+		if entry_place < 0 || entry_place >= text_base_size do ok = false
+		if context_place < rodata_start || context_place >= data_start do ok = false
+		wrapper_offset = align_up(text_base_size, 16)
+		text_size = wrapper_offset + COFF_ENTRY_WRAPPER_SIZE
+	}
+
+	for foreign_index in 0 ..< foreign_total {
+		stub_place := compiler.foreign_place(workspace, foreign_index)
+		if stub_place < 0 || stub_place + 5 > text_base_size do ok = false
+	}
+
+	rdata_size := data_start - rodata_start
+	data_size := len(image) - data_start
+
+	reloc_text_count := code_ref_count + foreign_total + (1 if has_entry else 0)
+	reloc_rdata_count := 0
+	reloc_data_count := 0
+	for place in rebases {
+		p := int(place)
+		if p < 0 || p + 8 > len(image) {
+			ok = false
+		} else if p + 8 <= rodata_start {
+			reloc_text_count += 1
+		} else if p >= rodata_start && p + 8 <= data_start {
+			reloc_rdata_count += 1
+		} else if p >= data_start && p + 8 <= len(image) {
+			reloc_data_count += 1
+		} else {
+			ok = false
+		}
+	}
+
+	// Assign 1-based COFF section numbers (0 is IMAGE_SYM_UNDEFINED).
+	section_count := 0
+	text_sec_num := section_count + 1
+	section_count += 1
+	rdata_sec_num := 0
+	if rdata_size > 0 {
+		rdata_sec_num = section_count + 1
+		section_count += 1
+	}
+	data_sec_num := 0
+	if data_size > 0 {
+		data_sec_num = section_count + 1
+		section_count += 1
+	}
+
+	// Build COFF symbol table (0-based indices): section symbols, static
+	// defined procedures, optional external `main` wrapper, external defined
+	// procedures, and deduplicated undefined external foreign symbols.
+	max_symbols := 3 + proc_count + foreign_total + 2
+	symbols_bytes := compiler.bytes_new(max_symbols * size_of(Coff_Symbol))
+	symbols := ([^]Coff_Symbol)(raw_data(symbols_bytes))[:max_symbols]
+	proc_external_bytes := compiler.bytes_new(proc_count + 1)
+	foreign_sym_bytes := compiler.bytes_new((foreign_total + 1) * size_of(int))
+	foreign_sym_indices := ([^]int)(raw_data(foreign_sym_bytes))[:foreign_total + 1]
+
+	sym_count := 0
+	text_sym := sym_count
+	symbols[sym_count] = Coff_Symbol{
+		name          = ".text",
+		value         = 0,
+		section       = text_sec_num,
+		type_field    = IMAGE_SYM_TYPE_NULL,
+		storage_class = IMAGE_SYM_CLASS_STATIC,
+	}
+	sym_count += 1
+
+	rdata_sym := -1
+	if rdata_sec_num > 0 {
+		rdata_sym = sym_count
+		symbols[sym_count] = Coff_Symbol{
+			name          = ".rdata",
+			value         = 0,
+			section       = rdata_sec_num,
+			type_field    = IMAGE_SYM_TYPE_NULL,
+			storage_class = IMAGE_SYM_CLASS_STATIC,
+		}
+		sym_count += 1
+	}
+
+	data_sym := -1
+	if data_sec_num > 0 {
+		data_sym = sym_count
+		symbols[sym_count] = Coff_Symbol{
+			name          = ".data",
+			value         = 0,
+			section       = data_sec_num,
+			type_field    = IMAGE_SYM_TYPE_NULL,
+			storage_class = IMAGE_SYM_CLASS_STATIC,
+		}
+		sym_count += 1
+	}
+
+	// Classify defined procedures: unique valid names become external unless
+	// reserved by the `main` wrapper or a referenced foreign symbol.
+	for index in 0 ..< proc_count {
+		if compiler.procedure_is_foreign(workspace, index) do continue
+		if compiler.procedure_size(workspace, index) <= 0 do continue
+		pname := compiler.procedure_name(workspace, index)
+		if len(pname) == 0 || strings_equal(pname, "(literal)") do continue
+		if has_entry && strings_equal(pname, "main") do continue
+		if foreign_referenced(workspace, foreign_total, pname) do continue
+		duplicate := false
+		for earlier in 0 ..< index {
+			if proc_external_bytes[earlier] != 0 && strings_equal(compiler.procedure_name(workspace, earlier), pname) {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate do proc_external_bytes[index] = 1
+	}
+
+	// Emit static (local) defined procedures.
+	for index in 0 ..< proc_count {
+		if compiler.procedure_is_foreign(workspace, index) || proc_external_bytes[index] != 0 do continue
+		if compiler.procedure_size(workspace, index) <= 0 do continue
+		pname := compiler.procedure_name(workspace, index)
+		if len(pname) == 0 || strings_equal(pname, "(literal)") do continue
+		symbols[sym_count] = Coff_Symbol{
+			name          = pname,
+			value         = compiler.procedure_start(workspace, index),
+			section       = text_sec_num,
+			type_field    = IMAGE_SYM_DTYPE_FUNCTION,
+			storage_class = IMAGE_SYM_CLASS_STATIC,
+		}
+		sym_count += 1
+	}
+
+	// Emit external symbols: optional `main` wrapper, defined procedures, and
+	// deduplicated undefined external foreign procedures.
+	if has_entry {
+		symbols[sym_count] = Coff_Symbol{
+			name          = "main",
+			value         = wrapper_offset,
+			section       = text_sec_num,
+			type_field    = IMAGE_SYM_DTYPE_FUNCTION,
+			storage_class = IMAGE_SYM_CLASS_EXTERNAL,
+		}
+		sym_count += 1
+	}
+	for index in 0 ..< proc_count {
+		if proc_external_bytes[index] == 0 do continue
+		symbols[sym_count] = Coff_Symbol{
+			name          = compiler.procedure_name(workspace, index),
+			value         = compiler.procedure_start(workspace, index),
+			section       = text_sec_num,
+			type_field    = IMAGE_SYM_DTYPE_FUNCTION,
+			storage_class = IMAGE_SYM_CLASS_EXTERNAL,
+		}
+		sym_count += 1
+	}
+	first_undef_sym := sym_count
+	for foreign_index in 0 ..< foreign_total {
+		fname := compiler.foreign_name(workspace, foreign_index)
+		existing := -1
+		for sym_index in first_undef_sym ..< sym_count {
+			if strings_equal(symbols[sym_index].name, fname) {
+				existing = sym_index
+				break
+			}
+		}
+		if existing >= 0 {
+			foreign_sym_indices[foreign_index] = existing
+		} else {
+			foreign_sym_indices[foreign_index] = sym_count
+			symbols[sym_count] = Coff_Symbol{
+				name          = fname,
+				value         = 0,
+				section       = IMAGE_SYM_UNDEFINED,
+				type_field    = IMAGE_SYM_DTYPE_FUNCTION,
+				storage_class = IMAGE_SYM_CLASS_EXTERNAL,
+			}
+			sym_count += 1
+		}
+	}
+
+	// Compute COFF string table size (4-byte length prefix plus NUL-terminated
+	// strings for every symbol name exceeding 8 bytes).
+	strtab_size := 4
+	for sym_index in 0 ..< sym_count {
+		if len(symbols[sym_index].name) > 8 {
+			strtab_size += len(symbols[sym_index].name) + 1
+		}
+	}
+
+	// Layout sections, relocation tables, symbol table, and string table.
+	sections: [3]Coff_Section
+	cursor := COFF_HEADER_SIZE + section_count * COFF_SECTION_HEADER_SIZE
+
+	text_raw_offset := 0
+	if text_size > 0 {
+		text_raw_offset = align_up(cursor, 16)
+		cursor = text_raw_offset + text_size
+	}
+	reloc_text_offset := 0
+	if reloc_text_count > 0 {
+		reloc_text_offset = align_up(cursor, 4)
+		cursor = reloc_text_offset + coff_reloc_table_entries(reloc_text_count) * COFF_RELOCATION_SIZE
+	}
+	sections[text_sec_num - 1] = Coff_Section{
+		name         = ".text",
+		raw_size     = text_size,
+		raw_offset   = text_raw_offset,
+		reloc_offset = reloc_text_offset,
+		reloc_count  = reloc_text_count,
+		flags        = COFF_TEXT_FLAGS,
+	}
+
+	rdata_raw_offset := 0
+	reloc_rdata_offset := 0
+	if rdata_sec_num > 0 {
+		rdata_raw_offset = align_up(cursor, 16)
+		cursor = rdata_raw_offset + rdata_size
+		if reloc_rdata_count > 0 {
+			reloc_rdata_offset = align_up(cursor, 4)
+			cursor = reloc_rdata_offset + coff_reloc_table_entries(reloc_rdata_count) * COFF_RELOCATION_SIZE
+		}
+		sections[rdata_sec_num - 1] = Coff_Section{
+			name         = ".rdata",
+			raw_size     = rdata_size,
+			raw_offset   = rdata_raw_offset,
+			reloc_offset = reloc_rdata_offset,
+			reloc_count  = reloc_rdata_count,
+			flags        = COFF_RDATA_FLAGS,
+		}
+	}
+
+	data_raw_offset := 0
+	reloc_data_offset := 0
+	if data_sec_num > 0 {
+		data_raw_offset = align_up(cursor, 16)
+		cursor = data_raw_offset + data_size
+		if reloc_data_count > 0 {
+			reloc_data_offset = align_up(cursor, 4)
+			cursor = reloc_data_offset + coff_reloc_table_entries(reloc_data_count) * COFF_RELOCATION_SIZE
+		}
+		sections[data_sec_num - 1] = Coff_Section{
+			name         = ".data",
+			raw_size     = data_size,
+			raw_offset   = data_raw_offset,
+			reloc_offset = reloc_data_offset,
+			reloc_count  = reloc_data_count,
+			flags        = COFF_DATA_FLAGS,
+		}
+	}
+
+	symtab_offset := align_up(cursor, 4)
+	// COFF string table must start immediately after the last symbol entry.
+	strtab_offset := symtab_offset + sym_count * COFF_SYMBOL_SIZE
+	total_size := strtab_offset + strtab_size
+
+	if ok {
+		result = compiler.bytes_new(total_size)
+
+		// Copy raw section payloads from the linear compiled image.
+		if text_base_size > 0 do copy(result[text_raw_offset:text_raw_offset + text_base_size], image[0:text_base_size])
+		if rdata_sec_num > 0 do copy(result[rdata_raw_offset:rdata_raw_offset + rdata_size], image[rodata_start:data_start])
+		if data_sec_num > 0 do copy(result[data_raw_offset:data_raw_offset + data_size], image[data_start:len(image)])
+
+		// Prepare relocation write cursors (prepending overflow sentinel when >= 0xFFFF).
+		reloc_text_cursor := reloc_text_offset
+		if reloc_text_count >= 0xFFFF {
+			put_coff_reloc(result, reloc_text_cursor, reloc_text_count + 1, 0, 0)
+			reloc_text_cursor += COFF_RELOCATION_SIZE
+		}
+		reloc_rdata_cursor := reloc_rdata_offset
+		if reloc_rdata_count >= 0xFFFF {
+			put_coff_reloc(result, reloc_rdata_cursor, reloc_rdata_count + 1, 0, 0)
+			reloc_rdata_cursor += COFF_RELOCATION_SIZE
+		}
+		reloc_data_cursor := reloc_data_offset
+		if reloc_data_count >= 0xFFFF {
+			put_coff_reloc(result, reloc_data_cursor, reloc_data_count + 1, 0, 0)
+			reloc_data_cursor += COFF_RELOCATION_SIZE
+		}
+
+		// Patch foreign call stubs in `.text` with `jmp rel32` and emit
+		// `IMAGE_REL_AMD64_REL32` (in-place addend = 0 because COFF REL32
+		// computes `S - (P + 4) + addend`).
+		for foreign_index in 0 ..< foreign_total {
+			stub_place := compiler.foreign_place(workspace, foreign_index)
+			result[text_raw_offset + stub_place + 0] = 0xE9
+			put_u32(result, text_raw_offset + stub_place + 1, 0)
+			if stub_place + 5 < text_base_size do result[text_raw_offset + stub_place + 5] = 0xCC
+			put_coff_reloc(result, reloc_text_cursor, stub_place + 1, foreign_sym_indices[foreign_index], IMAGE_REL_AMD64_REL32)
+			reloc_text_cursor += COFF_RELOCATION_SIZE
+		}
+
+		// Patch RIP-relative code references in `.text` with section-relative
+		// in-place addends and emit `IMAGE_REL_AMD64_REL32` to the target section symbol.
+		for ref_index in 0 ..< code_ref_count {
+			code_offset := int(code_refs[3 * ref_index + 0])
+			target_section := int(code_refs[3 * ref_index + 1])
+			target_offset := int(code_refs[3 * ref_index + 2])
+			target_sym := -1
+			if target_section == 0 {
+				target_sym = text_sym
+			} else if target_section == 1 {
+				target_sym = rdata_sym
+			} else if target_section == 2 {
+				target_sym = data_sym
+			}
+			if target_sym < 0 {
+				ok = false
+				break
+			}
+			put_u32(result, text_raw_offset + code_offset, target_offset)
+			put_coff_reloc(result, reloc_text_cursor, code_offset, target_sym, IMAGE_REL_AMD64_REL32)
+			reloc_text_cursor += COFF_RELOCATION_SIZE
+		}
+
+		// Synthesize optional Win64 C-ABI `main` entry wrapper.
+		if ok && has_entry {
+			if rdata_sym < 0 {
+				ok = false
+			} else {
+				// Saves non-volatile r15 (aligning rsp to 16 bytes), allocates
+				// 32-byte Win64 shadow space, loads Formula's default Context
+				// into r15, calls `entry`, restores stack/r15, and returns eax.
+				w := text_raw_offset + wrapper_offset
+				result[w + 0] = 0x41  // push r15
+				result[w + 1] = 0x57
+				result[w + 2] = 0x48  // sub rsp, 32
+				result[w + 3] = 0x83
+				result[w + 4] = 0xEC
+				result[w + 5] = 0x20
+				result[w + 6] = 0x4C  // lea r15, [rip + disp32]
+				result[w + 7] = 0x8D
+				result[w + 8] = 0x3D
+				put_u32(result, w + 9, context_place - rodata_start)
+				result[w + 13] = 0xE8 // call entry
+				put_u32(result, w + 14, entry_place - (wrapper_offset + 18))
+				result[w + 18] = 0x48 // add rsp, 32
+				result[w + 19] = 0x83
+				result[w + 20] = 0xC4
+				result[w + 21] = 0x20
+				result[w + 22] = 0x41 // pop r15
+				result[w + 23] = 0x5F
+				result[w + 24] = 0xC3 // ret
+				put_coff_reloc(result, reloc_text_cursor, wrapper_offset + 9, rdata_sym, IMAGE_REL_AMD64_REL32)
+				reloc_text_cursor += COFF_RELOCATION_SIZE
+			}
+		}
+
+		// Convert absolute image pointer rebases into `IMAGE_REL_AMD64_ADDR64`
+		// relocations with section-relative 64-bit addends written in place.
+		for place in rebases {
+			if !ok do break
+			p := int(place)
+			target := get_u64(image, p)
+			target_sym := -1
+			addend := 0
+			if target < rodata_start {
+				target_sym = text_sym
+				addend = target
+			} else if target < data_start {
+				target_sym = rdata_sym
+				addend = target - rodata_start
+			} else {
+				target_sym = data_sym
+				addend = target - data_start
+			}
+			if target_sym < 0 {
+				ok = false
+				break
+			}
+			if p >= 0 && p + 8 <= rodata_start {
+				put_u64(result, text_raw_offset + p, addend)
+				put_coff_reloc(result, reloc_text_cursor, p, target_sym, IMAGE_REL_AMD64_ADDR64)
+				reloc_text_cursor += COFF_RELOCATION_SIZE
+			} else if p >= rodata_start && p + 8 <= data_start {
+				sec_off := p - rodata_start
+				put_u64(result, rdata_raw_offset + sec_off, addend)
+				put_coff_reloc(result, reloc_rdata_cursor, sec_off, target_sym, IMAGE_REL_AMD64_ADDR64)
+				reloc_rdata_cursor += COFF_RELOCATION_SIZE
+			} else {
+				sec_off := p - data_start
+				put_u64(result, data_raw_offset + sec_off, addend)
+				put_coff_reloc(result, reloc_data_cursor, sec_off, target_sym, IMAGE_REL_AMD64_ADDR64)
+				reloc_data_cursor += COFF_RELOCATION_SIZE
+			}
+		}
+
+		// Write COFF symbol table and string table.
+		put_u32(result, strtab_offset, strtab_size)
+		str_cursor := 4
+		for sym_index in 0 ..< sym_count {
+			sym := symbols[sym_index]
+			entry_at := symtab_offset + sym_index * COFF_SYMBOL_SIZE
+			if len(sym.name) <= 8 {
+				for char_index in 0 ..< len(sym.name) {
+					result[entry_at + char_index] = sym.name[char_index]
+				}
+			} else {
+				put_u32(result, entry_at + 0, 0)
+				put_u32(result, entry_at + 4, str_cursor)
+				str_cursor = put_coff_string(result, strtab_offset + str_cursor, sym.name) - strtab_offset
+			}
+			put_u32(result, entry_at + 8, sym.value)
+			put_u16(result, entry_at + 12, sym.section)
+			put_u16(result, entry_at + 14, sym.type_field)
+			result[entry_at + 16] = sym.storage_class
+			result[entry_at + 17] = 0
+		}
+
+		// Write 20-byte COFF file header and 40-byte section headers.
+		put_u16(result, 0, IMAGE_FILE_MACHINE_AMD64)
+		put_u16(result, 2, section_count)
+		put_u32(result, 4, 0) // TimeDateStamp = 0 for deterministic output
+		put_u32(result, 8, symtab_offset)
+		put_u32(result, 12, sym_count)
+		put_u16(result, 16, 0) // SizeOfOptionalHeader = 0
+		put_u16(result, 18, 0) // Characteristics = 0
+
+		for index in 0 ..< section_count {
+			put_coff_section_header(result, COFF_HEADER_SIZE + index * COFF_SECTION_HEADER_SIZE, sections[index])
+		}
+	}
+	if !ok do result = nil
+	return result
+}
+
+// Emits a Windows x86-64 relocatable COFF object file (`.obj`) via
+// `file_object` and writes it to output `name` through `compiler.output_write`.
+write_object :: proc(workspace: compiler.Workspace, name: string, entry: string = "") -> bool {
+	bytes := file_object(workspace, entry)
+	return len(bytes) > 0 && compiler.output_write(name, bytes, false)
+}
