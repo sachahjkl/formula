@@ -18,7 +18,7 @@ The `formula:` collection (`library/`) gives Formula programs a self-contained, 
 
 Every Layer 1 module depends only on `base:builtin`, `base:intrinsics`, and lower Layer 1 modules. Every procedure works inside pure `#run`, Linux executables, Windows PE32+ executables, UEFI applications, and Modus modules:
 
-- **`formula:memory`** (`library/memory/`): fixed-buffer `Arena` allocator (`arena_make`, `arena_mark`, `arena_reset`, `arena_clear`, `arena_allocate`, `arena_allocate_bytes`, `arena_allocate_slice`, `arena_clone_bytes`, `arena_clone_string`), power-of-two alignment helpers (`align_forward`, `is_power_of_two`), and explicit byte slice primitives (`bytes_zero`, `bytes_fill`, `bytes_copy`, `bytes_equal`, `bytes_compare`).
+- **`formula:memory`** (`library/memory/`): fixed-buffer `Arena` allocator (`arena_make`, `arena_mark`, `arena_reset`, `arena_clear`, `arena_allocate`, `arena_allocate_bytes`, `arena_allocate_bytes_uninitialized`, `arena_allocate_slice`, `arena_allocate_slice_uninitialized`, `arena_clone_bytes`, `arena_clone_string`), power-of-two alignment helpers (`align_forward`, `is_power_of_two`), and 64-bit word-unrolled byte slice primitives (`bytes_zero`, `bytes_fill`, `bytes_copy`, `bytes_equal`, `bytes_compare`).
 - **`formula:hash`** (`library/hash/`): deterministic 64-bit FNV-1a (`fnv1a_64`, `fnv1a_64_string`), IEEE CRC32 (`crc32`), and pure-Formula BLAKE3 (`blake3`, `blake3_string`, `blake3_hex`) verified against the official BLAKE3 test vectors.
 - **`formula:strings`** (`library/strings/`): FPU-free arena-backed `String_Builder`, decimal/signed/hex integer formatting, padding helpers (`builder_append_repeated`, `builder_append_padded_left`, `builder_append_padded_right`), integer parsing, prefix/suffix/index/contains/trim/split operations, UTF-8 rune decode/encode (`utf8_decode`, `utf8_encode`), and ASCII case helpers (`ascii_lower`, `ascii_upper`, `ascii_equal_fold`).
 - **`formula:collections`** (`library/collections/`): polymorphic arena-backed `Dynamic_Array($Element)` (append, pop, reserve, slice, clear), polymorphic open-addressing `Hash_Map($Key, $Value)` with linear probing and power-of-two growth, string-keyed `String_Interner` returning stable `u32` identifiers, power-of-two circular `Ring_Buffer($Element)`, and word-at-a-time `Bit_Array`.
@@ -63,8 +63,8 @@ Thin, honest platform layers for hosted programs and opt-in `--impure` `#run` to
   - `stream_is_terminal`
   - `monotonic_nanoseconds`
   - `command_line_arguments`
-  - `path_exists` / `is_directory` / `make_directory` / `list_directory` (`Directory_Entry`)
-  - `read_entire_file` / `write_entire_file`
+  - `path_exists` / `is_directory` / `make_directory` / `remove_directory` / `remove_tree` / `list_directory` (`Directory_Entry`)
+  - `read_entire_file` / `write_entire_file` / `remove_file` / `file_size` / `copy_file`
   - `run_process` / `exit_process`
   Dispatch selects `formula:windows` when `target.OS == .Windows` or when running under `--impure` `#run` on a Windows host (`compiler.HOST_OS == .Windows && target.OS == .Linux`); selects `formula:linux` on Linux; and compiles to clean failure stubs under `.Freestanding` or `.Modus` without pulling in Linux or Windows symbols. Pure builds never see host OS differences because `compiler.HOST_OS` is `.Unknown` unless `--impure` is passed.
 - **`formula:linux`** (`library/linux/`): canonical x86-64 Linux syscall ABI bindings and constants used by `formula:os`, `elf_wrapper` modules, and standalone `formula:elf` executables (dispatching through `linux_slots` when bound by `elf_wrapper` or `--impure` `#run`, and falling back to direct `intrinsics.syscall` in standalone ELF binaries and tests; includes `File_Status`/`file_status`, `directory_read_entries`, `process_fork`, `process_execute`, and `process_wait`).

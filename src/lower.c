@@ -1523,6 +1523,7 @@ static u32 wide_operation(Lowerer *l, Token_Kind op, u32 type, u32 a_address, u3
 }
 
 static bool union_has_tag(Types *types, u32 union_type);
+static Ir_Type tag_ir_type(Types *types, u32 union_type);
 static u32 place_value(Lowerer *l, u32 node, u32 place_type);
 static void assertion_failed(Lowerer *l, u32 node, u32 message_node);
 static void bounds_check(Lowerer *l, u32 node, u32 index, u32 limit, bool slice);
@@ -2050,8 +2051,64 @@ static u32 lower_equal(Lowerer *l, u32 type, u32 a, u32 b) {
         seal_block(l, exit);
         l->block = exit;
         result = read_variable(l, equal, exit);
+    } else if (kind == KIND_UNION) {
+        u32 variants = types->field_counts[type];
+        u32 first = types->field_firsts[type];
+        if (variants == 0) {
+            result = constant(l, IR_U8, 1);
+        } else if (!union_has_tag(types, type) || (types->flags[type] & TYPE_FLAG_NIL_TAG)) {
+            result = lower_equal(l, types->field_types[first], a, b);
+        } else {
+            bool no_nil = (types->flags[type] & TYPE_FLAG_NO_NIL) != 0;
+            Ir_Type tag_type = tag_ir_type(types, type);
+            ensure_block(l);
+            u32 eq_var = variable_new(l, IR_U8);
+            u32 zero = constant(l, IR_U8, 0);
+            write_variable(l, eq_var, l->block, zero);
+            u32 tag_a = union_tag(l, a, type);
+            u32 tag_b = union_tag(l, b, type);
+            u32 same_tag = binary_value(l, IR_EQUAL, IR_U8, tag_a, tag_b, false);
+            u32 check_payload = block_new(l);
+            u32 done = block_new(l);
+            branch(l, same_tag, check_payload, done);
+            seal_block(l, check_payload);
+            l->block = check_payload;
+            if (!no_nil) {
+                u32 one = constant(l, IR_U8, 1);
+                write_variable(l, eq_var, l->block, one);
+            }
+            for (u32 i = 0; i < variants; i++) {
+                u32 variant = types->field_types[first + i];
+                if (no_nil && i + 1 == variants) {
+                    u32 same = lower_equal(l, variant, a, b);
+                    write_variable(l, eq_var, l->block, same);
+                    jump(l, done);
+                } else {
+                    i64 expected = (i64)i + (no_nil ? 0 : 1);
+                    u32 tag_const = constant(l, tag_type, expected);
+                    u32 is_variant = binary_value(l, IR_EQUAL, IR_U8, tag_a, tag_const, false);
+                    u32 match_block = block_new(l);
+                    u32 next_block = i + 1 < variants ? block_new(l) : done;
+                    branch(l, is_variant, match_block, next_block);
+                    seal_block(l, match_block);
+                    l->block = match_block;
+                    u32 same = lower_equal(l, variant, a, b);
+                    write_variable(l, eq_var, l->block, same);
+                    jump(l, done);
+                    if (i + 1 < variants) {
+                        seal_block(l, next_block);
+                        l->block = next_block;
+                    }
+                }
+            }
+            seal_block(l, done);
+            l->block = done;
+            result = read_variable(l, eq_var, done);
+        }
     } else if (kind == KIND_STRING) {
         result = lower_string_compare(l, TOKEN_EQUAL_EQUAL, a, b);
+    } else if (type_wide(types, type)) {
+        result = wide_operation(l, TOKEN_EQUAL_EQUAL, type, a, b, type);
     } else {
         u32 x = load_from(l, a, type);
         u32 y = load_from(l, b, type);
@@ -2126,7 +2183,13 @@ static u32 lower_binary(Lowerer *l, u32 node) {
     } else {
         u32 left_node = s->node_a[node];
         u32 right_node = s->node_b[node];
-        u32 operand_type = l->program->node_types[left_node];
+        u32 left_conv = l->program->node_conversions[left_node];
+        u32 operand_type = (left_conv != 0 && types->kinds[left_conv] == KIND_UNION) ? left_conv : l->program->node_types[left_node];
+        bool left_is_nil = l->program->node_types[left_node] == TYPE_UNTYPED_NIL ||
+                           (node_names_entity(l->program, left_node) && l->program->entities.kinds[l->program->node_entities[left_node]] == ENTITY_NIL);
+        bool right_is_nil = l->program->node_types[right_node] == TYPE_UNTYPED_NIL ||
+                            (node_names_entity(l->program, right_node) && l->program->entities.kinds[l->program->node_entities[right_node]] == ENTITY_NIL);
+        bool union_eq = types->kinds[operand_type] == KIND_UNION && !left_is_nil && !right_is_nil;
         bool is_signed = type_signed(types, operand_type);
         Ir_Type type = node_ir_type(l, node);
         u32 a = lower_expression(l, left_node);
@@ -2175,7 +2238,8 @@ static u32 lower_binary(Lowerer *l, u32 node) {
             l->pair_second = ok_val;
         } else if (types->kinds[l->program->node_types[node]] == KIND_ARRAY) {
             result = array_binary(l, op, l->program->node_types[node], a, b, operand_type, l->program->node_types[right_node]);
-        } else if ((op == TOKEN_EQUAL_EQUAL || op == TOKEN_NOT_EQUAL) && (types->kinds[operand_type] == KIND_ARRAY || types->kinds[operand_type] == KIND_STRUCT)) {
+        } else if ((op == TOKEN_EQUAL_EQUAL || op == TOKEN_NOT_EQUAL) &&
+                   (types->kinds[operand_type] == KIND_ARRAY || types->kinds[operand_type] == KIND_STRUCT || union_eq)) {
             u32 same = lower_equal(l, operand_type, a, b);
             if (op == TOKEN_NOT_EQUAL) {
                 u32 one = constant(l, IR_U8, 1);

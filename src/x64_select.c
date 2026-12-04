@@ -456,101 +456,463 @@ static bool edge_block_empty(Generator *g, u32 block, u32 target) {
     return result;
 }
 
-// The test of a link of a switch.
-static bool switch_link(Generator *g, u32 block, const u32 *use_counts, u32 *value, i64 *constant, u32 *taken, u32 *next) {
-    Ir *ir = g->ir;
-    U32_Array *list = &ir->block_instructions[block];
-    bool result = list->count >= 2;
-    u32 branch = result ? list->items[list->count - 1] : IR_NO_VALUE;
-    u32 test = result ? list->items[list->count - 2] : IR_NO_VALUE;
-    result = result && ir->ops[branch] == IR_BRANCH && ir->a[branch] == test && (ir->ops[test] == IR_EQUAL || ir->ops[test] == IR_NOT_EQUAL) &&
-             use_counts[test] == 1;
-    u32 a = result ? ir->a[test] : IR_NO_VALUE;
-    u32 b = result ? ir->b[test] : IR_NO_VALUE;
-    if (result && ir->ops[a] == IR_CONSTANT) {
-        u32 swapped = a;
-        a = b;
-        b = swapped;
-    }
-    result = result && ir->ops[b] == IR_CONSTANT && ir->ops[a] != IR_CONSTANT && !ir_type_is_float((Ir_Type)ir->types[a]) &&
-             ir->types[a] != IR_V128 && (g->folded_loads == NULL || !g->folded_loads[a]);
-    if (result) {
-        bool equal = ir->ops[test] == IR_EQUAL;
-        *value = a;
-        *constant = ir->constants[b];
-        *taken = equal ? ir->b[branch] : ir->c[branch];
-        *next = equal ? ir->c[branch] : ir->b[branch];
+typedef struct {
+    u32 value;
+    u32 taken;
+    u32 next;
+    u32 aux_block;
+    u32 tail_start;
+    u32 or_def;     // IR_OR value defined in this block (if any)
+    u32 or_used;    // IR_OR value consumed by this link (may be in this or an earlier block)
+    u32 const_count;
+    i64 constants[64];
+} Switch_Link;
+
+static bool switch_const_u64(Ir *ir, u32 v, u64 *out) {
+    bool result = false;
+    if (v != IR_NO_VALUE && v < ir->count) {
+        if (ir->ops[v] == IR_CONSTANT) {
+            *out = (u64)ir->constants[v];
+            result = true;
+        } else if (ir->ops[v] == IR_CONVERT && ir->types[v] == IR_64 &&
+                   ir->a[v] < ir->count && ir->ops[ir->a[v]] == IR_CONSTANT) {
+            *out = (u64)ir->constants[ir->a[v]];
+            result = true;
+        }
     }
     return result;
 }
 
-// The dense switches (release): a chain of at least 4 links on one value.
+static u32 switch_block_tail(Ir *ir, u32 block, u32 *tail, u32 *tail_indices, u32 cap, u32 *total_non_nop, bool *has_phi) {
+    U32_Array *list = &ir->block_instructions[block];
+    u32 count = 0;
+    bool phi = false;
+    for (u32 k = 0; k < list->count; k++) {
+        u32 v = list->items[k];
+        if (ir->ops[v] == IR_NOP) continue;
+        if (ir->ops[v] == IR_PHI) phi = true;
+        count++;
+    }
+    *total_non_nop = count;
+    *has_phi = phi;
+    u32 keep = count < cap ? count : cap;
+    u32 skip = count - keep;
+    u32 seen = 0;
+    u32 got = 0;
+    for (u32 k = 0; k < list->count; k++) {
+        u32 v = list->items[k];
+        if (ir->ops[v] == IR_NOP) continue;
+        if (seen >= skip) {
+            tail[got] = v;
+            tail_indices[got] = k;
+            got++;
+        }
+        seen++;
+    }
+    return got;
+}
+
+static bool switch_value_ok(Generator *g, u32 v) {
+    Ir *ir = g->ir;
+    return v != IR_NO_VALUE && v < ir->count && ir->ops[v] != IR_CONSTANT &&
+           !ir_type_is_float((Ir_Type)ir->types[v]) && ir->types[v] != IR_V128 &&
+           (g->folded_loads == NULL || !g->folded_loads[v]);
+}
+
+// Parse one link of a switch dispatch chain:
+// 1. Equality (`x == c`, `x != c`) or 1-bit-diff OR-mask pair (`(x | diff) == merged`).
+// 2. Contiguous range (`x >= lo && x <= hi` / `x < hi`).
+// 3. Folded unsigned range (`u64(x - base) <= span`) or 2-block bitmask test.
+static bool switch_link_parse(Generator *g, u32 block, const u32 *use_counts, bool whole_block, Switch_Link *out) {
+    Ir *ir = g->ir;
+    bool result = false;
+    u32 tail[8];
+    u32 tail_indices[8];
+    u32 total_non_nop = 0;
+    bool has_phi = false;
+    u32 got = switch_block_tail(ir, block, tail, tail_indices, 8, &total_non_nop, &has_phi);
+    if (whole_block && has_phi) got = 0;
+    if (got >= 2) {
+        u32 br = tail[got - 1];
+        u32 cond = tail[got - 2];
+        if (ir->ops[br] == IR_BRANCH && ir->b[br] != ir->c[br] && ir->a[br] == cond && use_counts[cond] == 1) {
+            u32 t = ir->b[br];
+            u32 f = ir->c[br];
+            Ir_Op cop = (Ir_Op)ir->ops[cond];
+            if (cop == IR_EQUAL || cop == IR_NOT_EQUAL) {
+                bool equal = cop == IR_EQUAL;
+                u32 a = ir->a[cond];
+                u32 b = ir->b[cond];
+                if (ir->ops[a] == IR_CONSTANT) {
+                    u32 swapped = a;
+                    a = b;
+                    b = swapped;
+                }
+                if (ir->ops[b] == IR_CONSTANT && switch_value_ok(g, a)) {
+                    // Check for 1-bit-diff OR-mask pair `(x | diff) == merged` (including CSE'd IR_OR).
+                    bool matched_or = false;
+                    if (ir->ops[a] == IR_OR) {
+                        bool defined_here = got >= 3 && a == tail[got - 3];
+                        u32 oa = ir->a[a];
+                        u32 ob = ir->b[a];
+                        if (ir->ops[oa] == IR_CONSTANT) {
+                            u32 swapped = oa;
+                            oa = ob;
+                            ob = swapped;
+                        }
+                        if (ir->ops[ob] == IR_CONSTANT && switch_value_ok(g, oa)) {
+                            u64 diff = (u64)ir->constants[ob];
+                            u64 merged = (u64)ir->constants[b];
+                            Ir_Type xt = (Ir_Type)ir->types[oa];
+                            bool sign_safe = true;
+                            if (xt == IR_S8 && diff >= 0x80ULL) sign_safe = false;
+                            else if (xt == IR_S16 && diff >= 0x8000ULL) sign_safe = false;
+                            else if (xt == IR_S32 && diff >= 0x80000000ULL) sign_safe = false;
+                            u32 needed_ins = defined_here ? 3u : 2u;
+                            if (sign_safe && diff != 0 && (diff & (diff - 1)) == 0 && (merged & diff) == diff &&
+                                (!whole_block || total_non_nop == needed_ins)) {
+                                out->value = oa;
+                                out->taken = equal ? t : f;
+                                out->next = equal ? f : t;
+                                out->aux_block = NO_BLOCK;
+                                out->tail_start = tail_indices[got - needed_ins];
+                                out->or_def = defined_here ? a : IR_NO_VALUE;
+                                out->or_used = a;
+                                out->const_count = 2;
+                                out->constants[0] = (i64)(merged & ~diff);
+                                out->constants[1] = (i64)merged;
+                                matched_or = true;
+                                result = true;
+                            }
+                        }
+                    }
+                    if (!matched_or && (!whole_block || total_non_nop == 2)) {
+                        out->value = a;
+                        out->taken = equal ? t : f;
+                        out->next = equal ? f : t;
+                        out->aux_block = NO_BLOCK;
+                        out->tail_start = tail_indices[got - 2];
+                        out->or_def = IR_NO_VALUE;
+                        out->or_used = IR_NO_VALUE;
+                        out->const_count = 1;
+                        out->constants[0] = ir->constants[b];
+                        result = true;
+                    }
+                }
+            } else if (cop == IR_AND && got >= 4 && (!whole_block || total_non_nop == 4)) {
+                u32 c1 = tail[got - 4];
+                u32 c2 = tail[got - 3];
+                if (((ir->a[cond] == c1 && ir->b[cond] == c2) || (ir->a[cond] == c2 && ir->b[cond] == c1)) &&
+                    use_counts[c1] == 1 && use_counts[c2] == 1) {
+                    if (ir->ops[c2] == IR_GREATER_EQUAL && (ir->ops[c1] == IR_LESS_EQUAL || ir->ops[c1] == IR_LESS)) {
+                        u32 swapped = c1;
+                        c1 = c2;
+                        c2 = swapped;
+                    }
+                    if (ir->ops[c1] == IR_GREATER_EQUAL && (ir->ops[c2] == IR_LESS_EQUAL || ir->ops[c2] == IR_LESS) &&
+                        ir->a[c1] == ir->a[c2] && ir->ops[ir->b[c1]] == IR_CONSTANT && ir->ops[ir->b[c2]] == IR_CONSTANT &&
+                        (ir->b2[c1] & 1) == (ir->b2[c2] & 1) && switch_value_ok(g, ir->a[c1])) {
+                        bool is_signed = (ir->b2[c1] & 1) != 0;
+                        i64 lo = ir->constants[ir->b[c1]];
+                        i64 hi = ir->constants[ir->b[c2]];
+                        bool valid_range = true;
+                        if (ir->ops[c2] == IR_LESS) {
+                            if (is_signed ? hi == (-9223372036854775807LL - 1) : (u64)hi == 0) valid_range = false;
+                            else hi = (i64)((u64)hi - 1);
+                        }
+                        if (valid_range && (is_signed ? lo <= hi : (u64)lo <= (u64)hi)) {
+                            u64 range_diff = (u64)hi - (u64)lo;
+                            if (range_diff < 64) {
+                                u32 cnt = (u32)(range_diff + 1);
+                                out->value = ir->a[c1];
+                                out->taken = t;
+                                out->next = f;
+                                out->aux_block = NO_BLOCK;
+                                out->tail_start = tail_indices[got - 4];
+                                out->or_def = IR_NO_VALUE;
+                                out->or_used = IR_NO_VALUE;
+                                out->const_count = cnt;
+                                for (u32 k = 0; k < cnt; k++) out->constants[k] = (i64)((u64)lo + k);
+                                result = true;
+                            }
+                        }
+                    }
+                }
+            } else if (cop == IR_LESS_EQUAL && (ir->b2[cond] & 1) == 0 && ir->ops[ir->b[cond]] == IR_CONSTANT) {
+                u64 span_val = (u64)ir->constants[ir->b[cond]];
+                if (span_val < 64) {
+                    u32 shifted = ir->a[cond];
+                    u32 cur_val = shifted;
+                    i64 base = 0;
+                    u32 used_tail = 2;
+                    u32 sub_val = IR_NO_VALUE;
+                    u32 conv_val = IR_NO_VALUE;
+                    if (got >= used_tail + 1 && cur_val == tail[got - 1 - used_tail] &&
+                        ir->ops[cur_val] == IR_SUBTRACT && ir->ops[ir->b[cur_val]] == IR_CONSTANT) {
+                        sub_val = cur_val;
+                        base = ir->constants[ir->b[cur_val]];
+                        cur_val = ir->a[cur_val];
+                        used_tail++;
+                    }
+                    if (got >= used_tail + 1 && cur_val == tail[got - 1 - used_tail] &&
+                        ir->ops[cur_val] == IR_CONVERT && ir->types[cur_val] == IR_64) {
+                        conv_val = cur_val;
+                        cur_val = ir->a[cur_val];
+                        used_tail++;
+                    }
+                    if (switch_value_ok(g, cur_val) && (!whole_block || total_non_nop == used_tail)) {
+                        // First check 2-block bitmask pattern from branches_fold_tests.
+                        bool matched_mask = false;
+                        if (t < ir->block_count && ir->block_predecessors[t].count == 1 &&
+                            ir->block_predecessors[t].items[0] == block &&
+                            (g->hole_load_counts == NULL || g->hole_load_counts[t] == 0)) {
+                            u32 mtail[6];
+                            u32 mtail_idx[6];
+                            u32 mtotal = 0;
+                            bool mphi = false;
+                            u32 mgot = switch_block_tail(ir, t, mtail, mtail_idx, 6, &mtotal, &mphi);
+                            if (!mphi && (mtotal == 4 || mtotal == 5) && mgot == mtotal) {
+                                u32 mbr = mtail[mgot - 1];
+                                u32 mcond = mtail[mgot - 2];
+                                u32 mbit = mtail[mgot - 3];
+                                u32 msh = mtail[mgot - 4];
+                                u64 mask = 0;
+                                bool shape_ok = ir->ops[mbr] == IR_BRANCH && ir->c[mbr] == f && ir->b[mbr] != f &&
+                                                ir->a[mbr] == mcond && use_counts[mcond] == 1 &&
+                                                ir->ops[mcond] == IR_NOT_EQUAL && ir->a[mcond] == mbit &&
+                                                ir->ops[ir->b[mcond]] == IR_CONSTANT && ir->constants[ir->b[mcond]] == 0 &&
+                                                use_counts[mbit] == 1 && ir->ops[mbit] == IR_AND && ir->a[mbit] == msh &&
+                                                ir->ops[ir->b[mbit]] == IR_CONSTANT && ir->constants[ir->b[mbit]] == 1 &&
+                                                use_counts[msh] == 1 && ir->ops[msh] == IR_SHIFT_RIGHT &&
+                                                switch_const_u64(ir, ir->a[msh], &mask);
+                                if (shape_ok) {
+                                    u32 shift_amt = ir->b[msh];
+                                    bool amt_ok = false;
+                                    if (mtotal == 4 && shift_amt == shifted) {
+                                        amt_ok = true;
+                                    } else if (mtotal == 5 && shift_amt == mtail[0] && ir->ops[shift_amt] == IR_CONVERT &&
+                                               ir->types[shift_amt] == IR_64 && ir->a[shift_amt] == shifted &&
+                                               use_counts[shift_amt] == 1) {
+                                        amt_ok = true;
+                                    }
+                                    bool uses_ok = (sub_val == IR_NO_VALUE || use_counts[sub_val] == 2) &&
+                                                   (conv_val == IR_NO_VALUE || use_counts[conv_val] == (sub_val != IR_NO_VALUE ? 1u : 2u));
+                                    if (amt_ok && uses_ok) {
+                                        u32 cnt = 0;
+                                        for (u64 k = 0; k <= span_val; k++) {
+                                            if (((mask >> k) & 1ULL) != 0) {
+                                                out->constants[cnt++] = (i64)((u64)base + k);
+                                            }
+                                        }
+                                        if (cnt > 0) {
+                                            out->value = cur_val;
+                                            out->taken = ir->b[mbr];
+                                            out->next = f;
+                                            out->aux_block = t;
+                                            out->tail_start = tail_indices[got - used_tail];
+                                            out->or_def = IR_NO_VALUE;
+                                            out->or_used = IR_NO_VALUE;
+                                            out->const_count = cnt;
+                                            matched_mask = true;
+                                            result = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // Otherwise plain folded unsigned range `u64(x - base) <= span`.
+                        if (!matched_mask &&
+                            (sub_val == IR_NO_VALUE || use_counts[sub_val] == 1) &&
+                            (conv_val == IR_NO_VALUE || use_counts[conv_val] == 1)) {
+                            u32 cnt = (u32)(span_val + 1);
+                            out->value = cur_val;
+                            out->taken = t;
+                            out->next = f;
+                            out->aux_block = NO_BLOCK;
+                            out->tail_start = tail_indices[got - used_tail];
+                            out->or_def = IR_NO_VALUE;
+                            out->or_used = IR_NO_VALUE;
+                            out->const_count = cnt;
+                            for (u32 k = 0; k < cnt; k++) out->constants[k] = (i64)((u64)base + k);
+                            result = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return result;
+}
+
+static bool switch_next_predecessors_match(Ir *ir, u32 next_block, u32 cur_block, u32 aux_block) {
+    U32_Array *preds = &ir->block_predecessors[next_block];
+    bool result = false;
+    if (aux_block == NO_BLOCK) {
+        result = preds->count == 1 && preds->items[0] == cur_block;
+    } else {
+        result = preds->count == 2 &&
+                 ((preds->items[0] == cur_block && preds->items[1] == aux_block) ||
+                  (preds->items[0] == aux_block && preds->items[1] == cur_block));
+    }
+    return result;
+}
+
+// The dense switches (release): a chain of at least 4 constant cases and at least
+// 2 distinct case targets on one integer/enum value, whose constants span at most
+// 3 times their count (up to 4096 table slots).
 static void switches_find(Generator *g, const u32 *use_counts, Arena *arena) {
     Ir *ir = g->ir;
     g->switch_places = ARENA_PUSH_ARRAY(arena, u32, ir->block_count + 1);
     g->switch_links = ARENA_PUSH_ARRAY(arena, u8, ir->block_count + 1);
     g->switches = (U32_Array){0};
-    u32 cases[64];
-    i64 constants[64];
     for (u32 b = 0; b < ir->block_count; b++) g->switch_places[b] = IR_NO_VALUE;
+    Temp scratch = scratch_begin(&arena, 1);
+    u32 max_entries = 4096;
+    u32 *cases = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, max_entries);
+    i64 *constants = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, i64, max_entries);
+    u32 *consumed = ARENA_PUSH_ARRAY_UNINITIALIZED(scratch.arena, u32, ir->block_count + 1);
+    u8 *in_chain = ARENA_PUSH_ARRAY(scratch.arena, u8, ir->block_count + 1);
     for (u32 i = 0; i < g->order_count; i++) {
         u32 head = g->order[i];
-        u32 value;
-        i64 constant;
-        u32 taken;
-        u32 next;
-        if (!switch_link(g, head, use_counts, &value, &constant, &taken, &next)) continue;
-        U32_Array *predecessors = &ir->block_predecessors[head];
+        if (g->switch_links[head]) continue;
+        Switch_Link head_link;
+        if (!switch_link_parse(g, head, use_counts, false, &head_link)) continue;
+        u32 value = head_link.value;
+        // Skip blocks that are continuations of an earlier switch link on the same value.
         bool inner = false;
-        if (predecessors->count == 1 && ir->block_instructions[head].count == 2) {
-            u32 other_value;
-            i64 other_constant;
-            u32 other_taken;
-            u32 other_next;
-            inner = switch_link(g, predecessors->items[0], use_counts, &other_value, &other_constant, &other_taken, &other_next) &&
-                    other_value == value && other_next == head;
-        }
-        if (inner) continue;
-        u32 count = 0;
-        u32 links[64];
-        bool more = true;
-        while (more) {
-            links[count] = next;
-            cases[count] = taken;
-            constants[count] = constant;
-            count++;
-            u32 link_value;
-            i64 link_constant;
-            u32 link_taken;
-            u32 link_next;
-            more = count < 64 && ir->block_instructions[next].count == 2 && ir->block_predecessors[next].count == 1 && (g->hole_load_counts == NULL || g->hole_load_counts[next] == 0) &&
-                   switch_link(g, next, use_counts, &link_value, &link_constant, &link_taken, &link_next) && link_value == value;
-            if (more) {
-                constant = link_constant;
-                taken = link_taken;
-                next = link_next;
+        U32_Array *predecessors = &ir->block_predecessors[head];
+        Switch_Link probe_head;
+        if ((g->hole_load_counts == NULL || g->hole_load_counts[head] == 0) &&
+            switch_link_parse(g, head, use_counts, true, &probe_head) && probe_head.value == value) {
+            if (predecessors->count == 1) {
+                Switch_Link prev_link;
+                if (switch_link_parse(g, predecessors->items[0], use_counts, false, &prev_link) &&
+                    prev_link.value == value && prev_link.aux_block == NO_BLOCK && prev_link.next == head) {
+                    inner = true;
+                }
+            } else if (predecessors->count == 2) {
+                for (u32 p = 0; p < 2 && !inner; p++) {
+                    u32 p_blk = predecessors->items[p];
+                    u32 other_blk = predecessors->items[1 - p];
+                    Switch_Link prev_link;
+                    if (switch_link_parse(g, p_blk, use_counts, false, &prev_link) &&
+                        prev_link.value == value && prev_link.aux_block == other_blk && prev_link.next == head) {
+                        inner = true;
+                    }
+                }
             }
         }
-        i64 least = constants[0];
-        i64 most = constants[0];
-        for (u32 c = 1; c < count; c++) {
-            if (constants[c] < least) least = constants[c];
-            if (constants[c] > most) most = constants[c];
+        if (inner) continue;
+
+        u32 count = 0;
+        u32 consumed_count = 0;
+        u32 cur_block = head;
+        Switch_Link cur = head_link;
+        u32 fallback = cur.next;
+        u32 or_defs[64];
+        u32 or_def_uses[64];
+        u32 or_def_count = 0;
+        bool or_overflow = false;
+        in_chain[head] = 1;
+        bool more = true;
+        while (more) {
+            for (u32 c = 0; c < cur.const_count && count < max_entries; c++) {
+                cases[count] = cur.taken;
+                constants[count] = cur.constants[c];
+                count++;
+            }
+            if (cur.or_def != IR_NO_VALUE) {
+                if (or_def_count < 64) {
+                    or_defs[or_def_count] = cur.or_def;
+                    or_def_uses[or_def_count] = 0;
+                    or_def_count++;
+                } else {
+                    or_overflow = true;
+                }
+            }
+            if (cur.or_used != IR_NO_VALUE) {
+                for (u32 oi = 0; oi < or_def_count; oi++) {
+                    if (or_defs[oi] == cur.or_used) or_def_uses[oi]++;
+                }
+            }
+            if (cur.aux_block != NO_BLOCK) {
+                consumed[consumed_count++] = cur.aux_block;
+                in_chain[cur.aux_block] = 1;
+            }
+            fallback = cur.next;
+            Switch_Link next_link;
+            bool can_follow = !or_overflow && count < max_entries && cur.next < ir->block_count && !in_chain[cur.next] &&
+                              !g->switch_links[cur.next] &&
+                              switch_next_predecessors_match(ir, cur.next, cur_block, cur.aux_block) &&
+                              (g->hole_load_counts == NULL || g->hole_load_counts[cur.next] == 0) &&
+                              switch_link_parse(g, cur.next, use_counts, true, &next_link) &&
+                              next_link.value == value && count + next_link.const_count <= max_entries;
+            if (can_follow) {
+                consumed[consumed_count++] = cur.next;
+                in_chain[cur.next] = 1;
+                cur_block = cur.next;
+                cur = next_link;
+            } else {
+                more = false;
+            }
         }
-        u64 span = (u64)most - (u64)least + 1;
-        bool dense = count >= 4 && span <= 3 * (u64)count && least >= -0x7FFFFFFF && least <= 0x7FFFFFFF;
+        in_chain[head] = 0;
+        for (u32 k = 0; k < consumed_count; k++) in_chain[consumed[k]] = 0;
+
+        // Every IR_OR defined inside a consumed block must have all its uses inside this switch.
+        bool or_escapes = or_overflow;
+        u32 head_tail_start = head_link.tail_start;
+        for (u32 oi = 0; oi < or_def_count && !or_escapes; oi++) {
+            if (or_def_uses[oi] < use_counts[or_defs[oi]]) {
+                if (or_defs[oi] == head_link.or_def) {
+                    // Keep the IR_OR emitted in head if an outside block reads it.
+                    head_tail_start++;
+                } else {
+                    or_escapes = true;
+                }
+            }
+        }
+        if (or_escapes) continue;
+
+        bool has_two_targets = false;
+        for (u32 c = 1; c < count && !has_two_targets; c++) {
+            if (cases[c] != cases[0]) has_two_targets = true;
+        }
+        if (!has_two_targets || count < 4) continue;
+
+        // Compute tightest span (signed range first, unsigned fallback for u64 crossing 2^63).
+        i64 s_least = constants[0];
+        i64 s_most = constants[0];
+        u64 u_least = (u64)constants[0];
+        u64 u_most = (u64)constants[0];
+        for (u32 c = 1; c < count; c++) {
+            if (constants[c] < s_least) s_least = constants[c];
+            if (constants[c] > s_most) s_most = constants[c];
+            if ((u64)constants[c] < u_least) u_least = (u64)constants[c];
+            if ((u64)constants[c] > u_most) u_most = (u64)constants[c];
+        }
+        u64 s_diff = (u64)s_most - (u64)s_least;
+        u64 u_diff = u_most - u_least;
+        i64 least = s_diff <= u_diff ? s_least : (i64)u_least;
+        u64 diff = s_diff <= u_diff ? s_diff : u_diff;
+        if (diff >= max_entries) continue;
+        u64 span = diff + 1;
+        bool dense = span <= 3 * (u64)count;
         if (!dense) continue;
-        for (u32 c = 0; c + 1 < count; c++) g->switch_links[links[c]] = 1;
+
+        for (u32 k = 0; k < consumed_count; k++) g->switch_links[consumed[k]] = 1;
         g->switch_places[head] = g->switches.count;
         u32_array_push(arena, &g->switches, value);
         u32_array_push(arena, &g->switches, (u32)(u64)least);
         u32_array_push(arena, &g->switches, (u32)((u64)least >> 32));
         u32_array_push(arena, &g->switches, (u32)span);
-        u32_array_push(arena, &g->switches, next);
+        u32_array_push(arena, &g->switches, fallback);
+        u32_array_push(arena, &g->switches, head_tail_start);
         u32 first = g->switches.count;
-        for (u64 s = 0; s < span; s++) u32_array_push(arena, &g->switches, next);
+        for (u64 s = 0; s < span; s++) u32_array_push(arena, &g->switches, fallback);
         for (u32 c = count; c-- > 0;) g->switches.items[first + (u32)((u64)constants[c] - (u64)least)] = cases[c];
     }
+    scratch_end(scratch);
 }
 
 // The dispatch of a dense switch.
@@ -567,7 +929,14 @@ static void switch_emit(Generator *g, u32 place) {
     }
     if (idx == RAX) {
         x64_load_value(g, RAX, value);
-        if (least != 0) x64_register_immediate(e, 5, RAX, (i32)least);   // sub rax, least
+        if (least != 0) {
+            if (least >= (-2147483647LL - 1) && least <= 2147483647LL) {
+                x64_register_immediate(e, 5, RAX, (i32)least);           // sub rax, least
+            } else {
+                x64_move_constant(e, RCX, least);
+                x64_register_register(e, 0x29, RAX, RCX);               // sub rax, rcx
+            }
+        }
     }
     x64_register_immediate(e, 7, idx, (i32)(span - 1));                 // cmp idx, span - 1
     jump_if(g, CONDITION_ABOVE, fallback);
@@ -587,7 +956,7 @@ static void switch_emit(Generator *g, u32 place) {
     u32 table = x64_code_offset(e);
     x64_write_u32_at(x64_code_at(e, lea_at), table - (lea_at + 4));
     for (u32 s = 0; s < span; s++) {
-        patch_based(g, x64_code_offset(e), g->switches.items[place + 5 + s], table);
+        patch_based(g, x64_code_offset(e), g->switches.items[place + 6 + s], table);
         x64_emit_u32(e, 0);
     }
 }
@@ -2091,11 +2460,12 @@ static void generate_procedure(Generator *g, u32 procedure) {
             }
         }
         u32 switch_place = g->switch_places != NULL ? g->switch_places[b] : IR_NO_VALUE;
+        u32 switch_cut = switch_place != IR_NO_VALUE ? g->switches.items[switch_place + 5] : list->count;
         g->rax_value = IR_NO_VALUE;
         for (u32 k = 0; k < list->count; k++) {
             u32 v = list->items[k];
             g->following = k + 1 < list->count ? list->items[k + 1] : IR_NO_VALUE;
-            if (switch_place != IR_NO_VALUE && k + 2 >= list->count) {
+            if (k >= switch_cut) {
                 if (k + 1 == list->count) {
                     g->rax_value = IR_NO_VALUE;
                     switch_emit(g, switch_place);

@@ -808,8 +808,8 @@ static bool fold_integer(Checker *c, u32 node, Token_Kind op, Int128 x, Int128 y
     return ok;
 }
 
-// A type whose values compare with ==: the scalars, strings, and the records
-// and arrays of them. Unions do not: their bytes past the variant are free.
+// A type whose values compare with ==: the scalars, strings, records,
+// arrays, and tagged unions whose variants are comparable.
 static bool equality_type(Types *types, u32 type) {
     Type_Kind kind = (Type_Kind)types->kinds[type];
     bool result = false;
@@ -823,6 +823,10 @@ static bool equality_type(Types *types, u32 type) {
         break;
     case KIND_STRUCT:
         result = !(types->flags[type] & TYPE_FLAG_RAW_UNION);
+        for (u32 i = 0; i < types->field_counts[type] && result; i++) result = equality_type(types, types->field_types[types->field_firsts[type] + i]);
+        break;
+    case KIND_UNION:
+        result = true;
         for (u32 i = 0; i < types->field_counts[type] && result; i++) result = equality_type(types, types->field_types[types->field_firsts[type] + i]);
         break;
     default:
@@ -1004,7 +1008,7 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
         bool both_constant = left.mode == MODE_CONSTANT && right.mode == MODE_CONSTANT;
         if (comparison) {
             bool ordered = op != TOKEN_EQUAL_EQUAL && op != TOKEN_NOT_EQUAL;
-            bool union_nil = kind == KIND_UNION && (is_nil_node(c, left_node) || is_nil_node(c, right_node));
+            bool union_nil = kind == KIND_UNION && !ordered && (is_nil_node(c, left_node) || is_nil_node(c, right_node));
             // A slice against nil, as Odin: no data or no element.
             bool slice_nil = kind == KIND_SLICE && !ordered && (is_nil_node(c, left_node) || is_nil_node(c, right_node));
             bool comparable = union_nil || slice_nil || kind == KIND_INTEGER || kind == KIND_FLOAT || kind == KIND_BOOLEAN || kind == KIND_ENUM ||
@@ -1016,8 +1020,8 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
             }
             // a <= b of bit sets: a is a subset of b, as in Odin; < is a strict subset.
             bool subset = ordered && kind == KIND_BIT_SET;
-            // Records and arrays compare with == and != field by field.
-            bool aggregate = (kind == KIND_ARRAY || kind == KIND_STRUCT) && !ordered && equality_type(types, type);
+            // Records, arrays, and tagged unions compare with == and != value by value.
+            bool aggregate = (kind == KIND_ARRAY || kind == KIND_STRUCT || (kind == KIND_UNION && !union_nil)) && !ordered && equality_type(types, type);
             if (aggregate) comparable = true;
             if (!comparable) {
                 error_with_type(c, node, "this operator does not compare values of the type", type);

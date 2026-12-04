@@ -190,6 +190,7 @@ These built-in procedures and intrinsics have the semantics of Odin.
 - **`.Name` and `{...}` take their type from the other operand** of a binary operator: `x == {}`, `{} != x`, `.Write == flag`, `flags & {.Read} != {}`.
 - **A polymorphic call gives a parameter of a plain type to its argument**: `record(file, .Records, index, Record)` finds the type of `.Records` in the parameter, checked in the file of the declaration.
 - **A slice compares with `nil`**: it is nil when it has no data or no element.
+- **Tagged unions and `Maybe(T)` compare with `==` and `!=`** when every variant is comparable, comparing tags first and then the active variant without reading inactive payload bytes; comparability propagates to structs and fixed arrays containing them. Any union still compares with `nil` by tag alone.
 - **`nil` is a default value** of a slice, a pointer or a union parameter.
 - **`nil` is the zero of an enumeration and of a bit set**, as in Odin: `return nil` for an error enumeration with `None = 0`. `(^u8)(nil)` converts `nil` to each type that has it.
 - **An element of a constant array at a constant index is a constant value**: a variable of the file can start with `{ELL[0], ELL[1]}`. The base is a literal or the name of a constant literal, not the bytes of a `#run`.

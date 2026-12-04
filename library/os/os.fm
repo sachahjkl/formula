@@ -712,6 +712,247 @@ make_directory :: proc(path: string) -> bool {
 	}
 }
 
+// Removes an empty directory at path. Returns false if removal fails or the directory is not empty.
+remove_directory :: proc(path: string) -> bool {
+	if len(path) == 0 do return false
+	when USE_WINDOWS {
+		wide_path: [1024]u16
+		if !utf8_path_to_utf16(path, wide_path[:]) do return false
+		return windows.directory_remove(&wide_path[0])
+	} else when USE_LINUX {
+		c_path: [1024]u8
+		if !utf8_path_to_cstring(path, c_path[:]) do return false
+		return linux.directory_remove(&c_path[0]) == 0
+	} else {
+		return false
+	}
+}
+
+@(private)
+join_utf8_child_cstring :: proc "contextless" (parent_path: string, child_name: string, destination: []u8) -> (length: int, ok: bool) {
+	parent_bytes := transmute([]u8)parent_path
+	child_bytes := transmute([]u8)child_name
+	need_slash := len(parent_bytes) > 0 && parent_bytes[len(parent_bytes) - 1] != '/'
+	total := len(parent_bytes) + (1 if need_slash else 0) + len(child_bytes)
+	if total + 1 > len(destination) do return 0, false
+	cursor := 0
+	for index in 0 ..< len(parent_bytes) {
+		destination[cursor] = parent_bytes[index]
+		cursor += 1
+	}
+	if need_slash {
+		destination[cursor] = '/'
+		cursor += 1
+	}
+	for index in 0 ..< len(child_bytes) {
+		destination[cursor] = child_bytes[index]
+		cursor += 1
+	}
+	destination[cursor] = 0
+	return total, true
+}
+
+@(private)
+linux_remove_tree_directory :: proc(directory_path: string, depth: int) -> bool {
+	when USE_LINUX {
+		if depth > 64 do return false
+		c_path: [1024]u8
+		if !utf8_path_to_cstring(directory_path, c_path[:]) do return false
+		for {
+			descriptor := linux.file_open(&c_path[0], linux.O_RDONLY | linux.O_DIRECTORY | linux.O_CLOEXEC, 0)
+			if descriptor < 0 do return false
+			buffer: [2048]u8
+			removed_any := false
+			reopen := false
+			for {
+				count := linux.directory_read_entries(i32(descriptor), buffer[:])
+				if count == linux.EINTR do continue
+				if count < 0 {
+					_ = linux.file_close(i32(descriptor))
+					return false
+				}
+				if count == 0 do break
+				offset := 0
+				for offset < int(count) {
+					if offset + 19 > int(count) do break
+					record_length := int(buffer[offset + 16]) | (int(buffer[offset + 17]) << 8)
+					if record_length <= 19 || offset + record_length > int(count) do break
+					entry_type := buffer[offset + 18]
+					name_start := offset + 19
+					name_end := name_start
+					for name_end < offset + record_length && buffer[name_end] != 0 {
+						name_end += 1
+					}
+					raw_name := transmute(string)(buffer[name_start:name_end])
+					if raw_name != "." && raw_name != ".." {
+						child_path: [1024]u8
+						child_length, joined_ok := join_utf8_child_cstring(directory_path, raw_name, child_path[:])
+						if !joined_ok {
+							_ = linux.file_close(i32(descriptor))
+							return false
+						}
+						child_is_directory := false
+						if entry_type == linux.DT_DIR {
+							child_is_directory = true
+						} else if entry_type == linux.DT_UNKNOWN {
+							child_status: linux.File_Status
+							if linux.file_status_no_follow(&child_path[0], &child_status) == 0 {
+								child_is_directory = (child_status.mode & linux.S_IFMT) == linux.S_IFDIR
+							}
+						}
+						if child_is_directory {
+							_ = linux.file_close(i32(descriptor))
+							if !linux_remove_tree_directory(transmute(string)(child_path[:child_length]), depth + 1) {
+								return false
+							}
+							removed_any = true
+							reopen = true
+							break
+						}
+						if linux.file_unlink(&child_path[0]) != 0 {
+							_ = linux.file_close(i32(descriptor))
+							return false
+						}
+						removed_any = true
+					}
+					offset += record_length
+				}
+				if reopen do break
+			}
+			if !reopen {
+				_ = linux.file_close(i32(descriptor))
+			}
+			if !removed_any do break
+		}
+		return linux.directory_remove(&c_path[0]) == 0
+	} else {
+		return false
+	}
+}
+
+@(private)
+windows_remove_tree_directory :: proc(wide_path: []u16, path_length: int, depth: int) -> bool {
+	when USE_WINDOWS {
+		if depth > 64 || path_length <= 0 do return false
+		need_separator := wide_path[path_length - 1] != '\\' && wide_path[path_length - 1] != '/'
+		pattern_length := path_length + (1 if need_separator else 0) + 1
+		if pattern_length + 1 > 1024 do return false
+		wide_pattern: [1024]u16
+		for index in 0 ..< path_length {
+			wide_pattern[index] = wide_path[index]
+		}
+		cursor := path_length
+		if need_separator {
+			wide_pattern[cursor] = '\\'
+			cursor += 1
+		}
+		wide_pattern[cursor] = '*'
+		wide_pattern[cursor + 1] = 0
+
+		for {
+			find_data: windows.Find_Data_W
+			find_handle, found := windows.find_first_file(&wide_pattern[0], &find_data)
+			if !found {
+				if windows.last_error() == windows.ERROR_FILE_NOT_FOUND do break
+				return false
+			}
+			removed_any := false
+			reopen := false
+			for {
+				is_dot := find_data.file_name[0] == '.' && find_data.file_name[1] == 0
+				is_dot_dot := find_data.file_name[0] == '.' && find_data.file_name[1] == '.' && find_data.file_name[2] == 0
+				if !is_dot && !is_dot_dot {
+					child_wide: [1024]u16
+					for index in 0 ..< path_length {
+						child_wide[index] = wide_path[index]
+					}
+					child_cursor := path_length
+					if need_separator {
+						child_wide[child_cursor] = '\\'
+						child_cursor += 1
+					}
+					name_index := 0
+					for name_index < len(find_data.file_name) && find_data.file_name[name_index] != 0 {
+						if child_cursor + 1 >= len(child_wide) {
+							_ = windows.find_close(find_handle)
+							return false
+						}
+						child_wide[child_cursor] = find_data.file_name[name_index]
+						child_cursor += 1
+						name_index += 1
+					}
+					child_wide[child_cursor] = 0
+					is_dir := (find_data.file_attributes & windows.FILE_ATTRIBUTE_DIRECTORY) != 0
+					is_reparse := (find_data.file_attributes & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0
+					if is_dir && !is_reparse {
+						_ = windows.find_close(find_handle)
+						if !windows_remove_tree_directory(child_wide[:], child_cursor, depth + 1) {
+							return false
+						}
+						removed_any = true
+						reopen = true
+						break
+					}
+					if is_dir {
+						if !windows.directory_remove(&child_wide[0]) {
+							_ = windows.find_close(find_handle)
+							return false
+						}
+					} else {
+						if !windows.file_delete(&child_wide[0]) {
+							_ = windows.find_close(find_handle)
+							return false
+						}
+					}
+					removed_any = true
+				}
+				if !windows.find_next_file(find_handle, &find_data) do break
+			}
+			if !reopen {
+				_ = windows.find_close(find_handle)
+			}
+			if !removed_any do break
+		}
+		return windows.directory_remove(&wide_path[0])
+	} else {
+		return false
+	}
+}
+
+// Recursively removes a file or directory tree at path without spawning a shell.
+// Symbolic links are unlinked directly without descending into their targets.
+remove_tree :: proc(path: string) -> bool {
+	if len(path) == 0 do return false
+	when USE_WINDOWS {
+		wide_path: [1024]u16
+		if !utf8_path_to_utf16(path, wide_path[:]) do return false
+		attributes := windows.file_attributes(&wide_path[0])
+		if attributes == windows.INVALID_FILE_ATTRIBUTES do return false
+		if (attributes & windows.FILE_ATTRIBUTE_DIRECTORY) == 0 {
+			return windows.file_delete(&wide_path[0])
+		}
+		if (attributes & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+			return windows.directory_remove(&wide_path[0])
+		}
+		path_length := 0
+		for path_length < len(wide_path) && wide_path[path_length] != 0 {
+			path_length += 1
+		}
+		return windows_remove_tree_directory(wide_path[:], path_length, 0)
+	} else when USE_LINUX {
+		c_path: [1024]u8
+		if !utf8_path_to_cstring(path, c_path[:]) do return false
+		status: linux.File_Status
+		if linux.file_status_no_follow(&c_path[0], &status) != 0 do return false
+		if (status.mode & linux.S_IFMT) != linux.S_IFDIR {
+			return linux.file_unlink(&c_path[0]) == 0
+		}
+		return linux_remove_tree_directory(path, 0)
+	} else {
+		return false
+	}
+}
+
 // Lists directory entries at path (skipping `.` and `..`), sorted by UTF-8 name,
 // allocating entry names and the returned slice inside arena.
 list_directory :: proc(arena: ^memory.Arena, path: string) -> (entries: []Directory_Entry, ok: bool) {
