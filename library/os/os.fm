@@ -17,11 +17,13 @@ module os
 // ```
 
 import "base:compiler"
+import "base:intrinsics"
 import "base:target"
 import "formula:collections"
 import "formula:linux"
 import "formula:memory"
 import "formula:modus"
+import "formula:path"
 import "formula:sort"
 import "formula:strings"
 import "formula:temporal"
@@ -976,6 +978,201 @@ copy_file :: proc(arena: ^memory.Arena, source_path: string, destination_path: s
 	return write_entire_file(destination_path, bytes)
 }
 
+@(private)
+Linux_Env_Override :: struct {
+	key:   string,
+	value: string,
+	unset: bool,
+}
+
+@(private)
+linux_env_lock: Atomic(u32)
+
+@(private)
+linux_env_overrides: collections.Array(Linux_Env_Override)
+
+@(private)
+linux_env_lock_acquire :: proc() {
+	for {
+		_, acquired := linux_env_lock.compare_exchange(0, 1, .Acquire, .Relaxed)
+		if acquired do return
+		for linux_env_lock.load(.Relaxed) != 0 {
+			intrinsics.cpu_relax()
+		}
+	}
+}
+
+@(private)
+linux_env_lock_release :: proc() {
+	linux_env_lock.store(0, .Release)
+}
+
+@(private)
+env_key_valid :: proc "contextless" (key: string) -> bool {
+	bytes := transmute([]u8)key
+	if len(bytes) == 0 do return false
+	for ch in bytes {
+		if ch == '=' || ch == 0 do return false
+	}
+	return true
+}
+
+@(private)
+env_value_valid :: proc "contextless" (value: string) -> bool {
+	bytes := transmute([]u8)value
+	for ch in bytes {
+		if ch == 0 do return false
+	}
+	return true
+}
+
+@(private)
+format_env_pair_alloc :: proc(allocator: Allocator, key: string, value: string) -> (pair: string, ok: bool) {
+	total := len(key) + 1 + len(value)
+	buffer, allocated := memory.allocator_allocate_bytes_non_zeroed(allocator, total, 1)
+	if !allocated do return "", false
+	_ = memory.bytes_copy(buffer[:len(key)], transmute([]u8)key)
+	buffer[len(key)] = '='
+	if len(value) > 0 {
+		_ = memory.bytes_copy(buffer[len(key) + 1:], transmute([]u8)value)
+	}
+	return transmute(string)buffer, true
+}
+
+@(private)
+linux_env_lookup_override :: proc(arena: ^memory.Arena, name: string) -> (value: string, found: bool, handled: bool) {
+	linux_env_lock_acquire()
+	defer linux_env_lock_release()
+	entries := collections.array_alloc_slice(&linux_env_overrides)
+	for entry in entries {
+		if entry.key == name {
+			if entry.unset do return "", false, true
+			cloned, cloned_ok := memory.arena_clone_string(arena, entry.value)
+			if !cloned_ok do return "", false, true
+			return cloned, true, true
+		}
+	}
+	return "", false, false
+}
+
+// Sets environment variable key to value in the current process.
+// Rejects empty keys, keys containing '=' or NUL, and values containing NUL.
+set_env :: proc(key: string, value: string) -> bool {
+	if !env_key_valid(key) || !env_value_valid(value) do return false
+	when USE_WINDOWS {
+		stack_buf: [8192]u8
+		heap_buf: []u8
+		backing := stack_buf[:]
+		needed := (len(key) + len(value) + 8) * 4
+		if needed > len(stack_buf) {
+			alloc_buf, alloc_ok := memory_allocate(needed)
+			if !alloc_ok do return false
+			heap_buf = alloc_buf
+			backing = heap_buf
+		}
+		defer {
+			if len(heap_buf) > 0 do _ = memory_free(heap_buf)
+		}
+		arena := memory.arena_make(backing)
+		wide_key, key_ok := utf8_to_utf16_alloc(&arena, key, false)
+		if !key_ok || len(wide_key) == 0 do return false
+		wide_val, val_ok := utf8_to_utf16_alloc(&arena, value, false)
+		if !val_ok || len(wide_val) == 0 do return false
+		return windows.environment_variable_set_utf16(raw_data(wide_key), raw_data(wide_val))
+	} else when USE_LINUX {
+		alloc := heap_allocator()
+		linux_env_lock_acquire()
+		defer linux_env_lock_release()
+		if linux_env_overrides.allocator.procedure == nil {
+			linux_env_overrides.allocator = alloc
+		}
+		entries := collections.array_alloc_slice(&linux_env_overrides)
+		for index in 0 ..< len(entries) {
+			if entries[index].key == key {
+				cloned_val, val_ok := strings.clone(alloc, value)
+				if !val_ok do return false
+				memory.allocator_free_string(alloc, entries[index].value)
+				entries[index].value = cloned_val
+				entries[index].unset = false
+				return true
+			}
+		}
+		cloned_key, key_ok := strings.clone(alloc, key)
+		if !key_ok do return false
+		cloned_val, val_ok := strings.clone(alloc, value)
+		if !val_ok {
+			memory.allocator_free_string(alloc, cloned_key)
+			return false
+		}
+		if !collections.array_alloc_append(&linux_env_overrides, Linux_Env_Override{
+			key   = cloned_key,
+			value = cloned_val,
+			unset = false,
+		}) {
+			memory.allocator_free_string(alloc, cloned_key)
+			memory.allocator_free_string(alloc, cloned_val)
+			return false
+		}
+		return true
+	} else {
+		return false
+	}
+}
+
+// Removes environment variable key from the current process.
+// Rejects empty keys or keys containing '=' or NUL.
+unset_env :: proc(key: string) -> bool {
+	if !env_key_valid(key) do return false
+	when USE_WINDOWS {
+		stack_buf: [4096]u8
+		heap_buf: []u8
+		backing := stack_buf[:]
+		needed := (len(key) + 8) * 4
+		if needed > len(stack_buf) {
+			alloc_buf, alloc_ok := memory_allocate(needed)
+			if !alloc_ok do return false
+			heap_buf = alloc_buf
+			backing = heap_buf
+		}
+		defer {
+			if len(heap_buf) > 0 do _ = memory_free(heap_buf)
+		}
+		arena := memory.arena_make(backing)
+		wide_key, key_ok := utf8_to_utf16_alloc(&arena, key, false)
+		if !key_ok || len(wide_key) == 0 do return false
+		return windows.environment_variable_set_utf16(raw_data(wide_key), nil)
+	} else when USE_LINUX {
+		alloc := heap_allocator()
+		linux_env_lock_acquire()
+		defer linux_env_lock_release()
+		if linux_env_overrides.allocator.procedure == nil {
+			linux_env_overrides.allocator = alloc
+		}
+		entries := collections.array_alloc_slice(&linux_env_overrides)
+		for index in 0 ..< len(entries) {
+			if entries[index].key == key {
+				memory.allocator_free_string(alloc, entries[index].value)
+				entries[index].value = ""
+				entries[index].unset = true
+				return true
+			}
+		}
+		cloned_key, key_ok := strings.clone(alloc, key)
+		if !key_ok do return false
+		if !collections.array_alloc_append(&linux_env_overrides, Linux_Env_Override{
+			key   = cloned_key,
+			value = "",
+			unset = true,
+		}) {
+			memory.allocator_free_string(alloc, cloned_key)
+			return false
+		}
+		return true
+	} else {
+		return false
+	}
+}
+
 // Looks up environment variable name and returns its value allocated in arena.
 environment_get :: proc(arena: ^memory.Arena, name: string) -> (value: string, found: bool) {
 	if arena == nil || len(name) == 0 do return "", false
@@ -995,6 +1192,9 @@ environment_get :: proc(arena: ^memory.Arena, name: string) -> (value: string, f
 		if !decoded_ok do return "", false
 		return decoded, true
 	} else when USE_LINUX {
+		if ov_value, ov_found, ov_handled := linux_env_lookup_override(arena, name); ov_handled {
+			return ov_value, ov_found
+		}
 		raw, read_ok := linux_read_streaming_file(arena, "/proc/self/environ")
 		if !read_ok || len(raw) == 0 do return "", false
 		start := 0
@@ -1051,7 +1251,6 @@ environ_list :: proc(allocator: Allocator) -> (entries: []string, ok: bool) {
 		_ = linux.file_close(i32(descriptor))
 
 		raw_bytes := collections.array_alloc_slice(&raw)
-		if len(raw_bytes) == 0 do return nil, true
 
 		list := collections.array_alloc_make(allocator, string, 32)
 		defer collections.array_alloc_destroy(&list)
@@ -1077,6 +1276,43 @@ environ_list :: proc(allocator: Allocator) -> (entries: []string, ok: bool) {
 				if clone_ok do memory.allocator_free_string(allocator, cloned)
 				failed = true
 			}
+		}
+
+		if !failed {
+			linux_env_lock_acquire()
+			overrides := collections.array_alloc_slice(&linux_env_overrides)
+			for ov in overrides {
+				existing_idx := -1
+				cur_items := collections.array_alloc_slice(&list)
+				for idx in 0 ..< len(cur_items) {
+					item := cur_items[idx]
+					if len(item) > len(ov.key) && strings.has_prefix(item, ov.key) && item[len(ov.key)] == '=' {
+						existing_idx = idx
+						break
+					}
+				}
+				if ov.unset {
+					if existing_idx >= 0 {
+						memory.allocator_free_string(allocator, cur_items[existing_idx])
+						_ = collections.array_alloc_ordered_remove(&list, existing_idx)
+					}
+				} else {
+					pair, pair_ok := format_env_pair_alloc(allocator, ov.key, ov.value)
+					if !pair_ok {
+						failed = true
+						break
+					}
+					if existing_idx >= 0 {
+						memory.allocator_free_string(allocator, cur_items[existing_idx])
+						cur_items[existing_idx] = pair
+					} else if !collections.array_alloc_append(&list, pair) {
+						memory.allocator_free_string(allocator, pair)
+						failed = true
+						break
+					}
+				}
+			}
+			linux_env_lock_release()
 		}
 
 		items := collections.array_alloc_slice(&list)
@@ -1140,6 +1376,42 @@ current_working_directory :: proc(arena: ^memory.Arena) -> (directory: string, o
 	} else {
 		return "", false
 	}
+}
+
+// Resolves target_path to a cleaned absolute path allocated with allocator.
+// If target_path is already absolute, it is normalized and cloned; otherwise it
+// is joined with the current working directory and cleaned via `formula:path`.
+path_abs :: proc(allocator: Allocator, target_path: string) -> (result: string, ok: bool) {
+	if allocator.procedure == nil do return "", false
+	stack_scratch: [16384]u8
+	heap_scratch: []u8
+	scratch_bytes := stack_scratch[:]
+	if len(target_path) > 4096 {
+		needed := len(target_path) * 3 + 8192
+		allocated_scratch, alloc_ok := memory.allocator_allocate_bytes_non_zeroed(allocator, needed, 8)
+		if !alloc_ok do return "", false
+		heap_scratch = allocated_scratch
+		scratch_bytes = heap_scratch
+	}
+	defer {
+		if len(heap_scratch) > 0 {
+			memory.allocator_free_bytes(allocator, heap_scratch)
+		}
+	}
+
+	arena := memory.arena_make(scratch_bytes)
+	if path.is_absolute(target_path) {
+		cleaned, clean_ok := path.normalize(&arena, target_path)
+		if !clean_ok do return "", false
+		return strings.clone(allocator, cleaned)
+	}
+	cwd, cwd_ok := current_working_directory(&arena)
+	if !cwd_ok || len(cwd) == 0 do return "", false
+	joined, join_ok := path.join(&arena, cwd, target_path)
+	if !join_ok do return "", false
+	cleaned, clean_ok := path.normalize(&arena, joined)
+	if !clean_ok do return "", false
+	return strings.clone(allocator, cleaned)
 }
 
 // Returns the number of logical processors available to the current process,
@@ -1732,6 +2004,61 @@ linux_prepare_exec :: proc(
 				}
 			}
 		}
+
+		// Apply process-local set_env / unset_env overrides before extra_environment.
+		linux_env_lock_acquire()
+		proc_overrides := collections.array_alloc_slice(&linux_env_overrides)
+		ov_failed := false
+		for ov in proc_overrides {
+			text_slice := collections.array_slice(&env_texts)
+			ptr_slice := collections.array_slice(&env_ptrs)
+			found_idx := -1
+			for index in 0 ..< len(text_slice) {
+				existing := text_slice[index]
+				if len(existing) > len(ov.key) && strings.has_prefix(existing, ov.key) && existing[len(ov.key)] == '=' {
+					found_idx = index
+					break
+				}
+			}
+			if ov.unset {
+				if found_idx >= 0 {
+					last := env_texts.count - 1
+					for shift in found_idx ..< last {
+						env_texts.data[shift] = env_texts.data[shift + 1]
+						env_ptrs.data[shift] = env_ptrs.data[shift + 1]
+					}
+					env_texts.count = last
+					env_ptrs.count = last
+				}
+				if ov.key == "PATH" do path_env = ""
+			} else {
+				pair_buf, pair_ok := memory.arena_allocate_bytes_uninitialized(arena, len(ov.key) + 1 + len(ov.value) + 1, 1)
+				if !pair_ok {
+					ov_failed = true
+					break
+				}
+				_ = memory.bytes_copy(pair_buf[:len(ov.key)], transmute([]u8)ov.key)
+				pair_buf[len(ov.key)] = '='
+				if len(ov.value) > 0 {
+					_ = memory.bytes_copy(pair_buf[len(ov.key) + 1 : len(ov.key) + 1 + len(ov.value)], transmute([]u8)ov.value)
+				}
+				pair_buf[len(ov.key) + 1 + len(ov.value)] = 0
+				pair_str := transmute(string)(pair_buf[:len(ov.key) + 1 + len(ov.value)])
+				pair_cstr := raw_data(pair_buf)
+				if found_idx >= 0 {
+					text_slice[found_idx] = pair_str
+					ptr_slice[found_idx] = pair_cstr
+				} else {
+					if !collections.array_append(&env_texts, pair_str) || !collections.array_append(&env_ptrs, pair_cstr) {
+						ov_failed = true
+						break
+					}
+				}
+				if ov.key == "PATH" do path_env = pair_str[5:]
+			}
+		}
+		linux_env_lock_release()
+		if ov_failed do return nil, nil, nil, nil, false
 
 		// Apply extra_environment additions and overrides.
 		for override in options.extra_environment {
