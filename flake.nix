@@ -18,39 +18,6 @@
     # modus (src/md/infrastructure/bootstrap.md, "The pin of modus").
     inherit (import ./nix/pins_reader.nix {} ./pins.lex) modus;
 
-    # The Odin fork of modus at the commit that modus pins: the translator
-    # parses modus with its core:odin/parser, which knows the syntax of the
-    # fork (asm(), the target of modus). LLVM 18 of Nixpkgs is enough here:
-    # the patch of modus fixes an order of LLVM that only the optimiser of a
-    # modus build reaches.
-    odinRelease = "dev-2026-11a";
-    odin = pkgs.odin.overrideAttrs (_: {
-      version = odinRelease;
-      src = pkgs.fetchFromGitHub {
-        owner = "sachahjkl";
-        repo = "Odin";
-        rev = "746fb85303f7740eb4116af35a994712043fc0e1";
-        hash = "sha256-3a7GUKh1796AXH+Aw/VZg+CCZ1IflJW75VFe/LnyqS8=";
-      };
-      patches = [];
-      postPatch = "patchShebangs --build build_odin.sh";
-      # The compiler and its base and core libraries only: no vendor library.
-      # Odin links through ODIN_CLANG_PATH, not through a clang in PATH: a
-      # program that odin run starts inherits the PATH of odin, and the project
-      # tool must find the plain clang and the GNU as and ld of the dev shell.
-      installPhase = ''
-        runHook preInstall
-        mkdir -p $out/bin $out/share
-        cp odin $out/bin/odin
-        cp -r base core $out/share
-        wrapProgram $out/bin/odin \
-          --prefix PATH : ${pkgs.lib.makeBinPath (with pkgs.llvmPackages_18; [llvm lld])} \
-          --set-default ODIN_CLANG_PATH ${pkgs.llvmPackages_18.clang}/bin/clang \
-          --set-default ODIN_ROOT $out/share
-        runHook postInstall
-      '';
-    });
-
     # The chibicc of modus for the host, the C compiler that the bootstrap
     # chain of modus uses before formula (src/md/infrastructure/bootstrap.md):
     # modus builds it, with the patches that it chooses.
@@ -153,8 +120,8 @@
       # rustc builds the Rust programs of the command bench; it links with
       # the cc of the shell. perf and taskset count the user cycles of
       # bench --cycles on one processor.
-      packages = preCommitCheck.enabledPackages ++ [odin pkgs.raylib pkgs.rustc pkgs.perf pkgs.util-linux] ++ compilerBuildTools;
-      # The source of modus that the command translate converts.
+      packages = preCommitCheck.enabledPackages ++ [pkgs.raylib pkgs.rustc pkgs.perf pkgs.util-linux] ++ compilerBuildTools;
+      # The native Formula source of modus for integration tests and examples.
       MODUS_SOURCE = modus;
       # Library directory of the pinned Raylib 5.5 shared object for examples/raylib.
       RAYLIB_LIB = "${pkgs.raylib}/lib";
@@ -185,11 +152,6 @@
           exit 1
         fi
         touch $out
-      '';
-      # The translator builds with the Odin of modus.
-      translate = pkgs.runCommand "formula-translate" {nativeBuildInputs = [odin];} ''
-        export HOME=$TMPDIR
-        odin build ${./tools/translate} -out:$out -vet -strict-style
       '';
       # The pure-Formula project tool (zero Odin) checks the changelog fragments
       # and the roadmap, builds the compiler with clang and chibicc, and runs

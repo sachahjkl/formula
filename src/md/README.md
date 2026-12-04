@@ -12,7 +12,7 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 
 - **Debug mode**: goal 1,000,000 lines per second, floor 300,000, on a Xeon E-2388G with 16 threads ([infrastructure/speed_budget.md](infrastructure/speed_budget.md)).
 - **Release mode**: goal 300,000 lines per second, with code at most 1.5 times the time of LLVM on the measure runs of modus.
-- **The first user**: the `src` of modus, 606,617 lines of Odin, converted by a translator. The tools of modus import `core:` and are not converted mechanically ([infrastructure/translator.md](infrastructure/translator.md), "The scope").
+- **The first user**: the `src` of modus, originally 606,617 lines of Odin converted by the now-retired translator and now 100% native Formula ([infrastructure/translator.md](infrastructure/translator.md), "Retirement").
 
 ## The important subtleties
 
@@ -43,7 +43,7 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 - [infrastructure/state_machines.md](infrastructure/state_machines.md): the tables of transitions of the unit, the workspace, the wave, the windows of modification, a run of the interpreter and the arenas
 - [infrastructure/speed_budget.md](infrastructure/speed_budget.md): the machine, the targets of the debug and release modes, the budget of each phase and the measures
 - [infrastructure/outputs.md](infrastructure/outputs.md): the compiler writes no format; the writer of modus, the ELF wrapper of a module on Linux, the EFI application of the boot program, the in-memory runner of the tests
-- [infrastructure/translator.md](infrastructure/translator.md): the translator from the Odin of modus, its rules, and what needs a person
+- [infrastructure/translator.md](infrastructure/translator.md): historical design and counts of the retired Odin-to-Formula translator for modus, and the native Formula staging transition
 - [infrastructure/benchmarks.md](infrastructure/benchmarks.md): the benchmarks against C, Rust and Odin: their purpose, what each program stresses, the method (wall time or user cycles) and the two columns of formula
 - [infrastructure/fuzzing.md](infrastructure/fuzzing.md): deterministic crash fuzzing (ASan+UBSan) and differential optimizer/backend fuzzing (`debug == release == #run == chibicc`)
 - [infrastructure/bootstrap.md](infrastructure/bootstrap.md): the C11 cold-start bootstrap seed in `bootstrap/`, why chibicc compiles it, and the checks of the chain

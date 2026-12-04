@@ -1,4 +1,8 @@
-# The translator from the Odin of modus
+# The translator from the Odin of modus (retired)
+
+## Retirement
+
+Modus completed its switch to 100% native `.fm` sources in commit `e65c59be88a71bd4d16db7741668796a3b4d858a` (zero `.odin` files in `MODUS_SOURCE/src/` and `tools/`). `tools/translate/main.odin`, the `sachahjkl/Odin` compiler pin in `flake.nix`, and the `translate` subcommand of `tools/formula_fm` are retired and removed. `formula_fm modus_stage` and `formula_fm modus_tests` read native `.fm` sources directly from `MODUS_SOURCE/src/` with zero translation and zero Odin dependency. The sections below record the historical rules and measurements that drove the Formula language design.
 
 ## Purpose
 
@@ -26,7 +30,7 @@ The switch of modus needs `src` and its tests. The tool is a program of the host
 
 ## The chosen form
 
-- **An Odin program** in `tools/translate` of this repository, built with the Odin compiler of modus. It reads each file with `core:odin/parser` of the same release of Odin, and prints formula from the tree. Reason: the parser of the source language is the parser of its compiler; a second parser of Odin in C is code to keep that disappears at the switch.
+- **An Odin program** (formerly `tools/translate`, now retired after the switch) built with the Odin compiler of modus. It read each file with `core:odin/parser` of the same release of Odin, and printed formula from the tree. Reason: the parser of the source language is the parser of its compiler; a second parser of Odin in C is code to keep that disappears at the switch.
 - **It keeps the comments** by their offsets in the tree.
 - **It writes a report**: for each construct, the count of uses and of files, and for each refusal, its place. The report came first: its counts decided the parts of the language ("The counts of `src` and what they decide"). Then it is a measure of each layer ([../../../ROADMAP.md](../../../ROADMAP.md)).
 

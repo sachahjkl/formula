@@ -19,11 +19,12 @@ Then run `./build/formula_fm <command>`:
 - `check`: checks the format of `CHANGELOG.md`, the fragments in `changelog.d/`, and `ROADMAP.md`.
 - `build [--release] [--clang|--chibicc]`: builds the C11 bootstrap seed (`bootstrap/`) with clang into `build/clang/formula` and with chibicc into `build/chibicc/formula`. `--release` builds the clang compiler with `-O2`.
 - `selfhost_test`: builds the pure-Formula compiler (`src/`) from stage0 through verified debug (`stage2 == stage3`) and `--release` (`stage3_release == stage4_release`) fixed points, PE32+, Modus v9 `.module`, `formula_fm_stage2`, and the full `tests/*.fm` suite.
-- `test [--release]`: builds, runs the tests of each compiler, checks byte-for-byte determinism across compilers/threads/release for each `tests/*.fm`, runs examples, self-hosting, Raylib, Modus integration tests (when `MODUS_SOURCE` and a translator are available), and docs/site checks.
+- `test [--release]`: builds, runs the tests of each compiler, checks byte-for-byte determinism across compilers/threads/release for each `tests/*.fm`, runs examples, self-hosting, Raylib, Modus integration tests (when `MODUS_SOURCE` is available), and docs/site checks.
 - `sanitize`: opt-in on Linux, in the dev shell (`nix develop`): builds the C11 bootstrap compiler with `-DFORMULA_SANITIZE` (ASan + UBSan through `BENCHMARK_CC` and `bootstrap/system_sanitize_linux.c`) into `build/fm-sanitize/formula`, then runs tests, multi-threaded schedules, and doc commands under sanitizers.
 - `fuzz [--count N] [--seed S] [--sanitize]`: runs the deterministic crash fuzzer and differential optimizer/backend fuzzer (`debug == release == #run == chibicc`).
 - `measure`: generates a 1,000,000-line corpus (`build/corpus.fm`) and times every phase of the `-O2` compiler.
-- `translate`: converts the source of modus that `MODUS_SOURCE` names into `build/modus` (via `FORMULA_TRANSLATE` or `tools/translate`).
+- `modus_stage`: stages the native Formula source of modus that `MODUS_SOURCE` names into `build/modus` (non-test view).
+- `modus_tests`: runs 16 freestanding native Modus `@(test)` suites from `MODUS_SOURCE` across clang debug, chibicc debug, and clang `--release`.
 - `efi-run`: opt-in, in the dev shell `nix develop .#efi`: runs `examples/efi_hello` and the boot program of modus (`examples/modus_boot`) in QEMU with OVMF firmware, with no window. `test` does not run it.
 
 ## Language of the work
