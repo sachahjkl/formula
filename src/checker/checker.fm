@@ -1782,19 +1782,59 @@ eval_insert_source :: proc(p: ^Program, bc: ^Body_Checker, file_index: u32, expr
 	return "", 0, false
 }
 
+Struct_Field_Buffer :: struct {
+	inline_files: [128]u32,
+	inline_nodes: [128]u32,
+	inline_types: [128]u32,
+	files:        []u32,
+	nodes:        []u32,
+	types:        []u32,
+	count:        int,
+}
+
+struct_field_buffer_init :: proc(buf: ^Struct_Field_Buffer) {
+	buf.files = buf.inline_files[:]
+	buf.nodes = buf.inline_nodes[:]
+	buf.types = buf.inline_types[:]
+	buf.count = 0
+}
+
+struct_field_buffer_push :: proc(p: ^Program, buf: ^Struct_Field_Buffer, fi: u32, node: u32, tid: u32) {
+	if buf.count >= len(buf.nodes) {
+		new_cap := len(buf.nodes) * 2
+		if new_cap < 256 do new_cap = 256
+		bf, ok1 := memory.arena_allocate_bytes(p.arena, new_cap * size_of(u32), align_of(u32))
+		bn, ok2 := memory.arena_allocate_bytes(p.arena, new_cap * size_of(u32), align_of(u32))
+		bt, ok3 := memory.arena_allocate_bytes(p.arena, new_cap * size_of(u32), align_of(u32))
+		if !ok1 || !ok2 || !ok3 do return
+		nf := ([^]u32)(raw_data(bf))[:new_cap]
+		nn := ([^]u32)(raw_data(bn))[:new_cap]
+		nt := ([^]u32)(raw_data(bt))[:new_cap]
+		for i in 0 ..< buf.count {
+			nf[i] = buf.files[i]
+			nn[i] = buf.nodes[i]
+			nt[i] = buf.types[i]
+		}
+		buf.files = nf
+		buf.nodes = nn
+		buf.types = nt
+	}
+	buf.files[buf.count] = fi
+	buf.nodes[buf.count] = node
+	buf.types[buf.count] = tid
+	buf.count += 1
+}
+
 // Collects struct fields recursively, expanding any `#insert` directives inside `struct { ... }`.
 collect_struct_fields :: proc(
 	p:          ^Program,
 	fi:         u32,
 	field_list: u32,
-	temp_files: []u32,
-	temp_nodes: []u32,
-	temp_types: []u32,
-	count:      ^int,
+	buf:        ^Struct_Field_Buffer,
 ) {
 	f := &p.files[fi]
 	cur := field_list
-	for cur != parser.NO_NODE && count^ < len(temp_nodes) {
+	for cur != parser.NO_NODE {
 		fn := f.ast.nodes[cur]
 		if fn.kind == .Decl_Insert {
 			if p.insert_depth >= INSERT_MAX_DEPTH {
@@ -1819,7 +1859,7 @@ collect_struct_fields :: proc(
 				return
 			}
 			p.insert_depth += 1
-			collect_struct_fields(p, gen_fi, ast.nodes[ast.root].a, temp_files, temp_nodes, temp_types, count)
+			collect_struct_fields(p, gen_fi, ast.nodes[ast.root].a, buf)
 			p.insert_depth -= 1
 			cur = fn.next
 			continue
@@ -1829,10 +1869,7 @@ collect_struct_fields :: proc(
 		if type_contains_scope(p, ft) {
 			program_error(p, fi, fn.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
 		}
-		temp_files[count^] = fi
-		temp_nodes[count^] = cur
-		temp_types[count^] = ft
-		count^ += 1
+		struct_field_buffer_push(p, buf, fi, cur, ft)
 		cur = fn.next
 	}
 }
@@ -1983,11 +2020,13 @@ resolve_anon_struct :: proc(p: ^Program, file_index: u32, node: u32) -> u32 {
 		av, aok := eval_const_int(p, file_index, n.b)
 		if aok && av > 0 do explicit_align = u32(av)
 	}
-	temp_files: [128]u32
-	temp_nodes: [128]u32
-	temp_types: [128]u32
-	count := 0
-	collect_struct_fields(p, file_index, n.a, temp_files[:], temp_nodes[:], temp_types[:], &count)
+	sbuf: Struct_Field_Buffer
+	struct_field_buffer_init(&sbuf)
+	collect_struct_fields(p, file_index, n.a, &sbuf)
+	temp_files := sbuf.files
+	temp_nodes := sbuf.nodes
+	temp_types := sbuf.types
+	count := sbuf.count
 
 	// Structural deduplication for anonymous structs (exact names, types, order, flags, using, align).
 	for i := TYPE_FIRST_USER; i < p.type_count; i += 1 {
@@ -3069,12 +3108,14 @@ ensure_type_layout :: proc(p: ^Program, tid: u32) {
 			av, aok := eval_const_int(p, fi, dn.c)
 			if aok && av > 0 do explicit_align = u32(av)
 		}
-		// Collect fields into temporary arrays first (expanding any `#insert` field directives).
-		temp_files: [128]u32
-		temp_nodes: [128]u32
-		temp_types: [128]u32
-		count := 0
-		collect_struct_fields(p, fi, dn.a, temp_files[:], temp_nodes[:], temp_types[:], &count)
+		// Collect fields into a growable buffer first (expanding any `#insert` field directives).
+		sbuf: Struct_Field_Buffer
+		struct_field_buffer_init(&sbuf)
+		collect_struct_fields(p, fi, dn.a, &sbuf)
+		temp_files := sbuf.files
+		temp_nodes := sbuf.nodes
+		temp_types := sbuf.types
+		count := sbuf.count
 		first_field := p.field_count
 		offset := u32(0)
 		max_align := u32(1)
@@ -10724,57 +10765,213 @@ register_file_decls :: proc(p: ^Program, mi: u32, fi: u32) {
 	register_decl_list(p, mi, fi, f.ast.nodes[f.ast.root].a)
 }
 
-expand_decl_when_list :: proc(p: ^Program, mi: u32, fi: u32, head: u32) {
+expand_decl_when_list :: proc(p: ^Program, mi: u32, fi: u32, head: u32, allow_defer: bool) -> bool {
 	f := &p.files[fi]
+	changed := false
 	cur := head
 	for cur != parser.NO_NODE {
 		cn := f.ast.nodes[cur]
-		if cn.kind == .Decl_When && f.node_symbols[cur] == 0 {
-			expand_decl_when_node(p, mi, fi, cur)
-		} else if cn.kind == .Decl_Insert && f.node_symbols[cur] == 0 {
+		if cn.kind == .Decl_When {
+			if expand_decl_when_node(p, mi, fi, cur, allow_defer) {
+				changed = true
+			}
+		}
+		cur = cn.next
+	}
+	return changed
+}
+
+expand_decl_when_node :: proc(p: ^Program, mi: u32, fi: u32, node: u32, allow_defer: bool) -> bool {
+	f := &p.files[fi]
+	n := f.ast.nodes[node]
+	if n.kind != .Decl_When do return false
+	if f.node_symbols[node] == 1 {
+		return expand_decl_when_list(p, mi, fi, n.b, allow_defer)
+	}
+	if f.node_symbols[node] == 2 {
+		if n.c == parser.NO_NODE do return false
+		if f.ast.nodes[n.c].kind == .Decl_When {
+			return expand_decl_when_node(p, mi, fi, n.c, allow_defer)
+		}
+		return expand_decl_when_list(p, mi, fi, n.c, allow_defer)
+	}
+	cv := i64(0)
+	cok := false
+	if allow_defer {
+		saved_sup := p.suppress_errors
+		prev_errs := p.error_count
+		p.suppress_errors = true
+		cv, cok = eval_const_int(p, fi, n.a)
+		p.suppress_errors = saved_sup
+		if !cok || p.error_count != prev_errs {
+			p.error_count = prev_errs
+			return false
+		}
+	} else {
+		cv, cok = eval_const_int(p, fi, n.a)
+		if !cok {
+			program_error(p, fi, n.token, "top-level when condition must be a compile-time constant boolean")
+			return false
+		}
+	}
+	if cv != 0 {
+		f.node_symbols[node] = 1
+		register_decl_list(p, mi, fi, n.b)
+		_ = expand_decl_when_list(p, mi, fi, n.b, allow_defer)
+	} else {
+		f.node_symbols[node] = 2
+		if n.c != parser.NO_NODE {
+			if f.ast.nodes[n.c].kind == .Decl_When {
+				_ = expand_decl_when_node(p, mi, fi, n.c, allow_defer)
+			} else {
+				register_decl_list(p, mi, fi, n.c)
+				_ = expand_decl_when_list(p, mi, fi, n.c, allow_defer)
+			}
+		}
+	}
+	return true
+}
+
+expand_decl_wave_list :: proc(p: ^Program, mi: u32, fi: u32, head: u32) -> bool {
+	f := &p.files[fi]
+	expanded_any := false
+	cur := head
+	for cur != parser.NO_NODE {
+		n := f.ast.nodes[cur]
+		if n.kind == .Decl_When {
+			if f.node_symbols[cur] == 0 {
+				if expand_decl_when_node(p, mi, fi, cur, false) {
+					expanded_any = true
+				}
+			}
+			if f.node_symbols[cur] == 1 {
+				if expand_decl_wave_list(p, mi, fi, n.b) {
+					expanded_any = true
+				}
+			} else if f.node_symbols[cur] == 2 && n.c != parser.NO_NODE {
+				if f.ast.nodes[n.c].kind == .Decl_When {
+					if expand_decl_wave_list(p, mi, fi, n.c) {
+						expanded_any = true
+					}
+				} else if expand_decl_wave_list(p, mi, fi, n.c) {
+					expanded_any = true
+				}
+			}
+		} else if n.kind == .Decl_Insert && f.node_symbols[cur] == 0 {
 			f.node_symbols[cur] = 1
-			src_text, orig_file, iok := eval_insert_source(p, nil, fi, cn.a, cn.token)
+			expanded_any = true
+			src_text, orig_file, iok := eval_insert_source(p, nil, fi, n.a, n.token)
 			if iok {
 				toks, lok := lexer.tokenize(p.arena, src_text)
-				if lok {
+				if !lok {
+					program_error(p, fi, n.token, "#insert lexical error")
+				} else {
 					ast, pok := parser.parse_decls_fragment(p.arena, src_text, toks)
-					if pok {
+					if !pok {
+						program_error(p, fi, n.token, ast.error_text)
+					} else {
 						gen_fi, gok := make_generated_file(p, mi, orig_file, ast)
-						if gok {
+						if !gok {
+							program_error(p, fi, n.token, "file table exhausted during #insert")
+						} else {
 							f.node_symbols[cur] = gen_fi + 1
 							register_file_decls(p, mi, gen_fi)
+							_ = expand_decl_when_list(p, mi, gen_fi, p.files[gen_fi].ast.nodes[p.files[gen_fi].ast.root].a, true)
 						}
 					}
 				}
 			}
 		}
-		cur = cn.next
+		cur = n.next
+	}
+	return expanded_any
+}
+
+check_unexpanded_inserts_in_list :: proc(p: ^Program, fi: u32, head: u32) {
+	f := &p.files[fi]
+	decl := head
+	for decl != parser.NO_NODE {
+		n := f.ast.nodes[decl]
+		if n.kind == .Decl_Insert && f.node_symbols[decl] == 0 {
+			program_error(p, fi, n.token, "#insert exceeded maximum recursion depth")
+		} else if n.kind == .Decl_When {
+			if f.node_symbols[decl] == 1 {
+				check_unexpanded_inserts_in_list(p, fi, n.b)
+			} else if f.node_symbols[decl] == 2 && n.c != parser.NO_NODE {
+				check_unexpanded_inserts_in_list(p, fi, n.c)
+			}
+		}
+		decl = n.next
 	}
 }
 
-expand_decl_when_node :: proc(p: ^Program, mi: u32, fi: u32, node: u32) {
+check_assert_decls_in_list :: proc(p: ^Program, fi: u32, head: u32) {
 	f := &p.files[fi]
-	n := f.ast.nodes[node]
-	if n.kind != .Decl_When do return
-	cv, cok := eval_const_int(p, fi, n.a)
-	if !cok {
-		program_error(p, fi, n.token, "top-level when condition must be a compile-time constant boolean")
-		return
-	}
-	if cv != 0 {
-		f.node_symbols[node] = 1
-		register_decl_list(p, mi, fi, n.b)
-		expand_decl_when_list(p, mi, fi, n.b)
-	} else {
-		f.node_symbols[node] = 2
-		if n.c != parser.NO_NODE {
-			if f.ast.nodes[n.c].kind == .Decl_When {
-				expand_decl_when_node(p, mi, fi, n.c)
-			} else {
-				register_decl_list(p, mi, fi, n.c)
-				expand_decl_when_list(p, mi, fi, n.c)
+	decl := head
+	for decl != parser.NO_NODE {
+		n := f.ast.nodes[decl]
+		if n.kind == .Decl_Assert {
+			prev_errs := p.error_count
+			v, ok := eval_const_int(p, fi, n.a)
+			if !ok && p.error_count == prev_errs {
+				cid, _, rok := eval_comptime_run(p, fi, n.a, TYPE_BOOL)
+				if rok {
+					v = p.ct_values[cid].int_val
+					ok = true
+				}
+			}
+			if (!ok || v == 0) && p.error_count == prev_errs {
+				program_error(p, fi, n.token, "#assert condition failed")
+			}
+		} else if n.kind == .Decl_When {
+			if f.node_symbols[decl] == 1 {
+				check_assert_decls_in_list(p, fi, n.b)
+			} else if f.node_symbols[decl] == 2 && n.c != parser.NO_NODE {
+				check_assert_decls_in_list(p, fi, n.c)
 			}
 		}
+		decl = n.next
+	}
+}
+
+run_top_level_runs_in_list :: proc(p: ^Program, fi: u32, head: u32) {
+	f := &p.files[fi]
+	decl := head
+	for decl != parser.NO_NODE {
+		n := f.ast.nodes[decl]
+		if n.kind == .Decl_Run {
+			_, _, _ = eval_comptime_run(p, fi, n.a, TYPE_VOID)
+		} else if n.kind == .Decl_When {
+			if f.node_symbols[decl] == 1 {
+				run_top_level_runs_in_list(p, fi, n.b)
+			} else if f.node_symbols[decl] == 2 && n.c != parser.NO_NODE {
+				run_top_level_runs_in_list(p, fi, n.c)
+			}
+		}
+		decl = n.next
+	}
+}
+
+collect_add_context_in_list :: proc(p: ^Program, fi: u32, head: u32, add_files: ^[256]u32, add_nodes: ^[256]u32, add_types: ^[256]u32, add_count: ^u32) {
+	f := &p.files[fi]
+	decl := head
+	for decl != parser.NO_NODE {
+		n := f.ast.nodes[decl]
+		if n.kind == .Decl_Add_Context && add_count^ < 256 {
+			ft := resolve_type_node(p, fi, n.a)
+			ensure_type_layout(p, ft)
+			add_files[add_count^] = fi
+			add_nodes[add_count^] = decl
+			add_types[add_count^] = ft
+			add_count^ += 1
+		} else if n.kind == .Decl_When {
+			if f.node_symbols[decl] == 1 {
+				collect_add_context_in_list(p, fi, n.b, add_files, add_nodes, add_types, add_count)
+			} else if f.node_symbols[decl] == 2 && n.c != parser.NO_NODE {
+				collect_add_context_in_list(p, fi, n.c, add_files, add_nodes, add_types, add_count)
+			}
+		}
+		decl = n.next
 	}
 }
 
@@ -10807,19 +11004,7 @@ build_context_type :: proc(p: ^Program) {
 	for fi := u32(0); fi < p.file_count; fi += 1 {
 		f := &p.files[fi]
 		if p.modules[f.module_index].is_intrinsics do continue
-		decl := f.ast.nodes[f.ast.root].a
-		for decl != parser.NO_NODE {
-			n := f.ast.nodes[decl]
-			if n.kind == .Decl_Add_Context && add_count < 256 {
-				ft := resolve_type_node(p, fi, n.a)
-				ensure_type_layout(p, ft)
-				add_files[add_count] = fi
-				add_nodes[add_count] = decl
-				add_types[add_count] = ft
-				add_count += 1
-			}
-			decl = n.next
-		}
+		collect_add_context_in_list(p, fi, f.ast.nodes[f.ast.root].a, &add_files, &add_nodes, &add_types, &add_count)
 	}
 
 	first_field := p.field_count
@@ -11324,6 +11509,26 @@ check_program :: proc(p: ^Program) -> bool {
 		}
 	}
 
+	// Pass 1.25: expand top-level `when` declaration blocks before symbol resolution so
+	// types, constants, globals, and procedures declared inside active `when` branches are
+	// visible to all module declarations regardless of source order. Conditions that depend
+	// on `#run` or `#insert` defer cleanly to Pass 2c.
+	for when_wave in 0 ..< int(INSERT_MAX_DEPTH) {
+		_ = when_wave
+		when_expanded := false
+		for mi in 0 ..< int(p.module_count) {
+			mod := &p.modules[mi]
+			if mod.is_intrinsics do continue
+			for fi := mod.first_file; fi < mod.first_file + mod.file_count; fi += 1 {
+				f := &p.files[fi]
+				if expand_decl_when_list(p, u32(mi), fi, f.ast.nodes[f.ast.root].a, true) {
+					when_expanded = true
+				}
+			}
+		}
+		if !when_expanded do break
+	}
+
 	// Pass 1.5: build Context type from base fields plus all `#add_context` declarations
 	// before constants (which may contain `#run` reading `context`) are evaluated.
 	build_context_type(p)
@@ -11331,30 +11536,8 @@ check_program :: proc(p: ^Program) -> bool {
 	// Pass 2a & 2b: resolve all type layouts, global types, proc signatures, and constants.
 	resolve_symbol_range(p, 1)
 
-	// Pass 2b.5: expand top-level `when` declaration blocks now that constants are available.
-	{
-		sym_before_when := p.symbol_count
-		for mi in 0 ..< int(p.module_count) {
-			mod := &p.modules[mi]
-			if mod.is_intrinsics do continue
-			for fi := mod.first_file; fi < mod.first_file + mod.file_count; fi += 1 {
-				f := &p.files[fi]
-				decl := f.ast.nodes[f.ast.root].a
-				for decl != parser.NO_NODE {
-					n := f.ast.nodes[decl]
-					if n.kind == .Decl_When && f.node_symbols[decl] == 0 {
-						expand_decl_when_node(p, u32(mi), fi, decl)
-					}
-					decl = n.next
-				}
-			}
-		}
-		if p.symbol_count > sym_before_when {
-			resolve_symbol_range(p, sym_before_when)
-		}
-	}
-
-	// Pass 2c: expand top-level `#insert` declarations in deterministic waves (supporting nested `#insert`).
+	// Pass 2c: expand top-level `#insert` declarations and any deferred `when` blocks in
+	// deterministic waves (supporting nested `#insert`, `#insert` inside `when`, and `when` inside `#insert`).
 	for wave in 0 ..< int(INSERT_MAX_DEPTH) {
 		_ = wave
 		expanded_any := false
@@ -11363,34 +11546,8 @@ check_program :: proc(p: ^Program) -> bool {
 		for fi := u32(0); fi < file_limit; fi += 1 {
 			f := &p.files[fi]
 			if p.modules[f.module_index].is_intrinsics do continue
-			decl := f.ast.nodes[f.ast.root].a
-			for decl != parser.NO_NODE {
-				n := f.ast.nodes[decl]
-				if n.kind == .Decl_Insert && f.node_symbols[decl] == 0 {
-					f.node_symbols[decl] = 1
-					expanded_any = true
-					src_text, orig_file, iok := eval_insert_source(p, nil, fi, n.a, n.token)
-					if iok {
-						toks, lok := lexer.tokenize(p.arena, src_text)
-						if !lok {
-							program_error(p, fi, n.token, "#insert lexical error")
-						} else {
-							ast, pok := parser.parse_decls_fragment(p.arena, src_text, toks)
-							if !pok {
-								program_error(p, fi, n.token, ast.error_text)
-							} else {
-								gen_fi, gok := make_generated_file(p, f.module_index, orig_file, ast)
-								if !gok {
-									program_error(p, fi, n.token, "file table exhausted during #insert")
-								} else {
-									f.node_symbols[decl] = gen_fi + 1
-									register_file_decls(p, f.module_index, gen_fi)
-								}
-							}
-						}
-					}
-				}
-				decl = n.next
+			if expand_decl_wave_list(p, f.module_index, fi, f.ast.nodes[f.ast.root].a) {
+				expanded_any = true
 			}
 		}
 		if p.symbol_count > sym_before {
@@ -11402,14 +11559,7 @@ check_program :: proc(p: ^Program) -> bool {
 	// Check for unexpanded `#insert` remaining after maximum wave depth.
 	for fi := u32(0); fi < p.file_count; fi += 1 {
 		f := &p.files[fi]
-		decl := f.ast.nodes[f.ast.root].a
-		for decl != parser.NO_NODE {
-			n := f.ast.nodes[decl]
-			if n.kind == .Decl_Insert && f.node_symbols[decl] == 0 {
-				program_error(p, fi, n.token, "#insert exceeded maximum recursion depth")
-			}
-			decl = n.next
-		}
+		check_unexpanded_inserts_in_list(p, fi, f.ast.nodes[f.ast.root].a)
 	}
 
 	// Pass 2d: resolve all `proc{...}` group member lists after all proc signatures exist.
@@ -11419,28 +11569,10 @@ check_program :: proc(p: ^Program) -> bool {
 		}
 	}
 
-	// Pass 3: check top-level #assert declarations.
+	// Pass 3: check top-level #assert declarations (including active `when` branches).
 	for fi in 0 ..< int(p.file_count) {
 		f := &p.files[fi]
-		decl := f.ast.nodes[f.ast.root].a
-		for decl != parser.NO_NODE {
-			n := f.ast.nodes[decl]
-			if n.kind == .Decl_Assert {
-				prev_errs := p.error_count
-				v, ok := eval_const_int(p, u32(fi), n.a)
-				if !ok && p.error_count == prev_errs {
-					cid, _, rok := eval_comptime_run(p, u32(fi), n.a, TYPE_BOOL)
-					if rok {
-						v = p.ct_values[cid].int_val
-						ok = true
-					}
-				}
-				if (!ok || v == 0) && p.error_count == prev_errs {
-					program_error(p, u32(fi), n.token, "#assert condition failed")
-				}
-			}
-			decl = n.next
-		}
+		check_assert_decls_in_list(p, u32(fi), f.ast.nodes[f.ast.root].a)
 	}
 
 	if p.error_count > 0 do return false
@@ -11492,14 +11624,7 @@ check_program :: proc(p: ^Program) -> bool {
 	if p.error_count == 0 {
 		for fi := u32(0); fi < p.file_count; fi += 1 {
 			f := &p.files[fi]
-			decl := f.ast.nodes[f.ast.root].a
-			for decl != parser.NO_NODE {
-				n := f.ast.nodes[decl]
-				if n.kind == .Decl_Run {
-					_, _, _ = eval_comptime_run(p, fi, n.a, TYPE_VOID)
-				}
-				decl = n.next
-			}
+			run_top_level_runs_in_list(p, fi, f.ast.nodes[f.ast.root].a)
 		}
 	}
 
