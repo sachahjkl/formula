@@ -1,3 +1,0 @@
-type: Changed
-
-**Tail `.bss` global packing and zero-tail binary elision**: the compiler now packs zero-initialized writable globals after initialized and pointer-bearing writable globals, and `formula:elf`, `formula:pe`, `formula:elf_wrapper`, and `formula:module_image` omit trailing `.bss` zeroes from disk (`p_memsz > p_filesz`, `VirtualSize > SizeOfRawData`, and `SHT_NOBITS` `.bss` in `ET_REL` for zero-only `.data`). For a 4 MiB zero-initialized global declared before an initialized `i64`, emitted static ELF64 drops from 4,211,312 B to 12,920 B, dynamic ELF64 from 4,216,064 B to 21,616 B, and Windows PE32+ from 4,208,640 B to 10,752 B.
