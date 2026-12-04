@@ -244,6 +244,26 @@ The test that breaks the design on its first day: compile the same workspace wit
 - **A fault stops the compile** at the `#run`, with the reason and the procedure where the run stopped. The IR has no places in the source yet, so the line inside that procedure is not given.
 - **Measure** (2026-12-02, host load about 100 on 16 threads): `fib(27)`, about 830,000 calls, takes 0.11 s of user time in the compiler built by clang `-O2`, and 2.2 s in the compiler built by chibicc.
 
+## First-class compile-time scopes and `#expand`
+
+Procedures marked `#expand` expand inline at the call site with full hygiene by default: local names inside the macro never capture bindings in the caller. When a macro needs controlled access to a caller's lexical bindings, it receives a compile-time `Scope` parameter defaulted to `#scope_caller`:
+
+```formula
+alpha :: proc(c1 := #scope_caller) #expand {
+	value := 19
+	beta(c1)
+}
+
+beta :: proc(c1: Scope, c2 := #scope_caller) #expand {
+	result := c1.value + c2.value // 23 (main) + 19 (alpha)
+}
+```
+
+- **Composable across arbitrary nesting**: passing `c1: Scope` through `alpha` into `beta` distinguishes `main`'s scope from `alpha`'s scope without fragile one-level backtick escapes.
+- **Compile-time-only type**: `Scope` exists only during `#expand`, `#run`, and `#insert` checking. Storing a `Scope` in a runtime struct or returning it from a runtime procedure is a compile error.
+- **Exact-scope vs upward lookup**: `c1.name` resolves by walking upward from `c1`; an explicit local-only form (`c1.#local.name`) checks only `c1` itself so a missing caller binding never silently resolves to a module global.
+- **Parallel determinism**: `#expand` and `Scope` only read and bind inside the calling procedure body, never mutating external top-level declarations, so parallel unit typechecking stays deterministic.
+
 ## Refused forms
 
 - **Native execution of compile-time code** (generate x86-64 for it and call it in the process of the compiler). It runs faster, but it gives compile-time code the addresses of the host and the whole memory of the compiler, and it needs executable memory, which a module of modus does not get by default. It is a possible later step if a measure shows that the interpreter takes more than 10% of a build of modus (`ROADMAP.md`, "Maybe").
