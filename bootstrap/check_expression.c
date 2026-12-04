@@ -2157,6 +2157,7 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
             Operand operand = check_expression(c, items[0], TYPE_INVALID);
             u32 type = operand.mode == MODE_TYPE ? operand.type : type_default(types, operand.type);
             if (operand.mode != MODE_INVALID) {
+                ensure_type_resolved(c, type);
                 u64 v = builtin == BUILTIN_SIZE_OF ? types->sizes[type] : types->aligns[type];
                 result = constant_operand(TYPE_UNTYPED_INTEGER, constant_integer(c, int128_from_u64(v)));
             }

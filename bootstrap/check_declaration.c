@@ -1129,6 +1129,18 @@ static u32 check_type_expression(Checker *c, u32 node, u32 named) {
     return result;
 }
 
+void ensure_type_resolved(Checker *c, u32 type) {
+    if (c->pointer_depth != 0 || c->speculative || type == TYPE_INVALID || c->deferred_records.count == 0) return;
+    Entities *e = &c->program->entities;
+    for (u32 i = 0; i < c->deferred_records.count; i++) {
+        u32 deferred = c->deferred_records.items[i];
+        if (e->types[deferred] == type && e->states[deferred] == ENTITY_UNRESOLVED) {
+            resolve_entity(c, deferred);
+            return;
+        }
+    }
+}
+
 u32 check_type(Checker *c, u32 node) {
     Source *s = c->source;
     u32 result = TYPE_INVALID;
@@ -1142,6 +1154,7 @@ u32 check_type(Checker *c, u32 node) {
         Operand operand = {MODE_TYPE, result, 0};
         record(c, node, operand);
     }
+    ensure_type_resolved(c, result);
     return result;
 }
 

@@ -217,6 +217,7 @@ u32 prelude_type(Checker *c, Text name);
 Operand operand_of_entity(Checker *c, u32 node, u32 entity);
 void scope_declare_local(Checker *c, u32 entity, u32 node);
 void resolve_entity(Checker *c, u32 entity);
+void ensure_type_resolved(Checker *c, u32 type);
 
 // Expressions. expected is the type that the place of the expression gives,
 // or TYPE_INVALID.
