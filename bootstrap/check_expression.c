@@ -3054,10 +3054,7 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
             // A literal inside a body is checked where it stands, so it sees
             // the constants and types of the scopes around it. Snapshot it so
             // multiple polymorphic instantiations keep distinct typed bodies.
-            if (c->procedure != NO_PROCEDURE) {
-                check_procedure_body(c, procedure);
-                snapshot_take(c, procedure);
-            }
+            if (c->procedure != NO_PROCEDURE) check_procedure_body(c, procedure);
             proc_id = procedure;
             result = value_operand(type);
         }
