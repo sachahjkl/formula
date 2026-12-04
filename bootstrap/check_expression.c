@@ -3059,7 +3059,7 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
             result = value_operand(type);
         }
         record(c, node, result);
-        if (proc_id != NO_PROCEDURE) c->program->node_entities[node] = proc_id + 1;
+        if (proc_id != NO_PROCEDURE && !c->speculative) c->program->node_entities[node] = proc_id + 1;
         break;
     }
     case NODE_POINTER_TYPE:
