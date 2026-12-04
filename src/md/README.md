@@ -6,7 +6,7 @@ This folder holds the intent of formula (<https://srcmd.org>). Read this file fi
 
 formula is a language and its compiler. The language is close to base Odin: procedures, records, closed enumerations, unions, distinct types, slices, fixed arrays, bit sets, vectors as first-class types, atomics, volatile access, integers of 128 bits, and type parameters. It adds an implicit context in the form of Jai, compile-time execution of any code, code generation, and a build program that receives the messages of the compiler during the compile.
 
-The compiler is written in C that chibicc compiles, targets x86-64 only, and gives modules of modus; on a Linux host, an ELF wrapper runs a module. It is the native compiler of the bootstrap of modus, and the candidate to replace Odin and LLVM there: modus decides when formula compiles all of modus, passes its machine tests, and makes code at most 1.5 times slower than LLVM in release mode.
+The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux ELF64, Windows PE32+, and Modus v9 `.module`), and compiles itself to byte-for-byte fixed points in debug and `--release` modes. A freestanding C11 bootstrap seed in `bootstrap/` (compiled by `chibicc` and `clang`) cold-starts the chain for Modus and Nix without any prior Formula binary.
 
 ## The numbers that drive the design
 
@@ -25,7 +25,7 @@ The compiler is written in C that chibicc compiles, targets x86-64 only, and giv
 - **The report of the translator decides the language.** It counts each construct of modus before the first code of the compiler ([infrastructure/translator.md](infrastructure/translator.md)).
 - **One writer of the module format.** The compiler in C writes no format: it gives code and facts. The writer of modus, translated to formula and run by the build program, writes the module file. On Linux, an ELF wrapper maps the same module ([infrastructure/outputs.md](infrastructure/outputs.md)).
 - **The layout of each type is the layout of Odin**, so the records at the borders of modus keep their bytes after the translation.
-- **C first, then formula.** The compiler is written in C, the stage that chibicc builds in the chain of modus; the rewrite in formula comes when the C compiler is a stable base with a clean path through the lexicons of modus ([infrastructure/bootstrap.md](infrastructure/bootstrap.md)).
+- **C11 seed in `bootstrap/`, primary compiler in `src/`.** The `chibicc`-compilable C11 seed (`bootstrap/`) starts the native chain from zero and builds `stage1` of the pure-Formula compiler (`src/`), which then compiles itself to byte-for-byte fixed points (`stage2 == stage3` debug and `stage3_release == stage4_release` release) ([infrastructure/bootstrap.md](infrastructure/bootstrap.md), [infrastructure/selfhost.md](infrastructure/selfhost.md)).
 
 ## File Index
 
@@ -46,7 +46,7 @@ The compiler is written in C that chibicc compiles, targets x86-64 only, and giv
 - [infrastructure/translator.md](infrastructure/translator.md): the translator from the Odin of modus, its rules, and what needs a person
 - [infrastructure/benchmarks.md](infrastructure/benchmarks.md): the benchmarks against C, Rust and Odin: their purpose, what each program stresses, the method (wall time or user cycles) and the two columns of formula
 - [infrastructure/fuzzing.md](infrastructure/fuzzing.md): deterministic crash fuzzing (ASan+UBSan) and differential optimizer/backend fuzzing (`debug == release == #run == chibicc`)
-- [infrastructure/bootstrap.md](infrastructure/bootstrap.md): why the compiler stays in C that chibicc compiles, and the checks of the chain
-- [infrastructure/selfhost.md](infrastructure/selfhost.md): the self-hosting Formula compiler (`selfhost/`), its five modules, and the three-stage byte-for-byte fixed-point bootstrap (`stage2 == stage3`)
+- [infrastructure/bootstrap.md](infrastructure/bootstrap.md): the C11 cold-start bootstrap seed in `bootstrap/`, why chibicc compiles it, and the checks of the chain
+- [infrastructure/selfhost.md](infrastructure/selfhost.md): the pure-Formula compiler (`src/`), its five modules, 212/212 suite parity, and the debug + `--release` fixed-point bootstrap (`stage2 == stage3`, `stage3_release == stage4_release`)
 - [infrastructure/documentation.md](infrastructure/documentation.md): compiler-backed doc facts (`formula docs`), lexer token spans (`formula tokens`), doc comments, runnable examples, and the static reference generator
 - [refused_forms.md](refused_forms.md): LLVM, a C backend, QBE as it is, a garbage collector, exceptions, a second language for the build

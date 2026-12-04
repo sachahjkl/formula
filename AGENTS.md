@@ -8,8 +8,8 @@ Bootstrap the compiler and pure-Formula project tool (`tools/formula_fm/`) from 
 
 ```sh
 mkdir -p build/clang
-clang -std=c11 -ffreestanding -fno-builtin -nostdinc -fno-stack-protector -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Isrc -c -o build/clang/formula.o src/formula.c
-as -o build/clang/system_linux.o src/system_linux.s
+clang -std=c11 -ffreestanding -fno-builtin -nostdinc -fno-stack-protector -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Ibootstrap -c -o build/clang/formula.o bootstrap/formula.c
+as -o build/clang/system_linux.o bootstrap/system_linux.s
 ld -static -nostdlib -e _start -o build/clang/formula build/clang/formula.o build/clang/system_linux.o
 ./build/clang/formula --out build build tools/formula_fm/build.fm
 ```
@@ -17,9 +17,10 @@ ld -static -nostdlib -e _start -o build/clang/formula build/clang/formula.o buil
 Then run `./build/formula_fm <command>`:
 
 - `check`: checks the format of `CHANGELOG.md`, the fragments in `changelog.d/`, and `ROADMAP.md`.
-- `build [--release] [--clang|--chibicc]`: builds the compiler with clang into `build/clang/formula` and with chibicc into `build/chibicc/formula`. `--release` builds the clang compiler with `-O2`.
+- `build [--release] [--clang|--chibicc]`: builds the C11 bootstrap seed (`bootstrap/`) with clang into `build/clang/formula` and with chibicc into `build/chibicc/formula`. `--release` builds the clang compiler with `-O2`.
+- `selfhost_test`: builds the pure-Formula compiler (`src/`) from stage0 through verified debug (`stage2 == stage3`) and `--release` (`stage3_release == stage4_release`) fixed points, PE32+, Modus v9 `.module`, `formula_fm_stage2`, and the full `tests/*.fm` suite.
 - `test [--release]`: builds, runs the tests of each compiler, checks byte-for-byte determinism across compilers/threads/release for each `tests/*.fm`, runs examples, self-hosting, Raylib, Modus integration tests (when `MODUS_SOURCE` and a translator are available), and docs/site checks.
-- `sanitize`: opt-in on Linux, in the dev shell (`nix develop`): builds the compiler with `-DFORMULA_SANITIZE` (ASan + UBSan through `BENCHMARK_CC` and `src/system_sanitize_linux.c`) into `build/fm-sanitize/formula`, then runs tests, multi-threaded schedules, and doc commands under sanitizers.
+- `sanitize`: opt-in on Linux, in the dev shell (`nix develop`): builds the C11 bootstrap compiler with `-DFORMULA_SANITIZE` (ASan + UBSan through `BENCHMARK_CC` and `bootstrap/system_sanitize_linux.c`) into `build/fm-sanitize/formula`, then runs tests, multi-threaded schedules, and doc commands under sanitizers.
 - `fuzz [--count N] [--seed S] [--sanitize]`: runs the deterministic crash fuzzer and differential optimizer/backend fuzzer (`debug == release == #run == chibicc`).
 - `measure`: generates a 1,000,000-line corpus (`build/corpus.fm`) and times every phase of the `-O2` compiler.
 - `translate`: converts the source of modus that `MODUS_SOURCE` names into `build/modus` (via `FORMULA_TRANSLATE` or `tools/translate`).
@@ -28,7 +29,7 @@ Then run `./build/formula_fm <command>`:
 ## Language of the work
 
 - Talk to the owner in French. Write files, code, comments and commits in English.
-- The compiler is C that chibicc compiles ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md), "The C of the compiler"). A construct that chibicc refuses is a fault, even if clang accepts it.
+- The primary compiler in `src/` is pure Formula ([src/md/infrastructure/selfhost.md](src/md/infrastructure/selfhost.md)). The cold-start bootstrap seed in `bootstrap/` is C11 that chibicc compiles ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md), "The C of the compiler"). A construct in `bootstrap/` that chibicc refuses is a fault, even if clang accepts it.
 - Platform code goes in files with a system suffix: `*_linux.c`, `*_modus.c`.
 - Memory comes from arenas only: no allocator of a C library, no `free`. A result goes to the arena that the caller passes. Work memory comes from `scratch_begin(conflicts, count)` and goes back with `scratch_end`, in the form of the RAD Debugger.
 - No call takes two arguments that each create something (an IR value, a constant, a type, data): C does not fix the order of the arguments, so clang and chibicc number them in two orders and the output differs. Give each one its own statement. `formula test` compares the two compilers and finds a fault of this kind.

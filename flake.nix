@@ -61,9 +61,11 @@
     # with -Werror refuses; the compiler has no C library, so clang is plain.
     compilerBuildTools = [chibicc pkgs.llvmPackages_18.clang-unwrapped pkgs.binutils-unwrapped];
 
-    # The portable release compiler binary bundled with the complete standard
-    # library (`share/formula/library`) so `nix run github:sachahjkl/formula`
-    # discovers `formula:*` automatically with no environment variables.
+    # The portable pure-Formula self-hosted release compiler binary bundled with
+    # the complete standard library (`share/formula/library`) so
+    # `nix run github:sachahjkl/formula` discovers `formula:*` automatically with
+    # no environment variables. Bootstraps from `bootstrap/formula.c` through
+    # `src/build.fm` -> `stage2_release == stage3_release` fixed point.
     formulaPackage = pkgs.stdenvNoCC.mkDerivation {
       pname = "formula";
       version = "0.3.0";
@@ -74,10 +76,16 @@
       ];
       buildPhase = ''
         runHook preBuild
+        mkdir -p build/stage0 build/selfhost
         clang -std=c11 -ffreestanding -fno-builtin -nostdinc -fno-stack-protector \
-          -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Isrc -c -o formula.o src/formula.c
-        as -o system_linux.o src/system_linux.s
-        ld -static -nostdlib -e _start -o formula formula.o system_linux.o
+          -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Ibootstrap -c -o build/stage0/formula.o bootstrap/formula.c
+        as -o build/stage0/system_linux.o bootstrap/system_linux.s
+        ld -static -nostdlib -e _start -o build/stage0/formula build/stage0/formula.o build/stage0/system_linux.o
+        ./build/stage0/formula --out build/selfhost build src/build.fm
+        ./build/selfhost/stage1 --release build src/driver -o build/selfhost/stage2_release
+        ./build/selfhost/stage2_release --release build src/driver -o build/selfhost/stage3_release
+        cmp -s build/selfhost/stage2_release build/selfhost/stage3_release
+        cp build/selfhost/stage3_release formula
         runHook postBuild
       '';
       installPhase = ''
@@ -194,8 +202,8 @@
         cd $TMPDIR/source
         mkdir -p build/clang
         clang -std=c11 -ffreestanding -fno-builtin -nostdinc -fno-stack-protector \
-          -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Isrc -c -o build/clang/formula.o src/formula.c
-        as -o build/clang/system_linux.o src/system_linux.s
+          -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Ibootstrap -c -o build/clang/formula.o bootstrap/formula.c
+        as -o build/clang/system_linux.o bootstrap/system_linux.s
         ld -static -nostdlib -e _start -o build/clang/formula build/clang/formula.o build/clang/system_linux.o
         ./build/clang/formula --out build build tools/formula_fm/build.fm
         export RAYLIB_LIB=${pkgs.raylib}/lib

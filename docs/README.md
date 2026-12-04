@@ -5,16 +5,16 @@ This guide gives the steps to build the compiler, run a first program, and read 
 ## Build the compiler
 
 1. Enter the development shell: `nix develop`.
-2. Bootstrap the compiler and pure-Formula project tool (`build/formula_fm`):
+2. Bootstrap the C11 seed (`bootstrap/`) and pure-Formula project tool (`build/formula_fm`), then build the pure-Formula compiler (`src/`):
    ```sh
    mkdir -p build/clang
-   clang -std=c11 -ffreestanding -fno-builtin -nostdinc -fno-stack-protector -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Isrc -c -o build/clang/formula.o src/formula.c
-   as -o build/clang/system_linux.o src/system_linux.s
+   clang -std=c11 -ffreestanding -fno-builtin -nostdinc -fno-stack-protector -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Ibootstrap -c -o build/clang/formula.o bootstrap/formula.c
+   as -o build/clang/system_linux.o bootstrap/system_linux.s
    ld -static -nostdlib -e _start -o build/clang/formula build/clang/formula.o build/clang/system_linux.o
    ./build/clang/formula --out build build tools/formula_fm/build.fm
    ```
-3. Build both compilers: `./build/formula_fm build`. The compiler built by clang is `build/clang/formula`.
-4. Run the tests: `./build/formula_fm test`.
+3. Build and verify the full self-hosting chain (`stage0 -> stage1 -> stage2 == stage3` and `stage3_release == stage4_release`): `./build/formula_fm selfhost_test`.
+4. Run the full verification suite: `./build/formula_fm test`.
 
 ## Run a first program
 
