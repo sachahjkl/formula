@@ -3909,13 +3909,23 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
     case BUILTIN_CLAMP: {
         Ir_Type type = node_ir_type(l, node);
         bool is_signed = type_signed(l->types, l->program->node_types[node]);
-        u32 value = lower_expression(l, items[0]);
-        u32 least = lower_expression(l, items[1]);
-        u32 greatest = lower_expression(l, items[2]);
-        u32 below = binary_value(l, IR_LESS, IR_U8, value, least, is_signed);
-        u32 raised = emit(l, IR_SELECT, type, below, least, value);
-        u32 above = binary_value(l, IR_GREATER, IR_U8, raised, greatest, is_signed);
-        result = emit(l, IR_SELECT, type, above, greatest, raised);
+        if (type_wide(l->types, l->program->node_types[node])) {
+            Wide value = wide_load(l, lower_expression(l, items[0]));
+            Wide least = wide_load(l, lower_expression(l, items[1]));
+            Wide greatest = wide_load(l, lower_expression(l, items[2]));
+            u32 below = wide_compare(l, IR_LESS, value, least, is_signed);
+            Wide raised = wide_select(l, below, least, value);
+            u32 above = wide_compare(l, IR_GREATER, raised, greatest, is_signed);
+            result = wide_store(l, wide_select(l, above, greatest, raised));
+        } else {
+            u32 value = lower_expression(l, items[0]);
+            u32 least = lower_expression(l, items[1]);
+            u32 greatest = lower_expression(l, items[2]);
+            u32 below = binary_value(l, IR_LESS, IR_U8, value, least, is_signed);
+            u32 raised = emit(l, IR_SELECT, type, below, least, value);
+            u32 above = binary_value(l, IR_GREATER, IR_U8, raised, greatest, is_signed);
+            result = emit(l, IR_SELECT, type, above, greatest, raised);
+        }
         break;
     }
     case BUILTIN_RAW_DATA: {
@@ -3938,6 +3948,15 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
                 u32 x = lane_load(l, a, element, (u32)lane);
                 result = lane_extreme(l, builtin == BUILTIN_MIN, element, result, x);
             }
+        } else if (type_wide(l->types, l->program->node_types[node])) {
+            bool is_signed = type_signed(l->types, l->program->node_types[node]);
+            Wide acc = wide_load(l, lower_expression(l, items[0]));
+            for (u32 i = 1; i < count; i++) {
+                Wide next = wide_load(l, lower_expression(l, items[i]));
+                u32 less = wide_compare(l, IR_LESS, next, acc, is_signed);
+                acc = builtin == BUILTIN_MIN ? wide_select(l, less, next, acc) : wide_select(l, less, acc, next);
+            }
+            result = wide_store(l, acc);
         } else {
             Ir_Type type = node_ir_type(l, node);
             bool is_signed = type_signed(l->types, l->program->node_types[node]);
@@ -3952,13 +3971,25 @@ static u32 lower_builtin(Lowerer *l, u32 node, Builtin builtin) {
     }
     case BUILTIN_ABS: {
         Ir_Type type = node_ir_type(l, node);
-        u32 value = lower_expression(l, items[0]);
-        if (type_signed(l->types, l->program->node_types[node])) {
-            u32 negative = binary_value(l, IR_LESS, IR_U8, value, constant(l, type, 0), true);
-            u32 negated = emit(l, IR_NEGATE, type, value, IR_NO_VALUE, IR_NO_VALUE);
-            result = emit(l, IR_SELECT, type, negative, negated, value);
+        if (type_wide(l->types, l->program->node_types[node])) {
+            Wide value = wide_load(l, lower_expression(l, items[0]));
+            if (type_signed(l->types, l->program->node_types[node])) {
+                Wide zero = { wide_zero(l), wide_zero(l) };
+                u32 negative = wide_compare(l, IR_LESS, value, zero, true);
+                Wide negated = wide_negate(l, value);
+                result = wide_store(l, wide_select(l, negative, negated, value));
+            } else {
+                result = wide_store(l, value);
+            }
         } else {
-            result = value;
+            u32 value = lower_expression(l, items[0]);
+            if (type_signed(l->types, l->program->node_types[node])) {
+                u32 negative = binary_value(l, IR_LESS, IR_U8, value, constant(l, type, 0), true);
+                u32 negated = emit(l, IR_NEGATE, type, value, IR_NO_VALUE, IR_NO_VALUE);
+                result = emit(l, IR_SELECT, type, negative, negated, value);
+            } else {
+                result = value;
+            }
         }
         break;
     }
