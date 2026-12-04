@@ -5863,6 +5863,17 @@ static void return_values(Lowerer *l, u32 *computed) {
             }
         }
     }
+    // Named results receive the returned values before defers run so
+    // `defer if err != .None { ... }` observes the value returned by `return .Err` or `or_return`.
+    if (l->defer_count > 0 && result_count > 0) {
+        Entities *e = &program->entities;
+        for (u32 entity = l->entity_first; entity < l->entity_end; entity++) {
+            if ((e->flags[entity] & ENTITY_RESULT) && e->procedures[entity] == l->procedure) {
+                u32 index = e->value_indexes[entity] - types->field_counts[type];
+                if (index < result_count) local_write(l, entity, computed[index]);
+            }
+        }
+    }
     // The values are taken before the defers run, as in Odin.
     run_defers(l, 0);
     // A record result of "win64" (or "c" on Windows) in rax: its bytes, from its copy.
