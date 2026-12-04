@@ -1278,7 +1278,15 @@ emit_sroa_assign_range :: proc(cg: ^Codegen, dst_lid: u32, base_off: u32, target
 	// Case 6: Direct inline of small leaf struct-returning procedure into caller SROA leaves!
 	if rn.kind == .Expr_Call && cg.release && cg.inline_depth == 0 && cg.inline_frame_base != 0 {
 		csym := f.node_symbols[rhs_node]
-		if csym > 0 && csym < checker.CT_SYMBOL_BASE && opt_can_inline_struct_proc(p, csym) {
+		has_tuple_arg := false
+		for ta := rn.b; ta != parser.NO_NODE; ta = f.ast.nodes[ta].next {
+			tat := f.node_types[ta]
+			if tat != checker.TYPE_INVALID && p.types[tat].kind == .Tuple {
+				has_tuple_arg = true
+				break
+			}
+		}
+		if !has_tuple_arg && csym > 0 && csym < checker.CT_SYMBOL_BASE && opt_can_inline_struct_proc(p, csym) {
 			emit_inlined_struct_call(cg, rhs_node, csym, REG_RDI, dst_lid, base_off, target_tid)
 			return
 		}
@@ -1621,6 +1629,92 @@ ra_extend_sroa_all_live :: proc(ra: ^Regalloc_State, lid: u32) {
 	}
 }
 
+// Walks an SROA struct assignment in the exact leaf-interleaved order emitted by
+// `emit_sroa_assign_range`, so each written leaf's live range spans calls and reads
+// occurring in subsequent field initializers of the same compound literal.
+ra_walk_sroa_assign :: proc(p: ^checker.Program, ra: ^Regalloc_State, fi: u32, dst_lid: u32, base_off: u32, target_tid: u32, rhs_node: u32) {
+	utid := checker.type_unwrap_distinct(p, target_tid)
+	t := p.types[utid]
+	if rhs_node == parser.NO_NODE {
+		ra_touch_sroa_range_write(ra, dst_lid, base_off, t.size)
+		return
+	}
+	f := &p.files[fi]
+	rn := f.ast.nodes[rhs_node]
+	if rn.kind == .Expr_Nil {
+		ra_touch_sroa_range_write(ra, dst_lid, base_off, t.size)
+		return
+	}
+	if t.kind == .Struct && rn.kind == .Expr_Compound {
+		drel := dst_lid - ra.first_local
+		dfirst := u32(ra.sroa_first[drel])
+		dcnt := u32(ra.sroa_count[drel])
+		written_mask := u32(0)
+		pos := u32(0)
+		cur := rn.b
+		for cur != parser.NO_NODE {
+			en := f.ast.nodes[cur]
+			fld_idx := u32(0)
+			val_node := cur
+			found := false
+			if en.kind == .Field_Init {
+				fid := f.node_symbols[cur]
+				if fid < p.field_count {
+					fld_idx = fid
+					val_node = en.a
+					found = true
+				}
+			} else if pos < t.field_count {
+				fld_idx = t.first_field + pos
+				pos += 1
+				found = true
+			}
+			if found {
+				fld := p.fields[fld_idx]
+				foff := base_off + fld.offset
+				fsz := type_size_safe(p, fld.type_id)
+				if is_scalar_type(p, fld.type_id) {
+					ra_walk_expr(p, ra, fi, val_node)
+					if ra.call_count > 0 && ra.call_points[ra.call_count - 1] == ra.pos {
+						ra.pos += 1
+					}
+					lidx := sroa_find_leaf_ra(ra, p, dst_lid, foff, fsz)
+					if lidx >= 0 {
+						written_mask |= u32(1) << u32(u32(lidx) - dfirst)
+						ra_touch_write_slot(ra, u32(ra.sroa_leaves[lidx].vslot))
+					}
+				} else {
+					for k in u32(0) ..< dcnt {
+						lo := u32(ra.sroa_leaves[dfirst + k].offset)
+						if lo >= foff && lo < foff + fsz {
+							written_mask |= u32(1) << k
+						}
+					}
+					ra_walk_sroa_assign(p, ra, fi, dst_lid, foff, fld.type_id, val_node)
+				}
+			}
+			cur = en.next
+		}
+		if ra.call_count > 0 && ra.call_points[ra.call_count - 1] == ra.pos {
+			ra.pos += 1
+		}
+		for k in u32(0) ..< dcnt {
+			lo := u32(ra.sroa_leaves[dfirst + k].offset)
+			if lo >= base_off && lo < base_off + t.size {
+				if (written_mask & (u32(1) << k)) == 0 {
+					ra_touch_write_slot(ra, u32(ra.sroa_leaves[dfirst + k].vslot))
+				}
+			}
+		}
+		return
+	}
+	ra_walk_expr(p, ra, fi, rhs_node)
+	if ra.call_count > 0 && ra.call_points[ra.call_count - 1] == ra.pos {
+		ra.pos += 1
+	}
+	ra_touch_sroa_range_write(ra, dst_lid, base_off, t.size)
+}
+
 // ============================================================================
 // Small Leaf Struct-Param / Struct-Return Inlining
 // ============================================================================
@@ -1936,7 +2030,7 @@ emit_inlined_struct_call :: proc(
 					}
 				}
 				if rem_pure && an.kind == .Expr_Ident && af.node_symbols[arg_node] >= checker.LOCAL_SYMBOL_BASE {
-					clid := af.node_symbols[arg_node] - checker.LOCAL_SYMBOL_BASE
+					clid := opt_resolve_local(cg, af.node_symbols[arg_node] - checker.LOCAL_SYMBOL_BASE)
 					if !p.locals[clid].is_ref && p.locals[clid].static_symbol == 0 && local_raw_reg(cg, clid) == REG_NONE {
 						arg_t := af.node_types[arg_node]
 						if !checker.type_is_float(p, arg_t) && p.types[arg_t].size == p.types[pf.type_id].size {
@@ -1956,6 +2050,12 @@ emit_inlined_struct_call :: proc(
 			}
 			sz := p.types[pf.type_id].size
 			if sz == 0 do sz = 8
+			// Stage spilled scalar arguments off `cg.inline_frame_base` when later arguments
+			// exist, so a nested inlined call in a later argument cannot overwrite this slot.
+			if i + 1 < pt.field_count {
+				cg_sub_rsp(cg, 16)
+				fr.slot_offsets[i] = -(i32(cg.frame_size) + cg.stack_delta)
+			}
 			if !cg.no_simd && is_flt && (sz == 4 || sz == 8) {
 				emit_expr_float_xmm(cg, arg_node, XMM_0, 1, sz != 4)
 				emit_movsf_store(&cg.code, REG_RBP, fr.slot_offsets[i], XMM_0, sz != 4)
@@ -2026,6 +2126,7 @@ emit_inlined_struct_call :: proc(
 	}
 
 	// Enter inline frame and emit body statements up to the final `return Struct{...}`.
+	fr.body_stack_delta = cg.stack_delta
 	cg.inline_frames[cg.inline_depth] = fr
 	cg.inline_depth += 1
 	cg.file_index = csym.file_index
