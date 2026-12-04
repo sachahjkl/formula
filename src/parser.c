@@ -2303,21 +2303,27 @@ static bool target_name_known(Text word) {
 }
 
 static bool file_name_holds(Source *source, u32 file) {
-    Text path = source->file_paths[file];
-    u64 start = path.count;
-    while (start > 0 && path.bytes[start - 1] != '/') start--;
-    Text name = {path.bytes + start, path.count - start};
-    if (name.count > 3 && name.bytes[name.count - 3] == '.') name.count -= 3;
+    // Platform-suffix filtering applies to multi-file module folder scans, not
+    // when a caller explicitly names a single .fm file (build, run, test, etc.).
+    Text module_path = source->module_paths[source->file_modules[file]];
+    bool explicit_file = module_path.count >= 3 && memcmp(module_path.bytes + module_path.count - 3, ".fm", 3) == 0;
     bool result = true;
-    // The last part, then the part before it when the last is a processor.
-    for (u32 part = 0; part < 2 && result; part++) {
-        u64 cut = name.count;
-        while (cut > 0 && name.bytes[cut - 1] != '_') cut--;
-        if (cut == 0) break;
-        Text word = {name.bytes + cut, name.count - cut};
-        if (!target_name_known(word)) break;
-        if (!target_word(source, word)) result = false;
-        name.count = cut - 1;
+    if (!explicit_file) {
+        Text path = source->file_paths[file];
+        u64 start = path.count;
+        while (start > 0 && path.bytes[start - 1] != '/' && path.bytes[start - 1] != '\\') start--;
+        Text name = {path.bytes + start, path.count - start};
+        if (name.count > 3 && name.bytes[name.count - 3] == '.') name.count -= 3;
+        // The last part, then the part before it when the last is a processor.
+        for (u32 part = 0; part < 2 && result; part++) {
+            u64 cut = name.count;
+            while (cut > 0 && name.bytes[cut - 1] != '_') cut--;
+            if (cut == 0) break;
+            Text word = {name.bytes + cut, name.count - cut};
+            if (!target_name_known(word)) break;
+            if (!target_word(source, word)) result = false;
+            name.count = cut - 1;
+        }
     }
     return result;
 }
