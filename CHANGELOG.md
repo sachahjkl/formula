@@ -6,6 +6,12 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-04
+
+### Fixed
+
+- **`--release` SROA liveness and inlined struct parameter stack lifetime**: Fixed `regalloc` leaf liveness across field-initializer calls in SROA compound literals (`ra_walk_sroa_assign`) and preserved inlined struct parameter stack slots across `reset_statement_stack` via `Inline_Frame.body_stack_delta`, plus `Expr_Slice` non-pure `lo` liveness and tuple-argument inlining guards.
+
 ## [0.5.0] - 2026-12-04
 
 ### Added
