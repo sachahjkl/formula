@@ -801,6 +801,50 @@ static u32 check_enum_type(Checker *c, u32 node) {
     return result;
 }
 
+static void drain_deferred_records(Checker *c) {
+    if (c->record_depth != 0 || c->draining_deferred || (c->deferred_records.count == 0 && c->deferred_arrays.count == 0)) return;
+    c->draining_deferred = true;
+    u32 saved_pointer_depth = c->pointer_depth;
+    c->pointer_depth = 0;
+    for (u32 i = 0; i < c->deferred_records.count; i++) {
+        u32 deferred = c->deferred_records.items[i];
+        if (c->program->entities.states[deferred] == ENTITY_UNRESOLVED) {
+            resolve_entity(c, deferred);
+        }
+    }
+    c->deferred_records.count = 0;
+    Types *types = c->types;
+    for (u32 i = 0; i < c->deferred_arrays.count; i++) {
+        u32 arr = c->deferred_arrays.items[i];
+        u32 elem = types->elements[arr];
+        if (types->kinds[arr] == KIND_ARRAY) {
+            types->sizes[arr] = types->sizes[elem] * types->counts[arr];
+            types->aligns[arr] = types->aligns[elem];
+        } else if (types->kinds[arr] == KIND_SOA) {
+            if (types->counts[arr] == 0) {
+                types->sizes[arr] = 8 * ((u64)types->field_counts[elem] + 1);
+            } else {
+                u32 fields = types->field_counts[elem];
+                u32 align = 1;
+                u64 end = 0;
+                for (u32 f = 0; f < fields; f++) {
+                    u32 ft = types->field_types[types->field_firsts[elem] + f];
+                    if (types->aligns[ft] > align) align = types->aligns[ft];
+                }
+                if (fields > 0) {
+                    u32 last = types->field_types[types->field_firsts[elem] + fields - 1];
+                    end = soa_field_offset(types, arr, fields - 1) + types->sizes[last] * types->counts[arr];
+                }
+                types->aligns[arr] = align;
+                types->sizes[arr] = (end + align - 1) & ~((u64)align - 1);
+            }
+        }
+    }
+    c->deferred_arrays.count = 0;
+    c->pointer_depth = saved_pointer_depth;
+    c->draining_deferred = false;
+}
+
 static u32 check_struct_type(Checker *c, u32 node, u32 named) {
     Source *s = c->source;
     Types *types = c->types;
@@ -813,6 +857,9 @@ static u32 check_struct_type(Checker *c, u32 node, u32 named) {
     u8 type_flags = 0;
     if (flags & STRUCT_PACKED) type_flags |= TYPE_FLAG_PACKED;
     if (flags & STRUCT_RAW_UNION) type_flags |= TYPE_FLAG_RAW_UNION;
+    u32 saved_pointer_depth = c->pointer_depth;
+    c->pointer_depth = 0;
+    c->record_depth++;
     // The types of the fields and any #align expression first: they can add
     // fields of their own, which must not come between the fields of this one.
     for (u32 i = 0; i < list_count(s, fields); i++) {
@@ -861,6 +908,9 @@ static u32 check_struct_type(Checker *c, u32 node, u32 named) {
     } else {
         result = type_struct(types, first, count, type_flags, align);
     }
+    c->record_depth--;
+    c->pointer_depth = saved_pointer_depth;
+    drain_deferred_records(c);
     return result;
 }
 
@@ -880,6 +930,9 @@ static u32 check_union_type(Checker *c, u32 node, u32 result) {
     if (record_field(s, fields_record, 1) != 0 && c->instance_depth == 0) error_at(c, node, "a union with parameters is a declaration at the level of the file");
     if (flags & UNION_NO_NIL) types->flags[result] |= TYPE_FLAG_NO_NIL;
     if (flags & UNION_SHARED_NIL) types->flags[result] |= TYPE_FLAG_SHARED_NIL;
+    u32 saved_pointer_depth = c->pointer_depth;
+    c->pointer_depth = 0;
+    c->record_depth++;
     u32 count = list_count(s, variants);
     for (u32 i = 0; i < count; i++) c->program->node_types[list_items(s, variants)[i]] = check_type(c, list_items(s, variants)[i]);
     u32 first = type_fields_next(types);
@@ -893,6 +946,9 @@ static u32 check_union_type(Checker *c, u32 node, u32 result) {
     types->field_firsts[result] = first;
     types->field_counts[result] = count;
     type_layout_union(types, result, 0);
+    c->record_depth--;
+    c->pointer_depth = saved_pointer_depth;
+    drain_deferred_records(c);
     return result;
 }
 
@@ -919,16 +975,26 @@ static u32 check_type_expression(Checker *c, u32 node, u32 named) {
     u32 result = TYPE_INVALID;
     switch ((Node_Kind)s->node_kinds[node]) {
     case NODE_POINTER_TYPE: {
+        c->pointer_depth++;
         u32 element = check_type(c, s->node_a[node]);
+        c->pointer_depth--;
         result = s->node_b[node] != 0 ? type_pointer_volatile(types, element) : type_pointer(types, element);
         break;
     }
     case NODE_MULTI_POINTER_TYPE: {
+        c->pointer_depth++;
         u32 element = check_type(c, s->node_a[node]);
+        c->pointer_depth--;
         result = s->node_b[node] != 0 ? type_multi_pointer_volatile(types, element) : type_multi_pointer(types, element);
         break;
     }
-    case NODE_SLICE_TYPE: result = type_slice(types, check_type(c, s->node_a[node])); break;
+    case NODE_SLICE_TYPE: {
+        c->pointer_depth++;
+        u32 element = check_type(c, s->node_a[node]);
+        c->pointer_depth--;
+        result = type_slice(types, element);
+        break;
+    }
     case NODE_ARRAY_TYPE: {
         u32 element = check_type(c, s->node_b[node]);
         u32 count_node = s->node_a[node];
@@ -957,6 +1023,9 @@ static u32 check_type_expression(Checker *c, u32 node, u32 named) {
             bool ok;
             u64 count = constant_count(c, count_node, &ok);
             if (ok) result = type_array(types, element, count, 0);
+        }
+        if (c->pointer_depth > 0 && c->record_depth > 0 && result != TYPE_INVALID) {
+            u32_array_push(c->arena, &c->deferred_arrays, result);
         }
         break;
     }
@@ -1008,7 +1077,11 @@ static u32 check_type_expression(Checker *c, u32 node, u32 named) {
     case NODE_STRUCT_TYPE: result = check_struct_type(c, node, named); break;
     case NODE_UNION_TYPE: result = check_union_type(c, node, named != 0 ? named : type_new(types, KIND_UNION)); break;
     case NODE_ENUM_TYPE: result = check_enum_type(c, node); break;
-    case NODE_PROCEDURE_TYPE: result = check_procedure_type(c, node); break;
+    case NODE_PROCEDURE_TYPE:
+        c->pointer_depth++;
+        result = check_procedure_type(c, node);
+        c->pointer_depth--;
+        break;
     case NODE_TYPEID_TYPE: result = TYPE_TYPEID; break;
     case NODE_TAGGED: {
         Text name = token_text(s, s->node_tokens[node]);
@@ -1025,11 +1098,19 @@ static u32 check_type_expression(Checker *c, u32 node, u32 named) {
             u64 count = constant_count(c, s->node_a[inner], &ok);
             if (element != TYPE_INVALID && types->kinds[element] != KIND_STRUCT) error_with_type(c, inner, "#soa stores the fields of a record, not", element);
             else if (ok && count == 0) error_at(c, inner, "a #soa array has 1 element or more");
-            else if (ok && element != TYPE_INVALID) result = type_soa(types, element, count);
+            else if (ok && element != TYPE_INVALID) {
+                result = type_soa(types, element, count);
+                if (c->pointer_depth > 0 && c->record_depth > 0) u32_array_push(c->arena, &c->deferred_arrays, result);
+            }
         } else if (text_equal(name, TEXT("soa")) && s->node_kinds[inner] == NODE_SLICE_TYPE) {
+            c->pointer_depth++;
             u32 element = check_type(c, s->node_a[inner]);
+            c->pointer_depth--;
             if (element != TYPE_INVALID && types->kinds[element] != KIND_STRUCT) error_with_type(c, inner, "#soa stores the fields of a record, not", element);
-            else if (element != TYPE_INVALID) result = type_soa_slice(types, element);
+            else if (element != TYPE_INVALID) {
+                result = type_soa_slice(types, element);
+                if (c->record_depth > 0) u32_array_push(c->arena, &c->deferred_arrays, result);
+            }
         } else if (text_equal(name, TEXT("soa"))) {
             error_at(c, node, "#soa takes an array or a slice type: #soa[N]T or #soa[]T");
         } else if (text_equal(name, TEXT("type")) || text_equal(name, TEXT("sparse")) || text_equal(name, TEXT("partial"))) {
@@ -1278,11 +1359,64 @@ void resolve_entity(Checker *c, u32 entity) {
                 u32 type = e->types[entity] != TYPE_INVALID ? e->types[entity] : type_new(c->types, kind == NODE_STRUCT_TYPE ? KIND_STRUCT : KIND_UNION);
                 c->types->names[type] = e->names[entity];
                 e->types[entity] = type;
+                if (c->pointer_depth > 0 && c->record_depth > 0 && !c->speculative) {
+                    // Defer resolving pointed-to records until the enclosing record
+                    // completes its layout, so cyclic `[N]Inner` / `^Outer` pairs
+                    // never lay out an array over a 0-byte incomplete element.
+                    e->states[entity] = ENTITY_UNRESOLVED;
+                    u32_array_push(c->arena, &c->deferred_records, entity);
+                    if (e->flags[entity] & ENTITY_GLOBAL) {
+                        c->local_count = saved_local_count;
+                        c->local_first = saved_local_first;
+                        c->procedure_first_local = saved_first_local;
+                        c->current_file = saved_file;
+                    }
+                    if (global && c->waits_enabled) unit_leave(c, saved);
+                    return;
+                }
                 e->states[entity] = ENTITY_RESOLVED;
                 check_type_expression(c, inner, type);
                 Operand operand = {MODE_TYPE, type, 0};
                 record(c, inner, operand);
             } else {
+                // Alias to a named record (`Alias :: Host`): bind the alias to
+                // the record's shell type before resolving the record's fields,
+                // so a cyclic `^Alias` inside the record does not self-deadlock.
+                if (kind == NODE_NAME && type_node == 0 && !c->speculative) {
+                    u32 target_lookup = scope_lookup(c, token_text(s, s->node_tokens[inner]));
+                    if (target_lookup != 0) {
+                        u32 target = target_lookup - 1;
+                        if (target != entity && e->states[target] == ENTITY_UNRESOLVED && (e->flags[target] & ENTITY_GLOBAL) &&
+                            e->kinds[target] != ENTITY_MODULE) {
+                            u32 target_val = constant_value_node(c, target);
+                            Node_Kind tk = target_val != 0 ? (Node_Kind)s->node_kinds[target_val] : NODE_NONE;
+                            if (tk == NODE_STRUCT_TYPE || tk == NODE_UNION_TYPE) {
+                                e->kinds[target] = ENTITY_TYPE;
+                                u32 t = e->types[target] != TYPE_INVALID ? e->types[target] : type_new(c->types, tk == NODE_STRUCT_TYPE ? KIND_STRUCT : KIND_UNION);
+                                c->types->names[t] = e->names[target];
+                                e->types[target] = t;
+                                e->kinds[entity] = ENTITY_TYPE;
+                                e->types[entity] = t;
+                                e->states[entity] = ENTITY_RESOLVED;
+                                c->program->node_entities[inner] = target;
+                                record(c, inner, (Operand){MODE_TYPE, t, 0});
+                                if (c->pointer_depth > 0 && c->record_depth > 0) {
+                                    u32_array_push(c->arena, &c->deferred_records, target);
+                                } else {
+                                    resolve_entity(c, target);
+                                }
+                                if (e->flags[entity] & ENTITY_GLOBAL) {
+                                    c->local_count = saved_local_count;
+                                    c->local_first = saved_local_first;
+                                    c->procedure_first_local = saved_first_local;
+                                    c->current_file = saved_file;
+                                }
+                                if (global && c->waits_enabled) unit_leave(c, saved);
+                                return;
+                            }
+                        }
+                    }
+                }
                 // X: T : value gives T to its value, so {7, 7} and .Name find theirs.
                 u32 declared = type_node != 0 ? check_type(c, type_node) : TYPE_INVALID;
                 Operand operand = check_expression(c, value, declared);

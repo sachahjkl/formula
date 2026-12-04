@@ -5152,7 +5152,15 @@ static void lower_collection_for(Lowerer *l, u32 node) {
     if (value_count > 1) {
         u32 entity = program->node_entities[list_items(s, values)[1]];
         local_create(l, entity);
-        local_write(l, entity, index);
+        u32 loop_index = index;
+        if (types->kinds[type] == KIND_ARRAY && types->bases[type] != 0) {
+            // Enumerated array keys start at the lowest enum member, not 0.
+            i64 lowest = (i64)type_enumerated_lowest(types, type);
+            if (lowest != 0) loop_index = binary_value(l, IR_ADD, IR_64, loop_index, constant(l, IR_64, lowest), true);
+            Ir_Type target_ir = ir_type_of(types, types->bases[type]);
+            if (target_ir != IR_64) loop_index = emit(l, IR_CONVERT, target_ir, loop_index, IR_NO_VALUE, IR_NO_VALUE);
+        }
+        local_write(l, entity, loop_index);
     }
     u32 defers = l->defer_count;
     lower_target_push(l, node, exit, continue_block);

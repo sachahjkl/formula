@@ -327,7 +327,7 @@ u32 type_slice(Types *types, u32 element) {
 u32 type_array(Types *types, u32 element, u64 count, u32 index_type) {
     bool created;
     u32 result = shape_intern(types, KIND_ARRAY, element, count, index_type, 0, 0, 0, 0, 0, &created);
-    if (created) {
+    if (created || (count > 0 && types->sizes[result] == 0 && types->sizes[element] != 0)) {
         types->sizes[result] = types->sizes[element] * count;
         types->aligns[result] = types->aligns[element];
     }
@@ -362,7 +362,7 @@ u64 soa_field_offset(Types *types, u32 soa, u32 field) {
 u32 type_soa(Types *types, u32 element, u64 count) {
     bool created;
     u32 result = shape_intern(types, KIND_SOA, element, count, 0, 0, 0, 0, 0, 0, &created);
-    if (created) {
+    if (created || (types->sizes[result] == 0 && types->sizes[element] != 0)) {
         u32 fields = types->field_counts[element];
         u32 align = 1;
         u64 end = 0;
@@ -384,7 +384,7 @@ u32 type_soa_slice(Types *types, u32 element) {
     bool created;
     // The count 0 marks the slice: a #soa array has a count of 1 or more.
     u32 result = shape_intern(types, KIND_SOA, element, 0, 0, 0, 0, 0, 0, 0, &created);
-    if (created) {
+    if (created || (types->sizes[result] == 8 && types->field_counts[element] > 0)) {
         types->sizes[result] = 8 * ((u64)types->field_counts[element] + 1);
         types->aligns[result] = 8;
     }

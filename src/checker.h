@@ -153,6 +153,14 @@ typedef struct Checker {
     u32 file_list_done;       // the lists of file_lists whose statements are checked
     bool has_file_expansions; // any file-level when or #insert seen in collect_list
     bool has_file_expressions;// any file-level expression statement (#assert/#add_context/#insert)
+
+    // Cyclic struct/union layout deferral: a pointed-to record seen while
+    // laying out another record keeps its shell type until record_depth == 0.
+    u32 record_depth;
+    u32 pointer_depth;
+    bool draining_deferred;
+    U32_Array deferred_records;
+    U32_Array deferred_arrays;
 } Checker;
 
 // Diagnostics. Each one names the place of the token of the node.
