@@ -2579,7 +2579,12 @@ resolve_type_node :: proc(p: ^Program, file_index: u32, node: u32) -> u32 {
 	}
 	if n.kind == .Type_Proc {
 		p.in_pointer_type_depth += 1
-		pt := resolve_proc_signature(p, file_index, n.a, n.b, calling_convention_from_flags(n.flags))
+		abi_id, abi_ok := resolve_proc_abi(p, file_index, n.flags, n.abi_expr, n.token)
+		if !abi_ok {
+			p.in_pointer_type_depth -= 1
+			return TYPE_INVALID
+		}
+		pt := resolve_proc_signature_masked(p, file_index, n.a, n.b, 0, calling_convention_from_flags(n.flags), abi_id, true)
 		p.in_pointer_type_depth -= 1
 		validate_proc_scope_rules(p, file_index, n.token, pt, false)
 		return pt
@@ -2615,7 +2620,80 @@ calling_convention_has_context :: proc(convention: Calling_Convention) -> bool {
 }
 
 resolve_proc_signature :: proc(p: ^Program, file_index: u32, params_list: u32, returns_list: u32, calling_convention: Calling_Convention = .Formula) -> u32 {
-	return resolve_proc_signature_masked(p, file_index, params_list, returns_list, 0, calling_convention)
+	abi_id := abi_id_for_convention(p, calling_convention)
+	return resolve_proc_signature_masked(p, file_index, params_list, returns_list, 0, calling_convention, abi_id, false)
+}
+
+resolve_proc_signature_abi :: proc(p: ^Program, file_index: u32, params_list: u32, returns_list: u32, calling_convention: Calling_Convention, abi_id: u32, canonical: bool = false) -> u32 {
+	return resolve_proc_signature_masked(p, file_index, params_list, returns_list, 0, calling_convention, abi_id, canonical)
+}
+
+canonical_proc_type :: proc(p: ^Program, tid: u32) -> u32 {
+	if tid == TYPE_INVALID || tid >= p.type_count do return tid
+	pt := p.types[tid]
+	if pt.kind != .Proc || pt.is_canonical_proc do return tid
+	for i := TYPE_FIRST_USER; i < p.type_count; i += 1 {
+		et := p.types[i]
+		if et.kind != .Proc || !et.is_canonical_proc do continue
+		if et.abi_id != pt.abi_id || et.is_c_vararg != pt.is_c_vararg do continue
+		if et.field_count != pt.field_count || et.return_count != pt.return_count do continue
+		same := true
+		for k in u32(0) ..< pt.field_count {
+			pf := p.fields[pt.first_field + k]
+			ef := p.fields[et.first_field + k]
+			if ef.type_id != pf.type_id || ef.is_variadic != pf.is_variadic || ef.is_c_vararg != pf.is_c_vararg || ef.is_any_int != pf.is_any_int {
+				same = false
+				break
+			}
+		}
+		if !same do continue
+		for k in u32(0) ..< pt.return_count {
+			if p.fields[et.first_return + k].type_id != p.fields[pt.first_return + k].type_id {
+				same = false
+				break
+			}
+		}
+		if same do return i
+	}
+	first_param := p.field_count
+	for k in u32(0) ..< pt.field_count {
+		pf := p.fields[pt.first_field + k]
+		fid := p.field_count
+		p.field_count += 1
+		p.fields[fid] = Field_Info{
+			type_id     = pf.type_id,
+			is_variadic = pf.is_variadic,
+			is_c_vararg = pf.is_c_vararg,
+			is_any_int  = pf.is_any_int,
+		}
+	}
+	first_ret := p.field_count
+	for k in u32(0) ..< pt.return_count {
+		rf := p.fields[pt.first_return + k]
+		fid := p.field_count
+		p.field_count += 1
+		p.fields[fid] = Field_Info{
+			type_id = rf.type_id,
+		}
+	}
+	id := p.type_count
+	p.type_count += 1
+	p.types[id] = Type_Info{
+		kind               = .Proc,
+		calling_convention = pt.calling_convention,
+		abi_id             = pt.abi_id,
+		is_c_vararg        = pt.is_c_vararg,
+		is_canonical_proc  = true,
+		size               = 8,
+		align              = 8,
+		first_field        = first_param,
+		field_count        = pt.field_count,
+		first_return       = first_ret,
+		return_count       = pt.return_count,
+		return_type        = pt.return_type,
+		layout_done        = true,
+	}
+	return id
 }
 
 infer_default_param_type :: proc(p: ^Program, file_index: u32, expr_node: u32) -> u32 {
@@ -2705,13 +2783,20 @@ infer_default_param_type :: proc(p: ^Program, file_index: u32, expr_node: u32) -
 	return TYPE_INT
 }
 
-resolve_proc_signature_masked :: proc(p: ^Program, file_index: u32, params_list: u32, returns_list: u32, comptime_mask: u32, calling_convention: Calling_Convention = .Formula) -> u32 {
+resolve_proc_signature_masked :: proc(p: ^Program, file_index: u32, params_list: u32, returns_list: u32, comptime_mask: u32, calling_convention: Calling_Convention = .Formula, abi_id_in: u32 = 0xFFFFFFFF, canonical: bool = false) -> u32 {
+	abi_id := abi_id_in
+	if abi_id == 0xFFFFFFFF {
+		abi_id = abi_id_for_convention(p, calling_convention)
+	}
 	f := &p.files[file_index]
 	// Resolve parameter and return types into temporary arrays first so any nested
 	// polymorphic struct instantiation cannot interleave entries in `p.fields`.
 	param_nodes: [64]u32
 	param_types: [64]u32
 	param_variadic: [64]bool
+	param_c_vararg: [64]bool
+	param_any_int: [64]bool
+	has_c_vararg := false
 	param_count := u32(0)
 	raw_idx := u32(0)
 	cur := params_list
@@ -2719,8 +2804,24 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: u32, params_list:
 		fn := f.ast.nodes[cur]
 		if (comptime_mask & (u32(1) << raw_idx)) == 0 {
 			param_nodes[param_count] = cur
+			is_cvar := (fn.flags & parser.NODE_FLAG_C_VARARG) != 0 || (fn.a != parser.NO_NODE && (f.ast.nodes[fn.a].flags & parser.NODE_FLAG_C_VARARG) != 0)
+			if is_cvar {
+				if fn.next != parser.NO_NODE {
+					program_error(p, file_index, fn.token, "#c_vararg parameter must be the last parameter")
+				}
+				if abi_get_descriptor(p, abi_id).variadic_arguments_rule == .None {
+					program_error(p, file_index, fn.token, "#c_vararg requires a calling convention with a variadic arguments rule")
+				}
+				param_c_vararg[param_count] = true
+				param_variadic[param_count] = true
+				has_c_vararg = true
+			}
+			param_any_int[param_count] = (fn.flags & parser.NODE_FLAG_ANY_INT) != 0
 			if fn.a == parser.NO_NODE && fn.b != parser.NO_NODE {
 				param_types[param_count] = infer_default_param_type(p, file_index, fn.b)
+			} else if fn.a != parser.NO_NODE && f.ast.nodes[fn.a].kind == .Type_Slice && f.ast.nodes[fn.a].a == parser.NO_NODE {
+				param_types[param_count] = type_slice(p, TYPE_ANY)
+				param_variadic[param_count] = true
 			} else {
 				param_types[param_count] = resolve_type_node(p, file_index, fn.a)
 				if fn.a != parser.NO_NODE && (f.ast.nodes[fn.a].flags & parser.NODE_FLAG_VARIADIC) != 0 {
@@ -2744,6 +2845,32 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: u32, params_list:
 		if p.in_pointer_type_depth == 0 do ensure_type_layout(p, ret_types[ret_count])
 		ret_count += 1
 		cur = fn.next
+	}
+
+	// Intern canonical procedure types structurally by `(abi_id, is_c_vararg, param_types, return_types)`.
+	if canonical {
+		for i := TYPE_FIRST_USER; i < p.type_count; i += 1 {
+			et := p.types[i]
+			if et.kind != .Proc || !et.is_canonical_proc do continue
+			if et.abi_id != abi_id || et.is_c_vararg != has_c_vararg do continue
+			if et.field_count != param_count || et.return_count != ret_count do continue
+			same := true
+			for k in u32(0) ..< param_count {
+				ef := p.fields[et.first_field + k]
+				if ef.type_id != param_types[k] || ef.is_variadic != param_variadic[k] || ef.is_c_vararg != param_c_vararg[k] || ef.is_any_int != param_any_int[k] {
+					same = false
+					break
+				}
+			}
+			if !same do continue
+			for k in u32(0) ..< ret_count {
+				if p.fields[et.first_return + k].type_id != ret_types[k] {
+					same = false
+					break
+				}
+			}
+			if same do return i
+		}
 	}
 
 	first_param := p.field_count
@@ -2773,7 +2900,8 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: u32, params_list:
 			is_scope_caller    = is_scaller,
 			is_using           = (fn.flags & parser.NODE_FLAG_USING) != 0,
 			is_variadic        = param_variadic[i],
-			is_any_int         = (fn.flags & parser.NODE_FLAG_ANY_INT) != 0,
+			is_c_vararg        = param_c_vararg[i],
+			is_any_int         = param_any_int[i],
 			note_file          = file_index,
 			note_list          = fn.notes,
 		}
@@ -2842,6 +2970,9 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: u32, params_list:
 	p.types[id] = Type_Info{
 		kind               = .Proc,
 		calling_convention = calling_convention,
+		abi_id             = abi_id,
+		is_c_vararg        = has_c_vararg,
+		is_canonical_proc  = canonical,
 		size               = 8,
 		align              = 8,
 		first_field        = first_param,
@@ -4062,17 +4193,43 @@ eval_const_int :: proc(p: ^Program, file_index: u32, node: u32) -> (value: i64, 
 			cur := n.b
 			for cur != parser.NO_NODE {
 				en := f.ast.nodes[cur]
-				ev := i64(0)
-				eok := false
-				if en.kind == .Expr_Selector && en.a == parser.NO_NODE && p.types[bt.element_type].kind == .Enum {
-					ev, eok = lookup_enum_member(p, bt.element_type, node_tok_text(p, file_index, en.token))
+				if en.kind == .Switch_Range {
+					lo_v := i64(0)
+					lo_ok := false
+					hi_v := i64(0)
+					hi_ok := false
+					lan := f.ast.nodes[en.a]
+					han := f.ast.nodes[en.b]
+					if lan.kind == .Expr_Selector && lan.a == parser.NO_NODE && p.types[bt.element_type].kind == .Enum {
+						lo_v, lo_ok = lookup_enum_member(p, bt.element_type, node_tok_text(p, file_index, lan.token))
+					} else {
+						lo_v, lo_ok = eval_const_int(p, file_index, en.a)
+					}
+					if han.kind == .Expr_Selector && han.a == parser.NO_NODE && p.types[bt.element_type].kind == .Enum {
+						hi_v, hi_ok = lookup_enum_member(p, bt.element_type, node_tok_text(p, file_index, han.token))
+					} else {
+						hi_v, hi_ok = eval_const_int(p, file_index, en.b)
+					}
+					if !lo_ok || !hi_ok do return 0, false
+					end_v := hi_v if (en.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 else hi_v - 1
+					for v := lo_v; v <= end_v; v += 1 {
+						bit := v - bt.bit_set_low
+						if bit < 0 || bit >= 64 do return 0, false
+						mask |= u64(1) << u64(bit)
+					}
 				} else {
-					ev, eok = eval_const_int(p, file_index, cur)
+					ev := i64(0)
+					eok := false
+					if en.kind == .Expr_Selector && en.a == parser.NO_NODE && p.types[bt.element_type].kind == .Enum {
+						ev, eok = lookup_enum_member(p, bt.element_type, node_tok_text(p, file_index, en.token))
+					} else {
+						ev, eok = eval_const_int(p, file_index, cur)
+					}
+					if !eok do return 0, false
+					bit := ev - bt.bit_set_low
+					if bit < 0 || bit >= 64 do return 0, false
+					mask |= u64(1) << u64(bit)
 				}
-				if !eok do return 0, false
-				bit := ev - bt.bit_set_low
-				if bit < 0 || bit >= 64 do return 0, false
-				mask |= u64(1) << u64(bit)
 				cur = en.next
 			}
 			return i64(mask), true
@@ -4894,6 +5051,7 @@ types_assignable :: proc(p: ^Program, dst: u32, src: u32) -> bool {
 		return true
 	}
 	if dt.kind == .Proc && st.kind == .Proc {
+		if dt.abi_id != st.abi_id || dt.is_c_vararg != st.is_c_vararg do return false
 		if dt.field_count != st.field_count || dt.return_count != st.return_count do return false
 		for i in 0 ..< dt.field_count {
 			dp := p.fields[dt.first_field + i].type_id
@@ -5622,7 +5780,8 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 		}
 	}
 
-	inst_proc_type := resolve_proc_signature_masked(p, inst_file_id, tdecl.a, tdecl.b, comptime_mask, tsym.calling_convention)
+	inst_abi_id, _ := resolve_proc_abi(p, inst_file_id, tdecl.flags, tdecl.abi_expr, tdecl.token)
+	inst_proc_type := resolve_proc_signature_masked(p, inst_file_id, tdecl.a, tdecl.b, comptime_mask, tsym.calling_convention, inst_abi_id, false)
 	new_sid := p.symbol_count
 	p.symbol_count += 1
 	p.symbols[new_sid] = Symbol_Info{
@@ -5633,6 +5792,7 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 		decl_node          = tsym.decl_node,
 		type_id            = inst_proc_type,
 		calling_convention = tsym.calling_convention,
+		abi_id             = inst_abi_id,
 		comptime_arg_mask  = comptime_mask,
 		checked            = true,
 	}
@@ -5829,7 +5989,8 @@ instantiate_poly_proc_from_type :: proc(bc: ^Body_Checker, template_sym: u32, ex
 	}
 	p.poly_depth += 1
 
-	inst_proc_type := resolve_proc_signature_masked(p, inst_file_id, tdecl.a, tdecl.b, 0, tsym.calling_convention)
+	inst_abi_id, _ := resolve_proc_abi(p, inst_file_id, tdecl.flags, tdecl.abi_expr, tdecl.token)
+	inst_proc_type := resolve_proc_signature_masked(p, inst_file_id, tdecl.a, tdecl.b, 0, tsym.calling_convention, inst_abi_id, false)
 	new_sid := p.symbol_count
 	p.symbol_count += 1
 	p.symbols[new_sid] = Symbol_Info{
@@ -5840,6 +6001,7 @@ instantiate_poly_proc_from_type :: proc(bc: ^Body_Checker, template_sym: u32, ex
 		decl_node          = tsym.decl_node,
 		type_id            = inst_proc_type,
 		calling_convention = tsym.calling_convention,
+		abi_id             = inst_abi_id,
 		require_results    = tsym.require_results,
 		comptime_arg_mask  = 0,
 		checked            = true,
@@ -6524,11 +6686,27 @@ bind_call_args_checked :: proc(bc: ^Body_Checker, call_node: u32, proc_type: u32
 				program_error(p, bc.file_index, an.token, "positional argument cannot follow named argument")
 				return false
 			}
-			// Handle trailing variadic parameter `..T`.
+			// Handle trailing variadic parameter `..T` or C variadic `#c_vararg`.
 			if pt.field_count > 0 && p.fields[pt.first_field + pt.field_count - 1].is_variadic && pos_idx >= pt.field_count - 1 {
 				vidx := pt.field_count - 1
 				given[vidx] = true
-				vslice := p.fields[pt.first_field + vidx].type_id
+				vpf := p.fields[pt.first_field + vidx]
+				if vpf.is_c_vararg {
+					arg_type := check_expr(bc, val_node, TYPE_INVALID)
+					if bc.hit_polymorphic_call do return false
+					if arg_type != TYPE_INVALID {
+						ut := type_unwrap_distinct(p, arg_type)
+						k := p.types[ut].kind
+						valid_c_arg := k == .Bool || k == .Int || k == .Float || k == .Enum || k == .Pointer || k == .Rawptr || k == .Proc || k == .Nil || k == .Cstring || k == .String || k == .Typeid || k == .Untyped_Int || k == .Untyped_Float || k == .Untyped_Bool || k == .Untyped_String || (k == .Bit_Set && p.types[ut].size <= 8)
+						if !valid_c_arg {
+							program_error(p, bc.file_index, f.ast.nodes[val_node].token, "unsupported argument type for #c_vararg")
+							return false
+						}
+					}
+					arg = an.next
+					continue
+				}
+				vslice := vpf.type_id
 				if (an.flags & parser.NODE_FLAG_VARIADIC) != 0 {
 					arg_type := check_expr(bc, val_node, vslice)
 					if bc.hit_polymorphic_call do return false
@@ -6926,7 +7104,9 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: u32) -> u32 {
 		is_poly_lit := (n.flags & parser.NODE_FLAG_POLYMORPHIC) != 0
 		is_expand_lit := (n.flags & parser.NODE_FLAG_EXPAND) != 0
 		lit_conv := calling_convention_from_flags(n.flags)
-		ptype := TYPE_VOID if is_poly_lit else resolve_proc_signature(p, bc.file_index, n.a, n.b, lit_conv)
+		lit_abi_id, lit_abi_ok := resolve_proc_abi(p, bc.file_index, n.flags, n.abi_expr, n.token)
+		if !lit_abi_ok do return TYPE_INVALID
+		ptype := TYPE_VOID if is_poly_lit else resolve_proc_signature_abi(p, bc.file_index, n.a, n.b, lit_conv, lit_abi_id, false)
 		if !is_poly_lit {
 			validate_proc_scope_rules(p, bc.file_index, n.token, ptype, is_expand_lit)
 		}
@@ -6939,6 +7119,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: u32) -> u32 {
 			is_polymorphic     = is_poly_lit,
 			is_expand          = is_expand_lit,
 			calling_convention = lit_conv,
+			abi_id             = lit_abi_id,
 			nested_scope       = capture_nested_scope(p, bc),
 		})
 		f.node_symbols[node] = asid
@@ -7807,12 +7988,22 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: u32) -> u32 {
 		} else if t.kind == .Bit_Set {
 			cur := n.b
 			for cur != parser.NO_NODE {
-				val_t := check_expr(bc, cur, t.element_type)
-				if !types_assignable(p, t.element_type, val_t) {
-					program_error(p, bc.file_index, f.ast.nodes[cur].token, "incompatible element type in bit_set literal")
-					return TYPE_INVALID
+				en := f.ast.nodes[cur]
+				if en.kind == .Switch_Range {
+					lo_t := check_expr(bc, en.a, t.element_type)
+					hi_t := check_expr(bc, en.b, t.element_type)
+					if !types_assignable(p, t.element_type, lo_t) || !types_assignable(p, t.element_type, hi_t) {
+						program_error(p, bc.file_index, en.token, "incompatible range bound type in bit_set literal")
+						return TYPE_INVALID
+					}
+				} else {
+					val_t := check_expr(bc, cur, t.element_type)
+					if !types_assignable(p, t.element_type, val_t) {
+						program_error(p, bc.file_index, en.token, "incompatible element type in bit_set literal")
+						return TYPE_INVALID
+					}
 				}
-				cur = f.ast.nodes[cur].next
+				cur = en.next
 			}
 		}
 		result = tid
@@ -10453,6 +10644,7 @@ build_context_type :: proc(p: ^Program) {
 	p.types[handler_tid] = Type_Info{
 		kind               = .Proc,
 		calling_convention = .Contextless,
+		abi_id             = abi_id_for_convention(p, .Contextless),
 		size               = 8,
 		align              = 8,
 		first_field        = hf,
@@ -10547,7 +10739,7 @@ check_context_closure :: proc(p: ^Program) {
 	}
 	for sid := u32(1); sid < p.symbol_count; sid += 1 {
 		sym := p.symbols[sid]
-		if sym.kind == .Proc && !calling_convention_has_context(sym.calling_convention) && sym.uses_context {
+		if sym.kind == .Proc && !abi_has_context(p, sym.abi_id) && sym.uses_context {
 			program_error(p, sym.context_use_file, sym.context_use_tok, "a procedure of the form \"c\", \"win64\" or \"contextless\" has no context here")
 		}
 	}
@@ -10807,6 +10999,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 					sym.is_expand = ts.is_expand
 					sym.is_foreign = ts.is_foreign
 					sym.calling_convention = ts.calling_convention
+					sym.abi_id = ts.abi_id
 					alias_changed = true
 				} else if p.symbols[target_sym].kind == .Const || p.symbols[target_sym].kind == .Proc_Group {
 					sym.kind = p.symbols[target_sym].kind
@@ -10835,6 +11028,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 			sym.is_expand = ts.is_expand
 			sym.is_foreign = ts.is_foreign
 			sym.calling_convention = ts.calling_convention
+			sym.abi_id = ts.abi_id
 		}
 	}
 	for sid := start_sid; sid < p.symbol_count; sid += 1 {
@@ -10870,8 +11064,18 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 			if sym.kind == .Proc {
 				f := &p.files[sym.file_index]
 				n := f.ast.nodes[sym.decl_node]
-				sym.type_id = resolve_proc_signature(p, sym.file_index, n.a, n.b, sym.calling_convention)
-				validate_proc_scope_rules(p, sym.file_index, n.token, sym.type_id, false)
+				f_abi_id := u32(0)
+				f_abi_ok := true
+				if n.abi_expr != parser.NO_NODE {
+					f_abi_id, f_abi_ok = resolve_proc_abi(p, sym.file_index, n.flags, n.abi_expr, n.token)
+				} else {
+					f_abi_id = abi_id_for_convention(p, sym.calling_convention)
+				}
+				if f_abi_ok {
+					sym.abi_id = f_abi_id
+					sym.type_id = resolve_proc_signature_abi(p, sym.file_index, n.a, n.b, sym.calling_convention, sym.abi_id, false)
+					validate_proc_scope_rules(p, sym.file_index, n.token, sym.type_id, false)
+				}
 			}
 			continue
 		}
@@ -10900,10 +11104,14 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 		} else if sym.kind == .Proc {
 			f := &p.files[sym.file_index]
 			n := f.ast.nodes[sym.decl_node]
-			sym.type_id = resolve_proc_signature(p, sym.file_index, n.a, n.b, sym.calling_convention)
-			validate_proc_scope_rules(p, sym.file_index, n.token, sym.type_id, sym.is_expand)
-			if sym.calling_convention == .Win64 && sym.type_id != TYPE_INVALID && p.types[sym.type_id].return_count > 1 {
-				program_error(p, sym.file_index, n.token, "a procedure of the form \"win64\" has at most one result")
+			p_abi_id, p_abi_ok := resolve_proc_abi(p, sym.file_index, n.flags, n.abi_expr, n.token)
+			if p_abi_ok {
+				sym.abi_id = p_abi_id
+				sym.type_id = resolve_proc_signature_abi(p, sym.file_index, n.a, n.b, sym.calling_convention, sym.abi_id, false)
+				validate_proc_scope_rules(p, sym.file_index, n.token, sym.type_id, sym.is_expand)
+				if sym.calling_convention == .Win64 && n.abi_expr == parser.NO_NODE && sym.type_id != TYPE_INVALID && p.types[sym.type_id].return_count > 1 {
+					program_error(p, sym.file_index, n.token, "a procedure of the form \"win64\" has at most one result")
+				}
 			}
 		}
 	}
@@ -10921,10 +11129,20 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 		sym := &p.symbols[sid]
 		if sym.is_polymorphic || sym.alias_target != 0 do continue
 		if sym.is_foreign {
-			if sym.kind == .Proc {
+			if sym.kind == .Proc && sym.type_id == TYPE_INVALID {
 				f := &p.files[sym.file_index]
 				n := f.ast.nodes[sym.decl_node]
-				sym.type_id = resolve_proc_signature(p, sym.file_index, n.a, n.b, sym.calling_convention)
+				f_abi_id := u32(0)
+				f_abi_ok := true
+				if n.abi_expr != parser.NO_NODE {
+					f_abi_id, f_abi_ok = resolve_proc_abi(p, sym.file_index, n.flags, n.abi_expr, n.token)
+				} else {
+					f_abi_id = abi_id_for_convention(p, sym.calling_convention)
+				}
+				if f_abi_ok {
+					sym.abi_id = f_abi_id
+					sym.type_id = resolve_proc_signature_abi(p, sym.file_index, n.a, n.b, sym.calling_convention, sym.abi_id, false)
+				}
 			}
 			continue
 		}

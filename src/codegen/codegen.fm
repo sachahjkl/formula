@@ -2501,17 +2501,35 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 		cg_push(cg, REG_RAX)
 		cur := n.b
 		for cur != parser.NO_NODE {
-			emit_expr_scalar(cg, cur)
-			if bt.bit_set_low != 0 {
-				emit_sub_ri32(&cg.code, REG_RAX, i32(bt.bit_set_low))
+			en := f.ast.nodes[cur]
+			if en.kind == .Switch_Range {
+				lo_v, lo_ok := checker.eval_const_int(p, cg.file_index, en.a)
+				hi_v, hi_ok := checker.eval_const_int(p, cg.file_index, en.b)
+				if lo_ok && hi_ok {
+					end_v := hi_v if (en.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 else hi_v - 1
+					rmask := u64(0)
+					for v := lo_v; v <= end_v; v += 1 {
+						bit := v - bt.bit_set_low
+						if bit >= 0 && bit < 64 do rmask |= u64(1) << u64(bit)
+					}
+					emit_mov_ri64(&cg.code, REG_RAX, rmask)
+					cg_pop(cg, REG_RDX)
+					emit_alu_rr(&cg.code, 0x09, REG_RAX, REG_RDX)
+					cg_push(cg, REG_RAX)
+				}
+			} else {
+				emit_expr_scalar(cg, cur)
+				if bt.bit_set_low != 0 {
+					emit_sub_ri32(&cg.code, REG_RAX, i32(bt.bit_set_low))
+				}
+				emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
+				emit_mov_ri64(&cg.code, REG_RAX, 1)
+				emit_shift_cl(&cg.code, 4, REG_RAX)
+				cg_pop(cg, REG_RDX)
+				emit_alu_rr(&cg.code, 0x09, REG_RAX, REG_RDX)
+				cg_push(cg, REG_RAX)
 			}
-			emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
-			emit_mov_ri64(&cg.code, REG_RAX, 1)
-			emit_shift_cl(&cg.code, 4, REG_RAX)
-			cg_pop(cg, REG_RDX)
-			emit_alu_rr(&cg.code, 0x09, REG_RAX, REG_RDX)
-			cg_push(cg, REG_RAX)
-			cur = f.ast.nodes[cur].next
+			cur = en.next
 		}
 		cg_pop(cg, REG_RAX)
 		emit_extend(&cg.code, REG_RAX, bt.size, false)
@@ -4092,7 +4110,7 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 		callee_uses_stack_block := false
 		if sym > 0 && sym < checker.CT_SYMBOL_BASE && p.symbols[sym].kind == .Proc {
 			callee_abi := abi_descriptor_for_proc_type(cg, p.symbols[sym].type_id)
-			callee_uses_stack_block = callee_abi.aggregate_rule == .Stack_Block
+			callee_uses_stack_block = !abi_uses_register_arguments(&callee_abi) && callee_abi.aggregate_rule == .Stack_Block && callee_abi.indirect_return_mode == .Dedicated_Register && callee_abi.indirect_return_register == .Rdi && callee_abi.return_kind == .Return
 		}
 		if cg.release && !has_tuple_arg && !has_var && callee_uses_stack_block {
 			emit_call_direct_scalar(cg, node, sym, tid, ret_size)
@@ -4529,6 +4547,55 @@ emit_inlined_call :: proc(cg: ^Codegen, call_node: u32, callee_sym: u32) {
 	cg.fold_gen += 1
 }
 
+// Reports whether a `#c_vararg` argument passes as a promoted `f64` floating-point value.
+c_vararg_is_float :: proc(p: ^checker.Program, raw_t: u32) -> bool {
+	if raw_t == checker.TYPE_INVALID do return false
+	ut := checker.type_unwrap_distinct(p, raw_t)
+	k := p.types[ut].kind
+	return k == .Float || k == .Untyped_Float
+}
+
+// Evaluates one `#c_vararg` argument with C default argument promotions (`f32 -> f64`,
+// narrow integers sign/zero-extended to 64 bits, string -> raw data pointer) into `[rsp + slot_off]`.
+emit_c_vararg_arg_to_slot :: proc(cg: ^Codegen, arg_node: u32, slot_off: i32) {
+	p := cg.program
+	f := &p.files[cg.file_index]
+	raw_t := f.node_types[arg_node]
+	if raw_t == checker.TYPE_INVALID {
+		emit_expr_scalar(cg, arg_node)
+		emit_store_mem(&cg.code, REG_RSP, slot_off, REG_RAX, 8)
+		return
+	}
+	ut := checker.type_unwrap_distinct(p, raw_t)
+	k := p.types[ut].kind
+	if k == .Float || k == .Untyped_Float {
+		emit_expr_scalar(cg, arg_node)
+		if k == .Float && p.types[ut].size == 4 {
+			emit_movd_xmm_gpr(&cg.code, XMM_0, REG_RAX)
+			emit_cvtss2sd(&cg.code, XMM_0, XMM_0)
+			emit_movq_gpr_xmm(&cg.code, REG_RAX, XMM_0)
+		}
+		emit_store_mem(&cg.code, REG_RSP, slot_off, REG_RAX, 8)
+		return
+	}
+	if k == .String {
+		cg_sub_rsp(cg, 16)
+		emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+		emit_expr_into(cg, arg_node, REG_RDI)
+		emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+		cg_add_rsp(cg, 16)
+		emit_store_mem(&cg.code, REG_RSP, slot_off, REG_RAX, 8)
+		return
+	}
+	emit_expr_scalar(cg, arg_node)
+	if (k == .Int || k == .Enum) && p.types[ut].size < 8 {
+		emit_extend(&cg.code, REG_RAX, p.types[ut].size, scalar_load_signed(p, ut))
+	} else if k == .Bool || k == .Untyped_Bool {
+		emit_extend(&cg.code, REG_RAX, 1, false)
+	}
+	emit_store_mem(&cg.code, REG_RSP, slot_off, REG_RAX, 8)
+}
+
 // Emits a shared-slot register-ABI procedure call (e.g. Win64: `rcx, rdx, r8, r9` paired with `xmm0..xmm3`, shadow space).
 emit_call_shared_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8, abi: ^Abi_Descriptor) {
 	p := cg.program
@@ -4549,16 +4616,46 @@ emit_call_shared_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8, ab
 		cg_push(cg, REG_RAX)
 	}
 
+	is_c_vararg := pt.is_c_vararg
+	has_variadic := !is_c_vararg && pt.field_count > 0 && p.fields[pt.first_field + pt.field_count - 1].is_variadic
+	fixed_count := pt.field_count - 1 if (has_variadic || is_c_vararg) else pt.field_count
+
+	cvar_nodes: [64]u32
+	cvar_is_float: [64]bool
+	cvar_count := u32(0)
+	if is_c_vararg {
+		scan := n.b
+		r_i := u32(0)
+		p_i := u32(0)
+		for scan != parser.NO_NODE {
+			sn := f.ast.nodes[scan]
+			if sn.kind != .Field_Init && (comptime_mask & (u32(1) << r_i)) != 0 {
+				r_i += 1
+				scan = sn.next
+				continue
+			}
+			if sn.kind != .Field_Init {
+				if p_i >= fixed_count && cvar_count < 64 {
+					cvar_nodes[cvar_count] = scan
+					cvar_is_float[cvar_count] = c_vararg_is_float(p, f.node_types[scan])
+					cvar_count += 1
+				}
+				p_i += 1
+			}
+			r_i += 1
+			scan = sn.next
+		}
+	}
+
 	first_param_slot := u32(1) if uses_sret else u32(0)
-	total_slots := first_param_slot + pt.field_count
+	total_slots := first_param_slot + (fixed_count + cvar_count if is_c_vararg else pt.field_count)
 	shadow_slots := u32(abi.shadow_space) / 8
 	slot_count := total_slots if total_slots > shadow_slots else shadow_slots
 	stack_align := int(abi.stack_alignment)
+	if stack_align < 16 do stack_align = 16
 	slots_bytes := u32(memory.align_forward(int(slot_count * 8), stack_align))
 
 	// Reserve stack temp copies for any non-scalar (aggregate) arguments passed by pointer per Win64 ABI.
-	has_variadic := pt.field_count > 0 && p.fields[pt.first_field + pt.field_count - 1].is_variadic
-	fixed_count := pt.field_count - 1 if has_variadic else pt.field_count
 	var_count := u32(0)
 	var_first_arg := parser.NO_NODE
 	var_is_spread := false
@@ -4600,7 +4697,8 @@ emit_call_shared_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8, ab
 
 	agg_offsets: [64]u32
 	agg_total := u32(0)
-	for i in 0 ..< pt.field_count {
+	agg_param_limit := fixed_count if is_c_vararg else pt.field_count
+	for i in 0 ..< agg_param_limit {
 		if i >= 64 do break
 		pf := p.fields[pt.first_field + i]
 		if !is_scalar_type(p, pf.type_id) {
@@ -4641,14 +4739,14 @@ emit_call_shared_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8, ab
 			arg = an.next
 			continue
 		}
-		if has_variadic && an.kind != .Field_Init && pos_idx >= fixed_count {
+		if (has_variadic || is_c_vararg) && an.kind != .Field_Init && pos_idx >= fixed_count {
 			break
 		}
 		target_idx := u32(0)
 		val_node := arg
 		if an.kind == .Field_Init {
 			pname := checker.node_tok_text(p, cg.file_index, an.token)
-			for k in 0 ..< pt.field_count {
+			for k in 0 ..< agg_param_limit {
 				if p.fields[pt.first_field + k].name == pname {
 					target_idx = k
 					break
@@ -4659,7 +4757,7 @@ emit_call_shared_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8, ab
 			target_idx = pos_idx
 			pos_idx += 1
 		}
-		if target_idx < pt.field_count && target_idx < 64 {
+		if target_idx < agg_param_limit && target_idx < 64 {
 			given[target_idx] = true
 			pf := p.fields[pt.first_field + target_idx]
 			slot_off := i32((first_param_slot + target_idx) * 8)
@@ -4676,7 +4774,13 @@ emit_call_shared_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8, ab
 		raw_idx += 1
 		arg = an.next
 	}
-	if has_variadic && fixed_count < 64 {
+	if is_c_vararg {
+		if fixed_count < 64 do given[fixed_count] = true
+		for k in u32(0) ..< cvar_count {
+			slot_off := i32((first_param_slot + fixed_count + k) * 8)
+			emit_c_vararg_arg_to_slot(cg, cvar_nodes[k], slot_off)
+		}
+	} else if has_variadic && fixed_count < 64 {
 		given[fixed_count] = true
 		vpf := p.fields[pt.first_field + fixed_count]
 		aoff := i32(agg_offsets[fixed_count])
@@ -4708,7 +4812,7 @@ emit_call_shared_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8, ab
 
 	// Evaluate omitted default arguments.
 	saved_file := cg.file_index
-	for i in 0 ..< pt.field_count {
+	for i in 0 ..< agg_param_limit {
 		if i < 64 && given[i] do continue
 		pf := p.fields[pt.first_field + i]
 		slot_off := i32((first_param_slot + i) * 8)
@@ -4734,10 +4838,15 @@ emit_call_shared_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8, ab
 		}
 	}
 
-	// Load indirect callee into R10 and sret return pointer (if any) into slot 0.
+	// Materialize shared register slots from `abi.integer_arguments` / `abi.float_arguments`.
+	max_reg_slots := u32(abi.integer_argument_count)
+	reg_slots := total_slots if total_slots < max_reg_slots else max_reg_slots
+	call_reg := abi_pick_indirect_call_reg(abi, reg_slots, false)
+
+	// Load indirect callee and sret return pointer (if any) into slot 0.
 	saved_slot := i32(total_push)
 	if !is_direct {
-		emit_load_mem(&cg.code, REG_R10, REG_RSP, saved_slot, 8, false)
+		emit_load_mem(&cg.code, call_reg, REG_RSP, saved_slot, 8, false)
 		saved_slot += 8
 	}
 	if uses_sret {
@@ -4749,15 +4858,22 @@ emit_call_shared_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8, ab
 		emit_store_mem(&cg.code, REG_RSP, 0, REG_RAX, 8)
 	}
 
-	// Materialize shared register slots from `abi.integer_arguments` / `abi.float_arguments`.
-	max_reg_slots := u32(abi.integer_argument_count)
-	reg_slots := total_slots if total_slots < max_reg_slots else max_reg_slots
 	for s in 0 ..< reg_slots {
 		if s == 0 && uses_sret {
 			emit_load_mem(&cg.code, abi_integer_argument_register(abi, 0), REG_RSP, 0, 8, false)
 			continue
 		}
 		pi := s - first_param_slot
+		if is_c_vararg && pi >= fixed_count {
+			vk := pi - fixed_count
+			gpr := abi_integer_argument_register(abi, s)
+			emit_load_mem(&cg.code, gpr, REG_RSP, i32(s * 8), 8, false)
+			if cvar_is_float[vk] && s < u32(abi.float_argument_count) {
+				// Win64 variadic rule mirrors floating-point arguments into both XMM and paired GPR.
+				emit_movq_xmm_gpr(&cg.code, abi_float_argument_register(abi, s), gpr)
+			}
+			continue
+		}
 		pf := p.fields[pt.first_field + pi]
 		if checker.type_is_float(p, pf.type_id) {
 			sz := p.types[checker.type_unwrap_distinct(p, pf.type_id)].size
@@ -4774,20 +4890,24 @@ emit_call_shared_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8, ab
 		at := emit_call_rel32(&cg.code)
 		add_patch(cg, .Call_Rel32, at, callee_sym)
 	} else {
-		emit_call_reg(&cg.code, REG_R10)
+		emit_call_reg(&cg.code, call_reg)
 	}
 
 	// Store scalar return value from the ABI return register into caller's return buffer.
 	if has_ret && !uses_sret {
-		int_ret_reg := register_hardware_index(abi.integer_returns[0])
 		if checker.type_is_float(p, pt.return_type) {
 			flt_ret_reg := register_hardware_index(abi.float_returns[0])
 			sz := p.types[checker.type_unwrap_distinct(p, pt.return_type)].size
-			if sz == 4 do emit_movd_gpr_xmm(&cg.code, int_ret_reg, flt_ret_reg)
-			else do emit_movq_gpr_xmm(&cg.code, int_ret_reg, flt_ret_reg)
+			if sz == 4 do emit_movd_gpr_xmm(&cg.code, REG_RAX, flt_ret_reg)
+			else do emit_movq_gpr_xmm(&cg.code, REG_RAX, flt_ret_reg)
+			emit_load_mem(&cg.code, REG_RDI, REG_RSP, saved_slot, 8, false)
+			emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, type_size_safe(p, pt.return_type))
+		} else {
+			int_ret_reg := register_hardware_index(abi.integer_returns[0])
+			dst_ptr_reg := REG_RCX if int_ret_reg == REG_RDI else REG_RDI
+			emit_load_mem(&cg.code, dst_ptr_reg, REG_RSP, saved_slot, 8, false)
+			emit_store_mem(&cg.code, dst_ptr_reg, 0, int_ret_reg, type_size_safe(p, pt.return_type))
 		}
-		emit_load_mem(&cg.code, REG_RDI, REG_RSP, saved_slot, 8, false)
-		emit_store_mem(&cg.code, REG_RDI, 0, int_ret_reg, type_size_safe(p, pt.return_type))
 	}
 
 	cg_add_rsp(cg, total_push)
@@ -4815,6 +4935,11 @@ emit_call_independent_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u
 		cg_push(cg, REG_RAX)
 	}
 
+	is_c_vararg := pt.is_c_vararg
+	has_variadic := !is_c_vararg && pt.field_count > 0 && p.fields[pt.first_field + pt.field_count - 1].is_variadic
+	fixed_count := pt.field_count - 1 if (has_variadic || is_c_vararg) else pt.field_count
+	fixed_slot_limit := fixed_count if is_c_vararg else pt.field_count
+
 	// Assign independent integer/float register or stack overflow slots and reserve aggregate temp copies.
 	max_int_regs := u32(abi.integer_argument_count)
 	max_flt_regs := u32(abi.float_argument_count)
@@ -4826,7 +4951,7 @@ emit_call_independent_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u
 	int_idx := u32(1) if uses_sret else u32(0)
 	flt_idx := u32(0)
 	stack_idx := u32(0)
-	for i in 0 ..< pt.field_count {
+	for i in 0 ..< fixed_slot_limit {
 		if i >= 64 do break
 		pf := p.fields[pt.first_field + i]
 		if is_scalar_type(p, pf.type_id) && checker.type_is_float(p, pf.type_id) {
@@ -4859,9 +4984,56 @@ emit_call_independent_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u
 		}
 	}
 
+	cvar_nodes: [64]u32
+	cvar_kind: [64]u8
+	cvar_slot: [64]u32
+	cvar_count := u32(0)
+	if is_c_vararg {
+		scan := n.b
+		r_i := u32(0)
+		p_i := u32(0)
+		for scan != parser.NO_NODE {
+			sn := f.ast.nodes[scan]
+			if sn.kind != .Field_Init && (comptime_mask & (u32(1) << r_i)) != 0 {
+				r_i += 1
+				scan = sn.next
+				continue
+			}
+			if sn.kind != .Field_Init {
+				if p_i >= fixed_count && cvar_count < 64 {
+					cvar_nodes[cvar_count] = scan
+					if c_vararg_is_float(p, f.node_types[scan]) {
+						if flt_idx < max_flt_regs {
+							cvar_kind[cvar_count] = 1
+							cvar_slot[cvar_count] = flt_idx
+							flt_sz[flt_idx] = 8
+							flt_idx += 1
+						} else {
+							cvar_kind[cvar_count] = 2
+							cvar_slot[cvar_count] = stack_idx
+							stack_idx += 1
+						}
+					} else {
+						if int_idx < max_int_regs {
+							cvar_kind[cvar_count] = 0
+							cvar_slot[cvar_count] = int_idx
+							int_idx += 1
+						} else {
+							cvar_kind[cvar_count] = 2
+							cvar_slot[cvar_count] = stack_idx
+							stack_idx += 1
+						}
+					}
+					cvar_count += 1
+				}
+				p_i += 1
+			}
+			r_i += 1
+			scan = sn.next
+		}
+	}
+
 	// If callee uses hidden sret but caller ignores return value, reserve a scratch sret buffer.
-	has_variadic := pt.field_count > 0 && p.fields[pt.first_field + pt.field_count - 1].is_variadic
-	fixed_count := pt.field_count - 1 if has_variadic else pt.field_count
 	var_count := u32(0)
 	var_first_arg := parser.NO_NODE
 	var_is_spread := false
@@ -4935,14 +5107,14 @@ emit_call_independent_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u
 			arg = an.next
 			continue
 		}
-		if has_variadic && an.kind != .Field_Init && pos_idx >= fixed_count {
+		if (has_variadic || is_c_vararg) && an.kind != .Field_Init && pos_idx >= fixed_count {
 			break
 		}
 		target_idx := u32(0)
 		val_node := arg
 		if an.kind == .Field_Init {
 			pname := checker.node_tok_text(p, cg.file_index, an.token)
-			for k in 0 ..< pt.field_count {
+			for k in 0 ..< fixed_slot_limit {
 				if p.fields[pt.first_field + k].name == pname {
 					target_idx = k
 					break
@@ -4953,7 +5125,7 @@ emit_call_independent_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u
 			target_idx = pos_idx
 			pos_idx += 1
 		}
-		if target_idx < pt.field_count && target_idx < 64 {
+		if target_idx < fixed_slot_limit && target_idx < 64 {
 			given[target_idx] = true
 			pf := p.fields[pt.first_field + target_idx]
 			slot_off := i32(param_slot[target_idx] * 8)
@@ -4973,7 +5145,15 @@ emit_call_independent_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u
 		raw_idx += 1
 		arg = an.next
 	}
-	if has_variadic && fixed_count < 64 {
+	if is_c_vararg {
+		if fixed_count < 64 do given[fixed_count] = true
+		for k in u32(0) ..< cvar_count {
+			slot_off := i32(cvar_slot[k] * 8)
+			if cvar_kind[k] == 0 do slot_off = i32(gpr_stage_off + cvar_slot[k] * 8)
+			else if cvar_kind[k] == 1 do slot_off = i32(xmm_stage_off + cvar_slot[k] * 8)
+			emit_c_vararg_arg_to_slot(cg, cvar_nodes[k], slot_off)
+		}
+	} else if has_variadic && fixed_count < 64 {
 		given[fixed_count] = true
 		vpf := p.fields[pt.first_field + fixed_count]
 		aoff := i32(agg_base_off + agg_offsets[fixed_count])
@@ -5007,7 +5187,7 @@ emit_call_independent_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u
 
 	// Evaluate omitted default arguments.
 	saved_file := cg.file_index
-	for i in 0 ..< pt.field_count {
+	for i in 0 ..< fixed_slot_limit {
 		if i < 64 && given[i] do continue
 		pf := p.fields[pt.first_field + i]
 		slot_off := i32(param_slot[i] * 8)
@@ -5037,10 +5217,13 @@ emit_call_independent_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u
 		}
 	}
 
-	// Load indirect callee into R10 and sret return pointer (if any) into GPR staging slot 0.
+	needs_sysv_al := is_c_vararg && abi.variadic_arguments_rule == .SysV_Al_Xmm_Count
+	call_reg := abi_pick_indirect_call_reg(abi, int_idx, needs_sysv_al)
+
+	// Load indirect callee and sret return pointer (if any) into GPR staging slot 0.
 	saved_slot := i32(total_push)
 	if !is_direct {
-		emit_load_mem(&cg.code, REG_R10, REG_RSP, saved_slot, 8, false)
+		emit_load_mem(&cg.code, call_reg, REG_RSP, saved_slot, 8, false)
 		saved_slot += 8
 	}
 	if uses_sret {
@@ -5064,25 +5247,33 @@ emit_call_independent_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u
 	for ri in u32(0) ..< int_idx {
 		emit_load_mem(&cg.code, abi_integer_argument_register(abi, ri), REG_RSP, i32(gpr_stage_off + ri * 8), 8, false)
 	}
+	// SysV AMD64 variadic rule: `al` holds the count of vector (XMM) argument registers used.
+	if needs_sysv_al {
+		emit_mov_ri64(&cg.code, REG_RAX, u64(flt_idx))
+	}
 
 	if is_direct {
 		at := emit_call_rel32(&cg.code)
 		add_patch(cg, .Call_Rel32, at, callee_sym)
 	} else {
-		emit_call_reg(&cg.code, REG_R10)
+		emit_call_reg(&cg.code, call_reg)
 	}
 
 	// Store scalar return value from the ABI return register into caller's return buffer.
 	if has_ret && !uses_sret {
-		int_ret_reg := register_hardware_index(abi.integer_returns[0])
 		if checker.type_is_float(p, pt.return_type) {
 			flt_ret_reg := register_hardware_index(abi.float_returns[0])
 			sz := p.types[checker.type_unwrap_distinct(p, pt.return_type)].size
-			if sz == 4 do emit_movd_gpr_xmm(&cg.code, int_ret_reg, flt_ret_reg)
-			else do emit_movq_gpr_xmm(&cg.code, int_ret_reg, flt_ret_reg)
+			if sz == 4 do emit_movd_gpr_xmm(&cg.code, REG_RAX, flt_ret_reg)
+			else do emit_movq_gpr_xmm(&cg.code, REG_RAX, flt_ret_reg)
+			emit_load_mem(&cg.code, REG_RDI, REG_RSP, saved_slot, 8, false)
+			emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, type_size_safe(p, pt.return_type))
+		} else {
+			int_ret_reg := register_hardware_index(abi.integer_returns[0])
+			dst_ptr_reg := REG_RCX if int_ret_reg == REG_RDI else REG_RDI
+			emit_load_mem(&cg.code, dst_ptr_reg, REG_RSP, saved_slot, 8, false)
+			emit_store_mem(&cg.code, dst_ptr_reg, 0, int_ret_reg, type_size_safe(p, pt.return_type))
 		}
-		emit_load_mem(&cg.code, REG_RDI, REG_RSP, saved_slot, 8, false)
-		emit_store_mem(&cg.code, REG_RDI, 0, int_ret_reg, type_size_safe(p, pt.return_type))
 	}
 
 	cg_add_rsp(cg, total_push)
@@ -10592,11 +10783,23 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 	}
 	proc_local_frame := u32(memory.align_forward(int(sym.frame_size + extra_bytes), 16))
 
+	proc_abi := abi_descriptor_for_proc_type(cg, sym.type_id)
+	if proc_abi.return_kind == .Naked {
+		emit_stmt(cg, decl.c)
+		for i in 0 ..< cg.return_count {
+			patch_rel32(&cg.code, cg.return_patches[i], cg.code.length)
+		}
+		sym.code_size = cg.code.length - sym.code_offset
+		return
+	}
+
 	saved_count := cg.regalloc.saved_count
 	saved_aligned := u32(memory.align_forward(int(saved_count * 8), 16))
-	cg.frame_size = proc_local_frame + saved_aligned
+	saved_xmm_count := cg.regalloc.saved_xmm_count
+	saved_xmm_bytes := saved_xmm_count * 16
+	cg.frame_size = proc_local_frame + saved_aligned + saved_xmm_bytes
 
-	// Prologue: push rbp; mov rbp, rsp; sub rsp, proc_local_frame; push callee-saved regs
+	// Prologue: push rbp; mov rbp, rsp; sub rsp, proc_local_frame; push callee-saved regs; save preserved XMMs
 	emit_push(&cg.code, REG_RBP)
 	emit_mov_rr(&cg.code, REG_RBP, REG_RSP)
 	emit_sub_ri32(&cg.code, REG_RSP, i32(proc_local_frame))
@@ -10606,9 +10809,15 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 	if (saved_count & 1) != 0 {
 		emit_sub_ri32(&cg.code, REG_RSP, 8)
 	}
+	if saved_xmm_count > 0 {
+		emit_sub_ri32(&cg.code, REG_RSP, i32(saved_xmm_bytes))
+		xmm_base := i32(proc_local_frame + saved_aligned)
+		for xi in u32(0) ..< saved_xmm_count {
+			emit_movdqu_store(&cg.code, REG_RBP, -(xmm_base + i32((xi + 1) * 16)), cg.regalloc.saved_xmms[xi])
+		}
+	}
 	buf_reset_peephole(&cg.code)
 
-	proc_abi := abi_descriptor_for_proc_type(cg, sym.type_id)
 	if cg.is_entry_main {
 		entry_abi := abi_descriptor_for(.C, cg.target)
 		arg0_reg := abi_integer_argument_register(&entry_abi, 0)
@@ -10801,7 +11010,9 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 				emit_copy_bytes_const(&cg.code, sz)
 			}
 		}
-		emit_add_ri32(&cg.code, REG_RSP, i32(int_reg_count * 8))
+		if int_reg_count > 0 {
+			emit_add_ri32(&cg.code, REG_RSP, i32(int_reg_count * 8))
+		}
 		// Zero-initialize any named return variables.
 		named_idx := pt.field_count
 		for ri in 0 ..< pt.return_count {
@@ -10875,17 +11086,28 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 	for i in 0 ..< cg.return_count {
 		patch_rel32(&cg.code, cg.return_patches[i], epilogue_pos)
 	}
-	if proc_abi.integer_return_count > 0 {
-		int_ret_reg := register_hardware_index(proc_abi.integer_returns[0])
-		if abi_returns_scalar_in_register(cg) && checker.type_is_float(p, pt.return_type) {
+	if abi_returns_scalar_in_register(cg) {
+		if checker.type_is_float(p, pt.return_type) {
 			flt_ret_reg := register_hardware_index(proc_abi.float_returns[0])
 			if p.types[checker.type_unwrap_distinct(p, pt.return_type)].size == 4 {
-				emit_movd_xmm_gpr(&cg.code, flt_ret_reg, int_ret_reg)
+				emit_movd_xmm_gpr(&cg.code, flt_ret_reg, REG_RAX)
 			} else {
-				emit_movq_xmm_gpr(&cg.code, flt_ret_reg, int_ret_reg)
+				emit_movq_xmm_gpr(&cg.code, flt_ret_reg, REG_RAX)
 			}
-		} else if !cg.is_entry_main && proc_abi.indirect_return_in_return_register && abi_uses_indirect_return(p, &proc_abi, sym.type_id) {
-			emit_load_mem(&cg.code, int_ret_reg, REG_RBP, -8, 8, false)
+		} else if proc_abi.integer_return_count > 0 {
+			int_ret_reg := register_hardware_index(proc_abi.integer_returns[0])
+			if int_ret_reg != REG_RAX {
+				emit_mov_rr(&cg.code, int_ret_reg, REG_RAX)
+			}
+		}
+	} else if !cg.is_entry_main && proc_abi.integer_return_count > 0 && proc_abi.indirect_return_in_return_register && abi_uses_indirect_return(p, &proc_abi, sym.type_id) {
+		int_ret_reg := register_hardware_index(proc_abi.integer_returns[0])
+		emit_load_mem(&cg.code, int_ret_reg, REG_RBP, -8, 8, false)
+	}
+	if saved_xmm_count > 0 {
+		xmm_base := i32(proc_local_frame + saved_aligned)
+		for xi in u32(0) ..< saved_xmm_count {
+			emit_movdqu_load(&cg.code, cg.regalloc.saved_xmms[xi], REG_RBP, -(xmm_base + i32((xi + 1) * 16)))
 		}
 	}
 	if saved_count > 0 {
@@ -10896,7 +11118,15 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 	}
 	emit_mov_rr(&cg.code, REG_RSP, REG_RBP)
 	emit_pop(&cg.code, REG_RBP)
-	emit_ret(&cg.code)
+	switch proc_abi.return_kind {
+	case .Return:
+		emit_ret(&cg.code)
+	case .Interrupt_Return:
+		emit_iretq(&cg.code)
+	case .Syscall_Return:
+		emit_sysretq(&cg.code)
+	case .Naked:
+	}
 
 	if cg.release {
 		peephole_compact_proc(cg, proc_start, proc_first_patch)

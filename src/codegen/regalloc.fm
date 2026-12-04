@@ -40,27 +40,33 @@ Local_Reg_Info :: struct {
 	copy_src_lid:     u32,
 	is_dead:          bool,
 	crosses_call:     bool,
+	clobbered_mask:   u32,
 	reg:              u8,
 }
 
 Regalloc_State :: struct {
-	release:           bool,
-	inline_cache:      []u8,
-	first_local:       u32,
-	local_count:       u32,
-	locals:            [REGALLOC_MAX_LOCALS]Local_Reg_Info,
-	pos:               u32,
-	loop_depth:        u32,
-	cur_for_range_lid: u32,
-	in_defer_depth:    u32,
-	call_points:       [REGALLOC_MAX_CALLS]u32,
-	call_count:        u32,
-	all_cross_call:    bool,
-	saved_regs:        [8]u8,
-	saved_count:       u32,
-	free_caller_regs:  [4]u8,
-	free_caller_count: u32,
-	has_inline_calls:  bool,
+	release:               bool,
+	target:                Target_OS,
+	inline_cache:          []u8,
+	first_local:           u32,
+	local_count:           u32,
+	locals:                [REGALLOC_MAX_LOCALS]Local_Reg_Info,
+	pos:                   u32,
+	loop_depth:            u32,
+	cur_for_range_lid:     u32,
+	in_defer_depth:        u32,
+	call_points:           [REGALLOC_MAX_CALLS]u32,
+	call_clobbers:         [REGALLOC_MAX_CALLS]u32,
+	call_count:            u32,
+	all_calls_clobber_mask: u32,
+	all_cross_call:        bool,
+	saved_regs:            [16]u8,
+	saved_count:           u32,
+	saved_xmms:            [16]u8,
+	saved_xmm_count:       u32,
+	free_caller_regs:      [4]u8,
+	free_caller_count:     u32,
+	has_inline_calls:      bool,
 }
 
 // Resolves copy-propagated local aliases to the underlying local id (or returns `lid` unchanged).
@@ -168,13 +174,64 @@ ra_disqualify :: proc(ra: ^Regalloc_State, lid: u32) {
 	ra.locals[rel].addr_taken = true
 }
 
-ra_record_call :: proc(ra: ^Regalloc_State) {
+ra_record_call :: proc(ra: ^Regalloc_State, clobber_mask: u32) {
+	ra.all_calls_clobber_mask |= clobber_mask
 	if int(ra.call_count) < REGALLOC_MAX_CALLS {
 		ra.call_points[ra.call_count] = ra.pos
+		ra.call_clobbers[ra.call_count] = clobber_mask
 		ra.call_count += 1
 	} else {
 		ra.all_cross_call = true
 	}
+}
+
+ra_call_clobber_mask :: proc(p: ^checker.Program, ra: ^Regalloc_State, fi: u32, call_node: u32, sym: u32) -> u32 {
+	f := &p.files[fi]
+	n := f.ast.nodes[call_node]
+	is_direct := sym > 0 && sym < p.symbol_count && p.symbols[sym].kind == .Proc
+	callee_type := p.symbols[sym].type_id if is_direct else f.node_types[n.a]
+	if callee_type == checker.TYPE_INVALID || p.types[callee_type].kind != .Proc {
+		return u32(0xFFFF) & ~u32(transmute(u32)ABI_PRESERVED_SYSV)
+	}
+	pt := p.types[callee_type]
+	callee_abi := p.abi_descriptors[pt.abi_id] if pt.abi_id < p.abi_descriptor_count else abi_descriptor_for(pt.calling_convention, ra.target)
+
+	// Any GPR not preserved by the callee is clobbered across the call.
+	preserved_gprs := u32(transmute(u32)callee_abi.preserved_registers) & u32(0xFFFF)
+	clobber := (u32(0xFFFF) & ~preserved_gprs) | (u32(1) << REG_RAX) | (u32(1) << REG_RDI) | (u32(1) << REG_RCX)
+
+	// Registers loaded by call setup as arguments or indirect target are also clobbered at the call site.
+	int_slots_used := u32(0)
+	if abi_uses_register_arguments(&callee_abi) {
+		uses_sret := abi_uses_indirect_return(p, &callee_abi, callee_type)
+		if pt.is_c_vararg {
+			int_slots_used = u32(callee_abi.integer_argument_count)
+		} else if callee_abi.slot_pairing == .Shared {
+			int_slots_used = (u32(1) if uses_sret else u32(0)) + pt.field_count
+		} else {
+			int_slots_used = u32(1) if uses_sret else u32(0)
+			for i in u32(0) ..< pt.field_count {
+				pf := p.fields[pt.first_field + i]
+				if !(is_scalar_type(p, pf.type_id) && checker.type_is_float(p, pf.type_id)) {
+					int_slots_used += 1
+				}
+			}
+		}
+		if int_slots_used > u32(callee_abi.integer_argument_count) {
+			int_slots_used = u32(callee_abi.integer_argument_count)
+		}
+		for s in u32(0) ..< int_slots_used {
+			clobber |= u32(1) << abi_integer_argument_register(&callee_abi, s)
+		}
+	}
+	if !is_direct {
+		call_reg := abi_pick_indirect_call_reg(&callee_abi, int_slots_used, callee_abi.variadic_arguments_rule == .SysV_Al_Xmm_Count)
+		clobber |= u32(1) << call_reg
+	}
+	if callee_abi.integer_return_count > 0 && pt.return_type != checker.TYPE_VOID {
+		clobber |= u32(1) << register_hardware_index(callee_abi.integer_returns[0])
+	}
+	return clobber
 }
 
 ra_extend_local_live :: proc(ra: ^Regalloc_State, lid: u32) {
@@ -326,7 +383,7 @@ ra_walk_expr :: proc(p: ^checker.Program, ra: ^Regalloc_State, fi: u32, node: u3
 			lt := f.node_types[n.a]
 			rt := f.node_types[n.b]
 			if checker.type_is_string(p, lt) || checker.type_is_string(p, rt) {
-				ra_record_call(ra)
+				ra_record_call(ra, u32(0xFFFF) & ~u32(transmute(u32)ABI_PRESERVED_SYSV))
 			}
 		}
 		return
@@ -465,13 +522,13 @@ ra_walk_expr :: proc(p: ^checker.Program, ra: ^Regalloc_State, fi: u32, node: u3
 		if is_builtin {
 			bi := sym - checker.BUILTIN_SYMBOL_BASE
 			if bi == checker.BUILTIN_SYSCALL {
-				ra_record_call(ra)
+				ra_record_call(ra, u32(0xFFFF) & ~u32(transmute(u32)ABI_PRESERVED_SYSV))
 			}
 		} else if !is_conv {
 			if ra.release && sym > 0 && sym < checker.CT_SYMBOL_BASE && opt_can_inline_cached_slice(p, ra.inline_cache, sym, ra.loop_depth > 0) {
 				ra.has_inline_calls = true
 			} else {
-				ra_record_call(ra)
+				ra_record_call(ra, ra_call_clobber_mask(p, ra, fi, node, sym))
 			}
 		}
 		return
@@ -795,9 +852,20 @@ allocate_proc_registers :: proc(cg: ^Codegen, sym_id: u32) {
 	ra := &cg.regalloc
 	ra^ = Regalloc_State{
 		release      = cg.release,
+		target       = cg.target,
 		inline_cache = cg.inline_cache,
 		first_local  = sym.first_local,
 		local_count  = sym.local_count,
+	}
+
+	proc_abi_early := abi_descriptor_for_proc_type(cg, cg.proc_type)
+	if proc_abi_early.return_kind == .Naked {
+		limit_n := sym.local_count
+		if limit_n > u32(REGALLOC_MAX_LOCALS) do limit_n = u32(REGALLOC_MAX_LOCALS)
+		for i in 0 ..< limit_n {
+			ra.locals[i] = Local_Reg_Info{reg = REG_NONE}
+		}
+		return
 	}
 
 	limit := sym.local_count
@@ -953,7 +1021,7 @@ allocate_proc_registers :: proc(cg: ^Codegen, sym_id: u32) {
 		}
 	}
 
-	// Extend named returns & defer-captured locals to procedure end; compute call-crossing flags.
+	// Extend named returns & defer-captured locals to procedure end; compute call-crossing clobber masks.
 	for i in 0 ..< limit {
 		info := &ra.locals[i]
 		if info.is_named_ret || info.in_defer {
@@ -962,12 +1030,13 @@ allocate_proc_registers :: proc(cg: ^Codegen, sym_id: u32) {
 		if !info.eligible || !info.seen || info.weight == 0 do continue
 		if ra.all_cross_call {
 			info.crosses_call = true
+			info.clobbered_mask = ra.all_calls_clobber_mask
 		} else {
 			for ci in 0 ..< ra.call_count {
 				cp := ra.call_points[ci]
 				if info.first_pos <= cp && cp <= info.last_pos {
 					info.crosses_call = true
-					break
+					info.clobbered_mask |= ra.call_clobbers[ci]
 				}
 			}
 		}
@@ -1009,25 +1078,27 @@ allocate_proc_registers :: proc(cg: ^Codegen, sym_id: u32) {
 		info := &ra.locals[idx]
 		chosen := REG_NONE
 
-		// Tier 1: zero-overhead caller-saved scratch registers for non-call-crossing live ranges.
-		if !info.crosses_call {
-			for ri in 0 ..< caller_pool_len {
-				r := caller_pool[ri]
-				if proc_abi.slot_pairing == .Shared && info.is_param && abi_argument_uses_gpr(&proc_abi, r) {
-					continue
-				}
-				if !ra_reg_conflicts(ra, idx, r) {
-					chosen = r
-					break
-				}
+		// Tier 1: zero-overhead caller-saved scratch registers whenever not clobbered by any crossed call.
+		for ri in 0 ..< caller_pool_len {
+			r := caller_pool[ri]
+			if (info.clobbered_mask & (u32(1) << r)) != 0 {
+				continue
+			}
+			if proc_abi.slot_pairing == .Shared && info.is_param && abi_argument_uses_gpr(&proc_abi, r) {
+				continue
+			}
+			if !ra_reg_conflicts(ra, idx, r) {
+				chosen = r
+				break
 			}
 		}
 
 		// Tier 2a: reuse an already-saved callee-saved register with a disjoint live range.
 		if chosen == REG_NONE {
 			for ci in 0 ..< 5 {
-				if callee_used[ci] && !ra_reg_conflicts(ra, idx, callee_pool[ci]) {
-					chosen = callee_pool[ci]
+				r := callee_pool[ci]
+				if callee_used[ci] && (info.clobbered_mask & (u32(1) << r)) == 0 && !ra_reg_conflicts(ra, idx, r) {
+					chosen = r
 					break
 				}
 			}
@@ -1036,8 +1107,9 @@ allocate_proc_registers :: proc(cg: ^Codegen, sym_id: u32) {
 		// Tier 2b: allocate a fresh callee-saved register for hot locals (weight >= 2).
 		if chosen == REG_NONE && info.weight >= 2 {
 			for ci in 0 ..< 5 {
-				if !callee_used[ci] && !ra_reg_conflicts(ra, idx, callee_pool[ci]) {
-					chosen = callee_pool[ci]
+				r := callee_pool[ci]
+				if !callee_used[ci] && (info.clobbered_mask & (u32(1) << r)) == 0 && !ra_reg_conflicts(ra, idx, r) {
+					chosen = r
 					callee_used[ci] = true
 					break
 				}
@@ -1047,20 +1119,60 @@ allocate_proc_registers :: proc(cg: ^Codegen, sym_id: u32) {
 		info.reg = chosen
 	}
 
+	// Determine active return register(s) which must never be restored by the epilogue.
+	active_int_ret := REG_NONE
+	active_flt_ret := REG_NONE
+	if !cg.is_entry_main {
+		if abi_returns_scalar_in_register(cg) {
+			if checker.type_is_float(p, pt.return_type) {
+				active_flt_ret = register_hardware_index(proc_abi.float_returns[0])
+			} else if proc_abi.integer_return_count > 0 {
+				active_int_ret = register_hardware_index(proc_abi.integer_returns[0])
+			}
+		} else if proc_abi.integer_return_count > 0 && proc_abi.indirect_return_in_return_register && abi_uses_indirect_return(p, &proc_abi, cg.proc_type) {
+			active_int_ret = register_hardware_index(proc_abi.integer_returns[0])
+		}
+	}
+
 	// Assemble deterministic prologue/epilogue callee-saved register save list.
 	// Codegen uses RDI and RSI as internal scratch/copy registers; save them whenever the ABI preserves them.
-	if abi_preserves_gpr(&proc_abi, REG_RDI) {
+	if abi_preserves_gpr(&proc_abi, REG_RDI) && active_int_ret != REG_RDI {
 		ra.saved_regs[ra.saved_count] = REG_RDI
 		ra.saved_count += 1
 	}
-	if abi_preserves_gpr(&proc_abi, REG_RSI) {
+	if abi_preserves_gpr(&proc_abi, REG_RSI) && active_int_ret != REG_RSI {
 		ra.saved_regs[ra.saved_count] = REG_RSI
 		ra.saved_count += 1
 	}
 	for ci in 0 ..< 5 {
-		if callee_used[ci] {
-			ra.saved_regs[ra.saved_count] = callee_pool[ci]
+		r := callee_pool[ci]
+		if callee_used[ci] || (abi_preserves_gpr(&proc_abi, r) && active_int_ret != r && ((ra.all_calls_clobber_mask & (u32(1) << r)) != 0 || proc_abi.return_kind == .Interrupt_Return)) {
+			ra.saved_regs[ra.saved_count] = r
 			ra.saved_count += 1
+		}
+	}
+	// Save any normally volatile GPR that a custom ABI (e.g. Preserve_All, Interrupt) marks preserved.
+	extra_gprs := [7]u8{REG_RAX, REG_RCX, REG_RDX, REG_R8, REG_R9, REG_R10, REG_R11}
+	for r in extra_gprs {
+		if abi_preserves_gpr(&proc_abi, r) && active_int_ret != r {
+			ra.saved_regs[ra.saved_count] = r
+			ra.saved_count += 1
+		}
+	}
+	// Save preserved XMM registers for custom XMM-preserving conventions (Preserve_All, Interrupt).
+	needs_xmm_save := proc_abi.return_kind == .Interrupt_Return
+	for xi in u8(0) ..< u8(6) {
+		if abi_preserves_xmm(&proc_abi, xi) {
+			needs_xmm_save = true
+			break
+		}
+	}
+	if needs_xmm_save {
+		for xi in u8(0) ..< u8(16) {
+			if abi_preserves_xmm(&proc_abi, xi) && active_flt_ret != xi {
+				ra.saved_xmms[ra.saved_xmm_count] = xi
+				ra.saved_xmm_count += 1
+			}
 		}
 	}
 

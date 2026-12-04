@@ -1,0 +1,101 @@
+module c_vararg_test
+
+// Verifies C variadic calling convention (`#c_vararg` / `...`):
+// - parser & typechecker support for all `#c_vararg` syntaxes and structural proc identity
+// - SysV AMD64 variadic lowering (`f32 -> f64` promotion via `cvtss2sd`, `al = xmm_count`)
+// - Win64 variadic lowering (`f32 -> f64` promotion, XMM/GPR shadow mirroring in slots 0..3)
+// - stack-overflow variadic arguments (>6 GPR / >8 XMM) and dynamic ELF64 emission.
+
+import "base:compiler"
+import "formula:abi"
+import "formula:elf"
+
+// Structural type identity across `#c_vararg` syntaxes and `#abi(...)`.
+#assert(typeid_of(proc "sysv" (fmt: cstring, #c_vararg args: ..any) -> i32) == typeid_of(proc "sysv" (fmt: cstring, args: ..#c_vararg any) -> i32))
+#assert(typeid_of(proc "sysv" (fmt: cstring, #c_vararg args: ..any) -> i32) == typeid_of(proc "sysv" (fmt: cstring, args: #c_vararg ..any) -> i32))
+#assert(typeid_of(proc "sysv" (fmt: cstring, #c_vararg args: ..any) -> i32) == typeid_of(proc "sysv" (cstring, ..#c_vararg any) -> i32))
+#assert(typeid_of(proc "sysv" (fmt: cstring, #c_vararg args: ..any) -> i32) == typeid_of(proc "sysv" (cstring, #c_vararg ..any) -> i32))
+#assert(typeid_of(proc "sysv" (fmt: cstring, #c_vararg args: ..any) -> i32) == typeid_of(proc "sysv" (cstring, ...) -> i32))
+#assert(typeid_of(proc "sysv" (fmt: cstring, #c_vararg args: ..any) -> i32) == typeid_of(proc #abi(abi.SysV) (cstring, ...) -> i32))
+#assert(typeid_of(proc "win64" (fmt: cstring, #c_vararg args: ..any) -> i32) == typeid_of(proc #abi(abi.Win64) (cstring, ...) -> i32))
+#assert(typeid_of(proc "sysv" (fmt: cstring, #c_vararg args: ..any) -> i32) != typeid_of(proc "sysv" (cstring) -> i32))
+#assert(typeid_of(proc "sysv" (fmt: cstring, #c_vararg args: ..any) -> i32) != typeid_of(proc "win64" (fmt: cstring, #c_vararg args: ..any) -> i32))
+
+bytes_contain :: proc "contextless" (haystack: []u8, needle: []u8) -> bool {
+	if len(needle) == 0 || len(needle) > len(haystack) do return false
+	limit := len(haystack) - len(needle) + 1
+	for i in 0 ..< limit {
+		matched := true
+		for j in 0 ..< len(needle) {
+			if haystack[i + j] != needle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched do return true
+	}
+	return false
+}
+
+verify_c_vararg_codegen :: proc() -> int {
+	w := compiler.workspace_create()
+	if !compiler.workspace_compile(w, "data/c_vararg_emit.fm") do return 1
+	img := compiler.output_image(w)
+	if len(img) == 0 do return 2
+
+	found_zero := false
+	found_two := false
+	found_win64 := false
+	found_overflow := false
+
+	// Byte sequences verified directly in generated x86-64 machine code:
+	// - `xor eax, eax; call rel32` = 31 C0 E8
+	seq_xor_eax_call := [3]u8{0x31, 0xC0, 0xE8}
+	// - `mov eax, 2; call rel32` = B8 02 00 00 00 E8
+	seq_mov_eax_2_call := [6]u8{0xB8, 0x02, 0x00, 0x00, 0x00, 0xE8}
+	// - `mov eax, 8; call rel32` = B8 08 00 00 00 E8 (capped at 8 XMM registers on SysV)
+	seq_mov_eax_8_call := [6]u8{0xB8, 0x08, 0x00, 0x00, 0x00, 0xE8}
+	// - `cvtss2sd xmm0, xmm0` = F3 0F 5A C0
+	seq_cvtss2sd := [4]u8{0xF3, 0x0F, 0x5A, 0xC0}
+	// - `movq xmm2, r8` = 66 49 0F 6E D0 (Win64 slot 2 float mirrored from r8 into xmm2)
+	seq_win64_mirror_slot2 := [5]u8{0x66, 0x49, 0x0F, 0x6E, 0xD0}
+
+	for i in 0 ..< compiler.procedure_count(w) {
+		name := compiler.procedure_name(w, i)
+		start := compiler.procedure_start(w, i)
+		size := compiler.procedure_size(w, i)
+		if start < 0 || size <= 0 || start + size > len(img) do continue
+		code := img[start : start + size]
+		if name == "call_sysv_zero_xmm" {
+			found_zero = true
+			if !bytes_contain(code, seq_xor_eax_call[:]) do return 10
+		} else if name == "call_sysv_two_xmm" {
+			found_two = true
+			if !bytes_contain(code, seq_cvtss2sd[:]) do return 11
+			if !bytes_contain(code, seq_mov_eax_2_call[:]) do return 12
+		} else if name == "call_win64_float_mirror" {
+			found_win64 = true
+			if !bytes_contain(code, seq_cvtss2sd[:]) do return 13
+			if !bytes_contain(code, seq_win64_mirror_slot2[:]) do return 14
+		} else if name == "call_sysv_overflow" {
+			found_overflow = true
+			if !bytes_contain(code, seq_cvtss2sd[:]) do return 15
+			if !bytes_contain(code, seq_mov_eax_8_call[:]) do return 16
+		}
+	}
+	if !found_zero || !found_two || !found_win64 || !found_overflow do return 20
+
+	// Verify dynamic ELF64 generation for foreign `#c_vararg` procedures.
+	libs := [1]elf.Import_Library{{library_name = "libc.so.6", procedures = nil}}
+	dyn := elf.file_dynamic(w, "main", libs[:])
+	if len(dyn) < 64 do return 21
+	return 0
+}
+
+VERIFY_CVARARG :: #run verify_c_vararg_codegen()
+#assert(VERIFY_CVARARG == 0)
+
+// run: result() == 0
+result :: proc() -> int {
+	return VERIFY_CVARARG
+}
