@@ -33,7 +33,9 @@ program_create :: proc(arena: ^memory.Arena) -> (program: Program, ok: bool) {
 	b_nt, ok11n := memory.arena_allocate_bytes(arena, 32768 * size_of(Ct_Note), align_of(Ct_Note))
 	b_gm, ok12 := memory.arena_allocate_bytes(arena, 16384 * size_of(u32), align_of(u32))
 	b_cc, ok13 := memory.arena_allocate_bytes(arena, 65536 * size_of(Context_Call_Edge), align_of(Context_Call_Edge))
-	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 || !ok9 || !ok9v || !ok9iv || !ok10 || !ok11 || !ok11n || !ok12 || !ok13 do return Program{}, false
+	b_ei, ok14 := memory.arena_allocate_bytes(arena, 4096 * size_of(Expand_Instance), align_of(Expand_Instance))
+	b_ea, ok15 := memory.arena_allocate_bytes(arena, 16384 * size_of(Expand_Arg_Bind), align_of(Expand_Arg_Bind))
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 || !ok9 || !ok9v || !ok9iv || !ok10 || !ok11 || !ok11n || !ok12 || !ok13 || !ok14 || !ok15 do return Program{}, false
 
 	p.modules = ([^]Module_Info)(raw_data(b_mod))[:512]
 	p.files = ([^]Source_File)(raw_data(b_file))[:4096]
@@ -49,6 +51,8 @@ program_create :: proc(arena: ^memory.Arena) -> (program: Program, ok: bool) {
 	p.poly_instances = ([^]Poly_Instance)(raw_data(b_pi))[:16384]
 	p.ct_values = ([^]Ct_Value)(raw_data(b_ct))[:131072]
 	p.ct_notes = ([^]Ct_Note)(raw_data(b_nt))[:32768]
+	p.expand_instances = ([^]Expand_Instance)(raw_data(b_ei))[:4096]
+	p.expand_args = ([^]Expand_Arg_Bind)(raw_data(b_ea))[:16384]
 	p.group_members = ([^]u32)(raw_data(b_gm))[:16384]
 	p.context_calls = ([^]Context_Call_Edge)(raw_data(b_cc))[:65536]
 	p.ct_value_count = 1 // 0 reserved as no value
@@ -108,6 +112,7 @@ program_create :: proc(arena: ^memory.Arena) -> (program: Program, ok: bool) {
 	p.types[TYPE_B64]            = Type_Info{kind = .Bool, size = 8, align = 8, name = "b64", layout_done = true}
 	p.types[TYPE_CSTRING]        = Type_Info{kind = .Cstring, size = 8, align = 8, name = "cstring", layout_done = true}
 	p.types[TYPE_ANY]            = Type_Info{kind = .Any, size = 16, align = 8, name = "any", layout_done = true}
+	p.types[TYPE_SCOPE]          = Type_Info{kind = .Scope, size = 0, align = 1, name = "Scope", layout_done = true}
 	p.type_count = TYPE_FIRST_USER
 
 	// Built-in prelude struct types: Source_Place, Allocator, Logger, and reserved Context.
@@ -1821,6 +1826,9 @@ collect_struct_fields :: proc(
 		}
 		ft := resolve_type_node(p, fi, fn.a)
 		ensure_type_layout(p, ft)
+		if type_contains_scope(p, ft) {
+			program_error(p, fi, fn.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+		}
 		temp_files[count^] = fi
 		temp_nodes[count^] = cur
 		temp_types[count^] = ft
@@ -1858,8 +1866,75 @@ lookup_struct_field_deep :: proc(p: ^Program, struct_type: u32, name: string) ->
 	return TYPE_INVALID, 0, false
 }
 
+type_contains_scope_depth :: proc(p: ^Program, tid: u32, depth: u32) -> bool {
+	if tid == TYPE_INVALID || tid >= p.type_count || depth > 16 do return false
+	if tid == TYPE_SCOPE do return true
+	t := p.types[tid]
+	if t.kind == .Scope do return true
+	if t.kind == .Pointer || t.kind == .Slice || t.kind == .Array || t.kind == .Simd || t.kind == .Distinct || t.kind == .Atomic {
+		return type_contains_scope_depth(p, t.element_type, depth + 1)
+	}
+	if t.kind == .Struct || t.kind == .Union || t.kind == .Tuple {
+		for i in u32(0) ..< t.field_count {
+			if type_contains_scope_depth(p, p.fields[t.first_field + i].type_id, depth + 1) do return true
+		}
+	}
+	if t.kind == .Proc {
+		for i in u32(0) ..< t.field_count {
+			if type_contains_scope_depth(p, p.fields[t.first_field + i].type_id, depth + 1) do return true
+		}
+		for i in u32(0) ..< t.return_count {
+			if type_contains_scope_depth(p, p.fields[t.first_return + i].type_id, depth + 1) do return true
+		}
+	}
+	return false
+}
+
+type_contains_scope :: proc(p: ^Program, tid: u32) -> bool {
+	return type_contains_scope_depth(p, tid, 0)
+}
+
+ast_type_mentions_scope :: proc(p: ^Program, fi: u32, node: u32) -> bool {
+	if node == parser.NO_NODE do return false
+	f := &p.files[fi]
+	n := f.ast.nodes[node]
+	if n.kind == .Type_Named && n.a == 0 && node_tok_text(p, fi, n.token) == "Scope" do return true
+	if n.kind == .Type_Pointer || n.kind == .Type_Slice {
+		return ast_type_mentions_scope(p, fi, n.a)
+	}
+	if n.kind == .Type_Array || n.kind == .Type_Simd {
+		return ast_type_mentions_scope(p, fi, n.b)
+	}
+	return false
+}
+
+validate_proc_scope_rules :: proc(p: ^Program, fi: u32, tok: u32, proc_type: u32, is_expand: bool) {
+	if proc_type == TYPE_INVALID || p.types[proc_type].kind != .Proc do return
+	pt := p.types[proc_type]
+	for pi in u32(0) ..< pt.field_count {
+		pf := p.fields[pt.first_field + pi]
+		if !is_expand {
+			if type_contains_scope(p, pf.type_id) {
+				program_error(p, fi, tok, "Scope is a compile-time-only type and can only be used in #expand parameters")
+			}
+		} else {
+			// Inside #expand, a parameter may be `Scope` directly, not `^Scope` / `[]Scope` / `[N]Scope`.
+			if pf.type_id != TYPE_SCOPE && type_contains_scope(p, pf.type_id) {
+				program_error(p, fi, tok, "Scope is a compile-time-only type and can only be used in #expand parameters")
+			}
+		}
+	}
+	for ri in u32(0) ..< pt.return_count {
+		rf := p.fields[pt.first_return + ri]
+		if type_contains_scope(p, rf.type_id) {
+			program_error(p, fi, tok, "Scope is a compile-time-only type and can only be used in #expand parameters")
+		}
+	}
+}
+
 prelude_type_lookup :: proc(p: ^Program, name: string) -> u32 {
 	if name == "Code" do return TYPE_CODE
+	if name == "Scope" do return TYPE_SCOPE
 	if name == "Context" do return p.context_type
 	if name == "Source_Place" do return p.place_type
 	if name == "Allocator" do return p.allocator_type
@@ -2003,6 +2078,9 @@ resolve_anon_union :: proc(p: ^Program, file_index: u32, node: u32) -> u32 {
 		fn := f.ast.nodes[cur]
 		vt := resolve_type_node(p, file_index, fn.a)
 		ensure_type_layout(p, vt)
+		if type_contains_scope(p, vt) {
+			program_error(p, file_index, fn.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+		}
 		if vt != TYPE_INVALID {
 			temp_types[count] = vt
 			count += 1
@@ -2351,16 +2429,28 @@ resolve_type_node :: proc(p: ^Program, file_index: u32, node: u32) -> u32 {
 		p.in_pointer_type_depth += 1
 		elem := resolve_type_node(p, file_index, n.a)
 		p.in_pointer_type_depth -= 1
+		if type_contains_scope(p, elem) {
+			program_error(p, file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+			return TYPE_INVALID
+		}
 		return type_pointer_vol(p, elem, (n.flags & parser.NODE_FLAG_MULTI_POINTER) != 0, (n.flags & parser.NODE_FLAG_VOLATILE) != 0)
 	}
 	if n.kind == .Type_Slice {
 		if (n.flags & parser.NODE_FLAG_SOA) != 0 {
 			elem := resolve_type_node(p, file_index, n.a)
+			if type_contains_scope(p, elem) {
+				program_error(p, file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+				return TYPE_INVALID
+			}
 			return type_soa_slice(p, elem)
 		}
 		p.in_pointer_type_depth += 1
 		elem := resolve_type_node(p, file_index, n.a)
 		p.in_pointer_type_depth -= 1
+		if type_contains_scope(p, elem) {
+			program_error(p, file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+			return TYPE_INVALID
+		}
 		return type_slice(p, elem)
 	}
 	if n.kind == .Type_Struct {
@@ -2395,6 +2485,10 @@ resolve_type_node :: proc(p: ^Program, file_index: u32, node: u32) -> u32 {
 	}
 	if n.kind == .Type_Array {
 		elem := resolve_type_node(p, file_index, n.b)
+		if type_contains_scope(p, elem) {
+			program_error(p, file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+			return TYPE_INVALID
+		}
 		if (n.flags & parser.NODE_FLAG_INFERRED_ARRAY) != 0 {
 			return type_array(p, elem, 0)
 		}
@@ -2487,6 +2581,7 @@ resolve_type_node :: proc(p: ^Program, file_index: u32, node: u32) -> u32 {
 		p.in_pointer_type_depth += 1
 		pt := resolve_proc_signature(p, file_index, n.a, n.b, calling_convention_from_flags(n.flags))
 		p.in_pointer_type_depth -= 1
+		validate_proc_scope_rules(p, file_index, n.token, pt, false)
 		return pt
 	}
 	program_error(p, file_index, n.token, "invalid type syntax")
@@ -2535,6 +2630,7 @@ infer_default_param_type :: proc(p: ^Program, file_index: u32, expr_node: u32) -
 	if n.kind == .Expr_Directive {
 		dname := node_tok_text(p, file_index, n.token)
 		if dname == "#caller_location" || dname == "#location" do return p.place_type
+		if dname == "#scope_caller" do return TYPE_SCOPE
 		if dname == "#line" do return TYPE_INT
 		if dname == "#file" || dname == "#procedure" do return TYPE_STRING
 		if dname == "#load" {
@@ -2666,6 +2762,7 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: u32, params_list:
 		fid := p.field_count
 		p.field_count += 1
 		is_cloc := fn.b != parser.NO_NODE && f.ast.nodes[fn.b].kind == .Expr_Directive && node_tok_text(p, file_index, f.ast.nodes[fn.b].token) == "#caller_location"
+		is_scaller := fn.b != parser.NO_NODE && f.ast.nodes[fn.b].kind == .Expr_Directive && node_tok_text(p, file_index, f.ast.nodes[fn.b].token) == "#scope_caller"
 		p.fields[fid] = Field_Info{
 			name               = pname,
 			type_id            = param_types[i],
@@ -2673,6 +2770,7 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: u32, params_list:
 			default_node       = fn.b,
 			has_default        = fn.b != parser.NO_NODE,
 			is_caller_location = is_cloc,
+			is_scope_caller    = is_scaller,
 			is_using           = (fn.flags & parser.NODE_FLAG_USING) != 0,
 			is_variadic        = param_variadic[i],
 			is_any_int         = (fn.flags & parser.NODE_FLAG_ANY_INT) != 0,
@@ -2892,6 +2990,9 @@ ensure_type_layout :: proc(p: ^Program, tid: u32) {
 			fn := f.ast.nodes[cur]
 			vt := resolve_type_node(p, fi, fn.a)
 			ensure_type_layout(p, vt)
+			if type_contains_scope(p, vt) {
+				program_error(p, fi, fn.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+			}
 			temp_types[count] = vt
 			count += 1
 			cur = fn.next
@@ -2942,6 +3043,9 @@ ensure_type_layout :: proc(p: ^Program, tid: u32) {
 		f := &p.files[fi]
 		under := resolve_type_node(p, fi, f.ast.nodes[decl].a)
 		ensure_type_layout(p, under)
+		if type_contains_scope(p, under) {
+			program_error(p, fi, f.ast.nodes[decl].token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+		}
 		p.types[tid].element_type = under
 		p.types[tid].is_signed = p.types[under].is_signed
 		p.types[tid].size = p.types[under].size
@@ -4483,11 +4587,21 @@ resolve_compound_const_type :: proc(p: ^Program, file_index: u32, node: u32) -> 
 	return resolve_type_node(p, file_index, n.a)
 }
 
+// Lexical scope node forming a tree for hygienic `#expand` and first-class `Scope` lookups.
+Lexical_Scope :: struct {
+	parent:       u32, // enclosing Lexical_Scope index (0 = module root)
+	file_index:   u32, // file where this scope lives
+	module_index: u32, // module where this scope lives
+}
+
 // Local scope tracking during procedure body checking.
 Scope_Binding :: struct {
-	name:     string,
-	local_id: u32,
-	depth:    u32,
+	name:           string,
+	local_id:       u32,
+	depth:          u32,
+	scope_id:       u32,
+	is_scope_param: bool,
+	bound_scope_id: u32,
 }
 
 Local_Const :: struct {
@@ -4496,7 +4610,10 @@ Local_Const :: struct {
 	type_id:  u32,
 	depth:    u32,
 	proc_sym: u32,
+	scope_id: u32,
 }
+
+EXPAND_MAX_DEPTH :: u32(64)
 
 Body_Checker :: struct {
 	program:              ^Program,
@@ -4506,23 +4623,87 @@ Body_Checker :: struct {
 	proc_type:            u32,
 	scopes:               [512]Scope_Binding,
 	scope_count:          u32,
+	lex_scopes:           [512]Lexical_Scope,
+	lex_scope_count:      u32,
+	current_scope:        u32,
+	scope_id_stack:       [128]u32,
+	scope_id_stack_count: u32,
 	local_consts:         [128]Local_Const,
 	local_const_count:    u32,
 	local_type_depths:    [32]u32,
 	local_type_count:     u32,
 	scope_depth:          u32,
 	loop_depth:           u32,
+	expand_depth:         u32,
 	push_context_depth:   u32,
 	scope_ctx_depths:     [64]u32,
 	scope_ctx_count:      u32,
 	using_locals:         [32]u32,
 	using_depths:         [32]u32,
+	using_scopes:         [32]u32,
 	using_count:          u32,
 	frame_used:           u32,
 	hit_polymorphic_call: bool,
 }
 
-body_add_local :: proc(bc: ^Body_Checker, name: string, tid: u32, is_param: bool, param_index: u32) -> u32 {
+body_ensure_root_scope :: proc(bc: ^Body_Checker) {
+	if bc.lex_scope_count == 0 {
+		bc.lex_scopes[0] = Lexical_Scope{}
+		bc.lex_scopes[1] = Lexical_Scope{
+			parent       = 0,
+			file_index   = bc.file_index,
+			module_index = bc.module_index,
+		}
+		bc.lex_scope_count = 2
+		bc.current_scope = 1
+	}
+}
+
+body_push_scope :: proc(bc: ^Body_Checker) {
+	body_ensure_root_scope(bc)
+	prev_scope := bc.current_scope
+	if int(bc.scope_id_stack_count) < len(bc.scope_id_stack) {
+		bc.scope_id_stack[bc.scope_id_stack_count] = prev_scope
+		bc.scope_id_stack_count += 1
+	}
+	bc.scope_depth += 1
+	// Share the root scope between procedure parameters (depth 0) and top-level body statements (depth 1).
+	// Nested blocks, ifs, loops, switches, and blocks inside #expand (depth >= 2) create child scopes.
+	if bc.scope_depth >= 2 && int(bc.lex_scope_count) < len(bc.lex_scopes) {
+		sid := bc.lex_scope_count
+		bc.lex_scope_count += 1
+		bc.lex_scopes[sid] = Lexical_Scope{
+			parent       = prev_scope,
+			file_index   = bc.file_index,
+			module_index = bc.module_index,
+		}
+		bc.current_scope = sid
+	}
+}
+
+body_push_macro_scope :: proc(bc: ^Body_Checker, macro_file: u32, macro_module: u32) -> u32 {
+	body_ensure_root_scope(bc)
+	prev_scope := bc.current_scope
+	if int(bc.scope_id_stack_count) < len(bc.scope_id_stack) {
+		bc.scope_id_stack[bc.scope_id_stack_count] = prev_scope
+		bc.scope_id_stack_count += 1
+	}
+	bc.scope_depth += 1
+	sid := prev_scope
+	if int(bc.lex_scope_count) < len(bc.lex_scopes) {
+		sid = bc.lex_scope_count
+		bc.lex_scope_count += 1
+		bc.lex_scopes[sid] = Lexical_Scope{
+			parent       = 0, // Hygienic: parent is 0 (macro's module root), never caller_scope.
+			file_index   = macro_file,
+			module_index = macro_module,
+		}
+		bc.current_scope = sid
+	}
+	return sid
+}
+
+body_alloc_local_only :: proc(bc: ^Body_Checker, name: string, tid: u32, is_param: bool, param_index: u32) -> u32 {
 	p := bc.program
 	concrete := type_default_concrete(p, tid)
 	ensure_type_layout(p, concrete)
@@ -4543,25 +4724,80 @@ body_add_local :: proc(bc: ^Body_Checker, name: string, tid: u32, is_param: bool
 		is_param     = is_param,
 		param_index  = param_index,
 	}
+	return lid
+}
+
+body_add_local :: proc(bc: ^Body_Checker, name: string, tid: u32, is_param: bool, param_index: u32) -> u32 {
+	body_ensure_root_scope(bc)
+	lid := body_alloc_local_only(bc, name, tid, is_param, param_index)
 	if name != "_" && int(bc.scope_count) < len(bc.scopes) {
-		bc.scopes[bc.scope_count] = Scope_Binding{name = name, local_id = lid, depth = bc.scope_depth}
+		bc.scopes[bc.scope_count] = Scope_Binding{
+			name     = name,
+			local_id = lid,
+			depth    = bc.scope_depth,
+			scope_id = bc.current_scope,
+		}
 		bc.scope_count += 1
 	}
 	return lid
 }
 
-body_lookup_local :: proc(bc: ^Body_Checker, name: string) -> (local_id: u32, found: bool) {
-	for i := int(bc.scope_count) - 1; i >= 0; i -= 1 {
-		if bc.scopes[i].name == name do return bc.scopes[i].local_id, true
+body_lookup_local_in_scope :: proc(bc: ^Body_Checker, start_scope: u32, name: string, local_only: bool) -> (binding_idx: int, found: bool) {
+	body_ensure_root_scope(bc)
+	s := start_scope
+	for s != 0 {
+		for i := int(bc.scope_count) - 1; i >= 0; i -= 1 {
+			if bc.scopes[i].scope_id == s && bc.scopes[i].name == name {
+				return i, true
+			}
+		}
+		if local_only do break
+		s = bc.lex_scopes[s].parent
 	}
-	return 0, false
+	return -1, false
+}
+
+body_lookup_local_binding :: proc(bc: ^Body_Checker, name: string) -> (binding_idx: int, found: bool) {
+	body_ensure_root_scope(bc)
+	return body_lookup_local_in_scope(bc, bc.current_scope, name, false)
+}
+
+body_lookup_local :: proc(bc: ^Body_Checker, name: string) -> (local_id: u32, found: bool) {
+	idx, ok := body_lookup_local_binding(bc, name)
+	if !ok || bc.scopes[idx].is_scope_param do return 0, false
+	return bc.scopes[idx].local_id, true
+}
+
+body_lookup_local_const_in_scope :: proc(bc: ^Body_Checker, start_scope: u32, name: string, local_only: bool) -> (idx: int, found: bool) {
+	body_ensure_root_scope(bc)
+	s := start_scope
+	for s != 0 {
+		for i := int(bc.local_const_count) - 1; i >= 0; i -= 1 {
+			lc_scope := bc.local_consts[i].scope_id
+			if lc_scope == 0 do lc_scope = 1
+			if lc_scope == s && bc.local_consts[i].name == name {
+				return i, true
+			}
+		}
+		if local_only do break
+		s = bc.lex_scopes[s].parent
+	}
+	return -1, false
 }
 
 body_lookup_local_const :: proc(bc: ^Body_Checker, name: string) -> (idx: int, found: bool) {
-	for i := int(bc.local_const_count) - 1; i >= 0; i -= 1 {
-		if bc.local_consts[i].name == name do return i, true
+	body_ensure_root_scope(bc)
+	return body_lookup_local_const_in_scope(bc, bc.current_scope, name, false)
+}
+
+body_scope_is_ancestor :: proc(bc: ^Body_Checker, candidate_scope: u32, from_scope: u32) -> bool {
+	if candidate_scope == 0 do return true
+	s := from_scope
+	for s != 0 {
+		if s == candidate_scope do return true
+		s = bc.lex_scopes[s].parent
 	}
-	return -1, false
+	return false
 }
 
 body_pop_scope :: proc(bc: ^Body_Checker) {
@@ -4584,6 +4820,14 @@ body_pop_scope :: proc(bc: ^Body_Checker) {
 		bc.using_count -= 1
 	}
 	if bc.scope_depth > 0 do bc.scope_depth -= 1
+	if bc.scope_id_stack_count > 0 {
+		bc.scope_id_stack_count -= 1
+		prev_scope := bc.scope_id_stack[bc.scope_id_stack_count]
+		if bc.current_scope != prev_scope && bc.current_scope + 1 == bc.lex_scope_count {
+			bc.lex_scope_count -= 1
+		}
+		bc.current_scope = prev_scope
+	}
 }
 
 types_assignable :: proc(p: ^Program, dst: u32, src: u32) -> bool {
@@ -5632,6 +5876,528 @@ instantiate_poly_proc_from_type :: proc(bc: ^Body_Checker, template_sym: u32, ex
 	return new_sid, true
 }
 
+clone_file_for_expand :: proc(p: ^Program, src_file_idx: u32, err_file: u32, err_tok: u32) -> (inst_file_id: u32, ok: bool) {
+	if int(p.file_count) >= len(p.files) {
+		program_error(p, err_file, err_tok, "file table capacity exceeded during #expand")
+		return 0, false
+	}
+	tf := &p.files[src_file_idx]
+	node_count := tf.ast.node_count
+	nodes_bytes, ok0 := memory.arena_allocate_bytes(p.arena, int(node_count + 1) * size_of(parser.Ast_Node), align_of(parser.Ast_Node))
+	nt_bytes, ok1 := memory.arena_allocate_bytes(p.arena, int(node_count + 1) * size_of(u32), align_of(u32))
+	ns_bytes, ok2 := memory.arena_allocate_bytes(p.arena, int(node_count + 1) * size_of(u32), align_of(u32))
+	if !ok0 || !ok1 || !ok2 {
+		program_error(p, err_file, err_tok, "arena exhausted during #expand")
+		return 0, false
+	}
+	cloned_nodes := ([^]parser.Ast_Node)(raw_data(nodes_bytes))[:node_count + 1]
+	for ni in u32(0) ..< node_count {
+		cloned_nodes[ni] = tf.ast.nodes[ni]
+	}
+	cloned_ast := tf.ast
+	cloned_ast.nodes = cloned_nodes
+
+	inst_file_id = p.file_count
+	p.file_count += 1
+	p.files[inst_file_id] = Source_File{
+		path         = tf.path,
+		module_index = tf.module_index,
+		origin_file  = tf.origin_file,
+		file_private = tf.file_private,
+		ast          = cloned_ast,
+		node_types   = ([^]u32)(raw_data(nt_bytes))[:node_count + 1],
+		node_symbols = ([^]u32)(raw_data(ns_bytes))[:node_count + 1],
+	}
+	return inst_file_id, true
+}
+
+// Expands an `#expand` procedure call hygienically at `call_node`, supporting first-class `Scope`
+// parameters, `#scope_caller`, polymorphic `$T` parameters, scoped `defer`, and inline `return`.
+expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32) -> u32 {
+	p := bc.program
+	body_ensure_root_scope(bc)
+	caller_file := bc.file_index
+	caller_module := bc.module_index
+	caller_scope := bc.current_scope
+	cf := &p.files[caller_file]
+	cn := cf.ast.nodes[call_node]
+
+	if bc.expand_depth >= EXPAND_MAX_DEPTH {
+		program_error(p, caller_file, cn.token, "#expand recursion depth exceeded")
+		return TYPE_INVALID
+	}
+
+	tsym := p.symbols[macro_sym]
+	tf := &p.files[tsym.file_index]
+	tdecl := tf.ast.nodes[tsym.decl_node]
+	if tdecl.c == parser.NO_NODE {
+		program_error(p, caller_file, cn.token, "#expand procedure requires a body")
+		return TYPE_INVALID
+	}
+
+	// Collect macro parameters.
+	tparams: [32]u32
+	param_is_scope: [32]bool
+	tparam_count := u32(0)
+	cur := tdecl.a
+	for cur != parser.NO_NODE && tparam_count < 32 {
+		fn := tf.ast.nodes[cur]
+		tparams[tparam_count] = cur
+		is_sc := false
+		if fn.a != parser.NO_NODE && tf.ast.nodes[fn.a].kind == .Type_Named && tf.ast.nodes[fn.a].a == 0 && node_tok_text(p, tsym.file_index, tf.ast.nodes[fn.a].token) == "Scope" {
+			is_sc = true
+		} else if fn.a == parser.NO_NODE && fn.b != parser.NO_NODE && tf.ast.nodes[fn.b].kind == .Expr_Directive && node_tok_text(p, tsym.file_index, tf.ast.nodes[fn.b].token) == "#scope_caller" {
+			is_sc = true
+		}
+		param_is_scope[tparam_count] = is_sc
+		tparam_count += 1
+		cur = fn.next
+	}
+
+	// Map positional and named call arguments to macro parameter slots.
+	cargs: [32]u32
+	has_arg: [32]bool
+	pos_idx := u32(0)
+	cur = cn.b
+	for cur != parser.NO_NODE {
+		an := cf.ast.nodes[cur]
+		if an.kind == .Field_Init {
+			arg_name := node_tok_text(p, caller_file, an.token)
+			matched := false
+			for pi in 0 ..< tparam_count {
+				if node_tok_text(p, tsym.file_index, tf.ast.nodes[tparams[pi]].token) == arg_name {
+					if has_arg[pi] {
+						program_error(p, caller_file, an.token, "duplicate named argument in #expand call")
+						return TYPE_INVALID
+					}
+					cargs[pi] = an.a
+					has_arg[pi] = true
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				program_error(p, caller_file, an.token, "unknown named argument in #expand call")
+				return TYPE_INVALID
+			}
+		} else {
+			if pos_idx >= tparam_count {
+				program_error(p, caller_file, cn.token, "too many arguments in #expand call")
+				return TYPE_INVALID
+			}
+			cargs[pos_idx] = cur
+			has_arg[pos_idx] = true
+			pos_idx += 1
+		}
+		cur = an.next
+	}
+	for i in 0 ..< tparam_count {
+		if !has_arg[i] && tf.ast.nodes[tparams[i]].b == parser.NO_NODE {
+			program_error(p, caller_file, cn.token, "too few arguments in #expand call")
+			return TYPE_INVALID
+		}
+	}
+
+	// Save active compile-time bindings for hygienic macro checking.
+	saved_bindings := p.poly_bindings
+	saved_binding_count := p.poly_binding_count
+	saved_lc_names := p.local_const_names
+	saved_lc_vals := p.local_const_vals
+	saved_lc_ct_ids := p.local_const_ct_ids
+	saved_lc_count := p.local_const_count
+	defer {
+		p.poly_bindings = saved_bindings
+		p.poly_binding_count = saved_binding_count
+		p.local_const_names = saved_lc_names
+		p.local_const_vals = saved_lc_vals
+		p.local_const_ct_ids = saved_lc_ct_ids
+		p.local_const_count = saved_lc_count
+	}
+
+	// Clone macro AST file so every expansion has independent AST nodes, node_types, and node_symbols.
+	inst_file_id, clone_ok := clone_file_for_expand(p, tsym.file_index, caller_file, cn.token)
+	if !clone_ok do return TYPE_INVALID
+
+	comptime_mask := u32(0)
+	ordered_names: [16]string
+	ordered_is_val: [16]bool
+	ordered_vals: [16]i64
+	ordered_val_types: [16]u32
+	ordered_count := u32(0)
+	macro_proc_type := tsym.type_id
+
+	if tsym.is_polymorphic {
+		for i in 0 ..< tparam_count {
+			if param_is_scope[i] do continue
+			fn := tf.ast.nodes[tparams[i]]
+			if (fn.flags & parser.NODE_FLAG_POLYMORPHIC) != 0 {
+				comptime_mask |= u32(1) << i
+				pname := node_tok_text(p, tsym.file_index, fn.token)
+				if int(ordered_count) < len(ordered_names) {
+					ordered_names[ordered_count] = pname
+					ordered_count += 1
+				}
+			} else {
+				collect_poly_names_in_type(p, tsym.file_index, fn.a, ordered_names[:], &ordered_count)
+			}
+		}
+
+		bindings: [16]Poly_Binding
+		binding_count := u32(0)
+		arg_types: [32]u32
+		for i in 0 ..< tparam_count {
+			if !has_arg[i] || param_is_scope[i] do continue
+			if (comptime_mask & (u32(1) << i)) != 0 {
+				pt_node := tf.ast.nodes[tparams[i]].a
+				pname := node_tok_text(p, tsym.file_index, tf.ast.nodes[tparams[i]].token)
+				is_typeid_param := pt_node == parser.NO_NODE || (tf.ast.nodes[pt_node].kind == .Type_Named && node_tok_text(p, tsym.file_index, tf.ast.nodes[pt_node].token) == "typeid")
+				if is_typeid_param {
+					resolved := resolve_type_node(p, caller_file, cargs[i])
+					if resolved == TYPE_INVALID do return TYPE_INVALID
+					_ = poly_bind_type(p, bindings[:], &binding_count, pname, resolved)
+				} else {
+					val_t := resolve_type_node(p, tsym.file_index, pt_node)
+					if val_t == TYPE_INVALID do val_t = TYPE_INT
+					ensure_type_layout(p, val_t)
+					_ = check_expr(bc, cargs[i], val_t)
+					iv, iok := eval_const_int(p, caller_file, cargs[i])
+					if !iok {
+						program_error(p, caller_file, cf.ast.nodes[cargs[i]].token, "polymorphic value parameter requires a compile-time constant")
+						return TYPE_INVALID
+					}
+					if int(binding_count) < len(bindings) {
+						bindings[binding_count] = Poly_Binding{name = pname, type_id = val_t, is_value = true, const_val = iv}
+						binding_count += 1
+					}
+				}
+			} else {
+				arg_types[i] = check_expr(bc, cargs[i], TYPE_INVALID)
+				if arg_types[i] == TYPE_INVALID do return TYPE_INVALID
+			}
+		}
+
+		for i in 0 ..< tparam_count {
+			if !has_arg[i] || param_is_scope[i] || (comptime_mask & (u32(1) << i)) != 0 do continue
+			if !unify_poly_type(p, tsym.file_index, tf.ast.nodes[tparams[i]].a, arg_types[i], bindings[:], &binding_count, false) {
+				program_error(p, caller_file, cf.ast.nodes[cargs[i]].token, "argument does not match polymorphic parameter type")
+				return TYPE_INVALID
+			}
+		}
+		for i in 0 ..< tparam_count {
+			if !has_arg[i] || param_is_scope[i] || (comptime_mask & (u32(1) << i)) != 0 do continue
+			if !unify_poly_type(p, tsym.file_index, tf.ast.nodes[tparams[i]].a, arg_types[i], bindings[:], &binding_count, true) {
+				program_error(p, caller_file, cf.ast.nodes[cargs[i]].token, "argument does not match polymorphic parameter type")
+				return TYPE_INVALID
+			}
+		}
+
+		p.poly_binding_count = 0
+		p.local_const_count = 0
+		for oi in 0 ..< ordered_count {
+			found := false
+			for bi in 0 ..< binding_count {
+				if bindings[bi].name == ordered_names[oi] {
+					if bindings[bi].is_value {
+						ordered_is_val[oi] = true
+						ordered_vals[oi] = bindings[bi].const_val
+						ordered_val_types[oi] = bindings[bi].type_id
+						p.poly_bindings[p.poly_binding_count] = bindings[bi]
+						p.poly_binding_count += 1
+						if int(p.local_const_count) < len(p.local_const_names) {
+							p.local_const_names[p.local_const_count] = ordered_names[oi]
+							p.local_const_vals[p.local_const_count] = ordered_vals[oi]
+							p.local_const_ct_ids[p.local_const_count] = 0
+							p.local_const_count += 1
+						}
+					} else {
+						p.poly_bindings[p.poly_binding_count] = Poly_Binding{name = ordered_names[oi], type_id = bindings[bi].type_id}
+						p.poly_binding_count += 1
+					}
+					found = true
+					break
+				}
+			}
+			if !found {
+				program_error(p, caller_file, cn.token, "could not infer polymorphic type parameter in #expand call")
+				return TYPE_INVALID
+			}
+		}
+
+		if tdecl.d != parser.NO_NODE {
+			w := tdecl.d
+			for w != parser.NO_NODE {
+				wv, wok := eval_const_int(p, inst_file_id, w)
+				if !wok || wv == 0 {
+					program_error(p, caller_file, cn.token, "this where clause does not hold for the arguments of this call")
+					return TYPE_INVALID
+				}
+				w = p.files[inst_file_id].ast.nodes[w].next
+			}
+		}
+
+		macro_proc_type = resolve_proc_signature_masked(p, inst_file_id, tdecl.a, tdecl.b, comptime_mask, tsym.calling_convention)
+		validate_proc_scope_rules(p, tsym.file_index, tdecl.token, macro_proc_type, true)
+	} else {
+		if macro_proc_type == TYPE_INVALID {
+			macro_proc_type = resolve_proc_signature(p, inst_file_id, tdecl.a, tdecl.b, tsym.calling_convention)
+		}
+		p.local_const_count = 0
+	}
+
+	if macro_proc_type == TYPE_INVALID || p.types[macro_proc_type].kind != .Proc do return TYPE_INVALID
+	mpt := p.types[macro_proc_type]
+
+	// Resolve `Scope` bindings and typecheck runtime value arguments in `caller_scope`.
+	scope_param_names: [32]string
+	scope_param_targets: [32]u32
+	scope_param_count := u32(0)
+
+	val_param_names: [32]string
+	val_param_binds: [32]Expand_Arg_Bind
+	val_param_count := u32(0)
+
+	// Restore caller's poly/const bindings temporarily while checking caller's argument expressions.
+	macro_poly_bindings := p.poly_bindings
+	macro_poly_count := p.poly_binding_count
+	macro_lc_names := p.local_const_names
+	macro_lc_vals := p.local_const_vals
+	macro_lc_ct_ids := p.local_const_ct_ids
+	macro_lc_count := p.local_const_count
+
+	p.poly_bindings = saved_bindings
+	p.poly_binding_count = saved_binding_count
+	p.local_const_names = saved_lc_names
+	p.local_const_vals = saved_lc_vals
+	p.local_const_ct_ids = saved_lc_ct_ids
+	p.local_const_count = saved_lc_count
+
+	rt_idx := u32(0)
+	for raw_i in 0 ..< tparam_count {
+		if (comptime_mask & (u32(1) << raw_i)) != 0 do continue
+		pf := p.fields[mpt.first_field + rt_idx]
+		rt_idx += 1
+
+		if pf.type_id == TYPE_SCOPE {
+			target_scope := u32(0)
+			if !has_arg[raw_i] {
+				if pf.is_scope_caller {
+					target_scope = caller_scope
+				} else {
+					program_error(p, caller_file, cn.token, "missing Scope argument in #expand call")
+					return TYPE_INVALID
+				}
+			} else {
+				an_id := cargs[raw_i]
+				an := cf.ast.nodes[an_id]
+				if an.kind == .Expr_Directive && node_tok_text(p, caller_file, an.token) == "#scope_caller" {
+					target_scope = caller_scope
+					cf.node_types[an_id] = TYPE_SCOPE
+				} else if an.kind == .Expr_Ident {
+					sname := node_tok_text(p, caller_file, an.token)
+					bidx, bfound := body_lookup_local_in_scope(bc, caller_scope, sname, false)
+					if bfound && bc.scopes[bidx].is_scope_param {
+						target_scope = bc.scopes[bidx].bound_scope_id
+						cf.node_types[an_id] = TYPE_SCOPE
+					} else {
+						program_error(p, caller_file, an.token, "expected Scope value or #scope_caller")
+						return TYPE_INVALID
+					}
+				} else {
+					program_error(p, caller_file, an.token, "expected Scope value or #scope_caller")
+					return TYPE_INVALID
+				}
+			}
+			scope_param_names[scope_param_count] = pf.name
+			scope_param_targets[scope_param_count] = target_scope
+			scope_param_count += 1
+		} else {
+			bind_file := caller_file
+			bind_node := parser.NO_NODE
+			is_cloc := false
+			if has_arg[raw_i] {
+				arg_t := check_expr(bc, cargs[raw_i], pf.type_id)
+				if bc.hit_polymorphic_call || arg_t == TYPE_INVALID do return TYPE_INVALID
+				if !types_assignable(p, pf.type_id, arg_t) {
+					program_error(p, caller_file, cf.ast.nodes[cargs[raw_i]].token, "argument type does not match parameter type")
+					return TYPE_INVALID
+				}
+				bind_file = caller_file
+				bind_node = cargs[raw_i]
+			} else if pf.is_caller_location {
+				bind_file = caller_file
+				bind_node = parser.NO_NODE
+				is_cloc = true
+			} else if pf.has_default {
+				p.poly_bindings = macro_poly_bindings
+				p.poly_binding_count = macro_poly_count
+				p.local_const_names = macro_lc_names
+				p.local_const_vals = macro_lc_vals
+				p.local_const_ct_ids = macro_lc_ct_ids
+				p.local_const_count = macro_lc_count
+				def_bc := Body_Checker{
+					program      = p,
+					file_index   = inst_file_id,
+					module_index = tsym.module_index,
+					proc_symbol  = bc.proc_symbol,
+					proc_type    = macro_proc_type,
+				}
+				body_ensure_root_scope(&def_bc)
+				_ = check_expr(&def_bc, pf.default_node, pf.type_id)
+				p.poly_bindings = saved_bindings
+				p.poly_binding_count = saved_binding_count
+				p.local_const_names = saved_lc_names
+				p.local_const_vals = saved_lc_vals
+				p.local_const_ct_ids = saved_lc_ct_ids
+				p.local_const_count = saved_lc_count
+				bind_file = inst_file_id
+				bind_node = pf.default_node
+			} else {
+				program_error(p, caller_file, cn.token, "missing required argument in #expand call")
+				return TYPE_INVALID
+			}
+			vlid := body_alloc_local_only(bc, pf.name, pf.type_id, false, 0)
+			val_param_names[val_param_count] = pf.name
+			val_param_binds[val_param_count] = Expand_Arg_Bind{
+				local_id      = vlid,
+				arg_file      = bind_file,
+				arg_node      = bind_node,
+				param_type    = p.locals[vlid].type_id,
+				is_caller_loc = is_cloc,
+			}
+			val_param_count += 1
+		}
+	}
+
+	// Commit argument bindings contiguously before recursively expanding nested `#expand` calls.
+	if int(p.expand_arg_count + val_param_count) > len(p.expand_args) || int(p.expand_instance_count) >= len(p.expand_instances) {
+		program_error(p, caller_file, cn.token, "#expand instance capacity exceeded")
+		return TYPE_INVALID
+	}
+	first_arg := p.expand_arg_count
+	for vi in u32(0) ..< val_param_count {
+		p.expand_args[first_arg + vi] = val_param_binds[vi]
+	}
+	p.expand_arg_count += val_param_count
+
+	// Allocate dedicated return buffer / defer-save slot for value-returning macros.
+	ret_ptr_lid := u32(0)
+	if mpt.return_count > 0 {
+		ret_ptr_lid = body_alloc_local_only(bc, "_", TYPE_RAWPTR, false, 0)
+	}
+
+	// Install macro's compile-time bindings and enter a fresh hygienic macro lexical scope (parent = 0).
+	p.poly_bindings = macro_poly_bindings
+	p.poly_binding_count = macro_poly_count
+	p.local_const_names = macro_lc_names
+	p.local_const_vals = macro_lc_vals
+	p.local_const_ct_ids = macro_lc_ct_ids
+	p.local_const_count = macro_lc_count
+
+	macro_scope := body_push_macro_scope(bc, inst_file_id, tsym.module_index)
+	for si in u32(0) ..< scope_param_count {
+		if scope_param_names[si] != "_" && len(scope_param_names[si]) > 0 && int(bc.scope_count) < len(bc.scopes) {
+			bc.scopes[bc.scope_count] = Scope_Binding{
+				name           = scope_param_names[si],
+				depth          = bc.scope_depth,
+				scope_id       = macro_scope,
+				is_scope_param = true,
+				bound_scope_id = scope_param_targets[si],
+			}
+			bc.scope_count += 1
+		}
+	}
+	for vi in u32(0) ..< val_param_count {
+		if val_param_names[vi] != "_" && len(val_param_names[vi]) > 0 && int(bc.scope_count) < len(bc.scopes) {
+			bc.scopes[bc.scope_count] = Scope_Binding{
+				name     = val_param_names[vi],
+				local_id = val_param_binds[vi].local_id,
+				depth    = bc.scope_depth,
+				scope_id = macro_scope,
+			}
+			bc.scope_count += 1
+		}
+	}
+	for oi in 0 ..< ordered_count {
+		if ordered_is_val[oi] && int(bc.local_const_count) < len(bc.local_consts) && int(p.ct_value_count) < len(p.ct_values) {
+			cid := p.ct_value_count
+			p.ct_value_count += 1
+			p.ct_values[cid] = Ct_Value{kind = .Int, type_id = ordered_val_types[oi], int_val = ordered_vals[oi]}
+			bc.local_consts[bc.local_const_count] = Local_Const{
+				name     = ordered_names[oi],
+				ct_id    = cid,
+				type_id  = ordered_val_types[oi],
+				depth    = bc.scope_depth,
+				scope_id = macro_scope,
+			}
+			bc.local_const_count += 1
+		}
+	}
+	first_named_ret := u32(0)
+	named_ret_count := u32(0)
+	for ri in u32(0) ..< mpt.return_count {
+		rf := p.fields[mpt.first_return + ri]
+		if len(rf.name) > 0 {
+			rlid := body_add_local(bc, rf.name, rf.type_id, false, 0)
+			if named_ret_count == 0 do first_named_ret = rlid
+			named_ret_count += 1
+		}
+	}
+
+	saved_fi := bc.file_index
+	saved_mi := bc.module_index
+	saved_pt := bc.proc_type
+	saved_ld := bc.loop_depth
+	bc.file_index = inst_file_id
+	bc.module_index = tsym.module_index
+	bc.proc_type = macro_proc_type
+	bc.loop_depth = 0
+	bc.expand_depth += 1
+
+	body_n := p.files[inst_file_id].ast.nodes[tdecl.c]
+	if body_n.kind == .Stmt_Block {
+		scur := body_n.a
+		for scur != parser.NO_NODE && !bc.hit_polymorphic_call {
+			check_stmt(bc, scur)
+			scur = p.files[inst_file_id].ast.nodes[scur].next
+		}
+	} else {
+		check_stmt(bc, tdecl.c)
+	}
+
+	bc.expand_depth -= 1
+	bc.file_index = saved_fi
+	bc.module_index = saved_mi
+	bc.proc_type = saved_pt
+	bc.loop_depth = saved_ld
+	body_pop_scope(bc)
+
+	if mpt.return_type != TYPE_VOID && mpt.return_type != TYPE_INVALID && named_ret_count == 0 {
+		if stmt_can_fallthrough(p, inst_file_id, tdecl.c) {
+			program_error(p, inst_file_id, tdecl.token, "#expand procedure with return value must end with a return")
+		}
+	}
+
+	inst_idx := p.expand_instance_count
+	p.expand_instance_count += 1
+	p.expand_instances[inst_idx] = Expand_Instance{
+		macro_sym       = macro_sym,
+		body_file       = inst_file_id,
+		body_node       = tdecl.c,
+		ret_type        = mpt.return_type,
+		proc_type       = macro_proc_type,
+		first_arg       = first_arg,
+		arg_count       = val_param_count,
+		ret_ptr_lid     = ret_ptr_lid,
+		first_named_ret = first_named_ret,
+		named_ret_count = named_ret_count,
+		call_file       = caller_file,
+		call_token      = cn.token,
+	}
+	p.files[caller_file].node_symbols[call_node] = EXPAND_SYMBOL_BASE + inst_idx
+	p.files[caller_file].node_types[call_node] = mpt.return_type
+	return mpt.return_type
+}
+
 // Checks default parameter expressions of procedure `sid` (with no local variables in scope).
 check_proc_defaults :: proc(p: ^Program, sid: u32) {
 	sym := p.symbols[sid]
@@ -5640,7 +6406,7 @@ check_proc_defaults :: proc(p: ^Program, sid: u32) {
 	if pt.kind != .Proc do return
 	for pi in 0 ..< pt.field_count {
 		pf := p.fields[pt.first_field + pi]
-		if !pf.has_default do continue
+		if !pf.has_default || pf.is_scope_caller do continue
 		bc := Body_Checker{
 			program      = p,
 			file_index   = pf.default_file,
@@ -6120,6 +6886,9 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: u32) -> u32 {
 		dname := node_tok_text(p, bc.file_index, n.token)
 		if dname == "#location" || dname == "#caller_location" {
 			result = p.place_type
+		} else if dname == "#scope_caller" {
+			program_error(p, bc.file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+			return TYPE_INVALID
 		} else if dname == "#line" {
 			result = TYPE_INT
 		} else if dname == "#file" || dname == "#procedure" {
@@ -6155,8 +6924,12 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: u32) -> u32 {
 		_ = strings.builder_append_int(&anon_b, i64(p.symbol_count))
 		anon_name := strings.builder_to_string(&anon_b)
 		is_poly_lit := (n.flags & parser.NODE_FLAG_POLYMORPHIC) != 0
+		is_expand_lit := (n.flags & parser.NODE_FLAG_EXPAND) != 0
 		lit_conv := calling_convention_from_flags(n.flags)
 		ptype := TYPE_VOID if is_poly_lit else resolve_proc_signature(p, bc.file_index, n.a, n.b, lit_conv)
+		if !is_poly_lit {
+			validate_proc_scope_rules(p, bc.file_index, n.token, ptype, is_expand_lit)
+		}
 		asid := module_add_symbol(p, bc.module_index, Symbol_Info{
 			kind               = .Proc,
 			name               = anon_name,
@@ -6164,6 +6937,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: u32) -> u32 {
 			decl_node          = node,
 			type_id            = ptype,
 			is_polymorphic     = is_poly_lit,
+			is_expand          = is_expand_lit,
 			calling_convention = lit_conv,
 			nested_scope       = capture_nested_scope(p, bc),
 		})
@@ -6198,6 +6972,11 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: u32) -> u32 {
 		if name == "_" {
 			result = expected
 		} else {
+			bidx, has_b := body_lookup_local_binding(bc, name)
+			if has_b && bc.scopes[bidx].is_scope_param {
+				program_error(p, bc.file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+				return TYPE_INVALID
+			}
 			lid, is_loc := body_lookup_local(bc, name)
 			if is_loc {
 				f.node_symbols[node] = LOCAL_SYMBOL_BASE + lid
@@ -6206,6 +6985,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: u32) -> u32 {
 				// Check `using` locals (`using p; return x + y`).
 				using_found := false
 				for ui := int(bc.using_count) - 1; ui >= 0; ui -= 1 {
+					if !body_scope_is_ancestor(bc, bc.using_scopes[ui], bc.current_scope) do continue
 					ulid := bc.using_locals[ui]
 					ut := p.locals[ulid].type_id
 					if p.types[ut].kind == .Pointer do ut = p.types[ut].element_type
@@ -6356,11 +7136,97 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: u32) -> u32 {
 			}
 			result = enum_t
 		} else {
-			// Check if `a` is an imported module alias or an enum type name.
+			// Check if `a` is a compile-time `Scope` parameter (`c1.name` or `c1.#local.name`),
+			// an imported module alias, or an enum type name.
 			handled := false
 			base_node := f.ast.nodes[n.a]
 			if base_node.kind == .Expr_Ident {
 				base_name := node_tok_text(p, bc.file_index, base_node.token)
+				sb_idx, sb_ok := body_lookup_local_binding(bc, base_name)
+				if sb_ok && bc.scopes[sb_idx].is_scope_param {
+					handled = true
+					target_scope := bc.scopes[sb_idx].bound_scope_id
+					local_only := (n.flags & parser.NODE_FLAG_LOCAL_SCOPE) != 0
+					tb_idx, tb_ok := body_lookup_local_in_scope(bc, target_scope, member, local_only)
+					if tb_ok {
+						if bc.scopes[tb_idx].is_scope_param {
+							program_error(p, bc.file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+							return TYPE_INVALID
+						}
+						target_lid := bc.scopes[tb_idx].local_id
+						// Rewrite this cloned expansion node in place to Expr_Ident targeting `target_lid`
+						// so codegen, regalloc, optimize, stack compaction, and `#run` all see direct local access!
+						f.ast.nodes[node].kind = .Expr_Ident
+						f.ast.nodes[node].a = parser.NO_NODE
+						f.ast.nodes[node].flags &= ~parser.NODE_FLAG_LOCAL_SCOPE
+						f.node_symbols[node] = LOCAL_SYMBOL_BASE + target_lid
+						result = p.locals[target_lid].type_id
+					} else {
+						lci, lc_ok := body_lookup_local_const_in_scope(bc, target_scope, member, local_only)
+						if lc_ok {
+							lc := bc.local_consts[lci]
+							f.ast.nodes[node].kind = .Expr_Ident
+							f.ast.nodes[node].a = parser.NO_NODE
+							f.ast.nodes[node].flags &= ~parser.NODE_FLAG_LOCAL_SCOPE
+							if lc.proc_sym != 0 {
+								f.node_symbols[node] = lc.proc_sym
+							} else {
+								f.node_symbols[node] = CT_SYMBOL_BASE + lc.ct_id
+							}
+							st := lc.type_id
+							if st == TYPE_UNTYPED_INT && expected != TYPE_INVALID && (type_is_integer(p, expected) || type_is_float(p, expected)) {
+								result = expected
+							} else if st == TYPE_UNTYPED_FLOAT && expected != TYPE_INVALID && type_is_float(p, expected) {
+								result = expected
+							} else if st == TYPE_UNTYPED_STRING {
+								result = TYPE_STRING
+							} else if st == TYPE_UNTYPED_BOOL {
+								result = TYPE_BOOL
+							} else {
+								result = st
+							}
+						} else if local_only {
+							program_error(p, bc.file_index, n.token, "identifier not declared directly in this scope")
+							return TYPE_INVALID
+						} else {
+							tfile := bc.lex_scopes[target_scope].file_index
+							tmod := bc.lex_scopes[target_scope].module_index
+							sym := lookup_module_symbol_in_file(p, tmod, tfile, member)
+							if sym == 0 {
+								program_error(p, bc.file_index, n.token, "undeclared identifier in scope")
+								return TYPE_INVALID
+							}
+							f.ast.nodes[node].kind = .Expr_Ident
+							f.ast.nodes[node].a = parser.NO_NODE
+							f.ast.nodes[node].flags &= ~parser.NODE_FLAG_LOCAL_SCOPE
+							f.node_symbols[node] = sym
+							if p.symbols[sym].kind == .Const {
+								_ = eval_const_symbol(p, sym)
+								st := p.symbols[sym].type_id
+								if p.symbols[sym].const_evaluated && st == TYPE_VOID && u32(p.symbols[sym].const_value) >= BUILTIN_SYMBOL_BASE {
+									f.node_symbols[node] = u32(p.symbols[sym].const_value)
+									result = TYPE_VOID
+								} else if st == TYPE_UNTYPED_INT && expected != TYPE_INVALID && (type_is_integer(p, expected) || type_is_float(p, expected)) {
+									result = expected
+								} else if st == TYPE_UNTYPED_FLOAT && expected != TYPE_INVALID && type_is_float(p, expected) {
+									result = expected
+								} else if st == TYPE_UNTYPED_STRING {
+									result = TYPE_STRING
+								} else {
+									result = st
+								}
+							} else if p.symbols[sym].kind == .Type {
+								tid := resolve_type_symbol(p, sym)
+								ensure_type_layout(p, tid)
+								f.node_symbols[node] = 0x20000000 + tid
+								result = TYPE_TYPEID
+							} else {
+								result = p.symbols[sym].type_id
+							}
+						}
+					}
+				}
+				if !handled {
 				_, is_loc := body_lookup_local(bc, base_name)
 				if !is_loc {
 					target_mod, is_imp := lookup_import(p, bc.file_index, base_name)
@@ -6445,6 +7311,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: u32) -> u32 {
 						}
 					}
 				}
+				}
 			}
 			// Qualified enum `mod.EnumType.Member`.
 			if !handled && base_node.kind == .Expr_Selector && base_node.a != parser.NO_NODE {
@@ -6470,6 +7337,10 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: u32) -> u32 {
 				}
 			}
 			if !handled {
+				if (n.flags & parser.NODE_FLAG_LOCAL_SCOPE) != 0 {
+					program_error(p, bc.file_index, n.token, "#local selector can only be used on a Scope")
+					return TYPE_INVALID
+				}
 				// Struct field access (with automatic pointer deref `ptr.field`).
 				bt := check_expr(bc, n.a, TYPE_INVALID)
 				if bt == TYPE_INVALID do return TYPE_INVALID
@@ -7112,6 +7983,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: u32) -> u32 {
 		}
 		if !is_conv {
 			callee_type := check_expr(bc, n.a, TYPE_INVALID)
+			callee = f.ast.nodes[n.a]
 			is_direct_sym := callee.kind == .Expr_Ident || (callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && (f.node_types[callee.a] == TYPE_INVALID || (f.node_symbols[n.a] >= BUILTIN_SYMBOL_BASE && f.node_symbols[n.a] < LOCAL_SYMBOL_BASE)))
 			callee_sym := f.node_symbols[n.a] if is_direct_sym else u32(0)
 			if callee_sym >= BUILTIN_SYMBOL_BASE && callee_sym < LOCAL_SYMBOL_BASE {
@@ -7811,11 +8683,20 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: u32) -> u32 {
 				if callee_sym > 0 && callee_sym < p.symbol_count && p.symbols[callee_sym].kind == .Proc_Group {
 					winner, wok := resolve_proc_group_call(bc, callee_sym, node)
 					if !wok do return TYPE_INVALID
+					if p.symbols[winner].is_expand {
+						result = expand_macro_call(bc, winner, node)
+						f.node_types[node] = result
+						return result
+					}
 					wtype := p.symbols[winner].type_id
 					f.node_symbols[node] = winner
 					f.node_types[n.a] = wtype
 					called_sym = winner
 					result = p.types[wtype].return_type
+				} else if callee_sym > 0 && callee_sym < p.symbol_count && p.symbols[callee_sym].is_expand {
+					result = expand_macro_call(bc, callee_sym, node)
+					f.node_types[node] = result
+					return result
 				} else if callee_sym > 0 && callee_sym < p.symbol_count && p.symbols[callee_sym].is_polymorphic {
 					inst_sym, inst_ok := instantiate_poly_proc(bc, callee_sym, node)
 					if !inst_ok do return TYPE_INVALID
@@ -8223,7 +9104,7 @@ check_pattern_switch :: proc(bc: ^Body_Checker, node: u32, subj_type: u32) {
 	c := n.b
 	for c != parser.NO_NODE {
 		cn := f.ast.nodes[c]
-		bc.scope_depth += 1
+		body_push_scope(bc)
 		bind_names: [16]string
 		bind_lids: [16]u32
 		bind_count := 0
@@ -8401,7 +9282,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 	}
 
 	if n.kind == .Stmt_Block {
-		bc.scope_depth += 1
+		body_push_scope(bc)
 		cur := n.a
 		for cur != parser.NO_NODE && !bc.hit_polymorphic_call {
 			check_stmt(bc, cur)
@@ -8465,6 +9346,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 						type_id  = rtid,
 						depth    = bc.scope_depth,
 						proc_sym = agg_sym,
+						scope_id = bc.current_scope,
 					}
 					bc.local_const_count += 1
 					if int(p.local_const_count) < len(p.local_const_names) {
@@ -8541,6 +9423,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 					type_id  = ptype,
 					depth    = bc.scope_depth,
 					proc_sym = asid,
+					scope_id = bc.current_scope,
 				}
 				bc.local_const_count += 1
 				p.symbols[asid].nested_scope = capture_nested_scope(p, bc)
@@ -8556,10 +9439,11 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			p.ct_values[cid] = Ct_Value{kind = .String, type_id = TYPE_UNTYPED_STRING, str_val = cs}
 			if int(bc.local_const_count) < len(bc.local_consts) {
 				bc.local_consts[bc.local_const_count] = Local_Const{
-					name    = vname,
-					ct_id   = cid,
-					type_id = TYPE_UNTYPED_STRING,
-					depth   = bc.scope_depth,
+					name     = vname,
+					ct_id    = cid,
+					type_id  = TYPE_UNTYPED_STRING,
+					depth    = bc.scope_depth,
+					scope_id = bc.current_scope,
 				}
 				bc.local_const_count += 1
 				if int(p.local_const_count) < len(p.local_const_names) {
@@ -8596,6 +9480,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				type_id  = rtid,
 				depth    = bc.scope_depth,
 				proc_sym = agg_sym,
+				scope_id = bc.current_scope,
 			}
 			bc.local_const_count += 1
 			if int(p.local_const_count) < len(p.local_const_names) {
@@ -8630,6 +9515,10 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				var_type = type_default_concrete(p, var_type)
 			}
 			if bc.hit_polymorphic_call || var_type == TYPE_INVALID do return
+			if type_contains_scope(p, var_type) {
+				program_error(p, bc.file_index, fn.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+				return
+			}
 			lid := body_add_local(bc, vname, var_type, false, 0)
 			if (n.flags & parser.NODE_FLAG_STATIC) != 0 && int(p.symbol_count) < len(p.symbols) {
 				gsid := p.symbol_count
@@ -8664,6 +9553,10 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				if explicit_t != TYPE_INVALID && !types_assignable(p, explicit_t, rt) {
 					program_error(p, bc.file_index, f.ast.nodes[rhs_cur].token, "initializer type is not assignable to variable type")
 				}
+				if type_contains_scope(p, vt) {
+					program_error(p, bc.file_index, fn.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+					return
+				}
 				lid := body_add_local(bc, vname, vt, false, 0)
 				f.node_symbols[lhs_cur] = LOCAL_SYMBOL_BASE + lid
 				f.node_types[lhs_cur] = p.locals[lid].type_id
@@ -8677,6 +9570,10 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			// Grouped zero-initialized variables `a, b: T`.
 			vt := resolve_type_node(p, bc.file_index, n.b)
 			if vt == TYPE_INVALID do return
+			if type_contains_scope(p, vt) {
+				program_error(p, bc.file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+				return
+			}
 			cur = n.a
 			for cur != parser.NO_NODE {
 				fn := f.ast.nodes[cur]
@@ -8748,6 +9645,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				return
 			}
 			lt := check_expr(bc, n.a, TYPE_INVALID)
+			lhs_n = f.ast.nodes[n.a]
 			if lhs_n.kind == .Expr_Ident && f.node_symbols[n.a] >= LOCAL_SYMBOL_BASE && bc.proc_symbol != 0 {
 				wlid := f.node_symbols[n.a] - LOCAL_SYMBOL_BASE
 				psym := p.symbols[bc.proc_symbol]
@@ -8907,7 +9805,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		}
 	} else if n.kind == .Stmt_If {
 		if n.d != parser.NO_NODE {
-			bc.scope_depth += 1
+			body_push_scope(bc)
 			check_stmt(bc, n.d)
 		}
 		_ = check_expr(bc, n.a, TYPE_BOOL)
@@ -8953,7 +9851,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			}
 		}
 	} else if n.kind == .Stmt_For {
-		bc.scope_depth += 1
+		body_push_scope(bc)
 		if n.a != parser.NO_NODE do check_stmt(bc, n.a)
 		if n.b != parser.NO_NODE do _ = check_expr(bc, n.b, TYPE_BOOL)
 		if n.c != parser.NO_NODE do check_stmt(bc, n.c)
@@ -8965,7 +9863,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		bc.loop_depth -= 1
 		body_pop_scope(bc)
 	} else if n.kind == .Stmt_For_Range {
-		bc.scope_depth += 1
+		body_push_scope(bc)
 		st := check_expr(bc, n.a, TYPE_INVALID)
 		et := check_expr(bc, n.b, st)
 		iter_type := TYPE_INT
@@ -8983,7 +9881,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		bc.loop_depth -= 1
 		body_pop_scope(bc)
 	} else if n.kind == .Stmt_For_In {
-		bc.scope_depth += 1
+		body_push_scope(bc)
 		iter_t := check_expr(bc, n.b, TYPE_INVALID)
 		if iter_t == TYPE_INVALID {
 			body_pop_scope(bc)
@@ -9045,7 +9943,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 	} else if n.kind == .Stmt_Switch {
 		bc.loop_depth += 1
 		if n.c != parser.NO_NODE {
-			bc.scope_depth += 1
+			body_push_scope(bc)
 			check_stmt(bc, n.c)
 		}
 		if (n.flags & parser.NODE_FLAG_TYPE_SWITCH) != 0 {
@@ -9104,7 +10002,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 					match_count += 1
 					m = mn.next
 				}
-				bc.scope_depth += 1
+				body_push_scope(bc)
 				bind_type := union_type
 				if match_count == 1 && !is_nil_case && single_type != TYPE_INVALID {
 					bind_type = single_type
@@ -9201,7 +10099,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 					}
 					m = mn.next
 				}
-				bc.scope_depth += 1
+				body_push_scope(bc)
 				s := cn.b
 				for s != parser.NO_NODE {
 					check_stmt(bc, s)
@@ -9266,6 +10164,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			if sym >= LOCAL_SYMBOL_BASE && int(bc.using_count) < len(bc.using_locals) {
 				bc.using_locals[bc.using_count] = sym - LOCAL_SYMBOL_BASE
 				bc.using_depths[bc.using_count] = bc.scope_depth
+				bc.using_scopes[bc.using_count] = bc.current_scope
 				bc.using_count += 1
 			}
 		}
@@ -9428,6 +10327,7 @@ register_decl_list :: proc(p: ^Program, mi: u32, fi: u32, head: u32) {
 				file_index         = fi,
 				decl_node          = decl,
 				is_polymorphic     = (n.flags & parser.NODE_FLAG_POLYMORPHIC) != 0,
+				is_expand          = (n.flags & parser.NODE_FLAG_EXPAND) != 0,
 				is_foreign         = (n.flags & parser.NODE_FLAG_FOREIGN) != 0,
 				is_export          = (n.flags & parser.NODE_FLAG_EXPORT) != 0,
 				is_asm             = (n.flags & parser.NODE_FLAG_ASM) != 0,
@@ -9904,6 +10804,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 					sym.file_index = ts.file_index
 					sym.decl_node = ts.decl_node
 					sym.is_polymorphic = ts.is_polymorphic
+					sym.is_expand = ts.is_expand
 					sym.is_foreign = ts.is_foreign
 					sym.calling_convention = ts.calling_convention
 					alias_changed = true
@@ -9931,18 +10832,46 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 			sym.file_index = ts.file_index
 			sym.decl_node = ts.decl_node
 			sym.is_polymorphic = ts.is_polymorphic
+			sym.is_expand = ts.is_expand
 			sym.is_foreign = ts.is_foreign
 			sym.calling_convention = ts.calling_convention
 		}
 	}
 	for sid := start_sid; sid < p.symbol_count; sid += 1 {
 		sym := &p.symbols[sid]
-		if sym.is_polymorphic || sym.alias_target != 0 do continue
+		if sym.alias_target != 0 do continue
+		if sym.is_polymorphic {
+			if sym.kind == .Proc {
+				f := &p.files[sym.file_index]
+				n := f.ast.nodes[sym.decl_node]
+				if !sym.is_expand {
+					pcur := n.a
+					for pcur != parser.NO_NODE {
+						pfn := f.ast.nodes[pcur]
+						is_sc_def := pfn.b != parser.NO_NODE && f.ast.nodes[pfn.b].kind == .Expr_Directive && node_tok_text(p, sym.file_index, f.ast.nodes[pfn.b].token) == "#scope_caller"
+						if ast_type_mentions_scope(p, sym.file_index, pfn.a) || is_sc_def {
+							program_error(p, sym.file_index, pfn.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+						}
+						pcur = pfn.next
+					}
+				}
+				rcur := n.b
+				for rcur != parser.NO_NODE {
+					rfn := f.ast.nodes[rcur]
+					if ast_type_mentions_scope(p, sym.file_index, rfn.a) {
+						program_error(p, sym.file_index, rfn.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+					}
+					rcur = rfn.next
+				}
+			}
+			continue
+		}
 		if sym.is_foreign {
 			if sym.kind == .Proc {
 				f := &p.files[sym.file_index]
 				n := f.ast.nodes[sym.decl_node]
 				sym.type_id = resolve_proc_signature(p, sym.file_index, n.a, n.b, sym.calling_convention)
+				validate_proc_scope_rules(p, sym.file_index, n.token, sym.type_id, false)
 			}
 			continue
 		}
@@ -9965,10 +10894,14 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 				sym.type_id = TYPE_INT
 			}
 			ensure_type_layout(p, sym.type_id)
+			if type_contains_scope(p, sym.type_id) {
+				program_error(p, sym.file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+			}
 		} else if sym.kind == .Proc {
 			f := &p.files[sym.file_index]
 			n := f.ast.nodes[sym.decl_node]
 			sym.type_id = resolve_proc_signature(p, sym.file_index, n.a, n.b, sym.calling_convention)
+			validate_proc_scope_rules(p, sym.file_index, n.token, sym.type_id, sym.is_expand)
 			if sym.calling_convention == .Win64 && sym.type_id != TYPE_INVALID && p.types[sym.type_id].return_count > 1 {
 				program_error(p, sym.file_index, n.token, "a procedure of the form \"win64\" has at most one result")
 			}
@@ -10212,7 +11145,7 @@ check_program :: proc(p: ^Program) -> bool {
 
 check_single_proc_body :: proc(p: ^Program, sid: u32) {
 	sym := &p.symbols[sid]
-	if sym.kind != .Proc || sym.is_polymorphic || sym.is_foreign || sym.checked || sym.alias_target != 0 do return
+	if sym.kind != .Proc || sym.is_polymorphic || sym.is_expand || sym.is_foreign || sym.checked || sym.alias_target != 0 do return
 	f := &p.files[sym.file_index]
 	n := f.ast.nodes[sym.decl_node]
 	if n.c == parser.NO_NODE do return
@@ -10308,6 +11241,7 @@ check_single_proc_body :: proc(p: ^Program, sid: u32) {
 		if pf.is_using && int(bc.using_count) < len(bc.using_locals) {
 			bc.using_locals[bc.using_count] = plid
 			bc.using_depths[bc.using_count] = bc.scope_depth
+			bc.using_scopes[bc.using_count] = bc.current_scope
 			bc.using_count += 1
 		}
 	}

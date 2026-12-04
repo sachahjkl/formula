@@ -57,9 +57,25 @@ push_patch :: proc(cg: ^Codegen, list: ^[]u32, count: ^u32, offset: u32) {
 }
 
 Defer_Entry :: struct {
+	file_index:     u32,
 	stmt_node:      u32,
 	scope_depth:    u32,
 	is_ctx_restore: bool,
+}
+
+EXPAND_MAX_DEPTH :: 64
+
+Expand_Frame :: struct {
+	ret_type:          u32,
+	proc_type:         u32,
+	is_scalar_ret:     bool,
+	ret_ptr_lid:       u32,
+	entry_scope_depth: u32,
+	entry_stack_delta: i32,
+	first_named_ret:   u32,
+	named_ret_count:   u32,
+	return_patches:    [64]u32,
+	return_count:      u32,
 }
 
 RODATA_STR_BUCKETS :: 16384
@@ -124,6 +140,8 @@ Codegen :: struct {
 	inline_depth:      u32,
 	inline_frame_base: u32,
 	inline_cache:      []u8,
+	expand_frames:     [EXPAND_MAX_DEPTH]Expand_Frame,
+	expand_depth:      u32,
 	// Wave 7 runtime state (context stack in `.data`, reachability, labeled loops, fallthrough).
 	reachable:         []bool,
 	has_ctx_runtime:   bool,
@@ -3273,8 +3291,12 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 	}
 	if n.kind == .Expr_Call {
 		sym := f.node_symbols[node]
+		if sym >= checker.EXPAND_SYMBOL_BASE && sym < checker.BUILTIN_SYMBOL_BASE {
+			emit_expand_call(cg, node, false, 0)
+			return
+		}
 		// Type conversion `u8(x)`, `int(x)`, `f32(x)`, `f64(x)`, `rawptr(x)`, `MyType(x)`.
-		if sym >= 0x20000000 && sym < checker.BUILTIN_SYMBOL_BASE {
+		if sym >= 0x20000000 && sym < checker.EXPAND_SYMBOL_BASE {
 			target_t := sym - 0x20000000
 			src_t := f.node_types[n.b]
 			if !is_scalar_type(p, src_t) {
@@ -4091,6 +4113,156 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 
 // Compact single-frame direct scalar call (`--release`, Linux/Modus): combines return buffer
 // and argument block into ONE `sub rsp` / ONE `add rsp` with zero `push`/`pop` of `rdi`.
+// Emits an `#expand` macro call inline with zero call overhead.
+// Binds runtime value arguments into unique caller-frame locals, runs the cloned macro body flat
+// so top-level `defer` attaches to the caller's enclosing block, and lowers macro `return` to a
+// direct jump to the end of the expansion.
+emit_expand_call :: proc(cg: ^Codegen, call_node: u32, is_into: bool, dst_reg: u8) {
+	p := cg.program
+	f := &p.files[cg.file_index]
+	enc := f.node_symbols[call_node]
+	if enc < checker.EXPAND_SYMBOL_BASE || enc >= checker.BUILTIN_SYMBOL_BASE do return
+	inst := p.expand_instances[enc - checker.EXPAND_SYMBOL_BASE]
+
+	if cg.release {
+		cg.gvn_valid_mask = 0
+	}
+
+	// Preserve destination buffer pointer in the dedicated stack slot before evaluating args.
+	if is_into && inst.ret_ptr_lid != 0 {
+		emit_store_mem(&cg.code, REG_RBP, local_stack_offset(cg, inst.ret_ptr_lid), dst_reg, 8)
+	}
+
+	// Evaluate each runtime value argument in its original file and store into its unique local.
+	for ai in u32(0) ..< inst.arg_count {
+		ab := p.expand_args[inst.first_arg + ai]
+		if cg.release {
+			gvn_invalidate_local(cg, ab.local_id)
+			opt_bb_clear_local(cg, ab.local_id)
+		}
+		if ab.is_caller_loc {
+			emit_lea_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, ab.local_id))
+			emit_source_place(cg, inst.call_file, inst.call_token, REG_RDI)
+		} else if ab.arg_node == parser.NO_NODE {
+			if local_reg(cg, ab.local_id) != REG_NONE {
+				emit_mov_ri64(&cg.code, local_reg(cg, ab.local_id), 0)
+			} else {
+				emit_lea_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, ab.local_id))
+				emit_zero_bytes_const(&cg.code, type_size_safe(p, ab.param_type))
+			}
+		} else {
+			saved_arg_fi := cg.file_index
+			cg.file_index = ab.arg_file
+			cg.fold_gen += 1
+			if local_reg(cg, ab.local_id) != REG_NONE {
+				emit_expr_scalar(cg, ab.arg_node)
+				emit_store_local(cg, ab.local_id, REG_RAX)
+			} else {
+				emit_lea_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, ab.local_id))
+				emit_expr_to_type(cg, ab.arg_node, REG_RDI, ab.param_type)
+			}
+			cg.file_index = saved_arg_fi
+			cg.fold_gen += 1
+		}
+	}
+
+	// Zero-initialize any named return locals of the macro.
+	mpt := p.types[inst.proc_type]
+	if inst.named_ret_count > 0 {
+		nri := u32(0)
+		for ri in u32(0) ..< mpt.return_count {
+			rf := p.fields[mpt.first_return + ri]
+			if len(rf.name) > 0 {
+				rlid := inst.first_named_ret + nri
+				nri += 1
+				if cg.release {
+					gvn_invalidate_local(cg, rlid)
+					opt_bb_clear_local(cg, rlid)
+				}
+				if local_reg(cg, rlid) != REG_NONE {
+					emit_mov_ri64(&cg.code, local_reg(cg, rlid), 0)
+				} else {
+					emit_lea_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, rlid))
+					emit_zero_bytes_const(&cg.code, type_size_safe(p, rf.type_id))
+				}
+			}
+		}
+	}
+
+	// Push expansion frame so `Stmt_Return` and `reset_statement_stack` target this expansion.
+	cg.expand_frames[cg.expand_depth] = Expand_Frame{
+		ret_type          = inst.ret_type,
+		proc_type         = inst.proc_type,
+		is_scalar_ret     = !is_into,
+		ret_ptr_lid       = inst.ret_ptr_lid,
+		entry_scope_depth = cg.scope_depth,
+		entry_stack_delta = cg.stack_delta,
+		first_named_ret   = inst.first_named_ret,
+		named_ret_count   = inst.named_ret_count,
+	}
+	cg.expand_depth += 1
+
+	saved_fi := cg.file_index
+	cg.file_index = inst.body_file
+	cg.fold_gen += 1
+	if cg.release {
+		cg.gvn_valid_mask = 0
+	}
+
+	bf := &p.files[inst.body_file]
+	body_n := bf.ast.nodes[inst.body_node]
+	terminated := false
+	if body_n.kind == .Stmt_Block {
+		cur := body_n.a
+		for cur != parser.NO_NODE {
+			emit_stmt(cg, cur)
+			if cg.release && stmt_always_terminates(p, cg.file_index, cur) {
+				terminated = true
+				break
+			}
+			cur = bf.ast.nodes[cur].next
+		}
+	} else {
+		emit_stmt(cg, inst.body_node)
+	}
+
+	// If a macro with named returns fell through without an explicit `return`, yield them now.
+	if !terminated && inst.named_ret_count > 0 && mpt.return_count > 0 {
+		if !is_into {
+			emit_load_local(cg, REG_RAX, inst.first_named_ret)
+		} else if mpt.return_count == 1 {
+			emit_load_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, inst.ret_ptr_lid), 8, false)
+			emit_lea_mem(&cg.code, REG_RSI, REG_RBP, local_stack_offset(cg, inst.first_named_ret))
+			emit_copy_bytes_const(&cg.code, type_size_safe(p, mpt.return_type))
+		} else {
+			tup := p.types[mpt.return_type]
+			for ri in u32(0) ..< mpt.return_count {
+				off := p.fields[tup.first_field + ri].offset
+				sz := type_size_safe(p, p.fields[tup.first_field + ri].type_id)
+				emit_load_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, inst.ret_ptr_lid), 8, false)
+				if off != 0 do emit_add_ri32(&cg.code, REG_RDI, i32(off))
+				emit_lea_mem(&cg.code, REG_RSI, REG_RBP, local_stack_offset(cg, inst.first_named_ret + ri))
+				emit_copy_bytes_const(&cg.code, sz)
+			}
+		}
+	}
+
+	cg.expand_depth -= 1
+	ef := cg.expand_frames[cg.expand_depth]
+	for pi in u32(0) ..< ef.return_count {
+		patch_rel32(&cg.code, ef.return_patches[pi], cg.code.length)
+	}
+	if cg.stack_delta > ef.entry_stack_delta {
+		cg_add_rsp(cg, u32(cg.stack_delta - ef.entry_stack_delta))
+	}
+	cg.file_index = saved_fi
+	cg.fold_gen += 1
+	if cg.release {
+		cg.gvn_valid_mask = 0
+		opt_bb_invalidate_all(cg)
+	}
+}
+
 emit_call_direct_scalar :: proc(cg: ^Codegen, call_node: u32, callee_sym: u32, ret_tid: u32, ret_size: u32) {
 	p := cg.program
 	f := &p.files[cg.file_index]
@@ -5626,7 +5798,7 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 					return
 				}
 			}
-			if sym >= 0x20000000 && sym < checker.BUILTIN_SYMBOL_BASE {
+			if sym >= 0x20000000 && sym < checker.EXPAND_SYMBOL_BASE {
 				src_t := f.node_types[n.b]
 				if is_scalar_type(p, src_t) {
 					cg_push(cg, dst_reg)
@@ -6208,7 +6380,11 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 	}
 	if n.kind == .Expr_Call {
 		sym := f.node_symbols[node]
-		if sym >= 0x20000000 && sym < checker.BUILTIN_SYMBOL_BASE {
+		if sym >= checker.EXPAND_SYMBOL_BASE && sym < checker.BUILTIN_SYMBOL_BASE {
+			emit_expand_call(cg, node, true, dst_reg)
+			return
+		}
+		if sym >= 0x20000000 && sym < checker.EXPAND_SYMBOL_BASE {
 			target_t := sym - 0x20000000
 			if checker.type_is_string(p, target_t) && f.node_types[n.b] != checker.TYPE_INVALID && p.types[checker.type_unwrap_distinct(p, f.node_types[n.b])].kind == .Cstring {
 				// `string(c)` from `cstring`: compute NUL-terminated length in a byte loop.
@@ -7131,7 +7307,12 @@ emit_defers_down_to :: proc(cg: ^Codegen, min_depth: u32, pop_them: bool) {
 		if ent.is_ctx_restore {
 			emit_ctx_restore(cg)
 		} else {
+			saved_fi := cg.file_index
+			cg.file_index = ent.file_index
+			cg.fold_gen += 1
 			emit_stmt(cg, ent.stmt_node)
+			cg.file_index = saved_fi
+			cg.fold_gen += 1
 		}
 		i -= 1
 	}
@@ -7144,6 +7325,13 @@ emit_defers_down_to :: proc(cg: ^Codegen, min_depth: u32, pop_them: bool) {
 }
 
 reset_statement_stack :: proc(cg: ^Codegen) {
+	if cg.expand_depth > 0 {
+		ef := &cg.expand_frames[cg.expand_depth - 1]
+		if cg.stack_delta > ef.entry_stack_delta {
+			cg_add_rsp(cg, u32(cg.stack_delta - ef.entry_stack_delta))
+		}
+		return
+	}
 	if cg.inline_depth > 0 {
 		fr := &cg.inline_frames[cg.inline_depth - 1]
 		if cg.stack_delta > fr.saved_stack_delta {
@@ -7499,7 +7687,7 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 	}
 	if n.kind == .Stmt_Defer {
 		if int(cg.defer_count) < len(cg.defers) {
-			cg.defers[cg.defer_count] = Defer_Entry{stmt_node = n.a, scope_depth = cg.scope_depth}
+			cg.defers[cg.defer_count] = Defer_Entry{file_index = cg.file_index, stmt_node = n.a, scope_depth = cg.scope_depth}
 			cg.defer_count += 1
 		}
 		return
@@ -8294,6 +8482,78 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 		return
 	}
 	if n.kind == .Stmt_Return {
+		if cg.expand_depth > 0 {
+			ef := &cg.expand_frames[cg.expand_depth - 1]
+			ept := p.types[ef.proc_type]
+			if ept.return_count == 0 {
+				reset_statement_stack(cg)
+				emit_defers_down_to(cg, ef.entry_scope_depth + 1, false)
+			} else if ef.is_scalar_ret {
+				if n.a != parser.NO_NODE {
+					emit_expr_scalar(cg, n.a)
+				} else if ef.named_ret_count == 1 {
+					emit_load_local(cg, REG_RAX, ef.first_named_ret)
+				} else {
+					emit_mov_ri64(&cg.code, REG_RAX, 0)
+				}
+				has_inner_defer := cg.defer_count > 0 && cg.defers[cg.defer_count - 1].scope_depth > ef.entry_scope_depth
+				if has_inner_defer && ef.ret_ptr_lid != 0 {
+					emit_store_mem(&cg.code, REG_RBP, local_stack_offset(cg, ef.ret_ptr_lid), REG_RAX, 8)
+					reset_statement_stack(cg)
+					emit_defers_down_to(cg, ef.entry_scope_depth + 1, false)
+					emit_load_mem(&cg.code, REG_RAX, REG_RBP, local_stack_offset(cg, ef.ret_ptr_lid), 8, true)
+				} else {
+					reset_statement_stack(cg)
+				}
+			} else {
+				if n.a == parser.NO_NODE && ef.named_ret_count > 0 {
+					if ept.return_count == 1 {
+						emit_load_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, ef.ret_ptr_lid), 8, false)
+						emit_lea_mem(&cg.code, REG_RSI, REG_RBP, local_stack_offset(cg, ef.first_named_ret))
+						emit_copy_bytes_const(&cg.code, type_size_safe(p, ept.return_type))
+					} else {
+						tup := p.types[ept.return_type]
+						for ri in u32(0) ..< ept.return_count {
+							off := p.fields[tup.first_field + ri].offset
+							sz := type_size_safe(p, p.fields[tup.first_field + ri].type_id)
+							emit_load_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, ef.ret_ptr_lid), 8, false)
+							if off != 0 do emit_add_ri32(&cg.code, REG_RDI, i32(off))
+							emit_lea_mem(&cg.code, REG_RSI, REG_RBP, local_stack_offset(cg, ef.first_named_ret + ri))
+							emit_copy_bytes_const(&cg.code, sz)
+						}
+					}
+				} else if ept.return_count == 1 {
+					emit_load_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, ef.ret_ptr_lid), 8, false)
+					emit_expr_to_type(cg, n.a, REG_RDI, ept.return_type)
+				} else if ept.return_count > 1 {
+					if n.a != parser.NO_NODE && f.ast.nodes[n.a].next == parser.NO_NODE {
+						emit_load_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, ef.ret_ptr_lid), 8, false)
+						emit_expr_into(cg, n.a, REG_RDI)
+					} else {
+						tup := p.types[ept.return_type]
+						idx := u32(0)
+						cur := n.a
+						for cur != parser.NO_NODE {
+							off := p.fields[tup.first_field + idx].offset
+							emit_load_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, ef.ret_ptr_lid), 8, false)
+							if off != 0 do emit_add_ri32(&cg.code, REG_RDI, i32(off))
+							emit_expr_to_type(cg, cur, REG_RDI, p.fields[tup.first_field + idx].type_id)
+							idx += 1
+							cur = f.ast.nodes[cur].next
+						}
+					}
+				}
+				reset_statement_stack(cg)
+				emit_defers_down_to(cg, ef.entry_scope_depth + 1, false)
+			}
+			reset_statement_stack(cg)
+			j_ret := emit_jmp(&cg.code)
+			if int(ef.return_count) < len(ef.return_patches) {
+				ef.return_patches[ef.return_count] = j_ret
+				ef.return_count += 1
+			}
+			return
+		}
 		if cg.inline_depth > 0 {
 			fr := &cg.inline_frames[cg.inline_depth - 1]
 			if n.a != parser.NO_NODE {
@@ -10313,6 +10573,7 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 	cg.frame_size = sym.frame_size
 	cg.rsi_in_use = false
 	cg.inline_depth = 0
+	cg.expand_depth = 0
 	allocate_proc_registers(cg, sym_id)
 	opt_scan_proc_cse(cg, decl.c)
 
