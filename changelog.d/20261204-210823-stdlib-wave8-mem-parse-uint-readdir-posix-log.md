@@ -1,0 +1,3 @@
+type: Added
+
+**Wave 8 stdlib additions (raw memory ops, parse_uint, Growing_Arena.total_reserved, read_directory_entries, Linux pid/uid/getdents64, POSIX socket constants, and log.Options)**: Added freestanding `set` and `copy_mem` in `formula:memory`; freestanding `parse_uint` in `formula:strconv`; `Growing_Arena.total_reserved` tracking plus `File_Info` and `read_directory_entries` in `formula:os`; `Pid`, `SYS_GETUID`, `getpid`, `getuid`, and `getdents64` in `formula:linux`; `result` and `timespec` aliases plus socket/cmsg constants (`SOL_SOCKET`, `SCM_RIGHTS`, `AF_UNIX`, `SOCK_STREAM`, `SOCK_CLOEXEC`, `SOCK_NONBLOCK`, `MSG_NOSIGNAL`, `MSG_CMSG_CLOEXEC`) in `formula:posix`; and freestanding `Option` and `Options` bit set in `formula:log`.
