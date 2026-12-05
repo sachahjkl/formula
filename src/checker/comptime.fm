@@ -1929,6 +1929,21 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, expected: u32) ->
 			}
 			return Ct_Value{kind = .Int, type_id = bt.element_type, int_val = bt.bit_set_low + bit}
 		}
+		if bv.kind == .Aggregate && bv.type_id != TYPE_INVALID {
+			bk := p.types[type_unwrap_distinct(p, bv.type_id)].kind
+			if (bk == .Array || bk == .Simd) && len(member) == 1 {
+				sw := u32(0xFFFFFFFF)
+				switch member[0] {
+				case 'x', 'r': sw = 0
+				case 'y', 'g': sw = 1
+				case 'z', 'b': sw = 2
+				case 'w', 'a': sw = 3
+				}
+				if sw < bv.elem_count {
+					return ct_clone_value(ev, ev.pool[bv.first_elem + sw], file_index, n.token)
+				}
+			}
+		}
 		if bv.kind != .Aggregate || bv.type_id == TYPE_INVALID || p.types[type_unwrap_distinct(p, bv.type_id)].kind != .Struct {
 			ct_fail(ev, file_index, n.token, "field selector requires struct value in #run")
 			return Ct_Value{}
@@ -2821,10 +2836,28 @@ ct_eval_expand_call :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, expected: 
 	inst := p.expand_instances[enc - EXPAND_SYMBOL_BASE]
 
 	// Evaluate all runtime value arguments in caller's environment before binding macro locals.
-	arg_vals: [32]Ct_Value
+	arg_vals: [160]Ct_Value
+	if int(inst.arg_count) > len(arg_vals) {
+		ct_fail(ev, file_index, n.token, "too many arguments in #expand call during #run")
+		return Ct_Value{}
+	}
 	for ai in u32(0) ..< inst.arg_count {
 		ab := p.expand_args[inst.first_arg + ai]
-		if ab.is_caller_loc {
+		if ab.is_var_elem {
+			av := ct_eval_expr(ev, ab.arg_file, ab.arg_node, ab.param_type)
+			if ev.had_error || ev.flow != .Normal do return Ct_Value{}
+			arg_vals[ai] = ct_coerce(ev, av, ab.param_type, ab.arg_file, p.files[ab.arg_file].ast.nodes[ab.arg_node].token)
+		} else if ab.is_var_slice {
+			first := ct_pool_alloc(ev, ab.var_count, file_index, n.token)
+			if ev.had_error do return Ct_Value{}
+			for aj in u32(0) ..< ai {
+				ab2 := p.expand_args[inst.first_arg + aj]
+				if ab2.is_var_elem && ab2.local_id == ab.var_slot && ab2.var_slot < ab.var_count {
+					ev.pool[first + ab2.var_slot] = arg_vals[aj]
+				}
+			}
+			arg_vals[ai] = Ct_Value{kind = .Aggregate, type_id = ab.param_type, first_elem = first, elem_count = ab.var_count}
+		} else if ab.is_caller_loc {
 			cf := &p.files[inst.call_file]
 			loc := lexer.location_of(cf.ast.source, int(cf.ast.tokens[inst.call_token].start))
 			out := ct_zero_value(ev, p.place_type, inst.call_file, inst.call_token)
@@ -2848,6 +2881,7 @@ ct_eval_expand_call :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, expected: 
 	// while `ct_lookup_local_by_id` prevents any name collision with caller's locals.
 	for ai in u32(0) ..< inst.arg_count {
 		ab := p.expand_args[inst.first_arg + ai]
+		if ab.is_var_elem do continue
 		ct_add_local_id(ev, p.locals[ab.local_id].name, arg_vals[ai], ab.local_id + 1, inst.body_file, n.token)
 		if ev.had_error do return Ct_Value{}
 	}
@@ -3327,7 +3361,22 @@ ct_eval_call_expr :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, expected: u3
 				ct_fail(ev, file_index, n.token, "copy() source unsupported in #run")
 				return Ct_Value{}
 			}
-			// Type conversions `u32(x)`, `f64(x)`, `string(bytes)`, `MyDistinct(x)`.
+			// Type conversions `u32(x)`, `f64(x)`, `string(bytes)`, `MyDistinct(x)`, and resolved poly `T(x)`.
+			conv_sym := f.node_symbols[node]
+			if conv_sym >= 0x20000000 && conv_sym < EXPAND_SYMBOL_BASE && n.b != parser.NO_NODE {
+				target_tid := conv_sym - 0x20000000
+				av := ct_eval_expr(ev, file_index, n.b, TYPE_INVALID)
+				if ev.had_error do return Ct_Value{}
+				if type_unwrap_distinct(p, target_tid) == TYPE_STRING && (av.kind == .Aggregate || av.kind == .Bytes) {
+					s, sok := ct_bytes_to_string(ev, av, file_index, n.token)
+					if !sok do return Ct_Value{}
+					return Ct_Value{kind = .String, type_id = target_tid, str_val = s}
+				}
+				if type_unwrap_distinct(p, target_tid) == TYPE_UINTPTR && av.kind == .Pointer {
+					return Ct_Value{kind = .Int, type_id = target_tid, int_val = av.int_val}
+				}
+				return ct_coerce(ev, av, target_tid, file_index, n.token)
+			}
 			pb_tid, is_pb := lookup_poly_binding(p, cname)
 			if is_pb && n.b != parser.NO_NODE {
 				av := ct_eval_expr(ev, file_index, n.b, TYPE_INVALID)
@@ -5768,18 +5817,31 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, proc_type: u32) {
 		return
 	}
 	if n.kind == .Stmt_Switch {
+		ev.scope_depth += 1
+		if n.c != parser.NO_NODE {
+			ct_eval_stmt(ev, file_index, n.c, proc_type)
+			if ev.had_error || ev.flow != .Normal {
+				if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
+				ct_pop_scope(ev)
+				return
+			}
+		}
 		is_ts := (n.flags & parser.NODE_FLAG_TYPE_SWITCH) != 0
-		if n.a != parser.NO_NODE {
+		has_subj := n.a != parser.NO_NODE
+		subj_val := Ct_Value{}
+		if has_subj {
 			// Check if this switch needs the pattern matcher (handles structs, arrays, union patterns, guards, &r bindings).
 			lp, _, _, is_lval := ct_resolve_lvalue_loc(ev, file_index, n.a)
-			subj_val := Ct_Value{}
 			if is_lval && !ev.had_error {
 				subj_val = lp^
 			} else {
 				ev.had_error = false
 				subj_val = ct_eval_expr(ev, file_index, n.a, TYPE_INVALID)
 			}
-			if ev.had_error do return
+			if ev.had_error {
+				ct_pop_scope(ev)
+				return
+			}
 			if ct_switch_needs_patterns(ev, file_index, node, subj_val) {
 				// Run pattern switch in `#run`.
 				default_c := parser.NO_NODE
@@ -5847,12 +5909,13 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, proc_type: u32) {
 					ct_pop_scope(ev)
 					if ev.flow == .Break do ev.flow = .Normal
 				}
+				if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
+				ct_pop_scope(ev)
 				return
 			}
 		}
 		if (n.flags & parser.NODE_FLAG_TYPE_SWITCH) != 0 {
-			subj := ct_eval_expr(ev, file_index, n.a, TYPE_INVALID)
-			if ev.had_error do return
+			subj := subj_val
 			if subj.kind == .Pointer {
 				if subj.first_elem == 0 && subj.int_val >= 0 && subj.int_val < i64(ev.local_count) {
 					subj = ev.locals[subj.int_val].value
@@ -5913,24 +5976,13 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, proc_type: u32) {
 				}
 				if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 				ct_pop_scope(ev)
+				if ev.flow == .Break do ev.flow = .Normal
 			}
+			if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
+			ct_pop_scope(ev)
 			return
 		}
-		if n.c != parser.NO_NODE {
-			ev.scope_depth += 1
-			ct_eval_stmt(ev, file_index, n.c, proc_type)
-			if ev.had_error || ev.flow != .Normal {
-				if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
-				ct_pop_scope(ev)
-				return
-			}
-		}
-		has_subj := n.a != parser.NO_NODE
-		subj := Ct_Value{}
-		if has_subj {
-			subj = ct_eval_expr(ev, file_index, n.a, TYPE_INVALID)
-			if ev.had_error do return
-		}
+		subj := subj_val
 		matched_case := parser.NO_NODE
 		default_case := parser.NO_NODE
 		c := n.b
@@ -5948,7 +6000,10 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, proc_type: u32) {
 				if mn.kind == .Switch_Range {
 					lov := ct_eval_expr(ev, file_index, mn.a, subj.type_id)
 					hiv := ct_eval_expr(ev, file_index, mn.b, subj.type_id)
-					if ev.had_error do return
+					if ev.had_error {
+						ct_pop_scope(ev)
+						return
+					}
 					subj_u := type_unwrap_distinct(p, subj.type_id)
 					if subj_u == TYPE_I128 || subj_u == TYPE_U128 {
 						is_s := subj_u == TYPE_I128
@@ -5980,7 +6035,10 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, proc_type: u32) {
 					}
 				} else {
 					mv := ct_eval_expr(ev, file_index, m, subj.type_id if has_subj else TYPE_BOOL)
-					if ev.had_error do return
+					if ev.had_error {
+						ct_pop_scope(ev)
+						return
+					}
 					if has_subj {
 						if subj.kind == .String do hit = subj.str_val == mv.str_val
 						else if subj.kind == .Float do hit = subj.float_val == mv.float_val
@@ -6007,11 +6065,10 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, proc_type: u32) {
 			}
 			if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 			ct_pop_scope(ev)
+			if ev.flow == .Break do ev.flow = .Normal
 		}
-		if n.c != parser.NO_NODE {
-			if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
-			ct_pop_scope(ev)
-		}
+		if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
+		ct_pop_scope(ev)
 		return
 	}
 	if n.kind == .Decl_Assert {
