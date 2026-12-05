@@ -6,6 +6,12 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-05
+
+### Fixed
+
+- **Self-hosted compiler parity for Modus OS and Win64 release builds**: fixed `--no-simd` workspace-image and prologue emission, `#run` byte memory operations (`mem_copy_non_overlapping`, `mem_zero`, `unaligned_load`/`unaligned_store`, struct byte slicing, local const shadowing), Win64 `--release` inlined-sret stack-slot reload, foreign global variables, top-level multi-variable declarations, `wasm64p32` target tags, polymorphic struct qualified constants and `bit_set` arguments, newline-sensitive compound literals, `size_of(local.field)`, `-> !` diverging calls, `unreachable()`, typed `cstring` constants, `TARGET_OS=Freestanding`, 128-bit division carry preservation, unsigned `min`/`max`/`clamp`, distinct fixed arrays, `.rodata` procedure pointers, 256-bit `#simd` clamp/select stack layout, deferred `.Array` layout, and multi-return tuple argument unpacking.
+
 ## [0.6.2] - 2026-12-05
 
 ### Fixed
