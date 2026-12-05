@@ -71,7 +71,7 @@ build :: proc() {
 	options := compiler.options_default()
 	options.target_features = {.AVX2}
 	compiler.options_set(w, options)
-	compiler.collection_set(w, "modus", compiler.input_folder("src/library/modus"))
+	compiler.collection_set(w, "modus", compiler.input_folder("src/library/sys/modus"))
 	compiler.intercept(w, {.Typechecked, .Phase, .Output})
 
 	// Each output names its root source module; it gets what its root reaches.
@@ -211,7 +211,7 @@ Passing `--impure` (for example `formula build --impure examples/visualiser`) op
 
 - **Native x86-64 execution with strict W^X.** Formula compiles the `#run` call graph with its own x86-64 backend into host memory (`mmap` RW -> relocate/bind -> `mprotect` RX on Linux; `VirtualAlloc` RW -> relocate/bind -> `VirtualProtect` RX on Windows) and unmaps it when the `#run` returns.
 - **Live `base:compiler` bridge.** `IR_HOST` calls (`workspace_create`, `workspace_begin`, `message_next`, `declaration_*`, `procedure_*`, `code_add`, `output_*`) invoke the live compiler in-process through a single native host trampoline that respects the host C ABI (`System V` on Linux, `Win64` on Windows) and preserves Formula's `r15` context register.
-- **Dynamic host bindings.** On Windows, `#foreign _` procedures bind via `LoadLibraryA` + `GetProcAddress` (`kernel32.dll`, `user32.dll`, `gdi32.dll`, etc.) with 14-byte `jmp [rip+0]` stubs, and `proc "win64"` callbacks execute natively. On Linux, raw `syscall` instructions execute natively and `formula:linux`'s `linux_slots` table is bound automatically to the host's Linux syscall shims.
+- **Dynamic host bindings.** On Windows, `#foreign _` procedures bind via `LoadLibraryA` + `GetProcAddress` (`kernel32.dll`, `user32.dll`, `gdi32.dll`, etc.) with 14-byte `jmp [rip+0]` stubs, and `proc "win64"` callbacks execute natively. On Linux, raw `syscall` instructions execute natively and `std:sys/linux`'s `linux_slots` table is bound automatically to the host's Linux syscall shims.
 - **Host OS identification.** `compiler.HOST_OS` is `Host_Os.Unknown` in pure mode (preserving byte-for-byte host independence) and `.Linux` or `.Windows` under `--impure`.
 - **Modus recipes never pass `--impure`.** Pure reproducible builds remain the uncompromised default.
 

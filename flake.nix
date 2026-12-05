@@ -30,7 +30,7 @@
 
     # The portable pure-Formula self-hosted release compiler binary bundled with
     # the complete standard library (`share/formula/library`) so
-    # `nix run github:sachahjkl/formula` discovers `formula:*` automatically with
+    # `nix run github:sachahjkl/formula` discovers `std:*` automatically with
     # no environment variables. Bootstraps from `bootstrap/formula.c` through
     # `src/build.fm` -> `stage2_release == stage3_release` fixed point.
     formulaPackage = pkgs.stdenvNoCC.mkDerivation {
@@ -77,9 +77,9 @@
         cat > "$TMPDIR/nix_smoke.fm" <<'EOF'
         #module nix_smoke
 
-        #import "formula:memory"
-        #import "formula:path"
-        #import "formula:temporal"
+        #import "std:memory"
+        #import "std:path"
+        #import "std:temporal"
 
         // run: check_pkg() == 1
         check_pkg :: proc() -> int {

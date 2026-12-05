@@ -1,0 +1,3 @@
+type: Changed
+
+**Standard library `std:` prefix, domain subfolders, `Growing_Arena`, and scope helpers**: The standard library collection prefix changed from `formula:` to `std:` (keeping `base:` unchanged) and `library/` reorganized into 24 flat core modules plus 8 domain namespaces (`net/`, `encoding/`, `archive/`, `media/`, `binary/`, `sys/`, `text/`, `lang/`), adding freestanding `memory.Growing_Arena`, `#expand` scope helpers (`memory.arena_scope`, `memory.temp_scope`, `memory.growing_arena_scope`, `sync.lock_scope`), and larger Windows compiler arenas (2 GiB main arena, 512 MiB workspace arena with fallback).

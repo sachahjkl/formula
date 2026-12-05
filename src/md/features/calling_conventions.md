@@ -27,7 +27,7 @@ Stage 1 changes no language syntax and emits identical machine code bytes for ex
 
 ### Stage 2: User-defined conventions (`proc #abi(Descriptor)`)
 
-Once Modus or the standard library needs custom conventions (`Preserve_All` for cold error/log/allocator paths, `Modus_Syscall`, `Interrupt`, or VM interpreter conventions pinning `pc`/`sp`/`vm` in `r12`/`r13`/`r14`), expose `abi.Calling_Convention` in `formula:abi` and `proc #abi(Descriptor)` in the language:
+Once Modus or the standard library needs custom conventions (`Preserve_All` for cold error/log/allocator paths, `Modus_Syscall`, `Interrupt`, or VM interpreter conventions pinning `pc`/`sp`/`vm` in `r12`/`r13`/`r14`), expose `abi.Calling_Convention` in `std:sys/abi` and `proc #abi(Descriptor)` in the language:
 
 - Compile-time evaluation reads the constant `abi.Calling_Convention` record with zero runtime overhead.
 - **Structural type identity**: two procedure types with identical canonical `Abi_Descriptor` fields share the same `Type_Id`. Built-in conventions (`"win64"`, `"sysv"`, `"c"`, `"contextless"`, default Formula) are predefined constants of the same struct, so `proc "win64" (...)` and `proc #abi(abi.Win64) (...)` are identical types.

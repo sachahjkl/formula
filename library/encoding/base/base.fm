@@ -1,0 +1,744 @@
+#module base
+
+// Freestanding, caller-buffer, zero-allocation encoders and decoders with
+// closed error enumerations (`Encoding_Error`) and `@(require_results)`:
+// RFC 4648 hexadecimal, Base64, and Base64URL codecs, unsigned/signed LEB128
+// varints with ZigZag encoding, and bounds-checked explicit-endian binary
+// cursors (`Binary_Reader`, `Binary_Writer`). Zero OS imports; works
+// identically in `#run`, Linux, Windows, UEFI, and Modus.
+//
+// ```formula
+// #module example
+//
+// #import "std:encoding/base"
+//
+// main :: proc() -> int {
+// 	raw := [4]u8{0xDE, 0xAD, 0xBE, 0xEF}
+// 	hex_buffer: [8]u8
+// 	hex_written, hex_err := base.hex_encode(hex_buffer[:], raw[:])
+// 	assert(hex_err == .None && transmute(string)hex_written == "deadbeef")
+//
+// 	b64_buffer: [16]u8
+// 	b64_written, b64_err := base.base64_encode(b64_buffer[:], transmute([]u8)string("foobar"))
+// 	assert(b64_err == .None && transmute(string)b64_written == "Zm9vYmFy")
+//
+// 	packet: [32]u8
+// 	writer := base.binary_writer_make(packet[:])
+// 	assert(base.write_u32_be(&writer, 0x12345678) == .None)
+// 	assert(base.write_svarint(&writer, -300) == .None)
+//
+// 	reader := base.binary_reader_make(base.binary_writer_written(&writer))
+// 	header, h_err := base.read_u32_be(&reader)
+// 	delta, d_err := base.read_svarint(&reader)
+// 	assert(h_err == .None && header == 0x12345678 && d_err == .None && delta == -300)
+// 	return 0
+// }
+// ```
+
+#import "std:memory"
+
+// Maximum encoded byte length of a 64-bit unsigned or ZigZag-signed LEB128 varint.
+MAX_VARINT_BYTES :: 10
+
+// Closed error enumeration returned by all fallible procedures in `std:encoding/base`.
+Encoding_Error :: enum u8 {
+	None               = 0,
+	Buffer_Too_Small   = 1,
+	Invalid_Length     = 2,
+	Invalid_Character  = 3,
+	Invalid_Padding    = 4,
+	Non_Canonical_Bits = 5,
+	Unexpected_End     = 6,
+	Varint_Overflow    = 7,
+	Invalid_Argument   = 8,
+}
+
+// ============================================================================
+// RFC 4648 Hexadecimal Codec
+// ============================================================================
+
+// Returns the exact encoded length in bytes for hexadecimal encoding of source_length bytes.
+hex_encoded_len :: proc "contextless" (source_length: int) -> int {
+	if source_length <= 0 do return 0
+	return source_length * 2
+}
+
+// Returns the exact decoded length in bytes for a hexadecimal input of encoded_length bytes.
+// Rejects negative or odd lengths with `.Invalid_Length`.
+@(require_results)
+hex_decoded_len :: proc "contextless" (encoded_length: int) -> (length: int, err: Encoding_Error) {
+	if encoded_length < 0 || (encoded_length & 1) != 0 do return 0, .Invalid_Length
+	return encoded_length / 2, .None
+}
+
+@(private)
+hex_encode_alphabet :: proc "contextless" (
+	destination: []u8,
+	source:      []u8,
+	alphabet:    []u8,
+) -> (written: []u8, err: Encoding_Error) {
+	required := hex_encoded_len(len(source))
+	if len(destination) < required do return nil, .Buffer_Too_Small
+	for index in 0 ..< len(source) {
+		value := source[index]
+		destination[index * 2] = alphabet[value >> 4]
+		destination[index * 2 + 1] = alphabet[value & 0x0F]
+	}
+	return destination[:required], .None
+}
+
+// Encodes source into lowercase hexadecimal ASCII bytes inside destination.
+@(require_results)
+hex_encode :: proc "contextless" (destination: []u8, source: []u8) -> (written: []u8, err: Encoding_Error) {
+	return hex_encode_alphabet(destination, source, transmute([]u8)string("0123456789abcdef"))
+}
+
+// Encodes source into uppercase hexadecimal ASCII bytes inside destination.
+@(require_results)
+hex_encode_upper :: proc "contextless" (destination: []u8, source: []u8) -> (written: []u8, err: Encoding_Error) {
+	return hex_encode_alphabet(destination, source, transmute([]u8)string("0123456789ABCDEF"))
+}
+
+@(private)
+hex_nibble :: proc "contextless" (character: u8) -> (nibble: u8, ok: bool) {
+	if character >= '0' && character <= '9' do return character - '0', true
+	if character >= 'a' && character <= 'f' do return 10 + (character - 'a'), true
+	if character >= 'A' && character <= 'F' do return 10 + (character - 'A'), true
+	return 0, false
+}
+
+// Strictly decodes hexadecimal ASCII bytes from source into destination.
+// Rejects odd lengths with `.Invalid_Length` and non-hexadecimal bytes with `.Invalid_Character`.
+@(require_results)
+hex_decode_bytes :: proc "contextless" (destination: []u8, source: []u8) -> (written: []u8, err: Encoding_Error) {
+	output_length, length_err := hex_decoded_len(len(source))
+	if length_err != .None do return nil, length_err
+	if len(destination) < output_length do return nil, .Buffer_Too_Small
+	for index in 0 ..< output_length {
+		high, high_ok := hex_nibble(source[index * 2])
+		low, low_ok := hex_nibble(source[index * 2 + 1])
+		if !high_ok || !low_ok do return nil, .Invalid_Character
+		destination[index] = (high << 4) | low
+	}
+	return destination[:output_length], .None
+}
+
+// Strictly decodes hexadecimal ASCII string text into destination.
+@(require_results)
+hex_decode_string :: proc "contextless" (destination: []u8, text: string) -> (written: []u8, err: Encoding_Error) {
+	return hex_decode_bytes(destination, transmute([]u8)text)
+}
+
+// Strictly decodes hexadecimal ASCII from a `[]u8` or `string` into destination.
+hex_decode :: proc{hex_decode_bytes, hex_decode_string}
+
+// ============================================================================
+// RFC 4648 Base64 and Base64URL Codecs
+// ============================================================================
+
+// Returns the exact encoded byte length for Base64 (padded by default).
+base64_encoded_len :: proc "contextless" (source_length: int, padded: bool = true) -> int {
+	if source_length <= 0 do return 0
+	if padded do return ((source_length + 2) / 3) * 4
+	full_groups := source_length / 3
+	tail := source_length % 3
+	if tail == 0 do return full_groups * 4
+	if tail == 1 do return full_groups * 4 + 2
+	return full_groups * 4 + 3
+}
+
+// Returns the exact encoded byte length for Base64URL (unpadded by default).
+base64url_encoded_len :: proc "contextless" (source_length: int, padded: bool = false) -> int {
+	return base64_encoded_len(source_length, padded)
+}
+
+@(private)
+base64_measure :: proc "contextless" (
+	source:          []u8,
+	require_padding: bool,
+) -> (payload_length: int, output_length: int, err: Encoding_Error) {
+	length := len(source)
+	if length == 0 do return 0, 0, .None
+
+	padding_count := 0
+	if source[length - 1] == '=' {
+		padding_count = 1
+		if length >= 2 && source[length - 2] == '=' {
+			padding_count = 2
+		}
+	}
+
+	if require_padding {
+		if (length & 3) != 0 do return 0, 0, .Invalid_Length
+	} else if padding_count > 0 {
+		if (length & 3) != 0 do return 0, 0, .Invalid_Padding
+	}
+
+	effective := length - padding_count
+	remainder := effective & 3
+	if remainder == 1 {
+		if padding_count > 0 do return 0, 0, .Invalid_Padding
+		return 0, 0, .Invalid_Length
+	}
+	if padding_count == 1 && remainder != 3 do return 0, 0, .Invalid_Padding
+	if padding_count == 2 && remainder != 2 do return 0, 0, .Invalid_Padding
+
+	groups := effective / 4
+	decoded_bytes := groups * 3
+	if remainder == 2 do decoded_bytes += 1
+	if remainder == 3 do decoded_bytes += 2
+	return effective, decoded_bytes, .None
+}
+
+// Computes the exact decoded byte length of standard padded RFC 4648 Base64 source.
+@(require_results)
+base64_decoded_len :: proc "contextless" (source: []u8) -> (length: int, err: Encoding_Error) {
+	_, output_length, measure_err := base64_measure(source, true)
+	return output_length, measure_err
+}
+
+// Computes the exact decoded byte length of RFC 4648 Base64URL source (unpadded or canonically padded).
+@(require_results)
+base64url_decoded_len :: proc "contextless" (source: []u8) -> (length: int, err: Encoding_Error) {
+	_, output_length, measure_err := base64_measure(source, false)
+	return output_length, measure_err
+}
+
+@(private)
+base64_encode_common :: proc "contextless" (
+	destination: []u8,
+	source:      []u8,
+	alphabet:    []u8,
+	padded:      bool,
+) -> (written: []u8, err: Encoding_Error) {
+	required := base64_encoded_len(len(source), padded)
+	if len(destination) < required do return nil, .Buffer_Too_Small
+
+	read_index := 0
+	write_index := 0
+	for read_index + 3 <= len(source) {
+		triple := (u32(source[read_index]) << 16) |
+			(u32(source[read_index + 1]) << 8) |
+			u32(source[read_index + 2])
+		destination[write_index] = alphabet[(triple >> 18) & 0x3F]
+		destination[write_index + 1] = alphabet[(triple >> 12) & 0x3F]
+		destination[write_index + 2] = alphabet[(triple >> 6) & 0x3F]
+		destination[write_index + 3] = alphabet[triple & 0x3F]
+		read_index += 3
+		write_index += 4
+	}
+
+	remaining := len(source) - read_index
+	if remaining == 1 {
+		first := u32(source[read_index])
+		destination[write_index] = alphabet[first >> 2]
+		destination[write_index + 1] = alphabet[(first & 0x03) << 4]
+		write_index += 2
+		if padded {
+			destination[write_index] = '='
+			destination[write_index + 1] = '='
+			write_index += 2
+		}
+	} else if remaining == 2 {
+		pair := (u32(source[read_index]) << 8) | u32(source[read_index + 1])
+		destination[write_index] = alphabet[pair >> 10]
+		destination[write_index + 1] = alphabet[(pair >> 4) & 0x3F]
+		destination[write_index + 2] = alphabet[(pair & 0x0F) << 2]
+		write_index += 3
+		if padded {
+			destination[write_index] = '='
+			write_index += 1
+		}
+	}
+	return destination[:write_index], .None
+}
+
+@(private)
+base64_sextet :: proc "contextless" (character: u8, url_safe: bool) -> (sextet: u8, err: Encoding_Error) {
+	if character >= 'A' && character <= 'Z' do return character - 'A', .None
+	if character >= 'a' && character <= 'z' do return 26 + (character - 'a'), .None
+	if character >= '0' && character <= '9' do return 52 + (character - '0'), .None
+	if character == '=' do return 0, .Invalid_Padding
+	if url_safe {
+		if character == '-' do return 62, .None
+		if character == '_' do return 63, .None
+	} else {
+		if character == '+' do return 62, .None
+		if character == '/' do return 63, .None
+	}
+	return 0, .Invalid_Character
+}
+
+@(private)
+base64_decode_common :: proc "contextless" (
+	destination:     []u8,
+	source:          []u8,
+	url_safe:        bool,
+	require_padding: bool,
+) -> (written: []u8, err: Encoding_Error) {
+	effective, output_length, measure_err := base64_measure(source, require_padding)
+	if measure_err != .None do return nil, measure_err
+	if len(destination) < output_length do return nil, .Buffer_Too_Small
+	if effective == 0 do return destination[:0], .None
+
+	read_index := 0
+	write_index := 0
+	for read_index + 4 <= effective {
+		v0, e0 := base64_sextet(source[read_index], url_safe)
+		if e0 != .None do return nil, e0
+		v1, e1 := base64_sextet(source[read_index + 1], url_safe)
+		if e1 != .None do return nil, e1
+		v2, e2 := base64_sextet(source[read_index + 2], url_safe)
+		if e2 != .None do return nil, e2
+		v3, e3 := base64_sextet(source[read_index + 3], url_safe)
+		if e3 != .None do return nil, e3
+		triple := (u32(v0) << 18) | (u32(v1) << 12) | (u32(v2) << 6) | u32(v3)
+		destination[write_index] = u8((triple >> 16) & 0xFF)
+		destination[write_index + 1] = u8((triple >> 8) & 0xFF)
+		destination[write_index + 2] = u8(triple & 0xFF)
+		read_index += 4
+		write_index += 3
+	}
+
+	tail := effective - read_index
+	if tail == 2 {
+		v0, e0 := base64_sextet(source[read_index], url_safe)
+		if e0 != .None do return nil, e0
+		v1, e1 := base64_sextet(source[read_index + 1], url_safe)
+		if e1 != .None do return nil, e1
+		// RFC 4648 Section 3.5: non-zero trailing pad bits are rejected.
+		if (v1 & 0x0F) != 0 do return nil, .Non_Canonical_Bits
+		destination[write_index] = (v0 << 2) | (v1 >> 4)
+		write_index += 1
+	} else if tail == 3 {
+		v0, e0 := base64_sextet(source[read_index], url_safe)
+		if e0 != .None do return nil, e0
+		v1, e1 := base64_sextet(source[read_index + 1], url_safe)
+		if e1 != .None do return nil, e1
+		v2, e2 := base64_sextet(source[read_index + 2], url_safe)
+		if e2 != .None do return nil, e2
+		// RFC 4648 Section 3.5: non-zero trailing pad bits are rejected.
+		if (v2 & 0x03) != 0 do return nil, .Non_Canonical_Bits
+		destination[write_index] = (v0 << 2) | (v1 >> 4)
+		destination[write_index + 1] = ((v1 & 0x0F) << 4) | (v2 >> 2)
+		write_index += 2
+	}
+	return destination[:write_index], .None
+}
+
+// Encodes source into standard padded RFC 4648 Base64 ASCII bytes inside destination.
+@(require_results)
+base64_encode :: proc "contextless" (destination: []u8, source: []u8) -> (written: []u8, err: Encoding_Error) {
+	alphabet := transmute([]u8)string("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+	return base64_encode_common(destination, source, alphabet, true)
+}
+
+// Strictly decodes standard padded RFC 4648 Base64 bytes from source into destination.
+@(require_results)
+base64_decode_bytes :: proc "contextless" (destination: []u8, source: []u8) -> (written: []u8, err: Encoding_Error) {
+	return base64_decode_common(destination, source, false, true)
+}
+
+// Strictly decodes standard padded RFC 4648 Base64 string text into destination.
+@(require_results)
+base64_decode_string :: proc "contextless" (destination: []u8, text: string) -> (written: []u8, err: Encoding_Error) {
+	return base64_decode_common(destination, transmute([]u8)text, false, true)
+}
+
+// Strictly decodes standard padded RFC 4648 Base64 from a `[]u8` or `string` into destination.
+base64_decode :: proc{base64_decode_bytes, base64_decode_string}
+
+// Encodes source into RFC 4648 Base64URL (`-` and `_`, unpadded by default) inside destination.
+@(require_results)
+base64url_encode :: proc "contextless" (
+	destination: []u8,
+	source:      []u8,
+	padded:      bool = false,
+) -> (written: []u8, err: Encoding_Error) {
+	alphabet := transmute([]u8)string("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+	return base64_encode_common(destination, source, alphabet, padded)
+}
+
+// Strictly decodes RFC 4648 Base64URL (unpadded or canonically padded) bytes into destination.
+@(require_results)
+base64url_decode_bytes :: proc "contextless" (destination: []u8, source: []u8) -> (written: []u8, err: Encoding_Error) {
+	return base64_decode_common(destination, source, true, false)
+}
+
+// Strictly decodes RFC 4648 Base64URL string text into destination.
+@(require_results)
+base64url_decode_string :: proc "contextless" (destination: []u8, text: string) -> (written: []u8, err: Encoding_Error) {
+	return base64_decode_common(destination, transmute([]u8)text, true, false)
+}
+
+// Strictly decodes RFC 4648 Base64URL from a `[]u8` or `string` into destination.
+base64url_decode :: proc{base64url_decode_bytes, base64url_decode_string}
+
+// ============================================================================
+// LEB128 Unsigned/Signed Varints and ZigZag Coding
+// ============================================================================
+
+// Encodes a signed 64-bit integer into an unsigned 64-bit ZigZag value (0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3).
+zigzag_encode :: proc "contextless" (value: i64) -> u64 {
+	sign_mask := u64(0)
+	if value < 0 do sign_mask = ~u64(0)
+	return (u64(value) << 1) ~ sign_mask
+}
+
+// Decodes an unsigned 64-bit ZigZag value back into its signed 64-bit integer.
+zigzag_decode :: proc "contextless" (encoded: u64) -> i64 {
+	mask := u64(0) - (encoded & 1)
+	return i64((encoded >> 1) ~ mask)
+}
+
+// Returns the exact encoded LEB128 byte length (1..10) of unsigned value.
+uvarint_encoded_len :: proc "contextless" (value: u64) -> int {
+	remaining := value
+	count := 1
+	for remaining >= 0x80 {
+		remaining >>= 7
+		count += 1
+	}
+	return count
+}
+
+// Returns the exact encoded ZigZag LEB128 byte length (1..10) of signed value.
+svarint_encoded_len :: proc "contextless" (value: i64) -> int {
+	return uvarint_encoded_len(zigzag_encode(value))
+}
+
+// Encodes an unsigned 64-bit integer as LEB128 into destination.
+// Returns `.Buffer_Too_Small` without modifying destination when space is insufficient.
+@(require_results)
+uvarint_encode :: proc "contextless" (destination: []u8, value: u64) -> (written: int, err: Encoding_Error) {
+	required := uvarint_encoded_len(value)
+	if len(destination) < required do return 0, .Buffer_Too_Small
+	current := value
+	index := 0
+	for {
+		chunk := u8(current & 0x7F)
+		current >>= 7
+		if current != 0 {
+			destination[index] = chunk | 0x80
+			index += 1
+		} else {
+			destination[index] = chunk
+			index += 1
+			break
+		}
+	}
+	return index, .None
+}
+
+// Decodes an unsigned 64-bit LEB128 varint from the front of source.
+// Returns `.Unexpected_End` on truncation and `.Varint_Overflow` when the encoding exceeds 64 bits.
+@(require_results)
+uvarint_decode :: proc "contextless" (source: []u8) -> (value: u64, consumed: int, err: Encoding_Error) {
+	if len(source) == 0 do return 0, 0, .Unexpected_End
+	accumulator := u64(0)
+	shift := u64(0)
+	for index in 0 ..< MAX_VARINT_BYTES {
+		if index >= len(source) do return 0, 0, .Unexpected_End
+		byte_value := source[index]
+		if index == MAX_VARINT_BYTES - 1 {
+			// The 10th byte can carry only bit 63 (value 0 or 1, with continuation bit clear).
+			if byte_value > 1 do return 0, 0, .Varint_Overflow
+		}
+		accumulator |= u64(byte_value & 0x7F) << shift
+		if (byte_value & 0x80) == 0 {
+			return accumulator, index + 1, .None
+		}
+		shift += 7
+	}
+	return 0, 0, .Varint_Overflow
+}
+
+// Encodes a signed 64-bit integer using ZigZag + LEB128 into destination.
+@(require_results)
+svarint_encode :: proc "contextless" (destination: []u8, value: i64) -> (written: int, err: Encoding_Error) {
+	return uvarint_encode(destination, zigzag_encode(value))
+}
+
+// Decodes a ZigZag + LEB128 signed 64-bit integer from the front of source.
+@(require_results)
+svarint_decode :: proc "contextless" (source: []u8) -> (value: i64, consumed: int, err: Encoding_Error) {
+	raw, used, decode_err := uvarint_decode(source)
+	if decode_err != .None do return 0, 0, decode_err
+	return zigzag_decode(raw), used, .None
+}
+
+// ============================================================================
+// Bounds-Checked Explicit-Endian Binary Cursors
+// ============================================================================
+
+// Zero-copy, bounds-checked binary cursor reading from a caller-owned byte slice.
+// Zero value is valid and empty.
+Binary_Reader :: struct {
+	data:     []u8,
+	position: int,
+}
+
+// Zero-copy, bounds-checked binary cursor writing into a caller-owned byte slice.
+// Zero value is valid and empty.
+Binary_Writer :: struct {
+	data:     []u8,
+	position: int,
+}
+
+// Creates a `Binary_Reader` positioned at the start of data.
+binary_reader_make :: proc "contextless" (data: []u8) -> Binary_Reader {
+	return Binary_Reader{data = data, position = 0}
+}
+
+// Returns the number of unread bytes remaining in reader.
+binary_reader_remaining :: proc "contextless" (reader: ^Binary_Reader) -> int {
+	if reader == nil || reader.position < 0 || reader.position >= len(reader.data) do return 0
+	return len(reader.data) - reader.position
+}
+
+// Returns a zero-copy view of the unread tail of reader without advancing position.
+binary_reader_remaining_bytes :: proc "contextless" (reader: ^Binary_Reader) -> []u8 {
+	if reader == nil || reader.position < 0 || reader.position >= len(reader.data) do return nil
+	return reader.data[reader.position:]
+}
+
+// Advances reader by count bytes without copying, or returns `.Unexpected_End` / `.Invalid_Argument`.
+@(require_results)
+binary_reader_skip :: proc "contextless" (reader: ^Binary_Reader, count: int) -> Encoding_Error {
+	if reader == nil || count < 0 || reader.position < 0 do return .Invalid_Argument
+	if count > len(reader.data) - reader.position do return .Unexpected_End
+	reader.position += count
+	return .None
+}
+
+// Reads a single unsigned byte from reader.
+@(require_results)
+read_u8 :: proc "contextless" (reader: ^Binary_Reader) -> (value: u8, err: Encoding_Error) {
+	if reader == nil || reader.position < 0 do return 0, .Invalid_Argument
+	if reader.position + 1 > len(reader.data) do return 0, .Unexpected_End
+	result := reader.data[reader.position]
+	reader.position += 1
+	return result, .None
+}
+
+// Reads a little-endian 16-bit unsigned integer from reader.
+@(require_results)
+read_u16_le :: proc "contextless" (reader: ^Binary_Reader) -> (value: u16, err: Encoding_Error) {
+	if reader == nil || reader.position < 0 do return 0, .Invalid_Argument
+	if reader.position + 2 > len(reader.data) do return 0, .Unexpected_End
+	offset := reader.position
+	result := u16(read(reader.data[offset : offset + 2], u16le))
+	reader.position = offset + 2
+	return result, .None
+}
+
+// Reads a big-endian 16-bit unsigned integer from reader.
+@(require_results)
+read_u16_be :: proc "contextless" (reader: ^Binary_Reader) -> (value: u16, err: Encoding_Error) {
+	if reader == nil || reader.position < 0 do return 0, .Invalid_Argument
+	if reader.position + 2 > len(reader.data) do return 0, .Unexpected_End
+	offset := reader.position
+	result := u16(read(reader.data[offset : offset + 2], u16be))
+	reader.position = offset + 2
+	return result, .None
+}
+
+// Reads a little-endian 32-bit unsigned integer from reader.
+@(require_results)
+read_u32_le :: proc "contextless" (reader: ^Binary_Reader) -> (value: u32, err: Encoding_Error) {
+	if reader == nil || reader.position < 0 do return 0, .Invalid_Argument
+	if reader.position + 4 > len(reader.data) do return 0, .Unexpected_End
+	offset := reader.position
+	result := u32(read(reader.data[offset : offset + 4], u32le))
+	reader.position = offset + 4
+	return result, .None
+}
+
+// Reads a big-endian 32-bit unsigned integer from reader.
+@(require_results)
+read_u32_be :: proc "contextless" (reader: ^Binary_Reader) -> (value: u32, err: Encoding_Error) {
+	if reader == nil || reader.position < 0 do return 0, .Invalid_Argument
+	if reader.position + 4 > len(reader.data) do return 0, .Unexpected_End
+	offset := reader.position
+	result := u32(read(reader.data[offset : offset + 4], u32be))
+	reader.position = offset + 4
+	return result, .None
+}
+
+// Reads a little-endian 64-bit unsigned integer from reader.
+@(require_results)
+read_u64_le :: proc "contextless" (reader: ^Binary_Reader) -> (value: u64, err: Encoding_Error) {
+	if reader == nil || reader.position < 0 do return 0, .Invalid_Argument
+	if reader.position + 8 > len(reader.data) do return 0, .Unexpected_End
+	offset := reader.position
+	result := u64(read(reader.data[offset : offset + 8], u64le))
+	reader.position = offset + 8
+	return result, .None
+}
+
+// Reads a big-endian 64-bit unsigned integer from reader.
+@(require_results)
+read_u64_be :: proc "contextless" (reader: ^Binary_Reader) -> (value: u64, err: Encoding_Error) {
+	if reader == nil || reader.position < 0 do return 0, .Invalid_Argument
+	if reader.position + 8 > len(reader.data) do return 0, .Unexpected_End
+	offset := reader.position
+	result := u64(read(reader.data[offset : offset + 8], u64be))
+	reader.position = offset + 8
+	return result, .None
+}
+
+// Returns a zero-copy subslice of count bytes from reader.
+@(require_results)
+read_bytes :: proc "contextless" (reader: ^Binary_Reader, count: int) -> (slice: []u8, err: Encoding_Error) {
+	if reader == nil || count < 0 || reader.position < 0 do return nil, .Invalid_Argument
+	if count > len(reader.data) - reader.position do return nil, .Unexpected_End
+	start := reader.position
+	reader.position = start + count
+	return reader.data[start : start + count], .None
+}
+
+// Reads an unsigned LEB128 64-bit varint from reader without advancing position on error.
+@(require_results)
+read_uvarint :: proc "contextless" (reader: ^Binary_Reader) -> (value: u64, err: Encoding_Error) {
+	if reader == nil || reader.position < 0 do return 0, .Invalid_Argument
+	if reader.position >= len(reader.data) do return 0, .Unexpected_End
+	decoded, consumed, decode_err := uvarint_decode(reader.data[reader.position:])
+	if decode_err != .None do return 0, decode_err
+	reader.position += consumed
+	return decoded, .None
+}
+
+// Reads a ZigZag-encoded LEB128 signed 64-bit varint from reader without advancing position on error.
+@(require_results)
+read_svarint :: proc "contextless" (reader: ^Binary_Reader) -> (value: i64, err: Encoding_Error) {
+	if reader == nil || reader.position < 0 do return 0, .Invalid_Argument
+	if reader.position >= len(reader.data) do return 0, .Unexpected_End
+	decoded, consumed, decode_err := svarint_decode(reader.data[reader.position:])
+	if decode_err != .None do return 0, decode_err
+	reader.position += consumed
+	return decoded, .None
+}
+
+// Creates a `Binary_Writer` positioned at the start of data.
+binary_writer_make :: proc "contextless" (data: []u8) -> Binary_Writer {
+	return Binary_Writer{data = data, position = 0}
+}
+
+// Returns the number of writable bytes remaining in writer.
+binary_writer_remaining :: proc "contextless" (writer: ^Binary_Writer) -> int {
+	if writer == nil || writer.position < 0 || writer.position >= len(writer.data) do return 0
+	return len(writer.data) - writer.position
+}
+
+// Returns the slice of bytes written so far into writer.
+binary_writer_written :: proc "contextless" (writer: ^Binary_Writer) -> []u8 {
+	if writer == nil || writer.position <= 0 do return nil
+	return writer.data[:writer.position]
+}
+
+// Writes a single unsigned byte into writer.
+@(require_results)
+write_u8 :: proc "contextless" (writer: ^Binary_Writer, value: u8) -> Encoding_Error {
+	if writer == nil || writer.position < 0 do return .Invalid_Argument
+	if writer.position + 1 > len(writer.data) do return .Buffer_Too_Small
+	writer.data[writer.position] = value
+	writer.position += 1
+	return .None
+}
+
+// Writes a little-endian 16-bit unsigned integer into writer.
+@(require_results)
+write_u16_le :: proc "contextless" (writer: ^Binary_Writer, value: u16) -> Encoding_Error {
+	if writer == nil || writer.position < 0 do return .Invalid_Argument
+	if writer.position + 2 > len(writer.data) do return .Buffer_Too_Small
+	offset := writer.position
+	write(writer.data[offset : offset + 2], u16le(value))
+	writer.position = offset + 2
+	return .None
+}
+
+// Writes a big-endian 16-bit unsigned integer into writer.
+@(require_results)
+write_u16_be :: proc "contextless" (writer: ^Binary_Writer, value: u16) -> Encoding_Error {
+	if writer == nil || writer.position < 0 do return .Invalid_Argument
+	if writer.position + 2 > len(writer.data) do return .Buffer_Too_Small
+	offset := writer.position
+	write(writer.data[offset : offset + 2], u16be(value))
+	writer.position = offset + 2
+	return .None
+}
+
+// Writes a little-endian 32-bit unsigned integer into writer.
+@(require_results)
+write_u32_le :: proc "contextless" (writer: ^Binary_Writer, value: u32) -> Encoding_Error {
+	if writer == nil || writer.position < 0 do return .Invalid_Argument
+	if writer.position + 4 > len(writer.data) do return .Buffer_Too_Small
+	offset := writer.position
+	write(writer.data[offset : offset + 4], u32le(value))
+	writer.position = offset + 4
+	return .None
+}
+
+// Writes a big-endian 32-bit unsigned integer into writer.
+@(require_results)
+write_u32_be :: proc "contextless" (writer: ^Binary_Writer, value: u32) -> Encoding_Error {
+	if writer == nil || writer.position < 0 do return .Invalid_Argument
+	if writer.position + 4 > len(writer.data) do return .Buffer_Too_Small
+	offset := writer.position
+	write(writer.data[offset : offset + 4], u32be(value))
+	writer.position = offset + 4
+	return .None
+}
+
+// Writes a little-endian 64-bit unsigned integer into writer.
+@(require_results)
+write_u64_le :: proc "contextless" (writer: ^Binary_Writer, value: u64) -> Encoding_Error {
+	if writer == nil || writer.position < 0 do return .Invalid_Argument
+	if writer.position + 8 > len(writer.data) do return .Buffer_Too_Small
+	offset := writer.position
+	write(writer.data[offset : offset + 8], u64le(value))
+	writer.position = offset + 8
+	return .None
+}
+
+// Writes a big-endian 64-bit unsigned integer into writer.
+@(require_results)
+write_u64_be :: proc "contextless" (writer: ^Binary_Writer, value: u64) -> Encoding_Error {
+	if writer == nil || writer.position < 0 do return .Invalid_Argument
+	if writer.position + 8 > len(writer.data) do return .Buffer_Too_Small
+	offset := writer.position
+	write(writer.data[offset : offset + 8], u64be(value))
+	writer.position = offset + 8
+	return .None
+}
+
+// Copies source bytes into writer if sufficient capacity remains.
+@(require_results)
+write_bytes :: proc "contextless" (writer: ^Binary_Writer, source: []u8) -> Encoding_Error {
+	if writer == nil || writer.position < 0 do return .Invalid_Argument
+	if len(source) > len(writer.data) - writer.position do return .Buffer_Too_Small
+	if len(source) == 0 do return .None
+	_ = memory.bytes_copy(writer.data[writer.position : writer.position + len(source)], source)
+	writer.position += len(source)
+	return .None
+}
+
+// Writes an unsigned LEB128 64-bit varint into writer without advancing position on overflow.
+@(require_results)
+write_uvarint :: proc "contextless" (writer: ^Binary_Writer, value: u64) -> Encoding_Error {
+	if writer == nil || writer.position < 0 do return .Invalid_Argument
+	written, encode_err := uvarint_encode(writer.data[writer.position:], value)
+	if encode_err != .None do return encode_err
+	writer.position += written
+	return .None
+}
+
+// Writes a ZigZag-encoded LEB128 signed 64-bit varint into writer without advancing position on overflow.
+@(require_results)
+write_svarint :: proc "contextless" (writer: ^Binary_Writer, value: i64) -> Encoding_Error {
+	if writer == nil || writer.position < 0 do return .Invalid_Argument
+	written, encode_err := svarint_encode(writer.data[writer.position:], value)
+	if encode_err != .None do return encode_err
+	writer.position += written
+	return .None
+}

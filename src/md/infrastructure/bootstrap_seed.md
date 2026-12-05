@@ -78,10 +78,10 @@ hex0.hex  ──► hex0      ──► hex2      ──► m0        ──► 
 
 ## Remaining Bridge: `fm1 -> stage1`
 
-`fm0` compiles standalone systems programs written in Formula-0 today, but `src/` plus its imported `library/` modules (`library/lexer`, `library/parser`, `library/memory`, `library/hash`, `library/strings`, `library/elf`, `library/pe`) totals 27 files and 56,580 lines of full Formula.
+`fm0` compiles standalone systems programs written in Formula-0 today, but `src/` plus its imported `library/` modules (`library/lang/lexer`, `library/lang/parser`, `library/memory`, `library/hash`, `library/strings`, `library/binary/elf`, `library/binary/pe`) totals 27 files and 56,580 lines of full Formula.
 
 Measured construct usage across those 27 files (including parser/checker self-references):
-- Multi-file `#import` resolution and `#collection` / `formula:*` / `base:*` modules
+- Multi-file `#import` resolution and `#collection` / `std:*` / `base:*` modules
 - Aggregate types: `struct` (181), `enum` (82), `union` (47), `bit_set` (83), `distinct` (8), slices `[]T`, fixed arrays `[N]T`, `string` fat pointers (`ptr + len`), and `transmute` (254)
 - Control flow and helpers: `switch` (35), `defer` (26), `#if` (95), `using` (55), `or_return` / `or_else` / `or_break` (22), multiple return values, procedure overloading `proc{...}` (12)
 - Metaprogramming and build script execution: `#run` (135) and `base:compiler` (`src/build.fm`)

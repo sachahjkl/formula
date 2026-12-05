@@ -44,4 +44,4 @@ Every note expression is a pure compile-time constant evaluated during typecheck
 ## Refused forms
 
 - **Go/Odin string tags (`field: int "json:foo,omitempty"`)**: untyped, unverified at compile time, and forces every consumer to build a micro-parser.
-- **Compiler-hardcoded serialization or UI attributes**: note structs live in normal Formula modules (`formula:json`, `formula:command_line`, `gt:ui`, user packages), not inside the compiler.
+- **Compiler-hardcoded serialization or UI attributes**: note structs live in normal Formula modules (`std:encoding/json`, `std:command_line`, `gt:ui`, user packages), not inside the compiler.

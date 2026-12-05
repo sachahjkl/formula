@@ -48,15 +48,15 @@ Formula combines Odin-style data-oriented syntax with a Jai-style implicit conte
 - **Implicit context**: every procedure receives `context` (extended with `#add_context` and scoped with `push_context`); `proc "contextless"` and `proc "c"` pass no context and check the call graph at compile time.
 - **Compile-time execution, notes, macros, and programmable builds**: `#run`, `#assert`, `#insert`, and `#code` run pure Formula at compile time. Typed `@(...)` notes attach checked metadata queried through `base:compiler`. Hygienic `#expand` macros receive explicit compile-time `Scope` parameters (`#scope_caller`, `c.#local.name`). Build scripts (`build.fm`) drive the compiler through `base:compiler` workspaces to emit executables, objects, and modules directly.
 - **Polymorphism and overloading**: parametric types and procedures (`$T`, `$T/interface S`, `where`), procedure groups (`proc{a, b}`), default arguments, named arguments, and multi-return values with `or_return`, `or_else`, `or_break`, and `or_continue`.
-- **Systems control and calling conventions**: `^volatile T`, `Atomic(T)`, `i128`/`u128`, saturating (`+|`, `-|`, `*|`) and checked (`+?`, `-?`, `*?`) integer operators, `#secure` secret wiping, `#simd` vectors, `--no-simd`, inline `#asm(...)` procedures, C variadic `#c_vararg` / `...`, and data-driven `proc #abi(Descriptor)` calling conventions (`formula:abi`).
+- **Systems control and calling conventions**: `^volatile T`, `Atomic(T)`, `i128`/`u128`, saturating (`+|`, `-|`, `*|`) and checked (`+?`, `-?`, `*?`) integer operators, `#secure` secret wiping, `#simd` vectors, `--no-simd`, inline `#asm(...)` procedures, C variadic `#c_vararg` / `...`, and data-driven `proc #abi(Descriptor)` calling conventions (`std:sys/abi`).
 - **Direct native x86-64 compiler (no LLVM, no external linker)**: emits static and dynamic Linux ELF64, relocatable `ET_REL` `.o`, Windows PE32+ (`.exe`), relocatable Windows COFF (`.obj`), UEFI applications (`.efi`), and Modus v9 `.module` binaries directly from Formula code.
 - **Self-hosted and deterministic**: [`src/`](src/) is the complete Formula compiler written in pure Formula. It passes all `tests/*.fm` suites in debug and `--release` and reaches cryptographic byte-for-byte fixed points (`stage2 == stage3` in debug and `stage3_release == stage4_release` in `--release`).
 
 ## Compiler Architecture
 
 - **[`src/`](src/) — Primary Compiler (Pure Formula)**:
-  - `library/lexer/` (`formula:lexer`) — Freestanding UTF-8 tokenizer and literal parser, shared with the standard library
-  - `library/parser/` (`formula:parser`) — Freestanding flat-arena AST parser, shared with the standard library
+  - `library/lang/lexer/` (`std:lang/lexer`) — Freestanding UTF-8 tokenizer and literal parser, shared with the standard library
+  - `library/lang/parser/` (`std:lang/parser`) — Freestanding flat-arena AST parser, shared with the standard library
   - `src/checker/` — Type checker, polymorphic instantiator, `#run` / `#insert` interpreter, and `base:compiler` workspace runtime
   - `src/codegen/` — Native x86-64 code generator, register allocator, SSA/peephole release optimizer (`--release`), inline `#asm(...)` assembler, and ELF64 / PE32+ / COFF / Modus v9 `.module` emitters
   - `src/driver/` — CLI (`build`, `check`, `code`, `run`, `test`, `docs`, `tokens`, `measure`, `ir`, `version`)
@@ -95,7 +95,7 @@ formula build examples/hello/build.fm     # run a Formula build program
 formula --release build app/build.fm      # enable the release optimizer
 formula --target windows build app.fm     # emit a Windows PE32+ executable
 formula --no-simd build kernel/build.fm   # forbid implicit XMM/SIMD instructions
-formula docs library/abi                  # emit JSON API documentation
+formula docs library/sys/abi                  # emit JSON API documentation
 ```
 
 ## Standard Library (51 Modules)

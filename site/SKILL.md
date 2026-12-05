@@ -5,7 +5,7 @@ description: Write, check, compile, test, and build programs in the Formula prog
 
 # Formula Programming Language
 
-Formula is a low-level, data-oriented systems programming language with explicit memory, a read-only `context`, `#run` compile-time execution, typed `@(...)` notes, hygienic `#expand` macros with `Scope`, data-driven calling conventions (`formula:abi`), and programmable build workspaces. The primary compiler lives in `src/` in pure Formula and reaches cryptographic self-hosting fixed points (`stage2 == stage3` in debug and `stage3_release == stage4_release` in `--release`).
+Formula is a low-level, data-oriented systems programming language with explicit memory, a read-only `context`, `#run` compile-time execution, typed `@(...)` notes, hygienic `#expand` macros with `Scope`, data-driven calling conventions (`std:sys/abi`), and programmable build workspaces. The primary compiler lives in `src/` in pure Formula and reaches cryptographic self-hosting fixed points (`stage2 == stage3` in debug and `stage3_release == stage4_release` in `--release`).
 
 ## Quick Start
 
@@ -99,7 +99,7 @@ Imports bind directories or collections:
 - `#import "sub"` — relative directory `sub` (bound as `sub`).
 - `alias :: #import "sub"` — explicit local alias.
 - `#import "base:intrinsics"` — built-in `base:` package.
-- `#import "formula:elf"` — built-in `library/` collection `formula:`.
+- `#import "std:binary/elf"` — built-in `library/` collection `std:`.
 - `#collection name "relative/path"` — declare a collection for the build.
 
 ### Declarations and Types
@@ -191,7 +191,7 @@ Attach any compile-time constant Formula value via `@(...)` to top-level declara
 #module notes_demo
 
 #import "base:compiler"
-#import "formula:json"
+#import "std:encoding/json"
 
 Doc :: struct { summary: string }
 
@@ -276,16 +276,16 @@ Rules:
 - `defer` inside `#expand` attaches to the caller's enclosing block (LIFO order relative to caller `defer` statements).
 - `#expand` supports polymorphic `$T` parameters, value-returning `return` statements, and multi-level scope forwarding (`c1: Scope` passed to nested `#expand` calls).
 
-### Data-Driven Calling Conventions (`formula:abi`, `proc #abi(Descriptor)`)
+### Data-Driven Calling Conventions (`std:sys/abi`, `proc #abi(Descriptor)`)
 
-Calling conventions are compile-time `abi.Descriptor` constants in `formula:abi`:
+Calling conventions are compile-time `abi.Descriptor` constants in `std:sys/abi`:
 
 - Predefined descriptors: `abi.Formula`, `abi.Contextless`, `abi.C`, `abi.SysV`, `abi.Win64`, `abi.Preserve_All`, `abi.Naked`, `abi.Interrupt`, `abi.Syscall`.
 - Structural procedure type identity: two procedure types with equal canonical `abi.Descriptor` fields have the same `typeid`. `proc "win64" (u64) -> u64` and `proc #abi(abi.Win64) (u64) -> u64` are identical types.
 - Custom conventions define a compile-time `abi.Descriptor` constant specifying `architecture`, `integer_arguments`, `float_arguments`, `slot_pairing` (`.Independent` or `.Shared`), `integer_returns`, `float_returns`, `preserved_registers` (`abi.Register_Set`), `shadow_space`, `stack_alignment`, `aggregate_rule`, `indirect_return_mode`, `indirect_return_register`, `indirect_return_in_return_register`, `context_mode`, `variadic_arguments_rule`, and `return_kind` (`.Return`, `.Interrupt_Return`, `.Syscall_Return`, `.Naked`).
 
 ```formula
-#import "formula:abi"
+#import "std:sys/abi"
 
 cold_path :: #force_no_inline proc #abi(abi.Preserve_All) (x: u64, y: u64) -> u64 {
 	return x + y
@@ -323,13 +323,13 @@ Formula builds executables, objects, and OS modules through Formula programs run
 1. Create a workspace: `w := compiler.workspace_create()`.
 2. Compile directly with `compiler.workspace_compile(w, "program.fm")`, or run an interactive message loop with `compiler.workspace_begin(w, "program.fm")`, `compiler.message_next(w)` (`.Typechecked`, `.Phase`, `.Complete`), and `compiler.code_add(w, text)`.
 3. Emit the target binary with no external assembler or linker:
-   - **Linux static ELF64**: `elf.write(w, "main", "out")` (`formula:elf`).
-   - **Linux dynamic ELF64**: `elf.write_dynamic(w, "main", "out", libs[:], interpreter, rpath)` (`formula:elf`, `procedures = nil` auto-discovers referenced foreign symbols).
+   - **Linux static ELF64**: `elf.write(w, "main", "out")` (`std:binary/elf`).
+   - **Linux dynamic ELF64**: `elf.write_dynamic(w, "main", "out", libs[:], interpreter, rpath)` (`std:binary/elf`, `procedures = nil` auto-discovers referenced foreign symbols).
    - **Linux relocatable ELF64 object (`.o`)**: `elf.write_object(w, "out.o", "main")` (omit `entry` or pass `""` for library mode).
-   - **Windows PE32+ executable (`.exe`)**: `pe.write_windows(w, "main", pe.SUBSYSTEM_WINDOWS_CUI, imports[:], nil, "app.exe")` (`formula:pe` + `formula:windows`).
+   - **Windows PE32+ executable (`.exe`)**: `pe.write_windows(w, "main", pe.SUBSYSTEM_WINDOWS_CUI, imports[:], nil, "app.exe")` (`std:binary/pe` + `std:sys/windows`).
    - **Windows relocatable COFF object (`.obj`)**: `pe.write_object(w, "app.obj", "main")` (or `pe.file_object(w, entry)`; omit `entry` for library mode, linkable with `lld-link` or MSVC `link.exe`).
-   - **UEFI PE32+ application (`.efi`)**: `pe.write(w, "efi_main", bindings[:], "out.efi")` (`formula:pe`).
-   - **Modus `.module` image**: `module_image.write(w, "entry", "Description.")` (`formula:module_image`) and optional host Linux wrapper `elf_wrapper.write(w, file, "out")` (`formula:elf_wrapper`).
+   - **UEFI PE32+ application (`.efi`)**: `pe.write(w, "efi_main", bindings[:], "out.efi")` (`std:binary/pe`).
+   - **Modus `.module` image**: `module_image.write(w, "entry", "Description.")` (`std:binary/module_image`) and optional host Linux wrapper `elf_wrapper.write(w, file, "out")` (`std:binary/elf_wrapper`).
 
 ## Rules and Common Pitfalls
 
@@ -338,7 +338,7 @@ Formula builds executables, objects, and OS modules through Formula programs run
 - **Zero-initialization**: uninitialized variables `x: T` start at all-zero bytes.
 - **Read-only `context`**: never assign `context.field = v`; open a `push_context(field = v) { ... }` block.
 - **Explicit errors**: procedures return `(value, ok)` or `(value, err)` and propagate with `or_return`. There are no exceptions.
-- **Memory**: no hidden GC or implicit heap allocations. Use stack buffers, slices, or explicit arenas (`formula:memory`).
+- **Memory**: no hidden GC or implicit heap allocations. Use stack buffers, slices, or explicit arenas (`std:memory`).
 - **Bounds checks**: array and slice indexing traps on out-of-bounds access unless wrapped in `#no_bounds_check`.
 - **Naming**: use complete English words in Formula procedures, parameters, fields, and locals (`descriptor`, `buffer`, `timestamp`, `memory`) instead of terse abbreviations (`fd`, `buf`, `ts`, `mem`); keep foreign ABI names only in platform binding modules.
 - **Compiler test files (`formula test`)**:
@@ -348,7 +348,7 @@ Formula builds executables, objects, and OS modules through Formula programs run
 
 ## Reference Index
 
-Compiler-generated documentation for all 5 `base:` packages and 51 `formula:` modules lives at `https://formula.modus.systems/ref/`:
+Compiler-generated documentation for all 5 `base:` packages and `std:` modules lives at `https://formula.modus.systems/ref/`:
 
 - Guide: [https://formula.modus.systems/guide/](https://formula.modus.systems/guide/)
 - Reference index: [https://formula.modus.systems/ref/](https://formula.modus.systems/ref/)
@@ -363,64 +363,71 @@ Built-in packages (`base:`):
 - `base:runtime`: [https://formula.modus.systems/ref/base-runtime/](https://formula.modus.systems/ref/base-runtime/)
 - `base:target`: [https://formula.modus.systems/ref/base-target/](https://formula.modus.systems/ref/base-target/)
 
-Standard library packages (`formula:` / `library/`):
+Standard library packages (`std:` / `library/`):
 
-Freestanding core (41 modules, no OS imports — pure `#run`, Linux, Windows, UEFI, Modus):
+Freestanding core (no OS imports — pure `#run`, Linux, Windows, UEFI, Modus):
 
-- `formula:abi`: [https://formula.modus.systems/ref/abi/](https://formula.modus.systems/ref/abi/)
-- `formula:audio`: [https://formula.modus.systems/ref/audio/](https://formula.modus.systems/ref/audio/)
-- `formula:bytes`: [https://formula.modus.systems/ref/bytes/](https://formula.modus.systems/ref/bytes/)
-- `formula:canvas`: [https://formula.modus.systems/ref/canvas/](https://formula.modus.systems/ref/canvas/)
-- `formula:collections`: [https://formula.modus.systems/ref/collections/](https://formula.modus.systems/ref/collections/)
-- `formula:color`: [https://formula.modus.systems/ref/color/](https://formula.modus.systems/ref/color/)
-- `formula:command_line`: [https://formula.modus.systems/ref/command_line/](https://formula.modus.systems/ref/command_line/)
-- `formula:compress`: [https://formula.modus.systems/ref/compress/](https://formula.modus.systems/ref/compress/)
-- `formula:crypto`: [https://formula.modus.systems/ref/crypto/](https://formula.modus.systems/ref/crypto/)
-- `formula:encoding`: [https://formula.modus.systems/ref/encoding/](https://formula.modus.systems/ref/encoding/)
-- `formula:font`: [https://formula.modus.systems/ref/font/](https://formula.modus.systems/ref/font/)
-- `formula:format`: [https://formula.modus.systems/ref/format/](https://formula.modus.systems/ref/format/)
-- `formula:geometry`: [https://formula.modus.systems/ref/geometry/](https://formula.modus.systems/ref/geometry/)
-- `formula:glob`: [https://formula.modus.systems/ref/glob/](https://formula.modus.systems/ref/glob/)
-- `formula:handles`: [https://formula.modus.systems/ref/handles/](https://formula.modus.systems/ref/handles/)
-- `formula:hash`: [https://formula.modus.systems/ref/hash/](https://formula.modus.systems/ref/hash/)
-- `formula:http`: [https://formula.modus.systems/ref/http/](https://formula.modus.systems/ref/http/)
-- `formula:image`: [https://formula.modus.systems/ref/image/](https://formula.modus.systems/ref/image/)
-- `formula:io`: [https://formula.modus.systems/ref/io/](https://formula.modus.systems/ref/io/)
-- `formula:json`: [https://formula.modus.systems/ref/json/](https://formula.modus.systems/ref/json/)
-- `formula:lexer`: [https://formula.modus.systems/ref/lexer/](https://formula.modus.systems/ref/lexer/)
-- `formula:log`: [https://formula.modus.systems/ref/log/](https://formula.modus.systems/ref/log/)
-- `formula:math`: [https://formula.modus.systems/ref/math/](https://formula.modus.systems/ref/math/)
-- `formula:memory`: [https://formula.modus.systems/ref/memory/](https://formula.modus.systems/ref/memory/)
-- `formula:net`: [https://formula.modus.systems/ref/net/](https://formula.modus.systems/ref/net/)
-- `formula:output`: [https://formula.modus.systems/ref/output/](https://formula.modus.systems/ref/output/)
-- `formula:parser`: [https://formula.modus.systems/ref/parser/](https://formula.modus.systems/ref/parser/)
-- `formula:path`: [https://formula.modus.systems/ref/path/](https://formula.modus.systems/ref/path/)
-- `formula:random`: [https://formula.modus.systems/ref/random/](https://formula.modus.systems/ref/random/)
-- `formula:sevenz`: [https://formula.modus.systems/ref/sevenz/](https://formula.modus.systems/ref/sevenz/)
-- `formula:simd`: [https://formula.modus.systems/ref/simd/](https://formula.modus.systems/ref/simd/)
-- `formula:sort`: [https://formula.modus.systems/ref/sort/](https://formula.modus.systems/ref/sort/)
-- `formula:strings`: [https://formula.modus.systems/ref/strings/](https://formula.modus.systems/ref/strings/)
-- `formula:sync`: [https://formula.modus.systems/ref/sync/](https://formula.modus.systems/ref/sync/)
-- `formula:tar`: [https://formula.modus.systems/ref/tar/](https://formula.modus.systems/ref/tar/)
-- `formula:temporal`: [https://formula.modus.systems/ref/temporal/](https://formula.modus.systems/ref/temporal/)
-- `formula:testing`: [https://formula.modus.systems/ref/testing/](https://formula.modus.systems/ref/testing/)
-- `formula:tls`: [https://formula.modus.systems/ref/tls/](https://formula.modus.systems/ref/tls/)
-- `formula:utf8`: [https://formula.modus.systems/ref/utf8/](https://formula.modus.systems/ref/utf8/)
-- `formula:websocket`: [https://formula.modus.systems/ref/websocket/](https://formula.modus.systems/ref/websocket/)
-- `formula:zip`: [https://formula.modus.systems/ref/zip/](https://formula.modus.systems/ref/zip/)
+- `std:archive/compress`: [https://formula.modus.systems/ref/archive-compress/](https://formula.modus.systems/ref/archive-compress/)
+- `std:archive/sevenz`: [https://formula.modus.systems/ref/archive-sevenz/](https://formula.modus.systems/ref/archive-sevenz/)
+- `std:archive/tar`: [https://formula.modus.systems/ref/archive-tar/](https://formula.modus.systems/ref/archive-tar/)
+- `std:archive/zip`: [https://formula.modus.systems/ref/archive-zip/](https://formula.modus.systems/ref/archive-zip/)
+- `std:bytes`: [https://formula.modus.systems/ref/bytes/](https://formula.modus.systems/ref/bytes/)
+- `std:collections`: [https://formula.modus.systems/ref/collections/](https://formula.modus.systems/ref/collections/)
+- `std:command_line`: [https://formula.modus.systems/ref/command_line/](https://formula.modus.systems/ref/command_line/)
+- `std:crypto`: [https://formula.modus.systems/ref/crypto/](https://formula.modus.systems/ref/crypto/)
+- `std:encoding/base`: [https://formula.modus.systems/ref/encoding-base/](https://formula.modus.systems/ref/encoding-base/)
+- `std:encoding/json`: [https://formula.modus.systems/ref/encoding-json/](https://formula.modus.systems/ref/encoding-json/)
+- `std:format`: [https://formula.modus.systems/ref/format/](https://formula.modus.systems/ref/format/)
+- `std:geometry`: [https://formula.modus.systems/ref/geometry/](https://formula.modus.systems/ref/geometry/)
+- `std:handles`: [https://formula.modus.systems/ref/handles/](https://formula.modus.systems/ref/handles/)
+- `std:hash`: [https://formula.modus.systems/ref/hash/](https://formula.modus.systems/ref/hash/)
+- `std:io`: [https://formula.modus.systems/ref/io/](https://formula.modus.systems/ref/io/)
+- `std:lang/lexer`: [https://formula.modus.systems/ref/lang-lexer/](https://formula.modus.systems/ref/lang-lexer/)
+- `std:lang/parser`: [https://formula.modus.systems/ref/lang-parser/](https://formula.modus.systems/ref/lang-parser/)
+- `std:log`: [https://formula.modus.systems/ref/log/](https://formula.modus.systems/ref/log/)
+- `std:math`: [https://formula.modus.systems/ref/math/](https://formula.modus.systems/ref/math/)
+- `std:media/audio`: [https://formula.modus.systems/ref/media-audio/](https://formula.modus.systems/ref/media-audio/)
+- `std:media/canvas`: [https://formula.modus.systems/ref/media-canvas/](https://formula.modus.systems/ref/media-canvas/)
+- `std:media/color`: [https://formula.modus.systems/ref/media-color/](https://formula.modus.systems/ref/media-color/)
+- `std:media/font`: [https://formula.modus.systems/ref/media-font/](https://formula.modus.systems/ref/media-font/)
+- `std:media/image`: [https://formula.modus.systems/ref/media-image/](https://formula.modus.systems/ref/media-image/)
+- `std:memory`: [https://formula.modus.systems/ref/memory/](https://formula.modus.systems/ref/memory/)
+- `std:net/address`: [https://formula.modus.systems/ref/net-address/](https://formula.modus.systems/ref/net-address/)
+- `std:net/websocket`: [https://formula.modus.systems/ref/net-websocket/](https://formula.modus.systems/ref/net-websocket/)
+- `std:path`: [https://formula.modus.systems/ref/path/](https://formula.modus.systems/ref/path/)
+- `std:random`: [https://formula.modus.systems/ref/random/](https://formula.modus.systems/ref/random/)
+- `std:reflect`: [https://formula.modus.systems/ref/reflect/](https://formula.modus.systems/ref/reflect/)
+- `std:simd`: [https://formula.modus.systems/ref/simd/](https://formula.modus.systems/ref/simd/)
+- `std:slice`: [https://formula.modus.systems/ref/slice/](https://formula.modus.systems/ref/slice/)
+- `std:sort`: [https://formula.modus.systems/ref/sort/](https://formula.modus.systems/ref/sort/)
+- `std:strings`: [https://formula.modus.systems/ref/strings/](https://formula.modus.systems/ref/strings/)
+- `std:sync`: [https://formula.modus.systems/ref/sync/](https://formula.modus.systems/ref/sync/)
+- `std:sys/abi`: [https://formula.modus.systems/ref/sys-abi/](https://formula.modus.systems/ref/sys-abi/)
+- `std:sys/c`: [https://formula.modus.systems/ref/sys-c/](https://formula.modus.systems/ref/sys-c/)
+- `std:temporal`: [https://formula.modus.systems/ref/temporal/](https://formula.modus.systems/ref/temporal/)
+- `std:testing`: [https://formula.modus.systems/ref/testing/](https://formula.modus.systems/ref/testing/)
+- `std:text/glob`: [https://formula.modus.systems/ref/text-glob/](https://formula.modus.systems/ref/text-glob/)
+- `std:text/output`: [https://formula.modus.systems/ref/text-output/](https://formula.modus.systems/ref/text-output/)
+- `std:text/strconv`: [https://formula.modus.systems/ref/text-strconv/](https://formula.modus.systems/ref/text-strconv/)
+- `std:text/unicode`: [https://formula.modus.systems/ref/text-unicode/](https://formula.modus.systems/ref/text-unicode/)
+- `std:text/utf8`: [https://formula.modus.systems/ref/text-utf8/](https://formula.modus.systems/ref/text-utf8/)
 
 Executable and system formats (4 modules):
 
-- `formula:elf`: [https://formula.modus.systems/ref/elf/](https://formula.modus.systems/ref/elf/)
-- `formula:elf_wrapper`: [https://formula.modus.systems/ref/elf_wrapper/](https://formula.modus.systems/ref/elf_wrapper/)
-- `formula:module_image`: [https://formula.modus.systems/ref/module_image/](https://formula.modus.systems/ref/module_image/)
-- `formula:pe`: [https://formula.modus.systems/ref/pe/](https://formula.modus.systems/ref/pe/)
+- `std:binary/elf`: [https://formula.modus.systems/ref/binary-elf/](https://formula.modus.systems/ref/binary-elf/)
+- `std:binary/elf_wrapper`: [https://formula.modus.systems/ref/binary-elf_wrapper/](https://formula.modus.systems/ref/binary-elf_wrapper/)
+- `std:binary/module_image`: [https://formula.modus.systems/ref/binary-module_image/](https://formula.modus.systems/ref/binary-module_image/)
+- `std:binary/pe`: [https://formula.modus.systems/ref/binary-pe/](https://formula.modus.systems/ref/binary-pe/)
 
-Host OS (6 modules):
+Host OS:
 
-- `formula:linux`: [https://formula.modus.systems/ref/linux/](https://formula.modus.systems/ref/linux/)
-- `formula:modus`: [https://formula.modus.systems/ref/modus/](https://formula.modus.systems/ref/modus/)
-- `formula:os`: [https://formula.modus.systems/ref/os/](https://formula.modus.systems/ref/os/)
-- `formula:socket`: [https://formula.modus.systems/ref/socket/](https://formula.modus.systems/ref/socket/)
-- `formula:threads`: [https://formula.modus.systems/ref/threads/](https://formula.modus.systems/ref/threads/)
-- `formula:windows`: [https://formula.modus.systems/ref/windows/](https://formula.modus.systems/ref/windows/)
+- `std:net/http`: [https://formula.modus.systems/ref/net-http/](https://formula.modus.systems/ref/net-http/)
+- `std:net/socket`: [https://formula.modus.systems/ref/net-socket/](https://formula.modus.systems/ref/net-socket/)
+- `std:net/tls`: [https://formula.modus.systems/ref/net-tls/](https://formula.modus.systems/ref/net-tls/)
+- `std:os`: [https://formula.modus.systems/ref/os/](https://formula.modus.systems/ref/os/)
+- `std:sys/dynlib`: [https://formula.modus.systems/ref/sys-dynlib/](https://formula.modus.systems/ref/sys-dynlib/)
+- `std:sys/linux`: [https://formula.modus.systems/ref/sys-linux/](https://formula.modus.systems/ref/sys-linux/)
+- `std:sys/modus`: [https://formula.modus.systems/ref/sys-modus/](https://formula.modus.systems/ref/sys-modus/)
+- `std:sys/posix`: [https://formula.modus.systems/ref/sys-posix/](https://formula.modus.systems/ref/sys-posix/)
+- `std:sys/windows`: [https://formula.modus.systems/ref/sys-windows/](https://formula.modus.systems/ref/sys-windows/)
+- `std:threads`: [https://formula.modus.systems/ref/threads/](https://formula.modus.systems/ref/threads/)

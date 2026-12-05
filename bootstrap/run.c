@@ -557,7 +557,7 @@ static i64 host_call(Interpreter *in, Builtin builtin, const i64 *arguments, u32
             Entities *e = &p->entities;
             Source *s = &p->source;
             u32 found = 0;
-            // Prefer the root module, then fall back to imported modules (e.g. formula:linux).
+            // Prefer the root module, then fall back to imported modules (e.g. std:sys/linux).
             for (u32 entity = 1; entity < e->count && found == 0; entity++) {
                 bool in_root = e->nodes[entity] != 0 && s->file_modules[file_of_node(s, e->nodes[entity])] == 0;
                 if (e->kinds[entity] == ENTITY_VARIABLE && (e->flags[entity] & ENTITY_GLOBAL) &&
@@ -1581,7 +1581,7 @@ static Operand run_expression_native(Checker *c, u32 node, u32 expression, u32 t
                                  : (u64)memory + starts[target_section] + target_offset;
                 memcpy(memory + place, &target, 8);
             }
-            // Bind formula:linux `linux_slots` on Linux if referenced by this #run.
+            // Bind std:sys/linux `linux_slots` on Linux if referenced by this #run.
             for (u32 entity = 1; entity < program->entities.count; entity++) {
                 if (program->entities.kinds[entity] == ENTITY_VARIABLE &&
                     (program->entities.flags[entity] & ENTITY_GLOBAL) &&

@@ -152,7 +152,7 @@ static void test_file(Test_File *t, Arena *arena, Text text) {
     // files, and two of them on the stack passed it in the -O2 build.
     Program *program = ARENA_PUSH_ARRAY(arena, Program, 1);
     // The folder of the tests is the collection "tests", plus the compiler's
-    // collections (including the built-in "formula" standard library).
+    // collections (including the built-in "std" standard library).
     Compile_Options options = {0};
     options.collections.names[0] = TEXT("tests");
     options.collections.paths[0] = t->folder;

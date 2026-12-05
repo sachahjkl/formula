@@ -19,7 +19,7 @@ void *system_code_memory(u64 size);
 bool system_memory_protect(void *address, u64 size, bool execute, bool write);
 // Resolves a dynamic foreign symbol (Windows DLL exports under --impure #run), or NULL.
 void *system_foreign_symbol(Text name);
-// Binds the 24 Linux x86-64 syscall shims into formula:linux's `linux_slots` table.
+// Binds the 24 Linux x86-64 syscall shims into std:sys/linux's `linux_slots` table.
 void system_linux_slots_bind(void *table);
 
 // Reads a whole file into memory that the caller gives through the arena.

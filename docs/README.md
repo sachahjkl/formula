@@ -133,7 +133,7 @@ Attach any compile-time constant value to declarations, struct fields, enum vari
 
 ```formula
 #import "base:compiler"
-#import "formula:json"
+#import "std:encoding/json"
 
 Editor_Prefs :: struct {
 	@(json.Field{name = "font_size", omit_empty = true})
@@ -163,7 +163,7 @@ beta :: proc(c1: Scope, c2 := #scope_caller) #expand {
 
 `c.name` searches upward through enclosing scopes. `c.#local.name` checks only scope `c` itself. `defer` inside `#expand` attaches to the caller's enclosing block.
 
-### Data-driven calling conventions (`formula:abi`)
+### Data-driven calling conventions (`std:sys/abi`)
 
 Specify calling conventions as compile-time `abi.Descriptor` constants with `proc #abi(Descriptor)`. Predefined descriptors include `abi.Win64`, `abi.SysV`, `abi.C`, `abi.Formula`, `abi.Contextless`, `abi.Preserve_All`, `abi.Interrupt`, `abi.Syscall`, and `abi.Naked`. Procedure types compare descriptors structurally, so `proc "win64" (u64) -> u64` and `proc #abi(abi.Win64) (u64) -> u64` are identical types.
 

@@ -57,7 +57,7 @@ Each four-language folder holds `<name>.fm` with its `build.fm`, `<name>.c`, `<n
 
 ## The two columns of formula
 
-- **formula**: the executable that `build.fm` writes with `formula:elf`, built by `formula --release build`: its workspace takes the release mode of the build.
+- **formula**: the executable that `build.fm` writes with `std:binary/elf`, built by `formula --release build`: its workspace takes the release mode of the build.
 - **formula run**: `formula --release run <name>.fm`, which compiles in the release mode and runs the code in memory. Its cost holds the compile, a few milliseconds.
 
 ## A footnote

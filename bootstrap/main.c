@@ -264,9 +264,9 @@ static int command_build(Arena *arena, int count, Text *arguments) {
     return result;
 }
 
-// The collection "formula": the library of the language, in FORMULA_ROOT/library,
+// The collection "std": the library of the language, in FORMULA_ROOT/library,
 // or else beside the compiler, which builds into <root>/build/<name>/formula.
-// It is the first collection, so a --collection formula=folder replaces it.
+// It is the first collection, so a --collection std=folder replaces it.
 #if defined(_WIN32)
 u64 system_env_get(const char *name, u8 *bytes, u64 capacity);
 #endif
@@ -332,7 +332,7 @@ static void library_collection(char **environment) {
     }
     Collections *collections = &command_options.collections;
     if (used > 0) {
-        collections->names[collections->count] = TEXT("formula");
+        collections->names[collections->count] = TEXT("std");
         collections->paths[collections->count] = (Text){path, used};
         collections->count++;
     }
