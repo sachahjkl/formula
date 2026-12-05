@@ -513,6 +513,49 @@ try_emit_float_direct_load_or_op :: proc(cg: ^Codegen, node: u32, dst_xmm: u8, s
 	return false
 }
 
+// Saves live caller scratch registers `0 ..< min(scratch_next, 4)` (excluding `dst_xmm`)
+// and optionally `dst_xmm` itself (at `[rsp + 0]`) before an operation that may clobber `xmm0..xmm3`.
+// Uses 64-bit `movsd` so an enclosing `f64` expression survives a nested `f32` sub-expression.
+emit_float_xmm_save_live :: proc(cg: ^Codegen, dst_xmm: u8, scratch_next: u8, include_dst: bool) -> (frame_bytes: u32, live_mask: u8) {
+	limit := scratch_next if scratch_next <= 4 else u8(4)
+	slots := u32(0)
+	if include_dst do slots = 1
+	mask := u8(0)
+	for r := u8(0); r < limit; r += 1 {
+		if r == dst_xmm do continue
+		mask |= u8(1) << r
+		slots += 1
+	}
+	if slots == 0 do return 0, 0
+	fb := ((slots * 8 + 15) / 16) * 16
+	cg_sub_rsp(cg, fb)
+	off := i32(0)
+	if include_dst {
+		emit_movsf_store(&cg.code, REG_RSP, 0, dst_xmm, true)
+		off = 8
+	}
+	for r := u8(0); r < 4; r += 1 {
+		if (mask & (u8(1) << r)) != 0 {
+			emit_movsf_store(&cg.code, REG_RSP, off, r, true)
+			off += 8
+		}
+	}
+	return fb, mask
+}
+
+// Restores live caller scratch registers saved by `emit_float_xmm_save_live` and releases the stack frame.
+emit_float_xmm_restore_live :: proc(cg: ^Codegen, frame_bytes: u32, live_mask: u8, had_dst: bool) {
+	if frame_bytes == 0 do return
+	off := i32(8) if had_dst else i32(0)
+	for r := u8(0); r < 4; r += 1 {
+		if (live_mask & (u8(1) << r)) != 0 {
+			emit_movsf_load(&cg.code, r, REG_RSP, off, true)
+			off += 8
+		}
+	}
+	cg_add_rsp(cg, frame_bytes)
+}
+
 // Evaluates float expression `node` directly into `dst_xmm` using scratch registers `[scratch_next..3]`.
 // Caller must guarantee `cg.release && !cg.no_simd` and `dst_xmm` is not aliased inside `node`
 // when `dst_xmm >= 4` (or pass `dst_xmm = XMM_0, scratch_next = 1`).
@@ -542,10 +585,10 @@ emit_expr_float_xmm :: proc(cg: ^Codegen, node: u32, dst_xmm: u8, scratch_next: 
 			} else {
 				// Use scratch XMM_0 by spilling/restoring if all 4 scratch regs are occupied.
 				cg_sub_rsp(cg, 16)
-				emit_movsf_store(&cg.code, REG_RSP, 0, XMM_0, is_f64)
+				emit_movsf_store(&cg.code, REG_RSP, 0, XMM_0, true)
 				emit_float_const_xmm(cg, XMM_0, mask, is_f64)
 				emit_xorps_rr(&cg.code, dst_xmm, XMM_0)
-				emit_movsf_load(&cg.code, XMM_0, REG_RSP, 0, is_f64)
+				emit_movsf_load(&cg.code, XMM_0, REG_RSP, 0, true)
 				cg_add_rsp(cg, 16)
 			}
 			return
@@ -573,13 +616,12 @@ emit_expr_float_xmm :: proc(cg: ^Codegen, node: u32, dst_xmm: u8, scratch_next: 
 					emit_sse_binop(&cg.code, is_f64, op, dst_xmm, scratch_next)
 					return
 				}
-				cg_sub_rsp(cg, 16)
-				emit_movsf_store(&cg.code, REG_RSP, 0, dst_xmm, is_f64)
+				fb, lmask := emit_float_xmm_save_live(cg, dst_xmm, scratch_next, true)
 				emit_expr_float_xmm(cg, n.a, XMM_0, 1, is_f64)
 				emit_movsf_load(&cg.code, XMM_1, REG_RSP, 0, is_f64)
 				emit_sse_binop(&cg.code, is_f64, op, XMM_1, XMM_0)
 				if dst_xmm != XMM_1 do emit_movaps_rr(&cg.code, dst_xmm, XMM_1)
-				cg_add_rsp(cg, 16)
+				emit_float_xmm_restore_live(cg, fb, lmask, true)
 				return
 			}
 
@@ -593,14 +635,13 @@ emit_expr_float_xmm :: proc(cg: ^Codegen, node: u32, dst_xmm: u8, scratch_next: 
 				emit_sse_binop(&cg.code, is_f64, op, dst_xmm, scratch_next)
 				return
 			}
-			// Spill `dst_xmm` across RHS evaluation (deep expression or RHS containing call).
-			cg_sub_rsp(cg, 16)
-			emit_movsf_store(&cg.code, REG_RSP, 0, dst_xmm, is_f64)
+			// Spill `dst_xmm` and live caller scratch regs across RHS evaluation.
+			fb, lmask := emit_float_xmm_save_live(cg, dst_xmm, scratch_next, true)
 			emit_expr_float_xmm(cg, n.b, XMM_0, 1, is_f64)
 			emit_movsf_load(&cg.code, XMM_1, REG_RSP, 0, is_f64)
 			emit_sse_binop(&cg.code, is_f64, op, XMM_1, XMM_0)
 			if dst_xmm != XMM_1 do emit_movaps_rr(&cg.code, dst_xmm, XMM_1)
-			cg_add_rsp(cg, 16)
+			emit_float_xmm_restore_live(cg, fb, lmask, true)
 			return
 		}
 	}
@@ -628,11 +669,13 @@ emit_expr_float_xmm :: proc(cg: ^Codegen, node: u32, dst_xmm: u8, scratch_next: 
 					emit_cvtsi2sf(&cg.code, is_f64, dst_xmm, sg)
 					return
 				}
+				fb, lmask := emit_float_xmm_save_live(cg, dst_xmm, scratch_next, false)
 				emit_expr_scalar(cg, arg)
 				if p.types[st].size < 8 {
 					emit_extend(&cg.code, REG_RAX, p.types[st].size, checker.type_is_signed(p, st))
 				}
 				emit_cvtsi2sf(&cg.code, is_f64, dst_xmm, REG_RAX)
+				emit_float_xmm_restore_live(cg, fb, lmask, false)
 				return
 			}
 		}
@@ -654,10 +697,10 @@ emit_expr_float_xmm :: proc(cg: ^Codegen, node: u32, dst_xmm: u8, scratch_next: 
 				emit_sse_ps_rr(&cg.code, 0x54, dst_xmm, scratch_next)
 			} else {
 				cg_sub_rsp(cg, 16)
-				emit_movsf_store(&cg.code, REG_RSP, 0, XMM_0, is_f64)
+				emit_movsf_store(&cg.code, REG_RSP, 0, XMM_0, true)
 				emit_float_const_xmm(cg, XMM_0, mask, is_f64)
 				emit_sse_ps_rr(&cg.code, 0x54, dst_xmm, XMM_0)
-				emit_movsf_load(&cg.code, XMM_0, REG_RSP, 0, is_f64)
+				emit_movsf_load(&cg.code, XMM_0, REG_RSP, 0, true)
 				cg_add_rsp(cg, 16)
 			}
 			return
@@ -665,9 +708,11 @@ emit_expr_float_xmm :: proc(cg: ^Codegen, node: u32, dst_xmm: u8, scratch_next: 
 	}
 
 	// Fallback: evaluate via standard scalar path (`RAX`) and move into `dst_xmm`.
+	fb, lmask := emit_float_xmm_save_live(cg, dst_xmm, scratch_next, false)
 	emit_expr_scalar(cg, node)
 	if is_f64 do emit_movq_xmm_gpr(&cg.code, dst_xmm, REG_RAX)
 	else do emit_movd_xmm_gpr(&cg.code, dst_xmm, REG_RAX)
+	emit_float_xmm_restore_live(cg, fb, lmask, false)
 }
 
 // Emits a direct SSE2 compound float assignment (`+=`, `-=`, `*=`, `/=`) to a memory LHS
