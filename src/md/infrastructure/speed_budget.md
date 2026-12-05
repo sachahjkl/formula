@@ -77,6 +77,19 @@ At 1,000,000 lines per second, 9 effective cores and a serial part of 5% give 0.
 - **The cause of the gain was the zeroing of reused memory.** A push in a scratch arena zeroes the bytes that an earlier push touched. The tables of each procedure were large (an IR of 256 values, a table of 1,024 definitions), and their zeroing was 20% of the time. The first sizes are now small, and the arrays of the IR, which their writer fills, are not zeroed. An integer literal also divided by its base on 128 bits at each digit (16% of the time); it now takes a path of 64 bits.
 - **2026-12-02, the lexer under its plan.** First-byte `switch` dispatch, 8-byte SWAR scanning for horizontal whitespace and quoted strings, inline keyword comparison, skipping `lex_chunked` on one thread, and removing the `token_ends` array (rescanning token end offsets on demand in `token_end`) brought the lexer from 45.9 ms to 22.8 ms on one thread (22.8 ns per line, 43.8 million lines per second, about 103 cycles per line at 4.5 GHz — under the 150-cycle budget) and 10.3 ms across threads (97 million lines per second). Total single-thread compile (`lex to generate`) reached 558 ms (1.79 million lines per second).
 
+**2026-12-05, self-hosted pure-Formula compiler (`src/`, Phase 1 single-thread compile speed).** Measured with `stage3_release` (single-threaded, compiled by itself with `--release`) before vs after adding the demand-paged `Arena.touched` high-water mark (`arena_make_zeroed` / `arena_trim_uninitialized`), 8-byte SWAR lexer + inline-word keyword switch, O(1) open-addressed structural type and polymorphic-instance hash tables, per-file import slices, uninitialized `Body_Checker` / active-range `Regalloc_State` resets, inline `encoder.fm` fast paths, and pointer-based AST/type/symbol traversal (best of 3 runs on Linux):
+
+| Target | Lines | Mode | Before (`v0.6.3`) | After (Phase 1) | Speedup |
+|---|---|---|---|---|---|
+| `gui_toolkit/examples/showcase` | 263,126 | Debug (`--emit-obj`) | 2,827.8 ms | 963.1 ms | 2.94× |
+| `gui_toolkit/examples/showcase` | 263,126 | Release (`--emit-obj`) | 2,988.8 ms | 1,195.5 ms | 2.50× |
+| `gui_toolkit/examples/designer` | 280,527 | Windows Release (`--emit-obj`) | 3,128.2 ms | 1,228.1 ms | 2.55× |
+| `src/driver` (self-host) | 70,696 | Debug | 403.0 ms | 216.4 ms | 1.86× |
+| `src/driver` (self-host) | 70,696 | Release | 495.8 ms | 277.6 ms | 1.79× |
+
+- On `src/driver` (70.7k lines), single-thread debug throughput rose from 176k to 329k lines/s (`init`: 35.6 ms -> 27 µs; `lex`: 51.3 ms -> 22.0 ms at 3.21M l/s; `check`: 156.7 ms -> 72.0 ms at 982k l/s; `generate`: 105.1 ms -> 84.1 ms).
+- On `examples/showcase` (263.1k lines, 32.7k types, 34.3k symbols, 3.55k imports, 5.74k poly instances), `check` dropped from 1,933.6 ms to 468.9 ms (4.12×) and `lex` dropped from 186.9 ms to 80.0 ms (3.29M l/s).
+
 ## The measures
 
 - **`lines per second`** of a whole build of a corpus in each mode, and the time of each phase from the message `Complete`. The corpora: a generated corpus of 1,000,000 lines with the mix of declarations of modus; the translated `src` of modus when it exists.
