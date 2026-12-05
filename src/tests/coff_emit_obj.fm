@@ -5,8 +5,12 @@
 // `src/codegen/coff_obj.fm`:
 // - COFF file header (`IMAGE_FILE_MACHINE_AMD64 == 0x8664`, deterministic timestamp 0)
 // - Section headers (`.text`, `.rdata`, `.bss`, and library `.data`)
-// - Relocations (`IMAGE_REL_AMD64_REL32`, `IMAGE_REL_AMD64_ADDR64`) with in-place addends
+// - Relocations (`IMAGE_REL_AMD64_REL32`, `IMAGE_REL_AMD64_ADDR64`,
+//   `IMAGE_REL_AMD64_SECREL`) with in-place addends
 // - Extended relocation overflow (`>= 0xFFFF` -> `IMAGE_SCN_LNK_NRELOC_OVFL` + sentinel)
+// - 4 KiB stack-page probing for 16 KiB (unrolled) and 64 KiB (looped) frames
+// - Win64 `@(thread_local)` `.tls$M` section, `gs:[0x58]` addressing, and weak
+//   `_tls_index`/`_tls_used` fallbacks (executable and library objects)
 // - Symbol table (`main`, `WinMain`, `__formula_main`, `__formula_crt_startup`,
 //   weak external `mainCRTStartup`/`WinMainCRTStartup`, `@(export)`, `@(link_name)`,
 //   `@(link_prefix)`, exact 8-byte inline names, >8-byte string-table names,
@@ -403,6 +407,217 @@ verify_library_coff :: proc(arena: ^memory.Arena) -> int {
 	return 0
 }
 
+// Counts occurrences of the 4-byte pattern `a b c d` in `haystack`.
+count_pattern4 :: proc "contextless" (haystack: []u8, a: u8, b: u8, c: u8, d: u8) -> int {
+	count := 0
+	if len(haystack) < 4 do return 0
+	for i in 0 ..= len(haystack) - 4 {
+		if haystack[i] == a && haystack[i + 1] == b && haystack[i + 2] == c && haystack[i + 3] == d {
+			count += 1
+		}
+	}
+	return count
+}
+
+verify_stack_probe_coff :: proc(arena: ^memory.Arena) -> int {
+	src := "#module coff_stack_probe\n" +
+		"touch_16k :: proc(seed: u8) -> int {\n" +
+		"\tbuf: [16384]u8\n" +
+		"\tbuf[0] = seed\n" +
+		"\tbuf[16383] = seed + 1\n" +
+		"\treturn int(buf[0]) + int(buf[16383])\n" +
+		"}\n" +
+		"touch_64k :: proc(seed: u8) -> int {\n" +
+		"\tbuf: [65536]u8\n" +
+		"\tbuf[0] = seed\n" +
+		"\tbuf[65535] = seed + 2\n" +
+		"\treturn int(buf[0]) + int(buf[65535])\n" +
+		"}\n" +
+		"main :: proc() -> int {\n" +
+		"\treturn touch_16k(1) + touch_64k(2)\n" +
+		"}\n"
+
+	for mode in 0 ..< 2 {
+		release := mode == 1
+		mark := memory.arena_mark(arena)
+		obj, ok := compile_synthetic_win64_coff(arena, src, release)
+		if !ok || len(obj) < codegen.COFF_OBJ_HEADER_SIZE do return 300 + mode * 10
+		text_hdr := codegen.COFF_OBJ_HEADER_SIZE
+		if !short_name_equals(obj, text_hdr, ".text") do return 301 + mode * 10
+		text_raw_size := int(get_u32(obj, text_hdr + 16))
+		text_raw_off := int(get_u32(obj, text_hdr + 20))
+		if text_raw_size <= 0 || text_raw_off + text_raw_size > len(obj) do return 302 + mode * 10
+		text_bytes := obj[text_raw_off : text_raw_off + text_raw_size]
+		// Expect `test byte ptr [rsp], 0` (`F6 04 24 00`): at least 4 in touch_16k + 2 in touch_64k.
+		probe_count := count_pattern4(text_bytes, 0xF6, 0x04, 0x24, 0x00)
+		if probe_count < 6 do return 303 + mode * 10
+		memory.arena_reset(arena, mark)
+	}
+	return 0
+}
+
+verify_tls_coff :: proc(arena: ^memory.Arena, scratch_copy: []u8) -> int {
+	exec_src := "#module coff_tls_exec\n" +
+		"@(thread_local)\n" +
+		"tls_counter: i64\n" +
+		"@(thread_local)\n" +
+		"tls_tag: u32\n" +
+		"@(thread_local)\n" +
+		"tls_unused: i64\n" +
+		"bump_tls :: proc(delta: i64) -> i64 {\n" +
+		"\ttls_counter += delta\n" +
+		"\ttls_tag += 1\n" +
+		"\treturn tls_counter + i64(tls_tag)\n" +
+		"}\n" +
+		"main :: proc() -> int {\n" +
+		"\treturn int(bump_tls(7))\n" +
+		"}\n"
+
+	for mode in 0 ..< 2 {
+		release := mode == 1
+		mark := memory.arena_mark(arena)
+		obj1_raw, ok1 := compile_synthetic_win64_coff(arena, exec_src, release)
+		if !ok1 || len(obj1_raw) < codegen.COFF_OBJ_HEADER_SIZE do return 400 + mode * 30
+		if len(obj1_raw) > len(scratch_copy) do return 401 + mode * 30
+		_ = memory.bytes_copy(scratch_copy[:len(obj1_raw)], obj1_raw)
+		obj := scratch_copy[:len(obj1_raw)]
+		memory.arena_reset(arena, mark)
+
+		// Verify determinism.
+		obj2, ok2 := compile_synthetic_win64_coff(arena, exec_src, release)
+		if !ok2 || len(obj) != len(obj2) do return 402 + mode * 30
+		for i in 0 ..< len(obj) {
+			if obj[i] != obj2[i] do return 403 + mode * 30
+		}
+		memory.arena_reset(arena, mark)
+
+		// Expect 4 sections: .text, .rdata, .bss, .tls$M.
+		if get_u16(obj, 2) != 4 do return 404 + mode * 30
+		text_hdr := codegen.COFF_OBJ_HEADER_SIZE + 0 * codegen.COFF_OBJ_SECTION_HEADER_SIZE
+		rdata_hdr := codegen.COFF_OBJ_HEADER_SIZE + 1 * codegen.COFF_OBJ_SECTION_HEADER_SIZE
+		bss_hdr := codegen.COFF_OBJ_HEADER_SIZE + 2 * codegen.COFF_OBJ_SECTION_HEADER_SIZE
+		tls_hdr := codegen.COFF_OBJ_HEADER_SIZE + 3 * codegen.COFF_OBJ_SECTION_HEADER_SIZE
+		if !short_name_equals(obj, text_hdr, ".text") do return 405 + mode * 30
+		if !short_name_equals(obj, rdata_hdr, ".rdata") do return 406 + mode * 30
+		if !short_name_equals(obj, bss_hdr, ".bss") do return 407 + mode * 30
+		if !short_name_equals(obj, tls_hdr, ".tls$M") do return 408 + mode * 30
+
+		tls_flags := get_u32(obj, tls_hdr + 36)
+		want_tls_flags := codegen.COFF_OBJ_SCN_CNT_INITIALIZED_DATA | codegen.COFF_OBJ_SCN_MEM_READ | codegen.COFF_OBJ_SCN_MEM_WRITE | codegen.COFF_OBJ_SCN_ALIGN_16BYTES
+		if tls_flags != want_tls_flags do return 409 + mode * 30
+		tls_raw_size := int(get_u32(obj, tls_hdr + 16))
+		tls_raw_off := int(get_u32(obj, tls_hdr + 20))
+		if tls_raw_size != 12 || tls_raw_off == 0 || tls_raw_off + tls_raw_size > len(obj) do return 410 + mode * 30
+		for i in 0 ..< tls_raw_size {
+			if obj[tls_raw_off + i] != 0 do return 411 + mode * 30
+		}
+
+		symtab_off := int(get_u32(obj, 8))
+		num_syms := int(get_u32(obj, 12))
+		strtab_off := symtab_off + num_syms * codegen.COFF_OBJ_SYMBOL_SIZE
+		strtab_size := int(get_u32(obj, strtab_off))
+
+		s_tls_start := find_coff_symbol(obj, symtab_off, num_syms, strtab_off, strtab_size, "__formula_tls_start")
+		s_tls_end := find_coff_symbol(obj, symtab_off, num_syms, strtab_off, strtab_size, "__formula_tls_end")
+		s_tls_cnt := find_coff_symbol(obj, symtab_off, num_syms, strtab_off, strtab_size, "tls_counter")
+		s_tls_tag := find_coff_symbol(obj, symtab_off, num_syms, strtab_off, strtab_size, "tls_tag")
+		s_ftls_idx := find_coff_symbol(obj, symtab_off, num_syms, strtab_off, strtab_size, "__formula_tls_index")
+		s_tls_idx := find_coff_symbol(obj, symtab_off, num_syms, strtab_off, strtab_size, "_tls_index")
+		s_ftls_used := find_coff_symbol(obj, symtab_off, num_syms, strtab_off, strtab_size, "__formula_tls_used")
+		s_tls_used := find_coff_symbol(obj, symtab_off, num_syms, strtab_off, strtab_size, "_tls_used")
+		if s_tls_start < 0 || s_tls_end < 0 || s_tls_cnt < 0 || s_tls_tag < 0 do return 412 + mode * 30
+		if s_ftls_idx < 0 || s_tls_idx < 0 || s_ftls_used < 0 || s_tls_used < 0 do return 413 + mode * 30
+		if find_coff_symbol(obj, symtab_off, num_syms, strtab_off, strtab_size, "tls_unused") >= 0 do return 414 + mode * 30
+
+		// Verify weak external aux records for `_tls_index` and `_tls_used`.
+		idx_ent := symtab_off + s_tls_idx * codegen.COFF_OBJ_SYMBOL_SIZE
+		if obj[idx_ent + 16] != codegen.COFF_OBJ_SYM_CLASS_WEAK_EXTERNAL || obj[idx_ent + 17] != 1 do return 415 + mode * 30
+		if get_u32(obj, idx_ent + codegen.COFF_OBJ_SYMBOL_SIZE + 0) != u32(s_ftls_idx) do return 416 + mode * 30
+		if get_u32(obj, idx_ent + codegen.COFF_OBJ_SYMBOL_SIZE + 4) != codegen.COFF_OBJ_WEAK_EXTERN_SEARCH_LIBRARY do return 417 + mode * 30
+
+		used_ent := symtab_off + s_tls_used * codegen.COFF_OBJ_SYMBOL_SIZE
+		if obj[used_ent + 16] != codegen.COFF_OBJ_SYM_CLASS_WEAK_EXTERNAL || obj[used_ent + 17] != 1 do return 418 + mode * 30
+		if get_u32(obj, used_ent + codegen.COFF_OBJ_SYMBOL_SIZE + 0) != u32(s_ftls_used) do return 419 + mode * 30
+		if get_u32(obj, used_ent + codegen.COFF_OBJ_SYMBOL_SIZE + 4) != codegen.COFF_OBJ_WEAK_EXTERN_SEARCH_LIBRARY do return 420 + mode * 30
+
+		// Verify `.text` relocations: REL32 to `_tls_index` and SECREL to `tls_counter` and `tls_tag`.
+		text_raw_size := int(get_u32(obj, text_hdr + 16))
+		text_raw_off := int(get_u32(obj, text_hdr + 20))
+		text_reloc_off := int(get_u32(obj, text_hdr + 24))
+		text_reloc_cnt := int(get_u16(obj, text_hdr + 32))
+		saw_idx_rel := 0
+		saw_cnt_secrel := 0
+		saw_tag_secrel := 0
+		for r in 0 ..< text_reloc_cnt {
+			rec := text_reloc_off + r * codegen.COFF_OBJ_RELOCATION_SIZE
+			va := int(get_u32(obj, rec + 0))
+			sidx := int(get_u32(obj, rec + 4))
+			rtype := get_u16(obj, rec + 8)
+			if va + 4 > text_raw_size do return 421 + mode * 30
+			if rtype == codegen.COFF_OBJ_REL_AMD64_REL32 && sidx == s_tls_idx {
+				saw_idx_rel += 1
+			} else if rtype == codegen.COFF_OBJ_REL_AMD64_SECREL && sidx == s_tls_cnt {
+				saw_cnt_secrel += 1
+			} else if rtype == codegen.COFF_OBJ_REL_AMD64_SECREL && sidx == s_tls_tag {
+				saw_tag_secrel += 1
+			}
+		}
+		if saw_idx_rel < 2 || saw_cnt_secrel < 1 || saw_tag_secrel < 1 do return 422 + mode * 30
+
+		// Verify `gs:[0x58]` load encoding (`65 48 8B`) appears in `.text`.
+		text_bytes := obj[text_raw_off : text_raw_off + text_raw_size]
+		saw_gs58 := false
+		for i in 0 ..= len(text_bytes) - 9 {
+			if text_bytes[i] == 0x65 && (text_bytes[i + 1] == 0x48 || text_bytes[i + 1] == 0x4C) && text_bytes[i + 2] == 0x8B && text_bytes[i + 4] == 0x25 && text_bytes[i + 5] == 0x58 && text_bytes[i + 6] == 0x00 && text_bytes[i + 7] == 0x00 && text_bytes[i + 8] == 0x00 {
+				saw_gs58 = true
+				break
+			}
+		}
+		if !saw_gs58 do return 423 + mode * 30
+
+		// Verify `.rdata` relocations for `__formula_tls_used` (`Start`, `End`, `_tls_index`).
+		rdata_reloc_off := int(get_u32(obj, rdata_hdr + 24))
+		rdata_reloc_cnt := int(get_u16(obj, rdata_hdr + 32))
+		if rdata_reloc_cnt != 3 do return 424 + mode * 30
+		saw_r_start := false
+		saw_r_end := false
+		saw_r_idx := false
+		for r in 0 ..< rdata_reloc_cnt {
+			rec := rdata_reloc_off + r * codegen.COFF_OBJ_RELOCATION_SIZE
+			sidx := int(get_u32(obj, rec + 4))
+			rtype := get_u16(obj, rec + 8)
+			if rtype != codegen.COFF_OBJ_REL_AMD64_ADDR64 do return 425 + mode * 30
+			if sidx == s_tls_start do saw_r_start = true
+			if sidx == s_tls_end do saw_r_end = true
+			if sidx == s_tls_idx do saw_r_idx = true
+		}
+		if !saw_r_start || !saw_r_end || !saw_r_idx do return 426 + mode * 30
+	}
+
+	// Verify library object (`!has_entry`) emits `.tls$M` and undefined external `_tls_index` without `_tls_used`.
+	lib_src := "#module coff_tls_lib\n" +
+		"@(thread_local)\n" +
+		"lib_tls_val: i64\n" +
+		"lib_get_tls :: proc \"win64\" () -> i64 {\n" +
+		"\treturn lib_tls_val\n" +
+		"}\n"
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+	lib_obj, lok := compile_synthetic_win64_coff(arena, lib_src, false)
+	if !lok || len(lib_obj) < codegen.COFF_OBJ_HEADER_SIZE do return 470
+	symtab_off := int(get_u32(lib_obj, 8))
+	num_syms := int(get_u32(lib_obj, 12))
+	strtab_off := symtab_off + num_syms * codegen.COFF_OBJ_SYMBOL_SIZE
+	strtab_size := int(get_u32(lib_obj, strtab_off))
+	s_lib_idx := find_coff_symbol(lib_obj, symtab_off, num_syms, strtab_off, strtab_size, "_tls_index")
+	if s_lib_idx < 0 do return 471
+	lib_idx_ent := symtab_off + s_lib_idx * codegen.COFF_OBJ_SYMBOL_SIZE
+	if lib_obj[lib_idx_ent + 16] != codegen.COFF_OBJ_SYM_CLASS_EXTERNAL || get_u16(lib_obj, lib_idx_ent + 12) != codegen.COFF_OBJ_SYM_UNDEFINED do return 472
+	if find_coff_symbol(lib_obj, symtab_off, num_syms, strtab_off, strtab_size, "_tls_used") >= 0 do return 473
+	if find_coff_symbol(lib_obj, symtab_off, num_syms, strtab_off, strtab_size, "lib_tls_val") < 0 do return 474
+	return 0
+}
+
 main :: proc() -> int {
 	if rc := test_coff_overflow_helpers(); rc != 0 do return rc
 
@@ -415,5 +630,7 @@ main :: proc() -> int {
 
 	if rc := verify_executable_coff(&arena, scratch_copy); rc != 0 do return rc
 	if rc := verify_library_coff(&arena); rc != 0 do return rc
+	if rc := verify_stack_probe_coff(&arena); rc != 0 do return rc
+	if rc := verify_tls_coff(&arena, scratch_copy); rc != 0 do return rc
 	return 0
 }

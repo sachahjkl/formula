@@ -2,11 +2,22 @@
 
 // Native Windows x86-64 COFF relocatable object (`.obj`) emission for
 // `formula build --target windows --emit-obj`. Emits standard Microsoft
-// PE/COFF sections (`.text`, optional `.rdata`, optional `.data`/`.bss`),
-// per-section 10-byte COFF relocation tables (`IMAGE_REL_AMD64_REL32` and
-// `IMAGE_REL_AMD64_ADDR64` with `IMAGE_SCN_LNK_NRELOC_OVFL` extended
+// PE/COFF sections (`.text`, optional `.rdata`, optional `.data`/`.bss`,
+// optional `.tls$M`), per-section 10-byte COFF relocation tables
+// (`IMAGE_REL_AMD64_REL32`, `IMAGE_REL_AMD64_ADDR64`, and
+// `IMAGE_REL_AMD64_SECREL` with `IMAGE_SCN_LNK_NRELOC_OVFL` extended
 // relocation overflow support), an 18-byte COFF symbol table with O(N)
 // hash-table deduplication, and a COFF string table for >8-byte symbol names.
+//
+// Thread-local storage (`@(thread_local)` globals):
+// - Places reachable thread-local globals in `.tls$M` (zero-initialized raw
+//   data, between MSVC CRT's `.tls$AAA` and `.tls$ZZZ`).
+// - Materializes addresses via `gs:[0x58]`, `_tls_index` (`REL32`), and
+//   per-symbol `IMAGE_REL_AMD64_SECREL`.
+// - Executable objects emit weak external `_tls_index` -> `__formula_tls_index`
+//   and `_tls_used` -> `__formula_tls_used` (`IMAGE_WEAK_EXTERN_SEARCH_LIBRARY`)
+//   so both CRT-linked (`libcmt.lib` `tlssup.obj`) and CRT-free (`kernel32.lib`)
+//   links resolve cleanly with a valid PE `IMAGE_DIRECTORY_ENTRY_TLS`.
 //
 // Entry-point contract for executable objects (`program.entry_symbol != 0`):
 // - `__formula_main` (static): compiled Formula entry procedure (runs RTTI
@@ -51,6 +62,7 @@ COFF_OBJ_BSS_FLAGS   :: COFF_OBJ_SCN_CNT_UNINITIALIZED_DATA | COFF_OBJ_SCN_MEM_R
 
 COFF_OBJ_REL_AMD64_ADDR64 :: u16(0x0001)
 COFF_OBJ_REL_AMD64_REL32  :: u16(0x0004)
+COFF_OBJ_REL_AMD64_SECREL :: u16(0x000B)
 
 COFF_OBJ_SYM_UNDEFINED           :: u16(0)
 COFF_OBJ_SYM_TYPE_NULL           :: u16(0x0000)
@@ -86,6 +98,20 @@ Coff_Obj_Data_Reloc :: struct {
 	offset:  u32,
 	target:  u32,
 	is_text: bool,
+}
+
+// Maps a power-of-two byte alignment (>= 16) to the matching COFF
+// `IMAGE_SCN_ALIGN_*BYTES` section characteristic flag.
+coff_obj_align_flag :: proc(alignment: u32) -> u32 {
+	effective := alignment
+	if effective < 16 do effective = 16
+	power := u32(5) // IMAGE_SCN_ALIGN_16BYTES = 5 << 20
+	size := u32(16)
+	for size < effective && power < 14 {
+		size *= 2
+		power += 1
+	}
+	return power << 20
 }
 
 // Returns the number of 10-byte COFF relocation records written for `reloc_count`,
@@ -178,8 +204,7 @@ build_coff_object_bytes :: proc(
 		release       = release,
 		no_simd       = no_simd,
 		use_rip_rel   = true,
-		// Keep ELF `fs:[tpoff32]` TLS disabled on Windows COFF until Win64 `gs:[0x58]` TLS is wired.
-		emit_obj_tls  = false,
+		emit_obj_tls  = true,
 		code          = code_buf,
 		rodata        = ro_buf,
 		rodata_strs   = ([^]Rodata_Str_Entry)(raw_data(rs_bytes))[:RODATA_STR_BUCKETS],
@@ -248,7 +273,10 @@ build_coff_object_bytes :: proc(
 		compute_reachable_procs(&cg, extra_roots[:extra_count], reachable_slice)
 	}
 
-	// Lay out reachable globals in `.bss`/`.data` and constant arrays in `.rdata`.
+	// Lay out reachable globals in `.bss`/`.data`, `@(thread_local)` globals in `.tls$M`,
+	// and constant arrays in `.rdata`.
+	tls_count := 0
+	tls_align := u32(16)
 	for sid := u32(1); sid < program.symbol_count; sid += 1 {
 		if !reachable_slice[sid] do continue
 		s := &program.symbols[sid]
@@ -256,12 +284,23 @@ build_coff_object_bytes :: proc(
 			t := program.types[s.type_id]
 			al := t.align
 			if al < 1 do al = 1
-			cg.data_size = u32(memory.align_forward(int(cg.data_size), int(al)))
-			s.global_offset = cg.data_size
-			cg.data_size += t.size
+			if s.is_thread_local {
+				if al > tls_align do tls_align = al
+				cg.tbss_size = u32(memory.align_forward(int(cg.tbss_size), int(al)))
+				s.global_offset = cg.tbss_size
+				cg.tbss_size += t.size
+				tls_count += 1
+			} else {
+				cg.data_size = u32(memory.align_forward(int(cg.data_size), int(al)))
+				s.global_offset = cg.data_size
+				cg.data_size += t.size
+			}
 		} else if s.kind == .Const && s.const_is_array {
 			emit_constant_array_rodata(&cg, sid)
 		}
+	}
+	if tls_count > 0 && cg.tbss_size == 0 {
+		cg.tbss_size = 1
 	}
 	if program.has_context_use && program.context_type != checker.TYPE_INVALID {
 		ctx_sz := program.types[program.context_type].size
@@ -271,6 +310,19 @@ build_coff_object_bytes :: proc(
 		cg.has_ctx_runtime = true
 	}
 	emit_compiler_rtti(&cg)
+
+	// Reserve weak fallback `_tls_index` (4 bytes in `.bss`) and `_tls_used`
+	// (40-byte `IMAGE_TLS_DIRECTORY64` in `.rdata`) for CRT-free executable links.
+	tls_index_data_off := u32(0)
+	tls_used_ro_off := u32(0)
+	if has_entry && tls_count > 0 {
+		cg.data_size = u32(memory.align_forward(int(cg.data_size), 4))
+		tls_index_data_off = cg.data_size
+		cg.data_size += 4
+		for (cg.rodata.length & 7) != 0 do emit_u8(&cg.rodata, 0)
+		tls_used_ro_off = cg.rodata.length
+		for _ in 0 ..< 40 do emit_u8(&cg.rodata, 0)
+	}
 
 	// Emit built-in runtime helper (if needed), reachable Formula procedures,
 	// and 6-byte `jmp rel32; int3` jump stubs for reachable foreign procedures.
@@ -448,7 +500,7 @@ build_coff_object_bytes :: proc(
 		for sid := u32(1); sid < program.symbol_count; sid += 1 {
 			if !reachable_slice[sid] do continue
 			s := program.symbols[sid]
-			if s.kind != .Global || s.is_polymorphic || s.is_static_local do continue
+			if s.kind != .Global || s.is_polymorphic || s.is_static_local || s.is_thread_local do continue
 			gf := &program.files[s.file_index]
 			gd := gf.ast.nodes[s.decl_node]
 			if gd.b == parser.NO_NODE do continue
@@ -508,7 +560,7 @@ build_coff_object_bytes :: proc(
 	}
 
 	reloc_text_count := u32(foreign_count) + (u32(1) if has_entry else u32(0))
-	reloc_rdata_count := u32(0)
+	reloc_rdata_count := u32(3) if (has_entry && tls_count > 0) else u32(0)
 	reloc_data_count := data_reloc_count
 	for i in u32(0) ..< cg.patch_count {
 		pt := cg.patches[i]
@@ -521,7 +573,7 @@ build_coff_object_bytes :: proc(
 			target_off := program.symbols[pt.target].code_offset
 			next_off := pt.code_offset + 4
 			patch_u32(&cg.code, pt.code_offset, u32(i32(i64(target_off) - i64(next_off))))
-		} else if pt.kind == .Rodata_Rip32 || pt.kind == .Data_Rip32 || pt.kind == .Proc_Addr64 || pt.kind == .Rodata_64 || pt.kind == .Data_64 {
+		} else if pt.kind == .Rodata_Rip32 || pt.kind == .Data_Rip32 || pt.kind == .Proc_Addr64 || pt.kind == .Rodata_64 || pt.kind == .Data_64 || pt.kind == .Win64_Tls_Index || pt.kind == .Win64_Tls_Secrel {
 			reloc_text_count += 1
 		} else if pt.kind == .Rodata_Ptr64 {
 			reloc_rdata_count += 1
@@ -531,6 +583,7 @@ build_coff_object_bytes :: proc(
 	text_size := cg.code.length
 	rdata_size := cg.rodata.length
 	data_size := cg.data_size
+	tls_size := cg.tbss_size
 
 	// Assign 1-based COFF section numbers (0 is IMAGE_SYM_UNDEFINED).
 	section_count := u16(0)
@@ -546,25 +599,34 @@ build_coff_object_bytes :: proc(
 		data_sec_num = section_count + 1
 		section_count += 1
 	}
+	tls_sec_num := u16(0)
+	if tls_count > 0 {
+		tls_sec_num = section_count + 1
+		section_count += 1
+	}
 
 	// Build COFF symbol table (0-based slot indices; aux entries occupy slots):
-	// - Static section symbols (`.text`, optional `.rdata`, optional `.data`/`.bss`)
+	// - Static section symbols (`.text`, optional `.rdata`, optional `.data`/`.bss`, optional `.tls$M`)
 	// - Static Formula procedures (using `__formula_main` for the entry proc)
+	// - Static `.tls$M` variable symbols (plus `__formula_tls_start`/`__formula_tls_end`)
 	// - External entry wrappers (`main`, `WinMain`, `__formula_crt_startup`)
 	//   plus weak external `mainCRTStartup` and `WinMainCRTStartup` (with aux records)
+	// - TLS linkage symbols (`_tls_index`, optional weak `_tls_used` + fallback definitions)
 	// - External `@(export)` procedures (or root-module public procs in library mode)
 	// - Deduplicated `IMAGE_SYM_UNDEFINED` external foreign symbols (plus `ExitProcess`)
-	max_symbols := 3 + proc_count + foreign_count + 12
+	max_symbols := 4 + proc_count + tls_count + foreign_count + 24
 	sym_raw, sym_ok := memory.arena_allocate_bytes(arena, max_symbols * size_of(Coff_Obj_Symbol), align_of(Coff_Obj_Symbol))
 	pg_raw, pg_ok := memory.arena_allocate_bytes(arena, proc_count + 1, 1)
 	fsi_raw, fsi_ok := memory.arena_allocate_bytes(arena, (foreign_count + 1) * size_of(u32), align_of(u32))
+	tsi_raw, tsi_ok := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(u32), align_of(u32))
 	foreign_table, ft_ok := elf_obj_table_make(arena, foreign_count + 2)
-	global_table, gt_ok := elf_obj_table_make(arena, proc_count + 8)
-	if !sym_ok || !pg_ok || !fsi_ok || !ft_ok || !gt_ok do return nil, false
+	global_table, gt_ok := elf_obj_table_make(arena, proc_count + 16)
+	if !sym_ok || !pg_ok || !fsi_ok || !tsi_ok || !ft_ok || !gt_ok do return nil, false
 
 	symbols := ([^]Coff_Obj_Symbol)(raw_data(sym_raw))[:max_symbols]
 	proc_is_external := pg_raw[:proc_count + 1]
 	foreign_sym_indices := ([^]u32)(raw_data(fsi_raw))[:foreign_count + 1]
+	tls_sym_indices := ([^]u32)(raw_data(tsi_raw))[:program.symbol_count + 1]
 
 	// Reserve all referenced foreign link names (and `ExitProcess` when `has_entry`)
 	// first so no exported Formula symbol hijacks them. Value 0 means reserved-not-emitted;
@@ -584,6 +646,14 @@ build_coff_object_bytes :: proc(
 		elf_obj_table_set(global_table, "__formula_crt_startup", 1)
 		elf_obj_table_set(global_table, "mainCRTStartup", 1)
 		elf_obj_table_set(global_table, "WinMainCRTStartup", 1)
+	}
+	if tls_sec_num > 0 {
+		elf_obj_table_set(global_table, "_tls_index", 1)
+		if has_entry {
+			elf_obj_table_set(global_table, "_tls_used", 1)
+			elf_obj_table_set(global_table, "__formula_tls_index", 1)
+			elf_obj_table_set(global_table, "__formula_tls_used", 1)
+		}
 	}
 
 	// Count explicit `@(export)` procedures (for library mode fallback).
@@ -653,6 +723,17 @@ build_coff_object_bytes :: proc(
 		sym_count += 1
 	}
 
+	if tls_sec_num > 0 {
+		symbols[sym_count] = Coff_Obj_Symbol{
+			name          = ".tls$M",
+			value         = 0,
+			section       = tls_sec_num,
+			type_field    = COFF_OBJ_SYM_TYPE_NULL,
+			storage_class = COFF_OBJ_SYM_CLASS_STATIC,
+		}
+		sym_count += 1
+	}
+
 	// Emit static Formula procedures (renaming the entry procedure to `__formula_main`).
 	for pi in 0 ..< proc_count {
 		if proc_is_external[pi] != 0 do continue
@@ -669,6 +750,49 @@ build_coff_object_bytes :: proc(
 			storage_class = COFF_OBJ_SYM_CLASS_STATIC,
 		}
 		sym_count += 1
+	}
+
+	// Emit static `.tls$M` symbols for reachable `@(thread_local)` globals and
+	// template bounds (`__formula_tls_start`, `__formula_tls_end`).
+	tls_start_sym := u32(0)
+	tls_end_sym := u32(0)
+	if tls_sec_num > 0 {
+		if has_entry {
+			tls_start_sym = sym_count
+			symbols[sym_count] = Coff_Obj_Symbol{
+				name          = "__formula_tls_start",
+				value         = 0,
+				section       = tls_sec_num,
+				type_field    = COFF_OBJ_SYM_TYPE_NULL,
+				storage_class = COFF_OBJ_SYM_CLASS_STATIC,
+			}
+			sym_count += 1
+
+			tls_end_sym = sym_count
+			symbols[sym_count] = Coff_Obj_Symbol{
+				name          = "__formula_tls_end",
+				value         = tls_size,
+				section       = tls_sec_num,
+				type_field    = COFF_OBJ_SYM_TYPE_NULL,
+				storage_class = COFF_OBJ_SYM_CLASS_STATIC,
+			}
+			sym_count += 1
+		}
+		for sid := u32(1); sid < program.symbol_count; sid += 1 {
+			if !reachable_slice[sid] do continue
+			s := program.symbols[sid]
+			if s.kind != .Global || s.is_polymorphic || !s.is_thread_local do continue
+			tls_name := s.name if len(s.name) > 0 else "__formula_tls"
+			tls_sym_indices[sid] = sym_count
+			symbols[sym_count] = Coff_Obj_Symbol{
+				name          = tls_name,
+				value         = s.global_offset,
+				section       = tls_sec_num,
+				type_field    = COFF_OBJ_SYM_TYPE_NULL,
+				storage_class = COFF_OBJ_SYM_CLASS_STATIC,
+			}
+			sym_count += 1
+		}
 	}
 
 	// Emit Win64 entry wrappers and weak CRT startup aliases when `has_entry`.
@@ -734,6 +858,76 @@ build_coff_object_bytes :: proc(
 		sym_count += 1
 	}
 
+	// Emit `_tls_index` and (for executable objects) weak CRT-free fallbacks for
+	// `_tls_index` and `_tls_used` (`IMAGE_TLS_DIRECTORY64`).
+	tls_index_sym := u32(0)
+	if tls_sec_num > 0 {
+		if has_entry {
+			formula_tls_index_sym := sym_count
+			symbols[sym_count] = Coff_Obj_Symbol{
+				name          = "__formula_tls_index",
+				value         = tls_index_data_off,
+				section       = data_sec_num,
+				type_field    = COFF_OBJ_SYM_TYPE_NULL,
+				storage_class = COFF_OBJ_SYM_CLASS_EXTERNAL,
+			}
+			sym_count += 1
+
+			tls_index_sym = sym_count
+			symbols[sym_count] = Coff_Obj_Symbol{
+				name          = "_tls_index",
+				value         = 0,
+				section       = COFF_OBJ_SYM_UNDEFINED,
+				type_field    = COFF_OBJ_SYM_TYPE_NULL,
+				storage_class = COFF_OBJ_SYM_CLASS_WEAK_EXTERNAL,
+				aux_count     = 1,
+			}
+			sym_count += 1
+			symbols[sym_count] = Coff_Obj_Symbol{
+				is_aux_weak         = true,
+				aux_tag_index       = formula_tls_index_sym,
+				aux_characteristics = COFF_OBJ_WEAK_EXTERN_SEARCH_LIBRARY,
+			}
+			sym_count += 1
+
+			formula_tls_used_sym := sym_count
+			symbols[sym_count] = Coff_Obj_Symbol{
+				name          = "__formula_tls_used",
+				value         = tls_used_ro_off,
+				section       = rdata_sec_num,
+				type_field    = COFF_OBJ_SYM_TYPE_NULL,
+				storage_class = COFF_OBJ_SYM_CLASS_EXTERNAL,
+			}
+			sym_count += 1
+
+			symbols[sym_count] = Coff_Obj_Symbol{
+				name          = "_tls_used",
+				value         = 0,
+				section       = COFF_OBJ_SYM_UNDEFINED,
+				type_field    = COFF_OBJ_SYM_TYPE_NULL,
+				storage_class = COFF_OBJ_SYM_CLASS_WEAK_EXTERNAL,
+				aux_count     = 1,
+			}
+			sym_count += 1
+			symbols[sym_count] = Coff_Obj_Symbol{
+				is_aux_weak         = true,
+				aux_tag_index       = formula_tls_used_sym,
+				aux_characteristics = COFF_OBJ_WEAK_EXTERN_SEARCH_LIBRARY,
+			}
+			sym_count += 1
+		} else {
+			tls_index_sym = sym_count
+			symbols[sym_count] = Coff_Obj_Symbol{
+				name          = "_tls_index",
+				value         = 0,
+				section       = COFF_OBJ_SYM_UNDEFINED,
+				type_field    = COFF_OBJ_SYM_TYPE_NULL,
+				storage_class = COFF_OBJ_SYM_CLASS_EXTERNAL,
+			}
+			sym_count += 1
+		}
+	}
+
 	// Emit external defined Formula procedures.
 	for pi in 0 ..< proc_count {
 		if proc_is_external[pi] == 0 do continue
@@ -797,7 +991,7 @@ build_coff_object_bytes :: proc(
 	}
 
 	// Layout sections, relocation tables, symbol table, and string table.
-	sections: [3]Coff_Obj_Section
+	sections: [4]Coff_Obj_Section
 	cursor := COFF_OBJ_HEADER_SIZE + int(section_count) * COFF_OBJ_SECTION_HEADER_SIZE
 
 	text_raw_offset := 0
@@ -868,6 +1062,20 @@ build_coff_object_bytes :: proc(
 		}
 	}
 
+	if tls_sec_num > 0 {
+		tls_raw_offset := memory.align_forward(cursor, 16)
+		cursor = tls_raw_offset + int(tls_size)
+		tls_flags := COFF_OBJ_SCN_CNT_INITIALIZED_DATA | COFF_OBJ_SCN_MEM_READ | COFF_OBJ_SCN_MEM_WRITE | coff_obj_align_flag(tls_align)
+		sections[tls_sec_num - 1] = Coff_Obj_Section{
+			name         = ".tls$M",
+			raw_size     = tls_size,
+			raw_offset   = u32(tls_raw_offset),
+			reloc_offset = 0,
+			reloc_count  = 0,
+			flags        = tls_flags,
+		}
+	}
+
 	symtab_offset := memory.align_forward(cursor, 4)
 	// COFF string table must start immediately after the last symbol entry with no padding.
 	strtab_offset := symtab_offset + int(sym_count) * COFF_OBJ_SYMBOL_SIZE
@@ -935,12 +1143,39 @@ build_coff_object_bytes :: proc(
 			pe_put_u64(file, text_raw_offset + int(pt.code_offset), u64(pt.target))
 			coff_obj_put_reloc(file, reloc_text_cursor, pt.code_offset, data_sym, COFF_OBJ_REL_AMD64_ADDR64)
 			reloc_text_cursor += COFF_OBJ_RELOCATION_SIZE
+		} else if pt.kind == .Win64_Tls_Index {
+			if tls_sec_num == 0 do return nil, false
+			pe_put_u32(file, text_raw_offset + int(pt.code_offset), 0)
+			coff_obj_put_reloc(file, reloc_text_cursor, pt.code_offset, tls_index_sym, COFF_OBJ_REL_AMD64_REL32)
+			reloc_text_cursor += COFF_OBJ_RELOCATION_SIZE
+		} else if pt.kind == .Win64_Tls_Secrel {
+			if tls_sec_num == 0 do return nil, false
+			tls_sym := tls_sym_indices[pt.target]
+			if tls_sym == 0 do return nil, false
+			pe_put_u32(file, text_raw_offset + int(pt.code_offset), 0)
+			coff_obj_put_reloc(file, reloc_text_cursor, pt.code_offset, tls_sym, COFF_OBJ_REL_AMD64_SECREL)
+			reloc_text_cursor += COFF_OBJ_RELOCATION_SIZE
 		} else if pt.kind == .Rodata_Ptr64 {
 			if rdata_sec_num == 0 do return nil, false
 			pe_put_u64(file, rdata_raw_offset + int(pt.code_offset), u64(pt.target))
 			coff_obj_put_reloc(file, reloc_rdata_cursor, pt.code_offset, rdata_sym, COFF_OBJ_REL_AMD64_ADDR64)
 			reloc_rdata_cursor += COFF_OBJ_RELOCATION_SIZE
 		}
+	}
+
+	// 3b. Weak fallback `IMAGE_TLS_DIRECTORY64` (`__formula_tls_used`) relocations in `.rdata`.
+	if has_entry && tls_sec_num > 0 {
+		pe_put_u64(file, rdata_raw_offset + int(tls_used_ro_off + 0), 0)
+		coff_obj_put_reloc(file, reloc_rdata_cursor, tls_used_ro_off + 0, tls_start_sym, COFF_OBJ_REL_AMD64_ADDR64)
+		reloc_rdata_cursor += COFF_OBJ_RELOCATION_SIZE
+
+		pe_put_u64(file, rdata_raw_offset + int(tls_used_ro_off + 8), 0)
+		coff_obj_put_reloc(file, reloc_rdata_cursor, tls_used_ro_off + 8, tls_end_sym, COFF_OBJ_REL_AMD64_ADDR64)
+		reloc_rdata_cursor += COFF_OBJ_RELOCATION_SIZE
+
+		pe_put_u64(file, rdata_raw_offset + int(tls_used_ro_off + 16), 0)
+		coff_obj_put_reloc(file, reloc_rdata_cursor, tls_used_ro_off + 16, tls_index_sym, COFF_OBJ_REL_AMD64_ADDR64)
+		reloc_rdata_cursor += COFF_OBJ_RELOCATION_SIZE
 	}
 
 	// 4. Static `.data` pointer relocations (library objects).
