@@ -1406,6 +1406,21 @@ remove :: proc(target_path: string) -> Error {
 	}
 }
 
+// Creates a symbolic link at new_name pointing to old_name, returning `.None` on success or an `Error`.
+symlink :: proc(old_name: string, new_name: string) -> Error {
+	if len(old_name) == 0 || len(new_name) == 0 do return .Invalid_Argument
+	when USE_LINUX {
+		old_cstr: [1024]u8
+		new_cstr: [1024]u8
+		if !utf8_path_to_cstring(old_name, old_cstr[:]) || !utf8_path_to_cstring(new_name, new_cstr[:]) {
+			return .Invalid_Argument
+		}
+		return linux_errno_to_error(linux.file_symlink(&old_cstr[0], &new_cstr[0]))
+	} else {
+		return .Unsupported
+	}
+}
+
 // Reads the target path of the symbolic link at `target_path` into memory allocated via `allocator`.
 read_link :: proc(target_path: string, allocator: Allocator) -> (target: string, err: Error) {
 	if len(target_path) == 0 do return "", .Invalid_Argument
@@ -1721,13 +1736,89 @@ file_size :: proc{
 
 // Copies the entire contents of source_path to destination_path using arena as
 // temporary scratch space (rewound before returning).
-copy_file :: proc(arena: ^memory.Arena, source_path: string, destination_path: string) -> bool {
+copy_file_arena :: proc(arena: ^memory.Arena, source_path: string, destination_path: string) -> bool {
 	if arena == nil || len(source_path) == 0 || len(destination_path) == 0 do return false
 	mark := memory.arena_mark(arena)
 	defer memory.arena_reset(arena, mark)
 	bytes, read_ok := read_entire_file(arena, source_path)
 	if !read_ok do return false
 	return write_entire_file(destination_path, bytes)
+}
+
+// Copies the entire contents of src_path to dst_path using a fixed stack buffer, returning `.None` on success or an `Error`.
+copy_file_paths :: proc(dst_path: string, src_path: string) -> Error {
+	if len(dst_path) == 0 || len(src_path) == 0 do return .Invalid_Argument
+	when USE_WINDOWS {
+		wide_src: [1024]u16
+		wide_dst: [1024]u16
+		if !utf8_path_to_utf16(src_path, wide_src[:]) || !utf8_path_to_utf16(dst_path, wide_dst[:]) {
+			return .Invalid_Argument
+		}
+		src_handle, src_ok := windows.file_open(&wide_src[0], windows.GENERIC_READ, windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL)
+		if !src_ok {
+			if windows.last_error() == windows.ERROR_FILE_NOT_FOUND do return .Not_Found
+			return .IO_Error
+		}
+		defer _ = windows.file_close(src_handle)
+		dst_handle, dst_ok := windows.file_open(&wide_dst[0], windows.GENERIC_WRITE, 0, windows.CREATE_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL)
+		if !dst_ok do return .IO_Error
+		defer _ = windows.file_close(dst_handle)
+		chunk: [16384]u8
+		for {
+			got, read_ok := windows.read_bytes(src_handle, chunk[:])
+			if !read_ok do return .IO_Error
+			if got == 0 do break
+			written := 0
+			for written < int(got) {
+				w, write_ok := windows.write_bytes(dst_handle, chunk[written:int(got)])
+				if !write_ok || w == 0 do return .IO_Error
+				written += int(w)
+			}
+		}
+		return .None
+	} else when USE_LINUX {
+		c_src: [1024]u8
+		c_dst: [1024]u8
+		if !utf8_path_to_cstring(src_path, c_src[:]) || !utf8_path_to_cstring(dst_path, c_dst[:]) {
+			return .Invalid_Argument
+		}
+		src_fd := linux.file_open(&c_src[0], linux.O_RDONLY | linux.O_CLOEXEC, 0)
+		if src_fd < 0 do return linux_errno_to_error(src_fd)
+		defer _ = linux.file_close(i32(src_fd))
+		mode: u32 = 0o644
+		src_status: linux.File_Status
+		if linux.file_status_fd(i32(src_fd), &src_status) == 0 {
+			if (src_status.mode & linux.S_IFMT) == linux.S_IFDIR do return .Invalid_File
+			mode = src_status.mode & 0o777
+		}
+		dst_fd := linux.file_open(&c_dst[0], linux.O_WRONLY | linux.O_CREAT | linux.O_TRUNC | linux.O_CLOEXEC, mode)
+		if dst_fd < 0 do return linux_errno_to_error(dst_fd)
+		defer _ = linux.file_close(i32(dst_fd))
+		chunk: [16384]u8
+		for {
+			got := linux.read_bytes(i32(src_fd), chunk[:])
+			if got == linux.EINTR do continue
+			if got < 0 do return linux_errno_to_error(got)
+			if got == 0 do break
+			written := 0
+			for written < int(got) {
+				w := linux.write_bytes(i32(dst_fd), chunk[written:int(got)])
+				if w == linux.EINTR do continue
+				if w < 0 do return linux_errno_to_error(w)
+				if w == 0 do return .IO_Error
+				written += int(w)
+			}
+		}
+		return .None
+	} else {
+		return .Unsupported
+	}
+}
+
+// Copies a file either using an arena (`(arena, src, dst) -> bool`) or directly (`(dst, src) -> Error`).
+copy_file :: proc{
+	copy_file_arena,
+	copy_file_paths,
 }
 
 @(private)
@@ -2313,6 +2404,11 @@ processor_count :: proc() -> int {
 	}
 }
 
+// Returns the number of logical processor cores available to the current process, or 1 when unavailable.
+get_processor_core_count :: proc() -> int {
+	return processor_count()
+}
+
 @(private)
 is_path_separator :: proc "contextless" (ch: u8) -> bool {
 	when USE_WINDOWS {
@@ -2388,6 +2484,77 @@ make_directory_all :: proc(path: string) -> bool {
 		return is_directory(trimmed)
 	} else {
 		return false
+	}
+}
+
+// Recursively creates target_path and any missing parent directories with permissions perm,
+// returning `.None` if created or already a directory, `.Invalid_Dir` if blocked by a non-directory, or an `Error`.
+make_directory_all_err :: proc(target_path: string, perm: Permissions = Permissions_Default_Directory) -> Error {
+	if len(target_path) == 0 do return .Invalid_Argument
+	when USE_WINDOWS || USE_LINUX {
+		if is_directory(target_path) do return .None
+		if path_exists(target_path) do return .Invalid_Dir
+		bytes := transmute([]u8)target_path
+		end := len(bytes)
+		min_end := 1
+		when USE_WINDOWS {
+			if len(bytes) >= 2 && bytes[1] == ':' {
+				min_end = 3 if (len(bytes) >= 3 && is_path_separator(bytes[2])) else 2
+			}
+		}
+		for end > min_end && is_path_separator(bytes[end - 1]) {
+			end -= 1
+		}
+		trimmed := transmute(string)(bytes[:end])
+		if is_directory(trimmed) do return .None
+		if path_exists(trimmed) do return .Invalid_Dir
+
+		start := 0
+		when USE_WINDOWS {
+			if end >= 2 && bytes[1] == ':' {
+				start = 2
+			}
+		}
+		for start < end && is_path_separator(bytes[start]) {
+			start += 1
+		}
+
+		index := start
+		for index <= end {
+			if (index == end || is_path_separator(bytes[index])) && index > start {
+				prefix := transmute(string)(bytes[:index])
+				if !is_directory(prefix) {
+					if path_exists(prefix) do return .Invalid_Dir
+					when USE_WINDOWS {
+						_ = perm
+						wide_path: [1024]u16
+						if !utf8_path_to_utf16(prefix, wide_path[:]) do return .Invalid_Argument
+						if !windows.directory_create(&wide_path[0]) && !is_directory(prefix) {
+							return .IO_Error
+						}
+					} else when USE_LINUX {
+						c_path: [1024]u8
+						if !utf8_path_to_cstring(prefix, c_path[:]) do return .Invalid_Argument
+						rc := linux.directory_create(&c_path[0], transmute(u32)perm)
+						if rc != 0 && !is_directory(prefix) {
+							if rc == linux.EEXIST do return .Invalid_Dir
+							return linux_errno_to_error(rc)
+						}
+					}
+				}
+				for index < end && is_path_separator(bytes[index]) {
+					index += 1
+				}
+				start = index
+				continue
+			}
+			index += 1
+		}
+		if is_directory(trimmed) do return .None
+		return .IO_Error
+	} else {
+		_ = perm
+		return .Unsupported
 	}
 }
 
