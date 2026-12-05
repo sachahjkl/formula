@@ -80,7 +80,9 @@ void context_create(Checker *c) {
     type_field_add(types, TEXT("logger"), logger);
     type_field_add(types, TEXT("assertion_failed"), handler);
     type_field_add(types, TEXT("thread_index"), TYPE_U32);
-    u32 count = 5;
+    type_field_add(types, TEXT("user_ptr"), TYPE_RAWPTR);
+    type_field_add(types, TEXT("user_index"), TYPE_INT);
+    u32 count = 7;
     for (u32 i = 0; i < added_count; i++) {
         u32 record = s->node_a[added[i]];
         u32 name_node = list_items(s, record_field(s, record, 1))[0];
@@ -106,7 +108,7 @@ void context_create(Checker *c) {
             if (!constant_tree(c, value)) {
                 error_at(c, value, "the default of a field of the context is a constant");
             } else {
-                u32_array_push(c->arena, &program->context_defaults, first + 5 + i);
+                u32_array_push(c->arena, &program->context_defaults, first + 7 + i);
                 u32_array_push(c->arena, &program->context_defaults, value);
             }
         }

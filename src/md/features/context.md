@@ -21,6 +21,8 @@ The base library declares the record `Context` with these fields:
 | `logger` | `Logger` | A procedure and its data. The base library writes nothing on its own |
 | `assertion_failed` | `proc "contextless" (message: string, place: Source_Place)` | Called by `assert` and `panic`, with the message and the place of the call. nil, the default, traps. After the handler, the code traps: it does not go on |
 | `thread_index` | `u32` | The index that the creator of the thread gave |
+| `user_ptr` | `rawptr` | Caller-owned pointer passed through the implicit context |
+| `user_index` | `int` | Caller-owned integer passed through the implicit context |
 
 **A program adds fields** with `#add_context name: T = default`, at file scope. The compiler builds `Context` from the base fields and the added fields, in the order of their source modules and of their place in the source. Example: the binding of modus adds the system record.
 
@@ -38,7 +40,7 @@ entry :: proc "c" (record: ^operation.Context) -> ! {
 }
 ```
 
-The size of `Context` is a measure: the base fields take 56 bytes. A copy at each `push_context` costs its size; the compiler gives a warning above 256 bytes.
+The size of `Context` is a measure: the base fields take 72 bytes. A copy at each `push_context` costs its size; the compiler gives a warning above 256 bytes.
 
 ## How the context travels
 

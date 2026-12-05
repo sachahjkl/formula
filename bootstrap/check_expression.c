@@ -3150,6 +3150,10 @@ Operand check_expression(Checker *c, u32 node, u32 expected) {
         u32 proc_id = NO_PROCEDURE;
         if (record_field(s, s->node_b[node], 0) == 0) {
             error_at(c, node, "a procedure with no body is a declaration at the level of the file");
+        } else if (!c->speculative && !c->rechecking && c->instance_depth == 0 && c->program->node_entities[node] > 0 &&
+                   c->procedure_complete[c->program->node_entities[node] - 1]) {
+            proc_id = c->program->node_entities[node] - 1;
+            result = value_operand(c->program->procedure_types[proc_id]);
         } else {
             u32 procedure = procedure_register(c, node, 0, type);
             // A literal inside a body is checked where it stands, so it sees
