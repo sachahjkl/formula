@@ -109,8 +109,10 @@ static void check_local_declaration(Checker *c, u32 node) {
                 ok = false;
             }
             for (u32 n = 0; n < name_count; n++) value_types[n] = type;
-        } else if (ok && value_count == 1 && name_count == 2 && s->node_kinds[list_items(s, values)[0]] == NODE_TYPE_ASSERTION) {
-            // v, ok := u.(T): the value, and whether the union holds T.
+        } else if (ok && value_count == 1 && name_count == 2 &&
+                   (s->node_kinds[list_items(s, values)[0]] == NODE_TYPE_ASSERTION ||
+                    (s->node_kinds[list_items(s, values)[0]] == NODE_ADDRESS && s->node_kinds[s->node_a[list_items(s, values)[0]]] == NODE_TYPE_ASSERTION))) {
+            // v, ok := u.(T), v, ok := m.?, or p, ok := &m.?: the value (or pointer), and whether the union holds it.
             Operand operand = check_expression(c, list_items(s, values)[0], TYPE_INVALID);
             ok = operand.mode != MODE_INVALID;
             value_types[0] = operand.type;
@@ -304,6 +306,23 @@ static void check_assign(Checker *c, u32 node) {
                     }
                     (void)logical;
                     if (!allowed && right.mode != MODE_INVALID) error_with_type(c, node, "this operator does not take values of the type", left.type);
+                }
+            }
+        }
+    } else if (value_count == 1 && target_count == 2 &&
+               (s->node_kinds[list_items(s, values)[0]] == NODE_TYPE_ASSERTION ||
+                (s->node_kinds[list_items(s, values)[0]] == NODE_ADDRESS && s->node_kinds[s->node_a[list_items(s, values)[0]]] == NODE_TYPE_ASSERTION))) {
+        u32 value = list_items(s, values)[0];
+        Operand operand = check_expression(c, value, TYPE_INVALID);
+        if (operand.mode != MODE_INVALID) {
+            u32 pair[2];
+            pair[0] = operand.type;
+            pair[1] = TYPE_BOOL;
+            for (u32 i = 0; i < 2; i++) {
+                u32 target = list_items(s, targets)[i];
+                Operand left;
+                if (check_target(c, target, &left) && left.type != TYPE_INVALID && left.type != pair[i]) {
+                    error_with_type(c, target, "the result has another type than the target", pair[i]);
                 }
             }
         }

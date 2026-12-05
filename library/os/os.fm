@@ -20,6 +20,7 @@ import "base:compiler"
 import "base:intrinsics"
 import "base:target"
 import "formula:collections"
+import "formula:crypto"
 import "formula:linux"
 import "formula:memory"
 import "formula:modus"
@@ -1465,6 +1466,30 @@ rename_file :: proc(old_path: string, new_path: string) -> bool {
 	}
 }
 
+// Atomically renames `old_path` to `new_path`, replacing an existing destination when supported.
+rename_err :: proc(old_path: string, new_path: string) -> Error {
+	if len(old_path) == 0 || len(new_path) == 0 do return .Invalid_Argument
+	when USE_WINDOWS {
+		old_wide: [1024]u16
+		new_wide: [1024]u16
+		if !utf8_path_to_utf16(old_path, old_wide[:]) do return .Invalid_Argument
+		if !utf8_path_to_utf16(new_path, new_wide[:]) do return .Invalid_Argument
+		if windows.file_rename(&old_wide[0], &new_wide[0], windows.MOVEFILE_REPLACE_EXISTING) do return .None
+		code := windows.last_error()
+		if code == windows.ERROR_FILE_NOT_FOUND || code == windows.ERROR_PATH_NOT_FOUND do return .Not_Exist
+		if code == windows.ERROR_ACCESS_DENIED do return .Permission_Denied
+		return .IO_Error
+	} else when USE_LINUX {
+		old_cstring: [1024]u8
+		new_cstring: [1024]u8
+		if !utf8_path_to_cstring(old_path, old_cstring[:]) do return .Invalid_Argument
+		if !utf8_path_to_cstring(new_path, new_cstring[:]) do return .Invalid_Argument
+		return linux_errno_to_error(linux.file_rename(&old_cstring[0], &new_cstring[0]))
+	} else {
+		return .Unsupported
+	}
+}
+
 // Sets POSIX file permission bits `mode` on `path`. On Linux, issues `chmod`;
 // on Windows, acts as a no-op returning true when `path` exists; on freestanding
 // targets, returns false.
@@ -1679,6 +1704,25 @@ temp_directory :: proc(allocator: Allocator) -> (directory: string, err: Error) 
 		cloned, ok := strings.clone(allocator, "/tmp")
 		if !ok do return "", .IO_Error
 		return cloned, .None
+	} else {
+		return "", .Unsupported
+	}
+}
+
+// Returns the current user's home directory path allocated with allocator.
+// Checks HOME on Linux and USERPROFILE on Windows.
+user_home_dir :: proc(allocator: Allocator) -> (directory: string, err: Error) {
+	if allocator.procedure == nil do return "", .Invalid_Argument
+	when USE_WINDOWS {
+		if value, found := lookup_env(allocator, "USERPROFILE"); found && len(value) > 0 {
+			return value, .None
+		}
+		return "", .Not_Found
+	} else when USE_LINUX {
+		if value, found := lookup_env(allocator, "HOME"); found && len(value) > 0 {
+			return value, .None
+		}
+		return "", .Not_Found
 	} else {
 		return "", .Unsupported
 	}
@@ -2340,6 +2384,61 @@ current_working_directory :: proc(arena: ^memory.Arena) -> (directory: string, o
 	}
 }
 
+// Returns the current working directory of the process allocated with `allocator`.
+get_working_directory :: proc(allocator: Allocator) -> (directory: string, err: Error) {
+	if allocator.procedure == nil do return "", .Invalid_Argument
+	when USE_WINDOWS {
+		stack_backing: [8192]u8
+		heap_backing: []u8
+		backing := stack_backing[:]
+		needed := windows.current_directory_utf16(nil)
+		if needed == 0 do return "", .IO_Error
+		scratch_needed := (int(needed) + 4) * 6 + 256
+		if scratch_needed > len(stack_backing) {
+			allocated, alloc_ok := memory_allocate(scratch_needed)
+			if !alloc_ok do return "", .IO_Error
+			heap_backing = allocated
+			backing = heap_backing
+		}
+		defer {
+			if len(heap_backing) > 0 do _ = memory_free(heap_backing)
+		}
+		scratch_arena := memory.arena_make(backing)
+		got, got_ok := current_working_directory(&scratch_arena)
+		if !got_ok do return "", .IO_Error
+		cloned, clone_ok := strings.clone(allocator, got)
+		if !clone_ok do return "", .IO_Error
+		return cloned, .None
+	} else when USE_LINUX {
+		stack_buffer: [4096]u8
+		length := linux.working_directory_get(stack_buffer[:])
+		if length > 1 {
+			cloned, clone_ok := strings.clone(allocator, transmute(string)(stack_buffer[:int(length) - 1]))
+			if !clone_ok do return "", .IO_Error
+			return cloned, .None
+		}
+		if length != linux.ERANGE do return "", linux_errno_to_error(length)
+		capacity := 8192
+		for capacity <= 65536 {
+			buffer, alloc_ok := memory.allocator_allocate_bytes_non_zeroed(allocator, capacity, 1)
+			if !alloc_ok do return "", .IO_Error
+			grown := linux.working_directory_get(buffer)
+			if grown > 1 {
+				cloned, clone_ok := strings.clone(allocator, transmute(string)(buffer[:int(grown) - 1]))
+				memory.allocator_free_bytes(allocator, buffer)
+				if !clone_ok do return "", .IO_Error
+				return cloned, .None
+			}
+			memory.allocator_free_bytes(allocator, buffer)
+			if grown != linux.ERANGE do return "", linux_errno_to_error(grown)
+			capacity *= 2
+		}
+		return "", .IO_Error
+	} else {
+		return "", .Unsupported
+	}
+}
+
 // Resolves target_path to a cleaned absolute path allocated with allocator.
 // If target_path is already absolute, it is normalized and cloned; otherwise it
 // is joined with the current working directory and cleaned via `formula:path`.
@@ -2431,6 +2530,108 @@ make_directory :: proc(path: string) -> bool {
 		return linux.directory_create(&c_path[0], 0o755) == 0
 	} else {
 		return false
+	}
+}
+
+// Creates a single directory at `path` with permissions `perm`, returning an `Error`.
+make_directory_err :: proc(path: string, perm: Permissions = Permissions_Default_Directory) -> Error {
+	if len(path) == 0 do return .Invalid_Argument
+	when USE_WINDOWS {
+		_ = perm
+		wide_path: [1024]u16
+		if !utf8_path_to_utf16(path, wide_path[:]) do return .Invalid_Argument
+		if windows.directory_create(&wide_path[0]) do return .None
+		code := windows.last_error()
+		if code == windows.ERROR_ALREADY_EXISTS do return .Exist
+		if code == windows.ERROR_PATH_NOT_FOUND || code == windows.ERROR_FILE_NOT_FOUND do return .Not_Exist
+		if code == windows.ERROR_ACCESS_DENIED do return .Permission_Denied
+		return .IO_Error
+	} else when USE_LINUX {
+		c_path: [1024]u8
+		if !utf8_path_to_cstring(path, c_path[:]) do return .Invalid_Argument
+		return linux_errno_to_error(linux.directory_create(&c_path[0], transmute(u32)perm))
+	} else {
+		_ = perm
+		return .Unsupported
+	}
+}
+
+// Creates a new uniquely named temporary directory inside `dir` (or the system temporary directory
+// when `dir` is empty), replacing the last `*` in `pattern` (or appending if none) with random hex digits.
+make_directory_temp :: proc(dir: string, pattern: string, allocator: Allocator) -> (created_path: string, err: Error) {
+	if allocator.procedure == nil do return "", .Invalid_Argument
+	when USE_WINDOWS || USE_LINUX {
+		base_dir := dir
+		owned_base := false
+		if len(base_dir) == 0 {
+			tmp_dir, tmp_err := temp_directory(allocator)
+			if tmp_err != .None do return "", tmp_err
+			base_dir = tmp_dir
+			owned_base = true
+		}
+		defer {
+			if owned_base do memory.allocator_free_string(allocator, base_dir)
+		}
+
+		prefix := pattern
+		suffix := ""
+		star := strings.last_index_byte(pattern, '*')
+		if star >= 0 {
+			prefix = pattern[:star]
+			suffix = pattern[star + 1:]
+		}
+
+		needs_sep := len(base_dir) > 0 && !is_path_separator(base_dir[len(base_dir) - 1])
+		hex_table := "0123456789abcdef"
+		private_perm :: Permissions{.Read_User, .Write_User, .Execute_User}
+
+		for attempt in 0 ..< 256 {
+			entropy: [8]u8
+			crypto.rand_bytes(entropy[:])
+			pid := u64(get_pid())
+			entropy[0] ~= u8(pid & 0xFF)
+			entropy[1] ~= u8((pid >> 8) & 0xFF)
+			entropy[2] ~= u8(attempt)
+
+			hex_buf: [16]u8
+			for index in 0 ..< 8 {
+				hex_buf[index * 2] = hex_table[entropy[index] >> 4]
+				hex_buf[index * 2 + 1] = hex_table[entropy[index] & 0x0F]
+			}
+			random_part := transmute(string)(hex_buf[:])
+
+			total_len := len(base_dir) + (1 if needs_sep else 0) + len(prefix) + len(random_part) + len(suffix)
+			buf, alloc_ok := memory.allocator_allocate_bytes_non_zeroed(allocator, total_len, 1)
+			if !alloc_ok do return "", .IO_Error
+			cursor := 0
+			_ = memory.bytes_copy(buf[cursor : cursor + len(base_dir)], transmute([]u8)base_dir)
+			cursor += len(base_dir)
+			if needs_sep {
+				buf[cursor] = Path_Separator
+				cursor += 1
+			}
+			if len(prefix) > 0 {
+				_ = memory.bytes_copy(buf[cursor : cursor + len(prefix)], transmute([]u8)prefix)
+				cursor += len(prefix)
+			}
+			_ = memory.bytes_copy(buf[cursor : cursor + len(random_part)], transmute([]u8)random_part)
+			cursor += len(random_part)
+			if len(suffix) > 0 {
+				_ = memory.bytes_copy(buf[cursor : cursor + len(suffix)], transmute([]u8)suffix)
+				cursor += len(suffix)
+			}
+			candidate := transmute(string)(buf[:cursor])
+
+			mk_err := make_directory_err(candidate, private_perm)
+			if mk_err == .None do return candidate, .None
+			memory.allocator_free_string(allocator, candidate)
+			if mk_err != .Exist do return "", mk_err
+		}
+		return "", .Exist
+	} else {
+		_ = dir
+		_ = pattern
+		return "", .Unsupported
 	}
 }
 
@@ -3050,6 +3251,15 @@ read_directory_entries_err :: proc(allocator: Allocator, dir_path: string) -> (e
 read_directory_entries :: proc(allocator: Allocator, dir_path: string) -> (entries: []File_Info, ok: bool) {
 	result, err := read_directory_entries_err(allocator, dir_path)
 	return result, err == .None
+}
+
+// Frees a single `File_Info` entry's allocated name and fullpath strings using allocator.
+file_info_delete :: proc(info: File_Info, allocator: Allocator = Allocator{}) {
+	target_allocator := allocator
+	if target_allocator.procedure == nil do target_allocator = context.allocator
+	if target_allocator.procedure == nil do return
+	if len(info.name) > 0 do memory.allocator_free_string(target_allocator, info.name)
+	if len(info.fullpath) > 0 do memory.allocator_free_string(target_allocator, info.fullpath)
 }
 
 // Frees each `File_Info` entry's allocated name and fullpath strings, then releases the slice.
@@ -3919,6 +4129,256 @@ process_wait :: proc(p: Process, timeout: temporal.Duration = -1) -> (state: Pro
 	} else {
 		_ = p
 		_ = timeout
+		return {}, .Unsupported
+	}
+}
+
+// Field selector flags for `process_info_by_pid`.
+Process_Info_Field :: enum u8 {
+	Executable_Path = 0,
+	Command_Line    = 1,
+	Command_Args    = 2,
+	Working_Dir     = 3,
+	Environment     = 4,
+	Username        = 5,
+	Priority        = 6,
+	PPID            = 7,
+}
+
+// Bit set of metadata fields requested from `process_info_by_pid`.
+Process_Info_Fields :: bit_set[Process_Info_Field; u32]
+
+// Snapshot of process metadata returned by `process_info_by_pid`.
+Process_Info :: struct {
+	pid:             int,
+	ppid:            int,
+	priority:        int,
+	executable_path: string,
+	command_line:    string,
+	command_args:    []string,
+	working_dir:     string,
+	environment:     []string,
+	username:        string,
+	fields:          Process_Info_Fields,
+}
+
+// Releases all strings and slices owned by `info` using `allocator`.
+free_process_info :: proc(info: Process_Info, allocator: Allocator = Allocator{}) {
+	target_allocator := allocator
+	if target_allocator.procedure == nil do target_allocator = context.allocator
+	if target_allocator.procedure == nil do return
+	if len(info.executable_path) > 0 do memory.allocator_free_string(target_allocator, info.executable_path)
+	if len(info.command_line) > 0 do memory.allocator_free_string(target_allocator, info.command_line)
+	for arg in info.command_args {
+		if len(arg) > 0 do memory.allocator_free_string(target_allocator, arg)
+	}
+	if len(info.command_args) > 0 do memory.allocator_free_slice(target_allocator, info.command_args)
+	if len(info.working_dir) > 0 do memory.allocator_free_string(target_allocator, info.working_dir)
+	for entry in info.environment {
+		if len(entry) > 0 do memory.allocator_free_string(target_allocator, entry)
+	}
+	if len(info.environment) > 0 do memory.allocator_free_slice(target_allocator, info.environment)
+	if len(info.username) > 0 do memory.allocator_free_string(target_allocator, info.username)
+}
+
+@(private)
+parse_positive_decimal_int :: proc "contextless" (text: string) -> (value: int, ok: bool) {
+	if len(text) == 0 do return 0, false
+	accum := 0
+	for index in 0 ..< len(text) {
+		ch := text[index]
+		if ch < '0' || ch > '9' do return 0, false
+		accum = accum * 10 + int(ch - '0')
+		if accum > 2_000_000_000 do return 0, false
+	}
+	if accum <= 0 do return 0, false
+	return accum, true
+}
+
+@(private)
+format_proc_subpath :: proc "contextless" (buffer: []u8, process_id: int, suffix: string) -> (path_text: string, ok: bool) {
+	prefix := "/proc/"
+	digits: [20]u8
+	digit_count := 0
+	value := process_id
+	if value <= 0 do return "", false
+	for value > 0 {
+		digits[digit_count] = u8('0' + (value % 10))
+		digit_count += 1
+		value /= 10
+	}
+	needed := len(prefix) + digit_count + len(suffix)
+	if needed >= len(buffer) do return "", false
+	cursor := 0
+	for index in 0 ..< len(prefix) {
+		buffer[cursor] = prefix[index]
+		cursor += 1
+	}
+	for index := digit_count - 1; index >= 0; index -= 1 {
+		buffer[cursor] = digits[index]
+		cursor += 1
+	}
+	for index in 0 ..< len(suffix) {
+		buffer[cursor] = suffix[index]
+		cursor += 1
+	}
+	buffer[cursor] = 0
+	return transmute(string)(buffer[:cursor]), true
+}
+
+// Lists active process identifiers visible on the host, allocated with `allocator`.
+process_list :: proc(allocator: Allocator) -> (pids: []int, err: Error) {
+	if allocator.procedure == nil do return nil, .Invalid_Argument
+	when USE_LINUX {
+		proc_path := "/proc\x00"
+		descriptor := linux.file_open(raw_data(proc_path), linux.O_RDONLY | linux.O_DIRECTORY | linux.O_CLOEXEC, 0)
+		if descriptor < 0 do return nil, linux_errno_to_error(descriptor)
+		defer _ = linux.file_close(i32(descriptor))
+
+		list := collections.array_alloc_make(allocator, int, 64)
+		defer collections.array_alloc_destroy(&list)
+
+		dirent_buf: [8192]u8
+		for {
+			count := linux.directory_read_entries(i32(descriptor), dirent_buf[:])
+			if count < 0 do return nil, linux_errno_to_error(count)
+			if count == 0 do break
+			offset := 0
+			for offset + 19 <= int(count) {
+				record_length := int(dirent_buf[offset + 16]) | (int(dirent_buf[offset + 17]) << 8)
+				if record_length <= 0 || offset + record_length > int(count) do break
+				name_start := offset + 19
+				name_end := name_start
+				for name_end < offset + record_length && dirent_buf[name_end] != 0 {
+					name_end += 1
+				}
+				entry_name := transmute(string)(dirent_buf[name_start:name_end])
+				if parsed_pid, ok := parse_positive_decimal_int(entry_name); ok {
+					if !collections.array_alloc_append(&list, parsed_pid) do return nil, .IO_Error
+				}
+				offset += record_length
+			}
+		}
+
+		items := collections.array_alloc_slice(&list)
+		if len(items) == 0 do return nil, .None
+		result, slice_ok := memory.allocator_allocate_slice_non_zeroed(allocator, int, len(items))
+		if !slice_ok do return nil, .IO_Error
+		for item, index in items {
+			result[index] = item
+		}
+		return result, .None
+	} else {
+		return nil, .Unsupported
+	}
+}
+
+// Queries selected metadata fields for the process identified by `pid`, allocating owned strings with `allocator`.
+process_info_by_pid :: proc(pid: int, selection: Process_Info_Fields, allocator: Allocator) -> (info: Process_Info, err: Error) {
+	if pid <= 0 || allocator.procedure == nil do return {}, .Invalid_Argument
+	when USE_LINUX {
+		path_buf: [96]u8
+		root_path, root_ok := format_proc_subpath(path_buf[:], pid, "")
+		if !root_ok do return {}, .Invalid_Argument
+		if !is_directory(root_path) do return {}, .Not_Found
+
+		info.pid = pid
+
+		if .Command_Line in selection || .Command_Args in selection {
+			cmd_path, cmd_ok := format_proc_subpath(path_buf[:], pid, "/cmdline")
+			if cmd_ok {
+				file, opened := file_open_handle(cmd_path, {.Read})
+				if opened {
+					defer _ = file_close_handle(&file)
+					raw := collections.array_alloc_make(allocator, u8, 256)
+					defer collections.array_alloc_destroy(&raw)
+					chunk: [1024]u8
+					for {
+						got, read_ok := file_read_handle(&file, chunk[:])
+						if !read_ok || got <= 0 do break
+						if !collections.array_alloc_append_slice(&raw, chunk[:got]) do break
+					}
+					bytes := collections.array_alloc_slice(&raw)
+					if len(bytes) > 0 {
+						arg_list := collections.array_alloc_make(allocator, string, 8)
+						defer collections.array_alloc_destroy(&arg_list)
+						line_len := 0
+						start := 0
+						for cursor := 0; cursor <= len(bytes); cursor += 1 {
+							if cursor == len(bytes) || bytes[cursor] == 0 {
+								if cursor > start {
+									segment := transmute(string)(bytes[start:cursor])
+									if .Command_Args in selection {
+										if cloned_arg, ok := strings.clone(allocator, segment); ok {
+											_ = collections.array_alloc_append(&arg_list, cloned_arg)
+										}
+									}
+									if line_len > 0 do line_len += 1
+									line_len += len(segment)
+								}
+								start = cursor + 1
+							}
+						}
+						if .Command_Args in selection {
+							arg_items := collections.array_alloc_slice(&arg_list)
+							if len(arg_items) > 0 {
+								if arg_slice, ok := memory.allocator_allocate_slice_non_zeroed(allocator, string, len(arg_items)); ok {
+									for item, idx in arg_items {
+										arg_slice[idx] = item
+									}
+									info.command_args = arg_slice
+									info.fields += {.Command_Args}
+								}
+							}
+						}
+						if .Command_Line in selection && line_len > 0 {
+							if line_buf, ok := memory.allocator_allocate_bytes_non_zeroed(allocator, line_len, 1); ok {
+								out_pos := 0
+								seg_start := 0
+								for cursor := 0; cursor <= len(bytes); cursor += 1 {
+									if cursor == len(bytes) || bytes[cursor] == 0 {
+										if cursor > seg_start {
+											if out_pos > 0 {
+												line_buf[out_pos] = ' '
+												out_pos += 1
+											}
+											seg_len := cursor - seg_start
+											_ = memory.bytes_copy(line_buf[out_pos : out_pos + seg_len], bytes[seg_start:cursor])
+											out_pos += seg_len
+										}
+										seg_start = cursor + 1
+									}
+								}
+								info.command_line = transmute(string)(line_buf[:out_pos])
+								info.fields += {.Command_Line}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		if .Executable_Path in selection {
+			if exe_path, ok := format_proc_subpath(path_buf[:], pid, "/exe"); ok {
+				if target, link_err := read_link(exe_path, allocator); link_err == .None {
+					info.executable_path = target
+					info.fields += {.Executable_Path}
+				}
+			}
+		}
+
+		if .Working_Dir in selection {
+			if cwd_path, ok := format_proc_subpath(path_buf[:], pid, "/cwd"); ok {
+				if target, link_err := read_link(cwd_path, allocator); link_err == .None {
+					info.working_dir = target
+					info.fields += {.Working_Dir}
+				}
+			}
+		}
+
+		return info, .None
+	} else {
+		_ = selection
 		return {}, .Unsupported
 	}
 }

@@ -991,9 +991,17 @@ static u32 parse_unary(Parser *p) {
         break;
     }
     case TOKEN_AND: {
+        Source *s = p->source;
         p->token++;
         u32 operand = parse_unary(p);
-        result = node_add(p, NODE_ADDRESS, token, operand, 0);
+        if ((s->node_kinds[operand] == NODE_OR_RETURN || s->node_kinds[operand] == NODE_OR_BRANCH) &&
+            s->node_kinds[s->node_a[operand]] == NODE_TYPE_ASSERTION) {
+            u32 addr = node_add(p, NODE_ADDRESS, token, s->node_a[operand], 0);
+            s->node_a[operand] = addr;
+            result = operand;
+        } else {
+            result = node_add(p, NODE_ADDRESS, token, operand, 0);
+        }
         break;
     }
     case TOKEN_CAST:

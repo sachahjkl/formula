@@ -719,8 +719,11 @@ Operand check_or(Checker *c, u32 node, u32 expected) {
     if (operand.mode != MODE_INVALID) {
         u32 value_type;
         u32 failure = failure_value_type(c, operand.type, &value_type);
-        // u.(T) and u.? give their variant and whether the union holds it, as in Odin.
-        if (s->node_kinds[s->node_a[node]] == NODE_TYPE_ASSERTION && operand.mode == MODE_VALUE) {
+        // u.(T), u.?, &u.(T), and &u.? give their variant (or pointer) and whether the union holds it, as in Odin.
+        u32 inner = s->node_a[node];
+        bool is_assert = s->node_kinds[inner] == NODE_TYPE_ASSERTION ||
+                         (s->node_kinds[inner] == NODE_ADDRESS && s->node_kinds[s->node_a[inner]] == NODE_TYPE_ASSERTION);
+        if (is_assert && operand.mode == MODE_VALUE) {
             failure = TYPE_BOOL;
             value_type = operand.type;
         }

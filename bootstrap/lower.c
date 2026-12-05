@@ -2867,21 +2867,31 @@ static u32 lower_type_assertion(Lowerer *l, u32 node, u32 *holds) {
     return result;
 }
 
-// &u.(T): the variant at the offset 0 of the union in place, after the
-// check of the tag that traps, as u.(T) does.
-static u32 type_assertion_address(Lowerer *l, u32 node) {
+// &u.(T) or &m.?: the variant at offset 0 of the union in place. When holds is
+// NULL, traps on mismatch; otherwise writes whether the union holds the variant
+// into *holds and yields the address or nil (0).
+static u32 type_assertion_address(Lowerer *l, u32 node, u32 *holds) {
     Types *types = l->types;
     u32 operand = l->s->node_a[node];
     u32 union_type = l->program->node_types[operand];
     u32 variant = l->program->node_types[node];
     bool through_pointer = types->kinds[union_type] == KIND_POINTER;
     if (through_pointer) union_type = types->elements[union_type];
-    u32 result = through_pointer ? lower_expression(l, operand) : lower_address(l, operand);
-    if (union_has_tag(types, union_type)) {
-        u32 tag = union_tag(l, result, union_type);
+    u32 address = through_pointer ? lower_expression(l, operand) : lower_address(l, operand);
+    u32 result = address;
+    if (!union_has_tag(types, union_type)) {
+        if (holds != NULL) *holds = constant(l, IR_U8, 1);
+    } else {
+        u32 tag = union_tag(l, address, union_type);
         u32 expected = constant(l, IR_64, variant_tag(types, union_type, variant));
         u32 same = binary_value(l, IR_EQUAL, IR_U8, tag, expected, false);
-        trap_unless(l, same);
+        if (holds != NULL) {
+            *holds = same;
+            u32 zero = constant(l, IR_64, 0);
+            result = emit(l, IR_SELECT, IR_64, same, address, zero);
+        } else {
+            trap_unless(l, same);
+        }
     }
     return result;
 }
@@ -3051,7 +3061,7 @@ static u32 lower_address(Lowerer *l, u32 node) {
         result = lower_expression(l, s->node_a[node]);
         break;
     case NODE_TYPE_ASSERTION:
-        result = type_assertion_address(l, node);
+        result = type_assertion_address(l, node, NULL);
         break;
     case NODE_SELECTOR: {
         u32 field = program->node_entities[node];
@@ -3279,11 +3289,13 @@ static u32 lower_or(Lowerer *l, u32 node) {
     u32 call_node = s->node_a[node];
     u32 tuple = program->node_types[call_node];
     bool assertion = s->node_kinds[call_node] == NODE_TYPE_ASSERTION;
+    bool addr_assertion = s->node_kinds[call_node] == NODE_ADDRESS && s->node_kinds[s->node_a[call_node]] == NODE_TYPE_ASSERTION;
+    bool any_assertion = assertion || addr_assertion;
     // A call with one result: that result is the failure, and no value.
-    bool single = types->kinds[tuple] != KIND_TUPLE && !assertion;
-    u32 count = single ? 1 : assertion ? 2 : types->field_counts[tuple];
+    bool single = types->kinds[tuple] != KIND_TUPLE && !any_assertion;
+    u32 count = single ? 1 : any_assertion ? 2 : types->field_counts[tuple];
     u32 first = types->field_firsts[tuple];
-    u32 callee_type = assertion ? TYPE_INVALID : tuple_source_type(l, call_node);
+    u32 callee_type = any_assertion ? TYPE_INVALID : tuple_source_type(l, call_node);
     u32 call;
     u32 last;
     u32 asserted = IR_NO_VALUE;
@@ -3291,11 +3303,15 @@ static u32 lower_or(Lowerer *l, u32 node) {
         // u.(T): the variant, and whether the union holds it.
         asserted = lower_type_assertion(l, call_node, &last);
         call = asserted;
+    } else if (addr_assertion) {
+        // &u.(T) or &m.?: the variant address (or nil), and whether the union holds it.
+        asserted = type_assertion_address(l, s->node_a[call_node], &last);
+        call = asserted;
     } else {
         call = lower_expression(l, call_node);
         last = call_result(l, call, callee_type, count - 1);
     }
-    u32 failure_type = assertion ? TYPE_BOOL : single ? tuple : types->field_types[first + count - 1];
+    u32 failure_type = any_assertion ? TYPE_BOOL : single ? tuple : types->field_types[first + count - 1];
     u32 failed;
     if (types->kinds[failure_type] == KIND_BOOLEAN) {
         failed = binary_value(l, IR_EQUAL, IR_U8, last, constant(l, IR_U8, 0), false);
@@ -3309,7 +3325,7 @@ static u32 lower_or(Lowerer *l, u32 node) {
     }
     u32 result = IR_NO_VALUE;
     if (kind == NODE_OR_ELSE) {
-        u32 value_type = assertion ? tuple : types->field_types[first];
+        u32 value_type = any_assertion ? tuple : types->field_types[first];
         u32 variable = variable_new(l, type_in_memory(types, value_type) ? IR_64 : ir_type_of(types, value_type));
         u32 fallback_block = block_new(l);
         u32 good_block = block_new(l);
@@ -3322,7 +3338,7 @@ static u32 lower_or(Lowerer *l, u32 node) {
         if (l->block != NO_BLOCK) write_variable(l, variable, l->block, fallback);
         jump(l, join);
         l->block = good_block;
-        write_variable(l, variable, good_block, assertion ? asserted : call_result(l, call, callee_type, 0));
+        write_variable(l, variable, good_block, any_assertion ? asserted : call_result(l, call, callee_type, 0));
         jump(l, join);
         seal_block(l, join);
         l->block = join;
@@ -3369,7 +3385,7 @@ static u32 lower_or(Lowerer *l, u32 node) {
             }
         }
         l->block = good_block;
-        result = single ? IR_NO_VALUE : assertion ? asserted : count == 2 ? call_result(l, call, callee_type, 0) : call;
+        result = single ? IR_NO_VALUE : any_assertion ? asserted : count == 2 ? call_result(l, call, callee_type, 0) : call;
     }
     return result;
 }
@@ -4826,6 +4842,16 @@ static void lower_assign(Lowerer *l, u32 node) {
         }
         computed[0] = result;
         }
+    } else if (list_count(s, values) == 1 && count == 2 && s->node_kinds[list_items(s, values)[0]] == NODE_TYPE_ASSERTION) {
+        u32 holds;
+        computed[0] = lower_type_assertion(l, list_items(s, values)[0], &holds);
+        computed[1] = holds;
+    } else if (list_count(s, values) == 1 && count == 2 &&
+               s->node_kinds[list_items(s, values)[0]] == NODE_ADDRESS &&
+               s->node_kinds[s->node_a[list_items(s, values)[0]]] == NODE_TYPE_ASSERTION) {
+        u32 holds;
+        computed[0] = type_assertion_address(l, s->node_a[list_items(s, values)[0]], &holds);
+        computed[1] = holds;
     } else if (list_count(s, values) == 1 && count > 1) {
         u32 value_node = list_items(s, values)[0];
         u32 call_node = value_node;
@@ -4898,6 +4924,12 @@ static void lower_declaration(Lowerer *l, u32 node) {
         if (value_count == 1 && name_count == 2 && s->node_kinds[list_items(s, values)[0]] == NODE_TYPE_ASSERTION) {
             u32 holds;
             computed[0] = lower_type_assertion(l, list_items(s, values)[0], &holds);
+            computed[1] = holds;
+        } else if (value_count == 1 && name_count == 2 &&
+                   s->node_kinds[list_items(s, values)[0]] == NODE_ADDRESS &&
+                   s->node_kinds[s->node_a[list_items(s, values)[0]]] == NODE_TYPE_ASSERTION) {
+            u32 holds;
+            computed[0] = type_assertion_address(l, s->node_a[list_items(s, values)[0]], &holds);
             computed[1] = holds;
         } else if (value_count == 1 && name_count > 1) {
             u32 value_node = list_items(s, values)[0];
