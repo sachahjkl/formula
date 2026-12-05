@@ -5490,7 +5490,7 @@ emit_call_shared_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8, ab
 	for i in 0 ..< agg_param_limit {
 		if i >= 64 do break
 		pf := p.fields[pt.first_field + i]
-		if !is_scalar_type(p, pf.type_id) {
+		if !abi_passes_shared_param_by_value(p, abi, pf.type_id) {
 			agg_offsets[i] = slots_bytes + agg_total
 			asz := u32(memory.align_forward(int(type_size_safe(p, pf.type_id)), 16))
 			if asz < 16 do asz = 16
@@ -5555,7 +5555,11 @@ emit_call_shared_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8, ab
 			given[target_idx] = true
 			pf := p.fields[pt.first_field + target_idx]
 			slot_off := i32((first_param_slot + target_idx) * 8)
-			if is_scalar_type(p, pf.type_id) {
+			if abi_passes_shared_param_by_value(p, abi, pf.type_id) {
+				if !is_scalar_type(p, pf.type_id) && type_size_safe(p, pf.type_id) < 8 {
+					emit_mov_ri64(&cg.code, REG_RAX, 0)
+					emit_store_mem(&cg.code, REG_RSP, slot_off, REG_RAX, 8)
+				}
 				emit_lea_mem(&cg.code, REG_RDI, REG_RSP, slot_off)
 				emit_expr_to_type(cg, val_node, REG_RDI, pf.type_id)
 			} else {
@@ -5618,7 +5622,11 @@ emit_call_shared_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8, ab
 		} else {
 			cg.file_index = pf.default_file
 			cg.fold_gen += 1
-			if is_scalar_type(p, pf.type_id) {
+			if abi_passes_shared_param_by_value(p, abi, pf.type_id) {
+				if !is_scalar_type(p, pf.type_id) && type_size_safe(p, pf.type_id) < 8 {
+					emit_mov_ri64(&cg.code, REG_RAX, 0)
+					emit_store_mem(&cg.code, REG_RSP, slot_off, REG_RAX, 8)
+				}
 				emit_lea_mem(&cg.code, REG_RDI, REG_RSP, slot_off)
 				emit_expr_to_type(cg, pf.default_node, REG_RDI, pf.type_id)
 			} else {
@@ -5669,7 +5677,7 @@ emit_call_shared_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8, ab
 			continue
 		}
 		pf := p.fields[pt.first_field + pi]
-		if checker.type_is_float(p, pf.type_id) {
+		if is_scalar_type(p, pf.type_id) && checker.type_is_float(p, pf.type_id) {
 			sz := p.types[checker.type_unwrap_distinct(p, pf.type_id)].size
 			flt_reg := abi_float_argument_register(abi, s)
 			emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(s * 8), sz, false)
@@ -5687,9 +5695,9 @@ emit_call_shared_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8, ab
 		emit_call_reg(&cg.code, call_reg)
 	}
 
-	// Store scalar return value from the ABI return register into caller's return buffer.
+	// Store scalar or power-of-two aggregate return value from the ABI return register into caller's return buffer.
 	if has_ret && !uses_sret {
-		if checker.type_is_float(p, pt.return_type) {
+		if is_scalar_type(p, pt.return_type) && checker.type_is_float(p, pt.return_type) {
 			flt_ret_reg := register_hardware_index(abi.float_returns[0])
 			sz := p.types[checker.type_unwrap_distinct(p, pt.return_type)].size
 			if sz == 4 do emit_movd_gpr_xmm(&cg.code, REG_RAX, flt_ret_reg)
@@ -12507,10 +12515,11 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 	}
 	proc_abi := abi_descriptor_for_proc_type(cg, sym.type_id)
 	sysv_ret_in_regs := !cg.is_entry_main && abi_returns_sysv_aggregate_in_registers(p, &proc_abi, sym.type_id)
-	sysv_ret_buf_off := i32(0)
-	if sysv_ret_in_regs {
+	pot_ret_in_reg := !cg.is_entry_main && abi_returns_power_of_two_aggregate_in_register(p, &proc_abi, sym.type_id)
+	agg_ret_buf_off := i32(0)
+	if sysv_ret_in_regs || pot_ret_in_reg {
 		extra_bytes += 16
-		sysv_ret_buf_off = -i32(sym.frame_size + extra_bytes)
+		agg_ret_buf_off = -i32(sym.frame_size + extra_bytes)
 	}
 	proc_local_frame := u32(memory.align_forward(int(sym.frame_size + extra_bytes), 16))
 
@@ -12623,26 +12632,80 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 		uses_sret := abi_uses_indirect_return(p, &proc_abi, sym.type_id)
 		first_param_slot := u32(1) if uses_sret else u32(0)
 		reg_limit := u32(proc_abi.integer_argument_count)
+		flt_reg_limit := u32(proc_abi.float_argument_count)
+		has_non_scalar_reg_param := false
+		for pi in 0 ..< pt.field_count {
+			if first_param_slot + pi < reg_limit && !is_scalar_type(p, p.locals[sym.first_local + pi].type_id) {
+				has_non_scalar_reg_param = true
+				break
+			}
+		}
+		spill_bytes := u32(0)
+		if has_non_scalar_reg_param {
+			// Spill all shared GPR and XMM argument slots before unpacking aggregates so
+			// copy loops and SROA leaf writes cannot clobber unread argument registers.
+			spill_bytes = u32(memory.align_forward(int((reg_limit + flt_reg_limit) * 8), 16))
+			emit_sub_ri32(&cg.code, REG_RSP, i32(spill_bytes))
+			for ri in u32(0) ..< reg_limit {
+				emit_store_mem(&cg.code, REG_RSP, i32(ri * 8), abi_integer_argument_register(&proc_abi, ri), 8)
+			}
+			for fi in u32(0) ..< flt_reg_limit {
+				emit_movsf_store(&cg.code, REG_RSP, i32((reg_limit + fi) * 8), abi_float_argument_register(&proc_abi, fi), true)
+			}
+		}
 		if uses_sret {
-			emit_store_mem(&cg.code, REG_RBP, -8, abi_integer_argument_register(&proc_abi, 0), 8)
+			if has_non_scalar_reg_param {
+				emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+				emit_store_mem(&cg.code, REG_RBP, -8, REG_RAX, 8)
+			} else {
+				emit_store_mem(&cg.code, REG_RBP, -8, abi_integer_argument_register(&proc_abi, 0), 8)
+			}
 		}
 		for pi in 0 ..< pt.field_count {
 			lid := sym.first_local + pi
 			loc := p.locals[lid]
 			slot := first_param_slot + pi
 			sz := p.types[loc.type_id].size
+			by_value_agg := !is_scalar_type(p, loc.type_id) && abi_passes_shared_param_by_value(p, &proc_abi, loc.type_id)
 			if slot < reg_limit {
 				if is_scalar_type(p, loc.type_id) {
 					if checker.type_is_float(p, loc.type_id) {
-						flt_reg := abi_float_argument_register(&proc_abi, slot)
-						if sz == 4 do emit_movd_gpr_xmm(&cg.code, REG_RAX, flt_reg)
-						else do emit_movq_gpr_xmm(&cg.code, REG_RAX, flt_reg)
-						emit_store_local(cg, lid, REG_RAX)
+						if has_non_scalar_reg_param {
+							src_off := i32((reg_limit + slot) * 8)
+							xreg := local_xmm(cg, lid)
+							reg := local_reg(cg, lid)
+							if xreg != REG_NONE {
+								emit_movsf_load(&cg.code, xreg, REG_RSP, src_off, sz != 4)
+							} else if reg != REG_NONE {
+								emit_load_mem(&cg.code, reg, REG_RSP, src_off, sz, false)
+							} else {
+								emit_load_mem(&cg.code, REG_RAX, REG_RSP, src_off, sz, false)
+								emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
+							}
+						} else {
+							flt_reg := abi_float_argument_register(&proc_abi, slot)
+							if sz == 4 do emit_movd_gpr_xmm(&cg.code, REG_RAX, flt_reg)
+							else do emit_movq_gpr_xmm(&cg.code, REG_RAX, flt_reg)
+							emit_store_local(cg, lid, REG_RAX)
+						}
 					} else {
-						emit_store_local(cg, lid, abi_integer_argument_register(&proc_abi, slot))
+						if has_non_scalar_reg_param {
+							emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(slot * 8), sz, scalar_load_signed(p, loc.type_id))
+							emit_store_local(cg, lid, REG_RAX)
+						} else {
+							emit_store_local(cg, lid, abi_integer_argument_register(&proc_abi, slot))
+						}
+					}
+				} else if by_value_agg {
+					if sroa_local_kind(cg, lid) != .None {
+						emit_lea_mem(&cg.code, REG_RSI, REG_RSP, i32(slot * 8))
+						emit_sroa_load_range_from_ptr(cg, lid, 0, sz, REG_RSI)
+					} else {
+						emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(slot * 8), sz, false)
+						emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
 					}
 				} else {
-					emit_mov_rr(&cg.code, REG_RSI, abi_integer_argument_register(&proc_abi, slot))
+					emit_load_mem(&cg.code, REG_RSI, REG_RSP, i32(slot * 8), 8, false)
 					if sroa_local_kind(cg, lid) != .None {
 						emit_sroa_load_range_from_ptr(cg, lid, 0, sz, REG_RSI)
 					} else {
@@ -12663,6 +12726,14 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 						emit_load_mem(&cg.code, REG_RAX, REG_RBP, stack_off, sz, scalar_load_signed(p, loc.type_id))
 						emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
 					}
+				} else if by_value_agg {
+					if sroa_local_kind(cg, lid) != .None {
+						emit_lea_mem(&cg.code, REG_RSI, REG_RBP, stack_off)
+						emit_sroa_load_range_from_ptr(cg, lid, 0, sz, REG_RSI)
+					} else {
+						emit_load_mem(&cg.code, REG_RAX, REG_RBP, stack_off, sz, false)
+						emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
+					}
 				} else {
 					emit_load_mem(&cg.code, REG_RSI, REG_RBP, stack_off, 8, false)
 					if sroa_local_kind(cg, lid) != .None {
@@ -12673,6 +12744,15 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 					}
 				}
 			}
+		}
+		if spill_bytes > 0 {
+			emit_add_ri32(&cg.code, REG_RSP, i32(spill_bytes))
+		}
+		if pot_ret_in_reg {
+			emit_lea_mem(&cg.code, REG_RAX, REG_RBP, agg_ret_buf_off)
+			emit_store_mem(&cg.code, REG_RBP, -8, REG_RAX, 8)
+			emit_mov_ri64(&cg.code, REG_RAX, 0)
+			emit_store_mem(&cg.code, REG_RBP, agg_ret_buf_off, REG_RAX, 8)
 		}
 		// Zero-initialize any named return variables.
 		named_idx := pt.field_count
@@ -12710,11 +12790,11 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
 			emit_store_mem(&cg.code, REG_RBP, -8, REG_RAX, 8)
 		} else if sysv_ret_in_regs {
-			emit_lea_mem(&cg.code, REG_RAX, REG_RBP, sysv_ret_buf_off)
+			emit_lea_mem(&cg.code, REG_RAX, REG_RBP, agg_ret_buf_off)
 			emit_store_mem(&cg.code, REG_RBP, -8, REG_RAX, 8)
 			emit_mov_ri64(&cg.code, REG_RAX, 0)
-			emit_store_mem(&cg.code, REG_RBP, sysv_ret_buf_off, REG_RAX, 8)
-			emit_store_mem(&cg.code, REG_RBP, sysv_ret_buf_off + 8, REG_RAX, 8)
+			emit_store_mem(&cg.code, REG_RBP, agg_ret_buf_off, REG_RAX, 8)
+			emit_store_mem(&cg.code, REG_RBP, agg_ret_buf_off + 8, REG_RAX, 8)
 		}
 		int_idx := u32(1) if uses_sret else u32(0)
 		flt_idx := u32(0)
@@ -12838,6 +12918,11 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 		if uses_sret {
 			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
 			emit_store_mem(&cg.code, REG_RBP, -8, REG_RAX, 8)
+		} else if pot_ret_in_reg {
+			emit_lea_mem(&cg.code, REG_RAX, REG_RBP, agg_ret_buf_off)
+			emit_store_mem(&cg.code, REG_RBP, -8, REG_RAX, 8)
+			emit_mov_ri64(&cg.code, REG_RAX, 0)
+			emit_store_mem(&cg.code, REG_RBP, agg_ret_buf_off, REG_RAX, 8)
 		}
 		// Extract float register params first before any `movdqu` aggregate copy clobbers XMM0.
 		flt_idx := u32(0)
@@ -13016,7 +13101,7 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 		int_ret_idx := u32(0)
 		flt_ret_idx := u32(0)
 		for eb in u8(0) ..< ret_info.count {
-			eb_off := sysv_ret_buf_off + i32(eb) * 8
+			eb_off := agg_ret_buf_off + i32(eb) * 8
 			if ret_info.classes[eb] == .Sse {
 				flt_ret_reg := register_hardware_index(proc_abi.float_returns[flt_ret_idx])
 				flt_ret_idx += 1
@@ -13027,6 +13112,9 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 				emit_load_mem(&cg.code, int_ret_reg, REG_RBP, eb_off, 8, false)
 			}
 		}
+	} else if pot_ret_in_reg {
+		int_ret_reg := register_hardware_index(proc_abi.integer_returns[0])
+		emit_load_mem(&cg.code, int_ret_reg, REG_RBP, agg_ret_buf_off, type_size_safe(p, pt.return_type), false)
 	} else if !cg.is_entry_main && proc_abi.integer_return_count > 0 && proc_abi.indirect_return_in_return_register && abi_uses_indirect_return(p, &proc_abi, sym.type_id) {
 		int_ret_reg := register_hardware_index(proc_abi.integer_returns[0])
 		emit_load_mem(&cg.code, int_ret_reg, REG_RBP, -8, 8, false)
