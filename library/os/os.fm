@@ -191,6 +191,23 @@ resolve_file :: proc "contextless" (file: ^File) -> ^File {
 	return file
 }
 
+// Returns the underlying OS descriptor (Linux fd or Windows HANDLE) for file, or ~uintptr(0) if invalid/closed.
+fd :: proc "contextless" (file: ^File) -> uintptr {
+	resolved := resolve_file(file)
+	if resolved == nil || !resolved.open do return ~uintptr(0)
+	when USE_WINDOWS {
+		if resolved.handle != nil do return uintptr(resolved.handle)
+		if resolved.fd == 0 do return uintptr(windows.GetStdHandle(windows.STD_INPUT_HANDLE))
+		if resolved.fd == 1 do return uintptr(windows.GetStdHandle(windows.STD_OUTPUT_HANDLE))
+		if resolved.fd == 2 do return uintptr(windows.GetStdHandle(windows.STD_ERROR_HANDLE))
+		return ~uintptr(0)
+	} else when USE_LINUX {
+		return uintptr(i64(resolved.fd))
+	} else {
+		return ~uintptr(0)
+	}
+}
+
 // Handle representing a running or completed operating-system process.
 // The zero value is inactive.
 Process :: struct {
@@ -206,6 +223,9 @@ Process_State :: struct {
 	exit_code: int,  // process exit status code
 	success:   bool, // true when the process terminated normally
 }
+
+// Sentinel timeout requesting an unbounded wait in `process_wait`.
+TIMEOUT_INFINITE :: temporal.Duration(-1)
 
 // Portable operating-system error categories.
 Error :: enum i32 {
@@ -1331,6 +1351,11 @@ is_directory :: proc(path: string) -> bool {
 	}
 }
 
+// Reports whether path exists and refers to a directory.
+is_dir :: proc(path: string) -> bool {
+	return is_directory(path)
+}
+
 // Deletes the regular file at path. Returns false if removal fails.
 remove_file :: proc(path: string) -> bool {
 	if len(path) == 0 do return false
@@ -1350,7 +1375,7 @@ remove_file :: proc(path: string) -> bool {
 @(private)
 linux_errno_to_error :: proc "contextless" (code: i64) -> Error {
 	if code == 0 do return .None
-	if code == -2 do return .Not_Found
+	if code == -2 || code == -3 || code == -10 do return .Not_Found
 	if code == -13 || code == -1 do return .Permission_Denied
 	if code == linux.EEXIST do return .Already_Exists
 	if code == linux.EINVAL do return .Invalid_Argument
@@ -3494,5 +3519,121 @@ run_process_capture_with_options :: proc(arena: ^memory.Arena, executable: strin
 		}, true
 	} else {
 		return {}, false
+	}
+}
+
+// Immediately terminates child process p (SIGKILL on Linux, TerminateProcess on Windows).
+process_kill :: proc(p: Process) -> Error {
+	when USE_WINDOWS {
+		if !windows.handle_valid(p.handle) do return .Invalid_Argument
+		if !windows.process_terminate(p.handle, 1) do return .IO_Error
+		return .None
+	} else when USE_LINUX {
+		if p.pid <= 0 do return .Invalid_Argument
+		status := i64(intrinsics.syscall(linux.SYS_KILL, uintptr(i64(p.pid)), uintptr(i64(i32(linux.Signal.SIGKILL)))))
+		if status < 0 do return linux_errno_to_error(status)
+		return .None
+	} else {
+		_ = p
+		return .Unsupported
+	}
+}
+
+// Waits for child process p to exit, blocking indefinitely when timeout < 0,
+// polling once when timeout == 0, or waiting up to timeout when timeout > 0.
+// Returns `.Timeout` with `state.exited == false` if the process is still running when timeout elapses.
+process_wait :: proc(p: Process, timeout: temporal.Duration = -1) -> (state: Process_State, err: Error) {
+	when USE_WINDOWS {
+		if !windows.handle_valid(p.handle) do return {}, .Invalid_Argument
+		wait_ms := windows.INFINITE
+		if timeout >= 0 {
+			ms := i64(timeout) / 1_000_000
+			if ms >= i64(windows.INFINITE) {
+				wait_ms = windows.INFINITE - 1
+			} else if ms > 0 {
+				wait_ms = u32(ms)
+			} else {
+				wait_ms = 0
+			}
+		}
+		wait_status := windows.wait_single_object(p.handle, wait_ms)
+		if wait_status == windows.WAIT_TIMEOUT {
+			return Process_State{pid = int(p.pid), exited = false}, .Timeout
+		}
+		if wait_status != windows.WAIT_OBJECT_0 do return {}, .IO_Error
+		code, code_ok := windows.process_exit_code(p.handle)
+		if !code_ok do return {}, .IO_Error
+		return Process_State{
+			pid       = int(p.pid),
+			exited    = true,
+			exit_code = int(code),
+			success   = code == 0,
+		}, .None
+	} else when USE_LINUX {
+		if p.pid <= 0 do return {}, .Invalid_Argument
+		WNOHANG :: i32(1)
+		wait_status: i32 = 0
+		if timeout < 0 {
+			for {
+				waited := linux.process_wait(p.pid, &wait_status, 0)
+				if waited == linux.EINTR do continue
+				if waited < 0 do return {}, linux_errno_to_error(waited)
+				break
+			}
+			normal := (wait_status & 0x7F) == 0
+			code := linux_decode_wait_status(wait_status)
+			return Process_State{
+				pid       = int(p.pid),
+				exited    = true,
+				exit_code = code,
+				success   = normal && code == 0,
+			}, .None
+		}
+		if timeout == 0 {
+			for {
+				waited := linux.process_wait(p.pid, &wait_status, WNOHANG)
+				if waited == linux.EINTR do continue
+				if waited < 0 do return {}, linux_errno_to_error(waited)
+				if waited == 0 do return Process_State{pid = int(p.pid), exited = false}, .Timeout
+				break
+			}
+			normal := (wait_status & 0x7F) == 0
+			code := linux_decode_wait_status(wait_status)
+			return Process_State{
+				pid       = int(p.pid),
+				exited    = true,
+				exit_code = code,
+				success   = normal && code == 0,
+			}, .None
+		}
+		start_ns := linux.monotonic_nanoseconds()
+		limit_ns := i64(timeout)
+		for {
+			waited := linux.process_wait(p.pid, &wait_status, WNOHANG)
+			if waited == linux.EINTR do continue
+			if waited < 0 do return {}, linux_errno_to_error(waited)
+			if waited > 0 {
+				normal := (wait_status & 0x7F) == 0
+				code := linux_decode_wait_status(wait_status)
+				return Process_State{
+					pid       = int(p.pid),
+					exited    = true,
+					exit_code = code,
+					success   = normal && code == 0,
+				}, .None
+			}
+			now_ns := linux.monotonic_nanoseconds()
+			if start_ns < 0 || now_ns < 0 do return Process_State{pid = int(p.pid), exited = false}, .Timeout
+			elapsed := now_ns - start_ns
+			if elapsed >= limit_ns do return Process_State{pid = int(p.pid), exited = false}, .Timeout
+			remaining := limit_ns - elapsed
+			sleep_ns := remaining
+			if sleep_ns > 1_000_000 do sleep_ns = 1_000_000
+			_ = linux.sleep_nanoseconds(sleep_ns)
+		}
+	} else {
+		_ = p
+		_ = timeout
+		return {}, .Unsupported
 	}
 }
