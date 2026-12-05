@@ -1,0 +1,2163 @@
+# Formula Trusting-Trust Bootstrap Seed — Stage 3: Linux x86-64 fm0
+#
+# Usage: fm0 <input.fm> <output.hex2>
+#
+# Minimal native compiler for the Formula-0 subset, written in m0 macro assembly
+# (expanded by Stage 2 `m0` using `common/x86_64.def`, linked by Stage 1 `hex2`).
+# Emits symbolic `hex2` targeting static W^X Linux x86-64 ELF64 executables.
+#
+# Supported Formula-0 language surface:
+#   - `module <name>`, `//` line comments, `/* ... */` block comments
+#   - Top-level constants: `NAME :: 123` (decimal, 0x hex, 'c' char, negative)
+#   - Top-level procedures: `name :: proc(a: T, b: T) -> T { ... }` (up to 6 args)
+#   - Locals & assignment: `x := expr`, `x: T = expr`, `x = expr`
+#   - Control flow: `if / else if / else`, `for cond { ... }`, `for { ... }`,
+#                   `break`, `continue`, `return [expr]`
+#   - Expressions: integer/char/bool/nil/string literals (with escapes),
+#                  unary `- ! ~`, binary `* / % + - << >> < <= > >= == != & ^ |`,
+#                  short-circuit `&& ||`, procedure calls (recursive & forward),
+#                  builtin intrinsics `load8`, `store8`, `load64`, `store64`, `syscall`
+#
+# Memory layout (16 MiB RW arena via mmap, r12 = arena, r14 = arena + 0x800000):
+#   arena + 0x000000 : input .fm buffer (4 MiB)
+#   arena + 0x400000 : output .hex2 buffer (4 MiB)
+#   arena + 0x800000 : state struct (r14 + 0x00..0x6F)
+#   arena + 0x810000 : constants table (4096 x 24B: ptr, len, val)
+#   arena + 0x840000 : locals table    (256  x 24B: ptr, len, neg_rbp_off)
+#   arena + 0x850000 : string dir      (4096 x 16B: data_off, byte_len)
+#   arena + 0x860000 : string pool     (512 KiB decoded string bytes)
+#   arena + 0x8E0000 : loop stack      (64   x 16B: cont_lbl, break_lbl)
+
+# Local state access macros (r14 = arena + 0x800000)
+DEFINE LOAD_RAX_ST          49 8B 46
+DEFINE STORE_ST_RAX         49 89 46
+DEFINE LOAD_RCX_ST          49 8B 4E
+DEFINE STORE_ST_RCX         49 89 4E
+DEFINE LOAD_RDX_ST          49 8B 56
+DEFINE STORE_ST_RDX         49 89 56
+DEFINE LOAD_RBX_ST          49 8B 5E
+DEFINE STORE_ST_RBX         49 89 5E
+DEFINE LOAD_RSI_ST          49 8B 76
+DEFINE STORE_ST_RSI         49 89 76
+DEFINE LOAD_RDI_ST          49 8B 7E
+DEFINE STORE_ST_RDI         49 89 7E
+
+# State field offsets (hex byte):
+#   00 = in_cur       08 = in_end       10 = out_pos      18 = tok_kind
+#   20 = tok_ptr      28 = tok_len      30 = tok_val      38 = label_seq
+#   40 = const_count  48 = local_count  50 = str_count    58 = loop_depth
+#   60 = proc_end_lbl 68 = str_data_pos
+
+=00400000
+:elf_start
+# ============================================================================
+# ELF64 Header + W^X Program Headers (PT_LOAD R+X, PT_GNU_STACK R+W)
+# ============================================================================
+7F 45 4C 46 02 01 01 00
+00 00 00 00 00 00 00 00
+02 00 3E 00 01 00 00 00
+@entry
+40 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00
+00 00 00 00
+40 00 38 00 02 00
+00 00 00 00 00 00
+
+# PT_LOAD (R+X, 0x4000 = 16 KiB)
+01 00 00 00 05 00 00 00
+00 00 00 00 00 00 00 00
+@elf_start @elf_start
+00 40 00 00 00 00 00 00
+00 40 00 00 00 00 00 00
+00 10 00 00 00 00 00 00
+
+# PT_GNU_STACK (R+W, NX stack)
+51 E5 74 64 06 00 00 00
+00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00
+10 00 00 00 00 00 00 00
+
+# ============================================================================
+# _start: CLI, mmap arena, read input, compile, write output
+# ============================================================================
+:entry
+CMP_QWORD_RSP_IMM8 03
+JL %fatal_io
+
+# arena = mmap(0, 16 MiB, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANON=0x22, -1, 0)
+XOR_EDI_EDI
+MOV_ESI_IMM32 00 00 00 01
+MOV_EDX_IMM32 03 00 00 00
+MOV_R10D_IMM32 22 00 00 00
+MOV_R8_IMM32S FF FF FF FF
+XOR_R9D_R9D
+MOV_EAX_IMM32 09 00 00 00
+SYSCALL
+CMP_RAX_IMM32 01 F0 FF FF
+JAE %fatal_io
+MOV_R12_RAX
+# r14 = arena + 0x800000 (state base)
+4D 8D B4 24 00 00 80 00       # lea r14, [r12 + 0x800000]
+
+# Open argv[1] (input .fm)
+MOV_RDI_QWORD_RSP_D8 10
+XOR_ESI_ESI
+XOR_EDX_EDX
+MOV_EAX_IMM32 02 00 00 00
+SYSCALL
+TEST_RAX_RAX
+JS %fatal_io
+MOV_RBX_RAX
+
+# Read entire input into arena + 0 (r13 = in_len)
+XOR_R13D_R13D
+:in_read_loop
+MOV_EDX_IMM32 FF FF 3F 00
+SUB_RDX_R13
+JLE8 !in_read_done
+XOR_EAX_EAX
+MOV_RDI_RBX
+4B 8D 34 2C                   # lea rsi, [r12 + r13]
+SYSCALL
+TEST_RAX_RAX
+JS %fatal_io
+JE8 !in_read_done
+ADD_R13_RAX
+JMP8 !in_read_loop
+:in_read_done
+MOV_EAX_IMM32 03 00 00 00
+MOV_RDI_RBX
+SYSCALL
+
+# Init state: in_cur = r12, in_end = r12 + r13
+MOV_RAX_R12
+STORE_ST_RAX 00
+4B 8D 04 2C                   # lea rax, [r12 + r13]
+STORE_ST_RAX 08
+
+# Run compiler!
+CALL %compile_program
+
+# Open argv[2] (output .hex2): O_WRONLY|O_CREAT|O_TRUNC=0x241, 0644=0x1A4
+MOV_RDI_QWORD_RSP_D8 18
+MOV_ESI_IMM32 41 02 00 00
+MOV_EDX_IMM32 A4 01 00 00
+MOV_EAX_IMM32 02 00 00 00
+SYSCALL
+TEST_RAX_RAX
+JS %fatal_io
+MOV_RBX_RAX
+
+# Write out_pos bytes from arena + 0x400000
+LOAD_RAX_ST 10
+MOV_R13_RAX                   # r13 = out_pos
+XOR_R15D_R15D
+:out_write_loop
+4D 39 EF                      # cmp r15, r13
+JAE8 !out_write_done
+MOV_EAX_IMM32 01 00 00 00
+MOV_RDI_RBX
+49 8D B4 24 00 00 40 00       # lea rsi, [r12 + 0x400000]
+ADD_RSI_R15
+MOV_RDX_R13
+SUB_RDX_R15
+SYSCALL
+TEST_RAX_RAX
+JLE %fatal_io
+ADD_R15_RAX
+JMP8 !out_write_loop
+:out_write_done
+MOV_EAX_IMM32 03 00 00 00
+MOV_RDI_RBX
+SYSCALL
+XOR_EDI_EDI
+:exit_now
+MOV_EAX_IMM32 3C 00 00 00
+SYSCALL
+
+:fatal_io
+MOV_EDI_IMM32 01 00 00 00
+JMP8 !exit_now
+
+:fatal_syntax
+MOV_EDI_IMM32 02 00 00 00
+JMP8 !exit_now
+
+:fatal_undef
+MOV_EDI_IMM32 03 00 00 00
+JMP8 !exit_now
+
+# ============================================================================
+# Output Emitters (write to arena + 0x400000 + out_pos)
+# ============================================================================
+# emit_ch(al): appends 1 byte, preserves rcx, rdx, rsi, rdi, rbx, rbp
+:emit_ch
+PUSH_RDX
+LOAD_RDX_ST 10
+41 88 84 14 00 00 40 00       # mov byte ptr [r12 + rdx + 0x400000], al
+INC_RDX
+STORE_ST_RDX 10
+POP_RDX
+RET
+
+# emit_cstr(rdi=NUL-terminated string)
+:emit_cstr
+PUSH_RAX
+PUSH_RDI
+:ecs_loop
+MOVZX_EAX_BYTE_RDI
+TEST_AL_AL
+JE8 !ecs_done
+CALL %emit_ch
+INC_RDI
+JMP8 !ecs_loop
+:ecs_done
+POP_RDI
+POP_RAX
+RET
+
+# emit_bytes(rdi=ptr, rcx=len)
+:emit_bytes
+PUSH_RAX
+PUSH_RCX
+PUSH_RDI
+:eb_loop
+TEST_ECX_ECX
+JE8 !eb_done
+MOVZX_EAX_BYTE_RDI
+CALL %emit_ch
+INC_RDI
+DEC_RCX
+JMP8 !eb_loop
+:eb_done
+POP_RDI
+POP_RCX
+POP_RAX
+RET
+
+# emit_hex_nibble(al in 0..15)
+:emit_hex_nibble
+AND_RAX_IMM8 0F
+CMP_AL_IMM8 09
+JBE8 !ehn_dig
+ADD_RAX_IMM8 37               # 'A' - 10 = 0x37
+JMP8 !ehn_put
+:ehn_dig
+ADD_RAX_IMM8 30               # '0'
+:ehn_put
+CALL %emit_ch
+RET
+
+# emit_hex8(al): emits "XX "
+:emit_hex8
+PUSH_RAX
+PUSH_RCX
+MOV_RCX_RAX
+SHR_RAX_IMM8 04
+CALL %emit_hex_nibble
+MOV_RAX_RCX
+CALL %emit_hex_nibble
+MOV_EAX_IMM32 20 00 00 00
+CALL %emit_ch
+POP_RCX
+POP_RAX
+RET
+
+# emit_hex32(eax): emits 4 LE hex bytes
+:emit_hex32
+PUSH_RAX
+PUSH_RCX
+MOV_ECX_IMM32 04 00 00 00
+:eh32_loop
+CALL %emit_hex8
+SHR_RAX_IMM8 08
+DEC_RCX
+JNE8 !eh32_loop
+POP_RCX
+POP_RAX
+RET
+
+# emit_hex64(rax): emits 8 LE hex bytes
+:emit_hex64
+PUSH_RAX
+PUSH_RCX
+MOV_ECX_IMM32 08 00 00 00
+:eh64_loop
+CALL %emit_hex8
+SHR_RAX_IMM8 08
+DEC_RCX
+JNE8 !eh64_loop
+POP_RCX
+POP_RAX
+RET
+
+# emit_dec(rax=u64): emits decimal digits
+:emit_dec
+PUSH_RAX
+PUSH_RCX
+PUSH_RDX
+PUSH_RBX
+XOR_EBX_EBX                   # digit count
+MOV_ECX_IMM32 0A 00 00 00
+:ed_div
+XOR_EDX_EDX
+48 F7 F1                      # div rcx (unsigned rax / 10 -> rax=q, rdx=r)
+ADD_RDX_IMM8 30
+PUSH_RDX
+INC_RBX
+TEST_RAX_RAX
+JNE8 !ed_div
+:ed_out
+POP_RAX
+CALL %emit_ch
+DEC_RBX
+JNE8 !ed_out
+POP_RBX
+POP_RDX
+POP_RCX
+POP_RAX
+RET
+
+# new_label() -> rax (1, 2, 3, ...)
+:new_label
+LOAD_RAX_ST 38
+INC_RAX
+STORE_ST_RAX 38
+RET
+
+# emit_lbl_def(rax=id): emits "\n:L<id>\n"
+:emit_lbl_def
+PUSH_RAX
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+MOV_EAX_IMM32 3A 00 00 00
+CALL %emit_ch
+MOV_EAX_IMM32 4C 00 00 00
+CALL %emit_ch
+POP_RAX
+CALL %emit_dec
+PUSH_RAX
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+POP_RAX
+RET
+
+# emit_lbl_ref(rax=id): emits "%L<id> "
+:emit_lbl_ref
+PUSH_RAX
+MOV_EAX_IMM32 25 00 00 00
+CALL %emit_ch
+MOV_EAX_IMM32 4C 00 00 00
+CALL %emit_ch
+POP_RAX
+CALL %emit_dec
+PUSH_RAX
+MOV_EAX_IMM32 20 00 00 00
+CALL %emit_ch
+POP_RAX
+RET
+
+# ============================================================================
+# String Comparison & Table Lookups
+# ============================================================================
+# tok_is(rdi=cstr) -> eax=1 if current token (tok_ptr, tok_len) equals cstr, else 0
+:tok_is
+PUSH_RCX
+PUSH_RDX
+PUSH_RSI
+PUSH_RDI
+LOAD_RSI_ST 20                # tok_ptr
+LOAD_RCX_ST 28                # tok_len
+XOR_EDX_EDX
+:ti_loop
+CMP_RDX_RCX
+JAE8 !ti_end_tok
+0F B6 04 17                   # movzx eax, byte ptr [rdi + rdx]
+TEST_AL_AL
+JE8 !ti_no
+3A 04 16                      # cmp al, byte ptr [rsi + rdx]
+JNE8 !ti_no
+INC_RDX
+JMP8 !ti_loop
+:ti_end_tok
+0F B6 04 17                   # movzx eax, byte ptr [rdi + rdx]
+TEST_AL_AL
+JNE8 !ti_no
+MOV_EAX_IMM32 01 00 00 00
+JMP8 !ti_ret
+:ti_no
+XOR_EAX_EAX
+:ti_ret
+POP_RDI
+POP_RSI
+POP_RDX
+POP_RCX
+RET
+
+# span_eq(rdi=p1, rsi=p2, rcx=len) -> eax=1 if equal else 0
+:span_eq
+PUSH_RDX
+XOR_EDX_EDX
+:se_loop
+CMP_RDX_RCX
+JAE8 !se_yes
+0F B6 04 17                   # movzx eax, byte ptr [rdi + rdx]
+3A 04 16                      # cmp al, byte ptr [rsi + rdx]
+JNE8 !se_no
+INC_RDX
+JMP8 !se_loop
+:se_yes
+MOV_EAX_IMM32 01 00 00 00
+POP_RDX
+RET
+:se_no
+XOR_EAX_EAX
+POP_RDX
+RET
+
+# local_find(rdi=ptr, rcx=len) -> rax=neg_rbp_offset (8,16,...) or 0 if not found
+:local_find
+PUSH_RBX
+PUSH_RDX
+PUSH_RSI
+LOAD_RBX_ST 48                # local_count
+49 8D 94 24 00 00 84 00       # lea rdx, [r12 + 0x840000]
+:lf_loop
+48 85 DB                      # test rbx, rbx
+JE8 !lf_not_found
+48 39 4A 08                   # cmp [rdx + 8], rcx
+JNE8 !lf_next
+48 8B 32                      # mov rsi, [rdx + 0]
+CALL %span_eq
+TEST_EAX_EAX
+JNE8 !lf_hit
+:lf_next
+ADD_RDX_IMM8 18               # +24 bytes
+DEC_RBX
+JMP8 !lf_loop
+:lf_hit
+48 8B 42 10                   # mov rax, [rdx + 16] (neg_rbp_off)
+POP_RSI
+POP_RDX
+POP_RBX
+RET
+:lf_not_found
+XOR_EAX_EAX
+POP_RSI
+POP_RDX
+POP_RBX
+RET
+
+# local_add(rdi=ptr, rcx=len) -> rax=neg_rbp_offset (8, 16, ...)
+:local_add
+PUSH_RDX
+LOAD_RAX_ST 48                # local_count
+48 6B D0 18                   # imul rdx, rax, 24
+49 8D 94 14 00 00 84 00       # lea rdx, [r12 + rdx + 0x840000]
+48 89 3A                      # mov [rdx + 0], rdi
+48 89 4A 08                   # mov [rdx + 8], rcx
+INC_RAX
+STORE_ST_RAX 48               # local_count++
+SHL_RAX_IMM8 03               # rax = (index+1) * 8
+48 89 42 10                   # mov [rdx + 16], rax
+POP_RDX
+RET
+
+# const_find(rdi=ptr, rcx=len) -> eax=1 found (rdx=val), else eax=0
+:const_find
+PUSH_RBX
+PUSH_RSI
+PUSH_R8
+LOAD_RBX_ST 40                # const_count
+4D 8D 84 24 00 00 81 00       # lea r8, [r12 + 0x810000]
+:cf_loop
+48 85 DB                      # test rbx, rbx
+JE8 !cf_not_found
+49 39 48 08                   # cmp [r8 + 8], rcx
+JNE8 !cf_next
+49 8B 30                      # mov rsi, [r8 + 0]
+CALL %span_eq
+TEST_EAX_EAX
+JNE8 !cf_hit
+:cf_next
+49 83 C0 18                   # add r8, 24
+DEC_RBX
+JMP8 !cf_loop
+:cf_hit
+49 8B 50 10                   # mov rdx, [r8 + 16]
+MOV_EAX_IMM32 01 00 00 00
+POP_R8
+POP_RSI
+POP_RBX
+RET
+:cf_not_found
+XOR_EAX_EAX
+POP_R8
+POP_RSI
+POP_RBX
+RET
+
+# const_add(rdi=ptr, rcx=len, rdx=val)
+:const_add
+PUSH_RAX
+PUSH_R8
+LOAD_RAX_ST 40                # const_count
+4C 6B C0 18                   # imul r8, rax, 24
+4F 8D 84 04 00 00 81 00       # lea r8, [r12 + r8 + 0x810000]
+49 89 38                      # mov [r8 + 0], rdi
+49 89 48 08                   # mov [r8 + 8], rcx
+49 89 50 10                   # mov [r8 + 16], rdx
+INC_RAX
+STORE_ST_RAX 40
+POP_R8
+POP_RAX
+RET
+
+# ============================================================================
+# Lexer: next_tok() -> updates tok_kind, tok_ptr, tok_len, tok_val
+# ============================================================================
+:next_tok
+PUSH_RBX
+PUSH_RCX
+PUSH_RDX
+PUSH_RSI
+PUSH_RDI
+LOAD_RSI_ST 00                # in_cur
+LOAD_RDX_ST 08                # in_end
+
+:lex_skip
+48 39 D6                      # cmp rsi, rdx
+JAE %lex_eof
+MOVZX_EAX_BYTE_RSI
+CMP_AL_IMM8 20
+JA8 !lex_not_ws
+INC_RSI
+JMP8 !lex_skip
+
+:lex_not_ws
+# Comments: '//' or '/*'
+CMP_AL_IMM8 2F                # '/'
+JNE %lex_not_cmt
+48 8D 4E 01                   # lea rcx, [rsi + 1]
+48 39 D1                      # cmp rcx, rdx
+JAE %lex_not_cmt
+0F B6 01                      # movzx eax, byte ptr [rcx]
+CMP_AL_IMM8 2F                # '//'
+JNE8 !lex_chk_blk
+ADD_RSI_IMM8 02
+:lex_line_cmt
+48 39 D6                      # cmp rsi, rdx
+JAE %lex_eof
+MOVZX_EAX_BYTE_RSI
+INC_RSI
+CMP_AL_IMM8 0A
+JNE8 !lex_line_cmt
+JMP %lex_skip
+
+:lex_chk_blk
+CMP_AL_IMM8 2A                # '/*'
+JNE %lex_not_cmt
+ADD_RSI_IMM8 02
+:lex_blk_cmt
+48 39 D6
+JAE %lex_eof
+MOVZX_EAX_BYTE_RSI
+INC_RSI
+CMP_AL_IMM8 2A                # '*'
+JNE8 !lex_blk_cmt
+48 39 D6
+JAE %lex_eof
+80 3E 2F                      # cmp byte ptr [rsi], '/'
+JNE8 !lex_blk_cmt
+INC_RSI
+JMP %lex_skip
+
+:lex_not_cmt
+MOVZX_EAX_BYTE_RSI
+STORE_ST_RSI 20               # tok_ptr = rsi
+
+# Identifier: [A-Za-z_]
+CALL %is_ident_start
+TEST_EAX_EAX
+JE8 !lex_chk_num
+MOV_RDI_RSI
+:lex_id_loop
+INC_RSI
+48 39 D6
+JAE8 !lex_id_done
+MOVZX_EAX_BYTE_RSI
+CALL %is_ident_cont
+TEST_EAX_EAX
+JNE8 !lex_id_loop
+:lex_id_done
+MOV_RCX_RSI
+SUB_RCX_RDI
+STORE_ST_RCX 28               # tok_len
+MOV_EAX_IMM32 01 00 00 00     # TK_IDENT = 1
+JMP %lex_ret
+
+:lex_chk_num
+MOVZX_EAX_BYTE_RSI
+CMP_AL_IMM8 30                # '0'
+JB %lex_chk_char
+CMP_AL_IMM8 39                # '9'
+JA %lex_chk_char
+# Check 0x / 0X hex
+XOR_EBX_EBX                   # value = 0
+CMP_AL_IMM8 30
+JNE8 !lex_dec_loop
+48 8D 4E 01
+48 39 D1
+JAE8 !lex_dec_loop
+0F B6 01
+OR_AL_IMM8 20
+CMP_AL_IMM8 78                # 'x'
+JNE8 !lex_dec_loop
+ADD_RSI_IMM8 02
+:lex_hex_loop
+48 39 D6
+JAE8 !lex_num_done
+MOVZX_EAX_BYTE_RSI
+CMP_AL_IMM8 5F                # '_' separator
+JNE8 !lex_hex_d
+INC_RSI
+JMP8 !lex_hex_loop
+:lex_hex_d
+CALL %hex_digit_val
+TEST_EAX_EAX
+JS8 !lex_num_done
+48 C1 E3 04                   # shl rbx, 4
+48 09 C3                      # or rbx, rax
+INC_RSI
+JMP8 !lex_hex_loop
+
+:lex_dec_loop
+48 39 D6
+JAE8 !lex_num_done
+MOVZX_EAX_BYTE_RSI
+CMP_AL_IMM8 5F                # '_'
+JNE8 !lex_dec_d
+INC_RSI
+JMP8 !lex_dec_loop
+:lex_dec_d
+CMP_AL_IMM8 30
+JB8 !lex_num_done
+CMP_AL_IMM8 39
+JA8 !lex_num_done
+SUB_RAX_IMM8 30
+48 6B DB 0A                   # imul rbx, rbx, 10
+ADD_RBX_RAX
+INC_RSI
+JMP8 !lex_dec_loop
+
+:lex_num_done
+MOV_RAX_RBX
+STORE_ST_RAX 30               # tok_val
+MOV_EAX_IMM32 02 00 00 00     # TK_INT = 2
+JMP %lex_ret
+
+:lex_chk_char
+# Character literal 'c' or '\n' etc.
+CMP_AL_IMM8 27                # '\''
+JNE8 !lex_chk_str
+INC_RSI
+48 39 D6
+JAE %fatal_syntax
+CALL %read_escaped_ch         # al = decoded byte, advances rsi
+STORE_ST_RAX 30               # tok_val
+48 39 D6
+JAE %fatal_syntax
+80 3E 27                      # expect closing '\''
+JNE %fatal_syntax
+INC_RSI
+MOV_EAX_IMM32 02 00 00 00     # TK_INT = 2
+JMP %lex_ret
+
+:lex_chk_str
+# String literal "..." -> decode immediately into string pool, tok_val = str_id!
+CMP_AL_IMM8 22                # '"'
+JNE %lex_punct
+INC_RSI
+LOAD_RBX_ST 68                # rbx = str_data_pos (start offset in pool)
+PUSH_RBX                      # save start offset
+:lex_str_loop
+48 39 D6
+JAE %fatal_syntax
+MOVZX_EAX_BYTE_RSI
+CMP_AL_IMM8 22                # '"'
+JE8 !lex_str_end
+CALL %read_escaped_ch         # al = byte, advances rsi
+41 88 84 1C 00 00 86 00       # mov [r12 + rbx + 0x860000], al
+INC_RBX
+JMP8 !lex_str_loop
+:lex_str_end
+INC_RSI                       # consume closing '"'
+# Append NUL byte to pool
+41 C6 84 1C 00 00 86 00 00    # mov byte ptr [r12 + rbx + 0x860000], 0
+POP_RDI                       # rdi = start_off
+MOV_RCX_RBX
+SUB_RCX_RDI                   # rcx = byte_len (without NUL)
+INC_RBX                       # include NUL in pool advance
+STORE_ST_RBX 68               # update str_data_pos
+# Record in string directory at r12 + 0x850000 + str_id * 16
+LOAD_RAX_ST 50                # rax = str_id
+MOV_RBX_RAX
+48 C1 E3 04                   # shl rbx, 4
+49 89 BC 1C 00 00 85 00       # mov [r12 + rbx + 0x850000], rdi (data_off)
+49 89 8C 1C 08 00 85 00       # mov [r12 + rbx + 0x850008], rcx (byte_len)
+STORE_ST_RAX 30               # tok_val = str_id
+INC_RAX
+STORE_ST_RAX 50               # str_count++
+MOV_EAX_IMM32 03 00 00 00     # TK_STR = 3
+JMP %lex_ret
+
+:lex_punct
+# Single or 2-character punctuation token
+MOVZX_EAX_BYTE_RSI
+INC_RSI
+48 39 D6
+JAE %lex_ret                  # EOF right after 1st char
+MOVZX_ECX_BYTE_RSI            # cl = peek next char
+
+# Check 2-char pairs: :: := -> == != <= >= && || << >> (0x10..0x1A, positive imm8!)
+CMP_AL_IMM8 3A                # ':'
+JNE8 !lp_dash
+CMP_CL_IMM8 3A                # '::' -> 0x10
+JNE8 !lp_coleq
+INC_RSI
+MOV_EAX_IMM32 10 00 00 00
+JMP %lex_ret
+:lp_coleq
+CMP_CL_IMM8 3D                # ':=' -> 0x11
+JNE %lex_ret
+INC_RSI
+MOV_EAX_IMM32 11 00 00 00
+JMP %lex_ret
+
+:lp_dash
+CMP_AL_IMM8 2D                # '-'
+JNE8 !lp_eq
+CMP_CL_IMM8 3E                # '->' -> 0x12
+JNE %lex_ret
+INC_RSI
+MOV_EAX_IMM32 12 00 00 00
+JMP %lex_ret
+
+:lp_eq
+CMP_AL_IMM8 3D                # '='
+JNE8 !lp_bang
+CMP_CL_IMM8 3D                # '==' -> 0x13
+JNE %lex_ret
+INC_RSI
+MOV_EAX_IMM32 13 00 00 00
+JMP %lex_ret
+
+:lp_bang
+CMP_AL_IMM8 21                # '!'
+JNE8 !lp_lt
+CMP_CL_IMM8 3D                # '!=' -> 0x14
+JNE %lex_ret
+INC_RSI
+MOV_EAX_IMM32 14 00 00 00
+JMP %lex_ret
+
+:lp_lt
+CMP_AL_IMM8 3C                # '<'
+JNE8 !lp_gt
+CMP_CL_IMM8 3D                # '<=' -> 0x15
+JNE8 !lp_shl
+INC_RSI
+MOV_EAX_IMM32 15 00 00 00
+JMP %lex_ret
+:lp_shl
+CMP_CL_IMM8 3C                # '<<' -> 0x19
+JNE %lex_ret
+INC_RSI
+MOV_EAX_IMM32 19 00 00 00
+JMP %lex_ret
+
+:lp_gt
+CMP_AL_IMM8 3E                # '>'
+JNE8 !lp_amp
+CMP_CL_IMM8 3D                # '>=' -> 0x16
+JNE8 !lp_shr
+INC_RSI
+MOV_EAX_IMM32 16 00 00 00
+JMP %lex_ret
+:lp_shr
+CMP_CL_IMM8 3E                # '>>' -> 0x1A
+JNE %lex_ret
+INC_RSI
+MOV_EAX_IMM32 1A 00 00 00
+JMP %lex_ret
+
+:lp_amp
+CMP_AL_IMM8 26                # '&'
+JNE8 !lp_bar
+CMP_CL_IMM8 26                # '&&' -> 0x17
+JNE %lex_ret
+INC_RSI
+MOV_EAX_IMM32 17 00 00 00
+JMP %lex_ret
+
+:lp_bar
+CMP_AL_IMM8 7C                # '|'
+JNE %lex_ret
+CMP_CL_IMM8 7C                # '||' -> 0x18
+JNE %lex_ret
+INC_RSI
+MOV_EAX_IMM32 18 00 00 00
+JMP %lex_ret
+
+:lex_eof
+XOR_EAX_EAX
+:lex_ret
+STORE_ST_RSI 00               # update in_cur
+STORE_ST_RAX 18               # update tok_kind
+POP_RDI
+POP_RSI
+POP_RDX
+POP_RCX
+POP_RBX
+RET
+
+# read_escaped_ch(rsi, rdx=in_end) -> al=byte, advances rsi
+:read_escaped_ch
+MOVZX_EAX_BYTE_RSI
+INC_RSI
+CMP_AL_IMM8 5C                # '\\'
+JNE8 !rec_ret
+48 39 D6
+JAE %fatal_syntax
+MOVZX_EAX_BYTE_RSI
+INC_RSI
+CMP_AL_IMM8 6E                # 'n'
+JNE8 !rec_r
+MOV_EAX_IMM32 0A 00 00 00
+RET
+:rec_r
+CMP_AL_IMM8 72                # 'r'
+JNE8 !rec_t
+MOV_EAX_IMM32 0D 00 00 00
+RET
+:rec_t
+CMP_AL_IMM8 74                # 't'
+JNE8 !rec_0
+MOV_EAX_IMM32 09 00 00 00
+RET
+:rec_0
+CMP_AL_IMM8 30                # '0'
+JNE8 !rec_ret
+XOR_EAX_EAX
+:rec_ret
+RET
+
+:is_ident_start
+CMP_AL_IMM8 5F                # '_'
+JE8 !ii_yes
+OR_AL_IMM8 20
+CMP_AL_IMM8 61                # 'a'
+JB8 !ii_no
+CMP_AL_IMM8 7A                # 'z'
+JA8 !ii_no
+:ii_yes
+MOV_EAX_IMM32 01 00 00 00
+RET
+:ii_no
+XOR_EAX_EAX
+RET
+
+:is_ident_cont
+CMP_AL_IMM8 30
+JB8 !is_ident_start
+CMP_AL_IMM8 39
+JBE8 !ii_yes
+JMP8 !is_ident_start
+
+:hex_digit_val
+MOV_RCX_RAX
+SUB_RCX_IMM8 30
+CMP_RCX_IMM8 09
+JBE8 !hdv_ok
+OR_AL_IMM8 20
+SUB_RAX_IMM8 61
+CMP_AL_IMM8 05
+JA8 !hdv_bad
+ADD_RAX_IMM8 0A
+RET
+:hdv_ok
+MOV_RAX_RCX
+RET
+:hdv_bad
+48 C7 C0 FF FF FF FF          # mov rax, -1
+RET
+
+# expect(edi=tok_kind): checks tok_kind == edi, then advances next_tok
+:expect
+LOAD_RAX_ST 18
+48 39 F8                      # cmp rax, rdi
+JNE %fatal_syntax
+JMP %next_tok
+
+# ============================================================================
+# Type Skipper: skips Formula type syntax (`i64`, `^u8`, `[^]u8`, `[]u8`, etc.)
+# ============================================================================
+:skip_type
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 5E               # '^'
+JNE8 !st_brk
+CALL %next_tok
+JMP8 !skip_type
+:st_brk
+CMP_RAX_IMM8 5B               # '['
+JNE8 !st_id
+CALL %next_tok
+:st_brk_loop
+LOAD_RAX_ST 18
+TEST_RAX_RAX
+JE %fatal_syntax
+CMP_RAX_IMM8 5D               # ']'
+JE8 !st_brk_end
+CALL %next_tok
+JMP8 !st_brk_loop
+:st_brk_end
+CALL %next_tok
+JMP8 !skip_type
+:st_id
+CMP_RAX_IMM8 01               # TK_IDENT
+JNE %fatal_syntax
+JMP %next_tok
+
+# ============================================================================
+# Top-Level Program Compiler
+# ============================================================================
+:compile_program
+# Emit ELF64 + _start preamble into output .hex2
+LEA_RDI_RIP %str_elf_preamble
+CALL %emit_cstr
+
+# Prime lexer
+CALL %next_tok
+
+# Optional `module <name>`
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 01
+JNE8 !top_loop
+LEA_RDI_RIP %kw_module
+CALL %tok_is
+TEST_EAX_EAX
+JE8 !top_loop
+CALL %next_tok                # consume 'module'
+MOV_EDI_IMM32 01 00 00 00
+CALL %expect                  # consume module name
+
+:top_loop
+LOAD_RAX_ST 18
+TEST_RAX_RAX                  # TK_EOF?
+JE %top_done
+CMP_RAX_IMM8 3B               # stray ';'
+JNE8 !top_decl
+CALL %next_tok
+JMP8 !top_loop
+
+:top_decl
+CMP_RAX_IMM8 01               # expect identifier
+JNE %fatal_syntax
+# Save decl name (ptr, len)
+LOAD_RAX_ST 20
+PUSH_RAX
+LOAD_RAX_ST 28
+PUSH_RAX
+CALL %next_tok
+MOV_EDI_IMM32 10 00 00 00     # expect '::'
+CALL %expect
+
+# Check if 'proc'
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 01
+JNE8 !top_const
+LEA_RDI_RIP %kw_proc
+CALL %tok_is
+TEST_EAX_EAX
+JNE %top_proc
+
+:top_const
+# Top-level constant: NAME :: [-]INT
+XOR_EBX_EBX                   # neg flag = 0
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 2D               # '-'
+JNE8 !tc_val
+MOV_EBX_IMM32 01 00 00 00
+CALL %next_tok
+:tc_val
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 02               # TK_INT
+JNE %fatal_syntax
+LOAD_RDX_ST 30                # tok_val
+48 85 DB                      # test rbx, rbx
+JE8 !tc_pos
+48 F7 DA                      # neg rdx
+:tc_pos
+POP_RCX                       # len
+POP_RDI                       # ptr
+CALL %const_add
+CALL %next_tok
+JMP %top_loop
+
+:top_proc
+CALL %next_tok                # consume 'proc'
+# Reset per-procedure locals table
+XOR_EAX_EAX
+STORE_ST_RAX 48               # local_count = 0
+
+# Emit `:fn_<name>\n`
+LEA_RDI_RIP %str_fn_lbl
+CALL %emit_cstr
+POP_RCX                       # name len
+POP_RDI                       # name ptr
+CALL %emit_bytes
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+
+# Parse parameter list `(a: T, b: T, ...)`
+MOV_EDI_IMM32 28 00 00 00     # '('
+CALL %expect
+XOR_EBX_EBX                   # param_count = 0
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 29               # ')'
+JE8 !params_done
+:param_loop
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 01               # TK_IDENT
+JNE %fatal_syntax
+LOAD_RDI_ST 20
+LOAD_RCX_ST 28
+CALL %local_add               # adds param to locals[param_count]
+INC_RBX
+CALL %next_tok
+MOV_EDI_IMM32 3A 00 00 00     # ':'
+CALL %expect
+CALL %skip_type
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 2C               # ','
+JNE8 !params_done
+CALL %next_tok
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 29               # trailing comma before ')'
+JNE8 !param_loop
+:params_done
+MOV_EDI_IMM32 29 00 00 00     # ')'
+CALL %expect
+
+# Optional return type `-> T`
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 12               # '->'
+JNE8 !proc_prologue
+CALL %next_tok
+CALL %skip_type
+
+:proc_prologue
+# Emit prologue: push rbp; mov rbp, rsp; sub rsp, 0x800
+LEA_RDI_RIP %str_prologue
+CALL %emit_cstr
+
+# Spill rbx params (0..5) from SysV regs (rdi,rsi,rdx,rcx,r8,r9) to [rbp - 8*(i+1)]
+XOR_EDX_EDX                   # i = 0
+:spill_loop
+48 39 DA                      # cmp rdx, rbx
+JAE8 !spill_done
+# Select instruction bytes for param i: mov [rbp + disp32], reg
+CMP_RDX_IMM8 00
+JNE8 !sp1
+LEA_RDI_RIP %str_sp_rdi
+JMP8 !sp_emit
+:sp1
+CMP_RDX_IMM8 01
+JNE8 !sp2
+LEA_RDI_RIP %str_sp_rsi
+JMP8 !sp_emit
+:sp2
+CMP_RDX_IMM8 02
+JNE8 !sp3
+LEA_RDI_RIP %str_sp_rdx
+JMP8 !sp_emit
+:sp3
+CMP_RDX_IMM8 03
+JNE8 !sp4
+LEA_RDI_RIP %str_sp_rcx
+JMP8 !sp_emit
+:sp4
+CMP_RDX_IMM8 04
+JNE8 !sp5
+LEA_RDI_RIP %str_sp_r8
+JMP8 !sp_emit
+:sp5
+LEA_RDI_RIP %str_sp_r9
+:sp_emit
+CALL %emit_cstr
+# disp32 = -8 * (i + 1)
+MOV_RAX_RDX
+INC_RAX
+SHL_RAX_IMM8 03
+NEG_RAX
+CALL %emit_hex32
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+INC_RDX
+JMP8 !spill_loop
+:spill_done
+
+# Allocate epilogue label and compile body `{ ... }`
+CALL %new_label
+STORE_ST_RAX 60               # proc_end_lbl
+CALL %parse_block
+
+# Default return 0 on fallthrough + epilogue
+LEA_RDI_RIP %str_xor_eax
+CALL %emit_cstr
+LOAD_RAX_ST 60
+CALL %emit_lbl_def
+LEA_RDI_RIP %str_epilogue
+CALL %emit_cstr
+JMP %top_loop
+
+# ============================================================================
+# Emit String Literal Pool & ELF64 Alignment Postamble
+# ============================================================================
+:top_done
+LEA_RDI_RIP %str_rodata_hdr
+CALL %emit_cstr
+LOAD_RBX_ST 50                # str_count
+XOR_EDX_EDX                   # i = 0
+:str_pool_loop
+48 39 DA                      # cmp rdx, rbx
+JAE %str_pool_done
+# Emit `\n:S<i>\n`
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+MOV_EAX_IMM32 3A 00 00 00
+CALL %emit_ch
+MOV_EAX_IMM32 53 00 00 00     # 'S'
+CALL %emit_ch
+MOV_RAX_RDX
+CALL %emit_dec
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+# Read dir entry [r12 + i*16 + 0x850000]: rdi=off, rcx=len
+MOV_RAX_RDX
+SHL_RAX_IMM8 04
+49 8B BC 04 00 00 85 00       # mov rdi, [r12 + rax + 0x850000]
+49 8B 8C 04 08 00 85 00       # mov rcx, [r12 + rax + 0x850008]
+INC_RCX                       # include trailing NUL byte!
+49 8D BC 3C 00 00 86 00       # lea rdi, [r12 + rdi + 0x860000]
+:sp_byte_loop
+TEST_ECX_ECX
+JE8 !sp_next_str
+MOVZX_EAX_BYTE_RDI
+CALL %emit_hex8
+INC_RDI
+DEC_RCX
+JMP8 !sp_byte_loop
+:sp_next_str
+INC_RDX
+JMP %str_pool_loop
+
+:str_pool_done
+LEA_RDI_RIP %str_elf_postamble
+CALL %emit_cstr
+RET
+
+# ============================================================================
+# Statement & Block Parser
+# ============================================================================
+:parse_block
+MOV_EDI_IMM32 7B 00 00 00     # '{'
+CALL %expect
+:blk_loop
+LOAD_RAX_ST 18
+TEST_RAX_RAX
+JE %fatal_syntax
+CMP_RAX_IMM8 7D               # '}'
+JE8 !blk_done
+CMP_RAX_IMM8 3B               # ';'
+JNE8 !blk_stmt
+CALL %next_tok
+JMP8 !blk_loop
+:blk_stmt
+CALL %parse_stmt
+JMP8 !blk_loop
+:blk_done
+JMP %next_tok                 # consume '}'
+
+:parse_stmt
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 7B               # nested '{ ... }'
+JE %parse_block
+CMP_RAX_IMM8 01               # TK_IDENT?
+JNE %stmt_expr
+
+# Check statement keywords: return, if, for, break, continue
+LEA_RDI_RIP %kw_return
+CALL %tok_is
+TEST_EAX_EAX
+JNE %stmt_return
+
+LEA_RDI_RIP %kw_if
+CALL %tok_is
+TEST_EAX_EAX
+JNE %stmt_if
+
+LEA_RDI_RIP %kw_for
+CALL %tok_is
+TEST_EAX_EAX
+JNE %stmt_for
+
+LEA_RDI_RIP %kw_break
+CALL %tok_is
+TEST_EAX_EAX
+JNE %stmt_break
+
+LEA_RDI_RIP %kw_continue
+CALL %tok_is
+TEST_EAX_EAX
+JNE %stmt_continue
+
+# Look ahead for `ident := expr`, `ident : T = expr`, or `ident = expr`
+# Save lexer position + current token to peek cleanly!
+LOAD_RAX_ST 00                # save in_cur
+PUSH_RAX
+LOAD_RAX_ST 20                # save tok_ptr
+PUSH_RAX
+LOAD_RAX_ST 28                # save tok_len
+PUSH_RAX
+CALL %next_tok                # peek token after ident
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 11               # ':='
+JE %stmt_decl_infer
+CMP_RAX_IMM8 3A               # ':' (typed local `x: T = expr` or `x: T`)
+JE %stmt_decl_typed
+CMP_RAX_IMM8 3D               # '=' (assign `x = expr`)
+JE %stmt_assign
+
+# Not decl/assign -> restore lexer to ident and parse expression!
+POP_RAX
+STORE_ST_RAX 28               # tok_len
+POP_RAX
+STORE_ST_RAX 20               # tok_ptr
+POP_RAX
+STORE_ST_RAX 00               # in_cur
+MOV_EAX_IMM32 01 00 00 00
+STORE_ST_RAX 18               # tok_kind = TK_IDENT
+:stmt_expr
+JMP %parse_expr
+
+:stmt_decl_infer
+# Stack: [in_cur, ptr, len]; current tok is ':='
+CALL %next_tok                # consume ':='
+CALL %parse_expr              # result in rax
+POP_RCX                       # len
+POP_RDI                       # ptr
+ADD_RSP_IMM8 08               # discard saved in_cur
+CALL %local_add               # rax = neg_rbp_off
+JMP %emit_store_local
+
+:stmt_decl_typed
+# Stack: [in_cur, ptr, len]; current tok is ':'
+CALL %next_tok                # consume ':'
+CALL %skip_type
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 3D               # '= expr'?
+JNE8 !sdt_zero
+CALL %next_tok
+CALL %parse_expr
+JMP8 !sdt_store
+:sdt_zero
+LEA_RDI_RIP %str_xor_eax
+CALL %emit_cstr
+:sdt_store
+POP_RCX                       # len
+POP_RDI                       # ptr
+ADD_RSP_IMM8 08
+CALL %local_add               # rax = neg_rbp_off
+JMP %emit_store_local
+
+:stmt_assign
+# Stack: [in_cur, ptr, len]; current tok is '='
+CALL %next_tok                # consume '='
+CALL %parse_expr              # result in rax
+POP_RCX                       # len
+POP_RDI                       # ptr
+ADD_RSP_IMM8 08
+CALL %local_find              # rax = neg_rbp_off (0 if undeclared)
+TEST_RAX_RAX
+JE %fatal_undef
+:emit_store_local
+# Emit `mov [rbp - rax], rax` -> `48 89 85 <disp32>`
+PUSH_RAX
+LEA_RDI_RIP %str_store_loc
+CALL %emit_cstr
+POP_RAX
+NEG_RAX
+CALL %emit_hex32
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+RET
+
+:stmt_return
+CALL %next_tok                # consume 'return'
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 7D               # '}'
+JE8 !sr_void
+CMP_RAX_IMM8 3B               # ';'
+JE8 !sr_void
+CALL %parse_expr
+JMP8 !sr_jmp
+:sr_void
+LEA_RDI_RIP %str_xor_eax
+CALL %emit_cstr
+:sr_jmp
+LEA_RDI_RIP %str_jmp_rel
+CALL %emit_cstr
+LOAD_RAX_ST 60                # proc_end_lbl
+CALL %emit_lbl_ref
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+RET
+
+:stmt_if
+CALL %next_tok                # consume 'if'
+CALL %parse_expr              # cond in rax
+CALL %new_label
+PUSH_RAX                      # [rsp] = else_lbl
+# Emit: test rax, rax; jz else_lbl
+LEA_RDI_RIP %str_test_jz
+CALL %emit_cstr
+POP_RAX
+PUSH_RAX
+CALL %emit_lbl_ref
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+CALL %parse_block
+
+# Check for `else`
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 01
+JNE8 !if_no_else
+LEA_RDI_RIP %kw_else
+CALL %tok_is
+TEST_EAX_EAX
+JE8 !if_no_else
+CALL %next_tok                # consume 'else'
+CALL %new_label
+PUSH_RAX                      # [rsp] = end_lbl, [rsp+8] = else_lbl
+# Jump over else branch
+LEA_RDI_RIP %str_jmp_rel
+CALL %emit_cstr
+POP_RAX
+PUSH_RAX
+CALL %emit_lbl_ref
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+# Define else_lbl
+48 8B 44 24 08                # mov rax, [rsp + 8]
+CALL %emit_lbl_def
+# Check `else if` vs `else { ... }`
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 01
+JNE8 !else_blk
+LEA_RDI_RIP %kw_if
+CALL %tok_is
+TEST_EAX_EAX
+JE8 !else_blk
+CALL %stmt_if
+JMP8 !else_done
+:else_blk
+CALL %parse_block
+:else_done
+POP_RAX                       # end_lbl
+ADD_RSP_IMM8 08               # discard else_lbl
+JMP %emit_lbl_def
+
+:if_no_else
+POP_RAX                       # else_lbl
+JMP %emit_lbl_def
+
+:stmt_for
+CALL %next_tok                # consume 'for'
+CALL %new_label
+PUSH_RAX                      # cont_lbl
+CALL %new_label
+PUSH_RAX                      # break_lbl
+# Push onto loop stack at r12 + 0x8E0000 + loop_depth * 16
+LOAD_RDX_ST 58                # loop_depth
+MOV_RCX_RDX
+SHL_RDX_IMM8 04
+48 8B 44 24 08                # rax = cont_lbl
+49 89 84 14 00 00 8E 00       # [r12 + rdx + 0x8E0000] = cont_lbl
+48 8B 04 24                   # rax = break_lbl
+49 89 84 14 08 00 8E 00       # [r12 + rdx + 0x8E0008] = break_lbl
+INC_RCX
+STORE_ST_RCX 58               # loop_depth++
+
+# Define cont_lbl
+48 8B 44 24 08
+CALL %emit_lbl_def
+
+# Check `for { ... }` vs `for cond { ... }`
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 7B               # '{'
+JE8 !for_body
+CALL %parse_expr
+LEA_RDI_RIP %str_test_jz
+CALL %emit_cstr
+48 8B 04 24                   # break_lbl
+CALL %emit_lbl_ref
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+
+:for_body
+CALL %parse_block
+# Jump back to cont_lbl
+LEA_RDI_RIP %str_jmp_rel
+CALL %emit_cstr
+48 8B 44 24 08
+CALL %emit_lbl_ref
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+# Pop loop stack
+LOAD_RCX_ST 58
+DEC_RCX
+STORE_ST_RCX 58
+# Define break_lbl
+POP_RAX                       # break_lbl
+ADD_RSP_IMM8 08               # discard cont_lbl
+JMP %emit_lbl_def
+
+:stmt_break
+CALL %next_tok
+LOAD_RDX_ST 58
+48 85 D2                      # test rdx, rdx
+JE %fatal_syntax
+DEC_RDX
+SHL_RDX_IMM8 04
+49 8B 84 14 08 00 8E 00       # rax = break_lbl
+JMP8 !emit_loop_jmp
+
+:stmt_continue
+CALL %next_tok
+LOAD_RDX_ST 58
+48 85 D2
+JE %fatal_syntax
+DEC_RDX
+SHL_RDX_IMM8 04
+49 8B 84 14 00 00 8E 00       # rax = cont_lbl
+:emit_loop_jmp
+PUSH_RAX
+LEA_RDI_RIP %str_jmp_rel
+CALL %emit_cstr
+POP_RAX
+CALL %emit_lbl_ref
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+RET
+
+# ============================================================================
+# Expression Parser (full precedence climbing / recursive descent)
+# Result always in rax!
+# ============================================================================
+:parse_expr
+# Level 1: logical OR (||) with short-circuit
+CALL %parse_and
+:or_loop
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 18               # '||' (0x18)
+JNE %or_done
+CALL %next_tok
+CALL %new_label
+PUSH_RAX                      # true_lbl
+CALL %new_label
+PUSH_RAX                      # end_lbl
+# If left != 0 -> jmp true_lbl
+LEA_RDI_RIP %str_test_jnz
+CALL %emit_cstr
+48 8B 44 24 08
+CALL %emit_lbl_ref
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+CALL %parse_and
+LEA_RDI_RIP %str_to_bool
+CALL %emit_cstr
+LEA_RDI_RIP %str_jmp_rel
+CALL %emit_cstr
+48 8B 04 24                   # end_lbl
+CALL %emit_lbl_ref
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+48 8B 44 24 08                # true_lbl
+CALL %emit_lbl_def
+LEA_RDI_RIP %str_mov_eax_1
+CALL %emit_cstr
+POP_RAX                       # end_lbl
+ADD_RSP_IMM8 08
+CALL %emit_lbl_def
+JMP %or_loop
+:or_done
+RET
+
+# Level 2: logical AND (&&) with short-circuit
+:parse_and
+CALL %parse_bitor
+:and_loop
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 17               # '&&' (0x17)
+JNE %and_done
+CALL %next_tok
+CALL %new_label
+PUSH_RAX                      # false_lbl
+CALL %new_label
+PUSH_RAX                      # end_lbl
+LEA_RDI_RIP %str_test_jz
+CALL %emit_cstr
+48 8B 44 24 08
+CALL %emit_lbl_ref
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+CALL %parse_bitor
+LEA_RDI_RIP %str_to_bool
+CALL %emit_cstr
+LEA_RDI_RIP %str_jmp_rel
+CALL %emit_cstr
+48 8B 04 24
+CALL %emit_lbl_ref
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+48 8B 44 24 08
+CALL %emit_lbl_def
+LEA_RDI_RIP %str_xor_eax
+CALL %emit_cstr
+POP_RAX
+ADD_RSP_IMM8 08
+CALL %emit_lbl_def
+JMP %and_loop
+:and_done
+RET
+
+# Level 3: bitwise OR (|)
+:parse_bitor
+CALL %parse_bitxor
+:bor_loop
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 7C               # '|'
+JNE8 !bor_done
+CALL %next_tok
+LEA_RDI_RIP %str_push_rax
+CALL %emit_cstr
+CALL %parse_bitxor
+LEA_RDI_RIP %str_op_or
+CALL %emit_cstr
+JMP8 !bor_loop
+:bor_done
+RET
+
+# Level 4: bitwise XOR (^)
+:parse_bitxor
+CALL %parse_bitand
+:bxor_loop
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 5E               # '^'
+JNE8 !bxor_done
+CALL %next_tok
+LEA_RDI_RIP %str_push_rax
+CALL %emit_cstr
+CALL %parse_bitand
+LEA_RDI_RIP %str_op_xor
+CALL %emit_cstr
+JMP8 !bxor_loop
+:bxor_done
+RET
+
+# Level 5: bitwise AND (&)
+:parse_bitand
+CALL %parse_eq
+:band_loop
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 26               # '&'
+JNE8 !band_done
+CALL %next_tok
+LEA_RDI_RIP %str_push_rax
+CALL %emit_cstr
+CALL %parse_eq
+LEA_RDI_RIP %str_op_and
+CALL %emit_cstr
+JMP8 !band_loop
+:band_done
+RET
+
+# Level 6: equality (==, !=)
+:parse_eq
+CALL %parse_rel
+:eq_loop
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 13               # '=='
+JE8 !eq_do
+CMP_RAX_IMM8 14               # '!='
+JNE8 !eq_done
+:eq_do
+PUSH_RAX
+CALL %next_tok
+LEA_RDI_RIP %str_push_rax
+CALL %emit_cstr
+CALL %parse_rel
+POP_RAX
+CMP_RAX_IMM8 13
+JNE8 !eq_ne
+LEA_RDI_RIP %str_op_eq
+JMP8 !eq_emit
+:eq_ne
+LEA_RDI_RIP %str_op_ne
+:eq_emit
+CALL %emit_cstr
+JMP8 !eq_loop
+:eq_done
+RET
+
+# Level 7: relational (<, <=, >, >=)
+:parse_rel
+CALL %parse_shift
+:rel_loop
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 3C               # '<'
+JE8 !rel_do
+CMP_RAX_IMM8 15               # '<='
+JE8 !rel_do
+CMP_RAX_IMM8 3E               # '>'
+JE8 !rel_do
+CMP_RAX_IMM8 16               # '>='
+JNE8 !rel_done
+:rel_do
+PUSH_RAX
+CALL %next_tok
+LEA_RDI_RIP %str_push_rax
+CALL %emit_cstr
+CALL %parse_shift
+POP_RAX
+CMP_RAX_IMM8 3C
+JNE8 !r_le
+LEA_RDI_RIP %str_op_lt
+JMP8 !r_emit
+:r_le
+CMP_RAX_IMM8 15
+JNE8 !r_gt
+LEA_RDI_RIP %str_op_le
+JMP8 !r_emit
+:r_gt
+CMP_RAX_IMM8 3E
+JNE8 !r_ge
+LEA_RDI_RIP %str_op_gt
+JMP8 !r_emit
+:r_ge
+LEA_RDI_RIP %str_op_ge
+:r_emit
+CALL %emit_cstr
+JMP8 !rel_loop
+:rel_done
+RET
+
+# Level 8: shift (<<, >>)
+:parse_shift
+CALL %parse_add
+:sh_loop
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 19               # '<<'
+JE8 !sh_do
+CMP_RAX_IMM8 1A               # '>>'
+JNE8 !sh_done
+:sh_do
+PUSH_RAX
+CALL %next_tok
+LEA_RDI_RIP %str_push_rax
+CALL %emit_cstr
+CALL %parse_add
+POP_RAX
+CMP_RAX_IMM8 19
+JNE8 !sh_r
+LEA_RDI_RIP %str_op_shl
+JMP8 !sh_emit
+:sh_r
+LEA_RDI_RIP %str_op_shr
+:sh_emit
+CALL %emit_cstr
+JMP8 !sh_loop
+:sh_done
+RET
+
+# Level 9: additive (+, -)
+:parse_add
+CALL %parse_mul
+:add_loop
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 2B               # '+'
+JE8 !add_do
+CMP_RAX_IMM8 2D               # '-'
+JNE8 !add_done
+:add_do
+PUSH_RAX
+CALL %next_tok
+LEA_RDI_RIP %str_push_rax
+CALL %emit_cstr
+CALL %parse_mul
+POP_RAX
+CMP_RAX_IMM8 2B
+JNE8 !add_sub
+LEA_RDI_RIP %str_op_add
+JMP8 !add_emit
+:add_sub
+LEA_RDI_RIP %str_op_sub
+:add_emit
+CALL %emit_cstr
+JMP8 !add_loop
+:add_done
+RET
+
+# Level 10: multiplicative (*, /, %)
+:parse_mul
+CALL %parse_unary
+:mul_loop
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 2A               # '*'
+JE8 !mul_do
+CMP_RAX_IMM8 2F               # '/'
+JE8 !mul_do
+CMP_RAX_IMM8 25               # '%'
+JNE8 !mul_done
+:mul_do
+PUSH_RAX
+CALL %next_tok
+LEA_RDI_RIP %str_push_rax
+CALL %emit_cstr
+CALL %parse_unary
+POP_RAX
+CMP_RAX_IMM8 2A
+JNE8 !mul_div
+LEA_RDI_RIP %str_op_mul
+JMP8 !mul_emit
+:mul_div
+CMP_RAX_IMM8 2F
+JNE8 !mul_mod
+LEA_RDI_RIP %str_op_div
+JMP8 !mul_emit
+:mul_mod
+LEA_RDI_RIP %str_op_mod
+:mul_emit
+CALL %emit_cstr
+JMP8 !mul_loop
+:mul_done
+RET
+
+# Level 11: unary (-, !, ~)
+:parse_unary
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 2D               # '-'
+JNE8 !un_bang
+CALL %next_tok
+CALL %parse_unary
+LEA_RDI_RIP %str_un_neg
+JMP %emit_cstr
+:un_bang
+CMP_RAX_IMM8 21               # '!'
+JNE8 !un_tilde
+CALL %next_tok
+CALL %parse_unary
+LEA_RDI_RIP %str_un_not
+JMP %emit_cstr
+:un_tilde
+CMP_RAX_IMM8 7E               # '~'
+JNE8 !parse_primary
+CALL %next_tok
+CALL %parse_unary
+LEA_RDI_RIP %str_un_bnot
+JMP %emit_cstr
+
+# Level 12: primary (int, str, bool/nil, (expr), local, const, call, builtins)
+:parse_primary
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 02               # TK_INT
+JNE8 !pp_str
+LOAD_RAX_ST 30                # tok_val
+PUSH_RAX
+LEA_RDI_RIP %str_mov_imm64
+CALL %emit_cstr
+POP_RAX
+CALL %emit_hex64
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+JMP %next_tok
+
+:pp_str
+CMP_RAX_IMM8 03               # TK_STR
+JNE8 !pp_paren
+# Emit: 48 8D 05 %S<id>\n
+LEA_RDI_RIP %str_lea_str
+CALL %emit_cstr
+LOAD_RAX_ST 30                # str_id
+CALL %emit_dec
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+JMP %next_tok
+
+:pp_paren
+CMP_RAX_IMM8 28               # '('
+JNE8 !pp_ident
+CALL %next_tok
+CALL %parse_expr
+MOV_EDI_IMM32 29 00 00 00     # ')'
+JMP %expect
+
+:pp_ident
+CMP_RAX_IMM8 01               # TK_IDENT
+JNE %fatal_syntax
+
+# Check true / false / nil
+LEA_RDI_RIP %kw_true
+CALL %tok_is
+TEST_EAX_EAX
+JE8 !pp_false
+LEA_RDI_RIP %str_mov_eax_1
+CALL %emit_cstr
+JMP %next_tok
+
+:pp_false
+LEA_RDI_RIP %kw_false
+CALL %tok_is
+TEST_EAX_EAX
+JNE8 !pp_emit_zero
+LEA_RDI_RIP %kw_nil
+CALL %tok_is
+TEST_EAX_EAX
+JE8 !pp_name
+:pp_emit_zero
+LEA_RDI_RIP %str_xor_eax
+CALL %emit_cstr
+JMP %next_tok
+
+:pp_name
+# Save identifier span (ptr, len) and advance to see if '(' follows (call)
+LOAD_RAX_ST 20
+PUSH_RAX                      # [rsp+8] = ptr
+LOAD_RAX_ST 28
+PUSH_RAX                      # [rsp+0] = len
+CALL %next_tok
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 28               # '(' -> call or builtin!
+JE %pp_call
+
+# Variable or constant reference
+POP_RCX                       # len
+POP_RDI                       # ptr
+CALL %local_find              # rax = neg_rbp_off or 0
+TEST_RAX_RAX
+JE8 !pp_const
+# Emit: mov rax, [rbp - off] -> 48 8B 85 <disp32>
+PUSH_RAX
+LEA_RDI_RIP %str_load_loc
+CALL %emit_cstr
+POP_RAX
+NEG_RAX
+CALL %emit_hex32
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+RET
+
+:pp_const
+CALL %const_find              # eax=1 (rdx=val) or 0
+TEST_EAX_EAX
+JE %fatal_undef
+PUSH_RDX
+LEA_RDI_RIP %str_mov_imm64
+CALL %emit_cstr
+POP_RAX
+CALL %emit_hex64
+MOV_EAX_IMM32 0A 00 00 00
+CALL %emit_ch
+RET
+
+# ============================================================================
+# Calls & Builtin Intrinsics (load8, load64, store8, store64, syscall)
+# Stack on entry: [rsp+0] = name_len, [rsp+8] = name_ptr; current tok is '('
+# ============================================================================
+:pp_call
+CALL %next_tok                # consume '('
+# Helper check against builtin names using saved (ptr, len)
+48 8B 74 24 08                # rsi = name_ptr
+48 8B 4C 24 00                # rcx = name_len
+
+# Check "load8" (len 5)
+CMP_RCX_IMM8 05
+JNE8 !chk_load64
+LEA_RDI_RIP %bi_load8
+CALL %span_eq
+TEST_EAX_EAX
+JNE %do_bi_load8
+
+:chk_load64
+CMP_RCX_IMM8 06
+JNE8 !chk_syscall
+LEA_RDI_RIP %bi_load64
+CALL %span_eq
+TEST_EAX_EAX
+JNE %do_bi_load64
+LEA_RDI_RIP %bi_store8
+CALL %span_eq
+TEST_EAX_EAX
+JNE %do_bi_store8
+
+:chk_syscall
+CMP_RCX_IMM8 07
+JNE %do_user_call
+LEA_RDI_RIP %bi_store64
+CALL %span_eq
+TEST_EAX_EAX
+JNE %do_bi_store64
+LEA_RDI_RIP %bi_syscall
+CALL %span_eq
+TEST_EAX_EAX
+JNE %do_bi_syscall
+JMP %do_user_call
+
+:do_bi_load8
+ADD_RSP_IMM8 10
+CALL %parse_expr
+MOV_EDI_IMM32 29 00 00 00
+CALL %expect
+LEA_RDI_RIP %str_bi_load8
+JMP %emit_cstr
+
+:do_bi_load64
+ADD_RSP_IMM8 10
+CALL %parse_expr
+MOV_EDI_IMM32 29 00 00 00
+CALL %expect
+LEA_RDI_RIP %str_bi_load64
+JMP %emit_cstr
+
+:do_bi_store8
+ADD_RSP_IMM8 10
+CALL %parse_expr
+LEA_RDI_RIP %str_push_rax
+CALL %emit_cstr
+MOV_EDI_IMM32 2C 00 00 00     # ','
+CALL %expect
+CALL %parse_expr
+MOV_EDI_IMM32 29 00 00 00     # ')'
+CALL %expect
+LEA_RDI_RIP %str_bi_store8
+JMP %emit_cstr
+
+:do_bi_store64
+ADD_RSP_IMM8 10
+CALL %parse_expr
+LEA_RDI_RIP %str_push_rax
+CALL %emit_cstr
+MOV_EDI_IMM32 2C 00 00 00
+CALL %expect
+CALL %parse_expr
+MOV_EDI_IMM32 29 00 00 00
+CALL %expect
+LEA_RDI_RIP %str_bi_store64
+JMP %emit_cstr
+
+:do_bi_syscall
+# syscall(num [, a1..a6]): push provided args, pad remaining of 7 with push 0, pop into regs + syscall!
+ADD_RSP_IMM8 10
+XOR_EBX_EBX                   # arg_count = 0
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 29
+JE8 !sc_pad
+:sc_arg_loop
+CALL %parse_expr
+LEA_RDI_RIP %str_push_rax
+CALL %emit_cstr
+INC_RBX
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 2C
+JNE8 !sc_pad
+CALL %next_tok
+JMP8 !sc_arg_loop
+:sc_pad
+MOV_EDI_IMM32 29 00 00 00
+CALL %expect
+:sc_pad_loop
+48 83 FB 07                   # cmp rbx, 7
+JAE8 !sc_emit
+LEA_RDI_RIP %str_push_0
+CALL %emit_cstr
+INC_RBX
+JMP8 !sc_pad_loop
+:sc_emit
+LEA_RDI_RIP %str_bi_syscall
+JMP %emit_cstr
+
+:do_user_call
+# Stack: [rsp+0]=len, [rsp+8]=ptr. Evaluate 0..6 args pushing each onto stack.
+PUSH_RBX
+XOR_EBX_EBX                   # arg_count = 0
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 29               # ')'
+JE8 !uc_args_done
+:uc_arg_loop
+CALL %parse_expr
+LEA_RDI_RIP %str_push_rax
+CALL %emit_cstr
+INC_RBX
+LOAD_RAX_ST 18
+CMP_RAX_IMM8 2C               # ','
+JNE8 !uc_args_done
+CALL %next_tok
+JMP8 !uc_arg_loop
+:uc_args_done
+MOV_EDI_IMM32 29 00 00 00
+CALL %expect
+
+# Pop args in reverse order (arg_count-1 .. 0) into r9, r8, rcx, rdx, rsi, rdi
+:uc_pop_loop
+48 85 DB                      # test rbx, rbx
+JE8 !uc_call_emit
+DEC_RBX
+48 83 FB 05
+JNE8 !ucp4
+LEA_RDI_RIP %str_pop_r9
+JMP8 !ucp_out
+:ucp4
+48 83 FB 04
+JNE8 !ucp3
+LEA_RDI_RIP %str_pop_r8
+JMP8 !ucp_out
+:ucp3
+48 83 FB 03
+JNE8 !ucp2
+LEA_RDI_RIP %str_pop_rcx
+JMP8 !ucp_out
+:ucp2
+48 83 FB 02
+JNE8 !ucp1
+LEA_RDI_RIP %str_pop_rdx
+JMP8 !ucp_out
+:ucp1
+48 83 FB 01
+JNE8 !ucp0
+LEA_RDI_RIP %str_pop_rsi
+JMP8 !ucp_out
+:ucp0
+LEA_RDI_RIP %str_pop_rdi
+:ucp_out
+CALL %emit_cstr
+JMP8 !uc_pop_loop
+
+:uc_call_emit
+POP_RBX
+LEA_RDI_RIP %str_call_fn
+CALL %emit_cstr
+POP_RCX                       # name len
+POP_RDI                       # name ptr
+CALL %emit_bytes
+MOV_EAX_IMM32 0A 00 00 00
+JMP %emit_ch
+
+# ============================================================================
+# Constant String Tables & Codegen Templates (.rodata inside RX segment)
+# ============================================================================
+:kw_module   "module" 00
+:kw_proc     "proc" 00
+:kw_return   "return" 00
+:kw_if       "if" 00
+:kw_else     "else" 00
+:kw_for      "for" 00
+:kw_break    "break" 00
+:kw_continue "continue" 00
+:kw_true     "true" 00
+:kw_false    "false" 00
+:kw_nil      "nil" 00
+
+:bi_load8    "load8" 00
+:bi_load64   "load64" 00
+:bi_store8   "store8" 00
+:bi_store64  "store64" 00
+:bi_syscall  "syscall" 00
+
+:str_elf_preamble
+"=00400000" 0A
+":elf_start" 0A
+"7F 45 4C 46 02 01 01 00 00 00 00 00 00 00 00 00" 0A
+"02 00 3E 00 01 00 00 00 @_start 40 00 00 00 00 00 00 00" 0A
+"00 00 00 00 00 00 00 00 00 00 00 00 40 00 38 00 02 00 00 00 00 00 00 00" 0A
+"01 00 00 00 05 00 00 00 00 00 00 00 00 00 00 00 @elf_start @elf_start" 0A
+"00 00 01 00 00 00 00 00 00 00 01 00 00 00 00 00 00 10 00 00 00 00 00 00" 0A
+"51 E5 74 64 06 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00" 0A
+"00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00 00 00" 0A
+":_start" 0A
+"48 8B 3C 24 48 8D 74 24 08 48 83 E4 F0 E8 %fn_main 48 89 C7 B8 3C 00 00 00 0F 05" 0A 00
+
+:str_rodata_hdr   0A "# String literal pool" 0A 00
+:str_elf_postamble 0A "^10000" 0A 00
+
+:str_fn_lbl       0A ":fn_" 00
+:str_call_fn      "E8 %fn_" 00
+:str_prologue     "55 48 89 E5 48 81 EC 00 08 00 00" 0A 00
+:str_epilogue     "48 89 EC 5D C3" 0A 00
+:str_sp_rdi       "48 89 BD " 00
+:str_sp_rsi       "48 89 B5 " 00
+:str_sp_rdx       "48 89 95 " 00
+:str_sp_rcx       "48 89 8D " 00
+:str_sp_r8        "4C 89 85 " 00
+:str_sp_r9        "4C 89 8D " 00
+:str_load_loc     "48 8B 85 " 00
+:str_store_loc    "48 89 85 " 00
+:str_mov_imm64    "48 B8 " 00
+:str_lea_str      "48 8D 05 %S" 00
+:str_xor_eax      "31 C0" 0A 00
+:str_mov_eax_1    "B8 01 00 00 00" 0A 00
+:str_push_rax     "50" 0A 00
+:str_push_0       "6A 00" 0A 00
+:str_pop_rdi      "5F" 0A 00
+:str_pop_rsi      "5E" 0A 00
+:str_pop_rdx      "5A" 0A 00
+:str_pop_rcx      "59" 0A 00
+:str_pop_r8       "41 58" 0A 00
+:str_pop_r9       "41 59" 0A 00
+:str_jmp_rel      "E9 " 00
+:str_test_jz      "48 85 C0 0F 84 " 00
+:str_test_jnz     "48 85 C0 0F 85 " 00
+:str_to_bool      "48 85 C0 0F 95 C0 48 0F B6 C0" 0A 00
+
+:str_un_neg       "48 F7 D8" 0A 00
+:str_un_not       "48 85 C0 0F 94 C0 48 0F B6 C0" 0A 00
+:str_un_bnot      "48 F7 D0" 0A 00
+
+:str_op_add       "48 89 C1 58 48 01 C8" 0A 00
+:str_op_sub       "48 89 C1 58 48 29 C8" 0A 00
+:str_op_mul       "48 89 C1 58 48 0F AF C1" 0A 00
+:str_op_div       "48 89 C1 58 48 99 48 F7 F9" 0A 00
+:str_op_mod       "48 89 C1 58 48 99 48 F7 F9 48 89 D0" 0A 00
+:str_op_and       "48 89 C1 58 48 21 C8" 0A 00
+:str_op_or        "48 89 C1 58 48 09 C8" 0A 00
+:str_op_xor       "48 89 C1 58 48 31 C8" 0A 00
+:str_op_shl       "48 89 C1 58 48 D3 E0" 0A 00
+:str_op_shr       "48 89 C1 58 48 D3 F8" 0A 00
+:str_op_eq        "48 89 C1 58 48 39 C8 0F 94 C0 48 0F B6 C0" 0A 00
+:str_op_ne        "48 89 C1 58 48 39 C8 0F 95 C0 48 0F B6 C0" 0A 00
+:str_op_lt        "48 89 C1 58 48 39 C8 0F 9C C0 48 0F B6 C0" 0A 00
+:str_op_le        "48 89 C1 58 48 39 C8 0F 9E C0 48 0F B6 C0" 0A 00
+:str_op_gt        "48 89 C1 58 48 39 C8 0F 9F C0 48 0F B6 C0" 0A 00
+:str_op_ge        "48 89 C1 58 48 39 C8 0F 9D C0 48 0F B6 C0" 0A 00
+
+:str_bi_load8     "48 0F B6 00" 0A 00
+:str_bi_load64    "48 8B 00" 0A 00
+:str_bi_store8    "59 88 01 31 C0" 0A 00
+:str_bi_store64   "59 48 89 01 31 C0" 0A 00
+:str_bi_syscall   "41 59 41 58 41 5A 5A 5E 5F 58 0F 05" 0A 00
+
+# Pad ELF64 image to 0x4000 (16 KiB)
+^4000
