@@ -40,7 +40,7 @@ Key flags:
 - `--release` (or `-O2`): enables release optimization passes.
 - `--no-simd`: disables implicit SIMD and XMM instructions.
 - `--target linux|windows|modus`: selects the target OS.
-- `--collection name=folder`: binds `import "name:path"`.
+- `--collection name=folder`: binds `#import "name:path"`.
 - `--define NAME=value` (or `-D NAME=value`): defines a `#config(NAME, default)` constant.
 - `-o <path>` (or `--out <path>`): sets the output file or build output directory.
 
@@ -169,7 +169,7 @@ Specify calling conventions as compile-time `abi.Descriptor` constants with `pro
 
 ### C FFI and object emission
 
-Declare external C procedures with `foreign import` and `proc "c"`. Use `#c_vararg args: ..any` or `...` for C variadic parameters. Build programs emit executables and relocatable objects directly with `elf.write`, `elf.write_dynamic`, `elf.write_object`, `pe.write`, `pe.write_windows`, and `pe.write_object` (Windows COFF `.obj`).
+Declare external C procedures with `lib :: #foreign "..."`, `#foreign lib { ... }`, and `proc "c"`. Use `#c_vararg args: ..any` or `...` for C variadic parameters. Build programs emit executables and relocatable objects directly with `elf.write`, `elf.write_dynamic`, `elf.write_object`, `pe.write`, `pe.write_windows`, and `pe.write_object` (Windows COFF `.obj`).
 
 ### Source modules
 
@@ -183,7 +183,7 @@ s :: #import "shapes:square"
 area :: proc(v: geometry.Vector) -> f32 { return v.x * v.y }
 ```
 
-All `.fm` files in one directory form one source module and start with the same `module` header.
+All `.fm` files in one directory form one source module and start with the same `#module` header.
 
 ## Compiler tests
 

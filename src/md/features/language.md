@@ -94,13 +94,13 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 - **A call with several results as the one argument of a call** gives its results to the first parameters, and the defaults take the rest: `answer_of(open(...))`. Each result has the type of its parameter. Odin also spreads such a call among other arguments; modus has no such call, so formula refuses it.
 - **A return takes calls with several results among its values**: `return nil, failed(outcome)` gives `nil` to the first result and the results of the call to the next ones, as in Odin.
 - **A declaration with no body** (`name :: proc "c" (...) ---`) names a procedure that the build binds: an export of an imported module, or a procedure of the runtime.
-- **A `foreign` block of Odin is a list of declarations of its scope.** `foreign _ { ... }` and `foreign name { ... }` parse at the level of the file and in a block, as in a `when`. Each declaration keeps the attributes of the block before its own (`@(link_prefix)`, for the build program). A procedure type with no call form takes the one of `@(default_calling_convention)`. The name of the library and `foreign import name "path"` (or `{"a", "b"}`) are read and dropped: the build binds a declaration with no body by its name, never by a library of the host.
-- **An attribute on an import** (`@(require) import "x"`) is read and dropped: each import is a part of the build.
+- **A `#foreign` block is a list of declarations of its scope.** `#foreign _ { ... }` and `#foreign name { ... }` parse at the level of the file and in a block, as in `#if`. Each declaration keeps the attributes of the block before its own (`@(link_prefix)`, for the build program). A procedure type with no call form takes the one of `@(default_calling_convention)`. The name of the library and `name :: #foreign "path"` (or `{"a", "b"}`) are read and dropped: the build binds a declaration with no body by its name, never by a library of the host.
+- **An attribute on an import** (`@(require) #import "x"`) is read and dropped: each import is a part of the build.
 - **Attributes.** The compiler acts on the attributes that it knows (`@(export)`, `@(private)`, `@(link_name)`, `@(rodata)`, `@(require_results)`, `@(optimization_mode)`, `@(enable_target_feature)`, `@(static)`). It keeps each other attribute on its declaration, with no check, for the build program: `@(log_fact)` of modus is read by the build program of modus, not by the compiler.
-- **First-class inline assembly (`asm(...)`) procedures and intrinsics.** Low-level processor instructions are written either as intrinsics (`base:intrinsics`, e.g. `x86_cpuid`, `x86_xgetbv`, `x86_rdrand`, `x86_rdseed`) or directly as typed `asm(...)` procedures in the syntax of Modus:
+- **First-class inline assembly (`#asm(...)`) procedures and intrinsics.** Low-level processor instructions are written either as intrinsics (`base:intrinsics`, e.g. `x86_cpuid`, `x86_xgetbv`, `x86_rdrand`, `x86_rdseed`) or directly as typed `#asm(...)` procedures in the syntax of Modus:
 
   ```
-  name :: asm(param1: T1, param2: T2) -> (out1: R1, out2: R2) [
+  name :: #asm(param1: T1, param2: T2) -> (out1: R1, out2: R2) [
       param1 = %reg,
       param2 -> out1 = %reg,
       out2 = %flags.c,
@@ -113,7 +113,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
   }
   ```
 
-  An `asm(...)` procedure has a normal procedure type (0 or more scalar/pointer parameters and 0, 1, or multiple results), explicit register or flag bindings (`name = %reg`, `in -> out = %reg`, `out = %flags.<cc>`), optional `#volatile` and `#clobber` directives, and an x86-64 Intel-syntax instruction body where operands reference parameters/results (`name` or `$name`), physical registers (`%rax`, `%cr0`, `%dr6`, etc.), immediates, and memory operands (`[base + index * scale + disp]`, `[%gs: 16]`, `[%fs: 0]`). The backend allocates free registers for unpinned operands, preserves any callee-saved registers that the template pins or clobbers, emits exact x86-64 machine code bytes, and canonicalises narrow results. Calls to `asm(...)` procedures are never inlined, eliminated, merged, or hoisted, and `#clobber memory` acts as a full memory barrier in the optimiser. At compile time (`#run`), `asm(...)` procedures stop the interpreter with a diagnostic because their behaviour depends on the target processor.
+  An `#asm(...)` procedure has a normal procedure type (0 or more scalar/pointer parameters and 0, 1, or multiple results), explicit register or flag bindings (`name = %reg`, `in -> out = %reg`, `out = %flags.<cc>`), optional `#volatile` and `#clobber` directives, and an x86-64 Intel-syntax instruction body where operands reference parameters/results (`name` or `$name`), physical registers (`%rax`, `%cr0`, `%dr6`, etc.), immediates, and memory operands (`[base + index * scale + disp]`, `[%gs: 16]`, `[%fs: 0]`). The backend allocates free registers for unpinned operands, preserves any callee-saved registers that the template pins or clobbers, emits exact x86-64 machine code bytes, and canonicalises narrow results. Calls to `#asm(...)` procedures are never inlined, eliminated, merged, or hoisted, and `#clobber memory` acts as a full memory barrier in the optimiser. At compile time (`#run`), `#asm(...)` procedures stop the interpreter with a diagnostic because their behaviour depends on the target processor.
 - **The instructions of a kernel also exist as intrinsics**, one for each instruction or fixed sequence that modus runs. Each one takes its operands in the registers of the instruction, and the optimiser never removes or moves it:
 
   | Intrinsic | Instruction |
@@ -255,8 +255,7 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 - **The implicit context of Odin.** formula has its own ([context.md](context.md)). modus uses none of the Odin context in `src`.
 - **`[dynamic]T`, `map`, `any` and run-time type information** as parts of the language. Type information is a compile-time value; a program that needs it at run time writes its tables with `#run`. The `src` of modus has 1 `[dynamic]T`, no `map`, 3 `any` in 1 file and no `type_info_of` (report of 2026-12-01).
 - **`core:`.** The library of formula is `base:` (the runtime, the intrinsics, arenas, `Array`, `Map`). modus imports `core:` only in its copy of the cryptography of Odin, which is then a source module of modus.
-- **The linker of the host for `foreign` blocks.** A declaration with no body names an import; on Linux, the ELF wrapper fills the imports that reach the system ([../infrastructure/outputs.md](../infrastructure/outputs.md)).
-- **Inline assembly** (`asm()` of the fork), for now. Intrinsics replace it (section "Procedures").
+- **The linker of the host for `#foreign` blocks.** A declaration with no body names an import; on Linux, the ELF wrapper fills the imports that reach the system ([../infrastructure/outputs.md](../infrastructure/outputs.md)).
 - **Matrices, `bit_field`, `#relative`, `#unroll`.** The `src` of modus uses none (report of 2026-12-01).
 
 ## Refused forms

@@ -39,7 +39,7 @@ Once Modus or the standard library needs custom conventions (`Preserve_All` for 
 2. **Hidden indirect return interaction with slot pairing**: on Win64 (`slot_pairing = .Shared`), an indirect return consumes slot 0 (`rcx`) and shifts all subsequent integer and floating arguments by one slot. On SysV (`slot_pairing = .Independent`), an indirect return consumes `rdi` without shifting XMM slots.
 3. **Variadic arguments**: SysV requires `al` to hold the count of XMM argument registers used; Win64 mirrors floating variadic arguments into their paired integer registers.
 4. **Non-standard exits and frames**: interrupts (`iretq`, optional CPU error code on stack), syscalls (`sysretq`), and naked stubs (`return_kind = .Naked`) differ from normal `ret` frames and must be explicit in `Abi_Descriptor`.
-5. **Architecture scoping**: register enums belong to a target architecture (`when FORMULA_ARCH == .X86_64`). A convention value is bound to its `architecture` field and rejected on a mismatched target.
+5. **Architecture scoping**: register enums belong to a target architecture (`#if FORMULA_ARCH == .X86_64`). A convention value is bound to its `architecture` field and rejected on a mismatched target.
 
 ## Refused forms
 

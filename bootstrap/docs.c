@@ -397,8 +397,8 @@ static Text doc_comment_trailing(Arena *arena, Source *s, u32 file, u32 offset) 
     return result;
 }
 
-// Module doc comment: either directly above `module name`, or a `//` block
-// directly after `module name` separated from the first declaration by a blank line.
+// Module doc comment: either directly above `#module name`, or a `//` block
+// directly after `#module name` separated from the first declaration by a blank line.
 static Text doc_comment_module(Arena *arena, Source *s, u32 file) {
     u32 fstart = s->file_starts[file];
     u32 fend = s->file_ends[file];
@@ -407,11 +407,11 @@ static Text doc_comment_module(Arena *arena, Source *s, u32 file) {
     u32 mod_offset = first_tok < s->token_count ? s->token_starts[first_tok] : fstart;
     Text result = doc_comment_above(arena, s, file, mod_offset);
     if (result.count == 0) {
-        // Advance past the `module <name>` line.
+        // Advance past the `#module <name>` line.
         u32 at = mod_offset;
         while (at < fend && text[at] != '\n') at++;
         if (at < fend && text[at] == '\n') at++;
-        // Allow at most one blank line after `module <name>`.
+        // Allow at most one blank line after `#module <name>`.
         u32 probe = at;
         while (probe < fend && (text[probe] == ' ' || text[probe] == '\t' || text[probe] == '\r')) probe++;
         if (probe < fend && text[probe] == '\n') at = probe + 1;

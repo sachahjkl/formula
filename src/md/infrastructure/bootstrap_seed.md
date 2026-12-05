@@ -52,7 +52,7 @@ hex0.hex  ──► hex0      ──► hex2      ──► m0        ──► 
 - **CLI**: `fm0 <input.fm> <output.hex2>`.
 - **Design decision — emit `hex2` text instead of raw ELF/PE bytes**: `fm0` writes symbolic `hex2` text (`:fn_name`, `%fn_name`, `:L<n>`, `%L<n>`, `:S<n>`) and delegates linking, forward-call resolution, branch patching, and padding to Stage 1 `hex2`. This eliminates duplicate relocation logic inside `fm0`, makes `fm0`'s output directly auditable as plain text, and lets Linux `fm0` and Windows `fm0.exe` share the exact same compiler core byte for byte.
 - **Language surface supported today (Formula-0)**:
-  - `module <name>`, `//` and `/* ... */` comments.
+  - `#module <name>`, `//` and `/* ... */` comments.
   - Top-level integer constants (`NAME :: 123`, hex `0x...`, char literals `'A'`, negative constants).
   - Top-level procedures (`name :: proc(a: T, b: T) -> T { ... }`, up to 6 SysV AMD64 parameters, recursive and forward calls).
   - Local declarations (`x := expr`, `x: T = expr`), assignments (`x = expr`), up to 256 locals per procedure.
@@ -81,15 +81,15 @@ hex0.hex  ──► hex0      ──► hex2      ──► m0        ──► 
 `fm0` compiles standalone systems programs written in Formula-0 today, but `src/` plus its imported `library/` modules (`library/lexer`, `library/parser`, `library/memory`, `library/hash`, `library/strings`, `library/elf`, `library/pe`) totals 27 files and 56,580 lines of full Formula.
 
 Measured construct usage across those 27 files (including parser/checker self-references):
-- Multi-file `import` resolution and `#collection` / `formula:*` / `base:*` modules
+- Multi-file `#import` resolution and `#collection` / `formula:*` / `base:*` modules
 - Aggregate types: `struct` (181), `enum` (82), `union` (47), `bit_set` (83), `distinct` (8), slices `[]T`, fixed arrays `[N]T`, `string` fat pointers (`ptr + len`), and `transmute` (254)
-- Control flow and helpers: `switch` (35), `defer` (26), `when` (95), `using` (55), `or_return` / `or_else` / `or_break` (22), multiple return values, procedure overloading `proc{...}` (12)
+- Control flow and helpers: `switch` (35), `defer` (26), `#if` (95), `using` (55), `or_return` / `or_else` / `or_break` (22), multiple return values, procedure overloading `proc{...}` (12)
 - Metaprogramming and build script execution: `#run` (135) and `base:compiler` (`src/build.fm`)
 - Platform targets: `fm0` currently emits Linux ELF64 `.hex2` preamble; adding a `--pe` / Windows PE32+ preamble to `fm0` (emitting Win64 entry + `kernel32.dll` IAT + `win64` call wrapper) enables native `.exe` output from Formula-0 on Windows as well.
 
 The clean next stage is **`fm1`**, written directly in Formula-0 (compiled by `fm0`):
 1. Add a Windows PE32+ emitter mode to `fm0` so `fm1` builds natively on both Linux and Windows.
-2. Implement `fm1` in Formula-0 (~4,000–6,000 lines of straightforward arena-backed Formula-0 with zero optimization passes): multi-file loader, `struct`/`enum`/`union`/`bit_set`/`slice`/`string` layout, `switch`/`defer`/`when`/multi-return, minimal `#run` AST evaluator for `src/build.fm`, and unoptimized x86-64 codegen targeting `hex2` (or direct ELF64/PE32+).
+2. Implement `fm1` in Formula-0 (~4,000–6,000 lines of straightforward arena-backed Formula-0 with zero optimization passes): multi-file loader, `struct`/`enum`/`union`/`bit_set`/`slice`/`string` layout, `switch`/`defer`/`#if`/multi-return, minimal `#run` AST evaluator for `src/build.fm`, and unoptimized x86-64 codegen targeting `hex2` (or direct ELF64/PE32+).
 3. Compile `src/` with `fm1` -> `stage1`, then compile `src/` with `stage1` -> `stage2` -> `stage3`, verifying `SHA256(stage2) == SHA256(stage3)` against the existing C11-bootstrapped `stage2` (diverse double compilation!).
 
 ## Refused Forms

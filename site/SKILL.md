@@ -39,7 +39,7 @@ Flags can appear before or after the subcommand:
 | `--no-simd` | Disable implicit SIMD and XMM instructions (required for OS kernels). |
 | `--target linux\|windows\|modus` | Select the target OS (`--target=...` also accepted). |
 | `-o <path>`, `--out <path>` | Set the output executable path or the build output directory (`--out=...` also accepted). |
-| `--collection name=folder` | Bind `import "name:path"` to `folder` (`--collection=...` also accepted). Repeat for multiple collections. |
+| `--collection name=folder` | Bind `#import "name:path"` to `folder` (`--collection=...` also accepted). Repeat for multiple collections. |
 | `--define NAME=value`, `-D NAME=value` | Define a compile-time constant read by `#config(NAME, default)`. Bare `-D NAME` sets `true`. |
 | `--private` | Include private declarations in `formula docs` output. |
 | `--` | Pass all remaining arguments directly to the executed program in `formula run`. |

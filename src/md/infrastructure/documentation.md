@@ -6,10 +6,10 @@ The documentation system turns compiler facts and plain `//` comments into a sta
 
 ## Doc comments
 
-- **Plain `//` comments only.** A doc comment is a contiguous run of `//` lines directly above the `module` header, a top-level declaration, a `struct` field, an `enum` member, or a `union` variant.
+- **Plain `//` comments only.** A doc comment is a contiguous run of `//` lines directly above the `#module` header, a top-level declaration, a `struct` field, an `enum` member, or a `union` variant.
 - **Separation by blank line.** An empty line breaks the run, so copyright headers or section banners separated by a blank line do not attach to the declaration below.
 - **Trailing single-line comments.** When a `struct` field, `enum` member, or constant has no leading doc comment block, a trailing `//` comment on the same line attaches as its doc comment.
-- **Module doc comment.** Either the contiguous `//` block directly above `module name` or the contiguous `//` block directly after `module name` (before the first `import` or declaration, with at most one blank line after `module name`) documents the module.
+- **Module doc comment.** Either the contiguous `//` block directly above `#module name` or the contiguous `//` block directly after `#module name` (before the first `#import` or declaration, with at most one blank line after `#module name`) documents the module.
 - **No Javadoc tags.** Do not use `@param`, `@return`, or XML tags. Write plain technical prose and refer to parameters by name in backticks.
 
 ## Cross-references and runnable examples

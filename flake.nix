@@ -75,11 +75,11 @@
         cd "$TMPDIR"
         test "$($out/bin/formula --version)" = "formula 0.5.1"
         cat > "$TMPDIR/nix_smoke.fm" <<'EOF'
-        module nix_smoke
+        #module nix_smoke
 
-        import "formula:memory"
-        import "formula:path"
-        import "formula:temporal"
+        #import "formula:memory"
+        #import "formula:path"
+        #import "formula:temporal"
 
         // run: check_pkg() == 1
         check_pkg :: proc() -> int {
