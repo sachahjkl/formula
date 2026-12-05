@@ -24,34 +24,115 @@ u32 field_find(Types *types, u32 type, Text name) {
     return result;
 }
 
-// A field of a record that a field with using holds, at any depth: the
-// field, and the offset of the record that holds it.
-static u32 field_through_using(Types *types, u32 type, Text name, u64 *offset) {
+static u32 field_using_path_rec(
+    Types *types, u32 type, Text name, bool allow_pointer,
+    u64 accum_offset,
+    u64 *deref_offsets, u32 *deref_count, u32 max_derefs,
+    u64 *final_offset,
+    u32 *visited, u32 visited_count
+) {
     u32 result = 0;
     u32 first = types->field_firsts[type];
-    for (u32 i = 0; i < types->field_counts[type] && result == 0; i++) {
-        u32 holder = first + i;
-        u32 holder_type = types->field_types[holder];
-        if ((types->field_flags[holder] & FIELD_USING) && types->kinds[holder_type] == KIND_STRUCT) {
-            u64 inner = 0;
-            u32 found = field_find(types, holder_type, name);
-            if (found == 0) found = field_through_using(types, holder_type, name, &inner);
-            if (found != 0) {
-                result = found;
-                *offset = types->field_offsets[holder] + inner;
+    u32 count = types->field_counts[type];
+    for (u32 i = 0; i < count && result == 0; i++) {
+        if (text_equal(types->field_names[first + i], name)) {
+            *final_offset = accum_offset + types->field_offsets[first + i];
+            result = first + i;
+        }
+    }
+    bool cycle = false;
+    for (u32 v = 0; v < visited_count && !cycle; v++) {
+        if (visited[v] == type) cycle = true;
+    }
+    if (result == 0 && !cycle && visited_count < 32) {
+        visited[visited_count] = type;
+        for (u32 i = 0; i < count && result == 0; i++) {
+            u32 holder = first + i;
+            if ((types->field_flags[holder] & FIELD_USING) == 0) continue;
+            u32 holder_type = types->field_types[holder];
+            u64 holder_off = accum_offset + types->field_offsets[holder];
+            if (types->kinds[holder_type] == KIND_STRUCT) {
+                u32 saved_derefs = *deref_count;
+                u32 found = field_using_path_rec(
+                    types, holder_type, name, allow_pointer,
+                    holder_off,
+                    deref_offsets, deref_count, max_derefs,
+                    final_offset,
+                    visited, visited_count + 1
+                );
+                if (found != 0) result = found;
+                else *deref_count = saved_derefs;
+            } else if (allow_pointer && types->kinds[holder_type] == KIND_POINTER &&
+                       types->kinds[types->elements[holder_type]] == KIND_STRUCT &&
+                       *deref_count < max_derefs) {
+                u32 saved_derefs = *deref_count;
+                deref_offsets[*deref_count] = holder_off;
+                (*deref_count)++;
+                u32 found = field_using_path_rec(
+                    types, types->elements[holder_type], name, allow_pointer,
+                    0,
+                    deref_offsets, deref_count, max_derefs,
+                    final_offset,
+                    visited, visited_count + 1
+                );
+                if (found != 0) result = found;
+                else *deref_count = saved_derefs;
             }
         }
     }
     return result;
 }
 
+u32 field_using_path(Types *types, u32 type, Text name, bool allow_pointer, u64 *deref_offsets, u32 *deref_count, u32 max_derefs, u64 *final_offset) {
+    u32 visited[32];
+    *deref_count = 0;
+    *final_offset = 0;
+    u32 result = 0;
+    if (types->kinds[type] == KIND_STRUCT) {
+        result = field_using_path_rec(types, type, name, allow_pointer, 0, deref_offsets, deref_count, max_derefs, final_offset, visited, 0);
+    }
+    return result;
+}
+
+static bool type_struct_has_using_base_rec(Types *types, u32 sub_struct, u32 base_struct, u32 *visited, u32 visited_count) {
+    bool result = false;
+    bool cycle = false;
+    for (u32 v = 0; v < visited_count && !cycle; v++) {
+        if (visited[v] == sub_struct) cycle = true;
+    }
+    if (!cycle && visited_count < 32 && types->kinds[sub_struct] == KIND_STRUCT) {
+        visited[visited_count] = sub_struct;
+        u32 first = types->field_firsts[sub_struct];
+        u32 count = types->field_counts[sub_struct];
+        for (u32 i = 0; i < count && !result; i++) {
+            u32 holder = first + i;
+            if ((types->field_flags[holder] & FIELD_USING) == 0 || types->field_offsets[holder] != 0) continue;
+            u32 holder_type = types->field_types[holder];
+            if (holder_type == base_struct) {
+                result = true;
+            } else if (types->kinds[holder_type] == KIND_STRUCT) {
+                result = type_struct_has_using_base_rec(types, holder_type, base_struct, visited, visited_count + 1);
+            }
+        }
+    }
+    return result;
+}
+
+bool type_struct_has_using_base(Types *types, u32 sub_struct, u32 base_struct) {
+    u32 visited[32];
+    bool result = false;
+    if (sub_struct != TYPE_INVALID && base_struct != TYPE_INVALID && types->kinds[sub_struct] == KIND_STRUCT && types->kinds[base_struct] == KIND_STRUCT) {
+        result = type_struct_has_using_base_rec(types, sub_struct, base_struct, visited, 0);
+    }
+    return result;
+}
+
 // A field of a record directly or through any depth of using fields, or 0.
 u32 field_find_reachable(Types *types, u32 type, Text name) {
-    u32 result = field_find(types, type, name);
-    if (result == 0) {
-        u64 offset = 0;
-        result = field_through_using(types, type, name, &offset);
-    }
+    u64 derefs[16];
+    u32 deref_count = 0;
+    u64 final_off = 0;
+    u32 result = field_using_path(types, type, name, true, derefs, &deref_count, 16, &final_off);
     return result;
 }
 
@@ -236,20 +317,26 @@ static Operand check_value_selector(Checker *c, u32 node) {
         } else {
             u32 field = kind == KIND_STRUCT ? field_find(types, type, name) : 0;
             u64 extra = 0;
-            if (field == 0 && kind == KIND_STRUCT) field = field_through_using(types, type, name, &extra);
+            u32 deref_count = 0;
+            if (field == 0 && kind == KIND_STRUCT) {
+                u64 derefs[16];
+                u64 final_off = 0;
+                field = field_using_path(types, type, name, true, derefs, &deref_count, 16, &final_off);
+                if (field != 0 && deref_count == 0) extra = final_off - types->field_offsets[field];
+            }
             if (field == 0) {
                 error_with_type(c, node, "the record has no field of this name", type);
                 suggest_field(c, type, name);
             } else {
                 program->node_entities[node] = field;
-                // The offset of the record of a field reached through using;
-                // stored on result so record() preserves it in node_constants.
-                result.constant = (u32)extra;
-                result.mode = mode;
+                // The offset of the record of a field reached through value using,
+                // or 0x80000000u when the using chain traverses a pointer-to-struct.
+                result.constant = deref_count > 0 ? 0x80000000u : (u32)extra;
+                result.mode = deref_count > 0 ? MODE_VARIABLE : mode;
                 result.type = types->field_types[field];
                 // A field of a constant record whose value is a constant is
                 // a constant too, as WHOLE.pages / 2 in another constant.
-                u32 known = extra == 0 && kind == KIND_STRUCT ? constant_field(c, operand_node, type, field) : 0;
+                u32 known = deref_count == 0 && extra == 0 && kind == KIND_STRUCT ? constant_field(c, operand_node, type, field) : 0;
                 if (known != 0) {
                     result.mode = MODE_CONSTANT;
                     result.constant = known - 1;

@@ -89,11 +89,26 @@ typedef enum Builtin {
     BUILTIN_TYPE_IS_NUMERIC,
     BUILTIN_TYPE_IS_FLOAT,
     BUILTIN_TYPE_IS_UNSIGNED,
+    BUILTIN_TYPE_IS_SIGNED,
+    BUILTIN_TYPE_IS_BOOLEAN,
     BUILTIN_TYPE_IS_ENUM,
     BUILTIN_TYPE_IS_STRUCT,
+    BUILTIN_TYPE_IS_UNION,
+    BUILTIN_TYPE_IS_BIT_SET,
+    BUILTIN_TYPE_IS_POINTER,
+    BUILTIN_TYPE_IS_MULTI_POINTER,
+    BUILTIN_TYPE_IS_SLICE,
+    BUILTIN_TYPE_IS_ARRAY,
+    BUILTIN_TYPE_IS_STRING,
+    BUILTIN_TYPE_IS_PROC,
+    BUILTIN_TYPE_IS_ORDERED,
     BUILTIN_TYPE_IS_SIMD_VECTOR,
     BUILTIN_TYPE_IS_SIMPLE_COMPARE,
     BUILTIN_TYPE_STRUCT_HAS_IMPLICIT_PADDING,
+    BUILTIN_TYPE_PROC_PARAM_COUNT,
+    BUILTIN_TYPE_PROC_RETURN_COUNT,
+    BUILTIN_TYPE_PROC_PARAM_TYPE,
+    BUILTIN_TYPE_ELEM_TYPE,
     BUILTIN_ATOMIC_LOAD,
     BUILTIN_ATOMIC_STORE,
     BUILTIN_ATOMIC_ADD,
@@ -376,6 +391,12 @@ Text procedure_name(Program *program, u32 procedure);
 
 bool check(Arena *arena, Program *program);
 bool generate(Arena *arena, Program *program);
+
+// Resolves a field through recursive `using` struct fields (value structs and,
+// when allow_pointer is true, pointer-to-struct fields such as COM vtables).
+u32 field_using_path(Types *types, u32 type, Text name, bool allow_pointer, u64 *deref_offsets, u32 *deref_count, u32 max_derefs, u64 *final_offset);
+// True when sub_struct embeds base_struct via recursive `using` value-struct fields at offset 0.
+bool type_struct_has_using_base(Types *types, u32 sub_struct, u32 base_struct);
 
 // A push_context of the short form (field = value): the current context with
 // changed fields. Not an assignment context = value, whose value is whole.

@@ -3087,7 +3087,22 @@ static u32 lower_address(Lowerer *l, u32 node) {
             // Through a pointer, the pointer is the address of the record; a
             // record in memory gives its address as its value.
             u32 base = lower_expression(l, s->node_a[node]);
-            result = address_add(l, base, types->field_offsets[field] + program->node_constants[node]);
+            if ((program->node_constants[node] & 0x80000000u) != 0) {
+                u32 rec_type = program->node_types[s->node_a[node]];
+                if (types->kinds[rec_type] == KIND_POINTER) rec_type = types->elements[rec_type];
+                u64 deref_offsets[16];
+                u32 deref_count = 0;
+                u64 final_offset = 0;
+                field_using_path(types, rec_type, token_text(s, s->node_tokens[node]), true, deref_offsets, &deref_count, 16, &final_offset);
+                u32 addr = base;
+                for (u32 di = 0; di < deref_count; di++) {
+                    u32 ptr_slot = address_add(l, addr, deref_offsets[di]);
+                    addr = emit(l, IR_LOAD, IR_64, ptr_slot, IR_NO_VALUE, IR_NO_VALUE);
+                }
+                result = address_add(l, addr, final_offset);
+            } else {
+                result = address_add(l, base, types->field_offsets[field] + program->node_constants[node]);
+            }
         }
         break;
     }

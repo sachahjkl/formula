@@ -620,9 +620,11 @@ bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *pl
         bool drops_volatile = ((types->flags[operand->type] & TYPE_FLAG_VOLATILE) != 0) &&
                               ((types->flags[type] & TYPE_FLAG_VOLATILE) == 0);
         bool same_element = types->elements[operand->type] == types->elements[type];
+        bool using_subptr = from == KIND_POINTER && to == KIND_POINTER &&
+                            type_struct_has_using_base(types, types->elements[operand->type], types->elements[type]);
         bool implicit = !drops_volatile && (
                         (from == KIND_POINTER && to == KIND_RAWPTR) ||
-                        (from == KIND_POINTER && to == KIND_POINTER && same_element) ||
+                        (from == KIND_POINTER && to == KIND_POINTER && (same_element || using_subptr)) ||
                         (from == KIND_MULTI_POINTER && to == KIND_MULTI_POINTER && same_element) ||
                         (from == KIND_POINTER && to == KIND_MULTI_POINTER && same_element) ||
                         (from == KIND_MULTI_POINTER && to == KIND_POINTER && same_element) ||
@@ -2453,8 +2455,19 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
     case BUILTIN_TYPE_IS_NUMERIC:
     case BUILTIN_TYPE_IS_FLOAT:
     case BUILTIN_TYPE_IS_UNSIGNED:
+    case BUILTIN_TYPE_IS_SIGNED:
+    case BUILTIN_TYPE_IS_BOOLEAN:
     case BUILTIN_TYPE_IS_ENUM:
     case BUILTIN_TYPE_IS_STRUCT:
+    case BUILTIN_TYPE_IS_UNION:
+    case BUILTIN_TYPE_IS_BIT_SET:
+    case BUILTIN_TYPE_IS_POINTER:
+    case BUILTIN_TYPE_IS_MULTI_POINTER:
+    case BUILTIN_TYPE_IS_SLICE:
+    case BUILTIN_TYPE_IS_ARRAY:
+    case BUILTIN_TYPE_IS_STRING:
+    case BUILTIN_TYPE_IS_PROC:
+    case BUILTIN_TYPE_IS_ORDERED:
     case BUILTIN_TYPE_IS_SIMD_VECTOR:
     case BUILTIN_TYPE_IS_SIMPLE_COMPARE:
     case BUILTIN_TYPE_STRUCT_HAS_IMPLICIT_PADDING: {
@@ -2466,12 +2479,23 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
             Type_Kind kind = (Type_Kind)types->kinds[type];
             bool value = false;
             switch (builtin) {
-            case BUILTIN_TYPE_IS_INTEGER: value = kind == KIND_INTEGER; break;
-            case BUILTIN_TYPE_IS_NUMERIC: value = kind == KIND_INTEGER || kind == KIND_FLOAT; break;
-            case BUILTIN_TYPE_IS_FLOAT: value = kind == KIND_FLOAT; break;
+            case BUILTIN_TYPE_IS_INTEGER: value = kind == KIND_INTEGER || kind == KIND_UNTYPED_INTEGER; break;
+            case BUILTIN_TYPE_IS_NUMERIC: value = kind == KIND_INTEGER || kind == KIND_FLOAT || kind == KIND_UNTYPED_INTEGER || kind == KIND_UNTYPED_FLOAT; break;
+            case BUILTIN_TYPE_IS_FLOAT: value = kind == KIND_FLOAT || kind == KIND_UNTYPED_FLOAT; break;
             case BUILTIN_TYPE_IS_UNSIGNED: value = kind == KIND_INTEGER && !(types->flags[type] & TYPE_FLAG_SIGNED); break;
+            case BUILTIN_TYPE_IS_SIGNED: value = (types->flags[type] & TYPE_FLAG_SIGNED) != 0; break;
+            case BUILTIN_TYPE_IS_BOOLEAN: value = kind == KIND_BOOLEAN || kind == KIND_UNTYPED_BOOLEAN; break;
             case BUILTIN_TYPE_IS_ENUM: value = kind == KIND_ENUM; break;
             case BUILTIN_TYPE_IS_STRUCT: value = kind == KIND_STRUCT; break;
+            case BUILTIN_TYPE_IS_UNION: value = kind == KIND_UNION; break;
+            case BUILTIN_TYPE_IS_BIT_SET: value = kind == KIND_BIT_SET; break;
+            case BUILTIN_TYPE_IS_POINTER: value = kind == KIND_POINTER || kind == KIND_MULTI_POINTER || kind == KIND_RAWPTR; break;
+            case BUILTIN_TYPE_IS_MULTI_POINTER: value = kind == KIND_MULTI_POINTER; break;
+            case BUILTIN_TYPE_IS_SLICE: value = kind == KIND_SLICE; break;
+            case BUILTIN_TYPE_IS_ARRAY: value = kind == KIND_ARRAY; break;
+            case BUILTIN_TYPE_IS_STRING: value = kind == KIND_STRING || kind == KIND_UNTYPED_STRING || kind == KIND_CSTRING; break;
+            case BUILTIN_TYPE_IS_PROC: value = kind == KIND_PROCEDURE; break;
+            case BUILTIN_TYPE_IS_ORDERED: value = kind == KIND_INTEGER || kind == KIND_FLOAT || kind == KIND_ENUM || kind == KIND_STRING; break;
             case BUILTIN_TYPE_IS_SIMD_VECTOR: value = kind == KIND_SIMD; break;
             case BUILTIN_TYPE_IS_SIMPLE_COMPARE:
                 value = kind == KIND_INTEGER || kind == KIND_BOOLEAN || kind == KIND_ENUM || kind == KIND_POINTER || kind == KIND_RAWPTR || kind == KIND_BIT_SET;
@@ -2486,6 +2510,62 @@ static Operand check_builtin(Checker *c, u32 node, Builtin builtin, u32 expected
             default: break;
             }
             result = constant_operand(TYPE_UNTYPED_BOOLEAN, constant_boolean(c, value));
+        }
+        break;
+    }
+    case BUILTIN_TYPE_PROC_PARAM_COUNT:
+    case BUILTIN_TYPE_PROC_RETURN_COUNT: {
+        Operand operand = count == 1 ? check_expression(c, items[0], TYPE_INVALID) : invalid();
+        if (operand.mode != MODE_TYPE) {
+            error_at(c, node, "this intrinsic takes one type");
+        } else {
+            u32 type = operand.type;
+            u64 v = 0;
+            if ((Type_Kind)types->kinds[type] == KIND_PROCEDURE) {
+                v = builtin == BUILTIN_TYPE_PROC_PARAM_COUNT ? types->field_counts[type] : types->result_counts[type];
+            }
+            result = constant_operand(TYPE_UNTYPED_INTEGER, constant_integer(c, int128_from_u64(v)));
+        }
+        break;
+    }
+    case BUILTIN_TYPE_PROC_PARAM_TYPE: {
+        if (count != 2) {
+            error_at(c, node, "type_proc_parameter_type takes a procedure type and a constant index");
+        } else {
+            Operand op_type = check_expression(c, items[0], TYPE_INVALID);
+            Operand op_index = check_expression(c, items[1], TYPE_INT);
+            if (op_type.mode != MODE_TYPE) {
+                error_at(c, items[0], "type_proc_parameter_type takes a procedure type");
+            } else if ((Type_Kind)types->kinds[op_type.type] != KIND_PROCEDURE) {
+                error_with_type(c, items[0], "type_proc_parameter_type requires a procedure type, not", op_type.type);
+            } else if (op_index.mode != MODE_CONSTANT || !type_is_integer(types, op_index.type)) {
+                error_at(c, items[1], "type_proc_parameter_type requires a constant integer index");
+            } else {
+                Int128 idx_val = c->program->constants.integers[op_index.constant];
+                if (int128_is_negative(idx_val) || idx_val.low >= types->field_counts[op_type.type]) {
+                    error_at(c, items[1], "type_proc_parameter_type index is out of range");
+                } else {
+                    u32 param_type = types->field_types[types->field_firsts[op_type.type] + (u32)idx_val.low];
+                    result.mode = MODE_TYPE;
+                    result.type = param_type;
+                }
+            }
+        }
+        break;
+    }
+    case BUILTIN_TYPE_ELEM_TYPE: {
+        Operand operand = count == 1 ? check_expression(c, items[0], TYPE_INVALID) : invalid();
+        if (operand.mode != MODE_TYPE) {
+            error_at(c, node, "type_elem_type takes one type");
+        } else {
+            u32 type = operand.type;
+            Type_Kind kind = (Type_Kind)types->kinds[type];
+            if (kind == KIND_POINTER || kind == KIND_MULTI_POINTER || kind == KIND_SLICE || kind == KIND_ARRAY || kind == KIND_SIMD || kind == KIND_SOA) {
+                result.mode = MODE_TYPE;
+                result.type = types->elements[type];
+            } else {
+                error_with_type(c, items[0], "type_elem_type requires a pointer, slice, array, or #simd type, not", type);
+            }
         }
         break;
     }
@@ -2645,9 +2725,11 @@ static bool assignable(Checker *c, Operand operand, u32 type) {
         bool drops_volatile = ((types->flags[operand.type] & TYPE_FLAG_VOLATILE) != 0) &&
                               ((types->flags[type] & TYPE_FLAG_VOLATILE) == 0);
         bool same_element = types->elements[operand.type] == types->elements[type];
+        bool using_subptr = from == KIND_POINTER && to == KIND_POINTER &&
+                            type_struct_has_using_base(types, types->elements[operand.type], types->elements[type]);
         result = !drops_volatile && (
                  (from == KIND_POINTER && to == KIND_RAWPTR) ||
-                 (from == KIND_POINTER && to == KIND_POINTER && same_element) ||
+                 (from == KIND_POINTER && to == KIND_POINTER && (same_element || using_subptr)) ||
                  (from == KIND_MULTI_POINTER && to == KIND_MULTI_POINTER && same_element) ||
                  (from == KIND_POINTER && to == KIND_MULTI_POINTER && same_element) ||
                  (from == KIND_MULTI_POINTER && to == KIND_POINTER && same_element) ||

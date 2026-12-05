@@ -191,6 +191,7 @@ static bool check_target(Checker *c, u32 node, Operand *operand) {
         // The root name of x.f[i]: a parameter takes no value, as in Odin.
         u32 root = node;
         while (s->node_kinds[root] == NODE_SELECTOR || s->node_kinds[root] == NODE_INDEX) {
+            if (s->node_kinds[root] == NODE_SELECTOR && (c->program->node_constants[root] & 0x80000000u) != 0) break;
             u32 inner = s->node_a[root];
             u32 inner_type = c->program->node_types[inner];
             if (c->types->kinds[inner_type] == KIND_POINTER || c->types->kinds[inner_type] == KIND_SLICE || c->types->kinds[inner_type] == KIND_MULTI_POINTER) break;

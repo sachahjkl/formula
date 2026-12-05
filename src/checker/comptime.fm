@@ -641,6 +641,97 @@ ct_run_defers_down_to :: proc(ev: ^Ct_Eval, min_scope: u32, pop_them: bool) {
 	ev.flow = saved_flow
 }
 
+ct_resolve_struct_field_rec :: proc(
+	ev:            ^Ct_Eval,
+	file_index:    u32,
+	tok:           u32,
+	base_ptr:      ^Ct_Value,
+	fname:         string,
+	visited:       []u32,
+	visited_count: u32,
+) -> (ptr: ^Ct_Value, is_pool: u32, slot_idx: i64, ok: bool) {
+	p := ev.program
+	bt := type_unwrap_distinct(p, base_ptr.type_id)
+	if bt == TYPE_INVALID || p.types[bt].kind != .Struct do return nil, 0, 0, false
+	t := p.types[bt]
+	fid, found := lookup_struct_field(p, bt, fname)
+	if found {
+		rel := fid - t.first_field
+		slot := base_ptr.first_elem + rel
+		return &ev.pool[slot], 1, i64(slot), true
+	}
+	for vi in u32(0) ..< visited_count {
+		if visited[vi] == bt do return nil, 0, 0, false
+	}
+	if int(visited_count) >= len(visited) do return nil, 0, 0, false
+	visited[visited_count] = bt
+	for i := t.first_field; i < t.first_field + t.field_count; i += 1 {
+		fi := p.fields[i]
+		if !fi.is_using do continue
+		rel := i - t.first_field
+		ft := type_unwrap_distinct(p, fi.type_id)
+		if p.types[ft].kind == .Struct {
+			_, _, reachable := lookup_struct_field_deep_any(p, ft, fname)
+			if reachable {
+				sub_slot := base_ptr.first_elem + rel
+				if t.is_raw_union {
+					saved_err := ev.had_error
+					saved_err_cnt := p.error_count
+					saved_err_len := p.error_output.length
+					rp, rpool, ridx, rok := ct_resolve_struct_field_rec(ev, file_index, tok, &ev.pool[sub_slot], fname, visited, visited_count + 1)
+					if rok do return rp, rpool, ridx, true
+					// A `#raw_union` stores sibling aliases in separate comptime slots; try later active aliases.
+					ev.had_error = saved_err
+					p.error_count = saved_err_cnt
+					p.error_output.length = saved_err_len
+					continue
+				}
+				return ct_resolve_struct_field_rec(ev, file_index, tok, &ev.pool[sub_slot], fname, visited, visited_count + 1)
+			}
+		} else if p.types[ft].kind == .Pointer && !p.types[ft].is_multi {
+			pointee := type_unwrap_distinct(p, p.types[ft].element_type)
+			if p.types[pointee].kind == .Struct {
+				_, _, reachable := lookup_struct_field_deep_any(p, pointee, fname)
+				if reachable {
+					pv := &ev.pool[base_ptr.first_elem + rel]
+					if pv.kind != .Pointer {
+						if t.is_raw_union do continue
+						ct_fail(ev, file_index, tok, "nil pointer dereference in #run")
+						return nil, 0, 0, false
+					}
+					target: ^Ct_Value = nil
+					if pv.first_elem == 0 {
+						if pv.int_val < 0 || pv.int_val >= i64(ev.local_count) {
+							ct_fail(ev, file_index, tok, "dangling local pointer in #run")
+							return nil, 0, 0, false
+						}
+						target = &ev.locals[pv.int_val].value
+					} else {
+						if pv.int_val < 0 || pv.int_val >= i64(ev.pool_count) {
+							ct_fail(ev, file_index, tok, "dangling pool pointer in #run")
+							return nil, 0, 0, false
+						}
+						target = &ev.pool[pv.int_val]
+					}
+					if t.is_raw_union {
+						saved_err := ev.had_error
+						saved_err_cnt := p.error_count
+						saved_err_len := p.error_output.length
+						rp, rpool, ridx, rok := ct_resolve_struct_field_rec(ev, file_index, tok, target, fname, visited, visited_count + 1)
+						if rok do return rp, rpool, ridx, true
+						ev.had_error = saved_err
+						p.error_count = saved_err_cnt
+						p.error_output.length = saved_err_len
+						continue
+					}
+					return ct_resolve_struct_field_rec(ev, file_index, tok, target, fname, visited, visited_count + 1)
+				}
+			}
+		}
+	}
+	return nil, 0, 0, false
+}
+
 // Resolves a mutable lvalue target to a pointer to its `Ct_Value` cell in `ev.locals` or `ev.pool`,
 // plus its `(is_pool, slot_idx)` location for taking compile-time addresses (`&x`).
 ct_resolve_lvalue_loc :: proc(ev: ^Ct_Eval, file_index: u32, node: u32) -> (ptr: ^Ct_Value, is_pool: u32, slot_idx: i64, ok: bool) {
@@ -723,20 +814,19 @@ ct_resolve_lvalue_loc :: proc(ev: ^Ct_Eval, file_index: u32, node: u32) -> (ptr:
 				base_ptr = &ev.pool[base_ptr.int_val]
 			}
 		}
-		bt := base_ptr.type_id
+		bt := type_unwrap_distinct(p, base_ptr.type_id)
 		if bt == TYPE_INVALID || p.types[bt].kind != .Struct {
 			ct_fail(ev, file_index, n.token, "field assignment requires struct in #run")
 			return nil, 0, 0, false
 		}
 		fname := node_tok_text(p, file_index, n.token)
-		fid, found := lookup_struct_field(p, bt, fname)
-		if !found {
-			ct_fail(ev, file_index, n.token, "unknown struct field in #run")
+		visited: [32]u32
+		rptr, ris_pool, rslot, rfound := ct_resolve_struct_field_rec(ev, file_index, n.token, base_ptr, fname, visited[:], 0)
+		if !rfound {
+			if !ev.had_error do ct_fail(ev, file_index, n.token, "unknown struct field in #run")
 			return nil, 0, 0, false
 		}
-		rel := fid - p.types[bt].first_field
-		slot := base_ptr.first_elem + rel
-		return &ev.pool[slot], 1, i64(slot), true
+		return rptr, ris_pool, rslot, true
 	}
 	if n.kind == .Expr_Index {
 		base_ptr, _, _, bok := ct_resolve_lvalue_loc(ev, file_index, n.a)
@@ -1310,10 +1400,12 @@ ct_call_proc_with_type :: proc(ev: ^Ct_Eval, sym_id: u32, proc_type_id: u32, arg
 		}
 	}
 
+	saved_poly_count := p.poly_binding_count
 	ct_eval_stmt(ev, sym.file_index, decl.c, proc_type_id)
 	if !ev.had_error {
 		ct_run_defers_down_to(ev, 0, true)
 	}
+	p.poly_binding_count = saved_poly_count
 	result := ev.return_val
 
 	ev.frame_depth -= 1
@@ -1573,6 +1665,14 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, expected: u32) ->
 		if uv.kind == .Aggregate && uv.elem_count > 0 do return ct_clone_value(ev, ev.pool[uv.first_elem], file_index, n.token)
 		return ct_zero_value(ev, target_t, file_index, n.token)
 	}
+	if n.kind == .Type_Pointer || n.kind == .Type_Slice || n.kind == .Type_Array || n.kind == .Type_Simd || n.kind == .Type_Bit_Set || n.kind == .Type_Proc || n.kind == .Type_Struct || n.kind == .Type_Union || n.kind == .Type_Named || n.kind == .Type_Of {
+		nsym := f.node_symbols[node]
+		if nsym >= 0x20000000 && nsym < EXPAND_SYMBOL_BASE {
+			return Ct_Value{kind = .Int, type_id = TYPE_TYPEID, int_val = i64(nsym - 0x20000000)}
+		}
+		tid := resolve_type_node(p, file_index, node)
+		return Ct_Value{kind = .Int, type_id = TYPE_TYPEID, int_val = i64(tid)}
+	}
 	if n.kind == .Expr_Ident {
 		nsym := f.node_symbols[node]
 		if nsym >= LOCAL_SYMBOL_BASE {
@@ -1784,17 +1884,17 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, expected: u32) ->
 			}
 			return Ct_Value{kind = .Int, type_id = bt.element_type, int_val = bt.bit_set_low + bit}
 		}
-		if bv.kind != .Aggregate || bv.type_id == TYPE_INVALID || p.types[bv.type_id].kind != .Struct {
+		if bv.kind != .Aggregate || bv.type_id == TYPE_INVALID || p.types[type_unwrap_distinct(p, bv.type_id)].kind != .Struct {
 			ct_fail(ev, file_index, n.token, "field selector requires struct value in #run")
 			return Ct_Value{}
 		}
-		fid, found := lookup_struct_field(p, bv.type_id, member)
-		if !found {
-			ct_fail(ev, file_index, n.token, "unknown struct field in #run")
+		visited: [32]u32
+		rptr, _, _, rfound := ct_resolve_struct_field_rec(ev, file_index, n.token, &bv, member, visited[:], 0)
+		if !rfound {
+			if !ev.had_error do ct_fail(ev, file_index, n.token, "unknown struct field in #run")
 			return Ct_Value{}
 		}
-		rel := fid - p.types[bv.type_id].first_field
-		return ct_clone_value(ev, ev.pool[bv.first_elem + rel], file_index, n.token)
+		return ct_clone_value(ev, rptr^, file_index, n.token)
 	}
 	if n.kind == .Expr_Index {
 		bv := ct_eval_borrow(ev, file_index, n.a)
@@ -2754,7 +2854,8 @@ ct_eval_call_expr :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, expected: u3
 				return Ct_Value{kind = .Int, type_id = TYPE_UINTPTR, int_val = 0}
 			}
 			if cname == "typeid_of" && n.b != parser.NO_NODE {
-				tid := resolve_type_node(p, file_index, n.b)
+				tid := f.node_types[n.b]
+				if tid == TYPE_INVALID do tid = resolve_type_node(p, file_index, n.b)
 				ensure_type_layout(p, tid)
 				return Ct_Value{kind = .Int, type_id = TYPE_TYPEID, int_val = i64(tid)}
 			}
@@ -3315,6 +3416,25 @@ ct_eval_call_expr :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, expected: u3
 		}
 		ct_fail(ev, file_index, n.token, "unsupported call expression in #run")
 		return Ct_Value{}
+}
+
+ct_resolve_type_arg :: proc(ev: ^Ct_Eval, file_index: u32, arg: u32) -> u32 {
+	if arg == parser.NO_NODE do return TYPE_INVALID
+	p := ev.program
+	f := &p.files[file_index]
+	if f.node_types[arg] != TYPE_INVALID do return f.node_types[arg]
+	if f.node_symbols[arg] >= 0x20000000 && f.node_symbols[arg] < EXPAND_SYMBOL_BASE {
+		return f.node_symbols[arg] - 0x20000000
+	}
+	an := f.ast.nodes[arg]
+	if an.kind == .Expr_Ident || (an.kind == .Type_Named && an.a == 0 && an.b == parser.NO_NODE) {
+		aname := node_tok_text(p, file_index, an.token)
+		if idx, found := ct_lookup_local(ev, aname); found {
+			lv := ev.locals[idx].value
+			if lv.type_id == TYPE_TYPEID && lv.int_val > 0 do return u32(lv.int_val)
+		}
+	}
+	return resolve_type_node(p, file_index, arg)
 }
 
 ct_eval_intrinsic :: proc(ev: ^Ct_Eval, file_index: u32, name: string, arg_list: u32, expected: u32, tok: u32) -> Ct_Value {
@@ -3917,8 +4037,36 @@ ct_eval_intrinsic :: proc(ev: ^Ct_Eval, file_index: u32, name: string, arg_list:
 		return Ct_Value{kind = .Aggregate, type_id = tup, first_elem = first, elem_count = 2}
 	}
 	if bi == BUILTIN_TYPE_IS {
-		tid := resolve_type_node(p, file_index, arg_list)
+		tid := ct_resolve_type_arg(ev, file_index, arg_list)
 		return Ct_Value{kind = .Int, type_id = TYPE_BOOL, int_val = 1 if eval_type_is(p, name, tid) else 0}
+	}
+	if bi == BUILTIN_TYPE_PROC_PARAM_COUNT {
+		tid := ct_resolve_type_arg(ev, file_index, arg_list)
+		return Ct_Value{kind = .Int, type_id = TYPE_INT, int_val = eval_type_proc_parameter_count(p, tid)}
+	}
+	if bi == BUILTIN_TYPE_PROC_RETURN_COUNT {
+		tid := ct_resolve_type_arg(ev, file_index, arg_list)
+		return Ct_Value{kind = .Int, type_id = TYPE_INT, int_val = eval_type_proc_return_count(p, tid)}
+	}
+	if bi == BUILTIN_TYPE_PROC_PARAM_TYPE {
+		tid := f.node_types[arg_list] if arg_list != parser.NO_NODE else TYPE_INVALID
+		if tid == TYPE_INVALID && arg_list != parser.NO_NODE {
+			idx_node := f.ast.nodes[arg_list].next
+			if idx_node != parser.NO_NODE {
+				pt := ct_resolve_type_arg(ev, file_index, arg_list)
+				iv, iok := eval_const_int(p, file_index, idx_node)
+				if iok do tid = eval_type_proc_parameter_type(p, pt, iv)
+			}
+		}
+		return Ct_Value{kind = .Int, type_id = TYPE_TYPEID, int_val = i64(tid)}
+	}
+	if bi == BUILTIN_TYPE_ELEM_TYPE {
+		tid := f.node_types[arg_list] if arg_list != parser.NO_NODE else TYPE_INVALID
+		if tid == TYPE_INVALID && arg_list != parser.NO_NODE {
+			et := ct_resolve_type_arg(ev, file_index, arg_list)
+			tid = eval_type_elem_type(p, et)
+		}
+		return Ct_Value{kind = .Int, type_id = TYPE_TYPEID, int_val = i64(tid)}
 	}
 	if bi == BUILTIN_SIMD_LANES_CMP {
 		a1 := arg_list
@@ -4832,10 +4980,23 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, proc_type: u32) {
 			return
 		}
 		vname := node_tok_text(p, file_index, n.token)
+		if n.b != parser.NO_NODE && f.node_symbols[n.b] >= 0x20000000 && f.node_symbols[n.b] < EXPAND_SYMBOL_BASE {
+			tid := f.node_symbols[n.b] - 0x20000000
+			ct_add_local(ev, vname, Ct_Value{kind = .Int, type_id = TYPE_TYPEID, int_val = i64(tid)}, file_index, n.token)
+			if int(p.poly_binding_count) < len(p.poly_bindings) {
+				p.poly_bindings[p.poly_binding_count] = Poly_Binding{name = vname, type_id = tid}
+				p.poly_binding_count += 1
+			}
+			return
+		}
 		val := ct_eval_expr(ev, file_index, n.b, TYPE_INVALID)
 		if ev.had_error do return
 		if val.type_id != TYPE_INVALID do val.type_id = type_default_concrete(p, val.type_id)
 		ct_add_local(ev, vname, val, file_index, n.token)
+		if val.type_id == TYPE_TYPEID && val.int_val > 0 && int(p.poly_binding_count) < len(p.poly_bindings) {
+			p.poly_bindings[p.poly_binding_count] = Poly_Binding{name = vname, type_id = u32(val.int_val)}
+			p.poly_binding_count += 1
+		}
 		return
 	}
 	if n.kind == .Stmt_Var_Decl {
@@ -5763,6 +5924,7 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, proc_type: u32) {
 		return
 	}
 	if n.kind == .Decl_Assert {
+		if f.node_symbols[node] == 1 do return
 		cv := ct_eval_expr(ev, file_index, n.a, TYPE_BOOL)
 		if ev.had_error do return
 		if cv.int_val == 0 {
