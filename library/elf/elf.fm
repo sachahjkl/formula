@@ -376,7 +376,9 @@ strings_equal :: proc "contextless" (left: string, right: string) -> bool {
 
 // Writes a NUL-terminated string into `bytes` at `at` and returns the offset after the NUL byte.
 put_cstring :: proc "contextless" (bytes: []u8, at: int, text: string) -> int {
-	for index in 0 ..< len(text) do bytes[at + index] = text[index]
+	if len(text) > 0 {
+		copy(bytes[at:at + len(text)], transmute([]u8)text)
+	}
 	bytes[at + len(text)] = 0
 	return at + len(text) + 1
 }
@@ -841,6 +843,62 @@ OBJECT_SHSTRTAB :: [?]u8{
 	'.', 's', 'h', 's', 't', 'r', 't', 'a', 'b', 0,                                 // 93
 }
 
+// Open-addressing string table slot used by `file_object` for O(N) symbol deduplication.
+@(private)
+Object_Name_Slot :: struct {
+	name:  string,
+	value: int,
+	used:  bool,
+}
+
+@(private)
+object_hash_string :: proc "contextless" (text: string) -> u64 {
+	hash := u64(14695981039346656037)
+	for index in 0 ..< len(text) {
+		hash ~= u64(text[index])
+		hash *= 1099511628211
+	}
+	return hash
+}
+
+@(private)
+object_table_capacity :: proc "contextless" (item_count: int) -> int {
+	capacity := 16
+	minimum := item_count * 2 + 16
+	for capacity < minimum do capacity *= 2
+	return capacity
+}
+
+@(private)
+object_table_find :: proc "contextless" (slots: []Object_Name_Slot, name: string) -> (value: int, found: bool) {
+	mask := len(slots) - 1
+	slot := int(object_hash_string(name) & u64(mask))
+	for {
+		entry := slots[slot]
+		if !entry.used do return 0, false
+		if strings_equal(entry.name, name) do return entry.value, true
+		slot = (slot + 1) & mask
+	}
+	return 0, false
+}
+
+@(private)
+object_table_set :: proc "contextless" (slots: []Object_Name_Slot, name: string, value: int) {
+	mask := len(slots) - 1
+	slot := int(object_hash_string(name) & u64(mask))
+	for {
+		if !slots[slot].used {
+			slots[slot] = Object_Name_Slot{name = name, value = value, used = true}
+			return
+		}
+		if strings_equal(slots[slot].name, name) {
+			slots[slot].value = value
+			return
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
 // Writes one ELF64 Elf64_Rela relocation entry (24 bytes) at byte offset `at`.
 put_rela :: proc(file: []u8, at: int, offset: int, symbol: int, kind: int, addend: int) {
 	put_u64(file, at + 0, offset)
@@ -993,23 +1051,34 @@ file_object :: proc(workspace: compiler.Workspace, entry: string = "") -> []u8 {
 		sym_count += 1
 	}
 
-	// Classify defined procedures: unique valid names become STB_GLOBAL unless
-	// reserved by the `main` wrapper or a referenced foreign symbol.
+	// Classify defined procedures in O(N) using open-addressing hash tables:
+	// unique valid names become STB_GLOBAL unless reserved by `main` or a
+	// referenced foreign symbol.
+	foreign_table_cap := object_table_capacity(foreign_total)
+	foreign_table_bytes := compiler.bytes_new(foreign_table_cap * size_of(Object_Name_Slot))
+	foreign_table := ([^]Object_Name_Slot)(raw_data(foreign_table_bytes))[:foreign_table_cap]
+	for foreign_index in 0 ..< foreign_total {
+		fname := compiler.foreign_name(workspace, foreign_index)
+		_, already := object_table_find(foreign_table, fname)
+		if !already do object_table_set(foreign_table, fname, -1)
+	}
+
+	global_table_cap := object_table_capacity(proc_count)
+	global_table_bytes := compiler.bytes_new(global_table_cap * size_of(Object_Name_Slot))
+	global_table := ([^]Object_Name_Slot)(raw_data(global_table_bytes))[:global_table_cap]
 	for index in 0 ..< proc_count {
 		if compiler.procedure_is_foreign(workspace, index) do continue
 		if compiler.procedure_size(workspace, index) <= 0 do continue
 		pname := compiler.procedure_name(workspace, index)
 		if len(pname) == 0 || strings_equal(pname, "(literal)") do continue
 		if has_entry && strings_equal(pname, "main") do continue
-		if foreign_referenced(workspace, foreign_total, pname) do continue
-		duplicate := false
-		for earlier in 0 ..< index {
-			if proc_global_bytes[earlier] != 0 && strings_equal(compiler.procedure_name(workspace, earlier), pname) {
-				duplicate = true
-				break
-			}
+		_, is_foreign_name := object_table_find(foreign_table, pname)
+		if is_foreign_name do continue
+		_, duplicate := object_table_find(global_table, pname)
+		if !duplicate {
+			object_table_set(global_table, pname, index)
+			proc_global_bytes[index] = 1
 		}
-		if !duplicate do proc_global_bytes[index] = 1
 	}
 
 	// Emit STB_LOCAL defined procedures.
@@ -1054,20 +1123,14 @@ file_object :: proc(workspace: compiler.Workspace, entry: string = "") -> []u8 {
 		}
 		sym_count += 1
 	}
-	first_undef_sym := sym_count
 	for foreign_index in 0 ..< foreign_total {
 		fname := compiler.foreign_name(workspace, foreign_index)
-		existing := -1
-		for sym_index in first_undef_sym ..< sym_count {
-			if strings_equal(symbols[sym_index].name, fname) {
-				existing = sym_index
-				break
-			}
-		}
+		existing, _ := object_table_find(foreign_table, fname)
 		if existing >= 0 {
 			foreign_sym_indices[foreign_index] = existing
 		} else {
 			foreign_sym_indices[foreign_index] = sym_count
+			object_table_set(foreign_table, fname, sym_count)
 			symbols[sym_count] = Object_Symbol{
 				name    = fname,
 				info    = 0x10, // STB_GLOBAL | STT_NOTYPE

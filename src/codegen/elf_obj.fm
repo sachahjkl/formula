@@ -1,0 +1,966 @@
+module codegen
+
+// Native Linux x86-64 ELF64 relocatable object (`ET_REL`, `.o`) emission for
+// `formula build --emit-obj`. Emits `.text`, `.rodata`, `.data`/`.bss`,
+// `.rela.*`, `.note.GNU-stack`, `.symtab`, `.strtab`, and `.shstrtab` with
+// O(N) hash-table symbol deduplication and a SysV C-CRT `main(argc, argv, envp)`
+// startup wrapper.
+
+import "formula:memory"
+import "formula:parser"
+import "../checker"
+
+ELF_OBJ_ET_REL :: u16(1)
+
+ELF_OBJ_SHT_PROGBITS :: u32(1)
+ELF_OBJ_SHT_SYMTAB   :: u32(2)
+ELF_OBJ_SHT_STRTAB   :: u32(3)
+ELF_OBJ_SHT_RELA     :: u32(4)
+ELF_OBJ_SHT_NOBITS   :: u32(8)
+
+ELF_OBJ_SHF_WRITE     :: u64(1)
+ELF_OBJ_SHF_ALLOC     :: u64(2)
+ELF_OBJ_SHF_EXECINSTR :: u64(4)
+ELF_OBJ_SHF_INFO_LINK :: u64(0x40)
+
+ELF_OBJ_R_X86_64_64    :: u32(1)
+ELF_OBJ_R_X86_64_PC32  :: u32(2)
+ELF_OBJ_R_X86_64_PLT32 :: u32(4)
+
+ELF_OBJ_SHSTRTAB :: [?]u8{
+	0,                                                                            // 0
+	'.', 't', 'e', 'x', 't', 0,                                                   // 1
+	'.', 'r', 'o', 'd', 'a', 't', 'a', 0,                                         // 7
+	'.', 'd', 'a', 't', 'a', 0,                                                   // 15
+	'.', 'b', 's', 's', 0,                                                        // 21
+	'.', 'r', 'e', 'l', 'a', '.', 't', 'e', 'x', 't', 0,                          // 26
+	'.', 'r', 'e', 'l', 'a', '.', 'r', 'o', 'd', 'a', 't', 'a', 0,                // 37
+	'.', 'r', 'e', 'l', 'a', '.', 'd', 'a', 't', 'a', 0,                          // 50
+	'.', 'n', 'o', 't', 'e', '.', 'G', 'N', 'U', '-', 's', 't', 'a', 'c', 'k', 0, // 61
+	'.', 's', 'y', 'm', 't', 'a', 'b', 0,                                         // 77
+	'.', 's', 't', 'r', 't', 'a', 'b', 0,                                         // 85
+	'.', 's', 'h', 's', 't', 'r', 't', 'a', 'b', 0,                               // 93
+}
+
+Elf_Obj_Symbol :: struct {
+	name:    string,
+	info:    u8,
+	section: u16,
+	value:   u64,
+	size:    u64,
+}
+
+Elf_Obj_Section :: struct {
+	name_offset: u32,
+	kind:        u32,
+	flags:       u64,
+	offset:      u64,
+	size:        u64,
+	link:        u32,
+	info:        u32,
+	align:       u64,
+	entsize:     u64,
+}
+
+Elf_Obj_Name_Slot :: struct {
+	name:  string,
+	value: u32,
+	used:  bool,
+}
+
+Elf_Obj_Data_Reloc :: struct {
+	offset:  u32,
+	target:  u32,
+	is_text: bool,
+}
+
+elf_obj_hash_string :: proc(text: string) -> u64 {
+	hash := u64(14695981039346656037)
+	for index in 0 ..< len(text) {
+		hash ~= u64(text[index])
+		hash *= 1099511628211
+	}
+	return hash
+}
+
+elf_obj_table_make :: proc(arena: ^memory.Arena, item_count: int) -> (slots: []Elf_Obj_Name_Slot, ok: bool) {
+	capacity := 16
+	minimum := item_count * 2 + 16
+	for capacity < minimum do capacity *= 2
+	raw, alloc_ok := memory.arena_allocate_bytes(arena, capacity * size_of(Elf_Obj_Name_Slot), align_of(Elf_Obj_Name_Slot))
+	if !alloc_ok do return nil, false
+	return ([^]Elf_Obj_Name_Slot)(raw_data(raw))[:capacity], true
+}
+
+elf_obj_table_find :: proc(slots: []Elf_Obj_Name_Slot, name: string) -> (value: u32, found: bool) {
+	mask := len(slots) - 1
+	slot := int(elf_obj_hash_string(name) & u64(mask))
+	for {
+		entry := slots[slot]
+		if !entry.used do return 0, false
+		if entry.name == name do return entry.value, true
+		slot = (slot + 1) & mask
+	}
+	return 0, false
+}
+
+elf_obj_table_set :: proc(slots: []Elf_Obj_Name_Slot, name: string, value: u32) {
+	mask := len(slots) - 1
+	slot := int(elf_obj_hash_string(name) & u64(mask))
+	for {
+		if !slots[slot].used {
+			slots[slot] = Elf_Obj_Name_Slot{name = name, value = value, used = true}
+			return
+		}
+		if slots[slot].name == name {
+			slots[slot].value = value
+			return
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+elf_obj_symbol_link_name :: proc(s: checker.Symbol_Info) -> string {
+	return s.link_name if len(s.link_name) > 0 else s.name
+}
+
+elf_obj_put_rela :: proc(file: []u8, at: int, offset: u64, symbol: u32, kind: u32, addend: i64) {
+	elf_put_u64(file, at + 0, offset)
+	elf_put_u64(file, at + 8, (u64(symbol) << 32) | u64(kind))
+	elf_put_u64(file, at + 16, u64(addend))
+}
+
+elf_obj_find_library_module :: proc(program: ^checker.Program, module_name: string) -> (module_index: u32, found: bool) {
+	for mi in u32(0) ..< program.module_count {
+		mod := program.modules[mi]
+		if mod.is_library && mod.name == module_name {
+			return mi, true
+		}
+	}
+	return 0, false
+}
+
+// Compiles a type-checked `Program` directly into a standard Linux x86-64
+// ELF64 relocatable object file (`ET_REL`, `.o`) for linking via `cc` / `ld`.
+compile_to_elf_object :: proc(
+	arena:       ^memory.Arena,
+	program:     ^checker.Program,
+	output_path: string,
+	release:     bool = false,
+	no_simd:     bool = false,
+) -> bool {
+	code_buf, ok1 := buf_make(arena, 2097152)
+	ro_buf, ok2 := buf_make(arena, 524288)
+	p_bytes, ok3 := memory.arena_allocate_bytes(arena, 524288 * size_of(Patch), align_of(Patch))
+	max_nodes := u32(64)
+	for fi in 0 ..< int(program.file_count) {
+		if program.files[fi].ast.node_count > max_nodes {
+			max_nodes = program.files[fi].ast.node_count
+		}
+	}
+	fg_bytes, ok4 := memory.arena_allocate_bytes(arena, int(max_nodes + 1) * size_of(u32), align_of(u32))
+	fk_bytes, ok5 := memory.arena_allocate_bytes(arena, int(max_nodes + 1) * size_of(u8), 1)
+	fv_bytes, ok6 := memory.arena_allocate_bytes(arena, int(max_nodes + 1) * size_of(u64), align_of(u64))
+	rs_bytes, ok_rs := memory.arena_allocate_bytes(arena, RODATA_STR_BUCKETS * size_of(Rodata_Str_Entry), align_of(Rodata_Str_Entry))
+	r_bytes, rok := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(bool), 1)
+	ic_bytes, ok_ic := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1), 1)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok_rs || !rok || !ok_ic do return false
+
+	compact_slice: []u32
+	if release {
+		br_bytes, ok7 := memory.arena_allocate_bytes(arena, 32768 * size_of(Proc_Branch), align_of(Proc_Branch))
+		cm_bytes, ok8 := memory.arena_allocate_bytes(arena, 262144 * size_of(u32), align_of(u32))
+		if !ok7 || !ok8 do return false
+		code_buf.peephole_enabled = true
+		code_buf.track_branches = true
+		code_buf.branches = ([^]Proc_Branch)(raw_data(br_bytes))[:32768]
+		compact_slice = ([^]u32)(raw_data(cm_bytes))[:262144]
+	}
+
+	code_buf.no_simd = no_simd
+	cg := Codegen{
+		arena         = arena,
+		program       = program,
+		target        = .Linux,
+		release       = release,
+		no_simd       = no_simd,
+		use_rip_rel   = true,
+		code          = code_buf,
+		rodata        = ro_buf,
+		rodata_strs   = ([^]Rodata_Str_Entry)(raw_data(rs_bytes))[:RODATA_STR_BUCKETS],
+		patches       = ([^]Patch)(raw_data(p_bytes))[:524288],
+		fold_gen      = 1,
+		fold_node_gen = ([^]u32)(raw_data(fg_bytes))[:max_nodes + 1],
+		fold_kind     = ([^]u8)(raw_data(fk_bytes))[:max_nodes + 1],
+		fold_value    = ([^]u64)(raw_data(fv_bytes))[:max_nodes + 1],
+		compact_map   = compact_slice,
+		inline_cache  = ([^]u8)(raw_data(ic_bytes))[:program.symbol_count + 1],
+	}
+
+	has_entry := program.entry_symbol != 0
+
+	// Locate optional hosted runtime hooks in `formula:os` and `formula:posix`.
+	os_args_sym := u32(0)
+	os_init_args_sym := u32(0)
+	os_heap_alloc_sym := u32(0)
+	if os_mod, has_os := elf_obj_find_library_module(program, "os"); has_os {
+		os_args_sym = checker.lookup_module_symbol(program, os_mod, "args")
+		os_init_args_sym = checker.lookup_module_symbol(program, os_mod, "hosted_initialize_args")
+		os_heap_alloc_sym = checker.lookup_module_symbol(program, os_mod, "heap_allocator_proc")
+	}
+	posix_environ_sym := u32(0)
+	if posix_mod, has_posix := elf_obj_find_library_module(program, "posix"); has_posix {
+		posix_environ_sym = checker.lookup_module_symbol(program, posix_mod, "environ")
+	}
+
+	// Compute whole-program reachability from `main`, `@(export)` procedures,
+	// and (for library objects without `main`) root-module definitions.
+	reachable_slice := ([^]bool)(raw_data(r_bytes))[:program.symbol_count + 1]
+	cg.reachable = reachable_slice
+	root_bytes, ok_rt := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(u32), align_of(u32))
+	if !ok_rt do return false
+	roots := ([^]u32)(raw_data(root_bytes))[:program.symbol_count + 1]
+	root_count := 0
+	if has_entry {
+		roots[root_count] = program.entry_symbol
+		root_count += 1
+	}
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		s := program.symbols[sid]
+		if s.is_polymorphic || s.alias_target != 0 do continue
+		if s.kind == .Proc && !s.is_foreign {
+			if s.is_export || (!has_entry && s.module_index == 0) {
+				roots[root_count] = sid
+				root_count += 1
+			}
+		} else if !has_entry && s.kind == .Global && s.module_index == 0 {
+			roots[root_count] = sid
+			root_count += 1
+		}
+	}
+	compute_reachable_procs(&cg, roots[:root_count], reachable_slice)
+
+	// Pull in hosted C-CRT runtime startup helpers only when needed by the program.
+	wire_posix_environ := has_entry && posix_environ_sym != 0 && reachable_slice[posix_environ_sym]
+	wire_os_args := has_entry && os_args_sym != 0 && reachable_slice[os_args_sym] && os_init_args_sym != 0 && program.symbols[os_init_args_sym].checked
+	wire_heap_alloc := has_entry && program.has_context_use && program.context_type != checker.TYPE_INVALID && os_heap_alloc_sym != 0 && program.symbols[os_heap_alloc_sym].checked
+	if wire_os_args || wire_heap_alloc {
+		extra_roots: [2]u32
+		extra_count := 0
+		if wire_os_args {
+			extra_roots[extra_count] = os_init_args_sym
+			extra_count += 1
+		}
+		if wire_heap_alloc {
+			extra_roots[extra_count] = os_heap_alloc_sym
+			extra_count += 1
+		}
+		compute_reachable_procs(&cg, extra_roots[:extra_count], reachable_slice)
+	}
+
+	// Lay out reachable globals in `.bss`/`.data` and constant arrays in `.rodata`.
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		if !reachable_slice[sid] do continue
+		s := &program.symbols[sid]
+		if s.kind == .Global && !s.is_polymorphic {
+			t := program.types[s.type_id]
+			al := t.align
+			if al < 1 do al = 1
+			cg.data_size = u32(memory.align_forward(int(cg.data_size), int(al)))
+			s.global_offset = cg.data_size
+			cg.data_size += t.size
+		} else if s.kind == .Const && s.const_is_array {
+			emit_constant_array_rodata(&cg, sid)
+		}
+	}
+	if program.has_context_use && program.context_type != checker.TYPE_INVALID {
+		ctx_sz := program.types[program.context_type].size
+		cg.data_size = u32(memory.align_forward(int(cg.data_size), 8))
+		cg.ctx_ptr_data_off = cg.data_size
+		cg.data_size += 8
+		cg.ctx_sp_data_off = cg.data_size
+		cg.data_size += 8
+		cg.ctx_def_data_off = cg.data_size
+		cg.data_size += u32(memory.align_forward(int(ctx_sz), 8))
+		cg.ctx_frame_stride = u32(memory.align_forward(int(8 + ctx_sz), 8))
+		cg.ctx_frames_data_off = cg.data_size
+		cg.data_size += 32 * cg.ctx_frame_stride
+		cg.has_ctx_runtime = true
+	}
+
+	// Emit built-in runtime helper (if needed), reachable Formula procedures,
+	// and 6-byte `jmp rel32; int3` jump stubs for reachable foreign procedures.
+	if cg.uses_str_eq {
+		saved_track := cg.code.track_branches
+		cg.code.track_branches = false
+		emit_str_eq_helper(&cg)
+		cg.code.track_branches = saved_track
+	}
+
+	ps_bytes, ok_ps := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(u32), align_of(u32))
+	fs_bytes, ok_fs := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(u32), align_of(u32))
+	if !ok_ps || !ok_fs do return false
+	proc_syms := ([^]u32)(raw_data(ps_bytes))[:program.symbol_count + 1]
+	foreign_syms := ([^]u32)(raw_data(fs_bytes))[:program.symbol_count + 1]
+	proc_count := 0
+	foreign_count := 0
+
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		if !reachable_slice[sid] do continue
+		s := &program.symbols[sid]
+		if s.alias_target != 0 do continue
+		if s.kind == .Proc && s.checked {
+			emit_procedure(&cg, sid)
+			proc_syms[proc_count] = sid
+			proc_count += 1
+		} else if s.kind == .Proc && s.is_foreign {
+			s.code_offset = cg.code.length
+			emit_u8(&cg.code, 0xE9)
+			emit_u32(&cg.code, 0)
+			emit_u8(&cg.code, 0xCC)
+			s.code_size = cg.code.length - s.code_offset
+			foreign_syms[foreign_count] = sid
+			foreign_count += 1
+		}
+	}
+
+	// Emit C-ABI `main(argc, argv, envp)` wrapper when an entry procedure exists.
+	wrapper_offset := u32(0)
+	wrapper_size := u32(0)
+	if has_entry {
+		cg.code.peephole_enabled = false
+		cg.code.track_branches = false
+		for (cg.code.length & 15) != 0 {
+			emit_u8(&cg.code, 0x90)
+		}
+		wrapper_offset = cg.code.length
+
+		// Preserve all SysV callee-saved registers and align `rsp % 16 == 0` for calls.
+		// Entry has `rsp % 16 == 8`; 6 pushes -> `rsp % 16 == 8`; `sub rsp, 8` -> `rsp % 16 == 0`.
+		emit_push(&cg.code, REG_RBP)
+		emit_mov_rr(&cg.code, REG_RBP, REG_RSP)
+		emit_push(&cg.code, REG_RBX)
+		emit_push(&cg.code, REG_R12)
+		emit_push(&cg.code, REG_R13)
+		emit_push(&cg.code, REG_R14)
+		emit_push(&cg.code, REG_R15)
+		emit_sub_ri32(&cg.code, REG_RSP, 8)
+
+		// Sign-extend 32-bit C `argc` (edi -> r12) and preserve `argv` (rsi -> r13), `envp` (rdx -> r14).
+		emit_u8(&cg.code, 0x4C)
+		emit_u8(&cg.code, 0x63)
+		emit_u8(&cg.code, 0xE7) // movsxd r12, edi
+		emit_mov_rr(&cg.code, REG_R13, REG_RSI)
+		emit_mov_rr(&cg.code, REG_R14, REG_RDX)
+
+		if wire_posix_environ {
+			env_off := program.symbols[posix_environ_sym].global_offset
+			emit_addr_patchable(&cg, REG_RAX, .Data_64, env_off)
+			emit_store_mem(&cg.code, REG_RAX, 0, REG_R14, 8)
+		}
+
+		if cg.has_ctx_runtime {
+			emit_addr_patchable(&cg, REG_R15, .Data_64, cg.ctx_def_data_off)
+			if wire_heap_alloc {
+				emit_addr_patchable(&cg, REG_RAX, .Proc_Addr64, os_heap_alloc_sym)
+				emit_store_mem(&cg.code, REG_R15, 0, REG_RAX, 8)
+				emit_mov_ri64(&cg.code, REG_RAX, 0)
+				emit_store_mem(&cg.code, REG_R15, 8, REG_RAX, 8)
+			}
+			emit_addr_patchable(&cg, REG_RDX, .Data_64, cg.ctx_ptr_data_off)
+			emit_store_mem(&cg.code, REG_RDX, 0, REG_R15, 8)
+			emit_addr_patchable(&cg, REG_RAX, .Data_64, cg.ctx_frames_data_off)
+			emit_addr_patchable(&cg, REG_RDX, .Data_64, cg.ctx_sp_data_off)
+			emit_store_mem(&cg.code, REG_RDX, 0, REG_RAX, 8)
+		}
+
+		if wire_os_args {
+			emit_mov_rr(&cg.code, REG_RDI, REG_R12)
+			emit_mov_rr(&cg.code, REG_RSI, REG_R13)
+			at_init := emit_call_rel32(&cg.code)
+			add_patch(&cg, .Call_Rel32, at_init, os_init_args_sym)
+		}
+
+		// Invoke Formula's `main(argc, argv)` (runs global initializers, `#add_context` defaults, and body).
+		emit_mov_rr(&cg.code, REG_RDI, REG_R12)
+		emit_mov_rr(&cg.code, REG_RSI, REG_R13)
+		at_main := emit_call_rel32(&cg.code)
+		add_patch(&cg, .Call_Rel32, at_main, program.entry_symbol)
+
+		entry_pt := program.types[program.symbols[program.entry_symbol].type_id]
+		if entry_pt.return_count == 0 {
+			emit_u8(&cg.code, 0x31)
+			emit_u8(&cg.code, 0xC0) // xor eax, eax
+		}
+
+		emit_add_ri32(&cg.code, REG_RSP, 8)
+		emit_pop(&cg.code, REG_R15)
+		emit_pop(&cg.code, REG_R14)
+		emit_pop(&cg.code, REG_R13)
+		emit_pop(&cg.code, REG_R12)
+		emit_pop(&cg.code, REG_RBX)
+		emit_pop(&cg.code, REG_RBP)
+		emit_ret(&cg.code)
+
+		wrapper_size = cg.code.length - wrapper_offset
+	}
+
+	// For library objects (`!has_entry`), populate static `.data` global initializers
+	// (executable objects run full runtime global initializers in `__formula_main`).
+	static_data_bytes: []u8
+	data_relocs: []Elf_Obj_Data_Reloc
+	data_reloc_count := 0
+	data_is_bss := true
+	if !has_entry && cg.data_size > 0 {
+		sd_raw, sd_ok := memory.arena_allocate_bytes(arena, int(cg.data_size), 16)
+		dr_raw, dr_ok := memory.arena_allocate_bytes(arena, int(program.symbol_count + 64) * size_of(Elf_Obj_Data_Reloc), align_of(Elf_Obj_Data_Reloc))
+		if !sd_ok || !dr_ok do return false
+		static_data_bytes = sd_raw
+		data_relocs = ([^]Elf_Obj_Data_Reloc)(raw_data(dr_raw))[:program.symbol_count + 64]
+
+		for sid := u32(1); sid < program.symbol_count; sid += 1 {
+			if !reachable_slice[sid] do continue
+			s := program.symbols[sid]
+			if s.kind != .Global || s.is_polymorphic || s.is_static_local do continue
+			gf := &program.files[s.file_index]
+			gd := gf.ast.nodes[s.decl_node]
+			if gd.b == parser.NO_NODE do continue
+			gt := program.types[checker.type_unwrap_distinct(program, s.type_id)]
+			base_at := s.global_offset
+			if gt.kind == .String {
+				sv, sok := checker.eval_const_string(program, s.file_index, gd.b)
+				if sok {
+					str_off := rodata_add_string(&cg, sv)
+					ws_put_u64(static_data_bytes, base_at + 8, u64(len(sv)))
+					if data_reloc_count < len(data_relocs) {
+						data_relocs[data_reloc_count] = Elf_Obj_Data_Reloc{offset = base_at, target = str_off, is_text = false}
+						data_reloc_count += 1
+					}
+					data_is_bss = false
+				}
+			} else if gt.kind == .Proc {
+				esym := gf.node_symbols[gd.b]
+				if esym > 0 && esym < program.symbol_count && program.symbols[esym].kind == .Proc {
+					if data_reloc_count < len(data_relocs) {
+						data_relocs[data_reloc_count] = Elf_Obj_Data_Reloc{offset = base_at, target = program.symbols[esym].code_offset, is_text = true}
+						data_reloc_count += 1
+					}
+					data_is_bss = false
+				}
+			} else if gt.kind == .Int || gt.kind == .Bool || gt.kind == .Enum || gt.kind == .Bit_Set {
+				iv, iok := checker.eval_const_int(program, s.file_index, gd.b)
+				if iok && gt.size >= 1 && gt.size <= 8 && iv != 0 {
+					for bi in u32(0) ..< gt.size {
+						if int(base_at + bi) < len(static_data_bytes) {
+							static_data_bytes[base_at + bi] = u8((u64(iv) >> (bi * 8)) & 0xFF)
+						}
+					}
+					data_is_bss = false
+				}
+			} else if gt.kind == .Float {
+				fbits, fok := ws_eval_const_f64(program, s.file_index, gd.b)
+				if fok && fbits != 0 {
+					if gt.size == 4 {
+						f32b := transmute(u32)f32(transmute(f64)fbits)
+						if (fbits & (u64(1) << 63)) != 0 do f32b |= u32(1) << 31
+						ws_put_u32(static_data_bytes, base_at, f32b)
+					} else {
+						ws_put_u64(static_data_bytes, base_at, fbits)
+					}
+					data_is_bss = false
+				}
+			}
+		}
+	}
+
+	// Count relocations and resolve intra-`.text` patches in place.
+	cg.code.track_branches = false
+	rela_text_count := foreign_count
+	rela_rodata_count := 0
+	rela_data_count := data_reloc_count
+	for i in u32(0) ..< cg.patch_count {
+		pt := cg.patches[i]
+		if pt.kind == .Call_Rel32 {
+			target_off := program.symbols[pt.target].code_offset
+			patch_rel32_raw(&cg.code, pt.code_offset, target_off)
+		} else if pt.kind == .Call_Str_Eq {
+			patch_rel32_raw(&cg.code, pt.code_offset, cg.str_eq_offset)
+		} else if pt.kind == .Proc_Rip32 {
+			target_off := program.symbols[pt.target].code_offset
+			next_off := pt.code_offset + 4
+			patch_u32(&cg.code, pt.code_offset, u32(i32(i64(target_off) - i64(next_off))))
+		} else if pt.kind == .Rodata_Rip32 || pt.kind == .Data_Rip32 || pt.kind == .Proc_Addr64 || pt.kind == .Rodata_64 || pt.kind == .Data_64 {
+			rela_text_count += 1
+		} else if pt.kind == .Rodata_Ptr64 {
+			rela_rodata_count += 1
+		}
+	}
+
+	text_size := int(cg.code.length)
+	rodata_size := int(cg.rodata.length)
+	data_size := int(cg.data_size)
+
+	// Assign ELF section indices (0 is SHT_NULL).
+	section_count := u32(1)
+	text_shndx := section_count
+	section_count += 1
+	rodata_shndx := u32(0)
+	if rodata_size > 0 {
+		rodata_shndx = section_count
+		section_count += 1
+	}
+	data_shndx := u32(0)
+	if data_size > 0 {
+		data_shndx = section_count
+		section_count += 1
+	}
+	rela_text_shndx := u32(0)
+	if rela_text_count > 0 {
+		rela_text_shndx = section_count
+		section_count += 1
+	}
+	rela_rodata_shndx := u32(0)
+	if rela_rodata_count > 0 {
+		rela_rodata_shndx = section_count
+		section_count += 1
+	}
+	rela_data_shndx := u32(0)
+	if rela_data_count > 0 {
+		rela_data_shndx = section_count
+		section_count += 1
+	}
+	gnu_stack_shndx := section_count
+	section_count += 1
+	symtab_shndx := section_count
+	section_count += 1
+	strtab_shndx := section_count
+	section_count += 1
+	shstrtab_shndx := section_count
+	section_count += 1
+
+	// Build `.symtab` with O(N) hash-table deduplication:
+	// - STB_LOCAL section symbols (`.text`, optional `.rodata`, optional `.data`/`.bss`)
+	// - STB_LOCAL Formula procedures (avoiding collisions with libc/Rust/system symbols)
+	// - STB_GLOBAL C-ABI `main` wrapper (when `has_entry`)
+	// - STB_GLOBAL `@(export)` procedures (or root-module public procs in library mode)
+	// - STB_GLOBAL deduplicated `SHN_UNDEF` foreign procedures
+	max_symbols := 5 + proc_count + foreign_count + 2
+	sym_raw, sym_ok := memory.arena_allocate_bytes(arena, max_symbols * size_of(Elf_Obj_Symbol), align_of(Elf_Obj_Symbol))
+	pg_raw, pg_ok := memory.arena_allocate_bytes(arena, proc_count + 1, 1)
+	fsi_raw, fsi_ok := memory.arena_allocate_bytes(arena, (foreign_count + 1) * size_of(u32), align_of(u32))
+	foreign_table, ft_ok := elf_obj_table_make(arena, foreign_count)
+	global_table, gt_ok := elf_obj_table_make(arena, proc_count + 2)
+	if !sym_ok || !pg_ok || !fsi_ok || !ft_ok || !gt_ok do return false
+
+	symbols := ([^]Elf_Obj_Symbol)(raw_data(sym_raw))[:max_symbols]
+	proc_is_global := pg_raw[:proc_count + 1]
+	foreign_sym_indices := ([^]u32)(raw_data(fsi_raw))[:foreign_count + 1]
+
+	// Register all referenced foreign link names first so no Formula symbol hijacks them.
+	for fi in 0 ..< foreign_count {
+		fname := elf_obj_symbol_link_name(program.symbols[foreign_syms[fi]])
+		if len(fname) > 0 {
+			_, seen := elf_obj_table_find(foreign_table, fname)
+			if !seen do elf_obj_table_set(foreign_table, fname, 0)
+		}
+	}
+	if has_entry {
+		elf_obj_table_set(global_table, "main", 1)
+	}
+
+	// Count explicit `@(export)` procedures (for library mode fallback).
+	has_explicit_export := false
+	for pi in 0 ..< proc_count {
+		if program.symbols[proc_syms[pi]].is_export {
+			has_explicit_export = true
+			break
+		}
+	}
+
+	// Classify Formula procedures: only `@(export)` procedures (or root-module public
+	// procedures in a library `.o` with no `main` and no `@(export)`) become STB_GLOBAL.
+	for pi in 0 ..< proc_count {
+		sid := proc_syms[pi]
+		s := program.symbols[sid]
+		if s.code_size == 0 do continue
+		if has_entry && sid == program.entry_symbol do continue
+		want_global := s.is_export || (!has_entry && !has_explicit_export && s.module_index == 0 && !s.is_private && !s.is_private_file)
+		if !want_global do continue
+		export_name := elf_obj_symbol_link_name(s)
+		if len(export_name) == 0 do continue
+		_, is_foreign_name := elf_obj_table_find(foreign_table, export_name)
+		if is_foreign_name do continue
+		_, dup := elf_obj_table_find(global_table, export_name)
+		if !dup {
+			elf_obj_table_set(global_table, export_name, u32(pi + 2))
+			proc_is_global[pi] = 1
+		}
+	}
+
+	sym_count := u32(1) // index 0 is STN_UNDEF
+	text_sym := sym_count
+	symbols[sym_count] = Elf_Obj_Symbol{info = 0x03, section = u16(text_shndx)}
+	sym_count += 1
+
+	rodata_sym := u32(0)
+	if rodata_shndx > 0 {
+		rodata_sym = sym_count
+		symbols[sym_count] = Elf_Obj_Symbol{info = 0x03, section = u16(rodata_shndx)}
+		sym_count += 1
+	}
+
+	data_sym := u32(0)
+	if data_shndx > 0 {
+		data_sym = sym_count
+		symbols[sym_count] = Elf_Obj_Symbol{info = 0x03, section = u16(data_shndx)}
+		sym_count += 1
+	}
+
+	// Emit all STB_LOCAL Formula procedures (using `__formula_main` for the entry proc).
+	for pi in 0 ..< proc_count {
+		if proc_is_global[pi] != 0 do continue
+		sid := proc_syms[pi]
+		s := program.symbols[sid]
+		if s.code_size == 0 do continue
+		local_name := "__formula_main" if (has_entry && sid == program.entry_symbol) else s.name
+		if len(local_name) == 0 do continue
+		symbols[sym_count] = Elf_Obj_Symbol{
+			name    = local_name,
+			info    = 0x02, // STB_LOCAL | STT_FUNC
+			section = u16(text_shndx),
+			value   = u64(s.code_offset),
+			size    = u64(s.code_size),
+		}
+		sym_count += 1
+	}
+
+	first_global_sym := sym_count
+
+	// Emit STB_GLOBAL symbols: C-ABI `main` wrapper, exported procedures, and SHN_UNDEF foreign imports.
+	if has_entry {
+		symbols[sym_count] = Elf_Obj_Symbol{
+			name    = "main",
+			info    = 0x12, // STB_GLOBAL | STT_FUNC
+			section = u16(text_shndx),
+			value   = u64(wrapper_offset),
+			size    = u64(wrapper_size),
+		}
+		sym_count += 1
+	}
+
+	for pi in 0 ..< proc_count {
+		if proc_is_global[pi] == 0 do continue
+		s := program.symbols[proc_syms[pi]]
+		symbols[sym_count] = Elf_Obj_Symbol{
+			name    = elf_obj_symbol_link_name(s),
+			info    = 0x12, // STB_GLOBAL | STT_FUNC
+			section = u16(text_shndx),
+			value   = u64(s.code_offset),
+			size    = u64(s.code_size),
+		}
+		sym_count += 1
+	}
+
+	for fi in 0 ..< foreign_count {
+		fname := elf_obj_symbol_link_name(program.symbols[foreign_syms[fi]])
+		existing, _ := elf_obj_table_find(foreign_table, fname)
+		if existing > 0 {
+			foreign_sym_indices[fi] = existing
+		} else {
+			foreign_sym_indices[fi] = sym_count
+			elf_obj_table_set(foreign_table, fname, sym_count)
+			symbols[sym_count] = Elf_Obj_Symbol{
+				name    = fname,
+				info    = 0x10, // STB_GLOBAL | STT_NOTYPE
+				section = 0,    // SHN_UNDEF
+				value   = 0,
+				size    = 0,
+			}
+			sym_count += 1
+		}
+	}
+
+	// Compute `.strtab` size and section layout.
+	strtab_size := 1
+	for si in u32(1) ..< sym_count {
+		if len(symbols[si].name) > 0 do strtab_size += len(symbols[si].name) + 1
+	}
+	shstrtab := ELF_OBJ_SHSTRTAB
+
+	sections: [12]Elf_Obj_Section
+	cursor := 64
+
+	text_offset := memory.align_forward(cursor, 16)
+	sections[text_shndx] = Elf_Obj_Section{
+		name_offset = 1,
+		kind        = ELF_OBJ_SHT_PROGBITS,
+		flags       = ELF_OBJ_SHF_ALLOC | ELF_OBJ_SHF_EXECINSTR,
+		offset      = u64(text_offset),
+		size        = u64(text_size),
+		align       = 16,
+	}
+	cursor = text_offset + text_size
+
+	rodata_offset := 0
+	if rodata_shndx > 0 {
+		rodata_offset = memory.align_forward(cursor, 16)
+		sections[rodata_shndx] = Elf_Obj_Section{
+			name_offset = 7,
+			kind        = ELF_OBJ_SHT_PROGBITS,
+			flags       = ELF_OBJ_SHF_ALLOC,
+			offset      = u64(rodata_offset),
+			size        = u64(rodata_size),
+			align       = 16,
+		}
+		cursor = rodata_offset + rodata_size
+	}
+
+	data_offset := 0
+	if data_shndx > 0 {
+		if data_is_bss {
+			sections[data_shndx] = Elf_Obj_Section{
+				name_offset = 21,
+				kind        = ELF_OBJ_SHT_NOBITS,
+				flags       = ELF_OBJ_SHF_ALLOC | ELF_OBJ_SHF_WRITE,
+				offset      = u64(cursor),
+				size        = u64(data_size),
+				align       = 16,
+			}
+		} else {
+			data_offset = memory.align_forward(cursor, 16)
+			sections[data_shndx] = Elf_Obj_Section{
+				name_offset = 15,
+				kind        = ELF_OBJ_SHT_PROGBITS,
+				flags       = ELF_OBJ_SHF_ALLOC | ELF_OBJ_SHF_WRITE,
+				offset      = u64(data_offset),
+				size        = u64(data_size),
+				align       = 16,
+			}
+			cursor = data_offset + data_size
+		}
+	}
+
+	rela_text_offset := 0
+	if rela_text_shndx > 0 {
+		rela_text_offset = memory.align_forward(cursor, 8)
+		rela_text_size := rela_text_count * 24
+		sections[rela_text_shndx] = Elf_Obj_Section{
+			name_offset = 26,
+			kind        = ELF_OBJ_SHT_RELA,
+			flags       = ELF_OBJ_SHF_INFO_LINK,
+			offset      = u64(rela_text_offset),
+			size        = u64(rela_text_size),
+			link        = symtab_shndx,
+			info        = text_shndx,
+			align       = 8,
+			entsize     = 24,
+		}
+		cursor = rela_text_offset + rela_text_size
+	}
+
+	rela_rodata_offset := 0
+	if rela_rodata_shndx > 0 {
+		rela_rodata_offset = memory.align_forward(cursor, 8)
+		rela_rodata_size := rela_rodata_count * 24
+		sections[rela_rodata_shndx] = Elf_Obj_Section{
+			name_offset = 37,
+			kind        = ELF_OBJ_SHT_RELA,
+			flags       = ELF_OBJ_SHF_INFO_LINK,
+			offset      = u64(rela_rodata_offset),
+			size        = u64(rela_rodata_size),
+			link        = symtab_shndx,
+			info        = rodata_shndx,
+			align       = 8,
+			entsize     = 24,
+		}
+		cursor = rela_rodata_offset + rela_rodata_size
+	}
+
+	rela_data_offset := 0
+	if rela_data_shndx > 0 {
+		rela_data_offset = memory.align_forward(cursor, 8)
+		rela_data_size := rela_data_count * 24
+		sections[rela_data_shndx] = Elf_Obj_Section{
+			name_offset = 50,
+			kind        = ELF_OBJ_SHT_RELA,
+			flags       = ELF_OBJ_SHF_INFO_LINK,
+			offset      = u64(rela_data_offset),
+			size        = u64(rela_data_size),
+			link        = symtab_shndx,
+			info        = data_shndx,
+			align       = 8,
+			entsize     = 24,
+		}
+		cursor = rela_data_offset + rela_data_size
+	}
+
+	sections[gnu_stack_shndx] = Elf_Obj_Section{
+		name_offset = 61,
+		kind        = ELF_OBJ_SHT_PROGBITS,
+		flags       = 0,
+		offset      = u64(cursor),
+		size        = 0,
+		align       = 1,
+	}
+
+	symtab_offset := memory.align_forward(cursor, 8)
+	symtab_size := int(sym_count) * 24
+	sections[symtab_shndx] = Elf_Obj_Section{
+		name_offset = 77,
+		kind        = ELF_OBJ_SHT_SYMTAB,
+		flags       = 0,
+		offset      = u64(symtab_offset),
+		size        = u64(symtab_size),
+		link        = strtab_shndx,
+		info        = first_global_sym,
+		align       = 8,
+		entsize     = 24,
+	}
+	cursor = symtab_offset + symtab_size
+
+	strtab_offset := cursor
+	sections[strtab_shndx] = Elf_Obj_Section{
+		name_offset = 85,
+		kind        = ELF_OBJ_SHT_STRTAB,
+		flags       = 0,
+		offset      = u64(strtab_offset),
+		size        = u64(strtab_size),
+		align       = 1,
+	}
+	cursor = strtab_offset + strtab_size
+
+	shstrtab_offset := cursor
+	sections[shstrtab_shndx] = Elf_Obj_Section{
+		name_offset = 93,
+		kind        = ELF_OBJ_SHT_STRTAB,
+		flags       = 0,
+		offset      = u64(shstrtab_offset),
+		size        = u64(len(shstrtab)),
+		align       = 1,
+	}
+	cursor = shstrtab_offset + len(shstrtab)
+
+	shdrs_offset := memory.align_forward(cursor, 8)
+	total_size := shdrs_offset + int(section_count) * 64
+
+	file, file_ok := memory.arena_allocate_bytes(arena, total_size, 8)
+	if !file_ok do return false
+
+	// Copy `.text`, `.rodata`, and initialized `.data`.
+	if text_size > 0 {
+		_ = memory.bytes_copy(file[text_offset : text_offset + text_size], cg.code.data[:text_size])
+	}
+	if rodata_shndx > 0 {
+		_ = memory.bytes_copy(file[rodata_offset : rodata_offset + rodata_size], cg.rodata.data[:rodata_size])
+	}
+	if data_shndx > 0 && !data_is_bss {
+		_ = memory.bytes_copy(file[data_offset : data_offset + data_size], static_data_bytes[:data_size])
+	}
+
+	// Emit `.rela.text` and `.rela.rodata` entries.
+	rela_text_cursor := rela_text_offset
+	for fi in 0 ..< foreign_count {
+		stub_off := program.symbols[foreign_syms[fi]].code_offset
+		elf_obj_put_rela(file, rela_text_cursor, u64(stub_off + 1), foreign_sym_indices[fi], ELF_OBJ_R_X86_64_PLT32, -4)
+		rela_text_cursor += 24
+	}
+
+	rela_rodata_cursor := rela_rodata_offset
+	for i in u32(0) ..< cg.patch_count {
+		pt := cg.patches[i]
+		if pt.kind == .Rodata_Rip32 {
+			if rodata_sym == 0 do return false
+			elf_put_u32(file, text_offset + int(pt.code_offset), 0)
+			elf_obj_put_rela(file, rela_text_cursor, u64(pt.code_offset), rodata_sym, ELF_OBJ_R_X86_64_PC32, i64(pt.target) - 4)
+			rela_text_cursor += 24
+		} else if pt.kind == .Data_Rip32 {
+			if data_sym == 0 do return false
+			elf_put_u32(file, text_offset + int(pt.code_offset), 0)
+			elf_obj_put_rela(file, rela_text_cursor, u64(pt.code_offset), data_sym, ELF_OBJ_R_X86_64_PC32, i64(pt.target) - 4)
+			rela_text_cursor += 24
+		} else if pt.kind == .Proc_Addr64 {
+			target_off := program.symbols[pt.target].code_offset
+			elf_put_u64(file, text_offset + int(pt.code_offset), 0)
+			elf_obj_put_rela(file, rela_text_cursor, u64(pt.code_offset), text_sym, ELF_OBJ_R_X86_64_64, i64(target_off))
+			rela_text_cursor += 24
+		} else if pt.kind == .Rodata_64 {
+			if rodata_sym == 0 do return false
+			elf_put_u64(file, text_offset + int(pt.code_offset), 0)
+			elf_obj_put_rela(file, rela_text_cursor, u64(pt.code_offset), rodata_sym, ELF_OBJ_R_X86_64_64, i64(pt.target))
+			rela_text_cursor += 24
+		} else if pt.kind == .Data_64 {
+			if data_sym == 0 do return false
+			elf_put_u64(file, text_offset + int(pt.code_offset), 0)
+			elf_obj_put_rela(file, rela_text_cursor, u64(pt.code_offset), data_sym, ELF_OBJ_R_X86_64_64, i64(pt.target))
+			rela_text_cursor += 24
+		} else if pt.kind == .Rodata_Ptr64 {
+			if rodata_sym == 0 do return false
+			elf_put_u64(file, rodata_offset + int(pt.code_offset), 0)
+			elf_obj_put_rela(file, rela_rodata_cursor, u64(pt.code_offset), rodata_sym, ELF_OBJ_R_X86_64_64, i64(pt.target))
+			rela_rodata_cursor += 24
+		}
+	}
+
+	// Emit `.rela.data` entries (library objects with static initializers).
+	rela_data_cursor := rela_data_offset
+	for di in 0 ..< data_reloc_count {
+		dr := data_relocs[di]
+		target_sym := text_sym if dr.is_text else rodata_sym
+		if target_sym == 0 do return false
+		elf_put_u64(file, data_offset + int(dr.offset), 0)
+		elf_obj_put_rela(file, rela_data_cursor, u64(dr.offset), target_sym, ELF_OBJ_R_X86_64_64, i64(dr.target))
+		rela_data_cursor += 24
+	}
+
+	// Write `.symtab` and `.strtab`.
+	str_cursor := 1
+	for si in u32(1) ..< sym_count {
+		sym := symbols[si]
+		name_off := 0
+		if len(sym.name) > 0 {
+			name_off = str_cursor
+			_ = memory.bytes_copy(file[strtab_offset + str_cursor : strtab_offset + str_cursor + len(sym.name)], transmute([]u8)sym.name)
+			file[strtab_offset + str_cursor + len(sym.name)] = 0
+			str_cursor += len(sym.name) + 1
+		}
+		ent := symtab_offset + int(si) * 24
+		elf_put_u32(file, ent + 0, u64(name_off))
+		file[ent + 4] = sym.info
+		file[ent + 5] = 0
+		elf_put_u16(file, ent + 6, u64(sym.section))
+		elf_put_u64(file, ent + 8, sym.value)
+		elf_put_u64(file, ent + 16, sym.size)
+	}
+
+	// Write `.shstrtab`.
+	for index in 0 ..< len(shstrtab) do file[shstrtab_offset + index] = shstrtab[index]
+
+	// Write section headers.
+	for index in u32(0) ..< section_count {
+		sec := sections[index]
+		elf_write_shdr(file, shdrs_offset + int(index) * 64, u64(sec.name_offset), u64(sec.kind), sec.flags, 0, sec.offset, sec.size, u64(sec.link), u64(sec.info), sec.align, sec.entsize)
+	}
+
+	// Write ELF64 `ET_REL` header.
+	file[0] = 0x7F
+	file[1] = 'E'
+	file[2] = 'L'
+	file[3] = 'F'
+	file[4] = 2 // 64-bit
+	file[5] = 1 // little-endian
+	file[6] = 1 // ELF version
+	elf_put_u16(file, 16, u64(ELF_OBJ_ET_REL))
+	elf_put_u16(file, 18, 0x3E) // EM_X86_64
+	elf_put_u32(file, 20, 1)
+	elf_put_u64(file, 24, 0)
+	elf_put_u64(file, 32, 0)
+	elf_put_u64(file, 40, u64(shdrs_offset))
+	elf_put_u16(file, 52, 64)
+	elf_put_u16(file, 54, 0)
+	elf_put_u16(file, 56, 0)
+	elf_put_u16(file, 58, 64)
+	elf_put_u16(file, 60, u64(section_count))
+	elf_put_u16(file, 62, u64(shstrtab_shndx))
+
+	return checker.sys_write_file(arena, output_path, file, false)
+}
