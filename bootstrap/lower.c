@@ -4915,7 +4915,7 @@ static void lower_declaration(Lowerer *l, u32 node) {
     u32 flags = record_field(s, declaration_record, 0);
     u32 names = record_field(s, declaration_record, 1);
     u32 values = record_field(s, declaration_record, 3);
-    bool is_static = declaration_attribute(s, node, TEXT("static")) != 0;
+    bool is_static = declaration_attribute(s, node, TEXT("static")) != 0 || declaration_attribute(s, node, TEXT("thread_local")) != 0;
     if (!(flags & DECLARATION_CONSTANT) && !is_static) {
         u32 name_count = list_count(s, names);
         u32 value_count = list_count(s, values);

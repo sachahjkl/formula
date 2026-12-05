@@ -81,10 +81,10 @@ Compiled from `tools/formula_fm/`:
 
 ### Modules and Imports
 
-Every `.fm` file starts with a `module` header. All `.fm` files in one directory belong to the same module.
+Every `.fm` file starts with a `#module` header. All `.fm` files in one directory belong to the same module.
 
 ```formula
-module demo
+#module demo
 
 add :: proc(a, b: int) -> int { return a + b }
 
@@ -96,10 +96,10 @@ main :: proc() -> int {
 
 Imports bind directories or collections:
 
-- `import "sub"` — relative directory `sub` (bound as `sub`).
-- `import alias "sub"` — explicit local alias.
-- `import "base:intrinsics"` — built-in `base:` package.
-- `import "formula:elf"` — built-in `library/` collection `formula:`.
+- `#import "sub"` — relative directory `sub` (bound as `sub`).
+- `alias :: #import "sub"` — explicit local alias.
+- `#import "base:intrinsics"` — built-in `base:` package.
+- `#import "formula:elf"` — built-in `library/` collection `formula:`.
 - `#collection name "relative/path"` — declare a collection for the build.
 
 ### Declarations and Types
@@ -111,7 +111,7 @@ Imports bind directories or collections:
 - SIMD vectors: `#simd[N]T` (16-byte SSE2 vectors such as `#simd[4]u32`, `#simd[4]f32`, `#simd[2]f64`).
 - Arrays and slices: fixed `[N]T`, length-inferred `[?]T{...}`, enumerated `[Enum]T`, slice `[]T`, slicing `a[lo:hi]`.
 - Pointers: single pointer `^T`, multi-pointer `[^]T` (supports `p[i]`), `^volatile T`, `[^]volatile T` (stripping `volatile` requires an explicit cast).
-- Systems constructs: `Atomic(T)` prelude record, saturating (`+|`, `-|`, `*|`) and checked (`+?`, `-?`, `*?`, returning `(T, bool)`) operators, `bit_set` `.first`/`.last`, `#secure x = {}`, endian `read`/`write` (`u16le`..`i64be`), `for #simd` loops, and inline `asm(...)` procedures.
+- Systems constructs: `Atomic(T)` prelude record, saturating (`+|`, `-|`, `*|`) and checked (`+?`, `-?`, `*?`, returning `(T, bool)`) operators, `bit_set` `.first`/`.last`, `#secure x = {}`, endian `read`/`write` (`u16le`..`i64be`), `for #simd` loops, and inline `#asm(...)` procedures.
 - Structs, `using`, unions, enums, bit sets, distinct types:
   - Named `struct` declarations are nominal. Unnamed `struct { ... }` types share structural identity.
   - `using field: Inner` promotes fields of `Inner` into the outer struct.
@@ -121,7 +121,7 @@ Imports bind directories or collections:
 ### Procedures, Overloads, and Polymorphism
 
 ```formula
-module poly_demo
+#module poly_demo
 
 Has_XY :: struct {
 	x: i32,
@@ -188,10 +188,10 @@ main :: proc() -> int {
 Attach any compile-time constant Formula value via `@(...)` to top-level declarations (`struct`, `enum`, `union`, `distinct`, `proc`, `const`, `var`), struct fields, enum variants, or procedure parameters. Zero-sized marker structs accept shorthand `@(json.Skip)` instead of `@(json.Skip{})`. Multiple notes stack on separate lines or in one comma-separated `@(json.Skip, Ui_Hidden)`.
 
 ```formula
-module notes_demo
+#module notes_demo
 
-import "base:compiler"
-import "formula:json"
+#import "base:compiler"
+#import "formula:json"
 
 Doc :: struct { summary: string }
 
@@ -234,7 +234,7 @@ Notes use their `typeid` as namespace and emit zero bytes into `.rodata` unless 
 Procedures marked `#expand` (postfix `proc(...) #expand` or prefix `#expand proc(...)`) expand inline at the call site with full hygiene by default. Macro locals never shadow or mutate caller variables. To access caller bindings, take a compile-time `Scope` parameter defaulted to `#scope_caller`:
 
 ```formula
-module scope_demo
+#module scope_demo
 
 MODULE_BIAS :: 100
 
@@ -285,7 +285,7 @@ Calling conventions are compile-time `abi.Descriptor` constants in `formula:abi`
 - Custom conventions define a compile-time `abi.Descriptor` constant specifying `architecture`, `integer_arguments`, `float_arguments`, `slot_pairing` (`.Independent` or `.Shared`), `integer_returns`, `float_returns`, `preserved_registers` (`abi.Register_Set`), `shadow_space`, `stack_alignment`, `aggregate_rule`, `indirect_return_mode`, `indirect_return_register`, `indirect_return_in_return_register`, `context_mode`, `variadic_arguments_rule`, and `return_kind` (`.Return`, `.Interrupt_Return`, `.Syscall_Return`, `.Naked`).
 
 ```formula
-import "formula:abi"
+#import "formula:abi"
 
 cold_path :: #force_no_inline proc #abi(abi.Preserve_All) (x: u64, y: u64) -> u64 {
 	return x + y
@@ -301,12 +301,12 @@ main :: proc() -> int {
 
 ### C FFI and `#c_vararg`
 
-Declare external symbols in `foreign _ { ... }` or `foreign lib_alias { ... }` (with `foreign import lib_alias "libname.so"`):
+Declare external symbols in `#foreign _ { ... }` or `#foreign lib_alias { ... }` (with `lib_alias :: #foreign "libname.so"`):
 
 ```formula
-foreign import libc "libc.so.6"
+libc :: #foreign "libc.so.6"
 
-foreign libc {
+#foreign libc {
 	printf :: proc "c" (fmt: cstring, #c_vararg args: ..any) -> i32 ---
 }
 

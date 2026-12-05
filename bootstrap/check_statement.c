@@ -163,8 +163,8 @@ static void check_local_declaration(Checker *c, u32 node) {
                 value_types[n] = to;
             }
         }
-        // @(static): one variable for all calls, in data, set once by its constant value.
-        bool is_static = declaration_attribute(s, node, TEXT("static")) != 0;
+        // @(static) and @(thread_local): persistent storage in data/TLS, set once by its constant value.
+        bool is_static = declaration_attribute(s, node, TEXT("static")) != 0 || declaration_attribute(s, node, TEXT("thread_local")) != 0;
         for (u32 n = 0; is_static && n < value_count; n++) {
             u32 value = list_items(s, values)[n];
             if (s->node_kinds[value] != NODE_UNDEFINED && !constant_tree(c, value)) error_at(c, value, "the value of a @(static) variable is a constant");
