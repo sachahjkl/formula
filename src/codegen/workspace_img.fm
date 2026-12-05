@@ -90,8 +90,8 @@ stack_scan_expr :: proc(sc: ^Stack_Color_Scan, node: u32, addr_ctx: bool) {
 	}
 	if n.kind == .Expr_Ternary {
 		stack_scan_expr(sc, n.a, false)
-		stack_scan_expr(sc, n.b, false)
-		stack_scan_expr(sc, n.c, false)
+		stack_scan_expr(sc, n.b, addr_ctx)
+		stack_scan_expr(sc, n.c, addr_ctx)
 		return
 	}
 	if n.kind == .Expr_Call {
@@ -154,7 +154,7 @@ stack_scan_expr :: proc(sc: ^Stack_Color_Scan, node: u32, addr_ctx: bool) {
 		return
 	}
 	if n.kind == .Expr_Cast || n.kind == .Expr_Transmute || n.kind == .Expr_Deref || n.kind == .Expr_Type_Assert || n.kind == .Expr_Maybe_Unwrap || n.kind == .Expr_Or_Return || n.kind == .Expr_Or_Break || n.kind == .Expr_Or_Continue {
-		stack_scan_expr(sc, n.a, false)
+		stack_scan_expr(sc, n.a, addr_ctx && (n.kind == .Expr_Type_Assert || n.kind == .Expr_Maybe_Unwrap))
 		stack_scan_expr(sc, n.b, false)
 		return
 	}
@@ -254,13 +254,18 @@ stack_scan_stmt :: proc(sc: ^Stack_Color_Scan, node: u32) {
 		loop_start := sc.tick
 		if n.kind == .Stmt_For {
 			stack_scan_stmt(sc, n.a)
+			sc.tick += 1
+			loop_start = sc.tick
 			stack_scan_expr(sc, n.b, false)
 			stack_scan_stmt(sc, n.c)
 			stack_scan_stmt(sc, n.d)
 		} else if n.kind == .Stmt_For_Range {
 			sym := f.node_symbols[node]
-			if sym >= checker.LOCAL_SYMBOL_BASE do stack_scan_touch(sc, sym - checker.LOCAL_SYMBOL_BASE, false)
 			stack_scan_expr(sc, n.a, false)
+			sc.tick += 1
+			loop_start = sc.tick
+			if sym >= checker.LOCAL_SYMBOL_BASE do stack_scan_touch(sc, sym - checker.LOCAL_SYMBOL_BASE, false)
+			// Upper bound `n.b` is re-evaluated on every iteration, so keep its locals live across the loop.
 			stack_scan_expr(sc, n.b, false)
 			stack_scan_stmt(sc, n.c)
 		} else {
@@ -270,12 +275,16 @@ stack_scan_stmt :: proc(sc: ^Stack_Color_Scan, node: u32) {
 				it_t = sc.p.types[it_t.element_type]
 			}
 			has_extra_slot := (it_t.kind == .Array && it_t.index_enum != 0) || it_t.kind == .Slice || it_t.kind == .String
+			by_ref := (n.flags & parser.NODE_FLAG_BY_REF) != 0
+			sc.tick += 1
+			loop_start = sc.tick
 			if sym >= checker.LOCAL_SYMBOL_BASE {
 				stack_scan_touch(sc, sym - checker.LOCAL_SYMBOL_BASE, false)
 				stack_scan_touch(sc, sym - checker.LOCAL_SYMBOL_BASE + 1, false)
 				if has_extra_slot do stack_scan_touch(sc, sym - checker.LOCAL_SYMBOL_BASE + 2, false)
 			}
-			stack_scan_expr(sc, n.b, false)
+			// Iterated container `n.b` (especially fixed arrays) is read on every iteration.
+			stack_scan_expr(sc, n.b, by_ref)
 			stack_scan_stmt(sc, n.c)
 			if sym >= checker.LOCAL_SYMBOL_BASE && has_extra_slot {
 				stack_scan_touch(sc, sym - checker.LOCAL_SYMBOL_BASE + 2, false)
@@ -359,6 +368,15 @@ color_proc_stack_slots :: proc(p: ^checker.Program, sym_id: u32) {
 	}
 	stack_scan_stmt(&sc, decl.c)
 
+	// Compute exact parameter + named-return header count so named returns stay pinned:
+	// the prologue zero-initializes them before the body and every `return` reads them.
+	pt := p.types[sym.type_id]
+	named_ret_count := u32(0)
+	for ri in 0 ..< pt.return_count {
+		if len(p.fields[pt.first_return + ri].name) > 0 do named_ret_count += 1
+	}
+	own_header_count := pt.field_count + named_ret_count
+
 	// Classify each local as pinned vs colorable and extend child-block addr-taken ranges.
 	// Only locals touched in this procedure's own AST (`first_tick > 0`) may ever be moved;
 	// monomorphized callees instantiated during body checking have `first_tick == 0` and stay untouched.
@@ -367,7 +385,7 @@ color_proc_stack_slots :: proc(p: ^checker.Program, sym_id: u32) {
 		loc := p.locals[sym.first_local + li]
 		sz := p.types[loc.type_id].size
 		r := &sc.ranges[li]
-		if loc.is_param || loc.is_ref || loc.static_symbol != 0 || sz < STACK_COLOR_MIN_BYTES || r.in_defer || r.is_secure || r.first_tick == 0 {
+		if li < own_header_count || loc.is_param || loc.is_ref || loc.static_symbol != 0 || sz < STACK_COLOR_MIN_BYTES || r.in_defer || r.is_secure || r.first_tick == 0 {
 			r.pinned = true
 			continue
 		}
@@ -386,8 +404,6 @@ color_proc_stack_slots :: proc(p: ^checker.Program, sym_id: u32) {
 	if colorable_count < 2 do return
 
 	// Skip re-packing if polymorphic callees interleaved locals into this proc's local range.
-	pt := p.types[sym.type_id]
-	own_header_count := pt.field_count + pt.return_count
 	for li in own_header_count ..< sym.local_count {
 		if p.locals[sym.first_local + li].is_param do return
 	}
@@ -634,15 +650,8 @@ compile_workspace_image :: proc(arena: ^memory.Arena, program: ^checker.Program,
 	if program.has_context_use && program.context_type != checker.TYPE_INVALID {
 		ctx_sz := program.types[program.context_type].size
 		cg.data_size = u32(memory.align_forward(int(cg.data_size), 8))
-		cg.ctx_ptr_data_off = cg.data_size
-		cg.data_size += 8
-		cg.ctx_sp_data_off = cg.data_size
-		cg.data_size += 8
 		cg.ctx_def_data_off = cg.data_size
 		cg.data_size += u32(memory.align_forward(int(ctx_sz), 8))
-		cg.ctx_frame_stride = u32(memory.align_forward(int(8 + ctx_sz), 8))
-		cg.ctx_frames_data_off = cg.data_size
-		cg.data_size += 32 * cg.ctx_frame_stride
 		cg.has_ctx_runtime = true
 	}
 

@@ -58,8 +58,8 @@ Image :: struct {
 Image_Header :: struct {
 	width:     int, // horizontal pixel count
 	height:    int, // vertical pixel count
-	channels:  u8,  // source channel count (1, 2, 3, or 4)
-	bit_depth: u8,  // bits per channel (8)
+	channels:  u8,  // source sample count per pixel (1, 2, 3, or 4)
+	bit_depth: u8,  // bits per sample (1, 2, 4, 8, or 16)
 }
 
 // Closed error enumeration returned by all image encoders and decoders.
@@ -125,6 +125,11 @@ validate_source_image :: proc "contextless" (image: Image) -> (byte_count: int, 
 	if !valid do return 0, .Invalid_Dimensions
 	if len(image.pixels) < size do return 0, .Invalid_Argument
 	return size, .None
+}
+
+@(private)
+read_u16_be :: proc "contextless" (data: []u8, offset: int) -> u16 {
+	return (u16(data[offset]) << 8) | u16(data[offset + 1])
 }
 
 @(private)
@@ -513,10 +518,55 @@ png_color_type_channels :: proc "contextless" (color_type: u8) -> (channels: u8,
 	switch color_type {
 	case 0: return 1, true // Grayscale
 	case 2: return 3, true // Truecolor RGB
+	case 3: return 1, true // Indexed-color (palette index)
 	case 4: return 2, true // Grayscale + Alpha
 	case 6: return 4, true // Truecolor RGBA
 	}
 	return 0, false
+}
+
+@(private)
+png_valid_bit_depth :: proc "contextless" (color_type: u8, bit_depth: u8) -> bool {
+	switch color_type {
+	case 0:
+		return bit_depth == 1 || bit_depth == 2 || bit_depth == 4 || bit_depth == 8 || bit_depth == 16
+	case 2, 4, 6:
+		return bit_depth == 8 || bit_depth == 16
+	case 3:
+		return bit_depth == 1 || bit_depth == 2 || bit_depth == 4 || bit_depth == 8
+	}
+	return false
+}
+
+@(private)
+png_scale_16_to_8 :: proc "contextless" (value: u16) -> u8 {
+	return u8((u32(value) * 255 + 32767) / 65535)
+}
+
+@(private)
+png_unpack_subbyte :: proc "contextless" (row: []u8, column: int, bit_depth: u8) -> u8 {
+	switch bit_depth {
+	case 1:
+		shift := u32(7 - (column & 7))
+		return u8((u32(row[column >> 3]) >> shift) & 0x01)
+	case 2:
+		shift := u32((3 - (column & 3)) * 2)
+		return u8((u32(row[column >> 2]) >> shift) & 0x03)
+	case 4:
+		shift := u32((1 - (column & 1)) * 4)
+		return u8((u32(row[column >> 1]) >> shift) & 0x0F)
+	}
+	return row[column]
+}
+
+@(private)
+png_scale_subbyte_gray :: proc "contextless" (sample: u8, bit_depth: u8) -> u8 {
+	switch bit_depth {
+	case 1: return sample * 255
+	case 2: return sample * 85
+	case 4: return sample * 17
+	}
+	return sample
 }
 
 @(private)
@@ -559,11 +609,11 @@ png_parse_ihdr :: proc "contextless" (data: []u8) -> (header: Image_Header, colo
 		if interlace_method == 1 do return Image_Header{}, 0, .Unsupported_Format
 		return Image_Header{}, 0, .Invalid_Header
 	}
-	if bit_depth != 8 {
-		return Image_Header{}, 0, .Unsupported_Format
-	}
 	channels, supported := png_color_type_channels(raw_color_type)
-	if !supported do return Image_Header{}, 0, .Unsupported_Format
+	if !supported do return Image_Header{}, 0, .Invalid_Header
+	if !png_valid_bit_depth(raw_color_type, bit_depth) {
+		return Image_Header{}, 0, .Invalid_Header
+	}
 
 	return Image_Header{
 		width     = width,
@@ -739,15 +789,16 @@ png_encode :: proc "contextless" (arena: ^memory.Arena, image: Image) -> (encode
 	return output[:position], .None
 }
 
-// Decodes a PNG byte stream (8-bit grayscale, RGB, grayscale+alpha, or RGBA)
-// into an RGBA8 `Image` allocated inside `arena`. Validates signature, chunk
-// CRCs, Zlib Adler-32 checksum, and all 5 PNG scanline filters.
+// Decodes a non-interlaced RFC-2083 PNG byte stream (color types 0, 2, 3, 4, 6;
+// bit depths 1, 2, 4, 8, 16; PLTE and tRNS chunks) into an RGBA8 `Image`
+// allocated inside `arena`. Validates signature, chunk CRCs, Zlib Adler-32
+// checksum, and all 5 PNG scanline filters.
 png_decode :: proc "contextless" (arena: ^memory.Arena, data: []u8) -> (image: Image, error: Image_Error) {
 	if arena == nil do return Image{}, .Invalid_Argument
 	header, color_type, header_error := png_parse_ihdr(data)
 	if header_error != .None do return Image{}, header_error
 
-	// First pass: validate every chunk's structure and CRC-32 and measure IDAT total size.
+	// First pass: validate every chunk's structure and CRC-32, capture PLTE/tRNS, and measure IDAT total size.
 	cursor := 8 + 25 // right after IHDR
 	idat_count := 0
 	single_idat_start := 0
@@ -756,6 +807,17 @@ png_decode :: proc "contextless" (arena: ^memory.Arena, data: []u8) -> (image: I
 	seen_idat := false
 	idat_finished := false
 	seen_iend := false
+
+	seen_plte := false
+	plte_data: []u8
+	plte_entries := 0
+
+	seen_trns := false
+	trns_data: []u8
+	trns_gray := u16(0)
+	trns_r := u16(0)
+	trns_g := u16(0)
+	trns_b := u16(0)
 
 	for cursor < len(data) {
 		if cursor + 12 > len(data) do return Image{}, .Truncated_Input
@@ -784,13 +846,38 @@ png_decode :: proc "contextless" (arena: ^memory.Arena, data: []u8) -> (image: I
 			if chunk_length != 0 do return Image{}, .Invalid_Data
 			seen_iend = true
 			break
+		} else if png_chunk_type_equals(data, type_offset, 'P', 'L', 'T', 'E') {
+			if seen_idat || seen_plte || seen_trns do return Image{}, .Invalid_Data
+			if color_type == 0 || color_type == 4 do return Image{}, .Invalid_Data
+			if chunk_length < 3 || chunk_length > 768 || (chunk_length % 3) != 0 do return Image{}, .Invalid_Data
+			seen_plte = true
+			plte_data = data[payload_offset : payload_offset + chunk_length]
+			plte_entries = chunk_length / 3
+		} else if png_chunk_type_equals(data, type_offset, 't', 'R', 'N', 'S') {
+			if seen_idat || seen_trns do return Image{}, .Invalid_Data
+			seen_trns = true
+			switch color_type {
+			case 0:
+				if chunk_length != 2 do return Image{}, .Invalid_Data
+				trns_gray = read_u16_be(data, payload_offset)
+			case 2:
+				if chunk_length != 6 do return Image{}, .Invalid_Data
+				trns_r = read_u16_be(data, payload_offset)
+				trns_g = read_u16_be(data, payload_offset + 2)
+				trns_b = read_u16_be(data, payload_offset + 4)
+			case 3:
+				if !seen_plte || chunk_length > plte_entries do return Image{}, .Invalid_Data
+				trns_data = data[payload_offset : payload_offset + chunk_length]
+			case:
+				return Image{}, .Invalid_Data
+			}
 		} else {
 			if seen_idat do idat_finished = true
-			// Reject duplicate IHDR or unknown critical chunks (uppercase first letter, except optional PLTE for RGB/RGBA).
+			// Reject duplicate IHDR or unknown critical chunks (uppercase first letter).
 			is_critical := (data[type_offset] & 0x20) == 0
 			if is_critical {
-				is_optional_palette := (color_type == 2 || color_type == 6) && png_chunk_type_equals(data, type_offset, 'P', 'L', 'T', 'E')
-				if !is_optional_palette do return Image{}, .Unsupported_Format
+				if png_chunk_type_equals(data, type_offset, 'I', 'H', 'D', 'R') do return Image{}, .Invalid_Data
+				return Image{}, .Unsupported_Format
 			}
 		}
 		cursor = payload_offset + chunk_length + 4
@@ -799,12 +886,31 @@ png_decode :: proc "contextless" (arena: ^memory.Arena, data: []u8) -> (image: I
 	if !seen_iend || !seen_idat || total_idat_length < 6 {
 		return Image{}, .Truncated_Input
 	}
+	if color_type == 3 && !seen_plte {
+		return Image{}, .Invalid_Data
+	}
 
-	bytes_per_pixel := int(header.channels)
-	row_bytes := header.width * bytes_per_pixel
+	bits_per_pixel := int(header.channels) * int(header.bit_depth)
+	// Per RFC 2083 section 6.1, filter byte stride rounds sub-byte pixels up to 1.
+	bytes_per_pixel := (bits_per_pixel + 7) / 8
+	row_bytes := (header.width * bits_per_pixel + 7) / 8
 	filtered_row_stride := 1 + row_bytes
 	if header.height > MAX_IMAGE_BYTES / filtered_row_stride do return Image{}, .Invalid_Dimensions
 	expected_inflated_size := header.height * filtered_row_stride
+
+	palette_rgba: [256][4]u8
+	if color_type == 3 {
+		for entry_index in 0 ..< plte_entries {
+			palette_rgba[entry_index][0] = plte_data[entry_index * 3]
+			palette_rgba[entry_index][1] = plte_data[entry_index * 3 + 1]
+			palette_rgba[entry_index][2] = plte_data[entry_index * 3 + 2]
+			if entry_index < len(trns_data) {
+				palette_rgba[entry_index][3] = trns_data[entry_index]
+			} else {
+				palette_rgba[entry_index][3] = 255
+			}
+		}
+	}
 
 	start_mark := memory.arena_mark(arena)
 	result, alloc_error := image_make(arena, header.width, header.height)
@@ -904,36 +1010,128 @@ png_decode :: proc "contextless" (arena: ^memory.Arena, data: []u8) -> (image: I
 
 		destination_row_offset := row * header.width * 4
 		switch color_type {
-		case 0: // Grayscale -> RGBA8
-			for column in 0 ..< header.width {
-				gray := current_row[column]
-				out := destination_row_offset + column * 4
-				result.pixels[out] = gray
-				result.pixels[out + 1] = gray
-				result.pixels[out + 2] = gray
-				result.pixels[out + 3] = 255
+		case 0: // Grayscale (1, 2, 4, 8, 16-bit) -> RGBA8
+			if header.bit_depth == 16 {
+				for column in 0 ..< header.width {
+					raw := read_u16_be(current_row, column * 2)
+					gray := png_scale_16_to_8(raw)
+					alpha := u8(255)
+					if seen_trns && raw == trns_gray do alpha = 0
+					out := destination_row_offset + column * 4
+					result.pixels[out] = gray
+					result.pixels[out + 1] = gray
+					result.pixels[out + 2] = gray
+					result.pixels[out + 3] = alpha
+				}
+			} else if header.bit_depth == 8 {
+				for column in 0 ..< header.width {
+					gray := current_row[column]
+					alpha := u8(255)
+					if seen_trns && u16(gray) == trns_gray do alpha = 0
+					out := destination_row_offset + column * 4
+					result.pixels[out] = gray
+					result.pixels[out + 1] = gray
+					result.pixels[out + 2] = gray
+					result.pixels[out + 3] = alpha
+				}
+			} else {
+				for column in 0 ..< header.width {
+					raw := png_unpack_subbyte(current_row, column, header.bit_depth)
+					gray := png_scale_subbyte_gray(raw, header.bit_depth)
+					alpha := u8(255)
+					if seen_trns && u16(raw) == trns_gray do alpha = 0
+					out := destination_row_offset + column * 4
+					result.pixels[out] = gray
+					result.pixels[out + 1] = gray
+					result.pixels[out + 2] = gray
+					result.pixels[out + 3] = alpha
+				}
 			}
-		case 2: // RGB -> RGBA8
-			for column in 0 ..< header.width {
-				src := column * 3
-				out := destination_row_offset + column * 4
-				result.pixels[out] = current_row[src]
-				result.pixels[out + 1] = current_row[src + 1]
-				result.pixels[out + 2] = current_row[src + 2]
-				result.pixels[out + 3] = 255
+		case 2: // RGB (8, 16-bit) -> RGBA8
+			if header.bit_depth == 16 {
+				for column in 0 ..< header.width {
+					src := column * 6
+					raw_r := read_u16_be(current_row, src)
+					raw_g := read_u16_be(current_row, src + 2)
+					raw_b := read_u16_be(current_row, src + 4)
+					alpha := u8(255)
+					if seen_trns && raw_r == trns_r && raw_g == trns_g && raw_b == trns_b do alpha = 0
+					out := destination_row_offset + column * 4
+					result.pixels[out] = png_scale_16_to_8(raw_r)
+					result.pixels[out + 1] = png_scale_16_to_8(raw_g)
+					result.pixels[out + 2] = png_scale_16_to_8(raw_b)
+					result.pixels[out + 3] = alpha
+				}
+			} else {
+				for column in 0 ..< header.width {
+					src := column * 3
+					r := current_row[src]
+					g := current_row[src + 1]
+					b := current_row[src + 2]
+					alpha := u8(255)
+					if seen_trns && u16(r) == trns_r && u16(g) == trns_g && u16(b) == trns_b do alpha = 0
+					out := destination_row_offset + column * 4
+					result.pixels[out] = r
+					result.pixels[out + 1] = g
+					result.pixels[out + 2] = b
+					result.pixels[out + 3] = alpha
+				}
 			}
-		case 4: // Grayscale + Alpha -> RGBA8
+		case 3: // Indexed palette (1, 2, 4, 8-bit) -> RGBA8
 			for column in 0 ..< header.width {
-				src := column * 2
-				gray := current_row[src]
+				idx: u8
+				if header.bit_depth < 8 {
+					idx = png_unpack_subbyte(current_row, column, header.bit_depth)
+				} else {
+					idx = current_row[column]
+				}
+				if int(idx) >= plte_entries {
+					memory.arena_reset(arena, start_mark)
+					return Image{}, .Invalid_Data
+				}
+				entry := palette_rgba[idx]
 				out := destination_row_offset + column * 4
-				result.pixels[out] = gray
-				result.pixels[out + 1] = gray
-				result.pixels[out + 2] = gray
-				result.pixels[out + 3] = current_row[src + 1]
+				result.pixels[out] = entry[0]
+				result.pixels[out + 1] = entry[1]
+				result.pixels[out + 2] = entry[2]
+				result.pixels[out + 3] = entry[3]
 			}
-		case 6: // RGBA -> RGBA8
-			_ = memory.bytes_copy(result.pixels[destination_row_offset : destination_row_offset + row_bytes], current_row)
+		case 4: // Grayscale + Alpha (8, 16-bit) -> RGBA8
+			if header.bit_depth == 16 {
+				for column in 0 ..< header.width {
+					src := column * 4
+					gray := png_scale_16_to_8(read_u16_be(current_row, src))
+					alpha := png_scale_16_to_8(read_u16_be(current_row, src + 2))
+					out := destination_row_offset + column * 4
+					result.pixels[out] = gray
+					result.pixels[out + 1] = gray
+					result.pixels[out + 2] = gray
+					result.pixels[out + 3] = alpha
+				}
+			} else {
+				for column in 0 ..< header.width {
+					src := column * 2
+					gray := current_row[src]
+					out := destination_row_offset + column * 4
+					result.pixels[out] = gray
+					result.pixels[out + 1] = gray
+					result.pixels[out + 2] = gray
+					result.pixels[out + 3] = current_row[src + 1]
+				}
+			}
+		case 6: // RGBA (8, 16-bit) -> RGBA8
+			if header.bit_depth == 16 {
+				for column in 0 ..< header.width {
+					src := column * 8
+					out := destination_row_offset + column * 4
+					result.pixels[out] = png_scale_16_to_8(read_u16_be(current_row, src))
+					result.pixels[out + 1] = png_scale_16_to_8(read_u16_be(current_row, src + 2))
+					result.pixels[out + 2] = png_scale_16_to_8(read_u16_be(current_row, src + 4))
+					result.pixels[out + 3] = png_scale_16_to_8(read_u16_be(current_row, src + 6))
+				}
+			} else {
+				_ = memory.bytes_copy(result.pixels[destination_row_offset : destination_row_offset + row_bytes], current_row)
+			}
 		}
 	}
 

@@ -1,0 +1,3 @@
+type: Fixed
+
+**Thread-safe `r15` context, native `--test`, SIMD64, const slices, cstring equality, and dependency-ordered `@(init)`:** Replace the global context stack with a thread-local `r15` register and per-frame stack slots, add `formula build --test`, fix named-return stack coloring, constant slice `.rodata` emission, local procedure default parameters, multi-assignment into `Maybe(T)` unions, NUL-terminated `cstring` equality, 64-byte SIMD arithmetic and conversions, strict RFC-3629 UTF-8 `for r in string`, `#add_context temp_allocator`, RFC-2083 PNG decoding, optional JSONC comments/trailing commas, exact integer `math.pow_f64`, and dependency-ordered global and `@(init)` initialization.

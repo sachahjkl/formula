@@ -551,6 +551,23 @@ ct_lookup_local :: proc(ev: ^Ct_Eval, name: string) -> (idx: int, found: bool) {
 	return -1, false
 }
 
+ct_eval_field_init_key :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, index_enum: u32) -> (val: i64, ok: bool) {
+	p := ev.program
+	f := &p.files[file_index]
+	en := f.ast.nodes[node]
+	if (en.flags & parser.NODE_FLAG_KEYED_INIT) != 0 {
+		key_exp := index_enum if index_enum != 0 else TYPE_INT
+		kv := ct_eval_expr(ev, file_index, en.b, key_exp)
+		if ev.had_error do return 0, false
+		return kv.int_val, true
+	}
+	name := node_tok_text(p, file_index, en.token)
+	if lidx, found := ct_lookup_local(ev, name); found {
+		return ev.locals[lidx].value.int_val, true
+	}
+	return eval_field_init_key_int(p, file_index, node, index_enum)
+}
+
 ct_pop_scope :: proc(ev: ^Ct_Eval) {
 	for ev.local_count > 0 && ev.locals[ev.local_count - 1].frame_depth == ev.frame_depth && ev.locals[ev.local_count - 1].scope_depth == ev.scope_depth {
 		ev.local_count -= 1
@@ -1277,7 +1294,15 @@ ct_apply_scalar_binary :: proc(ev: ^Ct_Eval, file_index: u32, tok: u32, tk: lexe
 	if tk == .Pipe || tk == .Pipe_Assign do return Ct_Value{kind = .Int, type_id = op_t, int_val = ct_normalize_int(p, op_t, i64(lu | ru))}
 	if tk == .Tilde || tk == .Tilde_Assign do return Ct_Value{kind = .Int, type_id = op_t, int_val = ct_normalize_int(p, op_t, i64(lu ~ ru))}
 	if tk == .Ampersand_Tilde || tk == .Ampersand_Tilde_Assign do return Ct_Value{kind = .Int, type_id = op_t, int_val = ct_normalize_int(p, op_t, i64(lu &~ ru))}
-	if tk == .Shift_Left || tk == .Shift_Left_Assign do return Ct_Value{kind = .Int, type_id = op_t, int_val = ct_normalize_int(p, op_t, i64(lu << ru))}
+	if tk == .Shift_Left || tk == .Shift_Left_Assign {
+		if op_t == TYPE_UNTYPED_INT && li >= 0 && ru < 128 {
+			rlo, rhi := ct_u128_shl(lu, 0, ru)
+			if rhi != 0 || (rlo & (u64(1) << 63)) != 0 {
+				return Ct_Value{kind = .Int, type_id = TYPE_U128, int_val = i64(rlo), int_hi = rhi}
+			}
+		}
+		return Ct_Value{kind = .Int, type_id = op_t, int_val = ct_normalize_int(p, op_t, i64(lu << ru))}
+	}
 	if tk == .Shift_Right || tk == .Shift_Right_Assign {
 		r := (li >> ru) if signed else i64(lu >> ru)
 		return Ct_Value{kind = .Int, type_id = op_t, int_val = ct_normalize_int(p, op_t, r)}
@@ -2377,12 +2402,28 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, expected: u32) ->
 				return Ct_Value{kind = .Int, type_id = ov.type_id, int_val = i64(rlo), int_hi = rhi}
 			}
 			if tk == .Plus do return ov
-			if tk == .Tilde do return Ct_Value{kind = .Int, type_id = ov.type_id, int_val = i64(~u64(ov.int_val)), int_hi = ~ov.int_hi}
+			if tk == .Tilde {
+				rlo := ~u64(ov.int_val)
+				rhi := ~ov.int_hi
+				if ov.type_id != TYPE_INVALID && p.types[type_unwrap_distinct(p, ov.type_id)].kind == .Bit_Set {
+					mlo, mhi := bit_set_valid_mask(p, ov.type_id)
+					rlo &= mlo
+					rhi &= mhi
+				}
+				return Ct_Value{kind = .Int, type_id = ov.type_id, int_val = i64(rlo), int_hi = rhi}
+			}
 			if tk == .Bang do return Ct_Value{kind = .Int, type_id = TYPE_BOOL, int_val = 1 if (ov.int_val == 0 && ov.int_hi == 0) else 0}
 		}
 		if tk == .Minus do return Ct_Value{kind = .Int, type_id = ov.type_id, int_val = ct_normalize_int(p, ov.type_id, -ov.int_val)}
 		if tk == .Plus do return ov
-		if tk == .Tilde do return Ct_Value{kind = .Int, type_id = ov.type_id, int_val = ct_normalize_int(p, ov.type_id, ~ov.int_val)}
+		if tk == .Tilde {
+			res := ct_normalize_int(p, ov.type_id, ~ov.int_val)
+			if ov.type_id != TYPE_INVALID && p.types[type_unwrap_distinct(p, ov.type_id)].kind == .Bit_Set {
+				mlo, _ := bit_set_valid_mask(p, ov.type_id)
+				res = i64(u64(res) & mlo)
+			}
+			return Ct_Value{kind = .Int, type_id = ov.type_id, int_val = res}
+		}
 		if tk == .Bang do return Ct_Value{kind = .Int, type_id = TYPE_BOOL, int_val = 1 if ov.int_val == 0 else 0}
 		ct_fail(ev, file_index, n.token, "unsupported unary operator in #run")
 		return Ct_Value{}
@@ -2683,11 +2724,10 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, expected: u32) ->
 			cur := n.b
 			for cur != parser.NO_NODE {
 				en := f.ast.nodes[cur]
-				if en.kind == .Field_Init && (en.flags & parser.NODE_FLAG_KEYED_INIT) != 0 {
-					key_exp := t.index_enum if t.index_enum != 0 else TYPE_INT
-					kv := ct_eval_expr(ev, file_index, en.b, key_exp)
+				if en.kind == .Field_Init {
+					cval, _ := ct_eval_field_init_key(ev, file_index, cur, t.index_enum)
 					if ev.had_error do return Ct_Value{}
-					kidx := kv.int_val - (t.array_low if t.index_enum != 0 else i64(0))
+					kidx := cval - (t.array_low if t.index_enum != 0 else i64(0))
 					el := ct_eval_expr(ev, file_index, en.a, t.element_type)
 					if ev.had_error do return Ct_Value{}
 					if kidx >= 0 && kidx < i64(t.array_length) {
@@ -2706,21 +2746,53 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, expected: u32) ->
 		}
 		if t.kind == .Slice {
 			count := u32(0)
+			pos_idx := u32(0)
 			cur := n.b
 			for cur != parser.NO_NODE {
-				count += 1
-				cur = f.ast.nodes[cur].next
+				en := f.ast.nodes[cur]
+				if en.kind == .Field_Init {
+					kv, kok := ct_eval_field_init_key(ev, file_index, cur, 0)
+					if ev.had_error do return Ct_Value{}
+					if kok && kv >= 0 {
+						kidx := u32(kv)
+						if kidx + 1 > count do count = kidx + 1
+						pos_idx = kidx + 1
+					}
+				} else {
+					if pos_idx + 1 > count do count = pos_idx + 1
+					pos_idx += 1
+				}
+				cur = en.next
 			}
 			first := ct_pool_alloc(ev, count, file_index, n.token)
 			if ev.had_error do return Ct_Value{}
+			for zi in 0 ..< count {
+				ev.pool[first + zi] = ct_zero_value(ev, t.element_type, file_index, n.token)
+				if ev.had_error do return Ct_Value{}
+			}
 			idx := u32(0)
 			cur = n.b
 			for cur != parser.NO_NODE {
-				el := ct_eval_expr(ev, file_index, cur, t.element_type)
+				en := f.ast.nodes[cur]
+				target_idx := idx
+				val_node := cur
+				if en.kind == .Field_Init {
+					kv, kok := ct_eval_field_init_key(ev, file_index, cur, 0)
+					if ev.had_error do return Ct_Value{}
+					if kok && kv >= 0 {
+						target_idx = u32(kv)
+						idx = target_idx + 1
+					}
+					val_node = en.a
+				} else {
+					idx += 1
+				}
+				el := ct_eval_expr(ev, file_index, val_node, t.element_type)
 				if ev.had_error do return Ct_Value{}
-				ev.pool[first + idx] = ct_coerce(ev, el, t.element_type, file_index, f.ast.nodes[cur].token)
-				idx += 1
-				cur = f.ast.nodes[cur].next
+				if target_idx < count {
+					ev.pool[first + target_idx] = ct_coerce(ev, el, t.element_type, file_index, f.ast.nodes[val_node].token)
+				}
+				cur = en.next
 			}
 			return Ct_Value{kind = .Aggregate, type_id = tid, first_elem = first, elem_count = count}
 		}
@@ -3037,7 +3109,14 @@ ct_eval_call_expr :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, expected: u3
 								return Ct_Value{kind = .Int, type_id = tid, int_val = 0, int_hi = 0}
 							}
 							mv, mok := eval_type_min_max(p, tid, cname == "max")
-							if mok do return Ct_Value{kind = .Int, type_id = tid, int_val = mv}
+							if mok {
+								u := p.types[type_unwrap_distinct(p, tid)]
+								if u.kind == .Float {
+									fv := f64(transmute(f32)u32(u64(mv))) if u.size == 4 else transmute(f64)u64(mv)
+									return Ct_Value{kind = .Float, type_id = tid, float_val = fv}
+								}
+								return Ct_Value{kind = .Int, type_id = tid, int_val = mv}
+							}
 						}
 						p.error_count = saved_err
 					}
@@ -3295,7 +3374,7 @@ ct_eval_call_expr :: proc(ev: ^Ct_Eval, file_index: u32, node: u32, expected: u3
 				if lanes <= 8 do backing = TYPE_U8
 				else if lanes <= 16 do backing = TYPE_U16
 				else if lanes <= 32 do backing = TYPE_U32
-				bs_t := type_bit_set(p, TYPE_INT, backing, 0)
+				bs_t := type_bit_set(p, TYPE_INT, backing, 0, lanes)
 				return Ct_Value{kind = .Int, type_id = bs_t, int_val = ct_normalize_int(p, bs_t, i64(mask))}
 			}
 			if (cname == "assert" || cname == "ensure" || cname == "assert_contextless" || cname == "ensure_contextless") && n.b != parser.NO_NODE {
@@ -4361,7 +4440,7 @@ ct_eval_intrinsic :: proc(ev: ^Ct_Eval, file_index: u32, name: string, arg_list:
 		if lanes <= 8 do backing = TYPE_U8
 		else if lanes <= 16 do backing = TYPE_U16
 		else if lanes <= 32 do backing = TYPE_U32
-		bt := type_bit_set(p, TYPE_INT, backing, 0)
+		bt := type_bit_set(p, TYPE_INT, backing, 0, lanes)
 		return Ct_Value{kind = .Int, type_id = bt, int_val = ct_normalize_int(p, bt, i64(bits))}
 	}
 	if bi == BUILTIN_SIMD_SHUFFLE {
