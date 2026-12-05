@@ -6,6 +6,14 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-05
+
+### Fixed
+
+- **Windows x86-64 stack probing, command-line arguments, and thread-local storage**: Windows and Modus binaries now probe every 4 KiB stack guard page for stack frames and temporary allocations of 4096 bytes or more without clobbering registers. Hosted Windows executables now populate `os.args` from `GetCommandLineW()` across `main`, `WinMain`, and CRT-free entry points. COFF object emission (`--target windows --emit-obj`) now lowers `@(thread_local)` globals into `.tls$M` with `gs:[0x58]` addressing, `IMAGE_REL_AMD64_SECREL` relocations, and weak `_tls_index`/`_tls_used` fallbacks for both CRT-linked and CRT-free executables.
+- **Windows Win64 small-aggregate ABI, pipe EOF, startup context, and COFF directives**: Win64 procedures now pass and return 1, 2, 4, and 8-byte structs, fixed arrays, and unions by value in integer registers and stack slots instead of by pointer or hidden `sret`. `os.file_read_handle` now treats Windows `ERROR_BROKEN_PIPE` and `ERROR_HANDLE_EOF` as clean EOF instead of an I/O error, and Windows startup `hosted_initialize_args` now pushes a local `Context` so strict contextless checking passes. Windows COFF objects (`--target windows --emit-obj`) now emit `.drectve` `/ALTERNATENAME` and `/INCLUDE:_tls_used` directives with undefined external `_tls_index` instead of weak externals so CRT archives (`libcmt.lib`) resolve CRT startup and TLS while CRT-free links fall back cleanly.
+- **Static storage for global address-of-literal initializers**: Taking the address of a compound literal or other non-lvalue in a package-level global, `@(static)` local, or `#add_context` default initializer now allocates distinct static `.data`/`.bss` storage instead of temporary stack slots in `__formula_main`, preventing subsequent global initializers and calls from clobbering the pointed-to values.
+
 ## [0.6.1] - 2026-12-05
 
 ### Fixed

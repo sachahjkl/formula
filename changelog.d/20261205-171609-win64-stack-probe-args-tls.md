@@ -1,3 +1,0 @@
-type: Fixed
-
-**Windows x86-64 stack probing, command-line arguments, and thread-local storage**: Windows and Modus binaries now probe every 4 KiB stack guard page for stack frames and temporary allocations of 4096 bytes or more without clobbering registers. Hosted Windows executables now populate `os.args` from `GetCommandLineW()` across `main`, `WinMain`, and CRT-free entry points. COFF object emission (`--target windows --emit-obj`) now lowers `@(thread_local)` globals into `.tls$M` with `gs:[0x58]` addressing, `IMAGE_REL_AMD64_SECREL` relocations, and weak `_tls_index`/`_tls_used` fallbacks for both CRT-linked and CRT-free executables.
