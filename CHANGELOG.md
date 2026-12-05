@@ -6,6 +6,12 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-05
+
+### Fixed
+
+- **Windows `os.environ_list` implementation**: Implemented `os.environ_list` on Windows using `windows.environment_strings_utf16` and `windows.environment_strings_free` so Windows callers enumerating or modifying child environments receive the full inherited environment block instead of `nil, false`.
+
 ## [0.6.0] - 2026-12-05
 
 ### Added

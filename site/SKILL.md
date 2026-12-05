@@ -57,7 +57,7 @@ Subcommands:
 | `formula code <root>` | Print generated x86-64 machine code per procedure in hexadecimal. |
 | `formula ir <file> [proc]` | Print SSA IR per procedure (debug or `--release`). |
 | `formula measure <file>` | Print compile time per compiler phase. |
-| `formula version` / `--version` / `-V` | Print compiler version (`formula 0.6.0`). |
+| `formula version` / `--version` / `-V` | Print compiler version (`formula 0.6.1`). |
 
 Note: the C11 bootstrap compiler (`bootstrap/formula.c`) additionally accepts `--impure` (opt-in native W^X x86-64 `#run` for host GUI tooling such as `examples/visualiser`), `--threads N`, `--schedule-seed N`, and `--chunk-tokens N`.
 
