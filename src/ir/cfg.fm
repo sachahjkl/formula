@@ -1,0 +1,252 @@
+#module ir
+
+// Shared CFG analysis: reverse postorder, Cooper-Harvey-Kennedy dominators,
+// and natural loops (headers, member bitsets, nesting depths, cyclic blocks).
+
+#import "std:memory"
+
+Ir_Cfg :: struct {
+	block_count:        u32,
+	order:              []u32, // reachable blocks in RPO
+	rpo:                []u32, // block -> RPO index, or NO_VALUE
+	idom:               []u32, // block -> immediate dominator, or NO_VALUE
+	reachable_count:    u32,
+
+	loop_count:         u32,
+	loop_headers:       []u32, // loop -> header block (in RPO order of headers)
+	loop_outside:       []u32, // loop -> outside predecessor when outside_count == 1
+	loop_outside_count: []u32, // loop -> count of non-loop predecessors
+	loop_members:       []u64, // loop_count * block_words bitset
+	block_words:        u32,
+	block_depths:       []u32, // block -> natural loop nesting depth
+	block_cyclic:       []u8,  // block -> 1 if block belongs to any natural loop
+}
+
+cfg_intersect :: proc(cfg: ^Ir_Cfg, first_in: u32, second_in: u32) -> u32 #no_bounds_check {
+	first := first_in
+	second := second_in
+	for first != second {
+		for cfg.rpo[first] > cfg.rpo[second] {
+			first = cfg.idom[first]
+		}
+		for cfg.rpo[second] > cfg.rpo[first] {
+			second = cfg.idom[second]
+		}
+	}
+	return first
+}
+
+ir_cfg_dominates :: proc(cfg: ^Ir_Cfg, dominator: u32, block_in: u32) -> bool #no_bounds_check {
+	block := block_in
+	if dominator >= cfg.block_count || block >= cfg.block_count do return false
+	if cfg.rpo[dominator] == NO_VALUE || cfg.rpo[block] == NO_VALUE do return false
+	dom_rpo := cfg.rpo[dominator]
+	for block != dominator && block != NO_VALUE && cfg.rpo[block] > dom_rpo {
+		block = cfg.idom[block]
+	}
+	return block == dominator
+}
+
+ir_cfg_in_loop :: proc(cfg: ^Ir_Cfg, loop_index: u32, block: u32) -> bool #no_bounds_check {
+	if loop_index >= cfg.loop_count || block >= cfg.block_count do return false
+	word_index := u64(loop_index) * u64(cfg.block_words) + u64(block >> 6)
+	return ((cfg.loop_members[word_index] >> (block & 63)) & 1) != 0
+}
+
+ir_cfg_compute :: proc(function: ^Ir_Function, arena: ^memory.Arena) -> (cfg: Ir_Cfg, ok: bool) #no_bounds_check {
+	blocks := function.block_count
+	block_words := (blocks + 63) / 64
+	if block_words == 0 do block_words = 1
+
+	raw_order, ok1 := memory.arena_allocate_bytes_uninitialized(arena, int(blocks + 1) * 4, 4)
+	raw_rpo, ok2 := memory.arena_allocate_bytes_uninitialized(arena, int(blocks + 1) * 4, 4)
+	raw_idom, ok3 := memory.arena_allocate_bytes_uninitialized(arena, int(blocks + 1) * 4, 4)
+	raw_depths, ok4 := memory.arena_allocate_bytes(arena, int(blocks + 1) * 4, 4)
+	raw_cyclic, ok5 := memory.arena_allocate_bytes(arena, int(blocks + 1), 1)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 do return Ir_Cfg{}, false
+
+	result := Ir_Cfg{
+		block_count  = blocks,
+		order        = ([^]u32)(raw_data(raw_order))[:blocks + 1],
+		rpo          = ([^]u32)(raw_data(raw_rpo))[:blocks + 1],
+		idom         = ([^]u32)(raw_data(raw_idom))[:blocks + 1],
+		block_words  = block_words,
+		block_depths = ([^]u32)(raw_data(raw_depths))[:blocks + 1],
+		block_cyclic = raw_cyclic[:blocks + 1],
+	}
+
+	if blocks == 0 do return result, true
+	if blocks == 1 {
+		_, _, succ_count := ir_successors(function, 0)
+		if succ_count == 0 {
+			result.order[0] = 0
+			result.rpo[0] = 0
+			result.idom[0] = 0
+			result.reachable_count = 1
+			return result, true
+		}
+	}
+
+	for block in u32(0) ..< blocks {
+		result.rpo[block] = NO_VALUE
+		result.idom[block] = NO_VALUE
+	}
+
+	// Compute iterative DFS postorder then reverse into RPO.
+	raw_post, ok6 := memory.arena_allocate_bytes_uninitialized(arena, int(blocks + 1) * 4, 4)
+	raw_seen, ok7 := memory.arena_allocate_bytes(arena, int(blocks + 1), 1)
+	raw_stack, ok8 := memory.arena_allocate_bytes_uninitialized(arena, int(blocks + 1) * 4, 4)
+	raw_step, ok9 := memory.arena_allocate_bytes_uninitialized(arena, int(blocks + 1), 1)
+	if !ok6 || !ok7 || !ok8 || !ok9 do return Ir_Cfg{}, false
+
+	post := ([^]u32)(raw_data(raw_post))
+	seen := raw_data(raw_seen)
+	stack := ([^]u32)(raw_data(raw_stack))
+	step := raw_data(raw_step)
+
+	post_count := u32(0)
+	depth := u32(0)
+	seen[0] = 1
+	stack[0] = 0
+	step[0] = 0
+	depth = 1
+
+	for depth > 0 {
+		current := stack[depth - 1]
+		succ0, succ1, succ_count := ir_successors(function, current)
+		if u32(step[depth - 1]) < succ_count {
+			target := succ0 if step[depth - 1] == 0 else succ1
+			step[depth - 1] += 1
+			if target < blocks && seen[target] == 0 {
+				seen[target] = 1
+				stack[depth] = target
+				step[depth] = 0
+				depth += 1
+			}
+		} else {
+			depth -= 1
+			post[post_count] = current
+			post_count += 1
+		}
+	}
+
+	for index in u32(0) ..< post_count {
+		block := post[post_count - 1 - index]
+		result.order[index] = block
+		result.rpo[block] = index
+	}
+	result.reachable_count = post_count
+
+	// Cooper-Harvey-Kennedy iterative dominator tree.
+	result.idom[0] = 0
+	changed := true
+	for changed {
+		changed = false
+		for index in u32(1) ..< result.reachable_count {
+			block := result.order[index]
+			preds := &function.block_predecessors[block]
+			new_idom := NO_VALUE
+			for pred_index in u32(0) ..< preds.count {
+				from := preds.items[pred_index]
+				if from >= blocks || result.idom[from] == NO_VALUE do continue
+				if new_idom == NO_VALUE {
+					new_idom = from
+				} else {
+					new_idom = cfg_intersect(&result, from, new_idom)
+				}
+			}
+			if new_idom != result.idom[block] {
+				result.idom[block] = new_idom
+				changed = true
+			}
+		}
+	}
+
+	// Discover natural loops (one entry per header in RPO order).
+	raw_headers, ok10 := memory.arena_allocate_bytes_uninitialized(arena, int(result.reachable_count + 1) * 4, 4)
+	if !ok10 do return Ir_Cfg{}, false
+	headers := ([^]u32)(raw_data(raw_headers))
+	header_count := u32(0)
+	for index in u32(0) ..< result.reachable_count {
+		header := result.order[index]
+		preds := &function.block_predecessors[header]
+		is_header := false
+		for pred_index in u32(0) ..< preds.count {
+			from := preds.items[pred_index]
+			if from < blocks && result.rpo[from] != NO_VALUE && ir_cfg_dominates(&result, header, from) {
+				is_header = true
+				break
+			}
+		}
+		if is_header {
+			headers[header_count] = header
+			header_count += 1
+		}
+	}
+
+	result.loop_count = header_count
+	if header_count > 0 {
+		raw_lh, oka := memory.arena_allocate_bytes_uninitialized(arena, int(header_count) * 4, 4)
+		raw_lo, okb := memory.arena_allocate_bytes_uninitialized(arena, int(header_count) * 4, 4)
+		raw_loc, okc := memory.arena_allocate_bytes(arena, int(header_count) * 4, 4)
+		raw_lm, okd := memory.arena_allocate_bytes(arena, int(u64(header_count) * u64(block_words)) * 8, 8)
+		raw_in_loop, oke := memory.arena_allocate_bytes_uninitialized(arena, int(blocks + 1), 1)
+		if !oka || !okb || !okc || !okd || !oke do return Ir_Cfg{}, false
+
+		result.loop_headers = ([^]u32)(raw_data(raw_lh))[:header_count]
+		result.loop_outside = ([^]u32)(raw_data(raw_lo))[:header_count]
+		result.loop_outside_count = ([^]u32)(raw_data(raw_loc))[:header_count]
+		result.loop_members = ([^]u64)(raw_data(raw_lm))[:u64(header_count) * u64(block_words)]
+		in_loop := raw_data(raw_in_loop)
+
+		for loop_index in u32(0) ..< header_count {
+			header := headers[loop_index]
+			result.loop_headers[loop_index] = header
+			result.loop_outside[loop_index] = NO_VALUE
+			result.loop_outside_count[loop_index] = 0
+			for block in u32(0) ..< blocks {
+				in_loop[block] = 0
+			}
+			in_loop[header] = 1
+			work := u32(0)
+			preds := &function.block_predecessors[header]
+			for pred_index in u32(0) ..< preds.count {
+				from := preds.items[pred_index]
+				if from >= blocks || result.rpo[from] == NO_VALUE do continue
+				if ir_cfg_dominates(&result, header, from) {
+					if in_loop[from] == 0 {
+						in_loop[from] = 1
+						stack[work] = from
+						work += 1
+					}
+				} else {
+					result.loop_outside[loop_index] = from
+					result.loop_outside_count[loop_index] += 1
+				}
+			}
+			for work > 0 {
+				work -= 1
+				member := stack[work]
+				member_preds := &function.block_predecessors[member]
+				for pred_index in u32(0) ..< member_preds.count {
+					pred := member_preds.items[pred_index]
+					if pred < blocks && result.rpo[pred] != NO_VALUE && in_loop[pred] == 0 {
+						in_loop[pred] = 1
+						stack[work] = pred
+						work += 1
+					}
+				}
+			}
+			base_word := u64(loop_index) * u64(block_words)
+			for block in u32(0) ..< blocks {
+				if in_loop[block] != 0 {
+					result.loop_members[base_word + u64(block >> 6)] |= u64(1) << (block & 63)
+					result.block_depths[block] += 1
+					result.block_cyclic[block] = 1
+				}
+			}
+		}
+	}
+
+	return result, true
+}

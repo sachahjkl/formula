@@ -168,6 +168,8 @@ Codegen :: struct {
 	rtti_table_count:  u32,
 	rtti_root_tids:    []u32,
 	rtti_root_count:   u32,
+	ssa_proc_count:    u32,
+	ast_proc_count:    u32,
 }
 
 // Returns a 16-byte-aligned stack temp size (minimum 16) large enough for any SIMD vector (128/256/512-bit).
@@ -12682,6 +12684,71 @@ emit_constant_array_rodata :: proc(cg: ^Codegen, sym_id: u32) {
 	write_const_expr_to_rodata(cg, sym.file_index, sym.type_id, decl.b, base_off)
 }
 
+emit_entry_main_startup :: proc(cg: ^Codegen) {
+	p := cg.program
+	if cg.rtti_table_sym != 0 && cg.rtti_table_count > 0 {
+		emit_global_addr(cg, REG_RDI, cg.rtti_table_sym)
+		emit_addr_patchable(cg, REG_RAX, .Rodata_64, cg.rtti_table_ro_off)
+		emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+		emit_mov_ri64(&cg.code, REG_RAX, u64(cg.rtti_table_count))
+		emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
+	}
+	// Initialize reachable globals and `@(static)` locals in dependency order (imported modules before importers).
+	saved_fi_init := cg.file_index
+	cg.in_global_init = true
+	for mi := int(p.module_count) - 1; mi >= 0; mi -= 1 {
+		for gsid := u32(1); gsid < p.symbol_count; gsid += 1 {
+			if int(gsid) < len(cg.reachable) && !cg.reachable[gsid] do continue
+			gs := p.symbols[gsid]
+			if gs.module_index == u32(mi) && gs.kind == .Global && !gs.is_polymorphic {
+				gdecl := p.files[gs.file_index].ast.nodes[gs.decl_node]
+				init_expr := gdecl.c if gs.is_static_local else gdecl.b
+				if init_expr != parser.NO_NODE {
+					cg.file_index = gs.file_index
+					cg.fold_gen += 1
+					emit_global_addr(cg, REG_RDI, gsid)
+					emit_expr_to_type(cg, init_expr, REG_RDI, gs.type_id)
+					reset_statement_stack(cg)
+				}
+			}
+		}
+	}
+	// Initialize implicit `context` runtime (`#add_context` defaults + `r15 = &ctx_def`) if used.
+	if cg.has_ctx_runtime {
+		emit_addr_patchable(cg, REG_R15, .Data_64, cg.ctx_def_data_off)
+		ctx_tid := p.context_type
+		ctx_first := p.types[ctx_tid].first_field
+		for ci in 0 ..< int(p.context_default_count) {
+			cd := p.context_defaults[ci]
+			if cd.value_node != parser.NO_NODE {
+				cg.file_index = cd.file_index
+				cg.fold_gen += 1
+				cf := p.fields[ctx_first + cd.field_index]
+				emit_addr_patchable(cg, REG_RDI, .Data_64, cg.ctx_def_data_off + cf.offset)
+				emit_expr_to_type(cg, cd.value_node, REG_RDI, cf.type_id)
+				reset_statement_stack(cg)
+			}
+		}
+		emit_addr_patchable(cg, REG_R15, .Data_64, cg.ctx_def_data_off)
+	}
+	cg.in_global_init = false
+	// Run reachable `@(init)` procedures in dependency order (imported modules before importers) after globals and context are ready.
+	for mi := int(p.module_count) - 1; mi >= 0; mi -= 1 {
+		for isid := u32(1); isid < p.symbol_count; isid += 1 {
+			if int(isid) < len(cg.reachable) && !cg.reachable[isid] do continue
+			isym := p.symbols[isid]
+			if isym.module_index == u32(mi) && isym.kind == .Proc && isym.is_init && !isym.is_polymorphic && !isym.is_foreign {
+				at_init := emit_call_rel32(&cg.code)
+				add_patch(cg, .Call_Rel32, at_init, isid)
+			}
+		}
+	}
+	if cg.file_index != saved_fi_init {
+		cg.file_index = saved_fi_init
+		cg.fold_gen += 1
+	}
+}
+
 emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 	p := cg.program
 	sym := &p.symbols[sym_id]
@@ -12709,6 +12776,15 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 	cg.return_count = 0
 	cg.code.branch_count = 0
 	buf_reset_peephole(&cg.code)
+
+	// In `--release` (with SIMD allowed), try the Braun SSA backend first; fall back cleanly to AST codegen.
+	if cg.release && !cg.no_simd {
+		if ssa_emit_procedure(cg, sym_id) {
+			cg.ssa_proc_count += 1
+			return
+		}
+	}
+	cg.ast_proc_count += 1
 
 	// Run live-range stack-slot coloring for large locals, then register allocation & CSE.
 	color_proc_stack_slots(p, sym_id)

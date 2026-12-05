@@ -1,0 +1,2452 @@
+#module ir
+
+// Braun et al. (2013) AST-to-SSA lowerer for checked Formula procedures.
+// Cleanly rejects any unsupported language construct by setting `failed = true`
+// so the caller can fall back to the legacy AST codegen with zero side effects.
+
+#import "std:memory"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "../checker"
+
+LOWER_MAX_LOCALS :: 512
+LOWER_MAX_LOOPS  :: 32
+
+Incomplete_Phi :: struct {
+	local_index: u32,
+	phi_value:   u32,
+}
+
+Incomplete_Phi_List :: struct {
+	items:    [^]Incomplete_Phi,
+	count:    u32,
+	capacity: u32,
+}
+
+Var_Def :: struct {
+	local_index: u32,
+	value:       u32,
+}
+
+Var_Def_List :: struct {
+	items:    [^]Var_Def,
+	count:    u32,
+	capacity: u32,
+}
+
+Loop_Target :: struct {
+	break_block:    u32,
+	continue_block: u32,
+	is_switch:      bool,
+}
+
+Lowerer :: struct {
+	arena:           ^memory.Arena,
+	program:         ^checker.Program,
+	file_index:      u32,
+	symbol_id:       u32,
+	proc_type:       u32,
+	function:        ^Ir_Function,
+	failed:          bool,
+
+	current_block:   u32,
+	first_local:     u32,
+	local_count:     u32,
+	// Per-local classification (indexed by relative local index 0 ..< local_count)
+	local_types:     [LOWER_MAX_LOCALS]Ir_Type,
+	local_is_slot:   [LOWER_MAX_LOCALS]bool,
+	local_slots:     [LOWER_MAX_LOCALS]u32, // Slot or Parameter(in_memory) address value
+	local_addr_taken:[LOWER_MAX_LOCALS]bool,
+	local_written:   [LOWER_MAX_LOCALS]bool,
+	// Braun SSA state per block
+	block_defs:      [^]Var_Def_List,
+	block_sealed:    [^]bool,
+	block_incomplete:[^]Incomplete_Phi_List,
+	braun_capacity:  u32,
+	// Control-flow loop / switch stack
+	loops:           [LOWER_MAX_LOOPS]Loop_Target,
+	loop_depth:      u32,
+}
+
+// Converts a checked Type_Id to a scalar Ir_Type, or .Void if aggregate/unsupported.
+ir_type_from_checker :: proc(program: ^checker.Program, type_id: u32) -> (result: Ir_Type, ok: bool) {
+	resolved := checker.type_unwrap_distinct(program, type_id)
+	info := &program.types[resolved]
+	if info.is_big_endian || info.is_volatile || info.is_soa do return .Void, false
+	switch info.kind {
+	case .Void:
+		return .Void, true
+	case .Bool:
+		switch info.size {
+		case 1: return .Unsigned_8, true
+		case 2: return .Unsigned_16, true
+		case 4: return .Unsigned_32, true
+		case 8: return .Integer_64, true
+		}
+		return .Void, false
+	case .Int, .Enum:
+		elem := info
+		if info.kind == .Enum {
+			elem = &program.types[checker.type_unwrap_distinct(program, info.element_type)]
+		}
+		if elem.size == 16 do return .Void, false
+		if elem.is_signed {
+			switch elem.size {
+			case 1: return .Signed_8, true
+			case 2: return .Signed_16, true
+			case 4: return .Signed_32, true
+			case 8: return .Integer_64, true
+			}
+		} else {
+			switch elem.size {
+			case 1: return .Unsigned_8, true
+			case 2: return .Unsigned_16, true
+			case 4: return .Unsigned_32, true
+			case 8: return .Integer_64, true
+			}
+		}
+		return .Void, false
+	case .Bit_Set:
+		if info.size > 8 do return .Void, false
+		switch info.size {
+		case 1: return .Unsigned_8, true
+		case 2: return .Unsigned_16, true
+		case 4: return .Unsigned_32, true
+		case 8: return .Integer_64, true
+		}
+		return .Void, false
+	case .Float:
+		if info.size == 4 do return .Float_32, true
+		if info.size == 8 do return .Float_64, true
+		return .Void, false
+	case .Pointer, .Rawptr, .Proc, .Cstring, .Typeid, .Nil:
+		return .Integer_64, true
+	case .Untyped_Int:
+		return .Integer_64, true
+	case .Untyped_Float:
+		return .Float_64, true
+	case .Untyped_Bool:
+		return .Unsigned_8, true
+	case .Struct, .Array, .Slice, .String:
+		return .Void, false
+	case:
+		return .Void, false
+	}
+}
+
+type_is_supported_aggregate :: proc(program: ^checker.Program, type_id: u32) -> bool {
+	resolved := checker.type_unwrap_distinct(program, type_id)
+	info := &program.types[resolved]
+	if info.is_big_endian || info.is_volatile || info.is_soa do return false
+	if info.kind == .Slice || info.kind == .String do return true
+	if info.kind == .Array {
+		if info.index_enum != 0 do return false
+		if info.size == 0 do return false
+		_, sok := ir_type_from_checker(program, info.element_type)
+		if sok do return true
+		return type_is_supported_aggregate(program, info.element_type)
+	}
+	if info.kind == .Struct {
+		if info.is_raw_union || info.size == 0 do return false
+		for fi in u32(0) ..< info.field_count {
+			fld := &program.fields[info.first_field + fi]
+			_, sok := ir_type_from_checker(program, fld.type_id)
+			if !sok && !type_is_supported_aggregate(program, fld.type_id) do return false
+		}
+		return true
+	}
+	return false
+}
+
+type_is_supported :: proc(program: ^checker.Program, type_id: u32) -> bool {
+	_, ok := ir_type_from_checker(program, type_id)
+	if ok do return true
+	return type_is_supported_aggregate(program, type_id)
+}
+
+type_is_scalar :: proc(program: ^checker.Program, type_id: u32) -> bool {
+	_, ok := ir_type_from_checker(program, type_id)
+	return ok
+}
+
+lower_fail :: proc(lower: ^Lowerer) -> u32 {
+	lower.failed = true
+	return NO_VALUE
+}
+
+lower_braun_ensure :: proc(lower: ^Lowerer, block: u32) #no_bounds_check {
+	if block < lower.braun_capacity do return
+	capacity := u32(16) if lower.braun_capacity == 0 else lower.braun_capacity
+	for capacity <= block {
+		capacity *= 2
+	}
+	raw_defs, ok1 := memory.arena_allocate_bytes(lower.arena, int(capacity) * size_of(Var_Def_List), align_of(Var_Def_List))
+	raw_sealed, ok2 := memory.arena_allocate_bytes(lower.arena, int(capacity), 1)
+	raw_inc, ok3 := memory.arena_allocate_bytes(lower.arena, int(capacity) * size_of(Incomplete_Phi_List), align_of(Incomplete_Phi_List))
+	if !ok1 || !ok2 || !ok3 {
+		lower.failed = true
+		return
+	}
+	next_defs := ([^]Var_Def_List)(raw_data(raw_defs))
+	next_sealed := ([^]bool)(raw_data(raw_sealed))
+	next_inc := ([^]Incomplete_Phi_List)(raw_data(raw_inc))
+	for i in u32(0) ..< lower.braun_capacity {
+		next_defs[i] = lower.block_defs[i]
+		next_sealed[i] = lower.block_sealed[i]
+		next_inc[i] = lower.block_incomplete[i]
+	}
+	lower.block_defs = next_defs
+	lower.block_sealed = next_sealed
+	lower.block_incomplete = next_inc
+	lower.braun_capacity = capacity
+}
+
+lower_block_new :: proc(lower: ^Lowerer) -> u32 {
+	block := ir_block_add(lower.function)
+	lower_braun_ensure(lower, block)
+	return block
+}
+
+lower_block_terminated :: proc(lower: ^Lowerer, block: u32) -> bool #no_bounds_check {
+	return ir_terminator(lower.function, block) != NO_VALUE
+}
+
+lower_emit :: proc(lower: ^Lowerer, op: Ir_Op, kind: Ir_Type) -> u32 #no_bounds_check {
+	v := ir_value_new(lower.function, op, kind, lower.current_block)
+	ir_block_append(lower.function, lower.current_block, v)
+	return v
+}
+
+lower_emit_jump :: proc(lower: ^Lowerer, target: u32) #no_bounds_check {
+	if lower.failed || lower_block_terminated(lower, lower.current_block) do return
+	v := lower_emit(lower, .Jump, .Void)
+	lower.function.operand_a[v] = target
+	u32_list_push(lower.arena, &lower.function.block_predecessors[target], lower.current_block)
+}
+
+lower_emit_branch :: proc(lower: ^Lowerer, condition: u32, true_block: u32, false_block: u32) #no_bounds_check {
+	if lower.failed || lower_block_terminated(lower, lower.current_block) do return
+	v := lower_emit(lower, .Branch, .Void)
+	lower.function.operand_a[v] = condition
+	lower.function.operand_b[v] = true_block
+	lower.function.operand_c[v] = false_block
+	u32_list_push(lower.arena, &lower.function.block_predecessors[true_block], lower.current_block)
+	if false_block != true_block {
+		u32_list_push(lower.arena, &lower.function.block_predecessors[false_block], lower.current_block)
+	}
+}
+
+lower_write_variable :: proc(lower: ^Lowerer, local_index: u32, block: u32, value: u32) #no_bounds_check {
+	lower_braun_ensure(lower, block)
+	if lower.failed do return
+	defs := &lower.block_defs[block]
+	for i in u32(0) ..< defs.count {
+		if defs.items[i].local_index == local_index {
+			defs.items[i].value = value
+			return
+		}
+	}
+	if defs.count == defs.capacity {
+		new_cap := u32(8) if defs.capacity == 0 else defs.capacity * 2
+		raw, ok := memory.arena_allocate_bytes_uninitialized(lower.arena, int(new_cap) * size_of(Var_Def), align_of(Var_Def))
+		if !ok {
+			lower.failed = true
+			return
+		}
+		next := ([^]Var_Def)(raw_data(raw))
+		for i in u32(0) ..< defs.count {
+			next[i] = defs.items[i]
+		}
+		defs.items = next
+		defs.capacity = new_cap
+	}
+	defs.items[defs.count] = Var_Def{local_index = local_index, value = value}
+	defs.count += 1
+}
+
+lower_phi_new :: proc(lower: ^Lowerer, kind: Ir_Type, block: u32) -> u32 #no_bounds_check {
+	phi := ir_value_new(lower.function, .Phi, kind, block)
+	// Insert phis at the front of the block (before non-phi instructions).
+	list := &lower.function.block_instructions[block]
+	pos := u32(0)
+	for pos < list.count && lower.function.ops[list.items[pos]] == .Phi {
+		pos += 1
+	}
+	ir_insert_before(lower.function, block, pos, phi)
+	return phi
+}
+
+lower_try_remove_trivial_phi :: proc(lower: ^Lowerer, phi: u32) -> u32 #no_bounds_check {
+	function := lower.function
+	list_at := function.operand_c[phi]
+	if list_at == NO_VALUE do return phi
+	count := function.extra.items[list_at]
+	same := NO_VALUE
+	for i in u32(0) ..< count {
+		op := ir_operand(function, function.extra.items[list_at + 1 + i])
+		if op == same || op == phi do continue
+		if same != NO_VALUE do return phi
+		same = op
+	}
+	if same == NO_VALUE {
+		same = ir_constant_new(function, function.types[phi], 0)
+	}
+	ir_replace_with(function, phi, same)
+	// Recursively check other phis that referenced this phi.
+	for v in u32(0) ..< function.value_count {
+		if function.ops[v] != .Phi || v == phi do continue
+		v_list := function.operand_c[v]
+		if v_list == NO_VALUE do continue
+		v_count := function.extra.items[v_list]
+		uses_phi := false
+		for i in u32(0) ..< v_count {
+			if function.extra.items[v_list + 1 + i] == phi {
+				function.extra.items[v_list + 1 + i] = same
+				uses_phi = true
+			}
+		}
+		if uses_phi {
+			_ = lower_try_remove_trivial_phi(lower, v)
+		}
+	}
+	return ir_resolve(function, same)
+}
+
+lower_add_phi_operands :: proc(lower: ^Lowerer, local_index: u32, phi: u32) -> u32 #no_bounds_check {
+	function := lower.function
+	block := function.blocks[phi]
+	preds := &function.block_predecessors[block]
+	pred_count := preds.count
+	list_at := ir_list_add(function, pred_count)
+	function.operand_c[phi] = list_at
+	for i in u32(0) ..< pred_count {
+		pred := preds.items[i]
+		val := lower_read_variable(lower, local_index, pred)
+		function.extra.items[list_at + 1 + i] = val
+	}
+	return lower_try_remove_trivial_phi(lower, phi)
+}
+
+lower_read_variable :: proc(lower: ^Lowerer, local_index: u32, block: u32) -> u32 #no_bounds_check {
+	lower_braun_ensure(lower, block)
+	if lower.failed do return NO_VALUE
+	defs := &lower.block_defs[block]
+	for i in u32(0) ..< defs.count {
+		if defs.items[i].local_index == local_index {
+			return ir_resolve(lower.function, defs.items[i].value)
+		}
+	}
+	return lower_read_variable_recursive(lower, local_index, block)
+}
+
+lower_read_variable_recursive :: proc(lower: ^Lowerer, local_index: u32, block: u32) -> u32 #no_bounds_check {
+	function := lower.function
+	kind := lower.local_types[local_index]
+	val := NO_VALUE
+	if !lower.block_sealed[block] {
+		val = lower_phi_new(lower, kind, block)
+		inc := &lower.block_incomplete[block]
+		if inc.count == inc.capacity {
+			new_cap := u32(8) if inc.capacity == 0 else inc.capacity * 2
+			raw, ok := memory.arena_allocate_bytes_uninitialized(lower.arena, int(new_cap) * size_of(Incomplete_Phi), align_of(Incomplete_Phi))
+			if !ok {
+				lower.failed = true
+				return NO_VALUE
+			}
+			next := ([^]Incomplete_Phi)(raw_data(raw))
+			for i in u32(0) ..< inc.count {
+				next[i] = inc.items[i]
+			}
+			inc.items = next
+			inc.capacity = new_cap
+		}
+		inc.items[inc.count] = Incomplete_Phi{local_index = local_index, phi_value = val}
+		inc.count += 1
+	} else {
+		preds := &function.block_predecessors[block]
+		if preds.count == 0 {
+			val = ir_constant_new(function, kind, 0)
+		} else if preds.count == 1 {
+			val = lower_read_variable(lower, local_index, preds.items[0])
+		} else {
+			val = lower_phi_new(lower, kind, block)
+			lower_write_variable(lower, local_index, block, val)
+			val = lower_add_phi_operands(lower, local_index, val)
+		}
+	}
+	lower_write_variable(lower, local_index, block, val)
+	return val
+}
+
+lower_seal_block :: proc(lower: ^Lowerer, block: u32) #no_bounds_check {
+	lower_braun_ensure(lower, block)
+	if lower.failed || lower.block_sealed[block] do return
+	// Mark sealed BEFORE resolving incomplete phis so recursive reads on `block`
+	// never append new incomplete phis (Braun et al. 2013, Algorithm 4).
+	lower.block_sealed[block] = true
+	i := u32(0)
+	for i < lower.block_incomplete[block].count {
+		entry := lower.block_incomplete[block].items[i]
+		_ = lower_add_phi_operands(lower, entry.local_index, entry.phi_value)
+		i += 1
+	}
+}
+
+// Pre-scans the AST body to mark address-taken locals and written locals.
+lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs: bool) #no_bounds_check {
+	if node == parser.NO_NODE || lower.failed do return
+	f := &lower.program.files[lower.file_index]
+	n := f.ast.nodes[node]
+	switch n.kind {
+	case .Expr_Ident:
+		sym := f.node_symbols[node]
+		if sym >= checker.LOCAL_SYMBOL_BASE {
+			lid := sym - checker.LOCAL_SYMBOL_BASE
+			if lid >= lower.first_local && lid < lower.first_local + lower.local_count {
+				rel := lid - lower.first_local
+				if in_addr_of do lower.local_addr_taken[rel] = true
+				if in_lhs do lower.local_written[rel] = true
+			}
+		}
+	case .Expr_Unary:
+		tok_kind := f.ast.tokens[n.token].kind
+		if tok_kind == .Ampersand {
+			lower_prescan_node(lower, n.a, true, false)
+		} else {
+			lower_prescan_node(lower, n.a, false, false)
+		}
+	case .Expr_Selector:
+		if n.a != parser.NO_NODE {
+			base_t := checker.type_unwrap_distinct(lower.program, f.node_types[n.a])
+			if lower.program.types[base_t].kind == .Pointer {
+				lower_prescan_node(lower, n.a, false, false)
+			} else {
+				lower_prescan_node(lower, n.a, in_addr_of, in_lhs)
+			}
+		}
+	case .Expr_Index:
+		base_t := checker.type_unwrap_distinct(lower.program, f.node_types[n.a])
+		if lower.program.types[base_t].kind == .Array {
+			lower_prescan_node(lower, n.a, in_addr_of, in_lhs)
+		} else {
+			lower_prescan_node(lower, n.a, false, false)
+		}
+		lower_prescan_node(lower, n.b, false, false)
+	case .Expr_Slice:
+		base_t := checker.type_unwrap_distinct(lower.program, f.node_types[n.a])
+		if lower.program.types[base_t].kind == .Array {
+			// Slicing a fixed array takes its base address!
+			lower_prescan_node(lower, n.a, true, false)
+		} else {
+			lower_prescan_node(lower, n.a, false, false)
+		}
+		lower_prescan_node(lower, n.b, false, false)
+		lower_prescan_node(lower, n.c, false, false)
+	case .Stmt_Block:
+		cur := n.a
+		for cur != parser.NO_NODE {
+			lower_prescan_node(lower, cur, false, false)
+			cur = f.ast.nodes[cur].next
+		}
+	case .Stmt_Var_Decl:
+		cur := n.c
+		for cur != parser.NO_NODE {
+			lower_prescan_node(lower, cur, false, false)
+			cur = f.ast.nodes[cur].next
+		}
+	case .Stmt_Assign:
+		cur := n.a
+		for cur != parser.NO_NODE {
+			lower_prescan_node(lower, cur, false, true)
+			cur = f.ast.nodes[cur].next
+		}
+		cur = n.b
+		for cur != parser.NO_NODE {
+			lower_prescan_node(lower, cur, false, false)
+			cur = f.ast.nodes[cur].next
+		}
+	case .Stmt_If:
+		lower_prescan_node(lower, n.d, false, false)
+		lower_prescan_node(lower, n.a, false, false)
+		lower_prescan_node(lower, n.b, false, false)
+		lower_prescan_node(lower, n.c, false, false)
+	case .Stmt_For:
+		lower_prescan_node(lower, n.a, false, false)
+		lower_prescan_node(lower, n.b, false, false)
+		lower_prescan_node(lower, n.c, false, false)
+		lower_prescan_node(lower, n.d, false, false)
+	case .Stmt_For_Range:
+		lower_prescan_node(lower, n.a, false, false)
+		lower_prescan_node(lower, n.b, false, false)
+		lower_prescan_node(lower, n.c, false, false)
+	case .Stmt_For_In:
+		lower_prescan_node(lower, n.b, false, false)
+		lower_prescan_node(lower, n.c, false, false)
+	case .Stmt_Switch:
+		lower_prescan_node(lower, n.c, false, false)
+		lower_prescan_node(lower, n.a, false, false)
+		cur := n.b
+		for cur != parser.NO_NODE {
+			cn := f.ast.nodes[cur]
+			mc := cn.a
+			for mc != parser.NO_NODE {
+				lower_prescan_node(lower, mc, false, false)
+				mc = f.ast.nodes[mc].next
+			}
+			bc := cn.b
+			for bc != parser.NO_NODE {
+				lower_prescan_node(lower, bc, false, false)
+				bc = f.ast.nodes[bc].next
+			}
+			cur = cn.next
+		}
+	case .Stmt_Return:
+		cur := n.a
+		for cur != parser.NO_NODE {
+			lower_prescan_node(lower, cur, false, false)
+			cur = f.ast.nodes[cur].next
+		}
+	case .Stmt_Expr:
+		lower_prescan_node(lower, n.a, false, false)
+	case .Expr_Binary:
+		lower_prescan_node(lower, n.a, false, false)
+		lower_prescan_node(lower, n.b, false, false)
+	case .Expr_Ternary:
+		lower_prescan_node(lower, n.a, false, false)
+		lower_prescan_node(lower, n.b, false, false)
+		lower_prescan_node(lower, n.c, false, false)
+	case .Expr_Deref:
+		lower_prescan_node(lower, n.a, false, false)
+	case .Expr_Cast, .Expr_Transmute:
+		lower_prescan_node(lower, n.b, false, false)
+	case .Expr_Call:
+		lower_prescan_node(lower, n.a, false, false)
+		cur := n.b
+		for cur != parser.NO_NODE {
+			lower_prescan_node(lower, cur, false, false)
+			cur = f.ast.nodes[cur].next
+		}
+	case .Expr_Compound:
+		cur := n.b
+		for cur != parser.NO_NODE {
+			cn := f.ast.nodes[cur]
+			if cn.kind == .Field_Init {
+				lower_prescan_node(lower, cn.a, false, false)
+			} else {
+				lower_prescan_node(lower, cur, false, false)
+			}
+			cur = cn.next
+		}
+	case .Stmt_When:
+		cv, ok := checker.eval_const_int(lower.program, lower.file_index, n.a)
+		if ok {
+			if cv != 0 do lower_prescan_node(lower, n.b, false, false)
+			else do lower_prescan_node(lower, n.c, false, false)
+		}
+	case:
+	}
+}
+
+lower_binary :: proc(lower: ^Lowerer, op: Ir_Op, kind: Ir_Type, left: u32, right: u32, op_flags: u8 = 0, imm_c: u32 = NO_VALUE) -> u32 #no_bounds_check {
+	if lower.failed do return NO_VALUE
+	function := lower.function
+	if ir_is_constant(function, left) && ir_is_constant(function, right) {
+		width := ir_type_bits(kind)
+		if imm_c != NO_VALUE do width = imm_c
+		folded, ok := ir_fold_binary(op, kind, width, (op_flags & FLAG_SIGNED) != 0, function.constants[left], function.constants[right])
+		if ok {
+			return ir_constant_new(function, kind, ir_canonical(kind, folded))
+		}
+	}
+	v := lower_emit(lower, op, kind)
+	function.operand_a[v] = left
+	function.operand_b[v] = right
+	function.operand_c[v] = imm_c
+	function.flags[v] = op_flags
+	return v
+}
+
+lower_convert :: proc(lower: ^Lowerer, value: u32, from_type: u32, to_type: u32) -> u32 #no_bounds_check {
+	if lower.failed || value == NO_VALUE do return NO_VALUE
+	from_ir, ok1 := ir_type_from_checker(lower.program, from_type)
+	to_ir, ok2 := ir_type_from_checker(lower.program, to_type)
+	if !ok1 || !ok2 do return lower_fail(lower)
+	if from_ir == to_ir do return value
+	from_signed := checker.type_is_signed(lower.program, from_type)
+	// Constant fold conversions when possible.
+	if ir_is_constant(lower.function, value) {
+		raw := lower.function.constants[value]
+		if !ir_type_is_float(from_ir) && !ir_type_is_float(to_ir) {
+			return ir_constant_new(lower.function, to_ir, ir_canonical(to_ir, raw))
+		}
+		if !ir_type_is_float(from_ir) && ir_type_is_float(to_ir) {
+			fv := f64(raw) if from_signed else f64(u64(raw))
+			if to_ir == .Float_64 {
+				return ir_constant_new(lower.function, .Float_64, i64(transmute(u64)fv))
+			}
+			return ir_constant_new(lower.function, .Float_32, i64(u64(transmute(u32)f32(fv))))
+		}
+		if ir_type_is_float(from_ir) && ir_type_is_float(to_ir) {
+			if from_ir == .Float_64 && to_ir == .Float_32 {
+				fv := f32(transmute(f64)u64(raw))
+				return ir_constant_new(lower.function, .Float_32, i64(u64(transmute(u32)fv)))
+			}
+			if from_ir == .Float_32 && to_ir == .Float_64 {
+				fv := f64(transmute(f32)u32(raw))
+				return ir_constant_new(lower.function, .Float_64, i64(transmute(u64)fv))
+			}
+		}
+	}
+	v := lower_emit(lower, .Convert, to_ir)
+	lower.function.operand_a[v] = value
+	if from_signed do lower.function.flags[v] |= FLAG_SIGNED
+	if checker.type_is_signed(lower.program, to_type) do lower.function.flags[v] |= FLAG_DST_SIGNED
+	return v
+}
+
+lower_load :: proc(lower: ^Lowerer, addr: u32, kind: Ir_Type, disp: i64 = 0) -> u32 #no_bounds_check {
+	if lower.failed do return NO_VALUE
+	v := lower_emit(lower, .Load, kind)
+	lower.function.operand_a[v] = addr
+	lower.function.constants[v] = disp
+	return v
+}
+
+lower_store :: proc(lower: ^Lowerer, addr: u32, value: u32, disp: i64 = 0) #no_bounds_check {
+	if lower.failed do return
+	v := lower_emit(lower, .Store, .Void)
+	lower.function.operand_a[v] = addr
+	lower.function.operand_b[v] = value
+	lower.function.constants[v] = disp
+}
+
+lower_add_offset :: proc(lower: ^Lowerer, base: u32, offset_bytes: i64) -> u32 #no_bounds_check {
+	if offset_bytes == 0 do return base
+	c := ir_constant_new(lower.function, .Integer_64, offset_bytes)
+	return lower_binary(lower, .Add, .Integer_64, base, c)
+}
+
+lower_normalize_to_bool :: proc(lower: ^Lowerer, value: u32) -> u32 #no_bounds_check {
+	if lower.failed || value == NO_VALUE do return NO_VALUE
+	kind := lower.function.types[value]
+	if kind == .Unsigned_8 do return value
+	zero := ir_constant_new(lower.function, kind, 0)
+	return lower_binary(lower, .Not_Equal, .Unsigned_8, value, zero)
+}
+
+// Lowers an lvalue expression to its memory address (Ir_Type.Integer_64).
+lower_address :: proc(lower: ^Lowerer, node: u32) -> u32 #no_bounds_check {
+	if lower.failed || node == parser.NO_NODE do return lower_fail(lower)
+	p := lower.program
+	f := &p.files[lower.file_index]
+	n := f.ast.nodes[node]
+	switch n.kind {
+	case .Expr_Ident:
+		sym := f.node_symbols[node]
+		if sym >= checker.LOCAL_SYMBOL_BASE {
+			lid := sym - checker.LOCAL_SYMBOL_BASE
+			if lid < lower.first_local || lid >= lower.first_local + lower.local_count do return lower_fail(lower)
+			rel := lid - lower.first_local
+			if !lower.local_is_slot[rel] do return lower_fail(lower)
+			return lower.local_slots[rel]
+		}
+		if sym > 0 && sym < p.symbol_count {
+			s := &p.symbols[sym]
+			if s.is_thread_local do return lower_fail(lower)
+			if s.kind == .Global || (s.kind == .Const && s.const_is_array) {
+				v := ir_value_new(lower.function, .Global_Address, .Integer_64, NO_VALUE)
+				lower.function.operand_a[v] = sym
+				return v
+			}
+		}
+		return lower_fail(lower)
+
+	case .Expr_Deref:
+		return lower_expr_scalar(lower, n.a)
+
+	case .Expr_Selector:
+		// Module-qualified global: `mod.GLOBAL`
+		if n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident && f.node_types[n.a] == checker.TYPE_INVALID {
+			sym := f.node_symbols[node]
+			if sym > 0 && sym < p.symbol_count {
+				s := &p.symbols[sym]
+				if s.is_thread_local do return lower_fail(lower)
+				if s.kind == .Global || (s.kind == .Const && s.const_is_array) {
+					v := ir_value_new(lower.function, .Global_Address, .Integer_64, NO_VALUE)
+					lower.function.operand_a[v] = sym
+					return v
+				}
+			}
+			return lower_fail(lower)
+		}
+		if n.a == parser.NO_NODE do return lower_fail(lower)
+		base_tid := checker.type_unwrap_distinct(p, f.node_types[n.a])
+		base_info := &p.types[base_tid]
+		base_addr := NO_VALUE
+		struct_tid := base_tid
+		if base_info.kind == .Pointer {
+			base_addr = lower_expr_scalar(lower, n.a)
+			struct_tid = checker.type_unwrap_distinct(p, base_info.element_type)
+		} else if base_info.kind == .Struct {
+			base_addr = lower_address(lower, n.a)
+		} else {
+			return lower_fail(lower)
+		}
+		if lower.failed do return NO_VALUE
+		field_name := checker.node_tok_text(p, lower.file_index, n.token)
+		fid, found := checker.lookup_struct_field(p, struct_tid, field_name)
+		if !found do return lower_fail(lower)
+		fld := &p.fields[fid]
+		if fld.deref_count > 0 do return lower_fail(lower)
+		return lower_add_offset(lower, base_addr, i64(fld.offset))
+
+	case .Expr_Index:
+		target_tid := checker.type_unwrap_distinct(p, f.node_types[n.a])
+		target_info := &p.types[target_tid]
+		if target_info.is_soa do return lower_fail(lower)
+		elem_tid := target_info.element_type
+		base_ptr := NO_VALUE
+		if target_info.kind == .Slice || target_info.kind == .String {
+			if target_info.kind == .String do elem_tid = checker.TYPE_U8
+			slice_addr := lower_address(lower, n.a)
+			base_ptr = lower_load(lower, slice_addr, .Integer_64, 0)
+		} else if target_info.kind == .Array {
+			if target_info.index_enum != 0 do return lower_fail(lower)
+			base_ptr = lower_address(lower, n.a)
+		} else if target_info.kind == .Pointer {
+			base_ptr = lower_expr_scalar(lower, n.a)
+			pointee_tid := checker.type_unwrap_distinct(p, target_info.element_type)
+			if p.types[pointee_tid].is_soa do return lower_fail(lower)
+			if p.types[pointee_tid].kind == .Array {
+				if p.types[pointee_tid].index_enum != 0 do return lower_fail(lower)
+				elem_tid = p.types[pointee_tid].element_type
+			}
+		} else {
+			return lower_fail(lower)
+		}
+		if lower.failed do return NO_VALUE
+		idx_val := lower_expr_scalar(lower, n.b)
+		idx_tid := f.node_types[n.b]
+		idx_64 := lower_convert(lower, idx_val, idx_tid, checker.TYPE_INT)
+		elem_size := i64(p.types[checker.type_unwrap_distinct(p, elem_tid)].size)
+		if elem_size == 0 do return lower_fail(lower)
+		if elem_size == 1 {
+			return lower_binary(lower, .Add, .Integer_64, base_ptr, idx_64)
+		}
+		scale_c := ir_constant_new(lower.function, .Integer_64, elem_size)
+		byte_off := lower_binary(lower, .Multiply, .Integer_64, idx_64, scale_c)
+		return lower_binary(lower, .Add, .Integer_64, base_ptr, byte_off)
+
+	case:
+		return lower_fail(lower)
+	}
+}
+
+// Lowers an aggregate expression into `dst_addr` (Slice, String, Struct, Array).
+lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: u32, target_type: u32) #no_bounds_check {
+	if lower.failed || node == parser.NO_NODE do return
+	p := lower.program
+	f := &p.files[lower.file_index]
+	n := f.ast.nodes[node]
+	utid := checker.type_unwrap_distinct(p, target_type)
+	tinfo := &p.types[utid]
+
+	if type_is_scalar(p, target_type) {
+		val := lower_expr_scalar(lower, node)
+		node_tid := f.node_types[node]
+		if node_tid != checker.TYPE_INVALID && type_is_scalar(p, node_tid) {
+			val = lower_convert(lower, val, node_tid, target_type)
+		}
+		lower_store(lower, dst_addr, val, 0)
+		return
+	}
+
+	if n.kind == .Expr_Undef do return
+
+	if n.kind == .Expr_Nil {
+		v := lower_emit(lower, .Zero, .Void)
+		lower.function.operand_a[v] = dst_addr
+		lower.function.operand_c[v] = tinfo.size
+		return
+	}
+
+	if n.kind == .Expr_String {
+		sv, sok := checker.eval_const_string(p, lower.file_index, node)
+		if !sok {
+			lower.failed = true
+			return
+		}
+		if len(sv) == 0 {
+			z := ir_constant_new(lower.function, .Integer_64, 0)
+			lower_store(lower, dst_addr, z, 0)
+			lower_store(lower, dst_addr, z, 8)
+		} else {
+			str_idx := ir_string_add(lower.function, sv)
+			addr := ir_value_new(lower.function, .Rodata_Address, .Integer_64, NO_VALUE)
+			lower.function.operand_a[addr] = str_idx
+			len_c := ir_constant_new(lower.function, .Integer_64, i64(len(sv)))
+			lower_store(lower, dst_addr, addr, 0)
+			lower_store(lower, dst_addr, len_c, 8)
+		}
+		return
+	}
+
+	if n.kind == .Expr_Slice {
+		src_tid := checker.type_unwrap_distinct(p, f.node_types[n.a])
+		src_info := &p.types[src_tid]
+		if src_info.is_soa {
+			lower.failed = true
+			return
+		}
+		base_ptr := NO_VALUE
+		orig_len := NO_VALUE
+		elem_tid := src_info.element_type
+		if src_info.kind == .Slice || src_info.kind == .String {
+			if src_info.kind == .String do elem_tid = checker.TYPE_U8
+			saddr := lower_address(lower, n.a)
+			base_ptr = lower_load(lower, saddr, .Integer_64, 0)
+			orig_len = lower_load(lower, saddr, .Integer_64, 8)
+		} else if src_info.kind == .Array {
+			base_ptr = lower_address(lower, n.a)
+			orig_len = ir_constant_new(lower.function, .Integer_64, i64(src_info.array_length))
+		} else if src_info.kind == .Pointer {
+			base_ptr = lower_expr_scalar(lower, n.a)
+			pointee_tid := checker.type_unwrap_distinct(p, src_info.element_type)
+			if p.types[pointee_tid].is_soa {
+				lower.failed = true
+				return
+			}
+			if p.types[pointee_tid].kind == .Array {
+				elem_tid = p.types[pointee_tid].element_type
+				orig_len = ir_constant_new(lower.function, .Integer_64, i64(p.types[pointee_tid].array_length))
+			} else if n.c == parser.NO_NODE {
+				lower.failed = true
+				return
+			}
+		} else {
+			lower.failed = true
+			return
+		}
+		if lower.failed do return
+		low_val := ir_constant_new(lower.function, .Integer_64, 0)
+		if n.b != parser.NO_NODE {
+			raw_low := lower_expr_scalar(lower, n.b)
+			low_val = lower_convert(lower, raw_low, f.node_types[n.b], checker.TYPE_INT)
+		}
+		high_val := orig_len
+		if n.c != parser.NO_NODE {
+			raw_high := lower_expr_scalar(lower, n.c)
+			high_val = lower_convert(lower, raw_high, f.node_types[n.c], checker.TYPE_INT)
+		}
+		if lower.failed do return
+		elem_size := i64(p.types[checker.type_unwrap_distinct(p, elem_tid)].size)
+		new_ptr := base_ptr
+		if !(ir_is_constant(lower.function, low_val) && lower.function.constants[low_val] == 0) {
+			byte_off := low_val
+			if elem_size != 1 {
+				sc := ir_constant_new(lower.function, .Integer_64, elem_size)
+				byte_off = lower_binary(lower, .Multiply, .Integer_64, low_val, sc)
+			}
+			new_ptr = lower_binary(lower, .Add, .Integer_64, base_ptr, byte_off)
+		}
+		new_len := lower_binary(lower, .Subtract, .Integer_64, high_val, low_val)
+		lower_store(lower, dst_addr, new_ptr, 0)
+		lower_store(lower, dst_addr, new_len, 8)
+		return
+	}
+
+	if n.kind == .Expr_Compound {
+		// Zero-initialize target first, then populate given elements/fields.
+		z := lower_emit(lower, .Zero, .Void)
+		lower.function.operand_a[z] = dst_addr
+		lower.function.operand_c[z] = tinfo.size
+		if tinfo.kind == .Struct {
+			pos := u32(0)
+			cur := n.b
+			for cur != parser.NO_NODE {
+				en := f.ast.nodes[cur]
+				if en.kind == .Field_Init {
+					fname := checker.node_tok_text(p, lower.file_index, en.token)
+					fid, found := checker.lookup_struct_field(p, utid, fname)
+					if !found || p.fields[fid].deref_count > 0 {
+						lower.failed = true
+						return
+					}
+					fld := &p.fields[fid]
+					faddr := lower_add_offset(lower, dst_addr, i64(fld.offset))
+					lower_expr_into(lower, en.a, faddr, fld.type_id)
+				} else {
+					if pos >= tinfo.field_count {
+						lower.failed = true
+						return
+					}
+					fld := &p.fields[tinfo.first_field + pos]
+					faddr := lower_add_offset(lower, dst_addr, i64(fld.offset))
+					lower_expr_into(lower, cur, faddr, fld.type_id)
+					pos += 1
+				}
+				if lower.failed do return
+				cur = en.next
+			}
+			return
+		}
+		if tinfo.kind == .Array {
+			elem_size := p.types[checker.type_unwrap_distinct(p, tinfo.element_type)].size
+			idx := u32(0)
+			cur := n.b
+			for cur != parser.NO_NODE {
+				en := f.ast.nodes[cur]
+				if en.kind == .Field_Init {
+					lower.failed = true
+					return
+				}
+				if idx >= tinfo.array_length {
+					lower.failed = true
+					return
+				}
+				eaddr := lower_add_offset(lower, dst_addr, i64(idx * elem_size))
+				lower_expr_into(lower, cur, eaddr, tinfo.element_type)
+				if lower.failed do return
+				idx += 1
+				cur = en.next
+			}
+			return
+		}
+		lower.failed = true
+		return
+	}
+
+	if n.kind == .Expr_Ternary {
+		cond := lower_normalize_to_bool(lower, lower_expr_scalar(lower, n.a))
+		if lower.failed do return
+		then_blk := lower_block_new(lower)
+		else_blk := lower_block_new(lower)
+		join_blk := lower_block_new(lower)
+		lower_emit_branch(lower, cond, then_blk, else_blk)
+		lower_seal_block(lower, then_blk)
+		lower_seal_block(lower, else_blk)
+
+		lower.current_block = then_blk
+		lower_expr_into(lower, n.b, dst_addr, target_type)
+		lower_emit_jump(lower, join_blk)
+
+		lower.current_block = else_blk
+		lower_expr_into(lower, n.c, dst_addr, target_type)
+		lower_emit_jump(lower, join_blk)
+
+		lower_seal_block(lower, join_blk)
+		lower.current_block = join_blk
+		return
+	}
+
+	// Fallback: lvalue aggregate copy (e.g. `flipped := permutation`, `b := bodies[i]`).
+	if n.kind == .Expr_Ident || n.kind == .Expr_Selector || n.kind == .Expr_Index || n.kind == .Expr_Deref {
+		src_addr := lower_address(lower, node)
+		if lower.failed do return
+		cp := lower_emit(lower, .Copy, .Void)
+		lower.function.operand_a[cp] = dst_addr
+		lower.function.operand_b[cp] = src_addr
+		lower.function.operand_c[cp] = tinfo.size
+		return
+	}
+
+	lower.failed = true
+}
+
+lower_builtin_call :: proc(lower: ^Lowerer, node: u32, builtin_id: u32) -> u32 #no_bounds_check {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	n := f.ast.nodes[node]
+	ret_tid := f.node_types[node]
+
+	switch builtin_id {
+	case checker.BUILTIN_LEN:
+		arg := n.b
+		if arg == parser.NO_NODE do return lower_fail(lower)
+		arg_tid := checker.type_unwrap_distinct(p, f.node_types[arg])
+		arg_info := &p.types[arg_tid]
+		if arg_info.kind == .Array {
+			return ir_constant_new(lower.function, .Integer_64, i64(arg_info.array_length))
+		}
+		if arg_info.kind == .Pointer {
+			pt_tid := checker.type_unwrap_distinct(p, arg_info.element_type)
+			if p.types[pt_tid].kind == .Array {
+				return ir_constant_new(lower.function, .Integer_64, i64(p.types[pt_tid].array_length))
+			}
+		}
+		if arg_info.kind == .Slice || arg_info.kind == .String {
+			if arg_info.is_soa do return lower_fail(lower)
+			if f.ast.nodes[arg].kind == .Expr_String {
+				sv, sok := checker.eval_const_string(p, lower.file_index, arg)
+				if !sok do return lower_fail(lower)
+				return ir_constant_new(lower.function, .Integer_64, i64(len(sv)))
+			}
+			addr := lower_address(lower, arg)
+			return lower_load(lower, addr, .Integer_64, 8)
+		}
+		return lower_fail(lower)
+
+	case checker.BUILTIN_RAW_DATA:
+		arg := n.b
+		if arg == parser.NO_NODE do return lower_fail(lower)
+		arg_tid := checker.type_unwrap_distinct(p, f.node_types[arg])
+		arg_info := &p.types[arg_tid]
+		if arg_info.kind == .Slice || arg_info.kind == .String {
+			if arg_info.is_soa do return lower_fail(lower)
+			addr := lower_address(lower, arg)
+			return lower_load(lower, addr, .Integer_64, 0)
+		}
+		if arg_info.kind == .Array {
+			return lower_address(lower, arg)
+		}
+		return lower_fail(lower)
+
+	case checker.BUILTIN_SIZE_OF, checker.BUILTIN_ALIGN_OF, checker.BUILTIN_OFFSET_OF:
+		cv, ok := checker.eval_const_int(p, lower.file_index, node)
+		if !ok do return lower_fail(lower)
+		return ir_constant_new(lower.function, .Integer_64, cv)
+
+	case checker.BUILTIN_SQRT:
+		arg := n.b
+		if arg == parser.NO_NODE do return lower_fail(lower)
+		val := lower_expr_scalar(lower, arg)
+		ret_ir, ok := ir_type_from_checker(p, ret_tid)
+		if !ok || !ir_type_is_float(ret_ir) do return lower_fail(lower)
+		val = lower_convert(lower, val, f.node_types[arg], ret_tid)
+		v := lower_emit(lower, .Sqrt, ret_ir)
+		lower.function.operand_a[v] = val
+		return v
+
+	case checker.BUILTIN_MIN, checker.BUILTIN_MAX:
+		a_node := n.b
+		if a_node == parser.NO_NODE do return lower_fail(lower)
+		b_node := f.ast.nodes[a_node].next
+		if b_node == parser.NO_NODE || f.ast.nodes[b_node].next != parser.NO_NODE do return lower_fail(lower)
+		ret_ir, ok := ir_type_from_checker(p, ret_tid)
+		if !ok do return lower_fail(lower)
+		a_val := lower_convert(lower, lower_expr_scalar(lower, a_node), f.node_types[a_node], ret_tid)
+		b_val := lower_convert(lower, lower_expr_scalar(lower, b_node), f.node_types[b_node], ret_tid)
+		if lower.failed do return NO_VALUE
+		if ir_type_is_float(ret_ir) {
+			op := Ir_Op.Float_Min if builtin_id == checker.BUILTIN_MIN else Ir_Op.Float_Max
+			return lower_binary(lower, op, ret_ir, a_val, b_val)
+		}
+		signed := checker.type_is_signed(p, ret_tid)
+		cmp_op := Ir_Op.Less if builtin_id == checker.BUILTIN_MIN else Ir_Op.Greater
+		cmp := lower_binary(lower, cmp_op, .Unsigned_8, a_val, b_val, FLAG_SIGNED if signed else 0)
+		sel := lower_emit(lower, .Select, ret_ir)
+		lower.function.operand_a[sel] = cmp
+		lower.function.operand_b[sel] = a_val
+		lower.function.operand_c[sel] = b_val
+		return sel
+
+	case checker.BUILTIN_CLAMP:
+		x_node := n.b
+		if x_node == parser.NO_NODE do return lower_fail(lower)
+		lo_node := f.ast.nodes[x_node].next
+		if lo_node == parser.NO_NODE do return lower_fail(lower)
+		hi_node := f.ast.nodes[lo_node].next
+		if hi_node == parser.NO_NODE do return lower_fail(lower)
+		ret_ir, ok := ir_type_from_checker(p, ret_tid)
+		if !ok do return lower_fail(lower)
+		x_val := lower_convert(lower, lower_expr_scalar(lower, x_node), f.node_types[x_node], ret_tid)
+		lo_val := lower_convert(lower, lower_expr_scalar(lower, lo_node), f.node_types[lo_node], ret_tid)
+		hi_val := lower_convert(lower, lower_expr_scalar(lower, hi_node), f.node_types[hi_node], ret_tid)
+		if lower.failed do return NO_VALUE
+		if ir_type_is_float(ret_ir) {
+			t := lower_binary(lower, .Float_Max, ret_ir, x_val, lo_val)
+			return lower_binary(lower, .Float_Min, ret_ir, t, hi_val)
+		}
+		signed := checker.type_is_signed(p, ret_tid)
+		fl := FLAG_SIGNED if signed else u8(0)
+		c1 := lower_binary(lower, .Less, .Unsigned_8, x_val, lo_val, fl)
+		s1 := lower_emit(lower, .Select, ret_ir)
+		lower.function.operand_a[s1] = c1
+		lower.function.operand_b[s1] = lo_val
+		lower.function.operand_c[s1] = x_val
+		c2 := lower_binary(lower, .Greater, .Unsigned_8, s1, hi_val, fl)
+		s2 := lower_emit(lower, .Select, ret_ir)
+		lower.function.operand_a[s2] = c2
+		lower.function.operand_b[s2] = hi_val
+		lower.function.operand_c[s2] = s1
+		return s2
+
+	case checker.BUILTIN_ABS:
+		arg := n.b
+		if arg == parser.NO_NODE do return lower_fail(lower)
+		ret_ir, ok := ir_type_from_checker(p, ret_tid)
+		if !ok do return lower_fail(lower)
+		val := lower_convert(lower, lower_expr_scalar(lower, arg), f.node_types[arg], ret_tid)
+		if lower.failed do return NO_VALUE
+		if ir_type_is_float(ret_ir) {
+			neg := lower_emit(lower, .Negate, ret_ir)
+			lower.function.operand_a[neg] = val
+			zero := ir_constant_new(lower.function, ret_ir, 0)
+			cmp := lower_binary(lower, .Less, .Unsigned_8, val, zero)
+			sel := lower_emit(lower, .Select, ret_ir)
+			lower.function.operand_a[sel] = cmp
+			lower.function.operand_b[sel] = neg
+			lower.function.operand_c[sel] = val
+			return sel
+		}
+		if !checker.type_is_signed(p, ret_tid) do return val
+		neg := lower_emit(lower, .Negate, ret_ir)
+		lower.function.operand_a[neg] = val
+		zero := ir_constant_new(lower.function, ret_ir, 0)
+		cmp := lower_binary(lower, .Less, .Unsigned_8, val, zero, FLAG_SIGNED)
+		sel := lower_emit(lower, .Select, ret_ir)
+		lower.function.operand_a[sel] = cmp
+		lower.function.operand_b[sel] = neg
+		lower.function.operand_c[sel] = val
+		return sel
+
+	case checker.BUILTIN_BYTE_SWAP, checker.BUILTIN_CLZ, checker.BUILTIN_CTZ:
+		arg := n.b
+		if arg == parser.NO_NODE do return lower_fail(lower)
+		ret_ir, ok := ir_type_from_checker(p, ret_tid)
+		if !ok || ir_type_is_float(ret_ir) do return lower_fail(lower)
+		val := lower_convert(lower, lower_expr_scalar(lower, arg), f.node_types[arg], ret_tid)
+		bits := ir_type_bits(ret_ir)
+		if builtin_id == checker.BUILTIN_BYTE_SWAP {
+			if bits == 8 do return val
+			v := lower_emit(lower, .Byte_Swap, ret_ir)
+			lower.function.operand_a[v] = val
+			lower.function.operand_c[v] = bits
+			return v
+		}
+		op := Ir_Op.Count_Leading_Zeros if builtin_id == checker.BUILTIN_CLZ else Ir_Op.Count_Trailing_Zeros
+		v := lower_emit(lower, op, ret_ir)
+		lower.function.operand_a[v] = val
+		lower.function.operand_c[v] = bits
+		return v
+
+	case checker.BUILTIN_UNALIGNED_LOAD:
+		arg := n.b
+		if arg == parser.NO_NODE do return lower_fail(lower)
+		ret_ir, ok := ir_type_from_checker(p, ret_tid)
+		if !ok do return lower_fail(lower)
+		ptr := lower_expr_scalar(lower, arg)
+		return lower_load(lower, ptr, ret_ir, 0)
+
+	case checker.BUILTIN_UNALIGNED_STORE:
+		ptr_node := n.b
+		if ptr_node == parser.NO_NODE do return lower_fail(lower)
+		val_node := f.ast.nodes[ptr_node].next
+		if val_node == parser.NO_NODE do return lower_fail(lower)
+		ptr := lower_expr_scalar(lower, ptr_node)
+		ptr_tid := checker.type_unwrap_distinct(p, f.node_types[ptr_node])
+		elem_tid := p.types[ptr_tid].element_type
+		if !type_is_scalar(p, elem_tid) do return lower_fail(lower)
+		val := lower_convert(lower, lower_expr_scalar(lower, val_node), f.node_types[val_node], elem_tid)
+		lower_store(lower, ptr, val, 0)
+		return NO_VALUE
+
+	case checker.BUILTIN_PTR_OFFSET:
+		ptr_node := n.b
+		if ptr_node == parser.NO_NODE do return lower_fail(lower)
+		off_node := f.ast.nodes[ptr_node].next
+		if off_node == parser.NO_NODE do return lower_fail(lower)
+		ptr := lower_expr_scalar(lower, ptr_node)
+		off := lower_convert(lower, lower_expr_scalar(lower, off_node), f.node_types[off_node], checker.TYPE_INT)
+		ptr_tid := checker.type_unwrap_distinct(p, f.node_types[ptr_node])
+		elem_size := i64(p.types[checker.type_unwrap_distinct(p, p.types[ptr_tid].element_type)].size)
+		if elem_size == 0 do return lower_fail(lower)
+		if elem_size != 1 {
+			sc := ir_constant_new(lower.function, .Integer_64, elem_size)
+			off = lower_binary(lower, .Multiply, .Integer_64, off, sc)
+		}
+		return lower_binary(lower, .Add, .Integer_64, ptr, off)
+
+	case checker.BUILTIN_TRAP:
+		_ = lower_emit(lower, .Trap, .Void)
+		return NO_VALUE
+
+	case checker.BUILTIN_ASSERT:
+		arg := n.b
+		if arg == parser.NO_NODE do return lower_fail(lower)
+		cond := lower_normalize_to_bool(lower, lower_expr_scalar(lower, arg))
+		if lower.failed do return NO_VALUE
+		ok_blk := lower_block_new(lower)
+		trap_blk := lower_block_new(lower)
+		lower_emit_branch(lower, cond, ok_blk, trap_blk)
+		lower_seal_block(lower, ok_blk)
+		lower_seal_block(lower, trap_blk)
+		lower.current_block = trap_blk
+		_ = lower_emit(lower, .Trap, .Void)
+		lower.current_block = ok_blk
+		return NO_VALUE
+
+	case checker.BUILTIN_MEM_ZERO:
+		dst_node := n.b
+		if dst_node == parser.NO_NODE do return lower_fail(lower)
+		cnt_node := f.ast.nodes[dst_node].next
+		if cnt_node == parser.NO_NODE do return lower_fail(lower)
+		dst := lower_expr_scalar(lower, dst_node)
+		cnt := lower_convert(lower, lower_expr_scalar(lower, cnt_node), f.node_types[cnt_node], checker.TYPE_INT)
+		v := lower_emit(lower, .Fill_Zero, .Void)
+		lower.function.operand_a[v] = dst
+		lower.function.operand_b[v] = cnt
+		return NO_VALUE
+
+	case checker.BUILTIN_MEM_COPY:
+		dst_node := n.b
+		if dst_node == parser.NO_NODE do return lower_fail(lower)
+		src_node := f.ast.nodes[dst_node].next
+		if src_node == parser.NO_NODE do return lower_fail(lower)
+		cnt_node := f.ast.nodes[src_node].next
+		if cnt_node == parser.NO_NODE do return lower_fail(lower)
+		dst := lower_expr_scalar(lower, dst_node)
+		src := lower_expr_scalar(lower, src_node)
+		cnt := lower_convert(lower, lower_expr_scalar(lower, cnt_node), f.node_types[cnt_node], checker.TYPE_INT)
+		v := lower_emit(lower, .Move_Memory, .Void)
+		lower.function.operand_a[v] = dst
+		lower.function.operand_b[v] = src
+		lower.function.operand_c[v] = cnt
+		return NO_VALUE
+
+	case:
+		return lower_fail(lower)
+	}
+}
+
+lower_direct_call :: proc(lower: ^Lowerer, node: u32, callee_sym: u32) -> u32 #no_bounds_check {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	n := f.ast.nodes[node]
+	if callee_sym == 0 || callee_sym >= p.symbol_count do return lower_fail(lower)
+	cs := &p.symbols[callee_sym]
+	if cs.kind != .Proc || cs.is_polymorphic || cs.is_expand || cs.is_foreign do return lower_fail(lower)
+	cpt := &p.types[cs.type_id]
+	if cpt.is_c_vararg || cpt.return_count > 1 do return lower_fail(lower)
+	if cpt.return_type != checker.TYPE_VOID && !type_is_scalar(p, cpt.return_type) do return lower_fail(lower)
+	// Reject calls to procedures with custom/non-standard ABI descriptors or default args.
+	callee_abi := checker.abi_get_descriptor(p, cpt.abi_id)
+	if callee_abi.return_kind != .Return do return lower_fail(lower)
+	if cs.comptime_arg_mask != 0 do return lower_fail(lower)
+
+	// Collect positional arguments (reject named/default/variadic args for clean lowering).
+	arg_nodes: [16]u32
+	arg_count := u32(0)
+	cur := n.b
+	for cur != parser.NO_NODE {
+		an := f.ast.nodes[cur]
+		if an.kind == .Field_Init || arg_count >= 16 do return lower_fail(lower)
+		arg_nodes[arg_count] = cur
+		arg_count += 1
+		cur = an.next
+	}
+	if arg_count != cpt.field_count do return lower_fail(lower)
+
+	arg_vals: [16]u32
+	for i in u32(0) ..< arg_count {
+		pf := &p.fields[cpt.first_field + i]
+		if pf.is_variadic || pf.is_c_vararg || pf.is_caller_location do return lower_fail(lower)
+		if !type_is_supported(p, pf.type_id) do return lower_fail(lower)
+		if type_is_scalar(p, pf.type_id) {
+			v := lower_expr_scalar(lower, arg_nodes[i])
+			v = lower_convert(lower, v, f.node_types[arg_nodes[i]], pf.type_id)
+			arg_vals[i] = v
+		} else {
+			// Materialize aggregate argument into a temporary slot and pass its address.
+			pt_info := &p.types[checker.type_unwrap_distinct(p, pf.type_id)]
+			slot := ir_value_new(lower.function, .Slot, .Integer_64, NO_VALUE)
+			lower.function.operand_a[slot] = pt_info.size
+			lower.function.operand_b[slot] = pt_info.align if pt_info.align > 0 else 8
+			lower_expr_into(lower, arg_nodes[i], slot, pf.type_id)
+			arg_vals[i] = slot
+		}
+		if lower.failed do return NO_VALUE
+	}
+
+	ret_ir := Ir_Type.Void
+	if cpt.return_type != checker.TYPE_VOID {
+		ok: bool
+		ret_ir, ok = ir_type_from_checker(p, cpt.return_type)
+		if !ok do return lower_fail(lower)
+	}
+	list_at := ir_list_add(lower.function, arg_count)
+	for i in u32(0) ..< arg_count {
+		lower.function.extra.items[list_at + 1 + i] = arg_vals[i]
+	}
+	call_v := lower_emit(lower, .Call, ret_ir)
+	lower.function.operand_a[call_v] = callee_sym
+	lower.function.operand_b[call_v] = NO_VALUE
+	lower.function.operand_c[call_v] = list_at
+	return call_v
+}
+
+// Lowers a scalar expression to an SSA value.
+lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> u32 #no_bounds_check {
+	if lower.failed || node == parser.NO_NODE do return lower_fail(lower)
+	p := lower.program
+	f := &p.files[lower.file_index]
+	n := f.ast.nodes[node]
+	tid := f.node_types[node]
+
+	switch n.kind {
+	case .Expr_Int, .Expr_Char:
+		cv, ok := checker.eval_const_int(p, lower.file_index, node)
+		if !ok do return lower_fail(lower)
+		kind, kok := ir_type_from_checker(p, tid)
+		if !kok do return lower_fail(lower)
+		if ir_type_is_float(kind) {
+			fv := f64(cv)
+			if kind == .Float_64 do return ir_constant_new(lower.function, .Float_64, i64(transmute(u64)fv))
+			return ir_constant_new(lower.function, .Float_32, i64(u64(transmute(u32)f32(fv))))
+		}
+		return ir_constant_new(lower.function, kind, ir_canonical(kind, cv))
+
+	case .Expr_Float:
+		fv, ok := checker.eval_const_float(p, lower.file_index, node)
+		if !ok do return lower_fail(lower)
+		kind, kok := ir_type_from_checker(p, tid)
+		if !kok do return lower_fail(lower)
+		if kind == .Float_32 do return ir_constant_new(lower.function, .Float_32, i64(u64(transmute(u32)f32(fv))))
+		return ir_constant_new(lower.function, .Float_64, i64(transmute(u64)fv))
+
+	case .Expr_Bool:
+		tk := f.ast.tokens[n.token].kind
+		return ir_constant_new(lower.function, .Unsigned_8, 1 if tk == .Keyword_True else 0)
+
+	case .Expr_Nil:
+		return ir_constant_new(lower.function, .Integer_64, 0)
+
+	case .Expr_Undef:
+		kind, kok := ir_type_from_checker(p, tid)
+		if !kok do return lower_fail(lower)
+		return ir_constant_new(lower.function, kind, 0)
+
+	case .Expr_Ident:
+		sym := f.node_symbols[node]
+		if sym >= checker.LOCAL_SYMBOL_BASE {
+			lid := sym - checker.LOCAL_SYMBOL_BASE
+			if lid < lower.first_local || lid >= lower.first_local + lower.local_count do return lower_fail(lower)
+			rel := lid - lower.first_local
+			if lower.local_is_slot[rel] {
+				return lower_load(lower, lower.local_slots[rel], lower.local_types[rel], 0)
+			}
+			return lower_read_variable(lower, rel, lower.current_block)
+		}
+		if sym >= checker.CT_SYMBOL_BASE do return lower_fail(lower)
+		if sym > 0 && sym < p.symbol_count {
+			s := &p.symbols[sym]
+			if s.kind == .Const {
+				kind, kok := ir_type_from_checker(p, tid)
+				if !kok do return lower_fail(lower)
+				if s.const_is_float || ir_type_is_float(kind) {
+					fv, fok := checker.eval_const_float(p, lower.file_index, node)
+					if !fok do return lower_fail(lower)
+					if kind == .Float_32 do return ir_constant_new(lower.function, .Float_32, i64(u64(transmute(u32)f32(fv))))
+					return ir_constant_new(lower.function, .Float_64, i64(transmute(u64)fv))
+				}
+				cv, cok := checker.eval_const_int(p, lower.file_index, node)
+				if !cok do return lower_fail(lower)
+				return ir_constant_new(lower.function, kind, ir_canonical(kind, cv))
+			}
+			if s.kind == .Global {
+				if s.is_thread_local do return lower_fail(lower)
+				kind, kok := ir_type_from_checker(p, tid)
+				if !kok do return lower_fail(lower)
+				addr := ir_value_new(lower.function, .Global_Address, .Integer_64, NO_VALUE)
+				lower.function.operand_a[addr] = sym
+				return lower_load(lower, addr, kind, 0)
+			}
+			if s.kind == .Proc {
+				if s.is_foreign || s.is_polymorphic do return lower_fail(lower)
+				v := ir_value_new(lower.function, .Procedure_Address, .Integer_64, NO_VALUE)
+				lower.function.operand_a[v] = sym
+				return v
+			}
+		}
+		return lower_fail(lower)
+
+	case .Expr_Selector:
+		// Enum member `.Member` or `Enum.Member` or module const `mod.CONST`.
+		if n.a == parser.NO_NODE || (f.ast.nodes[n.a].kind == .Expr_Ident && f.node_types[n.a] == checker.TYPE_INVALID) {
+			sym := f.node_symbols[node]
+			if sym > 0 && sym < p.symbol_count {
+				s := &p.symbols[sym]
+				if s.kind == .Global {
+					if s.is_thread_local do return lower_fail(lower)
+					kind, kok := ir_type_from_checker(p, tid)
+					if !kok do return lower_fail(lower)
+					addr := ir_value_new(lower.function, .Global_Address, .Integer_64, NO_VALUE)
+					lower.function.operand_a[addr] = sym
+					return lower_load(lower, addr, kind, 0)
+				}
+				if s.kind == .Proc {
+					if s.is_foreign || s.is_polymorphic do return lower_fail(lower)
+					v := ir_value_new(lower.function, .Procedure_Address, .Integer_64, NO_VALUE)
+					lower.function.operand_a[v] = sym
+					return v
+				}
+			}
+			kind, kok := ir_type_from_checker(p, tid)
+			if !kok do return lower_fail(lower)
+			if ir_type_is_float(kind) {
+				fv, fok := checker.eval_const_float(p, lower.file_index, node)
+				if !fok do return lower_fail(lower)
+				if kind == .Float_32 do return ir_constant_new(lower.function, .Float_32, i64(u64(transmute(u32)f32(fv))))
+				return ir_constant_new(lower.function, .Float_64, i64(transmute(u64)fv))
+			}
+			cv, cok := checker.eval_const_int(p, lower.file_index, node)
+			if !cok do return lower_fail(lower)
+			return ir_constant_new(lower.function, kind, ir_canonical(kind, cv))
+		}
+		kind, kok := ir_type_from_checker(p, tid)
+		if !kok do return lower_fail(lower)
+		addr := lower_address(lower, node)
+		return lower_load(lower, addr, kind, 0)
+
+	case .Expr_Index, .Expr_Deref:
+		kind, kok := ir_type_from_checker(p, tid)
+		if !kok do return lower_fail(lower)
+		addr := lower_address(lower, node)
+		return lower_load(lower, addr, kind, 0)
+
+	case .Expr_Unary:
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Ampersand {
+			return lower_address(lower, n.a)
+		}
+		if kind_u, ok_u := ir_type_from_checker(p, tid); ok_u && tk != .Bang {
+			if ir_type_is_float(kind_u) {
+				if checker.is_untyped_const_numeric_expr(p, lower.file_index, node) {
+					if fv, fok := checker.eval_const_float(p, lower.file_index, node); fok {
+						if kind_u == .Float_32 do return ir_constant_new(lower.function, .Float_32, i64(u64(transmute(u32)f32(fv))))
+						return ir_constant_new(lower.function, .Float_64, i64(transmute(u64)fv))
+					}
+				}
+			} else if cv, cok := checker.eval_const_int(p, lower.file_index, node); cok {
+				return ir_constant_new(lower.function, kind_u, ir_canonical(kind_u, cv))
+			}
+		}
+		if tk == .Plus {
+			return lower_expr_scalar(lower, n.a)
+		}
+		if tk == .Minus {
+			kind, kok := ir_type_from_checker(p, tid)
+			if !kok do return lower_fail(lower)
+			val := lower_convert(lower, lower_expr_scalar(lower, n.a), f.node_types[n.a], tid)
+			if lower.failed do return NO_VALUE
+			if ir_is_constant(lower.function, val) {
+				if kind == .Float_64 {
+					fv := -(transmute(f64)u64(lower.function.constants[val]))
+					return ir_constant_new(lower.function, .Float_64, i64(transmute(u64)fv))
+				}
+				if kind == .Float_32 {
+					fv := -(transmute(f32)u32(lower.function.constants[val]))
+					return ir_constant_new(lower.function, .Float_32, i64(u64(transmute(u32)fv)))
+				}
+				return ir_constant_new(lower.function, kind, ir_canonical(kind, -lower.function.constants[val]))
+			}
+			v := lower_emit(lower, .Negate, kind)
+			lower.function.operand_a[v] = val
+			return v
+		}
+		if tk == .Tilde {
+			kind, kok := ir_type_from_checker(p, tid)
+			if !kok || ir_type_is_float(kind) do return lower_fail(lower)
+			val := lower_convert(lower, lower_expr_scalar(lower, n.a), f.node_types[n.a], tid)
+			if lower.failed do return NO_VALUE
+			if ir_is_constant(lower.function, val) {
+				return ir_constant_new(lower.function, kind, ir_canonical(kind, ~lower.function.constants[val]))
+			}
+			v := lower_emit(lower, .Bit_Not, kind)
+			lower.function.operand_a[v] = val
+			return v
+		}
+		if tk == .Bang {
+			val := lower_normalize_to_bool(lower, lower_expr_scalar(lower, n.a))
+			zero := ir_constant_new(lower.function, .Unsigned_8, 0)
+			return lower_binary(lower, .Equal, .Unsigned_8, val, zero)
+		}
+		return lower_fail(lower)
+
+	case .Expr_Binary:
+		tk := f.ast.tokens[n.token].kind
+		// Short-circuit logical && and ||.
+		if tk == .Logical_And || tk == .Logical_Or {
+			left := lower_normalize_to_bool(lower, lower_expr_scalar(lower, n.a))
+			if lower.failed do return NO_VALUE
+			left_blk := lower.current_block
+			rhs_blk := lower_block_new(lower)
+			join_blk := lower_block_new(lower)
+			if tk == .Logical_And {
+				lower_emit_branch(lower, left, rhs_blk, join_blk)
+			} else {
+				lower_emit_branch(lower, left, join_blk, rhs_blk)
+			}
+			lower_seal_block(lower, rhs_blk)
+			lower.current_block = rhs_blk
+			right := lower_normalize_to_bool(lower, lower_expr_scalar(lower, n.b))
+			right_end := lower.current_block
+			lower_emit_jump(lower, join_blk)
+			lower_seal_block(lower, join_blk)
+			lower.current_block = join_blk
+			phi := lower_phi_new(lower, .Unsigned_8, join_blk)
+			plist := ir_list_add(lower.function, 2)
+			lower.function.operand_c[phi] = plist
+			short_val := ir_constant_new(lower.function, .Unsigned_8, 0 if tk == .Logical_And else 1)
+			preds := &lower.function.block_predecessors[join_blk]
+			if preds.count != 2 do return lower_fail(lower)
+			if preds.items[0] == left_blk {
+				lower.function.extra.items[plist + 1] = short_val
+				lower.function.extra.items[plist + 2] = right
+			} else {
+				lower.function.extra.items[plist + 1] = right
+				lower.function.extra.items[plist + 2] = short_val
+			}
+			_ = right_end
+			return lower_try_remove_trivial_phi(lower, phi)
+		}
+
+		// Comparisons.
+		if tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal {
+			ltid := f.node_types[n.a]
+			rtid := f.node_types[n.b]
+			if !type_is_scalar(p, ltid) || !type_is_scalar(p, rtid) do return lower_fail(lower)
+			// Choose common concrete operand type.
+			common_tid := ltid
+			if p.types[ltid].kind == .Untyped_Int || p.types[ltid].kind == .Untyped_Float || p.types[ltid].kind == .Untyped_Bool || p.types[ltid].kind == .Nil {
+				common_tid = rtid
+			}
+			common_tid = checker.type_default_concrete(p, common_tid)
+			lval := lower_convert(lower, lower_expr_scalar(lower, n.a), ltid, common_tid)
+			rval := lower_convert(lower, lower_expr_scalar(lower, n.b), rtid, common_tid)
+			if lower.failed do return NO_VALUE
+			signed := checker.type_is_signed(p, common_tid)
+			fl := FLAG_SIGNED if signed else u8(0)
+			op := Ir_Op.Equal
+			switch tk {
+			case .Equal_Equal:   op = .Equal
+			case .Bang_Equal:    op = .Not_Equal
+			case .Less:          op = .Less
+			case .Less_Equal:    op = .Less_Equal
+			case .Greater:       op = .Greater
+			case .Greater_Equal: op = .Greater_Equal
+			case: return lower_fail(lower)
+			}
+			return lower_binary(lower, op, .Unsigned_8, lval, rval, fl)
+		}
+
+		// Arithmetic & bitwise binary ops.
+		kind, kok := ir_type_from_checker(p, tid)
+		if !kok do return lower_fail(lower)
+		// Constant-evaluate untyped numeric expressions in full precision before narrowing/rounding to `tid`!
+		if ir_type_is_float(kind) {
+			if checker.is_untyped_const_numeric_expr(p, lower.file_index, node) || tk == .Shift_Left || tk == .Shift_Right || tk == .Ampersand || tk == .Pipe || tk == .Tilde || tk == .Ampersand_Tilde || tk == .Percent || tk == .Percent_Percent {
+				if fv, fok := checker.eval_const_float(p, lower.file_index, node); fok {
+					if kind == .Float_32 do return ir_constant_new(lower.function, .Float_32, i64(u64(transmute(u32)f32(fv))))
+					return ir_constant_new(lower.function, .Float_64, i64(transmute(u64)fv))
+				}
+			}
+		} else {
+			if cv, cok := checker.eval_const_int(p, lower.file_index, node); cok {
+				return ir_constant_new(lower.function, kind, ir_canonical(kind, cv))
+			}
+		}
+		lval := lower_convert(lower, lower_expr_scalar(lower, n.a), f.node_types[n.a], tid)
+		rval := lower_expr_scalar(lower, n.b)
+		if tk != .Shift_Left && tk != .Shift_Right {
+			rval = lower_convert(lower, rval, f.node_types[n.b], tid)
+		} else {
+			rval = lower_convert(lower, rval, f.node_types[n.b], checker.TYPE_U64)
+		}
+		if lower.failed do return NO_VALUE
+		signed := checker.type_is_signed(p, tid)
+		fl := FLAG_SIGNED if signed else u8(0)
+		bits := ir_type_bits(kind)
+		switch tk {
+		case .Plus:        return lower_binary(lower, .Add, kind, lval, rval)
+		case .Minus:       return lower_binary(lower, .Subtract, kind, lval, rval)
+		case .Star:        return lower_binary(lower, .Multiply, kind, lval, rval)
+		case .Slash:       return lower_binary(lower, .Divide, kind, lval, rval, fl)
+		case .Percent:     return lower_binary(lower, .Remainder, kind, lval, rval, fl)
+		case .Ampersand:   return lower_binary(lower, .Bit_And, kind, lval, rval)
+		case .Pipe:        return lower_binary(lower, .Bit_Or, kind, lval, rval)
+		case .Tilde:       return lower_binary(lower, .Bit_Xor, kind, lval, rval)
+		case .Ampersand_Tilde:
+			not_r := lower_emit(lower, .Bit_Not, kind)
+			lower.function.operand_a[not_r] = rval
+			return lower_binary(lower, .Bit_And, kind, lval, not_r)
+		case .Shift_Left:
+			if ir_is_constant(lower.function, rval) && u64(lower.function.constants[rval]) < u64(bits) {
+				fl |= FLAG_SHIFT_IN_RANGE
+			}
+			return lower_binary(lower, .Shift_Left, kind, lval, rval, fl & FLAG_SHIFT_IN_RANGE, bits)
+		case .Shift_Right:
+			if ir_is_constant(lower.function, rval) && u64(lower.function.constants[rval]) < u64(bits) {
+				fl |= FLAG_SHIFT_IN_RANGE
+			}
+			return lower_binary(lower, .Shift_Right, kind, lval, rval, fl, bits)
+		case:
+			return lower_fail(lower)
+		}
+
+	case .Expr_Cast:
+		val := lower_expr_scalar(lower, n.b)
+		return lower_convert(lower, val, f.node_types[n.b], tid)
+
+	case .Expr_Transmute:
+		src_ir, ok1 := ir_type_from_checker(p, f.node_types[n.b])
+		dst_ir, ok2 := ir_type_from_checker(p, tid)
+		if !ok1 || !ok2 || ir_type_size(src_ir) != ir_type_size(dst_ir) do return lower_fail(lower)
+		val := lower_expr_scalar(lower, n.b)
+		if src_ir == dst_ir do return val
+		v := lower_emit(lower, .Bitcast, dst_ir)
+		lower.function.operand_a[v] = val
+		return v
+
+	case .Expr_Ternary:
+		kind, kok := ir_type_from_checker(p, tid)
+		if !kok do return lower_fail(lower)
+		cond := lower_normalize_to_bool(lower, lower_expr_scalar(lower, n.a))
+		if lower.failed do return NO_VALUE
+		then_blk := lower_block_new(lower)
+		else_blk := lower_block_new(lower)
+		join_blk := lower_block_new(lower)
+		lower_emit_branch(lower, cond, then_blk, else_blk)
+		lower_seal_block(lower, then_blk)
+		lower_seal_block(lower, else_blk)
+
+		lower.current_block = then_blk
+		t_val := lower_convert(lower, lower_expr_scalar(lower, n.b), f.node_types[n.b], tid)
+		t_end := lower.current_block
+		lower_emit_jump(lower, join_blk)
+
+		lower.current_block = else_blk
+		e_val := lower_convert(lower, lower_expr_scalar(lower, n.c), f.node_types[n.c], tid)
+		lower_emit_jump(lower, join_blk)
+
+		lower_seal_block(lower, join_blk)
+		lower.current_block = join_blk
+		phi := lower_phi_new(lower, kind, join_blk)
+		plist := ir_list_add(lower.function, 2)
+		lower.function.operand_c[phi] = plist
+		preds := &lower.function.block_predecessors[join_blk]
+		if preds.count != 2 do return lower_fail(lower)
+		if preds.items[0] == t_end {
+			lower.function.extra.items[plist + 1] = t_val
+			lower.function.extra.items[plist + 2] = e_val
+		} else {
+			lower.function.extra.items[plist + 1] = e_val
+			lower.function.extra.items[plist + 2] = t_val
+		}
+		return lower_try_remove_trivial_phi(lower, phi)
+
+	case .Expr_Call:
+		call_sym := f.node_symbols[node]
+		// Type conversion call: `u32(x)`, `f64(x)`, `int(x)`, `rawptr(x)`, etc.
+		if call_sym >= 0x20000000 && call_sym < checker.EXPAND_SYMBOL_BASE {
+			target_t := call_sym - 0x20000000
+			if n.b == parser.NO_NODE || f.ast.nodes[n.b].next != parser.NO_NODE do return lower_fail(lower)
+			src_t := f.node_types[n.b]
+			if !type_is_scalar(p, src_t) || !type_is_scalar(p, target_t) do return lower_fail(lower)
+			val := lower_expr_scalar(lower, n.b)
+			return lower_convert(lower, val, src_t, target_t)
+		}
+		if call_sym >= checker.EXPAND_SYMBOL_BASE && call_sym < checker.BUILTIN_SYMBOL_BASE {
+			return lower_fail(lower)
+		}
+		if call_sym >= checker.BUILTIN_SYMBOL_BASE && call_sym < checker.LOCAL_SYMBOL_BASE {
+			return lower_builtin_call(lower, node, call_sym - checker.BUILTIN_SYMBOL_BASE)
+		}
+		callee_sym := call_sym if (call_sym > 0 && call_sym < p.symbol_count) else f.node_symbols[n.a]
+		if callee_sym >= checker.BUILTIN_SYMBOL_BASE && callee_sym < checker.LOCAL_SYMBOL_BASE {
+			return lower_builtin_call(lower, node, callee_sym - checker.BUILTIN_SYMBOL_BASE)
+		}
+		if callee_sym == 0 || callee_sym >= p.symbol_count do return lower_fail(lower)
+		return lower_direct_call(lower, node, callee_sym)
+
+	case:
+		return lower_fail(lower)
+	}
+}
+
+lower_assign_scalar_op :: proc(lower: ^Lowerer, assign_tok: lexer.Token_Kind, lhs_tid: u32, cur_val: u32, rhs_node: u32) -> u32 #no_bounds_check {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	kind, kok := ir_type_from_checker(p, lhs_tid)
+	if !kok do return lower_fail(lower)
+	rhs_val := lower_expr_scalar(lower, rhs_node)
+	if assign_tok != .Shift_Left_Assign && assign_tok != .Shift_Right_Assign {
+		rhs_val = lower_convert(lower, rhs_val, f.node_types[rhs_node], lhs_tid)
+	} else {
+		rhs_val = lower_convert(lower, rhs_val, f.node_types[rhs_node], checker.TYPE_U64)
+	}
+	if lower.failed do return NO_VALUE
+	signed := checker.type_is_signed(p, lhs_tid)
+	fl := FLAG_SIGNED if signed else u8(0)
+	bits := ir_type_bits(kind)
+	switch assign_tok {
+	case .Plus_Assign:      return lower_binary(lower, .Add, kind, cur_val, rhs_val)
+	case .Minus_Assign:     return lower_binary(lower, .Subtract, kind, cur_val, rhs_val)
+	case .Star_Assign:      return lower_binary(lower, .Multiply, kind, cur_val, rhs_val)
+	case .Slash_Assign:     return lower_binary(lower, .Divide, kind, cur_val, rhs_val, fl)
+	case .Percent_Assign:   return lower_binary(lower, .Remainder, kind, cur_val, rhs_val, fl)
+	case .Ampersand_Assign: return lower_binary(lower, .Bit_And, kind, cur_val, rhs_val)
+	case .Pipe_Assign:      return lower_binary(lower, .Bit_Or, kind, cur_val, rhs_val)
+	case .Tilde_Assign:     return lower_binary(lower, .Bit_Xor, kind, cur_val, rhs_val)
+	case .Ampersand_Tilde_Assign:
+		not_r := lower_emit(lower, .Bit_Not, kind)
+		lower.function.operand_a[not_r] = rhs_val
+		return lower_binary(lower, .Bit_And, kind, cur_val, not_r)
+	case .Shift_Left_Assign:
+		if ir_is_constant(lower.function, rhs_val) && u64(lower.function.constants[rhs_val]) < u64(bits) {
+			fl |= FLAG_SHIFT_IN_RANGE
+		}
+		return lower_binary(lower, .Shift_Left, kind, cur_val, rhs_val, fl & FLAG_SHIFT_IN_RANGE, bits)
+	case .Shift_Right_Assign:
+		if ir_is_constant(lower.function, rhs_val) && u64(lower.function.constants[rhs_val]) < u64(bits) {
+			fl |= FLAG_SHIFT_IN_RANGE
+		}
+		return lower_binary(lower, .Shift_Right, kind, cur_val, rhs_val, fl, bits)
+	case:
+		return lower_fail(lower)
+	}
+}
+
+lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
+	if lower.failed || node == parser.NO_NODE do return
+	if lower_block_terminated(lower, lower.current_block) do return
+	p := lower.program
+	f := &p.files[lower.file_index]
+	n := f.ast.nodes[node]
+
+	switch n.kind {
+	case .Stmt_Block:
+		cur := n.a
+		for cur != parser.NO_NODE && !lower.failed {
+			if lower_block_terminated(lower, lower.current_block) do break
+			lower_stmt(lower, cur)
+			cur = f.ast.nodes[cur].next
+		}
+
+	case .Stmt_Const_Decl:
+		// Compile-time constant declaration emits no runtime code.
+
+	case .Stmt_When:
+		cv, ok := checker.eval_const_int(p, lower.file_index, n.a)
+		if !ok {
+			lower.failed = true
+			return
+		}
+		if cv != 0 {
+			lower_stmt(lower, n.b)
+		} else {
+			lower_stmt(lower, n.c)
+		}
+
+	case .Stmt_Expr:
+		expr_n := f.ast.nodes[n.a]
+		if expr_n.kind == .Expr_Call {
+			_ = lower_expr_scalar(lower, n.a)
+		} else if type_is_scalar(p, f.node_types[n.a]) {
+			_ = lower_expr_scalar(lower, n.a)
+		} else {
+			lower.failed = true
+		}
+
+	case .Stmt_Var_Decl:
+		// Count LHS variables and RHS initializers.
+		lhs_nodes: [16]u32
+		rhs_nodes: [16]u32
+		lhs_count := u32(0)
+		rhs_count := u32(0)
+		cur := n.a
+		for cur != parser.NO_NODE {
+			if lhs_count >= 16 { lower.failed = true; return }
+			lhs_nodes[lhs_count] = cur
+			lhs_count += 1
+			cur = f.ast.nodes[cur].next
+		}
+		cur = n.c
+		for cur != parser.NO_NODE {
+			if rhs_count >= 16 { lower.failed = true; return }
+			rhs_nodes[rhs_count] = cur
+			rhs_count += 1
+			cur = f.ast.nodes[cur].next
+		}
+		if rhs_count > 0 && rhs_count != lhs_count {
+			// Tuple unpacking from multi-return call not supported in Phase 2 SSA.
+			lower.failed = true
+			return
+		}
+		for i in u32(0) ..< lhs_count {
+			sym := f.node_symbols[lhs_nodes[i]]
+			if sym == 0 {
+				// Blank `_`
+				if rhs_count > 0 {
+					_ = lower_expr_scalar(lower, rhs_nodes[i])
+				}
+				continue
+			}
+			if sym < checker.LOCAL_SYMBOL_BASE { lower.failed = true; return }
+			lid := sym - checker.LOCAL_SYMBOL_BASE
+			if lid < lower.first_local || lid >= lower.first_local + lower.local_count { lower.failed = true; return }
+			rel := lid - lower.first_local
+			loc := &p.locals[lid]
+			if loc.static_symbol != 0 || loc.is_ref { lower.failed = true; return }
+			if rhs_count == 0 {
+				if lower.local_is_slot[rel] {
+					sz := p.types[checker.type_unwrap_distinct(p, loc.type_id)].size
+					z := lower_emit(lower, .Zero, .Void)
+					lower.function.operand_a[z] = lower.local_slots[rel]
+					lower.function.operand_c[z] = sz
+				} else {
+					z := ir_constant_new(lower.function, lower.local_types[rel], 0)
+					lower_write_variable(lower, rel, lower.current_block, z)
+				}
+			} else {
+				rhs := rhs_nodes[i]
+				if f.ast.nodes[rhs].kind == .Expr_Undef {
+					if !lower.local_is_slot[rel] {
+						u := ir_constant_new(lower.function, lower.local_types[rel], 0)
+						lower_write_variable(lower, rel, lower.current_block, u)
+					}
+				} else if lower.local_is_slot[rel] {
+					lower_expr_into(lower, rhs, lower.local_slots[rel], loc.type_id)
+				} else {
+					val := lower_expr_scalar(lower, rhs)
+					val = lower_convert(lower, val, f.node_types[rhs], loc.type_id)
+					lower_write_variable(lower, rel, lower.current_block, val)
+				}
+			}
+			if lower.failed do return
+		}
+
+	case .Stmt_Assign:
+		tk := f.ast.tokens[n.token].kind
+		lhs_nodes: [16]u32
+		rhs_nodes: [16]u32
+		lhs_count := u32(0)
+		rhs_count := u32(0)
+		cur := n.a
+		for cur != parser.NO_NODE {
+			if lhs_count >= 16 { lower.failed = true; return }
+			lhs_nodes[lhs_count] = cur
+			lhs_count += 1
+			cur = f.ast.nodes[cur].next
+		}
+		cur = n.b
+		for cur != parser.NO_NODE {
+			if rhs_count >= 16 { lower.failed = true; return }
+			rhs_nodes[rhs_count] = cur
+			rhs_count += 1
+			cur = f.ast.nodes[cur].next
+		}
+		if lhs_count != rhs_count || lhs_count == 0 {
+			lower.failed = true
+			return
+		}
+		if tk == .Assign {
+			// Evaluate ALL scalar RHS expressions before writing ANY LHS (parallel assignment semantics!).
+			if lhs_count == 1 {
+				lhs := lhs_nodes[0]
+				rhs := rhs_nodes[0]
+				ln := f.ast.nodes[lhs]
+				if ln.kind == .Expr_Ident && f.node_symbols[lhs] == 0 {
+					_ = lower_expr_scalar(lower, rhs)
+					return
+				}
+				lhs_tid := f.node_types[lhs]
+				if ln.kind == .Expr_Ident && f.node_symbols[lhs] >= checker.LOCAL_SYMBOL_BASE {
+					lid := f.node_symbols[lhs] - checker.LOCAL_SYMBOL_BASE
+					rel := lid - lower.first_local
+					if !lower.local_is_slot[rel] {
+						val := lower_expr_scalar(lower, rhs)
+						val = lower_convert(lower, val, f.node_types[rhs], p.locals[lid].type_id)
+						lower_write_variable(lower, rel, lower.current_block, val)
+						return
+					}
+				}
+				addr := lower_address(lower, lhs)
+				if lower.failed do return
+				lower_expr_into(lower, rhs, addr, lhs_tid)
+				return
+			}
+			// Multi-LHS assignment (`low, high = low + 1, high - 1` or `a, b = b, a`):
+			rhs_vals: [16]u32
+			for i in u32(0) ..< lhs_count {
+				lhs := lhs_nodes[i]
+				rhs := rhs_nodes[i]
+				lhs_tid := f.node_types[lhs]
+				if !type_is_scalar(p, lhs_tid) {
+					lower.failed = true
+					return
+				}
+				val := lower_expr_scalar(lower, rhs)
+				rhs_vals[i] = lower_convert(lower, val, f.node_types[rhs], lhs_tid)
+				if lower.failed do return
+			}
+			for i in u32(0) ..< lhs_count {
+				lhs := lhs_nodes[i]
+				ln := f.ast.nodes[lhs]
+				if ln.kind == .Expr_Ident && f.node_symbols[lhs] == 0 do continue
+				if ln.kind == .Expr_Ident && f.node_symbols[lhs] >= checker.LOCAL_SYMBOL_BASE {
+					lid := f.node_symbols[lhs] - checker.LOCAL_SYMBOL_BASE
+					rel := lid - lower.first_local
+					if !lower.local_is_slot[rel] {
+						lower_write_variable(lower, rel, lower.current_block, rhs_vals[i])
+						continue
+					}
+				}
+				addr := lower_address(lower, lhs)
+				if lower.failed do return
+				lower_store(lower, addr, rhs_vals[i], 0)
+			}
+			return
+		}
+		// Compound assignment (`+=`, `-=`, etc.), single LHS.
+		if lhs_count != 1 { lower.failed = true; return }
+		lhs := lhs_nodes[0]
+		rhs := rhs_nodes[0]
+		lhs_tid := f.node_types[lhs]
+		if !type_is_scalar(p, lhs_tid) { lower.failed = true; return }
+		ln := f.ast.nodes[lhs]
+		if ln.kind == .Expr_Ident && f.node_symbols[lhs] >= checker.LOCAL_SYMBOL_BASE {
+			lid := f.node_symbols[lhs] - checker.LOCAL_SYMBOL_BASE
+			rel := lid - lower.first_local
+			if !lower.local_is_slot[rel] {
+				cur_val := lower_read_variable(lower, rel, lower.current_block)
+				new_val := lower_assign_scalar_op(lower, tk, lhs_tid, cur_val, rhs)
+				lower_write_variable(lower, rel, lower.current_block, new_val)
+				return
+			}
+		}
+		// Compute address ONCE for memory compound assignment (`row_c[j] += ...`, `bodies[i].vx -= ...`).
+		addr := lower_address(lower, lhs)
+		if lower.failed do return
+		kind, kok := ir_type_from_checker(p, lhs_tid)
+		if !kok { lower.failed = true; return }
+		cur_val := lower_load(lower, addr, kind, 0)
+		new_val := lower_assign_scalar_op(lower, tk, lhs_tid, cur_val, rhs)
+		lower_store(lower, addr, new_val, 0)
+
+	case .Stmt_If:
+		if n.d != parser.NO_NODE {
+			lower_stmt(lower, n.d)
+			if lower.failed || lower_block_terminated(lower, lower.current_block) do return
+		}
+		cond := lower_normalize_to_bool(lower, lower_expr_scalar(lower, n.a))
+		if lower.failed do return
+		then_blk := lower_block_new(lower)
+		else_blk := lower_block_new(lower)
+		join_blk := lower_block_new(lower)
+		if n.c != parser.NO_NODE {
+			lower_emit_branch(lower, cond, then_blk, else_blk)
+			lower_seal_block(lower, then_blk)
+			lower_seal_block(lower, else_blk)
+
+			lower.current_block = then_blk
+			lower_stmt(lower, n.b)
+			lower_emit_jump(lower, join_blk)
+
+			lower.current_block = else_blk
+			lower_stmt(lower, n.c)
+			lower_emit_jump(lower, join_blk)
+		} else {
+			lower_emit_branch(lower, cond, then_blk, join_blk)
+			lower_seal_block(lower, then_blk)
+			lower.current_block = then_blk
+			lower_stmt(lower, n.b)
+			lower_emit_jump(lower, join_blk)
+		}
+		lower_seal_block(lower, join_blk)
+		lower.current_block = join_blk
+
+	case .Stmt_For:
+		if n.a != parser.NO_NODE {
+			lower_stmt(lower, n.a)
+			if lower.failed || lower_block_terminated(lower, lower.current_block) do return
+		}
+		header := lower_block_new(lower)
+		body := lower_block_new(lower)
+		post := lower_block_new(lower) if n.c != parser.NO_NODE else header
+		exit := lower_block_new(lower)
+
+		lower_emit_jump(lower, header)
+		lower.current_block = header
+		if n.b != parser.NO_NODE {
+			cond := lower_normalize_to_bool(lower, lower_expr_scalar(lower, n.b))
+			if lower.failed do return
+			lower_emit_branch(lower, cond, body, exit)
+		} else {
+			lower_emit_jump(lower, body)
+		}
+		lower_seal_block(lower, body)
+
+		if lower.loop_depth >= LOWER_MAX_LOOPS { lower.failed = true; return }
+		lower.loops[lower.loop_depth] = Loop_Target{break_block = exit, continue_block = post, is_switch = false}
+		lower.loop_depth += 1
+
+		lower.current_block = body
+		lower_stmt(lower, n.d)
+		lower_emit_jump(lower, post)
+
+		lower.loop_depth -= 1
+
+		if n.c != parser.NO_NODE {
+			lower_seal_block(lower, post)
+			lower.current_block = post
+			lower_stmt(lower, n.c)
+			lower_emit_jump(lower, header)
+		}
+		lower_seal_block(lower, header)
+		lower_seal_block(lower, exit)
+		lower.current_block = exit
+
+	case .Stmt_For_Range:
+		if (n.flags & parser.NODE_FLAG_REVERSE) != 0 || (n.flags & parser.NODE_FLAG_SIMD_FOR) != 0 {
+			lower.failed = true
+			return
+		}
+		inclusive := (n.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0
+		sym := f.node_symbols[node]
+		if sym < checker.LOCAL_SYMBOL_BASE { lower.failed = true; return }
+		lid := sym - checker.LOCAL_SYMBOL_BASE
+		if lid < lower.first_local || lid >= lower.first_local + lower.local_count { lower.failed = true; return }
+		rel := lid - lower.first_local
+		iter_tid := p.locals[lid].type_id
+		iter_ir, ok := ir_type_from_checker(p, iter_tid)
+		if !ok || ir_type_is_float(iter_ir) { lower.failed = true; return }
+		signed := checker.type_is_signed(p, iter_tid)
+
+		start_val := lower_convert(lower, lower_expr_scalar(lower, n.a), f.node_types[n.a], iter_tid)
+		end_val := lower_convert(lower, lower_expr_scalar(lower, n.b), f.node_types[n.b], iter_tid)
+		if lower.failed do return
+		if lower.local_is_slot[rel] {
+			lower_store(lower, lower.local_slots[rel], start_val, 0)
+		} else {
+			lower_write_variable(lower, rel, lower.current_block, start_val)
+		}
+
+		header := lower_block_new(lower)
+		body := lower_block_new(lower)
+		exit := lower_block_new(lower)
+
+		// Dedicated single-preheader jump so LICM & loop vectorization see a clean preheader!
+		lower_emit_jump(lower, header)
+
+		lower.current_block = header
+		cur_i := lower_load(lower, lower.local_slots[rel], iter_ir, 0) if lower.local_is_slot[rel] else lower_read_variable(lower, rel, header)
+		cmp_op := Ir_Op.Less_Equal if inclusive else Ir_Op.Less
+		cond := lower_binary(lower, cmp_op, .Unsigned_8, cur_i, end_val, FLAG_SIGNED if signed else 0)
+		lower_emit_branch(lower, cond, body, exit)
+		lower_seal_block(lower, body)
+
+		// Check if body contains any `continue`: if not, put step directly in body so single-body loop matches vectorizer!
+		has_continue := stmt_contains_continue(f, n.c)
+		step_blk := lower_block_new(lower) if has_continue else body
+
+		if lower.loop_depth >= LOWER_MAX_LOOPS { lower.failed = true; return }
+		lower.loops[lower.loop_depth] = Loop_Target{break_block = exit, continue_block = step_blk, is_switch = false}
+		lower.loop_depth += 1
+
+		lower.current_block = body
+		lower_stmt(lower, n.c)
+
+		lower.loop_depth -= 1
+
+		if has_continue {
+			lower_emit_jump(lower, step_blk)
+			lower_seal_block(lower, step_blk)
+			lower.current_block = step_blk
+		}
+		if !lower_block_terminated(lower, lower.current_block) {
+			cur_step := lower_load(lower, lower.local_slots[rel], iter_ir, 0) if lower.local_is_slot[rel] else lower_read_variable(lower, rel, lower.current_block)
+			one := ir_constant_new(lower.function, iter_ir, 1)
+			next_i := lower_binary(lower, .Add, iter_ir, cur_step, one)
+			if lower.local_is_slot[rel] {
+				lower_store(lower, lower.local_slots[rel], next_i, 0)
+			} else {
+				lower_write_variable(lower, rel, lower.current_block, next_i)
+			}
+			lower_emit_jump(lower, header)
+		}
+		lower_seal_block(lower, header)
+		lower_seal_block(lower, exit)
+		lower.current_block = exit
+
+	case .Stmt_For_In:
+		if (n.flags & parser.NODE_FLAG_REVERSE) != 0 {
+			lower.failed = true
+			return
+		}
+		sym := f.node_symbols[node]
+		if sym < checker.LOCAL_SYMBOL_BASE { lower.failed = true; return }
+		vlid := sym - checker.LOCAL_SYMBOL_BASE
+		ilid := vlid + 1
+		if vlid < lower.first_local || ilid >= lower.first_local + lower.local_count { lower.failed = true; return }
+		vrel := vlid - lower.first_local
+		irel := ilid - lower.first_local
+		vloc := &p.locals[vlid]
+		if vloc.is_ref { lower.failed = true; return }
+		iter_tid := checker.type_unwrap_distinct(p, f.node_types[n.b])
+		iter_info := &p.types[iter_tid]
+		if iter_info.is_soa { lower.failed = true; return }
+
+		base_ptr := NO_VALUE
+		limit_val := NO_VALUE
+		elem_tid := vloc.type_id
+		if iter_info.kind == .Slice {
+			saddr := lower_address(lower, n.b)
+			base_ptr = lower_load(lower, saddr, .Integer_64, 0)
+			limit_val = lower_load(lower, saddr, .Integer_64, 8)
+		} else if iter_info.kind == .Array {
+			if iter_info.index_enum != 0 { lower.failed = true; return }
+			base_ptr = lower_address(lower, n.b)
+			limit_val = ir_constant_new(lower.function, .Integer_64, i64(iter_info.array_length))
+		} else {
+			lower.failed = true
+			return
+		}
+		if lower.failed do return
+		zero := ir_constant_new(lower.function, .Integer_64, 0)
+		if lower.local_is_slot[irel] {
+			lower_store(lower, lower.local_slots[irel], zero, 0)
+		} else {
+			lower_write_variable(lower, irel, lower.current_block, zero)
+		}
+
+		header := lower_block_new(lower)
+		body := lower_block_new(lower)
+		exit := lower_block_new(lower)
+		has_continue := stmt_contains_continue(f, n.c)
+		step_blk := lower_block_new(lower) if has_continue else body
+
+		lower_emit_jump(lower, header)
+		lower.current_block = header
+		cur_i := lower_load(lower, lower.local_slots[irel], .Integer_64, 0) if lower.local_is_slot[irel] else lower_read_variable(lower, irel, header)
+		cond := lower_binary(lower, .Less, .Unsigned_8, cur_i, limit_val, FLAG_SIGNED)
+		lower_emit_branch(lower, cond, body, exit)
+		lower_seal_block(lower, body)
+
+		if lower.loop_depth >= LOWER_MAX_LOOPS { lower.failed = true; return }
+		lower.loops[lower.loop_depth] = Loop_Target{break_block = exit, continue_block = step_blk, is_switch = false}
+		lower.loop_depth += 1
+
+		lower.current_block = body
+		elem_size := i64(p.types[checker.type_unwrap_distinct(p, elem_tid)].size)
+		elem_off := cur_i
+		if elem_size != 1 {
+			sc := ir_constant_new(lower.function, .Integer_64, elem_size)
+			elem_off = lower_binary(lower, .Multiply, .Integer_64, cur_i, sc)
+		}
+		elem_addr := lower_binary(lower, .Add, .Integer_64, base_ptr, elem_off)
+		if lower.local_is_slot[vrel] {
+			cp := lower_emit(lower, .Copy, .Void)
+			lower.function.operand_a[cp] = lower.local_slots[vrel]
+			lower.function.operand_b[cp] = elem_addr
+			lower.function.operand_c[cp] = u32(elem_size)
+		} else {
+			val := lower_load(lower, elem_addr, lower.local_types[vrel], 0)
+			lower_write_variable(lower, vrel, lower.current_block, val)
+		}
+		lower_stmt(lower, n.c)
+		lower.loop_depth -= 1
+
+		if has_continue {
+			lower_emit_jump(lower, step_blk)
+			lower_seal_block(lower, step_blk)
+			lower.current_block = step_blk
+		}
+		if !lower_block_terminated(lower, lower.current_block) {
+			cur_step := lower_load(lower, lower.local_slots[irel], .Integer_64, 0) if lower.local_is_slot[irel] else lower_read_variable(lower, irel, lower.current_block)
+			one := ir_constant_new(lower.function, .Integer_64, 1)
+			next_i := lower_binary(lower, .Add, .Integer_64, cur_step, one)
+			if lower.local_is_slot[irel] {
+				lower_store(lower, lower.local_slots[irel], next_i, 0)
+			} else {
+				lower_write_variable(lower, irel, lower.current_block, next_i)
+			}
+			lower_emit_jump(lower, header)
+		}
+		lower_seal_block(lower, header)
+		lower_seal_block(lower, exit)
+		lower.current_block = exit
+
+	case .Stmt_Switch:
+		if (n.flags & (parser.NODE_FLAG_TYPE_SWITCH | parser.NODE_FLAG_PATTERN_SWITCH)) != 0 {
+			lower.failed = true
+			return
+		}
+		if n.c != parser.NO_NODE {
+			lower_stmt(lower, n.c)
+			if lower.failed || lower_block_terminated(lower, lower.current_block) do return
+		}
+		has_subject := n.a != parser.NO_NODE
+		subj_tid := checker.TYPE_BOOL
+		subj_val := NO_VALUE
+		if has_subject {
+			subj_tid = f.node_types[n.a]
+			if !type_is_scalar(p, subj_tid) { lower.failed = true; return }
+			subj_val = lower_expr_scalar(lower, n.a)
+			if lower.failed do return
+		}
+		exit := lower_block_new(lower)
+		if lower.loop_depth >= LOWER_MAX_LOOPS { lower.failed = true; return }
+		lower.loops[lower.loop_depth] = Loop_Target{break_block = exit, continue_block = NO_VALUE, is_switch = true}
+		lower.loop_depth += 1
+
+		default_case := parser.NO_NODE
+		cur := n.b
+		for cur != parser.NO_NODE && !lower.failed {
+			cn := f.ast.nodes[cur]
+			if cn.a == parser.NO_NODE {
+				default_case = cur
+				cur = cn.next
+				continue
+			}
+			body_blk := lower_block_new(lower)
+			next_case := lower_block_new(lower)
+			// Evaluate case match list (OR of match items).
+			match_node := cn.a
+			for match_node != parser.NO_NODE && !lower.failed {
+				mn := f.ast.nodes[match_node]
+				cond := NO_VALUE
+				if mn.kind == .Switch_Range {
+					if !has_subject { lower.failed = true; return }
+					signed := checker.type_is_signed(p, subj_tid)
+					fl := FLAG_SIGNED if signed else u8(0)
+					lo := lower_convert(lower, lower_expr_scalar(lower, mn.a), f.node_types[mn.a], subj_tid)
+					hi := lower_convert(lower, lower_expr_scalar(lower, mn.b), f.node_types[mn.b], subj_tid)
+					c1 := lower_binary(lower, .Greater_Equal, .Unsigned_8, subj_val, lo, fl)
+					hi_op := Ir_Op.Less_Equal if (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 else Ir_Op.Less
+					c2 := lower_binary(lower, hi_op, .Unsigned_8, subj_val, hi, fl)
+					cond = lower_binary(lower, .Bit_And, .Unsigned_8, c1, c2)
+				} else if has_subject {
+					mv := lower_convert(lower, lower_expr_scalar(lower, match_node), f.node_types[match_node], subj_tid)
+					cond = lower_binary(lower, .Equal, .Unsigned_8, subj_val, mv)
+				} else {
+					cond = lower_normalize_to_bool(lower, lower_expr_scalar(lower, match_node))
+				}
+				if lower.failed do return
+				if mn.next != parser.NO_NODE {
+					more_blk := lower_block_new(lower)
+					lower_emit_branch(lower, cond, body_blk, more_blk)
+					lower_seal_block(lower, more_blk)
+					lower.current_block = more_blk
+				} else {
+					lower_emit_branch(lower, cond, body_blk, next_case)
+				}
+				match_node = mn.next
+			}
+			lower_seal_block(lower, body_blk)
+			lower.current_block = body_blk
+			bs := cn.b
+			for bs != parser.NO_NODE && !lower.failed {
+				if lower_block_terminated(lower, lower.current_block) do break
+				lower_stmt(lower, bs)
+				bs = f.ast.nodes[bs].next
+			}
+			lower_emit_jump(lower, exit)
+			lower_seal_block(lower, next_case)
+			lower.current_block = next_case
+			cur = cn.next
+		}
+		if default_case != parser.NO_NODE && !lower.failed {
+			cn := f.ast.nodes[default_case]
+			bs := cn.b
+			for bs != parser.NO_NODE && !lower.failed {
+				if lower_block_terminated(lower, lower.current_block) do break
+				lower_stmt(lower, bs)
+				bs = f.ast.nodes[bs].next
+			}
+		}
+		lower_emit_jump(lower, exit)
+		lower.loop_depth -= 1
+		lower_seal_block(lower, exit)
+		lower.current_block = exit
+
+	case .Stmt_Break:
+		if n.a != 0 || lower.loop_depth == 0 { lower.failed = true; return }
+		lower_emit_jump(lower, lower.loops[lower.loop_depth - 1].break_block)
+
+	case .Stmt_Continue:
+		if n.a != 0 || lower.loop_depth == 0 { lower.failed = true; return }
+		idx := int(lower.loop_depth) - 1
+		for idx >= 0 && lower.loops[idx].is_switch {
+			idx -= 1
+		}
+		if idx < 0 || lower.loops[idx].continue_block == NO_VALUE { lower.failed = true; return }
+		lower_emit_jump(lower, lower.loops[idx].continue_block)
+
+	case .Stmt_Return:
+		pt := &p.types[lower.proc_type]
+		if n.a == parser.NO_NODE {
+			if pt.return_type != checker.TYPE_VOID { lower.failed = true; return }
+			v := lower_emit(lower, .Return, .Void)
+			lower.function.operand_a[v] = NO_VALUE
+			return
+		}
+		if f.ast.nodes[n.a].next != parser.NO_NODE { lower.failed = true; return }
+		val := lower_expr_scalar(lower, n.a)
+		val = lower_convert(lower, val, f.node_types[n.a], pt.return_type)
+		if lower.failed do return
+		v := lower_emit(lower, .Return, .Void)
+		lower.function.operand_a[v] = val
+
+	case:
+		lower.failed = true
+	}
+}
+
+stmt_contains_continue :: proc(f: ^checker.Source_File, node: u32) -> bool #no_bounds_check {
+	if node == parser.NO_NODE do return false
+	n := f.ast.nodes[node]
+	switch n.kind {
+	case .Stmt_Continue:
+		return true
+	case .Stmt_For, .Stmt_For_Range, .Stmt_For_In:
+		// Inner loop captures its own `continue`.
+		return false
+	case .Stmt_Block:
+		cur := n.a
+		for cur != parser.NO_NODE {
+			if stmt_contains_continue(f, cur) do return true
+			cur = f.ast.nodes[cur].next
+		}
+		return false
+	case .Stmt_If:
+		return stmt_contains_continue(f, n.b) || stmt_contains_continue(f, n.c)
+	case .Stmt_Switch:
+		cur := n.b
+		for cur != parser.NO_NODE {
+			cn := f.ast.nodes[cur]
+			bs := cn.b
+			for bs != parser.NO_NODE {
+				if stmt_contains_continue(f, bs) do return true
+				bs = f.ast.nodes[bs].next
+			}
+			cur = cn.next
+		}
+		return false
+	case .Stmt_When:
+		return stmt_contains_continue(f, n.b) || stmt_contains_continue(f, n.c)
+	case:
+		return false
+	}
+}
+
+// Lowers procedure `symbol_id` to Braun SSA IR. Returns `ok = false` cleanly on any unsupported feature.
+lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_id: u32) -> (function: Ir_Function, ok: bool) #no_bounds_check {
+	if symbol_id == 0 || symbol_id >= program.symbol_count do return Ir_Function{}, false
+	sym := &program.symbols[symbol_id]
+	if sym.kind != .Proc || !sym.checked || sym.is_foreign || sym.is_polymorphic || sym.is_asm || sym.is_expand || sym.is_init do return Ir_Function{}, false
+	if sym.local_count > LOWER_MAX_LOCALS do return Ir_Function{}, false
+
+	f := &program.files[sym.file_index]
+	decl := f.ast.nodes[sym.decl_node]
+	if decl.c == parser.NO_NODE do return Ir_Function{}, false
+
+	pt := &program.types[sym.type_id]
+	if pt.is_c_vararg || pt.return_count > 1 do return Ir_Function{}, false
+	if pt.return_type != checker.TYPE_VOID && !type_is_scalar(program, pt.return_type) do return Ir_Function{}, false
+	// Reject named return variables for now (bare `return` reads them).
+	for ri in u32(0) ..< pt.return_count {
+		if len(program.fields[pt.first_return + ri].name) > 0 do return Ir_Function{}, false
+	}
+	abi := checker.abi_get_descriptor(program, pt.abi_id)
+	if abi.return_kind != .Return do return Ir_Function{}, false
+	if sym.has_push_context do return Ir_Function{}, false
+
+	// Verify all parameter & local types are supported before building IR.
+	for i in u32(0) ..< sym.local_count {
+		loc := &program.locals[sym.first_local + i]
+		if loc.static_symbol != 0 || loc.is_ref do return Ir_Function{}, false
+		if !type_is_supported(program, loc.type_id) do return Ir_Function{}, false
+	}
+
+	function = ir_function_init(arena, symbol_id, sym.type_id, sym.uses_context)
+	lower := Lowerer{
+		arena       = arena,
+		program     = program,
+		file_index  = sym.file_index,
+		symbol_id   = symbol_id,
+		proc_type   = sym.type_id,
+		function    = &function,
+		first_local = sym.first_local,
+		local_count = sym.local_count,
+	}
+
+	// Pre-scan body to detect address-taken and written locals.
+	lower_prescan_node(&lower, decl.c, false, false)
+	if lower.failed do return Ir_Function{}, false
+
+	entry := lower_block_new(&lower)
+	lower.current_block = entry
+	lower_seal_block(&lower, entry)
+
+	// Classify locals and emit Parameter / Slot instructions in entry block.
+	for i in u32(0) ..< sym.local_count {
+		loc := &program.locals[sym.first_local + i]
+		ir_t, is_sc := ir_type_from_checker(program, loc.type_id)
+		lower.local_types[i] = ir_t
+		if !is_sc || lower.local_addr_taken[i] {
+			lower.local_is_slot[i] = true
+			if loc.is_param && !is_sc && !lower.local_written[i] && !lower.local_addr_taken[i] {
+				// Read-only aggregate parameter: reference directly via Parameter(FLAG_PARAM_IN_MEMORY)!
+				param_v := lower_emit(&lower, .Parameter, .Integer_64)
+				function.operand_a[param_v] = loc.param_index
+				function.flags[param_v] = FLAG_PARAM_IN_MEMORY
+				lower.local_slots[i] = param_v
+			} else {
+				tinfo := &program.types[checker.type_unwrap_distinct(program, loc.type_id)]
+				slot := ir_value_new(&function, .Slot, .Integer_64, NO_VALUE)
+				function.operand_a[slot] = tinfo.size
+				function.operand_b[slot] = tinfo.align if tinfo.align > 0 else 8
+				lower.local_slots[i] = slot
+				if loc.is_param {
+					if is_sc {
+						param_v := lower_emit(&lower, .Parameter, ir_t)
+						function.operand_a[param_v] = loc.param_index
+						lower_store(&lower, slot, param_v, 0)
+					} else {
+						param_v := lower_emit(&lower, .Parameter, .Integer_64)
+						function.operand_a[param_v] = loc.param_index
+						function.flags[param_v] = FLAG_PARAM_IN_MEMORY
+						cp := lower_emit(&lower, .Copy, .Void)
+						function.operand_a[cp] = slot
+						function.operand_b[cp] = param_v
+						function.operand_c[cp] = tinfo.size
+					}
+				}
+			}
+		} else {
+			lower.local_is_slot[i] = false
+			if loc.is_param {
+				param_v := lower_emit(&lower, .Parameter, ir_t)
+				function.operand_a[param_v] = loc.param_index
+				lower_write_variable(&lower, i, entry, param_v)
+			}
+		}
+	}
+
+	// Lower body.
+	lower_stmt(&lower, decl.c)
+	if lower.failed do return Ir_Function{}, false
+
+	// Ensure final block terminates cleanly.
+	if !lower_block_terminated(&lower, lower.current_block) {
+		if pt.return_type == checker.TYPE_VOID {
+			ret_v := lower_emit(&lower, .Return, .Void)
+			function.operand_a[ret_v] = NO_VALUE
+		} else {
+			ret_ir, _ := ir_type_from_checker(program, pt.return_type)
+			z := ir_constant_new(&function, ret_ir, 0)
+			ret_v := lower_emit(&lower, .Return, .Void)
+			function.operand_a[ret_v] = z
+		}
+	}
+
+	// Seal any remaining unsealed blocks so no incomplete Phi escapes with `operand_c == NO_VALUE`.
+	for blk in u32(0) ..< function.block_count {
+		lower_seal_block(&lower, blk)
+	}
+	if lower.failed do return Ir_Function{}, false
+
+	ir_resolve_operands(&function)
+	return function, true
+}

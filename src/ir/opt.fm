@@ -1,0 +1,1987 @@
+#module ir
+
+// Release SSA optimizer: SROA, SSA procedure inlining, algebraic & constant
+// folding, CFG cleanup, rotation folding, dominator GVN, SIB address folding,
+// dominator load forwarding, LICM, IV strength reduction, constant hoisting,
+// and DCE.
+
+#import "std:memory"
+#import "../checker"
+
+// Helper: iterates over value operands of instruction `v` (up to 3 direct operands + extra list).
+ir_visit_value_operands :: proc(function: ^Ir_Function, v: u32, out: ^[64]u32) -> u32 #no_bounds_check {
+	info := ir_op_info(function.ops[v])
+	n := u32(0)
+	if info.field_a == .Value && function.operand_a[v] != NO_VALUE && function.operand_a[v] < function.value_count {
+		out[n] = ir_operand(function, function.operand_a[v])
+		n += 1
+	}
+	if info.field_b == .Value && function.operand_b[v] != NO_VALUE && function.operand_b[v] < function.value_count {
+		out[n] = ir_operand(function, function.operand_b[v])
+		n += 1
+	}
+	if info.field_c == .Value && function.operand_c[v] != NO_VALUE && function.operand_c[v] < function.value_count {
+		out[n] = ir_operand(function, function.operand_c[v])
+		n += 1
+	}
+	if info.field_c == .List && function.operand_c[v] != NO_VALUE {
+		list_at := function.operand_c[v]
+		list_len := function.extra.items[list_at]
+		for i in u32(0) ..< list_len {
+			raw := function.extra.items[list_at + 1 + i]
+			if raw != NO_VALUE && raw < function.value_count && n < 64 {
+				out[n] = ir_operand(function, raw)
+				n += 1
+			}
+		}
+	}
+	return n
+}
+
+// Rewrites all occurrences of `old_block` to `new_block` in predecessor lists and terminators.
+opt_replace_block_target :: proc(function: ^Ir_Function, block: u32, old_target: u32, new_target: u32) #no_bounds_check {
+	term := ir_terminator(function, block)
+	if term == NO_VALUE do return
+	if function.ops[term] == .Jump && function.operand_a[term] == old_target {
+		function.operand_a[term] = new_target
+	} else if function.ops[term] == .Branch {
+		if function.operand_b[term] == old_target do function.operand_b[term] = new_target
+		if function.operand_c[term] == old_target do function.operand_c[term] = new_target
+	}
+}
+
+// Removes a predecessor entry at index `pred_index` from `block` and its phis.
+opt_remove_pred_at :: proc(function: ^Ir_Function, block: u32, pred_index: u32) #no_bounds_check {
+	preds := &function.block_predecessors[block]
+	if pred_index >= preds.count do return
+	for i := pred_index; i + 1 < preds.count; i += 1 {
+		preds.items[i] = preds.items[i + 1]
+	}
+	preds.count -= 1
+
+	list := &function.block_instructions[block]
+	for k in u32(0) ..< list.count {
+		v := list.items[k]
+		if function.ops[v] != .Phi do continue
+		plist := function.operand_c[v]
+		if plist == NO_VALUE do continue
+		pcount := function.extra.items[plist]
+		if pred_index >= pcount do continue
+		for i := pred_index; i + 1 < pcount; i += 1 {
+			function.extra.items[plist + 1 + i] = function.extra.items[plist + 2 + i]
+		}
+		function.extra.items[plist] = pcount - 1
+	}
+}
+
+// ============================================================================
+// 1. SROA: Promote non-address-taken Slots (slices, small structs) into SSA
+// ============================================================================
+
+SROA_MAX_FIELDS :: 8
+
+Sroa_Field :: struct {
+	offset: i64,
+	kind:   Ir_Type,
+}
+
+Sroa_Slot_Info :: struct {
+	eligible:    bool,
+	field_count: u32,
+	fields:      [SROA_MAX_FIELDS]Sroa_Field,
+}
+
+// Checks if `value` is `slot` or `slot + const_disp`, returning `(slot_id, disp, ok)`.
+sroa_slot_addr :: proc(function: ^Ir_Function, value_in: u32) -> (slot: u32, disp: i64, ok: bool) #no_bounds_check {
+	v := ir_operand(function, value_in)
+	if v == NO_VALUE || v >= function.value_count do return NO_VALUE, 0, false
+	if function.ops[v] == .Slot do return v, 0, true
+	if function.ops[v] == .Add {
+		a := ir_operand(function, function.operand_a[v])
+		b := ir_operand(function, function.operand_b[v])
+		if a < function.value_count && function.ops[a] == .Slot && ir_is_constant(function, b) {
+			return a, function.constants[b], true
+		}
+		if b < function.value_count && function.ops[b] == .Slot && ir_is_constant(function, a) {
+			return b, function.constants[a], true
+		}
+	}
+	return NO_VALUE, 0, false
+}
+
+sroa_register_field :: proc(info: ^Sroa_Slot_Info, offset: i64, kind: Ir_Type) -> bool #no_bounds_check {
+	sz := i64(ir_type_size(kind))
+	if sz == 0 || offset < 0 do return false
+	for i in u32(0) ..< info.field_count {
+		f := info.fields[i]
+		if f.offset == offset {
+			return f.kind == kind
+		}
+		fsz := i64(ir_type_size(f.kind))
+		if !(offset + sz <= f.offset || f.offset + fsz <= offset) {
+			return false
+		}
+	}
+	if info.field_count >= SROA_MAX_FIELDS do return false
+	info.fields[info.field_count] = Sroa_Field{offset = offset, kind = kind}
+	info.field_count += 1
+	return true
+}
+
+sroa_find_field :: proc(info: ^Sroa_Slot_Info, offset: i64) -> u32 #no_bounds_check {
+	for i in u32(0) ..< info.field_count {
+		if info.fields[i].offset == offset do return i
+	}
+	return NO_VALUE
+}
+
+// Splits small 8-byte / 16-byte `Copy` instructions (such as slices and strings) into
+// explicit 8-byte Load/Store pairs so SROA and load-forwarding eliminate them completely.
+opt_split_small_copies :: proc(function: ^Ir_Function) #no_bounds_check {
+	for blk in u32(0) ..< function.block_count {
+		list := &function.block_instructions[blk]
+		for k := u32(0); k < list.count; {
+			v := list.items[k]
+			if function.ops[v] == .Copy {
+				sz := function.operand_c[v]
+				if sz == 8 || sz == 16 {
+					dst := ir_operand(function, function.operand_a[v])
+					src := ir_operand(function, function.operand_b[v])
+					words := sz / 8
+					pos := k
+					for wi in u32(0) ..< words {
+						off := i64(wi * 8)
+						ld := ir_value_new(function, .Load, .Integer_64, blk)
+						function.operand_a[ld] = src
+						function.constants[ld] = off
+						st := ir_value_new(function, .Store, .Void, blk)
+						function.operand_a[st] = dst
+						function.operand_b[st] = ld
+						function.constants[st] = off
+						ir_insert_before(function, blk, pos, ld)
+						pos += 1
+						ir_insert_before(function, blk, pos, st)
+						pos += 1
+					}
+					function.ops[v] = .Nop
+					function.replacements[v] = NO_VALUE
+					k = pos + 1
+					continue
+				}
+			}
+			k += 1
+		}
+	}
+	ir_nops_remove(function)
+}
+
+sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
+	opt_split_small_copies(function)
+	arena := function.arena
+	vcount := function.value_count
+	if vcount == 0 do return false
+
+	// Collect all Slots.
+	slot_indices_raw, ok1 := memory.arena_allocate_bytes_uninitialized(arena, int(vcount) * 4, 4)
+	if !ok1 do return false
+	slot_map := ([^]u32)(raw_data(slot_indices_raw))
+	slot_ids: [128]u32
+	slot_infos: [128]Sroa_Slot_Info
+	slot_count := u32(0)
+	for v in u32(0) ..< vcount {
+		slot_map[v] = NO_VALUE
+		if function.ops[v] == .Slot && slot_count < 128 {
+			slot_map[v] = slot_count
+			slot_ids[slot_count] = v
+			slot_infos[slot_count] = Sroa_Slot_Info{eligible = true}
+			slot_count += 1
+		}
+	}
+	if slot_count == 0 do return false
+
+	// Analyze every instruction's use of every slot.
+	for block in u32(0) ..< function.block_count {
+		list := &function.block_instructions[block]
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			op := function.ops[v]
+			if op == .Nop || op == .Slot_End do continue
+			if op == .Load {
+				if (function.flags[v] & FLAG_VOLATILE) != 0 || function.operand_c[v] != NO_VALUE {
+					if s, _, sok := sroa_slot_addr(function, function.operand_a[v]); sok && slot_map[s] != NO_VALUE {
+						slot_infos[slot_map[s]].eligible = false
+					}
+					continue
+				}
+				if s, disp, sok := sroa_slot_addr(function, function.operand_a[v]); sok && slot_map[s] != NO_VALUE {
+					si := &slot_infos[slot_map[s]]
+					if !sroa_register_field(si, disp + function.constants[v], function.types[v]) {
+						si.eligible = false
+					}
+					continue
+				}
+			} else if op == .Store {
+				// Value being stored could be a slot address (escapes!)
+				if s, _, sok := sroa_slot_addr(function, function.operand_b[v]); sok && slot_map[s] != NO_VALUE {
+					slot_infos[slot_map[s]].eligible = false
+				}
+				if (function.flags[v] & FLAG_VOLATILE) != 0 || function.operand_c[v] != NO_VALUE {
+					if s, _, sok := sroa_slot_addr(function, function.operand_a[v]); sok && slot_map[s] != NO_VALUE {
+						slot_infos[slot_map[s]].eligible = false
+					}
+					continue
+				}
+				if s, disp, sok := sroa_slot_addr(function, function.operand_a[v]); sok && slot_map[s] != NO_VALUE {
+					si := &slot_infos[slot_map[s]]
+					val_t := function.types[ir_operand(function, function.operand_b[v])]
+					if !sroa_register_field(si, disp + function.constants[v], val_t) {
+						si.eligible = false
+					}
+					continue
+				}
+			} else if op == .Zero {
+				if s, disp, sok := sroa_slot_addr(function, function.operand_a[v]); sok && slot_map[s] != NO_VALUE {
+					if disp == 0 && function.operand_c[v] == function.operand_a[s] {
+						continue
+					}
+					slot_infos[slot_map[s]].eligible = false
+				}
+				continue
+			} else if op == .Add {
+				// `slot + const` is fine if only used by Load/Store (checked by seeing if Add result itself escapes).
+				a := ir_operand(function, function.operand_a[v])
+				b := ir_operand(function, function.operand_b[v])
+				if a < vcount && function.ops[a] == .Slot && ir_is_constant(function, b) do continue
+				if b < vcount && function.ops[b] == .Slot && ir_is_constant(function, a) do continue
+			}
+			// Any other instruction referencing a slot or slot+const disqualifies that slot!
+			ops_buf: [64]u32
+			op_n := ir_visit_value_operands(function, v, &ops_buf)
+			for i in u32(0) ..< op_n {
+				if s, _, sok := sroa_slot_addr(function, ops_buf[i]); sok && slot_map[s] != NO_VALUE {
+					slot_infos[slot_map[s]].eligible = false
+				}
+			}
+		}
+	}
+
+	// Count promotable fields across eligible slots.
+	field_base: [128]u32
+	total_vars := u32(0)
+	for si in u32(0) ..< slot_count {
+		if slot_infos[si].eligible && slot_infos[si].field_count > 0 {
+			field_base[si] = total_vars
+			total_vars += slot_infos[si].field_count
+		} else {
+			slot_infos[si].eligible = false
+			field_base[si] = NO_VALUE
+		}
+	}
+	if total_vars == 0 do return false
+
+	// Promote using Braun SSA over CFG (in RPO order so single-pass with phis on loop headers!).
+	cfg, cfg_ok := ir_cfg_compute(function, arena)
+	if !cfg_ok do return false
+
+	// Allocate per-(block, var) current definition table.
+	blocks := function.block_count
+	defs_raw, ok2 := memory.arena_allocate_bytes_uninitialized(arena, int(blocks * total_vars) * 4, 4)
+	if !ok2 do return false
+	defs := ([^]u32)(raw_data(defs_raw))
+	for i in u32(0) ..< blocks * total_vars {
+		defs[i] = NO_VALUE
+	}
+
+	var_types_raw, ok3 := memory.arena_allocate_bytes_uninitialized(arena, int(total_vars), 1)
+	if !ok3 do return false
+	var_types := ([^]Ir_Type)(raw_data(var_types_raw))
+	for si in u32(0) ..< slot_count {
+		if !slot_infos[si].eligible do continue
+		for fi in u32(0) ..< slot_infos[si].field_count {
+			var_types[field_base[si] + fi] = slot_infos[si].fields[fi].kind
+		}
+	}
+
+	// Place phis at the start of every multi-predecessor reachable block for every promoted var.
+	// Trivial phis will be immediately removed!
+	for r in u32(0) ..< cfg.reachable_count {
+		blk := cfg.order[r]
+		preds := &function.block_predecessors[blk]
+		if preds.count >= 2 {
+			for vi in u32(0) ..< total_vars {
+				phi := ir_value_new(function, .Phi, var_types[vi], blk)
+				plist := ir_list_add(function, preds.count)
+				function.operand_c[phi] = plist
+				ir_insert_before(function, blk, 0, phi)
+				defs[blk * total_vars + vi] = phi
+			}
+		} else if preds.count == 1 {
+			pred := preds.items[0]
+			for vi in u32(0) ..< total_vars {
+				defs[blk * total_vars + vi] = defs[pred * total_vars + vi]
+			}
+		} else {
+			for vi in u32(0) ..< total_vars {
+				defs[blk * total_vars + vi] = ir_constant_new(function, var_types[vi], 0)
+			}
+		}
+
+		// Walk instructions in block `blk` in order, replacing Loads/Stores/Zeros on promoted slots.
+		list := &function.block_instructions[blk]
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			op := function.ops[v]
+			if op == .Load {
+				if s, disp, sok := sroa_slot_addr(function, function.operand_a[v]); sok && s < vcount && slot_map[s] != NO_VALUE {
+					si := slot_map[s]
+					if slot_infos[si].eligible {
+						fi := sroa_find_field(&slot_infos[si], disp + function.constants[v])
+						if fi != NO_VALUE {
+							vi := field_base[si] + fi
+							cur := defs[blk * total_vars + vi]
+							if cur == NO_VALUE do cur = ir_constant_new(function, var_types[vi], 0)
+							ir_replace_with(function, v, cur)
+						}
+					}
+				}
+			} else if op == .Store {
+				if s, disp, sok := sroa_slot_addr(function, function.operand_a[v]); sok && s < vcount && slot_map[s] != NO_VALUE {
+					si := slot_map[s]
+					if slot_infos[si].eligible {
+						fi := sroa_find_field(&slot_infos[si], disp + function.constants[v])
+						if fi != NO_VALUE {
+							vi := field_base[si] + fi
+							defs[blk * total_vars + vi] = ir_operand(function, function.operand_b[v])
+							function.ops[v] = .Nop
+							function.replacements[v] = NO_VALUE
+						}
+					}
+				}
+			} else if op == .Zero {
+				if s, _, sok := sroa_slot_addr(function, function.operand_a[v]); sok && s < vcount && slot_map[s] != NO_VALUE {
+					si := slot_map[s]
+					if slot_infos[si].eligible {
+						for fi in u32(0) ..< slot_infos[si].field_count {
+							vi := field_base[si] + fi
+							defs[blk * total_vars + vi] = ir_constant_new(function, var_types[vi], 0)
+						}
+						function.ops[v] = .Nop
+						function.replacements[v] = NO_VALUE
+					}
+				}
+			}
+		}
+	}
+
+	// Wire up phi operands from each predecessor's outgoing defs.
+	for r in u32(0) ..< cfg.reachable_count {
+		blk := cfg.order[r]
+		preds := &function.block_predecessors[blk]
+		if preds.count < 2 do continue
+		list := &function.block_instructions[blk]
+		// The inserted phis are at the start of `blk` in reverse vi order (because each inserted at pos 0).
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			if function.ops[v] != .Phi || v < vcount do continue
+			// Find which `vi` this phi belongs to (it is `defs` at entry, or match by order).
+			// Wait: we inserted `total_vars` phis at index 0..total_vars-1 in reverse order!
+			// Even cleaner: `phi_index = total_vars - 1 - k` for k < total_vars!
+			if k >= total_vars do break
+			vi := total_vars - 1 - k
+			plist := function.operand_c[v]
+			for pi in u32(0) ..< preds.count {
+				pred := preds.items[pi]
+				val := defs[pred * total_vars + vi]
+				if val == NO_VALUE do val = ir_constant_new(function, var_types[vi], 0)
+				function.extra.items[plist + 1 + pi] = val
+			}
+		}
+	}
+
+	// Remove trivial phis iteratively.
+	changed := true
+	for changed {
+		changed = false
+		for block in u32(0) ..< function.block_count {
+			list := &function.block_instructions[block]
+			for k in u32(0) ..< list.count {
+				v := list.items[k]
+				if function.ops[v] != .Phi do continue
+				plist := function.operand_c[v]
+				if plist == NO_VALUE do continue
+				pcount := function.extra.items[plist]
+				same := NO_VALUE
+				trivial := true
+				for pi in u32(0) ..< pcount {
+					op := ir_operand(function, function.extra.items[plist + 1 + pi])
+					if op == v || op == same do continue
+					if same != NO_VALUE {
+						trivial = false
+						break
+					}
+					same = op
+				}
+				if trivial {
+					if same == NO_VALUE do same = ir_constant_new(function, function.types[v], 0)
+					ir_replace_with(function, v, same)
+					changed = true
+				}
+			}
+		}
+	}
+
+	ir_resolve_operands(function)
+	return true
+}
+
+// ============================================================================
+// 2. Algebraic / Constant Folding, Strength Reduction, CFG Cleanup, DCE
+// ============================================================================
+
+is_power_of_two_u64 :: proc(v: u64) -> (shift: u32, ok: bool) {
+	if v == 0 || (v & (v - 1)) != 0 do return 0, false
+	s := u32(0)
+	cur := v
+	for cur > 1 {
+		cur >>= 1
+		s += 1
+	}
+	return s, true
+}
+
+opt_fold_instructions :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
+	changed := false
+	for block in u32(0) ..< function.block_count {
+		list := &function.block_instructions[block]
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			op := function.ops[v]
+			if op == .Nop || op == .Constant do continue
+			kind := function.types[v]
+			fl := function.flags[v]
+			is_signed := (fl & FLAG_SIGNED) != 0
+
+			if op == .Phi {
+				plist := function.operand_c[v]
+				if plist == NO_VALUE do continue
+				pcount := function.extra.items[plist]
+				same := NO_VALUE
+				trivial := true
+				for pi in u32(0) ..< pcount {
+					arg := ir_operand(function, function.extra.items[plist + 1 + pi])
+					if arg == v || arg == same do continue
+					if same != NO_VALUE {
+						trivial = false
+						break
+					}
+					same = arg
+				}
+				if trivial {
+					if same == NO_VALUE do same = ir_constant_new(function, kind, 0)
+					ir_replace_with(function, v, same)
+					changed = true
+				}
+				continue
+			}
+
+			if op == .Branch {
+				cond := ir_operand(function, function.operand_a[v])
+				t_blk := function.operand_b[v]
+				f_blk := function.operand_c[v]
+				if t_blk == f_blk {
+					function.ops[v] = .Jump
+					function.operand_a[v] = t_blk
+					function.operand_b[v] = NO_VALUE
+					function.operand_c[v] = NO_VALUE
+					changed = true
+				} else if ir_is_constant(function, cond) {
+					taken := t_blk if function.constants[cond] != 0 else f_blk
+					dead := f_blk if function.constants[cond] != 0 else t_blk
+					function.ops[v] = .Jump
+					function.operand_a[v] = taken
+					function.operand_b[v] = NO_VALUE
+					function.operand_c[v] = NO_VALUE
+					preds := &function.block_predecessors[dead]
+					for pi in u32(0) ..< preds.count {
+						if preds.items[pi] == block {
+							opt_remove_pred_at(function, dead, pi)
+							break
+						}
+					}
+					changed = true
+				}
+				continue
+			}
+
+			if op == .Select {
+				cond := ir_operand(function, function.operand_a[v])
+				t_val := ir_operand(function, function.operand_b[v])
+				f_val := ir_operand(function, function.operand_c[v])
+				if t_val == f_val {
+					ir_replace_with(function, v, t_val)
+					changed = true
+				} else if ir_is_constant(function, cond) {
+					ir_replace_with(function, v, t_val if function.constants[cond] != 0 else f_val)
+					changed = true
+				}
+				continue
+			}
+
+			if op == .Convert {
+				src := ir_operand(function, function.operand_a[v])
+				src_t := function.types[src]
+				if src_t == kind {
+					ir_replace_with(function, v, src)
+					changed = true
+					continue
+				}
+				if ir_is_constant(function, src) && !ir_type_is_float(src_t) && !ir_type_is_float(kind) {
+					c := ir_constant_new(function, kind, ir_canonical(kind, function.constants[src]))
+					ir_replace_with(function, v, c)
+					changed = true
+					continue
+				}
+				continue
+			}
+
+			if op == .Negate {
+				src := ir_operand(function, function.operand_a[v])
+				if ir_is_constant(function, src) && !ir_type_is_float(kind) {
+					c := ir_constant_new(function, kind, ir_canonical(kind, -function.constants[src]))
+					ir_replace_with(function, v, c)
+					changed = true
+				}
+				continue
+			}
+
+			if op == .Bit_Not {
+				src := ir_operand(function, function.operand_a[v])
+				if ir_is_constant(function, src) {
+					c := ir_constant_new(function, kind, ir_canonical(kind, ~function.constants[src]))
+					ir_replace_with(function, v, c)
+					changed = true
+				} else if function.ops[src] == .Bit_Not && function.types[src] == kind {
+					ir_replace_with(function, v, ir_operand(function, function.operand_a[src]))
+					changed = true
+				}
+				continue
+			}
+
+			// Binary ops.
+			info := ir_op_info(op)
+			if info.field_a == .Value && info.field_b == .Value && info.field_c != .Value && info.field_c != .List && op != .Store && op != .Vector_Store && op != .Vector_Value && op != .Vector_Pair && op != .Bounds && op != .Copy && op != .Fill_Zero {
+				a := ir_operand(function, function.operand_a[v])
+				b := ir_operand(function, function.operand_b[v])
+
+				// Canonicalize commutative ops: put constant on the right.
+				if (info.flags & IR_OP_COMMUTATIVE) != 0 && ir_is_constant(function, a) && !ir_is_constant(function, b) {
+					function.operand_a[v] = b
+					function.operand_b[v] = a
+					tmp := a
+					a = b
+					b = tmp
+					changed = true
+				}
+
+				// Constant folding.
+				if ir_is_constant(function, a) && ir_is_constant(function, b) {
+					width := ir_type_bits(kind)
+					if op == .Shift_Left || op == .Shift_Right do width = function.operand_c[v]
+					folded, ok := ir_fold_binary(op, kind if !ir_type_is_float(function.types[a]) else function.types[a], width, is_signed, function.constants[a], function.constants[b])
+					if ok {
+						c := ir_constant_new(function, kind, ir_canonical(kind, folded))
+						ir_replace_with(function, v, c)
+						changed = true
+						continue
+					}
+				}
+
+				if ir_type_is_float(kind) do continue
+
+				b_const := ir_is_constant(function, b)
+				b_val := function.constants[b] if b_const else i64(0)
+
+				switch op {
+				case .Add:
+					if b_const && b_val == 0 {
+						ir_replace_with(function, v, a)
+						changed = true
+					} else if b_const && function.ops[a] == .Add {
+						aa := ir_operand(function, function.operand_a[a])
+						ab := ir_operand(function, function.operand_b[a])
+						if ir_is_constant(function, ab) {
+							sum_c := ir_constant_new(function, kind, ir_canonical(kind, i64(u64(function.constants[ab]) + u64(b_val))))
+							function.operand_a[v] = aa
+							function.operand_b[v] = sum_c
+							changed = true
+						}
+					}
+				case .Subtract:
+					if b_const && b_val == 0 {
+						ir_replace_with(function, v, a)
+						changed = true
+					} else if a == b {
+						ir_replace_with(function, v, ir_constant_new(function, kind, 0))
+						changed = true
+					} else if b_const {
+						// Turn `x - C` into `x + (-C)` for uniform address folding & reassociation!
+						neg_c := ir_constant_new(function, kind, ir_canonical(kind, -b_val))
+						function.ops[v] = .Add
+						function.operand_b[v] = neg_c
+						changed = true
+					}
+				case .Multiply:
+					if b_const && b_val == 0 {
+						ir_replace_with(function, v, ir_constant_new(function, kind, 0))
+						changed = true
+					} else if b_const && b_val == 1 {
+						ir_replace_with(function, v, a)
+						changed = true
+					} else if b_const && b_val > 1 {
+						if sh, ok := is_power_of_two_u64(u64(b_val)); ok {
+							// Materialize constant before mutating `operand_b` so slice growth cannot stale the LHS!
+							sh_c := ir_constant_new(function, .Integer_64, i64(sh))
+							function.ops[v] = .Shift_Left
+							function.operand_b[v] = sh_c
+							function.operand_c[v] = ir_type_bits(kind)
+							function.flags[v] = FLAG_SHIFT_IN_RANGE
+							changed = true
+						}
+					}
+				case .Divide:
+					if b_const && b_val == 1 {
+						ir_replace_with(function, v, a)
+						changed = true
+					} else if !is_signed && b_const && b_val > 1 {
+						if sh, ok := is_power_of_two_u64(u64(b_val)); ok {
+							sh_c := ir_constant_new(function, .Integer_64, i64(sh))
+							function.ops[v] = .Shift_Right
+							function.operand_b[v] = sh_c
+							function.operand_c[v] = ir_type_bits(kind)
+							function.flags[v] = FLAG_SHIFT_IN_RANGE
+							changed = true
+						}
+					}
+				case .Remainder:
+					if b_const && b_val == 1 {
+						ir_replace_with(function, v, ir_constant_new(function, kind, 0))
+						changed = true
+					} else if !is_signed && b_const && b_val > 1 {
+						if _, ok := is_power_of_two_u64(u64(b_val)); ok {
+							mask_c := ir_constant_new(function, kind, b_val - 1)
+							function.ops[v] = .Bit_And
+							function.operand_b[v] = mask_c
+							function.flags[v] = 0
+							changed = true
+						}
+					}
+				case .Bit_And:
+					if b_const && b_val == 0 {
+						ir_replace_with(function, v, ir_constant_new(function, kind, 0))
+						changed = true
+					} else if a == b {
+						ir_replace_with(function, v, a)
+						changed = true
+					}
+				case .Bit_Or:
+					if b_const && b_val == 0 {
+						ir_replace_with(function, v, a)
+						changed = true
+					} else if a == b {
+						ir_replace_with(function, v, a)
+						changed = true
+					}
+				case .Bit_Xor:
+					if b_const && b_val == 0 {
+						ir_replace_with(function, v, a)
+						changed = true
+					} else if a == b {
+						ir_replace_with(function, v, ir_constant_new(function, kind, 0))
+						changed = true
+					}
+				case .Shift_Left, .Shift_Right:
+					if b_const && b_val == 0 {
+						ir_replace_with(function, v, a)
+						changed = true
+					} else if b_const && u64(b_val) < u64(function.operand_c[v]) {
+						function.flags[v] |= FLAG_SHIFT_IN_RANGE
+					}
+				case .Equal:
+					if a == b && !ir_type_is_float(function.types[a]) {
+						ir_replace_with(function, v, ir_constant_new(function, .Unsigned_8, 1))
+						changed = true
+					} else if b_const && b_val == 0 && a < function.value_count && function.ops[a] == .Remainder {
+						// `(x % 2) == 0` <-> `(x & 1) == 0` for both signed and unsigned integers!
+						rem_b := ir_operand(function, function.operand_b[a])
+						if ir_is_constant(function, rem_b) && function.constants[rem_b] == 2 {
+							rem_a := ir_operand(function, function.operand_a[a])
+							one_c := ir_constant_new(function, function.types[a], 1)
+							mask_v := ir_value_new(function, .Bit_And, function.types[a], block)
+							function.operand_a[mask_v] = rem_a
+							function.operand_b[mask_v] = one_c
+							ir_insert_before(function, block, k, mask_v)
+							function.operand_a[v] = mask_v
+							changed = true
+						}
+					}
+				case .Not_Equal:
+					if a == b && !ir_type_is_float(function.types[a]) {
+						ir_replace_with(function, v, ir_constant_new(function, .Unsigned_8, 0))
+						changed = true
+					} else if b_const && b_val == 0 && a < function.value_count && function.ops[a] == .Remainder {
+						rem_b := ir_operand(function, function.operand_b[a])
+						if ir_is_constant(function, rem_b) && function.constants[rem_b] == 2 {
+							rem_a := ir_operand(function, function.operand_a[a])
+							one_c := ir_constant_new(function, function.types[a], 1)
+							mask_v := ir_value_new(function, .Bit_And, function.types[a], block)
+							function.operand_a[mask_v] = rem_a
+							function.operand_b[mask_v] = one_c
+							ir_insert_before(function, block, k, mask_v)
+							function.operand_a[v] = mask_v
+							changed = true
+						}
+					}
+				case:
+				}
+			}
+		}
+	}
+	return changed
+}
+
+// Removes unreachable blocks, merges linear blocks, and threads jump-only blocks.
+opt_cfg_cleanup :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
+	changed := false
+	arena := function.arena
+	blocks := function.block_count
+	if blocks <= 1 do return false
+
+	// 1. Mark reachable blocks via DFS from block 0.
+	raw_reach, ok := memory.arena_allocate_bytes(arena, int(blocks), 1)
+	raw_stack, ok2 := memory.arena_allocate_bytes_uninitialized(arena, int(blocks) * 4, 4)
+	if !ok || !ok2 do return false
+	reach := raw_data(raw_reach)
+	stack := ([^]u32)(raw_data(raw_stack))
+	top := u32(1)
+	reach[0] = 1
+	stack[0] = 0
+	for top > 0 {
+		top -= 1
+		b := stack[top]
+		s0, s1, sc := ir_successors(function, b)
+		if sc >= 1 && s0 < blocks && reach[s0] == 0 {
+			reach[s0] = 1
+			stack[top] = s0
+			top += 1
+		}
+		if sc >= 2 && s1 < blocks && reach[s1] == 0 {
+			reach[s1] = 1
+			stack[top] = s1
+			top += 1
+		}
+	}
+	for b in u32(0) ..< blocks {
+		if reach[b] == 0 {
+			if function.block_instructions[b].count > 0 {
+				// Remove `b` from all successors' predecessor lists.
+				s0, s1, sc := ir_successors(function, b)
+				if sc >= 1 && s0 < blocks && reach[s0] != 0 {
+					preds := &function.block_predecessors[s0]
+					for pi := int(preds.count) - 1; pi >= 0; pi -= 1 {
+						if preds.items[pi] == b do opt_remove_pred_at(function, s0, u32(pi))
+					}
+				}
+				if sc >= 2 && s1 < blocks && reach[s1] != 0 {
+					preds := &function.block_predecessors[s1]
+					for pi := int(preds.count) - 1; pi >= 0; pi -= 1 {
+						if preds.items[pi] == b do opt_remove_pred_at(function, s1, u32(pi))
+					}
+				}
+				function.block_instructions[b].count = 0
+				function.block_predecessors[b].count = 0
+				changed = true
+			}
+		}
+	}
+
+	// 2. Merge block A -> B when A ends with Jump(B), B != 0, B != A, and B has only predecessor A.
+	for a in u32(0) ..< blocks {
+		if reach[a] == 0 do continue
+		term := ir_terminator(function, a)
+		if term == NO_VALUE || function.ops[term] != .Jump do continue
+		b := function.operand_a[term]
+		if b == 0 || b == a || b >= blocks || reach[b] == 0 do continue
+		if function.block_predecessors[b].count != 1 do continue
+		if function.block_predecessors[b].items[0] != a do continue
+
+		// Remove the Jump in A, resolve any 1-pred phis in B, append B's instructions to A.
+		function.ops[term] = .Nop
+		function.replacements[term] = NO_VALUE
+		function.block_instructions[a].count -= 1
+
+		blist := &function.block_instructions[b]
+		for k in u32(0) ..< blist.count {
+			v := blist.items[k]
+			if function.ops[v] == .Nop do continue
+			if function.ops[v] == .Phi {
+				plist := function.operand_c[v]
+				if plist != NO_VALUE && function.extra.items[plist] == 1 {
+					ir_replace_with(function, v, ir_operand(function, function.extra.items[plist + 1]))
+					continue
+				}
+			}
+			ir_block_append(function, a, v)
+		}
+		// Redirect B's successors' predecessor pointers from B to A.
+		s0, s1, sc := ir_successors(function, a)
+		if sc >= 1 && s0 < blocks {
+			preds := &function.block_predecessors[s0]
+			for pi in u32(0) ..< preds.count {
+				if preds.items[pi] == b do preds.items[pi] = a
+			}
+		}
+		if sc >= 2 && s1 < blocks {
+			preds := &function.block_predecessors[s1]
+			for pi in u32(0) ..< preds.count {
+				if preds.items[pi] == b do preds.items[pi] = a
+			}
+		}
+		blist.count = 0
+		function.block_predecessors[b].count = 0
+		reach[b] = 0
+		changed = true
+	}
+
+	return changed
+}
+
+// If-conversion: turns simple pure diamond `Branch(c, T, F)` -> `Jump(J)` with phi in `J` into `Select` / `Float_Min` / `Float_Max`.
+opt_if_convert :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
+	changed := false
+	for blk in u32(0) ..< function.block_count {
+		term := ir_terminator(function, blk)
+		if term == NO_VALUE || function.ops[term] != .Branch do continue
+		cond := ir_operand(function, function.operand_a[term])
+		t_blk := function.operand_b[term]
+		f_blk := function.operand_c[term]
+		if t_blk == f_blk || t_blk == blk || f_blk == blk do continue
+
+		// Case A: full diamond (T and F each have 1 pred = blk, and both jump to same J).
+		if function.block_predecessors[t_blk].count == 1 && function.block_predecessors[f_blk].count == 1 {
+			t_term := ir_terminator(function, t_blk)
+			f_term := ir_terminator(function, f_blk)
+			if t_term != NO_VALUE && f_term != NO_VALUE && function.ops[t_term] == .Jump && function.ops[f_term] == .Jump {
+				join := function.operand_a[t_term]
+				if join == function.operand_a[f_term] && function.block_predecessors[join].count == 2 {
+					t_list := &function.block_instructions[t_blk]
+					f_list := &function.block_instructions[f_blk]
+					if t_list.count <= 4 && f_list.count <= 4 {
+						pure := true
+						for k in u32(0) ..< t_list.count - 1 {
+							v := t_list.items[k]
+							if ir_has_effect(function, v) || function.ops[v] == .Load || function.ops[v] == .Phi {
+								pure = false
+								break
+							}
+						}
+						for k in u32(0) ..< f_list.count - 1 {
+							v := f_list.items[k]
+							if ir_has_effect(function, v) || function.ops[v] == .Load || function.ops[v] == .Phi {
+								pure = false
+								break
+							}
+						}
+						if pure {
+							// Hoist pure instructions from T and F into `blk` before `term`, replace phis in `join` with `Select`.
+							ins_pos := function.block_instructions[blk].count - 1
+							for k in u32(0) ..< t_list.count - 1 {
+								ir_insert_before(function, blk, ins_pos, t_list.items[k])
+								ins_pos += 1
+							}
+							for k in u32(0) ..< f_list.count - 1 {
+								ir_insert_before(function, blk, ins_pos, f_list.items[k])
+								ins_pos += 1
+							}
+							t_first := function.block_predecessors[join].items[0] == t_blk
+							j_list := &function.block_instructions[join]
+							for k in u32(0) ..< j_list.count {
+								v := j_list.items[k]
+								if function.ops[v] != .Phi do continue
+								plist := function.operand_c[v]
+								v0 := ir_operand(function, function.extra.items[plist + 1])
+								v1 := ir_operand(function, function.extra.items[plist + 2])
+								tv := v0 if t_first else v1
+								fv := v1 if t_first else v0
+								sel := ir_value_new(function, .Select, function.types[v], blk)
+								function.operand_a[sel] = cond
+								function.operand_b[sel] = tv
+								function.operand_c[sel] = fv
+								ir_insert_before(function, blk, ins_pos, sel)
+								ins_pos += 1
+								ir_replace_with(function, v, sel)
+							}
+							function.ops[term] = .Jump
+							function.operand_a[term] = join
+							function.operand_b[term] = NO_VALUE
+							function.operand_c[term] = NO_VALUE
+							t_list.count = 0
+							f_list.count = 0
+							function.block_predecessors[t_blk].count = 0
+							function.block_predecessors[f_blk].count = 0
+							function.block_predecessors[join].count = 1
+							function.block_predecessors[join].items[0] = blk
+							changed = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return changed
+}
+
+// Dead code elimination for pure unused instructions.
+opt_dead_remove :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
+	vcount := function.value_count
+	if vcount == 0 do return false
+	raw_uses, ok := memory.arena_allocate_bytes(function.arena, int(vcount) * 4, 4)
+	if !ok do return false
+	uses := ([^]u32)(raw_data(raw_uses))
+
+	for block in u32(0) ..< function.block_count {
+		list := &function.block_instructions[block]
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			if function.ops[v] == .Nop do continue
+			ops_buf: [64]u32
+			op_n := ir_visit_value_operands(function, v, &ops_buf)
+			for i in u32(0) ..< op_n {
+				if ops_buf[i] < vcount do uses[ops_buf[i]] += 1
+			}
+		}
+	}
+
+	changed := false
+	for block in u32(0) ..< function.block_count {
+		list := &function.block_instructions[block]
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			op := function.ops[v]
+			if op == .Nop || op == .Constant || op == .Slot || op == .Global_Address || op == .Rodata_Address || op == .Procedure_Address do continue
+			if ir_has_effect(function, v) do continue
+			if uses[v] == 0 {
+				function.ops[v] = .Nop
+				function.replacements[v] = NO_VALUE
+				changed = true
+			}
+		}
+	}
+	if changed do ir_nops_remove(function)
+	return changed
+}
+
+opt_fold_and_cfg :: proc(function: ^Ir_Function, allow_if_convert: bool) {
+	for _ in 0 ..< 6 {
+		c1 := opt_fold_instructions(function)
+		c2 := opt_cfg_cleanup(function)
+		c3 := opt_if_convert(function) if allow_if_convert else false
+		ir_resolve_operands(function)
+		c4 := opt_dead_remove(function)
+		if !c1 && !c2 && !c3 && !c4 do break
+	}
+}
+
+// ============================================================================
+// 3. SSA Procedure Inlining (for small leaf / hot helpers like sha256::rotate)
+// ============================================================================
+
+INLINE_MAX_CALLEE_INSTS :: 64
+INLINE_MAX_CALLER_INSTS :: 2048
+
+opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program) -> bool #no_bounds_check {
+	any_inlined := false
+	for _ in 0 ..< 4 {
+		if function.value_count >= INLINE_MAX_CALLER_INSTS do break
+		round_inlined := false
+		for blk := u32(0); blk < function.block_count; blk += 1 {
+			if function.value_count >= INLINE_MAX_CALLER_INSTS do break
+			for k := u32(0); k < function.block_instructions[blk].count; k += 1 {
+				v := function.block_instructions[blk].items[k]
+				if function.ops[v] != .Call do continue
+				callee_sym := function.operand_a[v]
+				if callee_sym == function.symbol_id do continue // never inline self-recursion
+				if callee_sym == 0 || callee_sym >= program.symbol_count do continue
+				cs := &program.symbols[callee_sym]
+				if cs.kind != .Proc || cs.is_foreign || cs.is_polymorphic || cs.is_asm do continue
+				cdecl := program.files[cs.file_index].ast.nodes[cs.decl_node]
+				if (cdecl.flags & 0x2000000) != 0 do continue // NODE_FLAG_FORCE_NO_INLINE
+
+				// Lower callee into scratch IR and check size.
+				callee_ir, lok := lower_procedure(function.arena, program, callee_sym)
+				if !lok do continue
+				_ = sroa_promote(&callee_ir)
+				opt_fold_and_cfg(&callee_ir, false)
+
+				// Count non-nop instructions in callee.
+				inst_count := u32(0)
+				has_call := false
+				for cb in u32(0) ..< callee_ir.block_count {
+					cl := &callee_ir.block_instructions[cb]
+					for ci in u32(0) ..< cl.count {
+						cv := cl.items[ci]
+						if callee_ir.ops[cv] != .Nop {
+							inst_count += 1
+							if callee_ir.ops[cv] == .Call do has_call = true
+						}
+					}
+				}
+				limit := u32(INLINE_MAX_CALLEE_INSTS) if !has_call else u32(32)
+				if inst_count == 0 || inst_count > limit do continue
+				if function.value_count + callee_ir.value_count > INLINE_MAX_CALLER_INSTS do continue
+
+				// Inline `callee_ir` at `(blk, k)`!
+				// Capture original successors BEFORE splitting `blk`.
+				orig_succ0, orig_succ1, orig_sc := ir_successors(function, blk)
+				cont_blk := ir_block_add(function)
+				// Reload `blk` list AFTER `ir_block_add` (which may reallocate `block_instructions`)!
+				orig_count := function.block_instructions[blk].count
+				for tail := k + 1; tail < orig_count; tail += 1 {
+					ir_block_append(function, cont_blk, function.block_instructions[blk].items[tail])
+				}
+				function.block_instructions[blk].count = k // remove Call and everything after it from `blk`
+				// Redirect `orig_succ`'s predecessor entry from `blk` to `cont_blk`.
+				if orig_sc >= 1 && orig_succ0 < function.block_count {
+					preds := &function.block_predecessors[orig_succ0]
+					for pi in u32(0) ..< preds.count {
+						if preds.items[pi] == blk do preds.items[pi] = cont_blk
+					}
+				}
+				if orig_sc >= 2 && orig_succ1 < function.block_count {
+					preds := &function.block_predecessors[orig_succ1]
+					for pi in u32(0) ..< preds.count {
+						if preds.items[pi] == blk do preds.items[pi] = cont_blk
+					}
+				}
+
+				// Map callee blocks -> caller blocks.
+				raw_bmap, ok1 := memory.arena_allocate_bytes_uninitialized(function.arena, int(callee_ir.block_count) * 4, 4)
+				raw_vmap, ok2 := memory.arena_allocate_bytes_uninitialized(function.arena, int(callee_ir.value_count) * 4, 4)
+				if !ok1 || !ok2 do break
+				bmap := ([^]u32)(raw_data(raw_bmap))
+				vmap := ([^]u32)(raw_data(raw_vmap))
+				for cb in u32(0) ..< callee_ir.block_count {
+					bmap[cb] = ir_block_add(function)
+				}
+				// Copy string literals if any.
+				str_base := function.string_count
+				for si in u32(0) ..< callee_ir.string_count {
+					_ = ir_string_add(function, callee_ir.strings[si].text)
+				}
+
+				// Map callee values -> new values (constants/slots/globals/params mapped upfront).
+				arg_list := function.operand_c[v]
+				arg_count := function.extra.items[arg_list]
+				for cv in u32(0) ..< callee_ir.value_count {
+					cop := callee_ir.ops[cv]
+					ctype := callee_ir.types[cv]
+					if cop == .Nop {
+						vmap[cv] = NO_VALUE
+					} else if cop == .Constant {
+						vmap[cv] = ir_constant_new(function, ctype, callee_ir.constants[cv])
+					} else if cop == .Slot {
+						nv := ir_value_new(function, .Slot, ctype, NO_VALUE)
+						function.operand_a[nv] = callee_ir.operand_a[cv]
+						function.operand_b[nv] = callee_ir.operand_b[cv]
+						vmap[cv] = nv
+					} else if cop == .Global_Address || cop == .Procedure_Address {
+						nv := ir_value_new(function, cop, ctype, NO_VALUE)
+						function.operand_a[nv] = callee_ir.operand_a[cv]
+						vmap[cv] = nv
+					} else if cop == .Rodata_Address {
+						nv := ir_value_new(function, .Rodata_Address, ctype, NO_VALUE)
+						// Find exact string index in caller.
+						sidx := callee_ir.operand_a[cv]
+						if sidx < callee_ir.string_count {
+							function.operand_a[nv] = ir_string_add(function, callee_ir.strings[sidx].text)
+						} else {
+							function.operand_a[nv] = str_base
+						}
+						vmap[cv] = nv
+					} else if cop == .Parameter {
+						pidx := callee_ir.operand_a[cv]
+						if pidx < arg_count {
+							vmap[cv] = ir_operand(function, function.extra.items[arg_list + 1 + pidx])
+						} else {
+							vmap[cv] = ir_constant_new(function, ctype, 0)
+						}
+					} else if cop == .Return {
+						vmap[cv] = NO_VALUE
+					} else {
+						dst_blk := bmap[callee_ir.blocks[cv]] if callee_ir.blocks[cv] < callee_ir.block_count else bmap[0]
+						nv := ir_value_new(function, cop, ctype, dst_blk)
+						function.flags[nv] = callee_ir.flags[cv]
+						function.constants[nv] = callee_ir.constants[cv]
+						vmap[cv] = nv
+					}
+				}
+
+				// Jump from `blk` into `bmap[0]`.
+				j_in := ir_value_new(function, .Jump, .Void, blk)
+				function.operand_a[j_in] = bmap[0]
+				ir_block_append(function, blk, j_in)
+				u32_list_push(function.arena, &function.block_predecessors[bmap[0]], blk)
+
+				// Copy block predecessors for callee internal blocks.
+				for cb in u32(0) ..< callee_ir.block_count {
+					cpreds := &callee_ir.block_predecessors[cb]
+					for pi in u32(0) ..< cpreds.count {
+						u32_list_push(function.arena, &function.block_predecessors[bmap[cb]], bmap[cpreds.items[pi]])
+					}
+				}
+
+				// Populate operands and append instructions to mapped blocks; collect returns for `cont_blk`.
+				ret_vals: [16]u32
+				ret_count := u32(0)
+				for cb in u32(0) ..< callee_ir.block_count {
+					dst_blk := bmap[cb]
+					clist := &callee_ir.block_instructions[cb]
+					for ci in u32(0) ..< clist.count {
+						cv := clist.items[ci]
+						cop := callee_ir.ops[cv]
+						if cop == .Nop || cop == .Parameter do continue
+						if cop == .Return {
+							if callee_ir.operand_a[cv] != NO_VALUE && ret_count < 16 {
+								rv := callee_ir.operand_a[cv]
+								ret_vals[ret_count] = vmap[rv] if rv < callee_ir.value_count else NO_VALUE
+								ret_count += 1
+							}
+							j_out := ir_value_new(function, .Jump, .Void, dst_blk)
+							function.operand_a[j_out] = cont_blk
+							ir_block_append(function, dst_blk, j_out)
+							u32_list_push(function.arena, &function.block_predecessors[cont_blk], dst_blk)
+							continue
+						}
+						nv := vmap[cv]
+						info := ir_op_info(cop)
+						if info.field_a == .Value && callee_ir.operand_a[cv] != NO_VALUE {
+							function.operand_a[nv] = vmap[callee_ir.operand_a[cv]]
+						} else if info.field_a == .Block {
+							function.operand_a[nv] = bmap[callee_ir.operand_a[cv]]
+						} else if info.field_a == .Imm {
+							function.operand_a[nv] = callee_ir.operand_a[cv]
+						}
+						if info.field_b == .Value && callee_ir.operand_b[cv] != NO_VALUE {
+							function.operand_b[nv] = vmap[callee_ir.operand_b[cv]]
+						} else if info.field_b == .Block {
+							function.operand_b[nv] = bmap[callee_ir.operand_b[cv]]
+						} else if info.field_b == .Imm {
+							function.operand_b[nv] = callee_ir.operand_b[cv]
+						}
+						if info.field_c == .Value && callee_ir.operand_c[cv] != NO_VALUE {
+							function.operand_c[nv] = vmap[callee_ir.operand_c[cv]]
+						} else if info.field_c == .Block {
+							function.operand_c[nv] = bmap[callee_ir.operand_c[cv]]
+						} else if info.field_c == .Imm {
+							function.operand_c[nv] = callee_ir.operand_c[cv]
+						} else if info.field_c == .List && callee_ir.operand_c[cv] != NO_VALUE {
+							old_list := callee_ir.operand_c[cv]
+							old_len := callee_ir.extra.items[old_list]
+							new_list := ir_list_add(function, old_len)
+							for li in u32(0) ..< old_len {
+								item := callee_ir.extra.items[old_list + 1 + li]
+								function.extra.items[new_list + 1 + li] = vmap[item] if item != NO_VALUE else NO_VALUE
+							}
+							function.operand_c[nv] = new_list
+						}
+						ir_block_append(function, dst_blk, nv)
+					}
+				}
+
+				// Replace Call `v` with the returned value (or phi of returns in `cont_blk`).
+				if function.types[v] != .Void {
+					if ret_count == 1 {
+						ir_replace_with(function, v, ret_vals[0])
+					} else if ret_count > 1 && ret_count == function.block_predecessors[cont_blk].count {
+						rphi := ir_value_new(function, .Phi, function.types[v], cont_blk)
+						rlist := ir_list_add(function, ret_count)
+						for ri in u32(0) ..< ret_count {
+							function.extra.items[rlist + 1 + ri] = ret_vals[ri]
+						}
+						function.operand_c[rphi] = rlist
+						ir_insert_before(function, cont_blk, 0, rphi)
+						ir_replace_with(function, v, rphi)
+					} else {
+						ir_replace_with(function, v, ir_constant_new(function, function.types[v], 0))
+					}
+				} else {
+					function.ops[v] = .Nop
+					function.replacements[v] = NO_VALUE
+				}
+
+				ir_resolve_operands(function)
+				round_inlined = true
+				any_inlined = true
+				break // restart block scan cleanly after splitting `blk`
+			}
+		}
+		if !round_inlined do break
+		_ = sroa_promote(function)
+		opt_fold_and_cfg(function, false)
+	}
+	return any_inlined
+}
+
+// ============================================================================
+// 4. Rotation Folding: `(x >> c) | (x << (W - c))` -> `Ir_Op.Rotate`
+// ============================================================================
+
+opt_rotations_fold :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
+	changed := false
+	for blk in u32(0) ..< function.block_count {
+		list := &function.block_instructions[blk]
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			op := function.ops[v]
+			if op != .Bit_Or && op != .Bit_Xor do continue
+			kind := function.types[v]
+			if kind != .Unsigned_32 && kind != .Integer_64 do continue
+			width := ir_type_bits(kind)
+			a := ir_operand(function, function.operand_a[v])
+			b := ir_operand(function, function.operand_b[v])
+			if a >= function.value_count || b >= function.value_count do continue
+			aop := function.ops[a]
+			bop := function.ops[b]
+			shr := NO_VALUE
+			shl := NO_VALUE
+			if aop == .Shift_Right && bop == .Shift_Left {
+				shr = a
+				shl = b
+			} else if aop == .Shift_Left && bop == .Shift_Right {
+				shl = a
+				shr = b
+			} else {
+				continue
+			}
+			// Right shift must be logical (not arithmetic).
+			if (function.flags[shr] & FLAG_SIGNED) != 0 do continue
+			if function.operand_c[shr] != width || function.operand_c[shl] != width do continue
+			x_r := ir_operand(function, function.operand_a[shr])
+			x_l := ir_operand(function, function.operand_a[shl])
+			if x_r != x_l do continue
+			c_r := ir_operand(function, function.operand_b[shr])
+			c_l := ir_operand(function, function.operand_b[shl])
+			if !ir_is_constant(function, c_r) || !ir_is_constant(function, c_l) do continue
+			r_amt := function.constants[c_r]
+			l_amt := function.constants[c_l]
+			if r_amt <= 0 || r_amt >= i64(width) || r_amt + l_amt != i64(width) do continue
+
+			function.ops[v] = .Rotate
+			function.operand_a[v] = x_r
+			function.operand_b[v] = c_r
+			function.operand_c[v] = width
+			function.flags[v] = 0
+			changed = true
+		}
+	}
+	return changed
+}
+
+// ============================================================================
+// 5. Dominator Global Value Numbering (GVN)
+// ============================================================================
+
+GVN_BUCKETS :: 2048
+
+Gvn_Entry :: struct {
+	hash:  u64,
+	value: u32,
+	block: u32,
+	used:  bool,
+}
+
+gvn_hash_inst :: proc(function: ^Ir_Function, v: u32) -> (hash: u64, ok: bool) #no_bounds_check {
+	op := function.ops[v]
+	if op == .Nop || op == .Phi || op == .Constant || op == .Slot || op == .Load || op == .Vector_Load || ir_has_effect(function, v) {
+		return 0, false
+	}
+	h := u64(op) * 1099511628211 + u64(function.types[v]) * 16777619 + u64(function.flags[v]) * 31
+	a := function.operand_a[v]
+	b := function.operand_b[v]
+	c := function.operand_c[v]
+	info := ir_op_info(op)
+	if info.field_a == .Value && a != NO_VALUE do a = ir_operand(function, a)
+	if info.field_b == .Value && b != NO_VALUE do b = ir_operand(function, b)
+	if info.field_c == .Value && c != NO_VALUE do c = ir_operand(function, c)
+	if (info.flags & IR_OP_COMMUTATIVE) != 0 && a > b {
+		tmp := a; a = b; b = tmp
+	}
+	h = (h ~ u64(a)) * 1099511628211
+	h = (h ~ u64(b)) * 1099511628211
+	h = (h ~ u64(c)) * 1099511628211
+	return h, true
+}
+
+gvn_inst_equal :: proc(function: ^Ir_Function, x: u32, y: u32) -> bool #no_bounds_check {
+	if function.ops[x] != function.ops[y] || function.types[x] != function.types[y] || function.flags[x] != function.flags[y] {
+		return false
+	}
+	info := ir_op_info(function.ops[x])
+	xa := ir_operand(function, function.operand_a[x]) if info.field_a == .Value else function.operand_a[x]
+	xb := ir_operand(function, function.operand_b[x]) if info.field_b == .Value else function.operand_b[x]
+	xc := ir_operand(function, function.operand_c[x]) if info.field_c == .Value else function.operand_c[x]
+	ya := ir_operand(function, function.operand_a[y]) if info.field_a == .Value else function.operand_a[y]
+	yb := ir_operand(function, function.operand_b[y]) if info.field_b == .Value else function.operand_b[y]
+	yc := ir_operand(function, function.operand_c[y]) if info.field_c == .Value else function.operand_c[y]
+	if (info.flags & IR_OP_COMMUTATIVE) != 0 {
+		if xa > xb { t := xa; xa = xb; xb = t }
+		if ya > yb { t := ya; ya = yb; yb = t }
+	}
+	return xa == ya && xb == yb && xc == yc
+}
+
+opt_values_number :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg) -> bool #no_bounds_check {
+	raw_tbl, ok := memory.arena_allocate_bytes(function.arena, GVN_BUCKETS * size_of(Gvn_Entry), align_of(Gvn_Entry))
+	if !ok do return false
+	table := ([^]Gvn_Entry)(raw_data(raw_tbl))
+	changed := false
+
+	for r in u32(0) ..< cfg.reachable_count {
+		blk := cfg.order[r]
+		list := &function.block_instructions[blk]
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			h, hok := gvn_hash_inst(function, v)
+			if !hok do continue
+			slot := u32(h & (GVN_BUCKETS - 1))
+			found := NO_VALUE
+			insert_at := NO_VALUE
+			for probe in u32(0) ..< 16 {
+				idx := (slot + probe) & (GVN_BUCKETS - 1)
+				e := &table[idx]
+				if !e.used {
+					if insert_at == NO_VALUE do insert_at = idx
+					break
+				}
+				if e.hash == h && ir_cfg_dominates(cfg, e.block, blk) && gvn_inst_equal(function, e.value, v) {
+					found = e.value
+					break
+				}
+				if insert_at == NO_VALUE && !ir_cfg_dominates(cfg, e.block, blk) {
+					insert_at = idx
+				}
+			}
+			if found != NO_VALUE {
+				ir_replace_with(function, v, found)
+				changed = true
+			} else if insert_at != NO_VALUE {
+				table[insert_at] = Gvn_Entry{hash = h, value = v, block = blk, used = true}
+			}
+		}
+	}
+	if changed do ir_resolve_operands(function)
+	return changed
+}
+
+// ============================================================================
+// 6. Address & SIB Folding (`[base + index * scale + disp]`)
+// ============================================================================
+
+opt_addresses_fold :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
+	changed := false
+	for blk in u32(0) ..< function.block_count {
+		list := &function.block_instructions[blk]
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			op := function.ops[v]
+			if op != .Load && op != .Store && op != .Vector_Load && op != .Vector_Store do continue
+
+			// Fold constant additions into displacement and scaled indices into SIB `(c, scale)`.
+			for _ in 0 ..< 4 {
+				base := ir_operand(function, function.operand_a[v])
+				if base >= function.value_count || function.ops[base] != .Add do break
+				a := ir_operand(function, function.operand_a[base])
+				b := ir_operand(function, function.operand_b[base])
+				if ir_is_constant(function, b) {
+					new_disp := function.constants[v] + function.constants[b]
+					if new_disp >= -0x40000000 && new_disp <= 0x40000000 {
+						function.operand_a[v] = a
+						function.constants[v] = new_disp
+						changed = true
+						continue
+					}
+				}
+				// Fold `[base + index * scale]` when no index is folded yet.
+				if function.operand_c[v] == NO_VALUE {
+					idx := NO_VALUE
+					scale := u8(0)
+					new_base := NO_VALUE
+					// Check `b` as `idx << shift` (shift 1..3) or plain `idx` (scale 0).
+					if b < function.value_count && function.ops[b] == .Shift_Left && ir_is_constant(function, ir_operand(function, function.operand_b[b])) {
+						sh := function.constants[ir_operand(function, function.operand_b[b])]
+						if sh >= 1 && sh <= 3 {
+							idx = ir_operand(function, function.operand_a[b])
+							scale = u8(sh)
+							new_base = a
+						}
+					} else if a < function.value_count && function.ops[a] == .Shift_Left && ir_is_constant(function, ir_operand(function, function.operand_b[a])) {
+						sh := function.constants[ir_operand(function, function.operand_b[a])]
+						if sh >= 1 && sh <= 3 {
+							idx = ir_operand(function, function.operand_a[a])
+							scale = u8(sh)
+							new_base = b
+						}
+					} else if ir_type_size(function.types[v]) == 1 || (op == .Store && ir_type_size(function.types[ir_operand(function, function.operand_b[v])]) == 1) {
+						// Scale 1 for byte loads/stores (e.g. `b[i]` or `data[i]`).
+						if a < function.value_count && (function.ops[a] == .Slot || function.ops[a] == .Global_Address || function.ops[a] == .Load || function.ops[a] == .Parameter) {
+							idx = b
+							scale = 0
+							new_base = a
+						} else if b < function.value_count && (function.ops[b] == .Slot || function.ops[b] == .Global_Address || function.ops[b] == .Load || function.ops[b] == .Parameter) {
+							idx = a
+							scale = 0
+							new_base = b
+						}
+					}
+					if idx != NO_VALUE && new_base != NO_VALUE {
+						// If `idx` itself is `x + const_c`, fold `const_c << scale` directly into displacement!
+						if idx < function.value_count && function.ops[idx] == .Add {
+							ia := ir_operand(function, function.operand_a[idx])
+							ib := ir_operand(function, function.operand_b[idx])
+							if ir_is_constant(function, ib) {
+								extra_disp := function.constants[ib] << scale
+								sum_disp := function.constants[v] + extra_disp
+								if sum_disp >= -0x40000000 && sum_disp <= 0x40000000 {
+									idx = ia
+									function.constants[v] = sum_disp
+								}
+							}
+						}
+						function.operand_a[v] = new_base
+						function.operand_c[v] = idx
+						function.flags[v] = (function.flags[v] & FLAG_VOLATILE) | (scale << ADDRESS_SCALE_SHIFT)
+						changed = true
+						continue
+					}
+				}
+				break
+			}
+
+			// Also fold `index = x + const` when index is already folded!
+			if function.operand_c[v] != NO_VALUE {
+				idx := ir_operand(function, function.operand_c[v])
+				scale := function.flags[v] >> ADDRESS_SCALE_SHIFT
+				if idx < function.value_count && function.ops[idx] == .Add {
+					ia := ir_operand(function, function.operand_a[idx])
+					ib := ir_operand(function, function.operand_b[idx])
+					if ir_is_constant(function, ib) {
+						extra_disp := function.constants[ib] << scale
+						sum_disp := function.constants[v] + extra_disp
+						if sum_disp >= -0x40000000 && sum_disp <= 0x40000000 {
+							function.operand_c[v] = ia
+							function.constants[v] = sum_disp
+							changed = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return changed
+}
+
+// ============================================================================
+// 7. Dominator Load/Store Forwarding (`w[i-15]`, `w[i-2]`, `bodies[i].x`, etc.)
+// ============================================================================
+
+LOAD_FWD_MAX :: 64
+
+Load_Fwd_Entry :: struct {
+	access: Ir_Access,
+	value:  u32,
+	block:  u32,
+	valid:  bool,
+}
+
+opt_access_is_readonly :: proc(function: ^Ir_Function, program: ^checker.Program, acc: Ir_Access) -> bool #no_bounds_check {
+	if acc.base >= function.value_count do return false
+	op := function.ops[acc.base]
+	if op == .Parameter && (function.flags[acc.base] & FLAG_PARAM_IN_MEMORY) != 0 {
+		// Read-only aggregate parameter header (e.g., `a.ptr`, `a.len`, `bodies.ptr`, `bodies.len`).
+		return true
+	}
+	if op == .Global_Address {
+		sym := function.operand_a[acc.base]
+		if sym > 0 && sym < program.symbol_count && program.symbols[sym].kind == .Const {
+			return true
+		}
+	}
+	return false
+}
+
+// Checks whether any block reachable along paths inside a loop or between dominator and block can clobber `acc`.
+opt_loads_forward :: proc(function: ^Ir_Function, program: ^checker.Program, cfg: ^Ir_Cfg) -> bool #no_bounds_check {
+	changed := false
+	// First: forward read-only parameter/const loads across the entire dominator tree (never clobbered!).
+	ro_entries: [LOAD_FWD_MAX]Load_Fwd_Entry
+	ro_count := u32(0)
+	for r in u32(0) ..< cfg.reachable_count {
+		blk := cfg.order[r]
+		list := &function.block_instructions[blk]
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			if function.ops[v] != .Load || (function.flags[v] & FLAG_VOLATILE) != 0 do continue
+			acc := ir_access_of(function, v)
+			if !opt_access_is_readonly(function, program, acc) do continue
+			matched := NO_VALUE
+			for ei in u32(0) ..< ro_count {
+				if ir_cfg_dominates(cfg, ro_entries[ei].block, blk) && ir_access_same(ro_entries[ei].access, acc) {
+					matched = ro_entries[ei].value
+					break
+				}
+			}
+			if matched != NO_VALUE {
+				ir_replace_with(function, v, matched)
+				changed = true
+			} else if ro_count < LOAD_FWD_MAX {
+				ro_entries[ro_count] = Load_Fwd_Entry{access = acc, value = v, block = blk, valid = true}
+				ro_count += 1
+			}
+		}
+	}
+
+	// Second: intra-block load & store forwarding (100% sound with zero inter-block aliasing hazards!).
+	for r in u32(0) ..< cfg.reachable_count {
+		blk := cfg.order[r]
+		list := &function.block_instructions[blk]
+		entries: [LOAD_FWD_MAX]Load_Fwd_Entry
+		ecount := u32(0)
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			op := function.ops[v]
+			if op == .Nop || op == .Slot_End do continue
+			if op == .Load && (function.flags[v] & FLAG_VOLATILE) == 0 {
+				acc := ir_access_of(function, v)
+				matched := NO_VALUE
+				for ei in u32(0) ..< ecount {
+					if entries[ei].valid && ir_access_same(entries[ei].access, acc) {
+						matched = entries[ei].value
+						break
+					}
+				}
+				if matched != NO_VALUE {
+					ir_replace_with(function, v, matched)
+					changed = true
+				} else if ecount < LOAD_FWD_MAX {
+					entries[ecount] = Load_Fwd_Entry{access = acc, value = v, block = blk, valid = true}
+					ecount += 1
+				}
+			} else if op == .Store && (function.flags[v] & FLAG_VOLATILE) == 0 {
+				acc := ir_access_of(function, v)
+				stored := ir_operand(function, function.operand_b[v])
+				// Invalidate any entry that might alias this store.
+				for ei in u32(0) ..< ecount {
+					if !entries[ei].valid do continue
+					if !ir_access_apart(function, entries[ei].access, acc) {
+						entries[ei].valid = false
+					}
+				}
+				// Record this store for forwarding to subsequent loads in the same block.
+				inserted := false
+				for ei in u32(0) ..< ecount {
+					if !entries[ei].valid {
+						entries[ei] = Load_Fwd_Entry{access = acc, value = stored, block = blk, valid = true}
+						inserted = true
+						break
+					}
+				}
+				if !inserted && ecount < LOAD_FWD_MAX {
+					entries[ecount] = Load_Fwd_Entry{access = acc, value = stored, block = blk, valid = true}
+					ecount += 1
+				}
+			} else if op == .Call || op == .Copy || op == .Zero || op == .Move_Memory || op == .Fill_Zero || op == .Vector_Store || (op == .Store && (function.flags[v] & FLAG_VOLATILE) != 0) {
+				// Kill all non-readonly entries across calls or bulk memory writes.
+				for ei in u32(0) ..< ecount {
+					if entries[ei].valid && !opt_access_is_readonly(function, program, entries[ei].access) {
+						entries[ei].valid = false
+					}
+				}
+			}
+		}
+	}
+
+	if changed do ir_resolve_operands(function)
+	return changed
+}
+
+// ============================================================================
+// 8. Loop-Invariant Code Motion (LICM) + `[base + (inv + var)*scale]` reassoc
+// ============================================================================
+
+opt_defined_outside_loop :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg, loop_index: u32, v: u32) -> bool #no_bounds_check {
+	if v == NO_VALUE || v >= function.value_count do return true
+	blk := function.blocks[v]
+	if blk == NO_VALUE || blk >= function.block_count do return true
+	return !ir_cfg_in_loop(cfg, loop_index, blk)
+}
+
+opt_invariants_hoist :: proc(function: ^Ir_Function, program: ^checker.Program, cfg: ^Ir_Cfg) -> bool #no_bounds_check {
+	if cfg.loop_count == 0 do return false
+	changed := false
+
+	// Process loops from innermost (highest RPO header) to outermost.
+	for li := int(cfg.loop_count) - 1; li >= 0; li -= 1 {
+		loop_idx := u32(li)
+		if cfg.loop_outside_count[loop_idx] != 1 do continue
+		preheader := cfg.loop_outside[loop_idx]
+		if preheader == NO_VALUE do continue
+		pre_term := ir_terminator(function, preheader)
+		if pre_term == NO_VALUE || function.ops[pre_term] != .Jump || function.operand_a[pre_term] != cfg.loop_headers[loop_idx] {
+			continue
+		}
+
+		// Check if loop has any memory writes or calls at all.
+		loop_has_write := false
+		for r in u32(0) ..< cfg.reachable_count {
+			blk := cfg.order[r]
+			if !ir_cfg_in_loop(cfg, loop_idx, blk) do continue
+			list := &function.block_instructions[blk]
+			for k in u32(0) ..< list.count {
+				op := function.ops[list.items[k]]
+				if op == .Store || op == .Vector_Store || op == .Call || op == .Copy || op == .Zero || op == .Move_Memory || op == .Fill_Zero {
+					loop_has_write = true
+					break
+				}
+			}
+			if loop_has_write do break
+		}
+
+		header := cfg.loop_headers[loop_idx]
+		// Iterate until no more instructions can be hoisted into `preheader`.
+		hoisted_any := true
+		for hoisted_any {
+			hoisted_any = false
+			for r in u32(0) ..< cfg.reachable_count {
+				blk := cfg.order[r]
+				if !ir_cfg_in_loop(cfg, loop_idx, blk) do continue
+				// Only hoist loads from blocks that execute unconditionally on every iteration (i.e. header, or single-body).
+				always_exec := blk == header || cfg.idom[blk] == header
+				list := &function.block_instructions[blk]
+				for k := u32(0); k < list.count; {
+					v := list.items[k]
+					op := function.ops[v]
+					can_hoist := false
+					if op == .Nop || op == .Phi || op == .Constant || op == .Parameter || op == .Slot || ir_is_terminator(op) {
+						k += 1
+						continue
+					}
+					if !ir_has_effect(function, v) {
+						if op == .Load {
+							if always_exec && (function.flags[v] & FLAG_VOLATILE) == 0 {
+								acc := ir_access_of(function, v)
+								if !loop_has_write || opt_access_is_readonly(function, program, acc) {
+									can_hoist = true
+								}
+							}
+						} else {
+							can_hoist = true
+						}
+					}
+					if can_hoist {
+						ops_buf: [64]u32
+						op_n := ir_visit_value_operands(function, v, &ops_buf)
+						for oi in u32(0) ..< op_n {
+							if !opt_defined_outside_loop(function, cfg, loop_idx, ops_buf[oi]) {
+								can_hoist = false
+								break
+							}
+						}
+					}
+					if can_hoist {
+						// Remove `v` from `blk` and insert before `preheader`'s Jump.
+						for m := k; m + 1 < list.count; m += 1 {
+							list.items[m] = list.items[m + 1]
+						}
+						list.count -= 1
+						pre_list := &function.block_instructions[preheader]
+						ir_insert_before(function, preheader, pre_list.count - 1, v)
+						hoisted_any = true
+						changed = true
+					} else {
+						k += 1
+					}
+				}
+			}
+		}
+	}
+	return changed
+}
+
+// ============================================================================
+// 9. Induction Variable Strength Reduction (e.g. `base + i * 56` -> ptr phi += 56)
+// ============================================================================
+
+opt_ivs_strength_reduce :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg) -> bool #no_bounds_check {
+	if cfg.loop_count == 0 do return false
+	changed := false
+
+	for loop_idx in u32(0) ..< cfg.loop_count {
+		if cfg.loop_outside_count[loop_idx] != 1 do continue
+		header := cfg.loop_headers[loop_idx]
+		preheader := cfg.loop_outside[loop_idx]
+		if preheader == NO_VALUE do continue
+		pre_term := ir_terminator(function, preheader)
+		if pre_term == NO_VALUE || function.ops[pre_term] != .Jump || function.operand_a[pre_term] != header do continue
+		preds := &function.block_predecessors[header]
+		if preds.count != 2 do continue
+		pre_pred_idx := u32(0) if preds.items[0] == preheader else u32(1)
+		back_pred_idx := 1 - pre_pred_idx
+		back_block := preds.items[back_pred_idx]
+
+		// Find basic induction variable phis in `header`: `iv = Phi(start, iv + const_step)`.
+		hlist := &function.block_instructions[header]
+		iv_count := u32(0)
+		iv_phis: [8]u32
+		iv_starts: [8]u32
+		iv_steps: [8]i64
+		for k in u32(0) ..< hlist.count {
+			phi := hlist.items[k]
+			if function.ops[phi] != .Phi || function.types[phi] != .Integer_64 do continue
+			plist := function.operand_c[phi]
+			if plist == NO_VALUE || function.extra.items[plist] < 2 do continue
+			start_v := ir_operand(function, function.extra.items[plist + 1 + pre_pred_idx])
+			next_v := ir_operand(function, function.extra.items[plist + 1 + back_pred_idx])
+			if next_v >= function.value_count || function.ops[next_v] != .Add do continue
+			na := ir_operand(function, function.operand_a[next_v])
+			nb := ir_operand(function, function.operand_b[next_v])
+			if na == phi && ir_is_constant(function, nb) && iv_count < 8 {
+				iv_phis[iv_count] = phi
+				iv_starts[iv_count] = start_v
+				iv_steps[iv_count] = function.constants[nb]
+				iv_count += 1
+			}
+		}
+		if iv_count == 0 do continue
+
+		// Scan loop blocks for `iv * C` where C is a non-SIB constant (not 1, 2, 4, 8), deduplicating `(iv, C)`.
+		emitted_mul_iv:     [16]u32
+		emitted_mul_stride: [16]i64
+		emitted_mul_phi:    [16]u32
+		emitted_mul_count := u32(0)
+		for r in u32(0) ..< cfg.reachable_count {
+			blk := cfg.order[r]
+			if !ir_cfg_in_loop(cfg, loop_idx, blk) do continue
+			list := &function.block_instructions[blk]
+			for k in u32(0) ..< list.count {
+				v := list.items[k]
+				if function.ops[v] != .Multiply || function.types[v] != .Integer_64 do continue
+				a := ir_operand(function, function.operand_a[v])
+				b := ir_operand(function, function.operand_b[v])
+				if !ir_is_constant(function, b) do continue
+				stride := function.constants[b]
+				if stride == 0 || stride == 1 || stride == 2 || stride == 4 || stride == 8 do continue
+				matched_iv := NO_VALUE
+				for ii in u32(0) ..< iv_count {
+					if iv_phis[ii] == a {
+						matched_iv = ii
+						break
+					}
+				}
+				if matched_iv == NO_VALUE do continue
+
+				// Reuse existing strength-reduced phi for `(matched_iv, stride)` if already created!
+				existing := NO_VALUE
+				for ei in u32(0) ..< emitted_mul_count {
+					if emitted_mul_iv[ei] == matched_iv && emitted_mul_stride[ei] == stride {
+						existing = emitted_mul_phi[ei]
+						break
+					}
+				}
+				if existing != NO_VALUE {
+					ir_replace_with(function, v, existing)
+					changed = true
+					continue
+				}
+
+				init_val := NO_VALUE
+				if ir_is_constant(function, iv_starts[matched_iv]) {
+					init_val = ir_constant_new(function, .Integer_64, function.constants[iv_starts[matched_iv]] * stride)
+				} else {
+					stride_c := ir_constant_new(function, .Integer_64, stride)
+					mul_init := ir_value_new(function, .Multiply, .Integer_64, preheader)
+					function.operand_a[mul_init] = iv_starts[matched_iv]
+					function.operand_b[mul_init] = stride_c
+					ir_insert_before(function, preheader, function.block_instructions[preheader].count - 1, mul_init)
+					init_val = mul_init
+				}
+
+				sr_phi := ir_value_new(function, .Phi, .Integer_64, header)
+				sr_list := ir_list_add(function, 2)
+				function.operand_c[sr_phi] = sr_list
+
+				sr_step_c := ir_constant_new(function, .Integer_64, iv_steps[matched_iv] * stride)
+				sr_next := ir_value_new(function, .Add, .Integer_64, back_block)
+				function.operand_a[sr_next] = sr_phi
+				function.operand_b[sr_next] = sr_step_c
+				ir_insert_before(function, back_block, function.block_instructions[back_block].count - 1, sr_next)
+
+				function.extra.items[sr_list + 1 + pre_pred_idx] = init_val
+				function.extra.items[sr_list + 1 + back_pred_idx] = sr_next
+				ir_insert_before(function, header, 0, sr_phi)
+
+				if emitted_mul_count < 16 {
+					emitted_mul_iv[emitted_mul_count] = matched_iv
+					emitted_mul_stride[emitted_mul_count] = stride
+					emitted_mul_phi[emitted_mul_count] = sr_phi
+					emitted_mul_count += 1
+				}
+				ir_replace_with(function, v, sr_phi)
+				changed = true
+			}
+		}
+
+		// Second pass: fuse `Add(invariant_base, sr_phi)` into ONE deduplicated pointer phi `Phi(base + init, ptr + step)`!
+		ir_resolve_operands(function)
+		hlist = &function.block_instructions[header]
+		sr_count := u32(0)
+		sr_phis: [8]u32
+		sr_starts: [8]u32
+		sr_steps: [8]i64
+		for k in u32(0) ..< hlist.count {
+			phi := hlist.items[k]
+			if function.ops[phi] != .Phi || function.types[phi] != .Integer_64 do continue
+			plist := function.operand_c[phi]
+			if plist == NO_VALUE || function.extra.items[plist] < 2 do continue
+			start_v := ir_operand(function, function.extra.items[plist + 1 + pre_pred_idx])
+			next_v := ir_operand(function, function.extra.items[plist + 1 + back_pred_idx])
+			if next_v >= function.value_count || function.ops[next_v] != .Add do continue
+			na := ir_operand(function, function.operand_a[next_v])
+			nb := ir_operand(function, function.operand_b[next_v])
+			if na == phi && ir_is_constant(function, nb) && function.constants[nb] > 8 && sr_count < 8 {
+				sr_phis[sr_count] = phi
+				sr_starts[sr_count] = start_v
+				sr_steps[sr_count] = function.constants[nb]
+				sr_count += 1
+			}
+		}
+		emitted_ptr_base: [16]u32
+		emitted_ptr_sr:   [16]u32
+		emitted_ptr_phi:  [16]u32
+		emitted_ptr_count := u32(0)
+		for r in u32(0) ..< cfg.reachable_count {
+			blk := cfg.order[r]
+			if !ir_cfg_in_loop(cfg, loop_idx, blk) do continue
+			list := &function.block_instructions[blk]
+			for k in u32(0) ..< list.count {
+				v := list.items[k]
+				if function.ops[v] != .Add || function.types[v] != .Integer_64 do continue
+				a := ir_operand(function, function.operand_a[v])
+				b := ir_operand(function, function.operand_b[v])
+				base := NO_VALUE
+				matched_sr := NO_VALUE
+				for si in u32(0) ..< sr_count {
+					if a == sr_phis[si] && opt_defined_outside_loop(function, cfg, loop_idx, b) {
+						base = b
+						matched_sr = si
+						break
+					}
+					if b == sr_phis[si] && opt_defined_outside_loop(function, cfg, loop_idx, a) {
+						base = a
+						matched_sr = si
+						break
+					}
+				}
+				if matched_sr == NO_VALUE || ir_is_constant(function, base) do continue
+
+				existing := NO_VALUE
+				for ei in u32(0) ..< emitted_ptr_count {
+					if emitted_ptr_base[ei] == base && emitted_ptr_sr[ei] == matched_sr {
+						existing = emitted_ptr_phi[ei]
+						break
+					}
+				}
+				if existing != NO_VALUE {
+					ir_replace_with(function, v, existing)
+					changed = true
+					continue
+				}
+
+				init_ptr := ir_value_new(function, .Add, .Integer_64, preheader)
+				function.operand_a[init_ptr] = base
+				function.operand_b[init_ptr] = sr_starts[matched_sr]
+				ir_insert_before(function, preheader, function.block_instructions[preheader].count - 1, init_ptr)
+
+				ptr_phi := ir_value_new(function, .Phi, .Integer_64, header)
+				ptr_list := ir_list_add(function, 2)
+				function.operand_c[ptr_phi] = ptr_list
+
+				ptr_step := ir_constant_new(function, .Integer_64, sr_steps[matched_sr])
+				ptr_next := ir_value_new(function, .Add, .Integer_64, back_block)
+				function.operand_a[ptr_next] = ptr_phi
+				function.operand_b[ptr_next] = ptr_step
+				ir_insert_before(function, back_block, function.block_instructions[back_block].count - 1, ptr_next)
+
+				function.extra.items[ptr_list + 1 + pre_pred_idx] = init_ptr
+				function.extra.items[ptr_list + 1 + back_pred_idx] = ptr_next
+				ir_insert_before(function, header, 0, ptr_phi)
+
+				if emitted_ptr_count < 16 {
+					emitted_ptr_base[emitted_ptr_count] = base
+					emitted_ptr_sr[emitted_ptr_count] = matched_sr
+					emitted_ptr_phi[emitted_ptr_count] = ptr_phi
+					emitted_ptr_count += 1
+				}
+				ir_replace_with(function, v, ptr_phi)
+				changed = true
+			}
+		}
+	}
+	if changed do ir_resolve_operands(function)
+	return changed
+}
+
+// ============================================================================
+// 10. Top-Level Release Optimizer Pipeline
+// ============================================================================
+
+optimize_release :: proc(function: ^Ir_Function, program: ^checker.Program, no_simd: bool) {
+	// Phase A: Pre-inlining SROA & scalar folding.
+	_ = sroa_promote(function)
+	opt_fold_and_cfg(function, false)
+
+	// Phase B: SSA inlining of small callees, then SROA + folding + if-conversion.
+	if opt_inline_calls(function, program) {
+		_ = sroa_promote(function)
+	}
+	opt_fold_and_cfg(function, true)
+
+	// Phase C: Rotation folding + shared CFG passes (load fwd -> GVN -> LICM -> IVSR -> addresses -> load fwd).
+	_ = opt_rotations_fold(function)
+	if cfg, ok := ir_cfg_compute(function, function.arena); ok {
+		_ = opt_loads_forward(function, program, &cfg)
+		_ = opt_values_number(function, &cfg)
+		_ = opt_invariants_hoist(function, program, &cfg)
+		_ = opt_values_number(function, &cfg)
+		if opt_ivs_strength_reduce(function, &cfg) {
+			_ = opt_dead_remove(function)
+			if cfg2, ok2 := ir_cfg_compute(function, function.arena); ok2 {
+				_ = opt_values_number(function, &cfg2)
+				_ = opt_invariants_hoist(function, program, &cfg2)
+			}
+		}
+		_ = opt_addresses_fold(function)
+		_ = opt_loads_forward(function, program, &cfg)
+	}
+	opt_fold_and_cfg(function, true)
+	_ = opt_rotations_fold(function)
+	_ = opt_addresses_fold(function)
+
+	// Phase D: SSE2 loop auto-vectorization + f64 SLP pairing (when !no_simd).
+	if !no_simd {
+		loops_vectorize(function)
+		values_pair(function)
+	}
+
+	// Phase E: Final DCE & operand resolution.
+	_ = opt_dead_remove(function)
+	ir_resolve_operands(function)
+}
