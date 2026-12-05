@@ -1,0 +1,1014 @@
+#module codegen
+
+// Native Windows x86-64 COFF relocatable object (`.obj`) emission for
+// `formula build --target windows --emit-obj`. Emits standard Microsoft
+// PE/COFF sections (`.text`, optional `.rdata`, optional `.data`/`.bss`),
+// per-section 10-byte COFF relocation tables (`IMAGE_REL_AMD64_REL32` and
+// `IMAGE_REL_AMD64_ADDR64` with `IMAGE_SCN_LNK_NRELOC_OVFL` extended
+// relocation overflow support), an 18-byte COFF symbol table with O(N)
+// hash-table deduplication, and a COFF string table for >8-byte symbol names.
+//
+// Entry-point contract for executable objects (`program.entry_symbol != 0`):
+// - `__formula_main` (static): compiled Formula entry procedure (runs RTTI
+//   init, global initializers, `#add_context` defaults, `@(init)` procs, body).
+// - `main` (external, Win64 C ABI): saves Win64 callee-saved GPRs and
+//   `xmm6..xmm15`, wires `context.allocator`/`temp_allocator` and `os.args`,
+//   calls `__formula_main(argc, argv)`, and returns exit code in `eax`.
+// - `WinMain` (external, Win64 ABI): delegates to `main(0, nil)` for
+//   `/SUBSYSTEM:WINDOWS` links against MSVC CRT (`libcmt.lib`/`msvcrt.lib`).
+// - `__formula_crt_startup` (external): CRT-free PE entry stub that aligns
+//   `rsp`, allocates 32-byte shadow space, calls `main(0, nil)`, and invokes
+//   `ExitProcess(eax)` from `kernel32.lib`.
+// - `mainCRTStartup` and `WinMainCRTStartup` (`IMAGE_SYM_CLASS_WEAK_EXTERNAL`
+//   with `IMAGE_WEAK_EXTERN_SEARCH_LIBRARY` fallback to `__formula_crt_startup`):
+//   allows direct `lld-link` / `link.exe` linking both without MSVC CRT
+//   (`kernel32.lib` only) and alongside CRT objects without duplicate symbols.
+
+#import "formula:memory"
+#import "formula:parser"
+#import "../checker"
+
+COFF_OBJ_MACHINE_AMD64 :: u16(0x8664)
+
+COFF_OBJ_HEADER_SIZE         :: 20
+COFF_OBJ_SECTION_HEADER_SIZE :: 40
+COFF_OBJ_RELOCATION_SIZE     :: 10
+COFF_OBJ_SYMBOL_SIZE         :: 18
+
+COFF_OBJ_SCN_CNT_CODE               :: u32(0x00000020)
+COFF_OBJ_SCN_CNT_INITIALIZED_DATA   :: u32(0x00000040)
+COFF_OBJ_SCN_CNT_UNINITIALIZED_DATA :: u32(0x00000080)
+COFF_OBJ_SCN_LNK_NRELOC_OVFL        :: u32(0x01000000)
+COFF_OBJ_SCN_ALIGN_16BYTES          :: u32(0x00500000)
+COFF_OBJ_SCN_MEM_EXECUTE            :: u32(0x20000000)
+COFF_OBJ_SCN_MEM_READ               :: u32(0x40000000)
+COFF_OBJ_SCN_MEM_WRITE              :: u32(0x80000000)
+
+COFF_OBJ_TEXT_FLAGS  :: COFF_OBJ_SCN_CNT_CODE | COFF_OBJ_SCN_MEM_EXECUTE | COFF_OBJ_SCN_MEM_READ | COFF_OBJ_SCN_ALIGN_16BYTES
+COFF_OBJ_RDATA_FLAGS :: COFF_OBJ_SCN_CNT_INITIALIZED_DATA | COFF_OBJ_SCN_MEM_READ | COFF_OBJ_SCN_ALIGN_16BYTES
+COFF_OBJ_DATA_FLAGS  :: COFF_OBJ_SCN_CNT_INITIALIZED_DATA | COFF_OBJ_SCN_MEM_READ | COFF_OBJ_SCN_MEM_WRITE | COFF_OBJ_SCN_ALIGN_16BYTES
+COFF_OBJ_BSS_FLAGS   :: COFF_OBJ_SCN_CNT_UNINITIALIZED_DATA | COFF_OBJ_SCN_MEM_READ | COFF_OBJ_SCN_MEM_WRITE | COFF_OBJ_SCN_ALIGN_16BYTES
+
+COFF_OBJ_REL_AMD64_ADDR64 :: u16(0x0001)
+COFF_OBJ_REL_AMD64_REL32  :: u16(0x0004)
+
+COFF_OBJ_SYM_UNDEFINED           :: u16(0)
+COFF_OBJ_SYM_TYPE_NULL           :: u16(0x0000)
+COFF_OBJ_SYM_DTYPE_FUNCTION      :: u16(0x0020)
+COFF_OBJ_SYM_CLASS_EXTERNAL      :: u8(2)
+COFF_OBJ_SYM_CLASS_STATIC        :: u8(3)
+COFF_OBJ_SYM_CLASS_WEAK_EXTERNAL :: u8(105)
+
+COFF_OBJ_WEAK_EXTERN_SEARCH_LIBRARY :: u32(2)
+
+Coff_Obj_Section :: struct {
+	name:         string,
+	raw_size:     u32,
+	raw_offset:   u32,
+	reloc_offset: u32,
+	reloc_count:  u32,
+	flags:        u32,
+}
+
+Coff_Obj_Symbol :: struct {
+	name:                string,
+	value:               u32,
+	section:             u16,
+	type_field:          u16,
+	storage_class:       u8,
+	aux_count:           u8,
+	is_aux_weak:         bool,
+	aux_tag_index:       u32,
+	aux_characteristics: u32,
+}
+
+Coff_Obj_Data_Reloc :: struct {
+	offset:  u32,
+	target:  u32,
+	is_text: bool,
+}
+
+// Returns the number of 10-byte COFF relocation records written for `reloc_count`,
+// including the leading overflow sentinel when `reloc_count >= 0xFFFF`.
+coff_obj_reloc_table_entries :: proc(reloc_count: u32) -> int {
+	if reloc_count >= 0xFFFF do return int(reloc_count) + 1
+	return int(reloc_count)
+}
+
+// Writes one 10-byte COFF `IMAGE_RELOCATION` entry at byte offset `at`.
+coff_obj_put_reloc :: proc(file: []u8, at: int, virtual_address: u32, symbol_index: u32, reloc_type: u16) {
+	pe_put_u32(file, at + 0, u64(virtual_address))
+	pe_put_u32(file, at + 4, u64(symbol_index))
+	pe_put_u16(file, at + 8, u64(reloc_type))
+}
+
+// Initializes a section's relocation cursor, prepending the COFF extended
+// relocation count sentinel when `reloc_count >= 0xFFFF`.
+coff_obj_begin_reloc_table :: proc(file: []u8, reloc_offset: int, reloc_count: u32) -> int {
+	if reloc_count >= 0xFFFF {
+		coff_obj_put_reloc(file, reloc_offset, reloc_count + 1, 0, 0)
+		return reloc_offset + COFF_OBJ_RELOCATION_SIZE
+	}
+	return reloc_offset
+}
+
+// Writes one 40-byte COFF section header at byte offset `at`.
+coff_obj_write_section_header :: proc(file: []u8, at: int, sec: Coff_Obj_Section) {
+	nb := transmute([]u8)sec.name
+	name_len := len(nb)
+	if name_len > 8 do name_len = 8
+	for i in 0 ..< name_len do file[at + i] = nb[i]
+	pe_put_u32(file, at + 8, 0)  // VirtualSize is 0 in COFF object files
+	pe_put_u32(file, at + 12, 0) // VirtualAddress is 0 in COFF object files
+	pe_put_u32(file, at + 16, u64(sec.raw_size))
+	pe_put_u32(file, at + 20, u64(sec.raw_offset))
+	pe_put_u32(file, at + 24, u64(sec.reloc_offset))
+	pe_put_u32(file, at + 28, 0) // PointerToLinenumbers
+	if sec.reloc_count >= 0xFFFF {
+		pe_put_u16(file, at + 32, 0xFFFF)
+		pe_put_u32(file, at + 36, u64(sec.flags | COFF_OBJ_SCN_LNK_NRELOC_OVFL))
+	} else {
+		pe_put_u16(file, at + 32, u64(sec.reloc_count))
+		pe_put_u32(file, at + 36, u64(sec.flags))
+	}
+	pe_put_u16(file, at + 34, 0) // NumberOfLinenumbers
+}
+
+// Compiles a type-checked `Program` into a deterministic in-memory Windows
+// x86-64 COFF relocatable object file (`.obj`) byte buffer.
+build_coff_object_bytes :: proc(
+	arena:   ^memory.Arena,
+	program: ^checker.Program,
+	release: bool = false,
+	no_simd: bool = false,
+) -> (bytes: []u8, ok: bool) {
+	code_buf, ok1 := buf_make(arena, 2097152)
+	ro_buf, ok2 := buf_make(arena, 524288)
+	p_bytes, ok3 := memory.arena_allocate_bytes(arena, 524288 * size_of(Patch), align_of(Patch))
+	max_nodes := u32(64)
+	for fi in 0 ..< int(program.file_count) {
+		if program.files[fi].ast.node_count > max_nodes {
+			max_nodes = program.files[fi].ast.node_count
+		}
+	}
+	fg_bytes, ok4 := memory.arena_allocate_bytes(arena, int(max_nodes + 1) * size_of(u32), align_of(u32))
+	fk_bytes, ok5 := memory.arena_allocate_bytes(arena, int(max_nodes + 1) * size_of(u8), 1)
+	fv_bytes, ok6 := memory.arena_allocate_bytes(arena, int(max_nodes + 1) * size_of(u64), align_of(u64))
+	rs_bytes, ok_rs := memory.arena_allocate_bytes(arena, RODATA_STR_BUCKETS * size_of(Rodata_Str_Entry), align_of(Rodata_Str_Entry))
+	r_bytes, rok := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(bool), 1)
+	ic_bytes, ok_ic := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1), 1)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok_rs || !rok || !ok_ic do return nil, false
+
+	compact_slice: []u32
+	if release {
+		br_bytes, ok7 := memory.arena_allocate_bytes(arena, 32768 * size_of(Proc_Branch), align_of(Proc_Branch))
+		cm_bytes, ok8 := memory.arena_allocate_bytes(arena, 262144 * size_of(u32), align_of(u32))
+		if !ok7 || !ok8 do return nil, false
+		code_buf.peephole_enabled = true
+		code_buf.track_branches = true
+		code_buf.branches = ([^]Proc_Branch)(raw_data(br_bytes))[:32768]
+		compact_slice = ([^]u32)(raw_data(cm_bytes))[:262144]
+	}
+
+	code_buf.no_simd = no_simd
+	cg := Codegen{
+		arena         = arena,
+		program       = program,
+		target        = .Windows,
+		release       = release,
+		no_simd       = no_simd,
+		use_rip_rel   = true,
+		// Keep ELF `fs:[tpoff32]` TLS disabled on Windows COFF until Win64 `gs:[0x58]` TLS is wired.
+		emit_obj_tls  = false,
+		code          = code_buf,
+		rodata        = ro_buf,
+		rodata_strs   = ([^]Rodata_Str_Entry)(raw_data(rs_bytes))[:RODATA_STR_BUCKETS],
+		patches       = ([^]Patch)(raw_data(p_bytes))[:524288],
+		fold_gen      = 1,
+		fold_node_gen = ([^]u32)(raw_data(fg_bytes))[:max_nodes + 1],
+		fold_kind     = ([^]u8)(raw_data(fk_bytes))[:max_nodes + 1],
+		fold_value    = ([^]u64)(raw_data(fv_bytes))[:max_nodes + 1],
+		compact_map   = compact_slice,
+		inline_cache  = ([^]u8)(raw_data(ic_bytes))[:program.symbol_count + 1],
+	}
+
+	has_entry := program.entry_symbol != 0
+
+	// Locate optional hosted runtime hooks in `formula:os`.
+	os_args_sym := u32(0)
+	os_init_args_sym := u32(0)
+	os_heap_alloc_sym := u32(0)
+	if os_mod, has_os := elf_obj_find_library_module(program, "os"); has_os {
+		os_args_sym = checker.lookup_module_symbol(program, os_mod, "args")
+		os_init_args_sym = checker.lookup_module_symbol(program, os_mod, "hosted_initialize_args")
+		os_heap_alloc_sym = checker.lookup_module_symbol(program, os_mod, "heap_allocator_proc")
+	}
+
+	// Compute whole-program reachability from `main`, `@(init)` procedures,
+	// `@(export)` procedures, and (for library objects without `main`) root-module definitions.
+	reachable_slice := ([^]bool)(raw_data(r_bytes))[:program.symbol_count + 1]
+	cg.reachable = reachable_slice
+	root_bytes, ok_rt := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(u32), align_of(u32))
+	if !ok_rt do return nil, false
+	roots := ([^]u32)(raw_data(root_bytes))[:program.symbol_count + 1]
+	root_count := 0
+	if has_entry {
+		roots[root_count] = program.entry_symbol
+		root_count += 1
+	}
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		s := program.symbols[sid]
+		if s.is_polymorphic || s.alias_target != 0 do continue
+		if s.kind == .Proc && !s.is_foreign {
+			if s.is_export || s.is_init || (!has_entry && s.module_index == 0) {
+				roots[root_count] = sid
+				root_count += 1
+			}
+		} else if !has_entry && s.kind == .Global && s.module_index == 0 {
+			roots[root_count] = sid
+			root_count += 1
+		}
+	}
+	compute_reachable_procs(&cg, roots[:root_count], reachable_slice)
+
+	// Pull in hosted runtime startup helpers only when needed by the program.
+	wire_os_args := has_entry && os_args_sym != 0 && reachable_slice[os_args_sym] && os_init_args_sym != 0 && program.symbols[os_init_args_sym].checked
+	wire_heap_alloc := has_entry && program.has_context_use && program.context_type != checker.TYPE_INVALID && os_heap_alloc_sym != 0 && program.symbols[os_heap_alloc_sym].checked
+	if wire_os_args || wire_heap_alloc {
+		extra_roots: [2]u32
+		extra_count := 0
+		if wire_os_args {
+			extra_roots[extra_count] = os_init_args_sym
+			extra_count += 1
+		}
+		if wire_heap_alloc {
+			extra_roots[extra_count] = os_heap_alloc_sym
+			extra_count += 1
+		}
+		compute_reachable_procs(&cg, extra_roots[:extra_count], reachable_slice)
+	}
+
+	// Lay out reachable globals in `.bss`/`.data` and constant arrays in `.rdata`.
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		if !reachable_slice[sid] do continue
+		s := &program.symbols[sid]
+		if s.kind == .Global && !s.is_polymorphic {
+			t := program.types[s.type_id]
+			al := t.align
+			if al < 1 do al = 1
+			cg.data_size = u32(memory.align_forward(int(cg.data_size), int(al)))
+			s.global_offset = cg.data_size
+			cg.data_size += t.size
+		} else if s.kind == .Const && s.const_is_array {
+			emit_constant_array_rodata(&cg, sid)
+		}
+	}
+	if program.has_context_use && program.context_type != checker.TYPE_INVALID {
+		ctx_sz := program.types[program.context_type].size
+		cg.data_size = u32(memory.align_forward(int(cg.data_size), 8))
+		cg.ctx_def_data_off = cg.data_size
+		cg.data_size += u32(memory.align_forward(int(ctx_sz), 8))
+		cg.has_ctx_runtime = true
+	}
+	emit_compiler_rtti(&cg)
+
+	// Emit built-in runtime helper (if needed), reachable Formula procedures,
+	// and 6-byte `jmp rel32; int3` jump stubs for reachable foreign procedures.
+	if cg.uses_str_eq {
+		saved_track := cg.code.track_branches
+		cg.code.track_branches = false
+		emit_str_eq_helper(&cg)
+		cg.code.track_branches = saved_track
+	}
+
+	ps_bytes, ok_ps := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(u32), align_of(u32))
+	fs_bytes, ok_fs := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(u32), align_of(u32))
+	if !ok_ps || !ok_fs do return nil, false
+	proc_syms := ([^]u32)(raw_data(ps_bytes))[:program.symbol_count + 1]
+	foreign_syms := ([^]u32)(raw_data(fs_bytes))[:program.symbol_count + 1]
+	proc_count := 0
+	foreign_count := 0
+
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		if !reachable_slice[sid] do continue
+		s := &program.symbols[sid]
+		if s.alias_target != 0 do continue
+		if s.kind == .Proc && s.checked {
+			emit_procedure(&cg, sid)
+			proc_syms[proc_count] = sid
+			proc_count += 1
+		} else if s.kind == .Proc && s.is_foreign {
+			s.code_offset = cg.code.length
+			emit_u8(&cg.code, 0xE9) // jmp rel32
+			emit_u32(&cg.code, 0)
+			emit_u8(&cg.code, 0xCC) // int3
+			s.code_size = cg.code.length - s.code_offset
+			foreign_syms[foreign_count] = sid
+			foreign_count += 1
+		}
+	}
+
+	// Emit Win64 entry wrappers (`main`, `WinMain`, and `__formula_crt_startup`)
+	// when an entry procedure exists.
+	main_wrapper_offset := u32(0)
+	winmain_wrapper_offset := u32(0)
+	crt_startup_offset := u32(0)
+	winmain_call_main_off := u32(0)
+	crt_call_main_off := u32(0)
+	crt_call_exit_off := u32(0)
+	if has_entry {
+		cg.code.peephole_enabled = false
+		cg.code.track_branches = false
+
+		// 1. Win64 C-ABI `main(argc: i32, argv: [^]cstring) -> i32`.
+		for (cg.code.length & 15) != 0 do emit_u8(&cg.code, 0x90)
+		main_wrapper_offset = cg.code.length
+
+		// Preserve all Win64 callee-saved GPRs (`rbp, rbx, rdi, rsi, r12..r15`)
+		// and `xmm6..xmm15`, align `rsp % 16 == 0`, and reserve 32-byte shadow space.
+		// Entry has `rsp % 16 == 8`; 8 pushes -> `rsp % 16 == 8`; `sub rsp, 200` -> `rsp % 16 == 0`.
+		emit_push(&cg.code, REG_RBP)
+		emit_mov_rr(&cg.code, REG_RBP, REG_RSP)
+		emit_push(&cg.code, REG_RBX)
+		emit_push(&cg.code, REG_RDI)
+		emit_push(&cg.code, REG_RSI)
+		emit_push(&cg.code, REG_R12)
+		emit_push(&cg.code, REG_R13)
+		emit_push(&cg.code, REG_R14)
+		emit_push(&cg.code, REG_R15)
+		emit_sub_ri32(&cg.code, REG_RSP, 200) // [rsp+0..31] shadow space, [rsp+32..191] xmm6..xmm15, [rsp+192..199] align
+		for xi in 0 ..< 10 {
+			emit_movdqu_store(&cg.code, REG_RSP, i32(32 + xi * 16), u8(6 + xi))
+		}
+
+		// Sign-extend Win64 32-bit `argc` (`ecx -> r12`) and preserve `argv` (`rdx -> r13`).
+		emit_u8(&cg.code, 0x4C)
+		emit_u8(&cg.code, 0x63)
+		emit_u8(&cg.code, 0xE1) // movsxd r12, ecx
+		emit_mov_rr(&cg.code, REG_R13, REG_RDX)
+
+		if cg.has_ctx_runtime {
+			emit_addr_patchable(&cg, REG_R15, .Data_64, cg.ctx_def_data_off)
+			if wire_heap_alloc {
+				emit_addr_patchable(&cg, REG_RAX, .Proc_Addr64, os_heap_alloc_sym)
+				emit_store_mem(&cg.code, REG_R15, 0, REG_RAX, 8)
+				emit_mov_ri64(&cg.code, REG_RAX, 0)
+				emit_store_mem(&cg.code, REG_R15, 8, REG_RAX, 8)
+				if ta_fid, has_ta := checker.lookup_struct_field(program, program.context_type, "temp_allocator"); has_ta {
+					ta_off := i32(program.fields[ta_fid].offset)
+					emit_addr_patchable(&cg, REG_RAX, .Proc_Addr64, os_heap_alloc_sym)
+					emit_store_mem(&cg.code, REG_R15, ta_off, REG_RAX, 8)
+					emit_mov_ri64(&cg.code, REG_RAX, 0)
+					emit_store_mem(&cg.code, REG_R15, ta_off + 8, REG_RAX, 8)
+				}
+			}
+		}
+
+		if wire_os_args {
+			emit_mov_rr(&cg.code, REG_RCX, REG_R12)
+			emit_mov_rr(&cg.code, REG_RDX, REG_R13)
+			at_init := emit_call_rel32(&cg.code)
+			add_patch(&cg, .Call_Rel32, at_init, os_init_args_sym)
+		}
+
+		// Invoke Formula's `__formula_main(argc, argv)` (runs RTTI init, globals, `#add_context`, `@(init)`, body).
+		emit_mov_rr(&cg.code, REG_RCX, REG_R12)
+		emit_mov_rr(&cg.code, REG_RDX, REG_R13)
+		at_main := emit_call_rel32(&cg.code)
+		add_patch(&cg, .Call_Rel32, at_main, program.entry_symbol)
+
+		entry_pt := program.types[program.symbols[program.entry_symbol].type_id]
+		if entry_pt.return_count == 0 {
+			emit_u8(&cg.code, 0x31)
+			emit_u8(&cg.code, 0xC0) // xor eax, eax
+		}
+
+		for xi in 0 ..< 10 {
+			emit_movdqu_load(&cg.code, u8(6 + xi), REG_RSP, i32(32 + xi * 16))
+		}
+		emit_add_ri32(&cg.code, REG_RSP, 200)
+		emit_pop(&cg.code, REG_R15)
+		emit_pop(&cg.code, REG_R14)
+		emit_pop(&cg.code, REG_R13)
+		emit_pop(&cg.code, REG_R12)
+		emit_pop(&cg.code, REG_RSI)
+		emit_pop(&cg.code, REG_RDI)
+		emit_pop(&cg.code, REG_RBX)
+		emit_pop(&cg.code, REG_RBP)
+		emit_ret(&cg.code)
+
+		// 2. Win64 `WinMain(hInstance, hPrevInstance, lpCmdLine, nShowCmd) -> i32`:
+		// called by MSVC CRT's `WinMainCRTStartup` under `/SUBSYSTEM:WINDOWS`.
+		for (cg.code.length & 15) != 0 do emit_u8(&cg.code, 0x90)
+		winmain_wrapper_offset = cg.code.length
+		emit_sub_ri32(&cg.code, REG_RSP, 40) // 32-byte shadow space + 8-byte alignment
+		emit_u8(&cg.code, 0x31)
+		emit_u8(&cg.code, 0xC9) // xor ecx, ecx
+		emit_u8(&cg.code, 0x31)
+		emit_u8(&cg.code, 0xD2) // xor edx, edx
+		winmain_call_main_off = emit_call_rel32(&cg.code)
+		emit_add_ri32(&cg.code, REG_RSP, 40)
+		emit_ret(&cg.code)
+
+		// 3. CRT-free `__formula_crt_startup`: weak fallback for `mainCRTStartup`
+		// and `WinMainCRTStartup` when linking without MSVC CRT (`kernel32.lib` only).
+		for (cg.code.length & 15) != 0 do emit_u8(&cg.code, 0x90)
+		crt_startup_offset = cg.code.length
+		emit_u8(&cg.code, 0x31)
+		emit_u8(&cg.code, 0xED) // xor ebp, ebp
+		emit_u8(&cg.code, 0x48)
+		emit_u8(&cg.code, 0x83)
+		emit_u8(&cg.code, 0xE4)
+		emit_u8(&cg.code, 0xF0) // and rsp, -16
+		emit_sub_ri32(&cg.code, REG_RSP, 32) // 32-byte Win64 shadow space (`rsp % 16 == 0`)
+		emit_u8(&cg.code, 0x31)
+		emit_u8(&cg.code, 0xC9) // xor ecx, ecx
+		emit_u8(&cg.code, 0x31)
+		emit_u8(&cg.code, 0xD2) // xor edx, edx
+		crt_call_main_off = emit_call_rel32(&cg.code)
+		emit_u8(&cg.code, 0x89)
+		emit_u8(&cg.code, 0xC1) // mov ecx, eax
+		crt_call_exit_off = emit_call_rel32(&cg.code)
+		emit_ud2(&cg.code)
+	}
+
+	// For library objects (`!has_entry`), populate static `.data` global initializers
+	// (executable objects run full runtime global initializers in `__formula_main`).
+	static_data_bytes: []u8
+	data_relocs: []Coff_Obj_Data_Reloc
+	data_reloc_count := u32(0)
+	data_is_bss := true
+	if !has_entry && cg.data_size > 0 {
+		sd_raw, sd_ok := memory.arena_allocate_bytes(arena, int(cg.data_size), 16)
+		dr_raw, dr_ok := memory.arena_allocate_bytes(arena, int(program.symbol_count + 64) * size_of(Coff_Obj_Data_Reloc), align_of(Coff_Obj_Data_Reloc))
+		if !sd_ok || !dr_ok do return nil, false
+		static_data_bytes = sd_raw
+		data_relocs = ([^]Coff_Obj_Data_Reloc)(raw_data(dr_raw))[:program.symbol_count + 64]
+
+		for sid := u32(1); sid < program.symbol_count; sid += 1 {
+			if !reachable_slice[sid] do continue
+			s := program.symbols[sid]
+			if s.kind != .Global || s.is_polymorphic || s.is_static_local do continue
+			gf := &program.files[s.file_index]
+			gd := gf.ast.nodes[s.decl_node]
+			if gd.b == parser.NO_NODE do continue
+			gt := program.types[checker.type_unwrap_distinct(program, s.type_id)]
+			base_at := s.global_offset
+			if gt.kind == .String {
+				sv, sok := checker.eval_const_string(program, s.file_index, gd.b)
+				if sok {
+					str_off := rodata_add_string(&cg, sv)
+					ws_put_u64(static_data_bytes, base_at + 8, u64(len(sv)))
+					if int(data_reloc_count) < len(data_relocs) {
+						data_relocs[data_reloc_count] = Coff_Obj_Data_Reloc{offset = base_at, target = str_off, is_text = false}
+						data_reloc_count += 1
+					}
+					data_is_bss = false
+				}
+			} else if gt.kind == .Proc {
+				esym := gf.node_symbols[gd.b]
+				if esym > 0 && esym < program.symbol_count && program.symbols[esym].kind == .Proc {
+					if int(data_reloc_count) < len(data_relocs) {
+						data_relocs[data_reloc_count] = Coff_Obj_Data_Reloc{offset = base_at, target = program.symbols[esym].code_offset, is_text = true}
+						data_reloc_count += 1
+					}
+					data_is_bss = false
+				}
+			} else if gt.kind == .Int || gt.kind == .Bool || gt.kind == .Enum || gt.kind == .Bit_Set {
+				iv, iok := checker.eval_const_int(program, s.file_index, gd.b)
+				if iok && gt.size >= 1 && gt.size <= 8 && iv != 0 {
+					for bi in u32(0) ..< gt.size {
+						if int(base_at + bi) < len(static_data_bytes) {
+							static_data_bytes[base_at + bi] = u8((u64(iv) >> (bi * 8)) & 0xFF)
+						}
+					}
+					data_is_bss = false
+				}
+			} else if gt.kind == .Float {
+				fbits, fok := ws_eval_const_f64(program, s.file_index, gd.b)
+				if fok && fbits != 0 {
+					if gt.size == 4 {
+						f32b := transmute(u32)f32(transmute(f64)fbits)
+						if (fbits & (u64(1) << 63)) != 0 do f32b |= u32(1) << 31
+						ws_put_u32(static_data_bytes, base_at, f32b)
+					} else {
+						ws_put_u64(static_data_bytes, base_at, fbits)
+					}
+					data_is_bss = false
+				}
+			}
+		}
+	}
+
+	// Resolve intra-`.text` patches in place and count COFF relocations per section.
+	cg.code.track_branches = false
+	if has_entry {
+		patch_rel32_raw(&cg.code, winmain_call_main_off, main_wrapper_offset)
+		patch_rel32_raw(&cg.code, crt_call_main_off, main_wrapper_offset)
+	}
+
+	reloc_text_count := u32(foreign_count) + (u32(1) if has_entry else u32(0))
+	reloc_rdata_count := u32(0)
+	reloc_data_count := data_reloc_count
+	for i in u32(0) ..< cg.patch_count {
+		pt := cg.patches[i]
+		if pt.kind == .Call_Rel32 {
+			target_off := program.symbols[pt.target].code_offset
+			patch_rel32_raw(&cg.code, pt.code_offset, target_off)
+		} else if pt.kind == .Call_Str_Eq {
+			patch_rel32_raw(&cg.code, pt.code_offset, cg.str_eq_offset)
+		} else if pt.kind == .Proc_Rip32 {
+			target_off := program.symbols[pt.target].code_offset
+			next_off := pt.code_offset + 4
+			patch_u32(&cg.code, pt.code_offset, u32(i32(i64(target_off) - i64(next_off))))
+		} else if pt.kind == .Rodata_Rip32 || pt.kind == .Data_Rip32 || pt.kind == .Proc_Addr64 || pt.kind == .Rodata_64 || pt.kind == .Data_64 {
+			reloc_text_count += 1
+		} else if pt.kind == .Rodata_Ptr64 {
+			reloc_rdata_count += 1
+		}
+	}
+
+	text_size := cg.code.length
+	rdata_size := cg.rodata.length
+	data_size := cg.data_size
+
+	// Assign 1-based COFF section numbers (0 is IMAGE_SYM_UNDEFINED).
+	section_count := u16(0)
+	text_sec_num := section_count + 1
+	section_count += 1
+	rdata_sec_num := u16(0)
+	if rdata_size > 0 {
+		rdata_sec_num = section_count + 1
+		section_count += 1
+	}
+	data_sec_num := u16(0)
+	if data_size > 0 {
+		data_sec_num = section_count + 1
+		section_count += 1
+	}
+
+	// Build COFF symbol table (0-based slot indices; aux entries occupy slots):
+	// - Static section symbols (`.text`, optional `.rdata`, optional `.data`/`.bss`)
+	// - Static Formula procedures (using `__formula_main` for the entry proc)
+	// - External entry wrappers (`main`, `WinMain`, `__formula_crt_startup`)
+	//   plus weak external `mainCRTStartup` and `WinMainCRTStartup` (with aux records)
+	// - External `@(export)` procedures (or root-module public procs in library mode)
+	// - Deduplicated `IMAGE_SYM_UNDEFINED` external foreign symbols (plus `ExitProcess`)
+	max_symbols := 3 + proc_count + foreign_count + 12
+	sym_raw, sym_ok := memory.arena_allocate_bytes(arena, max_symbols * size_of(Coff_Obj_Symbol), align_of(Coff_Obj_Symbol))
+	pg_raw, pg_ok := memory.arena_allocate_bytes(arena, proc_count + 1, 1)
+	fsi_raw, fsi_ok := memory.arena_allocate_bytes(arena, (foreign_count + 1) * size_of(u32), align_of(u32))
+	foreign_table, ft_ok := elf_obj_table_make(arena, foreign_count + 2)
+	global_table, gt_ok := elf_obj_table_make(arena, proc_count + 8)
+	if !sym_ok || !pg_ok || !fsi_ok || !ft_ok || !gt_ok do return nil, false
+
+	symbols := ([^]Coff_Obj_Symbol)(raw_data(sym_raw))[:max_symbols]
+	proc_is_external := pg_raw[:proc_count + 1]
+	foreign_sym_indices := ([^]u32)(raw_data(fsi_raw))[:foreign_count + 1]
+
+	// Reserve all referenced foreign link names (and `ExitProcess` when `has_entry`)
+	// first so no exported Formula symbol hijacks them. Value 0 means reserved-not-emitted;
+	// emitted symbols store `sym_index + 1`.
+	for fi in 0 ..< foreign_count {
+		fname := elf_obj_symbol_link_name(program.symbols[foreign_syms[fi]])
+		if len(fname) > 0 {
+			_, seen := elf_obj_table_find(foreign_table, fname)
+			if !seen do elf_obj_table_set(foreign_table, fname, 0)
+		}
+	}
+	if has_entry {
+		_, seen_exit := elf_obj_table_find(foreign_table, "ExitProcess")
+		if !seen_exit do elf_obj_table_set(foreign_table, "ExitProcess", 0)
+		elf_obj_table_set(global_table, "main", 1)
+		elf_obj_table_set(global_table, "WinMain", 1)
+		elf_obj_table_set(global_table, "__formula_crt_startup", 1)
+		elf_obj_table_set(global_table, "mainCRTStartup", 1)
+		elf_obj_table_set(global_table, "WinMainCRTStartup", 1)
+	}
+
+	// Count explicit `@(export)` procedures (for library mode fallback).
+	has_explicit_export := false
+	for pi in 0 ..< proc_count {
+		if program.symbols[proc_syms[pi]].is_export {
+			has_explicit_export = true
+			break
+		}
+	}
+
+	// Classify Formula procedures: only `@(export)` procedures (or root-module public
+	// procedures in a library `.obj` with no `main` and no `@(export)`) become EXTERNAL.
+	for pi in 0 ..< proc_count {
+		sid := proc_syms[pi]
+		s := program.symbols[sid]
+		if s.code_size == 0 do continue
+		if has_entry && sid == program.entry_symbol do continue
+		want_ext := s.is_export || (!has_entry && !has_explicit_export && s.module_index == 0 && !s.is_private && !s.is_private_file)
+		if !want_ext do continue
+		export_name := elf_obj_symbol_link_name(s)
+		if len(export_name) == 0 do continue
+		_, is_foreign_name := elf_obj_table_find(foreign_table, export_name)
+		if is_foreign_name do continue
+		_, dup := elf_obj_table_find(global_table, export_name)
+		if !dup {
+			elf_obj_table_set(global_table, export_name, u32(pi + 2))
+			proc_is_external[pi] = 1
+		}
+	}
+
+	sym_count := u32(0)
+
+	text_sym := sym_count
+	symbols[sym_count] = Coff_Obj_Symbol{
+		name          = ".text",
+		value         = 0,
+		section       = text_sec_num,
+		type_field    = COFF_OBJ_SYM_TYPE_NULL,
+		storage_class = COFF_OBJ_SYM_CLASS_STATIC,
+	}
+	sym_count += 1
+
+	rdata_sym := u32(0)
+	if rdata_sec_num > 0 {
+		rdata_sym = sym_count
+		symbols[sym_count] = Coff_Obj_Symbol{
+			name          = ".rdata",
+			value         = 0,
+			section       = rdata_sec_num,
+			type_field    = COFF_OBJ_SYM_TYPE_NULL,
+			storage_class = COFF_OBJ_SYM_CLASS_STATIC,
+		}
+		sym_count += 1
+	}
+
+	data_sym := u32(0)
+	if data_sec_num > 0 {
+		data_sym = sym_count
+		symbols[sym_count] = Coff_Obj_Symbol{
+			name          = ".bss" if data_is_bss else ".data",
+			value         = 0,
+			section       = data_sec_num,
+			type_field    = COFF_OBJ_SYM_TYPE_NULL,
+			storage_class = COFF_OBJ_SYM_CLASS_STATIC,
+		}
+		sym_count += 1
+	}
+
+	// Emit static Formula procedures (renaming the entry procedure to `__formula_main`).
+	for pi in 0 ..< proc_count {
+		if proc_is_external[pi] != 0 do continue
+		sid := proc_syms[pi]
+		s := program.symbols[sid]
+		if s.code_size == 0 do continue
+		local_name := "__formula_main" if (has_entry && sid == program.entry_symbol) else s.name
+		if len(local_name) == 0 do continue
+		symbols[sym_count] = Coff_Obj_Symbol{
+			name          = local_name,
+			value         = s.code_offset,
+			section       = text_sec_num,
+			type_field    = COFF_OBJ_SYM_DTYPE_FUNCTION,
+			storage_class = COFF_OBJ_SYM_CLASS_STATIC,
+		}
+		sym_count += 1
+	}
+
+	// Emit Win64 entry wrappers and weak CRT startup aliases when `has_entry`.
+	if has_entry {
+		symbols[sym_count] = Coff_Obj_Symbol{
+			name          = "main",
+			value         = main_wrapper_offset,
+			section       = text_sec_num,
+			type_field    = COFF_OBJ_SYM_DTYPE_FUNCTION,
+			storage_class = COFF_OBJ_SYM_CLASS_EXTERNAL,
+		}
+		sym_count += 1
+
+		symbols[sym_count] = Coff_Obj_Symbol{
+			name          = "WinMain",
+			value         = winmain_wrapper_offset,
+			section       = text_sec_num,
+			type_field    = COFF_OBJ_SYM_DTYPE_FUNCTION,
+			storage_class = COFF_OBJ_SYM_CLASS_EXTERNAL,
+		}
+		sym_count += 1
+
+		crt_startup_sym := sym_count
+		symbols[sym_count] = Coff_Obj_Symbol{
+			name          = "__formula_crt_startup",
+			value         = crt_startup_offset,
+			section       = text_sec_num,
+			type_field    = COFF_OBJ_SYM_DTYPE_FUNCTION,
+			storage_class = COFF_OBJ_SYM_CLASS_EXTERNAL,
+		}
+		sym_count += 1
+
+		symbols[sym_count] = Coff_Obj_Symbol{
+			name          = "mainCRTStartup",
+			value         = 0,
+			section       = COFF_OBJ_SYM_UNDEFINED,
+			type_field    = COFF_OBJ_SYM_TYPE_NULL,
+			storage_class = COFF_OBJ_SYM_CLASS_WEAK_EXTERNAL,
+			aux_count     = 1,
+		}
+		sym_count += 1
+		symbols[sym_count] = Coff_Obj_Symbol{
+			is_aux_weak         = true,
+			aux_tag_index       = crt_startup_sym,
+			aux_characteristics = COFF_OBJ_WEAK_EXTERN_SEARCH_LIBRARY,
+		}
+		sym_count += 1
+
+		symbols[sym_count] = Coff_Obj_Symbol{
+			name          = "WinMainCRTStartup",
+			value         = 0,
+			section       = COFF_OBJ_SYM_UNDEFINED,
+			type_field    = COFF_OBJ_SYM_TYPE_NULL,
+			storage_class = COFF_OBJ_SYM_CLASS_WEAK_EXTERNAL,
+			aux_count     = 1,
+		}
+		sym_count += 1
+		symbols[sym_count] = Coff_Obj_Symbol{
+			is_aux_weak         = true,
+			aux_tag_index       = crt_startup_sym,
+			aux_characteristics = COFF_OBJ_WEAK_EXTERN_SEARCH_LIBRARY,
+		}
+		sym_count += 1
+	}
+
+	// Emit external defined Formula procedures.
+	for pi in 0 ..< proc_count {
+		if proc_is_external[pi] == 0 do continue
+		s := program.symbols[proc_syms[pi]]
+		symbols[sym_count] = Coff_Obj_Symbol{
+			name          = elf_obj_symbol_link_name(s),
+			value         = s.code_offset,
+			section       = text_sec_num,
+			type_field    = COFF_OBJ_SYM_DTYPE_FUNCTION,
+			storage_class = COFF_OBJ_SYM_CLASS_EXTERNAL,
+		}
+		sym_count += 1
+	}
+
+	// Emit deduplicated undefined external foreign procedures.
+	for fi in 0 ..< foreign_count {
+		fname := elf_obj_symbol_link_name(program.symbols[foreign_syms[fi]])
+		existing_plus_one, _ := elf_obj_table_find(foreign_table, fname)
+		if existing_plus_one > 0 {
+			foreign_sym_indices[fi] = existing_plus_one - 1
+		} else {
+			foreign_sym_indices[fi] = sym_count
+			elf_obj_table_set(foreign_table, fname, sym_count + 1)
+			symbols[sym_count] = Coff_Obj_Symbol{
+				name          = fname,
+				value         = 0,
+				section       = COFF_OBJ_SYM_UNDEFINED,
+				type_field    = COFF_OBJ_SYM_DTYPE_FUNCTION,
+				storage_class = COFF_OBJ_SYM_CLASS_EXTERNAL,
+			}
+			sym_count += 1
+		}
+	}
+
+	// Ensure `ExitProcess` is present as a deduplicated undefined external symbol for `__formula_crt_startup`.
+	exit_process_sym := u32(0)
+	if has_entry {
+		existing_plus_one, _ := elf_obj_table_find(foreign_table, "ExitProcess")
+		if existing_plus_one > 0 {
+			exit_process_sym = existing_plus_one - 1
+		} else {
+			exit_process_sym = sym_count
+			elf_obj_table_set(foreign_table, "ExitProcess", sym_count + 1)
+			symbols[sym_count] = Coff_Obj_Symbol{
+				name          = "ExitProcess",
+				value         = 0,
+				section       = COFF_OBJ_SYM_UNDEFINED,
+				type_field    = COFF_OBJ_SYM_DTYPE_FUNCTION,
+				storage_class = COFF_OBJ_SYM_CLASS_EXTERNAL,
+			}
+			sym_count += 1
+		}
+	}
+
+	// Compute COFF string table size (4-byte length prefix plus NUL-terminated names > 8 bytes).
+	strtab_size := 4
+	for si in u32(0) ..< sym_count {
+		if !symbols[si].is_aux_weak && len(symbols[si].name) > 8 {
+			strtab_size += len(symbols[si].name) + 1
+		}
+	}
+
+	// Layout sections, relocation tables, symbol table, and string table.
+	sections: [3]Coff_Obj_Section
+	cursor := COFF_OBJ_HEADER_SIZE + int(section_count) * COFF_OBJ_SECTION_HEADER_SIZE
+
+	text_raw_offset := 0
+	if text_size > 0 {
+		text_raw_offset = memory.align_forward(cursor, 16)
+		cursor = text_raw_offset + int(text_size)
+	}
+	reloc_text_offset := 0
+	if reloc_text_count > 0 {
+		reloc_text_offset = memory.align_forward(cursor, 4)
+		cursor = reloc_text_offset + coff_obj_reloc_table_entries(reloc_text_count) * COFF_OBJ_RELOCATION_SIZE
+	}
+	sections[text_sec_num - 1] = Coff_Obj_Section{
+		name         = ".text",
+		raw_size     = text_size,
+		raw_offset   = u32(text_raw_offset),
+		reloc_offset = u32(reloc_text_offset),
+		reloc_count  = reloc_text_count,
+		flags        = COFF_OBJ_TEXT_FLAGS,
+	}
+
+	rdata_raw_offset := 0
+	reloc_rdata_offset := 0
+	if rdata_sec_num > 0 {
+		rdata_raw_offset = memory.align_forward(cursor, 16)
+		cursor = rdata_raw_offset + int(rdata_size)
+		if reloc_rdata_count > 0 {
+			reloc_rdata_offset = memory.align_forward(cursor, 4)
+			cursor = reloc_rdata_offset + coff_obj_reloc_table_entries(reloc_rdata_count) * COFF_OBJ_RELOCATION_SIZE
+		}
+		sections[rdata_sec_num - 1] = Coff_Obj_Section{
+			name         = ".rdata",
+			raw_size     = rdata_size,
+			raw_offset   = u32(rdata_raw_offset),
+			reloc_offset = u32(reloc_rdata_offset),
+			reloc_count  = reloc_rdata_count,
+			flags        = COFF_OBJ_RDATA_FLAGS,
+		}
+	}
+
+	data_raw_offset := 0
+	reloc_data_offset := 0
+	if data_sec_num > 0 {
+		if data_is_bss {
+			sections[data_sec_num - 1] = Coff_Obj_Section{
+				name         = ".bss",
+				raw_size     = data_size,
+				raw_offset   = 0,
+				reloc_offset = 0,
+				reloc_count  = 0,
+				flags        = COFF_OBJ_BSS_FLAGS,
+			}
+		} else {
+			data_raw_offset = memory.align_forward(cursor, 16)
+			cursor = data_raw_offset + int(data_size)
+			if reloc_data_count > 0 {
+				reloc_data_offset = memory.align_forward(cursor, 4)
+				cursor = reloc_data_offset + coff_obj_reloc_table_entries(reloc_data_count) * COFF_OBJ_RELOCATION_SIZE
+			}
+			sections[data_sec_num - 1] = Coff_Obj_Section{
+				name         = ".data",
+				raw_size     = data_size,
+				raw_offset   = u32(data_raw_offset),
+				reloc_offset = u32(reloc_data_offset),
+				reloc_count  = reloc_data_count,
+				flags        = COFF_OBJ_DATA_FLAGS,
+			}
+		}
+	}
+
+	symtab_offset := memory.align_forward(cursor, 4)
+	// COFF string table must start immediately after the last symbol entry with no padding.
+	strtab_offset := symtab_offset + int(sym_count) * COFF_OBJ_SYMBOL_SIZE
+	total_size := strtab_offset + strtab_size
+
+	file, file_ok := memory.arena_allocate_bytes(arena, total_size, 8)
+	if !file_ok do return nil, false
+
+	// Copy `.text`, `.rdata`, and initialized `.data` payloads.
+	if text_size > 0 {
+		_ = memory.bytes_copy(file[text_raw_offset : text_raw_offset + int(text_size)], cg.code.data[:text_size])
+	}
+	if rdata_sec_num > 0 {
+		_ = memory.bytes_copy(file[rdata_raw_offset : rdata_raw_offset + int(rdata_size)], cg.rodata.data[:rdata_size])
+	}
+	if data_sec_num > 0 && !data_is_bss {
+		_ = memory.bytes_copy(file[data_raw_offset : data_raw_offset + int(data_size)], static_data_bytes[:data_size])
+	}
+
+	// Emit COFF relocation tables with in-place section-relative addends.
+	reloc_text_cursor := coff_obj_begin_reloc_table(file, reloc_text_offset, reloc_text_count)
+	reloc_rdata_cursor := coff_obj_begin_reloc_table(file, reloc_rdata_offset, reloc_rdata_count)
+	reloc_data_cursor := coff_obj_begin_reloc_table(file, reloc_data_offset, reloc_data_count)
+
+	// 1. Foreign procedure jump stubs (`E9 00 00 00 00` -> `IMAGE_REL_AMD64_REL32`, addend 0).
+	for fi in 0 ..< foreign_count {
+		stub_off := program.symbols[foreign_syms[fi]].code_offset
+		pe_put_u32(file, text_raw_offset + int(stub_off + 1), 0)
+		coff_obj_put_reloc(file, reloc_text_cursor, stub_off + 1, foreign_sym_indices[fi], COFF_OBJ_REL_AMD64_REL32)
+		reloc_text_cursor += COFF_OBJ_RELOCATION_SIZE
+	}
+
+	// 2. CRT-free startup `call ExitProcess` (`E8 00 00 00 00` -> `IMAGE_REL_AMD64_REL32`, addend 0).
+	if has_entry {
+		pe_put_u32(file, text_raw_offset + int(crt_call_exit_off), 0)
+		coff_obj_put_reloc(file, reloc_text_cursor, crt_call_exit_off, exit_process_sym, COFF_OBJ_REL_AMD64_REL32)
+		reloc_text_cursor += COFF_OBJ_RELOCATION_SIZE
+	}
+
+	// 3. Cross-section `.text` and `.rdata` patches.
+	for i in u32(0) ..< cg.patch_count {
+		pt := cg.patches[i]
+		if pt.kind == .Rodata_Rip32 {
+			if rdata_sec_num == 0 do return nil, false
+			pe_put_u32(file, text_raw_offset + int(pt.code_offset), u64(pt.target))
+			coff_obj_put_reloc(file, reloc_text_cursor, pt.code_offset, rdata_sym, COFF_OBJ_REL_AMD64_REL32)
+			reloc_text_cursor += COFF_OBJ_RELOCATION_SIZE
+		} else if pt.kind == .Data_Rip32 {
+			if data_sec_num == 0 do return nil, false
+			pe_put_u32(file, text_raw_offset + int(pt.code_offset), u64(pt.target))
+			coff_obj_put_reloc(file, reloc_text_cursor, pt.code_offset, data_sym, COFF_OBJ_REL_AMD64_REL32)
+			reloc_text_cursor += COFF_OBJ_RELOCATION_SIZE
+		} else if pt.kind == .Proc_Addr64 {
+			target_off := program.symbols[pt.target].code_offset
+			pe_put_u64(file, text_raw_offset + int(pt.code_offset), u64(target_off))
+			coff_obj_put_reloc(file, reloc_text_cursor, pt.code_offset, text_sym, COFF_OBJ_REL_AMD64_ADDR64)
+			reloc_text_cursor += COFF_OBJ_RELOCATION_SIZE
+		} else if pt.kind == .Rodata_64 {
+			if rdata_sec_num == 0 do return nil, false
+			pe_put_u64(file, text_raw_offset + int(pt.code_offset), u64(pt.target))
+			coff_obj_put_reloc(file, reloc_text_cursor, pt.code_offset, rdata_sym, COFF_OBJ_REL_AMD64_ADDR64)
+			reloc_text_cursor += COFF_OBJ_RELOCATION_SIZE
+		} else if pt.kind == .Data_64 {
+			if data_sec_num == 0 do return nil, false
+			pe_put_u64(file, text_raw_offset + int(pt.code_offset), u64(pt.target))
+			coff_obj_put_reloc(file, reloc_text_cursor, pt.code_offset, data_sym, COFF_OBJ_REL_AMD64_ADDR64)
+			reloc_text_cursor += COFF_OBJ_RELOCATION_SIZE
+		} else if pt.kind == .Rodata_Ptr64 {
+			if rdata_sec_num == 0 do return nil, false
+			pe_put_u64(file, rdata_raw_offset + int(pt.code_offset), u64(pt.target))
+			coff_obj_put_reloc(file, reloc_rdata_cursor, pt.code_offset, rdata_sym, COFF_OBJ_REL_AMD64_ADDR64)
+			reloc_rdata_cursor += COFF_OBJ_RELOCATION_SIZE
+		}
+	}
+
+	// 4. Static `.data` pointer relocations (library objects).
+	for di in u32(0) ..< data_reloc_count {
+		dr := data_relocs[di]
+		target_sym := text_sym
+		if !dr.is_text {
+			if rdata_sec_num == 0 do return nil, false
+			target_sym = rdata_sym
+		}
+		pe_put_u64(file, data_raw_offset + int(dr.offset), u64(dr.target))
+		coff_obj_put_reloc(file, reloc_data_cursor, dr.offset, target_sym, COFF_OBJ_REL_AMD64_ADDR64)
+		reloc_data_cursor += COFF_OBJ_RELOCATION_SIZE
+	}
+
+	// Write COFF symbol table and string table.
+	pe_put_u32(file, strtab_offset, u64(strtab_size))
+	str_cursor := 4
+	for si in u32(0) ..< sym_count {
+		sym := symbols[si]
+		ent := symtab_offset + int(si) * COFF_OBJ_SYMBOL_SIZE
+		if sym.is_aux_weak {
+			pe_put_u32(file, ent + 0, u64(sym.aux_tag_index))
+			pe_put_u32(file, ent + 4, u64(sym.aux_characteristics))
+			continue
+		}
+		nb := transmute([]u8)sym.name
+		if len(nb) <= 8 {
+			for i in 0 ..< len(nb) do file[ent + i] = nb[i]
+		} else {
+			pe_put_u32(file, ent + 0, 0)
+			pe_put_u32(file, ent + 4, u64(str_cursor))
+			_ = memory.bytes_copy(file[strtab_offset + str_cursor : strtab_offset + str_cursor + len(nb)], nb)
+			file[strtab_offset + str_cursor + len(nb)] = 0
+			str_cursor += len(nb) + 1
+		}
+		pe_put_u32(file, ent + 8, u64(sym.value))
+		pe_put_u16(file, ent + 12, u64(sym.section))
+		pe_put_u16(file, ent + 14, u64(sym.type_field))
+		file[ent + 16] = sym.storage_class
+		file[ent + 17] = sym.aux_count
+	}
+
+	// Write 20-byte COFF file header and 40-byte section headers.
+	pe_put_u16(file, 0, u64(COFF_OBJ_MACHINE_AMD64))
+	pe_put_u16(file, 2, u64(section_count))
+	pe_put_u32(file, 4, 0) // TimeDateStamp = 0 for deterministic output
+	pe_put_u32(file, 8, u64(symtab_offset))
+	pe_put_u32(file, 12, u64(sym_count))
+	pe_put_u16(file, 16, 0) // SizeOfOptionalHeader = 0
+	pe_put_u16(file, 18, 0) // Characteristics = 0
+
+	for idx in u16(0) ..< section_count {
+		coff_obj_write_section_header(file, COFF_OBJ_HEADER_SIZE + int(idx) * COFF_OBJ_SECTION_HEADER_SIZE, sections[idx])
+	}
+
+	return file, true
+}
+
+// Windows x86-64 COFF relocatable object file (`.obj`) for linking via `lld-link` / MSVC `link.exe`.
+compile_to_coff_object :: proc(
+	arena:       ^memory.Arena,
+	program:     ^checker.Program,
+	output_path: string,
+	release:     bool = false,
+	no_simd:     bool = false,
+) -> bool {
+	bytes, ok := build_coff_object_bytes(arena, program, release, no_simd)
+	if !ok do return false
+	return checker.sys_write_file(arena, output_path, bytes, false)
+}

@@ -6,13 +6,19 @@
 // and binary image output (`output_image`, `output_rebases`, `output_code_references`, `output_write`).
 
 #import "base:intrinsics"
+#import "base:target"
 #import "formula:memory"
 #import "formula:strings"
 #import "formula:lexer"
 #import "formula:parser"
+#import "formula:windows"
 
 SYS_MKDIR     :: 83
-WS_ARENA_SIZE :: int(2) * 1024 * 1024 * 1024
+#if target.OS == .Windows {
+	WS_ARENA_SIZE :: int(256) * 1024 * 1024
+} else {
+	WS_ARENA_SIZE :: int(2) * 1024 * 1024 * 1024
+}
 WS_MAX_COUNT  :: 16
 WS_MAP_FLAGS  :: uintptr(0x4022) // MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
 
@@ -22,7 +28,11 @@ program_destroy_workspaces :: proc(p: ^Program) {
 	for i := u32(0); i < p.workspace_count; i += 1 {
 		slab := p.workspaces[i].arena_slab
 		if len(slab) > 0 {
-			_ = intrinsics.syscall(SYS_MUNMAP, uintptr(raw_data(slab)), uintptr(len(slab)))
+			#if target.OS == .Windows {
+				_ = windows.VirtualFree(raw_data(slab), 0, windows.MEM_RELEASE)
+			} else {
+				_ = intrinsics.syscall(SYS_MUNMAP, uintptr(raw_data(slab)), uintptr(len(slab)))
+			}
 			p.workspaces[i].arena_slab = nil
 		}
 	}
@@ -31,16 +41,32 @@ program_destroy_workspaces :: proc(p: ^Program) {
 
 workspace_mkdir_all :: proc(arena: ^memory.Arena, path: string) {
 	bytes := transmute([]u8)path
-	for i := 1; i < len(bytes); i += 1 {
-		if bytes[i] == '/' {
-			if cstr, ok := path_cstr(arena, path[:i]); ok {
-				_ = intrinsics.syscall(SYS_MKDIR, uintptr(cstr), 0o755)
+	#if target.OS == .Windows {
+		for i := 1; i < len(bytes); i += 1 {
+			if path_is_sep(bytes[i]) {
+				if i == 2 && path_has_drive_prefix(path) do continue
+				if wpath, _, wok := win_utf8_to_utf16(arena, path[:i], true); wok {
+					_ = windows.CreateDirectoryW(wpath, nil)
+				}
 			}
 		}
-	}
-	if len(path) > 0 {
-		if cstr, ok := path_cstr(arena, path); ok {
-			_ = intrinsics.syscall(SYS_MKDIR, uintptr(cstr), 0o755)
+		if len(path) > 0 && !(len(path) == 2 && path_has_drive_prefix(path)) {
+			if wpath, _, wok := win_utf8_to_utf16(arena, path, true); wok {
+				_ = windows.CreateDirectoryW(wpath, nil)
+			}
+		}
+	} else {
+		for i := 1; i < len(bytes); i += 1 {
+			if bytes[i] == '/' {
+				if cstr, ok := path_cstr(arena, path[:i]); ok {
+					_ = intrinsics.syscall(SYS_MKDIR, uintptr(cstr), 0o755)
+				}
+			}
+		}
+		if len(path) > 0 {
+			if cstr, ok := path_cstr(arena, path); ok {
+				_ = intrinsics.syscall(SYS_MKDIR, uintptr(cstr), 0o755)
+			}
 		}
 	}
 }
@@ -283,7 +309,7 @@ workspace_get :: proc(p: ^Program, handle: i64) -> ^Workspace_State {
 }
 
 workspace_resolve_path :: proc(arena: ^memory.Arena, parent: ^Program, file_index: u32, rel_path: string) -> string {
-	if strings.has_prefix(rel_path, "/") do return path_normalize(arena, rel_path)
+	if path_is_absolute(rel_path) do return path_normalize(arena, rel_path)
 	if file_index < parent.file_count {
 		orig := parent.files[file_index].origin_file
 		if orig < parent.file_count {
@@ -742,12 +768,27 @@ ct_eval_host_builtin :: proc(ev: ^Ct_Eval, file_index: u32, bi: u32, args_node: 
 		}
 		idx := p.workspace_count
 		p.workspace_count += 1
-		mapped := i64(intrinsics.syscall(SYS_MMAP, 0, uintptr(WS_ARENA_SIZE), 3, WS_MAP_FLAGS, ~uintptr(0), 0))
-		if mapped < 0 && mapped >= -4095 {
-			ct_fail(ev, file_index, tok, "failed to map workspace arena")
-			return Ct_Value{}
+		slab: []u8
+		#if target.OS == .Windows {
+			alloc_size := WS_ARENA_SIZE
+			base := windows.VirtualAlloc(nil, uint(alloc_size), windows.MEM_RESERVE | windows.MEM_COMMIT, windows.PAGE_READWRITE)
+			if base == nil {
+				alloc_size = int(128) * 1024 * 1024
+				base = windows.VirtualAlloc(nil, uint(alloc_size), windows.MEM_RESERVE | windows.MEM_COMMIT, windows.PAGE_READWRITE)
+			}
+			if base == nil {
+				ct_fail(ev, file_index, tok, "failed to map workspace arena")
+				return Ct_Value{}
+			}
+			slab = ([^]u8)(base)[:alloc_size]
+		} else {
+			mapped := i64(intrinsics.syscall(SYS_MMAP, 0, uintptr(WS_ARENA_SIZE), 3, WS_MAP_FLAGS, ~uintptr(0), 0))
+			if mapped < 0 && mapped >= -4095 {
+				ct_fail(ev, file_index, tok, "failed to map workspace arena")
+				return Ct_Value{}
+			}
+			slab = ([^]u8)(uintptr(mapped))[:WS_ARENA_SIZE]
 		}
-		slab := ([^]u8)(uintptr(mapped))[:WS_ARENA_SIZE]
 		p.workspaces[idx] = Workspace_State{
 			arena_slab = slab,
 			arena      = memory.arena_make(slab),
@@ -771,7 +812,7 @@ ct_eval_host_builtin :: proc(ev: ^Ct_Eval, file_index: u32, bi: u32, args_node: 
 
 	if bi == BUILTIN_HOST_OUTPUT_WRITE {
 		name := args[0].str_val
-		if len(name) == 0 || strings.has_prefix(name, "/") || strings.contains(name, "..") {
+		if len(name) == 0 || path_is_absolute(name) || strings.contains(name, "..") {
 			return Ct_Value{kind = .Int, type_id = TYPE_BOOL, int_val = 0}
 		}
 		bval := args[1]
@@ -792,7 +833,7 @@ ct_eval_host_builtin :: proc(ev: ^Ct_Eval, file_index: u32, bi: u32, args_node: 
 			workspace_mkdir_all(p.arena, p.output_dir)
 			full_path = path_join(p.arena, p.output_dir, name)
 		}
-		if slash := strings.last_index_byte(full_path, '/'); slash > 0 {
+		if slash := path_last_sep(full_path); slash > 0 {
 			workspace_mkdir_all(p.arena, full_path[:slash])
 		}
 		wok := sys_write_file(p.arena, full_path, out_buf, exec_flag)
