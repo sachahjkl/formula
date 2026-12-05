@@ -19,18 +19,40 @@ module threads
 // ```
 
 import "base:compiler"
+import "base:intrinsics"
 import "base:target"
 import "formula:linux"
 import "formula:windows"
 
-// Entry procedure executed on a newly spawned worker thread.
+// Scheduling priority hint for high-level worker threads.
+Thread_Priority :: enum u8 {
+	Normal = 0,
+	Low    = 1,
+	High   = 2,
+}
+
+// Entry procedure executed on a newly spawned low-level worker thread.
 Thread_Entry :: #type proc "contextless" (user_data: rawptr)
+
+// Entry procedure executed on a high-level heap-allocated `Thread`.
+Thread_Proc :: #type proc(t: ^Thread)
 
 // Portable handle to a joinable host OS worker thread.
 // The zero value represents an inactive or already-joined thread.
 Thread :: struct {
-	handle:  rawptr, // OS thread handle on Windows, or thread control pointer on Linux
-	backing: []u8,   // owned virtual memory backing released by `thread_join`
+	handle:        rawptr,          // OS thread handle on Windows, or thread control pointer on Linux
+	backing:       []u8,            // owned virtual memory backing released by `thread_join`
+	procedure:     Thread_Proc,     // high-level callback executed by `start`
+	data:          rawptr,          // user data pointer accessible from `Thread_Proc`
+	user_index:    int,             // caller-owned index field
+	init_context:  Maybe(Context),  // optional context installed on worker thread entry
+	priority:      Thread_Priority, // requested scheduling priority hint
+	self_cleanup:  bool,            // when true, worker releases `Thread` after completion
+	done:          Atomic(bool),    // set to true after the high-level worker callback returns
+	_started:      Atomic(u32),     // synchronized handoff before worker reads `handle`/`backing`
+	_self_backing: []u8,            // owned virtual memory backing for heap-allocated `^Thread`
+	_payload:      []u8,            // optional virtual memory backing for boxed callback arguments
+	_joined:       bool,            // guards against double-join between `join` and `destroy`
 }
 
 USE_WINDOWS :: target.OS == .Windows || (compiler.HOST_OS == .Windows && target.OS == .Linux)
@@ -243,4 +265,402 @@ yield :: proc "contextless" () {
 	} else when USE_LINUX {
 		linux.thread_yield()
 	}
+}
+
+// ============================================================================
+// High-Level Heap-Allocated Worker Threads
+// ============================================================================
+
+@(private)
+DETACHED_REAP_CAPACITY :: 256
+
+@(private)
+Detached_Linux_Stack :: struct {
+	control: rawptr,
+	backing: []u8,
+}
+
+@(private)
+detached_reap_lock: Atomic(u32)
+
+@(private)
+detached_reap_list: [DETACHED_REAP_CAPACITY]Detached_Linux_Stack
+
+@(private)
+detached_reap_count: int
+
+@(private)
+detached_reap_lock_acquire :: proc "contextless" () {
+	for {
+		_, acquired := detached_reap_lock.compare_exchange(0, 1, .Acquire, .Relaxed)
+		if acquired do return
+		for detached_reap_lock.load(.Relaxed) != 0 {
+			intrinsics.cpu_relax()
+		}
+	}
+}
+
+@(private)
+detached_reap_lock_release :: proc "contextless" () {
+	detached_reap_lock.store(0, .Release)
+}
+
+@(private)
+detached_reap_sweep_locked :: proc() {
+	when USE_LINUX {
+		index := 0
+		for index < detached_reap_count {
+			entry := detached_reap_list[index]
+			control := (^Linux_Thread_Control)(entry.control)
+			if control == nil || control.tid.load(.Acquire) == 0 {
+				if len(entry.backing) > 0 {
+					_ = linux.memory_free(entry.backing)
+				}
+				detached_reap_count -= 1
+				detached_reap_list[index] = detached_reap_list[detached_reap_count]
+				detached_reap_list[detached_reap_count] = {}
+				continue
+			}
+			index += 1
+		}
+	}
+}
+
+@(private)
+detached_reap_sweep :: proc() {
+	when USE_LINUX {
+		detached_reap_lock_acquire()
+		detached_reap_sweep_locked()
+		detached_reap_lock_release()
+	}
+}
+
+@(private)
+detached_reap_push :: proc(control: rawptr, backing: []u8) {
+	when USE_LINUX {
+		if len(backing) == 0 do return
+		for {
+			detached_reap_lock_acquire()
+			detached_reap_sweep_locked()
+			if detached_reap_count < DETACHED_REAP_CAPACITY {
+				detached_reap_list[detached_reap_count] = Detached_Linux_Stack{
+					control = control,
+					backing = backing,
+				}
+				detached_reap_count += 1
+				detached_reap_lock_release()
+				return
+			}
+			detached_reap_lock_release()
+			yield()
+		}
+	} else {
+		_ = control
+		_ = backing
+	}
+}
+
+@(private)
+thread_mem_allocate :: proc(size: int) -> (bytes: []u8, ok: bool) {
+	if size <= 0 do return nil, false
+	when USE_WINDOWS {
+		return windows.memory_allocate(size)
+	} else when USE_LINUX {
+		return linux.memory_allocate(size)
+	} else {
+		return nil, false
+	}
+}
+
+@(private)
+thread_mem_free :: proc(bytes: []u8) {
+	if len(bytes) == 0 do return
+	when USE_WINDOWS {
+		_ = windows.memory_free(bytes)
+	} else when USE_LINUX {
+		_ = linux.memory_free(bytes)
+	}
+}
+
+@(private)
+high_level_thread_entry :: proc "contextless" (raw: rawptr) {
+	t := (^Thread)(raw)
+	if t == nil do return
+	// Wait until parent publishes `handle` and `backing` so `self_cleanup` cannot race them.
+	for t._started.load(.Acquire) == 0 {
+		intrinsics.cpu_relax()
+	}
+
+	worker_context := context_default()
+	if init_ctx, has_ctx := t.init_context.?; has_ctx {
+		worker_context = init_ctx
+	}
+	context = worker_context
+
+	if t.procedure != nil {
+		t.procedure(t)
+	}
+	t.done.store(true, .Release)
+
+	if t.self_cleanup {
+		os_handle := t.handle
+		os_backing := t.backing
+		payload := t._payload
+		self_backing := t._self_backing
+		if len(payload) > 0 {
+			thread_mem_free(payload)
+		}
+		when USE_WINDOWS {
+			if len(os_backing) > 0 {
+				_ = windows.memory_free(os_backing)
+			}
+			if os_handle != nil {
+				_ = windows.file_close(windows.Handle(os_handle))
+			}
+			if len(self_backing) > 0 {
+				thread_mem_free(self_backing)
+			}
+		} else when USE_LINUX {
+			if len(self_backing) > 0 {
+				thread_mem_free(self_backing)
+			}
+			// Defer unmapping our own Linux stack until after SYS_EXIT clears `control.tid`.
+			detached_reap_push(os_handle, os_backing)
+		} else {
+			if len(self_backing) > 0 {
+				thread_mem_free(self_backing)
+			}
+		}
+	}
+}
+
+@(private)
+start_checked :: proc(t: ^Thread) -> bool {
+	if t == nil || t.procedure == nil || t.handle != nil do return false
+	detached_reap_sweep()
+	t.done.store(false, .Release)
+	t._started.store(0, .Release)
+	t._joined = false
+	spawned, ok := thread_spawn(high_level_thread_entry, rawptr(t))
+	if !ok do return false
+	t.handle = spawned.handle
+	t.backing = spawned.backing
+	t._started.store(1, .Release)
+	return true
+}
+
+@(private)
+No_Data_Runner_Proc :: #type proc()
+
+@(private)
+no_data_runner :: proc(t: ^Thread) {
+	if t == nil || t.data == nil do return
+	fn := transmute(No_Data_Runner_Proc)(t.data)
+	fn()
+}
+
+@(private)
+With_Data_Box :: struct {
+	data: rawptr,
+	fn:   proc(data: rawptr),
+}
+
+@(private)
+with_data_runner :: proc(t: ^Thread) {
+	if t == nil || len(t._payload) < size_of(With_Data_Box) do return
+	box := (^With_Data_Box)(raw_data(t._payload))
+	if box.fn != nil {
+		box.fn(box.data)
+	}
+}
+
+// Allocates a new suspended `Thread` configured to invoke fn with optional priority.
+// Call `start` to launch the thread and `destroy` to release it.
+create :: proc(fn: Thread_Proc, priority: Thread_Priority = .Normal) -> ^Thread {
+	if fn == nil do return nil
+	detached_reap_sweep()
+	mem, ok := thread_mem_allocate(size_of(Thread))
+	if !ok || len(mem) < size_of(Thread) do return nil
+	t := (^Thread)(raw_data(mem))
+	t^ = Thread{
+		procedure     = fn,
+		priority      = priority,
+		_self_backing = mem,
+	}
+	return t
+}
+
+// Starts a `Thread` previously created with `create`.
+start :: proc(t: ^Thread) {
+	_ = start_checked(t)
+}
+
+// Blocks until high-level `Thread` t has finished executing.
+join :: proc(t: ^Thread) {
+	if t == nil || t._joined do return
+	if t.handle != nil {
+		_ = thread_join(t)
+	}
+	t._joined = true
+}
+
+// Joins t if still active, releases any boxed argument memory, and frees t.
+destroy :: proc(t: ^Thread) {
+	if t == nil do return
+	if !t._joined && t.handle != nil {
+		join(t)
+	}
+	if len(t._payload) > 0 {
+		payload := t._payload
+		t._payload = nil
+		thread_mem_free(payload)
+	}
+	if len(t._self_backing) > 0 {
+		backing := t._self_backing
+		t._self_backing = nil
+		thread_mem_free(backing)
+	}
+}
+
+// Reports whether high-level `Thread` t has finished executing its callback.
+is_done :: proc(t: ^Thread) -> bool {
+	if t == nil do return true
+	return t.done.load(.Acquire)
+}
+
+// Creates and immediately starts a worker thread running fn().
+create_and_start :: proc(
+	fn:           proc(),
+	init_context: Maybe(Context) = nil,
+	priority:     Thread_Priority = .Normal,
+	self_cleanup: bool = false,
+	name:         string = "",
+) -> ^Thread {
+	_ = name
+	if fn == nil do return nil
+	t := create(no_data_runner, priority)
+	if t == nil do return nil
+	t.data = transmute(rawptr)fn
+	t.init_context = init_context
+	t.self_cleanup = self_cleanup
+	if !start_checked(t) {
+		destroy(t)
+		return nil
+	}
+	return t
+}
+
+// Creates and immediately starts a worker thread running fn(data).
+create_and_start_with_data :: proc(
+	data:         rawptr,
+	fn:           proc(data: rawptr),
+	init_context: Maybe(Context) = nil,
+	priority:     Thread_Priority = .Normal,
+	self_cleanup: bool = false,
+	name:         string = "",
+) -> ^Thread {
+	_ = name
+	if fn == nil do return nil
+	payload, payload_ok := thread_mem_allocate(size_of(With_Data_Box))
+	if !payload_ok || len(payload) < size_of(With_Data_Box) do return nil
+	box := (^With_Data_Box)(raw_data(payload))
+	box^ = With_Data_Box{data = data, fn = fn}
+	t := create(with_data_runner, priority)
+	if t == nil {
+		thread_mem_free(payload)
+		return nil
+	}
+	t.data = data
+	t.init_context = init_context
+	t.self_cleanup = self_cleanup
+	t._payload = payload
+	if !start_checked(t) {
+		destroy(t)
+		return nil
+	}
+	return t
+}
+
+// Creates and immediately starts a worker thread running fn(data) with a copied value of type T.
+create_and_start_with_poly_data :: proc(
+	data:         $T,
+	fn:           proc(data: T),
+	init_context: Maybe(Context) = nil,
+	priority:     Thread_Priority = .Normal,
+	self_cleanup: bool = false,
+	name:         string = "",
+) -> ^Thread {
+	_ = name
+	if fn == nil do return nil
+	Box :: struct {
+		data: T,
+		fn:   proc(data: T),
+	}
+	runner :: proc(t: ^Thread) {
+		if t == nil || len(t._payload) < size_of(Box) do return
+		box := (^Box)(raw_data(t._payload))
+		if box.fn != nil {
+			box.fn(box.data)
+		}
+	}
+	payload, payload_ok := thread_mem_allocate(size_of(Box))
+	if !payload_ok || len(payload) < size_of(Box) do return nil
+	box := (^Box)(raw_data(payload))
+	box^ = Box{data = data, fn = fn}
+	t := create(runner, priority)
+	if t == nil {
+		thread_mem_free(payload)
+		return nil
+	}
+	t.init_context = init_context
+	t.self_cleanup = self_cleanup
+	t._payload = payload
+	if !start_checked(t) {
+		destroy(t)
+		return nil
+	}
+	return t
+}
+
+// Creates and immediately starts a worker thread running fn(arg1, arg2) with copied values of types T1 and T2.
+create_and_start_with_poly_data2 :: proc(
+	arg1:         $T1,
+	arg2:         $T2,
+	fn:           proc(arg1: T1, arg2: T2),
+	init_context: Maybe(Context) = nil,
+	priority:     Thread_Priority = .Normal,
+	self_cleanup: bool = false,
+	name:         string = "",
+) -> ^Thread {
+	_ = name
+	if fn == nil do return nil
+	Box :: struct {
+		arg1: T1,
+		arg2: T2,
+		fn:   proc(arg1: T1, arg2: T2),
+	}
+	runner :: proc(t: ^Thread) {
+		if t == nil || len(t._payload) < size_of(Box) do return
+		box := (^Box)(raw_data(t._payload))
+		if box.fn != nil {
+			box.fn(box.arg1, box.arg2)
+		}
+	}
+	payload, payload_ok := thread_mem_allocate(size_of(Box))
+	if !payload_ok || len(payload) < size_of(Box) do return nil
+	box := (^Box)(raw_data(payload))
+	box^ = Box{arg1 = arg1, arg2 = arg2, fn = fn}
+	t := create(runner, priority)
+	if t == nil {
+		thread_mem_free(payload)
+		return nil
+	}
+	t.init_context = init_context
+	t.self_cleanup = self_cleanup
+	t._payload = payload
+	if !start_checked(t) {
+		destroy(t)
+		return nil
+	}
+	return t
 }

@@ -1362,7 +1362,9 @@ static Operand check_conversion(Checker *c, u32 node, u32 type, u32 value_node, 
         if (convert_to(c, value_node, &value, type, "the value of the conversion")) result = value_operand(type);
     } else if (!convertible(c, value.type, type)) {
         error_with_type(c, node, "this value does not convert to the type", type);
-    } else if (value.mode == MODE_CONSTANT && type_is_numeric(types, type) && (k->kinds[value.constant] == CONSTANT_INTEGER || k->kinds[value.constant] == CONSTANT_BOOLEAN) && type_is_integer(types, type)) {
+    } else if (value.mode == MODE_CONSTANT && (k->kinds[value.constant] == CONSTANT_INTEGER || k->kinds[value.constant] == CONSTANT_BOOLEAN) &&
+               ((type_is_numeric(types, type) && type_is_integer(types, type)) ||
+                types->kinds[type] == KIND_POINTER || types->kinds[type] == KIND_MULTI_POINTER || types->kinds[type] == KIND_RAWPTR)) {
         Int128 r = int128_truncate(k->integers[value.constant], (u32)types->sizes[type] * 8, type_is_signed(types, type));
         result = constant_operand(type, constant_integer(c, r));
     } else {
