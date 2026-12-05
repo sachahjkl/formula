@@ -312,6 +312,136 @@ memory_free :: proc(bytes: []u8) -> bool {
 	}
 }
 
+// Reserves `size` bytes of inaccessible virtual address space without committing physical memory.
+vmem_reserve :: proc(size: uint) -> (memory_slice: []u8, err: Error) {
+	if size == 0 do return nil, .Invalid_Argument
+	when USE_WINDOWS {
+		base := windows.VirtualAlloc(nil, size, windows.MEM_RESERVE, windows.PAGE_NOACCESS)
+		if base == nil do return nil, .IO_Error
+		return ([^]u8)(base)[:int(size)], .None
+	} else when USE_LINUX {
+		mapped: i64
+		if linux.linux_slots.mmap != nil {
+			mapped = linux.linux_slots.mmap(nil, u64(size), linux.PROT_NONE, linux.MAP_PRIVATE | linux.MAP_ANONYMOUS, -1, 0)
+		} else {
+			mapped = i64(intrinsics.syscall(
+				linux.SYS_MMAP,
+				0,
+				uintptr(size),
+				uintptr(u32(linux.PROT_NONE)),
+				uintptr(u32(linux.MAP_PRIVATE | linux.MAP_ANONYMOUS)),
+				uintptr(i64(-1)),
+				0,
+			))
+		}
+		if mapped < 0 && mapped >= -4095 do return nil, linux_errno_to_error(mapped)
+		return ([^]u8)(uintptr(mapped))[:int(size)], .None
+	} else {
+		return nil, .Unsupported
+	}
+}
+
+// Commits `size` bytes of previously reserved virtual memory at `ptr` with read-write access.
+vmem_commit :: proc(ptr: rawptr, size: uint) -> Error {
+	if ptr == nil || size == 0 do return .Invalid_Argument
+	when USE_WINDOWS {
+		committed := windows.VirtualAlloc(ptr, size, windows.MEM_COMMIT, windows.PAGE_READWRITE)
+		if committed == nil do return .IO_Error
+		return .None
+	} else when USE_LINUX {
+		prot := linux.PROT_READ | linux.PROT_WRITE
+		status: i64
+		if linux.linux_slots.mprotect != nil {
+			status = linux.linux_slots.mprotect(ptr, u64(size), prot)
+		} else {
+			status = i64(intrinsics.syscall(linux.SYS_MPROTECT, uintptr(ptr), uintptr(size), uintptr(u32(prot))))
+		}
+		if status < 0 do return linux_errno_to_error(status)
+		return .None
+	} else {
+		return .Unsupported
+	}
+}
+
+// Decommits `size` bytes of virtual memory at `ptr`, releasing backing physical pages while keeping the address range reserved.
+vmem_decommit :: proc(ptr: rawptr, size: uint) -> Error {
+	if ptr == nil || size == 0 do return .Invalid_Argument
+	when USE_WINDOWS {
+		if windows.VirtualFree(ptr, size, windows.MEM_DECOMMIT) == 0 do return .IO_Error
+		return .None
+	} else when USE_LINUX {
+		status: i64
+		if linux.linux_slots.mprotect != nil {
+			status = linux.linux_slots.mprotect(ptr, u64(size), linux.PROT_NONE)
+		} else {
+			status = i64(intrinsics.syscall(linux.SYS_MPROTECT, uintptr(ptr), uintptr(size), uintptr(u32(linux.PROT_NONE))))
+		}
+		if status < 0 do return linux_errno_to_error(status)
+		_ = intrinsics.syscall(linux.SYS_MADVISE, uintptr(ptr), uintptr(size), uintptr(u32(linux.MADV_DONTNEED)))
+		return .None
+	} else {
+		return .Unsupported
+	}
+}
+
+// Releases a reserved virtual memory region previously obtained from `vmem_reserve`.
+vmem_release :: proc(ptr: rawptr, size: uint) {
+	if ptr == nil do return
+	when USE_WINDOWS {
+		_ = size
+		_ = windows.VirtualFree(ptr, 0, windows.MEM_RELEASE)
+	} else when USE_LINUX {
+		if size == 0 do return
+		if linux.linux_slots.munmap != nil {
+			_ = linux.linux_slots.munmap(ptr, u64(size))
+		} else {
+			_ = intrinsics.syscall(linux.SYS_MUNMAP, uintptr(ptr), uintptr(size))
+		}
+	} else {
+		_ = size
+	}
+}
+
+// Updates page protection flags on `size` bytes starting at `ptr`.
+vmem_protect :: proc(ptr: rawptr, size: uint, read: bool, write: bool, exec: bool) -> Error {
+	if ptr == nil || size == 0 do return .Invalid_Argument
+	when USE_WINDOWS {
+		prot := windows.PAGE_NOACCESS
+		if exec && write {
+			prot = windows.PAGE_EXECUTE_READWRITE
+		} else if exec && read {
+			prot = windows.PAGE_EXECUTE_READ
+		} else if exec {
+			prot = windows.PAGE_EXECUTE
+		} else if write {
+			prot = windows.PAGE_READWRITE
+		} else if read {
+			prot = windows.PAGE_READONLY
+		}
+		previous: u32 = 0
+		if windows.VirtualProtect(ptr, size, prot, &previous) == 0 do return .IO_Error
+		return .None
+	} else when USE_LINUX {
+		prot := linux.PROT_NONE
+		if read do prot |= linux.PROT_READ
+		if write do prot |= linux.PROT_WRITE
+		if exec do prot |= linux.PROT_EXEC
+		status: i64
+		if linux.linux_slots.mprotect != nil {
+			status = linux.linux_slots.mprotect(ptr, u64(size), prot)
+		} else {
+			status = i64(intrinsics.syscall(linux.SYS_MPROTECT, uintptr(ptr), uintptr(size), uintptr(u32(prot))))
+		}
+		if status < 0 do return linux_errno_to_error(status)
+		return .None
+	} else {
+		_ = read
+		_ = write
+		_ = exec
+		return .Unsupported
+	}
+}
+
 @(private)
 Heap_Allocation_Header :: struct {
 	base:       rawptr,
@@ -402,6 +532,13 @@ heap_allocator_proc :: proc(
 		if !heap_free_pointer(old_memory) do return nil, false
 		return nil, true
 	case .Free_All:
+		return nil, false
+	case .Query_Features:
+		if old_memory != nil {
+			(^memory.Allocator_Mode_Set)(old_memory)^ = {.Allocate, .Allocate_Non_Zeroed, .Resize, .Resize_Non_Zeroed, .Free, .Query_Features}
+		}
+		return nil, true
+	case .Query_Info:
 		return nil, false
 	}
 	return nil, false
@@ -2475,6 +2612,17 @@ path_abs :: proc(allocator: Allocator, target_path: string) -> (result: string, 
 	return strings.clone(allocator, cleaned)
 }
 
+// Resolves `target_path` to a cleaned absolute path allocated with `allocator`, returning `.None` on success or an `Error`.
+get_absolute_path :: proc(target_path: string, allocator: Allocator = Allocator{}) -> (absolute_path: string, err: Error) {
+	if len(target_path) == 0 do return "", .Invalid_Argument
+	actual := allocator
+	if actual.procedure == nil do actual = context.allocator
+	if actual.procedure == nil do return "", .Invalid_Argument
+	resolved, ok := path_abs(actual, target_path)
+	if !ok do return "", .IO_Error
+	return resolved, .None
+}
+
 // Returns the number of logical processors available to the current process,
 // or 1 when unavailable.
 processor_count :: proc() -> int {
@@ -3109,7 +3257,119 @@ list_directory :: proc(arena: ^memory.Arena, path: string) -> (entries: []Direct
 // Returns `.None` on success, `.Not_Exist` when missing, or another `Error` on failure.
 read_directory_entries_err :: proc(allocator: Allocator, dir_path: string) -> (entries: []File_Info, err: Error) {
 	if allocator.procedure == nil || len(dir_path) == 0 do return nil, .Invalid_Argument
-	when USE_LINUX {
+	when USE_WINDOWS {
+		pattern_builder := strings.allocator_builder_make(allocator, len(dir_path) + 2)
+		defer strings.allocator_builder_destroy(&pattern_builder)
+		if !strings.allocator_builder_append_string(&pattern_builder, dir_path) do return nil, .IO_Error
+		last := dir_path[len(dir_path) - 1]
+		if last != '/' && last != '\\' {
+			if !strings.allocator_builder_append_byte(&pattern_builder, '\\') do return nil, .IO_Error
+		}
+		if !strings.allocator_builder_append_byte(&pattern_builder, '*') do return nil, .IO_Error
+		wide_pattern: [1024]u16
+		if !utf8_path_to_utf16(strings.allocator_builder_to_string(&pattern_builder), wide_pattern[:]) do return nil, .Invalid_Argument
+
+		find_data: windows.Find_Data_W
+		find_handle, found := windows.find_first_file(&wide_pattern[0], &find_data)
+		if !found {
+			last_err := windows.last_error()
+			if last_err == windows.ERROR_FILE_NOT_FOUND && is_directory(dir_path) do return nil, .None
+			if last_err == windows.ERROR_FILE_NOT_FOUND || last_err == windows.ERROR_PATH_NOT_FOUND do return nil, .Not_Found
+			return nil, .IO_Error
+		}
+		defer _ = windows.find_close(find_handle)
+
+		list := collections.array_alloc_make(allocator, File_Info, 16)
+		defer collections.array_alloc_destroy(&list)
+
+		name_buf: [2048]u8
+		fail_err := Error.None
+		for {
+			name_arena := memory.arena_make(name_buf[:])
+			raw_name, decoded := utf16_to_utf8(&name_arena, &find_data.file_name[0])
+			if !decoded {
+				fail_err = .IO_Error
+				break
+			}
+			if raw_name != "." && raw_name != ".." {
+				cloned_name, name_ok := strings.clone(allocator, raw_name)
+				if !name_ok {
+					fail_err = .IO_Error
+					break
+				}
+				full_builder := strings.allocator_builder_make(allocator, len(dir_path) + 1 + len(raw_name))
+				full_ok := strings.allocator_builder_append_string(&full_builder, dir_path)
+				if full_ok && last != '/' && last != '\\' {
+					full_ok = strings.allocator_builder_append_byte(&full_builder, '\\')
+				}
+				if full_ok {
+					full_ok = strings.allocator_builder_append_string(&full_builder, raw_name)
+				}
+				if !full_ok {
+					strings.allocator_builder_destroy(&full_builder)
+					memory.allocator_free_string(allocator, cloned_name)
+					fail_err = .IO_Error
+					break
+				}
+				cloned_fullpath, clone_full_ok := strings.clone(allocator, strings.allocator_builder_to_string(&full_builder))
+				strings.allocator_builder_destroy(&full_builder)
+				if !clone_full_ok {
+					memory.allocator_free_string(allocator, cloned_name)
+					fail_err = .IO_Error
+					break
+				}
+				entry_is_dir := (find_data.file_attributes & windows.FILE_ATTRIBUTE_DIRECTORY) != 0
+				is_reparse := (find_data.file_attributes & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0
+				entry_type := File_Type.Regular
+				if is_reparse {
+					entry_type = .Symlink
+				} else if entry_is_dir {
+					entry_type = .Directory
+				}
+				info := File_Info{
+					name              = cloned_name,
+					fullpath          = cloned_fullpath,
+					size              = i64((u64(find_data.file_size_high) << 32) | u64(find_data.file_size_low)),
+					is_dir            = entry_is_dir,
+					type              = entry_type,
+					mode              = Permissions_Default_Directory if entry_is_dir else Permissions_Default_File,
+					modification_time = windows_filetime_to_time(find_data.last_write_low, find_data.last_write_high),
+					access_time       = windows_filetime_to_time(find_data.last_access_low, find_data.last_access_high),
+					creation_time     = windows_filetime_to_time(find_data.creation_time_low, find_data.creation_time_high),
+				}
+				if !collections.array_alloc_append(&list, info) {
+					memory.allocator_free_string(allocator, cloned_name)
+					memory.allocator_free_string(allocator, cloned_fullpath)
+					fail_err = .IO_Error
+					break
+				}
+			}
+			if !windows.find_next_file(find_handle, &find_data) do break
+		}
+
+		items := collections.array_alloc_slice(&list)
+		if fail_err != .None {
+			for item in items {
+				memory.allocator_free_string(allocator, item.name)
+				memory.allocator_free_string(allocator, item.fullpath)
+			}
+			return nil, fail_err
+		}
+		if len(items) == 0 do return nil, .None
+
+		result, slice_ok := memory.allocator_allocate_slice_non_zeroed(allocator, File_Info, len(items))
+		if !slice_ok {
+			for item in items {
+				memory.allocator_free_string(allocator, item.name)
+				memory.allocator_free_string(allocator, item.fullpath)
+			}
+			return nil, .IO_Error
+		}
+		for index in 0 ..< len(items) {
+			result[index] = items[index]
+		}
+		return result, .None
+	} else when USE_LINUX {
 		c_path: [4096]u8
 		if !utf8_path_to_cstring(dir_path, c_path[:]) do return nil, .Invalid_Argument
 		descriptor := linux.file_open(&c_path[0], linux.O_RDONLY | linux.O_DIRECTORY | linux.O_CLOEXEC, 0)
@@ -3273,6 +3533,161 @@ file_info_slice_delete :: proc(infos: []File_Info, allocator: Allocator = Alloca
 		if len(info.fullpath) > 0 do memory.allocator_free_string(target_allocator, info.fullpath)
 	}
 	memory.allocator_free_slice(target_allocator, infos)
+}
+
+@(private)
+file_info_name_less :: proc(left: File_Info, right: File_Info) -> bool {
+	return memory.bytes_compare(transmute([]u8)left.name, transmute([]u8)right.name) < 0
+}
+
+@(private)
+Walker_Frame :: struct {
+	entries: []File_Info,
+	index:   int,
+}
+
+// Depth-first recursive directory traversal state initialized by `walker_create_path`,
+// advanced with `walker_walk`, and released with `walker_destroy`.
+Walker :: struct {
+	allocator: Allocator,
+	stack:     collections.Array(Walker_Frame),
+}
+
+// Creates a depth-first directory `Walker` rooted at `root_path`.
+// Entries inside each directory are yielded in deterministic UTF-8 name order.
+walker_create_path :: proc(root_path: string, allocator: Allocator = Allocator{}) -> Walker {
+	actual := allocator
+	if actual.procedure == nil do actual = context.allocator
+	if actual.procedure == nil do actual = heap_allocator()
+	walker := Walker{
+		allocator = actual,
+		stack     = collections.array_alloc_make(actual, Walker_Frame, 8),
+	}
+	if len(root_path) == 0 do return walker
+	entries, err := read_directory_entries_err(actual, root_path)
+	if err == .None && len(entries) > 0 {
+		sort.sort_slice(entries, file_info_name_less)
+		if !collections.array_alloc_append(&walker.stack, Walker_Frame{entries = entries, index = 0}) {
+			file_info_slice_delete(entries, actual)
+		}
+	}
+	return walker
+}
+
+// Yields the next `File_Info` entry in depth-first pre-order, descending into subdirectories
+// (without following symbolic links). Returned strings stay valid until the next `walker_walk`
+// or `walker_destroy` call.
+walker_walk :: proc(walker: ^Walker) -> (fi: File_Info, ok: bool) {
+	if walker == nil do return {}, false
+	for walker.stack.count > 0 {
+		frames := collections.array_alloc_slice(&walker.stack)
+		top := walker.stack.count - 1
+		if frames[top].index >= len(frames[top].entries) {
+			finished, popped := collections.array_alloc_pop(&walker.stack)
+			if popped do file_info_slice_delete(finished.entries, walker.allocator)
+			continue
+		}
+		entry := frames[top].entries[frames[top].index]
+		frames[top].index += 1
+		if entry.type == .Directory && walker.stack.count < 128 {
+			child_entries, child_err := read_directory_entries_err(walker.allocator, entry.fullpath)
+			if child_err == .None && len(child_entries) > 0 {
+				sort.sort_slice(child_entries, file_info_name_less)
+				if !collections.array_alloc_append(&walker.stack, Walker_Frame{entries = child_entries, index = 0}) {
+					file_info_slice_delete(child_entries, walker.allocator)
+				}
+			}
+		}
+		return entry, true
+	}
+	return {}, false
+}
+
+// Releases all directory entry buffers owned by `walker` and resets it to empty.
+walker_destroy :: proc(walker: ^Walker) {
+	if walker == nil do return
+	for walker.stack.count > 0 {
+		frame, popped := collections.array_alloc_pop(&walker.stack)
+		if popped do file_info_slice_delete(frame.entries, walker.allocator)
+	}
+	collections.array_alloc_destroy(&walker.stack)
+}
+
+@(private)
+join_child_path_alloc :: proc(allocator: Allocator, parent_dir: string, child_name: string) -> (joined: string, ok: bool) {
+	need_sep := len(parent_dir) > 0 && !is_path_separator(parent_dir[len(parent_dir) - 1])
+	total := len(parent_dir) + (1 if need_sep else 0) + len(child_name)
+	buf, alloc_ok := memory.allocator_allocate_bytes_non_zeroed(allocator, total, 1)
+	if !alloc_ok do return "", false
+	cursor := 0
+	if len(parent_dir) > 0 {
+		_ = memory.bytes_copy(buf[cursor : cursor + len(parent_dir)], transmute([]u8)parent_dir)
+		cursor += len(parent_dir)
+	}
+	if need_sep {
+		buf[cursor] = Path_Separator
+		cursor += 1
+	}
+	if len(child_name) > 0 {
+		_ = memory.bytes_copy(buf[cursor : cursor + len(child_name)], transmute([]u8)child_name)
+		cursor += len(child_name)
+	}
+	return transmute(string)(buf[:cursor]), true
+}
+
+@(private)
+copy_directory_recursive :: proc(dst_dir: string, src_dir: string, allocator: Allocator, depth: int) -> Error {
+	if depth > 64 do return .IO_Error
+	entries, list_err := read_directory_entries_err(allocator, src_dir)
+	if list_err != .None do return list_err
+	defer file_info_slice_delete(entries, allocator)
+
+	for entry in entries {
+		dst_child, join_ok := join_child_path_alloc(allocator, dst_dir, entry.name)
+		if !join_ok do return .IO_Error
+		defer memory.allocator_free_string(allocator, dst_child)
+
+		if entry.type == .Directory {
+			mk_err := make_directory_all_err(dst_child, entry.mode if transmute(u32)entry.mode != 0 else Permissions_Default_Directory)
+			if mk_err != .None do return mk_err
+			sub_err := copy_directory_recursive(dst_child, entry.fullpath, allocator, depth + 1)
+			if sub_err != .None do return sub_err
+		} else if entry.type == .Symlink {
+			when USE_LINUX {
+				target, link_err := read_link(entry.fullpath, allocator)
+				if link_err != .None do return link_err
+				defer memory.allocator_free_string(allocator, target)
+				_ = remove(dst_child)
+				sym_err := symlink(target, dst_child)
+				if sym_err != .None do return sym_err
+			} else {
+				if !entry.is_dir {
+					cp_err := copy_file_paths(dst_child, entry.fullpath)
+					if cp_err != .None do return cp_err
+				}
+			}
+		} else if entry.type == .Regular {
+			cp_err := copy_file_paths(dst_child, entry.fullpath)
+			if cp_err != .None do return cp_err
+		}
+	}
+	return .None
+}
+
+// Recursively creates `dst_path` and copies every file and subdirectory from `src_path` into it.
+copy_directory_all :: proc(dst_path: string, src_path: string) -> Error {
+	if len(dst_path) == 0 || len(src_path) == 0 do return .Invalid_Argument
+	when USE_WINDOWS || USE_LINUX {
+		if !is_directory(src_path) {
+			if !path_exists(src_path) do return .Not_Found
+			return .Invalid_Dir
+		}
+		mk_err := make_directory_all_err(dst_path)
+		if mk_err != .None do return mk_err
+		return copy_directory_recursive(dst_path, src_path, heap_allocator(), 0)
+	} else {
+		return .Unsupported
+	}
 }
 
 @(private)
