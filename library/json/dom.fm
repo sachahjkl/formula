@@ -1,6 +1,7 @@
 module json
 
 import "formula:collections"
+import "formula:format"
 import "formula:hash"
 import "formula:memory"
 import "formula:strings"
@@ -331,7 +332,8 @@ parse_value :: proc(allocator: Allocator, data: []u8) -> (value: Value, err: Par
 }
 
 // Recursively releases all strings, arrays, and objects owned by value using allocator.
-destroy_value :: proc(allocator: Allocator, value: Value) {
+destroy_value_with_allocator :: proc(allocator: Allocator, value: Value) {
+	if allocator.procedure == nil do return
 	switch variant in value {
 	case Null, i64, f64, bool:
 		return
@@ -341,7 +343,7 @@ destroy_value :: proc(allocator: Allocator, value: Value) {
 		arr := variant
 		items := array_slice(&arr)
 		for item in items {
-			destroy_value(allocator, item)
+			destroy_value_with_allocator(allocator, item)
 		}
 		if arr.data != nil && arr.capacity > 0 {
 			memory.allocator_free_slice(allocator, arr.data[:arr.capacity])
@@ -351,7 +353,7 @@ destroy_value :: proc(allocator: Allocator, value: Value) {
 		for entry in obj.entries {
 			if entry.state == .Occupied {
 				memory.allocator_free_string(allocator, entry.key)
-				destroy_value(allocator, entry.value)
+				destroy_value_with_allocator(allocator, entry.value)
 			}
 		}
 		if len(obj.entries) > 0 {
@@ -359,3 +361,195 @@ destroy_value :: proc(allocator: Allocator, value: Value) {
 		}
 	}
 }
+
+// Recursively releases all strings, arrays, and objects owned by value using allocator
+// (or `context.allocator` when zero).
+destroy_value_value_first :: proc(value: Value, allocator: Allocator = Allocator{}) {
+	actual := allocator
+	if actual.procedure == nil do actual = context.allocator
+	destroy_value_with_allocator(actual, value)
+}
+
+// Recursively releases all strings, arrays, and objects owned by a JSON `Value`
+// (accepting either `(allocator, value)` or `(value, allocator)`).
+destroy_value :: proc{destroy_value_with_allocator, destroy_value_value_first}
+
+// Deep-clones a JSON `Value` (including strings, arrays, and objects) using allocator
+// (or `context.allocator` when zero). Release the returned clone with `destroy_value`.
+clone_value :: proc(value: Value, allocator: Allocator = Allocator{}) -> Value {
+	actual := allocator
+	if actual.procedure == nil do actual = context.allocator
+	switch variant in value {
+	case Null:
+		return Null{}
+	case i64:
+		return variant
+	case f64:
+		return variant
+	case bool:
+		return variant
+	case string:
+		if actual.procedure == nil do return {}
+		cloned, ok := strings.clone(actual, variant)
+		if !ok do return {}
+		return cloned
+	case Array:
+		if actual.procedure == nil do return {}
+		src := variant
+		dst := Array{allocator = actual}
+		for item in array_slice(&src) {
+			cloned_item := clone_value(item, actual)
+			if !array_append(&dst, cloned_item) {
+				destroy_value_with_allocator(actual, cloned_item)
+				destroy_value_with_allocator(actual, dst)
+				return {}
+			}
+		}
+		return dst
+	case Object:
+		if actual.procedure == nil do return {}
+		src := variant
+		dst := Object{allocator = actual}
+		for entry in src.entries {
+			if entry.state != .Occupied do continue
+			cloned_key, key_ok := strings.clone(actual, entry.key)
+			if !key_ok {
+				destroy_value_with_allocator(actual, dst)
+				return {}
+			}
+			cloned_val := clone_value(entry.value, actual)
+			replaced, put_ok := object_put(&dst, cloned_key, cloned_val)
+			if !put_ok {
+				memory.allocator_free_string(actual, cloned_key)
+				destroy_value_with_allocator(actual, cloned_val)
+				destroy_value_with_allocator(actual, dst)
+				return {}
+			}
+			if replaced {
+				memory.allocator_free_string(actual, cloned_key)
+			}
+		}
+		return dst
+	}
+	return nil
+}
+
+@(private)
+marshal_append_escaped_string :: proc(builder: ^strings.Allocator_Builder, text: string) -> bool {
+	if !strings.allocator_builder_append_byte(builder, '"') do return false
+	bytes := transmute([]u8)text
+	hex_digits := transmute([]u8)string("0123456789abcdef")
+	chunk_start := 0
+	for index in 0 ..< len(bytes) {
+		ch := bytes[index]
+		if ch != '"' && ch != '\\' && ch >= 0x20 do continue
+		if index > chunk_start {
+			if !strings.allocator_builder_append_bytes(builder, bytes[chunk_start:index]) do return false
+		}
+		switch ch {
+		case '"':  if !strings.allocator_builder_append_string(builder, `\"`) do return false
+		case '\\': if !strings.allocator_builder_append_string(builder, `\\`) do return false
+		case 0x08: if !strings.allocator_builder_append_string(builder, `\b`) do return false
+		case 0x0C: if !strings.allocator_builder_append_string(builder, `\f`) do return false
+		case '\n': if !strings.allocator_builder_append_string(builder, `\n`) do return false
+		case '\r': if !strings.allocator_builder_append_string(builder, `\r`) do return false
+		case '\t': if !strings.allocator_builder_append_string(builder, `\t`) do return false
+		case:
+			unicode_escape := [6]u8{'\\', 'u', '0', '0', hex_digits[ch >> 4], hex_digits[ch & 0x0F]}
+			if !strings.allocator_builder_append_bytes(builder, unicode_escape[:]) do return false
+		}
+		chunk_start = index + 1
+	}
+	if chunk_start < len(bytes) {
+		if !strings.allocator_builder_append_bytes(builder, bytes[chunk_start:]) do return false
+	}
+	return strings.allocator_builder_append_byte(builder, '"')
+}
+
+@(private)
+marshal_value_into :: proc(builder: ^strings.Allocator_Builder, value: Value, depth: int) -> Parse_Error {
+	if depth > MAXIMUM_DEPTH {
+		return Parse_Error{kind = .Depth_Exceeded}
+	}
+	switch variant in value {
+	case Null:
+		if !strings.allocator_builder_append_string(builder, "null") do return Parse_Error{kind = .Out_Of_Memory}
+		return Parse_Error{}
+	case bool:
+		literal := "true" if variant else "false"
+		if !strings.allocator_builder_append_string(builder, literal) do return Parse_Error{kind = .Out_Of_Memory}
+		return Parse_Error{}
+	case i64:
+		if !strings.allocator_builder_append_int(builder, variant) do return Parse_Error{kind = .Out_Of_Memory}
+		return Parse_Error{}
+	case f64:
+		bits := transmute(u64)variant
+		if ((bits >> 52) & 0x7FF) == 0x7FF {
+			return Parse_Error{kind = .Invalid_Number}
+		}
+		float_buf: [64]u8
+		written, ok := format.format_float_general(float_buf[:], variant)
+		if !ok do return Parse_Error{kind = .Invalid_Number}
+		if !strings.allocator_builder_append_bytes(builder, written) do return Parse_Error{kind = .Out_Of_Memory}
+		return Parse_Error{}
+	case string:
+		if !marshal_append_escaped_string(builder, variant) do return Parse_Error{kind = .Out_Of_Memory}
+		return Parse_Error{}
+	case Array:
+		if !strings.allocator_builder_append_byte(builder, '[') do return Parse_Error{kind = .Out_Of_Memory}
+		arr := variant
+		items := array_slice(&arr)
+		for item, index in items {
+			if index > 0 {
+				if !strings.allocator_builder_append_byte(builder, ',') do return Parse_Error{kind = .Out_Of_Memory}
+			}
+			elem_err := marshal_value_into(builder, item, depth + 1)
+			if elem_err.kind != .None do return elem_err
+		}
+		if !strings.allocator_builder_append_byte(builder, ']') do return Parse_Error{kind = .Out_Of_Memory}
+		return Parse_Error{}
+	case Object:
+		if !strings.allocator_builder_append_byte(builder, '{') do return Parse_Error{kind = .Out_Of_Memory}
+		obj := variant
+		emitted := 0
+		for entry in obj.entries {
+			if entry.state != .Occupied do continue
+			if emitted > 0 {
+				if !strings.allocator_builder_append_byte(builder, ',') do return Parse_Error{kind = .Out_Of_Memory}
+			}
+			if !marshal_append_escaped_string(builder, entry.key) do return Parse_Error{kind = .Out_Of_Memory}
+			if !strings.allocator_builder_append_byte(builder, ':') do return Parse_Error{kind = .Out_Of_Memory}
+			member_err := marshal_value_into(builder, entry.value, depth + 1)
+			if member_err.kind != .None do return member_err
+			emitted += 1
+		}
+		if !strings.allocator_builder_append_byte(builder, '}') do return Parse_Error{kind = .Out_Of_Memory}
+		return Parse_Error{}
+	}
+	// Nil union value serializes as JSON null.
+	if !strings.allocator_builder_append_string(builder, "null") do return Parse_Error{kind = .Out_Of_Memory}
+	return Parse_Error{}
+}
+
+// Serializes a JSON `Value` DOM tree into compact UTF-8 JSON bytes allocated with allocator
+// (or `context.allocator` when zero).
+marshal_value :: proc(value: Value, allocator: Allocator = Allocator{}) -> (data: []u8, err: Parse_Error) {
+	actual := allocator
+	if actual.procedure == nil do actual = context.allocator
+	if actual.procedure == nil do return nil, Parse_Error{kind = .Out_Of_Memory}
+
+	builder := strings.allocator_builder_make(actual, 64)
+	defer strings.allocator_builder_destroy(&builder)
+
+	marshal_err := marshal_value_into(&builder, value, 0)
+	if marshal_err.kind != .None do return nil, marshal_err
+
+	written := strings.allocator_builder_to_bytes(&builder)
+	output, alloc_ok := memory.allocator_allocate_bytes_non_zeroed(actual, len(written), 1)
+	if !alloc_ok do return nil, Parse_Error{kind = .Out_Of_Memory}
+	_ = memory.bytes_copy(output, written)
+	return output, Parse_Error{}
+}
+
+// Alias for `marshal_value`.
+marshal :: marshal_value
