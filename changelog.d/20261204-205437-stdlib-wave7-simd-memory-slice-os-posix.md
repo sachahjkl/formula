@@ -1,3 +1,0 @@
-type: Added
-
-**Wave 7 stdlib additions (SIMD flag, zero_slice, clone_or_nil, os lookup_env/get_env/Error/Process_Desc, and typed POSIX errno/open/fsync/mode_t)**: Added `HAS_HARDWARE_SIMD` in `formula:simd`; freestanding `zero_slice` in `formula:memory`; `clone_or_nil` in `formula:slice`; allocator-backed `lookup_env` and `get_env` (supporting arbitrary value sizes on Linux and Windows and safe stubs on Modus) plus `Error` and `Process_Desc` in `formula:os`; and typed `Errno`, `Result`, `O_Flag`/`O_Flags`, `Mode_Bit`/`mode_t` bit set (preserving 144-byte `stat_t` layout and `S_ISREG`/`S_ISDIR`/`S_ISLNK` predicates), `open`, `fsync`, `Result`-returning `close`, `Errno`-returning `errno`, and libc `rename`/`time` bindings in `formula:posix`.

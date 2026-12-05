@@ -1,3 +1,0 @@
-type: Added
-
-**Wave 20 compiler and stdlib**: raised the self-hosted compiler's file and monomorphization table capacities (32,768 files and polymorphic instances, avoiding leaked slots on rejected `where` clauses), added `&expr.?` / `&expr.(T)` pointer unwrap support in 1-value, 2-value comma-ok, and `or_*` contexts (runtime and `#run`), and added `memory.zero_explicit`, `utf8.UTF_MAX`/`full_rune`, `os.file_info_delete`/`make_directory_err`/`rename_err`/`user_home_dir`/`get_working_directory`/`make_directory_temp`/`process_list`/`process_info_by_pid`/`free_process_info`, `posix._exit`, `linux.umask`, and `testing.set_fail_timeout`.
