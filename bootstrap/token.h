@@ -76,7 +76,6 @@
     X(RANGE_HALF, "'..<'") \
     X(RANGE_FULL, "'..='") \
     /* Keywords */ \
-    X(IMPORT, "'import'") \
     X(PROC, "'proc'") \
     X(STRUCT, "'struct'") \
     X(UNION, "'union'") \
@@ -84,7 +83,6 @@
     X(BIT_SET, "'bit_set'") \
     X(DISTINCT, "'distinct'") \
     X(TYPEID, "'typeid'") \
-    X(WHEN, "'when'") \
     X(WHERE, "'where'") \
     X(IF, "'if'") \
     X(ELSE, "'else'") \

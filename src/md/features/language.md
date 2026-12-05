@@ -15,9 +15,9 @@ formula is a low-level, data-oriented language for code that must be fast and mu
 A reader of Odin reads formula with no new rule for the common code:
 
 ```
-module geometry
+#module geometry
 
-import "base:intrinsics"
+#import "base:intrinsics"
 
 Vec4 :: #simd[4]f32
 
@@ -73,11 +73,12 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 | Vectors | `#simd[N]T` | First class: section "Vectors" |
 | Integers | `i8` to `i128`, `u8` to `u128`, `int`, `uint` (64 bits), `uintptr`, endian forms `u32le`, `u32be` | `i128` and `u128` are full types: section "Integers of 128 bits" |
 | Floats | `f32`, `f64` | No `f16` and no 80-bit float until a user needs it |
-| Control | `if`, `for` (three forms and `for x in`), `switch` (with `fallthrough` and `#partial`), `defer`, `break`, `continue` with labels, `when` (a compile-time `if`) | As Odin |
+| Control | `if`, `for` (three forms and `for x in`), `switch` (with `fallthrough` and `#partial`), `defer`, `break`, `continue` with labels, `#if` (a compile-time `if`) | `#if` replaces Odin's `when`, freeing `when` as an identifier |
 | Patterns | patterns in the cases of `switch` (`case Key{code = .Escape, pressed}:`, `case int(0..<10):`, `&name`, `_`), a guard `case P if cond:`, the test `x is P` | [match.md](match.md). `is` is a keyword |
 | Errors | several results, `or_return`, `or_else`, `or_break`, `or_continue` | Section "Errors" |
-| Source modules | one folder is one source module, `import "collection:path"`; it builds to a module | [modules.md](modules.md) |
-| Compile time | `#run`, `#insert`, `#code`, `#assert`, `#load` of a declared input, `#config` | [metaprogramming.md](metaprogramming.md) |
+| Source modules | one folder is one source module (`#module name`), `#import "collection:path"`, `alias :: #import "collection:path"`; it builds to a module | [modules.md](modules.md) |
+| Foreign & inline asm | `lib :: #foreign "system:c"`, `#foreign lib { ... }`, `#asm(...)` | Compile-time compiler directives start with `#`, freeing `module`, `import`, `foreign`, `when`, and `asm` as identifiers |
+| Compile time | `#run`, `#insert`, `#code`, `#assert`, `#load` of a declared input, `#config`, `#if` | [metaprogramming.md](metaprogramming.md) |
 | Context | `context`, `push_context`, `context = value` for the rest of a block, `#add_context` | [context.md](context.md) |
 
 ## Procedures

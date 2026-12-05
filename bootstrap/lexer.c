@@ -243,7 +243,6 @@ static inline Token_Kind keyword_of(const u8 *bytes, u32 n) {
             if (kw_eq(bytes, n, "if", 2)) result = TOKEN_IF;
             else if (kw_eq(bytes, n, "in", 2)) result = TOKEN_IN;
             else if (kw_eq(bytes, n, "is", 2)) result = TOKEN_IS;
-            else if (kw_eq(bytes, n, "import", 6)) result = TOKEN_IMPORT;
             break;
         case 'n':
             if (kw_eq(bytes, n, "not_in", 6)) result = TOKEN_NOT_IN;
@@ -276,8 +275,7 @@ static inline Token_Kind keyword_of(const u8 *bytes, u32 n) {
             else if (kw_eq(bytes, n, "using", 5)) result = TOKEN_USING;
             break;
         case 'w':
-            if (kw_eq(bytes, n, "when", 4)) result = TOKEN_WHEN;
-            else if (kw_eq(bytes, n, "where", 5)) result = TOKEN_WHERE;
+            if (kw_eq(bytes, n, "where", 5)) result = TOKEN_WHERE;
             break;
         default:
             break;

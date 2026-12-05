@@ -122,7 +122,7 @@ static bool text_is_pascal_type(Text t) {
 }
 
 static bool token_is_keyword(Token_Kind k) {
-    return k >= TOKEN_IMPORT && k <= TOKEN_OR_CONTINUE;
+    return k >= TOKEN_PROC && k <= TOKEN_OR_CONTINUE;
 }
 
 static bool token_is_type_start(Token_Kind k) {
@@ -176,16 +176,6 @@ static void emit_gap_comments(const u8 *bytes, u32 from, u32 to, Output *out, bo
     }
 }
 
-static bool at_line_start(const u8 *bytes, u32 pos) {
-    u32 i = pos;
-    bool result = true;
-    while (i > 0 && bytes[i - 1] != '\n' && result) {
-        i--;
-        if (bytes[i] != ' ' && bytes[i] != '\t' && bytes[i] != '\r') result = false;
-    }
-    return result;
-}
-
 // `formula tokens <file>`: runs the real lexer and emits byte-offset token spans.
 int command_tokens(Arena *arena, int count, Text *arguments, Output *out, Output *err) {
     int result = 1;
@@ -220,8 +210,8 @@ int command_tokens(Arena *arena, int count, Text *arguments, Output *out, Output
                         if (e > cursor) cursor = e;
                         continue;
                     }
-                    // Combine `#name` into one directive token.
-                    if (k == TOKEN_HASH && i + 1 < tok_count && source.token_kinds[i + 1] == TOKEN_NAME) {
+                    // Combine `#name` or `#if` into one directive token.
+                    if (k == TOKEN_HASH && i + 1 < tok_count && (source.token_kinds[i + 1] == TOKEN_NAME || source.token_kinds[i + 1] == TOKEN_IF)) {
                         u32 ns = source.token_starts[i + 1] - base;
                         u32 ne = token_end(&source, i + 1) - base;
                         if (ns == e) {
@@ -263,7 +253,6 @@ int command_tokens(Arena *arena, int count, Text *arguments, Output *out, Output
                     } else if (k == TOKEN_NAME) {
                         Text t = {bytes.bytes + s, e - s};
                         Token_Kind next_k = i + 1 < tok_count ? (Token_Kind)source.token_kinds[i + 1] : TOKEN_END;
-                        bool is_mod = text_equal(t, TEXT("module")) && at_line_start(bytes.bytes, s) && next_k == TOKEN_NAME;
                         bool is_iface = false;
                         if (text_equal(t, TEXT("interface")) && i >= tok_first + 2 && source.token_kinds[i - 1] == TOKEN_SLASH &&
                             token_is_type_start(next_k)) {
@@ -275,9 +264,11 @@ int command_tokens(Arena *arena, int count, Text *arguments, Output *out, Output
                         if (next_k == TOKEN_COLON_COLON && i + 2 < tok_count) {
                             Token_Kind after_cc = (Token_Kind)source.token_kinds[i + 2];
                             if (after_cc == TOKEN_PROC) is_proc_decl = true;
+                            else if (after_cc == TOKEN_HASH && i + 3 < tok_count && source.token_kinds[i + 3] == TOKEN_NAME &&
+                                     text_equal(token_text(&source, i + 3), TEXT("asm"))) is_proc_decl = true;
                             else if (after_cc == TOKEN_HASH && i + 4 < tok_count && source.token_kinds[i + 4] == TOKEN_PROC) is_proc_decl = true;
                         }
-                        if (is_mod || is_iface) cls = "kw";
+                        if (is_iface) cls = "kw";
                         else if (text_equal(t, TEXT("true")) || text_equal(t, TEXT("false")) || text_equal(t, TEXT("nil"))) cls = "lit";
                         else if (text_is_builtin_type(t)) cls = "ty";
                         else if (next_k == TOKEN_LEFT_PARENTHESIS || is_proc_decl) cls = "fn";
@@ -1312,11 +1303,11 @@ int command_docs(Arena *arena, const Compile_Options *base_options, int count, T
             source_create(arena, &program.source, err);
             program.source.collections = opts.collections;
             program.source.options = &opts;
-            Text root_src = is_intrinsics ? TEXT("module _docs\nimport \"base:intrinsics\"\n") :
-                            is_compiler   ? TEXT("module _docs\nimport \"base:compiler\"\n") :
-                            is_target     ? TEXT("module _docs\nimport \"base:target\"\n") :
-                            is_runtime    ? TEXT("module _docs\nimport \"base:runtime\"\n") :
-                                            TEXT("module _docs\n");
+            Text root_src = is_intrinsics ? TEXT("#module _docs\n#import \"base:intrinsics\"\n") :
+                            is_compiler   ? TEXT("#module _docs\n#import \"base:compiler\"\n") :
+                            is_target     ? TEXT("#module _docs\n#import \"base:target\"\n") :
+                            is_runtime    ? TEXT("#module _docs\n#import \"base:runtime\"\n") :
+                                            TEXT("#module _docs\n");
             loaded = source_load_virtual(arena, &program.source, root_src);
         } else {
             loaded = compile_load(arena, target, &opts, err, &program);

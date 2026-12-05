@@ -3057,13 +3057,13 @@ static Operand check_ternary(Checker *c, u32 node, u32 expected) {
     Operand condition = check_value_of_type(c, condition_node, TYPE_BOOL, "the condition has the type");
     Operand then_value = check_expression(c, then_node, expected);
     Operand else_value = check_expression(c, else_node, expected != TYPE_INVALID ? expected : then_value.type);
-    bool is_when = s->token_kinds[s->node_tokens[node]] == TOKEN_WHEN;
+    bool is_when = s->token_kinds[s->node_tokens[node]] == TOKEN_HASH;
     if (condition.mode != MODE_INVALID && then_value.mode != MODE_INVALID && else_value.mode != MODE_INVALID &&
         unify(c, then_node, &then_value, else_node, &else_value)) {
         if (condition.mode == MODE_CONSTANT && then_value.mode == MODE_CONSTANT && else_value.mode == MODE_CONSTANT) {
             result = k->integers[condition.constant].low != 0 ? then_value : else_value;
         } else if (is_when && condition.mode != MODE_CONSTANT) {
-            error_at(c, condition_node, "the condition of when is a constant");
+            error_at(c, condition_node, "the condition of #if is a constant");
         } else {
             // Untyped constants take the type of the place when both fit it.
             u32 type = type_default(c->types, then_value.type);

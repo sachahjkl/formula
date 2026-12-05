@@ -216,7 +216,7 @@ static bool resolve_imports(Arena *arena, Source *source, u32 first_file);
 // The types of the values of the procedures of base:compiler. Their values
 // are the numbers that the compiler gives, so a member keeps its number.
 static const char compiler_text[] =
-    "module compiler\n"
+    "#module compiler\n"
     "\n"
     "// A workspace of the build program: workspace_create and workspace_begin give one.\n"
     "Workspace :: distinct int\n"
@@ -240,7 +240,7 @@ static const char compiler_text[] =
 // processor is x86-64 and the order little; --define TARGET_OS=<member>
 // names the system, Linux when no define names it.
 static const char target_head[] =
-    "module target\n"
+    "#module target\n"
     "\n"
     "Arch :: enum u8 { Unknown, amd64, i386, arm32, arm64, wasm32, wasm64p32, riscv64 }\n"
     "Os :: enum u8 { Unknown, Windows, Darwin, Linux, Essence, FreeBSD, OpenBSD, NetBSD, Haiku, WASI, JS, Orca, Freestanding, Modus }\n"
@@ -255,10 +255,10 @@ static const char target_head[] =
 // are names of formula, which the translator writes
 // (src/md/infrastructure/translator.md, "base:runtime").
 static const char runtime_text[] =
-    "module runtime\n"
+    "#module runtime\n"
     "\n"
-    "import \"base:intrinsics\"\n"
-    "import \"base:target\"\n"
+    "#import \"base:intrinsics\"\n"
+    "#import \"base:target\"\n"
     "\n"
     "// A block of memory of the system, zero at its start, or nil when the system\n"
     "// refuses it. On Linux, each block is a mapping of its own, and its 16 bytes\n"
@@ -266,7 +266,7 @@ static const char runtime_text[] =
     "// system, a call traps. zero_memory is of Odin: a new mapping is zero anyway.\n"
     "heap_alloc :: proc \"contextless\" (size: int, zero_memory := true) -> rawptr {\n"
     "\tresult: rawptr\n"
-    "\twhen target.OS == .Linux {\n"
+    "\t#if target.OS == .Linux {\n"
     "\t\ttotal := uintptr(size) + 16\n"
     "\t\t// mmap(nil, total, read | write, private | anonymous, -1, 0)\n"
     "\t\taddress := intrinsics.syscall(9, 0, total, 3, 0x22, ~uintptr(0), 0)\n"
@@ -283,7 +283,7 @@ static const char runtime_text[] =
     "\n"
     "// Gives back a block of heap_alloc; nil does nothing.\n"
     "heap_free :: proc \"contextless\" (pointer: rawptr) {\n"
-    "\twhen target.OS == .Linux {\n"
+    "\t#if target.OS == .Linux {\n"
     "\t\tif pointer != nil {\n"
     "\t\t\tstart := uintptr(pointer) - 16\n"
     "\t\t\t// munmap(start, the size of the mapping)\n"
@@ -424,7 +424,7 @@ static bool resolve_imports(Arena *arena, Source *source, u32 first_file) {
 // The declarations that each compile has, after the universe of the
 // language: the types that the language names but formula writes in formula.
 static const char prelude_text[] =
-    "module builtin\n"
+    "#module builtin\n"
     "\n"
     "// A value, or nothing: the union of one variant.\n"
     "Maybe :: union($T: typeid) { T }\n"

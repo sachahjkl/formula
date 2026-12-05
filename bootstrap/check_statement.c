@@ -472,19 +472,19 @@ static void check_if(Checker *c, u32 node) {
     u32 condition = record_field(s, fields, 1);
     u32 then_body = record_field(s, fields, 2);
     u32 else_body = record_field(s, fields, 3);
-    bool is_when = s->token_kinds[s->node_tokens[node]] == TOKEN_WHEN;
+    bool is_when = s->token_kinds[s->node_tokens[node]] == TOKEN_HASH;
     u32 mark = c->local_count;
-    // when opens no scope, as in Odin: the declarations of its branch belong
+    // #if opens no scope: the declarations of its branch belong
     // to the block around it.
     if (!is_when) scope_open(c);
     if (init != 0) {
-        if (is_when) error_at(c, init, "when has no init statement");
+        if (is_when) error_at(c, init, "#if has no init statement");
         check_statement(c, init);
     }
     Operand operand = check_value_of_type(c, condition, TYPE_BOOL, "the condition has the type");
     if (is_when) {
         if (operand.mode != MODE_CONSTANT) {
-            if (operand.mode != MODE_INVALID) error_at(c, condition, "the condition of when is a constant");
+            if (operand.mode != MODE_INVALID) error_at(c, condition, "the condition of #if is a constant");
         } else {
             u32 taken = k->integers[operand.constant].low != 0 ? then_body : else_body;
             if (taken != 0 && s->node_kinds[taken] == NODE_BLOCK) check_statement_list(c, s->node_a[taken]);
@@ -698,7 +698,7 @@ static void check_simd_contract_stmt(Checker *c, u32 node) {
             break;
         }
         case NODE_IF:
-            if (s->token_kinds[s->node_tokens[node]] == TOKEN_WHEN) {
+            if (s->token_kinds[s->node_tokens[node]] == TOKEN_HASH) {
                 u32 f = s->node_a[node];
                 if (c->program->constants.integers[c->program->node_constants[record_field(s, f, 1)]].low != 0) {
                     check_simd_contract_stmt(c, record_field(s, f, 2));
@@ -942,7 +942,7 @@ static bool terminates(Checker *c, u32 node) {
             u32 fields = s->node_a[node];
             u32 condition = record_field(s, fields, 1);
             u32 else_body = record_field(s, fields, 3);
-            bool is_when = s->token_kinds[s->node_tokens[node]] == TOKEN_WHEN;
+            bool is_when = s->token_kinds[s->node_tokens[node]] == TOKEN_HASH;
             if (is_when && c->program->node_modes[condition] == MODE_CONSTANT) {
                 bool taken = k->integers[c->program->node_constants[condition]].low != 0;
                 result = taken ? terminates(c, record_field(s, fields, 2)) : terminates(c, else_body);

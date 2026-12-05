@@ -11,7 +11,7 @@ This guide explains how to build the self-hosted Formula compiler, run a first p
 Write `hello.fm`:
 
 ```formula
-module hello
+#module hello
 
 main :: proc() -> int {
 	return 42
@@ -132,8 +132,8 @@ outer :: proc() -> int {
 Attach any compile-time constant value to declarations, struct fields, enum variants, or procedure parameters with `@(...)`, and inspect them at compile time through `base:compiler`:
 
 ```formula
-import "base:compiler"
-import "formula:json"
+#import "base:compiler"
+#import "formula:json"
 
 Editor_Prefs :: struct {
 	@(json.Field{name = "font_size", omit_empty = true})
@@ -174,11 +174,11 @@ Declare external C procedures with `foreign import` and `proc "c"`. Use `#c_vara
 ### Source modules
 
 ```formula
-module game
+#module game
 
-import "geometry"
-import s "shapes:square"
-import "base:intrinsics"
+#import "geometry"
+s :: #import "shapes:square"
+#import "base:intrinsics"
 
 area :: proc(v: geometry.Vector) -> f32 { return v.x * v.y }
 ```

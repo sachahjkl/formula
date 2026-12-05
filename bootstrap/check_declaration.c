@@ -1625,7 +1625,7 @@ static void file_level_expand(Checker *c, u32 file, u32 list) {
                 u32 else_body = record_field(s, fields, 3);
                 done = true;
                 if (condition.mode != MODE_CONSTANT) {
-                    if (condition.mode != MODE_INVALID) error_at(c, record_field(s, fields, 1), "the condition of when is a constant");
+                    if (condition.mode != MODE_INVALID) error_at(c, record_field(s, fields, 1), "the condition of #if is a constant");
                 } else if (k->integers[condition.constant].low != 0) {
                     chosen = record_field(s, fields, 2);
                 } else if (else_body != 0 && s->node_kinds[else_body] == NODE_IF) {

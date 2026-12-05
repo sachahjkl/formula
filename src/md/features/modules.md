@@ -10,7 +10,7 @@ Each word has one meaning in formula and in modus:
 
 | Term | Meaning |
 |---|---|
-| Source module | A folder of formula source files. Each file starts with `module name`. The files share one scope. It is the package of Odin |
+| Source module | A folder of formula source files. Each file starts with `#module name`. The files share one scope. It is the package of Odin |
 | Module | The binary: position-independent machine code with its tables, named by the hash of its bytes, as the glossary of modus defines it |
 | Module file | The file that holds a module |
 | Root | The source module that an output builds. The output gets what its root reaches |
@@ -19,14 +19,14 @@ Each word has one meaning in formula and in modus:
 | Key | The BLAKE3 hash of everything that a module depends on ("The cache", below) |
 | Pin | The record that fixes a source that a project does not own: its address, its commit, and the BLAKE3 hash of its tree |
 
-- **How a reader tells them apart.** "Source module" always has its first word. "Module" alone is the binary. The keyword `module` at the top of a file names the source module of the file: in code there is no binary to confuse it with.
-- **No "package".** Odin calls a folder a package. formula calls it a source module, so one word family names the code and its binary. The translator writes `module` in place of `package` ([../infrastructure/translator.md](../infrastructure/translator.md)).
+- **How a reader tells them apart.** "Source module" always has its first word. "Module" alone is the binary. The directive `#module` at the top of a file names the source module of the file, and leaves `module` free as an ordinary identifier.
+- **No "package".** Odin calls a folder a package. formula calls it a source module, so one word family names the code and its binary. The translator writes `#module` in place of `package` ([../infrastructure/translator.md](../infrastructure/translator.md)).
 
 ## Two ways to use a source module
 
 | Way | How the build program says it | What crosses the border | Cost |
 |---|---|---|---|
-| Included (the default) | `import "collection:name"` in the source | Everything: polymorphic procedures, constants, inlining, the context | The code is in each module that includes it |
+| Included (the default) | `#import "collection:name"` or `alias :: #import "collection:name"` in the source | Everything: polymorphic procedures, constants, inlining, the context | The code is in each module that includes it |
 | Imported module | `module_import(w, "collection:name")` | The exports, in the call form `"c"` of the contract of modus: no polymorphic procedure, no inlining | One indirect call for each call; the code is in one module, loaded once |
 
 - **The default is the inclusion.** A library of modus (`modus:system`) is included in each module today: its procedures are small, and the code of the system relies on their inlining.
@@ -37,9 +37,9 @@ Each word has one meaning in formula and in modus:
 - **One compile, one text.** The files of all source modules sit one after the other in one reserve of memory, each with 64 zero bytes after it. Tokens and nodes of all files share their arrays, so a token or a node has one index in the whole compile, and a diagnostic finds its file from the offset.
 - **The order is the order of the first import.** The root is the module 0. Each module loads its files in the order of their names, then the modules that they import that are not loaded yet. The system order of a folder is never used: the output does not depend on the file system.
 - **A path is relative to the importing source module**, or starts with a collection: `"collection:path"`. `base:intrinsics` is a part of the compiler, with no folder. The folder of a module has one normalized text, so two imports of one folder from two places give one module.
-- **The collections.** `--collection name=folder` names a folder for the build file and its workspaces; the last one of a name wins. `base:` is a part of the compiler (`base:intrinsics`, `base:compiler`, `base:target`, `base:runtime`). `formula:` is the library of the language, the folder `library` of the compiler: `FORMULA_ROOT/library` when the environment names `FORMULA_ROOT`, as `ODIN_ROOT` in Odin, or else `<root>/library` for a compiler built into `<root>/build/<name>/formula`. So a build program writes `import "formula:elf"`, not a path that climbs folders.
+- **The collections.** `--collection name=folder` names a folder for the build file and its workspaces; the last one of a name wins. `base:` is a part of the compiler (`base:intrinsics`, `base:compiler`, `base:target`, `base:runtime`). `formula:` is the library of the language, the folder `library` of the compiler: `FORMULA_ROOT/library` when the environment names `FORMULA_ROOT`, as `ODIN_ROOT` in Odin, or else `<root>/library` for a compiler built into `<root>/build/<name>/formula`. So a build program writes `#import "formula:elf"`, not a path that climbs folders.
 - **`#collection name "folder"`** in a file of the root source module names a collection of the whole compile, from the folder of that file: the imported modules use it too, as the collections of Odin are of the whole build (the files of modus import `modus:` and expect the build to name it). Only the root names collections: it loads before any import, so the collections never depend on the order of the loads, and a `#collection` in another module is an error. Two folders for one name in the root are an error. It is a default, as the value of `#config`: `--collection` of the same name replaces it, so a build points at another tree with no change of the source.
-- **The name of an import** is its own (`import s "..."`) or the last part of its path. It is in scope in its file only; the declarations of a source module are in scope in all of its files.
+- **The name of an import** is its own (`s :: #import "..."`) or the last part of its path (`#import "..."`). It is in scope in its file only; the declarations of a source module are in scope in all of its files.
 - **All files of a folder name one module.** A file that names another is a fault of the source.
 
 ## The sources that a project does not own
@@ -83,6 +83,6 @@ A module is a function of its key. The cache keeps modules by key, so a build th
 
 ## The tags of a file
 
-- **`#+build` as in Odin.** Lines `#+build` before `module` choose whether a file is a part of the compile: the alternatives apart by `,`, the words of one all hold, `!` denies a word. A word is the system of `base:target` in lower case (`linux`, `modus`, `freestanding`) or the processor (`amd64`). A file whose tag does not hold is not parsed: it may hold code of another target. The translated code of modus keeps its tags unchanged.
+- **`#+build` as in Odin.** Lines `#+build` before `#module` choose whether a file is a part of the compile: the alternatives apart by `,`, the words of one all hold, `!` denies a word. A word is the system of `base:target` in lower case (`linux`, `modus`, `freestanding`) or the processor (`amd64`). A file whose tag does not hold is not parsed: it may hold code of another target. The translated code of modus keeps its tags unchanged.
 - **The name of a file** can end with a system, a processor or both, as in Odin: `foo_linux.fm`, `foo_wasm64p32.fm`, `foo_linux_amd64.fm` are a part of the compile of that target only when scanning a module folder. An explicitly named single `.fm` file (`formula build`, `formula run`, `formula test`, or a single-file `workspace_compile`) is always compiled regardless of its filename suffix.
 - **`#+private` and other tags** are read and change nothing yet.
