@@ -1,4 +1,33 @@
 (() => {
+	// Auto system dark/light mode with manual localStorage override.
+	const themeBtn = document.getElementById("theme-toggle");
+	const mediaDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)");
+	const currentTheme = () => {
+		const saved = document.documentElement.dataset.theme;
+		if (saved === "dark" || saved === "light") return saved;
+		return mediaDark && mediaDark.matches ? "dark" : "light";
+	};
+	const syncThemeButton = () => {
+		if (!themeBtn) return;
+		const dark = currentTheme() === "dark";
+		const next = dark ? "light" : "dark";
+		themeBtn.setAttribute("aria-label", `Switch to ${next} theme`);
+		themeBtn.setAttribute("title", `Switch to ${next} theme`);
+		themeBtn.setAttribute("aria-pressed", String(dark));
+	};
+	if (themeBtn) {
+		syncThemeButton();
+		themeBtn.addEventListener("click", () => {
+			const next = currentTheme() === "dark" ? "light" : "dark";
+			document.documentElement.dataset.theme = next;
+			try { localStorage.setItem("formula-theme", next); } catch (_) {}
+			syncThemeButton();
+		});
+		if (mediaDark && mediaDark.addEventListener) {
+			mediaDark.addEventListener("change", syncThemeButton);
+		}
+	}
+
 	// Responsive disclosure sync for browsers without ::details-content.
 	const barMenu = document.querySelector(".bar-menu");
 	const outline = document.querySelector(".outline");
