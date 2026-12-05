@@ -1212,6 +1212,13 @@ bool constant_tree(Checker *c, u32 node) {
             u32 value = s->node_kinds[item] == NODE_FIELD_VALUE ? s->node_b[item] : item;
             if (!constant_tree(c, value)) result = false;
         }
+    } else if (s->node_kinds[node] == NODE_ADDRESS) {
+        u32 target = s->node_a[node];
+        if (s->node_kinds[target] == NODE_COMPOUND) {
+            result = constant_tree(c, target);
+        } else if (names_global_variable(c, target)) {
+            result = true;
+        }
     } else if (s->node_kinds[node] == NODE_PROCEDURE || program->node_types[node] == TYPE_UNTYPED_NIL) {
         // A procedure literal is its address, which the image gives; nil is zero.
         result = true;

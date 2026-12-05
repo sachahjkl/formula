@@ -1383,6 +1383,26 @@ type_size_safe :: proc(p: ^checker.Program, tid: u32) -> u32 {
 	return p.types[tid].size
 }
 
+type_align_safe :: proc(p: ^checker.Program, tid: u32) -> u32 {
+	if tid == checker.TYPE_INVALID || tid == checker.TYPE_VOID do return 1
+	al := p.types[tid].align
+	if al < 1 do return 1
+	return al
+}
+
+// Reserves static storage in `.data`/`.bss` during global initialization so addresses
+// taken of non-lvalues outlive `__formula_main`'s temporary statement stack.
+alloc_static_data :: proc(cg: ^Codegen, size: u32, align: u32) -> u32 {
+	al := align
+	if al < 1 do al = 1
+	sz := size
+	if sz < 1 do sz = 1
+	cg.data_size = u32(memory.align_forward(int(cg.data_size), int(al)))
+	off := cg.data_size
+	cg.data_size += sz
+	return off
+}
+
 rodata_add_string :: proc(cg: ^Codegen, text: string) -> u32 {
 	bytes := transmute([]u8)text
 	nlen := u32(len(bytes))
@@ -1681,6 +1701,11 @@ emit_addr :: proc(cg: ^Codegen, node: u32) {
 			emit_expr_scalar(cg, n.a)
 		} else if is_lvalue(cg, n.a) {
 			emit_addr(cg, n.a)
+		} else if cg.in_global_init {
+			static_off := alloc_static_data(cg, type_size_safe(p, union_type), type_align_safe(p, union_type))
+			emit_addr_patchable(cg, REG_RDI, .Data_64, static_off)
+			emit_expr_into(cg, n.a, REG_RDI)
+			emit_addr_patchable(cg, REG_RAX, .Data_64, static_off)
 		} else if f.node_symbols[node] >= checker.LOCAL_SYMBOL_BASE {
 			tmp_lid := f.node_symbols[node] - checker.LOCAL_SYMBOL_BASE
 			emit_lea_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, tmp_lid))
@@ -1888,8 +1913,17 @@ emit_addr :: proc(cg: ^Codegen, node: u32) {
 		return
 	}
 
-	// Fallback: materialize non-lvalue expression into a temporary stack slot and return its address.
+	// Fallback: materialize non-lvalue expression into static `.data` during global init,
+	// or a temporary stack slot inside procedures, and return its address.
 	tid := f.node_types[node]
+	if cg.in_global_init {
+		val_tid := checker.type_default_concrete(p, tid)
+		static_off := alloc_static_data(cg, type_size_safe(p, val_tid), type_align_safe(p, val_tid))
+		emit_addr_patchable(cg, REG_RDI, .Data_64, static_off)
+		emit_expr_to_type(cg, node, REG_RDI, val_tid)
+		emit_addr_patchable(cg, REG_RAX, .Data_64, static_off)
+		return
+	}
 	sz := u32(memory.align_forward(int(type_size_safe(p, tid)), 16))
 	if sz < 16 do sz = 16
 	cg_sub_rsp(cg, sz)
@@ -3076,10 +3110,29 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 		if tk == .Ampersand {
 			if f.node_symbols[node] >= checker.LOCAL_SYMBOL_BASE {
 				tmp_lid := f.node_symbols[node] - checker.LOCAL_SYMBOL_BASE
+				val_tid := p.locals[tmp_lid].type_id
+				if cg.in_global_init {
+					static_off := alloc_static_data(cg, type_size_safe(p, val_tid), type_align_safe(p, val_tid))
+					emit_addr_patchable(cg, REG_RDI, .Data_64, static_off)
+					emit_expr_to_type(cg, n.a, REG_RDI, val_tid)
+					emit_addr_patchable(cg, REG_RAX, .Data_64, static_off)
+					return
+				}
 				emit_lea_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, tmp_lid))
-				emit_expr_to_type(cg, n.a, REG_RDI, p.locals[tmp_lid].type_id)
+				emit_expr_to_type(cg, n.a, REG_RDI, val_tid)
 				emit_lea_mem(&cg.code, REG_RAX, REG_RBP, local_stack_offset(cg, tmp_lid))
 				return
+			}
+			if cg.in_global_init && !is_lvalue(cg, n.a) {
+				ak := f.ast.nodes[n.a].kind
+				if ak != .Expr_Type_Assert && ak != .Expr_Maybe_Unwrap {
+					val_tid := p.types[checker.type_unwrap_distinct(p, tid)].element_type
+					static_off := alloc_static_data(cg, type_size_safe(p, val_tid), type_align_safe(p, val_tid))
+					emit_addr_patchable(cg, REG_RDI, .Data_64, static_off)
+					emit_expr_to_type(cg, n.a, REG_RDI, val_tid)
+					emit_addr_patchable(cg, REG_RAX, .Data_64, static_off)
+					return
+				}
 			}
 			emit_addr(cg, n.a)
 			return
@@ -5132,13 +5185,14 @@ emit_inlined_call :: proc(cg: ^Codegen, call_node: u32, callee_sym: u32) {
 	cdecl := p.files[csym.file_index].ast.nodes[csym.decl_node]
 
 	fr := Inline_Frame{
-		first_local       = csym.first_local,
-		local_count       = csym.local_count,
-		saved_stack_delta = cg.stack_delta,
-		saved_file_index  = cg.file_index,
-		saved_proc_symbol = cg.proc_symbol,
-		saved_proc_type   = cg.proc_type,
-		saved_is_main     = cg.is_entry_main,
+		first_local          = csym.first_local,
+		local_count          = csym.local_count,
+		saved_stack_delta    = cg.stack_delta,
+		saved_file_index     = cg.file_index,
+		saved_proc_symbol    = cg.proc_symbol,
+		saved_proc_type      = cg.proc_type,
+		saved_is_main        = cg.is_entry_main,
+		saved_in_global_init = cg.in_global_init,
 	}
 	for i in 0 ..< INLINE_MAX_LOCALS {
 		fr.regs[i] = REG_NONE
@@ -5297,6 +5351,7 @@ emit_inlined_call :: proc(cg: ^Codegen, call_node: u32, callee_sym: u32) {
 	cg.proc_symbol = callee_sym
 	cg.proc_type = csym.type_id
 	cg.is_entry_main = false
+	cg.in_global_init = false
 	cg.fold_gen += 1
 
 	cf := &p.files[csym.file_index]
@@ -5332,6 +5387,7 @@ emit_inlined_call :: proc(cg: ^Codegen, call_node: u32, callee_sym: u32) {
 	cg.proc_symbol = out_fr.saved_proc_symbol
 	cg.proc_type = out_fr.saved_proc_type
 	cg.is_entry_main = out_fr.saved_is_main
+	cg.in_global_init = out_fr.saved_in_global_init
 	cg.fold_gen += 1
 }
 
@@ -7621,6 +7677,11 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 			emit_expr_scalar(cg, inner.a)
 		} else if is_lvalue(cg, inner.a) {
 			emit_addr(cg, inner.a)
+		} else if cg.in_global_init {
+			static_off := alloc_static_data(cg, type_size_safe(p, union_type), type_align_safe(p, union_type))
+			emit_addr_patchable(cg, REG_RDI, .Data_64, static_off)
+			emit_expr_into(cg, inner.a, REG_RDI)
+			emit_addr_patchable(cg, REG_RAX, .Data_64, static_off)
 		} else if f.node_symbols[inner_node] >= checker.LOCAL_SYMBOL_BASE {
 			tmp_lid := f.node_symbols[inner_node] - checker.LOCAL_SYMBOL_BASE
 			emit_lea_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, tmp_lid))
@@ -12594,7 +12655,6 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 				}
 			}
 		}
-		cg.in_global_init = false
 		// Initialize implicit `context` runtime (`#add_context` defaults + `r15 = &ctx_def`) if used.
 		if cg.has_ctx_runtime {
 			emit_addr_patchable(cg, REG_R15, .Data_64, cg.ctx_def_data_off)
@@ -12613,6 +12673,7 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 			}
 			emit_addr_patchable(cg, REG_R15, .Data_64, cg.ctx_def_data_off)
 		}
+		cg.in_global_init = false
 		// Run reachable `@(init)` procedures in dependency order (imported modules before importers) after globals and context are ready.
 		for mi := int(p.module_count) - 1; mi >= 0; mi -= 1 {
 			for isid := u32(1); isid < p.symbol_count; isid += 1 {

@@ -165,6 +165,19 @@ void data_write(Program *program, Section section, u64 offset, u32 type, u32 nod
             u64 size = types->sizes[type];
             for (u64 b = 0; b < size && b < 16; b++) at[b] = (u8)((b < 8 ? value.low >> (8 * b) : value.high >> (8 * (b - 8))));
         }
+    } else if (s->node_kinds[node] == NODE_ADDRESS) {
+        u32 target = s->node_a[node];
+        if (s->node_kinds[target] == NODE_COMPOUND) {
+            u32 elem_type = program->node_types[target];
+            u64 elem_off = data_reserve(program, section, types->sizes[elem_type], types->aligns[elem_type]);
+            data_write(program, section, elem_off, elem_type, target);
+            data_pointer(program, section, offset, section, elem_off);
+        } else if (node_names_entity(program, target)) {
+            u32 entity = program->node_entities[target];
+            Section target_sec = (program->entities.kinds[entity] == ENTITY_CONSTANT || (program->entities.flags[entity] & ENTITY_RODATA)) ? SECTION_RODATA : SECTION_DATA;
+            u64 target_off = data_global(program, entity);
+            data_pointer(program, section, offset, target_sec, target_off);
+        }
     } else if (s->node_kinds[node] == NODE_COMPOUND && types->kinds[type] == KIND_SLICE) {
         // A slice literal of the file: its elements in an array of the same
         // section, then the address and the length of that array.
@@ -267,6 +280,8 @@ static bool data_node_is_zero(Program *program, u32 type, u32 node) {
                 }
             }
         }
+    } else if (s->node_kinds[node] == NODE_ADDRESS) {
+        result = false;
     } else if (s->node_kinds[node] == NODE_COMPOUND && types->kinds[type] == KIND_SLICE) {
         u32 elements = s->node_b[node];
         u64 length = 0;
