@@ -242,9 +242,29 @@ ra_call_clobber_mask :: proc(p: ^checker.Program, ra: ^Regalloc_State, fi: u32, 
 			int_slots_used = (u32(1) if uses_sret else u32(0)) + pt.field_count
 		} else {
 			int_slots_used = u32(1) if uses_sret else u32(0)
+			flt_slots_used := u32(0)
+			max_int_regs := u32(callee_abi.integer_argument_count)
+			max_flt_regs := u32(callee_abi.float_argument_count)
 			for i in u32(0) ..< pt.field_count {
 				pf := p.fields[pt.first_field + i]
-				if !(is_scalar_type(p, pf.type_id) && checker.type_is_float(p, pf.type_id)) {
+				if is_scalar_type(p, pf.type_id) {
+					if checker.type_is_float(p, pf.type_id) {
+						if flt_slots_used < max_flt_regs do flt_slots_used += 1
+					} else {
+						int_slots_used += 1
+					}
+				} else if callee_abi.aggregate_rule == .SysV_Eightbyte {
+					info := sysv_classify_type(p, pf.type_id)
+					if sysv_aggregate_fits_in_registers(info, int_slots_used, max_int_regs, flt_slots_used, max_flt_regs) {
+						for eb in u8(0) ..< info.count {
+							if info.classes[eb] == .Sse {
+								flt_slots_used += 1
+							} else {
+								int_slots_used += 1
+							}
+						}
+					}
+				} else {
 					int_slots_used += 1
 				}
 			}
@@ -262,6 +282,16 @@ ra_call_clobber_mask :: proc(p: ^checker.Program, ra: ^Regalloc_State, fi: u32, 
 	}
 	if callee_abi.integer_return_count > 0 && pt.return_type != checker.TYPE_VOID {
 		clobber |= u32(1) << register_hardware_index(callee_abi.integer_returns[0])
+		if abi_returns_sysv_aggregate_in_registers(p, &callee_abi, callee_type) {
+			ret_info := sysv_classify_type(p, pt.return_type)
+			int_ret_idx := u32(0)
+			for eb in u8(0) ..< ret_info.count {
+				if ret_info.classes[eb] != .Sse && int_ret_idx < u32(callee_abi.integer_return_count) {
+					clobber |= u32(1) << register_hardware_index(callee_abi.integer_returns[int_ret_idx])
+					int_ret_idx += 1
+				}
+			}
+		}
 	}
 	return clobber
 }
@@ -1346,33 +1376,46 @@ allocate_proc_registers :: proc(cg: ^Codegen, sym_id: u32) {
 	}
 
 	// Determine active return register(s) which must never be restored by the epilogue.
-	active_int_ret := REG_NONE
-	active_flt_ret := REG_NONE
+	active_int_ret_mask := u32(0)
+	active_flt_ret_mask := u32(0)
 	if !cg.is_entry_main {
 		if abi_returns_scalar_in_register(cg) {
 			if checker.type_is_float(p, pt.return_type) {
-				active_flt_ret = register_hardware_index(proc_abi.float_returns[0])
+				active_flt_ret_mask |= u32(1) << register_hardware_index(proc_abi.float_returns[0])
 			} else if proc_abi.integer_return_count > 0 {
-				active_int_ret = register_hardware_index(proc_abi.integer_returns[0])
+				active_int_ret_mask |= u32(1) << register_hardware_index(proc_abi.integer_returns[0])
+			}
+		} else if abi_returns_sysv_aggregate_in_registers(p, &proc_abi, cg.proc_type) {
+			ret_info := sysv_classify_type(p, pt.return_type)
+			int_ret_idx := u32(0)
+			flt_ret_idx := u32(0)
+			for eb in u8(0) ..< ret_info.count {
+				if ret_info.classes[eb] == .Sse {
+					active_flt_ret_mask |= u32(1) << register_hardware_index(proc_abi.float_returns[flt_ret_idx])
+					flt_ret_idx += 1
+				} else {
+					active_int_ret_mask |= u32(1) << register_hardware_index(proc_abi.integer_returns[int_ret_idx])
+					int_ret_idx += 1
+				}
 			}
 		} else if proc_abi.integer_return_count > 0 && proc_abi.indirect_return_in_return_register && abi_uses_indirect_return(p, &proc_abi, cg.proc_type) {
-			active_int_ret = register_hardware_index(proc_abi.integer_returns[0])
+			active_int_ret_mask |= u32(1) << register_hardware_index(proc_abi.integer_returns[0])
 		}
 	}
 
 	// Assemble deterministic prologue/epilogue callee-saved register save list.
 	// Codegen uses RDI and RSI as internal scratch/copy registers; save them whenever the ABI preserves them.
-	if abi_preserves_gpr(&proc_abi, REG_RDI) && active_int_ret != REG_RDI {
+	if abi_preserves_gpr(&proc_abi, REG_RDI) && (active_int_ret_mask & (u32(1) << REG_RDI)) == 0 {
 		ra.saved_regs[ra.saved_count] = REG_RDI
 		ra.saved_count += 1
 	}
-	if abi_preserves_gpr(&proc_abi, REG_RSI) && active_int_ret != REG_RSI {
+	if abi_preserves_gpr(&proc_abi, REG_RSI) && (active_int_ret_mask & (u32(1) << REG_RSI)) == 0 {
 		ra.saved_regs[ra.saved_count] = REG_RSI
 		ra.saved_count += 1
 	}
 	for ci in 0 ..< 5 {
 		r := callee_pool[ci]
-		if callee_used[ci] || (abi_preserves_gpr(&proc_abi, r) && active_int_ret != r && ((ra.all_calls_clobber_mask & (u32(1) << r)) != 0 || proc_abi.return_kind == .Interrupt_Return)) {
+		if callee_used[ci] || (abi_preserves_gpr(&proc_abi, r) && (active_int_ret_mask & (u32(1) << r)) == 0 && ((ra.all_calls_clobber_mask & (u32(1) << r)) != 0 || proc_abi.return_kind == .Interrupt_Return)) {
 			ra.saved_regs[ra.saved_count] = r
 			ra.saved_count += 1
 		}
@@ -1380,7 +1423,7 @@ allocate_proc_registers :: proc(cg: ^Codegen, sym_id: u32) {
 	// Save any normally volatile GPR that a custom ABI (e.g. Preserve_All, Interrupt) marks preserved.
 	extra_gprs := [7]u8{REG_RAX, REG_RCX, REG_RDX, REG_R8, REG_R9, REG_R10, REG_R11}
 	for r in extra_gprs {
-		if abi_preserves_gpr(&proc_abi, r) && active_int_ret != r {
+		if abi_preserves_gpr(&proc_abi, r) && (active_int_ret_mask & (u32(1) << r)) == 0 {
 			ra.saved_regs[ra.saved_count] = r
 			ra.saved_count += 1
 		}
@@ -1395,7 +1438,7 @@ allocate_proc_registers :: proc(cg: ^Codegen, sym_id: u32) {
 	}
 	if needs_xmm_save {
 		for xi in u8(0) ..< u8(16) {
-			if abi_preserves_xmm(&proc_abi, xi) && active_flt_ret != xi {
+			if abi_preserves_xmm(&proc_abi, xi) && (active_flt_ret_mask & (u32(1) << xi)) == 0 {
 				ra.saved_xmms[ra.saved_xmm_count] = xi
 				ra.saved_xmm_count += 1
 			}

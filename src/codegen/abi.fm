@@ -50,6 +50,169 @@ abi_uses_register_arguments :: proc(descriptor: ^Abi_Descriptor) -> bool {
 	return descriptor.integer_argument_count > 0 || descriptor.float_argument_count > 0
 }
 
+SYSV_COUNT_MEMORY :: u8(0xFF)
+
+Sysv_Class :: enum u8 {
+	No_Class = 0,
+	Integer  = 1,
+	Sse      = 2,
+	Memory   = 3,
+}
+
+Sysv_Aggregate_Info :: struct {
+	classes: [2]Sysv_Class,
+	sizes:   [2]u8,
+	count:   u8, // 0 = empty, 1..2 = register eightbytes, SYSV_COUNT_MEMORY = memory
+}
+
+sysv_merge_class :: proc(left: Sysv_Class, right: Sysv_Class) -> Sysv_Class {
+	if left == right do return left
+	if left == .No_Class do return right
+	if right == .No_Class do return left
+	if left == .Memory || right == .Memory do return .Memory
+	if left == .Integer || right == .Integer do return .Integer
+	return .Sse
+}
+
+sysv_classify_fields :: proc(program: ^checker.Program, type_id: u32, byte_offset: u32, classes: ^[2]Sysv_Class, memory: ^bool) {
+	if memory^ do return
+	resolved := checker.type_unwrap_distinct(program, type_id)
+	info := program.types[resolved]
+	switch info.kind {
+	case .Bool, .Int, .Enum, .Bit_Set:
+		size := info.size
+		if size == 16 {
+			if byte_offset != 0 {
+				memory^ = true
+			} else {
+				classes[0] = sysv_merge_class(classes[0], .Integer)
+				classes[1] = sysv_merge_class(classes[1], .Integer)
+			}
+		} else if size > 0 {
+			if (byte_offset % size) != 0 || byte_offset + size > 16 {
+				memory^ = true
+			} else {
+				classes[byte_offset / 8] = sysv_merge_class(classes[byte_offset / 8], .Integer)
+			}
+		}
+	case .Pointer, .Rawptr, .Proc, .Cstring, .Typeid:
+		if (byte_offset % 8) != 0 || byte_offset + 8 > 16 {
+			memory^ = true
+		} else {
+			classes[byte_offset / 8] = sysv_merge_class(classes[byte_offset / 8], .Integer)
+		}
+	case .Float:
+		size := info.size
+		if size > 0 {
+			if (byte_offset % size) != 0 || byte_offset + size > 16 {
+				memory^ = true
+			} else {
+				classes[byte_offset / 8] = sysv_merge_class(classes[byte_offset / 8], .Sse)
+			}
+		}
+	case .Struct:
+		for field_index in u32(0) ..< info.field_count {
+			if memory^ do break
+			field := program.fields[info.first_field + field_index]
+			sysv_classify_fields(program, field.type_id, byte_offset + field.offset, classes, memory)
+		}
+	case .Array:
+		element_size := program.types[info.element_type].size
+		for element_index in u32(0) ..< info.array_length {
+			if memory^ do break
+			sysv_classify_fields(program, info.element_type, byte_offset + element_index * element_size, classes, memory)
+		}
+	case .Slice, .String, .Any:
+		if byte_offset != 0 {
+			memory^ = true
+		} else {
+			classes[0] = sysv_merge_class(classes[0], .Integer)
+			classes[1] = sysv_merge_class(classes[1], .Integer)
+		}
+	case .Union:
+		for variant_index in u32(0) ..< info.field_count {
+			if memory^ do break
+			variant := program.fields[info.first_field + variant_index]
+			sysv_classify_fields(program, variant.type_id, byte_offset, classes, memory)
+		}
+		if !memory^ && info.tag_size > 0 {
+			tag_offset := byte_offset + info.tag_offset
+			if (tag_offset % info.tag_size) != 0 || tag_offset + info.tag_size > 16 {
+				memory^ = true
+			} else {
+				classes[tag_offset / 8] = sysv_merge_class(classes[tag_offset / 8], .Integer)
+			}
+		}
+	case:
+		memory^ = true
+	}
+}
+
+// Classifies an aggregate type into AMD64 System V eightbytes (INTEGER/SSE) or MEMORY.
+sysv_classify_type :: proc(program: ^checker.Program, type_id: u32) -> Sysv_Aggregate_Info {
+	result: Sysv_Aggregate_Info
+	size := type_size_safe(program, type_id)
+	if size == 0 {
+		result.count = 0
+		return result
+	}
+	if size > 16 {
+		result.classes[0] = .Memory
+		result.count = SYSV_COUNT_MEMORY
+		return result
+	}
+	classes := [2]Sysv_Class{.No_Class, .No_Class}
+	memory := false
+	sysv_classify_fields(program, type_id, 0, &classes, &memory)
+	if memory || classes[0] == .Memory || classes[1] == .Memory {
+		result.classes[0] = .Memory
+		result.count = SYSV_COUNT_MEMORY
+		return result
+	}
+	eightbyte_count := u8(2) if size > 8 else u8(1)
+	if eightbyte_count == 2 && classes[1] == .No_Class {
+		eightbyte_count = 1
+	}
+	if classes[0] == .No_Class {
+		if eightbyte_count == 1 {
+			result.count = 0
+			return result
+		}
+		result.classes[0] = .Memory
+		result.count = SYSV_COUNT_MEMORY
+		return result
+	}
+	result.classes[0] = classes[0]
+	result.classes[1] = classes[1] if eightbyte_count == 2 else .No_Class
+	result.sizes[0] = u8(8) if size > 8 else u8(size)
+	result.sizes[1] = u8(size - 8) if eightbyte_count == 2 else u8(0)
+	result.count = eightbyte_count
+	return result
+}
+
+sysv_aggregate_fits_in_registers :: proc(info: Sysv_Aggregate_Info, int_used: u32, max_int: u32, flt_used: u32, max_flt: u32) -> bool {
+	if info.count != 1 && info.count != 2 do return false
+	needed_int := u32(0)
+	needed_flt := u32(0)
+	for index in u8(0) ..< info.count {
+		if info.classes[index] == .Sse {
+			needed_flt += 1
+		} else {
+			needed_int += 1
+		}
+	}
+	return int_used + needed_int <= max_int && flt_used + needed_flt <= max_flt
+}
+
+abi_returns_sysv_aggregate_in_registers :: proc(program: ^checker.Program, descriptor: ^Abi_Descriptor, procedure_type: u32) -> bool {
+	if descriptor.aggregate_rule != .SysV_Eightbyte do return false
+	proc_type := program.types[procedure_type]
+	if proc_type.return_type == checker.TYPE_VOID || proc_type.return_count != 1 do return false
+	if is_scalar_type(program, proc_type.return_type) do return false
+	info := sysv_classify_type(program, proc_type.return_type)
+	return sysv_aggregate_fits_in_registers(info, 0, u32(descriptor.integer_return_count), 0, u32(descriptor.float_return_count))
+}
+
 // Reports whether `procedure_type` returns through a caller-supplied indirect return buffer.
 abi_uses_indirect_return :: proc(program: ^checker.Program, descriptor: ^Abi_Descriptor, procedure_type: u32) -> bool {
 	proc_type := program.types[procedure_type]
@@ -60,7 +223,14 @@ abi_uses_indirect_return :: proc(program: ^checker.Program, descriptor: ^Abi_Des
 	case .Dedicated_Register:
 		return true
 	case .Hidden_First_Integer_Argument:
-		return !is_scalar_type(program, proc_type.return_type)
+		if proc_type.return_count > 1 do return true
+		if is_scalar_type(program, proc_type.return_type) do return false
+		if descriptor.aggregate_rule == .SysV_Eightbyte {
+			info := sysv_classify_type(program, proc_type.return_type)
+			if info.count == 0 do return false
+			return !abi_returns_sysv_aggregate_in_registers(program, descriptor, procedure_type)
+		}
+		return true
 	}
 	return false
 }
