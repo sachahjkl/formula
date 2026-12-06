@@ -11,9 +11,9 @@
 windows_error_to_error :: proc "contextless" (code: u32) -> Error {
 	if code == windows.ERROR_SUCCESS do return .None
 	if code == windows.ERROR_FILE_NOT_FOUND || code == windows.ERROR_PATH_NOT_FOUND do return .Not_Found
-	if code == windows.ERROR_ACCESS_DENIED do return .Permission_Denied
+	if code == windows.ERROR_ACCESS_DENIED || code == 1314 do return .Permission_Denied
 	if code == windows.ERROR_ALREADY_EXISTS || code == 80 do return .Already_Exists
-	if code == windows.ERROR_INVALID_PARAMETER do return .Invalid_Argument
+	if code == windows.ERROR_INVALID_PARAMETER || code == 4390 do return .Invalid_Argument
 	if code == windows.ERROR_INVALID_HANDLE do return .Invalid_File
 	if code == windows.ERROR_HANDLE_EOF do return .EOF
 	if code == windows.ERROR_BROKEN_PIPE || code == windows.ERROR_NO_DATA do return .Broken_Pipe
@@ -509,17 +509,202 @@ platform_chmod :: proc(path: string, perm: Permissions) -> Error {
 }
 
 @(private)
+WINDOWS_SYMBOLIC_LINK_FLAG_DIRECTORY :: u32(0x1)
+
+@(private)
+WINDOWS_SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE :: u32(0x2)
+
+@(private)
+WINDOWS_FSCTL_GET_REPARSE_POINT :: u32(0x000900A8)
+
+@(private)
+WINDOWS_MAXIMUM_REPARSE_DATA_BUFFER_SIZE :: 16384
+
+@(private)
+Windows_Create_Symbolic_Link_W_Proc :: #type proc "win64" (
+	symlink_file_name: windows.LPCWSTR,
+	target_file_name:  windows.LPCWSTR,
+	flags:             windows.DWORD,
+) -> windows.BOOLEAN
+
+@(private)
+Windows_Device_Io_Control_Proc :: #type proc "win64" (
+	device:          windows.HANDLE,
+	io_control_code: windows.DWORD,
+	in_buffer:       windows.LPVOID,
+	in_buffer_size:  windows.DWORD,
+	out_buffer:      windows.LPVOID,
+	out_buffer_size: windows.DWORD,
+	bytes_returned:  ^windows.DWORD,
+	overlapped:      ^windows.OVERLAPPED,
+) -> windows.BOOL
+
+@(private)
+windows_kernel32_proc :: proc "contextless" (name: cstring) -> rawptr {
+	module_name := [?]u16{'k', 'e', 'r', 'n', 'e', 'l', '3', '2', '.', 'd', 'l', 'l', 0}
+	module := windows.GetModuleHandleW(raw_data(module_name[:]))
+	if module == nil do return nil
+	return windows.GetProcAddress(module, name)
+}
+
+@(private)
+windows_read_u16_le :: proc "contextless" (data: []u8, offset: int) -> u16 {
+	return u16(data[offset]) | (u16(data[offset + 1]) << 8)
+}
+
+@(private)
+windows_read_u32_le :: proc "contextless" (data: []u8, offset: int) -> u32 {
+	return u32(data[offset]) |
+		(u32(data[offset + 1]) << 8) |
+		(u32(data[offset + 2]) << 16) |
+		(u32(data[offset + 3]) << 24)
+}
+
+@(private)
+windows_symlink_target_is_dir :: proc(old_name: string, old_wide: [^]u16, new_name: string) -> bool {
+	if os_path_is_absolute(old_name) {
+		attrs := windows.file_attributes(old_wide)
+		return attrs != windows.INVALID_FILE_ATTRIBUTES && (attrs & windows.FILE_ATTRIBUTE_DIRECTORY) != 0
+	}
+	last_sep := -1
+	for index := len(new_name) - 1; index >= 0; index -= 1 {
+		if os_is_any_separator(new_name[index]) {
+			last_sep = index
+			break
+		}
+	}
+	if last_sep < 0 {
+		attrs := windows.file_attributes(old_wide)
+		return attrs != windows.INVALID_FILE_ATTRIBUTES && (attrs & windows.FILE_ATTRIBUTE_DIRECTORY) != 0
+	}
+	resolved := strings.builder_make(last_sep + 1 + len(old_name), heap_allocator())
+	defer strings.destroy(&resolved)
+	if _, err := strings.builder_write_string(&resolved, new_name[:last_sep + 1]); err != .None do return false
+	if _, err := strings.builder_write_string(&resolved, old_name); err != .None do return false
+	probe_scratch: Path_Utf16_Scratch
+	probe_wide, _, probe_err := path_utf16_acquire(&probe_scratch, strings.to_string(&resolved), true)
+	if probe_err != .None do return false
+	defer path_utf16_release(&probe_scratch)
+	attrs := windows.file_attributes(probe_wide)
+	return attrs != windows.INVALID_FILE_ATTRIBUTES && (attrs & windows.FILE_ATTRIBUTE_DIRECTORY) != 0
+}
+
+@(private)
 platform_symlink :: proc(old_name: string, new_name: string) -> Error {
-	_ = old_name
-	_ = new_name
-	return .Unsupported
+	// Resolve CreateSymbolicLinkW dynamically so standalone PE builds using KERNEL32_PROCEDURES stay linkable.
+	raw_proc := windows_kernel32_proc("CreateSymbolicLinkW")
+	if raw_proc == nil do return .Unsupported
+	create_symlink := transmute(Windows_Create_Symbolic_Link_W_Proc)raw_proc
+
+	old_scratch: Path_Utf16_Scratch
+	old_wide, _, old_err := path_utf16_acquire(&old_scratch, old_name, true)
+	if old_err != .None do return old_err
+	defer path_utf16_release(&old_scratch)
+
+	new_scratch: Path_Utf16_Scratch
+	new_wide, _, new_err := path_utf16_acquire(&new_scratch, new_name, true)
+	if new_err != .None do return new_err
+	defer path_utf16_release(&new_scratch)
+
+	flags := u32(0)
+	if windows_symlink_target_is_dir(old_name, old_wide, new_name) {
+		flags |= WINDOWS_SYMBOLIC_LINK_FLAG_DIRECTORY
+	}
+
+	if bool(create_symlink(new_wide, old_wide, flags | WINDOWS_SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
+		return .None
+	}
+	last := windows.last_error()
+	if last == windows.ERROR_INVALID_PARAMETER {
+		if bool(create_symlink(new_wide, old_wide, flags)) {
+			return .None
+		}
+		last = windows.last_error()
+	}
+	return windows_error_to_error(last)
 }
 
 @(private)
 platform_read_link :: proc(path: string, allocator: Allocator) -> (target: string, err: Error) {
-	_ = path
-	_ = allocator
-	return "", .Unsupported
+	// Resolve DeviceIoControl dynamically so standalone PE builds using KERNEL32_PROCEDURES stay linkable.
+	raw_proc := windows_kernel32_proc("DeviceIoControl")
+	if raw_proc == nil do return "", .Unsupported
+	device_io_control := transmute(Windows_Device_Io_Control_Proc)raw_proc
+
+	scratch: Path_Utf16_Scratch
+	wide_path, _, path_err := path_utf16_acquire(&scratch, path, true)
+	if path_err != .None do return "", path_err
+	defer path_utf16_release(&scratch)
+
+	share_mode := windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	open_flags := windows.FILE_FLAG_OPEN_REPARSE_POINT | windows.FILE_FLAG_BACKUP_SEMANTICS
+	handle, opened := windows.file_open(wide_path, 0, share_mode, windows.OPEN_EXISTING, open_flags)
+	if !opened do return "", windows_error_to_error(windows.last_error())
+	defer _ = windows.file_close(handle)
+
+	// Allocate the 16 KiB REPARSE_DATA_BUFFER on the heap to avoid >4 KiB stack frames on Win64.
+	raw_buf, alloc_err := memory.allocate_bytes_non_zeroed(WINDOWS_MAXIMUM_REPARSE_DATA_BUFFER_SIZE, 4, heap_allocator())
+	if alloc_err != .None do return "", .Out_Of_Memory
+	defer memory.free(raw_buf, heap_allocator())
+
+	bytes_returned: windows.DWORD = 0
+	if !bool(device_io_control(
+		handle,
+		WINDOWS_FSCTL_GET_REPARSE_POINT,
+		nil,
+		0,
+		raw_data(raw_buf),
+		u32(len(raw_buf)),
+		&bytes_returned,
+		nil,
+	)) {
+		return "", windows_error_to_error(windows.last_error())
+	}
+
+	total := int(bytes_returned)
+	if total < 16 do return "", .IO_Error
+
+	reparse_tag := windows_read_u32_le(raw_buf, 0)
+	sub_offset := int(windows_read_u16_le(raw_buf, 8))
+	sub_length := int(windows_read_u16_le(raw_buf, 10))
+	print_offset := int(windows_read_u16_le(raw_buf, 12))
+	print_length := int(windows_read_u16_le(raw_buf, 14))
+
+	path_buffer_offset := 0
+	if reparse_tag == windows.IO_REPARSE_TAG_SYMLINK {
+		if total < 20 do return "", .IO_Error
+		path_buffer_offset = 20
+	} else if reparse_tag == windows.IO_REPARSE_TAG_MOUNT_POINT {
+		path_buffer_offset = 16
+	} else {
+		return "", .Invalid_Argument
+	}
+
+	name_offset := print_offset
+	name_length := print_length
+	is_substitute := false
+	if name_length == 0 {
+		name_offset = sub_offset
+		name_length = sub_length
+		is_substitute = true
+	}
+	if (name_offset & 1) != 0 || (name_length & 1) != 0 do return "", .IO_Error
+	start_byte := path_buffer_offset + name_offset
+	if start_byte < path_buffer_offset || start_byte + name_length > total do return "", .IO_Error
+
+	units := ([^]u16)(&raw_buf[start_byte])
+	unit_count := name_length / 2
+	if is_substitute && unit_count >= 4 && units[0] == '\\' && units[1] == '?' && units[2] == '?' && units[3] == '\\' {
+		if unit_count >= 8 && units[4] == 'U' && units[5] == 'N' && units[6] == 'C' && units[7] == '\\' {
+			units[6] = '\\'
+			units = ([^]u16)(&raw_buf[start_byte + 12])
+			unit_count -= 6
+		} else if unit_count >= 6 && units[5] == ':' {
+			units = ([^]u16)(&raw_buf[start_byte + 8])
+			unit_count -= 4
+		}
+	}
+	return windows_utf16_decode_range(units, unit_count, allocator)
 }
 
 @(private)
