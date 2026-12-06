@@ -709,13 +709,14 @@ type_is_equality_comparable_depth :: proc(p: ^Program, tid: Type_Id, depth: u32)
 	ensure_type_layout(p, tid)
 	u := p.types[type_unwrap_distinct(p, tid)]
 	switch u.kind {
-	case .Int, .Float, .Bool, .Enum, .Pointer, .Rawptr, .String, .Cstring, .Typeid, .Proc, .Bit_Set, .Untyped_Int, .Untyped_Float, .Untyped_Bool, .Untyped_String, .Nil:
+	case .Int, .Float, .Bool, .Enum, .Pointer, .Rawptr, .String, .Cstring, .Typeid, .Proc, .Bit_Set, .Bit_Field, .Untyped_Int, .Untyped_Float, .Untyped_Bool, .Untyped_String, .Nil:
 		return true
 	case .Array, .Simd:
 		return type_is_equality_comparable_depth(p, u.element_type, depth + 1)
 	case .Struct:
 		if u.is_raw_union do return false
 		for fi in u32(0) ..< u.field_count {
+			if p.fields[u.first_field + fi].is_placed do continue
 			if !type_is_equality_comparable_depth(p, p.fields[u.first_field + fi].type_id, depth + 1) do return false
 		}
 		return true
@@ -1400,8 +1401,12 @@ resolve_anon_struct :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type
 		fn := &p.files[temp_files[k]].ast.nodes[temp_nodes[k]]
 		fname := node_tok_text(p, temp_files[k], fn.token)
 		fusing := (fn.flags & parser.NODE_FLAG_USING) != 0
+		fplaced := (fn.flags & parser.NODE_FLAG_PLACED) != 0
 		h_acc = hash_mix_u64(h_acc, hash_string_u64(fname))
-		h_acc = hash_mix_u64(h_acc, u64(temp_types[k]) | (u64(1) << 32 if fusing else u64(0)))
+		h_acc = hash_mix_u64(h_acc, u64(temp_types[k]) | (u64(1) << 32 if fusing else u64(0)) | (u64(1) << 33 if fplaced else u64(0)))
+		if fplaced && fn.d != 0 {
+			h_acc = hash_mix_u64(h_acc, hash_string_u64(node_tok_text(p, temp_files[k], fn.d - 1)))
+		}
 	}
 	h := hash_finalize_u32(h_acc)
 	mask := TYPE_INTERN_BUCKETS - 1
@@ -1417,12 +1422,13 @@ resolve_anon_struct :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type
 				fn := &p.files[temp_files[k]].ast.nodes[temp_nodes[k]]
 				fname := node_tok_text(p, temp_files[k], fn.token)
 				fusing := (fn.flags & parser.NODE_FLAG_USING) != 0
-				if ef.name != fname || ef.type_id != temp_types[k] || ef.is_using != fusing {
+				fplaced := (fn.flags & parser.NODE_FLAG_PLACED) != 0
+				if ef.name != fname || ef.type_id != temp_types[k] || ef.is_using != fusing || ef.is_placed != fplaced {
 					same = false
 					break
 				}
 			}
-			if same do return tid
+			if same && !t.has_placed_fields do return tid
 		}
 		slot = (slot + 1) & mask
 	}
@@ -1433,26 +1439,54 @@ resolve_anon_struct :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type
 	}
 	first_field := p.field_count
 	offset := u32(0)
+	place_cur := u32(0)
 	max_align := u32(1)
 	max_size := u32(0)
+	has_placed := false
 	for k in 0 ..< count {
 		ft := temp_types[k]
 		fa := u32(1) if is_packed else p.types[ft].align
 		if fa < 1 do fa = 1
 		if fa > max_align do max_align = fa
+		ffi := temp_files[k]
+		fn := p.files[ffi].ast.nodes[temp_nodes[k]]
+		is_placed := (fn.flags & parser.NODE_FLAG_PLACED) != 0
 		foff := u32(0)
-		if is_raw_union {
+		if is_placed {
+			has_placed = true
+			if fn.d != 0 {
+				target_name := node_tok_text(p, ffi, fn.d - 1)
+				found_target := false
+				for pj in 0 ..< k {
+					if p.fields[first_field + u32(pj)].name == target_name {
+						place_cur = p.fields[first_field + u32(pj)].offset
+						found_target = true
+						break
+					}
+				}
+				if !found_target {
+					program_error(p, ffi, fn.d - 1, "unknown field in #place directive")
+					place_cur = 0
+				}
+				foff = place_cur
+				place_cur += p.types[ft].size
+			} else {
+				place_cur = u32(memory.align_forward(int(place_cur), int(fa)))
+				foff = place_cur
+				place_cur += p.types[ft].size
+			}
+			if place_cur > max_size do max_size = place_cur
+		} else if is_raw_union {
 			foff = 0
 			if p.types[ft].size > max_size do max_size = p.types[ft].size
 		} else {
 			offset = u32(memory.align_forward(int(offset), int(fa)))
 			foff = offset
 			offset += p.types[ft].size
+			if offset > max_size do max_size = offset
 		}
 		fid := p.field_count
 		p.field_count += 1
-		ffi := temp_files[k]
-		fn := p.files[ffi].ast.nodes[temp_nodes[k]]
 		ftag := ""
 		if fn.c != 0 {
 			if unesc, uok := lexer.unescape_string(p.arena, node_tok_text(p, ffi, fn.c)); uok {
@@ -1460,34 +1494,140 @@ resolve_anon_struct :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type
 			}
 		}
 		p.fields[fid] = Field_Info{
-			name     = node_tok_text(p, ffi, fn.token),
-			tag      = ftag,
-			type_id  = ft,
-			offset   = foff,
-			is_using = (fn.flags & parser.NODE_FLAG_USING) != 0,
+			name      = node_tok_text(p, ffi, fn.token),
+			tag       = ftag,
+			type_id   = ft,
+			offset    = foff,
+			is_using  = (fn.flags & parser.NODE_FLAG_USING) != 0,
+			is_placed = is_placed,
 		}
 	}
 	if explicit_align > max_align do max_align = explicit_align
-	raw_size := max_size if is_raw_union else offset
+	raw_size := max_size
+	if !is_raw_union && offset > raw_size do raw_size = offset
 	total_size := u32(memory.align_forward(int(raw_size), int(max_align)))
 	tid := Type_Id(p.type_count)
 	p.type_count += 1
 	p.types[tid] = Type_Info{
-		kind           = .Struct,
-		is_packed      = is_packed,
-		is_raw_union   = is_raw_union,
-		is_anonymous   = true,
-		explicit_align = explicit_align,
-		size           = total_size,
-		align          = max_align,
-		first_field    = first_field,
-		field_count    = u32(count),
-		decl_file      = file_index,
-		decl_node      = node,
-		layout_done    = true,
+		kind              = .Struct,
+		is_packed         = is_packed,
+		is_raw_union      = is_raw_union,
+		has_placed_fields = has_placed,
+		is_anonymous      = true,
+		explicit_align    = explicit_align,
+		size              = total_size,
+		align             = max_align,
+		first_field       = first_field,
+		field_count       = u32(count),
+		decl_file         = file_index,
+		decl_node         = node,
+		layout_done       = true,
 	}
 	type_intern_insert(p, h, tid)
 	return tid
+}
+
+resolve_anon_bit_field :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return TYPE_INVALID
+	}
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	tid := Type_Id(p.type_count)
+	p.type_count += 1
+	p.types[tid] = Type_Info{
+		kind         = .Bit_Field,
+		is_anonymous = true,
+		decl_file    = file_index,
+		decl_node    = node,
+	}
+	ensure_type_layout(p, tid)
+	return tid
+}
+
+bit_field_mask_u64 :: proc(width: u16) -> u64 {
+	if width >= 64 do return ~u64(0)
+	if width == 0 do return 0
+	return (u64(1) << u64(width)) - 1
+}
+
+bit_field_swap_u64 :: proc(v: u64, size: u32) -> u64 {
+	if size == 2 {
+		return ((v & 0x00FF) << 8) | ((v & 0xFF00) >> 8)
+	}
+	if size == 4 {
+		return ((v & 0x0000_00FF) << 24) |
+		       ((v & 0x0000_FF00) << 8) |
+		       ((v & 0x00FF_0000) >> 8) |
+		       ((v & 0xFF00_0000) >> 24)
+	}
+	if size == 8 {
+		return ((v & 0x0000_0000_0000_00FF) << 56) |
+		       ((v & 0x0000_0000_0000_FF00) << 40) |
+		       ((v & 0x0000_0000_00FF_0000) << 24) |
+		       ((v & 0x0000_0000_FF00_0000) << 8) |
+		       ((v & 0x0000_00FF_0000_0000) >> 8) |
+		       ((v & 0x0000_FF00_0000_0000) >> 24) |
+		       ((v & 0x00FF_0000_0000_0000) >> 40) |
+		       ((v & 0xFF00_0000_0000_0000) >> 56)
+	}
+	return v
+}
+
+bit_field_extract_u64 :: proc(lo: u64, hi: u64, off: u16, width: u16, signed: bool) -> i64 {
+	if width == 0 do return 0
+	raw := u64(0)
+	if off + width <= 64 {
+		raw = (lo >> u64(off)) & bit_field_mask_u64(width)
+	} else if off >= 64 {
+		raw = (hi >> u64(off - 64)) & bit_field_mask_u64(width)
+	} else {
+		lo_bits := u16(64) - off
+		hi_bits := width - lo_bits
+		raw = (lo >> u64(off)) | ((hi & bit_field_mask_u64(hi_bits)) << u64(lo_bits))
+	}
+	if signed && width < 64 {
+		sh := u64(64 - width)
+		return i64(raw << sh) >> sh
+	}
+	return i64(raw)
+}
+
+bit_field_insert_u128 :: proc(lo: u64, hi: u64, off: u16, width: u16, val: u64) -> (new_lo: u64, new_hi: u64) {
+	new_lo = lo
+	new_hi = hi
+	if width == 0 do return
+	if off + width <= 64 {
+		m := bit_field_mask_u64(width)
+		new_lo = (lo & ~(m << u64(off))) | ((val & m) << u64(off))
+	} else if off >= 64 {
+		m := bit_field_mask_u64(width)
+		sh := u64(off - 64)
+		new_hi = (hi & ~(m << sh)) | ((val & m) << sh)
+	} else {
+		lo_bits := u16(64) - off
+		hi_bits := width - lo_bits
+		lo_m := bit_field_mask_u64(lo_bits)
+		hi_m := bit_field_mask_u64(hi_bits)
+		new_lo = (lo & ~(lo_m << u64(off))) | ((val & lo_m) << u64(off))
+		new_hi = (hi & ~hi_m) | ((val >> u64(lo_bits)) & hi_m)
+	}
+	return
+}
+
+lookup_bit_field_member :: proc(p: ^Program, tid: Type_Id, name: string) -> (field_id: u32, found: bool) {
+	if tid == TYPE_INVALID do return 0, false
+	u := type_unwrap_distinct(p, tid)
+	ensure_type_layout(p, u)
+	t := p.types[u]
+	if t.kind != .Bit_Field do return 0, false
+	for i in u32(0) ..< t.field_count {
+		if p.fields[t.first_field + i].name == name {
+			return t.first_field + i, true
+		}
+	}
+	return 0, false
 }
 
 resolve_anon_union :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
@@ -1647,7 +1787,7 @@ resolve_sizeof_target_type :: proc(p: ^Program, file_index: File_Id, node: u32, 
 		}
 		return resolve_type_node(p, file_index, node)
 	}
-	if n.kind == .Type_Named || n.kind == .Type_Pointer || n.kind == .Type_Slice || n.kind == .Type_Array || n.kind == .Type_Simd || n.kind == .Type_Bit_Set || n.kind == .Type_Interface || n.kind == .Type_Proc || n.kind == .Type_Struct || n.kind == .Type_Union || n.kind == .Type_Of {
+	if n.kind == .Type_Named || n.kind == .Type_Pointer || n.kind == .Type_Slice || n.kind == .Type_Array || n.kind == .Type_Simd || n.kind == .Type_Bit_Set || n.kind == .Type_Bit_Field || n.kind == .Type_Interface || n.kind == .Type_Proc || n.kind == .Type_Struct || n.kind == .Type_Union || n.kind == .Type_Of {
 		return resolve_type_node(p, file_index, node)
 	}
 	if n.kind == .Expr_Ident {
@@ -2039,6 +2179,9 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 			return TYPE_INVALID
 		}
 		return type_simd(p, elem, u32(lanes))
+	}
+	if n.kind == .Type_Bit_Field {
+		return resolve_anon_bit_field(p, file_index, node)
 	}
 	if n.kind == .Type_Bit_Set {
 		elem_type := TYPE_INVALID
@@ -2778,26 +2921,54 @@ ensure_type_layout_body :: proc(p: ^Program, tid: Type_Id) {
 		if !incomplete {
 			first_field := p.field_count
 			offset := u32(0)
+			place_cur := u32(0)
 			max_align := u32(1)
 			max_size := u32(0)
+			has_placed := false
 			for i in 0 ..< count {
 				ft := temp_types[i]
 				fa := u32(1) if is_packed else p.types[ft].align
 				if fa < 1 do fa = 1
 				if fa > max_align do max_align = fa
+				ffi := temp_files[i]
+				fn := p.files[ffi].ast.nodes[temp_nodes[i]]
+				is_placed := (fn.flags & parser.NODE_FLAG_PLACED) != 0
 				foff := u32(0)
-				if is_raw_union {
+				if is_placed {
+					has_placed = true
+					if fn.d != 0 {
+						target_name := node_tok_text(p, ffi, fn.d - 1)
+						found_target := false
+						for pj in 0 ..< i {
+							if p.fields[first_field + u32(pj)].name == target_name {
+								place_cur = p.fields[first_field + u32(pj)].offset
+								found_target = true
+								break
+							}
+						}
+						if !found_target {
+							program_error(p, ffi, fn.d - 1, "unknown field in #place directive")
+							place_cur = 0
+						}
+						foff = place_cur
+						place_cur += p.types[ft].size
+					} else {
+						place_cur = u32(memory.align_forward(int(place_cur), int(fa)))
+						foff = place_cur
+						place_cur += p.types[ft].size
+					}
+					if place_cur > max_size do max_size = place_cur
+				} else if is_raw_union {
 					foff = 0
 					if p.types[ft].size > max_size do max_size = p.types[ft].size
 				} else {
 					offset = u32(memory.align_forward(int(offset), int(fa)))
 					foff = offset
 					offset += p.types[ft].size
+					if offset > max_size do max_size = offset
 				}
 				fid := p.field_count
 				p.field_count += 1
-				ffi := temp_files[i]
-				fn := p.files[ffi].ast.nodes[temp_nodes[i]]
 				ftag := ""
 				if fn.c != 0 {
 					if unesc, uok := lexer.unescape_string(p.arena, node_tok_text(p, ffi, fn.c)); uok {
@@ -2810,20 +2981,114 @@ ensure_type_layout_body :: proc(p: ^Program, tid: Type_Id) {
 					type_id   = ft,
 					offset    = foff,
 					is_using  = (fn.flags & parser.NODE_FLAG_USING) != 0,
+					is_placed = is_placed,
 					note_file = ffi,
 					note_list = fn.notes,
 				}
 			}
 			if explicit_align > max_align do max_align = explicit_align
-			raw_size := max_size if is_raw_union else offset
+			raw_size := max_size
+			if !is_raw_union && offset > raw_size do raw_size = offset
 			total_size := u32(memory.align_forward(int(raw_size), int(max_align)))
 			p.types[tid].is_packed = is_packed
 			p.types[tid].is_raw_union = is_raw_union
+			p.types[tid].has_placed_fields = has_placed
 			p.types[tid].explicit_align = explicit_align
 			p.types[tid].first_field = first_field
 			p.types[tid].field_count = u32(count)
 			p.types[tid].size = total_size
 			p.types[tid].align = max_align
+		}
+	} else if kind == .Bit_Field {
+		fi := p.types[tid].decl_file
+		decl := p.types[tid].decl_node
+		f := &p.files[fi]
+		n := f.ast.nodes[decl]
+		backing := resolve_type_node(p, fi, n.a)
+		ensure_type_layout(p, backing)
+		bu := type_unwrap_distinct(p, backing)
+		bt := p.types[bu]
+		if backing == TYPE_INVALID || bt.kind != .Int || (bt.size != 1 && bt.size != 2 && bt.size != 4 && bt.size != 8 && bt.size != 16) {
+			program_error(p, fi, f.ast.nodes[n.a].token, "bit_field backing type must be an integer")
+			p.types[tid].element_type = TYPE_U32
+			p.types[tid].size = 4
+			p.types[tid].align = 4
+		} else {
+			backing_bits := bt.size * 8
+			sbuf: Struct_Field_Buffer
+			struct_field_buffer_init(&sbuf)
+			fcur := n.b
+			for fcur != parser.NO_NODE {
+				fn := f.ast.nodes[fcur]
+				ft := resolve_type_node(p, fi, fn.a)
+				ensure_type_layout(p, ft)
+				struct_field_buffer_push(p, &sbuf, fi, fcur, ft)
+				fcur = fn.next
+			}
+			count := sbuf.count
+			for i in 0 ..< count {
+				ft := sbuf.types[i]
+				if ft != TYPE_INVALID && !p.types[ft].layout_done {
+					incomplete = true
+					break
+				}
+			}
+			if !incomplete {
+				first_field := p.field_count
+				cur_bit := u32(0)
+				for i in 0 ..< count {
+					ft := sbuf.types[i]
+					fn := f.ast.nodes[sbuf.nodes[i]]
+					fname := node_tok_text(p, fi, fn.token)
+					for pj in 0 ..< i {
+						if p.fields[first_field + u32(pj)].name == fname {
+							program_error(p, fi, fn.token, "duplicate bit_field member name")
+							break
+						}
+					}
+					fu := p.types[type_unwrap_distinct(p, ft)]
+					if ft == TYPE_INVALID || (fu.kind != .Int && fu.kind != .Bool && fu.kind != .Enum) || fu.size == 0 || fu.size > 16 {
+						program_error(p, fi, fn.token, "bit_field member type must be an integer, bool, or enum")
+					}
+					w_val, w_ok := eval_const_int(p, fi, fn.b)
+					ft_bits := fu.size * 8
+					if ft_bits == 0 do ft_bits = 64
+					if !w_ok || w_val < 1 || u64(w_val) > u64(ft_bits) {
+						program_error(p, fi, fn.token, "bit_field member width out of range for its type")
+						w_val = 1
+					}
+					bit_off := cur_bit
+					cur_bit += u32(w_val)
+					if cur_bit > backing_bits {
+						program_error(p, fi, fn.token, "bit_field total bit width exceeds backing integer size")
+					}
+					ftag := ""
+					if fn.c != 0 {
+						if unesc, uok := lexer.unescape_string(p.arena, node_tok_text(p, fi, fn.c)); uok {
+							ftag = unesc
+						}
+					}
+					fid := p.field_count
+					p.field_count += 1
+					p.fields[fid] = Field_Info{
+						name       = fname,
+						tag        = ftag,
+						type_id    = ft,
+						offset     = 0,
+						bit_offset = u16(bit_off),
+						bit_width  = u16(w_val),
+						note_file  = fi,
+						note_list  = fn.notes,
+					}
+				}
+				p.types[tid].element_type = backing
+				p.types[tid].is_signed = bt.is_signed
+				p.types[tid].is_big_endian = bt.is_big_endian
+				p.types[tid].size = bt.size
+				p.types[tid].align = bt.align
+				p.types[tid].first_field = first_field
+				p.types[tid].field_count = u32(count)
+			}
 		}
 	} else if kind == .Enum {
 		fi := p.types[tid].decl_file

@@ -6,7 +6,7 @@ Formula targets high-throughput systems code (`src/`, Modus, Trame, `designer`, 
 
 This file records the intent of the next four waves of language constructs in the Jai lineage, ordered by dependency and impact. Every construct must have zero runtime overhead when unused, preserve byte-for-byte build determinism across thread counts, and keep `bootstrap/seed/fm2` bootstrapping `src/` cleanly.
 
-## Wave A: Layout and scope ergonomics
+## Wave A: Layout and scope ergonomics (implemented)
 
 ### 1. Typed `bit_field` backing integers
 

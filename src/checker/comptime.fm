@@ -113,7 +113,7 @@ ct_is_wide_int :: proc(p: ^Program, tid: Type_Id) -> bool {
 	if tid == TYPE_INVALID do return false
 	cur := type_unwrap_distinct(p, tid)
 	t := p.types[cur]
-	return (t.kind == .Int || t.kind == .Bit_Set) && t.size == 16
+	return (t.kind == .Int || t.kind == .Bit_Set || t.kind == .Bit_Field) && t.size == 16
 }
 
 ct_u128_add :: proc(alo: u64, ahi: u64, blo: u64, bhi: u64) -> (lo: u64, hi: u64) {
@@ -233,7 +233,7 @@ ct_normalize_int :: proc(p: ^Program, tid: Type_Id, val: i64) -> i64 {
 	if t.kind == .Bool || t.kind == .Untyped_Bool {
 		return 1 if val != 0 else 0
 	}
-	if t.kind == .Bit_Set {
+	if t.kind == .Bit_Set || t.kind == .Bit_Field {
 		if t.size == 1 do return i64(u8(val))
 		if t.size == 2 do return i64(u16(val))
 		if t.size == 4 do return i64(u32(val))
@@ -350,7 +350,7 @@ ct_coerce :: proc(ev: ^Ct_Eval, v: Ct_Value, dst_type: Type_Id, file_index: File
 		if dt.size == 4 do fv = f64(f32(fv))
 		return Ct_Value{kind = .Float, type_id = dst_type, float_val = fv}
 	}
-	if dt.kind == .Int || dt.kind == .Bool || dt.kind == .Enum || dt.kind == .Bit_Set {
+	if dt.kind == .Int || dt.kind == .Bool || dt.kind == .Enum || dt.kind == .Bit_Set || dt.kind == .Bit_Field {
 		if dt.size == 16 {
 			if v.kind == .Float {
 				fv := v.float_val
@@ -957,6 +957,296 @@ ct_resolve_lvalue :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> (ptr:
 	return ptr, ok
 }
 
+CT_PLACED_PTR_TAG :: u64(1) << 62
+
+// Encodes `(is_pool, slot_idx, byte_off)` into a pointer's `int_hi` for canonical `#place` aliasing in `#run`.
+ct_pack_placed_ptr_key :: proc(is_pool: u32, slot_idx: i64, byte_off: u32) -> u64 {
+	return CT_PLACED_PTR_TAG | (u64(is_pool & 1) << 63) | ((u64(slot_idx) & 0x3FFF_FFFF) << 32) | u64(byte_off)
+}
+
+ct_unpack_placed_ptr_key :: proc(key: u64) -> (is_pool: u32, slot_idx: i64, byte_off: u32) {
+	is_pool = u32((key >> 63) & 1)
+	slot_idx = i64((key >> 32) & 0x3FFF_FFFF)
+	byte_off = u32(key & 0xFFFF_FFFF)
+	return is_pool, slot_idx, byte_off
+}
+
+ct_ptr_from_slot :: proc(ev: ^Ct_Eval, is_pool: u32, slot_idx: i64) -> ^Ct_Value {
+	if is_pool == 0 {
+		if slot_idx >= 0 && slot_idx < i64(ev.local_count) do return &ev.locals[slot_idx].value
+		return nil
+	}
+	if slot_idx >= 0 && slot_idx < i64(ev.pool_count) do return &ev.pool[slot_idx]
+	return nil
+}
+
+// Walks an lvalue AST chain to find its outermost enclosing `#place`-bearing struct and byte offset within it.
+ct_find_placed_root :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> (root_ptr: ^Ct_Value, root_is_pool: u32, root_slot: i64, byte_off: u32, found: bool) {
+	p := ev.program
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Selector && n.a != parser.NO_NODE {
+		rp, ris_pool, rslot, roff, rfound := ct_find_placed_root(ev, file_index, n.a)
+		base_ptr, bis_pool, bslot, bok := ct_resolve_lvalue_loc(ev, file_index, n.a)
+		if !bok do return nil, 0, 0, 0, false
+		if base_ptr.kind == .Pointer {
+			if (base_ptr.int_hi & CT_PLACED_PTR_TAG) != 0 {
+				ris_pool, rslot, roff = ct_unpack_placed_ptr_key(base_ptr.int_hi)
+				rp = ct_ptr_from_slot(ev, ris_pool, rslot)
+				rfound = rp != nil
+			}
+			base_ptr = ct_ptr_from_slot(ev, base_ptr.first_elem, base_ptr.int_val)
+			if base_ptr == nil do return nil, 0, 0, 0, false
+		}
+		bt := type_unwrap_distinct(p, base_ptr.type_id)
+		if bt == TYPE_INVALID || p.types[bt].kind != .Struct do return nil, 0, 0, 0, false
+		fname := node_tok_text(p, file_index, n.token)
+		_, foff, dfound := lookup_struct_field_deep(p, bt, fname)
+		if !dfound do return nil, 0, 0, 0, false
+		if rfound {
+			return rp, ris_pool, rslot, roff + foff, true
+		}
+		if p.types[bt].has_placed_fields {
+			return base_ptr, bis_pool, bslot, foff, true
+		}
+		return nil, 0, 0, 0, false
+	}
+	if n.kind == .Expr_Index {
+		rp, ris_pool, rslot, roff, rfound := ct_find_placed_root(ev, file_index, n.a)
+		if !rfound do return nil, 0, 0, 0, false
+		base_ptr, _, _, bok := ct_resolve_lvalue_loc(ev, file_index, n.a)
+		if !bok do return nil, 0, 0, 0, false
+		if base_ptr.kind == .Pointer {
+			base_ptr = ct_ptr_from_slot(ev, base_ptr.first_elem, base_ptr.int_val)
+			if base_ptr == nil do return nil, 0, 0, 0, false
+		}
+		idx_val := ct_eval_expr(ev, file_index, n.b, TYPE_INT)
+		if ev.had_error do return nil, 0, 0, 0, false
+		bt := type_unwrap_distinct(p, base_ptr.type_id)
+		if bt == TYPE_INVALID || p.types[bt].kind != .Array do return nil, 0, 0, 0, false
+		idx := idx_val.int_val
+		if p.types[bt].index_enum != 0 do idx -= p.types[bt].array_low
+		ensure_type_layout(p, p.types[bt].element_type)
+		esz := p.types[type_unwrap_distinct(p, p.types[bt].element_type)].size
+		return rp, ris_pool, rslot, roff + u32(idx) * esz, true
+	}
+	if n.kind == .Expr_Deref {
+		pv := ct_eval_expr(ev, file_index, n.a, TYPE_INVALID)
+		if !ev.had_error && pv.kind == .Pointer && (pv.int_hi & CT_PLACED_PTR_TAG) != 0 {
+			ris_pool, rslot, roff := ct_unpack_placed_ptr_key(pv.int_hi)
+			rp := ct_ptr_from_slot(ev, ris_pool, rslot)
+			if rp != nil do return rp, ris_pool, rslot, roff, true
+		}
+		return nil, 0, 0, 0, false
+	}
+	if n.kind == .Expr_Ident {
+		lv, is_pool, slot_idx, lok := ct_resolve_lvalue_loc(ev, file_index, node)
+		if lok && lv != nil && lv.type_id != TYPE_INVALID {
+			ut := type_unwrap_distinct(p, lv.type_id)
+			if p.types[ut].kind == .Struct && p.types[ut].has_placed_fields {
+				return lv, is_pool, slot_idx, 0, true
+			}
+		}
+	}
+	return nil, 0, 0, 0, false
+}
+
+// Evaluates a `bit_field` member read (`bf.field`) in `#run`.
+ct_eval_bit_field_selector :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32, bv: Ct_Value, member: string) -> Ct_Value {
+	p := ev.program
+	ubt := type_unwrap_distinct(p, bv.type_id)
+	bt := p.types[ubt]
+	fid, found := lookup_bit_field_member(p, ubt, member)
+	if !found {
+		ct_fail(ev, file_index, tok, "unknown bit_field member in #run")
+		return Ct_Value{}
+	}
+	fld := p.fields[fid]
+	lo := u64(bv.int_val)
+	hi := bv.int_hi if bt.size == 16 else u64(0)
+	if bt.is_big_endian && bt.size > 1 && bt.size <= 8 {
+		lo = bit_field_swap_u64(lo, bt.size)
+	}
+	raw := bit_field_extract_u64(lo, hi, fld.bit_offset, fld.bit_width, type_is_signed(p, fld.type_id))
+	if p.types[type_unwrap_distinct(p, fld.type_id)].kind == .Bool {
+		raw = 1 if raw != 0 else 0
+	}
+	return Ct_Value{kind = .Int, type_id = fld.type_id, int_val = ct_normalize_int(p, fld.type_id, raw)}
+}
+
+// Evaluates a `bit_field` compound literal (`BF{...}`) in `#run`.
+ct_eval_bit_field_compound :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, tid: Type_Id) -> Ct_Value {
+	p := ev.program
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	t := p.types[type_unwrap_distinct(p, tid)]
+	lo := u64(0)
+	hi := u64(0)
+	pos := u32(0)
+	cur := n.b
+	for cur != parser.NO_NODE {
+		en := f.ast.nodes[cur]
+		fid := u32(0)
+		val_node := cur
+		if en.kind == .Field_Init {
+			found := false
+			fid, found = lookup_bit_field_member(p, tid, node_tok_text(p, file_index, en.token))
+			if !found {
+				ct_fail(ev, file_index, en.token, "unknown bit_field member in #run")
+				return Ct_Value{}
+			}
+			val_node = en.a
+		} else {
+			if pos >= t.field_count {
+				ct_fail(ev, file_index, en.token, "too many initializers in bit_field literal")
+				return Ct_Value{}
+			}
+			fid = t.first_field + pos
+			pos += 1
+		}
+		fld := p.fields[fid]
+		fv := ct_eval_expr(ev, file_index, val_node, fld.type_id)
+		if ev.had_error do return Ct_Value{}
+		cv := ct_coerce(ev, fv, fld.type_id, file_index, en.token)
+		lo, hi = bit_field_insert_u128(lo, hi, fld.bit_offset, fld.bit_width, u64(cv.int_val))
+		cur = en.next
+	}
+	if t.size == 16 {
+		return Ct_Value{kind = .Int, type_id = tid, int_val = i64(lo), int_hi = hi}
+	}
+	if t.is_big_endian && t.size > 1 {
+		lo = bit_field_swap_u64(lo, t.size)
+	}
+	return Ct_Value{kind = .Int, type_id = tid, int_val = ct_normalize_int(p, tid, i64(lo))}
+}
+
+// Evaluates a `#place`-bearing struct compound literal in `#run`, synchronizing all overlaid views.
+ct_eval_placed_struct_compound :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, tid: Type_Id) -> Ct_Value {
+	p := ev.program
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	t := p.types[type_unwrap_distinct(p, tid)]
+	out := ct_zero_value(ev, tid, file_index, n.token)
+	if ev.had_error || t.size == 0 do return out
+	buf, aok := memory.arena_allocate_bytes(p.arena, int(t.size), 1)
+	if !aok {
+		ct_fail(ev, file_index, n.token, "arena exhausted in #run compound literal")
+		return Ct_Value{}
+	}
+	pos := u32(0)
+	cur := n.b
+	for cur != parser.NO_NODE {
+		en := f.ast.nodes[cur]
+		if en.kind == .Field_Init {
+			fid, found := lookup_struct_field(p, tid, node_tok_text(p, file_index, en.token))
+			if !found {
+				ct_fail(ev, file_index, en.token, "unknown struct field in #run")
+				return Ct_Value{}
+			}
+			fld := p.fields[fid]
+			fv := ct_eval_expr(ev, file_index, en.a, fld.type_id)
+			if ev.had_error do return Ct_Value{}
+			cv := ct_coerce(ev, fv, fld.type_id, file_index, en.token)
+			ct_value_to_bytes(ev, cv, buf, i64(fld.offset))
+		} else {
+			for pos < t.field_count && p.fields[t.first_field + pos].is_placed {
+				pos += 1
+			}
+			if pos < t.field_count {
+				fld := p.fields[t.first_field + pos]
+				fv := ct_eval_expr(ev, file_index, cur, fld.type_id)
+				if ev.had_error do return Ct_Value{}
+				cv := ct_coerce(ev, fv, fld.type_id, file_index, en.token)
+				ct_value_to_bytes(ev, cv, buf, i64(fld.offset))
+				pos += 1
+			}
+		}
+		cur = en.next
+	}
+	ct_bytes_to_value(ev, &out, buf, 0, file_index, n.token)
+	return out
+}
+
+// Evaluates a `bit_field` member assignment (`bf.field = v`, `ptr.field += v`) in `#run`.
+ct_eval_bit_field_assign :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, tk: lexer.Token_Kind, bf_ubt: Type_Id, bf_is_ptr: bool) {
+	p := ev.program
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	lhs_node := f.ast.nodes[n.a]
+	bf_base: ^Ct_Value = nil
+	if bf_is_ptr {
+		pv := ct_eval_expr(ev, file_index, lhs_node.a, TYPE_INVALID)
+		if ev.had_error || ev.flow != .Normal do return
+		if pv.kind != .Pointer {
+			ct_fail(ev, file_index, lhs_node.token, "nil pointer dereference in #run")
+			return
+		}
+		bf_base = ct_ptr_from_slot(ev, pv.first_elem, pv.int_val)
+		if bf_base == nil {
+			ct_fail(ev, file_index, lhs_node.token, "dangling pointer dereference in #run")
+			return
+		}
+	} else {
+		bp, bok := ct_resolve_lvalue(ev, file_index, lhs_node.a)
+		if !bok do return
+		bf_base = bp
+	}
+	bt := p.types[bf_ubt]
+	member := node_tok_text(p, file_index, lhs_node.token)
+	fid, ffound := lookup_bit_field_member(p, bf_ubt, member)
+	if !ffound {
+		ct_fail(ev, file_index, lhs_node.token, "unknown bit_field member in #run")
+		return
+	}
+	fld := p.fields[fid]
+	rv := ct_eval_expr(ev, file_index, n.b, fld.type_id)
+	if ev.had_error || ev.flow != .Normal do return
+	lo := u64(bf_base.int_val)
+	hi := bf_base.int_hi if bt.size == 16 else u64(0)
+	if bt.is_big_endian && bt.size > 1 && bt.size <= 8 {
+		lo = bit_field_swap_u64(lo, bt.size)
+	}
+	new_fv := Ct_Value{}
+	if tk == .Assign {
+		new_fv = ct_coerce(ev, rv, fld.type_id, file_index, n.token)
+	} else {
+		cur_raw := bit_field_extract_u64(lo, hi, fld.bit_offset, fld.bit_width, type_is_signed(p, fld.type_id))
+		if p.types[type_unwrap_distinct(p, fld.type_id)].kind == .Bool {
+			cur_raw = 1 if cur_raw != 0 else 0
+		}
+		cur_v := Ct_Value{kind = .Int, type_id = fld.type_id, int_val = ct_normalize_int(p, fld.type_id, cur_raw)}
+		res := ct_apply_scalar_binary(ev, file_index, n.token, tk, cur_v, rv)
+		new_fv = ct_coerce(ev, res, fld.type_id, file_index, n.token)
+	}
+	lo, hi = bit_field_insert_u128(lo, hi, fld.bit_offset, fld.bit_width, u64(new_fv.int_val))
+	if bt.size == 16 {
+		bf_base.int_val = i64(lo)
+		bf_base.int_hi = hi
+	} else {
+		if bt.is_big_endian && bt.size > 1 {
+			lo = bit_field_swap_u64(lo, bt.size)
+		}
+		bf_base.int_val = ct_normalize_int(p, bf_base.type_id, i64(lo))
+	}
+	ct_sync_placed_after_write(ev, file_index, lhs_node.a, bf_base^, n.token)
+}
+
+// Re-synchronizes all overlapping `#place` fields of an enclosing struct after mutating a sub-field in `#run`.
+ct_sync_placed_after_write :: proc(ev: ^Ct_Eval, file_index: File_Id, lhs_node: u32, new_val: Ct_Value, tok: u32) {
+	rp, _, _, byte_off, found := ct_find_placed_root(ev, file_index, lhs_node)
+	if !found || rp == nil || rp.type_id == TYPE_INVALID do return
+	p := ev.program
+	ut := type_unwrap_distinct(p, rp.type_id)
+	ensure_type_layout(p, ut)
+	sz := p.types[ut].size
+	if sz == 0 do return
+	buf, aok := memory.arena_allocate_bytes(p.arena, int(sz), 1)
+	if !aok do return
+	ct_value_to_bytes(ev, rp^, buf, 0)
+	ct_value_to_bytes(ev, new_val, buf, i64(byte_off))
+	ct_bytes_to_value(ev, rp, buf, 0, file_index, tok)
+}
+
 // Reads a little-endian scalar/float/bool value of type `elem_t` from raw packed bytes at `byte_off`.
 ct_read_packed_scalar :: proc(p: ^Program, raw: []u8, byte_off: i64, elem_t: Type_Id) -> Ct_Value {
 	ensure_type_layout(p, elem_t)
@@ -1038,7 +1328,7 @@ ct_value_to_bytes :: proc(ev: ^Ct_Eval, v: Ct_Value, out: []u8, offset: i64) {
 		}
 		return
 	}
-	if (t.kind == .Int || t.kind == .Bit_Set) && t.size == 16 {
+	if (t.kind == .Int || t.kind == .Bit_Set || t.kind == .Bit_Field) && t.size == 16 {
 		lo := u64(v.int_val)
 		hi := v.int_hi
 		for b in i64(0) ..< 8 {
@@ -1109,7 +1399,7 @@ ct_bytes_to_value :: proc(ev: ^Ct_Eval, dst: ^Ct_Value, src: []u8, offset: i64, 
 		}
 		return
 	}
-	if (t.kind == .Int || t.kind == .Bit_Set) && t.size == 16 {
+	if (t.kind == .Int || t.kind == .Bit_Set || t.kind == .Bit_Field) && t.size == 16 {
 		lo := u64(dst.int_val)
 		hi := dst.int_hi
 		for b in i64(0) ..< 8 {
@@ -1229,6 +1519,9 @@ ct_values_equal :: proc(ev: ^Ct_Eval, a: Ct_Value, b: Ct_Value) -> bool {
 	p := ev.program
 	if a.kind == .Pointer || b.kind == .Pointer {
 		if a.kind == .Pointer && b.kind == .Pointer {
+			if (a.int_hi & CT_PLACED_PTR_TAG) != 0 && (b.int_hi & CT_PLACED_PTR_TAG) != 0 {
+				return a.int_hi == b.int_hi
+			}
 			return a.first_elem == b.first_elem && a.int_val == b.int_val
 		}
 		return false
@@ -1266,6 +1559,16 @@ ct_values_equal :: proc(ev: ^Ct_Eval, a: Ct_Value, b: Ct_Value) -> bool {
 		}
 		if a.kind != .Aggregate || b.kind != .Aggregate do return false
 		if a.elem_count != b.elem_count do return false
+		if a.type_id != TYPE_INVALID {
+			ut := p.types[type_unwrap_distinct(p, a.type_id)]
+			if ut.kind == .Struct && ut.has_placed_fields {
+				for i in u32(0) ..< ut.field_count {
+					if p.fields[ut.first_field + i].is_placed do continue
+					if !ct_values_equal(ev, ev.pool[a.first_elem + i], ev.pool[b.first_elem + i]) do return false
+				}
+				return true
+			}
+		}
 		for i in 0 ..< a.elem_count {
 			if !ct_values_equal(ev, ev.pool[a.first_elem + i], ev.pool[b.first_elem + i]) do return false
 		}
@@ -1287,7 +1590,11 @@ ct_apply_scalar_binary :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32, tk: 
 	if lv.kind == .Pointer || rv.kind == .Pointer {
 		eq := false
 		if lv.kind == .Pointer && rv.kind == .Pointer {
-			eq = lv.first_elem == rv.first_elem && lv.int_val == rv.int_val
+			if (lv.int_hi & CT_PLACED_PTR_TAG) != 0 && (rv.int_hi & CT_PLACED_PTR_TAG) != 0 {
+				eq = lv.int_hi == rv.int_hi
+			} else {
+				eq = lv.first_elem == rv.first_elem && lv.int_val == rv.int_val
+			}
 		}
 		if tk == .Equal_Equal do return Ct_Value{kind = .Int, type_id = TYPE_BOOL, int_val = 1 if eq else 0}
 		if tk == .Bang_Equal do return Ct_Value{kind = .Int, type_id = TYPE_BOOL, int_val = 0 if eq else 1}
@@ -1962,7 +2269,7 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 		if uv.kind == .Aggregate && uv.elem_count > 0 do return ct_clone_value(ev, ev.pool[uv.first_elem], file_index, n.token)
 		return ct_zero_value(ev, target_t, file_index, n.token)
 	}
-	if n.kind == .Type_Pointer || n.kind == .Type_Slice || n.kind == .Type_Array || n.kind == .Type_Simd || n.kind == .Type_Bit_Set || n.kind == .Type_Proc || n.kind == .Type_Struct || n.kind == .Type_Union || n.kind == .Type_Named || n.kind == .Type_Of {
+	if n.kind == .Type_Pointer || n.kind == .Type_Slice || n.kind == .Type_Array || n.kind == .Type_Simd || n.kind == .Type_Bit_Set || n.kind == .Type_Bit_Field || n.kind == .Type_Proc || n.kind == .Type_Struct || n.kind == .Type_Union || n.kind == .Type_Named || n.kind == .Type_Of {
 		nsym := f.node_symbols[node]
 		if node_sym_is_type(nsym) {
 			return Ct_Value{kind = .Int, type_id = TYPE_TYPEID, int_val = i64(node_sym_type_id(nsym))}
@@ -2143,6 +2450,9 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 				}
 				bv = ev.pool[bv.int_val]
 			}
+		}
+		if bv.type_id != TYPE_INVALID && p.types[type_unwrap_distinct(p, bv.type_id)].kind == .Bit_Field {
+			return ct_eval_bit_field_selector(ev, file_index, n.token, bv, member)
 		}
 		if bv.type_id != TYPE_INVALID && p.types[type_unwrap_distinct(p, bv.type_id)].kind == .Bit_Set && (member == "first" || member == "last") {
 			bt := p.types[type_unwrap_distinct(p, bv.type_id)]
@@ -2591,7 +2901,11 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 			lv_ptr, is_pool, slot_idx, lok := ct_resolve_lvalue_loc(ev, file_index, n.a)
 			if !lok do return Ct_Value{}
 			pt := type_pointer(p, lv_ptr.type_id, false)
-			return Ct_Value{kind = .Pointer, type_id = pt, int_val = slot_idx, first_elem = is_pool}
+			pkey := u64(0)
+			if _, ris_pool, rslot, roff, rfound := ct_find_placed_root(ev, file_index, n.a); rfound {
+				pkey = ct_pack_placed_ptr_key(ris_pool, rslot, roff)
+			}
+			return Ct_Value{kind = .Pointer, type_id = pt, int_val = slot_idx, int_hi = pkey, first_elem = is_pool}
 		}
 		if (tk == .Minus || tk == .Plus) && expected != TYPE_INVALID && type_is_integer(p, expected) && p.types[type_unwrap_distinct(p, expected)].size < 8 && ct_is_untyped_int_expr(ev, file_index, n.a) {
 			ov := ct_eval_expr(ev, file_index, n.a, TYPE_INVALID)
@@ -2755,7 +3069,7 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 				ev.pool[slot] = ct_zero_value(ev, dt.element_type, file_index, n.token)
 				return Ct_Value{kind = .Pointer, type_id = target_t, first_elem = 1, int_val = i64(slot), elem_count = 1}
 			}
-			return Ct_Value{kind = .Pointer, type_id = target_t, first_elem = vv.first_elem, int_val = vv.int_val, elem_count = vv.elem_count, str_val = vv.str_val}
+			return Ct_Value{kind = .Pointer, type_id = target_t, first_elem = vv.first_elem, int_val = vv.int_val, int_hi = vv.int_hi, elem_count = vv.elem_count, str_val = vv.str_val}
 		}
 		return ct_coerce(ev, vv, target_t, file_index, n.token)
 	}
@@ -2876,6 +3190,9 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 		if n.b == parser.NO_NODE {
 			return ct_zero_value(ev, tid, file_index, n.token)
 		}
+		if t.kind == .Bit_Field {
+			return ct_eval_bit_field_compound(ev, file_index, node, tid)
+		}
 		if t.kind == .Bit_Set {
 			mask_lo := u64(0)
 			mask_hi := u64(0)
@@ -2914,8 +3231,10 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 			return Ct_Value{kind = .Int, type_id = tid, int_val = ct_normalize_int(p, tid, i64(mask_lo))}
 		}
 		if t.kind == .Struct {
+			if t.has_placed_fields {
+				return ct_eval_placed_struct_compound(ev, file_index, node, tid)
+			}
 			out := ct_zero_value(ev, tid, file_index, n.token)
-			if ev.had_error do return Ct_Value{}
 			pos := u32(0)
 			cur := n.b
 			for cur != parser.NO_NODE {
@@ -5607,6 +5926,23 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 				return
 			}
 		}
+		if lhs_node.kind == .Expr_Selector && lhs_node.a != parser.NO_NODE {
+			// Check if assigning to a `bit_field` member (`bf.field = v`, `ptr.field = v`, `bf.field += v`).
+			bf_base_tid := f.node_types[lhs_node.a]
+			bf_is_ptr := false
+			bf_ubt := TYPE_INVALID
+			if bf_base_tid != TYPE_INVALID {
+				bf_ubt = type_unwrap_distinct(p, bf_base_tid)
+				if p.types[bf_ubt].kind == .Pointer {
+					bf_is_ptr = true
+					bf_ubt = type_unwrap_distinct(p, p.types[bf_ubt].element_type)
+				}
+			}
+			if bf_ubt != TYPE_INVALID && p.types[bf_ubt].kind == .Bit_Field {
+				ct_eval_bit_field_assign(ev, file_index, node, tk, bf_ubt, bf_is_ptr)
+				return
+			}
+		}
 		lhs_ptr, lok := ct_resolve_lvalue(ev, file_index, n.a)
 		if !lok do return
 		if tk == .Logical_And_Assign || tk == .Logical_Or_Assign {
@@ -5629,15 +5965,21 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 			return
 		}
 		if tk == .Assign {
-			lhs_ptr^ = ct_coerce(ev, rv, lhs_ptr.type_id, file_index, n.token)
+			nv := ct_coerce(ev, rv, lhs_ptr.type_id, file_index, n.token)
+			lhs_ptr^ = nv
+			ct_sync_placed_after_write(ev, file_index, n.a, nv, n.token)
 			return
 		}
 		if lhs_ptr.kind == .Aggregate && lhs_ptr.type_id != TYPE_INVALID && p.types[lhs_ptr.type_id].kind == .Simd {
-			lhs_ptr^ = ct_apply_simd_binary(ev, file_index, n.token, tk, lhs_ptr^, rv)
+			nv := ct_apply_simd_binary(ev, file_index, n.token, tk, lhs_ptr^, rv)
+			lhs_ptr^ = nv
+			ct_sync_placed_after_write(ev, file_index, n.a, nv, n.token)
 			return
 		}
 		res := ct_apply_scalar_binary(ev, file_index, n.token, tk, lhs_ptr^, rv)
-		lhs_ptr^ = ct_coerce(ev, res, lhs_ptr.type_id, file_index, n.token)
+		nv := ct_coerce(ev, res, lhs_ptr.type_id, file_index, n.token)
+		lhs_ptr^ = nv
+		ct_sync_placed_after_write(ev, file_index, n.a, nv, n.token)
 		return
 	}
 	if n.kind == .Stmt_Push_Context {
@@ -6065,13 +6407,14 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 		ct_pop_scope(ev)
 		return
 	}
-	if n.kind == .Decl_Struct || n.kind == .Decl_Enum || n.kind == .Decl_Union || n.kind == .Decl_Distinct {
+	if n.kind == .Decl_Struct || n.kind == .Decl_Enum || n.kind == .Decl_Union || n.kind == .Decl_Bit_Field || n.kind == .Decl_Distinct {
 		tname := node_tok_text(p, file_index, n.token)
 		tid := Type_Id(p.type_count)
 		p.type_count += 1
 		tk := Type_Kind.Struct
 		if n.kind == .Decl_Enum do tk = .Enum
 		else if n.kind == .Decl_Union do tk = .Union
+		else if n.kind == .Decl_Bit_Field do tk = .Bit_Field
 		else if n.kind == .Decl_Distinct do tk = .Distinct
 		p.types[tid] = Type_Info{
 			kind         = tk,
