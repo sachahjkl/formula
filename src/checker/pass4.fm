@@ -1,0 +1,1074 @@
+#module checker
+
+// `check_program` orchestrator, `check_single_proc_body`, parallel Pass 4 workers,
+// and demand-driven BFS reachability checking.
+
+#import "std:memory"
+#import "std:threads"
+#import "std:lang/parser"
+
+// Type-checks all modules, declarations, constants, types, and procedure bodies.
+check_program :: proc(p: ^Program) -> bool {
+	t_p1 := p.timing_clock() if p.timing_clock != nil else 0
+	// Pass 1: pre-size module symbol tables and register all top-level module symbols from initial files.
+	for mi in 0 ..< int(p.module_count) {
+		mod := &p.modules[mi]
+		if mod.is_intrinsics do continue
+		est_tokens := u32(0)
+		for fi := mod.first_file; fi < mod.first_file + mod.file_count; fi += 1 {
+			est_tokens += u32(len(p.files[fi].ast.tokens))
+		}
+		est_decls := est_tokens / 18
+		if est_decls > 64 {
+			module_reserve_sym_hash(p, u32(mi), est_decls)
+		}
+		for fi := mod.first_file; fi < mod.first_file + mod.file_count; fi += 1 {
+			register_file_decls(p, u32(mi), fi)
+		}
+	}
+
+	// Pass 1.25: expand top-level `when` declaration blocks before symbol resolution so
+	// types, constants, globals, and procedures declared inside active `when` branches are
+	// visible to all module declarations regardless of source order. Conditions that depend
+	// on `#run` or `#insert` defer cleanly to Pass 2c.
+	for when_wave in 0 ..< int(INSERT_MAX_DEPTH) {
+		_ = when_wave
+		when_expanded := false
+		for mi in 0 ..< int(p.module_count) {
+			mod := &p.modules[mi]
+			if mod.is_intrinsics do continue
+			for fi := mod.first_file; fi < mod.first_file + mod.file_count; fi += 1 {
+				f := &p.files[fi]
+				if !f.has_decl_when do continue
+				if expand_decl_when_list(p, u32(mi), fi, f.ast.nodes[f.ast.root].a, true) {
+					when_expanded = true
+				}
+			}
+		}
+		if !when_expanded do break
+	}
+
+	// Pass 1.5: build Context type from base fields plus all `#add_context` declarations
+	// before constants (which may contain `#run` reading `context`) are evaluated.
+	build_context_type(p)
+
+	// Pass 2a & 2b: resolve all type layouts, global types, proc signatures, and constants.
+	t_p2 := p.timing_clock() if p.timing_clock != nil else 0
+	if p.timing_clock != nil do p.timing_pass1_ns += t_p2 - t_p1
+	resolve_symbol_range(p, 1)
+
+	// Pass 2c: expand top-level `#insert` declarations and any deferred `when` blocks in
+	// deterministic waves (supporting nested `#insert`, `#insert` inside `when`, and `when` inside `#insert`).
+	for wave in 0 ..< int(INSERT_MAX_DEPTH) {
+		_ = wave
+		expanded_any := false
+		sym_before := p.symbol_count
+		file_limit := p.file_count
+		for fi := u32(0); fi < file_limit; fi += 1 {
+			f := &p.files[fi]
+			if p.modules[f.module_index].is_intrinsics do continue
+			if !f.has_decl_insert && !f.has_decl_when do continue
+			if expand_decl_wave_list(p, f.module_index, fi, f.ast.nodes[f.ast.root].a) {
+				expanded_any = true
+			}
+		}
+		if p.symbol_count > sym_before {
+			resolve_symbol_range(p, sym_before)
+		}
+		if !expanded_any do break
+	}
+
+	// Check for unexpanded `#insert` remaining after maximum wave depth.
+	for fi := u32(0); fi < p.file_count; fi += 1 {
+		f := &p.files[fi]
+		if !f.has_decl_insert && !f.has_decl_when do continue
+		check_unexpanded_inserts_in_list(p, fi, f.ast.nodes[f.ast.root].a)
+	}
+
+	// Pass 2d: resolve all `proc{...}` group member lists after all proc signatures exist.
+	for sid := u32(1); sid < p.symbol_count; sid += 1 {
+		if p.symbols[sid].kind == .Proc_Group {
+			resolve_proc_group_members(p, sid)
+		}
+	}
+
+	// Pass 2e: validate imported module selectors inside module-level constants so unresolved
+	// `module.Missing` references never silently fold to 0.
+	for sid := u32(1); sid < p.symbol_count; sid += 1 {
+		sym := &p.symbols[sid]
+		if sym.kind != .Const || sym.is_polymorphic || sym.alias_target != 0 || sym.is_foreign do continue
+		cf := &p.files[sym.file_index]
+		cn := cf.ast.nodes[sym.decl_node]
+		if cn.kind == .Decl_Const && cn.b != parser.NO_NODE {
+			check_const_module_selectors(p, sym.file_index, cn.b)
+		}
+	}
+
+	// Pass 3: check top-level #assert declarations (including active `when` branches).
+	t_p3 := p.timing_clock() if p.timing_clock != nil else 0
+	if p.timing_clock != nil do p.timing_pass2_ns += t_p3 - t_p2
+	for fi in 0 ..< int(p.file_count) {
+		f := &p.files[fi]
+		if !f.has_decl_assert && !f.has_decl_when do continue
+		check_assert_decls_in_list(p, u32(fi), f.ast.nodes[f.ast.root].a)
+	}
+
+	if p.error_count > 0 do return false
+
+	// Pass 3.5: typecheck default parameter expressions, global initializers, and `#add_context` defaults.
+	for sid := u32(1); sid < p.symbol_count; sid += 1 {
+		sym := &p.symbols[sid]
+		if sym.kind == .Proc && !sym.is_polymorphic && !sym.is_foreign {
+			check_proc_defaults(p, sid)
+		} else if sym.kind == .Global && !sym.is_polymorphic {
+			gf := &p.files[sym.file_index]
+			gdecl := gf.ast.nodes[sym.decl_node]
+			if gdecl.b != parser.NO_NODE {
+				gbc: Body_Checker = ---
+				body_checker_init(&gbc, p, sym.file_index, sym.module_index, 0, 0, 0)
+				gt := check_expr(&gbc, gdecl.b, sym.type_id)
+				checker_record_any_coercion(&gbc, gdecl.b, sym.type_id, gt)
+			}
+		}
+	}
+	if p.context_type != TYPE_INVALID {
+		ctx_first := p.types[p.context_type].first_field
+		for ci in 0 ..< int(p.context_default_count) {
+			cd := p.context_defaults[ci]
+			if cd.value_node != parser.NO_NODE {
+				cf := p.fields[ctx_first + cd.field_index]
+				cbc: Body_Checker = ---
+				body_checker_init(&cbc, p, cd.file_index, p.files[cd.file_index].module_index, 0, 0, 0)
+				_ = check_expr(&cbc, cd.value_node, cf.type_id)
+			}
+		}
+	}
+	if p.error_count > 0 do return false
+
+	// Pass 4: typecheck all non-polymorphic procedure bodies.
+	t_p4 := p.timing_clock() if p.timing_clock != nil else 0
+	if p.timing_clock != nil do p.timing_pass3_ns += t_p4 - t_p3
+	check_pass4_all_bodies(p)
+	// Finish layout for any deferred types created inside procedure bodies.
+	finalize_deferred_type_layouts(p)
+
+	// Pass 5: context usage closure check (rejects context reads in contextless / c / win64 procs).
+	t_p5 := p.timing_clock() if p.timing_clock != nil else 0
+	if p.timing_clock != nil do p.timing_pass4_ns += t_p5 - t_p4
+	check_context_closure(p)
+
+	// Pass 6: execute top-level `#run` directives (build scripts such as `selfhost/build.fm`).
+	if p.error_count == 0 {
+		for fi := u32(0); fi < p.file_count; fi += 1 {
+			f := &p.files[fi]
+			if !f.has_decl_run && !f.has_decl_when do continue
+			run_top_level_runs_in_list(p, fi, f.ast.nodes[f.ast.root].a)
+		}
+	}
+
+	p.entry_symbol = lookup_module_symbol(p, 0, "main")
+	for mi := u32(0); mi < p.module_count; mi += 1 {
+		if p.modules[mi].path == "base:prelude" {
+			p.bounds_failed_symbol = lookup_module_symbol(p, mi, "bounds_failed")
+			break
+		}
+	}
+	if p.timing_clock != nil do p.timing_pass5_ns += p.timing_clock() - t_p5
+	return p.error_count == 0
+}
+
+check_single_proc_body :: proc(p: ^Program, sid: u32) {
+	sym := &p.symbols[sid]
+	if sym.kind != .Proc || sym.is_polymorphic || sym.is_expand || sym.is_foreign || sym.checked || sym.alias_target != 0 do return
+	f := &p.files[sym.file_index]
+	n := f.ast.nodes[sym.decl_node]
+	if n.c == parser.NO_NODE do return
+	if sym.is_asm {
+		pt := p.types[sym.type_id]
+		for pi in 0 ..< pt.field_count {
+			pf := p.fields[pt.first_field + pi]
+			t := p.types[type_unwrap_distinct(p, pf.type_id)]
+			if t.size == 0 || t.size > 8 || t.kind == .Float || t.kind == .Struct || t.kind == .Array || t.kind == .Slice || t.kind == .Union || t.kind == .Simd {
+				program_error(p, sym.file_index, n.token, "asm parameter must be a scalar integer, bool, or pointer")
+			}
+		}
+		for ri in 0 ..< pt.return_count {
+			rf := p.fields[pt.first_return + ri]
+			t := p.types[type_unwrap_distinct(p, rf.type_id)]
+			if t.size == 0 || t.size > 8 || t.kind == .Float || t.kind == .Struct || t.kind == .Array || t.kind == .Slice || t.kind == .Union || t.kind == .Simd {
+				program_error(p, sym.file_index, n.token, "asm return must be a scalar integer, bool, or pointer")
+			}
+		}
+		validate_asm_proc(p, sid)
+		sym.checked = true
+		return
+	}
+
+	bc: Body_Checker = ---
+	body_checker_init(&bc, p, sym.file_index, sym.module_index, sid, sym.type_id, 16) // [rbp - 8] reserved for hidden return buffer pointer
+	saved_poly_count := p.poly_binding_count
+	saved_lc_count := p.local_const_count
+	saved_poly_bindings: [32]Poly_Binding = ---
+	saved_lc_names: [64]string = ---
+	saved_lc_vals: [64]i64 = ---
+	saved_lc_ct_ids: [64]u32 = ---
+	has_nested := sym.nested_scope != nil
+	if has_nested {
+		saved_poly_bindings = p.poly_bindings
+		saved_lc_names = p.local_const_names
+		saved_lc_vals = p.local_const_vals
+		saved_lc_ct_ids = p.local_const_ct_ids
+		ns := sym.nested_scope
+		for pb in ns.poly_bindings {
+			if int(p.poly_binding_count) < len(p.poly_bindings) {
+				p.poly_bindings[p.poly_binding_count] = pb
+				p.poly_binding_count += 1
+			}
+			if pb.is_value && int(p.local_const_count) < len(p.local_const_names) {
+				p.local_const_names[p.local_const_count] = pb.name
+				p.local_const_vals[p.local_const_count] = pb.const_val
+				p.local_const_ct_ids[p.local_const_count] = 0
+				p.local_const_count += 1
+			}
+		}
+		for lc in ns.local_consts {
+			if int(bc.local_const_count) < len(bc.local_consts) {
+				bc.local_consts[bc.local_const_count] = Local_Const{
+					name     = lc.name,
+					ct_id    = lc.ct_id,
+					type_id  = lc.type_id,
+					depth    = 0,
+					proc_sym = lc.proc_sym,
+				}
+				bc.local_const_count += 1
+			}
+			if lc.ct_id != 0 && lc.ct_id < p.ct_value_count && int(p.local_const_count) < len(p.local_const_names) {
+				p.local_const_names[p.local_const_count] = lc.name
+				p.local_const_vals[p.local_const_count] = p.ct_values[lc.ct_id].int_val
+				p.local_const_ct_ids[p.local_const_count] = lc.ct_id
+				p.local_const_count += 1
+			}
+		}
+	}
+	defer {
+		if has_nested {
+			p.poly_bindings = saved_poly_bindings
+			p.poly_binding_count = saved_poly_count
+			p.local_const_names = saved_lc_names
+			p.local_const_vals = saved_lc_vals
+			p.local_const_ct_ids = saved_lc_ct_ids
+		}
+		p.local_const_count = saved_lc_count
+	}
+	sym.first_local = p.local_count
+	pt := p.types[sym.type_id]
+	for pi in 0 ..< pt.field_count {
+		pf := p.fields[pt.first_field + pi]
+		plid := body_add_local(&bc, pf.name, pf.type_id, true, pi)
+		if pf.is_using && int(bc.using_count) < len(bc.using_locals) {
+			bc.using_locals[bc.using_count] = plid
+			bc.using_depths[bc.using_count] = bc.scope_depth
+			bc.using_scopes[bc.using_count] = bc.current_scope
+			bc.using_count += 1
+		}
+	}
+	for ri in 0 ..< pt.return_count {
+		rf := p.fields[pt.first_return + ri]
+		if len(rf.name) > 0 {
+			_ = body_add_local(&bc, rf.name, rf.type_id, false, 0)
+		}
+	}
+	// Restore captured `@(static)` locals AFTER parameters and named returns so `sym.first_local + pi`
+	// always addresses parameter `pi` (and parameters/named returns shadow outer static locals of the same name).
+	if sym.nested_scope != nil {
+		for sl in sym.nested_scope.static_locals {
+			if _, exists := body_lookup_local(&bc, sl.name); !exists {
+				slid := body_add_local(&bc, sl.name, sl.type_id, false, 0)
+				p.locals[slid].static_symbol = sl.static_symbol
+			}
+		}
+	}
+	check_stmt(&bc, n.c)
+	if bc.hit_polymorphic_call {
+		sym.is_polymorphic = true
+		return
+	}
+	if p.waiting_mode && p.waiting_hit {
+		sym.waited = true
+		return
+	}
+	if pt.return_type != TYPE_VOID && pt.return_type != TYPE_INVALID {
+		if stmt_can_fallthrough(p, sym.file_index, n.c) {
+			program_error(p, sym.file_index, n.token, "procedure with return value must end with a return")
+		}
+	}
+	sym.local_count = p.local_count - sym.first_local
+	// Align stack frame to 16 bytes.
+	sym.frame_size = u32(memory.align_forward(int(bc.frame_used) + 16, 16))
+	sym.checked = true
+}
+
+clear_ast_node_annotations :: proc(f: ^Source_File, node: u32, is_root: bool) #no_bounds_check {
+	cur := node
+	for cur != parser.NO_NODE {
+		f.node_types[cur] = 0
+		f.node_symbols[cur] = 0
+		n := &f.ast.nodes[cur]
+		mask := ast_node_child_mask(n.kind)
+		if (mask & AST_CHILD_A) != 0 && n.a != parser.NO_NODE do clear_ast_node_annotations(f, n.a, false)
+		if (mask & AST_CHILD_B) != 0 && n.b != parser.NO_NODE do clear_ast_node_annotations(f, n.b, false)
+		if (mask & AST_CHILD_C) != 0 && n.c != parser.NO_NODE do clear_ast_node_annotations(f, n.c, false)
+		if (mask & AST_CHILD_D) != 0 && n.d != parser.NO_NODE do clear_ast_node_annotations(f, n.d, false)
+		if (mask & AST_CHILD_ABI_EXPR) != 0 && n.abi_expr != parser.NO_NODE do clear_ast_node_annotations(f, n.abi_expr, false)
+		if (mask & AST_CHILD_NOTES) != 0 && n.notes != parser.NO_NODE do clear_ast_node_annotations(f, n.notes, false)
+		if is_root do break
+		cur = n.next
+	}
+}
+
+Pass4_Proc_Result :: struct {
+	deferred:   bool,
+	worker_idx: u8,
+	ctx_start:  u32,
+	ctx_count:  u32,
+}
+
+Pass4_Worker_State :: struct {
+	worker_idx: u8,
+	wp:         Program,
+	arena:      memory.Arena,
+	sub_start:  int,
+	ctx_calls:  []Context_Call_Edge,
+	proc_sids:  []u32,
+	sched_idx:  []u32,
+	giant_end:  int,
+	results:    []Pass4_Proc_Result,
+	next_index: ^Atomic(u32),
+}
+
+pass4_worker_run :: proc(w: ^Pass4_Worker_State) {
+	wp := &w.wp
+	total := len(w.sched_idx)
+	for {
+		cur := int(w.next_index.load(.Relaxed))
+		if cur >= total do break
+		batch := u32(1) if cur < w.giant_end else (u32(2) if total < 4096 else u32(8))
+		start := int(w.next_index.add(batch, .Relaxed))
+		if start >= total do break
+		end := start + int(batch)
+		if end > total do end = total
+		for s_pos := start; s_pos < end; s_pos += 1 {
+			idx := int(w.sched_idx[s_pos])
+			sid := w.proc_sids[idx]
+			sym := &wp.symbols[sid]
+			if sym.kind != .Proc || sym.is_polymorphic || sym.is_expand || sym.is_foreign || sym.checked || sym.alias_target != 0 {
+				w.results[idx] = Pass4_Proc_Result{deferred = false, worker_idx = w.worker_idx}
+				continue
+			}
+			f := &wp.files[sym.file_index]
+			dn := &f.ast.nodes[sym.decl_node]
+			if dn.c == parser.NO_NODE {
+				w.results[idx] = Pass4_Proc_Result{deferred = false, worker_idx = w.worker_idx}
+				continue
+			}
+			if sym.is_asm || sym.nested_scope != nil {
+				w.results[idx] = Pass4_Proc_Result{deferred = true, worker_idx = w.worker_idx}
+				continue
+			}
+			saved_loc := wp.local_count
+			saved_ctx := wp.context_call_count
+			saved_has_ctx := wp.has_context_use
+			wp.parallel_abort = false
+			wp.error_count = 0
+			wp.suppress_errors = false
+			wp.poly_binding_count = 0
+			wp.local_const_count = 0
+			wp.in_pointer_type_depth = 0
+			wp.active_bc = nil
+
+			check_single_proc_body(wp, sid)
+
+			if wp.parallel_abort || wp.error_count > 0 || !sym.checked {
+				wp.local_count = saved_loc
+				wp.context_call_count = saved_ctx
+				wp.has_context_use = saved_has_ctx
+				wp.error_count = 0
+				sym.checked = false
+				sym.first_local = 0
+				sym.local_count = 0
+				sym.frame_size = 0
+				sym.uses_context = false
+				sym.has_push_context = false
+				sym.calls_indirect_ctx = false
+				sym.context_use_file = 0
+				sym.context_use_tok = 0
+				sym.is_polymorphic = false
+				clear_ast_node_annotations(f, dn.c, true)
+				w.results[idx] = Pass4_Proc_Result{deferred = true, worker_idx = w.worker_idx}
+			} else {
+				w.results[idx] = Pass4_Proc_Result{
+					deferred   = false,
+					worker_idx = w.worker_idx,
+					ctx_start  = saved_ctx,
+					ctx_count  = wp.context_call_count - saved_ctx,
+				}
+			}
+		}
+	}
+}
+
+pass4_worker_entry :: proc "contextless" (raw: rawptr) {
+	push_context() {
+		pass4_worker_run((^Pass4_Worker_State)(raw))
+	}
+}
+
+run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32, giant_end: int, results: []Pass4_Proc_Result) -> bool {
+	wave_count := len(sched_idx)
+	if p.thread_count < 2 || wave_count < 8 || (wave_count < 24 && giant_end < 2) || p.arena == nil do return false
+	worker_count := int(p.thread_count)
+	if worker_count > int(MAX_COMPILER_THREADS) do worker_count = int(MAX_COMPILER_THREADS)
+	if giant_end >= 2 {
+		if worker_count > wave_count do worker_count = wave_count
+	} else if worker_count > wave_count / 4 {
+		worker_count = wave_count / 4
+	}
+	if worker_count < 2 do return false
+
+	base_local := p.local_count
+	if int(base_local) >= len(p.locals) do return false
+	avail_locals := u32(len(p.locals)) - base_local
+	per_worker_locals := (avail_locals * 3) / (4 * u32(worker_count))
+	if wave_count <= 4096 && per_worker_locals > 16384 do per_worker_locals = 16384
+	if per_worker_locals < 512 do return false
+
+	ctx_cap := 8192
+	if wave_count > 16384 do ctx_cap = 32768
+	ctx_all_raw, ctx_ok := memory.arena_allocate_bytes(p.arena, worker_count * ctx_cap * size_of(Context_Call_Edge), align_of(Context_Call_Edge))
+	if !ctx_ok do return false
+	ctx_all := ([^]Context_Call_Edge)(raw_data(ctx_all_raw))[:worker_count * ctx_cap]
+
+	workers: [MAX_COMPILER_THREADS]Pass4_Worker_State
+	carved := 0
+	defer {
+		for wi in 0 ..< carved {
+			arena_commit_sub_touched(p.arena, workers[wi].sub_start, &workers[wi].arena)
+		}
+	}
+	for wi in 0 ..< worker_count {
+		sub, sub_start, sok := arena_carve_sub(p.arena, 1024 * 1024)
+		if !sok do return false
+		w_ctx := ctx_all[wi * ctx_cap : (wi + 1) * ctx_cap]
+		workers[wi] = Pass4_Worker_State{
+			worker_idx = u8(wi),
+			wp         = p^,
+			arena      = sub,
+			sub_start  = sub_start,
+			ctx_calls  = w_ctx,
+			proc_sids  = proc_sids,
+			sched_idx  = sched_idx,
+			giant_end  = giant_end,
+			results    = results,
+		}
+		carved = wi + 1
+	}
+
+	next_idx: Atomic(u32)
+	next_idx.store(0, .Release)
+	p.type_lock.store(0, .Release)
+	for wi in 0 ..< worker_count {
+		w := &workers[wi]
+		w.next_index = &next_idx
+		w.wp.arena = &w.arena
+		w.wp.parallel_mode = true
+		w.wp.parallel_abort = false
+		w.wp.parent_program = p
+		w.wp.local_count = base_local + u32(wi) * per_worker_locals
+		w.wp.parallel_local_limit = base_local + u32(wi + 1) * per_worker_locals
+		w.wp.context_calls = w.ctx_calls
+		w.wp.context_call_count = 0
+		w.wp.has_context_use = false
+		w.wp.error_count = 0
+		w.wp.active_bc = nil
+	}
+
+	handles: [MAX_COMPILER_THREADS]threads.Thread
+	spawned := 0
+	for wi in 1 ..< worker_count {
+		th, tok := threads.thread_spawn(pass4_worker_entry, rawptr(&workers[wi]))
+		if tok {
+			handles[spawned] = th
+			spawned += 1
+		} else {
+			pass4_worker_run(&workers[wi])
+		}
+	}
+	pass4_worker_run(&workers[0])
+	for si in 0 ..< spawned {
+		_ = threads.thread_join(&handles[si])
+	}
+
+	max_local := base_local
+	for wi in 0 ..< worker_count {
+		if workers[wi].wp.local_count > max_local {
+			max_local = workers[wi].wp.local_count
+		}
+		if workers[wi].wp.has_context_use {
+			p.has_context_use = true
+		}
+	}
+	p.local_count = max_local
+
+	// Merge context call edges in canonical proc_sids order for 100% deterministic diagnostics.
+	for idx in 0 ..< len(proc_sids) {
+		r := results[idx]
+		if !r.deferred && r.ctx_count > 0 {
+			w_edges := workers[r.worker_idx].ctx_calls
+			for ei in u32(0) ..< r.ctx_count {
+				if int(p.context_call_count) < len(p.context_calls) {
+					p.context_calls[p.context_call_count] = w_edges[r.ctx_start + ei]
+					p.context_call_count += 1
+				}
+			}
+			results[idx].ctx_count = 0
+		}
+	}
+	return true
+}
+
+check_bodies_list :: proc(p: ^Program, proc_sids: []u32) {
+	count := len(proc_sids)
+	if count == 0 do return
+	if p.thread_count < 2 || count < 32 || p.arena == nil {
+		for sid in proc_sids {
+			check_single_proc_body(p, sid)
+		}
+		return
+	}
+
+	res_raw, res_ok := memory.arena_allocate_bytes(p.arena, count * size_of(Pass4_Proc_Result), align_of(Pass4_Proc_Result))
+	sched_raw, sched_ok := memory.arena_allocate_bytes_uninitialized(p.arena, count * size_of(u32), align_of(u32))
+	if !res_ok || !sched_ok {
+		for sid in proc_sids {
+			check_single_proc_body(p, sid)
+		}
+		return
+	}
+	results := ([^]Pass4_Proc_Result)(raw_data(res_raw))[:count]
+	sched_idx := ([^]u32)(raw_data(sched_raw))[:count]
+
+	// Partition into 3 size buckets (LPT) so giant procedures launch first on dedicated workers.
+	giant_count := 0
+	med_count := 0
+	for idx in 0 ..< count {
+		s := &p.symbols[proc_sids[idx]]
+		span := s.span_end - s.span_start
+		if span >= 4096 do giant_count += 1
+		else if span >= 512 do med_count += 1
+	}
+	g_pos := 0
+	m_pos := giant_count
+	s_pos := giant_count + med_count
+	for idx in 0 ..< count {
+		s := &p.symbols[proc_sids[idx]]
+		span := s.span_end - s.span_start
+		if span >= 4096 {
+			sched_idx[g_pos] = u32(idx)
+			g_pos += 1
+		} else if span >= 512 {
+			sched_idx[m_pos] = u32(idx)
+			m_pos += 1
+		} else {
+			sched_idx[s_pos] = u32(idx)
+			s_pos += 1
+		}
+	}
+
+	if !run_pass4_parallel_wave(p, proc_sids, sched_idx, giant_count, results) {
+		for sid in proc_sids {
+			check_single_proc_body(p, sid)
+		}
+		return
+	}
+
+	// Collect deferred procedures in canonical order.
+	def_count := 0
+	for idx in 0 ..< count {
+		if results[idx].deferred do def_count += 1
+	}
+	if def_count == 0 do return
+
+	// If multiple procedures deferred on common uncached poly instantiations, warm the cache
+	// with a small canonical serial prefix, then run a second parallel wave on the remainder.
+	if def_count >= 24 {
+		warm_limit := 16
+		if def_count < 48 do warm_limit = def_count / 3
+		warmed := 0
+		rem_count := 0
+		rem_giant := 0
+		for idx in 0 ..< count {
+			if !results[idx].deferred do continue
+			if warmed < warm_limit {
+				results[idx].deferred = false
+				check_single_proc_body(p, proc_sids[idx])
+				warmed += 1
+			} else {
+				s := &p.symbols[proc_sids[idx]]
+				if s.span_end - s.span_start >= 4096 do rem_giant += 1
+				rem_count += 1
+			}
+		}
+		if rem_count >= 8 {
+			rg := 0
+			ro := rem_giant
+			for idx in 0 ..< count {
+				if !results[idx].deferred do continue
+				s := &p.symbols[proc_sids[idx]]
+				if s.span_end - s.span_start >= 4096 {
+					sched_idx[rg] = u32(idx)
+					rg += 1
+				} else {
+					sched_idx[ro] = u32(idx)
+					ro += 1
+				}
+			}
+			_ = run_pass4_parallel_wave(p, proc_sids, sched_idx[:rem_count], rem_giant, results)
+		}
+	}
+
+	// Run any remaining deferred procedures serially in exact canonical order.
+	for idx in 0 ..< count {
+		if results[idx].deferred {
+			check_single_proc_body(p, proc_sids[idx])
+		}
+	}
+}
+
+has_top_level_run_in_list :: proc(p: ^Program, fi: u32, head: u32) -> bool {
+	f := &p.files[fi]
+	decl := head
+	for decl != parser.NO_NODE {
+		n := &f.ast.nodes[decl]
+		if n.kind == .Decl_Run do return true
+		if n.kind == .Decl_When {
+			if f.node_symbols[decl] == 1 {
+				if has_top_level_run_in_list(p, fi, n.b) do return true
+			} else if f.node_symbols[decl] == 2 && n.c != parser.NO_NODE {
+				if has_top_level_run_in_list(p, fi, n.c) do return true
+			}
+		}
+		decl = n.next
+	}
+	return false
+}
+
+program_has_top_level_run :: proc(p: ^Program) -> bool {
+	for fi := u32(0); fi < p.file_count; fi += 1 {
+		f := &p.files[fi]
+		if !f.has_decl_run && !f.has_decl_when do continue
+		if has_top_level_run_in_list(p, fi, f.ast.nodes[f.ast.root].a) do return true
+	}
+	return false
+}
+
+demand_enqueue_sym :: proc(p: ^Program, sid_in: u32, reachable: []bool, queue: []u32, q_tail: ^int) #no_bounds_check {
+	sid := resolve_symbol_alias(p, sid_in)
+	if sid == 0 || sid >= p.symbol_count || int(sid) >= len(reachable) do return
+	if reachable[sid] do return
+	reachable[sid] = true
+	if q_tail^ < len(queue) {
+		queue[q_tail^] = sid
+		q_tail^ += 1
+	}
+	s := &p.symbols[sid]
+	if s.kind == .Proc_Group {
+		for mi in u32(0) ..< s.member_count {
+			demand_enqueue_sym(p, p.group_members[s.first_member + mi], reachable, queue, q_tail)
+		}
+	}
+}
+
+Demand_Mod_Bloom :: [128]u64
+
+demand_bloom_set :: proc(bloom: ^Demand_Mod_Bloom, name: string) #no_bounds_check {
+	n := u32(len(name))
+	if n == 0 do return
+	b0 := u32(name[0])
+	b1 := u32(name[n - 1])
+	bm := u32(name[n >> 1])
+	h1 := (b0 * 31 + b1 * 17 + bm * 7 + n * 13) & 8191
+	h2 := (b0 * 131 + b1 * 37 + bm * 53 + n * 29) & 8191
+	bloom[h1 >> 6] |= u64(1) << u64(h1 & 63)
+	bloom[h2 >> 6] |= u64(1) << u64(h2 & 63)
+}
+
+demand_bloom_has :: proc(bloom: ^Demand_Mod_Bloom, name: string) -> bool #no_bounds_check {
+	n := u32(len(name))
+	if n == 0 do return false
+	b0 := u32(name[0])
+	b1 := u32(name[n - 1])
+	bm := u32(name[n >> 1])
+	h1 := (b0 * 31 + b1 * 17 + bm * 7 + n * 13) & 8191
+	if (bloom[h1 >> 6] & (u64(1) << u64(h1 & 63))) == 0 do return false
+	h2 := (b0 * 131 + b1 * 37 + bm * 53 + n * 29) & 8191
+	return (bloom[h2 >> 6] & (u64(1) << u64(h2 & 63))) != 0
+}
+
+demand_scan_tokens_range :: proc(p: ^Program, fi: u32, mi: u32, imp_mask: u64, bloom: ^Demand_Mod_Bloom, t_start: int, t_end: int, reachable: []bool, queue: []u32, q_tail: ^int) #no_bounds_check {
+	f := &p.files[fi]
+	toks := f.ast.tokens
+	src := f.ast.source
+	mod := &p.modules[mi]
+	mod_slots := mod.sym_hash
+	mod_cap := u32(len(mod_slots))
+	mod_mask := mod_cap - 1
+	orig_fi := f.origin_file
+	for ti := t_start; ti < t_end; ti += 1 {
+		tok := toks[ti]
+		if tok.kind != .Identifier || tok.length == 0 do continue
+		if ti > t_start && toks[ti - 1].kind == .Dot {
+			if imp_mask != 0 && ti >= t_start + 2 && toks[ti - 2].kind == .Identifier {
+				ptok := toks[ti - 2]
+				if ptok.length > 0 && (imp_mask & (u64(1) << u64(src[ptok.start] & 63))) != 0 {
+					mod_alias := src[ptok.start : ptok.start + ptok.length]
+					if tmod, imp_ok := lookup_import(p, fi, mod_alias); imp_ok {
+						tsym := lookup_module_symbol(p, tmod, src[tok.start : tok.start + tok.length])
+						if tsym != 0 && !reachable[tsym] do demand_enqueue_sym(p, tsym, reachable, queue, q_tail)
+					}
+				}
+			}
+			continue
+		}
+		name := src[tok.start : tok.start + tok.length]
+		if !demand_bloom_has(bloom, name) do continue
+		if mod_cap > 0 {
+			h := symbol_name_hash(name)
+			idx := h & mod_mask
+			for {
+				slot := mod_slots[idx]
+				if slot.sid == 0 do break
+				if slot.hash == h && !reachable[slot.sid] {
+					s := &p.symbols[slot.sid]
+					if (s.kind != .Type || s.alias_target != 0) && s.name == name {
+						if !s.is_private_file || p.files[s.file_index].origin_file == orig_fi {
+							demand_enqueue_sym(p, slot.sid, reachable, queue, q_tail)
+						}
+					}
+				}
+				idx = (idx + 1) & mod_mask
+			}
+		} else {
+			tsym := lookup_module_symbol_in_file(p, mi, fi, name)
+			if tsym != 0 && !reachable[tsym] do demand_enqueue_sym(p, tsym, reachable, queue, q_tail)
+		}
+	}
+}
+
+demand_walk_ast :: proc(p: ^Program, fi: u32, mi: u32, imp_mask: u64, bloom: ^Demand_Mod_Bloom, node: u32, is_root: bool, reachable: []bool, queue: []u32, q_tail: ^int) #no_bounds_check {
+	f := &p.files[fi]
+	cur := node
+	for cur != parser.NO_NODE {
+		n := &f.ast.nodes[cur]
+		nk := n.kind
+		if nk == .Expr_Ident {
+			tok := f.ast.tokens[n.token]
+			if tok.length > 0 {
+				name := f.ast.source[tok.start : tok.start + tok.length]
+				if demand_bloom_has(bloom, name) {
+					tsym := lookup_module_symbol_in_file(p, mi, fi, name)
+					if tsym != 0 do demand_enqueue_sym(p, tsym, reachable, queue, q_tail)
+				}
+			}
+			if is_root do break
+			cur = n.next
+			continue
+		}
+		if nk == .Expr_Selector {
+			walk_lhs := true
+			if imp_mask != 0 && n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident {
+				atok := f.ast.tokens[f.ast.nodes[n.a].token]
+				if atok.length > 0 && (imp_mask & (u64(1) << u64(f.ast.source[atok.start] & 63))) != 0 {
+					mod_alias := f.ast.source[atok.start : atok.start + atok.length]
+					if tmod, imp_ok := lookup_import(p, fi, mod_alias); imp_ok {
+						mtok := f.ast.tokens[n.token]
+						tsym := lookup_module_symbol(p, tmod, f.ast.source[mtok.start : mtok.start + mtok.length])
+						if tsym != 0 do demand_enqueue_sym(p, tsym, reachable, queue, q_tail)
+						walk_lhs = false
+					}
+				}
+			}
+			if walk_lhs && n.a != parser.NO_NODE {
+				demand_walk_ast(p, fi, mi, imp_mask, bloom, n.a, false, reachable, queue, q_tail)
+			}
+			if is_root do break
+			cur = n.next
+			continue
+		}
+		mask := ast_node_child_mask(nk)
+		if (mask & AST_CHILD_A) != 0 && n.a != parser.NO_NODE do demand_walk_ast(p, fi, mi, imp_mask, bloom, n.a, false, reachable, queue, q_tail)
+		if (mask & AST_CHILD_B) != 0 && n.b != parser.NO_NODE do demand_walk_ast(p, fi, mi, imp_mask, bloom, n.b, false, reachable, queue, q_tail)
+		if (mask & AST_CHILD_C) != 0 && n.c != parser.NO_NODE do demand_walk_ast(p, fi, mi, imp_mask, bloom, n.c, false, reachable, queue, q_tail)
+		if (mask & AST_CHILD_D) != 0 && n.d != parser.NO_NODE do demand_walk_ast(p, fi, mi, imp_mask, bloom, n.d, false, reachable, queue, q_tail)
+		if is_root do break
+		cur = n.next
+	}
+}
+
+demand_scan_file_resolved_refs :: proc(p: ^Program, fi: u32, reachable: []bool, next_list: []u32, next_count: ^int) #no_bounds_check {
+	f := &p.files[fi]
+	ns := f.node_symbols
+	limit := int(f.ast.node_count)
+	if limit > len(ns) do limit = len(ns)
+	sym_count := p.symbol_count
+	r_len := u32(len(reachable))
+	for i := 0; i < limit; i += 1 {
+		sym_ref := ns[i]
+		if sym_ref == 0 || sym_ref >= sym_count do continue
+		if sym_ref < r_len && reachable[sym_ref] do continue
+		s0 := &p.symbols[sym_ref]
+		if s0.kind != .Proc && s0.alias_target == 0 do continue
+		nk := f.ast.nodes[i].kind
+		if nk == .Expr_Ident || nk == .Expr_Selector {
+			nt := f.node_types[i]
+			if nt == 0 || nt >= p.type_count || p.types[nt].kind != .Proc do continue
+		} else if nk != .Expr_Call {
+			continue
+		}
+		resolved := resolve_symbol_alias(p, sym_ref)
+		if resolved == 0 || resolved >= r_len || reachable[resolved] do continue
+		s := &p.symbols[resolved]
+		if s.kind == .Proc && !s.is_polymorphic && !s.is_expand && !s.is_foreign && !s.checked && s.alias_target == 0 {
+			if s.file_index < p.file_count && p.files[s.file_index].ast.nodes[s.decl_node].c != parser.NO_NODE {
+				reachable[resolved] = true
+				if next_count^ < len(next_list) {
+					next_list[next_count^] = resolved
+					next_count^ += 1
+				}
+			}
+		}
+	}
+}
+
+check_pass4_demand_driven :: proc(p: ^Program) {
+	initial_sym_count := p.symbol_count
+	cap := int(initial_sym_count) + 1
+	r_raw, ok1 := memory.arena_allocate_bytes(p.arena, cap * size_of(bool), align_of(bool))
+	q_raw, ok2 := memory.arena_allocate_bytes_uninitialized(p.arena, cap * size_of(u32), align_of(u32))
+	s_raw, ok3 := memory.arena_allocate_bytes_uninitialized(p.arena, cap * size_of(u32), align_of(u32))
+	im_raw, ok4 := memory.arena_allocate_bytes(p.arena, int(p.file_count + 1) * size_of(u64), align_of(u64))
+	ft_raw, ok5 := memory.arena_allocate_bytes(p.arena, int(p.file_count + 1) * size_of(bool), align_of(bool))
+	bl_raw, ok6 := memory.arena_allocate_bytes(p.arena, int(p.module_count + 1) * size_of(Demand_Mod_Bloom), align_of(Demand_Mod_Bloom))
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
+		for sid := u32(1); sid < p.symbol_count; sid += 1 {
+			check_single_proc_body(p, sid)
+		}
+		return
+	}
+	reachable := ([^]bool)(raw_data(r_raw))[:cap]
+	queue := ([^]u32)(raw_data(q_raw))[:cap]
+	proc_sids := ([^]u32)(raw_data(s_raw))[:cap]
+	imp_masks := ([^]u64)(raw_data(im_raw))[:p.file_count + 1]
+	file_touched := ([^]bool)(raw_data(ft_raw))[:p.file_count + 1]
+	mod_blooms := ([^]Demand_Mod_Bloom)(raw_data(bl_raw))[:p.module_count + 1]
+	q_head := 0
+	q_tail := 0
+
+	// Precompute per-file import-alias first-byte bitmask and per-module non-type symbol Bloom filters.
+	for fi := u32(0); fi < p.file_count; fi += 1 {
+		f := &p.files[fi]
+		orig := f.origin_file
+		of := &p.files[orig]
+		mask := u64(0)
+		for ii := of.first_import; ii < of.first_import + of.import_count; ii += 1 {
+			al := p.imports[ii].alias
+			if len(al) > 0 {
+				mask |= u64(1) << u64(al[0] & 63)
+			}
+		}
+		imp_masks[fi] = mask
+	}
+	for mi in 0 ..< int(p.module_count) {
+		bl := &mod_blooms[mi]
+		cur := p.modules[mi].first_symbol
+		for cur != 0 {
+			s := &p.symbols[cur]
+			if s.kind != .Type || s.alias_target != 0 {
+				demand_bloom_set(bl, s.name)
+			}
+			cur = s.next_module_sym
+		}
+	}
+
+	// Seed roots: module-0 procs, globals, exports, inits, tests, prelude helpers, and #add_context defaults.
+	for sid := u32(1); sid < initial_sym_count; sid += 1 {
+		s := &p.symbols[sid]
+		if s.alias_target != 0 do continue
+		if s.kind == .Proc {
+			mod := &p.modules[s.module_index]
+			is_hosted_os_hook := mod.name == "os" && (s.name == "hosted_initialize_args" || s.name == "heap_allocator_proc" || s.name == "temp_allocator_proc")
+			if s.module_index == 0 || s.is_export || s.is_init || s.is_test || mod.path == "base:prelude" || is_hosted_os_hook {
+				demand_enqueue_sym(p, sid, reachable, queue, &q_tail)
+			}
+		} else if s.kind == .Global && !s.is_polymorphic {
+			demand_enqueue_sym(p, sid, reachable, queue, &q_tail)
+		}
+	}
+	for ci in u32(0) ..< p.context_default_count {
+		cd := p.context_defaults[ci]
+		if cd.value_node != parser.NO_NODE && cd.file_index < p.file_count {
+			mi := p.files[cd.file_index].module_index
+			demand_walk_ast(p, cd.file_index, mi, imp_masks[cd.file_index], &mod_blooms[mi], cd.value_node, true, reachable, queue, &q_tail)
+		}
+	}
+
+	// BFS over contiguous declaration token spans using per-module Bloom filters.
+	for q_head < q_tail {
+		sid := queue[q_head]
+		q_head += 1
+		s := &p.symbols[sid]
+		if s.file_index >= p.file_count || s.decl_node == parser.NO_NODE do continue
+		if s.kind != .Proc && s.kind != .Global && s.kind != .Const do continue
+		f := &p.files[s.file_index]
+		dn := &f.ast.nodes[s.decl_node]
+		toks := f.ast.tokens
+		t_start := int(dn.token) + 1
+		if t_start >= len(toks) do continue
+		im := imp_masks[s.file_index]
+		bl := &mod_blooms[s.module_index]
+		if s.span_end > s.span_start {
+			lo := t_start
+			hi := len(toks)
+			target_end := s.span_end
+			for lo < hi {
+				mid := lo + ((hi - lo) >> 1)
+				if toks[mid].start < target_end && toks[mid].kind != .End_Of_File {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			if lo > t_start {
+				demand_scan_tokens_range(p, s.file_index, s.module_index, im, bl, t_start, lo, reachable, queue, &q_tail)
+			}
+		} else {
+			if s.kind == .Proc {
+				if dn.a != parser.NO_NODE do demand_walk_ast(p, s.file_index, s.module_index, im, bl, dn.a, false, reachable, queue, &q_tail)
+				if dn.c != parser.NO_NODE do demand_walk_ast(p, s.file_index, s.module_index, im, bl, dn.c, true, reachable, queue, &q_tail)
+			} else if dn.b != parser.NO_NODE {
+				demand_walk_ast(p, s.file_index, s.module_index, im, bl, dn.b, true, reachable, queue, &q_tail)
+			}
+		}
+	}
+
+	// Collect reachable non-polymorphic procedure bodies in canonical `sid` order.
+	pcount := 0
+	for sid := u32(1); sid < initial_sym_count; sid += 1 {
+		if !reachable[sid] do continue
+		s := &p.symbols[sid]
+		if s.kind == .Proc && !s.is_polymorphic && !s.is_expand && !s.is_foreign && !s.checked && s.alias_target == 0 {
+			if s.file_index < p.file_count && p.files[s.file_index].ast.nodes[s.decl_node].c != parser.NO_NODE {
+				proc_sids[pcount] = sid
+				pcount += 1
+			}
+		}
+	}
+
+	init_file_count := p.file_count
+	prev_sym_end := initial_sym_count
+	prev_file_end := init_file_count
+	wave_sids := proc_sids[:pcount]
+	for len(wave_sids) > 0 {
+		check_bodies_list(p, wave_sids)
+		// Check any newly created symbols (anonymous proc literals, polymorphic instantiations).
+		for new_sid := prev_sym_end; new_sid < p.symbol_count; new_sid += 1 {
+			check_single_proc_body(p, new_sid)
+		}
+		// Linearly scan `node_symbols` of files touched in this wave + any newly cloned files
+		// so any dynamically discovered callee (e.g. via `using`, proc groups, or poly templates) is checked too.
+		next_count := 0
+		for fi in u32(0) ..< init_file_count {
+			file_touched[fi] = false
+		}
+		for sid in wave_sids {
+			s := &p.symbols[sid]
+			if s.checked && s.file_index < init_file_count {
+				file_touched[s.file_index] = true
+			}
+		}
+		for fi in u32(0) ..< init_file_count {
+			if file_touched[fi] {
+				demand_scan_file_resolved_refs(p, fi, reachable, queue, &next_count)
+			}
+		}
+		for fi := prev_file_end; fi < p.file_count; fi += 1 {
+			demand_scan_file_resolved_refs(p, fi, reachable, queue, &next_count)
+		}
+		prev_sym_end = p.symbol_count
+		prev_file_end = p.file_count
+		if next_count == 0 do break
+		// Sort next wave into canonical ascending `sid` order so `--threads 1 == --threads 16`.
+		for i := 1; i < next_count; i += 1 {
+			key := queue[i]
+			j := i
+			for j > 0 && queue[j - 1] > key {
+				queue[j] = queue[j - 1]
+				j -= 1
+			}
+			queue[j] = key
+		}
+		for i in 0 ..< next_count {
+			proc_sids[i] = queue[i]
+		}
+		wave_sids = proc_sids[:next_count]
+	}
+}
+
+program_can_parallel_intern_types :: proc(p: ^Program) -> bool {
+	for fi := u32(0); fi < p.file_count; fi += 1 {
+		f := &p.files[fi]
+		mpath := p.modules[f.module_index].path
+		if mpath == "base:prelude" do continue
+		if mpath == "std:reflect" do return false
+		if f.ast.has_typeid_or_run || f.has_decl_run do return false
+	}
+	return true
+}
+
+check_pass4_all_bodies :: proc(p: ^Program) {
+	p.allow_parallel_type_lock = program_can_parallel_intern_types(p)
+	if p.demand_driven && p.arena != nil && p.module_count > 2 && !program_has_top_level_run(p) {
+		check_pass4_demand_driven(p)
+		return
+	}
+	initial_sym_count := p.symbol_count
+	if p.thread_count < 2 || initial_sym_count < 33 || p.arena == nil {
+		for sid := u32(1); sid < p.symbol_count; sid += 1 {
+			check_single_proc_body(p, sid)
+		}
+		return
+	}
+	raw, ok := memory.arena_allocate_bytes(p.arena, int(initial_sym_count) * size_of(u32), align_of(u32))
+	if !ok {
+		for sid := u32(1); sid < p.symbol_count; sid += 1 {
+			check_single_proc_body(p, sid)
+		}
+		return
+	}
+	proc_sids := ([^]u32)(raw_data(raw))[:initial_sym_count]
+	pcount := 0
+	for sid := u32(1); sid < initial_sym_count; sid += 1 {
+		sym := &p.symbols[sid]
+		if sym.kind == .Proc && !sym.is_polymorphic && !sym.is_expand && !sym.is_foreign && !sym.checked && sym.alias_target == 0 {
+			f := &p.files[sym.file_index]
+			if f.ast.nodes[sym.decl_node].c != parser.NO_NODE {
+				proc_sids[pcount] = sid
+				pcount += 1
+			}
+		}
+	}
+	check_bodies_list(p, proc_sids[:pcount])
+	// Check any new procedure bodies created during serial checking (e.g. anonymous proc literals).
+	for sid := initial_sym_count; sid < p.symbol_count; sid += 1 {
+		check_single_proc_body(p, sid)
+	}
+}

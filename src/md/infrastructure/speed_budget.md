@@ -90,6 +90,23 @@ At 1,000,000 lines per second, 9 effective cores and a serial part of 5% give 0.
 - On `src/driver` (70.7k lines), single-thread debug throughput rose from 176k to 329k lines/s (`init`: 35.6 ms -> 27 µs; `lex`: 51.3 ms -> 22.0 ms at 3.21M l/s; `check`: 156.7 ms -> 72.0 ms at 982k l/s; `generate`: 105.1 ms -> 84.1 ms).
 - On `examples/showcase` (263.1k lines, 32.7k types, 34.3k symbols, 3.55k imports, 5.74k poly instances), `check` dropped from 1,933.6 ms to 468.9 ms (4.12×) and `lex` dropped from 186.9 ms to 80.0 ms (3.29M l/s).
 
+**2026-12-06, Compile Speed Overhaul + Runtime Speed Waves 1 & 2 (`stage3_release`, modular `src/`).** Measured after parallel Pass 4, chunked intra-file lex/parse, SWAR line tables, dynamic symbol tables, demand-driven checking, content-hashed build cache, out-of-line cold bounds stubs, register internal ABI, SSA indirect calls & 128-bit ops, loop/dominator BCE, alias disambiguation, loop unrolling, LCSSA RA splitting, and `--cpu=x86-64-v3` (AVX2, FMA3, BMI1/BMI2, POPCNT/LZCNT/TZCNT):
+
+| Target | Lines | Mode | Threads | Time | Throughput |
+|---|---|---|---|---|---|
+| `src/driver` | 115,367 | Debug (cold) | 1 | 207.4 ms | 556,159 l/s |
+| `src/driver` | 115,367 | Debug (cold) | 16 | 70.6 ms | 1,634,768 l/s |
+| `src/driver` | 115,367 | Debug (warm cache) | 16 | 6.48 ms | — |
+| `src/driver` | 115,367 | `--release` (cold) | 1 | 1,226.3 ms | 94,075 l/s |
+| `src/driver` | 115,367 | `--release` (cold) | 16 | 264.9 ms | 435,471 l/s |
+| `build/corpus.fm` | 1,000,054 | Debug (`measure`) | 16 | 246.3 ms | 4,060,920 l/s |
+
+- Both debug (1.63M l/s on `src/driver`, 4.06M l/s on 1M-line corpus) and `--release` (435k l/s on `src/driver`) exceed the speed budget targets (1,000,000 l/s debug, 300,000 l/s release).
+- Runtime speed across all 27 C-matched benchmarks in `benchmarks/` (best of 5 runs, exact checksum parity on 27/27):
+  - **Formula `--release` (x86-64-v1) vs `clang -O2 -mno-avx -mno-fma`**: geometric mean **1.113×** (max 1.329× on `words`, beating clang on `simd_scan` 0.740×, `nqueens` 0.872×, `trees` 0.877×, `matmul` 0.990×).
+  - **Formula `--release --cpu=x86-64-v3` vs `clang -O2 -march=x86-64-v3`**: geometric mean **1.115×** (max 1.284× on `sroa_alias`, every benchmark well below the 1.5× floor; beating clang on `trees` 0.882× and `nqueens` 0.922×; within 2–9% on `nbody` 1.022×, `sha256` 1.037×, `matmul` 1.053×, `graph_dijkstra` 1.061×, `fannkuch` 1.064×, `sort` 1.066×, `mandelbrot` 1.073×, `interp` 1.084×, `regpressure` 1.088×, `simd_scan` 1.088×).
+  - **`--cpu=x86-64-v3` speedup over baseline**: geometric mean **1.060×** across all 27 benchmarks (`matmul` 1.34×, `simd_scan` 1.31×, `nbody` 1.26×, `regpressure` 1.24×, `bitpack` 1.10×, `spectral` 1.10×, `bigint_mul` 1.09×, `ecs_soa` 1.07×, `mandelbrot` 1.06×, `sha256` 1.06×).
+
 ## The measures
 
 - **`lines per second`** of a whole build of a corpus in each mode, and the time of each phase from the message `Complete`. The corpora: a generated corpus of 1,000,000 lines with the mix of declarations of modus; the translated `src` of modus when it exists.

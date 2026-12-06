@@ -1,0 +1,781 @@
+#module driver
+
+// Build, check, run, code dump, `--test`, and `--impure` orchestration,
+// host x86-64-v3 ISA detection, and temporary child-process execution.
+
+#import "base:intrinsics"
+#import "base:target"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:sys/linux"
+#import "std:sys/windows"
+#import "std:lang/parser"
+#import "../checker"
+#import "../codegen"
+
+#if target.OS == .Windows {
+	#foreign _ {
+		IsProcessorFeaturePresent :: proc "win64" (feature: u32) -> windows.BOOL ---
+	}
+}
+
+// Detects x86-64-v3 host support (AVX2, FMA3, BMI1, BMI2, POPCNT, LZCNT/ABM)
+// without inline assembly so the zero-C bootstrap seed (`fm2`) compiles `src/driver`.
+detect_host_x86_64_v3 :: proc() -> bool {
+	#if target.OS == .Windows {
+		// PF_AVX2_INSTRUCTIONS_AVAILABLE (40) implies AVX2 + FMA3 + BMI1/2 + POPCNT + LZCNT.
+		return bool(IsProcessorFeaturePresent(40))
+	} else {
+		path_buf: [16]u8
+		path_str := "/proc/cpuinfo"
+		for i in 0 ..< len(path_str) {
+			path_buf[i] = path_str[i]
+		}
+		path_buf[len(path_str)] = 0
+		open_flags := uintptr(u32(linux.O_RDONLY | linux.O_CLOEXEC))
+		fd := i64(intrinsics.syscall(linux.SYS_OPENAT, uintptr(i64(linux.AT_FDCWD)), uintptr(&path_buf[0]), open_flags, 0))
+		if fd < 0 do return false
+		buf: [4096]u8
+		total := 0
+		for total < len(buf) {
+			got := i64(intrinsics.syscall(linux.SYS_READ, uintptr(fd), uintptr(&buf[total]), uintptr(len(buf) - total)))
+			if got <= 0 do break
+			total += int(got)
+		}
+		_ = intrinsics.syscall(linux.SYS_CLOSE, uintptr(fd))
+		if total <= 0 do return false
+		text := transmute(string)(buf[:total])
+		pos := 0
+		for pos < total {
+			line_start := pos
+			for pos < total && buf[pos] != '\n' do pos += 1
+			line := text[line_start:pos]
+			if pos < total do pos += 1
+			if !strings.has_prefix(line, "flags") do continue
+			colon := strings.index_byte(line, ':')
+			if colon < 0 do continue
+			rest := line[colon + 1:]
+			rbytes := transmute([]u8)rest
+			has_avx2 := false
+			has_fma := false
+			has_bmi1 := false
+			has_bmi2 := false
+			has_popcnt := false
+			has_abm := false
+			i := 0
+			for i < len(rbytes) {
+				for i < len(rbytes) && (rbytes[i] == ' ' || rbytes[i] == '\t' || rbytes[i] == '\r') do i += 1
+				wstart := i
+				for i < len(rbytes) && rbytes[i] != ' ' && rbytes[i] != '\t' && rbytes[i] != '\r' do i += 1
+				if i > wstart {
+					word := rest[wstart:i]
+					if word == "avx2" do has_avx2 = true
+					else if word == "fma" do has_fma = true
+					else if word == "bmi1" do has_bmi1 = true
+					else if word == "bmi2" do has_bmi2 = true
+					else if word == "popcnt" do has_popcnt = true
+					else if word == "abm" || word == "lzcnt" do has_abm = true
+				}
+			}
+			return has_avx2 && has_fma && has_bmi1 && has_bmi2 && has_popcnt && has_abm
+		}
+		return false
+	}
+}
+
+win_append_quoted_arg :: proc(b: ^strings.Builder, arg: string) {
+	bytes := transmute([]u8)arg
+	needs_quotes := len(bytes) == 0
+	for ch in bytes {
+		if ch == ' ' || ch == '\t' || ch == '"' {
+			needs_quotes = true
+			break
+		}
+	}
+	if !needs_quotes {
+		_, _ = strings.builder_write_string(b, arg)
+		return
+	}
+	_ = strings.builder_write_byte(b, '"')
+	backslashes := 0
+	for ch in bytes {
+		if ch == '\\' {
+			backslashes += 1
+		} else if ch == '"' {
+			for _ in 0 ..< backslashes * 2 + 1 do _ = strings.builder_write_byte(b, '\\')
+			_ = strings.builder_write_byte(b, '"')
+			backslashes = 0
+		} else {
+			for _ in 0 ..< backslashes do _ = strings.builder_write_byte(b, '\\')
+			backslashes = 0
+			_ = strings.builder_write_byte(b, ch)
+		}
+	}
+	for _ in 0 ..< backslashes * 2 do _ = strings.builder_write_byte(b, '\\')
+	_ = strings.builder_write_byte(b, '"')
+}
+
+// Executes a temporary executable with an optional timeout (seconds), then deletes it.
+exec_and_unlink :: proc(arena: ^memory.Arena, bin_path: string, extra_args: []string, envp: [^][^]u8, timeout_secs: u64) -> (exit_code: int, ok: bool) {
+	#if target.OS == .Windows {
+		_ = envp
+		wapp, _, waok := checker.win_utf8_to_utf16(arena, bin_path, true)
+		if !waok {
+			_ = os.remove(bin_path)
+			return 1, false
+		}
+		cb := strings.builder_make(0, memory.arena_allocator(arena))
+		win_append_quoted_arg(&cb, bin_path)
+		for arg in extra_args {
+			_ = strings.builder_write_byte(&cb, ' ')
+			win_append_quoted_arg(&cb, arg)
+		}
+		wcmd, _, wcok := checker.win_utf8_to_utf16(arena, strings.to_string(&cb), false)
+		if !wcok {
+			_ = os.remove(bin_path)
+			return 1, false
+		}
+		si: windows.STARTUPINFOW
+		si.cb = u32(size_of(windows.STARTUPINFOW))
+		pi: windows.PROCESS_INFORMATION
+		if !bool(windows.CreateProcessW(wapp, wcmd, nil, nil, windows.TRUE, 0, nil, nil, &si, &pi)) {
+			_ = os.remove(bin_path)
+			return 1, false
+		}
+		wait_ms := windows.INFINITE if timeout_secs == 0 else u32(timeout_secs * 1000)
+		wait_rc := windows.WaitForSingleObject(pi.hProcess, wait_ms)
+		if wait_rc == windows.WAIT_TIMEOUT {
+			_ = windows.TerminateProcess(pi.hProcess, 124)
+			_ = windows.WaitForSingleObject(pi.hProcess, 2000)
+			_ = windows.CloseHandle(pi.hThread)
+			_ = windows.CloseHandle(pi.hProcess)
+			_ = os.remove(bin_path)
+			return 124, true
+		}
+		code: windows.DWORD = 1
+		_ = windows.GetExitCodeProcess(pi.hProcess, &code)
+		_ = windows.CloseHandle(pi.hThread)
+		_ = windows.CloseHandle(pi.hProcess)
+		_ = os.remove(bin_path)
+		return int(code), true
+	} else {
+		cpath := to_cstr(arena, bin_path)
+		if cpath == nil do return 1, false
+
+		argv_buf: [66][^]u8
+		argv_buf[0] = cpath
+		argc := 1
+		for arg in extra_args {
+			if argc >= 65 do break
+			argv_buf[argc] = to_cstr(arena, arg)
+			argc += 1
+		}
+		argv_buf[argc] = nil
+		fallback_envp: [1][^]u8
+		fallback_envp[0] = nil
+		exec_envp := envp if envp != nil else raw_data(fallback_envp[:])
+
+		pid := i64(intrinsics.syscall(linux.SYS_FORK))
+		if pid < 0 {
+			_ = os.remove(bin_path)
+			return 1, false
+		}
+		if pid == 0 {
+			_ = intrinsics.syscall(linux.SYS_EXECVE, uintptr(cpath), uintptr(&argv_buf[0]), uintptr(exec_envp))
+			_ = intrinsics.syscall(linux.SYS_EXIT, 127)
+		}
+
+		status: i32 = 0
+		if timeout_secs == 0 {
+			_ = intrinsics.syscall(linux.SYS_WAIT4, uintptr(pid), uintptr(&status), 0, 0)
+		} else {
+			deadline := os.monotonic_nanoseconds() + i64(timeout_secs) * 1_000_000_000
+			wnohang := uintptr(u32(1) << u32(linux.Wait_Option.WNOHANG))
+			timed_out := false
+			for {
+				got := i64(intrinsics.syscall(linux.SYS_WAIT4, uintptr(pid), uintptr(&status), wnohang, 0))
+				if got == pid || got < 0 do break
+				if os.monotonic_nanoseconds() >= deadline {
+					timed_out = true
+					_ = intrinsics.syscall(linux.SYS_KILL, uintptr(pid), uintptr(u32(linux.Signal.SIGKILL)))
+					_ = intrinsics.syscall(linux.SYS_WAIT4, uintptr(pid), uintptr(&status), 0, 0)
+					break
+				}
+				_ = linux.sleep_nanoseconds(1_000_000)
+			}
+			if timed_out {
+				_ = os.remove(bin_path)
+				return 124, true
+			}
+		}
+		_ = os.remove(bin_path)
+
+		sig := status & 0x7F
+		if sig != 0 {
+			return 128 + int(sig), true
+		}
+		return int((status >> 8) & 0xFF), true
+	}
+}
+
+make_temp_bin_path :: proc(arena: ^memory.Arena, tag: string, seq: int) -> string {
+	pid := i64(os.pid())
+	#if target.OS == .Windows {
+		tmp_dir, ok := checker.sys_get_env(arena, "TEMP")
+		if !ok || len(tmp_dir) == 0 {
+			tmp_dir, ok = checker.sys_get_env(arena, "TMP")
+		}
+		if !ok || len(tmp_dir) == 0 do tmp_dir = "."
+		b := strings.builder_make(0, memory.arena_allocator(arena))
+		_, _ = strings.builder_write_string(&b, tmp_dir)
+		if !checker.path_is_sep(tmp_dir[len(tmp_dir) - 1]) do _ = strings.builder_write_byte(&b, '/')
+		_, _ = strings.builder_write_string(&b, "fm_selfhost_")
+		_, _ = strings.builder_write_string(&b, tag)
+		_ = strings.builder_write_byte(&b, '_')
+		_, _ = strings.builder_write_i64(&b, pid)
+		_ = strings.builder_write_byte(&b, '_')
+		_, _ = strings.builder_write_i64(&b, i64(seq))
+		_, _ = strings.builder_write_string(&b, ".exe")
+		return strings.to_string(&b)
+	} else {
+		b := strings.builder_make(0, memory.arena_allocator(arena))
+		_, _ = strings.builder_write_string(&b, "/tmp/fm_selfhost_")
+		_, _ = strings.builder_write_string(&b, tag)
+		_ = strings.builder_write_byte(&b, '_')
+		_, _ = strings.builder_write_i64(&b, pid)
+		_ = strings.builder_write_byte(&b, '_')
+		_, _ = strings.builder_write_i64(&b, i64(seq))
+		return strings.to_string(&b)
+	}
+}
+
+emit_host_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, output_path: string, release_mode: bool, no_simd: bool) -> bool {
+	#if target.OS == .Windows {
+		return codegen.emit_windows_pe(arena, program, output_path, release_mode, no_simd)
+	} else {
+		return codegen.compile_to_elf(arena, program, output_path, release_mode, no_simd)
+	}
+}
+
+// Extracts the `#module <name>` header from source text (defaults to "main").
+detect_module_name :: proc(source: string) -> string {
+	bytes := transmute([]u8)source
+	pos := 0
+	for pos < len(bytes) {
+		line_start := pos
+		for pos < len(bytes) && bytes[pos] != '\n' do pos += 1
+		line := trim_ws(source[line_start:pos])
+		if pos < len(bytes) do pos += 1
+		if strings.has_prefix(line, "#module ") || strings.has_prefix(line, "#module\t") {
+			rest := trim_ws(line[7:])
+			rbytes := transmute([]u8)rest
+			end := 0
+			for end < len(rbytes) && rbytes[end] != ' ' && rbytes[end] != '\t' && rbytes[end] != '/' && rbytes[end] != ';' {
+				end += 1
+			}
+			if end > 0 do return rest[:end]
+		}
+	}
+	return "main"
+}
+
+apply_cli_options :: proc(program: ^checker.Program, collections: []Cli_Pair, defines: []Cli_Pair, target: codegen.Target_OS) {
+	checker.program_add_collection(program, "std", g_default_formula_library)
+	checker.program_add_collection(program, "tests", "tests")
+	for c in collections {
+		checker.program_add_collection(program, c.name, c.value)
+	}
+	if target == .Windows {
+		program.target_os = "Windows"
+	} else if target == .Modus {
+		program.target_os = "Modus"
+	} else {
+		program.target_os = "Linux"
+	}
+	for d in defines {
+		checker.program_add_define(program, d.name, d.value)
+	}
+	program.thread_count = g_thread_count
+	program.color_errors = g_color_errors
+	program.cpu_x86_64_v3 = g_cpu_x86_64_v3
+	program.workspace_emit_hook = codegen.compile_workspace_image
+}
+
+// Compiles `<target>` (file or module folder) and prints x86-64 machine code hex bytes per procedure.
+command_code :: proc(arena: ^memory.Arena, target_path: string, collections: []Cli_Pair, defines: []Cli_Pair, release_mode: bool, no_simd: bool) -> int {
+	program, ok := checker.program_create(arena)
+	if !ok {
+		checker.sys_write_fd(STDERR_FD, "error: failed to initialize compiler tables\n")
+		return 1
+	}
+	apply_cli_options(&program, collections, defines, default_target_os())
+	program.release_mode = release_mode
+	program.no_simd = no_simd
+	if no_simd do program.cpu_x86_64_v3 = false
+	if !checker.load_program(&program, target_path) || !checker.check_program(&program) {
+		checker.sys_write_fd(STDERR_FD, strings.to_string(&program.error_output))
+		return 1
+	}
+	img := codegen.compile_workspace_image(arena, &program, release_mode, no_simd)
+	if !img.ok {
+		if program.error_count > 0 {
+			checker.sys_write_fd(STDERR_FD, strings.to_string(&program.error_output))
+		} else {
+			checker.sys_write_fd(STDERR_FD, "error: failed to generate machine code\n")
+		}
+		return 1
+	}
+	hex := "0123456789abcdef"
+	b := strings.builder_make(0, memory.arena_allocator(arena))
+	for sid in img.proc_syms {
+		sym := program.symbols[sid]
+		if sym.is_foreign || !sym.checked do continue
+		_, _ = strings.builder_write_string(&b, sym.name)
+		_ = strings.builder_write_byte(&b, ':')
+		end := sym.code_offset + sym.code_size
+		if int(end) > len(img.image) do end = u32(len(img.image))
+		for offset := sym.code_offset; offset < end; offset += 1 {
+			byte_val := img.image[offset]
+			_ = strings.builder_write_byte(&b, ' ')
+			_ = strings.builder_write_byte(&b, hex[(byte_val >> 4) & 0xF])
+			_ = strings.builder_write_byte(&b, hex[byte_val & 0xF])
+		}
+		_ = strings.builder_write_byte(&b, '\n')
+	}
+	checker.sys_write_fd(STDOUT_FD, strings.to_string(&b))
+	return 0
+}
+
+// Compiles and executes `formula run <file> [proc] [args...]`.
+command_run :: proc(arena: ^memory.Arena, positionals: []string, passthrough: bool, collections: []Cli_Pair, defines: []Cli_Pair, release_mode: bool, no_simd: bool, envp: [^][^]u8) -> int {
+	root_path := positionals[0]
+	positional_count := len(positionals)
+	extra_src := ""
+	use_custom_entry := false
+	child_args: []string = nil
+	if positional_count >= 2 && !passthrough {
+		proc_name := positionals[1]
+		if proc_name != "main" {
+			src_bytes, read_ok := checker.sys_read_file(arena, root_path)
+			if !read_ok {
+				fm_names, list_ok := checker.sys_list_fm_files(arena, root_path)
+				if list_ok && len(fm_names) > 0 {
+					first_path := checker.path_join(arena, root_path, fm_names[0])
+					src_bytes, read_ok = checker.sys_read_file(arena, first_path)
+				}
+			}
+			if !read_ok {
+				checker.sys_write_fd(STDERR_FD, "error: cannot read source file\n")
+				return 1
+			}
+			mod_name := detect_module_name(transmute(string)src_bytes)
+			hb := strings.builder_make(0, memory.arena_allocator(arena))
+			_, _ = strings.builder_write_string(&hb, "#module ")
+			_, _ = strings.builder_write_string(&hb, mod_name)
+			#if target.OS == .Windows {
+				_, _ = strings.builder_write_string(&hb, "\n#foreign _ {\n\tGetStdHandle :: proc \"win64\" (dev: u32) -> rawptr ---\n\tWriteFile :: proc \"win64\" (h: rawptr, buf: rawptr, n: u32, written: ^u32, ov: rawptr) -> i32 ---\n}\n__fm_run_entry :: proc() -> int {\n\tv := i64(")
+			} else {
+				_, _ = strings.builder_write_string(&hb, "\n#import \"base:intrinsics\"\n__fm_run_entry :: proc() -> int {\n\tv := i64(")
+			}
+			_, _ = strings.builder_write_string(&hb, proc_name)
+			_ = strings.builder_write_byte(&hb, '(')
+			for ai := 2; ai < positional_count; ai += 1 {
+				if ai > 2 do _, _ = strings.builder_write_string(&hb, ", ")
+				_, _ = strings.builder_write_string(&hb, positionals[ai])
+			}
+			#if target.OS == .Windows {
+				_, _ = strings.builder_write_string(&hb, "))\n\tbuf: [32]u8\n\tpos := 0\n\tneg := v < 0\n\tmag := u64(-v) if neg else u64(v)\n\tif mag == 0 { buf[pos] = '0'; pos += 1 } else { for mag > 0 { buf[pos] = u8('0' + (mag % 10)); pos += 1; mag /= 10 } }\n\tif neg { buf[pos] = '-'; pos += 1 }\n\tfor i := 0; i < pos / 2; i += 1 { tmp := buf[i]; buf[i] = buf[pos - 1 - i]; buf[pos - 1 - i] = tmp }\n\tbuf[pos] = '\\n'\n\tpos += 1\n\tw: u32 = 0\n\t_ = WriteFile(GetStdHandle(0xFFFFFFF5), &buf[0], u32(pos), &w, nil)\n\treturn 0\n}\n")
+			} else {
+				_, _ = strings.builder_write_string(&hb, "))\n\tbuf: [32]u8\n\tpos := 0\n\tneg := v < 0\n\tmag := u64(-v) if neg else u64(v)\n\tif mag == 0 { buf[pos] = '0'; pos += 1 } else { for mag > 0 { buf[pos] = u8('0' + (mag % 10)); pos += 1; mag /= 10 } }\n\tif neg { buf[pos] = '-'; pos += 1 }\n\tfor i := 0; i < pos / 2; i += 1 { tmp := buf[i]; buf[i] = buf[pos - 1 - i]; buf[pos - 1 - i] = tmp }\n\tbuf[pos] = '\\n'\n\tpos += 1\n\t_ = intrinsics.syscall(1, 1, uintptr(&buf[0]), uintptr(pos))\n\treturn 0\n}\n")
+			}
+			extra_src = strings.to_string(&hb)
+			use_custom_entry = true
+		} else if positional_count > 2 {
+			child_args = positionals[2:positional_count]
+		}
+	} else if positional_count > 1 {
+		child_args = positionals[1:positional_count]
+	}
+
+	program, ok := checker.program_create(arena)
+	if !ok {
+		checker.sys_write_fd(STDERR_FD, "error: failed to initialize compiler tables\n")
+		return 1
+	}
+	apply_cli_options(&program, collections, defines, default_target_os())
+	if !checker.load_program(&program, root_path, extra_src) || !checker.check_program(&program) {
+		checker.sys_write_fd(STDERR_FD, strings.to_string(&program.error_output))
+		return 1
+	}
+	if use_custom_entry {
+		entry_sym := checker.lookup_module_symbol(&program, 0, "__fm_run_entry")
+		if entry_sym != 0 do program.entry_symbol = entry_sym
+	}
+	tmp_path := make_temp_bin_path(arena, "run", 0)
+	if !emit_host_executable(arena, &program, tmp_path, release_mode, no_simd) {
+		if program.error_count > 0 {
+			checker.sys_write_fd(STDERR_FD, strings.to_string(&program.error_output))
+		} else {
+			checker.sys_write_fd(STDERR_FD, "error: failed to compile executable\n")
+		}
+		return 1
+	}
+	rc, exec_ok := exec_and_unlink(arena, tmp_path, child_args, envp, 0)
+	if !exec_ok {
+		checker.sys_write_fd(STDERR_FD, "error: failed to execute compiled binary\n")
+		return 1
+	}
+	return rc
+}
+
+default_output_path :: proc(opts: ^Build_Options) -> string {
+	if opts.output_explicit do return opts.output_path
+	if opts.emit_obj {
+		return "a.obj" if opts.target_os == .Windows else "a.o"
+	}
+	if opts.target_os == .Windows do return "a.exe"
+	if opts.target_os == .Modus do return "a.module"
+	return opts.output_path
+}
+
+// Orchestrates `build` and `check`, including the build cache, `--test`, and `--impure` build scripts.
+command_build_or_check :: proc(arena: ^memory.Arena, command: string, opts: ^Build_Options, defines_buf: []Cli_Pair, initial_define_count: int, envp: [^][^]u8) -> int {
+	root_path := opts.root_path
+	define_count := initial_define_count
+
+	// Content-hashed build cache: enabled by default for `build` with explicit `-o`.
+	use_build_cache := false
+	cache_dir := ""
+	cache_opts_h: Cache_Hash
+	cache_manifest := ""
+	cache_exec := !opts.emit_obj && opts.target_os == .Linux
+	if command == "build" && !opts.build_test_mode && !opts.impure_mode && !opts.cache_force_off && (opts.output_explicit || opts.cache_force_on) {
+		cdir, cok := resolve_cache_dir(arena, envp)
+		if cok {
+			use_build_cache = true
+			cache_dir = cdir
+			comp_h := compute_compiler_identity_hash(arena)
+			cache_opts_h = compute_build_options_hash(comp_h, opts.target_os, opts.release_mode, opts.no_simd, opts.cpu_x86_64_v3, opts.emit_obj, opts.collections, defines_buf[:define_count])
+			inv_h := cache_opts_h
+			cache_hash_string(&inv_h, sys_get_cwd(arena))
+			cache_hash_string(&inv_h, root_path)
+			cache_manifest = cache_manifest_path(arena, cache_dir, cache_hash_hex(arena, inv_h))
+			if !opts.cache_verify {
+				eff_out := default_output_path(opts)
+				if cache_try_warm_hit(arena, cache_dir, cache_manifest, cache_opts_h, eff_out, cache_exec) {
+					return 0
+				}
+			}
+		} else if opts.cache_verify {
+			write_error_prefix(STDERR_FD)
+			checker.sys_write_fd(STDERR_FD, "--cache-verify requires a writable cache directory\n")
+			return 1
+		}
+	}
+
+	build_mark := memory.arena_mark(arena)
+	program, ok := checker.program_create(arena)
+	if !ok {
+		checker.sys_write_fd(STDERR_FD, "error: failed to initialize compiler tables\n")
+		return 1
+	}
+	if opts.build_test_mode {
+		has_test_def := false
+		for di in 0 ..< define_count {
+			if defines_buf[di].name == "TEST" {
+				has_test_def = true
+				break
+			}
+		}
+		if !has_test_def && define_count < len(defines_buf) {
+			defines_buf[define_count] = Cli_Pair{name = "TEST", value = "true"}
+			define_count += 1
+		}
+	}
+	if opts.emit_obj && opts.target_os == .Linux {
+		has_threads_pthread := false
+		for di in 0 ..< define_count {
+			if defines_buf[di].name == "THREADS_PTHREAD" {
+				has_threads_pthread = true
+				break
+			}
+		}
+		if !has_threads_pthread && define_count < len(defines_buf) {
+			defines_buf[define_count] = Cli_Pair{name = "THREADS_PTHREAD", value = "true"}
+			define_count += 1
+		}
+	}
+	apply_cli_options(&program, opts.collections, defines_buf[:define_count], opts.target_os)
+	program.release_mode = opts.release_mode
+	program.no_simd = opts.no_simd
+	program.cpu_x86_64_v3 = opts.cpu_x86_64_v3 && !opts.no_simd
+	program.impure_mode = opts.impure_mode
+	if command == "build" && !opts.build_test_mode {
+		program.demand_driven = true
+	}
+	if opts.output_explicit {
+		program.output_dir = opts.output_path
+	} else if command == "build" {
+		program.output_dir = "build/out"
+	}
+
+	if !checker.load_program(&program, root_path) {
+		checker.sys_write_fd(STDERR_FD, strings.to_string(&program.error_output))
+		return 1
+	}
+
+	// Post-load content-hash lookup (catches hits when manifest was missing or moved).
+	cache_key_hex := ""
+	cache_obj_path := ""
+	if use_build_cache && !opts.cache_verify {
+		ckey := compute_program_content_key(arena, cache_opts_h, &program)
+		cobj := cache_object_path(arena, cache_dir, ckey)
+		cache_key_hex = ckey
+		cache_obj_path = cobj
+		if cached_bytes, hit := checker.sys_read_file(arena, cobj); hit {
+			eff_out := default_output_path(opts)
+			if checker.sys_write_file(arena, eff_out, cached_bytes, cache_exec) {
+				cache_write_manifest(arena, cache_manifest, root_path, &program)
+				return 0
+			}
+		}
+	}
+
+	if !checker.check_program(&program) {
+		checker.sys_write_fd(STDERR_FD, strings.to_string(&program.error_output))
+		return 1
+	}
+
+	if command == "check" {
+		return 0
+	}
+
+	// Test-runner build mode (`formula build <dir_or_file> --test [--emit-obj] -o <out>`).
+	harness_slab: []u8
+	defer sys_free_temp(harness_slab)
+	if opts.build_test_mode {
+		Test_Entry :: struct {
+			name:    string,
+			takes_t: bool,
+		}
+		tb_raw, tb_ok := memory.arena_allocate_bytes(arena, 2048 * size_of(Test_Entry), align_of(Test_Entry))
+		if !tb_ok {
+			checker.sys_write_fd(STDERR_FD, "error: failed to allocate test table\n")
+			return 1
+		}
+		tests_buf := ([^]Test_Entry)(raw_data(tb_raw))[:2048]
+		test_count := 0
+		for sid := u32(1); sid < program.symbol_count; sid += 1 {
+			s := program.symbols[sid]
+			if s.kind == .Proc && s.module_index == 0 && s.is_test && !s.is_polymorphic && !s.is_foreign && s.alias_target == 0 && !s.is_private_file {
+				if test_count < len(tests_buf) {
+					pt := program.types[s.type_id]
+					tests_buf[test_count] = Test_Entry{
+						name    = s.name,
+						takes_t = pt.field_count == 1,
+					}
+					test_count += 1
+				}
+			}
+		}
+		mod_name := program.modules[0].name
+		if len(mod_name) == 0 do mod_name = "main"
+		hb := strings.builder_make(0, memory.arena_allocator(arena))
+		_, _ = strings.builder_write_string(&hb, "#module ")
+		_, _ = strings.builder_write_string(&hb, mod_name)
+		_, _ = strings.builder_write_string(&hb, "\n__fm_testing :: #import \"std:testing\"\n__fm_os :: #import \"std:os\"\n__fm_fmt :: #import \"std:format\"\n\n__fm_test_main :: proc() -> int {\n\t__passed := 0\n\t__failed := 0\n\t__buf: [512]u8\n\t__base_ctx := context\n\t__base_ctx.allocator = __fm_os.heap_allocator()\n\t__base_ctx.temp_allocator = __fm_os.temp_allocator()\n")
+		for ti in 0 ..< test_count {
+			te := tests_buf[ti]
+			_, _ = strings.builder_write_string(&hb, "\t{\n\t\t__t: __fm_testing.T\n\t\tpush_context __base_ctx {\n")
+			if te.takes_t {
+				_, _ = strings.builder_write_string(&hb, "\t\t\t")
+				_, _ = strings.builder_write_string(&hb, te.name)
+				_, _ = strings.builder_write_string(&hb, "(&__t)\n")
+			} else {
+				_, _ = strings.builder_write_string(&hb, "\t\t\t")
+				_, _ = strings.builder_write_string(&hb, te.name)
+				_, _ = strings.builder_write_string(&hb, "()\n")
+			}
+			_, _ = strings.builder_write_string(&hb, "\t\t\t__fm_testing.run_cleanups(&__t)\n\t\t}\n\t\tif __t.failed > 0 {\n\t\t\t__failed += 1\n\t\t\t__msg, _ := __fm_fmt.to_buffer(__buf[:], \"FAIL {}: {} ({}:{})\\n\", \"")
+			_, _ = strings.builder_write_string(&hb, te.name)
+			_, _ = strings.builder_write_string(&hb, "\", __t.last_message, __t.last_file, __t.last_line)\n\t\t\t_ = __fm_os.write_standard_error(__msg)\n\t\t} else {\n\t\t\t__passed += 1\n\t\t}\n\t}\n")
+		}
+		_, _ = strings.builder_write_string(&hb, "\t__sum, _ := __fm_fmt.to_buffer(__buf[:], \"PASS {} FAIL {} TOTAL {}\\n\", __passed, __failed, __passed + __failed)\n\t_ = __fm_os.write_standard_output(__sum)\n\treturn 0 if __failed == 0 else 1\n}\n")
+		harness_raw := strings.to_string(&hb)
+		checker.program_destroy_workspaces(&program)
+		harness_src := harness_raw
+		if len(harness_raw) > 0 {
+			if hslab, hok := sys_alloc_temp(len(harness_raw) + 4096); hok {
+				harness_slab = hslab
+				hslice := hslab[:len(harness_raw)]
+				_ = memory.bytes_copy(hslice, transmute([]u8)harness_raw)
+				memory.arena_reset(arena, build_mark)
+				harness_src = transmute(string)hslice
+			}
+		}
+		prog2, ok2 := checker.program_create(arena)
+		if !ok2 {
+			checker.sys_write_fd(STDERR_FD, "error: failed to initialize compiler tables for test harness\n")
+			return 1
+		}
+		apply_cli_options(&prog2, opts.collections, defines_buf[:define_count], opts.target_os)
+		prog2.release_mode = opts.release_mode
+		prog2.no_simd = opts.no_simd
+		prog2.cpu_x86_64_v3 = opts.cpu_x86_64_v3 && !opts.no_simd
+		if opts.output_explicit {
+			prog2.output_dir = opts.output_path
+		} else if command == "build" {
+			prog2.output_dir = "build/out"
+		}
+		if !checker.load_program(&prog2, root_path, harness_src) || !checker.check_program(&prog2) {
+			checker.sys_write_fd(STDERR_FD, strings.to_string(&prog2.error_output))
+			return 1
+		}
+		entry_sym := checker.lookup_module_symbol(&prog2, 0, "__fm_test_main")
+		if entry_sym == 0 {
+			checker.sys_write_fd(STDERR_FD, "error: failed to locate synthetic test entry\n")
+			return 1
+		}
+		prog2.entry_symbol = entry_sym
+		program = prog2
+	}
+
+	// Build-script mode (e.g. `build.fm` with top-level `#run` and no `main`).
+	if program.entry_symbol == 0 {
+		has_top_run := false
+		for fi in u32(0) ..< program.file_count {
+			if program.files[fi].module_index != 0 do continue
+			d := program.files[fi].ast.nodes[program.files[fi].ast.root].a
+			for d != parser.NO_NODE {
+				if program.files[fi].ast.nodes[d].kind == .Decl_Run {
+					has_top_run = true
+					break
+				}
+				d = program.files[fi].ast.nodes[d].next
+			}
+		}
+		if has_top_run {
+			if !opts.impure_mode do return 0
+			mod_name := program.modules[0].name
+			if len(mod_name) == 0 do mod_name = "main"
+			ib := strings.builder_make(0, memory.arena_allocator(arena))
+			_, _ = strings.builder_write_string(&ib, "#module ")
+			_, _ = strings.builder_write_string(&ib, mod_name)
+			_, _ = strings.builder_write_string(&ib, "\n__fm_impure_entry :: proc() -> int {\n")
+			for fi in u32(0) ..< program.file_count {
+				if program.files[fi].module_index != 0 do continue
+				sf := &program.files[fi]
+				d := sf.ast.nodes[sf.ast.root].a
+				for d != parser.NO_NODE {
+					if sf.ast.nodes[d].kind == .Decl_Run {
+						tok := sf.ast.tokens[sf.ast.nodes[d].token]
+						start := int(tok.start + tok.length)
+						src_bytes := transmute([]u8)sf.ast.source
+						end := start
+						for end < len(src_bytes) && src_bytes[end] != '\n' && src_bytes[end] != '\r' {
+							end += 1
+						}
+						stmt_text := strings.trim_space(sf.ast.source[start:end])
+						if len(stmt_text) > 0 {
+							_ = strings.builder_write_byte(&ib, '\t')
+							_, _ = strings.builder_write_string(&ib, stmt_text)
+							_ = strings.builder_write_byte(&ib, '\n')
+						}
+					}
+					d = sf.ast.nodes[d].next
+				}
+			}
+			_, _ = strings.builder_write_string(&ib, "\treturn 0\n}\n")
+			impure_src := strings.to_string(&ib)
+			checker.program_destroy_workspaces(&program)
+			prog2, ok2 := checker.program_create(arena)
+			if !ok2 {
+				checker.sys_write_fd(STDERR_FD, "error: failed to initialize compiler tables for --impure run\n")
+				return 1
+			}
+			apply_cli_options(&prog2, opts.collections, defines_buf[:define_count], default_target_os())
+			prog2.release_mode = opts.release_mode
+			prog2.no_simd = opts.no_simd
+			prog2.cpu_x86_64_v3 = opts.cpu_x86_64_v3 && !opts.no_simd
+			prog2.impure_mode = true
+			if !checker.load_program(&prog2, root_path, impure_src) || !checker.check_program(&prog2) {
+				checker.sys_write_fd(STDERR_FD, strings.to_string(&prog2.error_output))
+				return 1
+			}
+			entry_sym := checker.lookup_module_symbol(&prog2, 0, "__fm_impure_entry")
+			if entry_sym == 0 {
+				checker.sys_write_fd(STDERR_FD, "error: failed to locate --impure entry procedure\n")
+				return 1
+			}
+			prog2.entry_symbol = entry_sym
+			tmp_path := make_temp_bin_path(arena, "impure", 0)
+			if !emit_host_executable(arena, &prog2, tmp_path, opts.release_mode, opts.no_simd) {
+				if prog2.error_count > 0 {
+					checker.sys_write_fd(STDERR_FD, strings.to_string(&prog2.error_output))
+				} else {
+					checker.sys_write_fd(STDERR_FD, "error: failed to compile --impure executable\n")
+				}
+				return 1
+			}
+			rc, exec_ok := exec_and_unlink(arena, tmp_path, nil, envp, 0)
+			if !exec_ok {
+				checker.sys_write_fd(STDERR_FD, "error: failed to execute --impure binary\n")
+				return 1
+			}
+			return rc
+		}
+	}
+
+	output_path := default_output_path(opts)
+	emit_ok := false
+	if opts.emit_obj {
+		if opts.target_os == .Linux {
+			emit_ok = codegen.compile_to_elf_object(arena, &program, output_path, opts.release_mode, opts.no_simd)
+		} else if opts.target_os == .Windows {
+			emit_ok = codegen.compile_to_coff_object(arena, &program, output_path, opts.release_mode, opts.no_simd)
+		} else {
+			checker.sys_write_fd(STDERR_FD, "error: --emit-obj supports --target linux and --target windows only\n")
+			return 2
+		}
+	} else if opts.target_os == .Windows {
+		emit_ok = codegen.emit_windows_pe(arena, &program, output_path, opts.release_mode, opts.no_simd)
+	} else if opts.target_os == .Modus {
+		emit_ok = codegen.compile_to_modus(arena, &program, output_path, opts.release_mode, opts.no_simd)
+	} else {
+		emit_ok = codegen.compile_to_elf(arena, &program, output_path, opts.release_mode, opts.no_simd)
+	}
+	if !emit_ok {
+		if program.error_count > 0 {
+			checker.sys_write_fd(STDERR_FD, strings.to_string(&program.error_output))
+		} else {
+			checker.sys_write_fd(STDERR_FD, "error: failed to write output executable\n")
+		}
+		return 1
+	}
+
+	if use_build_cache && cache_program_is_cacheable(&program) {
+		if len(cache_key_hex) == 0 {
+			cache_key_hex = compute_program_content_key(arena, cache_opts_h, &program)
+			cache_obj_path = cache_object_path(arena, cache_dir, cache_key_hex)
+		}
+		if built_bytes, rok := checker.sys_read_file(arena, output_path); rok {
+			if opts.cache_verify {
+				if cached_bytes, cok := checker.sys_read_file(arena, cache_obj_path); cok {
+					if len(cached_bytes) != len(built_bytes) || !memory.bytes_equal(cached_bytes, built_bytes) {
+						write_error_prefix(STDERR_FD)
+						checker.sys_write_fd(STDERR_FD, "--cache-verify mismatch for ")
+						checker.sys_write_fd(STDERR_FD, output_path)
+						checker.sys_write_fd(STDERR_FD, " (key ")
+						checker.sys_write_fd(STDERR_FD, cache_key_hex)
+						checker.sys_write_fd(STDERR_FD, ")\n")
+						return 1
+					}
+				}
+			}
+			_ = cache_write_file_atomic(arena, cache_obj_path, built_bytes)
+			cache_write_manifest(arena, cache_manifest, root_path, &program)
+		}
+	}
+	return 0
+}

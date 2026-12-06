@@ -8,7 +8,6 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Next
 
-- **Compile Speed & Runtime Speed Overhaul**: broaden Braun SSA eligibility (`u128` division, indirect calls, loop block layout, bounds-check elimination) to bring remaining benchmarks below 1.1x of `clang -O2`, and accelerate parallel parsing, checking, and code generation ([src/md/infrastructure/selfhost.md](src/md/infrastructure/selfhost.md)).
 - **Froment Software attribution across CLI and site**: show "by Froment Software" consistently in CLI `--help`/`--version` usage output, the generated static site footer, and package metadata (matching Lex and Trame).
 - **The typecheck by units and parallel declarations**: the declarations of the files resolve on the threads in waves, with the same bytes at any thread count, and a missing name waits instead of a check of the whole module again. The pending types of the bodies and missing names as waits exist; next a cheaper join and a checker that yields in place if a measure asks for it ([src/md/infrastructure/units.md](src/md/infrastructure/units.md)).
 - **The messages of the build program on parallel waves**: `#run`, `#insert`, `#code`, workspaces, and `message_next` work on one thread; next come parallel waves, inputs by hash, and `#load` of declared inputs ([src/md/features/metaprogramming.md](src/md/features/metaprogramming.md)). Measure: the same outputs and log with 1 thread, 16 threads, and shuffled schedules.

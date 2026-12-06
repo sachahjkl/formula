@@ -1,0 +1,834 @@
+#module driver
+
+// Entry point, CLI flag parsing, colored usage/diagnostics, and portable OS helpers.
+
+#import "base:intrinsics"
+#import "base:target"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:sys/linux"
+#import "std:sys/windows"
+#import "../checker"
+#import "../codegen"
+
+STDOUT_FD :: uintptr(1)
+STDERR_FD :: uintptr(2)
+
+FORMULA_VERSION :: "0.8.1"
+
+ANSI_RESET   :: "\x1b[0m"
+ANSI_HEADING :: "\x1b[1m"
+ANSI_ACCENT  :: "\x1b[1;31m"
+ANSI_COMMAND :: "\x1b[1;36m"
+ANSI_MUTED   :: "\x1b[2m"
+ANSI_ERROR   :: "\x1b[1;31m"
+ANSI_SUCCESS :: "\x1b[1;32m"
+
+g_default_formula_library: string = "library"
+g_thread_count:            u32 = 0
+g_color_stdout:            bool = false
+g_color_errors:            bool = false
+g_cpu_x86_64_v3:           bool = false
+
+Color_Mode :: enum {
+	Auto,
+	Always,
+	Never,
+}
+
+Cpu_Target :: enum u8 {
+	Baseline  = 0,
+	X86_64_V3 = 1,
+	Native    = 2,
+}
+
+Cli_Pair :: struct {
+	name:  string,
+	value: string,
+}
+
+Build_Options :: struct {
+	root_path:       string,
+	output_path:     string,
+	output_explicit: bool,
+	target_os:       codegen.Target_OS,
+	release_mode:    bool,
+	no_simd:         bool,
+	cpu_x86_64_v3:   bool,
+	impure_mode:     bool,
+	emit_obj:        bool,
+	build_test_mode: bool,
+	cache_force_on:  bool,
+	cache_force_off: bool,
+	cache_verify:    bool,
+	collections:     []Cli_Pair,
+	defines:         []Cli_Pair,
+}
+
+cstr_to_string :: proc(ptr: [^]u8) -> string {
+	length := 0
+	for ptr[length] != 0 {
+		length += 1
+	}
+	return transmute(string)(ptr[:length])
+}
+
+to_cstr :: proc(arena: ^memory.Arena, s: string) -> [^]u8 {
+	bytes, ok := memory.arena_allocate_bytes(arena, len(s) + 1, 1)
+	if !ok do return nil
+	if len(s) > 0 {
+		_ = memory.bytes_copy(bytes[:len(s)], transmute([]u8)s)
+	}
+	bytes[len(s)] = 0
+	return raw_data(bytes)
+}
+
+trim_ws :: proc(s: string) -> string {
+	bytes := transmute([]u8)s
+	lo := 0
+	for lo < len(bytes) && (bytes[lo] == ' ' || bytes[lo] == '\t' || bytes[lo] == '\r' || bytes[lo] == '\n') {
+		lo += 1
+	}
+	hi := len(bytes)
+	for hi > lo && (bytes[hi - 1] == ' ' || bytes[hi - 1] == '\t' || bytes[hi - 1] == '\r' || bytes[hi - 1] == '\n') {
+		hi -= 1
+	}
+	return s[lo:hi]
+}
+
+print_int :: proc(fd: uintptr, v: i64) {
+	buf: [32]u8
+	pos := 0
+	neg := v < 0
+	mag := u64(-v) if neg else u64(v)
+	if mag == 0 {
+		buf[pos] = '0'
+		pos += 1
+	} else {
+		for mag > 0 {
+			buf[pos] = u8('0' + (mag % 10))
+			pos += 1
+			mag /= 10
+		}
+	}
+	if neg {
+		buf[pos] = '-'
+		pos += 1
+	}
+	for i := 0; i < pos / 2; i += 1 {
+		tmp := buf[i]
+		buf[i] = buf[pos - 1 - i]
+		buf[pos - 1 - i] = tmp
+	}
+	checker.sys_write_fd(fd, transmute(string)(buf[:pos]))
+}
+
+default_target_os :: proc() -> codegen.Target_OS {
+	#if target.OS == .Windows {
+		return .Windows
+	} else {
+		return .Linux
+	}
+}
+
+// Reserves a large demand-paged virtual arena (uses `MAP_NORESERVE` on Linux
+// so multi-GiB arenas commit physical pages only as touched).
+sys_alloc_arena_slab :: proc(size: int) -> (slab: []u8, ok: bool) {
+	if size <= 0 do return nil, false
+	#if target.OS == .Linux {
+		prot := uintptr(u32(linux.PROT_READ | linux.PROT_WRITE))
+		flags := uintptr(u32(linux.MAP_PRIVATE | linux.MAP_ANONYMOUS | linux.MAP_NORESERVE))
+		mapped := i64(intrinsics.syscall(linux.SYS_MMAP, 0, uintptr(size), prot, flags, ~uintptr(0), 0))
+		if mapped < 0 && mapped >= -4095 do return nil, false
+		return ([^]u8)(uintptr(mapped))[:size], true
+	} else {
+		return os.memory_allocate(size)
+	}
+}
+
+sys_alloc_temp :: proc(size: int) -> (slab: []u8, ok: bool) {
+	if size <= 0 do return nil, false
+	return os.memory_allocate(size)
+}
+
+sys_free_temp :: proc(slab: []u8) {
+	if len(slab) == 0 do return
+	_ = os.memory_free(slab)
+}
+
+sys_delete_file :: proc(arena: ^memory.Arena, path: string) {
+	_ = arena
+	_ = os.remove(path)
+}
+
+sys_dir_exists :: proc(arena: ^memory.Arena, path: string) -> bool {
+	_ = arena
+	return os.is_dir(path)
+}
+
+sys_mkdir_p :: proc(arena: ^memory.Arena, path: string) -> bool {
+	_ = arena
+	if len(path) == 0 do return false
+	if os.is_dir(path) do return true
+	_ = os.make_directory_all(path)
+	return os.is_dir(path)
+}
+
+sys_get_cwd :: proc(arena: ^memory.Arena) -> string {
+	cwd, err := os.working_directory(memory.arena_allocator(arena))
+	if err != .None || len(cwd) == 0 do return "."
+	return cwd
+}
+
+env_get_value :: proc(arena: ^memory.Arena, envp: [^][^]u8, name: string) -> (value: string, ok: bool) {
+	#if target.OS == .Windows {
+		_ = envp
+		return checker.sys_get_env(arena, name)
+	} else {
+		_ = arena
+		if envp == nil do return "", false
+		ei := 0
+		for envp[ei] != nil {
+			entry := cstr_to_string(envp[ei])
+			if len(entry) > len(name) && strings.has_prefix(entry, name) && entry[len(name)] == '=' {
+				return entry[len(name) + 1:], true
+			}
+			ei += 1
+		}
+		return "", false
+	}
+}
+
+env_has_nonempty :: proc(arena: ^memory.Arena, envp: [^][^]u8, name: string) -> bool {
+	val, ok := env_get_value(arena, envp, name)
+	return ok && len(val) > 0 && val != "0"
+}
+
+env_is_set :: proc(arena: ^memory.Arena, envp: [^][^]u8, name: string) -> bool {
+	val, ok := env_get_value(arena, envp, name)
+	return ok && len(val) > 0
+}
+
+resolve_color_stream :: proc(arena: ^memory.Arena, envp: [^][^]u8, mode: Color_Mode, is_stderr: bool) -> bool {
+	if mode == .Always do return true
+	if mode == .Never do return false
+	if env_is_set(arena, envp, "NO_COLOR") do return false
+	if env_has_nonempty(arena, envp, "FORCE_COLOR") || env_has_nonempty(arena, envp, "CLICOLOR_FORCE") do return true
+	if is_stderr do return checker.stderr_is_terminal()
+	return checker.stdout_is_terminal()
+}
+
+write_styled :: proc(fd: uintptr, use_color: bool, ansi: string, text: string) {
+	if use_color do checker.sys_write_fd(fd, ansi)
+	checker.sys_write_fd(fd, text)
+	if use_color do checker.sys_write_fd(fd, ANSI_RESET)
+}
+
+write_error_prefix :: proc(fd: uintptr) {
+	write_styled(fd, g_color_errors, ANSI_ERROR, "error:")
+	checker.sys_write_fd(fd, " ")
+}
+
+write_fail_prefix :: proc(fd: uintptr) {
+	write_styled(fd, g_color_errors, ANSI_ERROR, "FAIL")
+	checker.sys_write_fd(fd, " ")
+}
+
+parse_thread_count_arg :: proc(text: string) -> (value: int, ok: bool) {
+	bytes := transmute([]u8)text
+	if len(bytes) == 0 do return 0, false
+	acc := 0
+	for ch in bytes {
+		if ch < '0' || ch > '9' do return 0, false
+		acc = acc * 10 + int(ch - '0')
+		if acc > 1024 do acc = 1024
+	}
+	return acc, true
+}
+
+resolve_formula_library_path :: proc(arena: ^memory.Arena, envp: [^][^]u8) -> string {
+	// 1. Honor explicit `FORMULA_ROOT=<dir>` environment variable.
+	if root, ok := env_get_value(arena, envp, "FORMULA_ROOT"); ok && len(root) > 0 {
+		cand := checker.path_join(arena, root, "library")
+		if os.is_dir(cand) do return cand
+	}
+	// 2. Probe relative to executable path: portable archive, Nix/FHS, parent, and in-repo build dir.
+	if exe, err := os.executable_path(memory.arena_allocator(arena)); err == .None && len(exe) > 0 {
+		eb := transmute([]u8)exe
+		cuts: [4]int
+		found := 0
+		for i := len(eb) - 1; i >= 0 && found < 4; i -= 1 {
+			if checker.path_is_sep(eb[i]) {
+				cuts[found] = i
+				found += 1
+			}
+		}
+		if found >= 1 {
+			c0 := checker.path_join(arena, exe[:cuts[0]], "library")
+			if os.is_dir(c0) do return c0
+		}
+		if found >= 2 {
+			c1 := checker.path_join(arena, exe[:cuts[1]], "share/formula/library")
+			if os.is_dir(c1) do return c1
+			c2 := checker.path_join(arena, exe[:cuts[1]], "library")
+			if os.is_dir(c2) do return c2
+		}
+		if found >= 3 {
+			c3 := checker.path_join(arena, exe[:cuts[2]], "library")
+			if os.is_dir(c3) do return c3
+		}
+		if found >= 4 {
+			c4 := checker.path_join(arena, exe[:cuts[3]], "library")
+			if os.is_dir(c4) do return c4
+		}
+	}
+	return "library"
+}
+
+// Splits a Windows UTF-8 command line into argv slices following Win32 quoting rules.
+win_parse_command_line :: proc(arena: ^memory.Arena, command_line: string) -> []string {
+	bytes := transmute([]u8)command_line
+	cap := 256
+	raw, aok := memory.arena_allocate_bytes(arena, cap * size_of(string), align_of(string))
+	if !aok do return nil
+	args := ([^]string)(raw_data(raw))[:cap]
+	count := 0
+	cursor := 0
+	for count < cap {
+		for cursor < len(bytes) && (bytes[cursor] == ' ' || bytes[cursor] == '\t') {
+			cursor += 1
+		}
+		if cursor >= len(bytes) do break
+		b := strings.builder_make(0, memory.arena_allocator(arena))
+		in_quotes := false
+		for cursor < len(bytes) {
+			ch := bytes[cursor]
+			if !in_quotes && (ch == ' ' || ch == '\t') do break
+			if ch == '\\' {
+				slashes := 0
+				for cursor < len(bytes) && bytes[cursor] == '\\' {
+					slashes += 1
+					cursor += 1
+				}
+				if cursor < len(bytes) && bytes[cursor] == '"' {
+					for _ in 0 ..< slashes / 2 do _ = strings.builder_write_byte(&b, '\\')
+					if (slashes & 1) == 1 {
+						_ = strings.builder_write_byte(&b, '"')
+					} else {
+						in_quotes = !in_quotes
+					}
+					cursor += 1
+				} else {
+					for _ in 0 ..< slashes do _ = strings.builder_write_byte(&b, '\\')
+				}
+			} else if ch == '"' {
+				if in_quotes && cursor + 1 < len(bytes) && bytes[cursor + 1] == '"' {
+					_ = strings.builder_write_byte(&b, '"')
+					cursor += 2
+				} else {
+					in_quotes = !in_quotes
+					cursor += 1
+				}
+			} else {
+				_ = strings.builder_write_byte(&b, ch)
+				cursor += 1
+			}
+		}
+		args[count] = strings.to_string(&b)
+		count += 1
+	}
+	return args[:count]
+}
+
+usage_row :: proc(fd: uintptr, use_color: bool, name: string, args: string, width: int, description: string) {
+	checker.sys_write_fd(fd, "  ")
+	write_styled(fd, use_color, ANSI_COMMAND, name)
+	col := len(name)
+	if len(args) > 0 {
+		checker.sys_write_fd(fd, " ")
+		write_styled(fd, use_color, ANSI_MUTED, args)
+		col += 1 + len(args)
+	}
+	pad := width - col if col < width else 2
+	for _ in 0 ..< pad {
+		checker.sys_write_fd(fd, " ")
+	}
+	checker.sys_write_fd(fd, description)
+	checker.sys_write_fd(fd, "\n")
+}
+
+print_usage :: proc(fd: uintptr) {
+	use_color := g_color_errors if fd == STDERR_FD else g_color_stdout
+	write_styled(fd, use_color, ANSI_ACCENT, "formula")
+	write_styled(fd, use_color, ANSI_MUTED, " " + FORMULA_VERSION + "  -  ")
+	checker.sys_write_fd(fd, "low-level systems language and compiler\n\n")
+
+	write_styled(fd, use_color, ANSI_HEADING, "Usage\n")
+	checker.sys_write_fd(fd, "  ")
+	write_styled(fd, use_color, ANSI_COMMAND, "formula")
+	checker.sys_write_fd(fd, " ")
+	write_styled(fd, use_color, ANSI_MUTED, "[options]")
+	checker.sys_write_fd(fd, " ")
+	write_styled(fd, use_color, ANSI_HEADING, "<command>")
+	checker.sys_write_fd(fd, " ")
+	write_styled(fd, use_color, ANSI_MUTED, "[arguments]")
+	checker.sys_write_fd(fd, "\n\n")
+
+	write_styled(fd, use_color, ANSI_HEADING, "Commands\n")
+	usage_row(fd, use_color, "build",   "<root>",               34, "Compile a program or object file")
+	usage_row(fd, use_color, "check",   "<root>",               34, "Type-check without code generation")
+	usage_row(fd, use_color, "run",     "<file> [proc] [args]", 34, "Compile and run a procedure")
+	usage_row(fd, use_color, "test",    "<folder|file>",        34, "Run test files")
+	usage_row(fd, use_color, "code",    "<root>",               34, "Print machine code bytes")
+	usage_row(fd, use_color, "ir",      "<file> [proc]",        34, "Print SSA intermediate representation")
+	usage_row(fd, use_color, "measure", "<file>",               34, "Measure phase timings and lines per second")
+	usage_row(fd, use_color, "docs",    "[--private] <target>", 34, "Emit JSON documentation facts")
+	usage_row(fd, use_color, "tokens",  "<file>",               34, "Emit JSON lexer token spans")
+	usage_row(fd, use_color, "version", "",                     34, "Show compiler version")
+	usage_row(fd, use_color, "help",    "",                     34, "Show this help message")
+	checker.sys_write_fd(fd, "\n")
+
+	write_styled(fd, use_color, ANSI_HEADING, "Options")
+	write_styled(fd, use_color, ANSI_MUTED, "  (before the command, or after build)\n")
+	usage_row(fd, use_color, "--release, -O2", "",                  34, "Enable release optimizations")
+	usage_row(fd, use_color, "--cpu",          "<baseline|x86-64-v3|native>", 34, "Target CPU ISA level (default: baseline)")
+	usage_row(fd, use_color, "--no-simd",      "",                  34, "Disable implicit SIMD codegen")
+	usage_row(fd, use_color, "--impure",       "",                  34, "Allow native host #run execution")
+	usage_row(fd, use_color, "--emit-obj",     "",                  34, "Emit a relocatable object file")
+	usage_row(fd, use_color, "--cache",        "",                  34, "Enable content-hashed build cache")
+	usage_row(fd, use_color, "--no-cache",     "",                  34, "Disable content-hashed build cache")
+	usage_row(fd, use_color, "--cache-verify", "",                  34, "Rebuild and verify exact cache equality")
+	usage_row(fd, use_color, "--out, -o",      "<path>",            34, "Output path for build")
+	usage_row(fd, use_color, "--target",       "<os>",              34, "Target OS: linux, windows, or modus")
+	usage_row(fd, use_color, "--threads",      "<N>",               34, "Worker threads (0: auto-detect CPUs)")
+	usage_row(fd, use_color, "--color",        "<auto|always|never>", 34, "Control ANSI color output")
+	usage_row(fd, use_color, "--private",      "",                  34, "Include private declarations in docs")
+	usage_row(fd, use_color, "--collection",   "<name>=<folder>",   34, "Map an import collection to a folder")
+	usage_row(fd, use_color, "--define, -D",   "<NAME>=<value>",    34, "Set a compile-time #config value")
+	checker.sys_write_fd(fd, "\n")
+
+	write_styled(fd, use_color, ANSI_HEADING, "Examples\n")
+	checker.sys_write_fd(fd, "  ")
+	write_styled(fd, use_color, ANSI_MUTED, "formula build examples/hello/hello.fm -o build/hello\n")
+	checker.sys_write_fd(fd, "  ")
+	write_styled(fd, use_color, ANSI_MUTED, "formula run examples/hello/hello.fm\n")
+	checker.sys_write_fd(fd, "  ")
+	write_styled(fd, use_color, ANSI_MUTED, "formula test tests/arithmetic.fm\n")
+}
+
+#if target.OS == .Windows {
+	main :: proc() -> int {
+		arena_size := int(2) * 1024 * 1024 * 1024
+		slab, ok := sys_alloc_arena_slab(arena_size)
+		if !ok {
+			arena_size = int(1024) * 1024 * 1024
+			slab, ok = sys_alloc_arena_slab(arena_size)
+		}
+		if !ok {
+			arena_size = int(512) * 1024 * 1024
+			slab, ok = sys_alloc_arena_slab(arena_size)
+		}
+		if !ok {
+			arena_size = int(256) * 1024 * 1024
+			slab, ok = sys_alloc_arena_slab(arena_size)
+		}
+		if !ok {
+			checker.sys_write_fd(STDERR_FD, "error: failed to allocate compiler arena\n")
+			return 1
+		}
+		arena := memory.arena_make_zeroed(slab)
+		cmd_utf8, dec_ok := checker.win_utf16_to_utf8(&arena, windows.GetCommandLineW())
+		if !dec_ok {
+			checker.sys_write_fd(STDERR_FD, "error: failed to decode command line\n")
+			return 1
+		}
+		args := win_parse_command_line(&arena, cmd_utf8)
+		return driver_run(args, nil, &arena)
+	}
+} else {
+	main :: proc(argument_count: int, argument_values: [^][^]u8) -> int {
+		envp := ([^][^]u8)(uintptr(argument_values) + uintptr(argument_count + 1) * 8)
+		args_buf: [256]string
+		argc := argument_count
+		if argc > len(args_buf) do argc = len(args_buf)
+		for i in 0 ..< argc {
+			args_buf[i] = cstr_to_string(argument_values[i])
+		}
+		return driver_run(args_buf[:argc], envp, nil)
+	}
+}
+
+driver_run :: proc(args: []string, envp: [^][^]u8, pre_arena: ^memory.Arena) -> int {
+	argument_count := len(args)
+
+	release_mode := false
+	no_simd := false
+	cpu_target := Cpu_Target.Baseline
+	impure_mode := false
+	emit_obj := false
+	build_test_mode := false
+	include_private := false
+	cache_force_on := false
+	cache_force_off := false
+	cache_verify := false
+	requested_threads := 0
+	color_mode := Color_Mode.Auto
+	output_path := "a.out"
+	output_explicit := false
+	target_os := default_target_os()
+
+	env_scratch: [4096]u8
+	env_arena := memory.arena_make(env_scratch[:])
+	color_arena := pre_arena if pre_arena != nil else &env_arena
+	// Initialize terminal color detection before flag parsing so flag errors and bare usage stay colored.
+	g_color_stdout = resolve_color_stream(color_arena, envp, color_mode, false)
+	g_color_errors = resolve_color_stream(color_arena, envp, color_mode, true)
+
+	collections: [32]Cli_Pair
+	collection_count := 0
+	defines: [64]Cli_Pair
+	define_count := 0
+	positionals: [64]string
+	positional_count := 0
+
+	command := ""
+	index := 1
+	passthrough := false
+	for index < argument_count {
+		arg := args[index]
+		if passthrough {
+			if positional_count < len(positionals) {
+				positionals[positional_count] = arg
+				positional_count += 1
+			}
+			index += 1
+			continue
+		}
+		if arg == "--" {
+			passthrough = true
+			index += 1
+			continue
+		}
+		if arg == "--release" || arg == "-O2" {
+			release_mode = true
+			index += 1
+		} else if arg == "--no-simd" {
+			no_simd = true
+			index += 1
+		} else if arg == "--cpu" && index + 1 < argument_count {
+			cname := args[index + 1]
+			if cname == "baseline" do cpu_target = .Baseline
+			else if cname == "x86-64-v3" do cpu_target = .X86_64_V3
+			else if cname == "native" do cpu_target = .Native
+			else {
+				write_error_prefix(STDERR_FD)
+				checker.sys_write_fd(STDERR_FD, "invalid --cpu value: ")
+				checker.sys_write_fd(STDERR_FD, cname)
+				checker.sys_write_fd(STDERR_FD, "\n")
+				return 2
+			}
+			index += 2
+		} else if strings.has_prefix(arg, "--cpu=") {
+			cname := arg[6:]
+			if cname == "baseline" do cpu_target = .Baseline
+			else if cname == "x86-64-v3" do cpu_target = .X86_64_V3
+			else if cname == "native" do cpu_target = .Native
+			else {
+				write_error_prefix(STDERR_FD)
+				checker.sys_write_fd(STDERR_FD, "invalid --cpu value: ")
+				checker.sys_write_fd(STDERR_FD, cname)
+				checker.sys_write_fd(STDERR_FD, "\n")
+				return 2
+			}
+			index += 1
+		} else if arg == "--impure" {
+			impure_mode = true
+			index += 1
+		} else if arg == "--emit-obj" {
+			emit_obj = true
+			index += 1
+		} else if arg == "--cache" {
+			cache_force_on = true
+			cache_force_off = false
+			index += 1
+		} else if arg == "--no-cache" {
+			cache_force_off = true
+			cache_force_on = false
+			index += 1
+		} else if arg == "--cache-verify" {
+			cache_verify = true
+			cache_force_on = true
+			cache_force_off = false
+			index += 1
+		} else if arg == "--color" && index + 1 < argument_count {
+			cm := args[index + 1]
+			if cm == "auto" do color_mode = .Auto
+			else if cm == "always" do color_mode = .Always
+			else if cm == "never" do color_mode = .Never
+			else {
+				write_error_prefix(STDERR_FD)
+				checker.sys_write_fd(STDERR_FD, "invalid --color value: ")
+				checker.sys_write_fd(STDERR_FD, cm)
+				checker.sys_write_fd(STDERR_FD, "\n")
+				return 2
+			}
+			index += 2
+		} else if strings.has_prefix(arg, "--color=") {
+			cm := arg[8:]
+			if cm == "auto" do color_mode = .Auto
+			else if cm == "always" do color_mode = .Always
+			else if cm == "never" do color_mode = .Never
+			else {
+				write_error_prefix(STDERR_FD)
+				checker.sys_write_fd(STDERR_FD, "invalid --color value: ")
+				checker.sys_write_fd(STDERR_FD, cm)
+				checker.sys_write_fd(STDERR_FD, "\n")
+				return 2
+			}
+			index += 1
+		} else if arg == "--threads" && index + 1 < argument_count {
+			nval, nok := parse_thread_count_arg(args[index + 1])
+			if !nok {
+				write_error_prefix(STDERR_FD)
+				checker.sys_write_fd(STDERR_FD, "invalid --threads value: ")
+				checker.sys_write_fd(STDERR_FD, args[index + 1])
+				checker.sys_write_fd(STDERR_FD, "\n")
+				return 2
+			}
+			requested_threads = nval
+			index += 2
+		} else if strings.has_prefix(arg, "--threads=") {
+			nstr := arg[10:]
+			nval, nok := parse_thread_count_arg(nstr)
+			if !nok {
+				write_error_prefix(STDERR_FD)
+				checker.sys_write_fd(STDERR_FD, "invalid --threads value: ")
+				checker.sys_write_fd(STDERR_FD, nstr)
+				checker.sys_write_fd(STDERR_FD, "\n")
+				return 2
+			}
+			requested_threads = nval
+			index += 1
+		} else if arg == "--test" {
+			build_test_mode = true
+			index += 1
+		} else if arg == "--private" {
+			include_private = true
+			index += 1
+		} else if (arg == "-o" || arg == "--out") && index + 1 < argument_count {
+			output_path = args[index + 1]
+			output_explicit = true
+			index += 2
+		} else if strings.has_prefix(arg, "--out=") {
+			output_path = arg[6:]
+			output_explicit = true
+			index += 1
+		} else if arg == "--target" && index + 1 < argument_count {
+			tname := args[index + 1]
+			if tname == "linux" do target_os = .Linux
+			else if tname == "windows" do target_os = .Windows
+			else if tname == "modus" do target_os = .Modus
+			else {
+				write_error_prefix(STDERR_FD)
+				checker.sys_write_fd(STDERR_FD, "unsupported target: ")
+				checker.sys_write_fd(STDERR_FD, tname)
+				checker.sys_write_fd(STDERR_FD, "\n")
+				return 2
+			}
+			index += 2
+		} else if strings.has_prefix(arg, "--target=") {
+			tname := arg[9:]
+			if tname == "linux" do target_os = .Linux
+			else if tname == "windows" do target_os = .Windows
+			else if tname == "modus" do target_os = .Modus
+			else {
+				write_error_prefix(STDERR_FD)
+				checker.sys_write_fd(STDERR_FD, "unsupported target: ")
+				checker.sys_write_fd(STDERR_FD, tname)
+				checker.sys_write_fd(STDERR_FD, "\n")
+				return 2
+			}
+			index += 1
+		} else if arg == "--collection" && index + 1 < argument_count {
+			spec := args[index + 1]
+			cname, cpath, found := strings.cut_byte(spec, '=')
+			if !found || len(cname) == 0 || len(cpath) == 0 {
+				write_error_prefix(STDERR_FD)
+				checker.sys_write_fd(STDERR_FD, "--collection requires name=path\n")
+				return 2
+			}
+			if collection_count < len(collections) {
+				collections[collection_count] = Cli_Pair{name = cname, value = cpath}
+				collection_count += 1
+			}
+			index += 2
+		} else if strings.has_prefix(arg, "--collection=") {
+			spec := arg[13:]
+			cname, cpath, found := strings.cut_byte(spec, '=')
+			if !found || len(cname) == 0 || len(cpath) == 0 {
+				write_error_prefix(STDERR_FD)
+				checker.sys_write_fd(STDERR_FD, "--collection requires name=path\n")
+				return 2
+			}
+			if collection_count < len(collections) {
+				collections[collection_count] = Cli_Pair{name = cname, value = cpath}
+				collection_count += 1
+			}
+			index += 1
+		} else if (arg == "--define" || arg == "-D") && index + 1 < argument_count {
+			spec := args[index + 1]
+			dname, dval, found := strings.cut_byte(spec, '=')
+			if !found {
+				dname = spec
+				dval = "true"
+			}
+			if define_count < len(defines) {
+				defines[define_count] = Cli_Pair{name = dname, value = dval}
+				define_count += 1
+			}
+			index += 2
+		} else if strings.has_prefix(arg, "--define=") {
+			spec := arg[9:]
+			dname, dval, found := strings.cut_byte(spec, '=')
+			if !found {
+				dname = spec
+				dval = "true"
+			}
+			if define_count < len(defines) {
+				defines[define_count] = Cli_Pair{name = dname, value = dval}
+				define_count += 1
+			}
+			index += 1
+		} else if strings.has_prefix(arg, "-D") && len(arg) > 2 {
+			spec := arg[2:]
+			dname, dval, found := strings.cut_byte(spec, '=')
+			if !found {
+				dname = spec
+				dval = "true"
+			}
+			if define_count < len(defines) {
+				defines[define_count] = Cli_Pair{name = dname, value = dval}
+				define_count += 1
+			}
+			index += 1
+		} else if len(command) == 0 {
+			command = arg
+			index += 1
+		} else {
+			if positional_count < len(positionals) {
+				positionals[positional_count] = arg
+				positional_count += 1
+			}
+			index += 1
+		}
+	}
+
+	g_color_stdout = resolve_color_stream(color_arena, envp, color_mode, false)
+	g_color_errors = resolve_color_stream(color_arena, envp, color_mode, true)
+	cpu_x86_64_v3 := false
+	if !no_simd {
+		if cpu_target == .X86_64_V3 {
+			cpu_x86_64_v3 = true
+		} else if cpu_target == .Native {
+			cpu_x86_64_v3 = detect_host_x86_64_v3()
+		}
+	}
+	g_cpu_x86_64_v3 = cpu_x86_64_v3
+
+	if len(command) == 0 {
+		print_usage(STDERR_FD)
+		return 2
+	}
+	if command == "--help" || command == "-h" || command == "help" {
+		print_usage(STDOUT_FD)
+		return 0
+	}
+	if command == "version" || command == "--version" || command == "-V" {
+		write_styled(STDOUT_FD, g_color_stdout, ANSI_ACCENT, "formula")
+		checker.sys_write_fd(STDOUT_FD, " " + FORMULA_VERSION + "\n")
+		return 0
+	}
+	if command != "build" && command != "check" && command != "code" && command != "run" && command != "test" && command != "tokens" && command != "docs" && command != "measure" && command != "ir" {
+		write_error_prefix(STDERR_FD)
+		checker.sys_write_fd(STDERR_FD, "unknown command: ")
+		checker.sys_write_fd(STDERR_FD, command)
+		checker.sys_write_fd(STDERR_FD, "\n")
+		print_usage(STDERR_FD)
+		return 2
+	}
+	if positional_count == 0 {
+		write_error_prefix(STDERR_FD)
+		checker.sys_write_fd(STDERR_FD, "missing root source path\n")
+		return 2
+	}
+	root_path := positionals[0]
+
+	local_arena: memory.Arena
+	arena := pre_arena
+	if arena == nil {
+		// Reserve 4 GiB virtual arena via anonymous private mmap (demand-paged on Linux).
+		arena_size := int(4) * 1024 * 1024 * 1024
+		slab, ok := sys_alloc_arena_slab(arena_size)
+		if !ok {
+			write_error_prefix(STDERR_FD)
+			checker.sys_write_fd(STDERR_FD, "failed to allocate compiler arena\n")
+			return 1
+		}
+		#if target.OS == .Linux {
+			_ = intrinsics.syscall(linux.SYS_MADVISE, uintptr(raw_data(slab)), uintptr(len(slab)), uintptr(u32(linux.MADV_HUGEPAGE)))
+		}
+		local_arena = memory.arena_make_zeroed(slab)
+		arena = &local_arena
+	}
+	g_default_formula_library = resolve_formula_library_path(arena, envp)
+	if requested_threads <= 0 {
+		g_thread_count = checker.default_thread_count()
+	} else if u32(requested_threads) > checker.MAX_COMPILER_THREADS {
+		g_thread_count = checker.MAX_COMPILER_THREADS
+	} else {
+		g_thread_count = u32(requested_threads)
+	}
+
+	if command == "tokens" {
+		return command_tokens(arena, root_path)
+	}
+	if command == "docs" {
+		return command_docs(arena, root_path, include_private, collections[:collection_count], defines[:define_count])
+	}
+	if command == "measure" {
+		return command_measure(arena, root_path, collections[:collection_count], defines[:define_count], release_mode, no_simd, emit_obj, target_os)
+	}
+	if command == "ir" {
+		proc_filter := positionals[1] if positional_count >= 2 else ""
+		return command_ir(arena, root_path, proc_filter, collections[:collection_count], defines[:define_count], release_mode)
+	}
+	if command == "code" {
+		return command_code(arena, root_path, collections[:collection_count], defines[:define_count], release_mode, no_simd)
+	}
+	if command == "test" {
+		return command_test(arena, root_path, collections[:], collection_count, defines[:define_count], release_mode, no_simd, envp)
+	}
+	if command == "run" {
+		return command_run(arena, positionals[:positional_count], passthrough, collections[:collection_count], defines[:define_count], release_mode, no_simd, envp)
+	}
+
+	opts := Build_Options{
+		root_path       = root_path,
+		output_path     = output_path,
+		output_explicit = output_explicit,
+		target_os       = target_os,
+		release_mode    = release_mode,
+		no_simd         = no_simd,
+		cpu_x86_64_v3   = cpu_x86_64_v3,
+		impure_mode     = impure_mode,
+		emit_obj        = emit_obj,
+		build_test_mode = build_test_mode,
+		cache_force_on  = cache_force_on,
+		cache_force_off = cache_force_off,
+		cache_verify    = cache_verify,
+		collections     = collections[:collection_count],
+		defines         = defines[:define_count],
+	}
+	return command_build_or_check(arena, command, &opts, defines[:], define_count, envp)
+}

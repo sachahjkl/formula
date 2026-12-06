@@ -1,0 +1,280 @@
+#module ir
+
+// Rotation folding, dominator-tree global value numbering (GVN),
+// and x86-64 SIB address folding.
+
+#import "std:memory"
+
+opt_rotations_fold :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
+	has_shift := false
+	for v in u32(0) ..< function.value_count {
+		op := function.ops[v]
+		if op == .Shift_Left || op == .Shift_Right {
+			has_shift = true
+			break
+		}
+	}
+	if !has_shift do return false
+	changed := false
+	for blk in u32(0) ..< function.block_count {
+		list := &function.block_instructions[blk]
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			op := function.ops[v]
+			if op != .Bit_Or && op != .Bit_Xor do continue
+			kind := function.types[v]
+			if kind != .Unsigned_32 && kind != .Integer_64 do continue
+			width := ir_type_bits(kind)
+			a := ir_operand(function, function.operand_a[v])
+			b := ir_operand(function, function.operand_b[v])
+			if a >= function.value_count || b >= function.value_count do continue
+			aop := function.ops[a]
+			bop := function.ops[b]
+			shr := NO_VALUE
+			shl := NO_VALUE
+			if aop == .Shift_Right && bop == .Shift_Left {
+				shr = a
+				shl = b
+			} else if aop == .Shift_Left && bop == .Shift_Right {
+				shl = a
+				shr = b
+			} else {
+				continue
+			}
+			// Right shift must be logical (not arithmetic).
+			if (function.flags[shr] & FLAG_SIGNED) != 0 do continue
+			if function.operand_c[shr] != width || function.operand_c[shl] != width do continue
+			x_r := ir_operand(function, function.operand_a[shr])
+			x_l := ir_operand(function, function.operand_a[shl])
+			if x_r != x_l do continue
+			c_r := ir_operand(function, function.operand_b[shr])
+			c_l := ir_operand(function, function.operand_b[shl])
+			if !ir_is_constant(function, c_r) || !ir_is_constant(function, c_l) do continue
+			r_amt := function.constants[c_r]
+			l_amt := function.constants[c_l]
+			if r_amt <= 0 || r_amt >= i64(width) || r_amt + l_amt != i64(width) do continue
+
+			function.ops[v] = .Rotate
+			function.operand_a[v] = x_r
+			function.operand_b[v] = c_r
+			function.operand_c[v] = width
+			function.flags[v] = 0
+			changed = true
+		}
+	}
+	return changed
+}
+
+// ============================================================================
+// 5. Dominator Global Value Numbering (GVN)
+// ============================================================================
+
+GVN_BUCKETS :: 2048
+
+Gvn_Entry :: struct {
+	hash:  u64,
+	value: u32,
+	block: u32,
+	used:  bool,
+}
+
+gvn_hash_inst :: proc(function: ^Ir_Function, v: u32) -> (hash: u64, ok: bool) #no_bounds_check {
+	op := function.ops[v]
+	if op == .Nop || op == .Phi || op == .Constant || op == .Slot || op == .Load || op == .Vector_Load || ir_has_effect(function, v) {
+		return 0, false
+	}
+	h := u64(op) * 1099511628211 + u64(function.types[v]) * 16777619 + u64(function.flags[v]) * 31
+	a := function.operand_a[v]
+	b := function.operand_b[v]
+	c := function.operand_c[v]
+	info := ir_op_info(op)
+	if info.field_a == .Value && a != NO_VALUE do a = ir_operand(function, a)
+	if info.field_b == .Value && b != NO_VALUE do b = ir_operand(function, b)
+	if info.field_c == .Value && c != NO_VALUE do c = ir_operand(function, c)
+	if (info.flags & IR_OP_COMMUTATIVE) != 0 && a > b {
+		tmp := a; a = b; b = tmp
+	}
+	h = (h ~ u64(a)) * 1099511628211
+	h = (h ~ u64(b)) * 1099511628211
+	h = (h ~ u64(c)) * 1099511628211
+	return h, true
+}
+
+gvn_inst_equal :: proc(function: ^Ir_Function, x: u32, y: u32) -> bool #no_bounds_check {
+	if function.ops[x] != function.ops[y] || function.types[x] != function.types[y] || function.flags[x] != function.flags[y] {
+		return false
+	}
+	info := ir_op_info(function.ops[x])
+	xa := ir_operand(function, function.operand_a[x]) if info.field_a == .Value else function.operand_a[x]
+	xb := ir_operand(function, function.operand_b[x]) if info.field_b == .Value else function.operand_b[x]
+	xc := ir_operand(function, function.operand_c[x]) if info.field_c == .Value else function.operand_c[x]
+	ya := ir_operand(function, function.operand_a[y]) if info.field_a == .Value else function.operand_a[y]
+	yb := ir_operand(function, function.operand_b[y]) if info.field_b == .Value else function.operand_b[y]
+	yc := ir_operand(function, function.operand_c[y]) if info.field_c == .Value else function.operand_c[y]
+	if (info.flags & IR_OP_COMMUTATIVE) != 0 {
+		if xa > xb { t := xa; xa = xb; xb = t }
+		if ya > yb { t := ya; ya = yb; yb = t }
+	}
+	return xa == ya && xb == yb && xc == yc
+}
+
+opt_values_number :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg) -> bool #no_bounds_check {
+	if function.value_count < 4 do return false
+	buckets := u32(64)
+	for buckets < GVN_BUCKETS && buckets < function.value_count * 4 {
+		buckets *= 2
+	}
+	mask := u64(buckets - 1)
+	gvn_mark := memory.arena_mark(function.arena)
+	defer memory.arena_reset(function.arena, gvn_mark)
+	raw_tbl, ok := memory.arena_allocate_bytes(function.arena, int(buckets) * size_of(Gvn_Entry), align_of(Gvn_Entry))
+	if !ok do return false
+	table := ([^]Gvn_Entry)(raw_data(raw_tbl))
+	changed := false
+
+	for r in u32(0) ..< cfg.reachable_count {
+		blk := cfg.order[r]
+		list := &function.block_instructions[blk]
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			h, hok := gvn_hash_inst(function, v)
+			if !hok do continue
+			slot := u32(h & mask)
+			found := NO_VALUE
+			insert_at := NO_VALUE
+			for probe in u32(0) ..< 16 {
+				idx := (slot + probe) & u32(mask)
+				e := &table[idx]
+				if !e.used {
+					if insert_at == NO_VALUE do insert_at = idx
+					break
+				}
+				if e.hash == h && ir_cfg_dominates(cfg, e.block, blk) && gvn_inst_equal(function, e.value, v) {
+					found = e.value
+					break
+				}
+				if insert_at == NO_VALUE && !ir_cfg_dominates(cfg, e.block, blk) {
+					insert_at = idx
+				}
+			}
+			if found != NO_VALUE {
+				ir_replace_with(function, v, found)
+				changed = true
+			} else if insert_at != NO_VALUE {
+				table[insert_at] = Gvn_Entry{hash = h, value = v, block = blk, used = true}
+			}
+		}
+	}
+	if changed do ir_resolve_operands(function)
+	return changed
+}
+
+// ============================================================================
+// 6. Address & SIB Folding (`[base + index * scale + disp]`)
+// ============================================================================
+
+opt_addresses_fold :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
+	changed := false
+	for blk in u32(0) ..< function.block_count {
+		list := &function.block_instructions[blk]
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			op := function.ops[v]
+			if op != .Load && op != .Store && op != .Vector_Load && op != .Vector_Store do continue
+
+			// Fold constant additions into displacement and scaled indices into SIB `(c, scale)`.
+			for _ in 0 ..< 4 {
+				base := ir_operand(function, function.operand_a[v])
+				if base >= function.value_count || function.ops[base] != .Add do break
+				a := ir_operand(function, function.operand_a[base])
+				b := ir_operand(function, function.operand_b[base])
+				if ir_is_constant(function, b) {
+					new_disp := function.constants[v] + function.constants[b]
+					if new_disp >= -0x40000000 && new_disp <= 0x40000000 {
+						function.operand_a[v] = a
+						function.constants[v] = new_disp
+						changed = true
+						continue
+					}
+				}
+				// Fold `[base + index * scale]` when no index is folded yet.
+				if function.operand_c[v] == NO_VALUE {
+					idx := NO_VALUE
+					scale := u8(0)
+					new_base := NO_VALUE
+					// Check `b` as `idx << shift` (shift 1..3) or `a` as `idx << shift`.
+					if b < function.value_count && function.ops[b] == .Shift_Left && ir_is_constant(function, ir_operand(function, function.operand_b[b])) {
+						sh := function.constants[ir_operand(function, function.operand_b[b])]
+						if sh >= 1 && sh <= 3 {
+							idx = ir_operand(function, function.operand_a[b])
+							scale = u8(sh)
+							new_base = a
+						}
+					} else if a < function.value_count && function.ops[a] == .Shift_Left && ir_is_constant(function, ir_operand(function, function.operand_b[a])) {
+						sh := function.constants[ir_operand(function, function.operand_b[a])]
+						if sh >= 1 && sh <= 3 {
+							idx = ir_operand(function, function.operand_a[a])
+							scale = u8(sh)
+							new_base = b
+						}
+					}
+					if idx == NO_VALUE {
+						// Scale-1 `[Slot + byte_offset]` works for ALL widths (e.g. `stack[sp]` `Slot + (sp<<4)` in `expr_vm`!),
+						// and `[base + idx]` works for 1-byte loads/stores without extending base+idx live ranges across calls.
+						is_byte_op := ir_type_size(function.types[v]) == 1 || (op == .Store && ir_type_size(function.types[ir_operand(function, function.operand_b[v])]) == 1)
+						if a < function.value_count && !ir_is_constant(function, b) && (function.ops[a] == .Slot || (is_byte_op && (function.ops[a] == .Global_Address || function.ops[a] == .Load || function.ops[a] == .Parameter))) {
+							idx = b
+							scale = 0
+							new_base = a
+						} else if b < function.value_count && !ir_is_constant(function, a) && (function.ops[b] == .Slot || (is_byte_op && (function.ops[b] == .Global_Address || function.ops[b] == .Load || function.ops[b] == .Parameter))) {
+							idx = a
+							scale = 0
+							new_base = b
+						}
+					}
+					if idx != NO_VALUE && new_base != NO_VALUE {
+						// If `idx` itself is `x + const_c`, fold `const_c << scale` directly into displacement!
+						if idx < function.value_count && function.ops[idx] == .Add {
+							ia := ir_operand(function, function.operand_a[idx])
+							ib := ir_operand(function, function.operand_b[idx])
+							if ir_is_constant(function, ib) {
+								extra_disp := function.constants[ib] << scale
+								sum_disp := function.constants[v] + extra_disp
+								if sum_disp >= -0x40000000 && sum_disp <= 0x40000000 {
+									idx = ia
+									function.constants[v] = sum_disp
+								}
+							}
+						}
+						function.operand_a[v] = new_base
+						function.operand_c[v] = idx
+						function.flags[v] = (function.flags[v] & FLAG_VOLATILE) | (scale << ADDRESS_SCALE_SHIFT)
+						changed = true
+						continue
+					}
+				}
+				break
+			}
+
+			// Also fold `index = x + const` when index is already folded!
+			if function.operand_c[v] != NO_VALUE {
+				idx := ir_operand(function, function.operand_c[v])
+				scale := function.flags[v] >> ADDRESS_SCALE_SHIFT
+				if idx < function.value_count && function.ops[idx] == .Add {
+					ia := ir_operand(function, function.operand_a[idx])
+					ib := ir_operand(function, function.operand_b[idx])
+					if ir_is_constant(function, ib) {
+						extra_disp := function.constants[ib] << scale
+						sum_disp := function.constants[v] + extra_disp
+						if sum_disp >= -0x40000000 && sum_disp <= 0x40000000 {
+							function.operand_c[v] = ia
+							function.constants[v] = sum_disp
+							changed = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return changed
+}

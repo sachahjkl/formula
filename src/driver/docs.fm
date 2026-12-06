@@ -1,0 +1,970 @@
+#module driver
+
+// Documentation extractor (`formula docs [--private] <target>`) with Markdown
+// module doc block extraction (`/* ... */` and `//`), one-line summary generation,
+// and structured streaming JSON output.
+
+#import "std:memory"
+#import "std:strings"
+#import "../checker"
+
+// Structured streaming JSON writer mirroring `std:encoding/json`'s `Writer` API
+// over `strings.Builder` without polymorphic `std:io` dispatch so the zero-C
+// bootstrap seed (`fm2`) compiles `src/driver` directly.
+Json_Container :: enum u8 {
+	Object = 0,
+	Array  = 1,
+}
+
+Json_Writer :: struct {
+	builder:      ^strings.Builder,
+	depth:        int,
+	containers:   [64]Json_Container,
+	counts:       [64]int,
+	expect_value: bool,
+}
+
+jw_make :: proc(b: ^strings.Builder) -> Json_Writer {
+	return Json_Writer{builder = b}
+}
+
+jw_begin_value :: proc(w: ^Json_Writer) {
+	if w.depth <= 0 do return
+	top := w.depth - 1
+	if w.containers[top] == .Object {
+		w.expect_value = false
+		return
+	}
+	if w.counts[top] > 0 do _ = strings.builder_write_byte(w.builder, ',')
+	w.counts[top] += 1
+}
+
+jw_emit_escaped_string :: proc(w: ^Json_Writer, text: string) {
+	b := w.builder
+	_ = strings.builder_write_byte(b, '"')
+	bytes := transmute([]u8)text
+	hex := "0123456789abcdef"
+	for ch in bytes {
+		switch ch {
+		case '"':  _, _ = strings.builder_write_string(b, `\"`)
+		case '\\': _, _ = strings.builder_write_string(b, `\\`)
+		case 0x08: _, _ = strings.builder_write_string(b, `\b`)
+		case 0x0C: _, _ = strings.builder_write_string(b, `\f`)
+		case '\n': _, _ = strings.builder_write_string(b, `\n`)
+		case '\r': _, _ = strings.builder_write_string(b, `\r`)
+		case '\t': _, _ = strings.builder_write_string(b, `\t`)
+		case:
+			if ch < 0x20 {
+				_, _ = strings.builder_write_string(b, `\u00`)
+				_ = strings.builder_write_byte(b, hex[(ch >> 4) & 0xF])
+				_ = strings.builder_write_byte(b, hex[ch & 0xF])
+			} else {
+				_ = strings.builder_write_byte(b, ch)
+			}
+		}
+	}
+	_ = strings.builder_write_byte(b, '"')
+}
+
+jw_object_begin :: proc(w: ^Json_Writer) {
+	jw_begin_value(w)
+	_ = strings.builder_write_byte(w.builder, '{')
+	if w.depth < len(w.containers) {
+		w.containers[w.depth] = .Object
+		w.counts[w.depth] = 0
+		w.depth += 1
+	}
+}
+
+jw_object_end :: proc(w: ^Json_Writer) {
+	if w.depth > 0 do w.depth -= 1
+	_ = strings.builder_write_byte(w.builder, '}')
+}
+
+jw_array_begin :: proc(w: ^Json_Writer) {
+	jw_begin_value(w)
+	_ = strings.builder_write_byte(w.builder, '[')
+	if w.depth < len(w.containers) {
+		w.containers[w.depth] = .Array
+		w.counts[w.depth] = 0
+		w.depth += 1
+	}
+}
+
+jw_array_end :: proc(w: ^Json_Writer) {
+	if w.depth > 0 do w.depth -= 1
+	_ = strings.builder_write_byte(w.builder, ']')
+}
+
+jw_key :: proc(w: ^Json_Writer, key: string) {
+	if w.depth <= 0 do return
+	top := w.depth - 1
+	if w.counts[top] > 0 do _ = strings.builder_write_byte(w.builder, ',')
+	jw_emit_escaped_string(w, key)
+	_ = strings.builder_write_byte(w.builder, ':')
+	w.counts[top] += 1
+	w.expect_value = true
+}
+
+jw_string :: proc(w: ^Json_Writer, text: string) {
+	jw_begin_value(w)
+	jw_emit_escaped_string(w, text)
+}
+
+jw_bool :: proc(w: ^Json_Writer, value: bool) {
+	jw_begin_value(w)
+	_, _ = strings.builder_write_string(w.builder, "true" if value else "false")
+}
+
+jw_int :: proc(w: ^Json_Writer, value: i64) {
+	jw_begin_value(w)
+	_, _ = strings.builder_write_i64(w.builder, value)
+}
+
+jw_uint :: proc(w: ^Json_Writer, value: u64) {
+	jw_begin_value(w)
+	_, _ = strings.builder_write_u64(w.builder, value)
+}
+
+jw_kv_string :: proc(w: ^Json_Writer, key: string, value: string) {
+	jw_key(w, key)
+	jw_string(w, value)
+}
+
+jw_kv_bool :: proc(w: ^Json_Writer, key: string, value: bool) {
+	jw_key(w, key)
+	jw_bool(w, value)
+}
+
+jw_kv_int :: proc(w: ^Json_Writer, key: string, value: i64) {
+	jw_key(w, key)
+	jw_int(w, value)
+}
+
+is_primitive_type_name :: proc(name: string) -> bool {
+	return checker.primitive_type_lookup(name) != checker.TYPE_INVALID ||
+	       name == "Context" || name == "Source_Place" || name == "Allocator" || name == "Logger" || name == "Code"
+}
+
+is_ident_char :: proc(ch: u8) -> bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+}
+
+path_basename :: proc(path: string) -> string {
+	bytes := transmute([]u8)path
+	for i := len(bytes) - 1; i >= 0; i -= 1 {
+		if bytes[i] == '/' || bytes[i] == '\\' {
+			return path[i + 1:]
+		}
+	}
+	return path
+}
+
+// Extracts consecutive `//` doc comment lines immediately preceding `decl_offset` in `source`.
+extract_preceding_doc :: proc(arena: ^memory.Arena, source: string, decl_offset: u32) -> string {
+	bytes := transmute([]u8)source
+	pos := int(decl_offset)
+	for pos > 0 && bytes[pos - 1] != '\n' do pos -= 1
+	// Skip attribute lines `@(...)` or `@...` directly above the declaration.
+	for pos > 0 {
+		line_end := pos - 1
+		if line_end >= 0 && bytes[line_end] == '\r' do line_end -= 1
+		ls := line_end
+		for ls > 0 && bytes[ls - 1] != '\n' do ls -= 1
+		line := trim_ws(source[ls : line_end + 1])
+		if strings.has_prefix(line, "@") {
+			pos = ls
+			continue
+		}
+		break
+	}
+	lines: [64]string
+	lcount := 0
+	for pos > 0 && lcount < 64 {
+		line_end := pos - 1
+		if line_end < 0 do break
+		if bytes[line_end] == '\r' && line_end > 0 do line_end -= 1
+		ls := line_end
+		for ls > 0 && bytes[ls - 1] != '\n' do ls -= 1
+		line := trim_ws(source[ls : line_end + 1])
+		if !strings.has_prefix(line, "//") do break
+		content := line[2:]
+		if len(content) > 0 && content[0] == ' ' do content = content[1:]
+		lines[lcount] = content
+		lcount += 1
+		pos = ls
+	}
+	if lcount == 0 do return ""
+	b := strings.builder_make(0, memory.arena_allocator(arena))
+	for i := lcount - 1; i >= 0; i -= 1 {
+		if i < lcount - 1 do _ = strings.builder_write_byte(&b, '\n')
+		_, _ = strings.builder_write_string(&b, lines[i])
+	}
+	return strings.to_string(&b)
+}
+
+// Normalizes the body of a `/* ... */` module doc comment by stripping leading/trailing
+// blank lines and removing common leading indentation across non-empty lines.
+normalize_block_doc :: proc(arena: ^memory.Arena, raw_body: string) -> string {
+	bytes := transmute([]u8)raw_body
+	n := len(bytes)
+	max_lines :: 1024
+	lines_raw, ok := memory.arena_allocate_bytes(arena, max_lines * size_of(string), align_of(string))
+	if !ok do return trim_ws(raw_body)
+	lines := ([^]string)(raw_data(lines_raw))[:max_lines]
+	lcount := 0
+	pos := 0
+	for pos <= n && lcount < max_lines {
+		ls := pos
+		for pos < n && bytes[pos] != '\n' do pos += 1
+		le := pos
+		if le > ls && bytes[le - 1] == '\r' do le -= 1
+		lines[lcount] = raw_body[ls:le]
+		lcount += 1
+		if pos >= n do break
+		pos += 1
+	}
+
+	// Trim leading and trailing blank lines.
+	first := 0
+	for first < lcount && len(trim_ws(lines[first])) == 0 do first += 1
+	last := lcount
+	for last > first && len(trim_ws(lines[last - 1])) == 0 do last -= 1
+	if first >= last do return ""
+
+	// Compute common leading space/tab indentation across non-empty lines.
+	min_indent := 1_000_000
+	for i in first ..< last {
+		line := lines[i]
+		if len(trim_ws(line)) == 0 do continue
+		lb := transmute([]u8)line
+		indent := 0
+		for indent < len(lb) && (lb[indent] == ' ' || lb[indent] == '\t') do indent += 1
+		if indent < min_indent do min_indent = indent
+	}
+	if min_indent == 1_000_000 do min_indent = 0
+
+	b := strings.builder_make(0, memory.arena_allocator(arena))
+	for i in first ..< last {
+		if i > first do _ = strings.builder_write_byte(&b, '\n')
+		line := lines[i]
+		if len(trim_ws(line)) == 0 do continue
+		start := min_indent
+		if start > len(line) do start = len(line)
+		// Trim trailing whitespace on each line while preserving relative indentation.
+		end := len(line)
+		lb := transmute([]u8)line
+		for end > start && (lb[end - 1] == ' ' || lb[end - 1] == '\t' || lb[end - 1] == '\r') do end -= 1
+		_, _ = strings.builder_write_string(&b, line[start:end])
+	}
+	return strings.to_string(&b)
+}
+
+// Extracts module-level doc comment immediately following `#module <name>`.
+// Supports both `/* ... */` Markdown block comments (nested-aware, dedented)
+// and consecutive `//` line comments.
+extract_module_doc :: proc(arena: ^memory.Arena, source: string) -> string {
+	bytes := transmute([]u8)source
+	n := len(bytes)
+	pos := 0
+	found_module := false
+	for pos < n {
+		ls := pos
+		for pos < n && bytes[pos] != '\n' do pos += 1
+		line := trim_ws(source[ls:pos])
+		if pos < n && bytes[pos] == '\n' do pos += 1
+		if strings.has_prefix(line, "#module ") || strings.has_prefix(line, "#module\t") {
+			found_module = true
+			break
+		}
+	}
+	if !found_module do return ""
+
+	// Skip blank lines after `#module <name>`.
+	for pos < n {
+		ls := pos
+		for pos < n && bytes[pos] != '\n' do pos += 1
+		line := trim_ws(source[ls:pos])
+		if len(line) == 0 {
+			if pos < n && bytes[pos] == '\n' do pos += 1
+			continue
+		}
+		pos = ls
+		break
+	}
+	if pos >= n do return ""
+
+	// Skip leading horizontal whitespace on the first non-empty line.
+	cur := pos
+	for cur < n && (bytes[cur] == ' ' || bytes[cur] == '\t') do cur += 1
+
+	// Form 1: Markdown block comment `/* ... */`.
+	if cur + 1 < n && bytes[cur] == '/' && bytes[cur + 1] == '*' {
+		body_start := cur + 2
+		scan := body_start
+		depth := 1
+		for scan + 1 < n && depth > 0 {
+			if bytes[scan] == '/' && bytes[scan + 1] == '*' {
+				depth += 1
+				scan += 2
+			} else if bytes[scan] == '*' && bytes[scan + 1] == '/' {
+				depth -= 1
+				if depth == 0 do break
+				scan += 2
+			} else {
+				scan += 1
+			}
+		}
+		if depth == 0 {
+			return normalize_block_doc(arena, source[body_start:scan])
+		}
+		return ""
+	}
+
+	// Form 2: Consecutive `//` comment lines.
+	b := strings.builder_make(0, memory.arena_allocator(arena))
+	count := 0
+	for pos < n {
+		ls := pos
+		for pos < n && bytes[pos] != '\n' do pos += 1
+		line := trim_ws(source[ls:pos])
+		if pos < n && bytes[pos] == '\n' do pos += 1
+		if !strings.has_prefix(line, "//") do break
+		content := line[2:]
+		if len(content) > 0 && content[0] == ' ' do content = content[1:]
+		if count > 0 do _ = strings.builder_write_byte(&b, '\n')
+		_, _ = strings.builder_write_string(&b, content)
+		count += 1
+	}
+	return strings.to_string(&b)
+}
+
+// Extracts the one-line summary from a Markdown module doc (first non-empty
+// paragraph up to the first blank line, heading, or fenced code block).
+extract_doc_summary :: proc(arena: ^memory.Arena, doc: string) -> string {
+	if len(doc) == 0 do return ""
+	bytes := transmute([]u8)doc
+	n := len(bytes)
+	b := strings.builder_make(0, memory.arena_allocator(arena))
+	pos := 0
+	started := false
+	for pos < n {
+		ls := pos
+		for pos < n && bytes[pos] != '\n' do pos += 1
+		line := trim_ws(doc[ls:pos])
+		if pos < n && bytes[pos] == '\n' do pos += 1
+		if len(line) == 0 {
+			if started do break
+			continue
+		}
+		if strings.has_prefix(line, "```") do break
+		if started && (strings.has_prefix(line, "#") || strings.has_prefix(line, "- ") || strings.has_prefix(line, "* ")) {
+			break
+		}
+		if started do _ = strings.builder_write_byte(&b, ' ')
+		_, _ = strings.builder_write_string(&b, line)
+		started = true
+	}
+	return strings.to_string(&b)
+}
+
+// Extracts concise declaration signature from source starting at `decl_offset` up to `{` / `---`.
+extract_decl_signature :: proc(source: string, decl_offset: u32) -> string {
+	bytes := transmute([]u8)source
+	n := len(bytes)
+	start := int(decl_offset)
+	for start > 0 && bytes[start - 1] != '\n' do start -= 1
+	for start < n && (bytes[start] == ' ' || bytes[start] == '\t') do start += 1
+	end := start
+	paren_depth := 0
+	for end < n {
+		ch := bytes[end]
+		if ch == '(' || ch == '[' do paren_depth += 1
+		else if (ch == ')' || ch == ']') && paren_depth > 0 do paren_depth -= 1
+		else if paren_depth == 0 {
+			if ch == '{' do break
+			if ch == '\n' || ch == '\r' do break
+			if end + 2 < n && bytes[end] == '-' && bytes[end + 1] == '-' && bytes[end + 2] == '-' do break
+		}
+		end += 1
+	}
+	return trim_ws(source[start:end])
+}
+
+// Emits JSON array of attribute strings directly preceding `decl_offset`.
+write_decl_attributes_json :: proc(w: ^Json_Writer, source: string, decl_offset: u32) {
+	bytes := transmute([]u8)source
+	pos := int(decl_offset)
+	for pos > 0 && bytes[pos - 1] != '\n' do pos -= 1
+	lines: [32]string
+	lcount := 0
+	for pos > 0 && lcount < 32 {
+		line_end := pos - 1
+		if line_end < 0 do break
+		if bytes[line_end] == '\r' && line_end > 0 do line_end -= 1
+		ls := line_end
+		for ls > 0 && bytes[ls - 1] != '\n' do ls -= 1
+		line := trim_ws(source[ls : line_end + 1])
+		if !strings.has_prefix(line, "@") do break
+		lines[lcount] = line
+		lcount += 1
+		pos = ls
+	}
+	jw_array_begin(w)
+	for i := lcount - 1; i >= 0; i -= 1 {
+		line := lines[i]
+		if strings.has_prefix(line, "@(") && strings.has_suffix(line, ")") && len(line) >= 3 {
+			inner := line[2 : len(line) - 1]
+			ib := transmute([]u8)inner
+			p := 0
+			depth := 0
+			for p < len(ib) {
+				seg_start := p
+				for p < len(ib) {
+					if ib[p] == '(' || ib[p] == '[' do depth += 1
+					else if (ib[p] == ')' || ib[p] == ']') && depth > 0 do depth -= 1
+					else if ib[p] == ',' && depth == 0 do break
+					p += 1
+				}
+				item := trim_ws(inner[seg_start:p])
+				if len(item) > 0 do jw_string(w, item)
+				if p < len(ib) && ib[p] == ',' do p += 1
+			}
+		} else if len(line) > 1 {
+			jw_string(w, trim_ws(line[1:]))
+		}
+	}
+	jw_array_end(w)
+}
+
+// Emits JSON array of `{"param":"T","interface":"Iface"}` extracted from `$Param/Iface` in `sig`.
+write_decl_interfaces_json :: proc(w: ^Json_Writer, sig: string) {
+	jw_array_begin(w)
+	bytes := transmute([]u8)sig
+	n := len(bytes)
+	i := 0
+	for i < n {
+		if bytes[i] == '$' {
+			i += 1
+			ps := i
+			for i < n && is_ident_char(bytes[i]) do i += 1
+			pe := i
+			for i < n && (bytes[i] == ' ' || bytes[i] == '\t') do i += 1
+			if pe > ps && i < n && bytes[i] == '/' {
+				i += 1
+				for i < n && (bytes[i] == ' ' || bytes[i] == '\t') do i += 1
+				istart := i
+				for i < n && (is_ident_char(bytes[i]) || bytes[i] == '.') do i += 1
+				if i > istart {
+					jw_object_begin(w)
+					jw_kv_string(w, "param", sig[ps:pe])
+					jw_kv_string(w, "interface", sig[istart:i])
+					jw_object_end(w)
+				}
+			}
+			continue
+		}
+		i += 1
+	}
+	jw_array_end(w)
+}
+
+// Emits JSON array of `where` clause expressions extracted from `sig`.
+write_decl_where_json :: proc(w: ^Json_Writer, sig: string) {
+	jw_array_begin(w)
+	wi := strings.index_string(sig, " where ")
+	if wi >= 0 {
+		rest := trim_ws(sig[wi + 7:])
+		if len(rest) > 0 {
+			rb := transmute([]u8)rest
+			p := 0
+			depth := 0
+			for p < len(rb) {
+				s := p
+				for p < len(rb) {
+					if rb[p] == '(' || rb[p] == '[' do depth += 1
+					else if (rb[p] == ')' || rb[p] == ']') && depth > 0 do depth -= 1
+					else if rb[p] == ',' && depth == 0 do break
+					p += 1
+				}
+				clause := trim_ws(rest[s:p])
+				if len(clause) > 0 do jw_string(w, clause)
+				if p < len(rb) && rb[p] == ',' do p += 1
+			}
+		}
+	}
+	jw_array_end(w)
+}
+
+// Emits JSON array of referenced type/symbol names in `sig` (plus `proc_group` members).
+write_decl_refs_json :: proc(w: ^Json_Writer, p: ^checker.Program, sym: checker.Symbol_Info, sig: string) {
+	jw_array_begin(w)
+	seen: [64]string
+	scount := 0
+	if sym.kind == .Proc_Group {
+		for mi in u32(0) ..< sym.member_count {
+			mname := p.symbols[p.group_members[sym.first_member + mi]].name
+			if scount < 64 {
+				seen[scount] = mname
+				scount += 1
+			}
+		}
+	}
+	start := 0
+	if cc := strings.index_string(sig, "::"); cc >= 0 {
+		start = cc + 2
+	}
+	bytes := transmute([]u8)sig
+	n := len(bytes)
+	i := start
+	for i < n && scount < 64 {
+		if bytes[i] == '"' {
+			i += 1
+			for i < n && bytes[i] != '"' {
+				if bytes[i] == '\\' && i + 1 < n do i += 2
+				else do i += 1
+			}
+			if i < n do i += 1
+			continue
+		}
+		if bytes[i] == '$' {
+			i += 1
+			for i < n && is_ident_char(bytes[i]) do i += 1
+			continue
+		}
+		if (bytes[i] >= 'A' && bytes[i] <= 'Z') || (bytes[i] >= 'a' && bytes[i] <= 'z') {
+			s := i
+			for i < n && is_ident_char(bytes[i]) do i += 1
+			if i < n && bytes[i] == '.' && i + 1 < n && bytes[i + 1] >= 'A' && bytes[i + 1] <= 'Z' {
+				i += 1
+				for i < n && is_ident_char(bytes[i]) do i += 1
+				cand := sig[s:i]
+				if cand != sym.name {
+					dup := false
+					for k in 0 ..< scount do if seen[k] == cand { dup = true; break }
+					if !dup { seen[scount] = cand; scount += 1 }
+				}
+			} else if bytes[s] >= 'A' && bytes[s] <= 'Z' {
+				cand := sig[s:i]
+				if cand != sym.name && !is_primitive_type_name(cand) {
+					dup := false
+					for k in 0 ..< scount do if seen[k] == cand { dup = true; break }
+					if !dup { seen[scount] = cand; scount += 1 }
+				}
+			}
+			continue
+		}
+		i += 1
+	}
+	for k in 0 ..< scount {
+		jw_string(w, seen[k])
+	}
+	jw_array_end(w)
+}
+
+write_base_decl :: proc(w: ^Json_Writer, name: string, kind: string, file: string, line: i64, sig: string, doc: string) {
+	jw_object_begin(w)
+	jw_kv_string(w, "name", name)
+	jw_kv_string(w, "kind", kind)
+	jw_kv_string(w, "file", file)
+	jw_kv_int(w, "line", line)
+	jw_kv_bool(w, "private", false)
+	jw_kv_bool(w, "polymorphic", false)
+	jw_kv_string(w, "signature", sig)
+	jw_kv_string(w, "doc", doc)
+	jw_key(w, "attributes"); jw_array_begin(w); jw_array_end(w)
+	jw_key(w, "interfaces"); jw_array_begin(w); jw_array_end(w)
+	jw_key(w, "where");      jw_array_begin(w); jw_array_end(w)
+	jw_key(w, "refs");       jw_array_begin(w); jw_array_end(w)
+	jw_object_end(w)
+}
+
+write_base_module_header :: proc(w: ^Json_Writer, name: string, target_path: string, doc: string, file_path: string) {
+	jw_object_begin(w)
+	jw_kv_string(w, "module", name)
+	jw_kv_string(w, "path", target_path)
+	jw_kv_string(w, "summary", doc)
+	jw_kv_string(w, "doc", doc)
+	jw_key(w, "files")
+	jw_array_begin(w)
+	if len(file_path) > 0 do jw_string(w, file_path)
+	jw_array_end(w)
+	jw_key(w, "declarations")
+	jw_array_begin(w)
+}
+
+emit_base_module_docs :: proc(arena: ^memory.Arena, rest: string, target_path: string) -> int {
+	b := strings.builder_make(0, memory.arena_allocator(arena))
+	w := jw_make(&b)
+	if rest == "builtin" {
+		write_base_module_header(&w, rest, target_path, "Prelude types, language builtins, and runtime bounds helpers loaded automatically into every Formula compile.", "base:builtin/builtin.fm")
+		write_base_decl(&w, "Maybe", "union", "base:builtin/builtin.fm", 4, "Maybe :: union($T: typeid)", "A value, or nothing: the union of one variant.")
+		write_base_decl(&w, "Source_Place", "struct", "base:builtin/builtin.fm", 8, "Source_Place :: struct", "Source file, line, column, and procedure name produced by #caller_location.")
+		write_base_decl(&w, "Allocator", "struct", "base:builtin/builtin.fm", 16, "Allocator :: struct", "Memory allocator callback and user data pointer stored in Context.")
+		write_base_decl(&w, "Logger", "struct", "base:builtin/builtin.fm", 22, "Logger :: struct", "Structured logger callback and user data pointer stored in Context.")
+		write_base_decl(&w, "Context", "struct", "base:builtin/builtin.fm", 28, "Context :: struct", "Implicit procedure context carrying allocator, logger, user_ptr, user_index, and assertion_failed handler.")
+		write_base_decl(&w, "len", "builtin", "base:builtin", 1, "len :: builtin(x) -> int", "Returns the element or byte count of a slice, array, or string.")
+		write_base_decl(&w, "size_of", "builtin", "base:builtin", 1, "size_of :: builtin(T) -> int", "Returns the size in bytes of a type or expression.")
+		write_base_decl(&w, "align_of", "builtin", "base:builtin", 1, "align_of :: builtin(T) -> int", "Returns the alignment in bytes of a type or expression.")
+		write_base_decl(&w, "offset_of", "builtin", "base:builtin", 1, "offset_of :: builtin(T, field) -> int", "Returns the byte offset of a field inside a struct type.")
+		write_base_decl(&w, "typeid_of", "builtin", "base:builtin", 1, "typeid_of :: builtin(T) -> typeid", "Returns the compile-time type identifier of type T.")
+		write_base_decl(&w, "min", "builtin", "base:builtin", 1, "min :: builtin(a, b, ...) -> T", "Returns the smallest value among its arguments, or the minimum value of a numeric type.")
+		write_base_decl(&w, "max", "builtin", "base:builtin", 1, "max :: builtin(a, b, ...) -> T", "Returns the largest value among its arguments, or the maximum value of a numeric type.")
+		write_base_decl(&w, "abs", "builtin", "base:builtin", 1, "abs :: builtin(x) -> T", "Returns the absolute value of a numeric expression.")
+		write_base_decl(&w, "clamp", "builtin", "base:builtin", 1, "clamp :: builtin(x, lo, hi) -> T", "Clamps a value to the closed range lo..=hi.")
+		write_base_decl(&w, "raw_data", "builtin", "base:builtin", 1, "raw_data :: builtin(x) -> [^]T", "Returns the underlying multi-pointer of a slice, array, or string.")
+		write_base_decl(&w, "card", "builtin", "base:builtin", 1, "card :: builtin(s) -> int", "Returns the population count of a bit_set.")
+		write_base_decl(&w, "copy", "builtin", "base:builtin", 1, "copy :: builtin(dst, src) -> int", "Copies elements between slices or from a string into a byte slice and returns the count copied.")
+		write_base_decl(&w, "assert", "builtin", "base:builtin", 1, "assert :: builtin(cond: bool, message := \"\", loc := #caller_location)", "Checks a condition at runtime and invokes context.assertion_failed on failure.")
+		write_base_decl(&w, "panic", "builtin", "base:builtin", 1, "panic :: builtin(message: string, loc := #caller_location)", "Aborts execution through context.assertion_failed or traps in contextless code.")
+		write_base_decl(&w, "context_default", "builtin", "base:builtin", 1, "context_default :: builtin() -> Context", "Returns a zero-initialized default Context value.")
+		write_base_decl(&w, "enum_valid", "builtin", "base:builtin", 1, "enum_valid :: builtin(x) -> bool", "Reports whether an enum value matches one of its declared members.")
+		jw_array_end(&w)
+		jw_object_end(&w)
+	} else if rest == "compiler" {
+		write_base_module_header(&w, rest, target_path, "Compile-time build program API: workspaces, incremental messages, declarations, and artifact emission.", "base:compiler/compiler.fm")
+		write_base_decl(&w, "Workspace", "distinct", "base:compiler/compiler.fm", 4, "Workspace :: distinct int", "A workspace handle created by workspace_create.")
+		write_base_decl(&w, "Message", "enum", "base:compiler/compiler.fm", 5, "Message :: enum int", "Incremental compilation message kind returned by message_next.")
+		write_base_decl(&w, "Phase", "enum", "base:compiler/compiler.fm", 6, "Phase :: enum int", "Compiler phase reported for a Phase message.")
+		write_base_decl(&w, "Declaration_Kind", "enum", "base:compiler/compiler.fm", 7, "Declaration_Kind :: enum int", "Declaration kind returned by declaration_kind.")
+		write_base_decl(&w, "Host_Os", "enum", "base:compiler/compiler.fm", 8, "Host_Os :: enum int", "Host operating system running the compiler.")
+		write_base_decl(&w, "HOST_OS", "const", "base:compiler/compiler.fm", 9, "HOST_OS :: Host_Os", "Compile-time host operating system constant.")
+		write_base_decl(&w, "workspace_create", "builtin", "base:compiler", 1, "workspace_create :: proc() -> Workspace", "Creates a compile workspace for a root source file or folder.")
+		write_base_decl(&w, "workspace_compile", "builtin", "base:compiler", 1, "workspace_compile :: proc(w: Workspace, path: string) -> bool", "Runs the full compilation pipeline on a workspace and returns true on success.")
+		write_base_decl(&w, "workspace_check", "builtin", "base:compiler", 1, "workspace_check :: proc(w: Workspace, path: string) -> bool", "Typechecks a workspace without generating machine code.")
+		write_base_decl(&w, "workspace_begin", "builtin", "base:compiler", 1, "workspace_begin :: proc(w: Workspace, path: string) -> bool", "Starts an incremental workspace driven by message_next.")
+		write_base_decl(&w, "workspace_failed", "builtin", "base:compiler", 1, "workspace_failed :: proc(w: Workspace) -> bool", "Reports whether the workspace encountered any compile errors.")
+		write_base_decl(&w, "message_next", "builtin", "base:compiler", 1, "message_next :: proc(w: Workspace) -> Message", "Advances an incremental workspace and returns the next Message.")
+		write_base_decl(&w, "message_declaration", "builtin", "base:compiler", 1, "message_declaration :: proc(w: Workspace) -> int", "Returns the declaration index for a Typechecked message.")
+		write_base_decl(&w, "message_phase", "builtin", "base:compiler", 1, "message_phase :: proc(w: Workspace) -> Phase", "Returns the Phase for a Phase message.")
+		write_base_decl(&w, "message_checked", "builtin", "base:compiler", 1, "message_checked :: proc(w: Workspace) -> int", "Returns the number of units checked in the completed round.")
+		write_base_decl(&w, "code_add", "builtin", "base:compiler", 1, "code_add :: proc(w: Workspace, source: string) -> bool", "Injects generated Formula source into an active incremental workspace.")
+		write_base_decl(&w, "declaration_count", "builtin", "base:compiler", 1, "declaration_count :: proc(w: Workspace) -> int", "Returns the number of file-level declarations in the workspace.")
+		write_base_decl(&w, "declaration_name", "builtin", "base:compiler", 1, "declaration_name :: proc(w: Workspace, index: int) -> string", "Returns the identifier of a declaration by index.")
+		write_base_decl(&w, "declaration_kind", "builtin", "base:compiler", 1, "declaration_kind :: proc(w: Workspace, index: int) -> Declaration_Kind", "Returns the kind of a declaration by index.")
+		write_base_decl(&w, "declaration_type", "builtin", "base:compiler", 1, "declaration_type :: proc(w: Workspace, index: int) -> string", "Returns the type name of a declaration by index.")
+		write_base_decl(&w, "declaration_module", "builtin", "base:compiler", 1, "declaration_module :: proc(w: Workspace, index: int) -> string", "Returns the module name of a declaration by index.")
+		write_base_decl(&w, "declaration_attribute", "builtin", "base:compiler", 1, "declaration_attribute :: proc(w: Workspace, index: int, name: string) -> bool", "Reports whether a declaration carries the named attribute.")
+		write_base_decl(&w, "output_image", "builtin", "base:compiler", 1, "output_image :: proc(w: Workspace) -> []u8", "Returns the compiled flat [text | rodata | data] image bytes.")
+		write_base_decl(&w, "output_rebases", "builtin", "base:compiler", 1, "output_rebases :: proc(w: Workspace) -> []u32", "Returns the sorted byte offsets of 64-bit internal pointer slots to rebase.")
+		write_base_decl(&w, "output_code_references", "builtin", "base:compiler", 1, "output_code_references :: proc(w: Workspace) -> []u32", "Returns RIP-relative code-to-section reference triples.")
+		write_base_decl(&w, "output_rodata_start", "builtin", "base:compiler", 1, "output_rodata_start :: proc(w: Workspace) -> int", "Returns the start offset of the read-only data section in the image.")
+		write_base_decl(&w, "output_data_start", "builtin", "base:compiler", 1, "output_data_start :: proc(w: Workspace) -> int", "Returns the start offset of the writable data section in the image.")
+		write_base_decl(&w, "output_context_place", "builtin", "base:compiler", 1, "output_context_place :: proc(w: Workspace) -> int", "Returns the byte offset of the global Context slot in the image.")
+		write_base_decl(&w, "procedure_place", "builtin", "base:compiler", 1, "procedure_place :: proc(w: Workspace, name: string) -> int", "Returns the code offset of a compiled procedure by name, or -1 if absent.")
+		write_base_decl(&w, "procedure_count", "builtin", "base:compiler", 1, "procedure_count :: proc(w: Workspace) -> int", "Returns the number of compiled procedures in the workspace.")
+		write_base_decl(&w, "procedure_name", "builtin", "base:compiler", 1, "procedure_name :: proc(w: Workspace, index: int) -> string", "Returns the name of a compiled procedure by index.")
+		write_base_decl(&w, "procedure_start", "builtin", "base:compiler", 1, "procedure_start :: proc(w: Workspace, index: int) -> int", "Returns the code start offset of a compiled procedure by index.")
+		write_base_decl(&w, "procedure_size", "builtin", "base:compiler", 1, "procedure_size :: proc(w: Workspace, index: int) -> int", "Returns the code byte size of a compiled procedure by index.")
+		write_base_decl(&w, "procedure_is_foreign", "builtin", "base:compiler", 1, "procedure_is_foreign :: proc(w: Workspace, index: int) -> bool", "Reports whether a compiled procedure is a foreign declaration with no body.")
+		write_base_decl(&w, "foreign_count", "builtin", "base:compiler", 1, "foreign_count :: proc(w: Workspace) -> int", "Returns the number of referenced foreign procedures emitted in the workspace image.")
+		write_base_decl(&w, "foreign_name", "builtin", "base:compiler", 1, "foreign_name :: proc(w: Workspace, index: int) -> string", "Returns the symbol name of a referenced foreign procedure by index.")
+		write_base_decl(&w, "foreign_place", "builtin", "base:compiler", 1, "foreign_place :: proc(w: Workspace, index: int) -> int", "Returns the code byte offset of a referenced foreign procedure stub by index.")
+		write_base_decl(&w, "global_place", "builtin", "base:compiler", 1, "global_place :: proc(w: Workspace, name: string) -> int", "Returns the byte offset of a global variable in the workspace image, or -1 if absent.")
+		write_base_decl(&w, "bytes_new", "builtin", "base:compiler", 1, "bytes_new :: proc(count: int) -> []u8", "Allocates a zero-initialized byte slice inside the compile-time interpreter.")
+		write_base_decl(&w, "output_write", "builtin", "base:compiler", 1, "output_write :: proc(name: string, data: []u8, executable := false) -> bool", "Writes an artifact file into the build output folder (--out).")
+		jw_array_end(&w)
+		jw_object_end(&w)
+	} else if rest == "intrinsics" {
+		write_base_module_header(&w, rest, target_path, "Low-level compiler intrinsics: type predicates, atomics, volatile access, SIMD, bit operations, and x86-64 instructions.", "")
+		write_base_decl(&w, "syscall", "builtin", "base:intrinsics", 1, "syscall :: intrinsic(number: uintptr, ...) -> uintptr", "Executes a Linux x86-64 system call directly.")
+		write_base_decl(&w, "trap", "builtin", "base:intrinsics", 1, "trap :: intrinsic()", "Emits an unconditional hardware trap (ud2).")
+		write_base_decl(&w, "cpu_relax", "builtin", "base:intrinsics", 1, "cpu_relax :: intrinsic()", "Emits a spin-loop pause hint instruction.")
+		write_base_decl(&w, "mem_copy", "builtin", "base:intrinsics", 1, "mem_copy :: intrinsic(dst: rawptr, src: rawptr, count: int)", "Copies count bytes from src to dst.")
+		write_base_decl(&w, "mem_zero", "builtin", "base:intrinsics", 1, "mem_zero :: intrinsic(dst: rawptr, count: int)", "Zeroes count bytes starting at dst.")
+		write_base_decl(&w, "unaligned_load", "builtin", "base:intrinsics", 1, "unaligned_load :: intrinsic(ptr: ^$T) -> T", "Loads a value of type T from an unaligned pointer.")
+		write_base_decl(&w, "unaligned_store", "builtin", "base:intrinsics", 1, "unaligned_store :: intrinsic(ptr: ^$T, value: T)", "Stores a value of type T to an unaligned pointer.")
+		write_base_decl(&w, "volatile_load", "builtin", "base:intrinsics", 1, "volatile_load :: intrinsic(ptr: ^$T) -> T", "Performs a non-elided volatile load from ptr.")
+		write_base_decl(&w, "volatile_store", "builtin", "base:intrinsics", 1, "volatile_store :: intrinsic(ptr: ^$T, value: T)", "Performs a non-elided volatile store to ptr.")
+		write_base_decl(&w, "atomic_load", "builtin", "base:intrinsics", 1, "atomic_load :: intrinsic(ptr: ^$T) -> T", "Atomically loads the value at ptr.")
+		write_base_decl(&w, "atomic_store", "builtin", "base:intrinsics", 1, "atomic_store :: intrinsic(ptr: ^$T, value: T)", "Atomically stores value to ptr.")
+		write_base_decl(&w, "atomic_add", "builtin", "base:intrinsics", 1, "atomic_add :: intrinsic(ptr: ^$T, delta: T) -> T", "Atomically adds delta and returns the previous value.")
+		write_base_decl(&w, "atomic_sub", "builtin", "base:intrinsics", 1, "atomic_sub :: intrinsic(ptr: ^$T, delta: T) -> T", "Atomically subtracts delta and returns the previous value.")
+		write_base_decl(&w, "atomic_compare_exchange_strong", "builtin", "base:intrinsics", 1, "atomic_compare_exchange_strong :: intrinsic(ptr: ^$T, old: T, new: T) -> (T, bool)", "Atomically compares and exchanges *ptr if equal to old.")
+		write_base_decl(&w, "atomic_thread_fence", "builtin", "base:intrinsics", 1, "atomic_thread_fence :: intrinsic(order: Atomic_Memory_Order)", "Emits a hardware memory fence.")
+		write_base_decl(&w, "count_trailing_zeros", "builtin", "base:intrinsics", 1, "count_trailing_zeros :: intrinsic(x: $T) -> T", "Counts trailing zero bits in an integer.")
+		write_base_decl(&w, "count_leading_zeros", "builtin", "base:intrinsics", 1, "count_leading_zeros :: intrinsic(x: $T) -> T", "Counts leading zero bits in an integer.")
+		write_base_decl(&w, "count_ones", "builtin", "base:intrinsics", 1, "count_ones :: intrinsic(x: $T) -> T", "Counts set bits in an integer.")
+		write_base_decl(&w, "byte_swap", "builtin", "base:intrinsics", 1, "byte_swap :: intrinsic(x: $T) -> T", "Reverses the byte order of an integer.")
+		write_base_decl(&w, "sqrt", "builtin", "base:intrinsics", 1, "sqrt :: intrinsic(x: $T) -> T", "Computes the IEEE-754 square root.")
+		write_base_decl(&w, "type_is_integer", "builtin", "base:intrinsics", 1, "type_is_integer :: intrinsic($T: typeid) -> bool", "Compile-time predicate: true when T is a signed or unsigned integer type.")
+		write_base_decl(&w, "type_is_float", "builtin", "base:intrinsics", 1, "type_is_float :: intrinsic($T: typeid) -> bool", "Compile-time predicate: true when T is a floating-point type.")
+		write_base_decl(&w, "type_is_ordered", "builtin", "base:intrinsics", 1, "type_is_ordered :: intrinsic($T: typeid) -> bool", "Compile-time predicate: true when T supports ordered comparisons.")
+		write_base_decl(&w, "simd_lanes_eq", "builtin", "base:intrinsics", 1, "simd_lanes_eq :: intrinsic(a, b: #simd[N]T) -> #simd[N]U", "Lane-wise SIMD equality mask.")
+		write_base_decl(&w, "simd_extract_msbs", "builtin", "base:intrinsics", 1, "simd_extract_msbs :: intrinsic(a: #simd[N]T) -> u64", "Extracts the most significant bit of each SIMD lane into an integer bitmask.")
+		jw_array_end(&w)
+		jw_object_end(&w)
+	} else if rest == "target" {
+		write_base_module_header(&w, rest, target_path, "Compile target architecture, operating system, and byte order constants.", "base:target/target.fm")
+		write_base_decl(&w, "Arch", "enum", "base:target/target.fm", 3, "Arch :: enum u8", "Target CPU architecture enumeration.")
+		write_base_decl(&w, "Os", "enum", "base:target/target.fm", 4, "Os :: enum u8", "Target operating system enumeration.")
+		write_base_decl(&w, "Endian", "enum", "base:target/target.fm", 5, "Endian :: enum u8", "Target byte order enumeration.")
+		write_base_decl(&w, "ARCH", "const", "base:target/target.fm", 6, "ARCH :: Arch.amd64", "Active target CPU architecture.")
+		write_base_decl(&w, "OS", "const", "base:target/target.fm", 7, "OS :: Os.Linux", "Active target operating system.")
+		write_base_decl(&w, "ENDIAN", "const", "base:target/target.fm", 8, "ENDIAN :: Endian.Little", "Active target byte order.")
+		jw_array_end(&w)
+		jw_object_end(&w)
+	} else if rest == "runtime" {
+		write_base_module_header(&w, rest, target_path, "Minimal host memory primitives used by translated modus tests.", "base:runtime/runtime.fm")
+		write_base_decl(&w, "heap_alloc", "proc", "base:runtime/runtime.fm", 10, "heap_alloc :: proc \"contextless\" (size: int, zero_memory := true) -> rawptr", "Allocates a block of host memory.")
+		write_base_decl(&w, "heap_free", "proc", "base:runtime/runtime.fm", 22, "heap_free :: proc \"contextless\" (pointer: rawptr)", "Frees a block of host memory previously allocated by heap_alloc.")
+		jw_array_end(&w)
+		jw_object_end(&w)
+	} else {
+		fb := strings.builder_make(0, memory.arena_allocator(arena))
+		_, _ = strings.builder_write_string(&fb, "Built-in ")
+		_, _ = strings.builder_write_string(&fb, target_path)
+		_, _ = strings.builder_write_string(&fb, " module.")
+		write_base_module_header(&w, rest, target_path, strings.to_string(&fb), "")
+		jw_array_end(&w)
+		jw_object_end(&w)
+	}
+	_ = strings.builder_write_byte(&b, '\n')
+	checker.sys_write_fd(STDOUT_FD, strings.to_string(&b))
+	return 0
+}
+
+append_type_display_name :: proc(p: ^checker.Program, b: ^strings.Builder, tid: u32) {
+	if tid == checker.TYPE_INVALID || tid >= p.type_count {
+		_, _ = strings.builder_write_string(b, "invalid")
+		return
+	}
+	t := p.types[tid]
+	if len(t.name) > 0 {
+		_, _ = strings.builder_write_string(b, t.name)
+		return
+	}
+	switch t.kind {
+	case .Pointer:
+		if t.is_multi do _, _ = strings.builder_write_string(b, "[^]")
+		else do _ = strings.builder_write_byte(b, '^')
+		append_type_display_name(p, b, t.element_type)
+	case .Slice:
+		if t.is_soa do _, _ = strings.builder_write_string(b, "#soa")
+		_, _ = strings.builder_write_string(b, "[]")
+		append_type_display_name(p, b, t.element_type)
+	case .Array:
+		if t.is_soa do _, _ = strings.builder_write_string(b, "#soa")
+		_ = strings.builder_write_byte(b, '[')
+		if t.index_enum != 0 do append_type_display_name(p, b, t.index_enum)
+		else do _, _ = strings.builder_write_i64(b, i64(t.array_length))
+		_ = strings.builder_write_byte(b, ']')
+		append_type_display_name(p, b, t.element_type)
+	case .Simd:
+		_, _ = strings.builder_write_string(b, "#simd[")
+		_, _ = strings.builder_write_i64(b, i64(t.array_length))
+		_ = strings.builder_write_byte(b, ']')
+		append_type_display_name(p, b, t.element_type)
+	case .Bit_Set:
+		_, _ = strings.builder_write_string(b, "bit_set[")
+		append_type_display_name(p, b, t.element_type)
+		_ = strings.builder_write_byte(b, ']')
+	case .Proc:
+		_, _ = strings.builder_write_string(b, "proc(...)")
+	case:
+		_, _ = strings.builder_write_string(b, "any")
+	}
+}
+
+type_display_string :: proc(arena: ^memory.Arena, p: ^checker.Program, tid: u32) -> string {
+	b := strings.builder_make(0, memory.arena_allocator(arena))
+	append_type_display_name(p, &b, tid)
+	return strings.to_string(&b)
+}
+
+// Emits JSON documentation facts for `<target>` matching `tools/formula_fm` `docs_cmd` and `site_cmd`.
+command_docs :: proc(arena: ^memory.Arena, target_path: string, include_private: bool, collections: []Cli_Pair, defines: []Cli_Pair) -> int {
+	program, ok := checker.program_create(arena)
+	if !ok do return 1
+	apply_cli_options(&program, collections, defines, default_target_os())
+
+	// Resolve `std:<mod>` shorthand to `<collection_path>/<mod>`.
+	resolved_target := target_path
+	if coll, rest, has_colon := strings.cut_byte(target_path, ':'); has_colon {
+		if coll == "base" {
+			return emit_base_module_docs(arena, rest, target_path)
+		}
+		for ci in 0 ..< int(program.collection_count) {
+			if program.collections[ci].name == coll {
+				pb := strings.builder_make(0, memory.arena_allocator(arena))
+				_, _ = strings.builder_write_string(&pb, program.collections[ci].path)
+				_ = strings.builder_write_byte(&pb, '/')
+				_, _ = strings.builder_write_string(&pb, rest)
+				resolved_target = strings.to_string(&pb)
+				break
+			}
+		}
+	}
+
+	if !checker.load_program(&program, resolved_target) {
+		return 1
+	}
+	// Run checker (even if some body errors occur on exotic targets, emit symbol facts if types loaded).
+	_ = checker.check_program(&program)
+
+	mod := program.modules[0]
+
+	// Select module documentation with priority: `doc.fm` -> `<module_name>.fm` -> first documented file.
+	nb := strings.builder_make(0, memory.arena_allocator(arena))
+	_, _ = strings.builder_write_string(&nb, mod.name)
+	_, _ = strings.builder_write_string(&nb, ".fm")
+	named_file := strings.to_string(&nb)
+
+	doc_fm_doc := ""
+	named_doc := ""
+	fallback_doc := ""
+	for fi in u32(0) ..< program.file_count {
+		if program.files[fi].module_index != 0 || program.files[fi].origin_file != fi do continue
+		base := path_basename(program.files[fi].path)
+		d := extract_module_doc(arena, program.files[fi].ast.source)
+		if len(d) == 0 do continue
+		if base == "doc.fm" && len(doc_fm_doc) == 0 {
+			doc_fm_doc = d
+		} else if base == named_file && len(named_doc) == 0 {
+			named_doc = d
+		} else if len(fallback_doc) == 0 {
+			fallback_doc = d
+		}
+	}
+	mod_doc := doc_fm_doc
+	if len(mod_doc) == 0 do mod_doc = named_doc
+	if len(mod_doc) == 0 do mod_doc = fallback_doc
+	mod_summary := extract_doc_summary(arena, mod_doc)
+
+	b := strings.builder_make(0, memory.arena_allocator(arena))
+	w := jw_make(&b)
+	jw_object_begin(&w)
+	jw_kv_string(&w, "module", mod.name)
+	jw_kv_string(&w, "path", target_path)
+	jw_kv_string(&w, "summary", mod_summary)
+	jw_kv_string(&w, "doc", mod_doc)
+
+	jw_key(&w, "files")
+	jw_array_begin(&w)
+	for fi in u32(0) ..< program.file_count {
+		if program.files[fi].module_index == 0 && program.files[fi].origin_file == fi {
+			jw_string(&w, program.files[fi].path)
+		}
+	}
+	jw_array_end(&w)
+
+	jw_key(&w, "declarations")
+	jw_array_begin(&w)
+	sid := mod.first_symbol
+	for sid != 0 {
+		sym := program.symbols[sid]
+		sid = sym.next_module_sym
+		if sym.kind == .Module do continue
+		if sym.file_index >= program.file_count || program.files[sym.file_index].origin_file != sym.file_index do continue
+		if len(sym.name) == 0 || sym.name == "_" || strings.has_prefix(sym.name, "__") do continue
+		is_priv := sym.is_private || sym.is_private_file
+		if is_priv && !include_private do continue
+
+		sf := &program.files[sym.file_index]
+		dn := sf.ast.nodes[sym.decl_node]
+		tok := sf.ast.tokens[dn.token]
+		line_num := checker.file_location_of(&program, sym.file_index, tok.start).line
+		sig := extract_decl_signature(sf.ast.source, tok.start)
+		doc := extract_preceding_doc(arena, sf.ast.source, tok.start)
+
+		kind_str := "const"
+		if sym.kind == .Proc do kind_str = "proc"
+		else if sym.kind == .Proc_Group do kind_str = "proc_group"
+		else if sym.kind == .Global do kind_str = "var"
+		else if sym.kind == .Type {
+			if dn.kind == .Decl_Struct do kind_str = "struct"
+			else if dn.kind == .Decl_Enum do kind_str = "enum"
+			else if dn.kind == .Decl_Union do kind_str = "union"
+			else if dn.kind == .Decl_Distinct do kind_str = "distinct"
+			else if sym.type_id != checker.TYPE_INVALID && program.types[sym.type_id].kind == .Bit_Set do kind_str = "bit_set"
+			else do kind_str = "type"
+		}
+
+		jw_object_begin(&w)
+		jw_kv_string(&w, "name", sym.name)
+		jw_kv_string(&w, "kind", kind_str)
+		jw_kv_string(&w, "file", sf.path)
+		jw_kv_int(&w, "line", i64(line_num))
+		jw_kv_bool(&w, "private", is_priv)
+		jw_kv_bool(&w, "polymorphic", sym.is_polymorphic)
+		jw_kv_string(&w, "signature", sig)
+		jw_kv_string(&w, "doc", doc)
+		jw_key(&w, "attributes"); write_decl_attributes_json(&w, sf.ast.source, tok.start)
+		jw_key(&w, "interfaces"); write_decl_interfaces_json(&w, sig)
+		jw_key(&w, "where");      write_decl_where_json(&w, sig)
+		jw_key(&w, "refs");       write_decl_refs_json(&w, &program, sym, sig)
+
+		if sym.kind == .Const {
+			jw_kv_string(&w, "type", type_display_string(arena, &program, sym.type_id))
+			if sym.const_evaluated && !sym.const_is_string && !sym.const_is_array && !sym.const_is_float {
+				jw_key(&w, "value")
+				ct := program.types[checker.type_unwrap_distinct(&program, sym.type_id)]
+				if ct.kind == .Int && !ct.is_signed {
+					jw_uint(&w, u64(sym.const_value))
+				} else {
+					jw_int(&w, sym.const_value)
+				}
+			}
+		} else if sym.kind == .Proc_Group {
+			jw_key(&w, "members")
+			jw_array_begin(&w)
+			for mi in u32(0) ..< sym.member_count {
+				msym := program.group_members[sym.first_member + mi]
+				jw_string(&w, program.symbols[msym].name)
+			}
+			jw_array_end(&w)
+		} else if sym.kind == .Type && sym.type_id != checker.TYPE_INVALID && !sym.is_polymorphic {
+			checker.ensure_type_layout(&program, sym.type_id)
+			ti := program.types[sym.type_id]
+			jw_kv_int(&w, "size", i64(ti.size))
+			jw_kv_int(&w, "align", i64(ti.align))
+			if ti.kind == .Struct {
+				jw_kv_bool(&w, "packed", ti.is_packed)
+				jw_kv_bool(&w, "raw_union", ti.is_raw_union)
+				jw_key(&w, "fields")
+				jw_array_begin(&w)
+				for fi in u32(0) ..< ti.field_count {
+					fld := program.fields[ti.first_field + fi]
+					jw_object_begin(&w)
+					jw_kv_string(&w, "name", fld.name)
+					jw_kv_string(&w, "type", type_display_string(arena, &program, fld.type_id))
+					jw_kv_int(&w, "offset", i64(fld.offset))
+					jw_kv_int(&w, "size", i64(program.types[fld.type_id].size))
+					jw_kv_string(&w, "doc", "")
+					jw_object_end(&w)
+				}
+				jw_array_end(&w)
+			} else if ti.kind == .Enum {
+				jw_kv_string(&w, "backing", type_display_string(arena, &program, ti.element_type))
+				jw_key(&w, "members")
+				jw_array_begin(&w)
+				for ei in u32(0) ..< ti.field_count {
+					ev := program.enum_values[ti.first_field + ei]
+					jw_object_begin(&w)
+					jw_kv_string(&w, "name", ev.name)
+					jw_kv_int(&w, "value", ev.value)
+					jw_kv_string(&w, "doc", "")
+					jw_object_end(&w)
+				}
+				jw_array_end(&w)
+			} else if ti.kind == .Union {
+				jw_key(&w, "variants")
+				jw_array_begin(&w)
+				for vi in u32(0) ..< ti.field_count {
+					vt := program.fields[ti.first_field + vi].type_id
+					jw_object_begin(&w)
+					jw_kv_string(&w, "type", type_display_string(arena, &program, vt))
+					jw_kv_string(&w, "doc", "")
+					jw_object_end(&w)
+				}
+				jw_array_end(&w)
+			}
+		}
+		jw_object_end(&w)
+	}
+	jw_array_end(&w)
+	jw_object_end(&w)
+	_ = strings.builder_write_byte(&b, '\n')
+	checker.sys_write_fd(STDOUT_FD, strings.to_string(&b))
+	return 0
+}

@@ -1,0 +1,336 @@
+#module driver
+
+// Native `formula test` harness (`// run:`, `// error:`, `// code:`, `// host: linux`, `@(test)`).
+
+#import "base:target"
+#import "std:memory"
+#import "std:strings"
+#import "../checker"
+#import "../codegen"
+
+Run_Directive :: struct {
+	call_expr: string,
+	expected:  string,
+	proc_name: string,
+}
+
+// Splits a `// run:` body `<call> == <expected>` into `(call_expr, expected, proc_name, ok)`.
+parse_run_directive :: proc(body: string) -> (dir: Run_Directive, ok: bool) {
+	bytes := transmute([]u8)body
+	eq_pos := -1
+	for i := 0; i + 1 < len(bytes); i += 1 {
+		if bytes[i] == '=' && bytes[i + 1] == '=' {
+			eq_pos = i
+			break
+		}
+	}
+	if eq_pos < 0 do return Run_Directive{}, false
+	call_part := trim_ws(body[:eq_pos])
+	exp_part := trim_ws(body[eq_pos + 2:])
+	if len(call_part) == 0 || len(exp_part) == 0 do return Run_Directive{}, false
+	paren := strings.index_byte(call_part, '(')
+	if paren <= 0 do return Run_Directive{}, false
+	pname := trim_ws(call_part[:paren])
+	return Run_Directive{call_expr = call_part, expected = exp_part, proc_name = pname}, true
+}
+
+// Rewrites integer `0`/`1` arguments to `false`/`true` when the target parameter has a boolean type.
+format_run_call :: proc(arena: ^memory.Arena, program: ^checker.Program, r: Run_Directive) -> string {
+	sym := checker.lookup_module_symbol(program, 0, r.proc_name)
+	if sym == 0 || program.symbols[sym].kind != .Proc do return r.call_expr
+	pt := program.types[program.symbols[sym].type_id]
+	has_bool_param := false
+	for pi in 0 ..< pt.field_count {
+		if program.types[checker.type_unwrap_distinct(program, program.fields[pt.first_field + pi].type_id)].kind == .Bool {
+			has_bool_param = true
+			break
+		}
+	}
+	if !has_bool_param do return r.call_expr
+	paren := strings.index_byte(r.call_expr, '(')
+	close := strings.last_index_byte(r.call_expr, ')')
+	if paren < 0 || close <= paren do return r.call_expr
+	args_str := r.call_expr[paren + 1 : close]
+	abytes := transmute([]u8)args_str
+	b := strings.builder_make(0, memory.arena_allocator(arena))
+	_, _ = strings.builder_write_string(&b, r.call_expr[:paren + 1])
+	pos := 0
+	arg_idx := u32(0)
+	for pos < len(abytes) {
+		start := pos
+		for pos < len(abytes) && abytes[pos] != ',' do pos += 1
+		tok := trim_ws(args_str[start:pos])
+		if pos < len(abytes) do pos += 1
+		if arg_idx > 0 do _, _ = strings.builder_write_string(&b, ", ")
+		if arg_idx < pt.field_count && program.types[checker.type_unwrap_distinct(program, program.fields[pt.first_field + arg_idx].type_id)].kind == .Bool {
+			if tok == "0" do _, _ = strings.builder_write_string(&b, "false")
+			else if tok == "1" do _, _ = strings.builder_write_string(&b, "true")
+			else do _, _ = strings.builder_write_string(&b, tok)
+		} else {
+			_, _ = strings.builder_write_string(&b, tok)
+		}
+		arg_idx += 1
+	}
+	_ = strings.builder_write_byte(&b, ')')
+	return strings.to_string(&b)
+}
+
+run_single_test_file :: proc(arena: ^memory.Arena, file_path: string, collections: []Cli_Pair, defines: []Cli_Pair, release_mode: bool, no_simd: bool, envp: [^][^]u8, seq: int) -> bool {
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	source_bytes, read_ok := checker.sys_read_file(arena, file_path)
+	if !read_ok {
+		write_fail_prefix(STDERR_FD)
+		checker.sys_write_fd(STDERR_FD, file_path)
+		checker.sys_write_fd(STDERR_FD, ": cannot read file\n")
+		return false
+	}
+	source := transmute(string)source_bytes
+
+	expects_error := false
+	host_linux := false
+	runs: [128]Run_Directive
+	run_count := 0
+	code_procs: [64]string
+	code_proc_count := 0
+	bytes := transmute([]u8)source
+	pos := 0
+	for pos < len(bytes) {
+		line_start := pos
+		for pos < len(bytes) && bytes[pos] != '\n' do pos += 1
+		line := trim_ws(source[line_start:pos])
+		if pos < len(bytes) do pos += 1
+		if strings.has_prefix(line, "// host:") {
+			if trim_ws(line[8:]) == "linux" {
+				host_linux = true
+			}
+		} else if strings.has_prefix(line, "// error:") {
+			expects_error = true
+		} else if strings.has_prefix(line, "// run:") {
+			if run_count < len(runs) {
+				d, dok := parse_run_directive(trim_ws(line[7:]))
+				if dok {
+					runs[run_count] = d
+					run_count += 1
+				}
+			}
+		} else if strings.has_prefix(line, "// code:") {
+			if code_proc_count < len(code_procs) {
+				cname, _, has_colon := strings.cut_byte(trim_ws(line[8:]), ':')
+				cname = trim_ws(cname)
+				if has_colon && len(cname) > 0 {
+					code_procs[code_proc_count] = cname
+					code_proc_count += 1
+				}
+			}
+		}
+	}
+
+	program, ok := checker.program_create(arena)
+	if !ok do return false
+	defer checker.program_destroy_workspaces(&program)
+	test_target := codegen.Target_OS.Linux if host_linux else default_target_os()
+	apply_cli_options(&program, collections, defines, test_target)
+
+	checked := checker.load_program(&program, file_path) && checker.check_program(&program)
+	if expects_error {
+		if !checked || program.error_count > 0 {
+			return true
+		}
+		write_fail_prefix(STDERR_FD)
+		checker.sys_write_fd(STDERR_FD, file_path)
+		checker.sys_write_fd(STDERR_FD, ": expected compile error, but check succeeded\n")
+		return false
+	}
+	if !checked {
+		write_fail_prefix(STDERR_FD)
+		checker.sys_write_fd(STDERR_FD, file_path)
+		checker.sys_write_fd(STDERR_FD, "\n")
+		checker.sys_write_fd(STDERR_FD, strings.to_string(&program.error_output))
+		return false
+	}
+
+	// Verify every procedure named in `// code:` directives exists in module 0.
+	for ci in 0 ..< code_proc_count {
+		csym := checker.lookup_module_symbol(&program, 0, code_procs[ci])
+		if csym == 0 || program.symbols[csym].kind != .Proc {
+			write_fail_prefix(STDERR_FD)
+			checker.sys_write_fd(STDERR_FD, file_path)
+			checker.sys_write_fd(STDERR_FD, ": // code: procedure not found: ")
+			checker.sys_write_fd(STDERR_FD, code_procs[ci])
+			checker.sys_write_fd(STDERR_FD, "\n")
+			return false
+		}
+	}
+
+	// Collect any `@(test)` procedures declared in module 0.
+	test_procs: [64]string
+	test_proc_count := 0
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		s := program.symbols[sid]
+		if s.kind == .Proc && s.module_index == 0 && s.is_test && test_proc_count < len(test_procs) {
+			test_procs[test_proc_count] = s.name
+			test_proc_count += 1
+		}
+	}
+
+	if run_count == 0 && test_proc_count == 0 {
+		return true
+	}
+	#if target.OS == .Windows {
+		if host_linux {
+			return true
+		}
+	}
+
+	// Build a synthetic test harness in the same module so `// run:` and `@(test)` execute natively.
+	mod_name := detect_module_name(source)
+	hb := strings.builder_make(0, memory.arena_allocator(arena))
+	_, _ = strings.builder_write_string(&hb, "#module ")
+	_, _ = strings.builder_write_string(&hb, mod_name)
+	_, _ = strings.builder_write_string(&hb, "\n__fm_test_entry :: proc() -> int {\n")
+	for ri in 0 ..< run_count {
+		r := runs[ri]
+		call_code := format_run_call(arena, &program, r)
+		sym := checker.lookup_module_symbol(&program, 0, r.proc_name)
+		is_bool_ret := false
+		is_u64_ret := false
+		if sym != 0 && program.symbols[sym].kind == .Proc {
+			ret_t := program.types[program.symbols[sym].type_id].return_type
+			if ret_t != checker.TYPE_INVALID {
+				ur := checker.type_unwrap_distinct(&program, ret_t)
+				rt := program.types[ur]
+				if rt.kind == .Bool do is_bool_ret = true
+				else if rt.kind == .Int && !checker.type_is_signed(&program, ur) && rt.size == 8 do is_u64_ret = true
+			}
+		}
+		if is_bool_ret {
+			_, _ = strings.builder_write_string(&hb, "\tif (i64(1) if (")
+			_, _ = strings.builder_write_string(&hb, call_code)
+			_, _ = strings.builder_write_string(&hb, ") else i64(0)) != i64(")
+			_, _ = strings.builder_write_string(&hb, r.expected)
+			_, _ = strings.builder_write_string(&hb, ") do return ")
+			_, _ = strings.builder_write_i64(&hb, i64(ri + 1))
+			_ = strings.builder_write_byte(&hb, '\n')
+		} else if is_u64_ret {
+			_, _ = strings.builder_write_string(&hb, "\tif u64(")
+			_, _ = strings.builder_write_string(&hb, call_code)
+			_, _ = strings.builder_write_string(&hb, ") != u64(")
+			_, _ = strings.builder_write_string(&hb, r.expected)
+			_, _ = strings.builder_write_string(&hb, ") do return ")
+			_, _ = strings.builder_write_i64(&hb, i64(ri + 1))
+			_ = strings.builder_write_byte(&hb, '\n')
+		} else {
+			_, _ = strings.builder_write_string(&hb, "\tif i64(")
+			_, _ = strings.builder_write_string(&hb, call_code)
+			_, _ = strings.builder_write_string(&hb, ") != i64(")
+			_, _ = strings.builder_write_string(&hb, r.expected)
+			_, _ = strings.builder_write_string(&hb, ") do return ")
+			_, _ = strings.builder_write_i64(&hb, i64(ri + 1))
+			_ = strings.builder_write_byte(&hb, '\n')
+		}
+	}
+	for ti in 0 ..< test_proc_count {
+		_ = strings.builder_write_byte(&hb, '\t')
+		_, _ = strings.builder_write_string(&hb, test_procs[ti])
+		_, _ = strings.builder_write_string(&hb, "()\n")
+	}
+	_, _ = strings.builder_write_string(&hb, "\treturn 0\n}\n")
+	harness_raw := strings.to_string(&hb)
+
+	// Reclaim pass-1 `program` arena allocations and workspace mappings before creating `prog2`.
+	checker.program_destroy_workspaces(&program)
+	harness_src := harness_raw
+	harness_temp: []u8
+	defer sys_free_temp(harness_temp)
+	if len(harness_raw) > 0 {
+		if hslab, hok := sys_alloc_temp(len(harness_raw) + 4096); hok {
+			harness_temp = hslab
+			_ = memory.bytes_copy(hslab[:len(harness_raw)], transmute([]u8)harness_raw)
+			memory.arena_reset(arena, mark)
+			harness_src = transmute(string)(hslab[:len(harness_raw)])
+		}
+	}
+
+	prog2, ok2 := checker.program_create(arena)
+	if !ok2 do return false
+	defer checker.program_destroy_workspaces(&prog2)
+	apply_cli_options(&prog2, collections, defines, default_target_os())
+	if !checker.load_program(&prog2, file_path, harness_src) || !checker.check_program(&prog2) {
+		write_fail_prefix(STDERR_FD)
+		checker.sys_write_fd(STDERR_FD, file_path)
+		checker.sys_write_fd(STDERR_FD, " (harness check)\n")
+		checker.sys_write_fd(STDERR_FD, strings.to_string(&prog2.error_output))
+		return false
+	}
+	entry_sym := checker.lookup_module_symbol(&prog2, 0, "__fm_test_entry")
+	if entry_sym == 0 do return false
+	prog2.entry_symbol = entry_sym
+
+	tmp_path := make_temp_bin_path(arena, "test", seq)
+	if !emit_host_executable(arena, &prog2, tmp_path, release_mode, no_simd) {
+		write_fail_prefix(STDERR_FD)
+		checker.sys_write_fd(STDERR_FD, file_path)
+		checker.sys_write_fd(STDERR_FD, ": codegen failed\n")
+		return false
+	}
+
+	rc, exec_ok := exec_and_unlink(arena, tmp_path, nil, envp, 5)
+	if !exec_ok || rc != 0 {
+		write_fail_prefix(STDERR_FD)
+		checker.sys_write_fd(STDERR_FD, file_path)
+		checker.sys_write_fd(STDERR_FD, ": runtime failure (exit=")
+		print_int(STDERR_FD, i64(rc))
+		checker.sys_write_fd(STDERR_FD, ")\n")
+		return false
+	}
+	return true
+}
+
+// Runs `formula test <file|dir>` and prints a summary count of passing test files.
+command_test :: proc(arena: ^memory.Arena, root_path: string, collections_buf: []Cli_Pair, initial_collection_count: int, defines: []Cli_Pair, release_mode: bool, no_simd: bool, envp: [^][^]u8) -> int {
+	collection_count := initial_collection_count
+	has_tests_col := false
+	for ci in 0 ..< collection_count {
+		if collections_buf[ci].name == "tests" do has_tests_col = true
+	}
+	if !has_tests_col && collection_count < len(collections_buf) {
+		tdir := checker.path_folder(root_path) if strings.has_suffix(root_path, ".fm") else root_path
+		collections_buf[collection_count] = Cli_Pair{name = "tests", value = tdir}
+		collection_count += 1
+	}
+
+	if strings.has_suffix(root_path, ".fm") {
+		passed := run_single_test_file(arena, root_path, collections_buf[:collection_count], defines, release_mode, no_simd, envp, 0)
+		if g_color_stdout do checker.sys_write_fd(STDOUT_FD, ANSI_SUCCESS if passed else ANSI_ERROR)
+		print_int(STDOUT_FD, 1 if passed else 0)
+		checker.sys_write_fd(STDOUT_FD, " of 1 test files pass")
+		if g_color_stdout do checker.sys_write_fd(STDOUT_FD, ANSI_RESET)
+		checker.sys_write_fd(STDOUT_FD, "\n")
+		return 0 if passed else 1
+	}
+
+	fm_names, list_ok := checker.sys_list_fm_files(arena, root_path)
+	if !list_ok || len(fm_names) == 0 {
+		write_error_prefix(STDERR_FD)
+		checker.sys_write_fd(STDERR_FD, "cannot list test directory or no .fm files found\n")
+		return 1
+	}
+	passed_count := 0
+	for fi in 0 ..< len(fm_names) {
+		full := checker.path_join(arena, root_path, fm_names[fi])
+		if run_single_test_file(arena, full, collections_buf[:collection_count], defines, release_mode, no_simd, envp, fi) {
+			passed_count += 1
+		}
+	}
+	all_passed := passed_count == len(fm_names)
+	if g_color_stdout do checker.sys_write_fd(STDOUT_FD, ANSI_SUCCESS if all_passed else ANSI_ERROR)
+	print_int(STDOUT_FD, i64(passed_count))
+	checker.sys_write_fd(STDOUT_FD, " of ")
+	print_int(STDOUT_FD, i64(len(fm_names)))
+	checker.sys_write_fd(STDOUT_FD, " test files pass")
+	if g_color_stdout do checker.sys_write_fd(STDOUT_FD, ANSI_RESET)
+	checker.sys_write_fd(STDOUT_FD, "\n")
+	return 0 if all_passed else 1
+}

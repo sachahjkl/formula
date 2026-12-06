@@ -1,0 +1,2259 @@
+#module checker
+
+// Compile-time constant expression evaluation (`eval_const_int`, `eval_const_float`,
+// `eval_const_string`, `eval_const_u128`, aggregate constants, and range checks).
+
+#import "base:intrinsics"
+#import "base:target"
+#import "std:memory"
+#import "std:strings"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+
+// Returns true when `node` is an untyped constant integer expression (so implicit conversion checks range).
+expr_is_untyped_const_int :: proc(bc: ^Body_Checker, node: u32) -> bool {
+	if node == parser.NO_NODE do return false
+	p := bc.program
+	f := &p.files[bc.file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Int || n.kind == .Expr_Char do return true
+	if n.kind == .Expr_Ident {
+		name := node_tok_text(p, bc.file_index, n.token)
+		if _, is_local := body_lookup_local(bc, name); is_local do return false
+		if lc_idx, is_lconst := body_lookup_local_const(bc, name); is_lconst {
+			return bc.local_consts[lc_idx].type_id == TYPE_UNTYPED_INT
+		}
+		sym := lookup_module_symbol_in_file(p, bc.module_index, bc.file_index, name)
+		if sym != 0 && p.symbols[sym].kind == .Const {
+			if !p.symbols[sym].const_evaluated && !p.symbols[sym].const_busy {
+				_, _ = eval_const_symbol(p, sym)
+			}
+			s := p.symbols[sym]
+			return s.const_evaluated && !s.const_is_string && !s.const_is_array && !s.const_is_float && s.type_id == TYPE_UNTYPED_INT
+		}
+		return false
+	}
+	if n.kind == .Expr_Unary {
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Minus || tk == .Plus || tk == .Tilde do return expr_is_untyped_const_int(bc, n.a)
+	}
+	if n.kind == .Expr_Binary {
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Plus || tk == .Minus || tk == .Star || tk == .Slash || tk == .Percent || tk == .Percent_Percent || tk == .Ampersand || tk == .Pipe || tk == .Tilde || tk == .Ampersand_Tilde || tk == .Shift_Left || tk == .Shift_Right {
+			return expr_is_untyped_const_int(bc, n.a) && expr_is_untyped_const_int(bc, n.b)
+		}
+	}
+	return false
+}
+
+// Checks whether an untyped constant integer `val` fits in concrete integer type `target_tid`.
+check_const_fits_int_type :: proc(p: ^Program, file_index: u32, tok: u32, val: i64, target_tid: u32) {
+	if target_tid == TYPE_INVALID do return
+	ut := type_unwrap_distinct(p, target_tid)
+	t := p.types[ut]
+	if t.kind != .Int || t.size == 0 || t.size >= 8 do return
+	bits := u64(t.size) * 8
+	if t.is_signed {
+		lo := -(i64(1) << (bits - 1))
+		hi := (i64(1) << (bits - 1)) - 1
+		if val < lo || val > hi {
+			program_error(p, file_index, tok, "this constant does not fit in the target integer type")
+		}
+	} else {
+		hi := (i64(1) << bits) - 1
+		if val < 0 || val > hi {
+			program_error(p, file_index, tok, "this constant does not fit in the target integer type")
+		}
+	}
+}
+eval_floored_mod :: proc(lv: i64, rv: i64, is_signed: bool) -> i64 {
+	if rv == 0 do return 0
+	if !is_signed do return i64(u64(lv) % u64(rv))
+	r := lv % rv
+	if r != 0 && ((r < 0) != (rv < 0)) {
+		r += rv
+	}
+	return r
+}
+
+type_int_bounds :: proc(p: ^Program, tid: u32) -> (lo: i64, hi: i64, is_signed: bool) {
+	t := p.types[type_unwrap_distinct(p, tid)]
+	sz := t.size
+	if sz == 0 do sz = 8
+	if t.is_signed {
+		if sz == 1 do return -128, 127, true
+		if sz == 2 do return -32768, 32767, true
+		if sz == 4 do return -2147483648, 2147483647, true
+		hi64 := i64(0x7FFFFFFFFFFFFFFF)
+		return -hi64 - 1, hi64, true
+	}
+	if sz == 1 do return 0, 255, false
+	if sz == 2 do return 0, 65535, false
+	if sz == 4 do return 0, 4294967295, false
+	return 0, i64(-1), false
+}
+
+eval_checked_int :: proc(p: ^Program, tid: u32, op: lexer.Token_Kind, lv: i64, rv: i64) -> (res: i64, ok: bool) {
+	t := p.types[type_unwrap_distinct(p, tid)]
+	sz := t.size
+	if sz == 0 do sz = 8
+	lo, hi, is_signed := type_int_bounds(p, tid)
+	if is_signed {
+		if sz < 8 {
+			a := truncate_const(p, tid, lv)
+			b := truncate_const(p, tid, rv)
+			r := i64(0)
+			if op == .Plus_Question || op == .Plus_Pipe do r = a + b
+			else if op == .Minus_Question || op == .Minus_Pipe do r = a - b
+			else do r = a * b
+			if r < lo || r > hi do return truncate_const(p, tid, r), false
+			return r, true
+		}
+		if op == .Plus_Question || op == .Plus_Pipe {
+			r := i64(u64(lv) + u64(rv))
+			overflow := (rv > 0 && lv > hi - rv) || (rv < 0 && lv < lo - rv)
+			return r, !overflow
+		}
+		if op == .Minus_Question || op == .Minus_Pipe {
+			r := i64(u64(lv) - u64(rv))
+			overflow := (rv < 0 && lv > hi + rv) || (rv > 0 && lv < lo + rv)
+			return r, !overflow
+		}
+		// Signed 64-bit multiply overflow check.
+		if lv == 0 || rv == 0 do return 0, true
+		if (lv == lo && rv == -1) || (rv == lo && lv == -1) do return lo, false
+		r := i64(u64(lv) * u64(rv))
+		if r / lv != rv do return r, false
+		return r, true
+	}
+	// Unsigned checked ops.
+	if sz < 8 {
+		mask := u64(hi)
+		a := u64(lv) & mask
+		b := u64(rv) & mask
+		if op == .Plus_Question || op == .Plus_Pipe {
+			r := a + b
+			return i64(r & mask), r <= mask
+		}
+		if op == .Minus_Question || op == .Minus_Pipe {
+			if a < b do return i64((a - b) & mask), false
+			return i64(a - b), true
+		}
+		r := a * b
+		return i64(r & mask), r <= mask
+	}
+	ua := u64(lv)
+	ub := u64(rv)
+	if op == .Plus_Question || op == .Plus_Pipe {
+		r := ua + ub
+		return i64(r), r >= ua
+	}
+	if op == .Minus_Question || op == .Minus_Pipe {
+		return i64(ua - ub), ua >= ub
+	}
+	if ua == 0 || ub == 0 do return 0, true
+	r := ua * ub
+	return i64(r), (r / ua) == ub
+}
+
+eval_saturating_int :: proc(p: ^Program, tid: u32, op: lexer.Token_Kind, lv: i64, rv: i64) -> i64 {
+	res, ok := eval_checked_int(p, tid, op, lv, rv)
+	if ok do return res
+	lo, hi, is_signed := type_int_bounds(p, tid)
+	if !is_signed {
+		if op == .Minus_Pipe do return 0
+		return hi
+	}
+	if op == .Plus_Pipe {
+		if rv < 0 do return lo
+		return hi
+	}
+	if op == .Minus_Pipe {
+		if rv > 0 do return lo
+		return hi
+	}
+	// Multiply saturation: sign of product determines hi vs lo.
+	neg := (lv < 0) != (rv < 0)
+	return lo if neg else hi
+}
+
+// Returns the explicit (typed) Type_Id of a compile-time constant expression, or TYPE_INVALID if untyped.
+infer_const_explicit_type :: proc(p: ^Program, file_index: u32, node: u32) -> u32 {
+	if node == parser.NO_NODE do return TYPE_INVALID
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Bool do return TYPE_UNTYPED_BOOL
+	if n.kind == .Expr_Cast || n.kind == .Expr_Transmute do return resolve_type_node(p, file_index, n.a)
+	if n.kind == .Expr_Directive && node_tok_text(p, file_index, n.token) == "#defined" do return TYPE_UNTYPED_BOOL
+	if n.kind == .Expr_Compound && n.a != parser.NO_NODE do return resolve_compound_const_type(p, file_index, node)
+	if n.kind == .Expr_Call && n.a != parser.NO_NODE {
+		callee := f.ast.nodes[n.a]
+		if callee.kind == .Expr_Ident {
+			cname := node_tok_text(p, file_index, callee.token)
+			if (cname == "min" || cname == "max") && n.b != parser.NO_NODE && f.ast.nodes[n.b].next == parser.NO_NODE {
+				saved_err := p.error_count
+				saved_sup := p.suppress_errors
+				p.suppress_errors = true
+				mt := resolve_type_node(p, file_index, n.b)
+				p.suppress_errors = saved_sup
+				if p.error_count == saved_err && mt != TYPE_INVALID {
+					ensure_type_layout(p, mt)
+					mu := p.types[type_unwrap_distinct(p, mt)]
+					if mu.kind == .Int || mu.kind == .Enum || mu.kind == .Float do return mt
+				}
+				p.error_count = saved_err
+			}
+			prim := primitive_type_lookup(cname)
+			if prim != TYPE_INVALID do return prim
+			tsym := lookup_module_symbol_in_file(p, f.module_index, file_index, cname)
+			if tsym != 0 && p.symbols[tsym].kind == .Type && !p.symbols[tsym].is_polymorphic {
+				return resolve_type_symbol(p, tsym)
+			}
+		} else if callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && f.ast.nodes[callee.a].kind == .Expr_Ident {
+			tmod, is_imp := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[callee.a].token))
+			if is_imp {
+				tsym := lookup_module_symbol(p, tmod, node_tok_text(p, file_index, callee.token))
+				if tsym != 0 && p.symbols[tsym].kind == .Type && !p.symbols[tsym].is_polymorphic {
+					return resolve_type_symbol(p, tsym)
+				}
+			}
+		}
+		return TYPE_INVALID
+	}
+	if n.kind == .Expr_Ident {
+		iname := node_tok_text(p, file_index, n.token)
+		pvt, _, pv_ok := lookup_poly_val_binding(p, iname)
+		if pv_ok && pvt != TYPE_INVALID && pvt != TYPE_UNTYPED_INT && pvt != TYPE_UNTYPED_FLOAT && pvt != TYPE_UNTYPED_BOOL && pvt != TYPE_UNTYPED_STRING {
+			return pvt
+		}
+		sym := lookup_module_symbol_in_file(p, f.module_index, file_index, iname)
+		if sym != 0 && p.symbols[sym].kind == .Const {
+			if !p.symbols[sym].const_evaluated && !p.symbols[sym].const_busy {
+				_, _ = eval_const_symbol(p, sym)
+			}
+			st := p.symbols[sym].type_id
+			if st != TYPE_INVALID && st != TYPE_UNTYPED_INT && st != TYPE_UNTYPED_FLOAT && st != TYPE_UNTYPED_BOOL && st != TYPE_UNTYPED_STRING {
+				return st
+			}
+		}
+		return TYPE_INVALID
+	}
+	if n.kind == .Expr_Selector && n.a != parser.NO_NODE {
+		base_node := f.ast.nodes[n.a]
+		member := node_tok_text(p, file_index, n.token)
+		if member == "first" || member == "last" {
+			bt := infer_const_explicit_type(p, file_index, n.a)
+			if bt != TYPE_INVALID && p.types[bt].kind == .Bit_Set {
+				et := p.types[bt].element_type
+				if et != TYPE_INVALID && p.types[et].kind == .Enum do return et
+			}
+		}
+		if base_node.kind == .Expr_Ident {
+			base_name := node_tok_text(p, file_index, base_node.token)
+			tmod, is_imp := lookup_import(p, file_index, base_name)
+			if is_imp {
+				sym := lookup_module_symbol(p, tmod, member)
+				if sym != 0 && p.symbols[sym].kind == .Const {
+					if !p.symbols[sym].const_evaluated && !p.symbols[sym].const_busy {
+						_, _ = eval_const_symbol(p, sym)
+					}
+					st := p.symbols[sym].type_id
+					if st != TYPE_INVALID && st != TYPE_UNTYPED_INT && st != TYPE_UNTYPED_FLOAT && st != TYPE_UNTYPED_BOOL && st != TYPE_UNTYPED_STRING {
+						return st
+					}
+				}
+				return TYPE_INVALID
+			}
+			pbt, is_pb := lookup_poly_binding(p, base_name)
+			if is_pb {
+				ensure_type_layout(p, pbt)
+				if p.types[pbt].kind == .Enum do return pbt
+			}
+			sym := lookup_module_symbol_in_file(p, f.module_index, file_index, base_name)
+			if sym != 0 && p.symbols[sym].kind == .Type {
+				et := resolve_type_symbol(p, sym)
+				ensure_type_layout(p, et)
+				if p.types[et].kind == .Enum do return et
+			}
+		}
+		if base_node.kind == .Expr_Selector && base_node.a != parser.NO_NODE {
+			mod_node := f.ast.nodes[base_node.a]
+			if mod_node.kind == .Expr_Ident {
+				tmod, is_imp := lookup_import(p, file_index, node_tok_text(p, file_index, mod_node.token))
+				if is_imp {
+					sym := lookup_module_symbol(p, tmod, node_tok_text(p, file_index, base_node.token))
+					if sym != 0 && p.symbols[sym].kind == .Type {
+						et := resolve_type_symbol(p, sym)
+						ensure_type_layout(p, et)
+						if p.types[et].kind == .Enum do return et
+					}
+				}
+			}
+		}
+		return TYPE_INVALID
+	}
+	if n.kind == .Expr_Unary {
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Bang do return TYPE_UNTYPED_BOOL
+		return infer_const_explicit_type(p, file_index, n.a)
+	}
+	if n.kind == .Expr_Binary {
+		btk := f.ast.tokens[n.token].kind
+		if btk == .Equal_Equal || btk == .Bang_Equal || btk == .Less || btk == .Less_Equal || btk == .Greater || btk == .Greater_Equal || btk == .Logical_And || btk == .Logical_Or || btk == .Keyword_In || btk == .Keyword_Not_In {
+			return TYPE_UNTYPED_BOOL
+		}
+		if btk == .Shift_Left || btk == .Shift_Right {
+			return infer_const_explicit_type(p, file_index, n.a)
+		}
+		lt := infer_const_explicit_type(p, file_index, n.a)
+		if lt != TYPE_INVALID do return lt
+		return infer_const_explicit_type(p, file_index, n.b)
+	}
+	if n.kind == .Expr_Ternary {
+		cv, cok := eval_const_int(p, file_index, n.a)
+		if cok {
+			return infer_const_explicit_type(p, file_index, n.b if cv != 0 else n.c)
+		}
+		lt := infer_const_explicit_type(p, file_index, n.b)
+		if lt != TYPE_INVALID do return lt
+		return infer_const_explicit_type(p, file_index, n.c)
+	}
+	return TYPE_INVALID
+}
+
+eval_const_expr_type :: proc(p: ^Program, file_index: u32, node: u32) -> u32 {
+	if node == parser.NO_NODE do return TYPE_INT
+	t := infer_const_explicit_type(p, file_index, node)
+	if t != TYPE_INVALID do return t
+	return TYPE_INT
+}
+
+lookup_define :: proc(p: ^Program, name: string) -> (val: string, found: bool) {
+	for i in 0 ..< int(p.define_count) {
+		if p.defines[i].name == name do return p.defines[i].value, true
+	}
+	return "", false
+}
+
+// Evaluates a compile-time constant string expression allocating temporary string bytes in `arena`
+// (safe to call concurrently across codegen/IR worker threads when `arena` is worker-private).
+eval_const_string_in :: proc(arena: ^memory.Arena, p: ^Program, file_index: u32, node: u32) -> (value: string, ok: bool) {
+	if node == parser.NO_NODE do return "", false
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_String {
+		return lexer.unescape_string(arena, node_tok_text(p, file_index, n.token))
+	}
+	if n.kind == .Expr_Directive {
+		dname := node_tok_text(p, file_index, n.token)
+		if dname == "#file" do return f.path, true
+		if dname == "#config" {
+			cname := node_tok_text(p, file_index, f.ast.nodes[n.a].token)
+			dval, found := lookup_define(p, cname)
+			if found do return dval, true
+			return eval_const_string_in(arena, p, file_index, n.b)
+		}
+		if dname == "#load" {
+			rel, rok := eval_const_string_in(arena, p, file_index, n.a)
+			if !rok do return "", false
+			base := path_folder(f.path)
+			full := rel
+			if !strings.has_prefix(rel, "/") {
+				full = path_normalize(arena, path_join(arena, base, rel))
+			}
+			bytes, read_ok := sys_read_file(arena, full)
+			if !read_ok do return "", false
+			return transmute(string)bytes, true
+		}
+	}
+	if n.kind == .Expr_Cast {
+		return eval_const_string_in(arena, p, file_index, n.b)
+	}
+	if n.kind == .Expr_Call && n.a != parser.NO_NODE && n.b != parser.NO_NODE && f.ast.nodes[n.b].next == parser.NO_NODE {
+		cn := f.ast.nodes[n.a]
+		if cn.kind == .Expr_Ident {
+			cname := node_tok_text(p, file_index, cn.token)
+			if cname == "cstring" || cname == "string" {
+				return eval_const_string_in(arena, p, file_index, n.b)
+			}
+			tsym := lookup_module_symbol_in_file(p, f.module_index, file_index, cname)
+			if tsym != 0 && p.symbols[tsym].kind == .Type && !p.symbols[tsym].is_polymorphic {
+				tid := type_unwrap_distinct(p, resolve_type_symbol(p, tsym))
+				if p.types[tid].kind == .String || p.types[tid].kind == .Cstring {
+					return eval_const_string_in(arena, p, file_index, n.b)
+				}
+			}
+		}
+	}
+	if n.kind == .Expr_Binary && f.ast.tokens[n.token].kind == .Plus {
+		ls, lok := eval_const_string_in(arena, p, file_index, n.a)
+		if lok {
+			rs, rok := eval_const_string_in(arena, p, file_index, n.b)
+			if rok {
+				b := strings.builder_make(0, memory.arena_allocator(arena))
+				_, _ = strings.builder_write_string(&b, ls)
+				_, _ = strings.builder_write_string(&b, rs)
+				return strings.to_string(&b), true
+			}
+		}
+		return "", false
+	}
+	if n.kind == .Expr_Ternary {
+		cv, cok := eval_const_int(p, file_index, n.a)
+		if !cok do return "", false
+		if cv != 0 do return eval_const_string_in(arena, p, file_index, n.b)
+		return eval_const_string_in(arena, p, file_index, n.c)
+	}
+	if n.kind == .Expr_Run {
+		if p.parallel_mode {
+			p.parallel_abort = true
+			return "", false
+		}
+		cid, _, rok := eval_comptime_run(p, file_index, n.a, TYPE_STRING)
+		if rok && p.ct_values[cid].kind == .String do return p.ct_values[cid].str_val, true
+		return "", false
+	}
+	if n.kind == .Expr_Ident {
+		nsym := f.node_symbols[node]
+		if nsym >= LOCAL_SYMBOL_BASE || (nsym >= 0x60000000 && nsym < LOCAL_SYMBOL_BASE) {
+			return "", false
+		}
+		if nsym > 0 && nsym < CT_SYMBOL_BASE && p.symbols[nsym].kind == .Global {
+			return "", false
+		}
+		if nsym >= CT_SYMBOL_BASE && nsym < 0x20000000 {
+			cid := nsym - CT_SYMBOL_BASE
+			if cid < p.ct_value_count && p.ct_values[cid].kind == .String {
+				return p.ct_values[cid].str_val, true
+			}
+		}
+		iname := node_tok_text(p, file_index, n.token)
+		for lci := int(p.local_const_count) - 1; lci >= 0; lci -= 1 {
+			if p.local_const_names[lci] == iname {
+				lcid := p.local_const_ct_ids[lci]
+				if lcid != 0 && lcid < p.ct_value_count && p.ct_values[lcid].kind == .String {
+					return p.ct_values[lcid].str_val, true
+				}
+			}
+		}
+		sym := lookup_module_symbol_in_file(p, f.module_index, file_index, iname)
+		if sym == 0 || p.symbols[sym].kind != .Const do return "", false
+		_ = eval_const_symbol(p, sym)
+		if p.symbols[sym].const_evaluated && p.symbols[sym].const_is_string {
+			return p.symbols[sym].const_string, true
+		}
+		return "", false
+	}
+	if n.kind == .Expr_Selector && n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident {
+		tmod, is_imp := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[n.a].token))
+		if is_imp {
+			sym := lookup_module_symbol(p, tmod, node_tok_text(p, file_index, n.token))
+			if sym != 0 && p.symbols[sym].kind == .Const {
+				_ = eval_const_symbol(p, sym)
+				if p.symbols[sym].const_evaluated && p.symbols[sym].const_is_string {
+					return p.symbols[sym].const_string, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+// Evaluates a compile-time constant string expression (for `#assert(NAME == "large")`).
+eval_const_string :: proc(p: ^Program, file_index: u32, node: u32) -> (value: string, ok: bool) {
+	return eval_const_string_in(p.arena, p, file_index, node)
+}
+
+// Returns the enum Type_Id of a compile-time constant expression if known (for `target.OS == .Linux`).
+const_expr_enum_type :: proc(p: ^Program, file_index: u32, node: u32) -> u32 {
+	if node == parser.NO_NODE do return TYPE_INVALID
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Ident {
+		iname := node_tok_text(p, file_index, n.token)
+		pvt, _, pv_ok := lookup_poly_val_binding(p, iname)
+		if pv_ok && pvt != TYPE_INVALID && p.types[pvt].kind == .Enum do return pvt
+		sym := lookup_module_symbol_in_file(p, f.module_index, file_index, iname)
+		if sym != 0 && p.symbols[sym].kind == .Const {
+			_, _ = eval_const_symbol(p, sym)
+			tid := p.symbols[sym].type_id
+			if tid != TYPE_INVALID && p.types[tid].kind == .Enum do return tid
+		}
+		return TYPE_INVALID
+	}
+	if n.kind == .Expr_Selector && n.a != parser.NO_NODE {
+		base_node := f.ast.nodes[n.a]
+		member := node_tok_text(p, file_index, n.token)
+		if member == "first" || member == "last" {
+			bt := eval_const_expr_type(p, file_index, n.a)
+			if bt != TYPE_INVALID && p.types[bt].kind == .Bit_Set {
+				et := p.types[bt].element_type
+				if et != TYPE_INVALID && p.types[et].kind == .Enum do return et
+			}
+		}
+		if base_node.kind == .Expr_Ident {
+			base_name := node_tok_text(p, file_index, base_node.token)
+			target_mod, is_imp := lookup_import(p, file_index, base_name)
+			if is_imp {
+				sym := lookup_module_symbol(p, target_mod, member)
+				if sym != 0 && p.symbols[sym].kind == .Const {
+					_, _ = eval_const_symbol(p, sym)
+					tid := p.symbols[sym].type_id
+					if tid != TYPE_INVALID && p.types[tid].kind == .Enum do return tid
+				}
+				return TYPE_INVALID
+			}
+			pbt, is_pb := lookup_poly_binding(p, base_name)
+			if is_pb {
+				ensure_type_layout(p, pbt)
+				if p.types[pbt].kind == .Enum do return pbt
+			}
+			sym := lookup_module_symbol_in_file(p, f.module_index, file_index, base_name)
+			if sym != 0 && p.symbols[sym].kind == .Type {
+				tid := resolve_type_symbol(p, sym)
+				if tid != TYPE_INVALID && p.types[tid].kind == .Enum do return tid
+			}
+		}
+		if base_node.kind == .Expr_Selector && base_node.a != parser.NO_NODE {
+			mod_node := f.ast.nodes[base_node.a]
+			if mod_node.kind == .Expr_Ident {
+				target_mod, is_imp := lookup_import(p, file_index, node_tok_text(p, file_index, mod_node.token))
+				if is_imp {
+					sym := lookup_module_symbol(p, target_mod, node_tok_text(p, file_index, base_node.token))
+					if sym != 0 && p.symbols[sym].kind == .Type {
+						tid := resolve_type_symbol(p, sym)
+						if tid != TYPE_INVALID && p.types[tid].kind == .Enum do return tid
+					}
+				}
+			}
+		}
+	}
+	return TYPE_INVALID
+}
+
+eval_type_is :: proc(p: ^Program, name: string, tid: u32) -> bool {
+	if tid == TYPE_INVALID do return false
+	ensure_type_layout(p, tid)
+	t := p.types[tid]
+	u := p.types[type_unwrap_distinct(p, tid)]
+	if name == "type_is_integer" do return u.kind == .Int || u.kind == .Untyped_Int
+	if name == "type_is_float" do return u.kind == .Float || u.kind == .Untyped_Float
+	if name == "type_is_boolean" do return u.kind == .Bool || u.kind == .Untyped_Bool
+	if name == "type_is_enum" do return u.kind == .Enum
+	if name == "type_is_pointer" do return u.kind == .Pointer || u.kind == .Rawptr
+	if name == "type_is_multi_pointer" do return u.kind == .Pointer && u.is_multi
+	if name == "type_is_slice" do return u.kind == .Slice
+	if name == "type_is_array" do return u.kind == .Array
+	if name == "type_is_struct" do return u.kind == .Struct
+	if name == "type_is_union" do return u.kind == .Union
+	if name == "type_is_bit_set" do return u.kind == .Bit_Set
+	if name == "type_is_simd_vector" || name == "type_is_simd" do return u.kind == .Simd
+	if name == "type_is_string" do return u.kind == .String || u.kind == .Untyped_String || u.kind == .Cstring
+	if name == "type_is_proc" do return u.kind == .Proc
+	if name == "type_is_distinct" do return t.kind == .Distinct
+	if name == "type_is_signed" do return u.is_signed
+	if name == "type_is_unsigned" do return (u.kind == .Int && !u.is_signed)
+	if name == "type_is_numeric" do return u.kind == .Int || u.kind == .Float || u.kind == .Untyped_Int || u.kind == .Untyped_Float
+	if name == "type_is_ordered" do return u.kind == .Int || u.kind == .Float || u.kind == .Enum || u.kind == .String
+	if name == "type_is_simple_compare" {
+		if u.kind == .Int || u.kind == .Bool || u.kind == .Enum || u.kind == .Pointer || u.kind == .Rawptr || u.kind == .Bit_Set do return true
+		if u.kind == .Array do return eval_type_is(p, name, u.element_type)
+		if u.kind == .Struct {
+			sum := u64(0)
+			for i in u32(0) ..< u.field_count {
+				ft := p.fields[u.first_field + i].type_id
+				ensure_type_layout(p, ft)
+				if !eval_type_is(p, name, ft) do return false
+				sum += u64(p.types[ft].size)
+			}
+			return sum == u64(u.size)
+		}
+		return false
+	}
+	if name == "type_struct_has_implicit_padding" {
+		if u.kind != .Struct do return false
+		sum := u64(0)
+		for i in u32(0) ..< u.field_count {
+			ft := p.fields[u.first_field + i].type_id
+			ensure_type_layout(p, ft)
+			sum += u64(p.types[ft].size)
+		}
+		return sum < u64(u.size)
+	}
+	return false
+}
+
+eval_type_proc_parameter_count :: proc(p: ^Program, tid: u32) -> i64 {
+	if tid == TYPE_INVALID do return 0
+	ensure_type_layout(p, tid)
+	u := p.types[type_unwrap_distinct(p, tid)]
+	if u.kind != .Proc do return 0
+	return i64(u.field_count)
+}
+
+eval_type_proc_return_count :: proc(p: ^Program, tid: u32) -> i64 {
+	if tid == TYPE_INVALID do return 0
+	ensure_type_layout(p, tid)
+	u := p.types[type_unwrap_distinct(p, tid)]
+	if u.kind != .Proc do return 0
+	return i64(u.return_count)
+}
+
+eval_type_proc_parameter_type :: proc(p: ^Program, tid: u32, index: i64) -> u32 {
+	if tid == TYPE_INVALID || index < 0 do return TYPE_INVALID
+	ensure_type_layout(p, tid)
+	u := p.types[type_unwrap_distinct(p, tid)]
+	if u.kind != .Proc || u64(index) >= u64(u.field_count) do return TYPE_INVALID
+	return p.fields[u.first_field + u32(index)].type_id
+}
+
+eval_type_elem_type :: proc(p: ^Program, tid: u32) -> u32 {
+	if tid == TYPE_INVALID do return TYPE_INVALID
+	ensure_type_layout(p, tid)
+	u := p.types[type_unwrap_distinct(p, tid)]
+	if u.kind == .Pointer || u.kind == .Slice || u.kind == .Array || u.kind == .Simd {
+		return u.element_type
+	}
+	return TYPE_INVALID
+}
+
+eval_type_min_max :: proc(p: ^Program, tid: u32, is_max: bool) -> (val: i64, ok: bool) {
+	if tid == TYPE_INVALID do return 0, false
+	ensure_type_layout(p, tid)
+	u := p.types[type_unwrap_distinct(p, tid)]
+	if u.kind == .Enum {
+		if u.field_count == 0 do return 0, true
+		best := p.enum_values[u.first_field].value
+		for i := u32(1); i < u.field_count; i += 1 {
+			v := p.enum_values[u.first_field + i].value
+			if u.is_signed {
+				if (is_max && v > best) || (!is_max && v < best) do best = v
+			} else {
+				if (is_max && u64(v) > u64(best)) || (!is_max && u64(v) < u64(best)) do best = v
+			}
+		}
+		return best, true
+	}
+	if u.kind == .Int {
+		lo, hi, _ := type_int_bounds(p, tid)
+		return hi if is_max else lo, true
+	}
+	if u.kind == .Float {
+		if u.size == 4 {
+			return i64(u64(0x7F7F_FFFF)) if is_max else i64(u64(0xFF7F_FFFF)), true
+		}
+		if u.size == 8 {
+			return i64(u64(0x7FEF_FFFF_FFFF_FFFF)) if is_max else i64(u64(0xFFEF_FFFF_FFFF_FFFF)), true
+		}
+	}
+	return 0, false
+}
+
+eval_const_u128 :: proc(p: ^Program, file_index: u32, node: u32) -> (lo: u64, hi: u64, ok: bool) {
+	if node == parser.NO_NODE do return 0, 0, false
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Int {
+		lo, hi, _, parsed := lexer.parse_u128_literal(node_tok_text(p, file_index, n.token))
+		return lo, hi, parsed
+	}
+	if p.current_enum_type != TYPE_INVALID {
+		if n.kind == .Expr_Ident || (n.kind == .Expr_Selector && n.a == parser.NO_NODE) {
+			ename := node_tok_text(p, file_index, n.token)
+			et := p.types[p.current_enum_type]
+			for i := et.first_field; i < et.first_field + et.field_count; i += 1 {
+				if p.enum_values[i].name == ename {
+					return u64(p.enum_values[i].value), p.enum_values[i].value_hi, true
+				}
+			}
+		}
+	}
+	if n.kind == .Expr_Unary {
+		tk := f.ast.tokens[n.token].kind
+		vlo, vhi, vok := eval_const_u128(p, file_index, n.a)
+		if !vok do return 0, 0, false
+		if tk == .Plus do return vlo, vhi, true
+		if tk == .Tilde do return ~vlo, ~vhi, true
+		if tk == .Minus {
+			nlo := ~vlo + 1
+			nhi := ~vhi + (1 if nlo == 0 else 0)
+			return nlo, nhi, true
+		}
+		return 0, 0, false
+	}
+	if n.kind == .Expr_Binary {
+		tk := f.ast.tokens[n.token].kind
+		llo, lhi, lok := eval_const_u128(p, file_index, n.a)
+		rlo, rhi, rok := eval_const_u128(p, file_index, n.b)
+		if !lok || !rok do return 0, 0, false
+		if tk == .Plus {
+			slo := llo + rlo
+			shi := lhi + rhi + (1 if slo < llo else 0)
+			return slo, shi, true
+		}
+		if tk == .Minus {
+			dlo := llo - rlo
+			dhi := lhi - rhi - (1 if llo < rlo else 0)
+			return dlo, dhi, true
+		}
+		if tk == .Ampersand do return llo & rlo, lhi & rhi, true
+		if tk == .Pipe do return llo | rlo, lhi | rhi, true
+		if tk == .Tilde do return llo ~ rlo, lhi ~ rhi, true
+		if tk == .Shift_Left {
+			sh := rlo
+			if sh >= 128 do return 0, 0, true
+			if sh == 0 do return llo, lhi, true
+			if sh >= 64 do return 0, llo << (sh - 64), true
+			return llo << sh, (lhi << sh) | (llo >> (64 - sh)), true
+		}
+		if tk == .Shift_Right {
+			sh := rlo
+			if sh >= 128 do return 0, 0, true
+			if sh == 0 do return llo, lhi, true
+			if sh >= 64 do return lhi >> (sh - 64), 0, true
+			return (llo >> sh) | (lhi << (64 - sh)), lhi >> sh, true
+		}
+	}
+	v, vok := eval_const_int(p, file_index, node)
+	if !vok do return 0, 0, false
+	return u64(v), (~u64(0) if v < 0 else 0), true
+}
+
+eval_global_array_len :: proc(p: ^Program, sym: u32) -> (i64, bool) {
+	gs := &p.symbols[sym]
+	gt := gs.type_id
+	if gt == TYPE_INVALID && gs.decl_node != parser.NO_NODE {
+		gf := &p.files[gs.file_index]
+		gd := gf.ast.nodes[gs.decl_node]
+		if gd.a != parser.NO_NODE {
+			gt = resolve_type_node(p, gs.file_index, gd.a)
+		} else if gd.b != parser.NO_NODE {
+			if gf.ast.nodes[gd.b].kind == .Expr_Compound && gf.ast.nodes[gd.b].a != parser.NO_NODE {
+				gt = resolve_compound_const_type(p, gs.file_index, gd.b)
+			} else {
+				gt = eval_const_expr_type(p, gs.file_index, gd.b)
+			}
+		}
+	}
+	if gt == TYPE_INVALID do return 0, false
+	gt = type_unwrap_distinct(p, gt)
+	ensure_type_layout(p, gt)
+	if p.types[gt].kind == .Array || p.types[gt].kind == .Simd {
+		return i64(p.types[gt].array_length), true
+	}
+	return 0, false
+}
+
+// Evaluates a compile-time constant integer or boolean expression.
+eval_const_int :: proc(p: ^Program, file_index: u32, node: u32) -> (value: i64, ok: bool) {
+	if node == parser.NO_NODE do return 0, false
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Type_Pointer || n.kind == .Type_Slice || n.kind == .Type_Array || n.kind == .Type_Simd || n.kind == .Type_Bit_Set || n.kind == .Type_Proc || n.kind == .Type_Struct || n.kind == .Type_Union || n.kind == .Type_Of {
+		tid := resolve_type_node(p, file_index, node)
+		return i64(tid), tid != TYPE_INVALID
+	}
+	if n.kind == .Expr_Directive {
+		dname := node_tok_text(p, file_index, n.token)
+		if dname == "#line" {
+			loc := file_location_of(p, file_index, f.ast.tokens[n.token].start)
+			return i64(loc.line), true
+		}
+		if dname == "#defined" {
+			cname := node_tok_text(p, file_index, f.ast.nodes[n.a].token)
+			_, found_def := lookup_define(p, cname)
+			if found_def do return 1, true
+			if lookup_module_symbol_in_file(p, f.module_index, file_index, cname) != 0 do return 1, true
+			return 0, true
+		}
+		if dname == "#config" {
+			cname := node_tok_text(p, file_index, f.ast.nodes[n.a].token)
+			dval, found := lookup_define(p, cname)
+			if found {
+				if dval == "true" do return 1, true
+				if dval == "false" do return 0, true
+				iv, iok := lexer.parse_integer_literal(dval)
+				if iok do return i64(iv), true
+				return 0, false
+			}
+			return eval_const_int(p, file_index, n.b)
+		}
+		return 0, false
+	}
+	if n.kind == .Expr_Run {
+		if p.parallel_mode {
+			p.parallel_abort = true
+			return 0, false
+		}
+		cid, _, rok := eval_comptime_run(p, file_index, n.a, TYPE_INVALID)
+		if !rok do return 0, false
+		if p.ct_values[cid].kind == .Int do return p.ct_values[cid].int_val, true
+		return 0, false
+	}
+	if n.kind == .Expr_Insert {
+		if p.parallel_mode {
+			p.parallel_abort = true
+			return 0, false
+		}
+		cid, _, rok := eval_comptime_run(p, file_index, node, TYPE_INVALID)
+		if !rok do return 0, false
+		if p.ct_values[cid].kind == .Int do return p.ct_values[cid].int_val, true
+		return 0, false
+	}
+	if n.kind == .Expr_Ternary {
+		cv, cok := eval_const_int(p, file_index, n.a)
+		if !cok do return 0, false
+		if cv != 0 do return eval_const_int(p, file_index, n.b)
+		return eval_const_int(p, file_index, n.c)
+	}
+	if n.kind == .Expr_Int {
+		v, parsed := lexer.parse_integer_literal(node_tok_text(p, file_index, n.token))
+		return i64(v), parsed
+	}
+	if n.kind == .Expr_Char {
+		v, parsed := lexer.unescape_character(node_tok_text(p, file_index, n.token))
+		return i64(v), parsed
+	}
+	if n.kind == .Expr_Bool {
+		if f.ast.tokens[n.token].kind == .Keyword_True do return 1, true
+		return 0, true
+	}
+	if n.kind == .Expr_Ident || (n.kind == .Type_Named && n.a == 0 && n.b == parser.NO_NODE) {
+		if n.kind == .Expr_Ident && int(node) < len(f.node_symbols) {
+			ns := f.node_symbols[node]
+			if ns >= LOCAL_SYMBOL_BASE || (ns >= 0x60000000 && ns < LOCAL_SYMBOL_BASE) {
+				return 0, false
+			}
+			if ns > 0 && ns < CT_SYMBOL_BASE && p.symbols[ns].kind == .Global {
+				return 0, false
+			}
+		}
+		name := node_tok_text(p, file_index, n.token)
+		_, pval, pv_ok := lookup_poly_val_binding(p, name)
+		if pv_ok do return pval, true
+		pbt, pb_ok := lookup_poly_binding(p, name)
+		if pb_ok do return i64(pbt), true
+		for lci := int(p.local_const_count) - 1; lci >= 0; lci -= 1 {
+			if p.local_const_names[lci] == name do return p.local_const_vals[lci], true
+		}
+		if p.current_enum_type != TYPE_INVALID {
+			ev, efound := lookup_enum_member(p, p.current_enum_type, name)
+			if efound do return ev, true
+		}
+		sym := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
+		if sym != 0 && p.symbols[sym].kind == .Const {
+			return eval_const_symbol(p, sym)
+		}
+		if sym != 0 && p.symbols[sym].kind == .Type && !p.symbols[sym].is_polymorphic {
+			return i64(resolve_type_symbol(p, sym)), true
+		}
+		prim := primitive_type_lookup(name)
+		if prim != TYPE_INVALID do return i64(prim), true
+		pre := prelude_type_lookup(p, name)
+		if pre != TYPE_INVALID do return i64(pre), true
+		return 0, false
+	}
+	if n.kind == .Type_Named && n.a != 0 && n.b == parser.NO_NODE {
+		base_name := node_tok_text(p, file_index, n.a - 1)
+		member := node_tok_text(p, file_index, n.token)
+		target_mod, is_imp := lookup_import(p, file_index, base_name)
+		if is_imp {
+			sym := lookup_module_symbol(p, target_mod, member)
+			if sym != 0 && p.symbols[sym].kind == .Const {
+				return eval_const_symbol(p, sym)
+			}
+			if sym != 0 && p.symbols[sym].kind == .Type && !p.symbols[sym].is_polymorphic {
+				return i64(resolve_type_symbol(p, sym)), true
+			}
+			return 0, false
+		}
+		sym := lookup_module_symbol_in_file(p, f.module_index, file_index, base_name)
+		if sym != 0 && p.symbols[sym].kind == .Type {
+			tid := resolve_type_symbol(p, sym)
+			ensure_type_layout(p, tid)
+			if p.types[tid].kind == .Enum {
+				return lookup_enum_member(p, tid, member)
+			}
+		}
+		return 0, false
+	}
+	if n.kind == .Expr_Selector && n.a == parser.NO_NODE {
+		if p.current_enum_type != TYPE_INVALID {
+			return lookup_enum_member(p, p.current_enum_type, node_tok_text(p, file_index, n.token))
+		}
+		return 0, false
+	}
+	if n.kind == .Expr_Selector && n.a != parser.NO_NODE {
+		base_node := f.ast.nodes[n.a]
+		member := node_tok_text(p, file_index, n.token)
+		if member == "first" || member == "last" {
+			bt := eval_const_expr_type(p, file_index, n.a)
+			if bt != TYPE_INVALID && p.types[bt].kind == .Bit_Set {
+				bv, bok := eval_const_int(p, file_index, n.a)
+				if bok && u64(bv) != 0 {
+					mask := u64(bv)
+					bit := i64(0)
+					if member == "first" {
+						for (mask & 1) == 0 {
+							mask >>= 1
+							bit += 1
+						}
+					} else {
+						bit = 63
+						for bit > 0 && ((mask >> u64(bit)) & 1) == 0 {
+							bit -= 1
+						}
+					}
+					return p.types[bt].bit_set_low + bit, true
+				}
+			}
+		}
+		if base_node.kind == .Expr_Ident {
+			base_name := node_tok_text(p, file_index, base_node.token)
+			target_mod, is_imp := lookup_import(p, file_index, base_name)
+			if is_imp {
+				sym := lookup_module_symbol(p, target_mod, member)
+				if sym != 0 && p.symbols[sym].kind == .Const {
+					return eval_const_symbol(p, sym)
+				}
+				if sym != 0 && p.symbols[sym].kind == .Type && !p.symbols[sym].is_polymorphic {
+					return i64(resolve_type_symbol(p, sym)), true
+				}
+				return 0, false
+			}
+			// Constant struct field or array/simd swizzle (`CONST_STRUCT.field`, `CONST_ARR.x`).
+			pbt, is_pb := lookup_poly_binding(p, base_name)
+			if is_pb {
+				ensure_type_layout(p, pbt)
+				if p.types[pbt].kind == .Enum {
+					return lookup_enum_member(p, pbt, member)
+				}
+			}
+			sym := lookup_module_symbol_in_file(p, f.module_index, file_index, base_name)
+			// Enum member `EnumType.Member`.
+			if sym != 0 && p.symbols[sym].kind == .Type {
+				tid := resolve_type_symbol(p, sym)
+				ensure_type_layout(p, tid)
+				if p.types[tid].kind == .Enum {
+					return lookup_enum_member(p, tid, member)
+				}
+			}
+		}
+		if efi, enode, _, ezero, eok := resolve_const_aggregate_node(p, file_index, node); eok {
+			if ezero do return 0, true
+			return eval_const_int(p, efi, enode)
+		}
+		// Qualified enum `mod.EnumType.Member`.
+		if base_node.kind == .Expr_Selector && base_node.a != parser.NO_NODE {
+			mod_node := f.ast.nodes[base_node.a]
+			if mod_node.kind == .Expr_Ident {
+				target_mod, is_imp := lookup_import(p, file_index, node_tok_text(p, file_index, mod_node.token))
+				if is_imp {
+					sym := lookup_module_symbol(p, target_mod, node_tok_text(p, file_index, base_node.token))
+					if sym != 0 && p.symbols[sym].kind == .Type {
+						tid := resolve_type_symbol(p, sym)
+						ensure_type_layout(p, tid)
+						if p.types[tid].kind == .Enum {
+							return lookup_enum_member(p, tid, member)
+						}
+					}
+				}
+			}
+		}
+		return 0, false
+	}
+	if n.kind == .Expr_Index {
+		if efi, enode, _, ezero, eok := resolve_const_aggregate_node(p, file_index, node); eok {
+			if ezero do return 0, true
+			return eval_const_int(p, efi, enode)
+		}
+		return 0, false
+	}
+	if n.kind == .Expr_Call {
+		callee := f.ast.nodes[n.a]
+		if callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && f.ast.nodes[callee.a].kind == .Expr_Ident {
+			tmod, is_imp := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[callee.a].token))
+			if is_imp && p.modules[tmod].is_intrinsics {
+				iname := node_tok_text(p, file_index, callee.token)
+				if (strings.has_prefix(iname, "type_is_") || iname == "type_struct_has_implicit_padding") && n.b != parser.NO_NODE {
+					tid := resolve_type_node(p, file_index, n.b)
+					return 1 if eval_type_is(p, iname, tid) else 0, true
+				}
+				if iname == "type_proc_parameter_count" && n.b != parser.NO_NODE {
+					tid := resolve_type_node(p, file_index, n.b)
+					return eval_type_proc_parameter_count(p, tid), tid != TYPE_INVALID
+				}
+				if iname == "type_proc_return_count" && n.b != parser.NO_NODE {
+					tid := resolve_type_node(p, file_index, n.b)
+					return eval_type_proc_return_count(p, tid), tid != TYPE_INVALID
+				}
+				if iname == "type_proc_parameter_type" && n.b != parser.NO_NODE {
+					idx_node := f.ast.nodes[n.b].next
+					if idx_node != parser.NO_NODE {
+						tid := resolve_type_node(p, file_index, n.b)
+						iv, iok := eval_const_int(p, file_index, idx_node)
+						if iok {
+							res := eval_type_proc_parameter_type(p, tid, iv)
+							return i64(res), res != TYPE_INVALID
+						}
+					}
+				}
+				if iname == "type_elem_type" && n.b != parser.NO_NODE {
+					tid := resolve_type_node(p, file_index, n.b)
+					res := eval_type_elem_type(p, tid)
+					return i64(res), res != TYPE_INVALID
+				}
+			}
+		}
+		if callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && f.ast.nodes[callee.a].kind == .Expr_Ident {
+			tmod, is_imp := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[callee.a].token))
+			if is_imp && p.modules[tmod].is_intrinsics {
+				iname := node_tok_text(p, file_index, callee.token)
+				if iname == "has_target_feature" && n.b != parser.NO_NODE {
+					tmp_buf: [512]u8
+					tmp_a := memory.arena_make(tmp_buf[:])
+					spec, sok := eval_const_string_in(&tmp_a, p, file_index, n.b)
+					if sok do return 1 if eval_has_target_feature(spec) else 0, true
+				}
+			}
+		}
+		if callee.kind == .Expr_Ident {
+			cname := node_tok_text(p, file_index, callee.token)
+			if (cname == "min" || cname == "max") && n.b != parser.NO_NODE {
+				a2 := f.ast.nodes[n.b].next
+				if a2 == parser.NO_NODE {
+					tid := resolve_type_node(p, file_index, n.b)
+					if tid != TYPE_INVALID && type_is_float(p, tid) do return 0, false
+					return eval_type_min_max(p, tid, cname == "max")
+				}
+				acc, ok1 := eval_const_int(p, file_index, n.b)
+				if ok1 {
+					all_ok := true
+					cur := a2
+					for cur != parser.NO_NODE {
+						vi, oki := eval_const_int(p, file_index, cur)
+						if !oki {
+							all_ok = false
+							break
+						}
+						if cname == "min" {
+							if vi < acc do acc = vi
+						} else {
+							if vi > acc do acc = vi
+						}
+						cur = f.ast.nodes[cur].next
+					}
+					if all_ok do return acc, true
+				}
+			}
+			if cname == "abs" && n.b != parser.NO_NODE {
+				v1, ok1 := eval_const_int(p, file_index, n.b)
+				if ok1 do return -v1 if v1 < 0 else v1, true
+			}
+			if cname == "clamp" && n.b != parser.NO_NODE {
+				a2 := f.ast.nodes[n.b].next
+				a3 := f.ast.nodes[a2].next if a2 != parser.NO_NODE else parser.NO_NODE
+				if a2 != parser.NO_NODE && a3 != parser.NO_NODE {
+					vx, okx := eval_const_int(p, file_index, n.b)
+					vlo, oklo := eval_const_int(p, file_index, a2)
+					vhi, okhi := eval_const_int(p, file_index, a3)
+					if okx && oklo && okhi {
+						if vx < vlo do return vlo, true
+						if vx > vhi do return vhi, true
+						return vx, true
+					}
+				}
+			}
+			if cname == "size_of" {
+				tid := resolve_sizeof_target_type(p, file_index, n.b, p.active_bc)
+				ensure_type_layout(p, tid)
+				return i64(p.types[tid].size), tid != TYPE_INVALID
+			}
+			if cname == "align_of" {
+				tid := resolve_sizeof_target_type(p, file_index, n.b, p.active_bc)
+				ensure_type_layout(p, tid)
+				return i64(p.types[tid].align), tid != TYPE_INVALID
+			}
+			if cname == "typeid_of" && n.b != parser.NO_NODE {
+				tid := resolve_type_node(p, file_index, n.b)
+				if tid == TYPE_INVALID do return 0, false
+				ensure_type_layout(p, tid)
+				tid = canonical_proc_type(p, tid)
+				return i64(tid), true
+			}
+			if cname == "offset_of" && n.b != parser.NO_NODE {
+				field_arg := f.ast.nodes[n.b].next
+				if field_arg != parser.NO_NODE {
+					tid := resolve_sizeof_target_type(p, file_index, n.b, p.active_bc)
+					ensure_type_layout(p, tid)
+					st := type_unwrap_distinct(p, tid)
+					if st != TYPE_INVALID && p.types[st].kind == .Struct {
+						fname := node_tok_text(p, file_index, f.ast.nodes[field_arg].token)
+						_, foff, found := lookup_struct_field_deep(p, st, fname)
+						if found do return i64(foff), true
+					}
+				}
+				return 0, false
+			}
+			if cname == "len" && n.b != parser.NO_NODE {
+				tmp_buf: [2048]u8
+				tmp_a := memory.arena_make(tmp_buf[:])
+				cs, csok := eval_const_string_in(&tmp_a, p, file_index, n.b)
+				if csok do return i64(len(cs)), true
+				an := f.ast.nodes[n.b]
+				if an.kind == .Type_Array {
+					atid := resolve_type_node(p, file_index, n.b)
+					if atid != TYPE_INVALID && p.types[atid].kind == .Array {
+						return i64(p.types[atid].array_length), true
+					}
+				}
+				if an.kind == .Expr_Ident {
+					iname := node_tok_text(p, file_index, an.token)
+					if p.active_bc != nil {
+						lid, is_loc := body_lookup_local(p.active_bc, iname)
+						if is_loc {
+							lt := type_unwrap_distinct(p, p.locals[lid].type_id)
+							ensure_type_layout(p, lt)
+							if p.types[lt].kind == .Pointer && !p.types[lt].is_multi {
+								lt = type_unwrap_distinct(p, p.types[lt].element_type)
+								ensure_type_layout(p, lt)
+							}
+							if p.types[lt].kind == .Array || p.types[lt].kind == .Simd {
+								return i64(p.types[lt].array_length), true
+							}
+						}
+					}
+					pbt, is_pb := lookup_poly_binding(p, iname)
+					if is_pb {
+						pbt_u := type_unwrap_distinct(p, pbt)
+						ensure_type_layout(p, pbt_u)
+						if p.types[pbt_u].kind == .Enum do return i64(p.types[pbt_u].field_count), true
+						if p.types[pbt_u].kind == .Array || p.types[pbt_u].kind == .Simd do return i64(p.types[pbt_u].array_length), true
+					}
+					sym := lookup_module_symbol_in_file(p, f.module_index, file_index, iname)
+					if sym != 0 && p.symbols[sym].kind == .Type && !p.symbols[sym].is_polymorphic {
+						tid := type_unwrap_distinct(p, resolve_type_symbol(p, sym))
+						ensure_type_layout(p, tid)
+						if p.types[tid].kind == .Enum do return i64(p.types[tid].field_count), true
+						if p.types[tid].kind == .Array || p.types[tid].kind == .Simd do return i64(p.types[tid].array_length), true
+					}
+					if sym != 0 && p.symbols[sym].kind == .Global {
+						if glen, gok := eval_global_array_len(p, sym); gok {
+							return glen, true
+						}
+					}
+					if sym != 0 && p.symbols[sym].kind == .Const {
+						_, _ = eval_const_symbol(p, sym)
+						if p.symbols[sym].const_is_array && p.symbols[sym].type_id != TYPE_INVALID {
+							return i64(p.types[type_unwrap_distinct(p, p.symbols[sym].type_id)].array_length), true
+						}
+					}
+				} else if an.kind == .Expr_Selector && an.a != parser.NO_NODE && f.ast.nodes[an.a].kind == .Expr_Ident {
+					target_mod, is_imp := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[an.a].token))
+					if is_imp {
+						sym := lookup_module_symbol(p, target_mod, node_tok_text(p, file_index, an.token))
+						if sym != 0 && p.symbols[sym].kind == .Type && !p.symbols[sym].is_polymorphic {
+							tid := type_unwrap_distinct(p, resolve_type_symbol(p, sym))
+							ensure_type_layout(p, tid)
+							if p.types[tid].kind == .Enum do return i64(p.types[tid].field_count), true
+							if p.types[tid].kind == .Array || p.types[tid].kind == .Simd do return i64(p.types[tid].array_length), true
+						}
+						if sym != 0 && p.symbols[sym].kind == .Global {
+							if glen, gok := eval_global_array_len(p, sym); gok {
+								return glen, true
+							}
+						}
+						if sym != 0 && p.symbols[sym].kind == .Const {
+							_, _ = eval_const_symbol(p, sym)
+							if p.symbols[sym].const_is_array && p.symbols[sym].type_id != TYPE_INVALID {
+								return i64(p.types[p.symbols[sym].type_id].array_length), true
+							}
+						}
+					}
+				}
+				// Fallback: field or deref of fixed array (e.g. `len(s.buf)` or `len(Locale{}.language)`).
+				saved_sup := p.suppress_errors
+				p.suppress_errors = true
+				target_t := resolve_sizeof_target_type(p, file_index, n.b, p.active_bc)
+				p.suppress_errors = saved_sup
+				if target_t != TYPE_INVALID {
+					ut := type_unwrap_distinct(p, target_t)
+					ensure_type_layout(p, ut)
+					if p.types[ut].kind == .Pointer && !p.types[ut].is_multi {
+						ut = type_unwrap_distinct(p, p.types[ut].element_type)
+						ensure_type_layout(p, ut)
+					}
+					if p.types[ut].kind == .Array || p.types[ut].kind == .Simd {
+						return i64(p.types[ut].array_length), true
+					}
+				}
+				return 0, false
+			}
+			if cname == "card" && n.b != parser.NO_NODE {
+				v, ok := eval_const_int(p, file_index, n.b)
+				if !ok do return 0, false
+				bits := u64(v)
+				cnt := i64(0)
+				for bits != 0 {
+					bits &= bits - 1
+					cnt += 1
+				}
+				return cnt, true
+			}
+			// Primitive or user-defined type conversion like `u32(1)`, `Duration(1000)`, `Context_Id(1)`.
+			prim := primitive_type_lookup(cname)
+			if prim != TYPE_INVALID && n.b != parser.NO_NODE {
+				v, ok := eval_const_int(p, file_index, n.b)
+				if !ok do return 0, false
+				return truncate_const(p, prim, v), true
+			}
+			tsym := lookup_module_symbol_in_file(p, f.module_index, file_index, cname)
+			if tsym != 0 && p.symbols[tsym].kind == .Type && n.b != parser.NO_NODE {
+				tid := resolve_type_symbol(p, tsym)
+				ensure_type_layout(p, tid)
+				v, ok := eval_const_int(p, file_index, n.b)
+				if !ok do return 0, false
+				return truncate_const(p, type_unwrap_distinct(p, tid), v), true
+			}
+		} else if callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && f.ast.nodes[callee.a].kind == .Expr_Ident && n.b != parser.NO_NODE {
+			tmod, is_imp := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[callee.a].token))
+			if is_imp {
+				tsym := lookup_module_symbol(p, tmod, node_tok_text(p, file_index, callee.token))
+				if tsym != 0 && p.symbols[tsym].kind == .Type {
+					tid := resolve_type_symbol(p, tsym)
+					ensure_type_layout(p, tid)
+					v, ok := eval_const_int(p, file_index, n.b)
+					if !ok do return 0, false
+					return truncate_const(p, type_unwrap_distinct(p, tid), v), true
+				}
+			}
+		}
+		return 0, false
+	}
+	if n.kind == .Expr_Compound && n.a != parser.NO_NODE {
+		tid := resolve_type_node(p, file_index, n.a)
+		if tid != TYPE_INVALID && p.types[type_unwrap_distinct(p, tid)].kind == .Bit_Set {
+			return eval_const_bitset_compound(p, file_index, node, type_unwrap_distinct(p, tid))
+		}
+		return 0, false
+	}
+	if n.kind == .Expr_Cast {
+		tid := resolve_type_node(p, file_index, n.a)
+		if tid == TYPE_INVALID do return 0, false
+		ensure_type_layout(p, tid)
+		v, ok := eval_const_int(p, file_index, n.b)
+		if !ok do return 0, false
+		return truncate_const(p, type_unwrap_distinct(p, tid), v), true
+	}
+	if n.kind == .Expr_Unary {
+		v, ok := eval_const_int(p, file_index, n.a)
+		if !ok do return 0, false
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Minus do return -v, true
+		if tk == .Plus do return v, true
+		if tk == .Tilde {
+			op_t := infer_const_explicit_type(p, file_index, n.a)
+			if op_t != TYPE_INVALID && p.types[type_unwrap_distinct(p, op_t)].kind == .Bit_Set {
+				mlo, _ := bit_set_valid_mask(p, op_t)
+				return i64(u64(~v) & mlo), true
+			}
+			return ~v, true
+		}
+		if tk == .Bang {
+			if v == 0 do return 1, true
+			return 0, true
+		}
+		return 0, false
+	}
+	if n.kind == .Expr_Binary {
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Keyword_In || tk == .Keyword_Not_In {
+			set_type := infer_const_explicit_type(p, file_index, n.b)
+			rv, rok := eval_const_int(p, file_index, n.b)
+			if !rok || set_type == TYPE_INVALID || p.types[set_type].kind != .Bit_Set do return 0, false
+			bt := p.types[set_type]
+			lhs_node := f.ast.nodes[n.a]
+			lv := i64(0)
+			lok := false
+			if lhs_node.kind == .Expr_Selector && lhs_node.a == parser.NO_NODE && p.types[bt.element_type].kind == .Enum {
+				lv, lok = lookup_enum_member(p, bt.element_type, node_tok_text(p, file_index, lhs_node.token))
+			} else {
+				lv, lok = eval_const_int(p, file_index, n.a)
+			}
+			if !lok do return 0, false
+			bit := lv - bt.bit_set_low
+			in_set := bit >= 0 && bit < 64 && ((u64(rv) & (u64(1) << u64(bit))) != 0)
+			if tk == .Keyword_Not_In do in_set = !in_set
+			return 1 if in_set else 0, true
+		}
+		lv, lok := eval_const_int(p, file_index, n.a)
+		rv, rok := eval_const_int(p, file_index, n.b)
+		if !lok && rok && f.ast.nodes[n.a].kind == .Expr_Selector && f.ast.nodes[n.a].a == parser.NO_NODE {
+			et := const_expr_enum_type(p, file_index, n.b)
+			if et != TYPE_INVALID {
+				ensure_type_layout(p, et)
+				lv, lok = lookup_enum_member(p, et, node_tok_text(p, file_index, f.ast.nodes[n.a].token))
+			}
+		}
+		if lok && !rok && f.ast.nodes[n.b].kind == .Expr_Selector && f.ast.nodes[n.b].a == parser.NO_NODE {
+			et := const_expr_enum_type(p, file_index, n.a)
+			if et != TYPE_INVALID {
+				ensure_type_layout(p, et)
+				rv, rok = lookup_enum_member(p, et, node_tok_text(p, file_index, f.ast.nodes[n.b].token))
+			}
+		}
+		if !lok || !rok {
+			// Support constant string equality inside #assert.
+			if tk == .Equal_Equal || tk == .Bang_Equal {
+				tmp_buf: [2048]u8
+				tmp_a := memory.arena_make(tmp_buf[:])
+				ls, lsok := eval_const_string_in(&tmp_a, p, file_index, n.a)
+				rs, rsok := eval_const_string_in(&tmp_a, p, file_index, n.b)
+				if lsok && rsok {
+					if tk == .Equal_Equal do return 1 if ls == rs else 0, true
+					return 1 if ls != rs else 0, true
+				}
+			}
+			// Support constant float comparisons inside #assert.
+			if tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal {
+				lf, lfok := eval_const_float(p, file_index, n.a)
+				rf, rfok := eval_const_float(p, file_index, n.b)
+				if lfok && rfok {
+					if tk == .Equal_Equal do return 1 if lf == rf else 0, true
+					if tk == .Bang_Equal do return 1 if lf != rf else 0, true
+					if tk == .Less do return 1 if lf < rf else 0, true
+					if tk == .Less_Equal do return 1 if lf <= rf else 0, true
+					if tk == .Greater do return 1 if lf > rf else 0, true
+					if tk == .Greater_Equal do return 1 if lf >= rf else 0, true
+				}
+			}
+			return 0, false
+		}
+		// Set operations and subset comparisons for constant bit_set values (literals or named constants).
+		lhs_et := infer_const_explicit_type(p, file_index, n.a)
+		rhs_et := infer_const_explicit_type(p, file_index, n.b)
+		lhs_is_bs := (lhs_et != TYPE_INVALID && p.types[type_unwrap_distinct(p, lhs_et)].kind == .Bit_Set) || (rhs_et != TYPE_INVALID && p.types[type_unwrap_distinct(p, rhs_et)].kind == .Bit_Set)
+		if lhs_is_bs {
+			lm := u64(lv)
+			rm := u64(rv)
+			if tk == .Plus || tk == .Pipe do return i64(lm | rm), true
+			if tk == .Minus || tk == .Ampersand_Tilde do return i64(lm &~ rm), true
+			if tk == .Ampersand do return i64(lm & rm), true
+			if tk == .Tilde do return i64(lm ~ rm), true
+			if tk == .Less_Equal do return 1 if (lm &~ rm) == 0 else 0, true
+			if tk == .Less do return 1 if ((lm &~ rm) == 0 && lm != rm) else 0, true
+			if tk == .Greater_Equal do return 1 if (rm &~ lm) == 0 else 0, true
+			if tk == .Greater do return 1 if ((rm &~ lm) == 0 && lm != rm) else 0, true
+		}
+		if tk == .Plus do return lv + rv, true
+		if tk == .Minus do return lv - rv, true
+		if tk == .Star do return lv * rv, true
+		is_unsigned_cmp := (lhs_et != TYPE_INVALID && p.types[type_unwrap_distinct(p, lhs_et)].kind == .Int && !p.types[type_unwrap_distinct(p, lhs_et)].is_signed) ||
+			(rhs_et != TYPE_INVALID && p.types[type_unwrap_distinct(p, rhs_et)].kind == .Int && !p.types[type_unwrap_distinct(p, rhs_et)].is_signed)
+		if tk == .Slash {
+			if rv == 0 {
+				program_error(p, file_index, n.token, "division of constants by zero")
+				return 0, false
+			}
+			if is_unsigned_cmp do return i64(u64(lv) / u64(rv)), true
+			return lv / rv, true
+		}
+		if tk == .Percent {
+			if rv == 0 {
+				program_error(p, file_index, n.token, "modulo of constants by zero")
+				return 0, false
+			}
+			if is_unsigned_cmp do return i64(u64(lv) % u64(rv)), true
+			return lv % rv, true
+		}
+		if tk == .Percent_Percent {
+			if rv == 0 {
+				program_error(p, file_index, n.token, "modulo of constants by zero")
+				return 0, false
+			}
+			ct := eval_const_expr_type(p, file_index, n.a)
+			return eval_floored_mod(lv, rv, type_is_signed(p, ct)), true
+		}
+		if tk == .Plus_Pipe || tk == .Minus_Pipe || tk == .Star_Pipe {
+			ct := eval_const_expr_type(p, file_index, n.a)
+			return eval_saturating_int(p, ct, tk, lv, rv), true
+		}
+		if tk == .Ampersand do return lv & rv, true
+		if tk == .Pipe do return lv | rv, true
+		if tk == .Tilde do return lv ~ rv, true
+		if tk == .Ampersand_Tilde do return lv &~ rv, true
+		if tk == .Shift_Left do return i64(u64(lv) << u64(rv)), true
+		if tk == .Shift_Right do return i64(u64(lv) >> u64(rv)), true
+		if tk == .Equal_Equal do return 1 if lv == rv else 0, true
+		if tk == .Bang_Equal do return 1 if lv != rv else 0, true
+		if tk == .Less do return 1 if (u64(lv) < u64(rv) if is_unsigned_cmp else lv < rv) else 0, true
+		if tk == .Less_Equal do return 1 if (u64(lv) <= u64(rv) if is_unsigned_cmp else lv <= rv) else 0, true
+		if tk == .Greater do return 1 if (u64(lv) > u64(rv) if is_unsigned_cmp else lv > rv) else 0, true
+		if tk == .Greater_Equal do return 1 if (u64(lv) >= u64(rv) if is_unsigned_cmp else lv >= rv) else 0, true
+		if tk == .Logical_And do return 1 if (lv != 0 && rv != 0) else 0, true
+		if tk == .Logical_Or do return 1 if (lv != 0 || rv != 0) else 0, true
+	}
+	return 0, false
+}
+
+truncate_const :: proc(p: ^Program, tid: u32, val: i64) -> i64 {
+	t := p.types[tid]
+	if t.size == 1 {
+		if t.is_signed do return i64(i8(val))
+		return i64(u8(val))
+	}
+	if t.size == 2 {
+		if t.is_signed do return i64(i16(val))
+		return i64(u16(val))
+	}
+	if t.size == 4 {
+		if t.is_signed do return i64(i32(val))
+		return i64(u32(val))
+	}
+	return val
+}
+
+// Reports whether `node` supports 2-value `(val, ok)` / `or_*` unwrapping:
+// `u.(T)`, `m.?`, `&u.(T)`, or `&m.?`.
+is_ok_assert_expr :: proc(f: ^Source_File, node: u32) -> bool {
+	if node == parser.NO_NODE do return false
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Type_Assert || n.kind == .Expr_Maybe_Unwrap do return true
+	if n.kind == .Expr_Unary && f.ast.tokens[n.token].kind == .Ampersand && n.a != parser.NO_NODE {
+		inner := f.ast.nodes[n.a]
+		return inner.kind == .Expr_Type_Assert || inner.kind == .Expr_Maybe_Unwrap
+	}
+	return false
+}
+
+// Evaluates the constant integer/enum index of an array/slice `Field_Init` node,
+// handling both `NODE_FLAG_KEYED_INIT` (`expr = val`) and bare identifier keys (`CONST = val`).
+eval_field_init_key_int :: proc(p: ^Program, fi: u32, node: u32, index_enum: u32) -> (val: i64, ok: bool) {
+	f := &p.files[fi]
+	nsym := f.node_symbols[node]
+	if nsym > CT_SYMBOL_BASE && nsym < 0x20000000 {
+		cid := nsym - CT_SYMBOL_BASE
+		if cid < p.ct_value_count && p.ct_values[cid].kind == .Int {
+			return p.ct_values[cid].int_val, true
+		}
+	}
+	en := f.ast.nodes[node]
+	if (en.flags & parser.NODE_FLAG_KEYED_INIT) != 0 {
+		if en.b == parser.NO_NODE do return 0, false
+		if index_enum != 0 && f.ast.nodes[en.b].kind == .Expr_Selector && f.ast.nodes[en.b].a == parser.NO_NODE {
+			return lookup_enum_member(p, index_enum, node_tok_text(p, fi, f.ast.nodes[en.b].token))
+		}
+		return eval_const_int(p, fi, en.b)
+	}
+	name := node_tok_text(p, fi, en.token)
+	for lci := int(p.local_const_count) - 1; lci >= 0; lci -= 1 {
+		if p.local_const_names[lci] == name do return p.local_const_vals[lci], true
+	}
+	sym := lookup_module_symbol_in_file(p, f.module_index, fi, name)
+	if sym != 0 && p.symbols[sym].kind == .Const {
+		return eval_const_symbol(p, sym)
+	}
+	if index_enum != 0 {
+		return lookup_enum_member(p, index_enum, name)
+	}
+	return 0, false
+}
+
+// Evaluates a compile-time constant floating-point expression into `f64`.
+// Resolves a compile-time aggregate constant expression (including nested `.field`, `.x`/`.y`/`.z`/`.w`, and `[index]` projections)
+// to the underlying AST initializer node (or `is_zero = true` when omitted in a compound literal).
+resolve_const_aggregate_node :: proc(p: ^Program, file_index: u32, node: u32) -> (elem_fi: u32, elem_node: u32, elem_type: u32, is_zero: bool, ok: bool) {
+	if node == parser.NO_NODE do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Ident {
+		if int(node) < len(f.node_symbols) {
+			ns := f.node_symbols[node]
+			if ns >= LOCAL_SYMBOL_BASE || (ns >= 0x60000000 && ns < LOCAL_SYMBOL_BASE) {
+				return 0, parser.NO_NODE, TYPE_INVALID, false, false
+			}
+			if ns > 0 && ns < CT_SYMBOL_BASE && p.symbols[ns].kind == .Global {
+				return 0, parser.NO_NODE, TYPE_INVALID, false, false
+			}
+		}
+		name := node_tok_text(p, file_index, n.token)
+		sym := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
+		if sym != 0 && p.symbols[sym].kind == .Const {
+			_ = eval_const_symbol(p, sym)
+			cs := p.symbols[resolve_symbol_alias(p, sym)]
+			if cs.const_is_array && cs.type_id != TYPE_INVALID && cs.const_ct_id == 0 {
+				cf := &p.files[cs.file_index]
+				cdecl := cf.ast.nodes[cs.decl_node]
+				return cs.file_index, cdecl.b, cs.type_id, false, true
+			}
+		}
+		return 0, parser.NO_NODE, TYPE_INVALID, false, false
+	}
+	if n.kind == .Expr_Selector && n.a != parser.NO_NODE {
+		member := node_tok_text(p, file_index, n.token)
+		base_ast := f.ast.nodes[n.a]
+		if base_ast.kind == .Expr_Ident {
+			tmod, is_imp := lookup_import(p, file_index, node_tok_text(p, file_index, base_ast.token))
+			if is_imp {
+				sym := lookup_module_symbol(p, tmod, member)
+				if sym != 0 && p.symbols[sym].kind == .Const {
+					_ = eval_const_symbol(p, sym)
+					cs := p.symbols[resolve_symbol_alias(p, sym)]
+					if cs.const_is_array && cs.type_id != TYPE_INVALID && cs.const_ct_id == 0 {
+						cf := &p.files[cs.file_index]
+						cdecl := cf.ast.nodes[cs.decl_node]
+						return cs.file_index, cdecl.b, cs.type_id, false, true
+					}
+				}
+				return 0, parser.NO_NODE, TYPE_INVALID, false, false
+			}
+		}
+		bfi, bnode, btid, bzero, bok := resolve_const_aggregate_node(p, file_index, n.a)
+		if !bok do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+		ut := type_unwrap_distinct(p, btid)
+		ensure_type_layout(p, ut)
+		bt := p.types[ut]
+		if bt.kind == .Struct {
+			fid, ffound := lookup_struct_field(p, ut, member)
+			if !ffound do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+			ftid := p.fields[fid].type_id
+			if bzero || bnode == parser.NO_NODE do return bfi, parser.NO_NODE, ftid, true, true
+			cf := &p.files[bfi]
+			comp := cf.ast.nodes[bnode]
+			if comp.kind != .Expr_Compound do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+			pos := u32(0)
+			cur := comp.b
+			for cur != parser.NO_NODE {
+				en := cf.ast.nodes[cur]
+				if en.kind == .Field_Init {
+					if node_tok_text(p, bfi, en.token) == member {
+						return bfi, en.a, ftid, false, true
+					}
+				} else if pos < bt.field_count {
+					if p.fields[bt.first_field + pos].name == member {
+						return bfi, cur, ftid, false, true
+					}
+					pos += 1
+				}
+				cur = en.next
+			}
+			return bfi, parser.NO_NODE, ftid, true, true
+		}
+		if (bt.kind == .Array || bt.kind == .Simd) && len(member) == 1 {
+			sw := u32(0xFFFFFFFF)
+			switch member[0] {
+			case 'x', 'r': sw = 0
+			case 'y', 'g': sw = 1
+			case 'z', 'b': sw = 2
+			case 'w', 'a': sw = 3
+			}
+			if sw >= bt.array_length do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+			if bzero || bnode == parser.NO_NODE do return bfi, parser.NO_NODE, bt.element_type, true, true
+			cf := &p.files[bfi]
+			comp := cf.ast.nodes[bnode]
+			if comp.kind != .Expr_Compound do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+			idx := u32(0)
+			cur := comp.b
+			for cur != parser.NO_NODE {
+				en := cf.ast.nodes[cur]
+				target_idx := idx
+				val_node := cur
+				if en.kind == .Field_Init {
+					cval, cok := eval_field_init_key_int(p, bfi, cur, bt.index_enum)
+					if !cok do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+					target_idx = u32(cval - (bt.array_low if bt.index_enum != 0 else 0))
+					idx = target_idx + 1
+					val_node = en.a
+				} else {
+					idx += 1
+				}
+				if target_idx == sw {
+					return bfi, val_node, bt.element_type, false, true
+				}
+				cur = en.next
+			}
+			return bfi, parser.NO_NODE, bt.element_type, true, true
+		}
+		return 0, parser.NO_NODE, TYPE_INVALID, false, false
+	}
+	if n.kind == .Expr_Index && n.a != parser.NO_NODE && n.b != parser.NO_NODE {
+		iv, iok := eval_const_int(p, file_index, n.b)
+		if !iok do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+		bfi, bnode, btid, bzero, bok := resolve_const_aggregate_node(p, file_index, n.a)
+		if !bok do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+		ut := type_unwrap_distinct(p, btid)
+		ensure_type_layout(p, ut)
+		bt := p.types[ut]
+		if bt.kind != .Array && bt.kind != .Simd do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+		adj := iv - (bt.array_low if bt.index_enum != 0 else 0)
+		if adj < 0 || adj >= i64(bt.array_length) do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+		want_idx := u32(adj)
+		if bzero || bnode == parser.NO_NODE do return bfi, parser.NO_NODE, bt.element_type, true, true
+		cf := &p.files[bfi]
+		comp := cf.ast.nodes[bnode]
+		if comp.kind != .Expr_Compound do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+		idx := u32(0)
+		cur := comp.b
+		for cur != parser.NO_NODE {
+			en := cf.ast.nodes[cur]
+			target_idx := idx
+			val_node := cur
+			if en.kind == .Field_Init {
+				cval, cok := eval_field_init_key_int(p, bfi, cur, bt.index_enum)
+				if !cok do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+				target_idx = u32(cval - (bt.array_low if bt.index_enum != 0 else 0))
+				idx = target_idx + 1
+				val_node = en.a
+			} else {
+				idx += 1
+			}
+			if target_idx == want_idx {
+				return bfi, val_node, bt.element_type, false, true
+			}
+			cur = en.next
+		}
+		return bfi, parser.NO_NODE, bt.element_type, true, true
+	}
+	return 0, parser.NO_NODE, TYPE_INVALID, false, false
+}
+
+// Reports whether `node` is an untyped numeric constant expression whose value can be folded in full
+// f64 precision before a single rounding to f32/f64 (no explicit concrete float/int casts or typed consts).
+is_untyped_const_numeric_expr :: proc(p: ^Program, file_index: u32, node: u32) -> bool {
+	if node == parser.NO_NODE do return false
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Int || n.kind == .Expr_Float do return true
+	if n.kind == .Expr_Unary {
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Plus || tk == .Minus do return is_untyped_const_numeric_expr(p, file_index, n.a)
+		return false
+	}
+	if n.kind == .Expr_Binary {
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Plus || tk == .Minus || tk == .Star || tk == .Slash {
+			return is_untyped_const_numeric_expr(p, file_index, n.a) && is_untyped_const_numeric_expr(p, file_index, n.b)
+		}
+		return false
+	}
+	if n.kind == .Expr_Ident {
+		sym := f.node_symbols[node]
+		if sym > 0 && sym < CT_SYMBOL_BASE {
+			s := p.symbols[sym]
+			if s.kind == .Const && s.const_evaluated && !s.const_is_string && !s.const_is_array {
+				return s.type_id == TYPE_UNTYPED_INT || s.type_id == TYPE_UNTYPED_FLOAT
+			}
+		}
+		return false
+	}
+	if n.kind == .Expr_Selector && n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident && f.node_types[n.a] == TYPE_INVALID {
+		sym := f.node_symbols[node]
+		if sym > 0 && sym < p.symbol_count {
+			s := p.symbols[sym]
+			if s.kind == .Const && s.const_evaluated && !s.const_is_string && !s.const_is_array {
+				return s.type_id == TYPE_UNTYPED_INT || s.type_id == TYPE_UNTYPED_FLOAT
+			}
+		}
+		return false
+	}
+	return false
+}
+
+// Validates that every imported module selector inside a module-level constant expression resolves to an existing symbol.
+check_const_module_selectors :: proc(p: ^Program, fi: u32, node: u32) {
+	if node == parser.NO_NODE do return
+	f := &p.files[fi]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Run || n.kind == .Expr_Code || n.kind == .Expr_Proc_Lit do return
+	if n.kind == .Expr_Selector && n.a != parser.NO_NODE {
+		base_ast := f.ast.nodes[n.a]
+		if base_ast.kind == .Expr_Ident {
+			tmod, is_imp := lookup_import(p, fi, node_tok_text(p, fi, base_ast.token))
+			if is_imp {
+				member := node_tok_text(p, fi, n.token)
+				if p.modules[tmod].is_intrinsics {
+					if intrinsic_lookup(member) == 0 {
+						program_error(p, fi, n.token, "unknown intrinsic in base:intrinsics")
+					}
+				} else if lookup_module_symbol(p, tmod, member) == 0 {
+					program_error(p, fi, n.token, "unknown symbol in imported module")
+				}
+				return
+			}
+		}
+		check_const_module_selectors(p, fi, n.a)
+		return
+	}
+	if n.kind == .Expr_Binary || n.kind == .Expr_Index || n.kind == .Expr_Cast || n.kind == .Expr_Transmute {
+		if n.kind == .Expr_Binary || n.kind == .Expr_Index do check_const_module_selectors(p, fi, n.a)
+		check_const_module_selectors(p, fi, n.b)
+		return
+	}
+	if n.kind == .Expr_Unary || n.kind == .Field_Init {
+		check_const_module_selectors(p, fi, n.a)
+		return
+	}
+	if n.kind == .Expr_Ternary {
+		check_const_module_selectors(p, fi, n.a)
+		check_const_module_selectors(p, fi, n.b)
+		check_const_module_selectors(p, fi, n.c)
+		return
+	}
+	if n.kind == .Expr_Call {
+		check_const_module_selectors(p, fi, n.a)
+		cur := n.b
+		for cur != parser.NO_NODE {
+			check_const_module_selectors(p, fi, cur)
+			cur = f.ast.nodes[cur].next
+		}
+		return
+	}
+	if n.kind == .Expr_Compound {
+		cur := n.b
+		for cur != parser.NO_NODE {
+			check_const_module_selectors(p, fi, cur)
+			cur = f.ast.nodes[cur].next
+		}
+		return
+	}
+}
+
+eval_const_float :: proc(p: ^Program, file_index: u32, node: u32) -> (value: f64, ok: bool) {
+	if node == parser.NO_NODE do return f64(0), false
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Run {
+		if p.parallel_mode {
+			p.parallel_abort = true
+			return f64(0), false
+		}
+		cid, _, rok := eval_comptime_run(p, file_index, n.a, TYPE_INVALID)
+		if !rok do return f64(0), false
+		cv := p.ct_values[cid]
+		if cv.kind == .Float do return cv.float_val, true
+		if cv.kind == .Int do return f64(cv.int_val), true
+		return f64(0), false
+	}
+	if n.kind == .Expr_Float {
+		return lexer.parse_float_literal(node_tok_text(p, file_index, n.token))
+	}
+	if n.kind == .Expr_Int {
+		v, parsed := lexer.parse_integer_literal(node_tok_text(p, file_index, n.token))
+		return f64(i64(v)), parsed
+	}
+	if n.kind == .Expr_Ident {
+		if int(node) < len(f.node_symbols) {
+			ns := f.node_symbols[node]
+			if ns >= LOCAL_SYMBOL_BASE || (ns >= 0x60000000 && ns < LOCAL_SYMBOL_BASE) {
+				return f64(0), false
+			}
+			if ns > 0 && ns < CT_SYMBOL_BASE && p.symbols[ns].kind == .Global {
+				return f64(0), false
+			}
+		}
+		name := node_tok_text(p, file_index, n.token)
+		for lci := int(p.local_const_count) - 1; lci >= 0; lci -= 1 {
+			if p.local_const_names[lci] == name do return f64(p.local_const_vals[lci]), true
+		}
+		sym := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
+		if sym == 0 || p.symbols[sym].kind != .Const do return f64(0), false
+		_ = eval_const_symbol(p, sym)
+		if !p.symbols[sym].const_evaluated || p.symbols[sym].const_is_string || p.symbols[sym].const_is_array do return f64(0), false
+		if p.symbols[sym].const_is_float {
+			return transmute(f64)u64(p.symbols[sym].const_value), true
+		}
+		return f64(p.symbols[sym].const_value), true
+	}
+	if n.kind == .Expr_Cast {
+		tid := resolve_type_node(p, file_index, n.a)
+		if tid == TYPE_INVALID do return f64(0), false
+		ensure_type_layout(p, tid)
+		v, fok := eval_const_float(p, file_index, n.b)
+		if !fok do return f64(0), false
+		ut := type_unwrap_distinct(p, tid)
+		if p.types[ut].kind == .Float && p.types[ut].size == 4 do return f64(f32(v)), true
+		return v, true
+	}
+	if n.kind == .Expr_Selector {
+		if n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident {
+			tmod, is_imp := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[n.a].token))
+			if is_imp {
+				sym := lookup_module_symbol(p, tmod, node_tok_text(p, file_index, n.token))
+				if sym != 0 && p.symbols[sym].kind == .Const {
+					_ = eval_const_symbol(p, sym)
+					if p.symbols[sym].const_evaluated && !p.symbols[sym].const_is_string && !p.symbols[sym].const_is_array {
+						if p.symbols[sym].const_is_float {
+							return transmute(f64)u64(p.symbols[sym].const_value), true
+						}
+						return f64(p.symbols[sym].const_value), true
+					}
+				}
+				return f64(0), false
+			}
+		}
+		if efi, enode, _, ezero, eok := resolve_const_aggregate_node(p, file_index, node); eok {
+			if ezero do return f64(0), true
+			return eval_const_float(p, efi, enode)
+		}
+		return f64(0), false
+	}
+	if n.kind == .Expr_Index {
+		if efi, enode, _, ezero, eok := resolve_const_aggregate_node(p, file_index, node); eok {
+			if ezero do return f64(0), true
+			return eval_const_float(p, efi, enode)
+		}
+		return f64(0), false
+	}
+	if n.kind == .Expr_Call {
+		callee := f.ast.nodes[n.a]
+		if callee.kind == .Expr_Ident {
+			cname := node_tok_text(p, file_index, callee.token)
+			if cname == "f64" && n.b != parser.NO_NODE {
+				return eval_const_float(p, file_index, n.b)
+			}
+			if cname == "f32" && n.b != parser.NO_NODE {
+				v, fok := eval_const_float(p, file_index, n.b)
+				if !fok do return f64(0), false
+				return f64(f32(v)), true
+			}
+			if (cname == "min" || cname == "max") && n.b != parser.NO_NODE {
+				a2 := f.ast.nodes[n.b].next
+				if a2 == parser.NO_NODE {
+					saved_err := p.error_count
+					saved_sup := p.suppress_errors
+					p.suppress_errors = true
+					tid := resolve_type_node(p, file_index, n.b)
+					p.suppress_errors = saved_sup
+					if p.error_count == saved_err && tid != TYPE_INVALID {
+						ensure_type_layout(p, tid)
+						u := p.types[type_unwrap_distinct(p, tid)]
+						if u.kind == .Float {
+							mv, mok := eval_type_min_max(p, tid, cname == "max")
+							if mok {
+								fv := f64(transmute(f32)u32(u64(mv))) if u.size == 4 else transmute(f64)u64(mv)
+								return fv, true
+							}
+						}
+					}
+					p.error_count = saved_err
+				} else {
+					acc, ok1 := eval_const_float(p, file_index, n.b)
+					if ok1 {
+						all_ok := true
+						cur := a2
+						for cur != parser.NO_NODE {
+							vi, oki := eval_const_float(p, file_index, cur)
+							if !oki {
+								all_ok = false
+								break
+							}
+							if cname == "min" {
+								if vi < acc do acc = vi
+							} else {
+								if vi > acc do acc = vi
+							}
+							cur = f.ast.nodes[cur].next
+						}
+						if all_ok do return acc, true
+					}
+				}
+			}
+			tsym := lookup_module_symbol_in_file(p, f.module_index, file_index, cname)
+			if tsym != 0 && p.symbols[tsym].kind == .Type && n.b != parser.NO_NODE {
+				tid := resolve_type_symbol(p, tsym)
+				ensure_type_layout(p, tid)
+				v, fok := eval_const_float(p, file_index, n.b)
+				if !fok do return f64(0), false
+				if p.types[type_unwrap_distinct(p, tid)].size == 4 do return f64(f32(v)), true
+				return v, true
+			}
+		} else if callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && f.ast.nodes[callee.a].kind == .Expr_Ident && n.b != parser.NO_NODE {
+			tmod, is_imp := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[callee.a].token))
+			if is_imp {
+				tsym := lookup_module_symbol(p, tmod, node_tok_text(p, file_index, callee.token))
+				if tsym != 0 && p.symbols[tsym].kind == .Type {
+					tid := resolve_type_symbol(p, tsym)
+					ensure_type_layout(p, tid)
+					v, fok := eval_const_float(p, file_index, n.b)
+					if !fok do return f64(0), false
+					if p.types[type_unwrap_distinct(p, tid)].size == 4 do return f64(f32(v)), true
+					return v, true
+				}
+			}
+		}
+		return f64(0), false
+	}
+	if n.kind == .Expr_Unary {
+		v, fok := eval_const_float(p, file_index, n.a)
+		if !fok do return f64(0), false
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Minus do return -v, true
+		if tk == .Plus do return v, true
+		return f64(0), false
+	}
+	if n.kind == .Expr_Binary {
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Shift_Left {
+			lv, lok := eval_const_int(p, file_index, n.a)
+			rv, rok := eval_const_int(p, file_index, n.b)
+			if lok && rok && rv >= 0 {
+				if lv >= 0 && rv <= 63 {
+					shifted := u64(lv) << u64(rv)
+					if (shifted >> u64(rv)) == u64(lv) do return f64(shifted), true
+				}
+				res := f64(lv)
+				for _ in 0 ..< int(rv) do res *= 2.0
+				return res, true
+			}
+			return f64(0), false
+		}
+		if tk == .Shift_Right || tk == .Ampersand || tk == .Pipe || tk == .Tilde || tk == .Ampersand_Tilde || tk == .Percent || tk == .Percent_Percent {
+			iv, iok := eval_const_int(p, file_index, node)
+			if iok do return f64(iv), true
+			return f64(0), false
+		}
+		lv, lok := eval_const_float(p, file_index, n.a)
+		rv, rok := eval_const_float(p, file_index, n.b)
+		if !lok || !rok do return f64(0), false
+		if tk == .Plus do return lv + rv, true
+		if tk == .Minus do return lv - rv, true
+		if tk == .Star do return lv * rv, true
+		if tk == .Slash {
+			if rv == f64(0) do return f64(0), false
+			return lv / rv, true
+		}
+	}
+	return f64(0), false
+}
+
+eval_const_symbol_isolated :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
+	saved_bindings := p.poly_bindings
+	saved_poly_count := p.poly_binding_count
+	saved_lc_names := p.local_const_names
+	saved_lc_vals := p.local_const_vals
+	saved_lc_ct_ids := p.local_const_ct_ids
+	saved_lc_count := p.local_const_count
+	p.poly_binding_count = 0
+	p.local_const_count = 0
+	value, ok = eval_const_symbol(p, sym_id)
+	p.poly_bindings = saved_bindings
+	p.poly_binding_count = saved_poly_count
+	p.local_const_names = saved_lc_names
+	p.local_const_vals = saved_lc_vals
+	p.local_const_ct_ids = saved_lc_ct_ids
+	p.local_const_count = saved_lc_count
+	return value, ok
+}
+
+eval_const_bitset_compound :: proc(p: ^Program, file_index: u32, node: u32, tid: u32) -> (value: i64, ok: bool) {
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	ensure_type_layout(p, tid)
+	bt := p.types[tid]
+	if bt.kind != .Bit_Set || bt.size > 8 do return 0, false
+	mask := u64(0)
+	cur := n.b
+	for cur != parser.NO_NODE {
+		en := f.ast.nodes[cur]
+		if en.kind == .Switch_Range {
+			lo_v := i64(0)
+			lo_ok := false
+			hi_v := i64(0)
+			hi_ok := false
+			lan := f.ast.nodes[en.a]
+			han := f.ast.nodes[en.b]
+			if lan.kind == .Expr_Selector && lan.a == parser.NO_NODE && p.types[bt.element_type].kind == .Enum {
+				lo_v, lo_ok = lookup_enum_member(p, bt.element_type, node_tok_text(p, file_index, lan.token))
+			} else {
+				lo_v, lo_ok = eval_const_int(p, file_index, en.a)
+			}
+			if han.kind == .Expr_Selector && han.a == parser.NO_NODE && p.types[bt.element_type].kind == .Enum {
+				hi_v, hi_ok = lookup_enum_member(p, bt.element_type, node_tok_text(p, file_index, han.token))
+			} else {
+				hi_v, hi_ok = eval_const_int(p, file_index, en.b)
+			}
+			if !lo_ok || !hi_ok do return 0, false
+			end_v := hi_v if (en.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 else hi_v - 1
+			for v := lo_v; v <= end_v; v += 1 {
+				bit := v - bt.bit_set_low
+				if bit < 0 || bit >= 64 do return 0, false
+				mask |= u64(1) << u64(bit)
+			}
+		} else {
+			ev := i64(0)
+			eok := false
+			if en.kind == .Expr_Selector && en.a == parser.NO_NODE && p.types[bt.element_type].kind == .Enum {
+				ev, eok = lookup_enum_member(p, bt.element_type, node_tok_text(p, file_index, en.token))
+			} else {
+				ev, eok = eval_const_int(p, file_index, cur)
+			}
+			if !eok do return 0, false
+			bit := ev - bt.bit_set_low
+			if bit < 0 || bit >= 64 do return 0, false
+			mask |= u64(1) << u64(bit)
+		}
+		cur = en.next
+	}
+	return i64(mask), true
+}
+
+eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
+	resolved_id := resolve_symbol_alias(p, sym_id)
+	sym := &p.symbols[resolved_id]
+	if sym.const_evaluated {
+		if sym.const_is_string || sym.const_is_array || sym.const_is_float do return 0, false
+		return sym.const_value, true
+	}
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return 0, false
+	}
+	if p.poly_binding_count > 0 || p.local_const_count > 0 {
+		return eval_const_symbol_isolated(p, resolved_id)
+	}
+	if sym.const_busy {
+		program_error(p, sym.file_index, p.files[sym.file_index].ast.nodes[sym.decl_node].token, "this declaration depends on itself")
+		return 0, false
+	}
+	sym.const_busy = true
+	saved_enum_type := p.current_enum_type
+	p.current_enum_type = TYPE_INVALID
+	defer p.current_enum_type = saved_enum_type
+
+	fi := sym.file_index
+	f := &p.files[fi]
+	n := f.ast.nodes[sym.decl_node]
+	val_node := n.b
+	vn := f.ast.nodes[val_node]
+
+	// Check for constant string literal or string-valued directive (`#load`, `#config` with string).
+	if vn.kind == .Expr_String || vn.kind == .Expr_Directive {
+		if vn.kind == .Expr_String {
+			s, sok := lexer.unescape_string(p.arena, node_tok_text(p, fi, vn.token))
+			sym.const_busy = false
+			if sok {
+				sym.const_evaluated = true
+				sym.const_is_string = true
+				sym.const_string = s
+				sym.type_id = resolve_type_node(p, fi, n.a) if n.a != parser.NO_NODE else TYPE_UNTYPED_STRING
+			}
+			return 0, false
+		}
+		dname := node_tok_text(p, fi, vn.token)
+		if dname == "#load" || dname == "#file" || dname == "#procedure" {
+			s, sok := eval_const_string(p, fi, val_node)
+			sym.const_busy = false
+			if sok {
+				sym.const_evaluated = true
+				sym.const_is_string = true
+				sym.const_string = s
+				if n.a != parser.NO_NODE {
+					sym.type_id = resolve_type_node(p, fi, n.a)
+				} else if dname == "#load" && vn.b != parser.NO_NODE {
+					sym.type_id = resolve_type_node(p, fi, vn.b)
+				} else if dname == "#load" {
+					sym.type_id = TYPE_UNTYPED_STRING
+				} else {
+					sym.type_id = TYPE_STRING
+				}
+			} else if dname == "#load" {
+				program_error(p, fi, vn.token, "#load cannot read this file")
+			}
+			return 0, false
+		}
+		if dname == "#config" {
+			// Try int/bool first; fall back to string if not int/bool.
+			iv, iok := eval_const_int(p, fi, val_node)
+			if iok {
+				sym.const_busy = false
+				sym.const_evaluated = true
+				sym.const_value = iv
+				if f.ast.nodes[vn.b].kind == .Expr_Bool {
+					sym.type_id = TYPE_UNTYPED_BOOL
+				} else {
+					sym.type_id = TYPE_UNTYPED_INT
+				}
+				return iv, true
+			}
+			s, sok := eval_const_string(p, fi, val_node)
+			sym.const_busy = false
+			if sok {
+				sym.const_evaluated = true
+				sym.const_is_string = true
+				sym.const_string = s
+				sym.type_id = resolve_type_node(p, fi, n.a) if n.a != parser.NO_NODE else TYPE_UNTYPED_STRING
+			}
+			return 0, false
+		}
+	}
+
+	// Check for `#code` constant declaration (`BLOCK :: #code { ... }` or `EXPR :: #code a + b`).
+	if vn.kind == .Expr_Code {
+		src := parser.code_node_source(f.ast, val_node)
+		sym.const_busy = false
+		sym.const_evaluated = true
+		sym.const_is_code = true
+		sym.const_string = src
+		sym.type_id = TYPE_CODE
+		return 0, false
+	}
+
+	// Check for `#run` or `#insert` constant declaration (e.g. `TABLE :: #run make_table()`, `VAL :: #insert "10 + 2"`).
+	if vn.kind == .Expr_Run || vn.kind == .Expr_Insert {
+		explicit_t := TYPE_INVALID
+		if n.a != parser.NO_NODE do explicit_t = resolve_type_node(p, fi, n.a)
+		run_target := vn.a if vn.kind == .Expr_Run else val_node
+		cid, rtid, rok := eval_comptime_run(p, fi, run_target, explicit_t)
+		sym.const_busy = false
+		if !rok do return 0, false
+		cv := p.ct_values[cid]
+		sym.const_evaluated = true
+		sym.const_ct_id = cid
+		sym.type_id = explicit_t if explicit_t != TYPE_INVALID else rtid
+		if cv.kind == .Code {
+			sym.const_is_code = true
+			sym.const_string = cv.str_val
+			sym.type_id = TYPE_CODE
+			return 0, false
+		}
+		if cv.kind == .String {
+			sym.const_is_string = true
+			sym.const_string = cv.str_val
+			if sym.type_id == TYPE_INVALID do sym.type_id = TYPE_STRING
+			return 0, false
+		}
+		if cv.kind == .Float {
+			sym.const_is_float = true
+			sym.const_value = i64(transmute(u64)cv.float_val)
+			if sym.type_id == TYPE_INVALID do sym.type_id = TYPE_UNTYPED_FLOAT
+			return 0, false
+		}
+		if cv.kind == .Aggregate {
+			sym.const_is_array = true
+			return 0, false
+		}
+		sym.const_value = cv.int_val
+		if sym.type_id == TYPE_INVALID do sym.type_id = TYPE_UNTYPED_INT
+		return cv.int_val, true
+	}
+
+	// Check for constant alias to a builtin or intrinsic (`lowest :: min`, `twice_of :: intrinsics.simd_add`).
+	if vn.kind == .Expr_Ident {
+		bi := builtin_lookup(node_tok_text(p, fi, vn.token))
+		if bi != 0 && lookup_module_symbol_in_file(p, f.module_index, fi, node_tok_text(p, fi, vn.token)) == 0 {
+			sym.const_busy = false
+			sym.const_evaluated = true
+			sym.const_value = i64(BUILTIN_SYMBOL_BASE + bi)
+			sym.type_id = TYPE_VOID
+			return 0, false
+		}
+	}
+	if vn.kind == .Expr_Selector && vn.a != parser.NO_NODE && f.ast.nodes[vn.a].kind == .Expr_Ident {
+		tmod, is_imp := lookup_import(p, fi, node_tok_text(p, fi, f.ast.nodes[vn.a].token))
+		if is_imp && p.modules[tmod].is_intrinsics {
+			bi := intrinsic_lookup(node_tok_text(p, fi, vn.token))
+			if bi != 0 {
+				sym.const_busy = false
+				sym.const_evaluated = true
+				sym.const_value = i64(BUILTIN_SYMBOL_BASE + bi)
+				sym.type_id = TYPE_VOID
+				return 0, false
+			}
+		}
+	}
+
+	// Check for constant array/struct/simd literal (e.g. BLAKE3_IV :: [8]u32{...}, ROTATE: Lanes : {7, 7, 7, 7}).
+	compound_bs_type := TYPE_INVALID
+	if vn.kind == .Expr_Compound {
+		ct := TYPE_INVALID
+		if vn.a != parser.NO_NODE {
+			ct = resolve_compound_const_type(p, fi, val_node)
+		} else if n.a != parser.NO_NODE {
+			ct = resolve_type_node(p, fi, n.a)
+		}
+		if ct != TYPE_INVALID && p.types[ct].kind == .Bit_Set {
+			compound_bs_type = ct
+		} else if ct != TYPE_INVALID {
+			sym.const_busy = false
+			sym.const_evaluated = true
+			sym.const_is_array = true
+			sym.type_id = ct
+			return 0, false
+		}
+	}
+
+	// Determine explicit or inferred concrete type of constant if any.
+	explicit_type := compound_bs_type
+	if n.a != parser.NO_NODE {
+		explicit_type = resolve_type_node(p, fi, n.a)
+	} else if explicit_type == TYPE_INVALID {
+		explicit_type = infer_const_explicit_type(p, fi, val_node)
+	}
+
+	if explicit_type != TYPE_INVALID && type_is_float(p, explicit_type) {
+		fval, fok := eval_const_float(p, fi, val_node)
+		if fok {
+			sym.const_busy = false
+			sym.const_evaluated = true
+			sym.const_is_float = true
+			sym.const_value = i64(transmute(u64)fval)
+			sym.type_id = explicit_type
+			return 0, false
+		}
+	}
+
+	val, cok := eval_const_int(p, fi, val_node)
+	if !cok {
+		sval, sok := eval_const_string(p, fi, val_node)
+		if sok {
+			sym.const_busy = false
+			sym.const_evaluated = true
+			sym.const_is_string = true
+			sym.const_string = sval
+			if explicit_type != TYPE_INVALID {
+				sym.type_id = explicit_type
+			} else {
+				sym.type_id = TYPE_UNTYPED_STRING
+			}
+			return 0, false
+		}
+		fval, fok := eval_const_float(p, fi, val_node)
+		sym.const_busy = false
+		if !fok do return 0, false
+		sym.const_evaluated = true
+		sym.const_is_float = true
+		sym.const_value = i64(transmute(u64)fval)
+		if explicit_type != TYPE_INVALID {
+			sym.type_id = explicit_type
+		} else {
+			sym.type_id = TYPE_UNTYPED_FLOAT
+		}
+		return 0, false
+	}
+	sym.const_busy = false
+	sym.const_evaluated = true
+	sym.const_value = val
+	if explicit_type != TYPE_INVALID {
+		sym.type_id = explicit_type
+	} else {
+		sym.type_id = TYPE_UNTYPED_INT
+	}
+	return val, true
+}
+
+resolve_compound_const_type :: proc(p: ^Program, file_index: u32, node: u32) -> u32 {
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	ty_node := f.ast.nodes[n.a]
+	if ty_node.kind == .Type_Array && (ty_node.flags & parser.NODE_FLAG_INFERRED_ARRAY) != 0 {
+		elem := resolve_type_node(p, file_index, ty_node.b)
+		count := u32(0)
+		cur := n.b
+		for cur != parser.NO_NODE {
+			count += 1
+			cur = f.ast.nodes[cur].next
+		}
+		return type_array(p, elem, count)
+	}
+	return resolve_type_node(p, file_index, n.a)
+}

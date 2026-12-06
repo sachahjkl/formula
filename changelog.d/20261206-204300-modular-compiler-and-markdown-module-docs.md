@@ -1,0 +1,3 @@
+type: Added
+
+**Markdown module doc blocks, hierarchical docs tree, and modular compiler layout**: `formula docs` now extracts `/* ... */` Markdown module doc blocks (and consecutive `//` doc comments) placed after `#module <name>`, preferring `doc.fm` and emitting both a one-line `"summary"` and full Markdown `"doc"`. `formula_fm site` renders Markdown headings, lists, and bold text in module pages and builds a hierarchical `#module-tree` across `base:*`, `std:*`, and documented `compiler:*` modules. The compiler source tree (`src/checker`, `src/ir`, `src/codegen`, `src/driver`) is split into focused files using `std:os`, `std:sys/linux`, a unified `src/codegen/pe.fm`, and structured JSON output.

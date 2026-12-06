@@ -1,9 +1,11 @@
 #module codegen
 
-// Standalone Windows x86-64 PE32+ executable writer for the self-hosting
-// Formula compiler (`selfhost/`). Emits deterministic PE32+ headers,
-// `.text` (with a 32-byte Win64 entry stub calling `main()` and `ExitProcess`),
-// `.rdata`, `.data`, and `.idata` importing `ExitProcess` from `kernel32.dll`.
+// Unified Windows x86-64 PE32+ executable writer for the self-hosting
+// Formula compiler. Provides both the minimal standalone PE32+ writer
+// (`write_pe32plus_file`, importing `ExitProcess` from `kernel32.dll`)
+// and the full ASLR-relocatable writer (`emit_windows_pe_with_imports`,
+// importing arbitrary `kernel32.dll` foreign symbols with `.bound` Win64
+// startup stub and `.reloc` DIR64 base relocations).
 
 #import "std:memory"
 #import "../checker"
@@ -21,6 +23,8 @@ PE_HEADERS_SIZE  :: u32(0x200)
 PE_TEXT_RVA      :: u32(0x1000)
 PE_STUB_SIZE     :: u32(0x20)
 
+// Little-endian integer codecs kept freestanding (bootstrap seed `fm2` does not
+// support the `read`/`write` endian builtins used by `std:bytes`).
 pe_put_u16 :: proc(bytes: []u8, at: int, v: u64) {
 	bytes[at] = u8(v & 0xFF)
 	bytes[at + 1] = u8((v >> 8) & 0xFF)
@@ -32,6 +36,18 @@ pe_put_u32 :: proc(bytes: []u8, at: int, v: u64) {
 
 pe_put_u64 :: proc(bytes: []u8, at: int, v: u64) {
 	for i in 0 ..< 8 do bytes[at + i] = u8((v >> u64(8 * i)) & 0xFF)
+}
+
+pe_get_u64 :: proc(bytes: []u8, at: int) -> u64 {
+	v := u64(0)
+	for i in 0 ..< 8 do v |= u64(bytes[at + i]) << u64(8 * i)
+	return v
+}
+
+pe_write_cstr_aligned :: proc(bytes: []u8, at: int, text: string) -> int {
+	for i in 0 ..< len(text) do bytes[at + i] = text[i]
+	bytes[at + len(text)] = 0
+	return memory.align_forward(at + len(text) + 1, 2)
 }
 
 pe_write_section_hdr :: proc(
@@ -108,12 +124,12 @@ write_pe32plus_file :: proc(
 
 	// 3. COFF File Header (20 bytes) at offset 68.
 	coff := 68
-	pe_put_u16(file, coff + 0, 0x8664) // IMAGE_FILE_MACHINE_AMD64
-	pe_put_u16(file, coff + 2, 4)      // NumberOfSections (.text, .rdata, .data, .idata)
-	pe_put_u32(file, coff + 4, 0)      // TimeDateStamp (deterministic)
-	pe_put_u32(file, coff + 8, 0)      // PointerToSymbolTable
-	pe_put_u32(file, coff + 12, 0)     // NumberOfSymbols
-	pe_put_u16(file, coff + 16, 240)   // SizeOfOptionalHeader (PE32+)
+	pe_put_u16(file, coff + 0, 0x8664)  // IMAGE_FILE_MACHINE_AMD64
+	pe_put_u16(file, coff + 2, 4)       // NumberOfSections (.text, .rdata, .data, .idata)
+	pe_put_u32(file, coff + 4, 0)       // TimeDateStamp (deterministic)
+	pe_put_u32(file, coff + 8, 0)       // PointerToSymbolTable
+	pe_put_u32(file, coff + 12, 0)      // NumberOfSymbols
+	pe_put_u16(file, coff + 16, 240)    // SizeOfOptionalHeader (PE32+)
 	pe_put_u16(file, coff + 18, 0x0022) // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
 
 	// 4. Optional Header PE32+ (240 bytes) at offset 88.
@@ -214,4 +230,384 @@ write_pe32plus_file :: proc(
 	file[id + 0x58 + len(dll_name)] = 0
 
 	return checker.sys_write_file(arena, output_path, file, false)
+}
+
+Pe_Out_Section :: struct {
+	name:      string,
+	place:     int,
+	size:      int,
+	file_at:   int,
+	file_size: int,
+	flags:     u32,
+}
+
+// Emits a full ASLR-relocatable Windows x86-64 PE32+ executable with `.idata`
+// `kernel32.dll` imports, `.bound` Win64 startup stub, and `.reloc` DIR64 base relocations.
+emit_windows_pe_with_imports :: proc(arena: ^memory.Arena, program: ^checker.Program, output_path: string, release_mode: bool, no_simd: bool) -> bool {
+	if program.entry_symbol == 0 {
+		checker.program_error(program, 0xFFFFFFFF, 0, "root module has no 'main' procedure")
+		return false
+	}
+	img := compile_workspace_image(arena, program, release_mode, no_simd)
+	if !img.ok do return false
+
+	IMAGE_BASE    :: PE_IMAGE_BASE
+	IMAGE_PLACE   :: int(PE_TEXT_RVA)
+	SECTION_ALIGN :: int(PE_SECTION_ALIGN)
+	FILE_ALIGN    :: int(PE_FILE_ALIGN)
+	HEADERS_SIZE  :: 0x400
+	PE_AT         :: 0x40
+	OPT_AT        :: PE_AT + 24
+	SECTIONS_AT   :: OPT_AT + 240
+
+	main_off := int(program.symbols[program.entry_symbol].code_offset)
+	rodata := int(img.rodata_start)
+	data := int(img.data_start)
+	ctx_place := int(img.context_place)
+	if main_off < 0 || ctx_place < 0 || rodata <= 0 || data < rodata || len(img.image) < data {
+		return false
+	}
+
+	// Collect unique imported kernel32 procedure names (always including ExitProcess).
+	imp_cap := len(img.foreign_syms) + 2
+	imp_raw, imp_ok := memory.arena_allocate_bytes(arena, imp_cap * size_of(string), align_of(string))
+	iat_raw, iat_ok := memory.arena_allocate_bytes(arena, imp_cap * size_of(int), align_of(int))
+	if !imp_ok || !iat_ok do return false
+	imp_names := ([^]string)(raw_data(imp_raw))[:imp_cap]
+	imp_iat_rvas := ([^]int)(raw_data(iat_raw))[:imp_cap]
+	imp_count := 0
+	exit_idx := -1
+
+	for sid in img.foreign_syms {
+		s := program.symbols[sid]
+		name := s.link_name if len(s.link_name) > 0 else s.name
+		if len(name) == 0 do continue
+		dup := false
+		for k in 0 ..< imp_count {
+			if imp_names[k] == name {
+				dup = true
+				break
+			}
+		}
+		if dup do continue
+		if name == "ExitProcess" do exit_idx = imp_count
+		imp_names[imp_count] = name
+		imp_count += 1
+	}
+	if exit_idx < 0 {
+		exit_idx = imp_count
+		imp_names[imp_count] = "ExitProcess"
+		imp_count += 1
+	}
+
+	// Sort and deduplicate 64-bit internal pointer rebases for `.reloc`.
+	place_count := 0
+	places: []int
+	if len(img.rebases) > 0 {
+		p_raw, p_ok := memory.arena_allocate_bytes(arena, len(img.rebases) * size_of(int), align_of(int))
+		if !p_ok do return false
+		p_buf := ([^]int)(raw_data(p_raw))[:len(img.rebases)]
+		for rb in img.rebases {
+			if int(rb) + 8 <= len(img.image) {
+				p_buf[place_count] = IMAGE_PLACE + int(rb)
+				place_count += 1
+			}
+		}
+		for i := 1; i < place_count; i += 1 {
+			key := p_buf[i]
+			j := i
+			for j > 0 && p_buf[j - 1] > key {
+				p_buf[j] = p_buf[j - 1]
+				j -= 1
+			}
+			p_buf[j] = key
+		}
+		unique_count := 0
+		for i in 0 ..< place_count {
+			if unique_count == 0 || p_buf[i] != p_buf[unique_count - 1] {
+				p_buf[unique_count] = p_buf[i]
+				unique_count += 1
+			}
+		}
+		places = p_buf[:unique_count]
+	}
+
+	// Compute `.reloc` table size.
+	reloc_size := 0
+	{
+		idx := 0
+		for idx < len(places) {
+			page := places[idx] &~ (SECTION_ALIGN - 1)
+			cnt := 0
+			for idx < len(places) && (places[idx] &~ (SECTION_ALIGN - 1)) == page {
+				cnt += 1
+				idx += 1
+			}
+			reloc_size += memory.align_forward(8 + 2 * cnt, 4)
+		}
+	}
+
+	// Compute `.idata` layout: IAT, IDT (2 descriptors), ILT, "kernel32.dll", Hint/Names.
+	dll_name := "kernel32.dll"
+	iat_size := (imp_count + 1) * 8
+	idt_offset := iat_size
+	idt_size := 2 * 20
+	ilt_offset := memory.align_forward(idt_offset + idt_size, 8)
+	ilt_size := iat_size
+	dll_offset := ilt_offset + ilt_size
+	hints_offset := memory.align_forward(dll_offset + len(dll_name) + 1, 2)
+	id_cursor := hints_offset
+	for k in 0 ..< imp_count {
+		id_cursor = memory.align_forward(id_cursor + 2 + len(imp_names[k]) + 1, 2)
+	}
+	idata_size := id_cursor
+
+	// Compute initialized `.data` prefix covering last non-zero byte and any `.data` rebase.
+	data_vsize := len(img.image) - data
+	data_end := len(img.image)
+	for data_end > data && img.image[data_end - 1] == 0 {
+		data_end -= 1
+	}
+	for rb in img.rebases {
+		pos := int(rb)
+		if pos >= data && pos + 8 > data_end {
+			data_end = pos + 8
+		}
+	}
+	if data_end > len(img.image) do data_end = len(img.image)
+	data_init_size := data_end - data
+
+	stub_size := 32
+	bound_place := IMAGE_PLACE + memory.align_forward(len(img.image), SECTION_ALIGN)
+	idata_place := bound_place + memory.align_forward(stub_size, SECTION_ALIGN)
+	reloc_place := idata_place + memory.align_forward(idata_size, SECTION_ALIGN)
+
+	sections: [6]Pe_Out_Section
+	sec_count := 0
+	if rodata > 0 {
+		sections[sec_count] = Pe_Out_Section{name = ".text", place = IMAGE_PLACE, size = rodata, flags = 0x60000020}
+		sec_count += 1
+	}
+	if data - rodata > 0 {
+		sections[sec_count] = Pe_Out_Section{name = ".rdata", place = IMAGE_PLACE + rodata, size = data - rodata, flags = 0x40000040}
+		sec_count += 1
+	}
+	if data_vsize > 0 {
+		dflags := u32(0xC0000040) if data_init_size > 0 else u32(0xC0000080)
+		sections[sec_count] = Pe_Out_Section{name = ".data", place = IMAGE_PLACE + data, size = data_vsize, flags = dflags}
+		sec_count += 1
+	}
+	sections[sec_count] = Pe_Out_Section{name = ".bound", place = bound_place, size = stub_size, flags = 0x60000020}
+	sec_count += 1
+	sections[sec_count] = Pe_Out_Section{name = ".idata", place = idata_place, size = idata_size, flags = 0xC0000040}
+	sec_count += 1
+	if reloc_size > 0 {
+		sections[sec_count] = Pe_Out_Section{name = ".reloc", place = reloc_place, size = reloc_size, flags = 0x42000040}
+		sec_count += 1
+	}
+
+	file_size := HEADERS_SIZE
+	text_file_at := 0
+	bound_file_at := 0
+	idata_file_at := 0
+	reloc_file_at := 0
+	for si in 0 ..< sec_count {
+		raw_sz := sections[si].size
+		if sections[si].place == IMAGE_PLACE + data && data_vsize > 0 {
+			raw_sz = data_init_size
+		}
+		if raw_sz > 0 {
+			sections[si].file_at = file_size
+			sections[si].file_size = memory.align_forward(raw_sz, FILE_ALIGN)
+			file_size += sections[si].file_size
+		}
+		if sections[si].place == IMAGE_PLACE do text_file_at = sections[si].file_at
+		if sections[si].place == bound_place do bound_file_at = sections[si].file_at
+		if sections[si].place == idata_place do idata_file_at = sections[si].file_at
+		if sections[si].place == reloc_place do reloc_file_at = sections[si].file_at
+	}
+
+	out, aok := memory.arena_allocate_bytes(arena, file_size, 8)
+	if !aok do return false
+
+	// Copy `.text`, `.rdata`, and initialized `.data`.
+	for si in 0 ..< sec_count {
+		sec := sections[si]
+		if sec.place < bound_place && sec.file_size > 0 {
+			src_off := sec.place - IMAGE_PLACE
+			cp_sz := sec.size
+			if sec.place == IMAGE_PLACE + data && data_init_size < cp_sz {
+				cp_sz = data_init_size
+			}
+			_ = memory.bytes_copy(out[sec.file_at : sec.file_at + cp_sz], img.image[src_off : src_off + cp_sz])
+		}
+	}
+
+	// Apply 64-bit internal pointer rebases.
+	for place in places {
+		at := -1
+		for si in 0 ..< sec_count {
+			sec := sections[si]
+			if place >= sec.place && place + 8 <= sec.place + sec.file_size {
+				at = sec.file_at + (place - sec.place)
+				break
+			}
+		}
+		if at < 0 do return false
+		pe_put_u64(out, at, pe_get_u64(out, at) + IMAGE_BASE + u64(IMAGE_PLACE))
+	}
+
+	// Write `.idata`: IAT, IDT, ILT, DLL name, Hint/Names.
+	_ = pe_write_cstr_aligned(out, idata_file_at + dll_offset, dll_name)
+	pe_put_u32(out, idata_file_at + idt_offset + 0, u64(idata_place + ilt_offset))
+	pe_put_u32(out, idata_file_at + idt_offset + 12, u64(idata_place + dll_offset))
+	pe_put_u32(out, idata_file_at + idt_offset + 16, u64(idata_place))
+
+	hcur := hints_offset
+	for k in 0 ..< imp_count {
+		hint_rva := u64(idata_place + hcur)
+		pe_put_u16(out, idata_file_at + hcur, 0)
+		hcur = pe_write_cstr_aligned(out, idata_file_at + hcur + 2, imp_names[k]) - idata_file_at
+		pe_put_u64(out, idata_file_at + k * 8, hint_rva)
+		pe_put_u64(out, idata_file_at + ilt_offset + k * 8, hint_rva)
+		imp_iat_rvas[k] = idata_place + k * 8
+	}
+
+	// Patch every referenced foreign stub in `.text` with `jmp qword ptr [rip + iat_rva]`.
+	for sid in img.foreign_syms {
+		s := program.symbols[sid]
+		name := s.link_name if len(s.link_name) > 0 else s.name
+		matched := -1
+		for k in 0 ..< imp_count {
+			if imp_names[k] == name {
+				matched = k
+				break
+			}
+		}
+		if matched < 0 do return false
+		decl := int(s.code_offset)
+		if decl < 0 || decl + 6 > rodata do return false
+		jat := text_file_at + decl
+		out[jat + 0] = 0xFF
+		out[jat + 1] = 0x25
+		pe_put_u32(out, jat + 2, u64(u32(i32(imp_iat_rvas[matched] - (IMAGE_PLACE + decl + 6)))))
+	}
+
+	// Emit 32-byte Win64 entry stub in `.bound` (sets r15 = default context, calls main, calls ExitProcess).
+	stub := [32]u8{
+		0x31, 0xED,                   // xor ebp, ebp
+		0x48, 0x83, 0xE4, 0xF0,       // and rsp, -16
+		0x48, 0x83, 0xEC, 0x20,       // sub rsp, 32
+		0x4C, 0x8D, 0x3D, 0, 0, 0, 0, // lea r15, [rip + default context]
+		0xE8, 0, 0, 0, 0,             // call main
+		0x89, 0xC1,                   // mov ecx, eax
+		0xFF, 0x15, 0, 0, 0, 0,       // call qword ptr [rip + ExitProcess IAT]
+		0x0F, 0x0B,                   // ud2
+	}
+	for i in 0 ..< 32 do out[bound_file_at + i] = stub[i]
+	pe_put_u32(out, bound_file_at + 0x0D, u64(u32(i32((IMAGE_PLACE + ctx_place) - (bound_place + 0x11)))))
+	pe_put_u32(out, bound_file_at + 0x12, u64(u32(i32((IMAGE_PLACE + main_off) - (bound_place + 0x16)))))
+	pe_put_u32(out, bound_file_at + 0x1A, u64(u32(i32(imp_iat_rvas[exit_idx] - (bound_place + 0x1E)))))
+
+	// Emit `.reloc` DIR64 base relocation blocks.
+	if reloc_size > 0 {
+		at := reloc_file_at
+		idx := 0
+		for idx < len(places) {
+			page := places[idx] &~ (SECTION_ALIGN - 1)
+			blk_start := at
+			at += 8
+			for idx < len(places) && (places[idx] &~ (SECTION_ALIGN - 1)) == page {
+				pe_put_u16(out, at, u64((10 << 12) | (places[idx] - page)))
+				at += 2
+				idx += 1
+			}
+			at = memory.align_forward(at, 4)
+			pe_put_u32(out, blk_start, u64(page))
+			pe_put_u32(out, blk_start + 4, u64(at - blk_start))
+		}
+	}
+
+	// Write DOS header, PE signature, COFF header, PE32+ optional header, and section table.
+	out[0] = 'M'
+	out[1] = 'Z'
+	pe_put_u32(out, 0x3C, PE_AT)
+	out[PE_AT + 0] = 'P'
+	out[PE_AT + 1] = 'E'
+	pe_put_u16(out, PE_AT + 4, 0x8664)
+	pe_put_u16(out, PE_AT + 6, u64(sec_count))
+	pe_put_u16(out, PE_AT + 20, 240)
+	pe_put_u16(out, PE_AT + 22, 0x0022)
+
+	code_sz := 0
+	init_data_sz := 0
+	uninit_data_sz := 0
+	end_rva := IMAGE_PLACE
+	for si in 0 ..< sec_count {
+		sec := sections[si]
+		if (sec.flags & 0x00000020) != 0 {
+			code_sz += sec.file_size
+		} else {
+			init_data_sz += sec.file_size
+			if sec.size > sec.file_size {
+				uninit_data_sz += memory.align_forward(sec.size - sec.file_size, SECTION_ALIGN)
+			}
+		}
+		end_rva = sec.place + sec.size
+	}
+	pe_put_u16(out, OPT_AT + 0, 0x020B)
+	pe_put_u32(out, OPT_AT + 4, u64(code_sz))
+	pe_put_u32(out, OPT_AT + 8, u64(init_data_sz))
+	pe_put_u32(out, OPT_AT + 12, u64(uninit_data_sz))
+	pe_put_u32(out, OPT_AT + 16, u64(bound_place))
+	pe_put_u32(out, OPT_AT + 20, u64(IMAGE_PLACE))
+	pe_put_u64(out, OPT_AT + 24, IMAGE_BASE)
+	pe_put_u32(out, OPT_AT + 32, u64(SECTION_ALIGN))
+	pe_put_u32(out, OPT_AT + 36, u64(FILE_ALIGN))
+	pe_put_u16(out, OPT_AT + 40, 6)
+	pe_put_u16(out, OPT_AT + 48, 6)
+	pe_put_u32(out, OPT_AT + 56, u64(memory.align_forward(end_rva, SECTION_ALIGN)))
+	pe_put_u32(out, OPT_AT + 60, HEADERS_SIZE)
+	pe_put_u16(out, OPT_AT + 68, 3)         // IMAGE_SUBSYSTEM_WINDOWS_CUI
+	pe_put_u16(out, OPT_AT + 70, 0x0160)    // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
+	pe_put_u64(out, OPT_AT + 72, 0x1000000) // 16 MiB stack reserve
+	pe_put_u64(out, OPT_AT + 80, 0x400000)  // 4 MiB stack commit (avoids unprobed guard pages)
+	pe_put_u64(out, OPT_AT + 88, 0x100000)
+	pe_put_u64(out, OPT_AT + 96, 0x1000)
+	pe_put_u32(out, OPT_AT + 108, 16)
+	// Data Directory 1: Import Directory Table.
+	pe_put_u32(out, OPT_AT + 112 + 8 * 1, u64(idata_place + idt_offset))
+	pe_put_u32(out, OPT_AT + 112 + 8 * 1 + 4, u64(idt_size))
+	// Data Directory 5: Base Relocation Table.
+	if reloc_size > 0 {
+		pe_put_u32(out, OPT_AT + 112 + 8 * 5, u64(reloc_place))
+		pe_put_u32(out, OPT_AT + 112 + 8 * 5 + 4, u64(reloc_size))
+	}
+	// Data Directory 12: Import Address Table.
+	pe_put_u32(out, OPT_AT + 112 + 8 * 12, u64(idata_place))
+	pe_put_u32(out, OPT_AT + 112 + 8 * 12 + 4, u64(iat_size))
+
+	for si in 0 ..< sec_count {
+		sec := sections[si]
+		pe_write_section_hdr(out, SECTIONS_AT + si * 40, sec.name, u32(sec.size), u32(sec.place), u32(sec.file_size), u32(sec.file_at), sec.flags)
+	}
+
+	return checker.sys_write_file(arena, output_path, out, false)
+}
+
+// Emits a Windows x86-64 PE32+ executable, automatically selecting the
+// import-capable ASLR emitter when the program declares foreign procedures.
+emit_windows_pe :: proc(arena: ^memory.Arena, program: ^checker.Program, output_path: string, release_mode: bool, no_simd: bool) -> bool {
+	has_foreign := false
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		s := program.symbols[sid]
+		if s.kind == .Proc && s.is_foreign {
+			has_foreign = true
+			break
+		}
+	}
+	if !has_foreign {
+		return compile_to_pe(arena, program, output_path, release_mode, no_simd)
+	}
+	return emit_windows_pe_with_imports(arena, program, output_path, release_mode, no_simd)
 }

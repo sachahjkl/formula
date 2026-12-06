@@ -1,0 +1,1006 @@
+#module codegen
+
+#import "std:memory"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "../checker"
+
+emit_entry_main_startup :: proc(cg: ^Codegen) {
+	p := cg.program
+	if cg.rtti_table_sym != 0 && cg.rtti_table_count > 0 {
+		emit_global_addr(cg, REG_RDI, cg.rtti_table_sym)
+		emit_addr_patchable(cg, REG_RAX, .Rodata_64, cg.rtti_table_ro_off)
+		emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+		emit_mov_ri64(&cg.code, REG_RAX, u64(cg.rtti_table_count))
+		emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
+	}
+	// Initialize reachable globals and `@(static)` locals in dependency order (imported modules before importers).
+	saved_fi_init := cg.file_index
+	cg.in_global_init = true
+	for mi := int(p.module_count) - 1; mi >= 0; mi -= 1 {
+		for gsid := u32(1); gsid < p.symbol_count; gsid += 1 {
+			if int(gsid) < len(cg.reachable) && !cg.reachable[gsid] do continue
+			gs := p.symbols[gsid]
+			if gs.module_index == u32(mi) && gs.kind == .Global && !gs.is_polymorphic {
+				gdecl := p.files[gs.file_index].ast.nodes[gs.decl_node]
+				init_expr := gdecl.c if gs.is_static_local else gdecl.b
+				if init_expr != parser.NO_NODE {
+					cg.file_index = gs.file_index
+					cg.fold_gen += 1
+					emit_global_addr(cg, REG_RDI, gsid)
+					emit_expr_to_type(cg, init_expr, REG_RDI, gs.type_id)
+					reset_statement_stack(cg)
+				}
+			}
+		}
+	}
+	// Initialize implicit `context` runtime (`#add_context` defaults + `r15 = &ctx_def`) if used.
+	if cg.has_ctx_runtime {
+		emit_addr_patchable(cg, REG_R15, .Data_64, cg.ctx_def_data_off)
+		ctx_tid := p.context_type
+		ctx_first := p.types[ctx_tid].first_field
+		for ci in 0 ..< int(p.context_default_count) {
+			cd := p.context_defaults[ci]
+			if cd.value_node != parser.NO_NODE {
+				cg.file_index = cd.file_index
+				cg.fold_gen += 1
+				cf := p.fields[ctx_first + cd.field_index]
+				emit_addr_patchable(cg, REG_RDI, .Data_64, cg.ctx_def_data_off + cf.offset)
+				emit_expr_to_type(cg, cd.value_node, REG_RDI, cf.type_id)
+				reset_statement_stack(cg)
+			}
+		}
+		emit_addr_patchable(cg, REG_R15, .Data_64, cg.ctx_def_data_off)
+	}
+	cg.in_global_init = false
+	// Run reachable `@(init)` procedures in dependency order (imported modules before importers) after globals and context are ready.
+	for mi := int(p.module_count) - 1; mi >= 0; mi -= 1 {
+		for isid := u32(1); isid < p.symbol_count; isid += 1 {
+			if int(isid) < len(cg.reachable) && !cg.reachable[isid] do continue
+			isym := p.symbols[isid]
+			if isym.module_index == u32(mi) && isym.kind == .Proc && isym.is_init && !isym.is_polymorphic && !isym.is_foreign {
+				at_init := emit_call_rel32(&cg.code)
+				add_patch(cg, .Call_Rel32, at_init, isid)
+			}
+		}
+	}
+	if cg.file_index != saved_fi_init {
+		cg.file_index = saved_fi_init
+		cg.fold_gen += 1
+	}
+}
+
+emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
+	p := cg.program
+	sym := &p.symbols[sym_id]
+	if sym.is_asm {
+		emit_asm_procedure(cg, sym_id)
+		return
+	}
+	f := &p.files[sym.file_index]
+	decl := f.ast.nodes[sym.decl_node]
+	pt := &p.types[sym.type_id]
+
+	proc_start := cg.code.length
+	proc_first_patch := cg.patch_count
+	sym.code_offset = proc_start
+	cg.file_index = sym.file_index
+	cg.fold_gen += 1
+	cg.proc_symbol = sym_id
+	cg.proc_type = sym.type_id
+	cg.is_entry_main = cg.target != .Modus && (sym_id == p.entry_symbol || (p.entry_symbol == 0 && sym.module_index == 0 && sym.name == "entry" && pt.field_count == 0))
+	cg.no_bounds_check = (p.files[sym.file_index].ast.nodes[sym.decl_node].flags & parser.NODE_FLAG_NO_BOUNDS_CHECK) != 0
+	cg.frame_size = sym.frame_size
+	cg.stack_delta = 0
+	cg.scope_depth = 0
+	cg.defer_count = 0
+	cg.loop_depth = 0
+	cg.return_count = 0
+	cg.bounds_stub_count = 0
+	cg.proc_file_ro_off = 0xFFFFFFFF
+	cg.proc_name_ro_off = 0xFFFFFFFF
+	cg.code.branch_count = 0
+	cg.code.label_boundary = cg.code.length
+	buf_reset_peephole(&cg.code)
+
+	// In `--release` (with SIMD allowed), try the Braun SSA backend first; fall back cleanly to AST codegen.
+	if cg.release && !cg.no_simd {
+		if ssa_emit_procedure(cg, sym_id) {
+			cg.ssa_proc_count += 1
+			return
+		}
+	}
+	cg.ast_proc_count += 1
+
+	// Run live-range stack-slot coloring for large locals, then register allocation & CSE.
+	color_proc_stack_slots(p, sym_id)
+	cg.frame_size = sym.frame_size
+	cg.rsi_in_use = false
+	cg.inline_depth = 0
+	cg.expand_depth = 0
+	allocate_proc_registers(cg, sym_id)
+	if cg.release {
+		bb_limit := cg.regalloc.local_count
+		if bb_limit > u32(REGALLOC_MAX_LOCALS) do bb_limit = u32(REGALLOC_MAX_LOCALS)
+		for i in u32(0) ..< bb_limit {
+			cg.bb_const_valid[i] = false
+		}
+	}
+	opt_scan_proc_cse(cg, decl.c)
+
+	extra_bytes := u32(0)
+	if cg.release && (cg.cse_cand_count > 0 || cg.proc_has_loops) {
+		cg.gvn_frame_base = sym.frame_size + 8
+		extra_bytes += GVN_SPILL_SLOTS * 8
+	} else {
+		cg.gvn_frame_base = 0
+	}
+	if cg.release && cg.regalloc.has_inline_calls {
+		cg.inline_frame_base = sym.frame_size + extra_bytes + 8
+		extra_bytes += INLINE_MAX_LOCALS * 8
+	} else {
+		cg.inline_frame_base = 0
+	}
+	proc_abi := abi_descriptor_for_proc_type(cg, sym.type_id)
+	sysv_ret_in_regs := !cg.is_entry_main && abi_returns_sysv_aggregate_in_registers(p, &proc_abi, sym.type_id)
+	pot_ret_in_reg := !cg.is_entry_main && abi_returns_power_of_two_aggregate_in_register(p, &proc_abi, sym.type_id)
+	agg_ret_buf_off := i32(0)
+	if sysv_ret_in_regs || pot_ret_in_reg {
+		extra_bytes += 16
+		agg_ret_buf_off = -i32(sym.frame_size + extra_bytes)
+	}
+	proc_local_frame := u32(memory.align_forward(int(sym.frame_size + extra_bytes), 16))
+
+	if proc_abi.return_kind == .Naked {
+		emit_stmt(cg, decl.c)
+		for i in 0 ..< cg.return_count {
+			patch_rel32(&cg.code, cg.return_patches[i], cg.code.length)
+		}
+		flush_bounds_stubs(cg)
+		sym.code_size = cg.code.length - sym.code_offset
+		return
+	}
+
+	saved_count := cg.regalloc.saved_count
+	saved_aligned := u32(memory.align_forward(int(saved_count * 8), 16))
+	saved_xmm_count := cg.regalloc.saved_xmm_count
+	saved_xmm_bytes := saved_xmm_count * 16
+	cg.frame_size = proc_local_frame + saved_aligned + saved_xmm_bytes
+
+	// Prologue: push rbp; mov rbp, rsp; sub rsp, proc_local_frame (probed on Windows/Modus); push callee-saved regs; save preserved XMMs
+	emit_push(&cg.code, REG_RBP)
+	emit_mov_rr(&cg.code, REG_RBP, REG_RSP)
+	emit_sub_rsp_probed(cg, proc_local_frame)
+	for si in 0 ..< saved_count {
+		emit_push(&cg.code, cg.regalloc.saved_regs[si])
+	}
+	if (saved_count & 1) != 0 {
+		emit_sub_ri32(&cg.code, REG_RSP, 8)
+	}
+	if saved_xmm_count > 0 {
+		emit_sub_ri32(&cg.code, REG_RSP, i32(saved_xmm_bytes))
+		xmm_base := i32(proc_local_frame + saved_aligned)
+		for xi in u32(0) ..< saved_xmm_count {
+			emit_movdqu_store(&cg.code, REG_RBP, -(xmm_base + i32((xi + 1) * 16)), cg.regalloc.saved_xmms[xi])
+		}
+	}
+	buf_reset_peephole(&cg.code)
+
+	if cg.is_entry_main {
+		entry_abi := abi_descriptor_for(.C, cg.target)
+		arg0_reg := abi_integer_argument_register(&entry_abi, 0)
+		arg1_reg := abi_integer_argument_register(&entry_abi, 1)
+		if pt.field_count >= 1 {
+			emit_store_local(cg, sym.first_local, arg0_reg)
+		}
+		if pt.field_count >= 2 {
+			emit_store_local(cg, sym.first_local + 1, arg1_reg)
+		}
+		if cg.rtti_table_sym != 0 && cg.rtti_table_count > 0 {
+			emit_global_addr(cg, REG_RDI, cg.rtti_table_sym)
+			emit_addr_patchable(cg, REG_RAX, .Rodata_64, cg.rtti_table_ro_off)
+			emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+			emit_mov_ri64(&cg.code, REG_RAX, u64(cg.rtti_table_count))
+			emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
+		}
+		// Initialize reachable globals and `@(static)` locals in dependency order (imported modules before importers).
+		saved_fi_init := cg.file_index
+		cg.in_global_init = true
+		for mi := int(p.module_count) - 1; mi >= 0; mi -= 1 {
+			for gsid := u32(1); gsid < p.symbol_count; gsid += 1 {
+				if int(gsid) < len(cg.reachable) && !cg.reachable[gsid] do continue
+				gs := p.symbols[gsid]
+				if gs.module_index == u32(mi) && gs.kind == .Global && !gs.is_polymorphic {
+					gdecl := p.files[gs.file_index].ast.nodes[gs.decl_node]
+					init_expr := gdecl.c if gs.is_static_local else gdecl.b
+					if init_expr != parser.NO_NODE {
+						cg.file_index = gs.file_index
+						cg.fold_gen += 1
+						emit_global_addr(cg, REG_RDI, gsid)
+						emit_expr_to_type(cg, init_expr, REG_RDI, gs.type_id)
+						reset_statement_stack(cg)
+					}
+				}
+			}
+		}
+		// Initialize implicit `context` runtime (`#add_context` defaults + `r15 = &ctx_def`) if used.
+		if cg.has_ctx_runtime {
+			emit_addr_patchable(cg, REG_R15, .Data_64, cg.ctx_def_data_off)
+			ctx_tid := p.context_type
+			ctx_first := p.types[ctx_tid].first_field
+			for ci in 0 ..< int(p.context_default_count) {
+				cd := p.context_defaults[ci]
+				if cd.value_node != parser.NO_NODE {
+					cg.file_index = cd.file_index
+					cg.fold_gen += 1
+					cf := p.fields[ctx_first + cd.field_index]
+					emit_addr_patchable(cg, REG_RDI, .Data_64, cg.ctx_def_data_off + cf.offset)
+					emit_expr_to_type(cg, cd.value_node, REG_RDI, cf.type_id)
+					reset_statement_stack(cg)
+				}
+			}
+			emit_addr_patchable(cg, REG_R15, .Data_64, cg.ctx_def_data_off)
+		}
+		cg.in_global_init = false
+		// Run reachable `@(init)` procedures in dependency order (imported modules before importers) after globals and context are ready.
+		for mi := int(p.module_count) - 1; mi >= 0; mi -= 1 {
+			for isid := u32(1); isid < p.symbol_count; isid += 1 {
+				if int(isid) < len(cg.reachable) && !cg.reachable[isid] do continue
+				isym := p.symbols[isid]
+				if isym.module_index == u32(mi) && isym.kind == .Proc && isym.is_init && !isym.is_polymorphic && !isym.is_foreign {
+					at_init := emit_call_rel32(&cg.code)
+					add_patch(cg, .Call_Rel32, at_init, isid)
+				}
+			}
+		}
+		if cg.file_index != saved_fi_init {
+			cg.file_index = saved_fi_init
+			cg.fold_gen += 1
+		}
+	} else if abi_uses_register_arguments(&proc_abi) && proc_abi.slot_pairing == .Shared {
+		uses_sret := abi_uses_indirect_return(p, &proc_abi, sym.type_id)
+		first_param_slot := u32(1) if uses_sret else u32(0)
+		reg_limit := u32(proc_abi.integer_argument_count)
+		flt_reg_limit := u32(proc_abi.float_argument_count)
+		has_non_scalar_reg_param := false
+		has_float_reg_param := false
+		for pi in 0 ..< pt.field_count {
+			loc_tid := p.locals[sym.first_local + pi].type_id
+			if first_param_slot + pi < reg_limit {
+				if !is_scalar_type(p, loc_tid) {
+					has_non_scalar_reg_param = true
+				} else if checker.type_is_float(p, loc_tid) {
+					has_float_reg_param = true
+				}
+			}
+		}
+		spill_bytes := u32(0)
+		if has_non_scalar_reg_param {
+			// Spill all shared GPR and XMM argument slots before unpacking aggregates so
+			// copy loops and SROA leaf writes cannot clobber unread argument registers.
+			spill_bytes = u32(memory.align_forward(int((reg_limit + flt_reg_limit) * 8), 16))
+			emit_sub_ri32(&cg.code, REG_RSP, i32(spill_bytes))
+			for ri in u32(0) ..< reg_limit {
+				emit_store_mem(&cg.code, REG_RSP, i32(ri * 8), abi_integer_argument_register(&proc_abi, ri), 8)
+			}
+			if !cg.no_simd && has_float_reg_param {
+				for fi in u32(0) ..< flt_reg_limit {
+					emit_movsf_store(&cg.code, REG_RSP, i32((reg_limit + fi) * 8), abi_float_argument_register(&proc_abi, fi), true)
+				}
+			}
+		}
+		if uses_sret {
+			if has_non_scalar_reg_param {
+				emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+				emit_store_mem(&cg.code, REG_RBP, -8, REG_RAX, 8)
+			} else {
+				emit_store_mem(&cg.code, REG_RBP, -8, abi_integer_argument_register(&proc_abi, 0), 8)
+			}
+		}
+		for pi in 0 ..< pt.field_count {
+			lid := sym.first_local + pi
+			loc := p.locals[lid]
+			slot := first_param_slot + pi
+			sz := p.types[loc.type_id].size
+			by_value_agg := !is_scalar_type(p, loc.type_id) && abi_passes_shared_param_by_value(p, &proc_abi, loc.type_id)
+			if slot < reg_limit {
+				if is_scalar_type(p, loc.type_id) {
+					if checker.type_is_float(p, loc.type_id) {
+						if has_non_scalar_reg_param {
+							src_off := i32((reg_limit + slot) * 8)
+							xreg := local_xmm(cg, lid)
+							reg := local_reg(cg, lid)
+							if xreg != REG_NONE {
+								emit_movsf_load(&cg.code, xreg, REG_RSP, src_off, sz != 4)
+							} else if reg != REG_NONE {
+								emit_load_mem(&cg.code, reg, REG_RSP, src_off, sz, false)
+							} else {
+								emit_load_mem(&cg.code, REG_RAX, REG_RSP, src_off, sz, false)
+								emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
+							}
+						} else {
+							flt_reg := abi_float_argument_register(&proc_abi, slot)
+							if sz == 4 do emit_movd_gpr_xmm(&cg.code, REG_RAX, flt_reg)
+							else do emit_movq_gpr_xmm(&cg.code, REG_RAX, flt_reg)
+							emit_store_local(cg, lid, REG_RAX)
+						}
+					} else {
+						if has_non_scalar_reg_param {
+							emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(slot * 8), sz, scalar_load_signed(p, loc.type_id))
+							emit_store_local(cg, lid, REG_RAX)
+						} else {
+							emit_store_local(cg, lid, abi_integer_argument_register(&proc_abi, slot))
+						}
+					}
+				} else if by_value_agg {
+					if sroa_local_kind(cg, lid) != .None {
+						emit_lea_mem(&cg.code, REG_RSI, REG_RSP, i32(slot * 8))
+						emit_sroa_load_range_from_ptr(cg, lid, 0, sz, REG_RSI)
+					} else {
+						emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(slot * 8), sz, false)
+						emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
+					}
+				} else {
+					emit_load_mem(&cg.code, REG_RSI, REG_RSP, i32(slot * 8), 8, false)
+					if sroa_local_kind(cg, lid) != .None {
+						emit_sroa_load_range_from_ptr(cg, lid, 0, sz, REG_RSI)
+					} else {
+						emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
+						emit_copy_bytes_const(&cg.code, sz)
+					}
+				}
+			} else {
+				stack_off := i32(16 + u32(proc_abi.shadow_space) + (slot - reg_limit) * 8)
+				if is_scalar_type(p, loc.type_id) {
+					xreg := local_xmm(cg, lid)
+					reg := local_reg(cg, lid)
+					if xreg != REG_NONE {
+						emit_movsf_load(&cg.code, xreg, REG_RBP, stack_off, sz != 4)
+					} else if reg != REG_NONE {
+						emit_load_mem(&cg.code, reg, REG_RBP, stack_off, sz, scalar_load_signed(p, loc.type_id))
+					} else {
+						emit_load_mem(&cg.code, REG_RAX, REG_RBP, stack_off, sz, scalar_load_signed(p, loc.type_id))
+						emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
+					}
+				} else if by_value_agg {
+					if sroa_local_kind(cg, lid) != .None {
+						emit_lea_mem(&cg.code, REG_RSI, REG_RBP, stack_off)
+						emit_sroa_load_range_from_ptr(cg, lid, 0, sz, REG_RSI)
+					} else {
+						emit_load_mem(&cg.code, REG_RAX, REG_RBP, stack_off, sz, false)
+						emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
+					}
+				} else {
+					emit_load_mem(&cg.code, REG_RSI, REG_RBP, stack_off, 8, false)
+					if sroa_local_kind(cg, lid) != .None {
+						emit_sroa_load_range_from_ptr(cg, lid, 0, sz, REG_RSI)
+					} else {
+						emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
+						emit_copy_bytes_const(&cg.code, sz)
+					}
+				}
+			}
+		}
+		if spill_bytes > 0 {
+			emit_add_ri32(&cg.code, REG_RSP, i32(spill_bytes))
+		}
+		if pot_ret_in_reg {
+			emit_lea_mem(&cg.code, REG_RAX, REG_RBP, agg_ret_buf_off)
+			emit_store_mem(&cg.code, REG_RBP, -8, REG_RAX, 8)
+			emit_mov_ri64(&cg.code, REG_RAX, 0)
+			emit_store_mem(&cg.code, REG_RBP, agg_ret_buf_off, REG_RAX, 8)
+		}
+		// Zero-initialize any named return variables.
+		named_idx := pt.field_count
+		for ri in 0 ..< pt.return_count {
+			rf := p.fields[pt.first_return + ri]
+			if len(rf.name) > 0 {
+				lid := sym.first_local + named_idx
+				loc := p.locals[lid]
+				if local_xmm(cg, lid) != REG_NONE {
+					emit_xorps_rr(&cg.code, local_xmm(cg, lid), local_xmm(cg, lid))
+				} else if local_reg(cg, lid) != REG_NONE {
+					emit_mov_ri64(&cg.code, local_reg(cg, lid), 0)
+				} else {
+					emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
+					emit_zero_bytes_const(&cg.code, p.types[loc.type_id].size)
+				}
+				named_idx += 1
+			}
+		}
+	} else if abi_uses_register_arguments(&proc_abi) && proc_abi.aggregate_rule == .SysV_Eightbyte {
+		uses_sret := abi_uses_indirect_return(p, &proc_abi, sym.type_id)
+		int_reg_count := u32(proc_abi.integer_argument_count)
+		flt_reg_count := u32(proc_abi.float_argument_count)
+		has_xmm_param := false
+		if !cg.no_simd {
+			for pi in 0 ..< pt.field_count {
+				loc_tid := p.locals[sym.first_local + pi].type_id
+				if is_scalar_type(p, loc_tid) && checker.type_is_float(p, loc_tid) {
+					has_xmm_param = true
+					break
+				} else if !is_scalar_type(p, loc_tid) {
+					info := sysv_classify_type(p, loc_tid)
+					if info.count != SYSV_COUNT_MEMORY {
+						for eb in u8(0) ..< info.count {
+							if info.classes[eb] == .Sse {
+								has_xmm_param = true
+								break
+							}
+						}
+					}
+					if has_xmm_param do break
+				}
+			}
+		}
+		// Spill GPR + XMM argument registers and reserve a 16-byte SROA unpack temp in one fixed block.
+		sroa_tmp_off := (int_reg_count + flt_reg_count) * 8
+		spill_bytes := sroa_tmp_off + 16
+		emit_sub_ri32(&cg.code, REG_RSP, i32(spill_bytes))
+		for ri in u32(0) ..< int_reg_count {
+			emit_store_mem(&cg.code, REG_RSP, i32(ri * 8), abi_integer_argument_register(&proc_abi, ri), 8)
+		}
+		if !cg.no_simd && has_xmm_param {
+			for fi in u32(0) ..< flt_reg_count {
+				emit_movsf_store(&cg.code, REG_RSP, i32((int_reg_count + fi) * 8), abi_float_argument_register(&proc_abi, fi), true)
+			}
+		}
+		if uses_sret {
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+			emit_store_mem(&cg.code, REG_RBP, -8, REG_RAX, 8)
+		} else if sysv_ret_in_regs {
+			emit_lea_mem(&cg.code, REG_RAX, REG_RBP, agg_ret_buf_off)
+			emit_store_mem(&cg.code, REG_RBP, -8, REG_RAX, 8)
+			emit_mov_ri64(&cg.code, REG_RAX, 0)
+			emit_store_mem(&cg.code, REG_RBP, agg_ret_buf_off, REG_RAX, 8)
+			emit_store_mem(&cg.code, REG_RBP, agg_ret_buf_off + 8, REG_RAX, 8)
+		}
+		int_idx := u32(1) if uses_sret else u32(0)
+		flt_idx := u32(0)
+		stack_idx := u32(0)
+		for pi in 0 ..< pt.field_count {
+			lid := sym.first_local + pi
+			loc := p.locals[lid]
+			sz := p.types[loc.type_id].size
+			if is_scalar_type(p, loc.type_id) && checker.type_is_float(p, loc.type_id) {
+				if flt_idx < flt_reg_count {
+					src_off := i32((int_reg_count + flt_idx) * 8)
+					flt_idx += 1
+					xreg := local_xmm(cg, lid)
+					reg := local_reg(cg, lid)
+					if xreg != REG_NONE {
+						emit_movsf_load(&cg.code, xreg, REG_RSP, src_off, sz != 4)
+					} else if reg != REG_NONE {
+						emit_load_mem(&cg.code, reg, REG_RSP, src_off, sz, false)
+					} else {
+						emit_load_mem(&cg.code, REG_RAX, REG_RSP, src_off, sz, false)
+						emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
+					}
+				} else {
+					stack_off := i32(16 + u32(proc_abi.shadow_space) + stack_idx * 8)
+					stack_idx += 1
+					xreg := local_xmm(cg, lid)
+					reg := local_reg(cg, lid)
+					if xreg != REG_NONE {
+						emit_movsf_load(&cg.code, xreg, REG_RBP, stack_off, sz != 4)
+					} else if reg != REG_NONE {
+						emit_load_mem(&cg.code, reg, REG_RBP, stack_off, sz, false)
+					} else {
+						emit_load_mem(&cg.code, REG_RAX, REG_RBP, stack_off, sz, false)
+						emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
+					}
+				}
+			} else if is_scalar_type(p, loc.type_id) {
+				if int_idx < int_reg_count {
+					emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(int_idx * 8), sz, scalar_load_signed(p, loc.type_id))
+					emit_store_local(cg, lid, REG_RAX)
+					int_idx += 1
+				} else {
+					stack_off := i32(16 + u32(proc_abi.shadow_space) + stack_idx * 8)
+					stack_idx += 1
+					reg := local_reg(cg, lid)
+					if reg != REG_NONE {
+						emit_load_mem(&cg.code, reg, REG_RBP, stack_off, sz, scalar_load_signed(p, loc.type_id))
+					} else {
+						emit_load_mem(&cg.code, REG_RAX, REG_RBP, stack_off, sz, scalar_load_signed(p, loc.type_id))
+						emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
+					}
+				}
+			} else {
+				info := sysv_classify_type(p, loc.type_id)
+				if info.count == 0 {
+					// Zero-sized aggregate occupies no registers or stack slots.
+				} else if sysv_aggregate_fits_in_registers(info, int_idx, int_reg_count, flt_idx, flt_reg_count) {
+					use_sroa := sroa_local_kind(cg, lid) != .None
+					dst_base := REG_RSP if use_sroa else REG_RBP
+					dst_disp := i32(sroa_tmp_off) if use_sroa else loc.stack_offset
+					for eb in u8(0) ..< info.count {
+						src_off := i32(0)
+						if info.classes[eb] == .Sse {
+							src_off = i32((int_reg_count + flt_idx) * 8)
+							flt_idx += 1
+						} else {
+							src_off = i32(int_idx * 8)
+							int_idx += 1
+						}
+						emit_load_mem(&cg.code, REG_RAX, REG_RSP, src_off, 8, false)
+						emit_store_eightbyte_from_gpr(cg, dst_base, dst_disp + i32(eb) * 8, REG_RAX, REG_RCX, u32(info.sizes[eb]))
+					}
+					if use_sroa {
+						emit_lea_mem(&cg.code, REG_RSI, REG_RSP, i32(sroa_tmp_off))
+						emit_sroa_load_range_from_ptr(cg, lid, 0, sz, REG_RSI)
+					}
+				} else {
+					type_align := p.types[loc.type_id].align
+					if type_align >= 16 && (stack_idx & 1) != 0 do stack_idx += 1
+					stack_off := i32(16 + u32(proc_abi.shadow_space) + stack_idx * 8)
+					emit_lea_mem(&cg.code, REG_RSI, REG_RBP, stack_off)
+					if sroa_local_kind(cg, lid) != .None {
+						emit_sroa_load_range_from_ptr(cg, lid, 0, sz, REG_RSI)
+					} else {
+						emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
+						emit_copy_bytes_const(&cg.code, sz)
+					}
+					slot_count := (sz + 7) / 8
+					if slot_count == 0 do slot_count = 1
+					stack_idx += slot_count
+				}
+			}
+		}
+		emit_add_ri32(&cg.code, REG_RSP, i32(spill_bytes))
+		// Zero-initialize any named return variables.
+		named_idx := pt.field_count
+		for ri in 0 ..< pt.return_count {
+			rf := p.fields[pt.first_return + ri]
+			if len(rf.name) > 0 {
+				lid := sym.first_local + named_idx
+				loc := p.locals[lid]
+				if local_xmm(cg, lid) != REG_NONE {
+					emit_xorps_rr(&cg.code, local_xmm(cg, lid), local_xmm(cg, lid))
+				} else if local_reg(cg, lid) != REG_NONE {
+					emit_mov_ri64(&cg.code, local_reg(cg, lid), 0)
+				} else {
+					emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
+					emit_zero_bytes_const(&cg.code, p.types[loc.type_id].size)
+				}
+				named_idx += 1
+			}
+		}
+	} else if abi_uses_register_arguments(&proc_abi) {
+		uses_sret := abi_uses_indirect_return(p, &proc_abi, sym.type_id)
+		int_reg_count := u32(proc_abi.integer_argument_count)
+		flt_reg_count := u32(proc_abi.float_argument_count)
+		// Spill integer argument registers in reverse order so `[rsp + i*8]` holds slot `i`.
+		for ri := int(int_reg_count) - 1; ri >= 0; ri -= 1 {
+			emit_push(&cg.code, abi_integer_argument_register(&proc_abi, u32(ri)))
+		}
+		if uses_sret {
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+			emit_store_mem(&cg.code, REG_RBP, -8, REG_RAX, 8)
+		} else if pot_ret_in_reg {
+			emit_lea_mem(&cg.code, REG_RAX, REG_RBP, agg_ret_buf_off)
+			emit_store_mem(&cg.code, REG_RBP, -8, REG_RAX, 8)
+			emit_mov_ri64(&cg.code, REG_RAX, 0)
+			emit_store_mem(&cg.code, REG_RBP, agg_ret_buf_off, REG_RAX, 8)
+		}
+		// Extract float register params first before any `movdqu` aggregate copy clobbers XMM0.
+		flt_idx := u32(0)
+		for pi in 0 ..< pt.field_count {
+			lid := sym.first_local + pi
+			loc := p.locals[lid]
+			if is_scalar_type(p, loc.type_id) && checker.type_is_float(p, loc.type_id) {
+				if flt_idx < flt_reg_count {
+					flt_reg := abi_float_argument_register(&proc_abi, flt_idx)
+					sz := p.types[loc.type_id].size
+					if sz == 4 do emit_movd_gpr_xmm(&cg.code, REG_RAX, flt_reg)
+					else do emit_movq_gpr_xmm(&cg.code, REG_RAX, flt_reg)
+					emit_store_local(cg, lid, REG_RAX)
+					flt_idx += 1
+				}
+			}
+		}
+		int_idx := u32(1) if uses_sret else u32(0)
+		flt_seen := u32(0)
+		stack_idx := u32(0)
+		for pi in 0 ..< pt.field_count {
+			lid := sym.first_local + pi
+			loc := p.locals[lid]
+			sz := p.types[loc.type_id].size
+			if is_scalar_type(p, loc.type_id) && checker.type_is_float(p, loc.type_id) {
+				if flt_seen < flt_reg_count {
+					flt_seen += 1
+				} else {
+					stack_off := i32(16 + u32(proc_abi.shadow_space) + stack_idx * 8)
+					stack_idx += 1
+					xreg := local_xmm(cg, lid)
+					reg := local_reg(cg, lid)
+					if xreg != REG_NONE {
+						emit_movsf_load(&cg.code, xreg, REG_RBP, stack_off, sz != 4)
+					} else if reg != REG_NONE {
+						emit_load_mem(&cg.code, reg, REG_RBP, stack_off, sz, false)
+					} else {
+						emit_load_mem(&cg.code, REG_RAX, REG_RBP, stack_off, sz, false)
+						emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
+					}
+				}
+			} else if is_scalar_type(p, loc.type_id) {
+				if int_idx < int_reg_count {
+					emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(int_idx * 8), sz, scalar_load_signed(p, loc.type_id))
+					emit_store_local(cg, lid, REG_RAX)
+					int_idx += 1
+				} else {
+					stack_off := i32(16 + u32(proc_abi.shadow_space) + stack_idx * 8)
+					stack_idx += 1
+					reg := local_reg(cg, lid)
+					if reg != REG_NONE {
+						emit_load_mem(&cg.code, reg, REG_RBP, stack_off, sz, scalar_load_signed(p, loc.type_id))
+					} else {
+						emit_load_mem(&cg.code, REG_RAX, REG_RBP, stack_off, sz, scalar_load_signed(p, loc.type_id))
+						emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
+					}
+				}
+			} else {
+				if int_idx < int_reg_count {
+					emit_load_mem(&cg.code, REG_RSI, REG_RSP, i32(int_idx * 8), 8, false)
+					int_idx += 1
+				} else {
+					emit_load_mem(&cg.code, REG_RSI, REG_RBP, i32(16 + u32(proc_abi.shadow_space) + stack_idx * 8), 8, false)
+					stack_idx += 1
+				}
+				if sroa_local_kind(cg, lid) != .None {
+					emit_sroa_load_range_from_ptr(cg, lid, 0, sz, REG_RSI)
+				} else {
+					emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
+					emit_copy_bytes_const(&cg.code, sz)
+				}
+			}
+		}
+		if int_reg_count > 0 {
+			emit_add_ri32(&cg.code, REG_RSP, i32(int_reg_count * 8))
+		}
+		// Zero-initialize any named return variables.
+		named_idx := pt.field_count
+		for ri in 0 ..< pt.return_count {
+			rf := p.fields[pt.first_return + ri]
+			if len(rf.name) > 0 {
+				lid := sym.first_local + named_idx
+				loc := p.locals[lid]
+				if local_xmm(cg, lid) != REG_NONE {
+					emit_xorps_rr(&cg.code, local_xmm(cg, lid), local_xmm(cg, lid))
+				} else if local_reg(cg, lid) != REG_NONE {
+					emit_mov_ri64(&cg.code, local_reg(cg, lid), 0)
+				} else {
+					emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
+					emit_zero_bytes_const(&cg.code, p.types[loc.type_id].size)
+				}
+				named_idx += 1
+			}
+		}
+	} else {
+		// Save hidden return pointer from dedicated return register into `[rbp - 8]`.
+		if abi_uses_indirect_return(p, &proc_abi, sym.type_id) {
+			emit_store_mem(&cg.code, REG_RBP, -8, register_hardware_index(proc_abi.indirect_return_register), 8)
+		}
+		// Copy each parameter from uniform caller stack block `[rbp + 16 + off]` into its register or local slot.
+		for pi in 0 ..< pt.field_count {
+			lid := sym.first_local + pi
+			loc := p.locals[lid]
+			off := param_block_offset(p, sym.type_id, pi)
+			xreg := local_xmm(cg, lid)
+			reg := local_reg(cg, lid)
+			if xreg != REG_NONE {
+				emit_movsf_load(&cg.code, xreg, REG_RBP, 16 + i32(off), p.types[loc.type_id].size != 4)
+			} else if reg != REG_NONE {
+				emit_load_mem(&cg.code, reg, REG_RBP, 16 + i32(off), p.types[loc.type_id].size, scalar_load_signed(p, loc.type_id))
+			} else if cg.release && is_scalar_type(p, loc.type_id) {
+				sz := p.types[loc.type_id].size
+				emit_load_mem(&cg.code, REG_RAX, REG_RBP, 16 + i32(off), sz, scalar_load_signed(p, loc.type_id))
+				emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
+			} else if sroa_local_kind(cg, lid) != .None {
+				emit_lea_mem(&cg.code, REG_RSI, REG_RBP, 16 + i32(off))
+				emit_sroa_load_range_from_ptr(cg, lid, 0, p.types[loc.type_id].size, REG_RSI)
+			} else {
+				emit_lea_mem(&cg.code, REG_RSI, REG_RBP, 16 + i32(off))
+				emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
+				emit_copy_bytes_const(&cg.code, p.types[loc.type_id].size)
+			}
+		}
+		// Zero-initialize any named return variables.
+		named_idx := pt.field_count
+		for ri in 0 ..< pt.return_count {
+			rf := p.fields[pt.first_return + ri]
+			if len(rf.name) > 0 {
+				lid := sym.first_local + named_idx
+				loc := p.locals[lid]
+				if local_xmm(cg, lid) != REG_NONE {
+					emit_xorps_rr(&cg.code, local_xmm(cg, lid), local_xmm(cg, lid))
+				} else if local_reg(cg, lid) != REG_NONE {
+					emit_mov_ri64(&cg.code, local_reg(cg, lid), 0)
+				} else {
+					emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
+					emit_zero_bytes_const(&cg.code, p.types[loc.type_id].size)
+				}
+				named_idx += 1
+			}
+		}
+	}
+
+	// Emit procedure body.
+	emit_stmt(cg, decl.c)
+
+	// Fallthrough return (void proc, or main returning 0; skipped in `--release` when body always terminates).
+	if !(cg.release && stmt_always_terminates(p, sym.file_index, decl.c)) {
+		emit_defers_down_to(cg, 0, true)
+		reset_statement_stack(cg)
+		if cg.is_entry_main do emit_mov_ri64(&cg.code, REG_RAX, 0)
+	}
+
+	// Epilogue.
+	buf_reset_peephole(&cg.code)
+	epilogue_pos := cg.code.length
+	for i in 0 ..< cg.return_count {
+		patch_rel32(&cg.code, cg.return_patches[i], epilogue_pos)
+	}
+	if abi_returns_scalar_in_register(cg) {
+		if checker.type_is_float(p, pt.return_type) {
+			flt_ret_reg := register_hardware_index(proc_abi.float_returns[0])
+			if p.types[checker.type_unwrap_distinct(p, pt.return_type)].size == 4 {
+				emit_movd_xmm_gpr(&cg.code, flt_ret_reg, REG_RAX)
+			} else {
+				emit_movq_xmm_gpr(&cg.code, flt_ret_reg, REG_RAX)
+			}
+		} else if proc_abi.integer_return_count > 0 {
+			int_ret_reg := register_hardware_index(proc_abi.integer_returns[0])
+			if int_ret_reg != REG_RAX {
+				emit_mov_rr(&cg.code, int_ret_reg, REG_RAX)
+			}
+		}
+	} else if sysv_ret_in_regs {
+		ret_info := sysv_classify_type(p, pt.return_type)
+		int_ret_idx := u32(0)
+		flt_ret_idx := u32(0)
+		for eb in u8(0) ..< ret_info.count {
+			eb_off := agg_ret_buf_off + i32(eb) * 8
+			if ret_info.classes[eb] == .Sse {
+				flt_ret_reg := register_hardware_index(proc_abi.float_returns[flt_ret_idx])
+				flt_ret_idx += 1
+				emit_movsf_load(&cg.code, flt_ret_reg, REG_RBP, eb_off, ret_info.sizes[eb] > 4)
+			} else {
+				int_ret_reg := register_hardware_index(proc_abi.integer_returns[int_ret_idx])
+				int_ret_idx += 1
+				emit_load_mem(&cg.code, int_ret_reg, REG_RBP, eb_off, 8, false)
+			}
+		}
+	} else if pot_ret_in_reg {
+		int_ret_reg := register_hardware_index(proc_abi.integer_returns[0])
+		emit_load_mem(&cg.code, int_ret_reg, REG_RBP, agg_ret_buf_off, type_size_safe(p, pt.return_type), false)
+	} else if !cg.is_entry_main && proc_abi.integer_return_count > 0 && proc_abi.indirect_return_in_return_register && abi_uses_indirect_return(p, &proc_abi, sym.type_id) {
+		int_ret_reg := register_hardware_index(proc_abi.integer_returns[0])
+		emit_load_mem(&cg.code, int_ret_reg, REG_RBP, -8, 8, false)
+	} else if !cg.is_entry_main && proc_abi.indirect_return_mode == .Dedicated_Register && pt.field_count == 0 && pt.return_count == 1 && is_scalar_type(p, pt.return_type) && !checker.type_is_float(p, pt.return_type) {
+		// Mirror 0-arg scalar Formula returns into RAX as well as `[rdi]` so C-ABI
+		// `elf.file_object` entry wrappers read the exact return value even across defers.
+		emit_load_mem(&cg.code, REG_RDI, REG_RBP, -8, 8, false)
+		emit_load_mem(&cg.code, REG_RAX, REG_RDI, 0, p.types[pt.return_type].size, scalar_load_signed(p, pt.return_type))
+	}
+	if saved_xmm_count > 0 {
+		xmm_base := i32(proc_local_frame + saved_aligned)
+		for xi in u32(0) ..< saved_xmm_count {
+			emit_movdqu_load(&cg.code, cg.regalloc.saved_xmms[xi], REG_RBP, -(xmm_base + i32((xi + 1) * 16)))
+		}
+	}
+	if saved_count > 0 {
+		emit_lea_mem(&cg.code, REG_RSP, REG_RBP, -i32(proc_local_frame + saved_count * 8))
+		for si := int(saved_count) - 1; si >= 0; si -= 1 {
+			emit_pop(&cg.code, cg.regalloc.saved_regs[si])
+		}
+	}
+	emit_mov_rr(&cg.code, REG_RSP, REG_RBP)
+	emit_pop(&cg.code, REG_RBP)
+	switch proc_abi.return_kind {
+	case .Return:
+		emit_ret(&cg.code)
+	case .Interrupt_Return:
+		emit_iretq(&cg.code)
+	case .Syscall_Return:
+		emit_sysretq(&cg.code)
+	case .Naked:
+	}
+
+	flush_bounds_stubs(cg)
+	if cg.release {
+		peephole_compact_proc(cg, proc_start, proc_first_patch)
+	}
+	sym.code_size = cg.code.length - sym.code_offset
+}
+
+// Compiles a type-checked `Program` into a standalone static Linux x86-64 ELF64 executable.
+compile_to_elf :: proc(arena: ^memory.Arena, program: ^checker.Program, output_path: string, release: bool = false, no_simd: bool = false) -> bool {
+	return compile_executable(arena, program, output_path, .Linux, release, no_simd)
+}
+
+// Compiles a type-checked `Program` into a standalone Windows x86-64 PE32+ executable.
+compile_to_pe :: proc(arena: ^memory.Arena, program: ^checker.Program, output_path: string, release: bool = false, no_simd: bool = false) -> bool {
+	return compile_executable(arena, program, output_path, .Windows, release, no_simd)
+}
+
+// Compiles a type-checked `Program` into an executable for `target` (Linux ELF64 or Windows PE32+).
+compile_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, output_path: string, target: Target_OS, release: bool = false, no_simd: bool = false) -> bool {
+	if program.entry_symbol == 0 {
+		checker.program_error(program, 0xFFFFFFFF, 0, "root module has no 'main' procedure")
+		return false
+	}
+
+	code_buf, ok1 := buf_make(arena, 16777216)
+	ro_buf, ok2 := buf_make(arena, 2097152)
+	p_bytes, ok3 := memory.arena_allocate_bytes_uninitialized(arena, 524288 * size_of(Patch), align_of(Patch))
+	max_nodes := u32(64)
+	for fi in 0 ..< int(program.file_count) {
+		if program.files[fi].ast.node_count > max_nodes {
+			max_nodes = program.files[fi].ast.node_count
+		}
+	}
+	fg_bytes, ok4 := memory.arena_allocate_bytes(arena, int(max_nodes + 1) * size_of(u32), align_of(u32))
+	fk_bytes, ok5 := memory.arena_allocate_bytes_uninitialized(arena, int(max_nodes + 1) * size_of(u8), 1)
+	fv_bytes, ok6 := memory.arena_allocate_bytes_uninitialized(arena, int(max_nodes + 1) * size_of(u64), align_of(u64))
+	rs_bytes, ok_rs := memory.arena_allocate_bytes(arena, RODATA_STR_BUCKETS * size_of(Rodata_Str_Entry), align_of(Rodata_Str_Entry))
+	r_bytes, rok := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(bool), 1)
+	ic_bytes, ok_ic := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1), 1)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok_rs || !rok || !ok_ic do return false
+
+	compact_slice: []u32
+	if release {
+		br_bytes, ok7 := memory.arena_allocate_bytes_uninitialized(arena, 32768 * size_of(Proc_Branch), align_of(Proc_Branch))
+		cm_bytes, ok8 := memory.arena_allocate_bytes_uninitialized(arena, 262144 * size_of(u32), align_of(u32))
+		if !ok7 || !ok8 do return false
+		code_buf.peephole_enabled = true
+		code_buf.track_branches = true
+		code_buf.branches = ([^]Proc_Branch)(raw_data(br_bytes))[:32768]
+		compact_slice = ([^]u32)(raw_data(cm_bytes))[:262144]
+	}
+
+	code_buf.no_simd = no_simd
+	cg := Codegen{
+		arena         = arena,
+		program       = program,
+		target        = target,
+		release       = release,
+		no_simd       = no_simd,
+		cpu_x86_64_v3 = program.cpu_x86_64_v3 && !no_simd,
+		code          = code_buf,
+		rodata        = ro_buf,
+		rodata_strs   = ([^]Rodata_Str_Entry)(raw_data(rs_bytes))[:RODATA_STR_BUCKETS],
+		patches       = ([^]Patch)(raw_data(p_bytes))[:524288],
+		fold_gen      = 1,
+		fold_node_gen = ([^]u32)(raw_data(fg_bytes))[:max_nodes + 1],
+		fold_kind     = ([^]u8)(raw_data(fk_bytes))[:max_nodes + 1],
+		fold_value    = ([^]u64)(raw_data(fv_bytes))[:max_nodes + 1],
+		compact_map   = compact_slice,
+		inline_cache  = ([^]u8)(raw_data(ic_bytes))[:program.symbol_count + 1],
+	}
+
+	// Compute whole-program reachability from `main` and `@(init)` procedures before layout.
+	reachable_slice := ([^]bool)(raw_data(r_bytes))[:program.symbol_count + 1]
+	cg.reachable = reachable_slice
+	root_bytes, ok_rt := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(u32), align_of(u32))
+	if !ok_rt do return false
+	roots := ([^]u32)(raw_data(root_bytes))[:program.symbol_count + 1]
+	root_count := 0
+	roots[root_count] = program.entry_symbol
+	root_count += 1
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		s := program.symbols[sid]
+		if s.kind == .Proc && s.is_init && !s.is_polymorphic && !s.is_foreign && s.alias_target == 0 {
+			roots[root_count] = sid
+			root_count += 1
+		}
+	}
+	compute_reachable_procs(&cg, roots[:root_count], reachable_slice)
+
+	// Lay out only reachable globals in `.data` and constant arrays in `.rodata` deterministically.
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		if !reachable_slice[sid] do continue
+		s := &program.symbols[sid]
+		if s.kind == .Global && !s.is_polymorphic {
+			t := program.types[s.type_id]
+			al := t.align
+			if al < 1 do al = 1
+			cg.data_size = u32(memory.align_forward(int(cg.data_size), int(al)))
+			s.global_offset = cg.data_size
+			cg.data_size += t.size
+		} else if s.kind == .Const && s.const_is_array {
+			emit_constant_array_rodata(&cg, sid)
+		}
+	}
+	if program.has_context_use && program.context_type != checker.TYPE_INVALID {
+		ctx_sz := program.types[program.context_type].size
+		cg.data_size = u32(memory.align_forward(int(cg.data_size), 8))
+		cg.ctx_def_data_off = cg.data_size
+		cg.data_size += u32(memory.align_forward(int(ctx_sz), 8))
+		cg.has_ctx_runtime = true
+	}
+	emit_compiler_rtti(&cg)
+
+	// Emit built-in runtime helper (if needed) and every reachable procedure.
+	if cg.uses_str_eq {
+		saved_track := cg.code.track_branches
+		cg.code.track_branches = false
+		emit_str_eq_helper(&cg)
+		cg.code.track_branches = saved_track
+	}
+	if !emit_all_procedures(&cg, reachable_slice, .Ud2) do return false
+
+	// Resolve all relocations with exact virtual addresses for the chosen target format.
+	cg.code.track_branches = false
+	text_vaddr := ELF_TEXT_VADDR
+	rodata_vaddr := u64(0)
+	data_vaddr := u64(0)
+	if target == .Windows {
+		rdata_rva, data_rva, _, _ := pe_compute_layout(cg.code.length, cg.rodata.length, cg.data_size)
+		text_vaddr = PE_IMAGE_BASE + u64(PE_TEXT_RVA) + u64(PE_STUB_SIZE)
+		rodata_vaddr = PE_IMAGE_BASE + u64(rdata_rva)
+		data_vaddr = PE_IMAGE_BASE + u64(data_rva)
+	} else {
+		text_aligned := u32(memory.align_forward(int(cg.code.length), 0x1000))
+		if text_aligned == 0 do text_aligned = 0x1000
+		rodata_aligned := u32(memory.align_forward(int(cg.rodata.length), 0x1000))
+		if rodata_aligned == 0 do rodata_aligned = 0x1000
+		rodata_vaddr = ELF_BASE + u64(0x1000) + u64(text_aligned)
+		data_vaddr = rodata_vaddr + u64(rodata_aligned)
+	}
+
+	for i in 0 ..< cg.patch_count {
+		pt := cg.patches[i]
+		if pt.kind == .Call_Rel32 {
+			target_off := program.symbols[pt.target].code_offset
+			patch_rel32_raw(&cg.code, pt.code_offset, target_off)
+		} else if pt.kind == .Call_Str_Eq {
+			patch_rel32_raw(&cg.code, pt.code_offset, cg.str_eq_offset)
+		} else if pt.kind == .Proc_Addr64 {
+			target_vaddr := text_vaddr + u64(program.symbols[pt.target].code_offset)
+			patch_u64(&cg.code, pt.code_offset, target_vaddr)
+		} else if pt.kind == .Rodata_64 {
+			patch_u64(&cg.code, pt.code_offset, rodata_vaddr + u64(pt.target))
+		} else if pt.kind == .Data_64 {
+			patch_u64(&cg.code, pt.code_offset, data_vaddr + u64(pt.target))
+		} else if pt.kind == .Rodata_Ptr64 {
+			patch_u64(&cg.rodata, pt.code_offset, rodata_vaddr + u64(pt.target))
+		} else if pt.kind == .Rodata_Proc_Ptr64 {
+			target_vaddr := text_vaddr + u64(program.symbols[pt.target].code_offset)
+			patch_u64(&cg.rodata, pt.code_offset, target_vaddr)
+		} else if pt.kind == .Proc_Rip32 {
+			target_vaddr := text_vaddr + u64(program.symbols[pt.target].code_offset)
+			next_vaddr := text_vaddr + u64(pt.code_offset + 4)
+			patch_u32(&cg.code, pt.code_offset, u32(i32(i64(target_vaddr) - i64(next_vaddr))))
+		} else if pt.kind == .Rodata_Rip32 {
+			target_vaddr := rodata_vaddr + u64(pt.target)
+			next_vaddr := text_vaddr + u64(pt.code_offset + 4)
+			patch_u32(&cg.code, pt.code_offset, u32(i32(i64(target_vaddr) - i64(next_vaddr))))
+		} else if pt.kind == .Data_Rip32 {
+			target_vaddr := data_vaddr + u64(pt.target)
+			next_vaddr := text_vaddr + u64(pt.code_offset + 4)
+			patch_u32(&cg.code, pt.code_offset, u32(i32(i64(target_vaddr) - i64(next_vaddr))))
+		}
+	}
+
+	entry_offset := program.symbols[program.entry_symbol].code_offset
+	if target == .Windows {
+		return write_pe32plus_file(
+			arena,
+			cg.code.data[:cg.code.length],
+			cg.rodata.data[:cg.rodata.length],
+			cg.data_size,
+			entry_offset,
+			output_path,
+		)
+	}
+	return write_elf64_file(
+		arena,
+		program,
+		cg.code.data[:cg.code.length],
+		cg.rodata.data[:cg.rodata.length],
+		cg.data_size,
+		entry_offset,
+		output_path,
+	)
+}
