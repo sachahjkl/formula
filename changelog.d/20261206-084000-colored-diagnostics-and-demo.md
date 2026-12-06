@@ -1,0 +1,3 @@
+type: Added
+
+**Colored caret-underlined diagnostics in the self-hosted compiler and interactive asciinema demo on the website**: `formula` now prints line-numbered source snippets with span-accurate `^~~~` carets and ANSI color emphasis (bold location, red `error:` and carets, dim gutters) on interactive terminals and Windows consoles, configurable via `--color=auto|always|never`, `NO_COLOR`, and `FORCE_COLOR`/`CLICOLOR_FORCE`. The website home page now embeds a self-hosted, light/dark-aware asciinema terminal recording showing writing a Formula program, colored error reporting, `build.fm`, and native execution.
