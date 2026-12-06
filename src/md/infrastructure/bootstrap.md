@@ -2,48 +2,34 @@
 
 ## Purpose
 
-The compiler is the native compiler of the bootstrap of modus: the chain hex0, stage0, M2-Planet, Mes, chibicc, then this compiler, then modus (`src/md/features/bootstrap.md` of modus). This file says in what the compiler is written and why it stays so.
+Formula bootstraps from plain-text hexadecimal seeds to a self-hosted native compiler with zero C compiler, zero assembler, zero linker, and zero external libraries. This document records why the bootstrap moved from C11 to the zero-C Trusting-Trust seed chain and how Formula integrates with `modus`.
 
-## The decision: C first, then formula built by the C compiler
+## History: C11 seed (Phase 1) to zero-C seed (Phase 2)
 
-The owner decided on 2026-12-01: the compiler is written in C first, and rewritten in formula once the C compiler is a stable base.
+1. **Initial C11 stage**: On 2026-12-01, the compiler started in freestanding C11 (`bootstrap/*.c`), compiled identically by `clang` and `chibicc`. That kept the early compiler small while the language stabilized.
+2. **Phase 1 freeze**: Once the pure-Formula compiler in `src/` reached 100% test parity and cryptographic debug and release fixed points, `bootstrap/*.c` was reduced to a debug-only Stage 0 seed whose sole job was compiling `src/` into `stage1`.
+3. **Phase 2 cutover (current)**: `bootstrap/seed/` replaced the C11 compiler completely with a 7-stage zero-C Trusting-Trust seed chain (`hex0 -> hex2 -> m0 -> fm0 -> fm1 -> fm2 -> stage1`) on both Linux x86-64 (ELF64) and Windows x86-64 (PE32+). All `bootstrap/*.c`, `bootstrap/*.h`, `bootstrap/system_linux.s`, `bootstrap/formula.rc`, `bootstrap/formula.ico`, and `src/build.fm` files were deleted.
 
-- **The C compiler is the stage of the bootstrap.** chibicc builds it in the native chain of modus, and it builds the compiler written in formula. The chain is then: chibicc, the C compiler of formula, the formula compiler of formula, modus.
-- **The rewrite waits for a clean bootstrap path**: the C compiler compiles all of modus and its machine tests pass, the compiler is an input of a lexicon of modus (`lexicon.lex`, `pins.lex`, an output of `lexpkgs`), and the native chain runs it on modus.
-- **The cost:** the C compiler stays able to compile the formula compiler: the subset of the language that the formula compiler uses is a part of the tests of the C compiler. A fixed point is added: the formula compiler built by the C compiler builds itself to the same bytes.
-- **Why first in C.** The language grows while its first users come: a compiler in its own language moves with each change of the language. The C compiler also keeps the chain short until the rewrite.
+## Current zero-C bootstrap chain
 
-## Frozen debug-only Stage 0 C seed (Bootstrap Phase 1)
+```text
+hex0.hex -> hex0 -> hex2 -> m0 -> fm0 -> fm1 -> fm2 -> stage1 -> stage2 == stage3 -> stage3_release == stage4_release
+```
 
-`bootstrap/` is frozen as a debug-only Stage 0 C11 seed whose single responsibility is compiling `src/build.fm` into `stage1` (byte-identical under `clang` and `chibicc`). The optimizer, vectorizer, SLP, inliner, docs generator, test runner, and IR printer (`optimize.c`, `vectorize.c`, `slp.c`, `inline.c`, `docs.c`, `test.c`, `ir_print.c`) were deleted from `bootstrap/`. All tests (`tests/*.fm`, `tests/language/*.fm`, examples, EFI, Modus, Raylib), `--release` optimization, documentation, site generation, benchmarks, fuzzing, and release packages (`formula_fm package`, `flake.nix`, GitHub Releases) run exclusively on the pure-Formula self-hosted compiler (`build/selfhost/stage3_release[.exe]`).
+- **Linux**: `sh bootstrap/seed/linux/bootstrap.sh build/selfhost` requires only POSIX `sh`, `awk`, `printf`, `cat`, `chmod`, `cmp`, and `mkdir`. `formulaPackage` in `flake.nix` builds inside `pkgs.stdenvNoCC` with `nativeBuildInputs = []`.
+- **Windows**: `bootstrap\seed\windows\bootstrap.ps1` (or `bootstrap\seed\windows\bootstrap.cmd`) requires zero installed build tools (only stock PowerShell or `cmd.exe` + `certutil`).
+- **Fixed points**: `stage1 --threads 1 build src/driver -o stage2`, then `stage2 build src/driver -o stage3` verifies `stage2 == stage3` byte for byte. Then `stage2 --release` -> `stage3_release` and `stage3_release --release` -> `stage4_release` verify `stage3_release == stage4_release` byte for byte.
+- **Diverse double compilation proof**: `stage2` built from the zero-C `hex0 -> ... -> fm2` seed reproduces the exact same SHA-256 hash (`d73eea97289ff4c2a152099eadb0ed5b8250aef4c17de62064118821542edfc7`) that the deleted C11 `clang`/`chibicc` seed previously produced, proving equivalence across independent bootstrap lineages.
 
-## The C of the compiler
-
-- **C11 that chibicc accepts.** No inline assembly, no intrinsics of the processor (no `immintrin.h`), no vector types of a compiler, no `_Complex`, no `long double`, no extension of GNU that chibicc does not parse.
-- **No header of a C library**, not even those of chibicc: `base.h` declares the integer types, `bool` and the copies of memory, and `memory.c` gives `memcpy` and its neighbours. clang builds with `-nostdinc -ffreestanding` on Linux, so the two Linux builds read the same declarations. Memory, files, threads and the clock of the measures come from one system file for each platform: `system_linux.c` (Linux syscalls), `system_windows.c` (Win32 kernel32/synchronization imports declared directly without `<windows.h>`), and later `system_modus.c` (the calls of modus). Similarly, the in-memory test runner has `runner_linux.c` and `runner_windows.c` (with a Win64-to-System-V trampoline preserving Win64 callee-saved registers including `rdi`, `rsi`, `r15`, and `xmm6`–`xmm15`).
-- **No variadic procedure**: the `va_list` of chibicc and of clang differ, and the compiler prints with one procedure for each kind of value.
-- **The system call and the entry are assembly** (`system_linux.s`): chibicc has no inline assembly.
-- **Atomics**: the compare-and-swap and the exchange that chibicc gives, behind `atomic.h`.
-- **A struct of more than 16 bytes as a return value was a fault of chibicc**, found on 2026-12-01 in `loads_forward`: the callee returned in `rax` the address of its own copy, in its dead frame, instead of the buffer of the caller, and a caller that moved `rsp` first (`f(make(), local)`) lost the bytes past the first 16. The two builds of formula then differed. modus fixed it in chibicc (`0010-result-of-a-large-struct.patch`, with a fourth kind of call in its ABI matrix that finds it), and the pin of modus has that patch, so the form is allowed again.
-- **Speed without SIMD.** The lexer uses operations of 64-bit integers ([compiler_architecture.md](compiler_architecture.md), "The lexer and the parser").
-- **One translation unit.** `bootstrap/formula.c` includes each C file of `bootstrap/` (not the files of another system, `*_modus.c`), and each compiler of C compiles that one file: no list of objects to link but the assembly of Linux, and clang `-O2` inlines across the files. The project tool refuses a C file of `bootstrap/` that `formula.c` does not include. Measured on 2026-12-02: the compiler built by clang `-O2` checks and generates the corpus in 545 ms on one thread against 598 ms with one object for each file; the full release build takes 15 s against 27 s, and the debug build 2.9 s against 3.2 s. A static name is then unique in the whole compiler: a file names its helpers by its subject (`x64_emit`, `lower_target_push`).
-- **Two builds in the checks**: clang (the fast compiler of the host) and chibicc (the compiler of the chain). Both compile `bootstrap/formula.c` with zero warnings and must produce byte-identical `stage1` binaries from `src/build.fm`.
-- **Opt-in Linux sanitizer build (`-DFORMULA_SANITIZE`)**: `./build/formula_fm sanitize` compiles `bootstrap/formula.c` with `BENCHMARK_CC` (`-fsanitize=address,undefined -fno-sanitize-recover=all`), linking libc and pthreads through `bootstrap/system_sanitize_linux.c` instead of `bootstrap/system_linux.s`. The shim bridges thread creation (`pthread_create`), thread-local storage (`_Thread_local` in place of raw `fs:0`), `runner_call`, and `system_call`, while `bootstrap/arena.c` poisons reset and `temp_end` arena ranges with ASan. Neither clang freestanding nor chibicc sees `bootstrap/system_sanitize_linux.c`. `sanitize` exercises Stage 0 C's sole job (`build --out <dir> src/build.fm`) across default, 16-thread, and chunked schedules.
+Read [bootstrap_seed.md](bootstrap_seed.md) for stage-by-stage technical details and W^X binary invariants.
 
 ## The pin of modus
 
-- **chibicc comes from modus.** The flake reads the commit of modus from `pins.lex` and builds `src/outside/chibicc/chibicc_host.nix` of modus through `callPackage`: the upstream driver with the patches that modus chooses for a compiler of the host. formula holds no copy and no list of the patches of chibicc.
-- **modus is pinned as modus pins its inputs**, not as a flake input: `catalog.github.source(repository = "sachahjkl/modus", branch = "master")` in the `lexicon.lex` of formula, and its commit, Nix archive hash and tree in `pins.lex`, written by `modustool pins update`.
-- **The reader of the pins is a copy of `tools/modustool/pins/pins_reader.nix` of modus**, in `nix/pins_reader.nix`, as tack writes its resolver into each repository that it manages. Nobody edits the copy by hand. A check of the flake refuses it when it differs, byte for byte, from the reader in the pinned modus tree. A change of the pin of modus and the copy of its reader go in one commit.
-- **Refused: a second pin of modus or of its reader** (a hash in `flake.nix`, or a repository of its own for the reader). Two pins of one thing can disagree.
-
-## The checks of the chain
-
-- **Diverse double compilation.** The compiler built by clang and the compiler built by the chibicc of the chain build the whole image of modus. The two images are the same bytes.
-- **The compiler as a module of modus.** On modus, the compiler is one module that a recipe runs, with its inputs lent as memory and its outputs written to lent memory. It reads no path.
+- **modus is pinned as modus pins its inputs**, not as a flake input: `catalog.github.source(repository = "sachahjkl/modus", branch = "master")` in `lexicon.lex`, and its commit, Nix archive hash, and tree in `pins.lex`, written by `modustool pins update`.
+- **The reader of the pins is a copy of `tools/modustool/pins/pins_reader.nix` of modus**, in `nix/pins_reader.nix`. Nobody edits the copy by hand. A flake check refuses it when it differs byte for byte from the reader in the pinned modus tree.
+- **Refused: a second pin of modus or of its reader.** Two pins of one thing can disagree.
 
 ## Refused forms
 
-- **Self-hosting from the start.** The language changes with each layer; a compiler in formula needs a compiler of formula before it, so the C stage is needed anyway.
-- **C++.** chibicc does not compile it, and the chain of modus refuses C++ (option A of the bootstrap of modus).
-- **A C compiler of the host only** (features of clang or gcc). The compiler must be a stage of the native chain.
+- **Retaining a C11 bootstrap compiler after Phase 2 cutover**: keeping `bootstrap/*.c` duplicates maintenance across two compilers and preserves a C toolchain dependency that the zero-C seed eliminates.
+- **Opaque precompiled binary seeds**: every stage from `hex0.hex` onward builds deterministically from human-auditable text files in the repository.

@@ -1,0 +1,434 @@
+#module opt_dce_asm
+
+// Optimization, DCE, and inline asm integration test: reachability DCE, GVN/CSE, LICM, small-procedure
+// inlining, strength reduction, `--no-simd` codegen, and inline `asm(...)`.
+
+// ---------------------------------------------------------------------------
+// 1. Reachability DCE: dead code and large dead globals/const arrays must be
+//    omitted without breaking reachable code.
+// ---------------------------------------------------------------------------
+
+DEAD_CONST_TABLE :: [256]u64{
+	1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+	17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 99,
+}
+
+g_dead_buffer: [512]u64
+g_live_counter: i64
+
+dead_helper :: proc(x: i64) -> i64 {
+	g_dead_buffer[0] = u64(x) + DEAD_CONST_TABLE[255]
+	return i64(g_dead_buffer[0])
+}
+
+live_addr_target :: proc(x: i64) -> i64 {
+	return x * 7 + g_live_counter
+}
+
+// ---------------------------------------------------------------------------
+// 2. GVN / Dominator CSE + Memory Invalidation
+// ---------------------------------------------------------------------------
+
+Pair :: struct {
+	a: i64,
+	b: i64,
+	c: i64,
+	d: i64,
+}
+
+test_gvn_cse :: proc(x: i64, y: i64, flag: bool) -> i64 {
+	// Repeated pure arithmetic and commutative additions across dominated branches.
+	s1 := (x + y) * (y + x)
+	extra := i64(0)
+	if flag {
+		extra = (y + x) * (x + y) + (x + y)
+	} else {
+		extra = (x + y) * (y + x) - (y + x)
+	}
+
+	// Verify memory store invalidates cached field loads.
+	p := Pair{a = x, b = y, c = 3, d = 4}
+	before := p.a + p.b
+	ptr := &p.a
+	ptr^ = x + 100
+	after := p.a + p.b
+	if after != before + 100 do return -1
+
+	// Large struct copy exercises both SSE2 `movdqu` and `--no-simd` GPR copy paths.
+	p2 := p
+	if p2.a != p.a || p2.b != p.b || p2.c != 3 || p2.d != 4 do return -2
+	return s1 + extra
+}
+
+// ---------------------------------------------------------------------------
+// 3. LICM (Loop-Invariant Code Motion) + Zero-Trip Safety
+// ---------------------------------------------------------------------------
+
+test_licm :: proc(base: i64, scale: i64, count: i64) -> i64 {
+	acc := i64(0)
+	// Pure invariant expressions inside `for_range` and `for`.
+	for i in i64(0) ..< count {
+		inv := (base * 3 + scale * 5) ~ 0x55
+		acc += i + inv
+	}
+
+	// Zero-trip loop must not evaluate a trapping expression if count == 0.
+	zero_trip := i64(0)
+	for i in i64(0) ..< zero_trip {
+		acc += 100 / zero_trip + i
+	}
+
+	// Constant-false loop and empty range must fold cleanly.
+	for false {
+		acc += 9999
+	}
+	for i in i64(10) ..< i64(10) {
+		acc += i + 8888
+	}
+
+	// `for_in` over slice with invariant header.
+	arr := [6]i64{2, 4, 6, 8, 10, 12}
+	sl := arr[:]
+	for v in sl {
+		acc += v + (base + scale)
+	}
+	return acc
+}
+
+// ---------------------------------------------------------------------------
+// 4. Small-Procedure Inlining + Parameter Mutation Isolation
+// ---------------------------------------------------------------------------
+
+inline_add_mul :: proc(a: i64, b: i64) -> i64 {
+	return a * 3 + b * 5 + 1
+}
+
+inline_local_branch :: proc(x: i64, y: i64) -> i64 {
+	z := x + 10
+	if z > y do return z * 2
+	return y * 2
+}
+
+inline_clamp :: proc(v: i64, lo: i64, hi: i64) -> i64 {
+	if v < lo do return lo
+	if v > hi do return hi
+	return v
+}
+
+test_inlining :: proc() -> i64 {
+	orig := i64(7)
+	r1 := inline_add_mul(orig, 4)
+	r2 := inline_local_branch(orig, 20)
+	// Caller's `orig` must remain unchanged after inlining `inline_local_branch`.
+	if orig != 7 do return -1
+	r3 := inline_local_branch(orig, 10)
+	r4 := inline_clamp(-5, 0, 100) + inline_clamp(50, 0, 100) + inline_clamp(200, 0, 100)
+	if r1 != 42 do return -2
+	if r2 != 40 do return -3
+	if r3 != 34 do return -4
+	if r4 != 150 do return -5
+	return 0
+}
+
+// ---------------------------------------------------------------------------
+// 5. Strength Reduction (lea mul, signed/unsigned pow2 div/mod)
+// ---------------------------------------------------------------------------
+
+test_strength_reduction :: proc(x: i64, ux: u64) -> i64 {
+	if x * 3 != x + x + x do return -1
+	if x * 5 != x * 4 + x do return -2
+	if x * 9 != x * 8 + x do return -3
+	if x * -1 != -x do return -4
+
+	// Exact truncating signed division and remainder by powers of 2.
+	neg7 := -x
+	if neg7 / 4 != -1 do return -5
+	if neg7 % 4 != -3 do return -6
+	neg8 := -(x + 1)
+	if neg8 / 4 != -2 do return -7
+	if neg8 % 4 != 0 do return -8
+	neg1 := x - 8
+	if neg1 % 8 != -1 do return -9
+
+	// Unsigned shifts and masks.
+	if ux / 8 != 12 do return -10
+	if ux % 8 != 4 do return -11
+	return 0
+}
+
+// ---------------------------------------------------------------------------
+// 6. Inline `asm(...)` procedures (userspace live + privileged codegen check)
+// ---------------------------------------------------------------------------
+
+cpuid_read :: #asm(leaf: u32, subleaf: u32) -> (a, b, c, d: u32) [
+	leaf -> a    = %eax,
+	b            = %ebx,
+	subleaf -> c = %ecx,
+	d            = %edx,
+	#volatile,
+] {
+	cpuid
+}
+
+rdtsc_read :: #asm() -> (low, high: u32) [
+	low  = %eax,
+	high = %edx,
+	#volatile,
+] {
+	rdtsc
+}
+
+fences_and_pause :: #asm() [#volatile, #clobber memory] {
+	lfence
+	mfence
+	sfence
+	pause
+}
+
+divide_u128 :: #asm(low: u64, high: u64, divisor: u64) -> (quotient: u64, remainder: u64) [
+	low -> quotient   = %rax,
+	high -> remainder = %rdx,
+	#volatile,
+	#clobber memory,
+	#clobber %flags,
+] {
+	div divisor
+}
+
+copy_bytes_upward :: #asm(destination: u64, source: u64, count: u64) -> (destination_end: u64, source_end: u64, count_left: u64) [
+	destination -> destination_end = %rdi,
+	source -> source_end           = %rsi,
+	count -> count_left            = %rcx,
+	#volatile,
+	#clobber memory,
+	#clobber %flags,
+] {
+	cld
+	rep movsb
+}
+
+fill_bytes :: #asm(destination: u64, value: u8, count: u64) -> (destination_end: u64, count_left: u64) [
+	destination -> destination_end = %rdi,
+	value                          = %al,
+	count -> count_left            = %rcx,
+	#volatile,
+	#clobber memory,
+	#clobber %flags,
+] {
+	cld
+	rep stosb
+}
+
+bump_cell :: #asm(address: ^u64, delta: u64) [
+	#volatile,
+	#clobber memory,
+	#clobber %flags,
+] {
+	add [$address], $delta
+}
+
+alu_dollar_test :: #asm(x: u64, y: u64) -> (out: u64) [
+	#volatile,
+	#clobber %flags,
+] {
+	mov $out, $x
+	add $out, $y
+	xor $out, 0xFF
+}
+
+bswap64_asm :: #asm(value: u64) -> (swapped: u64) [
+	value -> swapped = %rax,
+	#volatile,
+] {
+	bswap swapped
+}
+
+rdrand_read :: #asm() -> (value: u64, good: bool) [
+	good = %flags.c,
+	#volatile,
+] {
+	rdrand value
+}
+
+five_returns :: #asm(seed: u64) -> (r0, r1, r2, r3, r4: u64) [
+	#volatile,
+	#clobber %flags,
+] {
+	mov r0, seed
+	lea r1, [seed + 1]
+	lea r2, [seed + 2]
+	lea r3, [seed + 3]
+	lea r4, [seed + 4]
+}
+
+// Kernel / privileged x86-64 instructions (compiled into binary, guarded at runtime).
+port_read_8 :: #asm(port: u16, before: u8) -> (port_after: u16, value: u8) [
+	port -> port_after = %dx,
+	before -> value    = %al,
+	#volatile,
+	#clobber memory,
+] {
+	in
+}
+
+port_write_8 :: #asm(port: u16, value: u8) -> (port_after: u16, value_after: u8) [
+	port -> port_after   = %dx,
+	value -> value_after = %al,
+	#volatile,
+	#clobber memory,
+] {
+	out
+}
+
+rdmsr_read :: #asm(index: u32) -> (low, high: u32) [
+	index = %ecx,
+	low   = %eax,
+	high  = %edx,
+	#volatile,
+	#clobber memory,
+] {
+	rdmsr
+}
+
+wrmsr_write :: #asm(index: u32, low: u32, high: u32) [
+	index = %ecx,
+	low   = %eax,
+	high  = %edx,
+	#volatile,
+	#clobber memory,
+] {
+	wrmsr
+}
+
+cr0_read :: #asm() -> (value: u64) [#volatile, #clobber memory, #clobber %flags] { mov value, %cr0 }
+cr3_write :: #asm(value: u64) [#volatile, #clobber memory, #clobber %flags] { mov %cr3, value }
+cr4_read :: #asm() -> (value: u64) [#volatile, #clobber memory, #clobber %flags] { mov value, %cr4 }
+cpu_halt :: #asm() [#volatile, #clobber memory] { hlt }
+irq_off :: #asm() [#volatile, #clobber memory, #clobber %flags] { cli }
+irq_on :: #asm() [#volatile, #clobber memory, #clobber %flags] { sti }
+gs_read_16 :: #asm() -> (value: u64) [#volatile, #clobber memory] { mov value, [%gs: 16] }
+
+test_asm_userspace :: proc(run_privileged: i64) -> i64 {
+	// Verify callee-saved %rbx stays intact across cpuid.
+	sentinel: u64 = 0x123456789ABCDEF0
+	max_leaf, b, c, d := cpuid_read(0, 0)
+	if max_leaf < 1 || (b == 0 && c == 0 && d == 0) do return -1
+	if sentinel != 0x123456789ABCDEF0 do return -2
+
+	// Verify rdtsc is monotonic and non-zero.
+	l0, h0 := rdtsc_read()
+	fences_and_pause()
+	l1, h1 := rdtsc_read()
+	t0 := u64(l0) | (u64(h0) << 32)
+	t1 := u64(l1) | (u64(h1) << 32)
+	if t0 == 0 || t1 < t0 do return -3
+
+	// Verify 128-by-64 unsigned division.
+	q, r := divide_u128(100, 1, 10)
+	if q != 1844674407370955171 || r != 6 do return -4
+
+	// Verify rep movsb and rep stosb.
+	src := [8]u8{10, 20, 30, 40, 50, 60, 70, 80}
+	dst := [8]u8{0, 0, 0, 0, 0, 0, 0, 0}
+	d_addr := u64(uintptr(&dst[0]))
+	s_addr := u64(uintptr(&src[0]))
+	d_end, s_end, left := copy_bytes_upward(d_addr, s_addr, 8)
+	if d_end != d_addr + 8 || s_end != s_addr + 8 || left != 0 do return -5
+	for i in 0 ..< 8 {
+		if dst[i] != src[i] do return -6
+	}
+	f_end, f_left := fill_bytes(d_addr, 0x5A, 8)
+	if f_end != d_addr + 8 || f_left != 0 do return -7
+	for i in 0 ..< 8 {
+		if dst[i] != 0x5A do return -8
+	}
+
+	// Verify #clobber memory reloads cell on every iteration.
+	cell: u64 = 10
+	for _ in 0 ..< 5 {
+		bump_cell(&cell, 7)
+	}
+	if cell != 45 do return -9
+
+	// Verify indirect procedure pointer to an asm procedure and bswap.
+	fn: proc(u64, u64) -> u64 = alu_dollar_test
+	if fn(100, 55) != (155 ~ 0xFF) do return -10
+	if bswap64_asm(0x0102030405060708) != 0x0807060504030201 do return -11
+
+	// Verify multi-return asm procedure.
+	r0, r1, r2, r3, r4 := five_returns(100)
+	if r0 != 100 || r1 != 101 || r2 != 102 || r3 != 103 || r4 != 104 do return -12
+
+	// Verify rdrand + %flags.c when CPU supports RDRAND (CPUID.1:ECX[30]).
+	_, _, leaf1_ecx, _ := cpuid_read(1, 0)
+	if (leaf1_ecx & (1 << 30)) != 0 {
+		got_rand := false
+		for _ in 0 ..< 64 {
+			v, ok := rdrand_read()
+			if ok && v != 0 {
+				got_rand = true
+				break
+			}
+		}
+		if !got_rand do return -13
+	}
+
+	// Keep privileged kernel asm procedures reachable for codegen verification
+	// without executing them in ring 3.
+	if run_privileged == 999999 {
+		_, pv := port_read_8(0x3F8, 0)
+		_, _ = port_write_8(0x3F8, pv)
+		ml, mh := rdmsr_read(0xC0000080)
+		wrmsr_write(0xC0000080, ml, mh)
+		c0 := cr0_read()
+		cr3_write(c0)
+		_ = cr4_read()
+		_ = gs_read_16()
+		irq_off()
+		irq_on()
+		cpu_halt()
+	}
+	return 0
+}
+
+main :: proc() -> i32 {
+	// 1. Address-taken proc reachability.
+	g_live_counter = 10
+	fp: proc(i64) -> i64 = live_addr_target
+	if fp(6) != 52 do return 1
+
+	// 2. GVN / CSE + memory invalidation.
+	if test_gvn_cse(5, 3, true) != 136 do return 2
+	if test_gvn_cse(5, 3, false) != 120 do return 3
+
+	// 3. LICM + zero-trip safety.
+	// inv = (4*3 + 2*5) ~ 0x55 = 22 ~ 85 = 67
+	// range sum: sum(0..4) + 5*67 = 10 + 335 = 345
+	// slice sum: (2+4+6+8+10+12) + 6*(4+2) = 42 + 36 = 78 -> total = 423
+	if test_licm(4, 2, 5) != 423 do return 4
+
+	// 4. Small-procedure inlining.
+	if test_inlining() != 0 do return 5
+
+	// 5. Strength reduction.
+	if test_strength_reduction(7, 100) != 0 do return 6
+
+	// 6. Inline asm.
+	if test_asm_userspace(0) != 0 do return 7
+
+	return 0
+}

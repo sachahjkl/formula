@@ -4,7 +4,6 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
-- **Bootstrap Phase 2 seed compiler (`hex0 -> hex2 -> m0 -> fm0 -> fm1 -> stage1`)**: replace the frozen debug-only C11 seed in `bootstrap/` with a minimal auditable binary-seed chain (`hex0 -> hex2 -> m0 -> fm0 -> fm1 -> stage1`) so `bootstrap/*.c` is removed completely and Formula bootstraps from hex0 with zero C compiler dependency ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)).
 - **Complete C FFI and native vendored libraries**: SysV x86-64 eightbyte struct-by-value ABI (`proc "c"`), Win64 ABI parity, C variadic calls (`#c_vararg` / `...`), zero-linker `elf.write_dynamic`, relocatable `ET_REL` `elf.write_object`, Windows x86-64 COFF `.obj` `pe.write_object`, reachable foreign-symbol auto-discovery, and real Raylib 5.5 (`vendor/raylib/` + `examples/raylib/`) are implemented. Large or platform-provided libraries (SQLite, GPU drivers, video codecs, QUIC/HTTP/3) stay as `vendor/` bindings rather than entering `library/`. Next: add native `std:os` / `std:threads` Windows runtime CI execution.
 
 ## Next

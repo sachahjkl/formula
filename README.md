@@ -61,8 +61,8 @@ Formula combines Odin-style data-oriented syntax with a Jai-style implicit conte
   - `src/codegen/` — Native x86-64 code generator, register allocator, SSA/peephole release optimizer (`--release`), inline `#asm(...)` assembler, and ELF64 / PE32+ / COFF / Modus v9 `.module` emitters
   - `src/driver/` — CLI (`build`, `check`, `code`, `run`, `test`, `docs`, `tokens`, `measure`, `ir`, `version`)
   - `src/md/` — Design intent and architectural decisions ([src/md/README.md](src/md/README.md))
-- **[`bootstrap/`](bootstrap/) — C11 Cold-Start Seed**:
-  - Minimal freestanding C11 compiler (`bootstrap/formula.c`, compiled identically by both `clang` and `chibicc`) used solely to compile `src/build.fm` into `stage1` from a cold start, plus diverse double-compilation verification.
+- **[`bootstrap/seed/`](bootstrap/seed/) — Zero-C Trusting-Trust Bootstrap Seed**:
+  - 7-stage plain-text seed chain (`hex0 -> hex2 -> m0 -> fm0 -> fm1 -> fm2 -> stage1`) for Linux x86-64 (ELF64) and Windows x86-64 (PE32+) with zero C compiler, assembler, or linker dependencies.
 
 ## Measured Performance
 
@@ -121,38 +121,36 @@ nix build .#default
 ./result/bin/formula test tests
 ```
 
-To cold-start from the C11 seed (`bootstrap/formula.c`), bootstrap the pure-Formula compiler (`src/`) to a verified fixed point, and run the full `formula_fm` test suite:
+To cold-start from the zero-C Trusting-Trust seed (`bootstrap/seed/`), bootstrap the pure-Formula compiler (`src/`) to verified debug and release fixed points, and run the full `formula_fm` test suite:
 
-### Linux (Nix)
+### Linux (Zero Installed Compilers Required)
 
 ```sh
-nix develop
-mkdir -p build/clang build/selfhost
-# 1. Cold-start C11 seed (Stage 0)
-clang -std=c11 -ffreestanding -fno-builtin -nostdinc -fno-stack-protector \
-  -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Ibootstrap -c -o build/clang/formula.o bootstrap/formula.c
-as -o build/clang/system_linux.o bootstrap/system_linux.s
-ld -static -nostdlib -e _start -o build/clang/formula build/clang/formula.o build/clang/system_linux.o
+mkdir -p build/selfhost
+# 1. Zero-C seed chain (hex0 -> hex2 -> m0 -> fm0 -> fm1 -> fm2 -> stage1)
+sh bootstrap/seed/linux/bootstrap.sh build/selfhost
 
-# 2. Bootstrap the pure-Formula compiler (`src/`) to a release fixed point
-./build/clang/formula --out build/selfhost build src/build.fm
-./build/selfhost/stage1 --release build src/driver -o build/selfhost/stage2_release
-./build/selfhost/stage2_release --release build src/driver -o build/selfhost/stage3_release
-cmp build/selfhost/stage2_release build/selfhost/stage3_release
+# 2. Bootstrap the pure-Formula compiler (`src/`) to debug and release fixed points
+./build/selfhost/stage1 --threads 1 build src/driver -o build/selfhost/stage2
+./build/selfhost/stage2 build src/driver -o build/selfhost/stage3
+cmp build/selfhost/stage2 build/selfhost/stage3
+./build/selfhost/stage2 --release build src/driver -o build/selfhost/stage3_release
+./build/selfhost/stage3_release --release build src/driver -o build/selfhost/stage4_release
+cmp build/selfhost/stage3_release build/selfhost/stage4_release
 
 # 3. Build the project tool and run the complete verification suite
-./build/clang/formula --out build build tools/formula_fm/build.fm
+./build/selfhost/stage3_release --release --out build build tools/formula_fm/build.fm
 ./build/formula_fm test
 ```
 
-### Windows (MSVC Developer Shell + Clang)
+### Windows (Stock PowerShell — Zero Installed Build Tools)
 
 ```powershell
-New-Item -ItemType Directory -Force -Path build\clang\obj | Out-Null
-rc /nologo /fo build\clang\obj\formula.res bootstrap\formula.rc
-clang -std=c11 -fno-builtin -Wall -Wextra -Werror -Ibootstrap -O2 bootstrap\formula.c build\clang\obj\formula.res -o build\clang\formula.exe "-Wl,/STACK:16777216" -lkernel32 -lsynchronization
-.\build\clang\formula.exe --define TARGET_OS=Windows --out build\selfhost build src\build.fm
-.\build\clang\formula.exe --define TARGET_OS=Windows --out build build tools\formula_fm\build.fm
+New-Item -ItemType Directory -Force -Path build\selfhost | Out-Null
+powershell -ExecutionPolicy Bypass -File bootstrap\seed\windows\bootstrap.ps1 build\selfhost
+.\build\selfhost\stage1.exe --threads 1 build src\driver -o build\selfhost\stage2.exe
+.\build\selfhost\stage2.exe --release build src\driver -o build\selfhost\stage3_release.exe
+.\build\selfhost\stage3_release.exe --release --out build build tools\formula_fm\build.fm
 .\build\formula_fm.exe test
 ```
 

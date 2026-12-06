@@ -18,40 +18,27 @@
     # modus (src/md/infrastructure/bootstrap.md, "The pin of modus").
     inherit (import ./nix/pins_reader.nix {} ./pins.lex) modus;
 
-    # The chibicc of modus for the host, the C compiler that the bootstrap
-    # chain of modus uses before formula (src/md/infrastructure/bootstrap.md):
-    # modus builds it, with the patches that it chooses.
-    chibicc = pkgs.callPackage "${modus}/src/outside/chibicc/chibicc_host.nix" {};
-
-    # The tools that the command build of tools/formula_fm runs. The wrapped clang
-    # adds the include folders of a C library and -nostdlibinc, which -nostdinc
-    # with -Werror refuses; the compiler has no C library, so clang is plain.
-    compilerBuildTools = [chibicc pkgs.llvmPackages_18.clang-unwrapped pkgs.binutils-unwrapped];
-
     # The portable pure-Formula self-hosted release compiler binary bundled with
     # the complete standard library (`share/formula/library`) so
     # `nix run github:sachahjkl/formula` discovers `std:*` automatically with
-    # no environment variables. Bootstraps from `bootstrap/formula.c` through
-    # `src/build.fm` -> `stage2_release == stage3_release` fixed point.
+    # no environment variables. Bootstraps with ZERO C compilers from
+    # `bootstrap/seed/` (`hex0 -> hex2 -> m0 -> fm0 -> fm1 -> fm2 -> stage1`)
+    # through `stage2 == stage3` and `stage3_release == stage4_release`.
     formulaPackage = pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
       pname = "formula";
       version = "0.8.1";
       src = pkgs.lib.cleanSource ./.;
-      nativeBuildInputs = [
-        pkgs.llvmPackages_18.clang-unwrapped
-        pkgs.binutils-unwrapped
-      ];
+      nativeBuildInputs = [];
       buildPhase = ''
         runHook preBuild
-        mkdir -p build/stage0 build/selfhost
-        clang -std=c11 -ffreestanding -fno-builtin -nostdinc -fno-stack-protector \
-          -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Ibootstrap -c -o build/stage0/formula.o bootstrap/formula.c
-        as -o build/stage0/system_linux.o bootstrap/system_linux.s
-        ld -static -nostdlib -e _start -o build/stage0/formula build/stage0/formula.o build/stage0/system_linux.o
-        ./build/stage0/formula --out build/selfhost build src/build.fm
-        ./build/selfhost/stage1 --release build src/driver -o build/selfhost/stage2_release
-        ./build/selfhost/stage2_release --release build src/driver -o build/selfhost/stage3_release
-        cmp -s build/selfhost/stage2_release build/selfhost/stage3_release
+        mkdir -p build/selfhost
+        sh bootstrap/seed/linux/bootstrap.sh build/selfhost
+        ./build/selfhost/stage1 --threads 1 build src/driver -o build/selfhost/stage2
+        ./build/selfhost/stage2 build src/driver -o build/selfhost/stage3
+        cmp -s build/selfhost/stage2 build/selfhost/stage3
+        ./build/selfhost/stage2 --release build src/driver -o build/selfhost/stage3_release
+        ./build/selfhost/stage3_release --release build src/driver -o build/selfhost/stage4_release
+        cmp -s build/selfhost/stage3_release build/selfhost/stage4_release
         cp build/selfhost/stage3_release formula
         runHook postBuild
       '';
@@ -120,13 +107,12 @@
       # rustc builds the Rust programs of the command bench; it links with
       # the cc of the shell. perf and taskset count the user cycles of
       # bench --cycles on one processor.
-      packages = preCommitCheck.enabledPackages ++ [pkgs.raylib pkgs.rustc pkgs.perf pkgs.util-linux] ++ compilerBuildTools;
+      packages = preCommitCheck.enabledPackages ++ [pkgs.raylib pkgs.rustc pkgs.perf pkgs.util-linux];
       # The native Formula source of modus for integration tests and examples.
       MODUS_SOURCE = modus;
       # Library directory of the pinned Raylib 5.5 shared object for examples/raylib.
       RAYLIB_LIB = "${pkgs.raylib}/lib";
-      # The C compiler of the command bench: the clang of the shell is plain
-      # for the compiler, and the C programs of bench need a C library.
+      # The C compiler used by `formula_fm bench` to time C baselines (`-O2`).
       BENCHMARK_CC = "${pkgs.llvmPackages_18.clang}/bin/clang";
       inherit (preCommitCheck) shellHook;
     };
@@ -153,24 +139,21 @@
         fi
         touch $out
       '';
-      # The pure-Formula project tool (zero Odin) checks the changelog fragments
-      # and the roadmap, builds the compiler with clang and chibicc, and runs
-      # the full test, example, self-hosting, Raylib, and docs/site suite. The
-      # tool writes build/, so it runs on a writable copy of the source.
-      project = pkgs.runCommand "formula-project" {nativeBuildInputs = compilerBuildTools ++ [pkgs.raylib pkgs.stdenv.cc];} ''
+      # The pure-Formula project tool (zero Odin, zero C bootstrap) checks the
+      # changelog fragments and the roadmap, bootstraps the compiler from
+      # `bootstrap/seed/`, and runs the full test, example, self-hosting,
+      # Raylib, and docs/site suite. `pkgs.raylib` and `pkgs.stdenv.cc` are
+      # included only for the Raylib and `--emit-obj` C-linking integration tests.
+      project = pkgs.runCommand "formula-project" {nativeBuildInputs = [pkgs.raylib pkgs.stdenv.cc];} ''
         export HOME=$TMPDIR
         cp -r ${./.} $TMPDIR/source
         chmod -R u+w $TMPDIR/source
         cd $TMPDIR/source
-        mkdir -p build/clang build/selfhost
-        clang -std=c11 -ffreestanding -fno-builtin -nostdinc -fno-stack-protector \
-          -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Ibootstrap -c -o build/clang/formula.o bootstrap/formula.c
-        as -o build/clang/system_linux.o bootstrap/system_linux.s
-        ld -static -nostdlib -e _start -o build/clang/formula build/clang/formula.o build/clang/system_linux.o
-        ./build/clang/formula --out build/selfhost build src/build.fm
-        ./build/selfhost/stage1 build src/driver -o build/selfhost/stage2
+        mkdir -p build/selfhost
+        sh bootstrap/seed/linux/bootstrap.sh build/selfhost
+        ./build/selfhost/stage1 --threads 1 build src/driver -o build/selfhost/stage2
         ./build/selfhost/stage2 --release build src/driver -o build/selfhost/stage3_release
-        ./build/selfhost/stage3_release --release build tools/formula_fm/main.fm -o build/formula_fm
+        ./build/selfhost/stage3_release --release --out build build tools/formula_fm/build.fm
         export RAYLIB_LIB=${pkgs.raylib}/lib
         ./build/formula_fm check
         ./build/formula_fm test

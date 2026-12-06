@@ -10,9 +10,11 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 SEED_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SEED_DIR/../.." && pwd)
 OUT_DIR=${1:-"$SEED_DIR/out_linux"}
 
 mkdir -p "$OUT_DIR"
+OUT_DIR=$(CDPATH= cd -- "$OUT_DIR" && pwd)
 
 echo "[Stage 0] Decoding linux/hex0.hex with pure POSIX sh + awk + printf..."
 LC_ALL=C awk '
@@ -74,4 +76,31 @@ echo "[Verify] Full-circle closed loop: compiling hex0_fm0.fm and rebuilding Sta
 cmp -s "$OUT_DIR/hex0" "$OUT_DIR/hex0_from_fm0"
 echo "  OK: fm0(hex0_fm0.fm) reproduces Stage 0 hex0 byte-for-byte!"
 
-echo "All Linux bootstrap seed stages verified in $OUT_DIR."
+echo "[Stage 4] Building linux/fm1 Formula-1 compiler using fm0 + hex2..."
+cat "$SEED_DIR/fm1/fm1_os_linux.fm" "$SEED_DIR/fm1/fm1_core.fm" > "$OUT_DIR/fm1_linux.fm"
+"$OUT_DIR/fm0" "$OUT_DIR/fm1_linux.fm" "$OUT_DIR/fm1.hex2"
+"$OUT_DIR/hex2" "$OUT_DIR/fm1.hex2" "$OUT_DIR/fm1"
+echo "  OK: fm1 built ($(wc -c < "$OUT_DIR/fm1") bytes)"
+
+echo "[Stage 5] Building linux/fm2 Formula-2 compiler using fm1 + hex2..."
+"$OUT_DIR/fm1" -o "$OUT_DIR/fm2.hex2" \
+	"$SEED_DIR/fm2/os_linux.fm" \
+	"$SEED_DIR/fm2/ast.fm" \
+	"$SEED_DIR/fm2/lexer.fm" \
+	"$SEED_DIR/fm2/parser.fm" \
+	"$SEED_DIR/fm2/loader.fm" \
+	"$SEED_DIR/fm2/checker.fm" \
+	"$SEED_DIR/fm2/checker_body.fm" \
+	"$SEED_DIR/fm2/x64.fm" \
+	"$SEED_DIR/fm2/codegen.fm" \
+	"$SEED_DIR/fm2/codegen_expr.fm" \
+	"$SEED_DIR/fm2/output.fm" \
+	"$SEED_DIR/fm2/main.fm"
+"$OUT_DIR/hex2" "$OUT_DIR/fm2.hex2" "$OUT_DIR/fm2"
+echo "  OK: fm2 built ($(wc -c < "$OUT_DIR/fm2") bytes)"
+
+echo "[Stage 6] Building Stage 1 compiler (src/driver -> stage1) using fm2..."
+(cd "$REPO_ROOT" && "$OUT_DIR/fm2" build src/driver -o "$OUT_DIR/stage1")
+echo "  OK: stage1 built ($(wc -c < "$OUT_DIR/stage1") bytes)"
+
+echo "All Linux zero-C bootstrap stages verified in $OUT_DIR."

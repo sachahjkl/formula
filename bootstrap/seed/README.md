@@ -9,7 +9,10 @@ This directory holds a minimal, human-auditable bootstrap seed chain for x86-64 
 | 0 | `hex0.hex` / `hex0.hex0` | `hex0` (397 bytes) | `hex0.exe` (1,536 bytes) | Decodes hex pairs and ignores `#` / `;` comments |
 | 1 | `hex2.hex0` | `hex2` (1,176 bytes) | `hex2.exe` (2,560 bytes) | Two-pass linker: `:label`, `%rel32`, `!rel8`, `&abs32`, `@abs64`, `=vaddr`, `^align`, `"str"` |
 | 2 | `m0.hex2` | `m0` (4,096 bytes) | `m0.exe` (2,560 bytes) | Symbolic macro expander (`DEFINE NAME BODY`) emitting `hex2` |
-| 3 | `common/x86_64.def` + `fm0.m0` | `fm0` (16,384 bytes) | `fm0.exe` (9,216 bytes) | Native Formula-0 subset compiler emitting `hex2` |
+| 3 | `common/x86_64.def` + `fm0.m0` | `fm0` (16,384 bytes) | `fm0.exe` (9,216 bytes) | Native Formula-0 compiler emitting ELF64 or PE32+ (`--pe`) `hex2` |
+| 4 | `fm1/fm1_os_*.fm` + `fm1/fm1_core.fm` | `fm1` (262,144 bytes) | `fm1.exe` | Formula-1 compiler written in Formula-0, emitting ELF64 or PE32+ (`--target windows`) `hex2` |
+| 5 | `fm2/os_*.fm` + 11 `fm2/*.fm` files | `fm2` (1,048,576 bytes) | `fm2.exe` | Formula-2 compiler written in Formula-1, compiling full `src/driver` directly to ELF64 or PE32+ |
+| 6 | `src/driver` + `library/` | `stage1` (3,964,928 bytes) | `stage1.exe` | First full Formula compiler, which then builds self-hosted fixed points `stage2 == stage3` and `stage3_release == stage4_release` |
 
 Every binary in this chain enforces strict W^X memory permissions:
 - **Linux ELF64**: `PT_LOAD` (`PF_R | PF_X`) plus `PT_GNU_STACK` (`PF_R | PF_W`), with RW work buffers allocated at runtime via `mmap`. Zero RWX segments.
@@ -53,12 +56,13 @@ fc /b hex0.exe hex0_check.exe
 
 ## Verification Checks
 
-The seed chain checks four invariants:
+The seed chain checks five invariants:
 1. **Stage 0 self-reproduction**: `hex0 hex0.hex0 hex0_gen2` equals the decoded `hex0` byte for byte on both Linux and Windows.
 2. **Stage 1 fixed point**: `hex2 hex2.hex0 hex2_gen2` equals `hex2` byte for byte on both Linux and Windows.
 3. **Cross-platform equivalence**: Linux `hex2`, `m0`, and `fm0` produce byte-for-byte identical outputs to Windows `hex2.exe`, `m0.exe`, and `fm0.exe`.
 4. **Closed-loop execution**: `fm0` compiles `tests/hello.fm`, `tests/fib.fm`, and `tests/hex0_fm0.fm` (a full `hex0` implementation written in Formula-0). Running the compiled `hex0_fm0` on `linux/hex0.hex0` reproduces Stage 0 `hex0` byte for byte (397 bytes).
+5. **Full self-hosted fixed point**: `fm2` compiles `src/driver` into `stage1[.exe]`. Running `stage1 --threads 1 build src/driver -o stage2` and `stage2 build src/driver -o stage3` reaches a byte-for-byte debug fixed point (`stage2 == stage3`) and release fixed point (`stage3_release == stage4_release`) with zero C compilers.
 
 ## Design Intent
 
-Read [src/md/infrastructure/bootstrap_seed.md](../../src/md/infrastructure/bootstrap_seed.md) for the full design rationale, PE32+/ELF64 invariants, and the `fm1 -> stage1` bridge plan.
+Read [src/md/infrastructure/bootstrap_seed.md](../../src/md/infrastructure/bootstrap_seed.md) for the full design rationale, PE32+/ELF64 invariants, and the complete 7-stage zero-C chain.

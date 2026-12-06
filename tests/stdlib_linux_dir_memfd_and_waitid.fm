@@ -1,0 +1,172 @@
+// host: linux
+#module stdlib_linux_dir_memfd_and_waitid
+
+#import "std:format"
+#import "std:sys/linux"
+#import "std:memory"
+#import "std:os"
+#import "std:sys/posix"
+#import "std:strings"
+#import "std:temporal"
+#import "std:threads"
+
+detached_thread_flag: Atomic(u32)
+
+detached_thread_worker :: proc() {
+	detached_thread_flag.store(42, .Release)
+}
+
+// run: test_linux_dir_memfd_and_waitid() == 1
+test_linux_dir_memfd_and_waitid :: proc() -> int {
+	pid := os.pid()
+	alloc := os.heap_allocator()
+
+	// 1. os.read_directory + os.file_info_slice_destroy
+	dir_buf: [128]u8
+	file_a_buf: [128]u8
+	file_b_buf: [128]u8
+	sub_buf: [128]u8
+	ren_dst_buf: [128]u8
+	root_dir, _ := format.to_buffer(dir_buf[:], "/tmp/formula_dir_memfd_{}", pid)
+	file_a, _ := format.to_buffer(file_a_buf[:], "/tmp/formula_dir_memfd_{}/alpha.txt", pid)
+	file_b, _ := format.to_buffer(file_b_buf[:], "/tmp/formula_dir_memfd_{}/beta.txt", pid)
+	sub_dir, _ := format.to_buffer(sub_buf[:], "/tmp/formula_dir_memfd_{}/sub", pid)
+	ren_dst, _ := format.to_buffer(ren_dst_buf[:], "/tmp/formula_dir_memfd_{}/gamma.txt", pid)
+
+	_ = os.remove_all(root_dir)
+	defer _ = os.remove_all(root_dir)
+
+	_, missing_err := os.read_directory("/tmp/formula_dir_memfd_missing_xyz", alloc)
+	if missing_err != .Not_Found do return 101
+
+	if os.make_directory_all(sub_dir) != .None do return 102
+	if os.write_entire_file(file_a, transmute([]u8)string("hello")) != .None do return 103
+	if os.write_entire_file(file_b, transmute([]u8)string("world!")) != .None do return 104
+
+	infos, dir_err := os.read_directory(root_dir, alloc)
+	if dir_err != .None || len(infos) != 3 do return 105
+	seen_alpha := false
+	seen_beta := false
+	seen_sub := false
+	for fi in infos {
+		if fi.name == "alpha.txt" && fi.type == .Regular && fi.size == 5 do seen_alpha = true
+		if fi.name == "beta.txt" && fi.type == .Regular && fi.size == 6 do seen_beta = true
+		if fi.name == "sub" && fi.type == .Directory && fi.is_dir do seen_sub = true
+	}
+	os.file_info_slice_destroy(infos, alloc)
+	os.file_info_slice_destroy(nil, alloc)
+	if !seen_alpha || !seen_beta || !seen_sub do return 106
+
+	// Non-directory path returns non-.None error.
+	_, not_dir_err := os.read_directory(file_a, alloc)
+	if not_dir_err == .None do return 107
+
+	// 2. posix.readlink, posix.write/read (uint & int counts), posix.tm/localtime_r/realpath
+	exe_buf: [4096]u8
+	exe_slice := exe_buf[:]
+	rl_int := posix.readlink("/proc/self/exe", raw_data(exe_slice), len(exe_slice))
+	if rl_int <= 0 do return 201
+	rl_lit := posix.readlink("/proc/self/exe", raw_data(exe_slice), 4096)
+	if rl_lit != rl_int do return 202
+	if posix.readlink("/nonexistent_readlink_xyz", raw_data(exe_slice), len(exe_slice)) != -1 do return 203
+
+	pipe_fds: [2]posix.FD
+	if posix.pipe(&pipe_fds) != 0 do return 204
+	msg := "pipeok"
+	msg_len := len(msg) // typed int
+	if posix.write(pipe_fds[1], raw_data(msg), msg_len) != 6 do return 205
+	one_byte: u8 = '!'
+	if posix.write(pipe_fds[1], &one_byte, 1) != 1 do return 206
+	if posix.write(pipe_fds[1], &one_byte, uint(1)) != 1 do return 207
+	read_buf: [16]u8
+	read_slice := read_buf[:]
+	got_n := posix.read(pipe_fds[0], raw_data(read_slice), len(read_slice))
+	if got_n != 8 || transmute(string)(read_buf[:got_n]) != "pipeok!!" do return 208
+	_ = posix.close(pipe_fds[0])
+	_ = posix.close(pipe_fds[1])
+
+	if size_of(posix.tm) != 56 do return 209
+	fn_localtime_r: proc "c" (timer: ^i64, result: ^posix.tm) -> ^posix.tm = posix.localtime_r
+	fn_realpath: proc "c" (path: cstring, resolved_path: [^]u8) -> cstring = posix.realpath
+	if fn_localtime_r == nil || fn_realpath == nil do return 210
+
+	// 3. threads.run (detached self-cleaning worker thread)
+	detached_thread_flag.store(0, .Release)
+	threads.run(detached_thread_worker)
+	spins := 0
+	for detached_thread_flag.load(.Acquire) != 42 && spins < 5000 {
+		threads.sleep(temporal.Millisecond)
+		spins += 1
+	}
+	if detached_thread_flag.load(.Acquire) != 42 do return 301
+
+	// 4. linux.openat, linux.getdents, linux.dirent_iterate_buf, linux.dirent_name
+	proc_dir, proc_err := linux.open("/proc/self", {.DIRECTORY, .CLOEXEC})
+	if proc_err != .NONE || proc_dir < 0 do return 401
+	defer _ = linux.close(proc_dir)
+
+	task_dir, task_err := linux.openat(proc_dir, "task", {.DIRECTORY, .CLOEXEC})
+	if task_err != .NONE || task_dir < 0 do return 402
+	defer _ = linux.close(task_dir)
+
+	dents_buf: [4096]u8
+	dents_n, dents_err := linux.getdents(task_dir, dents_buf[:])
+	if dents_err != .NONE || dents_n <= 0 do return 403
+	saw_dot := false
+	saw_entry := false
+	off := 0
+	for d in linux.dirent_iterate_buf(dents_buf[:dents_n], &off) {
+		name := linux.dirent_name(d)
+		if name == "." do saw_dot = true
+		if len(name) > 0 && name != "." && name != ".." do saw_entry = true
+	}
+	if !saw_dot || !saw_entry do return 404
+
+	// 5. linux.memfd_create + linux.lseek + linux.renameat2 + linux.readlink + linux.stat + linux.access
+	mfd, merr := linux.memfd_create("memfd_test.bin", {.CLOEXEC})
+	if merr != .NONE || mfd < 0 do return 501
+	defer _ = linux.close(mfd)
+	written, werr := linux.write(mfd, transmute([]u8)string("memfd-ok"))
+	if werr != .NONE || written != 8 do return 502
+	pos, lerr := linux.lseek(mfd, 0, .SET)
+	if lerr != .NONE || pos != 0 do return 503
+	mread: [16]u8
+	mn, mrerr := linux.read(mfd, mread[:])
+	if mrerr != .NONE || mn != 8 || transmute(string)(mread[:mn]) != "memfd-ok" do return 504
+
+	cstr_backing: [1024]u8
+	cstr_arena := memory.arena_make(cstr_backing[:])
+	cstr_alloc := memory.arena_allocator(&cstr_arena)
+	file_a_c, _ := strings.clone_to_cstring(file_a, cstr_alloc)
+	file_b_c, _ := strings.clone_to_cstring(file_b, cstr_alloc)
+	ren_dst_c, _ := strings.clone_to_cstring(ren_dst, cstr_alloc)
+	// RENAME_NOREPLACE onto existing target must fail with EEXIST.
+	if linux.renameat2(linux.AT_FDCWD, file_a_c, linux.AT_FDCWD, file_b_c, {.NOREPLACE}) != .EEXIST do return 505
+	// RENAME_NOREPLACE onto new path must succeed.
+	if linux.renameat2(linux.AT_FDCWD, file_a_c, linux.AT_FDCWD, ren_dst_c, {.NOREPLACE}) != .NONE do return 506
+
+	st: linux.Stat
+	if linux.stat(ren_dst_c, &st) != .NONE || !linux.S_ISREG(st.mode) || st.size != 5 do return 507
+	if linux.access(ren_dst_c, linux.R_OK) != .NONE do return 508
+
+	rl_buf: [4096]u8
+	lrl_n, lrl_err := linux.readlink("/proc/self/exe", rl_buf[:])
+	if lrl_err != .NONE || lrl_n <= 0 do return 509
+
+	// 6. linux.nanosleep, linux.getppid, linux.tgkill (signal 0), linux.fork + linux.waitid + linux.exit_group
+	req := linux.Time_Spec{time_sec = 0, time_nsec = 1_000}
+	if linux.nanosleep(&req, nil) != .NONE do return 601
+	if linux.getppid() <= 0 do return 602
+	if linux.tgkill(linux.getpid(), linux.gettid(), linux.Signal(0)) != .NONE do return 603
+
+	child, ferr := linux.fork()
+	if ferr != .NONE do return 604
+	if child == 0 {
+		linux.exit_group(23)
+	}
+	info: linux.Sig_Info
+	for linux.waitid(.PID, linux.Id(child), &info, {.WEXITED}, nil) == .EINTR {}
+	if linux.Sig_Child_Code(info.code) != .EXITED || info.status != 23 do return 605
+
+	return 1
+}

@@ -1,0 +1,3 @@
+type: Changed
+
+**Zero-C Trusting-Trust bootstrap chain and deletion of all C bootstrap sources**: Formula now bootstraps end to end from plain-text hexadecimal (`hex0 -> hex2 -> m0 -> fm0 -> fm1 -> fm2 -> stage1 -> stage2 == stage3 -> stage3_release == stage4_release`) on Linux x86-64 and Windows x86-64 with zero C compiler, assembler, or linker. All C bootstrap files (`bootstrap/*.c`, `bootstrap/*.h`, `bootstrap/system_linux.s`, `bootstrap/formula.rc`, `bootstrap/formula.ico`, and `src/build.fm`) are deleted, `flake.nix` builds `formula` inside `stdenvNoCC` with empty `nativeBuildInputs`, and `tools/formula_fm` and GitHub Actions workflows run directly on the zero-C seed chain.
