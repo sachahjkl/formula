@@ -17,6 +17,15 @@
 #import "std:lang/parser"
 #import "../checker"
 
+PARALLEL_MAX_STMT_SCAN        :: 4096
+PARALLEL_WORKER_FIXED_HEADROOM :: 2 * 1024 * 1024
+PARALLEL_WORKER_CODE_HEADROOM  :: 16 * 1024 * 1024
+PARALLEL_WORKER_CODE_CAP       :: 262144
+PARALLEL_WORKER_PATCH_CAP      :: 4096
+PARALLEL_WORKER_RODATA_OP_CAP  :: 1024
+PARALLEL_WORKER_LOW_WATERMARK  :: 2 * 1024 * 1024
+PARALLEL_REMAP_INIT_CAP        :: 256
+
 Foreign_Stub_Kind :: enum u8 {
 	Ud2            = 0, // 2-byte `ud2` (standalone ELF64 / PE32+ / Modus)
 	Jmp_Rel32_Int3 = 1, // 6-byte `jmp rel32; int3` (ELF64 .o / COFF .obj / Workspace)
@@ -52,7 +61,7 @@ Codegen_Worker_State :: struct {
 
 align_proc_entry :: proc(buf: ^Byte_Buffer) {
 	for (buf.length & 15) != 0 {
-		emit_u8(buf, 0xCC)
+		emit_u8(buf, X64_OP_INT3)
 	}
 }
 
@@ -82,7 +91,7 @@ estimate_proc_work :: proc(p: ^checker.Program, sym_id: u32) -> u32 {
 				s := body.a
 				last_s := decl.c
 				stmt_count := u32(0)
-				for s != parser.NO_NODE && stmt_count < 4096 {
+				for s != parser.NO_NODE && stmt_count < PARALLEL_MAX_STMT_SCAN {
 					if s > last_s do last_s = s
 					stmt_count += 1
 					s = f.ast.nodes[s].next
@@ -155,8 +164,8 @@ codegen_worker_init :: proc(w: ^Codegen_Worker_State) -> bool {
 	max_nodes := w.max_nodes
 
 	// Compact demand-paged OS slab sized to worker fixed tables + 16 MiB code/patch headroom.
-	fixed_bytes := size_of(Codegen) + int(max_nodes + 1) * 16 + int(program.symbol_count + 1) + 2 * 1024 * 1024
-	slab_size := memory.align_forward(fixed_bytes + 16 * 1024 * 1024, 4096)
+	fixed_bytes := size_of(Codegen) + int(max_nodes + 1) * 16 + int(program.symbol_count + 1) + PARALLEL_WORKER_FIXED_HEADROOM
+	slab_size := memory.align_forward(fixed_bytes + PARALLEL_WORKER_CODE_HEADROOM, X64_PAGE_SIZE)
 	slab, sok := os.memory_allocate(slab_size)
 	if !sok do return false
 	w.arena_slab = slab
@@ -174,9 +183,9 @@ codegen_worker_init :: proc(w: ^Codegen_Worker_State) -> bool {
 
 	a := &w.worker_arena
 	cg_raw, ok0 := memory.arena_allocate_bytes(a, size_of(Codegen), align_of(Codegen))
-	code_buf, ok1 := buf_make(a, 262144)
-	p_bytes, ok2 := memory.arena_allocate_bytes_uninitialized(a, 4096 * size_of(Patch), align_of(Patch))
-	ro_bytes, ok3 := memory.arena_allocate_bytes_uninitialized(a, 1024 * size_of(Rodata_Op), align_of(Rodata_Op))
+	code_buf, ok1 := buf_make(a, PARALLEL_WORKER_CODE_CAP)
+	p_bytes, ok2 := memory.arena_allocate_bytes_uninitialized(a, PARALLEL_WORKER_PATCH_CAP * size_of(Patch), align_of(Patch))
+	ro_bytes, ok3 := memory.arena_allocate_bytes_uninitialized(a, PARALLEL_WORKER_RODATA_OP_CAP * size_of(Rodata_Op), align_of(Rodata_Op))
 	fg_bytes, ok4 := memory.arena_allocate_bytes(a, int(max_nodes + 1) * size_of(u32), align_of(u32))
 	fk_bytes, ok5 := memory.arena_allocate_bytes_uninitialized(a, int(max_nodes + 1) * size_of(u8), 1)
 	fv_bytes, ok6 := memory.arena_allocate_bytes_uninitialized(a, int(max_nodes + 1) * size_of(u64), align_of(u64))
@@ -189,16 +198,16 @@ codegen_worker_init :: proc(w: ^Codegen_Worker_State) -> bool {
 	compact_slice: []u32
 	ssa_ic_slice: []u8
 	if main_cg.release {
-		br_bytes, ok8 := memory.arena_allocate_bytes_uninitialized(a, 32768 * size_of(Proc_Branch), align_of(Proc_Branch))
-		cm_bytes, ok9 := memory.arena_allocate_bytes_uninitialized(a, 262144 * size_of(u32), align_of(u32))
+		br_bytes, ok8 := memory.arena_allocate_bytes_uninitialized(a, CODEGEN_DEFAULT_BRANCH_CAP * size_of(Proc_Branch), align_of(Proc_Branch))
+		cm_bytes, ok9 := memory.arena_allocate_bytes_uninitialized(a, CODEGEN_DEFAULT_COMPACT_CAP * size_of(u32), align_of(u32))
 		if !ok8 || !ok9 {
 			codegen_worker_free(w)
 			return false
 		}
 		code_buf.peephole_enabled = true
 		code_buf.track_branches = true
-		code_buf.branches = ([^]Proc_Branch)(raw_data(br_bytes))[:32768]
-		compact_slice = ([^]u32)(raw_data(cm_bytes))[:262144]
+		code_buf.branches = ([^]Proc_Branch)(raw_data(br_bytes))[:CODEGEN_DEFAULT_BRANCH_CAP]
+		compact_slice = ([^]u32)(raw_data(cm_bytes))[:CODEGEN_DEFAULT_COMPACT_CAP]
 		if !main_cg.no_simd {
 			if sic_bytes, ok_sic := memory.arena_allocate_bytes(a, int(program.symbol_count + 1), 1); ok_sic {
 				ssa_ic_slice = sic_bytes[:program.symbol_count + 1]
@@ -223,7 +232,7 @@ codegen_worker_init :: proc(w: ^Codegen_Worker_State) -> bool {
 		data_size           = main_cg.data_size,
 		tbss_size           = main_cg.tbss_size,
 		emit_obj_tls        = main_cg.emit_obj_tls,
-		patches             = ([^]Patch)(raw_data(p_bytes))[:4096],
+		patches             = ([^]Patch)(raw_data(p_bytes))[:PARALLEL_WORKER_PATCH_CAP],
 		fold_gen            = 1,
 		fold_node_gen       = ([^]u32)(raw_data(fg_bytes))[:max_nodes + 1],
 		fold_kind           = ([^]u8)(raw_data(fk_bytes))[:max_nodes + 1],
@@ -242,7 +251,7 @@ codegen_worker_init :: proc(w: ^Codegen_Worker_State) -> bool {
 		rtti_table_ro_off   = main_cg.rtti_table_ro_off,
 		rtti_table_count    = main_cg.rtti_table_count,
 		defer_rodata        = true,
-		rodata_ops          = ([^]Rodata_Op)(raw_data(ro_bytes))[:1024],
+		rodata_ops          = ([^]Rodata_Op)(raw_data(ro_bytes))[:PARALLEL_WORKER_RODATA_OP_CAP],
 		line_offsets_data   = main_cg.line_offsets_data,
 		file_line_start     = main_cg.file_line_start,
 		file_line_count     = main_cg.file_line_count,
@@ -282,7 +291,7 @@ codegen_worker_run :: proc(w: ^Codegen_Worker_State) {
 		task := &w.tasks[task_idx]
 
 		// Guard against worker arena exhaustion: defer to main thread cleanly if < 2 MiB remains.
-		if memory.arena_remaining(&w.worker_arena) < 2 * 1024 * 1024 {
+		if memory.arena_remaining(&w.worker_arena) < PARALLEL_WORKER_LOW_WATERMARK {
 			task.fallback_serial = true
 			continue
 		}
@@ -331,9 +340,9 @@ emit_foreign_stub :: proc(cg: ^Codegen, sym: ^checker.Symbol_Info, stub_kind: Fo
 	if stub_kind == .Ud2 {
 		emit_ud2(&cg.code)
 	} else {
-		emit_u8(&cg.code, 0xE9) // jmp rel32
+		emit_u8(&cg.code, X64_OP_JMP_REL32) // jmp rel32
 		emit_u32(&cg.code, 0)
-		emit_u8(&cg.code, 0xCC) // int3
+		emit_u8(&cg.code, X64_OP_INT3) // int3
 	}
 	sym.code_size = cg.code.length - sym.code_offset
 }
@@ -349,7 +358,7 @@ replay_rodata_op :: proc(cg: ^Codegen, op: Rodata_Op) -> u32 {
 	case .Enum_Table:
 		return rodata_emit_enum_table(cg, op.tid)
 	case .File_Path:
-		return cg_rodata_file_path(cg, op.tid)
+		return cg_rodata_file_path(cg, op.file_index)
 	}
 	return 0
 }
@@ -492,7 +501,7 @@ emit_all_procedures :: proc(
 					continue
 				}
 				cdecl := program.files[cs.file_index].ast.nodes[cs.decl_node]
-				if cdecl.c == parser.NO_NODE || (cdecl.flags & 0x2000000) != 0 {
+				if cdecl.c == parser.NO_NODE || (cdecl.flags & parser.NODE_FLAG_FORCE_NO_INLINE) != 0 {
 					sic[sid] = 1
 				}
 			}
@@ -574,7 +583,7 @@ emit_all_procedures :: proc(
 	}
 
 	// Deterministic merge in strict ascending symbol-ID order.
-	remap_cap := 256
+	remap_cap := PARALLEL_REMAP_INIT_CAP
 	remap_raw, rok := memory.arena_allocate_bytes_uninitialized(cg.arena, remap_cap * size_of(u32), align_of(u32))
 	if !rok do return false
 	remap := ([^]u32)(raw_data(remap_raw))[:remap_cap]

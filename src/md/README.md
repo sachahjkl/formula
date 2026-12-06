@@ -33,6 +33,7 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 - [features/language.md](features/language.md): the language: its parts, its fixed semantics, errors, memory, and what it drops from Odin
 - [features/match.md](features/match.md): patterns in the cases of `switch`, guards, the `is` test, completeness, the lowering to a chain of tests
 - [features/constructs.md](features/constructs.md): decided, not implemented: types and operators over the intrinsics: SIMD loops, volatile pointers, atomics, typed reads, saturating arithmetic.
+- [features/data_oriented_constructs.md](features/data_oriented_constructs.md): next-wave data-oriented constructs: `bit_field`, `#place`, caller-scoped `#expand` `defer`, `#no_alias`, zip `for`, `@(cold)`/`#unlikely`, `#threaded switch`, compile-time `#for #fields(T)` with `@Note` queries, `#bake_arguments`, `#modify`, `#rel(i32)` relative pointers, typed-index slices, `#simd[auto]`, `#aosoa[N]T`, and `#pure` + `for #parallel`.
 - [features/modules.md](features/modules.md): the source module and the module it builds to, inclusion and imported modules, the pins of outside sources, the cache of modules by key
 - [features/context.md](features/context.md): the implicit context: its fields, how it travels in a register, its cost, and the system record of modus
 - [features/calling_conventions.md](features/calling_conventions.md): data-driven calling conventions (`Abi_Descriptor` in the backend, future `proc #abi(Descriptor)` with structural type equality for `Preserve_All`, syscalls, interrupts, and VMs)
