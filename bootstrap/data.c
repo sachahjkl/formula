@@ -115,6 +115,8 @@ static u32 constant_value(Program *program, u32 node) {
             }
         }
         result = constant_value(program, found);
+    } else if (!scalar && s->node_kinds[node] == NODE_CAST && s->token_kinds[s->node_tokens[node]] == TOKEN_TRANSMUTE) {
+        result = constant_value(program, s->node_b[node]);
     }
     return result;
 }
@@ -129,6 +131,23 @@ void data_write(Program *program, Section section, u64 offset, u32 type, u32 nod
     Entity_Kind named_kind = named != 0xFFFFFFFFu ? (Entity_Kind)program->entities.kinds[named] : ENTITY_NONE;
     if (node == 0 || named_kind == ENTITY_NIL || program->node_types[node] == TYPE_UNTYPED_NIL) {
         // Zero, or nil: the bytes are zero already.
+    } else if (types->kinds[type] == KIND_UNION && types->kinds[program->node_types[node]] != KIND_UNION) {
+        u32 from = program->node_types[node];
+        data_write(program, section, offset, from, node);
+        if (types->bases[type] != 0) {
+            u64 tag = 0;
+            u32 first = types->field_firsts[type];
+            u32 count = types->field_counts[type];
+            bool no_nil = (types->flags[type] & TYPE_FLAG_NO_NIL) != 0;
+            for (u32 i = 0; i < count; i++) {
+                if (types->field_types[first + i] == from) {
+                    tag = no_nil ? i : i + 1;
+                    break;
+                }
+            }
+            u8 *tag_at = section_arena(program, section)->base + offset + types->counts[type];
+            for (u64 b = 0; b < types->bases[type] && b < 8; b++) tag_at[b] = (u8)(tag >> (8 * b));
+        }
     } else if (named_kind == ENTITY_PROCEDURE) {
         // The address of a procedure: the image gives its place.
         data_pointer(program, section, offset, SECTION_PROCEDURE, named_procedure(program, node));
@@ -238,6 +257,8 @@ static bool data_node_is_zero(Program *program, u32 type, u32 node) {
     Entity_Kind named_kind = named != 0xFFFFFFFFu ? (Entity_Kind)program->entities.kinds[named] : ENTITY_NONE;
     if (node == 0 || named_kind == ENTITY_NIL || program->node_types[node] == TYPE_UNTYPED_NIL) {
         result = true;
+    } else if (types->kinds[type] == KIND_UNION && types->kinds[program->node_types[node]] != KIND_UNION) {
+        result = false;
     } else if (named_kind == ENTITY_PROCEDURE) {
         result = false;
     } else if (s->node_kinds[node] == NODE_PROCEDURE) {

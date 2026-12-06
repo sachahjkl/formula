@@ -1222,6 +1222,8 @@ bool constant_tree(Checker *c, u32 node) {
     } else if (s->node_kinds[node] == NODE_PROCEDURE || program->node_types[node] == TYPE_UNTYPED_NIL) {
         // A procedure literal is its address, which the image gives; nil is zero.
         result = true;
+    } else if (s->node_kinds[node] == NODE_CAST && s->token_kinds[s->node_tokens[node]] == TOKEN_TRANSMUTE) {
+        result = constant_tree(c, s->node_b[node]);
     } else if (s->node_kinds[node] == NODE_INDEX) {
         // An element of a constant array at a constant index: ELL[0].
         u32 base = s->node_a[node];
