@@ -85,9 +85,9 @@
         check_pkg :: proc() -> int {
           backing: [512]u8
           arena := memory.arena_make(backing[:])
-          joined, ok := path.join(&arena, "a/b", "main.fm")
-          if !ok || joined != "a/b/main.fm" do return 0
-          if temporal.to_milliseconds(temporal.SECOND) != 1000 do return 0
+          joined := path.join("a/b", "main.fm", allocator = memory.arena_allocator(&arena))
+          if joined != "a/b/main.fm" do return 0
+          if temporal.to_milliseconds(temporal.Second) != 1000 do return 0
           return 1
         }
         EOF
