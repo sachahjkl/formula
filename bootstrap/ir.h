@@ -378,53 +378,5 @@ void lower(Arena *arena, Program *program, u32 procedure, Ir *ir, Data_Piece *pi
 void lower_run(Arena *arena, Program *program, u32 expression, Ir *ir);
 // The operands through the removed phis, and those phis out of their blocks.
 void ir_resolve_operands(Ir *ir);
-// The passes of the release mode, in place.
-void optimize(Ir *ir);
-// Lightweight algebraic/branch fold after value numbering and load forwarding.
-void optimize_fold(Ir *ir);
-// The same, with no if-conversion: the pass before inlining.
-void optimize_before_inlining(Ir *ir);
-// Direct and associative-accumulator self-tail-recursion into a loop.
-bool tail_calls_eliminate(Ir *ir, u32 procedure);
-// The vectors of 16 bytes as values: the vector operations in value form,
-// and the slots that only vectors use ready for scalar replacement.
-void vectors_promote(Ir *ir);
-// The constants that cost more than an immediate (a float other than 0, an
-// integer past 32 bits) and that a loop reads: one copy in the entry, which
-// the loop reads from a register. After the last folding, which would undo it.
-void constants_hoist(Ir *ir);
-// Value numbering over the dominator tree, and the motion of the pure
-// instructions of a loop that read nothing of the loop to its preheader.
-u8 *pure_loads_find(Ir *ir, Program *program, Arena *arena);
-void values_number(Ir *ir, Program *program);
-bool values_number_with(Ir *ir, Program *program, const Ir_Cfg *cfg, const u8 *pure_loads);
-void invariants_hoist(Ir *ir, Program *program);
-void invariants_hoist_with(Ir *ir, Program *program, const Ir_Cfg *cfg, const u8 *pure_loads);
-// A comparison that only one select of its block reads moves just before it.
-void compares_sink(Ir *ir);
-// The additions of a constant to the address of a load or a store become its
-// displacement, which the backend writes in the instruction.
-void rotations_fold(Ir *ir);
-void dead_values_remove(Ir *ir);
-void phi_blocks_collapse(Ir *ir);
-void ranges_analyze_with(Ir *ir, const Ir_Cfg *cfg);
-void ivs_strength_reduce_with(Ir *ir, const Ir_Cfg *cfg);
-void addresses_fold(Ir *ir, bool no_simd);
-// A load takes the value of an earlier load or store of the same address
-// that dominates it, when nothing on a path between may write the address.
-void loads_forward(Ir *ir, Program *program);
-void loads_forward_with(Ir *ir, Program *program, const Ir_Cfg *cfg);
-// The counted loops whose body works element by element on arrays get a
-// loop of SSE2 vectors before the scalar loop, which runs the rest.
-void loops_vectorize(Ir *ir);
-// Two f64 chains of a block, seeded by stores 8 bytes apart or by the sum of
-// two like operations, become one chain of SSE2 vectors of two lanes.
-void values_pair(Ir *ir);
-// The calls of small procedures, replaced by copies of their IR.
-void inline_calls(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece);
-// The release mode: Program.procedure_call_counts, before the first inlining.
-void call_counts_compute(Program *program, Arena *arena);
-// Each pass of the release mode, in its order: the backend and "formula ir" see the same IR.
-void optimize_release(Ir *ir, Program *program, u32 procedure, Arena *arena, Data_Piece *piece);
 
 #endif

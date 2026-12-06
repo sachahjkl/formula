@@ -162,12 +162,15 @@
         cp -r ${./.} $TMPDIR/source
         chmod -R u+w $TMPDIR/source
         cd $TMPDIR/source
-        mkdir -p build/clang
+        mkdir -p build/clang build/selfhost
         clang -std=c11 -ffreestanding -fno-builtin -nostdinc -fno-stack-protector \
           -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Ibootstrap -c -o build/clang/formula.o bootstrap/formula.c
         as -o build/clang/system_linux.o bootstrap/system_linux.s
         ld -static -nostdlib -e _start -o build/clang/formula build/clang/formula.o build/clang/system_linux.o
-        ./build/clang/formula --out build build tools/formula_fm/build.fm
+        ./build/clang/formula --out build/selfhost build src/build.fm
+        ./build/selfhost/stage1 build src/driver -o build/selfhost/stage2
+        ./build/selfhost/stage2 --release build src/driver -o build/selfhost/stage3_release
+        ./build/selfhost/stage3_release --release build tools/formula_fm/main.fm -o build/formula_fm
         export RAYLIB_LIB=${pkgs.raylib}/lib
         ./build/formula_fm check
         ./build/formula_fm test

@@ -2272,13 +2272,9 @@ static void emit_instruction(Generator *g, u32 v, u32 next_block) {
     }
 }
 
-// The IR of a procedure, lowered and optimised, with its data in its piece.
+// The IR of a procedure, lowered in debug mode with its data in its piece.
 static void procedure_lower(Arena *arena, Program *program, u32 procedure, Ir *ir, Data_Piece *piece) {
     lower(arena, program, procedure, ir, piece);
-    const Compile_Options *options = program->source.options;
-    if (piece->error_count == 0 && options != NULL && options->release) {
-        optimize_release(ir, program, procedure, arena, piece);
-    }
 }
 
 static u8 *loop_heads_find(Generator *g, Arena *arena) {
@@ -2601,7 +2597,7 @@ static void generate_job(void *argument, u32 worker, u32 index) {
             generator.e = e;
             generator.keeps_context = program->procedure_context_uses[procedure] != 0 || program->procedure_context_pushes[procedure] != 0;
             generator.win64 = type_call_is_win64(&program->types, program->procedure_types[procedure]);
-            generator.release = program->source.options != NULL && program->source.options->release;
+            generator.release = false;
             generate_procedure(&generator, procedure);
         }
     }
@@ -2638,7 +2634,6 @@ bool generate(Arena *arena, Program *program) {
     const Compile_Options *options = program->source.options;
     u32 threads = jobs_thread_count(options != NULL ? options->threads : 1);
     u64 seed = options != NULL ? options->schedule_seed : 0;
-    bool release = options != NULL && options->release;
     bool no_simd = options != NULL && options->no_simd;
     Generation *generation = ARENA_PUSH_ARRAY(arena, Generation, 1);
     generation->program = program;
@@ -2650,7 +2645,6 @@ bool generate(Arena *arena, Program *program) {
         generation->emitters[t].no_simd = no_simd;
     }
     program->data_frozen = true;
-    if (release) call_counts_compute(program, arena);
     u32 proc_count = program->procedure_count;
     u64 old_context_offset = program->context_default_offset;
     u64 *raw_piece_starts = ARENA_PUSH_ARRAY_UNINITIALIZED(arena, u64, proc_count + 1);
@@ -2719,9 +2713,6 @@ bool generate(Arena *arena, Program *program) {
             Emitter *e = &generation->emitters[worker];
             u32 start = generation->code_starts[i];
             u32 size = generation->code_ends[i] - start;
-            if (release) {
-                while (raw_code.used % PROCEDURE_ALIGN != 0) *(u8 *)arena_push_uninitialized(&raw_code, 1, 1) = 0xCC;
-            }
             u32 placed = (u32)raw_code.used;
             if (size > 0) {
                 u8 *to = arena_push_uninitialized(&raw_code, size, 1);
@@ -2925,9 +2916,6 @@ bool generate(Arena *arena, Program *program) {
                         data_pointer(program, SECTION_RODATA, piece_place + raw_piece_pointers.items[k], target, target_offset);
                     }
                     u32 size = raw_code_ends[p] - raw_code_starts[p];
-                    if (release) {
-                        while (code.used % PROCEDURE_ALIGN != 0) *(u8 *)arena_push_uninitialized(&code, 1, 1) = 0xCC;
-                    }
                     u32 placed = (u32)code.used;
                     if (size > 0) {
                         u8 *to = arena_push_uninitialized(&code, size, 1);

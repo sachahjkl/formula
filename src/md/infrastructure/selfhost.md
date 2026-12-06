@@ -2,7 +2,7 @@
 
 ## Purpose
 
-`src/` is the primary Formula compiler, written in pure Formula using the `std:*` standard library (`std:memory`, `std:hash`, `std:strings`). It compiles multi-module Formula programs directly into standalone static x86-64 Linux ELF64 executables, Windows x86-64 PE32+ executables (`--target windows`), and position-independent Modus v9 `.module` binaries (`--target modus`) with zero C library and zero external linker, passes 100% (`256/256`) of `tests/*.fm` in both debug and `--release` modes, and compiles its own entire source tree to cryptographic byte-for-byte fixed points in debug (`stage2 == stage3`) and `--release` (`stage3_release == stage4_release`) modes. The C11 cold-start bootstrap seed lives in `bootstrap/`.
+`src/` is the primary Formula compiler, written in pure Formula using the `std:*` standard library (`std:memory`, `std:hash`, `std:strings`). It compiles multi-module Formula programs directly into standalone static x86-64 Linux ELF64 executables, Windows x86-64 PE32+ executables (`--target windows`), and position-independent Modus v9 `.module` binaries (`--target modus`) with zero C library and zero external linker, passes 100% (`290/290`) of `tests/*.fm` in both debug and `--release` modes, and compiles its own entire source tree to cryptographic byte-for-byte fixed points in debug (`stage2 == stage3`) and `--release` (`stage3_release == stage4_release`) modes. The frozen debug-only C11 cold-start bootstrap seed lives in `bootstrap/` and builds only `src/build.fm -> stage1`. All test suites, examples, documentation, static site builds, benchmarks, and release archives (`formula_fm package`, `flake.nix`, GitHub Releases) run exclusively on self-hosted `stage3_release[.exe]`.
 
 ## Pipeline and module layout
 
@@ -19,14 +19,14 @@
 1. **Stage 0 -> Stage 1**: The C11 bootstrap seed (`bootstrap/formula.c`, compiled by both `clang` and `chibicc`) compiles `src/build.fm` into `stage1` (`clang == chibicc`).
 2. **Stage 1 -> Stage 2 -> Stage 3 (debug)**: `stage1` compiles `src/driver` into `stage2`, and `stage2` compiles `src/driver` into `stage3`. `stage2` and `stage3` MUST be identical byte for byte (`SHA256(stage2) == SHA256(stage3)`).
 3. **Stage 2 --release -> Stage 3 Release -> Stage 4 Release**: `stage2 --release` compiles `src/driver` into `stage3_release`, and `stage3_release --release` compiles `src/driver` into `stage4_release`. `stage3_release` and `stage4_release` MUST be identical byte for byte (`SHA256(stage3_release) == SHA256(stage4_release)`) and strictly smaller than debug `stage2`.
-4. **Full suite & target battery**: `selfhost_test` runs the 20 positive + 23 negative `src/tests/` battery, verifies `--release --no-simd` emits zero implicit SSE2 `movdqu` bytes, verifies deterministic Windows PE32+ (`--target windows`) and Modus v9 `.module` (`--target modus`, live W^X execution), builds and runs `tools/formula_fm` in debug and `--release`, and executes all 212 `tests/*.fm` files in both debug (`stage3_release test tests`) and release (`stage3_release --release test tests`) modes.
+4. **Full suite & target battery**: `selfhost_test` runs the 22 positive + 23 negative `src/tests/` battery, verifies `--release --no-simd` emits zero implicit SSE2 `movdqu` bytes, verifies deterministic Windows PE32+ (`--target windows`) and Modus v9 `.module` (`--target modus`, live W^X execution), verifies `--emit-obj` ELF64 `ET_REL` linking and live execution, builds and runs `tools/formula_fm` in debug and `--release`, and executes all 290 `tests/*.fm` files and `tests/language/*.fm` in both debug (`stage3_release test tests`) and release (`stage3_release --release test tests`) modes.
 
 ## Current parity status
 
-Across all 256 files in `tests/*.fm`, `stage3_release` passes:
+Across all 290 files in `tests/*.fm`, `stage3_release` passes:
 
-- **`check`**: **256/256** (100%).
-- **Native `test` (debug)**: **256/256** (100%).
-- **Native `--release test`**: **256/256** (100%).
+- **`check`**: **290/290** (100%).
+- **Native `test` (debug)**: **290/290** (100%).
+- **Native `--release test`**: **290/290** (100%).
 
-`packages.default` in `flake.nix` bootstraps `bootstrap/formula.c`, verifies the pure-Formula `--release` fixed point (`stage2_release == stage3_release`), and installs the self-hosted binary as `$out/bin/formula`.
+`packages.default` in `flake.nix`, `formula_fm package`, and GitHub Releases bootstrap `bootstrap/formula.c`, verify the pure-Formula `--release` fixed point (`stage3_release == stage4_release`), and ship the pure-Formula self-hosted binary as `formula` / `formula.exe`.

@@ -7,24 +7,27 @@ formula is a compiler for a low-level, data-oriented language close to base Odin
 Bootstrap the compiler and pure-Formula project tool (`tools/formula_fm/`) from the root of the repository, in the dev shell (`nix develop`):
 
 ```sh
-mkdir -p build/clang
+mkdir -p build/clang build/selfhost
 clang -std=c11 -ffreestanding -fno-builtin -nostdinc -fno-stack-protector -fno-pic -fno-pie -Wall -Wextra -Werror -O2 -Ibootstrap -c -o build/clang/formula.o bootstrap/formula.c
 as -o build/clang/system_linux.o bootstrap/system_linux.s
 ld -static -nostdlib -e _start -o build/clang/formula build/clang/formula.o build/clang/system_linux.o
-./build/clang/formula --out build build tools/formula_fm/build.fm
+./build/clang/formula --out build/selfhost build src/build.fm
+./build/selfhost/stage1 build src/driver -o build/selfhost/stage2
+./build/selfhost/stage2 --release build src/driver -o build/selfhost/stage3_release
+./build/selfhost/stage3_release --release build tools/formula_fm/main.fm -o build/formula_fm
 ```
 
 Then run `./build/formula_fm <command>`:
 
 - `check`: checks the format of `CHANGELOG.md`, the fragments in `changelog.d/`, and `ROADMAP.md`.
-- `build [--release] [--clang|--chibicc]`: builds the C11 bootstrap seed (`bootstrap/`) with clang into `build/clang/formula` and with chibicc into `build/chibicc/formula`. `--release` builds the clang compiler with `-O2`.
-- `selfhost_test`: builds the pure-Formula compiler (`src/`) from stage0 through verified debug (`stage2 == stage3`) and `--release` (`stage3_release == stage4_release`) fixed points, PE32+, Modus v9 `.module`, `formula_fm_stage2`, and the full `tests/*.fm` suite.
-- `test [--release]`: builds, runs the tests of each compiler, checks byte-for-byte determinism across compilers/threads/release for each `tests/*.fm`, runs examples, self-hosting, Raylib, Modus integration tests (when `MODUS_SOURCE` is available), and docs/site checks.
-- `sanitize`: opt-in on Linux, in the dev shell (`nix develop`): builds the C11 bootstrap compiler with `-DFORMULA_SANITIZE` (ASan + UBSan through `BENCHMARK_CC` and `bootstrap/system_sanitize_linux.c`) into `build/fm-sanitize/formula`, then runs tests, multi-threaded schedules, and doc commands under sanitizers.
-- `fuzz [--count N] [--seed S] [--sanitize]`: runs the deterministic crash fuzzer and differential optimizer/backend fuzzer (`debug == release == #run == chibicc`).
-- `measure`: generates a 1,000,000-line corpus (`build/corpus.fm`) and times every phase of the `-O2` compiler.
+- `build [--release] [--clang|--chibicc]`: builds the frozen debug-only C11 bootstrap seed (`bootstrap/`) with clang into `build/clang/formula` and with chibicc into `build/chibicc/formula`, and on Linux verifies `stage1_clang == stage1_chibicc`.
+- `selfhost_test`: builds the pure-Formula compiler (`src/`) from stage0 through verified debug (`stage2 == stage3`) and `--release` (`stage3_release == stage4_release`) fixed points, PE32+, Modus v9 `.module`, `--emit-obj`, `formula_fm_stage2`, and the full `tests/*.fm` suite.
+- `test [--release]`: builds Stage 0 (`clang == chibicc` on `stage1`), bootstraps `stage3_release`, runs all `tests/*.fm` and `tests/language/*.fm` (debug + `--release`), checks `--threads 1 == 16` determinism, and runs CLI, examples, EFI, Windows PE32+, visualiser, `stdlib_os`, `image_gen`, `http_server`, self-hosting, `self_tool`, Raylib, Modus integration tests (when `MODUS_SOURCE` is available), `module_run`, ELF symbols, and docs/site checks exclusively on self-hosted `stage3_release`.
+- `sanitize`: opt-in on Linux, in the dev shell (`nix develop`): builds the Stage 0 C11 bootstrap seed with `-DFORMULA_SANITIZE` (ASan + UBSan through `BENCHMARK_CC` and `bootstrap/system_sanitize_linux.c`) into `build/fm-sanitize/formula` and verifies `build src/build.fm` across default, 16-thread, and chunked schedules under sanitizers.
+- `fuzz [--count N] [--seed S]`: runs the deterministic crash fuzzer and differential optimizer/backend fuzzer (`debug == release == #run`) on self-hosted `stage3_release`.
+- `measure`: generates a 1,000,000-line corpus (`build/corpus.fm`) and times every phase of self-hosted `stage3_release`.
 - `modus_stage`: stages the native Formula source of modus that `MODUS_SOURCE` names into `build/modus` (non-test view).
-- `modus_tests`: runs 16 freestanding native Modus `@(test)` suites from `MODUS_SOURCE` across clang debug, chibicc debug, and clang `--release`.
+- `modus_tests`: runs 16 freestanding native Modus `@(test)` suites from `MODUS_SOURCE` on self-hosted `stage3_release` in debug and `--release` modes.
 - `efi-run`: opt-in, in the dev shell `nix develop .#efi`: runs `examples/efi_hello` and the boot program of modus (`examples/modus_boot`) in QEMU with OVMF firmware, with no window. `test` does not run it.
 
 ## Language of the work

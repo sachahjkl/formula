@@ -1,0 +1,3 @@
+type: Changed
+
+**Self-hosted release compiler and frozen debug-only C bootstrap seed**: Release packages, Nix builds, documentation, benchmarks, and the full test suite now run exclusively on the pure-Formula self-hosted compiler (`stage3_release`), which also gains runtime slice/array bounds checking (`bounds_failed` and `#no_bounds_check`), `--impure` native `#run` build execution, and terminal ANSI coloring for bare `formula` usage and flag errors; `bootstrap/` is frozen as a debug-only Stage 0 C11 seed whose sole job is compiling `src/build.fm` into `stage1` (deleting 7,758 lines across `optimize.c`, `vectorize.c`, `slp.c`, `inline.c`, `docs.c`, `test.c`, and `ir_print.c`).
