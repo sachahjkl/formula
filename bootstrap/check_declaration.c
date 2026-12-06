@@ -679,7 +679,7 @@ u32 check_procedure_type(Checker *c, u32 node) {
         if (text_equal(text, TEXT("\"c\"")) || text_equal(text, TEXT("\"cdecl\"")) || text_equal(text, TEXT("\"system\"")) || text_equal(text, TEXT("\"sysv\""))) call_form = CALL_FORM_C;
         else if (text_equal(text, TEXT("\"contextless\""))) call_form = CALL_FORM_CONTEXTLESS;
         else if (text_equal(text, TEXT("\"win64\""))) call_form = CALL_FORM_WIN64;
-        else if (!text_equal(text, TEXT("\"odin\"")) && !text_equal(text, TEXT("\"formula\""))) error_at(c, node, "this call form is unknown: formula knows \"odin\", \"formula\", \"contextless\", \"win64\", and \"c\" with its names \"cdecl\", \"system\" and \"sysv\"");
+        else if (!text_equal(text, TEXT("\"formula\""))) error_at(c, node, "this call form is unknown: formula knows \"formula\", \"contextless\", \"win64\", and \"c\" with its names \"cdecl\", \"system\" and \"sysv\"");
     }
     // Check the types first: a field type can be a procedure type, whose
     // own fields must not come between the fields of this one.

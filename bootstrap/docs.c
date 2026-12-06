@@ -610,7 +610,7 @@ static void collect_interfaces(Source *s, u32 node, Iface_List *list) {
 }
 
 static const char *call_form_name(Call_Form form) {
-    const char *result = "odin";
+    const char *result = "formula";
     if (form == CALL_FORM_CONTEXTLESS) result = "contextless";
     else if (form == CALL_FORM_C) result = "c";
     else if (form == CALL_FORM_WIN64) result = "win64";
@@ -1052,7 +1052,7 @@ static void emit_declaration_json(Arena *arena, Program *program, u32 file, u32 
             u32 ptype = s->node_a[inner];
             u32 prec = s->node_a[ptype];
             u32 conv = record_field(s, prec, 0);
-            Text cf = conv != 0 ? token_text(s, conv) : TEXT("\"odin\"");
+            Text cf = conv != 0 ? token_text(s, conv) : TEXT("\"formula\"");
             if (cf.count >= 2 && cf.bytes[0] == '"') cf = (Text){cf.bytes + 1, cf.count - 2};
             json_key(out, "call_form", true); json_string(out, cf);
             json_key(out, "params", true); emit_ast_fields_list(arena, s, record_field(s, prec, 1), out);
