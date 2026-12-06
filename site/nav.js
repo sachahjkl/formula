@@ -132,7 +132,7 @@
 	const input = document.getElementById("site-search-input");
 	const panel = document.getElementById("site-search-panel");
 	const list = document.getElementById("site-search-list");
-	const scriptEl = document.currentScript;
+	const scriptEl = document.currentScript || document.querySelector("script[data-root]");
 	const root = (scriptEl && scriptEl.dataset.root) || "./";
 	if (!input || !panel || !list) return;
 
@@ -207,16 +207,18 @@
 		const all = await loadIndex();
 		const scored = [];
 		for (const item of all) {
-			const name = item.name.toLowerCase();
-			const label = item.label.toLowerCase();
-			const hay = (label + " " + item.signature + " " + item.doc).toLowerCase();
-			if (name === q) scored.push([0, item]);
-			else if (name.startsWith(q)) scored.push([1, item]);
-			else if (label.includes(q)) scored.push([2, item]);
-			else if (hay.includes(q)) scored.push([3, item]);
+			const name = (item.name || "").toLowerCase();
+			const label = (item.label || "").toLowerCase();
+			const sig = (item.signature || "").toLowerCase();
+			const doc = (item.doc || "").toLowerCase();
+			if (name === q) scored.push([0, name.length, item]);
+			else if (name.startsWith(q)) scored.push([1, name.length, item]);
+			else if (name.includes(q)) scored.push([2, name.length, item]);
+			else if (label.includes(q)) scored.push([3, label.length, item]);
+			else if (sig.includes(q) || doc.includes(q)) scored.push([4, label.length, item]);
 		}
-		scored.sort((a, b) => a[0] - b[0]);
-		renderResults(scored.map((x) => x[1]));
+		scored.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+		renderResults(scored.map((x) => x[2]));
 	});
 
 	input.addEventListener("keydown", (e) => {
