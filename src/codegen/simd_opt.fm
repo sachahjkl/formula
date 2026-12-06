@@ -10,6 +10,11 @@
 // Emits a branchless portable SWAR popcount of `RAX` (result in `RAX`; clobbers `RCX`, `RDX`).
 // `src_bytes` is the byte size of the input type (`<= 2` uses a 12-instruction 16-bit fast path).
 emit_swar_popcount_rax :: proc(cg: ^Codegen, src_bytes: u32) {
+	if cg.cpu_x86_64_v3 {
+		if src_bytes < 4 do emit_extend(&cg.code, REG_RAX, src_bytes, false)
+		emit_popcnt_rr(&cg.code, REG_RAX, REG_RAX, src_bytes == 8)
+		return
+	}
 	if src_bytes <= 2 {
 		// 16-bit SWAR popcount (optimal for `card(bits(#simd[16]bool))` and small bit_sets).
 		emit_extend(&cg.code, REG_RAX, src_bytes, false)
@@ -213,7 +218,7 @@ simd_expr_is_i32_vec :: proc(cg: ^Codegen, node: u32, idx_lid: u32, depth: int) 
 	if _, cok := fold_const_int_typed(cg, node); cok do return true
 	if n.kind == .Expr_Binary {
 		tk := f.ast.tokens[n.token].kind
-		if tk == .Plus || tk == .Minus || tk == .Ampersand || tk == .Pipe || tk == .Tilde {
+		if tk == .Plus || tk == .Minus || tk == .Ampersand || tk == .Pipe || tk == .Tilde || (cg.cpu_x86_64_v3 && tk == .Star) {
 			return simd_expr_is_i32_vec(cg, n.a, idx_lid, depth + 1) && simd_expr_is_i32_vec(cg, n.b, idx_lid, depth + 1)
 		}
 	}
@@ -233,25 +238,44 @@ simd_get_slice_ptr_reg :: proc(cg: ^Codegen, slid: u32, fallback_reg: u8) -> u8 
 	return fallback_reg
 }
 
-// Emits a 4x32-bit SSE2 expression into `dst_xmm` using scratch registers `dst_xmm..3`.
+// Emits a 4x32-bit SSE2 (or 8x32-bit AVX2) expression into `dst_xmm` using scratch registers `dst_xmm..3`.
 simd_emit_i32_vec_expr :: proc(cg: ^Codegen, node: u32, idx_lid: u32, ireg: u8, dst_xmm: u8) {
 	f := &cg.program.files[cg.file_index]
 	n := f.ast.nodes[node]
 	if slid, ok := simd_match_i32_slice_index(cg, node, idx_lid); ok {
 		breg := simd_get_slice_ptr_reg(cg, slid, REG_RCX)
-		emit_movdqu_load_sib(&cg.code, dst_xmm, breg, ireg, 2, 0)
+		if cg.cpu_x86_64_v3 do emit_vmovdqu_load_sib(&cg.code, dst_xmm, breg, ireg, 2, 0, true)
+		else do emit_movdqu_load_sib(&cg.code, dst_xmm, breg, ireg, 2, 0)
 		return
 	}
 	if cv, cok := fold_const_int_typed(cg, node); cok {
 		emit_mov_ri64(&cg.code, REG_RAX, u64(u32(cv)))
-		emit_movd_xmm_gpr(&cg.code, dst_xmm, REG_RAX)
-		emit_pshufd(&cg.code, dst_xmm, dst_xmm, 0x00)
+		if cg.cpu_x86_64_v3 {
+			emit_vmovd_xmm_gpr(&cg.code, dst_xmm, REG_RAX)
+			emit_vpbroadcastd_rr(&cg.code, dst_xmm, dst_xmm, true)
+		} else {
+			emit_movd_xmm_gpr(&cg.code, dst_xmm, REG_RAX)
+			emit_pshufd(&cg.code, dst_xmm, dst_xmm, 0x00)
+		}
 		return
 	}
 	if n.kind == .Expr_Binary {
 		tk := f.ast.tokens[n.token].kind
 		simd_emit_i32_vec_expr(cg, n.a, idx_lid, ireg, dst_xmm)
 		simd_emit_i32_vec_expr(cg, n.b, idx_lid, ireg, dst_xmm + 1)
+		if cg.cpu_x86_64_v3 {
+			if tk == .Star {
+				emit_vpmulld_rrr(&cg.code, true, dst_xmm, dst_xmm, dst_xmm + 1)
+				return
+			}
+			op := u8(0xFE) // vpaddd
+			if tk == .Minus do op = 0xFA
+			else if tk == .Ampersand do op = 0xDB
+			else if tk == .Pipe do op = 0xEB
+			else if tk == .Tilde do op = 0xEF
+			emit_vex_packed_int_rrr(&cg.code, true, op, dst_xmm, dst_xmm, dst_xmm + 1)
+			return
+		}
 		op := u8(0xFE) // paddd
 		if tk == .Minus do op = 0xFA
 		else if tk == .Ampersand do op = 0xDB
@@ -290,17 +314,18 @@ try_emit_simd_for_range_vec :: proc(cg: ^Codegen, for_node: u32, lid: u32, ireg:
 	if sn.kind != .Stmt_Assign || f.ast.nodes[sn.a].next != parser.NO_NODE do return false
 	tk := f.ast.tokens[sn.token].kind
 
-	// Kernel A: `out[i] = vec_expr(i)` (4-wide `i32`/`u32` elementwise transform).
+	// Kernel A: `out[i] = vec_expr(i)` (4-wide SSE2 or 8-wide AVX2 `i32`/`u32` elementwise transform).
 	if !has_reduce && tk == .Assign {
 		out_slid, out_ok := simd_match_i32_slice_index(cg, sn.a, lid)
 		if !out_ok || !simd_expr_is_i32_vec(cg, sn.b, lid, 0) do return false
+		step := i32(8) if cg.cpu_x86_64_v3 else i32(4)
 
-		// Compute `vec_limit = end - 4` in `[rsp]` (skip vector loop if `end < 4`).
+		// Compute `vec_limit = end - step` in `[rsp]` (skip vector loop if `end < step`).
 		emit_expr_scalar(cg, end_node)
-		emit_alu_ri32(&cg.code, 7, REG_RAX, 4)
+		emit_alu_ri32(&cg.code, 7, REG_RAX, step)
 		j_skip := emit_jcc(&cg.code, CC_L)
-		emit_sub_ri32(&cg.code, REG_RAX, 4)
-		cg_push(cg, REG_RAX) // [rsp] = end - 4
+		emit_sub_ri32(&cg.code, REG_RAX, step)
+		cg_push(cg, REG_RAX) // [rsp] = end - step
 
 		vec_top := cg.code.length
 		emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, true)
@@ -309,13 +334,15 @@ try_emit_simd_for_range_vec :: proc(cg: ^Codegen, for_node: u32, lid: u32, ireg:
 
 		simd_emit_i32_vec_expr(cg, sn.b, lid, ireg, XMM_0)
 		out_breg := simd_get_slice_ptr_reg(cg, out_slid, REG_RCX)
-		emit_movdqu_store_sib(&cg.code, out_breg, ireg, 2, 0, XMM_0)
+		if cg.cpu_x86_64_v3 do emit_vmovdqu_store_sib(&cg.code, out_breg, ireg, 2, 0, XMM_0, true)
+		else do emit_movdqu_store_sib(&cg.code, out_breg, ireg, 2, 0, XMM_0)
 
-		emit_add_ri32(&cg.code, ireg, 4)
+		emit_add_ri32(&cg.code, ireg, step)
 		j_back := emit_jmp(&cg.code)
 		patch_rel32(&cg.code, j_back, vec_top)
 
 		patch_rel32(&cg.code, j_done, cg.code.length)
+		if cg.cpu_x86_64_v3 do emit_vzeroupper(&cg.code)
 		cg_add_rsp(cg, 8)
 		patch_rel32(&cg.code, j_skip, cg.code.length)
 		opt_bb_invalidate_all(cg)
@@ -345,13 +372,15 @@ try_emit_simd_for_range_vec :: proc(cg: ^Codegen, for_node: u32, lid: u32, ireg:
 		src_elem_t := p.types[checker.type_unwrap_distinct(p, f.node_types[f.ast.nodes[src_node].a])].element_type
 		if !checker.type_is_signed(p, src_elem_t) do return false
 
+		step := i32(8) if cg.cpu_x86_64_v3 else i32(4)
 		emit_expr_scalar(cg, end_node)
-		emit_alu_ri32(&cg.code, 7, REG_RAX, 4)
+		emit_alu_ri32(&cg.code, 7, REG_RAX, step)
 		j_skip := emit_jcc(&cg.code, CC_L)
-		emit_sub_ri32(&cg.code, REG_RAX, 4)
-		cg_push(cg, REG_RAX) // [rsp] = end - 4
+		emit_sub_ri32(&cg.code, REG_RAX, step)
+		cg_push(cg, REG_RAX) // [rsp] = end - step
 
-		emit_xorps_rr(&cg.code, XMM_2, XMM_2) // 2x i64 lane accumulator = {0, 0}
+		if cg.cpu_x86_64_v3 do emit_vxorps_rrr(&cg.code, XMM_2, XMM_2, XMM_2, true)
+		else do emit_xorps_rr(&cg.code, XMM_2, XMM_2) // 2x i64 lane accumulator = {0, 0}
 		src_breg := simd_get_slice_ptr_reg(cg, src_slid, REG_RDX)
 
 		vec_top := cg.code.length
@@ -359,26 +388,44 @@ try_emit_simd_for_range_vec :: proc(cg: ^Codegen, for_node: u32, lid: u32, ireg:
 		emit_alu_rr(&cg.code, 0x39, ireg, REG_RAX)
 		j_done := emit_jcc(&cg.code, CC_G)
 
-		// Load 4x i32, sign-extend to 2x (2x i64), accumulate into XMM_2 with `paddq`.
-		emit_movdqu_load_sib(&cg.code, XMM_0, src_breg, ireg, 2, 0)
-		emit_movdqa_rr(&cg.code, XMM_1, XMM_0)
-		emit_sse2_shift_imm8(&cg.code, 0x72, 4, XMM_1, 31) // psrad xmm1, 31 (sign masks)
-		emit_movdqa_rr(&cg.code, XMM_3, XMM_0)
-		emit_sse2_packed_rr(&cg.code, 0x62, XMM_0, XMM_1) // punpckldq -> [i64(lane0), i64(lane1)]
-		emit_sse2_packed_rr(&cg.code, 0x6A, XMM_3, XMM_1) // punpckhdq -> [i64(lane2), i64(lane3)]
-		emit_sse2_packed_rr(&cg.code, 0xD4, XMM_2, XMM_0) // paddq
-		emit_sse2_packed_rr(&cg.code, 0xD4, XMM_2, XMM_3) // paddq
+		if cg.cpu_x86_64_v3 {
+			// 8-wide AVX2: two `vpmovsxdq` (4x i32 -> 4x i64) + two `vpaddq` into YMM_2.
+			emit_vpmovsxdq_load_sib(&cg.code, XMM_0, src_breg, ireg, 2, 0)
+			emit_vpmovsxdq_load_sib(&cg.code, XMM_1, src_breg, ireg, 2, 16)
+			emit_vex_packed_int_rrr(&cg.code, true, 0xD4, XMM_2, XMM_2, XMM_0) // vpaddq
+			emit_vex_packed_int_rrr(&cg.code, true, 0xD4, XMM_2, XMM_2, XMM_1) // vpaddq
+		} else {
+			// Load 4x i32, sign-extend to 2x (2x i64), accumulate into XMM_2 with `paddq`.
+			emit_movdqu_load_sib(&cg.code, XMM_0, src_breg, ireg, 2, 0)
+			emit_movdqa_rr(&cg.code, XMM_1, XMM_0)
+			emit_sse2_shift_imm8(&cg.code, 0x72, 4, XMM_1, 31) // psrad xmm1, 31 (sign masks)
+			emit_movdqa_rr(&cg.code, XMM_3, XMM_0)
+			emit_sse2_packed_rr(&cg.code, 0x62, XMM_0, XMM_1) // punpckldq -> [i64(lane0), i64(lane1)]
+			emit_sse2_packed_rr(&cg.code, 0x6A, XMM_3, XMM_1) // punpckhdq -> [i64(lane2), i64(lane3)]
+			emit_sse2_packed_rr(&cg.code, 0xD4, XMM_2, XMM_0) // paddq
+			emit_sse2_packed_rr(&cg.code, 0xD4, XMM_2, XMM_3) // paddq
+		}
 
-		emit_add_ri32(&cg.code, ireg, 4)
+		emit_add_ri32(&cg.code, ireg, step)
 		j_back := emit_jmp(&cg.code)
 		patch_rel32(&cg.code, j_back, vec_top)
 
 		patch_rel32(&cg.code, j_done, cg.code.length)
 		cg_add_rsp(cg, 8)
-		// Horizontal sum of the two i64 lanes in XMM_2 -> add to `acc_lid`.
-		emit_pshufd(&cg.code, XMM_0, XMM_2, 0x4E)
-		emit_sse2_packed_rr(&cg.code, 0xD4, XMM_2, XMM_0)
-		emit_movq_gpr_xmm(&cg.code, REG_RAX, XMM_2)
+		if cg.cpu_x86_64_v3 {
+			// Horizontal sum of 4x i64 lanes in YMM_2 -> RAX, then `vzeroupper`.
+			emit_vextracti128_rr(&cg.code, XMM_0, XMM_2, 1)
+			emit_vex_packed_int_rrr(&cg.code, false, 0xD4, XMM_2, XMM_2, XMM_0)
+			emit_vmovhlps_rrr(&cg.code, XMM_0, XMM_2, XMM_2)
+			emit_vex_packed_int_rrr(&cg.code, false, 0xD4, XMM_2, XMM_2, XMM_0)
+			emit_vmovq_gpr_xmm(&cg.code, REG_RAX, XMM_2)
+			emit_vzeroupper(&cg.code)
+		} else {
+			// Horizontal sum of the two i64 lanes in XMM_2 -> add to `acc_lid`.
+			emit_pshufd(&cg.code, XMM_0, XMM_2, 0x4E)
+			emit_sse2_packed_rr(&cg.code, 0xD4, XMM_2, XMM_0)
+			emit_movq_gpr_xmm(&cg.code, REG_RAX, XMM_2)
+		}
 		acc_reg := local_reg(cg, acc_lid)
 		if acc_reg != REG_NONE {
 			emit_alu_rr(&cg.code, 0x01, acc_reg, REG_RAX)

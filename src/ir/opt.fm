@@ -2299,8 +2299,10 @@ opt_access_of :: proc(function: ^Ir_Function, value: u32) -> Opt_Access #no_boun
 	stride := (i64(1) << scale) if index != NO_VALUE else i64(0)
 	disp := function.constants[value]
 	kind := Ir_Type.Void
-	if op == .Vector_Load || op == .Vector_Store {
-		kind = .Vector_128
+	if op == .Vector_Load {
+		kind = function.types[value]
+	} else if op == .Vector_Store {
+		kind = function.types[ir_operand(function, function.operand_b[value])]
 	} else if op == .Load {
 		kind = function.types[value]
 	} else {
@@ -3892,6 +3894,7 @@ opt_loops_unroll :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 			if op == .Nop || v == bterm do continue
 			if ir_op_is_call(op) || ir_is_terminator(op) || op == .Phi || op == .Slot ||
 				op == .Vector_Load || op == .Vector_Store || op == .Vector_Value || op == .Vector_Broadcast || op == .Vector_Pair || op == .Vector_Extract ||
+				op == .Fma || op == .And_Not ||
 				op == .Copy || op == .Zero || op == .Move_Memory || op == .Fill_Zero {
 				body_ok = false
 				break
@@ -4074,11 +4077,169 @@ opt_loops_unroll :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 	return changed
 }
 
+// Fuses x86-64-v3 patterns in SSA IR prior to register allocation:
+// - Scalar & packed (128/256-bit) FP `Multiply` + `Add`/`Subtract` -> `Fma` (FMA3)
+// - `Bit_And(Bit_Not(a), b)` -> `And_Not(a, b)` (BMI1 `andn`)
+opt_x86_64_v3_fuse :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
+	vcount := function.value_count
+	if vcount == 0 do return false
+	raw_uses, ok := memory.arena_allocate_bytes(function.arena, int(vcount + 1) * 4, 4)
+	if !ok do return false
+	uses := ([^]u32)(raw_data(raw_uses))
+
+	ops_buf: [64]u32
+	for blk in u32(0) ..< function.block_count {
+		list := &function.block_instructions[blk]
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			if function.ops[v] == .Nop do continue
+			op_n := ir_visit_value_operands(function, v, &ops_buf)
+			for oi in u32(0) ..< op_n {
+				u := ops_buf[oi]
+				if u < vcount do uses[u] += 1
+			}
+		}
+	}
+
+	changed := false
+	for blk in u32(0) ..< function.block_count {
+		list := &function.block_instructions[blk]
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			op := function.ops[v]
+			kind := function.types[v]
+
+			if (op == .Add || op == .Subtract) && ir_type_is_float(kind) {
+				a := ir_operand(function, function.operand_a[v])
+				b := ir_operand(function, function.operand_b[v])
+				a_mul := a < vcount && function.ops[a] == .Multiply && function.types[a] == kind && uses[a] == 1 && function.blocks[a] == blk
+				b_mul := b < vcount && function.ops[b] == .Multiply && function.types[b] == kind && uses[b] == 1 && function.blocks[b] == blk
+				if op == .Add {
+					if b_mul {
+						function.ops[v] = .Fma
+						function.operand_a[v] = ir_operand(function, function.operand_a[b])
+						function.operand_b[v] = ir_operand(function, function.operand_b[b])
+						function.operand_c[v] = a
+						function.flags[v] = FMA_ADD
+						function.constants[v] = 0
+						uses[b] = 0
+						changed = true
+					} else if a_mul {
+						function.ops[v] = .Fma
+						function.operand_a[v] = ir_operand(function, function.operand_a[a])
+						function.operand_b[v] = ir_operand(function, function.operand_b[a])
+						function.operand_c[v] = b
+						function.flags[v] = FMA_ADD
+						function.constants[v] = 0
+						uses[a] = 0
+						changed = true
+					}
+				} else {
+					if a_mul {
+						function.ops[v] = .Fma
+						function.operand_a[v] = ir_operand(function, function.operand_a[a])
+						function.operand_b[v] = ir_operand(function, function.operand_b[a])
+						function.operand_c[v] = b
+						function.flags[v] = FMA_SUB
+						function.constants[v] = 0
+						uses[a] = 0
+						changed = true
+					} else if b_mul {
+						function.ops[v] = .Fma
+						function.operand_a[v] = ir_operand(function, function.operand_a[b])
+						function.operand_b[v] = ir_operand(function, function.operand_b[b])
+						function.operand_c[v] = a
+						function.flags[v] = FNMA_ADD
+						function.constants[v] = 0
+						uses[b] = 0
+						changed = true
+					}
+				}
+			} else if op == .Vector_Value && ir_type_is_vector(kind) {
+				lane := Ir_Type(function.operand_c[v])
+				vop := Vector_Op(function.flags[v])
+				if (lane == .Float_64 || lane == .Float_32) && (vop == .Add || vop == .Subtract) {
+					a := ir_operand(function, function.operand_a[v])
+					b := ir_operand(function, function.operand_b[v])
+					a_mul := a < vcount && function.ops[a] == .Vector_Value && function.types[a] == kind &&
+						Ir_Type(function.operand_c[a]) == lane && Vector_Op(function.flags[a]) == .Multiply &&
+						uses[a] == 1 && function.blocks[a] == blk
+					b_mul := b < vcount && function.ops[b] == .Vector_Value && function.types[b] == kind &&
+						Ir_Type(function.operand_c[b]) == lane && Vector_Op(function.flags[b]) == .Multiply &&
+						uses[b] == 1 && function.blocks[b] == blk
+					if vop == .Add {
+						if b_mul {
+							function.ops[v] = .Fma
+							function.operand_a[v] = ir_operand(function, function.operand_a[b])
+							function.operand_b[v] = ir_operand(function, function.operand_b[b])
+							function.operand_c[v] = a
+							function.flags[v] = FMA_ADD
+							function.constants[v] = i64(lane)
+							uses[b] = 0
+							changed = true
+						} else if a_mul {
+							function.ops[v] = .Fma
+							function.operand_a[v] = ir_operand(function, function.operand_a[a])
+							function.operand_b[v] = ir_operand(function, function.operand_b[a])
+							function.operand_c[v] = b
+							function.flags[v] = FMA_ADD
+							function.constants[v] = i64(lane)
+							uses[a] = 0
+							changed = true
+						}
+					} else {
+						if a_mul {
+							function.ops[v] = .Fma
+							function.operand_a[v] = ir_operand(function, function.operand_a[a])
+							function.operand_b[v] = ir_operand(function, function.operand_b[a])
+							function.operand_c[v] = b
+							function.flags[v] = FMA_SUB
+							function.constants[v] = i64(lane)
+							uses[a] = 0
+							changed = true
+						} else if b_mul {
+							function.ops[v] = .Fma
+							function.operand_a[v] = ir_operand(function, function.operand_a[b])
+							function.operand_b[v] = ir_operand(function, function.operand_b[b])
+							function.operand_c[v] = a
+							function.flags[v] = FNMA_ADD
+							function.constants[v] = i64(lane)
+							uses[b] = 0
+							changed = true
+						}
+					}
+				}
+			} else if op == .Bit_And && (kind == .Integer_64 || kind == .Unsigned_32) {
+				a := ir_operand(function, function.operand_a[v])
+				b := ir_operand(function, function.operand_b[v])
+				if a < vcount && function.ops[a] == .Bit_Not && function.types[a] == kind && uses[a] == 1 && !ir_is_constant(function, b) {
+					function.ops[v] = .And_Not
+					function.operand_a[v] = ir_operand(function, function.operand_a[a])
+					function.operand_b[v] = b
+					function.operand_c[v] = NO_VALUE
+					function.flags[v] = 0
+					uses[a] = 0
+					changed = true
+				} else if b < vcount && function.ops[b] == .Bit_Not && function.types[b] == kind && uses[b] == 1 && !ir_is_constant(function, a) {
+					function.ops[v] = .And_Not
+					function.operand_a[v] = ir_operand(function, function.operand_a[b])
+					function.operand_b[v] = a
+					function.operand_c[v] = NO_VALUE
+					function.flags[v] = 0
+					uses[b] = 0
+					changed = true
+				}
+			}
+		}
+	}
+	return changed
+}
+
 // ============================================================================
 // 10. Top-Level Release Optimizer Pipeline
 // ============================================================================
 
-optimize_release :: proc(function: ^Ir_Function, program: ^checker.Program, no_simd: bool, inline_cache: []u8 = nil) {
+optimize_release :: proc(function: ^Ir_Function, program: ^checker.Program, no_simd: bool, inline_cache: []u8 = nil, cpu_x86_64_v3: bool = false) {
 	// Phase A: Pre-inlining SROA & scalar folding.
 	_ = sroa_promote(function)
 	_ = opt_fold_and_cfg(function, false)
@@ -4149,11 +4310,11 @@ optimize_release :: proc(function: ^Ir_Function, program: ^checker.Program, no_s
 		}
 	}
 
-	// Phase D: SSE2 loop auto-vectorization + f64 SLP pairing + scalar inner loop unrolling.
+	// Phase D: SSE2/AVX2 loop auto-vectorization + f64 SLP pairing + scalar inner loop unrolling.
 	ran_phase_d := false
 	if !no_simd {
 		if has_loops {
-			loops_vectorize(function)
+			loops_vectorize(function, cpu_x86_64_v3)
 			ran_phase_d = true
 		}
 		has_f64 := false
@@ -4182,6 +4343,12 @@ optimize_release :: proc(function: ^Ir_Function, program: ^checker.Program, no_s
 		}
 		if opt_fold_instructions(function) {
 			ir_resolve_operands(function)
+		}
+	}
+
+	if cpu_x86_64_v3 && !no_simd {
+		if opt_x86_64_v3_fuse(function) {
+			ran_phase_d = true
 		}
 	}
 
