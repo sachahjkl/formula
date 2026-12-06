@@ -35,7 +35,7 @@
     # `src/build.fm` -> `stage2_release == stage3_release` fixed point.
     formulaPackage = pkgs.stdenvNoCC.mkDerivation {
       pname = "formula";
-      version = "0.8.0";
+      version = "0.8.1";
       src = pkgs.lib.cleanSource ./.;
       nativeBuildInputs = [
         pkgs.llvmPackages_18.clang-unwrapped
