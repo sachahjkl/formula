@@ -33,7 +33,7 @@
     # `nix run github:sachahjkl/formula` discovers `std:*` automatically with
     # no environment variables. Bootstraps from `bootstrap/formula.c` through
     # `src/build.fm` -> `stage2_release == stage3_release` fixed point.
-    formulaPackage = pkgs.stdenvNoCC.mkDerivation {
+    formulaPackage = pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
       pname = "formula";
       version = "0.8.1";
       src = pkgs.lib.cleanSource ./.;
@@ -73,7 +73,7 @@
         runHook preInstallCheck
         unset FORMULA_ROOT
         cd "$TMPDIR"
-        test "$($out/bin/formula --version)" = "formula 0.8.0"
+        test "$($out/bin/formula --version)" = "formula ${finalAttrs.version}"
         cat > "$TMPDIR/nix_smoke.fm" <<'EOF'
         #module nix_smoke
 
@@ -101,7 +101,7 @@
         mainProgram = "formula";
         platforms = ["x86_64-linux"];
       };
-    };
+    });
 
     # The C hooks come with the first source of the compiler (ROADMAP.md).
     preCommitCheck = inputs.git-hooks.lib.${system}.run {
