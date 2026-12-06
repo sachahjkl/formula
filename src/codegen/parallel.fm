@@ -65,27 +65,32 @@ cg_release_ssa_arena :: proc(cg: ^Codegen) {
 	cg.ssa_arena_ready = false
 }
 
-// Fast O(1) heuristic weight for LPT (Longest Processing Time first) scheduling:
-// counts top-level statements + locals + span of AST nodes in the procedure body.
+// Fast O(1) exact AST-size weight for LPT (Longest Processing Time first) scheduling:
+// `parse_block` allocates `decl.c` before parsing the body and `Decl_Proc` allocates
+// `sym.decl_node` right after, so `sym.decl_node - decl.c` is the exact body node count.
 estimate_proc_work :: proc(p: ^checker.Program, sym_id: u32) -> u32 {
 	sym := p.symbols[sym_id]
 	f := &p.files[sym.file_index]
 	decl := f.ast.nodes[sym.decl_node]
 	weight := sym.local_count * 4
 	if decl.c != parser.NO_NODE && int(decl.c) < len(f.ast.nodes) {
-		body := f.ast.nodes[decl.c]
-		if body.kind == .Stmt_Block {
-			s := body.a
-			last_s := decl.c
-			stmt_count := u32(0)
-			for s != parser.NO_NODE && stmt_count < 4096 {
-				if s > last_s do last_s = s
-				stmt_count += 1
-				s = f.ast.nodes[s].next
-			}
-			weight += stmt_count * 8
-			if last_s > sym.decl_node {
-				weight += last_s - sym.decl_node
+		if sym.decl_node > decl.c {
+			weight += sym.decl_node - decl.c
+		} else {
+			body := f.ast.nodes[decl.c]
+			if body.kind == .Stmt_Block {
+				s := body.a
+				last_s := decl.c
+				stmt_count := u32(0)
+				for s != parser.NO_NODE && stmt_count < 4096 {
+					if s > last_s do last_s = s
+					stmt_count += 1
+					s = f.ast.nodes[s].next
+				}
+				weight += stmt_count * 8
+				if last_s > decl.c {
+					weight += last_s - decl.c
+				}
 			}
 		}
 	}
@@ -182,6 +187,7 @@ codegen_worker_init :: proc(w: ^Codegen_Worker_State) -> bool {
 	}
 
 	compact_slice: []u32
+	ssa_ic_slice: []u8
 	if main_cg.release {
 		br_bytes, ok8 := memory.arena_allocate_bytes_uninitialized(a, 32768 * size_of(Proc_Branch), align_of(Proc_Branch))
 		cm_bytes, ok9 := memory.arena_allocate_bytes_uninitialized(a, 262144 * size_of(u32), align_of(u32))
@@ -193,6 +199,14 @@ codegen_worker_init :: proc(w: ^Codegen_Worker_State) -> bool {
 		code_buf.track_branches = true
 		code_buf.branches = ([^]Proc_Branch)(raw_data(br_bytes))[:32768]
 		compact_slice = ([^]u32)(raw_data(cm_bytes))[:262144]
+		if !main_cg.no_simd {
+			if sic_bytes, ok_sic := memory.arena_allocate_bytes(a, int(program.symbol_count + 1), 1); ok_sic {
+				ssa_ic_slice = sic_bytes[:program.symbol_count + 1]
+				if len(main_cg.ssa_inline_cache) >= int(program.symbol_count + 1) {
+					_ = memory.bytes_copy(ssa_ic_slice, main_cg.ssa_inline_cache[:program.symbol_count + 1])
+				}
+			}
+		}
 	}
 	code_buf.no_simd = main_cg.no_simd
 
@@ -228,6 +242,11 @@ codegen_worker_init :: proc(w: ^Codegen_Worker_State) -> bool {
 		rtti_table_count    = main_cg.rtti_table_count,
 		defer_rodata        = true,
 		rodata_ops          = ([^]Rodata_Op)(raw_data(ro_bytes))[:1024],
+		line_offsets_data   = main_cg.line_offsets_data,
+		file_line_start     = main_cg.file_line_start,
+		file_line_count     = main_cg.file_line_count,
+		file_lines_ready    = main_cg.file_lines_ready,
+		ssa_inline_cache    = ssa_ic_slice,
 	}
 	if len(w.ssa_slab) > 0 {
 		wcg.ssa_arena = memory.arena_make_zeroed(w.ssa_slab)
@@ -280,6 +299,7 @@ codegen_worker_run :: proc(w: ^Codegen_Worker_State) {
 			wcg.patch_count = first_patch
 			wcg.rodata_op_count = first_ro
 			wcg.ssa_proc_count = ssa_before
+			wcg.bounds_stub_count = 0
 			wcg.failed = false
 			task.fallback_serial = true
 			continue
@@ -298,7 +318,10 @@ codegen_worker_run :: proc(w: ^Codegen_Worker_State) {
 
 codegen_worker_entry :: proc "contextless" (raw: rawptr) {
 	push_context() {
-		codegen_worker_run((^Codegen_Worker_State)(raw))
+		w := (^Codegen_Worker_State)(raw)
+		if codegen_worker_init(w) {
+			codegen_worker_run(w)
+		}
 	}
 }
 
@@ -324,6 +347,8 @@ replay_rodata_op :: proc(cg: ^Codegen, op: Rodata_Op) -> u32 {
 		return rodata_emit_ct_value_aligned(cg, op.tid, op.cv)
 	case .Enum_Table:
 		return rodata_emit_enum_table(cg, op.tid)
+	case .File_Path:
+		return cg_rodata_file_path(cg, op.tid)
 	}
 	return 0
 }
@@ -342,6 +367,7 @@ emit_all_procedures :: proc(
 	include_foreign_in_proc_syms: bool = false,
 ) -> bool {
 	defer cg_release_ssa_arena(cg)
+	cg_init_line_tables(cg)
 	program := cg.program
 	max_workers := int(program.thread_count)
 	if max_workers > int(checker.MAX_COMPILER_THREADS) do max_workers = int(checker.MAX_COMPILER_THREADS)
@@ -454,29 +480,41 @@ emit_all_procedures :: proc(
 	next_idx: Atomic(u32)
 	next_idx.store(0, .Release)
 
-	inited_count := 0
-	for wi in 0 ..< active_workers {
-		workers[wi] = Codegen_Worker_State{
-			main_cg    = cg,
-			tasks      = tasks,
-			dispatch   = dispatch,
-			next_index = &next_idx,
-			worker_id  = u32(wi),
-			max_nodes  = max_nodes,
-		}
-		if codegen_worker_init(&workers[wi]) {
-			inited_count += 1
-		} else {
-			break
+	// Pre-populate static SSA inline rejections once on `cg` so every worker starts warm.
+	if cg.release && !cg.no_simd && len(cg.ssa_inline_cache) == 0 && program.symbol_count > 0 {
+		if sic_raw, sic_ok := memory.arena_allocate_bytes(cg.arena, int(program.symbol_count + 1), 1); sic_ok {
+			sic := sic_raw[:program.symbol_count + 1]
+			for sid := u32(1); sid < program.symbol_count; sid += 1 {
+				cs := &program.symbols[sid]
+				if cs.kind != .Proc || !cs.checked || cs.is_foreign || cs.is_polymorphic || cs.is_asm || cs.is_expand || cs.is_init || cs.has_push_context {
+					sic[sid] = 1
+					continue
+				}
+				cdecl := program.files[cs.file_index].ast.nodes[cs.decl_node]
+				if cdecl.c == parser.NO_NODE || (cdecl.flags & 0x2000000) != 0 {
+					sic[sid] = 1
+				}
+			}
+			cg.ssa_inline_cache = sic
 		}
 	}
+
+	workers[0] = Codegen_Worker_State{
+		main_cg    = cg,
+		tasks      = tasks,
+		dispatch   = dispatch,
+		next_index = &next_idx,
+		worker_id  = 0,
+		max_nodes  = max_nodes,
+	}
+	worker0_ok := codegen_worker_init(&workers[0])
 	defer {
-		for wi in 0 ..< inited_count {
+		for wi in 0 ..< active_workers {
 			codegen_worker_free(&workers[wi])
 		}
 	}
 
-	if inited_count < 2 {
+	if !worker0_ok {
 		// Fall back cleanly to serial execution if OS memory allocation failed.
 		for sid := u32(1); sid < program.symbol_count; sid += 1 {
 			s := &program.symbols[sid]
@@ -505,10 +543,19 @@ emit_all_procedures :: proc(
 		return true
 	}
 
-	// Launch `inited_count - 1` worker threads and participate on the main thread as worker 0.
+	// Launch `active_workers - 1` worker threads (each initializes its own arena in parallel)
+	// and participate on the main thread as worker 0.
 	handles: [checker.MAX_COMPILER_THREADS]threads.Thread
 	spawned := 0
-	for wi in 1 ..< inited_count {
+	for wi in 1 ..< active_workers {
+		workers[wi] = Codegen_Worker_State{
+			main_cg    = cg,
+			tasks      = tasks,
+			dispatch   = dispatch,
+			next_index = &next_idx,
+			worker_id  = u32(wi),
+			max_nodes  = max_nodes,
+		}
 		th, tok := threads.thread_spawn(codegen_worker_entry, rawptr(&workers[wi]))
 		if tok {
 			handles[spawned] = th

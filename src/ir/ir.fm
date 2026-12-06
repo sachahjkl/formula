@@ -777,3 +777,184 @@ ir_access_apart :: proc(function: ^Ir_Function, first: Ir_Access, second: Ir_Acc
 	}
 	return false
 }
+
+// Compacts dead `.Nop`/unreferenced values and dead empty blocks in-place so downstream
+// register allocation (`x64_allocate`) operates on dense `value_count` and `block_count` bitsets.
+ir_compact :: proc(function: ^Ir_Function) #no_bounds_check {
+	old_v := function.value_count
+	old_b := function.block_count
+	if old_v < 128 && old_b < 16 do return
+
+	mark := memory.arena_mark(function.arena)
+	defer memory.arena_reset(function.arena, mark)
+
+	raw_vmap, ok1 := memory.arena_allocate_bytes_uninitialized(function.arena, int(old_v) * 4, 4)
+	raw_bmap, ok2 := memory.arena_allocate_bytes_uninitialized(function.arena, int(old_b) * 4, 4)
+	raw_vlive, ok3 := memory.arena_allocate_bytes(function.arena, int(old_v), 1)
+	raw_blive, ok4 := memory.arena_allocate_bytes(function.arena, int(old_b), 1)
+	if !ok1 || !ok2 || !ok3 || !ok4 do return
+	vmap := ([^]u32)(raw_data(raw_vmap))
+	bmap := ([^]u32)(raw_data(raw_bmap))
+	vlive := raw_data(raw_vlive)
+	blive := raw_data(raw_blive)
+
+	// Mark live blocks (block 0 and all non-empty blocks) and live values (instructions + operands).
+	blive[0] = 1
+	if function.return_slot != NO_VALUE && function.return_slot < old_v {
+		vlive[function.return_slot] = 1
+	}
+	for b in u32(0) ..< old_b {
+		list := &function.block_instructions[b]
+		if list.count == 0 do continue
+		blive[b] = 1
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			if v >= old_v || function.ops[v] == .Nop do continue
+			vlive[v] = 1
+			info := ir_op_info(function.ops[v])
+			if info.field_a == .Value && function.operand_a[v] != NO_VALUE {
+				u := ir_resolve(function, function.operand_a[v])
+				function.operand_a[v] = u
+				if u < old_v do vlive[u] = 1
+			} else if info.field_a == .Block && function.operand_a[v] < old_b {
+				blive[function.operand_a[v]] = 1
+			}
+			if info.field_b == .Value && function.operand_b[v] != NO_VALUE {
+				u := ir_resolve(function, function.operand_b[v])
+				function.operand_b[v] = u
+				if u < old_v do vlive[u] = 1
+			} else if info.field_b == .Block && function.operand_b[v] < old_b {
+				blive[function.operand_b[v]] = 1
+			}
+			if info.field_c == .Value && function.operand_c[v] != NO_VALUE {
+				u := ir_resolve(function, function.operand_c[v])
+				function.operand_c[v] = u
+				if u < old_v do vlive[u] = 1
+			} else if info.field_c == .Block && function.operand_c[v] < old_b {
+				blive[function.operand_c[v]] = 1
+			} else if info.field_c == .List && function.operand_c[v] != NO_VALUE {
+				lat := function.operand_c[v]
+				llen := function.extra.items[lat]
+				for li in u32(0) ..< llen {
+					raw := function.extra.items[lat + 1 + li]
+					if raw != NO_VALUE {
+						u := ir_resolve(function, raw)
+						function.extra.items[lat + 1 + li] = u
+						if u < old_v do vlive[u] = 1
+					}
+				}
+			} else if info.field_c == .Block_List && function.operand_c[v] != NO_VALUE {
+				lat := function.operand_c[v]
+				llen := function.extra.items[lat]
+				for li in u32(0) ..< llen {
+					tb := function.extra.items[lat + 1 + li]
+					if tb < old_b do blive[tb] = 1
+				}
+			}
+		}
+	}
+
+	new_v := u32(0)
+	for v in u32(0) ..< old_v {
+		if vlive[v] != 0 {
+			vmap[v] = new_v
+			new_v += 1
+		} else {
+			vmap[v] = NO_VALUE
+		}
+	}
+	new_b := u32(0)
+	for b in u32(0) ..< old_b {
+		if blive[b] != 0 {
+			bmap[b] = new_b
+			new_b += 1
+		} else {
+			bmap[b] = NO_VALUE
+		}
+	}
+
+	// Skip compaction if both value and block tables are already >= 75% dense.
+	if new_v * 4 >= old_v * 3 && new_b * 4 >= old_b * 3 do return
+
+	// Compact value arrays monotonically in-place (nv <= v always holds; operands were resolved above).
+	for v in u32(0) ..< old_v {
+		nv := vmap[v]
+		if nv == NO_VALUE do continue
+		op := function.ops[v]
+		info := ir_op_info(op)
+		a := function.operand_a[v]
+		b := function.operand_b[v]
+		c := function.operand_c[v]
+		if info.field_a == .Value && a != NO_VALUE {
+			a = vmap[a] if a < old_v else NO_VALUE
+		} else if info.field_a == .Block && a < old_b {
+			a = bmap[a]
+		}
+		if info.field_b == .Value && b != NO_VALUE {
+			b = vmap[b] if b < old_v else NO_VALUE
+		} else if info.field_b == .Block && b < old_b {
+			b = bmap[b]
+		}
+		if info.field_c == .Value && c != NO_VALUE {
+			c = vmap[c] if c < old_v else NO_VALUE
+		} else if info.field_c == .Block && c < old_b {
+			c = bmap[c]
+		} else if info.field_c == .List && c != NO_VALUE {
+			llen := function.extra.items[c]
+			for li in u32(0) ..< llen {
+				u := function.extra.items[c + 1 + li]
+				if u != NO_VALUE {
+					function.extra.items[c + 1 + li] = vmap[u] if u < old_v else NO_VALUE
+				}
+			}
+		} else if info.field_c == .Block_List && c != NO_VALUE {
+			llen := function.extra.items[c]
+			for li in u32(0) ..< llen {
+				tb := function.extra.items[c + 1 + li]
+				if tb < old_b do function.extra.items[c + 1 + li] = bmap[tb]
+			}
+		}
+		blk := function.blocks[v]
+		if blk < old_b do blk = bmap[blk]
+		function.ops[nv] = op
+		function.types[nv] = function.types[v]
+		function.flags[nv] = function.flags[v]
+		function.operand_a[nv] = a
+		function.operand_b[nv] = b
+		function.operand_c[nv] = c
+		function.constants[nv] = function.constants[v]
+		function.blocks[nv] = blk
+		function.replacements[nv] = NO_VALUE
+	}
+
+	// Compact block lists monotonically in-place (nb <= b always holds).
+	for b in u32(0) ..< old_b {
+		nb := bmap[b]
+		if nb == NO_VALUE do continue
+		list := function.block_instructions[b]
+		kept := u32(0)
+		for k in u32(0) ..< list.count {
+			ov := list.items[k]
+			if ov < old_v && vmap[ov] != NO_VALUE {
+				list.items[kept] = vmap[ov]
+				kept += 1
+			}
+		}
+		list.count = kept
+		preds := function.block_predecessors[b]
+		for pi in u32(0) ..< preds.count {
+			op := preds.items[pi]
+			if op < old_b && bmap[op] != NO_VALUE {
+				preds.items[pi] = bmap[op]
+			}
+		}
+		function.block_instructions[nb] = list
+		function.block_predecessors[nb] = preds
+	}
+
+	if function.return_slot != NO_VALUE && function.return_slot < old_v {
+		function.return_slot = vmap[function.return_slot]
+	}
+	function.value_count = new_v
+	function.block_count = new_b
+}

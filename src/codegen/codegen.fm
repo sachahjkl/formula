@@ -5,6 +5,7 @@
 // literal, and constant array into `.text`, `.rodata`, and `.data`, patches
 // all internal relocations, and emits a standalone static Linux ELF64 binary.
 
+#import "base:intrinsics"
 #import "std:memory"
 #import "std:lang/lexer"
 #import "std:lang/parser"
@@ -99,6 +100,16 @@ Rodata_Op_Kind :: enum u8 {
 	Float_Bits = 1,
 	Ct_Value   = 2,
 	Enum_Table = 3,
+	File_Path  = 4,
+}
+
+Cold_Bounds_Stub :: struct {
+	j_patch_off: u32,
+	file_index:  u32,
+	tok:         u32,
+	idx_reg:     u8,
+	len_reg:     u8,
+	is_slice:    bool,
 }
 
 Rodata_Op :: struct {
@@ -195,6 +206,21 @@ Codegen :: struct {
 	defer_rodata:      bool,
 	rodata_ops:        []Rodata_Op,
 	rodata_op_count:   u32,
+	// Precomputed SWAR per-file newline offset tables (shared read-only across parallel workers).
+	line_offsets_data: []u32,
+	file_line_start:   []u32,
+	file_line_count:   []u32,
+	file_lines_ready:  bool,
+	// Cached `.rodata` string offsets for file paths (indexed by file_index; 0xFFFFFFFF = uncached).
+	file_path_ro_off:  []u32,
+	// Per-procedure cached `.rodata` offsets (reset on every `emit_procedure`).
+	proc_file_ro_off:  u32,
+	proc_name_ro_off:  u32,
+	// Per-procedure out-of-line cold bounds-check stubs (flushed right after epilogue `ret`).
+	bounds_stubs:      []Cold_Bounds_Stub,
+	bounds_stub_count: u32,
+	// Per-worker SSA inlining eligibility cache (0 = unknown, 2 = ineligible).
+	ssa_inline_cache:  []u8,
 	failed:            bool,
 }
 
@@ -3067,7 +3093,7 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 	if n.kind == .Expr_Directive {
 		dname := checker.node_tok_text(p, cg.file_index, n.token)
 		if dname == "#line" {
-			loc := lexer.location_of(f.ast.source, int(f.ast.tokens[n.token].start))
+			loc := cg_location_of(cg, cg.file_index, int(f.ast.tokens[n.token].start))
 			emit_mov_ri64(&cg.code, REG_RAX, u64(loc.line))
 			return
 		}
@@ -7194,19 +7220,202 @@ emit_expr_to_type :: proc(cg: ^Codegen, node: u32, dst_reg: u8, dst_type: u32) {
 	emit_expr_into(cg, node, dst_reg)
 }
 
+// Builds flat SWAR-scanned per-file line-start offset tables once per program
+// so `cg_location_of` runs in O(log L) instead of O(file_len), and initializes
+// the per-file `.rodata` path cache. Shared read-only across parallel workers.
+cg_init_line_tables :: proc(cg: ^Codegen) #no_bounds_check {
+	if cg.file_lines_ready do return
+	p := cg.program
+	fc := int(p.file_count)
+	if fc <= 0 {
+		cg.file_lines_ready = true
+		return
+	}
+	raw_start, ok1 := memory.arena_allocate_bytes_uninitialized(cg.arena, fc * size_of(u32), align_of(u32))
+	raw_count, ok2 := memory.arena_allocate_bytes_uninitialized(cg.arena, fc * size_of(u32), align_of(u32))
+	if !ok1 || !ok2 do return
+	starts := ([^]u32)(raw_data(raw_start))[:fc]
+	counts := ([^]u32)(raw_data(raw_count))[:fc]
+
+	if !cg.defer_rodata && len(cg.file_path_ro_off) < fc {
+		raw_ro, ok_ro := memory.arena_allocate_bytes_uninitialized(cg.arena, fc * size_of(u32), align_of(u32))
+		if ok_ro {
+			ro_slice := ([^]u32)(raw_data(raw_ro))[:fc]
+			for i in 0 ..< fc do ro_slice[i] = 0xFFFFFFFF
+			cg.file_path_ro_off = ro_slice
+		}
+	}
+
+	total_bytes := 0
+	for fi in 0 ..< fc {
+		total_bytes += len(p.files[fi].ast.source)
+	}
+	cap := total_bytes / 16 + fc + 256
+	raw_off, ok3 := memory.arena_allocate_bytes_uninitialized(cg.arena, cap * size_of(u32), align_of(u32))
+	if !ok3 do return
+	offs := ([^]u32)(raw_data(raw_off))[:cap]
+	used := u32(0)
+
+	SWAR_LF    :: u64(0x0A0A_0A0A_0A0A_0A0A)
+	SWAR_HIGHS :: u64(0x8080_8080_8080_8080)
+
+	for fi in 0 ..< fc {
+		starts[fi] = used
+		if int(used) >= cap {
+			new_cap := cap * 2
+			raw_new, okn := memory.arena_allocate_bytes_uninitialized(cg.arena, new_cap * size_of(u32), align_of(u32))
+			if !okn do return
+			next := ([^]u32)(raw_data(raw_new))[:new_cap]
+			_ = memory.bytes_copy(raw_new[:int(used) * 4], ([^]u8)(raw_data(offs))[:int(used) * 4])
+			offs = next
+			cap = new_cap
+		}
+		offs[used] = 0
+		used += 1
+
+		bytes := transmute([]u8)p.files[fi].ast.source
+		n := len(bytes)
+		i := 0
+		for i + 8 <= n {
+			w := intrinsics.unaligned_load((^u64)(&bytes[i]))
+			x := w ~ SWAR_LF
+			low := (x &~ SWAR_HIGHS) + ~SWAR_HIGHS
+			m := ~(low | x | ~SWAR_HIGHS)
+			for m != 0 {
+				tz := int(intrinsics.count_trailing_zeros(m) >> 3)
+				if int(used) >= cap {
+					new_cap := cap * 2
+					raw_new, okn := memory.arena_allocate_bytes_uninitialized(cg.arena, new_cap * size_of(u32), align_of(u32))
+					if !okn do return
+					next := ([^]u32)(raw_data(raw_new))[:new_cap]
+					_ = memory.bytes_copy(raw_new[:int(used) * 4], ([^]u8)(raw_data(offs))[:int(used) * 4])
+					offs = next
+					cap = new_cap
+				}
+				offs[used] = u32(i + tz + 1)
+				used += 1
+				m &= m - 1
+			}
+			i += 8
+		}
+		for i < n {
+			if bytes[i] == '\n' {
+				if int(used) >= cap {
+					new_cap := cap * 2
+					raw_new, okn := memory.arena_allocate_bytes_uninitialized(cg.arena, new_cap * size_of(u32), align_of(u32))
+					if !okn do return
+					next := ([^]u32)(raw_data(raw_new))[:new_cap]
+					_ = memory.bytes_copy(raw_new[:int(used) * 4], ([^]u8)(raw_data(offs))[:int(used) * 4])
+					offs = next
+					cap = new_cap
+				}
+				offs[used] = u32(i + 1)
+				used += 1
+			}
+			i += 1
+		}
+		counts[fi] = used - starts[fi]
+	}
+
+	cg.line_offsets_data = offs[:used]
+	cg.file_line_start = starts
+	cg.file_line_count = counts
+	cg.file_lines_ready = true
+}
+
+// O(log L) exact equivalent of `lexer.location_of` backed by `cg.line_offsets_data`.
+cg_location_of :: proc(cg: ^Codegen, loc_file: u32, byte_offset: int) -> lexer.Source_Location #no_bounds_check {
+	if !cg.file_lines_ready && !cg.defer_rodata {
+		cg_init_line_tables(cg)
+	}
+	lf := &cg.program.files[loc_file]
+	if !cg.file_lines_ready || int(loc_file) >= len(cg.file_line_start) {
+		return lexer.location_of(lf.ast.source, byte_offset)
+	}
+	start := cg.file_line_start[loc_file]
+	count := cg.file_line_count[loc_file]
+	if count == 0 {
+		return lexer.location_of(lf.ast.source, byte_offset)
+	}
+	limit := byte_offset
+	src_len := len(lf.ast.source)
+	if limit < 0 do limit = 0
+	if limit > src_len do limit = src_len
+	lo := u32(0)
+	hi := count
+	target := u32(limit)
+	base := cg.line_offsets_data[start : start + count]
+	for lo + 1 < hi {
+		mid := lo + ((hi - lo) >> 1)
+		if base[mid] <= target {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return lexer.Source_Location{line = int(lo) + 1, column = limit - int(base[lo]) + 1}
+}
+
+// Returns the deduplicated `.rodata` offset for `program.files[loc_file].path`, cached per file.
+cg_rodata_file_path :: proc(cg: ^Codegen, loc_file: u32) -> u32 {
+	if cg.defer_rodata {
+		return add_rodata_op(cg, Rodata_Op{kind = .File_Path, tid = loc_file})
+	}
+	if int(loc_file) < len(cg.file_path_ro_off) {
+		cached := cg.file_path_ro_off[loc_file]
+		if cached != 0xFFFFFFFF do return cached
+		off := rodata_add_string(cg, cg.program.files[loc_file].path)
+		cg.file_path_ro_off[loc_file] = off
+		return off
+	}
+	return rodata_add_string(cg, cg.program.files[loc_file].path)
+}
+
 // Emits `Source_Place{file, line, column, procedure}` (40B) for `(loc_file, loc_tok)` into `[dst_reg]`.
 emit_source_place :: proc(cg: ^Codegen, loc_file: u32, loc_tok: u32, dst_reg: u8) {
 	p := cg.program
 	lf := &p.files[loc_file]
 	tok := loc_tok if loc_tok < u32(len(lf.ast.tokens)) else u32(0)
 	offset := int(lf.ast.tokens[tok].start) if len(lf.ast.tokens) > 0 else 0
-	loc := lexer.location_of(lf.ast.source, offset)
-	file_ro := rodata_add_string(cg, lf.path)
+	loc := cg_location_of(cg, loc_file, offset)
+	file_ro: u32
+	if cg.proc_symbol > 0 && loc_file == p.symbols[cg.proc_symbol].file_index {
+		if cg.proc_file_ro_off == 0xFFFFFFFF {
+			cg.proc_file_ro_off = cg_rodata_file_path(cg, loc_file)
+		}
+		file_ro = cg.proc_file_ro_off
+	} else {
+		file_ro = cg_rodata_file_path(cg, loc_file)
+	}
 	proc_s := p.symbols[cg.proc_symbol].name if cg.proc_symbol > 0 else ""
-	proc_ro := rodata_add_string(cg, proc_s)
+	proc_ro: u32
+	if cg.proc_symbol > 0 {
+		if cg.proc_name_ro_off == 0xFFFFFFFF {
+			cg.proc_name_ro_off = rodata_add_string(cg, proc_s)
+		}
+		proc_ro = cg.proc_name_ro_off
+	} else {
+		proc_ro = rodata_add_string(cg, proc_s)
+	}
+	place_sz := p.types[p.place_type].size
+	if place_sz == 40 && dst_reg != REG_RAX {
+		emit_addr_patchable(cg, REG_RAX, .Rodata_64, file_ro)
+		emit_store_mem(&cg.code, dst_reg, 0, REG_RAX, 8)
+		emit_mov_ri64(&cg.code, REG_RAX, u64(len(lf.path)))
+		emit_store_mem(&cg.code, dst_reg, 8, REG_RAX, 8)
+		emit_mov_ri64(&cg.code, REG_RAX, u64(loc.line))
+		emit_store_mem(&cg.code, dst_reg, 16, REG_RAX, 4)
+		emit_mov_ri64(&cg.code, REG_RAX, u64(loc.column))
+		emit_store_mem(&cg.code, dst_reg, 20, REG_RAX, 4)
+		emit_addr_patchable(cg, REG_RAX, .Rodata_64, proc_ro)
+		emit_store_mem(&cg.code, dst_reg, 24, REG_RAX, 8)
+		emit_mov_ri64(&cg.code, REG_RAX, u64(len(proc_s)))
+		emit_store_mem(&cg.code, dst_reg, 32, REG_RAX, 8)
+		return
+	}
 	cg_push(cg, dst_reg)
 	emit_mov_rr(&cg.code, REG_RDI, dst_reg)
-	emit_zero_bytes_const(&cg.code, p.types[p.place_type].size)
+	emit_zero_bytes_const(&cg.code, place_sz)
 	emit_load_mem(&cg.code, REG_RDI, REG_RSP, 0, 8, false)
 	emit_addr_patchable(cg, REG_RAX, .Rodata_64, file_ro)
 	emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
@@ -9863,43 +10072,109 @@ emit_branch_cond :: proc(cg: ^Codegen, node: u32, jump_on_true: bool) -> u32 {
 	return emit_jcc(&cg.code, CC_NE if jump_on_true else CC_E)
 }
 
-// Emits an unsigned bounds check (`idx < limit`); on failure, invokes `bounds_failed` (in `.Formula` procs) and traps.
+cg_push_bounds_stub :: proc(cg: ^Codegen, stub: Cold_Bounds_Stub) {
+	c := int(cg.bounds_stub_count)
+	if c >= len(cg.bounds_stubs) {
+		new_cap := 64 if len(cg.bounds_stubs) == 0 else len(cg.bounds_stubs) * 2
+		raw, ok := memory.arena_allocate_bytes_uninitialized(cg.arena, new_cap * size_of(Cold_Bounds_Stub), align_of(Cold_Bounds_Stub))
+		if !ok {
+			cg.failed = true
+			return
+		}
+		next := ([^]Cold_Bounds_Stub)(raw_data(raw))[:new_cap]
+		for i in 0 ..< c {
+			next[i] = cg.bounds_stubs[i]
+		}
+		cg.bounds_stubs = next
+	}
+	cg.bounds_stubs[c] = stub
+	cg.bounds_stub_count += 1
+}
+
+emit_bounds_failure_body :: proc(cg: ^Codegen, loc_file: u32, tok: u32, idx_reg: u8, len_reg: u8, is_slice: bool, callee_abi: ^Abi_Descriptor) {
+	// Align rsp to 16 bytes (trap path never returns), save idx/limit before emit_source_place clobbers scratch regs.
+	emit_u8(&cg.code, 0x48)
+	emit_u8(&cg.code, 0x83)
+	emit_u8(&cg.code, 0xE4)
+	emit_u8(&cg.code, 0xF0) // and rsp, -16
+	emit_sub_ri32(&cg.code, REG_RSP, 96)
+	emit_store_mem(&cg.code, REG_RSP, 0, idx_reg, 8)
+	emit_store_mem(&cg.code, REG_RSP, 8, len_reg, 8)
+	emit_lea_mem(&cg.code, REG_RDI, REG_RSP, 48)
+	emit_source_place(cg, loc_file, tok, REG_RDI)
+	if callee_abi.integer_argument_count >= 4 {
+		arg0 := abi_integer_argument_register(callee_abi, 0)
+		arg1 := abi_integer_argument_register(callee_abi, 1)
+		arg2 := abi_integer_argument_register(callee_abi, 2)
+		arg3 := abi_integer_argument_register(callee_abi, 3)
+		emit_load_mem(&cg.code, arg0, REG_RSP, 0, 8, false)
+		emit_load_mem(&cg.code, arg1, REG_RSP, 8, 8, false)
+		emit_mov_ri64(&cg.code, arg2, 1 if is_slice else 0)
+		emit_lea_mem(&cg.code, arg3, REG_RSP, 48)
+	} else {
+		emit_mov_ri64(&cg.code, REG_RAX, 1 if is_slice else 0)
+		emit_store_mem(&cg.code, REG_RSP, 16, REG_RAX, 8)
+		emit_lea_mem(&cg.code, REG_RAX, REG_RSP, 48)
+		emit_store_mem(&cg.code, REG_RSP, 24, REG_RAX, 8)
+	}
+	at := emit_call_rel32(&cg.code)
+	add_patch(cg, .Call_Rel32, at, cg.program.bounds_failed_symbol)
+	emit_ud2(&cg.code)
+}
+
+// Flushes out-of-line cold bounds-check failure stubs right after the procedure epilogue `ret`.
+flush_bounds_stubs :: proc(cg: ^Codegen) {
+	count := cg.bounds_stub_count
+	if count == 0 do return
+	p := cg.program
+	cur_pt := p.types[p.symbols[cg.proc_symbol].type_id] if cg.proc_symbol > 0 else checker.Type_Info{}
+	call_handler := cur_pt.calling_convention == .Formula && p.bounds_failed_symbol > 0
+	if !call_handler {
+		buf_reset_peephole(&cg.code)
+		trap_off := cg.code.length
+		emit_ud2(&cg.code)
+		for i in u32(0) ..< count {
+			patch_rel32(&cg.code, cg.bounds_stubs[i].j_patch_off, trap_off)
+		}
+		cg.bounds_stub_count = 0
+		return
+	}
+	callee_abi := abi_descriptor_for(.Formula, cg.target)
+	for i in u32(0) ..< count {
+		stub := cg.bounds_stubs[i]
+		buf_reset_peephole(&cg.code)
+		patch_rel32(&cg.code, stub.j_patch_off, cg.code.length)
+		emit_bounds_failure_body(cg, stub.file_index, stub.tok, stub.idx_reg, stub.len_reg, stub.is_slice, &callee_abi)
+	}
+	cg.bounds_stub_count = 0
+}
+
+// Emits an unsigned bounds check (`idx < limit`); fast path is 2 instructions (`cmp; jae cold_stub`),
+// keeping hot loops compact while out-of-line cold stubs invoke `bounds_failed` and trap.
 emit_bounds_check :: proc(cg: ^Codegen, tok: u32, idx_reg: u8, len_reg: u8, is_slice: bool) {
+	if !cg.in_global_init && cg.proc_symbol > 0 {
+		emit_alu_rr(&cg.code, 0x39, idx_reg, len_reg) // cmp idx_reg, len_reg
+		j_fail := emit_jcc(&cg.code, CC_AE)
+		cg_push_bounds_stub(cg, Cold_Bounds_Stub{
+			j_patch_off = j_fail,
+			file_index  = cg.file_index,
+			tok         = tok,
+			idx_reg     = idx_reg,
+			len_reg     = len_reg,
+			is_slice    = is_slice,
+		})
+		return
+	}
 	p := cg.program
 	emit_alu_rr(&cg.code, 0x39, idx_reg, len_reg) // cmp idx_reg, len_reg
 	j_ok := emit_jcc(&cg.code, CC_B)
 	cur_pt := p.types[p.symbols[cg.proc_symbol].type_id] if cg.proc_symbol > 0 else checker.Type_Info{}
 	if cur_pt.calling_convention == .Formula && p.bounds_failed_symbol > 0 {
-		// Align rsp to 16 bytes (trap path never returns), save idx/limit before emit_source_place clobbers scratch regs.
-		emit_u8(&cg.code, 0x48)
-		emit_u8(&cg.code, 0x83)
-		emit_u8(&cg.code, 0xE4)
-		emit_u8(&cg.code, 0xF0) // and rsp, -16
-		emit_sub_ri32(&cg.code, REG_RSP, 96)
-		emit_store_mem(&cg.code, REG_RSP, 0, idx_reg, 8)
-		emit_store_mem(&cg.code, REG_RSP, 8, len_reg, 8)
-		emit_lea_mem(&cg.code, REG_RDI, REG_RSP, 48)
-		emit_source_place(cg, cg.file_index, tok, REG_RDI)
 		callee_abi := abi_descriptor_for(.Formula, cg.target)
-		if callee_abi.integer_argument_count >= 4 {
-			arg0 := abi_integer_argument_register(&callee_abi, 0)
-			arg1 := abi_integer_argument_register(&callee_abi, 1)
-			arg2 := abi_integer_argument_register(&callee_abi, 2)
-			arg3 := abi_integer_argument_register(&callee_abi, 3)
-			emit_load_mem(&cg.code, arg0, REG_RSP, 0, 8, false)
-			emit_load_mem(&cg.code, arg1, REG_RSP, 8, 8, false)
-			emit_mov_ri64(&cg.code, arg2, 1 if is_slice else 0)
-			emit_lea_mem(&cg.code, arg3, REG_RSP, 48)
-		} else {
-			emit_mov_ri64(&cg.code, REG_RAX, 1 if is_slice else 0)
-			emit_store_mem(&cg.code, REG_RSP, 16, REG_RAX, 8)
-			emit_lea_mem(&cg.code, REG_RAX, REG_RSP, 48)
-			emit_store_mem(&cg.code, REG_RSP, 24, REG_RAX, 8)
-		}
-		at := emit_call_rel32(&cg.code)
-		add_patch(cg, .Call_Rel32, at, p.bounds_failed_symbol)
+		emit_bounds_failure_body(cg, cg.file_index, tok, idx_reg, len_reg, is_slice, &callee_abi)
+	} else {
+		emit_ud2(&cg.code)
 	}
-	emit_ud2(&cg.code)
 	patch_rel32(&cg.code, j_ok, cg.code.length)
 }
 
@@ -13377,6 +13652,9 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 	cg.defer_count = 0
 	cg.loop_depth = 0
 	cg.return_count = 0
+	cg.bounds_stub_count = 0
+	cg.proc_file_ro_off = 0xFFFFFFFF
+	cg.proc_name_ro_off = 0xFFFFFFFF
 	cg.code.branch_count = 0
 	cg.code.label_boundary = cg.code.length
 	buf_reset_peephole(&cg.code)
@@ -13434,6 +13712,7 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 		for i in 0 ..< cg.return_count {
 			patch_rel32(&cg.code, cg.return_patches[i], cg.code.length)
 		}
+		flush_bounds_stubs(cg)
 		sym.code_size = cg.code.length - sym.code_offset
 		return
 	}
@@ -14084,6 +14363,7 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 	case .Naked:
 	}
 
+	flush_bounds_stubs(cg)
 	if cg.release {
 		peephole_compact_proc(cg, proc_start, proc_first_patch)
 	}

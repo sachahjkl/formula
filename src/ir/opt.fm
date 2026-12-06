@@ -102,6 +102,12 @@ Sroa_Slot_Info :: struct {
 	fields:      [SROA_MAX_FIELDS]Sroa_Field,
 }
 
+Sroa_Phi :: struct {
+	blk: u32,
+	vi:  u32,
+	phi: u32,
+}
+
 // Checks if `value` is `slot` or nested `slot + const_disp`, returning `(slot_id, disp, ok)`.
 sroa_slot_addr :: proc(function: ^Ir_Function, value_in: u32) -> (slot: u32, disp: i64, ok: bool) #no_bounds_check {
 	v := ir_operand(function, value_in)
@@ -157,6 +163,7 @@ sroa_find_field :: proc(info: ^Sroa_Slot_Info, offset: i64) -> u32 #no_bounds_ch
 // Splits small 8-byte / 16-byte `Copy` instructions (such as slices and strings) into
 // explicit 8-byte Load/Store pairs so SROA and load-forwarding eliminate them completely.
 opt_split_small_copies :: proc(function: ^Ir_Function) #no_bounds_check {
+	split_any := false
 	for blk in u32(0) ..< function.block_count {
 		list := &function.block_instructions[blk]
 		for k := u32(0); k < list.count; {
@@ -184,6 +191,7 @@ opt_split_small_copies :: proc(function: ^Ir_Function) #no_bounds_check {
 					}
 					function.ops[v] = .Nop
 					function.replacements[v] = NO_VALUE
+					split_any = true
 					k = pos + 1
 					continue
 				}
@@ -191,34 +199,43 @@ opt_split_small_copies :: proc(function: ^Ir_Function) #no_bounds_check {
 			k += 1
 		}
 	}
-	ir_nops_remove(function)
+	if split_any do ir_nops_remove(function)
 }
 
 sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 	opt_split_small_copies(function)
-	arena := function.arena
 	vcount := function.value_count
 	if vcount == 0 do return false
 
-	// Collect all Slots.
-	slot_indices_raw, ok1 := memory.arena_allocate_bytes_uninitialized(arena, int(vcount) * 4, 4)
-	if !ok1 do return false
-	slot_map := ([^]u32)(raw_data(slot_indices_raw))
-	slot_ids: [128]u32
-	slot_infos: [128]Sroa_Slot_Info
+	// Fast O(N) check before touching any arena memory or Slot info tables.
 	slot_count := u32(0)
 	for v in u32(0) ..< vcount {
-		slot_map[v] = NO_VALUE
 		if function.ops[v] == .Slot && slot_count < 128 {
-			slot_map[v] = slot_count
-			slot_ids[slot_count] = v
-			slot_infos[slot_count] = Sroa_Slot_Info{eligible = true}
 			slot_count += 1
 		}
 	}
 	if slot_count == 0 do return false
 
+	arena := function.arena
+	slot_indices_raw, ok1 := memory.arena_allocate_bytes_uninitialized(arena, int(vcount) * 4, 4)
+	slot_infos_raw, ok_si := memory.arena_allocate_bytes(arena, int(slot_count) * size_of(Sroa_Slot_Info), align_of(Sroa_Slot_Info))
+	if !ok1 || !ok_si do return false
+	slot_map := ([^]u32)(raw_data(slot_indices_raw))
+	slot_infos := ([^]Sroa_Slot_Info)(raw_data(slot_infos_raw))
+	slot_ids: [128]u32
+	s_idx := u32(0)
+	for v in u32(0) ..< vcount {
+		slot_map[v] = NO_VALUE
+		if function.ops[v] == .Slot && s_idx < slot_count {
+			slot_map[v] = s_idx
+			slot_ids[s_idx] = v
+			slot_infos[s_idx].eligible = true
+			s_idx += 1
+		}
+	}
+
 	// Analyze every instruction's use of every slot.
+	ops_buf: [64]u32
 	for block in u32(0) ..< function.block_count {
 		for k := u32(0); k < function.block_instructions[block].count; k += 1 {
 			v := function.block_instructions[block].items[k]
@@ -270,7 +287,6 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 				if _, _, sok := sroa_slot_addr(function, v); sok do continue
 			}
 			// Any other instruction referencing a slot or slot+const disqualifies that slot!
-			ops_buf: [64]u32
 			op_n := ir_visit_value_operands(function, v, &ops_buf)
 			for i in u32(0) ..< op_n {
 				if s, _, sok := sroa_slot_addr(function, ops_buf[i]); sok && slot_map[s] != NO_VALUE {
@@ -308,8 +324,18 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 	}
 
 	var_types_raw, ok3 := memory.arena_allocate_bytes_uninitialized(arena, int(total_vars), 1)
-	if !ok3 do return false
+	var_single_raw, ok4 := memory.arena_allocate_bytes_uninitialized(arena, int(total_vars) * 4, 4)
+	var_flags_raw, ok5 := memory.arena_allocate_bytes(arena, int(total_vars) * 3, 1)
+	if !ok3 || !ok4 || !ok5 do return false
 	var_types := ([^]Ir_Type)(raw_data(var_types_raw))
+	var_single_block := ([^]u32)(raw_data(var_single_raw))
+	vf_ptr := raw_data(var_flags_raw)
+	var_written_non_entry := ([^]bool)(&vf_ptr[0])
+	var_needs_phi := ([^]bool)(&vf_ptr[total_vars])
+	var_is_local := ([^]bool)(&vf_ptr[total_vars * 2])
+	for vi in u32(0) ..< total_vars {
+		var_single_block[vi] = NO_VALUE
+	}
 	for si in u32(0) ..< slot_count {
 		if !slot_infos[si].eligible do continue
 		for fi in u32(0) ..< slot_infos[si].field_count {
@@ -317,27 +343,119 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 		}
 	}
 
-	// Place phis at the start of every multi-predecessor reachable block for every promoted var.
-	// Trivial phis will be immediately removed!
+	// Classify promoted fields: fields accessed in only one acyclic block or never written
+	// outside entry block 0 need zero Phis across the CFG (avoiding massive Phi bloat).
+	for r in u32(0) ..< cfg.reachable_count {
+		blk := cfg.order[r]
+		list := &function.block_instructions[blk]
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			op := function.ops[v]
+			if op == .Load {
+				if s, disp, sok := sroa_slot_addr(function, function.operand_a[v]); sok && s < vcount && slot_map[s] != NO_VALUE {
+					si := slot_map[s]
+					if slot_infos[si].eligible {
+						fi := sroa_find_field(&slot_infos[si], disp + function.constants[v])
+						if fi != NO_VALUE {
+							vi := field_base[si] + fi
+							if var_single_block[vi] == NO_VALUE do var_single_block[vi] = blk
+							else if var_single_block[vi] != blk do var_single_block[vi] = 0xFFFFFFFE
+						}
+					}
+				}
+			} else if op == .Store {
+				if s, disp, sok := sroa_slot_addr(function, function.operand_a[v]); sok && s < vcount && slot_map[s] != NO_VALUE {
+					si := slot_map[s]
+					if slot_infos[si].eligible {
+						fi := sroa_find_field(&slot_infos[si], disp + function.constants[v])
+						if fi != NO_VALUE {
+							vi := field_base[si] + fi
+							if var_single_block[vi] == NO_VALUE do var_single_block[vi] = blk
+							else if var_single_block[vi] != blk do var_single_block[vi] = 0xFFFFFFFE
+							if blk != 0 do var_written_non_entry[vi] = true
+						}
+					}
+				}
+			} else if op == .Zero {
+				if s, disp, sok := sroa_slot_addr(function, function.operand_a[v]); sok && s < vcount && slot_map[s] != NO_VALUE {
+					si := slot_map[s]
+					if slot_infos[si].eligible {
+						z_end := disp + i64(function.operand_c[v])
+						for fi in u32(0) ..< slot_infos[si].field_count {
+							foff := slot_infos[si].fields[fi].offset
+							if foff >= disp && foff < z_end {
+								vi := field_base[si] + fi
+								if var_single_block[vi] == NO_VALUE do var_single_block[vi] = blk
+								else if var_single_block[vi] != blk do var_single_block[vi] = 0xFFFFFFFE
+								if blk != 0 do var_written_non_entry[vi] = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	entry_has_no_preds := function.block_predecessors[0].count == 0
+	for vi in u32(0) ..< total_vars {
+		sb := var_single_block[vi]
+		is_loc := sb < blocks && cfg.block_cyclic[sb] == 0
+		var_is_local[vi] = is_loc
+		var_needs_phi[vi] = !is_loc && (var_written_non_entry[vi] || !entry_has_no_preds)
+	}
+
+	// Track only the Phis actually inserted by SROA so operand wiring & trivial-phi cleanup stay O(phis).
+	sroa_phi_cap := u32(64)
+	sroa_phi_raw, ok_sp := memory.arena_allocate_bytes_uninitialized(arena, int(sroa_phi_cap) * size_of(Sroa_Phi), align_of(Sroa_Phi))
+	if !ok_sp do return false
+	sroa_phis := ([^]Sroa_Phi)(raw_data(sroa_phi_raw))
+	sroa_phi_count := u32(0)
+
+	// Place phis at the start of every multi-predecessor reachable block ONLY for vars needing them.
 	for r in u32(0) ..< cfg.reachable_count {
 		blk := cfg.order[r]
 		preds := &function.block_predecessors[blk]
 		if preds.count >= 2 {
 			for vi in u32(0) ..< total_vars {
-				phi := ir_value_new(function, .Phi, var_types[vi], blk)
-				plist := ir_list_add(function, preds.count)
-				function.operand_c[phi] = plist
-				ir_insert_before(function, blk, 0, phi)
-				defs[blk * total_vars + vi] = phi
+				if var_needs_phi[vi] {
+					phi := ir_value_new(function, .Phi, var_types[vi], blk)
+					plist := ir_list_add(function, preds.count)
+					function.operand_c[phi] = plist
+					ir_insert_before(function, blk, 0, phi)
+					defs[blk * total_vars + vi] = phi
+					if sroa_phi_count == sroa_phi_cap {
+						new_cap := sroa_phi_cap * 2
+						nraw, nok := memory.arena_allocate_bytes_uninitialized(arena, int(new_cap) * size_of(Sroa_Phi), align_of(Sroa_Phi))
+						if !nok do return false
+						_ = memory.bytes_copy(nraw[:int(sroa_phi_count) * size_of(Sroa_Phi)], ([^]u8)(sroa_phis)[:int(sroa_phi_count) * size_of(Sroa_Phi)])
+						sroa_phis = ([^]Sroa_Phi)(raw_data(nraw))
+						sroa_phi_cap = new_cap
+					}
+					sroa_phis[sroa_phi_count] = Sroa_Phi{blk = blk, vi = vi, phi = phi}
+					sroa_phi_count += 1
+				} else if var_is_local[vi] {
+					defs[blk * total_vars + vi] = NO_VALUE
+				} else {
+					defs[blk * total_vars + vi] = defs[0 * total_vars + vi]
+				}
 			}
 		} else if preds.count == 1 {
 			pred := preds.items[0]
 			for vi in u32(0) ..< total_vars {
-				defs[blk * total_vars + vi] = defs[pred * total_vars + vi]
+				if var_is_local[vi] {
+					defs[blk * total_vars + vi] = NO_VALUE
+				} else if !var_needs_phi[vi] {
+					defs[blk * total_vars + vi] = defs[0 * total_vars + vi]
+				} else {
+					defs[blk * total_vars + vi] = defs[pred * total_vars + vi]
+				}
 			}
 		} else {
 			for vi in u32(0) ..< total_vars {
-				defs[blk * total_vars + vi] = ir_constant_new(function, var_types[vi], 0)
+				if var_is_local[vi] {
+					defs[blk * total_vars + vi] = NO_VALUE
+				} else {
+					defs[blk * total_vars + vi] = ir_constant_new(function, var_types[vi], 0)
+				}
 			}
 		}
 
@@ -393,57 +511,47 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 	}
 
 	// Wire up phi operands from each predecessor's outgoing defs.
-	for r in u32(0) ..< cfg.reachable_count {
-		blk := cfg.order[r]
-		preds := &function.block_predecessors[blk]
-		if preds.count < 2 do continue
-		list := &function.block_instructions[blk]
-		// The inserted phis are at the start of `blk` in reverse vi order (because each inserted at pos 0).
-		for k in u32(0) ..< list.count {
-			v := list.items[k]
-			if function.ops[v] != .Phi || v < vcount do continue
-			// Find which `vi` this phi belongs to (it is `defs` at entry, or match by order).
-			// Wait: we inserted `total_vars` phis at index 0..total_vars-1 in reverse order!
-			// Even cleaner: `phi_index = total_vars - 1 - k` for k < total_vars!
-			if k >= total_vars do break
-			vi := total_vars - 1 - k
-			plist := function.operand_c[v]
-			for pi in u32(0) ..< preds.count {
-				pred := preds.items[pi]
-				val := defs[pred * total_vars + vi]
-				if val == NO_VALUE do val = ir_constant_new(function, var_types[vi], 0)
-				function.extra.items[plist + 1 + pi] = val
-			}
+	for spi in u32(0) ..< sroa_phi_count {
+		sp := sroa_phis[spi]
+		preds := &function.block_predecessors[sp.blk]
+		plist := function.operand_c[sp.phi]
+		for pi in u32(0) ..< preds.count {
+			pred := preds.items[pi]
+			val := defs[pred * total_vars + sp.vi]
+			if val == NO_VALUE do val = ir_constant_new(function, var_types[sp.vi], 0)
+			function.extra.items[plist + 1 + pi] = val
 		}
 	}
 
 	// Remove trivial phis iteratively.
-	changed := true
-	for changed {
-		changed = false
-		for block in u32(0) ..< function.block_count {
-			list := &function.block_instructions[block]
-			for k in u32(0) ..< list.count {
-				v := list.items[k]
-				if function.ops[v] != .Phi do continue
-				plist := function.operand_c[v]
-				if plist == NO_VALUE do continue
-				pcount := function.extra.items[plist]
-				same := NO_VALUE
-				trivial := true
-				for pi in u32(0) ..< pcount {
-					op := ir_operand(function, function.extra.items[plist + 1 + pi])
-					if op == v || op == same do continue
-					if same != NO_VALUE {
-						trivial = false
-						break
+	{
+		changed := true
+		for changed {
+			changed = false
+			for block in u32(0) ..< function.block_count {
+				list := &function.block_instructions[block]
+				for k in u32(0) ..< list.count {
+					v := list.items[k]
+					if function.ops[v] != .Phi do continue
+					plist := function.operand_c[v]
+					if plist == NO_VALUE do continue
+					pcount := function.extra.items[plist]
+					same := NO_VALUE
+					trivial := true
+					for pi in u32(0) ..< pcount {
+						op := ir_operand(function, function.extra.items[plist + 1 + pi])
+						if op == v || op == same do continue
+						if same != NO_VALUE {
+							trivial = false
+							break
+						}
+						same = op
 					}
-					same = op
-				}
-				if trivial {
-					if same == NO_VALUE do same = ir_constant_new(function, function.types[v], 0)
-					ir_replace_with(function, v, same)
-					changed = true
+					if trivial {
+						if same == NO_VALUE do same = ir_constant_new(function, function.types[v], 0)
+						ir_replace_with(function, v, same)
+						changed = true
+					}
 				}
 			}
 		}
@@ -1049,6 +1157,7 @@ opt_cfg_cleanup :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 		// If `b` has Phis, ensure they are ONLY used by Phis in `c` (so forwarding is exact!).
 		if has_b_phi {
 			used_outside := false
+			ops_buf: [64]u32
 			for blk in u32(0) ..< blocks {
 				if reach[blk] == 0 || blk == b do continue
 				ilist := &function.block_instructions[blk]
@@ -1057,7 +1166,6 @@ opt_cfg_cleanup :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 					if function.ops[iv] == .Nop do continue
 					is_c_phi := blk == c && function.ops[iv] == .Phi
 					if is_c_phi do continue
-					ops_buf: [64]u32
 					op_n := ir_visit_value_operands(function, iv, &ops_buf)
 					for oi in u32(0) ..< op_n {
 						u := ops_buf[oi]
@@ -1216,6 +1324,8 @@ opt_if_convert :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 opt_dead_remove :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 	vcount := function.value_count
 	if vcount == 0 do return false
+	dce_mark := memory.arena_mark(function.arena)
+	defer memory.arena_reset(function.arena, dce_mark)
 	raw_live, ok1 := memory.arena_allocate_bytes(function.arena, int(vcount), 1)
 	raw_work, ok2 := memory.arena_allocate_bytes_uninitialized(function.arena, int(vcount) * 4, 4)
 	if !ok1 || !ok2 do return false
@@ -1272,15 +1382,20 @@ opt_dead_remove :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 	return changed
 }
 
-opt_fold_and_cfg :: proc(function: ^Ir_Function, allow_if_convert: bool) {
+opt_fold_and_cfg :: proc(function: ^Ir_Function, allow_if_convert: bool) -> bool {
+	any_changed := false
 	for _ in 0 ..< 6 {
 		c1 := opt_fold_instructions(function)
 		c2 := opt_cfg_cleanup(function)
-		c3 := opt_if_convert(function) if allow_if_convert else false
-		ir_resolve_operands(function)
+		c3 := opt_if_convert(function) if (allow_if_convert && function.block_count >= 3) else false
+		if c1 || c2 || c3 {
+			ir_resolve_operands(function)
+		}
 		c4 := opt_dead_remove(function)
 		if !c1 && !c2 && !c3 && !c4 do break
+		any_changed = true
 	}
+	return any_changed
 }
 
 // ============================================================================
@@ -1290,11 +1405,35 @@ opt_fold_and_cfg :: proc(function: ^Ir_Function, allow_if_convert: bool) {
 INLINE_MAX_CALLEE_INSTS :: 128
 INLINE_MAX_CALLER_INSTS :: 4096
 
-opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, depth: u32 = 0, parent_sym: u32 = 0) -> bool #no_bounds_check {
+INLINE_CACHE_NEVER      :: u8(1) // static reject or lower_procedure(..., 512) failed (all depths)
+INLINE_CACHE_TOO_BIG_D0 :: u8(2) // rejected by size/return cap at depth == 0
+INLINE_CACHE_TOO_BIG_D1 :: u8(4) // rejected by size/return cap at depth == 1
+
+Inline_Cached_Callee :: struct {
+	sym_id: u32,
+	ir_fn:  Ir_Function,
+}
+
+opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, depth: u32 = 0, parent_sym: u32 = 0, inline_cache: []u8 = nil) -> bool #no_bounds_check {
+	// Quick exit when the function contains zero `.Call` instructions.
+	has_any_call := false
+	for v in u32(0) ..< function.value_count {
+		if function.ops[v] == .Call {
+			has_any_call = true
+			break
+		}
+	}
+	if !has_any_call do return false
+
 	any_inlined := false
-	// Cache rejected callees for this caller so repeated calls to a large procedure are tested once.
+	// Cache rejected callees and lowered small callees for this caller so repeated calls
+	// to the same callee are lowered and optimized at most once per caller.
 	rejected: [128]u32
 	rejected_count := u32(0)
+	cached: [64]Inline_Cached_Callee
+	cached_count := u32(0)
+	orig_succs: [260]u32
+	ret_vals: [16]u32
 	for _ in 0 ..< 4 {
 		if function.value_count >= INLINE_MAX_CALLER_INSTS do break
 		round_inlined := false
@@ -1306,66 +1445,112 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, dept
 				callee_sym := function.operand_a[v]
 				if callee_sym == function.symbol_id || callee_sym == parent_sym do continue // never inline self/mutual recursion
 				if callee_sym == 0 || callee_sym >= program.symbol_count do continue
+				if len(inline_cache) > int(callee_sym) {
+					ic := inline_cache[callee_sym]
+					if (ic & INLINE_CACHE_NEVER) != 0 do continue
+					if depth == 0 && (ic & INLINE_CACHE_TOO_BIG_D0) != 0 do continue
+					if depth == 1 && (ic & INLINE_CACHE_TOO_BIG_D1) != 0 do continue
+				}
 				is_rej := false
 				for ri in u32(0) ..< rejected_count {
 					if rejected[ri] == callee_sym { is_rej = true; break }
 				}
 				if is_rej do continue
 				cs := &program.symbols[callee_sym]
-				if cs.kind != .Proc || cs.is_foreign || cs.is_polymorphic || cs.is_asm do continue
+				if cs.kind != .Proc || !cs.checked || cs.is_foreign || cs.is_polymorphic || cs.is_asm || cs.is_expand || cs.is_init || cs.has_push_context || cs.local_count > LOWER_MAX_LOCALS {
+					if len(inline_cache) > int(callee_sym) do inline_cache[callee_sym] |= INLINE_CACHE_NEVER
+					continue
+				}
 				cdecl := program.files[cs.file_index].ast.nodes[cs.decl_node]
-				if (cdecl.flags & 0x2000000) != 0 do continue // NODE_FLAG_FORCE_NO_INLINE
+				if (cdecl.flags & 0x2000000) != 0 { // NODE_FLAG_FORCE_NO_INLINE
+					if len(inline_cache) > int(callee_sym) do inline_cache[callee_sym] |= INLINE_CACHE_NEVER
+					continue
+				}
 
-				// Lower callee with an early value cap and rewind arena if rejected.
-				callee_mark := memory.arena_mark(function.arena)
-				callee_ir, lok := lower_procedure(function.arena, program, callee_sym, 512)
-				if !lok {
-					memory.arena_reset(function.arena, callee_mark)
-					if rejected_count < 128 { rejected[rejected_count] = callee_sym; rejected_count += 1 }
-					continue
-				}
-				if callee_ir.return_slot != NO_VALUE && function.operand_b[v] == NO_VALUE {
-					memory.arena_reset(function.arena, callee_mark)
-					continue
-				}
-				_ = sroa_promote(&callee_ir)
-				opt_fold_and_cfg(&callee_ir, true)
-				if depth < 1 {
-					if opt_inline_calls(&callee_ir, program, depth + 1, function.symbol_id) {
-						_ = sroa_promote(&callee_ir)
-						opt_fold_and_cfg(&callee_ir, true)
+				// Check per-caller lowered-callee cache before lowering from AST.
+				callee_ir: Ir_Function
+				found_cached := false
+				for ci in u32(0) ..< cached_count {
+					if cached[ci].sym_id == callee_sym {
+						callee_ir = cached[ci].ir_fn
+						found_cached = true
+						break
 					}
 				}
-
-				// Count non-nop instructions and return sites in callee.
-				inst_count := u32(0)
-				callee_ret_count := u32(0)
-				has_call := false
-				for cb in u32(0) ..< callee_ir.block_count {
-					cl := &callee_ir.block_instructions[cb]
-					for ci in u32(0) ..< cl.count {
-						cv := cl.items[ci]
-						if callee_ir.ops[cv] != .Nop {
-							inst_count += 1
-							if callee_ir.ops[cv] == .Call do has_call = true
-							if callee_ir.ops[cv] == .Return do callee_ret_count += 1
+				if found_cached {
+					if callee_ir.return_slot != NO_VALUE && function.operand_b[v] == NO_VALUE do continue
+					if function.value_count + callee_ir.value_count > INLINE_MAX_CALLER_INSTS do continue
+				} else {
+					// Lower callee with an early value cap and rewind arena if rejected.
+					callee_mark := memory.arena_mark(function.arena)
+					lok: bool
+					callee_ir, lok = lower_procedure(function.arena, program, callee_sym, 512)
+					if !lok {
+						memory.arena_reset(function.arena, callee_mark)
+						if len(inline_cache) > int(callee_sym) do inline_cache[callee_sym] |= INLINE_CACHE_NEVER
+						if rejected_count < 128 { rejected[rejected_count] = callee_sym; rejected_count += 1 }
+						continue
+					}
+					if callee_ir.return_slot != NO_VALUE && function.operand_b[v] == NO_VALUE {
+						memory.arena_reset(function.arena, callee_mark)
+						continue
+					}
+					_ = sroa_promote(&callee_ir)
+					_ = opt_fold_and_cfg(&callee_ir, true)
+					calls_caller := false
+					if depth < 1 {
+						for cv in u32(0) ..< callee_ir.value_count {
+							if callee_ir.ops[cv] == .Call && callee_ir.operand_a[cv] == function.symbol_id {
+								calls_caller = true
+								break
+							}
+						}
+						if opt_inline_calls(&callee_ir, program, depth + 1, function.symbol_id, inline_cache) {
+							_ = sroa_promote(&callee_ir)
+							_ = opt_fold_and_cfg(&callee_ir, true)
 						}
 					}
-				}
-				limit := u32(INLINE_MAX_CALLEE_INSTS) if !has_call else u32(64)
-				if inst_count == 0 || inst_count > limit || callee_ret_count == 0 || callee_ret_count > 16 {
-					memory.arena_reset(function.arena, callee_mark)
-					if rejected_count < 128 { rejected[rejected_count] = callee_sym; rejected_count += 1 }
-					continue
-				}
-				if function.value_count + callee_ir.value_count > INLINE_MAX_CALLER_INSTS {
-					memory.arena_reset(function.arena, callee_mark)
-					continue
+
+					// Count non-nop instructions and return sites in callee.
+					inst_count := u32(0)
+					callee_ret_count := u32(0)
+					has_call := false
+					for cb in u32(0) ..< callee_ir.block_count {
+						cl := &callee_ir.block_instructions[cb]
+						for ci in u32(0) ..< cl.count {
+							cv := cl.items[ci]
+							if callee_ir.ops[cv] != .Nop {
+								inst_count += 1
+								if callee_ir.ops[cv] == .Call do has_call = true
+								if callee_ir.ops[cv] == .Return do callee_ret_count += 1
+							}
+						}
+					}
+					limit := u32(INLINE_MAX_CALLEE_INSTS) if !has_call else u32(64)
+					if inst_count == 0 || inst_count > limit || callee_ret_count == 0 || callee_ret_count > 16 {
+						memory.arena_reset(function.arena, callee_mark)
+						if len(inline_cache) > int(callee_sym) {
+							if depth == 0 && !calls_caller {
+								inline_cache[callee_sym] |= INLINE_CACHE_TOO_BIG_D0
+							} else if depth == 1 {
+								inline_cache[callee_sym] |= INLINE_CACHE_TOO_BIG_D1
+							}
+						}
+						if rejected_count < 128 { rejected[rejected_count] = callee_sym; rejected_count += 1 }
+						continue
+					}
+					if function.value_count + callee_ir.value_count > INLINE_MAX_CALLER_INSTS {
+						memory.arena_reset(function.arena, callee_mark)
+						continue
+					}
+					if cached_count < 64 {
+						cached[cached_count] = Inline_Cached_Callee{sym_id = callee_sym, ir_fn = callee_ir}
+						cached_count += 1
+					}
 				}
 
 				// Inline `callee_ir` at `(blk, k)`!
 				// Capture original successors BEFORE splitting `blk`.
-				orig_succs: [260]u32
 				orig_sc := ir_block_successors(function, blk, &orig_succs)
 				cont_blk := ir_block_add(function)
 				// Reload `blk` list AFTER `ir_block_add` (which may reallocate `block_instructions`)!
@@ -1466,7 +1651,6 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, dept
 				}
 
 				// Populate operands and append instructions to mapped blocks; collect returns for `cont_blk`.
-				ret_vals: [16]u32
 				ret_count := u32(0)
 				for cb in u32(0) ..< callee_ir.block_count {
 					dst_blk := bmap[cb]
@@ -1553,15 +1737,15 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, dept
 					function.replacements[v] = NO_VALUE
 				}
 
-				ir_resolve_operands(function)
 				round_inlined = true
 				any_inlined = true
 				break // restart block scan cleanly after splitting `blk`
 			}
 		}
 		if !round_inlined do break
+		ir_resolve_operands(function)
 		_ = sroa_promote(function)
-		opt_fold_and_cfg(function, false)
+		_ = opt_fold_and_cfg(function, false)
 	}
 	return any_inlined
 }
@@ -1571,6 +1755,15 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, dept
 // ============================================================================
 
 opt_rotations_fold :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
+	has_shift := false
+	for v in u32(0) ..< function.value_count {
+		op := function.ops[v]
+		if op == .Shift_Left || op == .Shift_Right {
+			has_shift = true
+			break
+		}
+	}
+	if !has_shift do return false
 	changed := false
 	for blk in u32(0) ..< function.block_count {
 		list := &function.block_instructions[blk]
@@ -1675,7 +1868,15 @@ gvn_inst_equal :: proc(function: ^Ir_Function, x: u32, y: u32) -> bool #no_bound
 }
 
 opt_values_number :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg) -> bool #no_bounds_check {
-	raw_tbl, ok := memory.arena_allocate_bytes(function.arena, GVN_BUCKETS * size_of(Gvn_Entry), align_of(Gvn_Entry))
+	if function.value_count < 4 do return false
+	buckets := u32(64)
+	for buckets < GVN_BUCKETS && buckets < function.value_count * 4 {
+		buckets *= 2
+	}
+	mask := u64(buckets - 1)
+	gvn_mark := memory.arena_mark(function.arena)
+	defer memory.arena_reset(function.arena, gvn_mark)
+	raw_tbl, ok := memory.arena_allocate_bytes(function.arena, int(buckets) * size_of(Gvn_Entry), align_of(Gvn_Entry))
 	if !ok do return false
 	table := ([^]Gvn_Entry)(raw_data(raw_tbl))
 	changed := false
@@ -1687,11 +1888,11 @@ opt_values_number :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg) -> bool #no_boun
 			v := list.items[k]
 			h, hok := gvn_hash_inst(function, v)
 			if !hok do continue
-			slot := u32(h & (GVN_BUCKETS - 1))
+			slot := u32(h & mask)
 			found := NO_VALUE
 			insert_at := NO_VALUE
 			for probe in u32(0) ..< 16 {
-				idx := (slot + probe) & (GVN_BUCKETS - 1)
+				idx := (slot + probe) & u32(mask)
 				e := &table[idx]
 				if !e.used {
 					if insert_at == NO_VALUE do insert_at = idx
@@ -1888,10 +2089,10 @@ opt_loads_forward :: proc(function: ^Ir_Function, program: ^checker.Program, cfg
 	}
 
 	// Second: intra-block load & store forwarding (100% sound with zero inter-block aliasing hazards!).
+	entries: [LOAD_FWD_MAX]Load_Fwd_Entry
 	for r in u32(0) ..< cfg.reachable_count {
 		blk := cfg.order[r]
 		list := &function.block_instructions[blk]
-		entries: [LOAD_FWD_MAX]Load_Fwd_Entry
 		ecount := u32(0)
 		for k in u32(0) ..< list.count {
 			v := list.items[k]
@@ -1995,6 +2196,7 @@ opt_invariants_hoist :: proc(function: ^Ir_Function, program: ^checker.Program, 
 
 		header := cfg.loop_headers[loop_idx]
 		// Iterate until no more instructions can be hoisted into `preheader`.
+		ops_buf: [64]u32
 		hoisted_any := true
 		for hoisted_any {
 			hoisted_any = false
@@ -2025,7 +2227,6 @@ opt_invariants_hoist :: proc(function: ^Ir_Function, program: ^checker.Program, 
 						}
 					}
 					if can_hoist {
-						ops_buf: [64]u32
 						op_n := ir_visit_value_operands(function, v, &ops_buf)
 						for oi in u32(0) ..< op_n {
 							if !opt_defined_outside_loop(function, cfg, loop_idx, ops_buf[oi]) {
@@ -2577,48 +2778,94 @@ opt_tail_recursion :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 // 10. Top-Level Release Optimizer Pipeline
 // ============================================================================
 
-optimize_release :: proc(function: ^Ir_Function, program: ^checker.Program, no_simd: bool) {
+optimize_release :: proc(function: ^Ir_Function, program: ^checker.Program, no_simd: bool, inline_cache: []u8 = nil) {
 	// Phase A: Pre-inlining SROA & scalar folding.
 	_ = sroa_promote(function)
-	opt_fold_and_cfg(function, false)
+	_ = opt_fold_and_cfg(function, false)
 
 	// Phase B: SSA inlining of small callees, then SROA + tail recursion + folding + if-conversion.
-	if opt_inline_calls(function, program) {
+	if opt_inline_calls(function, program, 0, 0, inline_cache) {
 		_ = sroa_promote(function)
+		_ = opt_fold_and_cfg(function, true)
+	} else if function.block_count >= 3 {
+		// Folding and CFG cleanup already reached a fixed point in Phase A;
+		// only test if-conversion, and re-fold only if it modified the IR.
+		if opt_if_convert(function) {
+			ir_resolve_operands(function)
+			_ = opt_dead_remove(function)
+			_ = opt_fold_and_cfg(function, true)
+		}
 	}
-	opt_fold_and_cfg(function, true)
 	if opt_tail_recursion(function) {
-		opt_fold_and_cfg(function, true)
+		_ = opt_fold_and_cfg(function, true)
 	}
 
-	// Phase C: Rotation folding + shared CFG passes (load fwd -> GVN -> LICM -> IVSR -> addresses -> load fwd).
-	_ = opt_rotations_fold(function)
+	// Phase C: Shared CFG passes (load fwd -> GVN -> [loop passes] -> rot -> addr fold -> [load fwd]).
+	has_loops := false
+	phase_c_changed := false
 	if cfg, ok := ir_cfg_compute(function, function.arena); ok {
-		_ = opt_loads_forward(function, program, &cfg)
-		_ = opt_values_number(function, &cfg)
-		_ = opt_invariants_hoist(function, program, &cfg)
-		_ = opt_values_number(function, &cfg)
-		if opt_ivs_strength_reduce(function, &cfg) {
-			_ = opt_dead_remove(function)
-			if cfg2, ok2 := ir_cfg_compute(function, function.arena); ok2 {
-				_ = opt_values_number(function, &cfg2)
-				_ = opt_invariants_hoist(function, program, &cfg2)
+		has_loops = cfg.loop_count > 0
+		if opt_loads_forward(function, program, &cfg) do phase_c_changed = true
+		gvn_changed := opt_values_number(function, &cfg)
+		if gvn_changed do phase_c_changed = true
+		loop_changed := false
+		if has_loops {
+			if opt_invariants_hoist(function, program, &cfg) {
+				loop_changed = true
+				phase_c_changed = true
+				_ = opt_values_number(function, &cfg)
+			}
+			if opt_ivs_strength_reduce(function, &cfg) {
+				loop_changed = true
+				phase_c_changed = true
+				_ = opt_dead_remove(function)
+				// IVSR only adds instructions/phis to existing blocks; `cfg` remains valid.
+				_ = opt_values_number(function, &cfg)
+				_ = opt_invariants_hoist(function, program, &cfg)
 			}
 		}
-		_ = opt_addresses_fold(function)
-		_ = opt_loads_forward(function, program, &cfg)
+		if opt_rotations_fold(function) do phase_c_changed = true
+		addr_changed := opt_addresses_fold(function)
+		if addr_changed do phase_c_changed = true
+		if gvn_changed || loop_changed || addr_changed {
+			if opt_loads_forward(function, program, &cfg) do phase_c_changed = true
+		}
+	} else {
+		if opt_rotations_fold(function) do phase_c_changed = true
+		if opt_addresses_fold(function) do phase_c_changed = true
 	}
-	opt_fold_and_cfg(function, true)
-	_ = opt_rotations_fold(function)
-	_ = opt_addresses_fold(function)
+
+	if phase_c_changed {
+		if opt_fold_and_cfg(function, true) {
+			_ = opt_rotations_fold(function)
+			_ = opt_addresses_fold(function)
+		}
+	}
 
 	// Phase D: SSE2 loop auto-vectorization + f64 SLP pairing (when !no_simd).
+	ran_phase_d := false
 	if !no_simd {
-		loops_vectorize(function)
-		values_pair(function)
+		if has_loops {
+			loops_vectorize(function)
+			ran_phase_d = true
+		}
+		has_f64 := false
+		for v in u32(0) ..< function.value_count {
+			if function.types[v] == .Float_64 && function.ops[v] != .Nop {
+				has_f64 = true
+				break
+			}
+		}
+		if has_f64 {
+			values_pair(function)
+			ran_phase_d = true
+		}
 	}
 
-	// Phase E: Final DCE & operand resolution.
-	_ = opt_dead_remove(function)
-	ir_resolve_operands(function)
+	// Phase E: Final DCE, operand resolution, and dense IR compaction before register allocation.
+	if phase_c_changed || ran_phase_d {
+		_ = opt_dead_remove(function)
+		ir_resolve_operands(function)
+	}
+	ir_compact(function)
 }
