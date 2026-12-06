@@ -220,10 +220,12 @@ compile_to_elf_object :: proc(
 	os_args_sym := u32(0)
 	os_init_args_sym := u32(0)
 	os_heap_alloc_sym := u32(0)
+	os_temp_alloc_sym := u32(0)
 	if os_mod, has_os := elf_obj_find_library_module(program, "os"); has_os {
 		os_args_sym = checker.lookup_module_symbol(program, os_mod, "args")
 		os_init_args_sym = checker.lookup_module_symbol(program, os_mod, "hosted_initialize_args")
 		os_heap_alloc_sym = checker.lookup_module_symbol(program, os_mod, "heap_allocator_proc")
+		os_temp_alloc_sym = checker.lookup_module_symbol(program, os_mod, "temp_allocator_proc")
 	}
 	posix_environ_sym := u32(0)
 	if posix_mod, has_posix := elf_obj_find_library_module(program, "posix"); has_posix {
@@ -261,8 +263,9 @@ compile_to_elf_object :: proc(
 	wire_posix_environ := has_entry && posix_environ_sym != 0 && reachable_slice[posix_environ_sym]
 	wire_os_args := has_entry && os_args_sym != 0 && reachable_slice[os_args_sym] && os_init_args_sym != 0 && program.symbols[os_init_args_sym].checked
 	wire_heap_alloc := has_entry && program.has_context_use && program.context_type != checker.TYPE_INVALID && os_heap_alloc_sym != 0 && program.symbols[os_heap_alloc_sym].checked
+	wire_temp_alloc := wire_heap_alloc && os_temp_alloc_sym != 0 && program.symbols[os_temp_alloc_sym].checked
 	if wire_os_args || wire_heap_alloc {
-		extra_roots: [2]u32
+		extra_roots: [3]u32
 		extra_count := 0
 		if wire_os_args {
 			extra_roots[extra_count] = os_init_args_sym
@@ -270,6 +273,10 @@ compile_to_elf_object :: proc(
 		}
 		if wire_heap_alloc {
 			extra_roots[extra_count] = os_heap_alloc_sym
+			extra_count += 1
+		}
+		if wire_temp_alloc {
+			extra_roots[extra_count] = os_temp_alloc_sym
 			extra_count += 1
 		}
 		compute_reachable_procs(&cg, extra_roots[:extra_count], reachable_slice)
@@ -393,7 +400,8 @@ compile_to_elf_object :: proc(
 				emit_store_mem(&cg.code, REG_R15, 8, REG_RAX, 8)
 				if ta_fid, has_ta := checker.lookup_struct_field(program, program.context_type, "temp_allocator"); has_ta {
 					ta_off := i32(program.fields[ta_fid].offset)
-					emit_addr_patchable(&cg, REG_RAX, .Proc_Addr64, os_heap_alloc_sym)
+					ta_sym := os_temp_alloc_sym if wire_temp_alloc else os_heap_alloc_sym
+					emit_addr_patchable(&cg, REG_RAX, .Proc_Addr64, ta_sym)
 					emit_store_mem(&cg.code, REG_R15, ta_off, REG_RAX, 8)
 					emit_mov_ri64(&cg.code, REG_RAX, 0)
 					emit_store_mem(&cg.code, REG_R15, ta_off + 8, REG_RAX, 8)
@@ -435,69 +443,16 @@ compile_to_elf_object :: proc(
 	// For library objects (`!has_entry`), populate static `.data` global initializers
 	// (executable objects run full runtime global initializers in `__formula_main`).
 	static_data_bytes: []u8
-	data_relocs: []Elf_Obj_Data_Reloc
+	data_relocs := Data_Reloc_List{arena = arena}
 	data_reloc_count := 0
 	data_is_bss := true
 	if !has_entry && cg.data_size > 0 {
-		sd_raw, sd_ok := memory.arena_allocate_bytes(arena, int(cg.data_size), 16)
-		dr_raw, dr_ok := memory.arena_allocate_bytes(arena, int(program.symbol_count + 64) * size_of(Elf_Obj_Data_Reloc), align_of(Elf_Obj_Data_Reloc))
-		if !sd_ok || !dr_ok do return false
-		static_data_bytes = sd_raw
-		data_relocs = ([^]Elf_Obj_Data_Reloc)(raw_data(dr_raw))[:program.symbol_count + 64]
-
-		for sid := u32(1); sid < program.symbol_count; sid += 1 {
-			if !reachable_slice[sid] do continue
-			s := program.symbols[sid]
-			if s.kind != .Global || s.is_polymorphic || s.is_static_local || s.is_thread_local do continue
-			gf := &program.files[s.file_index]
-			gd := gf.ast.nodes[s.decl_node]
-			if gd.b == parser.NO_NODE do continue
-			gt := program.types[checker.type_unwrap_distinct(program, s.type_id)]
-			base_at := s.global_offset
-			if gt.kind == .String {
-				sv, sok := checker.eval_const_string(program, s.file_index, gd.b)
-				if sok {
-					str_off := rodata_add_string(&cg, sv)
-					ws_put_u64(static_data_bytes, base_at + 8, u64(len(sv)))
-					if data_reloc_count < len(data_relocs) {
-						data_relocs[data_reloc_count] = Elf_Obj_Data_Reloc{offset = base_at, target = str_off, is_text = false}
-						data_reloc_count += 1
-					}
-					data_is_bss = false
-				}
-			} else if gt.kind == .Proc {
-				esym := gf.node_symbols[gd.b]
-				if esym > 0 && esym < program.symbol_count && program.symbols[esym].kind == .Proc {
-					if data_reloc_count < len(data_relocs) {
-						data_relocs[data_reloc_count] = Elf_Obj_Data_Reloc{offset = base_at, target = program.symbols[esym].code_offset, is_text = true}
-						data_reloc_count += 1
-					}
-					data_is_bss = false
-				}
-			} else if gt.kind == .Int || gt.kind == .Bool || gt.kind == .Enum || gt.kind == .Bit_Set {
-				iv, iok := checker.eval_const_int(program, s.file_index, gd.b)
-				if iok && gt.size >= 1 && gt.size <= 8 && iv != 0 {
-					for bi in u32(0) ..< gt.size {
-						if int(base_at + bi) < len(static_data_bytes) {
-							static_data_bytes[base_at + bi] = u8((u64(iv) >> (bi * 8)) & 0xFF)
-						}
-					}
-					data_is_bss = false
-				}
-			} else if gt.kind == .Float {
-				fbits, fok := ws_eval_const_f64(program, s.file_index, gd.b)
-				if fok && fbits != 0 {
-					if gt.size == 4 {
-						f32b := transmute(u32)f32(transmute(f64)fbits)
-						if (fbits & (u64(1) << 63)) != 0 do f32b |= u32(1) << 31
-						ws_put_u32(static_data_bytes, base_at, f32b)
-					} else {
-						ws_put_u64(static_data_bytes, base_at, fbits)
-					}
-					data_is_bss = false
-				}
-			}
-		}
+		sd_bytes, dr_list, has_nz, sd_ok := serialize_static_data_globals(&cg, reachable_slice, true)
+		if !sd_ok do return false
+		static_data_bytes = sd_bytes
+		data_relocs = dr_list
+		data_reloc_count = int(dr_list.count)
+		if has_nz do data_is_bss = false
 	}
 
 	// Count relocations and resolve intra-`.text` patches in place.
@@ -979,11 +934,20 @@ compile_to_elf_object :: proc(
 	// Emit `.rela.data` entries (library objects with static initializers).
 	rela_data_cursor := rela_data_offset
 	for di in 0 ..< data_reloc_count {
-		dr := data_relocs[di]
-		target_sym := text_sym if dr.is_text else rodata_sym
+		dr := data_relocs.items[di]
+		target_sym := u32(0)
+		addend := i64(dr.target)
+		if dr.target_kind == .Proc {
+			target_sym = text_sym
+			addend = i64(program.symbols[dr.target].code_offset)
+		} else if dr.target_kind == .Rodata {
+			target_sym = rodata_sym
+		} else if dr.target_kind == .Data {
+			target_sym = data_sym
+		}
 		if target_sym == 0 do return false
 		elf_put_u64(file, data_offset + int(dr.offset), 0)
-		elf_obj_put_rela(file, rela_data_cursor, u64(dr.offset), target_sym, ELF_OBJ_R_X86_64_64, i64(dr.target))
+		elf_obj_put_rela(file, rela_data_cursor, u64(dr.offset), target_sym, ELF_OBJ_R_X86_64_64, addend)
 		rela_data_cursor += 24
 	}
 

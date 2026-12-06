@@ -94,6 +94,8 @@ Rodata_Str_Entry :: struct {
 
 Codegen :: struct {
 	arena:          ^memory.Arena,
+	ssa_arena:      memory.Arena,
+	ssa_arena_ready: bool,
 	program:        ^checker.Program,
 	target:         Target_OS,
 	release:        bool,
@@ -1275,50 +1277,170 @@ emit_bytes_data_ptr :: proc(cg: ^Codegen, node: u32) {
 	}
 }
 
-// Writes a compile-time `Ct_Value` into pre-allocated `cg.rodata` space at `base_off`.
-rodata_write_ct_value_at :: proc(cg: ^Codegen, tid: u32, cv: checker.Ct_Value, base_off: u32) {
+Data_Reloc_Target :: enum u8 {
+	Rodata = 0, // target is offset in cg.rodata
+	Proc   = 1, // target is symbol_id of Proc
+	Data   = 2, // target is offset in .data
+}
+
+Data_Reloc :: struct {
+	offset:      u32,
+	target:      u32,
+	target_kind: Data_Reloc_Target,
+}
+
+Data_Reloc_List :: struct {
+	arena: ^memory.Arena,
+	items: []Data_Reloc,
+	count: u32,
+}
+
+data_reloc_push :: proc(list: ^Data_Reloc_List, rel: Data_Reloc) {
+	if int(list.count) >= len(list.items) {
+		new_cap := 64 if len(list.items) == 0 else len(list.items) * 2
+		raw, ok := memory.arena_allocate_bytes_uninitialized(list.arena, new_cap * size_of(Data_Reloc), align_of(Data_Reloc))
+		if !ok do return
+		next := ([^]Data_Reloc)(raw_data(raw))[:new_cap]
+		for i in u32(0) ..< list.count {
+			next[i] = list.items[i]
+		}
+		list.items = next
+	}
+	list.items[list.count] = rel
+	list.count += 1
+}
+
+static_patch_scalar :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, base_off: u32, size: u32, v: u64, v_hi: u64 = 0) {
+	if relocs != nil {
+		if int(base_off + size) > len(dst) do return
+		if size == 1 {
+			dst[base_off] = u8(v)
+		} else if size == 2 {
+			dst[base_off + 0] = u8(v & 0xFF)
+			dst[base_off + 1] = u8((v >> 8) & 0xFF)
+		} else if size == 4 {
+			ws_put_u32(dst, base_off, u32(v))
+		} else if size == 8 {
+			ws_put_u64(dst, base_off, v)
+		} else if size == 16 {
+			ws_put_u64(dst, base_off, v)
+			ws_put_u64(dst, base_off + 8, v_hi)
+		}
+		return
+	}
+	if size == 16 {
+		patch_u64(&cg.rodata, base_off, v)
+		patch_u64(&cg.rodata, base_off + 8, v_hi)
+		return
+	}
+	rodata_patch_scalar(cg, base_off, size, v)
+}
+
+static_emit_ptr_reloc :: proc(cg: ^Codegen, relocs: ^Data_Reloc_List, base_off: u32, kind: Data_Reloc_Target, target: u32) {
+	if relocs != nil {
+		data_reloc_push(relocs, Data_Reloc{offset = base_off, target = target, target_kind = kind})
+		return
+	}
+	if kind == .Rodata {
+		add_patch(cg, .Rodata_Ptr64, base_off, target)
+	} else if kind == .Proc {
+		add_patch(cg, .Rodata_Proc_Ptr64, base_off, target)
+	}
+}
+
+static_copy_bytes :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, base_off: u32, src: []u8) {
+	n := len(src)
+	if n == 0 do return
+	if relocs != nil {
+		if int(base_off) + n > len(dst) do n = len(dst) - int(base_off)
+		if n > 0 do _ = memory.bytes_copy(dst[int(base_off) : int(base_off) + n], src[:n])
+		return
+	}
+	if int(base_off) + n <= int(cg.rodata.length) {
+		_ = memory.bytes_copy(cg.rodata.data[base_off : base_off + u32(n)], src[:n])
+	}
+}
+
+// Writes a compile-time `Ct_Value` into pre-allocated `.rodata` (when `relocs == nil`) or `.data` (`dst`) at `base_off`.
+write_ct_value_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, tid: u32, cv: checker.Ct_Value, base_off: u32) {
 	p := cg.program
 	cur := checker.type_unwrap_distinct(p, tid)
 	t := p.types[cur]
 	if t.kind == .String || t.kind == .Untyped_String {
 		if len(cv.str_val) > 0 {
 			str_off := rodata_add_string(cg, cv.str_val)
-			add_patch(cg, .Rodata_Ptr64, base_off, str_off)
-			patch_u64(&cg.rodata, base_off + 8, u64(len(cv.str_val)))
+			static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, str_off)
+			static_patch_scalar(cg, dst, relocs, base_off + 8, 8, u64(len(cv.str_val)))
+		}
+		return
+	}
+	if t.kind == .Cstring {
+		if cv.kind == .String {
+			str_off := rodata_add_string(cg, cv.str_val)
+			static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, str_off)
+		}
+		return
+	}
+	if t.kind == .Proc {
+		if cv.int_val > 0 && u64(cv.int_val) < u64(p.symbol_count) {
+			psym := u32(cv.int_val)
+			if p.symbols[psym].alias_target != 0 do psym = p.symbols[psym].alias_target
+			if p.symbols[psym].kind == .Proc {
+				static_emit_ptr_reloc(cg, relocs, base_off, .Proc, psym)
+			}
+		}
+		return
+	}
+	if t.kind == .Slice {
+		elem_t := p.types[t.element_type]
+		elem_size := elem_t.size
+		elem_align := elem_t.align
+		if elem_align < 1 do elem_align = 1
+		if (cv.kind == .String || cv.kind == .Bytes) && len(cv.str_val) > 0 {
+			s_off := rodata_add_aligned_bytes(cg, transmute([]u8)cv.str_val, elem_align)
+			static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, s_off)
+			elem_count := u64(len(cv.str_val)) / u64(elem_size) if elem_size > 1 else u64(len(cv.str_val))
+			static_patch_scalar(cg, dst, relocs, base_off + 8, 8, elem_count)
+		} else if cv.kind == .Aggregate && cv.elem_count > 0 {
+			for (cg.rodata.length % elem_align) != 0 do emit_u8(&cg.rodata, 0)
+			elems_off := cg.rodata.length
+			buf_append_zeros(&cg.rodata, cv.elem_count * elem_size)
+			static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, elems_off)
+			static_patch_scalar(cg, dst, relocs, base_off + 8, 8, u64(cv.elem_count))
+			for i in u32(0) ..< cv.elem_count {
+				el := p.ct_values[cv.first_elem + i]
+				write_ct_value_into(cg, nil, nil, t.element_type, el, elems_off + i * elem_size)
+			}
 		}
 		return
 	}
 	if t.kind == .Float {
 		fv := cv.float_val if cv.kind == .Float else f64(cv.int_val)
-		if t.size == 4 do patch_u32(&cg.rodata, base_off, transmute(u32)f32(fv))
-		else do patch_u64(&cg.rodata, base_off, transmute(u64)fv)
+		if t.size == 4 do static_patch_scalar(cg, dst, relocs, base_off, 4, u64(transmute(u32)f32(fv)))
+		else do static_patch_scalar(cg, dst, relocs, base_off, 8, transmute(u64)fv)
 		return
 	}
-	if t.kind == .Int || t.kind == .Bool || t.kind == .Enum || t.kind == .Bit_Set || t.kind == .Rawptr || t.kind == .Pointer {
-		v := u64(cv.int_val)
-		if t.size == 1 {
-			cg.rodata.data[base_off] = u8(v)
-		} else if t.size == 2 {
-			cg.rodata.data[base_off] = u8(v & 0xFF)
-			cg.rodata.data[base_off + 1] = u8((v >> 8) & 0xFF)
-		} else if t.size == 4 {
-			patch_u32(&cg.rodata, base_off, u32(v))
-		} else if t.size == 16 {
-			patch_u64(&cg.rodata, base_off, v)
-			patch_u64(&cg.rodata, base_off + 8, cv.int_hi)
-		} else {
-			patch_u64(&cg.rodata, base_off, v)
+	if t.kind == .Int || t.kind == .Bool || t.kind == .Enum || t.kind == .Bit_Set || t.kind == .Rawptr || t.kind == .Pointer || t.kind == .Typeid {
+		if cur == checker.TYPE_TYPEID && cv.int_val > 0 && u64(cv.int_val) < u64(p.type_count) {
+			rtti_record_root_tid(cg, u32(cv.int_val))
 		}
+		static_patch_scalar(cg, dst, relocs, base_off, t.size, u64(cv.int_val), cv.int_hi)
 		return
 	}
 	if t.kind == .Array || t.kind == .Simd {
+		if (cv.kind == .Bytes || cv.kind == .String) && len(cv.str_val) > 0 {
+			n := len(cv.str_val)
+			if u32(n) > t.size do n = int(t.size)
+			static_copy_bytes(cg, dst, relocs, base_off, (transmute([]u8)cv.str_val)[:n])
+			return
+		}
 		elem_size := p.types[t.element_type].size
 		for i in 0 ..< t.array_length {
 			el := checker.Ct_Value{}
 			if cv.kind == .Aggregate && i < cv.elem_count {
 				el = p.ct_values[cv.first_elem + i]
 			}
-			rodata_write_ct_value_at(cg, t.element_type, el, base_off + i * elem_size)
+			write_ct_value_into(cg, dst, relocs, t.element_type, el, base_off + i * elem_size)
 		}
 		return
 	}
@@ -1329,10 +1451,29 @@ rodata_write_ct_value_at :: proc(cg: ^Codegen, tid: u32, cv: checker.Ct_Value, b
 			if cv.kind == .Aggregate && i < cv.elem_count {
 				el = p.ct_values[cv.first_elem + i]
 			}
-			rodata_write_ct_value_at(cg, fld.type_id, el, base_off + fld.offset)
+			write_ct_value_into(cg, dst, relocs, fld.type_id, el, base_off + fld.offset)
 		}
 		return
 	}
+	if t.kind == .Union {
+		if cv.kind == .Aggregate && cv.int_val > 0 {
+			tag := u32(cv.int_val)
+			vi := tag - 1 if !t.is_no_nil else tag
+			if vi < t.field_count && cv.elem_count > 0 {
+				vtid := p.fields[t.first_field + vi].type_id
+				write_ct_value_into(cg, dst, relocs, vtid, p.ct_values[cv.first_elem], base_off)
+				if t.tag_size > 0 {
+					static_patch_scalar(cg, dst, relocs, base_off + t.tag_offset, t.tag_size, u64(tag))
+				}
+			}
+		}
+		return
+	}
+}
+
+// Writes a compile-time `Ct_Value` into pre-allocated `cg.rodata` space at `base_off`.
+rodata_write_ct_value_at :: proc(cg: ^Codegen, tid: u32, cv: checker.Ct_Value, base_off: u32) {
+	write_ct_value_into(cg, nil, nil, tid, cv, base_off)
 }
 
 // Serializes a compile-time `Ct_Value` into `cg.rodata` matching the x86-64 ABI layout of `tid`.
@@ -1340,7 +1481,7 @@ rodata_emit_ct_value :: proc(cg: ^Codegen, tid: u32, cv: checker.Ct_Value) {
 	p := cg.program
 	t := p.types[checker.type_unwrap_distinct(p, tid)]
 	base_off := cg.rodata.length
-	for _ in 0 ..< t.size do emit_u8(&cg.rodata, 0)
+	buf_append_zeros(&cg.rodata, t.size)
 	rodata_write_ct_value_at(cg, tid, cv, base_off)
 }
 
@@ -1409,7 +1550,8 @@ alloc_static_data :: proc(cg: ^Codegen, size: u32, align: u32) -> u32 {
 rodata_add_string :: proc(cg: ^Codegen, text: string) -> u32 {
 	bytes := transmute([]u8)text
 	nlen := u32(len(bytes))
-	if len(cg.rodata_strs) == RODATA_STR_BUCKETS {
+	// Skip hash deduplication for multi-KB blobs (e.g. multi-MB `#load` payloads).
+	if nlen <= 4096 && len(cg.rodata_strs) == RODATA_STR_BUCKETS {
 		h := u64(14695981039346656037)
 		for b in bytes {
 			h ~= u64(b)
@@ -1422,7 +1564,7 @@ rodata_add_string :: proc(cg: ^Codegen, text: string) -> u32 {
 			ent := cg.rodata_strs[idx]
 			if !ent.used {
 				offset := cg.rodata.length
-				for b in bytes do emit_u8(&cg.rodata, b)
+				buf_append_bytes(&cg.rodata, bytes)
 				emit_u8(&cg.rodata, 0)
 				cg.rodata_strs[idx] = Rodata_Str_Entry{hash = h, offset = offset, length = nlen, used = true}
 				return offset
@@ -1440,7 +1582,20 @@ rodata_add_string :: proc(cg: ^Codegen, text: string) -> u32 {
 		}
 	}
 	offset := cg.rodata.length
-	for b in bytes do emit_u8(&cg.rodata, b)
+	buf_append_bytes(&cg.rodata, bytes)
+	emit_u8(&cg.rodata, 0)
+	return offset
+}
+
+rodata_add_aligned_bytes :: proc(cg: ^Codegen, bytes: []u8, align: u32) -> u32 {
+	if align <= 1 {
+		return rodata_add_string(cg, transmute(string)bytes)
+	}
+	for (cg.rodata.length % align) != 0 {
+		emit_u8(&cg.rodata, 0)
+	}
+	offset := cg.rodata.length
+	buf_append_bytes(&cg.rodata, bytes)
 	emit_u8(&cg.rodata, 0)
 	return offset
 }
@@ -3044,7 +3199,7 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 			emit_lea_mem(&cg.code, REG_RAX, REG_RBP, subj_loc.stack_offset)
 			emit_store_mem(&cg.code, REG_RBP, ptr_loc.stack_offset, REG_RAX, 8)
 		}
-		fail_patches: [64]u32
+		fail_patches: [256]u32
 		fail_count := 0
 		emit_pattern_match(cg, n.b, subj_t, ptr_loc.stack_offset, 0, fail_patches[:], &fail_count)
 		emit_mov_ri64(&cg.code, REG_RAX, 1)
@@ -4074,8 +4229,15 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 			if bi == checker.BUILTIN_LEN {
 				at := checker.type_unwrap_distinct(p, f.node_types[n.b])
 				if at == checker.TYPE_TYPEID && f.node_symbols[n.b] >= 0x20000000 && f.node_symbols[n.b] < checker.BUILTIN_SYMBOL_BASE {
-					et := p.types[f.node_symbols[n.b] - 0x20000000]
-					emit_mov_ri64(&cg.code, REG_RAX, u64(et.field_count))
+					et_id := checker.type_unwrap_distinct(p, f.node_symbols[n.b] - 0x20000000)
+					et := p.types[et_id]
+					if et.kind == .Enum {
+						emit_mov_ri64(&cg.code, REG_RAX, u64(et.field_count))
+					} else if et.kind == .Array || et.kind == .Simd {
+						emit_mov_ri64(&cg.code, REG_RAX, u64(et.array_length))
+					} else {
+						emit_mov_ri64(&cg.code, REG_RAX, 0)
+					}
 					return
 				}
 				if p.types[at].kind == .Array || p.types[at].kind == .Simd {
@@ -11857,6 +12019,27 @@ emit_pattern_match :: proc(
 		return
 	}
 
+	// Non-scalar aggregate / 128-bit value equality (e.g. `[32]u8` constant, struct constant, union constant).
+	if !is_scalar_type(p, subj_type) {
+		slot_sz := u32(memory.align_forward(int(st.size), 16))
+		if slot_sz < 16 do slot_sz = 16
+		cg_sub_rsp(cg, slot_sz)
+		emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+		emit_expr_to_type(cg, pat_node, REG_RDI, subj_type)
+		emit_mov_rr(&cg.code, REG_RDX, REG_RSP) // right = temp pattern value
+		emit_load_mem(&cg.code, REG_RSI, REG_RBP, ptr_slot_off, 8, false)
+		if byte_off != 0 do emit_add_ri32(&cg.code, REG_RSI, i32(byte_off))
+		cg_sub_rsp(cg, 16)
+		emit_store_mem(&cg.code, REG_RSP, 0, REG_RSI, 8)
+		emit_store_mem(&cg.code, REG_RSP, 8, REG_RDX, 8)
+		emit_structural_equal_ptrs(cg, subj_type)
+		cg_add_rsp(cg, 16 + slot_sz)
+		emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+		j_f := emit_jcc(&cg.code, CC_E)
+		if fail_count^ < len(fail_patches) { fail_patches[fail_count^] = j_f; fail_count^ += 1 }
+		return
+	}
+
 	// Scalar integer / bool / enum / pointer equality.
 	signed := scalar_load_signed(p, subj_type)
 	emit_expr_scalar(cg, pat_node)
@@ -11927,7 +12110,7 @@ emit_pattern_switch :: proc(cg: ^Codegen, node: u32) {
 		hit_count := 0
 		m := cn.a
 		for m != parser.NO_NODE {
-			fail_patches: [64]u32
+			fail_patches: [256]u32
 			fail_count := 0
 			emit_pattern_match(cg, m, subj_type, ptr_loc.stack_offset, 0, fail_patches[:], &fail_count)
 			if is_ts && f.node_symbols[c] >= checker.LOCAL_SYMBOL_BASE {
@@ -12404,8 +12587,9 @@ rodata_patch_scalar :: proc(cg: ^Codegen, base_off: u32, size: u32, v: u64) {
 	}
 }
 
-// Recursively writes a compile-time constant expression of type `tid` into `cg.rodata` at `base_off`.
-write_const_expr_to_rodata :: proc(cg: ^Codegen, fi: u32, tid: u32, node: u32, base_off: u32) {
+// Recursively writes a compile-time constant expression of type `tid` into
+// `cg.rodata` (when `relocs == nil`) or into `.data` buffer `dst` (when `relocs != nil`) at `base_off`.
+write_const_expr_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, fi: u32, tid: u32, node: u32, base_off: u32) {
 	p := cg.program
 	f := &p.files[fi]
 	utid := checker.type_unwrap_distinct(p, tid)
@@ -12417,16 +12601,17 @@ write_const_expr_to_rodata :: proc(cg: ^Codegen, fi: u32, tid: u32, node: u32, b
 		sv, sok := checker.eval_const_string(p, fi, cur_node)
 		if sok && len(sv) > 0 {
 			s_off := rodata_add_string(cg, sv)
-			add_patch(cg, .Rodata_Ptr64, base_off, s_off)
-			patch_u64(&cg.rodata, base_off + 8, u64(len(sv)))
+			static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, s_off)
+			static_patch_scalar(cg, dst, relocs, base_off + 8, 8, u64(len(sv)))
 		}
 		return
 	}
 	if t.kind == .Cstring {
+		if n.kind == .Expr_Nil do return
 		sv, sok := checker.eval_const_string(p, fi, cur_node)
 		if sok {
 			s_off := rodata_add_string(cg, sv)
-			add_patch(cg, .Rodata_Ptr64, base_off, s_off)
+			static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, s_off)
 		}
 		return
 	}
@@ -12450,9 +12635,38 @@ write_const_expr_to_rodata :: proc(cg: ^Codegen, fi: u32, tid: u32, node: u32, b
 		}
 		if psym > 0 && psym < checker.CT_SYMBOL_BASE && p.symbols[psym].kind == .Proc {
 			if p.symbols[psym].alias_target != 0 do psym = p.symbols[psym].alias_target
-			add_patch(cg, .Rodata_Proc_Ptr64, base_off, psym)
+			static_emit_ptr_reloc(cg, relocs, base_off, .Proc, psym)
 		}
 		return
+	}
+	if (t.kind == .Pointer || t.kind == .Rawptr) && n.kind == .Expr_Unary && f.ast.tokens[n.token].kind == .Ampersand && n.a != parser.NO_NODE {
+		an := f.ast.nodes[n.a]
+		tsym := u32(0)
+		if an.kind == .Expr_Ident {
+			tsym = f.node_symbols[n.a]
+			if tsym == 0 {
+				tsym = checker.lookup_module_symbol_in_file(p, f.module_index, fi, checker.node_tok_text(p, fi, an.token))
+			}
+		} else if an.kind == .Expr_Selector && an.a != parser.NO_NODE && f.ast.nodes[an.a].kind == .Expr_Ident {
+			tsym = f.node_symbols[n.a]
+			if tsym == 0 {
+				tmod, is_imp := checker.lookup_import(p, fi, checker.node_tok_text(p, fi, f.ast.nodes[an.a].token))
+				if is_imp {
+					tsym = checker.lookup_module_symbol(p, tmod, checker.node_tok_text(p, fi, an.token))
+				}
+			}
+		}
+		if tsym > 0 && tsym < checker.CT_SYMBOL_BASE {
+			if p.symbols[tsym].alias_target != 0 do tsym = p.symbols[tsym].alias_target
+			if p.symbols[tsym].kind == .Global {
+				static_emit_ptr_reloc(cg, relocs, base_off, .Data, p.symbols[tsym].global_offset)
+				return
+			}
+			if p.symbols[tsym].kind == .Const && p.symbols[tsym].const_is_array {
+				static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, p.symbols[tsym].rodata_offset)
+				return
+			}
+		}
 	}
 	if t.kind == .Struct || t.kind == .Array || t.kind == .Simd || t.kind == .Union || t.kind == .Bit_Set || t.kind == .Slice {
 		csym := u32(0)
@@ -12468,18 +12682,19 @@ write_const_expr_to_rodata :: proc(cg: ^Codegen, fi: u32, tid: u32, node: u32, b
 			}
 		}
 		if csym > checker.CT_SYMBOL_BASE && csym < 0x20000000 {
-			rodata_write_ct_value_at(cg, tid, p.ct_values[csym - checker.CT_SYMBOL_BASE], base_off)
+			write_ct_value_into(cg, dst, relocs, tid, p.ct_values[csym - checker.CT_SYMBOL_BASE], base_off)
 			return
 		}
 		if csym > 0 && csym < checker.CT_SYMBOL_BASE && p.symbols[csym].kind == .Const {
+			if p.symbols[csym].alias_target != 0 do csym = p.symbols[csym].alias_target
 			cs := p.symbols[csym]
 			if cs.const_ct_id != 0 {
-				rodata_write_ct_value_at(cg, tid, p.ct_values[cs.const_ct_id], base_off)
+				write_ct_value_into(cg, dst, relocs, tid, p.ct_values[cs.const_ct_id], base_off)
 				return
 			}
 			cdecl := p.files[cs.file_index].ast.nodes[cs.decl_node]
 			if cdecl.b != parser.NO_NODE {
-				write_const_expr_to_rodata(cg, cs.file_index, tid, cdecl.b, base_off)
+				write_const_expr_into(cg, dst, relocs, cs.file_index, tid, cdecl.b, base_off)
 				return
 			}
 		}
@@ -12487,17 +12702,18 @@ write_const_expr_to_rodata :: proc(cg: ^Codegen, fi: u32, tid: u32, node: u32, b
 	if t.kind == .Enum {
 		if n.kind == .Expr_Selector && n.a == parser.NO_NODE {
 			ev, _ := checker.lookup_enum_member(p, utid, checker.node_tok_text(p, fi, n.token))
-			rodata_patch_scalar(cg, base_off, t.size, u64(ev))
+			static_patch_scalar(cg, dst, relocs, base_off, t.size, u64(ev))
 			return
 		}
 		ev, _ := checker.eval_const_int(p, fi, cur_node)
-		rodata_patch_scalar(cg, base_off, t.size, u64(ev))
+		static_patch_scalar(cg, dst, relocs, base_off, t.size, u64(ev))
 		return
 	}
 	if t.kind == .Bit_Set && n.kind == .Expr_Compound {
 		elem_t := checker.type_unwrap_distinct(p, t.element_type)
 		lo := t.array_low
-		mask := u64(0)
+		mask_lo := u64(0)
+		mask_hi := u64(0)
 		cur := n.b
 		for cur != parser.NO_NODE {
 			en := f.ast.nodes[cur]
@@ -12508,10 +12724,11 @@ write_const_expr_to_rodata :: proc(cg: ^Codegen, fi: u32, tid: u32, node: u32, b
 				ev, _ = checker.eval_const_int(p, fi, cur)
 			}
 			bit := u64(ev - lo)
-			if bit < 64 do mask |= u64(1) << bit
+			if bit < 64 do mask_lo |= u64(1) << bit
+			else if bit < 128 do mask_hi |= u64(1) << (bit - 64)
 			cur = en.next
 		}
-		rodata_patch_scalar(cg, base_off, t.size, mask)
+		static_patch_scalar(cg, dst, relocs, base_off, t.size, mask_lo, mask_hi)
 		return
 	}
 	if t.kind == .Union {
@@ -12530,9 +12747,10 @@ write_const_expr_to_rodata :: proc(cg: ^Codegen, fi: u32, tid: u32, node: u32, b
 		}
 		if vi < t.field_count {
 			vtid := p.fields[t.first_field + vi].type_id
-			write_const_expr_to_rodata(cg, fi, vtid, cur_node, base_off)
+			write_const_expr_into(cg, dst, relocs, fi, vtid, cur_node, base_off)
 			if t.tag_size > 0 {
-				rodata_patch_scalar(cg, base_off + t.tag_offset, t.tag_size, u64(vi + 1))
+				tag := checker.union_variant_tag(p, utid, vi)
+				static_patch_scalar(cg, dst, relocs, base_off + t.tag_offset, t.tag_size, u64(tag))
 			}
 		}
 		return
@@ -12544,14 +12762,13 @@ write_const_expr_to_rodata :: proc(cg: ^Codegen, fi: u32, tid: u32, node: u32, b
 			en := f.ast.nodes[cur]
 			if en.kind == .Field_Init {
 				fname := checker.node_tok_text(p, fi, en.token)
-				fid, found := checker.lookup_struct_field(p, utid, fname)
+				ftid, foff, found := checker.lookup_struct_field_deep(p, utid, fname)
 				if found {
-					fld := p.fields[fid]
-					write_const_expr_to_rodata(cg, fi, fld.type_id, en.a, base_off + fld.offset)
+					write_const_expr_into(cg, dst, relocs, fi, ftid, en.a, base_off + foff)
 				}
 			} else if pos < t.field_count {
 				fld := p.fields[t.first_field + pos]
-				write_const_expr_to_rodata(cg, fi, fld.type_id, cur, base_off + fld.offset)
+				write_const_expr_into(cg, dst, relocs, fi, fld.type_id, cur, base_off + fld.offset)
 				pos += 1
 			}
 			cur = en.next
@@ -12559,11 +12776,11 @@ write_const_expr_to_rodata :: proc(cg: ^Codegen, fi: u32, tid: u32, node: u32, b
 		return
 	}
 	if t.kind == .Slice {
+		elem_t := p.types[t.element_type]
+		elem_size := elem_t.size
+		elem_align := elem_t.align
+		if elem_align < 1 do elem_align = 1
 		if n.kind == .Expr_Compound {
-			elem_t := p.types[t.element_type]
-			elem_size := elem_t.size
-			elem_align := elem_t.align
-			if elem_align < 1 do elem_align = 1
 			// Determine slice length (supports both positional and keyed initializers).
 			max_len := u32(0)
 			idx := u32(0)
@@ -12586,10 +12803,9 @@ write_const_expr_to_rodata :: proc(cg: ^Codegen, fi: u32, tid: u32, node: u32, b
 					emit_u8(&cg.rodata, 0)
 				}
 				elems_off := cg.rodata.length
-				total_bytes := max_len * elem_size
-				for _ in u32(0) ..< total_bytes do emit_u8(&cg.rodata, 0)
-				add_patch(cg, .Rodata_Ptr64, base_off, elems_off)
-				patch_u64(&cg.rodata, base_off + 8, u64(max_len))
+				buf_append_zeros(&cg.rodata, max_len * elem_size)
+				static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, elems_off)
+				static_patch_scalar(cg, dst, relocs, base_off + 8, 8, u64(max_len))
 				idx = 0
 				cur = n.b
 				for cur != parser.NO_NODE {
@@ -12605,7 +12821,7 @@ write_const_expr_to_rodata :: proc(cg: ^Codegen, fi: u32, tid: u32, node: u32, b
 						idx += 1
 					}
 					if target_idx < max_len {
-						write_const_expr_to_rodata(cg, fi, t.element_type, val_node, elems_off + target_idx * elem_size)
+						write_const_expr_into(cg, nil, nil, fi, t.element_type, val_node, elems_off + target_idx * elem_size)
 					}
 					cur = en.next
 				}
@@ -12614,42 +12830,52 @@ write_const_expr_to_rodata :: proc(cg: ^Codegen, fi: u32, tid: u32, node: u32, b
 		}
 		sv, sok := checker.eval_const_string(p, fi, cur_node)
 		if sok && len(sv) > 0 {
-			s_off := rodata_add_string(cg, sv)
-			add_patch(cg, .Rodata_Ptr64, base_off, s_off)
-			patch_u64(&cg.rodata, base_off + 8, u64(len(sv)))
+			s_off := rodata_add_aligned_bytes(cg, transmute([]u8)sv, elem_align)
+			static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, s_off)
+			elem_count := u64(len(sv)) / u64(elem_size) if elem_size > 1 else u64(len(sv))
+			static_patch_scalar(cg, dst, relocs, base_off + 8, 8, elem_count)
 		}
 		return
 	}
-	if (t.kind == .Array || t.kind == .Simd) && n.kind == .Expr_Compound {
-		elem_size := p.types[t.element_type].size
-		idx := u32(0)
-		cur := n.b
-		for cur != parser.NO_NODE {
-			en := f.ast.nodes[cur]
-			target_idx := idx
-			val_node := cur
-			if en.kind == .Field_Init {
-				cval, _ := checker.eval_field_init_key_int(p, fi, cur, t.index_enum)
-				kv := cval - (t.array_low if t.index_enum != 0 else 0)
-				target_idx = u32(kv)
-				idx = target_idx + 1
-				val_node = en.a
-			} else {
-				idx += 1
+	if t.kind == .Array || t.kind == .Simd {
+		if n.kind == .Expr_Compound {
+			elem_size := p.types[t.element_type].size
+			idx := u32(0)
+			cur := n.b
+			for cur != parser.NO_NODE {
+				en := f.ast.nodes[cur]
+				target_idx := idx
+				val_node := cur
+				if en.kind == .Field_Init {
+					cval, _ := checker.eval_field_init_key_int(p, fi, cur, t.index_enum)
+					kv := cval - (t.array_low if t.index_enum != 0 else 0)
+					target_idx = u32(kv)
+					idx = target_idx + 1
+					val_node = en.a
+				} else {
+					idx += 1
+				}
+				if target_idx < t.array_length {
+					write_const_expr_into(cg, dst, relocs, fi, t.element_type, val_node, base_off + target_idx * elem_size)
+				}
+				cur = en.next
 			}
-			if target_idx < t.array_length {
-				write_const_expr_to_rodata(cg, fi, t.element_type, val_node, base_off + target_idx * elem_size)
-			}
-			cur = en.next
+			return
+		}
+		sv, sok := checker.eval_const_string(p, fi, cur_node)
+		if sok && len(sv) > 0 {
+			n_copy := len(sv)
+			if u32(n_copy) > t.size do n_copy = int(t.size)
+			static_copy_bytes(cg, dst, relocs, base_off, (transmute([]u8)sv)[:n_copy])
 		}
 		return
 	}
 	if checker.type_is_float(p, utid) {
 		fv, _ := checker.eval_const_float(p, fi, cur_node)
 		if t.size == 4 {
-			patch_u32(&cg.rodata, base_off, transmute(u32)f32(fv))
+			static_patch_scalar(cg, dst, relocs, base_off, 4, u64(transmute(u32)f32(fv)))
 		} else {
-			patch_u64(&cg.rodata, base_off, transmute(u64)fv)
+			static_patch_scalar(cg, dst, relocs, base_off, 8, transmute(u64)fv)
 		}
 		return
 	}
@@ -12657,7 +12883,13 @@ write_const_expr_to_rodata :: proc(cg: ^Codegen, fi: u32, tid: u32, node: u32, b
 	if utid == checker.TYPE_TYPEID && v > 0 && u64(v) < u64(p.type_count) {
 		rtti_record_root_tid(cg, u32(v))
 	}
-	rodata_patch_scalar(cg, base_off, t.size, u64(v))
+	v_hi := u64(0xFFFFFFFFFFFFFFFF) if (t.size == 16 && t.is_signed && v < 0) else u64(0)
+	static_patch_scalar(cg, dst, relocs, base_off, t.size, u64(v), v_hi)
+}
+
+// Recursively writes a compile-time constant expression of type `tid` into `cg.rodata` at `base_off`.
+write_const_expr_to_rodata :: proc(cg: ^Codegen, fi: u32, tid: u32, node: u32, base_off: u32) {
+	write_const_expr_into(cg, nil, nil, fi, tid, node, base_off)
 }
 
 emit_constant_array_rodata :: proc(cg: ^Codegen, sym_id: u32) {
@@ -12680,7 +12912,7 @@ emit_constant_array_rodata :: proc(cg: ^Codegen, sym_id: u32) {
 	f := &p.files[sym.file_index]
 	decl := f.ast.nodes[sym.decl_node]
 	base_off := cg.rodata.length
-	for _ in 0 ..< arr_t.size do emit_u8(&cg.rodata, 0)
+	buf_append_zeros(&cg.rodata, arr_t.size)
 	write_const_expr_to_rodata(cg, sym.file_index, sym.type_id, decl.b, base_off)
 }
 
