@@ -5,9 +5,12 @@
 // deterministic machine code directly into `Codegen.code` / `Codegen.patches`.
 
 #import "std:memory"
+#import "std:os"
 #import "std:lang/parser"
 #import "../checker"
 #import "../ir"
+
+SSA_ARENA_SIZE :: 16 * 1024 * 1024
 
 Ssa_Emitter :: struct {
 	cg:               ^Codegen,
@@ -803,7 +806,14 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: u32) #no_bounds_check {
 						emit_movsf_store(&cg.code, REG_RSP, off, xr, fn.types[arg_v] == .Float_64)
 					} else {
 						gr := ssa_use_gpr(em, arg_v, REG_RAX)
-						emit_store_mem(&cg.code, REG_RSP, off, gr, 8)
+						sz := p.types[checker.type_unwrap_distinct(p, pf.type_id)].size
+						if sz == 1 || sz == 2 || sz == 4 {
+							if gr != REG_RAX do emit_mov_rr(&cg.code, REG_RAX, gr)
+							emit_extend(&cg.code, REG_RAX, sz, scalar_load_signed(p, pf.type_id))
+							emit_store_mem(&cg.code, REG_RSP, off, REG_RAX, 8)
+						} else {
+							emit_store_mem(&cg.code, REG_RSP, off, gr, 8)
+						}
 					}
 				} else if abi_passes_shared_param_by_value(p, &callee_abi, pf.type_id) {
 					sz := p.types[checker.type_unwrap_distinct(p, pf.type_id)].size
@@ -854,6 +864,14 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: u32) #no_bounds_check {
 			if ir.type_is_scalar(p, pf.type_id) && checker.type_is_float(p, pf.type_id) {
 				xr := abi_float_argument_register(&callee_abi, slot)
 				emit_movsf_load(&cg.code, xr, REG_RSP, i32(slot * 8), p.types[checker.type_unwrap_distinct(p, pf.type_id)].size != 4)
+			} else if ir.type_is_scalar(p, pf.type_id) {
+				gr := abi_integer_argument_register(&callee_abi, slot)
+				sz := p.types[checker.type_unwrap_distinct(p, pf.type_id)].size
+				if sz == 1 || sz == 2 || sz == 4 {
+					emit_load_mem(&cg.code, gr, REG_RSP, i32(slot * 8), sz, scalar_load_signed(p, pf.type_id))
+				} else {
+					emit_load_mem(&cg.code, gr, REG_RSP, i32(slot * 8), 8, false)
+				}
 			} else {
 				gr := abi_integer_argument_register(&callee_abi, slot)
 				emit_load_mem(&cg.code, gr, REG_RSP, i32(slot * 8), 8, false)
@@ -906,8 +924,14 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: u32) #no_bounds_check {
 			emit_movsf_load(&cg.code, xr, REG_RSP, i32((i + sret_shift) * 8), fn.types[arg_v] == .Float_64)
 			flt_idx += 1
 		} else {
+			pf := &p.fields[cpt.first_field + i]
 			gr := abi_integer_argument_register(&callee_abi, int_idx)
-			emit_load_mem(&cg.code, gr, REG_RSP, i32((i + sret_shift) * 8), 8, false)
+			sz := p.types[checker.type_unwrap_distinct(p, pf.type_id)].size
+			if sz == 1 || sz == 2 || sz == 4 {
+				emit_load_mem(&cg.code, gr, REG_RSP, i32((i + sret_shift) * 8), sz, scalar_load_signed(p, pf.type_id))
+			} else {
+				emit_load_mem(&cg.code, gr, REG_RSP, i32((i + sret_shift) * 8), 8, false)
+			}
 			int_idx += 1
 		}
 	}
@@ -2169,11 +2193,13 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 	if !ssa_is_standard_abi(cg, sym.type_id, &proc_abi) do return false
 	if proc_abi.return_kind != .Return do return false
 
-	// Reuse a dedicated per-procedure SSA scratch arena so compiling thousands of procedures never exhausts `cg.arena`.
+	// Reuse a dedicated per-procedure SSA scratch arena backed by compact OS memory so
+	// compiling thousands of procedures never inflates `cg.arena` and matches parallel worker capacity.
 	if !cg.ssa_arena_ready {
-		scratch, sok := memory.arena_allocate_bytes_uninitialized(cg.arena, 64 * 1024 * 1024, 16)
+		scratch, sok := os.memory_allocate(SSA_ARENA_SIZE)
 		if !sok do return false
-		cg.ssa_arena = memory.arena_make(scratch)
+		cg.ssa_arena_slab = scratch
+		cg.ssa_arena = memory.arena_make_zeroed(scratch)
 		cg.ssa_arena_ready = true
 	}
 	ssa_mark := memory.arena_mark(&cg.ssa_arena)
@@ -2427,7 +2453,11 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 		patch_rel32(&cg.code, em.ret_patches[ri], epilogue_pos)
 	}
 	pt := &p.types[sym.type_id]
-	if !cg.is_entry_main && proc_abi.indirect_return_mode == .Dedicated_Register && pt.field_count == 0 && pt.return_count == 1 && is_scalar_type(p, pt.return_type) && !checker.type_is_float(p, pt.return_type) {
+	if !cg.is_entry_main && proc_abi.integer_return_count > 0 && proc_abi.indirect_return_in_return_register && uses_sret {
+		// Win64 and SysV indirect `sret` ABI require returning the hidden `sret` pointer in `rax`.
+		int_ret_reg := register_hardware_index(proc_abi.integer_returns[0])
+		emit_load_mem(&cg.code, int_ret_reg, REG_RBP, -8, 8, false)
+	} else if !cg.is_entry_main && proc_abi.indirect_return_mode == .Dedicated_Register && pt.field_count == 0 && pt.return_count == 1 && is_scalar_type(p, pt.return_type) && !checker.type_is_float(p, pt.return_type) {
 		// Mirror 0-arg scalar Formula return into RAX (matching `codegen.fm:13375`).
 		emit_load_mem(&cg.code, REG_RDI, REG_RBP, -8, 8, false)
 		emit_load_mem(&cg.code, REG_RAX, REG_RDI, 0, p.types[pt.return_type].size, scalar_load_signed(p, pt.return_type))

@@ -7,10 +7,21 @@
 #import "base:intrinsics"
 #import "base:target"
 #import "std:memory"
+#import "std:os"
 #import "std:strings"
+#import "std:threads"
 #import "std:lang/lexer"
 #import "std:lang/parser"
 #import "std:sys/windows"
+
+MAX_COMPILER_THREADS :: u32(16)
+
+default_thread_count :: proc() -> u32 {
+	cores := os.processor_count()
+	if cores < 1 do return 1
+	if u32(cores) > MAX_COMPILER_THREADS do return MAX_COMPILER_THREADS
+	return u32(cores)
+}
 
 // Linux x86-64 syscall numbers used by the self-hosted compiler.
 SYS_READ       :: uintptr(0)
@@ -714,6 +725,7 @@ Program :: struct {
 	output_dir:          string,
 	release_mode:        bool,
 	no_simd:             bool,
+	thread_count:        u32,
 	waiting_mode:        bool,
 	waiting_hit:         bool,
 	workspace_emit_hook: Workspace_Emit_Hook,
@@ -991,7 +1003,7 @@ sys_list_fm_files :: proc(arena: ^memory.Arena, folder: string) -> (names: []str
 		wpat, _, wpok := win_utf8_to_utf16(arena, pattern, true)
 		if !wpok do return nil, false
 
-		list_cap :: 512
+		list_cap := 64
 		list_bytes, lb_ok := memory.arena_allocate_bytes(arena, list_cap * size_of(string), align_of(string))
 		if !lb_ok do return nil, false
 		result := ([^]string)(raw_data(list_bytes))[:list_cap]
@@ -1012,7 +1024,19 @@ sys_list_fm_files :: proc(arena: ^memory.Arena, folder: string) -> (names: []str
 					_ = windows.FindClose(handle)
 					return nil, false
 				}
-				if strings.has_suffix(entry_name, ".fm") && count < list_cap {
+				if strings.has_suffix(entry_name, ".fm") {
+					if count >= list_cap {
+						new_cap := list_cap * 2
+						nb, nok := memory.arena_allocate_bytes(arena, new_cap * size_of(string), align_of(string))
+						if !nok {
+							_ = windows.FindClose(handle)
+							return nil, false
+						}
+						next := ([^]string)(raw_data(nb))[:new_cap]
+						for ci in 0 ..< count do next[ci] = result[ci]
+						result = next
+						list_cap = new_cap
+					}
 					result[count] = entry_name
 					count += 1
 				}
@@ -1037,14 +1061,15 @@ sys_list_fm_files :: proc(arena: ^memory.Arena, folder: string) -> (names: []str
 		fd := i64(intrinsics.syscall(SYS_OPENAT, AT_FDCWD, uintptr(cpath), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0))
 		if fd < 0 do return nil, false
 
-		// Allocate 16 KiB dirent buffer + room for up to 256 .fm files per module.
+		// Allocate 16 KiB dirent buffer and dynamically growing `.fm` filename list.
 		dir_buf, db_ok := memory.arena_allocate_bytes(arena, 16384, 8)
-		list_bytes, lb_ok := memory.arena_allocate_bytes(arena, 256 * size_of(string), align_of(string))
+		list_cap := 64
+		list_bytes, lb_ok := memory.arena_allocate_bytes(arena, list_cap * size_of(string), align_of(string))
 		if !db_ok || !lb_ok {
 			_ = intrinsics.syscall(SYS_CLOSE, uintptr(fd))
 			return nil, false
 		}
-		result := ([^]string)(raw_data(list_bytes))[:256]
+		result := ([^]string)(raw_data(list_bytes))[:list_cap]
 		count := 0
 
 		for {
@@ -1065,11 +1090,23 @@ sys_list_fm_files :: proc(arena: ^memory.Arena, folder: string) -> (names: []str
 					name_end += 1
 				}
 				entry_name := transmute(string)(dir_buf[name_start:name_end])
-				if strings.has_suffix(entry_name, ".fm") && count < 256 {
+				if strings.has_suffix(entry_name, ".fm") {
 					cloned, cloned_ok := memory.arena_clone_string(arena, entry_name)
 					if !cloned_ok {
 						_ = intrinsics.syscall(SYS_CLOSE, uintptr(fd))
 						return nil, false
+					}
+					if count >= list_cap {
+						new_cap := list_cap * 2
+						nb, nok := memory.arena_allocate_bytes(arena, new_cap * size_of(string), align_of(string))
+						if !nok {
+							_ = intrinsics.syscall(SYS_CLOSE, uintptr(fd))
+							return nil, false
+						}
+						next := ([^]string)(raw_data(nb))[:new_cap]
+						for ci in 0 ..< count do next[ci] = result[ci]
+						result = next
+						list_cap = new_cap
 					}
 					result[count] = cloned
 					count += 1
@@ -1366,6 +1403,28 @@ module_find_or_add :: proc(program: ^Program, path: string, is_intrinsics: bool,
 	return id
 }
 
+extract_file_private :: proc(src: string) -> u8 {
+	file_priv := u8(0)
+	sbytes := transmute([]u8)src
+	p := 0
+	for p < len(sbytes) {
+		ls := p
+		for p < len(sbytes) && sbytes[p] != '\n' do p += 1
+		line := strings.trim_space(src[ls:p])
+		if p < len(sbytes) do p += 1
+		if len(line) == 0 || strings.has_prefix(line, "//") do continue
+		if strings.has_prefix(line, "#+private") {
+			rest := strings.trim_space(line[9:])
+			if rest == "file" do file_priv = 2
+			else if file_priv == 0 do file_priv = 1
+			continue
+		}
+		if strings.has_prefix(line, "#+") do continue
+		break
+	}
+	return file_priv
+}
+
 load_synthetic_file :: proc(program: ^Program, path: string, src: string, module_index: u32) -> bool {
 	toks, lex_ok := lexer.tokenize(program.arena, src)
 	if !lex_ok {
@@ -1382,26 +1441,7 @@ load_synthetic_file :: proc(program: ^Program, path: string, src: string, module
 	nt_bytes, ok1 := memory.arena_allocate_bytes(program.arena, int(ast.node_count + 1) * size_of(u32), align_of(u32))
 	ns_bytes, ok2 := memory.arena_allocate_bytes(program.arena, int(ast.node_count + 1) * size_of(u32), align_of(u32))
 	if !ok1 || !ok2 do return false
-	file_priv := u8(0)
-	{
-		sbytes := transmute([]u8)src
-		p := 0
-		for p < len(sbytes) {
-			ls := p
-			for p < len(sbytes) && sbytes[p] != '\n' do p += 1
-			line := strings.trim_space(src[ls:p])
-			if p < len(sbytes) do p += 1
-			if len(line) == 0 || strings.has_prefix(line, "//") do continue
-			if strings.has_prefix(line, "#+private") {
-				rest := strings.trim_space(line[9:])
-				if rest == "file" do file_priv = 2
-				else if file_priv == 0 do file_priv = 1
-				continue
-			}
-			if strings.has_prefix(line, "#+") do continue
-			break
-		}
-	}
+	file_priv := extract_file_private(src)
 	program.files[file_id] = Source_File{
 		path         = path,
 		module_index = module_index,
@@ -1457,26 +1497,7 @@ load_single_file :: proc(program: ^Program, path: string, module_index: u32, che
 	nt_bytes, ok1 := memory.arena_allocate_bytes(program.arena, int(ast.node_count + 1) * size_of(u32), align_of(u32))
 	ns_bytes, ok2 := memory.arena_allocate_bytes(program.arena, int(ast.node_count + 1) * size_of(u32), align_of(u32))
 	if !ok1 || !ok2 do return false
-	file_priv := u8(0)
-	{
-		sbytes := transmute([]u8)src
-		p := 0
-		for p < len(sbytes) {
-			ls := p
-			for p < len(sbytes) && sbytes[p] != '\n' do p += 1
-			line := strings.trim_space(src[ls:p])
-			if p < len(sbytes) do p += 1
-			if len(line) == 0 || strings.has_prefix(line, "//") do continue
-			if strings.has_prefix(line, "#+private") {
-				rest := strings.trim_space(line[9:])
-				if rest == "file" do file_priv = 2
-				else if file_priv == 0 do file_priv = 1
-				continue
-			}
-			if strings.has_prefix(line, "#+") do continue
-			break
-		}
-	}
+	file_priv := extract_file_private(src)
 	program.files[file_id] = Source_File{
 		path         = path,
 		module_index = module_index,
@@ -1493,6 +1514,175 @@ load_single_file :: proc(program: ^Program, path: string, module_index: u32, che
 	if len(program.modules[module_index].name) == 0 {
 		program.modules[module_index].name = ast.module_name
 	} else if len(ast.module_name) > 0 && program.modules[module_index].name != ast.module_name {
+		program_error(program, file_id, 0, "the files of a source module name one module")
+		return false
+	}
+	return true
+}
+
+Load_File_Task :: struct {
+	module_index:     u32,
+	path:             string,
+	check_build_tags: bool,
+	read_ok:          bool,
+	skipped_tag:      bool,
+	lex_ok:           bool,
+	parse_ok:         bool,
+	fallback_serial:  bool,
+	file_private:     u8,
+	ast:              parser.Ast,
+	node_types:       []u32,
+	node_symbols:     []u32,
+	read_ns:          i64,
+	lex_ns:           i64,
+	parse_ns:         i64,
+}
+
+Load_Worker_State :: struct {
+	program:    ^Program,
+	tasks:      []Load_File_Task,
+	next_index: ^Atomic(u32),
+	arena:      memory.Arena,
+	sub_start:  int,
+}
+
+arena_carve_sub :: proc(parent: ^memory.Arena, size: int) -> (sub: memory.Arena, start: int, ok: bool) {
+	if parent == nil || size <= 0 do return memory.Arena{}, 0, false
+	aligned_start := memory.align_forward(parent.used, 4096)
+	if aligned_start < parent.used || aligned_start + size > len(parent.buffer) {
+		return memory.Arena{}, 0, false
+	}
+	sub_buf := parent.buffer[aligned_start : aligned_start + size]
+	sub_touched := 0
+	if parent.touched > aligned_start {
+		sub_touched = parent.touched - aligned_start
+		if sub_touched > size do sub_touched = size
+	}
+	parent.used = aligned_start + size
+	return memory.Arena{buffer = sub_buf, used = 0, touched = sub_touched}, aligned_start, true
+}
+
+arena_commit_sub_touched :: proc(parent: ^memory.Arena, start: int, sub: ^memory.Arena) {
+	if parent == nil || sub == nil do return
+	if sub.touched > 0 {
+		end_touched := start + sub.touched
+		if end_touched > parent.touched do parent.touched = end_touched
+	}
+}
+
+load_worker_run :: proc(w: ^Load_Worker_State) {
+	p := w.program
+	a := &w.arena
+	task_count := len(w.tasks)
+	for {
+		idx := int(w.next_index.add(1, .Relaxed))
+		if idx >= task_count do break
+		t := &w.tasks[idx]
+		mark := memory.arena_mark(a)
+		if memory.arena_remaining(a) < 1024 * 1024 {
+			t.fallback_serial = true
+			continue
+		}
+		t0 := p.timing_clock() if p.timing_clock != nil else 0
+		bytes, read_ok := sys_read_file(a, t.path)
+		if !read_ok {
+			if memory.arena_remaining(a) < 1024 * 1024 {
+				memory.arena_reset(a, mark)
+				t.fallback_serial = true
+			} else {
+				t.read_ok = false
+			}
+			continue
+		}
+		t1 := p.timing_clock() if p.timing_clock != nil else 0
+		t.read_ns = t1 - t0
+		t.read_ok = true
+		src := transmute(string)bytes
+		if t.check_build_tags && !source_matches_build_tags(p, src) {
+			memory.arena_reset(a, mark)
+			t.skipped_tag = true
+			continue
+		}
+		t2 := p.timing_clock() if p.timing_clock != nil else 0
+		toks, lex_ok := lexer.tokenize(a, src)
+		if !lex_ok {
+			if memory.arena_remaining(a) < 512 * 1024 {
+				memory.arena_reset(a, mark)
+				t.fallback_serial = true
+			} else {
+				t.lex_ok = false
+			}
+			continue
+		}
+		t3 := p.timing_clock() if p.timing_clock != nil else 0
+		t.lex_ns = t3 - t2
+		t.lex_ok = true
+		ast, parse_ok := parser.parse_file(a, src, toks)
+		t4 := p.timing_clock() if p.timing_clock != nil else 0
+		t.parse_ns = t4 - t3
+		if !parse_ok && memory.arena_remaining(a) < 512 * 1024 {
+			memory.arena_reset(a, mark)
+			t.fallback_serial = true
+			continue
+		}
+		nt_bytes, ok1 := memory.arena_allocate_bytes(a, int(ast.node_count + 1) * size_of(u32), align_of(u32))
+		ns_bytes, ok2 := memory.arena_allocate_bytes(a, int(ast.node_count + 1) * size_of(u32), align_of(u32))
+		if !ok1 || !ok2 {
+			memory.arena_reset(a, mark)
+			t.fallback_serial = true
+			continue
+		}
+		t.parse_ok = parse_ok
+		t.ast = ast
+		t.file_private = extract_file_private(src)
+		t.node_types = ([^]u32)(raw_data(nt_bytes))[:ast.node_count + 1]
+		t.node_symbols = ([^]u32)(raw_data(ns_bytes))[:ast.node_count + 1]
+	}
+}
+
+load_worker_entry :: proc "contextless" (raw: rawptr) {
+	push_context() {
+		load_worker_run((^Load_Worker_State)(raw))
+	}
+}
+
+commit_loaded_task :: proc(program: ^Program, t: ^Load_File_Task) -> bool {
+	if t.fallback_serial {
+		return load_single_file(program, t.path, t.module_index, t.check_build_tags)
+	}
+	if !t.read_ok {
+		program_error(program, 0xFFFFFFFF, 0, t.path)
+		return false
+	}
+	if t.skipped_tag {
+		return true
+	}
+	if !t.lex_ok {
+		program_error(program, 0xFFFFFFFF, 0, "lexical error")
+		return false
+	}
+	if int(program.file_count) >= len(program.files) {
+		program_error(program, 0xFFFFFFFF, 0, "file table capacity exceeded")
+		return false
+	}
+	file_id := program.file_count
+	program.file_count += 1
+	program.files[file_id] = Source_File{
+		path         = t.path,
+		module_index = t.module_index,
+		origin_file  = file_id,
+		file_private = t.file_private,
+		ast          = t.ast,
+		node_types   = t.node_types,
+		node_symbols = t.node_symbols,
+	}
+	if !t.parse_ok {
+		program_error(program, file_id, t.ast.error_token, t.ast.error_text)
+		return false
+	}
+	if len(program.modules[t.module_index].name) == 0 {
+		program.modules[t.module_index].name = t.ast.module_name
+	} else if len(t.ast.module_name) > 0 && program.modules[t.module_index].name != t.ast.module_name {
 		program_error(program, file_id, 0, "the files of a source module name one module")
 		return false
 	}
@@ -1597,47 +1787,208 @@ load_program :: proc(program: ^Program, root_path: string, extra_source: string 
 	norm_root := path_normalize(program.arena, root_path)
 	_ = module_find_or_add(program, norm_root, false, false)
 
+	max_workers := int(program.thread_count)
+	if max_workers > int(MAX_COMPILER_THREADS) do max_workers = int(MAX_COMPILER_THREADS)
+
+	// Reusable per-worker sub-arenas carved lazily once on the first parallel wave.
+	workers: [MAX_COMPILER_THREADS]Load_Worker_State
+	workers_ready := false
+	worker_pool_count := 0
+	defer {
+		if workers_ready {
+			for wi in 0 ..< worker_pool_count {
+				arena_commit_sub_touched(program.arena, workers[wi].sub_start, &workers[wi].arena)
+			}
+		}
+	}
+
+	// Reusable wave task buffer (grows on demand in program.arena).
+	wave_tasks: []Load_File_Task
+	wave_mod_start: [512]int
+	wave_mod_count: [512]int
+	wave_mod_dir_err: [512]bool
+
 	cursor := u32(0)
 	for cursor < program.module_count {
-		mod := &program.modules[cursor]
-		mod.first_file = program.file_count
-		if !mod.is_intrinsics {
-			if mod.path == "base:target" {
-				tos := program.target_os
-				if len(tos) == 0 do tos = "Linux"
-				tb := strings.builder_make(program.arena)
-				_ = strings.builder_append_string(&tb, "#module target\nArch :: enum u8 { Unknown, amd64, i386, arm32, arm64, wasm32, wasm64p32, riscv64 }\nOs :: enum u8 { Unknown, Windows, Darwin, Linux, Essence, FreeBSD, OpenBSD, NetBSD, Haiku, WASI, JS, Orca, Freestanding, Modus }\nEndian :: enum u8 { Unknown, Little, Big }\nARCH :: Arch.amd64\nENDIAN :: Endian.Little\nOS :: Os.")
-				_ = strings.builder_append_string(&tb, tos)
-				_ = strings.builder_append_byte(&tb, '\n')
-				if !load_synthetic_file(program, "base:target/target.fm", strings.builder_to_string(&tb), cursor) do return false
-			} else if mod.path == "base:compiler" {
-				csrc := "#module compiler\nWorkspace :: distinct int\nMessage :: enum int { Complete = 0, Typechecked = 1, Phase = 2, Output = 3 }\nPhase :: enum int { None = 0, Typechecked_All = 1, Generated_All = 2 }\nDeclaration_Kind :: enum int { Constant = 0, Variable = 1, Procedure = 2, Type = 3 }\nHost_Os :: enum int { Unknown = 0, Linux = 1, Windows = 2 }\nHOST_OS :: Host_Os.Unknown\n"
-				if !load_synthetic_file(program, "base:compiler/compiler.fm", csrc, cursor) do return false
-			} else if mod.path == "base:runtime" {
-				rsrc := "#module runtime\n#import \"base:intrinsics\"\n#import \"base:target\"\n#if target.OS == .Windows {\n#foreign _ {\n\tVirtualAlloc :: proc \"win64\" (address: rawptr, size: uint, alloc_type: u32, protect: u32) -> rawptr ---\n\tVirtualFree  :: proc \"win64\" (address: rawptr, size: uint, free_type: u32) -> i32 ---\n}\n}\nheap_alloc :: proc \"contextless\" (size: int, zero_memory := true) -> rawptr {\n\tresult: rawptr\n\t#if target.OS == .Linux {\n\t\ttotal := uintptr(size) + 16\n\t\taddress := intrinsics.syscall(9, 0, total, 3, 0x22, ~uintptr(0), 0)\n\t\tif size >= 0 && address < ~uintptr(4095) {\n\t\t\t(^uintptr)(address)^ = total\n\t\t\tresult = rawptr(address + 16)\n\t\t}\n\t} else #if target.OS == .Windows {\n\t\tif size >= 0 {\n\t\t\talloc_size := uint(size) if size > 0 else uint(1)\n\t\t\tresult = VirtualAlloc(nil, alloc_size, 0x3000, 0x04)\n\t\t}\n\t} else {\n\t\tintrinsics.trap()\n\t}\n\treturn result\n}\nheap_free :: proc \"contextless\" (pointer: rawptr) {\n\t#if target.OS == .Linux {\n\t\tif pointer != nil {\n\t\t\tstart := uintptr(pointer) - 16\n\t\t\tintrinsics.syscall(11, start, (^uintptr)(start)^)\n\t\t}\n\t} else #if target.OS == .Windows {\n\t\tif pointer != nil {\n\t\t\t_ = VirtualFree(pointer, 0, 0x8000)\n\t\t}\n\t} else {\n\t\tintrinsics.trap()\n\t}\n}\n"
-				if !load_synthetic_file(program, "base:runtime/runtime.fm", rsrc, cursor) do return false
-			} else if strings.has_suffix(mod.path, ".fm") {
-				if !load_single_file(program, mod.path, cursor, false) do return false
+		wave_start := cursor
+		wave_end := program.module_count
+		wave_mods := int(wave_end - wave_start)
+
+		// Collect all file-loading tasks for every module in the current BFS wave.
+		task_count := 0
+		for mi in 0 ..< wave_mods {
+			mod_id := wave_start + u32(mi)
+			mod := &program.modules[mod_id]
+			wave_mod_start[mi] = task_count
+			wave_mod_count[mi] = 0
+			wave_mod_dir_err[mi] = false
+			if mod.is_intrinsics || mod.path == "base:target" || mod.path == "base:compiler" || mod.path == "base:runtime" {
+				continue
+			}
+			if strings.has_suffix(mod.path, ".fm") {
+				if task_count >= len(wave_tasks) {
+					new_cap := 64 if len(wave_tasks) == 0 else len(wave_tasks) * 2
+					raw, ok := memory.arena_allocate_bytes(program.arena, new_cap * size_of(Load_File_Task), align_of(Load_File_Task))
+					if !ok do return false
+					next := ([^]Load_File_Task)(raw_data(raw))[:new_cap]
+					for ti in 0 ..< task_count do next[ti] = wave_tasks[ti]
+					wave_tasks = next
+				}
+				wave_tasks[task_count] = Load_File_Task{
+					module_index     = mod_id,
+					path             = mod.path,
+					check_build_tags = false,
+				}
+				task_count += 1
+				wave_mod_count[mi] = 1
 			} else {
 				fm_names, list_ok := sys_list_fm_files(program.arena, mod.path)
 				if !list_ok || len(fm_names) == 0 {
-					program_error(program, 0xFFFFFFFF, 0, "cannot read module folder or folder has no .fm files")
-					return false
+					wave_mod_dir_err[mi] = true
+					continue
 				}
 				for name in fm_names {
 					if !file_name_matches_target(program, name) do continue
-					if cursor != 0 && file_name_is_test(name) do continue
+					if mod_id != 0 && file_name_is_test(name) do continue
 					full := path_join(program.arena, mod.path, name)
-					if !load_single_file(program, full, cursor, true) do return false
+					if task_count >= len(wave_tasks) {
+						new_cap := 64 if len(wave_tasks) == 0 else len(wave_tasks) * 2
+						raw, ok := memory.arena_allocate_bytes(program.arena, new_cap * size_of(Load_File_Task), align_of(Load_File_Task))
+						if !ok do return false
+						next := ([^]Load_File_Task)(raw_data(raw))[:new_cap]
+						for ti in 0 ..< task_count do next[ti] = wave_tasks[ti]
+						wave_tasks = next
+					}
+					wave_tasks[task_count] = Load_File_Task{
+						module_index     = mod_id,
+						path             = full,
+						check_build_tags = true,
+					}
+					task_count += 1
+					wave_mod_count[mi] += 1
 				}
 			}
-			if cursor == 0 && len(extra_source) > 0 {
-				if !load_synthetic_file(program, "<harness>", extra_source, cursor) do return false
+		}
+
+		// Run file read + lex + parse in parallel when the wave has enough files.
+		used_parallel := false
+		if max_workers >= 2 && task_count >= 4 {
+			if !workers_ready {
+				rem := memory.arena_remaining(program.arena)
+				per_worker := rem / (max_workers * 3)
+				if per_worker > 24 * 1024 * 1024 do per_worker = 24 * 1024 * 1024
+				per_worker = (per_worker / 4096) * 4096
+				if per_worker >= 4 * 1024 * 1024 {
+					ok_all := true
+					for wi in 0 ..< max_workers {
+						sub, sub_start, sok := arena_carve_sub(program.arena, per_worker)
+						if !sok {
+							ok_all = false
+							break
+						}
+						workers[wi] = Load_Worker_State{
+							program   = program,
+							arena     = sub,
+							sub_start = sub_start,
+						}
+						worker_pool_count = wi + 1
+					}
+					if ok_all && worker_pool_count >= 2 {
+						workers_ready = true
+					}
+				}
+			}
+			if workers_ready {
+				active_workers := worker_pool_count
+				if active_workers > task_count do active_workers = task_count
+				next_idx: Atomic(u32)
+				next_idx.store(0, .Release)
+				task_slice := wave_tasks[:task_count]
+				t_wave0 := program.timing_clock() if program.timing_clock != nil else 0
+				handles: [MAX_COMPILER_THREADS]threads.Thread
+				spawned := 0
+				for wi in 1 ..< active_workers {
+					workers[wi].program = program
+					workers[wi].tasks = task_slice
+					workers[wi].next_index = &next_idx
+					th, tok := threads.thread_spawn(load_worker_entry, rawptr(&workers[wi]))
+					if tok {
+						handles[spawned] = th
+						spawned += 1
+					}
+				}
+				workers[0].program = program
+				workers[0].tasks = task_slice
+				workers[0].next_index = &next_idx
+				load_worker_run(&workers[0])
+				for si in 0 ..< spawned {
+					_ = threads.thread_join(&handles[si])
+				}
+				t_wave1 := program.timing_clock() if program.timing_clock != nil else 0
+				if program.timing_clock != nil {
+					wave_wall := t_wave1 - t_wave0
+					sum_read := i64(0)
+					sum_lex := i64(0)
+					sum_parse := i64(0)
+					for ti in 0 ..< task_count {
+						sum_read += task_slice[ti].read_ns
+						sum_lex += task_slice[ti].lex_ns
+						sum_parse += task_slice[ti].parse_ns
+					}
+					sum_all := sum_read + sum_lex + sum_parse
+					if sum_all > 0 {
+						program.timing_read_ns += (wave_wall * sum_read) / sum_all
+						program.timing_lex_ns += (wave_wall * sum_lex) / sum_all
+						program.timing_parse_ns += (wave_wall * sum_parse) / sum_all
+					}
+				}
+				used_parallel = true
 			}
 		}
-		mod.file_count = program.file_count - mod.first_file
-		if !resolve_module_imports(program, cursor) do return false
-		cursor += 1
+
+		// Commit every module in the wave in deterministic canonical order, then resolve imports.
+		for mi in 0 ..< wave_mods {
+			mod_id := wave_start + u32(mi)
+			mod := &program.modules[mod_id]
+			mod.first_file = program.file_count
+			if !mod.is_intrinsics {
+				if mod.path == "base:target" {
+					tos := program.target_os
+					if len(tos) == 0 do tos = "Linux"
+					tb := strings.builder_make(program.arena)
+					_ = strings.builder_append_string(&tb, "#module target\nArch :: enum u8 { Unknown, amd64, i386, arm32, arm64, wasm32, wasm64p32, riscv64 }\nOs :: enum u8 { Unknown, Windows, Darwin, Linux, Essence, FreeBSD, OpenBSD, NetBSD, Haiku, WASI, JS, Orca, Freestanding, Modus }\nEndian :: enum u8 { Unknown, Little, Big }\nARCH :: Arch.amd64\nENDIAN :: Endian.Little\nOS :: Os.")
+					_ = strings.builder_append_string(&tb, tos)
+					_ = strings.builder_append_byte(&tb, '\n')
+					if !load_synthetic_file(program, "base:target/target.fm", strings.builder_to_string(&tb), mod_id) do return false
+				} else if mod.path == "base:compiler" {
+					csrc := "#module compiler\nWorkspace :: distinct int\nMessage :: enum int { Complete = 0, Typechecked = 1, Phase = 2, Output = 3 }\nPhase :: enum int { None = 0, Typechecked_All = 1, Generated_All = 2 }\nDeclaration_Kind :: enum int { Constant = 0, Variable = 1, Procedure = 2, Type = 3 }\nHost_Os :: enum int { Unknown = 0, Linux = 1, Windows = 2 }\nHOST_OS :: Host_Os.Unknown\n"
+					if !load_synthetic_file(program, "base:compiler/compiler.fm", csrc, mod_id) do return false
+				} else if mod.path == "base:runtime" {
+					rsrc := "#module runtime\n#import \"base:intrinsics\"\n#import \"base:target\"\n#if target.OS == .Windows {\n#foreign _ {\n\tVirtualAlloc :: proc \"win64\" (address: rawptr, size: uint, alloc_type: u32, protect: u32) -> rawptr ---\n\tVirtualFree  :: proc \"win64\" (address: rawptr, size: uint, free_type: u32) -> i32 ---\n}\n}\nheap_alloc :: proc \"contextless\" (size: int, zero_memory := true) -> rawptr {\n\tresult: rawptr\n\t#if target.OS == .Linux {\n\t\ttotal := uintptr(size) + 16\n\t\taddress := intrinsics.syscall(9, 0, total, 3, 0x22, ~uintptr(0), 0)\n\t\tif size >= 0 && address < ~uintptr(4095) {\n\t\t\t(^uintptr)(address)^ = total\n\t\t\tresult = rawptr(address + 16)\n\t\t}\n\t} else #if target.OS == .Windows {\n\t\tif size >= 0 {\n\t\t\talloc_size := uint(size) if size > 0 else uint(1)\n\t\t\tresult = VirtualAlloc(nil, alloc_size, 0x3000, 0x04)\n\t\t}\n\t} else {\n\t\tintrinsics.trap()\n\t}\n\treturn result\n}\nheap_free :: proc \"contextless\" (pointer: rawptr) {\n\t#if target.OS == .Linux {\n\t\tif pointer != nil {\n\t\t\tstart := uintptr(pointer) - 16\n\t\t\tintrinsics.syscall(11, start, (^uintptr)(start)^)\n\t\t}\n\t} else #if target.OS == .Windows {\n\t\tif pointer != nil {\n\t\t\t_ = VirtualFree(pointer, 0, 0x8000)\n\t\t}\n\t} else {\n\t\tintrinsics.trap()\n\t}\n}\n"
+					if !load_synthetic_file(program, "base:runtime/runtime.fm", rsrc, mod_id) do return false
+				} else if wave_mod_dir_err[mi] {
+					program_error(program, 0xFFFFFFFF, 0, "cannot read module folder or folder has no .fm files")
+					return false
+				} else {
+					t_start := wave_mod_start[mi]
+					t_end := t_start + wave_mod_count[mi]
+					for ti in t_start ..< t_end {
+						if used_parallel {
+							if !commit_loaded_task(program, &wave_tasks[ti]) do return false
+						} else {
+							t := &wave_tasks[ti]
+							if !load_single_file(program, t.path, t.module_index, t.check_build_tags) do return false
+						}
+					}
+				}
+				if mod_id == 0 && len(extra_source) > 0 {
+					if !load_synthetic_file(program, "<harness>", extra_source, mod_id) do return false
+				}
+			}
+			mod.file_count = program.file_count - mod.first_file
+			if !resolve_module_imports(program, mod_id) do return false
+		}
+		cursor = wave_end
 	}
 
 	// Fill default import aliases from the target folder basename (matching Formula/Odin rules),

@@ -92,11 +92,30 @@ Rodata_Str_Entry :: struct {
 	used:   bool,
 }
 
+RODATA_LOCAL_BIT :: u32(0x80000000)
+
+Rodata_Op_Kind :: enum u8 {
+	String     = 0,
+	Float_Bits = 1,
+	Ct_Value   = 2,
+	Enum_Table = 3,
+}
+
+Rodata_Op :: struct {
+	kind:   Rodata_Op_Kind,
+	text:   string,
+	bits:   u64,
+	is_f64: bool,
+	tid:    u32,
+	cv:     checker.Ct_Value,
+}
+
 Codegen :: struct {
-	arena:          ^memory.Arena,
-	ssa_arena:      memory.Arena,
+	arena:           ^memory.Arena,
+	ssa_arena:       memory.Arena,
+	ssa_arena_slab:  []u8,
 	ssa_arena_ready: bool,
-	program:        ^checker.Program,
+	program:         ^checker.Program,
 	target:         Target_OS,
 	release:        bool,
 	no_simd:        bool,
@@ -172,6 +191,9 @@ Codegen :: struct {
 	rtti_root_count:   u32,
 	ssa_proc_count:    u32,
 	ast_proc_count:    u32,
+	defer_rodata:      bool,
+	rodata_ops:        []Rodata_Op,
+	rodata_op_count:   u32,
 }
 
 // Returns a 16-byte-aligned stack temp size (minimum 16) large enough for any SIMD vector (128/256/512-bit).
@@ -1498,6 +1520,58 @@ emit_ct_value_scalar :: proc(cg: ^Codegen, tid: u32, cv: checker.Ct_Value) {
 	emit_mov_ri64(&cg.code, REG_RAX, u64(cv.int_val))
 }
 
+add_rodata_op :: proc(cg: ^Codegen, op: Rodata_Op) -> u32 {
+	item := op
+	if item.kind == .String && len(item.text) > 0 {
+		// Clone string bytes into `cg.arena` so transient SSA scratch resets cannot invalidate `item.text`.
+		if cloned, cok := memory.arena_clone_string(cg.arena, item.text); cok {
+			item.text = cloned
+		}
+	}
+	if int(cg.rodata_op_count) >= len(cg.rodata_ops) {
+		new_cap := 1024 if len(cg.rodata_ops) == 0 else len(cg.rodata_ops) * 2
+		raw, ok := memory.arena_allocate_bytes_uninitialized(cg.arena, new_cap * size_of(Rodata_Op), align_of(Rodata_Op))
+		if !ok do return RODATA_LOCAL_BIT
+		next := ([^]Rodata_Op)(raw_data(raw))[:new_cap]
+		if cg.rodata_op_count > 0 {
+			_ = memory.bytes_copy(raw[:int(cg.rodata_op_count) * size_of(Rodata_Op)], ([^]u8)(raw_data(cg.rodata_ops))[:int(cg.rodata_op_count) * size_of(Rodata_Op)])
+		}
+		cg.rodata_ops = next
+	}
+	idx := cg.rodata_op_count
+	cg.rodata_ops[idx] = item
+	cg.rodata_op_count += 1
+	return RODATA_LOCAL_BIT | idx
+}
+
+rodata_emit_ct_value_aligned :: proc(cg: ^Codegen, tid: u32, cv: checker.Ct_Value) -> u32 {
+	if cg.defer_rodata {
+		return add_rodata_op(cg, Rodata_Op{kind = .Ct_Value, tid = tid, cv = cv})
+	}
+	p := cg.program
+	t := p.types[checker.type_unwrap_distinct(p, tid)]
+	al := t.align
+	if al < 1 do al = 1
+	for (cg.rodata.length % al) != 0 do emit_u8(&cg.rodata, 0)
+	ro_off := cg.rodata.length
+	rodata_emit_ct_value(cg, tid, cv)
+	return ro_off
+}
+
+rodata_emit_enum_table :: proc(cg: ^Codegen, enum_tid: u32) -> u32 {
+	if cg.defer_rodata {
+		return add_rodata_op(cg, Rodata_Op{kind = .Enum_Table, tid = enum_tid})
+	}
+	p := cg.program
+	et := p.types[enum_tid]
+	ro_off := u32(memory.align_forward(int(cg.rodata.length), 8))
+	for cg.rodata.length < ro_off do emit_u8(&cg.rodata, 0)
+	for ei := et.first_field; ei < et.first_field + et.field_count; ei += 1 {
+		emit_u64(&cg.rodata, u64(p.enum_values[ei].value))
+	}
+	return ro_off
+}
+
 emit_ct_value_into :: proc(cg: ^Codegen, tid: u32, cv: checker.Ct_Value, dst_reg: u8) {
 	p := cg.program
 	if cv.kind == .String {
@@ -1511,11 +1585,7 @@ emit_ct_value_into :: proc(cg: ^Codegen, tid: u32, cv: checker.Ct_Value, dst_reg
 		return
 	}
 	t := p.types[tid]
-	al := t.align
-	if al < 1 do al = 1
-	for (cg.rodata.length % al) != 0 do emit_u8(&cg.rodata, 0)
-	ro_off := cg.rodata.length
-	rodata_emit_ct_value(cg, tid, cv)
+	ro_off := rodata_emit_ct_value_aligned(cg, tid, cv)
 	cg_push(cg, dst_reg)
 	emit_addr_patchable(cg, REG_RSI, .Rodata_64, ro_off)
 	cg_pop(cg, REG_RDI)
@@ -1548,6 +1618,9 @@ alloc_static_data :: proc(cg: ^Codegen, size: u32, align: u32) -> u32 {
 }
 
 rodata_add_string :: proc(cg: ^Codegen, text: string) -> u32 {
+	if cg.defer_rodata {
+		return add_rodata_op(cg, Rodata_Op{kind = .String, text = text})
+	}
 	bytes := transmute([]u8)text
 	nlen := u32(len(bytes))
 	// Skip hash deduplication for multi-KB blobs (e.g. multi-MB `#load` payloads).
@@ -1819,12 +1892,7 @@ emit_addr :: proc(cg: ^Codegen, node: u32) {
 			cv := p.ct_values[sym - checker.CT_SYMBOL_BASE]
 			tid := f.node_types[node]
 			if tid != checker.TYPE_INVALID {
-				t := p.types[checker.type_unwrap_distinct(p, tid)]
-				al := t.align
-				if al < 1 do al = 1
-				for (cg.rodata.length % al) != 0 do emit_u8(&cg.rodata, 0)
-				ro_off := cg.rodata.length
-				rodata_emit_ct_value(cg, tid, cv)
+				ro_off := rodata_emit_ct_value_aligned(cg, tid, cv)
 				emit_addr_patchable(cg, REG_RAX, .Rodata_64, ro_off)
 				return
 			}
@@ -4245,7 +4313,7 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 					return
 				}
 				if checker.type_is_string(p, at) {
-					cs, cs_ok := checker.eval_const_string(p, cg.file_index, n.b)
+					cs, cs_ok := checker.eval_const_string_in(cg.arena, p, cg.file_index, n.b)
 					if cs_ok {
 						emit_mov_ri64(&cg.code, REG_RAX, u64(len(cs)))
 						return
@@ -4591,7 +4659,7 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				return
 			}
 			if bi == checker.BUILTIN_HAS_TARGET_FEATURE {
-				spec, sok := checker.eval_const_string(p, cg.file_index, n.b)
+				spec, sok := checker.eval_const_string_in(cg.arena, p, cg.file_index, n.b)
 				emit_mov_ri64(&cg.code, REG_RAX, 1 if (sok && checker.eval_has_target_feature(spec)) else 0)
 				return
 			}
@@ -5815,7 +5883,7 @@ emit_call_shared_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8, ab
 				given[target_idx] = true
 				slot_off := i32((first_param_slot + target_idx) * 8)
 				if abi_passes_shared_param_by_value(p, abi, pf.type_id) {
-					if !is_scalar_type(p, pf.type_id) && type_size_safe(p, pf.type_id) < 8 {
+					if type_size_safe(p, pf.type_id) < 8 {
 						emit_mov_ri64(&cg.code, REG_RAX, 0)
 						emit_store_mem(&cg.code, REG_RSP, slot_off, REG_RAX, 8)
 					}
@@ -5883,7 +5951,7 @@ emit_call_shared_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8, ab
 			cg.file_index = pf.default_file
 			cg.fold_gen += 1
 			if abi_passes_shared_param_by_value(p, abi, pf.type_id) {
-				if !is_scalar_type(p, pf.type_id) && type_size_safe(p, pf.type_id) < 8 {
+				if type_size_safe(p, pf.type_id) < 8 {
 					emit_mov_ri64(&cg.code, REG_RAX, 0)
 					emit_store_mem(&cg.code, REG_RSP, slot_off, REG_RAX, 8)
 				}
@@ -5943,6 +6011,13 @@ emit_call_shared_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u8, ab
 			emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(s * 8), sz, false)
 			if sz == 4 do emit_movd_xmm_gpr(&cg.code, flt_reg, REG_RAX)
 			else do emit_movq_xmm_gpr(&cg.code, flt_reg, REG_RAX)
+		} else if is_scalar_type(p, pf.type_id) {
+			sz := type_size_safe(p, pf.type_id)
+			if sz == 1 || sz == 2 || sz == 4 {
+				emit_load_mem(&cg.code, abi_integer_argument_register(abi, s), REG_RSP, i32(s * 8), sz, scalar_load_signed(p, pf.type_id))
+			} else {
+				emit_load_mem(&cg.code, abi_integer_argument_register(abi, s), REG_RSP, i32(s * 8), 8, false)
+			}
 		} else {
 			emit_load_mem(&cg.code, abi_integer_argument_register(abi, s), REG_RSP, i32(s * 8), 8, false)
 		}
@@ -6041,6 +6116,9 @@ emit_call_independent_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u
 	param_eb_is_sse: [128]bool
 	param_eb_slot: [128]u32
 	flt_sz: [MAX_ARGUMENT_REGISTERS]u32
+	gpr_sz: [MAX_ARGUMENT_REGISTERS]u32
+	gpr_signed: [MAX_ARGUMENT_REGISTERS]bool
+	for k in 0 ..< MAX_ARGUMENT_REGISTERS do gpr_sz[k] = 8
 	agg_offsets: [64]u32
 	agg_total := u32(0)
 	int_idx := u32(1) if uses_sret else u32(0)
@@ -6094,6 +6172,13 @@ emit_call_independent_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u
 			if int_idx < max_int_regs {
 				param_kind[i] = 0
 				param_slot[i] = int_idx
+				if is_scalar_type(p, pf.type_id) {
+					usz := type_size_safe(p, pf.type_id)
+					if usz == 1 || usz == 2 || usz == 4 {
+						gpr_sz[int_idx] = usz
+						gpr_signed[int_idx] = scalar_load_signed(p, pf.type_id)
+					}
+				}
 				int_idx += 1
 			} else {
 				param_kind[i] = 2
@@ -6320,6 +6405,10 @@ emit_call_independent_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u
 					slot_off := i32(param_slot[target_idx] * 8)
 					if pkind == 0 do slot_off = i32(gpr_stage_off + param_slot[target_idx] * 8)
 					else if pkind == 1 do slot_off = i32(xmm_stage_off + param_slot[target_idx] * 8)
+					if pkind == 2 && !checker.type_is_float(p, pf.type_id) && type_size_safe(p, pf.type_id) < 8 {
+						emit_mov_ri64(&cg.code, REG_RAX, 0)
+						emit_store_mem(&cg.code, REG_RSP, slot_off, REG_RAX, 8)
+					}
 					emit_lea_mem(&cg.code, REG_RDI, REG_RSP, slot_off)
 					emit_expr_to_type(cg, val_node, REG_RDI, pf.type_id)
 				} else if pkind == 3 {
@@ -6446,6 +6535,10 @@ emit_call_independent_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u
 				slot_off := i32(param_slot[i] * 8)
 				if pkind == 0 do slot_off = i32(gpr_stage_off + param_slot[i] * 8)
 				else if pkind == 1 do slot_off = i32(xmm_stage_off + param_slot[i] * 8)
+				if pkind == 2 && !checker.type_is_float(p, pf.type_id) && type_size_safe(p, pf.type_id) < 8 {
+					emit_mov_ri64(&cg.code, REG_RAX, 0)
+					emit_store_mem(&cg.code, REG_RSP, slot_off, REG_RAX, 8)
+				}
 				emit_lea_mem(&cg.code, REG_RDI, REG_RSP, slot_off)
 				emit_expr_to_type(cg, pf.default_node, REG_RDI, pf.type_id)
 			} else if pkind == 3 {
@@ -6505,9 +6598,9 @@ emit_call_independent_slots :: proc(cg: ^Codegen, call_node: u32, ret_ptr_reg: u
 		if sz == 4 do emit_movd_xmm_gpr(&cg.code, flt_reg, REG_RAX)
 		else do emit_movq_xmm_gpr(&cg.code, flt_reg, REG_RAX)
 	}
-	// Materialize integer/pointer register arguments.
+	// Materialize integer/pointer register arguments (zero/sign-extending narrow scalar types for C/LLVM/Rust ABI).
 	for ri in u32(0) ..< int_idx {
-		emit_load_mem(&cg.code, abi_integer_argument_register(abi, ri), REG_RSP, i32(gpr_stage_off + ri * 8), 8, false)
+		emit_load_mem(&cg.code, abi_integer_argument_register(abi, ri), REG_RSP, i32(gpr_stage_off + ri * 8), gpr_sz[ri], gpr_signed[ri])
 	}
 	// SysV AMD64 variadic rule: `al` holds the count of vector (XMM) argument registers used.
 	if needs_sysv_al {
@@ -7462,7 +7555,7 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 			} else if dname == "#procedure" {
 				s = p.symbols[cg.proc_symbol].name if cg.proc_symbol > 0 else ""
 			} else {
-				sv, _ := checker.eval_const_string(p, cg.file_index, node)
+				sv, _ := checker.eval_const_string_in(cg.arena, p, cg.file_index, node)
 				s = sv
 			}
 			ro_off := rodata_add_string(cg, s)
@@ -7492,7 +7585,7 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 		return
 	}
 	if n.kind == .Expr_Binary && checker.type_is_string(p, tid) && f.ast.tokens[n.token].kind == .Plus {
-		s, sok := checker.eval_const_string(p, cg.file_index, node)
+		s, sok := checker.eval_const_string_in(cg.arena, p, cg.file_index, node)
 		if sok {
 			ro_off := rodata_add_string(cg, s)
 			cg_push(cg, dst_reg)
@@ -11391,13 +11484,10 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 				patch_rel32(&cg.code, cg.loops[loop_idx].break_patches[i], end_pos)
 			}
 		} else if iter_t == checker.TYPE_TYPEID && f.node_symbols[n.b] >= 0x20000000 && f.node_symbols[n.b] < checker.LOCAL_SYMBOL_BASE {
-			et := p.types[f.node_symbols[n.b] - 0x20000000]
+			enum_tid := f.node_symbols[n.b] - 0x20000000
+			et := p.types[enum_tid]
 			// Emit enum member values in `.rodata` table and iterate them.
-			ro_off := u32(memory.align_forward(int(cg.rodata.length), 8))
-			for cg.rodata.length < ro_off do emit_u8(&cg.rodata, 0)
-			for ei := et.first_field; ei < et.first_field + et.field_count; ei += 1 {
-				emit_u64(&cg.rodata, u64(p.enum_values[ei].value))
-			}
+			ro_off := rodata_emit_enum_table(cg, enum_tid)
 			emit_mov_ri64(&cg.code, REG_RCX, u64(et.field_count))
 			emit_load_local(cg, REG_RAX, ilid)
 			emit_alu_rr(&cg.code, 0x39, REG_RAX, REG_RCX)
@@ -13007,6 +13097,7 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 	cg.loop_depth = 0
 	cg.return_count = 0
 	cg.code.branch_count = 0
+	cg.code.label_boundary = cg.code.length
 	buf_reset_peephole(&cg.code)
 
 	// In `--release` (with SIMD allowed), try the Braun SSA backend first; fall back cleanly to AST codegen.
@@ -13829,18 +13920,7 @@ compile_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, outp
 		emit_str_eq_helper(&cg)
 		cg.code.track_branches = saved_track
 	}
-	for sid := u32(1); sid < program.symbol_count; sid += 1 {
-		if !reachable_slice[sid] do continue
-		s := &program.symbols[sid]
-		if s.alias_target != 0 do continue
-		if s.kind == .Proc && s.checked {
-			emit_procedure(&cg, sid)
-		} else if s.kind == .Proc && s.is_foreign {
-			s.code_offset = cg.code.length
-			emit_ud2(&cg.code)
-			s.code_size = cg.code.length - s.code_offset
-		}
-	}
+	if !emit_all_procedures(&cg, reachable_slice, .Ud2) do return false
 
 	// Resolve all relocations with exact virtual addresses for the chosen target format.
 	cg.code.track_branches = false
