@@ -2010,6 +2010,15 @@ bool is_caller_location(Source *s, u32 node) {
     return s->node_kinds[node] == NODE_DIRECTIVE && text_equal(token_text(s, s->node_tokens[node]), TEXT("caller_location"));
 }
 
+bool is_context_default(Source *s, u32 node) {
+    if (node == 0) return false;
+    if (s->node_kinds[node] == NODE_CONTEXT) return true;
+    if (s->node_kinds[node] == NODE_SELECTOR) {
+        return is_context_default(s, s->node_a[node]);
+    }
+    return false;
+}
+
 u32 declaration_attribute(Source *s, u32 declaration, Text name) {
     u32 result = 0;
     u32 attributes = record_field(s, s->node_a[declaration], 4);

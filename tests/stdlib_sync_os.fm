@@ -1,23 +1,49 @@
 // host: linux
 #module stdlib_sync_os
 
-// OS-backed multi-threaded tests for std:sync Mutex, Cond, Sema, and RW_Mutex.
+// OS-backed multi-threaded tests for std:sync Mutex, Cond, Sema, RW_Mutex,
+// Spin_Lock, Ticket_Lock, Wait_Group futex parking, Once futex parking,
+// Futex wake/timeout, and unified lock/unlock/try_lock/lock_scope/guard.
 
 #import "std:sync"
+#import "std:sys/linux"
+#import "std:temporal"
 #import "std:threads"
+
+thread_cpu_nanoseconds :: proc "contextless" () -> i64 {
+	ts, err := linux.clock_gettime(.THREAD_CPUTIME_ID)
+	if err != .NONE do return -1
+	return i64(ts.time_sec) * temporal.NANOSECONDS_PER_SECOND + i64(ts.time_nsec)
+}
+
+monotonic_nanoseconds :: proc "contextless" () -> i64 {
+	ts, err := linux.clock_gettime(.MONOTONIC)
+	if err != .NONE do return -1
+	return i64(ts.time_sec) * temporal.NANOSECONDS_PER_SECOND + i64(ts.time_nsec)
+}
 
 Mutex_Worker_State :: struct {
 	mutex:      sync.Mutex,
+	spin:       sync.Spin_Lock,
+	ticket:     sync.Ticket_Lock,
 	counter:    int,
+	spin_sum:   int,
+	ticket_sum: int,
 	iterations: int,
 }
 
 mutex_worker :: proc "contextless" (raw: rawptr) {
 	state := (^Mutex_Worker_State)(raw)
 	for _ in 0 ..< state.iterations {
-		sync.mutex_lock(&state.mutex)
+		sync.lock(&state.mutex)
 		state.counter += 1
-		sync.mutex_unlock(&state.mutex)
+		sync.unlock(&state.mutex)
+		sync.lock(&state.spin)
+		state.spin_sum += 1
+		sync.unlock(&state.spin)
+		sync.lock(&state.ticket)
+		state.ticket_sum += 1
+		sync.unlock(&state.ticket)
 	}
 }
 
@@ -30,11 +56,12 @@ Cond_Worker_State :: struct {
 
 cond_producer :: proc "contextless" (raw: rawptr) {
 	state := (^Cond_Worker_State)(raw)
-	sync.mutex_lock(&state.mutex)
+	threads.sleep(15 * temporal.Millisecond)
+	sync.lock(&state.mutex)
 	state.value = 42
 	state.ready = true
 	sync.cond_signal(&state.cond)
-	sync.mutex_unlock(&state.mutex)
+	sync.unlock(&state.mutex)
 }
 
 Sema_Worker_State :: struct {
@@ -56,31 +83,38 @@ test_sync_os_primitives :: proc() -> int {
 	if sync.mutex_try_lock(nil) do return 0
 
 	m: sync.Mutex
-	if !sync.mutex_try_lock(&m) do return 0
-	if sync.mutex_try_lock(&m) do return 0
-	sync.mutex_unlock(&m)
-	sync.mutex_lock(&m)
-	sync.mutex_unlock(&m)
+	if !sync.try_lock(&m) do return 0
+	if sync.try_lock(&m) do return 0
+	sync.unlock(&m)
+	sync.lock(&m)
+	sync.unlock(&m)
 
-	// Multi-threaded Mutex contention test.
+	// Multi-threaded Mutex, Spin_Lock, and Ticket_Lock contention test using unified helpers.
 	mstate := Mutex_Worker_State{iterations = 2000}
 	t1, ok1 := threads.thread_spawn(mutex_worker, &mstate)
 	t2, ok2 := threads.thread_spawn(mutex_worker, &mstate)
 	if !ok1 || !ok2 do return 0
 	mutex_worker(&mstate)
 	if !threads.thread_join(&t1) || !threads.thread_join(&t2) do return 0
-	if mstate.counter != 6000 do return 0
+	if mstate.counter != 6000 || mstate.spin_sum != 6000 || mstate.ticket_sum != 6000 do return 0
 
-	// Multi-threaded Cond wait/signal test.
+	// Multi-threaded Cond wait/signal and cond_wait_with_timeout tests.
 	cstate: Cond_Worker_State
+	sync.lock(&cstate.mutex)
+	if sync.cond_wait_with_timeout(&cstate.cond, &cstate.mutex, 5 * temporal.Millisecond) {
+		sync.unlock(&cstate.mutex)
+		return 0
+	}
+	sync.unlock(&cstate.mutex)
+
 	tc, okc := threads.thread_spawn(cond_producer, &cstate)
 	if !okc do return 0
-	sync.mutex_lock(&cstate.mutex)
+	sync.lock(&cstate.mutex)
 	for !cstate.ready {
-		sync.cond_wait(&cstate.cond, &cstate.mutex)
+		if !sync.cond_wait_with_timeout(&cstate.cond, &cstate.mutex, 2 * temporal.Second) do break
 	}
 	got_value := cstate.value
-	sync.mutex_unlock(&cstate.mutex)
+	sync.unlock(&cstate.mutex)
 	if !threads.thread_join(&tc) do return 0
 	if got_value != 42 do return 0
 
@@ -106,22 +140,22 @@ RW_Worker_State :: struct {
 rw_writer_worker :: proc "contextless" (raw: rawptr) {
 	state := (^RW_Worker_State)(raw)
 	for _ in 0 ..< state.iterations {
-		sync.rw_mutex_lock(&state.lock)
+		sync.lock(&state.lock)
 		next := state.primary + 1
 		state.primary = next
 		state.doubled = next * 2
-		sync.rw_mutex_unlock(&state.lock)
+		sync.unlock(&state.lock)
 	}
 }
 
 rw_reader_worker :: proc "contextless" (raw: rawptr) {
 	state := (^RW_Worker_State)(raw)
 	for _ in 0 ..< state.iterations {
-		sync.rw_mutex_shared_lock(&state.lock)
+		sync.read_lock(&state.lock)
 		if state.doubled != state.primary * 2 {
 			_ = state.violations.add(1, .Relaxed)
 		}
-		sync.rw_mutex_shared_unlock(&state.lock)
+		sync.read_unlock(&state.lock)
 	}
 }
 
@@ -137,20 +171,20 @@ test_sync_rw_mutex :: proc() -> int {
 
 	// Single-threaded ZII state transitions: shared concurrency and exclusive exclusion.
 	rw: sync.RW_Mutex
-	if !sync.rw_mutex_try_shared_lock(&rw) do return 0
-	if !sync.rw_mutex_try_shared_lock(&rw) do return 0
+	if !sync.try_read_lock(&rw) do return 0
+	if !sync.try_read_lock(&rw) do return 0
 	if rw.readers != 2 do return 0
-	if sync.rw_mutex_try_lock(&rw) do return 0
-	sync.rw_mutex_shared_unlock(&rw)
-	if sync.rw_mutex_try_lock(&rw) do return 0
-	sync.rw_mutex_shared_unlock(&rw)
+	if sync.try_lock(&rw) do return 0
+	sync.read_unlock(&rw)
+	if sync.try_lock(&rw) do return 0
+	sync.read_unlock(&rw)
 	if rw.readers != 0 do return 0
 
-	if !sync.rw_mutex_try_lock(&rw) do return 0
+	if !sync.try_lock(&rw) do return 0
 	if !rw.writer do return 0
-	if sync.rw_mutex_try_lock(&rw) do return 0
-	if sync.rw_mutex_try_shared_lock(&rw) do return 0
-	sync.rw_mutex_unlock(&rw)
+	if sync.try_lock(&rw) do return 0
+	if sync.try_read_lock(&rw) do return 0
+	sync.unlock(&rw)
 	if rw.writer do return 0
 
 	// Multi-threaded contention with concurrent readers and writers.
@@ -165,5 +199,186 @@ test_sync_rw_mutex :: proc() -> int {
 	if !threads.thread_join(&r1) || !threads.thread_join(&r2) do return 0
 	if state.primary != 2000 || state.doubled != 4000 do return 0
 	if state.violations.load(.Acquire) != 0 do return 0
+	return 1
+}
+
+WG_Parking_State :: struct {
+	wg:        sync.Wait_Group,
+	completed: Atomic(int),
+	delay:     temporal.Duration,
+}
+
+wg_delayed_worker :: proc "contextless" (raw: rawptr) {
+	state := (^WG_Parking_State)(raw)
+	threads.sleep(state.delay)
+	_ = state.completed.add(1, .Acq_Rel)
+	sync.wait_group_done(&state.wg)
+}
+
+WG_Extra_Waiter_State :: struct {
+	wg:       ^sync.Wait_Group,
+	cpu_ns:   i64,
+	wall_ns:  i64,
+	finished: Atomic(bool),
+}
+
+wg_extra_waiter :: proc "contextless" (raw: rawptr) {
+	state := (^WG_Extra_Waiter_State)(raw)
+	wall_start := monotonic_nanoseconds()
+	cpu_start := thread_cpu_nanoseconds()
+	sync.wait_group_wait(state.wg)
+	cpu_end := thread_cpu_nanoseconds()
+	wall_end := monotonic_nanoseconds()
+	state.cpu_ns = cpu_end - cpu_start
+	state.wall_ns = wall_end - wall_start
+	state.finished.store(true, .Release)
+}
+
+// run: test_sync_wait_group_futex_parking() == 1
+test_sync_wait_group_futex_parking :: proc() -> int {
+	state := WG_Parking_State{delay = 40 * temporal.Millisecond}
+	sync.wait_group_add(&state.wg, 4)
+
+	extra := WG_Extra_Waiter_State{wg = &state.wg}
+	extra_waiter, extra_ok := threads.thread_spawn(wg_extra_waiter, &extra)
+	if !extra_ok do return 0
+
+	workers: [4]threads.Thread
+	for i in 0 ..< 4 {
+		th, ok := threads.thread_spawn(wg_delayed_worker, &state)
+		if !ok do return 0
+		workers[i] = th
+	}
+
+	// Main thread parks on Wait_Group; verify real futex sleep (low thread CPU time vs >= 25 ms wall time).
+	wall_start := monotonic_nanoseconds()
+	cpu_start := thread_cpu_nanoseconds()
+	sync.wait_group_wait(&state.wg)
+	cpu_elapsed := thread_cpu_nanoseconds() - cpu_start
+	wall_elapsed := monotonic_nanoseconds() - wall_start
+
+	if !threads.thread_join(&extra_waiter) do return 0
+	for i in 0 ..< 4 {
+		if !threads.thread_join(&workers[i]) do return 0
+	}
+
+	if state.completed.load(.Acquire) != 4 do return 0
+	if sync.wait_group_count(&state.wg) != 0 do return 0
+	if !extra.finished.load(.Acquire) do return 0
+	// Wall time must reflect the 40 ms sleep, while parked thread CPU time stays well under 10 ms (zero busy-spin).
+	if wall_elapsed < 25_000_000 do return 0
+	if cpu_elapsed < 0 || cpu_elapsed > 10_000_000 do return 0
+	if extra.cpu_ns < 0 || extra.cpu_ns > 10_000_000 do return 0
+
+	// Reuse the same Wait_Group across 3 more rounds with fast workers.
+	state.delay = 5 * temporal.Millisecond
+	for round in 0 ..< 3 {
+		sync.wait_group_add(&state.wg, 2)
+		w1, ok1 := threads.thread_spawn(wg_delayed_worker, &state)
+		w2, ok2 := threads.thread_spawn(wg_delayed_worker, &state)
+		if !ok1 || !ok2 do return 0
+		sync.wait_group_wait(&state.wg)
+		if !threads.thread_join(&w1) || !threads.thread_join(&w2) do return 0
+		if state.completed.load(.Acquire) != 4 + (round + 1) * 2 do return 0
+	}
+	return 1
+}
+
+Once_Parking_State :: struct {
+	once:            sync.Once,
+	started:         Atomic(bool),
+	init_runs:       Atomic(int),
+	published_value: int,
+	waiters_done:    Atomic(int),
+	max_waiter_cpu:  Atomic(i64),
+	bad_observation: Atomic(int),
+}
+
+once_waiter_worker :: proc "contextless" (raw: rawptr) {
+	state := (^Once_Parking_State)(raw)
+	// Wait until the initializer has claimed once_begin so this worker hits the contended park path.
+	for !state.started.load(.Acquire) {
+		threads.yield()
+	}
+	cpu_start := thread_cpu_nanoseconds()
+	if sync.once_begin(&state.once) {
+		_ = state.init_runs.add(1, .Acq_Rel)
+		sync.once_complete(&state.once)
+	}
+	cpu_elapsed := thread_cpu_nanoseconds() - cpu_start
+	if state.published_value != 1337 {
+		_ = state.bad_observation.add(1, .Relaxed)
+	}
+	for {
+		prev := state.max_waiter_cpu.load(.Acquire)
+		if cpu_elapsed <= prev do break
+		_, updated := state.max_waiter_cpu.compare_exchange(prev, cpu_elapsed, .Acq_Rel, .Acquire)
+		if updated do break
+	}
+	_ = state.waiters_done.add(1, .Acq_Rel)
+}
+
+// run: test_sync_once_futex_parking() == 1
+test_sync_once_futex_parking :: proc() -> int {
+	state: Once_Parking_State
+
+	// Spawn 3 waiters that will park on Once while the main thread holds initialization for 40 ms.
+	waiters: [3]threads.Thread
+	for i in 0 ..< 3 {
+		th, ok := threads.thread_spawn(once_waiter_worker, &state)
+		if !ok do return 0
+		waiters[i] = th
+	}
+
+	if !sync.once_begin(&state.once) do return 0
+	state.started.store(true, .Release)
+	threads.sleep(40 * temporal.Millisecond)
+	state.published_value = 1337
+	_ = state.init_runs.add(1, .Acq_Rel)
+	sync.once_complete(&state.once)
+
+	for i in 0 ..< 3 {
+		if !threads.thread_join(&waiters[i]) do return 0
+	}
+
+	if !sync.once_is_done(&state.once) do return 0
+	if state.init_runs.load(.Acquire) != 1 do return 0
+	if state.waiters_done.load(.Acquire) != 3 do return 0
+	if state.bad_observation.load(.Acquire) != 0 do return 0
+	// Parked waiters must consume minimal CPU time (< 10 ms) over the 40 ms wait (zero busy-spin).
+	if state.max_waiter_cpu.load(.Acquire) > 10_000_000 do return 0
+	return 1
+}
+
+Futex_Wake_State :: struct {
+	word:       sync.Futex,
+	worker_tid: int,
+}
+
+futex_wake_worker :: proc "contextless" (raw: rawptr) {
+	state := (^Futex_Wake_State)(raw)
+	state.worker_tid = sync.current_thread_id()
+	threads.sleep(15 * temporal.Millisecond)
+	state.word.store(99, .Release)
+	sync.futex_broadcast(&state.word)
+}
+
+// run: test_sync_futex_wake() == 1
+test_sync_futex_wake :: proc() -> int {
+	main_tid := sync.current_thread_id()
+	if main_tid <= 0 do return 0
+
+	idle: sync.Futex
+	if sync.futex_wait_with_timeout(&idle, 0, 5 * temporal.Millisecond) do return 0
+
+	fstate: Futex_Wake_State
+	worker, ok := threads.thread_spawn(futex_wake_worker, &fstate)
+	if !ok do return 0
+	for fstate.word.load(.Acquire) == 0 {
+		sync.futex_wait(&fstate.word, 0)
+	}
+	if !threads.thread_join(&worker) do return 0
+	if fstate.word.load(.Acquire) != 99 do return 0
+	if fstate.worker_tid <= 0 || fstate.worker_tid == main_tid do return 0
 	return 1
 }

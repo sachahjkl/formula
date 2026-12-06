@@ -105,6 +105,7 @@ typedef struct Checker {
     u32 push_depth;     // the push_context blocks around the code that is checked
     u32 simd_loop_depth;// nested for #simd contract loops
     bool bounds_off;    // #no_bounds_check holds: no index check reads the context
+    bool in_default_parameter; // checking a procedure parameter default expression (allows context.<field>)
 
     // For each procedure: its body is checked.
     u8 *procedure_done;      // its check started
@@ -161,6 +162,7 @@ typedef struct Checker {
     bool draining_deferred;
     U32_Array deferred_records;
     U32_Array deferred_arrays;
+    U32_Array deferred_relayouts; // pairs: (type, align) for polymorphic structs laid out while an enclosing record/union was still incomplete
     // Active enumeration whose members are being evaluated: earlier members are in scope.
     u32 current_enum_type;
     u32 current_enum_entity;

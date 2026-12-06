@@ -12,9 +12,8 @@ Growing_Arena_Chunk :: struct {
 
 // Freestanding linked-chunk bump allocator backed by any Allocator.
 // Allocates new chunks from `backing` when the active chunk runs out of space
-// and supports instant mark/reset rewind (`growing_arena_mark`,
-// `growing_arena_reset`), reuse (`growing_arena_clear`), and bulk release
-// (`growing_arena_destroy`).
+// and supports instant mark/reset rewind (`mark`, `reset`), reuse (`clear`),
+// and bulk release (`destroy`).
 Growing_Arena :: struct {
 	backing:         Allocator,            // backing allocator supplying chunks
 	current:         ^Growing_Arena_Chunk, // active head chunk
@@ -22,7 +21,7 @@ Growing_Arena :: struct {
 	total_allocated: int,                  // total bytes currently owned across all chunks
 }
 
-// Saved cursor inside a `Growing_Arena`, restored with `growing_arena_reset`.
+// Saved cursor inside a `Growing_Arena`, restored with `growing_arena_reset` or `reset`.
 Growing_Arena_Mark :: struct {
 	chunk: ^Growing_Arena_Chunk,
 	used:  int,
@@ -55,7 +54,7 @@ growing_arena_reset :: proc(arena: ^Growing_Arena, mark: Growing_Arena_Mark) {
 		buf := old.buffer
 		arena.current = old.previous
 		arena.total_allocated -= len(buf)
-		allocator_free_bytes(arena.backing, buf)
+		free_slice(buf, arena.backing)
 	}
 	if arena.total_allocated < 0 do arena.total_allocated = 0
 	if arena.current != nil && arena.current == mark.chunk {
@@ -76,7 +75,7 @@ growing_arena_clear :: proc(arena: ^Growing_Arena) {
 		buf := old.buffer
 		arena.current = old.previous
 		arena.total_allocated -= len(buf)
-		allocator_free_bytes(arena.backing, buf)
+		free_slice(buf, arena.backing)
 	}
 	if arena.total_allocated < 0 do arena.total_allocated = 0
 	arena.current.used = size_of(Growing_Arena_Chunk)
@@ -89,7 +88,7 @@ growing_arena_destroy :: proc(arena: ^Growing_Arena) {
 		old := arena.current
 		buf := old.buffer
 		arena.current = old.previous
-		allocator_free_bytes(arena.backing, buf)
+		free_slice(buf, arena.backing)
 	}
 	arena.total_allocated = 0
 }
@@ -101,16 +100,17 @@ growing_arena_scope :: proc(arena: ^Growing_Arena) #expand {
 }
 
 @(private)
-growing_arena_push_chunk :: proc(arena: ^Growing_Arena, minimum_bytes: int) -> bool {
-	if arena == nil || minimum_bytes <= 0 do return false
+growing_arena_push_chunk :: proc(arena: ^Growing_Arena, minimum_bytes: int) -> Allocator_Error {
+	if arena == nil || minimum_bytes <= 0 do return .Invalid_Argument
 	header_size :: size_of(Growing_Arena_Chunk)
 	target := arena.min_chunk_size
 	if target <= 0 do target = DEFAULT_GROWING_ARENA_CHUNK_SIZE
 	if target < minimum_bytes do target = minimum_bytes
 	if target < header_size + 16 do target = header_size + 16
 
-	raw, ok := allocator_allocate_bytes_non_zeroed(arena.backing, target, align_of(Growing_Arena_Chunk))
-	if !ok || len(raw) < minimum_bytes do return false
+	raw, alloc_err := allocate_bytes_non_zeroed(target, align_of(Growing_Arena_Chunk), arena.backing)
+	if alloc_err != .None do return alloc_err
+	if len(raw) < minimum_bytes do return .Out_Of_Memory
 
 	chunk := (^Growing_Arena_Chunk)(raw_data(raw))
 	chunk^ = Growing_Arena_Chunk{
@@ -120,16 +120,16 @@ growing_arena_push_chunk :: proc(arena: ^Growing_Arena, minimum_bytes: int) -> b
 	}
 	arena.current = chunk
 	arena.total_allocated += len(raw)
-	return true
+	return .None
 }
 
-// Allocates size uninitialized bytes aligned to alignment from arena, growing from `backing` if needed.
-growing_arena_allocate_bytes_uninitialized :: proc(arena: ^Growing_Arena, size: int, alignment: int = 8) -> (result: []u8, ok: bool) {
-	if arena == nil || size < 0 do return nil, false
-	if size == 0 do return nil, true
+@(private)
+growing_arena_allocate_bytes_raw :: proc(arena: ^Growing_Arena, size: int, alignment: int) -> (result: []u8, err: Allocator_Error) {
+	if arena == nil || size < 0 do return nil, .Invalid_Argument
+	if size == 0 do return nil, .None
 	effective_alignment := alignment
-	if effective_alignment <= 0 do effective_alignment = 1
-	if !is_power_of_two(effective_alignment) do return nil, false
+	if effective_alignment == 0 do effective_alignment = 1
+	if effective_alignment < 0 || !is_power_of_two(effective_alignment) do return nil, .Invalid_Argument
 
 	if arena.current != nil {
 		buf := arena.current.buffer
@@ -139,15 +139,16 @@ growing_arena_allocate_bytes_uninitialized :: proc(arena: ^Growing_Arena, size: 
 		start := aligned_addr - base_addr
 		if start >= arena.current.used && start <= len(buf) && size <= len(buf) - start {
 			arena.current.used = start + size
-			return buf[start : start + size], true
+			return buf[start : start + size], .None
 		}
 	}
 
 	header_size :: size_of(Growing_Arena_Chunk)
 	pad := effective_alignment - 1
-	if size > int(0x7FFF_FFFF_FFFF_FFFF) - header_size - pad do return nil, false
+	if size > int(0x7FFF_FFFF_FFFF_FFFF) - header_size - pad do return nil, .Out_Of_Memory
 	needed := header_size + pad + size
-	if !growing_arena_push_chunk(arena, needed) do return nil, false
+	push_err := growing_arena_push_chunk(arena, needed)
+	if push_err != .None do return nil, push_err
 
 	buf := arena.current.buffer
 	base_addr := int(uintptr(raw_data(buf)))
@@ -155,17 +156,23 @@ growing_arena_allocate_bytes_uninitialized :: proc(arena: ^Growing_Arena, size: 
 	aligned_addr := align_forward(cur_addr, effective_alignment)
 	start := aligned_addr - base_addr
 	if start < arena.current.used || start > len(buf) || size > len(buf) - start {
-		return nil, false
+		return nil, .Out_Of_Memory
 	}
 	arena.current.used = start + size
-	return buf[start : start + size], true
+	return buf[start : start + size], .None
+}
+
+// Allocates size uninitialized bytes aligned to alignment from arena, growing from `backing` if needed.
+growing_arena_allocate_bytes_uninitialized :: proc(arena: ^Growing_Arena, size: int, alignment: int = 8) -> (result: []u8, ok: bool) {
+	slice, err := growing_arena_allocate_bytes_raw(arena, size, alignment)
+	return slice, err == .None
 }
 
 // Allocates size zero-initialized bytes aligned to alignment from arena.
 growing_arena_allocate_bytes :: proc(arena: ^Growing_Arena, size: int, alignment: int = 8) -> (result: []u8, ok: bool) {
-	slice, allocated := growing_arena_allocate_bytes_uninitialized(arena, size, alignment)
-	if !allocated || len(slice) == 0 do return slice, allocated
-	bytes_zero(slice)
+	slice, err := growing_arena_allocate_bytes_raw(arena, size, alignment)
+	if err != .None do return nil, false
+	if len(slice) > 0 do bytes_zero(slice)
 	return slice, true
 }
 
@@ -213,17 +220,20 @@ growing_arena_allocator_proc :: proc(
 	alignment:      int,
 	old_memory:     rawptr,
 	old_size:       int,
-) -> (data: []u8, ok: bool) {
+) -> (data: []u8, err: Allocator_Error) {
 	arena := (^Growing_Arena)(allocator_data)
-	if arena == nil do return nil, false
+	if arena == nil do return nil, .Invalid_Argument
 
 	switch mode {
 	case .Allocate:
-		return growing_arena_allocate_bytes(arena, size, alignment)
+		slice, alloc_err := growing_arena_allocate_bytes_raw(arena, size, alignment)
+		if alloc_err != .None do return nil, alloc_err
+		if len(slice) > 0 do bytes_zero(slice)
+		return slice, .None
 	case .Allocate_Non_Zeroed:
-		return growing_arena_allocate_bytes_uninitialized(arena, size, alignment)
+		return growing_arena_allocate_bytes_raw(arena, size, alignment)
 	case .Resize, .Resize_Non_Zeroed:
-		if size < 0 do return nil, false
+		if size < 0 do return nil, .Invalid_Argument
 		if size == 0 {
 			if old_memory != nil && old_size > 0 && arena.current != nil {
 				buf := arena.current.buffer
@@ -234,18 +244,22 @@ growing_arena_allocator_proc :: proc(
 					arena.current.used = int(old_addr - base_addr)
 				}
 			}
-			return nil, true
+			return nil, .None
 		}
+		if alignment < 0 || (alignment > 0 && !is_power_of_two(alignment)) do return nil, .Invalid_Argument
 		if old_memory == nil || old_size <= 0 {
-			if mode == .Resize do return growing_arena_allocate_bytes(arena, size, alignment)
-			return growing_arena_allocate_bytes_uninitialized(arena, size, alignment)
+			slice, alloc_err := growing_arena_allocate_bytes_raw(arena, size, alignment)
+			if alloc_err != .None do return nil, alloc_err
+			if mode == .Resize && len(slice) > 0 do bytes_zero(slice)
+			return slice, .None
 		}
+		effective_alignment := alignment if alignment > 0 else 1
 		if arena.current != nil {
 			buf := arena.current.buffer
 			base_addr := uintptr(raw_data(buf))
 			data_start := base_addr + uintptr(size_of(Growing_Arena_Chunk))
 			old_addr := uintptr(old_memory)
-			if old_addr >= data_start && old_addr + uintptr(old_size) == base_addr + uintptr(arena.current.used) {
+			if old_addr >= data_start && old_addr + uintptr(old_size) == base_addr + uintptr(arena.current.used) && (old_addr & uintptr(effective_alignment - 1)) == 0 {
 				start := int(old_addr - base_addr)
 				if size <= len(buf) - start {
 					arena.current.used = start + size
@@ -253,12 +267,12 @@ growing_arena_allocator_proc :: proc(
 					if mode == .Resize && size > old_size {
 						bytes_zero(grown[old_size:size])
 					}
-					return grown, true
+					return grown, .None
 				}
 			}
 		}
-		fresh, allocated := growing_arena_allocate_bytes_uninitialized(arena, size, alignment)
-		if !allocated do return nil, false
+		fresh, alloc_err := growing_arena_allocate_bytes_raw(arena, size, alignment)
+		if alloc_err != .None do return nil, alloc_err
 		copy_count := old_size
 		if size < copy_count do copy_count = size
 		if copy_count > 0 {
@@ -267,7 +281,7 @@ growing_arena_allocator_proc :: proc(
 		if mode == .Resize && size > copy_count {
 			bytes_zero(fresh[copy_count:size])
 		}
-		return fresh, true
+		return fresh, .None
 	case .Free:
 		if old_memory != nil && old_size > 0 && arena.current != nil {
 			buf := arena.current.buffer
@@ -278,19 +292,19 @@ growing_arena_allocator_proc :: proc(
 				arena.current.used = int(old_addr - base_addr)
 			}
 		}
-		return nil, true
+		return nil, .None
 	case .Free_All:
 		growing_arena_clear(arena)
-		return nil, true
+		return nil, .None
 	case .Query_Features:
 		if old_memory != nil {
 			(^Allocator_Mode_Set)(old_memory)^ = {.Allocate, .Allocate_Non_Zeroed, .Resize, .Resize_Non_Zeroed, .Free, .Free_All, .Query_Features}
 		}
-		return nil, true
+		return nil, .None
 	case .Query_Info:
-		return nil, false
+		return nil, .Mode_Not_Implemented
 	}
-	return nil, false
+	return nil, .Mode_Not_Implemented
 }
 
 // Wraps arena as a freestanding Allocator.
@@ -301,3 +315,21 @@ growing_arena_allocator :: proc(arena: ^Growing_Arena) -> Allocator {
 		data      = rawptr(arena),
 	}
 }
+
+// Saves the current allocation position of an `Arena` or `Growing_Arena`.
+mark :: proc{arena_mark, growing_arena_mark}
+
+// Rewinds an `Arena` or `Growing_Arena` to a saved mark.
+reset :: proc{arena_reset, growing_arena_reset}
+
+// Resets an `Arena` or `Growing_Arena` to empty while keeping backing storage for reuse.
+clear :: proc{arena_clear, growing_arena_clear}
+
+// Saves the current position of an `Arena` or `Growing_Arena` and defers reset to block exit.
+scope :: proc{arena_scope, growing_arena_scope}
+
+// Wraps an `Arena` or `Growing_Arena` as a generic `Allocator`.
+allocator :: proc{arena_allocator, growing_arena_allocator}
+
+// Releases all chunks owned by a `Growing_Arena` back to its backing allocator.
+destroy :: proc{growing_arena_destroy}

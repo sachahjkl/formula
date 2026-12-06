@@ -1001,7 +1001,7 @@ static bool pattern_matches(Checker *c, Bindings *bindings, u32 pattern, u32 typ
     case NODE_CALL: {
         u32 callee = s->node_a[pattern];
         u32 entity = s->node_kinds[callee] == NODE_NAME ? scope_lookup(c, token_text(s, s->node_tokens[callee])) : 0;
-        if (entity != 0 && (program->entities.flags[entity - 1] & ENTITY_POLYMORPHIC)) {
+        if (entity != 0) {
             result = false;
             for (u32 i = 0; i + 3 < program->instances.count && !result; i += 4) {
                 if (program->instances.items[i] == entity - 1 && program->instances.items[i + 3] == type) result = true;

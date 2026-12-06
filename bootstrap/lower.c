@@ -4563,6 +4563,36 @@ static u32 lower_call(Lowerer *l, u32 node) {
                 // The variadic parameter has no default: its slice comes below.
                 if (default_node == 0) values[p] = IR_NO_VALUE;
                 else if (is_caller_location(s, default_node)) values[p] = place_value(l, node, parameter_type);
+                else if (is_context_default(s, default_node)) {
+                    // Lower context / context.<field> directly from the caller's context, independent of callee snapshots.
+                    u32 chain[16];
+                    u32 depth = 0;
+                    u32 cur = default_node;
+                    while (s->node_kinds[cur] == NODE_SELECTOR && depth < 16) {
+                        chain[depth++] = cur;
+                        cur = s->node_a[cur];
+                    }
+                    u32 addr = emit(l, IR_CONTEXT, IR_64, IR_NO_VALUE, IR_NO_VALUE, IR_NO_VALUE);
+                    u32 cur_type = program->context_type;
+                    for (u32 ci = depth; ci > 0; ci--) {
+                        u32 sel = chain[ci - 1];
+                        if (types->kinds[cur_type] == KIND_POINTER) {
+                            addr = load_from(l, addr, TYPE_RAWPTR);
+                            cur_type = types->elements[cur_type];
+                        }
+                        Text fname = token_text(s, s->node_tokens[sel]);
+                        u32 ffirst = types->field_firsts[cur_type];
+                        u32 fcount = types->field_counts[cur_type];
+                        for (u32 fi = 0; fi < fcount; fi++) {
+                            if (text_equal(types->field_names[ffirst + fi], fname)) {
+                                addr = address_add(l, addr, types->field_offsets[ffirst + fi]);
+                                cur_type = types->field_types[ffirst + fi];
+                                break;
+                            }
+                        }
+                    }
+                    values[p] = type_in_memory(types, cur_type) ? addr : load_from(l, addr, cur_type);
+                }
                 else if (default_constant != 0) values[p] = lower_constant_value(l, parameter_type, default_constant - 1);
                 else if (is_nil_default || is_empty_default) values[p] = lower_zero_value(l, parameter_type);
                 else values[p] = lower_expression(l, default_node);

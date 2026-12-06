@@ -119,7 +119,7 @@ void context_create(Checker *c) {
 void context_read(Checker *c, u32 node) {
     Program *program = c->program;
     if (c->procedure == NO_PROCEDURE) {
-        error_at(c, node, "the context exists inside a procedure");
+        if (!c->in_default_parameter) error_at(c, node, "the context exists inside a procedure");
     } else if (c->push_depth == 0 && program->procedure_context_uses[c->procedure] == 0) {
         program->procedure_context_uses[c->procedure] = node + 1;
     }

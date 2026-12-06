@@ -1,11 +1,12 @@
 #module sync
 
-// Freestanding, zero-initialization-is-valid (ZII) synchronization primitives
-// built strictly on Formula's `Atomic(T)` and `base:intrinsics`: `Spin_Lock`,
-// `Ticket_Lock`, `Once` (`Once_State`), `Wait_Group`, `Seq_Lock`, and the
-// wait-free bounded power-of-two `Spsc_Ring($Element)`. Zero OS imports and
-// zero hidden allocations; works identically in `#run`, Linux, Windows, UEFI,
-// and Modus.
+// Zero-initialization-is-valid (ZII) synchronization primitives built on
+// Formula's native `Atomic(T)` and `base:intrinsics`: `Spin_Lock`,
+// `Ticket_Lock`, `Once`, `Wait_Group`, `Seq_Lock`, `Spsc_Ring($Element)`,
+// `Futex`, `Mutex`, `Cond`, `Sema`, and `RW_Mutex`, plus unified `lock`,
+// `unlock`, `try_lock`, `lock_scope`, and `guard` helpers. Blocking
+// primitives park in the OS kernel on Linux and Windows and fall back to
+// `intrinsics.cpu_relax()` on freestanding and Modus targets.
 //
 // ```formula
 // #module example
@@ -13,11 +14,16 @@
 // #import "std:sync"
 //
 // main :: proc() -> int {
-// 	lock: sync.Spin_Lock
-// 	assert(sync.spin_lock_try_acquire(&lock))
-// 	assert(sync.spin_lock_is_locked(&lock))
-// 	sync.spin_lock_release(&lock)
-// 	assert(!sync.spin_lock_is_locked(&lock))
+// 	spin: sync.Spin_Lock
+// 	assert(sync.try_lock(&spin))
+// 	assert(sync.spin_lock_is_locked(&spin))
+// 	sync.unlock(&spin)
+// 	assert(!sync.spin_lock_is_locked(&spin))
+//
+// 	if sync.guard(&spin) {
+// 		assert(sync.spin_lock_is_locked(&spin))
+// 	}
+// 	assert(!sync.spin_lock_is_locked(&spin))
 //
 // 	once: sync.Once
 // 	initialized := 0
@@ -38,6 +44,17 @@
 // ```
 
 #import "base:intrinsics"
+
+// ============================================================================
+// Futex
+// ============================================================================
+
+// Low-level 32-bit atomic wait/wake word backed by OS futex on Linux,
+// kernel-parked condition variable buckets on Windows, and atomic spin
+// fallbacks on freestanding and Modus targets.
+// Callers manipulate the word using Formula's native `Atomic(u32)` methods.
+// The zero value is ready for immediate use.
+Futex :: Atomic(u32)
 
 // ============================================================================
 // Spin_Lock
@@ -124,9 +141,11 @@ Once_State :: enum u32 {
 	Uninitialized = 0,
 	Running       = 1,
 	Done          = 2,
+	Contended     = 3,
 }
 
 // One-time initialization guard safe for concurrent callers.
+// Contended waiters park on `Futex` on OS targets instead of busy-spinning.
 // The zero value is `.Uninitialized` and ready for immediate use.
 Once :: struct {
 	state: Atomic(Once_State),
@@ -134,22 +153,39 @@ Once :: struct {
 
 // Claims one-time initialization of once.
 // Returns true for exactly one caller, which must finish by calling `once_complete`.
-// Concurrent callers spin until `once_complete` runs and then return false.
+// Concurrent callers park via `futex_wait` until `once_complete` runs and then return false.
 once_begin :: proc "contextless" (once: ^Once) -> bool {
 	if once == nil do return false
-	if once.state.load(.Acquire) == .Done do return false
-	_, claimed := once.state.compare_exchange(.Uninitialized, .Running, .Acquire, .Acquire)
-	if claimed do return true
-	for once.state.load(.Acquire) != .Done {
-		intrinsics.cpu_relax()
+	state := once.state.load(.Acquire)
+	if state == .Done do return false
+	if state == .Uninitialized {
+		previous, claimed := once.state.compare_exchange(.Uninitialized, .Running, .Acquire, .Acquire)
+		if claimed do return true
+		state = previous
+	}
+	for state != .Done {
+		if state == .Running {
+			previous, swapped := once.state.compare_exchange(.Running, .Contended, .Relaxed, .Acquire)
+			if !swapped {
+				state = previous
+				continue
+			}
+		}
+		futex_wait((^Futex)(rawptr(&once.state)), u32(Once_State.Contended))
+		state = once.state.load(.Acquire)
 	}
 	return false
 }
 
-// Publishes completion of once with release ordering, unblocking waiting callers.
+// Publishes completion of once with release ordering and wakes any parked waiters.
 once_complete :: proc "contextless" (once: ^Once) {
 	if once == nil do return
-	once.state.store(.Done, .Release)
+	// Capture the wake address before storing `.Done` so we never dereference once after waking.
+	wake_pointer := (^Futex)(rawptr(&once.state))
+	previous := once.state.exchange(.Done, .Release)
+	if previous == .Contended {
+		futex_broadcast(wake_pointer)
+	}
 }
 
 // Reports whether once has completed initialization.
@@ -172,34 +208,52 @@ once_do :: proc(once: ^Once, initializer: proc()) {
 // ============================================================================
 
 // Counter barrier that waits until a dynamic set of tasks finishes.
+// Waiting threads park on `Futex` on OS targets instead of busy-spinning.
 // The zero value has count 0 and is ready for immediate use.
 Wait_Group :: struct {
-	counter: Atomic(int),
+	state: Atomic(u64), // high 32 bits: signed i32 counter; low 32 bits: u32 parked waiters
+	epoch: Futex,       // incremented when counter transitions to <= 0 while waiters > 0
 }
 
-// Adds delta to group's active task count.
+// Adds delta to group's active task count and wakes parked waiters when count reaches zero or less.
 wait_group_add :: proc "contextless" (group: ^Wait_Group, delta: int) {
 	if group == nil || delta == 0 do return
-	_ = group.counter.add(delta, .Acq_Rel)
+	delta_i32 := i32(delta)
+	delta_bits := u64(u32(delta_i32)) << 32
+	previous := group.state.add(delta_bits, .Acq_Rel)
+	old_count := i32(previous >> 32)
+	new_count := old_count + delta_i32
+	waiters := u32(previous)
+	if old_count > 0 && new_count <= 0 && waiters > 0 {
+		// Capture the wake address before advancing epoch so we never dereference group after waking.
+		wake_pointer := &group.epoch
+		_ = group.epoch.add(1, .Release)
+		futex_broadcast(wake_pointer)
+	}
 }
 
-// Decrements group's active task count by one with release ordering.
+// Decrements group's active task count by one and wakes parked waiters on completion.
 wait_group_done :: proc "contextless" (group: ^Wait_Group) {
-	if group == nil do return
-	_ = group.counter.sub(1, .Acq_Rel)
+	wait_group_add(group, -1)
 }
 
 // Returns the current active task count of group.
 wait_group_count :: proc "contextless" (group: ^Wait_Group) -> int {
 	if group == nil do return 0
-	return group.counter.load(.Acquire)
+	return int(i32(group.state.load(.Acquire) >> 32))
 }
 
-// Spins until group's active task count reaches zero or less.
+// Blocks via `futex_wait` until group's active task count reaches zero or less.
 wait_group_wait :: proc "contextless" (group: ^Wait_Group) {
 	if group == nil do return
-	for group.counter.load(.Acquire) > 0 {
-		intrinsics.cpu_relax()
+	for {
+		observed_epoch := group.epoch.load(.Acquire)
+		current_state := group.state.load(.Acquire)
+		if i32(current_state >> 32) <= 0 do return
+		_, registered := group.state.compare_exchange(current_state, current_state + 1, .Acq_Rel, .Relaxed)
+		if !registered do continue
+		futex_wait(&group.epoch, observed_epoch)
+		_ = group.state.sub(1, .Acq_Rel)
 	}
 }
 
@@ -348,300 +402,6 @@ spsc_is_full :: proc "contextless" (ring: ^Spsc_Ring($Element)) -> bool {
 }
 
 // ============================================================================
-// Futex
-// ============================================================================
-
-// Low-level 32-bit atomic wait/wake word backed by OS futex on Linux,
-// yield-polling on Windows, and atomic spin fallbacks on freestanding targets.
-// The zero value is ready for immediate use.
-Futex :: distinct u32
-
-// ============================================================================
-// Raw Pointer Atomic Wrappers
-// ============================================================================
-
-// Memory ordering enum for explicit raw-pointer atomic operations.
-Memory_Order :: enum int {
-	Relaxed = 0,
-	Consume = 1,
-	Acquire = 2,
-	Release = 3,
-	Acq_Rel = 4,
-	Seq_Cst = 5,
-}
-
-// Alias for `Memory_Order` matching Odin's `sync.Atomic_Memory_Order`.
-Atomic_Memory_Order :: Memory_Order
-
-// Atomically loads and returns the value stored at ptr.
-atomic_load :: proc "contextless" (ptr: ^$T) -> T {
-	return intrinsics.atomic_load(ptr)
-}
-
-// Atomically loads and returns the value stored at ptr with explicit memory ordering.
-atomic_load_explicit :: proc "contextless" (ptr: ^$T, order: Memory_Order) -> T {
-	switch order {
-	case .Relaxed: return intrinsics.atomic_load_explicit(ptr, .Relaxed)
-	case .Consume: return intrinsics.atomic_load_explicit(ptr, .Consume)
-	case .Acquire: return intrinsics.atomic_load_explicit(ptr, .Acquire)
-	case .Release: return intrinsics.atomic_load_explicit(ptr, .Release)
-	case .Acq_Rel: return intrinsics.atomic_load_explicit(ptr, .Acq_Rel)
-	case .Seq_Cst: return intrinsics.atomic_load_explicit(ptr, .Seq_Cst)
-	}
-	return intrinsics.atomic_load(ptr)
-}
-
-// Atomically stores val into ptr.
-atomic_store :: proc "contextless" (ptr: ^$T, val: T) {
-	intrinsics.atomic_store(ptr, val)
-}
-
-// Atomically stores val into ptr with explicit memory ordering.
-atomic_store_explicit :: proc "contextless" (ptr: ^$T, val: T, order: Memory_Order) {
-	switch order {
-	case .Relaxed: intrinsics.atomic_store_explicit(ptr, val, .Relaxed)
-	case .Consume: intrinsics.atomic_store_explicit(ptr, val, .Consume)
-	case .Acquire: intrinsics.atomic_store_explicit(ptr, val, .Acquire)
-	case .Release: intrinsics.atomic_store_explicit(ptr, val, .Release)
-	case .Acq_Rel: intrinsics.atomic_store_explicit(ptr, val, .Acq_Rel)
-	case .Seq_Cst: intrinsics.atomic_store_explicit(ptr, val, .Seq_Cst)
-	}
-}
-
-// Atomically adds delta to ptr and returns the previous value.
-atomic_add :: proc "contextless" (ptr: ^$T, delta: T) -> T {
-	return intrinsics.atomic_add(ptr, delta)
-}
-
-// Atomically adds delta to ptr with explicit memory ordering and returns the previous value.
-atomic_add_explicit :: proc "contextless" (ptr: ^$T, delta: T, order: Memory_Order) -> T {
-	switch order {
-	case .Relaxed: return intrinsics.atomic_add_explicit(ptr, delta, .Relaxed)
-	case .Consume: return intrinsics.atomic_add_explicit(ptr, delta, .Consume)
-	case .Acquire: return intrinsics.atomic_add_explicit(ptr, delta, .Acquire)
-	case .Release: return intrinsics.atomic_add_explicit(ptr, delta, .Release)
-	case .Acq_Rel: return intrinsics.atomic_add_explicit(ptr, delta, .Acq_Rel)
-	case .Seq_Cst: return intrinsics.atomic_add_explicit(ptr, delta, .Seq_Cst)
-	}
-	return intrinsics.atomic_add(ptr, delta)
-}
-
-// Atomically subtracts delta from ptr and returns the previous value.
-atomic_sub :: proc "contextless" (ptr: ^$T, delta: T) -> T {
-	return intrinsics.atomic_sub(ptr, delta)
-}
-
-// Atomically subtracts delta from ptr with explicit memory ordering and returns the previous value.
-atomic_sub_explicit :: proc "contextless" (ptr: ^$T, delta: T, order: Memory_Order) -> T {
-	switch order {
-	case .Relaxed: return intrinsics.atomic_sub_explicit(ptr, delta, .Relaxed)
-	case .Consume: return intrinsics.atomic_sub_explicit(ptr, delta, .Consume)
-	case .Acquire: return intrinsics.atomic_sub_explicit(ptr, delta, .Acquire)
-	case .Release: return intrinsics.atomic_sub_explicit(ptr, delta, .Release)
-	case .Acq_Rel: return intrinsics.atomic_sub_explicit(ptr, delta, .Acq_Rel)
-	case .Seq_Cst: return intrinsics.atomic_sub_explicit(ptr, delta, .Seq_Cst)
-	}
-	return intrinsics.atomic_sub(ptr, delta)
-}
-
-// Atomically bitwise-ANDs mask into ptr with explicit memory ordering and returns the previous value.
-atomic_and_explicit :: proc "contextless" (ptr: ^$T, mask: T, order: Memory_Order) -> T {
-	switch order {
-	case .Relaxed: return intrinsics.atomic_and_explicit(ptr, mask, .Relaxed)
-	case .Consume: return intrinsics.atomic_and_explicit(ptr, mask, .Consume)
-	case .Acquire: return intrinsics.atomic_and_explicit(ptr, mask, .Acquire)
-	case .Release: return intrinsics.atomic_and_explicit(ptr, mask, .Release)
-	case .Acq_Rel: return intrinsics.atomic_and_explicit(ptr, mask, .Acq_Rel)
-	case .Seq_Cst: return intrinsics.atomic_and_explicit(ptr, mask, .Seq_Cst)
-	}
-	return intrinsics.atomic_and(ptr, mask)
-}
-
-// Atomically bitwise-ORs mask into ptr with explicit memory ordering and returns the previous value.
-atomic_or_explicit :: proc "contextless" (ptr: ^$T, mask: T, order: Memory_Order) -> T {
-	switch order {
-	case .Relaxed: return intrinsics.atomic_or_explicit(ptr, mask, .Relaxed)
-	case .Consume: return intrinsics.atomic_or_explicit(ptr, mask, .Consume)
-	case .Acquire: return intrinsics.atomic_or_explicit(ptr, mask, .Acquire)
-	case .Release: return intrinsics.atomic_or_explicit(ptr, mask, .Release)
-	case .Acq_Rel: return intrinsics.atomic_or_explicit(ptr, mask, .Acq_Rel)
-	case .Seq_Cst: return intrinsics.atomic_or_explicit(ptr, mask, .Seq_Cst)
-	}
-	return intrinsics.atomic_or(ptr, mask)
-}
-
-// Atomically bitwise-XORs mask into ptr with explicit memory ordering and returns the previous value.
-atomic_xor_explicit :: proc "contextless" (ptr: ^$T, mask: T, order: Memory_Order) -> T {
-	switch order {
-	case .Relaxed: return intrinsics.atomic_xor_explicit(ptr, mask, .Relaxed)
-	case .Consume: return intrinsics.atomic_xor_explicit(ptr, mask, .Consume)
-	case .Acquire: return intrinsics.atomic_xor_explicit(ptr, mask, .Acquire)
-	case .Release: return intrinsics.atomic_xor_explicit(ptr, mask, .Release)
-	case .Acq_Rel: return intrinsics.atomic_xor_explicit(ptr, mask, .Acq_Rel)
-	case .Seq_Cst: return intrinsics.atomic_xor_explicit(ptr, mask, .Seq_Cst)
-	}
-	return intrinsics.atomic_xor(ptr, mask)
-}
-
-// Atomically replaces the value at ptr with val and returns the previous value.
-atomic_exchange :: proc "contextless" (ptr: ^$T, val: T) -> T {
-	return intrinsics.atomic_exchange(ptr, val)
-}
-
-// Atomically replaces the value at ptr with val with explicit memory ordering and returns the previous value.
-atomic_exchange_explicit :: proc "contextless" (ptr: ^$T, val: T, order: Memory_Order) -> T {
-	switch order {
-	case .Relaxed: return intrinsics.atomic_exchange_explicit(ptr, val, .Relaxed)
-	case .Consume: return intrinsics.atomic_exchange_explicit(ptr, val, .Consume)
-	case .Acquire: return intrinsics.atomic_exchange_explicit(ptr, val, .Acquire)
-	case .Release: return intrinsics.atomic_exchange_explicit(ptr, val, .Release)
-	case .Acq_Rel: return intrinsics.atomic_exchange_explicit(ptr, val, .Acq_Rel)
-	case .Seq_Cst: return intrinsics.atomic_exchange_explicit(ptr, val, .Seq_Cst)
-	}
-	return intrinsics.atomic_exchange(ptr, val)
-}
-
-// Atomically compares ptr^ with old_val and replaces it with new_val on match.
-// Returns the observed previous value and whether the exchange succeeded.
-atomic_compare_exchange_strong :: proc "contextless" (ptr: ^$T, old_val: T, new_val: T) -> (prev: T, ok: bool) {
-	return intrinsics.atomic_compare_exchange_strong(ptr, old_val, new_val)
-}
-
-// Atomically compares ptr^ with old_val and replaces it with new_val on match using explicit success and failure orderings.
-atomic_compare_exchange_strong_explicit :: proc "contextless" (
-	ptr:           ^$T,
-	old_val:       T,
-	new_val:       T,
-	success_order: Memory_Order,
-	failure_order: Memory_Order,
-) -> (prev: T, ok: bool) {
-	switch success_order {
-	case .Relaxed:
-		switch failure_order {
-		case .Relaxed: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Relaxed, .Relaxed)
-		case .Consume: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Relaxed, .Consume)
-		case .Acquire: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Relaxed, .Acquire)
-		case .Release: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Relaxed, .Release)
-		case .Acq_Rel: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Relaxed, .Acq_Rel)
-		case .Seq_Cst: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Relaxed, .Seq_Cst)
-		}
-	case .Consume:
-		switch failure_order {
-		case .Relaxed: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Consume, .Relaxed)
-		case .Consume: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Consume, .Consume)
-		case .Acquire: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Consume, .Acquire)
-		case .Release: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Consume, .Release)
-		case .Acq_Rel: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Consume, .Acq_Rel)
-		case .Seq_Cst: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Consume, .Seq_Cst)
-		}
-	case .Acquire:
-		switch failure_order {
-		case .Relaxed: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Acquire, .Relaxed)
-		case .Consume: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Acquire, .Consume)
-		case .Acquire: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Acquire, .Acquire)
-		case .Release: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Acquire, .Release)
-		case .Acq_Rel: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Acquire, .Acq_Rel)
-		case .Seq_Cst: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Acquire, .Seq_Cst)
-		}
-	case .Release:
-		switch failure_order {
-		case .Relaxed: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Release, .Relaxed)
-		case .Consume: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Release, .Consume)
-		case .Acquire: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Release, .Acquire)
-		case .Release: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Release, .Release)
-		case .Acq_Rel: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Release, .Acq_Rel)
-		case .Seq_Cst: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Release, .Seq_Cst)
-		}
-	case .Acq_Rel:
-		switch failure_order {
-		case .Relaxed: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Acq_Rel, .Relaxed)
-		case .Consume: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Acq_Rel, .Consume)
-		case .Acquire: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Acq_Rel, .Acquire)
-		case .Release: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Acq_Rel, .Release)
-		case .Acq_Rel: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Acq_Rel, .Acq_Rel)
-		case .Seq_Cst: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Acq_Rel, .Seq_Cst)
-		}
-	case .Seq_Cst:
-		switch failure_order {
-		case .Relaxed: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Seq_Cst, .Relaxed)
-		case .Consume: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Seq_Cst, .Consume)
-		case .Acquire: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Seq_Cst, .Acquire)
-		case .Release: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Seq_Cst, .Release)
-		case .Acq_Rel: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Seq_Cst, .Acq_Rel)
-		case .Seq_Cst: return intrinsics.atomic_compare_exchange_strong_explicit(ptr, old_val, new_val, .Seq_Cst, .Seq_Cst)
-		}
-	}
-	return intrinsics.atomic_compare_exchange_strong(ptr, old_val, new_val)
-}
-
-// Atomically compares ptr^ with old_val and weakly replaces it with new_val on match using explicit success and failure orderings.
-atomic_compare_exchange_weak_explicit :: proc "contextless" (
-	ptr:           ^$T,
-	old_val:       T,
-	new_val:       T,
-	success_order: Memory_Order,
-	failure_order: Memory_Order,
-) -> (prev: T, ok: bool) {
-	switch success_order {
-	case .Relaxed:
-		switch failure_order {
-		case .Relaxed: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Relaxed, .Relaxed)
-		case .Consume: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Relaxed, .Consume)
-		case .Acquire: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Relaxed, .Acquire)
-		case .Release: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Relaxed, .Release)
-		case .Acq_Rel: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Relaxed, .Acq_Rel)
-		case .Seq_Cst: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Relaxed, .Seq_Cst)
-		}
-	case .Consume:
-		switch failure_order {
-		case .Relaxed: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Consume, .Relaxed)
-		case .Consume: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Consume, .Consume)
-		case .Acquire: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Consume, .Acquire)
-		case .Release: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Consume, .Release)
-		case .Acq_Rel: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Consume, .Acq_Rel)
-		case .Seq_Cst: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Consume, .Seq_Cst)
-		}
-	case .Acquire:
-		switch failure_order {
-		case .Relaxed: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Acquire, .Relaxed)
-		case .Consume: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Acquire, .Consume)
-		case .Acquire: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Acquire, .Acquire)
-		case .Release: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Acquire, .Release)
-		case .Acq_Rel: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Acquire, .Acq_Rel)
-		case .Seq_Cst: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Acquire, .Seq_Cst)
-		}
-	case .Release:
-		switch failure_order {
-		case .Relaxed: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Release, .Relaxed)
-		case .Consume: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Release, .Consume)
-		case .Acquire: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Release, .Acquire)
-		case .Release: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Release, .Release)
-		case .Acq_Rel: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Release, .Acq_Rel)
-		case .Seq_Cst: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Release, .Seq_Cst)
-		}
-	case .Acq_Rel:
-		switch failure_order {
-		case .Relaxed: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Acq_Rel, .Relaxed)
-		case .Consume: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Acq_Rel, .Consume)
-		case .Acquire: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Acq_Rel, .Acquire)
-		case .Release: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Acq_Rel, .Release)
-		case .Acq_Rel: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Acq_Rel, .Acq_Rel)
-		case .Seq_Cst: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Acq_Rel, .Seq_Cst)
-		}
-	case .Seq_Cst:
-		switch failure_order {
-		case .Relaxed: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Seq_Cst, .Relaxed)
-		case .Consume: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Seq_Cst, .Consume)
-		case .Acquire: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Seq_Cst, .Acquire)
-		case .Release: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Seq_Cst, .Release)
-		case .Acq_Rel: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Seq_Cst, .Acq_Rel)
-		case .Seq_Cst: return intrinsics.atomic_compare_exchange_weak_explicit(ptr, old_val, new_val, .Seq_Cst, .Seq_Cst)
-		}
-	}
-	return intrinsics.atomic_compare_exchange_weak(ptr, old_val, new_val)
-}
-
-// ============================================================================
 // RW_Mutex (Writer-Preferring Reader/Writer Lock Built Over Mutex and Cond)
 // ============================================================================
 
@@ -650,105 +410,161 @@ atomic_compare_exchange_weak_explicit :: proc "contextless" (
 // writers priority over newly arriving readers to prevent writer starvation.
 // The zero value is unlocked and ready for immediate use on all targets.
 RW_Mutex :: struct {
-	mu:              Mutex,
-	cond:            Cond,
+	mutex:           Mutex,
+	condition:       Cond,
 	readers:         int,
 	writer:          bool,
 	writers_waiting: int,
+	readers_waiting: int,
 }
 
 // Acquires lock exclusively for writing, blocking until active readers and writers finish.
 rw_mutex_lock :: proc "contextless" (lock: ^RW_Mutex) {
 	if lock == nil do return
-	mutex_lock(&lock.mu)
+	mutex_lock(&lock.mutex)
 	lock.writers_waiting += 1
 	for lock.writer || lock.readers > 0 {
-		cond_wait(&lock.cond, &lock.mu)
+		cond_wait(&lock.condition, &lock.mutex)
 	}
 	lock.writers_waiting -= 1
 	lock.writer = true
-	mutex_unlock(&lock.mu)
+	mutex_unlock(&lock.mutex)
 }
 
 // Attempts to acquire lock exclusively for writing without blocking, returning true on success.
 rw_mutex_try_lock :: proc "contextless" (lock: ^RW_Mutex) -> bool {
 	if lock == nil do return false
-	mutex_lock(&lock.mu)
+	mutex_lock(&lock.mutex)
 	acquired := false
 	if !lock.writer && lock.readers == 0 {
 		lock.writer = true
 		acquired = true
 	}
-	mutex_unlock(&lock.mu)
+	mutex_unlock(&lock.mutex)
 	return acquired
 }
 
 // Releases an exclusive write lock and wakes waiting writers or readers.
 rw_mutex_unlock :: proc "contextless" (lock: ^RW_Mutex) {
 	if lock == nil do return
-	mutex_lock(&lock.mu)
+	mutex_lock(&lock.mutex)
 	lock.writer = false
-	cond_broadcast(&lock.cond)
-	mutex_unlock(&lock.mu)
+	if lock.writers_waiting > 0 || lock.readers_waiting > 0 {
+		cond_broadcast(&lock.condition)
+	}
+	mutex_unlock(&lock.mutex)
 }
 
 // Acquires lock in shared read mode, blocking while a writer holds or waits for lock.
 rw_mutex_shared_lock :: proc "contextless" (lock: ^RW_Mutex) {
 	if lock == nil do return
-	mutex_lock(&lock.mu)
-	for lock.writer || lock.writers_waiting > 0 {
-		cond_wait(&lock.cond, &lock.mu)
+	mutex_lock(&lock.mutex)
+	if lock.writer || lock.writers_waiting > 0 {
+		lock.readers_waiting += 1
+		for lock.writer || lock.writers_waiting > 0 {
+			cond_wait(&lock.condition, &lock.mutex)
+		}
+		lock.readers_waiting -= 1
 	}
 	lock.readers += 1
-	mutex_unlock(&lock.mu)
+	mutex_unlock(&lock.mutex)
 }
 
 // Attempts to acquire lock in shared read mode without blocking, returning true on success.
 rw_mutex_try_shared_lock :: proc "contextless" (lock: ^RW_Mutex) -> bool {
 	if lock == nil do return false
-	mutex_lock(&lock.mu)
+	mutex_lock(&lock.mutex)
 	acquired := false
 	if !lock.writer && lock.writers_waiting == 0 {
 		lock.readers += 1
 		acquired = true
 	}
-	mutex_unlock(&lock.mu)
+	mutex_unlock(&lock.mutex)
 	return acquired
 }
 
 // Releases one shared read lock and wakes waiting writers when the last reader leaves.
 rw_mutex_shared_unlock :: proc "contextless" (lock: ^RW_Mutex) {
 	if lock == nil do return
-	mutex_lock(&lock.mu)
+	mutex_lock(&lock.mutex)
 	if lock.readers > 0 {
 		lock.readers -= 1
 		if lock.readers == 0 && lock.writers_waiting > 0 {
-			// Broadcast so a waiting writer is guaranteed to wake even when readers share cond.
-			cond_broadcast(&lock.cond)
+			// Broadcast so a waiting writer is guaranteed to wake even when readers share condition.
+			cond_broadcast(&lock.condition)
 		}
 	}
-	mutex_unlock(&lock.mu)
+	mutex_unlock(&lock.mutex)
 }
 
 // ============================================================================
-// Condition Variable Short Aliases
+// Unified Lock Overload Groups and Scoped Guards
 // ============================================================================
 
-// Alias for `cond_wait`.
-wait :: cond_wait
+// Acquires an exclusive lock on `^Mutex`, `^RW_Mutex`, `^Spin_Lock`, or `^Ticket_Lock`.
+lock :: proc{
+	mutex_lock,
+	rw_mutex_lock,
+	spin_lock_acquire,
+	ticket_lock_acquire,
+}
 
-// Alias for `cond_signal`.
-signal :: cond_signal
+// Releases an exclusive lock on `^Mutex`, `^RW_Mutex`, `^Spin_Lock`, or `^Ticket_Lock`.
+unlock :: proc{
+	mutex_unlock,
+	rw_mutex_unlock,
+	spin_lock_release,
+	ticket_lock_release,
+}
 
-// Alias for `cond_broadcast`.
-broadcast :: cond_broadcast
+// Attempts to acquire an exclusive lock without blocking on `^Mutex`, `^RW_Mutex`, `^Spin_Lock`, or `^Ticket_Lock`.
+try_lock :: proc{
+	mutex_try_lock,
+	rw_mutex_try_lock,
+	spin_lock_try_acquire,
+	ticket_lock_try_acquire,
+}
 
-// ============================================================================
-// Scoped Lock Helpers (`#expand`)
-// ============================================================================
+// Acquires a shared read lock on `^RW_Mutex`.
+read_lock :: proc{
+	rw_mutex_shared_lock,
+}
 
-// Acquires m and defers `mutex_unlock` to the end of the caller's enclosing block.
-lock_scope :: proc(m: ^Mutex) #expand {
-	mutex_lock(m)
-	defer mutex_unlock(m)
+// Attempts to acquire a shared read lock on `^RW_Mutex` without blocking.
+try_read_lock :: proc{
+	rw_mutex_try_shared_lock,
+}
+
+// Releases a shared read lock on `^RW_Mutex`.
+read_unlock :: proc{
+	rw_mutex_shared_unlock,
+}
+
+// Acquires target exclusively and defers `unlock(target)` to the end of the caller's enclosing block.
+// Supports `^Mutex`, `^RW_Mutex`, `^Spin_Lock`, and `^Ticket_Lock`.
+lock_scope :: proc(target: ^$Lock) #expand {
+	lock(target)
+	defer unlock(target)
+}
+
+// Acquires target exclusively, defers `unlock(target)` to the end of the enclosing scope, and returns true.
+// Supports `if sync.guard(&target) { ... }` for `^Mutex`, `^RW_Mutex`, `^Spin_Lock`, and `^Ticket_Lock`.
+guard :: proc(target: ^$Lock) -> bool #expand {
+	lock(target)
+	defer unlock(target)
+	return true
+}
+
+// Acquires target in shared read mode and defers `read_unlock(target)` to the end of the caller's enclosing block.
+read_lock_scope :: proc(target: ^RW_Mutex) #expand {
+	rw_mutex_shared_lock(target)
+	defer rw_mutex_shared_unlock(target)
+}
+
+// Acquires target in shared read mode, defers `read_unlock(target)` to the end of the enclosing scope, and returns true.
+// Supports `if sync.read_guard(&rw) { ... }`.
+read_guard :: proc(target: ^RW_Mutex) -> bool #expand {
+	rw_mutex_shared_lock(target)
+	defer rw_mutex_shared_unlock(target)
+	return true
 }

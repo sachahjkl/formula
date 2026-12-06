@@ -2790,10 +2790,16 @@ static u32 group_choose(Checker *c, u32 call, u32 group) {
     u32 result = 0;
     u32 polymorphic = 0;
     if (count > 64) error_at(c, call, "a call of a group takes 64 arguments at most");
+    bool implicit_sel[64] = {false};
     for (u32 i = 0; i < count && i < 64; i++) {
         u32 argument = list_items(s, arguments)[i];
         u32 value = s->node_kinds[argument] == NODE_FIELD_VALUE ? s->node_b[argument] : argument;
-        operands[i] = check_expression(c, value, TYPE_INVALID);
+        if (s->node_kinds[value] == NODE_IMPLICIT_SELECTOR) {
+            implicit_sel[i] = true;
+            operands[i] = (Operand){.mode = MODE_INVALID};
+        } else {
+            operands[i] = check_expression(c, value, TYPE_INVALID);
+        }
     }
     for (u32 m = 0; m < list_count(s, members) && result == 0 && count <= 64; m++) {
         u32 member = list_items(s, members)[m];
@@ -2820,10 +2826,27 @@ static u32 group_choose(Checker *c, u32 call, u32 group) {
         u32 type = operand.type;
         u32 first = types->field_firsts[type];
         u32 parameter_count = types->field_counts[type];
-        bool fits = count <= parameter_count;
+        bool variadic = (types->flags[type] & TYPE_FLAG_VARIADIC) != 0;
+        u32 variadic_index = parameter_count;
+        u32 variadic_element = TYPE_INVALID;
+        if (variadic) {
+            for (u32 p = 0; p < parameter_count; p++) {
+                u32 pt = types->field_types[first + p];
+                if (types->kinds[pt] == KIND_SLICE) {
+                    variadic_index = p;
+                    variadic_element = types->elements[pt];
+                }
+            }
+            if (variadic_index == parameter_count && parameter_count > 0) {
+                variadic_index = parameter_count - 1;
+                variadic_element = types->elements[types->field_types[first + variadic_index]];
+            }
+        }
+        bool fits = variadic ? true : (count <= parameter_count);
         bool given[256] = {false};
         for (u32 i = 0; i < count && fits; i++) {
             u32 argument = list_items(s, arguments)[i];
+            u32 value = s->node_kinds[argument] == NODE_FIELD_VALUE ? s->node_b[argument] : argument;
             u32 index = i;
             if (s->node_kinds[argument] == NODE_FIELD_VALUE) {
                 index = parameter_count;
@@ -2831,12 +2854,47 @@ static u32 group_choose(Checker *c, u32 call, u32 group) {
                 for (u32 p = 0; p < parameter_count; p++) {
                     if (text_equal(types->field_names[first + p], name)) index = p;
                 }
+            } else if (variadic && i >= variadic_index) {
+                if (implicit_sel[i]) {
+                    u32 pt = variadic_element;
+                    fits = types->kinds[pt] == KIND_ENUM;
+                    if (fits) {
+                        Text ename = token_text(s, s->node_tokens[value]);
+                        bool found = false;
+                        for (u32 ef = 0; ef < types->field_counts[pt]; ef++) {
+                            if (text_equal(types->field_names[types->field_firsts[pt] + ef], ename)) { found = true; break; }
+                        }
+                        fits = found;
+                    }
+                } else if (i == variadic_index && s->node_kinds[argument] == NODE_UNARY &&
+                    s->token_kinds[s->node_tokens[argument]] == TOKEN_ELLIPSIS) {
+                    fits = assignable(c, operands[i], types->field_types[first + variadic_index]);
+                } else {
+                    fits = assignable(c, operands[i], variadic_element);
+                }
+                if (fits && variadic_index < 256) given[variadic_index] = true;
+                continue;
             }
-            fits = index < parameter_count && index < 256 && !given[index] && assignable(c, operands[i], types->field_types[first + index]);
+            if (index >= parameter_count || index >= 256 || given[index]) {
+                fits = false;
+            } else if (implicit_sel[i]) {
+                u32 pt = types->field_types[first + index];
+                fits = types->kinds[pt] == KIND_ENUM;
+                if (fits) {
+                    Text ename = token_text(s, s->node_tokens[value]);
+                    bool found = false;
+                    for (u32 ef = 0; ef < types->field_counts[pt]; ef++) {
+                        if (text_equal(types->field_names[types->field_firsts[pt] + ef], ename)) { found = true; break; }
+                    }
+                    fits = found;
+                }
+            } else {
+                fits = assignable(c, operands[i], types->field_types[first + index]);
+            }
             if (fits) given[index] = true;
         }
         for (u32 p = 0; p < parameter_count && p < 256 && fits; p++) {
-            if (!given[p] && types->field_nodes[first + p] == 0) fits = false;
+            if (!given[p] && types->field_nodes[first + p] == 0 && p != variadic_index) fits = false;
         }
         if (fits) result = member;
     }
@@ -3055,6 +3113,8 @@ static Operand check_call(Checker *c, u32 node, u32 expected) {
             if (given[p] == 0 && types->field_nodes[first + p] == 0 && p != variadic_index) {
                 error_at(c, node, "an argument is missing: this parameter has no default value");
                 ok = false;
+            } else if (given[p] == 0 && types->field_nodes[first + p] != 0 && is_context_default(s, types->field_nodes[first + p])) {
+                context_read(c, node);
             }
         }
         if (ok) {

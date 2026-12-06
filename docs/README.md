@@ -133,13 +133,15 @@ Attach any compile-time constant value to declarations, struct fields, enum vari
 
 ```formula
 #import "base:compiler"
-#import "std:encoding/json"
+
+Json_Field :: struct { name: string, omit_empty: bool }
+Json_Skip  :: struct {}
 
 Editor_Prefs :: struct {
-	@(json.Field{name = "font_size", omit_empty = true})
+	@(Json_Field{name = "font_size", omit_empty = true})
 	font_size: f32,
 
-	@(json.Skip)
+	@(Json_Skip)
 	dirty_generation: u64,
 }
 ```

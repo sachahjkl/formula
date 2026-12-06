@@ -2,7 +2,31 @@
 #module t
 
 #import "std:os"
+#import "std:sys/linux"
+#import "std:temporal"
 #import "std:threads"
+
+LINUX_PR_GET_NAME :: i32(16)
+
+read_current_thread_name :: proc "contextless" (out_buffer: ^[16]u8) -> int {
+	out_buffer^ = {}
+	if linux.prctl(LINUX_PR_GET_NAME, uint(uintptr(&out_buffer[0])), 0, 0, 0) != .NONE {
+		return 0
+	}
+	length := 0
+	for length < 16 && out_buffer[length] != 0 {
+		length += 1
+	}
+	return length
+}
+
+bytes_equal_string :: proc "contextless" (buffer: []u8, expected: string) -> bool {
+	if len(buffer) != len(expected) do return false
+	for index in 0 ..< len(expected) {
+		if buffer[index] != expected[index] do return false
+	}
+	return true
+}
 
 Worker_Task :: struct {
 	counter:    ^Atomic(i64),
@@ -73,10 +97,167 @@ test_sleep_and_invalid_join :: proc() -> int {
 	if threads.thread_join(nil) do return 0
 	_, nil_ok := threads.thread_spawn(nil, nil)
 	if nil_ok do return 0
+	if !threads.is_done(nil) do return 0
 
-	t0 := os.monotonic_nanoseconds()
-	threads.sleep_milliseconds(10)
-	t1 := os.monotonic_nanoseconds()
-	if t0 <= 0 || t1 < t0 + 5_000_000 do return 0
+	// Non-positive durations return immediately.
+	threads.sleep(0)
+	threads.sleep(-5 * temporal.Millisecond)
+	threads.yield()
+
+	t0 := temporal.monotonic_now()
+	threads.sleep(15 * temporal.Millisecond)
+	elapsed := temporal.monotonic_elapsed(t0, temporal.monotonic_now())
+	if elapsed < 8 * temporal.Millisecond do return 0
+	return 1
+}
+
+Name_Capture :: struct {
+	buffer: [16]u8,
+	length: int,
+	value:  Atomic(int),
+}
+
+manual_named_worker :: proc(thread: ^threads.Thread) {
+	cap := (^Name_Capture)(thread.data)
+	cap.length = read_current_thread_name(&cap.buffer)
+	_ = cap.value.add(thread.user_index * 10 + 7, .Acq_Rel)
+}
+
+nodata_name_ok: Atomic(bool)
+nodata_ran: Atomic(bool)
+
+nodata_named_worker :: proc() {
+	buf: [16]u8
+	n := read_current_thread_name(&buf)
+	nodata_name_ok.store(bytes_equal_string(buf[:n], "nodata-worker"), .Release)
+	nodata_ran.store(true, .Release)
+}
+
+with_data_named_worker :: proc(raw: rawptr) {
+	cap := (^Name_Capture)(raw)
+	cap.length = read_current_thread_name(&cap.buffer)
+	_ = cap.value.add(55, .Acq_Rel)
+}
+
+Poly_Job :: struct {
+	capture: ^Name_Capture,
+	factor:  int,
+}
+
+poly1_named_worker :: proc(job: Poly_Job) {
+	job.capture.length = read_current_thread_name(&job.capture.buffer)
+	_ = job.capture.value.add(job.factor * 3, .Acq_Rel)
+}
+
+poly2_named_worker :: proc(capture: ^Name_Capture, values: []int) {
+	capture.length = read_current_thread_name(&capture.buffer)
+	sum := 0
+	for v in values {
+		sum += v
+	}
+	capture.value.store(sum, .Release)
+}
+
+detached_name_ok: Atomic(bool)
+detached_done: Atomic(bool)
+
+detached_named_worker :: proc() {
+	buf: [16]u8
+	n := read_current_thread_name(&buf)
+	detached_name_ok.store(bytes_equal_string(buf[:n], "detached-run"), .Release)
+	detached_done.store(true, .Release)
+}
+
+raw_named_worker :: proc "contextless" (raw: rawptr) {
+	cap := (^Name_Capture)(raw)
+	threads.set_current_thread_name("raw-worker")
+	cap.length = read_current_thread_name(&cap.buffer)
+	cap.value.store(1, .Release)
+}
+
+burst_worker :: proc(target: ^Atomic(int)) {
+	_ = target.add(1, .Acq_Rel)
+}
+
+// run: test_high_level_threads_and_names() == 1
+test_high_level_threads_and_names :: proc() -> int {
+	// 1. Manual create / start / join / is_done / destroy with real OS thread name.
+	manual_cap: Name_Capture
+	mt := threads.create(manual_named_worker, name = "manual-worker")
+	if mt == nil do return 0
+	mt.data = &manual_cap
+	mt.user_index = 4
+	threads.start(mt)
+	threads.join(mt)
+	if !threads.is_done(mt) do return 0
+	threads.destroy(mt)
+	if manual_cap.value.load(.Acquire) != 47 do return 0
+	if !bytes_equal_string(manual_cap.buffer[:manual_cap.length], "manual-worker") do return 0
+
+	// 2. create_and_start with name and destroy-joins-automatically.
+	nodata_name_ok.store(false, .Release)
+	nodata_ran.store(false, .Release)
+	t_nodata := threads.create_and_start(nodata_named_worker, init_context = context, name = "nodata-worker")
+	if t_nodata == nil do return 0
+	threads.destroy(t_nodata)
+	if !nodata_ran.load(.Acquire) || !nodata_name_ok.load(.Acquire) do return 0
+
+	// 3. create_and_start_with_data with long name (> 15 bytes) safely truncated on Linux.
+	data_cap: Name_Capture
+	t_data := threads.create_and_start_with_data(&data_cap, with_data_named_worker, name = "very-long-worker-thread-name")
+	if t_data == nil do return 0
+	threads.join(t_data)
+	threads.destroy(t_data)
+	if data_cap.value.load(.Acquire) != 55 do return 0
+	if !bytes_equal_string(data_cap.buffer[:data_cap.length], "very-long-worke") do return 0
+
+	// 4. create_and_start_with_poly_data with copied struct and OS thread name.
+	poly1_cap: Name_Capture
+	t_poly1 := threads.create_and_start_with_poly_data(Poly_Job{capture = &poly1_cap, factor = 14}, poly1_named_worker, name = "poly1-worker")
+	if t_poly1 == nil do return 0
+	threads.join(t_poly1)
+	threads.destroy(t_poly1)
+	if poly1_cap.value.load(.Acquire) != 42 do return 0
+	if !bytes_equal_string(poly1_cap.buffer[:poly1_cap.length], "poly1-worker") do return 0
+
+	// 5. create_and_start_with_poly_data2 with self_cleanup = true and OS thread name.
+	poly2_cap: Name_Capture
+	nums := [?]int{10, 20, 30, 40}
+	t_poly2 := threads.create_and_start_with_poly_data2(&poly2_cap, nums[:], poly2_named_worker, init_context = context, self_cleanup = true, name = "poly2-worker")
+	if t_poly2 == nil do return 0
+	for poly2_cap.value.load(.Acquire) == 0 {
+		threads.sleep(1 * temporal.Millisecond)
+	}
+	if poly2_cap.value.load(.Acquire) != 100 do return 0
+	if !bytes_equal_string(poly2_cap.buffer[:poly2_cap.length], "poly2-worker") do return 0
+
+	// 6. threads.run detached worker with OS thread name.
+	detached_name_ok.store(false, .Release)
+	detached_done.store(false, .Release)
+	threads.run(detached_named_worker, name = "detached-run")
+	for !detached_done.load(.Acquire) {
+		threads.sleep(1 * temporal.Millisecond)
+	}
+	if !detached_name_ok.load(.Acquire) do return 0
+
+	// 7. Low-level thread_spawn calling set_current_thread_name directly.
+	raw_cap: Name_Capture
+	raw_th, raw_ok := threads.thread_spawn(raw_named_worker, &raw_cap)
+	if !raw_ok do return 0
+	if !threads.thread_join(&raw_th) do return 0
+	if raw_cap.value.load(.Acquire) != 1 do return 0
+	if !bytes_equal_string(raw_cap.buffer[:raw_cap.length], "raw-worker") do return 0
+
+	// 8. Slab-backed heap allocation burst: 32 high-level threads spawned and destroyed cleanly.
+	burst_count: Atomic(int)
+	for _ in 0 ..< 32 {
+		bt := threads.create_and_start_with_poly_data(&burst_count, burst_worker, name = "burst")
+		if bt == nil do return 0
+		threads.join(bt)
+		threads.destroy(bt)
+	}
+	if burst_count.load(.Acquire) != 32 do return 0
+
+	_ = os.monotonic_nanoseconds()
 	return 1
 }

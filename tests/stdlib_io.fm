@@ -1,50 +1,181 @@
 #module stdlib_io
 
-// Unit tests for std:io concrete pull/push byte stream adapters,
-// Fixed_Pipe circular buffering, Buffered_Reader/Buffered_Writer, and helpers.
+// Unit tests for std:io unified Error/Stream protocol, concrete adapters
+// (Slice_Reader, Slice_Writer, Counting_Writer, Fixed_Pipe, Buffered_Reader,
+// Buffered_Writer), dynamic Reader/Writer/Read_Writer/Stream dispatch,
+// Buffered_Reader(Reader)/Buffered_Writer(Writer), and universal helpers.
 
 #import "std:io"
 #import "std:memory"
 
+// Custom chunked stream for testing partial reads/writes, Read_Byte/Write_Byte
+// fallbacks (.Unsupported -> .Read/.Write), (n > 0, .EOF), .IO_Error, and .Destroy.
+Mock_Stream_State :: struct {
+	source:         []u8,
+	read_pos:       int,
+	max_read_step:  int,
+	eof_with_last:  bool,
+	fail_read_at:   int, // >= 0 triggers .IO_Error once read_pos >= fail_read_at
+	sink:           []u8,
+	write_pos:      int,
+	max_write_step: int,
+	flushed:        int,
+	closed:         bool,
+	destroyed:      bool,
+}
+
+mock_stream_proc :: proc(
+	stream_data: rawptr,
+	mode:        io.Stream_Mode,
+	p:           []u8,
+	offset:      i64,
+	whence:      io.Seek_From,
+) -> (n: i64, err: io.Error) {
+	_ = offset
+	_ = whence
+	state := (^Mock_Stream_State)(stream_data)
+	if state == nil do return 0, .Invalid_Argument
+
+	switch mode {
+	case .Read:
+		if state.closed do return 0, .Closed
+		if state.fail_read_at >= 0 && state.read_pos >= state.fail_read_at {
+			return 0, .IO_Error
+		}
+		if len(p) == 0 do return 0, .None
+		remaining := len(state.source) - state.read_pos
+		if remaining <= 0 do return 0, .EOF
+		take := len(p)
+		if state.max_read_step > 0 && take > state.max_read_step do take = state.max_read_step
+		if remaining < take do take = remaining
+		_ = memory.bytes_copy(p[:take], state.source[state.read_pos : state.read_pos + take])
+		state.read_pos += take
+		if state.eof_with_last && state.read_pos >= len(state.source) {
+			return i64(take), .EOF
+		}
+		return i64(take), .None
+	case .Write:
+		if state.closed do return 0, .Closed
+		if len(p) == 0 do return 0, .None
+		remaining := len(state.sink) - state.write_pos
+		if remaining <= 0 do return 0, .Short_Write
+		take := len(p)
+		if state.max_write_step > 0 && take > state.max_write_step do take = state.max_write_step
+		if remaining < take {
+			_ = memory.bytes_copy(state.sink[state.write_pos : state.write_pos + remaining], p[:remaining])
+			state.write_pos += remaining
+			return i64(remaining), .Short_Write
+		}
+		_ = memory.bytes_copy(state.sink[state.write_pos : state.write_pos + take], p[:take])
+		state.write_pos += take
+		return i64(take), .None
+	case .Read_Byte, .Write_Byte, .Seek:
+		// Intentionally unsupported to exercise stream_read_byte / stream_write_byte fallbacks.
+		return 0, .Unsupported
+	case .Flush:
+		state.flushed += 1
+		return 0, .None
+	case .Size:
+		return i64(len(state.source)), .None
+	case .Close:
+		state.closed = true
+		return 0, .None
+	case .Destroy:
+		state.destroyed = true
+		return 0, .None
+	}
+	return 0, .Unsupported
+}
+
 // run: test_io_slice_and_counting() == 1
 test_io_slice_and_counting :: proc() -> int {
-	// ZII zero readers and writers behave cleanly.
+	// Zero-initialized concrete readers/writers behave cleanly.
 	zero_reader: io.Slice_Reader
 	zero_writer: io.Slice_Writer
-	zero_counter: io.Counting_Writer
+	zero_counter := io.counting_writer_make()
 	tmp: [4]u8
-	zr := io.slice_reader_read(&zero_reader, tmp[:])
-	if zr.count != 0 || zr.status != .End_Of_Stream do return 0
-	zw := io.slice_writer_write(&zero_writer, tmp[:])
-	if zw.count != 0 || zw.status != .Buffer_Full do return 0
+
+	zr_count, zr_err := io.slice_reader_read(&zero_reader, tmp[:])
+	if zr_count != 0 || zr_err != .EOF do return 0
+	zw_count, zw_err := io.slice_writer_write(&zero_writer, tmp[:])
+	if zw_count != 0 || zw_err != .Short_Write do return 0
+
+	// Nil receiver checks.
+	nil_r: ^io.Slice_Reader = nil
+	nil_w: ^io.Slice_Writer = nil
+	_, nil_r_err := io.slice_reader_read(nil_r, tmp[:])
+	if nil_r_err != .Invalid_Argument do return 0
+	_, nil_w_err := io.slice_writer_write(nil_w, tmp[:])
+	if nil_w_err != .Invalid_Argument do return 0
 
 	// Slice_Reader -> Slice_Writer via copy_buffer.
 	payload := transmute([]u8)string("The quick brown fox jumps over the lazy dog.")
 	reader := io.slice_reader_make(payload)
+	if len(io.slice_reader_unread(&reader)) != len(payload) do return 0
+	sz, sz_err := io.size(&reader)
+	if sz_err != .None || sz != i64(len(payload)) do return 0
+
 	out_buf: [64]u8
 	writer := io.slice_writer_make(out_buf[:])
 	scratch: [7]u8
-	copied, status := io.copy_buffer(&writer, &reader, scratch[:])
-	if status != .Ok || copied != len(payload) do return 0
+	copied, copy_err := io.copy_buffer(&writer, &reader, scratch[:])
+	if copy_err != .None || copied != len(payload) do return 0
 	if !memory.bytes_equal(io.slice_writer_written(&writer), payload) do return 0
 	if io.slice_reader_remaining(&reader) != 0 do return 0
+	wsz, wsz_err := io.size(&writer)
+	if wsz_err != .None || wsz != i64(len(payload)) do return 0
+	if io.flush(&writer) != .None do return 0
 
-	// Short_Write then Buffer_Full on tiny Slice_Writer.
+	// Slice_Reader seek (.Start, .Current, .End, invalid negative, past end).
+	pos1, seek_err1 := io.seek(&reader, 4, .Start)
+	if seek_err1 != .None || pos1 != 4 do return 0
+	b1, b1_err := io.read_byte(&reader)
+	if b1_err != .None || b1 != 'q' do return 0
+	pos2, seek_err2 := io.seek(&reader, 5, .Current)
+	if seek_err2 != .None || pos2 != 10 do return 0
+	b2, b2_err := io.read_byte(&reader)
+	if b2_err != .None || b2 != 'b' do return 0
+	pos3, seek_err3 := io.seek(&reader, -4, .End)
+	if seek_err3 != .None || pos3 != i64(len(payload) - 4) do return 0
+	tail: [4]u8
+	t_count, t_err := io.read_exact(&reader, tail[:])
+	if t_err != .None || t_count != 4 || transmute(string)tail[:] != "dog." do return 0
+	_, bad_seek := io.seek(&reader, -1, .Start)
+	if bad_seek != .Invalid_Argument do return 0
+	_, past_end_err := io.seek(&reader, 10, .End)
+	if past_end_err != .None do return 0
+	past_n, past_read_err := io.read(&reader, tail[:])
+	if past_n != 0 || past_read_err != .EOF do return 0
+
+	// Empty scratch returns .Short_Buffer.
+	io.reset(&reader, payload)
+	_, empty_scratch_err := io.copy_buffer(&writer, &reader, nil)
+	if empty_scratch_err != .Short_Buffer do return 0
+
+	// Short_Write on tiny Slice_Writer.
 	tiny: [5]u8
 	tiny_writer := io.slice_writer_make(tiny[:])
-	w1 := io.slice_writer_write(&tiny_writer, transmute([]u8)string("abcdefg"))
-	if w1.count != 5 || w1.status != .Short_Write do return 0
+	w1_n, w1_err := io.write(&tiny_writer, transmute([]u8)string("abcdefg"))
+	if w1_n != 5 || w1_err != .Short_Write do return 0
 	if transmute(string)io.slice_writer_written(&tiny_writer) != "abcde" do return 0
-	w2 := io.slice_writer_write(&tiny_writer, transmute([]u8)string("x"))
-	if w2.count != 0 || w2.status != .Buffer_Full do return 0
-	if io.slice_writer_write_byte(&tiny_writer, 'y') != .Buffer_Full do return 0
+	if io.slice_writer_remaining(&tiny_writer) != 0 do return 0
+	w2_n, w2_err := io.write(&tiny_writer, transmute([]u8)string("x"))
+	if w2_n != 0 || w2_err != .Short_Write do return 0
+	if io.write_byte(&tiny_writer, 'y') != .Short_Write do return 0
 
-	// Counting_Writer via copy_buffer and direct writes.
+	// Counting_Writer via copy, write_string, write_byte, size, flush, reset.
 	io.slice_reader_reset(&reader, payload)
-	counted, c_status := io.copy_buffer(&zero_counter, &reader, scratch[:])
-	if c_status != .Ok || counted != len(payload) || zero_counter.bytes_written != len(payload) do return 0
-	if io.counting_writer_write_byte(&zero_counter, '!') != .Ok do return 0
-	if zero_counter.bytes_written != len(payload) + 1 do return 0
+	counted, c_err := io.copy(&zero_counter, &reader)
+	if c_err != .None || counted != len(payload) || zero_counter.bytes_written != len(payload) do return 0
+	ws_n, ws_err := io.write_string(&zero_counter, "++")
+	if ws_err != .None || ws_n != 2 do return 0
+	if io.write_byte(&zero_counter, '!') != .None do return 0
+	if zero_counter.bytes_written != len(payload) + 3 do return 0
+	csz, csz_err := io.size(&zero_counter)
+	if csz_err != .None || csz != i64(len(payload) + 3) do return 0
+	if io.flush(&zero_counter) != .None do return 0
+	io.reset(&zero_counter)
+	if zero_counter.bytes_written != 0 do return 0
 	return 1
 }
 
@@ -54,73 +185,114 @@ test_io_fixed_pipe_wraparound :: proc() -> int {
 	pipe := io.fixed_pipe_make(backing[:])
 	if io.fixed_pipe_readable(&pipe) != 0 || io.fixed_pipe_writable(&pipe) != 8 do return 0
 
-	// Write 6 bytes, read 4 bytes -> head=4, count=2.
-	w1 := io.fixed_pipe_write(&pipe, transmute([]u8)string("abcdef"))
-	if w1.count != 6 || w1.status != .Ok do return 0
+	// Open empty pipe read returns (0, .None).
 	out: [16]u8
-	r1 := io.fixed_pipe_read(&pipe, out[:4])
-	if r1.count != 4 || r1.status != .Ok || transmute(string)out[:4] != "abcd" do return 0
+	empty_n, empty_err := io.fixed_pipe_read(&pipe, out[:4])
+	if empty_n != 0 || empty_err != .None do return 0
+
+	// Write 6 bytes, read 4 bytes -> head=4, count=2.
+	w1_n, w1_err := io.fixed_pipe_write(&pipe, transmute([]u8)string("abcdef"))
+	if w1_n != 6 || w1_err != .None do return 0
+	r1_n, r1_err := io.fixed_pipe_read(&pipe, out[:4])
+	if r1_n != 4 || r1_err != .None || transmute(string)out[:4] != "abcd" do return 0
 
 	// Write 8 bytes when only 6 free -> wraps around end of backing buffer and reports .Short_Write.
-	w2 := io.fixed_pipe_write(&pipe, transmute([]u8)string("12345678"))
-	if w2.count != 6 || w2.status != .Short_Write do return 0
+	w2_n, w2_err := io.fixed_pipe_write(&pipe, transmute([]u8)string("12345678"))
+	if w2_n != 6 || w2_err != .Short_Write do return 0
 	if io.fixed_pipe_readable(&pipe) != 8 || io.fixed_pipe_writable(&pipe) != 0 do return 0
 
-	// Full pipe write returns .Buffer_Full.
-	w3 := io.fixed_pipe_write(&pipe, transmute([]u8)string("Z"))
-	if w3.count != 0 || w3.status != .Buffer_Full do return 0
+	// Full pipe write returns (0, .Short_Write).
+	w3_n, w3_err := io.fixed_pipe_write(&pipe, transmute([]u8)string("Z"))
+	if w3_n != 0 || w3_err != .Short_Write do return 0
 
-	// Close pipe; reading drains all 8 bytes ("ef123456"), then returns .End_Of_Stream.
-	io.fixed_pipe_close(&pipe)
-	w_closed := io.fixed_pipe_write(&pipe, transmute([]u8)string("Z"))
-	if w_closed.count != 0 || w_closed.status != .End_Of_Stream do return 0
+	// Close pipe; subsequent writes return .Closed; reads drain all 8 bytes ("ef123456"), then return .EOF.
+	if io.close(&pipe) != .None do return 0
+	w_closed_n, w_closed_err := io.fixed_pipe_write(&pipe, transmute([]u8)string("Z"))
+	if w_closed_n != 0 || w_closed_err != .Closed do return 0
 
-	r2 := io.read_exact(&pipe, out[:8])
-	if r2.count != 8 || r2.status != .Ok || transmute(string)out[:8] != "ef123456" do return 0
-	r3 := io.fixed_pipe_read(&pipe, out[:1])
-	if r3.count != 0 || r3.status != .End_Of_Stream do return 0
+	r2_n, r2_err := io.read_exact(&pipe, out[:8])
+	if r2_n != 8 || r2_err != .None || transmute(string)out[:8] != "ef123456" do return 0
+	r3_n, r3_err := io.fixed_pipe_read(&pipe, out[:1])
+	if r3_n != 0 || r3_err != .EOF do return 0
+
+	// Reset and exercise Fixed_Pipe through dynamic Reader, Writer, and Read_Writer.
+	io.reset(&pipe)
+	pipe_reader := io.to_reader(&pipe)
+	pipe_writer := io.to_writer(&pipe)
+	pipe_rw := io.fixed_pipe_to_read_writer(&pipe)
+
+	// Reader rejects .Write, Writer rejects .Read, both reject .Seek.
+	_, rw_bad1 := io.raw_stream_write(io.Stream(pipe_reader), out[:1])
+	if rw_bad1 != .Unsupported do return 0
+	_, rw_bad2 := io.raw_stream_read(io.Stream(pipe_writer), out[:1])
+	if rw_bad2 != .Unsupported do return 0
+	_, bad_seek := io.seek(pipe_reader, 0, .Start)
+	if bad_seek != .Unsupported do return 0
+
+	ws_n, ws_err := io.write_string(pipe_writer, "pipe!")
+	if ws_err != .None || ws_n != 5 do return 0
+	if io.write_byte(pipe_rw, '?') != .None do return 0
+	if io.close(pipe_writer) != .None do return 0
+
+	got: [6]u8
+	got_n, got_err := io.read_exact(io.to_reader(pipe_rw), got[:])
+	if got_err != .None || got_n != 6 || transmute(string)got[:] != "pipe!?" do return 0
+	_, eof_err := io.read_byte(pipe_reader)
+	if eof_err != .EOF do return 0
 	return 1
 }
 
-// run: test_io_buffered_reader_and_writer() == 1
-test_io_buffered_reader_and_writer :: proc() -> int {
+// run: test_io_buffered_concrete() == 1
+test_io_buffered_concrete :: proc() -> int {
 	text := transmute([]u8)string("alpha\nbeta\ngamma_long_line_payload")
 	raw_reader := io.slice_reader_make(text)
 	read_buf: [8]u8
 	buf_reader := io.buffered_reader_make(&raw_reader, read_buf[:])
 
 	// Peek does not consume bytes.
-	peeked, p_status := io.buffered_reader_peek(&buf_reader, 5)
-	if p_status != .Ok || transmute(string)peeked != "alpha" do return 0
+	peeked, p_err := io.buffered_reader_peek(&buf_reader, 5)
+	if p_err != .None || transmute(string)peeked != "alpha" do return 0
 	if io.buffered_reader_buffered(&buf_reader) != 8 do return 0
 
 	// Read lines with delimiter.
 	line_buf: [32]u8
-	l1 := io.buffered_reader_read_until(&buf_reader, '\n', line_buf[:])
-	if l1.status != .Ok || transmute(string)line_buf[:l1.count] != "alpha\n" do return 0
-	l2 := io.buffered_reader_read_until(&buf_reader, '\n', line_buf[:])
-	if l2.status != .Ok || transmute(string)line_buf[:l2.count] != "beta\n" do return 0
+	l1_n, l1_err := io.buffered_reader_read_until(&buf_reader, '\n', line_buf[:])
+	if l1_err != .None || transmute(string)line_buf[:l1_n] != "alpha\n" do return 0
 
-	// Read remaining tail using read_exact and confirm short EOF on oversized read.
+	// Short buffer when destination cannot fit delimiter.
+	tiny_line: [3]u8
+	short_n, short_err := io.buffered_reader_read_until(&buf_reader, '\n', tiny_line[:])
+	if short_err != .Short_Buffer || short_n != 3 || transmute(string)tiny_line[:] != "bet" do return 0
+	l2_n, l2_err := io.buffered_reader_read_until(&buf_reader, '\n', line_buf[:])
+	if l2_err != .None || transmute(string)line_buf[:l2_n] != "a\n" do return 0
+
+	// Read remaining tail via read_exact: test .Unexpected_EOF and .EOF.
 	tail_buf: [64]u8
-	l3 := io.read_exact(&buf_reader, tail_buf[:23])
-	if l3.status != .Ok || transmute(string)tail_buf[:23] != "gamma_long_line_payload" do return 0
-	eof_res := io.read_exact(&buf_reader, tail_buf[:4])
-	if eof_res.count != 0 || eof_res.status != .End_Of_Stream do return 0
+	l3_n, l3_err := io.read_exact(&buf_reader, tail_buf[:20])
+	if l3_err != .None || l3_n != 20 || transmute(string)tail_buf[:20] != "gamma_long_line_payl" do return 0
+	// Only 3 bytes left ("oad"), asking for 8 -> (3, .Unexpected_EOF).
+	partial_n, partial_err := io.read_exact(&buf_reader, tail_buf[:8])
+	if partial_n != 3 || partial_err != .Unexpected_EOF || transmute(string)tail_buf[:3] != "oad" do return 0
+	// At exact EOF -> (0, .EOF).
+	eof_n, eof_err := io.read_exact(&buf_reader, tail_buf[:4])
+	if eof_n != 0 || eof_err != .EOF do return 0
 
-	// Buffered_Writer over Slice_Writer (small writes buffered, large write flushes + bypasses).
+	// Buffered_Writer over ^Slice_Writer (small writes buffered, large write flushes + bypasses).
 	sink_backing: [64]u8
 	sink := io.slice_writer_make(sink_backing[:])
 	write_buf: [8]u8
 	buf_writer := io.buffered_writer_make(&sink, write_buf[:])
 
-	if io.buffered_writer_write(&buf_writer, transmute([]u8)string("hi ")).status != .Ok do return 0
+	bw1_n, bw1_err := io.write(&buf_writer, transmute([]u8)string("hi "))
+	if bw1_err != .None || bw1_n != 3 do return 0
 	if len(io.slice_writer_written(&sink)) != 0 || io.buffered_writer_buffered(&buf_writer) != 3 do return 0
-	if io.buffered_writer_write_byte(&buf_writer, ':') != .Ok do return 0
+	if io.buffered_writer_available(&buf_writer) != 5 do return 0
+	if io.write_byte(&buf_writer, ':') != .None do return 0
 	if io.buffered_writer_buffered(&buf_writer) != 4 do return 0
 
 	// Large write (>= 8 bytes) flushes "hi :" then writes directly.
-	if io.buffered_writer_write(&buf_writer, transmute([]u8)string("0123456789")).status != .Ok do return 0
+	bw2_n, bw2_err := io.write_string(&buf_writer, "0123456789")
+	if bw2_err != .None || bw2_n != 10 do return 0
 	if io.buffered_writer_buffered(&buf_writer) != 0 do return 0
 	if transmute(string)io.slice_writer_written(&sink) != "hi :0123456789" do return 0
 
@@ -129,27 +301,260 @@ test_io_buffered_reader_and_writer :: proc() -> int {
 	pipe := io.fixed_pipe_make(pipe_buf[:])
 	pipe_wbuf: [8]u8
 	pipe_writer := io.buffered_writer_make(&pipe, pipe_wbuf[:])
-	if io.buffered_writer_write(&pipe_writer, transmute([]u8)string("ABCDEF")).status != .Ok do return 0
-	fl1 := io.buffered_writer_flush(&pipe_writer)
-	if fl1.count != 4 || fl1.status != .Short_Write do return 0
+	pw_n, pw_err := io.buffered_writer_write(&pipe_writer, transmute([]u8)string("ABCDEF"))
+	if pw_err != .None || pw_n != 6 do return 0
+	if io.flush(&pipe_writer) != .Short_Write do return 0
 	if io.buffered_writer_buffered(&pipe_writer) != 2 do return 0
 
 	// Drain pipe, flush remaining 2 bytes ("EF"), verify all 6 bytes arrive in order.
 	drained: [8]u8
-	if io.fixed_pipe_read(&pipe, drained[:4]).count != 4 do return 0
-	fl2 := io.buffered_writer_flush(&pipe_writer)
-	if fl2.count != 2 || fl2.status != .Ok do return 0
-	if io.fixed_pipe_read(&pipe, drained[4:6]).count != 2 do return 0
+	d1_n, d1_err := io.fixed_pipe_read(&pipe, drained[:4])
+	if d1_err != .None || d1_n != 4 do return 0
+	if io.flush(&pipe_writer) != .None do return 0
+	if io.buffered_writer_buffered(&pipe_writer) != 0 do return 0
+	d2_n, d2_err := io.fixed_pipe_read(&pipe, drained[4:6])
+	if d2_err != .None || d2_n != 2 do return 0
 	if transmute(string)drained[:6] != "ABCDEF" do return 0
-	if io.write_byte(&sink, '!') != .Ok do return 0
+	if io.write_byte(&sink, '!') != .None do return 0
 	io.reset(&sink)
 	if len(io.slice_writer_written(&sink)) != 0 do return 0
 	return 1
 }
 
-CT_IO_STDLIB :: #run (
-	test_io_slice_and_counting() == 1 &&
-	test_io_fixed_pipe_wraparound() == 1 &&
-	test_io_buffered_reader_and_writer() == 1
-)
-#assert(CT_IO_STDLIB)
+// run: test_io_dynamic_and_buffered_streams() == 1
+test_io_dynamic_and_buffered_streams :: proc() -> int {
+	// Zero-value dynamic handles return .Invalid_Argument.
+	empty_r: io.Reader
+	empty_w: io.Writer
+	empty_s: io.Stream
+	scratch: [8]u8
+	_, er1 := io.read(empty_r, scratch[:])
+	if er1 != .Invalid_Argument do return 0
+	_, ew1 := io.write(empty_w, scratch[:])
+	if ew1 != .Invalid_Argument do return 0
+	if io.flush(empty_w) != .Invalid_Argument do return 0
+	if io.close(empty_s) != .Invalid_Argument do return 0
+
+	// Dynamic Reader (Slice_Reader) -> Dynamic Writer (Slice_Writer) via io.copy and ptr overloads.
+	payload := transmute([]u8)string("Dynamic Stream Bridge: 0123456789!")
+	src_slice := io.slice_reader_make(payload)
+	dst_backing: [64]u8
+	dst_slice := io.slice_writer_make(dst_backing[:])
+
+	dyn_r := io.to_reader(&src_slice)
+	dyn_w := io.to_writer(&dst_slice)
+	if io.Stream(io.to_reader(dyn_r)).procedure != io.Stream(dyn_r).procedure do return 0
+	if io.Stream(io.to_writer(dyn_w)).procedure != io.Stream(dyn_w).procedure do return 0
+
+	// Seek and size through dynamic Reader.
+	r_size, r_size_err := io.size(dyn_r)
+	if r_size_err != .None || r_size != i64(len(payload)) do return 0
+	pos, seek_err := io.seek(dyn_r, 8, .Start)
+	if seek_err != .None || pos != 8 do return 0
+	pos_back, seek_back_err := io.seek(&dyn_r, 0, .Start)
+	if seek_back_err != .None || pos_back != 0 do return 0
+
+	copied, copy_err := io.copy(dyn_w, dyn_r)
+	if copy_err != .None || copied != len(payload) do return 0
+	if !memory.bytes_equal(io.slice_writer_written(&dst_slice), payload) do return 0
+	if io.write_byte(dyn_w, '\n') != .None do return 0
+	ws_n, ws_err := io.write_string(&dyn_w, "END")
+	if ws_err != .None || ws_n != 3 do return 0
+	w_size, w_size_err := io.size(dyn_w)
+	if w_size_err != .None || w_size != i64(len(payload) + 4) do return 0
+	if io.flush(&dyn_w) != .None do return 0
+	if io.close(dyn_w) != .None do return 0
+
+	// Dynamic Counting_Writer.
+	counter := io.counting_writer_make()
+	cnt_w := io.to_writer(&counter)
+	io.reset(&src_slice, payload)
+	c_copied, c_err := io.copy(cnt_w, &dyn_r)
+	if c_err != .None || c_copied != len(payload) || counter.bytes_written != len(payload) do return 0
+	if io.write_byte(cnt_w, '!') != .None do return 0
+	if counter.bytes_written != len(payload) + 1 do return 0
+
+	// Buffered_Reader(io.Reader) — value dynamic Reader!
+	io.reset(&src_slice, transmute([]u8)string("line1\nline2\nlast"))
+	br_buf: [6]u8
+	dyn_br: io.Buffered_Reader(io.Reader) = io.buffered_reader_make(io.to_reader(&src_slice), br_buf[:])
+	pk, pk_err := io.buffered_reader_peek(&dyn_br, 5)
+	if pk_err != .None || transmute(string)pk != "line1" do return 0
+	line: [16]u8
+	ln1, l1_err := io.buffered_reader_read_until(&dyn_br, '\n', line[:])
+	if l1_err != .None || transmute(string)line[:ln1] != "line1\n" do return 0
+	ln2, l2_err := io.buffered_reader_read_until(&dyn_br, '\n', line[:])
+	if l2_err != .None || transmute(string)line[:ln2] != "line2\n" do return 0
+	rem_n, rem_err := io.read_exact(&dyn_br, line[:4])
+	if rem_err != .None || rem_n != 4 || transmute(string)line[:4] != "last" do return 0
+
+	// Buffered_Reader(^io.Reader) — pointer to dynamic Reader!
+	io.reset(&src_slice, transmute([]u8)string("ptr_reader"))
+	dyn_r2 := io.to_reader(&src_slice)
+	ptr_br_buf: [4]u8
+	ptr_br: io.Buffered_Reader(^io.Reader) = io.buffered_reader_make(&dyn_r2, ptr_br_buf[:])
+	ptr_out: [10]u8
+	ptr_n, ptr_err := io.read_exact(&ptr_br, ptr_out[:])
+	if ptr_err != .None || ptr_n != 10 || transmute(string)ptr_out[:] != "ptr_reader" do return 0
+
+	// Buffered_Writer(io.Writer) — value dynamic Writer!
+	io.reset(&dst_slice)
+	bw_buf: [6]u8
+	dyn_bw: io.Buffered_Writer(io.Writer) = io.buffered_writer_make(io.to_writer(&dst_slice), bw_buf[:])
+	if io.write_byte(&dyn_bw, 'A') != .None do return 0
+	w_str_n, w_str_err := io.write_string(&dyn_bw, "BC")
+	if w_str_err != .None || w_str_n != 2 do return 0
+	if len(io.slice_writer_written(&dst_slice)) != 0 do return 0
+	if io.flush(&dyn_bw) != .None do return 0
+	if transmute(string)io.slice_writer_written(&dst_slice) != "ABC" do return 0
+
+	// Buffered_Writer(^io.Writer) — pointer to dynamic Writer!
+	dyn_w2 := io.to_writer(&dst_slice)
+	ptr_bw_buf: [4]u8
+	ptr_bw: io.Buffered_Writer(^io.Writer) = io.buffered_writer_make(&dyn_w2, ptr_bw_buf[:])
+	pw_s_n, pw_s_err := io.write_string(&ptr_bw, "DEFGHI")
+	if pw_s_err != .None || pw_s_n != 6 do return 0
+	if io.flush(&ptr_bw) != .None do return 0
+	if transmute(string)io.slice_writer_written(&dst_slice) != "ABCDEFGHI" do return 0
+
+	// Custom chunked Stream_Proc: partial reads (3B), partial writes (2B), Read_Byte/Write_Byte fallback,
+	// (n > 0, .EOF) in last read, Flush, Close, Destroy.
+	mock_sink: [64]u8
+	mock := Mock_Stream_State{
+		source         = transmute([]u8)string("chunked_fallback_test"),
+		max_read_step  = 3,
+		eof_with_last  = true,
+		fail_read_at   = -1,
+		sink           = mock_sink[:],
+		max_write_step = 2,
+	}
+	raw_s := io.Stream{procedure = mock_stream_proc, data = rawptr(&mock)}
+	mock_r := io.to_reader(raw_s)
+	mock_w := io.to_writer(raw_s)
+
+	// Read_Byte fallback through .Read (.Read_Byte returns .Unsupported).
+	fb_b, fb_err := io.read_byte(mock_r)
+	if fb_err != .None || fb_b != 'c' do return 0
+	// Write_Byte fallback through .Write (.Write_Byte returns .Unsupported).
+	if io.write_byte(mock_w, 'c') != .None do return 0
+
+	// Copy remaining chunked bytes (including final (n > 0, .EOF)) into chunked writer (2B steps).
+	mc_n, mc_err := io.copy(mock_w, mock_r)
+	if mc_err != .None || mc_n != len(mock.source) - 1 do return 0
+	if transmute(string)mock.sink[:mock.write_pos] != "chunked_fallback_test" do return 0
+
+	if io.flush(mock_w) != .None || mock.flushed != 1 do return 0
+	if io.close(raw_s) != .None || !mock.closed do return 0
+	if io.destroy(raw_s) != .None || !mock.destroyed do return 0
+	return 1
+}
+
+// run: test_io_read_all_and_large_copy() == 1
+test_io_read_all_and_large_copy :: proc() -> int {
+	arena_backing: [16384]u8
+	arena := memory.arena_make(arena_backing[:])
+	alloc := memory.arena_allocator(&arena)
+
+	// Nil allocator returns .Invalid_Argument.
+	empty_src := io.slice_reader_make(nil)
+	_, nil_alloc_err := io.read_all(&empty_src, Allocator{})
+	if nil_alloc_err != .Invalid_Argument do return -1
+
+	// Empty stream returns (nil, .None) without consuming arena space.
+	empty_data, empty_err := io.read_all(&empty_src, alloc)
+	if empty_err != .None || len(empty_data) != 0 || arena.used != 0 do return -2
+
+	// Multi-chunk read_all (> 2000 bytes, forcing multiple resizes + exact shrink) via default context.allocator.
+	large_source: [5000]u8
+	i := 0
+	for i < len(large_source) {
+		large_source[i] = u8((i * 37 + 11) & 0xFF)
+		i += 1
+	}
+
+	large_reader := io.slice_reader_make(large_source[:])
+	custom_ctx := context
+	custom_ctx.allocator = alloc
+	push_context custom_ctx {
+		// Concrete ^Slice_Reader with default context.allocator.
+		all_concrete, conc_err := io.read_all(&large_reader)
+		if conc_err != .None do return -3
+		if len(all_concrete) != len(large_source) do return -4
+		if !memory.bytes_equal(all_concrete, large_source[:]) do return -5
+		// Shrinking should leave exact arena usage (5000 bytes).
+		if arena.used != len(large_source) do return -6
+	}
+
+	// Dynamic Buffered_Reader(io.Reader) with chunked mock stream (17-byte steps) and (n > 0, .EOF).
+	memory.arena_clear(&arena)
+	mock := Mock_Stream_State{
+		source        = large_source[:2500],
+		max_read_step = 17,
+		eof_with_last = true,
+		fail_read_at  = -1,
+	}
+	mock_reader := io.to_reader(io.Stream{procedure = mock_stream_proc, data = rawptr(&mock)})
+	br_buf: [64]u8
+	mock_br := io.buffered_reader_make(mock_reader, br_buf[:])
+	all_dyn, dyn_err := io.read_all(&mock_br, alloc)
+	if dyn_err != .None || len(all_dyn) != 2500 do return -7
+	if !memory.bytes_equal(all_dyn, large_source[:2500]) do return -8
+
+	// Exact-fit tight arena succeeds (no over-allocation OOM).
+	tight_backing: [100]u8
+	tight_arena := memory.arena_make(tight_backing[:])
+	tight_alloc := memory.arena_allocator(&tight_arena)
+	tight_mock := Mock_Stream_State{
+		source        = large_source[:100],
+		max_read_step = 30,
+		fail_read_at  = -1,
+	}
+	tight_r := io.to_reader(io.Stream{procedure = mock_stream_proc, data = rawptr(&tight_mock)})
+	tight_data, tight_err := io.read_all(tight_r, tight_alloc)
+	if tight_err != .None || len(tight_data) != 100 do return -9
+	if !memory.bytes_equal(tight_data, large_source[:100]) do return -10
+
+	// Too-small arena returns (nil, .Out_Of_Memory) and frees partial allocation.
+	oom_backing: [50]u8
+	oom_arena := memory.arena_make(oom_backing[:])
+	oom_alloc := memory.arena_allocator(&oom_arena)
+	oom_mock := Mock_Stream_State{
+		source        = large_source[:100],
+		max_read_step = 30,
+		fail_read_at  = -1,
+	}
+	oom_r := io.to_reader(io.Stream{procedure = mock_stream_proc, data = rawptr(&oom_mock)})
+	oom_data, oom_err := io.read_all(oom_r, oom_alloc)
+	if oom_err != .Out_Of_Memory || oom_data != nil || oom_arena.used != 0 do return -11
+
+	// Mid-stream .IO_Error frees partial allocation and returns (nil, .IO_Error).
+	memory.arena_clear(&arena)
+	fail_mock := Mock_Stream_State{
+		source        = large_source[:200],
+		max_read_step = 40,
+		fail_read_at  = 80,
+	}
+	fail_r := io.to_reader(io.Stream{procedure = mock_stream_proc, data = rawptr(&fail_mock)})
+	fail_data, fail_err := io.read_all(fail_r, alloc)
+	if fail_err != .IO_Error || fail_data != nil || arena.used != 0 do return -12
+
+	// Large io.copy (> 4096-byte internal stack scratch) across dynamic Reader -> Slice_Writer.
+	large_dest: [5000]u8
+	io.reset(&large_reader, large_source[:])
+	large_writer := io.slice_writer_make(large_dest[:])
+	copied, copy_err := io.copy(&large_writer, io.to_reader(&large_reader))
+	if copy_err != .None || copied != len(large_source) do return -13
+	if !memory.bytes_equal(io.slice_writer_written(&large_writer), large_source[:]) do return -14
+	return 1
+}
+
+CT_IO_SLICE    :: #run test_io_slice_and_counting()
+CT_IO_PIPE     :: #run test_io_fixed_pipe_wraparound()
+CT_IO_BUFFERED :: #run test_io_buffered_concrete()
+CT_IO_DYNAMIC  :: #run test_io_dynamic_and_buffered_streams()
+CT_IO_READ_ALL :: #run test_io_read_all_and_large_copy()
+#assert(CT_IO_SLICE == 1)
+#assert(CT_IO_PIPE == 1)
+#assert(CT_IO_BUFFERED == 1)
+#assert(CT_IO_DYNAMIC == 1)
+#assert(CT_IO_READ_ALL == 1)

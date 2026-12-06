@@ -709,21 +709,28 @@ u32 check_procedure_type(Checker *c, u32 node) {
             } else if (type_node != 0) {
                 type = check_type(c, type_node);
             } else if (default_node != 0) {
+                bool saved_default = c->in_default_parameter;
+                c->in_default_parameter = true;
                 Operand value = check_expression(c, default_node, TYPE_INVALID);
+                c->in_default_parameter = saved_default;
                 type = type_default(types, value.type);
                 bool aggregate = (value.mode == MODE_VALUE && (constant_tree(c, default_node) || names_procedure(c, default_node))) ||
                                  (value.mode == MODE_VARIABLE && names_global_variable(c, default_node));
-                if (value.mode != MODE_CONSTANT && !aggregate && !is_caller_location(s, default_node)) error_at(c, default_node, "a default value is a constant");
+                if (value.mode != MODE_CONSTANT && !aggregate && !is_caller_location(s, default_node) && !is_context_default(s, default_node)) error_at(c, default_node, "a default value is a constant");
                 else if (value.mode == MODE_CONSTANT) default_constant = value.constant + 1;
             }
             if (type_node != 0 && default_node != 0) {
                 // The default takes the type of the parameter.
+                bool saved_default = c->in_default_parameter;
+                c->in_default_parameter = true;
                 Operand value = check_expression(c, default_node, type);
+                c->in_default_parameter = saved_default;
                 bool is_nil = value.mode == MODE_VALUE && value.type == TYPE_UNTYPED_NIL;
                 // A record or an array of constants is a constant too, as in Odin: {}, Rule{...}, or a name of one.
                 bool aggregate = (value.mode == MODE_VALUE && (constant_tree(c, default_node) || names_procedure(c, default_node))) ||
                                  (value.mode == MODE_VARIABLE && names_global_variable(c, default_node));
                 if (aggregate) convert_to(c, default_node, &value, type, "the default value has the type");
+                else if (is_context_default(s, default_node)) convert_to(c, default_node, &value, type, "the default value has the type");
                 else if (value.mode != MODE_CONSTANT && !is_nil && !is_caller_location(s, default_node)) error_at(c, default_node, "a default value is a constant");
                 else if (value.mode == MODE_CONSTANT || is_nil) {
                     convert_to(c, default_node, &value, type, "the default value has the type");
@@ -821,7 +828,7 @@ static u32 check_enum_type(Checker *c, u32 node) {
 }
 
 static void drain_deferred_records(Checker *c) {
-    if (c->record_depth != 0 || c->draining_deferred || (c->deferred_records.count == 0 && c->deferred_arrays.count == 0)) return;
+    if (c->record_depth != 0 || c->draining_deferred || (c->deferred_records.count == 0 && c->deferred_arrays.count == 0 && c->deferred_relayouts.count == 0)) return;
     c->draining_deferred = true;
     u32 saved_pointer_depth = c->pointer_depth;
     c->pointer_depth = 0;
@@ -860,6 +867,18 @@ static void drain_deferred_records(Checker *c) {
         }
     }
     c->deferred_arrays.count = 0;
+    for (u32 pass = 0; pass < 3; pass++) {
+        for (u32 i = 0; i + 1 < c->deferred_relayouts.count; i += 2) {
+            u32 rt = c->deferred_relayouts.items[i];
+            u32 ra = c->deferred_relayouts.items[i + 1];
+            if (types->kinds[rt] == KIND_STRUCT) {
+                type_layout_struct(types, rt, ra);
+            } else if (types->kinds[rt] == KIND_UNION) {
+                type_layout_union(types, rt, ra);
+            }
+        }
+    }
+    c->deferred_relayouts.count = 0;
     c->pointer_depth = saved_pointer_depth;
     c->draining_deferred = false;
 }
@@ -931,6 +950,10 @@ static u32 check_struct_type(Checker *c, u32 node, u32 named) {
         types->field_firsts[named] = first;
         types->field_counts[named] = count;
         type_layout_struct(types, named, align);
+        if (c->record_depth >= 1) {
+            u32_array_push(c->arena, &c->deferred_relayouts, named);
+            u32_array_push(c->arena, &c->deferred_relayouts, align);
+        }
     } else {
         result = type_struct(types, first, count, type_flags, align);
     }
@@ -972,6 +995,10 @@ static u32 check_union_type(Checker *c, u32 node, u32 result) {
     types->field_firsts[result] = first;
     types->field_counts[result] = count;
     type_layout_union(types, result, 0);
+    if (c->record_depth >= 1) {
+        u32_array_push(c->arena, &c->deferred_relayouts, result);
+        u32_array_push(c->arena, &c->deferred_relayouts, 0);
+    }
     c->record_depth--;
     c->pointer_depth = saved_pointer_depth;
     drain_deferred_records(c);

@@ -5,10 +5,13 @@
 // Supports IPv4/IPv6 literals, localhost resolution, UDP DNS queries using
 // /etc/resolv.conf nameservers on Linux, streaming response bodies via
 // `Http_Stream` (`http_stream_open`, `http_stream_read`, `http_stream_close`)
-// with incremental chunked transfer decoding, and arena-backed one-shot
-// helpers (`http_request`, `http_get`, `http_post`). Compiles cleanly to safe
-// `.Unsupported` stubs on freestanding and Modus targets.
+// with incremental chunked transfer decoding, and allocator-backed one-shot
+// helpers (`http_request`, `http_get`, `http_post`, `response_destroy`) using
+// the uniform `allocator: Allocator = context.allocator` contract. Compiles
+// cleanly to safe `.Unsupported` stubs on freestanding and Modus targets.
 
+#import "base:target"
+#import "std:collections"
 #import "std:crypto"
 #import "std:sys/linux"
 #import "std:memory"
@@ -16,6 +19,7 @@ net :: #import "std:net/address"
 #import "std:os"
 #import "std:net/socket"
 #import "std:strings"
+#import "std:temporal"
 #import "std:net/tls"
 
 // Closed error enumeration returned by host HTTP client and DNS resolver procedures.
@@ -33,6 +37,7 @@ Client_Error :: enum u8 {
 	Incomplete_Response  = 10,
 	Buffer_Too_Small     = 11,
 	Unsupported          = 12,
+	Out_Of_Memory        = 13,
 }
 
 // Configuration options for `http_stream_open`, `http_request`, `http_get`, and `http_post`.
@@ -50,12 +55,34 @@ Client_Options :: struct {
 }
 
 // Buffered HTTP/1.1 response returned by `http_request`, `http_get`, and `http_post`,
-// with all headers and body bytes allocated in the caller-supplied `memory.Arena`.
+// with all header and body storage owned by `allocator`. Release with `response_destroy`.
 Client_Response :: struct {
-	status:  Status,   // 3-digit HTTP status code
-	reason:  string,   // reason phrase from the status line
-	headers: []Header, // parsed response headers
-	body:    []u8,     // decoded response body bytes
+	status:          Status,    // 3-digit HTTP status code
+	reason:          string,    // reason phrase from the status line
+	headers:         []Header,  // parsed response headers
+	body:            []u8,      // decoded response body bytes
+	allocator:       Allocator, // allocator owning header and body backing storage
+	raw_headers:     []u8,      // backing buffer for reason and header string slices
+	headers_backing: []Header,  // backing allocation for `headers`
+	body_backing:    []u8,      // backing allocation for `body`
+}
+
+// Releases all header and body storage owned by `response` using its allocator
+// and resets `response` to empty. Safe to call more than once.
+response_destroy :: proc(response: ^Client_Response) {
+	if response == nil do return
+	if response.allocator.procedure != nil {
+		if len(response.body_backing) > 0 {
+			memory.free_slice(response.body_backing, response.allocator)
+		}
+		if len(response.headers_backing) > 0 {
+			memory.free_slice(response.headers_backing, response.allocator)
+		}
+		if len(response.raw_headers) > 0 {
+			memory.free_slice(response.raw_headers, response.allocator)
+		}
+	}
+	response^ = {}
 }
 
 @(private)
@@ -75,7 +102,10 @@ Chunk_Decode_Phase :: enum u8 {
 Http_Stream :: struct {
 	status:             Status,             // parsed HTTP response status code
 	reason:             string,             // parsed HTTP reason phrase
-	headers:            []Header,           // parsed response headers stored in caller arena
+	headers:            []Header,           // parsed response headers owned by `allocator`
+	allocator:          Allocator,          // allocator owning `raw_headers` and `headers_backing`
+	raw_headers:        []u8,               // backing buffer for `reason`, `headers`, and initial `pending`
+	headers_backing:    []Header,           // backing allocation for `headers`
 	tcp:                socket.Tcp_Stream,  // underlying TCP stream
 	tls_stream:         ^tls.Tls_Stream,    // heap-backed TLS 1.3 stream when `is_https` is true
 	tls_backing:        []u8,               // OS virtual memory backing `tls_stream`
@@ -210,7 +240,7 @@ dns_query_a :: proc(
 	if bind_err != .None do return {}, .Dns_Failed
 	defer socket.udp_close(&udp)
 
-	_ = socket.udp_set_timeout_ms(udp, timeout)
+	_ = socket.udp_set_timeout(udp, temporal.from_milliseconds(i64(timeout)))
 	sent, send_err := socket.udp_send_to(udp, query_packet, nameserver)
 	if send_err == .Timed_Out do return {}, .Timed_Out
 	if send_err != .None || sent != len(query_packet) do return {}, .Dns_Failed
@@ -258,11 +288,21 @@ resolve_host :: proc(
 
 	nameservers: [8]net.Ip4
 	nameserver_count := 0
-	#if os.USE_LINUX {
-		resolv_slab: [4096]u8
-		resolv_arena := memory.arena_make(resolv_slab[:])
-		if resolv_bytes, read_ok := os.read_entire_file(&resolv_arena, "/etc/resolv.conf"); read_ok {
-			nameserver_count = parse_resolv_conf_nameservers(transmute(string)resolv_bytes, nameservers[:])
+	#if target.OS == .Linux {
+		resolv_path := [17]u8{'/', 'e', 't', 'c', '/', 'r', 'e', 's', 'o', 'l', 'v', '.', 'c', 'o', 'n', 'f', 0}
+		descriptor := linux.file_open(raw_data(resolv_path[:]), linux.O_RDONLY | linux.O_CLOEXEC, 0)
+		if descriptor >= 0 {
+			defer _ = linux.file_close(i32(descriptor))
+			resolv_buffer: [4096]u8
+			total_read := 0
+			for total_read < len(resolv_buffer) {
+				count := linux.read_bytes(i32(descriptor), resolv_buffer[total_read:])
+				if count <= 0 do break
+				total_read += int(count)
+			}
+			if total_read > 0 {
+				nameserver_count = parse_resolv_conf_nameservers(transmute(string)(resolv_buffer[:total_read]), nameservers[:])
+			}
 		}
 	}
 	if nameserver_count == 0 {
@@ -290,7 +330,7 @@ resolve_host :: proc(
 
 @(private)
 client_fill_entropy :: proc(destination: ^[64]u8) {
-	#if os.USE_LINUX {
+	#if target.OS == .Linux {
 		path := [13]u8{'/', 'd', 'e', 'v', '/', 'u', 'r', 'a', 'n', 'd', 'o', 'm', 0}
 		descriptor := linux.file_open(raw_data(path[:]), linux.O_RDONLY | linux.O_CLOEXEC, 0)
 		if descriptor >= 0 {
@@ -429,144 +469,155 @@ count_crlf_lines :: proc "contextless" (data: []u8) -> int {
 
 @(private)
 parse_response_headers_only :: proc(
-	arena: ^memory.Arena,
-	raw:   []u8,
+	raw:       []u8,
+	allocator: Allocator,
 ) -> (
 	status:             Status,
 	reason:             string,
 	headers:            []Header,
+	headers_backing:    []Header,
 	body_start:         int,
 	has_content_length: bool,
 	content_length:     int,
 	err:                Client_Error,
 ) {
 	line_end := find_crlf(raw, 0)
-	if line_end < 0 do return {}, "", nil, 0, false, 0, .Malformed_Response
+	if line_end < 0 do return {}, "", nil, nil, 0, false, 0, .Malformed_Response
 	line_bytes := raw[:line_end]
-	if contains_bare_lf(line_bytes) do return {}, "", nil, 0, false, 0, .Malformed_Response
+	if contains_bare_lf(line_bytes) do return {}, "", nil, nil, 0, false, 0, .Malformed_Response
 	line := transmute(string)line_bytes
 
 	space_pos := strings.index_byte(line, ' ')
-	if space_pos <= 0 do return {}, "", nil, 0, false, 0, .Malformed_Response
+	if space_pos <= 0 do return {}, "", nil, nil, 0, false, 0, .Malformed_Response
 	_, _, ver_err := parse_http_version(line[:space_pos])
-	if ver_err != .None do return {}, "", nil, 0, false, 0, .Malformed_Response
+	if ver_err != .None do return {}, "", nil, nil, 0, false, 0, .Malformed_Response
 
 	after_version := line[space_pos + 1:]
-	if len(after_version) < 3 do return {}, "", nil, 0, false, 0, .Malformed_Response
+	if len(after_version) < 3 do return {}, "", nil, nil, 0, false, 0, .Malformed_Response
 	code := u16(0)
 	for index in 0 ..< 3 {
 		ch := after_version[index]
-		if ch < '0' || ch > '9' do return {}, "", nil, 0, false, 0, .Malformed_Response
+		if ch < '0' || ch > '9' do return {}, "", nil, nil, 0, false, 0, .Malformed_Response
 		code = code * 10 + u16(ch - '0')
 	}
-	if code < 100 || code > 599 do return {}, "", nil, 0, false, 0, .Malformed_Response
+	if code < 100 || code > 599 do return {}, "", nil, nil, 0, false, 0, .Malformed_Response
 
 	reason_text := ""
 	if len(after_version) > 3 {
-		if after_version[3] != ' ' do return {}, "", nil, 0, false, 0, .Malformed_Response
+		if after_version[3] != ' ' do return {}, "", nil, nil, 0, false, 0, .Malformed_Response
 		reason_text = after_version[4:]
-		if !is_valid_header_value(reason_text) do return {}, "", nil, 0, false, 0, .Malformed_Response
+		if !is_valid_header_value(reason_text) do return {}, "", nil, nil, 0, false, 0, .Malformed_Response
 	}
 
 	line_estimate := count_crlf_lines(raw)
 	if line_estimate < 8 do line_estimate = 8
-	header_storage, alloc_ok := memory.arena_allocate_slice(arena, Header, line_estimate)
-	if !alloc_ok do return {}, "", nil, 0, false, 0, .Buffer_Too_Small
+	header_storage, alloc_err := memory.make_slice(Header, line_estimate, allocator)
+	if alloc_err != .None do return {}, "", nil, nil, 0, false, 0, .Out_Of_Memory
 
 	parsed_headers, parsed_body_start, has_cl, parsed_cl, hdr_err := parse_headers_block(raw, line_end + 2, header_storage)
-	if hdr_err != .None do return {}, "", nil, 0, false, 0, .Malformed_Response
+	if hdr_err != .None {
+		memory.free_slice(header_storage, allocator)
+		return {}, "", nil, nil, 0, false, 0, .Malformed_Response
+	}
 
-	return Status(code), reason_text, parsed_headers, parsed_body_start, has_cl, parsed_cl, .None
+	return Status(code), reason_text, parsed_headers, header_storage, parsed_body_start, has_cl, parsed_cl, .None
+}
+
+@(private)
+builder_append_text :: proc(builder: ^strings.Builder, text: string) -> bool {
+	_, write_err := strings.builder_write_string(builder, text)
+	return write_err == .None
+}
+
+@(private)
+builder_append_bytes :: proc(builder: ^strings.Builder, data: []u8) -> bool {
+	_, write_err := strings.builder_write_bytes(builder, data)
+	return write_err == .None
+}
+
+@(private)
+builder_append_u64 :: proc(builder: ^strings.Builder, value: u64) -> bool {
+	_, write_err := strings.builder_write_u64(builder, value)
+	return write_err == .None
 }
 
 @(private)
 build_request_wire :: proc(
-	arena:         ^memory.Arena,
+	builder:       ^strings.Builder,
 	method:        Method,
 	parsed_url:    net.Url,
 	port:          u16,
 	is_https:      bool,
 	extra_headers: []Header,
 	body:          []u8,
-) -> (wire: []u8, err: Client_Error) {
-	buffer: Sse_Byte_Buffer
-	append_text :: proc "contextless" (arena: ^memory.Arena, buf: ^Sse_Byte_Buffer, text: string) -> bool {
-		return sse_byte_buffer_append_bytes(arena, buf, transmute([]u8)text)
-	}
-
+) -> Client_Error {
 	// Build request target: path (default "/") + optional "?query".
 	target_path := parsed_url.path
 	if len(target_path) == 0 do target_path = "/"
-	if !is_valid_target(target_path) do return nil, .Invalid_Url
-	if parsed_url.has_query && !is_valid_target(parsed_url.query) do return nil, .Invalid_Url
+	if !is_valid_target(target_path) do return .Invalid_Url
+	if parsed_url.has_query && !is_valid_target(parsed_url.query) do return .Invalid_Url
 
-	if !append_text(arena, &buffer, method_name(method)) do return nil, .Buffer_Too_Small
-	if !append_text(arena, &buffer, " ") do return nil, .Buffer_Too_Small
-	if !append_text(arena, &buffer, target_path) do return nil, .Buffer_Too_Small
+	if !builder_append_text(builder, method_name(method)) do return .Out_Of_Memory
+	if !builder_append_text(builder, " ") do return .Out_Of_Memory
+	if !builder_append_text(builder, target_path) do return .Out_Of_Memory
 	if parsed_url.has_query {
-		if !append_text(arena, &buffer, "?") do return nil, .Buffer_Too_Small
-		if !append_text(arena, &buffer, parsed_url.query) do return nil, .Buffer_Too_Small
+		if !builder_append_text(builder, "?") do return .Out_Of_Memory
+		if !builder_append_text(builder, parsed_url.query) do return .Out_Of_Memory
 	}
-	if !append_text(arena, &buffer, " HTTP/1.1\r\n") do return nil, .Buffer_Too_Small
+	if !builder_append_text(builder, " HTTP/1.1\r\n") do return .Out_Of_Memory
 
 	// Emit Host header if not supplied by caller.
 	if !header_list_has(extra_headers, "Host") {
-		if !append_text(arena, &buffer, "Host: ") do return nil, .Buffer_Too_Small
+		if !builder_append_text(builder, "Host: ") do return .Out_Of_Memory
 		if parsed_url.is_ip6_host {
-			if !append_text(arena, &buffer, "[") do return nil, .Buffer_Too_Small
-			if !append_text(arena, &buffer, parsed_url.host) do return nil, .Buffer_Too_Small
-			if !append_text(arena, &buffer, "]") do return nil, .Buffer_Too_Small
+			if !builder_append_text(builder, "[") do return .Out_Of_Memory
+			if !builder_append_text(builder, parsed_url.host) do return .Out_Of_Memory
+			if !builder_append_text(builder, "]") do return .Out_Of_Memory
 		} else {
-			if !append_text(arena, &buffer, parsed_url.host) do return nil, .Buffer_Too_Small
+			if !builder_append_text(builder, parsed_url.host) do return .Out_Of_Memory
 		}
 		default_port := u16(443) if is_https else u16(80)
 		if port != default_port {
-			port_scratch: [16]u8
-			port_cursor := 0
-			_ = write_string(port_scratch[:], &port_cursor, ":")
-			_ = write_uint_dec(port_scratch[:], &port_cursor, u64(port))
-			if !sse_byte_buffer_append_bytes(arena, &buffer, port_scratch[:port_cursor]) do return nil, .Buffer_Too_Small
+			if !builder_append_text(builder, ":") do return .Out_Of_Memory
+			if !builder_append_u64(builder, u64(port)) do return .Out_Of_Memory
 		}
-		if !append_text(arena, &buffer, "\r\n") do return nil, .Buffer_Too_Small
+		if !builder_append_text(builder, "\r\n") do return .Out_Of_Memory
 	}
 
 	if !header_list_has(extra_headers, "Connection") {
-		if !append_text(arena, &buffer, "Connection: close\r\n") do return nil, .Buffer_Too_Small
+		if !builder_append_text(builder, "Connection: close\r\n") do return .Out_Of_Memory
 	}
 	if !header_list_has(extra_headers, "User-Agent") {
-		if !append_text(arena, &buffer, "User-Agent: formula-http/1.0\r\n") do return nil, .Buffer_Too_Small
+		if !builder_append_text(builder, "User-Agent: formula-http/1.0\r\n") do return .Out_Of_Memory
 	}
 
 	has_length_or_te := false
 	for header in extra_headers {
 		if !is_valid_header_name(header.name) || !is_valid_header_value(header.value) {
-			return nil, .Invalid_Argument
+			return .Invalid_Argument
 		}
 		if strings.ascii_equal_fold(header.name, "Content-Length") ||
 		   strings.ascii_equal_fold(header.name, "Transfer-Encoding") {
 			has_length_or_te = true
 		}
-		if !append_text(arena, &buffer, header.name) do return nil, .Buffer_Too_Small
-		if !append_text(arena, &buffer, ": ") do return nil, .Buffer_Too_Small
-		if !append_text(arena, &buffer, header.value) do return nil, .Buffer_Too_Small
-		if !append_text(arena, &buffer, "\r\n") do return nil, .Buffer_Too_Small
+		if !builder_append_text(builder, header.name) do return .Out_Of_Memory
+		if !builder_append_text(builder, ": ") do return .Out_Of_Memory
+		if !builder_append_text(builder, header.value) do return .Out_Of_Memory
+		if !builder_append_text(builder, "\r\n") do return .Out_Of_Memory
 	}
 
 	need_content_length := len(body) > 0 || method == .Post || method == .Put || method == .Patch
 	if need_content_length && !has_length_or_te {
-		cl_scratch: [48]u8
-		cl_cursor := 0
-		_ = write_string(cl_scratch[:], &cl_cursor, "Content-Length: ")
-		_ = write_uint_dec(cl_scratch[:], &cl_cursor, u64(len(body)))
-		_ = write_string(cl_scratch[:], &cl_cursor, "\r\n")
-		if !sse_byte_buffer_append_bytes(arena, &buffer, cl_scratch[:cl_cursor]) do return nil, .Buffer_Too_Small
+		if !builder_append_text(builder, "Content-Length: ") do return .Out_Of_Memory
+		if !builder_append_u64(builder, u64(len(body))) do return .Out_Of_Memory
+		if !builder_append_text(builder, "\r\n") do return .Out_Of_Memory
 	}
 
-	if !append_text(arena, &buffer, "\r\n") do return nil, .Buffer_Too_Small
+	if !builder_append_text(builder, "\r\n") do return .Out_Of_Memory
 	if len(body) > 0 {
-		if !sse_byte_buffer_append_bytes(arena, &buffer, body) do return nil, .Buffer_Too_Small
+		if !builder_append_bytes(builder, body) do return .Out_Of_Memory
 	}
-	return sse_byte_buffer_slice(&buffer), .None
+	return .None
 }
 
 // ============================================================================
@@ -574,18 +625,18 @@ build_request_wire :: proc(
 // ============================================================================
 
 // Opens an HTTP/1.1 or HTTPS connection to `url`, sends `method` with optional
-// `body` and `options`, and reads the response status line and headers into
-// `arena`. Call `http_stream_read` to consume the response body incrementally
+// `body` and `options`, and reads the response status line and headers using
+// `allocator`. Call `http_stream_read` to consume the response body incrementally
 // and always finish with `http_stream_close`.
 @(require_results)
 http_stream_open :: proc(
-	arena:   ^memory.Arena,
-	method:  Method,
-	url:     string,
-	body:    []u8 = nil,
-	options: Client_Options = {},
+	method:    Method,
+	url:       string,
+	body:      []u8 = nil,
+	options:   Client_Options = {},
+	allocator: Allocator = context.allocator,
 ) -> (stream: Http_Stream, err: Client_Error) {
-	if arena == nil || len(url) == 0 do return {}, .Invalid_Argument
+	if len(url) == 0 || allocator.procedure == nil do return {}, .Invalid_Argument
 
 	parsed_url, url_err := net.parse_url(url)
 	if url_err != .None || len(parsed_url.host) == 0 do return {}, .Invalid_Url
@@ -614,9 +665,10 @@ http_stream_open :: proc(
 	tcp, connect_err := socket.tcp_connect(endpoint)
 	if connect_err == .Unsupported do return {}, .Unsupported
 	if connect_err != .None do return {}, .Connect_Failed
-	_ = socket.tcp_set_timeout_ms(tcp, timeout)
+	_ = socket.tcp_set_timeout(tcp, temporal.from_milliseconds(i64(timeout)))
 
 	result: Http_Stream
+	result.allocator = allocator
 	result.tcp = tcp
 	result.is_https = is_https
 	result.open = true
@@ -625,7 +677,7 @@ http_stream_open :: proc(
 		tls_mem, mem_ok := os.memory_allocate(size_of(tls.Tls_Stream))
 		if !mem_ok {
 			socket.tcp_close(&result.tcp)
-			return {}, .Buffer_Too_Small
+			return {}, .Out_Of_Memory
 		}
 		result.tls_backing = tls_mem
 		result.tls_stream = (^tls.Tls_Stream)(raw_data(tls_mem))
@@ -666,23 +718,26 @@ http_stream_open :: proc(
 		}
 	}
 
-	// Serialize request into a temporary arena mark and reclaim it once sent.
-	req_mark := memory.arena_mark(arena)
-	wire, wire_err := build_request_wire(arena, method, parsed_url, port, is_https, options.headers, body)
-	if wire_err != .None {
-		memory.arena_reset(arena, req_mark)
-		http_stream_close(&result)
-		return {}, wire_err
-	}
-	send_err := stream_transport_write_all(&result, wire)
-	memory.arena_reset(arena, req_mark)
-	if send_err != .None {
-		http_stream_close(&result)
-		return {}, send_err
+	// Serialize and transmit the request in a scoped builder so its storage is
+	// released before response header allocation begins.
+	{
+		wire_builder := strings.builder_make(256, allocator)
+		defer strings.destroy(&wire_builder)
+		wire_err := build_request_wire(&wire_builder, method, parsed_url, port, is_https, options.headers, body)
+		if wire_err != .None {
+			http_stream_close(&result)
+			return {}, wire_err
+		}
+		send_err := stream_transport_write_all(&result, transmute([]u8)strings.to_string(&wire_builder))
+		if send_err != .None {
+			http_stream_close(&result)
+			return {}, send_err
+		}
 	}
 
 	// Read raw response bytes until the "\r\n\r\n" header terminator arrives.
-	header_buffer: Sse_Byte_Buffer
+	header_buffer := collections.make_array(u8, 0, allocator)
+	defer collections.destroy(&header_buffer)
 	header_end := -1
 	for header_end < 0 {
 		count, is_closed, read_err := stream_transport_read(&result, result.read_scratch[:])
@@ -694,24 +749,30 @@ http_stream_open :: proc(
 			http_stream_close(&result)
 			return {}, .Incomplete_Response
 		}
-		if header_buffer.length + count > MAX_RESPONSE_HEADER_BYTES {
+		if header_buffer.count + count > MAX_RESPONSE_HEADER_BYTES {
 			http_stream_close(&result)
 			return {}, .Malformed_Response
 		}
-		if !sse_byte_buffer_append_bytes(arena, &header_buffer, result.read_scratch[:count]) {
+		if collections.append_slice(&header_buffer, result.read_scratch[:count]) != .None {
 			http_stream_close(&result)
-			return {}, .Buffer_Too_Small
+			return {}, .Out_Of_Memory
 		}
-		header_end = find_header_terminator(sse_byte_buffer_slice(&header_buffer))
+		header_end = find_header_terminator(collections.to_slice(&header_buffer))
 	}
 
-	raw_received := sse_byte_buffer_slice(&header_buffer)
-	status, reason, headers, body_start, has_cl, cl_value, parse_err := parse_response_headers_only(arena, raw_received[:header_end + 4])
+	raw_received := collections.to_slice(&header_buffer)
+	status, reason, headers, headers_backing, body_start, has_cl, cl_value, parse_err := parse_response_headers_only(raw_received[:header_end + 4], allocator)
 	if parse_err != .None {
 		http_stream_close(&result)
 		return {}, parse_err
 	}
 
+	// Transfer header buffer ownership to `result` so slices remain valid until `http_stream_close`.
+	if header_buffer.data != nil && header_buffer.capacity > 0 {
+		result.raw_headers = header_buffer.data[:header_buffer.capacity]
+	}
+	header_buffer = {}
+	result.headers_backing = headers_backing
 	result.status = status
 	result.reason = reason
 	result.headers = headers
@@ -879,8 +940,8 @@ http_stream_read :: proc(stream: ^Http_Stream, buffer: []u8) -> (bytes_read: int
 	return take, false, .None
 }
 
-// Closes `stream`, releasing its underlying TCP socket and any TLS 1.3 state.
-// Safe to call more than once.
+// Closes `stream`, releasing its underlying TCP socket, any TLS 1.3 state,
+// and any owned response header buffers. Safe to call more than once.
 http_stream_close :: proc(stream: ^Http_Stream) {
 	if stream == nil do return
 	if stream.is_https && stream.tls_stream != nil {
@@ -894,6 +955,20 @@ http_stream_close :: proc(stream: ^Http_Stream) {
 	} else {
 		socket.tcp_close(&stream.tcp)
 	}
+	if stream.allocator.procedure != nil {
+		if len(stream.headers_backing) > 0 {
+			memory.free_slice(stream.headers_backing, stream.allocator)
+		}
+		if len(stream.raw_headers) > 0 {
+			memory.free_slice(stream.raw_headers, stream.allocator)
+		}
+	}
+	stream.headers_backing = nil
+	stream.raw_headers = nil
+	stream.headers = nil
+	stream.reason = ""
+	stream.pending = nil
+	stream.pending_offset = 0
 	stream.open = false
 	stream.done = true
 }
@@ -904,67 +979,85 @@ http_stream_close :: proc(stream: ^Http_Stream) {
 
 // Performs a complete HTTP/1.1 or HTTPS request (GET, POST, PUT, DELETE,
 // or any `Method`) to `url`, buffering headers and the decoded response body
-// (Content-Length, chunked, or close-delimited) into `arena`.
+// (Content-Length, chunked, or close-delimited) using `allocator`.
+// Release the returned `Client_Response` with `response_destroy`.
 @(require_results)
 http_request :: proc(
-	arena:   ^memory.Arena,
-	method:  Method,
-	url:     string,
-	body:    []u8 = nil,
-	options: Client_Options = {},
+	method:    Method,
+	url:       string,
+	body:      []u8 = nil,
+	options:   Client_Options = {},
+	allocator: Allocator = context.allocator,
 ) -> (response: Client_Response, err: Client_Error) {
-	stream, open_err := http_stream_open(arena, method, url, body, options)
+	stream, open_err := http_stream_open(method, url, body, options, allocator)
 	if open_err != .None do return {}, open_err
 	defer http_stream_close(&stream)
 
 	max_bytes := options.max_response_bytes
 	if max_bytes <= 0 do max_bytes = DEFAULT_MAX_RESPONSE_BYTES
 
-	body_buffer: Sse_Byte_Buffer
+	body_buffer := collections.make_array(u8, 0, allocator)
+	defer collections.destroy(&body_buffer)
 	chunk: [2048]u8
 	for {
 		count, done, read_err := http_stream_read(&stream, chunk[:])
 		if read_err != .None do return {}, read_err
 		if count > 0 {
-			if body_buffer.length + count > max_bytes do return {}, .Buffer_Too_Small
-			if !sse_byte_buffer_append_bytes(arena, &body_buffer, chunk[:count]) {
-				return {}, .Buffer_Too_Small
+			if body_buffer.count + count > max_bytes do return {}, .Buffer_Too_Small
+			if collections.append_slice(&body_buffer, chunk[:count]) != .None {
+				return {}, .Out_Of_Memory
 			}
 		}
 		if done do break
 	}
 
-	return Client_Response{
-		status  = stream.status,
-		reason  = stream.reason,
-		headers = stream.headers,
-		body    = sse_byte_buffer_slice(&body_buffer),
-	}, .None
+	// Transfer header and body allocations to the returned response so defers release nothing owned.
+	result := Client_Response{
+		status          = stream.status,
+		reason          = stream.reason,
+		headers         = stream.headers,
+		body            = collections.to_slice(&body_buffer),
+		allocator       = allocator,
+		raw_headers     = stream.raw_headers,
+		headers_backing = stream.headers_backing,
+	}
+	if body_buffer.data != nil && body_buffer.capacity > 0 {
+		result.body_backing = body_buffer.data[:body_buffer.capacity]
+	}
+	stream.raw_headers = nil
+	stream.headers_backing = nil
+	stream.headers = nil
+	stream.reason = ""
+	stream.pending = nil
+	body_buffer = {}
+	return result, .None
 }
 
 // Performs an HTTP/1.1 or HTTPS GET request to `url`, allocating the parsed
-// response headers and decoded body in `arena`.
+// response headers and decoded body using `allocator`.
+// Release the returned `Client_Response` with `response_destroy`.
 @(require_results)
 http_get :: proc(
-	arena:   ^memory.Arena,
-	url:     string,
-	options: Client_Options = {},
+	url:       string,
+	options:   Client_Options = {},
+	allocator: Allocator = context.allocator,
 ) -> (response: Client_Response, err: Client_Error) {
-	return http_request(arena, .Get, url, nil, options)
+	return http_request(.Get, url, nil, options, allocator)
 }
 
 // Performs an HTTP/1.1 or HTTPS POST request to `url` with `content_type` and
-// `body`, allocating the parsed response headers and decoded body in `arena`.
+// `body`, allocating the parsed response headers and decoded body using `allocator`.
+// Release the returned `Client_Response` with `response_destroy`.
 @(require_results)
 http_post :: proc(
-	arena:        ^memory.Arena,
 	url:          string,
 	content_type: string,
 	body:         []u8,
 	options:      Client_Options = {},
+	allocator:    Allocator = context.allocator,
 ) -> (response: Client_Response, err: Client_Error) {
 	if len(content_type) == 0 || header_list_has(options.headers, "Content-Type") {
-		return http_request(arena, .Post, url, body, options)
+		return http_request(.Post, url, body, options, allocator)
 	}
 
 	updated := options
@@ -976,16 +1069,17 @@ http_post :: proc(
 		}
 		stack_headers[len(options.headers)] = Header{name = "Content-Type", value = content_type}
 		updated.headers = stack_headers[:total]
-		return http_request(arena, .Post, url, body, updated)
+		return http_request(.Post, url, body, updated, allocator)
 	}
 
-	if arena == nil do return {}, .Invalid_Argument
-	merged, alloc_ok := memory.arena_allocate_slice(arena, Header, total)
-	if !alloc_ok do return {}, .Buffer_Too_Small
+	if allocator.procedure == nil do return {}, .Invalid_Argument
+	merged, alloc_err := memory.make_slice(Header, total, allocator)
+	if alloc_err != .None do return {}, .Out_Of_Memory
+	defer memory.free_slice(merged, allocator)
 	for index in 0 ..< len(options.headers) {
 		merged[index] = options.headers[index]
 	}
 	merged[len(options.headers)] = Header{name = "Content-Type", value = content_type}
 	updated.headers = merged
-	return http_request(arena, .Post, url, body, updated)
+	return http_request(.Post, url, body, updated, allocator)
 }

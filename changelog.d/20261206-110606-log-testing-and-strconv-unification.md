@@ -1,0 +1,3 @@
+type: Changed
+
+**Unified `std:log` on `context.logger`, `std:testing` on `std:format`, and exact `std:text/strconv`**: `std:log` now wires directly into built-in `context.logger` (removing `#add_context structured_logger`) with `writer_logger`, `console_logger`, variadic `..Field` arguments, and formatted `*f` helpers (`tracef`, `debugf`, `infof`, `warnf`, `errorf`, `fatalf`). `std:testing` formats failure messages through `std:format` `{}` + `..any` (`expectf`, `failf`, `errorf`), and `std:text/strconv` consolidates integer, boolean, quoted-string, and exact shortest-roundtrip `f32`/`f64` parsing and formatting.

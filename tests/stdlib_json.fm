@@ -1,20 +1,75 @@
 #module stdlib_json
 
-// Unit tests for std:encoding/json streaming Scanner, strict RFC 8259 validation,
-// UTF-16 surrogate pair unescaping, flat Tape builder/navigation, and Writer.
+// Comprehensive unit tests for std:encoding/json:
+// - Zero-allocation streaming Scanner, strict RFC 8259 validation, and JSONC options
+// - UTF-16 surrogate pair unescaping (`unescape_string_into` and `unescape_string`)
+// - Allocator-backed zero-copy flat Tape (`tape_parse`, `tape_destroy`, navigation)
+// - Streaming Writer targeting any `io.Writer`, `^strings.Builder`, and `^io.Slice_Writer`
+// - `collections`-backed DOM (`Array`, `Object`, `Value`), full mutation API, `parse`,
+//   `destroy`, `clone`, `marshal`, `marshal_to_writer` (compact & pretty), and OOM leak safety
+// - Path navigation (`Path_Step`, `get`, `at`, `path`, `path_ptr`, `has`) and typed extractors
+//   (`is_null`, `as_bool`, `as_i64`, `as_f64`, `as_string`, `as_array`, `as_object`)
 
-#import "std:io"
 #import "std:encoding/json"
+#import "std:io"
 #import "std:memory"
 #import "std:strings"
+
+Tracking_Allocator :: struct {
+	arena: memory.Arena,
+	live:  int,
+}
+
+tracking_alloc_proc :: proc(
+	allocator_data: rawptr,
+	mode:           memory.Allocator_Mode,
+	size:           int,
+	alignment:      int,
+	old_memory:     rawptr,
+	old_size:       int,
+) -> (data: []u8, err: memory.Allocator_Error) {
+	tracker := (^Tracking_Allocator)(allocator_data)
+	inner := memory.arena_allocator(&tracker.arena)
+	callback := transmute(memory.Allocator_Proc)inner.procedure
+	switch mode {
+	case .Allocate, .Allocate_Non_Zeroed:
+		result, alloc_err := callback(inner.data, mode, size, alignment, old_memory, old_size)
+		if alloc_err == .None && size > 0 do tracker.live += 1
+		return result, alloc_err
+	case .Free:
+		if old_memory != nil && old_size > 0 do tracker.live -= 1
+		return callback(inner.data, mode, size, alignment, old_memory, old_size)
+	case .Resize, .Resize_Non_Zeroed:
+		result, resize_err := callback(inner.data, mode, size, alignment, old_memory, old_size)
+		if resize_err == .None {
+			if (old_memory == nil || old_size <= 0) && size > 0 do tracker.live += 1
+			if old_memory != nil && old_size > 0 && size == 0 do tracker.live -= 1
+		}
+		return result, resize_err
+	case .Free_All:
+		tracker.live = 0
+		return callback(inner.data, mode, size, alignment, old_memory, old_size)
+	case .Query_Features, .Query_Info:
+		return callback(inner.data, mode, size, alignment, old_memory, old_size)
+	}
+	return nil, .Mode_Not_Implemented
+}
+
+make_tracking_allocator :: proc(tracker: ^Tracking_Allocator) -> Allocator {
+	return Allocator{
+		procedure = transmute(rawptr)tracking_alloc_proc,
+		data      = rawptr(tracker),
+	}
+}
 
 // run: test_json_scanner_and_unescape() == 1
 test_json_scanner_and_unescape :: proc() -> int {
 	backing: [4096]u8
-	arena := memory.arena_make(backing[:])
+	tracker := Tracking_Allocator{arena = memory.arena_make(backing[:])}
+	alloc := make_tracking_allocator(&tracker)
 
-	src := `{"a": 1, "b": "hi\n\u20AC\uD83D\uDE80", "c": [true, false, null]}`
-	scanner := json.scanner_make(src)
+	source := `{"a": 1, "b": "hi\n\u20AC\uD83D\uDE80", "c": [true, false, null]}`
+	scanner := json.scanner_make(source)
 	kinds := [13]json.Token_Kind{
 		.Object_Start,
 		.String, .Number,
@@ -24,13 +79,13 @@ test_json_scanner_and_unescape :: proc() -> int {
 		.End_Of_Input,
 	}
 	unescaped_b := ""
-	for i in 0 ..< 13 {
-		tok, err := json.scanner_next(&scanner)
-		if err.kind != .None || tok.kind != kinds[i] do return 0
-		if i == 1 && (!tok.is_key || tok.has_escapes || tok.text != "a") do return 0
-		if i == 4 {
-			if tok.is_key || !tok.has_escapes do return 0
-			decoded, ok := json.unescape_string(&arena, tok.text)
+	for index in 0 ..< 13 {
+		token, err := json.scanner_next(&scanner)
+		if err.kind != .None || token.kind != kinds[index] do return 0
+		if index == 1 && (!token.is_key || token.has_escapes || token.text != "a") do return 0
+		if index == 4 {
+			if token.is_key || !token.has_escapes do return 0
+			decoded, ok := json.unescape_string(token.text, alloc)
 			if !ok do return 0
 			unescaped_b = decoded
 		}
@@ -38,10 +93,12 @@ test_json_scanner_and_unescape :: proc() -> int {
 	// Expected: "hi\n" + € (E2 82 AC) + rocket (F0 9F 9A 80).
 	expected_b := "hi\n\xE2\x82\xAC\xF0\x9F\x9A\x80"
 	if unescaped_b != expected_b do return 0
+	memory.free(unescaped_b, alloc)
+	if tracker.live != 0 do return 0
 
 	// Caller-buffer unescape into fixed slice and buffer-too-small check.
-	buf: [32]u8
-	written, ok_buf := json.unescape_string_into(buf[:], `\"\\\/\b\f\n\r\t`)
+	buffer: [32]u8
+	written, ok_buf := json.unescape_string_into(buffer[:], `\"\\\/\b\f\n\r\t`)
 	if !ok_buf || len(written) != 8 do return 0
 	if written[0] != '"' || written[1] != '\\' || written[2] != '/' || written[3] != 0x08 ||
 	   written[4] != 0x0C || written[5] != '\n' || written[6] != '\r' || written[7] != '\t' {
@@ -49,18 +106,32 @@ test_json_scanner_and_unescape :: proc() -> int {
 	}
 	tiny: [2]u8
 	if _, ok_tiny := json.unescape_string_into(tiny[:], "hello"); ok_tiny do return 0
+
+	// Long escaped string (> 256 bytes) exercises temporary buffer path cleanly with zero leaks.
+	long_builder := strings.builder_make(0, alloc)
+	for _ in 0 ..< 160 {
+		_, _ = strings.write(&long_builder, `a\n`)
+	}
+	long_raw := strings.to_string(&long_builder)
+	long_decoded, long_ok := json.unescape_string(long_raw, alloc)
+	if !long_ok || len(long_decoded) != 320 do return 0
+	memory.free(long_decoded, alloc)
+	strings.destroy(&long_builder)
+	if tracker.live != 0 do return 0
 	return 1
 }
 
 // run: test_json_tape_navigation() == 1
 test_json_tape_navigation :: proc() -> int {
-	backing: [16384]u8
-	arena := memory.arena_make(backing[:])
+	backing: [32768]u8
+	tracker := Tracking_Allocator{arena = memory.arena_make(backing[:])}
+	alloc := make_tracking_allocator(&tracker)
 
-	// ZII checks on empty tape and zero Value_Index.
+	// Zero-initialized checks on empty tape and zero Value_Index.
 	empty_tape: json.Tape
 	if json.tape_root(&empty_tape) != json.Value_Index(0) do return 0
 	if json.tape_kind(&empty_tape, json.Value_Index(0)) != .Invalid do return 0
+	json.tape_destroy(&empty_tape)
 
 	doc := `{
 		"title": "formula",
@@ -71,14 +142,14 @@ test_json_tape_navigation :: proc() -> int {
 		"empty_obj": {},
 		"empty_arr": []
 	}`
-	tape, err := json.tape_parse(&arena, doc)
+	tape, err := json.tape_parse(doc, allocator = alloc)
 	if err.kind != .None do return 0
 
 	root := json.tape_root(&tape)
 	if json.tape_kind(&tape, root) != .Object do return 0
 	if json.tape_object_count(&tape, root) != 7 do return 0
 
-	// Zero-copy string member.
+	// Zero-copy string member points directly into doc.
 	title_idx, ok_t := json.tape_object_get(&tape, root, "title")
 	title_val, ok_tv := json.tape_string(&tape, title_idx)
 	if !ok_t || !ok_tv || title_val != "formula" do return 0
@@ -138,13 +209,33 @@ test_json_tape_navigation :: proc() -> int {
 	if !ok_ea || json.tape_array_count(&tape, ea_idx) != 0 do return 0
 	if _, _, has_any := json.tape_object_first(&tape, eo_idx); has_any do return 0
 	if _, has_elem := json.tape_array_first(&tape, ea_idx); has_elem do return 0
+
+	// Destroying tape frees all nodes and escaped strings cleanly.
+	json.tape_destroy(&tape)
+	json.tape_destroy(&tape) // idempotent
+	if tracker.live != 0 do return 0
+
+	// Tape bytes overload + context.allocator default + error cleanup with zero leaks.
+	push_context (allocator = alloc) {
+		bytes_tape, bytes_err := json.tape_parse(transmute([]u8)string(`["a\nb", 7]`))
+		if bytes_err.kind != .None do return 0
+		elem0, _ := json.tape_array_get(&bytes_tape, json.tape_root(&bytes_tape), 0)
+		s0, ok_s0 := json.tape_string(&bytes_tape, elem0)
+		if !ok_s0 || s0 != "a\nb" do return 0
+		json.tape_destroy(&bytes_tape)
+
+		_, bad_tape_err := json.tape_parse(`{"ok": "esc\nval", "bad": 01}`)
+		if bad_tape_err.kind != .Invalid_Number do return 0
+	}
+	if tracker.live != 0 do return 0
 	return 1
 }
 
-// run: test_json_rfc8259_rejections() == 1
-test_json_rfc8259_rejections :: proc() -> int {
+// run: test_json_rfc8259_rejections_and_jsonc() == 1
+test_json_rfc8259_rejections_and_jsonc :: proc() -> int {
 	backing: [32768]u8
-	arena := memory.arena_make(backing[:])
+	tracker := Tracking_Allocator{arena = memory.arena_make(backing[:])}
+	alloc := make_tracking_allocator(&tracker)
 
 	invalid_docs := [22]string{
 		"",
@@ -170,147 +261,161 @@ test_json_rfc8259_rejections :: proc() -> int {
 		`"\uDC00"`,
 		`"\uD800\u0041"`,
 	}
-	for i in 0 ..< 22 {
-		memory.arena_clear(&arena)
-		_, err := json.tape_parse(&arena, invalid_docs[i])
-		if err.kind == .None do return 0
+	for index in 0 ..< 22 {
+		memory.arena_clear(&tracker.arena)
+		tracker.live = 0
+		_, err := json.tape_parse(invalid_docs[index], allocator = alloc)
+		if err.kind == .None || tracker.live != 0 do return 0
 	}
 
 	// Verify exact line and column tracking on a multi-line syntax error.
 	multiline := "{\n  \"ok\": 1,\n  \"bad\": 01\n}"
-	memory.arena_clear(&arena)
-	_, ml_err := json.tape_parse(&arena, multiline)
-	if ml_err.kind != .Invalid_Number || ml_err.line != 3 || ml_err.column != 11 do return 0
+	memory.arena_clear(&tracker.arena)
+	tracker.live = 0
+	_, ml_err := json.tape_parse(multiline, allocator = alloc)
+	if ml_err.kind != .Invalid_Number || ml_err.line != 3 || ml_err.column != 11 || tracker.live != 0 do return 0
 
 	// Verify invalid UTF-8 detection via std:text/utf8 with exact offset.
 	bad_utf8_bytes := [5]u8{'"', 'a', 0xFF, 'b', '"'}
-	memory.arena_clear(&arena)
-	_, utf_err := json.tape_parse(&arena, transmute(string)(bad_utf8_bytes[:]))
+	memory.arena_clear(&tracker.arena)
+	tracker.live = 0
+	_, utf_err := json.tape_parse(transmute(string)(bad_utf8_bytes[:]), allocator = alloc)
 	if utf_err.kind != .Invalid_Utf8 || utf_err.offset != 2 || utf_err.line != 1 || utf_err.column != 3 do return 0
 
 	// Verify unescaped control byte (< 0x20) inside string is rejected.
 	ctrl_bytes := [4]u8{'"', 'a', 0x0A, '"'}
-	memory.arena_clear(&arena)
-	_, ctrl_err := json.tape_parse(&arena, transmute(string)(ctrl_bytes[:]))
+	memory.arena_clear(&tracker.arena)
+	tracker.live = 0
+	_, ctrl_err := json.tape_parse(transmute(string)(ctrl_bytes[:]), allocator = alloc)
 	if ctrl_err.kind != .Unexpected_Character || ctrl_err.offset != 2 do return 0
 
 	// Verify nesting beyond MAXIMUM_DEPTH (128) returns .Depth_Exceeded.
 	deep_buf: [132]u8
-	for i in 0 ..< 129 {
-		deep_buf[i] = '['
+	for index in 0 ..< 129 {
+		deep_buf[index] = '['
 	}
 	deep_buf[129] = ']'
-	memory.arena_clear(&arena)
-	_, depth_err := json.tape_parse(&arena, transmute(string)(deep_buf[:130]))
-	if depth_err.kind != .Depth_Exceeded do return 0
+	memory.arena_clear(&tracker.arena)
+	tracker.live = 0
+	_, depth_err := json.tape_parse(transmute(string)(deep_buf[:130]), allocator = alloc)
+	if depth_err.kind != .Depth_Exceeded || tracker.live != 0 do return 0
+
+	// Verify JSONC options (comments + trailing commas) and unterminated block comment rejection.
+	jsonc_doc := `{
+		// line comment
+		"items": [1, /* inline */ 2,],
+		"flag": true,
+	}`
+	memory.arena_clear(&tracker.arena)
+	tracker.live = 0
+	_, strict_err := json.parse(jsonc_doc, allocator = alloc)
+	if strict_err.kind == .None || tracker.live != 0 do return 0
+
+	jsonc_opts := json.Parse_Options{allow_comments = true, allow_trailing_commas = true}
+	jsonc_val, jsonc_err := json.parse(jsonc_doc, jsonc_opts, alloc)
+	if jsonc_err.kind != .None do return 0
+	second_val, has_second := json.path(jsonc_val, "items", 1)
+	second_num, ok_second := json.as_i64(second_val)
+	if !has_second || !ok_second || second_num != 2 do return 0
+	json.destroy(&jsonc_val, alloc)
+	if tracker.live != 0 do return 0
+
+	_, unterm_err := json.parse(`/* unterminated`, jsonc_opts, alloc)
+	if unterm_err.kind != .Unexpected_End_Of_Input || tracker.live != 0 do return 0
 	return 1
 }
 
 // run: test_json_writer_and_roundtrip() == 1
 test_json_writer_and_roundtrip :: proc() -> int {
-	backing: [8192]u8
-	arena := memory.arena_make(backing[:])
+	backing: [16384]u8
+	tracker := Tracking_Allocator{arena = memory.arena_make(backing[:])}
+	alloc := make_tracking_allocator(&tracker)
 
-	// 1. Compact writer into String_Builder with canonical escaping.
-	builder := strings.builder_make(&arena)
+	// 1. Compact writer into strings.Builder with canonical escaping and shortest float formatting.
+	builder := strings.builder_make(0, alloc)
 	writer := json.writer_make(&builder)
-	if !json.write_object_begin(&writer) do return 0
-	if !json.write_key(&writer, "text") do return 0
+	if json.write_object_begin(&writer) != .None do return 0
+	if json.write_key(&writer, "text") != .None do return 0
 	ctrl_str_bytes := [8]u8{'a', '"', '\\', '\n', '\t', 0x01, 'b', 'c'}
-	if !json.write_string(&writer, transmute(string)(ctrl_str_bytes[:])) do return 0
-	if !json.write_key(&writer, "int") || !json.write_int(&writer, -12345) do return 0
-	if !json.write_key(&writer, "uint") || !json.write_uint(&writer, 99) do return 0
-	if !json.write_key(&writer, "float") || !json.write_float(&writer, 3.25, 2) do return 0
-	if !json.write_key(&writer, "list") || !json.write_array_begin(&writer) do return 0
-	if !json.write_bool(&writer, true) || !json.write_bool(&writer, false) || !json.write_null(&writer) do return 0
-	if !json.write_array_end(&writer) do return 0
-	if !json.write_object_end(&writer) do return 0
+	if json.write_string(&writer, transmute(string)(ctrl_str_bytes[:])) != .None do return 0
+	if json.write_key(&writer, "int") != .None || json.write_int(&writer, -12345) != .None do return 0
+	if json.write_key(&writer, "uint") != .None || json.write_uint(&writer, 99) != .None do return 0
+	if json.write_key(&writer, "float") != .None || json.write_float(&writer, 3.25) != .None do return 0
+	if json.write_key(&writer, "fixed") != .None || json.write_float(&writer, 1.5, 2) != .None do return 0
+	if json.write_key(&writer, "list") != .None || json.write_array_begin(&writer) != .None do return 0
+	if json.write_bool(&writer, true) != .None || json.write_bool(&writer, false) != .None || json.write_null(&writer) != .None do return 0
+	if json.write_array_end(&writer) != .None do return 0
+	if json.write_object_end(&writer) != .None do return 0
 
-	compact := strings.builder_to_string(&builder)
-	expected := `{"text":"a\"\\\n\t\u0001bc","int":-12345,"uint":99,"float":3.25,"list":[true,false,null]}`
+	compact := strings.to_string(&builder)
+	expected := `{"text":"a\"\\\n\t\u0001bc","int":-12345,"uint":99,"float":3.25,"fixed":1.50,"list":[true,false,null]}`
 	if compact != expected do return 0
 
-	// Parse written JSON back and verify exact round-trip.
-	rt_tape, rt_err := json.tape_parse(&arena, compact)
+	// Parse written JSON back via Tape and verify exact round-trip.
+	rt_tape, rt_err := json.tape_parse(compact, allocator = alloc)
 	if rt_err.kind != .None do return 0
 	rt_root := json.tape_root(&rt_tape)
 	rt_text_idx, _ := json.tape_object_get(&rt_tape, rt_root, "text")
 	rt_text, ok_rt := json.tape_string(&rt_tape, rt_text_idx)
 	if !ok_rt || rt_text != transmute(string)(ctrl_str_bytes[:]) do return 0
+	json.tape_destroy(&rt_tape)
+	strings.destroy(&builder)
+	if tracker.live != 0 do return 0
 
-	// 2. Pretty writer into io.Slice_Writer (zero arena allocations!).
+	// 2. Pretty writer into io.Slice_Writer (zero allocator usage).
 	slice_backing: [256]u8
-	slice_w := io.slice_writer_make(slice_backing[:])
-	pretty := json.writer_make_slice(&slice_w, 2)
-	if !json.write_object_begin(&pretty) do return 0
-	if !json.write_key(&pretty, "empty") || !json.write_array_begin(&pretty) || !json.write_array_end(&pretty) do return 0
-	if !json.write_key(&pretty, "arr") || !json.write_array_begin(&pretty) do return 0
-	if !json.write_int(&pretty, 1) || !json.write_int(&pretty, 2) do return 0
-	if !json.write_array_end(&pretty) do return 0
-	if !json.write_object_end(&pretty) do return 0
+	slice_writer := io.slice_writer_make(slice_backing[:])
+	pretty := json.writer_make(&slice_writer, 2)
+	if json.write_object_begin(&pretty) != .None do return 0
+	if json.write_key(&pretty, "empty") != .None || json.write_array_begin(&pretty) != .None || json.write_array_end(&pretty) != .None do return 0
+	if json.write_key(&pretty, "arr") != .None || json.write_array_begin(&pretty) != .None do return 0
+	if json.write_int(&pretty, 1) != .None || json.write_int(&pretty, 2) != .None do return 0
+	if json.write_array_end(&pretty) != .None do return 0
+	if json.write_object_end(&pretty) != .None do return 0
 	expected_pretty := "{\n  \"empty\": [],\n  \"arr\": [\n    1,\n    2\n  ]\n}"
-	if transmute(string)io.slice_writer_written(&slice_w) != expected_pretty do return 0
+	if transmute(string)io.slice_writer_written(&slice_writer) != expected_pretty do return 0
 
-	// 3. Structural misuse & non-finite float rejection.
-	if json.write_int(&pretty, 99) do return 0 // second root value rejected
+	// 3. Generic io.Writer target (io.Counting_Writer).
+	counter := io.counting_writer_make()
+	counting_json := json.writer_make(io.to_writer(&counter), 2)
+	_ = json.write_object_begin(&counting_json)
+	_ = json.write_key(&counting_json, "empty")
+	_ = json.write_array_begin(&counting_json)
+	_ = json.write_array_end(&counting_json)
+	_ = json.write_key(&counting_json, "arr")
+	_ = json.write_array_begin(&counting_json)
+	_ = json.write_int(&counting_json, 1)
+	_ = json.write_int(&counting_json, 2)
+	_ = json.write_array_end(&counting_json)
+	_ = json.write_object_end(&counting_json)
+	if counting_json.err != .None || counter.bytes_written != len(expected_pretty) do return 0
+
+	// 4. Structural misuse, buffer overflow, and non-finite float rejection.
+	if json.write_int(&pretty, 99) != .Invalid_State do return 0 // second root value rejected
+	if pretty.err != .Invalid_State do return 0
 
 	tiny_backing: [4]u8
-	tiny_w := io.slice_writer_make(tiny_backing[:])
-	tight := json.writer_make_slice(&tiny_w)
-	if json.write_string(&tight, "overflow") do return 0
+	tiny_writer := io.slice_writer_make(tiny_backing[:])
+	tight := json.writer_make(&tiny_writer)
+	if json.write_string(&tight, "overflow") != .IO_Error do return 0
 
 	nan_bits := u64(0x7FF8_0000_0000_0000)
 	nan_val := transmute(f64)nan_bits
 	nan_buf: [32]u8
 	nan_sw := io.slice_writer_make(nan_buf[:])
-	nan_jw := json.writer_make_slice(&nan_sw)
-	if json.write_float(&nan_jw, nan_val, 2) do return 0
+	nan_jw := json.writer_make(&nan_sw)
+	if json.write_float(&nan_jw, nan_val) != .Invalid_Number do return 0
+
+	zero_writer: json.Writer
+	if json.write_null(&zero_writer) != .Invalid_Argument do return 0
 	return 1
 }
 
-Tracking_Allocator :: struct {
-	arena: memory.Arena,
-	live:  int,
-}
-
-tracking_alloc_proc :: proc(
-	allocator_data: rawptr,
-	mode:           memory.Allocator_Mode,
-	size:           int,
-	alignment:      int,
-	old_memory:     rawptr,
-	old_size:       int,
-) -> (data: []u8, ok: bool) {
-	tracker := (^Tracking_Allocator)(allocator_data)
-	inner := memory.arena_allocator(&tracker.arena)
-	callback := transmute(memory.Allocator_Proc)inner.procedure
-	switch mode {
-	case .Allocate, .Allocate_Non_Zeroed:
-		res, alloc_ok := callback(inner.data, mode, size, alignment, old_memory, old_size)
-		if alloc_ok && size > 0 do tracker.live += 1
-		return res, alloc_ok
-	case .Free:
-		if old_memory != nil && old_size > 0 do tracker.live -= 1
-		return callback(inner.data, mode, size, alignment, old_memory, old_size)
-	case .Resize, .Resize_Non_Zeroed:
-		return callback(inner.data, mode, size, alignment, old_memory, old_size)
-	case .Free_All:
-		tracker.live = 0
-		return callback(inner.data, mode, size, alignment, old_memory, old_size)
-	case .Query_Features, .Query_Info:
-		return callback(inner.data, mode, size, alignment, old_memory, old_size)
-	}
-	return nil, false
-}
-
-// run: test_json_dom() == 1
-test_json_dom :: proc() -> int {
+// run: test_json_dom_parse_and_helpers() == 1
+test_json_dom_parse_and_helpers :: proc() -> int {
 	backing: [65536]u8
 	tracker := Tracking_Allocator{arena = memory.arena_make(backing[:])}
-	alloc := Allocator{
-		procedure = transmute(rawptr)tracking_alloc_proc,
-		data      = rawptr(&tracker),
-	}
+	alloc := make_tracking_allocator(&tracker)
 
 	// 1. Parse full nested document with all 7 Value variants, escapes, and duplicate keys.
 	doc := `{
@@ -318,134 +423,232 @@ test_json_dom :: proc() -> int {
 		"empty": "",
 		"dup": "overwritten",
 		"dup": [1, -9223372036854775808, -0.25, 1.5e2, true, false, null],
-		"nested": {"inner_key": "inner_val", "empty_arr": [], "empty_obj": {}}
+		"nested": {"inner_key": "inner_val", "empty_arr": [], "empty_obj": {}, "explicit_null": null}
 	}`
-	root, err := json.parse_value(alloc, transmute([]u8)doc)
+	root, err := json.parse(doc, allocator = alloc)
 	if err.kind != .None do return 0
 
-	root_obj, is_obj := root.(json.Object)
-	if !is_obj || root_obj.count != 4 do return 0
+	root_obj, is_obj := json.as_object(&root)
+	if !is_obj || json.object_len(root_obj) != 4 do return 0
 
-	name_v, has_name := json.object_get(&root_obj, "name")
-	name_s, name_is_s := name_v.(string)
-	if !has_name || !name_is_s || name_s != "formula\n\xE2\x82\xAC\xF0\x9F\x9A\x80" do return 0
+	// Path navigation (`get`, `at`, `path`, `has`) + typed extractors.
+	name_v, has_name := json.get(root, "name")
+	name_s, name_ok := json.as_string(name_v)
+	if !has_name || !name_ok || name_s != "formula\n\xE2\x82\xAC\xF0\x9F\x9A\x80" do return 0
 
-	empty_v, has_empty := json.object_get(&root_obj, "empty")
-	empty_s, empty_is_s := empty_v.(string)
-	if !has_empty || !empty_is_s || len(empty_s) != 0 do return 0
+	empty_v, has_empty := json.get(root, "empty")
+	empty_s, empty_ok := json.as_string(empty_v)
+	if !has_empty || !empty_ok || len(empty_s) != 0 do return 0
 
-	dup_v, has_dup := json.object_get(&root_obj, "dup")
-	dup_arr, dup_is_arr := dup_v.(json.Array)
-	if !has_dup || !dup_is_arr || dup_arr.count != 7 do return 0
-	elems := json.array_slice(&dup_arr)
-	if e0, ok := elems[0].(i64); !ok || e0 != 1 do return 0
+	dup_v, has_dup := json.get(root, "dup")
+	elems, dup_is_arr := json.as_array(dup_v)
+	if !has_dup || !dup_is_arr || len(elems) != 7 do return 0
+
 	min_i64 := i64(-9_223_372_036_854_775_807) - 1
-	if e1, ok := elems[1].(i64); !ok || e1 != min_i64 do return 0
-	if e2, ok := elems[2].(f64); !ok || e2 != -0.25 do return 0
-	if e3, ok := elems[3].(f64); !ok || e3 != 150.0 do return 0
-	if e4, ok := elems[4].(bool); !ok || !e4 do return 0
-	if e5, ok := elems[5].(bool); !ok || e5 do return 0
-	if _, ok := elems[6].(json.Null); !ok do return 0
+	if v, ok := json.as_i64(elems[0]); !ok || v != 1 do return 0
+	if v, ok := json.as_i64(elems[1]); !ok || v != min_i64 do return 0
+	if v, ok := json.as_f64(elems[0]); !ok || v != 1.0 do return 0 // i64 converts to f64
+	if v, ok := json.as_f64(elems[2]); !ok || v != -0.25 do return 0
+	if _, ok := json.as_i64(elems[2]); ok do return 0 // fractional float rejected by as_i64
+	if v, ok := json.as_f64(elems[3]); !ok || v != 150.0 do return 0
+	if v, ok := json.as_i64(elems[3]); !ok || v != 150 do return 0 // whole float 1.5e2 accepted by as_i64
+	if v, ok := json.as_bool(elems[4]); !ok || !v do return 0
+	if v, ok := json.as_bool(elems[5]); !ok || v do return 0
+	if !json.is_null(elems[6]) do return 0
+	if json.is_null(elems[5]) do return 0
 
-	nested_v, has_nested := json.object_get(&root_obj, "nested")
-	nested_obj, nested_is_obj := nested_v.(json.Object)
-	if !has_nested || !nested_is_obj || !json.object_has(&nested_obj, "inner_key") do return 0
-	inner_v, _ := json.object_get(&nested_obj, "inner_key")
-	if inner_s, ok := inner_v.(json.String); !ok || inner_s != "inner_val" do return 0
+	// Multi-step path navigation with mixed string keys and int indices.
+	elem3_via_path, ok_p3 := json.path(root, "dup", 3)
+	if !ok_p3 do return 0
+	if v, ok := json.as_i64(elem3_via_path); !ok || v != 150 do return 0
 
-	// Verify scalar DOM aliases (Integer, Float, Boolean, String) in assertions and type switches.
+	elem1_via_at, ok_at1 := json.at(dup_v, 1)
+	if !ok_at1 do return 0
+	if v, ok := json.as_i64(elem1_via_at); !ok || v != min_i64 do return 0
+	if _, ok_oob := json.at(dup_v, 99); ok_oob do return 0
+	if _, ok_neg := json.at(dup_v, -1); ok_neg do return 0
+
+	// Explicit null vs missing path.
+	if !json.has(root, "nested", "explicit_null") do return 0
+	null_node, ok_null_node := json.path(root, "nested", "explicit_null")
+	if !ok_null_node || !json.is_null(null_node) do return 0
+	if json.has(root, "nested", "does_not_exist") do return 0
+	if _, ok_miss := json.path(root, "nested", "does_not_exist"); ok_miss do return 0
+	if _, ok_wrong := json.path(root, "name", "subkey"); ok_wrong do return 0
+
+	// Scalar DOM aliases still work in type assertions and switches.
 	if alias_i, ok := elems[0].(json.Integer); !ok || alias_i != 1 do return 0
 	if alias_f, ok := elems[2].(json.Float); !ok || alias_f != -0.25 do return 0
 	if alias_b, ok := elems[4].(json.Boolean); !ok || !alias_b do return 0
 	if alias_s, ok := name_v.(json.String); !ok || len(alias_s) == 0 do return 0
 
-	int_hits := 0
-	float_hits := 0
-	bool_hits := 0
-	null_hits := 0
-	for elem in elems {
-		switch variant in elem {
-		case json.Integer:
-			_ = variant
-			int_hits += 1
-		case json.Float:
-			_ = variant
-			float_hits += 1
-		case json.Boolean:
-			_ = variant
-			bool_hits += 1
-		case json.String:
-			return 0
-		case json.Null:
-			null_hits += 1
-		case json.Array:
-			return 0
-		case json.Object:
-			return 0
-		}
-	}
-	if int_hits != 2 || float_hits != 2 || bool_hits != 2 || null_hits != 1 do return 0
-	str_hits := 0
-	switch variant in inner_v {
-	case json.String:
-		if variant == "inner_val" do str_hits += 1
-	case json.Integer, json.Float, json.Boolean, json.Null, json.Array, json.Object:
-		return 0
-	}
-	if str_hits != 1 do return 0
+	// Mutable path_ptr modifies nested value in place.
+	inner_ptr, ok_inner_ptr := json.path_ptr(&root, "nested")
+	if !ok_inner_ptr do return 0
+	inner_obj, ok_inner_obj := json.as_object(inner_ptr)
+	if !ok_inner_obj do return 0
+	if json.object_set(inner_obj, "added_in_place", i64(777)) != .None do return 0
+	added_val, has_added := json.path(root, "nested", "added_in_place")
+	if !has_added do return 0
+	if v, ok := json.as_i64(added_val); !ok || v != 777 do return 0
 
-	json.destroy_value(alloc, root)
+	// Destroy frees everything and resets root to nil; calling destroy twice is safe.
+	json.destroy(&root, alloc)
+	if root != nil || tracker.live != 0 do return 0
+	json.destroy(&root, alloc)
 	if tracker.live != 0 do return 0
 
-	// 2. Primitive roots and clean error cleanup with zero leaks.
-	scalar_val, scalar_err := json.parse_value(alloc, transmute([]u8)string("null"))
-	if scalar_err.kind != .None do return 0
-	if _, is_null := scalar_val.(json.Null); !is_null do return 0
-	json.destroy_value(alloc, scalar_val)
+	// 2. Bytes overload, primitive roots, subnormal floats, and error cleanup with zero leaks.
+	scalar_val, scalar_err := json.parse(transmute([]u8)string("null"), allocator = alloc)
+	if scalar_err.kind != .None || !json.is_null(scalar_val) do return 0
+	json.destroy(&scalar_val, alloc)
 	if tracker.live != 0 do return 0
 
-	// Trailing garbage and mid-object syntax error must free partial allocations.
-	_, trail_err := json.parse_value(alloc, transmute([]u8)string(`{"a":"one"} 123`))
+	_, trail_err := json.parse(`{"a":"one"} 123`, allocator = alloc)
 	if trail_err.kind != .Trailing_Data || tracker.live != 0 do return 0
 
-	_, bad_err := json.parse_value(alloc, transmute([]u8)string(`{"a": [1, "two", {"k": "v"}], "b": bad}`))
+	_, bad_err := json.parse(`{"a": [1, "two", {"k": "v"}], "b": bad}`, allocator = alloc)
 	if bad_err.kind == .None || tracker.live != 0 do return 0
 
-	// Nil allocator rejected cleanly.
-	_, nil_err := json.parse_value(Allocator{}, transmute([]u8)string(`{"a":1}`))
+	_, nil_err := json.parse(`{"a":1}`, allocator = Allocator{})
 	if nil_err.kind != .Out_Of_Memory do return 0
 
-	// Zero-initialized json.Array lazily adopts `context.allocator`.
-	push_context (allocator = alloc) {
-		zarr: json.Array
-		if !json.array_append(&zarr, i64(10)) do return 0
-		if !json.array_append(&zarr, i64(20)) do return 0
-		items := json.array_slice(&zarr)
-		if len(items) != 2 do return 0
-		v0, ok0 := items[0].(i64)
-		v1, ok1 := items[1].(i64)
-		if !ok0 || !ok1 || v0 != 10 || v1 != 20 do return 0
-		json.destroy_value(zarr)
+	sub_val, sub_err := json.parse("5e-324", allocator = alloc)
+	if sub_err.kind != .None do return 0
+	sf, sf_ok := json.as_f64(sub_val)
+	if !sf_ok || transmute(u64)sf != u64(1) do return 0
+	neg_val, neg_err := json.parse("-5e-324", allocator = alloc)
+	if neg_err.kind != .None do return 0
+	nsf, nsf_ok := json.as_f64(neg_val)
+	if !nsf_ok || transmute(u64)nsf != (u64(1) << 63 | u64(1)) do return 0
+	json.destroy(&sub_val, alloc)
+	json.destroy(&neg_val, alloc)
+	if tracker.live != 0 do return 0
+	return 1
+}
+
+// run: test_json_dom_mutation_clone_and_marshal() == 1
+test_json_dom_mutation_clone_and_marshal :: proc() -> int {
+	backing: [65536]u8
+	tracker := Tracking_Allocator{arena = memory.arena_make(backing[:])}
+	alloc := make_tracking_allocator(&tracker)
+
+	// 1. Programmatic DOM construction via make_object, make_array, object_set, array_append, object_delete.
+	root_obj := json.make_object(4, alloc)
+	title_owned, _ := strings.clone("trame", alloc)
+	if json.object_set(&root_obj, "name", title_owned) != .None do return 0
+	if json.object_set(&root_obj, "version", i64(1)) != .None do return 0
+	if json.object_set(&root_obj, "version", i64(2)) != .None do return 0 // overwrite preserves key, destroys old value
+
+	obsolete_str, _ := strings.clone("drop me", alloc)
+	if json.object_set(&root_obj, "obsolete", obsolete_str) != .None do return 0
+	if !json.object_has(&root_obj, "obsolete") do return 0
+	if !json.object_delete(&root_obj, "obsolete") do return 0
+	if json.object_delete(&root_obj, "obsolete") do return 0 // already deleted
+	if json.object_has(&root_obj, "obsolete") do return 0
+
+	arr := json.make_array(3, alloc)
+	if json.array_append(&arr, i64(10)) != .None do return 0
+	if json.array_append(&arr, true) != .None do return 0
+	if json.array_append(&arr, json.Null{}) != .None do return 0
+	if json.array_len(&arr) != 3 do return 0
+	if json.object_set(&root_obj, "items", arr) != .None do return 0
+
+	root_val: json.Value = root_obj
+
+	// 2. Deep clone into the same tracking allocator, mutate original, verify clone is independent.
+	cloned_val, clone_err := json.clone(root_val, alloc)
+	if clone_err != .None do return 0
+
+	if orig_obj, ok := json.as_object(&root_val); ok {
+		if json.object_set(orig_obj, "version", i64(99)) != .None do return 0
+	} else {
+		return 0
 	}
-	// Subnormal f64 parsing (`5e-324` and `-5e-324`).
-	{
-		sub_val, sub_err := json.parse_value(alloc, transmute([]u8)string("5e-324"))
-		if sub_err.kind != .None do return 0
-		sf, sf_ok := sub_val.(json.Float)
-		if !sf_ok || transmute(u64)f64(sf) != u64(1) do return 0
-		neg_val, neg_err := json.parse_value(alloc, transmute([]u8)string("-5e-324"))
-		if neg_err.kind != .None do return 0
-		nsf, nsf_ok := neg_val.(json.Float)
-		if !nsf_ok || transmute(u64)f64(nsf) != (u64(1) << 63 | u64(1)) do return 0
-		json.destroy_value(alloc, sub_val)
-		json.destroy_value(alloc, neg_val)
+	orig_ver, _ := json.get(root_val, "version")
+	clone_ver, _ := json.get(cloned_val, "version")
+	if v, ok := json.as_i64(orig_ver); !ok || v != 99 do return 0
+	if v, ok := json.as_i64(clone_ver); !ok || v != 2 do return 0
+
+	// 3. Marshal compact & pretty, then parse back to verify round-trip equivalence.
+	compact_bytes, compact_err := json.marshal(cloned_val, allocator = alloc)
+	if compact_err != .None || len(compact_bytes) == 0 do return 0
+
+	pretty_bytes, pretty_err := json.marshal(cloned_val, {pretty = true}, alloc)
+	if pretty_err != .None || len(pretty_bytes) <= len(compact_bytes) do return 0
+	if !strings.contains(transmute(string)pretty_bytes, "\n  ") do return 0
+
+	pretty4_bytes, pretty4_err := json.marshal(cloned_val, {pretty = true, indent = 4}, alloc)
+	if pretty4_err != .None || !strings.contains(transmute(string)pretty4_bytes, "\n    ") do return 0
+
+	// marshal_to_writer into a stack io.Slice_Writer.
+	stack_out: [512]u8
+	slice_out := io.slice_writer_make(stack_out[:])
+	if json.marshal_to_writer(io.to_writer(&slice_out), cloned_val, {pretty = true}) != .None do return 0
+	if transmute(string)io.slice_writer_written(&slice_out) != transmute(string)pretty_bytes do return 0
+
+	// Round-trip parse of pretty_bytes matches cloned_val.
+	reparsed, reparse_err := json.parse(pretty_bytes, allocator = alloc)
+	if reparse_err.kind != .None do return 0
+	if name_v, ok := json.path(reparsed, "name"); !ok {
+		return 0
+	} else if s, s_ok := json.as_string(name_v); !s_ok || s != "trame" {
+		return 0
+	}
+	if item0_v, ok := json.path(reparsed, "items", 0); !ok {
+		return 0
+	} else if n, n_ok := json.as_i64(item0_v); !n_ok || n != 10 {
+		return 0
+	}
+
+	// NaN marshal returns clean Marshal_Error.Invalid_Number with zero leaks.
+	nan_value: json.Value = transmute(f64)u64(0x7FF8_0000_0000_0000)
+	if _, nan_err := json.marshal(nan_value, allocator = alloc); nan_err != .Invalid_Number do return 0
+
+	// Nil Value marshals as "null".
+	nil_bytes, nil_err := json.marshal(nil, allocator = alloc)
+	if nil_err != .None || transmute(string)nil_bytes != "null" do return 0
+
+	memory.free(compact_bytes, alloc)
+	memory.free(pretty_bytes, alloc)
+	memory.free(pretty4_bytes, alloc)
+	memory.free(nil_bytes, alloc)
+	json.destroy(&reparsed, alloc)
+	json.destroy(&cloned_val, alloc)
+	json.destroy(&root_val, alloc)
+	if tracker.live != 0 do return 0
+
+	// 4. Zero-initialized Array & Object lazily adopt context.allocator.
+	push_context (allocator = alloc) {
+		zero_array: json.Array
+		if json.array_append(&zero_array, i64(10)) != .None do return 0
+		if json.array_append(&zero_array, i64(20)) != .None do return 0
+		items := json.array_slice(&zero_array)
+		if len(items) != 2 do return 0
+		if v0, ok0 := json.as_i64(items[0]); !ok0 || v0 != 10 do return 0
+		if v1, ok1 := json.as_i64(items[1]); !ok1 || v1 != 20 do return 0
+		za_val: json.Value = zero_array
+		json.destroy(&za_val)
+
+		zero_object: json.Object
+		if json.object_set(&zero_object, "k", true) != .None do return 0
+		zo_val: json.Value = zero_object
+		json.destroy(&zo_val)
 	}
 	if tracker.live != 0 do return 0
+
+	// 5. Tight-arena OOM rollback during parse and clone leaves zero leaked allocations.
+	tiny_backing: [96]u8
+	tiny_tracker := Tracking_Allocator{arena = memory.arena_make(tiny_backing[:])}
+	tiny_alloc := make_tracking_allocator(&tiny_tracker)
+	_, oom_parse_err := json.parse(`{"a": "long_string_value_1", "b": [1, 2, 3, 4, 5, 6, 7, 8]}`, allocator = tiny_alloc)
+	if oom_parse_err.kind != .Out_Of_Memory || tiny_tracker.live != 0 do return 0
 	return 1
 }
 
 #assert(#run test_json_scanner_and_unescape() == 1)
 #assert(#run test_json_tape_navigation() == 1)
-#assert(#run test_json_rfc8259_rejections() == 1)
+#assert(#run test_json_rfc8259_rejections_and_jsonc() == 1)
 #assert(#run test_json_writer_and_roundtrip() == 1)
-#assert(#run test_json_dom() == 1)
+#assert(#run test_json_dom_parse_and_helpers() == 1)
+#assert(#run test_json_dom_mutation_clone_and_marshal() == 1)

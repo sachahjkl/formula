@@ -1,0 +1,3 @@
+type: Changed
+
+**Cleanup across `std:path`, `std:bytes`, `std:encoding/base`, `std:net/http`, `std:command_line`, `std:text/output`, `std:slice`, and `std:reflect`**: `std:bytes` now owns explicit-endian slice helpers (`endian.fm`), while `std:encoding/base` focuses on RFC 4648 hex, Base64, and Base64URL with `*_into` and allocator-last procedures. `path.join` is now variadic and allocator-last; `command_line` and `text/output` write through `io.Writer` and `strings.Builder`; `std:net/http` client procedures follow allocator-last conventions with `response_destroy`; and redundant `slice` and `reflect.Any` aliases are removed.

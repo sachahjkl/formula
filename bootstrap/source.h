@@ -263,6 +263,8 @@ bool parse_files(Arena *arena, Source *source, u32 first, u32 count);
 u32 declaration_attribute(Source *source, u32 declaration, Text name);
 // #caller_location: the default of a parameter that takes the place of the call.
 bool is_caller_location(Source *source, u32 node);
+// context / context.<field>: the default of a parameter evaluated from the caller's context.
+bool is_context_default(Source *source, u32 node);
 
 // Parses a generated file: declarations, with no module line, or statements.
 bool parse_generated(Arena *arena, Source *source, u32 file, bool statements);

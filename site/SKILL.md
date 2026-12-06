@@ -185,31 +185,32 @@ main :: proc() -> int {
 
 ### Typed Compile-Time Notes (`@(...)`) and `base:compiler` Introspection
 
-Attach any compile-time constant Formula value via `@(...)` to top-level declarations (`struct`, `enum`, `union`, `distinct`, `proc`, `const`, `var`), struct fields, enum variants, or procedure parameters. Zero-sized marker structs accept shorthand `@(json.Skip)` instead of `@(json.Skip{})`. Multiple notes stack on separate lines or in one comma-separated `@(json.Skip, Ui_Hidden)`.
+Attach any compile-time constant Formula value via `@(...)` to top-level declarations (`struct`, `enum`, `union`, `distinct`, `proc`, `const`, `var`), struct fields, enum variants, or procedure parameters. Zero-sized marker structs accept shorthand `@(Json_Skip)` instead of `@(Json_Skip{})`. Multiple notes stack on separate lines or in one comma-separated `@(Json_Skip, Ui_Hidden)`.
 
 ```formula
 #module notes_demo
 
 #import "base:compiler"
-#import "std:encoding/json"
 
-Doc :: struct { summary: string }
+Doc        :: struct { summary: string }
+Json_Field :: struct { name: string, omit_empty: bool }
+Json_Skip  :: struct {}
 
 @(Doc{summary = "Editor preferences"})
 Editor_Prefs :: struct {
-	@(json.Field{name = "font_size", omit_empty = true})
+	@(Json_Field{name = "font_size", omit_empty = true})
 	font_size: f32,
 
-	@(json.Skip)
+	@(Json_Skip)
 	dirty_generation: u64,
 }
 
 verify :: proc() -> int {
 	doc, ok := compiler.type_note(Editor_Prefs, Doc)
 	assert(ok && doc.summary == "Editor preferences")
-	f, fok := compiler.type_field_note(Editor_Prefs, 0, json.Field)
+	f, fok := compiler.type_field_note(Editor_Prefs, 0, Json_Field)
 	assert(fok && f.name == "font_size" && f.omit_empty)
-	assert(compiler.type_field_has_note(Editor_Prefs, 1, json.Skip))
+	assert(compiler.type_field_has_note(Editor_Prefs, 1, Json_Skip))
 	file, start, end := compiler.type_source_span(Editor_Prefs)
 	assert(len(file) > 0 && end > start)
 	return 1

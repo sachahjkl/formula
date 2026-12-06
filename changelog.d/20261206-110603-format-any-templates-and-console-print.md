@@ -1,0 +1,3 @@
+type: Changed
+
+**Unified `std:format` `{}` formatting over `..any` with `format.temp` and console printing**: `std:format` replaces `format.Value`, `format_arena`, and `printf_*` with `{}` template formatting over `..any` RTTI, supporting alignment, width, precision, radix, quoted (`{:q}`), debug (`{:#?}`), and positional (`{0}`) specifiers. Programs now format into any `io.Writer`, `strings.Builder`, or `io.Slice_Writer` via overloaded `format.write` and `format.writeln`, into caller buffers via `format.to_buffer`, into allocated or temporary strings via `format.to_string` and `format.temp`, and directly to standard streams via `format.print`, `format.println`, `format.eprint`, and `format.eprintln`.
