@@ -49,6 +49,7 @@ X64_Allocation :: struct {
 // always emit cleanly at the end of an unconditional-jump predecessor.
 x64_split_critical_edges :: proc(function: ^Ir_Function) #no_bounds_check {
 	orig_blocks := function.block_count
+	succs: [260]u32
 	for blk in u32(0) ..< orig_blocks {
 		term := ir_terminator(function, blk)
 		if term == NO_VALUE do continue
@@ -87,7 +88,6 @@ x64_split_critical_edges :: proc(function: ^Ir_Function) #no_bounds_check {
 				}
 			}
 		} else if op == .Switch {
-			succs: [260]u32
 			sc := ir_block_successors(function, blk, &succs)
 			for si in u32(0) ..< sc {
 				target := succs[si]
@@ -129,6 +129,263 @@ x64_split_critical_edges :: proc(function: ^Ir_Function) #no_bounds_check {
 			}
 		}
 	}
+}
+
+ra_ctz64 :: proc(x_in: u64) -> u32 {
+	x := x_in
+	n := u32(0)
+	if (x & 0xFFFFFFFF) == 0 { n += 32; x >>= 32 }
+	if (x & 0xFFFF) == 0     { n += 16; x >>= 16 }
+	if (x & 0xFF) == 0       { n += 8;  x >>= 8 }
+	if (x & 0xF) == 0        { n += 4;  x >>= 4 }
+	if (x & 0x3) == 0        { n += 2;  x >>= 2 }
+	if (x & 0x1) == 0        { n += 1 }
+	return n
+}
+
+// Binary search over a sorted position list for any position `p` with `lo < p < hi` (or `<= hi`).
+ra_has_pos_in_range :: proc(list: ^U32_List, lo: u32, hi: u32, inclusive_hi: bool) -> bool #no_bounds_check {
+	n := list.count
+	if n == 0 do return false
+	if inclusive_hi {
+		if hi <= lo || hi < list.items[0] || lo >= list.items[n - 1] do return false
+	} else {
+		if hi <= lo + 1 || hi <= list.items[0] || lo >= list.items[n - 1] do return false
+	}
+	left := u32(0)
+	right := n
+	for left < right {
+		mid := left + ((right - left) >> 1)
+		if list.items[mid] <= lo {
+			left = mid + 1
+		} else {
+			right = mid
+		}
+	}
+	if left >= n do return false
+	p := list.items[left]
+	return p <= hi if inclusive_hi else p < hi
+}
+
+// Live-range splitting at exits of call-free hot loops when a call occurs after the loop:
+// inserts a 1-pred LCSSA Phi in the single-pred exit block (via a Jump edge block) so
+// hot inner-loop values do not cross outer cold calls and can use all caller-saved registers.
+x64_split_call_free_loop_exits :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg, is_win64: bool) -> bool #no_bounds_check {
+	if cfg.loop_count == 0 do return false
+
+	// Quick check: does the function contain any call, and what is the max RPO of a call block?
+	max_call_rpo := u32(0)
+	has_any_call := false
+	for r in u32(0) ..< cfg.reachable_count {
+		blk := cfg.order[r]
+		list := &function.block_instructions[blk]
+		for k in u32(0) ..< list.count {
+			if (ir_op_info(function.ops[list.items[k]]).flags & IR_OP_CALL) != 0 {
+				has_any_call = true
+				if r > max_call_rpo do max_call_rpo = r
+				break
+			}
+		}
+	}
+	if !has_any_call do return false
+
+	orig_blocks := function.block_count
+	orig_vcount := function.value_count
+	succs: [260]u32
+	ops_buf: [64]u32
+	split_any := false
+
+	for li := int(cfg.loop_count) - 1; li >= 0; li -= 1 {
+		loop_idx := u32(li)
+		header := cfg.loop_headers[loop_idx]
+		// Fast O(header_insts) filter: only split loops with >= 4 header Phis (or >= 1 XMM Phi on SysV),
+		// since smaller loops already fit in callee-saved registers without exit splitting.
+		hdr_gpr_phis := u32(0)
+		hdr_xmm_phis := u32(0)
+		hlist := &function.block_instructions[header]
+		for k in u32(0) ..< hlist.count {
+			v := hlist.items[k]
+			if function.ops[v] != .Phi do continue
+			if ir_type_is_xmm(function.types[v]) {
+				hdr_xmm_phis += 1
+			} else {
+				hdr_gpr_phis += 1
+			}
+		}
+		if hdr_gpr_phis < 4 && (is_win64 || hdr_xmm_phis == 0) do continue
+
+		// Check loop has no calls and exactly one exit edge (exit_src -> exit_dst).
+		loop_has_call := false
+		exit_count := u32(0)
+		exit_src := NO_VALUE
+		exit_dst := NO_VALUE
+		for r in u32(0) ..< cfg.reachable_count {
+			blk := cfg.order[r]
+			if !ir_cfg_in_loop(cfg, loop_idx, blk) do continue
+			list := &function.block_instructions[blk]
+			for k in u32(0) ..< list.count {
+				if (ir_op_info(function.ops[list.items[k]]).flags & IR_OP_CALL) != 0 {
+					loop_has_call = true
+					break
+				}
+			}
+			if loop_has_call do break
+			sc := ir_block_successors(function, blk, &succs)
+			for si in u32(0) ..< sc {
+				s := succs[si]
+				if s < orig_blocks && !ir_cfg_in_loop(cfg, loop_idx, s) {
+					exit_count += 1
+					exit_src = blk
+					exit_dst = s
+				}
+			}
+		}
+		if loop_has_call || exit_count != 1 || exit_src == NO_VALUE || exit_dst == NO_VALUE do continue
+		if cfg.rpo[exit_dst] == NO_VALUE || max_call_rpo < cfg.rpo[exit_dst] do continue
+		if function.block_predecessors[exit_dst].count != 1 || function.block_predecessors[exit_dst].items[0] != exit_src do continue
+
+		// Skip if `exit_dst` already has Phis.
+		exit_has_phi := false
+		elist := &function.block_instructions[exit_dst]
+		for k in u32(0) ..< elist.count {
+			if function.ops[elist.items[k]] == .Phi {
+				exit_has_phi = true
+				break
+			}
+		}
+		if exit_has_phi do continue
+
+		// Verify `exit_src` terminates in Jump or Branch with unique reference to `exit_dst`.
+		src_term := ir_terminator(function, exit_src)
+		if src_term == NO_VALUE do continue
+		src_top := function.ops[src_term]
+		if src_top != .Branch && src_top != .Jump do continue
+		if src_top == .Branch && function.operand_b[src_term] == function.operand_c[src_term] do continue
+
+		// Find all values defined inside `loop_idx` that are used outside `loop_idx`.
+		escaped: [64]u32
+		escaped_out: [64]u32
+		escaped_count := u32(0)
+		too_many := false
+		for r in u32(0) ..< cfg.reachable_count {
+			blk := cfg.order[r]
+			if ir_cfg_in_loop(cfg, loop_idx, blk) do continue
+			list := &function.block_instructions[blk]
+			for k in u32(0) ..< list.count {
+				v := list.items[k]
+				if function.ops[v] == .Nop do continue
+				op_n := ir_visit_value_operands(function, v, &ops_buf)
+				for oi in u32(0) ..< op_n {
+					u := ops_buf[oi]
+					if u >= orig_vcount || !ra_value_needs_home(function, u) do continue
+					ublk := function.blocks[u]
+					if ublk >= orig_blocks || !ir_cfg_in_loop(cfg, loop_idx, ublk) do continue
+					seen := false
+					for ei in u32(0) ..< escaped_count {
+						if escaped[ei] == u { seen = true; break }
+					}
+					if !seen {
+						if escaped_count >= 64 {
+							too_many = true
+							break
+						}
+						escaped[escaped_count] = u
+						escaped_count += 1
+					}
+				}
+				if too_many do break
+			}
+			if too_many do break
+		}
+		if escaped_count == 0 || too_many do continue
+		escaped_gprs := u32(0)
+		escaped_xmms := u32(0)
+		for ei in u32(0) ..< escaped_count {
+			if ir_type_is_xmm(function.types[escaped[ei]]) {
+				escaped_xmms += 1
+			} else {
+				escaped_gprs += 1
+			}
+		}
+		// Only split when live-out values exceed callee-saved capacity (or XMMs on SysV where all XMMs are caller-saved).
+		if escaped_gprs < 4 && (is_win64 || escaped_xmms == 0) do continue
+
+		// Insert `exit_edge` (`Jump(exit_dst)`) between `exit_src` and `exit_dst`.
+		exit_edge := ir_block_add(function)
+		j := ir_value_new(function, .Jump, .Void, exit_edge)
+		function.operand_a[j] = exit_dst
+		ir_block_append(function, exit_edge, j)
+		u32_list_push(function.arena, &function.block_predecessors[exit_edge], exit_src)
+		if src_top == .Jump {
+			function.operand_a[src_term] = exit_edge
+		} else {
+			if function.operand_b[src_term] == exit_dst {
+				function.operand_b[src_term] = exit_edge
+			} else {
+				function.operand_c[src_term] = exit_edge
+			}
+		}
+		function.block_predecessors[exit_dst].items[0] = exit_edge
+
+		// Emit 1-predecessor LCSSA Phis in `exit_dst`.
+		for ei in u32(0) ..< escaped_count {
+			u := escaped[ei]
+			v_out := ir_value_new(function, .Phi, function.types[u], exit_dst)
+			plist := ir_list_add(function, 1)
+			function.operand_c[v_out] = plist
+			function.extra.items[plist + 1] = u
+			ir_insert_before(function, exit_dst, 0, v_out)
+			escaped_out[ei] = v_out
+		}
+
+		// Rewrite all uses of `escaped[ei]` outside `loop_idx` (excluding `exit_edge` and the new Phis) to `escaped_out[ei]`.
+		for blk in u32(0) ..< function.block_count {
+			if blk == exit_edge do continue
+			if blk < orig_blocks && ir_cfg_in_loop(cfg, loop_idx, blk) do continue
+			list := &function.block_instructions[blk]
+			for k in u32(0) ..< list.count {
+				v := list.items[k]
+				if blk == exit_dst && function.ops[v] == .Phi do continue
+				op := function.ops[v]
+				if op == .Nop do continue
+				info := ir_op_info(op)
+				if info.field_a == .Value && function.operand_a[v] != NO_VALUE {
+					a := ir_operand(function, function.operand_a[v])
+					for ei in u32(0) ..< escaped_count {
+						if a == escaped[ei] { function.operand_a[v] = escaped_out[ei]; break }
+					}
+				}
+				if info.field_b == .Value && function.operand_b[v] != NO_VALUE {
+					b := ir_operand(function, function.operand_b[v])
+					for ei in u32(0) ..< escaped_count {
+						if b == escaped[ei] { function.operand_b[v] = escaped_out[ei]; break }
+					}
+				}
+				if info.field_c == .Value && function.operand_c[v] != NO_VALUE {
+					c := ir_operand(function, function.operand_c[v])
+					for ei in u32(0) ..< escaped_count {
+						if c == escaped[ei] { function.operand_c[v] = escaped_out[ei]; break }
+					}
+				}
+				if info.field_c == .List && function.operand_c[v] != NO_VALUE {
+					lat := function.operand_c[v]
+					llen := function.extra.items[lat]
+					for idx in u32(0) ..< llen {
+						raw := function.extra.items[lat + 1 + idx]
+						if raw == NO_VALUE do continue
+						arg := ir_operand(function, raw)
+						for ei in u32(0) ..< escaped_count {
+							if arg == escaped[ei] { function.extra.items[lat + 1 + idx] = escaped_out[ei]; break }
+						}
+					}
+				}
+			}
+		}
+
+		split_any = true
+	}
+
+	return split_any
 }
 
 x64_place_loop_members :: proc(cfg: ^Ir_Cfg, li: u32, start_r: u32, hdr: []bool, placed: [^]u8, ord: []u32, out_count: ^u32) #no_bounds_check {
@@ -212,6 +469,11 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 	cfg, cfg_ok := ir_cfg_compute(function, arena)
 	if !cfg_ok do return X64_Allocation{}, false
 
+	if x64_split_call_free_loop_exits(function, &cfg, is_win64) {
+		cfg, cfg_ok = ir_cfg_compute(function, arena)
+		if !cfg_ok do return X64_Allocation{}, false
+	}
+
 	block_order, order_count, is_header, ord_ok := x64_order_blocks(function, &cfg, arena)
 	if !ord_ok do return X64_Allocation{}, false
 
@@ -262,7 +524,7 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 				continue
 			}
 			vpos[v] = cur_pos
-			if op == .Call {
+			if (ir_op_info(op).flags & IR_OP_CALL) != 0 {
 				u32_list_push(arena, &call_positions, cur_pos)
 			} else if op == .Divide || op == .Remainder || op == .Mul_High || op == .Count_Ones {
 				if !ir_type_is_float(function.types[v]) {
@@ -281,108 +543,8 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 		cur_pos += 2
 	}
 
-	// Compute live_in / live_out bitsets over reachable blocks.
-	vwords := (vcount + 63) / 64
-	if vwords == 0 do vwords = 1
-	raw_lin, ok6 := memory.arena_allocate_bytes(arena, int(u64(blocks) * u64(vwords)) * 8, 8)
-	raw_lout, ok7 := memory.arena_allocate_bytes(arena, int(u64(blocks) * u64(vwords)) * 8, 8)
-	raw_use, ok8 := memory.arena_allocate_bytes(arena, int(u64(blocks) * u64(vwords)) * 8, 8)
-	raw_def, ok9 := memory.arena_allocate_bytes(arena, int(u64(blocks) * u64(vwords)) * 8, 8)
-	if !ok6 || !ok7 || !ok8 || !ok9 do return X64_Allocation{}, false
-	live_in := ([^]u64)(raw_data(raw_lin))
-	live_out := ([^]u64)(raw_data(raw_lout))
-	blk_use := ([^]u64)(raw_data(raw_use))
-	blk_def := ([^]u64)(raw_data(raw_def))
-
-	// Populate per-block `use` and `def` sets (excluding Phi inputs, handled on incoming edges).
-	for oi in u32(0) ..< order_count {
-		blk := block_order[oi]
-		base := u64(blk) * u64(vwords)
-		list := &function.block_instructions[blk]
-		for k in u32(0) ..< list.count {
-			v := list.items[k]
-			op := function.ops[v]
-			if op == .Nop do continue
-			if op != .Phi {
-				ops_buf: [64]u32
-				op_n := ir_visit_value_operands(function, v, &ops_buf)
-				for j in u32(0) ..< op_n {
-					x := ops_buf[j]
-					if !ra_value_needs_home(function, x) do continue
-					w := u64(x >> 6)
-					bit := u64(1) << (x & 63)
-					if (blk_def[base + w] & bit) == 0 {
-						blk_use[base + w] |= bit
-					}
-				}
-			}
-			if ra_value_needs_home(function, v) {
-				blk_def[base + u64(v >> 6)] |= u64(1) << (v & 63)
-			}
-		}
-	}
-
-	// Backward dataflow fixpoint.
-	changed := true
-	for changed {
-		changed = false
-		for oi := int(order_count) - 1; oi >= 0; oi -= 1 {
-			blk := block_order[oi]
-			base := u64(blk) * u64(vwords)
-			// live_out[blk] = union over succs s of (live_in[s] - phi_defs[s]) union phi_uses(blk -> s)
-			succs: [260]u32
-			sc := ir_block_successors(function, blk, &succs)
-			for si in u32(0) ..< sc {
-				succ := succs[si]
-				if succ >= blocks do continue
-				sbase := u64(succ) * u64(vwords)
-				for w in u32(0) ..< vwords {
-					bits := live_in[sbase + u64(w)]
-					old := live_out[base + u64(w)]
-					merged := old | bits
-					if merged != old {
-						live_out[base + u64(w)] = merged
-						changed = true
-					}
-				}
-				// Remove succ's Phi defs from `live_out[blk]`? Wait: a Phi is defined AT succ's entry,
-				// so if a value is in `live_in[succ]` it wasn't defined in `succ` anyway (because `blk_def` kills it)!
-				// Add `succ`'s Phi operands corresponding to predecessor `blk`!
-				preds := &function.block_predecessors[succ]
-				for pi in u32(0) ..< preds.count {
-					if preds.items[pi] != blk do continue
-					slist := &function.block_instructions[succ]
-					for k in u32(0) ..< slist.count {
-						pv := slist.items[k]
-						if function.ops[pv] != .Phi do continue
-						plist := function.operand_c[pv]
-						if plist == NO_VALUE do continue
-						if pi < function.extra.items[plist] {
-							arg := ir_operand(function, function.extra.items[plist + 1 + pi])
-							if ra_value_needs_home(function, arg) {
-								w := u64(arg >> 6)
-								bit := u64(1) << (arg & 63)
-								if (live_out[base + w] & bit) == 0 {
-									live_out[base + w] |= bit
-									changed = true
-								}
-							}
-						}
-					}
-				}
-			}
-			// live_in[blk] = blk_use[blk] | (live_out[blk] & ~blk_def[blk])
-			for w in u32(0) ..< vwords {
-				nw := blk_use[base + u64(w)] | (live_out[base + u64(w)] & ~blk_def[base + u64(w)])
-				if nw != live_in[base + u64(w)] {
-					live_in[base + u64(w)] = nw
-					changed = true
-				}
-			}
-		}
-	}
-
-	// Build live intervals `[start, end]`, loop-depth weights, and coalescing hints.
+	// Pre-assign dense interval indices `0 ..< iv_count` for values needing a home so liveness bitsets
+	// are sized by `iv_count` (~2.5x smaller than `vcount`) and avoid repeated `ra_value_needs_home` checks.
 	raw_ivs, ok10 := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1) * size_of(Ra_Interval), align_of(Ra_Interval))
 	raw_v2i, ok11 := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1) * 4, 4)
 	if !ok10 || !ok11 do return X64_Allocation{}, false
@@ -416,45 +578,178 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 		}
 	}
 
+	// Single-block acyclic functions (or zero intervals) have empty live_in/live_out; skip bitset dataflow entirely.
+	single_acyclic := (order_count == 1 && cfg.loop_count == 0) || iv_count == 0
+	vwords := (iv_count + 63) / 64
+	if vwords == 0 do vwords = 1
+	live_in: [^]u64
+	live_out: [^]u64
+	ops_buf: [64]u32
+
+	if !single_acyclic {
+		raw_lin, ok6 := memory.arena_allocate_bytes(arena, int(u64(blocks) * u64(vwords)) * 8, 8)
+		raw_lout, ok7 := memory.arena_allocate_bytes(arena, int(u64(blocks) * u64(vwords)) * 8, 8)
+		raw_use, ok8 := memory.arena_allocate_bytes(arena, int(u64(blocks) * u64(vwords)) * 8, 8)
+		raw_def, ok9 := memory.arena_allocate_bytes(arena, int(u64(blocks) * u64(vwords)) * 8, 8)
+		raw_dirty, ok_d := memory.arena_allocate_bytes_uninitialized(arena, int(blocks + 1), 1)
+		if !ok6 || !ok7 || !ok8 || !ok9 || !ok_d do return X64_Allocation{}, false
+		live_in = ([^]u64)(raw_data(raw_lin))
+		live_out = ([^]u64)(raw_data(raw_lout))
+		blk_use := ([^]u64)(raw_data(raw_use))
+		blk_def := ([^]u64)(raw_data(raw_def))
+		dirty := raw_data(raw_dirty)
+
+		// Populate per-block `use` and `def` sets (indexed by dense interval id) and pre-seed Phi uses into `live_out[pred]`.
+		for oi in u32(0) ..< order_count {
+			blk := block_order[oi]
+			dirty[blk] = 1
+			base := u64(blk) * u64(vwords)
+			list := &function.block_instructions[blk]
+			preds := &function.block_predecessors[blk]
+			for k in u32(0) ..< list.count {
+				v := list.items[k]
+				op := function.ops[v]
+				if op == .Nop do continue
+				if op == .Phi {
+					plist := function.operand_c[v]
+					if plist != NO_VALUE {
+						pcount := function.extra.items[plist]
+						n := pcount if pcount < preds.count else preds.count
+						for pi in u32(0) ..< n {
+							pblk := preds.items[pi]
+							if pblk >= blocks do continue
+							arg := ir_operand(function, function.extra.items[plist + 1 + pi])
+							if arg < vcount {
+								aidx := val_to_iv[arg]
+								if aidx != NO_VALUE {
+									live_out[u64(pblk) * u64(vwords) + u64(aidx >> 6)] |= u64(1) << (aidx & 63)
+								}
+							}
+						}
+					}
+				} else {
+					op_n := ir_visit_value_operands(function, v, &ops_buf)
+					for j in u32(0) ..< op_n {
+						x := ops_buf[j]
+						if x >= vcount do continue
+						xidx := val_to_iv[x]
+						if xidx == NO_VALUE do continue
+						w := u64(xidx >> 6)
+						bit := u64(1) << (xidx & 63)
+						if (blk_def[base + w] & bit) == 0 {
+							blk_use[base + w] |= bit
+						}
+					}
+				}
+				vidx := val_to_iv[v]
+				if vidx != NO_VALUE {
+					blk_def[base + u64(vidx >> 6)] |= u64(1) << (vidx & 63)
+				}
+			}
+		}
+
+		// Backward dataflow fixpoint with dirty-block skipping and inline Jump/Branch successor dispatch.
+		succs: [260]u32
+		changed := true
+		for changed {
+			changed = false
+			for oi := int(order_count) - 1; oi >= 0; oi -= 1 {
+				blk := block_order[oi]
+				if dirty[blk] == 0 do continue
+				dirty[blk] = 0
+				base := u64(blk) * u64(vwords)
+				term := ir_terminator(function, blk)
+				if term != NO_VALUE {
+					top := function.ops[term]
+					if top == .Jump {
+						succ := function.operand_a[term]
+						if succ < blocks {
+							sbase := u64(succ) * u64(vwords)
+							for w in u32(0) ..< vwords {
+								live_out[base + u64(w)] |= live_in[sbase + u64(w)]
+							}
+						}
+					} else if top == .Branch {
+						tb := function.operand_b[term]
+						fb := function.operand_c[term]
+						if tb < blocks {
+							sbase := u64(tb) * u64(vwords)
+							for w in u32(0) ..< vwords {
+								live_out[base + u64(w)] |= live_in[sbase + u64(w)]
+							}
+						}
+						if fb < blocks && fb != tb {
+							sbase := u64(fb) * u64(vwords)
+							for w in u32(0) ..< vwords {
+								live_out[base + u64(w)] |= live_in[sbase + u64(w)]
+							}
+						}
+					} else if top == .Switch {
+						sc := ir_block_successors(function, blk, &succs)
+						for si in u32(0) ..< sc {
+							succ := succs[si]
+							if succ >= blocks do continue
+							sbase := u64(succ) * u64(vwords)
+							for w in u32(0) ..< vwords {
+								live_out[base + u64(w)] |= live_in[sbase + u64(w)]
+							}
+						}
+					}
+				}
+				// live_in[blk] = blk_use[blk] | (live_out[blk] & ~blk_def[blk])
+				in_changed := false
+				for w in u32(0) ..< vwords {
+					nw := blk_use[base + u64(w)] | (live_out[base + u64(w)] & ~blk_def[base + u64(w)])
+					if nw != live_in[base + u64(w)] {
+						live_in[base + u64(w)] = nw
+						in_changed = true
+					}
+				}
+				if in_changed {
+					changed = true
+					preds := &function.block_predecessors[blk]
+					for pi in u32(0) ..< preds.count {
+						pblk := preds.items[pi]
+						if pblk < blocks do dirty[pblk] = 1
+					}
+				}
+			}
+		}
+	}
+
 	// Extend intervals from instruction uses and live_in / live_out ranges, and accumulate weights & hints.
 	for oi in u32(0) ..< order_count {
 		blk := block_order[oi]
 		depth := cfg.block_depths[blk]
 		if depth > 4 do depth = 4
 		loop_w := u64(1) << (depth * 4)
-		base := u64(blk) * u64(vwords)
 
-		// Extend any value live into or out of `blk`.
-		for w in u32(0) ..< vwords {
-			bits_in := live_in[base + u64(w)]
-			for bits_in != 0 {
-				b := u32(0)
-				tmp := bits_in
-				for (tmp & 1) == 0 {
-					tmp >>= 1
-					b += 1
+		if !single_acyclic {
+			base := u64(blk) * u64(vwords)
+			bs := bstart[blk]
+			be := bend[blk]
+			// Extend any interval live into or out of `blk`.
+			for w in u32(0) ..< vwords {
+				bits_in := live_in[base + u64(w)]
+				for bits_in != 0 {
+					b := ra_ctz64(bits_in)
+					bits_in &= bits_in - 1
+					idx := w * 64 + b
+					if idx < iv_count {
+						iv := &ivs[idx]
+						if bs < iv.start do iv.start = bs
+						if bs + 1 > iv.end do iv.end = bs + 1
+					}
 				}
-				bits_in &= bits_in - 1
-				v := w * 64 + b
-				if v < vcount && val_to_iv[v] != NO_VALUE {
-					iv := &ivs[val_to_iv[v]]
-					if bstart[blk] < iv.start do iv.start = bstart[blk]
-					if bstart[blk] + 1 > iv.end do iv.end = bstart[blk] + 1
-				}
-			}
-			bits_out := live_out[base + u64(w)]
-			for bits_out != 0 {
-				b := u32(0)
-				tmp := bits_out
-				for (tmp & 1) == 0 {
-					tmp >>= 1
-					b += 1
-				}
-				bits_out &= bits_out - 1
-				v := w * 64 + b
-				if v < vcount && val_to_iv[v] != NO_VALUE {
-					iv := &ivs[val_to_iv[v]]
-					if bend[blk] > iv.end do iv.end = bend[blk]
+				bits_out := live_out[base + u64(w)]
+				for bits_out != 0 {
+					b := ra_ctz64(bits_out)
+					bits_out &= bits_out - 1
+					idx := w * 64 + b
+					if idx < iv_count {
+						iv := &ivs[idx]
+						if be > iv.end do iv.end = be
+					}
 				}
 			}
 		}
@@ -488,7 +783,6 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 				}
 				continue
 			}
-			ops_buf: [64]u32
 			op_n := ir_visit_value_operands(function, v, &ops_buf)
 			for j in u32(0) ..< op_n {
 				x := ops_buf[j]
@@ -508,63 +802,61 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 		}
 	}
 
-	// Mark clobber constraints for every interval.
+	// Mark clobber constraints via O(log N) binary search, and lower priority of cheap Slot/Global+const addresses.
 	for i in u32(0) ..< iv_count {
 		iv := &ivs[i]
-		for ci in u32(0) ..< call_positions.count {
-			cp := call_positions.items[ci]
-			if iv.start < cp && cp < iv.end {
+		v := iv.value
+		if function.ops[v] == .Add {
+			a := ir_operand(function, function.operand_a[v])
+			b := ir_operand(function, function.operand_b[v])
+			if a < vcount && (function.ops[a] == .Slot || function.ops[a] == .Global_Address) && ir_is_constant(function, b) {
+				iv.weight = iv.weight >> 2
+				if iv.weight == 0 do iv.weight = 1
+			}
+		}
+		if call_positions.count > 0 {
+			if ra_has_pos_in_range(&call_positions, iv.start, iv.end, false) {
 				iv.no_call = true
-				break
 			}
 		}
 		if !iv.is_xmm {
-			for di in u32(0) ..< div_positions.count {
-				dp := div_positions.items[di]
-				if iv.start < dp && dp < iv.end {
-					iv.no_rdx = true
-					break
-				}
+			if div_positions.count > 0 && ra_has_pos_in_range(&div_positions, iv.start, iv.end, false) {
+				iv.no_rdx = true
 			}
-			for ri in u32(0) ..< rep_positions.count {
-				rp := rep_positions.items[ri]
-				if iv.start < rp && rp < iv.end {
-					iv.no_rep = true
-					break
-				}
+			if rep_positions.count > 0 && ra_has_pos_in_range(&rep_positions, iv.start, iv.end, false) {
+				iv.no_rep = true
 			}
 			// A Call with >1 arguments may use RSI/RDI to copy large aggregate arguments before reading later args.
-			if !iv.no_rep {
-				for ci in u32(0) ..< call_positions.count {
-					cp := call_positions.items[ci]
-					if iv.start < cp && cp <= iv.end {
-						iv.no_rep = true
-						break
-					}
-				}
+			if !iv.no_rep && call_positions.count > 0 && ra_has_pos_in_range(&call_positions, iv.start, iv.end, true) {
+				iv.no_rep = true
 			}
 		}
 	}
 
-	// Sort interval indices by `(start, value)` deterministically (insertion sort is fast on near-sorted RPO intervals).
+	// Sort interval indices by `(start, value)` deterministically (Shell sort: O(N) on near-sorted, sub-quadratic worst case).
 	raw_sidx, ok12 := memory.arena_allocate_bytes_uninitialized(arena, int(iv_count + 1) * 4, 4)
 	if !ok12 do return X64_Allocation{}, false
 	sorted := ([^]u32)(raw_data(raw_sidx))
 	for i in u32(0) ..< iv_count do sorted[i] = i
-	for i in u32(1) ..< iv_count {
-		key := sorted[i]
-		key_start := ivs[key].start
-		key_val := ivs[key].value
-		j := int(i) - 1
-		for j >= 0 {
-			cur := sorted[j]
-			if ivs[cur].start < key_start || (ivs[cur].start == key_start && ivs[cur].value <= key_val) {
-				break
+	gap := u32(1)
+	for gap < iv_count / 3 do gap = gap * 3 + 1
+	for gap >= 1 {
+		for i := gap; i < iv_count; i += 1 {
+			key := sorted[i]
+			key_start := ivs[key].start
+			key_val := ivs[key].value
+			j := i
+			for j >= gap {
+				cur := sorted[j - gap]
+				if ivs[cur].start < key_start || (ivs[cur].start == key_start && ivs[cur].value <= key_val) {
+					break
+				}
+				sorted[j] = cur
+				j -= gap
 			}
-			sorted[j + 1] = cur
-			j -= 1
+			sorted[j] = key
 		}
-		sorted[j + 1] = key
+		gap /= 3
 	}
 
 	// Register pool order:
@@ -598,14 +890,15 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 	xmm_pool := [14]u8{2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
 	xmm_count := u32(14)
 
-	// Linear-scan active sets (indexed by pool slot 0..15; holds active interval index or NO_VALUE).
+	// Linear-scan active sets (indexed by hw reg 0..15; holds active interval index or NO_VALUE) with bitmasks.
 	active_gpr: [16]u32
 	active_xmm: [16]u32
 	for r in 0 ..< 16 {
 		active_gpr[r] = NO_VALUE
 		active_xmm[r] = NO_VALUE
 	}
-
+	active_gpr_mask := u32(0)
+	active_xmm_mask := u32(0)
 	used_gpr_mask := u32(0)
 	used_xmm_mask := u32(0)
 
@@ -613,13 +906,26 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 		iv_idx := sorted[si]
 		iv := &ivs[iv_idx]
 
-		// Expire intervals that ended at or before `iv.start`.
-		for r in 0 ..< 16 {
-			if active_gpr[r] != NO_VALUE && ivs[active_gpr[r]].end <= iv.start {
-				active_gpr[r] = NO_VALUE
+		// Expire only currently-occupied registers in this register class that ended at or before `iv.start`.
+		if iv.is_xmm {
+			m := active_xmm_mask
+			for m != 0 {
+				r := ra_ctz64(u64(m))
+				m &= m - 1
+				if ivs[active_xmm[r]].end <= iv.start {
+					active_xmm[r] = NO_VALUE
+					active_xmm_mask &= ~(u32(1) << r)
+				}
 			}
-			if active_xmm[r] != NO_VALUE && ivs[active_xmm[r]].end <= iv.start {
-				active_xmm[r] = NO_VALUE
+		} else {
+			m := active_gpr_mask
+			for m != 0 {
+				r := ra_ctz64(u64(m))
+				m &= m - 1
+				if ivs[active_gpr[r]].end <= iv.start {
+					active_gpr[r] = NO_VALUE
+					active_gpr_mask &= ~(u32(1) << r)
+				}
 			}
 		}
 
@@ -685,9 +991,8 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 			}
 		}
 
-		// If no free register, consider spilling the lowest spill-density (`weight / length`) active allowed register!
-		// Using density prevents spilling 1-instruction temps (`end - start == 2`, 5-cycle store-forward stall!)
-		// when a long-lived cold variable can free a register for dozens of short temps.
+		// If no free register, consider spilling the lowest remaining-length spill density (`weight / act_rem`)
+		// active allowed register, protecting callee-saved `no_call` values from `!no_call` evictions.
 		if chosen == REG_NONE {
 			iv_len := u64(iv.end - iv.start) if iv.end > iv.start + 2 else u64(2)
 			victim_reg := REG_NONE
@@ -700,8 +1005,9 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 					act_idx := active_xmm[r]
 					if act_idx == NO_VALUE do continue
 					act := &ivs[act_idx]
-					act_len := u64(act.end - act.start) if act.end > act.start + 2 else u64(2)
-					act_density := (act.weight * 64) / act_len
+					act_rem := u64(act.end - iv.start) if act.end > iv.start + 2 else u64(2)
+					act_density := (act.weight * 64) / act_rem
+					if act.no_call && !iv.no_call do act_density *= 2
 					if act_density < victim_density || (act_density == victim_density && act.end > victim_end) {
 						victim_reg = r
 						victim_density = act_density
@@ -715,8 +1021,9 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 					act_idx := active_gpr[r]
 					if act_idx == NO_VALUE do continue
 					act := &ivs[act_idx]
-					act_len := u64(act.end - act.start) if act.end > act.start + 2 else u64(2)
-					act_density := (act.weight * 64) / act_len
+					act_rem := u64(act.end - iv.start) if act.end > iv.start + 2 else u64(2)
+					act_density := (act.weight * 64) / act_rem
+					if act.no_call && !iv.no_call do act_density *= 2
 					if act_density < victim_density || (act_density == victim_density && act.end > victim_end) {
 						victim_reg = r
 						victim_density = act_density
@@ -742,9 +1049,11 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 			vreg[iv.value] = chosen
 			if iv.is_xmm {
 				active_xmm[chosen] = iv_idx
+				active_xmm_mask |= u32(1) << chosen
 				used_xmm_mask |= u32(1) << chosen
 			} else {
 				active_gpr[chosen] = iv_idx
+				active_gpr_mask |= u32(1) << chosen
 				used_gpr_mask |= u32(1) << chosen
 			}
 		}
@@ -767,6 +1076,8 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 	}
 
 	// 3. Allocate spill slots with interval reuse (color spilled intervals by non-overlap!).
+	// Process each batch sharing the same `start` in two passes so hint-matching intervals
+	// claim their preferred predecessor/Phi slot before non-matching intervals steal it.
 	Spill_Slot :: struct {
 		offset: i32,
 		end:    u32,
@@ -774,24 +1085,54 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 	}
 	spill_slots: [256]Spill_Slot
 	spill_count := u32(0)
-	for si in u32(0) ..< iv_count {
-		iv := &ivs[sorted[si]]
-		if vreg[iv.value] != REG_SPILLED do continue
-		sz := u32(16) if function.types[iv.value] == .Vector_128 else u32(8)
-		reused := false
-		// Prefer hint's spill slot when non-overlapping so spilled Phi chains share one stack slot (zero copies!).
-		if iv.hint != NO_VALUE && iv.hint < vcount && vreg[iv.hint] == REG_SPILLED && vslot[iv.hint] != 0 {
-			hoff := vslot[iv.hint]
-			for spi in u32(0) ..< spill_count {
-				if spill_slots[spi].offset == hoff && spill_slots[spi].size == sz && spill_slots[spi].end <= iv.start {
-					vslot[iv.value] = hoff
-					spill_slots[spi].end = iv.end
-					reused = true
-					break
+	for si := u32(0); si < iv_count; {
+		batch_start := ivs[sorted[si]].start
+		batch_end := si + 1
+		for batch_end < iv_count && ivs[sorted[batch_end]].start == batch_start {
+			batch_end += 1
+		}
+		// Pass 1: let intervals with a spilled hint or spilled Phi incoming operand claim that slot first (zero stack-to-stack copies!).
+		for bi := si; bi < batch_end; bi += 1 {
+			iv := &ivs[sorted[bi]]
+			if vreg[iv.value] != REG_SPILLED || vslot[iv.value] != 0 do continue
+			sz := u32(16) if function.types[iv.value] == .Vector_128 else u32(8)
+			if iv.hint != NO_VALUE && iv.hint < vcount && vreg[iv.hint] == REG_SPILLED && vslot[iv.hint] != 0 {
+				hoff := vslot[iv.hint]
+				for spi in u32(0) ..< spill_count {
+					if spill_slots[spi].offset == hoff && spill_slots[spi].size == sz && spill_slots[spi].end <= iv.start {
+						vslot[iv.value] = hoff
+						spill_slots[spi].end = iv.end
+						break
+					}
+				}
+			}
+			if vslot[iv.value] == 0 && function.ops[iv.value] == .Phi {
+				plist := function.operand_c[iv.value]
+				if plist != NO_VALUE {
+					pcount := function.extra.items[plist]
+					for pi in u32(0) ..< pcount {
+						arg := ir_operand(function, function.extra.items[plist + 1 + pi])
+						if arg < vcount && vreg[arg] == REG_SPILLED && vslot[arg] != 0 {
+							hoff := vslot[arg]
+							for spi in u32(0) ..< spill_count {
+								if spill_slots[spi].offset == hoff && spill_slots[spi].size == sz && spill_slots[spi].end <= iv.start {
+									vslot[iv.value] = hoff
+									spill_slots[spi].end = iv.end
+									break
+								}
+							}
+							if vslot[iv.value] != 0 do break
+						}
+					}
 				}
 			}
 		}
-		if !reused {
+		// Pass 2: assign remaining spilled intervals in the batch to any free slot or a new slot.
+		for bi := si; bi < batch_end; bi += 1 {
+			iv := &ivs[sorted[bi]]
+			if vreg[iv.value] != REG_SPILLED || vslot[iv.value] != 0 do continue
+			sz := u32(16) if function.types[iv.value] == .Vector_128 else u32(8)
+			reused := false
 			for spi in u32(0) ..< spill_count {
 				if spill_slots[spi].size == sz && spill_slots[spi].end <= iv.start {
 					vslot[iv.value] = spill_slots[spi].offset
@@ -800,17 +1141,18 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 					break
 				}
 			}
-		}
-		if !reused {
-			al := int(sz)
-			frame_used = u32(memory.align_forward(int(frame_used + sz), al))
-			off := -i32(frame_used)
-			vslot[iv.value] = off
-			if spill_count < 256 {
-				spill_slots[spill_count] = Spill_Slot{offset = off, end = iv.end, size = sz}
-				spill_count += 1
+			if !reused {
+				al := int(sz)
+				frame_used = u32(memory.align_forward(int(frame_used + sz), al))
+				off := -i32(frame_used)
+				vslot[iv.value] = off
+				if spill_count < 256 {
+					spill_slots[spill_count] = Spill_Slot{offset = off, end = iv.end, size = sz}
+					spill_count += 1
+				}
 			}
 		}
+		si = batch_end
 	}
 
 	frame_aligned := u32(memory.align_forward(int(frame_used), 16))

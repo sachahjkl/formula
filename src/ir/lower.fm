@@ -891,6 +891,260 @@ lower_i128_mul :: proc(lower: ^Lowerer, a_lo: u32, a_hi: u32, b_lo: u32, b_hi: u
 	return lo, hi
 }
 
+lower_wire_phi2 :: proc(fn: ^Ir_Function, phi: u32, v0: u32, v1: u32) #no_bounds_check {
+	pl := ir_list_add(fn, 2)
+	fn.operand_c[phi] = pl
+	fn.extra.items[pl + 1] = v0
+	fn.extra.items[pl + 2] = v1
+}
+
+lower_i128_u_divmod :: proc(lower: ^Lowerer, n_lo: u32, n_hi: u32, d_lo: u32, d_hi: u32) -> (q_lo: u32, q_hi: u32, r_lo: u32, r_hi: u32) #no_bounds_check {
+	fn := lower.function
+	zero := ir_constant_new(fn, .Integer_64, 0)
+	one := ir_constant_new(fn, .Integer_64, 1)
+
+	// Compile-time constant divisor optimizations.
+	if ir_is_constant(fn, d_lo) && ir_is_constant(fn, d_hi) {
+		dv_lo := u64(fn.constants[d_lo])
+		dv_hi := u64(fn.constants[d_hi])
+		if dv_lo == 0 && dv_hi == 0 {
+			_ = lower_emit(lower, .Trap, .Void)
+			return zero, zero, zero, zero
+		}
+		if dv_hi == 0 && dv_lo == 1 {
+			return n_lo, n_hi, zero, zero
+		}
+		if dv_hi == 0 && (dv_lo & (dv_lo - 1)) == 0 {
+			// Unsigned divide/modulo by power-of-two constant < 2^64.
+			sh := i64(0)
+			tmp := dv_lo
+			for tmp > 1 {
+				tmp >>= 1
+				sh += 1
+			}
+			mask := ir_constant_new(fn, .Integer_64, i64(dv_lo - 1))
+			r_lo = lower_binary(lower, .Bit_And, .Integer_64, n_lo, mask)
+			r_hi = zero
+			c_sh := ir_constant_new(fn, .Integer_64, sh)
+			c_inv := ir_constant_new(fn, .Integer_64, 64 - sh)
+			p1 := lower_binary(lower, .Shift_Right, .Integer_64, n_lo, c_sh, FLAG_SHIFT_IN_RANGE, 64)
+			p2 := lower_binary(lower, .Shift_Left, .Integer_64, n_hi, c_inv, FLAG_SHIFT_IN_RANGE, 64)
+			q_lo = lower_binary(lower, .Bit_Or, .Integer_64, p1, p2)
+			q_hi = lower_binary(lower, .Shift_Right, .Integer_64, n_hi, c_sh, FLAG_SHIFT_IN_RANGE, 64)
+			return q_lo, q_hi, r_lo, r_hi
+		}
+		if dv_hi == 0 && ir_is_constant(fn, n_hi) && fn.constants[n_hi] == 0 {
+			q_lo = lower_binary(lower, .Divide, .Integer_64, n_lo, d_lo, 0)
+			r_lo = lower_binary(lower, .Remainder, .Integer_64, n_lo, d_lo, 0)
+			return q_lo, zero, r_lo, zero
+		}
+	}
+
+	// Runtime zero-divisor trap check.
+	if !(ir_is_constant(fn, d_lo) && fn.constants[d_lo] != 0) && !(ir_is_constant(fn, d_hi) && fn.constants[d_hi] != 0) {
+		d_or := lower_binary(lower, .Bit_Or, .Integer_64, d_lo, d_hi)
+		d_nz := lower_binary(lower, .Not_Equal, .Unsigned_8, d_or, zero)
+		ok_blk := lower_block_new(lower)
+		trap_blk := lower_block_new(lower)
+		lower_emit_branch(lower, d_nz, ok_blk, trap_blk)
+		lower_seal_block(lower, ok_blk)
+		lower_seal_block(lower, trap_blk)
+		lower.current_block = trap_blk
+		_ = lower_emit(lower, .Trap, .Void)
+		lower.current_block = ok_blk
+	}
+
+	// Runtime 64-bit fast path when both high halves are 0.
+	fast_blk := lower_block_new(lower)
+	slow_blk := lower_block_new(lower)
+	join_blk := lower_block_new(lower)
+
+	hi_or := lower_binary(lower, .Bit_Or, .Integer_64, n_hi, d_hi)
+	is_fast := lower_binary(lower, .Equal, .Unsigned_8, hi_or, zero)
+	lower_emit_branch(lower, is_fast, fast_blk, slow_blk)
+	lower_seal_block(lower, fast_blk)
+	lower_seal_block(lower, slow_blk)
+
+	// Fast path: 64-bit hardware div.
+	lower.current_block = fast_blk
+	fq_lo := lower_binary(lower, .Divide, .Integer_64, n_lo, d_lo, 0)
+	fr_lo := lower_binary(lower, .Remainder, .Integer_64, n_lo, d_lo, 0)
+	lower_emit_jump(lower, join_blk)
+
+	// Slow path: 128-iteration branchless restoring binary long division.
+	lower.current_block = slow_blk
+	loop_hdr := lower_block_new(lower)
+	loop_exit := lower_block_new(lower)
+	lower_emit_jump(lower, loop_hdr)
+
+	lower.current_block = loop_hdr
+	// Pre-create 7 loop phis (populated once back-edge is wired):
+	// i (128..1), cur_n_lo, cur_n_hi, cur_q_lo, cur_q_hi, cur_r_lo, cur_r_hi.
+	phi_i := lower_phi_new(lower, .Integer_64, loop_hdr)
+	phi_n_lo := lower_phi_new(lower, .Integer_64, loop_hdr)
+	phi_n_hi := lower_phi_new(lower, .Integer_64, loop_hdr)
+	phi_q_lo := lower_phi_new(lower, .Integer_64, loop_hdr)
+	phi_q_hi := lower_phi_new(lower, .Integer_64, loop_hdr)
+	phi_r_lo := lower_phi_new(lower, .Integer_64, loop_hdr)
+	phi_r_hi := lower_phi_new(lower, .Integer_64, loop_hdr)
+
+	c63 := ir_constant_new(fn, .Integer_64, 63)
+	top_bit := lower_binary(lower, .Shift_Right, .Integer_64, phi_n_hi, c63, FLAG_SHIFT_IN_RANGE, 64)
+	n_lo_top := lower_binary(lower, .Shift_Right, .Integer_64, phi_n_lo, c63, FLAG_SHIFT_IN_RANGE, 64)
+	nxt_n_hi := lower_binary(lower, .Bit_Or, .Integer_64, lower_binary(lower, .Shift_Left, .Integer_64, phi_n_hi, one, FLAG_SHIFT_IN_RANGE, 64), n_lo_top)
+	nxt_n_lo := lower_binary(lower, .Shift_Left, .Integer_64, phi_n_lo, one, FLAG_SHIFT_IN_RANGE, 64)
+
+	r_lo_top := lower_binary(lower, .Shift_Right, .Integer_64, phi_r_lo, c63, FLAG_SHIFT_IN_RANGE, 64)
+	sh_r_hi := lower_binary(lower, .Bit_Or, .Integer_64, lower_binary(lower, .Shift_Left, .Integer_64, phi_r_hi, one, FLAG_SHIFT_IN_RANGE, 64), r_lo_top)
+	sh_r_lo := lower_binary(lower, .Bit_Or, .Integer_64, lower_binary(lower, .Shift_Left, .Integer_64, phi_r_lo, one, FLAG_SHIFT_IN_RANGE, 64), top_bit)
+
+	q_lo_top := lower_binary(lower, .Shift_Right, .Integer_64, phi_q_lo, c63, FLAG_SHIFT_IN_RANGE, 64)
+	sh_q_hi := lower_binary(lower, .Bit_Or, .Integer_64, lower_binary(lower, .Shift_Left, .Integer_64, phi_q_hi, one, FLAG_SHIFT_IN_RANGE, 64), q_lo_top)
+	sh_q_lo := lower_binary(lower, .Shift_Left, .Integer_64, phi_q_lo, one, FLAG_SHIFT_IN_RANGE, 64)
+
+	// ge = (sh_r_hi > d_hi) || (sh_r_hi == d_hi && sh_r_lo >= d_lo)
+	hi_gt := lower_binary(lower, .Greater, .Unsigned_8, sh_r_hi, d_hi, 0)
+	hi_eq := lower_binary(lower, .Equal, .Unsigned_8, sh_r_hi, d_hi, 0)
+	lo_ge := lower_binary(lower, .Greater_Equal, .Unsigned_8, sh_r_lo, d_lo, 0)
+	ge := lower_binary(lower, .Bit_Or, .Unsigned_8, hi_gt, lower_binary(lower, .Bit_And, .Unsigned_8, hi_eq, lo_ge))
+
+	sub_lo, sub_hi := lower_i128_sub(lower, sh_r_lo, sh_r_hi, d_lo, d_hi)
+	nxt_r_lo := lower_emit(lower, .Select, .Integer_64)
+	fn.operand_a[nxt_r_lo] = ge; fn.operand_b[nxt_r_lo] = sub_lo; fn.operand_c[nxt_r_lo] = sh_r_lo
+	nxt_r_hi := lower_emit(lower, .Select, .Integer_64)
+	fn.operand_a[nxt_r_hi] = ge; fn.operand_b[nxt_r_hi] = sub_hi; fn.operand_c[nxt_r_hi] = sh_r_hi
+	q_or1 := lower_binary(lower, .Bit_Or, .Integer_64, sh_q_lo, one)
+	nxt_q_lo := lower_emit(lower, .Select, .Integer_64)
+	fn.operand_a[nxt_q_lo] = ge; fn.operand_b[nxt_q_lo] = q_or1; fn.operand_c[nxt_q_lo] = sh_q_lo
+	nxt_q_hi := sh_q_hi
+
+	nxt_i := lower_binary(lower, .Subtract, .Integer_64, phi_i, one)
+	more := lower_binary(lower, .Not_Equal, .Unsigned_8, nxt_i, zero)
+	lower_emit_branch(lower, more, loop_hdr, loop_exit)
+
+	// Wire loop header phi operands (predecessors are [slow_blk, loop_hdr]).
+	c128 := ir_constant_new(fn, .Integer_64, 128)
+	lower_wire_phi2(fn, phi_i, c128, nxt_i)
+	lower_wire_phi2(fn, phi_n_lo, n_lo, nxt_n_lo)
+	lower_wire_phi2(fn, phi_n_hi, n_hi, nxt_n_hi)
+	lower_wire_phi2(fn, phi_q_lo, zero, nxt_q_lo)
+	lower_wire_phi2(fn, phi_q_hi, zero, nxt_q_hi)
+	lower_wire_phi2(fn, phi_r_lo, zero, nxt_r_lo)
+	lower_wire_phi2(fn, phi_r_hi, zero, nxt_r_hi)
+	lower_seal_block(lower, loop_hdr)
+	lower_seal_block(lower, loop_exit)
+
+	lower.current_block = loop_exit
+	lower_emit_jump(lower, join_blk)
+
+	lower_seal_block(lower, join_blk)
+	lower.current_block = join_blk
+	preds := &fn.block_predecessors[join_blk]
+	if preds.count != 2 { lower.failed = true; return NO_VALUE, NO_VALUE, NO_VALUE, NO_VALUE }
+	fast_first := preds.items[0] == fast_blk
+
+	q_lo = lower_phi_new(lower, .Integer_64, join_blk)
+	q_hi = lower_phi_new(lower, .Integer_64, join_blk)
+	r_lo = lower_phi_new(lower, .Integer_64, join_blk)
+	r_hi = lower_phi_new(lower, .Integer_64, join_blk)
+	if fast_first {
+		lower_wire_phi2(fn, q_lo, fq_lo, nxt_q_lo)
+		lower_wire_phi2(fn, q_hi, zero, nxt_q_hi)
+		lower_wire_phi2(fn, r_lo, fr_lo, nxt_r_lo)
+		lower_wire_phi2(fn, r_hi, zero, nxt_r_hi)
+	} else {
+		lower_wire_phi2(fn, q_lo, nxt_q_lo, fq_lo)
+		lower_wire_phi2(fn, q_hi, nxt_q_hi, zero)
+		lower_wire_phi2(fn, r_lo, nxt_r_lo, fr_lo)
+		lower_wire_phi2(fn, r_hi, nxt_r_hi, zero)
+	}
+	return q_lo, q_hi, r_lo, r_hi
+}
+
+lower_i128_divmod :: proc(lower: ^Lowerer, a_lo: u32, a_hi: u32, b_lo: u32, b_hi: u32, signed: bool, want_rem: bool) -> (lo: u32, hi: u32) #no_bounds_check {
+	if !signed {
+		q_lo, q_hi, r_lo, r_hi := lower_i128_u_divmod(lower, a_lo, a_hi, b_lo, b_hi)
+		if want_rem do return r_lo, r_hi
+		return q_lo, q_hi
+	}
+	fn := lower.function
+	zero := ir_constant_new(fn, .Integer_64, 0)
+	neg_a := lower_binary(lower, .Less, .Unsigned_8, a_hi, zero, FLAG_SIGNED)
+	neg_b := lower_binary(lower, .Less, .Unsigned_8, b_hi, zero, FLAG_SIGNED)
+	na_lo, na_hi := lower_i128_sub(lower, zero, zero, a_lo, a_hi)
+	nb_lo, nb_hi := lower_i128_sub(lower, zero, zero, b_lo, b_hi)
+
+	ua_lo := lower_emit(lower, .Select, .Integer_64)
+	fn.operand_a[ua_lo] = neg_a; fn.operand_b[ua_lo] = na_lo; fn.operand_c[ua_lo] = a_lo
+	ua_hi := lower_emit(lower, .Select, .Integer_64)
+	fn.operand_a[ua_hi] = neg_a; fn.operand_b[ua_hi] = na_hi; fn.operand_c[ua_hi] = a_hi
+	ub_lo := lower_emit(lower, .Select, .Integer_64)
+	fn.operand_a[ub_lo] = neg_b; fn.operand_b[ub_lo] = nb_lo; fn.operand_c[ub_lo] = b_lo
+	ub_hi := lower_emit(lower, .Select, .Integer_64)
+	fn.operand_a[ub_hi] = neg_b; fn.operand_b[ub_hi] = nb_hi; fn.operand_c[ub_hi] = b_hi
+
+	q_lo, q_hi, r_lo, r_hi := lower_i128_u_divmod(lower, ua_lo, ua_hi, ub_lo, ub_hi)
+	if lower.failed do return NO_VALUE, NO_VALUE
+
+	res_lo := r_lo if want_rem else q_lo
+	res_hi := r_hi if want_rem else q_hi
+	flip := neg_a if want_rem else lower_binary(lower, .Not_Equal, .Unsigned_8, neg_a, neg_b)
+	nres_lo, nres_hi := lower_i128_sub(lower, zero, zero, res_lo, res_hi)
+	out_lo := lower_emit(lower, .Select, .Integer_64)
+	fn.operand_a[out_lo] = flip; fn.operand_b[out_lo] = nres_lo; fn.operand_c[out_lo] = res_lo
+	out_hi := lower_emit(lower, .Select, .Integer_64)
+	fn.operand_a[out_hi] = flip; fn.operand_b[out_hi] = nres_hi; fn.operand_c[out_hi] = res_hi
+	return out_lo, out_hi
+}
+
+lower_i128_shift_var :: proc(lower: ^Lowerer, a_lo: u32, a_hi: u32, sh_in: u32, is_right: bool, signed: bool) -> (lo: u32, hi: u32) #no_bounds_check {
+	fn := lower.function
+	zero := ir_constant_new(fn, .Integer_64, 0)
+	c64 := ir_constant_new(fn, .Integer_64, 64)
+	c128 := ir_constant_new(fn, .Integer_64, 128)
+	lt64 := lower_binary(lower, .Less, .Unsigned_8, sh_in, c64, 0)
+	lt128 := lower_binary(lower, .Less, .Unsigned_8, sh_in, c128, 0)
+	inv := lower_binary(lower, .Subtract, .Integer_64, c64, sh_in)
+	k := lower_binary(lower, .Subtract, .Integer_64, sh_in, c64)
+	sflag := FLAG_SIGNED if signed else u8(0)
+	if is_right {
+		sign_fill := zero
+		if signed {
+			c63 := ir_constant_new(fn, .Integer_64, 63)
+			sign_fill = lower_binary(lower, .Shift_Right, .Integer_64, a_hi, c63, FLAG_SIGNED | FLAG_SHIFT_IN_RANGE, 64)
+		}
+		// 0 <= sh < 64: lo = (a_lo >> sh) | (a_hi << (64 - sh)), hi = a_hi >> sh
+		lo_small := lower_binary(lower, .Bit_Or, .Integer_64,
+			lower_binary(lower, .Shift_Right, .Integer_64, a_lo, sh_in, 0, 64),
+			lower_binary(lower, .Shift_Left, .Integer_64, a_hi, inv, 0, 64))
+		hi_small := lower_binary(lower, .Shift_Right, .Integer_64, a_hi, sh_in, sflag, 64)
+		// 64 <= sh < 128: lo = a_hi >> (sh - 64), hi = sign_fill
+		lo_mid := lower_binary(lower, .Shift_Right, .Integer_64, a_hi, k, sflag, 64)
+		lo_ge64 := lower_emit(lower, .Select, .Integer_64)
+		fn.operand_a[lo_ge64] = lt128; fn.operand_b[lo_ge64] = lo_mid; fn.operand_c[lo_ge64] = sign_fill
+		out_lo := lower_emit(lower, .Select, .Integer_64)
+		fn.operand_a[out_lo] = lt64; fn.operand_b[out_lo] = lo_small; fn.operand_c[out_lo] = lo_ge64
+		out_hi := lower_emit(lower, .Select, .Integer_64)
+		fn.operand_a[out_hi] = lt64; fn.operand_b[out_hi] = hi_small; fn.operand_c[out_hi] = sign_fill
+		return out_lo, out_hi
+	}
+	// Left shift:
+	// 0 <= sh < 64: lo = a_lo << sh, hi = (a_hi << sh) | (a_lo >> (64 - sh))
+	lo_small := lower_binary(lower, .Shift_Left, .Integer_64, a_lo, sh_in, 0, 64)
+	hi_small := lower_binary(lower, .Bit_Or, .Integer_64,
+		lower_binary(lower, .Shift_Left, .Integer_64, a_hi, sh_in, 0, 64),
+		lower_binary(lower, .Shift_Right, .Integer_64, a_lo, inv, 0, 64))
+	// 64 <= sh < 128: lo = 0, hi = a_lo << (sh - 64)
+	hi_mid := lower_binary(lower, .Shift_Left, .Integer_64, a_lo, k, 0, 64)
+	hi_ge64 := lower_emit(lower, .Select, .Integer_64)
+	fn.operand_a[hi_ge64] = lt128; fn.operand_b[hi_ge64] = hi_mid; fn.operand_c[hi_ge64] = zero
+	out_lo := lower_emit(lower, .Select, .Integer_64)
+	fn.operand_a[out_lo] = lt64; fn.operand_b[out_lo] = lo_small; fn.operand_c[out_lo] = zero
+	out_hi := lower_emit(lower, .Select, .Integer_64)
+	fn.operand_a[out_hi] = lt64; fn.operand_b[out_hi] = hi_small; fn.operand_c[out_hi] = hi_ge64
+	return out_lo, out_hi
+}
+
 lower_expr_i128 :: proc(lower: ^Lowerer, node: u32, target_tid: u32) -> (lo: u32, hi: u32) #no_bounds_check {
 	if lower.failed || node == parser.NO_NODE {
 		lower.failed = true
@@ -999,9 +1253,22 @@ lower_expr_i128 :: proc(lower: ^Lowerer, node: u32, target_tid: u32) -> (lo: u32
 				sv := lower_expr_scalar(lower, n.b)
 				return lower_i128_widen_scalar(lower, sv, src_t)
 			}
+			lower.failed = true
+			return NO_VALUE, NO_VALUE
 		}
-		lower.failed = true
-		return NO_VALUE, NO_VALUE
+		// Direct or indirect call returning u128/i128 into a temporary 16-byte slot.
+		slot := ir_value_new(lower.function, .Slot, .Integer_64, NO_VALUE)
+		lower.function.operand_a[slot] = 16
+		lower.function.operand_b[slot] = 16
+		if call_sym > 0 && call_sym < p.symbol_count {
+			_ = lower_direct_call_into(lower, node, call_sym, slot)
+		} else if call_sym == 0 {
+			_ = lower_indirect_call_into(lower, node, slot)
+		} else {
+			lower.failed = true
+		}
+		if lower.failed do return NO_VALUE, NO_VALUE
+		return lower_load(lower, slot, .Integer_64, 0), lower_load(lower, slot, .Integer_64, 8)
 
 	case .Expr_Unary:
 		tk := f.ast.tokens[n.token].kind
@@ -1030,13 +1297,28 @@ lower_expr_i128 :: proc(lower: ^Lowerer, node: u32, target_tid: u32) -> (lo: u32
 		if tk == .Shift_Left || tk == .Shift_Right {
 			a_lo, a_hi := lower_expr_i128(lower, n.a, target_tid)
 			if lower.failed do return NO_VALUE, NO_VALUE
+			signed := checker.type_is_signed(p, target_tid)
 			sh_v, sh_ok := checker.eval_const_int(p, lower.file_index, n.b)
-			if !sh_ok || sh_v < 0 || sh_v >= 128 {
-				lower.failed = true
-				return NO_VALUE, NO_VALUE
+			if !sh_ok {
+				sh_tid := f.node_types[n.b]
+				if !type_is_scalar(p, sh_tid) {
+					lower.failed = true
+					return NO_VALUE, NO_VALUE
+				}
+				sv := lower_expr_scalar(lower, n.b)
+				sv64 := lower_convert(lower, sv, sh_tid, checker.TYPE_U64)
+				if lower.failed do return NO_VALUE, NO_VALUE
+				return lower_i128_shift_var(lower, a_lo, a_hi, sv64, tk == .Shift_Right, signed)
+			}
+			if sh_v < 0 || sh_v >= 128 {
+				if tk == .Shift_Right && signed {
+					c63 := ir_constant_new(lower.function, .Integer_64, 63)
+					sf := lower_binary(lower, .Shift_Right, .Integer_64, a_hi, c63, FLAG_SIGNED | FLAG_SHIFT_IN_RANGE, 64)
+					return sf, sf
+				}
+				return zero, zero
 			}
 			if sh_v == 0 do return a_lo, a_hi
-			signed := checker.type_is_signed(p, target_tid)
 			sflag := (FLAG_SIGNED | FLAG_SHIFT_IN_RANGE) if signed else FLAG_SHIFT_IN_RANGE
 			if tk == .Shift_Right {
 				if sh_v == 64 {
@@ -1081,6 +1363,8 @@ lower_expr_i128 :: proc(lower: ^Lowerer, node: u32, target_tid: u32) -> (lo: u32
 		case .Plus:      return lower_i128_add(lower, a_lo, a_hi, b_lo, b_hi)
 		case .Minus:     return lower_i128_sub(lower, a_lo, a_hi, b_lo, b_hi)
 		case .Star:      return lower_i128_mul(lower, a_lo, a_hi, b_lo, b_hi)
+		case .Slash:     return lower_i128_divmod(lower, a_lo, a_hi, b_lo, b_hi, checker.type_is_signed(p, target_tid), false)
+		case .Percent:   return lower_i128_divmod(lower, a_lo, a_hi, b_lo, b_hi, checker.type_is_signed(p, target_tid), true)
 		case .Ampersand: return lower_binary(lower, .Bit_And, .Integer_64, a_lo, b_lo), lower_binary(lower, .Bit_And, .Integer_64, a_hi, b_hi)
 		case .Pipe:      return lower_binary(lower, .Bit_Or, .Integer_64, a_lo, b_lo), lower_binary(lower, .Bit_Or, .Integer_64, a_hi, b_hi)
 		case .Tilde:     return lower_binary(lower, .Bit_Xor, .Integer_64, a_lo, b_lo), lower_binary(lower, .Bit_Xor, .Integer_64, a_hi, b_hi)
@@ -1553,13 +1837,17 @@ lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: u32, target_type: 
 		return
 	}
 
-	// Direct call returning an aggregate directly into `dst_addr`.
+	// Direct or indirect call returning an aggregate directly into `dst_addr`.
 	// Never fall back to `f.node_symbols[n.a]`: for indirect calls through a struct field
 	// (`obj.fn(...)`), `f.node_symbols[n.a]` holds a struct field index, not a procedure symbol.
 	if n.kind == .Expr_Call {
 		call_sym := f.node_symbols[node]
 		if call_sym > 0 && call_sym < p.symbol_count {
 			_ = lower_direct_call_into(lower, node, call_sym, dst_addr)
+			return
+		}
+		if call_sym == 0 {
+			_ = lower_indirect_call_into(lower, node, dst_addr)
 			return
 		}
 	}
@@ -2039,6 +2327,90 @@ lower_direct_call_into :: proc(lower: ^Lowerer, node: u32, callee_sym: u32, dst_
 
 lower_direct_call :: proc(lower: ^Lowerer, node: u32, callee_sym: u32) -> u32 #no_bounds_check {
 	return lower_direct_call_into(lower, node, callee_sym, NO_VALUE)
+}
+
+lower_indirect_call_into :: proc(lower: ^Lowerer, node: u32, dst_addr: u32) -> u32 #no_bounds_check {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	n := f.ast.nodes[node]
+	if n.a == parser.NO_NODE do return lower_fail(lower)
+	callee_tid := checker.type_unwrap_distinct(p, f.node_types[n.a])
+	if callee_tid == checker.TYPE_INVALID || callee_tid >= p.type_count do return lower_fail(lower)
+	cpt := &p.types[callee_tid]
+	if cpt.kind != .Proc || cpt.is_c_vararg do return lower_fail(lower)
+	callee_needs_sret := cpt.return_count > 1 || (cpt.return_type != checker.TYPE_VOID && !type_is_scalar(p, cpt.return_type))
+	if callee_needs_sret {
+		if !type_is_supported(p, cpt.return_type) do return lower_fail(lower)
+	} else if dst_addr != NO_VALUE {
+		return lower_fail(lower)
+	}
+	callee_abi := checker.abi_get_descriptor(p, cpt.abi_id)
+	if callee_abi.return_kind != .Return do return lower_fail(lower)
+
+	// Collect positional arguments (reject named/default/variadic arguments cleanly).
+	arg_nodes: [16]u32
+	arg_count := u32(0)
+	cur := n.b
+	for cur != parser.NO_NODE {
+		an := f.ast.nodes[cur]
+		if an.kind == .Field_Init do return lower_fail(lower)
+		if arg_count >= 16 do return lower_fail(lower)
+		arg_nodes[arg_count] = cur
+		arg_count += 1
+		cur = an.next
+	}
+	if arg_count != cpt.field_count do return lower_fail(lower)
+
+	// Evaluate callee procedure pointer before arguments (matches AST codegen evaluation order).
+	fn_ptr := lower_expr_scalar(lower, n.a)
+	if lower.failed do return NO_VALUE
+
+	arg_vals: [16]u32
+	for i in u32(0) ..< arg_count {
+		pf := &p.fields[cpt.first_field + i]
+		if pf.is_variadic || pf.is_c_vararg || pf.is_caller_location do return lower_fail(lower)
+		if !type_is_supported(p, pf.type_id) do return lower_fail(lower)
+		if type_is_scalar(p, pf.type_id) {
+			v := lower_expr_scalar(lower, arg_nodes[i])
+			v = lower_convert(lower, v, f.node_types[arg_nodes[i]], pf.type_id)
+			arg_vals[i] = v
+		} else {
+			pt_info := &p.types[checker.type_unwrap_distinct(p, pf.type_id)]
+			slot := ir_value_new(lower.function, .Slot, .Integer_64, NO_VALUE)
+			lower.function.operand_a[slot] = pt_info.size
+			lower.function.operand_b[slot] = pt_info.align if pt_info.align > 0 else 8
+			lower_expr_into(lower, arg_nodes[i], slot, pf.type_id)
+			arg_vals[i] = slot
+		}
+		if lower.failed do return NO_VALUE
+	}
+
+	ret_ir := Ir_Type.Void
+	sret_dst := dst_addr
+	if callee_needs_sret {
+		if sret_dst == NO_VALUE {
+			rt_info := &p.types[checker.type_unwrap_distinct(p, cpt.return_type)]
+			sret_dst = ir_value_new(lower.function, .Slot, .Integer_64, NO_VALUE)
+			lower.function.operand_a[sret_dst] = rt_info.size
+			lower.function.operand_b[sret_dst] = rt_info.align if rt_info.align > 0 else 8
+		}
+	} else if cpt.return_type != checker.TYPE_VOID {
+		ok: bool
+		ret_ir, ok = ir_type_from_checker(p, cpt.return_type)
+		if !ok do return lower_fail(lower)
+	}
+	list_at := ir_list_add(lower.function, arg_count + 1)
+	lower.function.extra.items[list_at + 1] = fn_ptr
+	for i in u32(0) ..< arg_count {
+		lower.function.extra.items[list_at + 2 + i] = arg_vals[i]
+	}
+	call_v := lower_emit(lower, .Call, ret_ir)
+	lower.function.flags[call_v] = FLAG_CALL_INDIRECT
+	lower.function.operand_a[call_v] = 0
+	lower.function.operand_b[call_v] = sret_dst
+	lower.function.operand_c[call_v] = list_at
+	lower.function.constants[call_v] = i64(callee_tid)
+	return call_v
 }
 
 lower_eval_const_int :: proc(lower: ^Lowerer, node: u32, expected_tid: u32 = checker.TYPE_INVALID) -> (val: i64, ok: bool) #no_bounds_check {
@@ -2834,7 +3206,10 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> u32 #no_bounds_check {
 		}
 		// Never fall back to `f.node_symbols[n.a]`: indirect calls through struct fields
 		// have `call_sym == 0` while `f.node_symbols[n.a]` is the struct field index.
-		if call_sym == 0 || call_sym >= p.symbol_count do return lower_fail(lower)
+		if call_sym == 0 {
+			return lower_indirect_call_into(lower, node, NO_VALUE)
+		}
+		if call_sym >= p.symbol_count do return lower_fail(lower)
 		return lower_direct_call(lower, node, call_sym)
 
 	case:
@@ -3241,6 +3616,22 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 				cur_lo = lower_load(lower, mem_addr, .Integer_64, 0)
 				cur_hi = lower_load(lower, mem_addr, .Integer_64, 8)
 			}
+			if tk == .Shift_Left_Assign || tk == .Shift_Right_Assign {
+				sh_tid := f.node_types[rhs]
+				if !type_is_scalar(p, sh_tid) { lower.failed = true; return }
+				sv := lower_expr_scalar(lower, rhs)
+				sv64 := lower_convert(lower, sv, sh_tid, checker.TYPE_U64)
+				if lower.failed do return
+				n_lo, n_hi := lower_i128_shift_var(lower, cur_lo, cur_hi, sv64, tk == .Shift_Right_Assign, checker.type_is_signed(p, lhs_tid))
+				if is_ssa_128 {
+					lower_write_variable(lower, rel, lower.current_block, n_lo)
+					lower_write_variable(lower, lower.local_hi_idx[rel], lower.current_block, n_hi)
+				} else {
+					lower_store(lower, mem_addr, n_lo, 0)
+					lower_store(lower, mem_addr, n_hi, 8)
+				}
+				return
+			}
 			r_lo, r_hi := lower_expr_i128(lower, rhs, lhs_tid)
 			if lower.failed do return
 			n_lo, n_hi := NO_VALUE, NO_VALUE
@@ -3248,6 +3639,8 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 			case .Plus_Assign:      n_lo, n_hi = lower_i128_add(lower, cur_lo, cur_hi, r_lo, r_hi)
 			case .Minus_Assign:     n_lo, n_hi = lower_i128_sub(lower, cur_lo, cur_hi, r_lo, r_hi)
 			case .Star_Assign:      n_lo, n_hi = lower_i128_mul(lower, cur_lo, cur_hi, r_lo, r_hi)
+			case .Slash_Assign:     n_lo, n_hi = lower_i128_divmod(lower, cur_lo, cur_hi, r_lo, r_hi, checker.type_is_signed(p, lhs_tid), false)
+			case .Percent_Assign:   n_lo, n_hi = lower_i128_divmod(lower, cur_lo, cur_hi, r_lo, r_hi, checker.type_is_signed(p, lhs_tid), true)
 			case .Ampersand_Assign: n_lo, n_hi = lower_binary(lower, .Bit_And, .Integer_64, cur_lo, r_lo), lower_binary(lower, .Bit_And, .Integer_64, cur_hi, r_hi)
 			case .Pipe_Assign:      n_lo, n_hi = lower_binary(lower, .Bit_Or, .Integer_64, cur_lo, r_lo), lower_binary(lower, .Bit_Or, .Integer_64, cur_hi, r_hi)
 			case .Tilde_Assign:     n_lo, n_hi = lower_binary(lower, .Bit_Xor, .Integer_64, cur_lo, r_lo), lower_binary(lower, .Bit_Xor, .Integer_64, cur_hi, r_hi)

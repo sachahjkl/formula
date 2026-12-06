@@ -12,6 +12,25 @@
 
 SSA_ARENA_SIZE :: 16 * 1024 * 1024
 
+Ssa_Sysv_Param_Kind :: enum u8 {
+	Int_Reg   = 0,
+	Flt_Reg   = 1,
+	Stack_Val = 2,
+	Agg_Reg   = 3,
+	Agg_Stack = 4,
+	Agg_Empty = 5,
+}
+
+Ssa_Sysv_Param_Loc :: struct {
+	kind:      Ssa_Sysv_Param_Kind,
+	slot:      u32,
+	eb_count:  u8,
+	eb_is_sse: [2]bool,
+	eb_slot:   [2]u32,
+	eb_size:   [2]u8,
+	agg_home:  i32,
+}
+
 Ssa_Emitter :: struct {
 	cg:               ^Codegen,
 	function:         ^ir.Ir_Function,
@@ -19,7 +38,12 @@ Ssa_Emitter :: struct {
 	proc_abi:         Abi_Descriptor,
 	is_win64:         bool,
 	is_stack_block:   bool,
+	is_sysv:          bool,
+	sysv_fast_params: bool,
 	uses_sret:        bool,
+	sysv_ret_in_regs: bool,
+	sysv_ret_buf_off: i32,
+	sysv_params:      [64]Ssa_Sysv_Param_Loc,
 	// Offsets into `cg.code` for every block and forward branch patches.
 	block_offsets:    []u32,
 	block_emitted:    []bool,
@@ -39,7 +63,7 @@ Ssa_Emitter :: struct {
 	jtab_patch_cap:   u32,
 	// Value use counts (for fused compare+branch)
 	use_counts:       []u32,
-	// Parameter spill home base offset from RBP (for SysV/Win64 register params)
+	// Parameter spill home base offset from RBP (for Win64 register params)
 	param_home_base:  i32,
 }
 
@@ -690,45 +714,278 @@ ssa_emit_compare_flags :: proc(em: ^Ssa_Emitter, cmp_v: u32) -> (cc: u8, is_flt_
 }
 
 // ============================================================================
-// Direct Call Emission (Stack_Block, SysV, and Win64)
+// Direct & Indirect Call Emission (Stack_Block, SysV_Eightbyte, and Win64)
 // ============================================================================
+
+ssa_plan_sysv_params :: proc(p: ^checker.Program, abi: ^Abi_Descriptor, proc_type: u32, uses_sret: bool, locs: ^[64]Ssa_Sysv_Param_Loc) -> (int_used: u32, flt_used: u32, stack_words: u32, agg_reg_count: u32) #no_bounds_check {
+	pt := &p.types[proc_type]
+	max_int := u32(abi.integer_argument_count)
+	max_flt := u32(abi.float_argument_count)
+	int_idx := u32(1) if uses_sret else u32(0)
+	flt_idx := u32(0)
+	stack_idx := u32(0)
+	agg_regs := u32(0)
+	for i in u32(0) ..< pt.field_count {
+		if i >= 64 do break
+		pf := &p.fields[pt.first_field + i]
+		if is_scalar_type(p, pf.type_id) && checker.type_is_float(p, pf.type_id) {
+			if flt_idx < max_flt {
+				locs[i] = Ssa_Sysv_Param_Loc{kind = .Flt_Reg, slot = flt_idx}
+				flt_idx += 1
+			} else {
+				locs[i] = Ssa_Sysv_Param_Loc{kind = .Stack_Val, slot = stack_idx}
+				stack_idx += 1
+			}
+		} else if is_scalar_type(p, pf.type_id) {
+			if int_idx < max_int {
+				locs[i] = Ssa_Sysv_Param_Loc{kind = .Int_Reg, slot = int_idx}
+				int_idx += 1
+			} else {
+				locs[i] = Ssa_Sysv_Param_Loc{kind = .Stack_Val, slot = stack_idx}
+				stack_idx += 1
+			}
+		} else {
+			info := sysv_classify_type(p, pf.type_id)
+			if info.count == 0 {
+				locs[i] = Ssa_Sysv_Param_Loc{kind = .Agg_Empty}
+			} else if sysv_aggregate_fits_in_registers(info, int_idx, max_int, flt_idx, max_flt) {
+				loc := Ssa_Sysv_Param_Loc{
+					kind     = .Agg_Reg,
+					slot     = agg_regs,
+					eb_count = info.count,
+				}
+				agg_regs += 1
+				for eb in u8(0) ..< info.count {
+					loc.eb_size[eb] = info.sizes[eb]
+					if info.classes[eb] == .Sse {
+						loc.eb_is_sse[eb] = true
+						loc.eb_slot[eb] = flt_idx
+						flt_idx += 1
+					} else {
+						loc.eb_is_sse[eb] = false
+						loc.eb_slot[eb] = int_idx
+						int_idx += 1
+					}
+				}
+				locs[i] = loc
+			} else {
+				type_align := p.types[pf.type_id].align
+				if type_align >= 16 && (stack_idx & 1) != 0 do stack_idx += 1
+				locs[i] = Ssa_Sysv_Param_Loc{kind = .Agg_Stack, slot = stack_idx}
+				slot_count := (type_size_safe(p, pf.type_id) + 7) / 8
+				if slot_count == 0 do slot_count = 1
+				stack_idx += slot_count
+			}
+		}
+	}
+	return int_idx, flt_idx, stack_idx, agg_regs
+}
+
+// Emits a single parallel move where either `src` is `.Reg` or `dst` is `.Reg` (never touches `REG_RAX` for GPRs).
+ssa_emit_reg_move :: proc(em: ^Ssa_Emitter, mv: Phi_Move) #no_bounds_check {
+	if phi_loc_equal(mv.dst, mv.src) do return
+	if mv.is_xmm {
+		if mv.dst.kind == .Reg {
+			if mv.src.kind == .Reg {
+				emit_movaps_rr(&em.cg.code, mv.dst.reg, mv.src.reg)
+			} else if mv.src.kind == .Slot {
+				emit_movsf_load(&em.cg.code, mv.dst.reg, REG_RBP, mv.src.slot, mv.ir_t == .Float_64)
+			} else {
+				ssa_materialize_xmm(em, mv.src.value, mv.dst.reg)
+			}
+		} else {
+			// `src` is `.Reg` (callee prologue spill).
+			emit_movsf_store(&em.cg.code, REG_RBP, mv.dst.slot, mv.src.reg, mv.ir_t == .Float_64)
+		}
+		return
+	}
+	if mv.dst.kind == .Reg {
+		if mv.src.kind == .Reg {
+			emit_mov_rr(&em.cg.code, mv.dst.reg, mv.src.reg)
+		} else if mv.src.kind == .Slot {
+			emit_load_mem(&em.cg.code, mv.dst.reg, REG_RBP, mv.src.slot, 8, false)
+		} else {
+			ssa_materialize_gpr(em, mv.src.value, mv.dst.reg)
+		}
+	} else {
+		// `src` is `.Reg` (callee prologue spill).
+		emit_store_mem(&em.cg.code, REG_RBP, mv.dst.slot, mv.src.reg, 8)
+	}
+}
+
+// Resolves parallel register moves (XMM first so float constants can freely use `RAX`, then GPR using `RAX` as cycle breaker).
+ssa_emit_parallel_reg_moves :: proc(em: ^Ssa_Emitter, moves: []Phi_Move, move_count: u32) #no_bounds_check {
+	if move_count == 0 do return
+	for pass in 0 ..< 2 {
+		want_xmm := pass == 0
+		remaining := u32(0)
+		for i in u32(0) ..< move_count {
+			if moves[i].is_xmm == want_xmm && !moves[i].done do remaining += 1
+		}
+		for remaining > 0 {
+			progressed := false
+			for i in u32(0) ..< move_count {
+				if moves[i].is_xmm != want_xmm || moves[i].done do continue
+				blocked := false
+				for j in u32(0) ..< move_count {
+					if i == j || moves[j].is_xmm != want_xmm || moves[j].done do continue
+					if phi_loc_equal(moves[i].dst, moves[j].src) {
+						blocked = true
+						break
+					}
+				}
+				if !blocked {
+					ssa_emit_reg_move(em, moves[i])
+					moves[i].done = true
+					remaining -= 1
+					progressed = true
+					break
+				}
+			}
+			if !progressed {
+				// Pick a guaranteed-free scratch register to break one cycle.
+				tmp_reg := REG_RAX
+				if want_xmm {
+					used_mask := u32(0)
+					for j in u32(0) ..< move_count {
+						if moves[j].is_xmm && !moves[j].done {
+							if moves[j].src.kind == .Reg do used_mask |= u32(1) << moves[j].src.reg
+							if moves[j].dst.kind == .Reg do used_mask |= u32(1) << moves[j].dst.reg
+						}
+					}
+					for cand in u8(0) ..< 16 {
+						if (used_mask & (u32(1) << cand)) == 0 {
+							tmp_reg = cand
+							break
+						}
+					}
+				}
+				for i in u32(0) ..< move_count {
+					if moves[i].is_xmm != want_xmm || moves[i].done do continue
+					tmp_loc := Phi_Loc{kind = .Reg, reg = tmp_reg}
+					save_mv := Phi_Move{dst = tmp_loc, src = moves[i].dst, ir_t = moves[i].ir_t, is_xmm = want_xmm}
+					ssa_emit_reg_move(em, save_mv)
+					old_dst := moves[i].dst
+					for j in u32(0) ..< move_count {
+						if moves[j].is_xmm == want_xmm && !moves[j].done && phi_loc_equal(moves[j].src, old_dst) {
+							moves[j].src = tmp_loc
+						}
+					}
+					break
+				}
+			}
+		}
+	}
+}
+
+// Loads `eb_sz` (1..8) bytes from `[src_base + disp]` zero-extended into `dst` (requires `dst != src_base`, `scratch != src_base`, `dst != scratch`).
+ssa_load_eightbyte_to_gpr :: proc(buf: ^Byte_Buffer, dst: u8, src_base: u8, disp: i32, eb_sz: u32, scratch: u8) {
+	switch eb_sz {
+	case 8: emit_load_mem(buf, dst, src_base, disp, 8, false)
+	case 4: emit_load_mem(buf, dst, src_base, disp, 4, false)
+	case 2: emit_load_mem(buf, dst, src_base, disp, 2, false)
+	case 1: emit_load_mem(buf, dst, src_base, disp, 1, false)
+	case 3:
+		emit_load_mem(buf, dst, src_base, disp, 2, false)
+		emit_load_mem(buf, scratch, src_base, disp + 2, 1, false)
+		emit_shift_imm8(buf, 4, scratch, 16)
+		emit_alu_rr(buf, 0x09, dst, scratch)
+	case 5:
+		emit_load_mem(buf, dst, src_base, disp, 4, false)
+		emit_load_mem(buf, scratch, src_base, disp + 4, 1, false)
+		emit_shift_imm8(buf, 4, scratch, 32)
+		emit_alu_rr(buf, 0x09, dst, scratch)
+	case 6:
+		emit_load_mem(buf, dst, src_base, disp, 4, false)
+		emit_load_mem(buf, scratch, src_base, disp + 4, 2, false)
+		emit_shift_imm8(buf, 4, scratch, 32)
+		emit_alu_rr(buf, 0x09, dst, scratch)
+	case 7:
+		emit_load_mem(buf, dst, src_base, disp, 4, false)
+		emit_load_mem(buf, scratch, src_base, disp + 4, 2, false)
+		emit_shift_imm8(buf, 4, scratch, 32)
+		emit_alu_rr(buf, 0x09, dst, scratch)
+		emit_load_mem(buf, scratch, src_base, disp + 6, 1, false)
+		emit_shift_imm8(buf, 4, scratch, 48)
+		emit_alu_rr(buf, 0x09, dst, scratch)
+	case:
+		emit_mov_ri64(buf, dst, 0)
+	}
+}
+
+ssa_call_make_src :: proc(em: ^Ssa_Emitter, arg_v: u32) -> Phi_Loc #no_bounds_check {
+	fn := em.function
+	aop := fn.ops[arg_v]
+	if aop == .Constant || aop == .Slot || aop == .Global_Address || aop == .Rodata_Address || aop == .Procedure_Address {
+		return Phi_Loc{kind = .Expr, value = arg_v}
+	}
+	if em.alloc.value_reg[arg_v] != ir.REG_SPILLED {
+		return Phi_Loc{kind = .Reg, reg = em.alloc.value_reg[arg_v]}
+	}
+	return Phi_Loc{kind = .Slot, slot = em.alloc.value_slot[arg_v]}
+}
 
 ssa_emit_call :: proc(em: ^Ssa_Emitter, v: u32) #no_bounds_check {
 	cg := em.cg
 	p := cg.program
 	fn := em.function
-	callee_sym := fn.operand_a[v]
-	callee_type := p.symbols[callee_sym].type_id
+	arg_list := fn.operand_c[v]
+	is_indirect := (fn.flags[v] & ir.FLAG_CALL_INDIRECT) != 0
+	callee_sym := u32(0)
+	callee_type := u32(0)
+	fn_ptr_v := ir.NO_VALUE
+	arg_base := u32(0)
+	arg_count := u32(0)
+	if is_indirect {
+		callee_type = u32(fn.constants[v])
+		fn_ptr_v = ir.ir_operand(fn, fn.extra.items[arg_list + 1])
+		arg_base = arg_list + 2
+		arg_count = fn.extra.items[arg_list] - 1
+		// Devirtualize indirect calls whose target simplified to a known procedure address.
+		if fn.ops[fn_ptr_v] == .Procedure_Address {
+			is_indirect = false
+			callee_sym = fn.operand_a[fn_ptr_v]
+		}
+	} else {
+		callee_sym = fn.operand_a[v]
+		callee_type = p.symbols[callee_sym].type_id
+		arg_base = arg_list + 1
+		arg_count = fn.extra.items[arg_list]
+	}
+
 	cpt := &p.types[callee_type]
 	callee_abi := abi_descriptor_for_proc_type(cg, callee_type)
-	arg_list := fn.operand_c[v]
-	arg_count := fn.extra.items[arg_list]
 	sret_v := fn.operand_b[v]
-	has_sret := sret_v != ir.NO_VALUE
+	has_ret_buf := sret_v != ir.NO_VALUE
+	uses_sret := has_ret_buf && abi_uses_indirect_return(p, &callee_abi, callee_type)
+	sysv_ret_in_regs := has_ret_buf && abi_returns_sysv_aggregate_in_registers(p, &callee_abi, callee_type)
 	ret_ir := fn.types[v]
-	has_ret := !has_sret && ret_ir != .Void
+	has_ret := !has_ret_buf && ret_ir != .Void
 	ret_size := p.types[cpt.return_type].size if has_ret else u32(0)
 
 	if !abi_uses_register_arguments(&callee_abi) {
-		// Stack_Block ABI (Linux & Modus Formula procs):
+		// Stack_Block ABI:
 		arg_total := param_block_total(p, callee_type)
 		ret_off := u32(memory.align_forward(int(arg_total), 8))
-		raw_size := ret_off + (u32(8) if (has_ret || has_sret) else u32(0))
+		fn_off := ret_off + (u32(8) if (has_ret || has_ret_buf) else u32(0))
+		raw_size := fn_off + (u32(8) if is_indirect else u32(0))
 		total_push := u32(memory.align_forward(int(raw_size), 16))
 		if total_push > 0 {
 			emit_sub_ri32(&cg.code, REG_RSP, i32(total_push))
 		}
-		// Save sret pointer first before any aggregate copies can touch RSI/RDI.
-		if has_sret {
+		if is_indirect {
+			fr := ssa_use_gpr(em, fn_ptr_v, REG_RAX)
+			emit_store_mem(&cg.code, REG_RSP, i32(fn_off), fr, 8)
+		}
+		if has_ret_buf {
 			sr := ssa_use_gpr(em, ir.ir_operand(fn, sret_v), REG_RAX)
 			emit_store_mem(&cg.code, REG_RSP, i32(ret_off), sr, 8)
 		}
-		// Emit ALL scalar arguments first so aggregate copies can never clobber live argument registers (RSI/RDI)!
 		for i in u32(0) ..< arg_count {
 			pf := &p.fields[cpt.first_field + i]
 			if !ir.type_is_scalar(p, pf.type_id) do continue
 			off := i32(param_block_offset(p, callee_type, i))
-			arg_v := ir.ir_operand(fn, fn.extra.items[arg_list + 1 + i])
+			arg_v := ir.ir_operand(fn, fn.extra.items[arg_base + i])
 			if ir.ir_type_is_float(fn.types[arg_v]) {
 				xr := ssa_use_xmm(em, arg_v, XMM_0)
 				emit_movsf_store(&cg.code, REG_RSP, off, xr, fn.types[arg_v] == .Float_64)
@@ -739,12 +996,11 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: u32) #no_bounds_check {
 				emit_store_mem(&cg.code, REG_RSP, off, gr, sz)
 			}
 		}
-		// Now emit aggregate arguments (using RAX/RCX without touching RSI/RDI for common <= 64-byte slices/strings/structs).
 		for i in u32(0) ..< arg_count {
 			pf := &p.fields[cpt.first_field + i]
 			if ir.type_is_scalar(p, pf.type_id) do continue
 			off := i32(param_block_offset(p, callee_type, i))
-			arg_v := ir.ir_operand(fn, fn.extra.items[arg_list + 1 + i])
+			arg_v := ir.ir_operand(fn, fn.extra.items[arg_base + i])
 			sz := p.types[checker.type_unwrap_distinct(p, pf.type_id)].size
 			if sz <= 64 && (sz & 7) == 0 {
 				src_r := ssa_use_gpr(em, arg_v, REG_RAX)
@@ -758,13 +1014,18 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: u32) #no_bounds_check {
 				emit_copy_bytes_const(&cg.code, sz)
 			}
 		}
-		if has_sret {
+		if has_ret_buf {
 			emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(ret_off), 8, false)
 		} else if has_ret {
 			emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(ret_off))
 		}
-		at := emit_call_rel32(&cg.code)
-		add_patch(cg, .Call_Rel32, at, callee_sym)
+		if is_indirect {
+			emit_load_mem(&cg.code, REG_R10, REG_RSP, i32(fn_off), 8, false)
+			emit_call_reg(&cg.code, REG_R10)
+		} else {
+			at := emit_call_rel32(&cg.code)
+			add_patch(cg, .Call_Rel32, at, callee_sym)
+		}
 		if has_ret {
 			if ir.ir_type_is_float(ret_ir) {
 				dst_x := em.alloc.value_reg[v] if em.alloc.value_reg[v] != ir.REG_SPILLED else XMM_0
@@ -784,19 +1045,24 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: u32) #no_bounds_check {
 
 	if callee_abi.slot_pairing == .Shared {
 		// Win64 Shared ABI: 4 register slots (rcx/xmm0, rdx/xmm1, r8/xmm2, r9/xmm3) + 32B shadow + stack args.
-		sret_shift := u32(1) if has_sret else u32(0)
+		sret_shift := u32(1) if uses_sret else u32(0)
 		total_slots := arg_count + sret_shift
 		extra_stack := u32(0)
 		if total_slots > u32(callee_abi.integer_argument_count) {
 			extra_stack = (total_slots - u32(callee_abi.integer_argument_count)) * 8
 		}
-		total_push := u32(memory.align_forward(int(u32(callee_abi.shadow_space) + extra_stack), 16))
+		fn_off := u32(callee_abi.shadow_space) + extra_stack
+		raw_size := fn_off + (u32(8) if is_indirect else u32(0))
+		total_push := u32(memory.align_forward(int(raw_size), 16))
 		if total_push > 0 do emit_sub_ri32(&cg.code, REG_RSP, i32(total_push))
 
-		// First write stack args (slot >= 4), then stage register args in shadow space.
+		if is_indirect {
+			fr := ssa_use_gpr(em, fn_ptr_v, REG_RAX)
+			emit_store_mem(&cg.code, REG_RSP, i32(fn_off), fr, 8)
+		}
 		for i in u32(0) ..< arg_count {
 			pf := &p.fields[cpt.first_field + i]
-			arg_v := ir.ir_operand(fn, fn.extra.items[arg_list + 1 + i])
+			arg_v := ir.ir_operand(fn, fn.extra.items[arg_base + i])
 			slot := i + sret_shift
 			if slot >= u32(callee_abi.integer_argument_count) {
 				off := i32(u32(callee_abi.shadow_space) + (slot - u32(callee_abi.integer_argument_count)) * 8)
@@ -826,7 +1092,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: u32) #no_bounds_check {
 				}
 			}
 		}
-		if has_sret {
+		if uses_sret {
 			sr := ssa_use_gpr(em, ir.ir_operand(fn, sret_v), REG_RAX)
 			emit_store_mem(&cg.code, REG_RSP, 0, sr, 8)
 		}
@@ -834,7 +1100,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: u32) #no_bounds_check {
 			slot := i + sret_shift
 			if slot >= u32(callee_abi.integer_argument_count) do break
 			pf := &p.fields[cpt.first_field + i]
-			arg_v := ir.ir_operand(fn, fn.extra.items[arg_list + 1 + i])
+			arg_v := ir.ir_operand(fn, fn.extra.items[arg_base + i])
 			if ir.type_is_scalar(p, pf.type_id) {
 				if ir.ir_type_is_float(fn.types[arg_v]) {
 					xr := ssa_use_xmm(em, arg_v, XMM_0)
@@ -853,7 +1119,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: u32) #no_bounds_check {
 				emit_store_mem(&cg.code, REG_RSP, i32(slot * 8), REG_RAX, 8)
 			}
 		}
-		if has_sret {
+		if uses_sret {
 			gr0 := abi_integer_argument_register(&callee_abi, 0)
 			emit_load_mem(&cg.code, gr0, REG_RSP, 0, 8, false)
 		}
@@ -877,8 +1143,13 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: u32) #no_bounds_check {
 				emit_load_mem(&cg.code, gr, REG_RSP, i32(slot * 8), 8, false)
 			}
 		}
-		at := emit_call_rel32(&cg.code)
-		add_patch(cg, .Call_Rel32, at, callee_sym)
+		if is_indirect {
+			emit_load_mem(&cg.code, REG_R10, REG_RSP, i32(fn_off), 8, false)
+			emit_call_reg(&cg.code, REG_R10)
+		} else {
+			at := emit_call_rel32(&cg.code)
+			add_patch(cg, .Call_Rel32, at, callee_sym)
+		}
 		if has_ret {
 			if ir.ir_type_is_float(ret_ir) {
 				ssa_store_xmm(em, v, XMM_0)
@@ -891,60 +1162,284 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: u32) #no_bounds_check {
 		return
 	}
 
-	// SysV_Eightbyte ABI (`proc "c"` / `"contextless"` / `"sysv"`): scalar args (+ optional hidden sret in RDI).
-	int_idx := u32(0)
-	flt_idx := u32(0)
-	sret_shift := u32(1) if has_sret else u32(0)
-	// Stage into a small aligned stack scratch buffer first to avoid register-to-register overwrite!
-	stage_bytes := u32(memory.align_forward(int((arg_count + sret_shift + 2) * 8), 16))
-	emit_sub_ri32(&cg.code, REG_RSP, i32(stage_bytes))
-	if has_sret {
-		sr := ssa_use_gpr(em, ir.ir_operand(fn, sret_v), REG_RAX)
-		emit_store_mem(&cg.code, REG_RSP, 0, sr, 8)
-	}
-	for i in u32(0) ..< arg_count {
-		arg_v := ir.ir_operand(fn, fn.extra.items[arg_list + 1 + i])
-		if ir.ir_type_is_float(fn.types[arg_v]) {
-			xr := ssa_use_xmm(em, arg_v, XMM_0)
-			emit_movsf_store(&cg.code, REG_RSP, i32((i + sret_shift) * 8), xr, fn.types[arg_v] == .Float_64)
-		} else {
-			gr := ssa_use_gpr(em, arg_v, REG_RAX)
-			emit_store_mem(&cg.code, REG_RSP, i32((i + sret_shift) * 8), gr, 8)
-		}
-	}
-	if has_sret {
-		gr0 := abi_integer_argument_register(&callee_abi, 0)
-		emit_load_mem(&cg.code, gr0, REG_RSP, 0, 8, false)
-		int_idx = 1
-	}
-	for i in u32(0) ..< arg_count {
-		arg_v := ir.ir_operand(fn, fn.extra.items[arg_list + 1 + i])
-		if ir.ir_type_is_float(fn.types[arg_v]) {
-			xr := abi_float_argument_register(&callee_abi, flt_idx)
-			emit_movsf_load(&cg.code, xr, REG_RSP, i32((i + sret_shift) * 8), fn.types[arg_v] == .Float_64)
-			flt_idx += 1
-		} else {
-			pf := &p.fields[cpt.first_field + i]
-			gr := abi_integer_argument_register(&callee_abi, int_idx)
-			sz := p.types[checker.type_unwrap_distinct(p, pf.type_id)].size
-			if sz == 1 || sz == 2 || sz == 4 {
-				emit_load_mem(&cg.code, gr, REG_RSP, i32((i + sret_shift) * 8), sz, scalar_load_signed(p, pf.type_id))
-			} else {
-				emit_load_mem(&cg.code, gr, REG_RSP, i32((i + sret_shift) * 8), 8, false)
+	// SysV_Eightbyte ABI (`Formula`, `Contextless`, `C`, `SysV` on Linux & Modus).
+	param_locs: [64]Ssa_Sysv_Param_Loc
+	int_used, flt_used, stack_words, agg_reg_count := ssa_plan_sysv_params(p, &callee_abi, callee_type, uses_sret, &param_locs)
+
+	// Fast path: all arguments fit in registers (including `.Slot`-backed 8B/16B slices, strings, and structs)
+	// with no stack overflow args and no register-returned aggregate. Uses parallel register moves with ZERO `sub rsp`!
+	can_fast_reg := stack_words == 0 && !sysv_ret_in_regs
+	if can_fast_reg && agg_reg_count > 0 {
+		for i in u32(0) ..< arg_count {
+			loc := param_locs[i]
+			if loc.kind != .Agg_Reg do continue
+			arg_v := ir.ir_operand(fn, fn.extra.items[arg_base + i])
+			if fn.ops[arg_v] != .Slot {
+				can_fast_reg = false
+				break
 			}
-			int_idx += 1
+			for eb in u8(0) ..< loc.eb_count {
+				if loc.eb_size[eb] != 8 {
+					can_fast_reg = false
+					break
+				}
+			}
+			if !can_fast_reg do break
 		}
 	}
-	emit_add_ri32(&cg.code, REG_RSP, i32(stage_bytes))
-	at := emit_call_rel32(&cg.code)
-	add_patch(cg, .Call_Rel32, at, callee_sym)
-	if has_ret {
+	if can_fast_reg {
+		moves: [16]Phi_Move
+		mcount := u32(0)
+		if uses_sret {
+			sv := ir.ir_operand(fn, sret_v)
+			moves[mcount] = Phi_Move{
+				dst    = Phi_Loc{kind = .Reg, reg = abi_integer_argument_register(&callee_abi, 0)},
+				src    = ssa_call_make_src(em, sv),
+				ir_t   = .Integer_64,
+				is_xmm = false,
+			}
+			mcount += 1
+		}
+		for i in u32(0) ..< arg_count {
+			loc := param_locs[i]
+			if loc.kind == .Agg_Empty do continue
+			arg_v := ir.ir_operand(fn, fn.extra.items[arg_base + i])
+			if loc.kind == .Flt_Reg {
+				moves[mcount] = Phi_Move{
+					dst    = Phi_Loc{kind = .Reg, reg = abi_float_argument_register(&callee_abi, loc.slot)},
+					src    = ssa_call_make_src(em, arg_v),
+					ir_t   = fn.types[arg_v],
+					is_xmm = true,
+				}
+				mcount += 1
+			} else if loc.kind == .Int_Reg {
+				moves[mcount] = Phi_Move{
+					dst    = Phi_Loc{kind = .Reg, reg = abi_integer_argument_register(&callee_abi, loc.slot)},
+					src    = ssa_call_make_src(em, arg_v),
+					ir_t   = .Integer_64,
+					is_xmm = false,
+				}
+				mcount += 1
+			} else if loc.kind == .Agg_Reg {
+				base_slot := em.alloc.value_slot[arg_v]
+				for eb in u8(0) ..< loc.eb_count {
+					if loc.eb_is_sse[eb] {
+						moves[mcount] = Phi_Move{
+							dst    = Phi_Loc{kind = .Reg, reg = abi_float_argument_register(&callee_abi, loc.eb_slot[eb])},
+							src    = Phi_Loc{kind = .Slot, slot = base_slot + i32(eb) * 8},
+							ir_t   = .Float_64,
+							is_xmm = true,
+						}
+					} else {
+						moves[mcount] = Phi_Move{
+							dst    = Phi_Loc{kind = .Reg, reg = abi_integer_argument_register(&callee_abi, loc.eb_slot[eb])},
+							src    = Phi_Loc{kind = .Slot, slot = base_slot + i32(eb) * 8},
+							ir_t   = .Integer_64,
+							is_xmm = false,
+						}
+					}
+					mcount += 1
+				}
+			}
+		}
+		if is_indirect {
+			moves[mcount] = Phi_Move{
+				dst    = Phi_Loc{kind = .Reg, reg = REG_R10},
+				src    = ssa_call_make_src(em, fn_ptr_v),
+				ir_t   = .Integer_64,
+				is_xmm = false,
+			}
+			mcount += 1
+		}
+		ssa_emit_parallel_reg_moves(em, moves[:mcount], mcount)
+		if is_indirect {
+			emit_call_reg(&cg.code, REG_R10)
+		} else {
+			at := emit_call_rel32(&cg.code)
+			add_patch(cg, .Call_Rel32, at, callee_sym)
+		}
+		if has_ret {
+			if ir.ir_type_is_float(ret_ir) {
+				ssa_store_xmm(em, v, XMM_0)
+			} else {
+				if ret_size < 8 do emit_extend(&cg.code, REG_RAX, ret_size, ir.ir_type_is_signed_integer(ret_ir))
+				ssa_store_gpr(em, v, REG_RAX)
+			}
+		}
+		return
+	}
+
+	// General SysV_Eightbyte path: handles aggregate args (register & stack), stack overflow args,
+	// register-returned aggregates (`<= 16B`), and indirect calls cleanly in one 16-byte aligned frame.
+	stack_bytes := stack_words * 8
+	gpr_stage_off := stack_bytes
+	xmm_stage_off := gpr_stage_off + int_used * 8
+	ret_save_off := xmm_stage_off + flt_used * 8
+	fn_save_off := ret_save_off + (u32(8) if sysv_ret_in_regs else u32(0))
+	raw_bytes := fn_save_off + (u32(8) if is_indirect else u32(0))
+	total_push := u32(memory.align_forward(int(raw_bytes), 16))
+	if total_push > 0 {
+		emit_sub_ri32(&cg.code, REG_RSP, i32(total_push))
+	}
+
+	if is_indirect {
+		fr := ssa_use_gpr(em, fn_ptr_v, REG_RAX)
+		emit_store_mem(&cg.code, REG_RSP, i32(fn_save_off), fr, 8)
+	}
+	if uses_sret {
+		sr := ssa_use_gpr(em, ir.ir_operand(fn, sret_v), REG_RAX)
+		emit_store_mem(&cg.code, REG_RSP, i32(gpr_stage_off), sr, 8)
+	} else if sysv_ret_in_regs {
+		sr := ssa_use_gpr(em, ir.ir_operand(fn, sret_v), REG_RAX)
+		emit_store_mem(&cg.code, REG_RSP, i32(ret_save_off), sr, 8)
+	}
+
+	gpr_sz: [MAX_ARGUMENT_REGISTERS]u32
+	gpr_signed: [MAX_ARGUMENT_REGISTERS]bool
+	flt_sz: [MAX_ARGUMENT_REGISTERS]u32
+	for k in 0 ..< MAX_ARGUMENT_REGISTERS {
+		gpr_sz[k] = 8
+		flt_sz[k] = 8
+	}
+
+	// Pass 1: stage ALL scalar args and register-passed aggregates BEFORE any stack aggregate copy can touch RSI/RDI.
+	for i in u32(0) ..< arg_count {
+		loc := param_locs[i]
+		pf := &p.fields[cpt.first_field + i]
+		arg_v := ir.ir_operand(fn, fn.extra.items[arg_base + i])
+		switch loc.kind {
+		case .Int_Reg:
+			gr := ssa_use_gpr(em, arg_v, REG_RAX)
+			emit_store_mem(&cg.code, REG_RSP, i32(gpr_stage_off + loc.slot * 8), gr, 8)
+			usz := type_size_safe(p, pf.type_id)
+			if usz == 1 || usz == 2 || usz == 4 {
+				gpr_sz[loc.slot] = usz
+				gpr_signed[loc.slot] = scalar_load_signed(p, pf.type_id)
+			}
+		case .Flt_Reg:
+			xr := ssa_use_xmm(em, arg_v, XMM_0)
+			is_f64 := fn.types[arg_v] == .Float_64
+			emit_movsf_store(&cg.code, REG_RSP, i32(xmm_stage_off + loc.slot * 8), xr, is_f64)
+			flt_sz[loc.slot] = 8 if is_f64 else 4
+		case .Stack_Val:
+			off := i32(loc.slot * 8)
+			if ir.ir_type_is_float(fn.types[arg_v]) {
+				xr := ssa_use_xmm(em, arg_v, XMM_0)
+				emit_movsf_store(&cg.code, REG_RSP, off, xr, fn.types[arg_v] == .Float_64)
+			} else {
+				gr := ssa_use_gpr(em, arg_v, REG_RAX)
+				emit_store_mem(&cg.code, REG_RSP, off, gr, 8)
+			}
+		case .Agg_Reg:
+			src_base := REG_RBP
+			src_disp := i32(0)
+			if fn.ops[arg_v] == .Slot {
+				src_base = REG_RBP
+				src_disp = em.alloc.value_slot[arg_v]
+			} else {
+				src_base = ssa_use_gpr(em, arg_v, REG_RAX)
+				src_disp = 0
+			}
+			for eb in u8(0) ..< loc.eb_count {
+				eb_sz := u32(loc.eb_size[eb])
+				eb_disp := src_disp + i32(eb) * 8
+				stage_off := i32(xmm_stage_off + loc.eb_slot[eb] * 8) if loc.eb_is_sse[eb] else i32(gpr_stage_off + loc.eb_slot[eb] * 8)
+				if loc.eb_is_sse[eb] {
+					flt_sz[loc.eb_slot[eb]] = 4 if eb_sz <= 4 else 8
+				}
+				if src_base != REG_RAX {
+					ssa_load_eightbyte_to_gpr(&cg.code, REG_RAX, src_base, eb_disp, eb_sz, REG_RCX)
+					emit_store_mem(&cg.code, REG_RSP, stage_off, REG_RAX, 8)
+				} else if eb_sz == 1 || eb_sz == 2 || eb_sz == 4 || eb_sz == 8 {
+					emit_load_mem(&cg.code, REG_RCX, REG_RAX, eb_disp, eb_sz, false)
+					emit_store_mem(&cg.code, REG_RSP, stage_off, REG_RCX, 8)
+				} else {
+					// Odd-sized eightbyte with base in RAX: zero target slot and copy byte-by-byte via RCX.
+					emit_mov_ri64(&cg.code, REG_RCX, 0)
+					emit_store_mem(&cg.code, REG_RSP, stage_off, REG_RCX, 8)
+					for bi in u32(0) ..< eb_sz {
+						emit_load_mem(&cg.code, REG_RCX, REG_RAX, eb_disp + i32(bi), 1, false)
+						emit_store_mem(&cg.code, REG_RSP, stage_off + i32(bi), REG_RCX, 1)
+					}
+				}
+			}
+		case .Agg_Stack, .Agg_Empty:
+		}
+	}
+
+	// Pass 2: copy stack-passed aggregate arguments onto `[rsp + stack_off]`.
+	for i in u32(0) ..< arg_count {
+		loc := param_locs[i]
+		if loc.kind != .Agg_Stack do continue
+		pf := &p.fields[cpt.first_field + i]
+		arg_v := ir.ir_operand(fn, fn.extra.items[arg_base + i])
+		sz := type_size_safe(p, pf.type_id)
+		off := i32(loc.slot * 8)
+		if sz <= 64 && (sz & 7) == 0 {
+			src_r := ssa_use_gpr(em, arg_v, REG_RAX)
+			for woff := u32(0); woff < sz; woff += 8 {
+				emit_load_mem(&cg.code, REG_RCX, src_r, i32(woff), 8, false)
+				emit_store_mem(&cg.code, REG_RSP, off + i32(woff), REG_RCX, 8)
+			}
+		} else {
+			ssa_materialize_gpr(em, arg_v, REG_RSI)
+			emit_lea_mem(&cg.code, REG_RDI, REG_RSP, off)
+			emit_copy_bytes_const(&cg.code, sz)
+		}
+	}
+
+	// Load indirect target into R10 (never a SysV arg reg), then load XMM and GPR arg registers.
+	if is_indirect {
+		emit_load_mem(&cg.code, REG_R10, REG_RSP, i32(fn_save_off), 8, false)
+	}
+	for fi in u32(0) ..< flt_used {
+		xr := abi_float_argument_register(&callee_abi, fi)
+		emit_movsf_load(&cg.code, xr, REG_RSP, i32(xmm_stage_off + fi * 8), flt_sz[fi] > 4)
+	}
+	for ri in u32(0) ..< int_used {
+		gr := abi_integer_argument_register(&callee_abi, ri)
+		emit_load_mem(&cg.code, gr, REG_RSP, i32(gpr_stage_off + ri * 8), gpr_sz[ri], gpr_signed[ri])
+	}
+
+	if is_indirect {
+		emit_call_reg(&cg.code, REG_R10)
+	} else {
+		at := emit_call_rel32(&cg.code)
+		add_patch(cg, .Call_Rel32, at, callee_sym)
+	}
+
+	// Unpack return value.
+	if sysv_ret_in_regs {
+		ret_info := sysv_classify_type(p, cpt.return_type)
+		emit_load_mem(&cg.code, REG_RDI, REG_RSP, i32(ret_save_off), 8, false)
+		int_ret_idx := u32(0)
+		flt_ret_idx := u32(0)
+		for eb in u8(0) ..< ret_info.count {
+			eb_off := i32(eb) * 8
+			eb_sz := u32(ret_info.sizes[eb])
+			if ret_info.classes[eb] == .Sse {
+				flt_ret_reg := register_hardware_index(callee_abi.float_returns[flt_ret_idx])
+				flt_ret_idx += 1
+				if eb_sz <= 4 do emit_movd_gpr_xmm(&cg.code, REG_RCX, flt_ret_reg)
+				else do emit_movq_gpr_xmm(&cg.code, REG_RCX, flt_ret_reg)
+				emit_store_eightbyte_from_gpr(cg, REG_RDI, eb_off, REG_RCX, REG_RCX, eb_sz)
+			} else {
+				int_ret_reg := register_hardware_index(callee_abi.integer_returns[int_ret_idx])
+				int_ret_idx += 1
+				emit_store_eightbyte_from_gpr(cg, REG_RDI, eb_off, int_ret_reg, REG_RCX, eb_sz)
+			}
+		}
+	} else if has_ret {
 		if ir.ir_type_is_float(ret_ir) {
 			ssa_store_xmm(em, v, XMM_0)
 		} else {
 			if ret_size < 8 do emit_extend(&cg.code, REG_RAX, ret_size, ir.ir_type_is_signed_integer(ret_ir))
 			ssa_store_gpr(em, v, REG_RAX)
 		}
+	}
+
+	if total_push > 0 {
+		emit_add_ri32(&cg.code, REG_RSP, i32(total_push))
 	}
 }
 
@@ -967,9 +1462,14 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: u32, v: u32, next_blk: u32, 
 
 	switch op {
 	case .Parameter:
+		if em.use_counts[v] == 0 do return
 		if (fl & ir.FLAG_PARAM_SRET) != 0 {
 			dst := em.alloc.value_reg[v] if em.alloc.value_reg[v] != ir.REG_SPILLED else REG_RAX
-			emit_load_mem(&cg.code, dst, REG_RBP, -8, 8, false)
+			if em.sysv_ret_in_regs {
+				emit_lea_mem(&cg.code, dst, REG_RBP, em.sysv_ret_buf_off)
+			} else {
+				emit_load_mem(&cg.code, dst, REG_RBP, -8, 8, false)
+			}
 			ssa_store_gpr(em, v, dst)
 			return
 		}
@@ -1037,21 +1537,44 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: u32, v: u32, next_blk: u32, 
 				}
 			}
 		} else {
-			// SysV scalar parameters saved at `param_home_base + int_idx*8` / `(6 + flt_idx)*8`.
-			int_idx := u32(1) if em.uses_sret else u32(0)
-			flt_idx := u32(0)
-			for i in u32(0) ..< pi {
-				ftid := p.fields[pt.first_field + i].type_id
-				if checker.type_is_float(p, ftid) do flt_idx += 1
-				else do int_idx += 1
-			}
-			if ir.ir_type_is_float(kind) {
-				dst_x := em.alloc.value_reg[v] if em.alloc.value_reg[v] != ir.REG_SPILLED else XMM_0
-				emit_movsf_load(&cg.code, dst_x, REG_RBP, em.param_home_base + i32((6 + flt_idx) * 8), kind == .Float_64)
-				ssa_store_xmm(em, v, dst_x)
-			} else {
+			// SysV_Eightbyte parameters:
+			loc := em.sysv_params[pi]
+			switch loc.kind {
+			case .Int_Reg:
+				if !em.sysv_fast_params {
+					dst := em.alloc.value_reg[v] if em.alloc.value_reg[v] != ir.REG_SPILLED else REG_RAX
+					emit_load_mem(&cg.code, dst, REG_RBP, em.param_home_base + i32(loc.slot * 8), ir.ir_type_size(kind), ir.ir_type_is_signed_integer(kind))
+					ssa_store_gpr(em, v, dst)
+				}
+			case .Flt_Reg:
+				if !em.sysv_fast_params {
+					dst_x := em.alloc.value_reg[v] if em.alloc.value_reg[v] != ir.REG_SPILLED else XMM_0
+					emit_movsf_load(&cg.code, dst_x, REG_RBP, em.param_home_base + i32((6 + loc.slot) * 8), kind == .Float_64)
+					ssa_store_xmm(em, v, dst_x)
+				}
+			case .Stack_Val:
+				stack_off := i32(16 + u32(em.proc_abi.shadow_space) + loc.slot * 8)
+				if ir.ir_type_is_float(kind) {
+					dst_x := em.alloc.value_reg[v] if em.alloc.value_reg[v] != ir.REG_SPILLED else XMM_0
+					emit_movsf_load(&cg.code, dst_x, REG_RBP, stack_off, kind == .Float_64)
+					ssa_store_xmm(em, v, dst_x)
+				} else {
+					dst := em.alloc.value_reg[v] if em.alloc.value_reg[v] != ir.REG_SPILLED else REG_RAX
+					emit_load_mem(&cg.code, dst, REG_RBP, stack_off, ir.ir_type_size(kind), ir.ir_type_is_signed_integer(kind))
+					ssa_store_gpr(em, v, dst)
+				}
+			case .Agg_Reg:
 				dst := em.alloc.value_reg[v] if em.alloc.value_reg[v] != ir.REG_SPILLED else REG_RAX
-				emit_load_mem(&cg.code, dst, REG_RBP, em.param_home_base + i32(int_idx * 8), ir.ir_type_size(kind), ir.ir_type_is_signed_integer(kind))
+				emit_lea_mem(&cg.code, dst, REG_RBP, loc.agg_home)
+				ssa_store_gpr(em, v, dst)
+			case .Agg_Stack:
+				stack_off := i32(16 + u32(em.proc_abi.shadow_space) + loc.slot * 8)
+				dst := em.alloc.value_reg[v] if em.alloc.value_reg[v] != ir.REG_SPILLED else REG_RAX
+				emit_lea_mem(&cg.code, dst, REG_RBP, stack_off)
+				ssa_store_gpr(em, v, dst)
+			case .Agg_Empty:
+				dst := em.alloc.value_reg[v] if em.alloc.value_reg[v] != ir.REG_SPILLED else REG_RAX
+				emit_mov_ri64(&cg.code, dst, 0)
 				ssa_store_gpr(em, v, dst)
 			}
 		}
@@ -2138,44 +2661,26 @@ ssa_check_abi_eligibility :: proc(cg: ^Codegen, fn: ^ir.Ir_Function, proc_abi: ^
 	if cg.is_entry_main {
 		if pt.field_count > 0 || fn.return_slot != ir.NO_VALUE do return false
 	} else {
-		if fn.return_slot != ir.NO_VALUE && !abi_uses_indirect_return(p, proc_abi, fn.proc_type) do return false
+		if fn.return_slot != ir.NO_VALUE && !abi_uses_indirect_return(p, proc_abi, fn.proc_type) && !abi_returns_sysv_aggregate_in_registers(p, proc_abi, fn.proc_type) do return false
 		if abi_uses_register_arguments(proc_abi) && proc_abi.slot_pairing == .Independent {
-			// SysV_Eightbyte callee: allow up to 6 scalar int args (including sret) + 8 scalar float args.
-			int_c := u32(1) if fn.return_slot != ir.NO_VALUE else u32(0)
-			flt_c := u32(0)
-			for i in u32(0) ..< pt.field_count {
-				ftid := p.fields[pt.first_field + i].type_id
-				if !ir.type_is_scalar(p, ftid) do return false
-				if checker.type_is_float(p, ftid) do flt_c += 1
-				else do int_c += 1
-			}
-			if int_c > u32(proc_abi.integer_argument_count) || flt_c > u32(proc_abi.float_argument_count) do return false
+			if proc_abi.aggregate_rule != .SysV_Eightbyte || pt.field_count > 64 do return false
 		}
 	}
 
-	// Verify every `Call` inside the optimized IR has a supported callee ABI.
+	// Verify every `Call` (direct or indirect) inside the optimized IR has a supported callee ABI.
 	for blk in u32(0) ..< fn.block_count {
 		list := &fn.block_instructions[blk]
 		for k in u32(0) ..< list.count {
 			v := list.items[k]
 			if fn.ops[v] != .Call do continue
-			csym := fn.operand_a[v]
-			ctid := p.symbols[csym].type_id
+			is_indirect := (fn.flags[v] & ir.FLAG_CALL_INDIRECT) != 0
+			ctid := u32(fn.constants[v]) if is_indirect else p.symbols[fn.operand_a[v]].type_id
 			cpt := &p.types[ctid]
 			cabi := abi_descriptor_for_proc_type(cg, ctid)
 			if !ssa_is_standard_abi(cg, ctid, &cabi) do return false
-			if fn.operand_b[v] != ir.NO_VALUE && !abi_uses_indirect_return(p, &cabi, ctid) do return false
+			if fn.operand_b[v] != ir.NO_VALUE && !abi_uses_indirect_return(p, &cabi, ctid) && !abi_returns_sysv_aggregate_in_registers(p, &cabi, ctid) do return false
 			if abi_uses_register_arguments(&cabi) && cabi.slot_pairing == .Independent {
-				// SysV_Eightbyte caller: require scalar args fitting in register counts.
-				int_c := u32(1) if fn.operand_b[v] != ir.NO_VALUE else u32(0)
-				flt_c := u32(0)
-				for i in u32(0) ..< cpt.field_count {
-					ftid := p.fields[cpt.first_field + i].type_id
-					if !ir.type_is_scalar(p, ftid) do return false
-					if checker.type_is_float(p, ftid) do flt_c += 1
-					else do int_c += 1
-				}
-				if int_c > u32(cabi.integer_argument_count) || flt_c > u32(cabi.float_argument_count) do return false
+				if cabi.aggregate_rule != .SysV_Eightbyte || cpt.field_count > 64 do return false
 			}
 		}
 	}
@@ -2217,29 +2722,14 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 
 	is_stack_block := !cg.is_entry_main && !abi_uses_register_arguments(&proc_abi)
 	is_win64 := !cg.is_entry_main && abi_uses_register_arguments(&proc_abi) && proc_abi.slot_pairing == .Shared
+	is_sysv := !cg.is_entry_main && abi_uses_register_arguments(&proc_abi) && proc_abi.slot_pairing == .Independent
 	uses_sret := !cg.is_entry_main && abi_uses_indirect_return(p, &proc_abi, sym.type_id)
+	sysv_ret_in_regs := !cg.is_entry_main && abi_returns_sysv_aggregate_in_registers(p, &proc_abi, sym.type_id)
 
 	alloc, aok := ir.x64_allocate(&fn, &cg.ssa_arena, is_win64, uses_sret)
 	if !aok do return false
 
-	// Reserve parameter home spill bytes for Win64 / SysV register parameters (so Parameter loads never clobber unread arg regs!).
-	extra_home_bytes := u32(0)
-	param_home_base := i32(0)
-	if !cg.is_entry_main && abi_uses_register_arguments(&proc_abi) {
-		if is_win64 {
-			// 4 GPR + 4 XMM slots = 64 bytes
-			extra_home_bytes = 64
-		} else {
-			// 6 GPR + 8 XMM slots = 112 bytes
-			extra_home_bytes = 112
-		}
-		param_home_base = -i32(alloc.local_frame_bytes + extra_home_bytes)
-	}
-	proc_local_frame := u32(memory.align_forward(int(alloc.local_frame_bytes + extra_home_bytes), 16))
-	saved_aligned := u32(memory.align_forward(int(alloc.saved_gpr_count * 8), 16))
-	saved_xmm_bytes := alloc.saved_xmm_count * 16
-
-	// Compute value use counts for fused compare + branch.
+	// Compute value use counts early (needed both for fused compare+branch and SysV prologue param moves).
 	raw_uses, uok := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.value_count + 1) * 4, 4)
 	raw_boff, bok1 := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.block_count + 1) * 4, 4)
 	raw_bemit, bok2 := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.block_count + 1), 1)
@@ -2260,18 +2750,98 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 		}
 	}
 
+	// Reserve parameter home spill bytes (Win64: 64B reg homes; SysV: ONLY Agg_Reg 16B homes + optional 16B ret buf,
+	// falling back to 112B scalar reg home only if two live scalar params share a destination home).
+	extra_home_bytes := u32(0)
+	param_home_base := i32(0)
+	sysv_ret_buf_off := i32(0)
+	sysv_fast_params := true
+	sysv_params: [64]Ssa_Sysv_Param_Loc
+	if is_win64 {
+		// 4 GPR + 4 XMM slots = 64 bytes
+		extra_home_bytes = 64
+		param_home_base = -i32(alloc.local_frame_bytes + extra_home_bytes)
+	} else if is_sysv {
+		_, _, _, agg_reg_count := ssa_plan_sysv_params(p, &proc_abi, sym.type_id, uses_sret, &sysv_params)
+		// Check that all live scalar register parameters have pairwise distinct allocated homes so prologue moves are conflict-free.
+		seen_gpr_mask := u32(0)
+		seen_xmm_mask := u32(0)
+		seen_slots: [16]i32
+		seen_slot_count := u32(0)
+		entry_list := &fn.block_instructions[0]
+		for k in u32(0) ..< entry_list.count {
+			pv := entry_list.items[k]
+			if fn.ops[pv] != .Parameter || use_counts[pv] == 0 do continue
+			if (fn.flags[pv] & (ir.FLAG_PARAM_SRET | ir.FLAG_PARAM_IN_MEMORY)) != 0 do continue
+			pi := fn.operand_a[pv]
+			if pi >= 64 do continue
+			loc := sysv_params[pi]
+			if loc.kind != .Int_Reg && loc.kind != .Flt_Reg do continue
+			dreg := alloc.value_reg[pv]
+			dslot := alloc.value_slot[pv]
+			if dreg != ir.REG_SPILLED {
+				bit := u32(1) << dreg
+				if loc.kind == .Flt_Reg {
+					if (seen_xmm_mask & bit) != 0 { sysv_fast_params = false; break }
+					seen_xmm_mask |= bit
+				} else {
+					if (seen_gpr_mask & bit) != 0 { sysv_fast_params = false; break }
+					seen_gpr_mask |= bit
+				}
+			} else if dslot != 0 {
+				for si in u32(0) ..< seen_slot_count {
+					if seen_slots[si] == dslot { sysv_fast_params = false; break }
+				}
+				if !sysv_fast_params do break
+				if seen_slot_count < 16 {
+					seen_slots[seen_slot_count] = dslot
+					seen_slot_count += 1
+				} else {
+					sysv_fast_params = false
+					break
+				}
+			}
+		}
+		if !sysv_fast_params {
+			extra_home_bytes += 112
+			param_home_base = -i32(alloc.local_frame_bytes + extra_home_bytes)
+		}
+		if sysv_ret_in_regs {
+			extra_home_bytes += 16
+			sysv_ret_buf_off = -i32(alloc.local_frame_bytes + extra_home_bytes)
+		}
+		if agg_reg_count > 0 {
+			pt_cur := &p.types[sym.type_id]
+			for pi in u32(0) ..< pt_cur.field_count {
+				if pi >= 64 do break
+				if sysv_params[pi].kind == .Agg_Reg {
+					extra_home_bytes += 16
+					sysv_params[pi].agg_home = -i32(alloc.local_frame_bytes + extra_home_bytes)
+				}
+			}
+		}
+	}
+	proc_local_frame := u32(memory.align_forward(int(alloc.local_frame_bytes + extra_home_bytes), 16))
+	saved_aligned := u32(memory.align_forward(int(alloc.saved_gpr_count * 8), 16))
+	saved_xmm_bytes := alloc.saved_xmm_count * 16
+
 	em := Ssa_Emitter{
-		cg              = cg,
-		function        = &fn,
-		alloc           = &alloc,
-		proc_abi        = proc_abi,
-		is_win64        = is_win64,
-		is_stack_block  = is_stack_block,
-		uses_sret       = uses_sret,
-		block_offsets   = ([^]u32)(raw_data(raw_boff))[:fn.block_count + 1],
-		block_emitted   = ([^]bool)(raw_data(raw_bemit))[:fn.block_count + 1],
-		use_counts      = use_counts,
-		param_home_base = param_home_base,
+		cg               = cg,
+		function         = &fn,
+		alloc            = &alloc,
+		proc_abi         = proc_abi,
+		is_win64         = is_win64,
+		is_stack_block   = is_stack_block,
+		is_sysv          = is_sysv,
+		sysv_fast_params = sysv_fast_params,
+		uses_sret        = uses_sret,
+		sysv_ret_in_regs = sysv_ret_in_regs,
+		sysv_ret_buf_off = sysv_ret_buf_off,
+		sysv_params      = sysv_params,
+		block_offsets    = ([^]u32)(raw_data(raw_boff))[:fn.block_count + 1],
+		block_emitted    = ([^]bool)(raw_data(raw_bemit))[:fn.block_count + 1],
+		use_counts       = use_counts,
+		param_home_base  = param_home_base,
 	}
 
 	// Emit Prologue (disable legacy AST branch-tracker during SSA emission).
@@ -2306,26 +2876,94 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 		cg.code.peephole_enabled = false
 	} else if is_stack_block && uses_sret {
 		emit_store_mem(&cg.code, REG_RBP, -8, register_hardware_index(proc_abi.indirect_return_register), 8)
-	} else if !cg.is_entry_main && abi_uses_register_arguments(&proc_abi) {
-		if is_win64 {
-			for ri in u32(0) ..< u32(proc_abi.integer_argument_count) {
-				emit_store_mem(&cg.code, REG_RBP, param_home_base + i32(ri * 8), abi_integer_argument_register(&proc_abi, ri), 8)
+	} else if is_win64 {
+		for ri in u32(0) ..< u32(proc_abi.integer_argument_count) {
+			emit_store_mem(&cg.code, REG_RBP, param_home_base + i32(ri * 8), abi_integer_argument_register(&proc_abi, ri), 8)
+		}
+		for fi in u32(0) ..< u32(proc_abi.float_argument_count) {
+			emit_movsf_store(&cg.code, REG_RBP, param_home_base + i32((u32(proc_abi.integer_argument_count) + fi) * 8), abi_float_argument_register(&proc_abi, fi), true)
+		}
+		if uses_sret {
+			emit_store_mem(&cg.code, REG_RBP, -8, abi_integer_argument_register(&proc_abi, 0), 8)
+		}
+	} else if is_sysv {
+		if uses_sret {
+			emit_store_mem(&cg.code, REG_RBP, -8, abi_integer_argument_register(&proc_abi, 0), 8)
+		} else if sysv_ret_in_regs {
+			emit_mov_ri64(&cg.code, REG_RAX, 0)
+			emit_store_mem(&cg.code, REG_RBP, sysv_ret_buf_off, REG_RAX, 8)
+			emit_store_mem(&cg.code, REG_RBP, sysv_ret_buf_off + 8, REG_RAX, 8)
+		}
+		// Materialize any register-passed aggregate parameters directly into their 16B stack homes (clobbers zero arg regs!).
+		pt_cur := &p.types[sym.type_id]
+		for pi in u32(0) ..< pt_cur.field_count {
+			if pi >= 64 do break
+			loc := em.sysv_params[pi]
+			if loc.kind != .Agg_Reg do continue
+			for eb in u8(0) ..< loc.eb_count {
+				eb_off := loc.agg_home + i32(eb) * 8
+				if loc.eb_is_sse[eb] {
+					xr := abi_float_argument_register(&proc_abi, loc.eb_slot[eb])
+					emit_movsf_store(&cg.code, REG_RBP, eb_off, xr, true)
+				} else {
+					gr := abi_integer_argument_register(&proc_abi, loc.eb_slot[eb])
+					emit_store_mem(&cg.code, REG_RBP, eb_off, gr, 8)
+				}
 			}
-			for fi in u32(0) ..< u32(proc_abi.float_argument_count) {
-				emit_movsf_store(&cg.code, REG_RBP, param_home_base + i32((u32(proc_abi.integer_argument_count) + fi) * 8), abi_float_argument_register(&proc_abi, fi), true)
-			}
-			if uses_sret {
-				emit_store_mem(&cg.code, REG_RBP, -8, abi_integer_argument_register(&proc_abi, 0), 8)
-			}
-		} else {
+		}
+		if !sysv_fast_params {
 			for ri in u32(0) ..< u32(proc_abi.integer_argument_count) {
 				emit_store_mem(&cg.code, REG_RBP, param_home_base + i32(ri * 8), abi_integer_argument_register(&proc_abi, ri), 8)
 			}
 			for fi in u32(0) ..< u32(proc_abi.float_argument_count) {
 				emit_movsf_store(&cg.code, REG_RBP, param_home_base + i32((6 + fi) * 8), abi_float_argument_register(&proc_abi, fi), true)
 			}
-			if uses_sret {
-				emit_store_mem(&cg.code, REG_RBP, -8, abi_integer_argument_register(&proc_abi, 0), 8)
+		} else {
+			// Move all live scalar register parameters directly from incoming ABI regs into their allocated homes!
+			param_moves: [16]Phi_Move
+			pm_count := u32(0)
+			narrow_vals: [16]u32
+			narrow_count := u32(0)
+			entry_list := &fn.block_instructions[0]
+			for k in u32(0) ..< entry_list.count {
+				pv := entry_list.items[k]
+				if fn.ops[pv] != .Parameter || use_counts[pv] == 0 do continue
+				if (fn.flags[pv] & (ir.FLAG_PARAM_SRET | ir.FLAG_PARAM_IN_MEMORY)) != 0 do continue
+				pi := fn.operand_a[pv]
+				if pi >= 64 do continue
+				loc := em.sysv_params[pi]
+				if loc.kind != .Int_Reg && loc.kind != .Flt_Reg do continue
+				dreg := alloc.value_reg[pv]
+				dslot := alloc.value_slot[pv]
+				if dreg == ir.REG_SPILLED && dslot == 0 do continue
+				dloc := Phi_Loc{kind = .Reg, reg = dreg} if dreg != ir.REG_SPILLED else Phi_Loc{kind = .Slot, slot = dslot}
+				if loc.kind == .Flt_Reg {
+					sloc := Phi_Loc{kind = .Reg, reg = abi_float_argument_register(&proc_abi, loc.slot)}
+					param_moves[pm_count] = Phi_Move{dst = dloc, src = sloc, ir_t = fn.types[pv], is_xmm = true}
+					pm_count += 1
+				} else {
+					sloc := Phi_Loc{kind = .Reg, reg = abi_integer_argument_register(&proc_abi, loc.slot)}
+					param_moves[pm_count] = Phi_Move{dst = dloc, src = sloc, ir_t = .Integer_64, is_xmm = false}
+					pm_count += 1
+					if ir.ir_type_size(fn.types[pv]) < 8 {
+						narrow_vals[narrow_count] = pv
+						narrow_count += 1
+					}
+				}
+			}
+			ssa_emit_parallel_reg_moves(&em, param_moves[:pm_count], pm_count)
+			// Sign/zero-extend any narrow integer register parameters (C ABI leaves upper bits unspecified).
+			for ni in u32(0) ..< narrow_count {
+				pv := narrow_vals[ni]
+				kind := fn.types[pv]
+				dreg := alloc.value_reg[pv]
+				if dreg != ir.REG_SPILLED {
+					emit_extend(&cg.code, dreg, ir.ir_type_size(kind), ir.ir_type_is_signed_integer(kind))
+				} else {
+					slot := alloc.value_slot[pv]
+					emit_load_mem(&cg.code, REG_RAX, REG_RBP, slot, ir.ir_type_size(kind), ir.ir_type_is_signed_integer(kind))
+					emit_store_mem(&cg.code, REG_RBP, slot, REG_RAX, 8)
+				}
 			}
 		}
 	}
@@ -2455,7 +3093,23 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 		patch_rel32(&cg.code, em.ret_patches[ri], epilogue_pos)
 	}
 	pt := &p.types[sym.type_id]
-	if !cg.is_entry_main && proc_abi.integer_return_count > 0 && proc_abi.indirect_return_in_return_register && uses_sret {
+	if sysv_ret_in_regs {
+		ret_info := sysv_classify_type(p, pt.return_type)
+		int_ret_idx := u32(0)
+		flt_ret_idx := u32(0)
+		for eb in u8(0) ..< ret_info.count {
+			eb_off := sysv_ret_buf_off + i32(eb) * 8
+			if ret_info.classes[eb] == .Sse {
+				flt_ret_reg := register_hardware_index(proc_abi.float_returns[flt_ret_idx])
+				flt_ret_idx += 1
+				emit_movsf_load(&cg.code, flt_ret_reg, REG_RBP, eb_off, ret_info.sizes[eb] > 4)
+			} else {
+				int_ret_reg := register_hardware_index(proc_abi.integer_returns[int_ret_idx])
+				int_ret_idx += 1
+				emit_load_mem(&cg.code, int_ret_reg, REG_RBP, eb_off, 8, false)
+			}
+		}
+	} else if !cg.is_entry_main && proc_abi.integer_return_count > 0 && proc_abi.indirect_return_in_return_register && uses_sret {
 		// Win64 and SysV indirect `sret` ABI require returning the hidden `sret` pointer in `rax`.
 		int_ret_reg := register_hardware_index(proc_abi.integer_returns[0])
 		emit_load_mem(&cg.code, int_ret_reg, REG_RBP, -8, 8, false)
@@ -2476,7 +3130,9 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 			emit_pop(&cg.code, alloc.saved_gprs[si])
 		}
 	}
-	emit_mov_rr(&cg.code, REG_RSP, REG_RBP)
+	if proc_local_frame > 0 || alloc.saved_gpr_count > 0 || alloc.saved_xmm_count > 0 {
+		emit_mov_rr(&cg.code, REG_RSP, REG_RBP)
+	}
 	emit_pop(&cg.code, REG_RBP)
 	emit_ret(&cg.code)
 	flush_bounds_stubs(cg)
