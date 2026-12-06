@@ -1,3 +1,0 @@
-type: Changed
-
-**`temporal.Duration` timeouts and cleanup across `std:temporal`, `std:threads`, `std:sync`, and `std:net/socket`**: `threads.sleep`, `sync.cond_wait_with_timeout`, `sync.futex_wait_with_timeout`, `socket.set_timeout`, `socket.poll_readable`, `http.Client_Options`, and `testing.set_fail_timeout` now take `temporal.Duration` instead of raw integer milliseconds. `std:sync` removes raw-pointer `atomic_*` wrappers in favor of built-in `Atomic(T)` and adds overloaded lock verbs and `#expand` guards (`lock`, `unlock`, `try_lock`, `lock_scope`, `guard`); `std:temporal` unifies onto 128-bit `Instant`, `Monotonic_Instant`, and overloaded `io.Writer` formatters.

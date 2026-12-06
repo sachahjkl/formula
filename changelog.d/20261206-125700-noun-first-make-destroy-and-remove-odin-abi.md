@@ -1,3 +1,0 @@
-type: Changed
-
-**Unified constructor and destructor naming and removal of legacy `"odin"` call form.** Rename `std:collections`, `std:encoding/json`, and `std:log` constructors to noun-first (`array_make`, `map_make`, `map_make_with_hash`, `queue_make`, `bit_array_make`, `interner_make`, `ring_buffer_make`, `object_make`, `logger_make`); unify `std:os` walker and memory destructors on `walker_make`, `file_info_destroy`, `file_info_slice_destroy`, `process_output_destroy`, and `process_info_destroy`; rename `library/os/growing_arena.fm` to `library/os/temp_allocator.fm`; and remove the legacy `"odin"` calling convention alias in favor of `"formula"`.

@@ -1,3 +1,0 @@
-type: Changed
-
-**Unified `std:io` stream protocol and `std:encoding/json` DOM and streaming APIs**: `std:io` replaces `Io_Status`, `Read_Result`, and `Write_Result` with `io.Error`, `io.Stream`, `io.Reader`, `io.Writer`, `io.Read_Writer`, overloaded verbs (`read`, `write`, `read_byte`, `write_byte`, `flush`, `seek`, `size`, `close`, `destroy`, `reset`, `to_reader`, `to_writer`), `copy`, and allocator-last `read_all`. `std:encoding/json` unifies its DOM onto `parse`, `destroy`, `clone`, `marshal`, `marshal_to_writer`, and path helpers (`get`, `at`, `path`, `path_ptr`, `has`, `as_*`), and backs its streaming `Writer` with `io.Writer`, `strings.Builder`, and `io.Slice_Writer`.
