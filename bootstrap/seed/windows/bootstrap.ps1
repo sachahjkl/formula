@@ -10,6 +10,14 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+function Get-Sha256Hex([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        return ([BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($Path))) -replace '-', '')
+    } finally {
+        $sha.Dispose()
+    }
+}
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SeedDir = Split-Path -Parent $ScriptDir
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $SeedDir)
@@ -24,13 +32,13 @@ $bytes = [byte[]]::new($hex.Length / 2); for ($i = 0; $i -lt $bytes.Length; $i++
 
 # Cross-check against built-in certutil -decodehex on pure hex0.hex
 & certutil -f -decodehex (Join-Path $ScriptDir "hex0.hex") (Join-Path $OutDir "hex0_certutil.exe") | Out-Null
-$h0 = (Get-FileHash (Join-Path $OutDir "hex0.exe") -Algorithm SHA256).Hash
-$hC = (Get-FileHash (Join-Path $OutDir "hex0_certutil.exe") -Algorithm SHA256).Hash
+$h0 = Get-Sha256Hex (Join-Path $OutDir "hex0.exe")
+$hC = Get-Sha256Hex (Join-Path $OutDir "hex0_certutil.exe")
 if ($h0 -ne $hC) { throw "hex0.exe PowerShell vs certutil mismatch" }
 
 # Self-reproduction check: hex0.exe(hex0.hex0) == hex0.exe
 & (Join-Path $OutDir "hex0.exe") (Join-Path $ScriptDir "hex0.hex0") (Join-Path $OutDir "hex0_gen2.exe")
-if ((Get-FileHash (Join-Path $OutDir "hex0_gen2.exe") -Algorithm SHA256).Hash -ne $h0) {
+if ((Get-Sha256Hex (Join-Path $OutDir "hex0_gen2.exe")) -ne $h0) {
     throw "hex0.exe self-reproduction mismatch"
 }
 Write-Host "OK [Stage 0]: hex0.exe verified ($($bytes.Length) bytes, SHA256=$h0)"
@@ -38,8 +46,8 @@ Write-Host "OK [Stage 0]: hex0.exe verified ($($bytes.Length) bytes, SHA256=$h0)
 # Stage 1: hex2.exe + self-rebuild fixed point
 & (Join-Path $OutDir "hex0.exe") (Join-Path $ScriptDir "hex2.hex0") (Join-Path $OutDir "hex2.exe")
 & (Join-Path $OutDir "hex2.exe") (Join-Path $ScriptDir "hex2.hex0") (Join-Path $OutDir "hex2_gen2.exe")
-$h2a = (Get-FileHash (Join-Path $OutDir "hex2.exe") -Algorithm SHA256).Hash
-$h2b = (Get-FileHash (Join-Path $OutDir "hex2_gen2.exe") -Algorithm SHA256).Hash
+$h2a = Get-Sha256Hex (Join-Path $OutDir "hex2.exe")
+$h2b = Get-Sha256Hex (Join-Path $OutDir "hex2_gen2.exe")
 if ($h2a -ne $h2b) { throw "hex2.exe fixed-point mismatch" }
 Write-Host "OK [Stage 1]: hex2.exe fixed point verified (SHA256=$h2a)"
 
