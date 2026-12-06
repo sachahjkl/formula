@@ -381,7 +381,7 @@ static void universe_create(Checker *c) {
     static const u32 type_names[] = {
         TYPE_BOOL, TYPE_B8, TYPE_B16, TYPE_B32, TYPE_B64, TYPE_I8, TYPE_I16, TYPE_I32, TYPE_I64, TYPE_I128,
         TYPE_U8, TYPE_U16, TYPE_U32, TYPE_U64, TYPE_U128, TYPE_INT, TYPE_UINT, TYPE_UINTPTR, TYPE_RUNE,
-        TYPE_F32, TYPE_F64, TYPE_RAWPTR, TYPE_STRING, TYPE_CSTRING,
+        TYPE_F32, TYPE_F64, TYPE_RAWPTR, TYPE_STRING, TYPE_CSTRING, TYPE_ANY,
     };
     for (u32 i = 0; i < COUNT_OF(type_names); i++) {
         Text name = c->types->names[type_names[i]];
@@ -912,6 +912,13 @@ static u32 check_struct_type(Checker *c, u32 node, u32 named) {
             }
             u32 f = type_field_add(types, name, c->program->node_types[field]);
             types->field_flags[f] = record_field(s, field_record, 0) & FIELD_USING;
+            u32 tag_tok = record_field(s, field_record, 4);
+            if (tag_tok != 0) {
+                Text raw_tag = token_text(s, tag_tok - 1);
+                if (raw_tag.count >= 2 && (raw_tag.bytes[0] == '`' || raw_tag.bytes[0] == '"')) {
+                    types->field_tags[f] = (Text){raw_tag.bytes + 1, raw_tag.count - 2};
+                }
+            }
             // Unnamed structs are interned structurally, so AST node indices
             // must not distinguish identical shapes.
             types->field_nodes[f] = named != 0 ? field : 0;

@@ -29,6 +29,7 @@ typedef enum Type_Kind {
     KIND_SIMD,             // element, count
     KIND_SOA,              // element: a record; count: each field in an array of count values
     KIND_TYPEID,
+    KIND_ANY,
     KIND_TUPLE,            // fields: the results of a call with several
     KIND_UNTYPED_INTEGER,
     KIND_UNTYPED_FLOAT,
@@ -76,6 +77,7 @@ enum {
     TYPE_STRING,
     TYPE_CSTRING,
     TYPE_TYPEID,
+    TYPE_ANY,
     TYPE_UNTYPED_INTEGER,
     TYPE_UNTYPED_FLOAT,
     TYPE_UNTYPED_BOOLEAN,
@@ -95,6 +97,7 @@ typedef struct Types {
     u32 *elements;
     u64 *counts;
     u32 *bases;
+    u32 *distinct_of;
     u32 *field_firsts;
     u32 *field_counts;   // the parameters of a procedure
     u32 *result_counts;  // the results of a procedure, after its parameters
@@ -104,6 +107,7 @@ typedef struct Types {
 
     // The fields of records, unions, enumerations, procedures and tuples.
     Text *field_names;
+    Text *field_tags;
     u32 *field_types;
     u64 *field_offsets;
     u32 *field_flags;

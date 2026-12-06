@@ -132,7 +132,7 @@ static bool type_wide(Types *types, u32 type) {
 
 bool type_in_memory(Types *types, u32 type) {
     Type_Kind kind = (Type_Kind)types->kinds[type];
-    return kind == KIND_STRUCT || kind == KIND_ARRAY || kind == KIND_UNION || kind == KIND_SLICE || kind == KIND_STRING || kind == KIND_TUPLE ||
+    return kind == KIND_STRUCT || kind == KIND_ARRAY || kind == KIND_UNION || kind == KIND_SLICE || kind == KIND_STRING || kind == KIND_ANY || kind == KIND_TUPLE ||
            kind == KIND_SIMD || kind == KIND_SOA || type_wide(types, type);
 }
 
@@ -213,6 +213,7 @@ static void sysv_classify_fields(Types *types, u32 type, u64 offset, u8 classes[
         }
         case KIND_SLICE:
         case KIND_STRING:
+        case KIND_ANY:
             if (offset != 0) *memory = true;
             else {
                 classes[0] = sysv_merge_class(classes[0], SYSV_INTEGER);
@@ -2117,6 +2118,16 @@ static u32 lower_equal(Lowerer *l, u32 type, u32 a, u32 b) {
     return result;
 }
 
+static u32 any_is_nil(Lowerer *l, u32 value) {
+    u32 zero = constant(l, IR_64, 0);
+    u32 data = emit(l, IR_LOAD, IR_64, value, IR_NO_VALUE, IR_NO_VALUE);
+    u32 id_place = address_add(l, value, 8);
+    u32 id = emit(l, IR_LOAD, IR_64, id_place, IR_NO_VALUE, IR_NO_VALUE);
+    u32 combined = binary_value(l, IR_OR, IR_64, data, id, false);
+    u32 result = binary_value(l, IR_EQUAL, IR_U8, combined, zero, false);
+    return result;
+}
+
 // Whether the slice at the address has no data or no element: Odin calls it nil.
 static u32 slice_empty(Lowerer *l, u32 slice) {
     u32 zero = constant(l, IR_64, 0);
@@ -2184,7 +2195,7 @@ static u32 lower_binary(Lowerer *l, u32 node) {
         u32 left_node = s->node_a[node];
         u32 right_node = s->node_b[node];
         u32 left_conv = l->program->node_conversions[left_node];
-        u32 operand_type = (left_conv != 0 && types->kinds[left_conv] == KIND_UNION) ? left_conv : l->program->node_types[left_node];
+        u32 operand_type = (left_conv != 0 && (types->kinds[left_conv] == KIND_UNION || types->kinds[left_conv] == KIND_ANY)) ? left_conv : l->program->node_types[left_node];
         bool left_is_nil = l->program->node_types[left_node] == TYPE_UNTYPED_NIL ||
                            (node_names_entity(l->program, left_node) && l->program->entities.kinds[l->program->node_entities[left_node]] == ENTITY_NIL);
         bool right_is_nil = l->program->node_types[right_node] == TYPE_UNTYPED_NIL ||
@@ -2337,6 +2348,11 @@ static u32 lower_binary(Lowerer *l, u32 node) {
                 u32 left_empty = slice_empty(l, a);
                 u32 right_empty = slice_empty(l, b);
                 result = binary_value(l, comparison_op(op), IR_U8, left_empty, right_empty, false);
+            } else if (types->kinds[operand_type] == KIND_ANY) {
+                // An `any` against nil: whether each side has both data == nil and id == nil.
+                u32 left_nil = any_is_nil(l, a);
+                u32 right_nil = any_is_nil(l, b);
+                result = binary_value(l, comparison_op(op), IR_U8, left_nil, right_nil, false);
             } else {
                 result = binary_value(l, comparison_op(op), IR_U8, a, b, is_signed);
             }
@@ -2789,6 +2805,29 @@ static u32 lower_expression(Lowerer *l, u32 node) {
         } else {
             result = constant(l, IR_64, 0);
         }
+    } else if (program->node_conversions[node] != 0 && types->kinds[program->node_conversions[node]] == KIND_ANY && types->kinds[from] != KIND_ANY) {
+        // Coerce concrete value to `any{data = &value, id = typeid(from)}`.
+        u32 data_ptr;
+        if (program->node_modes[node] == MODE_VARIABLE) {
+            data_ptr = lower_address(l, node);
+        } else {
+            u32 value = lower_expression_inner(l, node);
+            if (type_in_memory(types, from)) {
+                data_ptr = value;
+            } else {
+                u64 v_size = types->sizes[from] == 0 ? 8 : types->sizes[from];
+                u32 v_align = types->aligns[from] == 0 ? 8 : types->aligns[from];
+                u32 val_slot = slot_new(l, v_size, v_align);
+                store_to(l, val_slot, value, from);
+                data_ptr = val_slot;
+            }
+        }
+        u32 any_slot = slot_new(l, 16, 8);
+        emit(l, IR_STORE, IR_VOID, any_slot, data_ptr, IR_NO_VALUE);
+        u32 id_addr = address_add(l, any_slot, 8);
+        u32 id_val = constant(l, IR_64, (i64)((u64)from + 1));
+        emit(l, IR_STORE, IR_VOID, id_addr, id_val, IR_NO_VALUE);
+        result = any_slot;
     } else {
         result = lower_expression_inner(l, node);
         u32 to = program->node_conversions[node];
@@ -3233,7 +3272,7 @@ static u32 lower_address(Lowerer *l, u32 node) {
             u32 value_node = named ? s->node_b[item] : item;
             u32 address;
             u32 element_type;
-            if (types->kinds[type] == KIND_STRUCT) {
+            if (types->kinds[type] == KIND_STRUCT || types->kinds[type] == KIND_ANY) {
                 u32 field = named ? program->node_entities[item] : types->field_firsts[type] + i;
                 address = address_add(l, slot, types->field_offsets[field]);
                 element_type = types->field_types[field];

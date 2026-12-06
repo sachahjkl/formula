@@ -335,12 +335,24 @@ static bool data_node_is_zero(Program *program, u32 type, u32 node) {
     return result;
 }
 
+static bool entity_is_reflect_rtti_table(Program *program, u32 entity) {
+    Source *s = &program->source;
+    Entities *e = &program->entities;
+    bool result = false;
+    if (e->kinds[entity] == ENTITY_VARIABLE && e->nodes[entity] != 0 && text_equal(e->names[entity], TEXT("__compiler_type_infos"))) {
+        u32 file = file_of_node(s, e->nodes[entity]);
+        u32 mod = s->file_modules[file];
+        if (text_equal(s->module_names[mod], TEXT("reflect"))) result = true;
+    }
+    return result;
+}
+
 bool data_global_is_zero(Program *program, u32 entity) {
     Source *s = &program->source;
     Entities *e = &program->entities;
     bool result = false;
     bool is_rodata = e->kinds[entity] == ENTITY_CONSTANT || (e->flags[entity] & ENTITY_RODATA) != 0;
-    if (!is_rodata) {
+    if (!is_rodata && !entity_is_reflect_rtti_table(program, entity)) {
         u32 declaration = e->nodes[entity];
         u32 values = record_field(s, s->node_a[declaration], 3);
         u32 index = e->value_indexes[entity];
@@ -488,7 +500,490 @@ static u64 page_forward(u64 value) {
     return (value + 4095) & ~(u64)4095;
 }
 
+typedef struct Rtti_Layout {
+    u64 ti_size;
+    u32 ti_align;
+    u64 ti_off_size;
+    u64 ti_off_align;
+    u64 ti_off_id;
+    u64 ti_off_var;
+    u64 var_tag_off;
+    u64 var_tag_size;
+
+    u64 tag_named;
+    u64 tag_integer;
+    u64 tag_float;
+    u64 tag_boolean;
+    u64 tag_string;
+    u64 tag_enum;
+    u64 tag_array;
+    u64 tag_slice;
+    u64 tag_struct;
+    u64 tag_pointer;
+    u64 tag_union;
+    u64 tag_bit_set;
+
+    u64 named_off_name;
+    u64 named_off_base;
+    u64 int_off_signed;
+    u64 str_off_is_cstring;
+    u64 enum_off_base;
+    u64 enum_off_names;
+    u64 enum_off_values;
+    u64 arr_off_elem;
+    u64 arr_off_elem_size;
+    u64 arr_off_count;
+    u64 slice_off_elem;
+    u64 slice_off_esize;
+    u64 struct_off_types;
+    u64 struct_off_names;
+    u64 struct_off_offsets;
+    u64 struct_off_tags;
+    u64 struct_off_count;
+    u64 ptr_off_elem;
+    u64 union_off_variants;
+    u64 union_off_tag_off;
+    u64 union_off_tag_type;
+    u64 bs_off_elem;
+    u64 bs_off_underlying;
+    u64 bs_off_lower;
+    u64 bs_off_upper;
+} Rtti_Layout;
+
+static u32 rtti_find_module_type(Program *program, u32 reflect_mod, Text name) {
+    Source *s = &program->source;
+    Entities *e = &program->entities;
+    u32 result = TYPE_INVALID;
+    for (u32 ent = 0; ent < e->count && result == TYPE_INVALID; ent++) {
+        if (e->kinds[ent] == ENTITY_TYPE && e->nodes[ent] != 0 && text_equal(e->names[ent], name)) {
+            u32 file = file_of_node(s, e->nodes[ent]);
+            if (s->file_modules[file] == reflect_mod) result = e->types[ent];
+        }
+    }
+    return result;
+}
+
+static bool rtti_field_offset(Types *types, u32 struct_type, Text name, u64 *out_off, u32 *out_type) {
+    bool found = false;
+    u32 first = types->field_firsts[struct_type];
+    u32 count = types->field_counts[struct_type];
+    for (u32 i = 0; i < count && !found; i++) {
+        if (text_equal(types->field_names[first + i], name)) {
+            if (out_off != NULL) *out_off = types->field_offsets[first + i];
+            if (out_type != NULL) *out_type = types->field_types[first + i];
+            found = true;
+        }
+    }
+    return found;
+}
+
+static bool rtti_variant_info(Program *program, u32 reflect_mod, u32 union_type, Text name, u32 *out_type, u64 *out_tag) {
+    Types *types = &program->types;
+    u32 vtype = rtti_find_module_type(program, reflect_mod, name);
+    bool found = false;
+    if (vtype != TYPE_INVALID) {
+        u32 first = types->field_firsts[union_type];
+        u32 count = types->field_counts[union_type];
+        bool no_nil = (types->flags[union_type] & TYPE_FLAG_NO_NIL) != 0;
+        for (u32 i = 0; i < count && !found; i++) {
+            if (types->field_types[first + i] == vtype) {
+                *out_type = vtype;
+                *out_tag = no_nil ? (u64)i : (u64)(i + 1);
+                found = true;
+            }
+        }
+    }
+    return found;
+}
+
+static bool rtti_resolve_layout(Program *program, u32 reflect_mod, Rtti_Layout *layout) {
+    Types *types = &program->types;
+    memset(layout, 0, sizeof(*layout));
+    u32 ti_type = rtti_find_module_type(program, reflect_mod, TEXT("Type_Info"));
+    bool ok = ti_type != TYPE_INVALID && types->kinds[ti_type] == KIND_STRUCT;
+    u32 var_type = TYPE_INVALID;
+    if (ok) {
+        layout->ti_size = types->sizes[ti_type];
+        layout->ti_align = types->aligns[ti_type] >= 1 ? types->aligns[ti_type] : 8;
+        ok = rtti_field_offset(types, ti_type, TEXT("size"), &layout->ti_off_size, NULL) &&
+             rtti_field_offset(types, ti_type, TEXT("align"), &layout->ti_off_align, NULL) &&
+             rtti_field_offset(types, ti_type, TEXT("id"), &layout->ti_off_id, NULL) &&
+             rtti_field_offset(types, ti_type, TEXT("variant"), &layout->ti_off_var, &var_type);
+    }
+    if (ok) {
+        ok = var_type != TYPE_INVALID && types->kinds[var_type] == KIND_UNION && types->bases[var_type] != 0;
+    }
+    u32 t_named = 0, t_int = 0, t_flt = 0, t_bool = 0, t_str = 0, t_enum = 0;
+    u32 t_arr = 0, t_slice = 0, t_struct = 0, t_ptr = 0, t_union = 0, t_bs = 0;
+    if (ok) {
+        layout->var_tag_off = types->counts[var_type];
+        layout->var_tag_size = types->sizes[types->bases[var_type]];
+        ok = rtti_variant_info(program, reflect_mod, var_type, TEXT("Type_Info_Named"), &t_named, &layout->tag_named) &&
+             rtti_variant_info(program, reflect_mod, var_type, TEXT("Type_Info_Integer"), &t_int, &layout->tag_integer) &&
+             rtti_variant_info(program, reflect_mod, var_type, TEXT("Type_Info_Float"), &t_flt, &layout->tag_float) &&
+             rtti_variant_info(program, reflect_mod, var_type, TEXT("Type_Info_Boolean"), &t_bool, &layout->tag_boolean) &&
+             rtti_variant_info(program, reflect_mod, var_type, TEXT("Type_Info_String"), &t_str, &layout->tag_string) &&
+             rtti_variant_info(program, reflect_mod, var_type, TEXT("Type_Info_Enum"), &t_enum, &layout->tag_enum) &&
+             rtti_variant_info(program, reflect_mod, var_type, TEXT("Type_Info_Array"), &t_arr, &layout->tag_array) &&
+             rtti_variant_info(program, reflect_mod, var_type, TEXT("Type_Info_Slice"), &t_slice, &layout->tag_slice) &&
+             rtti_variant_info(program, reflect_mod, var_type, TEXT("Type_Info_Struct"), &t_struct, &layout->tag_struct) &&
+             rtti_variant_info(program, reflect_mod, var_type, TEXT("Type_Info_Pointer"), &t_ptr, &layout->tag_pointer) &&
+             rtti_variant_info(program, reflect_mod, var_type, TEXT("Type_Info_Union"), &t_union, &layout->tag_union) &&
+             rtti_variant_info(program, reflect_mod, var_type, TEXT("Type_Info_Bit_Set"), &t_bs, &layout->tag_bit_set);
+    }
+    if (ok) {
+        rtti_field_offset(types, t_named, TEXT("name"), &layout->named_off_name, NULL);
+        rtti_field_offset(types, t_named, TEXT("base"), &layout->named_off_base, NULL);
+        rtti_field_offset(types, t_int, TEXT("signed"), &layout->int_off_signed, NULL);
+        rtti_field_offset(types, t_str, TEXT("is_cstring"), &layout->str_off_is_cstring, NULL);
+        rtti_field_offset(types, t_enum, TEXT("base"), &layout->enum_off_base, NULL);
+        rtti_field_offset(types, t_enum, TEXT("names"), &layout->enum_off_names, NULL);
+        rtti_field_offset(types, t_enum, TEXT("values"), &layout->enum_off_values, NULL);
+        rtti_field_offset(types, t_arr, TEXT("elem"), &layout->arr_off_elem, NULL);
+        rtti_field_offset(types, t_arr, TEXT("elem_size"), &layout->arr_off_elem_size, NULL);
+        rtti_field_offset(types, t_arr, TEXT("count"), &layout->arr_off_count, NULL);
+        rtti_field_offset(types, t_slice, TEXT("elem"), &layout->slice_off_elem, NULL);
+        rtti_field_offset(types, t_slice, TEXT("elem_size"), &layout->slice_off_esize, NULL);
+        rtti_field_offset(types, t_struct, TEXT("types"), &layout->struct_off_types, NULL);
+        rtti_field_offset(types, t_struct, TEXT("names"), &layout->struct_off_names, NULL);
+        rtti_field_offset(types, t_struct, TEXT("offsets"), &layout->struct_off_offsets, NULL);
+        rtti_field_offset(types, t_struct, TEXT("tags"), &layout->struct_off_tags, NULL);
+        rtti_field_offset(types, t_struct, TEXT("field_count"), &layout->struct_off_count, NULL);
+        rtti_field_offset(types, t_ptr, TEXT("elem"), &layout->ptr_off_elem, NULL);
+        rtti_field_offset(types, t_union, TEXT("variants"), &layout->union_off_variants, NULL);
+        rtti_field_offset(types, t_union, TEXT("tag_offset"), &layout->union_off_tag_off, NULL);
+        rtti_field_offset(types, t_union, TEXT("tag_type"), &layout->union_off_tag_type, NULL);
+        rtti_field_offset(types, t_bs, TEXT("elem"), &layout->bs_off_elem, NULL);
+        rtti_field_offset(types, t_bs, TEXT("underlying"), &layout->bs_off_underlying, NULL);
+        rtti_field_offset(types, t_bs, TEXT("lower"), &layout->bs_off_lower, NULL);
+        rtti_field_offset(types, t_bs, TEXT("upper"), &layout->bs_off_upper, NULL);
+    }
+    return ok;
+}
+
+static bool rtti_mark_type(u8 *marked, Types *types, u32 tid) {
+    bool added = false;
+    if (tid > 0 && tid < types->count && !marked[tid]) {
+        Type_Kind k = (Type_Kind)types->kinds[tid];
+        bool skip = k == KIND_INVALID || k == KIND_VOID || k == KIND_TUPLE || k == KIND_POLYMORPHIC ||
+                    k == KIND_UNTYPED_INTEGER || k == KIND_UNTYPED_FLOAT || k == KIND_UNTYPED_BOOLEAN ||
+                    k == KIND_UNTYPED_STRING || k == KIND_UNTYPED_RUNE || k == KIND_UNTYPED_NIL;
+        if (!skip) {
+            marked[tid] = 1;
+            added = true;
+        }
+    }
+    return added;
+}
+
+static bool rtti_is_named_wrapper(Types *types, u32 tid) {
+    Type_Kind k = (Type_Kind)types->kinds[tid];
+    bool result = types->distinct_of[tid] == 0 && types->names[tid].count > 0 &&
+                  (k == KIND_STRUCT || k == KIND_UNION || k == KIND_ENUM || k == KIND_BIT_SET);
+    return result;
+}
+
+static void rtti_write_u64(Program *program, u64 offset, u64 value) {
+    memcpy(program->rodata.base + offset, &value, 8);
+}
+
+static void rtti_write_scalar(Program *program, u64 offset, u64 size, u64 value) {
+    if (size >= 1 && size <= 8) memcpy(program->rodata.base + offset, &value, size);
+}
+
+static void rtti_write_string(Program *program, u64 offset, Text text) {
+    if (text.count > 0) {
+        u64 str_off = data_string_bytes(program, text);
+        data_pointer(program, SECTION_RODATA, offset, SECTION_RODATA, str_off);
+        rtti_write_u64(program, offset + 8, text.count);
+    }
+}
+
+void data_emit_compiler_rtti(Program *program) {
+    Source *s = &program->source;
+    Types *types = &program->types;
+    Entities *e = &program->entities;
+    Constants *k = &program->constants;
+
+    u32 rtti_entity = 0xFFFFFFFFu;
+    u32 reflect_mod = 0;
+    for (u32 ent = 0; ent < e->count && rtti_entity == 0xFFFFFFFFu; ent++) {
+        if (entity_is_reflect_rtti_table(program, ent)) {
+            rtti_entity = ent;
+            reflect_mod = s->file_modules[file_of_node(s, e->nodes[ent])];
+        }
+    }
+    if (rtti_entity == 0xFFFFFFFFu || program->global_offsets[rtti_entity] == 0) return;
+
+    u64 global_off = program->global_offsets[rtti_entity] - 1;
+    u64 existing_len = 0;
+    memcpy(&existing_len, program->data.base + global_off + 8, 8);
+    if (existing_len != 0) return;
+
+    Rtti_Layout layout;
+    if (!rtti_resolve_layout(program, reflect_mod, &layout)) return;
+
+    u32 tc = types->count;
+    if (tc <= 1) return;
+
+    Arena *conflicts[1] = {program->lists};
+    Temp scratch = scratch_begin(conflicts, 1);
+    u8 *marked = ARENA_PUSH_ARRAY(scratch.arena, u8, tc);
+    u64 *outer_off = ARENA_PUSH_ARRAY(scratch.arena, u64, tc);
+    u64 *inner_off = ARENA_PUSH_ARRAY(scratch.arena, u64, tc);
+
+    // Collect root types from `any` coercions and `typeid` constants across AST nodes, snapshots, and constant entities.
+    for (u32 n = 1; n < s->node_count; n++) {
+        if (program->node_conversions[n] == TYPE_ANY) {
+            rtti_mark_type(marked, types, program->node_types[n]);
+        }
+        if (program->node_types[n] == TYPE_TYPEID && program->node_modes[n] == MODE_CONSTANT) {
+            u64 raw_id = k->integers[program->node_constants[n]].low;
+            if (raw_id > 0 && raw_id - 1 < tc) rtti_mark_type(marked, types, (u32)(raw_id - 1));
+        }
+    }
+    for (u32 p = 0; p < program->procedure_count; p++) {
+        Snapshot *snap = program->procedure_snapshots[p];
+        if (snap == NULL) continue;
+        for (u32 i = 0; i < snap->count; i++) {
+            if (snap->conversions[i] == TYPE_ANY) {
+                rtti_mark_type(marked, types, snap->types[i]);
+            }
+            if (snap->types[i] == TYPE_TYPEID && snap->modes[i] == MODE_CONSTANT) {
+                u64 raw_id = k->integers[snap->constants[i]].low;
+                if (raw_id > 0 && raw_id - 1 < tc) rtti_mark_type(marked, types, (u32)(raw_id - 1));
+            }
+        }
+    }
+    for (u32 ent = 0; ent < e->count; ent++) {
+        if (e->kinds[ent] == ENTITY_CONSTANT && e->types[ent] == TYPE_TYPEID) {
+            u64 raw_id = k->integers[e->constants[ent]].low;
+            if (raw_id > 0 && raw_id - 1 < tc) rtti_mark_type(marked, types, (u32)(raw_id - 1));
+        }
+    }
+
+    // Transitive closure over distinct bases, element types, struct fields, union variants, enum/bit_set backings.
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        for (u32 tid = 1; tid < tc; tid++) {
+            if (!marked[tid]) continue;
+            if (types->distinct_of[tid] != 0) {
+                if (rtti_mark_type(marked, types, types->distinct_of[tid])) progress = true;
+                continue;
+            }
+            Type_Kind kind = (Type_Kind)types->kinds[tid];
+            if (kind == KIND_POINTER || kind == KIND_MULTI_POINTER || kind == KIND_SLICE || kind == KIND_ARRAY || kind == KIND_SIMD) {
+                if (rtti_mark_type(marked, types, types->elements[tid])) progress = true;
+            } else if (kind == KIND_ENUM) {
+                u32 backing = types->bases[tid] != 0 ? types->bases[tid] : TYPE_INT;
+                if (rtti_mark_type(marked, types, backing)) progress = true;
+            } else if (kind == KIND_STRUCT) {
+                u32 first = types->field_firsts[tid];
+                u32 count = types->field_counts[tid];
+                for (u32 i = 0; i < count; i++) {
+                    if (rtti_mark_type(marked, types, types->field_types[first + i])) progress = true;
+                }
+            } else if (kind == KIND_UNION) {
+                u32 first = types->field_firsts[tid];
+                u32 count = types->field_counts[tid];
+                for (u32 i = 0; i < count; i++) {
+                    if (rtti_mark_type(marked, types, types->field_types[first + i])) progress = true;
+                }
+                if (types->bases[tid] != 0) {
+                    if (rtti_mark_type(marked, types, types->bases[tid])) progress = true;
+                }
+            } else if (kind == KIND_BIT_SET) {
+                if (rtti_mark_type(marked, types, types->elements[tid])) progress = true;
+                if (types->bases[tid] != 0 && rtti_mark_type(marked, types, types->bases[tid])) progress = true;
+            }
+        }
+    }
+
+    // Pass A: reserve `.rodata` storage for every descriptor so cyclic pointers resolve in Pass B.
+    u32 count = 0;
+    for (u32 tid = 1; tid < tc; tid++) {
+        if (!marked[tid]) continue;
+        outer_off[tid] = data_reserve(program, SECTION_RODATA, layout.ti_size, layout.ti_align);
+        if (rtti_is_named_wrapper(types, tid)) {
+            inner_off[tid] = data_reserve(program, SECTION_RODATA, layout.ti_size, layout.ti_align);
+        }
+        count++;
+    }
+
+    if (count > 0) {
+        // Pass B: populate every descriptor and its static arrays.
+        for (u32 tid = 1; tid < tc; tid++) {
+            if (!marked[tid]) continue;
+            u64 out = outer_off[tid];
+            u64 align_val = types->aligns[tid] >= 1 ? (u64)types->aligns[tid] : 1;
+            u64 type_id_val = (u64)tid + 1;
+            rtti_write_u64(program, out + layout.ti_off_size, types->sizes[tid]);
+            rtti_write_u64(program, out + layout.ti_off_align, align_val);
+            rtti_write_u64(program, out + layout.ti_off_id, type_id_val);
+
+            if (types->distinct_of[tid] != 0) {
+                u64 vbase = out + layout.ti_off_var;
+                rtti_write_string(program, vbase + layout.named_off_name, types->names[tid]);
+                u32 base_tid = types->distinct_of[tid];
+                if (base_tid > 0 && base_tid < tc && marked[base_tid]) {
+                    data_pointer(program, SECTION_RODATA, vbase + layout.named_off_base, SECTION_RODATA, outer_off[base_tid]);
+                }
+                rtti_write_scalar(program, vbase + layout.var_tag_off, layout.var_tag_size, layout.tag_named);
+                continue;
+            }
+
+            u64 dst = out;
+            if (rtti_is_named_wrapper(types, tid)) {
+                u64 vbase = out + layout.ti_off_var;
+                rtti_write_string(program, vbase + layout.named_off_name, types->names[tid]);
+                data_pointer(program, SECTION_RODATA, vbase + layout.named_off_base, SECTION_RODATA, inner_off[tid]);
+                rtti_write_scalar(program, vbase + layout.var_tag_off, layout.var_tag_size, layout.tag_named);
+
+                dst = inner_off[tid];
+                rtti_write_u64(program, dst + layout.ti_off_size, types->sizes[tid]);
+                rtti_write_u64(program, dst + layout.ti_off_align, align_val);
+                rtti_write_u64(program, dst + layout.ti_off_id, type_id_val);
+            }
+
+            u64 vbase = dst + layout.ti_off_var;
+            Type_Kind kind = (Type_Kind)types->kinds[tid];
+            if (kind == KIND_INTEGER) {
+                u64 is_signed = (types->flags[tid] & TYPE_FLAG_SIGNED) != 0 ? 1 : 0;
+                rtti_write_scalar(program, vbase + layout.int_off_signed, 1, is_signed);
+                rtti_write_scalar(program, vbase + layout.var_tag_off, layout.var_tag_size, layout.tag_integer);
+            } else if (kind == KIND_FLOAT) {
+                rtti_write_scalar(program, vbase + layout.var_tag_off, layout.var_tag_size, layout.tag_float);
+            } else if (kind == KIND_BOOLEAN) {
+                rtti_write_scalar(program, vbase + layout.var_tag_off, layout.var_tag_size, layout.tag_boolean);
+            } else if (kind == KIND_STRING || kind == KIND_CSTRING) {
+                rtti_write_scalar(program, vbase + layout.str_off_is_cstring, 1, kind == KIND_CSTRING ? 1 : 0);
+                rtti_write_scalar(program, vbase + layout.var_tag_off, layout.var_tag_size, layout.tag_string);
+            } else if (kind == KIND_RAWPTR) {
+                rtti_write_scalar(program, vbase + layout.var_tag_off, layout.var_tag_size, layout.tag_pointer);
+            } else if (kind == KIND_POINTER || kind == KIND_MULTI_POINTER) {
+                u32 elem = types->elements[tid];
+                if (elem > 0 && elem < tc && marked[elem]) {
+                    data_pointer(program, SECTION_RODATA, vbase + layout.ptr_off_elem, SECTION_RODATA, outer_off[elem]);
+                }
+                rtti_write_scalar(program, vbase + layout.var_tag_off, layout.var_tag_size, layout.tag_pointer);
+            } else if (kind == KIND_SLICE) {
+                u32 elem = types->elements[tid];
+                if (elem > 0 && elem < tc && marked[elem]) {
+                    data_pointer(program, SECTION_RODATA, vbase + layout.slice_off_elem, SECTION_RODATA, outer_off[elem]);
+                    rtti_write_u64(program, vbase + layout.slice_off_esize, types->sizes[elem]);
+                }
+                rtti_write_scalar(program, vbase + layout.var_tag_off, layout.var_tag_size, layout.tag_slice);
+            } else if (kind == KIND_ARRAY || kind == KIND_SIMD) {
+                u32 elem = types->elements[tid];
+                if (elem > 0 && elem < tc && marked[elem]) {
+                    data_pointer(program, SECTION_RODATA, vbase + layout.arr_off_elem, SECTION_RODATA, outer_off[elem]);
+                    rtti_write_u64(program, vbase + layout.arr_off_elem_size, types->sizes[elem]);
+                }
+                rtti_write_u64(program, vbase + layout.arr_off_count, types->counts[tid]);
+                rtti_write_scalar(program, vbase + layout.var_tag_off, layout.var_tag_size, layout.tag_array);
+            } else if (kind == KIND_ENUM) {
+                u32 backing = types->bases[tid] != 0 ? types->bases[tid] : TYPE_INT;
+                if (backing > 0 && backing < tc && marked[backing]) {
+                    data_pointer(program, SECTION_RODATA, vbase + layout.enum_off_base, SECTION_RODATA, outer_off[backing]);
+                }
+                u32 mc = types->field_counts[tid];
+                u32 first = types->field_firsts[tid];
+                if (mc > 0) {
+                    u64 names_arr = data_reserve(program, SECTION_RODATA, (u64)mc * 16, 8);
+                    u64 vals_arr = data_reserve(program, SECTION_RODATA, (u64)mc * 8, 8);
+                    for (u32 ei = 0; ei < mc; ei++) {
+                        rtti_write_string(program, names_arr + (u64)ei * 16, types->field_names[first + ei]);
+                        rtti_write_u64(program, vals_arr + (u64)ei * 8, types->field_values[first + ei].low);
+                    }
+                    data_pointer(program, SECTION_RODATA, vbase + layout.enum_off_names, SECTION_RODATA, names_arr);
+                    rtti_write_u64(program, vbase + layout.enum_off_names + 8, mc);
+                    data_pointer(program, SECTION_RODATA, vbase + layout.enum_off_values, SECTION_RODATA, vals_arr);
+                    rtti_write_u64(program, vbase + layout.enum_off_values + 8, mc);
+                }
+                rtti_write_scalar(program, vbase + layout.var_tag_off, layout.var_tag_size, layout.tag_enum);
+            } else if (kind == KIND_STRUCT) {
+                u32 fc = types->field_counts[tid];
+                u32 first = types->field_firsts[tid];
+                if (fc > 0) {
+                    u64 types_arr = data_reserve(program, SECTION_RODATA, (u64)fc * 8, 8);
+                    u64 names_arr = data_reserve(program, SECTION_RODATA, (u64)fc * 16, 8);
+                    u64 offs_arr = data_reserve(program, SECTION_RODATA, (u64)fc * 8, 8);
+                    u64 tags_arr = data_reserve(program, SECTION_RODATA, (u64)fc * 16, 8);
+                    for (u32 fi = 0; fi < fc; fi++) {
+                        u32 ftid = types->field_types[first + fi];
+                        if (ftid > 0 && ftid < tc && marked[ftid]) {
+                            data_pointer(program, SECTION_RODATA, types_arr + (u64)fi * 8, SECTION_RODATA, outer_off[ftid]);
+                        }
+                        rtti_write_string(program, names_arr + (u64)fi * 16, types->field_names[first + fi]);
+                        rtti_write_u64(program, offs_arr + (u64)fi * 8, types->field_offsets[first + fi]);
+                        rtti_write_string(program, tags_arr + (u64)fi * 16, types->field_tags[first + fi]);
+                    }
+                    data_pointer(program, SECTION_RODATA, vbase + layout.struct_off_types, SECTION_RODATA, types_arr);
+                    rtti_write_u64(program, vbase + layout.struct_off_types + 8, fc);
+                    data_pointer(program, SECTION_RODATA, vbase + layout.struct_off_names, SECTION_RODATA, names_arr);
+                    rtti_write_u64(program, vbase + layout.struct_off_names + 8, fc);
+                    data_pointer(program, SECTION_RODATA, vbase + layout.struct_off_offsets, SECTION_RODATA, offs_arr);
+                    rtti_write_u64(program, vbase + layout.struct_off_offsets + 8, fc);
+                    data_pointer(program, SECTION_RODATA, vbase + layout.struct_off_tags, SECTION_RODATA, tags_arr);
+                    rtti_write_u64(program, vbase + layout.struct_off_tags + 8, fc);
+                }
+                rtti_write_scalar(program, vbase + layout.struct_off_count, 4, fc);
+                rtti_write_scalar(program, vbase + layout.var_tag_off, layout.var_tag_size, layout.tag_struct);
+            } else if (kind == KIND_UNION) {
+                u32 vc = types->field_counts[tid];
+                u32 first = types->field_firsts[tid];
+                if (vc > 0) {
+                    u64 vars_arr = data_reserve(program, SECTION_RODATA, (u64)vc * 8, 8);
+                    for (u32 vi = 0; vi < vc; vi++) {
+                        u32 vtid = types->field_types[first + vi];
+                        if (vtid > 0 && vtid < tc && marked[vtid]) {
+                            data_pointer(program, SECTION_RODATA, vars_arr + (u64)vi * 8, SECTION_RODATA, outer_off[vtid]);
+                        }
+                    }
+                    data_pointer(program, SECTION_RODATA, vbase + layout.union_off_variants, SECTION_RODATA, vars_arr);
+                    rtti_write_u64(program, vbase + layout.union_off_variants + 8, vc);
+                }
+                rtti_write_u64(program, vbase + layout.union_off_tag_off, types->counts[tid]);
+                u32 tag_tid = types->bases[tid];
+                if (tag_tid > 0 && tag_tid < tc && marked[tag_tid]) {
+                    data_pointer(program, SECTION_RODATA, vbase + layout.union_off_tag_type, SECTION_RODATA, outer_off[tag_tid]);
+                }
+                rtti_write_scalar(program, vbase + layout.var_tag_off, layout.var_tag_size, layout.tag_union);
+            } else if (kind == KIND_BIT_SET) {
+                u32 elem = types->elements[tid];
+                if (elem > 0 && elem < tc && marked[elem]) {
+                    data_pointer(program, SECTION_RODATA, vbase + layout.bs_off_elem, SECTION_RODATA, outer_off[elem]);
+                }
+                u32 backing = types->bases[tid];
+                if (backing > 0 && backing < tc && marked[backing]) {
+                    data_pointer(program, SECTION_RODATA, vbase + layout.bs_off_underlying, SECTION_RODATA, outer_off[backing]);
+                }
+                i64 low = (i64)types->counts[tid];
+                rtti_write_u64(program, vbase + layout.bs_off_lower, (u64)low);
+                i64 upper = low + (i64)(types->sizes[tid] * 8) - 1;
+                rtti_write_u64(program, vbase + layout.bs_off_upper, (u64)upper);
+                rtti_write_scalar(program, vbase + layout.var_tag_off, layout.var_tag_size, layout.tag_bit_set);
+            }
+        }
+
+        u64 table_off = data_reserve(program, SECTION_RODATA, (u64)count * 8, 8);
+        u32 idx = 0;
+        for (u32 tid = 1; tid < tc; tid++) {
+            if (!marked[tid]) continue;
+            data_pointer(program, SECTION_RODATA, table_off + (u64)idx * 8, SECTION_RODATA, outer_off[tid]);
+            idx++;
+        }
+        data_pointer(program, SECTION_DATA, global_off, SECTION_RODATA, table_off);
+        u64 count_u64 = (u64)count;
+        memcpy(program->data.base + global_off + 8, &count_u64, 8);
+    }
+
+    scratch_end(scratch);
+}
+
 bool data_image(Arena *arena, Program *program) {
+    data_emit_compiler_rtti(program);
     u64 code_size = program->code_size;
     u64 rodata_size = program->rodata.used;
     u64 data_size = program->data.used;

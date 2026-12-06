@@ -312,10 +312,10 @@ static Operand check_value_selector(Checker *c, u32 node) {
             } else {
                 error_at(c, node, "an Atomic(T) value has no plain field access: use .load(), .store(), .add(), .sub(), .and(), .or(), .xor(), .exchange(), .compare_exchange() or op=");
             }
-        } else if (kind != KIND_STRUCT && kind != KIND_UNION) {
+        } else if (kind != KIND_STRUCT && kind != KIND_UNION && kind != KIND_ANY) {
             error_with_type(c, node, "a selector takes a record, and this value is of the type", operand.type);
         } else {
-            u32 field = kind == KIND_STRUCT ? field_find(types, type, name) : 0;
+            u32 field = (kind == KIND_STRUCT || kind == KIND_ANY) ? field_find(types, type, name) : 0;
             u64 extra = 0;
             u32 deref_count = 0;
             if (field == 0 && kind == KIND_STRUCT) {
@@ -466,7 +466,7 @@ Operand check_compound(Checker *c, u32 node, u32 expected) {
     bool ok = type != TYPE_INVALID;
     if (!ok && type_node == 0) error_at(c, node, "a compound literal needs a type, from itself or from its place");
     Type_Kind kind = ok ? (Type_Kind)types->kinds[type] : KIND_INVALID;
-    if (ok && kind == KIND_STRUCT) {
+    if (ok && (kind == KIND_STRUCT || kind == KIND_ANY)) {
         u32 first = types->field_firsts[type];
         u32 field_count = types->field_counts[type];
         bool named = count > 0 && s->node_kinds[items[0]] == NODE_FIELD_VALUE;

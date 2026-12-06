@@ -1455,6 +1455,7 @@ static Operand run_expression_native(Checker *c, u32 node, u32 expression, u32 t
             bool constant = e->kinds[entity] == ENTITY_CONSTANT && type_in_memory(types, entity_type);
             if (typed && (variable || constant)) data_global(program, entity);
         }
+        data_emit_compiler_rtti(program);
     }
 
     // Discover and lower the transitive call/reference graph for this #run.

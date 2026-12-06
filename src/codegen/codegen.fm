@@ -194,6 +194,7 @@ Codegen :: struct {
 	defer_rodata:      bool,
 	rodata_ops:        []Rodata_Op,
 	rodata_op_count:   u32,
+	failed:            bool,
 }
 
 // Returns a 16-byte-aligned stack temp size (minimum 16) large enough for any SIMD vector (128/256/512-bit).
@@ -425,7 +426,10 @@ add_patch :: proc(cg: ^Codegen, kind: Patch_Kind, code_offset: u32, target: u32)
 	if int(cg.patch_count) >= len(cg.patches) {
 		new_cap := 4096 if len(cg.patches) == 0 else len(cg.patches) * 2
 		raw, ok := memory.arena_allocate_bytes_uninitialized(cg.arena, new_cap * size_of(Patch), align_of(Patch))
-		if !ok do return
+		if !ok {
+			cg.failed = true
+			return
+		}
 		next := ([^]Patch)(raw_data(raw))[:new_cap]
 		if cg.patch_count > 0 {
 			_ = memory.bytes_copy(raw[:int(cg.patch_count) * size_of(Patch)], ([^]u8)(raw_data(cg.patches))[:int(cg.patch_count) * size_of(Patch)])
@@ -1526,12 +1530,18 @@ add_rodata_op :: proc(cg: ^Codegen, op: Rodata_Op) -> u32 {
 		// Clone string bytes into `cg.arena` so transient SSA scratch resets cannot invalidate `item.text`.
 		if cloned, cok := memory.arena_clone_string(cg.arena, item.text); cok {
 			item.text = cloned
+		} else {
+			cg.failed = true
+			return RODATA_LOCAL_BIT
 		}
 	}
 	if int(cg.rodata_op_count) >= len(cg.rodata_ops) {
 		new_cap := 1024 if len(cg.rodata_ops) == 0 else len(cg.rodata_ops) * 2
 		raw, ok := memory.arena_allocate_bytes_uninitialized(cg.arena, new_cap * size_of(Rodata_Op), align_of(Rodata_Op))
-		if !ok do return RODATA_LOCAL_BIT
+		if !ok {
+			cg.failed = true
+			return RODATA_LOCAL_BIT
+		}
 		next := ([^]Rodata_Op)(raw_data(raw))[:new_cap]
 		if cg.rodata_op_count > 0 {
 			_ = memory.bytes_copy(raw[:int(cg.rodata_op_count) * size_of(Rodata_Op)], ([^]u8)(raw_data(cg.rodata_ops))[:int(cg.rodata_op_count) * size_of(Rodata_Op)])
@@ -3217,10 +3227,10 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				}
 			}
 		}
-		// Non-lvalue struct base (e.g. `call().field`): materialize to temporary stack slot.
+		// Non-lvalue struct/any base (e.g. `call().field`): materialize to temporary stack slot.
 		if n.a != parser.NO_NODE && f.node_types[n.a] != checker.TYPE_INVALID {
 			bt := checker.type_unwrap_distinct(p, f.node_types[n.a])
-			if p.types[bt].kind == .Struct && !is_lvalue(cg, n.a) {
+			if (p.types[bt].kind == .Struct || p.types[bt].kind == .Any) && !is_lvalue(cg, n.a) {
 				sym := f.node_symbols[node]
 				spill := u32(memory.align_forward(int(p.types[bt].size), 16))
 				if spill < 16 do spill = 16
@@ -3637,6 +3647,21 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 			emit_expr_into(cg, slice_node, REG_RDI)
 			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 8, 8, false) // len
 			cg_add_rsp(cg, 16)
+			emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+			emit_setcc_al(&cg.code, CC_E if tk == .Equal_Equal else CC_NE)
+			return
+		}
+		// Any == nil / != nil (check data == nil && id == nil).
+		if (tk == .Equal_Equal || tk == .Bang_Equal) && (p.types[lt].kind == .Any || p.types[rt].kind == .Any) {
+			any_node := n.a
+			if f.ast.nodes[n.a].kind == .Expr_Nil || lt == checker.TYPE_NIL do any_node = n.b
+			cg_sub_rsp(cg, 16)
+			emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+			emit_expr_into(cg, any_node, REG_RDI)
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+			emit_load_mem(&cg.code, REG_RDX, REG_RSP, 8, 8, false)
+			cg_add_rsp(cg, 16)
+			emit_alu_rr(&cg.code, 0x09, REG_RAX, REG_RDX)
 			emit_test_rr(&cg.code, REG_RAX, REG_RAX)
 			emit_setcc_al(&cg.code, CC_E if tk == .Equal_Equal else CC_NE)
 			return
@@ -6912,6 +6937,51 @@ emit_expr_to_type :: proc(cg: ^Codegen, node: u32, dst_reg: u8, dst_type: u32) {
 	p := cg.program
 	f := &p.files[cg.file_index]
 	src_type := f.node_types[node]
+	if dst_type != checker.TYPE_INVALID && p.types[dst_type].kind == .Any && src_type != dst_type {
+		if src_type == checker.TYPE_NIL || f.ast.nodes[node].kind == .Expr_Nil {
+			emit_mov_ri64(&cg.code, REG_RAX, 0)
+			emit_store_mem(&cg.code, dst_reg, 0, REG_RAX, 8)
+			emit_store_mem(&cg.code, dst_reg, 8, REG_RAX, 8)
+			return
+		}
+		concrete := checker.checker_any_concrete_type(p, src_type)
+		slot_tag := f.any_temp_locals[node] if len(f.any_temp_locals) > int(node) else u32(0)
+		cg_push(cg, dst_reg)
+		if slot_tag == 0xFFFF_FFFF {
+			emit_addr(cg, node)
+			cg_pop(cg, REG_RDI)
+			emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+			emit_mov_ri64(&cg.code, REG_RAX, u64(concrete))
+			emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
+			return
+		}
+		if slot_tag > 0 {
+			tmp_lid := slot_tag - 1
+			emit_lea_mem(&cg.code, REG_RDI, REG_RBP, local_stack_offset(cg, tmp_lid))
+			emit_expr_to_type(cg, node, REG_RDI, concrete)
+			emit_lea_mem(&cg.code, REG_RAX, REG_RBP, local_stack_offset(cg, tmp_lid))
+			cg_pop(cg, REG_RDI)
+			emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+			emit_mov_ri64(&cg.code, REG_RAX, u64(concrete))
+			emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
+			return
+		}
+		// Global initializer or default parameter fallback: store value in static `.data`.
+		ct := p.types[concrete]
+		al := ct.align if ct.align >= 1 else u32(1)
+		sz := ct.size if ct.size >= 1 else u32(1)
+		cg.data_size = u32(memory.align_forward(int(cg.data_size), int(al)))
+		data_off := cg.data_size
+		cg.data_size += sz
+		emit_addr_patchable(cg, REG_RDI, .Data_64, data_off)
+		emit_expr_to_type(cg, node, REG_RDI, concrete)
+		emit_addr_patchable(cg, REG_RAX, .Data_64, data_off)
+		cg_pop(cg, REG_RDI)
+		emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+		emit_mov_ri64(&cg.code, REG_RAX, u64(concrete))
+		emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
+		return
+	}
 	if dst_type != checker.TYPE_INVALID && p.types[dst_type].kind == .Union && src_type != dst_type {
 		ut := p.types[dst_type]
 		if src_type == checker.TYPE_NIL || f.ast.nodes[node].kind == .Expr_Nil {
@@ -8020,7 +8090,7 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 		}
 		if n.a != parser.NO_NODE && f.node_types[n.a] != checker.TYPE_INVALID {
 			bt := checker.type_unwrap_distinct(p, f.node_types[n.a])
-			if p.types[bt].kind == .Struct && !is_lvalue(cg, n.a) {
+			if (p.types[bt].kind == .Struct || p.types[bt].kind == .Any) && !is_lvalue(cg, n.a) {
 				sym := f.node_symbols[node]
 				spill := u32(memory.align_forward(int(p.types[bt].size), 16))
 				if spill < 16 do spill = 16
@@ -8205,6 +8275,10 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 			cg_pop(cg, REG_RDI)
 			return
 		}
+		if n.kind == .Expr_Cast && tid != checker.TYPE_INVALID && p.types[tid].kind == .Any {
+			emit_expr_to_type(cg, n.b, dst_reg, tid)
+			return
+		}
 		// e.g. `transmute([]u8)str` or `transmute(string)bytes` (same 16-byte layout).
 		emit_expr_into(cg, n.b, dst_reg)
 		return
@@ -8309,7 +8383,7 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 					return
 				}
 			}
-			if p.types[checker.type_unwrap_distinct(p, target_t)].kind == .Union {
+			if p.types[checker.type_unwrap_distinct(p, target_t)].kind == .Union || p.types[checker.type_unwrap_distinct(p, target_t)].kind == .Any {
 				emit_expr_to_type(cg, n.b, dst_reg, target_t)
 				return
 			}
@@ -9212,7 +9286,7 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 			emit_zero_bytes_const(&cg.code, t.size)
 		}
 
-		if t.kind == .Struct {
+		if t.kind == .Struct || t.kind == .Any {
 			pos := u32(0)
 			cur := n.b
 			for cur != parser.NO_NODE {

@@ -42,12 +42,14 @@ bool types_create(Types *types, Arena *arena, u32 node_count) {
     types->elements = ARENA_PUSH_ARRAY(arena, u32, TYPES_CAPACITY);
     types->counts = ARENA_PUSH_ARRAY(arena, u64, TYPES_CAPACITY);
     types->bases = ARENA_PUSH_ARRAY(arena, u32, TYPES_CAPACITY);
+    types->distinct_of = ARENA_PUSH_ARRAY(arena, u32, TYPES_CAPACITY);
     types->field_firsts = ARENA_PUSH_ARRAY(arena, u32, TYPES_CAPACITY);
     types->field_counts = ARENA_PUSH_ARRAY(arena, u32, TYPES_CAPACITY);
     types->result_counts = ARENA_PUSH_ARRAY(arena, u32, TYPES_CAPACITY);
     types->names = ARENA_PUSH_ARRAY(arena, Text, TYPES_CAPACITY);
     types->field_capacity = FIELDS_CAPACITY;
     types->field_names = ARENA_PUSH_ARRAY(arena, Text, FIELDS_CAPACITY);
+    types->field_tags = ARENA_PUSH_ARRAY(arena, Text, FIELDS_CAPACITY);
     types->field_types = ARENA_PUSH_ARRAY(arena, u32, FIELDS_CAPACITY);
     types->field_offsets = ARENA_PUSH_ARRAY(arena, u64, FIELDS_CAPACITY);
     types->field_flags = ARENA_PUSH_ARRAY(arena, u32, FIELDS_CAPACITY);
@@ -87,6 +89,14 @@ bool types_create(Types *types, Arena *arena, u32 node_count) {
     builtin(types, TYPE_STRING, "string", KIND_STRING, 16, 8, 0);
     builtin(types, TYPE_CSTRING, "cstring", KIND_CSTRING, 8, 8, 0);
     builtin(types, TYPE_TYPEID, "typeid", KIND_TYPEID, 8, 8, 0);
+    builtin(types, TYPE_ANY, "any", KIND_ANY, 16, 8, 0);
+    u32 any_first = types->field_count;
+    u32 any_data = type_field_add(types, TEXT("data"), TYPE_RAWPTR);
+    u32 any_id = type_field_add(types, TEXT("id"), TYPE_TYPEID);
+    types->field_offsets[any_data] = 0;
+    types->field_offsets[any_id] = 8;
+    types->field_firsts[TYPE_ANY] = any_first;
+    types->field_counts[TYPE_ANY] = 2;
     builtin(types, TYPE_UNTYPED_INTEGER, "untyped integer", KIND_UNTYPED_INTEGER, 0, 1, TYPE_FLAG_SIGNED);
     builtin(types, TYPE_UNTYPED_FLOAT, "untyped float", KIND_UNTYPED_FLOAT, 0, 1, 0);
     builtin(types, TYPE_UNTYPED_BOOLEAN, "untyped boolean", KIND_UNTYPED_BOOLEAN, 0, 1, 0);
@@ -450,6 +460,7 @@ u32 type_distinct(Types *types, u32 of) {
     types->elements[result] = types->elements[of];
     types->counts[result] = types->counts[of];
     types->bases[result] = types->bases[of];
+    types->distinct_of[result] = of;
     types->field_firsts[result] = types->field_firsts[of];
     types->field_counts[result] = types->field_counts[of];
     types->result_counts[result] = types->result_counts[of];

@@ -253,7 +253,7 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 ## What formula drops from Odin
 
 - **The implicit context of Odin.** formula has its own ([context.md](context.md)). modus uses none of the Odin context in `src`.
-- **`[dynamic]T`, `map`, `any` and run-time type information** as parts of the language. Type information is a compile-time value; a program that needs it at run time writes its tables with `#run`. The `src` of modus has 1 `[dynamic]T`, no `map`, 3 `any` in 1 file and no `type_info_of` (report of 2026-12-01).
+- **`[dynamic]T` and `map`** as built-in language types (they live in `std:collections` with explicit allocator ownership). Built-in `any` (`{data: rawptr, id: typeid}`) and `..any` variadic parameters are supported with demand-driven `.rodata` RTTI emitted only when `std:reflect.__compiler_type_infos` is reachable, keeping binary size and startup cost zero for programs that do not use reflection.
 - **`core:`.** The library of formula is `base:` (the runtime, the intrinsics, arenas, `Array`, `Map`). modus imports `core:` only in its copy of the cryptography of Odin, which is then a source module of modus.
 - **The linker of the host for `#foreign` blocks.** A declaration with no body names an import; on Linux, the ELF wrapper fills the imports that reach the system ([../infrastructure/outputs.md](../infrastructure/outputs.md)).
 - **Matrices, `bit_field`, `#relative`, `#unroll`.** The `src` of modus uses none (report of 2026-12-01).

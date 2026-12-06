@@ -57,6 +57,8 @@ void data_reset_for_generate(Program *program);
 // Collects procedure indices referenced by a constant initializer node without
 // mutating section buffers.
 void data_collect_procedures(Program *program, u32 type, u32 node, Arena *arena, U32_Array *out);
+// Emits `.rodata` `std:reflect.Type_Info` descriptors and populates `reflect.__compiler_type_infos` when reachable.
+void data_emit_compiler_rtti(Program *program);
 // Lays the image out from the code and the sections, and resolves the references.
 bool data_image(Arena *arena, Program *program);
 

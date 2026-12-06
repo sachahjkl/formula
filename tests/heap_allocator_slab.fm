@@ -1,0 +1,277 @@
+// host: linux
+#module t
+
+// Verifies the thread-safe segregated size-class slab `os.heap_allocator()` and
+// raw `os.page_allocator()`:
+// - 100,000+ small alloc/free cycles reuse slab slots without hitting `vm.max_map_count`
+//   and keep process VmRSS well under 32 MiB
+// - exact zero-initialization on `.Allocate` after freelist reuse and on `.Resize` growth
+// - non-zeroed fast paths, arbitrary power-of-two alignments (16..4096), slab <-> large
+//   resize transitions, and `os.page_allocator()` round-trip
+// - multi-threaded concurrent alloc/resize/free stress across 4 worker threads.
+
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:threads"
+
+parse_proc_self_status_kb :: proc(field_prefix: string) -> int {
+	file, err := os.open("/proc/self/status", {.Read})
+	if err != .None do return -1
+	defer _ = os.close(file)
+	backing: [16384]u8
+	total := 0
+	for total < len(backing) {
+		n, rerr := os.read(file, backing[total:])
+		if n <= 0 || (rerr != .None && rerr != .EOF) do break
+		total += n
+		if rerr == .EOF do break
+	}
+	if total == 0 do return -1
+	text := transmute(string)backing[:total]
+	position := 0
+	for position < len(text) {
+		line_start := position
+		for position < len(text) && text[position] != '\n' {
+			position += 1
+		}
+		line := text[line_start:position]
+		if position < len(text) do position += 1
+		if !strings.has_prefix(line, field_prefix) do continue
+		cursor := len(field_prefix)
+		for cursor < len(line) && (line[cursor] == ' ' || line[cursor] == '\t') {
+			cursor += 1
+		}
+		value := 0
+		digits := 0
+		for cursor < len(line) && line[cursor] >= '0' && line[cursor] <= '9' {
+			value = value * 10 + int(line[cursor] - '0')
+			cursor += 1
+			digits += 1
+		}
+		if digits > 0 do return value
+	}
+	return -1
+}
+
+// run: test_slab_cycles_and_rss() == 1
+test_slab_cycles_and_rss :: proc() -> int {
+	allocator := os.heap_allocator()
+	if allocator.procedure == nil do return 0
+
+	// 1. 120,000 alloc/write/free cycles across all small size classes (exceeds Linux default vm.max_map_count = 65530).
+	sizes := [11]int{12, 24, 48, 96, 200, 400, 900, 1800, 3500, 7000, 15000}
+	for iteration in 0 ..< 120_000 {
+		size := sizes[iteration % len(sizes)]
+		block, ok := memory.allocator_allocate_bytes(allocator, size, 16)
+		if !ok || len(block) != size do return 0
+		if (uintptr(raw_data(block)) & 15) != 0 do return 0
+		// Verify zero-initialization even on reused freelist slots.
+		if block[0] != 0 || block[size - 1] != 0 do return 0
+		block[0] = 0xAB
+		block[size - 1] = 0xCD
+		memory.allocator_free_bytes(allocator, block)
+	}
+
+	// 2. Keep 10,000 simultaneous 12-byte allocations live: under slab allocator this is ~320 KiB,
+	// whereas raw 4 KiB mmap per allocation would take 40 MiB and 10,000 VMAs.
+	rss_before := parse_proc_self_status_kb("VmRSS:")
+	live_count :: 10_000
+	live_blocks := memory.allocator_make_slice(allocator, []u8, live_count)
+	if len(live_blocks) != live_count do return 0
+	for index in 0 ..< live_count {
+		item, ok := memory.allocator_allocate_bytes(allocator, 12, 8)
+		if !ok || len(item) != 12 do return 0
+		if item[0] != 0 || item[11] != 0 do return 0
+		item[0] = u8(index & 0xFF)
+		item[11] = u8((index >> 8) & 0xFF)
+		live_blocks[index] = item
+	}
+	rss_after := parse_proc_self_status_kb("VmRSS:")
+	for index in 0 ..< live_count {
+		item := live_blocks[index]
+		if item[0] != u8(index & 0xFF) || item[11] != u8((index >> 8) & 0xFF) do return 0
+		memory.allocator_free_bytes(allocator, item)
+	}
+	memory.allocator_free_slice(allocator, live_blocks)
+
+	if rss_before <= 0 || rss_after <= 0 do return 0
+	// 10,000 * 32B slots + 10,000 * 16B slice entries = ~480 KiB; allow generous 8 MiB headroom.
+	if rss_after - rss_before > 8 * 1024 do return 0
+	return 1
+}
+
+// run: test_alignment_resize_and_page_allocator() == 1
+test_alignment_resize_and_page_allocator :: proc() -> int {
+	heap := os.heap_allocator()
+	page := os.page_allocator()
+	if heap.procedure == nil || page.procedure == nil do return 0
+	if heap.procedure == page.procedure do return 0
+
+	// Arbitrary power-of-two alignments from 16 up to 4096 bytes.
+	alignments := [6]int{16, 32, 64, 128, 512, 4096}
+	for alignment in alignments {
+		block, ok := memory.allocator_allocate_bytes(heap, 96, alignment)
+		if !ok || len(block) != 96 do return 0
+		if (uintptr(raw_data(block)) & uintptr(alignment - 1)) != 0 do return 0
+		for index in 0 ..< len(block) {
+			if block[index] != 0 do return 0
+			block[index] = u8(index)
+		}
+		memory.allocator_free_bytes(heap, block)
+	}
+
+	// Dirty a slot, free it, reallocate with .Allocate, verify all bytes are re-zeroed.
+	dirty, dirty_ok := memory.allocator_allocate_bytes(heap, 64, 16)
+	if !dirty_ok do return 0
+	for index in 0 ..< len(dirty) do dirty[index] = 0xFE
+	memory.allocator_free_bytes(heap, dirty)
+
+	clean, clean_ok := memory.allocator_allocate_bytes(heap, 64, 16)
+	if !clean_ok || len(clean) != 64 do return 0
+	for index in 0 ..< len(clean) {
+		if clean[index] != 0 do return 0
+	}
+
+	// In-place grow inside same class + grow across slab classes + grow into large vmem (> 16 KiB) + shrink back into slab.
+	for index in 0 ..< 20 do clean[index] = u8(index + 1)
+	shrunk_same, s0_ok := memory.allocator_resize_bytes(heap, clean, 20, 16)
+	if !s0_ok || len(shrunk_same) != 20 do return 0
+
+	grown_same, s1_ok := memory.allocator_resize_bytes(heap, shrunk_same, 48, 16)
+	if !s1_ok || len(grown_same) != 48 do return 0
+	for index in 0 ..< 20 {
+		if grown_same[index] != u8(index + 1) do return 0
+	}
+	for index in 20 ..< 48 {
+		if grown_same[index] != 0 do return 0
+	}
+
+	grown_large, s2_ok := memory.allocator_resize_bytes(heap, grown_same, 32768, 64)
+	if !s2_ok || len(grown_large) != 32768 do return 0
+	if (uintptr(raw_data(grown_large)) & 63) != 0 do return 0
+	for index in 0 ..< 20 {
+		if grown_large[index] != u8(index + 1) do return 0
+	}
+	for index in 20 ..< 32768 {
+		if grown_large[index] != 0 do return 0
+	}
+
+	shrunk_slab, s3_ok := memory.allocator_resize_bytes(heap, grown_large, 32, 16)
+	if !s3_ok || len(shrunk_slab) != 32 do return 0
+	for index in 0 ..< 20 {
+		if shrunk_slab[index] != u8(index + 1) do return 0
+	}
+	memory.allocator_free_bytes(heap, shrunk_slab)
+
+	// Non-zeroed allocation and page_allocator direct OS round-trip.
+	raw_buf, raw_ok := memory.allocator_allocate_bytes_non_zeroed(heap, 128, 32)
+	if !raw_ok || len(raw_buf) != 128 || (uintptr(raw_data(raw_buf)) & 31) != 0 do return 0
+	memory.allocator_free_bytes(heap, raw_buf)
+
+	page_buf, page_ok := memory.allocator_allocate_bytes(page, 256, 64)
+	if !page_ok || len(page_buf) != 256 || (uintptr(raw_data(page_buf)) & 63) != 0 do return 0
+	for index in 0 ..< len(page_buf) {
+		if page_buf[index] != 0 do return 0
+		page_buf[index] = u8(index)
+	}
+	page_grown, page_grow_ok := memory.allocator_resize_bytes(page, page_buf, 1024, 128)
+	if !page_grow_ok || len(page_grown) != 1024 || (uintptr(raw_data(page_grown)) & 127) != 0 do return 0
+	for index in 0 ..< 256 {
+		if page_grown[index] != u8(index) do return 0
+	}
+	for index in 256 ..< 1024 {
+		if page_grown[index] != 0 do return 0
+	}
+	memory.allocator_free_bytes(page, page_grown)
+	return 1
+}
+
+Slab_Worker_Args :: struct {
+	worker_id: int,
+	ok:        bool,
+}
+
+slab_worker_entry :: proc "contextless" (raw: rawptr) {
+	push_context() {
+		args := (^Slab_Worker_Args)(raw)
+		heap := os.heap_allocator()
+		seed := u64(args.worker_id + 1) * 0x9E37_79B9_7F4A_7C15
+		active: [32][]u8
+		active_tags: [32]u8
+		for step in 0 ..< 10_000 {
+			seed = seed * 6364136223846793005 + 1442695040888963407
+			slot := int((seed >> 16) & 31)
+			if len(active[slot]) > 0 {
+				expected := active_tags[slot]
+				if active[slot][0] != expected || active[slot][len(active[slot]) - 1] != expected {
+					args.ok = false
+					return
+				}
+				if (step & 7) == 0 {
+					next_size := 16 + int((seed >> 24) % 4096)
+					resized, resize_ok := memory.allocator_resize_bytes(heap, active[slot], next_size, 16)
+					if !resize_ok || len(resized) != next_size {
+						args.ok = false
+						return
+					}
+					if resized[0] != expected {
+						args.ok = false
+						return
+					}
+					resized[next_size - 1] = expected
+					active[slot] = resized
+					continue
+				}
+				memory.allocator_free_bytes(heap, active[slot])
+				active[slot] = nil
+			} else {
+				size := 16 + int((seed >> 32) % 2048)
+				alignment := 16
+				if (seed & 15) == 0 do alignment = 64
+				block, alloc_ok := memory.allocator_allocate_bytes(heap, size, alignment)
+				if !alloc_ok || len(block) != size || (uintptr(raw_data(block)) & uintptr(alignment - 1)) != 0 {
+					args.ok = false
+					return
+				}
+				if block[0] != 0 || block[size - 1] != 0 {
+					args.ok = false
+					return
+				}
+				tag := u8((args.worker_id * 37 + step) & 0xFF)
+				block[0] = tag
+				block[size - 1] = tag
+				active[slot] = block
+				active_tags[slot] = tag
+			}
+		}
+		for slot in 0 ..< len(active) {
+			if len(active[slot]) > 0 {
+				if active[slot][0] != active_tags[slot] {
+					args.ok = false
+					return
+				}
+				memory.allocator_free_bytes(heap, active[slot])
+			}
+		}
+		args.ok = true
+	}
+}
+
+// run: test_slab_multithreaded() == 1
+test_slab_multithreaded :: proc() -> int {
+	worker_count :: 4
+	worker_args: [worker_count]Slab_Worker_Args
+	worker_threads: [worker_count]threads.Thread
+	for index in 0 ..< worker_count {
+		worker_args[index] = Slab_Worker_Args{worker_id = index, ok = false}
+		handle, spawned := threads.thread_spawn(slab_worker_entry, rawptr(&worker_args[index]))
+		if !spawned do return 0
+		worker_threads[index] = handle
+	}
+	for index in 0 ..< worker_count {
+		if !threads.thread_join(&worker_threads[index]) do return 0
+		if !worker_args[index].ok do return 0
+	}
+	return 1
+}

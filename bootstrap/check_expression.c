@@ -555,8 +555,30 @@ bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *pl
         if (from == KIND_UNTYPED_NIL) {
             result = to == KIND_POINTER || to == KIND_MULTI_POINTER || to == KIND_RAWPTR || to == KIND_PROCEDURE ||
                      to == KIND_CSTRING || to == KIND_SLICE || to == KIND_UNION || to == KIND_TYPEID ||
-                     to == KIND_ENUM || to == KIND_BIT_SET;
+                     to == KIND_ANY || to == KIND_ENUM || to == KIND_BIT_SET;
             if (!result) error_with_type(c, node, "nil is not a value of the type", type);
+        } else if (to == KIND_ANY) {
+            u32 concrete = type_default(types, operand->type);
+            if (operand->mode == MODE_CONSTANT) {
+                u32 converted;
+                if (representable(c, operand->constant, concrete, &converted)) {
+                    operand->constant = converted;
+                    operand->type = concrete;
+                    record(c, node, *operand);
+                    c->program->node_conversions[node] = type;
+                    operand->type = type;
+                    operand->mode = MODE_VALUE;
+                } else {
+                    error_with_type(c, node, "this constant is not a value of the type", concrete);
+                    result = false;
+                }
+            } else {
+                operand->type = concrete;
+                record(c, node, *operand);
+                c->program->node_conversions[node] = type;
+                operand->type = type;
+                operand->mode = MODE_VALUE;
+            }
         } else if (operand->mode == MODE_CONSTANT && to == KIND_UNION) {
             // An untyped constant to a union: through the variant of its default type.
             u32 variant = type_default(types, operand->type);
@@ -640,6 +662,9 @@ bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *pl
             }
             implicit = same;
         }
+        if (to == KIND_ANY && !drops_volatile) {
+            implicit = true;
+        }
         if (to == KIND_UNION) {
             u32 first = types->field_firsts[type];
             for (u32 i = 0; i < types->field_counts[type]; i++) {
@@ -662,6 +687,7 @@ bool convert_to(Checker *c, u32 node, Operand *operand, u32 type, const char *pl
             result = false;
         } else {
             // The node keeps its own type; the lowering converts after it.
+            if (to == KIND_ANY && operand->mode == MODE_VARIABLE) mark_address_taken(c, node);
             c->program->node_conversions[node] = type;
             operand->type = type;
             if (operand->mode == MODE_VARIABLE) operand->mode = MODE_VALUE;
@@ -1011,8 +1037,8 @@ static Operand check_binary(Checker *c, u32 node, u32 expected) {
         if (comparison) {
             bool ordered = op != TOKEN_EQUAL_EQUAL && op != TOKEN_NOT_EQUAL;
             bool union_nil = kind == KIND_UNION && !ordered && (is_nil_node(c, left_node) || is_nil_node(c, right_node));
-            // A slice against nil, as Odin: no data or no element.
-            bool slice_nil = kind == KIND_SLICE && !ordered && (is_nil_node(c, left_node) || is_nil_node(c, right_node));
+            // A slice or any against nil, as Odin.
+            bool slice_nil = (kind == KIND_SLICE || kind == KIND_ANY) && !ordered && (is_nil_node(c, left_node) || is_nil_node(c, right_node));
             bool comparable = union_nil || slice_nil || kind == KIND_INTEGER || kind == KIND_FLOAT || kind == KIND_BOOLEAN || kind == KIND_ENUM ||
                               kind == KIND_POINTER || kind == KIND_MULTI_POINTER || kind == KIND_RAWPTR || kind == KIND_STRING ||
                               kind == KIND_CSTRING || kind == KIND_TYPEID || kind == KIND_PROCEDURE || kind == KIND_BIT_SET ||
@@ -1346,6 +1372,8 @@ static Operand check_conversion(Checker *c, u32 node, u32 type, u32 value_node, 
         if (type_is_untyped(types, value.type)) convert_to(c, value_node, &value, type_default(types, value.type), "the value");
         if (from_size != types->sizes[type]) error_with_type(c, node, "transmute keeps the size: the sizes differ, to", type);
         else result = value_operand(type);
+    } else if (types->kinds[type] == KIND_ANY) {
+        if (convert_to(c, value_node, &value, type, "the value of the conversion")) result = value_operand(type);
     } else if (types->kinds[type] == KIND_SIMD && types->kinds[value.type] != KIND_SIMD) {
         // A number to a vector: each lane takes it, as Odin.
         if (convert_to(c, value_node, &value, types->elements[type], "the lane has the type")) result = value_operand(type);
@@ -2713,7 +2741,9 @@ static bool assignable(Checker *c, Operand operand, u32 type) {
         if (from == KIND_UNTYPED_NIL) {
             result = to == KIND_POINTER || to == KIND_MULTI_POINTER || to == KIND_RAWPTR || to == KIND_PROCEDURE ||
                      to == KIND_CSTRING || to == KIND_SLICE || to == KIND_UNION || to == KIND_TYPEID ||
-                     to == KIND_ENUM || to == KIND_BIT_SET;
+                     to == KIND_ANY || to == KIND_ENUM || to == KIND_BIT_SET;
+        } else if (to == KIND_ANY) {
+            result = true;
         } else if (operand.mode == MODE_CONSTANT && to != KIND_UNION) {
             result = (from != KIND_UNTYPED_BOOLEAN || to == KIND_BOOLEAN) && (from != KIND_UNTYPED_STRING || to == KIND_STRING || to == KIND_CSTRING) &&
                      (to != KIND_STRING || from == KIND_UNTYPED_STRING) && representable(c, operand.constant, type, &converted);
@@ -2734,6 +2764,7 @@ static bool assignable(Checker *c, Operand operand, u32 type) {
                  (from == KIND_POINTER && to == KIND_MULTI_POINTER && same_element) ||
                  (from == KIND_MULTI_POINTER && to == KIND_POINTER && same_element) ||
                  (from == KIND_MULTI_POINTER && to == KIND_RAWPTR));
+        if (to == KIND_ANY && !drops_volatile) result = true;
         for (u32 i = 0; to == KIND_UNION && i < types->field_counts[type]; i++) {
             if (types->field_types[types->field_firsts[type] + i] == operand.type) result = true;
         }
