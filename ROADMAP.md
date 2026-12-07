@@ -8,8 +8,6 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Next
 
-- **External source pins**: each outside source module comes by a pin of the form of `pins.lex` ([src/md/features/modules.md](src/md/features/modules.md)). Content-hashed build caching (`--cache` / `--no-cache` / `--cache-verify`) is implemented.
-
 ## Later
 
 - **The native chain on Modus**: run the Formula compiler directly as a native Modus module built by the `chibicc` bootstrap chain; the Modus image it builds equals the image built on Linux ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)).

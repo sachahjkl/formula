@@ -1,0 +1,975 @@
+#module checker
+
+// External source pin reader (`pins.lex`), canonical formatter, and Modus-compatible
+// `MODTREEC` v3 BLAKE3 tree hasher (`src/md/features/modules.md`).
+
+#import "std:hash"
+#import "std:memory"
+#import "std:strings"
+
+MAX_PINS :: 32
+
+PIN_NAME_MAX_BYTES      :: 64
+PIN_ADDRESS_MAX_BYTES   :: 256
+PIN_REFERENCE_MAX_BYTES :: 128
+PIN_COMMIT_LENGTH       :: 40
+PIN_NIX_HASH_LENGTH     :: 51 // "sha256-" (7) + 43 base64 chars + '=' (1)
+PIN_HASH_HEX_LENGTH     :: 64
+
+PIN_FIELD_BIT_ADDRESS          :: u8(1 << 0)
+PIN_FIELD_BIT_BRANCH           :: u8(1 << 1)
+PIN_FIELD_BIT_COMMIT           :: u8(1 << 2)
+PIN_FIELD_BIT_NIX_ARCHIVE_HASH :: u8(1 << 3)
+PIN_FIELD_BIT_SIGNATURE        :: u8(1 << 4)
+PIN_FIELD_BIT_TREE             :: u8(1 << 5)
+PIN_FIELD_BIT_VERSION          :: u8(1 << 6)
+PIN_FIELDS_REQUIRED_MASK       :: PIN_FIELD_BIT_ADDRESS | PIN_FIELD_BIT_COMMIT | PIN_FIELD_BIT_TREE
+
+TREE_HASH_DOMAIN      :: "modus tree v2"
+TREE_HEADER_MAGIC     :: "MODTREEC"
+TREE_HEADER_VERSION   :: u32(3)
+TREE_HEADER_SIZE      :: 16
+TREE_ENTRY_FIXED_SIZE :: 34
+TREE_ENTRY_NAME_MAX   :: 255
+TREE_MAX_ENTRIES      :: 4096
+TREE_PART_FANOUT      :: 64
+TREE_PART_LEVEL_LIMIT :: 4
+TREE_MAX_DEPTH        :: 128
+
+Tree_Entry_Kind :: enum u8 {
+	Object = 1,
+	Tree   = 2,
+	Part   = 3,
+}
+
+Tree_Node_Entry :: struct {
+	kind:   Tree_Entry_Kind,
+	name:   string,
+	digest: hash.Digest_256,
+}
+
+Pin_Record :: struct {
+	name:             string,
+	address:          string,
+	branch:           string,
+	commit:           string,
+	nix_archive_hash: string,
+	has_signature:    bool,
+	signature:        hash.Digest_256,
+	signature_hex:    string,
+	tree:             hash.Digest_256,
+	tree_hex:         string,
+	version:          string,
+}
+
+Pin_Table :: struct {
+	source_path: string,
+	loaded:      bool,
+	pins:        [MAX_PINS]Pin_Record,
+	pin_count:   u32,
+}
+
+// Formats a 32-byte BLAKE3 digest as `"blake3:<64 lowercase hex>"`.
+pins_format_hash :: proc(arena: ^memory.Arena, digest: hash.Digest_256) -> string {
+	hex := hash.digest_hex(digest)
+	builder := strings.builder_make(7 + PIN_HASH_HEX_LENGTH, memory.arena_allocator(arena))
+	_, _ = strings.builder_write_string(&builder, "blake3:")
+	_, _ = strings.builder_write_string(&builder, transmute(string)(hex[:]))
+	return strings.to_string(&builder)
+}
+
+@(private)
+pins_digest_is_zero :: proc(digest: hash.Digest_256) -> bool {
+	accumulated := u8(0)
+	for byte_value in digest {
+		accumulated |= byte_value
+	}
+	return accumulated == 0
+}
+
+@(private)
+pins_digests_equal :: proc(left: hash.Digest_256, right: hash.Digest_256) -> bool {
+	for index in 0 ..< 32 {
+		if left[index] != right[index] do return false
+	}
+	return true
+}
+
+// Validates RFC 3629 UTF-8 with no control characters (`< 0x20`, `0x7F..0x9F`).
+@(private)
+pins_text_valid_utf8 :: proc(bytes: []u8) -> bool {
+	index := 0
+	length := len(bytes)
+	for index < length {
+		lead := bytes[index]
+		if lead < 0x80 {
+			if lead < 0x20 || lead == 0x7F do return false
+			index += 1
+		} else if lead >= 0xC2 && lead <= 0xDF {
+			if index + 1 >= length do return false
+			b1 := bytes[index + 1]
+			if (b1 & 0xC0) != 0x80 do return false
+			codepoint := (u32(lead & 0x1F) << 6) | u32(b1 & 0x3F)
+			if codepoint >= 0x80 && codepoint <= 0x9F do return false
+			index += 2
+		} else if lead >= 0xE0 && lead <= 0xEF {
+			if index + 2 >= length do return false
+			b1 := bytes[index + 1]
+			b2 := bytes[index + 2]
+			if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 do return false
+			if lead == 0xE0 && b1 < 0xA0 do return false
+			if lead == 0xED && b1 >= 0xA0 do return false // UTF-16 surrogates
+			index += 3
+		} else if lead >= 0xF0 && lead <= 0xF4 {
+			if index + 3 >= length do return false
+			b1 := bytes[index + 1]
+			b2 := bytes[index + 2]
+			b3 := bytes[index + 3]
+			if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 do return false
+			if lead == 0xF0 && b1 < 0x90 do return false
+			if lead == 0xF4 && b1 > 0x8F do return false
+			index += 4
+		} else {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+pins_literal_text_valid :: proc(text: string) -> bool {
+	bytes := transmute([]u8)text
+	if !pins_text_valid_utf8(bytes) do return false
+	for ch in bytes {
+		if ch == '"' || ch == '\\' || ch == '$' do return false
+	}
+	return true
+}
+
+@(private)
+pins_is_lex_keyword :: proc(name: string) -> bool {
+	return name == "_" || name == "let" || name == "in" || name == "with" ||
+		name == "if" || name == "then" || name == "else" ||
+		name == "true" || name == "false" || name == "match"
+}
+
+@(private)
+pins_name_valid :: proc(name: string) -> bool {
+	if len(name) == 0 || len(name) > PIN_NAME_MAX_BYTES do return false
+	bytes := transmute([]u8)name
+	if bytes[0] < 'a' || bytes[0] > 'z' do return false
+	for ch in bytes {
+		if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_') do return false
+	}
+	return !pins_is_lex_keyword(name)
+}
+
+@(private)
+pins_address_valid :: proc(address: string) -> bool {
+	if len(address) <= 8 || len(address) > PIN_ADDRESS_MAX_BYTES do return false
+	if !strings.has_prefix(address, "https://") do return false
+	if address[8] == '/' || !pins_literal_text_valid(address) do return false
+	bytes := transmute([]u8)address
+	for ch in bytes {
+		if ch == ' ' do return false
+	}
+	return true
+}
+
+@(private)
+pins_commit_valid :: proc(commit: string) -> bool {
+	if len(commit) != PIN_COMMIT_LENGTH do return false
+	bytes := transmute([]u8)commit
+	for ch in bytes {
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) do return false
+	}
+	return true
+}
+
+@(private)
+pins_nix_archive_hash_valid :: proc(text: string) -> bool {
+	if len(text) != PIN_NIX_HASH_LENGTH do return false
+	if !strings.has_prefix(text, "sha256-") do return false
+	bytes := transmute([]u8)text
+	if bytes[len(bytes) - 1] != '=' do return false
+	for index in 7 ..< len(bytes) - 1 {
+		ch := bytes[index]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '+' || ch == '/') {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+pins_hex_nibble :: proc(ch: u8) -> (value: u8, ok: bool) {
+	if ch >= '0' && ch <= '9' do return ch - '0', true
+	if ch >= 'a' && ch <= 'f' do return ch - 'a' + 10, true
+	return 0, false
+}
+
+@(private)
+pins_parse_blake3_literal :: proc(text: string) -> (digest: hash.Digest_256, ok: bool) {
+	if len(text) != 7 + PIN_HASH_HEX_LENGTH do return {}, false
+	if !strings.has_prefix(text, "blake3:") do return {}, false
+	bytes := transmute([]u8)text
+	for index in 0 ..< 32 {
+		hi, hi_ok := pins_hex_nibble(bytes[7 + index * 2])
+		lo, lo_ok := pins_hex_nibble(bytes[7 + index * 2 + 1])
+		if !hi_ok || !lo_ok do return {}, false
+		digest[index] = (hi << 4) | lo
+	}
+	return digest, true
+}
+
+@(private)
+Pins_Parser :: struct {
+	arena:       ^memory.Arena,
+	source_path: string,
+	source:      string,
+	bytes:       []u8,
+	pos:         int,
+	line:        int,
+	column:      int,
+	error:       string,
+}
+
+@(private)
+pins_parser_error :: proc(parser: ^Pins_Parser, line: int, column: int, message: string) {
+	if len(parser.error) > 0 do return
+	builder := strings.builder_make(0, memory.arena_allocator(parser.arena))
+	if len(parser.source_path) > 0 {
+		_, _ = strings.builder_write_string(&builder, parser.source_path)
+	} else {
+		_, _ = strings.builder_write_string(&builder, "pins.lex")
+	}
+	_ = strings.builder_write_byte(&builder, ':')
+	_, _ = strings.builder_write_i64(&builder, i64(line))
+	_ = strings.builder_write_byte(&builder, ':')
+	_, _ = strings.builder_write_i64(&builder, i64(column))
+	_, _ = strings.builder_write_string(&builder, ": ")
+	_, _ = strings.builder_write_string(&builder, message)
+	parser.error = strings.to_string(&builder)
+}
+
+@(private)
+pins_parser_pin_error :: proc(parser: ^Pins_Parser, line: int, column: int, pin_name: string, field_name: string, message: string) {
+	if len(parser.error) > 0 do return
+	builder := strings.builder_make(0, memory.arena_allocator(parser.arena))
+	if len(parser.source_path) > 0 {
+		_, _ = strings.builder_write_string(&builder, parser.source_path)
+	} else {
+		_, _ = strings.builder_write_string(&builder, "pins.lex")
+	}
+	_ = strings.builder_write_byte(&builder, ':')
+	_, _ = strings.builder_write_i64(&builder, i64(line))
+	_ = strings.builder_write_byte(&builder, ':')
+	_, _ = strings.builder_write_i64(&builder, i64(column))
+	_, _ = strings.builder_write_string(&builder, ": pin '")
+	_, _ = strings.builder_write_string(&builder, pin_name)
+	_ = strings.builder_write_byte(&builder, '\'')
+	if len(field_name) > 0 {
+		_, _ = strings.builder_write_string(&builder, " field '")
+		_, _ = strings.builder_write_string(&builder, field_name)
+		_ = strings.builder_write_byte(&builder, '\'')
+	}
+	_, _ = strings.builder_write_string(&builder, ": ")
+	_, _ = strings.builder_write_string(&builder, message)
+	parser.error = strings.to_string(&builder)
+}
+
+@(private)
+pins_parser_advance :: proc(parser: ^Pins_Parser) -> u8 {
+	ch := parser.bytes[parser.pos]
+	parser.pos += 1
+	if ch == '\n' {
+		parser.line += 1
+		parser.column = 1
+	} else {
+		parser.column += 1
+	}
+	return ch
+}
+
+@(private)
+pins_parser_skip_whitespace :: proc(parser: ^Pins_Parser) {
+	for parser.pos < len(parser.bytes) {
+		ch := parser.bytes[parser.pos]
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+			_ = pins_parser_advance(parser)
+			continue
+		}
+		break
+	}
+}
+
+@(private)
+pins_parser_peek :: proc(parser: ^Pins_Parser) -> u8 {
+	pins_parser_skip_whitespace(parser)
+	if parser.pos >= len(parser.bytes) do return 0
+	return parser.bytes[parser.pos]
+}
+
+@(private)
+pins_parser_read_ident :: proc(parser: ^Pins_Parser) -> (ident: string, line: int, col: int, ok: bool) {
+	pins_parser_skip_whitespace(parser)
+	line = parser.line
+	col = parser.column
+	if parser.pos >= len(parser.bytes) do return "", line, col, false
+	first := parser.bytes[parser.pos]
+	if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_') {
+		return "", line, col, false
+	}
+	start := parser.pos
+	_ = pins_parser_advance(parser)
+	for parser.pos < len(parser.bytes) {
+		ch := parser.bytes[parser.pos]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
+			_ = pins_parser_advance(parser)
+		} else {
+			break
+		}
+	}
+	return parser.source[start:parser.pos], line, col, true
+}
+
+@(private)
+pins_parser_read_string :: proc(parser: ^Pins_Parser) -> (value: string, ok: bool) {
+	pins_parser_skip_whitespace(parser)
+	start_line := parser.line
+	start_col := parser.column
+	if parser.pos >= len(parser.bytes) || parser.bytes[parser.pos] != '"' {
+		pins_parser_error(parser, start_line, start_col, "expected string literal")
+		return "", false
+	}
+	_ = pins_parser_advance(parser)
+	content_start := parser.pos
+	for parser.pos < len(parser.bytes) {
+		ch := parser.bytes[parser.pos]
+		if ch == '"' {
+			content_end := parser.pos
+			_ = pins_parser_advance(parser)
+			return parser.source[content_start:content_end], true
+		}
+		if ch == '\n' || ch == '\r' {
+			pins_parser_error(parser, start_line, start_col, "unterminated string literal")
+			return "", false
+		}
+		if ch == '\\' {
+			pins_parser_error(parser, parser.line, parser.column, "escape sequences are not allowed in pins.lex strings")
+			return "", false
+		}
+		_ = pins_parser_advance(parser)
+	}
+	pins_parser_error(parser, start_line, start_col, "unterminated string literal")
+	return "", false
+}
+
+@(private)
+pins_parser_read_hash_token :: proc(parser: ^Pins_Parser) -> (token: string, ok: bool) {
+	pins_parser_skip_whitespace(parser)
+	start_line := parser.line
+	start_col := parser.column
+	start := parser.pos
+	for parser.pos < len(parser.bytes) {
+		ch := parser.bytes[parser.pos]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ':' || ch == '_' || ch == '-' {
+			_ = pins_parser_advance(parser)
+		} else {
+			break
+		}
+	}
+	if parser.pos == start {
+		pins_parser_error(parser, start_line, start_col, "expected blake3:<64 hex> hash literal")
+		return "", false
+	}
+	return parser.source[start:parser.pos], true
+}
+
+@(private)
+pins_parse_record :: proc(parser: ^Pins_Parser, pin_name: string, pin_line: int, pin_col: int) -> (record: Pin_Record, ok: bool) {
+	if pins_parser_peek(parser) != '{' {
+		pins_parser_pin_error(parser, parser.line, parser.column, pin_name, "", "expected '{' to start pin record")
+		return {}, false
+	}
+	_ = pins_parser_advance(parser)
+
+	record.name = pin_name
+	seen_mask := u8(0)
+	for {
+		ch := pins_parser_peek(parser)
+		if ch == '}' {
+			_ = pins_parser_advance(parser)
+			break
+		}
+		if ch == 0 {
+			pins_parser_pin_error(parser, pin_line, pin_col, pin_name, "", "unterminated pin record (expected '}')")
+			return {}, false
+		}
+		field_name, field_line, field_col, id_ok := pins_parser_read_ident(parser)
+		if !id_ok {
+			pins_parser_pin_error(parser, field_line, field_col, pin_name, "", "expected field name")
+			return {}, false
+		}
+		if pins_parser_peek(parser) != '=' {
+			pins_parser_pin_error(parser, parser.line, parser.column, pin_name, field_name, "expected '=' after field name")
+			return {}, false
+		}
+		_ = pins_parser_advance(parser)
+
+		field_bit := u8(0)
+		is_hash_field := false
+		if field_name == "address" {
+			field_bit = PIN_FIELD_BIT_ADDRESS
+		} else if field_name == "branch" {
+			field_bit = PIN_FIELD_BIT_BRANCH
+		} else if field_name == "commit" {
+			field_bit = PIN_FIELD_BIT_COMMIT
+		} else if field_name == "nix_archive_hash" {
+			field_bit = PIN_FIELD_BIT_NIX_ARCHIVE_HASH
+		} else if field_name == "signature" {
+			field_bit = PIN_FIELD_BIT_SIGNATURE
+			is_hash_field = true
+		} else if field_name == "tree" {
+			field_bit = PIN_FIELD_BIT_TREE
+			is_hash_field = true
+		} else if field_name == "version" {
+			field_bit = PIN_FIELD_BIT_VERSION
+		} else {
+			pins_parser_pin_error(parser, field_line, field_col, pin_name, field_name, "unknown pin field")
+			return {}, false
+		}
+
+		if (seen_mask & field_bit) != 0 {
+			pins_parser_pin_error(parser, field_line, field_col, pin_name, field_name, "duplicate field in pin record")
+			return {}, false
+		}
+		seen_mask |= field_bit
+
+		val_line := parser.line
+		val_col := parser.column
+		if is_hash_field {
+			if pins_parser_peek(parser) == '"' {
+				pins_parser_pin_error(parser, parser.line, parser.column, pin_name, field_name, "expected blake3:<64 hex> hash literal, not string")
+				return {}, false
+			}
+			hash_tok, htok_ok := pins_parser_read_hash_token(parser)
+			if !htok_ok do return {}, false
+			digest, parse_ok := pins_parse_blake3_literal(hash_tok)
+			if !parse_ok {
+				pins_parser_pin_error(parser, val_line, val_col, pin_name, field_name, "invalid hash literal (expected blake3:<64 lowercase hex digits>)")
+				return {}, false
+			}
+			if pins_digest_is_zero(digest) {
+				pins_parser_pin_error(parser, val_line, val_col, pin_name, field_name, "hash literal must not be all zeros")
+				return {}, false
+			}
+			if field_bit == PIN_FIELD_BIT_TREE {
+				record.tree = digest
+				record.tree_hex = hash_tok
+			} else {
+				record.has_signature = true
+				record.signature = digest
+				record.signature_hex = hash_tok
+			}
+		} else {
+			if pins_parser_peek(parser) != '"' {
+				pins_parser_pin_error(parser, parser.line, parser.column, pin_name, field_name, "expected string literal value")
+				return {}, false
+			}
+			val_line = parser.line
+			val_col = parser.column
+			text, text_ok := pins_parser_read_string(parser)
+			if !text_ok do return {}, false
+			if !pins_literal_text_valid(text) {
+				pins_parser_pin_error(parser, val_line, val_col, pin_name, field_name, "invalid string literal (must be valid non-control UTF-8 without '\"', '\\\\', or '$')")
+				return {}, false
+			}
+			if field_bit == PIN_FIELD_BIT_ADDRESS {
+				if !pins_address_valid(text) {
+					pins_parser_pin_error(parser, val_line, val_col, pin_name, field_name, "invalid address (expected https://<host>/... without spaces)")
+					return {}, false
+				}
+				record.address = text
+			} else if field_bit == PIN_FIELD_BIT_COMMIT {
+				if !pins_commit_valid(text) {
+					pins_parser_pin_error(parser, val_line, val_col, pin_name, field_name, "invalid commit (expected 40 lowercase hexadecimal digits)")
+					return {}, false
+				}
+				record.commit = text
+			} else if field_bit == PIN_FIELD_BIT_NIX_ARCHIVE_HASH {
+				if !pins_nix_archive_hash_valid(text) {
+					pins_parser_pin_error(parser, val_line, val_col, pin_name, field_name, "invalid nix_archive_hash (expected sha256-<43 base64 chars>=)")
+					return {}, false
+				}
+				record.nix_archive_hash = text
+			} else if field_bit == PIN_FIELD_BIT_BRANCH {
+				if len(text) == 0 || len(text) > PIN_REFERENCE_MAX_BYTES {
+					pins_parser_pin_error(parser, val_line, val_col, pin_name, field_name, "branch must be 1..128 bytes")
+					return {}, false
+				}
+				record.branch = text
+			} else if field_bit == PIN_FIELD_BIT_VERSION {
+				if len(text) == 0 || len(text) > PIN_REFERENCE_MAX_BYTES {
+					pins_parser_pin_error(parser, val_line, val_col, pin_name, field_name, "version must be 1..128 bytes")
+					return {}, false
+				}
+				record.version = text
+			}
+		}
+
+		next_ch := pins_parser_peek(parser)
+		if next_ch == ',' {
+			_ = pins_parser_advance(parser)
+		} else if next_ch != '}' {
+			pins_parser_pin_error(parser, parser.line, parser.column, pin_name, field_name, "expected ',' or '}' after field value")
+			return {}, false
+		}
+	}
+
+	if (seen_mask & PIN_FIELD_BIT_ADDRESS) == 0 {
+		pins_parser_pin_error(parser, pin_line, pin_col, pin_name, "address", "missing required field")
+		return {}, false
+	}
+	if (seen_mask & PIN_FIELD_BIT_COMMIT) == 0 {
+		pins_parser_pin_error(parser, pin_line, pin_col, pin_name, "commit", "missing required field")
+		return {}, false
+	}
+	if (seen_mask & PIN_FIELD_BIT_TREE) == 0 {
+		pins_parser_pin_error(parser, pin_line, pin_col, pin_name, "tree", "missing required field")
+		return {}, false
+	}
+	return record, true
+}
+
+// Parses a `pins.lex` text into a validated, UTF-8-sorted `Pin_Table`.
+pins_parse :: proc(arena: ^memory.Arena, source_path: string, source_text: string) -> (table: Pin_Table, error_message: string, ok: bool) {
+	table.source_path = source_path
+	parser := Pins_Parser{
+		arena       = arena,
+		source_path = source_path,
+		source      = source_text,
+		bytes       = transmute([]u8)source_text,
+		pos         = 0,
+		line        = 1,
+		column      = 1,
+	}
+
+	if pins_parser_peek(&parser) != '{' {
+		pins_parser_error(&parser, parser.line, parser.column, "expected '{' at start of pins.lex")
+		return table, parser.error, false
+	}
+	_ = pins_parser_advance(&parser)
+
+	for {
+		ch := pins_parser_peek(&parser)
+		if ch == '}' {
+			_ = pins_parser_advance(&parser)
+			break
+		}
+		if ch == 0 {
+			pins_parser_error(&parser, parser.line, parser.column, "unterminated pins record (expected '}')")
+			return table, parser.error, false
+		}
+		pin_name, pin_line, pin_col, id_ok := pins_parser_read_ident(&parser)
+		if !id_ok {
+			pins_parser_error(&parser, pin_line, pin_col, "expected pin name")
+			return table, parser.error, false
+		}
+		if !pins_name_valid(pin_name) {
+			pins_parser_pin_error(&parser, pin_line, pin_col, pin_name, "", "invalid pin name (expected [a-z][a-z0-9_]* and not a Lex keyword)")
+			return table, parser.error, false
+		}
+		for existing in 0 ..< int(table.pin_count) {
+			if table.pins[existing].name == pin_name {
+				pins_parser_pin_error(&parser, pin_line, pin_col, pin_name, "", "duplicate pin name")
+				return table, parser.error, false
+			}
+		}
+		if int(table.pin_count) >= MAX_PINS {
+			pins_parser_pin_error(&parser, pin_line, pin_col, pin_name, "", "too many pins (maximum 32)")
+			return table, parser.error, false
+		}
+		if pins_parser_peek(&parser) != '=' {
+			pins_parser_pin_error(&parser, parser.line, parser.column, pin_name, "", "expected '=' after pin name")
+			return table, parser.error, false
+		}
+		_ = pins_parser_advance(&parser)
+
+		record, rec_ok := pins_parse_record(&parser, pin_name, pin_line, pin_col)
+		if !rec_ok do return table, parser.error, false
+		table.pins[table.pin_count] = record
+		table.pin_count += 1
+
+		next_ch := pins_parser_peek(&parser)
+		if next_ch == ',' {
+			_ = pins_parser_advance(&parser)
+		} else if next_ch != '}' {
+			pins_parser_pin_error(&parser, parser.line, parser.column, pin_name, "", "expected ',' or '}' after pin record")
+			return table, parser.error, false
+		}
+	}
+
+	if pins_parser_peek(&parser) != 0 {
+		pins_parser_error(&parser, parser.line, parser.column, "unexpected trailing content after '}'")
+		return table, parser.error, false
+	}
+
+	// Sort pins strictly in raw UTF-8 byte order for deterministic lookup and canonical formatting.
+	for index := 1; index < int(table.pin_count); index += 1 {
+		key := table.pins[index]
+		place := index
+		for place > 0 && memory.bytes_compare(transmute([]u8)table.pins[place - 1].name, transmute([]u8)key.name) > 0 {
+			table.pins[place] = table.pins[place - 1]
+			place -= 1
+		}
+		table.pins[place] = key
+	}
+	table.loaded = true
+	return table, "", true
+}
+
+// Formats a validated `Pin_Table` in canonical Modus `pins.lex` text form.
+pins_format_canonical :: proc(arena: ^memory.Arena, table: ^Pin_Table) -> string {
+	if table.pin_count == 0 do return "{}\n"
+	builder := strings.builder_make(0, memory.arena_allocator(arena))
+	_, _ = strings.builder_write_string(&builder, "{\n")
+	for index in 0 ..< int(table.pin_count) {
+		pin := &table.pins[index]
+		_, _ = strings.builder_write_string(&builder, "  ")
+		_, _ = strings.builder_write_string(&builder, pin.name)
+		_, _ = strings.builder_write_string(&builder, " = {\n")
+
+		_, _ = strings.builder_write_string(&builder, "    address = \"")
+		_, _ = strings.builder_write_string(&builder, pin.address)
+		_, _ = strings.builder_write_string(&builder, "\",\n")
+
+		if len(pin.branch) > 0 {
+			_, _ = strings.builder_write_string(&builder, "    branch = \"")
+			_, _ = strings.builder_write_string(&builder, pin.branch)
+			_, _ = strings.builder_write_string(&builder, "\",\n")
+		}
+
+		_, _ = strings.builder_write_string(&builder, "    commit = \"")
+		_, _ = strings.builder_write_string(&builder, pin.commit)
+		_, _ = strings.builder_write_string(&builder, "\",\n")
+
+		if len(pin.nix_archive_hash) > 0 {
+			_, _ = strings.builder_write_string(&builder, "    nix_archive_hash = \"")
+			_, _ = strings.builder_write_string(&builder, pin.nix_archive_hash)
+			_, _ = strings.builder_write_string(&builder, "\",\n")
+		}
+
+		if pin.has_signature {
+			_, _ = strings.builder_write_string(&builder, "    signature = ")
+			_, _ = strings.builder_write_string(&builder, pin.signature_hex)
+			_, _ = strings.builder_write_string(&builder, ",\n")
+		}
+
+		_, _ = strings.builder_write_string(&builder, "    tree = ")
+		_, _ = strings.builder_write_string(&builder, pin.tree_hex)
+		_, _ = strings.builder_write_string(&builder, ",\n")
+
+		if len(pin.version) > 0 {
+			_, _ = strings.builder_write_string(&builder, "    version = \"")
+			_, _ = strings.builder_write_string(&builder, pin.version)
+			_, _ = strings.builder_write_string(&builder, "\",\n")
+		}
+
+		_, _ = strings.builder_write_string(&builder, "  },\n")
+	}
+	_, _ = strings.builder_write_string(&builder, "}\n")
+	return strings.to_string(&builder)
+}
+
+// Reads and parses `pins_path` from disk into `table` (keeping its bytes in `arena`).
+pins_load_file :: proc(arena: ^memory.Arena, pins_path: string) -> (table: Pin_Table, raw_bytes: []u8, error_message: string, ok: bool) {
+	file_bytes, read_ok := sys_read_file(arena, pins_path)
+	if !read_ok {
+		builder := strings.builder_make(0, memory.arena_allocator(arena))
+		_, _ = strings.builder_write_string(&builder, "cannot read pins file '")
+		_, _ = strings.builder_write_string(&builder, pins_path)
+		_ = strings.builder_write_byte(&builder, '\'')
+		return {}, nil, strings.to_string(&builder), false
+	}
+	parsed, err_msg, parse_ok := pins_parse(arena, pins_path, transmute(string)file_bytes)
+	if !parse_ok do return parsed, file_bytes, err_msg, false
+	return parsed, file_bytes, "", true
+}
+
+// Looks up a pin by collection name.
+pins_find :: proc(table: ^Pin_Table, name: string) -> (pin: ^Pin_Record, found: bool) {
+	for index in 0 ..< int(table.pin_count) {
+		if table.pins[index].name == name {
+			return &table.pins[index], true
+		}
+	}
+	return nil, false
+}
+
+// ============================================================================
+// Modus `MODTREEC` v3 deterministic directory tree hashing
+// ============================================================================
+
+@(private)
+pins_tree_name_valid :: proc(name: string) -> bool {
+	bytes := transmute([]u8)name
+	if len(bytes) == 0 || len(bytes) > TREE_ENTRY_NAME_MAX do return false
+	if name == "." || name == ".." do return false
+	for ch in bytes {
+		if ch == 0 || ch == '/' do return false
+	}
+	return pins_text_valid_utf8(bytes)
+}
+
+@(private)
+pins_write_u32_le :: proc(buffer: []u8, offset: int, value: u32) {
+	buffer[offset + 0] = u8(value & 0xFF)
+	buffer[offset + 1] = u8((value >> 8) & 0xFF)
+	buffer[offset + 2] = u8((value >> 16) & 0xFF)
+	buffer[offset + 3] = u8((value >> 24) & 0xFF)
+}
+
+// Encodes one `MODTREEC` v3 tree node and computes its domain-separated BLAKE3 hash.
+@(private)
+pins_hash_tree_node_entries :: proc(arena: ^memory.Arena, entries: []Tree_Node_Entry) -> (digest: hash.Digest_256, ok: bool) {
+	mark := memory.arena_mark(arena)
+	total_size := TREE_HEADER_SIZE
+	for index in 0 ..< len(entries) {
+		total_size += TREE_ENTRY_FIXED_SIZE + len(entries[index].name)
+	}
+	buffer, alloc_ok := memory.arena_allocate_bytes_uninitialized(arena, total_size, 1)
+	if !alloc_ok {
+		memory.arena_reset(arena, mark)
+		return {}, false
+	}
+
+	// Header: magic "MODTREEC" (8 bytes), version 3 (u32 LE), entry_count (u32 LE).
+	magic := transmute([]u8)string(TREE_HEADER_MAGIC)
+	_ = memory.bytes_copy(buffer[0:8], magic)
+	pins_write_u32_le(buffer, 8, TREE_HEADER_VERSION)
+	pins_write_u32_le(buffer, 12, u32(len(entries)))
+
+	offset := TREE_HEADER_SIZE
+	for index in 0 ..< len(entries) {
+		entry := entries[index]
+		name_bytes := transmute([]u8)entry.name
+		name_len := len(name_bytes)
+		buffer[offset + 0] = u8(entry.kind)
+		buffer[offset + 1] = u8(name_len)
+		if name_len > 0 {
+			_ = memory.bytes_copy(buffer[offset + 2 : offset + 2 + name_len], name_bytes)
+		}
+		_ = memory.bytes_copy(buffer[offset + 2 + name_len : offset + 2 + name_len + 32], entry.digest[:])
+		offset += TREE_ENTRY_FIXED_SIZE + name_len
+	}
+
+	result := hash.blake3_derive_key(TREE_HASH_DOMAIN, buffer[:total_size])
+	memory.arena_reset(arena, mark)
+	return result, true
+}
+
+// Hashes a sorted list of tree entries, applying Modus multi-node `Part` cutting
+// when a folder holds more than `TREE_MAX_ENTRIES` (4096) entries.
+@(private)
+pins_hash_sorted_entries :: proc(arena: ^memory.Arena, entries: []Tree_Node_Entry, folder_path: string) -> (digest: hash.Digest_256, error_message: string, ok: bool) {
+	if len(entries) <= TREE_MAX_ENTRIES {
+		result, hash_ok := pins_hash_tree_node_entries(arena, entries)
+		if !hash_ok do return {}, "out of memory while encoding tree node", false
+		return result, "", true
+	}
+
+	// Cut leaf entries into nodes of TREE_MAX_ENTRIES entries (last node has remainder 1..4096).
+	part_count := (len(entries) + TREE_MAX_ENTRIES - 1) / TREE_MAX_ENTRIES
+	parts_raw, parts_ok := memory.arena_allocate_bytes(arena, part_count * size_of(Tree_Node_Entry), align_of(Tree_Node_Entry))
+	if !parts_ok do return {}, "out of memory while cutting tree entries", false
+	parts := ([^]Tree_Node_Entry)(raw_data(parts_raw))[:part_count]
+
+	for chunk_index in 0 ..< part_count {
+		start := chunk_index * TREE_MAX_ENTRIES
+		end := start + TREE_MAX_ENTRIES
+		if end > len(entries) do end = len(entries)
+		node_hash, hash_ok := pins_hash_tree_node_entries(arena, entries[start:end])
+		if !hash_ok do return {}, "out of memory while encoding tree leaf part", false
+		parts[chunk_index] = Tree_Node_Entry{
+			kind   = .Part,
+			name   = entries[start].name,
+			digest = node_hash,
+		}
+	}
+
+	// Repeatedly cut part nodes by TREE_PART_FANOUT (64) until one root node remains.
+	level := 1
+	current := parts
+	for len(current) > TREE_PART_FANOUT {
+		level += 1
+		if level > TREE_PART_LEVEL_LIMIT {
+			builder := strings.builder_make(0, memory.arena_allocator(arena))
+			_, _ = strings.builder_write_string(&builder, "directory exceeds Modus tree part level limit: ")
+			_, _ = strings.builder_write_string(&builder, folder_path)
+			return {}, strings.to_string(&builder), false
+		}
+		next_count := (len(current) + TREE_PART_FANOUT - 1) / TREE_PART_FANOUT
+		next_raw, next_ok := memory.arena_allocate_bytes(arena, next_count * size_of(Tree_Node_Entry), align_of(Tree_Node_Entry))
+		if !next_ok do return {}, "out of memory while cutting tree part level", false
+		next_parts := ([^]Tree_Node_Entry)(raw_data(next_raw))[:next_count]
+		for chunk_index in 0 ..< next_count {
+			start := chunk_index * TREE_PART_FANOUT
+			end := start + TREE_PART_FANOUT
+			if end > len(current) do end = len(current)
+			node_hash, hash_ok := pins_hash_tree_node_entries(arena, current[start:end])
+			if !hash_ok do return {}, "out of memory while encoding tree part node", false
+			next_parts[chunk_index] = Tree_Node_Entry{
+				kind   = .Part,
+				name   = current[start].name,
+				digest = node_hash,
+			}
+		}
+		current = next_parts
+	}
+
+	root_hash, root_ok := pins_hash_tree_node_entries(arena, current)
+	if !root_ok do return {}, "out of memory while encoding tree root node", false
+	return root_hash, "", true
+}
+
+@(private)
+pins_error_across_reset :: proc(arena: ^memory.Arena, mark: memory.Arena_Mark, text: string) -> string {
+	tmp_buf: [1024]u8
+	copy_len := len(text) if len(text) < len(tmp_buf) else len(tmp_buf)
+	if copy_len > 0 {
+		_ = memory.bytes_copy(tmp_buf[:copy_len], transmute([]u8)text[:copy_len])
+	}
+	memory.arena_reset(arena, mark)
+	cloned, _ := memory.arena_clone_string(arena, transmute(string)(tmp_buf[:copy_len]))
+	return cloned
+}
+
+@(private)
+pins_hash_directory_recursive :: proc(arena: ^memory.Arena, folder_path: string, depth: int) -> (digest: hash.Digest_256, error_message: string, ok: bool) {
+	if depth > TREE_MAX_DEPTH {
+		builder := strings.builder_make(0, memory.arena_allocator(arena))
+		_, _ = strings.builder_write_string(&builder, "directory nesting depth exceeds limit in pinned tree: ")
+		_, _ = strings.builder_write_string(&builder, folder_path)
+		return {}, strings.to_string(&builder), false
+	}
+
+	dir_mark := memory.arena_mark(arena)
+	dir_entries, list_ok := sys_list_dir_entries(arena, folder_path)
+	if !list_ok {
+		memory.arena_reset(arena, dir_mark)
+		builder := strings.builder_make(0, memory.arena_allocator(arena))
+		_, _ = strings.builder_write_string(&builder, "cannot read directory for pinned tree: ")
+		_, _ = strings.builder_write_string(&builder, folder_path)
+		return {}, strings.to_string(&builder), false
+	}
+
+	node_entries: []Tree_Node_Entry = nil
+	if len(dir_entries) > 0 {
+		raw_nodes, alloc_ok := memory.arena_allocate_bytes(arena, len(dir_entries) * size_of(Tree_Node_Entry), align_of(Tree_Node_Entry))
+		if !alloc_ok {
+			memory.arena_reset(arena, dir_mark)
+			return {}, "out of memory while hashing pinned tree", false
+		}
+		node_entries = ([^]Tree_Node_Entry)(raw_data(raw_nodes))[:len(dir_entries)]
+	}
+
+	for index in 0 ..< len(dir_entries) {
+		entry := dir_entries[index]
+		child_mark := memory.arena_mark(arena)
+		child_path := path_join(arena, folder_path, entry.name)
+
+		if !pins_tree_name_valid(entry.name) {
+			builder := strings.builder_make(0, memory.arena_allocator(arena))
+			_, _ = strings.builder_write_string(&builder, "invalid entry name in pinned tree: ")
+			_, _ = strings.builder_write_string(&builder, child_path)
+			return {}, pins_error_across_reset(arena, dir_mark, strings.to_string(&builder)), false
+		}
+
+		if entry.kind == .Symlink {
+			builder := strings.builder_make(0, memory.arena_allocator(arena))
+			_, _ = strings.builder_write_string(&builder, "symbolic link is not allowed in pinned tree: ")
+			_, _ = strings.builder_write_string(&builder, child_path)
+			return {}, pins_error_across_reset(arena, dir_mark, strings.to_string(&builder)), false
+		}
+
+		if entry.kind == .Other {
+			builder := strings.builder_make(0, memory.arena_allocator(arena))
+			_, _ = strings.builder_write_string(&builder, "unsupported file type in pinned tree: ")
+			_, _ = strings.builder_write_string(&builder, child_path)
+			return {}, pins_error_across_reset(arena, dir_mark, strings.to_string(&builder)), false
+		}
+
+		if entry.kind == .Regular {
+			file_bytes, read_ok := sys_read_file(arena, child_path)
+			if !read_ok {
+				builder := strings.builder_make(0, memory.arena_allocator(arena))
+				_, _ = strings.builder_write_string(&builder, "cannot read file in pinned tree: ")
+				_, _ = strings.builder_write_string(&builder, child_path)
+				return {}, pins_error_across_reset(arena, dir_mark, strings.to_string(&builder)), false
+			}
+			file_digest := hash.blake3_bytes(file_bytes)
+			memory.arena_reset(arena, child_mark)
+			node_entries[index] = Tree_Node_Entry{
+				kind   = .Object,
+				name   = entry.name,
+				digest = file_digest,
+			}
+		} else {
+			sub_digest, sub_err, sub_ok := pins_hash_directory_recursive(arena, child_path, depth + 1)
+			if !sub_ok {
+				return {}, pins_error_across_reset(arena, dir_mark, sub_err), false
+			}
+			memory.arena_reset(arena, child_mark)
+			node_entries[index] = Tree_Node_Entry{
+				kind   = .Tree,
+				name   = entry.name,
+				digest = sub_digest,
+			}
+		}
+	}
+
+	result, hash_err, hash_ok := pins_hash_sorted_entries(arena, node_entries, folder_path)
+	if !hash_ok {
+		return {}, pins_error_across_reset(arena, dir_mark, hash_err), false
+	}
+	memory.arena_reset(arena, dir_mark)
+	return result, "", true
+}
+
+// Computes the canonical Modus `MODTREEC` v3 BLAKE3 tree hash of `folder_path`.
+pins_compute_tree_hash :: proc(arena: ^memory.Arena, folder_path: string) -> (digest: hash.Digest_256, error_message: string, ok: bool) {
+	return pins_hash_directory_recursive(arena, folder_path, 0)
+}
+
+// Verifies that `collection_name` exists in `table` and that `folder_path` matches its pinned tree hash.
+pins_verify_collection :: proc(arena: ^memory.Arena, table: ^Pin_Table, collection_name: string, folder_path: string) -> (tree_hex: string, error_message: string, ok: bool) {
+	pin, found := pins_find(table, collection_name)
+	if !found {
+		builder := strings.builder_make(0, memory.arena_allocator(arena))
+		_, _ = strings.builder_write_string(&builder, "collection '")
+		_, _ = strings.builder_write_string(&builder, collection_name)
+		_, _ = strings.builder_write_string(&builder, "' has no pin in '")
+		_, _ = strings.builder_write_string(&builder, table.source_path)
+		_ = strings.builder_write_byte(&builder, '\'')
+		return "", strings.to_string(&builder), false
+	}
+	actual, hash_err, hash_ok := pins_compute_tree_hash(arena, folder_path)
+	if !hash_ok {
+		return "", hash_err, false
+	}
+	if !pins_digests_equal(actual, pin.tree) {
+		actual_hex := pins_format_hash(arena, actual)
+		builder := strings.builder_make(0, memory.arena_allocator(arena))
+		_, _ = strings.builder_write_string(&builder, "pin hash mismatch for '")
+		_, _ = strings.builder_write_string(&builder, collection_name)
+		_, _ = strings.builder_write_string(&builder, "' at '")
+		_, _ = strings.builder_write_string(&builder, folder_path)
+		_, _ = strings.builder_write_string(&builder, "': expected ")
+		_, _ = strings.builder_write_string(&builder, pin.tree_hex)
+		_, _ = strings.builder_write_string(&builder, ", got ")
+		_, _ = strings.builder_write_string(&builder, actual_hex)
+		return "", strings.to_string(&builder), false
+	}
+	return pin.tree_hex, "", true
+}
