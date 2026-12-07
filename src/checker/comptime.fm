@@ -30,6 +30,7 @@ Ct_Flow :: enum u8 {
 	Break,
 	Continue,
 	Fallthrough,
+	Continue_Switch,
 }
 
 Ct_Local :: struct {
@@ -67,8 +68,11 @@ Ct_Eval :: struct {
 	scope_depth:  u32,
 	proc_type:    Type_Id,
 	steps:        u64,
-	flow:         Ct_Flow,
-	return_val:   Ct_Value,
+	flow:          Ct_Flow,
+	flow_label:    string,
+	return_val:    Ct_Value,
+	switch_next:   Ct_Value,
+	pending_label: string,
 	had_error:      bool,
 	forbid_globals: bool,
 	error_file:     File_Id,
@@ -2160,6 +2164,9 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 	if n.kind == .Expr_Bool {
 		iv := i64(1) if f.ast.tokens[n.token].kind == .Keyword_True else i64(0)
 		return Ct_Value{kind = .Int, type_id = TYPE_BOOL, int_val = iv}
+	}
+	if n.kind == .Expr_Branch_Hint {
+		return ct_eval_expr(ev, file_index, n.a, TYPE_BOOL)
 	}
 	if n.kind == .Expr_String {
 		s, ok := lexer.unescape_string(p.arena, node_tok_text(p, file_index, n.token))
@@ -5648,6 +5655,195 @@ ct_switch_needs_patterns :: proc(ev: ^Ct_Eval, file_index: File_Id, sw_node: u32
 }
 
 // Evaluates a statement AST node inside a pure `#run` procedure.
+ct_eval_for_zip :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Type_Id) {
+	p := ev.program
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	my_label := ev.pending_label
+	ev.pending_label = ""
+	ev.scope_depth += 1
+	bind_nodes: [ZIP_MAX_ITERABLES + 1]u32
+	var_count := u32(0)
+	bcur := n.a
+	for bcur != parser.NO_NODE && var_count < ZIP_MAX_ITERABLES + 1 {
+		bind_nodes[var_count] = bcur
+		var_count += 1
+		bcur = f.ast.nodes[bcur].next
+	}
+	iters: [ZIP_MAX_ITERABLES]Ct_Value
+	iter_count := u32(0)
+	icur := n.b
+	total := u32(0xFFFF_FFFF)
+	for icur != parser.NO_NODE && iter_count < ZIP_MAX_ITERABLES {
+		by_ref := (f.ast.nodes[bind_nodes[iter_count]].flags & parser.NODE_FLAG_BY_REF) != 0
+		iv := Ct_Value{}
+		if by_ref {
+			lp, _, _, lok := ct_resolve_lvalue_loc(ev, file_index, icur)
+			if lok && !ev.had_error do iv = lp^
+			else {
+				ev.had_error = false
+				iv = ct_eval_expr(ev, file_index, icur, TYPE_INVALID)
+			}
+		} else {
+			iv = ct_eval_expr(ev, file_index, icur, TYPE_INVALID)
+		}
+		if ev.had_error {
+			ct_pop_scope(ev)
+			return
+		}
+		iters[iter_count] = iv
+		ilen := u32(len(iv.str_val)) if iv.kind == .Bytes else iv.elem_count
+		if ilen < total do total = ilen
+		iter_count += 1
+		icur = f.ast.nodes[icur].next
+	}
+	if iter_count == 0 do total = 0
+	has_trailing_idx := var_count == iter_count + 1
+	base_lid_p1 := ct_node_lid_plus_one(f, node)
+	for step in u32(0) ..< total {
+		if !ct_step(ev, file_index, n.token) do break
+		ev.scope_depth += 1
+		for ki in u32(0) ..< iter_count {
+			bn := f.ast.nodes[bind_nodes[ki]]
+			vname := node_tok_text(p, file_index, bn.token)
+			by_ref := (bn.flags & parser.NODE_FLAG_BY_REF) != 0
+			lid_p1 := (base_lid_p1 + ki) if base_lid_p1 > 0 else u32(0)
+			iv := iters[ki]
+			if iv.kind == .Bytes {
+				sb := transmute([]u8)iv.str_val
+				ct_add_local_id(ev, vname, Ct_Value{kind = .Int, type_id = TYPE_U8, int_val = i64(sb[step])}, lid_p1, file_index, bn.token)
+			} else if by_ref {
+				elem_slot := iv.first_elem + step
+				ct_add_local_id(ev, vname, Ct_Value{kind = .Pointer, type_id = type_pointer(p, ev.pool[elem_slot].type_id, false), first_elem = 1, int_val = i64(elem_slot)}, lid_p1, file_index, bn.token)
+				if ev.local_count > 0 do ev.locals[ev.local_count - 1].is_ref = true
+			} else {
+				ct_add_local_id(ev, vname, ev.pool[iv.first_elem + step], lid_p1, file_index, bn.token)
+			}
+		}
+		if has_trailing_idx {
+			ibn := f.ast.nodes[bind_nodes[iter_count]]
+			iname := node_tok_text(p, file_index, ibn.token)
+			ilid_p1 := (base_lid_p1 + iter_count) if base_lid_p1 > 0 else u32(0)
+			ct_add_local_id(ev, iname, Ct_Value{kind = .Int, type_id = TYPE_INT, int_val = i64(step)}, ilid_p1, file_index, ibn.token)
+		}
+		ct_eval_stmt(ev, file_index, n.c, proc_type)
+		if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
+		ct_pop_scope(ev)
+		if ev.flow == .Break {
+			if len(ev.flow_label) == 0 || ev.flow_label == my_label {
+				ev.flow = .Normal
+				ev.flow_label = ""
+			}
+			break
+		}
+		if ev.flow == .Continue {
+			if len(ev.flow_label) == 0 || ev.flow_label == my_label {
+				ev.flow = .Normal
+				ev.flow_label = ""
+				continue
+			}
+			break
+		}
+		if ev.flow != .Normal do break
+	}
+	if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
+	ct_pop_scope(ev)
+}
+
+ct_eval_switch_value :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Type_Id, has_subj: bool, subj_in: Ct_Value) {
+	p := ev.program
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	subj := subj_in
+	for !ev.had_error {
+		matched_case := parser.NO_NODE
+		default_case := parser.NO_NODE
+		c := n.b
+		for c != parser.NO_NODE && matched_case == parser.NO_NODE {
+			cn := f.ast.nodes[c]
+			if cn.a == parser.NO_NODE {
+				default_case = c
+				c = cn.next
+				continue
+			}
+			m := cn.a
+			for m != parser.NO_NODE {
+				mn := f.ast.nodes[m]
+				hit := false
+				if mn.kind == .Switch_Range {
+					lov := ct_eval_expr(ev, file_index, mn.a, subj.type_id)
+					hiv := ct_eval_expr(ev, file_index, mn.b, subj.type_id)
+					if ev.had_error do return
+					subj_u := type_unwrap_distinct(p, subj.type_id)
+					if subj_u == TYPE_I128 || subj_u == TYPE_U128 {
+						is_s := subj_u == TYPE_I128
+						ge_lo := false
+						if subj.int_hi != lov.int_hi {
+							ge_lo = (i64(subj.int_hi) > i64(lov.int_hi)) if is_s else (subj.int_hi > lov.int_hi)
+						} else {
+							ge_lo = u64(subj.int_val) >= u64(lov.int_val)
+						}
+						le_hi := false
+						if subj.int_hi != hiv.int_hi {
+							le_hi = (i64(subj.int_hi) < i64(hiv.int_hi)) if is_s else (subj.int_hi < hiv.int_hi)
+						} else if (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 {
+							le_hi = u64(subj.int_val) <= u64(hiv.int_val)
+						} else {
+							le_hi = u64(subj.int_val) < u64(hiv.int_val)
+						}
+						hit = ge_lo && le_hi
+					} else if !type_is_signed(p, subj.type_id) {
+						if (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 {
+							hit = u64(subj.int_val) >= u64(lov.int_val) && u64(subj.int_val) <= u64(hiv.int_val)
+						} else {
+							hit = u64(subj.int_val) >= u64(lov.int_val) && u64(subj.int_val) < u64(hiv.int_val)
+						}
+					} else if (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 {
+						hit = subj.int_val >= lov.int_val && subj.int_val <= hiv.int_val
+					} else {
+						hit = subj.int_val >= lov.int_val && subj.int_val < hiv.int_val
+					}
+				} else {
+					mv := ct_eval_expr(ev, file_index, m, subj.type_id if has_subj else TYPE_BOOL)
+					if ev.had_error do return
+					if has_subj {
+						if subj.kind == .String do hit = subj.str_val == mv.str_val
+						else if subj.kind == .Float do hit = subj.float_val == mv.float_val
+						else do hit = subj.int_val == mv.int_val && subj.int_hi == mv.int_hi
+					} else {
+						hit = mv.int_val != 0
+					}
+				}
+				if hit {
+					matched_case = c
+					break
+				}
+				m = mn.next
+			}
+			c = cn.next
+		}
+		chosen := matched_case if matched_case != parser.NO_NODE else default_case
+		if chosen != parser.NO_NODE {
+			ev.scope_depth += 1
+			s := f.ast.nodes[chosen].b
+			for s != parser.NO_NODE && !ev.had_error && ev.flow == .Normal {
+				ct_eval_stmt(ev, file_index, s, proc_type)
+				s = f.ast.nodes[s].next
+			}
+			if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
+			ct_pop_scope(ev)
+			if ev.flow == .Continue_Switch {
+				ev.flow = .Normal
+				subj = ct_coerce(ev, ev.switch_next, subj.type_id, file_index, n.token)
+				if !ct_step(ev, file_index, n.token) do break
+				continue
+			}
+			if ev.flow == .Break && len(ev.flow_label) == 0 do ev.flow = .Normal
+		}
+		break
+	}
+}
+
 ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Type_Id) {
 	if node == parser.NO_NODE || ev.had_error || ev.flow != .Normal do return
 	p := ev.program
@@ -6019,7 +6215,10 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 		return
 	}
 	if n.kind == .Stmt_Labeled {
+		saved_lbl := ev.pending_label
+		ev.pending_label = node_tok_text(p, file_index, n.token)
 		ct_eval_stmt(ev, file_index, n.a, proc_type)
+		ev.pending_label = saved_lbl
 		return
 	}
 	if n.kind == .Stmt_Expr {
@@ -6100,10 +6299,19 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 	}
 	if n.kind == .Stmt_Break {
 		ev.flow = .Break
+		ev.flow_label = node_tok_text(p, file_index, n.a - 1) if n.a != 0 else ""
 		return
 	}
 	if n.kind == .Stmt_Continue {
 		ev.flow = .Continue
+		ev.flow_label = node_tok_text(p, file_index, n.a - 1) if n.a != 0 else ""
+		return
+	}
+	if n.kind == .Stmt_Continue_Switch {
+		ev.switch_next = ct_eval_expr(ev, file_index, n.a, TYPE_INVALID)
+		if !ev.had_error {
+			ev.flow = .Continue_Switch
+		}
 		return
 	}
 	if n.kind == .Stmt_If {
@@ -6407,6 +6615,10 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 		ct_pop_scope(ev)
 		return
 	}
+	if n.kind == .Stmt_For_Zip {
+		ct_eval_for_zip(ev, file_index, node, proc_type)
+		return
+	}
 	if n.kind == .Decl_Struct || n.kind == .Decl_Enum || n.kind == .Decl_Union || n.kind == .Decl_Bit_Field || n.kind == .Decl_Distinct {
 		tname := node_tok_text(p, file_index, n.token)
 		tid := Type_Id(p.type_count)
@@ -6597,90 +6809,7 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 			return
 		}
 		subj := subj_val
-		matched_case := parser.NO_NODE
-		default_case := parser.NO_NODE
-		c := n.b
-		for c != parser.NO_NODE && matched_case == parser.NO_NODE {
-			cn := f.ast.nodes[c]
-			if cn.a == parser.NO_NODE {
-				default_case = c
-				c = cn.next
-				continue
-			}
-			m := cn.a
-			for m != parser.NO_NODE {
-				mn := f.ast.nodes[m]
-				hit := false
-				if mn.kind == .Switch_Range {
-					lov := ct_eval_expr(ev, file_index, mn.a, subj.type_id)
-					hiv := ct_eval_expr(ev, file_index, mn.b, subj.type_id)
-					if ev.had_error {
-						ct_pop_scope(ev)
-						return
-					}
-					subj_u := type_unwrap_distinct(p, subj.type_id)
-					if subj_u == TYPE_I128 || subj_u == TYPE_U128 {
-						is_s := subj_u == TYPE_I128
-						ge_lo := false
-						if subj.int_hi != lov.int_hi {
-							ge_lo = (i64(subj.int_hi) > i64(lov.int_hi)) if is_s else (subj.int_hi > lov.int_hi)
-						} else {
-							ge_lo = u64(subj.int_val) >= u64(lov.int_val)
-						}
-						le_hi := false
-						if subj.int_hi != hiv.int_hi {
-							le_hi = (i64(subj.int_hi) < i64(hiv.int_hi)) if is_s else (subj.int_hi < hiv.int_hi)
-						} else if (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 {
-							le_hi = u64(subj.int_val) <= u64(hiv.int_val)
-						} else {
-							le_hi = u64(subj.int_val) < u64(hiv.int_val)
-						}
-						hit = ge_lo && le_hi
-					} else if !type_is_signed(p, subj.type_id) {
-						if (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 {
-							hit = u64(subj.int_val) >= u64(lov.int_val) && u64(subj.int_val) <= u64(hiv.int_val)
-						} else {
-							hit = u64(subj.int_val) >= u64(lov.int_val) && u64(subj.int_val) < u64(hiv.int_val)
-						}
-					} else if (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 {
-						hit = subj.int_val >= lov.int_val && subj.int_val <= hiv.int_val
-					} else {
-						hit = subj.int_val >= lov.int_val && subj.int_val < hiv.int_val
-					}
-				} else {
-					mv := ct_eval_expr(ev, file_index, m, subj.type_id if has_subj else TYPE_BOOL)
-					if ev.had_error {
-						ct_pop_scope(ev)
-						return
-					}
-					if has_subj {
-						if subj.kind == .String do hit = subj.str_val == mv.str_val
-						else if subj.kind == .Float do hit = subj.float_val == mv.float_val
-						else do hit = subj.int_val == mv.int_val && subj.int_hi == mv.int_hi
-					} else {
-						hit = mv.int_val != 0
-					}
-				}
-				if hit {
-					matched_case = c
-					break
-				}
-				m = mn.next
-			}
-			c = cn.next
-		}
-		chosen := matched_case if matched_case != parser.NO_NODE else default_case
-		if chosen != parser.NO_NODE {
-			ev.scope_depth += 1
-			s := f.ast.nodes[chosen].b
-			for s != parser.NO_NODE && !ev.had_error && ev.flow == .Normal {
-				ct_eval_stmt(ev, file_index, s, proc_type)
-				s = f.ast.nodes[s].next
-			}
-			if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
-			ct_pop_scope(ev)
-			if ev.flow == .Break do ev.flow = .Normal
-		}
+		ct_eval_switch_value(ev, file_index, node, proc_type, has_subj, subj)
 		if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 		ct_pop_scope(ev)
 		return

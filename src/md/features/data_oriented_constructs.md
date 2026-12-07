@@ -41,7 +41,7 @@ Vector4 :: struct {
 - **Semantics:** Inside an `#expand` macro body, `defer` statements execute when the *caller's* enclosing lexical block exits (in standard LIFO order alongside the caller's own defers).
 - **Why:** Turns repetitive guard pairs (`mark := memory.arena_mark(s); defer memory.arena_reset(s, mark)`, mutex scopes, profiler zones, `push_context` helpers) into one-line library calls with zero new keywords.
 
-## Wave B: Data-oriented runtime performance
+## Wave B: Data-oriented runtime performance (implemented)
 
 ### 4. `#no_alias` on slice and pointer parameters
 

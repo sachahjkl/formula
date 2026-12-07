@@ -2888,6 +2888,140 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 		cg.scope_depth -= 1
 		return
 	}
+	if n.kind == .Stmt_For_Zip {
+		cg.scope_depth += 1
+		base_lid := f.node_symbols[node] - checker.LOCAL_SYMBOL_BASE
+		iter_nodes: [checker.ZIP_MAX_ITERABLES]u32
+		iter_count := u32(0)
+		icur := n.b
+		for icur != parser.NO_NODE && iter_count < checker.ZIP_MAX_ITERABLES {
+			iter_nodes[iter_count] = icur
+			iter_count += 1
+			icur = f.ast.nodes[icur].next
+		}
+		ilid := base_lid + iter_count
+		limit_lid := base_lid + iter_count + 1
+		ptr_base_lid := base_lid + iter_count + 2
+
+		// Evaluate all iterables once before the loop and compute trip_count = min(len_0, ...).
+		for ki in u32(0) ..< iter_count {
+			it_t := checker.type_unwrap_distinct(p, f.node_types[iter_nodes[ki]])
+			it := p.types[it_t]
+			ptr_el_t := checker.type_unwrap_distinct(p, it.element_type) if it.kind == .Pointer else checker.TYPE_INVALID
+			is_ptr_arr := it.kind == .Pointer && p.types[ptr_el_t].kind == .Array
+			if it.kind == .Array || is_ptr_arr {
+				arr_t := p.types[ptr_el_t] if is_ptr_arr else it
+				if is_ptr_arr do emit_expr_scalar(cg, iter_nodes[ki])
+				else do emit_addr(cg, iter_nodes[ki])
+				emit_store_local(cg, ptr_base_lid + ki, REG_RAX)
+				emit_mov_ri64(&cg.code, REG_RAX, u64(arr_t.array_length))
+			} else {
+				cg_sub_rsp(cg, 16)
+				emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+				emit_expr_into(cg, iter_nodes[ki], REG_RDI)
+				emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+				emit_store_local(cg, ptr_base_lid + ki, REG_RAX)
+				emit_load_mem(&cg.code, REG_RAX, REG_RSP, 8, 8, true)
+				cg_add_rsp(cg, 16)
+			}
+			if ki == 0 {
+				emit_store_local(cg, limit_lid, REG_RAX)
+			} else {
+				emit_load_local(cg, REG_RCX, limit_lid)
+				emit_alu_rr(&cg.code, X64_ALU_CMP, REG_RAX, REG_RCX)
+				j_keep := emit_jcc(&cg.code, CC_GE)
+				emit_store_local(cg, limit_lid, REG_RAX)
+				patch_rel32(&cg.code, j_keep, cg.code.length)
+			}
+			reset_statement_stack(cg)
+		}
+
+		emit_mov_ri64(&cg.code, REG_RAX, 0)
+		emit_store_local(cg, ilid, REG_RAX)
+		for ki in u32(0) ..< iter_count {
+			gvn_invalidate_local(cg, base_lid + ki)
+			gvn_invalidate_local(cg, ptr_base_lid + ki)
+		}
+		gvn_invalidate_local(cg, ilid)
+		gvn_invalidate_local(cg, limit_lid)
+
+		loop_idx := cg.loop_depth
+		cg.loop_depth += 1
+		iter_depth := cg.scope_depth + 1
+		cg.loops[loop_idx] = Loop_State{
+			continue_is_back = false,
+			defer_depth      = iter_depth,
+			label            = cg.pending_label,
+		}
+		cg.pending_label = ""
+
+		opt_bb_invalidate_all(cg)
+		gvn_invalidate_non_licm(cg)
+		buf_reset_peephole(&cg.code)
+		cond_pos := cg.code.length
+		emit_load_local(cg, REG_RAX, ilid)
+		emit_load_local(cg, REG_RCX, limit_lid)
+		emit_alu_rr(&cg.code, X64_ALU_CMP, REG_RAX, REG_RCX)
+		j_exit := emit_jcc(&cg.code, CC_GE)
+
+		for ki in u32(0) ..< iter_count {
+			vlid := base_lid + ki
+			vloc := p.locals[vlid]
+			elem_size := p.types[vloc.type_id].size
+			emit_load_local(cg, REG_RSI, ptr_base_lid + ki)
+			emit_load_local(cg, REG_RAX, ilid)
+			emit_scale_reg(cg, REG_RAX, elem_size)
+			emit_alu_rr(&cg.code, X64_ALU_ADD, REG_RSI, REG_RAX)
+			if vloc.is_ref {
+				emit_store_mem(&cg.code, REG_RBP, vloc.stack_offset, REG_RSI, 8)
+			} else if is_scalar_type(p, vloc.type_id) {
+				vxmm := local_xmm(cg, vlid)
+				vreg := local_reg(cg, vlid)
+				if vxmm != REG_NONE {
+					emit_movsf_load(&cg.code, vxmm, REG_RSI, 0, elem_size != 4)
+				} else if vreg != REG_NONE {
+					emit_load_mem(&cg.code, vreg, REG_RSI, 0, elem_size, scalar_load_signed(p, vloc.type_id))
+				} else {
+					emit_load_mem(&cg.code, REG_RAX, REG_RSI, 0, elem_size, scalar_load_signed(p, vloc.type_id))
+					emit_store_local(cg, vlid, REG_RAX)
+				}
+			} else {
+				emit_lea_mem(&cg.code, REG_RDI, REG_RBP, vloc.stack_offset)
+				emit_copy_bytes_const(&cg.code, elem_size)
+			}
+		}
+		reset_statement_stack(cg)
+
+		cg.scope_depth = iter_depth
+		emit_stmt(cg, n.c)
+		emit_defers_down_to(cg, iter_depth, true)
+		cg.scope_depth -= 1
+
+		opt_bb_invalidate_all(cg)
+		gvn_invalidate_non_licm(cg)
+		buf_reset_peephole(&cg.code)
+		step_pos := cg.code.length
+		for i in 0 ..< cg.loops[loop_idx].continue_count {
+			patch_rel32(&cg.code, cg.loops[loop_idx].continue_patches[i], step_pos)
+		}
+		emit_load_local(cg, REG_RAX, ilid)
+		emit_add_ri32(&cg.code, REG_RAX, 1)
+		emit_store_local(cg, ilid, REG_RAX)
+		j_back := emit_jmp(&cg.code)
+		patch_rel32(&cg.code, j_back, cond_pos)
+
+		opt_bb_invalidate_all(cg)
+		buf_reset_peephole(&cg.code)
+		end_pos := cg.code.length
+		patch_rel32(&cg.code, j_exit, end_pos)
+		for i in 0 ..< cg.loops[loop_idx].break_count {
+			patch_rel32(&cg.code, cg.loops[loop_idx].break_patches[i], end_pos)
+		}
+		cg.loop_depth -= 1
+		emit_defers_down_to(cg, cg.scope_depth, true)
+		cg.scope_depth -= 1
+		return
+	}
 	if n.kind == .Stmt_Break {
 		if cg.loop_depth > 0 {
 			target_idx := int(cg.loop_depth) - 1
@@ -2935,6 +3069,25 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 					patch_rel32(&cg.code, j, ls.continue_target)
 				} else {
 					push_patch(cg, &ls.continue_patches, &ls.continue_count, j)
+				}
+			}
+		}
+		return
+	}
+	if n.kind == .Stmt_Continue_Switch {
+		if cg.loop_depth > 0 {
+			for li := int(cg.loop_depth) - 1; li >= 0; li -= 1 {
+				if cg.loops[li].is_threaded_switch {
+					ls := &cg.loops[li]
+					emit_expr_scalar(cg, n.a)
+					emit_store_mem(&cg.code, REG_RBP, ls.switch_subj_offset, REG_RAX, 8)
+					reset_statement_stack(cg)
+					emit_defers_down_to(cg, ls.defer_depth, false)
+					opt_bb_invalidate_all(cg)
+					buf_reset_peephole(&cg.code)
+					j := emit_jmp(&cg.code)
+					patch_rel32(&cg.code, j, ls.switch_dispatch_pos)
+					break
 				}
 			}
 		}
@@ -3493,12 +3646,21 @@ emit_stmt_switch :: proc(cg: ^Codegen, node: u32) {
 			}
 			reset_statement_stack(cg)
 		}
+		is_threaded := (n.flags & parser.NODE_FLAG_THREADED) != 0
+		if is_threaded {
+			opt_bb_invalidate_all(cg)
+			buf_reset_peephole(&cg.code)
+		}
+		dispatch_pos := cg.code.length
 		sw_loop_idx := cg.loop_depth
 		cg.loop_depth += 1
 		cg.loops[sw_loop_idx] = Loop_State{
-			is_switch   = true,
-			defer_depth = cg.scope_depth + 1,
-			label       = sw_label,
+			is_switch           = true,
+			is_threaded_switch  = is_threaded,
+			switch_dispatch_pos = dispatch_pos,
+			switch_subj_offset  = subj_loc.stack_offset,
+			defer_depth         = cg.scope_depth + 1,
+			label               = sw_label,
 		}
 		end_stack: [64]u32
 		end_patches := alloc_patch_slice(cg, count_node_list(f, n.b), end_stack[:])

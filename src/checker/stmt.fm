@@ -21,7 +21,7 @@ stmt_contains_simd_forbidden :: proc(p: ^Program, file_index: File_Id, node: u32
 		}
 	} else if n.kind == .Stmt_For {
 		return stmt_contains_simd_forbidden(p, file_index, n.d)
-	} else if n.kind == .Stmt_For_Range || n.kind == .Stmt_For_In {
+	} else if n.kind == .Stmt_For_Range || n.kind == .Stmt_For_In || n.kind == .Stmt_For_Zip {
 		return stmt_contains_simd_forbidden(p, file_index, n.c)
 	} else if n.kind == .Stmt_Labeled {
 		return stmt_contains_simd_forbidden(p, file_index, n.a)
@@ -36,7 +36,7 @@ stmt_can_fallthrough :: proc(p: ^Program, file_index: File_Id, node: u32) -> boo
 	if node == parser.NO_NODE do return true
 	f := &p.files[file_index]
 	n := f.ast.nodes[node]
-	if n.kind == .Stmt_Return do return false
+	if n.kind == .Stmt_Return || n.kind == .Stmt_Continue_Switch do return false
 	if n.kind == .Stmt_Expr && n.a != parser.NO_NODE {
 		en := f.ast.nodes[n.a]
 		if en.kind == .Expr_Call {
@@ -150,6 +150,8 @@ BODY_MAX_LOCAL_TYPES     :: 32
 BODY_MAX_SCOPE_CTX       :: 64
 BODY_MAX_USINGS          :: 32
 ENUM_SWITCH_MAX_VARIANTS :: 256
+ZIP_MAX_ITERABLES        :: 8
+THREADED_SWITCH_MAX_DEPTH :: 16
 
 Body_Checker :: struct {
 	program:              ^Program,
@@ -170,6 +172,8 @@ Body_Checker :: struct {
 	local_type_count:     u32,
 	scope_depth:          u32,
 	loop_depth:           u32,
+	threaded_switch_depth: u32,
+	threaded_switch_types: [THREADED_SWITCH_MAX_DEPTH]Type_Id,
 	expand_depth:         u32,
 	push_context_depth:   u32,
 	scope_ctx_depths:     [BODY_MAX_SCOPE_CTX]u32,
@@ -198,6 +202,7 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.local_type_count = 0
 	bc.scope_depth = 0
 	bc.loop_depth = 0
+	bc.threaded_switch_depth = 0
 	bc.expand_depth = 0
 	bc.push_context_depth = 0
 	bc.scope_ctx_count = 0
@@ -1221,13 +1226,108 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		check_stmt(bc, n.c)
 		bc.loop_depth -= 1
 		body_pop_scope(bc)
+	} else if n.kind == .Stmt_For_Zip {
+		body_push_scope(bc)
+		bind_nodes: [ZIP_MAX_ITERABLES + 1]u32
+		var_count := u32(0)
+		bcur := n.a
+		for bcur != parser.NO_NODE {
+			if var_count < ZIP_MAX_ITERABLES + 1 {
+				bind_nodes[var_count] = bcur
+			}
+			var_count += 1
+			bcur = f.ast.nodes[bcur].next
+		}
+		iter_nodes: [ZIP_MAX_ITERABLES]u32
+		iter_count := u32(0)
+		icur := n.b
+		for icur != parser.NO_NODE {
+			if iter_count < ZIP_MAX_ITERABLES {
+				iter_nodes[iter_count] = icur
+			}
+			iter_count += 1
+			icur = f.ast.nodes[icur].next
+		}
+		if iter_count == 0 || iter_count > ZIP_MAX_ITERABLES {
+			program_error(p, bc.file_index, n.token, "zip for loop supports at most 8 iterables")
+			body_pop_scope(bc)
+			return
+		}
+		if var_count != iter_count && var_count != iter_count + 1 {
+			program_error(p, bc.file_index, n.token, "zip for loop variable count does not match iterable count")
+			body_pop_scope(bc)
+			return
+		}
+		has_trailing_idx := var_count == iter_count + 1
+		if has_trailing_idx && (f.ast.nodes[bind_nodes[iter_count]].flags & parser.NODE_FLAG_BY_REF) != 0 {
+			program_error(p, bc.file_index, f.ast.nodes[bind_nodes[iter_count]].token, "zip for loop index variable cannot be by-reference")
+			body_pop_scope(bc)
+			return
+		}
+		elem_types: [ZIP_MAX_ITERABLES]Type_Id
+		all_ok := true
+		for i in u32(0) ..< iter_count {
+			it_t := check_expr(bc, iter_nodes[i], TYPE_INVALID)
+			if it_t == TYPE_INVALID {
+				all_ok = false
+				continue
+			}
+			ut := type_unwrap_distinct(p, it_t)
+			ti := p.types[ut]
+			if ti.kind == .Pointer && p.types[type_unwrap_distinct(p, ti.element_type)].kind == .Array {
+				ti = p.types[type_unwrap_distinct(p, ti.element_type)]
+			}
+			if (ti.kind != .Slice && ti.kind != .Array) || ti.is_soa || (ti.kind == .Array && ti.index_enum != 0) {
+				program_error(p, bc.file_index, f.ast.nodes[iter_nodes[i]].token, "zip for loop requires slice or array iterables")
+				all_ok = false
+				continue
+			}
+			elem_types[i] = ti.element_type
+		}
+		if !all_ok {
+			body_pop_scope(bc)
+			return
+		}
+		first_vlid := u32(0)
+		for i in u32(0) ..< iter_count {
+			bn := f.ast.nodes[bind_nodes[i]]
+			bname := node_tok_text(p, bc.file_index, bn.token)
+			by_ref := (bn.flags & parser.NODE_FLAG_BY_REF) != 0
+			vlid := body_add_local(bc, bname, elem_types[i], false, 0, by_ref)
+			f.node_symbols[bind_nodes[i]] = LOCAL_SYMBOL_BASE + vlid
+			f.node_types[bind_nodes[i]] = elem_types[i]
+			if i == 0 do first_vlid = vlid
+		}
+		idx_name := "_"
+		if has_trailing_idx {
+			idx_name = node_tok_text(p, bc.file_index, f.ast.nodes[bind_nodes[iter_count]].token)
+		}
+		ilid := body_add_local(bc, idx_name, TYPE_INT, false, 0)
+		if has_trailing_idx {
+			f.node_symbols[bind_nodes[iter_count]] = LOCAL_SYMBOL_BASE + ilid
+			f.node_types[bind_nodes[iter_count]] = TYPE_INT
+		}
+		// Hidden trip-count and base-pointer slots immediately follow `ilid`.
+		_ = body_add_local(bc, "__zip_limit", TYPE_INT, false, 0)
+		for _ in u32(0) ..< iter_count {
+			_ = body_add_local(bc, "__zip_ptr", TYPE_RAWPTR, false, 0)
+		}
+		f.node_symbols[node] = LOCAL_SYMBOL_BASE + first_vlid
+		bc.loop_depth += 1
+		check_stmt(bc, n.c)
+		bc.loop_depth -= 1
+		body_pop_scope(bc)
 	} else if n.kind == .Stmt_Switch {
 		bc.loop_depth += 1
 		if n.c != parser.NO_NODE {
 			body_push_scope(bc)
 			check_stmt(bc, n.c)
 		}
+		is_threaded := (n.flags & parser.NODE_FLAG_THREADED) != 0
 		if (n.flags & parser.NODE_FLAG_TYPE_SWITCH) != 0 {
+			if is_threaded {
+				program_error(p, bc.file_index, n.token, "#threaded switch requires an integer or enum scrutinee")
+			}
 			subj_type := check_expr(bc, n.a, TYPE_INVALID)
 			if subj_type == TYPE_INVALID do return
 			if switch_needs_pattern_engine(bc, node, subj_type) {
@@ -1315,6 +1415,15 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			seen_wildcard := false
 			subj_ut := type_unwrap_distinct(p, subj_type) if subj_type != TYPE_INVALID else TYPE_INVALID
 			is_enum_sw := n.a != parser.NO_NODE && subj_ut != TYPE_INVALID && p.types[subj_ut].kind == .Enum
+			if is_threaded {
+				if n.a == parser.NO_NODE || subj_ut == TYPE_INVALID || (p.types[subj_ut].kind != .Int && p.types[subj_ut].kind != .Enum) || p.types[subj_ut].size > 8 {
+					program_error(p, bc.file_index, n.token, "#threaded switch requires an integer or enum scrutinee")
+				}
+				if int(bc.threaded_switch_depth) < len(bc.threaded_switch_types) {
+					bc.threaded_switch_types[bc.threaded_switch_depth] = subj_type
+					bc.threaded_switch_depth += 1
+				}
+			}
 			covered_enum: [ENUM_SWITCH_MAX_VARIANTS]bool
 			c := n.b
 			for c != parser.NO_NODE {
@@ -1332,47 +1441,49 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 					} else if mn.kind == .Switch_Range {
 						_ = check_expr(bc, mn.a, subj_type)
 						_ = check_expr(bc, mn.b, subj_type)
-						if is_enum_sw {
-							lv, lok := eval_const_int(p, bc.file_index, mn.a)
-							if !lok {
-								ln := f.ast.nodes[mn.a]
-								if ln.kind == .Expr_Selector && ln.a == parser.NO_NODE {
-									lv, lok = lookup_enum_member(p, subj_ut, node_tok_text(p, bc.file_index, ln.token))
-								}
+						lv, lok := eval_const_int(p, bc.file_index, mn.a)
+						if !lok && is_enum_sw {
+							ln := f.ast.nodes[mn.a]
+							if ln.kind == .Expr_Selector && ln.a == parser.NO_NODE {
+								lv, lok = lookup_enum_member(p, subj_ut, node_tok_text(p, bc.file_index, ln.token))
 							}
-							hv, hok := eval_const_int(p, bc.file_index, mn.b)
-							if !hok {
-								hn := f.ast.nodes[mn.b]
-								if hn.kind == .Expr_Selector && hn.a == parser.NO_NODE {
-									hv, hok = lookup_enum_member(p, subj_ut, node_tok_text(p, bc.file_index, hn.token))
-								}
+						}
+						hv, hok := eval_const_int(p, bc.file_index, mn.b)
+						if !hok && is_enum_sw {
+							hn := f.ast.nodes[mn.b]
+							if hn.kind == .Expr_Selector && hn.a == parser.NO_NODE {
+								hv, hok = lookup_enum_member(p, subj_ut, node_tok_text(p, bc.file_index, hn.token))
 							}
-							if lok && hok {
-								et := p.types[subj_ut]
-								inc := (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0
-								for ei in 0 ..< et.field_count {
-									if ei < ENUM_SWITCH_MAX_VARIANTS {
-										ev := p.enum_values[et.first_field + ei].value
-										if ev >= lv && (ev <= hv if inc else ev < hv) {
-											covered_enum[ei] = true
-										}
+						}
+						if is_threaded && (!lok || !hok) {
+							program_error(p, bc.file_index, mn.token, "#threaded switch requires constant case values")
+						}
+						if is_enum_sw && lok && hok {
+							et := p.types[subj_ut]
+							inc := (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0
+							for ei in 0 ..< et.field_count {
+								if ei < ENUM_SWITCH_MAX_VARIANTS {
+									ev := p.enum_values[et.first_field + ei].value
+									if ev >= lv && (ev <= hv if inc else ev < hv) {
+										covered_enum[ei] = true
 									}
 								}
 							}
 						}
 					} else {
 						_ = check_expr(bc, m, subj_type)
-						if is_enum_sw {
-							mv, mok := eval_const_int(p, bc.file_index, m)
-							if !mok && mn.kind == .Expr_Selector && mn.a == parser.NO_NODE {
-								mv, mok = lookup_enum_member(p, subj_ut, node_tok_text(p, bc.file_index, mn.token))
-							}
-							if mok {
-								et := p.types[subj_ut]
-								for ei in 0 ..< et.field_count {
-									if ei < ENUM_SWITCH_MAX_VARIANTS && p.enum_values[et.first_field + ei].value == mv {
-										covered_enum[ei] = true
-									}
+						mv, mok := eval_const_int(p, bc.file_index, m)
+						if !mok && is_enum_sw && mn.kind == .Expr_Selector && mn.a == parser.NO_NODE {
+							mv, mok = lookup_enum_member(p, subj_ut, node_tok_text(p, bc.file_index, mn.token))
+						}
+						if is_threaded && !mok {
+							program_error(p, bc.file_index, mn.token, "#threaded switch requires constant case values")
+						}
+						if is_enum_sw && mok {
+							et := p.types[subj_ut]
+							for ei in 0 ..< et.field_count {
+								if ei < ENUM_SWITCH_MAX_VARIANTS && p.enum_values[et.first_field + ei].value == mv {
+									covered_enum[ei] = true
 								}
 							}
 						}
@@ -1387,6 +1498,9 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				}
 				body_pop_scope(bc)
 				c = cn.next
+			}
+			if is_threaded && bc.threaded_switch_depth > 0 {
+				bc.threaded_switch_depth -= 1
 			}
 			if is_enum_sw && !has_default && !seen_wildcard && (n.flags & parser.NODE_FLAG_PARTIAL) == 0 {
 				et := p.types[subj_ut]
@@ -1457,6 +1571,16 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 	} else if n.kind == .Stmt_Break || n.kind == .Stmt_Continue {
 		if bc.loop_depth == 0 {
 			program_error(p, bc.file_index, n.token, "break / continue must appear inside a loop")
+		}
+	} else if n.kind == .Stmt_Continue_Switch {
+		if bc.threaded_switch_depth == 0 {
+			program_error(p, bc.file_index, n.token, "continue switch requires an enclosing #threaded switch")
+		} else {
+			expected := bc.threaded_switch_types[bc.threaded_switch_depth - 1]
+			et := check_expr(bc, n.a, expected)
+			if !bc.hit_polymorphic_call && et != TYPE_INVALID && expected != TYPE_INVALID && !types_assignable(p, expected, et) {
+				program_error(p, bc.file_index, n.token, "continue switch expression type does not match #threaded switch scrutinee type")
+			}
 		}
 	} else if n.kind == .Stmt_Defer {
 		check_stmt(bc, n.a)

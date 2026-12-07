@@ -108,7 +108,7 @@ lower_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 			if lid < lower.first_local || lid >= lower.first_local + lower.local_count do return lower_fail(lower)
 			rel := lid - lower.first_local
 			if !lower.local_is_slot[rel] do return lower_fail(lower)
-			return lower.local_slots[rel]
+			return lower_local_addr(lower, rel)
 		}
 		if sym > 0 && sym < p.symbol_count {
 			s := &p.symbols[sym]
@@ -604,7 +604,7 @@ lower_expr_i128 :: proc(lower: ^Lowerer, node: u32, target_tid: checker.Type_Id)
 			}
 			rel := lid - lower.first_local
 			if lower.local_is_slot[rel] {
-				slot := lower.local_slots[rel]
+				slot := lower_local_addr(lower, rel)
 				return lower_load(lower, slot, .Integer_64, 0), lower_load(lower, slot, .Integer_64, 8)
 			}
 			if !lower.local_is_i128[rel] {
@@ -1746,6 +1746,9 @@ lower_direct_call_into :: proc(lower: ^Lowerer, node: u32, callee_sym: u32, dst_
 	lower.function.operand_a[call_v] = callee_sym
 	lower.function.operand_b[call_v] = u32(sret_dst)
 	lower.function.operand_c[call_v] = list_at
+	if cs.is_cold {
+		lower.function.flags[call_v] |= FLAG_CALL_COLD
+	}
 	return call_v
 }
 
@@ -1997,7 +2000,7 @@ lower_branch_string_eq :: proc(lower: ^Lowerer, a_node: u32, b_node: u32, eq_blk
 
 // Lowers a boolean condition directly into control-flow jumps (`&&`, `||`, `!`, string `==`/`!=`)
 // without materializing intermediate boolean Phis or `sete`/`test` pairs.
-lower_branch_cond :: proc(lower: ^Lowerer, cond_node: u32, true_blk: Block_Id, false_blk: Block_Id) #no_bounds_check {
+lower_branch_cond :: proc(lower: ^Lowerer, cond_node: u32, true_blk: Block_Id, false_blk: Block_Id, hint: u8 = 0) #no_bounds_check {
 	if lower.failed || cond_node == parser.NO_NODE {
 		lower.failed = true
 		return
@@ -2005,26 +2008,36 @@ lower_branch_cond :: proc(lower: ^Lowerer, cond_node: u32, true_blk: Block_Id, f
 	p := lower.program
 	f := &p.files[lower.file_index]
 	n := f.ast.nodes[cond_node]
+	if n.kind == .Expr_Branch_Hint {
+		h := FLAG_BRANCH_LIKELY if (n.flags & parser.NODE_FLAG_LIKELY) != 0 else FLAG_BRANCH_UNLIKELY
+		lower_branch_cond(lower, n.a, true_blk, false_blk, h)
+		return
+	}
 	if n.kind == .Expr_Unary && f.ast.tokens[n.token].kind == .Bang {
-		lower_branch_cond(lower, n.a, false_blk, true_blk)
+		inv_hint := u8(0)
+		if hint == FLAG_BRANCH_LIKELY do inv_hint = FLAG_BRANCH_UNLIKELY
+		else if hint == FLAG_BRANCH_UNLIKELY do inv_hint = FLAG_BRANCH_LIKELY
+		lower_branch_cond(lower, n.a, false_blk, true_blk, inv_hint)
 		return
 	}
 	if n.kind == .Expr_Binary {
 		tk := f.ast.tokens[n.token].kind
 		if tk == .Logical_Or {
 			rhs_blk := lower_block_new(lower)
-			lower_branch_cond(lower, n.a, true_blk, rhs_blk)
+			lh := FLAG_BRANCH_UNLIKELY if hint == FLAG_BRANCH_UNLIKELY else u8(0)
+			lower_branch_cond(lower, n.a, true_blk, rhs_blk, lh)
 			lower_seal_block(lower, rhs_blk)
 			lower.current_block = rhs_blk
-			lower_branch_cond(lower, n.b, true_blk, false_blk)
+			lower_branch_cond(lower, n.b, true_blk, false_blk, hint)
 			return
 		}
 		if tk == .Logical_And {
 			rhs_blk := lower_block_new(lower)
-			lower_branch_cond(lower, n.a, rhs_blk, false_blk)
+			lh := FLAG_BRANCH_LIKELY if hint == FLAG_BRANCH_LIKELY else u8(0)
+			lower_branch_cond(lower, n.a, rhs_blk, false_blk, lh)
 			lower_seal_block(lower, rhs_blk)
 			lower.current_block = rhs_blk
-			lower_branch_cond(lower, n.b, true_blk, false_blk)
+			lower_branch_cond(lower, n.b, true_blk, false_blk, hint)
 			return
 		}
 		if (tk == .Equal_Equal || tk == .Bang_Equal) &&
@@ -2040,7 +2053,7 @@ lower_branch_cond :: proc(lower: ^Lowerer, cond_node: u32, true_blk: Block_Id, f
 	}
 	cond := lower_normalize_to_bool(lower, lower_expr_scalar(lower, cond_node))
 	if lower.failed do return
-	lower_emit_branch(lower, cond, true_blk, false_blk)
+	lower_emit_branch(lower, cond, true_blk, false_blk, hint)
 }
 
 // Extracts a bit_field member `(off, width, field_tid)` from a scalar SSA backing value.
@@ -2340,6 +2353,9 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 		tk := f.ast.tokens[n.token].kind
 		return ir_constant_new(lower.function, .Unsigned_8, 1 if tk == .Keyword_True else 0)
 
+	case .Expr_Branch_Hint:
+		return lower_expr_scalar(lower, n.a)
+
 	case .Expr_Nil:
 		return ir_constant_new(lower.function, .Integer_64, 0)
 
@@ -2422,6 +2438,11 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 			if lid < lower.first_local || lid >= lower.first_local + lower.local_count do return lower_fail(lower)
 			rel := lid - lower.first_local
 			if lower.local_is_slot[rel] {
+				if p.locals[lid].is_ref {
+					elem_ir, eok := ir_type_from_checker(p, p.locals[lid].type_id)
+					if !eok do return lower_fail(lower)
+					return lower_load(lower, lower_local_addr(lower, rel), elem_ir, 0)
+				}
 				return lower_load(lower, lower.local_slots[rel], lower.local_types[rel], 0)
 			}
 			return lower_read_variable(lower, rel, lower.current_block)

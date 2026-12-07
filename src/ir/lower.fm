@@ -47,6 +47,19 @@ Loop_Target :: struct {
 	continue_block: Block_Id,
 	defer_depth:    u32,
 	is_switch:      bool,
+	label:          string,
+}
+
+LOWER_MAX_THREADED_SWITCH :: 8
+
+Threaded_Switch_Target :: struct {
+	subj_tid:    checker.Type_Id,
+	min_case:    i64,
+	span:        u32,
+	def_blk:     Block_Id,
+	table:       []Block_Id,
+	case_blks:   []Block_Id,
+	defer_depth: u32,
 }
 
 Lower_Defer :: struct {
@@ -98,8 +111,11 @@ Lowerer :: struct {
 	// Compact list of all Phi values created during lowering (avoids O(V) scans in trivial-phi removal)
 	phi_list:        Value_List,
 	// Control-flow loop / switch stack
-	loops:           [LOWER_MAX_LOOPS]Loop_Target,
-	loop_depth:      u32,
+	loops:                  [LOWER_MAX_LOOPS]Loop_Target,
+	loop_depth:             u32,
+	pending_label:          string,
+	threaded_switches:      [LOWER_MAX_THREADED_SWITCH]Threaded_Switch_Target,
+	threaded_switch_depth:  u32,
 	// Lexical defer stack and active `#expand` inline-expansion stack
 	scope_depth:     u32,
 	defers:          [LOWER_MAX_DEFERS]Lower_Defer,
@@ -297,16 +313,25 @@ lower_emit_jump :: proc(lower: ^Lowerer, target: Block_Id) #no_bounds_check {
 	block_list_push(lower.arena, &lower.function.block_predecessors[target], lower.current_block)
 }
 
-lower_emit_branch :: proc(lower: ^Lowerer, condition: Value_Id, true_block: Block_Id, false_block: Block_Id) #no_bounds_check {
+lower_emit_branch :: proc(lower: ^Lowerer, condition: Value_Id, true_block: Block_Id, false_block: Block_Id, hint: u8 = 0) #no_bounds_check {
 	if lower.failed || lower_block_terminated(lower, lower.current_block) do return
 	v := lower_emit(lower, .Branch, .Void)
 	lower.function.operand_a[v] = u32(condition)
 	lower.function.operand_b[v] = u32(true_block)
 	lower.function.operand_c[v] = u32(false_block)
+	lower.function.flags[v] = hint
 	block_list_push(lower.arena, &lower.function.block_predecessors[true_block], lower.current_block)
 	if false_block != true_block {
 		block_list_push(lower.arena, &lower.function.block_predecessors[false_block], lower.current_block)
 	}
+}
+
+lower_local_addr :: proc(lower: ^Lowerer, rel: u32) -> Value_Id #no_bounds_check {
+	loc := &lower.program.locals[lower.first_local + rel]
+	if loc.is_ref {
+		return lower_read_variable(lower, rel, lower.current_block)
+	}
+	return lower.local_slots[rel]
 }
 
 lower_write_variable :: proc(lower: ^Lowerer, local_index: u32, block: Block_Id, value: Value_Id) #no_bounds_check {
@@ -557,6 +582,19 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 	case .Stmt_For_In:
 		lower_prescan_node(lower, n.b, false, false)
 		lower_prescan_node(lower, n.c, false, false)
+	case .Stmt_For_Zip:
+		icur := n.b
+		for icur != parser.NO_NODE {
+			lower_prescan_node(lower, icur, false, false)
+			icur = f.ast.nodes[icur].next
+		}
+		lower_prescan_node(lower, n.c, false, false)
+	case .Stmt_Continue_Switch:
+		lower_prescan_node(lower, n.a, false, false)
+	case .Stmt_Labeled:
+		lower_prescan_node(lower, n.a, false, false)
+	case .Expr_Branch_Hint:
+		lower_prescan_node(lower, n.a, false, false)
 	case .Stmt_Switch:
 		lower_prescan_node(lower, n.c, false, false)
 		lower_prescan_node(lower, n.a, false, false)
@@ -676,7 +714,7 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 	// Verify all parameter & local types are supported before building IR.
 	for i in u32(0) ..< sym.local_count {
 		loc := &program.locals[sym.first_local + i]
-		if loc.static_symbol != 0 || loc.is_ref do return Ir_Function{}, false
+		if loc.static_symbol != 0 do return Ir_Function{}, false
 		if !type_is_supported(program, loc.type_id) do return Ir_Function{}, false
 	}
 
@@ -732,6 +770,13 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 	// Classify locals and emit Parameter / Slot instructions in entry block.
 	for i in u32(0) ..< sym.local_count {
 		loc := &program.locals[sym.first_local + i]
+		if loc.is_ref {
+			// By-reference loop binding (`for &v in ...`): SSA variable `i` holds the element pointer (`Integer_64`).
+			lower.local_is_slot[i] = true
+			lower.local_types[i] = .Integer_64
+			lower.local_slots[i] = NO_VALUE
+			continue
+		}
 		if type_is_int128(program, loc.type_id) && !loc.is_param && !lower.local_addr_taken[i] {
 			if lower.next_braun_local >= LOWER_MAX_LOCALS do return Ir_Function{}, false
 			hi_idx := lower.next_braun_local
@@ -745,13 +790,14 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 		}
 		ir_t, is_sc := ir_type_from_checker(program, loc.type_id)
 		lower.local_types[i] = ir_t
+		na_flag := FLAG_PARAM_NO_ALIAS if (loc.is_param && loc.is_no_alias) else u8(0)
 		if !is_sc || lower.local_addr_taken[i] {
 			lower.local_is_slot[i] = true
 			if loc.is_param && !is_sc && !lower.local_written[i] && !lower.local_addr_taken[i] {
 				// Read-only aggregate parameter: reference directly via Parameter(FLAG_PARAM_IN_MEMORY)!
 				param_v := lower_emit(&lower, .Parameter, .Integer_64)
 				function.operand_a[param_v] = loc.param_index
-				function.flags[param_v] = FLAG_PARAM_IN_MEMORY
+				function.flags[param_v] = FLAG_PARAM_IN_MEMORY | na_flag
 				lower.local_slots[i] = param_v
 			} else {
 				tinfo := &program.types[checker.type_unwrap_distinct(program, loc.type_id)]
@@ -763,11 +809,12 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 					if is_sc {
 						param_v := lower_emit(&lower, .Parameter, ir_t)
 						function.operand_a[param_v] = loc.param_index
+						function.flags[param_v] = na_flag
 						lower_store(&lower, slot, param_v, 0)
 					} else {
 						param_v := lower_emit(&lower, .Parameter, .Integer_64)
 						function.operand_a[param_v] = loc.param_index
-						function.flags[param_v] = FLAG_PARAM_IN_MEMORY
+						function.flags[param_v] = FLAG_PARAM_IN_MEMORY | na_flag
 						lower_copy_aggregate(&lower, slot, param_v, loc.type_id)
 					}
 				}
@@ -777,6 +824,7 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 			if loc.is_param {
 				param_v := lower_emit(&lower, .Parameter, ir_t)
 				function.operand_a[param_v] = loc.param_index
+				function.flags[param_v] = na_flag
 				lower_write_variable(&lower, i, entry, param_v)
 			}
 		}
