@@ -2,28 +2,28 @@
 	const containers = document.querySelectorAll(".cast-player[data-cast]");
 	if (!containers.length) return;
 
-	// Warm editorial ANSI-16 palette tuned to Formula's surface and token colors.
+	// High-contrast ANSI-16 terminal palette tuned for a true black CRT screen.
 	const PALETTE_16 = [
-		"#262320", // 0 black
-		"#e8685f", // 1 red
-		"#7ec99b", // 2 green
-		"#e6c07b", // 3 yellow
-		"#7dc0e3", // 4 blue
-		"#d494cc", // 5 magenta
-		"#73c7c2", // 6 cyan
-		"#dcd7cc", // 7 white
-		"#7e7970", // 8 bright black
-		"#f28279", // 9 bright red
-		"#95d9ae", // 10 bright green
-		"#f0d399", // 11 bright yellow
-		"#9cd3f0", // 12 bright blue
-		"#e2b0dc", // 13 bright magenta
-		"#96dcd8", // 14 bright cyan
-		"#f7f5ef", // 15 bright white
+		"#111315", // 0 black
+		"#ff5f56", // 1 red
+		"#5af78e", // 2 green
+		"#f3f99d", // 3 yellow
+		"#57c7ff", // 4 blue
+		"#ff6ac1", // 5 magenta
+		"#9aedfe", // 6 cyan
+		"#e2e5ea", // 7 white
+		"#686d76", // 8 bright black
+		"#ff7b72", // 9 bright red
+		"#7ee787", // 10 bright green
+		"#f8e58c", // 11 bright yellow
+		"#79c0ff", // 12 bright blue
+		"#d2a8ff", // 13 bright magenta
+		"#a5f3fc", // 14 bright cyan
+		"#ffffff", // 15 bright white
 	];
 
-	const DEFAULT_FG = "#ece8df";
-	const DEFAULT_BG = "#181614";
+	const DEFAULT_FG = "#e8eaed";
+	const DEFAULT_BG = "#000000";
 
 	function color256(n) {
 		if (n < 0 || n > 255) return null;
@@ -489,6 +489,7 @@
 		const restartBtn = root.querySelector('[data-cast-action="restart"]');
 		const speedBtn = root.querySelector('[data-cast-action="speed"]');
 		const timeEl = root.querySelector(".cast-time");
+		const dimsEl = root.querySelector(".cast-dims");
 		const trackEl = root.querySelector(".cast-track");
 		const fillEl = root.querySelector(".cast-fill");
 		const thumbEl = root.querySelector(".cast-thumb");
@@ -670,11 +671,12 @@
 
 		function fitFontSize() {
 			if (!cast) return;
-			const padX = 28;
-			const avail = Math.max(200, screenWrap.clientWidth - padX);
+			const cs = window.getComputedStyle(screenWrap);
+			const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+			const avail = Math.max(180, screenWrap.clientWidth - padX);
 			// Paper Mono character advance is ~0.602em; keep a tiny safety margin.
-			const computed = avail / (cast.cols * 0.615);
-			const px = Math.max(8.5, Math.min(14.5, computed));
+			const computed = avail / (cast.cols * 0.612);
+			const px = Math.max(7.2, Math.min(13.4, computed));
 			screenEl.style.fontSize = `${px.toFixed(2)}px`;
 		}
 
@@ -809,6 +811,10 @@
 					frag.appendChild(div);
 				}
 				screenEl.replaceChildren(frag);
+				screenEl.style.minHeight = `${(cast.rows * 1.38).toFixed(2)}em`;
+				if (dimsEl) {
+					dimsEl.textContent = `${cast.cols}×${cast.rows}`;
+				}
 				if (trackEl) {
 					trackEl.setAttribute("aria-valuemin", "0");
 					trackEl.setAttribute("aria-valuemax", String(Math.round(cast.duration)));

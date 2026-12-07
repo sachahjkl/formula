@@ -1,0 +1,453 @@
+#module commands
+
+// Post-quantum Minisign 2 (`SLH-DSA-SHA2-128s`) key generation, release archive
+// signing, and detached signature verification commands (`keygen`, `sign`, `verify`).
+
+#import "base:target"
+#import "std:crypto"
+#import "std:encoding/base"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:temporal"
+
+MINISIGN2_SECRET_RAW_BYTES :: crypto.MINISIGN2_KEY_ID_BYTES + crypto.SLHDSA_SECRETKEYBYTES
+MINISIGN2_SECRET_HEX_BYTES :: MINISIGN2_SECRET_RAW_BYTES * 2
+MINISIGN2_SIG_TEXT_MAX     :: 24 * 1024
+
+@(private = "file")
+sign_strip_leading_v :: proc(s: string) -> string {
+	trimmed := strings.trim_space(s)
+	if len(trimmed) > 1 && (trimmed[0] == 'v' || trimmed[0] == 'V') {
+		return trimmed[1:]
+	}
+	return trimmed
+}
+
+@(private = "file")
+sign_is_valid_semver :: proc(text: string) -> bool {
+	bytes := transmute([]u8)text
+	if len(bytes) == 0 do return false
+	parts := 0
+	digits := 0
+	for ch in bytes {
+		if ch == '.' {
+			if digits == 0 || parts >= 2 do return false
+			parts += 1
+			digits = 0
+		} else if ch >= '0' && ch <= '9' {
+			digits += 1
+		} else {
+			return false
+		}
+	}
+	return parts == 2 && digits > 0
+}
+
+@(private = "file")
+sign_minisign2_error_text :: proc "contextless" (err: crypto.Minisign2_Error) -> string {
+	switch err {
+	case .None:                  return "ok"
+	case .Invalid_Format:        return "invalid Minisign 2 format"
+	case .Unsupported_Algorithm: return "unsupported algorithm (Minisign 2 SLH-DSA-SHA2-128s required)"
+	case .Key_Id_Mismatch:       return "signature key ID does not match public key"
+	case .Verification_Failed:   return "Minisign 2 signature verification failed"
+	case .Buffer_Too_Small:      return "signature buffer too small"
+	case .Comment_Too_Long:      return "comment exceeds maximum length"
+	}
+	return "Minisign 2 error"
+}
+
+@(private = "file")
+sign_write_secret_file_0600 :: proc(file_path: string, data: []u8) -> bool {
+	if len(file_path) == 0 do return false
+	perm := os.perm_number(0o600)
+	file, open_err := os.open(file_path, {.Write, .Create, .Trunc}, perm)
+	if open_err != .None do return false
+	done := 0
+	for done < len(data) {
+		n, w_err := os.write(file, data[done:])
+		if w_err != .None || n <= 0 {
+			_ = os.close(file)
+			return false
+		}
+		done += n
+	}
+	if os.close(file) != .None do return false
+	#if target.OS != .Windows {
+		if os.chmod(file_path, perm) != .None do return false
+	}
+	return true
+}
+
+@(private = "file")
+sign_load_pubkey :: proc(arena: ^memory.Arena, spec: string) -> (pub: crypto.Minisign2_Pubkey, err_msg: string, ok: bool) {
+	parsed, perr := crypto.minisign2_parse_pubkey(spec)
+	if perr == .None do return parsed, "", true
+	if os.exists(spec) && !os.is_dir(spec) {
+		raw, r_ok := read_file_bytes(arena, spec)
+		if !r_ok do return {}, "cannot read public key file", false
+		parsed2, perr2 := crypto.minisign2_parse_pubkey(transmute(string)raw)
+		if perr2 == .None do return parsed2, "", true
+		return {}, sign_minisign2_error_text(perr2), false
+	}
+	return {}, sign_minisign2_error_text(perr), false
+}
+
+@(private = "file")
+sign_decode_seckey_hex :: proc(hex_text: string) -> (sec: crypto.Minisign2_Seckey, pub: crypto.Minisign2_Pubkey, ok: bool) {
+	trimmed := strings.trim_space(hex_text)
+	if len(trimmed) != MINISIGN2_SECRET_HEX_BYTES do return {}, {}, false
+
+	raw: [MINISIGN2_SECRET_RAW_BYTES]u8
+	defer {
+		#secure raw = {}
+	}
+	written, dec_err := base.hex_decode_into(raw[:], trimmed)
+	if dec_err != .None || len(written) != MINISIGN2_SECRET_RAW_BYTES {
+		return {}, {}, false
+	}
+	for i in 0 ..< crypto.MINISIGN2_KEY_ID_BYTES {
+		sec.key_id[i] = raw[i]
+		pub.key_id[i] = raw[i]
+	}
+	for i in 0 ..< crypto.SLHDSA_SECRETKEYBYTES {
+		sec.sk[i] = raw[crypto.MINISIGN2_KEY_ID_BYTES + i]
+	}
+	pk := crypto.slhdsa_sk_to_pk(sec.sk)
+	sec.pk = pk
+	pub.pk = pk
+	return sec, pub, true
+}
+
+// `keygen [--out-pub <path>] [--out-key <path>]`
+command_keygen :: proc(arena: ^memory.Arena, args: []string) -> int {
+	out_pub := "minisign2.pub"
+	out_key := "minisign2.key"
+
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		if arg == "--out-pub" && i + 1 < len(args) {
+			out_pub = args[i + 1]
+			i += 2
+		} else if strings.has_prefix(arg, "--out-pub=") {
+			out_pub = arg[10:]
+			i += 1
+		} else if arg == "--out-key" && i + 1 < len(args) {
+			out_key = args[i + 1]
+			i += 2
+		} else if strings.has_prefix(arg, "--out-key=") {
+			out_key = arg[10:]
+			i += 1
+		} else {
+			write_error_line(arena, "unknown keygen option: ", arg)
+			write_stderr("usage: formula_fm keygen [--out-pub <path>] [--out-key <path>]\n")
+			return 2
+		}
+	}
+
+	key_id: [crypto.MINISIGN2_KEY_ID_BYTES]u8
+	seed: [crypto.SLHDSA_SEEDBYTES]u8
+	defer {
+		#secure seed = {}
+	}
+	crypto.rand_bytes(key_id[:])
+	crypto.rand_bytes(seed[:])
+
+	pub, sec := crypto.minisign2_keygen_from_seed(key_id, seed)
+	defer {
+		#secure sec = {}
+	}
+
+	pub_line_buf: [crypto.MINISIGN2_PUBKEY_B64_BYTES]u8
+	pub_line, line_ok := crypto.minisign2_encode_pubkey_line(pub, pub_line_buf[:])
+	if !line_ok {
+		write_stderr("formula: failed to encode Minisign 2 public key\n")
+		return 1
+	}
+
+	pub_file_buf: [256]u8
+	pub_file_text, file_ok := crypto.minisign2_format_pubkey_file(pub, "minisign public key (formula)", pub_file_buf[:])
+	if !file_ok {
+		write_stderr("formula: failed to format Minisign 2 public key file\n")
+		return 1
+	}
+
+	raw_sec: [MINISIGN2_SECRET_RAW_BYTES]u8
+	hex_sec: [MINISIGN2_SECRET_HEX_BYTES + 1]u8
+	defer {
+		#secure raw_sec = {}
+		#secure hex_sec = {}
+	}
+	for k in 0 ..< crypto.MINISIGN2_KEY_ID_BYTES {
+		raw_sec[k] = sec.key_id[k]
+	}
+	for k in 0 ..< crypto.SLHDSA_SECRETKEYBYTES {
+		raw_sec[crypto.MINISIGN2_KEY_ID_BYTES + k] = sec.sk[k]
+	}
+	hex_written, hex_err := base.hex_encode_into(hex_sec[:MINISIGN2_SECRET_HEX_BYTES], raw_sec[:])
+	if hex_err != .None || len(hex_written) != MINISIGN2_SECRET_HEX_BYTES {
+		write_stderr("formula: failed to encode Minisign 2 secret key\n")
+		return 1
+	}
+	hex_sec[MINISIGN2_SECRET_HEX_BYTES] = '\n'
+
+	pub_parent := path.parent(out_pub)
+	if len(pub_parent) > 0 && pub_parent != "." {
+		if !make_directory_all(arena, pub_parent) {
+			write_error_line(arena, "cannot create directory ", pub_parent)
+			return 1
+		}
+	}
+	if os.write_entire_file(out_pub, transmute([]u8)pub_file_text) != .None {
+		write_error_line(arena, "cannot write public key file ", out_pub)
+		return 1
+	}
+
+	key_parent := path.parent(out_key)
+	if len(key_parent) > 0 && key_parent != "." {
+		if !make_directory_all(arena, key_parent) {
+			write_error_line(arena, "cannot create directory ", key_parent)
+			return 1
+		}
+	}
+	if !sign_write_secret_file_0600(out_key, hex_sec[:]) {
+		write_error_line(arena, "cannot write secret key file ", out_key)
+		return 1
+	}
+
+	format.println("Public key file: {}", out_pub)
+	format.println("Secret key file (0600): {}", out_key)
+	format.println("Embedded public key (FORMULA_UPDATE_PUBKEY): {}", pub_line)
+	format.println("Store the 144-char hex content of {} in the FORMULA_SIGNING_KEY GitHub Actions secret.", out_key)
+	return 0
+}
+
+// `sign <file> --version <ver> --platform <linux-x64|windows-x64> [--key-file <path> | --key-env <VAR>] [--out <sig_path>]`
+command_sign :: proc(arena: ^memory.Arena, args: []string) -> int {
+	file_path := ""
+	version := ""
+	platform := ""
+	key_file := ""
+	key_env := ""
+	out_path := ""
+
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		if arg == "--version" && i + 1 < len(args) {
+			version = sign_strip_leading_v(args[i + 1])
+			i += 2
+		} else if strings.has_prefix(arg, "--version=") {
+			version = sign_strip_leading_v(arg[10:])
+			i += 1
+		} else if arg == "--platform" && i + 1 < len(args) {
+			platform = args[i + 1]
+			i += 2
+		} else if strings.has_prefix(arg, "--platform=") {
+			platform = arg[11:]
+			i += 1
+		} else if arg == "--key-file" && i + 1 < len(args) {
+			key_file = args[i + 1]
+			i += 2
+		} else if strings.has_prefix(arg, "--key-file=") {
+			key_file = arg[11:]
+			i += 1
+		} else if arg == "--key-env" && i + 1 < len(args) {
+			key_env = args[i + 1]
+			i += 2
+		} else if strings.has_prefix(arg, "--key-env=") {
+			key_env = arg[10:]
+			i += 1
+		} else if (arg == "--out" || arg == "-o") && i + 1 < len(args) {
+			out_path = args[i + 1]
+			i += 2
+		} else if strings.has_prefix(arg, "--out=") {
+			out_path = arg[6:]
+			i += 1
+		} else if strings.has_prefix(arg, "-") {
+			write_error_line(arena, "unknown sign option: ", arg)
+			write_stderr("usage: formula_fm sign <file> --version <ver> --platform <linux-x64|windows-x64> [--key-file <path> | --key-env <VAR>] [--out <sig_path>]\n")
+			return 2
+		} else if len(file_path) == 0 {
+			file_path = arg
+			i += 1
+		} else {
+			write_stderr("usage: formula_fm sign <file> --version <ver> --platform <linux-x64|windows-x64> [--key-file <path> | --key-env <VAR>] [--out <sig_path>]\n")
+			return 2
+		}
+	}
+
+	if len(file_path) == 0 || len(version) == 0 || len(platform) == 0 {
+		write_stderr("formula: sign requires <file>, --version <X.Y.Z>, and --platform <linux-x64|windows-x64>\n")
+		return 2
+	}
+	if !sign_is_valid_semver(version) {
+		write_error_line(arena, "invalid --version (expected X.Y.Z): ", version)
+		return 2
+	}
+	if platform != "linux-x64" && platform != "windows-x64" {
+		write_error_line(arena, "invalid --platform (expected linux-x64 or windows-x64): ", platform)
+		return 2
+	}
+	if len(key_file) > 0 && len(key_env) > 0 {
+		write_stderr("formula: specify either --key-file or --key-env, not both\n")
+		return 2
+	}
+
+	alloc := memory.arena_allocator(arena)
+	hex_text := ""
+	if len(key_file) > 0 {
+		raw_key, kr_ok := read_file_bytes(arena, key_file)
+		if !kr_ok {
+			write_error_line(arena, "cannot read secret key file ", key_file)
+			return 1
+		}
+		hex_text = transmute(string)raw_key
+	} else {
+		env_var := key_env if len(key_env) > 0 else "FORMULA_SIGNING_KEY"
+		val, found := os.lookup_env(env_var, alloc)
+		if !found || len(strings.trim_space(val)) == 0 {
+			write_error_line(arena, "signing key environment variable is not set: ", env_var)
+			return 1
+		}
+		hex_text = val
+	}
+
+	sec, pub, key_ok := sign_decode_seckey_hex(hex_text)
+	defer {
+		#secure sec = {}
+	}
+	if !key_ok {
+		write_stderr("formula: invalid Minisign 2 secret key (expected 144-char hex)\n")
+		return 1
+	}
+
+	file_bytes, read_ok := read_file_bytes(arena, file_path)
+	if !read_ok {
+		write_error_line(arena, "cannot read file to sign: ", file_path)
+		return 1
+	}
+
+	unix_sec, _ := temporal.instant_to_unix_seconds(temporal.instant_now())
+	basename := path.base_name(file_path)
+	trusted_comment := format.to_string("timestamp:{}\tfile:{}\tversion:{}\tplatform:{}", unix_sec, basename, version, platform, allocator = alloc)
+	if len(trusted_comment) == 0 {
+		write_stderr("formula: failed to build trusted comment\n")
+		return 1
+	}
+
+	rnd: [crypto.SLHDSA_RNDBYTES]u8
+	defer {
+		#secure rnd = {}
+	}
+	crypto.rand_bytes(rnd[:])
+
+	sig_buf, sb_ok := memory.arena_allocate_bytes(arena, MINISIGN2_SIG_TEXT_MAX, 1)
+	if !sb_ok {
+		write_stderr("formula: out of memory allocating signature buffer\n")
+		return 1
+	}
+	sig_text, sign_err := crypto.minisign2_sign_bytes(file_bytes, sec, rnd, "signature from formula release key", trusted_comment, sig_buf)
+	if sign_err != .None {
+		write_error_line(arena, "signing failed: ", sign_minisign2_error_text(sign_err))
+		return 1
+	}
+
+	verified_tc := ""
+	verify_err := crypto.minisign2_verify_bytes(file_bytes, sig_text, pub, &verified_tc)
+	if verify_err != .None || verified_tc != trusted_comment {
+		write_error_line(arena, "self-verification failed: ", sign_minisign2_error_text(verify_err))
+		return 1
+	}
+
+	sig_out := out_path
+	if len(sig_out) == 0 {
+		sig_out = format.to_string("{}.minisig2", file_path, allocator = alloc)
+		if len(sig_out) == 0 do return 1
+	}
+	if os.write_entire_file(sig_out, transmute([]u8)sig_text) != .None {
+		write_error_line(arena, "cannot write signature file ", sig_out)
+		return 1
+	}
+
+	pub_line_buf: [crypto.MINISIGN2_PUBKEY_B64_BYTES]u8
+	pub_line, _ := crypto.minisign2_encode_pubkey_line(pub, pub_line_buf[:])
+	format.println("formula: signed {} -> {} (version={}, platform={})", file_path, sig_out, version, platform)
+	format.println("pubkey: {}", pub_line)
+	return 0
+}
+
+// `verify <file> [--sig <file.minisig2>] --pubkey <U0... | path>`
+command_verify :: proc(arena: ^memory.Arena, args: []string) -> int {
+	file_path := ""
+	sig_path := ""
+	pubkey_spec := ""
+
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		if arg == "--sig" && i + 1 < len(args) {
+			sig_path = args[i + 1]
+			i += 2
+		} else if strings.has_prefix(arg, "--sig=") {
+			sig_path = arg[6:]
+			i += 1
+		} else if arg == "--pubkey" && i + 1 < len(args) {
+			pubkey_spec = args[i + 1]
+			i += 2
+		} else if strings.has_prefix(arg, "--pubkey=") {
+			pubkey_spec = arg[9:]
+			i += 1
+		} else if strings.has_prefix(arg, "-") {
+			write_error_line(arena, "unknown verify option: ", arg)
+			write_stderr("usage: formula_fm verify <file> [--sig <file.minisig2>] --pubkey <U0...|path>\n")
+			return 2
+		} else if len(file_path) == 0 {
+			file_path = arg
+			i += 1
+		} else {
+			write_stderr("usage: formula_fm verify <file> [--sig <file.minisig2>] --pubkey <U0...|path>\n")
+			return 2
+		}
+	}
+
+	if len(file_path) == 0 || len(pubkey_spec) == 0 {
+		write_stderr("formula: verify requires <file> and --pubkey <U0...|path>\n")
+		return 2
+	}
+	if len(sig_path) == 0 {
+		sig_path = format.to_string("{}.minisig2", file_path, allocator = memory.arena_allocator(arena))
+		if len(sig_path) == 0 do return 1
+	}
+
+	pub, pub_err, pub_ok := sign_load_pubkey(arena, pubkey_spec)
+	if !pub_ok {
+		write_error_line(arena, "invalid public key: ", pub_err)
+		return 1
+	}
+	file_bytes, file_ok := read_file_bytes(arena, file_path)
+	if !file_ok {
+		write_error_line(arena, "cannot read file ", file_path)
+		return 1
+	}
+	sig_bytes, sig_ok := read_file_bytes(arena, sig_path)
+	if !sig_ok {
+		write_error_line(arena, "cannot read signature file ", sig_path)
+		return 1
+	}
+
+	trusted_comment := ""
+	ver_err := crypto.minisign2_verify_bytes(file_bytes, transmute(string)sig_bytes, pub, &trusted_comment)
+	if ver_err != .None {
+		write_error_line(arena, "verification failed: ", sign_minisign2_error_text(ver_err))
+		return 1
+	}
+
+	format.println("formula: verified {}", file_path)
+	format.println("trusted comment: {}", trusted_comment)
+	return 0
+}

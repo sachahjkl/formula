@@ -1,0 +1,158 @@
+#module aosoa_particles
+
+// `#aosoa[8]` + `#soa` + `#no_alias` + `#simd[auto]` particle integrator with
+// `@(hot)` / `@(cold)` field separation: stresses cache-line utilization and
+// target-width SIMD (128-bit SSE2 vs 256-bit AVX2).
+
+#import "base:intrinsics"
+#import "../support"
+
+TILE_COUNT     :: 16_384               // 16,384 tiles * 8 lanes = 131,072 particles
+PARTICLE_COUNT :: TILE_COUNT * 8
+SOA_COUNT      :: 131_079              // exercises SIMD loop + scalar tail on SSE2 and AVX2
+STEP_COUNT     :: 180
+
+VecF32 :: #simd[auto]f32
+
+// Hot kinematic state packed into 8-lane cache-line-aligned AoSoA tiles (128B = 2 cache lines).
+Particle :: struct {
+	@(hot) x, y, vx, vy: f32,
+}
+
+Tile :: #aosoa[8]Particle
+
+#assert(len(Tile{}) == 8)
+#assert(align_of(Tile) == 64)
+#assert(size_of(Tile) == 128)
+
+// Cold metadata separated to the end of the record so hot integration never touches it.
+Particle_Meta :: struct {
+	@(cold) name_hash:    u64,
+	@(cold) spawn_tick:   u32,
+	@(cold) debug_flags:  u32,
+	@(hot)  inv_mass:     f32,
+	@(hot)  bounce_count: u32,
+}
+
+#assert(offset_of(Particle_Meta, inv_mass) == 0)
+#assert(offset_of(Particle_Meta, bounce_count) == 4)
+#assert(offset_of(Particle_Meta, name_hash) == 8)
+
+@(cold)
+record_anomaly :: proc(meta: ^Particle_Meta, tick: u32) -> u64 {
+	meta.bounce_count += 1
+	return meta.name_hash ~ u64(meta.spawn_tick) ~ u64(tick)
+}
+
+// Integrate `#aosoa[8]` tiles using explicit `#simd[auto]f32` lanes and `#no_alias`.
+step_aosoa_simd_auto :: proc(tiles: #no_alias []Tile, forces_x: #no_alias []f32, forces_y: #no_alias []f32, dt: f32, gravity: f32) {
+	lanes :: len(VecF32{})
+	v_dt := VecF32(dt)
+	v_grav := VecF32(gravity)
+	v_damp := VecF32(f32(0.0625)) // exact 2^-4 so FMA and mul+sub match bit-for-bit
+
+	#no_bounds_check for ti in 0 ..< len(tiles) {
+		t := &tiles[ti]
+		base := ti * 8
+		for lane := 0; lane < 8; lane += lanes {
+			vx := intrinsics.unaligned_load((^VecF32)(&t.vx[lane]))
+			vy := intrinsics.unaligned_load((^VecF32)(&t.vy[lane]))
+			px := intrinsics.unaligned_load((^VecF32)(&t.x[lane]))
+			py := intrinsics.unaligned_load((^VecF32)(&t.y[lane]))
+			fx := intrinsics.unaligned_load((^VecF32)(&forces_x[base + lane]))
+			fy := intrinsics.unaligned_load((^VecF32)(&forces_y[base + lane]))
+
+			// Power-of-two dt (0.0625) and damping (0.0625) keep products exact in IEEE-754.
+			vx = vx - vx * v_damp + fx * v_dt
+			vy = vy - vy * v_damp + (fy + v_grav) * v_dt
+			px = px + vx * v_dt
+			py = py + vy * v_dt
+
+			intrinsics.unaligned_store((^VecF32)(&t.vx[lane]), vx)
+			intrinsics.unaligned_store((^VecF32)(&t.vy[lane]), vy)
+			intrinsics.unaligned_store((^VecF32)(&t.x[lane]), px)
+			intrinsics.unaligned_store((^VecF32)(&t.y[lane]), py)
+		}
+	}
+}
+
+// Integrate `#soa[]Particle` using `for #simd` over SoA columns.
+step_soa_particles :: proc(ps: #soa[]Particle, dt: f32, gravity: f32) {
+	damp := f32(0.0625)
+	for #simd &p in ps {
+		p.vx = p.vx - p.vx * damp
+		p.vy = p.vy - p.vy * damp + gravity * dt
+		p.x += p.vx * dt
+		p.y += p.vy * dt
+	}
+}
+
+main :: proc() -> int {
+	tiles := support.allocate(Tile, TILE_COUNT)
+	forces_x := support.allocate(f32, PARTICLE_COUNT)
+	forces_y := support.allocate(f32, PARTICLE_COUNT)
+	metas := support.allocate(Particle_Meta, PARTICLE_COUNT)
+	soa_box := support.allocate(#soa[SOA_COUNT]Particle, 1)
+	soa_slice := soa_box[0][:]
+
+	rng := support.Random{support.SEED}
+	#no_bounds_check for i in 0 ..< PARTICLE_COUNT {
+		ti := i >> 3
+		lane := i & 7
+		px := f32(i32(support.random_next(&rng) & 511) - 256) * 0.125
+		py := f32(i32(support.random_next(&rng) & 511) - 256) * 0.125
+		vx := f32(i32(support.random_next(&rng) & 127) - 64) * 0.0625
+		vy := f32(i32(support.random_next(&rng) & 127) - 64) * 0.0625
+		tiles[ti][lane] = Particle{x = px, y = py, vx = vx, vy = vy}
+		forces_x[i] = f32(i32(support.random_next(&rng) & 31) - 16) * 0.0625
+		forces_y[i] = f32(i32(support.random_next(&rng) & 31) - 16) * 0.0625
+		metas[i] = Particle_Meta{
+			name_hash    = u64(i) * 0x9E37_79B9_7F4A_7C15,
+			spawn_tick   = u32(i & 255),
+			debug_flags  = u32((i >> 8) & 15),
+			inv_mass     = 1.0,
+			bounce_count = 0,
+		}
+		soa_slice[i] = Particle{x = px, y = py, vx = vx, vy = vy}
+	}
+	#no_bounds_check for i in PARTICLE_COUNT ..< SOA_COUNT {
+		soa_slice[i] = Particle{x = f32(i & 63) * 0.25, y = f32(i & 31) * -0.25, vx = 0.5, vy = -0.25}
+	}
+
+	dt := f32(0.0625) // exact 2^-4
+	gravity := f32(-0.25)
+	anomaly_hash: u64 = 0
+
+	for tick in 0 ..< STEP_COUNT {
+		step_aosoa_simd_auto(tiles, forces_x, forces_y, dt, gravity)
+		step_soa_particles(soa_slice, dt, gravity)
+
+		// Cold path: check one sentinel particle per tick; rarely triggered.
+		probe := (tick * 997) & (PARTICLE_COUNT - 1)
+		if #unlikely(tiles[probe >> 3].x[probe & 7] > 10_000.0) {
+			anomaly_hash ~= record_anomaly(&metas[probe], u32(tick))
+		}
+	}
+
+	checksum: u64 = 14695981039346656037 ~ anomaly_hash
+	#no_bounds_check for ti in 0 ..< TILE_COUNT {
+		for lane in 0 ..< 8 {
+			bx := u64(transmute(u32)tiles[ti].x[lane])
+			by := u64(transmute(u32)tiles[ti].y[lane])
+			checksum = (checksum ~ bx ~ (by << 32)) * 1099511628211
+		}
+	}
+	#no_bounds_check for i in 0 ..< SOA_COUNT {
+		sx := u64(transmute(u32)soa_slice.x[i])
+		sy := u64(transmute(u32)soa_slice.y[i])
+		checksum = (checksum ~ sx ~ (sy << 17)) * 1099511628211
+	}
+
+	support.write_u64_line(checksum)
+	support.release(soa_box)
+	support.release(metas)
+	support.release(forces_y)
+	support.release(forces_x)
+	support.release(tiles)
+	return 0
+}
