@@ -6,6 +6,20 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-07
+
+### Added
+
+- **Expandable procedure field types in reference documentation.** `formula docs` now emits full procedure type signatures (calling convention, parameters, and return types), and HTML/site reference tables render them behind a clickable `proc(...)` disclosure so struct vtables stay compact while revealing the full definition on click.
+
+### Changed
+
+- **Make `windows.wstring` a distinct type (`distinct [^]u16`).** Distinguish NUL-terminated UTF-16 pointers (`wstring`, `LPCWSTR`, `LPWSTR`) from raw `[^]u16` buffers at compile time across `std:sys/windows`, `std:os`, `std:threads`, and the compiler driver.
+
+### Fixed
+
+- **Set Windows console code page to UTF-8 (`CP_UTF8`) automatically.** Declare `GetConsoleCP`, `SetConsoleCP`, `GetConsoleOutputCP`, and `SetConsoleOutputCP` in `std:sys/windows` and switch the Windows console to UTF-8 on first console check or stdout/stderr write so Unicode glyphs (`◆`, `│`, `✓`, `→`, `└`) render cleanly in PowerShell and cmd.exe.
+
 ## [0.11.0] - 2026-12-07
 
 ### Added
