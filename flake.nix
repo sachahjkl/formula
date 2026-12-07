@@ -60,7 +60,7 @@
         runHook preInstallCheck
         unset FORMULA_ROOT
         cd "$TMPDIR"
-        test "$($out/bin/formula --version)" = "formula ${finalAttrs.version}"
+        test "$($out/bin/formula --version)" = "formula ${finalAttrs.version} by Froment Software"
         cat > "$TMPDIR/nix_smoke.fm" <<'EOF'
         #module nix_smoke
 
@@ -82,7 +82,7 @@
         runHook postInstallCheck
       '';
       meta = {
-        description = "A low-level, data-oriented programming language";
+        description = "A low-level, data-oriented programming language by Froment Software";
         homepage = "https://formula.modus.systems/";
         license = pkgs.lib.licenses.mit;
         mainProgram = "formula";
