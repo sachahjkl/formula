@@ -1,3 +1,0 @@
-type: Changed
-
-**Parallel Pass 2 declarations and lock-free Pass 4 pending structural types**: procedure signatures now resolve in parallel chunks with zero-copy field slabs and a canonical serial join, Pass 4 bodies allocate structural types and `any` coercions lock-free even when `typeid_of` or `std:reflect` is present, and `Scope` checks take an O(1) fast path when `Scope` is unused; at 16 threads on `stage3_release`, `check.pass2` drops from 110.9 ms to 37.7 ms (2.94x) on the 1M-line corpus (5.73M l/s total), from 3.71 ms to 1.88 ms on Modus (18.4 ms total), and from 132.5 ms to 22.8 ms (5.82x) on `gui_toolkit/examples/showcase`, with bit-identical output across thread counts and shuffled schedules.

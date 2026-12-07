@@ -1,3 +1,0 @@
-type: Added
-
-**External source pins (`pins.lex`) and Modus `MODTREEC` v3 tree hashing.** Added `--pins <pins.lex>` to verify imported external collections against canonical Modus `pins.lex` tree hashes before compilation, refusing missing pins, symbolic links, and hash mismatches with expected and actual digests. Added `formula pins hash <folder>` and `formula pins check <pins.lex> [--collection <name>=<folder>...]`, `std:hash.blake3_derive_key`, `compiler.workspace_set_pins` and `compiler.workspace_add_collection` in `base:compiler`, and `V3` cache manifests that re-verify pinned trees before warm hits.

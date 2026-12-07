@@ -1,3 +1,0 @@
-type: Added
-
-**Workspace modification mode (`Parsed` and `Typechecked` windows).** Added `compiler.Workspace_Mode` (`.Add` / `.Modify`), `Message.Parsed`, `Phase.Parsed_All`, `compiler.workspace_set_mode`, `compiler.declaration_remove`, `compiler.declaration_replace`, `compiler.body_replace`, `compiler.declaration_body_source`, `compiler.modification_count`, `compiler.modification_record` (with before/after BLAKE3 hashes), and `compiler.modification_refusal`. In `.Modify` mode, `#run` waits until a called procedure's `Typechecked` wave closes so compile-time evaluation always observes replaced bodies deterministically across thread counts and `--schedule-seed` schedules.
