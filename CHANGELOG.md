@@ -6,6 +6,12 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-07
+
+### Fixed
+
+- **Windows `std:sys/dynlib` `wstring` conversion.** Cast the UTF-16 stack buffer to `windows.wstring` when calling `LoadLibraryW` in `std:sys/dynlib` on Windows.
+
 ## [0.12.0] - 2026-12-07
 
 ### Added
