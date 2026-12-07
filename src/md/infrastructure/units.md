@@ -47,9 +47,23 @@ The typecheck by units of [compiler_architecture.md](compiler_architecture.md), 
 - **The test**: `tests/messages_wait.fm` reads `message_checked`: the first round checks 15 units (the module and its prelude), the second 2 (the added `MISSING` and the body that waited on it).
 - **With no addition**, the waiting units check again with no waits, so the diagnostics are the ones of a plain compile of the same sources.
 
+## The state of layer 2 in pure Formula
+
+- **Implemented and measured in `src/checker/`** (2026-12-07). Phase 2 resolves declarations in three ordered stages across both 1 and N threads: `.Type` declarations and `finalize_deferred_type_layouts` first, then `.Proc` signatures, then `.Global` types.
+- **Cheap zero-copy join (`run_pass2_parallel_procs`, `src/checker/decls.fm`)**: when `thread_count >= 2` and at least 256 non-polymorphic procedures resolve, workers claim chunks of 64 procedures at a time and write `Field_Info` records directly into atomic 1,024-field slabs of `Program.fields`. Any uninterned `^T` or `[]T` parameter or return type pends in a per-worker list instead of taking a lock. The serial join runs in ascending `Symbol_Id` order, interns only pending `^T`/`[]T` types, writes each `Type_Info` directly without copying fields or re-hashing signatures, and replays any deferred declaration at its exact canonical slot.
+- **Lock-free Pass 4 pending structural types (`src/checker/pass4.fm`, `src/checker/types.fm`)**: when `allow_parallel_type_lock` is false (`typeid_of`, `std:reflect`, or `#run` present), Pass 4 workers allocate pending structural types (`^T`, `[]T`, `[N]T`, `#simd`, `tuple2`, `#rel` pointer/slice) in disjoint upper-half slices of `Program.types` and `Program.fields`, plus worker-local `any` coercion records. The canonical serial join interns pending types, rewrites local and AST `node_types` only for bodies that created pending types, and interleaves deferred bodies in ascending `Symbol_Id` order.
+- **O(1) `Scope` check fast path (`Program.has_scope_type_ref`)**: `type_contains_scope` and `validate_proc_scope_rules` return in one branch when the program does not reference `Scope` or `#scope_caller`, eliminating O(N^2) DFS traversals during Pass 2 on large GUI codebases.
+- **Measures** (2026-12-07, `stage3_release`, 16 threads, best of 3):
+  - 1,000,054-line corpus (`build/corpus.fm`, 230,773 procs): `check.pass2` 110.9 ms -> 37.7 ms (2.94x), `check` 205.0 ms -> 116.8 ms (1.76x, 8.56M l/s), total 263.3 ms -> 174.4 ms (5.73M l/s).
+  - `src/driver` (150k lines): `check.pass2` 7.64 ms -> 4.55 ms (1.68x), `check` 33.3 ms -> 31.0 ms, total 93.4 ms -> 91.5 ms.
+  - Modus kernel (`build/modus/modulus`, 42.9k lines): `check.pass2` 3.71 ms -> 1.88 ms (1.97x), `check` 20.6 ms -> 12.2 ms (1.70x), total 30.4 ms -> 18.4 ms (2.33M l/s).
+  - `gui_toolkit/examples/showcase` (269.5k lines, 30.6k types, `typeid_of`/`std:reflect`): `check.pass2` 132.5 ms -> 22.8 ms (5.82x), `check` 324.1 ms -> 208.4 ms (1.56x), total 516.9 ms -> 399.4 ms.
+  - 10,000-proc unique-array + `typeid_of` corpus: `check.pass2` 3.29 ms -> 1.47 ms (2.23x), `check.pass4` 17.60 ms -> 8.62 ms (2.04x), `check` 22.24 ms -> 11.22 ms (1.98x).
+  - Bit-identical output verified at 1, 4, and 16 threads and under `--schedule-seed` shuffles across all targets.
+
 ## The layers
 
-1. **Done: pending types and fields for the bodies.** A speculative body that makes a type passes; the join interns its types and rewrites its facts. Test: bodies that each make types of their own (pointers, slices, arrays of their own shapes) pass the speculation, and the bytes are the same at 1 and 16 threads and under shuffled schedules.
-2. **Refused for now: the declarations as units in waves**, with pending procedures. Measured (see "The measure of layer 2").
+1. **Done: pending types and fields for the bodies.** A speculative body that makes a structural type or `any` coercion passes even with `typeid_of`/`std:reflect`; the canonical join interns its types and rewrites its facts.
+2. **Done: parallel Pass 2 procedure declarations with zero-copy cheap join.** Chunked 64-proc claims, atomic 1,024-field slabs, pending `^T`/`[]T`, and canonical ascending `Symbol_Id` join give 2.94x Pass 2 speedup on the 1M-line corpus with bit-identical output at 1 and 16 threads.
 3. **Done: a missing name as a wait**, and the rounds of the messages replaced by the units that wait (see "The state of layer 3"). Test: `tests/messages_wait.fm` with no check of the whole module again; a count of the units that each round checks.
-4. **The checker that yields in place**, if the measure of layer 2 asks for it.
+4. **The checker that yields in place**, if a measure shows restarts above a tenth of the check.

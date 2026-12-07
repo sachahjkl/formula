@@ -4,7 +4,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
-- **The typecheck by units and parallel declarations**: the declarations of the files resolve on the threads in waves, with the same bytes at any thread count, and a missing name waits instead of a check of the whole module again. The pending types of the bodies and missing names as waits exist; next a cheaper join and a checker that yields in place if a measure asks for it ([src/md/infrastructure/units.md](src/md/infrastructure/units.md)).
+- **The typecheck by units and parallel declarations**: pending structural types for bodies, parallel Pass 2 procedure declarations with zero-copy field slabs, and missing names as waits exist with bit-identical output at any thread count; next, a checker that yields in place if a measure shows restarts above a tenth of the check ([src/md/infrastructure/units.md](src/md/infrastructure/units.md)).
 
 ## Next
 

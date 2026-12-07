@@ -1131,6 +1131,124 @@ cli_test :: proc(arena: ^memory.Arena, repo_root: string) -> bool {
 		return false
 	}
 
+	// Regression test: `--test` harness with 256 `@(test)` procedures must keep `__formula_main`
+	// stack allocation O(1) (< 4 KiB) so large suites never trigger Windows STATUS_STACK_OVERFLOW.
+	ts_dir, tsd_ok := join_repo_path(arena, repo_root, "build/cli_test_stack_o1")
+	if !tsd_ok || !make_directory_all(arena, ts_dir) do return false
+	ts_fm, tsf_ok := join_path(arena, ts_dir, "many_tests.fm")
+	ts_dbg_bin, tsdb_ok := join_path(arena, ts_dir, "many_tests_dbg.exe" if target.OS == .Windows else "many_tests_dbg")
+	ts_rel_bin, tsrb_ok := join_path(arena, ts_dir, "many_tests_rel.exe" if target.OS == .Windows else "many_tests_rel")
+	ts_win_obj, tswo_ok := join_path(arena, ts_dir, "many_tests_win.obj")
+	if !tsf_ok || !tsdb_ok || !tsrb_ok || !tswo_ok do return false
+	tsb := strings.builder_make(0, memory.arena_allocator(arena))
+	_, _ = strings.builder_write_string(&tsb, "#module many_tests\n#import \"std:testing\"\n\n")
+	for i in 0 ..< 252 {
+		line := format.to_string("@(test)\ntest_state_{} :: proc(t: ^testing.T) {{ testing.expect(t, true, \"ok\") }}\n", i, allocator = memory.arena_allocator(arena))
+		_, _ = strings.builder_write_string(&tsb, line)
+	}
+	_, _ = strings.builder_write_string(&tsb, "@(test)\ntest_void_case :: proc() {}\n@(test)\ntest_ctxless_void :: proc \"contextless\" () {}\n@(test)\ntest_ctxless_state :: proc \"contextless\" (t: ^testing.T) { _ = t }\n@(test)\ntest_ret_case :: proc() -> int { return 7 }\n")
+	if os.write_entire_file(ts_fm, transmute([]u8)strings.to_string(&tsb)) != .None do return false
+	ts_dbg_args := []string{"build", "--no-cache", "--test", ts_fm, "-o", ts_dbg_bin}
+	ts_rel_args := []string{"build", "--no-cache", "--release", "--test", ts_fm, "-o", ts_rel_bin}
+	ts_win_args := []string{"build", "--no-cache", "--test", "--target", "windows", "--emit-obj", ts_fm, "-o", ts_win_obj}
+	tsbd, tsbd_ok := run_capture(arena, compiler_bin, ts_dbg_args)
+	tsbr, tsbr_ok := run_capture(arena, compiler_bin, ts_rel_args)
+	tsbw, tsbw_ok := run_capture(arena, compiler_bin, ts_win_args)
+	if !tsbd_ok || !tsbr_ok || !tsbw_ok || tsbd.exit_code != 0 || tsbr.exit_code != 0 || tsbw.exit_code != 0 {
+		write_stderr("formula: large --test suite build failed\n")
+		return false
+	}
+	tsrd, tsrd_ok := run_capture(arena, ts_dbg_bin, nil)
+	tsrr, tsrr_ok := run_capture(arena, ts_rel_bin, nil)
+	tsrd_out, tsn1 := normalize_crlf(arena, transmute(string)tsrd.stdout_bytes)
+	tsrr_out, tsn2 := normalize_crlf(arena, transmute(string)tsrr.stdout_bytes)
+	if !tsrd_ok || !tsrr_ok || !tsn1 || !tsn2 || tsrd.exit_code != 0 || tsrr.exit_code != 0 || tsrd_out != "PASS 256 FAIL 0 TOTAL 256\n" || tsrr_out != "PASS 256 FAIL 0 TOTAL 256\n" {
+		write_stderr("formula: large --test suite execution failed or wrong summary\n")
+		return false
+	}
+	// Parse COFF x64 `.obj` to verify `__formula_main` stack frame stays under 4 KiB.
+	coff_bytes, coff_ok := read_file_bytes(arena, ts_win_obj)
+	if !coff_ok || len(coff_bytes) < 60 {
+		write_stderr("formula: failed to read large --test Windows COFF object\n")
+		return false
+	}
+	coff_nsecs := int(read_u16_le(coff_bytes, 2))
+	coff_symtab := int(read_u32_le(coff_bytes, 8))
+	coff_nsyms := int(read_u32_le(coff_bytes, 12))
+	coff_opt_sz := int(read_u16_le(coff_bytes, 16))
+	coff_strtab := coff_symtab + coff_nsyms * 18
+	found_main_frame := false
+	for si := 0; si < coff_nsyms; si += 1 {
+		soff := coff_symtab + si * 18
+		if soff + 18 > len(coff_bytes) do break
+		aux := int(coff_bytes[soff + 17])
+		sname := ""
+		if read_u32_le(coff_bytes, soff) == 0 {
+			stroff := int(read_u32_le(coff_bytes, soff + 4))
+			if coff_strtab + stroff < len(coff_bytes) {
+				end := coff_strtab + stroff
+				for end < len(coff_bytes) && coff_bytes[end] != 0 do end += 1
+				sname = transmute(string)coff_bytes[coff_strtab + stroff : end]
+			}
+		}
+		if sname == "__formula_main" {
+			sym_val := int(read_u32_le(coff_bytes, soff + 8))
+			sec_idx := int(read_u16_le(coff_bytes, soff + 12)) - 1
+			if sec_idx >= 0 && sec_idx < coff_nsecs {
+				sh_off := 20 + coff_opt_sz + sec_idx * 40
+				raw_ptr := int(read_u32_le(coff_bytes, sh_off + 20))
+				at := raw_ptr + sym_val
+				// Expect `push rbp (55); mov rbp, rsp (48 89 e5); sub rsp, imm32 (48 81 ec <imm32>)` with imm32 < 4096.
+				if at + 11 <= len(coff_bytes) && coff_bytes[at] == 0x55 && coff_bytes[at + 1] == 0x48 && coff_bytes[at + 2] == 0x89 && coff_bytes[at + 3] == 0xE5 && coff_bytes[at + 4] == 0x48 && coff_bytes[at + 5] == 0x81 && coff_bytes[at + 6] == 0xEC {
+					frame_bytes := read_u32_le(coff_bytes, at + 7)
+					if frame_bytes < 4096 {
+						found_main_frame = true
+					}
+				}
+			}
+			break
+		}
+		si += aux
+	}
+	if !found_main_frame {
+		write_stderr("formula: large --test __formula_main exceeded 4 KiB stack frame limit\n")
+		return false
+	}
+
+	// Regression test: parallel Pass 2 declarations + Pass 4 pending structural types with `typeid_of`
+	// must produce byte-identical outputs across 1 thread, 4 threads, and shuffled schedules.
+	up_dir, upd_ok := join_repo_path(arena, repo_root, "build/cli_units_parallel_test")
+	if !upd_ok || !make_directory_all(arena, up_dir) do return false
+	up_fm, upf_ok := join_path(arena, up_dir, "units_parallel.fm")
+	up_o1, upo1_ok := join_path(arena, up_dir, "units_1.o")
+	up_o4, upo4_ok := join_path(arena, up_dir, "units_4.o")
+	up_os, upos_ok := join_path(arena, up_dir, "units_shuf.o")
+	if !upf_ok || !upo1_ok || !upo4_ok || !upos_ok do return false
+	upb := strings.builder_make(0, memory.arena_allocator(arena))
+	_, _ = strings.builder_write_string(&upb, "#module units_parallel\nBox :: struct { v: i64 }\nmain :: proc() -> int {\n\tt := typeid_of(Box)\n\tb := Box{v = 1}\n\treturn int(t == 0) + int(p_0(&b, nil) - p_319(&b, nil))\n}\n")
+	for i in 0 ..< 320 {
+		line := format.to_string("p_{} :: proc(b: ^Box, s: []u8) -> i64 {{\n\tbuf: [{}]u8\n\t_ = &buf[0]\n\treturn b.v + i64(len(s) + len(buf) - {})\n}}\n", i, i + 1, i + 1, allocator = memory.arena_allocator(arena))
+		_, _ = strings.builder_write_string(&upb, line)
+	}
+	if os.write_entire_file(up_fm, transmute([]u8)strings.to_string(&upb)) != .None do return false
+	up_a1 := []string{"--threads", "1", "build", "--no-cache", "--emit-obj", up_fm, "-o", up_o1}
+	up_a4 := []string{"--threads", "4", "build", "--no-cache", "--emit-obj", up_fm, "-o", up_o4}
+	up_as := []string{"--threads", "4", "--schedule-seed", "1337", "build", "--no-cache", "--emit-obj", up_fm, "-o", up_os}
+	ur1, uok1 := run_capture(arena, compiler_bin, up_a1)
+	ur4, uok4 := run_capture(arena, compiler_bin, up_a4)
+	urs, uoks := run_capture(arena, compiler_bin, up_as)
+	if !uok1 || !uok4 || !uoks || ur1.exit_code != 0 || ur4.exit_code != 0 || urs.exit_code != 0 {
+		write_stderr("formula: units parallel Pass 2/Pass 4 build failed\n")
+		return false
+	}
+	ub1, ubr1 := read_file_bytes(arena, up_o1)
+	ub4, ubr4 := read_file_bytes(arena, up_o4)
+	ubs, ubrs := read_file_bytes(arena, up_os)
+	if !ubr1 || !ubr4 || !ubrs || !memory.bytes_equal(ub1, ub4) || !memory.bytes_equal(ub1, ubs) {
+		write_stderr("formula: units parallel Pass 2/Pass 4 output was not deterministic\n")
+		return false
+	}
+
 	// Regression test: demand-driven Pass 4 (>2 modules) must typecheck and emit
 	// anonymous proc literals lifted from global variable initializers in imported modules,
 	// plus their transitive callees.
