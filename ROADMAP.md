@@ -8,14 +8,13 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Next
 
-- **The messages of the build program on parallel waves**: `#run`, `#insert`, `#code`, workspaces, and `message_next` work on one thread; next come parallel waves, inputs by hash, and `#load` of declared inputs ([src/md/features/metaprogramming.md](src/md/features/metaprogramming.md)). Measure: the same outputs and log with 1 thread, 16 threads, and shuffled schedules.
+- **The modification mode of the build program**: the build program replaces a body or a declaration in its two windows for whole-program instrumentation, and the build record shows each change ([src/md/features/metaprogramming.md](src/md/features/metaprogramming.md), "The modification mode"). Measure: 100 shuffled schedules produce one build record and one output.
 
 ## Later
 
 - **The native chain on Modus**: run the Formula compiler directly as a native Modus module built by the `chibicc` bootstrap chain; the Modus image it builds equals the image built on Linux ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)).
 - **Constructs over the intrinsics**: `^volatile T`/`[^]volatile T`, `Atomic(T)`, saturating (`+|`, `-|`, `*|`) and checked (`+?`, `-?`, `*?`) operators, `bit_set` `.first`/`.last`, `#secure x = {}`, endian `read`/`write`, `#simd` comparisons/`select`/`reduce`/`min`/`max`/`bits`, and `for #simd` contract checking (`#reduce`, `#no_vectorize`) are implemented; remaining later items are element-wise slice operations, `#soa` vector loops, and `#simd[auto]` ([src/md/features/constructs.md](src/md/features/constructs.md)).
 - **External source pins**: each outside source module comes by a pin of the form of `pins.lex` ([src/md/features/modules.md](src/md/features/modules.md)). Content-hashed build caching (`--cache` / `--no-cache` / `--cache-verify`) is implemented.
-- **The modification mode of the build program**: the build program replaces a body or a declaration in its two windows for whole-program instrumentation, and the build record shows each change ([src/md/features/metaprogramming.md](src/md/features/metaprogramming.md), "The modification mode"). Measure: 100 shuffled schedules produce one build record and one output.
 - **The rest of the release mode and the debug objects**: preheaders for multi-entry loops, live-range splitting around loops, and the Modus debug object writer ([src/md/infrastructure/compiler_architecture.md](src/md/infrastructure/compiler_architecture.md)). Measures: identical code bytes with and without debug information.
 - **AVX-512 selection**: enable when a vector loop of Modus measures a gain over AVX2.
 

@@ -6,6 +6,7 @@
 // and binary image output (`output_image`, `output_rebases`, `output_code_references`, `output_write`).
 
 #import "base:target"
+#import "std:hash"
 #import "std:memory"
 #import "std:os"
 #import "std:strings"
@@ -100,12 +101,18 @@ compiler_builtin_lookup :: proc(name: string) -> u32 {
 	if name == "type_source_span" do return BUILTIN_HOST_TYPE_SOURCE_SPAN
 	if name == "declaration_note_count" do return BUILTIN_HOST_DECLARATION_NOTE_COUNT
 	if name == "declaration_source_span" do return BUILTIN_HOST_DECLARATION_SOURCE_SPAN
+	if name == "input_file" do return BUILTIN_HOST_INPUT_FILE
+	if name == "input_folder" do return BUILTIN_HOST_INPUT_FOLDER
+	if name == "input_count" do return BUILTIN_HOST_INPUT_COUNT
+	if name == "input_path" do return BUILTIN_HOST_INPUT_PATH
+	if name == "input_hash" do return BUILTIN_HOST_INPUT_HASH
 	return 0
 }
 
 is_host_builtin :: proc(bi: u32) -> bool {
 	return (bi >= BUILTIN_HOST_WORKSPACE_CREATE && bi <= BUILTIN_HOST_OUTPUT_CODE_REFERENCES) ||
-		(bi >= BUILTIN_HOST_TYPE_NAME && bi <= BUILTIN_HOST_DECLARATION_SOURCE_SPAN)
+		(bi >= BUILTIN_HOST_TYPE_NAME && bi <= BUILTIN_HOST_DECLARATION_SOURCE_SPAN) ||
+		(bi >= BUILTIN_HOST_INPUT_FILE && bi <= BUILTIN_HOST_INPUT_HASH)
 }
 
 compiler_module_type :: proc(p: ^Program, name: string) -> Type_Id {
@@ -171,6 +178,11 @@ host_builtin_signature :: proc(bi: u32) -> string {
 	case BUILTIN_HOST_TYPE_SOURCE_SPAN:         return "TS"
 	case BUILTIN_HOST_DECLARATION_NOTE_COUNT:   return "Wii"
 	case BUILTIN_HOST_DECLARATION_SOURCE_SPAN:  return "WiS"
+	case BUILTIN_HOST_INPUT_FILE:               return "Wsb"
+	case BUILTIN_HOST_INPUT_FOLDER:             return "Wsb"
+	case BUILTIN_HOST_INPUT_COUNT:              return "Wi"
+	case BUILTIN_HOST_INPUT_PATH:               return "Wis"
+	case BUILTIN_HOST_INPUT_HASH:               return "Wis"
 	}
 	return ""
 }
@@ -296,6 +308,123 @@ workspace_resolve_path :: proc(arena: ^memory.Arena, parent: ^Program, file_inde
 	return path_normalize(arena, rel_path)
 }
 
+blake3_hex_in :: proc(arena: ^memory.Arena, data: []u8) -> string {
+	digest := hash.blake3_bytes(data)
+	buf, ok := memory.arena_allocate_bytes_uninitialized(arena, 64, 1)
+	if !ok do return ""
+	digits := transmute([]u8)(string("0123456789abcdef"))
+	for i in 0 ..< 32 {
+		b := digest[i]
+		buf[i * 2] = digits[int(b >> 4)]
+		buf[i * 2 + 1] = digits[int(b & 0xF)]
+	}
+	return transmute(string)(buf[:64])
+}
+
+program_path_matches_declared_inputs :: proc(p: ^Program, norm_path: string) -> bool {
+	if p == nil || p.declared_input_count == 0 do return true
+	for i in u32(0) ..< p.declared_input_count {
+		d := p.declared_inputs[i]
+		if !d.is_dir {
+			if norm_path == d.path do return true
+		} else {
+			if norm_path == d.path do return true
+			if strings.has_prefix(norm_path, d.path) && len(norm_path) > len(d.path) {
+				if len(d.path) > 0 && (d.path[len(d.path) - 1] == '/' || d.path[len(d.path) - 1] == '\\') do return true
+				next_ch := norm_path[len(d.path)]
+				if next_ch == '/' || next_ch == '\\' do return true
+			}
+		}
+	}
+	return false
+}
+
+// Reads a `#load` file relative to `file_index`, enforcing declared workspace inputs when present,
+// and records its normalized path and BLAKE3 digest on `p.loaded_files`.
+program_read_load_file :: proc(arena: ^memory.Arena, p: ^Program, file_index: File_Id, rel: string) -> (bytes: []u8, ok: bool) {
+	if p == nil || u32(file_index) >= p.file_count do return nil, false
+	f := &p.files[file_index]
+	base := path_folder(f.path)
+	full := path_normalize(arena, rel)
+	if !path_is_absolute(rel) {
+		full = path_normalize(arena, path_join(arena, base, rel))
+	}
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return nil, false
+	}
+	if !program_path_matches_declared_inputs(p, full) {
+		return nil, false
+	}
+	for i in u32(0) ..< p.loaded_file_count {
+		if p.loaded_files[i].path == full {
+			return p.loaded_files[i].bytes, true
+		}
+	}
+	data, read_ok := sys_read_file(p.arena, full)
+	if !read_ok do return nil, false
+	if p.loaded_file_count < MAX_LOADED_FILES {
+		stored_path := path_normalize(p.arena, full)
+		p.loaded_files[p.loaded_file_count] = Loaded_File{
+			path       = stored_path,
+			blake3_hex = blake3_hex_in(p.arena, data),
+			bytes      = data,
+		}
+		p.loaded_file_count += 1
+	}
+	return data, true
+}
+
+workspace_collect_recorded_inputs :: proc(ws: ^Workspace_State) {
+	if ws == nil || ws.sub == nil do return
+	sub := ws.sub
+	max_n := int(sub.file_count) + int(sub.loaded_file_count) + int(ws.declared_input_count) + 8
+	p_raw, pok := memory.arena_allocate_bytes(&ws.arena, max_n * size_of(string), align_of(string))
+	h_raw, hok := memory.arena_allocate_bytes(&ws.arena, max_n * size_of(string), align_of(string))
+	if !pok || !hok do return
+	paths := ([^]string)(raw_data(p_raw))[:max_n]
+	hashes := ([^]string)(raw_data(h_raw))[:max_n]
+	count := 0
+
+	append_unique :: proc(paths: []string, hashes: []string, count: ^int, path: string, hex: string) {
+		if len(path) == 0 || count^ >= len(paths) do return
+		for i in 0 ..< count^ {
+			if paths[i] == path do return
+		}
+		paths[count^] = path
+		hashes[count^] = hex
+		count^ += 1
+	}
+
+	for fi := u32(0); fi < sub.file_count; fi += 1 {
+		f := &sub.files[fi]
+		if f.origin_file != File_Id(fi) do continue
+		if len(f.path) == 0 || f.path[0] == '<' || strings.has_prefix(f.path, "base:") do continue
+		norm := path_normalize(&ws.arena, f.path)
+		append_unique(paths, hashes, &count, norm, blake3_hex_in(&ws.arena, transmute([]u8)f.ast.source))
+	}
+	for li := u32(0); li < sub.loaded_file_count; li += 1 {
+		lf := sub.loaded_files[li]
+		append_unique(paths, hashes, &count, lf.path, lf.blake3_hex)
+	}
+	// Insertion sort by path for deterministic iteration order.
+	for i := 1; i < count; i += 1 {
+		kp := paths[i]
+		kh := hashes[i]
+		j := i
+		for j > 0 && memory.bytes_compare(transmute([]u8)paths[j - 1], transmute([]u8)kp) > 0 {
+			paths[j] = paths[j - 1]
+			hashes[j] = hashes[j - 1]
+			j -= 1
+		}
+		paths[j] = kp
+		hashes[j] = kh
+	}
+	ws.recorded_paths = paths[:count]
+	ws.recorded_hashes = hashes[:count]
+	ws.recorded_count = u32(count)
+}
+
 workspace_reset_sub :: proc(ws: ^Workspace_State, parent: ^Program, resolved_root: string, extra_src: string) -> bool {
 	memory.arena_clear(&ws.arena)
 	ws.sub = nil
@@ -307,6 +436,9 @@ workspace_reset_sub :: proc(ws: ^Workspace_State, parent: ^Program, resolved_roo
 	ws.wave_syms = nil
 	ws.wave_count = 0
 	ws.wave_cursor = 0
+	ws.recorded_paths = nil
+	ws.recorded_hashes = nil
+	ws.recorded_count = 0
 
 	raw, aok := memory.arena_allocate_bytes(&ws.arena, size_of(Program), align_of(Program))
 	if !aok do return false
@@ -321,12 +453,17 @@ workspace_reset_sub :: proc(ws: ^Workspace_State, parent: ^Program, resolved_roo
 	for di in 0 ..< int(parent.define_count) {
 		program_add_define(sub, parent.defines[di].name, parent.defines[di].value)
 	}
+	for ii in u32(0) ..< ws.declared_input_count {
+		sub.declared_inputs[ii] = ws.declared_inputs[ii]
+	}
+	sub.declared_input_count = ws.declared_input_count
 	sub.target_os = parent.target_os
 	sub.output_dir = parent.output_dir
 	sub.release_mode = parent.release_mode
 	sub.no_simd = parent.no_simd
 	sub.cpu_x86_64_v3 = parent.cpu_x86_64_v3
 	sub.thread_count = parent.thread_count
+	sub.schedule_seed = parent.schedule_seed
 	sub.workspace_emit_hook = parent.workspace_emit_hook
 
 	ws.sub = sub
@@ -535,6 +672,7 @@ workspace_begin_impl :: proc(ws: ^Workspace_State, parent: ^Program, resolved_ro
 	ws.round = 1
 
 	workspace_collect_user_decls(ws)
+	workspace_collect_recorded_inputs(ws)
 	workspace_build_wave(ws)
 	ws.phase_state = .Typechecked_Wave
 	return true
@@ -590,6 +728,7 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 				units := workspace_check_decls_and_bodies(sub, sym_before, true)
 				ws.last_checked_units = units
 				workspace_collect_user_decls(ws)
+				workspace_collect_recorded_inputs(ws)
 				workspace_build_wave(ws)
 				ws.phase_state = .Typechecked_Wave
 				continue
@@ -999,6 +1138,7 @@ ct_eval_host_builtin :: proc(ev: ^Ct_Eval, file_index: File_Id, bi: u32, args_no
 			ok = check_program(ws.sub)
 			ws.failed = !ok
 			workspace_collect_user_decls(ws)
+			workspace_collect_recorded_inputs(ws)
 		}
 		if !ok && ws.sub != nil && ws.sub.error_count > 0 {
 			sys_write_fd(uintptr(2), strings.to_string(&ws.sub.error_output))
@@ -1018,6 +1158,7 @@ ct_eval_host_builtin :: proc(ev: ^Ct_Eval, file_index: File_Id, bi: u32, args_no
 			}
 			ws.failed = !ok
 			workspace_collect_user_decls(ws)
+			workspace_collect_recorded_inputs(ws)
 		}
 		if !ok && ws.sub != nil && ws.sub.error_count > 0 {
 			sys_write_fd(uintptr(2), strings.to_string(&ws.sub.error_output))
@@ -1157,6 +1298,38 @@ ct_eval_host_builtin :: proc(ev: ^Ct_Eval, file_index: File_Id, bi: u32, args_no
 		if bi == BUILTIN_HOST_PROCEDURE_START do return Ct_Value{kind = .Int, type_id = TYPE_INT, int_val = i64(s.code_offset)}
 		if bi == BUILTIN_HOST_PROCEDURE_SIZE do return Ct_Value{kind = .Int, type_id = TYPE_INT, int_val = i64(s.code_size)}
 		return Ct_Value{kind = .Int, type_id = TYPE_BOOL, int_val = 1 if s.is_foreign else 0}
+	}
+	if bi == BUILTIN_HOST_INPUT_FILE || bi == BUILTIN_HOST_INPUT_FOLDER {
+		resolved := workspace_resolve_path(p.arena, p, file_index, args[1].str_val)
+		if len(resolved) == 0 || ws.declared_input_count >= MAX_DECLARED_INPUTS {
+			return Ct_Value{kind = .Int, type_id = TYPE_BOOL, int_val = 0}
+		}
+		ws.declared_inputs[ws.declared_input_count] = Declared_Input{
+			path   = resolved,
+			is_dir = bi == BUILTIN_HOST_INPUT_FOLDER,
+		}
+		ws.declared_input_count += 1
+		if ws.sub != nil && ws.sub.declared_input_count < MAX_DECLARED_INPUTS {
+			ws.sub.declared_inputs[ws.sub.declared_input_count] = Declared_Input{
+				path   = resolved,
+				is_dir = bi == BUILTIN_HOST_INPUT_FOLDER,
+			}
+			ws.sub.declared_input_count += 1
+		}
+		return Ct_Value{kind = .Int, type_id = TYPE_BOOL, int_val = 1}
+	}
+	if bi == BUILTIN_HOST_INPUT_COUNT {
+		return Ct_Value{kind = .Int, type_id = TYPE_INT, int_val = i64(ws.recorded_count)}
+	}
+	if bi == BUILTIN_HOST_INPUT_PATH || bi == BUILTIN_HOST_INPUT_HASH {
+		idx := args[1].int_val
+		if idx < 0 || u32(idx) >= ws.recorded_count {
+			return Ct_Value{kind = .String, type_id = TYPE_STRING, str_val = ""}
+		}
+		if bi == BUILTIN_HOST_INPUT_PATH {
+			return Ct_Value{kind = .String, type_id = TYPE_STRING, str_val = ws.recorded_paths[idx]}
+		}
+		return Ct_Value{kind = .String, type_id = TYPE_STRING, str_val = ws.recorded_hashes[idx]}
 	}
 	if bi == BUILTIN_HOST_FOREIGN_COUNT {
 		return Ct_Value{kind = .Int, type_id = TYPE_INT, int_val = i64(len(ws.output.foreign_syms))}

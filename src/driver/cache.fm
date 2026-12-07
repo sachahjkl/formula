@@ -230,6 +230,21 @@ cache_is_real_source_path :: proc(path: string) -> bool {
 	return true
 }
 
+cache_program_has_load :: proc(p: ^checker.Program) -> bool {
+	for fi := u32(0); fi < p.file_count; fi += 1 {
+		f := &p.files[fi]
+		if f.origin_file != checker.File_Id(fi) do continue
+		if !cache_is_real_source_path(f.path) do continue
+		src := f.ast.source
+		for tok in f.ast.tokens {
+			if tok.kind == .Directive && tok.length == 5 {
+				if src[tok.start : tok.start + tok.length] == "#load" do return true
+			}
+		}
+	}
+	return false
+}
+
 cache_program_is_cacheable :: proc(p: ^checker.Program) -> bool {
 	if p.entry_symbol == 0 do return false
 	for fi := u32(0); fi < p.file_count; fi += 1 {
@@ -239,9 +254,9 @@ cache_program_is_cacheable :: proc(p: ^checker.Program) -> bool {
 		if !cache_is_real_source_path(f.path) do continue
 		src := f.ast.source
 		for tok in f.ast.tokens {
-			if tok.kind == .Directive && (tok.length == 4 || tok.length == 5) {
+			if tok.kind == .Directive && tok.length == 4 {
 				d := src[tok.start : tok.start + tok.length]
-				if d == "#run" || d == "#load" do return false
+				if d == "#run" do return false
 			}
 		}
 	}
@@ -260,6 +275,29 @@ compute_program_content_key :: proc(arena: ^memory.Arena, opts_h: Cache_Hash, p:
 		cache_hash_bytes(&h, transmute([]u8)f.ast.source)
 	}
 	cache_hash_u64(&h, real_count)
+	// Include `#load` resource inputs sorted by path so resource edits invalidate the cache.
+	load_count := int(p.loaded_file_count)
+	if load_count > 0 {
+		l_order: [checker.MAX_LOADED_FILES]u32
+		if load_count > len(l_order) do load_count = len(l_order)
+		for i in 0 ..< load_count do l_order[i] = u32(i)
+		for i := 1; i < load_count; i += 1 {
+			k := l_order[i]
+			kp := p.loaded_files[k].path
+			j := i
+			for j > 0 && memory.bytes_compare(transmute([]u8)p.loaded_files[l_order[j - 1]].path, transmute([]u8)kp) > 0 {
+				l_order[j] = l_order[j - 1]
+				j -= 1
+			}
+			l_order[j] = k
+		}
+		for i in 0 ..< load_count {
+			lf := p.loaded_files[l_order[i]]
+			cache_hash_string(&h, lf.path)
+			cache_hash_bytes(&h, lf.bytes)
+		}
+	}
+	cache_hash_u64(&h, u64(load_count))
 	return cache_hash_hex(arena, h)
 }
 
@@ -283,7 +321,7 @@ cache_manifest_path :: proc(arena: ^memory.Arena, cache_dir: string, inv_hex: st
 
 cache_write_manifest :: proc(arena: ^memory.Arena, manifest_path: string, root_path: string, p: ^checker.Program) {
 	b := strings.builder_make(0, memory.arena_allocator(arena))
-	_, _ = strings.builder_write_string(&b, "V1\n")
+	_, _ = strings.builder_write_string(&b, "V2\n")
 	root_is_dir := os.is_dir(root_path)
 	for mi := u32(0); mi < p.module_count; mi += 1 {
 		mod := &p.modules[mi]
@@ -310,6 +348,27 @@ cache_write_manifest :: proc(arena: ^memory.Arena, manifest_path: string, root_p
 		_, _ = strings.builder_write_string(&b, f.path)
 		_ = strings.builder_write_byte(&b, '\n')
 	}
+	load_count := int(p.loaded_file_count)
+	if load_count > 0 {
+		l_order: [checker.MAX_LOADED_FILES]u32
+		if load_count > len(l_order) do load_count = len(l_order)
+		for i in 0 ..< load_count do l_order[i] = u32(i)
+		for i := 1; i < load_count; i += 1 {
+			k := l_order[i]
+			kp := p.loaded_files[k].path
+			j := i
+			for j > 0 && memory.bytes_compare(transmute([]u8)p.loaded_files[l_order[j - 1]].path, transmute([]u8)kp) > 0 {
+				l_order[j] = l_order[j - 1]
+				j -= 1
+			}
+			l_order[j] = k
+		}
+		for i in 0 ..< load_count {
+			_, _ = strings.builder_write_string(&b, "L\t")
+			_, _ = strings.builder_write_string(&b, p.loaded_files[l_order[i]].path)
+			_ = strings.builder_write_byte(&b, '\n')
+		}
+	}
 	_ = cache_write_file_atomic(arena, manifest_path, transmute([]u8)strings.to_string(&b))
 }
 
@@ -321,13 +380,15 @@ cache_try_warm_hit :: proc(arena: ^memory.Arena, cache_dir: string, manifest_pat
 		return false
 	}
 	m_str := transmute(string)m_bytes
-	if !strings.has_prefix(m_str, "V1\n") {
+	if !strings.has_prefix(m_str, "V2\n") {
 		memory.arena_reset(arena, mark)
 		return false
 	}
 
 	h := opts_h
 	real_count := u64(0)
+	load_count := u64(0)
+	saw_load := false
 	pos := 3
 	for pos < len(m_bytes) {
 		line_start := pos
@@ -365,6 +426,10 @@ cache_try_warm_hit :: proc(arena: ^memory.Arena, cache_dir: string, manifest_pat
 				}
 			}
 		} else if tag == 'F' {
+			if saw_load {
+				memory.arena_reset(arena, mark)
+				return false
+			}
 			fpath := rest
 			f_mark := memory.arena_mark(arena)
 			fbytes, fok := checker.sys_read_file(arena, fpath)
@@ -376,6 +441,22 @@ cache_try_warm_hit :: proc(arena: ^memory.Arena, cache_dir: string, manifest_pat
 			cache_hash_string(&h, fpath)
 			cache_hash_bytes(&h, fbytes)
 			memory.arena_reset(arena, f_mark)
+		} else if tag == 'L' {
+			if !saw_load {
+				cache_hash_u64(&h, real_count)
+				saw_load = true
+			}
+			lpath := rest
+			l_mark := memory.arena_mark(arena)
+			lbytes, lok := checker.sys_read_file(arena, lpath)
+			if !lok {
+				memory.arena_reset(arena, mark)
+				return false
+			}
+			load_count += 1
+			cache_hash_string(&h, lpath)
+			cache_hash_bytes(&h, lbytes)
+			memory.arena_reset(arena, l_mark)
 		} else {
 			memory.arena_reset(arena, mark)
 			return false
@@ -385,7 +466,10 @@ cache_try_warm_hit :: proc(arena: ^memory.Arena, cache_dir: string, manifest_pat
 		memory.arena_reset(arena, mark)
 		return false
 	}
-	cache_hash_u64(&h, real_count)
+	if !saw_load {
+		cache_hash_u64(&h, real_count)
+	}
+	cache_hash_u64(&h, load_count)
 	key_hex := cache_hash_hex(arena, h)
 	obj_path := cache_object_path(arena, cache_dir, key_hex)
 	obj_bytes, ook := checker.sys_read_file(arena, obj_path)
