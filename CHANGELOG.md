@@ -6,6 +6,12 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-07
+
+### Fixed
+
+- **Parallel Pass 4 recursive-type cycle guard, imported `#load` byte-slice coercion, and committed `#run` struct field indexing**: Fixed four regressions exposed by compiling the full Trame GUI toolkit on `v0.9.0`: `type_contains_scope_readonly` now tracks visited types (with `scope_state` pre-memoized before parallel Pass 4 waves) to prevent exponential recursion on self-referential structs; imported and local `TYPE_UNTYPED_STRING` constants (including `#load("file")`) now coerce to `[]u8` as well as `string` and `cstring`; `#run` loads previously committed aggregate constants from `p.ct_values` via `ct_load_committed`; and `emit_addr` handles `CT_SYMBOL_BASE` folded struct-field selectors (`CONST.fields[i]`) without duplicating `.rodata` or indexing out of bounds.
+
 ## [0.9.0] - 2026-12-07
 
 ### Added
