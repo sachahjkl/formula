@@ -26,7 +26,7 @@
     # through `stage2 == stage3` and `stage3_release == stage4_release`.
     formulaPackage = pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
       pname = "formula";
-      version = "0.9.3";
+      version = "0.9.4";
       src = pkgs.lib.cleanSource ./.;
       nativeBuildInputs = [];
       buildPhase = ''

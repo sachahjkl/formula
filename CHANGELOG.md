@@ -6,6 +6,16 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-07
+
+### Added
+
+- **Direct Modus kernel and UEFI bootloader verification in `formula_fm modus_tests`.** Automatically compiles the pinned native Modus kernel (`build/modus/modulus`) to Modus v9 `.module` and 0-SIMD ELF64 `.o` plus the UEFI bootloader (`build/modus/boot`) embedding the compiled kernel `.module`, verifying debug and `--release` determinism across 1 and 4 threads.
+
+### Fixed
+
+- **Demand-driven checking of anonymous procedures in global initializers.** Typecheck and emit synthetic procedures lifted before Pass 4 (such as anonymous procedure literals inside imported global vtables) and their transitive callees, and assert in codegen that every patched procedure target was emitted.
+
 ## [0.9.3] - 2026-12-07
 
 ### Fixed
