@@ -33,6 +33,7 @@ The compiler updates itself and its bundled `library/` directory from a signed r
 
 ## Key and release tooling
 
+- The production release signing keypair is stored SOPS-encrypted (age) in `secrets/release-signing.yaml` (configured by `.sops.yaml`). Its Minisign 2 public key (`U0yMkw0l60VjsSNqH+93oiqYcrKOwcxSUVD+9pkhLnDKRaMeHCXSf4iE`) is embedded as the default `FORMULA_UPDATE_PUBKEY` in `src/driver/upgrade.fm`, and its secret key is provisioned to GitHub Actions as `FORMULA_SIGNING_KEY`.
 - `formula_fm keygen` generates an OS-random `SLH-DSA-SHA2-128s` Minisign 2 keypair (`minisign2.pub` and a `0600` hex secret key for `FORMULA_SIGNING_KEY`).
 - `formula_fm sign` signs a release archive with the bound trusted comment and self-verifies the result.
 - `formula_fm verify` verifies any file and `.minisig2` signature against a Minisign 2 public key.
