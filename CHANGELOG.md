@@ -6,6 +6,14 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-07
+
+### Added
+
+- **Non-allocating scoped closures (`proc[..]`) and release devirtualization.** Added stack-allocated explicit-capture closures (`proc[..](...) -> R`, `proc[x, &y](...) { ... }`, `proc[]`, plain `proc` thunk coercion, `#run` support, direct-return escape checking, and `--release` indirect-call devirtualization + inlining) across the compiler and `fm2` zero-C bootstrap, and dogfooded them in `checker.Program.diag_hook`, `formula lpf`, and `std:testing`.
+- **`build.fm` collection discovery, LPF caching, and `formula fmt`.** `formula lpf` and `formula check` now discover `workspace_add_collection` mappings from `build.fm` automatically, `formula lpf` caches checked programs and tokens across queries, and `formula fmt` formats Formula source files deterministically.
+- **Standard library additions: `std:text/regex`, `std:encoding/csv`, `std:compress/zstd`, `std:io/poll`, `std:os/watch`, `std:memory` `Slab_Allocator`, and `std:testing` benchmarks.** Added a linear-time Thompson NFA regex engine, RFC 4180 CSV reader/writer, RFC 8878 Zstandard encoder/decoder, cross-platform Linux/Windows I/O poller and file watcher, segregated size-class slab allocator, and closure-based cycle-accurate micro-benchmarking.
+
 ## [0.12.1] - 2026-12-07
 
 ### Fixed
