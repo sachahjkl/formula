@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://formula.modus.systems/">Website &amp; Reference</a> &middot;
   <a href="https://formula.modus.systems/guide/">Guide</a> &middot;
-  <a href="https://formula.modus.systems/ref/">Standard Library (51 modules)</a> &middot;
+  <a href="https://formula.modus.systems/ref/">Standard Library (84 modules)</a> &middot;
   <a href="https://formula.modus.systems/SKILL.md">SKILL.md</a> &middot;
   <a href="https://github.com/sachahjkl/formula/releases">Releases</a>
 </p>
@@ -98,16 +98,16 @@ formula --no-simd build kernel/build.fm   # forbid implicit XMM/SIMD instruction
 formula docs library/sys/abi                  # emit JSON API documentation
 ```
 
-## Standard Library (51 Modules)
+## Standard Library (84 Modules)
 
 The standard library is split into three layers with no hidden global state:
 
-- **Layer 1 — Freestanding Core (41 modules, zero OS imports — runs in `#run`, Linux, Windows, UEFI, and Modus)**:
-  `abi` (data-driven calling convention descriptors for `proc #abi(Descriptor)`), `memory`, `strings`, `bytes`, `utf8`, `format`, `io`, `collections`, `sort` (66 procedures: `hodgepodge_sort`, `pdq_sort`, `power_sort`, `tim_sort`, `drift_sort`, `smooth_sort`, radix, selection, and binary search), `handles`, `hash`, `math`, `geometry`, `color`, `canvas`, `simd`, `random`, `temporal`, `encoding`, `json` (including `@(json.Field)` and `@(json.Skip)` notes), `lexer` (Formula tokenizer and literal parser), `parser` (Formula flat-arena AST parser), `command_line`, `glob`, `log`, `testing`, `sync`, `output`, `path`, `crypto` (SHA-256, SHA-512, HMAC, HKDF, BLAKE3, ChaCha20-Poly1305, AES-128-GCM, X25519, Ed25519), `compress` (LZ4, XXHash32, Deflate/Inflate, Zlib, Gzip, LZMA1, LZMA2, XZ, Bzip2, PPMd, CRC-32, Adler-32), `sevenz` (7z archive codec), `image` (PNG, QOI, PPM, BMP), `audio` (WAV PCM/float, waveforms, DSP, resampling), `font` (TrueType/OpenType SFNT parser and anti-aliased rasterizer), `tar`, `zip` (Store, Deflate, Bzip2, LZMA, PPMd), `net` (IPv4/IPv6, CIDR, URL, DNS), `http` (HTTP/1.1 + HTTPS TLS 1.3 client, WHATWG SSE, UDP DNS, chunked encoding, ETag, Range), `websocket` (RFC 6455), and `tls` (RFC 8446 TLS 1.3 + DER/X.509).
+- **Layer 1 — Freestanding Core (70 modules, zero OS imports — runs in `#run`, Linux, Windows, UEFI, and Modus)**:
+  `abi` (data-driven calling convention descriptors for `proc #abi(Descriptor)`), `c`, `memory`, `strings`, `bytes`, `utf8`, `format`, `io`, `collections`, `sort` (66 procedures: `hodgepodge_sort`, `pdq_sort`, `power_sort`, `tim_sort`, `drift_sort`, `smooth_sort`, radix, selection, and binary search), `handles`, `hash` (FNV-1a, CRC-32, Adler-32, XXHash32, XXHash64, XXH3, `blake3`), `math`, `geometry`, `color`, `canvas`, `simd`, `random`, `temporal`, `encoding/base`, `json` (including `@(json.Field)` and `@(json.Skip)` notes), `lexer` (Formula tokenizer and literal parser), `parser` (Formula flat-arena AST parser), `command_line`, `glob`, `unicode`, `strconv`, `log`, `testing`, `sync`, `output`, `path`, `crypto` and submodules (`sha256`, `sha512`, `hmac`, `hkdf`, `chacha20poly1305`, `aes`, `x25519`, `ed25519`, `slh_dsa`, `minisign2`, `legacy/sha1`, `legacy/md5`), `compress` and single-codec submodules (`deflate`, `zlib`, `gzip`, `lz4`, `bzip2`, `lzma`, `ppmd`, `xz`), `sevenz` (7z archive codec), `image` core and codecs (`png`, `qoi`, `ppm`, `bmp`, `jpeg`), `audio` (WAV PCM/float, waveforms, DSP, resampling), `font` (TrueType/OpenType SFNT parser and anti-aliased rasterizer), `tar`, `zip` (Store, Deflate, Bzip2, LZMA, PPMd), `net/address` (IPv4/IPv6, CIDR, URL, DNS), and `websocket` (RFC 6455).
 - **Layer 2 — Binary Output Formats (4 modules, freestanding)**:
   `elf` (static ELF64, dynamic ELF64, relocatable `ET_REL` `.o`), `elf_wrapper`, `pe` (Windows PE32+ `.exe`, relocatable COFF `.obj`, and UEFI `.efi`), and `module_image` (Modus v9 `.module`).
-- **Layer 3 — Platform & Host Services (6 modules)**:
-  `os`, `threads`, `socket` (Linux syscalls and Windows `ws2_32.dll`), `linux`, `windows`, and `modus`.
+- **Layer 3 — Platform & Host Services (10 modules)**:
+  `os`, `threads`, `socket` (Linux syscalls and Windows `ws2_32.dll`), `http` (HTTP/1.1 + HTTPS TLS 1.3 client, WHATWG SSE, UDP DNS, chunked encoding, ETag, Range), `tls` (RFC 8446 TLS 1.3 + DER/X.509), `dynlib`, `linux`, `posix`, `windows`, and `modus`.
 
 Large platform or third-party C libraries stay out of `library/` as `vendor/` bindings using `proc "c"` and zero-linker dynamic ELF/PE output (see [`vendor/raylib/`](vendor/raylib/) and [`examples/raylib/`](examples/raylib/)).
 

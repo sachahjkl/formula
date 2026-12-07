@@ -21,7 +21,7 @@ The compiler updates itself and its bundled `library/` directory from a signed r
    - `file:` equals the exact expected archive filename for the target version and host platform;
    - `platform:` equals the host platform (`linux-x64` or `windows-x64`);
    - `version:` equals the target release version and is strictly newer than the running compiler version (or equal when `--force` is passed; downgrades are refused).
-6. Extract the verified archive with `std:archive/compress` + `std:archive/tar` (Linux) or `std:archive/zip` (Windows) into a sibling staging folder, rejecting `..`, absolute paths, and symlinks.
+6. Extract the verified archive with `std:compress/gzip` + `std:archive/tar` (Linux) or `std:archive/zip` (Windows) into a sibling staging folder, rejecting `..`, absolute paths, and symlinks.
 7. Confirm the staged bundle contains both the `formula` binary and `library/`, and run the staged binary with `--version` to confirm it executes and reports the expected version.
 8. Atomically swap `library/` and the executable (`rename` on Linux; move running `formula.exe` to `formula.exe.old`, move staged `formula.exe` into place, and remove `formula.exe.old` on next startup on Windows), rolling back on error.
 
