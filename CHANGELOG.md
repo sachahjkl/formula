@@ -6,6 +6,14 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-07
+
+### Added
+
+- **Project metadata and documentation module (`std:devenv/project`).** Added a freestanding standard library module for parsing, validating, and assembling Keep a Changelog files (`changelog.d/*.md`), `ROADMAP.md` checklists, Markdown headings/links/fenced code blocks, and semantic HTML documentation output.
+- **Built-in LPF language provider (`formula lpf`).** Added a native LPF v1.0 shared-memory language provider directly inside the `formula` binary (`formula lpf --lpf-fd <fd> --lpf-size <bytes>` or `formula --lpf-fd ...`), exposing real Formula type-checker diagnostics, semantic tokens, hover type/doc cards, go-to-definition, and completions to editors such as Plume.
+- **Standard library LPF v1.0 wire and transport modules**: Added `std:devenv/lpf/wire` (freestanding control block, 32-byte-aligned SPSC rings, and payload codecs) and `std:devenv/lpf/transport` (shared-memory channels, Dekker doorbells, child-process supervisor, C-ABI plugin vtable, and provider document store) so editors and language providers share one LPF v1.0 implementation.
+
 ## [0.11.1] - 2026-12-07
 
 ### Added
