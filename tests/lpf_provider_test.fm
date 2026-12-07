@@ -1,0 +1,920 @@
+#module main
+
+// End-to-end test of the native `formula lpf` language provider over real
+// shared-memory rings (memfd_create + mmap + futex doorbells).
+
+#import "base:intrinsics"
+#import "base:target"
+#import "std:os"
+#import "std:strings"
+#import "std:sys/linux"
+
+CONTROL_MAGIC       :: u32(0x3146_504C)
+MSG_MAGIC           :: u32(0x4D46_504C)
+PROTO_MAJOR         :: u16(1)
+PROTO_MINOR         :: u16(0)
+CONTROL_HEADER_SIZE :: u32(16384)
+MAX_DOCS            :: u32(1024)
+MAX_QUERY_SLOTS     :: u32(16)
+RING_CAP            :: u32(256 * 1024)
+
+FLAG_FINAL :: u16(1 << 0)
+
+CAP_DIAGNOSTICS :: u32(1 << 0)
+CAP_TOKENS      :: u32(1 << 1)
+CAP_HOVER       :: u32(1 << 2)
+CAP_DEFINITION  :: u32(1 << 3)
+CAP_COMPLETION  :: u32(1 << 4)
+CAP_SIGNATURE   :: u32(1 << 5)
+CAP_SYMBOLS     :: u32(1 << 6)
+CAP_REFERENCES  :: u32(1 << 7)
+ALL_CAPS        :: CAP_DIAGNOSTICS | CAP_TOKENS | CAP_HOVER | CAP_DEFINITION | CAP_COMPLETION | CAP_SIGNATURE | CAP_SYMBOLS | CAP_REFERENCES
+
+Host_State :: enum u32 {
+	Init    = 0,
+	Running = 1,
+	Closing = 2,
+	Closed  = 3,
+	Dead    = 4,
+}
+
+Provider_State :: enum u32 {
+	Init    = 0,
+	Ready   = 1,
+	Closing = 2,
+	Closed  = 3,
+	Crashed = 4,
+}
+
+Msg_Kind :: enum u16 {
+	Pad               = 0x0000,
+	Hello             = 0x0100,
+	Shutdown          = 0x0101,
+	Doc_Open          = 0x0102,
+	Doc_Edit          = 0x0103,
+	Doc_Sync          = 0x0104,
+	Doc_Save          = 0x0105,
+	Doc_Close         = 0x0106,
+	Cancel            = 0x0107,
+	Query_Tokens      = 0x0110,
+	Query_Hover       = 0x0111,
+	Query_Definition  = 0x0112,
+	Query_Completion  = 0x0113,
+	Query_Signature   = 0x0114,
+	Query_Symbols     = 0x0115,
+	Query_References  = 0x0116,
+	Hello_Ack         = 0x0200,
+	Shutdown_Ack      = 0x0201,
+	Error_Response    = 0x0202,
+	Diagnostics       = 0x0210,
+	Tokens_Result     = 0x0211,
+	Hover_Result      = 0x0212,
+	Locations_Result  = 0x0213,
+	Completion_Result = 0x0214,
+	Symbols_Result    = 0x0215,
+	Progress          = 0x0216,
+	Signature_Result  = 0x0217,
+}
+
+Severity :: enum u8 {
+	Error   = 1,
+	Warning = 2,
+	Info    = 3,
+	Hint    = 4,
+}
+
+Completion_Kind :: enum u8 {
+	Text     = 0,
+	Function = 1,
+	Variable = 2,
+	Field    = 3,
+	Type     = 4,
+	Keyword  = 5,
+	Constant = 6,
+	Module   = 7,
+	Snippet  = 8,
+}
+
+Symbol_Kind :: enum u8 {
+	File     = 0,
+	Module   = 1,
+	Struct   = 2,
+	Enum     = 3,
+	Function = 4,
+	Variable = 5,
+	Constant = 6,
+	Field    = 7,
+}
+
+Str_Ref :: struct {
+	off: u32,
+	len: u32,
+}
+
+Msg_Header :: struct {
+	magic:       u32,
+	kind:        Msg_Kind,
+	flags:       u16,
+	payload_len: u32,
+	doc_id:      u32,
+	req_id:      u64,
+	rev:         u64,
+}
+
+Control_Header :: struct {
+	magic:              u32,
+	version_major:      u16,
+	version_minor:      u16,
+	total_size:         u64,
+	ed_ring_offset:     u32,
+	ed_ring_capacity:   u32,
+	prov_ring_offset:   u32,
+	prov_ring_capacity: u32,
+	max_docs:           u32,
+	flags:              u32,
+	pad_cl0:            [24]u8,
+
+	host_state:     Atomic(u32),
+	prov_doorbell:  Atomic(u32),
+	ed_ring_tail:   Atomic(u64),
+	prov_ring_head: Atomic(u64),
+	host_wait_flag: Atomic(u32),
+	pad_cl1_a:      u32,
+	cancel_req_id:  Atomic(u64),
+	pad_cl1_b:      [24]u8,
+
+	provider_state: Atomic(u32),
+	host_doorbell:  Atomic(u32),
+	prov_ring_tail: Atomic(u64),
+	ed_ring_head:   Atomic(u64),
+	prov_wait_flag: Atomic(u32),
+	provider_pid:   Atomic(u32),
+	pad_cl2:        [32]u8,
+
+	latest_req:    [MAX_QUERY_SLOTS]Atomic(u64),
+	pad_to_docs:   [4096 - 320]u8,
+	doc_rev:       [MAX_DOCS]Atomic(u64),
+	reserved_tail: [4096]u8,
+}
+
+Hello_Payload :: struct {
+	proto_major: u16,
+	proto_minor: u16,
+	caps:        u32,
+	client_name: Str_Ref,
+	root_path:   Str_Ref,
+}
+
+Hello_Ack_Payload :: struct {
+	proto_major:   u16,
+	proto_minor:   u16,
+	caps:          u32,
+	provider_name: Str_Ref,
+}
+
+Doc_Transfer_Header :: struct {
+	total_bytes:  u32,
+	chunk_offset: u32,
+	lang:         Str_Ref,
+	path:         Str_Ref,
+	chunk:        Str_Ref,
+}
+
+Doc_Edit_Header :: struct {
+	base_rev:   u64,
+	edit_count: u32,
+	pool_len:   u32,
+}
+
+Text_Edit :: struct {
+	start:   u32,
+	old_len: u32,
+	new_off: u32,
+	new_len: u32,
+}
+
+Query_Range_Payload :: struct {
+	start: u32,
+	len:   u32,
+}
+
+Query_Pos_Payload :: struct {
+	byte_offset: u32,
+	aux:         u32,
+}
+
+Query_Completion_Payload :: struct {
+	byte_offset:  u32,
+	trigger_kind: u8,
+	trigger_char: u8,
+	reserved:     u16,
+}
+
+Query_Symbols_Payload :: struct {
+	query: Str_Ref,
+}
+
+List_Header :: struct {
+	count:    u32,
+	pool_len: u32,
+}
+
+Diagnostic_Record :: struct {
+	start:    u32,
+	len:      u32,
+	severity: Severity,
+	flags:    u8,
+	reserved: u16,
+	code:     Str_Ref,
+	message:  Str_Ref,
+	detail:   Str_Ref,
+}
+
+Tokens_Header :: struct {
+	base_byte: u32,
+	count:     u32,
+}
+
+Hover_Payload :: struct {
+	start:       u32,
+	len:         u32,
+	has_hover:   u8,
+	symbol_kind: Symbol_Kind,
+	has_def:     u8,
+	reserved:    u8,
+	def_doc_id:  u32,
+	def_start:   u32,
+	def_len:     u32,
+	name:        Str_Ref,
+	signature:   Str_Ref,
+	doc:         Str_Ref,
+	def_path:    Str_Ref,
+}
+
+Location_Record :: struct {
+	doc_id: u32,
+	start:  u32,
+	len:    u32,
+	path:   Str_Ref,
+}
+
+Completion_Header :: struct {
+	replace_start: u32,
+	replace_len:   u32,
+	count:         u32,
+	pool_len:      u32,
+}
+
+Completion_Item :: struct {
+	kind:        Completion_Kind,
+	flags:       u8,
+	score:       u16,
+	label:       Str_Ref,
+	detail:      Str_Ref,
+	insert_text: Str_Ref,
+}
+
+Signature_Payload :: struct {
+	has_sig:      u8,
+	param_count:  u8,
+	active_param: u16,
+	label:        Str_Ref,
+	doc:          Str_Ref,
+}
+
+Symbol_Record :: struct {
+	start:      u32,
+	len:        u32,
+	sel_start:  u32,
+	sel_len:    u32,
+	kind:       Symbol_Kind,
+	reserved:   [3]u8,
+	parent_idx: i32,
+	name:       Str_Ref,
+	detail:     Str_Ref,
+}
+
+Ring :: struct {
+	data:     []u8,
+	capacity: u32,
+	mask:     u32,
+	head:     ^Atomic(u64),
+	tail:     ^Atomic(u64),
+}
+
+align32 :: proc(n: u32) -> u32 {
+	return (n + 31) & ~u32(31)
+}
+
+copy_bytes :: proc(dst: []u8, src: []u8) {
+	for i in 0 ..< len(src) {
+		dst[i] = src[i]
+	}
+}
+
+str_resolve :: proc(pool: []u8, ref: Str_Ref) -> (s: string, ok: bool) {
+	end := u64(ref.off) + u64(ref.len)
+	if end > u64(len(pool)) do return "", false
+	if ref.len == 0 do return "", true
+	return string(pool[ref.off : ref.off + ref.len]), true
+}
+
+ring_push :: proc(r: Ring, header: Msg_Header, payload: []u8) -> bool {
+	payload_len := u32(len(payload))
+	stride := align32(u32(size_of(Msg_Header)) + payload_len)
+	tail := r.tail.load(.Relaxed)
+	head := r.head.load(.Acquire)
+	used := u32(tail - head)
+	free := r.capacity - used
+	write_off := u32(tail) & r.mask
+	remaining := r.capacity - write_off
+	need_pad := remaining < stride
+	total_advance := stride
+	if need_pad do total_advance = remaining + stride
+	if free < total_advance do return false
+
+	if need_pad {
+		((^Msg_Header)(&r.data[write_off]))^ = Msg_Header{
+			magic       = MSG_MAGIC,
+			kind        = .Pad,
+			payload_len = remaining - u32(size_of(Msg_Header)),
+		}
+		write_off = 0
+	}
+
+	hdr := header
+	hdr.magic = MSG_MAGIC
+	hdr.payload_len = payload_len
+	((^Msg_Header)(&r.data[write_off]))^ = hdr
+
+	payload_off := write_off + u32(size_of(Msg_Header))
+	for i in 0 ..< int(payload_len) {
+		r.data[int(payload_off) + i] = payload[i]
+	}
+	end_payload := payload_off + payload_len
+	end_stride := write_off + stride
+	for i in int(end_payload) ..< int(end_stride) {
+		r.data[i] = 0
+	}
+	r.tail.store(tail + u64(total_advance), .Seq_Cst)
+	return true
+}
+
+ring_pop :: proc(r: Ring, scratch: []u8) -> (hdr: Msg_Header, payload: []u8, got: bool) {
+	head := r.head.load(.Relaxed)
+	tail := r.tail.load(.Acquire)
+	if tail == head do return {}, nil, false
+
+	for _ in 0 ..< 2 {
+		read_off := u32(head) & r.mask
+		remaining := r.capacity - read_off
+		local_hdr := ((^Msg_Header)(&r.data[read_off]))^
+		if local_hdr.magic != MSG_MAGIC do return {}, nil, false
+		if local_hdr.kind == .Pad {
+			head += u64(remaining)
+			if head == tail {
+				r.head.store(head, .Release)
+				return {}, nil, false
+			}
+			continue
+		}
+		stride := align32(u32(size_of(Msg_Header)) + local_hdr.payload_len)
+		payload_off := read_off + u32(size_of(Msg_Header))
+		for i in 0 ..< int(local_hdr.payload_len) {
+			scratch[i] = r.data[int(payload_off) + i]
+		}
+		r.head.store(head + u64(stride), .Release)
+		return local_hdr, scratch[:local_hdr.payload_len], true
+	}
+	return {}, nil, false
+}
+
+#if target.OS == .Linux {
+wake_provider :: proc(ctrl: ^Control_Header) {
+	_ = ctrl.prov_doorbell.add(1, .Release)
+	_ = linux.futex_wake((^u32)(rawptr(&ctrl.prov_doorbell)), 1)
+}
+
+wait_host_doorbell :: proc(ctrl: ^Control_Header, timeout_ms: i64) {
+	seq := ctrl.host_doorbell.load(.Acquire)
+	ctrl.host_wait_flag.store(1, .Seq_Cst)
+	if ctrl.prov_ring_tail.load(.Acquire) != ctrl.prov_ring_head.load(.Relaxed) {
+		ctrl.host_wait_flag.store(0, .Relaxed)
+		return
+	}
+	ts := linux.Time_Specification{
+		seconds     = timeout_ms / 1000,
+		nanoseconds = (timeout_ms % 1000) * 1_000_000,
+	}
+	_ = intrinsics.syscall(
+		linux.SYS_FUTEX,
+		uintptr(rawptr(&ctrl.host_doorbell)),
+		uintptr(u32(linux.FUTEX_WAIT)),
+		uintptr(seq),
+		uintptr(&ts),
+		0,
+		0,
+	)
+	ctrl.host_wait_flag.store(0, .Release)
+}
+
+send_msg :: proc(ctrl: ^Control_Header, ed_ring: Ring, hdr: Msg_Header, payload: []u8) -> bool {
+	if !ring_push(ed_ring, hdr, payload) do return false
+	if ctrl.prov_wait_flag.load(.Seq_Cst) != 0 {
+		wake_provider(ctrl)
+	}
+	return true
+}
+
+recv_msg :: proc(ctrl: ^Control_Header, prov_ring: Ring, scratch: []u8) -> (hdr: Msg_Header, payload: []u8, ok: bool) {
+	for _ in 0 ..< 500 {
+		h, p, got := ring_pop(prov_ring, scratch)
+		if got do return h, p, true
+		wait_host_doorbell(ctrl, 20)
+	}
+	return {}, nil, false
+}
+
+format_u64_cstr :: proc(buf: []u8, v: u64) -> [^]u8 {
+	tmp: [32]u8
+	n := 0
+	val := v
+	if val == 0 {
+		tmp[0] = '0'
+		n = 1
+	} else {
+		for val > 0 {
+			tmp[n] = u8('0' + (val % 10))
+			n += 1
+			val /= 10
+		}
+	}
+	for i in 0 ..< n {
+		buf[i] = tmp[n - 1 - i]
+	}
+	buf[n] = 0
+	return raw_data(buf)
+}
+
+find_substring_offset :: proc(haystack: string, needle: string) -> (off: u32, ok: bool) {
+	idx := strings.index(haystack, needle)
+	if idx < 0 do return 0, false
+	return u32(idx), true
+}
+}
+
+main :: proc() -> int {
+	#if target.OS != .Linux {
+		return 0
+	} else {
+		bin_path := "build/selfhost/stage3_release"
+		if !os.exists(bin_path) do return 1
+
+		total_size := u64(CONTROL_HEADER_SIZE) + u64(RING_CAP) + u64(RING_CAP)
+
+		// 1. Create shared-memory memfd and map it.
+		memfd_name := "lpf_test\x00"
+		fd := i32(i64(intrinsics.syscall(linux.SYS_MEMFD_CREATE, uintptr(raw_data(memfd_name)), 0)))
+		if fd < 0 do return 2
+		defer _ = linux.close(fd)
+
+		if i64(intrinsics.syscall(linux.SYS_FTRUNCATE, uintptr(i64(fd)), uintptr(total_size))) != 0 {
+			return 3
+		}
+		mapped := i64(intrinsics.syscall(
+			linux.SYS_MMAP,
+			0,
+			uintptr(total_size),
+			uintptr(i64(linux.PROT_READ | linux.PROT_WRITE)),
+			uintptr(i64(linux.MAP_SHARED)),
+			uintptr(i64(fd)),
+			0,
+		))
+		if mapped < 0 && mapped >= -4095 do return 4
+		shm_buf := ([^]u8)(uintptr(mapped))[:total_size]
+		defer _ = intrinsics.syscall(linux.SYS_MUNMAP, uintptr(mapped), uintptr(total_size))
+
+		ctrl := (^Control_Header)(raw_data(shm_buf))
+		ctrl.magic = CONTROL_MAGIC
+		ctrl.version_major = PROTO_MAJOR
+		ctrl.version_minor = PROTO_MINOR
+		ctrl.total_size = total_size
+		ctrl.ed_ring_offset = CONTROL_HEADER_SIZE
+		ctrl.ed_ring_capacity = RING_CAP
+		ctrl.prov_ring_offset = CONTROL_HEADER_SIZE + RING_CAP
+		ctrl.prov_ring_capacity = RING_CAP
+		ctrl.max_docs = MAX_DOCS
+		ctrl.host_state.store(u32(Host_State.Running), .Seq_Cst)
+
+		ed_ring := Ring{
+			data     = shm_buf[int(ctrl.ed_ring_offset) : int(ctrl.ed_ring_offset + RING_CAP)],
+			capacity = RING_CAP,
+			mask     = RING_CAP - 1,
+			head     = &ctrl.ed_ring_head,
+			tail     = &ctrl.ed_ring_tail,
+		}
+		prov_ring := Ring{
+			data     = shm_buf[int(ctrl.prov_ring_offset) : int(ctrl.prov_ring_offset + RING_CAP)],
+			capacity = RING_CAP,
+			mask     = RING_CAP - 1,
+			head     = &ctrl.prov_ring_head,
+			tail     = &ctrl.prov_ring_tail,
+		}
+
+		// 2. Spawn `build/selfhost/stage3_release lpf --lpf-fd <fd> --lpf-size <total_size>`.
+		fd_buf: [32]u8
+		sz_buf: [32]u8
+		fd_cstr := format_u64_cstr(fd_buf[:], u64(fd))
+		sz_cstr := format_u64_cstr(sz_buf[:], total_size)
+
+		arg0 := "build/selfhost/stage3_release\x00"
+		arg1 := "lpf\x00"
+		arg2 := "--lpf-fd\x00"
+		arg4 := "--lpf-size\x00"
+
+		argv: [7][^]u8
+		argv[0] = raw_data(arg0)
+		argv[1] = raw_data(arg1)
+		argv[2] = raw_data(arg2)
+		argv[3] = fd_cstr
+		argv[4] = raw_data(arg4)
+		argv[5] = sz_cstr
+		argv[6] = nil
+
+		envp: [1][^]u8
+		envp[0] = nil
+
+		pid := i64(intrinsics.syscall(linux.SYS_FORK))
+		if pid < 0 do return 5
+		if pid == 0 {
+			_ = intrinsics.syscall(linux.SYS_EXECVE, uintptr(raw_data(arg0)), uintptr(&argv[0]), uintptr(&envp[0]))
+			_ = intrinsics.syscall(linux.SYS_EXIT_GROUP, 127)
+		}
+
+		// Wait for Provider_State.Ready.
+		ready := false
+		for _ in 0 ..< 500 {
+			if Provider_State(ctrl.provider_state.load(.Acquire)) == .Ready {
+				ready = true
+				break
+			}
+			wait_host_doorbell(ctrl, 20)
+		}
+		if !ready {
+			_ = intrinsics.syscall(linux.SYS_KILL, uintptr(pid), 9)
+			return 6
+		}
+
+		tx_buf: [32 * 1024]u8
+		rx_buf: [64 * 1024]u8
+		req_id := u64(1)
+
+		// Step 1: Hello -> Hello_Ack with provider_name == "formula-lpf" and all 8 capability bits.
+		{
+			cname := "lpf-test"
+			rpath := "."
+			hsize := size_of(Hello_Payload)
+			((^Hello_Payload)(&tx_buf[0]))^ = Hello_Payload{
+				proto_major = PROTO_MAJOR,
+				proto_minor = PROTO_MINOR,
+				caps        = ALL_CAPS,
+				client_name = Str_Ref{off = 0, len = u32(len(cname))},
+				root_path   = Str_Ref{off = u32(len(cname)), len = u32(len(rpath))},
+			}
+			copy_bytes(tx_buf[hsize : hsize + len(cname)], transmute([]u8)cname)
+			copy_bytes(tx_buf[hsize + len(cname) : hsize + len(cname) + len(rpath)], transmute([]u8)rpath)
+			if !send_msg(ctrl, ed_ring, Msg_Header{kind = .Hello, req_id = req_id}, tx_buf[:hsize + len(cname) + len(rpath)]) do return 10
+
+			hdr, pay, ok := recv_msg(ctrl, prov_ring, rx_buf[:])
+			if !ok || hdr.kind != .Hello_Ack || hdr.req_id != req_id do return 11
+			if len(pay) < size_of(Hello_Ack_Payload) do return 12
+			ack := ((^Hello_Ack_Payload)(raw_data(pay)))^
+			pname, pok := str_resolve(pay[size_of(Hello_Ack_Payload):], ack.provider_name)
+			if !pok || pname != "formula-lpf" do return 13
+			if ack.caps != ALL_CAPS do return 14
+			req_id += 1
+		}
+
+		// Step 2: Doc_Open with a valid Formula file importing std:strings -> Diagnostics with 0 errors.
+		doc_id := u32(1)
+		doc_path := "/tmp/lpf_provider_test_doc.fm"
+		doc_lang := "formula"
+		src_v1 := "#module lpf_demo\n\n#import \"std:strings\"\n\n// Adds two unsigned 32-bit integers.\nadd :: proc(a: u32, b: u32) -> u32 {\n\treturn a + b\n}\n\nmain :: proc() -> int {\n\tx: u32 = 42\n\ty := add(x, 1)\n\tif strings.contains(\"hello\", \"ell\") {\n\t\treturn int(y)\n\t}\n\treturn 0\n}\n"
+
+		{
+			ctrl.doc_rev[doc_id & 0x03FF].store(1, .Release)
+			hsize := size_of(Doc_Transfer_Header)
+			off_lang := u32(0)
+			off_path := u32(len(doc_lang))
+			off_chunk := off_path + u32(len(doc_path))
+			total := hsize + len(doc_lang) + len(doc_path) + len(src_v1)
+			((^Doc_Transfer_Header)(&tx_buf[0]))^ = Doc_Transfer_Header{
+				total_bytes  = u32(len(src_v1)),
+				chunk_offset = 0,
+				lang         = Str_Ref{off = off_lang, len = u32(len(doc_lang))},
+				path         = Str_Ref{off = off_path, len = u32(len(doc_path))},
+				chunk        = Str_Ref{off = off_chunk, len = u32(len(src_v1))},
+			}
+			copy_bytes(tx_buf[hsize + int(off_lang) : hsize + int(off_lang) + len(doc_lang)], transmute([]u8)doc_lang)
+			copy_bytes(tx_buf[hsize + int(off_path) : hsize + int(off_path) + len(doc_path)], transmute([]u8)doc_path)
+			copy_bytes(tx_buf[hsize + int(off_chunk) : hsize + int(off_chunk) + len(src_v1)], transmute([]u8)src_v1)
+			if !send_msg(ctrl, ed_ring, Msg_Header{kind = .Doc_Open, flags = FLAG_FINAL, doc_id = doc_id, rev = 1}, tx_buf[:total]) do return 20
+
+			hdr, pay, ok := recv_msg(ctrl, prov_ring, rx_buf[:])
+			if !ok || hdr.kind != .Diagnostics || hdr.doc_id != doc_id || hdr.rev != 1 do return 21
+			lh := ((^List_Header)(raw_data(pay)))^
+			if lh.count != 0 do return 22
+		}
+
+		// Step 3: Doc_Edit introducing type mismatch `x: u32 = "bad"` -> Diagnostics with >= 1 error containing "not assignable" and empty code.
+		val42_off, val42_ok := find_substring_offset(src_v1, "42")
+		if !val42_ok do return 30
+		bad_lit := "\"bad\""
+		{
+			ctrl.doc_rev[doc_id & 0x03FF].store(2, .Release)
+			hsize := size_of(Doc_Edit_Header)
+			esize := size_of(Text_Edit)
+			total := hsize + esize + len(bad_lit)
+			((^Doc_Edit_Header)(&tx_buf[0]))^ = Doc_Edit_Header{
+				base_rev   = 1,
+				edit_count = 1,
+				pool_len   = u32(len(bad_lit)),
+			}
+			((^Text_Edit)(&tx_buf[hsize]))^ = Text_Edit{
+				start   = val42_off,
+				old_len = 2,
+				new_off = 0,
+				new_len = u32(len(bad_lit)),
+			}
+			copy_bytes(tx_buf[hsize + esize : total], transmute([]u8)bad_lit)
+			if !send_msg(ctrl, ed_ring, Msg_Header{kind = .Doc_Edit, doc_id = doc_id, rev = 2}, tx_buf[:total]) do return 31
+
+			hdr, pay, ok := recv_msg(ctrl, prov_ring, rx_buf[:])
+			if !ok || hdr.kind != .Diagnostics || hdr.doc_id != doc_id || hdr.rev != 2 do return 32
+			lh := ((^List_Header)(raw_data(pay)))^
+			if lh.count < 1 do return 33
+			recs_start := size_of(List_Header)
+			pool := pay[recs_start + int(lh.count) * size_of(Diagnostic_Record):]
+			found_assign_err := false
+			for i in 0 ..< int(lh.count) {
+				d := ((^Diagnostic_Record)(&pay[recs_start + i * size_of(Diagnostic_Record)]))^
+				code_s, cok := str_resolve(pool, d.code)
+				msg_s, mok := str_resolve(pool, d.message)
+				if !cok || !mok do return 34
+				if len(code_s) != 0 do return 35
+				if strings.contains(msg_s, "not assignable") {
+					found_assign_err = true
+				}
+			}
+			if !found_assign_err do return 36
+		}
+
+		// Step 4: Doc_Edit fixing back to `x: u32 = 42` -> Diagnostics with 0 errors.
+		good_lit := "42"
+		{
+			ctrl.doc_rev[doc_id & 0x03FF].store(3, .Release)
+			hsize := size_of(Doc_Edit_Header)
+			esize := size_of(Text_Edit)
+			total := hsize + esize + len(good_lit)
+			((^Doc_Edit_Header)(&tx_buf[0]))^ = Doc_Edit_Header{
+				base_rev   = 2,
+				edit_count = 1,
+				pool_len   = u32(len(good_lit)),
+			}
+			((^Text_Edit)(&tx_buf[hsize]))^ = Text_Edit{
+				start   = val42_off,
+				old_len = u32(len(bad_lit)),
+				new_off = 0,
+				new_len = u32(len(good_lit)),
+			}
+			copy_bytes(tx_buf[hsize + esize : total], transmute([]u8)good_lit)
+			if !send_msg(ctrl, ed_ring, Msg_Header{kind = .Doc_Edit, doc_id = doc_id, rev = 3}, tx_buf[:total]) do return 40
+
+			hdr, pay, ok := recv_msg(ctrl, prov_ring, rx_buf[:])
+			if !ok || hdr.kind != .Diagnostics || hdr.doc_id != doc_id || hdr.rev != 3 do return 41
+			lh := ((^List_Header)(raw_data(pay)))^
+			if lh.count != 0 do return 42
+		}
+
+		// Step 5: Query_Tokens -> Tokens_Result with non-zero tokens.
+		{
+			ctrl.latest_req[0].store(req_id, .Release)
+			((^Query_Range_Payload)(&tx_buf[0]))^ = Query_Range_Payload{start = 0, len = 0}
+			if !send_msg(ctrl, ed_ring, Msg_Header{kind = .Query_Tokens, doc_id = doc_id, req_id = req_id, rev = 3}, tx_buf[:size_of(Query_Range_Payload)]) do return 50
+
+			hdr, pay, ok := recv_msg(ctrl, prov_ring, rx_buf[:])
+			if !ok || hdr.kind != .Tokens_Result || hdr.req_id != req_id do return 51
+			th := ((^Tokens_Header)(raw_data(pay)))^
+			if th.count == 0 do return 52
+			req_id += 1
+		}
+
+		decl_add_off, decl_add_ok := find_substring_offset(src_v1, "add :: proc")
+		call_add_off, call_add_ok := find_substring_offset(src_v1, "add(x, 1)")
+		contains_off, contains_ok := find_substring_offset(src_v1, "contains(\"hello\"")
+		if !decl_add_ok || !call_add_ok || !contains_ok do return 59
+
+		// Step 6: Query_Hover on `add` call site -> Hover_Result with has_hover == 1, signature, doc comment, has_def == 1.
+		{
+			ctrl.latest_req[1].store(req_id, .Release)
+			((^Query_Pos_Payload)(&tx_buf[0]))^ = Query_Pos_Payload{byte_offset = call_add_off}
+			if !send_msg(ctrl, ed_ring, Msg_Header{kind = .Query_Hover, doc_id = doc_id, req_id = req_id, rev = 3}, tx_buf[:size_of(Query_Pos_Payload)]) do return 60
+
+			hdr, pay, ok := recv_msg(ctrl, prov_ring, rx_buf[:])
+			if !ok || hdr.kind != .Hover_Result || hdr.req_id != req_id do return 61
+			hp := ((^Hover_Payload)(raw_data(pay)))^
+			if hp.has_hover != 1 || hp.has_def != 1 do return 62
+			pool := pay[size_of(Hover_Payload):]
+			hname, nok := str_resolve(pool, hp.name)
+			hsig, sok := str_resolve(pool, hp.signature)
+			hdoc, dok := str_resolve(pool, hp.doc)
+			if !nok || !sok || !dok do return 63
+			if hname != "add" do return 64
+			if !strings.contains(hsig, "add") do return 65
+			if !strings.contains(hdoc, "Adds two unsigned") do return 66
+			req_id += 1
+		}
+
+		// Step 7a: Query_Definition on local proc `add`.
+		{
+			ctrl.latest_req[2].store(req_id, .Release)
+			((^Query_Pos_Payload)(&tx_buf[0]))^ = Query_Pos_Payload{byte_offset = call_add_off}
+			if !send_msg(ctrl, ed_ring, Msg_Header{kind = .Query_Definition, doc_id = doc_id, req_id = req_id, rev = 3}, tx_buf[:size_of(Query_Pos_Payload)]) do return 70
+
+			hdr, pay, ok := recv_msg(ctrl, prov_ring, rx_buf[:])
+			if !ok || hdr.kind != .Locations_Result || hdr.req_id != req_id do return 71
+			lh := ((^List_Header)(raw_data(pay)))^
+			if lh.count != 1 do return 72
+			loc := ((^Location_Record)(&pay[size_of(List_Header)]))^
+			if loc.doc_id != doc_id || loc.start != decl_add_off || loc.len != 3 do return 73
+			req_id += 1
+		}
+
+		// Step 7b: Query_Definition on `strings.contains` (cross-file into std:strings).
+		{
+			ctrl.latest_req[2].store(req_id, .Release)
+			((^Query_Pos_Payload)(&tx_buf[0]))^ = Query_Pos_Payload{byte_offset = contains_off}
+			if !send_msg(ctrl, ed_ring, Msg_Header{kind = .Query_Definition, doc_id = doc_id, req_id = req_id, rev = 3}, tx_buf[:size_of(Query_Pos_Payload)]) do return 74
+
+			hdr, pay, ok := recv_msg(ctrl, prov_ring, rx_buf[:])
+			if !ok || hdr.kind != .Locations_Result || hdr.req_id != req_id do return 75
+			lh := ((^List_Header)(raw_data(pay)))^
+			if lh.count != 1 do return 76
+			loc := ((^Location_Record)(&pay[size_of(List_Header)]))^
+			pool := pay[size_of(List_Header) + size_of(Location_Record):]
+			lpath, lpok := str_resolve(pool, loc.path)
+			if !lpok || loc.doc_id != 0 || !strings.contains(lpath, "strings") do return 77
+			req_id += 1
+		}
+
+		// Step 8a: Query_Completion on prefix `ad`.
+		{
+			ctrl.latest_req[3].store(req_id, .Release)
+			((^Query_Completion_Payload)(&tx_buf[0]))^ = Query_Completion_Payload{byte_offset = call_add_off + 2}
+			if !send_msg(ctrl, ed_ring, Msg_Header{kind = .Query_Completion, doc_id = doc_id, req_id = req_id, rev = 3}, tx_buf[:size_of(Query_Completion_Payload)]) do return 80
+
+			hdr, pay, ok := recv_msg(ctrl, prov_ring, rx_buf[:])
+			if !ok || hdr.kind != .Completion_Result || hdr.req_id != req_id do return 81
+			ch := ((^Completion_Header)(raw_data(pay)))^
+			if ch.count < 1 do return 82
+			recs_start := size_of(Completion_Header)
+			pool := pay[recs_start + int(ch.count) * size_of(Completion_Item):]
+			found_add := false
+			for i in 0 ..< int(ch.count) {
+				it := ((^Completion_Item)(&pay[recs_start + i * size_of(Completion_Item)]))^
+				lbl, lok := str_resolve(pool, it.label)
+				if lok && lbl == "add" do found_add = true
+			}
+			if !found_add do return 83
+			req_id += 1
+		}
+
+		// Step 8b: Query_Completion on `strings.` (dot-completion of imported module).
+		{
+			ctrl.latest_req[3].store(req_id, .Release)
+			((^Query_Completion_Payload)(&tx_buf[0]))^ = Query_Completion_Payload{byte_offset = contains_off, trigger_kind = 1, trigger_char = '.'}
+			if !send_msg(ctrl, ed_ring, Msg_Header{kind = .Query_Completion, doc_id = doc_id, req_id = req_id, rev = 3}, tx_buf[:size_of(Query_Completion_Payload)]) do return 84
+
+			hdr, pay, ok := recv_msg(ctrl, prov_ring, rx_buf[:])
+			if !ok || hdr.kind != .Completion_Result || hdr.req_id != req_id do return 85
+			ch := ((^Completion_Header)(raw_data(pay)))^
+			if ch.count < 1 do return 86
+			recs_start := size_of(Completion_Header)
+			pool := pay[recs_start + int(ch.count) * size_of(Completion_Item):]
+			found_contains := false
+			for i in 0 ..< int(ch.count) {
+				it := ((^Completion_Item)(&pay[recs_start + i * size_of(Completion_Item)]))^
+				lbl, lok := str_resolve(pool, it.label)
+				if lok && lbl == "contains" do found_contains = true
+			}
+			if !found_contains do return 87
+			req_id += 1
+		}
+
+		// Step 9: Query_Signature inside `add(x, 1)` at second parameter -> has_sig == 1, active_param == 1, param_count == 2.
+		{
+			ctrl.latest_req[4].store(req_id, .Release)
+			// `add(x, ` is 7 bytes from call_add_off.
+			((^Query_Pos_Payload)(&tx_buf[0]))^ = Query_Pos_Payload{byte_offset = call_add_off + 7}
+			if !send_msg(ctrl, ed_ring, Msg_Header{kind = .Query_Signature, doc_id = doc_id, req_id = req_id, rev = 3}, tx_buf[:size_of(Query_Pos_Payload)]) do return 90
+
+			hdr, pay, ok := recv_msg(ctrl, prov_ring, rx_buf[:])
+			if !ok || hdr.kind != .Signature_Result || hdr.req_id != req_id do return 91
+			if len(pay) < size_of(Signature_Payload) do return 92
+			sp := ((^Signature_Payload)(raw_data(pay)))^
+			if sp.has_sig != 1 || sp.active_param != 1 || sp.param_count != 2 do return 93
+			pool := pay[size_of(Signature_Payload):]
+			slabel, slok := str_resolve(pool, sp.label)
+			sdoc, sdok := str_resolve(pool, sp.doc)
+			if !slok || !sdok do return 94
+			if !strings.contains(slabel, "add") do return 95
+			if !strings.contains(sdoc, "Adds two unsigned") do return 96
+			req_id += 1
+		}
+
+		// Step 10a: Query_Symbols (empty query) -> Symbols_Result listing `add` and `main`.
+		{
+			ctrl.latest_req[5].store(req_id, .Release)
+			((^Query_Symbols_Payload)(&tx_buf[0]))^ = Query_Symbols_Payload{query = Str_Ref{off = 0, len = 0}}
+			if !send_msg(ctrl, ed_ring, Msg_Header{kind = .Query_Symbols, doc_id = doc_id, req_id = req_id, rev = 3}, tx_buf[:size_of(Query_Symbols_Payload)]) do return 100
+
+			hdr, pay, ok := recv_msg(ctrl, prov_ring, rx_buf[:])
+			if !ok || hdr.kind != .Symbols_Result || hdr.req_id != req_id do return 101
+			lh := ((^List_Header)(raw_data(pay)))^
+			if lh.count < 2 do return 102
+			recs_start := size_of(List_Header)
+			pool := pay[recs_start + int(lh.count) * size_of(Symbol_Record):]
+			found_add := false
+			found_main := false
+			for i in 0 ..< int(lh.count) {
+				sr := ((^Symbol_Record)(&pay[recs_start + i * size_of(Symbol_Record)]))^
+				sname, snok := str_resolve(pool, sr.name)
+				if !snok do return 103
+				if sname == "add" && sr.kind == .Function do found_add = true
+				if sname == "main" && sr.kind == .Function do found_main = true
+			}
+			if !found_add || !found_main do return 104
+			req_id += 1
+		}
+
+		// Step 10b: Query_Symbols (filtered query "ad") -> Symbols_Result listing `add` only.
+		{
+			ctrl.latest_req[5].store(req_id, .Release)
+			qtxt := "ad"
+			hsize := size_of(Query_Symbols_Payload)
+			((^Query_Symbols_Payload)(&tx_buf[0]))^ = Query_Symbols_Payload{query = Str_Ref{off = 0, len = u32(len(qtxt))}}
+			copy_bytes(tx_buf[hsize : hsize + len(qtxt)], transmute([]u8)qtxt)
+			if !send_msg(ctrl, ed_ring, Msg_Header{kind = .Query_Symbols, doc_id = doc_id, req_id = req_id, rev = 3}, tx_buf[:hsize + len(qtxt)]) do return 105
+
+			hdr, pay, ok := recv_msg(ctrl, prov_ring, rx_buf[:])
+			if !ok || hdr.kind != .Symbols_Result || hdr.req_id != req_id do return 106
+			lh := ((^List_Header)(raw_data(pay)))^
+			if lh.count != 1 do return 107
+			req_id += 1
+		}
+
+		// Step 11a: Query_References on `add` with aux = 1 (include declaration) -> >= 2 locations.
+		{
+			ctrl.latest_req[6].store(req_id, .Release)
+			((^Query_Pos_Payload)(&tx_buf[0]))^ = Query_Pos_Payload{byte_offset = call_add_off, aux = 1}
+			if !send_msg(ctrl, ed_ring, Msg_Header{kind = .Query_References, doc_id = doc_id, req_id = req_id, rev = 3}, tx_buf[:size_of(Query_Pos_Payload)]) do return 110
+
+			hdr, pay, ok := recv_msg(ctrl, prov_ring, rx_buf[:])
+			if !ok || hdr.kind != .Locations_Result || hdr.req_id != req_id do return 111
+			lh := ((^List_Header)(raw_data(pay)))^
+			if lh.count < 2 do return 112
+			req_id += 1
+		}
+
+		// Step 11b: Query_References on `add` with aux = 0 (exclude declaration) -> 1 location (call site only).
+		{
+			ctrl.latest_req[6].store(req_id, .Release)
+			((^Query_Pos_Payload)(&tx_buf[0]))^ = Query_Pos_Payload{byte_offset = call_add_off, aux = 0}
+			if !send_msg(ctrl, ed_ring, Msg_Header{kind = .Query_References, doc_id = doc_id, req_id = req_id, rev = 3}, tx_buf[:size_of(Query_Pos_Payload)]) do return 113
+
+			hdr, pay, ok := recv_msg(ctrl, prov_ring, rx_buf[:])
+			if !ok || hdr.kind != .Locations_Result || hdr.req_id != req_id do return 114
+			lh := ((^List_Header)(raw_data(pay)))^
+			if lh.count != 1 do return 115
+			loc := ((^Location_Record)(&pay[size_of(List_Header)]))^
+			if loc.doc_id != doc_id || loc.start != call_add_off || loc.len != 3 do return 116
+			req_id += 1
+		}
+
+		// Step 12: Shutdown -> Shutdown_Ack and clean exit.
+		{
+			ctrl.host_state.store(u32(Host_State.Closing), .Seq_Cst)
+			if !send_msg(ctrl, ed_ring, Msg_Header{kind = .Shutdown, req_id = req_id}, nil) do return 120
+
+			hdr, _, ok := recv_msg(ctrl, prov_ring, rx_buf[:])
+			if !ok || hdr.kind != .Shutdown_Ack || hdr.req_id != req_id do return 121
+		}
+
+		status: i32 = 0
+		wrc := i64(intrinsics.syscall(linux.SYS_WAIT4, uintptr(pid), uintptr(&status), 0, 0))
+		if wrc != pid do return 122
+		if status != 0 do return 123
+
+		return 0
+	}
+}
