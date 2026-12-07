@@ -1,3 +1,0 @@
-type: Changed
-
-**Register internal calling convention and SSA optimizer upgrades**: Switched Linux and Modus `.Formula` and `.Contextless` procedures from stack-block argument passing to SysV-style GPR/XMM register arguments (`rdi..r9`, `xmm0..xmm7`) and register returns (`rax`/`rdx`, `xmm0`/`xmm1`) while preserving `r15` for implicit `context`; lowered indirect procedure calls and 128-bit integer division/modulo/variable shifts directly into Braun SSA; and added loop/dominator bounds-check elimination, base-pointer and slot alias disambiguation for load forwarding and LICM, scalar inner loop unrolling, and LCSSA loop-exit live-range splitting with improved spill-slot coloring in `x64_ra.fm`.
