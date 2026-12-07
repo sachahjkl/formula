@@ -94,6 +94,56 @@ lower_normalize_to_bool :: proc(lower: ^Lowerer, value: Value_Id) -> Value_Id #n
 	return lower_binary(lower, .Not_Equal, .Unsigned_8, value, zero)
 }
 
+lower_rel_ptr_load :: proc(lower: ^Lowerer, slot_addr: Value_Id, base_size: u8) -> Value_Id #no_bounds_check {
+	off_ir := Ir_Type.Signed_16 if base_size == 2 else Ir_Type.Signed_32
+	off_tid := checker.TYPE_I16 if base_size == 2 else checker.TYPE_I32
+	raw_off := lower_load(lower, slot_addr, off_ir, 0)
+	off64 := lower_convert(lower, raw_off, off_tid, checker.TYPE_I64)
+	zero := ir_constant_new(lower.function, .Integer_64, 0)
+	is_nil := lower_binary(lower, .Equal, .Unsigned_8, off64, zero)
+	resolved := lower_binary(lower, .Add, .Integer_64, slot_addr, off64)
+	sel := lower_emit(lower, .Select, .Integer_64)
+	lower.function.operand_a[sel] = u32(is_nil)
+	lower.function.operand_b[sel] = u32(zero)
+	lower.function.operand_c[sel] = u32(resolved)
+	return sel
+}
+
+lower_rel_ptr_store :: proc(lower: ^Lowerer, slot_addr: Value_Id, ptr_val: Value_Id, base_size: u8) #no_bounds_check {
+	zero := ir_constant_new(lower.function, .Integer_64, 0)
+	is_nil := lower_binary(lower, .Equal, .Unsigned_8, ptr_val, zero)
+	diff := lower_binary(lower, .Subtract, .Integer_64, ptr_val, slot_addr)
+	sel := lower_emit(lower, .Select, .Integer_64)
+	lower.function.operand_a[sel] = u32(is_nil)
+	lower.function.operand_b[sel] = u32(zero)
+	lower.function.operand_c[sel] = u32(diff)
+	off_tid := checker.TYPE_I16 if base_size == 2 else checker.TYPE_I32
+	trunc_v := lower_convert(lower, sel, checker.TYPE_I64, off_tid)
+	lower_store(lower, slot_addr, trunc_v, 0)
+}
+
+lower_rel_slice_load :: proc(lower: ^Lowerer, slot_addr: Value_Id, base_size: u8) -> (ptr: Value_Id, length: Value_Id) #no_bounds_check {
+	ptr = lower_rel_ptr_load(lower, slot_addr, base_size)
+	len_ir := Ir_Type.Unsigned_16 if base_size == 2 else Ir_Type.Unsigned_32
+	len_tid := checker.TYPE_U16 if base_size == 2 else checker.TYPE_U32
+	raw_len := lower_load(lower, slot_addr, len_ir, i64(base_size))
+	length = lower_convert(lower, raw_len, len_tid, checker.TYPE_INT)
+	return ptr, length
+}
+
+lower_rel_slice_store :: proc(lower: ^Lowerer, slot_addr: Value_Id, ptr_val: Value_Id, len_val: Value_Id, base_size: u8) #no_bounds_check {
+	zero := ir_constant_new(lower.function, .Integer_64, 0)
+	is_empty := lower_binary(lower, .Equal, .Unsigned_8, len_val, zero)
+	eff_ptr := lower_emit(lower, .Select, .Integer_64)
+	lower.function.operand_a[eff_ptr] = u32(is_empty)
+	lower.function.operand_b[eff_ptr] = u32(zero)
+	lower.function.operand_c[eff_ptr] = u32(ptr_val)
+	lower_rel_ptr_store(lower, slot_addr, eff_ptr, base_size)
+	len_tid := checker.TYPE_U16 if base_size == 2 else checker.TYPE_U32
+	trunc_len := lower_convert(lower, len_val, checker.TYPE_INT, len_tid)
+	lower_store(lower, slot_addr, trunc_len, i64(base_size))
+}
+
 // Lowers an lvalue expression to its memory address (Ir_Type.Integer_64).
 lower_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 	if lower.failed || node == parser.NO_NODE do return lower_fail(lower)
@@ -124,6 +174,23 @@ lower_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 	case .Expr_Deref:
 		return lower_expr_scalar(lower, n.a)
 
+	case .Expr_Type_Assert:
+		if (n.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) == 0 || n.a == parser.NO_NODE do return lower_fail(lower)
+		base_tid := checker.type_unwrap_distinct(p, f.node_types[n.a])
+		base_info := &p.types[base_tid]
+		base_addr := NO_VALUE
+		if base_info.kind == .Pointer || base_info.kind == .Rel_Pointer {
+			base_addr = lower_expr_scalar(lower, n.a)
+		} else if base_info.kind == .Struct {
+			base_addr = lower_address(lower, n.a)
+		} else {
+			return lower_fail(lower)
+		}
+		if lower.failed do return NO_VALUE
+		fld := &p.fields[f.node_symbols[node]]
+		if fld.deref_count > 0 do return lower_fail(lower)
+		return lower_add_offset(lower, base_addr, i64(fld.offset))
+
 	case .Expr_Selector:
 		// Module-qualified global: `mod.GLOBAL`
 		if n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident && f.node_types[n.a] == checker.TYPE_INVALID {
@@ -144,7 +211,7 @@ lower_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 		base_info := &p.types[base_tid]
 		base_addr := NO_VALUE
 		struct_tid := base_tid
-		if base_info.kind == .Pointer {
+		if base_info.kind == .Pointer || base_info.kind == .Rel_Pointer {
 			base_addr = lower_expr_scalar(lower, n.a)
 			struct_tid = checker.type_unwrap_distinct(p, base_info.element_type)
 		} else if base_info.kind == .Struct {
@@ -174,6 +241,12 @@ lower_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 			if !lower.no_bounds_check {
 				bound_len = lower_load(lower, slice_addr, .Integer_64, 8)
 			}
+		} else if target_info.kind == .Rel_Slice {
+			slot_addr := lower_address(lower, n.a)
+			if lower.failed do return NO_VALUE
+			rptr, rlen := lower_rel_slice_load(lower, slot_addr, target_info.rel_base_size)
+			base_ptr = rptr
+			if !lower.no_bounds_check do bound_len = rlen
 		} else if target_info.kind == .Array {
 			if target_info.index_enum != 0 do return lower_fail(lower)
 			base_ptr = lower_address(lower, n.a)
@@ -791,6 +864,12 @@ lower_expr_i128 :: proc(lower: ^Lowerer, node: u32, target_tid: checker.Type_Id)
 		}
 
 	case .Expr_Ternary:
+		if (n.flags & parser.NODE_FLAG_WHEN) != 0 {
+			wv, wok := checker.eval_const_int(p, lower.file_index, n.a)
+			if !wok { lower.failed = true; return NO_VALUE, NO_VALUE }
+			if wv != 0 do return lower_expr_i128(lower, n.b, target_tid)
+			return lower_expr_i128(lower, n.c, target_tid)
+		}
 		cond := lower_normalize_to_bool(lower, lower_expr_scalar(lower, n.a))
 		if lower.failed do return NO_VALUE, NO_VALUE
 		then_blk := lower_block_new(lower)
@@ -940,6 +1019,76 @@ lower_copy_aggregate :: proc(lower: ^Lowerer, dst_addr: Value_Id, src_addr: Valu
 	lower.function.operand_c[cp] = tinfo.size
 }
 
+lower_ct_value_scalar :: proc(lower: ^Lowerer, tid: checker.Type_Id, cv: checker.Ct_Value) -> Value_Id #no_bounds_check {
+	p := lower.program
+	kind, kok := ir_type_from_checker(p, tid)
+	if !kok do return lower_fail(lower)
+	if cv.kind == .Float {
+		if kind == .Float_32 do return ir_constant_new(lower.function, .Float_32, i64(u64(transmute(u32)f32(cv.float_val))))
+		return ir_constant_new(lower.function, .Float_64, i64(transmute(u64)cv.float_val))
+	}
+	if cv.kind == .Int {
+		if ir_type_is_float(kind) {
+			fv := f64(cv.int_val)
+			if kind == .Float_32 do return ir_constant_new(lower.function, .Float_32, i64(u64(transmute(u32)f32(fv))))
+			return ir_constant_new(lower.function, .Float_64, i64(transmute(u64)fv))
+		}
+		return ir_constant_new(lower.function, kind, ir_canonical(kind, cv.int_val))
+	}
+	return lower_fail(lower)
+}
+
+lower_ct_value_into :: proc(lower: ^Lowerer, dst_addr: Value_Id, tid: checker.Type_Id, cv: checker.Ct_Value) #no_bounds_check {
+	p := lower.program
+	utid := checker.type_unwrap_distinct(p, tid)
+	tinfo := &p.types[utid]
+	if type_is_scalar(p, tid) {
+		v := lower_ct_value_scalar(lower, tid, cv)
+		if !lower.failed do lower_store(lower, dst_addr, v, 0)
+		return
+	}
+	if tinfo.kind == .String && cv.kind == .String {
+		if len(cv.str_val) == 0 {
+			z := ir_constant_new(lower.function, .Integer_64, 0)
+			lower_store(lower, dst_addr, z, 0)
+			lower_store(lower, dst_addr, z, 8)
+		} else {
+			str_idx := ir_string_add(lower.function, cv.str_val)
+			raddr := ir_value_new(lower.function, .Rodata_Address, .Integer_64, NO_BLOCK)
+			lower.function.operand_a[raddr] = str_idx
+			slen := ir_constant_new(lower.function, .Integer_64, i64(len(cv.str_val)))
+			lower_store(lower, dst_addr, raddr, 0)
+			lower_store(lower, dst_addr, slen, 8)
+		}
+		return
+	}
+	if (tinfo.kind == .Struct || tinfo.kind == .Tuple) && cv.kind == .Aggregate {
+		v := lower_emit(lower, .Zero, .Void)
+		lower.function.operand_a[v] = u32(dst_addr)
+		lower.function.operand_c[v] = tinfo.size
+		for fi in u32(0) ..< tinfo.field_count {
+			if fi >= cv.elem_count do break
+			fld := &p.fields[tinfo.first_field + fi]
+			faddr := lower_add_offset(lower, dst_addr, i64(fld.offset))
+			lower_ct_value_into(lower, faddr, fld.type_id, p.ct_values[cv.first_elem + fi])
+			if lower.failed do return
+		}
+		return
+	}
+	if tinfo.kind == .Array && cv.kind == .Aggregate {
+		elem_t := tinfo.element_type
+		esz := i64(p.types[checker.type_unwrap_distinct(p, elem_t)].size)
+		for i in u32(0) ..< tinfo.array_length {
+			if i >= cv.elem_count do break
+			eaddr := lower_add_offset(lower, dst_addr, i64(i) * esz)
+			lower_ct_value_into(lower, eaddr, elem_t, p.ct_values[cv.first_elem + i])
+			if lower.failed do return
+		}
+		return
+	}
+	lower.failed = true
+}
+
 // Lowers an aggregate expression into `dst_addr` (Slice, String, Struct, Array, Int128).
 lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id, target_type: checker.Type_Id) #no_bounds_check {
 	if lower.failed || node == parser.NO_NODE do return
@@ -948,6 +1097,52 @@ lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id, target_t
 	n := f.ast.nodes[node]
 	utid := checker.type_unwrap_distinct(p, target_type)
 	tinfo := &p.types[utid]
+
+	nsym_ct := f.node_symbols[node]
+	if checker.node_sym_is_ct(nsym_ct) && tinfo.kind != .Rel_Pointer && tinfo.kind != .Rel_Slice {
+		lower_ct_value_into(lower, dst_addr, target_type, p.ct_values[nsym_ct - checker.CT_SYMBOL_BASE])
+		return
+	}
+
+	if tinfo.kind == .Rel_Pointer {
+		ptr_val := lower_expr_scalar(lower, node)
+		if lower.failed do return
+		lower_rel_ptr_store(lower, dst_addr, ptr_val, tinfo.rel_base_size)
+		return
+	}
+
+	if tinfo.kind == .Rel_Slice {
+		if n.kind == .Expr_Nil {
+			v := lower_emit(lower, .Zero, .Void)
+			lower.function.operand_a[v] = u32(dst_addr)
+			lower.function.operand_c[v] = tinfo.size
+			return
+		}
+		tmp := ir_value_new(lower.function, .Slot, .Integer_64, NO_BLOCK)
+		lower.function.operand_a[tmp] = 16
+		lower.function.operand_b[tmp] = 8
+		lower_expr_into(lower, node, tmp, checker.type_slice(p, tinfo.element_type))
+		if lower.failed do return
+		sptr := lower_load(lower, tmp, .Integer_64, 0)
+		slen := lower_load(lower, tmp, .Integer_64, 8)
+		lower_rel_slice_store(lower, dst_addr, sptr, slen, tinfo.rel_base_size)
+		return
+	}
+
+	if tinfo.kind == .Slice {
+		src_tid := f.node_types[node]
+		if src_tid != checker.TYPE_INVALID {
+			src_info := &p.types[checker.type_unwrap_distinct(p, src_tid)]
+			if src_info.kind == .Rel_Slice {
+				saddr := lower_address(lower, node)
+				if lower.failed do return
+				rptr, rlen := lower_rel_slice_load(lower, saddr, src_info.rel_base_size)
+				lower_store(lower, dst_addr, rptr, 0)
+				lower_store(lower, dst_addr, rlen, 8)
+				return
+			}
+		}
+	}
 
 	if type_is_scalar(p, target_type) {
 		val := lower_expr_scalar(lower, node)
@@ -1121,6 +1316,10 @@ lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id, target_t
 					orig_len = lower_load(lower, tmp, .Integer_64, 8)
 				}
 			}
+		} else if src_info.kind == .Rel_Slice {
+			saddr := lower_address(lower, n.a)
+			if lower.failed do return
+			base_ptr, orig_len = lower_rel_slice_load(lower, saddr, src_info.rel_base_size)
 		} else if src_info.kind == .Array {
 			base_ptr = lower_address(lower, n.a)
 			orig_len = ir_constant_new(lower.function, .Integer_64, i64(src_info.array_length))
@@ -1235,6 +1434,13 @@ lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id, target_t
 	}
 
 	if n.kind == .Expr_Ternary {
+		if (n.flags & parser.NODE_FLAG_WHEN) != 0 {
+			wv, wok := checker.eval_const_int(p, lower.file_index, n.a)
+			if !wok { lower.failed = true; return }
+			if wv != 0 do lower_expr_into(lower, n.b, dst_addr, target_type)
+			else do lower_expr_into(lower, n.c, dst_addr, target_type)
+			return
+		}
 		cond := lower_normalize_to_bool(lower, lower_expr_scalar(lower, n.a))
 		if lower.failed do return
 		then_blk := lower_block_new(lower)
@@ -1277,7 +1483,7 @@ lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id, target_t
 	}
 
 	// Fallback: lvalue aggregate copy (e.g. `flipped := permutation`, `b := bodies[i]`).
-	if n.kind == .Expr_Ident || n.kind == .Expr_Selector || n.kind == .Expr_Index || n.kind == .Expr_Deref {
+	if n.kind == .Expr_Ident || n.kind == .Expr_Selector || n.kind == .Expr_Index || n.kind == .Expr_Deref || (n.kind == .Expr_Type_Assert && (n.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0) {
 		src_addr := lower_address(lower, node)
 		if lower.failed do return
 		lower_copy_aggregate(lower, dst_addr, src_addr, target_type)
@@ -1319,6 +1525,14 @@ lower_builtin_call :: proc(lower: ^Lowerer, node: u32, builtin_id: u32) -> Value
 				return ir_constant_new(lower.function, .Integer_64, i64(p.types[pt_tid].array_length))
 			}
 		}
+		if arg_info.kind == .Rel_Slice {
+			saddr := lower_address(lower, arg)
+			if lower.failed do return NO_VALUE
+			len_ir := Ir_Type.Unsigned_16 if arg_info.rel_base_size == 2 else Ir_Type.Unsigned_32
+			len_tid := checker.TYPE_U16 if arg_info.rel_base_size == 2 else checker.TYPE_U32
+			raw_len := lower_load(lower, saddr, len_ir, i64(arg_info.rel_base_size))
+			return lower_convert(lower, raw_len, len_tid, checker.TYPE_INT)
+		}
 		if arg_info.kind == .Slice || arg_info.kind == .String {
 			if arg_info.is_soa do return lower_fail(lower)
 			if arg_info.kind == .String {
@@ -1336,6 +1550,11 @@ lower_builtin_call :: proc(lower: ^Lowerer, node: u32, builtin_id: u32) -> Value
 		if arg == parser.NO_NODE do return lower_fail(lower)
 		arg_tid := checker.type_unwrap_distinct(p, f.node_types[arg])
 		arg_info := &p.types[arg_tid]
+		if arg_info.kind == .Rel_Slice {
+			saddr := lower_address(lower, arg)
+			if lower.failed do return NO_VALUE
+			return lower_rel_ptr_load(lower, saddr, arg_info.rel_base_size)
+		}
 		if arg_info.kind == .Slice || arg_info.kind == .String {
 			if arg_info.is_soa do return lower_fail(lower)
 			addr := lower_address(lower, arg)
@@ -2328,6 +2547,23 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 	n := f.ast.nodes[node]
 	tid := f.node_types[node]
 
+	if tid != checker.TYPE_INVALID && p.types[checker.type_unwrap_distinct(p, tid)].kind == .Rel_Pointer {
+		if n.kind == .Expr_Nil || n.kind == .Expr_Undef {
+			return ir_constant_new(lower.function, .Integer_64, 0)
+		}
+		slot_addr := lower_address(lower, node)
+		if lower.failed do return NO_VALUE
+		return lower_rel_ptr_load(lower, slot_addr, p.types[checker.type_unwrap_distinct(p, tid)].rel_base_size)
+	}
+
+	nsym_top := f.node_symbols[node]
+	if checker.node_sym_is_ct(nsym_top) {
+		return lower_ct_value_scalar(lower, tid, p.ct_values[nsym_top - checker.CT_SYMBOL_BASE])
+	}
+	if checker.node_sym_is_type(nsym_top) && tid == checker.TYPE_TYPEID && n.kind != .Expr_Call {
+		return ir_constant_new(lower.function, .Integer_64, i64(u32(checker.node_sym_type_id(nsym_top))))
+	}
+
 	switch n.kind {
 	case .Expr_Int, .Expr_Char:
 		cv, ok := checker.eval_const_int(p, lower.file_index, node)
@@ -2431,6 +2667,15 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 		}
 		return acc
 
+	case .Expr_Bake_Arguments:
+		bsym := f.node_symbols[node]
+		if bsym > 0 && bsym < p.symbol_count && p.symbols[bsym].kind == .Proc {
+			v := ir_value_new(lower.function, .Procedure_Address, .Integer_64, NO_BLOCK)
+			lower.function.operand_a[v] = bsym
+			return v
+		}
+		return lower_fail(lower)
+
 	case .Expr_Ident:
 		sym := f.node_symbols[node]
 		if sym >= checker.LOCAL_SYMBOL_BASE {
@@ -2519,6 +2764,37 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 			ubt := checker.type_unwrap_distinct(p, raw_bt)
 			bf_is_ptr := false
 			if p.types[ubt].kind == .Pointer {
+				bf_is_ptr = true
+				ubt = checker.type_unwrap_distinct(p, p.types[ubt].element_type)
+			}
+			if p.types[ubt].kind == .Bit_Field {
+				bt_kind, bkok := ir_type_from_checker(p, ubt)
+				if !bkok do return lower_fail(lower)
+				fid := f.node_symbols[node]
+				fld := &p.fields[fid]
+				raw_val := NO_VALUE
+				if bf_is_ptr {
+					ptr := lower_expr_scalar(lower, n.a)
+					if lower.failed do return NO_VALUE
+					raw_val = lower_load(lower, ptr, bt_kind, 0)
+				} else {
+					raw_val = lower_expr_scalar(lower, n.a)
+					if lower.failed do return NO_VALUE
+				}
+				return lower_bit_field_extract(lower, raw_val, bt_kind, fld.bit_offset, fld.bit_width, fld.type_id)
+			}
+		}
+		kind, kok := ir_type_from_checker(p, tid)
+		if !kok do return lower_fail(lower)
+		addr := lower_address(lower, node)
+		return lower_load(lower, addr, kind, 0)
+
+	case .Expr_Type_Assert:
+		if (n.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) == 0 do return lower_fail(lower)
+		if n.a != parser.NO_NODE && f.node_types[n.a] != checker.TYPE_INVALID {
+			ubt := checker.type_unwrap_distinct(p, f.node_types[n.a])
+			bf_is_ptr := false
+			if p.types[ubt].kind == .Pointer || p.types[ubt].kind == .Rel_Pointer {
 				bf_is_ptr = true
 				ubt = checker.type_unwrap_distinct(p, p.types[ubt].element_type)
 			}
@@ -2745,6 +3021,20 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 				}
 				return lower_try_remove_trivial_phi(lower, phi)
 			}
+			// Relative slice `== nil` / `!= nil`.
+			if (tk == .Equal_Equal || tk == .Bang_Equal) &&
+			   (p.types[checker.type_unwrap_distinct(p, ltid)].kind == .Rel_Slice || p.types[checker.type_unwrap_distinct(p, rtid)].kind == .Rel_Slice) {
+				snode := n.a if p.types[checker.type_unwrap_distinct(p, ltid)].kind == .Rel_Slice else n.b
+				sinfo := &p.types[checker.type_unwrap_distinct(p, f.node_types[snode])]
+				saddr := lower_address(lower, snode)
+				if lower.failed do return NO_VALUE
+				len_ir := Ir_Type.Unsigned_16 if sinfo.rel_base_size == 2 else Ir_Type.Unsigned_32
+				len_tid := checker.TYPE_U16 if sinfo.rel_base_size == 2 else checker.TYPE_U32
+				raw_len := lower_load(lower, saddr, len_ir, i64(sinfo.rel_base_size))
+				slen := lower_convert(lower, raw_len, len_tid, checker.TYPE_INT)
+				z64 := ir_constant_new(lower.function, .Integer_64, 0)
+				return lower_binary(lower, .Equal if tk == .Equal_Equal else .Not_Equal, .Unsigned_8, slen, z64)
+			}
 			// 128-bit integer comparisons (`u128` / `i128`).
 			if type_is_int128(p, ltid) || type_is_int128(p, rtid) {
 				cmp_t := ltid if type_is_int128(p, ltid) else rtid
@@ -2909,6 +3199,12 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 		return v
 
 	case .Expr_Ternary:
+		if (n.flags & parser.NODE_FLAG_WHEN) != 0 {
+			wv, wok := checker.eval_const_int(p, lower.file_index, n.a)
+			if !wok do return lower_fail(lower)
+			if wv != 0 do return lower_convert(lower, lower_expr_scalar(lower, n.b), f.node_types[n.b], tid)
+			return lower_convert(lower, lower_expr_scalar(lower, n.c), f.node_types[n.c], tid)
+		}
 		kind, kok := ir_type_from_checker(p, tid)
 		if !kok do return lower_fail(lower)
 		then_blk := lower_block_new(lower)

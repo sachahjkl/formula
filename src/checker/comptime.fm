@@ -289,10 +289,332 @@ ct_zero_value :: proc(ev: ^Ct_Eval, tid: Type_Id, file_index: File_Id, tok: u32)
 		ev.pool[first] = ct_zero_value(ev, p.fields[t.first_field].type_id, file_index, tok)
 		return Ct_Value{kind = .Aggregate, type_id = tid, first_elem = first, elem_count = 1, int_val = 1}
 	}
-	if t.kind == .Slice {
+	if t.kind == .Slice || t.kind == .Rel_Slice {
 		return Ct_Value{kind = .Aggregate, type_id = tid, first_elem = 0, elem_count = 0}
 	}
 	return Ct_Value{kind = .Int, type_id = tid, int_val = 0}
+}
+
+CT_POOL_BYTES_SLICE_TAG :: u64(1) << 61
+
+ct_type_is_byte_layout :: proc(p: ^Program, tid: Type_Id, depth: u32 = 0) -> bool {
+	if tid == TYPE_INVALID || depth > 16 do return false
+	ensure_type_layout(p, tid)
+	u := p.types[type_unwrap_distinct(p, tid)]
+	switch u.kind {
+	case .Int, .Float, .Bool, .Enum, .Bit_Set, .Bit_Field, .Rel_Pointer, .Rel_Slice:
+		return true
+	case .Array, .Simd:
+		return ct_type_is_byte_layout(p, u.element_type, depth + 1)
+	case .Struct:
+		for i in u32(0) ..< u.field_count {
+			if !ct_type_is_byte_layout(p, p.fields[u.first_field + i].type_id, depth + 1) do return false
+		}
+		return true
+	case:
+		return false
+	}
+}
+
+ct_pool_byte_read_u64 :: proc(ev: ^Ct_Eval, base: i64, sz: u32) -> u64 {
+	bits := u64(0)
+	for b in u32(0) ..< sz {
+		slot := base + i64(b)
+		if slot >= 0 && slot < i64(ev.pool_count) {
+			bits |= u64(u8(ev.pool[slot].int_val & 0xFF)) << (u64(b) * 8)
+		}
+	}
+	return bits
+}
+
+ct_pool_byte_write_u64 :: proc(ev: ^Ct_Eval, base: i64, sz: u32, bits: u64) {
+	for b in u32(0) ..< sz {
+		slot := base + i64(b)
+		if slot >= 0 && slot < i64(ev.pool_count) {
+			ev.pool[slot] = Ct_Value{kind = .Int, type_id = TYPE_U8, int_val = i64((bits >> (u64(b) * 8)) & 0xFF)}
+		}
+	}
+}
+
+ct_pool_byte_read_value :: proc(ev: ^Ct_Eval, pool_base: i64, tid: Type_Id, file_index: File_Id, tok: u32) -> Ct_Value {
+	p := ev.program
+	ensure_type_layout(p, tid)
+	ut := type_unwrap_distinct(p, tid)
+	t := p.types[ut]
+	if t.kind == .Rel_Pointer {
+		bs := t.rel_base_size
+		raw_bits := ct_pool_byte_read_u64(ev, pool_base, u32(bs))
+		off := i64(i16(u16(raw_bits))) if bs == 2 else i64(i32(u32(raw_bits)))
+		if off == 0 {
+			return Ct_Value{kind = .Int, type_id = TYPE_NIL, int_val = 0}
+		}
+		return Ct_Value{
+			kind       = .Pointer,
+			type_id    = type_pointer(p, t.element_type, false),
+			first_elem = 3,
+			int_val    = pool_base + off,
+		}
+	}
+	if t.kind == .Rel_Slice {
+		bs := t.rel_base_size
+		off_bits := ct_pool_byte_read_u64(ev, pool_base, u32(bs))
+		len_bits := ct_pool_byte_read_u64(ev, pool_base + i64(bs), u32(bs))
+		off := i64(i16(u16(off_bits))) if bs == 2 else i64(i32(u32(off_bits)))
+		slen := u32(u16(len_bits)) if bs == 2 else u32(len_bits)
+		slice_t := type_slice(p, t.element_type)
+		if slen == 0 {
+			return Ct_Value{kind = .Aggregate, type_id = slice_t, first_elem = 0, elem_count = 0}
+		}
+		return Ct_Value{
+			kind       = .Aggregate,
+			type_id    = slice_t,
+			first_elem = 0,
+			elem_count = slen,
+			int_val    = pool_base + off,
+			int_hi     = CT_POOL_BYTES_SLICE_TAG,
+		}
+	}
+	if t.kind == .Float {
+		bits := ct_pool_byte_read_u64(ev, pool_base, t.size)
+		fv := f64(transmute(f32)u32(bits)) if t.size == 4 else transmute(f64)bits
+		return Ct_Value{kind = .Float, type_id = tid, float_val = fv}
+	}
+	if t.kind == .Int || t.kind == .Bool || t.kind == .Enum || t.kind == .Bit_Set || t.kind == .Bit_Field {
+		if t.size == 16 {
+			lo := ct_pool_byte_read_u64(ev, pool_base, 8)
+			hi := ct_pool_byte_read_u64(ev, pool_base + 8, 8)
+			return Ct_Value{kind = .Int, type_id = tid, int_val = i64(lo), int_hi = hi}
+		}
+		bits := ct_pool_byte_read_u64(ev, pool_base, t.size)
+		return Ct_Value{kind = .Int, type_id = tid, int_val = ct_normalize_int(p, tid, i64(bits))}
+	}
+	if t.kind == .Array || t.kind == .Simd {
+		first := ct_pool_alloc(ev, t.array_length, file_index, tok)
+		if ev.had_error do return Ct_Value{}
+		ensure_type_layout(p, t.element_type)
+		esz := p.types[t.element_type].size
+		for i in u32(0) ..< t.array_length {
+			ev.pool[first + i] = ct_pool_byte_read_value(ev, pool_base + i64(i * esz), t.element_type, file_index, tok)
+		}
+		return Ct_Value{kind = .Aggregate, type_id = tid, first_elem = first, elem_count = t.array_length}
+	}
+	if t.kind == .Struct {
+		first := ct_pool_alloc(ev, t.field_count, file_index, tok)
+		if ev.had_error do return Ct_Value{}
+		for i in u32(0) ..< t.field_count {
+			fld := p.fields[t.first_field + i]
+			ev.pool[first + i] = ct_pool_byte_read_value(ev, pool_base + i64(fld.offset), fld.type_id, file_index, tok)
+		}
+		return Ct_Value{kind = .Aggregate, type_id = tid, first_elem = first, elem_count = t.field_count}
+	}
+	return ct_zero_value(ev, tid, file_index, tok)
+}
+
+ct_pool_byte_write_value :: proc(ev: ^Ct_Eval, pool_base: i64, tid: Type_Id, val: Ct_Value, file_index: File_Id, tok: u32) {
+	p := ev.program
+	ensure_type_layout(p, tid)
+	ut := type_unwrap_distinct(p, tid)
+	t := p.types[ut]
+	if t.kind == .Rel_Pointer {
+		bs := t.rel_base_size
+		off := i64(0)
+		if val.kind == .Pointer && (val.first_elem == 3 || (val.first_elem == 1 && val.int_val >= 0 && val.int_val < i64(ev.pool_count) && ev.pool[val.int_val].type_id == TYPE_U8)) {
+			off = val.int_val - pool_base
+		}
+		ct_pool_byte_write_u64(ev, pool_base, u32(bs), u64(off))
+		return
+	}
+	if t.kind == .Rel_Slice {
+		bs := t.rel_base_size
+		off := i64(0)
+		slen := u64(0)
+		if val.kind == .Aggregate && val.elem_count > 0 {
+			if val.int_hi == CT_POOL_BYTES_SLICE_TAG {
+				off = val.int_val - pool_base
+				slen = u64(val.elem_count)
+			} else if val.first_elem < ev.pool_count && ev.pool[val.first_elem].type_id == TYPE_U8 {
+				off = i64(val.first_elem) - pool_base
+				slen = u64(val.elem_count)
+			}
+		}
+		ct_pool_byte_write_u64(ev, pool_base, u32(bs), u64(off))
+		ct_pool_byte_write_u64(ev, pool_base + i64(bs), u32(bs), slen)
+		return
+	}
+	if t.kind == .Float {
+		fv := val.float_val if val.kind == .Float else f64(val.int_val)
+		bits := u64(transmute(u32)f32(fv)) if t.size == 4 else transmute(u64)fv
+		ct_pool_byte_write_u64(ev, pool_base, t.size, bits)
+		return
+	}
+	if t.kind == .Int || t.kind == .Bool || t.kind == .Enum || t.kind == .Bit_Set || t.kind == .Bit_Field {
+		if t.size == 16 {
+			ct_pool_byte_write_u64(ev, pool_base, 8, u64(val.int_val))
+			ct_pool_byte_write_u64(ev, pool_base + 8, 8, val.int_hi)
+		} else {
+			ct_pool_byte_write_u64(ev, pool_base, t.size, u64(val.int_val))
+		}
+		return
+	}
+	if (t.kind == .Array || t.kind == .Simd) && val.kind == .Aggregate {
+		ensure_type_layout(p, t.element_type)
+		esz := p.types[t.element_type].size
+		cnt := val.elem_count if val.elem_count < t.array_length else t.array_length
+		for i in u32(0) ..< cnt {
+			ct_pool_byte_write_value(ev, pool_base + i64(i * esz), t.element_type, ev.pool[val.first_elem + i], file_index, tok)
+		}
+		return
+	}
+	if t.kind == .Struct && val.kind == .Aggregate {
+		cnt := val.elem_count if val.elem_count < t.field_count else t.field_count
+		for i in u32(0) ..< cnt {
+			fld := p.fields[t.first_field + i]
+			ct_pool_byte_write_value(ev, pool_base + i64(fld.offset), fld.type_id, ev.pool[val.first_elem + i], file_index, tok)
+		}
+	}
+}
+
+ct_type_contains_rel :: proc(p: ^Program, tid: Type_Id, depth: u32 = 0) -> bool {
+	if tid == TYPE_INVALID || depth > 16 do return false
+	ensure_type_layout(p, tid)
+	u := p.types[type_unwrap_distinct(p, tid)]
+	if u.kind == .Rel_Pointer || u.kind == .Rel_Slice do return true
+	if u.kind == .Array {
+		return ct_type_contains_rel(p, u.element_type, depth + 1)
+	}
+	if u.kind == .Struct || u.kind == .Union || u.kind == .Tuple {
+		for i in u32(0) ..< u.field_count {
+			if ct_type_contains_rel(p, p.fields[u.first_field + i].type_id, depth + 1) do return true
+		}
+	}
+	return false
+}
+
+ct_byte_ptr_read_value :: proc(ev: ^Ct_Eval, buf: string, byte_off: i64, tid: Type_Id, file_index: File_Id, tok: u32) -> Ct_Value {
+	p := ev.program
+	raw := transmute([]u8)buf
+	ensure_type_layout(p, tid)
+	ut := type_unwrap_distinct(p, tid)
+	t := p.types[ut]
+	if t.kind == .Rel_Pointer {
+		off_tid := TYPE_I16 if t.rel_base_size == 2 else TYPE_I32
+		rv := ct_read_packed_scalar(p, raw, byte_off, off_tid)
+		if rv.int_val == 0 {
+			return Ct_Value{kind = .Int, type_id = TYPE_NIL, int_val = 0}
+		}
+		return Ct_Value{
+			kind       = .Pointer,
+			type_id    = type_pointer(p, t.element_type, false),
+			first_elem = 2,
+			str_val    = buf,
+			int_val    = byte_off + rv.int_val,
+			elem_count = u32(len(raw)),
+		}
+	}
+	if t.kind == .Rel_Slice {
+		bs := i64(t.rel_base_size)
+		off_tid := TYPE_I16 if t.rel_base_size == 2 else TYPE_I32
+		len_tid := TYPE_U16 if t.rel_base_size == 2 else TYPE_U32
+		rv_off := ct_read_packed_scalar(p, raw, byte_off, off_tid)
+		rv_len := ct_read_packed_scalar(p, raw, byte_off + bs, len_tid)
+		slen := u32(rv_len.int_val)
+		if slen == 0 || rv_off.int_val == 0 {
+			return Ct_Value{kind = .Aggregate, type_id = type_slice(p, t.element_type), first_elem = 0, elem_count = 0}
+		}
+		data_off := byte_off + rv_off.int_val
+		elem_t := t.element_type
+		if elem_t == TYPE_U8 {
+			end_b := data_off + i64(slen)
+			if data_off < 0 || end_b > i64(len(raw)) {
+				ct_fail(ev, file_index, tok, "relative slice out of bounds in #run")
+				return Ct_Value{}
+			}
+			return Ct_Value{kind = .Bytes, type_id = type_slice(p, TYPE_U8), str_val = buf[data_off:end_b]}
+		}
+		ensure_type_layout(p, elem_t)
+		esz := i64(p.types[type_unwrap_distinct(p, elem_t)].size)
+		if esz < 1 do esz = 1
+		first := ct_pool_alloc(ev, slen, file_index, tok)
+		if ev.had_error do return Ct_Value{}
+		for i in u32(0) ..< slen {
+			ev.pool[first + i] = ct_byte_ptr_read_value(ev, buf, data_off + i64(i) * esz, elem_t, file_index, tok)
+			if ev.had_error do return Ct_Value{}
+		}
+		return Ct_Value{
+			kind       = .Aggregate,
+			type_id    = type_slice(p, elem_t),
+			first_elem = first,
+			elem_count = slen,
+			str_val    = buf,
+			int_val    = data_off,
+		}
+	}
+	if t.kind == .Struct || t.kind == .Array || t.kind == .Tuple {
+		v := ct_zero_value(ev, tid, file_index, tok)
+		if ev.had_error do return Ct_Value{}
+		ct_bytes_to_value(ev, &v, raw, byte_off, file_index, tok)
+		return v
+	}
+	return ct_read_packed_scalar(p, raw, byte_off, tid)
+}
+
+ct_byte_ptr_write_value :: proc(ev: ^Ct_Eval, buf: string, byte_off: i64, tid: Type_Id, val: Ct_Value, file_index: File_Id, tok: u32) {
+	p := ev.program
+	raw := transmute([]u8)buf
+	ensure_type_layout(p, tid)
+	ut := type_unwrap_distinct(p, tid)
+	t := p.types[ut]
+	if t.kind == .Rel_Pointer {
+		off_tid := TYPE_I16 if t.rel_base_size == 2 else TYPE_I32
+		off := i64(0)
+		if val.kind == .Pointer && val.first_elem == 2 {
+			if raw_data(val.str_val) != raw_data(buf) {
+				ct_fail(ev, file_index, tok, "relative pointer target must be inside the same buffer in #run")
+				return
+			}
+			off = val.int_val - byte_off
+		}
+		ct_write_packed_scalar(p, raw, byte_off, off_tid, Ct_Value{kind = .Int, type_id = off_tid, int_val = off})
+		return
+	}
+	if t.kind == .Rel_Slice {
+		bs := i64(t.rel_base_size)
+		off_tid := TYPE_I16 if t.rel_base_size == 2 else TYPE_I32
+		len_tid := TYPE_U16 if t.rel_base_size == 2 else TYPE_U32
+		slen := i64(0)
+		data_off := i64(0)
+		has_data := false
+		if val.kind == .Bytes {
+			slen = i64(len(val.str_val))
+			if slen > 0 {
+				buf_base := uintptr(raw_data(buf))
+				val_base := uintptr(raw_data(val.str_val))
+				if val_base >= buf_base && val_base <= buf_base + uintptr(len(raw)) {
+					data_off = i64(val_base - buf_base)
+					has_data = true
+				}
+			}
+		} else if val.kind == .Aggregate {
+			slen = i64(val.elem_count)
+			if slen > 0 && len(val.str_val) > 0 && raw_data(val.str_val) == raw_data(buf) {
+				data_off = val.int_val
+				has_data = true
+			}
+		}
+		if slen == 0 || !has_data {
+			ct_write_packed_scalar(p, raw, byte_off, off_tid, Ct_Value{kind = .Int, type_id = off_tid, int_val = 0})
+			ct_write_packed_scalar(p, raw, byte_off + bs, len_tid, Ct_Value{kind = .Int, type_id = len_tid, int_val = 0})
+			return
+		}
+		ct_write_packed_scalar(p, raw, byte_off, off_tid, Ct_Value{kind = .Int, type_id = off_tid, int_val = data_off - byte_off})
+		ct_write_packed_scalar(p, raw, byte_off + bs, len_tid, Ct_Value{kind = .Int, type_id = len_tid, int_val = slen})
+		return
+	}
+	if t.kind == .Struct || t.kind == .Array || t.kind == .Tuple {
+		ct_value_to_bytes(ev, val, raw, byte_off)
+		return
+	}
+	ct_write_packed_scalar(p, raw, byte_off, tid, ct_coerce(ev, val, tid, file_index, tok))
 }
 
 // Evaluates an expression without deep-cloning aggregate lvalues, for read-only projections
@@ -314,8 +636,9 @@ ct_eval_borrow :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> Ct_Value
 // Deep-clones an aggregate `Ct_Value` inside `ev.pool` to preserve value semantics.
 ct_clone_value :: proc(ev: ^Ct_Eval, v: Ct_Value, file_index: File_Id, tok: u32) -> Ct_Value {
 	if v.kind != .Aggregate || v.elem_count == 0 do return v
+	if v.int_hi == CT_POOL_BYTES_SLICE_TAG do return v
 	// Slices share underlying storage by reference; arrays/structs/simd/tuples copy by value.
-	if v.type_id != TYPE_INVALID && ev.program.types[v.type_id].kind == .Slice {
+	if v.type_id != TYPE_INVALID && (ev.program.types[v.type_id].kind == .Slice || ev.program.types[v.type_id].kind == .Rel_Slice) {
 		return v
 	}
 	first := ct_pool_alloc(ev, v.elem_count, file_index, tok)
@@ -334,6 +657,18 @@ ct_coerce :: proc(ev: ^Ct_Eval, v: Ct_Value, dst_type: Type_Id, file_index: File
 	if dst_type == TYPE_INVALID || v.kind == .Invalid do return v
 	cur := type_unwrap_distinct(p, dst_type)
 	dt := p.types[cur]
+	if dt.kind == .Rel_Pointer {
+		if v.kind == .Pointer {
+			return Ct_Value{kind = .Pointer, type_id = dst_type, first_elem = v.first_elem, int_val = v.int_val, int_hi = v.int_hi, elem_count = v.elem_count, str_val = v.str_val}
+		}
+		return Ct_Value{kind = .Int, type_id = dst_type, int_val = 0}
+	}
+	if dt.kind == .Rel_Slice {
+		if v.kind == .Aggregate || v.kind == .Bytes {
+			return Ct_Value{kind = v.kind, type_id = dst_type, first_elem = v.first_elem, elem_count = v.elem_count, int_val = v.int_val, int_hi = v.int_hi, str_val = v.str_val}
+		}
+		return Ct_Value{kind = .Aggregate, type_id = dst_type, first_elem = 0, elem_count = 0}
+	}
 	if dt.kind == .Float {
 		fv := f64(0)
 		if v.kind == .Float {
@@ -907,6 +1242,48 @@ ct_resolve_lvalue_loc :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> (
 		slot := base_ptr.first_elem + u32(idx)
 		return &ev.pool[slot], 1, i64(slot), true
 	}
+	if n.kind == .Expr_Type_Assert && (n.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0 {
+		base_ptr: ^Ct_Value
+		at := f.node_types[n.a]
+		if at != TYPE_INVALID && (p.types[type_unwrap_distinct(p, at)].kind == .Pointer || p.types[type_unwrap_distinct(p, at)].kind == .Rel_Pointer) {
+			pv := ct_eval_expr(ev, file_index, n.a, TYPE_INVALID)
+			if ev.had_error do return nil, 0, 0, false
+			if pv.kind != .Pointer {
+				ct_fail(ev, file_index, n.token, "cannot dereference nil pointer in #run")
+				return nil, 0, 0, false
+			}
+			if pv.first_elem == 0 {
+				if pv.int_val < 0 || pv.int_val >= i64(ev.local_count) {
+					ct_fail(ev, file_index, n.token, "dangling local pointer in #run")
+					return nil, 0, 0, false
+				}
+				base_ptr = &ev.locals[pv.int_val].value
+			} else {
+				if pv.int_val < 0 || pv.int_val >= i64(ev.pool_count) {
+					ct_fail(ev, file_index, n.token, "dangling pool pointer in #run")
+					return nil, 0, 0, false
+				}
+				base_ptr = &ev.pool[pv.int_val]
+			}
+		} else {
+			bp, _, _, bok := ct_resolve_lvalue_loc(ev, file_index, n.a)
+			if !bok do return nil, 0, 0, false
+			base_ptr = bp
+		}
+		if base_ptr.kind != .Aggregate || base_ptr.type_id == TYPE_INVALID {
+			ct_fail(ev, file_index, n.token, "invalid struct field lvalue in #run")
+			return nil, 0, 0, false
+		}
+		st_tid := type_unwrap_distinct(p, base_ptr.type_id)
+		fid := f.node_symbols[node]
+		rel := fid - p.types[st_tid].first_field
+		if rel >= base_ptr.elem_count {
+			ct_fail(ev, file_index, n.token, "struct field out of bounds in #run")
+			return nil, 0, 0, false
+		}
+		slot := base_ptr.first_elem + rel
+		return &ev.pool[slot], 1, i64(slot), true
+	}
 	if n.kind == .Expr_Maybe_Unwrap || n.kind == .Expr_Type_Assert {
 		base_ptr: ^Ct_Value
 		at := f.node_types[n.a]
@@ -1196,11 +1573,17 @@ ct_eval_bit_field_assign :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, t
 		bf_base = bp
 	}
 	bt := p.types[bf_ubt]
-	member := node_tok_text(p, file_index, lhs_node.token)
-	fid, ffound := lookup_bit_field_member(p, bf_ubt, member)
-	if !ffound {
-		ct_fail(ev, file_index, lhs_node.token, "unknown bit_field member in #run")
-		return
+	fid := u32(0)
+	if lhs_node.kind == .Expr_Type_Assert && (lhs_node.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0 {
+		fid = f.node_symbols[n.a]
+	} else {
+		member := node_tok_text(p, file_index, lhs_node.token)
+		f_id, ffound := lookup_bit_field_member(p, bf_ubt, member)
+		if !ffound {
+			ct_fail(ev, file_index, lhs_node.token, "unknown bit_field member in #run")
+			return
+		}
+		fid = f_id
 	}
 	fld := p.fields[fid]
 	rv := ct_eval_expr(ev, file_index, n.b, fld.type_id)
@@ -2009,6 +2392,14 @@ ct_call_proc_with_type :: proc(ev: ^Ct_Eval, sym_id: u32, proc_type_id: Type_Id,
 	}
 
 	saved_poly_count := p.poly_binding_count
+	if sym.nested_scope != nil {
+		for pb in sym.nested_scope.poly_bindings {
+			if int(p.poly_binding_count) < len(p.poly_bindings) {
+				p.poly_bindings[p.poly_binding_count] = pb
+				p.poly_binding_count += 1
+			}
+		}
+	}
 	ct_eval_stmt(ev, sym.file_index, decl.c, proc_type_id)
 	if !ev.had_error {
 		ct_run_defers_down_to(ev, 0, true)
@@ -2055,8 +2446,23 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 	n := f.ast.nodes[node]
 	if !ct_step(ev, file_index, n.token) do return Ct_Value{}
 
+	nsym_top := f.node_symbols[node]
+	if node_sym_is_ct(nsym_top) && n.kind != .Expr_Run {
+		return ct_clone_value(ev, p.ct_values[nsym_top - CT_SYMBOL_BASE], file_index, n.token)
+	}
+	if node_sym_is_type(nsym_top) && f.node_types[node] == TYPE_TYPEID && n.kind != .Expr_Call {
+		return Ct_Value{kind = .Int, type_id = TYPE_TYPEID, int_val = i64(u32(node_sym_type_id(nsym_top)))}
+	}
+
 	if n.kind == .Expr_Run {
 		return ct_eval_expr(ev, file_index, n.a, expected)
+	}
+	if n.kind == .Expr_Bake_Arguments {
+		bsym := f.node_symbols[node]
+		if bsym > 0 && bsym < p.symbol_count {
+			return Ct_Value{kind = .Int, type_id = p.symbols[bsym].type_id, int_val = i64(bsym)}
+		}
+		return Ct_Value{}
 	}
 	if n.kind == .Expr_Code {
 		src := parser.code_node_source(f.ast, node)
@@ -2117,6 +2523,10 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 		if pv.first_elem == 2 {
 			elem_t := p.types[pv.type_id].element_type
 			return ct_read_packed_scalar(p, transmute([]u8)pv.str_val, pv.int_val, elem_t)
+		}
+		if pv.first_elem == 3 {
+			elem_t := p.types[type_unwrap_distinct(p, pv.type_id)].element_type
+			return ct_pool_byte_read_value(ev, pv.int_val, elem_t, file_index, n.token)
 		}
 		if pv.int_val < 0 || pv.int_val >= i64(ev.pool_count) {
 			ct_fail(ev, file_index, n.token, "dangling pool pointer in #run")
@@ -2252,6 +2662,45 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 		matched := ct_match_pattern(ev, file_index, n.b, sv, -1, sv.type_id, false)
 		return Ct_Value{kind = .Int, type_id = TYPE_BOOL, int_val = 1 if matched else 0}
 	}
+	if n.kind == .Expr_Type_Assert && (n.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0 {
+		fid := f.node_symbols[node]
+		fld := p.fields[fid]
+		bv := ct_eval_borrow(ev, file_index, n.a)
+		if ev.had_error do return Ct_Value{}
+		if bv.kind == .Pointer {
+			if bv.first_elem == 2 {
+				return ct_byte_ptr_read_value(ev, bv.str_val, bv.int_val + i64(fld.offset), fld.type_id, file_index, n.token)
+			}
+			if bv.first_elem == 3 {
+				return ct_pool_byte_read_value(ev, bv.int_val + i64(fld.offset), fld.type_id, file_index, n.token)
+			}
+			if bv.first_elem == 0 {
+				if bv.int_val < 0 || bv.int_val >= i64(ev.local_count) {
+					ct_fail(ev, file_index, n.token, "dangling local pointer in #run")
+					return Ct_Value{}
+				}
+				bv = ev.locals[bv.int_val].value
+			} else {
+				if bv.int_val < 0 || bv.int_val >= i64(ev.pool_count) {
+					ct_fail(ev, file_index, n.token, "dangling pool pointer in #run")
+					return Ct_Value{}
+				}
+				bv = ev.pool[bv.int_val]
+			}
+		}
+		if bv.type_id != TYPE_INVALID && p.types[type_unwrap_distinct(p, bv.type_id)].kind == .Bit_Field {
+			return ct_eval_bit_field_selector(ev, file_index, n.token, bv, fld.name)
+		}
+		if bv.kind == .Aggregate && bv.type_id != TYPE_INVALID {
+			st_tid := type_unwrap_distinct(p, bv.type_id)
+			rel := fid - p.types[st_tid].first_field
+			if rel < bv.elem_count {
+				return ct_clone_value(ev, ev.pool[bv.first_elem + rel], file_index, n.token)
+			}
+		}
+		ct_fail(ev, file_index, n.token, "invalid field access in #run")
+		return Ct_Value{}
+	}
 	if n.kind == .Expr_Type_Assert || n.kind == .Expr_Maybe_Unwrap {
 		uv := ct_eval_expr(ev, file_index, n.a, TYPE_INVALID)
 		if ev.had_error do return Ct_Value{}
@@ -2276,7 +2725,7 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 		if uv.kind == .Aggregate && uv.elem_count > 0 do return ct_clone_value(ev, ev.pool[uv.first_elem], file_index, n.token)
 		return ct_zero_value(ev, target_t, file_index, n.token)
 	}
-	if n.kind == .Type_Pointer || n.kind == .Type_Slice || n.kind == .Type_Array || n.kind == .Type_Simd || n.kind == .Type_Bit_Set || n.kind == .Type_Bit_Field || n.kind == .Type_Proc || n.kind == .Type_Struct || n.kind == .Type_Union || n.kind == .Type_Named || n.kind == .Type_Of {
+	if n.kind == .Type_Pointer || n.kind == .Type_Rel_Pointer || n.kind == .Type_Slice || n.kind == .Type_Rel_Slice || n.kind == .Type_Array || n.kind == .Type_Simd || n.kind == .Type_Bit_Set || n.kind == .Type_Bit_Field || n.kind == .Type_Proc || n.kind == .Type_Struct || n.kind == .Type_Union || n.kind == .Type_Named || n.kind == .Type_Of {
 		nsym := f.node_symbols[node]
 		if node_sym_is_type(nsym) {
 			return Ct_Value{kind = .Int, type_id = TYPE_TYPEID, int_val = i64(node_sym_type_id(nsym))}
@@ -2444,6 +2893,30 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 		bv := ct_eval_borrow(ev, file_index, n.a)
 		if ev.had_error do return Ct_Value{}
 		if bv.kind == .Pointer {
+			if bv.first_elem == 2 {
+				pt := p.types[type_unwrap_distinct(p, bv.type_id)]
+				st_tid := type_unwrap_distinct(p, pt.element_type)
+				ensure_type_layout(p, st_tid)
+				if p.types[st_tid].kind == .Struct {
+					fid, found := lookup_struct_field(p, st_tid, member)
+					if found {
+						fld := p.fields[fid]
+						return ct_byte_ptr_read_value(ev, bv.str_val, bv.int_val + i64(fld.offset), fld.type_id, file_index, n.token)
+					}
+				}
+			}
+			if bv.first_elem == 3 {
+				pt := p.types[type_unwrap_distinct(p, bv.type_id)]
+				st_tid := type_unwrap_distinct(p, pt.element_type)
+				ensure_type_layout(p, st_tid)
+				if p.types[st_tid].kind == .Struct {
+					fid, found := lookup_struct_field(p, st_tid, member)
+					if found {
+						fld := p.fields[fid]
+						return ct_pool_byte_read_value(ev, bv.int_val + i64(fld.offset), fld.type_id, file_index, n.token)
+					}
+				}
+			}
 			if bv.first_elem == 0 {
 				if bv.int_val < 0 || bv.int_val >= i64(ev.local_count) {
 					ct_fail(ev, file_index, n.token, "dangling local pointer in #run")
@@ -2555,6 +3028,21 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 					return Ct_Value{}
 				}
 				return ct_read_packed_scalar(p, raw, boff, elem_t)
+			} else if bv.first_elem == 3 {
+				pt := p.types[type_unwrap_distinct(p, bv.type_id)]
+				elem_t := pt.element_type
+				if !pt.is_multi && p.types[type_unwrap_distinct(p, elem_t)].kind == .Array {
+					at := p.types[type_unwrap_distinct(p, elem_t)]
+					if idx < 0 || idx >= i64(at.array_length) {
+						ct_fail(ev, file_index, n.token, "index out of bounds in #run")
+						return Ct_Value{}
+					}
+					elem_t = at.element_type
+				}
+				ensure_type_layout(p, elem_t)
+				esz := p.types[elem_t].size
+				if esz < 1 do esz = 1
+				return ct_pool_byte_read_value(ev, bv.int_val + idx * i64(esz), elem_t, file_index, n.token)
 			} else {
 				if bv.int_val < 0 || bv.int_val >= i64(ev.pool_count) {
 					ct_fail(ev, file_index, n.token, "dangling pool pointer in #run")
@@ -2582,6 +3070,17 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 			return Ct_Value{kind = .Int, type_id = TYPE_U8, int_val = i64(bytes[idx])}
 		}
 		if bv.kind == .Aggregate {
+			if bv.int_hi == CT_POOL_BYTES_SLICE_TAG {
+				if idx < 0 || idx >= i64(bv.elem_count) {
+					ct_fail(ev, file_index, n.token, "index out of bounds in #run")
+					return Ct_Value{}
+				}
+				elem_t := p.types[type_unwrap_distinct(p, bv.type_id)].element_type
+				ensure_type_layout(p, elem_t)
+				esz := p.types[elem_t].size
+				if esz < 1 do esz = 1
+				return ct_pool_byte_read_value(ev, bv.int_val + idx * i64(esz), elem_t, file_index, n.token)
+			}
 			if bv.type_id != TYPE_INVALID {
 				bt := p.types[type_unwrap_distinct(p, bv.type_id)]
 				if bt.kind == .Array && bt.index_enum != 0 {
@@ -2607,7 +3106,7 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 			lp, _, _, lok := ct_resolve_lvalue_loc(ev, file_index, n.a)
 			if lok && !ev.had_error {
 				bv = lp^
-				if bv.kind == .Pointer {
+				if bv.kind == .Pointer && bv.first_elem != 3 {
 					pt := p.types[bv.type_id]
 					if pt.kind == .Pointer && !pt.is_multi && p.types[type_unwrap_distinct(p, pt.element_type)].kind == .Array {
 						if bv.first_elem == 0 && bv.int_val >= 0 && bv.int_val < i64(ev.local_count) {
@@ -2659,11 +3158,54 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 				return Ct_Value{}
 			}
 			elem_t := p.types[bv.type_id].element_type
+			if bv.int_hi == CT_POOL_BYTES_SLICE_TAG {
+				ensure_type_layout(p, elem_t)
+				esz := p.types[elem_t].size
+				if esz < 1 do esz = 1
+				return Ct_Value{
+					kind       = .Aggregate,
+					type_id    = type_slice(p, elem_t),
+					first_elem = 0,
+					elem_count = u32(hi - lo),
+					int_val    = bv.int_val + lo * i64(esz),
+					int_hi     = CT_POOL_BYTES_SLICE_TAG,
+				}
+			}
 			return Ct_Value{
 				kind       = .Aggregate,
 				type_id    = type_slice(p, elem_t),
 				first_elem = bv.first_elem + u32(lo),
 				elem_count = u32(hi - lo),
+			}
+		}
+		if bv.kind == .Pointer && bv.first_elem == 3 {
+			pt := p.types[type_unwrap_distinct(p, bv.type_id)]
+			elem_t := pt.element_type
+			hi := i64(0)
+			if !pt.is_multi && p.types[type_unwrap_distinct(p, elem_t)].kind == .Array {
+				at := p.types[type_unwrap_distinct(p, elem_t)]
+				hi = i64(at.array_length)
+				elem_t = at.element_type
+			}
+			if n.c != parser.NO_NODE {
+				hiv := ct_eval_expr(ev, file_index, n.c, TYPE_INT)
+				if ev.had_error do return Ct_Value{}
+				hi = hiv.int_val
+			}
+			ensure_type_layout(p, elem_t)
+			esz := p.types[elem_t].size
+			if esz < 1 do esz = 1
+			if lo < 0 || hi < lo {
+				ct_fail(ev, file_index, n.token, "slice bounds out of range in #run")
+				return Ct_Value{}
+			}
+			return Ct_Value{
+				kind       = .Aggregate,
+				type_id    = type_slice(p, elem_t),
+				first_elem = 0,
+				elem_count = u32(hi - lo),
+				int_val    = bv.int_val + lo * i64(esz),
+				int_hi     = CT_POOL_BYTES_SLICE_TAG,
 			}
 		}
 		if bv.kind == .Pointer && bv.first_elem == 2 {
@@ -2712,7 +3254,7 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 					ev.pool[first + i] = ct_zero_value(ev, elem_t, file_index, n.token)
 				}
 			}
-			return Ct_Value{kind = .Aggregate, type_id = type_slice(p, elem_t), first_elem = first, elem_count = count}
+			return Ct_Value{kind = .Aggregate, type_id = type_slice(p, elem_t), first_elem = first, elem_count = count, str_val = bv.str_val, int_val = bv.int_val + lo * i64(esz)}
 		}
 		if bv.kind == .Pointer && bv.first_elem == 0 {
 			pt := p.types[bv.type_id]
@@ -2834,7 +3376,7 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 						ev.pool[first + i] = ct_zero_value(ev, elem_t, file_index, n.token)
 					}
 				}
-				return Ct_Value{kind = .Aggregate, type_id = type_slice(p, elem_t), first_elem = first, elem_count = count}
+				return Ct_Value{kind = .Aggregate, type_id = type_slice(p, elem_t), first_elem = first, elem_count = count, str_val = bv.str_val, int_val = bv.int_val + lo * i64(esz)}
 			}
 			return Ct_Value{kind = .Aggregate, type_id = type_slice(p, elem_t), first_elem = u32(bv.int_val + lo), elem_count = count}
 		}
@@ -2890,6 +3432,27 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 					ev.pool[first + 1] = Ct_Value{kind = .Int, type_id = TYPE_BOOL, int_val = 0}
 				}
 				return Ct_Value{kind = .Aggregate, type_id = tup, first_elem = first, elem_count = 2}
+			}
+			if inner_n.kind == .Expr_Selector && inner_n.a != parser.NO_NODE {
+				bval := ct_eval_borrow(ev, file_index, inner_n.a)
+				if !ev.had_error && bval.kind == .Pointer && bval.first_elem == 2 {
+					st_tid := type_unwrap_distinct(p, p.types[type_unwrap_distinct(p, bval.type_id)].element_type)
+					ensure_type_layout(p, st_tid)
+					if p.types[st_tid].kind == .Struct {
+						fid, found := lookup_struct_field(p, st_tid, node_tok_text(p, file_index, inner_n.token))
+						if found {
+							fld := p.fields[fid]
+							return Ct_Value{
+								kind       = .Pointer,
+								type_id    = type_pointer(p, fld.type_id, false),
+								first_elem = 2,
+								str_val    = bval.str_val,
+								int_val    = bval.int_val + i64(fld.offset),
+								elem_count = bval.elem_count,
+							}
+						}
+					}
+				}
 			}
 			if inner_n.kind == .Expr_Index {
 				bval := ct_eval_borrow(ev, file_index, inner_n.a)
@@ -3064,13 +3627,16 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 			// Single-element cast `(^Struct)(raw_data(bytes))` from arena u8 pool: allocate one zero-initialized aggregate slot.
 			// Keep byte-buffer pointers intact for scalar / SIMD unaligned loads & stores (`(^u64)(&buf[i])`).
 			ek := p.types[type_unwrap_distinct(p, dt.element_type)].kind
+			if !dt.is_multi && vv.first_elem == 1 && vv.int_val >= 0 && vv.int_val < i64(ev.pool_count) && ev.pool[vv.int_val].type_id == TYPE_U8 && dt.element_type != TYPE_U8 && ct_type_is_byte_layout(p, dt.element_type) {
+				return Ct_Value{kind = .Pointer, type_id = target_t, first_elem = 3, int_val = vv.int_val}
+			}
 			if !dt.is_multi && (ek == .Struct || ek == .Array || ek == .Union) && vv.first_elem == 1 && vv.int_val >= 0 && vv.int_val < i64(ev.pool_count) && ev.pool[vv.int_val].type_id == TYPE_U8 {
 				slot := ct_pool_alloc(ev, 1, file_index, n.token)
 				if ev.had_error do return Ct_Value{}
 				ev.pool[slot] = ct_zero_value(ev, dt.element_type, file_index, n.token)
 				return Ct_Value{kind = .Pointer, type_id = target_t, first_elem = 1, int_val = i64(slot), elem_count = 1}
 			}
-			if !dt.is_multi && (ek == .Struct || ek == .Array || ek == .Union) && vv.first_elem == 2 {
+			if !dt.is_multi && (ek == .Struct || ek == .Array || ek == .Union) && vv.first_elem == 2 && !ct_type_contains_rel(p, dt.element_type) {
 				slot := ct_pool_alloc(ev, 1, file_index, n.token)
 				if ev.had_error do return Ct_Value{}
 				ev.pool[slot] = ct_zero_value(ev, dt.element_type, file_index, n.token)
@@ -4044,6 +4610,18 @@ ct_eval_call_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected
 			}
 			sym := lookup_module_symbol_in_file(p, f.module_index, file_index, cname)
 			if sym == 0 {
+				resolved_baked := f.node_symbols[node]
+				if resolved_baked > 0 && resolved_baked < p.symbol_count && p.symbols[resolved_baked].kind == .Proc && !p.symbols[resolved_baked].is_polymorphic {
+					return ct_eval_proc_call(ev, file_index, resolved_baked, n.b, n.token)
+				}
+			}
+			if sym != 0 && p.symbols[sym].kind == .Proc && ct_proc_uses_checked_inst(p, sym) {
+				resolved_call_sym := f.node_symbols[node]
+				if resolved_call_sym > 0 && resolved_call_sym < p.symbol_count && resolved_call_sym != sym && p.symbols[resolved_call_sym].kind == .Proc && !p.symbols[resolved_call_sym].is_polymorphic {
+					return ct_eval_proc_call(ev, file_index, resolved_call_sym, n.b, n.token)
+				}
+			}
+			if sym == 0 {
 				ct_fail(ev, file_index, callee.token, "undeclared procedure in #run")
 				return Ct_Value{}
 			}
@@ -4103,6 +4681,12 @@ ct_eval_call_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected
 							return ct_coerce(ev, av, tid, file_index, n.token)
 						}
 						if sym != 0 && p.symbols[sym].kind == .Proc {
+							if ct_proc_uses_checked_inst(p, sym) {
+								resolved_msym := f.node_symbols[node]
+								if resolved_msym > 0 && resolved_msym < p.symbol_count && resolved_msym != sym && p.symbols[resolved_msym].kind == .Proc && !p.symbols[resolved_msym].is_polymorphic {
+									return ct_eval_proc_call(ev, file_index, resolved_msym, n.b, n.token)
+								}
+							}
 							if p.symbols[sym].is_expand {
 								tmp_bc := Body_Checker{
 									program      = p,
@@ -5332,6 +5916,30 @@ ct_eval_poly_proc_call :: proc(ev: ^Ct_Eval, file_index: File_Id, sym_id: u32, a
 	return res
 }
 
+ct_ast_has_comptime_for :: proc(f: ^Source_File, node: u32) -> bool {
+	cur := node
+	for cur != parser.NO_NODE {
+		n := f.ast.nodes[cur]
+		if n.kind == .Stmt_Comptime_For do return true
+		mask := ast_node_child_mask(n.kind)
+		if (mask & AST_CHILD_A) != 0 && n.a != parser.NO_NODE && ct_ast_has_comptime_for(f, n.a) do return true
+		if (mask & AST_CHILD_B) != 0 && n.b != parser.NO_NODE && ct_ast_has_comptime_for(f, n.b) do return true
+		if (mask & AST_CHILD_C) != 0 && n.c != parser.NO_NODE && ct_ast_has_comptime_for(f, n.c) do return true
+		if (mask & AST_CHILD_D) != 0 && n.d != parser.NO_NODE && ct_ast_has_comptime_for(f, n.d) do return true
+		cur = n.next
+	}
+	return false
+}
+
+ct_proc_uses_checked_inst :: proc(p: ^Program, sym_id: u32) -> bool {
+	sym := &p.symbols[sym_id]
+	if !sym.is_polymorphic do return false
+	sf := &p.files[sym.file_index]
+	decl := sf.ast.nodes[sym.decl_node]
+	if decl.modify_block != parser.NO_NODE do return true
+	return ct_ast_has_comptime_for(sf, decl.c)
+}
+
 ct_eval_proc_call :: proc(ev: ^Ct_Eval, file_index: File_Id, sym_id: u32, arg_list: u32, call_tok: u32) -> Ct_Value {
 	p := ev.program
 	f := &p.files[file_index]
@@ -6063,6 +6671,34 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 		}
 		if lhs_node.kind == .Expr_Index {
 			bval := ct_eval_borrow(ev, file_index, lhs_node.a)
+			if !ev.had_error && ((bval.kind == .Pointer && bval.first_elem == 3) || (bval.kind == .Aggregate && bval.int_hi == CT_POOL_BYTES_SLICE_TAG)) {
+				iv := ct_eval_expr(ev, file_index, lhs_node.b, TYPE_INT)
+				if ev.had_error || ev.flow != .Normal do return
+				elem_t := TYPE_U8
+				if bval.kind == .Pointer {
+					pt := p.types[type_unwrap_distinct(p, bval.type_id)]
+					elem_t = pt.element_type
+					if !pt.is_multi && p.types[type_unwrap_distinct(p, elem_t)].kind == .Array {
+						elem_t = p.types[type_unwrap_distinct(p, elem_t)].element_type
+					}
+				} else {
+					elem_t = p.types[type_unwrap_distinct(p, bval.type_id)].element_type
+				}
+				ensure_type_layout(p, elem_t)
+				esz := p.types[elem_t].size
+				if esz < 1 do esz = 1
+				boff := bval.int_val + iv.int_val * i64(esz)
+				rv := ct_eval_expr(ev, file_index, n.b, elem_t)
+				if ev.had_error || ev.flow != .Normal do return
+				if tk == .Assign {
+					ct_pool_byte_write_value(ev, boff, elem_t, ct_coerce(ev, rv, elem_t, file_index, n.token), file_index, n.token)
+				} else {
+					cur := ct_pool_byte_read_value(ev, boff, elem_t, file_index, n.token)
+					res := ct_apply_scalar_binary(ev, file_index, n.token, tk, cur, rv)
+					ct_pool_byte_write_value(ev, boff, elem_t, ct_coerce(ev, res, elem_t, file_index, n.token), file_index, n.token)
+				}
+				return
+			}
 			if !ev.had_error && (bval.kind == .Bytes || (bval.kind == .Pointer && bval.first_elem == 2)) {
 				iv := ct_eval_expr(ev, file_index, lhs_node.b, TYPE_INT)
 				if ev.had_error || ev.flow != .Normal do return
@@ -6099,6 +6735,19 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 		}
 		if lhs_node.kind == .Expr_Deref {
 			pv := ct_eval_expr(ev, file_index, lhs_node.a, TYPE_INVALID)
+			if !ev.had_error && pv.kind == .Pointer && pv.first_elem == 3 {
+				elem_t := p.types[type_unwrap_distinct(p, pv.type_id)].element_type
+				rv := ct_eval_expr(ev, file_index, n.b, elem_t)
+				if ev.had_error || ev.flow != .Normal do return
+				if tk == .Assign {
+					ct_pool_byte_write_value(ev, pv.int_val, elem_t, ct_coerce(ev, rv, elem_t, file_index, n.token), file_index, n.token)
+				} else {
+					cur := ct_pool_byte_read_value(ev, pv.int_val, elem_t, file_index, n.token)
+					res := ct_apply_scalar_binary(ev, file_index, n.token, tk, cur, rv)
+					ct_pool_byte_write_value(ev, pv.int_val, elem_t, ct_coerce(ev, res, elem_t, file_index, n.token), file_index, n.token)
+				}
+				return
+			}
 			if !ev.had_error && pv.kind == .Pointer && pv.first_elem == 2 {
 				elem_t := p.types[pv.type_id].element_type
 				raw := transmute([]u8)pv.str_val
@@ -6122,14 +6771,72 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 				return
 			}
 		}
-		if lhs_node.kind == .Expr_Selector && lhs_node.a != parser.NO_NODE {
+		if (lhs_node.kind == .Expr_Selector || (lhs_node.kind == .Expr_Type_Assert && (lhs_node.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0)) && lhs_node.a != parser.NO_NODE {
+			// Struct field write through a byte-buffer or pool-byte pointer (e.g. `node := (^Rel_Node)(&buf[0]); node.next = ...`).
+			sel_base_v := ct_eval_borrow(ev, file_index, lhs_node.a)
+			if !ev.had_error && sel_base_v.kind == .Pointer && sel_base_v.first_elem == 3 {
+				st_tid := type_unwrap_distinct(p, p.types[type_unwrap_distinct(p, sel_base_v.type_id)].element_type)
+				ensure_type_layout(p, st_tid)
+				if p.types[st_tid].kind == .Struct {
+					fid := u32(0)
+					found := false
+					if lhs_node.kind == .Expr_Type_Assert {
+						fid = f.node_symbols[n.a]
+						found = true
+					} else {
+						fid, found = lookup_struct_field(p, st_tid, node_tok_text(p, file_index, lhs_node.token))
+					}
+					if found {
+						fld := p.fields[fid]
+						foff := sel_base_v.int_val + i64(fld.offset)
+						rv := ct_eval_expr(ev, file_index, n.b, fld.type_id)
+						if ev.had_error || ev.flow != .Normal do return
+						if tk == .Assign {
+							ct_pool_byte_write_value(ev, foff, fld.type_id, rv, file_index, n.token)
+						} else {
+							cur := ct_pool_byte_read_value(ev, foff, fld.type_id, file_index, n.token)
+							res := ct_apply_scalar_binary(ev, file_index, n.token, tk, cur, rv)
+							ct_pool_byte_write_value(ev, foff, fld.type_id, res, file_index, n.token)
+						}
+						return
+					}
+				}
+			}
+			if !ev.had_error && sel_base_v.kind == .Pointer && sel_base_v.first_elem == 2 {
+				st_tid := type_unwrap_distinct(p, p.types[type_unwrap_distinct(p, sel_base_v.type_id)].element_type)
+				ensure_type_layout(p, st_tid)
+				if p.types[st_tid].kind == .Struct {
+					fid := u32(0)
+					found := false
+					if lhs_node.kind == .Expr_Type_Assert {
+						fid = f.node_symbols[n.a]
+						found = true
+					} else {
+						fid, found = lookup_struct_field(p, st_tid, node_tok_text(p, file_index, lhs_node.token))
+					}
+					if found {
+						fld := p.fields[fid]
+						foff := sel_base_v.int_val + i64(fld.offset)
+						rv := ct_eval_expr(ev, file_index, n.b, fld.type_id)
+						if ev.had_error || ev.flow != .Normal do return
+						if tk == .Assign {
+							ct_byte_ptr_write_value(ev, sel_base_v.str_val, foff, fld.type_id, rv, file_index, n.token)
+						} else {
+							cur := ct_byte_ptr_read_value(ev, sel_base_v.str_val, foff, fld.type_id, file_index, n.token)
+							res := ct_apply_scalar_binary(ev, file_index, n.token, tk, cur, rv)
+							ct_byte_ptr_write_value(ev, sel_base_v.str_val, foff, fld.type_id, res, file_index, n.token)
+						}
+						return
+					}
+				}
+			}
 			// Check if assigning to a `bit_field` member (`bf.field = v`, `ptr.field = v`, `bf.field += v`).
 			bf_base_tid := f.node_types[lhs_node.a]
 			bf_is_ptr := false
 			bf_ubt := TYPE_INVALID
 			if bf_base_tid != TYPE_INVALID {
 				bf_ubt = type_unwrap_distinct(p, bf_base_tid)
-				if p.types[bf_ubt].kind == .Pointer {
+				if p.types[bf_ubt].kind == .Pointer || p.types[bf_ubt].kind == .Rel_Pointer {
 					bf_is_ptr = true
 					bf_ubt = type_unwrap_distinct(p, p.types[bf_ubt].element_type)
 				}
@@ -6226,6 +6933,29 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 		return
 	}
 	if n.kind == .Stmt_Return {
+		if proc_type == TYPE_INVALID {
+			// `#modify` block return: `return bool` or `return bool, string`.
+			if n.a != parser.NO_NODE {
+				second := f.ast.nodes[n.a].next
+				if second == parser.NO_NODE {
+					rv := ct_eval_expr(ev, file_index, n.a, TYPE_BOOL)
+					if ev.had_error || ev.flow != .Normal do return
+					ev.return_val = ct_coerce(ev, rv, TYPE_BOOL, file_index, n.token)
+				} else {
+					first := ct_pool_alloc(ev, 2, file_index, n.token)
+					if ev.had_error do return
+					rv0 := ct_eval_expr(ev, file_index, n.a, TYPE_BOOL)
+					if ev.had_error || ev.flow != .Normal do return
+					rv1 := ct_eval_expr(ev, file_index, second, TYPE_STRING)
+					if ev.had_error || ev.flow != .Normal do return
+					ev.pool[first] = ct_coerce(ev, rv0, TYPE_BOOL, file_index, n.token)
+					ev.pool[first + 1] = ct_coerce(ev, rv1, TYPE_STRING, file_index, n.token)
+					ev.return_val = Ct_Value{kind = .Aggregate, type_id = TYPE_INVALID, first_elem = first, elem_count = 2}
+				}
+			}
+			ev.flow = .Return
+			return
+		}
 		pt := p.types[proc_type]
 		if pt.return_count == 1 {
 			if n.a != parser.NO_NODE {
@@ -6591,6 +7321,13 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 			ilid_p1 := (vlid_p1 + 1) if vlid_p1 > 0 else u32(0)
 			if iter.kind == .Bytes {
 				ct_add_local_id(ev, val_name, Ct_Value{kind = .Int, type_id = TYPE_U8, int_val = i64(str_bytes[i])}, vlid_p1, file_index, n.token)
+			} else if iter.kind == .Aggregate && iter.int_hi == CT_POOL_BYTES_SLICE_TAG {
+				elem_t := p.types[type_unwrap_distinct(p, iter.type_id)].element_type
+				ensure_type_layout(p, elem_t)
+				esz := p.types[elem_t].size
+				if esz < 1 do esz = 1
+				el := ct_pool_byte_read_value(ev, iter.int_val + i64(i * esz), elem_t, file_index, n.token)
+				ct_add_local_id(ev, val_name, el, vlid_p1, file_index, n.token)
 			} else if by_ref {
 				elem_slot := iter.first_elem + i
 				ct_add_local_id(ev, val_name, Ct_Value{kind = .Pointer, type_id = type_pointer(p, ev.pool[elem_slot].type_id, false), first_elem = 1, int_val = i64(elem_slot)}, vlid_p1, file_index, n.token)
@@ -6820,6 +7557,18 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 		if ev.had_error do return
 		if cv.int_val == 0 {
 			ct_fail(ev, file_index, n.token, "#assert condition failed during #run")
+		}
+		return
+	}
+	if n.kind == .Stmt_Comptime_For {
+		enc := f.node_symbols[node]
+		if enc > 0 {
+			gen_fi := File_Id(enc - 1)
+			cur := p.files[gen_fi].ast.nodes[p.files[gen_fi].ast.root].a
+			for cur != parser.NO_NODE && !ev.had_error && ev.flow == .Normal {
+				ct_eval_stmt(ev, gen_fi, cur, proc_type)
+				cur = p.files[gen_fi].ast.nodes[cur].next
+			}
 		}
 		return
 	}

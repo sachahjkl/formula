@@ -69,11 +69,23 @@ stmt_can_fallthrough :: proc(p: ^Program, file_index: File_Id, node: u32) -> boo
 		return stmt_can_fallthrough(p, file_index, n.b) || stmt_can_fallthrough(p, file_index, n.c)
 	}
 	if n.kind == .Stmt_When {
+		taken := f.node_symbols[node]
+		if taken == 1 do return stmt_can_fallthrough(p, file_index, n.b)
+		if taken == 2 {
+			if n.c != parser.NO_NODE do return stmt_can_fallthrough(p, file_index, n.c)
+			return true
+		}
 		cv, cok := eval_const_int(p, file_index, n.a)
 		if !cok do return false
 		if cv != 0 do return stmt_can_fallthrough(p, file_index, n.b)
 		if n.c != parser.NO_NODE do return stmt_can_fallthrough(p, file_index, n.c)
 		return true
+	}
+	if n.kind == .Stmt_Comptime_For {
+		enc := f.node_symbols[node]
+		if enc == 0 do return true
+		gen_fi := File_Id(enc - 1)
+		return stmt_can_fallthrough(p, gen_fi, p.files[gen_fi].ast.root)
 	}
 	if n.kind == .Stmt_For {
 		if n.b == parser.NO_NODE do return false
@@ -149,9 +161,24 @@ BODY_MAX_LOCAL_CONSTS    :: 128
 BODY_MAX_LOCAL_TYPES     :: 32
 BODY_MAX_SCOPE_CTX       :: 64
 BODY_MAX_USINGS          :: 32
+BODY_MAX_CT_FOR          :: 16
 ENUM_SWITCH_MAX_VARIANTS :: 256
 ZIP_MAX_ITERABLES        :: 8
 THREADED_SWITCH_MAX_DEPTH :: 16
+
+Ct_For_Kind :: enum u8 {
+	Struct_Field  = 0,
+	Enum_Variant  = 1,
+	Union_Variant = 2,
+}
+
+Ct_For_Binding :: struct {
+	name:       string,
+	kind:       Ct_For_Kind,
+	owner_type: Type_Id,
+	member_idx: u32,
+	depth:      u32,
+}
 
 Body_Checker :: struct {
 	program:              ^Program,
@@ -170,6 +197,8 @@ Body_Checker :: struct {
 	local_const_count:    u32,
 	local_type_depths:    [BODY_MAX_LOCAL_TYPES]u32,
 	local_type_count:     u32,
+	ct_for_binds:         [BODY_MAX_CT_FOR]Ct_For_Binding,
+	ct_for_count:         u32,
 	scope_depth:          u32,
 	loop_depth:           u32,
 	threaded_switch_depth: u32,
@@ -186,6 +215,7 @@ Body_Checker :: struct {
 	hit_polymorphic_call: bool,
 	saw_context_read:     bool,
 	has_hygienic_scopes:  bool,
+	in_modify_block:      bool,
 }
 
 body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File_Id, module_index: Module_Id, proc_symbol: u32 = 0, proc_type: Type_Id = TYPE_INVALID, frame_used: u32 = 0) {
@@ -200,6 +230,7 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.scope_id_stack_count = 0
 	bc.local_const_count = 0
 	bc.local_type_count = 0
+	bc.ct_for_count = 0
 	bc.scope_depth = 0
 	bc.loop_depth = 0
 	bc.threaded_switch_depth = 0
@@ -211,6 +242,15 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.hit_polymorphic_call = false
 	bc.saw_context_read = false
 	bc.has_hygienic_scopes = false
+	bc.in_modify_block = false
+}
+
+body_lookup_ct_for :: proc(bc: ^Body_Checker, name: string) -> (idx: u32, found: bool) {
+	if bc == nil do return 0, false
+	for i := int(bc.ct_for_count) - 1; i >= 0; i -= 1 {
+		if bc.ct_for_binds[i].name == name do return u32(i), true
+	}
+	return 0, false
 }
 
 body_ensure_root_scope :: proc(bc: ^Body_Checker) {
@@ -571,7 +611,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		if expr_node != parser.NO_NODE {
 			en := f.ast.nodes[expr_node]
 			// Local type alias (`Check :: proc(...) -> ...`, `Record :: [3]u32`, `Directory :: [N]Entry`, `Alias :: Other_Type`).
-			is_local_type := en.kind == .Type_Array || en.kind == .Type_Slice || en.kind == .Type_Pointer || en.kind == .Type_Proc || en.kind == .Type_Simd || en.kind == .Type_Bit_Set || en.kind == .Type_Bit_Field || en.kind == .Type_Struct || en.kind == .Type_Union || en.kind == .Type_Named || en.kind == .Type_Of || en.kind == .Type_Interface
+			is_local_type := en.kind == .Type_Array || en.kind == .Type_Slice || en.kind == .Type_Rel_Slice || en.kind == .Type_Pointer || en.kind == .Type_Rel_Pointer || en.kind == .Type_Proc || en.kind == .Type_Simd || en.kind == .Type_Bit_Set || en.kind == .Type_Bit_Field || en.kind == .Type_Struct || en.kind == .Type_Union || en.kind == .Type_Named || en.kind == .Type_Of || en.kind == .Type_Interface
 			if !is_local_type && en.kind == .Expr_Ident {
 				tname := node_tok_text(p, bc.file_index, en.token)
 				if primitive_type_lookup(tname) != TYPE_INVALID || prelude_type_lookup(p, tname) != TYPE_INVALID {
@@ -625,6 +665,23 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				}
 				return
 			}
+		}
+		if expr_node != parser.NO_NODE && f.ast.nodes[expr_node].kind == .Expr_Bake_Arguments {
+			baked_sid, bok := resolve_bake_arguments(p, bc, bc.file_index, expr_node, true)
+			if bok && int(bc.local_const_count) < len(bc.local_consts) {
+				f.node_symbols[expr_node] = baked_sid
+				f.node_types[expr_node] = p.symbols[baked_sid].type_id
+				bc.local_consts[bc.local_const_count] = Local_Const{
+					name     = vname,
+					ct_id    = 0,
+					type_id  = p.symbols[baked_sid].type_id,
+					depth    = bc.scope_depth,
+					proc_sym = baked_sid,
+					scope_id = bc.current_scope,
+				}
+				bc.local_const_count += 1
+			}
+			return
 		}
 		if expr_node != parser.NO_NODE && f.ast.nodes[expr_node].kind == .Expr_Proc_Lit {
 			ptype := check_expr(bc, expr_node, TYPE_INVALID)
@@ -692,6 +749,60 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		}
 		if expr_node != parser.NO_NODE && f.ast.nodes[expr_node].kind == .Expr_Run {
 			expr_node = f.ast.nodes[expr_node].a
+		}
+		if bc.ct_for_count > 0 && expr_node != parser.NO_NODE {
+			et := check_expr(bc, expr_node, TYPE_INVALID)
+			if et == TYPE_INVALID do return
+			ensym := f.node_symbols[expr_node]
+			if et == TYPE_TYPEID && node_sym_is_type(ensym) {
+				tid := node_sym_type_id(ensym)
+				ensure_type_layout(p, tid)
+				if int(p.poly_binding_count) < len(p.poly_bindings) && int(bc.local_type_count) < len(bc.local_type_depths) {
+					p.poly_bindings[p.poly_binding_count] = Poly_Binding{name = vname, type_id = tid}
+					p.poly_binding_count += 1
+					bc.local_type_depths[bc.local_type_count] = bc.scope_depth
+					bc.local_type_count += 1
+				}
+				return
+			}
+			if node_sym_is_ct(ensym) {
+				cid := ensym - CT_SYMBOL_BASE
+				rtid := et
+				if int(bc.local_const_count) < len(bc.local_consts) {
+					agg_sym := u32(0)
+					if p.ct_values[cid].kind == .Aggregate && rtid != TYPE_INVALID && int(p.symbol_count) < len(p.symbols) {
+						ensure_type_layout(p, rtid)
+						agg_sym = p.symbol_count
+						p.symbol_count += 1
+						p.symbols[agg_sym] = Symbol_Info{
+							kind            = .Const,
+							name            = vname,
+							module_index    = bc.module_index,
+							file_index      = bc.file_index,
+							type_id         = rtid,
+							const_evaluated = true,
+							const_is_array  = true,
+							const_ct_id     = cid,
+						}
+					}
+					bc.local_consts[bc.local_const_count] = Local_Const{
+						name     = vname,
+						ct_id    = cid,
+						type_id  = rtid,
+						depth    = bc.scope_depth,
+						proc_sym = agg_sym,
+						scope_id = bc.current_scope,
+					}
+					bc.local_const_count += 1
+					if int(p.local_const_count) < len(p.local_const_names) {
+						p.local_const_names[p.local_const_count] = vname
+						p.local_const_vals[p.local_const_count] = p.ct_values[cid].int_val
+						p.local_const_ct_ids[p.local_const_count] = cid
+						p.local_const_count += 1
+					}
+				}
+				return
+			}
 		}
 		if cs, csok := eval_const_string(p, bc.file_index, expr_node); csok && int(p.ct_value_count) < len(p.ct_values) {
 			cid := p.ct_value_count
@@ -775,6 +886,13 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			} else {
 				var_type = check_expr(bc, n.c, TYPE_INVALID)
 				var_type = type_default_concrete(p, var_type)
+				if var_type != TYPE_INVALID {
+					if p.types[var_type].kind == .Rel_Pointer {
+						var_type = type_pointer(p, p.types[var_type].element_type, false)
+					} else if p.types[var_type].kind == .Rel_Slice {
+						var_type = type_slice(p, p.types[var_type].element_type)
+					}
+				}
 			}
 			if bc.hit_polymorphic_call || var_type == TYPE_INVALID do return
 			if type_contains_scope(p, var_type) {
@@ -819,6 +937,13 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				rt := check_expr(bc, rhs_cur, explicit_t)
 				if bc.hit_polymorphic_call || rt == TYPE_INVALID do return
 				vt := explicit_t if explicit_t != TYPE_INVALID else type_default_concrete(p, rt)
+				if explicit_t == TYPE_INVALID && vt != TYPE_INVALID {
+					if p.types[vt].kind == .Rel_Pointer {
+						vt = type_pointer(p, p.types[vt].element_type, false)
+					} else if p.types[vt].kind == .Rel_Slice {
+						vt = type_slice(p, p.types[vt].element_type)
+					}
+				}
 				if explicit_t != TYPE_INVALID && !types_assignable(p, explicit_t, rt) {
 					program_error(p, bc.file_index, f.ast.nodes[rhs_cur].token, "initializer type is not assignable to variable type")
 				} else if explicit_t != TYPE_INVALID {
@@ -1018,6 +1143,22 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			}
 		}
 	} else if n.kind == .Stmt_Return {
+		if bc.in_modify_block {
+			if n.a != parser.NO_NODE {
+				rt0 := check_expr(bc, n.a, TYPE_BOOL)
+				if rt0 != TYPE_INVALID && !types_assignable(p, TYPE_BOOL, rt0) {
+					program_error(p, bc.file_index, f.ast.nodes[n.a].token, "#modify return value must be bool")
+				}
+				second := f.ast.nodes[n.a].next
+				if second != parser.NO_NODE {
+					rt1 := check_expr(bc, second, TYPE_STRING)
+					if rt1 != TYPE_INVALID && !types_assignable(p, TYPE_STRING, rt1) {
+						program_error(p, bc.file_index, f.ast.nodes[second].token, "#modify second return value must be string")
+					}
+				}
+			}
+			return
+		}
 		pt := p.types[bc.proc_type]
 		if pt.return_count == 0 {
 			if n.a != parser.NO_NODE {
@@ -1096,6 +1237,9 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		if n.c != parser.NO_NODE do check_stmt(bc, n.c)
 		if n.d != parser.NO_NODE do body_pop_scope(bc)
 	} else if n.kind == .Stmt_When {
+		if bc.ct_for_count > 0 {
+			_ = check_expr(bc, n.a, TYPE_BOOL)
+		}
 		cv, cok := eval_const_int(p, bc.file_index, n.a)
 		if !cok {
 			if p.parallel_mode {
@@ -1180,7 +1324,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		if t.kind == .Pointer && p.types[type_unwrap_distinct(p, t.element_type)].kind == .Array {
 			t = p.types[type_unwrap_distinct(p, t.element_type)]
 		}
-		if t.kind == .Slice || t.kind == .Array {
+		if t.kind == .Slice || t.kind == .Rel_Slice || t.kind == .Array {
 			elem_type = t.element_type
 			if t.kind == .Array && t.index_enum != 0 do idx_type = t.index_enum
 		} else if t.kind == .String {
@@ -1218,6 +1362,8 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			_ = body_add_local(bc, "__for_slot", TYPE_INT, false, 0)
 		} else if t.kind == .Slice || t.kind == .String {
 			_ = body_add_local(bc, "__for_iter", iter_t, false, 0)
+		} else if t.kind == .Rel_Slice {
+			_ = body_add_local(bc, "__for_iter", type_slice(p, t.element_type), false, 0)
 		}
 		_ = ilid
 		f.node_symbols[node] = LOCAL_SYMBOL_BASE + vlid
@@ -1277,7 +1423,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			if ti.kind == .Pointer && p.types[type_unwrap_distinct(p, ti.element_type)].kind == .Array {
 				ti = p.types[type_unwrap_distinct(p, ti.element_type)]
 			}
-			if (ti.kind != .Slice && ti.kind != .Array) || ti.is_soa || (ti.kind == .Array && ti.index_enum != 0) {
+			if (ti.kind != .Slice && ti.kind != .Rel_Slice && ti.kind != .Array) || ti.is_soa || (ti.kind == .Array && ti.index_enum != 0) {
 				program_error(p, bc.file_index, f.ast.nodes[iter_nodes[i]].token, "zip for loop requires slice or array iterables")
 				all_ok = false
 				continue
@@ -1584,6 +1730,137 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		}
 	} else if n.kind == .Stmt_Defer {
 		check_stmt(bc, n.a)
+	} else if n.kind == .Stmt_Comptime_For {
+		if p.parallel_mode {
+			p.parallel_abort = true
+			return
+		}
+		if int(bc.ct_for_count) >= len(bc.ct_for_binds) {
+			program_error(p, bc.file_index, n.token, "#for nesting depth exceeded")
+			return
+		}
+		target_tid := resolve_type_node(p, bc.file_index, n.b)
+		if target_tid == TYPE_INVALID do return
+		ut := type_unwrap_distinct(p, target_tid)
+		ensure_type_layout(p, ut)
+		ensure_type_notes(p, target_tid, nil)
+		if ut != target_tid do ensure_type_notes(p, ut, nil)
+
+		is_variants := (n.flags & parser.NODE_FLAG_CT_FOR_VARIANTS) != 0
+		bkind := Ct_For_Kind.Struct_Field
+		count := u32(0)
+		if !is_variants {
+			if p.types[ut].kind != .Struct && p.types[ut].kind != .Bit_Field {
+				program_error(p, bc.file_index, n.token, "#fields(T) requires a struct or bit_field type")
+				return
+			}
+			bkind = .Struct_Field
+			count = p.types[ut].field_count
+		} else {
+			if p.types[ut].kind == .Enum {
+				bkind = .Enum_Variant
+				count = p.types[ut].field_count
+			} else if p.types[ut].kind == .Union {
+				bkind = .Union_Variant
+				count = p.types[ut].field_count
+			} else {
+				program_error(p, bc.file_index, n.token, "#variants(E) requires an enum or union type")
+				return
+			}
+		}
+		if count == 0 {
+			f.node_symbols[node] = 0
+			return
+		}
+		if int(p.file_count) >= len(p.files) {
+			program_error(p, bc.file_index, n.token, "file table exhausted during #for unrolling")
+			return
+		}
+		body_sz := count_ast_subtree(f.ast.nodes, n.c, true)
+		total_nodes := u32(2) + count * body_sz
+		nodes_bytes, ok0 := memory.arena_allocate_bytes_uninitialized(p.arena, int(total_nodes) * size_of(parser.Ast_Node), align_of(parser.Ast_Node))
+		nt_bytes, ok1 := memory.arena_allocate_bytes(p.arena, int(total_nodes) * size_of(u32), align_of(u32))
+		ns_bytes, ok2 := memory.arena_allocate_bytes(p.arena, int(total_nodes) * size_of(u32), align_of(u32))
+		iter_bytes, ok3 := memory.arena_allocate_bytes_uninitialized(p.arena, int(count) * size_of(u32), align_of(u32))
+		if !ok0 || !ok1 || !ok2 || !ok3 {
+			program_error(p, bc.file_index, n.token, "arena exhausted during #for unrolling")
+			return
+		}
+		cloned_nodes := ([^]parser.Ast_Node)(raw_data(nodes_bytes))[:total_nodes]
+		cloned_nodes[0] = parser.Ast_Node{}
+		cloned_nodes[1] = parser.Ast_Node{kind = .Stmt_Block, token = n.token}
+		iter_nodes := ([^]u32)(raw_data(iter_bytes))[:count]
+		next_id := u32(2)
+		prev_iter := parser.NO_NODE
+		for i in u32(0) ..< count {
+			inid := clone_ast_subtree(f.ast.nodes, cloned_nodes, &next_id, n.c, true)
+			iter_nodes[i] = inid
+			if prev_iter == parser.NO_NODE {
+				cloned_nodes[1].a = inid
+			} else {
+				cloned_nodes[prev_iter].next = inid
+			}
+			prev_iter = inid
+		}
+		cloned_ast := f.ast
+		cloned_ast.nodes = cloned_nodes
+		cloned_ast.node_count = next_id
+		cloned_ast.root = 1
+
+		gen_fi := File_Id(p.file_count)
+		p.file_count += 1
+		p.files[gen_fi] = Source_File{
+			path         = f.path,
+			module_index = f.module_index,
+			origin_file  = f.origin_file,
+			file_private = f.file_private,
+			ast          = cloned_ast,
+			node_types   = ([^]Type_Id)(raw_data(nt_bytes))[:total_nodes],
+			node_symbols = ([^]u32)(raw_data(ns_bytes))[:total_nodes],
+		}
+		f.node_symbols[node] = u32(gen_fi) + 1
+
+		val_name := node_tok_text(p, bc.file_index, n.token)
+		idx_name := node_tok_text(p, bc.file_index, n.a - 1) if n.a != 0 else ""
+		saved_fi := bc.file_index
+		bc.file_index = gen_fi
+		for i in u32(0) ..< count {
+			body_push_scope(bc)
+			saved_plc := p.local_const_count
+			bc.ct_for_binds[bc.ct_for_count] = Ct_For_Binding{
+				name       = val_name,
+				kind       = bkind,
+				owner_type = target_tid,
+				member_idx = i,
+				depth      = bc.scope_depth,
+			}
+			bc.ct_for_count += 1
+			if len(idx_name) > 0 && idx_name != "_" && int(p.ct_value_count) < len(p.ct_values) && int(bc.local_const_count) < len(bc.local_consts) {
+				icid := p.ct_value_count
+				p.ct_value_count += 1
+				p.ct_values[icid] = Ct_Value{kind = .Int, type_id = TYPE_INT, int_val = i64(i)}
+				bc.local_consts[bc.local_const_count] = Local_Const{
+					name     = idx_name,
+					ct_id    = icid,
+					type_id  = TYPE_INT,
+					depth    = bc.scope_depth,
+					scope_id = bc.current_scope,
+				}
+				bc.local_const_count += 1
+				if int(p.local_const_count) < len(p.local_const_names) {
+					p.local_const_names[p.local_const_count] = idx_name
+					p.local_const_vals[p.local_const_count] = i64(i)
+					p.local_const_ct_ids[p.local_const_count] = icid
+					p.local_const_count += 1
+				}
+			}
+			check_stmt(bc, iter_nodes[i])
+			bc.ct_for_count -= 1
+			p.local_const_count = saved_plc
+			body_pop_scope(bc)
+			if bc.hit_polymorphic_call do break
+		}
+		bc.file_index = saved_fi
 	} else if n.kind == .Stmt_Insert {
 		if p.parallel_mode {
 			p.parallel_abort = true

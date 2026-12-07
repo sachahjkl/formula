@@ -84,7 +84,7 @@ case .Halt:
 - **Semantics:** Structured threaded dispatch over dense integer or enum values. Each `continue switch(expr)` emits a direct indirect jump through the jump table at the end of its case arm rather than branching back to one shared loop header.
 - **Why:** Matches C's GNU computed-goto performance on bytecode VMs (`benchmarks/interp`, `benchmarks/expr_vm`, `src/checker/comptime.fm`) and DFA lexers without unsafe label pointers.
 
-## Wave C: Compile-time power and zero-copy data
+## Wave C: Compile-time power and zero-copy data (implemented)
 
 ### 8. Compile-time `#for` over `#fields(T)` and `#variants(E)` with `@(...)` note queries
 
