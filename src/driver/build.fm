@@ -10,6 +10,7 @@
 #import "std:strings"
 #import "std:sys/linux"
 #import "std:sys/windows"
+#import "std:lang/lexer"
 #import "std:lang/parser"
 #import "../checker"
 #import "../codegen"
@@ -458,10 +459,105 @@ default_output_path :: proc(opts: ^Build_Options) -> string {
 	return opts.output_path
 }
 
+MAX_BUILD_FM_WALK_DEPTH            :: 8
+
+// Checks whether `name` is already present in `collections`.
+collection_name_exists :: proc(collections: []Cli_Pair, name: string) -> bool {
+	for entry in collections {
+		if entry.name == name do return true
+	}
+	return false
+}
+
+// Walks upward from `start_path` (at most 8 levels, stopping at `.git` or filesystem root)
+// to locate a `build.fm` script, parses it with `std:lang/lexer` + `std:lang/parser`, and
+// appends any `workspace_add_collection(_, "name", "folder")` collections not already in
+// `collections_buf[:initial_count]`. Relative folders resolve against `build.fm`'s directory.
+discover_build_fm_collections :: proc(arena: ^memory.Arena, start_path: string, collections_buf: []Cli_Pair, initial_count: int) -> int {
+	count := initial_count
+	if len(start_path) == 0 || count >= len(collections_buf) do return count
+
+	norm := checker.path_normalize(arena, start_path)
+	dir := norm if os.is_dir(norm) else checker.path_folder(norm)
+	if !checker.path_is_absolute(dir) {
+		cwd := sys_get_cwd(arena)
+		dir = checker.path_normalize(arena, checker.path_join(arena, cwd, dir))
+	}
+
+	for _ in 0 ..< MAX_BUILD_FM_WALK_DEPTH {
+		candidate := checker.path_join(arena, dir, "build.fm")
+		if raw_bytes, read_ok := checker.sys_read_file(arena, candidate); read_ok {
+			source := transmute(string)raw_bytes
+			tokens, lex_ok := lexer.tokenize(source, memory.arena_allocator(arena))
+			if lex_ok {
+				ast, parse_ok := parser.parse_file(source, tokens, memory.arena_allocator(arena))
+				if parse_ok {
+					for nid := u32(1); nid < ast.node_count; nid += 1 {
+						node := ast.nodes[nid]
+						if node.kind != .Expr_Call do continue
+						callee_id := node.a
+						if callee_id == parser.NO_NODE || callee_id >= ast.node_count do continue
+						callee := ast.nodes[callee_id]
+						if callee.kind != .Expr_Ident && callee.kind != .Expr_Selector do continue
+						if int(callee.token) >= len(ast.tokens) do continue
+						callee_name := lexer.token_text(source, ast.tokens[callee.token])
+						if callee_name != "workspace_add_collection" do continue
+
+						arg0 := node.b
+						if arg0 == parser.NO_NODE || arg0 >= ast.node_count do continue
+						arg1 := ast.nodes[arg0].next
+						if arg1 == parser.NO_NODE || arg1 >= ast.node_count do continue
+						arg2 := ast.nodes[arg1].next
+						if arg2 == parser.NO_NODE || arg2 >= ast.node_count do continue
+
+						node1 := ast.nodes[arg1]
+						node2 := ast.nodes[arg2]
+						if node1.kind != .Expr_String || node2.kind != .Expr_String do continue
+						if int(node1.token) >= len(ast.tokens) || int(node2.token) >= len(ast.tokens) do continue
+
+						raw_name := lexer.token_text(source, ast.tokens[node1.token])
+						raw_folder := lexer.token_text(source, ast.tokens[node2.token])
+						col_name, name_ok := lexer.unescape_string(raw_name, memory.arena_allocator(arena))
+						col_folder, folder_ok := lexer.unescape_string(raw_folder, memory.arena_allocator(arena))
+						if !name_ok || !folder_ok || len(col_name) == 0 || len(col_folder) == 0 do continue
+						if collection_name_exists(collections_buf[:count], col_name) do continue
+						if count >= len(collections_buf) do break
+
+						resolved := checker.path_normalize(arena, checker.path_join(arena, dir, col_folder))
+						collections_buf[count] = Cli_Pair{name = col_name, value = resolved}
+						count += 1
+					}
+				}
+			}
+			break
+		}
+
+		git_marker := checker.path_join(arena, dir, ".git")
+		if os.exists(git_marker) do break
+
+		parent := checker.path_folder(dir)
+		if len(parent) == 0 || parent == dir do break
+		dir = parent
+	}
+	return count
+}
+
 // Orchestrates `build` and `check`, including the build cache, `--test`, and `--impure` build scripts.
 command_build_or_check :: proc(arena: ^memory.Arena, command: string, opts: ^Build_Options, defines_buf: []Cli_Pair, initial_define_count: int, envp: [^][^]u8) -> int {
 	root_path := opts.root_path
 	define_count := initial_define_count
+
+	// Auto-discover collections declared in the nearest `build.fm` without overriding explicit CLI flags.
+	merged_collections: [MAX_CLI_COLLECTIONS]Cli_Pair
+	merged_collection_count := 0
+	for c in opts.collections {
+		if merged_collection_count < len(merged_collections) {
+			merged_collections[merged_collection_count] = c
+			merged_collection_count += 1
+		}
+	}
+	merged_collection_count = discover_build_fm_collections(arena, root_path, merged_collections[:], merged_collection_count)
+	effective_collections := merged_collections[:merged_collection_count]
 
 	// Content-hashed build cache: enabled by default for `build` with explicit `-o`.
 	use_build_cache := false
@@ -475,7 +571,7 @@ command_build_or_check :: proc(arena: ^memory.Arena, command: string, opts: ^Bui
 			use_build_cache = true
 			cache_dir = cdir
 			comp_h := compute_compiler_identity_hash(arena)
-			cache_opts_h = compute_build_options_hash(comp_h, opts.target_os, opts.release_mode, opts.no_simd, opts.cpu_x86_64_v3, opts.emit_obj, opts.pins_path, opts.collections, defines_buf[:define_count])
+			cache_opts_h = compute_build_options_hash(comp_h, opts.target_os, opts.release_mode, opts.no_simd, opts.cpu_x86_64_v3, opts.emit_obj, opts.pins_path, effective_collections, defines_buf[:define_count])
 			inv_h := cache_opts_h
 			cache_hash_string(&inv_h, sys_get_cwd(arena))
 			cache_hash_string(&inv_h, root_path)
@@ -525,7 +621,7 @@ command_build_or_check :: proc(arena: ^memory.Arena, command: string, opts: ^Bui
 			define_count += 1
 		}
 	}
-	apply_cli_options(&program, opts.collections, defines_buf[:define_count], opts.target_os)
+	apply_cli_options(&program, effective_collections, defines_buf[:define_count], opts.target_os)
 	program.release_mode = opts.release_mode
 	program.no_simd = opts.no_simd
 	program.cpu_x86_64_v3 = opts.cpu_x86_64_v3 && !opts.no_simd
@@ -693,7 +789,7 @@ command_build_or_check :: proc(arena: ^memory.Arena, command: string, opts: ^Bui
 			checker.sys_write_fd(STDERR_FD, "error: failed to initialize compiler tables for test harness\n")
 			return 1
 		}
-		apply_cli_options(&prog2, opts.collections, defines_buf[:define_count], opts.target_os)
+		apply_cli_options(&prog2, effective_collections, defines_buf[:define_count], opts.target_os)
 		prog2.release_mode = opts.release_mode
 		prog2.no_simd = opts.no_simd
 		prog2.cpu_x86_64_v3 = opts.cpu_x86_64_v3 && !opts.no_simd
@@ -768,7 +864,7 @@ command_build_or_check :: proc(arena: ^memory.Arena, command: string, opts: ^Bui
 				checker.sys_write_fd(STDERR_FD, "error: failed to initialize compiler tables for --impure run\n")
 				return 1
 			}
-			apply_cli_options(&prog2, opts.collections, defines_buf[:define_count], default_target_os())
+			apply_cli_options(&prog2, effective_collections, defines_buf[:define_count], default_target_os())
 			prog2.release_mode = opts.release_mode
 			prog2.no_simd = opts.no_simd
 			prog2.cpu_x86_64_v3 = opts.cpu_x86_64_v3 && !opts.no_simd

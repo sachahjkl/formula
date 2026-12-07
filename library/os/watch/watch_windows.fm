@@ -1,0 +1,396 @@
+#module watch
+
+#import "std:collections"
+#import "std:memory"
+#import "std:sys/windows"
+#import "std:text/utf8"
+
+@(private)
+WINDOWS_FILE_LIST_DIRECTORY :: u32(0x0000_0001)
+
+@(private)
+WINDOWS_FILE_SHARE_READ :: u32(0x0000_0001)
+
+@(private)
+WINDOWS_FILE_SHARE_WRITE :: u32(0x0000_0002)
+
+@(private)
+WINDOWS_FILE_SHARE_DELETE :: u32(0x0000_0004)
+
+@(private)
+WINDOWS_OPEN_EXISTING :: u32(3)
+
+@(private)
+WINDOWS_WAIT_OBJECT_0 :: u32(0x0000_0000)
+
+@(private)
+WINDOWS_WAIT_TIMEOUT :: u32(0x0000_0102)
+
+@(private)
+WINDOWS_INFINITE :: u32(0xFFFF_FFFF)
+
+@(private)
+WINDOWS_ERROR_IO_PENDING :: u32(997)
+
+@(private)
+WINDOWS_FILE_ACTION_ADDED :: u32(1)
+
+@(private)
+WINDOWS_FILE_ACTION_REMOVED :: u32(2)
+
+@(private)
+WINDOWS_FILE_ACTION_MODIFIED :: u32(3)
+
+@(private)
+WINDOWS_FILE_ACTION_RENAMED_OLD_NAME :: u32(4)
+
+@(private)
+WINDOWS_FILE_ACTION_RENAMED_NEW_NAME :: u32(5)
+
+@(private)
+WINDOWS_WATCH_BUFFER_SIZE :: 8192
+
+@(private)
+File_Notify_Information :: struct {
+	next_entry_offset: u32,
+	action:            u32,
+	file_name_length:  u32,
+}
+
+#foreign _ {
+	ReadDirectoryChangesW :: proc "win64" (
+		directory:           windows.HANDLE,
+		buffer:              windows.LPVOID,
+		buffer_length:       windows.DWORD,
+		watch_subtree:       windows.BOOL,
+		notify_filter:       windows.DWORD,
+		bytes_returned:      ^windows.DWORD,
+		overlapped:          ^windows.OVERLAPPED,
+		completion_routine:  rawptr,
+	) -> windows.BOOL ---
+	GetOverlappedResult :: proc "win64" (
+		file_handle:                windows.HANDLE,
+		overlapped:                 ^windows.OVERLAPPED,
+		number_of_bytes_transferred: ^windows.DWORD,
+		wait:                       windows.BOOL,
+	) -> windows.BOOL ---
+	CancelIo :: proc "win64" (file_handle: windows.HANDLE) -> windows.BOOL ---
+}
+
+// Windows directory change watcher state.
+Platform_Watcher :: struct {
+	directory_handle: windows.HANDLE,
+	event_handle:     windows.HANDLE,
+	overlapped:       windows.OVERLAPPED,
+	buffer:           []u8,
+	allocator:        Allocator,
+	pending:          bool,
+}
+
+@(private)
+encode_utf8_to_utf16_z :: proc(text: string, allocator: Allocator) -> ([]u16, memory.Allocator_Error) {
+	// Worst case: 1 UTF-16 code unit per UTF-8 byte plus trailing NUL.
+	units, alloc_err := memory.make_slice(u16, len(text) + 1, allocator)
+	if alloc_err != .None {
+		return nil, alloc_err
+	}
+	write_index := 0
+	read_index := 0
+	for read_index < len(text) {
+		decoded_rune, width := utf8.decode_rune_in_string(text[read_index:])
+		if width <= 0 {
+			read_index += 1
+			continue
+		}
+		read_index += width
+		code := u32(decoded_rune)
+		if code <= 0xFFFF {
+			units[write_index] = u16(code)
+			write_index += 1
+		} else {
+			adjusted := code - 0x10000
+			units[write_index] = u16(0xD800 + (adjusted >> 10))
+			units[write_index + 1] = u16(0xDC00 + (adjusted & 0x3FF))
+			write_index += 2
+		}
+	}
+	units[write_index] = 0
+	return units, .None
+}
+
+@(private)
+decode_utf16_to_utf8 :: proc(units: []u16, allocator: Allocator) -> (string, memory.Allocator_Error) {
+	if len(units) == 0 do return "", .None
+	// Worst case: 3 UTF-8 bytes per UTF-16 code unit.
+	buffer, alloc_err := memory.allocate_bytes_non_zeroed(len(units) * 3, 1, allocator)
+	if alloc_err != .None {
+		return "", alloc_err
+	}
+	write_index := 0
+	index := 0
+	for index < len(units) {
+		unit := u32(units[index])
+		index += 1
+		decoded_rune: rune
+		if unit >= 0xD800 && unit <= 0xDBFF && index < len(units) {
+			low := u32(units[index])
+			if low >= 0xDC00 && low <= 0xDFFF {
+				index += 1
+				decoded_rune = rune(0x10000 + (((unit - 0xD800) << 10) | (low - 0xDC00)))
+			} else {
+				decoded_rune = utf8.RUNE_ERROR
+			}
+		} else {
+			decoded_rune = rune(unit)
+		}
+		encoded, encoded_length := utf8.encode_rune(decoded_rune)
+		for byte_index in 0 ..< encoded_length {
+			buffer[write_index] = encoded[byte_index]
+			write_index += 1
+		}
+	}
+	exact, exact_err := memory.allocate_bytes_non_zeroed(write_index, 1, allocator)
+	if exact_err != .None {
+		memory.free_slice(buffer, allocator)
+		return "", exact_err
+	}
+	for byte_index in 0 ..< write_index {
+		exact[byte_index] = buffer[byte_index]
+	}
+	memory.free_slice(buffer, allocator)
+	return transmute(string)exact, .None
+}
+
+@(private)
+arm_windows_watch :: proc(watcher: ^Watcher) -> bool {
+	watcher.platform.overlapped = windows.OVERLAPPED{
+		hEvent = watcher.platform.event_handle,
+	}
+	_ = windows.ResetEvent(watcher.platform.event_handle)
+	notify_filter := windows.FILE_NOTIFY_CHANGE_FILE_NAME |
+		windows.FILE_NOTIFY_CHANGE_DIR_NAME |
+		windows.FILE_NOTIFY_CHANGE_SIZE |
+		windows.FILE_NOTIFY_CHANGE_LAST_WRITE
+	bytes_returned: windows.DWORD
+	ok := ReadDirectoryChangesW(
+		watcher.platform.directory_handle,
+		windows.LPVOID(raw_data(watcher.platform.buffer)),
+		windows.DWORD(len(watcher.platform.buffer)),
+		false,
+		notify_filter,
+		&bytes_returned,
+		&watcher.platform.overlapped,
+		nil,
+	)
+	if ok {
+		watcher.platform.pending = true
+		return true
+	}
+	last_err := windows.GetLastError()
+	if last_err == WINDOWS_ERROR_IO_PENDING {
+		watcher.platform.pending = true
+		return true
+	}
+	watcher.platform.pending = false
+	return false
+}
+
+@(private)
+platform_watcher_create :: proc(path: string, allocator: Allocator) -> (Watcher, Watch_Error) {
+	if len(path) == 0 {
+		return Watcher{}, .Open_Failed
+	}
+
+	wide_path, wide_err := encode_utf8_to_utf16_z(path, allocator)
+	if wide_err != .None {
+		return Watcher{}, .Out_Of_Memory
+	}
+	defer memory.free_slice(wide_path, allocator)
+
+	share_mode := WINDOWS_FILE_SHARE_READ | WINDOWS_FILE_SHARE_WRITE | WINDOWS_FILE_SHARE_DELETE
+	flags := windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OVERLAPPED
+	directory_handle := windows.CreateFileW(
+		windows.LPCWSTR(raw_data(wide_path)),
+		WINDOWS_FILE_LIST_DIRECTORY,
+		share_mode,
+		nil,
+		WINDOWS_OPEN_EXISTING,
+		flags,
+		nil,
+	)
+	if directory_handle == windows.INVALID_HANDLE_VALUE || directory_handle == nil {
+		return Watcher{}, .Open_Failed
+	}
+
+	event_handle := windows.CreateEventW(nil, true, false, nil)
+	if event_handle == nil {
+		_ = windows.CloseHandle(directory_handle)
+		return Watcher{}, .Watch_Failed
+	}
+
+	buffer, buffer_err := memory.allocate_bytes(WINDOWS_WATCH_BUFFER_SIZE, 8, allocator)
+	if buffer_err != .None {
+		_ = windows.CloseHandle(event_handle)
+		_ = windows.CloseHandle(directory_handle)
+		return Watcher{}, .Out_Of_Memory
+	}
+
+	watcher := Watcher{
+		platform = Platform_Watcher{
+			directory_handle = directory_handle,
+			event_handle     = event_handle,
+			buffer           = buffer,
+			allocator        = allocator,
+			pending          = false,
+		},
+	}
+
+	if !arm_windows_watch(&watcher) {
+		platform_watcher_destroy(&watcher)
+		return Watcher{}, .Watch_Failed
+	}
+
+	return watcher, .None
+}
+
+@(private)
+platform_watcher_destroy :: proc(watcher: ^Watcher) {
+	if watcher.platform.directory_handle != nil && watcher.platform.directory_handle != windows.INVALID_HANDLE_VALUE {
+		if watcher.platform.pending {
+			_ = CancelIo(watcher.platform.directory_handle)
+			watcher.platform.pending = false
+		}
+		_ = windows.CloseHandle(watcher.platform.directory_handle)
+		watcher.platform.directory_handle = nil
+	}
+	if watcher.platform.event_handle != nil {
+		_ = windows.CloseHandle(watcher.platform.event_handle)
+		watcher.platform.event_handle = nil
+	}
+	if len(watcher.platform.buffer) > 0 {
+		memory.free_slice(watcher.platform.buffer, watcher.platform.allocator)
+		watcher.platform.buffer = nil
+	}
+}
+
+@(private)
+classify_windows_action :: proc(action: u32) -> (Watch_Event_Kind, bool) {
+	switch action {
+	case WINDOWS_FILE_ACTION_ADDED:
+		return .Created, true
+	case WINDOWS_FILE_ACTION_REMOVED:
+		return .Deleted, true
+	case WINDOWS_FILE_ACTION_MODIFIED:
+		return .Modified, true
+	case WINDOWS_FILE_ACTION_RENAMED_OLD_NAME, WINDOWS_FILE_ACTION_RENAMED_NEW_NAME:
+		return .Renamed, true
+	}
+	return .Modified, false
+}
+
+@(private)
+free_windows_collected_events :: proc(list: ^collections.Array(Watch_Event), allocator: Allocator) {
+	for index in 0 ..< list.count {
+		if len(list.data[index].name) > 0 {
+			memory.free_string(list.data[index].name, allocator)
+		}
+	}
+	collections.destroy(list)
+}
+
+@(private)
+platform_watcher_poll :: proc(watcher: ^Watcher, timeout_milliseconds: int, allocator: Allocator) -> ([]Watch_Event, Watch_Error) {
+	if watcher.platform.directory_handle == nil || watcher.platform.event_handle == nil {
+		return nil, .Read_Failed
+	}
+
+	if !watcher.platform.pending {
+		if !arm_windows_watch(watcher) {
+			return nil, .Read_Failed
+		}
+	}
+
+	timeout_dword: windows.DWORD
+	if timeout_milliseconds < 0 {
+		timeout_dword = WINDOWS_INFINITE
+	} else if timeout_milliseconds > int(0xFFFF_FFFE) {
+		timeout_dword = windows.DWORD(0xFFFF_FFFE)
+	} else {
+		timeout_dword = windows.DWORD(timeout_milliseconds)
+	}
+
+	wait_result := windows.WaitForSingleObject(watcher.platform.event_handle, timeout_dword)
+	if wait_result == WINDOWS_WAIT_TIMEOUT {
+		return nil, .None
+	}
+	if wait_result != WINDOWS_WAIT_OBJECT_0 {
+		return nil, .Read_Failed
+	}
+
+	bytes_transferred: windows.DWORD
+	if !GetOverlappedResult(watcher.platform.directory_handle, &watcher.platform.overlapped, &bytes_transferred, false) {
+		watcher.platform.pending = false
+		return nil, .Read_Failed
+	}
+	watcher.platform.pending = false
+
+	collected := collections.array_make(Watch_Event, 8, allocator)
+	total_bytes := int(bytes_transferred)
+	offset := 0
+	header_size :: size_of(File_Notify_Information)
+
+	for offset + header_size <= total_bytes {
+		info := (^File_Notify_Information)(&watcher.platform.buffer[offset])^
+		name_byte_length := int(info.file_name_length)
+		if offset + header_size + name_byte_length > total_bytes {
+			break
+		}
+
+		kind, valid_kind := classify_windows_action(info.action)
+		if valid_kind {
+			unit_count := name_byte_length / 2
+			units := ([^]u16)(&watcher.platform.buffer[offset + header_size])[:unit_count]
+			decoded_name, decode_err := decode_utf16_to_utf8(units, allocator)
+			if decode_err != .None {
+				free_windows_collected_events(&collected, allocator)
+				_ = arm_windows_watch(watcher)
+				return nil, .Out_Of_Memory
+			}
+			append_err := collections.append(&collected, Watch_Event{
+				kind = kind,
+				name = decoded_name,
+			})
+			if append_err != .None {
+				if len(decoded_name) > 0 {
+					memory.free_string(decoded_name, allocator)
+				}
+				free_windows_collected_events(&collected, allocator)
+				_ = arm_windows_watch(watcher)
+				return nil, .Out_Of_Memory
+			}
+		}
+
+		if info.next_entry_offset == 0 {
+			break
+		}
+		offset += int(info.next_entry_offset)
+	}
+
+	_ = arm_windows_watch(watcher)
+
+	if collected.count == 0 {
+		collections.destroy(&collected)
+		return nil, .None
+	}
+
+	result, slice_err := memory.make_slice(Watch_Event, collected.count, allocator)
+	if slice_err != .None {
+		free_windows_collected_events(&collected, allocator)
+		return nil, .Out_Of_Memory
+	}
+	for index in 0 ..< collected.count {
+		result[index] = collected.data[index]
+	}
+	collections.destroy(&collected)
+	return result, .None
+}

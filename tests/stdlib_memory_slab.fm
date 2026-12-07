@@ -1,0 +1,155 @@
+#module stdlib_memory_slab
+
+#import "std:memory"
+#import "std:os"
+
+@(private)
+Tracking_Allocator :: struct {
+	backing:          Allocator,
+	live_allocations: int,
+	live_bytes:       int,
+	total_allocs:     int,
+	total_frees:      int,
+}
+
+@(private)
+tracking_allocator_proc :: proc(
+	allocator_data: rawptr,
+	mode:           memory.Allocator_Mode,
+	size:           int,
+	alignment:      int,
+	old_memory:     rawptr,
+	old_size:       int,
+) -> (data: []u8, err: memory.Allocator_Error) {
+	tracker := (^Tracking_Allocator)(allocator_data)
+	callback := transmute(memory.Allocator_Proc)tracker.backing.procedure
+	result, call_err := callback(tracker.backing.data, mode, size, alignment, old_memory, old_size)
+	if call_err == .None {
+		#partial switch mode {
+		case .Allocate, .Allocate_Non_Zeroed:
+			if len(result) > 0 {
+				tracker.live_allocations += 1
+				tracker.live_bytes += len(result)
+				tracker.total_allocs += 1
+			}
+		case .Free:
+			if old_memory != nil && old_size > 0 {
+				tracker.live_allocations -= 1
+				tracker.live_bytes -= old_size
+				tracker.total_frees += 1
+			}
+		}
+	}
+	return result, call_err
+}
+
+@(private)
+tracking_allocator :: proc(tracker: ^Tracking_Allocator) -> Allocator {
+	return Allocator{
+		procedure = transmute(rawptr)tracking_allocator_proc,
+		data      = rawptr(tracker),
+	}
+}
+
+// run: test_slab_classes_reuse_resize_and_leaks() == 1
+test_slab_classes_reuse_resize_and_leaks :: proc() -> int {
+	tracker := Tracking_Allocator{backing = os.page_allocator()}
+	slab: memory.Slab_Allocator
+	memory.slab_allocator_init(&slab, tracking_allocator(&tracker))
+	alloc := memory.slab_allocator(&slab)
+
+	// 1. Allocate, verify zero-init, write pattern, free, and verify O(1) freelist reuse across all 9 classes.
+	sizes := [9]int{16, 32, 64, 128, 256, 512, 1024, 2048, 4096}
+	for class_index in 0 ..< len(sizes) {
+		request_size := sizes[class_index]
+		first, err1 := memory.allocate_bytes(request_size, 8, alloc)
+		if err1 != .None || len(first) != request_size do return 0
+		for byte_index in 0 ..< request_size {
+			if first[byte_index] != 0 do return 0
+			first[byte_index] = u8((class_index + byte_index) & 0xFF)
+		}
+		first_pointer := raw_data(first)
+		memory.free_slice(first, alloc)
+
+		// Non-zeroed reuse returns the exact same slot immediately.
+		reused_raw, err2 := memory.allocate_bytes_non_zeroed(request_size, 8, alloc)
+		if err2 != .None || raw_data(reused_raw) != first_pointer do return 0
+		// Bytes past the intrusive 8-byte freelist pointer retain prior data.
+		if reused_raw[request_size - 1] != u8((class_index + request_size - 1) & 0xFF) do return 0
+		memory.free_slice(reused_raw, alloc)
+
+		// Zeroed reuse returns the exact same slot with all bytes cleared.
+		reused_zero, err3 := memory.allocate_bytes(request_size, 8, alloc)
+		if err3 != .None || raw_data(reused_zero) != first_pointer do return 0
+		for byte_index in 0 ..< request_size {
+			if reused_zero[byte_index] != 0 do return 0
+		}
+		memory.free_slice(reused_zero, alloc)
+	}
+
+	// 2. Oversized allocations (> 4096 bytes) delegate to backing and free cleanly.
+	large_block, large_err := memory.allocate_bytes(8192, 16, alloc)
+	if large_err != .None || len(large_block) != 8192 do return 0
+	for index in 0 ..< 8192 {
+		if large_block[index] != 0 do return 0
+		large_block[index] = 0x5A
+	}
+	memory.free_slice(large_block, alloc)
+
+	// 3. Resize within same class (in-place), across classes, up to large, and down to slab.
+	grown, grow_err := memory.allocate_bytes(20, 8, alloc)
+	if grow_err != .None do return 0
+	for index in 0 ..< 20 {
+		grown[index] = u8(index + 1)
+	}
+	original_ptr := raw_data(grown)
+
+	// 20 -> 30 stays inside the 32-byte class in-place and zeroes [20:30].
+	grown, grow_err = memory.resize_bytes(grown, 30, 8, alloc)
+	if grow_err != .None || len(grown) != 30 || raw_data(grown) != original_ptr do return 0
+	for index in 0 ..< 20 {
+		if grown[index] != u8(index + 1) do return 0
+	}
+	for index in 20 ..< 30 {
+		if grown[index] != 0 do return 0
+	}
+
+	// 30 -> 200 moves to 256-byte class and preserves bytes + zeroes tail.
+	grown, grow_err = memory.resize_bytes(grown, 200, 8, alloc)
+	if grow_err != .None || len(grown) != 200 do return 0
+	for index in 0 ..< 20 {
+		if grown[index] != u8(index + 1) do return 0
+	}
+	for index in 20 ..< 200 {
+		if grown[index] != 0 do return 0
+	}
+
+	// 200 -> 6000 moves from slab to oversized backing.
+	grown, grow_err = memory.resize_bytes(grown, 6000, 8, alloc)
+	if grow_err != .None || len(grown) != 6000 do return 0
+	for index in 0 ..< 20 {
+		if grown[index] != u8(index + 1) do return 0
+	}
+	for index in 20 ..< 6000 {
+		if grown[index] != 0 do return 0
+	}
+
+	// 6000 -> 40 moves back down from oversized to slab.
+	grown, grow_err = memory.resize_bytes(grown, 40, 8, alloc)
+	if grow_err != .None || len(grown) != 40 do return 0
+	for index in 0 ..< 20 {
+		if grown[index] != u8(index + 1) do return 0
+	}
+	memory.free_slice(grown, alloc)
+
+	// 4. Free_All resets all slab slots and frees live large allocations.
+	_, _ = memory.allocate_bytes(64, 8, alloc)
+	_, _ = memory.allocate_bytes(10000, 8, alloc)
+	memory.free_all(alloc)
+
+	// 5. Destroy releases all backing pages and leaves zero leaks.
+	memory.slab_allocator_destroy(&slab)
+	if tracker.live_allocations != 0 || tracker.live_bytes != 0 do return 0
+	if tracker.total_allocs == 0 || tracker.total_allocs != tracker.total_frees do return 0
+	return 1
+}

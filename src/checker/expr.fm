@@ -73,6 +73,7 @@ ct_get_type_kind_enum :: proc(p: ^Program) -> Type_Id {
 	add_ev(p, "Atomic", .Atomic)
 	add_ev(p, "Cstring", .Cstring)
 	add_ev(p, "Any", .Any)
+	add_ev(p, "Closure", .Closure)
 	p.types[tid] = Type_Info{
 		kind         = .Enum,
 		element_type = TYPE_INT,
@@ -866,39 +867,174 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 			p.parallel_abort = true
 			return TYPE_INVALID
 		}
-		// Lift procedure literal into an anonymous top-level procedure symbol.
-		anon_b := strings.builder_make(0, memory.arena_allocator(p.arena))
-		_, _ = strings.builder_write_string(&anon_b, "__anon_proc_")
-		_, _ = strings.builder_write_i64(&anon_b, i64(p.symbol_count))
-		anon_name := strings.to_string(&anon_b)
+		is_closure_lit := (n.flags & parser.NODE_FLAG_CLOSURE) != 0
 		is_poly_lit := (n.flags & parser.NODE_FLAG_POLYMORPHIC) != 0
 		is_expand_lit := (n.flags & parser.NODE_FLAG_EXPAND) != 0
 		is_pure_lit := (n.flags & parser.NODE_FLAG_PURE) != 0
 		lit_conv := calling_convention_from_flags(n.flags)
 		lit_abi_id, lit_abi_ok := resolve_proc_abi(p, bc.file_index, n.flags, n.abi_expr, n.token)
 		if !lit_abi_ok do return TYPE_INVALID
-		ptype := TYPE_VOID if is_poly_lit else resolve_proc_signature_abi(p, bc.file_index, n.a, n.b, lit_conv, lit_abi_id, false, is_pure_lit)
-		if !is_poly_lit {
-			validate_proc_scope_rules(p, bc.file_index, n.token, ptype, is_expand_lit)
-		}
-		asid := module_add_symbol(p, bc.module_index, Symbol_Info{
-			kind               = .Proc,
-			name               = anon_name,
-			file_index         = bc.file_index,
-			decl_node          = node,
-			type_id            = ptype,
-			is_polymorphic     = is_poly_lit,
-			is_expand          = is_expand_lit,
-			is_pure            = is_pure_lit,
-			calling_convention = lit_conv,
-			abi_id             = lit_abi_id,
-			nested_scope       = capture_nested_scope(p, bc),
-		})
-		f.node_symbols[node] = asid
-		if !is_poly_lit {
+		if is_closure_lit {
+			if is_poly_lit || is_expand_lit {
+				program_error(p, bc.file_index, n.token, "closure literal cannot be polymorphic or #expand")
+				return TYPE_INVALID
+			}
+			user_ptype := resolve_proc_signature_abi(p, bc.file_index, n.a, n.b, lit_conv, lit_abi_id, false, is_pure_lit)
+			validate_proc_scope_rules(p, bc.file_index, n.token, user_ptype, false)
+			closure_tid := type_closure_from_proc(p, user_ptype)
+			fn_proc_tid := type_closure_fn_proc(p, user_ptype)
+
+			// Resolve explicit captures in the enclosing procedure scope.
+			first_cap := p.closure_capture_count
+			cap_count := u32(0)
+			cap_cur := n.d
+			for cap_cur != parser.NO_NODE {
+				cn := f.ast.nodes[cap_cur]
+				cname := node_tok_text(p, bc.file_index, cn.token)
+				by_ref := (cn.flags & parser.NODE_FLAG_BY_REF) != 0
+				// Reject duplicate capture names in the same capture list.
+				dup := false
+				for prev in u32(0) ..< cap_count {
+					if p.closure_captures[first_cap + prev].name == cname {
+						program_error(p, bc.file_index, cn.token, "duplicate capture in closure")
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					if bc.proc_symbol == 0 {
+						program_error(p, bc.file_index, cn.token, "cannot capture local variable outside a procedure")
+					} else {
+						outer_lid, found_outer := body_lookup_local(bc, cname)
+						if !found_outer {
+							eb := strings.builder_make(0, memory.arena_allocator(p.arena))
+							_, _ = strings.builder_write_string(&eb, "cannot capture '")
+							_, _ = strings.builder_write_string(&eb, cname)
+							_, _ = strings.builder_write_string(&eb, "': not a local variable in enclosing scope")
+							program_error(p, bc.file_index, cn.token, strings.to_string(&eb))
+						} else {
+							cap_t := p.locals[outer_lid].type_id
+							ensure_type_layout(p, cap_t)
+							p.closure_captures[p.closure_capture_count] = Closure_Capture{
+								name           = cname,
+								outer_local_id = outer_lid,
+								inner_local_id = NO_INDEX_U32,
+								type_id        = cap_t,
+								is_by_ref      = by_ref,
+							}
+							p.closure_capture_count += 1
+							cap_count += 1
+						}
+					}
+				}
+				cap_cur = cn.next
+			}
+
+			// Synthesize stack-allocated anonymous env struct in the enclosing frame if captures > 0.
+			env_type := TYPE_INVALID
+			env_lid := NO_INDEX_U32
+			if cap_count > 0 {
+				env_first_field := p.field_count
+				env_offset := u32(0)
+				env_align := u32(1)
+				for ci_k in u32(0) ..< cap_count {
+					cap := &p.closure_captures[first_cap + ci_k]
+					ftid := cap.type_id
+					if cap.is_by_ref {
+						ftid = type_pointer(p, cap.type_id, false)
+					}
+					ensure_type_layout(p, ftid)
+					fsz := p.types[ftid].size
+					fal := p.types[ftid].align
+					if fal < 1 do fal = 1
+					if fal > env_align do env_align = fal
+					env_offset = u32(memory.align_forward(int(env_offset), int(fal)))
+					p.fields[p.field_count] = Field_Info{
+						name    = cap.name,
+						type_id = ftid,
+						offset  = env_offset,
+					}
+					cap.env_field_offset = env_offset
+					env_offset += fsz
+					p.field_count += 1
+				}
+				env_size := u32(memory.align_forward(int(env_offset), int(env_align)))
+				if env_size == 0 do env_size = 1
+				env_type = Type_Id(p.type_count)
+				p.type_count += 1
+				p.types[env_type] = Type_Info{
+					kind         = .Struct,
+					is_anonymous = true,
+					size         = env_size,
+					align        = env_align,
+					first_field  = env_first_field,
+					field_count  = cap_count,
+					layout_done  = true,
+				}
+				env_lid = body_alloc_local_only(bc, "__closure_env", env_type, false, 0, false)
+			}
+
+			anon_b := strings.builder_make(0, memory.arena_allocator(p.arena))
+			_, _ = strings.builder_write_string(&anon_b, "__closure_proc_")
+			_, _ = strings.builder_write_i64(&anon_b, i64(p.symbol_count))
+			anon_name := strings.to_string(&anon_b)
+			ci_idx := p.closure_count
+			p.closure_count += 1
+			asid := module_add_symbol(p, bc.module_index, Symbol_Info{
+				kind               = .Proc,
+				name               = anon_name,
+				file_index         = bc.file_index,
+				decl_node          = node,
+				type_id            = fn_proc_tid,
+				is_pure            = is_pure_lit,
+				calling_convention = lit_conv,
+				abi_id             = lit_abi_id,
+				nested_scope       = capture_nested_scope(p, bc),
+				closure_info_id    = ci_idx + 1,
+			})
+			p.closures[ci_idx] = Closure_Info{
+				proc_sym        = asid,
+				env_type        = env_type,
+				env_local_id    = env_lid,
+				first_capture   = first_cap,
+				capture_count   = cap_count,
+				is_thunk        = false,
+				closure_type    = closure_tid,
+				plain_proc_type = user_ptype,
+			}
+			f.node_symbols[node] = asid
 			check_proc_defaults(p, asid)
+			result = closure_tid
+		} else {
+			// Lift plain procedure literal into an anonymous top-level procedure symbol.
+			anon_b := strings.builder_make(0, memory.arena_allocator(p.arena))
+			_, _ = strings.builder_write_string(&anon_b, "__anon_proc_")
+			_, _ = strings.builder_write_i64(&anon_b, i64(p.symbol_count))
+			anon_name := strings.to_string(&anon_b)
+			ptype := TYPE_VOID
+			if !is_poly_lit {
+				ptype = resolve_proc_signature_abi(p, bc.file_index, n.a, n.b, lit_conv, lit_abi_id, false, is_pure_lit)
+				validate_proc_scope_rules(p, bc.file_index, n.token, ptype, is_expand_lit)
+			}
+			asid := module_add_symbol(p, bc.module_index, Symbol_Info{
+				kind               = .Proc,
+				name               = anon_name,
+				file_index         = bc.file_index,
+				decl_node          = node,
+				type_id            = ptype,
+				is_polymorphic     = is_poly_lit,
+				is_expand          = is_expand_lit,
+				is_pure            = is_pure_lit,
+				calling_convention = lit_conv,
+				abi_id             = lit_abi_id,
+				nested_scope       = capture_nested_scope(p, bc),
+			})
+			f.node_symbols[node] = asid
+			if !is_poly_lit {
+				check_proc_defaults(p, asid)
+			}
+			result = ptype
 		}
-		result = ptype
 	} else if n.kind == .Expr_Is {
 		subj_t := check_expr(bc, n.a, TYPE_INVALID)
 		if subj_t == TYPE_INVALID do return TYPE_INVALID
@@ -1614,12 +1750,12 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 				is_nil_side := lt == TYPE_NIL || rt == TYPE_NIL || f.ast.nodes[n.a].kind == .Expr_Nil || f.ast.nodes[n.b].kind == .Expr_Nil
 				bad_cmp := false
 				if ordered {
-					if cu.kind == .Union || cu.kind == .Struct || cu.kind == .Array || cu.kind == .Slice || cu.kind == .Rel_Slice || cu.kind == .Any {
+					if cu.kind == .Union || cu.kind == .Struct || cu.kind == .Array || cu.kind == .Slice || cu.kind == .Rel_Slice || cu.kind == .Any || cu.kind == .Closure {
 						bad_cmp = true
 					}
 				} else {
 					union_nil := cu.kind == .Union && !cu.is_no_nil && is_nil_side
-					slice_nil := (cu.kind == .Slice || cu.kind == .Rel_Slice || cu.kind == .Any) && is_nil_side
+					slice_nil := (cu.kind == .Slice || cu.kind == .Rel_Slice || cu.kind == .Any || cu.kind == .Closure) && is_nil_side
 					if !union_nil && !slice_nil && !type_is_equality_comparable(p, cmp_t) {
 						bad_cmp = true
 					}
@@ -1916,6 +2052,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 		target_type := resolve_type_node(p, bc.file_index, n.a)
 		src_t := check_expr(bc, n.b, TYPE_INVALID)
 		checker_record_any_coercion(bc, n.b, target_type, src_t)
+		maybe_register_closure_coercion(p, target_type, src_t, bc.file_index, n.b, bc.module_index)
 		result = target_type
 	} else if n.kind == .Expr_Transmute {
 		target_type := resolve_type_node(p, bc.file_index, n.a)
@@ -3086,19 +3223,24 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 					called_sym = inst_sym
 					result = p.types[inst_type].return_type
 				} else {
-					if callee_type == TYPE_INVALID || p.types[callee_type].kind != .Proc {
+					if callee_type == TYPE_INVALID || (p.types[callee_type].kind != .Proc && p.types[callee_type].kind != .Closure) {
 						program_error(p, bc.file_index, n.token, "callee is not a procedure")
 						return TYPE_INVALID
 					}
 					if !bind_call_args_checked(bc, node, callee_type) do return TYPE_INVALID
-					f.node_symbols[node] = callee_sym
-					called_sym = callee_sym
+					if p.types[callee_type].kind == .Closure {
+						f.node_symbols[node] = 0
+						called_sym = 0
+					} else {
+						f.node_symbols[node] = callee_sym
+						called_sym = callee_sym
+					}
 					result = p.types[callee_type].return_type
 				}
 				callee_is_pure := false
 				if called_sym > 0 && called_sym < p.symbol_count && p.symbols[called_sym].kind == .Proc {
 					callee_is_pure = p.symbols[called_sym].is_pure
-				} else if callee_type != TYPE_INVALID && p.types[callee_type].kind == .Proc {
+				} else if callee_type != TYPE_INVALID && (p.types[callee_type].kind == .Proc || p.types[callee_type].kind == .Closure) {
 					callee_is_pure = p.types[callee_type].is_pure
 				}
 				if bc.in_pure_proc && !callee_is_pure {
@@ -3120,7 +3262,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 						} else if p.parallel_mode {
 							p.parallel_abort = true
 						}
-					} else if callee_type != TYPE_INVALID && p.types[callee_type].kind == .Proc && abi_has_context(p, p.types[callee_type].abi_id) {
+					} else if callee_type != TYPE_INVALID && (p.types[callee_type].kind == .Proc || p.types[callee_type].kind == .Closure) && abi_has_context(p, p.types[callee_type].abi_id) {
 						p.symbols[bc.proc_symbol].calls_indirect_ctx = true
 					}
 				}
@@ -3133,6 +3275,9 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 		result = TYPE_TYPEID
 	}
 
+	if expected != TYPE_INVALID && result != TYPE_INVALID {
+		maybe_register_closure_coercion(p, expected, result, bc.file_index, node, bc.module_index)
+	}
 	f.node_types[node] = result
 	return result
 }

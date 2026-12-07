@@ -25,6 +25,8 @@
 @(private = "file") LPF_MAX_REFS  :: 256
 @(private = "file") LPF_MAX_TOKS  :: 4096
 
+@(private = "file") LPF_COLLECTIONS_ARENA_BYTES :: 64 * 1024
+
 @(private = "file")
 Lpf_Server :: struct {
 	ch:         transport.Channel,
@@ -36,21 +38,31 @@ Lpf_Server :: struct {
 	dirty_docs:         [LPF_MAX_DIRTY]u32,
 	dirty_count:        int,
 	shutdown_requested: bool,
+	workspace_root:     string,
+
+	// Cached `build.fm` collection discovery (reset on directory change or `Doc_Save`).
+	collections_arena:           memory.Arena,
+	collections_mark:            memory.Arena_Mark,
+	collections_dir:             string,
+	discovered_collections:      [MAX_CLI_COLLECTIONS]Cli_Pair,
+	discovered_collection_count: int,
 
 	// Reusable demand-paged arena holding the most recently checked Formula program.
-	check_arena:     ^memory.Arena,
-	check_mark:      memory.Arena_Mark,
-	checked_valid:   bool,
-	checked_doc_id:  u32,
-	checked_rev:     u64,
-	checked_target:  checker.File_Id,
-	checked_program: checker.Program,
-	diags:           [LPF_MAX_DIAGS]wire.Diagnostic_Input,
-	diag_count:      int,
-	tok_buf:         [LPF_MAX_TOKS]wire.Semantic_Token,
-	comp_buf:        [LPF_MAX_COMPS]wire.Completion_Input,
-	sym_buf:         [LPF_MAX_SYMS]wire.Symbol_Input,
-	ref_buf:         [LPF_MAX_REFS]wire.Location_Input,
+	check_arena:          ^memory.Arena,
+	check_mark:           memory.Arena_Mark,
+	checked_valid:        bool,
+	checked_doc_id:       u32,
+	checked_rev:          u64,
+	checked_content_hash: u64,
+	checked_content_len:  int,
+	checked_target:       checker.File_Id,
+	checked_program:      checker.Program,
+	diags:                [LPF_MAX_DIAGS]wire.Diagnostic_Input,
+	diag_count:           int,
+	tok_buf:              [LPF_MAX_TOKS]wire.Semantic_Token,
+	comp_buf:             [LPF_MAX_COMPS]wire.Completion_Input,
+	sym_buf:              [LPF_MAX_SYMS]wire.Symbol_Input,
+	ref_buf:              [LPF_MAX_REFS]wire.Location_Input,
 }
 
 @(private = "file")
@@ -89,23 +101,47 @@ lpf_mark_dirty :: proc(s: ^Lpf_Server, doc_id: u32) {
 // ---- Formula real checker integration ----
 
 @(private = "file")
-lpf_diag_callback :: proc(ctx: rawptr, file_index: checker.File_Id, start: u32, length: u32, message: string) {
-	s := (^Lpf_Server)(ctx)
-	if s == nil || s.diag_count >= LPF_MAX_DIAGS do return
-	p := &s.checked_program
-	// Filter diagnostics to the active document when file_index is known.
-	if file_index != checker.NO_FILE && int(file_index) < int(p.file_count) {
-		if len(p.override_path) > 0 && p.files[file_index].path != p.override_path {
-			return
-		}
+lpf_hash_document :: proc "contextless" (path: string, src: string) -> u64 {
+	h := u64(14695981039346656037)
+	pbytes := transmute([]u8)path
+	for b in pbytes {
+		h = (h ~ u64(b)) * 1099511628211
 	}
-	s.diags[s.diag_count] = wire.Diagnostic_Input{
-		start    = start,
-		len      = length,
-		severity = .Error,
-		message  = message,
+	h = (h ~ 0xFF) * 1099511628211
+	sbytes := transmute([]u8)src
+	for b in sbytes {
+		h = (h ~ u64(b)) * 1099511628211
 	}
-	s.diag_count += 1
+	return h
+}
+
+@(private = "file")
+lpf_copy_string :: proc(arena: ^memory.Arena, text: string) -> string {
+	if len(text) == 0 do return ""
+	buf, ok := memory.arena_allocate_bytes(arena, len(text), 1)
+	if !ok do return ""
+	_ = memory.bytes_copy(buf, transmute([]u8)text)
+	return transmute(string)buf
+}
+
+@(private = "file")
+lpf_resolve_collections :: proc(s: ^Lpf_Server, doc_path: string) -> []Cli_Pair {
+	search_path := doc_path if len(doc_path) > 0 else s.workspace_root
+	if len(search_path) == 0 do return nil
+
+	dir_key := search_path if os.is_dir(search_path) else checker.path_folder(search_path)
+	if dir_key == s.collections_dir && len(s.collections_dir) > 0 {
+		return s.discovered_collections[:s.discovered_collection_count]
+	}
+
+	memory.arena_reset(&s.collections_arena, s.collections_mark)
+	s.collections_dir = lpf_copy_string(&s.collections_arena, dir_key)
+	count := discover_build_fm_collections(&s.collections_arena, search_path, s.discovered_collections[:], 0)
+	if count == 0 && len(s.workspace_root) > 0 && search_path != s.workspace_root {
+		count = discover_build_fm_collections(&s.collections_arena, s.workspace_root, s.discovered_collections[:], 0)
+	}
+	s.discovered_collection_count = count
+	return s.discovered_collections[:count]
 }
 
 @(private = "file")
@@ -113,32 +149,69 @@ lpf_ensure_checked :: proc(s: ^Lpf_Server, doc: ^transport.Document) -> bool {
 	if s.checked_valid && s.checked_doc_id == doc.doc_id && s.checked_rev == doc.rev {
 		return true
 	}
+
+	eff_path := doc.path
+	if len(eff_path) == 0 do eff_path = "buffer.fm"
+	src := string(transport.store_text(doc))
+	content_hash := lpf_hash_document(eff_path, src)
+
+	// Skip redundant re-check when a revision bump carries identical path and content.
+	if s.checked_valid && s.checked_doc_id == doc.doc_id && s.checked_content_len == len(src) && s.checked_content_hash == content_hash {
+		s.checked_rev = doc.rev
+		return true
+	}
+
 	memory.arena_reset(s.check_arena, s.check_mark)
 	s.checked_valid = false
 	s.diag_count = 0
 	s.checked_target = checker.NO_FILE
 
-	program, ok := checker.program_create(s.check_arena)
-	if !ok do return false
+	program := checker.program_create(s.check_arena) or_return
 	s.checked_program = program
 	p := &s.checked_program
 
-	apply_cli_options(p, nil, nil, default_target_os())
+	collections := lpf_resolve_collections(s, doc.path)
+	apply_cli_options(p, collections, nil, default_target_os())
 	p.thread_count = 1
-	eff_path := doc.path
-	if len(eff_path) == 0 do eff_path = "buffer.fm"
 	norm_path := checker.path_normalize(s.check_arena, eff_path)
 	p.override_path = norm_path
-	p.override_source = string(transport.store_text(doc))
-	p.diag_hook = lpf_diag_callback
-	p.diag_ctx = rawptr(s)
+	p.override_source = src
+	p.diag_hook = proc[s](file_index: checker.File_Id, start: u32, length: u32, message: string) {
+		if s == nil || s.diag_count >= LPF_MAX_DIAGS do return
+		prog := &s.checked_program
+		// Filter diagnostics to the active document when file_index is known.
+		if file_index != checker.NO_FILE && int(file_index) < int(prog.file_count) {
+			if len(prog.override_path) > 0 && prog.files[file_index].path != prog.override_path {
+				return
+			}
+		}
+		s.diags[s.diag_count] = wire.Diagnostic_Input{
+			start    = start,
+			len      = length,
+			severity = .Error,
+			message  = message,
+		}
+		s.diag_count += 1
+	}
+	defer { p.diag_hook = nil }
 
 	_ = checker.load_program(p, norm_path)
 	if p.file_count > 0 {
 		_ = checker.check_program(p)
+		for fi in u32(0) ..< p.file_count {
+			if p.files[fi].path == norm_path {
+				s.checked_target = checker.File_Id(fi)
+				break
+			}
+		}
+		if s.checked_target == checker.NO_FILE {
+			s.checked_target = 0
+		}
 	}
 	s.checked_doc_id = doc.doc_id
 	s.checked_rev = doc.rev
+	s.checked_content_hash = content_hash
+	s.checked_content_len = len(src)
 	s.checked_valid = true
 	return true
 }
@@ -336,10 +409,17 @@ lpf_handle_tokens :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) {
 		range_end = q.start + q.len
 	}
 
-	tok_arena_buf: [64 * 1024]u8
-	tok_arena := memory.arena_make(tok_arena_buf[:])
-	toks, ok := lexer.tokenize(src, memory.arena_allocator(&tok_arena))
-	if !ok do return
+	// Reuse already-lexed tokens from the cached checked program when available.
+	tok_mark := memory.arena_mark(s.check_arena)
+	defer memory.arena_reset(s.check_arena, tok_mark)
+	token_slice: []lexer.Token = nil
+	if s.checked_valid && s.checked_doc_id == doc.doc_id && s.checked_rev == doc.rev && s.checked_target != checker.NO_FILE && int(s.checked_target) < int(s.checked_program.file_count) {
+		token_slice = s.checked_program.files[s.checked_target].ast.tokens
+	} else {
+		toks, ok := lexer.tokenize(src, memory.arena_allocator(s.check_arena))
+		if !ok do return
+		token_slice = toks.tokens
+	}
 
 	max_out := (len(s.tx_scratch) - size_of(wire.Tokens_Header)) / size_of(wire.Semantic_Token)
 	if max_out > LPF_MAX_TOKS do max_out = LPF_MAX_TOKS
@@ -348,7 +428,7 @@ lpf_handle_tokens :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) {
 	base_byte := u32(0)
 	prev_start := u32(0)
 	truncated := false
-	for tok in toks.tokens {
+	for tok in token_slice {
 		if tok.kind == .End_Of_File do break
 		if tok.start + tok.length <= q.start do continue
 		if tok.start >= range_end do break
@@ -421,6 +501,8 @@ lpf_handle_hover :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) {
 	if doc == nil || !doc.complete do return
 
 	_ = lpf_ensure_checked(s, doc)
+	query_mark := memory.arena_mark(s.check_arena)
+	defer memory.arena_reset(s.check_arena, query_mark)
 	src := string(transport.store_text(doc))
 	word, wstart, wlen, qmod := lpf_word_at(src, q.byte_offset)
 
@@ -470,6 +552,8 @@ lpf_handle_definition :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u
 	if doc == nil || !doc.complete do return
 
 	_ = lpf_ensure_checked(s, doc)
+	query_mark := memory.arena_mark(s.check_arena)
+	defer memory.arena_reset(s.check_arena, query_mark)
 	src := string(transport.store_text(doc))
 	word, _, _, qmod := lpf_word_at(src, q.byte_offset)
 
@@ -513,6 +597,8 @@ lpf_handle_completion :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u
 	if doc == nil || !doc.complete do return
 
 	_ = lpf_ensure_checked(s, doc)
+	query_mark := memory.arena_mark(s.check_arena)
+	defer memory.arena_reset(s.check_arena, query_mark)
 	src := string(transport.store_text(doc))
 	prefix, rep_start, rep_len, dot_mod := lpf_prefix_before(src, q.byte_offset)
 
@@ -567,6 +653,8 @@ lpf_handle_signature :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8
 	if doc == nil || !doc.complete do return
 
 	_ = lpf_ensure_checked(s, doc)
+	query_mark := memory.arena_mark(s.check_arena)
+	defer memory.arena_reset(s.check_arena, query_mark)
 	src := string(transport.store_text(doc))
 	pos := int(q.byte_offset)
 	if pos > len(src) do pos = len(src)
@@ -677,6 +765,8 @@ lpf_handle_symbols :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) 
 	if doc == nil || !doc.complete do return
 
 	_ = lpf_ensure_checked(s, doc)
+	query_mark := memory.arena_mark(s.check_arena)
+	defer memory.arena_reset(s.check_arena, query_mark)
 	sym_count := 0
 	if s.checked_valid {
 		p := &s.checked_program
@@ -725,6 +815,8 @@ lpf_handle_references :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u
 	if doc == nil || !doc.complete do return
 
 	_ = lpf_ensure_checked(s, doc)
+	query_mark := memory.arena_mark(s.check_arena)
+	defer memory.arena_reset(s.check_arena, query_mark)
 	src := string(transport.store_text(doc))
 	word, _, _, qmod := lpf_word_at(src, q.byte_offset)
 	include_decl := (q.aux & 1) != 0
@@ -746,16 +838,11 @@ lpf_handle_references :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u
 			}
 		}
 
-		ref_mark := memory.arena_mark(s.check_arena)
-		defer memory.arena_reset(s.check_arena, ref_mark)
-
 		for fi in u32(0) ..< p.file_count {
 			if ref_count >= LPF_MAX_REFS do break
 			f := &p.files[fi]
 			if f.module_index != 0 do continue
 			fsrc := f.ast.source
-			toks, tok_ok := lexer.tokenize(fsrc, memory.arena_allocator(s.check_arena))
-			if !tok_ok do continue
 
 			is_active := false
 			if len(p.override_path) > 0 && f.path == p.override_path {
@@ -766,7 +853,7 @@ lpf_handle_references :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u
 			loc_doc_id := u32(0)
 			if is_active do loc_doc_id = hdr.doc_id
 
-			for tok in toks.tokens {
+			for tok in f.ast.tokens {
 				if tok.kind == .End_Of_File do break
 				if tok.kind != .Identifier do continue
 				if fsrc[tok.start : tok.start + tok.length] != word do continue
@@ -802,6 +889,17 @@ lpf_handle_references :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u
 lpf_handle_message :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) {
 	switch hdr.kind {
 	case .Hello:
+		if hello, hok := wire.decode_hello(payload); hok && len(hello.root_path) > 0 {
+			if len(s.workspace_root) > 0 {
+				memory.free(transmute([]u8)s.workspace_root, s.alloc)
+				s.workspace_root = ""
+			}
+			if root_copy, rerr := memory.make_slice(u8, len(hello.root_path), s.alloc); rerr == .None {
+				_ = memory.bytes_copy(root_copy, transmute([]u8)hello.root_path)
+				s.workspace_root = transmute(string)root_copy
+			}
+			s.collections_dir = ""
+		}
 		if out_pay, enc_ok := wire.encode_hello_ack(s.tx_scratch, LPF_PROVIDER_CAPS, LPF_PROVIDER_NAME); enc_ok {
 			_ = lpf_send(s, wire.Msg_Header{kind = .Hello_Ack, req_id = hdr.req_id}, out_pay)
 		}
@@ -824,7 +922,10 @@ lpf_handle_message :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) 
 		if s.checked_valid && s.checked_doc_id == hdr.doc_id {
 			s.checked_valid = false
 		}
-	case .Doc_Save, .Cancel:
+	case .Doc_Save:
+		// Refresh `build.fm` collection discovery on save in case the user edited `build.fm`.
+		s.collections_dir = ""
+	case .Cancel:
 	case .Query_Tokens:
 		lpf_handle_tokens(s, hdr, payload)
 	case .Query_Hover:
@@ -881,12 +982,19 @@ command_lpf :: proc(arena: ^memory.Arena, fd: i32, shm_size: u64) -> int {
 	if srv_err != .None do return 5
 	defer memory.free(srv, alloc)
 
+	col_slab, col_err := memory.make_slice(u8, LPF_COLLECTIONS_ARENA_BYTES, alloc)
+	if col_err != .None do return 5
+	defer memory.free(col_slab, alloc)
+	defer if len(srv.workspace_root) > 0 do memory.free(transmute([]u8)srv.workspace_root, alloc)
+
 	srv.ch = ch
 	transport.store_init(&srv.store, alloc)
 	defer transport.store_destroy(&srv.store)
 	srv.rx_scratch = rx
 	srv.tx_scratch = tx
 	srv.alloc = alloc
+	srv.collections_arena = memory.arena_make(col_slab)
+	srv.collections_mark = memory.arena_mark(&srv.collections_arena)
 	srv.check_arena = arena
 	srv.check_mark = memory.arena_mark(arena)
 

@@ -142,11 +142,261 @@ emit_no_alias_slice_checks :: proc(cg: ^Codegen, sym_id: u32) {
 	}
 }
 
+emit_closure_thunk_procedure :: proc(cg: ^Codegen, sym_id: u32) {
+	p := cg.program
+	sym := &p.symbols[sym_id]
+	ci := &p.closures[sym.closure_info_id - 1]
+	fpt := &p.types[sym.type_id] // (__closure_env: rawptr, user_params...) -> R
+	ppt := &p.types[ci.plain_proc_type] // (user_params...) -> R
+	proc_abi := abi_descriptor_for_proc_type(cg, sym.type_id)
+
+	sym.code_offset = cg.code.length
+	cg.proc_symbol = sym_id
+	cg.proc_type = sym.type_id
+	cg.is_entry_main = false
+	cg.frame_size = sym.frame_size
+	cg.stack_delta = 0
+	cg.code.branch_count = 0
+	cg.code.label_boundary = cg.code.length
+	buf_reset_peephole(&cg.code)
+
+	if cg.release && !cg.no_simd {
+		if ssa_emit_procedure(cg, sym_id) {
+			cg.ssa_proc_count += 1
+			return
+		}
+	}
+	cg.ast_proc_count += 1
+
+	uses_sret := abi_uses_indirect_return(p, &proc_abi, sym.type_id)
+	frame_sz := u32(memory.align_forward(int(sym.frame_size) + 16, 16))
+
+	emit_push(&cg.code, REG_RBP)
+	emit_mov_rr(&cg.code, REG_RBP, REG_RSP)
+	emit_sub_rsp_probed(cg, frame_sz)
+
+	// 1. Spill incoming thunk parameters (`0 ..< fpt.field_count`) into `sym.first_local + pi`.
+	if abi_uses_register_arguments(&proc_abi) && proc_abi.slot_pairing == .Independent {
+		int_reg_count := u32(proc_abi.integer_argument_count)
+		flt_reg_count := u32(proc_abi.float_argument_count)
+		spill_bytes := u32(memory.align_forward(int((int_reg_count + flt_reg_count) * 8), 16))
+		emit_sub_ri32(&cg.code, REG_RSP, i32(spill_bytes))
+		for ri in u32(0) ..< int_reg_count {
+			emit_store_mem(&cg.code, REG_RSP, i32(ri * 8), abi_integer_argument_register(&proc_abi, ri), 8)
+		}
+		for fi in u32(0) ..< flt_reg_count {
+			emit_movsf_store(&cg.code, REG_RSP, i32((int_reg_count + fi) * 8), abi_float_argument_register(&proc_abi, fi), true)
+		}
+		if uses_sret {
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+			emit_store_mem(&cg.code, REG_RBP, -8, REG_RAX, 8)
+		}
+		int_idx := u32(0)
+		if uses_sret do int_idx = 1
+		flt_idx := u32(0)
+		stack_idx := u32(0)
+		for pi in u32(0) ..< fpt.field_count {
+			lid := sym.first_local + pi
+			loc := p.locals[lid]
+			sz := p.types[loc.type_id].size
+			if is_scalar_type(p, loc.type_id) && checker.type_is_float(p, loc.type_id) {
+				if flt_idx < flt_reg_count {
+					emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32((int_reg_count + flt_idx) * 8), sz, false)
+					emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
+					flt_idx += 1
+				} else {
+					emit_load_mem(&cg.code, REG_RAX, REG_RBP, i32(16 + stack_idx * 8), sz, false)
+					emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
+					stack_idx += 1
+				}
+			} else if is_scalar_type(p, loc.type_id) {
+				if int_idx < int_reg_count {
+					emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(int_idx * 8), sz, false)
+					emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
+					int_idx += 1
+				} else {
+					emit_load_mem(&cg.code, REG_RAX, REG_RBP, i32(16 + stack_idx * 8), sz, false)
+					emit_store_mem(&cg.code, REG_RBP, loc.stack_offset, REG_RAX, sz)
+					stack_idx += 1
+				}
+			} else if proc_abi.aggregate_rule == .SysV_Eightbyte {
+				info := sysv_classify_type(p, loc.type_id)
+				if info.count > 0 && sysv_aggregate_fits_in_registers(info, int_idx, int_reg_count, flt_idx, flt_reg_count) {
+					for eb in u8(0) ..< info.count {
+						eb_off := loc.stack_offset + i32(eb) * 8
+						eb_sz := u32(info.sizes[eb])
+						if info.classes[eb] == .Sse {
+							emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32((int_reg_count + flt_idx) * 8), 8, false)
+							flt_idx += 1
+						} else {
+							emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(int_idx * 8), 8, false)
+							int_idx += 1
+						}
+						emit_store_eightbyte_from_gpr(cg, REG_RBP, eb_off, REG_RAX, REG_RDX, eb_sz)
+					}
+				} else if info.count > 0 {
+					emit_lea_mem(&cg.code, REG_RSI, REG_RBP, i32(16 + stack_idx * 8))
+					emit_lea_mem(&cg.code, REG_RDI, REG_RBP, loc.stack_offset)
+					emit_copy_bytes_const(&cg.code, sz)
+					stack_idx += (sz + 7) / 8
+				}
+			}
+		}
+		emit_add_ri32(&cg.code, REG_RSP, i32(spill_bytes))
+
+		// 2. Marshal user params (`1 ..< fpt.field_count`) into outgoing SysV call slots for `ppt`.
+		out_int_idx := u32(0)
+		if uses_sret do out_int_idx = 1
+		out_flt_idx := u32(0)
+		out_stack_idx := u32(0)
+		p_kind: [CALL_MAX_PARAMS]u8
+		p_slot: [CALL_MAX_PARAMS]u32
+		p_eb_cnt: [CALL_MAX_PARAMS]u8
+		p_eb_sse: [CALL_MAX_EIGHTBYTES]bool
+		p_eb_slot: [CALL_MAX_EIGHTBYTES]u32
+		for ui in u32(0) ..< ppt.field_count {
+			pf := p.fields[ppt.first_field + ui]
+			if is_scalar_type(p, pf.type_id) && checker.type_is_float(p, pf.type_id) {
+				if out_flt_idx < flt_reg_count {
+					p_kind[ui] = 1
+					p_slot[ui] = out_flt_idx
+					out_flt_idx += 1
+				} else {
+					p_kind[ui] = 2
+					p_slot[ui] = out_stack_idx
+					out_stack_idx += 1
+				}
+			} else if is_scalar_type(p, pf.type_id) {
+				if out_int_idx < int_reg_count {
+					p_kind[ui] = 0
+					p_slot[ui] = out_int_idx
+					out_int_idx += 1
+				} else {
+					p_kind[ui] = 2
+					p_slot[ui] = out_stack_idx
+					out_stack_idx += 1
+				}
+			} else {
+				info := sysv_classify_type(p, pf.type_id)
+				if info.count == 0 {
+					p_kind[ui] = 5
+				} else if sysv_aggregate_fits_in_registers(info, out_int_idx, int_reg_count, out_flt_idx, flt_reg_count) {
+					p_kind[ui] = 3
+					p_eb_cnt[ui] = info.count
+					for eb in u8(0) ..< info.count {
+						if info.classes[eb] == .Sse {
+							p_eb_sse[ui * 2 + u32(eb)] = true
+							p_eb_slot[ui * 2 + u32(eb)] = out_flt_idx
+							out_flt_idx += 1
+						} else {
+							p_eb_sse[ui * 2 + u32(eb)] = false
+							p_eb_slot[ui * 2 + u32(eb)] = out_int_idx
+							out_int_idx += 1
+						}
+					}
+				} else {
+					p_kind[ui] = 4
+					p_slot[ui] = out_stack_idx
+					out_stack_idx += (p.types[pf.type_id].size + 7) / 8
+				}
+			}
+		}
+		ovf_bytes := out_stack_idx * 8
+		gpr_off := ovf_bytes
+		xmm_off := gpr_off + int_reg_count * 8
+		total_out := u32(memory.align_forward(int(xmm_off + flt_reg_count * 8), 16))
+		if total_out > 0 do emit_sub_ri32(&cg.code, REG_RSP, i32(total_out))
+		if uses_sret {
+			emit_load_mem(&cg.code, REG_RAX, REG_RBP, -8, 8, false)
+			emit_store_mem(&cg.code, REG_RSP, i32(gpr_off), REG_RAX, 8)
+		}
+		for ui in u32(0) ..< ppt.field_count {
+			loc := p.locals[sym.first_local + 1 + ui]
+			sz := p.types[loc.type_id].size
+			if p_kind[ui] == 0 {
+				emit_load_mem(&cg.code, REG_RAX, REG_RBP, loc.stack_offset, sz, scalar_load_signed(p, loc.type_id))
+				emit_store_mem(&cg.code, REG_RSP, i32(gpr_off + p_slot[ui] * 8), REG_RAX, 8)
+			} else if p_kind[ui] == 1 {
+				emit_load_mem(&cg.code, REG_RAX, REG_RBP, loc.stack_offset, sz, false)
+				emit_store_mem(&cg.code, REG_RSP, i32(xmm_off + p_slot[ui] * 8), REG_RAX, 8)
+			} else if p_kind[ui] == 2 {
+				emit_load_mem(&cg.code, REG_RAX, REG_RBP, loc.stack_offset, sz, scalar_load_signed(p, loc.type_id))
+				emit_store_mem(&cg.code, REG_RSP, i32(p_slot[ui] * 8), REG_RAX, 8)
+			} else if p_kind[ui] == 3 {
+				for eb in u8(0) ..< p_eb_cnt[ui] {
+					emit_load_mem(&cg.code, REG_RAX, REG_RBP, loc.stack_offset + i32(eb) * 8, 8, false)
+					eidx := ui * 2 + u32(eb)
+					if p_eb_sse[eidx] {
+						emit_store_mem(&cg.code, REG_RSP, i32(xmm_off + p_eb_slot[eidx] * 8), REG_RAX, 8)
+					} else {
+						emit_store_mem(&cg.code, REG_RSP, i32(gpr_off + p_eb_slot[eidx] * 8), REG_RAX, 8)
+					}
+				}
+			} else if p_kind[ui] == 4 {
+				emit_lea_mem(&cg.code, REG_RSI, REG_RBP, loc.stack_offset)
+				emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(p_slot[ui] * 8))
+				emit_copy_bytes_const(&cg.code, sz)
+			}
+		}
+		for fi in u32(0) ..< out_flt_idx {
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, i32(xmm_off + fi * 8), 8, false)
+			emit_movq_xmm_gpr(&cg.code, abi_float_argument_register(&proc_abi, fi), REG_RAX)
+		}
+		for ri in u32(0) ..< out_int_idx {
+			emit_load_mem(&cg.code, abi_integer_argument_register(&proc_abi, ri), REG_RSP, i32(gpr_off + ri * 8), 8, false)
+		}
+		if ci.thunk_target_sym != 0 {
+			at := emit_call_rel32(&cg.code)
+			add_patch(cg, .Call_Rel32, at, ci.thunk_target_sym)
+		} else {
+			env_loc := p.locals[sym.first_local]
+			emit_load_mem(&cg.code, REG_R10, REG_RBP, env_loc.stack_offset, 8, false)
+			emit_call_reg(&cg.code, REG_R10)
+		}
+	} else {
+		// Stack ABI fallback (`!abi_uses_register_arguments`).
+		if uses_sret {
+			emit_store_mem(&cg.code, REG_RBP, -8, register_hardware_index(proc_abi.indirect_return_register), 8)
+		}
+		arg_total := param_block_total(p, ci.plain_proc_type)
+		blk_sz := u32(memory.align_forward(int(arg_total), 16))
+		if blk_sz > 0 do emit_sub_ri32(&cg.code, REG_RSP, i32(blk_sz))
+		for ui in u32(0) ..< ppt.field_count {
+			in_off := param_block_offset(p, sym.type_id, ui + 1)
+			out_off := param_block_offset(p, ci.plain_proc_type, ui)
+			sz := p.types[p.fields[ppt.first_field + ui].type_id].size
+			emit_lea_mem(&cg.code, REG_RSI, REG_RBP, 16 + i32(in_off))
+			emit_lea_mem(&cg.code, REG_RDI, REG_RSP, i32(out_off))
+			emit_copy_bytes_const(&cg.code, sz)
+		}
+		if uses_sret {
+			emit_load_mem(&cg.code, register_hardware_index(proc_abi.indirect_return_register), REG_RBP, -8, 8, false)
+		}
+		if ci.thunk_target_sym != 0 {
+			at := emit_call_rel32(&cg.code)
+			add_patch(cg, .Call_Rel32, at, ci.thunk_target_sym)
+		} else {
+			emit_load_mem(&cg.code, REG_R10, REG_RBP, 16, 8, false)
+			emit_call_reg(&cg.code, REG_R10)
+		}
+	}
+
+	// Epilogue: return registers (`RAX`/`RDX`/`XMM0`/`XMM1`) are already populated by the target call.
+	emit_mov_rr(&cg.code, REG_RSP, REG_RBP)
+	emit_pop(&cg.code, REG_RBP)
+	emit_ret(&cg.code)
+	sym.code_size = cg.code.length - sym.code_offset
+}
+
 emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 	p := cg.program
 	sym := &p.symbols[sym_id]
 	if sym.is_asm {
 		emit_asm_procedure(cg, sym_id)
+		return
+	}
+	if sym.closure_info_id != 0 && p.closures[sym.closure_info_id - 1].is_thunk {
+		emit_closure_thunk_procedure(cg, sym_id)
 		return
 	}
 	f := &p.files[sym.file_index]
@@ -799,6 +1049,24 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 
 	if !cg.release && !cg.is_entry_main {
 		emit_no_alias_slice_checks(cg, sym_id)
+	}
+
+	// Closure prologue: unpack captured variables from param 0 (`__closure_env`) into their `is_ref` local slots.
+	if sym.closure_info_id != 0 {
+		ci := &p.closures[sym.closure_info_id - 1]
+		if !ci.is_thunk && ci.capture_count > 0 {
+			emit_load_local(cg, REG_RCX, sym.first_local)
+			for ci_k in u32(0) ..< ci.capture_count {
+				cap := p.closure_captures[ci.first_capture + ci_k]
+				inner_loc := p.locals[cap.inner_local_id]
+				if cap.is_by_ref {
+					emit_load_mem(&cg.code, REG_RAX, REG_RCX, i32(cap.env_field_offset), 8, false)
+				} else {
+					emit_lea_mem(&cg.code, REG_RAX, REG_RCX, i32(cap.env_field_offset))
+				}
+				emit_store_mem(&cg.code, REG_RBP, inner_loc.stack_offset, REG_RAX, 8)
+			}
+		}
 	}
 
 	// Emit procedure body.

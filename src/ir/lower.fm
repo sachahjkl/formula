@@ -224,7 +224,7 @@ type_is_supported_aggregate :: proc(program: ^checker.Program, type_id: checker.
 		}
 		return true
 	}
-	if info.kind == .String do return true
+	if info.kind == .String || info.kind == .Closure do return true
 	if info.kind == .Array {
 		if info.index_enum != 0 do return false
 		if info.size == 0 do return false
@@ -541,6 +541,22 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 	f := &lower.program.files[lower.file_index]
 	n := f.ast.nodes[node]
 	switch n.kind {
+	case .Expr_Proc_Lit:
+		if (n.flags & parser.NODE_FLAG_CLOSURE) != 0 {
+			asid := f.node_symbols[node]
+			if asid > 0 && asid < lower.program.symbol_count && lower.program.symbols[asid].closure_info_id != 0 {
+				ci := &lower.program.closures[lower.program.symbols[asid].closure_info_id - 1]
+				if ci.env_local_id != checker.NO_INDEX_U32 && ci.env_local_id >= lower.first_local && ci.env_local_id < lower.first_local + lower.local_count {
+					lower.local_addr_taken[ci.env_local_id - lower.first_local] = true
+				}
+				for ci_k in u32(0) ..< ci.capture_count {
+					cap := lower.program.closure_captures[ci.first_capture + ci_k]
+					if cap.is_by_ref && cap.outer_local_id >= lower.first_local && cap.outer_local_id < lower.first_local + lower.local_count {
+						lower.local_addr_taken[cap.outer_local_id - lower.first_local] = true
+					}
+				}
+			}
+		}
 	case .Expr_Ident:
 		sym := f.node_symbols[node]
 		if sym >= checker.LOCAL_SYMBOL_BASE {
@@ -763,11 +779,106 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 	}
 }
 
+lower_closure_thunk_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_id: u32) -> (function: Ir_Function, ok: bool) #no_bounds_check {
+	sym := &program.symbols[symbol_id]
+	ci := &program.closures[sym.closure_info_id - 1]
+	fpt := &program.types[sym.type_id]
+	ppt := &program.types[ci.plain_proc_type]
+	if fpt.is_c_vararg || ppt.is_c_vararg do return Ir_Function{}, false
+	if fpt.return_type != checker.TYPE_VOID && (!type_is_supported(program, fpt.return_type) || type_is_vector_ir(program, fpt.return_type)) do return Ir_Function{}, false
+	abi := checker.abi_get_descriptor(program, fpt.abi_id)
+	if abi.return_kind != .Return do return Ir_Function{}, false
+	if ppt.field_count >= LOWER_MAX_CALL_ARGS do return Ir_Function{}, false
+	for pi in u32(0) ..< ppt.field_count {
+		pf := &program.fields[ppt.first_field + pi]
+		if !type_is_supported(program, pf.type_id) || type_is_vector_ir(program, pf.type_id) do return Ir_Function{}, false
+	}
+
+	function = ir_function_init(arena, symbol_id, sym.type_id, sym.uses_context)
+	entry := ir_block_add(&function)
+	needs_sret := fpt.return_count > 1 || (fpt.return_type != checker.TYPE_VOID && !type_is_scalar(program, fpt.return_type))
+	sret_v := NO_VALUE
+	if needs_sret {
+		sret_v = ir_value_new(&function, .Parameter, .Integer_64, entry)
+		function.operand_a[sret_v] = 0
+		function.flags[sret_v] = FLAG_PARAM_SRET
+		function.return_slot = sret_v
+		ir_block_append(&function, entry, sret_v)
+	}
+
+	// Param 0 is `__closure_env: rawptr` (holds dynamic proc pointer for dynamic thunks).
+	env_v := ir_value_new(&function, .Parameter, .Integer_64, entry)
+	function.operand_a[env_v] = 0
+	ir_block_append(&function, entry, env_v)
+
+	// Params 1 ..< fpt.field_count are forwarded directly to the target procedure.
+	arg_vals: [LOWER_MAX_CALL_ARGS]Value_Id
+	for ui in u32(0) ..< ppt.field_count {
+		pf := &program.fields[ppt.first_field + ui]
+		ir_t, is_sc := ir_type_from_checker(program, pf.type_id)
+		if is_sc {
+			pv := ir_value_new(&function, .Parameter, ir_t, entry)
+			function.operand_a[pv] = ui + 1
+			ir_block_append(&function, entry, pv)
+			arg_vals[ui] = pv
+		} else {
+			pv := ir_value_new(&function, .Parameter, .Integer_64, entry)
+			function.operand_a[pv] = ui + 1
+			function.flags[pv] = FLAG_PARAM_IN_MEMORY
+			ir_block_append(&function, entry, pv)
+			arg_vals[ui] = pv
+		}
+	}
+
+	ret_ir := Ir_Type.Void
+	if !needs_sret && fpt.return_type != checker.TYPE_VOID {
+		rok: bool
+		ret_ir, rok = ir_type_from_checker(program, fpt.return_type)
+		if !rok do return Ir_Function{}, false
+	}
+
+	call_v := ir_value_new(&function, .Call, ret_ir, entry)
+	function.operand_b[call_v] = u32(sret_v)
+	if ci.thunk_target_sym != 0 {
+		list_at := ir_list_add(&function, ppt.field_count)
+		for ui in u32(0) ..< ppt.field_count {
+			function.extra.items[list_at + 1 + ui] = u32(arg_vals[ui])
+		}
+		function.flags[call_v] = 0
+		function.operand_a[call_v] = ci.thunk_target_sym
+		function.operand_c[call_v] = list_at
+	} else {
+		list_at := ir_list_add(&function, ppt.field_count + 1)
+		function.extra.items[list_at + 1] = u32(env_v)
+		for ui in u32(0) ..< ppt.field_count {
+			function.extra.items[list_at + 2 + ui] = u32(arg_vals[ui])
+		}
+		function.flags[call_v] = FLAG_CALL_INDIRECT
+		function.operand_a[call_v] = 0
+		function.operand_c[call_v] = list_at
+		function.constants[call_v] = i64(ci.plain_proc_type)
+	}
+	ir_block_append(&function, entry, call_v)
+
+	ret_v := ir_value_new(&function, .Return, .Void, entry)
+	if !needs_sret && fpt.return_type != checker.TYPE_VOID {
+		function.operand_a[ret_v] = u32(call_v)
+	} else {
+		function.operand_a[ret_v] = u32(NO_VALUE)
+	}
+	ir_block_append(&function, entry, ret_v)
+	ir_resolve_operands(&function)
+	return function, true
+}
+
 // Lowers procedure `symbol_id` to Braun SSA IR. Returns `ok = false` cleanly on any unsupported feature.
 lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_id: u32, max_values: u32 = 0) -> (function: Ir_Function, ok: bool) #no_bounds_check {
 	if symbol_id == 0 || symbol_id >= program.symbol_count do return Ir_Function{}, false
 	sym := &program.symbols[symbol_id]
 	if sym.kind != .Proc || !sym.checked || sym.is_foreign || sym.is_polymorphic || sym.is_asm || sym.is_expand || sym.is_init do return Ir_Function{}, false
+	if sym.closure_info_id != 0 && program.closures[sym.closure_info_id - 1].is_thunk {
+		return lower_closure_thunk_procedure(arena, program, symbol_id)
+	}
 	if sym.local_count > LOWER_MAX_LOCALS do return Ir_Function{}, false
 
 	f := &program.files[sym.file_index]
@@ -927,6 +1038,34 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 		} else {
 			z := ir_constant_new(&function, lower.local_types[rel], 0)
 			lower_write_variable(&lower, rel, entry, z)
+		}
+	}
+
+	// Closure prologue: initialize each capture's `is_ref` SSA pointer variable from param 0 (`__closure_env`).
+	if sym.closure_info_id != 0 {
+		ci := &program.closures[sym.closure_info_id - 1]
+		if !ci.is_thunk && ci.capture_count > 0 {
+			env_ptr := NO_VALUE
+			if lower.local_is_slot[0] {
+				env_ptr = lower_load(&lower, lower.local_slots[0], .Integer_64, 0)
+			} else {
+				env_ptr = lower_read_variable(&lower, 0, entry)
+			}
+			for ci_k in u32(0) ..< ci.capture_count {
+				cap := program.closure_captures[ci.first_capture + ci_k]
+				rel := cap.inner_local_id - sym.first_local
+				if cap.is_by_ref {
+					ptr_v := lower_load(&lower, env_ptr, .Integer_64, i64(cap.env_field_offset))
+					lower_write_variable(&lower, rel, entry, ptr_v)
+				} else {
+					ptr_v := env_ptr
+					if cap.env_field_offset != 0 {
+						off_c := ir_constant_new(&function, .Integer_64, i64(cap.env_field_offset))
+						ptr_v = lower_binary(&lower, .Add, .Integer_64, env_ptr, off_c)
+					}
+					lower_write_variable(&lower, rel, entry, ptr_v)
+				}
+			}
 		}
 	}
 

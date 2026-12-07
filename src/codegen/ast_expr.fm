@@ -3061,6 +3061,21 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 			emit_setcc_al(&cg.code, CC_E if tk == .Equal_Equal else CC_NE)
 			return
 		}
+		// Closure == nil / != nil (check fn pointer at offset 0 == 0).
+		if (tk == .Equal_Equal || tk == .Bang_Equal) && (p.types[lt].kind == .Closure || p.types[rt].kind == .Closure) {
+			cl_node := n.a
+			if f.ast.nodes[n.a].kind == .Expr_Nil || lt == checker.TYPE_NIL do cl_node = n.b
+			cg_sub_rsp(cg, 16)
+			emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+			emit_expr_into(cg, cl_node, REG_RDI)
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 0, 8, false)
+			cg_add_rsp(cg, 16)
+			emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+			cc := CC_NE
+			if tk == .Equal_Equal do cc = CC_E
+			emit_setcc_al(&cg.code, cc)
+			return
+		}
 		// Union == nil / != nil (check tag == 0 / != 0, or pointer == 0 for niche Maybe(^T)).
 		is_nil_cmp := f.ast.nodes[n.a].kind == .Expr_Nil || f.ast.nodes[n.b].kind == .Expr_Nil || lt == checker.TYPE_NIL || rt == checker.TYPE_NIL
 		if (tk == .Equal_Equal || tk == .Bang_Equal) && is_nil_cmp && (p.types[lt].kind == .Union || p.types[rt].kind == .Union) {
@@ -4731,6 +4746,37 @@ emit_expr_to_type :: proc(cg: ^Codegen, node: u32, dst_reg: u8, dst_type: checke
 		emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
 		return
 	}
+	if dst_type != checker.TYPE_INVALID && p.types[checker.type_unwrap_distinct(p, dst_type)].kind == .Closure {
+		if src_type == checker.TYPE_NIL || f.ast.nodes[node].kind == .Expr_Nil {
+			emit_mov_ri64(&cg.code, REG_RAX, 0)
+			emit_store_mem(&cg.code, dst_reg, 0, REG_RAX, 8)
+			emit_store_mem(&cg.code, dst_reg, 8, REG_RAX, 8)
+			return
+		}
+		if src_type != checker.TYPE_INVALID && p.types[checker.type_unwrap_distinct(p, src_type)].kind == .Proc {
+			target_sym := checker.expr_const_proc_symbol(p, cg.file_index, node)
+			if target_sym != 0 {
+				thunk_sym := checker.find_closure_thunk(p, dst_type, target_sym)
+				emit_addr_patchable(cg, REG_RAX, .Proc_Addr64, thunk_sym)
+				emit_store_mem(&cg.code, dst_reg, 0, REG_RAX, 8)
+				emit_mov_ri64(&cg.code, REG_RAX, 0)
+				emit_store_mem(&cg.code, dst_reg, 8, REG_RAX, 8)
+				return
+			}
+			dyn_thunk := checker.find_closure_thunk(p, dst_type, 0)
+			cg_push(cg, dst_reg)
+			emit_expr_scalar(cg, node)
+			cg_pop(cg, REG_RDI)
+			emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
+			emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+			j_zero := emit_jcc(&cg.code, CC_E)
+			emit_addr_patchable(cg, REG_RAX, .Proc_Addr64, dyn_thunk)
+			patch_rel32(&cg.code, j_zero, cg.code.length)
+			buf_reset_peephole(&cg.code)
+			emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+			return
+		}
+	}
 	if dst_type != checker.TYPE_INVALID && p.types[dst_type].kind == .Union && src_type != dst_type {
 		ut := p.types[dst_type]
 		if src_type == checker.TYPE_NIL || f.ast.nodes[node].kind == .Expr_Nil {
@@ -4869,6 +4915,63 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 		emit_expr_scalar(cg, node)
 		cg_pop(cg, REG_RDI)
 		emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, sz)
+		return
+	}
+
+	// Closure literal `proc[captures](...) -> ... { ... }`: populate stack env struct and write `{ fn, env }`.
+	if n.kind == .Expr_Proc_Lit && (n.flags & parser.NODE_FLAG_CLOSURE) != 0 {
+		asid := f.node_symbols[node]
+		ci := &p.closures[p.symbols[asid].closure_info_id - 1]
+		cg_push(cg, dst_reg)
+		if ci.capture_count > 0 && ci.env_local_id != checker.NO_INDEX_U32 {
+			env_off := local_stack_offset(cg, ci.env_local_id)
+			for ci_k in u32(0) ..< ci.capture_count {
+				cap := p.closure_captures[ci.first_capture + ci_k]
+				outer_loc := p.locals[cap.outer_local_id]
+				if cap.is_by_ref {
+					if outer_loc.is_ref {
+						emit_load_mem(&cg.code, REG_RAX, REG_RBP, local_stack_offset(cg, cap.outer_local_id), 8, false)
+					} else if outer_loc.static_symbol != 0 {
+						emit_global_addr(cg, REG_RAX, outer_loc.static_symbol)
+					} else {
+						emit_lea_mem(&cg.code, REG_RAX, REG_RBP, local_stack_offset(cg, cap.outer_local_id))
+					}
+					emit_store_mem(&cg.code, REG_RBP, env_off + i32(cap.env_field_offset), REG_RAX, 8)
+				} else {
+					cap_sz := p.types[cap.type_id].size
+					if is_scalar_type(p, cap.type_id) {
+						oxmm := local_xmm(cg, cap.outer_local_id)
+						if oxmm != REG_NONE {
+							emit_movsf_store(&cg.code, REG_RBP, env_off + i32(cap.env_field_offset), oxmm, cap_sz != 4)
+						} else {
+							emit_load_local(cg, REG_RAX, cap.outer_local_id)
+							emit_store_mem(&cg.code, REG_RBP, env_off + i32(cap.env_field_offset), REG_RAX, cap_sz)
+						}
+					} else {
+						if outer_loc.is_ref {
+							emit_load_mem(&cg.code, REG_RSI, REG_RBP, local_stack_offset(cg, cap.outer_local_id), 8, false)
+						} else if outer_loc.static_symbol != 0 {
+							emit_global_addr(cg, REG_RSI, outer_loc.static_symbol)
+						} else {
+							emit_lea_mem(&cg.code, REG_RSI, REG_RBP, local_stack_offset(cg, cap.outer_local_id))
+						}
+						emit_lea_mem(&cg.code, REG_RDI, REG_RBP, env_off + i32(cap.env_field_offset))
+						emit_copy_bytes_const(&cg.code, cap_sz)
+					}
+				}
+			}
+			cg_pop(cg, REG_RDI)
+			emit_addr_patchable(cg, REG_RAX, .Proc_Addr64, asid)
+			emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+			emit_lea_mem(&cg.code, REG_RAX, REG_RBP, env_off)
+			emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
+		} else {
+			cg_pop(cg, REG_RDI)
+			emit_addr_patchable(cg, REG_RAX, .Proc_Addr64, asid)
+			emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
+			emit_mov_ri64(&cg.code, REG_RAX, 0)
+			emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
+		}
 		return
 	}
 
@@ -6110,7 +6213,7 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 			cg_pop(cg, REG_RDI)
 			return
 		}
-		if n.kind == .Expr_Cast && tid != checker.TYPE_INVALID && p.types[tid].kind == .Any {
+		if n.kind == .Expr_Cast && tid != checker.TYPE_INVALID && (p.types[tid].kind == .Any || p.types[checker.type_unwrap_distinct(p, tid)].kind == .Closure) {
 			emit_expr_to_type(cg, n.b, dst_reg, tid)
 			return
 		}

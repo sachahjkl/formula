@@ -319,6 +319,21 @@ check_proc_body :: proc(c: ^Compiler, sym_id: u32) {
 		_ = bc_add_local(&bc, f.name, f.type_id, true, i)
 	}
 
+	// Bind captured variables for scoped closures as synthetic env-backed locals.
+	if dn.kind == .Expr_Proc_Lit && (dn.flags & NF_CLOSURE) != 0 {
+		cur_cap := dn.d
+		for cur_cap != NO_NODE {
+			cn := c.nodes[cur_cap]
+			cname := tok_text(c, s.file_id, cn.tok)
+			rel := bc_add_local(&bc, cname, cn.type_id, false, 0)
+			loc := &c.locals[bc.first_local + rel]
+			loc.is_cap = true
+			loc.cap_by_ref = (cn.flags & NF_BY_REF) != 0
+			loc.cap_env_off = i32(cn.val_i64)
+			cur_cap = cn.next
+		}
+	}
+
 	// Register named returns (if any) as locals initialized to zero!
 	bc.ret_first_loc = bc.local_count
 	cur_r := dn.b
@@ -1298,6 +1313,76 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 
 	if n.kind == .Expr_Proc_Lit {
 		pt := resolve_proc_type(c, bc.file_id, n.a, n.b, n.flags)
+		fn_pt := pt
+		proc_name := "__anon_proc"
+		if (n.flags & NF_CLOSURE) != 0 {
+			proc_name = "__closure_proc"
+			// Resolve captures in enclosing scope and lay out stack env struct.
+			env_off := 0
+			cur_cap := n.d
+			for cur_cap != NO_NODE {
+				cn := c.nodes[cur_cap]
+				cname := tok_text(c, bc.file_id, cn.tok)
+				is_loc := false
+				cid := u32(0)
+				vt := T_INVALID
+				if bc_lookup_scope(bc, cname, &is_loc, &cid) {
+					if is_loc {
+						c.nodes[cur_cap].sym_id = SYM_LOCAL_BASE + cid
+						vt = c.locals[bc.first_local + cid].type_id
+					} else {
+						c.nodes[cur_cap].sym_id = cid
+						resolve_sym(c, cid)
+						vt = c.syms[cid].type_id
+					}
+				} else {
+					gsid := lookup_mod_sym(c, bc.mod_id, cname)
+					if gsid != 0 {
+						resolve_sym(c, gsid)
+						c.nodes[cur_cap].sym_id = gsid
+						vt = c.syms[gsid].type_id
+					} else {
+						err_at(c, bc.file_id, cn.tok, "unknown captured identifier")
+					}
+				}
+				if vt == T_INVALID do vt = T_INT
+				ensure_type_layout(c, vt)
+				c.nodes[cur_cap].type_id = vt
+				if (cn.flags & NF_BY_REF) != 0 {
+					env_off = align_up(env_off, 8)
+					c.nodes[cur_cap].val_i64 = i64(env_off)
+					env_off += 8
+				} else {
+					al := int(c.types[vt].align)
+					if al <= 0 do al = 1
+					sz := int(c.types[vt].size)
+					env_off = align_up(env_off, al)
+					c.nodes[cur_cap].val_i64 = i64(env_off)
+					env_off += sz
+				}
+				cur_cap = cn.next
+			}
+			c.nodes[node_id].extra = u32(align_up(env_off, 8))
+
+			// Synthesize hidden proc type with `__env: rawptr` as parameter 0.
+			ct_info := c.types[pt]
+			nff := c.field_count
+			c.field_count += ct_info.field_count + 1
+			c.fields[nff] = Field_Info{name = "__env", type_id = T_RAWPTR}
+			for i := u32(0); i < ct_info.field_count; i += 1 {
+				c.fields[nff + 1 + i] = c.fields[ct_info.first_field + i]
+			}
+			fn_pt = type_new(c, Type_Info{
+				kind        = .Proc,
+				conv        = ct_info.conv,
+				size        = 8,
+				align       = 8,
+				first_field = nff,
+				field_count = ct_info.field_count + 1,
+				ret_type    = ct_info.ret_type,
+				layout_done = true,
+			})
+		}
 		// Create an anonymous proc symbol so codegen emits it!
 		sid := c.sym_count
 		c.sym_count += 1
@@ -1307,8 +1392,8 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 			module_id = bc.mod_id,
 			file_id   = bc.file_id,
 			decl_node = node_id,
-			type_id   = pt,
-			name      = "__anon_proc",
+			type_id   = fn_pt,
+			name      = proc_name,
 		}
 		c.nodes[node_id].sym_id = sid
 		c.nodes[node_id].type_id = pt
@@ -1334,6 +1419,52 @@ check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 		if ty == T_INVALID do ty = T_INT
 		ensure_type_layout(c, ty)
 		rt := type_tuple2(c, ty, T_BOOL)
+		c.nodes[node_id].type_id = rt
+		return rt
+	}
+
+	if n.kind == .Expr_Or_Return {
+		lt := check_expr(bc, n.a, T_INVALID)
+		lu := type_unwrap(c, lt)
+		rt := T_VOID
+		if c.types[lu].kind == .Tuple && c.types[lu].field_count >= 2 {
+			if c.types[lu].field_count == 2 {
+				rt = c.fields[c.types[lu].first_field].type_id
+			} else {
+				fc := c.types[lu].field_count - 1
+				ff := c.field_count
+				c.field_count += fc
+				off := u32(0)
+				ma := u32(1)
+				for i := u32(0); i < fc; i += 1 {
+					ft := c.fields[c.types[lu].first_field + i].type_id
+					ensure_type_layout(c, ft)
+					al := c.types[ft].align
+					if al == 0 do al = 1
+					if al > ma do ma = al
+					off = u32(align_up(int(off), int(al)))
+					c.fields[ff + i] = Field_Info{type_id = ft, offset = off}
+					off += c.types[ft].size
+				}
+				rt = type_new(c, Type_Info{kind = .Tuple, size = u32(align_up(int(off), int(ma))), align = ma, first_field = ff, field_count = fc, layout_done = true})
+			}
+		} else if c.types[lu].kind == .Maybe {
+			rt = c.types[lu].elem
+		}
+		c.nodes[node_id].type_id = rt
+		return rt
+	}
+
+	if n.kind == .Expr_Or_Else {
+		lt := check_expr(bc, n.a, T_INVALID)
+		lu := type_unwrap(c, lt)
+		rt := lt
+		if c.types[lu].kind == .Tuple && c.types[lu].field_count == 2 {
+			rt = c.fields[c.types[lu].first_field].type_id
+		} else if c.types[lu].kind == .Maybe {
+			rt = c.types[lu].elem
+		}
+		_ = check_expr(bc, n.b, rt)
 		c.nodes[node_id].type_id = rt
 		return rt
 	}
@@ -1658,7 +1789,7 @@ check_call :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
 
 	// 4. Normal or indirect proc call
 	cu := type_unwrap(c, ct)
-	if c.types[cu].kind != .Proc {
+	if c.types[cu].kind != .Proc && c.types[cu].kind != .Closure {
 		err_at(c, bc.file_id, n.tok, "expression is not callable")
 		return T_INVALID
 	}
