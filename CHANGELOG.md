@@ -6,6 +6,16 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-07
+
+### Added
+
+- **Native Windows and Linux runtime CI coverage for `std:os`, `std:threads`, `std:sync`, and slab allocator**: Added `tests/stdlib_os_threads_portable.fm` (files, directories, environment variables, process/time metadata, worker threads, `Mutex`, `Cond`, `RW_Mutex`, `Wait_Group`, `Once`, and `futex_wait_with_timeout`) and enabled `tests/heap_allocator_slab.fm` natively on Windows CI hosts as well as Linux.
+
+### Fixed
+
+- **Default untyped `#load` constants to `[]u8`, guard parallel comptime helpers, and report test assertion/bounds traps**: Constants initialized from `#load("path")` without an explicit type now default to `[]u8` when inferred (`b := DATA; b[:16]`) while still coercing to `string`, `cstring`, or `[]u8` from an expected type. Guarded `ct_commit_simple` and `ct_get_type_kind_enum` in parallel Pass 4, and installed a default `assertion_failed` handler in `formula build --test` so assertion and bounds traps print their source file, line, and message to standard error before trapping.
+
 ## [0.9.1] - 2026-12-07
 
 ### Fixed
