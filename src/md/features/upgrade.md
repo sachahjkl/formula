@@ -1,13 +1,13 @@
 # Signed self-updater and Minisign 2 (`formula upgrade`)
 
-The compiler updates itself and its bundled `library/` directory from a signed release archive with `formula upgrade` (alias: `formula update`). Cryptographic verification uses post-quantum Minisign 2 (`SLH-DSA-SHA2-128s`, FIPS 205) implemented directly in `std:crypto`, with zero external C libraries.
+The compiler updates itself and its bundled `library/` directory from a signed release archive with `formula upgrade` (alias: `formula update`). Cryptographic verification uses post-quantum Minisign 2 (`SLH-DSA-SHA2-128s`, FIPS 205) implemented directly in `std:crypto/minisign2` and `std:crypto/slh_dsa`, with zero external C libraries.
 
 ## Why Minisign 2 (`SLH-DSA-SHA2-128s`)
 
 - **Post-quantum and hash-based.** `SLH-DSA-SHA2-128s` (NIST FIPS 205, adopted by `minisign 2.0.0`) relies solely on SHA-256. It needs no elliptic-curve arithmetic, no big-integer modular math, and no lattice assumptions.
 - **Compact embedded public key.** A Minisign 2 public key is 32 bytes (`base64("SL" || key_id[8] || pk[32])`, 56 characters starting with `U0`), matching Ed25519's copy-and-paste footprint.
 - **Signed trusted comment binds release identity.** Minisign 2 signs `SHA256(archive_bytes) || trusted_comment` under FIPS 205 context `"minisign"`. Putting `file:`, `version:`, and `platform:` inside `trusted_comment` prevents downgrade replays, cross-platform swaps, and asset redirection without a separate manifest file.
-- **Wire compatible with `jedisct1/minisign 2.0.0`.** Archives signed by `formula_fm sign` verify under upstream `minisign -V`, and archives signed by upstream `minisign -S` verify under `std:crypto` and `formula upgrade`.
+- **Wire compatible with `jedisct1/minisign 2.0.0`.** Archives signed by `formula_fm sign` verify under upstream `minisign -V`, and archives signed by upstream `minisign -S` verify under `std:crypto/minisign2` and `formula upgrade`.
 
 ## Verification order
 
@@ -42,5 +42,5 @@ The compiler updates itself and its bundled `library/` directory from a signed r
 ## Refused alternatives
 
 - **Unsigned SHA-256 checksums alone.** A compromised mirror, CDN, or GitHub token can replace both archive and `.sha256` together.
-- **Spawning external `minisign` to verify.** Users install the portable `formula` archive without `minisign` installed; verification belongs inside `std:crypto` and the compiler binary.
+- **Spawning external `minisign` to verify.** Users install the portable `formula` archive without `minisign` installed; verification belongs inside `std:crypto/minisign2` and the compiler binary.
 - **Updating only the binary without `library/`.** The compiler and standard library evolve together (`std:*` intrinsics and modules match compiler semantics); both swap together in one staged transaction.
