@@ -15,11 +15,14 @@
 // main :: proc() -> int {
 // 	backing: [262144]u8
 // 	arena := memory.arena_make(backing[:])
+// 	alloc := memory.arena_allocator(&arena)
 // 	payload := transmute([]u8)string("formula xz container compression repeats repeats!")
-// 	compressed, comp_err := xz.compress(&arena, payload)
+// 	compressed, comp_err := xz.compress(payload, allocator = alloc)
 // 	assert(comp_err == .None)
-// 	restored, header, dec_err := xz.decompress(&arena, compressed)
+// 	defer memory.free_slice(compressed, alloc)
+// 	restored, header, dec_err := xz.decompress(compressed, allocator = alloc)
 // 	assert(dec_err == .None && header.check_type == .Crc64 && memory.bytes_equal(restored, payload))
+// 	memory.free_slice(restored, alloc)
 // 	return 0
 // }
 // ```
@@ -341,19 +344,19 @@ Xz_Filter_Spec :: struct {
 	property_len:   int,
 }
 
-// Compresses `source` as a standard XZ container stream into newly allocated bytes in `arena`.
-compress :: proc "contextless" (
-	arena:   ^memory.Arena,
-	source:  []u8,
-	options: Options = Options{check_type = .Crc64},
+// Compresses `source` as a standard XZ container stream into newly allocated bytes using `allocator`.
+compress :: proc(
+	source:    []u8,
+	options:   Options = Options{check_type = .Crc64},
+	allocator: Allocator = context.allocator,
 ) -> (compressed: []u8, error: compress.Error) {
-	if arena == nil do return nil, .Invalid_Argument
+	if allocator.procedure == nil do return nil, .Invalid_Argument
 	if _, check_ok := xz_decode_check_type(u8(options.check_type)); !check_ok {
 		return nil, .Invalid_Argument
 	}
 
-	start_mark := memory.arena_mark(arena)
-	writer := compress.Byte_Writer{arena = arena}
+	writer := compress.Byte_Writer{allocator = allocator}
+	defer compress.writer_destroy(&writer)
 
 	// 1. Emit 12-byte Stream Header.
 	stream_header: [STREAM_HEADER_SIZE]u8
@@ -363,33 +366,41 @@ compress :: proc "contextless" (
 	stream_header[7] = u8(options.check_type) & 0x0F
 	write_u32_le_at(stream_header[:], 8, hash.crc32(stream_header[6:8]))
 	if !compress.writer_push_bytes(&writer, stream_header[:]) {
-		memory.arena_reset(arena, start_mark)
 		return nil, .Out_Of_Memory
 	}
 
 	// 2. Prepare filtered payload (optional Delta, optional x86 BCJ) then LZMA2.
 	filtered_source := source
+	filtered_copy: []u8
 	need_filter_copy := (options.use_x86_bcj || options.delta_distance > 0) && len(source) > 0
 	if need_filter_copy {
-		copied, copy_ok := memory.arena_clone_bytes(arena, source)
-		if !copy_ok {
-			memory.arena_reset(arena, start_mark)
+		copied, copy_err := memory.allocate_bytes_non_zeroed(len(source), 1, allocator)
+		if copy_err == .Mode_Not_Implemented {
+			copied, copy_err = memory.allocate_bytes(len(source), 1, allocator)
+		}
+		if copy_err != .None {
 			return nil, .Out_Of_Memory
 		}
+		_ = memory.bytes_copy(copied, source)
 		if options.delta_distance > 0 {
 			delta_encode(copied, int(options.delta_distance))
 		}
 		if options.use_x86_bcj {
 			bcj_x86_encode(copied, 0)
 		}
+		filtered_copy = copied
 		filtered_source = copied
 	}
 
-	lzma2_payload, dict_prop, lzma2_err := lzma.lzma2_compress(arena, filtered_source, options.lzma2)
+	lzma2_payload, dict_prop, lzma2_err := lzma.lzma2_compress(filtered_source, options.lzma2, allocator)
+	if len(filtered_copy) > 0 {
+		memory.free_slice(filtered_copy, allocator)
+	}
 	if lzma2_err != .None {
-		memory.arena_reset(arena, start_mark)
 		return nil, lzma2_err
 	}
+	payload_freed := false
+	defer if !payload_freed do memory.free_slice(lzma2_payload, allocator)
 
 	// 3. Assemble Block Header (with compressed & uncompressed sizes and filter chain).
 	filters: [3]Xz_Filter_Spec
@@ -422,14 +433,12 @@ compress :: proc "contextless" (
 
 	vli_len, vli_ok := encode_vli(block_header[header_pos:], u64(len(lzma2_payload)))
 	if !vli_ok {
-		memory.arena_reset(arena, start_mark)
 		return nil, .Invalid_Data
 	}
 	header_pos += vli_len
 
 	vli_len, vli_ok = encode_vli(block_header[header_pos:], u64(len(source)))
 	if !vli_ok {
-		memory.arena_reset(arena, start_mark)
 		return nil, .Invalid_Data
 	}
 	header_pos += vli_len
@@ -438,14 +447,12 @@ compress :: proc "contextless" (
 		spec := filters[index]
 		id_len, id_ok := encode_vli(block_header[header_pos:], u64(spec.filter_id))
 		if !id_ok {
-			memory.arena_reset(arena, start_mark)
 			return nil, .Invalid_Data
 		}
 		header_pos += id_len
 
 		ps_len, ps_ok := encode_vli(block_header[header_pos:], u64(spec.property_len))
 		if !ps_ok {
-			memory.arena_reset(arena, start_mark)
 			return nil, .Invalid_Data
 		}
 		header_pos += ps_len
@@ -466,15 +473,17 @@ compress :: proc "contextless" (
 	write_u32_le_at(block_header[:], header_pos, hash.crc32(block_header[:header_pos]))
 
 	// Write Block Header + Compressed Data + Block Padding (to 4-byte multiple).
-	if !compress.writer_push_bytes(&writer, block_header[:block_header_size]) ||
-		!compress.writer_push_bytes(&writer, lzma2_payload) {
-		memory.arena_reset(arena, start_mark)
+	lzma2_len := len(lzma2_payload)
+	push_ok := compress.writer_push_bytes(&writer, block_header[:block_header_size]) &&
+		compress.writer_push_bytes(&writer, lzma2_payload)
+	memory.free_slice(lzma2_payload, allocator)
+	payload_freed = true
+	if !push_ok {
 		return nil, .Out_Of_Memory
 	}
-	block_padding := (4 - (len(lzma2_payload) % 4)) % 4
+	block_padding := (4 - (lzma2_len % 4)) % 4
 	for _ in 0 ..< block_padding {
 		if !compress.writer_push_byte(&writer, 0) {
-			memory.arena_reset(arena, start_mark)
 			return nil, .Out_Of_Memory
 		}
 	}
@@ -487,20 +496,17 @@ compress :: proc "contextless" (
 		check_bytes: [4]u8
 		write_u32_le_at(check_bytes[:], 0, hash.crc32(source))
 		if !compress.writer_push_bytes(&writer, check_bytes[:]) {
-			memory.arena_reset(arena, start_mark)
 			return nil, .Out_Of_Memory
 		}
 	case .Crc64:
 		check_bytes: [8]u8
 		write_u64_le_at(check_bytes[:], 0, crc64_ecma(source))
 		if !compress.writer_push_bytes(&writer, check_bytes[:]) {
-			memory.arena_reset(arena, start_mark)
 			return nil, .Out_Of_Memory
 		}
 	case .Sha256:
 		digest := sha256.hash_bytes(source)
 		if !compress.writer_push_bytes(&writer, digest[:]) {
-			memory.arena_reset(arena, start_mark)
 			return nil, .Out_Of_Memory
 		}
 	}
@@ -513,22 +519,19 @@ compress :: proc "contextless" (
 
 	rec_len, rec_ok := encode_vli(index_buffer[index_pos:], 1)
 	if !rec_ok {
-		memory.arena_reset(arena, start_mark)
 		return nil, .Invalid_Data
 	}
 	index_pos += rec_len
 
-	unpadded_size := u64(block_header_size + len(lzma2_payload) + check_size)
+	unpadded_size := u64(block_header_size + lzma2_len + check_size)
 	up_len, up_ok := encode_vli(index_buffer[index_pos:], unpadded_size)
 	if !up_ok {
-		memory.arena_reset(arena, start_mark)
 		return nil, .Invalid_Data
 	}
 	index_pos += up_len
 
 	uc_len, uc_ok := encode_vli(index_buffer[index_pos:], u64(len(source)))
 	if !uc_ok {
-		memory.arena_reset(arena, start_mark)
 		return nil, .Invalid_Data
 	}
 	index_pos += uc_len
@@ -540,7 +543,6 @@ compress :: proc "contextless" (
 	write_u32_le_at(index_buffer[:], index_pos, hash.crc32(index_buffer[:index_pos]))
 	index_size := index_pos + 4
 	if !compress.writer_push_bytes(&writer, index_buffer[:index_size]) {
-		memory.arena_reset(arena, start_mark)
 		return nil, .Out_Of_Memory
 	}
 
@@ -555,40 +557,249 @@ compress :: proc "contextless" (
 	footer[10] = footer_magic[0]
 	footer[11] = footer_magic[1]
 	if !compress.writer_push_bytes(&writer, footer[:]) {
-		memory.arena_reset(arena, start_mark)
 		return nil, .Out_Of_Memory
 	}
 
-	raw_out := compress.writer_slice(&writer)
-	written := len(raw_out)
-	if written > 0 {
-		_ = memory.bytes_copy(arena.buffer[start_mark.used : start_mark.used + written], raw_out)
-	}
-	arena.used = start_mark.used + written
-	return arena.buffer[start_mark.used : start_mark.used + written], .None
+	out, fin_ok := compress.writer_finish(&writer)
+	if !fin_ok do return nil, .Out_Of_Memory
+	return out, .None
 }
 
-// Decompresses a standard XZ container stream into newly allocated bytes in `arena`,
+@(private)
+Xz_Block_Record :: struct {
+	unpadded_size:     u64,
+	uncompressed_size: u64,
+}
+
+@(private)
+xz_decode_one_block :: proc(
+	source:              []u8,
+	cursor:              ^int,
+	check_type:          Check_Type,
+	check_size:          int,
+	output_writer:       ^compress.Byte_Writer,
+	maximum_output_size: int,
+	allocator:           Allocator,
+) -> (record: Xz_Block_Record, error: compress.Error) {
+	pos := cursor^
+	header_size_byte := source[pos]
+	block_header_size := (int(header_size_byte) + 1) * 4
+	if pos + block_header_size > len(source) {
+		return {}, .Truncated_Input
+	}
+
+	header_slice := source[pos : pos + block_header_size]
+	expected_header_crc := read_u32_le_at(header_slice, block_header_size - 4)
+	if hash.crc32(header_slice[:block_header_size - 4]) != expected_header_crc {
+		return {}, .Invalid_Checksum
+	}
+
+	block_flags := header_slice[1]
+	if (block_flags & 0x3C) != 0 do return {}, .Invalid_Header
+	filter_count := int(block_flags & 0x03) + 1
+	has_compressed_size := (block_flags & 0x40) != 0
+	has_uncompressed_size := (block_flags & 0x80) != 0
+
+	hpos := 2
+	header_body_end := block_header_size - 4
+	declared_compressed_size: u64 = 0
+	if has_compressed_size {
+		val, used, ok := decode_vli(header_slice[hpos:header_body_end])
+		if !ok do return {}, .Invalid_Header
+		declared_compressed_size = val
+		hpos += used
+	}
+	declared_uncompressed_size: u64 = 0
+	if has_uncompressed_size {
+		val, used, ok := decode_vli(header_slice[hpos:header_body_end])
+		if !ok do return {}, .Invalid_Header
+		declared_uncompressed_size = val
+		hpos += used
+	}
+
+	filters: [4]Xz_Filter_Spec
+	for f_index in 0 ..< filter_count {
+		raw_id, id_used, id_ok := decode_vli(header_slice[hpos:header_body_end])
+		if !id_ok do return {}, .Invalid_Header
+		hpos += id_used
+		filter_id, known := xz_decode_filter_id(raw_id)
+		if !known do return {}, .Unsupported_Format
+
+		prop_size, ps_used, ps_ok := decode_vli(header_slice[hpos:header_body_end])
+		if !ps_ok || prop_size > u64(header_body_end - hpos - ps_used) || prop_size > 8 {
+			return {}, .Invalid_Header
+		}
+		hpos += ps_used
+
+		spec := Xz_Filter_Spec{
+			filter_id    = filter_id,
+			property_len = int(prop_size),
+		}
+		if prop_size > 0 {
+			_ = memory.bytes_copy(spec.property_bytes[:int(prop_size)], header_slice[hpos : hpos + int(prop_size)])
+			hpos += int(prop_size)
+		}
+		filters[f_index] = spec
+	}
+
+	// Remaining Block Header padding bytes must be zero.
+	for hpos < header_body_end {
+		if header_slice[hpos] != 0 do return {}, .Invalid_Header
+		hpos += 1
+	}
+
+	// Last filter in an XZ block must be LZMA2.
+	last_filter := filters[filter_count - 1]
+	if last_filter.filter_id != .Lzma2 || last_filter.property_len != 1 {
+		return {}, .Unsupported_Format
+	}
+	dict_prop := last_filter.property_bytes[0]
+	pos += block_header_size
+
+	// Determine exact LZMA2 compressed stream span (scan chunks if compressed size omitted).
+	compressed_len := 0
+	if has_compressed_size {
+		if declared_compressed_size > u64(len(source) - pos) {
+			return {}, .Truncated_Input
+		}
+		compressed_len = int(declared_compressed_size)
+	} else {
+		scan := pos
+		found_end := false
+		for scan < len(source) {
+			control := source[scan]
+			scan += 1
+			if control == 0x00 {
+				found_end = true
+				break
+			}
+			if control == 0x01 || control == 0x02 {
+				if scan + 2 > len(source) do return {}, .Truncated_Input
+				chunk_size := ((int(source[scan]) << 8) | int(source[scan + 1])) + 1
+				scan += 2 + chunk_size
+			} else if control >= 0x80 {
+				reset_mode := (control >> 5) & 0x03
+				extra := 4
+				if reset_mode >= 2 do extra = 5
+				if scan + extra > len(source) do return {}, .Truncated_Input
+				packed_size := ((int(source[scan + 2]) << 8) | int(source[scan + 3])) + 1
+				scan += extra + packed_size
+			} else {
+				return {}, .Invalid_Data
+			}
+		}
+		if !found_end || scan > len(source) do return {}, .Truncated_Input
+		compressed_len = scan - pos
+	}
+
+	lzma2_slice := source[pos : pos + compressed_len]
+	pos += compressed_len
+
+	// Verify 0..3 zero Block Padding bytes.
+	block_padding := (4 - (compressed_len % 4)) % 4
+	if pos + block_padding + check_size > len(source) {
+		return {}, .Truncated_Input
+	}
+	for _ in 0 ..< block_padding {
+		if source[pos] != 0 do return {}, .Invalid_Data
+		pos += 1
+	}
+
+	block_max_out := 0
+	if maximum_output_size > 0 {
+		if output_writer.length > maximum_output_size {
+			return {}, .Output_Too_Small
+		}
+		block_max_out = maximum_output_size - output_writer.length
+	}
+	if has_uncompressed_size {
+		if maximum_output_size > 0 && declared_uncompressed_size > u64(block_max_out) {
+			return {}, .Output_Too_Small
+		}
+		block_max_out = int(declared_uncompressed_size)
+	}
+
+	block_data, dec_err := lzma.lzma2_decompress(lzma2_slice, dict_prop, block_max_out, allocator)
+	if dec_err != .None do return {}, dec_err
+	defer memory.free_slice(block_data, allocator)
+
+	if has_uncompressed_size && u64(len(block_data)) != declared_uncompressed_size {
+		return {}, .Invalid_Data
+	}
+
+	// Apply remaining filters in reverse order (from inner to outer).
+	for f_index := filter_count - 2; f_index >= 0; f_index -= 1 {
+		spec := filters[f_index]
+		switch spec.filter_id {
+		case .X86:
+			start_offset: u32 = 0
+			if spec.property_len == 4 {
+				start_offset = read_u32_le_at(spec.property_bytes[:], 0)
+			} else if spec.property_len != 0 {
+				return {}, .Invalid_Header
+			}
+			bcj_x86_decode(block_data, start_offset)
+		case .Delta:
+			if spec.property_len != 1 {
+				return {}, .Invalid_Header
+			}
+			delta_decode(block_data, int(spec.property_bytes[0]) + 1)
+		case .Lzma2, .Powerpc, .Ia64, .Arm, .Armthumb, .Sparc, .Arm64, .Riscv:
+			return {}, .Unsupported_Format
+		}
+	}
+
+	// Verify Block Check field.
+	check_slice := source[pos : pos + check_size]
+	pos += check_size
+	switch check_type {
+	case .None:
+	case .Crc32:
+		if hash.crc32(block_data) != read_u32_le_at(check_slice, 0) {
+			return {}, .Invalid_Checksum
+		}
+	case .Crc64:
+		if crc64_ecma(block_data) != read_u64_le_at(check_slice, 0) {
+			return {}, .Invalid_Checksum
+		}
+	case .Sha256:
+		digest := sha256.hash_bytes(block_data)
+		if !memory.bytes_equal(digest[:], check_slice) {
+			return {}, .Invalid_Checksum
+		}
+	}
+
+	if maximum_output_size > 0 && output_writer.length + len(block_data) > maximum_output_size {
+		return {}, .Output_Too_Small
+	}
+	if !compress.writer_push_bytes(output_writer, block_data) {
+		return {}, .Out_Of_Memory
+	}
+
+	cursor^ = pos
+	return Xz_Block_Record{
+		unpadded_size     = u64(block_header_size + compressed_len + check_size),
+		uncompressed_size = u64(len(block_data)),
+	}, .None
+}
+
+// Decompresses a standard XZ container stream into newly allocated bytes using `allocator`,
 // verifying Stream Header, Block Headers, filter chains, Check field, Index, and Stream Footer.
-decompress :: proc "contextless" (
-	arena:               ^memory.Arena,
+decompress :: proc(
 	source:              []u8,
 	maximum_output_size: int = 0,
+	allocator:           Allocator = context.allocator,
 ) -> (decompressed: []u8, header: Header, error: compress.Error) {
-	if arena == nil || maximum_output_size < 0 do return nil, Header{}, .Invalid_Argument
+	if allocator.procedure == nil || maximum_output_size < 0 do return nil, Header{}, .Invalid_Argument
 	parsed_header, header_err := parse_header(source)
 	if header_err != .None do return nil, Header{}, header_err
 	if len(source) < STREAM_HEADER_SIZE * 2 + 8 do return nil, Header{}, .Truncated_Input
 
-	start_mark := memory.arena_mark(arena)
-	output_writer := compress.Byte_Writer{arena = arena}
+	output_writer := compress.Byte_Writer{allocator = allocator}
+	defer compress.writer_destroy(&output_writer)
 
 	// Track per-block sizes for Index cross-verification.
-	Block_Record :: struct {
-		unpadded_size:     u64,
-		uncompressed_size: u64,
-	}
-	block_records: [256]Block_Record
+	block_records: [256]Xz_Block_Record
 	block_count := 0
 
 	cursor := STREAM_HEADER_SIZE
@@ -597,261 +808,18 @@ decompress :: proc "contextless" (
 	// Parse Blocks until Index indicator byte 0x00.
 	for {
 		if cursor >= len(source) {
-			memory.arena_reset(arena, start_mark)
 			return nil, Header{}, .Truncated_Input
 		}
-		header_size_byte := source[cursor]
-		if header_size_byte == 0x00 do break
+		if source[cursor] == 0x00 do break
 
-		block_header_size := (int(header_size_byte) + 1) * 4
-		if cursor + block_header_size > len(source) {
-			memory.arena_reset(arena, start_mark)
-			return nil, Header{}, .Truncated_Input
+		rec, block_err := xz_decode_one_block(source, &cursor, parsed_header.check_type, check_size, &output_writer, maximum_output_size, allocator)
+		if block_err != .None {
+			return nil, Header{}, block_err
 		}
-
-		header_slice := source[cursor : cursor + block_header_size]
-		expected_header_crc := read_u32_le_at(header_slice, block_header_size - 4)
-		if hash.crc32(header_slice[:block_header_size - 4]) != expected_header_crc {
-			memory.arena_reset(arena, start_mark)
-			return nil, Header{}, .Invalid_Checksum
-		}
-
-		block_flags := header_slice[1]
-		if (block_flags & 0x3C) != 0 {
-			memory.arena_reset(arena, start_mark)
-			return nil, Header{}, .Invalid_Header
-		}
-		filter_count := int(block_flags & 0x03) + 1
-		has_compressed_size := (block_flags & 0x40) != 0
-		has_uncompressed_size := (block_flags & 0x80) != 0
-
-		hpos := 2
-		header_body_end := block_header_size - 4
-		declared_compressed_size: u64 = 0
-		if has_compressed_size {
-			val, used, ok := decode_vli(header_slice[hpos:header_body_end])
-			if !ok {
-				memory.arena_reset(arena, start_mark)
-				return nil, Header{}, .Invalid_Header
-			}
-			declared_compressed_size = val
-			hpos += used
-		}
-		declared_uncompressed_size: u64 = 0
-		if has_uncompressed_size {
-			val, used, ok := decode_vli(header_slice[hpos:header_body_end])
-			if !ok {
-				memory.arena_reset(arena, start_mark)
-				return nil, Header{}, .Invalid_Header
-			}
-			declared_uncompressed_size = val
-			hpos += used
-		}
-
-		filters: [4]Xz_Filter_Spec
-		for f_index in 0 ..< filter_count {
-			raw_id, id_used, id_ok := decode_vli(header_slice[hpos:header_body_end])
-			if !id_ok {
-				memory.arena_reset(arena, start_mark)
-				return nil, Header{}, .Invalid_Header
-			}
-			hpos += id_used
-			filter_id, known := xz_decode_filter_id(raw_id)
-			if !known {
-				memory.arena_reset(arena, start_mark)
-				return nil, Header{}, .Unsupported_Format
-			}
-
-			prop_size, ps_used, ps_ok := decode_vli(header_slice[hpos:header_body_end])
-			if !ps_ok || prop_size > u64(header_body_end - hpos - ps_used) || prop_size > 8 {
-				memory.arena_reset(arena, start_mark)
-				return nil, Header{}, .Invalid_Header
-			}
-			hpos += ps_used
-
-			spec := Xz_Filter_Spec{
-				filter_id    = filter_id,
-				property_len = int(prop_size),
-			}
-			if prop_size > 0 {
-				_ = memory.bytes_copy(spec.property_bytes[:int(prop_size)], header_slice[hpos : hpos + int(prop_size)])
-				hpos += int(prop_size)
-			}
-			filters[f_index] = spec
-		}
-
-		// Remaining Block Header padding bytes must be zero.
-		for hpos < header_body_end {
-			if header_slice[hpos] != 0 {
-				memory.arena_reset(arena, start_mark)
-				return nil, Header{}, .Invalid_Header
-			}
-			hpos += 1
-		}
-
-		// Last filter in an XZ block must be LZMA2.
-		last_filter := filters[filter_count - 1]
-		if last_filter.filter_id != .Lzma2 || last_filter.property_len != 1 {
-			memory.arena_reset(arena, start_mark)
-			return nil, Header{}, .Unsupported_Format
-		}
-		dict_prop := last_filter.property_bytes[0]
-		cursor += block_header_size
-
-		// Determine exact LZMA2 compressed stream span (scan chunks if compressed size omitted).
-		compressed_len := 0
-		if has_compressed_size {
-			if declared_compressed_size > u64(len(source) - cursor) {
-				memory.arena_reset(arena, start_mark)
-				return nil, Header{}, .Truncated_Input
-			}
-			compressed_len = int(declared_compressed_size)
-		} else {
-			scan := cursor
-			found_end := false
-			for scan < len(source) {
-				control := source[scan]
-				scan += 1
-				if control == 0x00 {
-					found_end = true
-					break
-				}
-				if control == 0x01 || control == 0x02 {
-					if scan + 2 > len(source) {
-						memory.arena_reset(arena, start_mark)
-						return nil, Header{}, .Truncated_Input
-					}
-					chunk_size := ((int(source[scan]) << 8) | int(source[scan + 1])) + 1
-					scan += 2 + chunk_size
-				} else if control >= 0x80 {
-					reset_mode := (control >> 5) & 0x03
-					extra := 4
-					if reset_mode >= 2 do extra = 5
-					if scan + extra > len(source) {
-						memory.arena_reset(arena, start_mark)
-						return nil, Header{}, .Truncated_Input
-					}
-					packed_size := ((int(source[scan + 2]) << 8) | int(source[scan + 3])) + 1
-					scan += extra + packed_size
-				} else {
-					memory.arena_reset(arena, start_mark)
-					return nil, Header{}, .Invalid_Data
-				}
-			}
-			if !found_end || scan > len(source) {
-				memory.arena_reset(arena, start_mark)
-				return nil, Header{}, .Truncated_Input
-			}
-			compressed_len = scan - cursor
-		}
-
-		lzma2_slice := source[cursor : cursor + compressed_len]
-		cursor += compressed_len
-
-		// Verify 0..3 zero Block Padding bytes.
-		block_padding := (4 - (compressed_len % 4)) % 4
-		if cursor + block_padding + check_size > len(source) {
-			memory.arena_reset(arena, start_mark)
-			return nil, Header{}, .Truncated_Input
-		}
-		for _ in 0 ..< block_padding {
-			if source[cursor] != 0 {
-				memory.arena_reset(arena, start_mark)
-				return nil, Header{}, .Invalid_Data
-			}
-			cursor += 1
-		}
-
-		block_max_out := 0
-		if maximum_output_size > 0 {
-			if output_writer.length > maximum_output_size {
-				memory.arena_reset(arena, start_mark)
-				return nil, Header{}, .Output_Too_Small
-			}
-			block_max_out = maximum_output_size - output_writer.length
-		}
-		if has_uncompressed_size {
-			if maximum_output_size > 0 && declared_uncompressed_size > u64(block_max_out) {
-				memory.arena_reset(arena, start_mark)
-				return nil, Header{}, .Output_Too_Small
-			}
-			block_max_out = int(declared_uncompressed_size)
-		}
-
-		block_data, dec_err := lzma.lzma2_decompress(arena, lzma2_slice, dict_prop, block_max_out)
-		if dec_err != .None {
-			memory.arena_reset(arena, start_mark)
-			return nil, Header{}, dec_err
-		}
-		if has_uncompressed_size && u64(len(block_data)) != declared_uncompressed_size {
-			memory.arena_reset(arena, start_mark)
-			return nil, Header{}, .Invalid_Data
-		}
-
-		// Apply remaining filters in reverse order (from inner to outer).
-		for f_index := filter_count - 2; f_index >= 0; f_index -= 1 {
-			spec := filters[f_index]
-			switch spec.filter_id {
-			case .X86:
-				start_offset: u32 = 0
-				if spec.property_len == 4 {
-					start_offset = read_u32_le_at(spec.property_bytes[:], 0)
-				} else if spec.property_len != 0 {
-					memory.arena_reset(arena, start_mark)
-					return nil, Header{}, .Invalid_Header
-				}
-				bcj_x86_decode(block_data, start_offset)
-			case .Delta:
-				if spec.property_len != 1 {
-					memory.arena_reset(arena, start_mark)
-					return nil, Header{}, .Invalid_Header
-				}
-				delta_decode(block_data, int(spec.property_bytes[0]) + 1)
-			case .Lzma2, .Powerpc, .Ia64, .Arm, .Armthumb, .Sparc, .Arm64, .Riscv:
-				memory.arena_reset(arena, start_mark)
-				return nil, Header{}, .Unsupported_Format
-			}
-		}
-
-		// Verify Block Check field.
-		check_slice := source[cursor : cursor + check_size]
-		cursor += check_size
-		switch parsed_header.check_type {
-		case .None:
-		case .Crc32:
-			if hash.crc32(block_data) != read_u32_le_at(check_slice, 0) {
-				memory.arena_reset(arena, start_mark)
-				return nil, Header{}, .Invalid_Checksum
-			}
-		case .Crc64:
-			if crc64_ecma(block_data) != read_u64_le_at(check_slice, 0) {
-				memory.arena_reset(arena, start_mark)
-				return nil, Header{}, .Invalid_Checksum
-			}
-		case .Sha256:
-			digest := sha256.hash_bytes(block_data)
-			if !memory.bytes_equal(digest[:], check_slice) {
-				memory.arena_reset(arena, start_mark)
-				return nil, Header{}, .Invalid_Checksum
-			}
-		}
-
 		if block_count < len(block_records) {
-			block_records[block_count] = Block_Record{
-				unpadded_size     = u64(block_header_size + compressed_len + check_size),
-				uncompressed_size = u64(len(block_data)),
-			}
+			block_records[block_count] = rec
 		}
 		block_count += 1
-
-		if maximum_output_size > 0 && output_writer.length + len(block_data) > maximum_output_size {
-			memory.arena_reset(arena, start_mark)
-			return nil, Header{}, .Output_Too_Small
-		}
-		if !compress.writer_push_bytes(&output_writer, block_data) {
-			memory.arena_reset(arena, start_mark)
-			return nil, Header{}, .Out_Of_Memory
-		}
 	}
 
 	// Parse and verify Index.
@@ -859,7 +827,6 @@ decompress :: proc "contextless" (
 	cursor += 1 // skip 0x00 indicator
 	num_records, nr_used, nr_ok := decode_vli(source[cursor:])
 	if !nr_ok || num_records != u64(block_count) {
-		memory.arena_reset(arena, start_mark)
 		return nil, Header{}, .Invalid_Data
 	}
 	cursor += nr_used
@@ -867,14 +834,12 @@ decompress :: proc "contextless" (
 	for record_index in 0 ..< block_count {
 		rec_unpadded, up_used, up_ok := decode_vli(source[cursor:])
 		if !up_ok {
-			memory.arena_reset(arena, start_mark)
 			return nil, Header{}, .Invalid_Data
 		}
 		cursor += up_used
 
 		rec_uncompressed, uc_used, uc_ok := decode_vli(source[cursor:])
 		if !uc_ok {
-			memory.arena_reset(arena, start_mark)
 			return nil, Header{}, .Invalid_Data
 		}
 		cursor += uc_used
@@ -882,7 +847,6 @@ decompress :: proc "contextless" (
 		if record_index < len(block_records) {
 			if rec_unpadded != block_records[record_index].unpadded_size ||
 				rec_uncompressed != block_records[record_index].uncompressed_size {
-				memory.arena_reset(arena, start_mark)
 				return nil, Header{}, .Invalid_Data
 			}
 		}
@@ -890,19 +854,16 @@ decompress :: proc "contextless" (
 
 	for (cursor - index_start) % 4 != 0 {
 		if cursor >= len(source) || source[cursor] != 0 {
-			memory.arena_reset(arena, start_mark)
 			return nil, Header{}, .Invalid_Data
 		}
 		cursor += 1
 	}
 
 	if cursor + 4 + STREAM_HEADER_SIZE > len(source) {
-		memory.arena_reset(arena, start_mark)
 		return nil, Header{}, .Truncated_Input
 	}
 	expected_index_crc := read_u32_le_at(source, cursor)
 	if hash.crc32(source[index_start:cursor]) != expected_index_crc {
-		memory.arena_reset(arena, start_mark)
 		return nil, Header{}, .Invalid_Checksum
 	}
 	cursor += 4
@@ -913,41 +874,31 @@ decompress :: proc "contextless" (
 	cursor += STREAM_HEADER_SIZE
 	footer_magic := FOOTER_MAGIC
 	if footer[10] != footer_magic[0] || footer[11] != footer_magic[1] {
-		memory.arena_reset(arena, start_mark)
 		return nil, Header{}, .Invalid_Header
 	}
 	if hash.crc32(footer[4:10]) != read_u32_le_at(footer, 0) {
-		memory.arena_reset(arena, start_mark)
 		return nil, Header{}, .Invalid_Checksum
 	}
 	stored_backward := read_u32_le_at(footer, 4)
 	if (u64(stored_backward) + 1) * 4 != u64(index_size) {
-		memory.arena_reset(arena, start_mark)
 		return nil, Header{}, .Invalid_Data
 	}
 	if footer[8] != parsed_header.stream_flags[0] || footer[9] != parsed_header.stream_flags[1] {
-		memory.arena_reset(arena, start_mark)
 		return nil, Header{}, .Invalid_Header
 	}
 
 	// Allow optional 4-byte-aligned zero Stream Padding at end; reject any other trailing bytes.
 	if (len(source) - cursor) % 4 != 0 {
-		memory.arena_reset(arena, start_mark)
 		return nil, Header{}, .Invalid_Data
 	}
 	for cursor < len(source) {
 		if source[cursor] != 0 {
-			memory.arena_reset(arena, start_mark)
 			return nil, Header{}, .Invalid_Data
 		}
 		cursor += 1
 	}
 
-	raw_out := compress.writer_slice(&output_writer)
-	written := len(raw_out)
-	if written > 0 {
-		_ = memory.bytes_copy(arena.buffer[start_mark.used : start_mark.used + written], raw_out)
-	}
-	arena.used = start_mark.used + written
-	return arena.buffer[start_mark.used : start_mark.used + written], parsed_header, .None
+	out, fin_ok := compress.writer_finish(&output_writer)
+	if !fin_ok do return nil, Header{}, .Out_Of_Memory
+	return out, parsed_header, .None
 }

@@ -2121,6 +2121,25 @@ emit_expr_scalar_as :: proc(cg: ^Codegen, expr: u32, target_tid: checker.Type_Id
 	}
 }
 
+// Evaluates a `cstring` expression into RAX and computes its NUL-terminated byte length into RCX (0 for nil).
+emit_cstring_len_loop :: proc(cg: ^Codegen, expr_node: u32) {
+	emit_expr_scalar(cg, expr_node) // RAX = pointer (0 for nil)
+	emit_mov_ri64(&cg.code, REG_RCX, 0) // RCX = length
+	emit_test_rr(&cg.code, REG_RAX, REG_RAX)
+	j_null := emit_jcc(&cg.code, CC_E)
+	len_loop := cg.code.length
+	emit_mov_rr(&cg.code, REG_RDX, REG_RAX)
+	emit_alu_rr(&cg.code, X64_ALU_ADD, REG_RDX, REG_RCX)
+	emit_load_mem(&cg.code, REG_RDX, REG_RDX, 0, 1, false)
+	emit_test_rr(&cg.code, REG_RDX, REG_RDX)
+	j_end := emit_jcc(&cg.code, CC_E)
+	emit_add_ri32(&cg.code, REG_RCX, 1)
+	j_back := emit_jmp(&cg.code)
+	patch_rel32(&cg.code, j_back, len_loop)
+	patch_rel32(&cg.code, j_null, cg.code.length)
+	patch_rel32(&cg.code, j_end, cg.code.length)
+}
+
 emit_expr_scalar :: proc(cg: ^Codegen, node: u32) {
 	if cg.release && cg.inline_depth == 0 && (cg.cse_cand_count > 0 || cg.gvn_valid_mask != 0) && node != parser.NO_NODE {
 		f := &cg.program.files[cg.file_index]
@@ -2203,7 +2222,7 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 		return
 	}
 	if n.kind == .Expr_String {
-		s, _ := lexer.unescape_string(cg.arena, checker.node_tok_text(p, cg.file_index, n.token))
+		s, _ := lexer.unescape_string(checker.node_tok_text(p, cg.file_index, n.token), memory.arena_allocator(cg.arena))
 		ro_off := rodata_add_string(cg, s)
 		emit_addr_patchable(cg, REG_RAX, .Rodata_64, ro_off)
 		return
@@ -3718,6 +3737,18 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 					emit_mov_ri64(&cg.code, REG_RAX, u64(p.types[at].array_length))
 					return
 				}
+				if p.types[at].kind == .Cstring {
+					cs, cs_ok := checker.eval_const_string_in(cg.arena, p, cg.file_index, n.b)
+					if cs_ok {
+						c_len := 0
+						for c_len < len(cs) && cs[c_len] != 0 do c_len += 1
+						emit_mov_ri64(&cg.code, REG_RAX, u64(c_len))
+						return
+					}
+					emit_cstring_len_loop(cg, n.b)
+					emit_mov_rr(&cg.code, REG_RAX, REG_RCX)
+					return
+				}
 				if checker.type_is_string(p, at) {
 					cs, cs_ok := checker.eval_const_string_in(cg.arena, p, cg.file_index, n.b)
 					if cs_ok {
@@ -3733,8 +3764,13 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 				}
 				if p.types[at].kind == .Pointer && !p.types[at].is_multi {
 					pt_el := p.types[checker.type_unwrap_distinct(p, p.types[at].element_type)]
-					if pt_el.kind == .Array {
+					if pt_el.kind == .Array || pt_el.kind == .Simd {
 						emit_mov_ri64(&cg.code, REG_RAX, u64(pt_el.array_length))
+						return
+					}
+					if pt_el.kind == .Slice && pt_el.is_soa {
+						emit_expr_scalar(cg, n.b)
+						emit_load_mem(&cg.code, REG_RAX, REG_RAX, i32(pt_el.field_count * 8), 8, false)
 						return
 					}
 					if pt_el.kind == .Slice || pt_el.kind == .String {
@@ -3742,12 +3778,6 @@ emit_expr_scalar_inner :: proc(cg: ^Codegen, node: u32) {
 						emit_load_mem(&cg.code, REG_RAX, REG_RAX, 8, 8, false)
 						return
 					}
-				}
-				if p.types[at].kind == .Rel_Slice {
-					emit_addr(cg, n.b)
-					bs := p.types[at].rel_base_size
-					emit_load_mem(&cg.code, REG_RAX, REG_RAX, i32(bs), u32(bs), false)
-					return
 				}
 				// String or slice: load offset +8 (length), or `field_count * 8` for `#soa[]T`.
 				if p.types[at].kind == .Slice && p.types[at].is_soa {
@@ -5746,7 +5776,7 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 		return
 	}
 	if n.kind == .Expr_String {
-		s, _ := lexer.unescape_string(cg.arena, checker.node_tok_text(p, cg.file_index, n.token))
+		s, _ := lexer.unescape_string(checker.node_tok_text(p, cg.file_index, n.token), memory.arena_allocator(cg.arena))
 		ro_off := rodata_add_string(cg, s)
 		if cg.release {
 			emit_addr_patchable(cg, REG_RAX, .Rodata_64, ro_off)
@@ -6111,21 +6141,7 @@ emit_expr_into :: proc(cg: ^Codegen, node: u32, dst_reg: u8) {
 			if checker.type_is_string(p, target_t) && f.node_types[n.b] != checker.TYPE_INVALID && p.types[checker.type_unwrap_distinct(p, f.node_types[n.b])].kind == .Cstring {
 				// `string(c)` from `cstring`: compute NUL-terminated length in a byte loop.
 				cg_push(cg, dst_reg)
-				emit_expr_scalar(cg, n.b) // RAX = ptr
-				emit_mov_ri64(&cg.code, REG_RCX, 0) // RCX = len
-				emit_test_rr(&cg.code, REG_RAX, REG_RAX)
-				j_null := emit_jcc(&cg.code, CC_E)
-				len_loop := cg.code.length
-				emit_mov_rr(&cg.code, REG_RDX, REG_RAX)
-				emit_alu_rr(&cg.code, X64_ALU_ADD, REG_RDX, REG_RCX)
-				emit_load_mem(&cg.code, REG_RDX, REG_RDX, 0, 1, false)
-				emit_test_rr(&cg.code, REG_RDX, REG_RDX)
-				j_end := emit_jcc(&cg.code, CC_E)
-				emit_add_ri32(&cg.code, REG_RCX, 1)
-				j_back := emit_jmp(&cg.code)
-				patch_rel32(&cg.code, j_back, len_loop)
-				patch_rel32(&cg.code, j_null, cg.code.length)
-				patch_rel32(&cg.code, j_end, cg.code.length)
+				emit_cstring_len_loop(cg, n.b)
 				cg_pop(cg, REG_RDI)
 				emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
 				emit_store_mem(&cg.code, REG_RDI, 8, REG_RCX, 8)

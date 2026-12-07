@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The fuzzer finds crashes, sanitizer errors, optimizer miscompilations, `#run` interpreter divergences, and clang/chibicc determinism violations. Run it with `./build/formula_fm fuzz [--count N] [--seed S] [--sanitize]` from the repository root inside `nix develop`.
+The fuzzer finds crashes, sanitizer errors, optimizer miscompilations, `#run` interpreter divergences, and clang/chibicc determinism violations. Run it with `./build/formulatool fuzz [--count N] [--seed S] [--sanitize]` from the repository root inside `nix develop`.
 
 ## Two fuzzers
 
@@ -22,7 +22,7 @@ One command runs two deterministic, seedable fuzzers in order:
 ## Decisions
 
 - **Deterministic seeds.** Every generated input comes from one 64-bit SplitMix64/Xoshiro PRNG keyed by the seed. On failure, the tool prints the exact `--seed S` flag and keeps the failing `.fm` file under `build/fuzz/` for immediate reproduction.
-- **Self-contained in `tools/formula_fm`.** No external fuzzer runtime or extra dependency is required.
+- **Self-contained in `tools/formulatool`.** No external fuzzer runtime or extra dependency is required.
 - **Bounded execution.** Crash runs and differential runs execute under a per-process timeout (`timeout`), and differential loops have static iteration bounds so `#run` and native runs finish in milliseconds.
 - **Permanent regressions.** Every compiler bug that the fuzzer finds gets a minimized regression test in `tests/`.
 

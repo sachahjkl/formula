@@ -1,7 +1,8 @@
 #module memory
 
-// Default minimum chunk payload size (4 KiB) for `Growing_Arena`.
-DEFAULT_GROWING_ARENA_CHUNK_SIZE :: 4096
+// Default minimum chunk payload size (4 KiB) and geometric doubling cap (1 MiB) for `Growing_Arena`.
+DEFAULT_GROWING_ARENA_CHUNK_SIZE       :: 4096
+MAX_GROWING_ARENA_GEOMETRIC_CHUNK_SIZE :: 1024 * 1024
 
 @(private)
 Growing_Arena_Chunk :: struct {
@@ -100,17 +101,62 @@ growing_arena_scope :: proc(arena: ^Growing_Arena) #expand {
 }
 
 @(private)
+growing_arena_aligned_start :: proc "contextless" (buf: []u8, used: int, alignment: int) -> (start: int, ok: bool) {
+	if used < 0 || used > len(buf) do return 0, false
+	base := uintptr(raw_data(buf))
+	cur := base + uintptr(used)
+	mask := uintptr(alignment - 1)
+	if cur > ~uintptr(0) - mask do return 0, false
+	aligned := (cur + mask) & ~mask
+	delta := aligned - base
+	if delta > uintptr(len(buf)) do return 0, false
+	return int(delta), true
+}
+
+@(private)
+growing_arena_is_tail :: proc "contextless" (arena: ^Growing_Arena, old_memory: rawptr, old_size: int) -> bool {
+	if old_memory == nil || old_size <= 0 || arena.current == nil do return false
+	buf := arena.current.buffer
+	base_addr := uintptr(raw_data(buf))
+	data_start := base_addr + uintptr(size_of(Growing_Arena_Chunk))
+	used_end := base_addr + uintptr(arena.current.used)
+	old_addr := uintptr(old_memory)
+	if old_addr < data_start || old_addr > used_end do return false
+	return used_end - old_addr == uintptr(old_size)
+}
+
+@(private)
 growing_arena_push_chunk :: proc(arena: ^Growing_Arena, minimum_bytes: int) -> Allocator_Error {
 	if arena == nil || minimum_bytes <= 0 do return .Invalid_Argument
 	header_size :: size_of(Growing_Arena_Chunk)
-	target := arena.min_chunk_size
-	if target <= 0 do target = DEFAULT_GROWING_ARENA_CHUNK_SIZE
-	if target < minimum_bytes do target = minimum_bytes
+	chunk_align :: align_of(Growing_Arena_Chunk)
+	base_min := arena.min_chunk_size
+	if base_min <= 0 do base_min = DEFAULT_GROWING_ARENA_CHUNK_SIZE
+	target := base_min
+	if arena.current != nil {
+		prev_size := len(arena.current.buffer)
+		if prev_size >= MAX_GROWING_ARENA_GEOMETRIC_CHUNK_SIZE {
+			target = MAX_GROWING_ARENA_GEOMETRIC_CHUNK_SIZE
+		} else {
+			target = prev_size * 2
+			if target > MAX_GROWING_ARENA_GEOMETRIC_CHUNK_SIZE {
+				target = MAX_GROWING_ARENA_GEOMETRIC_CHUNK_SIZE
+			}
+		}
+		if target < base_min do target = base_min
+	}
+	if target < minimum_bytes {
+		if minimum_bytes > int(0x7FFF_FFFF_FFFF_FFFF) - (chunk_align - 1) do return .Out_Of_Memory
+		target = align_forward(minimum_bytes, chunk_align)
+	}
 	if target < header_size + 16 do target = header_size + 16
 
-	raw, alloc_err := allocate_bytes_non_zeroed(target, align_of(Growing_Arena_Chunk), arena.backing)
+	raw, alloc_err := allocate_bytes_non_zeroed(target, chunk_align, arena.backing)
 	if alloc_err != .None do return alloc_err
-	if len(raw) < minimum_bytes do return .Out_Of_Memory
+	if len(raw) < minimum_bytes {
+		free_slice(raw, arena.backing)
+		return .Out_Of_Memory
+	}
 
 	chunk := (^Growing_Arena_Chunk)(raw_data(raw))
 	chunk^ = Growing_Arena_Chunk{
@@ -126,18 +172,15 @@ growing_arena_push_chunk :: proc(arena: ^Growing_Arena, minimum_bytes: int) -> A
 @(private)
 growing_arena_allocate_bytes_raw :: proc(arena: ^Growing_Arena, size: int, alignment: int) -> (result: []u8, err: Allocator_Error) {
 	if arena == nil || size < 0 do return nil, .Invalid_Argument
-	if size == 0 do return nil, .None
 	effective_alignment := alignment
 	if effective_alignment == 0 do effective_alignment = 1
 	if effective_alignment < 0 || !is_power_of_two(effective_alignment) do return nil, .Invalid_Argument
+	if size == 0 do return nil, .None
 
 	if arena.current != nil {
 		buf := arena.current.buffer
-		base_addr := int(uintptr(raw_data(buf)))
-		cur_addr := base_addr + arena.current.used
-		aligned_addr := align_forward(cur_addr, effective_alignment)
-		start := aligned_addr - base_addr
-		if start >= arena.current.used && start <= len(buf) && size <= len(buf) - start {
+		start, start_ok := growing_arena_aligned_start(buf, arena.current.used, effective_alignment)
+		if start_ok && start >= arena.current.used && size <= len(buf) - start {
 			arena.current.used = start + size
 			return buf[start : start + size], .None
 		}
@@ -151,11 +194,8 @@ growing_arena_allocate_bytes_raw :: proc(arena: ^Growing_Arena, size: int, align
 	if push_err != .None do return nil, push_err
 
 	buf := arena.current.buffer
-	base_addr := int(uintptr(raw_data(buf)))
-	cur_addr := base_addr + arena.current.used
-	aligned_addr := align_forward(cur_addr, effective_alignment)
-	start := aligned_addr - base_addr
-	if start < arena.current.used || start > len(buf) || size > len(buf) - start {
+	start, start_ok := growing_arena_aligned_start(buf, arena.current.used, effective_alignment)
+	if !start_ok || start < arena.current.used || size > len(buf) - start {
 		return nil, .Out_Of_Memory
 	}
 	arena.current.used = start + size
@@ -238,14 +278,8 @@ growing_arena_allocator_proc :: proc(
 	case .Resize, .Resize_Non_Zeroed:
 		if size < 0 do return nil, .Invalid_Argument
 		if size == 0 {
-			if old_memory != nil && old_size > 0 && arena.current != nil {
-				buf := arena.current.buffer
-				base_addr := uintptr(raw_data(buf))
-				data_start := base_addr + uintptr(size_of(Growing_Arena_Chunk))
-				old_addr := uintptr(old_memory)
-				if old_addr >= data_start && old_addr + uintptr(old_size) == base_addr + uintptr(arena.current.used) {
-					arena.current.used = int(old_addr - base_addr)
-				}
+			if growing_arena_is_tail(arena, old_memory, old_size) {
+				arena.current.used = int(uintptr(old_memory) - uintptr(raw_data(arena.current.buffer)))
 			}
 			return nil, .None
 		}
@@ -257,21 +291,16 @@ growing_arena_allocator_proc :: proc(
 			return slice, .None
 		}
 		effective_alignment := alignment if alignment > 0 else 1
-		if arena.current != nil {
+		if growing_arena_is_tail(arena, old_memory, old_size) && (uintptr(old_memory) & uintptr(effective_alignment - 1)) == 0 {
 			buf := arena.current.buffer
-			base_addr := uintptr(raw_data(buf))
-			data_start := base_addr + uintptr(size_of(Growing_Arena_Chunk))
-			old_addr := uintptr(old_memory)
-			if old_addr >= data_start && old_addr + uintptr(old_size) == base_addr + uintptr(arena.current.used) && (old_addr & uintptr(effective_alignment - 1)) == 0 {
-				start := int(old_addr - base_addr)
-				if size <= len(buf) - start {
-					arena.current.used = start + size
-					grown := buf[start : start + size]
-					if mode == .Resize && size > old_size {
-						bytes_zero(grown[old_size:size])
-					}
-					return grown, .None
+			start := int(uintptr(old_memory) - uintptr(raw_data(buf)))
+			if size <= len(buf) - start {
+				arena.current.used = start + size
+				grown := buf[start : start + size]
+				if mode == .Resize && size > old_size {
+					bytes_zero(grown[old_size:size])
 				}
+				return grown, .None
 			}
 		}
 		fresh, alloc_err := growing_arena_allocate_bytes_raw(arena, size, alignment)
@@ -286,14 +315,8 @@ growing_arena_allocator_proc :: proc(
 		}
 		return fresh, .None
 	case .Free:
-		if old_memory != nil && old_size > 0 && arena.current != nil {
-			buf := arena.current.buffer
-			base_addr := uintptr(raw_data(buf))
-			data_start := base_addr + uintptr(size_of(Growing_Arena_Chunk))
-			old_addr := uintptr(old_memory)
-			if old_addr >= data_start && old_addr + uintptr(old_size) == base_addr + uintptr(arena.current.used) {
-				arena.current.used = int(old_addr - base_addr)
-			}
+		if growing_arena_is_tail(arena, old_memory, old_size) {
+			arena.current.used = int(uintptr(old_memory) - uintptr(raw_data(arena.current.buffer)))
 		}
 		return nil, .None
 	case .Free_All:

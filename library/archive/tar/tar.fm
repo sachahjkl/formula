@@ -14,7 +14,9 @@
 // main :: proc() -> int {
 // 	backing: [65536]u8
 // 	arena := memory.arena_make(backing[:])
-// 	writer := tar.tar_writer_init(&arena)
+// 	alloc := memory.arena_allocator(&arena)
+// 	writer := tar.tar_writer_init(alloc)
+// 	defer tar.tar_writer_destroy(&writer)
 // 	payload := transmute([]u8)string("hello tar")
 // 	entry := tar.Tar_Entry{
 // 		name       = "notes/hello.txt",
@@ -27,8 +29,9 @@
 // 	assert(finish_error == .None)
 //
 // 	reader := tar.tar_reader_init(archive)
-// 	parsed, has_entry, read_error := tar.tar_reader_next(&reader, &arena)
+// 	parsed, has_entry, read_error := tar.tar_reader_next(&reader, alloc)
 // 	assert(read_error == .None && has_entry)
+// 	defer tar.tar_entry_free(&parsed, alloc)
 // 	assert(parsed.name == "notes/hello.txt" && memory.bytes_equal(parsed.data, payload))
 // 	return 0
 // }
@@ -84,6 +87,7 @@ Tar_Entry :: struct {
 	device_major:      u32,        // major device number for Char_Device or Block_Device
 	device_minor:      u32,        // minor device number for Char_Device or Block_Device
 	data:              []u8,       // entry payload bytes (zero-copy slice into archive on read)
+	owns_name:         bool,       // true when `name` was allocated by `tar_reader_next`
 }
 
 @(private)
@@ -114,13 +118,13 @@ Tar_Reader :: struct {
 	done:          bool,          // true once end-of-archive blocks are reached
 }
 
-// Growable tar archive writer backed by a caller-supplied `memory.Arena`.
+// Growable tar archive writer backed by an `Allocator`.
 Tar_Writer :: struct {
-	arena:    ^memory.Arena, // arena used for archive buffer growth
-	data:     [^]u8,         // backing byte buffer
-	length:   int,           // number of bytes currently written
-	capacity: int,           // allocated byte capacity
-	finished: bool,          // true after `tar_writer_finish` writes trailer blocks
+	allocator: Allocator, // allocator used for archive buffer growth
+	data:      [^]u8,     // backing byte buffer
+	length:    int,       // number of bytes currently written
+	capacity:  int,       // allocated byte capacity
+	finished:  bool,      // true after `tar_writer_finish` writes trailer blocks
 }
 
 // ============================================================================
@@ -433,10 +437,10 @@ tar_reader_init :: proc "contextless" (archive: []u8) -> Tar_Reader {
 // Reads the next regular, directory, link, or device entry from reader.
 // Transparently consumes PAX global ('g'), PAX extended ('x'), GNU long name
 // ('L'), and GNU long link ('K') metadata records and applies them to the entry.
-// Arena is only used when joining a POSIX ustar prefix and name field.
-tar_reader_next :: proc "contextless" (
-	reader: ^Tar_Reader,
-	arena:  ^memory.Arena,
+// Allocator is only used when joining a POSIX ustar prefix and name field.
+tar_reader_next :: proc(
+	reader:    ^Tar_Reader,
+	allocator: Allocator = context.allocator,
 ) -> (entry: Tar_Entry, has_entry: bool, error: Tar_Error) {
 	if reader == nil do return Tar_Entry{}, false, .Invalid_Argument
 	if reader.done do return Tar_Entry{}, false, .None
@@ -556,6 +560,7 @@ tar_reader_next :: proc "contextless" (
 			}
 		}
 
+		owns_joined_name := false
 		resolved_name := raw_name
 		if local_pax.has_path {
 			resolved_name = local_pax.path
@@ -564,14 +569,15 @@ tar_reader_next :: proc "contextless" (
 		} else if reader.global_pax.has_path {
 			resolved_name = reader.global_pax.path
 		} else if len(prefix) > 0 {
-			if arena == nil do return Tar_Entry{}, false, .Invalid_Argument
+			if allocator.procedure == nil do return Tar_Entry{}, false, .Invalid_Argument
 			joined_length := len(prefix) + 1 + len(raw_name)
-			joined, allocated := memory.arena_allocate_bytes(arena, joined_length, 1)
-			if !allocated do return Tar_Entry{}, false, .Out_Of_Memory
+			joined, alloc_err := memory.allocate_bytes_non_zeroed(joined_length, 1, allocator)
+			if alloc_err != .None do return Tar_Entry{}, false, .Out_Of_Memory
 			_ = memory.bytes_copy(joined[:len(prefix)], transmute([]u8)prefix)
 			joined[len(prefix)] = '/'
 			_ = memory.bytes_copy(joined[len(prefix) + 1:], transmute([]u8)raw_name)
 			resolved_name = transmute(string)joined
+			owns_joined_name = true
 		}
 
 		resolved_link := raw_link
@@ -632,6 +638,7 @@ tar_reader_next :: proc "contextless" (
 			device_major      = device_major,
 			device_minor      = device_minor,
 			data              = payload,
+			owns_name         = owns_joined_name,
 		}, true, .None
 	}
 }
@@ -641,26 +648,57 @@ tar_reader_next :: proc "contextless" (
 // ============================================================================
 
 @(private)
-tar_writer_reserve :: proc "contextless" (writer: ^Tar_Writer, minimum_capacity: int) -> bool {
-	if writer == nil || writer.arena == nil || minimum_capacity < 0 do return false
+tar_writer_reserve :: proc(writer: ^Tar_Writer, minimum_capacity: int) -> bool {
+	if writer == nil || writer.allocator.procedure == nil || minimum_capacity < 0 do return false
 	if minimum_capacity <= writer.capacity do return true
 	new_capacity := writer.capacity
 	if new_capacity < 2048 do new_capacity = 2048
 	for new_capacity < minimum_capacity {
+		if new_capacity > (1 << 62) {
+			new_capacity = minimum_capacity
+			break
+		}
 		new_capacity *= 2
 	}
-	buffer, allocated := memory.arena_allocate_bytes(writer.arena, new_capacity, 1)
-	if !allocated do return false
-	if writer.length > 0 && writer.data != nil {
-		_ = memory.bytes_copy(buffer[:writer.length], writer.data[:writer.length])
+	if writer.data != nil {
+		resized, err := memory.resize_bytes_non_zeroed(writer.data[:writer.capacity], new_capacity, 1, writer.allocator)
+		if err != .None && new_capacity > minimum_capacity {
+			new_capacity = minimum_capacity
+			resized, err = memory.resize_bytes_non_zeroed(writer.data[:writer.capacity], new_capacity, 1, writer.allocator)
+		}
+		if err == .Mode_Not_Implemented {
+			buffer, alloc_err := memory.allocate_bytes_non_zeroed(new_capacity, 1, writer.allocator)
+			if alloc_err != .None && new_capacity > minimum_capacity {
+				new_capacity = minimum_capacity
+				buffer, alloc_err = memory.allocate_bytes_non_zeroed(new_capacity, 1, writer.allocator)
+			}
+			if alloc_err != .None do return false
+			if writer.length > 0 {
+				_ = memory.bytes_copy(buffer[:writer.length], writer.data[:writer.length])
+			}
+			memory.free_slice(writer.data[:writer.capacity], writer.allocator)
+			writer.data = raw_data(buffer)
+			writer.capacity = len(buffer)
+			return true
+		}
+		if err != .None do return false
+		writer.data = raw_data(resized)
+		writer.capacity = len(resized)
+		return true
 	}
+	buffer, err := memory.allocate_bytes_non_zeroed(new_capacity, 1, writer.allocator)
+	if err != .None && new_capacity > minimum_capacity {
+		new_capacity = minimum_capacity
+		buffer, err = memory.allocate_bytes_non_zeroed(new_capacity, 1, writer.allocator)
+	}
+	if err != .None do return false
 	writer.data = raw_data(buffer)
-	writer.capacity = new_capacity
+	writer.capacity = len(buffer)
 	return true
 }
 
 @(private)
-tar_writer_append_raw_record :: proc "contextless" (
+tar_writer_append_raw_record :: proc(
 	writer: ^Tar_Writer,
 	header: ^[TAR_BLOCK_SIZE]u8,
 	payload: []u8,
@@ -792,16 +830,37 @@ tar_append_pax_record :: proc "contextless" (
 	return true
 }
 
-// Initializes a new `Tar_Writer` backed by arena.
-tar_writer_init :: proc "contextless" (arena: ^memory.Arena) -> Tar_Writer {
-	return Tar_Writer{arena = arena}
+// Releases any allocated `name` buffer owned by an entry from `tar_reader_next`.
+tar_entry_free :: proc(entry: ^Tar_Entry, allocator: Allocator = context.allocator) {
+	if entry == nil do return
+	if entry.owns_name && len(entry.name) > 0 && allocator.procedure != nil {
+		memory.free_string(entry.name, allocator)
+	}
+	entry.name = ""
+	entry.owns_name = false
+}
+
+// Initializes a new `Tar_Writer` backed by allocator.
+tar_writer_init :: proc(allocator: Allocator = context.allocator) -> Tar_Writer {
+	return Tar_Writer{allocator = allocator}
+}
+
+// Releases any buffered archive bytes still owned by writer before `tar_writer_finish`.
+tar_writer_destroy :: proc(writer: ^Tar_Writer) {
+	if writer == nil do return
+	if writer.data != nil && writer.capacity > 0 && writer.allocator.procedure != nil {
+		memory.free_slice(writer.data[:writer.capacity], writer.allocator)
+	}
+	writer.data = nil
+	writer.length = 0
+	writer.capacity = 0
 }
 
 // Appends a single entry to writer. Automatically emits a POSIX PAX extended
 // header ('x') whenever paths, link targets, owner/group names, or numeric
 // fields exceed standard ustar field limits.
-tar_write_entry :: proc "contextless" (writer: ^Tar_Writer, entry: Tar_Entry) -> Tar_Error {
-	if writer == nil || writer.arena == nil || writer.finished do return .Invalid_Argument
+tar_write_entry :: proc(writer: ^Tar_Writer, entry: Tar_Entry) -> Tar_Error {
+	if writer == nil || writer.allocator.procedure == nil || writer.finished do return .Invalid_Argument
 	if len(entry.name) == 0 do return .Invalid_Argument
 
 	effective_type := entry.entry_type
@@ -824,52 +883,34 @@ tar_write_entry :: proc "contextless" (writer: ^Tar_Writer, entry: Tar_Entry) ->
 		entry.modification_time > 0o77777777777
 
 	if needs_pax {
-		// Build PAX extended payload in temporary arena scratch.
-		scratch_mark := memory.arena_mark(writer.arena)
+		// Build PAX extended payload in temporary scratch memory.
 		pax_capacity := len(entry.name) + len(entry.link_name) + len(entry.owner_name) + len(entry.group_name) + 256
-		pax_buffer, allocated := memory.arena_allocate_bytes(writer.arena, pax_capacity, 1)
-		if !allocated do return .Out_Of_Memory
+		pax_buffer, alloc_err := memory.make_slice(u8, pax_capacity, writer.allocator)
+		if alloc_err != .None do return .Out_Of_Memory
+		defer memory.free_slice(pax_buffer, writer.allocator)
 
 		pax_length := 0
 		if !ustar_path_ok {
-			if !tar_append_pax_record(pax_buffer, &pax_length, "path", entry.name) {
-				memory.arena_reset(writer.arena, scratch_mark)
-				return .Out_Of_Memory
-			}
+			if !tar_append_pax_record(pax_buffer, &pax_length, "path", entry.name) do return .Out_Of_Memory
 		}
 		if len(entry.link_name) > 100 {
-			if !tar_append_pax_record(pax_buffer, &pax_length, "linkpath", entry.link_name) {
-				memory.arena_reset(writer.arena, scratch_mark)
-				return .Out_Of_Memory
-			}
+			if !tar_append_pax_record(pax_buffer, &pax_length, "linkpath", entry.link_name) do return .Out_Of_Memory
 		}
 		if len(entry.owner_name) > 32 {
-			if !tar_append_pax_record(pax_buffer, &pax_length, "uname", entry.owner_name) {
-				memory.arena_reset(writer.arena, scratch_mark)
-				return .Out_Of_Memory
-			}
+			if !tar_append_pax_record(pax_buffer, &pax_length, "uname", entry.owner_name) do return .Out_Of_Memory
 		}
 		if len(entry.group_name) > 32 {
-			if !tar_append_pax_record(pax_buffer, &pax_length, "gname", entry.group_name) {
-				memory.arena_reset(writer.arena, scratch_mark)
-				return .Out_Of_Memory
-			}
+			if !tar_append_pax_record(pax_buffer, &pax_length, "gname", entry.group_name) do return .Out_Of_Memory
 		}
 		if entry.owner_identifier > 0o7777777 {
 			digits_buf: [24]u8
 			digit_count := tar_write_decimal_u64(digits_buf[:], entry.owner_identifier)
-			if !tar_append_pax_record(pax_buffer, &pax_length, "uid", transmute(string)(digits_buf[:digit_count])) {
-				memory.arena_reset(writer.arena, scratch_mark)
-				return .Out_Of_Memory
-			}
+			if !tar_append_pax_record(pax_buffer, &pax_length, "uid", transmute(string)(digits_buf[:digit_count])) do return .Out_Of_Memory
 		}
 		if entry.group_identifier > 0o7777777 {
 			digits_buf: [24]u8
 			digit_count := tar_write_decimal_u64(digits_buf[:], entry.group_identifier)
-			if !tar_append_pax_record(pax_buffer, &pax_length, "gid", transmute(string)(digits_buf[:digit_count])) {
-				memory.arena_reset(writer.arena, scratch_mark)
-				return .Out_Of_Memory
-			}
+			if !tar_append_pax_record(pax_buffer, &pax_length, "gid", transmute(string)(digits_buf[:digit_count])) do return .Out_Of_Memory
 		}
 		if entry.modification_time < 0 || entry.modification_time > 0o77777777777 {
 			digits_buf: [32]u8
@@ -881,13 +922,9 @@ tar_write_entry :: proc "contextless" (writer: ^Tar_Writer, entry: Tar_Entry) ->
 				magnitude = u64(-entry.modification_time)
 			}
 			cursor += tar_write_decimal_u64(digits_buf[cursor:], magnitude)
-			if !tar_append_pax_record(pax_buffer, &pax_length, "mtime", transmute(string)(digits_buf[:cursor])) {
-				memory.arena_reset(writer.arena, scratch_mark)
-				return .Out_Of_Memory
-			}
+			if !tar_append_pax_record(pax_buffer, &pax_length, "mtime", transmute(string)(digits_buf[:cursor])) do return .Out_Of_Memory
 		}
 
-		// Copy PAX payload out before writer grows so arena_reset never aliases writer.data.
 		pax_header: [TAR_BLOCK_SIZE]u8
 		tar_copy_capped_string(pax_header[0:100], "PaxHeaders.0/entry")
 		_ = tar_format_octal(pax_header[100:108], 0o644)
@@ -931,13 +968,23 @@ tar_write_entry :: proc "contextless" (writer: ^Tar_Writer, entry: Tar_Entry) ->
 }
 
 // Writes the standard two 512-byte zero end-of-archive blocks and returns the
-// finished tar archive byte slice.
-tar_writer_finish :: proc "contextless" (writer: ^Tar_Writer) -> (archive: []u8, error: Tar_Error) {
-	if writer == nil || writer.arena == nil || writer.finished do return nil, .Invalid_Argument
+// finished tar archive byte slice owned by the caller.
+tar_writer_finish :: proc(writer: ^Tar_Writer) -> (archive: []u8, error: Tar_Error) {
+	if writer == nil || writer.allocator.procedure == nil || writer.finished do return nil, .Invalid_Argument
 	trailer_size := TAR_BLOCK_SIZE * 2
 	if !tar_writer_reserve(writer, writer.length + trailer_size) do return nil, .Out_Of_Memory
 	memory.bytes_zero(writer.data[writer.length : writer.length + trailer_size])
 	writer.length += trailer_size
+	out := writer.data[:writer.length]
+	if writer.length < writer.capacity {
+		shrunk, shrink_err := memory.resize_bytes_non_zeroed(writer.data[:writer.capacity], writer.length, 1, writer.allocator)
+		if shrink_err == .None {
+			out = shrunk
+		}
+	}
+	writer.data = nil
+	writer.length = 0
+	writer.capacity = 0
 	writer.finished = true
-	return writer.data[:writer.length], .None
+	return out, .None
 }

@@ -112,7 +112,7 @@
       MODUS_SOURCE = modus;
       # Library directory of the pinned Raylib 5.5 shared object for examples/raylib.
       RAYLIB_LIB = "${pkgs.raylib}/lib";
-      # The C compiler used by `formula_fm bench` to time C baselines (`-O2`).
+      # The C compiler used by `formulatool bench` to time C baselines (`-O2`).
       BENCHMARK_CC = "${pkgs.llvmPackages_18.clang}/bin/clang";
       inherit (preCommitCheck) shellHook;
     };
@@ -139,7 +139,7 @@
         fi
         touch $out
       '';
-      # The pure-Formula project tool (zero Odin, zero C bootstrap) checks the
+      # The pure-Formula project tool (zero C bootstrap) checks the
       # changelog fragments and the roadmap, bootstraps the compiler from
       # `bootstrap/seed/`, and runs the full test, example, self-hosting,
       # Raylib, and docs/site suite. `pkgs.raylib` and `pkgs.stdenv.cc` are
@@ -153,10 +153,10 @@
         sh bootstrap/seed/linux/bootstrap.sh build/selfhost
         ./build/selfhost/stage1 --threads 1 build src/driver -o build/selfhost/stage2
         ./build/selfhost/stage2 --release build src/driver -o build/selfhost/stage3_release
-        ./build/selfhost/stage3_release --release --out build build tools/formula_fm/build.fm
+        ./build/selfhost/stage3_release --release --out build build tools/formulatool/build.fm
         export RAYLIB_LIB=${pkgs.raylib}/lib
-        ./build/formula_fm check
-        ./build/formula_fm test
+        ./build/formulatool check
+        ./build/formulatool test
         touch $out
       '';
     };

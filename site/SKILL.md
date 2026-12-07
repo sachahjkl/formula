@@ -19,12 +19,12 @@ nix build .#default
 ./result/bin/formula test tests
 ```
 
-For repository development inside `nix develop`, build and run the pure-Formula project tool (`./build/formula_fm`):
+For repository development inside `nix develop`, build and run the pure-Formula project tool (`./build/formulatool`):
 
 ```bash
 nix develop
-./build/formula_fm test
-./build/formula_fm test --release
+./build/formulatool test
+./build/formulatool test --release
 ```
 
 ## CLI Reference
@@ -57,19 +57,19 @@ Subcommands:
 | `formula code <root>` | Print generated x86-64 machine code per procedure in hexadecimal. |
 | `formula ir <file> [proc]` | Print SSA IR per procedure (debug or `--release`). |
 | `formula measure <file>` | Print compile time per compiler phase. |
-| `formula version` / `--version` / `-V` | Print compiler version (`formula 0.8.0`). |
+| `formula version` / `--version` / `-V` | Print compiler version (`formula 0.9.4`). |
 
 Note: the C11 bootstrap compiler (`bootstrap/formula.c`) additionally accepts `--impure` (opt-in native W^X x86-64 `#run` for host GUI tooling such as `examples/visualiser`), `--threads N`, `--schedule-seed N`, and `--chunk-tokens N`.
 
-### Project Tool (`./build/formula_fm <command>`)
+### Project Tool (`./build/formulatool <command>`)
 
-Compiled from `tools/formula_fm/`:
+Compiled from `tools/formulatool/`:
 
-- `check`: Validate `CHANGELOG.md`, `changelog.d/` fragments, and `ROADMAP.md`.
-- `build [--release] [--clang|--chibicc]`: Build `build/clang/formula` and `build/chibicc/formula`.
-- `test [--release]`: Verify dual-compiler byte equality, all `tests/*.fm` files, Modus translation, examples, self-hosting fixed points, docs, and static site generation.
+- `check`: Validate `CHANGELOG.md`, `changelog.d/` fragments, `ROADMAP.md`, `library/` `Allocator` API rules (`stdlib_api_check`), and repository hygiene (`repo_hygiene_check`).
+- `build [--release]`: Bootstrap the zero-C seed and pure-Formula fixed points (`stage1`, `stage2 == stage3`, `stage3_release == stage4_release`).
+- `test [--release]`: Run all `tests/*.fm` and `tests/language/*.fm` files, examples, self-hosting fixed points, `self_tool`, docs, and static site verification on self-hosted `stage3_release`.
 - `package`: Build the release binary, stage portable `.tar.gz`/`.zip` archives with `library/` and `examples/`, and run an extracted smoke test.
-- `selfhost_test`: Verify the 3-stage + release + PE32+ + Modus v9 + `formula_fm_stage2` bootstrap chain.
+- `selfhost_test`: Verify the 3-stage + release + PE32+ + Modus v9 + `formulatool_stage2` bootstrap chain.
 - `modus_tests`: Run freestanding Modus `@(test)` suites.
 - `measure`: Generate the 1,000,000-line corpus and time each phase.
 - `fuzz [--count N] [--seed S] [--sanitize]`: Run deterministic crash and differential fuzzing.
@@ -339,7 +339,7 @@ Formula builds executables, objects, and OS modules through Formula programs run
 - **Zero-initialization**: uninitialized variables `x: T` start at all-zero bytes.
 - **Read-only `context`**: never assign `context.field = v`; open a `push_context(field = v) { ... }` block.
 - **Explicit errors**: procedures return `(value, ok)` or `(value, err)` and propagate with `or_return`. There are no exceptions.
-- **Memory**: no hidden GC or implicit heap allocations. Use stack buffers, slices, or explicit arenas (`std:memory`).
+- **Memory**: no hidden GC or implicit heap allocations. Use stack buffers, slices, `Allocator = context.allocator`, or explicit arenas (`std:memory` `Growing_Arena` and fixed `Arena`).
 - **Bounds checks**: array and slice indexing traps on out-of-bounds access unless wrapped in `#no_bounds_check`.
 - **Naming**: use complete English words in Formula procedures, parameters, fields, and locals (`descriptor`, `buffer`, `timestamp`, `memory`) instead of terse abbreviations (`fd`, `buf`, `ts`, `mem`); keep foreign ABI names only in platform binding modules.
 - **Compiler test files (`formula test`)**:

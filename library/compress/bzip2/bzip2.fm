@@ -15,11 +15,14 @@
 // main :: proc() -> int {
 // 	backing: [262144]u8
 // 	arena := memory.arena_make(backing[:])
+// 	alloc := memory.arena_allocator(&arena)
 // 	payload := transmute([]u8)string("formula bzip2 compression repeats repeats repeats!")
-// 	compressed, comp_err := bzip2.compress(&arena, payload)
+// 	compressed, comp_err := bzip2.compress(payload, allocator = alloc)
 // 	assert(comp_err == .None)
-// 	restored, dec_err := bzip2.decompress(&arena, compressed)
+// 	defer memory.free_slice(compressed, alloc)
+// 	restored, dec_err := bzip2.decompress(compressed, allocator = alloc)
 // 	assert(dec_err == .None && memory.bytes_equal(restored, payload))
+// 	memory.free_slice(restored, alloc)
 // 	return 0
 // }
 // ```
@@ -83,7 +86,7 @@ Bzip2_Bit_Writer :: struct {
 }
 
 @(private)
-bzip2_write_bits :: proc "contextless" (writer: ^Bzip2_Bit_Writer, value: u32, count: u32) -> bool {
+bzip2_write_bits :: proc(writer: ^Bzip2_Bit_Writer, value: u32, count: u32) -> bool {
 	if count == 0 do return true
 	mask := (u64(1) << count) - 1
 	writer.bit_buffer = (writer.bit_buffer << count) | (u64(value) & mask)
@@ -97,7 +100,7 @@ bzip2_write_bits :: proc "contextless" (writer: ^Bzip2_Bit_Writer, value: u32, c
 }
 
 @(private)
-bzip2_bit_writer_flush :: proc "contextless" (writer: ^Bzip2_Bit_Writer) -> bool {
+bzip2_bit_writer_flush :: proc(writer: ^Bzip2_Bit_Writer) -> bool {
 	if writer.bit_count > 0 {
 		byte_out := u8((writer.bit_buffer << (8 - writer.bit_count)) & 0xFF)
 		writer.bit_count = 0
@@ -134,10 +137,10 @@ bzip2_read_bits :: proc "contextless" (reader: ^Bzip2_Bit_Reader, count: u32) ->
 // ============================================================================
 
 @(private)
-bzip2_bwt_forward :: proc "contextless" (
-	arena:       ^memory.Arena,
+bzip2_bwt_forward :: proc(
 	source:      []u8,
 	destination: []u8,
+	allocator:   Allocator,
 ) -> (primary_index: int, ok: bool) {
 	length := len(source)
 	if length == 0 || len(destination) < length do return 0, false
@@ -146,17 +149,24 @@ bzip2_bwt_forward :: proc "contextless" (
 		return 0, true
 	}
 
-	scratch_mark := memory.arena_mark(arena)
-	defer memory.arena_reset(arena, scratch_mark)
-
 	table_size := length
 	if table_size < 256 do table_size = 256
 
-	suffix_array, sa_ok := memory.arena_allocate_slice(arena, i32, length)
-	rank, rank_ok := memory.arena_allocate_slice(arena, i32, length)
-	scratch, tmp_ok := memory.arena_allocate_slice(arena, i32, length)
-	counts, cnt_ok := memory.arena_allocate_slice(arena, i32, table_size)
-	if !sa_ok || !rank_ok || !tmp_ok || !cnt_ok do return 0, false
+	suffix_array, sa_err := memory.make_slice(i32, length, allocator)
+	if sa_err != .None do return 0, false
+	defer memory.free_slice(suffix_array, allocator)
+
+	rank, rank_err := memory.make_slice(i32, length, allocator)
+	if rank_err != .None do return 0, false
+	defer memory.free_slice(rank, allocator)
+
+	scratch, tmp_err := memory.make_slice(i32, length, allocator)
+	if tmp_err != .None do return 0, false
+	defer memory.free_slice(scratch, allocator)
+
+	counts, cnt_err := memory.make_slice(i32, table_size, allocator)
+	if cnt_err != .None do return 0, false
+	defer memory.free_slice(counts, allocator)
 
 	// Initial counting sort by first byte.
 	for i in 0 ..< 256 {
@@ -481,18 +491,23 @@ bzip2_decode_symbol :: proc "contextless" (
 // ============================================================================
 
 @(private)
-bzip2_encode_block :: proc "contextless" (
-	arena:      ^memory.Arena,
+bzip2_encode_block :: proc(
 	bit_writer: ^Bzip2_Bit_Writer,
 	raw_block:  []u8,
+	allocator:  Allocator,
 ) -> (block_crc: u32, error: compress.Error) {
 	block_crc = crc32(raw_block)
 
 	// 1. Initial RLE1 (runs >= 4 bytes emit 4 bytes + count_minus_4, max 255 per run).
 	// Worst-case expansion of RLE1 is 5/4x (every 4 identical bytes emits 5 bytes).
 	max_rle := len(raw_block) + (len(raw_block) / 4) + 8
-	rle_buffer, rle_ok := memory.arena_allocate_slice(arena, u8, max_rle)
-	if !rle_ok do return 0, .Out_Of_Memory
+	rle_buffer, rle_err := memory.make_slice_non_zeroed(u8, max_rle, allocator)
+	if rle_err == .Mode_Not_Implemented {
+		rle_buffer, rle_err = memory.make_slice(u8, max_rle, allocator)
+	}
+	if rle_err != .None do return 0, .Out_Of_Memory
+	rle_freed := false
+	defer if !rle_freed do memory.free_slice(rle_buffer, allocator)
 
 	rle_len := 0
 	cursor := 0
@@ -519,10 +534,19 @@ bzip2_encode_block :: proc "contextless" (
 	}
 
 	// 2. Forward Burrows-Wheeler Transform.
-	bwt_buffer, bwt_ok := memory.arena_allocate_slice(arena, u8, rle_len)
-	if !bwt_ok do return 0, .Out_Of_Memory
-	orig_ptr, bwt_done := bzip2_bwt_forward(arena, rle_buffer[:rle_len], bwt_buffer)
+	bwt_buffer, bwt_err := memory.make_slice_non_zeroed(u8, rle_len, allocator)
+	if bwt_err == .Mode_Not_Implemented {
+		bwt_buffer, bwt_err = memory.make_slice(u8, rle_len, allocator)
+	}
+	if bwt_err != .None do return 0, .Out_Of_Memory
+	bwt_freed := false
+	defer if !bwt_freed do memory.free_slice(bwt_buffer, allocator)
+
+	orig_ptr, bwt_done := bzip2_bwt_forward(rle_buffer[:rle_len], bwt_buffer, allocator)
 	if !bwt_done do return 0, .Out_Of_Memory
+
+	memory.free_slice(rle_buffer, allocator)
+	rle_freed = true
 
 	// 3. Symbol map (in_use bitmap).
 	in_use: [256]bool
@@ -541,8 +565,12 @@ bzip2_encode_block :: proc "contextless" (
 	eob_symbol := u16(n_in_use + 1)
 
 	// 4. Move-To-Front + RUNA/RUNB zero-run encoding.
-	mtf_symbols, mtf_ok := memory.arena_allocate_slice(arena, u16, rle_len + 2)
-	if !mtf_ok do return 0, .Out_Of_Memory
+	mtf_symbols, mtf_err := memory.make_slice_non_zeroed(u16, rle_len + 2, allocator)
+	if mtf_err == .Mode_Not_Implemented {
+		mtf_symbols, mtf_err = memory.make_slice(u16, rle_len + 2, allocator)
+	}
+	if mtf_err != .None do return 0, .Out_Of_Memory
+	defer memory.free_slice(mtf_symbols, allocator)
 	mtf_list: [256]u8
 	for i in 0 ..< n_in_use {
 		mtf_list[i] = u8(i)
@@ -584,6 +612,9 @@ bzip2_encode_block :: proc "contextless" (
 			n_mtf += 1
 		}
 	}
+	memory.free_slice(bwt_buffer, allocator)
+	bwt_freed = true
+
 	for zero_run > 0 {
 		if (zero_run & 1) == 1 {
 			mtf_symbols[n_mtf] = 0 // RUNA
@@ -615,8 +646,9 @@ bzip2_encode_block :: proc "contextless" (
 	n_selectors := (n_mtf + BZIP2_GROUP_SIZE - 1) / BZIP2_GROUP_SIZE
 	if n_selectors > BZIP2_MAX_SELECTORS do return 0, .Invalid_Data
 
-	selectors, sel_ok := memory.arena_allocate_slice(arena, u8, n_selectors)
-	if !sel_ok do return 0, .Out_Of_Memory
+	selectors, sel_err := memory.make_slice(u8, n_selectors, allocator)
+	if sel_err != .None do return 0, .Out_Of_Memory
+	defer memory.free_slice(selectors, allocator)
 
 	// Initial frequency partition across n_groups tables.
 	table_lengths: [BZIP2_MAX_GROUPS][BZIP2_MAX_ALPHA_SIZE]u8
@@ -795,13 +827,13 @@ bzip2_encode_block :: proc "contextless" (
 	return block_crc, .None
 }
 
-// Compresses `source` as a standard Bzip2 stream into newly allocated bytes in `arena`.
-compress :: proc "contextless" (
-	arena:   ^memory.Arena,
-	source:  []u8,
-	options: Options = {},
+// Compresses `source` as a standard Bzip2 stream into newly allocated bytes using `allocator`.
+compress :: proc(
+	source:    []u8,
+	options:   Options = {},
+	allocator: Allocator = context.allocator,
 ) -> (compressed: []u8, error: compress.Error) {
-	if arena == nil do return nil, .Invalid_Argument
+	if allocator.procedure == nil do return nil, .Invalid_Argument
 	level := options.block_size_level
 	if level == 0 do level = 1
 	if level < 1 || level > 9 do return nil, .Invalid_Argument
@@ -810,11 +842,11 @@ compress :: proc "contextless" (
 	max_block_raw := int(level) * 100_000 - 20_000
 	if max_block_raw < 10_000 do max_block_raw = 10_000
 
-	start_mark := memory.arena_mark(arena)
-	byte_writer := compress.Byte_Writer{arena = arena}
+	byte_writer := compress.Byte_Writer{allocator = allocator}
+	defer compress.writer_destroy(&byte_writer)
+
 	header := [4]u8{'B', 'Z', 'h', u8('0' + level)}
 	if !compress.writer_push_bytes(&byte_writer, header[:]) {
-		memory.arena_reset(arena, start_mark)
 		return nil, .Out_Of_Memory
 	}
 
@@ -825,9 +857,8 @@ compress :: proc "contextless" (
 	for offset < len(source) {
 		chunk_len := len(source) - offset
 		if chunk_len > max_block_raw do chunk_len = max_block_raw
-		block_crc, block_err := bzip2_encode_block(arena, &bit_writer, source[offset : offset + chunk_len])
+		block_crc, block_err := bzip2_encode_block(&bit_writer, source[offset : offset + chunk_len], allocator)
 		if block_err != .None {
-			memory.arena_reset(arena, start_mark)
 			return nil, block_err
 		}
 		combined_crc = bzip2_combine_crc(combined_crc, block_crc)
@@ -839,17 +870,12 @@ compress :: proc "contextless" (
 		!bzip2_write_bits(&bit_writer, EOS_MAGIC_LOW, 24) ||
 		!bzip2_write_bits(&bit_writer, combined_crc, 32) ||
 		!bzip2_bit_writer_flush(&bit_writer) {
-		memory.arena_reset(arena, start_mark)
 		return nil, .Out_Of_Memory
 	}
 
-	raw_out := compress.writer_slice(&byte_writer)
-	written := len(raw_out)
-	if written > 0 {
-		_ = memory.bytes_copy(arena.buffer[start_mark.used : start_mark.used + written], raw_out)
-	}
-	arena.used = start_mark.used + written
-	return arena.buffer[start_mark.used : start_mark.used + written], .None
+	out, fin_ok := compress.writer_finish(&byte_writer)
+	if !fin_ok do return nil, .Out_Of_Memory
+	return out, .None
 }
 
 // ============================================================================
@@ -876,7 +902,7 @@ next_symbol :: proc "contextless" (
 }
 
 @(private = "file")
-emit_byte :: proc "contextless" (
+emit_byte :: proc(
 	output:              ^compress.Byte_Writer,
 	crc_state:           ^u32,
 	value:               u8,
@@ -897,12 +923,12 @@ emit_byte :: proc "contextless" (
 }
 
 @(private)
-bzip2_decode_block :: proc "contextless" (
-	arena:               ^memory.Arena,
+bzip2_decode_block :: proc(
 	reader:              ^Bzip2_Bit_Reader,
 	output:              ^compress.Byte_Writer,
 	max_block_bytes:     int,
 	maximum_output_size: int,
+	allocator:           Allocator,
 ) -> (block_crc: u32, error: compress.Error) {
 	stored_crc, crc_ok := bzip2_read_bits(reader, 32)
 	if !crc_ok do return 0, .Truncated_Input
@@ -945,8 +971,10 @@ bzip2_decode_block :: proc "contextless" (
 
 	selector_cap := n_selectors
 	if selector_cap > BZIP2_MAX_SELECTORS do selector_cap = BZIP2_MAX_SELECTORS
-	selectors, sel_ok := memory.arena_allocate_slice(arena, u8, selector_cap)
-	if !sel_ok do return 0, .Out_Of_Memory
+	selectors, sel_err := memory.make_slice(u8, selector_cap, allocator)
+	if sel_err != .None do return 0, .Out_Of_Memory
+	selectors_freed := false
+	defer if !selectors_freed do memory.free_slice(selectors, allocator)
 
 	// Decode MTF-unary selectors (allowing harmless excess selectors clamped to BZIP2_MAX_SELECTORS).
 	sel_mtf: [BZIP2_MAX_GROUPS]u8
@@ -1001,7 +1029,8 @@ bzip2_decode_block :: proc "contextless" (
 	}
 
 	// Decode Huffman symbols -> inverse RLE0 + inverse MTF into a growable BWT buffer.
-	bwt_writer := compress.Byte_Writer{arena = arena}
+	bwt_writer := compress.Byte_Writer{allocator = allocator}
+	defer compress.writer_destroy(&bwt_writer)
 	mtf_list: [256]u8
 	for i in 0 ..< n_in_use {
 		mtf_list[i] = u8(i)
@@ -1051,6 +1080,9 @@ bzip2_decode_block :: proc "contextless" (
 		}
 	}
 
+	memory.free_slice(selectors, allocator)
+	selectors_freed = true
+
 	bwt_bytes := compress.writer_slice(&bwt_writer)
 	n := len(bwt_bytes)
 	if n == 0 || orig_ptr < 0 || orig_ptr >= n do return 0, .Invalid_Data
@@ -1067,8 +1099,12 @@ bzip2_decode_block :: proc "contextless" (
 		sum += cftab[c]
 	}
 
-	tt, tt_ok := memory.arena_allocate_slice(arena, u32, n)
-	if !tt_ok do return 0, .Out_Of_Memory
+	tt, tt_err := memory.make_slice_non_zeroed(u32, n, allocator)
+	if tt_err == .Mode_Not_Implemented {
+		tt, tt_err = memory.make_slice(u32, n, allocator)
+	}
+	if tt_err != .None do return 0, .Out_Of_Memory
+	defer memory.free_slice(tt, allocator)
 	for i in 0 ..< n {
 		ch := bwt_bytes[i]
 		tt[base[ch]] = u32(i)
@@ -1114,14 +1150,14 @@ bzip2_decode_block :: proc "contextless" (
 	return actual_crc, .None
 }
 
-// Decompresses a standard Bzip2 stream into newly allocated bytes in `arena`,
+// Decompresses a standard Bzip2 stream into newly allocated bytes using `allocator`,
 // validating header, Huffman tables, per-block CRC-32, and combined stream CRC-32.
-decompress :: proc "contextless" (
-	arena:               ^memory.Arena,
+decompress :: proc(
 	source:              []u8,
 	maximum_output_size: int = 0,
+	allocator:           Allocator = context.allocator,
 ) -> (decompressed: []u8, error: compress.Error) {
-	if arena == nil || maximum_output_size < 0 do return nil, .Invalid_Argument
+	if allocator.procedure == nil || maximum_output_size < 0 do return nil, .Invalid_Argument
 	if len(source) < 14 do return nil, .Truncated_Input
 	if source[0] != 'B' || source[1] != 'Z' || source[2] != 'h' do return nil, .Invalid_Header
 	if source[3] < '1' || source[3] > '9' do return nil, .Invalid_Header
@@ -1129,8 +1165,9 @@ decompress :: proc "contextless" (
 	level := int(source[3] - '0')
 	max_block_bytes := level * 100_000
 
-	start_mark := memory.arena_mark(arena)
-	output_writer := compress.Byte_Writer{arena = arena}
+	output_writer := compress.Byte_Writer{allocator = allocator}
+	defer compress.writer_destroy(&output_writer)
+
 	reader := Bzip2_Bit_Reader{source = source, byte_pos = 4}
 	combined_crc: u32 = 0
 
@@ -1138,41 +1175,32 @@ decompress :: proc "contextless" (
 		magic_high, h_ok := bzip2_read_bits(&reader, 24)
 		magic_low, l_ok := bzip2_read_bits(&reader, 24)
 		if !h_ok || !l_ok {
-			memory.arena_reset(arena, start_mark)
 			return nil, .Truncated_Input
 		}
 
 		if magic_high == EOS_MAGIC_HIGH && magic_low == EOS_MAGIC_LOW {
 			stored_combined, sc_ok := bzip2_read_bits(&reader, 32)
 			if !sc_ok {
-				memory.arena_reset(arena, start_mark)
 				return nil, .Truncated_Input
 			}
 			if stored_combined != combined_crc {
-				memory.arena_reset(arena, start_mark)
 				return nil, .Invalid_Checksum
 			}
 			break
 		}
 
 		if magic_high != BLOCK_MAGIC_HIGH || magic_low != BLOCK_MAGIC_LOW {
-			memory.arena_reset(arena, start_mark)
 			return nil, .Invalid_Data
 		}
 
-		block_crc, block_err := bzip2_decode_block(arena, &reader, &output_writer, max_block_bytes, maximum_output_size)
+		block_crc, block_err := bzip2_decode_block(&reader, &output_writer, max_block_bytes, maximum_output_size, allocator)
 		if block_err != .None {
-			memory.arena_reset(arena, start_mark)
 			return nil, block_err
 		}
 		combined_crc = bzip2_combine_crc(combined_crc, block_crc)
 	}
 
-	raw_out := compress.writer_slice(&output_writer)
-	written := len(raw_out)
-	if written > 0 {
-		_ = memory.bytes_copy(arena.buffer[start_mark.used : start_mark.used + written], raw_out)
-	}
-	arena.used = start_mark.used + written
-	return arena.buffer[start_mark.used : start_mark.used + written], .None
+	out, fin_ok := compress.writer_finish(&output_writer)
+	if !fin_ok do return nil, .Out_Of_Memory
+	return out, .None
 }

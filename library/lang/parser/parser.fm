@@ -2,7 +2,7 @@
 
 // Freestanding data-oriented recursive-descent + precedence-climbing Formula
 // parser (`std:lang/parser`), shared directly with the self-hosting compiler.
-// Stores all AST nodes in one flat arena-backed array with intrusive `next`
+// Stores all AST nodes in one flat allocator-backed array with intrusive `next`
 // links for unbounded lists.
 
 #import "std:memory"
@@ -287,7 +287,6 @@ Ast :: struct {
 
 @(private = "file")
 Parser :: struct {
-	arena:       ^memory.Arena,
 	source:      string,
 	tokens:      []lexer.Token,
 	cursor:      u32,
@@ -3316,26 +3315,52 @@ parse_declaration_body :: proc(p: ^Parser) -> u32 #no_bounds_check {
 	return node
 }
 
+@(private = "file")
+alloc_node_buffer :: proc(capacity: int, allocator: Allocator) -> (raw_bytes: []u8, nodes: []Ast_Node, ok: bool) #no_bounds_check {
+	if capacity <= 0 || allocator.procedure == nil do return nil, nil, false
+	raw, alloc_err := memory.allocate_bytes_non_zeroed(capacity * size_of(Ast_Node), align_of(Ast_Node), allocator)
+	if alloc_err == .Mode_Not_Implemented {
+		raw, alloc_err = memory.allocate_bytes(capacity * size_of(Ast_Node), align_of(Ast_Node), allocator)
+	}
+	if alloc_err != .None do return nil, nil, false
+	sliced := ([^]Ast_Node)(raw_data(raw))[:capacity]
+	sliced[0] = Ast_Node{}
+	return raw, sliced, true
+}
+
+@(private = "file")
+shrink_node_buffer :: proc(raw_bytes: []u8, nodes: []Ast_Node, node_count: u32, allocator: Allocator) -> []Ast_Node #no_bounds_check {
+	used_count := int(node_count)
+	final_bytes := used_count * size_of(Ast_Node)
+	if final_bytes < len(raw_bytes) {
+		shrunk, shrink_err := memory.resize_bytes_non_zeroed(raw_bytes, final_bytes, align_of(Ast_Node), allocator)
+		// Keep `nodes` when shrinking in place so `#run` comptime retains typed slot provenance.
+		if shrink_err == .None && len(shrunk) >= final_bytes && raw_data(shrunk) != raw_data(raw_bytes) {
+			return ([^]Ast_Node)(raw_data(shrunk))[:used_count]
+		}
+	}
+	return nodes[:used_count]
+}
+
 // Tokenizes and parses a complete Formula source file into an `Ast`.
-parse_source :: proc(arena: ^memory.Arena, source: string) -> (ast: Ast, ok: bool) {
-	tokens, tok_ok := lexer.tokenize(arena, source)
+parse_source :: proc(source: string, allocator: Allocator = context.allocator) -> (ast: Ast, ok: bool) {
+	tokens, tok_ok := lexer.tokenize(source, allocator)
 	if !tok_ok do return Ast{}, false
-	return parse_file(arena, source, tokens)
+	ast_out, parse_ok := parse_file(source, tokens, allocator)
+	if !parse_ok && len(ast_out.nodes) == 0 {
+		memory.free_slice(tokens.tokens, allocator)
+	}
+	return ast_out, parse_ok
 }
 
 // Parses a complete tokenized Formula source file into an `Ast`.
-parse_file :: proc(arena: ^memory.Arena, source: string, token_list: lexer.Token_List) -> (ast: Ast, ok: bool) {
+parse_file :: proc(source: string, token_list: lexer.Token_List, allocator: Allocator = context.allocator) -> (ast: Ast, ok: bool) {
 	capacity := token_list.count * 2 + 16
-	previous_touched := arena.touched
-	raw_bytes, alloc_ok := memory.arena_allocate_bytes_uninitialized(arena, capacity * size_of(Ast_Node), align_of(Ast_Node))
+	raw_bytes, nodes, alloc_ok := alloc_node_buffer(capacity, allocator)
 	if !alloc_ok do return Ast{}, false
-	base_offset := int(uintptr(raw_data(raw_bytes)) - uintptr(raw_data(arena.buffer)))
-	nodes := ([^]Ast_Node)(raw_data(raw_bytes))[:capacity]
-	nodes[0] = Ast_Node{}
 
 	tok_limit := u32(len(token_list.tokens) - 1) if len(token_list.tokens) > 0 else u32(0)
 	p := Parser{
-		arena       = arena,
 		source      = source,
 		tokens      = token_list.tokens,
 		cursor      = 0,
@@ -3363,20 +3388,20 @@ parse_file :: proc(arena: ^memory.Arena, source: string, token_list: lexer.Token
 		skip_semicolons(&p)
 	}
 	p.nodes[root].a = head
-	memory.arena_trim_uninitialized(arena, previous_touched, base_offset + int(p.node_count) * size_of(Ast_Node))
+	trimmed_nodes := shrink_node_buffer(raw_bytes, nodes, p.node_count, allocator)
 
 	result := Ast{
-		source      = source,
-		tokens      = token_list.tokens,
-		nodes       = nodes[:p.node_count],
-		node_count  = p.node_count,
-		root        = root,
+		source            = source,
+		tokens            = token_list.tokens,
+		nodes             = trimmed_nodes,
+		node_count        = p.node_count,
+		root              = root,
 		module_name       = module_name,
 		has_imports       = p.has_imports,
 		has_typeid_or_run = token_list.has_typeid_or_run,
 		had_error         = p.had_error,
-		error_token = p.error_token,
-		error_text  = p.error_text,
+		error_token       = p.error_token,
+		error_text        = p.error_text,
 	}
 	return result, !p.had_error
 }
@@ -3400,17 +3425,12 @@ code_node_source :: proc(ast: Ast, node: u32) -> string {
 }
 
 // Parses a `#insert` declaration fragment (0 or more top-level declarations without `module` header).
-parse_decls_fragment :: proc(arena: ^memory.Arena, source: string, token_list: lexer.Token_List) -> (ast: Ast, ok: bool) {
+parse_decls_fragment :: proc(source: string, token_list: lexer.Token_List, allocator: Allocator = context.allocator) -> (ast: Ast, ok: bool) {
 	capacity := token_list.count * 2 + 16
-	previous_touched := arena.touched
-	raw_bytes, alloc_ok := memory.arena_allocate_bytes_uninitialized(arena, capacity * size_of(Ast_Node), align_of(Ast_Node))
+	raw_bytes, nodes, alloc_ok := alloc_node_buffer(capacity, allocator)
 	if !alloc_ok do return Ast{}, false
-	base_offset := int(uintptr(raw_data(raw_bytes)) - uintptr(raw_data(arena.buffer)))
-	nodes := ([^]Ast_Node)(raw_data(raw_bytes))[:capacity]
-	nodes[0] = Ast_Node{}
 	tok_limit := u32(len(token_list.tokens) - 1) if len(token_list.tokens) > 0 else u32(0)
 	p := Parser{
-		arena       = arena,
 		source      = source,
 		tokens      = token_list.tokens,
 		cursor      = 0,
@@ -3429,11 +3449,11 @@ parse_decls_fragment :: proc(arena: ^memory.Arena, source: string, token_list: l
 		skip_semicolons(&p)
 	}
 	p.nodes[root].a = head
-	memory.arena_trim_uninitialized(arena, previous_touched, base_offset + int(p.node_count) * size_of(Ast_Node))
+	trimmed_nodes := shrink_node_buffer(raw_bytes, nodes, p.node_count, allocator)
 	result := Ast{
 		source      = source,
 		tokens      = token_list.tokens,
-		nodes       = nodes[:p.node_count],
+		nodes       = trimmed_nodes,
 		node_count  = p.node_count,
 		root        = root,
 		had_error   = p.had_error,
@@ -3444,17 +3464,12 @@ parse_decls_fragment :: proc(arena: ^memory.Arena, source: string, token_list: l
 }
 
 // Parses a `#insert` struct-field fragment (0 or more struct fields).
-parse_fields_fragment :: proc(arena: ^memory.Arena, source: string, token_list: lexer.Token_List) -> (ast: Ast, ok: bool) {
+parse_fields_fragment :: proc(source: string, token_list: lexer.Token_List, allocator: Allocator = context.allocator) -> (ast: Ast, ok: bool) {
 	capacity := token_list.count * 2 + 16
-	previous_touched := arena.touched
-	raw_bytes, alloc_ok := memory.arena_allocate_bytes_uninitialized(arena, capacity * size_of(Ast_Node), align_of(Ast_Node))
+	raw_bytes, nodes, alloc_ok := alloc_node_buffer(capacity, allocator)
 	if !alloc_ok do return Ast{}, false
-	base_offset := int(uintptr(raw_data(raw_bytes)) - uintptr(raw_data(arena.buffer)))
-	nodes := ([^]Ast_Node)(raw_data(raw_bytes))[:capacity]
-	nodes[0] = Ast_Node{}
 	tok_limit := u32(len(token_list.tokens) - 1) if len(token_list.tokens) > 0 else u32(0)
 	p := Parser{
-		arena       = arena,
 		source      = source,
 		tokens      = token_list.tokens,
 		cursor      = 0,
@@ -3470,11 +3485,11 @@ parse_fields_fragment :: proc(arena: ^memory.Arena, source: string, token_list: 
 		parser_fail(&p, "unexpected token in #insert struct fields")
 	}
 	p.nodes[root].a = fields
-	memory.arena_trim_uninitialized(arena, previous_touched, base_offset + int(p.node_count) * size_of(Ast_Node))
+	trimmed_nodes := shrink_node_buffer(raw_bytes, nodes, p.node_count, allocator)
 	result := Ast{
 		source      = source,
 		tokens      = token_list.tokens,
-		nodes       = nodes[:p.node_count],
+		nodes       = trimmed_nodes,
 		node_count  = p.node_count,
 		root        = root,
 		had_error   = p.had_error,
@@ -3485,17 +3500,12 @@ parse_fields_fragment :: proc(arena: ^memory.Arena, source: string, token_list: 
 }
 
 // Parses a `#insert` statement fragment (0 or more statements).
-parse_stmts_fragment :: proc(arena: ^memory.Arena, source: string, token_list: lexer.Token_List) -> (ast: Ast, ok: bool) {
+parse_stmts_fragment :: proc(source: string, token_list: lexer.Token_List, allocator: Allocator = context.allocator) -> (ast: Ast, ok: bool) {
 	capacity := token_list.count * 2 + 16
-	previous_touched := arena.touched
-	raw_bytes, alloc_ok := memory.arena_allocate_bytes_uninitialized(arena, capacity * size_of(Ast_Node), align_of(Ast_Node))
+	raw_bytes, nodes, alloc_ok := alloc_node_buffer(capacity, allocator)
 	if !alloc_ok do return Ast{}, false
-	base_offset := int(uintptr(raw_data(raw_bytes)) - uintptr(raw_data(arena.buffer)))
-	nodes := ([^]Ast_Node)(raw_data(raw_bytes))[:capacity]
-	nodes[0] = Ast_Node{}
 	tok_limit := u32(len(token_list.tokens) - 1) if len(token_list.tokens) > 0 else u32(0)
 	p := Parser{
-		arena       = arena,
 		source      = source,
 		tokens      = token_list.tokens,
 		cursor      = 0,
@@ -3514,11 +3524,11 @@ parse_stmts_fragment :: proc(arena: ^memory.Arena, source: string, token_list: l
 		skip_semicolons(&p)
 	}
 	p.nodes[root].a = head
-	memory.arena_trim_uninitialized(arena, previous_touched, base_offset + int(p.node_count) * size_of(Ast_Node))
+	trimmed_nodes := shrink_node_buffer(raw_bytes, nodes, p.node_count, allocator)
 	result := Ast{
 		source      = source,
 		tokens      = token_list.tokens,
-		nodes       = nodes[:p.node_count],
+		nodes       = trimmed_nodes,
 		node_count  = p.node_count,
 		root        = root,
 		had_error   = p.had_error,
@@ -3529,17 +3539,12 @@ parse_stmts_fragment :: proc(arena: ^memory.Arena, source: string, token_list: l
 }
 
 // Parses a `#insert` expression fragment (exactly one expression).
-parse_expr_fragment :: proc(arena: ^memory.Arena, source: string, token_list: lexer.Token_List) -> (ast: Ast, ok: bool) {
+parse_expr_fragment :: proc(source: string, token_list: lexer.Token_List, allocator: Allocator = context.allocator) -> (ast: Ast, ok: bool) {
 	capacity := token_list.count * 2 + 16
-	previous_touched := arena.touched
-	raw_bytes, alloc_ok := memory.arena_allocate_bytes_uninitialized(arena, capacity * size_of(Ast_Node), align_of(Ast_Node))
+	raw_bytes, nodes, alloc_ok := alloc_node_buffer(capacity, allocator)
 	if !alloc_ok do return Ast{}, false
-	base_offset := int(uintptr(raw_data(raw_bytes)) - uintptr(raw_data(arena.buffer)))
-	nodes := ([^]Ast_Node)(raw_data(raw_bytes))[:capacity]
-	nodes[0] = Ast_Node{}
 	tok_limit := u32(len(token_list.tokens) - 1) if len(token_list.tokens) > 0 else u32(0)
 	p := Parser{
-		arena       = arena,
 		source      = source,
 		tokens      = token_list.tokens,
 		cursor      = 0,
@@ -3554,11 +3559,11 @@ parse_expr_fragment :: proc(arena: ^memory.Arena, source: string, token_list: le
 		parser_fail(&p, "unexpected tokens after #insert expression")
 	}
 	p.nodes[root].a = expr
-	memory.arena_trim_uninitialized(arena, previous_touched, base_offset + int(p.node_count) * size_of(Ast_Node))
+	trimmed_nodes := shrink_node_buffer(raw_bytes, nodes, p.node_count, allocator)
 	result := Ast{
 		source      = source,
 		tokens      = token_list.tokens,
-		nodes       = nodes[:p.node_count],
+		nodes       = trimmed_nodes,
 		node_count  = p.node_count,
 		root        = root,
 		had_error   = p.had_error,
@@ -3577,9 +3582,8 @@ Chunk_Parse_Result :: struct {
 
 // Parses tokens in `all_tokens[tok_start ..< tok_end]` directly into `all_nodes[node_start ..< node_limit]`
 // with zero copy and zero node-index relocation.
-parse_token_range_direct :: proc(arena: ^memory.Arena, source: string, all_tokens: []lexer.Token, tok_start: u32, tok_end: u32, all_nodes: []Ast_Node, node_start: u32, node_limit: u32, parse_header: bool) -> (res: Chunk_Parse_Result, ok: bool) {
+parse_token_range_direct :: proc(source: string, all_tokens: []lexer.Token, tok_start: u32, tok_end: u32, all_nodes: []Ast_Node, node_start: u32, node_limit: u32, parse_header: bool) -> (res: Chunk_Parse_Result, ok: bool) {
 	p := Parser{
-		arena       = arena,
 		source      = source,
 		tokens      = all_tokens,
 		cursor      = tok_start,
@@ -3634,18 +3638,13 @@ parse_token_range_direct :: proc(arena: ^memory.Arena, source: string, all_token
 
 // Parses tokens in `all_tokens[tok_start ..< tok_end]` directly against global token indices.
 // When `parse_header` is true, parses `#module <name>` and emits the `.File` root node at index 1.
-parse_token_range :: proc(arena: ^memory.Arena, source: string, all_tokens: []lexer.Token, tok_start: u32, tok_end: u32, parse_header: bool) -> (res: Chunk_Parse_Result, ok: bool) {
+parse_token_range :: proc(source: string, all_tokens: []lexer.Token, tok_start: u32, tok_end: u32, parse_header: bool, allocator: Allocator = context.allocator) -> (res: Chunk_Parse_Result, ok: bool) {
 	span := int(tok_end - tok_start)
 	capacity := span + span / 2 + 256
-	previous_touched := arena.touched
-	raw_bytes, alloc_ok := memory.arena_allocate_bytes_uninitialized(arena, capacity * size_of(Ast_Node), align_of(Ast_Node))
+	raw_bytes, nodes, alloc_ok := alloc_node_buffer(capacity, allocator)
 	if !alloc_ok do return Chunk_Parse_Result{}, false
-	base_offset := int(uintptr(raw_data(raw_bytes)) - uintptr(raw_data(arena.buffer)))
-	nodes := ([^]Ast_Node)(raw_data(raw_bytes))[:capacity]
-	nodes[0] = Ast_Node{}
 
 	p := Parser{
-		arena       = arena,
 		source      = source,
 		tokens      = all_tokens,
 		cursor      = tok_start,
@@ -3679,13 +3678,13 @@ parse_token_range :: proc(arena: ^memory.Arena, source: string, all_tokens: []le
 	if root != NO_NODE {
 		p.nodes[root].a = head
 	}
-	memory.arena_trim_uninitialized(arena, previous_touched, base_offset + int(p.node_count) * size_of(Ast_Node))
+	trimmed_nodes := shrink_node_buffer(raw_bytes, nodes, p.node_count, allocator)
 
 	return Chunk_Parse_Result{
 		ast = Ast{
 			source      = source,
 			tokens      = all_tokens,
-			nodes       = nodes[:p.node_count],
+			nodes       = trimmed_nodes,
 			node_count  = p.node_count,
 			root        = root,
 			module_name = module_name,

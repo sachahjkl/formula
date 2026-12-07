@@ -16,12 +16,13 @@
 // main :: proc() -> int {
 // 	backing: [65536]u8
 // 	arena := memory.arena_make(backing[:])
-// 	source, err_m := image.image_make(&arena, 4, 4)
+// 	alloc := memory.arena_allocator(&arena)
+// 	source, err_m := image.image_make(4, 4, alloc)
 // 	assert(err_m == .None)
 // 	assert(image.image_pixel_set(&source, 0, 0, 12, 34, 56, 255))
-// 	encoded, err_e := png.encode(&arena, source)
+// 	encoded, err_e := png.encode(source, alloc)
 // 	assert(err_e == .None)
-// 	decoded, err_d := png.decode(&arena, encoded)
+// 	decoded, err_d := png.decode(encoded, alloc)
 // 	assert(err_d == .None && memory.bytes_equal(decoded.pixels, source.pixels))
 // 	return 0
 // }
@@ -272,11 +273,24 @@ png_write_chunk :: proc "contextless" (
 	position^ += 12 + len(payload)
 }
 
+@(private)
+png_alloc_bytes_scratch :: proc(size: int, allocator: Allocator) -> (data: []u8, err: image.Image_Error) {
+	buf, alloc_err := memory.allocate_bytes_non_zeroed(size, 1, allocator)
+	if alloc_err == .Mode_Not_Implemented {
+		buf, alloc_err = memory.allocate_bytes(size, 1, allocator)
+	}
+	if alloc_err != .None {
+		if alloc_err == .Invalid_Argument do return nil, .Invalid_Argument
+		return nil, .Out_Of_Memory
+	}
+	return buf, .None
+}
+
 // Encodes an RGBA8 `image.Image` as a standard 8-bit RGBA PNG (color type 6) using
 // adaptive per-scanline filtering, RFC 1950/1951 Zlib Deflate compression, and
 // exact IEEE CRC-32 chunk checksums.
-encode :: proc "contextless" (arena: ^memory.Arena, img: image.Image) -> (encoded: []u8, error: image.Image_Error) {
-	if arena == nil do return nil, .Invalid_Argument
+encode :: proc(img: image.Image, allocator: Allocator = context.allocator) -> (encoded: []u8, error: image.Image_Error) {
+	if allocator.procedure == nil do return nil, .Invalid_Argument
 	if _, valid_error := image.image_validate(img); valid_error != .None {
 		return nil, valid_error
 	}
@@ -284,25 +298,14 @@ encode :: proc "contextless" (arena: ^memory.Arena, img: image.Image) -> (encode
 	row_bytes := img.width * 4
 	filtered_row_stride := 1 + row_bytes
 	filtered_total_size := img.height * filtered_row_stride
-	max_zlib_size := zlib.compress_bound(filtered_total_size)
-	// PNG layout: 8 signature + 25 IHDR + (12 + zlib) IDAT + 12 IEND.
-	max_png_size := 8 + 25 + 12 + max_zlib_size + 12
 
-	start_mark := memory.arena_mark(arena)
-	output, output_ok := memory.arena_allocate_bytes(arena, max_png_size, 1)
-	if !output_ok do return nil, .Out_Of_Memory
+	filtered, filtered_err := png_alloc_bytes_scratch(filtered_total_size, allocator)
+	if filtered_err != .None do return nil, filtered_err
+	defer memory.free_slice(filtered, allocator)
 
-	scratch_mark := memory.arena_mark(arena)
-	filtered, filtered_ok := memory.arena_allocate_bytes(arena, filtered_total_size, 1)
-	if !filtered_ok {
-		memory.arena_reset(arena, start_mark)
-		return nil, .Out_Of_Memory
-	}
-	candidate_row, candidate_ok := memory.arena_allocate_bytes(arena, row_bytes, 1)
-	if !candidate_ok {
-		memory.arena_reset(arena, start_mark)
-		return nil, .Out_Of_Memory
-	}
+	candidate_row, candidate_err := png_alloc_bytes_scratch(row_bytes, allocator)
+	if candidate_err != .None do return nil, candidate_err
+	defer memory.free_slice(candidate_row, allocator)
 
 	// Adaptive per-scanline filtering across all 5 PNG filter types.
 	for row in 0 ..< img.height {
@@ -326,6 +329,21 @@ encode :: proc "contextless" (arena: ^memory.Arena, img: image.Image) -> (encode
 		}
 		filtered[target_offset] = best_filter
 	}
+	memory.free_slice(candidate_row, allocator)
+	candidate_row = nil
+
+	compressed, zlib_error := zlib.compress(filtered, allocator = allocator)
+	if zlib_error != .None {
+		return nil, image_error_from_compress(zlib_error)
+	}
+	defer memory.free_slice(compressed, allocator)
+	memory.free_slice(filtered, allocator)
+	filtered = nil
+
+	// PNG layout: 8 signature + 25 IHDR + (12 + zlib) IDAT + 12 IEND.
+	total_png_size := 8 + 25 + 12 + len(compressed) + 12
+	output, output_err := png_alloc_bytes_scratch(total_png_size, allocator)
+	if output_err != .None do return nil, output_err
 
 	// Write signature and IHDR chunk directly into output.
 	for index in 0 ..< 8 {
@@ -343,40 +361,19 @@ encode :: proc "contextless" (arena: ^memory.Arena, img: image.Image) -> (encode
 	ihdr_payload[12] = 0 // interlace method: none
 	png_write_chunk(output, &position, 'I', 'H', 'D', 'R', ihdr_payload[:])
 
-	// Compress filtered scanlines directly into the IDAT payload slot.
-	idat_header_offset := position
-	idat_type_offset := idat_header_offset + 4
-	idat_payload_offset := idat_header_offset + 8
-	output[idat_type_offset] = 'I'
-	output[idat_type_offset + 1] = 'D'
-	output[idat_type_offset + 2] = 'A'
-	output[idat_type_offset + 3] = 'T'
-
-	compressed_length, zlib_error := zlib.compress_into(output[idat_payload_offset : idat_payload_offset + max_zlib_size], filtered, arena)
-	memory.arena_reset(arena, scratch_mark)
-	if zlib_error != .None {
-		memory.arena_reset(arena, start_mark)
-		return nil, image_error_from_compress(zlib_error)
-	}
-
-	write_u32_be(output, idat_header_offset, u32(compressed_length))
-	idat_crc := hash.crc32(output[idat_type_offset : idat_payload_offset + compressed_length])
-	write_u32_be(output, idat_payload_offset + compressed_length, idat_crc)
-	position = idat_payload_offset + compressed_length + 4
-
-	// Write IEND chunk.
+	// Write IDAT and IEND chunks.
+	png_write_chunk(output, &position, 'I', 'D', 'A', 'T', compressed)
 	png_write_chunk(output, &position, 'I', 'E', 'N', 'D', nil)
 
-	arena.used = start_mark.used + position
 	return output[:position], .None
 }
 
 // Decodes a non-interlaced RFC 2083 PNG byte stream (color types 0, 2, 3, 4, 6;
 // bit depths 1, 2, 4, 8, 16; palette and transparency chunks) into an RGBA8
-// `image.Image` allocated inside `arena`. Validates signature, chunk CRCs, Zlib
+// `image.Image` allocated using `allocator`. Validates signature, chunk CRCs, Zlib
 // Adler-32 checksum, and all 5 PNG scanline filters.
-decode :: proc "contextless" (arena: ^memory.Arena, data: []u8) -> (img: image.Image, error: image.Image_Error) {
-	if arena == nil do return image.Image{}, .Invalid_Argument
+decode :: proc(data: []u8, allocator: Allocator = context.allocator) -> (img: image.Image, error: image.Image_Error) {
+	if allocator.procedure == nil do return image.Image{}, .Invalid_Argument
 	header, color_type, header_error := png_parse_ihdr(data)
 	if header_error != .None do return image.Image{}, header_error
 
@@ -494,19 +491,21 @@ decode :: proc "contextless" (arena: ^memory.Arena, data: []u8) -> (img: image.I
 		}
 	}
 
-	start_mark := memory.arena_mark(arena)
-	result, alloc_error := image.image_make(arena, header.width, header.height)
+	result, alloc_error := image.image_make(header.width, header.height, allocator)
 	if alloc_error != .None do return image.Image{}, alloc_error
+	keep_result := false
+	defer if !keep_result do image.image_destroy(&result, allocator)
 
-	scratch_mark := memory.arena_mark(arena)
+	joined: []u8
+	defer memory.free_slice(joined, allocator)
 	idat_stream: []u8
 	if idat_count == 1 {
 		idat_stream = data[single_idat_start : single_idat_start + single_idat_length]
 	} else {
-		joined, joined_ok := memory.arena_allocate_bytes(arena, total_idat_length, 1)
-		if !joined_ok {
-			memory.arena_reset(arena, start_mark)
-			return image.Image{}, .Out_Of_Memory
+		joined_err: image.Image_Error
+		joined, joined_err = png_alloc_bytes_scratch(total_idat_length, allocator)
+		if joined_err != .None {
+			return image.Image{}, joined_err
 		}
 		write_offset := 0
 		scan_cursor := 8 + 25
@@ -527,19 +526,17 @@ decode :: proc "contextless" (arena: ^memory.Arena, data: []u8) -> (img: image.I
 		idat_stream = joined
 	}
 
-	inflated, inflated_ok := memory.arena_allocate_bytes(arena, expected_inflated_size, 1)
-	if !inflated_ok {
-		memory.arena_reset(arena, start_mark)
-		return image.Image{}, .Out_Of_Memory
+	inflated, inflated_err := png_alloc_bytes_scratch(expected_inflated_size, allocator)
+	if inflated_err != .None {
+		return image.Image{}, inflated_err
 	}
+	defer memory.free_slice(inflated, allocator)
 
 	inflated_length, zlib_error := zlib.decompress_into(inflated, idat_stream)
 	if zlib_error != .None {
-		memory.arena_reset(arena, start_mark)
 		return image.Image{}, image_error_from_compress(zlib_error)
 	}
 	if inflated_length != expected_inflated_size {
-		memory.arena_reset(arena, start_mark)
 		return image.Image{}, .Invalid_Data
 	}
 
@@ -586,7 +583,6 @@ decode :: proc "contextless" (arena: ^memory.Arena, data: []u8) -> (img: image.I
 				current_row[index] = current_row[index] + paeth_predictor(left, above, upper_left)
 			}
 		case:
-			memory.arena_reset(arena, start_mark)
 			return image.Image{}, .Invalid_Data
 		}
 
@@ -668,7 +664,6 @@ decode :: proc "contextless" (arena: ^memory.Arena, data: []u8) -> (img: image.I
 					idx = current_row[column]
 				}
 				if int(idx) >= plte_entries {
-					memory.arena_reset(arena, start_mark)
 					return image.Image{}, .Invalid_Data
 				}
 				entry := palette_rgba[idx]
@@ -717,6 +712,6 @@ decode :: proc "contextless" (arena: ^memory.Arena, data: []u8) -> (img: image.I
 		}
 	}
 
-	memory.arena_reset(arena, scratch_mark)
+	keep_result = true
 	return result, .None
 }

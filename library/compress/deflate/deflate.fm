@@ -2,9 +2,9 @@
 
 // Pure-Formula RFC 1951 Deflate/Inflate codec (`compress`, `compress_into`,
 // `compress_bound`, `stored_bound`, `decompress`, `decompress_into`,
-// `decompress_stream`) supporting stored, fixed Huffman, and dynamic Huffman
-// blocks with LZ77 match finding. Zero OS imports and strict bounds checking
-// against truncated or hostile inputs.
+// `decompress_stream`, `decompress_stream_alloc`) supporting stored, fixed
+// Huffman, and dynamic Huffman blocks with LZ77 match finding. Zero OS imports
+// and strict bounds checking against truncated or hostile inputs.
 //
 // ```formula
 // #module example
@@ -15,11 +15,14 @@
 // main :: proc() -> int {
 // 	backing: [65536]u8
 // 	arena := memory.arena_make(backing[:])
+// 	alloc := memory.arena_allocator(&arena)
 // 	payload := transmute([]u8)string("formula deflate compression repeats repeats repeats!")
-// 	compressed, comp_err := deflate.compress(&arena, payload)
+// 	compressed, comp_err := deflate.compress(payload, allocator = alloc)
 // 	assert(comp_err == .None)
-// 	restored, dec_err := deflate.decompress(&arena, compressed)
+// 	defer memory.free_slice(compressed, alloc)
+// 	restored, dec_err := deflate.decompress(compressed, allocator = alloc)
 // 	assert(dec_err == .None && memory.bytes_equal(restored, payload))
+// 	memory.free_slice(restored, alloc)
 // 	return 0
 // }
 // ```
@@ -826,12 +829,12 @@ compress_bound :: proc "contextless" (input_size: int) -> int {
 }
 
 // Compresses `source` into `destination` as a raw RFC 1951 Deflate stream using
-// temporary scratch memory borrowed from `arena` (always rewound before return).
-compress_into :: proc "contextless" (
+// temporary scratch memory allocated from `allocator` (freed before return).
+compress_into :: proc(
 	destination: []u8,
 	source:      []u8,
-	arena:       ^memory.Arena,
 	options:     Options = {},
+	allocator:   Allocator = context.allocator,
 ) -> (written: int, error: compress.Error) {
 	if options.mode == .Stored || len(source) == 0 {
 		writer := Deflate_Bit_Writer{destination = destination}
@@ -841,22 +844,21 @@ compress_into :: proc "contextless" (
 		return writer.position, .None
 	}
 
-	if arena == nil do return 0, .Invalid_Argument
+	if allocator.procedure == nil do return 0, .Invalid_Argument
 
-	scratch_mark := memory.arena_mark(arena)
-	hash_table, hash_ok := memory.arena_allocate(arena, [DEFLATE_HASH_SIZE]u32)
-	if !hash_ok {
-		memory.arena_reset(arena, scratch_mark)
+	hash_table, hash_err := memory.make_slice(u32, DEFLATE_HASH_SIZE, allocator)
+	if hash_err != .None {
 		return 0, .Out_Of_Memory
 	}
+	defer memory.free_slice(hash_table, allocator)
 
 	token_capacity := len(source)
 	if token_capacity > DEFLATE_MAX_BLOCK_TOKENS do token_capacity = DEFLATE_MAX_BLOCK_TOKENS
-	tokens, tokens_ok := memory.arena_allocate_slice(arena, Deflate_Token, token_capacity)
-	if !tokens_ok {
-		memory.arena_reset(arena, scratch_mark)
+	tokens, tokens_err := memory.make_slice(Deflate_Token, token_capacity, allocator)
+	if tokens_err != .None {
 		return 0, .Out_Of_Memory
 	}
+	defer memory.free_slice(tokens, allocator)
 
 	writer := Deflate_Bit_Writer{destination = destination}
 	literal_freq: [286]u32
@@ -934,7 +936,6 @@ compress_into :: proc "contextless" (
 	}
 
 	deflate_bit_writer_align_byte(&writer)
-	memory.arena_reset(arena, scratch_mark)
 
 	if writer.overflow {
 		if options.mode == .Auto && len(destination) >= stored_bound(len(source)) {
@@ -950,29 +951,160 @@ compress_into :: proc "contextless" (
 	return writer.position, .None
 }
 
-// Compresses `source` as a raw RFC 1951 Deflate stream into newly allocated bytes in `arena`.
-compress :: proc "contextless" (
-	arena:   ^memory.Arena,
-	source:  []u8,
-	options: Options = {},
+// Compresses `source` as a raw RFC 1951 Deflate stream into newly allocated bytes using `allocator`.
+compress :: proc(
+	source:    []u8,
+	options:   Options = {},
+	allocator: Allocator = context.allocator,
 ) -> (compressed: []u8, error: compress.Error) {
-	if arena == nil do return nil, .Invalid_Argument
+	if allocator.procedure == nil do return nil, .Invalid_Argument
 	bound := compress_bound(len(source))
-	start_mark := memory.arena_mark(arena)
-	output, allocated := memory.arena_allocate_bytes(arena, bound, 1)
-	if !allocated do return nil, .Out_Of_Memory
-	written, compress_error := compress_into(output, source, arena, options)
+	output, alloc_err := memory.allocate_bytes_non_zeroed(bound, 1, allocator)
+	if alloc_err == .Mode_Not_Implemented {
+		output, alloc_err = memory.allocate_bytes(bound, 1, allocator)
+	}
+	if alloc_err != .None do return nil, .Out_Of_Memory
+
+	written, compress_error := compress_into(output, source, options, allocator)
 	if compress_error != .None {
-		memory.arena_reset(arena, start_mark)
+		memory.free_slice(output, allocator)
 		return nil, compress_error
 	}
-	arena.used = start_mark.used + written
+	if written == 0 {
+		memory.free_slice(output, allocator)
+		return nil, .None
+	}
+	if written < len(output) {
+		shrunk, shrink_err := memory.resize_bytes_non_zeroed(output, written, 1, allocator)
+		if shrink_err == .None {
+			return shrunk, .None
+		}
+	}
 	return output[:written], .None
 }
 
 // ============================================================================
 // RFC 1951 Inflate (Stored, Fixed Huffman, Dynamic Huffman)
 // ============================================================================
+
+@(private)
+deflate_parse_stored_header :: proc "contextless" (reader: ^Deflate_Bit_Reader) -> (count: int, error: compress.Error) {
+	deflate_bit_reader_align_byte(reader)
+	block_length, length_ok := deflate_bit_reader_read_aligned_u16_le(reader)
+	if !length_ok do return 0, .Truncated_Input
+	complement, complement_ok := deflate_bit_reader_read_aligned_u16_le(reader)
+	if !complement_ok do return 0, .Truncated_Input
+	if block_length != ~complement do return 0, .Invalid_Data
+	return int(block_length), .None
+}
+
+@(private)
+deflate_parse_dynamic_tables :: proc "contextless" (
+	reader:            ^Deflate_Bit_Reader,
+	literal_table:     ^Deflate_Huffman_Table,
+	distance_table:    ^Deflate_Huffman_Table,
+	code_length_table: ^Deflate_Huffman_Table,
+) -> compress.Error {
+	literal_count_bits, hlit_ok := deflate_bit_reader_read_bits(reader, 5)
+	distance_count_bits, hdist_ok := deflate_bit_reader_read_bits(reader, 5)
+	code_count_bits, hclen_ok := deflate_bit_reader_read_bits(reader, 4)
+	if !hlit_ok || !hdist_ok || !hclen_ok do return .Truncated_Input
+
+	literal_count := int(literal_count_bits) + 257
+	distance_count := int(distance_count_bits) + 1
+	code_count := int(code_count_bits) + 4
+	if literal_count > 286 || distance_count > 30 do return .Invalid_Data
+
+	code_lengths: [19]u8
+	for index in 0 ..< code_count {
+		bits_value, bits_ok := deflate_bit_reader_read_bits(reader, 3)
+		if !bits_ok do return .Truncated_Input
+		code_lengths[DEFLATE_CODE_LENGTH_ORDER[index]] = u8(bits_value)
+	}
+	if !deflate_huffman_build_decode(code_length_table, code_lengths[:]) do return .Invalid_Data
+
+	combined_lengths: [320]u8
+	total_symbols := literal_count + distance_count
+	symbol_index := 0
+	for symbol_index < total_symbols {
+		symbol, symbol_ok := deflate_huffman_decode(reader, code_length_table)
+		if !symbol_ok do return .Invalid_Data
+		if symbol < 16 {
+			combined_lengths[symbol_index] = u8(symbol)
+			symbol_index += 1
+		} else if symbol == 16 {
+			if symbol_index == 0 do return .Invalid_Data
+			extra, extra_ok := deflate_bit_reader_read_bits(reader, 2)
+			if !extra_ok do return .Truncated_Input
+			repeat := 3 + int(extra)
+			if symbol_index + repeat > total_symbols do return .Invalid_Data
+			previous_length := combined_lengths[symbol_index - 1]
+			for _ in 0 ..< repeat {
+				combined_lengths[symbol_index] = previous_length
+				symbol_index += 1
+			}
+		} else if symbol == 17 {
+			extra, extra_ok := deflate_bit_reader_read_bits(reader, 3)
+			if !extra_ok do return .Truncated_Input
+			repeat := 3 + int(extra)
+			if symbol_index + repeat > total_symbols do return .Invalid_Data
+			for _ in 0 ..< repeat {
+				combined_lengths[symbol_index] = 0
+				symbol_index += 1
+			}
+		} else if symbol == 18 {
+			extra, extra_ok := deflate_bit_reader_read_bits(reader, 7)
+			if !extra_ok do return .Truncated_Input
+			repeat := 11 + int(extra)
+			if symbol_index + repeat > total_symbols do return .Invalid_Data
+			for _ in 0 ..< repeat {
+				combined_lengths[symbol_index] = 0
+				symbol_index += 1
+			}
+		} else {
+			return .Invalid_Data
+		}
+	}
+
+	// End-of-block symbol 256 must have a non-zero code length.
+	if combined_lengths[256] == 0 do return .Invalid_Data
+	if !deflate_huffman_build_decode(literal_table, combined_lengths[:literal_count]) do return .Invalid_Data
+	if !deflate_huffman_build_decode(distance_table, combined_lengths[literal_count:total_symbols]) do return .Invalid_Data
+	return .None
+}
+
+@(private)
+deflate_decode_symbol_lengths :: proc "contextless" (
+	reader:         ^Deflate_Bit_Reader,
+	symbol:         u16,
+	distance_table: ^Deflate_Huffman_Table,
+	history_length: int,
+) -> (match_length: int, distance: int, error: compress.Error) {
+	if symbol > 285 do return 0, 0, .Invalid_Data
+	length_slot := int(symbol - 257)
+	match_len := int(DEFLATE_LENGTH_BASE[length_slot])
+	extra_length_bits := u32(DEFLATE_LENGTH_EXTRA[length_slot])
+	if extra_length_bits > 0 {
+		extra_value, extra_ok := deflate_bit_reader_read_bits(reader, extra_length_bits)
+		if !extra_ok do return 0, 0, .Truncated_Input
+		match_len += int(extra_value)
+	}
+
+	distance_symbol, distance_ok := deflate_huffman_decode(reader, distance_table)
+	if !distance_ok || distance_symbol > 29 do return 0, 0, .Invalid_Data
+	dist := int(DEFLATE_DISTANCE_BASE[distance_symbol])
+	extra_distance_bits := u32(DEFLATE_DISTANCE_EXTRA[distance_symbol])
+	if extra_distance_bits > 0 {
+		extra_value, extra_ok := deflate_bit_reader_read_bits(reader, extra_distance_bits)
+		if !extra_ok do return 0, 0, .Truncated_Input
+		dist += int(extra_value)
+	}
+
+	if dist <= 0 || dist > history_length || dist > DEFLATE_WINDOW_SIZE {
+		return 0, 0, .Invalid_Data
+	}
+	return match_len, dist, .None
+}
 
 @(private)
 deflate_decode_huffman_block :: proc "contextless" (
@@ -993,36 +1125,46 @@ deflate_decode_huffman_block :: proc "contextless" (
 		} else if symbol == 256 {
 			return .None
 		} else {
-			if symbol > 285 do return .Invalid_Data
-			length_slot := int(symbol - 257)
-			match_length := int(DEFLATE_LENGTH_BASE[length_slot])
-			extra_length_bits := u32(DEFLATE_LENGTH_EXTRA[length_slot])
-			if extra_length_bits > 0 {
-				extra_value, extra_ok := deflate_bit_reader_read_bits(reader, extra_length_bits)
-				if !extra_ok do return .Truncated_Input
-				match_length += int(extra_value)
-			}
-
-			distance_symbol, distance_ok := deflate_huffman_decode(reader, distance_table)
-			if !distance_ok || distance_symbol > 29 do return .Invalid_Data
-			distance := int(DEFLATE_DISTANCE_BASE[distance_symbol])
-			extra_distance_bits := u32(DEFLATE_DISTANCE_EXTRA[distance_symbol])
-			if extra_distance_bits > 0 {
-				extra_value, extra_ok := deflate_bit_reader_read_bits(reader, extra_distance_bits)
-				if !extra_ok do return .Truncated_Input
-				distance += int(extra_value)
-			}
-
-			if distance <= 0 || distance > output_cursor^ || distance > DEFLATE_WINDOW_SIZE {
-				return .Invalid_Data
-			}
+			match_length, distance, sym_err := deflate_decode_symbol_lengths(reader, symbol, distance_table, output_cursor^)
+			if sym_err != .None do return sym_err
 			if match_length > len(destination) - output_cursor^ {
 				return .Output_Too_Small
 			}
-
 			for _ in 0 ..< match_length {
 				destination[output_cursor^] = destination[output_cursor^ - distance]
 				output_cursor^ += 1
+			}
+		}
+	}
+}
+
+@(private)
+deflate_decode_huffman_block_writer :: proc(
+	reader:              ^Deflate_Bit_Reader,
+	writer:              ^compress.Byte_Writer,
+	literal_table:       ^Deflate_Huffman_Table,
+	distance_table:      ^Deflate_Huffman_Table,
+	maximum_output_size: int,
+) -> compress.Error {
+	for {
+		symbol, symbol_ok := deflate_huffman_decode(reader, literal_table)
+		if !symbol_ok do return .Invalid_Data
+
+		if symbol < 256 {
+			if maximum_output_size > 0 && writer.length >= maximum_output_size do return .Output_Too_Small
+			if !compress.writer_push_byte(writer, u8(symbol)) do return .Out_Of_Memory
+		} else if symbol == 256 {
+			return .None
+		} else {
+			match_length, distance, sym_err := deflate_decode_symbol_lengths(reader, symbol, distance_table, writer.length)
+			if sym_err != .None do return sym_err
+			if maximum_output_size > 0 && match_length > maximum_output_size - writer.length {
+				return .Output_Too_Small
+			}
+			if !compress.writer_reserve(writer, match_length) do return .Out_Of_Memory
+			for _ in 0 ..< match_length {
+				writer.data[writer.length] = writer.data[writer.length - distance]
+				writer.length += 1
 			}
 		}
 	}
@@ -1047,14 +1189,8 @@ decompress_stream :: proc "contextless" (
 		if !type_ok do return 0, 0, .Truncated_Input
 
 		if block_type == u32(Block_Type.Stored) {
-			deflate_bit_reader_align_byte(&reader)
-			block_length, length_ok := deflate_bit_reader_read_aligned_u16_le(&reader)
-			if !length_ok do return 0, 0, .Truncated_Input
-			complement, complement_ok := deflate_bit_reader_read_aligned_u16_le(&reader)
-			if !complement_ok do return 0, 0, .Truncated_Input
-			if block_length != ~complement do return 0, 0, .Invalid_Data
-
-			count := int(block_length)
+			count, hdr_err := deflate_parse_stored_header(&reader)
+			if hdr_err != .None do return 0, 0, hdr_err
 			if count > len(source) - reader.position do return 0, 0, .Truncated_Input
 			if count > len(destination) - output_cursor do return 0, 0, .Output_Too_Small
 			if count > 0 {
@@ -1067,72 +1203,8 @@ decompress_stream :: proc "contextless" (
 			block_error := deflate_decode_huffman_block(&reader, destination, &output_cursor, &literal_table, &distance_table)
 			if block_error != .None do return 0, 0, block_error
 		} else if block_type == u32(Block_Type.Dynamic_Huffman) {
-			literal_count_bits, hlit_ok := deflate_bit_reader_read_bits(&reader, 5)
-			distance_count_bits, hdist_ok := deflate_bit_reader_read_bits(&reader, 5)
-			code_count_bits, hclen_ok := deflate_bit_reader_read_bits(&reader, 4)
-			if !hlit_ok || !hdist_ok || !hclen_ok do return 0, 0, .Truncated_Input
-
-			literal_count := int(literal_count_bits) + 257
-			distance_count := int(distance_count_bits) + 1
-			code_count := int(code_count_bits) + 4
-			if literal_count > 286 || distance_count > 30 do return 0, 0, .Invalid_Data
-
-			code_lengths: [19]u8
-			for index in 0 ..< code_count {
-				bits_value, bits_ok := deflate_bit_reader_read_bits(&reader, 3)
-				if !bits_ok do return 0, 0, .Truncated_Input
-				code_lengths[DEFLATE_CODE_LENGTH_ORDER[index]] = u8(bits_value)
-			}
-			if !deflate_huffman_build_decode(&code_length_table, code_lengths[:]) do return 0, 0, .Invalid_Data
-
-			combined_lengths: [320]u8
-			total_symbols := literal_count + distance_count
-			symbol_index := 0
-			for symbol_index < total_symbols {
-				symbol, symbol_ok := deflate_huffman_decode(&reader, &code_length_table)
-				if !symbol_ok do return 0, 0, .Invalid_Data
-				if symbol < 16 {
-					combined_lengths[symbol_index] = u8(symbol)
-					symbol_index += 1
-				} else if symbol == 16 {
-					if symbol_index == 0 do return 0, 0, .Invalid_Data
-					extra, extra_ok := deflate_bit_reader_read_bits(&reader, 2)
-					if !extra_ok do return 0, 0, .Truncated_Input
-					repeat := 3 + int(extra)
-					if symbol_index + repeat > total_symbols do return 0, 0, .Invalid_Data
-					previous_length := combined_lengths[symbol_index - 1]
-					for _ in 0 ..< repeat {
-						combined_lengths[symbol_index] = previous_length
-						symbol_index += 1
-					}
-				} else if symbol == 17 {
-					extra, extra_ok := deflate_bit_reader_read_bits(&reader, 3)
-					if !extra_ok do return 0, 0, .Truncated_Input
-					repeat := 3 + int(extra)
-					if symbol_index + repeat > total_symbols do return 0, 0, .Invalid_Data
-					for _ in 0 ..< repeat {
-						combined_lengths[symbol_index] = 0
-						symbol_index += 1
-					}
-				} else if symbol == 18 {
-					extra, extra_ok := deflate_bit_reader_read_bits(&reader, 7)
-					if !extra_ok do return 0, 0, .Truncated_Input
-					repeat := 11 + int(extra)
-					if symbol_index + repeat > total_symbols do return 0, 0, .Invalid_Data
-					for _ in 0 ..< repeat {
-						combined_lengths[symbol_index] = 0
-						symbol_index += 1
-					}
-				} else {
-					return 0, 0, .Invalid_Data
-				}
-			}
-
-			// End-of-block symbol 256 must have a non-zero code length.
-			if combined_lengths[256] == 0 do return 0, 0, .Invalid_Data
-			if !deflate_huffman_build_decode(&literal_table, combined_lengths[:literal_count]) do return 0, 0, .Invalid_Data
-			if !deflate_huffman_build_decode(&distance_table, combined_lengths[literal_count:total_symbols]) do return 0, 0, .Invalid_Data
-
+			dyn_err := deflate_parse_dynamic_tables(&reader, &literal_table, &distance_table, &code_length_table)
+			if dyn_err != .None do return 0, 0, dyn_err
 			block_error := deflate_decode_huffman_block(&reader, destination, &output_cursor, &literal_table, &distance_table)
 			if block_error != .None do return 0, 0, block_error
 		} else {
@@ -1153,29 +1225,70 @@ decompress_into :: proc "contextless" (destination: []u8, source: []u8) -> (writ
 	return decoded_length, .None
 }
 
-// Decompresses a raw RFC 1951 Deflate stream into newly allocated bytes in `arena`.
+// Decompresses a raw RFC 1951 Deflate stream into newly allocated bytes using
+// `allocator`, returning both the decompressed slice and input bytes consumed.
 // When `maximum_output_size` is positive, rejects inflated outputs larger than that bound.
-decompress :: proc "contextless" (
-	arena:               ^memory.Arena,
+decompress_stream_alloc :: proc(
 	source:              []u8,
 	maximum_output_size: int = 0,
-) -> (decompressed: []u8, error: compress.Error) {
-	if arena == nil || maximum_output_size < 0 do return nil, .Invalid_Argument
-	remaining := memory.arena_remaining(arena)
-	capacity := remaining
-	if maximum_output_size > 0 && maximum_output_size < capacity {
-		capacity = maximum_output_size
-	}
-	start_mark := memory.arena_mark(arena)
-	target := arena.buffer[arena.used : arena.used + capacity]
-	written, _, inflate_error := decompress_stream(target, source)
-	if inflate_error != .None {
-		memory.arena_reset(arena, start_mark)
-		if inflate_error == .Output_Too_Small && (maximum_output_size == 0 || remaining < maximum_output_size) {
-			return nil, .Out_Of_Memory
+	allocator:           Allocator = context.allocator,
+) -> (decompressed: []u8, consumed: int, error: compress.Error) {
+	if allocator.procedure == nil || maximum_output_size < 0 do return nil, 0, .Invalid_Argument
+
+	writer := compress.Byte_Writer{allocator = allocator}
+	defer compress.writer_destroy(&writer)
+
+	reader := Deflate_Bit_Reader{source = source, position = 0}
+	literal_table: Deflate_Huffman_Table
+	distance_table: Deflate_Huffman_Table
+	code_length_table: Deflate_Huffman_Table
+
+	for {
+		final_flag, final_ok := deflate_bit_reader_read_bits(&reader, 1)
+		if !final_ok do return nil, 0, .Truncated_Input
+		block_type, type_ok := deflate_bit_reader_read_bits(&reader, 2)
+		if !type_ok do return nil, 0, .Truncated_Input
+
+		if block_type == u32(Block_Type.Stored) {
+			count, hdr_err := deflate_parse_stored_header(&reader)
+			if hdr_err != .None do return nil, 0, hdr_err
+			if count > len(source) - reader.position do return nil, 0, .Truncated_Input
+			if maximum_output_size > 0 && count > maximum_output_size - writer.length {
+				return nil, 0, .Output_Too_Small
+			}
+			if !compress.writer_push_bytes(&writer, source[reader.position : reader.position + count]) {
+				return nil, 0, .Out_Of_Memory
+			}
+			reader.position += count
+		} else if block_type == u32(Block_Type.Fixed_Huffman) {
+			if !deflate_build_fixed_decode_tables(&literal_table, &distance_table) do return nil, 0, .Invalid_Data
+			block_error := deflate_decode_huffman_block_writer(&reader, &writer, &literal_table, &distance_table, maximum_output_size)
+			if block_error != .None do return nil, 0, block_error
+		} else if block_type == u32(Block_Type.Dynamic_Huffman) {
+			dyn_err := deflate_parse_dynamic_tables(&reader, &literal_table, &distance_table, &code_length_table)
+			if dyn_err != .None do return nil, 0, dyn_err
+			block_error := deflate_decode_huffman_block_writer(&reader, &writer, &literal_table, &distance_table, maximum_output_size)
+			if block_error != .None do return nil, 0, block_error
+		} else {
+			return nil, 0, .Invalid_Data
 		}
-		return nil, inflate_error
+
+		if final_flag == 1 do break
 	}
-	arena.used = start_mark.used + written
-	return arena.buffer[start_mark.used : start_mark.used + written], .None
+
+	deflate_bit_reader_align_byte(&reader)
+	out, fin_ok := compress.writer_finish(&writer)
+	if !fin_ok do return nil, 0, .Out_Of_Memory
+	return out, reader.position, .None
+}
+
+// Decompresses a raw RFC 1951 Deflate stream into newly allocated bytes using `allocator`.
+// When `maximum_output_size` is positive, rejects inflated outputs larger than that bound.
+decompress :: proc(
+	source:              []u8,
+	maximum_output_size: int = 0,
+	allocator:           Allocator = context.allocator,
+) -> (decompressed: []u8, error: compress.Error) {
+	out, _, err := decompress_stream_alloc(source, maximum_output_size, allocator)
+	return out, err
 }

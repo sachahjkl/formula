@@ -15,12 +15,15 @@
 // main :: proc() -> int {
 // 	backing: [262144]u8
 // 	arena := memory.arena_make(backing[:])
+// 	alloc := memory.arena_allocator(&arena)
 // 	payload := transmute([]u8)string("formula ppmd predictive matching repeats repeats!")
 // 	opts := ppmd.Options{max_contexts_override = 1024}
-// 	compressed, comp_err := ppmd.compress(&arena, payload, opts)
+// 	compressed, comp_err := ppmd.compress(payload, opts, alloc)
 // 	assert(comp_err == .None)
-// 	restored, dec_err := ppmd.decompress(&arena, compressed, opts)
+// 	defer memory.free_slice(compressed, alloc)
+// 	restored, dec_err := ppmd.decompress(compressed, opts, allocator = alloc)
 // 	assert(dec_err == .None && memory.bytes_equal(restored, payload))
+// 	memory.free_slice(restored, alloc)
 // 	return 0
 // }
 // ```
@@ -127,7 +130,7 @@ ppmd_rc_encoder_init :: proc "contextless" (encoder: ^Ppmd_Range_Encoder, output
 }
 
 @(private)
-ppmd_rc_encode :: proc "contextless" (encoder: ^Ppmd_Range_Encoder, cum_freq: u32, freq: u32, total: u32) {
+ppmd_rc_encode :: proc(encoder: ^Ppmd_Range_Encoder, cum_freq: u32, freq: u32, total: u32) {
 	encoder.range /= total
 	encoder.low += cum_freq * encoder.range
 	encoder.range *= freq
@@ -143,7 +146,7 @@ ppmd_rc_encode :: proc "contextless" (encoder: ^Ppmd_Range_Encoder, cum_freq: u3
 }
 
 @(private)
-ppmd_rc_encoder_flush :: proc "contextless" (encoder: ^Ppmd_Range_Encoder) {
+ppmd_rc_encoder_flush :: proc(encoder: ^Ppmd_Range_Encoder) {
 	for _ in 0 ..< 4 {
 		_ = compress.writer_push_byte(encoder.output, u8(encoder.low >> 24))
 		encoder.low <<= 8
@@ -243,7 +246,7 @@ Ppmd_See :: struct {
 
 @(private)
 Ppmd_Model :: struct {
-	arena:            ^memory.Arena,
+	allocator:        Allocator,
 	max_order:        u8,
 	restoration:      Restoration_Method,
 	max_contexts:     int,
@@ -334,16 +337,16 @@ ppmd_model_reset_root :: proc "contextless" (model: ^Ppmd_Model) {
 }
 
 @(private)
-ppmd_model_init :: proc "contextless" (
-	arena:        ^memory.Arena,
+ppmd_model_init :: proc(
 	model:        ^Ppmd_Model,
 	max_order:    u8,
 	max_contexts: int,
 	max_states:   int,
 	restoration:  Restoration_Method,
+	allocator:    Allocator,
 ) -> bool {
 	model^ = {}
-	model.arena = arena
+	model.allocator = allocator
 	model.max_order = max_order
 	model.restoration = restoration
 	model.max_contexts = max_contexts
@@ -354,10 +357,13 @@ ppmd_model_init :: proc "contextless" (
 	init_states := 768
 	if init_states > max_states do init_states = max_states
 
-	ctx_slice, ctx_ok := memory.arena_allocate_slice(arena, Ppmd_Context, init_contexts)
-	if !ctx_ok do return false
-	state_slice, st_ok := memory.arena_allocate_slice(arena, Ppmd_State, init_states)
-	if !st_ok do return false
+	ctx_slice, ctx_err := memory.make_slice(Ppmd_Context, init_contexts, allocator)
+	if ctx_err != .None do return false
+	state_slice, st_err := memory.make_slice(Ppmd_State, init_states, allocator)
+	if st_err != .None {
+		memory.free_slice(ctx_slice, allocator)
+		return false
+	}
 
 	model.contexts = raw_data(ctx_slice)
 	model.context_capacity = init_contexts
@@ -368,15 +374,33 @@ ppmd_model_init :: proc "contextless" (
 }
 
 @(private)
-ppmd_ensure_context_slot :: proc "contextless" (model: ^Ppmd_Model) -> (index: i32, ok: bool, oom: bool) {
+ppmd_model_destroy :: proc(model: ^Ppmd_Model) {
+	if model == nil do return
+	if model.states != nil && model.state_capacity > 0 {
+		memory.free_slice(model.states[:model.state_capacity], model.allocator)
+	}
+	if model.contexts != nil && model.context_capacity > 0 {
+		memory.free_slice(model.contexts[:model.context_capacity], model.allocator)
+	}
+	model.states = nil
+	model.state_capacity = 0
+	model.contexts = nil
+	model.context_capacity = 0
+}
+
+@(private)
+ppmd_ensure_context_slot :: proc(model: ^Ppmd_Model) -> (index: i32, ok: bool, oom: bool) {
 	if model.context_count >= model.max_contexts do return -1, false, false
 	if model.context_count >= model.context_capacity {
 		new_cap := model.context_capacity * 2
 		if new_cap > model.max_contexts do new_cap = model.max_contexts
-		new_slice, allocated := memory.arena_allocate_slice(model.arena, Ppmd_Context, new_cap)
-		if !allocated do return -1, false, true
+		new_slice, alloc_err := memory.make_slice(Ppmd_Context, new_cap, model.allocator)
+		if alloc_err != .None do return -1, false, true
 		for i in 0 ..< model.context_count {
 			new_slice[i] = model.contexts[i]
+		}
+		if model.contexts != nil && model.context_capacity > 0 {
+			memory.free_slice(model.contexts[:model.context_capacity], model.allocator)
 		}
 		model.contexts = raw_data(new_slice)
 		model.context_capacity = new_cap
@@ -387,15 +411,18 @@ ppmd_ensure_context_slot :: proc "contextless" (model: ^Ppmd_Model) -> (index: i
 }
 
 @(private)
-ppmd_ensure_state_slot :: proc "contextless" (model: ^Ppmd_Model) -> (index: i32, ok: bool, oom: bool) {
+ppmd_ensure_state_slot :: proc(model: ^Ppmd_Model) -> (index: i32, ok: bool, oom: bool) {
 	if model.state_count >= model.max_states do return -1, false, false
 	if model.state_count >= model.state_capacity {
 		new_cap := model.state_capacity * 2
 		if new_cap > model.max_states do new_cap = model.max_states
-		new_slice, allocated := memory.arena_allocate_slice(model.arena, Ppmd_State, new_cap)
-		if !allocated do return -1, false, true
+		new_slice, alloc_err := memory.make_slice(Ppmd_State, new_cap, model.allocator)
+		if alloc_err != .None do return -1, false, true
 		for i in 0 ..< model.state_count {
 			new_slice[i] = model.states[i]
+		}
+		if model.states != nil && model.state_capacity > 0 {
+			memory.free_slice(model.states[:model.state_capacity], model.allocator)
 		}
 		model.states = raw_data(new_slice)
 		model.state_capacity = new_cap
@@ -495,16 +522,14 @@ ppmd_rescale_context :: proc "contextless" (model: ^Ppmd_Model, ctx_idx: i32) {
 }
 
 @(private)
-ppmd_cut_off_restore :: proc "contextless" (model: ^Ppmd_Model) -> bool {
+ppmd_cut_off_restore :: proc(model: ^Ppmd_Model) -> bool {
 	// Prune contexts deeper than cutoff_depth and compact live contexts and states deterministically.
 	cutoff_depth := model.max_order / 2
 	if cutoff_depth < 1 do cutoff_depth = 1
 
-	scratch_mark := memory.arena_mark(model.arena)
-	defer memory.arena_reset(model.arena, scratch_mark)
-
-	ctx_remap, cr_ok := memory.arena_allocate_slice(model.arena, i32, model.context_count)
-	if !cr_ok do return false
+	ctx_remap, cr_err := memory.make_slice(i32, model.context_count, model.allocator)
+	if cr_err != .None do return false
+	defer memory.free_slice(ctx_remap, model.allocator)
 
 	new_ctx_count := 0
 	for i in 0 ..< model.context_count {
@@ -535,8 +560,9 @@ ppmd_cut_off_restore :: proc "contextless" (model: ^Ppmd_Model) -> bool {
 	model.context_count = new_ctx_count
 
 	// Rebuild compact state pool for surviving contexts and halve frequencies.
-	new_states, ns_ok := memory.arena_allocate_slice(model.arena, Ppmd_State, model.state_capacity)
-	if !ns_ok do return false
+	new_states, ns_err := memory.make_slice(Ppmd_State, model.state_capacity, model.allocator)
+	if ns_err != .None do return false
+	defer memory.free_slice(new_states, model.allocator)
 	new_state_count := 0
 
 	for ci in 0 ..< model.context_count {
@@ -605,7 +631,7 @@ ppmd_cut_off_restore :: proc "contextless" (model: ^Ppmd_Model) -> bool {
 }
 
 @(private)
-ppmd_handle_pool_full :: proc "contextless" (model: ^Ppmd_Model) -> bool {
+ppmd_handle_pool_full :: proc(model: ^Ppmd_Model) -> bool {
 	switch model.restoration {
 	case .Restart:
 		ppmd_model_reset_root(model)
@@ -620,7 +646,7 @@ ppmd_handle_pool_full :: proc "contextless" (model: ^Ppmd_Model) -> bool {
 }
 
 @(private)
-ppmd_update_model :: proc "contextless" (
+ppmd_update_model :: proc(
 	model:       ^Ppmd_Model,
 	symbol:      u8,
 	found_ctx:   i32,
@@ -754,7 +780,7 @@ ppmd_update_model :: proc "contextless" (
 // ============================================================================
 
 @(private)
-ppmd_encode_symbol :: proc "contextless" (
+ppmd_encode_symbol :: proc(
 	encoder: ^Ppmd_Range_Encoder,
 	model:   ^Ppmd_Model,
 	target:  int,
@@ -998,40 +1024,41 @@ ppmd_decode_symbol :: proc "contextless" (
 }
 
 // Compresses `source` using PPMd order-N predictive partial matching into newly
-// allocated bytes in `arena`.
-compress :: proc "contextless" (
-	arena:   ^memory.Arena,
-	source:  []u8,
-	options: Options = {},
+// allocated bytes using `allocator`.
+compress :: proc(
+	source:    []u8,
+	options:   Options = {},
+	allocator: Allocator = context.allocator,
 ) -> (compressed: []u8, error: compress.Error) {
-	if arena == nil do return nil, .Invalid_Argument
+	if allocator.procedure == nil do return nil, .Invalid_Argument
 	order, max_contexts, max_states, restoration, opts_ok := ppmd_resolve_options(options)
 	if !opts_ok do return nil, .Invalid_Argument
 
-	start_mark := memory.arena_mark(arena)
-	model, model_ok := memory.arena_allocate(arena, Ppmd_Model)
-	if !model_ok {
-		memory.arena_reset(arena, start_mark)
+	model, model_err := memory.new(Ppmd_Model, allocator)
+	if model_err != .None {
 		return nil, .Out_Of_Memory
 	}
-	if !ppmd_model_init(arena, model, order, max_contexts, max_states, restoration) {
-		memory.arena_reset(arena, start_mark)
+	model_freed := false
+	defer if !model_freed {
+		ppmd_model_destroy(model)
+		memory.free_ptr(model, allocator)
+	}
+	if !ppmd_model_init(model, order, max_contexts, max_states, restoration, allocator) {
 		return nil, .Out_Of_Memory
 	}
 
-	output_writer := compress.Byte_Writer{arena = arena}
+	output_writer := compress.Byte_Writer{allocator = allocator}
+	defer compress.writer_destroy(&output_writer)
 	encoder: Ppmd_Range_Encoder
 	ppmd_rc_encoder_init(&encoder, &output_writer)
 
 	for value in source {
 		found_ctx, found_state := ppmd_encode_symbol(&encoder, model, int(value))
 		if output_writer.failed {
-			memory.arena_reset(arena, start_mark)
 			return nil, .Out_Of_Memory
 		}
 		update_err := ppmd_update_model(model, value, found_ctx, found_state)
 		if update_err != .None {
-			memory.arena_reset(arena, start_mark)
 			return nil, update_err
 		}
 	}
@@ -1040,76 +1067,74 @@ compress :: proc "contextless" (
 	_, _ = ppmd_encode_symbol(&encoder, model, PPMD_EOF_SYMBOL)
 	ppmd_rc_encoder_flush(&encoder)
 	if output_writer.failed {
-		memory.arena_reset(arena, start_mark)
 		return nil, .Out_Of_Memory
 	}
 
-	raw_out := compress.writer_slice(&output_writer)
-	written := len(raw_out)
-	if written > 0 {
-		_ = memory.bytes_copy(arena.buffer[start_mark.used : start_mark.used + written], raw_out)
-	}
-	arena.used = start_mark.used + written
-	return arena.buffer[start_mark.used : start_mark.used + written], .None
+	ppmd_model_destroy(model)
+	memory.free_ptr(model, allocator)
+	model_freed = true
+
+	out, fin_ok := compress.writer_finish(&output_writer)
+	if !fin_ok do return nil, .Out_Of_Memory
+	return out, .None
 }
 
 // Decompresses a PPMd stream produced with matching `Options` into newly
-// allocated bytes in `arena`.
-decompress :: proc "contextless" (
-	arena:               ^memory.Arena,
+// allocated bytes using `allocator`.
+decompress :: proc(
 	source:              []u8,
 	options:             Options = {},
 	maximum_output_size: int = 0,
+	allocator:           Allocator = context.allocator,
 ) -> (decompressed: []u8, error: compress.Error) {
-	if arena == nil || maximum_output_size < 0 do return nil, .Invalid_Argument
+	if allocator.procedure == nil || maximum_output_size < 0 do return nil, .Invalid_Argument
 	order, max_contexts, max_states, restoration, opts_ok := ppmd_resolve_options(options)
 	if !opts_ok do return nil, .Invalid_Argument
 
 	decoder: Ppmd_Range_Decoder
 	if !ppmd_rc_decoder_init(&decoder, source) do return nil, .Truncated_Input
 
-	start_mark := memory.arena_mark(arena)
-	model, model_ok := memory.arena_allocate(arena, Ppmd_Model)
-	if !model_ok {
-		memory.arena_reset(arena, start_mark)
+	model, model_err := memory.new(Ppmd_Model, allocator)
+	if model_err != .None {
 		return nil, .Out_Of_Memory
 	}
-	if !ppmd_model_init(arena, model, order, max_contexts, max_states, restoration) {
-		memory.arena_reset(arena, start_mark)
+	model_freed := false
+	defer if !model_freed {
+		ppmd_model_destroy(model)
+		memory.free_ptr(model, allocator)
+	}
+	if !ppmd_model_init(model, order, max_contexts, max_states, restoration, allocator) {
 		return nil, .Out_Of_Memory
 	}
 
-	output_writer := compress.Byte_Writer{arena = arena}
+	output_writer := compress.Byte_Writer{allocator = allocator}
+	defer compress.writer_destroy(&output_writer)
 	for {
 		symbol, found_ctx, found_state, dec_ok := ppmd_decode_symbol(&decoder, model)
 		if !dec_ok {
-			memory.arena_reset(arena, start_mark)
 			if decoder.corrupted do return nil, .Truncated_Input
 			return nil, .Invalid_Data
 		}
 		if symbol == PPMD_EOF_SYMBOL do break
 
 		if maximum_output_size > 0 && output_writer.length >= maximum_output_size {
-			memory.arena_reset(arena, start_mark)
 			return nil, .Output_Too_Small
 		}
 		if !compress.writer_push_byte(&output_writer, u8(symbol)) {
-			memory.arena_reset(arena, start_mark)
 			return nil, .Out_Of_Memory
 		}
 
 		update_err := ppmd_update_model(model, u8(symbol), found_ctx, found_state)
 		if update_err != .None {
-			memory.arena_reset(arena, start_mark)
 			return nil, update_err
 		}
 	}
 
-	raw_out := compress.writer_slice(&output_writer)
-	written := len(raw_out)
-	if written > 0 {
-		_ = memory.bytes_copy(arena.buffer[start_mark.used : start_mark.used + written], raw_out)
-	}
-	arena.used = start_mark.used + written
-	return arena.buffer[start_mark.used : start_mark.used + written], .None
+	ppmd_model_destroy(model)
+	memory.free_ptr(model, allocator)
+	model_freed = true
+
+	out, fin_ok := compress.writer_finish(&output_writer)
+	if !fin_ok do return nil, .Out_Of_Memory
+	return out, .None
 }

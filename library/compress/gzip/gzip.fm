@@ -14,11 +14,14 @@
 // main :: proc() -> int {
 // 	backing: [65536]u8
 // 	arena := memory.arena_make(backing[:])
+// 	alloc := memory.arena_allocator(&arena)
 // 	payload := transmute([]u8)string("formula gzip compression repeats repeats repeats!")
-// 	compressed, comp_err := gzip.compress(&arena, payload, gzip.Options{filename = "msg.txt"})
+// 	compressed, comp_err := gzip.compress(payload, gzip.Options{filename = "msg.txt"}, alloc)
 // 	assert(comp_err == .None)
-// 	restored, header, dec_err := gzip.decompress(&arena, compressed)
+// 	defer memory.free_slice(compressed, alloc)
+// 	restored, header, dec_err := gzip.decompress(compressed, allocator = alloc)
 // 	assert(dec_err == .None && header.filename == "msg.txt" && memory.bytes_equal(restored, payload))
+// 	memory.free_slice(restored, alloc)
 // 	return 0
 // }
 // ```
@@ -165,13 +168,13 @@ parse_header :: proc "contextless" (source: []u8) -> (header: Header, error: com
 	return parsed, .None
 }
 
-// Compresses `source` as a standard RFC 1952 Gzip stream into newly allocated bytes in `arena`.
-compress :: proc "contextless" (
-	arena:   ^memory.Arena,
-	source:  []u8,
-	options: Options = {},
+// Compresses `source` as a standard RFC 1952 Gzip stream into newly allocated bytes using `allocator`.
+compress :: proc(
+	source:    []u8,
+	options:   Options = {},
+	allocator: Allocator = context.allocator,
 ) -> (compressed: []u8, error: compress.Error) {
-	if arena == nil do return nil, .Invalid_Argument
+	if allocator.procedure == nil do return nil, .Invalid_Argument
 
 	// Reject embedded NUL bytes inside FNAME or FCOMMENT strings.
 	filename_bytes := transmute([]u8)options.filename
@@ -199,9 +202,11 @@ compress :: proc "contextless" (
 	}
 
 	max_size := header_size + deflate.compress_bound(len(source)) + 8
-	start_mark := memory.arena_mark(arena)
-	output, allocated := memory.arena_allocate_bytes(arena, max_size, 1)
-	if !allocated do return nil, .Out_Of_Memory
+	output, alloc_err := memory.allocate_bytes_non_zeroed(max_size, 1, allocator)
+	if alloc_err == .Mode_Not_Implemented {
+		output, alloc_err = memory.allocate_bytes(max_size, 1, allocator)
+	}
+	if alloc_err != .None do return nil, .Out_Of_Memory
 
 	output[0] = MAGIC_0
 	output[1] = MAGIC_1
@@ -232,9 +237,9 @@ compress :: proc "contextless" (
 		cursor += 2
 	}
 
-	deflate_written, deflate_error := deflate.compress_into(output[cursor : max_size - 8], source, arena, options.deflate)
+	deflate_written, deflate_error := deflate.compress_into(output[cursor : max_size - 8], source, options.deflate, allocator)
 	if deflate_error != .None {
-		memory.arena_reset(arena, start_mark)
+		memory.free_slice(output, allocator)
 		return nil, deflate_error
 	}
 	cursor += deflate_written
@@ -243,7 +248,12 @@ compress :: proc "contextless" (
 	write_u32_le_at(output, cursor + 4, u32(len(source) & 0xFFFF_FFFF))
 	cursor += 8
 
-	arena.used = start_mark.used + cursor
+	if cursor < len(output) {
+		shrunk, shrink_err := memory.resize_bytes_non_zeroed(output, cursor, 1, allocator)
+		if shrink_err == .None {
+			return shrunk, .None
+		}
+	}
 	return output[:cursor], .None
 }
 
@@ -274,29 +284,40 @@ decompress_into :: proc "contextless" (
 	return decoded_length, parsed, .None
 }
 
-// Decompresses an RFC 1952 Gzip stream into newly allocated bytes in `arena`,
+// Decompresses an RFC 1952 Gzip stream into newly allocated bytes using `allocator`,
 // returning both the decompressed payload and the parsed `Header`.
-decompress :: proc "contextless" (
-	arena:               ^memory.Arena,
+decompress :: proc(
 	source:              []u8,
 	maximum_output_size: int = 0,
+	allocator:           Allocator = context.allocator,
 ) -> (decompressed: []u8, header: Header, error: compress.Error) {
-	if arena == nil || maximum_output_size < 0 do return nil, Header{}, .Invalid_Argument
-	remaining := memory.arena_remaining(arena)
-	capacity := remaining
-	if maximum_output_size > 0 && maximum_output_size < capacity {
-		capacity = maximum_output_size
+	if allocator.procedure == nil || maximum_output_size < 0 do return nil, Header{}, .Invalid_Argument
+	parsed, header_error := parse_header(source)
+	if header_error != .None do return nil, Header{}, header_error
+	if parsed.header_length + 8 > len(source) do return nil, Header{}, .Truncated_Input
+
+	deflate_slice := source[parsed.header_length : len(source) - 8]
+	decoded, consumed, inflate_error := deflate.decompress_stream_alloc(deflate_slice, maximum_output_size, allocator)
+	if inflate_error != .None do return nil, Header{}, inflate_error
+
+	trailer_offset := parsed.header_length + consumed
+	if trailer_offset + 8 != len(source) {
+		memory.free_slice(decoded, allocator)
+		return nil, Header{}, .Invalid_Data
 	}
-	start_mark := memory.arena_mark(arena)
-	target := arena.buffer[arena.used : arena.used + capacity]
-	written, parsed, decompress_error := decompress_into(target, source)
-	if decompress_error != .None {
-		memory.arena_reset(arena, start_mark)
-		if decompress_error == .Output_Too_Small && (maximum_output_size == 0 || remaining < maximum_output_size) {
-			return nil, Header{}, .Out_Of_Memory
-		}
-		return nil, Header{}, decompress_error
+
+	expected_crc := read_u32_le_at(source, trailer_offset)
+	expected_size := read_u32_le_at(source, trailer_offset + 4)
+	actual_crc := hash.crc32(decoded)
+	actual_size := u32(len(decoded) & 0xFFFF_FFFF)
+	if actual_crc != expected_crc {
+		memory.free_slice(decoded, allocator)
+		return nil, Header{}, .Invalid_Checksum
 	}
-	arena.used = start_mark.used + written
-	return arena.buffer[start_mark.used : start_mark.used + written], parsed, .None
+	if actual_size != expected_size {
+		memory.free_slice(decoded, allocator)
+		return nil, Header{}, .Invalid_Data
+	}
+
+	return decoded, parsed, .None
 }

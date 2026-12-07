@@ -17,7 +17,7 @@ The documentation system turns compiler facts and plain `//` comments into a sta
 - **Backticked symbol references.** Inside doc comments, `` `Name` `` or `` `mod.Name` `` resolves against the symbols of the current module and all documented modules. Resolved references render as clickable links with hover tooltips showing the target signature and first doc sentence.
 - **Runnable example blocks.** A fenced ```` ```formula ```` block inside a doc comment is a runnable example. Each example must compile and run under `formula` (returning `0` or passing `#assert` / `assert` checks). The project tool extracts and runs every example during verification so examples cannot drift from the language or libraries.
 
-## Compiler commands (`src/docs.c`)
+## Compiler commands (`src/driver/docs.fm`)
 
 - **`formula docs [--private] <folder_or_file|base:builtin|base:intrinsics|base:compiler>`** runs the real front end (`Source`, `Program`, `Types`, with `check_only = true`) and writes deterministic JSON to stdout:
   - `module`: module name, source path, module doc comment, and ordered list of files.
@@ -30,14 +30,14 @@ The documentation system turns compiler facts and plain `//` comments into a sta
 - **`formula tokens <file>`** runs the real lexer (`lex`) plus exact comment scanning over the gaps between tokens, and writes deterministic JSON spans (`{"tokens":[{"k":"kw","s":0,"e":6},...]}`) with classes `kw`, `dir`, `ty`, `fn`, `lit`, `op`, `cm`, `ident`, `punct`.
 - **Determinism.** Both `clang` and `chibicc` builds produce identical bytes for `formula docs` and `formula tokens`.
 
-## Static site and reference generator (`tools/formula_fm/commands/site_cmd.fm`, `tools/formula_fm/commands/docs_cmd.fm`)
+## Static site and reference generator (`tools/formulatool/commands/site_cmd.fm`, `tools/formulatool/commands/docs_cmd.fm`)
 
-- `./build/formula_fm site` generates `build/site/ref/` from `formula docs`, copies static assets (`style.css`, `hints.js`, `nav.js`, `og.png`, `SKILL.md`, `logo.svg`, `wordmark.svg`), frames hand-written pages (`index.html`, `guide/`, `notes/`, `sources/`) in a shared HTML layout, and emits `build/site/search-index.json`.
+- `./build/formulatool site` generates `build/site/ref/` from `formula docs`, copies static assets (`style.css`, `hints.js`, `nav.js`, `og.png`, `SKILL.md`, `logo.svg`, `wordmark.svg`), frames hand-written pages (`index.html`, `guide/`, `notes/`, `sources/`) in a shared HTML layout, and emits `build/site/search-index.json`.
 - **Two layouts, one archival paper identity (`site/style.css`):**
   - **Presentation layout (`.layout-presentation`):** single-column `.page` for the home page (`index.html`), with the sticky top bar (`.bar`), site-wide search, and consistent footer (`.foot`).
   - **Three-column documentation layout (`.layout-documentation`):** shared by Guide, Reference (`/ref/`), and Notes (`/notes/`):
     - **Top bar (`.bar`):** sticky header with logo, `Formula`, primary links (`Guide`, `Reference`, `Notes`, `GitHub`), site-wide `/` search input, and a native `<details class="bar-menu">` mobile drawer under `720px`.
-    - **Left sidebar (`.tree`, `256px` fixed at `>= 720px`):** hierarchical navigation tree with CSS tree lines (`ul.tree-lines`) highlighting the active branch via `:has([aria-current])`, listing Guide sections, Reference modules grouped under `base:` and `library/` with symbol counts, and Notes articles.
+    - **Left sidebar (`.tree`, `256px` fixed at `>= 720px`):** hierarchical navigation tree with CSS tree lines (`ul.tree-lines`) highlighting the active branch via `:has([aria-current])`, listing Guide sections, Reference modules grouped under `base:` and `library/` with symbol counts and clickable parent-module group roots (`is_group_root` linking `std:crypto`, `std:compress`, `std:media/image` directly with their submodules), and Notes articles.
     - **Center column (`.text`):** `80ch` prose measure with full-width tables, code blocks, and SVG figures, breadcrumbs (`.crumbs`), and previous/next footer links (`.neighbours`).
     - **Right sidebar (`.outline`, `240px` sticky at `>= 1100px`):** native `<details class="outline">` ("On this page") showing grouped monospace symbols on Reference pages and extracted `h2`/`h3` headings on Guide and Notes pages, with scroll-spy (`aria-current="location"`) in `site/nav.js`.
 - **Reference pages (`build/site/ref/`):**
@@ -47,5 +47,5 @@ The documentation system turns compiler facts and plain `//` comments into a sta
 
 ## Refused forms
 
-- **A second parser in Odin or JavaScript.** A regex or secondary parser drifts from the compiler on contextual keywords (`interface`, `module`), polymorphic types, and struct layouts. `formula docs` and `formula tokens` keep one lexer, one parser, and one typechecker.
-- **External static site generators or JS frameworks.** The site is plain HTML, CSS, and small vanilla JS built directly by `./build/formula_fm site`, matching the archival paper aesthetic of `site/style.css`.
+- **A second parser outside the compiler.** A regex or secondary parser drifts from the compiler on contextual keywords (`interface`, `module`), polymorphic types, and struct layouts. `formula docs` and `formula tokens` keep one lexer, one parser, and one typechecker.
+- **External static site generators or JS frameworks.** The site is plain HTML, CSS, and small vanilla JS built directly by `./build/formulatool site`, matching the archival paper aesthetic of `site/style.css`.

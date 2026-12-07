@@ -14,7 +14,7 @@
 
 ---
 
-```odin
+```formula
 #module geometry
 
 #add_context scale: int = 1
@@ -44,7 +44,7 @@ $ formula run geometry.fm
 
 Formula combines Odin-style data-oriented syntax with a Jai-style implicit context, compile-time execution, and direct native code generation.
 
-- **Data layout and explicit memory**: structs, slices, fixed and enumerated arrays, tagged unions (`union`, `union #no_nil`, `Maybe(T)`), structural value equality (`==`/`!=`), bit sets, distinct types, `#soa`, `#packed`, `#raw_union`, `#align`, and explicit arena allocators with zero hidden heap allocations or runtime startup.
+- **Data layout and explicit memory**: structs, slices, fixed and enumerated arrays, tagged unions (`union`, `union #no_nil`, `Maybe(T)`), structural value equality (`==`/`!=`), bit sets, distinct types, `#soa`, `#packed`, `#raw_union`, `#align`, and explicit `Allocator` (`Allocator = context.allocator`) and arena APIs (`Growing_Arena`, `Arena`) with zero hidden heap allocations or runtime startup.
 - **Implicit context**: every procedure receives `context` (extended with `#add_context` and scoped with `push_context`); `proc "contextless"` and `proc "c"` pass no context and check the call graph at compile time.
 - **Compile-time execution, notes, macros, and programmable builds**: `#run`, `#assert`, `#insert`, and `#code` run pure Formula at compile time. Typed `@(...)` notes attach checked metadata queried through `base:compiler`. Hygienic `#expand` macros receive explicit compile-time `Scope` parameters (`#scope_caller`, `c.#local.name`). Build scripts (`build.fm`) drive the compiler through `base:compiler` workspaces to emit executables, objects, and modules directly.
 - **Polymorphism and overloading**: parametric types and procedures (`$T`, `$T/interface S`, `where`), procedure groups (`proc{a, b}`), default arguments, named arguments, and multi-return values with `or_return`, `or_else`, `or_break`, and `or_continue`.
@@ -121,7 +121,7 @@ nix build .#default
 ./result/bin/formula test tests
 ```
 
-To cold-start from the zero-C Trusting-Trust seed (`bootstrap/seed/`), bootstrap the pure-Formula compiler (`src/`) to verified debug and release fixed points, and run the full `formula_fm` test suite:
+To cold-start from the zero-C Trusting-Trust seed (`bootstrap/seed/`), bootstrap the pure-Formula compiler (`src/`) to verified debug and release fixed points, and run the full `formulatool` test suite:
 
 ### Linux (Zero Installed Compilers Required)
 
@@ -139,8 +139,8 @@ cmp build/selfhost/stage2 build/selfhost/stage3
 cmp build/selfhost/stage3_release build/selfhost/stage4_release
 
 # 3. Build the project tool and run the complete verification suite
-./build/selfhost/stage3_release --release --out build build tools/formula_fm/build.fm
-./build/formula_fm test
+./build/selfhost/stage3_release --release --out build build tools/formulatool/build.fm
+./build/formulatool test
 ```
 
 ### Windows (Stock PowerShell — Zero Installed Build Tools)
@@ -150,8 +150,8 @@ New-Item -ItemType Directory -Force -Path build\selfhost | Out-Null
 powershell -ExecutionPolicy Bypass -File bootstrap\seed\windows\bootstrap.ps1 build\selfhost
 .\build\selfhost\stage1.exe --threads 1 build src\driver -o build\selfhost\stage2.exe
 .\build\selfhost\stage2.exe --release build src\driver -o build\selfhost\stage3_release.exe
-.\build\selfhost\stage3_release.exe --release --out build build tools\formula_fm\build.fm
-.\build\formula_fm.exe test
+.\build\selfhost\stage3_release.exe --release --out build build tools\formulatool\build.fm
+.\build\formulatool.exe test
 ```
 
 ## Ecosystem

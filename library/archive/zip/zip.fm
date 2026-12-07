@@ -16,15 +16,18 @@
 // main :: proc() -> int {
 // 	backing: [65536]u8
 // 	arena := memory.arena_make(backing[:])
-// 	writer := zip.zip_writer_init(&arena)
+// 	alloc := memory.arena_allocator(&arena)
+// 	writer := zip.zip_writer_init(alloc)
+// 	defer zip.zip_writer_destroy(&writer)
 // 	payload := transmute([]u8)string("formula zip archive test payload payload payload!")
 // 	assert(zip.zip_write_entry(&writer, "hello.txt", payload, .Deflated) == .None)
 // 	archive_bytes, finish_error := zip.zip_writer_finish(&writer)
 // 	assert(finish_error == .None)
 //
-// 	archive, open_error := zip.zip_open(&arena, archive_bytes)
+// 	archive, open_error := zip.zip_open(archive_bytes, alloc)
 // 	assert(open_error == .None && len(archive.entries) == 1)
-// 	extracted, extract_error := zip.zip_extract_by_name(&arena, &archive, "hello.txt")
+// 	defer zip.zip_archive_destroy(&archive)
+// 	extracted, extract_error := zip.zip_extract_by_name(&archive, "hello.txt", alloc)
 // 	assert(extract_error == .None && memory.bytes_equal(extracted, payload))
 // 	return 0
 // }
@@ -114,21 +117,22 @@ Zip_Entry :: struct {
 
 // Parsed PKZIP archive handle referencing caller-owned archive bytes.
 Zip_Archive :: struct {
-	data:    []u8,        // complete archive byte slice
-	entries: []Zip_Entry, // parsed Central Directory entries
-	comment: string,      // optional archive comment from End of Central Directory
+	allocator: Allocator,   // allocator owning `entries`
+	data:      []u8,        // complete archive byte slice
+	entries:   []Zip_Entry, // parsed Central Directory entries
+	comment:   string,      // optional archive comment from End of Central Directory
 }
 
-// Growable PKZIP archive writer backed by a caller-supplied `memory.Arena`.
+// Growable PKZIP archive writer backed by an `Allocator`.
 Zip_Writer :: struct {
-	arena:          ^memory.Arena, // arena used for archive and metadata growth
-	data:           [^]u8,         // backing archive byte buffer
-	length:         int,           // current byte length written
-	capacity:       int,           // allocated byte capacity
-	entries:        [^]Zip_Entry,  // recorded Central Directory entry metadata
-	entry_count:    int,           // number of entries written so far
-	entry_capacity: int,           // allocated entry metadata capacity
-	finished:       bool,          // true after `zip_writer_finish` writes Central Directory
+	allocator:      Allocator,    // allocator used for archive and metadata growth
+	data:           [^]u8,        // backing archive byte buffer
+	length:         int,          // current byte length written
+	capacity:       int,          // allocated byte capacity
+	entries:        [^]Zip_Entry, // recorded Central Directory entry metadata
+	entry_count:    int,          // number of entries written so far
+	entry_capacity: int,          // allocated entry metadata capacity
+	finished:       bool,         // true after `zip_writer_finish` writes Central Directory
 }
 
 // ============================================================================
@@ -195,9 +199,12 @@ zip_decode_method :: proc "contextless" (raw: u16) -> (method: Compression_Metho
 // ============================================================================
 
 // Parses the End of Central Directory and Central Directory records of
-// archive_bytes, allocating the entry table inside arena.
-zip_open :: proc "contextless" (arena: ^memory.Arena, archive_bytes: []u8) -> (archive: Zip_Archive, error: Zip_Error) {
-	if arena == nil do return Zip_Archive{}, .Invalid_Argument
+// archive_bytes, allocating the entry table with allocator.
+zip_open :: proc(
+	archive_bytes: []u8,
+	allocator:     Allocator = context.allocator,
+) -> (archive: Zip_Archive, error: Zip_Error) {
+	if allocator.procedure == nil do return Zip_Archive{}, .Invalid_Argument
 	if len(archive_bytes) < 22 do return Zip_Archive{}, .Truncated_Archive
 
 	// Scan backwards for End of Central Directory (maximum comment length 65535).
@@ -231,19 +238,18 @@ zip_open :: proc "contextless" (arena: ^memory.Arena, archive_bytes: []u8) -> (a
 		return Zip_Archive{}, .Invalid_Central_Directory
 	}
 
-	start_mark := memory.arena_mark(arena)
-	entries, allocated := memory.arena_allocate_slice(arena, Zip_Entry, int(total_entries))
-	if !allocated do return Zip_Archive{}, .Out_Of_Memory
+	entries, alloc_err := memory.make_slice(Zip_Entry, int(total_entries), allocator)
+	if alloc_err != .None do return Zip_Archive{}, .Out_Of_Memory
+	entries_committed := false
+	defer if !entries_committed do memory.free_slice(entries, allocator)
 
 	cursor := int(central_offset)
 	central_end := int(central_offset + central_size)
 	for index in 0 ..< int(total_entries) {
 		if cursor + 46 > central_end {
-			memory.arena_reset(arena, start_mark)
 			return Zip_Archive{}, .Invalid_Central_Directory
 		}
 		if zip_read_u32_le(archive_bytes, cursor) != ZIP_CENTRAL_HEADER_SIGNATURE {
-			memory.arena_reset(arena, start_mark)
 			return Zip_Archive{}, .Invalid_Central_Directory
 		}
 
@@ -251,7 +257,6 @@ zip_open :: proc "contextless" (arena: ^memory.Arena, archive_bytes: []u8) -> (a
 		raw_method := zip_read_u16_le(archive_bytes, cursor + 10)
 		method, known_method := zip_decode_method(raw_method)
 		if !known_method {
-			memory.arena_reset(arena, start_mark)
 			return Zip_Archive{}, .Unsupported_Method
 		}
 
@@ -268,7 +273,6 @@ zip_open :: proc "contextless" (arena: ^memory.Arena, archive_bytes: []u8) -> (a
 
 		variable_length := name_length + extra_length + entry_comment_length
 		if cursor + 46 + variable_length > central_end {
-			memory.arena_reset(arena, start_mark)
 			return Zip_Archive{}, .Invalid_Central_Directory
 		}
 
@@ -292,11 +296,24 @@ zip_open :: proc "contextless" (arena: ^memory.Arena, archive_bytes: []u8) -> (a
 
 	comment_start := eocd_offset + 22
 	archive_comment := transmute(string)(archive_bytes[comment_start : comment_start + comment_length])
+	entries_committed = true
 	return Zip_Archive{
-		data    = archive_bytes,
-		entries = entries,
-		comment = archive_comment,
+		allocator = allocator,
+		data      = archive_bytes,
+		entries   = entries,
+		comment   = archive_comment,
 	}, .None
+}
+
+// Frees entry metadata allocated by `zip_open`.
+zip_archive_destroy :: proc(archive: ^Zip_Archive) {
+	if archive == nil do return
+	if len(archive.entries) > 0 && archive.allocator.procedure != nil {
+		memory.free_slice(archive.entries, archive.allocator)
+	}
+	archive.entries = nil
+	archive.data = nil
+	archive.comment = ""
 }
 
 // Searches archive for an entry whose path matches name exactly.
@@ -326,17 +343,17 @@ zip_version_needed :: proc "contextless" (method: Compression_Method) -> u16 {
 	return 20
 }
 
-// Extracts and verifies entry index from archive into newly allocated bytes in arena.
+// Extracts and verifies entry index from archive into newly allocated bytes using allocator.
 // Supports `Compression_Method.Stored`, `Compression_Method.Deflated`,
 // `Compression_Method.Bzip2`, `Compression_Method.Lzma`, and
 // `Compression_Method.Ppmd` and validates the Local File Header, uncompressed
 // length, and IEEE CRC-32 checksum.
-zip_extract_entry :: proc "contextless" (
-	arena:   ^memory.Arena,
-	archive: ^Zip_Archive,
-	index:   int,
+zip_extract_entry :: proc(
+	archive:   ^Zip_Archive,
+	index:     int,
+	allocator: Allocator = context.allocator,
 ) -> (contents: []u8, error: Zip_Error) {
-	if arena == nil || archive == nil do return nil, .Invalid_Argument
+	if archive == nil || allocator.procedure == nil do return nil, .Invalid_Argument
 	if index < 0 || index >= len(archive.entries) do return nil, .Index_Out_Of_Range
 
 	entry := archive.entries[index]
@@ -370,32 +387,31 @@ zip_extract_entry :: proc "contextless" (
 	expected_size := int(entry.uncompressed_size)
 	if expected_size < 0 do return nil, .Invalid_Header
 
-	start_mark := memory.arena_mark(arena)
 	output: []u8
 
 	if entry.compression_method == .Stored {
 		if int(entry.compressed_size) != expected_size {
 			return nil, .Invalid_Header
 		}
-		buf, allocated := memory.arena_allocate_bytes(arena, expected_size, 1)
-		if !allocated do return nil, .Out_Of_Memory
+		buf, alloc_err := memory.allocate_bytes_non_zeroed(expected_size, 1, allocator)
+		if alloc_err != .None do return nil, .Out_Of_Memory
 		if expected_size > 0 {
 			_ = memory.bytes_copy(buf, compressed_payload)
 		}
 		output = buf
 	} else if entry.compression_method == .Deflated {
-		buf, allocated := memory.arena_allocate_bytes(arena, expected_size, 1)
-		if !allocated do return nil, .Out_Of_Memory
+		buf, alloc_err := memory.allocate_bytes_non_zeroed(expected_size, 1, allocator)
+		if alloc_err != .None do return nil, .Out_Of_Memory
 		written, inflate_error := deflate.decompress_into(buf, compressed_payload)
 		if inflate_error != .None || written != expected_size {
-			memory.arena_reset(arena, start_mark)
+			memory.free_slice(buf, allocator)
 			return nil, .Compression_Failed
 		}
 		output = buf
 	} else if entry.compression_method == .Bzip2 {
-		decoded, bz_error := bzip2.decompress(arena, compressed_payload, expected_size)
+		decoded, bz_error := bzip2.decompress(compressed_payload, expected_size, allocator)
 		if bz_error != .None || len(decoded) != expected_size {
-			memory.arena_reset(arena, start_mark)
+			memory.free_slice(decoded, allocator)
 			if bz_error == .Out_Of_Memory do return nil, .Out_Of_Memory
 			return nil, .Compression_Failed
 		}
@@ -415,9 +431,9 @@ zip_extract_entry :: proc "contextless" (
 		if (entry.general_purpose_flags & ZIP_FLAG_LZMA_EOS) != 0 {
 			unpacked_target = lzma.UNKNOWN_SIZE
 		}
-		decoded, lzma_error := lzma.lzma1_decompress(arena, compressed_payload[9:], lzma_props, unpacked_target, expected_size)
+		decoded, lzma_error := lzma.lzma1_decompress(compressed_payload[9:], lzma_props, unpacked_target, expected_size, allocator)
 		if lzma_error != .None || len(decoded) != expected_size {
-			memory.arena_reset(arena, start_mark)
+			memory.free_slice(decoded, allocator)
 			if lzma_error == .Out_Of_Memory do return nil, .Out_Of_Memory
 			return nil, .Compression_Failed
 		}
@@ -437,9 +453,9 @@ zip_extract_entry :: proc "contextless" (
 			memory_megabytes = mem_mb,
 			restoration      = restoration,
 		}
-		decoded, ppmd_error := ppmd.decompress(arena, compressed_payload[2:], options, expected_size)
+		decoded, ppmd_error := ppmd.decompress(compressed_payload[2:], options, expected_size, allocator)
 		if ppmd_error != .None || len(decoded) != expected_size {
-			memory.arena_reset(arena, start_mark)
+			memory.free_slice(decoded, allocator)
 			if ppmd_error == .Out_Of_Memory do return nil, .Out_Of_Memory
 			return nil, .Compression_Failed
 		}
@@ -450,22 +466,22 @@ zip_extract_entry :: proc "contextless" (
 
 	actual_crc := hash.crc32(output)
 	if actual_crc != entry.crc32 {
-		memory.arena_reset(arena, start_mark)
+		memory.free_slice(output, allocator)
 		return nil, .Invalid_Checksum
 	}
 
 	return output, .None
 }
 
-// Finds an entry by exact path name and extracts its verified contents into arena.
-zip_extract_by_name :: proc "contextless" (
-	arena:   ^memory.Arena,
-	archive: ^Zip_Archive,
-	name:    string,
+// Finds an entry by exact path name and extracts its verified contents using allocator.
+zip_extract_by_name :: proc(
+	archive:   ^Zip_Archive,
+	name:      string,
+	allocator: Allocator = context.allocator,
 ) -> (contents: []u8, error: Zip_Error) {
 	index, found := zip_find_entry(archive, name)
 	if !found do return nil, .Entry_Not_Found
-	return zip_extract_entry(arena, archive, index)
+	return zip_extract_entry(archive, index, allocator)
 }
 
 // ============================================================================
@@ -473,52 +489,118 @@ zip_extract_by_name :: proc "contextless" (
 // ============================================================================
 
 @(private)
-zip_writer_reserve_bytes :: proc "contextless" (writer: ^Zip_Writer, minimum_capacity: int) -> bool {
-	if writer == nil || writer.arena == nil || minimum_capacity < 0 do return false
+zip_writer_reserve_bytes :: proc(writer: ^Zip_Writer, minimum_capacity: int) -> bool {
+	if writer == nil || writer.allocator.procedure == nil || minimum_capacity < 0 do return false
 	if minimum_capacity <= writer.capacity do return true
 	new_capacity := writer.capacity
 	if new_capacity < 1024 do new_capacity = 1024
 	for new_capacity < minimum_capacity {
+		if new_capacity > (1 << 62) {
+			new_capacity = minimum_capacity
+			break
+		}
 		new_capacity *= 2
 	}
-	buffer, allocated := memory.arena_allocate_bytes(writer.arena, new_capacity, 1)
-	if !allocated do return false
-	if writer.length > 0 && writer.data != nil {
-		_ = memory.bytes_copy(buffer[:writer.length], writer.data[:writer.length])
+	if writer.data != nil {
+		resized, err := memory.resize_bytes_non_zeroed(writer.data[:writer.capacity], new_capacity, 1, writer.allocator)
+		if err != .None && new_capacity > minimum_capacity {
+			new_capacity = minimum_capacity
+			resized, err = memory.resize_bytes_non_zeroed(writer.data[:writer.capacity], new_capacity, 1, writer.allocator)
+		}
+		if err == .Mode_Not_Implemented {
+			buffer, alloc_err := memory.allocate_bytes_non_zeroed(new_capacity, 1, writer.allocator)
+			if alloc_err != .None && new_capacity > minimum_capacity {
+				new_capacity = minimum_capacity
+				buffer, alloc_err = memory.allocate_bytes_non_zeroed(new_capacity, 1, writer.allocator)
+			}
+			if alloc_err != .None do return false
+			if writer.length > 0 {
+				_ = memory.bytes_copy(buffer[:writer.length], writer.data[:writer.length])
+			}
+			memory.free_slice(writer.data[:writer.capacity], writer.allocator)
+			writer.data = raw_data(buffer)
+			writer.capacity = len(buffer)
+			return true
+		}
+		if err != .None do return false
+		writer.data = raw_data(resized)
+		writer.capacity = len(resized)
+		return true
 	}
+	buffer, err := memory.allocate_bytes_non_zeroed(new_capacity, 1, writer.allocator)
+	if err != .None && new_capacity > minimum_capacity {
+		new_capacity = minimum_capacity
+		buffer, err = memory.allocate_bytes_non_zeroed(new_capacity, 1, writer.allocator)
+	}
+	if err != .None do return false
 	writer.data = raw_data(buffer)
-	writer.capacity = new_capacity
+	writer.capacity = len(buffer)
 	return true
 }
 
 @(private)
-zip_writer_reserve_entries :: proc "contextless" (writer: ^Zip_Writer, minimum_count: int) -> bool {
-	if writer == nil || writer.arena == nil || minimum_count < 0 do return false
+zip_writer_reserve_entries :: proc(writer: ^Zip_Writer, minimum_count: int) -> bool {
+	if writer == nil || writer.allocator.procedure == nil || minimum_count < 0 do return false
 	if minimum_count <= writer.entry_capacity do return true
 	new_capacity := writer.entry_capacity
 	if new_capacity < 8 do new_capacity = 8
 	for new_capacity < minimum_count {
+		if new_capacity > (1 << 61) {
+			new_capacity = minimum_count
+			break
+		}
 		new_capacity *= 2
 	}
-	records, allocated := memory.arena_allocate_slice(writer.arena, Zip_Entry, new_capacity)
-	if !allocated do return false
+	records, alloc_err := memory.make_slice(Zip_Entry, new_capacity, writer.allocator)
+	if alloc_err != .None && new_capacity > minimum_count {
+		new_capacity = minimum_count
+		records, alloc_err = memory.make_slice(Zip_Entry, new_capacity, writer.allocator)
+	}
+	if alloc_err != .None do return false
 	for index in 0 ..< writer.entry_count {
 		records[index] = writer.entries[index]
 	}
+	if writer.entries != nil && writer.entry_capacity > 0 {
+		memory.free_slice(writer.entries[:writer.entry_capacity], writer.allocator)
+	}
 	writer.entries = raw_data(records)
-	writer.entry_capacity = new_capacity
+	writer.entry_capacity = len(records)
 	return true
 }
 
-// Initializes a new `Zip_Writer` backed by arena.
-zip_writer_init :: proc "contextless" (arena: ^memory.Arena) -> Zip_Writer {
-	return Zip_Writer{arena = arena}
+// Initializes a new `Zip_Writer` backed by allocator.
+zip_writer_init :: proc(allocator: Allocator = context.allocator) -> Zip_Writer {
+	return Zip_Writer{allocator = allocator}
+}
+
+// Releases all writer buffers and entry metadata still owned by writer before `zip_writer_finish`.
+zip_writer_destroy :: proc(writer: ^Zip_Writer) {
+	if writer == nil do return
+	if writer.allocator.procedure != nil {
+		if writer.entries != nil {
+			for index in 0 ..< writer.entry_count {
+				memory.free_string(writer.entries[index].name, writer.allocator)
+			}
+			if writer.entry_capacity > 0 {
+				memory.free_slice(writer.entries[:writer.entry_capacity], writer.allocator)
+			}
+		}
+		if writer.data != nil && writer.capacity > 0 {
+			memory.free_slice(writer.data[:writer.capacity], writer.allocator)
+		}
+	}
+	writer.data = nil
+	writer.length = 0
+	writer.capacity = 0
+	writer.entries = nil
+	writer.entry_count = 0
+	writer.entry_capacity = 0
 }
 
 // Appends one file entry to writer using `Compression_Method.Stored`,
 // `Compression_Method.Deflated`, `Compression_Method.Bzip2`,
 // `Compression_Method.Lzma`, or `Compression_Method.Ppmd`.
-zip_write_entry :: proc "contextless" (
+zip_write_entry :: proc(
 	writer:            ^Zip_Writer,
 	name:              string,
 	data:              []u8,
@@ -526,7 +608,7 @@ zip_write_entry :: proc "contextless" (
 	modification_time: u16 = 0,
 	modification_date: u16 = 0x0021, // 1980-01-01
 ) -> Zip_Error {
-	if writer == nil || writer.arena == nil || writer.finished do return .Invalid_Argument
+	if writer == nil || writer.allocator.procedure == nil || writer.finished do return .Invalid_Argument
 	if len(name) == 0 || len(name) > 0xFFFF do return .Invalid_Argument
 	if u64(len(data)) > u64(0xFFFF_FFFF) do return .Unsupported_Feature
 	if method != .Stored && method != .Deflated && method != .Bzip2 && method != .Lzma && method != .Ppmd {
@@ -535,34 +617,46 @@ zip_write_entry :: proc "contextless" (
 
 	if !zip_writer_reserve_entries(writer, writer.entry_count + 1) do return .Out_Of_Memory
 
-	// Clone name into writer.arena so Central Directory writing does not depend on caller lifetime.
-	stored_name, name_ok := memory.arena_clone_string(writer.arena, name)
-	if !name_ok do return .Out_Of_Memory
+	// Clone name into writer.allocator so Central Directory writing does not depend on caller lifetime.
+	name_buf, name_err := memory.allocate_bytes_non_zeroed(len(name), 1, writer.allocator)
+	if name_err != .None do return .Out_Of_Memory
+	_ = memory.bytes_copy(name_buf, transmute([]u8)name)
+	stored_name := transmute(string)name_buf
+	name_committed := false
+	defer if !name_committed do memory.free_string(stored_name, writer.allocator)
+
+	owned_payload: []u8
+	defer if len(owned_payload) > 0 do memory.free_slice(owned_payload, writer.allocator)
 
 	crc_value := hash.crc32(data)
 	payload := data
 	if method == .Deflated {
-		deflated, deflate_error := deflate.compress(writer.arena, data)
+		deflated, deflate_error := deflate.compress(data, allocator = writer.allocator)
 		if deflate_error != .None {
 			if deflate_error == .Out_Of_Memory do return .Out_Of_Memory
 			return .Compression_Failed
 		}
+		owned_payload = deflated
 		payload = deflated
 	} else if method == .Bzip2 {
-		compressed, bz_error := bzip2.compress(writer.arena, data)
+		compressed, bz_error := bzip2.compress(data, allocator = writer.allocator)
 		if bz_error != .None {
 			if bz_error == .Out_Of_Memory do return .Out_Of_Memory
 			return .Compression_Failed
 		}
+		owned_payload = compressed
 		payload = compressed
 	} else if method == .Lzma {
-		raw_lzma, lzma_props, lzma_error := lzma.lzma1_compress(writer.arena, data)
+		raw_lzma, lzma_props, lzma_error := lzma.lzma1_compress(data, allocator = writer.allocator)
 		if lzma_error != .None {
 			if lzma_error == .Out_Of_Memory do return .Out_Of_Memory
 			return .Compression_Failed
 		}
-		framed, alloc_ok := memory.arena_allocate_bytes(writer.arena, 9 + len(raw_lzma), 1)
-		if !alloc_ok do return .Out_Of_Memory
+		framed, alloc_err := memory.allocate_bytes_non_zeroed(9 + len(raw_lzma), 1, writer.allocator)
+		if alloc_err != .None {
+			memory.free_slice(raw_lzma, writer.allocator)
+			return .Out_Of_Memory
+		}
 		framed[0] = 9  // LZMA SDK major version
 		framed[1] = 20 // LZMA SDK minor version
 		zip_write_u16_le(framed, 2, 5)
@@ -570,6 +664,8 @@ zip_write_entry :: proc "contextless" (
 		if len(raw_lzma) > 0 {
 			_ = memory.bytes_copy(framed[9:], raw_lzma)
 		}
+		memory.free_slice(raw_lzma, writer.allocator)
+		owned_payload = framed
 		payload = framed
 	} else if method == .Ppmd {
 		options := ppmd.Options{
@@ -579,17 +675,22 @@ zip_write_entry :: proc "contextless" (
 		}
 		packed_params, params_ok := ppmd.pack_params(options.order, options.memory_megabytes, options.restoration)
 		if !params_ok do return .Compression_Failed
-		raw_ppmd, ppmd_error := ppmd.compress(writer.arena, data, options)
+		raw_ppmd, ppmd_error := ppmd.compress(data, options, writer.allocator)
 		if ppmd_error != .None {
 			if ppmd_error == .Out_Of_Memory do return .Out_Of_Memory
 			return .Compression_Failed
 		}
-		framed, alloc_ok := memory.arena_allocate_bytes(writer.arena, 2 + len(raw_ppmd), 1)
-		if !alloc_ok do return .Out_Of_Memory
+		framed, alloc_err := memory.allocate_bytes_non_zeroed(2 + len(raw_ppmd), 1, writer.allocator)
+		if alloc_err != .None {
+			memory.free_slice(raw_ppmd, writer.allocator)
+			return .Out_Of_Memory
+		}
 		zip_write_u16_le(framed, 0, packed_params)
 		if len(raw_ppmd) > 0 {
 			_ = memory.bytes_copy(framed[2:], raw_ppmd)
 		}
+		memory.free_slice(raw_ppmd, writer.allocator)
+		owned_payload = framed
 		payload = framed
 	}
 
@@ -638,13 +739,14 @@ zip_write_entry :: proc "contextless" (
 		local_header_offset   = local_header_offset,
 	}
 	writer.entry_count += 1
+	name_committed = true
 	return .None
 }
 
-// Writes the Central Directory and End of Central Directory records and returns
-// the completed PKZIP archive byte slice.
-zip_writer_finish :: proc "contextless" (writer: ^Zip_Writer, comment: string = "") -> (archive: []u8, error: Zip_Error) {
-	if writer == nil || writer.arena == nil || writer.finished do return nil, .Invalid_Argument
+// Writes the Central Directory and End of Central Directory records, releases
+// internal writer metadata, and returns the completed PKZIP archive byte slice.
+zip_writer_finish :: proc(writer: ^Zip_Writer, comment: string = "") -> (archive: []u8, error: Zip_Error) {
+	if writer == nil || writer.allocator.procedure == nil || writer.finished do return nil, .Invalid_Argument
 	if writer.entry_count > 0xFFFF || len(comment) > 0xFFFF do return nil, .Unsupported_Feature
 	if u64(writer.length) > u64(0xFFFF_FFFF) do return nil, .Unsupported_Feature
 
@@ -704,6 +806,28 @@ zip_writer_finish :: proc "contextless" (writer: ^Zip_Writer, comment: string = 
 		writer.length += len(comment_bytes)
 	}
 
+	out := writer.data[:writer.length]
+	if writer.length < writer.capacity {
+		shrunk, shrink_err := memory.resize_bytes_non_zeroed(writer.data[:writer.capacity], writer.length, 1, writer.allocator)
+		if shrink_err == .None {
+			out = shrunk
+		}
+	}
+
+	if writer.entries != nil {
+		for index in 0 ..< writer.entry_count {
+			memory.free_string(writer.entries[index].name, writer.allocator)
+		}
+		if writer.entry_capacity > 0 {
+			memory.free_slice(writer.entries[:writer.entry_capacity], writer.allocator)
+		}
+	}
+	writer.data = nil
+	writer.length = 0
+	writer.capacity = 0
+	writer.entries = nil
+	writer.entry_count = 0
+	writer.entry_capacity = 0
 	writer.finished = true
-	return writer.data[:writer.length], .None
+	return out, .None
 }

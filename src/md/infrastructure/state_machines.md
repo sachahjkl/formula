@@ -139,4 +139,4 @@ The transitions follow the waves: `Before` to `Parsed_Open` when its `Parsed` wa
 | Machine code | `Complete` | The bytes and relocations of each procedure, which each output copies |
 | Interpreter | The end of its run | The memory of one run; the value is copied out before the reset |
 
-- **A reset is a transition too.** An index into an arena after its reset is a fault. Under `-DFORMULA_SANITIZE` (`./build/formula_fm sanitize`), `arena_reset` and `temp_end` poison the released byte range with AddressSanitizer, `arena_push` and `arena_push_uninitialized` unpoison the pushed range (including alignment padding), and `arena_destroy` unpoisons the touched range before `munmap`.
+- **A reset is a transition too.** An index into an arena after its reset is a fault. Under `-DFORMULA_SANITIZE` (`./build/formulatool sanitize`), `arena_reset` and `temp_end` poison the released byte range with AddressSanitizer, `arena_push` and `arena_push_uninitialized` unpoison the pushed range (including alignment padding), and `arena_destroy` unpoisons the touched range before `munmap`.

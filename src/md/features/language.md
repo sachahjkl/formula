@@ -203,7 +203,7 @@ These built-in procedures and intrinsics have the semantics of Odin.
 - **`for e in set` gives the elements of a bit set**, from the least.
 - **`a <= b` of bit sets is a subset**, `a >= b` a superset, and `<` and `>` the strict forms, as in Odin.
 - **`p[low:]` of a multi-pointer is a multi-pointer**: it has no end to count. `p[low:high]` and `p[:high]` give a slice.
-- **`len`, an index and a slice reach through a pointer** to an array, a slice or a string: `len(p)` and `p[i]` with `p: ^[]u8`.
+- **`len`, indexing, and slicing reach through a pointer** to an array, a slice, a `#simd` vector, or a string: `len(p)` and `p[i]` with `p: ^[]u8`. `len()` accepts `string`, `cstring` (NUL-terminated byte length at compile time and runtime, returning `0` on `nil`), slices (`[]T`, `#relative`), fixed arrays, `#simd` vectors, non-multi pointers to those types, and `enum`/`array`/`#simd` type expressions; it rejects structs, unions, scalars, enum values, multi-pointers (`[^]T`), `nil`, and arbitrary types at compile time.
 - **`min` and `max` take members of an enumeration**, ordered by their values.
 - **`u.?` and `u.(T)` before `or_else` or `or_return`** give the variant and whether the union holds it, as in Odin.
 

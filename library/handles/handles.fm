@@ -14,8 +14,10 @@
 // main :: proc() -> int {
 // 	backing: [4096]u8
 // 	arena := memory.arena_make(backing[:])
-// 	pool, ok := handles.pool_make(&arena, int, 8)
+// 	alloc := memory.arena_allocator(&arena)
+// 	pool, ok := handles.pool_make(int, 8, alloc)
 // 	assert(ok)
+// 	defer handles.pool_destroy(&pool)
 // 	first, ok_first := handles.pool_insert(&pool, 10)
 // 	second, ok_second := handles.pool_insert(&pool, 20)
 // 	assert(ok_first && ok_second && handles.handle_valid(first))
@@ -46,16 +48,17 @@ Slot :: struct {
 	occupied:           bool,
 }
 
-// Dense-packed generational storage pool backed by an explicit `memory.Arena`.
-// Zero-initialized `Pool` is valid and empty; assign `arena` or use `pool_make`.
+// Dense-packed generational storage pool backed by an explicit `Allocator`.
+// Zero-initialized `Pool` is valid and empty; assign `allocator` or use `pool_make`.
 Pool :: struct($Element: typeid) {
-	arena:              ^memory.Arena,
+	allocator:          Allocator,
 	elements:           []Element,
 	dense_to_slot:      []u32,
 	slots:              []Slot,
 	count:              int,
 	slot_count:         u32,
 	free_head_plus_one: u32,
+	fixed:              bool,
 }
 
 // Reports whether handle has a non-zero generation.
@@ -75,53 +78,61 @@ next_generation :: proc "contextless" (generation: u32) -> u32 {
 	return advanced
 }
 
-// Creates a growable `Pool` backed by arena, optionally reserving initial_capacity slots.
-pool_make :: proc "contextless" (
-	arena:            ^memory.Arena,
+// Creates a growable `Pool` backed by `allocator`, optionally reserving `initial_capacity` slots.
+pool_make :: proc(
 	$Element:         typeid,
 	initial_capacity: int = 0,
+	allocator:        Allocator = context.allocator,
 ) -> (pool: Pool(Element), ok: bool) {
 	if initial_capacity < 0 do return Pool(Element){}, false
-	created := Pool(Element){arena = arena}
+	created := Pool(Element){allocator = allocator}
 	if initial_capacity > 0 {
 		if !pool_reserve(&created, initial_capacity) do return Pool(Element){}, false
 	}
 	return created, true
 }
 
-// Creates a fixed-capacity `Pool` allocated once from arena.
+// Creates a fixed-capacity `Pool` allocated once using `allocator`.
 // Insertions fail cleanly once capacity live elements are reached.
-pool_make_fixed :: proc "contextless" (
-	arena:    ^memory.Arena,
-	$Element: typeid,
-	capacity: int,
+pool_make_fixed :: proc(
+	$Element:  typeid,
+	capacity:  int,
+	allocator: Allocator = context.allocator,
 ) -> (pool: Pool(Element), ok: bool) {
-	if arena == nil || capacity <= 0 do return Pool(Element){}, false
-	created := Pool(Element){arena = arena}
+	if allocator.procedure == nil || capacity <= 0 do return Pool(Element){}, false
+	created := Pool(Element){allocator = allocator, fixed = true}
 	if !pool_allocate_capacity(&created, capacity) do return Pool(Element){}, false
-	// Detach arena so subsequent inserts cannot reallocate past capacity.
-	created.arena = nil
 	return created, true
 }
 
-@(private)
-pool_allocate_capacity :: proc "contextless" (pool: ^Pool($Element), new_capacity: int) -> bool {
-	if pool == nil || pool.arena == nil || new_capacity <= len(pool.slots) do return false
+// Releases all backing storage owned by `pool` through its `Allocator` and resets `pool` to empty.
+pool_destroy :: proc(pool: ^Pool($Element)) {
+	if pool == nil do return
+	if pool.allocator.procedure != nil {
+		memory.free_slice(pool.slots, pool.allocator)
+		memory.free_slice(pool.dense_to_slot, pool.allocator)
+		memory.free_slice(pool.elements, pool.allocator)
+	}
+	pool^ = Pool(Element){}
+}
 
-	mark := memory.arena_mark(pool.arena)
-	new_elements, elements_ok := memory.arena_allocate_slice(pool.arena, Element, new_capacity)
-	if !elements_ok {
-		memory.arena_reset(pool.arena, mark)
+@(private)
+pool_allocate_capacity :: proc(pool: ^Pool($Element), new_capacity: int) -> bool {
+	if pool == nil || pool.allocator.procedure == nil || new_capacity <= len(pool.slots) do return false
+
+	new_elements, elements_err := memory.make_slice(Element, new_capacity, pool.allocator)
+	if elements_err != .None do return false
+
+	new_dense_to_slot, map_err := memory.make_slice(u32, new_capacity, pool.allocator)
+	if map_err != .None {
+		memory.free_slice(new_elements, pool.allocator)
 		return false
 	}
-	new_dense_to_slot, map_ok := memory.arena_allocate_slice(pool.arena, u32, new_capacity)
-	if !map_ok {
-		memory.arena_reset(pool.arena, mark)
-		return false
-	}
-	new_slots, slots_ok := memory.arena_allocate_slice(pool.arena, Slot, new_capacity)
-	if !slots_ok {
-		memory.arena_reset(pool.arena, mark)
+
+	new_slots, slots_err := memory.make_slice(Slot, new_capacity, pool.allocator)
+	if slots_err != .None {
+		memory.free_slice(new_dense_to_slot, pool.allocator)
+		memory.free_slice(new_elements, pool.allocator)
 		return false
 	}
 
@@ -133,6 +144,10 @@ pool_allocate_capacity :: proc "contextless" (pool: ^Pool($Element), new_capacit
 		new_slots[index] = pool.slots[index]
 	}
 
+	memory.free_slice(pool.slots, pool.allocator)
+	memory.free_slice(pool.dense_to_slot, pool.allocator)
+	memory.free_slice(pool.elements, pool.allocator)
+
 	pool.elements = new_elements
 	pool.dense_to_slot = new_dense_to_slot
 	pool.slots = new_slots
@@ -140,21 +155,25 @@ pool_allocate_capacity :: proc "contextless" (pool: ^Pool($Element), new_capacit
 }
 
 // Ensures pool has capacity for at least minimum_capacity live elements and slots.
-pool_reserve :: proc "contextless" (pool: ^Pool($Element), minimum_capacity: int) -> bool {
+pool_reserve :: proc(pool: ^Pool($Element), minimum_capacity: int) -> bool {
 	if pool == nil || minimum_capacity < 0 do return false
 	if minimum_capacity <= len(pool.slots) do return true
-	if pool.arena == nil do return false
+	if pool.fixed || pool.allocator.procedure == nil do return false
 
 	new_capacity := len(pool.slots)
 	if new_capacity < 8 do new_capacity = 8
 	for new_capacity < minimum_capacity {
+		if new_capacity > int(0x3FFF_FFFF_FFFF_FFFF) {
+			new_capacity = minimum_capacity
+			break
+		}
 		new_capacity *= 2
 	}
 	return pool_allocate_capacity(pool, new_capacity)
 }
 
 // Inserts value into pool in O(1) time and returns its unique generational `Handle`.
-pool_insert :: proc "contextless" (pool: ^Pool($Element), value: Element) -> (handle: Handle, ok: bool) {
+pool_insert :: proc(pool: ^Pool($Element), value: Element) -> (handle: Handle, ok: bool) {
 	if pool == nil do return Handle{}, false
 
 	slot_index := u32(0)

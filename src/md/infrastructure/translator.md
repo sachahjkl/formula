@@ -2,7 +2,7 @@
 
 ## Retirement
 
-Modus completed its switch to 100% native `.fm` sources in commit `e65c59be88a71bd4d16db7741668796a3b4d858a` (zero `.odin` files in `MODUS_SOURCE/src/` and `tools/`). `tools/translate/main.odin`, the `sachahjkl/Odin` compiler pin in `flake.nix`, and the `translate` subcommand of `tools/formula_fm` are retired and removed. `formula_fm modus_stage` and `formula_fm modus_tests` read native `.fm` sources directly from `MODUS_SOURCE/src/` with zero translation and zero Odin dependency. The sections below record the historical rules and measurements that drove the Formula language design.
+Modus completed its switch to 100% native `.fm` sources in commit `e65c59be88a71bd4d16db7741668796a3b4d858a` (zero `.odin` files in `MODUS_SOURCE/src/` and `tools/`). `tools/translate/main.odin`, the `sachahjkl/Odin` compiler pin in `flake.nix`, and the `translate` subcommand of `tools/formulatool` are retired and removed. `formulatool modus_stage` and `formulatool modus_tests` read native `.fm` sources directly from `MODUS_SOURCE/src/` with zero translation and zero Odin dependency. The sections below record the historical rules and measurements that drove the Formula language design.
 
 ## Purpose
 
@@ -133,7 +133,7 @@ Each item is changed by hand once, in the Odin source of modus, or gets a rule; 
 - **Layouts.** For each type of modus, the size, the alignment and the offset of each field under formula equal those under Odin. The tool of modus already writes these numbers for its byte layouts; the check compares them.
 - **Round trip of the syntax.** Each translated file parses with formula, and the count of declarations equals the count in Odin.
 - **Behaviour.** The host tests of each translated source module pass under formula; then the machine tests of the image built by formula.
-  - **Measure (2026-12-03).** `translate convert` compiles **516 / 516** non-probe packages of pinned `MODUS_SOURCE` (and **520 / 520** non-probe packages of live `kernel/src` with all collections) in both debug and `--release` modes. `translate convert-tests` rewrites `core:testing` to `std:testing` (`library/testing/`) and `expectf` to `expect` for freestanding `*_test.odin` suites: **144 / 165** freestanding translated Modus test packages (**1,109 `@(test)` procedures**, **1,166,050+ assertions**) execute and pass directly in memory under Formula. `./build/formula_fm modus_tests` (wired into `./build/formula_fm test`) permanently verifies 16 core Modus suites (230 `@(test)` procedures, 920,000+ assertions) across debug `clang`, debug `chibicc`, and `--release` `clang`.
+  - **Measure (2026-12-03).** `translate convert` compiles **516 / 516** non-probe packages of pinned `MODUS_SOURCE` (and **520 / 520** non-probe packages of live `kernel/src` with all collections) in both debug and `--release` modes. `translate convert-tests` rewrites `core:testing` to `std:testing` (`library/testing/`) and `expectf` to `expect` for freestanding `*_test.odin` suites: **144 / 165** freestanding translated Modus test packages (**1,109 `@(test)` procedures**, **1,166,050+ assertions**) execute and pass directly in memory under Formula. `./build/formulatool modus_tests` (wired into `./build/formulatool test`) permanently verifies 16 core Modus suites (230 `@(test)` procedures, 920,000+ assertions) across debug `clang`, debug `chibicc`, and `--release` `clang`.
 
 ## Refused forms
 

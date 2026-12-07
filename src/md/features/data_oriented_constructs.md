@@ -111,7 +111,7 @@ inspect_struct :: proc(ctx: ^ui.Context, v: ^$T) -> (changed: bool) {
 - **Lowering:** Unrolls completely during Pass 4 / monomorphization before IR lowering. Dead `#if` branches are discarded; the backend emits straight-line direct field accesses with zero RTTI tables, zero `any` boxing, and zero runtime loops.
 - **Primary consumers:**
   - **Trame `designer` & `gui_toolkit`:** One generic inspector panel, preset serializer, and undo-diff engine driven by `@(ui.Slider{...})`, `@(ui.Color_Picker)`, `@(ui.Section{...})`, and `@(ui.Hidden)` notes on widget and document structs.
-  - **`tools/` (`formula_fm`, CLI parsers, binary/JSON codecs):** Declarative flag structs (`@(cli.Flag{...})`), zero-overhead JSON/binary codecs, and SoA table compaction helpers.
+  - **`tools/` (`formulatool`, CLI parsers, binary/JSON codecs):** Declarative flag structs (`@(cli.Flag{...})`), zero-overhead JSON/binary codecs, and SoA table compaction helpers.
 
 ### 9. `#bake_arguments` (partial specialization)
 
