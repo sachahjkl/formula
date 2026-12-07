@@ -4,13 +4,12 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
-- **Complete C FFI and native vendored libraries**: SysV x86-64 eightbyte struct-by-value ABI (`proc "c"`), Win64 ABI parity, C variadic calls (`#c_vararg` / `...`), zero-linker `elf.write_dynamic`, relocatable `ET_REL` `elf.write_object`, Windows x86-64 COFF `.obj` `pe.write_object`, reachable foreign-symbol auto-discovery, and real Raylib 5.5 (`vendor/raylib/` + `examples/raylib/`) are implemented. Large or platform-provided libraries (SQLite, GPU drivers, video codecs, QUIC/HTTP/3) stay as `vendor/` bindings rather than entering `library/`. Next: add native `std:os` / `std:threads` Windows runtime CI execution.
+- **Compile Modus directly with the pure-Formula compiler (`src/`)**: validate compiling the native Formula Modus kernel and userland modules through `src/` on Linux and Windows, matching the Modus image built by the C11 bootstrap seed byte for byte ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)).
 
 ## Next
 
 - **The typecheck by units and parallel declarations**: the declarations of the files resolve on the threads in waves, with the same bytes at any thread count, and a missing name waits instead of a check of the whole module again. The pending types of the bodies and missing names as waits exist; next a cheaper join and a checker that yields in place if a measure asks for it ([src/md/infrastructure/units.md](src/md/infrastructure/units.md)).
 - **The messages of the build program on parallel waves**: `#run`, `#insert`, `#code`, workspaces, and `message_next` work on one thread; next come parallel waves, inputs by hash, and `#load` of declared inputs ([src/md/features/metaprogramming.md](src/md/features/metaprogramming.md)). Measure: the same outputs and log with 1 thread, 16 threads, and shuffled schedules.
-- **Compile Modus directly with the pure-Formula compiler (`src/`)**: validate compiling the native Formula Modus kernel and userland modules through `src/` on Linux and Windows, matching the Modus image built by the C11 bootstrap seed byte for byte ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)).
 
 ## Later
 
