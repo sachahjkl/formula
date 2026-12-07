@@ -572,6 +572,64 @@ body_pop_scope :: proc(bc: ^Body_Checker) {
 		bc.current_scope = prev_scope
 	}
 }
+// Reports whether `tid` is a non-#soa slice of numeric (integer or float) elements.
+type_is_numeric_slice :: proc(p: ^Program, tid: Type_Id) -> (elem_t: Type_Id, ok: bool) {
+	if tid == TYPE_INVALID do return TYPE_INVALID, false
+	t := p.types[type_unwrap_distinct(p, tid)]
+	if t.kind != .Slice || t.is_soa do return TYPE_INVALID, false
+	et := t.element_type
+	if et == TYPE_INVALID do return TYPE_INVALID, false
+	if type_is_integer(p, et) || type_is_float(p, et) do return et, true
+	return TYPE_INVALID, false
+}
+
+slice_elemwise_op_valid :: proc(p: ^Program, elem_t: Type_Id, op: lexer.Token_Kind) -> bool {
+	if op == .Plus || op == .Minus || op == .Star || op == .Slash do return true
+	if !type_is_float(p, elem_t) && (op == .Ampersand || op == .Pipe || op == .Tilde) do return true
+	return false
+}
+
+slice_assign_to_binary_op :: proc(tk: lexer.Token_Kind) -> (op: lexer.Token_Kind, ok: bool) {
+	#partial switch tk {
+	case .Plus_Assign:      return .Plus, true
+	case .Minus_Assign:     return .Minus, true
+	case .Star_Assign:      return .Star, true
+	case .Slash_Assign:     return .Slash, true
+	case .Ampersand_Assign: return .Ampersand, true
+	case .Pipe_Assign:      return .Pipe, true
+	case .Tilde_Assign:     return .Tilde, true
+	}
+	return .Invalid, false
+}
+
+// Canonical predicate identifying element-wise slice assignments (`c = a op b` or `c op= b`)
+// shared across checker, IR lowering, codegen, and `#run` comptime evaluation.
+stmt_is_slice_elemwise_assign :: proc(p: ^Program, file_index: File_Id, node: u32) -> (elem_t: Type_Id, op: lexer.Token_Kind, lhs_src: u32, rhs_src: u32, ok: bool) {
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	if n.kind != .Stmt_Assign || n.a == parser.NO_NODE || n.b == parser.NO_NODE do return TYPE_INVALID, .Invalid, parser.NO_NODE, parser.NO_NODE, false
+	if f.ast.nodes[n.a].next != parser.NO_NODE do return TYPE_INVALID, .Invalid, parser.NO_NODE, parser.NO_NODE, false
+	lt := f.node_types[n.a]
+	et, is_ns := type_is_numeric_slice(p, lt)
+	if !is_ns do return TYPE_INVALID, .Invalid, parser.NO_NODE, parser.NO_NODE, false
+	tk := f.ast.tokens[n.token].kind
+	if tk != .Assign {
+		bop, bok := slice_assign_to_binary_op(tk)
+		if !bok || !slice_elemwise_op_valid(p, et, bop) do return TYPE_INVALID, .Invalid, parser.NO_NODE, parser.NO_NODE, false
+		return et, bop, n.a, n.b, true
+	}
+	rn := f.ast.nodes[n.b]
+	if rn.kind != .Expr_Binary do return TYPE_INVALID, .Invalid, parser.NO_NODE, parser.NO_NODE, false
+	btk := f.ast.tokens[rn.token].kind
+	if !slice_elemwise_op_valid(p, et, btk) do return TYPE_INVALID, .Invalid, parser.NO_NODE, parser.NO_NODE, false
+	at := f.node_types[rn.a]
+	bt := f.node_types[rn.b]
+	_, a_is_slice := type_is_numeric_slice(p, at)
+	_, b_is_slice := type_is_numeric_slice(p, bt)
+	if !a_is_slice && !b_is_slice do return TYPE_INVALID, .Invalid, parser.NO_NODE, parser.NO_NODE, false
+	return et, btk, rn.a, rn.b, true
+}
+
 check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 	if node == parser.NO_NODE || bc.hit_polymorphic_call do return
 	p := bc.program
@@ -1124,7 +1182,21 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			lt := check_expr(bc, n.a, TYPE_INVALID)
 			check_parallel_lhs_write(bc, n.a)
 			lhs_n = f.ast.nodes[n.a]
-			if lhs_n.kind == .Expr_Ident && f.node_symbols[n.a] >= LOCAL_SYMBOL_BASE && bc.proc_symbol != 0 {
+			op_tk := f.ast.tokens[n.token].kind
+			slice_elem_t, is_num_slice := type_is_numeric_slice(p, lt)
+			rhs_n := f.ast.nodes[n.b]
+			is_slice_elemwise := false
+			if is_num_slice && op_tk != .Assign {
+				if bop, bok := slice_assign_to_binary_op(op_tk); bok && slice_elemwise_op_valid(p, slice_elem_t, bop) {
+					is_slice_elemwise = true
+				}
+			} else if is_num_slice && op_tk == .Assign && rhs_n.kind == .Expr_Binary {
+				btk := f.ast.tokens[rhs_n.token].kind
+				if slice_elemwise_op_valid(p, slice_elem_t, btk) {
+					is_slice_elemwise = true
+				}
+			}
+			if !is_slice_elemwise && lhs_n.kind == .Expr_Ident && f.node_symbols[n.a] >= LOCAL_SYMBOL_BASE && bc.proc_symbol != 0 {
 				wlid := f.node_symbols[n.a] - LOCAL_SYMBOL_BASE
 				psym := p.symbols[bc.proc_symbol]
 				pt := p.types[psym.type_id]
@@ -1132,9 +1204,40 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 					program_error(p, bc.file_index, lhs_n.token, "cannot assign to a procedure parameter")
 				}
 			}
+			if is_slice_elemwise && op_tk == .Assign {
+				at := check_expr(bc, rhs_n.a, TYPE_INVALID)
+				bt := check_expr(bc, rhs_n.b, TYPE_INVALID)
+				_, a_is_slice := type_is_numeric_slice(p, at)
+				_, b_is_slice := type_is_numeric_slice(p, bt)
+				if !a_is_slice && !b_is_slice {
+					program_error(p, bc.file_index, n.token, "assigned value type does not match target type")
+				} else {
+					if a_is_slice {
+						if !types_assignable(p, lt, at) do program_error(p, bc.file_index, f.ast.nodes[rhs_n.a].token, "slice operand type does not match destination slice")
+					} else {
+						at = check_expr(bc, rhs_n.a, slice_elem_t)
+						if at != TYPE_INVALID && !types_assignable(p, slice_elem_t, at) do program_error(p, bc.file_index, f.ast.nodes[rhs_n.a].token, "scalar operand type does not match slice element type")
+					}
+					if b_is_slice {
+						if !types_assignable(p, lt, bt) do program_error(p, bc.file_index, f.ast.nodes[rhs_n.b].token, "slice operand type does not match destination slice")
+					} else {
+						bt = check_expr(bc, rhs_n.b, slice_elem_t)
+						if bt != TYPE_INVALID && !types_assignable(p, slice_elem_t, bt) do program_error(p, bc.file_index, f.ast.nodes[rhs_n.b].token, "scalar operand type does not match slice element type")
+					}
+					f.node_types[n.b] = lt
+				}
+			} else if is_slice_elemwise && op_tk != .Assign {
+				rt := check_expr(bc, n.b, TYPE_INVALID)
+				_, r_is_slice := type_is_numeric_slice(p, rt)
+				if r_is_slice {
+					if !types_assignable(p, lt, rt) do program_error(p, bc.file_index, f.ast.nodes[n.b].token, "slice operand type does not match destination slice")
+				} else {
+					rt = check_expr(bc, n.b, slice_elem_t)
+					if rt != TYPE_INVALID && !types_assignable(p, slice_elem_t, rt) do program_error(p, bc.file_index, f.ast.nodes[n.b].token, "scalar operand type does not match slice element type")
+				}
+			} else {
 			rt := check_expr(bc, n.b, lt)
 			if !bc.hit_polymorphic_call && lt != TYPE_INVALID && rt != TYPE_INVALID {
-				op_tk := f.ast.tokens[n.token].kind
 				if p.types[lt].kind == .Simd && op_tk != .Assign {
 					if lt != rt {
 						program_error(p, bc.file_index, n.token, "#simd compound assignment requires matching vector types")
@@ -1161,6 +1264,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				} else if op_tk == .Assign {
 					checker_record_any_coercion(bc, n.b, lt, rt)
 				}
+			}
 			}
 		} else if n.b != parser.NO_NODE && f.ast.nodes[n.b].next != parser.NO_NODE {
 			// Parallel multi-assignment `p, q = q, p`.

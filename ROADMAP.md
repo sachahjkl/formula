@@ -8,12 +8,11 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Next
 
-- **Constructs over the intrinsics**: `^volatile T`/`[^]volatile T`, `Atomic(T)`, saturating (`+|`, `-|`, `*|`) and checked (`+?`, `-?`, `*?`) operators, `bit_set` `.first`/`.last`, `#secure x = {}`, endian `read`/`write`, `#simd` comparisons/`select`/`reduce`/`min`/`max`/`bits`, and `for #simd` contract checking (`#reduce`, `#no_vectorize`) are implemented; remaining items are element-wise slice operations, `#soa` vector loops, and `#simd[auto]` ([src/md/features/constructs.md](src/md/features/constructs.md)).
+- **External source pins**: each outside source module comes by a pin of the form of `pins.lex` ([src/md/features/modules.md](src/md/features/modules.md)). Content-hashed build caching (`--cache` / `--no-cache` / `--cache-verify`) is implemented.
 
 ## Later
 
 - **The native chain on Modus**: run the Formula compiler directly as a native Modus module built by the `chibicc` bootstrap chain; the Modus image it builds equals the image built on Linux ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)).
-- **External source pins**: each outside source module comes by a pin of the form of `pins.lex` ([src/md/features/modules.md](src/md/features/modules.md)). Content-hashed build caching (`--cache` / `--no-cache` / `--cache-verify`) is implemented.
 - **The rest of the release mode and the debug objects**: preheaders for multi-entry loops, live-range splitting around loops, and the Modus debug object writer ([src/md/infrastructure/compiler_architecture.md](src/md/infrastructure/compiler_architecture.md)). Measures: identical code bytes with and without debug information.
 - **AVX-512 selection**: enable when a vector loop of Modus measures a gain over AVX2.
 

@@ -647,6 +647,216 @@ emit_bit_field_assign :: proc(cg: ^Codegen, lhs_sel: u32, rhs_node: u32, tk: lex
 	}
 }
 
+// Emits element-wise slice assignment (`dst = a op b` or `dst op= b`) with bounds-checked length
+// equality, 4-wide SSE2 / 8-wide AVX2 vector loop for 32-bit float/int ops, and a general scalar loop.
+emit_slice_elemwise_assign :: proc(cg: ^Codegen, stmt_node: u32, elem_t: checker.Type_Id, op: lexer.Token_Kind, lhs_src: u32, rhs_src: u32) {
+	p := cg.program
+	f := &p.files[cg.file_index]
+	n := f.ast.nodes[stmt_node]
+	dst_t := f.node_types[n.a]
+	et := p.types[checker.type_unwrap_distinct(p, elem_t)]
+	es := et.size
+	is_flt := checker.type_is_float(p, elem_t)
+	signed := scalar_load_signed(p, elem_t)
+	_, a_is_slice := checker.type_is_numeric_slice(p, f.node_types[lhs_src])
+	_, b_is_slice := checker.type_is_numeric_slice(p, f.node_types[rhs_src])
+
+	// 48-byte 16-byte-aligned scratch frame:
+	// [rsp+0]=dst_ptr, [rsp+8]=dst_len, [rsp+16]=a_ptr/a_val, [rsp+24]=a_len, [rsp+32]=b_ptr/b_val, [rsp+40]=b_len.
+	cg_sub_rsp(cg, 48)
+	emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+	emit_expr_to_type(cg, n.a, REG_RDI, dst_t)
+
+	emit_lea_mem(&cg.code, REG_RDI, REG_RSP, 16)
+	if a_is_slice {
+		emit_expr_to_type(cg, lhs_src, REG_RDI, dst_t)
+	} else {
+		emit_expr_to_type(cg, lhs_src, REG_RDI, elem_t)
+	}
+
+	emit_lea_mem(&cg.code, REG_RDI, REG_RSP, 32)
+	if b_is_slice {
+		emit_expr_to_type(cg, rhs_src, REG_RDI, dst_t)
+	} else {
+		emit_expr_to_type(cg, rhs_src, REG_RDI, elem_t)
+	}
+
+	// Verify slice operand lengths match destination slice length.
+	if !cg.no_bounds_check {
+		if a_is_slice {
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 24, 8, true)
+			emit_load_mem(&cg.code, REG_RCX, REG_RSP, 8, 8, true)
+			emit_alu_rr(&cg.code, X64_ALU_CMP, REG_RAX, REG_RCX)
+			j_ok_a := emit_jcc(&cg.code, CC_E)
+			emit_ud2(&cg.code)
+			patch_rel32(&cg.code, j_ok_a, cg.code.length)
+		}
+		if b_is_slice {
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 40, 8, true)
+			emit_load_mem(&cg.code, REG_RCX, REG_RSP, 8, 8, true)
+			emit_alu_rr(&cg.code, X64_ALU_CMP, REG_RAX, REG_RCX)
+			j_ok_b := emit_jcc(&cg.code, CC_E)
+			emit_ud2(&cg.code)
+			patch_rel32(&cg.code, j_ok_b, cg.code.length)
+		}
+	}
+
+	// Loop index `i` in RSI = 0.
+	emit_alu_rr(&cg.code, X64_ALU_XOR, REG_RSI, REG_RSI)
+
+	// 4-wide SSE2 / 8-wide AVX2 fast path for 32-bit float and integer element-wise ops.
+	can_vec_flt := is_flt && es == 4 && (op == .Plus || op == .Minus || op == .Star || op == .Slash)
+	can_vec_int := !is_flt && es == 4 && (op == .Plus || op == .Minus || op == .Ampersand || op == .Pipe || op == .Tilde || (cg.cpu_x86_64_v3 && op == .Star))
+	if !cg.no_simd && (can_vec_flt || can_vec_int) {
+		step := i32(8) if cg.cpu_x86_64_v3 else i32(4)
+		emit_load_mem(&cg.code, REG_RAX, REG_RSP, 8, 8, true)
+		emit_alu_ri32(&cg.code, X64_ALU_EXT_CMP, REG_RAX, step)
+		j_skip_vec := emit_jcc(&cg.code, CC_L)
+
+		// Pre-broadcast scalar operand(s) into XMM_2 / XMM_3.
+		if !a_is_slice {
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 16, 4, false)
+			if cg.cpu_x86_64_v3 {
+				emit_vmovd_xmm_gpr(&cg.code, XMM_2, REG_RAX)
+				emit_vpbroadcastd_rr(&cg.code, XMM_2, XMM_2, true)
+			} else {
+				emit_movd_xmm_gpr(&cg.code, XMM_2, REG_RAX)
+				emit_pshufd(&cg.code, XMM_2, XMM_2, PSHUFD_BROADCAST_LANE0)
+			}
+		}
+		if !b_is_slice {
+			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 32, 4, false)
+			if cg.cpu_x86_64_v3 {
+				emit_vmovd_xmm_gpr(&cg.code, XMM_3, REG_RAX)
+				emit_vpbroadcastd_rr(&cg.code, XMM_3, XMM_3, true)
+			} else {
+				emit_movd_xmm_gpr(&cg.code, XMM_3, REG_RAX)
+				emit_pshufd(&cg.code, XMM_3, XMM_3, PSHUFD_BROADCAST_LANE0)
+			}
+		}
+
+		vec_top := cg.code.length
+		emit_mov_rr(&cg.code, REG_RAX, REG_RSI)
+		emit_add_ri32(&cg.code, REG_RAX, step)
+		emit_load_mem(&cg.code, REG_RCX, REG_RSP, 8, 8, true)
+		emit_alu_rr(&cg.code, X64_ALU_CMP, REG_RAX, REG_RCX)
+		j_vec_done := emit_jcc(&cg.code, CC_G)
+
+		if a_is_slice {
+			emit_load_mem(&cg.code, REG_RDX, REG_RSP, 16, 8, false)
+			if cg.cpu_x86_64_v3 do emit_vmovdqu_load_sib(&cg.code, XMM_0, REG_RDX, REG_RSI, 2, 0, true)
+			else do emit_movdqu_load_sib(&cg.code, XMM_0, REG_RDX, REG_RSI, 2, 0)
+		} else {
+			if cg.cpu_x86_64_v3 do emit_vmovaps_rr(&cg.code, XMM_0, XMM_2, true)
+			else do emit_movaps_rr(&cg.code, XMM_0, XMM_2)
+		}
+		if b_is_slice {
+			emit_load_mem(&cg.code, REG_RDX, REG_RSP, 32, 8, false)
+			if cg.cpu_x86_64_v3 do emit_vmovdqu_load_sib(&cg.code, XMM_1, REG_RDX, REG_RSI, 2, 0, true)
+			else do emit_movdqu_load_sib(&cg.code, XMM_1, REG_RDX, REG_RSI, 2, 0)
+		} else {
+			if cg.cpu_x86_64_v3 do emit_vmovaps_rr(&cg.code, XMM_1, XMM_3, true)
+			else do emit_movaps_rr(&cg.code, XMM_1, XMM_3)
+		}
+
+		if can_vec_flt {
+			fop := X64_SSE_ADD
+			if op == .Minus do fop = X64_SSE_SUB
+			else if op == .Star do fop = X64_SSE_MUL
+			else if op == .Slash do fop = X64_SSE_DIV
+			if cg.cpu_x86_64_v3 do emit_vex_packed_ps_rrr(&cg.code, true, fop, XMM_0, XMM_0, XMM_1)
+			else do emit_sse_ps_rr(&cg.code, fop, XMM_0, XMM_1)
+		} else {
+			if cg.cpu_x86_64_v3 && op == .Star {
+				emit_vpmulld_rrr(&cg.code, true, XMM_0, XMM_0, XMM_1)
+			} else {
+				iop := X64_SSE_PADDD
+				if op == .Minus do iop = X64_SSE_PSUBD
+				else if op == .Ampersand do iop = X64_SSE_PAND
+				else if op == .Pipe do iop = X64_SSE_POR
+				else if op == .Tilde do iop = X64_SSE_PXOR
+				if cg.cpu_x86_64_v3 do emit_vex_packed_int_rrr(&cg.code, true, iop, XMM_0, XMM_0, XMM_1)
+				else do emit_sse2_packed_rr(&cg.code, iop, XMM_0, XMM_1)
+			}
+		}
+
+		emit_load_mem(&cg.code, REG_RDX, REG_RSP, 0, 8, false)
+		if cg.cpu_x86_64_v3 do emit_vmovdqu_store_sib(&cg.code, REG_RDX, REG_RSI, 2, 0, XMM_0, true)
+		else do emit_movdqu_store_sib(&cg.code, REG_RDX, REG_RSI, 2, 0, XMM_0)
+
+		emit_add_ri32(&cg.code, REG_RSI, step)
+		j_vec_back := emit_jmp(&cg.code)
+		patch_rel32(&cg.code, j_vec_back, vec_top)
+
+		patch_rel32(&cg.code, j_vec_done, cg.code.length)
+		if cg.cpu_x86_64_v3 do emit_vzeroupper(&cg.code)
+		patch_rel32(&cg.code, j_skip_vec, cg.code.length)
+	}
+
+	// Scalar tail / general numeric loop for remaining elements `i ..< dst_len`.
+	sc_top := cg.code.length
+	emit_load_mem(&cg.code, REG_RCX, REG_RSP, 8, 8, true)
+	emit_alu_rr(&cg.code, X64_ALU_CMP, REG_RSI, REG_RCX)
+	j_sc_done := emit_jcc(&cg.code, CC_GE)
+
+	// Compute byte offset `i * es` in RDI.
+	emit_mov_rr(&cg.code, REG_RDI, REG_RSI)
+	if es == 2 do emit_shift_imm8(&cg.code, X64_SHIFT_SHL, REG_RDI, 1)
+	else if es == 4 do emit_shift_imm8(&cg.code, X64_SHIFT_SHL, REG_RDI, 2)
+	else if es == 8 do emit_shift_imm8(&cg.code, X64_SHIFT_SHL, REG_RDI, 3)
+
+	// Load `a` into RAX.
+	if a_is_slice {
+		emit_load_mem(&cg.code, REG_RDX, REG_RSP, 16, 8, false)
+		emit_alu_rr(&cg.code, X64_ALU_ADD, REG_RDX, REG_RDI)
+		emit_load_mem(&cg.code, REG_RAX, REG_RDX, 0, es, signed)
+	} else {
+		emit_load_mem(&cg.code, REG_RAX, REG_RSP, 16, es, signed)
+	}
+	// Load `b` into RCX.
+	if b_is_slice {
+		emit_load_mem(&cg.code, REG_RDX, REG_RSP, 32, 8, false)
+		emit_alu_rr(&cg.code, X64_ALU_ADD, REG_RDX, REG_RDI)
+		emit_load_mem(&cg.code, REG_RCX, REG_RDX, 0, es, signed)
+	} else {
+		emit_load_mem(&cg.code, REG_RCX, REG_RSP, 32, es, signed)
+	}
+
+	if is_flt {
+		emit_float_binary(cg, op, es == 8)
+	} else if op == .Plus {
+		emit_alu_rr(&cg.code, X64_ALU_ADD, REG_RAX, REG_RCX)
+	} else if op == .Minus {
+		emit_alu_rr(&cg.code, X64_ALU_SUB, REG_RAX, REG_RCX)
+	} else if op == .Star {
+		emit_imul_rr(&cg.code, REG_RAX, REG_RCX)
+	} else if op == .Slash {
+		if signed do emit_idiv_r(&cg.code, REG_RCX)
+		else do emit_div_r(&cg.code, REG_RCX)
+	} else if op == .Ampersand {
+		emit_alu_rr(&cg.code, X64_ALU_AND, REG_RAX, REG_RCX)
+	} else if op == .Pipe {
+		emit_alu_rr(&cg.code, X64_ALU_OR, REG_RAX, REG_RCX)
+	} else if op == .Tilde {
+		emit_alu_rr(&cg.code, X64_ALU_XOR, REG_RAX, REG_RCX)
+	}
+
+	emit_load_mem(&cg.code, REG_RDX, REG_RSP, 0, 8, false)
+	emit_alu_rr(&cg.code, X64_ALU_ADD, REG_RDX, REG_RDI)
+	emit_store_mem(&cg.code, REG_RDX, 0, REG_RAX, es)
+
+	emit_add_ri32(&cg.code, REG_RSI, 1)
+	j_sc_back := emit_jmp(&cg.code)
+	patch_rel32(&cg.code, j_sc_back, sc_top)
+	patch_rel32(&cg.code, j_sc_done, cg.code.length)
+
+	cg_add_rsp(cg, 48)
+	opt_bb_invalidate_all(cg)
+	gvn_invalidate_mem(cg)
+	buf_reset_peephole(&cg.code)
+	reset_statement_stack(cg)
+}
+
 emit_stmt :: proc(cg: ^Codegen, node: u32) {
 	if node == parser.NO_NODE do return
 	p := cg.program
@@ -959,6 +1169,10 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 		return
 	}
 	if n.kind == .Stmt_Assign {
+		if se_elem, se_op, se_a, se_b, is_se := checker.stmt_is_slice_elemwise_assign(p, cg.file_index, node); is_se {
+			emit_slice_elemwise_assign(cg, node, se_elem, se_op, se_a, se_b)
+			return
+		}
 		tk := f.ast.tokens[n.token].kind
 		if f.ast.nodes[n.a].next != parser.NO_NODE {
 			if n.b != parser.NO_NODE && f.ast.nodes[n.b].next != parser.NO_NODE {
