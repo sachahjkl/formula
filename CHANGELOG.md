@@ -6,6 +6,12 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-07
+
+### Fixed
+
+- **Chunked parallel parser arena-reset safety.** Zero inter-chunk AST node slack overlapping previously touched arena memory after `arena_reset` (as in `formula build --test`), guard RTTI AST scans against out-of-range node indices, and report compiler internal assertion failures to stderr before trapping.
+
 ## [0.9.2] - 2026-12-07
 
 ### Added
