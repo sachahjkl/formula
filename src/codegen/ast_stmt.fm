@@ -647,8 +647,34 @@ emit_bit_field_assign :: proc(cg: ^Codegen, lhs_sel: u32, rhs_node: u32, tk: lex
 	}
 }
 
+// Emits one packed 4-wide SSE2 / 8-wide AVX2 binary vector op into `dst = lhs op rhs`.
+// On SSE2 (2-operand), caller ensures `dst == lhs`.
+emit_slice_vec_binop :: proc(cg: ^Codegen, can_vec_flt: bool, op: lexer.Token_Kind, dst: u8, lhs: u8, rhs: u8) {
+	if can_vec_flt {
+		fop := X64_SSE_ADD
+		if op == .Minus do fop = X64_SSE_SUB
+		else if op == .Star do fop = X64_SSE_MUL
+		else if op == .Slash do fop = X64_SSE_DIV
+		if cg.cpu_x86_64_v3 do emit_vex_packed_ps_rrr(&cg.code, true, fop, dst, lhs, rhs)
+		else do emit_sse_ps_rr(&cg.code, fop, dst, rhs)
+		return
+	}
+	if cg.cpu_x86_64_v3 && op == .Star {
+		emit_vpmulld_rrr(&cg.code, true, dst, lhs, rhs)
+		return
+	}
+	iop := X64_SSE_PADDD
+	if op == .Minus do iop = X64_SSE_PSUBD
+	else if op == .Ampersand do iop = X64_SSE_PAND
+	else if op == .Pipe do iop = X64_SSE_POR
+	else if op == .Tilde do iop = X64_SSE_PXOR
+	if cg.cpu_x86_64_v3 do emit_vex_packed_int_rrr(&cg.code, true, iop, dst, lhs, rhs)
+	else do emit_sse2_packed_rr(&cg.code, iop, dst, rhs)
+}
+
 // Emits element-wise slice assignment (`dst = a op b` or `dst op= b`) with bounds-checked length
-// equality, 4-wide SSE2 / 8-wide AVX2 vector loop for 32-bit float/int ops, and a general scalar loop.
+// equality, register-hoisted 2x-unrolled 4-wide SSE2 / 8-wide AVX2 vector loop for 32-bit float/int ops,
+// and a general scalar tail loop.
 emit_slice_elemwise_assign :: proc(cg: ^Codegen, stmt_node: u32, elem_t: checker.Type_Id, op: lexer.Token_Kind, lhs_src: u32, rhs_src: u32) {
 	p := cg.program
 	f := &p.files[cg.file_index]
@@ -706,86 +732,208 @@ emit_slice_elemwise_assign :: proc(cg: ^Codegen, stmt_node: u32, elem_t: checker
 
 	// 4-wide SSE2 / 8-wide AVX2 fast path for 32-bit float and integer element-wise ops.
 	can_vec_flt := is_flt && es == 4 && (op == .Plus || op == .Minus || op == .Star || op == .Slash)
-	can_vec_int := !is_flt && es == 4 && (op == .Plus || op == .Minus || op == .Ampersand || op == .Pipe || op == .Tilde || (cg.cpu_x86_64_v3 && op == .Star))
+	can_vec_int := !is_flt && es == 4 && (op == .Plus || op == .Minus || op == .Star || op == .Ampersand || op == .Pipe || op == .Tilde)
 	if !cg.no_simd && (can_vec_flt || can_vec_int) {
 		step := i32(8) if cg.cpu_x86_64_v3 else i32(4)
-		emit_load_mem(&cg.code, REG_RAX, REG_RSP, 8, 8, true)
+		vec_bytes := step * 4
+		sse2_imul := !can_vec_flt && !cg.cpu_x86_64_v3 && op == .Star
+		emit_load_mem(&cg.code, REG_RAX, REG_RSP, 8, 8, true) // RAX = dst_len
 		emit_alu_ri32(&cg.code, X64_ALU_EXT_CMP, REG_RAX, step)
 		j_skip_vec := emit_jcc(&cg.code, CC_L)
 
-		// Pre-broadcast scalar operand(s) into XMM_2 / XMM_3.
+		// Pre-broadcast scalar operand(s) into XMM_2 / XMM_3 (using RDX so RAX keeps dst_len).
 		if !a_is_slice {
-			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 16, 4, false)
+			emit_load_mem(&cg.code, REG_RDX, REG_RSP, 16, 4, false)
 			if cg.cpu_x86_64_v3 {
-				emit_vmovd_xmm_gpr(&cg.code, XMM_2, REG_RAX)
+				emit_vmovd_xmm_gpr(&cg.code, XMM_2, REG_RDX)
 				emit_vpbroadcastd_rr(&cg.code, XMM_2, XMM_2, true)
 			} else {
-				emit_movd_xmm_gpr(&cg.code, XMM_2, REG_RAX)
+				emit_movd_xmm_gpr(&cg.code, XMM_2, REG_RDX)
 				emit_pshufd(&cg.code, XMM_2, XMM_2, PSHUFD_BROADCAST_LANE0)
 			}
 		}
 		if !b_is_slice {
-			emit_load_mem(&cg.code, REG_RAX, REG_RSP, 32, 4, false)
+			emit_load_mem(&cg.code, REG_RDX, REG_RSP, 32, 4, false)
 			if cg.cpu_x86_64_v3 {
-				emit_vmovd_xmm_gpr(&cg.code, XMM_3, REG_RAX)
+				emit_vmovd_xmm_gpr(&cg.code, XMM_3, REG_RDX)
 				emit_vpbroadcastd_rr(&cg.code, XMM_3, XMM_3, true)
 			} else {
-				emit_movd_xmm_gpr(&cg.code, XMM_3, REG_RAX)
+				emit_movd_xmm_gpr(&cg.code, XMM_3, REG_RDX)
 				emit_pshufd(&cg.code, XMM_3, XMM_3, PSHUFD_BROADCAST_LANE0)
 			}
 		}
 
-		vec_top := cg.code.length
-		emit_mov_rr(&cg.code, REG_RAX, REG_RSI)
-		emit_add_ri32(&cg.code, REG_RAX, step)
-		emit_load_mem(&cg.code, REG_RCX, REG_RSP, 8, 8, true)
-		emit_alu_rr(&cg.code, X64_ALU_CMP, REG_RAX, REG_RCX)
+		// Hoist slice base pointers into scratch GPRs (zero [rsp] reloads inside vector loops):
+		// RDI = dst_ptr, RDX = a_ptr (if slice), RCX = b_ptr (if slice), RSI = i, RAX = limit.
+		emit_load_mem(&cg.code, REG_RDI, REG_RSP, 0, 8, false)
+		if a_is_slice do emit_load_mem(&cg.code, REG_RDX, REG_RSP, 16, 8, false)
+		if b_is_slice do emit_load_mem(&cg.code, REG_RCX, REG_RSP, 32, 8, false)
+
+		if !sse2_imul {
+			step2 := step * 2
+			emit_alu_ri32(&cg.code, X64_ALU_EXT_SUB, REG_RAX, step2) // RAX = dst_len - 2*step
+			j_skip_unroll2 := emit_jcc(&cg.code, CC_L)
+
+			vec2_top := cg.code.length
+			if a_is_slice && b_is_slice {
+				if cg.cpu_x86_64_v3 {
+					emit_vmovdqu_load_sib(&cg.code, XMM_0, REG_RDX, REG_RSI, 2, 0, true)
+					emit_vmovdqu_load_sib(&cg.code, XMM_1, REG_RCX, REG_RSI, 2, 0, true)
+					emit_vmovdqu_load_sib(&cg.code, XMM_2, REG_RDX, REG_RSI, 2, vec_bytes, true)
+					emit_vmovdqu_load_sib(&cg.code, XMM_3, REG_RCX, REG_RSI, 2, vec_bytes, true)
+				} else {
+					emit_movdqu_load_sib(&cg.code, XMM_0, REG_RDX, REG_RSI, 2, 0)
+					emit_movdqu_load_sib(&cg.code, XMM_1, REG_RCX, REG_RSI, 2, 0)
+					emit_movdqu_load_sib(&cg.code, XMM_2, REG_RDX, REG_RSI, 2, vec_bytes)
+					emit_movdqu_load_sib(&cg.code, XMM_3, REG_RCX, REG_RSI, 2, vec_bytes)
+				}
+				emit_slice_vec_binop(cg, can_vec_flt, op, XMM_0, XMM_0, XMM_1)
+				emit_slice_vec_binop(cg, can_vec_flt, op, XMM_2, XMM_2, XMM_3)
+				if cg.cpu_x86_64_v3 {
+					emit_vmovdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, 0, XMM_0, true)
+					emit_vmovdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, vec_bytes, XMM_2, true)
+				} else {
+					emit_movdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, 0, XMM_0)
+					emit_movdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, vec_bytes, XMM_2)
+				}
+			} else if a_is_slice && !b_is_slice {
+				if cg.cpu_x86_64_v3 {
+					emit_vmovdqu_load_sib(&cg.code, XMM_0, REG_RDX, REG_RSI, 2, 0, true)
+					emit_vmovdqu_load_sib(&cg.code, XMM_1, REG_RDX, REG_RSI, 2, vec_bytes, true)
+				} else {
+					emit_movdqu_load_sib(&cg.code, XMM_0, REG_RDX, REG_RSI, 2, 0)
+					emit_movdqu_load_sib(&cg.code, XMM_1, REG_RDX, REG_RSI, 2, vec_bytes)
+				}
+				emit_slice_vec_binop(cg, can_vec_flt, op, XMM_0, XMM_0, XMM_3)
+				emit_slice_vec_binop(cg, can_vec_flt, op, XMM_1, XMM_1, XMM_3)
+				if cg.cpu_x86_64_v3 {
+					emit_vmovdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, 0, XMM_0, true)
+					emit_vmovdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, vec_bytes, XMM_1, true)
+				} else {
+					emit_movdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, 0, XMM_0)
+					emit_movdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, vec_bytes, XMM_1)
+				}
+			} else if !a_is_slice && b_is_slice {
+				if cg.cpu_x86_64_v3 {
+					emit_vmovdqu_load_sib(&cg.code, XMM_1, REG_RCX, REG_RSI, 2, 0, true)
+					emit_vmovdqu_load_sib(&cg.code, XMM_3, REG_RCX, REG_RSI, 2, vec_bytes, true)
+					emit_slice_vec_binop(cg, can_vec_flt, op, XMM_0, XMM_2, XMM_1)
+					emit_slice_vec_binop(cg, can_vec_flt, op, XMM_1, XMM_2, XMM_3)
+					emit_vmovdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, 0, XMM_0, true)
+					emit_vmovdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, vec_bytes, XMM_1, true)
+				} else {
+					emit_movdqu_load_sib(&cg.code, XMM_1, REG_RCX, REG_RSI, 2, 0)
+					emit_movdqu_load_sib(&cg.code, XMM_3, REG_RCX, REG_RSI, 2, vec_bytes)
+					emit_movaps_rr(&cg.code, XMM_0, XMM_2)
+					emit_slice_vec_binop(cg, can_vec_flt, op, XMM_0, XMM_0, XMM_1)
+					emit_movaps_rr(&cg.code, XMM_1, XMM_2)
+					emit_slice_vec_binop(cg, can_vec_flt, op, XMM_1, XMM_1, XMM_3)
+					emit_movdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, 0, XMM_0)
+					emit_movdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, vec_bytes, XMM_1)
+				}
+			} else {
+				if cg.cpu_x86_64_v3 {
+					emit_slice_vec_binop(cg, can_vec_flt, op, XMM_0, XMM_2, XMM_3)
+					emit_vmovdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, 0, XMM_0, true)
+					emit_vmovdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, vec_bytes, XMM_0, true)
+				} else {
+					emit_movaps_rr(&cg.code, XMM_0, XMM_2)
+					emit_slice_vec_binop(cg, can_vec_flt, op, XMM_0, XMM_0, XMM_3)
+					emit_movdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, 0, XMM_0)
+					emit_movdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, vec_bytes, XMM_0)
+				}
+			}
+
+			emit_add_ri32(&cg.code, REG_RSI, step2)
+			emit_alu_rr(&cg.code, X64_ALU_CMP, REG_RSI, REG_RAX)
+			j_vec2_back := emit_jcc(&cg.code, CC_LE)
+			patch_rel32(&cg.code, j_vec2_back, vec2_top)
+
+			patch_rel32(&cg.code, j_skip_unroll2, cg.code.length)
+			emit_add_ri32(&cg.code, REG_RAX, step) // RAX = dst_len - step
+		} else {
+			emit_alu_ri32(&cg.code, X64_ALU_EXT_SUB, REG_RAX, step) // RAX = dst_len - step
+		}
+
+		// 1x vector loop (cleanup after 2x unroll, or main 4-wide loop for SSE2 i32 multiply).
+		emit_alu_rr(&cg.code, X64_ALU_CMP, REG_RSI, REG_RAX)
 		j_vec_done := emit_jcc(&cg.code, CC_G)
 
-		if a_is_slice {
-			emit_load_mem(&cg.code, REG_RDX, REG_RSP, 16, 8, false)
-			if cg.cpu_x86_64_v3 do emit_vmovdqu_load_sib(&cg.code, XMM_0, REG_RDX, REG_RSI, 2, 0, true)
-			else do emit_movdqu_load_sib(&cg.code, XMM_0, REG_RDX, REG_RSI, 2, 0)
-		} else {
-			if cg.cpu_x86_64_v3 do emit_vmovaps_rr(&cg.code, XMM_0, XMM_2, true)
-			else do emit_movaps_rr(&cg.code, XMM_0, XMM_2)
-		}
-		if b_is_slice {
-			emit_load_mem(&cg.code, REG_RDX, REG_RSP, 32, 8, false)
-			if cg.cpu_x86_64_v3 do emit_vmovdqu_load_sib(&cg.code, XMM_1, REG_RDX, REG_RSI, 2, 0, true)
-			else do emit_movdqu_load_sib(&cg.code, XMM_1, REG_RDX, REG_RSI, 2, 0)
-		} else {
-			if cg.cpu_x86_64_v3 do emit_vmovaps_rr(&cg.code, XMM_1, XMM_3, true)
-			else do emit_movaps_rr(&cg.code, XMM_1, XMM_3)
-		}
-
-		if can_vec_flt {
-			fop := X64_SSE_ADD
-			if op == .Minus do fop = X64_SSE_SUB
-			else if op == .Star do fop = X64_SSE_MUL
-			else if op == .Slash do fop = X64_SSE_DIV
-			if cg.cpu_x86_64_v3 do emit_vex_packed_ps_rrr(&cg.code, true, fop, XMM_0, XMM_0, XMM_1)
-			else do emit_sse_ps_rr(&cg.code, fop, XMM_0, XMM_1)
-		} else {
-			if cg.cpu_x86_64_v3 && op == .Star {
-				emit_vpmulld_rrr(&cg.code, true, XMM_0, XMM_0, XMM_1)
+		vec_top := cg.code.length
+		if sse2_imul {
+			if a_is_slice && b_is_slice {
+				emit_movdqu_load_sib(&cg.code, XMM_0, REG_RDX, REG_RSI, 2, 0)
+				emit_movdqu_load_sib(&cg.code, XMM_1, REG_RCX, REG_RSI, 2, 0)
+				emit_movdqa_rr(&cg.code, XMM_2, XMM_0)
+				emit_sse2_packed_rr(&cg.code, X64_SSE_PMULUDQ, XMM_0, XMM_1)
+				emit_sse2_shift_imm8(&cg.code, X64_SSE_PSHIFTQ, X64_SSE_SHIFT_SRLDQ, XMM_2, 4)
+				emit_sse2_shift_imm8(&cg.code, X64_SSE_PSHIFTQ, X64_SSE_SHIFT_SRLDQ, XMM_1, 4)
+				emit_sse2_packed_rr(&cg.code, X64_SSE_PMULUDQ, XMM_2, XMM_1)
+				emit_pshufd(&cg.code, XMM_0, XMM_0, X64_PSHUFD_EVEN_LANES)
+				emit_pshufd(&cg.code, XMM_2, XMM_2, X64_PSHUFD_EVEN_LANES)
+				emit_sse2_packed_rr(&cg.code, X64_SSE_PUNPCKLDQ, XMM_0, XMM_2)
+			} else if a_is_slice && !b_is_slice {
+				emit_movdqu_load_sib(&cg.code, XMM_0, REG_RDX, REG_RSI, 2, 0)
+				emit_movdqa_rr(&cg.code, XMM_2, XMM_0)
+				emit_sse2_packed_rr(&cg.code, X64_SSE_PMULUDQ, XMM_0, XMM_3)
+				emit_sse2_shift_imm8(&cg.code, X64_SSE_PSHIFTQ, X64_SSE_SHIFT_SRLDQ, XMM_2, 4)
+				emit_sse2_packed_rr(&cg.code, X64_SSE_PMULUDQ, XMM_2, XMM_3)
+				emit_pshufd(&cg.code, XMM_0, XMM_0, X64_PSHUFD_EVEN_LANES)
+				emit_pshufd(&cg.code, XMM_2, XMM_2, X64_PSHUFD_EVEN_LANES)
+				emit_sse2_packed_rr(&cg.code, X64_SSE_PUNPCKLDQ, XMM_0, XMM_2)
+			} else if !a_is_slice && b_is_slice {
+				emit_movdqu_load_sib(&cg.code, XMM_0, REG_RCX, REG_RSI, 2, 0)
+				emit_movdqa_rr(&cg.code, XMM_1, XMM_0)
+				emit_sse2_packed_rr(&cg.code, X64_SSE_PMULUDQ, XMM_0, XMM_2)
+				emit_sse2_shift_imm8(&cg.code, X64_SSE_PSHIFTQ, X64_SSE_SHIFT_SRLDQ, XMM_1, 4)
+				emit_sse2_packed_rr(&cg.code, X64_SSE_PMULUDQ, XMM_1, XMM_2)
+				emit_pshufd(&cg.code, XMM_0, XMM_0, X64_PSHUFD_EVEN_LANES)
+				emit_pshufd(&cg.code, XMM_1, XMM_1, X64_PSHUFD_EVEN_LANES)
+				emit_sse2_packed_rr(&cg.code, X64_SSE_PUNPCKLDQ, XMM_0, XMM_1)
 			} else {
-				iop := X64_SSE_PADDD
-				if op == .Minus do iop = X64_SSE_PSUBD
-				else if op == .Ampersand do iop = X64_SSE_PAND
-				else if op == .Pipe do iop = X64_SSE_POR
-				else if op == .Tilde do iop = X64_SSE_PXOR
-				if cg.cpu_x86_64_v3 do emit_vex_packed_int_rrr(&cg.code, true, iop, XMM_0, XMM_0, XMM_1)
-				else do emit_sse2_packed_rr(&cg.code, iop, XMM_0, XMM_1)
+				emit_movdqa_rr(&cg.code, XMM_0, XMM_2)
+				emit_sse2_packed_rr(&cg.code, X64_SSE_PMULUDQ, XMM_0, XMM_3)
+				emit_pshufd(&cg.code, XMM_0, XMM_0, PSHUFD_BROADCAST_LANE0)
 			}
+			emit_movdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, 0, XMM_0)
+		} else {
+			if a_is_slice && b_is_slice {
+				if cg.cpu_x86_64_v3 {
+					emit_vmovdqu_load_sib(&cg.code, XMM_0, REG_RDX, REG_RSI, 2, 0, true)
+					emit_vmovdqu_load_sib(&cg.code, XMM_1, REG_RCX, REG_RSI, 2, 0, true)
+				} else {
+					emit_movdqu_load_sib(&cg.code, XMM_0, REG_RDX, REG_RSI, 2, 0)
+					emit_movdqu_load_sib(&cg.code, XMM_1, REG_RCX, REG_RSI, 2, 0)
+				}
+				emit_slice_vec_binop(cg, can_vec_flt, op, XMM_0, XMM_0, XMM_1)
+			} else if a_is_slice && !b_is_slice {
+				if cg.cpu_x86_64_v3 do emit_vmovdqu_load_sib(&cg.code, XMM_0, REG_RDX, REG_RSI, 2, 0, true)
+				else do emit_movdqu_load_sib(&cg.code, XMM_0, REG_RDX, REG_RSI, 2, 0)
+				emit_slice_vec_binop(cg, can_vec_flt, op, XMM_0, XMM_0, XMM_3)
+			} else if !a_is_slice && b_is_slice {
+				if cg.cpu_x86_64_v3 {
+					emit_vmovdqu_load_sib(&cg.code, XMM_1, REG_RCX, REG_RSI, 2, 0, true)
+					emit_slice_vec_binop(cg, can_vec_flt, op, XMM_0, XMM_2, XMM_1)
+				} else {
+					emit_movdqu_load_sib(&cg.code, XMM_1, REG_RCX, REG_RSI, 2, 0)
+					emit_movaps_rr(&cg.code, XMM_0, XMM_2)
+					emit_slice_vec_binop(cg, can_vec_flt, op, XMM_0, XMM_0, XMM_1)
+				}
+			} else {
+				if cg.cpu_x86_64_v3 {
+					emit_slice_vec_binop(cg, can_vec_flt, op, XMM_0, XMM_2, XMM_3)
+				} else {
+					emit_movaps_rr(&cg.code, XMM_0, XMM_2)
+					emit_slice_vec_binop(cg, can_vec_flt, op, XMM_0, XMM_0, XMM_3)
+				}
+			}
+			if cg.cpu_x86_64_v3 do emit_vmovdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, 0, XMM_0, true)
+			else do emit_movdqu_store_sib(&cg.code, REG_RDI, REG_RSI, 2, 0, XMM_0)
 		}
-
-		emit_load_mem(&cg.code, REG_RDX, REG_RSP, 0, 8, false)
-		if cg.cpu_x86_64_v3 do emit_vmovdqu_store_sib(&cg.code, REG_RDX, REG_RSI, 2, 0, XMM_0, true)
-		else do emit_movdqu_store_sib(&cg.code, REG_RDX, REG_RSI, 2, 0, XMM_0)
 
 		emit_add_ri32(&cg.code, REG_RSI, step)
-		j_vec_back := emit_jmp(&cg.code)
+		emit_alu_rr(&cg.code, X64_ALU_CMP, REG_RSI, REG_RAX)
+		j_vec_back := emit_jcc(&cg.code, CC_LE)
 		patch_rel32(&cg.code, j_vec_back, vec_top)
 
 		patch_rel32(&cg.code, j_vec_done, cg.code.length)
