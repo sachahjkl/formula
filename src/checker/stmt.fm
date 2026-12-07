@@ -412,16 +412,22 @@ body_alloc_local_only :: proc(bc: ^Body_Checker, name: string, tid: Type_Id, is_
 }
 
 // Reports whether `node` has a direct memory address (mirrors codegen `is_lvalue`).
-checker_expr_is_lvalue :: proc(bc: ^Body_Checker, node: u32) -> bool {
-	p := bc.program
-	f := &p.files[bc.file_index]
+expr_is_lvalue :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
+	f := &p.files[file_index]
 	n := f.ast.nodes[node]
+	if n.kind == .Expr_Insert {
+		enc := f.node_symbols[node]
+		if enc == 0 do return false
+		gen_fi := File_Id(enc - 1)
+		gen_expr := p.files[gen_fi].ast.nodes[p.files[gen_fi].ast.root].a
+		return expr_is_lvalue(p, gen_fi, gen_expr)
+	}
 	if n.kind == .Expr_Context do return true
 	if n.kind == .Expr_Ident {
 		sym := f.node_symbols[node]
 		if sym >= LOCAL_SYMBOL_BASE do return true
 		if node_sym_is_using_field(sym) do return true
-		if sym > 0 && sym < CT_SYMBOL_BASE {
+		if sym > 0 && sym < CT_SYMBOL_BASE && sym < p.symbol_count {
 			s := p.symbols[sym]
 			return s.kind == .Global || (s.kind == .Const && s.const_is_array)
 		}
@@ -432,12 +438,13 @@ checker_expr_is_lvalue :: proc(bc: ^Body_Checker, node: u32) -> bool {
 		if n.a == parser.NO_NODE do return false
 		bt := type_unwrap_distinct(p, f.node_types[n.a])
 		bk := p.types[bt].kind
-		if bk == .Array || bk == .Simd do return checker_expr_is_lvalue(bc, n.a)
+		if bk == .Array || bk == .Simd do return expr_is_lvalue(p, file_index, n.a)
 		return true
 	}
 	if n.kind == .Expr_Type_Assert || n.kind == .Expr_Maybe_Unwrap {
 		if n.a == parser.NO_NODE do return false
-		return checker_expr_is_lvalue(bc, n.a) || p.types[type_unwrap_distinct(p, f.node_types[n.a])].kind == .Pointer
+		bk := p.types[type_unwrap_distinct(p, f.node_types[n.a])].kind
+		return expr_is_lvalue(p, file_index, n.a) || bk == .Pointer || bk == .Rel_Pointer
 	}
 	if n.kind == .Expr_Selector {
 		if n.a == parser.NO_NODE do return false
@@ -451,9 +458,25 @@ checker_expr_is_lvalue :: proc(bc: ^Body_Checker, node: u32) -> bool {
 		}
 		sym := f.node_symbols[node]
 		if sym < p.field_count && p.fields[sym].deref_count != 0 do return true
-		return checker_expr_is_lvalue(bc, n.a) || p.types[type_unwrap_distinct(p, f.node_types[n.a])].kind == .Pointer
+		bk := p.types[type_unwrap_distinct(p, f.node_types[n.a])].kind
+		return expr_is_lvalue(p, file_index, n.a) || bk == .Pointer || bk == .Rel_Pointer
 	}
 	return false
+}
+
+// Counts rvalue fixed-size array iterables in a `Stmt_For_Zip` iterable list.
+for_zip_rvalue_array_count :: proc(p: ^Program, file_index: File_Id, iter_head: u32) -> u32 {
+	f := &p.files[file_index]
+	count := u32(0)
+	icur := iter_head
+	for icur != parser.NO_NODE {
+		ut := type_unwrap_distinct(p, f.node_types[icur])
+		if p.types[ut].kind == .Array && !expr_is_lvalue(p, file_index, icur) {
+			count += 1
+		}
+		icur = f.ast.nodes[icur].next
+	}
+	return count
 }
 
 body_add_local :: proc(bc: ^Body_Checker, name: string, tid: Type_Id, is_param: bool, param_index: u32, is_ref: bool = false) -> u32 {
@@ -1517,7 +1540,8 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		idx_type := TYPE_INT
 		t_tid := type_unwrap_distinct(p, iter_t)
 		t := p.types[t_tid]
-		if t.kind == .Pointer && p.types[type_unwrap_distinct(p, t.element_type)].kind == .Array {
+		is_ptr_arr := t.kind == .Pointer && p.types[type_unwrap_distinct(p, t.element_type)].kind == .Array
+		if is_ptr_arr {
 			t_tid = type_unwrap_distinct(p, t.element_type)
 			t = p.types[t_tid]
 		}
@@ -1563,13 +1587,17 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		idx_name := "_"
 		if n.a != 0 do idx_name = node_tok_text(p, bc.file_index, n.a - 1)
 		ilid := body_add_local(bc, idx_name, idx_type, false, 0)
-		// Store val_lid in node_symbols[node]; idx_lid is always val_lid + 1!
-		// Enumerated arrays also allocate a 64-bit signed slot counter at val_lid + 2
-		// so narrow or unsigned enum backing types (e.g. enum u8) never wrap around.
-		if t.kind == .Array && t.index_enum != 0 {
-			_ = body_add_local(bc, "__for_slot", TYPE_INT, false, 0)
-		} else if t.kind == .Array && t.is_soa {
-			_ = body_add_local(bc, "__for_iter", type_pointer(p, t_tid, false), false, 0)
+		// Store val_lid in node_symbols[node]; idx_lid is always val_lid + 1.
+		// Array, slice, string, and rel_slice loops allocate `__for_iter` at val_lid + 2 so the
+		// iterable expression is evaluated once before the loop. Enum-indexed arrays and slices
+		// also allocate a 64-bit signed slot counter at val_lid + 3 so narrow or unsigned enum
+		// backing types (e.g. enum u8) never wrap around.
+		if t.kind == .Array {
+			iter_slot_type := type_pointer(p, t_tid, false) if (is_ptr_arr || expr_is_lvalue(p, bc.file_index, n.b)) else t_tid
+			_ = body_add_local(bc, "__for_iter", iter_slot_type, false, 0)
+			if t.index_enum != 0 {
+				_ = body_add_local(bc, "__for_slot", TYPE_INT, false, 0)
+			}
 		} else if t.kind == .Slice || t.kind == .String {
 			_ = body_add_local(bc, "__for_iter", iter_t, false, 0)
 			if t.kind == .Slice && t.index_enum != 0 {
@@ -1689,10 +1717,16 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			f.node_symbols[bind_nodes[iter_count]] = LOCAL_SYMBOL_BASE + ilid
 			f.node_types[bind_nodes[iter_count]] = zip_idx_type
 		}
-		// Hidden trip-count and base-pointer slots immediately follow `ilid`.
+		// Hidden trip-count, base-pointer, and rvalue-array slots immediately follow `ilid`.
 		_ = body_add_local(bc, "__zip_limit", TYPE_INT, false, 0)
 		for _ in u32(0) ..< iter_count {
 			_ = body_add_local(bc, "__zip_ptr", TYPE_RAWPTR, false, 0)
+		}
+		for i in u32(0) ..< iter_count {
+			ut := type_unwrap_distinct(p, f.node_types[iter_nodes[i]])
+			if p.types[ut].kind == .Array && !expr_is_lvalue(p, bc.file_index, iter_nodes[i]) {
+				_ = body_add_local(bc, "__zip_iter", ut, false, 0)
+			}
 		}
 		f.node_symbols[node] = LOCAL_SYMBOL_BASE + first_vlid
 		bc.loop_depth += 1
