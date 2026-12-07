@@ -128,7 +128,7 @@ inspect_struct :: proc(ctx: ^ui.Context, v: ^$T) -> (changed: bool) {
 - **Semantics:** Stores a signed `i16` or `i32` byte offset relative to the pointer's own storage address (`0` denotes `nil`). Dereferencing computes `rawptr(uintptr(&p) + uintptr(isize(p.offset)))`. Relative slices pair a relative base offset with a `u32`/`u16` length.
 - **Why:** Cuts pointer memory footprint in half for ASTs, BVHs, and UI trees, and enables zero-copy `mmap` loading of assets, caches, and Modus IPC buffers with zero pointer relocation.
 
-## Wave D: Next-generation layout and structured parallelism
+## Wave D: Next-generation layout and structured parallelism (implemented)
 
 ### 12. Typed-index slices (`[Distinct_Id][]T`)
 

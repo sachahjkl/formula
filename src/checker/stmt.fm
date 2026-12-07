@@ -216,6 +216,9 @@ Body_Checker :: struct {
 	saw_context_read:     bool,
 	has_hygienic_scopes:  bool,
 	in_modify_block:      bool,
+	in_pure_proc:         bool,
+	parallel_depth:       u32,
+	parallel_local_floor: u32,
 }
 
 body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File_Id, module_index: Module_Id, proc_symbol: u32 = 0, proc_type: Type_Id = TYPE_INVALID, frame_used: u32 = 0) {
@@ -243,6 +246,66 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.saw_context_read = false
 	bc.has_hygienic_scopes = false
 	bc.in_modify_block = false
+	bc.in_pure_proc = false
+	if proc_symbol != 0 && proc_symbol < program.symbol_count && program.symbols[proc_symbol].is_pure {
+		bc.in_pure_proc = true
+	} else if proc_type != TYPE_INVALID && u32(proc_type) < program.type_count && program.types[proc_type].is_pure {
+		bc.in_pure_proc = true
+	}
+	bc.parallel_depth = 0
+	bc.parallel_local_floor = 0
+}
+
+check_parallel_lhs_write :: proc(bc: ^Body_Checker, lhs_node: u32) {
+	if bc.parallel_depth == 0 || lhs_node == parser.NO_NODE do return
+	p := bc.program
+	f := &p.files[bc.file_index]
+	cur := lhs_node
+	for cur != parser.NO_NODE {
+		cn := f.ast.nodes[cur]
+		if cn.kind == .Expr_Selector && cn.a != parser.NO_NODE && f.node_types[cn.a] != TYPE_INVALID {
+			cur = cn.a
+			continue
+		}
+		if cn.kind == .Expr_Type_Assert && (cn.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0 && cn.a != parser.NO_NODE {
+			cur = cn.a
+			continue
+		}
+		break
+	}
+	if cur == parser.NO_NODE do return
+	cn := f.ast.nodes[cur]
+	if cn.kind == .Expr_Ident {
+		if node_tok_text(p, bc.file_index, cn.token) == "_" do return
+		sym := f.node_symbols[cur]
+		if sym >= LOCAL_SYMBOL_BASE {
+			lid := sym - LOCAL_SYMBOL_BASE
+			if lid < bc.parallel_local_floor || p.locals[lid].static_symbol != 0 {
+				program_error(p, bc.file_index, cn.token, "for #parallel cannot mutate outer variable")
+			}
+		} else if sym > 0 && sym < p.symbol_count && p.symbols[sym].kind == .Global {
+			program_error(p, bc.file_index, cn.token, "for #parallel cannot mutate outer variable")
+		}
+	} else if cn.kind == .Expr_Selector && cn.a != parser.NO_NODE && f.node_types[cn.a] == TYPE_INVALID {
+		sym := f.node_symbols[cur]
+		if sym > 0 && sym < p.symbol_count && p.symbols[sym].kind == .Global {
+			program_error(p, bc.file_index, cn.token, "for #parallel cannot mutate outer variable")
+		}
+	} else if cn.kind == .Expr_Index {
+		base := cn.a
+		for base != parser.NO_NODE && f.ast.nodes[base].kind == .Expr_Index {
+			base = f.ast.nodes[base].a
+		}
+		if base != parser.NO_NODE {
+			bn := f.ast.nodes[base]
+			if bn.kind == .Expr_Ident || (bn.kind == .Expr_Selector && bn.a != parser.NO_NODE && f.node_types[bn.a] == TYPE_INVALID) {
+				bsym := f.node_symbols[base]
+				if bsym > 0 && bsym < p.symbol_count && p.symbols[bsym].kind == .Global {
+					program_error(p, bc.file_index, cn.token, "for #parallel cannot mutate outer variable")
+				}
+			}
+		}
+	}
 }
 
 body_lookup_ct_for :: proc(bc: ^Body_Checker, name: string) -> (idx: u32, found: bool) {
@@ -1022,6 +1085,9 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		if lhs_count == 1 {
 			lhs_n := f.ast.nodes[n.a]
 			if lhs_n.kind == .Expr_Context {
+				if bc.in_pure_proc {
+					program_error(p, bc.file_index, lhs_n.token, "#pure procedure cannot access context")
+				}
 				// `context = value`: check value outside push, then push for rest of block.
 				p.has_context_use = true
 				rt := check_expr(bc, n.b, p.context_type)
@@ -1045,6 +1111,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				return
 			}
 			lt := check_expr(bc, n.a, TYPE_INVALID)
+			check_parallel_lhs_write(bc, n.a)
 			lhs_n = f.ast.nodes[n.a]
 			if lhs_n.kind == .Expr_Ident && f.node_symbols[n.a] >= LOCAL_SYMBOL_BASE && bc.proc_symbol != 0 {
 				wlid := f.node_symbols[n.a] - LOCAL_SYMBOL_BASE
@@ -1090,6 +1157,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			rhs_cur := n.b
 			for lhs_cur != parser.NO_NODE && rhs_cur != parser.NO_NODE {
 				lt := check_expr(bc, lhs_cur, TYPE_INVALID)
+				check_parallel_lhs_write(bc, lhs_cur)
 				rt := check_expr(bc, rhs_cur, lt)
 				if !bc.hit_polymorphic_call && lt != TYPE_INVALID && rt != TYPE_INVALID && !types_assignable(p, lt, rt) {
 					program_error(p, bc.file_index, n.token, "assigned value type does not match target type")
@@ -1123,6 +1191,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			cur = n.a
 			for cur != parser.NO_NODE {
 				_ = check_expr(bc, cur, p.fields[rt.first_field + idx].type_id)
+				check_parallel_lhs_write(bc, cur)
 				idx += 1
 				cur = f.ast.nodes[cur].next
 			}
@@ -1300,6 +1369,13 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		iter_type := TYPE_INT
 		if st != TYPE_INVALID && st != TYPE_UNTYPED_INT do iter_type = st
 		else if et != TYPE_INVALID && et != TYPE_UNTYPED_INT do iter_type = et
+		is_parallel := (n.flags & parser.NODE_FLAG_PARALLEL) != 0
+		prev_par_depth := bc.parallel_depth
+		prev_par_floor := bc.parallel_local_floor
+		if is_parallel {
+			bc.parallel_local_floor = p.local_count
+			bc.parallel_depth += 1
+		}
 		idx_name := node_tok_text(p, bc.file_index, n.token)
 		lid := body_add_local(bc, idx_name, iter_type, false, 0)
 		f.node_symbols[node] = LOCAL_SYMBOL_BASE + lid
@@ -1310,6 +1386,10 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		}
 		check_stmt(bc, n.c)
 		bc.loop_depth -= 1
+		if is_parallel {
+			bc.parallel_depth = prev_par_depth
+			bc.parallel_local_floor = prev_par_floor
+		}
 		body_pop_scope(bc)
 	} else if n.kind == .Stmt_For_In {
 		body_push_scope(bc)
@@ -1320,13 +1400,15 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		}
 		elem_type := TYPE_INVALID
 		idx_type := TYPE_INT
-		t := p.types[type_unwrap_distinct(p, iter_t)]
+		t_tid := type_unwrap_distinct(p, iter_t)
+		t := p.types[t_tid]
 		if t.kind == .Pointer && p.types[type_unwrap_distinct(p, t.element_type)].kind == .Array {
-			t = p.types[type_unwrap_distinct(p, t.element_type)]
+			t_tid = type_unwrap_distinct(p, t.element_type)
+			t = p.types[t_tid]
 		}
 		if t.kind == .Slice || t.kind == .Rel_Slice || t.kind == .Array {
 			elem_type = t.element_type
-			if t.kind == .Array && t.index_enum != 0 do idx_type = t.index_enum
+			if (t.kind == .Array || t.kind == .Slice) && t.index_enum != 0 do idx_type = t.index_enum
 		} else if t.kind == .String {
 			elem_type = TYPE_RUNE
 		} else if t.kind == .Bit_Set {
@@ -1349,9 +1431,20 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			body_pop_scope(bc)
 			return
 		}
+		is_parallel := (n.flags & parser.NODE_FLAG_PARALLEL) != 0
+		prev_par_depth := bc.parallel_depth
+		prev_par_floor := bc.parallel_local_floor
+		if is_parallel {
+			bc.parallel_local_floor = p.local_count
+			bc.parallel_depth += 1
+		}
 		by_ref := (n.flags & parser.NODE_FLAG_BY_REF) != 0
 		val_name := node_tok_text(p, bc.file_index, n.token)
 		vlid := body_add_local(bc, val_name, elem_type, false, 0, by_ref)
+		if t.is_soa && by_ref {
+			p.locals[vlid].is_soa_ref = true
+			p.locals[vlid].soa_iter_type = t_tid
+		}
 		idx_name := "_"
 		if n.a != 0 do idx_name = node_tok_text(p, bc.file_index, n.a - 1)
 		ilid := body_add_local(bc, idx_name, idx_type, false, 0)
@@ -1360,8 +1453,13 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		// so narrow or unsigned enum backing types (e.g. enum u8) never wrap around.
 		if t.kind == .Array && t.index_enum != 0 {
 			_ = body_add_local(bc, "__for_slot", TYPE_INT, false, 0)
+		} else if t.kind == .Array && t.is_soa {
+			_ = body_add_local(bc, "__for_iter", type_pointer(p, t_tid, false), false, 0)
 		} else if t.kind == .Slice || t.kind == .String {
 			_ = body_add_local(bc, "__for_iter", iter_t, false, 0)
+			if t.kind == .Slice && t.index_enum != 0 {
+				_ = body_add_local(bc, "__for_slot", TYPE_INT, false, 0)
+			}
 		} else if t.kind == .Rel_Slice {
 			_ = body_add_local(bc, "__for_iter", type_slice(p, t.element_type), false, 0)
 		}
@@ -1369,8 +1467,15 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		f.node_symbols[node] = LOCAL_SYMBOL_BASE + vlid
 		f.node_types[node] = elem_type
 		bc.loop_depth += 1
+		if (n.flags & parser.NODE_FLAG_SIMD_FOR) != 0 && stmt_contains_simd_forbidden(p, bc.file_index, n.c) {
+			program_error(p, bc.file_index, n.token, "for #simd refuses branches")
+		}
 		check_stmt(bc, n.c)
 		bc.loop_depth -= 1
+		if is_parallel {
+			bc.parallel_depth = prev_par_depth
+			bc.parallel_local_floor = prev_par_floor
+		}
 		body_pop_scope(bc)
 	} else if n.kind == .Stmt_For_Zip {
 		body_push_scope(bc)
@@ -1411,6 +1516,8 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			return
 		}
 		elem_types: [ZIP_MAX_ITERABLES]Type_Id
+		shared_key_tid := TYPE_INVALID
+		keys_consistent := true
 		all_ok := true
 		for i in u32(0) ..< iter_count {
 			it_t := check_expr(bc, iter_nodes[i], TYPE_INVALID)
@@ -1429,10 +1536,23 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				continue
 			}
 			elem_types[i] = ti.element_type
+			if ti.kind == .Slice && ti.index_enum != 0 {
+				if i == 0 do shared_key_tid = ti.index_enum
+				else if shared_key_tid != ti.index_enum do keys_consistent = false
+			} else {
+				keys_consistent = false
+			}
 		}
 		if !all_ok {
 			body_pop_scope(bc)
 			return
+		}
+		is_parallel := (n.flags & parser.NODE_FLAG_PARALLEL) != 0
+		prev_par_depth := bc.parallel_depth
+		prev_par_floor := bc.parallel_local_floor
+		if is_parallel {
+			bc.parallel_local_floor = p.local_count
+			bc.parallel_depth += 1
 		}
 		first_vlid := u32(0)
 		for i in u32(0) ..< iter_count {
@@ -1444,14 +1564,15 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			f.node_types[bind_nodes[i]] = elem_types[i]
 			if i == 0 do first_vlid = vlid
 		}
+		zip_idx_type := shared_key_tid if (keys_consistent && shared_key_tid != TYPE_INVALID) else TYPE_INT
 		idx_name := "_"
 		if has_trailing_idx {
 			idx_name = node_tok_text(p, bc.file_index, f.ast.nodes[bind_nodes[iter_count]].token)
 		}
-		ilid := body_add_local(bc, idx_name, TYPE_INT, false, 0)
+		ilid := body_add_local(bc, idx_name, zip_idx_type, false, 0)
 		if has_trailing_idx {
 			f.node_symbols[bind_nodes[iter_count]] = LOCAL_SYMBOL_BASE + ilid
-			f.node_types[bind_nodes[iter_count]] = TYPE_INT
+			f.node_types[bind_nodes[iter_count]] = zip_idx_type
 		}
 		// Hidden trip-count and base-pointer slots immediately follow `ilid`.
 		_ = body_add_local(bc, "__zip_limit", TYPE_INT, false, 0)
@@ -1462,6 +1583,10 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		bc.loop_depth += 1
 		check_stmt(bc, n.c)
 		bc.loop_depth -= 1
+		if is_parallel {
+			bc.parallel_depth = prev_par_depth
+			bc.parallel_local_floor = prev_par_floor
+		}
 		body_pop_scope(bc)
 	} else if n.kind == .Stmt_Switch {
 		bc.loop_depth += 1
@@ -1663,6 +1788,9 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		if n.c != parser.NO_NODE do body_pop_scope(bc)
 		bc.loop_depth -= 1
 	} else if n.kind == .Stmt_Push_Context {
+		if bc.in_pure_proc {
+			program_error(p, bc.file_index, n.token, "#pure procedure cannot access context")
+		}
 		p.has_context_use = true
 		if (n.flags & parser.NODE_FLAG_KEYED_INIT) != 0 {
 			// Empty `push_context() { ... }` pushes a fresh default context and is valid in `"contextless"` procs;
@@ -1941,6 +2069,9 @@ check_context_closure :: proc(p: ^Program) {
 		sym := p.symbols[sid]
 		if sym.kind == .Proc && !abi_has_context(p, sym.abi_id) && sym.uses_context {
 			program_error(p, sym.context_use_file, sym.context_use_tok, "a procedure of the form \"c\", \"win64\" or \"contextless\" has no context here")
+		}
+		if sym.kind == .Proc && sym.is_pure && sym.uses_context {
+			program_error(p, sym.context_use_file, sym.context_use_tok, "#pure procedure cannot access context")
 		}
 	}
 }

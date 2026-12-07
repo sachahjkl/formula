@@ -156,6 +156,7 @@ lower_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 		if sym >= checker.LOCAL_SYMBOL_BASE {
 			lid := sym - checker.LOCAL_SYMBOL_BASE
 			if lid < lower.first_local || lid >= lower.first_local + lower.local_count do return lower_fail(lower)
+			if p.locals[lid].is_soa_ref do return lower_fail(lower)
 			rel := lid - lower.first_local
 			if !lower.local_is_slot[rel] do return lower_fail(lower)
 			return lower_local_addr(lower, rel)
@@ -207,6 +208,66 @@ lower_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 			return lower_fail(lower)
 		}
 		if n.a == parser.NO_NODE do return lower_fail(lower)
+		// Struct field access on `for &p in soa_table` proxy (`p.field`).
+		if lower.soa_ref_count > 0 && f.ast.nodes[n.a].kind == .Expr_Ident && f.node_symbols[n.a] >= checker.LOCAL_SYMBOL_BASE {
+			vrel := (f.node_symbols[n.a] - checker.LOCAL_SYMBOL_BASE) - lower.first_local
+			for si := int(lower.soa_ref_count) - 1; si >= 0; si -= 1 {
+				sr := &lower.soa_refs[si]
+				if sr.vrel == vrel {
+					st := &p.types[sr.elem_tid]
+					fname := checker.node_tok_text(p, lower.file_index, n.token)
+					for fi in u32(0) ..< sr.field_count {
+						sf := &p.fields[st.first_field + fi]
+						if sf.name == fname {
+							fsz := i64(p.types[checker.type_unwrap_distinct(p, sf.type_id)].size)
+							off := sr.iv_val
+							if fsz != 1 {
+								sc := ir_constant_new(lower.function, .Integer_64, fsz)
+								off = lower_binary(lower, .Multiply, .Integer_64, sr.iv_val, sc)
+							}
+							return lower_binary(lower, .Add, .Integer_64, sr.col_ptrs[fi], off)
+						}
+					}
+					return lower_fail(lower)
+				}
+			}
+		}
+		// Struct field access on `#soa` / `#aosoa` indexed element (`tile[i].field`).
+		if f.ast.nodes[n.a].kind == .Expr_Index {
+			idx_n := f.ast.nodes[n.a]
+			raw_bt := checker.type_unwrap_distinct(p, f.node_types[idx_n.a])
+			is_ptr_soa := p.types[raw_bt].kind == .Pointer && !p.types[raw_bt].is_multi
+			soa_tid := checker.type_unwrap_distinct(p, p.types[raw_bt].element_type) if is_ptr_soa else raw_bt
+			soa_t := &p.types[soa_tid]
+			if soa_t.is_soa {
+				st := &p.types[soa_t.element_type]
+				fname := checker.node_tok_text(p, lower.file_index, n.token)
+				for fi in u32(0) ..< st.field_count {
+					sf := &p.fields[st.first_field + fi]
+					if sf.name == fname {
+						base_ptr := lower_expr_scalar(lower, idx_n.a) if is_ptr_soa else lower_address(lower, idx_n.a)
+						if lower.failed do return NO_VALUE
+						col_ptr := NO_VALUE
+						if soa_t.kind == .Array {
+							col_ptr = lower_add_offset(lower, base_ptr, i64(p.fields[soa_t.first_field + fi].offset))
+						} else {
+							col_ptr = lower_load(lower, base_ptr, .Integer_64, i64(fi * 8))
+						}
+						idx_val := lower_expr_scalar(lower, idx_n.b)
+						idx_64 := lower_convert(lower, idx_val, f.node_types[idx_n.b], checker.TYPE_INT)
+						if lower.failed do return NO_VALUE
+						fsz := i64(p.types[checker.type_unwrap_distinct(p, sf.type_id)].size)
+						off := idx_64
+						if fsz != 1 {
+							sc := ir_constant_new(lower.function, .Integer_64, fsz)
+							off = lower_binary(lower, .Multiply, .Integer_64, idx_64, sc)
+						}
+						return lower_binary(lower, .Add, .Integer_64, col_ptr, off)
+					}
+				}
+				return lower_fail(lower)
+			}
+		}
 		base_tid := checker.type_unwrap_distinct(p, f.node_types[n.a])
 		base_info := &p.types[base_tid]
 		base_addr := NO_VALUE
@@ -214,12 +275,26 @@ lower_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 		if base_info.kind == .Pointer || base_info.kind == .Rel_Pointer {
 			base_addr = lower_expr_scalar(lower, n.a)
 			struct_tid = checker.type_unwrap_distinct(p, base_info.element_type)
-		} else if base_info.kind == .Struct {
+			base_info = &p.types[struct_tid]
+		} else if base_info.kind == .Struct || base_info.is_soa {
 			base_addr = lower_address(lower, n.a)
 		} else {
 			return lower_fail(lower)
 		}
 		if lower.failed do return NO_VALUE
+		if base_info.is_soa {
+			st := &p.types[base_info.element_type]
+			field_name := checker.node_tok_text(p, lower.file_index, n.token)
+			for fi in u32(0) ..< st.field_count {
+				if p.fields[st.first_field + fi].name == field_name {
+					if base_info.kind == .Array {
+						return lower_add_offset(lower, base_addr, i64(p.fields[base_info.first_field + fi].offset))
+					}
+					return lower_add_offset(lower, base_addr, i64(fi * 8))
+				}
+			}
+			return lower_fail(lower)
+		}
 		field_name := checker.node_tok_text(p, lower.file_index, n.token)
 		fid, found := checker.lookup_struct_field(p, struct_tid, field_name)
 		if !found do return lower_fail(lower)
@@ -1252,24 +1327,26 @@ lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id, target_t
 		}
 	}
 
-	// `transmute([]u8)str` / `transmute(string)slice` (identical 16-byte `(ptr, len)` layout).
-	if n.kind == .Expr_Transmute {
+	// `cast([Key][]T)slice` / `transmute([]u8)str` / `transmute(string)slice` (identical 16-byte `(ptr, len)` layout).
+	if n.kind == .Expr_Cast || n.kind == .Expr_Transmute {
 		src_tid := checker.type_unwrap_distinct(p, f.node_types[n.b])
 		src_info := &p.types[src_tid]
-		if (tinfo.kind == .Slice && src_info.kind == .String && p.types[checker.type_unwrap_distinct(p, tinfo.element_type)].size == 1) ||
+		if (tinfo.kind == .Slice && !tinfo.is_soa && src_info.kind == .Slice && !src_info.is_soa && tinfo.element_type == src_info.element_type) ||
+		   (tinfo.kind == .Slice && src_info.kind == .String && p.types[checker.type_unwrap_distinct(p, tinfo.element_type)].size == 1) ||
 		   (tinfo.kind == .String && src_info.kind == .Slice && p.types[checker.type_unwrap_distinct(p, src_info.element_type)].size == 1) {
 			lower_expr_into(lower, n.b, dst_addr, src_tid)
 			return
 		}
 	}
 
-	// Type conversion call `string(slice_u8)` / `[]u8(str)` (identical 16-byte `(ptr, len)` layout).
+	// Type conversion call `string(slice_u8)` / `[]u8(str)` / `([Key][]T)(slice)` (identical 16-byte `(ptr, len)` layout).
 	if n.kind == .Expr_Call {
 		csym := f.node_symbols[node]
 		if checker.node_sym_is_type(csym) && n.b != parser.NO_NODE && f.ast.nodes[n.b].next == parser.NO_NODE {
 			src_tid := checker.type_unwrap_distinct(p, f.node_types[n.b])
 			src_info := &p.types[src_tid]
-			if (tinfo.kind == .String && src_info.kind == .Slice && p.types[checker.type_unwrap_distinct(p, src_info.element_type)].size == 1) ||
+			if (tinfo.kind == .Slice && !tinfo.is_soa && src_info.kind == .Slice && !src_info.is_soa && tinfo.element_type == src_info.element_type) ||
+			   (tinfo.kind == .String && src_info.kind == .Slice && p.types[checker.type_unwrap_distinct(p, src_info.element_type)].size == 1) ||
 			   (tinfo.kind == .Slice && src_info.kind == .String && p.types[checker.type_unwrap_distinct(p, tinfo.element_type)].size == 1) {
 				lower_expr_into(lower, n.b, dst_addr, src_tid)
 				return
@@ -1967,6 +2044,19 @@ lower_direct_call_into :: proc(lower: ^Lowerer, node: u32, callee_sym: u32, dst_
 	lower.function.operand_c[call_v] = list_at
 	if cs.is_cold {
 		lower.function.flags[call_v] |= FLAG_CALL_COLD
+	}
+	if cs.is_pure && sret_dst == NO_VALUE {
+		all_value_params := true
+		for pi in u32(0) ..< cpt.field_count {
+			pk := p.types[checker.type_unwrap_distinct(p, p.fields[cpt.first_field + pi].type_id)].kind
+			if pk != .Int && pk != .Float && pk != .Bool && pk != .Enum && pk != .Bit_Set && pk != .Bit_Field {
+				all_value_params = false
+				break
+			}
+		}
+		if all_value_params {
+			lower.function.flags[call_v] |= FLAG_CALL_PURE
+		}
 	}
 	return call_v
 }

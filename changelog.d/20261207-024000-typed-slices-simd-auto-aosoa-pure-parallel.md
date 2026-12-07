@@ -1,0 +1,3 @@
+type: Added
+
+**Typed-index slices, `#simd[auto]`, `#aosoa[N]T` + `@(hot)`/`@(cold)` field grouping, and `#pure` + `for #parallel`**: Formula now supports `[Distinct_Id][]T` typed-key slices, target-width `#simd[auto]T` (128-bit SSE2 on baseline, 256-bit AVX2 on `--cpu=x86-64-v3`) and `for #simd` over `#soa` tables, `#aosoa[N]T` cache-line-aligned tiles with `@(hot)`/`@(cold)` struct field layout, and statically verified `#pure` procedures and `for #parallel` loops across debug, `--release`, `--cpu=x86-64-v3`, and `#run`. Also fixed untyped `Ct_Value` `.rodata` serialization in debug AST codegen.

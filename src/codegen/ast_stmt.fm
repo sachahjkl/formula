@@ -1111,6 +1111,39 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 			reset_statement_stack(cg)
 			return
 		}
+		if lhs_node.kind == .Expr_Ident && tk == .Assign && f.node_symbols[n.a] >= checker.LOCAL_SYMBOL_BASE {
+			vlid := f.node_symbols[n.a] - checker.LOCAL_SYMBOL_BASE
+			if p.locals[vlid].is_soa_ref {
+				soa_t := p.types[p.locals[vlid].soa_iter_type]
+				st := p.types[soa_t.element_type]
+				ilid := vlid + 1
+				iter_loc := p.locals[vlid + 2]
+				tmp_sz := u32(memory.align_forward(int(st.size), 16))
+				if tmp_sz < 16 do tmp_sz = 16
+				cg_sub_rsp(cg, tmp_sz)
+				emit_mov_rr(&cg.code, REG_RDI, REG_RSP)
+				emit_expr_to_type(cg, n.b, REG_RDI, soa_t.element_type)
+				for fi in u32(0) ..< st.field_count {
+					sf := p.fields[st.first_field + fi]
+					fsz := p.types[sf.type_id].size
+					if soa_t.kind == .Array {
+						emit_load_mem(&cg.code, REG_RDI, REG_RBP, iter_loc.stack_offset, 8, false)
+						col_off := p.fields[soa_t.first_field + fi].offset
+						if col_off != 0 do emit_add_ri32(&cg.code, REG_RDI, i32(col_off))
+					} else {
+						emit_load_mem(&cg.code, REG_RDI, REG_RBP, iter_loc.stack_offset + i32(fi * 8), 8, false)
+					}
+					emit_load_local(cg, REG_RAX, ilid)
+					emit_scale_reg(cg, REG_RAX, fsz)
+					emit_alu_rr(&cg.code, X64_ALU_ADD, REG_RDI, REG_RAX)
+					emit_lea_mem(&cg.code, REG_RSI, REG_RSP, i32(sf.offset))
+					emit_copy_bytes_const(&cg.code, fsz)
+				}
+				gvn_invalidate_mem(cg)
+				reset_statement_stack(cg)
+				return
+			}
+		}
 		if lhs_node.kind == .Expr_Index && tk == .Assign {
 			raw_bt := checker.type_unwrap_distinct(p, f.node_types[lhs_node.a])
 			is_ptr_soa := p.types[raw_bt].kind == .Pointer && !p.types[raw_bt].is_multi
@@ -2361,19 +2394,23 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 		is_ptr_arr := it.kind == .Pointer && p.types[ptr_el_t].kind == .Array
 		arr_t := p.types[ptr_el_t] if is_ptr_arr else it
 		has_enum_key := (it.kind == .Array || is_ptr_arr) && arr_t.index_enum != 0
+		has_typed_slice_key := it.kind == .Slice && it.index_enum != 0
 
 		// Initialize index = 0 for non-bit_set, non-enum-array loops.
 		if it.kind != .Bit_Set && !has_enum_key {
-			if ireg != REG_NONE {
-				emit_mov_ri64(&cg.code, ireg, 0)
+			init_lid := (ilid + 2) if has_typed_slice_key else ilid
+			init_reg := local_reg(cg, init_lid)
+			if init_reg != REG_NONE {
+				emit_mov_ri64(&cg.code, init_reg, 0)
 			} else {
 				emit_mov_ri64(&cg.code, REG_RAX, 0)
-				emit_store_local(cg, ilid, REG_RAX)
+				emit_store_local(cg, init_lid, REG_RAX)
 			}
 		}
 		gvn_invalidate_local(cg, vlid)
 		gvn_invalidate_local(cg, ilid)
 		if has_enum_key do gvn_invalidate_local(cg, ilid + 1)
+		if has_typed_slice_key do gvn_invalidate_local(cg, ilid + 2)
 
 		loop_idx := cg.loop_depth
 		cg.loop_depth += 1
@@ -2399,10 +2436,11 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 			licm_mark_written(cg, &licm_info, vlid)
 			licm_mark_written(cg, &licm_info, ilid)
 			if has_enum_key do licm_mark_written(cg, &licm_info, ilid + 1)
+			if has_typed_slice_key do licm_mark_written(cg, &licm_info, ilid + 2)
 			licm_analyze_stmt(cg, &licm_info, n.c)
 
 			// Hoist slice header `{ptr, len}` ONCE into the preheader when iterable is loop-invariant.
-			if it.kind == .Slice && (n.flags & parser.NODE_FLAG_REVERSE) == 0 && cg.gvn_frame_base != 0 && cg.gvn_next_slot + 2 <= GVN_SPILL_SLOTS {
+			if it.kind == .Slice && !it.is_soa && !has_typed_slice_key && (n.flags & parser.NODE_FLAG_REVERSE) == 0 && cg.gvn_frame_base != 0 && cg.gvn_next_slot + 2 <= GVN_SPILL_SLOTS {
 				bn := f.ast.nodes[n.b]
 				can_hoist_iter := false
 				if bn.kind == .Expr_Ident && f.node_symbols[n.b] >= checker.LOCAL_SYMBOL_BASE {
@@ -2658,6 +2696,86 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 			for i in 0 ..< cg.loops[loop_idx].break_count {
 				patch_rel32(&cg.code, cg.loops[loop_idx].break_patches[i], end_pos)
 			}
+		} else if (it.kind == .Array || is_ptr_arr || it.kind == .Slice) && (arr_t.is_soa || it.is_soa) {
+			is_rev := (n.flags & parser.NODE_FLAG_REVERSE) != 0
+			soa_t := arr_t if (it.kind == .Array || is_ptr_arr) else it
+			st := p.types[soa_t.element_type]
+			iter_loc := p.locals[ilid + 1]
+			if soa_t.kind == .Slice {
+				emit_lea_mem(&cg.code, REG_RDI, REG_RBP, iter_loc.stack_offset)
+				emit_expr_into(cg, n.b, REG_RDI)
+			} else {
+				if is_ptr_arr do emit_expr_scalar(cg, n.b)
+				else do emit_addr(cg, n.b)
+				emit_store_mem(&cg.code, REG_RBP, iter_loc.stack_offset, REG_RAX, 8)
+			}
+			reset_statement_stack(cg)
+			if is_rev {
+				if soa_t.kind == .Array {
+					emit_mov_ri64(&cg.code, REG_RAX, u64(i64(soa_t.array_length) - 1))
+				} else {
+					emit_load_mem(&cg.code, REG_RAX, REG_RBP, iter_loc.stack_offset + i32(st.field_count * 8), 8, true)
+					emit_add_ri32(&cg.code, REG_RAX, -1)
+				}
+				emit_store_local(cg, ilid, REG_RAX)
+			}
+			cond_pos = cg.code.length
+			emit_load_local(cg, REG_RAX, ilid)
+			if is_rev {
+				emit_mov_ri64(&cg.code, REG_RCX, 0)
+			} else if soa_t.kind == .Array {
+				emit_mov_ri64(&cg.code, REG_RCX, u64(soa_t.array_length))
+			} else {
+				emit_load_mem(&cg.code, REG_RCX, REG_RBP, iter_loc.stack_offset + i32(st.field_count * 8), 8, true)
+			}
+			emit_alu_rr(&cg.code, X64_ALU_CMP, REG_RAX, REG_RCX)
+			j_exit := emit_jcc(&cg.code, CC_L if is_rev else CC_GE)
+
+			if !vloc.is_soa_ref {
+				for fi in u32(0) ..< st.field_count {
+					sf := p.fields[st.first_field + fi]
+					fsz := p.types[sf.type_id].size
+					if soa_t.kind == .Array {
+						emit_load_mem(&cg.code, REG_RSI, REG_RBP, iter_loc.stack_offset, 8, false)
+						col_off := p.fields[soa_t.first_field + fi].offset
+						if col_off != 0 do emit_add_ri32(&cg.code, REG_RSI, i32(col_off))
+					} else {
+						emit_load_mem(&cg.code, REG_RSI, REG_RBP, iter_loc.stack_offset + i32(fi * 8), 8, false)
+					}
+					emit_load_local(cg, REG_RAX, ilid)
+					emit_scale_reg(cg, REG_RAX, fsz)
+					emit_alu_rr(&cg.code, X64_ALU_ADD, REG_RSI, REG_RAX)
+					emit_lea_mem(&cg.code, REG_RDI, REG_RBP, vloc.stack_offset + i32(sf.offset))
+					emit_copy_bytes_const(&cg.code, fsz)
+				}
+			}
+			reset_statement_stack(cg)
+			cg.scope_depth = iter_depth
+			emit_stmt(cg, n.c)
+			emit_defers_down_to(cg, iter_depth, true)
+			cg.scope_depth -= 1
+
+			opt_bb_invalidate_all(cg)
+			gvn_invalidate_non_licm(cg)
+			buf_reset_peephole(&cg.code)
+			step_pos := cg.code.length
+			for i in 0 ..< cg.loops[loop_idx].continue_count {
+				patch_rel32(&cg.code, cg.loops[loop_idx].continue_patches[i], step_pos)
+			}
+			step_delta := i32(-1) if is_rev else i32(1)
+			emit_load_local(cg, REG_RAX, ilid)
+			emit_add_ri32(&cg.code, REG_RAX, step_delta)
+			emit_store_local(cg, ilid, REG_RAX)
+			j_back := emit_jmp(&cg.code)
+			patch_rel32(&cg.code, j_back, cond_pos)
+
+			opt_bb_invalidate_all(cg)
+			buf_reset_peephole(&cg.code)
+			end_pos := cg.code.length
+			patch_rel32(&cg.code, j_exit, end_pos)
+			for i in 0 ..< cg.loops[loop_idx].break_count {
+				patch_rel32(&cg.code, cg.loops[loop_idx].break_patches[i], end_pos)
+			}
 		} else if it.kind == .Array || is_ptr_arr {
 			is_rev := (n.flags & parser.NODE_FLAG_REVERSE) != 0
 			arr_low := arr_t.array_low if has_enum_key else i64(0)
@@ -2814,17 +2932,20 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 				// Evaluate the slice iterable once into `__for_iter` (`ilid + 1`) before the loop.
 				is_rev := (n.flags & parser.NODE_FLAG_REVERSE) != 0
 				iter_loc := p.locals[ilid + 1]
+				slot_lid := (ilid + 2) if has_typed_slice_key else ilid
+				slot_reg := local_reg(cg, slot_lid)
+				slot_loc := p.locals[slot_lid]
 				emit_lea_mem(&cg.code, REG_RDI, REG_RBP, iter_loc.stack_offset)
 				emit_expr_into(cg, n.b, REG_RDI)
 				reset_statement_stack(cg)
 				if is_rev {
 					emit_load_mem(&cg.code, REG_RAX, REG_RBP, iter_loc.stack_offset + 8, 8, true) // len
 					emit_add_ri32(&cg.code, REG_RAX, -1) // len - 1
-					emit_store_local(cg, ilid, REG_RAX)
+					emit_store_local(cg, slot_lid, REG_RAX)
 				}
 				cond_pos = cg.code.length
 				emit_load_mem(&cg.code, REG_RSI, REG_RBP, iter_loc.stack_offset, 8, false) // ptr
-				emit_load_local(cg, REG_RAX, ilid)
+				emit_load_local(cg, REG_RAX, slot_lid)
 				if is_rev {
 					emit_mov_ri64(&cg.code, REG_RCX, 0)
 					emit_alu_rr(&cg.code, X64_ALU_CMP, REG_RAX, REG_RCX)
@@ -2834,6 +2955,10 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 				}
 				j_exit := emit_jcc(&cg.code, CC_L if is_rev else CC_GE)
 
+				if has_typed_slice_key {
+					emit_store_local(cg, ilid, REG_RAX)
+					emit_load_local(cg, REG_RAX, slot_lid)
+				}
 				emit_scale_reg(cg, REG_RAX, elem_size)
 				emit_alu_rr(&cg.code, X64_ALU_ADD, REG_RSI, REG_RAX)
 				if vloc.is_ref {
@@ -2860,12 +2985,12 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 					patch_rel32(&cg.code, cg.loops[loop_idx].continue_patches[i], step_pos)
 				}
 				step_delta := i32(-1) if is_rev else i32(1)
-				if ireg != REG_NONE {
-					emit_add_ri32(&cg.code, ireg, step_delta)
+				if slot_reg != REG_NONE {
+					emit_add_ri32(&cg.code, slot_reg, step_delta)
 				} else {
-					emit_load_mem(&cg.code, REG_RAX, REG_RBP, iloc.stack_offset, 8, true)
+					emit_load_mem(&cg.code, REG_RAX, REG_RBP, slot_loc.stack_offset, 8, true)
 					emit_add_ri32(&cg.code, REG_RAX, step_delta)
-					emit_store_mem(&cg.code, REG_RBP, iloc.stack_offset, REG_RAX, 8)
+					emit_store_mem(&cg.code, REG_RBP, slot_loc.stack_offset, REG_RAX, 8)
 				}
 				j_back := emit_jmp(&cg.code)
 				patch_rel32(&cg.code, j_back, cond_pos)
@@ -2973,7 +3098,7 @@ emit_stmt :: proc(cg: ^Codegen, node: u32) {
 			emit_scale_reg(cg, REG_RAX, elem_size)
 			emit_alu_rr(&cg.code, X64_ALU_ADD, REG_RSI, REG_RAX)
 			if vloc.is_ref {
-				emit_store_mem(&cg.code, REG_RBP, vloc.stack_offset, REG_RSI, 8)
+				emit_store_mem(&cg.code, REG_RBP, local_stack_offset(cg, vlid), REG_RSI, 8)
 			} else if is_scalar_type(p, vloc.type_id) {
 				vxmm := local_xmm(cg, vlid)
 				vreg := local_reg(cg, vlid)
