@@ -11,7 +11,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 ## Later
 
 - **The native chain on Modus**: run the Formula compiler directly as a native Modus module built by the `chibicc` bootstrap chain; the Modus image it builds equals the image built on Linux ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)).
-- **The rest of the release mode and the debug objects**: preheaders for multi-entry loops, live-range splitting around loops, and the Modus debug object writer ([src/md/infrastructure/compiler_architecture.md](src/md/infrastructure/compiler_architecture.md)). Measures: identical code bytes with and without debug information.
+- **The rest of the release mode and the debug objects**: live-range splitting around loops and the Modus debug object writer ([src/md/infrastructure/compiler_architecture.md](src/md/infrastructure/compiler_architecture.md)); preheaders for multi-entry loops are implemented. Measures: identical code bytes with and without debug information.
 - **AVX-512 selection**: enable when a vector loop of Modus measures a gain over AVX2.
 
 ## Maybe

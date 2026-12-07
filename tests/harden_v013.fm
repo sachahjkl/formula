@@ -1,0 +1,507 @@
+#module test_harden_v013
+
+// v0.13 hardening and deterministic fuzzing suite:
+// 1. Multi-entry loop preheader optimization (LICM, BCE, unrolling; debug == --release == #run)
+// 2. Deterministic fuzzing of `std:compress/zstd` (200 malformed frames + 50 round-trips, 0 leaks)
+// 3. Deterministic fuzzing of `std:text/regex` (150 random patterns + pathological backtracking, 0 leaks)
+// 4. Deterministic fuzzing of `std:encoding/csv` (150 random byte streams with quotes/CR/LF/NUL, 0 leaks)
+// 5. Closure edge-case stress (structs/arrays/slices by value & ref, multi-entry loops, 3-level nesting,
+//    plain/dynamic proc coercions, nil checks; debug == --release == --release --no-simd == #run)
+
+#import "std:compress/zstd"
+#import "std:encoding/csv"
+#import "std:memory"
+#import "std:text/regex"
+
+// ============================================================================
+// Shared deterministic PRNG and leak-tracking allocator
+// ============================================================================
+
+Harden_Rng :: struct {
+	state: u64,
+}
+
+rng_make :: proc "contextless" (seed: u64) -> Harden_Rng {
+	return Harden_Rng{state = seed ~ 0x9E3779B97F4A7C15}
+}
+
+rng_next :: proc "contextless" (rng: ^Harden_Rng) -> u64 {
+	rng.state += 0x9E3779B97F4A7C15
+	z := rng.state
+	z = (z ~ (z >> 30)) * 0xBF58476D1CE4E5B9
+	z = (z ~ (z >> 27)) * 0x94D049BB133111EB
+	return z ~ (z >> 31)
+}
+
+rng_int :: proc "contextless" (rng: ^Harden_Rng, limit: int) -> int {
+	if limit <= 1 do return 0
+	return int(rng_next(rng) % u64(limit))
+}
+
+Tracking_Allocator :: struct {
+	arena: memory.Arena,
+	live:  int,
+}
+
+tracking_allocator_proc :: proc(
+	allocator_data: rawptr,
+	mode:           memory.Allocator_Mode,
+	size:           int,
+	alignment:      int,
+	old_memory:     rawptr,
+	old_size:       int,
+) -> (data: []u8, err: memory.Allocator_Error) {
+	tracker := (^Tracking_Allocator)(allocator_data)
+	inner := memory.arena_allocator(&tracker.arena)
+	callback := transmute(memory.Allocator_Proc)inner.procedure
+	switch mode {
+	case .Allocate, .Allocate_Non_Zeroed:
+		result, alloc_err := callback(inner.data, mode, size, alignment, old_memory, old_size)
+		if alloc_err == .None && size > 0 do tracker.live += 1
+		return result, alloc_err
+	case .Free:
+		if old_memory != nil && old_size > 0 do tracker.live -= 1
+		return callback(inner.data, mode, size, alignment, old_memory, old_size)
+	case .Resize, .Resize_Non_Zeroed:
+		result, resize_err := callback(inner.data, mode, size, alignment, old_memory, old_size)
+		if resize_err == .None {
+			if (old_memory == nil || old_size <= 0) && size > 0 do tracker.live += 1
+			if old_memory != nil && old_size > 0 && size == 0 do tracker.live -= 1
+		}
+		return result, resize_err
+	case .Free_All:
+		tracker.live = 0
+		return callback(inner.data, mode, size, alignment, old_memory, old_size)
+	case .Query_Features, .Query_Info:
+		return callback(inner.data, mode, size, alignment, old_memory, old_size)
+	}
+	return nil, .Mode_Not_Implemented
+}
+
+make_tracking_allocator :: proc(tracker: ^Tracking_Allocator) -> Allocator {
+	return Allocator{
+		procedure = transmute(rawptr)tracking_allocator_proc,
+		data      = rawptr(tracker),
+	}
+}
+
+g_harden_backing: [2097152]u8
+
+// ============================================================================
+// 1. Multi-Entry Loop Preheader Optimization
+// ============================================================================
+
+// Non-trivial if/else diamond directly entering a counted loop with
+// loop-invariant arithmetic and slice bounds checks.
+multi_entry_licm_bce :: proc(data: []i64, use_alt: bool, a: i64, b: i64) -> i64 {
+	acc: i64 = 0
+	scale: i64 = 0
+	if use_alt {
+		// Load from slice so if-conversion keeps both diamond arms as separate blocks.
+		first := data[0] if len(data) > 0 else i64(7)
+		acc = first + a * 3 + 11
+		scale = b + 5
+	} else {
+		last := data[len(data) - 1] if len(data) > 0 else i64(13)
+		acc = last + b * 2 + 17
+		scale = a + 9
+	}
+	for i in 0 ..< len(data) {
+		inv := (scale * 37 + a * 13) ~ (b + 19)
+		acc += data[i] + inv
+	}
+	return acc
+}
+
+// Non-trivial if/else diamond directly entering a fixed-trip loop (enables full unrolling).
+multi_entry_unroll :: proc(data: []i64, use_alt: bool, seed: i64) -> i64 {
+	acc: i64 = 0
+	if use_alt {
+		acc = (data[0] if len(data) > 0 else i64(1)) + seed * 5
+	} else {
+		acc = (data[1] if len(data) > 1 else i64(2)) + seed * 7
+	}
+	for i: i64 = 0; i < 8; i += 1 {
+		acc = (acc + seed * 11 + i * 3) ~ (seed + 29)
+	}
+	return acc
+}
+
+run_multi_entry_checks :: proc() -> i64 {
+	items := [8]i64{3, 1, 4, 1, 5, 9, 2, 6}
+	r1 := multi_entry_licm_bce(items[:], true, 17, 23)
+	r2 := multi_entry_licm_bce(items[:], false, 17, 23)
+	r3 := multi_entry_licm_bce(nil, true, 5, 11)
+	r4 := multi_entry_unroll(items[:], true, 42)
+	r5 := multi_entry_unroll(items[:], false, 42)
+	return r1 ~ (r2 * 3) ~ (r3 * 5) ~ (r4 * 7) ~ (r5 * 11)
+}
+
+CT_MULTI_ENTRY_RESULT :: #run run_multi_entry_checks()
+
+@(test)
+test_multi_entry_loop_preheaders :: proc() {
+	assert(run_multi_entry_checks() == CT_MULTI_ENTRY_RESULT)
+
+	items := [4]i64{10, 20, 30, 40}
+	// Verify exact values for both branches.
+	// use_alt=true: acc0 = 10 + 2*3 + 11 = 27, scale = 3 + 5 = 8, inv = (8*37 + 2*13) ~ (3+19) = 322 ~ 22 = 340
+	// acc = 27 + (10+20+30+40) + 4*340 = 27 + 100 + 1360 = 1487
+	assert(multi_entry_licm_bce(items[:], true, 2, 3) == 1487)
+	// use_alt=false: acc0 = 40 + 3*2 + 17 = 63, scale = 2 + 9 = 11, inv = (11*37 + 2*13) ~ (3+19) = 433 ~ 22 = 423
+	// acc = 63 + 100 + 4*423 = 1855
+	assert(multi_entry_licm_bce(items[:], false, 2, 3) == 1855)
+}
+
+// ============================================================================
+// 2. Deterministic Fuzzing of `std:compress/zstd`
+// ============================================================================
+
+@(test)
+test_fuzz_zstd_malformed_and_roundtrips :: proc() {
+	rng := rng_make(0x5A57_D001)
+	tracker := Tracking_Allocator{}
+	alloc := make_tracking_allocator(&tracker)
+
+	// Build a few valid seed frames to mutate/truncate/bit-flip.
+	seed_payload: [256]u8
+	for i in 0 ..< len(seed_payload) {
+		seed_payload[i] = u8((i * 13 + 7) & 0x7F)
+	}
+	seed_arena := memory.arena_make(g_harden_backing[1048576:])
+	seed_alloc := memory.arena_allocator(&seed_arena)
+	valid_frame, valid_err := zstd.compress(seed_payload[:], seed_alloc)
+	assert(valid_err == .None && len(valid_frame) > 8)
+
+	// 200 pseudo-random malformed / truncated / bit-flipped frames.
+	frame_buf: [512]u8
+	for iter in 0 ..< 200 {
+		tracker.arena = memory.arena_make(g_harden_backing[:1048576])
+		tracker.live = 0
+		mode := iter % 4
+		frame_len := 0
+		if mode == 0 {
+			// Truncated valid frame.
+			frame_len = rng_int(&rng, len(valid_frame))
+			for j in 0 ..< frame_len {
+				frame_buf[j] = valid_frame[j]
+			}
+		} else if mode == 1 {
+			// Bit-flipped valid frame.
+			frame_len = len(valid_frame)
+			for j in 0 ..< frame_len {
+				frame_buf[j] = valid_frame[j]
+			}
+			flips := 1 + rng_int(&rng, 6)
+			for _ in 0 ..< flips {
+				pos := rng_int(&rng, frame_len)
+				bit := u8(1) << u8(rng_int(&rng, 8))
+				frame_buf[pos] ~= bit
+			}
+		} else if mode == 2 {
+			// Valid zstd magic followed by random garbage.
+			frame_len = 4 + rng_int(&rng, 256)
+			frame_buf[0] = 0x28
+			frame_buf[1] = 0xB5
+			frame_buf[2] = 0x2F
+			frame_buf[3] = 0xFD
+			for j in 4 ..< frame_len {
+				frame_buf[j] = u8(rng_next(&rng) & 0xFF)
+			}
+		} else {
+			// Completely random bytes (including skippable magic sometimes).
+			frame_len = rng_int(&rng, 256)
+			for j in 0 ..< frame_len {
+				frame_buf[j] = u8(rng_next(&rng) & 0xFF)
+			}
+			if (iter & 7) == 7 && frame_len >= 4 {
+				frame_buf[0] = u8(0x50 + (iter & 0x0F))
+				frame_buf[1] = 0x2A
+				frame_buf[2] = 0x4D
+				frame_buf[3] = 0x18
+			}
+		}
+
+		dec, dec_err := zstd.decompress(frame_buf[:frame_len], alloc)
+		if dec_err == .None && len(dec) > 0 {
+			memory.free_slice(dec, alloc)
+		}
+		assert(tracker.live == 0)
+	}
+
+	// 50 random-length / random-entropy round-trips with 0 leaks.
+	payload_buf: [4096]u8
+	levels := [3]int{0, 1, 3}
+	for iter in 0 ..< 50 {
+		tracker.arena = memory.arena_make(g_harden_backing[:1048576])
+		tracker.live = 0
+
+		size := 0
+		if iter > 0 {
+			size = 1 + rng_int(&rng, 4095)
+		}
+		entropy := iter % 4
+		if entropy == 0 {
+			// Constant RLE byte.
+			b := u8(rng_next(&rng) & 0xFF)
+			for j in 0 ..< size {
+				payload_buf[j] = b
+			}
+		} else if entropy == 1 {
+			// Small alphabet / high repetition.
+			for j in 0 ..< size {
+				payload_buf[j] = u8('a' + rng_int(&rng, 4))
+			}
+		} else if entropy == 2 {
+			// Repeating chunks with occasional mutations.
+			chunk_len := 5 + rng_int(&rng, 27)
+			for j in 0 ..< size {
+				if j < chunk_len || (rng_next(&rng) & 15) == 0 {
+					payload_buf[j] = u8(32 + rng_int(&rng, 95))
+				} else {
+					payload_buf[j] = payload_buf[j - chunk_len]
+				}
+			}
+		} else {
+			// High entropy random bytes.
+			for j in 0 ..< size {
+				payload_buf[j] = u8(rng_next(&rng) & 0xFF)
+			}
+		}
+
+		level := levels[iter % len(levels)]
+		comp, comp_err := zstd.compress_level(payload_buf[:size], level, alloc)
+		assert(comp_err == .None)
+		dec, dec_err := zstd.decompress(comp, alloc)
+		assert(dec_err == .None)
+		assert(memory.bytes_equal(dec, payload_buf[:size]))
+		if len(comp) > 0 do memory.free_slice(comp, alloc)
+		if len(dec) > 0 do memory.free_slice(dec, alloc)
+		assert(tracker.live == 0)
+	}
+}
+
+// ============================================================================
+// 3. Deterministic Fuzzing of `std:text/regex`
+// ============================================================================
+
+@(test)
+test_fuzz_regex_patterns_and_backtracking :: proc() {
+	rng := rng_make(0x5245_4758)
+	tracker := Tracking_Allocator{}
+	alloc := make_tracking_allocator(&tracker)
+
+	alphabet := "abc0123.^*+?()|[]\\-$ \n\t"
+	pat_buf: [64]u8
+	inp_buf: [64]u8
+
+	// 150 pseudo-random malformed and valid patterns + inputs.
+	for iter in 0 ..< 150 {
+		tracker.arena = memory.arena_make(g_harden_backing[:524288])
+		tracker.live = 0
+
+		pat_len := rng_int(&rng, 32)
+		for j in 0 ..< pat_len {
+			pat_buf[j] = alphabet[rng_int(&rng, len(alphabet))]
+		}
+		inp_len := rng_int(&rng, 48)
+		for j in 0 ..< inp_len {
+			inp_buf[j] = alphabet[rng_int(&rng, 10)]
+		}
+
+		pattern := transmute(string)pat_buf[:pat_len]
+		input := transmute(string)inp_buf[:inp_len]
+
+		compiled, comp_err := regex.compile(pattern, alloc)
+		if comp_err == .None {
+			_ = regex.is_match(&compiled, input, alloc)
+			_ = regex.is_full_match(&compiled, input, alloc)
+			_ = regex.find(&compiled, input, alloc)
+			matches, find_err := regex.find_all(&compiled, input, alloc)
+			if find_err == .None && len(matches) > 0 {
+				memory.free_slice(matches, alloc)
+			}
+			replaced, rep_err := regex.replace_all(&compiled, input, "X", alloc)
+			if rep_err == .None && len(replaced) > 0 {
+				memory.free_slice(transmute([]u8)replaced, alloc)
+			}
+			regex.destroy(&compiled)
+		}
+		assert(tracker.live == 0)
+	}
+
+	// Pathological backtracking resistance (must run in linear time, zero leaks).
+	pathological := [3]string{"(a+)+b", "(a|aa)+b", "(a*)*b"}
+	evil_buf: [64]u8
+	for j in 0 ..< len(evil_buf) {
+		evil_buf[j] = 'a'
+	}
+	evil_input := transmute(string)evil_buf[:]
+	for p in pathological {
+		tracker.arena = memory.arena_make(g_harden_backing[:524288])
+		tracker.live = 0
+		compiled, err := regex.compile(p, alloc)
+		assert(err == .None)
+		assert(!regex.is_match(&compiled, evil_input, alloc))
+		assert(!regex.is_full_match(&compiled, evil_input, alloc))
+		regex.destroy(&compiled)
+		assert(tracker.live == 0)
+	}
+}
+
+// ============================================================================
+// 4. Deterministic Fuzzing of `std:encoding/csv`
+// ============================================================================
+
+@(test)
+test_fuzz_csv_streams :: proc() {
+	rng := rng_make(0x4353_5631)
+	tracker := Tracking_Allocator{}
+	alloc := make_tracking_allocator(&tracker)
+
+	chars := [12]u8{'a', 'b', '1', ',', ';', '\t', '"', '\r', '\n', ' ', 0, 'z'}
+	delims := [3]u8{',', ';', '\t'}
+	stream_buf: [256]u8
+
+	// 150 pseudo-random byte streams with quotes, CR, LF, delimiters, and NULs.
+	for iter in 0 ..< 150 {
+		tracker.arena = memory.arena_make(g_harden_backing[:524288])
+		tracker.live = 0
+
+		stream_len := rng_int(&rng, 200)
+		for j in 0 ..< stream_len {
+			stream_buf[j] = chars[rng_int(&rng, len(chars))]
+		}
+		source := transmute(string)stream_buf[:stream_len]
+		opts := csv.Options{
+			delimiter  = delims[iter % len(delims)],
+			has_header = (iter & 1) == 1,
+		}
+
+		// 1. Full table parse.
+		table, parse_err := csv.parse(source, opts, alloc)
+		if parse_err == .None {
+			csv.destroy_table(&table, alloc)
+		}
+		assert(tracker.live == 0)
+
+		// 2. Streaming row-by-row reader.
+		reader := csv.reader_init(source, opts.delimiter)
+		for _ in 0 ..< 512 {
+			row, has_row, row_err := csv.reader_next_row(&reader, alloc)
+			if row_err != .None || !has_row do break
+			csv.destroy_row(&row, alloc)
+		}
+		assert(tracker.live == 0)
+	}
+}
+
+// ============================================================================
+// 5. Closure Edge-Case Stress
+// ============================================================================
+
+Int_Op :: proc[..](int) -> int
+
+Stress_Box :: struct {
+	a: int,
+	b: int,
+	c: int,
+}
+
+plain_add_ten :: proc(x: int) -> int {
+	return x + 10
+}
+
+plain_mul_three :: proc(x: int) -> int {
+	return x * 3
+}
+
+apply_op :: proc(x: int, op: Int_Op) -> int {
+	return op(x)
+}
+
+run_closure_stress :: proc(flag: bool) -> int {
+	total := 0
+
+	// A. Struct, fixed array, and slice captured by value and by reference.
+	box := Stress_Box{a = 2, b = 5, c = 7}
+	arr := [4]int{1, 2, 3, 4}
+	sl := arr[:]
+
+	by_val := proc[box, arr, sl](x: int) -> int {
+		return box.a + box.b * x + box.c + arr[2] + sl[3]
+	}
+	box.a = 100
+	arr[2] = 999
+	// by_val saw box.a=2, box.b=5, box.c=7, arr[2]=3, sl[3]=4 (sl still points to arr, arr[3] unchanged=4)
+	total += by_val(3) // 2 + 15 + 7 + 3 + 4 = 31
+
+	by_ref := proc[&box, &arr, &sl](delta: int) {
+		box.b += delta
+		arr[0] += delta
+		sl[1] += delta
+	}
+	by_ref(4)
+	total += box.b + arr[0] + arr[1] // 9 + 5 + 6 = 20
+
+	// B. Closures inside a multi-entry loop (if/else diamond -> loop).
+	base := 0
+	if flag {
+		base = box.a + 3
+	} else {
+		base = box.b + 7
+	}
+	for i in 0 ..< 6 {
+		step := base + i
+		total += apply_op(i, proc[step, &total](v: int) -> int {
+			total += 1
+			return step + v * 2
+		})
+	}
+
+	// C. Nested 3-level closures.
+	acc := 1
+	k1 := 2
+	l1 := proc[k1, &acc](x: int) -> int {
+		k2 := k1 + x
+		l2 := proc[k2, &acc](y: int) -> int {
+			k3 := k2 * y
+			l3 := proc[k3, &acc](z: int) -> int {
+				acc += k3 + z
+				return acc
+			}
+			return l3(3) + l3(5)
+		}
+		return l2(4)
+	}
+	total += l1(5)
+
+	// D. Plain proc & dynamic proc variable coercions + nil checks.
+	cb: Int_Op = nil
+	assert(cb == nil)
+	assert(!(cb != nil))
+	cb = plain_add_ten
+	assert(cb != nil)
+	total += cb(7) // 17
+
+	dyn_fn: proc(int) -> int = plain_add_ten if flag else plain_mul_three
+	cb = dyn_fn
+	assert(cb != nil)
+	total += cb(6)
+
+	dyn_fn = nil
+	cb = dyn_fn
+	assert(cb == nil)
+
+	return total
+}
+
+CT_CLOSURE_STRESS_T :: #run run_closure_stress(true)
+CT_CLOSURE_STRESS_F :: #run run_closure_stress(false)
+
+@(test)
+test_closure_edge_case_stress :: proc() {
+	assert(run_closure_stress(true) == CT_CLOSURE_STRESS_T)
+	assert(run_closure_stress(false) == CT_CLOSURE_STRESS_F)
+	assert(CT_CLOSURE_STRESS_T != CT_CLOSURE_STRESS_F)
+}

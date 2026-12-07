@@ -1,12 +1,178 @@
 #module ir
 
-// Loop optimizations: induction-variable strength reduction (IVSR),
-// tail-recursion elimination, bounds-check elimination (BCE), and loop unrolling.
+// Loop optimizations: multi-entry loop preheader insertion, induction-variable
+// strength reduction (IVSR), tail-recursion elimination, bounds-check elimination
+// (BCE), and loop unrolling.
 
+PREHEADER_MAX_PREDS :: 64
 IVSR_MAX_IVS        :: 8
 IVSR_MAX_EMITTED    :: 16
 TREC_MAX_ADD_DEPTH  :: u32(4)
 TREC_MAX_PARAMS     :: 4
+
+// Inserts a dedicated single-entry preheader block before any natural loop whose
+// header has 2 or more outside predecessors, enabling LICM, BCE, IVSR, SIMD
+// auto-vectorization, and unrolling on loops entered from diamonds/branches.
+opt_insert_loop_preheaders :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg) -> bool #no_bounds_check {
+	if cfg.loop_count == 0 do return false
+	changed := false
+
+	for loop_idx in u32(0) ..< cfg.loop_count {
+		if cfg.loop_outside_count[loop_idx] < 2 do continue
+		header := cfg.loop_headers[loop_idx]
+		if header == 0 || u32(header) >= cfg.block_count do continue
+
+		preds := &function.block_predecessors[header]
+		if preds.count < 3 || preds.count > PREHEADER_MAX_PREDS do continue
+
+		outside_preds: [PREHEADER_MAX_PREDS]Block_Id
+		outside_indices: [PREHEADER_MAX_PREDS]u32
+		outside_count := u32(0)
+		back_preds: [PREHEADER_MAX_PREDS]Block_Id
+		back_indices: [PREHEADER_MAX_PREDS]u32
+		back_count := u32(0)
+		valid := true
+
+		for pi in u32(0) ..< preds.count {
+			pred := preds.items[pi]
+			if u32(pred) >= cfg.block_count || cfg.rpo[pred] == u32(NO_BLOCK) {
+				valid = false
+				break
+			}
+			if ir_cfg_dominates(cfg, header, pred) {
+				back_preds[back_count] = pred
+				back_indices[back_count] = pi
+				back_count += 1
+			} else {
+				// Reject duplicate outside predecessors.
+				for oi in u32(0) ..< outside_count {
+					if outside_preds[oi] == pred {
+						valid = false
+						break
+					}
+				}
+				if !valid do break
+				// Only redirect clean Jump and Branch terminators (skip Switch / threaded switch).
+				term := ir_terminator(function, pred)
+				if term == NO_VALUE {
+					valid = false
+					break
+				}
+				top := function.ops[term]
+				if top == .Jump {
+					if Block_Id(function.operand_a[term]) != header {
+						valid = false
+						break
+					}
+				} else if top == .Branch {
+					tb := Block_Id(function.operand_b[term])
+					fb := Block_Id(function.operand_c[term])
+					if tb == fb || (tb != header && fb != header) {
+						valid = false
+						break
+					}
+				} else {
+					valid = false
+					break
+				}
+				outside_preds[outside_count] = pred
+				outside_indices[outside_count] = pi
+				outside_count += 1
+			}
+		}
+		if !valid || outside_count < 2 || back_count == 0 do continue
+
+		// Validate every Phi in `header` before mutating the CFG.
+		orig_pred_count := preds.count
+		hlist := &function.block_instructions[header]
+		for k in u32(0) ..< hlist.count {
+			v := hlist.items[k]
+			if function.ops[v] != .Phi do continue
+			plist := function.operand_c[v]
+			if plist == u32(NO_VALUE) || function.extra.items[plist] != orig_pred_count {
+				valid = false
+				break
+			}
+		}
+		if !valid do continue
+
+		preheader := ir_block_add(function)
+		if preheader == 0 do continue
+
+		// Populate `preheader` predecessors and redirect outside terminators to `preheader`.
+		for oi in u32(0) ..< outside_count {
+			pred := outside_preds[oi]
+			block_list_push(function.arena, &function.block_predecessors[preheader], pred)
+			term := ir_terminator(function, pred)
+			if function.ops[term] == .Jump {
+				function.operand_a[term] = u32(preheader)
+			} else {
+				if Block_Id(function.operand_b[term]) == header {
+					function.operand_b[term] = u32(preheader)
+				}
+				if Block_Id(function.operand_c[term]) == header {
+					function.operand_c[term] = u32(preheader)
+				}
+			}
+		}
+
+		// Split each Phi in `header`: merge identical outside values or hoist an outside Phi to `preheader`.
+		header_inst_count := function.block_instructions[header].count
+		for k in u32(0) ..< header_inst_count {
+			phi := function.block_instructions[header].items[k]
+			if function.ops[phi] != .Phi do continue
+			old_plist := function.operand_c[phi]
+			outside_vals: [PREHEADER_MAX_PREDS]Value_Id
+			back_vals: [PREHEADER_MAX_PREDS]Value_Id
+			for oi in u32(0) ..< outside_count {
+				outside_vals[oi] = ir_operand(function, Value_Id(function.extra.items[old_plist + 1 + outside_indices[oi]]))
+			}
+			for bi in u32(0) ..< back_count {
+				back_vals[bi] = ir_operand(function, Value_Id(function.extra.items[old_plist + 1 + back_indices[bi]]))
+			}
+			all_same := true
+			for oi in u32(1) ..< outside_count {
+				if outside_vals[oi] != outside_vals[0] {
+					all_same = false
+					break
+				}
+			}
+			pre_val := outside_vals[0]
+			if !all_same {
+				pre_phi := ir_value_new(function, .Phi, function.types[phi], preheader)
+				pre_plist := ir_list_add(function, outside_count)
+				function.operand_c[pre_phi] = pre_plist
+				for oi in u32(0) ..< outside_count {
+					function.extra.items[pre_plist + 1 + oi] = u32(outside_vals[oi])
+				}
+				ir_block_append(function, preheader, pre_phi)
+				pre_val = pre_phi
+			}
+			new_plist := ir_list_add(function, 1 + back_count)
+			function.extra.items[new_plist + 1] = u32(pre_val)
+			for bi in u32(0) ..< back_count {
+				function.extra.items[new_plist + 2 + bi] = u32(back_vals[bi])
+			}
+			function.operand_c[phi] = new_plist
+		}
+
+		// Emit `Jump(header)` terminator in `preheader`.
+		jmp := ir_value_new(function, .Jump, .Void, preheader)
+		function.operand_a[jmp] = u32(header)
+		ir_block_append(function, preheader, jmp)
+
+		// Rebuild `header`'s predecessor list as `[preheader, back_preds...]`.
+		new_hpreds := Block_List{}
+		block_list_push(function.arena, &new_hpreds, preheader)
+		for bi in u32(0) ..< back_count {
+			block_list_push(function.arena, &new_hpreds, back_preds[bi])
+		}
+		function.block_predecessors[header] = new_hpreds
+		changed = true
+	}
+
+	return changed
+}
 
 opt_ivs_strength_reduce :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg) -> bool #no_bounds_check {
 	if cfg.loop_count == 0 do return false
