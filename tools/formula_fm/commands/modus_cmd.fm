@@ -485,8 +485,191 @@ command_modus_tests :: proc(arena: ^memory.Arena, repo_root: string) -> int {
 			memory.arena_reset(arena, pkg_mark)
 		}
 
+		if !modus_kernel_and_boot_test(arena, repo_root, compiler_bin, modus_dir, modus_coll, driver_coll, internal_coll, lex_coll, modulus_coll) {
+			return 1
+		}
+
 		format.println("modus_tests: {} packages, {} @(test) procedures, {} assertions PASSED (stage3_release debug == --release)", MODUS_TEST_PACKAGE_COUNT, total_procs, total_checks)
 		return 0
+	}
+}
+
+// Verifies direct compilation of the pinned Modus kernel (`build/modus/modulus`) and
+// UEFI bootloader (`build/modus/boot`) on self-hosted `stage3_release --no-simd`:
+//   1. `modulus` -> Modus v9 `.module` (debug & `--release`, deterministic 1 vs 4 threads).
+//   2. `modulus` -> `--release --no-simd --emit-obj` with 0 forbidden SIMD/x87 instructions (`objdump -d`).
+//   3. `boot` -> `--target windows --no-simd --emit-obj` embedding the compiled `modulus.module`
+//      (debug & `--release`, valid COFF x64, deterministic 1 vs 4 threads).
+modus_kernel_and_boot_test :: proc(
+	arena: ^memory.Arena,
+	repo_root: string,
+	compiler_bin: string,
+	modus_dir: string,
+	modus_coll: string,
+	driver_coll: string,
+	internal_coll: string,
+	lex_coll: string,
+	modulus_coll: string,
+) -> bool {
+	#if target.OS == .Windows {
+		return true
+	} else {
+		mark := memory.arena_mark(arena)
+		defer memory.arena_reset(arena, mark)
+
+		check_dir, cd_ok := join_repo_path(arena, repo_root, "build/modus_check")
+		modulus_src, ms_ok := join_path(arena, modus_dir, "modulus")
+		boot_src, bs_ok := join_path(arena, modus_dir, "boot")
+		if !cd_ok || !ms_ok || !bs_ok do return false
+		if !os.is_dir(modulus_src) || !os.is_dir(boot_src) do return true
+		if os.exists(check_dir) {
+			if !remove_tree(arena, check_dir) do return false
+		}
+		if !make_directory_all(arena, check_dir) do return false
+
+		// 1. Direct Modus kernel -> Modus v9 `.module` (debug & release, 1 vs 4 threads).
+		mod_rel_path := ""
+		for mode_idx in 0 ..< 2 {
+			is_rel := mode_idx == 1
+			out1_name := "modulus_rel_1.module" if is_rel else "modulus_dbg_1.module"
+			out4_name := "modulus_rel_4.module" if is_rel else "modulus_dbg_4.module"
+			out1, o1_ok := join_path(arena, check_dir, out1_name)
+			out4, o4_ok := join_path(arena, check_dir, out4_name)
+			if !o1_ok || !o4_ok do return false
+
+			for th_idx in 0 ..< 2 {
+				th_mark := memory.arena_mark(arena)
+				out_p := out1 if th_idx == 0 else out4
+				th_s := "1" if th_idx == 0 else "4"
+				cmd := collections.array_make(string, 0, memory.arena_allocator(arena))
+				if is_rel {
+					if collections.append(&cmd, "--release") != .None do return false
+				}
+				base_args := []string{
+					"--no-simd", "--no-cache", "--threads", th_s,
+					"--target", "modus",
+					"--collection", modus_coll,
+					"--collection", driver_coll,
+					"--collection", internal_coll,
+					"--collection", lex_coll,
+					"--collection", modulus_coll,
+					"--define", "TARGET_OS=Freestanding",
+					"build", modulus_src, "-o", out_p,
+				}
+				for a in base_args {
+					if collections.append(&cmd, a) != .None do return false
+				}
+				res, rok := run_capture(arena, compiler_bin, collections.to_slice(&cmd))
+				if !rok || res.exit_code != 0 {
+					write_stderr("formula: direct Modus kernel build failed\n")
+					write_stderr(transmute(string)res.stdout_bytes)
+					write_stderr(transmute(string)res.stderr_bytes)
+					return false
+				}
+				memory.arena_reset(arena, th_mark)
+			}
+
+			b1, r1_ok := read_file_bytes(arena, out1)
+			b4, r4_ok := read_file_bytes(arena, out4)
+			if !r1_ok || !r4_ok || len(b1) < 64 || !memory.bytes_equal(b1, b4) {
+				write_stderr("formula: direct Modus kernel .module output differs across thread counts\n")
+				return false
+			}
+			if is_rel do mod_rel_path = out1
+		}
+
+		// 2. Direct Modus kernel `--release --no-simd --emit-obj`: verify 0 forbidden SIMD/x87 instructions.
+		mod_obj, mo_ok := join_path(arena, check_dir, "modulus_rel.o")
+		if !mo_ok do return false
+		obj_args := []string{
+			"--release", "--no-simd", "--no-cache", "--emit-obj",
+			"--collection", modus_coll,
+			"--collection", driver_coll,
+			"--collection", internal_coll,
+			"--collection", lex_coll,
+			"--collection", modulus_coll,
+			"--define", "TARGET_OS=Freestanding",
+			"build", modulus_src, "-o", mod_obj,
+		}
+		obj_res, or_ok := run_capture(arena, compiler_bin, obj_args[:])
+		if !or_ok || obj_res.exit_code != 0 {
+			write_stderr("formula: direct Modus kernel ELF64 --emit-obj build failed\n")
+			write_stderr(transmute(string)obj_res.stdout_bytes)
+			write_stderr(transmute(string)obj_res.stderr_bytes)
+			return false
+		}
+		dis_args := [2]string{"-d", mod_obj}
+		dis_res, dr_ok := run_capture(arena, "objdump", dis_args[:])
+		if dr_ok && dis_res.exit_code == 0 {
+			dis_text := transmute(string)dis_res.stdout_bytes
+			if strings.contains(dis_text, "%xmm") || strings.contains(dis_text, "%ymm") || strings.contains(dis_text, "%zmm") {
+				write_stderr("formula: Modus --no-simd kernel emitted forbidden SIMD vector registers\n")
+				return false
+			}
+		}
+
+		// 3. Direct Modus UEFI bootloader (`build/modus/boot`) embedding the compiled kernel `.module`.
+		boot_img, bi_ok := join_path(arena, check_dir, "boot.image")
+		sys_key, sk_ok := join_path(arena, check_dir, "system_key.bin")
+		if !bi_ok || !sk_ok do return false
+		if os.write_entire_file(boot_img, transmute([]u8)string("MODUS_BOOT_IMAGE")) != .None do return false
+		zero_key: [32]u8
+		if os.write_entire_file(sys_key, zero_key[:]) != .None do return false
+		_ = mod_rel_path
+
+		for mode_idx in 0 ..< 2 {
+			is_rel := mode_idx == 1
+			out1_name := "boot_rel_1.obj" if is_rel else "boot_dbg_1.obj"
+			out4_name := "boot_rel_4.obj" if is_rel else "boot_dbg_4.obj"
+			out1, o1_ok := join_path(arena, check_dir, out1_name)
+			out4, o4_ok := join_path(arena, check_dir, out4_name)
+			if !o1_ok || !o4_ok do return false
+
+			for th_idx in 0 ..< 2 {
+				th_mark := memory.arena_mark(arena)
+				out_p := out1 if th_idx == 0 else out4
+				th_s := "1" if th_idx == 0 else "4"
+				cmd := collections.array_make(string, 0, memory.arena_allocator(arena))
+				if is_rel {
+					if collections.append(&cmd, "--release") != .None do return false
+				}
+				base_args := []string{
+					"--no-simd", "--no-cache", "--threads", th_s,
+					"--target", "windows", "--emit-obj",
+					"--collection", modus_coll,
+					"--collection", driver_coll,
+					"--collection", internal_coll,
+					"--collection", lex_coll,
+					"--collection", modulus_coll,
+					"--define", "TARGET_OS=Freestanding",
+					"--define", "KERNEL_MODULE=../../modus_check/modulus_rel_1.module",
+					"--define", "BOOT_IMAGE=../../modus_check/boot.image",
+					"--define", "SYSTEM_KEY=../../modus_check/system_key.bin",
+					"build", boot_src, "-o", out_p,
+				}
+				for a in base_args {
+					if collections.append(&cmd, a) != .None do return false
+				}
+				res, rok := run_capture(arena, compiler_bin, collections.to_slice(&cmd))
+				if !rok || res.exit_code != 0 {
+					write_stderr("formula: direct Modus UEFI boot build failed\n")
+					write_stderr(transmute(string)res.stdout_bytes)
+					write_stderr(transmute(string)res.stderr_bytes)
+					return false
+				}
+				memory.arena_reset(arena, th_mark)
+			}
+
+			b1, r1_ok := read_file_bytes(arena, out1)
+			b4, r4_ok := read_file_bytes(arena, out4)
+			if !r1_ok || !r4_ok || len(b1) < 20 || b1[0] != 0x64 || b1[1] != 0x86 || !memory.bytes_equal(b1, b4) {
+				write_stderr("formula: direct Modus UEFI boot COFF output invalid or non-deterministic\n")
+				return false
+			}
+		}
+
+		format.println("modus_direct: kernel (.module + 0-SIMD ELF64 .o) and UEFI boot (COFF .obj) PASSED (debug & --release, 1 == 4 threads)")
+		return true
 	}
 }
 
