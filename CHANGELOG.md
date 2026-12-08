@@ -6,6 +6,17 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-08
+
+### Added
+
+- **Freestanding trace recorder and site benchmarks page.** Added `std:devenv/trace` for zero-dependency Chrome Trace and Perfetto JSON profiling with the caller-scoped `#expand trace_zone` macro, and added a top-level `benchmarks.html` page to the website with measured compiler throughput (up to 5.51M lines/s), phase breakdowns, 1 to 16 thread scaling (up to 5.13x), and runtime ISA target charts.
+
+### Fixed
+
+- **Polymorphic procedure values through module and scope selectors.** Passing or assigning an imported polymorphic procedure (`mod.arena_grow`), a `#expand` scope-selected polymorphic procedure, or a local polymorphic procedure where a procedure type is expected now monomorphizes the procedure instead of leaving the unemitted polymorphic template symbol on the AST node.
+- **Heap-allocate `OVERLAPPED` in Windows `std:os/watch` and use distinct types in `std:devenv/trace`.** Prevents dangling stack `OVERLAPPED` pointers when `watch.watcher_create` returns by value on Windows, and replaces naked integer ID/tick parameters in `std:devenv/trace` with `Process_Id`, `Thread_Id`, `Tick`, and `Tick_Rate`.
+
 ## [0.14.0] - 2026-12-08
 
 ### Added
