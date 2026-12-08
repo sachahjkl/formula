@@ -149,6 +149,13 @@ Cold_Bounds_Stub :: struct {
 	is_slice:    bool,
 }
 
+Debug_Line_Entry :: struct {
+	code_offset: u32,
+	file_index:  u32,
+	line:        u32,
+	column:      u32,
+}
+
 Rodata_Op :: struct {
 	kind:       Rodata_Op_Kind,
 	text:       string,
@@ -169,6 +176,7 @@ Codegen :: struct {
 	release:        bool,
 	no_simd:        bool,
 	cpu_x86_64_v3:  bool,
+	cpu_x86_64_v4:  bool,
 	uses_str_eq:    bool,
 	code:           Byte_Buffer,
 	rodata:         Byte_Buffer,
@@ -260,6 +268,10 @@ Codegen :: struct {
 	bounds_stub_count: u32,
 	// Per-worker SSA inlining eligibility cache (0 = unknown, 2 = ineligible).
 	ssa_inline_cache:  []u8,
+	// Debug info (`-g` / `--debug-info`) side table — never read by code emission.
+	debug_info:        bool,
+	debug_lines:       []Debug_Line_Entry,
+	debug_line_count:  u32,
 	failed:            bool,
 }
 
@@ -1324,6 +1336,135 @@ cg_location_of :: proc(cg: ^Codegen, loc_file: checker.File_Id, byte_offset: int
 		}
 	}
 	return lexer.Source_Location{line = int(lo) + 1, column = limit - int(base[lo]) + 1}
+}
+
+// Returns the 1-based `(line, column)` of procedure `sym_id`'s declaration token.
+cg_proc_source_location :: proc(cg: ^Codegen, sym_id: u32) -> (line: u32, column: u32) {
+	p := cg.program
+	s := p.symbols[sym_id]
+	if u32(s.file_index) >= p.file_count do return 1, 1
+	lf := &p.files[s.file_index]
+	if s.decl_node == parser.NO_NODE || s.decl_node >= lf.ast.node_count do return 1, 1
+	tok := lf.ast.nodes[s.decl_node].token
+	offset := int(lf.ast.tokens[tok].start) if tok < u32(len(lf.ast.tokens)) else 0
+	loc := cg_location_of(cg, s.file_index, offset)
+	line_num := u32(loc.line) if loc.line > 0 else u32(1)
+	col_num := u32(loc.column) if loc.column > 0 else u32(1)
+	return line_num, col_num
+}
+
+@(cold)
+grow_debug_lines :: proc(cg: ^Codegen) -> bool {
+	new_cap := 256 if len(cg.debug_lines) == 0 else len(cg.debug_lines) * 2
+	raw, ok := memory.arena_allocate_bytes_uninitialized(cg.arena, new_cap * size_of(Debug_Line_Entry), align_of(Debug_Line_Entry))
+	if !ok do return false
+	next := ([^]Debug_Line_Entry)(raw_data(raw))[:new_cap]
+	if cg.debug_line_count > 0 {
+		_ = memory.bytes_copy(raw[:int(cg.debug_line_count) * size_of(Debug_Line_Entry)], ([^]u8)(raw_data(cg.debug_lines))[:int(cg.debug_line_count) * size_of(Debug_Line_Entry)])
+	}
+	cg.debug_lines = next
+	return true
+}
+
+// Appends a `(code_offset, file_index, line, column)` entry to the debug line side table.
+cg_record_debug_line :: proc(cg: ^Codegen, code_offset: u32, file_index: checker.File_Id, line: u32, column: u32) {
+	if !cg.debug_info do return
+	fi := u32(file_index)
+	ln := line if line > 0 else u32(1)
+	if cg.debug_line_count > 0 {
+		prev := &cg.debug_lines[cg.debug_line_count - 1]
+		if prev.code_offset == code_offset {
+			prev.file_index = fi
+			prev.line = ln
+			prev.column = column
+			return
+		}
+		if prev.file_index == fi && prev.line == ln {
+			return
+		}
+	}
+	if int(cg.debug_line_count) >= len(cg.debug_lines) {
+		if !grow_debug_lines(cg) do return
+	}
+	cg.debug_lines[cg.debug_line_count] = Debug_Line_Entry{
+		code_offset = code_offset,
+		file_index  = fi,
+		line        = ln,
+		column      = column,
+	}
+	cg.debug_line_count += 1
+}
+
+// Populates `cg.debug_lines` from emitted procedures in deterministic ascending `code_offset` order.
+// Runs strictly after code emission so `-g` never alters a single byte of `.text`.
+cg_collect_proc_debug_lines :: proc(cg: ^Codegen, proc_syms: []u32) {
+	if !cg.debug_info || len(proc_syms) == 0 do return
+	cg_init_line_tables(cg)
+	p := cg.program
+	count := len(proc_syms)
+	raw, ok := memory.arena_allocate_bytes_uninitialized(cg.arena, count * size_of(u32), align_of(u32))
+	if !ok do return
+	sorted := ([^]u32)(raw_data(raw))[:count]
+	emitted := 0
+	for sid in proc_syms {
+		s := p.symbols[sid]
+		if s.code_size == 0 || s.is_foreign || u32(s.file_index) >= p.file_count do continue
+		sorted[emitted] = sid
+		emitted += 1
+	}
+	// Insertion sort by `code_offset` ascending (already nearly sorted in canonical symbol order).
+	for i := 1; i < emitted; i += 1 {
+		key := sorted[i]
+		key_off := p.symbols[key].code_offset
+		j := i
+		for j > 0 && p.symbols[sorted[j - 1]].code_offset > key_off {
+			sorted[j] = sorted[j - 1]
+			j -= 1
+		}
+		sorted[j] = key
+	}
+	for i in 0 ..< emitted {
+		sid := sorted[i]
+		s := p.symbols[sid]
+		line, col := cg_proc_source_location(cg, sid)
+		cg_record_debug_line(cg, s.code_offset, s.file_index, line, col)
+	}
+}
+
+buf_append_uleb128 :: proc(buf: ^Byte_Buffer, value: u64) {
+	v := value
+	for {
+		b := u8(v & 0x7F)
+		v >>= 7
+		if v != 0 do b |= 0x80
+		emit_u8(buf, b)
+		if v == 0 do break
+	}
+}
+
+buf_append_sleb128 :: proc(buf: ^Byte_Buffer, value: i64) {
+	v := value
+	for {
+		b := u8(v & 0x7F)
+		v >>= 7
+		more := !((v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0))
+		if more do b |= 0x80
+		emit_u8(buf, b)
+		if !more do break
+	}
+}
+
+buf_append_cstr :: proc(buf: ^Byte_Buffer, text: string) {
+	if len(text) > 0 {
+		buf_append_bytes(buf, transmute([]u8)text)
+	}
+	emit_u8(buf, 0)
+}
+
+patch_u16 :: proc(buf: ^Byte_Buffer, offset: u32, v: u16) {
+	if offset + 2 > buf.capacity do return
+	buf.data[offset] = u8(v & 0xFF)
+	buf.data[offset + 1] = u8((v >> 8) & 0xFF)
 }
 
 // Returns the deduplicated `.rodata` offset for `program.files[loc_file].path`, cached per file.

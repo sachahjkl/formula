@@ -23,6 +23,7 @@ RA_LCSSA_MIN_GPR_PHIS     :: u32(4)
 RA_LCSSA_MAX_ESCAPED      :: 64
 RA_INLINE_MEMOP_MAX_BYTES :: u32(64)
 RA_MAX_LOOP_DEPTH         :: u32(4)
+RA_MAX_TRACKED_LOOPS      :: u32(64)
 RA_LOOP_WEIGHT_SHIFT      :: u32(4)
 RA_DENSITY_SCALE          :: u64(64)
 RA_MAX_SPILL_SLOTS        :: 256
@@ -554,15 +555,18 @@ ra_value_needs_home :: proc(function: ^Ir_Function, v: Value_Id) -> bool #no_bou
 }
 
 Ra_Interval :: struct {
-	value:   Value_Id,
-	start:   u32,
-	end:     u32,
-	weight:  u64,
-	hint:    Value_Id, // preferred value to share register with (NO_VALUE if none)
-	is_xmm:  bool,
-	no_call: bool, // crosses a Call
-	no_rdx:  bool, // crosses a Divide/Remainder
-	no_rep:  bool, // crosses a Copy/Zero/Move_Memory/Fill_Zero
+	value:              Value_Id,
+	start:              u32,
+	end:                u32,
+	weight:             u64,
+	hint:               Value_Id, // preferred value to share register with (NO_VALUE if none)
+	used_in_loops:      u64,      // bitmask of hot loops (0..63) where this value is defined or used
+	pass_through_loops: u64,      // bitmask of hot loops (0..63) spanned with zero uses inside
+	max_use_depth:      u8,       // maximum non-cold natural loop depth of any def or use
+	is_xmm:             bool,
+	no_call:            bool, // crosses a Call
+	no_rdx:             bool, // crosses a Divide/Remainder
+	no_rep:             bool, // crosses a Copy/Zero/Move_Memory/Fill_Zero
 }
 
 x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: bool, reserve_sret_slot: bool, cpu_x86_64_v3: bool = false) -> (alloc: X64_Allocation, ok: bool) #no_bounds_check {
@@ -644,6 +648,36 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 		cur_pos += 2
 	}
 
+	// Precompute per-hot-loop linear position spans and per-block loop membership masks
+	// so cold pass-through intervals (defined before a loop, live past it, zero uses inside)
+	// can be identified in O(1) during linear-scan eviction.
+	tracked_loops := cfg.loop_count if cfg.loop_count <= RA_MAX_TRACKED_LOOPS else RA_MAX_TRACKED_LOOPS
+	loop_start: [RA_MAX_TRACKED_LOOPS]u32
+	loop_end: [RA_MAX_TRACKED_LOOPS]u32
+	block_loop_mask: [^]u64
+	if tracked_loops > 0 {
+		for li in u32(0) ..< tracked_loops {
+			loop_start[li] = RA_NO_POS
+			loop_end[li] = 0
+		}
+		raw_blm, ok_blm := memory.arena_allocate_bytes(arena, int(blocks + 1) * 8, 8)
+		if #unlikely(!ok_blm) do return X64_Allocation{}, false
+		block_loop_mask = ([^]u64)(raw_data(raw_blm))
+		for oi in u32(0) ..< order_count {
+			blk := block_order[oi]
+			if cold_blocks[blk] != 0 || cfg.block_depths[blk] == 0 do continue
+			mask := u64(0)
+			for li in u32(0) ..< tracked_loops {
+				if ir_cfg_in_loop(&cfg, li, blk) {
+					mask |= u64(1) << li
+					if bstart[blk] < loop_start[li] do loop_start[li] = bstart[blk]
+					if bend[blk] > loop_end[li] do loop_end[li] = bend[blk]
+				}
+			}
+			block_loop_mask[blk] = mask
+		}
+	}
+
 	// Pre-assign dense interval indices `0 ..< iv_count` for values needing a home so liveness bitsets
 	// are sized by `iv_count` (~2.5x smaller than `vcount`) and avoid repeated `ra_value_needs_home` checks.
 	raw_ivs, ok10 := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1) * size_of(Ra_Interval), align_of(Ra_Interval))
@@ -656,9 +690,11 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 
 	for oi in u32(0) ..< order_count {
 		blk := block_order[oi]
-		depth := cfg.block_depths[blk]
-		if depth > RA_MAX_LOOP_DEPTH do depth = RA_MAX_LOOP_DEPTH
+		raw_depth := cfg.block_depths[blk]
+		depth := raw_depth if raw_depth <= RA_MAX_LOOP_DEPTH else RA_MAX_LOOP_DEPTH
 		loop_w := u64(1) if cold_blocks[blk] != 0 else (u64(1) << ((depth + 1) * RA_LOOP_WEIGHT_SHIFT)) // hot depth 0 = 16, inner loops = 256+, cold = 1
+		blk_mask := block_loop_mask[blk] if tracked_loops > 0 else u64(0)
+		blk_hot_depth := u8(0) if cold_blocks[blk] != 0 else (u8(255) if raw_depth > 255 else u8(raw_depth))
 		list := &function.block_instructions[blk]
 		for k in u32(0) ..< list.count {
 			v := list.items[k]
@@ -669,12 +705,14 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 			iv_count += 1
 			val_to_iv[v] = idx
 			ivs[idx] = Ra_Interval{
-				value  = v,
-				start  = pos,
-				end    = pos + 1,
-				weight = loop_w,
-				hint   = NO_VALUE,
-				is_xmm = ir_type_is_xmm(function.types[v]),
+				value         = v,
+				start         = pos,
+				end           = pos + 1,
+				weight        = loop_w,
+				hint          = NO_VALUE,
+				used_in_loops = blk_mask,
+				max_use_depth = blk_hot_depth,
+				is_xmm        = ir_type_is_xmm(function.types[v]),
 			}
 		}
 	}
@@ -821,9 +859,11 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 	// Extend intervals from instruction uses and live_in / live_out ranges, and accumulate weights & hints.
 	for oi in u32(0) ..< order_count {
 		blk := block_order[oi]
-		depth := cfg.block_depths[blk]
-		if depth > RA_MAX_LOOP_DEPTH do depth = RA_MAX_LOOP_DEPTH
+		raw_depth := cfg.block_depths[blk]
+		depth := raw_depth if raw_depth <= RA_MAX_LOOP_DEPTH else RA_MAX_LOOP_DEPTH
 		loop_w := u64(1) if cold_blocks[blk] != 0 else (u64(1) << ((depth + 1) * RA_LOOP_WEIGHT_SHIFT))
+		blk_mask := block_loop_mask[blk] if tracked_loops > 0 else u64(0)
+		blk_hot_depth := u8(0) if cold_blocks[blk] != 0 else (u8(255) if raw_depth > 255 else u8(raw_depth))
 
 		if !single_acyclic {
 			base := u64(blk) * u64(vwords)
@@ -875,6 +915,14 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 						if pi < preds.count {
 							pblk := preds.items[pi]
 							if bend[pblk] > iv_arg.end do iv_arg.end = bend[pblk]
+							if tracked_loops > 0 && u32(pblk) < blocks {
+								iv_arg.used_in_loops |= block_loop_mask[pblk]
+								if cold_blocks[pblk] == 0 {
+									pd := cfg.block_depths[pblk]
+									pd8 := u8(255) if pd > 255 else u8(pd)
+									if pd8 > iv_arg.max_use_depth do iv_arg.max_use_depth = pd8
+								}
+							}
 						}
 						if iv_arg.hint == NO_VALUE do iv_arg.hint = v
 						if val_to_iv[v] != RA_NO_INTERVAL && ivs[val_to_iv[v]].hint == NO_VALUE {
@@ -891,6 +939,10 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 					iv_x := &ivs[val_to_iv[x]]
 					iv_x.weight += loop_w
 					if pos > iv_x.end do iv_x.end = pos
+					if tracked_loops > 0 {
+						iv_x.used_in_loops |= blk_mask
+						if blk_hot_depth > iv_x.max_use_depth do iv_x.max_use_depth = blk_hot_depth
+					}
 				}
 			}
 			// 2-address hint: result prefers `operand_a`'s register (or `operand_c` accumulator for FMA3 231 form)!
@@ -921,6 +973,17 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 				iv.weight = iv.weight >> 2
 				if iv.weight == 0 do iv.weight = 1
 			}
+		}
+		if tracked_loops > 0 {
+			pt_mask := u64(0)
+			for li in u32(0) ..< tracked_loops {
+				ls := loop_start[li]
+				le := loop_end[li]
+				if ls < le && iv.start < ls && iv.end > le && (iv.used_in_loops & (u64(1) << li)) == 0 {
+					pt_mask |= u64(1) << li
+				}
+			}
+			iv.pass_through_loops = pt_mask
 		}
 		if call_positions.count > 0 {
 			if ra_has_pos_in_range(&call_positions, iv.start, iv.end, false) {
@@ -1041,7 +1104,7 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 		forbid := u32(0)
 		if iv.is_xmm {
 			if iv.no_call {
-				if is_win64 && function.types[iv.value] != .Vector_256 {
+				if is_win64 && function.types[iv.value] != .Vector_256 && function.types[iv.value] != .Vector_512 {
 					// XMM2..XMM5 are caller-saved on Win64; XMM6..XMM15 low 128 bits survive calls (upper YMM bits do not).
 					forbid |= RA_WIN64_CALLER_XMM_MASK
 				} else {
@@ -1100,43 +1163,40 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 		}
 
 		// If no free register, consider spilling the lowest remaining-length spill density (`weight / act_rem`)
-		// active allowed register, protecting callee-saved `no_call` values from `!no_call` evictions.
+		// active allowed register. Cold pass-through values (defined outside a hot loop, spanning across it
+		// with zero uses inside) strictly yield to intervals used inside that loop.
 		if chosen == REG_NONE {
 			iv_len := u64(iv.end - iv.start) if iv.end > iv.start + 2 else u64(2)
 			victim_reg := REG_NONE
+			victim_is_cold_pt := false
 			victim_density := (iv.weight * RA_DENSITY_SCALE) / iv_len
 			victim_end := iv.end
-			if iv.is_xmm {
-				for pi in u32(0) ..< xmm_count {
-					r := xmm_pool[pi]
-					if (forbid & (u32(1) << r)) != 0 do continue
-					act_idx := active_xmm[r]
-					if act_idx == RA_NO_INTERVAL do continue
-					act := &ivs[act_idx]
-					act_rem := u64(act.end - iv.start) if act.end > iv.start + 2 else u64(2)
-					act_density := (act.weight * RA_DENSITY_SCALE) / act_rem
-					if act.no_call && !iv.no_call do act_density *= 2
-					if act_density < victim_density || (act_density == victim_density && act.end > victim_end) {
-						victim_reg = r
-						victim_density = act_density
-						victim_end = act.end
-					}
+			pool_count := xmm_count if iv.is_xmm else gpr_count
+			for pi in u32(0) ..< pool_count {
+				r := xmm_pool[pi] if iv.is_xmm else gpr_pool[pi]
+				if (forbid & (u32(1) << r)) != 0 do continue
+				act_idx := active_xmm[r] if iv.is_xmm else active_gpr[r]
+				if act_idx == RA_NO_INTERVAL do continue
+				act := &ivs[act_idx]
+				if (iv.pass_through_loops & act.used_in_loops) != 0 && iv.max_use_depth < act.max_use_depth {
+					continue
 				}
-			} else {
-				for pi in u32(0) ..< gpr_count {
-					r := gpr_pool[pi]
-					if (forbid & (u32(1) << r)) != 0 do continue
-					act_idx := active_gpr[r]
-					if act_idx == RA_NO_INTERVAL do continue
-					act := &ivs[act_idx]
-					act_rem := u64(act.end - iv.start) if act.end > iv.start + 2 else u64(2)
-					act_density := (act.weight * RA_DENSITY_SCALE) / act_rem
-					if act.no_call && !iv.no_call do act_density *= 2
-					if act_density < victim_density || (act_density == victim_density && act.end > victim_end) {
-						victim_reg = r
-						victim_density = act_density
-						victim_end = act.end
-					}
+				act_is_cold_pt := (act.pass_through_loops & iv.used_in_loops) != 0 && act.max_use_depth < iv.max_use_depth
+				if !act_is_cold_pt && victim_is_cold_pt do continue
+				act_rem := u64(act.end - iv.start) if act.end > iv.start + 2 else u64(2)
+				act_density := (act.weight * RA_DENSITY_SCALE) / act_rem
+				if act.no_call && !iv.no_call && !act_is_cold_pt do act_density *= 2
+				better_victim := false
+				if act_is_cold_pt && !victim_is_cold_pt {
+					better_victim = true
+				} else if act_density < victim_density || (act_density == victim_density && act.end > victim_end) {
+					better_victim = true
+				}
+				if better_victim {
+					victim_reg = r
+					victim_is_cold_pt = act_is_cold_pt
+					victim_density = act_density
+					victim_end = act.end
 				}
 			}
 			if victim_reg != REG_NONE {
@@ -1203,7 +1263,7 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 		for bi := si; bi < batch_end; bi += 1 {
 			iv := &ivs[sorted[bi]]
 			if vreg[iv.value] != REG_SPILLED || vslot[iv.value] != 0 do continue
-			sz := u32(32) if function.types[iv.value] == .Vector_256 else (u32(16) if function.types[iv.value] == .Vector_128 else u32(8))
+			sz := u32(64) if function.types[iv.value] == .Vector_512 else (u32(32) if function.types[iv.value] == .Vector_256 else (u32(16) if function.types[iv.value] == .Vector_128 else u32(8)))
 			if iv.hint != NO_VALUE && u32(iv.hint) < vcount && vreg[iv.hint] == REG_SPILLED && vslot[iv.hint] != 0 {
 				hoff := vslot[iv.hint]
 				for spi in u32(0) ..< spill_count {
@@ -1239,7 +1299,7 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 		for bi := si; bi < batch_end; bi += 1 {
 			iv := &ivs[sorted[bi]]
 			if vreg[iv.value] != REG_SPILLED || vslot[iv.value] != 0 do continue
-			sz := u32(32) if function.types[iv.value] == .Vector_256 else (u32(16) if function.types[iv.value] == .Vector_128 else u32(8))
+			sz := u32(64) if function.types[iv.value] == .Vector_512 else (u32(32) if function.types[iv.value] == .Vector_256 else (u32(16) if function.types[iv.value] == .Vector_128 else u32(8)))
 			reused := false
 			for spi in u32(0) ..< spill_count {
 				if spill_slots[spi].size == sz && spill_slots[spi].end <= iv.start {

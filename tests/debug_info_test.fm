@@ -1,0 +1,343 @@
+#module main
+
+// End-to-end verification of `-g` / `--debug-info` across ELF64 `.o` (DWARF v4),
+// Windows COFF `.obj` (CodeView `.debug$S`), Modus `.module` + `.debug` sidecar,
+// `.text` byte-identity invariant, and symbolized assert/panic messages.
+
+#import "base:target"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+
+read_u16 :: proc "contextless" (bytes: []u8, at: int) -> u16 {
+	return u16(bytes[at]) | (u16(bytes[at + 1]) << 8)
+}
+
+read_u32 :: proc "contextless" (bytes: []u8, at: int) -> u32 {
+	return u32(read_u16(bytes, at)) | (u32(read_u16(bytes, at + 2)) << 16)
+}
+
+read_u64 :: proc "contextless" (bytes: []u8, at: int) -> u64 {
+	return u64(read_u32(bytes, at)) | (u64(read_u32(bytes, at + 4)) << 32)
+}
+
+cstr_equals :: proc "contextless" (bytes: []u8, at: int, expected: string) -> bool {
+	if at < 0 || at + len(expected) >= len(bytes) do return false
+	for i in 0 ..< len(expected) {
+		if bytes[at + i] != expected[i] do return false
+	}
+	return bytes[at + len(expected)] == 0
+}
+
+short_name_equals :: proc "contextless" (bytes: []u8, at: int, expected: string) -> bool {
+	if len(expected) > 8 || at < 0 || at + 8 > len(bytes) do return false
+	for i in 0 ..< 8 {
+		want: u8 = expected[i] if i < len(expected) else 0
+		if bytes[at + i] != want do return false
+	}
+	return true
+}
+
+Elf_Section_Slice :: struct {
+	found:  bool,
+	offset: int,
+	size:   int,
+	kind:   u32,
+}
+
+find_elf_section :: proc "contextless" (elf: []u8, name: string) -> Elf_Section_Slice {
+	if len(elf) < 64 do return {}
+	if elf[0] != 0x7F || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F' do return {}
+	shoff := int(read_u64(elf, 40))
+	shentsize := int(read_u16(elf, 58))
+	shnum := int(read_u16(elf, 60))
+	shstrndx := int(read_u16(elf, 62))
+	if shentsize < 64 || shstrndx >= shnum do return {}
+	if shoff + shnum * shentsize > len(elf) do return {}
+	shstr_hdr := shoff + shstrndx * shentsize
+	shstr_off := int(read_u64(elf, shstr_hdr + 24))
+	for i in 0 ..< shnum {
+		hdr := shoff + i * shentsize
+		name_off := int(read_u32(elf, hdr + 0))
+		if cstr_equals(elf, shstr_off + name_off, name) {
+			return Elf_Section_Slice{
+				found  = true,
+				offset = int(read_u64(elf, hdr + 24)),
+				size   = int(read_u64(elf, hdr + 32)),
+				kind   = read_u32(elf, hdr + 4),
+			}
+		}
+	}
+	return {}
+}
+
+Coff_Section_Slice :: struct {
+	found:        bool,
+	raw_offset:   int,
+	raw_size:     int,
+	reloc_offset: int,
+	reloc_count:  int,
+}
+
+find_coff_section :: proc "contextless" (coff: []u8, name: string) -> Coff_Section_Slice {
+	if len(coff) < 20 do return {}
+	if read_u16(coff, 0) != 0x8664 do return {}
+	num_secs := int(read_u16(coff, 2))
+	if 20 + num_secs * 40 > len(coff) do return {}
+	for i in 0 ..< num_secs {
+		hdr := 20 + i * 40
+		if short_name_equals(coff, hdr, name) {
+			return Coff_Section_Slice{
+				found        = true,
+				raw_size     = int(read_u32(coff, hdr + 16)),
+				raw_offset   = int(read_u32(coff, hdr + 20)),
+				reloc_offset = int(read_u32(coff, hdr + 24)),
+				reloc_count  = int(read_u16(coff, hdr + 32)),
+			}
+		}
+	}
+	return {}
+}
+
+resolve_driver_bin :: proc(alloc: Allocator) -> string {
+	if env_bin, ok := os.lookup_env("FORMULA_TEST_BIN", alloc); ok && len(env_bin) > 0 && os.exists(env_bin) {
+		return env_bin
+	}
+	if os.exists("build/test_dbg") do return "build/test_dbg"
+	return "build/selfhost/stage3_release"
+}
+
+run_cmd :: proc(cmd: []string, alloc: Allocator) -> (stdout_text: string, stderr_text: string, exit_code: int, ok: bool) {
+	out, err := os.process_run(os.Process_Desc{command = cmd}, alloc)
+	if err != .None do return "", "", 1, false
+	return transmute(string)out.stdout_bytes, transmute(string)out.stderr_bytes, out.exit_code, true
+}
+
+main :: proc() -> int {
+	#if target.OS != .Linux {
+		return 0
+	} else {
+		alloc := os.heap_allocator()
+		bin := resolve_driver_bin(alloc)
+		if !os.exists(bin) do return 2
+
+		tmp_dir := "/tmp/fm_debug_info_test_dir"
+		_ = os.remove_all(tmp_dir)
+		if os.make_directory_all(tmp_dir) != .None do return 3
+		defer _ = os.remove_all(tmp_dir)
+
+		// Multi-procedure sample usable for ELF64 `.o`, COFF `.obj`, and Modus `.module`.
+		sample_path := "/tmp/fm_debug_info_test_dir/sample.fm"
+		sample_src := "#module sample\n\n" +
+			"helper_add :: proc(a: int, b: int) -> int {\n" +
+			"\tsum := a + b\n" +
+			"\treturn sum\n" +
+			"}\n\n" +
+			"helper_mul :: proc(a: int, b: int) -> int {\n" +
+			"\tprod := a * b\n" +
+			"\treturn prod\n" +
+			"}\n\n" +
+			"@(export)\n" +
+			"entry :: proc() -> int {\n" +
+			"\tx := helper_add(10, 20)\n" +
+			"\ty := helper_mul(x, 3)\n" +
+			"\treturn y\n" +
+			"}\n\n" +
+			"main :: proc() -> int {\n" +
+			"\treturn entry() - 90\n" +
+			"}\n"
+		if os.write_entire_file(sample_path, transmute([]u8)sample_src) != .None do return 4
+
+		// -----------------------------------------------------------------
+		// 1. Linux ELF64 `.o` (`--emit-obj`) with and without `-g` / `--debug-info`
+		// -----------------------------------------------------------------
+		elf_plain_path := "/tmp/fm_debug_info_test_dir/plain.o"
+		elf_dbg_path := "/tmp/fm_debug_info_test_dir/dbg.o"
+		elf_dbg2_path := "/tmp/fm_debug_info_test_dir/dbg2.o"
+
+		c1 := [7]string{bin, "build", "--no-cache", "--emit-obj", sample_path, "-o", elf_plain_path}
+		_, _, rc1, ok1 := run_cmd(c1[:], alloc)
+		if !ok1 || rc1 != 0 do return 10
+
+		c2 := [8]string{bin, "build", "--no-cache", "--emit-obj", "-g", sample_path, "-o", elf_dbg_path}
+		_, _, rc2, ok2 := run_cmd(c2[:], alloc)
+		if !ok2 || rc2 != 0 do return 11
+
+		c3 := [8]string{bin, "build", "--no-cache", "--emit-obj", "--debug-info", sample_path, "-o", elf_dbg2_path}
+		_, _, rc3, ok3 := run_cmd(c3[:], alloc)
+		if !ok3 || rc3 != 0 do return 12
+
+		elf_plain, err_ep := os.read_entire_file(elf_plain_path, alloc)
+		elf_dbg, err_ed := os.read_entire_file(elf_dbg_path, alloc)
+		elf_dbg2, err_ed2 := os.read_entire_file(elf_dbg2_path, alloc)
+		if err_ep != .None || err_ed != .None || err_ed2 != .None do return 13
+
+		// `-g` and `--debug-info` must be byte-for-byte identical.
+		if len(elf_dbg) != len(elf_dbg2) || !memory.bytes_equal(elf_dbg, elf_dbg2) do return 14
+
+		// Core invariant: `.text` bytes are byte-for-byte identical with and without `-g`.
+		text_plain := find_elf_section(elf_plain, ".text")
+		text_dbg := find_elf_section(elf_dbg, ".text")
+		if !text_plain.found || !text_dbg.found || text_plain.size <= 0 do return 15
+		if text_plain.size != text_dbg.size do return 16
+		if !memory.bytes_equal(elf_plain[text_plain.offset : text_plain.offset + text_plain.size], elf_dbg[text_dbg.offset : text_dbg.offset + text_dbg.size]) do return 17
+
+		// Plain `.o` must not contain DWARF sections; `-g` `.o` must contain all 5.
+		if find_elf_section(elf_plain, ".debug_info").found do return 18
+		dbg_abbrev := find_elf_section(elf_dbg, ".debug_abbrev")
+		dbg_info := find_elf_section(elf_dbg, ".debug_info")
+		dbg_line := find_elf_section(elf_dbg, ".debug_line")
+		rela_di := find_elf_section(elf_dbg, ".rela.debug_info")
+		rela_dl := find_elf_section(elf_dbg, ".rela.debug_line")
+		if !dbg_abbrev.found || dbg_abbrev.size <= 0 do return 19
+		if !dbg_info.found || dbg_info.size < 16 do return 20
+		if !dbg_line.found || dbg_line.size < 20 do return 21
+		if !rela_di.found || rela_di.size < 24 do return 22
+		if !rela_dl.found || rela_dl.size < 24 do return 23
+
+		// Verify DWARF v4 header fields in `.debug_info` and `.debug_line`.
+		if read_u16(elf_dbg, dbg_info.offset + 4) != 4 do return 24
+		if elf_dbg[dbg_info.offset + 10] != 8 do return 25
+		if read_u16(elf_dbg, dbg_line.offset + 4) != 4 do return 26
+
+		// Optional `readelf` validation if installed on host.
+		re_wl := [3]string{"readelf", "-wl", elf_dbg_path}
+		wl_out, _, wl_rc, wl_ok := run_cmd(re_wl[:], alloc)
+		if wl_ok {
+			if wl_rc != 0 do return 27
+			if !strings.contains(wl_out, "sample.fm") do return 28
+		}
+		re_wi := [3]string{"readelf", "-wi", elf_dbg_path}
+		wi_out, _, wi_rc, wi_ok := run_cmd(re_wi[:], alloc)
+		if wi_ok {
+			if wi_rc != 0 do return 29
+			if !strings.contains(wi_out, "helper_add") || !strings.contains(wi_out, "helper_mul") do return 30
+		}
+
+		// -----------------------------------------------------------------
+		// 2. Windows COFF `.obj` (`--target windows --emit-obj`)
+		// -----------------------------------------------------------------
+		coff_plain_path := "/tmp/fm_debug_info_test_dir/plain.obj"
+		coff_dbg_path := "/tmp/fm_debug_info_test_dir/dbg.obj"
+
+		cc1 := [9]string{bin, "build", "--no-cache", "--target", "windows", "--emit-obj", sample_path, "-o", coff_plain_path}
+		_, _, crc1, cok1 := run_cmd(cc1[:], alloc)
+		if !cok1 || crc1 != 0 do return 40
+
+		cc2 := [10]string{bin, "build", "--no-cache", "--target", "windows", "--emit-obj", "-g", sample_path, "-o", coff_dbg_path}
+		_, _, crc2, cok2 := run_cmd(cc2[:], alloc)
+		if !cok2 || crc2 != 0 do return 41
+
+		coff_plain, err_cp := os.read_entire_file(coff_plain_path, alloc)
+		coff_dbg, err_cd := os.read_entire_file(coff_dbg_path, alloc)
+		if err_cp != .None || err_cd != .None do return 42
+
+		// Core invariant: `.text` bytes are byte-for-byte identical with and without `-g`.
+		ct_plain := find_coff_section(coff_plain, ".text")
+		ct_dbg := find_coff_section(coff_dbg, ".text")
+		if !ct_plain.found || !ct_dbg.found || ct_plain.raw_size <= 0 do return 43
+		if ct_plain.raw_size != ct_dbg.raw_size do return 44
+		if !memory.bytes_equal(coff_plain[ct_plain.raw_offset : ct_plain.raw_offset + ct_plain.raw_size], coff_dbg[ct_dbg.raw_offset : ct_dbg.raw_offset + ct_dbg.raw_size]) do return 45
+
+		// Verify `.debug$S` exists only in `-g` `.obj` with `CV_SIGNATURE_C13 = 4` and CodeView subsections.
+		if find_coff_section(coff_plain, ".debug$S").found do return 46
+		ds := find_coff_section(coff_dbg, ".debug$S")
+		if !ds.found || ds.raw_size < 32 || ds.reloc_count < 4 do return 47
+		if read_u32(coff_dbg, ds.raw_offset) != 4 do return 48 // CV_SIGNATURE_C13
+
+		// Walk `.debug$S` subsections and verify all 4 kinds are present.
+		seen_strtab := false
+		seen_chksms := false
+		seen_syms := false
+		seen_lines := false
+		sub_pos := ds.raw_offset + 4
+		sub_end := ds.raw_offset + ds.raw_size
+		for sub_pos + 8 <= sub_end {
+			kind := read_u32(coff_dbg, sub_pos)
+			slen := int(read_u32(coff_dbg, sub_pos + 4))
+			if kind == 0xF3 do seen_strtab = true
+			else if kind == 0xF4 do seen_chksms = true
+			else if kind == 0xF1 do seen_syms = true
+			else if kind == 0xF2 do seen_lines = true
+			aligned := (slen + 3) & ~3
+			sub_pos += 8 + aligned
+		}
+		if !seen_strtab || !seen_chksms || !seen_syms || !seen_lines do return 49
+
+		// Verify `.debug$S` relocations contain both SECREL (0x000B) and SECTION (0x000A).
+		seen_secrel := false
+		seen_section := false
+		for ri in 0 ..< ds.reloc_count {
+			rtype := read_u16(coff_dbg, ds.reloc_offset + ri * 10 + 8)
+			if rtype == 0x000B do seen_secrel = true
+			else if rtype == 0x000A do seen_section = true
+		}
+		if !seen_secrel || !seen_section do return 50
+
+		// -----------------------------------------------------------------
+		// 3. Modus `.module` (`--target modus`) + `<output>.debug` sidecar
+		// -----------------------------------------------------------------
+		modus_plain_path := "/tmp/fm_debug_info_test_dir/plain.module"
+		modus_dbg_path := "/tmp/fm_debug_info_test_dir/dbg.module"
+		modus_sidecar_path := "/tmp/fm_debug_info_test_dir/dbg.module.debug"
+		modus_plain_sidecar := "/tmp/fm_debug_info_test_dir/plain.module.debug"
+
+		mc1 := [8]string{bin, "build", "--no-cache", "--target", "modus", sample_path, "-o", modus_plain_path}
+		_, _, mrc1, mok1 := run_cmd(mc1[:], alloc)
+		if !mok1 || mrc1 != 0 do return 60
+
+		mc2 := [9]string{bin, "build", "--no-cache", "--target", "modus", "-g", sample_path, "-o", modus_dbg_path}
+		_, _, mrc2, mok2 := run_cmd(mc2[:], alloc)
+		if !mok2 || mrc2 != 0 do return 61
+
+		modus_plain, err_mp := os.read_entire_file(modus_plain_path, alloc)
+		modus_dbg, err_md := os.read_entire_file(modus_dbg_path, alloc)
+		if err_mp != .None || err_md != .None do return 62
+
+		// Core invariant: Modus `.module` bytes are 100% byte-for-byte identical with and without `-g`.
+		if len(modus_plain) != len(modus_dbg) || !memory.bytes_equal(modus_plain, modus_dbg) do return 63
+		if os.exists(modus_plain_sidecar) do return 64
+		if !os.exists(modus_sidecar_path) do return 65
+
+		sidecar, err_sc := os.read_entire_file(modus_sidecar_path, alloc)
+		if err_sc != .None || len(sidecar) < 24 do return 66
+		if sidecar[0] != 'F' || sidecar[1] != 'M' || sidecar[2] != 'D' || sidecar[3] != 'B' do return 67
+		if read_u32(sidecar, 4) != 1 do return 68
+		sc_files := read_u32(sidecar, 8)
+		sc_procs := read_u32(sidecar, 12)
+		sc_lines := read_u32(sidecar, 16)
+		sc_strsz := read_u32(sidecar, 20)
+		if sc_files < 1 || sc_procs < 3 || sc_lines < 3 || sc_strsz < 16 do return 69
+		expected_sc_len := 24 + int(sc_files) * 8 + int(sc_procs) * 24 + int(sc_lines) * 16 + int(sc_strsz)
+		if len(sidecar) != expected_sc_len do return 70
+		sc_str_base := 24 + int(sc_files) * 8 + int(sc_procs) * 24 + int(sc_lines) * 16
+		sc_str_text := transmute(string)sidecar[sc_str_base:]
+		if !strings.contains(sc_str_text, "helper_add") || !strings.contains(sc_str_text, "helper_mul") || !strings.contains(sc_str_text, "entry") do return 71
+
+		// -----------------------------------------------------------------
+		// 4. Symbolized assert/panic message includes enclosing procedure name
+		// -----------------------------------------------------------------
+		assert_src_path := "/tmp/fm_debug_info_test_dir/assert_sym.fm"
+		assert_bin_path := "/tmp/fm_debug_info_test_dir/assert_sym_bin"
+		assert_src := "#module assert_sym\n\n" +
+			"failing_helper :: proc() {\n" +
+			"\tassert(false, \"boom\")\n" +
+			"}\n\n" +
+			"@(test)\n" +
+			"test_symbolized_assert :: proc() {\n" +
+			"\tfailing_helper()\n" +
+			"}\n"
+		if os.write_entire_file(assert_src_path, transmute([]u8)assert_src) != .None do return 80
+
+		ac := [7]string{bin, "build", "--no-cache", "--test", assert_src_path, "-o", assert_bin_path}
+		_, _, arc, aok := run_cmd(ac[:], alloc)
+		if !aok || arc != 0 do return 81
+
+		run_a := [1]string{assert_bin_path}
+		_, a_err, a_rc, a_run_ok := run_cmd(run_a[:], alloc)
+		if !a_run_ok || a_rc == 0 do return 82
+		if !strings.contains(a_err, "in failing_helper") || !strings.contains(a_err, "boom") do return 83
+
+		return 0
+	}
+}

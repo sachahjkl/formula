@@ -4,15 +4,11 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
-- **The typecheck by units and parallel declarations**: pending structural types for bodies, parallel Pass 2 procedure declarations with zero-copy field slabs, and missing names as waits exist with bit-identical output at any thread count; next, a checker that yields in place if a measure shows restarts above a tenth of the check ([src/md/infrastructure/units.md](src/md/infrastructure/units.md)).
-
 ## Next
 
 ## Later
 
 - **The native chain on Modus**: run the Formula compiler directly as a native Modus module built by the `chibicc` bootstrap chain; the Modus image it builds equals the image built on Linux ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)).
-- **The rest of the release mode and the debug objects**: live-range splitting around loops and the Modus debug object writer ([src/md/infrastructure/compiler_architecture.md](src/md/infrastructure/compiler_architecture.md)); preheaders for multi-entry loops are implemented. Measures: identical code bytes with and without debug information.
-- **AVX-512 selection**: enable when a vector loop of Modus measures a gain over AVX2.
 
 ## Maybe
 

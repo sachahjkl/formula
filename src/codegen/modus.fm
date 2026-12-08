@@ -522,8 +522,116 @@ write_modus_module_file :: proc(
 	return checker.sys_write_file(arena, output_path, file, false)
 }
 
+MODUS_DEBUG_VERSION :: u32(1)
+
+// Writes a deterministic Modus debug sidecar (`<output_path>.debug`, magic `"FMDB"`)
+// containing file paths, emitted procedure ranges, and source line entries without
+// altering a single byte of the Modus v9 `.module` binary.
+write_modus_debug_sidecar :: proc(
+	arena:       ^memory.Arena,
+	cg:          ^Codegen,
+	proc_syms:   []u32,
+	output_path: string,
+) -> bool {
+	p := cg.program
+	suffix := ".debug"
+	path_raw, path_ok := memory.arena_allocate_bytes_uninitialized(arena, len(output_path) + len(suffix), 1)
+	if !path_ok do return false
+	if len(output_path) > 0 {
+		_ = memory.bytes_copy(path_raw[:len(output_path)], transmute([]u8)output_path)
+	}
+	_ = memory.bytes_copy(path_raw[len(output_path):], transmute([]u8)suffix)
+	debug_path := transmute(string)path_raw
+
+	str_buf, ok1 := buf_make(arena, 1024)
+	out_buf, ok2 := buf_make(arena, 4096)
+	if !ok1 || !ok2 do return false
+	emit_u8(&str_buf, 0) // offset 0 = empty string
+
+	file_count := p.file_count
+	file_off_raw, ok3 := memory.arena_allocate_bytes_uninitialized(arena, int(file_count + 1) * size_of(u32), align_of(u32))
+	file_len_raw, ok4 := memory.arena_allocate_bytes_uninitialized(arena, int(file_count + 1) * size_of(u32), align_of(u32))
+	if !ok3 || !ok4 do return false
+	file_offs := ([^]u32)(raw_data(file_off_raw))[:file_count + 1]
+	file_lens := ([^]u32)(raw_data(file_len_raw))[:file_count + 1]
+	for fi in u32(0) ..< file_count {
+		fpath := p.files[fi].path
+		file_offs[fi] = str_buf.length
+		file_lens[fi] = u32(len(fpath))
+		buf_append_cstr(&str_buf, fpath)
+	}
+
+	emitted_procs := u32(0)
+	for sid in proc_syms {
+		s := p.symbols[sid]
+		if s.code_size == 0 || s.is_foreign do continue
+		emitted_procs += 1
+	}
+
+	proc_off_raw, ok5 := memory.arena_allocate_bytes_uninitialized(arena, int(emitted_procs + 1) * size_of(u32), align_of(u32))
+	proc_sid_raw, ok6 := memory.arena_allocate_bytes_uninitialized(arena, int(emitted_procs + 1) * size_of(u32), align_of(u32))
+	if !ok5 || !ok6 do return false
+	proc_name_offs := ([^]u32)(raw_data(proc_off_raw))[:emitted_procs + 1]
+	proc_sids := ([^]u32)(raw_data(proc_sid_raw))[:emitted_procs + 1]
+	pi := u32(0)
+	for sid in proc_syms {
+		s := p.symbols[sid]
+		if s.code_size == 0 || s.is_foreign do continue
+		proc_sids[pi] = sid
+		proc_name_offs[pi] = str_buf.length
+		buf_append_cstr(&str_buf, s.name)
+		pi += 1
+	}
+
+	// Header (24 bytes).
+	emit_u8(&out_buf, 'F')
+	emit_u8(&out_buf, 'M')
+	emit_u8(&out_buf, 'D')
+	emit_u8(&out_buf, 'B')
+	emit_u32(&out_buf, MODUS_DEBUG_VERSION)
+	emit_u32(&out_buf, file_count)
+	emit_u32(&out_buf, emitted_procs)
+	emit_u32(&out_buf, cg.debug_line_count)
+	emit_u32(&out_buf, str_buf.length)
+
+	// File table (`file_count * 8` bytes).
+	for fi in u32(0) ..< file_count {
+		emit_u32(&out_buf, file_offs[fi])
+		emit_u32(&out_buf, file_lens[fi])
+	}
+
+	// Procedure table (`emitted_procs * 24` bytes).
+	for idx in u32(0) ..< emitted_procs {
+		sid := proc_sids[idx]
+		s := p.symbols[sid]
+		line, _ := cg_proc_source_location(cg, sid)
+		emit_u32(&out_buf, proc_name_offs[idx])
+		emit_u32(&out_buf, u32(len(s.name)))
+		emit_u32(&out_buf, s.code_offset)
+		emit_u32(&out_buf, s.code_size)
+		emit_u32(&out_buf, u32(s.file_index))
+		emit_u32(&out_buf, line)
+	}
+
+	// Line table (`debug_line_count * 16` bytes).
+	for li in u32(0) ..< cg.debug_line_count {
+		ent := cg.debug_lines[li]
+		emit_u32(&out_buf, ent.code_offset)
+		emit_u32(&out_buf, ent.file_index)
+		emit_u32(&out_buf, ent.line)
+		emit_u32(&out_buf, ent.column)
+	}
+
+	// String table.
+	if str_buf.length > 0 {
+		buf_append_bytes(&out_buf, str_buf.data[:str_buf.length])
+	}
+
+	return checker.sys_write_file(arena, debug_path, out_buf.data[:out_buf.length], false)
+}
+
 // Compiles a checked freestanding Formula module directly into a Modus v9 `.module` binary.
-compile_to_modus :: proc(arena: ^memory.Arena, program: ^checker.Program, output_path: string, release: bool = false, no_simd: bool = false) -> bool {
+compile_to_modus :: proc(arena: ^memory.Arena, program: ^checker.Program, output_path: string, release: bool = false, no_simd: bool = false, debug_info: bool = false) -> bool {
 	// 1. Collect exported procedures in deterministic symbol order.
 	exports_buf: [MODUS_MAX_EXPORTS]Modus_Export_Item
 	roots_buf: [MODUS_MAX_EXPORTS]u32
@@ -601,6 +709,7 @@ compile_to_modus :: proc(arena: ^memory.Arena, program: ^checker.Program, output
 		release       = release,
 		no_simd       = no_simd,
 		cpu_x86_64_v3 = program.cpu_x86_64_v3 && !no_simd,
+		cpu_x86_64_v4 = program.cpu_x86_64_v4 && !no_simd,
 		code          = code_buf,
 		rodata        = ro_buf,
 		rodata_strs   = ([^]Rodata_Str_Entry)(raw_data(rs_bytes))[:RODATA_STR_BUCKETS],
@@ -611,6 +720,7 @@ compile_to_modus :: proc(arena: ^memory.Arena, program: ^checker.Program, output
 		fold_value    = ([^]u64)(raw_data(fv_bytes))[:max_nodes + 1],
 		compact_map   = compact_slice,
 		inline_cache  = ([^]u8)(raw_data(ic_bytes))[:program.symbol_count + 1],
+		debug_info    = debug_info,
 	}
 
 	// 3. Compute reachable procedures, globals, and constant arrays from all exports first.
@@ -640,7 +750,11 @@ compile_to_modus :: proc(arena: ^memory.Arena, program: ^checker.Program, output
 		cg.code.track_branches = saved_track
 	}
 
-	if !emit_all_procedures(&cg, reachable_slice, .Ud2) do return false
+	ps_bytes, ok_ps := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(u32), align_of(u32))
+	if !ok_ps do return false
+	proc_syms := ([^]u32)(raw_data(ps_bytes))[:program.symbol_count + 1]
+	proc_count := 0
+	if !emit_all_procedures(&cg, reachable_slice, .Ud2, proc_syms, &proc_count) do return false
 
 	cg.code.track_branches = false
 	for ei in 0 ..< export_count {
@@ -723,7 +837,7 @@ compile_to_modus :: proc(arena: ^memory.Arena, program: ^checker.Program, output
 		rebase_list[j] = key
 	}
 
-	return write_modus_module_file(
+	if !write_modus_module_file(
 		arena,
 		program,
 		cg.code.data[:cg.code.length],
@@ -734,5 +848,12 @@ compile_to_modus :: proc(arena: ^memory.Arena, program: ^checker.Program, output
 		entry_export,
 		rebase_list[:rebase_count],
 		output_path,
-	)
+	) {
+		return false
+	}
+	if debug_info {
+		cg_collect_proc_debug_lines(&cg, proc_syms[:proc_count])
+		return write_modus_debug_sidecar(arena, &cg, proc_syms[:proc_count], output_path)
+	}
+	return true
 }

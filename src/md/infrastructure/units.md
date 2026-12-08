@@ -61,9 +61,23 @@ The typecheck by units of [compiler_architecture.md](compiler_architecture.md), 
   - 10,000-proc unique-array + `typeid_of` corpus: `check.pass2` 3.29 ms -> 1.47 ms (2.23x), `check.pass4` 17.60 ms -> 8.62 ms (2.04x), `check` 22.24 ms -> 11.22 ms (1.98x).
   - Bit-identical output verified at 1, 4, and 16 threads and under `--schedule-seed` shuffles across all targets.
 
+## Pass 4 restart measure
+
+- **Measured on `src/driver`** (2026-12-08, `--no-cache --release`, `stage3_release` compiling itself):
+  - **Procedures checked in Pass 4**: 2,359 in the main parallel wave, plus 29 in five small demand-driven tail waves (11, 5, 5, 4, 4, each below `PASS4_MIN_PARALLEL_PROCS` = 32), for 2,388 total procedures.
+  - **`--threads 1`**: 2,359 checked sequentially (0 restarts, 0.00%).
+  - **`--threads 4` and `--threads 16`** (identical counts across both thread counts):
+    - Wave 0 succeeded: 2,280 (96.65% of the main wave).
+    - Wave 0 deferred (unique procedures restarted): 79 (3.35% of 2,359; 3.31% of 2,388).
+    - Canonical prefix warmed sequentially before wave 1: 16.
+    - Wave 1 attempted: 63 -> succeeded: 18, deferred to sequential fallback: 45.
+    - Total restart attempts (79 wave-0 deferrals + 45 wave-1 deferrals = 124): 5.26% of 2,359 (5.19% of 2,388).
+  - **Determinism**: `--threads 1`, `--threads 4`, and `--threads 16` produced identical binaries (SHA-256 `3e9f639949713fc81a044f1e4ab227c96128546c29a068eff6fb27459cf3854d`).
+- **Decision**: both unique restarts (3.35%) and total restart attempts (5.26%) stay well below the 10% threshold. The speculative restart design remains in place; a checker that yields in place is not required.
+
 ## The layers
 
 1. **Done: pending types and fields for the bodies.** A speculative body that makes a structural type or `any` coercion passes even with `typeid_of`/`std:reflect`; the canonical join interns its types and rewrites its facts.
 2. **Done: parallel Pass 2 procedure declarations with zero-copy cheap join.** Chunked 64-proc claims, atomic 1,024-field slabs, pending `^T`/`[]T`, and canonical ascending `Symbol_Id` join give 2.94x Pass 2 speedup on the 1M-line corpus with bit-identical output at 1 and 16 threads.
 3. **Done: a missing name as a wait**, and the rounds of the messages replaced by the units that wait (see "The state of layer 3"). Test: `tests/messages_wait.fm` with no check of the whole module again; a count of the units that each round checks.
-4. **The checker that yields in place**, if a measure shows restarts above a tenth of the check.
+4. **Deferred by measurement: the checker that yields in place.** Measured Pass 4 restarts on `src/driver` are 3.35% unique / 5.26% total at 4 and 16 threads (below 10%).

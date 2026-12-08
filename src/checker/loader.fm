@@ -6,6 +6,7 @@
 #import "base:intrinsics"
 #import "base:target"
 #import "std:memory"
+#import "std:os"
 #import "std:strings"
 #import "std:threads"
 #import "std:lang/lexer"
@@ -508,49 +509,200 @@ load_large_file_parallel :: proc(program: ^Program, src: string) -> (ast: parser
 	}, true, false
 }
 
+file_ast_cache_hash_path :: proc "contextless" (path: string) -> u64 {
+	h := FNV1A_OFFSET_BASIS_64
+	pbytes := transmute([]u8)path
+	for b in pbytes {
+		h = (h ~ u64(b)) * FNV1A_PRIME_64
+	}
+	return h
+}
+
+file_ast_cache_find_slot :: proc(cache: ^File_Ast_Cache, path: string, path_hash: u64) -> (slot_index: u32, existed: bool) {
+	cap := u32(len(cache.entries))
+	mask := cap - 1
+	idx := u32(path_hash) & mask
+	for _ in u32(0) ..< cap {
+		entry := &cache.entries[idx]
+		if !entry.occupied {
+			return idx, false
+		}
+		if entry.path_hash == path_hash && entry.path == path {
+			return idx, true
+		}
+		idx = (idx + 1) & mask
+	}
+	return 0, false
+}
+
+// Clones only the mutable `Ast_Node` slice into `program.arena` so `check_program`
+// flag/field writes never mutate the cached AST while sharing `source` and `tokens`.
+file_ast_cache_clone_nodes :: proc(arena: ^memory.Arena, cached_ast: parser.Ast) -> (cloned: parser.Ast, ok: bool) {
+	cloned = cached_ast
+	node_count := int(cached_ast.node_count)
+	if node_count <= 0 {
+		cloned.nodes = nil
+		return cloned, true
+	}
+	byte_len := node_count * size_of(parser.Ast_Node)
+	raw, aok := memory.arena_allocate_bytes_uninitialized(arena, byte_len, align_of(parser.Ast_Node))
+	if !aok do return parser.Ast{}, false
+	_ = memory.bytes_copy(raw, ([^]u8)(raw_data(cached_ast.nodes))[:byte_len])
+	cloned.nodes = ([^]parser.Ast_Node)(raw_data(raw))[:node_count]
+	return cloned, true
+}
+
+file_ast_cache_copy_path :: proc(arena: ^memory.Arena, path: string) -> (copied: string, ok: bool) {
+	if len(path) == 0 do return "", true
+	raw, aok := memory.arena_allocate_bytes(arena, len(path), 1)
+	if !aok do return "", false
+	_ = memory.bytes_copy(raw, transmute([]u8)path)
+	return transmute(string)raw, true
+}
+
 load_single_file :: proc(program: ^Program, path: string, module_index: Module_Id, check_build_tags: bool) -> bool {
-	t0 := program.timing_clock() if program.timing_clock != nil else 0
-	bytes: []u8
-	read_ok: bool
-	if len(program.override_path) > 0 && path == program.override_path {
-		bytes = transmute([]u8)program.override_source
-		read_ok = true
-	} else {
-		bytes, read_ok = sys_read_file(program.arena, path)
-	}
-	if !read_ok {
-		program_error(program, NO_FILE, 0, path)
-		return false
-	}
-	t1 := program.timing_clock() if program.timing_clock != nil else 0
-	if program.timing_clock != nil do program.timing_read_ns += t1 - t0
-	src := transmute(string)bytes
-	if check_build_tags && !source_matches_build_tags(program, src) {
-		return true
-	}
+	is_override := len(program.override_path) > 0 && path == program.override_path
+	src: string
 	ast: parser.Ast
 	parse_ok := false
-	used_chunked := false
-	if program.thread_count >= 2 && len(src) >= CHUNKED_LEX_MIN_BYTES {
-		p_ast, p_ok, p_fb := load_large_file_parallel(program, src)
-		if !p_fb {
-			ast = p_ast
-			parse_ok = p_ok
-			used_chunked = true
+	file_priv := u8(0)
+	loaded_from_cache := false
+
+	if !is_override && program.ast_cache != nil && program.ast_cache.arena != nil && len(program.ast_cache.entries) > 0 {
+		cache := program.ast_cache
+		file_info, stat_err := os.stat(path, Allocator{})
+		if stat_err == .None && !file_info.is_dir {
+			file_size := file_info.size
+			mtime_ns := i64(file_info.modification_time)
+			path_hash := file_ast_cache_hash_path(path)
+			slot_index, existed := file_ast_cache_find_slot(cache, path, path_hash)
+			entry := &cache.entries[slot_index]
+			if existed && entry.file_size == file_size && entry.mtime_ns == mtime_ns {
+				cache.hits += 1
+				src = entry.source
+				if check_build_tags && !source_matches_build_tags(program, src) {
+					return true
+				}
+				cloned_ast, clone_ok := file_ast_cache_clone_nodes(program.arena, entry.ast)
+				if !clone_ok do return false
+				ast = cloned_ast
+				parse_ok = true
+				file_priv = entry.file_private
+				loaded_from_cache = true
+			} else {
+				cache.misses += 1
+				can_store := memory.arena_remaining(cache.arena) >= FILE_AST_CACHE_MIN_HEADROOM && (existed || int(cache.count) * 4 < len(cache.entries) * 3)
+				if can_store {
+					cache_mark := memory.arena_mark(cache.arena)
+					t0 := program.timing_clock() if program.timing_clock != nil else 0
+					bytes, read_ok := sys_read_file(cache.arena, path)
+					if !read_ok {
+						memory.arena_reset(cache.arena, cache_mark)
+						program_error(program, NO_FILE, 0, path)
+						return false
+					}
+					t1 := program.timing_clock() if program.timing_clock != nil else 0
+					if program.timing_clock != nil do program.timing_read_ns += t1 - t0
+					src = transmute(string)bytes
+					if check_build_tags && !source_matches_build_tags(program, src) {
+						memory.arena_reset(cache.arena, cache_mark)
+						return true
+					}
+					t2 := program.timing_clock() if program.timing_clock != nil else 0
+					toks, lex_ok := lexer.tokenize(src, memory.arena_allocator(cache.arena))
+					if !lex_ok {
+						memory.arena_reset(cache.arena, cache_mark)
+						program_error(program, NO_FILE, 0, "lexical error")
+						return false
+					}
+					t3 := program.timing_clock() if program.timing_clock != nil else 0
+					if program.timing_clock != nil do program.timing_lex_ns += t3 - t2
+					cached_ast, cparse_ok := parser.parse_file(src, toks, memory.arena_allocator(cache.arena))
+					t4 := program.timing_clock() if program.timing_clock != nil else 0
+					if program.timing_clock != nil do program.timing_parse_ns += t4 - t3
+					file_priv = extract_file_private(src)
+					if cparse_ok {
+						cached_path := entry.path
+						path_ok := true
+						if !existed {
+							cached_path, path_ok = file_ast_cache_copy_path(cache.arena, path)
+						}
+						if path_ok {
+							entry^ = Cached_File_Ast{
+								path         = cached_path,
+								path_hash    = path_hash,
+								file_size    = file_size,
+								mtime_ns     = mtime_ns,
+								file_private = file_priv,
+								source       = src,
+								ast          = cached_ast,
+								occupied     = true,
+							}
+							if !existed do cache.count += 1
+							cloned_ast, clone_ok := file_ast_cache_clone_nodes(program.arena, cached_ast)
+							if !clone_ok do return false
+							ast = cloned_ast
+						} else {
+							ast = cached_ast
+						}
+						parse_ok = true
+					} else {
+						if existed do entry.file_size = -1
+						ast = cached_ast
+						parse_ok = false
+					}
+					loaded_from_cache = true
+				} else if existed {
+					// Invalidate stale entry when cache arena is full so it cannot match again.
+					entry.file_size = -1
+				}
+			}
 		}
 	}
-	if !used_chunked {
-		t2 := program.timing_clock() if program.timing_clock != nil else 0
-		toks, lex_ok := lexer.tokenize(src, memory.arena_allocator(program.arena))
-		if !lex_ok {
-			program_error(program, NO_FILE, 0, "lexical error")
+
+	if !loaded_from_cache {
+		t0 := program.timing_clock() if program.timing_clock != nil else 0
+		bytes: []u8
+		read_ok: bool
+		if is_override {
+			bytes = transmute([]u8)program.override_source
+			read_ok = true
+		} else {
+			bytes, read_ok = sys_read_file(program.arena, path)
+		}
+		if !read_ok {
+			program_error(program, NO_FILE, 0, path)
 			return false
 		}
-		t3 := program.timing_clock() if program.timing_clock != nil else 0
-		if program.timing_clock != nil do program.timing_lex_ns += t3 - t2
-		ast, parse_ok = parser.parse_file(src, toks, memory.arena_allocator(program.arena))
-		t4 := program.timing_clock() if program.timing_clock != nil else 0
-		if program.timing_clock != nil do program.timing_parse_ns += t4 - t3
+		t1 := program.timing_clock() if program.timing_clock != nil else 0
+		if program.timing_clock != nil do program.timing_read_ns += t1 - t0
+		src = transmute(string)bytes
+		if check_build_tags && !source_matches_build_tags(program, src) {
+			return true
+		}
+		used_chunked := false
+		if program.thread_count >= 2 && len(src) >= CHUNKED_LEX_MIN_BYTES {
+			p_ast, p_ok, p_fb := load_large_file_parallel(program, src)
+			if !p_fb {
+				ast = p_ast
+				parse_ok = p_ok
+				used_chunked = true
+			}
+		}
+		if !used_chunked {
+			t2 := program.timing_clock() if program.timing_clock != nil else 0
+			toks, lex_ok := lexer.tokenize(src, memory.arena_allocator(program.arena))
+			if !lex_ok {
+				program_error(program, NO_FILE, 0, "lexical error")
+				return false
+			}
+			t3 := program.timing_clock() if program.timing_clock != nil else 0
+			if program.timing_clock != nil do program.timing_lex_ns += t3 - t2
+			ast, parse_ok = parser.parse_file(src, toks, memory.arena_allocator(program.arena))
+			t4 := program.timing_clock() if program.timing_clock != nil else 0
+			if program.timing_clock != nil do program.timing_parse_ns += t4 - t3
+		}
+		file_priv = extract_file_private(src)
 	}
 	if int(program.file_count) >= len(program.files) {
 		program_error(program, NO_FILE, 0, "file table capacity exceeded")
@@ -561,7 +713,6 @@ load_single_file :: proc(program: ^Program, path: string, module_index: Module_I
 	nt_bytes, ok1 := memory.arena_allocate_bytes(program.arena, int(ast.node_count + 1) * size_of(u32), align_of(u32))
 	ns_bytes, ok2 := memory.arena_allocate_bytes(program.arena, int(ast.node_count + 1) * size_of(u32), align_of(u32))
 	if !ok1 || !ok2 do return false
-	file_priv := extract_file_private(src)
 	program.files[file_id] = Source_File{
 		path         = path,
 		module_index = module_index,
@@ -961,9 +1112,9 @@ load_program :: proc(program: ^Program, root_path: string, extra_source: string 
 			}
 		}
 
-		// Run file read + lex + parse in parallel when the wave has enough files.
+		// Run file read + lex + parse in parallel when the wave has enough files (and no shared AST cache is attached).
 		used_parallel := false
-		if max_workers >= 2 && task_count >= LOAD_PARALLEL_MIN_TASKS {
+		if program.ast_cache == nil && max_workers >= 2 && task_count >= LOAD_PARALLEL_MIN_TASKS {
 			if !workers_ready {
 				rem := memory.arena_remaining(program.arena)
 				per_worker := rem / (max_workers * 3)
