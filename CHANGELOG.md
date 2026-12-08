@@ -6,6 +6,14 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-08
+
+### Added
+
+- **Multi-entry loop preheaders in `--release`**: the optimizer inserts a dedicated preheader block before natural loops entered from multiple branches or diamonds, enabling loop-invariant code motion, bounds-check elimination, induction-variable strength reduction, auto-vectorization, and unrolling on those loops.
+- **Debug information (`-g` / `--debug-info`) and symbolized assertions.** Emits DWARF v4 (`.debug_abbrev`, `.debug_info`, `.debug_line`) in ELF64 `.o`, CodeView (`.debug$S`) in Windows COFF `.obj`, and `<output>.debug` (`FMDB`) alongside Modus `.module` with byte-for-byte identical `.text` code bytes, and includes procedure names in assertion failure messages.
+- **AVX-512 selection (`--cpu=x86-64-v4`) and loop live-range splitting.** Added 512-bit EVEX vectorization and `has_target_feature("avx512f")` support under `--cpu=x86-64-v4`, cold pass-through live-range eviction around hot loops in `x64_ra.fm`, and cross-edit import AST caching (`File_Ast_Cache`) in `formula lpf`.
+
 ## [0.13.0] - 2026-12-07
 
 ### Added
