@@ -1,0 +1,350 @@
+#module trace
+
+// Freestanding Chrome Trace and Perfetto JSON event recorder.
+//
+// `std:devenv/trace` records timeline events (`Begin`, `End`, `Instant`, `Complete`)
+// into an allocator-backed buffer and serializes them as Chrome Trace Event JSON
+// (`{"traceEvents":[...]}`) compatible with Perfetto UI and `chrome://tracing`.
+// It has zero host OS dependencies and defaults to `intrinsics.read_cycle_counter()`
+// when callers omit an explicit timestamp.
+//
+// ```formula
+// #module example
+//
+// #import "std:devenv/trace"
+// #import "std:os"
+//
+// run_pass :: proc(tracer: ^trace.Tracer) {
+// 	trace.trace_zone(tracer, "run_pass", "compiler")
+// 	_ = trace.trace_instant(tracer, "checkpoint", "compiler")
+// }
+//
+// main :: proc() -> int {
+// 	alloc := os.heap_allocator()
+// 	tracer := trace.tracer_init(alloc, origin = trace.trace_now())
+// 	defer trace.tracer_destroy(&tracer)
+// 	run_pass(&tracer)
+// 	json_text, err := trace.trace_to_json(&tracer, alloc)
+// 	assert(err == .None && len(json_text) > 0)
+// 	return 0
+// }
+// ```
+
+#import "base:intrinsics"
+#import "std:collections"
+#import "std:io"
+#import "std:memory"
+#import "std:strings"
+
+// Chrome Trace Event phase tag.
+Trace_Phase :: enum u8 {
+	Begin    = 'B',
+	End      = 'E',
+	Instant  = 'i',
+	Complete = 'X',
+}
+
+// Single timeline event recorded in a `Tracer`.
+Trace_Event :: struct {
+	name:       string,
+	category:   string,
+	phase:      Trace_Phase,
+	timestamp:  u64,
+	duration:   u64,
+	process_id: u32,
+	thread_id:  u32,
+}
+
+// Allocator-backed Chrome Trace / Perfetto event recorder.
+Tracer :: struct {
+	events:                collections.Array(Trace_Event),
+	origin:                u64,
+	ticks_per_microsecond: u64,
+	process_id:            u32,
+	thread_id:             u32,
+	enabled:               bool,
+}
+
+// Reads the hardware cycle counter for freestanding timestamping.
+trace_now :: proc "contextless" () -> u64 {
+	return u64(intrinsics.read_cycle_counter())
+}
+
+// Initializes a new `Tracer` using `allocator`.
+tracer_init :: proc(
+	allocator:             Allocator = context.allocator,
+	capacity:              int              = 0,
+	process_id:            u32              = 1,
+	thread_id:             u32              = 1,
+	origin:                u64              = 0,
+	ticks_per_microsecond: u64              = 1,
+) -> Tracer {
+	scale := ticks_per_microsecond
+	if scale == 0 {
+		scale = 1
+	}
+	return Tracer{
+		events                = collections.array_make(Trace_Event, capacity, allocator),
+		origin                = origin,
+		ticks_per_microsecond = scale,
+		process_id            = process_id,
+		thread_id             = thread_id,
+		enabled               = true,
+	}
+}
+
+// Releases all memory owned by `tracer`.
+tracer_destroy :: proc(tracer: ^Tracer) {
+	if tracer == nil do return
+	collections.array_destroy(&tracer.events)
+}
+
+// Clears all recorded events from `tracer` while retaining its buffer capacity.
+tracer_clear :: proc "contextless" (tracer: ^Tracer) {
+	if tracer == nil do return
+	collections.array_clear(&tracer.events)
+}
+
+// Returns the number of recorded events in `tracer`.
+tracer_count :: proc "contextless" (tracer: ^Tracer) -> int {
+	if tracer == nil do return 0
+	return len(collections.to_slice(&tracer.events))
+}
+
+// Appends a raw `Trace_Event` to `tracer` when enabled.
+trace_record :: proc(tracer: ^Tracer, event: Trace_Event) -> memory.Allocator_Error {
+	if tracer == nil || !tracer.enabled do return .None
+	recorded := event
+	if recorded.timestamp == 0 {
+		recorded.timestamp = trace_now()
+	}
+	if recorded.process_id == 0 {
+		recorded.process_id = tracer.process_id
+	}
+	if recorded.thread_id == 0 {
+		recorded.thread_id = tracer.thread_id
+	}
+	if len(recorded.category) == 0 {
+		recorded.category = "default"
+	}
+	return collections.append(&tracer.events, recorded)
+}
+
+// Records a duration begin (`"ph":"B"`) event.
+trace_begin :: proc(
+	tracer:    ^Tracer,
+	name:      string,
+	category:  string = "default",
+	timestamp: u64    = 0,
+	thread_id: u32    = 0,
+) -> memory.Allocator_Error {
+	if tracer == nil || !tracer.enabled do return .None
+	ts := timestamp
+	if ts == 0 {
+		ts = trace_now()
+	}
+	tid := thread_id
+	if tid == 0 {
+		tid = tracer.thread_id
+	}
+	return collections.append(&tracer.events, Trace_Event{
+		name       = name,
+		category   = category,
+		phase      = .Begin,
+		timestamp  = ts,
+		duration   = 0,
+		process_id = tracer.process_id,
+		thread_id  = tid,
+	})
+}
+
+// Records a duration end (`"ph":"E"`) event.
+trace_end :: proc(
+	tracer:    ^Tracer,
+	name:      string,
+	category:  string = "default",
+	timestamp: u64    = 0,
+	thread_id: u32    = 0,
+) -> memory.Allocator_Error {
+	if tracer == nil || !tracer.enabled do return .None
+	ts := timestamp
+	if ts == 0 {
+		ts = trace_now()
+	}
+	tid := thread_id
+	if tid == 0 {
+		tid = tracer.thread_id
+	}
+	return collections.append(&tracer.events, Trace_Event{
+		name       = name,
+		category   = category,
+		phase      = .End,
+		timestamp  = ts,
+		duration   = 0,
+		process_id = tracer.process_id,
+		thread_id  = tid,
+	})
+}
+
+// Records an instant (`"ph":"i"`) event at the current or supplied timestamp.
+trace_instant :: proc(
+	tracer:    ^Tracer,
+	name:      string,
+	category:  string = "default",
+	timestamp: u64    = 0,
+	thread_id: u32    = 0,
+) -> memory.Allocator_Error {
+	if tracer == nil || !tracer.enabled do return .None
+	ts := timestamp
+	if ts == 0 {
+		ts = trace_now()
+	}
+	tid := thread_id
+	if tid == 0 {
+		tid = tracer.thread_id
+	}
+	return collections.append(&tracer.events, Trace_Event{
+		name       = name,
+		category   = category,
+		phase      = .Instant,
+		timestamp  = ts,
+		duration   = 0,
+		process_id = tracer.process_id,
+		thread_id  = tid,
+	})
+}
+
+// Records a complete (`"ph":"X"`) event with an explicit start timestamp and duration.
+trace_complete :: proc(
+	tracer:          ^Tracer,
+	name:            string,
+	start_timestamp: u64,
+	duration:        u64,
+	category:        string = "default",
+	thread_id:       u32    = 0,
+) -> memory.Allocator_Error {
+	if tracer == nil || !tracer.enabled do return .None
+	tid := thread_id
+	if tid == 0 {
+		tid = tracer.thread_id
+	}
+	return collections.append(&tracer.events, Trace_Event{
+		name       = name,
+		category   = category,
+		phase      = .Complete,
+		timestamp  = start_timestamp,
+		duration   = duration,
+		process_id = tracer.process_id,
+		thread_id  = tid,
+	})
+}
+
+// Begins a trace zone immediately and defers `trace_end` to the end of the caller's enclosing block.
+trace_zone :: proc(tracer: ^Tracer, name: string, category: string = "default") #expand {
+	_ = trace_begin(tracer, name, category)
+	defer _ = trace_end(tracer, name, category)
+}
+
+@(private = "file")
+hex_digit :: proc "contextless" (nibble: u8) -> u8 {
+	if nibble < 10 {
+		return '0' + nibble
+	}
+	return 'a' + (nibble - 10)
+}
+
+@(private = "file")
+append_json_string :: proc(builder: ^strings.Builder, text: string) -> io.Error {
+	if err := strings.builder_write_byte(builder, '"'); err != .None do return err
+	bytes := transmute([]u8)text
+	for ch in bytes {
+		switch ch {
+		case '"':
+			if _, err := strings.builder_write_string(builder, "\\\""); err != .None do return err
+		case '\\':
+			if _, err := strings.builder_write_string(builder, "\\\\"); err != .None do return err
+		case '\b':
+			if _, err := strings.builder_write_string(builder, "\\b"); err != .None do return err
+		case '\f':
+			if _, err := strings.builder_write_string(builder, "\\f"); err != .None do return err
+		case '\n':
+			if _, err := strings.builder_write_string(builder, "\\n"); err != .None do return err
+		case '\r':
+			if _, err := strings.builder_write_string(builder, "\\r"); err != .None do return err
+		case '\t':
+			if _, err := strings.builder_write_string(builder, "\\t"); err != .None do return err
+		case:
+			if ch < 0x20 {
+				esc := [6]u8{'\\', 'u', '0', '0', hex_digit((ch >> 4) & 0x0f), hex_digit(ch & 0x0f)}
+				if _, err := strings.builder_write_string(builder, transmute(string)esc[:]); err != .None do return err
+			} else {
+				if err := strings.builder_write_byte(builder, ch); err != .None do return err
+			}
+		}
+	}
+	return strings.builder_write_byte(builder, '"')
+}
+
+@(private = "file")
+scale_timestamp :: proc "contextless" (tracer: ^Tracer, raw: u64) -> u64 {
+	relative := raw
+	if tracer.origin > 0 && raw >= tracer.origin {
+		relative = raw - tracer.origin
+	}
+	if tracer.ticks_per_microsecond > 1 {
+		return relative / tracer.ticks_per_microsecond
+	}
+	return relative
+}
+
+// Serializes all events in `tracer` to `builder` in Chrome Trace / Perfetto JSON format.
+trace_write_json :: proc(tracer: ^Tracer, builder: ^strings.Builder) -> io.Error {
+	if builder == nil do return .Invalid_Argument
+	if _, err := strings.builder_write_string(builder, "{\"traceEvents\":["); err != .None do return err
+	if tracer != nil {
+		events := collections.to_slice(&tracer.events)
+		scale := tracer.ticks_per_microsecond
+		if scale == 0 {
+			scale = 1
+		}
+		for ev, idx in events {
+			if idx > 0 {
+				if err := strings.builder_write_byte(builder, ','); err != .None do return err
+			}
+			if _, err := strings.builder_write_string(builder, "{\"name\":"); err != .None do return err
+			if err := append_json_string(builder, ev.name); err != .None do return err
+			if _, err := strings.builder_write_string(builder, ",\"cat\":"); err != .None do return err
+			if err := append_json_string(builder, ev.category); err != .None do return err
+			if _, err := strings.builder_write_string(builder, ",\"ph\":\""); err != .None do return err
+			if err := strings.builder_write_byte(builder, u8(ev.phase)); err != .None do return err
+			if _, err := strings.builder_write_string(builder, "\",\"ts\":"); err != .None do return err
+			if _, err := strings.builder_write_u64(builder, scale_timestamp(tracer, ev.timestamp)); err != .None do return err
+			if ev.phase == .Complete {
+				dur := ev.duration / scale
+				if _, err := strings.builder_write_string(builder, ",\"dur\":"); err != .None do return err
+				if _, err := strings.builder_write_u64(builder, dur); err != .None do return err
+			}
+			if _, err := strings.builder_write_string(builder, ",\"pid\":"); err != .None do return err
+			if _, err := strings.builder_write_u64(builder, u64(ev.process_id)); err != .None do return err
+			if _, err := strings.builder_write_string(builder, ",\"tid\":"); err != .None do return err
+			if _, err := strings.builder_write_u64(builder, u64(ev.thread_id)); err != .None do return err
+			if ev.phase == .Instant {
+				if _, err := strings.builder_write_string(builder, ",\"s\":\"t\""); err != .None do return err
+			}
+			if err := strings.builder_write_byte(builder, '}'); err != .None do return err
+		}
+	}
+	if _, err := strings.builder_write_string(builder, "]}"); err != .None do return err
+	return .None
+}
+
+// Serializes all events in `tracer` to a newly allocated Chrome Trace / Perfetto JSON string.
+trace_to_json :: proc(tracer: ^Tracer, allocator: Allocator = context.allocator) -> (string, io.Error) {
+	cap_hint := 64 + tracer_count(tracer) * 96
+	builder := strings.builder_make(cap_hint, allocator)
+	if err := trace_write_json(tracer, &builder); err != .None {
+		strings.destroy(&builder)
+		return "", err
+	}
+	return strings.to_string(&builder), .None
+}
