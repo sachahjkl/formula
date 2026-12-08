@@ -117,6 +117,302 @@ wasm_emit_expand :: proc(fn: ^Wasm_Func_Ctx, eid: u32, has_dst: bool, dst_local:
 	}
 }
 
+// Walks a candidate inline callee's AST to count nodes and reject unsupported constructs.
+wasm_inline_body_ok :: proc(p: ^checker.Program, fi: checker.File_Id, node: u32, count: ^u32, max_nodes: u32) -> bool {
+	if node == parser.NO_NODE do return true
+	count^ += 1
+	if count^ > max_nodes do return false
+	f := &p.files[fi]
+	if int(node) >= len(f.ast.nodes) do return false
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Or_Return || n.kind == .Stmt_Defer || n.kind == .Expr_Proc_Lit || n.kind == .Stmt_Using {
+		return false
+	}
+	if n.kind == .Expr_Call && f.node_symbols[node] >= checker.EXPAND_SYMBOL_BASE {
+		return false
+	}
+	if n.kind == .Stmt_When {
+		res := f.node_symbols[node]
+		if res == 1 do return wasm_inline_body_ok(p, fi, n.b, count, max_nodes)
+		if res == 2 do return wasm_inline_body_ok(p, fi, n.c, count, max_nodes)
+		return true
+	}
+	if n.kind == .Stmt_Block {
+		for cur := n.a; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			if !wasm_inline_body_ok(p, fi, cur, count, max_nodes) do return false
+		}
+		return true
+	}
+	if n.kind == .Stmt_Var_Decl || n.kind == .Stmt_Assign {
+		for cur := n.a; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			if !wasm_inline_body_ok(p, fi, cur, count, max_nodes) do return false
+		}
+		rhs := n.c if n.kind == .Stmt_Var_Decl else n.b
+		for cur := rhs; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			if !wasm_inline_body_ok(p, fi, cur, count, max_nodes) do return false
+		}
+		return true
+	}
+	if n.kind == .Stmt_Return || n.kind == .Expr_Compound {
+		first := n.b if n.kind == .Expr_Compound else n.a
+		for cur := first; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			if !wasm_inline_body_ok(p, fi, cur, count, max_nodes) do return false
+		}
+		return true
+	}
+	if n.kind == .Expr_Call {
+		if !wasm_inline_body_ok(p, fi, n.a, count, max_nodes) do return false
+		for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			if !wasm_inline_body_ok(p, fi, cur, count, max_nodes) do return false
+		}
+		return true
+	}
+	if n.kind == .Stmt_Switch {
+		if (n.flags & parser.NODE_FLAG_TYPE_SWITCH) != 0 do return false
+		if !wasm_inline_body_ok(p, fi, n.a, count, max_nodes) do return false
+		if !wasm_inline_body_ok(p, fi, n.c, count, max_nodes) do return false
+		for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			cn := f.ast.nodes[cur]
+			for m := cn.a; m != parser.NO_NODE; m = f.ast.nodes[m].next {
+				if !wasm_inline_body_ok(p, fi, m, count, max_nodes) do return false
+			}
+			for st := cn.b; st != parser.NO_NODE; st = f.ast.nodes[st].next {
+				if !wasm_inline_body_ok(p, fi, st, count, max_nodes) do return false
+			}
+		}
+		return true
+	}
+	if n.kind == .Stmt_If || n.kind == .Stmt_For {
+		return wasm_inline_body_ok(p, fi, n.a, count, max_nodes) &&
+			wasm_inline_body_ok(p, fi, n.b, count, max_nodes) &&
+			wasm_inline_body_ok(p, fi, n.c, count, max_nodes) &&
+			wasm_inline_body_ok(p, fi, n.d, count, max_nodes)
+	}
+	if n.kind == .Stmt_For_In {
+		return wasm_inline_body_ok(p, fi, n.b, count, max_nodes) &&
+			wasm_inline_body_ok(p, fi, n.c, count, max_nodes)
+	}
+	if n.kind == .Stmt_For_Range || n.kind == .Expr_Ternary || n.kind == .Expr_Slice {
+		return wasm_inline_body_ok(p, fi, n.a, count, max_nodes) &&
+			wasm_inline_body_ok(p, fi, n.b, count, max_nodes) &&
+			wasm_inline_body_ok(p, fi, n.c, count, max_nodes)
+	}
+	if n.kind == .Stmt_Expr || n.kind == .Stmt_Labeled || n.kind == .Expr_Unary || n.kind == .Expr_Deref || n.kind == .Expr_Selector || n.kind == .Expr_Maybe_Unwrap || n.kind == .Expr_Or_Break || n.kind == .Expr_Or_Continue || n.kind == .Expr_Branch_Hint {
+		return wasm_inline_body_ok(p, fi, n.a, count, max_nodes)
+	}
+	if n.kind == .Expr_Binary || n.kind == .Expr_Index || n.kind == .Expr_Cast || n.kind == .Expr_Transmute || n.kind == .Expr_Type_Assert || n.kind == .Expr_Or_Else || n.kind == .Field_Init || n.kind == .Switch_Range {
+		return wasm_inline_body_ok(p, fi, n.a, count, max_nodes) &&
+			wasm_inline_body_ok(p, fi, n.b, count, max_nodes)
+	}
+	return true
+}
+
+wasm_can_inline_proc :: proc(fn: ^Wasm_Func_Ctx, sym_id: u32) -> bool {
+	if fn.inline_scope_depth >= WASM_MAX_INLINE_DEPTH || fn.expand_depth >= 30 do return false
+	if sym_id == 0 || sym_id == fn.sym_id do return false
+	for d in u32(0) ..< fn.inline_scope_depth {
+		if fn.inline_scopes[d].sym_id == sym_id do return false
+	}
+	p := fn.program
+	if sym_id >= p.symbol_count do return false
+	s := p.symbols[sym_id]
+	if s.kind != .Proc || !s.checked || s.is_foreign || s.is_polymorphic || s.is_asm do return false
+	if s.local_count > WASM_MAX_INLINE_LOCALS do return false
+	if fn.mod.sym_to_func_idx[sym_id] == WASM_NO_IDX do return false
+	pt := p.types[wasm_unwrap_type(p, s.type_id)]
+	if pt.is_c_vararg || pt.is_noreturn do return false
+	for r in u32(0) ..< pt.return_count {
+		if len(p.fields[pt.first_return + r].name) > 0 do return false
+	}
+	for i in u32(0) ..< s.local_count {
+		if p.locals[s.first_local + i].static_symbol != 0 do return false
+	}
+	cf := &p.files[s.file_index]
+	decl := cf.ast.nodes[s.decl_node]
+	if (decl.flags & parser.NODE_FLAG_FORCE_NO_INLINE) != 0 || decl.c == parser.NO_NODE do return false
+	max_nodes := u32(180) if (decl.flags & parser.NODE_FLAG_FORCE_INLINE) != 0 else u32(45)
+	cnt := u32(0)
+	return wasm_inline_body_ok(p, s.file_index, decl.c, &cnt, max_nodes)
+}
+
+wasm_emit_inline_call :: proc(
+	fn:              ^Wasm_Func_Ctx,
+	sym_id:          u32,
+	wasm_arg_locals: []u32,
+	has_dst:         bool,
+	dst_local:       u32,
+	has_sret:        bool,
+	ret_is_scalar:   bool,
+	ret_is_multival: bool,
+	ret_tid:         checker.Type_Id,
+	target_tid:      checker.Type_Id,
+) {
+	p := fn.program
+	s := p.symbols[sym_id]
+	pt := p.types[wasm_unwrap_type(p, s.type_id)]
+	cf := &p.files[s.file_index]
+	decl := cf.ast.nodes[s.decl_node]
+
+	addr_taken: [WASM_MAX_INLINE_LOCALS]bool
+	if s.local_count > 0 {
+		wasm_scan_addr_taken(p, s.file_index, decl.c, s.first_local, s.local_count, addr_taken[:s.local_count])
+	}
+
+	sc := Wasm_Inline_Scope{
+		sym_id      = sym_id,
+		first_local = s.first_local,
+		local_count = s.local_count,
+	}
+	for i in u32(0) ..< s.local_count {
+		sc.local_reg[i] = WASM_NO_IDX
+	}
+
+	// Bind parameters from already-evaluated `wasm_arg_locals`.
+	arg_idx := u32(1) if has_sret else u32(0)
+	for k in u32(0) ..< pt.field_count {
+		pf := p.fields[pt.first_field + k]
+		found_idx := WASM_NO_IDX
+		if len(pf.name) > 0 {
+			for i in u32(0) ..< s.local_count {
+				loc := p.locals[s.first_local + i]
+				if loc.is_param && loc.name == pf.name {
+					found_idx = i
+					break
+				}
+			}
+		} else {
+			pseen := u32(0)
+			for i in u32(0) ..< s.local_count {
+				if p.locals[s.first_local + i].is_param {
+					if pseen == k {
+						found_idx = i
+						break
+					}
+					pseen += 1
+				}
+			}
+		}
+		al := wasm_arg_locals[arg_idx]
+		arg_idx += 1
+		if found_idx == WASM_NO_IDX do continue
+		loc := p.locals[s.first_local + found_idx]
+		if wasm_is_scalar_type(p, pf.type_id) {
+			if !addr_taken[found_idx] && !loc.is_ref {
+				sc.local_reg[found_idx] = al
+			} else {
+				lt := p.types[loc.type_id]
+				off := wasm_alloc_frame_slot(fn, lt.size if lt.size > 0 else 4, lt.align if lt.align > 0 else 1)
+				sc.local_offsets[found_idx] = off
+				wasm_local_get(&fn.code, fn.frame_base_local)
+				wasm_local_get(&fn.code, al)
+				wasm_emit_store(fn, pf.type_id, off)
+			}
+		} else {
+			if !addr_taken[found_idx] && !loc.is_ref {
+				sc.local_reg[found_idx] = al
+			} else {
+				lt := p.types[loc.type_id]
+				off := wasm_alloc_frame_slot(fn, lt.size if lt.size > 0 else 4, lt.align if lt.align > 0 else 1)
+				sc.local_offsets[found_idx] = off
+				dst_l := wasm_alloc_local(fn, WASM_VAL_I32)
+				wasm_local_get(&fn.code, fn.frame_base_local)
+				if off > 0 {
+					wasm_i32_const(&fn.code, i32(off))
+					wasm_op(&fn.code, WASM_OP_I32_ADD)
+				}
+				wasm_local_set(&fn.code, dst_l)
+				wasm_emit_copy_mem(fn, dst_l, al, lt.size)
+			}
+		}
+	}
+
+	// Allocate non-parameter locals (register-promoted when non-addr-taken scalar).
+	for i in u32(0) ..< s.local_count {
+		loc := p.locals[s.first_local + i]
+		if loc.is_param do continue
+		if !addr_taken[i] && !loc.is_ref && wasm_is_scalar_type(p, loc.type_id) {
+			sc.local_reg[i] = wasm_alloc_local(fn, wasm_scalar_valtype(p, loc.type_id))
+		} else {
+			lt := p.types[loc.type_id]
+			slot_sz := u32(4) if loc.is_ref else (lt.size if lt.size > 0 else 4)
+			slot_al := u32(4) if loc.is_ref else (lt.align if lt.align > 0 else 1)
+			sc.local_offsets[i] = wasm_alloc_frame_slot(fn, slot_sz, slot_al)
+		}
+	}
+
+	ret_local := u32(0)
+	mv_locals: [4]u32
+	mv_count := u32(0)
+	if ret_is_scalar {
+		ret_local = wasm_alloc_local(fn, wasm_scalar_valtype(p, ret_tid))
+	} else if ret_is_multival {
+		tup := p.types[wasm_unwrap_type(p, ret_tid)]
+		mv_count = tup.field_count
+		for k in u32(0) ..< tup.field_count {
+			tf := p.fields[tup.first_field + k]
+			mv_locals[k] = wasm_alloc_local(fn, wasm_scalar_valtype(p, tf.type_id))
+		}
+	} else if has_sret {
+		ret_local = wasm_arg_locals[0]
+	}
+
+	wasm_block(&fn.code)
+	fn.control_depth += 1
+	end_d := fn.control_depth
+
+	ef := Wasm_Expand_Frame{
+		ret_type        = ret_tid,
+		proc_type       = s.type_id,
+		is_scalar_ret   = ret_is_scalar,
+		is_multival_ret = ret_is_multival,
+		ret_dst_local   = ret_local,
+		ret_mv_locals   = mv_locals,
+		ret_mv_count    = mv_count,
+		entry_defer     = fn.defer_count,
+		break_depth     = end_d,
+	}
+	fn.expand_stack[fn.expand_depth] = ef
+	fn.expand_depth += 1
+	fn.inline_scopes[fn.inline_scope_depth] = sc
+	fn.inline_scope_depth += 1
+
+	saved_fi := fn.file_index
+	fn.file_index = s.file_index
+	wasm_emit_stmt(fn, decl.c)
+	fn.file_index = saved_fi
+
+	fn.inline_scope_depth -= 1
+	fn.expand_depth -= 1
+	wasm_end(&fn.code)
+	fn.control_depth -= 1
+
+	if ret_is_scalar {
+		if has_dst {
+			wasm_local_get(&fn.code, dst_local)
+			wasm_local_get(&fn.code, ret_local)
+			wasm_emit_scalar_convert(fn, ret_tid, target_tid)
+			wasm_emit_store(fn, target_tid, 0)
+		} else if target_tid != checker.TYPE_VOID {
+			wasm_local_get(&fn.code, ret_local)
+			wasm_emit_scalar_convert(fn, ret_tid, target_tid)
+		}
+	} else if ret_is_multival {
+		tup := p.types[wasm_unwrap_type(p, ret_tid)]
+		if has_dst {
+			for k in u32(0) ..< tup.field_count {
+				tf := p.fields[tup.first_field + k]
+				wasm_local_get(&fn.code, dst_local)
+				wasm_local_get(&fn.code, mv_locals[k])
+				wasm_emit_store(fn, tf.type_id, tf.offset)
+			}
+		} else if target_tid != checker.TYPE_VOID {
+			for k in u32(0) ..< mv_count {
+				wasm_local_get(&fn.code, mv_locals[k])
+			}
+		}
+	}
+}
+
 // Helper to get the k-th argument node from an Expr_Call's arg list.
 wasm_call_arg :: proc(f: ^checker.Source_File, first_arg: u32, idx: u32) -> u32 {
 	cur := first_arg
@@ -1102,6 +1398,12 @@ wasm_emit_call_core :: proc(fn: ^Wasm_Func_Ctx, node: u32, has_dst: bool, dst_lo
 			wasm_arg_locals[wasm_argc] = al
 			wasm_argc += 1
 		}
+	}
+
+	// Inline `#force_inline` and small leaf direct calls into caller Wasm locals.
+	if direct_sym != 0 && wasm_can_inline_proc(fn, direct_sym) {
+		wasm_emit_inline_call(fn, direct_sym, wasm_arg_locals[:wasm_argc], has_dst, dst_local, has_sret, ret_is_scalar, ret_is_multival, ret_tid, target_tid)
+		return
 	}
 
 	// For indirect calls, evaluate callee table index before pushing args.
