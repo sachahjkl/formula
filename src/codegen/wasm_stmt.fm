@@ -1,0 +1,1869 @@
+#module codegen
+
+// WebAssembly statement emitter: blocks, declarations, assignments, returns,
+// defers, ifs, #when, loops, for-range, for-in, switches, and break/continue.
+
+#import "std:memory"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "../checker"
+
+wasm_emit_defers_down_to :: proc(fn: ^Wasm_Func_Ctx, target_count: u32) {
+	if fn.defer_count <= target_count do return
+	// Execute defers in reverse order (LIFO) without losing outer defer entries.
+	saved_count := fn.defer_count
+	i := saved_count
+	for i > target_count {
+		i -= 1
+		d := fn.defers[i]
+		saved_fi := fn.file_index
+		fn.file_index = d.file_index
+		fn.defer_count = i
+		wasm_emit_stmt(fn, d.stmt_node)
+		fn.file_index = saved_fi
+	}
+	fn.defer_count = saved_count
+}
+
+// Returns the Wasm register local index if `lid` is a register-promoted SCALAR local.
+wasm_local_reg_idx :: proc(fn: ^Wasm_Func_Ctx, lid: u32) -> (u32, bool) {
+	if lid >= fn.first_local && lid < fn.first_local + fn.local_count && len(fn.local_reg) > 0 {
+		r := fn.local_reg[lid - fn.first_local]
+		if r != WASM_NO_IDX && wasm_is_scalar_type(fn.program, fn.program.locals[lid].type_id) {
+			return r, true
+		}
+	}
+	return 0, false
+}
+
+// Returns the Wasm i32 pointer parameter index if `lid` is an aggregate param passed by pointer.
+wasm_local_agg_param_ptr :: proc(fn: ^Wasm_Func_Ctx, lid: u32) -> (u32, bool) {
+	if lid >= fn.first_local && lid < fn.first_local + fn.local_count && len(fn.local_reg) > 0 {
+		r := fn.local_reg[lid - fn.first_local]
+		if r != WASM_NO_IDX && !wasm_is_scalar_type(fn.program, fn.program.locals[lid].type_id) {
+			return r, true
+		}
+	}
+	return 0, false
+}
+
+wasm_emit_local_addr :: proc(fn: ^Wasm_Func_Ctx, lid: u32) {
+	loc := fn.program.locals[lid]
+	if loc.static_symbol != 0 {
+		addr := fn.mod.sym_to_data_addr[loc.static_symbol]
+		wasm_i32_const(&fn.code, i32(addr))
+		return
+	}
+	if pidx, is_agg_ptr := wasm_local_agg_param_ptr(fn, lid); is_agg_ptr {
+		wasm_local_get(&fn.code, pidx)
+		return
+	}
+	off := wasm_local_frame_offset(fn, lid)
+	wasm_local_get(&fn.code, fn.frame_base_local)
+	if off > 0 {
+		wasm_i32_const(&fn.code, i32(off))
+		wasm_op(&fn.code, WASM_OP_I32_ADD)
+	}
+	if loc.is_ref {
+		// Reference local stores an i32 pointer in its frame slot.
+		wasm_mem_op(&fn.code, WASM_OP_I32_LOAD, 0, 0)
+	}
+}
+
+wasm_emit_local_slot_addr :: proc(fn: ^Wasm_Func_Ctx, lid: u32) {
+	loc := fn.program.locals[lid]
+	if loc.static_symbol != 0 {
+		addr := fn.mod.sym_to_data_addr[loc.static_symbol]
+		wasm_i32_const(&fn.code, i32(addr))
+		return
+	}
+	if pidx, is_agg_ptr := wasm_local_agg_param_ptr(fn, lid); is_agg_ptr {
+		wasm_local_get(&fn.code, pidx)
+		return
+	}
+	off := wasm_local_frame_offset(fn, lid)
+	wasm_local_get(&fn.code, fn.frame_base_local)
+	if off > 0 {
+		wasm_i32_const(&fn.code, i32(off))
+		wasm_op(&fn.code, WASM_OP_I32_ADD)
+	}
+}
+
+wasm_emit_named_return_store :: proc(fn: ^Wasm_Func_Ctx, dst_sret_local: u32) {
+	p := fn.program
+	pt := p.types[wasm_unwrap_type(p, fn.proc_type)]
+	s := p.symbols[fn.sym_id]
+	if pt.return_count == 0 do return
+	if fn.ret_is_scalar {
+		rf := p.fields[pt.first_return]
+		if len(rf.name) > 0 {
+			for i in u32(0) ..< s.local_count {
+				lid := s.first_local + i
+				if !p.locals[lid].is_param && p.locals[lid].name == rf.name {
+					wasm_emit_local_addr(fn, lid)
+					wasm_emit_load(fn, fn.ret_type, 0)
+					wasm_local_set(&fn.code, fn.ret_scratch_local)
+					return
+				}
+			}
+		}
+		return
+	}
+	if pt.return_count == 1 {
+		rf := p.fields[pt.first_return]
+		if len(rf.name) > 0 {
+			for i in u32(0) ..< s.local_count {
+				lid := s.first_local + i
+				if !p.locals[lid].is_param && p.locals[lid].name == rf.name {
+					src_l := wasm_alloc_local(fn, WASM_VAL_I32)
+					wasm_emit_local_addr(fn, lid)
+					wasm_local_set(&fn.code, src_l)
+					wasm_emit_copy_mem(fn, dst_sret_local, src_l, p.types[fn.ret_type].size)
+					return
+				}
+			}
+		}
+		return
+	}
+	// Multiple named returns packed into tuple at dst_sret_local.
+	tup := p.types[wasm_unwrap_type(p, fn.ret_type)]
+	for rk in u32(0) ..< pt.return_count {
+		rf := p.fields[pt.first_return + rk]
+		if len(rf.name) == 0 do continue
+		for i in u32(0) ..< s.local_count {
+			lid := s.first_local + i
+			if !p.locals[lid].is_param && p.locals[lid].name == rf.name {
+				tf := p.fields[tup.first_field + rk]
+				dst_f := wasm_alloc_local(fn, WASM_VAL_I32)
+				src_f := wasm_alloc_local(fn, WASM_VAL_I32)
+				wasm_local_get(&fn.code, dst_sret_local)
+				if tf.offset > 0 {
+					wasm_i32_const(&fn.code, i32(tf.offset))
+					wasm_op(&fn.code, WASM_OP_I32_ADD)
+				}
+				wasm_local_set(&fn.code, dst_f)
+				wasm_emit_local_addr(fn, lid)
+				wasm_local_set(&fn.code, src_f)
+				wasm_emit_copy_mem(fn, dst_f, src_f, p.types[tf.type_id].size)
+				break
+			}
+		}
+	}
+}
+
+wasm_emit_named_return_mv :: proc(fn: ^Wasm_Func_Ctx) {
+	p := fn.program
+	pt := p.types[wasm_unwrap_type(p, fn.proc_type)]
+	tup := p.types[wasm_unwrap_type(p, fn.ret_type)]
+	for rk in u32(0) ..< tup.field_count {
+		tf := p.fields[tup.first_field + rk]
+		loaded := false
+		if rk < pt.return_count {
+			rf := p.fields[pt.first_return + rk]
+			if len(rf.name) > 0 {
+				for i in u32(0) ..< fn.local_count {
+					lid := fn.first_local + i
+					loc := p.locals[lid]
+					if !loc.is_param && loc.static_symbol == 0 && loc.name == rf.name {
+						wasm_emit_local_addr(fn, lid)
+						wasm_emit_load(fn, tf.type_id, 0)
+						wasm_local_set(&fn.code, fn.ret_mv_locals[rk])
+						loaded = true
+						break
+					}
+				}
+			}
+		}
+		if !loaded {
+			vt := wasm_scalar_valtype(p, tf.type_id)
+			if vt == WASM_VAL_I64 do wasm_i64_const(&fn.code, 0)
+			else if vt == WASM_VAL_F32 do wasm_f32_const(&fn.code, 0)
+			else if vt == WASM_VAL_F64 do wasm_f64_const(&fn.code, 0)
+			else do wasm_i32_const(&fn.code, 0)
+			wasm_local_set(&fn.code, fn.ret_mv_locals[rk])
+		}
+	}
+}
+
+wasm_emit_return_stmt :: proc(fn: ^Wasm_Func_Ctx, expr_list: u32) {
+	p := fn.program
+	f := &p.files[fn.file_index]
+
+	// Handle return inside an #expand macro body.
+	if fn.expand_depth > 0 {
+		ef := &fn.expand_stack[fn.expand_depth - 1]
+		if expr_list != parser.NO_NODE && ef.ret_type != checker.TYPE_INVALID && p.types[wasm_unwrap_type(p, ef.ret_type)].kind != .Void {
+			if ef.is_scalar_ret {
+				wasm_emit_scalar(fn, expr_list, ef.ret_type)
+				wasm_local_set(&fn.code, ef.ret_dst_local)
+			} else {
+				pt := p.types[wasm_unwrap_type(p, ef.proc_type)]
+				if pt.return_count > 1 && f.ast.nodes[expr_list].next != parser.NO_NODE {
+					tup := p.types[wasm_unwrap_type(p, ef.ret_type)]
+					cur := expr_list
+					idx := u32(0)
+					for cur != parser.NO_NODE && idx < tup.field_count {
+						tf := p.fields[tup.first_field + idx]
+						fdst := wasm_alloc_local(fn, WASM_VAL_I32)
+						wasm_local_get(&fn.code, ef.ret_dst_local)
+						if tf.offset > 0 {
+							wasm_i32_const(&fn.code, i32(tf.offset))
+							wasm_op(&fn.code, WASM_OP_I32_ADD)
+						}
+						wasm_local_set(&fn.code, fdst)
+						wasm_emit_into(fn, cur, fdst, tf.type_id)
+						cur = f.ast.nodes[cur].next
+						idx += 1
+					}
+				} else {
+					wasm_emit_into(fn, expr_list, ef.ret_dst_local, ef.ret_type)
+				}
+			}
+		}
+		wasm_emit_defers_down_to(fn, ef.entry_defer)
+		wasm_br(&fn.code, fn.control_depth - ef.break_depth)
+		return
+	}
+
+	pt := p.types[wasm_unwrap_type(p, fn.proc_type)]
+	if expr_list == parser.NO_NODE {
+		// Naked return: populate from named return variables if any.
+		if fn.ret_is_multival {
+			wasm_emit_named_return_mv(fn)
+		} else {
+			wasm_emit_named_return_store(fn, 0)
+		}
+	} else if fn.ret_is_scalar {
+		wasm_emit_scalar(fn, expr_list, fn.ret_type)
+		wasm_local_set(&fn.code, fn.ret_scratch_local)
+	} else if fn.ret_is_multival {
+		tup := p.types[wasm_unwrap_type(p, fn.ret_type)]
+		if f.ast.nodes[expr_list].next != parser.NO_NODE {
+			cur := expr_list
+			idx := u32(0)
+			for cur != parser.NO_NODE && idx < tup.field_count {
+				tf := p.fields[tup.first_field + idx]
+				wasm_emit_scalar(fn, cur, tf.type_id)
+				wasm_local_set(&fn.code, fn.ret_mv_locals[idx])
+				cur = f.ast.nodes[cur].next
+				idx += 1
+			}
+		} else if wasm_call_is_multival_proc(fn, expr_list) {
+			wasm_emit_call_core(fn, expr_list, false, 0, fn.ret_type)
+			for k := int(tup.field_count) - 1; k >= 0; k -= 1 {
+				wasm_local_set(&fn.code, fn.ret_mv_locals[k])
+			}
+		} else {
+			tmp_off := wasm_alloc_frame_slot(fn, tup.size, tup.align)
+			tmp_l := wasm_alloc_local(fn, WASM_VAL_I32)
+			wasm_local_get(&fn.code, fn.frame_base_local)
+			if tmp_off > 0 { wasm_i32_const(&fn.code, i32(tmp_off)); wasm_op(&fn.code, WASM_OP_I32_ADD) }
+			wasm_local_set(&fn.code, tmp_l)
+			wasm_emit_into(fn, expr_list, tmp_l, fn.ret_type)
+			for k in u32(0) ..< tup.field_count {
+				tf := p.fields[tup.first_field + k]
+				wasm_local_get(&fn.code, tmp_l)
+				wasm_emit_load(fn, tf.type_id, tf.offset)
+				wasm_local_set(&fn.code, fn.ret_mv_locals[k])
+			}
+		}
+	} else if fn.has_sret {
+		// sret pointer is Wasm param 0.
+		if pt.return_count > 1 && f.ast.nodes[expr_list].next != parser.NO_NODE {
+			tup := p.types[wasm_unwrap_type(p, fn.ret_type)]
+			cur := expr_list
+			idx := u32(0)
+			for cur != parser.NO_NODE && idx < tup.field_count {
+				tf := p.fields[tup.first_field + idx]
+				fdst := wasm_alloc_local(fn, WASM_VAL_I32)
+				wasm_local_get(&fn.code, 0)
+				if tf.offset > 0 {
+					wasm_i32_const(&fn.code, i32(tf.offset))
+					wasm_op(&fn.code, WASM_OP_I32_ADD)
+				}
+				wasm_local_set(&fn.code, fdst)
+				wasm_emit_into(fn, cur, fdst, tf.type_id)
+				cur = f.ast.nodes[cur].next
+				idx += 1
+			}
+		} else {
+			wasm_emit_into(fn, expr_list, 0, fn.ret_type)
+		}
+	} else {
+		// Void return with an expression (e.g., returning a void call).
+		wasm_emit_expr_discard(fn, expr_list)
+	}
+
+	wasm_emit_defers_down_to(fn, 0)
+	wasm_emit_sp_restore(fn)
+	if fn.ret_is_scalar {
+		wasm_local_get(&fn.code, fn.ret_scratch_local)
+	} else if fn.ret_is_multival {
+		for rk in u32(0) ..< fn.ret_mv_count {
+			wasm_local_get(&fn.code, fn.ret_mv_locals[rk])
+		}
+	}
+	wasm_op(&fn.code, WASM_OP_RETURN)
+}
+
+wasm_is_discard_ident :: proc(fn: ^Wasm_Func_Ctx, node: u32) -> bool {
+	if node == parser.NO_NODE do return true
+	f := &fn.program.files[fn.file_index]
+	n := f.ast.nodes[node]
+	if (n.kind == .Expr_Ident || n.kind == .Field) && checker.node_tok_text(fn.program, fn.file_index, n.token) == "_" {
+		return true
+	}
+	return false
+}
+
+// Unpacks a 2-value `Expr_Type_Assert` (`val, ok := u.(T)`) into two destination addresses.
+wasm_emit_type_assert_pair :: proc(fn: ^Wasm_Func_Ctx, ta_node: u32, val_dst: u32, has_val: bool, val_tid: checker.Type_Id, ok_dst: u32, has_ok: bool) {
+	p := fn.program
+	f := &p.files[fn.file_index]
+	tn := f.ast.nodes[ta_node]
+	u_tid := wasm_unwrap_type(p, f.node_types[tn.a])
+	ut := p.types[u_tid]
+	target_tid := f.node_types[ta_node]
+	if p.types[wasm_unwrap_type(p, target_tid)].kind == .Tuple {
+		target_tid = p.fields[p.types[wasm_unwrap_type(p, target_tid)].first_field].type_id
+	}
+
+	// Materialize union address.
+	u_addr := wasm_alloc_local(fn, WASM_VAL_I32)
+	wasm_emit_addr_or_temp(fn, tn.a)
+	wasm_local_set(&fn.code, u_addr)
+
+	// Find variant tag for target_tid.
+	want_tag := u32(0)
+	for k in u32(0) ..< ut.field_count {
+		if p.fields[ut.first_field + k].type_id == target_tid {
+			want_tag = checker.union_variant_tag(p, u_tid, k)
+			break
+		}
+	}
+
+	// Compare union tag == want_tag.
+	ok_l := wasm_alloc_local(fn, WASM_VAL_I32)
+	if ut.tag_size == 0 {
+		// Niche union (single pointer/slice/proc variant): non-zero payload means tag 1.
+		wasm_local_get(&fn.code, u_addr)
+		if p.types[target_tid].size <= 4 {
+			wasm_mem_op(&fn.code, WASM_OP_I32_LOAD, 0, 0)
+			wasm_i32_const(&fn.code, 0)
+			wasm_op(&fn.code, WASM_OP_I32_NE)
+		} else {
+			wasm_mem_op(&fn.code, WASM_OP_I64_LOAD, 0, 0)
+			wasm_i64_const(&fn.code, 0)
+			wasm_op(&fn.code, WASM_OP_I64_NE)
+		}
+	} else {
+		wasm_local_get(&fn.code, u_addr)
+		if ut.tag_size == 1 {
+			wasm_mem_op(&fn.code, WASM_OP_I32_LOAD8_U, 0, ut.tag_offset)
+		} else if ut.tag_size == 2 {
+			wasm_mem_op(&fn.code, WASM_OP_I32_LOAD16_U, 0, ut.tag_offset)
+		} else {
+			wasm_mem_op(&fn.code, WASM_OP_I32_LOAD, 0, ut.tag_offset)
+		}
+		wasm_i32_const(&fn.code, i32(want_tag))
+		wasm_op(&fn.code, WASM_OP_I32_EQ)
+	}
+	wasm_local_set(&fn.code, ok_l)
+
+	if has_val {
+		sz := p.types[val_tid].size
+		wasm_local_get(&fn.code, ok_l)
+		wasm_if(&fn.code)
+		fn.control_depth += 1
+		wasm_emit_copy_mem(fn, val_dst, u_addr, sz)
+		wasm_else(&fn.code)
+		wasm_emit_zero_mem(fn, val_dst, sz)
+		wasm_end(&fn.code)
+		fn.control_depth -= 1
+	}
+	if has_ok {
+		wasm_local_get(&fn.code, ok_dst)
+		wasm_local_get(&fn.code, ok_l)
+		wasm_mem_op(&fn.code, WASM_OP_I32_STORE8, 0, 0)
+	}
+}
+
+// Emits a single assignment `lhs = rhs` (or compound op `lhs op= rhs`).
+wasm_emit_single_assign :: proc(fn: ^Wasm_Func_Ctx, lhs: u32, rhs: u32, op_kind: lexer.Token_Kind) {
+	p := fn.program
+	f := &p.files[fn.file_index]
+	if wasm_is_discard_ident(fn, lhs) {
+		wasm_emit_expr_discard(fn, rhs)
+		return
+	}
+
+	lhs_tid := f.node_types[lhs]
+	ln := f.ast.nodes[lhs]
+
+	// Bit-field member assignment `x.bf = val` or `x.bf op= val`.
+	if ln.kind == .Expr_Selector && ln.a != parser.NO_NODE {
+		base_t := wasm_unwrap_type(p, f.node_types[ln.a])
+		if p.types[base_t].kind == .Pointer && !p.types[base_t].is_multi {
+			base_t = wasm_unwrap_type(p, p.types[base_t].element_type)
+		}
+		if p.types[base_t].kind == .Bit_Field {
+			wasm_emit_bit_field_assign(fn, lhs, rhs, op_kind)
+			return
+		}
+		// Direct struct field scalar store: fold field offset into the Wasm store immediate.
+		if op_kind == .Assign && wasm_is_scalar_type(p, lhs_tid) && p.types[base_t].kind == .Struct {
+			bt := p.types[base_t]
+			fsym := f.node_symbols[lhs]
+			if fsym < p.field_count && fsym >= bt.first_field && fsym < bt.first_field + bt.field_count {
+				fld := p.fields[fsym]
+				raw_base := wasm_unwrap_type(p, f.node_types[ln.a])
+				if p.types[raw_base].kind == .Pointer && !p.types[raw_base].is_multi {
+					wasm_emit_scalar(fn, ln.a, f.node_types[ln.a])
+				} else {
+					wasm_emit_addr(fn, ln.a)
+				}
+				wasm_emit_scalar(fn, rhs, lhs_tid)
+				wasm_emit_store(fn, lhs_tid, fld.offset)
+				return
+			}
+		}
+	}
+
+	// Register-promoted scalar local assignment `x = rhs` or `x op= rhs`.
+	if ln.kind == .Expr_Ident {
+		lsym := f.node_symbols[lhs]
+		if lsym >= checker.LOCAL_SYMBOL_BASE {
+			lid := lsym - checker.LOCAL_SYMBOL_BASE
+			if ridx, is_reg := wasm_local_reg_idx(fn, lid); is_reg {
+				ltid := p.locals[lid].type_id
+				if op_kind == .Assign {
+					wasm_emit_scalar(fn, rhs, ltid)
+					wasm_emit_int_narrow(fn, ltid)
+					wasm_local_set(&fn.code, ridx)
+					return
+				}
+				bin_op := lexer.Token_Kind.Plus
+				if op_kind == .Plus_Assign do bin_op = .Plus
+				else if op_kind == .Minus_Assign do bin_op = .Minus
+				else if op_kind == .Star_Assign do bin_op = .Star
+				else if op_kind == .Slash_Assign do bin_op = .Slash
+				else if op_kind == .Percent_Assign do bin_op = .Percent
+				else if op_kind == .Ampersand_Assign do bin_op = .Ampersand
+				else if op_kind == .Pipe_Assign do bin_op = .Pipe
+				else if op_kind == .Tilde_Assign do bin_op = .Tilde
+				else if op_kind == .Ampersand_Tilde_Assign do bin_op = .Ampersand_Tilde
+				else if op_kind == .Shift_Left_Assign do bin_op = .Shift_Left
+				else if op_kind == .Shift_Right_Assign do bin_op = .Shift_Right
+				wasm_local_get(&fn.code, ridx)
+				wasm_emit_scalar(fn, rhs, ltid)
+				wasm_emit_binary_op_values(fn, bin_op, ltid)
+				wasm_emit_int_narrow(fn, ltid)
+				wasm_local_set(&fn.code, ridx)
+				return
+			}
+		}
+	}
+
+	addr_l := wasm_alloc_local(fn, WASM_VAL_I32)
+	wasm_emit_addr(fn, lhs)
+	wasm_local_set(&fn.code, addr_l)
+
+	if op_kind == .Assign {
+		wasm_emit_into(fn, rhs, addr_l, lhs_tid)
+		return
+	}
+
+	// Compound assignment (+=, -=, *=, /=, %=, &=, |=, ~=, &~=, <<=, >>=).
+	if wasm_is_scalar_type(p, lhs_tid) {
+		wasm_local_get(&fn.code, addr_l) // addr for final store
+		wasm_local_get(&fn.code, addr_l)
+		wasm_emit_load(fn, lhs_tid, 0)
+		// Map compound assign token to binary op token.
+		bin_op := lexer.Token_Kind.Plus
+		if op_kind == .Plus_Assign do bin_op = .Plus
+		else if op_kind == .Minus_Assign do bin_op = .Minus
+		else if op_kind == .Star_Assign do bin_op = .Star
+		else if op_kind == .Slash_Assign do bin_op = .Slash
+		else if op_kind == .Percent_Assign do bin_op = .Percent
+		else if op_kind == .Ampersand_Assign do bin_op = .Ampersand
+		else if op_kind == .Pipe_Assign do bin_op = .Pipe
+		else if op_kind == .Tilde_Assign do bin_op = .Tilde
+		else if op_kind == .Ampersand_Tilde_Assign do bin_op = .Ampersand_Tilde
+		else if op_kind == .Shift_Left_Assign do bin_op = .Shift_Left
+		else if op_kind == .Shift_Right_Assign do bin_op = .Shift_Right
+
+		wasm_emit_scalar(fn, rhs, lhs_tid)
+		wasm_emit_binary_op_values(fn, bin_op, lhs_tid)
+		wasm_emit_store(fn, lhs_tid, 0)
+	}
+}
+
+wasm_emit_stmt_var_decl :: proc(fn: ^Wasm_Func_Ctx, node: u32) {
+	p := fn.program
+	f := &p.files[fn.file_index]
+	n := f.ast.nodes[node]
+
+	// Collect LHS locals.
+	lhs_nodes: [32]u32
+	lhs_count := u32(0)
+	for cur := n.a; cur != parser.NO_NODE && lhs_count < 32; cur = f.ast.nodes[cur].next {
+		lhs_nodes[lhs_count] = cur
+		lhs_count += 1
+	}
+
+	// Collect RHS expressions.
+	rhs_nodes: [32]u32
+	rhs_count := u32(0)
+	for cur := n.c; cur != parser.NO_NODE && rhs_count < 32; cur = f.ast.nodes[cur].next {
+		rhs_nodes[rhs_count] = cur
+		rhs_count += 1
+	}
+
+	// No initializer -> zero-initialize all declared locals.
+	if rhs_count == 0 {
+		for i in u32(0) ..< lhs_count {
+			nsym := f.node_symbols[lhs_nodes[i]]
+			if nsym < checker.LOCAL_SYMBOL_BASE do continue
+			lid := nsym - checker.LOCAL_SYMBOL_BASE
+			loc := p.locals[lid]
+			if loc.static_symbol != 0 do continue
+			if ridx, is_reg := wasm_local_reg_idx(fn, lid); is_reg {
+				vt := wasm_scalar_valtype(p, loc.type_id)
+				if vt == WASM_VAL_I64 do wasm_i64_const(&fn.code, 0)
+				else if vt == WASM_VAL_F32 do wasm_f32_const(&fn.code, 0)
+				else if vt == WASM_VAL_F64 do wasm_f64_const(&fn.code, 0)
+				else do wasm_i32_const(&fn.code, 0)
+				wasm_local_set(&fn.code, ridx)
+				continue
+			}
+			dst_l := wasm_alloc_local(fn, WASM_VAL_I32)
+			wasm_emit_local_slot_addr(fn, lid)
+			wasm_local_set(&fn.code, dst_l)
+			wasm_emit_zero_mem(fn, dst_l, p.types[loc.type_id].size)
+		}
+		return
+	}
+
+	// Single RHS unpacking into multiple LHS (tuple return or type-assert pair).
+	if rhs_count == 1 && lhs_count > 1 {
+		rn := f.ast.nodes[rhs_nodes[0]]
+		if rn.kind == .Expr_Type_Assert && lhs_count == 2 {
+			val_dst := wasm_alloc_local(fn, WASM_VAL_I32)
+			ok_dst := wasm_alloc_local(fn, WASM_VAL_I32)
+			s0 := f.node_symbols[lhs_nodes[0]]
+			s1 := f.node_symbols[lhs_nodes[1]]
+			has_v := s0 >= checker.LOCAL_SYMBOL_BASE && !wasm_is_discard_ident(fn, lhs_nodes[0])
+			has_o := s1 >= checker.LOCAL_SYMBOL_BASE && !wasm_is_discard_ident(fn, lhs_nodes[1])
+			vtid := checker.TYPE_INVALID
+			if has_v {
+				lid0 := s0 - checker.LOCAL_SYMBOL_BASE
+				vtid = p.locals[lid0].type_id
+				wasm_emit_local_slot_addr(fn, lid0)
+				wasm_local_set(&fn.code, val_dst)
+			}
+			if has_o {
+				lid1 := s1 - checker.LOCAL_SYMBOL_BASE
+				wasm_emit_local_slot_addr(fn, lid1)
+				wasm_local_set(&fn.code, ok_dst)
+			}
+			wasm_emit_type_assert_pair(fn, rhs_nodes[0], val_dst, has_v, vtid, ok_dst, has_o)
+			return
+		}
+		// Tuple return unpacking.
+		tup_tid := f.node_types[rhs_nodes[0]]
+		tup := p.types[wasm_unwrap_type(p, tup_tid)]
+		if wasm_call_is_multival_proc(fn, rhs_nodes[0]) {
+			wasm_emit_call_core(fn, rhs_nodes[0], false, 0, tup_tid)
+			for k := int(tup.field_count) - 1; k >= 0; k -= 1 {
+				idx := u32(k)
+				if idx >= lhs_count {
+					wasm_op(&fn.code, WASM_OP_DROP)
+					continue
+				}
+				nsym := f.node_symbols[lhs_nodes[idx]]
+				if nsym < checker.LOCAL_SYMBOL_BASE || wasm_is_discard_ident(fn, lhs_nodes[idx]) {
+					wasm_op(&fn.code, WASM_OP_DROP)
+					continue
+				}
+				lid := nsym - checker.LOCAL_SYMBOL_BASE
+				tf := p.fields[tup.first_field + idx]
+				if ridx, is_reg := wasm_local_reg_idx(fn, lid); is_reg {
+					wasm_emit_scalar_convert(fn, tf.type_id, p.locals[lid].type_id)
+					wasm_emit_int_narrow(fn, p.locals[lid].type_id)
+					wasm_local_set(&fn.code, ridx)
+				} else {
+					vl := wasm_alloc_local(fn, wasm_scalar_valtype(p, tf.type_id))
+					wasm_local_set(&fn.code, vl)
+					wasm_emit_local_slot_addr(fn, lid)
+					wasm_local_get(&fn.code, vl)
+					wasm_emit_scalar_convert(fn, tf.type_id, p.locals[lid].type_id)
+					wasm_emit_store(fn, p.locals[lid].type_id, 0)
+				}
+			}
+			return
+		}
+		tmp_off := wasm_alloc_frame_slot(fn, tup.size, tup.align)
+		tmp_addr := wasm_alloc_local(fn, WASM_VAL_I32)
+		wasm_local_get(&fn.code, fn.frame_base_local)
+		if tmp_off > 0 {
+			wasm_i32_const(&fn.code, i32(tmp_off))
+			wasm_op(&fn.code, WASM_OP_I32_ADD)
+		}
+		wasm_local_set(&fn.code, tmp_addr)
+		wasm_emit_into(fn, rhs_nodes[0], tmp_addr, tup_tid)
+		for i in u32(0) ..< lhs_count {
+			if i >= tup.field_count do break
+			nsym := f.node_symbols[lhs_nodes[i]]
+			if nsym < checker.LOCAL_SYMBOL_BASE || wasm_is_discard_ident(fn, lhs_nodes[i]) do continue
+			lid := nsym - checker.LOCAL_SYMBOL_BASE
+			tf := p.fields[tup.first_field + i]
+			if ridx, is_reg := wasm_local_reg_idx(fn, lid); is_reg {
+				wasm_local_get(&fn.code, tmp_addr)
+				wasm_emit_load(fn, tf.type_id, tf.offset)
+				wasm_emit_scalar_convert(fn, tf.type_id, p.locals[lid].type_id)
+				wasm_emit_int_narrow(fn, p.locals[lid].type_id)
+				wasm_local_set(&fn.code, ridx)
+				continue
+			}
+			dst_l := wasm_alloc_local(fn, WASM_VAL_I32)
+			src_l := wasm_alloc_local(fn, WASM_VAL_I32)
+			wasm_emit_local_slot_addr(fn, lid)
+			wasm_local_set(&fn.code, dst_l)
+			wasm_local_get(&fn.code, tmp_addr)
+			if tf.offset > 0 {
+				wasm_i32_const(&fn.code, i32(tf.offset))
+				wasm_op(&fn.code, WASM_OP_I32_ADD)
+			}
+			wasm_local_set(&fn.code, src_l)
+			wasm_emit_copy_mem(fn, dst_l, src_l, p.types[tf.type_id].size)
+		}
+		return
+	}
+
+	// 1-to-1 initialization.
+	for i in u32(0) ..< lhs_count {
+		if i >= rhs_count do break
+		rnode := rhs_nodes[i]
+		if f.ast.nodes[rnode].kind == .Expr_Undef do continue
+		nsym := f.node_symbols[lhs_nodes[i]]
+		if nsym < checker.LOCAL_SYMBOL_BASE || wasm_is_discard_ident(fn, lhs_nodes[i]) {
+			wasm_emit_expr_discard(fn, rnode)
+			continue
+		}
+		lid := nsym - checker.LOCAL_SYMBOL_BASE
+		loc := p.locals[lid]
+		if loc.static_symbol != 0 do continue
+		if ridx, is_reg := wasm_local_reg_idx(fn, lid); is_reg {
+			wasm_emit_scalar(fn, rnode, loc.type_id)
+			wasm_emit_int_narrow(fn, loc.type_id)
+			wasm_local_set(&fn.code, ridx)
+			continue
+		}
+		dst_l := wasm_alloc_local(fn, WASM_VAL_I32)
+		wasm_emit_local_slot_addr(fn, lid)
+		wasm_local_set(&fn.code, dst_l)
+		wasm_emit_into(fn, rnode, dst_l, loc.type_id)
+	}
+}
+
+wasm_emit_stmt_assign :: proc(fn: ^Wasm_Func_Ctx, node: u32) {
+	p := fn.program
+	f := &p.files[fn.file_index]
+	n := f.ast.nodes[node]
+	op_kind := f.ast.tokens[n.token].kind
+
+	lhs_nodes: [32]u32
+	lhs_count := u32(0)
+	for cur := n.a; cur != parser.NO_NODE && lhs_count < 32; cur = f.ast.nodes[cur].next {
+		lhs_nodes[lhs_count] = cur
+		lhs_count += 1
+	}
+	rhs_nodes: [32]u32
+	rhs_count := u32(0)
+	for cur := n.b; cur != parser.NO_NODE && rhs_count < 32; cur = f.ast.nodes[cur].next {
+		rhs_nodes[rhs_count] = cur
+		rhs_count += 1
+	}
+
+	if lhs_count == 1 && rhs_count == 1 {
+		wasm_emit_single_assign(fn, lhs_nodes[0], rhs_nodes[0], op_kind)
+		return
+	}
+
+	if rhs_count == 1 && lhs_count > 1 {
+		rn := f.ast.nodes[rhs_nodes[0]]
+		if rn.kind == .Expr_Type_Assert && lhs_count == 2 {
+			val_dst := wasm_alloc_local(fn, WASM_VAL_I32)
+			ok_dst := wasm_alloc_local(fn, WASM_VAL_I32)
+			has_v := !wasm_is_discard_ident(fn, lhs_nodes[0])
+			has_o := !wasm_is_discard_ident(fn, lhs_nodes[1])
+			vtid := f.node_types[lhs_nodes[0]]
+			if has_v {
+				wasm_emit_addr(fn, lhs_nodes[0])
+				wasm_local_set(&fn.code, val_dst)
+			}
+			if has_o {
+				wasm_emit_addr(fn, lhs_nodes[1])
+				wasm_local_set(&fn.code, ok_dst)
+			}
+			wasm_emit_type_assert_pair(fn, rhs_nodes[0], val_dst, has_v, vtid, ok_dst, has_o)
+			return
+		}
+		// Tuple return unpack.
+		tup_tid := f.node_types[rhs_nodes[0]]
+		tup := p.types[wasm_unwrap_type(p, tup_tid)]
+		if wasm_call_is_multival_proc(fn, rhs_nodes[0]) {
+			wasm_emit_call_core(fn, rhs_nodes[0], false, 0, tup_tid)
+			for k := int(tup.field_count) - 1; k >= 0; k -= 1 {
+				idx := u32(k)
+				if idx >= lhs_count || wasm_is_discard_ident(fn, lhs_nodes[idx]) {
+					wasm_op(&fn.code, WASM_OP_DROP)
+					continue
+				}
+				tf := p.fields[tup.first_field + idx]
+				if f.ast.nodes[lhs_nodes[idx]].kind == .Expr_Ident {
+					lsym := f.node_symbols[lhs_nodes[idx]]
+					if lsym >= checker.LOCAL_SYMBOL_BASE {
+						lid := lsym - checker.LOCAL_SYMBOL_BASE
+						if ridx, is_reg := wasm_local_reg_idx(fn, lid); is_reg {
+							wasm_emit_scalar_convert(fn, tf.type_id, p.locals[lid].type_id)
+							wasm_emit_int_narrow(fn, p.locals[lid].type_id)
+							wasm_local_set(&fn.code, ridx)
+							continue
+						}
+					}
+				}
+				vl := wasm_alloc_local(fn, wasm_scalar_valtype(p, tf.type_id))
+				wasm_local_set(&fn.code, vl)
+				lhs_tid := f.node_types[lhs_nodes[idx]]
+				wasm_emit_addr(fn, lhs_nodes[idx])
+				wasm_local_get(&fn.code, vl)
+				wasm_emit_scalar_convert(fn, tf.type_id, lhs_tid)
+				wasm_emit_store(fn, lhs_tid, 0)
+			}
+			return
+		}
+		tmp_off := wasm_alloc_frame_slot(fn, tup.size, tup.align)
+		tmp_addr := wasm_alloc_local(fn, WASM_VAL_I32)
+		wasm_local_get(&fn.code, fn.frame_base_local)
+		if tmp_off > 0 {
+			wasm_i32_const(&fn.code, i32(tmp_off))
+			wasm_op(&fn.code, WASM_OP_I32_ADD)
+		}
+		wasm_local_set(&fn.code, tmp_addr)
+		wasm_emit_into(fn, rhs_nodes[0], tmp_addr, tup_tid)
+		for i in u32(0) ..< lhs_count {
+			if i >= tup.field_count do break
+			if wasm_is_discard_ident(fn, lhs_nodes[i]) do continue
+			tf := p.fields[tup.first_field + i]
+			if f.ast.nodes[lhs_nodes[i]].kind == .Expr_Ident {
+				lsym := f.node_symbols[lhs_nodes[i]]
+				if lsym >= checker.LOCAL_SYMBOL_BASE {
+					lid := lsym - checker.LOCAL_SYMBOL_BASE
+					if ridx, is_reg := wasm_local_reg_idx(fn, lid); is_reg {
+						wasm_local_get(&fn.code, tmp_addr)
+						wasm_emit_load(fn, tf.type_id, tf.offset)
+						wasm_emit_scalar_convert(fn, tf.type_id, p.locals[lid].type_id)
+						wasm_emit_int_narrow(fn, p.locals[lid].type_id)
+						wasm_local_set(&fn.code, ridx)
+						continue
+					}
+				}
+			}
+			dst_l := wasm_alloc_local(fn, WASM_VAL_I32)
+			src_l := wasm_alloc_local(fn, WASM_VAL_I32)
+			wasm_emit_addr(fn, lhs_nodes[i])
+			wasm_local_set(&fn.code, dst_l)
+			wasm_local_get(&fn.code, tmp_addr)
+			if tf.offset > 0 {
+				wasm_i32_const(&fn.code, i32(tf.offset))
+				wasm_op(&fn.code, WASM_OP_I32_ADD)
+			}
+			wasm_local_set(&fn.code, src_l)
+			wasm_emit_copy_mem(fn, dst_l, src_l, p.types[tf.type_id].size)
+		}
+		return
+	}
+
+	// Parallel multi-assign `a, b = b, a`: evaluate all RHS into temps first.
+	tmp_addrs: [32]u32
+	tmp_sizes: [32]u32
+	for i in u32(0) ..< rhs_count {
+		if i >= lhs_count do break
+		ltid := f.node_types[lhs_nodes[i]]
+		if wasm_is_discard_ident(fn, lhs_nodes[i]) {
+			wasm_emit_expr_discard(fn, rhs_nodes[i])
+			continue
+		}
+		lt := p.types[ltid]
+		off := wasm_alloc_frame_slot(fn, lt.size, lt.align)
+		ta := wasm_alloc_local(fn, WASM_VAL_I32)
+		wasm_local_get(&fn.code, fn.frame_base_local)
+		if off > 0 {
+			wasm_i32_const(&fn.code, i32(off))
+			wasm_op(&fn.code, WASM_OP_I32_ADD)
+		}
+		wasm_local_set(&fn.code, ta)
+		wasm_emit_into(fn, rhs_nodes[i], ta, ltid)
+		tmp_addrs[i] = ta
+		tmp_sizes[i] = lt.size
+	}
+	for i in u32(0) ..< lhs_count {
+		if i >= rhs_count do break
+		if wasm_is_discard_ident(fn, lhs_nodes[i]) do continue
+		dst_l := wasm_alloc_local(fn, WASM_VAL_I32)
+		wasm_emit_addr(fn, lhs_nodes[i])
+		wasm_local_set(&fn.code, dst_l)
+		wasm_emit_copy_mem(fn, dst_l, tmp_addrs[i], tmp_sizes[i])
+	}
+}
+
+wasm_emit_stmt_for_range :: proc(fn: ^Wasm_Func_Ctx, node: u32) {
+	p := fn.program
+	f := &p.files[fn.file_index]
+	n := f.ast.nodes[node]
+	label := fn.pending_label
+	fn.pending_label = ""
+	inclusive := (n.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0
+
+	nsym := f.node_symbols[node]
+	has_var := nsym >= checker.LOCAL_SYMBOL_BASE
+	vlid := (nsym - checker.LOCAL_SYMBOL_BASE) if has_var else u32(0)
+	vtid := p.locals[vlid].type_id if has_var else checker.TYPE_INT
+	vt := wasm_scalar_valtype(p, vtid)
+	signed := wasm_type_is_signed(p, vtid)
+
+	cur_l := wasm_alloc_local(fn, vt)
+	end_l := wasm_alloc_local(fn, vt)
+
+	wasm_emit_scalar(fn, n.a, vtid)
+	wasm_local_set(&fn.code, cur_l)
+	wasm_emit_scalar(fn, n.b, vtid)
+	wasm_local_set(&fn.code, end_l)
+
+	// block $break
+	wasm_block(&fn.code)
+	fn.control_depth += 1
+	break_d := fn.control_depth
+
+	// Initial empty-range check: if cur >= end (or cur > end for inclusive) -> br $break
+	wasm_local_get(&fn.code, cur_l)
+	wasm_local_get(&fn.code, end_l)
+	if vt == WASM_VAL_I64 {
+		if inclusive {
+			wasm_op(&fn.code, WASM_OP_I64_GT_S if signed else WASM_OP_I64_GT_U)
+		} else {
+			wasm_op(&fn.code, WASM_OP_I64_GE_S if signed else WASM_OP_I64_GE_U)
+		}
+	} else {
+		if inclusive {
+			wasm_op(&fn.code, WASM_OP_I32_GT_S if signed else WASM_OP_I32_GT_U)
+		} else {
+			wasm_op(&fn.code, WASM_OP_I32_GE_S if signed else WASM_OP_I32_GE_U)
+		}
+	}
+	wasm_br_if(&fn.code, fn.control_depth - break_d)
+
+	// loop $loop
+	wasm_loop(&fn.code)
+	fn.control_depth += 1
+	loop_d := fn.control_depth
+
+	// Store cur into loop variable slot.
+	if has_var {
+		if ridx, is_reg := wasm_local_reg_idx(fn, vlid); is_reg {
+			wasm_local_get(&fn.code, cur_l)
+			wasm_emit_int_narrow(fn, vtid)
+			wasm_local_set(&fn.code, ridx)
+		} else {
+			wasm_emit_local_slot_addr(fn, vlid)
+			wasm_local_get(&fn.code, cur_l)
+			wasm_emit_store(fn, vtid, 0)
+		}
+	}
+
+	// block $continue
+	wasm_block(&fn.code)
+	fn.control_depth += 1
+	cont_d := fn.control_depth
+
+	fn.loops[fn.loop_count] = Wasm_Loop{
+		break_depth    = break_d,
+		continue_depth = cont_d,
+		is_switch      = false,
+		defer_depth    = fn.defer_count,
+		label          = label,
+	}
+	fn.loop_count += 1
+	wasm_emit_stmt(fn, n.c)
+	fn.loop_count -= 1
+
+	wasm_end(&fn.code) // end $continue
+	fn.control_depth -= 1
+
+	// Bottom check & increment (safe for inclusive max values without overflow).
+	if inclusive {
+		wasm_local_get(&fn.code, cur_l)
+		wasm_local_get(&fn.code, end_l)
+		wasm_op(&fn.code, WASM_OP_I64_EQ if vt == WASM_VAL_I64 else WASM_OP_I32_EQ)
+		wasm_br_if(&fn.code, fn.control_depth - break_d)
+	}
+	wasm_local_get(&fn.code, cur_l)
+	if vt == WASM_VAL_I64 {
+		wasm_i64_const(&fn.code, 1)
+		wasm_op(&fn.code, WASM_OP_I64_ADD)
+	} else {
+		wasm_i32_const(&fn.code, 1)
+		wasm_op(&fn.code, WASM_OP_I32_ADD)
+	}
+	wasm_local_tee(&fn.code, cur_l)
+	if !inclusive {
+		wasm_local_get(&fn.code, end_l)
+		if vt == WASM_VAL_I64 {
+			wasm_op(&fn.code, WASM_OP_I64_LT_S if signed else WASM_OP_I64_LT_U)
+		} else {
+			wasm_op(&fn.code, WASM_OP_I32_LT_S if signed else WASM_OP_I32_LT_U)
+		}
+		wasm_br_if(&fn.code, fn.control_depth - loop_d)
+	} else {
+		wasm_op(&fn.code, WASM_OP_DROP)
+		wasm_br(&fn.code, fn.control_depth - loop_d)
+	}
+
+	wasm_end(&fn.code) // end $loop
+	fn.control_depth -= 1
+	wasm_end(&fn.code) // end $break
+	fn.control_depth -= 1
+}
+
+wasm_emit_stmt_for_in :: proc(fn: ^Wasm_Func_Ctx, node: u32) {
+	p := fn.program
+	f := &p.files[fn.file_index]
+	n := f.ast.nodes[node]
+	label := fn.pending_label
+	fn.pending_label = ""
+
+	vlid := f.node_symbols[node] - checker.LOCAL_SYMBOL_BASE
+	ilid := vlid + 1
+	vloc := p.locals[vlid]
+	iloc := p.locals[ilid]
+	iter_tid := wasm_unwrap_type(p, f.node_types[n.b])
+	if iter_tid == checker.TYPE_INVALID || iter_tid == checker.TYPE_TYPEID {
+		bsym := f.node_symbols[n.b]
+		if checker.node_sym_is_type(bsym) {
+			iter_tid = wasm_unwrap_type(p, checker.node_sym_type_id(bsym))
+		} else if bsym > 0 && bsym < checker.CT_SYMBOL_BASE && p.symbols[bsym].kind == .Type {
+			iter_tid = wasm_unwrap_type(p, p.symbols[bsym].type_id)
+		}
+	}
+	it := p.types[iter_tid]
+
+	// Handle iterator-call `for v[, k] in next(&it)` where iterable returns `(val[, key], ok: bool)`.
+	if it.kind == .Tuple && it.field_count >= 2 {
+		tup_off := wasm_alloc_frame_slot(fn, it.size, it.align)
+		tup_l := wasm_alloc_local(fn, WASM_VAL_I32)
+		wasm_local_get(&fn.code, fn.frame_base_local)
+		if tup_off > 0 {
+			wasm_i32_const(&fn.code, i32(tup_off))
+			wasm_op(&fn.code, WASM_OP_I32_ADD)
+		}
+		wasm_local_set(&fn.code, tup_l)
+
+		ok_f := p.fields[it.first_field + it.field_count - 1]
+		f0 := p.fields[it.first_field]
+
+		wasm_block(&fn.code)
+		fn.control_depth += 1
+		break_d := fn.control_depth
+
+		wasm_loop(&fn.code)
+		fn.control_depth += 1
+		loop_d := fn.control_depth
+
+		wasm_emit_into(fn, n.b, tup_l, iter_tid)
+		wasm_local_get(&fn.code, tup_l)
+		wasm_emit_load(fn, ok_f.type_id, ok_f.offset)
+		wasm_op(&fn.code, WASM_OP_I32_EQZ)
+		wasm_br_if(&fn.code, fn.control_depth - break_d)
+
+		// Copy field 0 into vlid.
+		v_dst := wasm_alloc_local(fn, WASM_VAL_I32)
+		wasm_emit_local_slot_addr(fn, vlid)
+		wasm_local_set(&fn.code, v_dst)
+		wasm_emit_copy_mem(fn, v_dst, tup_l, p.types[f0.type_id].size)
+
+		// If 3+ fields, copy field 1 into ilid.
+		if it.field_count >= 3 {
+			f1 := p.fields[it.first_field + 1]
+			i_dst := wasm_alloc_local(fn, WASM_VAL_I32)
+			i_src := wasm_alloc_local(fn, WASM_VAL_I32)
+			wasm_emit_local_slot_addr(fn, ilid)
+			wasm_local_set(&fn.code, i_dst)
+			wasm_local_get(&fn.code, tup_l)
+			if f1.offset > 0 {
+				wasm_i32_const(&fn.code, i32(f1.offset))
+				wasm_op(&fn.code, WASM_OP_I32_ADD)
+			}
+			wasm_local_set(&fn.code, i_src)
+			wasm_emit_copy_mem(fn, i_dst, i_src, p.types[f1.type_id].size)
+		}
+
+		wasm_block(&fn.code)
+		fn.control_depth += 1
+		cont_d := fn.control_depth
+
+		fn.loops[fn.loop_count] = Wasm_Loop{break_depth = break_d, continue_depth = cont_d, defer_depth = fn.defer_count, label = label}
+		fn.loop_count += 1
+		wasm_emit_stmt(fn, n.c)
+		fn.loop_count -= 1
+
+		wasm_end(&fn.code)
+		fn.control_depth -= 1
+
+		wasm_br(&fn.code, fn.control_depth - loop_d)
+
+		wasm_end(&fn.code)
+		fn.control_depth -= 1
+		wasm_end(&fn.code)
+		fn.control_depth -= 1
+		return
+	}
+
+	// Handle `for v in bit_set` iteration.
+	if it.kind == .Bit_Set {
+		bits_l := wasm_alloc_local(fn, WASM_VAL_I64)
+		idx_l := wasm_alloc_local(fn, WASM_VAL_I64)
+		wasm_emit_scalar(fn, n.b, iter_tid)
+		if wasm_scalar_valtype(p, iter_tid) == WASM_VAL_I32 {
+			wasm_op(&fn.code, WASM_OP_I64_EXTEND_I32_U)
+		}
+		wasm_local_set(&fn.code, bits_l)
+		wasm_i64_const(&fn.code, 0)
+		wasm_local_set(&fn.code, idx_l)
+
+		wasm_block(&fn.code)
+		fn.control_depth += 1
+		break_d := fn.control_depth
+
+		wasm_loop(&fn.code)
+		fn.control_depth += 1
+		loop_d := fn.control_depth
+
+		wasm_local_get(&fn.code, bits_l)
+		wasm_op(&fn.code, WASM_OP_I64_EQZ)
+		wasm_br_if(&fn.code, fn.control_depth - break_d)
+
+		// Extract lowest set bit index = ctz(bits) + bit_set_low.
+		bit_l := wasm_alloc_local(fn, WASM_VAL_I64)
+		wasm_local_get(&fn.code, bits_l)
+		wasm_op(&fn.code, WASM_OP_I64_CTZ)
+		wasm_local_set(&fn.code, bit_l)
+
+		// Clear lowest set bit: bits &= bits - 1.
+		wasm_local_get(&fn.code, bits_l)
+		wasm_local_get(&fn.code, bits_l)
+		wasm_i64_const(&fn.code, 1)
+		wasm_op(&fn.code, WASM_OP_I64_SUB)
+		wasm_op(&fn.code, WASM_OP_I64_AND)
+		wasm_local_set(&fn.code, bits_l)
+
+		// Store value = bit + bit_set_low into vlid.
+		wasm_emit_local_slot_addr(fn, vlid)
+		wasm_local_get(&fn.code, bit_l)
+		if it.bit_set_low != 0 {
+			wasm_i64_const(&fn.code, it.bit_set_low)
+			wasm_op(&fn.code, WASM_OP_I64_ADD)
+		}
+		if wasm_scalar_valtype(p, vloc.type_id) == WASM_VAL_I32 {
+			wasm_op(&fn.code, WASM_OP_I32_WRAP_I64)
+		}
+		wasm_emit_store(fn, vloc.type_id, 0)
+
+		// Store iteration index into ilid.
+		wasm_emit_local_slot_addr(fn, ilid)
+		wasm_local_get(&fn.code, idx_l)
+		if wasm_scalar_valtype(p, iloc.type_id) == WASM_VAL_I32 {
+			wasm_op(&fn.code, WASM_OP_I32_WRAP_I64)
+		}
+		wasm_emit_store(fn, iloc.type_id, 0)
+
+		wasm_block(&fn.code)
+		fn.control_depth += 1
+		cont_d := fn.control_depth
+
+		fn.loops[fn.loop_count] = Wasm_Loop{break_depth = break_d, continue_depth = cont_d, defer_depth = fn.defer_count, label = label}
+		fn.loop_count += 1
+		wasm_emit_stmt(fn, n.c)
+		fn.loop_count -= 1
+
+		wasm_end(&fn.code)
+		fn.control_depth -= 1
+
+		wasm_local_get(&fn.code, idx_l)
+		wasm_i64_const(&fn.code, 1)
+		wasm_op(&fn.code, WASM_OP_I64_ADD)
+		wasm_local_set(&fn.code, idx_l)
+		wasm_br(&fn.code, fn.control_depth - loop_d)
+
+		wasm_end(&fn.code)
+		fn.control_depth -= 1
+		wasm_end(&fn.code)
+		fn.control_depth -= 1
+		return
+	}
+
+	// Array, ^Array, Slice, String.
+	base_ptr_l := wasm_alloc_local(fn, WASM_VAL_I32)
+	len_l := wasm_alloc_local(fn, WASM_VAL_I64)
+	elem_sz := p.types[vloc.type_id].size
+	key_low := i64(0)
+
+	ptr_el_t := wasm_unwrap_type(p, it.element_type) if it.kind == .Pointer else checker.TYPE_INVALID
+	is_ptr_arr := it.kind == .Pointer && p.types[ptr_el_t].kind == .Array
+
+	if it.kind == .Enum {
+		// Materialize enum member values into a static table in data_buf and iterate over it.
+		cnt := it.field_count
+		if cnt > 0 {
+			tbl_addr, tbl_off := wasm_alloc_data(fn.mod, cnt * it.size, it.align)
+			for k in u32(0) ..< cnt {
+				ev := p.enum_values[it.first_field + k]
+				wasm_data_put_scalar(fn.mod, tbl_off + k * it.size, iter_tid, u64(ev.value))
+			}
+			wasm_i32_const(&fn.code, i32(tbl_addr))
+			wasm_local_set(&fn.code, base_ptr_l)
+		} else {
+			wasm_i32_const(&fn.code, 0)
+			wasm_local_set(&fn.code, base_ptr_l)
+		}
+		wasm_i64_const(&fn.code, i64(cnt))
+		wasm_local_set(&fn.code, len_l)
+	} else if it.kind == .Array {
+		wasm_emit_addr_or_temp(fn, n.b)
+		wasm_local_set(&fn.code, base_ptr_l)
+		wasm_i64_const(&fn.code, i64(it.array_length))
+		wasm_local_set(&fn.code, len_l)
+		if it.index_enum != checker.TYPE_INVALID do key_low = it.array_low
+	} else if is_ptr_arr {
+		arr_t := p.types[ptr_el_t]
+		wasm_emit_scalar(fn, n.b, iter_tid)
+		wasm_local_set(&fn.code, base_ptr_l)
+		wasm_i64_const(&fn.code, i64(arr_t.array_length))
+		wasm_local_set(&fn.code, len_l)
+		if arr_t.index_enum != checker.TYPE_INVALID do key_low = arr_t.array_low
+	} else {
+		// Slice or String: {ptr: i32 at +0, len: i64 at +8}.
+		sl_addr := wasm_alloc_local(fn, WASM_VAL_I32)
+		wasm_emit_addr_or_temp(fn, n.b)
+		wasm_local_tee(&fn.code, sl_addr)
+		wasm_mem_op(&fn.code, WASM_OP_I32_LOAD, 0, 0)
+		wasm_local_set(&fn.code, base_ptr_l)
+		wasm_local_get(&fn.code, sl_addr)
+		wasm_mem_op(&fn.code, WASM_OP_I64_LOAD, 0, 8)
+		wasm_local_set(&fn.code, len_l)
+	}
+
+	idx_l := wasm_alloc_local(fn, WASM_VAL_I64)
+	wasm_i64_const(&fn.code, 0)
+	wasm_local_set(&fn.code, idx_l)
+
+	wasm_block(&fn.code)
+	fn.control_depth += 1
+	break_d := fn.control_depth
+
+	wasm_loop(&fn.code)
+	fn.control_depth += 1
+	loop_d := fn.control_depth
+
+	// if idx >= len -> br $break
+	wasm_local_get(&fn.code, idx_l)
+	wasm_local_get(&fn.code, len_l)
+	wasm_op(&fn.code, WASM_OP_I64_GE_S)
+	wasm_br_if(&fn.code, fn.control_depth - break_d)
+
+	// Compute element address: base_ptr + i32(idx) * elem_sz.
+	elem_addr_l := wasm_alloc_local(fn, WASM_VAL_I32)
+	wasm_local_get(&fn.code, base_ptr_l)
+	if elem_sz > 0 {
+		wasm_local_get(&fn.code, idx_l)
+		wasm_op(&fn.code, WASM_OP_I32_WRAP_I64)
+		if elem_sz > 1 {
+			wasm_i32_const(&fn.code, i32(elem_sz))
+			wasm_op(&fn.code, WASM_OP_I32_MUL)
+		}
+		wasm_op(&fn.code, WASM_OP_I32_ADD)
+	}
+	wasm_local_set(&fn.code, elem_addr_l)
+
+	// Bind value local (pointer if is_ref, copy otherwise).
+	if vloc.is_ref {
+		wasm_emit_local_slot_addr(fn, vlid)
+		wasm_local_get(&fn.code, elem_addr_l)
+		wasm_mem_op(&fn.code, WASM_OP_I32_STORE, 0, 0)
+	} else if elem_sz > 0 {
+		v_dst := wasm_alloc_local(fn, WASM_VAL_I32)
+		wasm_emit_local_slot_addr(fn, vlid)
+		wasm_local_set(&fn.code, v_dst)
+		wasm_emit_copy_mem(fn, v_dst, elem_addr_l, elem_sz)
+	}
+
+	// Bind index local.
+	wasm_emit_local_slot_addr(fn, ilid)
+	wasm_local_get(&fn.code, idx_l)
+	if key_low != 0 {
+		wasm_i64_const(&fn.code, key_low)
+		wasm_op(&fn.code, WASM_OP_I64_ADD)
+	}
+	if wasm_scalar_valtype(p, iloc.type_id) == WASM_VAL_I32 {
+		wasm_op(&fn.code, WASM_OP_I32_WRAP_I64)
+	}
+	wasm_emit_store(fn, iloc.type_id, 0)
+
+	// block $continue
+	wasm_block(&fn.code)
+	fn.control_depth += 1
+	cont_d := fn.control_depth
+
+	fn.loops[fn.loop_count] = Wasm_Loop{break_depth = break_d, continue_depth = cont_d, defer_depth = fn.defer_count, label = label}
+	fn.loop_count += 1
+	wasm_emit_stmt(fn, n.c)
+	fn.loop_count -= 1
+
+	wasm_end(&fn.code)
+	fn.control_depth -= 1
+
+	wasm_local_get(&fn.code, idx_l)
+	wasm_i64_const(&fn.code, 1)
+	wasm_op(&fn.code, WASM_OP_I64_ADD)
+	wasm_local_set(&fn.code, idx_l)
+	wasm_br(&fn.code, fn.control_depth - loop_d)
+
+	wasm_end(&fn.code)
+	fn.control_depth -= 1
+	wasm_end(&fn.code)
+	fn.control_depth -= 1
+}
+
+wasm_emit_stmt_switch :: proc(fn: ^Wasm_Func_Ctx, node: u32) {
+	p := fn.program
+	f := &p.files[fn.file_index]
+	n := f.ast.nodes[node]
+	label := fn.pending_label
+	fn.pending_label = ""
+
+	defer_base := fn.defer_count
+	fn.scope_depth += 1
+	if n.c != parser.NO_NODE {
+		wasm_emit_stmt(fn, n.c)
+	}
+
+	// Outer block $break for the entire switch.
+	wasm_block(&fn.code)
+	fn.control_depth += 1
+	break_d := fn.control_depth
+
+	fn.loops[fn.loop_count] = Wasm_Loop{
+		break_depth    = break_d,
+		continue_depth = break_d,
+		is_switch      = true,
+		defer_depth    = fn.defer_count,
+		label          = label,
+	}
+	fn.loop_count += 1
+
+	is_type_switch := (n.flags & parser.NODE_FLAG_TYPE_SWITCH) != 0
+	if is_type_switch {
+		union_tid := wasm_unwrap_type(p, f.node_types[node])
+		ut := p.types[union_tid]
+		by_ref := (n.flags & parser.NODE_FLAG_BY_REF) != 0
+		subj_expr_t := wasm_unwrap_type(p, f.node_types[n.a])
+		subj_is_ptr := by_ref || p.types[subj_expr_t].kind == .Pointer
+
+		u_addr := wasm_alloc_local(fn, WASM_VAL_I32)
+		if subj_is_ptr {
+			if p.types[subj_expr_t].kind == .Pointer {
+				wasm_emit_scalar(fn, n.a, subj_expr_t)
+			} else {
+				wasm_emit_addr(fn, n.a)
+			}
+			wasm_local_set(&fn.code, u_addr)
+		} else {
+			wasm_emit_addr_or_temp(fn, n.a)
+			wasm_local_set(&fn.code, u_addr)
+		}
+
+		// Load tag into tag_l.
+		tag_l := wasm_alloc_local(fn, WASM_VAL_I32)
+		if ut.tag_size == 0 {
+			wasm_local_get(&fn.code, u_addr)
+			wasm_mem_op(&fn.code, WASM_OP_I32_LOAD, 0, 0)
+			wasm_i32_const(&fn.code, 0)
+			wasm_op(&fn.code, WASM_OP_I32_NE)
+		} else {
+			wasm_local_get(&fn.code, u_addr)
+			if ut.tag_size == 1 {
+				wasm_mem_op(&fn.code, WASM_OP_I32_LOAD8_U, 0, ut.tag_offset)
+			} else if ut.tag_size == 2 {
+				wasm_mem_op(&fn.code, WASM_OP_I32_LOAD16_U, 0, ut.tag_offset)
+			} else {
+				wasm_mem_op(&fn.code, WASM_OP_I32_LOAD, 0, ut.tag_offset)
+			}
+		}
+		wasm_local_set(&fn.code, tag_l)
+
+		default_case := parser.NO_NODE
+		for c := n.b; c != parser.NO_NODE; c = f.ast.nodes[c].next {
+			cn := f.ast.nodes[c]
+			if cn.a == parser.NO_NODE {
+				default_case = c
+				continue
+			}
+			// Check if tag_l matches any variant in cn.a.
+			first := true
+			for m := cn.a; m != parser.NO_NODE; m = f.ast.nodes[m].next {
+				tag_val := f.node_symbols[m]
+				wasm_local_get(&fn.code, tag_l)
+				wasm_i32_const(&fn.code, i32(tag_val))
+				wasm_op(&fn.code, WASM_OP_I32_EQ)
+				if !first do wasm_op(&fn.code, WASM_OP_I32_OR)
+				first = false
+			}
+			wasm_if(&fn.code)
+			fn.control_depth += 1
+			// Bind case variable if present.
+			csym := f.node_symbols[c]
+			if csym >= checker.LOCAL_SYMBOL_BASE {
+				blid := csym - checker.LOCAL_SYMBOL_BASE
+				bloc := p.locals[blid]
+				if bloc.is_ref {
+					wasm_emit_local_slot_addr(fn, blid)
+					wasm_local_get(&fn.code, u_addr)
+					wasm_mem_op(&fn.code, WASM_OP_I32_STORE, 0, 0)
+				} else {
+					bdst := wasm_alloc_local(fn, WASM_VAL_I32)
+					wasm_emit_local_slot_addr(fn, blid)
+					wasm_local_set(&fn.code, bdst)
+					wasm_emit_copy_mem(fn, bdst, u_addr, p.types[bloc.type_id].size)
+				}
+			}
+			for st := cn.b; st != parser.NO_NODE; st = f.ast.nodes[st].next {
+				wasm_emit_stmt(fn, st)
+			}
+			wasm_br(&fn.code, fn.control_depth - break_d)
+			wasm_end(&fn.code)
+			fn.control_depth -= 1
+		}
+		if default_case != parser.NO_NODE {
+			cn := f.ast.nodes[default_case]
+			for st := cn.b; st != parser.NO_NODE; st = f.ast.nodes[st].next {
+				wasm_emit_stmt(fn, st)
+			}
+		}
+	} else {
+		// Value switch or tagless switch (n.a == NO_NODE).
+		has_subj := n.a != parser.NO_NODE
+		subj_tid := wasm_unwrap_type(p, f.node_types[n.a]) if has_subj else checker.TYPE_INVALID
+		subj_is_str := has_subj && p.types[subj_tid].kind == .String
+		subj_vt := wasm_scalar_valtype(p, subj_tid) if (has_subj && !subj_is_str) else WASM_VAL_I32
+		subj_l := wasm_alloc_local(fn, subj_vt)
+		subj_signed := wasm_type_is_signed(p, subj_tid) if has_subj else false
+
+		if has_subj {
+			if subj_is_str {
+				wasm_emit_addr_or_temp(fn, n.a)
+				wasm_local_set(&fn.code, subj_l)
+			} else {
+				wasm_emit_scalar(fn, n.a, subj_tid)
+				wasm_local_set(&fn.code, subj_l)
+			}
+		}
+
+		// Collect cases so fallthrough works cleanly (via a fallthrough flag local).
+		cases: [256]u32
+		case_count := u32(0)
+		default_idx := u32(0xFFFF_FFFF)
+		for c := n.b; c != parser.NO_NODE && case_count < 256; c = f.ast.nodes[c].next {
+			if f.ast.nodes[c].a == parser.NO_NODE {
+				default_idx = case_count
+			}
+			cases[case_count] = c
+			case_count += 1
+		}
+
+		// Check if any case uses fallthrough.
+		has_fallthrough := false
+		for ci in u32(0) ..< case_count {
+			cn := f.ast.nodes[cases[ci]]
+			for st := cn.b; st != parser.NO_NODE; st = f.ast.nodes[st].next {
+				if f.ast.nodes[st].kind == .Stmt_Fallthrough {
+					has_fallthrough = true
+					break
+				}
+			}
+		}
+
+		// Fast path: emit O(1) Wasm br_table for dense constant integer/enum switches without fallthrough.
+		used_br_table := false
+		if has_subj && !subj_is_str && !has_fallthrough && case_count >= 4 && (subj_vt == WASM_VAL_I32 || subj_vt == WASM_VAL_I64) {
+			nd_cases: [256]u32
+			nd_count := u32(0)
+			for ci in u32(0) ..< case_count {
+				if ci != default_idx {
+					nd_cases[nd_count] = cases[ci]
+					nd_count += 1
+				}
+			}
+			can_table := nd_count >= 3
+			min_v := i64(0)
+			max_v := i64(0)
+			have_mm := false
+			if can_table {
+				for k in u32(0) ..< nd_count {
+					cn := f.ast.nodes[nd_cases[k]]
+					for m := cn.a; m != parser.NO_NODE; m = f.ast.nodes[m].next {
+						mn := f.ast.nodes[m]
+						if mn.kind == .Switch_Range {
+							inc := (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0
+							lo, lo_ok := checker.eval_const_int(p, fn.file_index, mn.a)
+							hi, hi_ok := checker.eval_const_int(p, fn.file_index, mn.b)
+							if !lo_ok && f.ast.nodes[mn.a].kind == .Expr_Selector && p.types[subj_tid].kind == .Enum {
+								lo = wasm_eval_enum_selector(p, fn.file_index, mn.a, subj_tid)
+								lo_ok = true
+							}
+							if !hi_ok && f.ast.nodes[mn.b].kind == .Expr_Selector && p.types[subj_tid].kind == .Enum {
+								hi = wasm_eval_enum_selector(p, fn.file_index, mn.b, subj_tid)
+								hi_ok = true
+							}
+							if !lo_ok || !hi_ok { can_table = false; break }
+							if !inc do hi -= 1
+							if hi < lo do continue
+							if !have_mm { min_v = lo; max_v = hi; have_mm = true }
+							else {
+								if lo < min_v do min_v = lo
+								if hi > max_v do max_v = hi
+							}
+						} else {
+							v, ok := checker.eval_const_int(p, fn.file_index, m)
+							if !ok && mn.kind == .Expr_Selector && p.types[subj_tid].kind == .Enum {
+								v = wasm_eval_enum_selector(p, fn.file_index, m, subj_tid)
+								ok = true
+							}
+							if !ok { can_table = false; break }
+							if !have_mm { min_v = v; max_v = v; have_mm = true }
+							else {
+								if v < min_v do min_v = v
+								if v > max_v do max_v = v
+							}
+						}
+					}
+					if !can_table do break
+				}
+			}
+			span := max_v - min_v + 1 if have_mm else i64(0)
+			if can_table && have_mm && span > 0 && span <= 512 {
+				tbl: [512]u32
+				for idx in i64(0) ..< span do tbl[idx] = nd_count // default depth = nd_count
+				for k in u32(0) ..< nd_count {
+					cn := f.ast.nodes[nd_cases[k]]
+					for m := cn.a; m != parser.NO_NODE; m = f.ast.nodes[m].next {
+						mn := f.ast.nodes[m]
+						if mn.kind == .Switch_Range {
+							inc := (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0
+							lo, lo_ok := checker.eval_const_int(p, fn.file_index, mn.a)
+							hi, hi_ok := checker.eval_const_int(p, fn.file_index, mn.b)
+							if !lo_ok do lo = wasm_eval_enum_selector(p, fn.file_index, mn.a, subj_tid)
+							if !hi_ok do hi = wasm_eval_enum_selector(p, fn.file_index, mn.b, subj_tid)
+							if !inc do hi -= 1
+							for v := lo; v <= hi; v += 1 {
+								if tbl[v - min_v] == nd_count do tbl[v - min_v] = k
+							}
+						} else {
+							v, ok := checker.eval_const_int(p, fn.file_index, m)
+							if !ok do v = wasm_eval_enum_selector(p, fn.file_index, m, subj_tid)
+							if tbl[v - min_v] == nd_count do tbl[v - min_v] = k
+						}
+					}
+				}
+
+				// Open default block + nd_count case blocks.
+				wasm_block(&fn.code)
+				fn.control_depth += 1
+				for _ in u32(0) ..< nd_count {
+					wasm_block(&fn.code)
+					fn.control_depth += 1
+				}
+
+				// Compute index and emit br_table.
+				if subj_vt == WASM_VAL_I64 {
+					diff_l := wasm_alloc_local(fn, WASM_VAL_I64)
+					wasm_local_get(&fn.code, subj_l)
+					if min_v != 0 {
+						wasm_i64_const(&fn.code, min_v)
+						wasm_op(&fn.code, WASM_OP_I64_SUB)
+					}
+					wasm_local_tee(&fn.code, diff_l)
+					wasm_i64_const(&fn.code, span)
+					wasm_op(&fn.code, WASM_OP_I64_GE_U)
+					wasm_br_if(&fn.code, nd_count) // jump to default
+					wasm_local_get(&fn.code, diff_l)
+					wasm_op(&fn.code, WASM_OP_I32_WRAP_I64)
+				} else {
+					wasm_local_get(&fn.code, subj_l)
+					if min_v != 0 {
+						wasm_i32_const(&fn.code, i32(min_v))
+						wasm_op(&fn.code, WASM_OP_I32_SUB)
+					}
+				}
+				wasm_op(&fn.code, WASM_OP_BR_TABLE)
+				wasm_put_u32_leb(&fn.code, u32(span))
+				for idx in i64(0) ..< span {
+					wasm_put_u32_leb(&fn.code, tbl[idx])
+				}
+				wasm_put_u32_leb(&fn.code, nd_count)
+
+				// Emit each case body after closing its block.
+				for k in u32(0) ..< nd_count {
+					wasm_end(&fn.code)
+					fn.control_depth -= 1
+					cn := f.ast.nodes[nd_cases[k]]
+					for st := cn.b; st != parser.NO_NODE; st = f.ast.nodes[st].next {
+						wasm_emit_stmt(fn, st)
+					}
+					wasm_br(&fn.code, fn.control_depth - break_d)
+				}
+
+				// Close default block and emit default body (if any).
+				wasm_end(&fn.code)
+				fn.control_depth -= 1
+				if default_idx != 0xFFFF_FFFF {
+					cn := f.ast.nodes[cases[default_idx]]
+					for st := cn.b; st != parser.NO_NODE; st = f.ast.nodes[st].next {
+						wasm_emit_stmt(fn, st)
+					}
+				}
+				used_br_table = true
+			}
+		}
+
+		if !used_br_table {
+		ft_l := wasm_alloc_local(fn, WASM_VAL_I32)
+		if has_fallthrough {
+			wasm_i32_const(&fn.code, 0)
+			wasm_local_set(&fn.code, ft_l)
+		}
+
+		// Emit non-default cases first (or in source order if fallthrough is present).
+		for ci in u32(0) ..< case_count {
+			if !has_fallthrough && ci == default_idx do continue
+			cn := f.ast.nodes[cases[ci]]
+			if cn.a == parser.NO_NODE {
+				// Default case in fallthrough mode.
+				for st := cn.b; st != parser.NO_NODE; st = f.ast.nodes[st].next {
+					if f.ast.nodes[st].kind == .Stmt_Fallthrough {
+						wasm_i32_const(&fn.code, 1)
+						wasm_local_set(&fn.code, ft_l)
+					} else {
+						wasm_emit_stmt(fn, st)
+					}
+				}
+				if !has_fallthrough do wasm_br(&fn.code, fn.control_depth - break_d)
+				continue
+			}
+
+			// Evaluate match condition.
+			first := true
+			if has_fallthrough {
+				wasm_local_get(&fn.code, ft_l)
+				first = false
+			}
+			for m := cn.a; m != parser.NO_NODE; m = f.ast.nodes[m].next {
+				mn := f.ast.nodes[m]
+				if !has_subj {
+					wasm_emit_bool(fn, m)
+				} else if mn.kind == .Switch_Range {
+					inc := (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0
+					wasm_local_get(&fn.code, subj_l)
+					wasm_emit_scalar(fn, mn.a, subj_tid)
+					if subj_vt == WASM_VAL_I64 {
+						wasm_op(&fn.code, WASM_OP_I64_GE_S if subj_signed else WASM_OP_I64_GE_U)
+					} else {
+						wasm_op(&fn.code, WASM_OP_I32_GE_S if subj_signed else WASM_OP_I32_GE_U)
+					}
+					wasm_local_get(&fn.code, subj_l)
+					wasm_emit_scalar(fn, mn.b, subj_tid)
+					if subj_vt == WASM_VAL_I64 {
+						if inc do wasm_op(&fn.code, WASM_OP_I64_LE_S if subj_signed else WASM_OP_I64_LE_U)
+						else do wasm_op(&fn.code, WASM_OP_I64_LT_S if subj_signed else WASM_OP_I64_LT_U)
+					} else {
+						if inc do wasm_op(&fn.code, WASM_OP_I32_LE_S if subj_signed else WASM_OP_I32_LE_U)
+						else do wasm_op(&fn.code, WASM_OP_I32_LT_S if subj_signed else WASM_OP_I32_LT_U)
+					}
+					wasm_op(&fn.code, WASM_OP_I32_AND)
+				} else if subj_is_str {
+					rhs_str := wasm_alloc_local(fn, WASM_VAL_I32)
+					wasm_emit_addr_or_temp(fn, m)
+					wasm_local_set(&fn.code, rhs_str)
+					wasm_emit_string_eq(fn, subj_l, rhs_str)
+				} else {
+					wasm_local_get(&fn.code, subj_l)
+					wasm_emit_scalar(fn, m, subj_tid)
+					if subj_vt == WASM_VAL_I64 do wasm_op(&fn.code, WASM_OP_I64_EQ)
+					else if subj_vt == WASM_VAL_F32 do wasm_op(&fn.code, WASM_OP_F32_EQ)
+					else if subj_vt == WASM_VAL_F64 do wasm_op(&fn.code, WASM_OP_F64_EQ)
+					else do wasm_op(&fn.code, WASM_OP_I32_EQ)
+				}
+				if !first do wasm_op(&fn.code, WASM_OP_I32_OR)
+				first = false
+			}
+
+			wasm_if(&fn.code)
+			fn.control_depth += 1
+			if has_fallthrough {
+				wasm_i32_const(&fn.code, 0)
+				wasm_local_set(&fn.code, ft_l)
+			}
+			did_ft := false
+			for st := cn.b; st != parser.NO_NODE; st = f.ast.nodes[st].next {
+				if f.ast.nodes[st].kind == .Stmt_Fallthrough {
+					did_ft = true
+					wasm_i32_const(&fn.code, 1)
+					wasm_local_set(&fn.code, ft_l)
+				} else {
+					wasm_emit_stmt(fn, st)
+				}
+			}
+			if !did_ft {
+				wasm_br(&fn.code, fn.control_depth - break_d)
+			}
+			wasm_end(&fn.code)
+			fn.control_depth -= 1
+		}
+
+		// Default case when no fallthrough.
+		if !has_fallthrough && default_idx != 0xFFFF_FFFF {
+			cn := f.ast.nodes[cases[default_idx]]
+			for st := cn.b; st != parser.NO_NODE; st = f.ast.nodes[st].next {
+				wasm_emit_stmt(fn, st)
+			}
+		}
+		}
+	}
+
+	fn.loop_count -= 1
+	wasm_end(&fn.code) // end $break
+	fn.control_depth -= 1
+
+	wasm_emit_defers_down_to(fn, defer_base)
+	fn.defer_count = defer_base
+	fn.scope_depth -= 1
+}
+
+wasm_emit_stmt :: proc(fn: ^Wasm_Func_Ctx, node: u32) {
+	if node == parser.NO_NODE do return
+	p := fn.program
+	f := &p.files[fn.file_index]
+	n := f.ast.nodes[node]
+
+	if n.kind == .Stmt_Block {
+		defer_base := fn.defer_count
+		fn.scope_depth += 1
+		for cur := n.a; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			wasm_emit_stmt(fn, cur)
+		}
+		wasm_emit_defers_down_to(fn, defer_base)
+		fn.defer_count = defer_base
+		fn.scope_depth -= 1
+		return
+	}
+
+	if n.kind == .Stmt_Const_Decl || n.kind == .Stmt_Using {
+		return
+	}
+
+	if n.kind == .Stmt_Defer {
+		if int(fn.defer_count) < WASM_MAX_DEFERS {
+			fn.defers[fn.defer_count] = Wasm_Defer{
+				file_index  = fn.file_index,
+				stmt_node   = n.a,
+				scope_depth = fn.scope_depth,
+			}
+			fn.defer_count += 1
+		}
+		return
+	}
+
+	if n.kind == .Stmt_When {
+		cv, cok := checker.eval_const_int(p, fn.file_index, n.a)
+		if cok && cv != 0 {
+			wasm_emit_stmt(fn, n.b)
+		} else {
+			wasm_emit_stmt(fn, n.c)
+		}
+		return
+	}
+
+	if n.kind == .Stmt_Labeled {
+		prev := fn.pending_label
+		fn.pending_label = checker.node_tok_text(p, fn.file_index, n.token)
+		wasm_emit_stmt(fn, n.a)
+		fn.pending_label = prev
+		return
+	}
+
+	if n.kind == .Stmt_Expr {
+		wasm_emit_expr_discard(fn, n.a)
+		return
+	}
+
+	if n.kind == .Stmt_Var_Decl {
+		wasm_emit_stmt_var_decl(fn, node)
+		return
+	}
+
+	if n.kind == .Stmt_Assign {
+		wasm_emit_stmt_assign(fn, node)
+		return
+	}
+
+	if n.kind == .Stmt_Return {
+		wasm_emit_return_stmt(fn, n.a)
+		return
+	}
+
+	if n.kind == .Stmt_If {
+		has_init := n.d != parser.NO_NODE
+		defer_base := fn.defer_count
+		if has_init {
+			fn.scope_depth += 1
+			wasm_emit_stmt(fn, n.d)
+		}
+		wasm_emit_bool(fn, n.a)
+		wasm_if(&fn.code)
+		fn.control_depth += 1
+		wasm_emit_stmt(fn, n.b)
+		if n.c != parser.NO_NODE {
+			wasm_else(&fn.code)
+			wasm_emit_stmt(fn, n.c)
+		}
+		wasm_end(&fn.code)
+		fn.control_depth -= 1
+		if has_init {
+			wasm_emit_defers_down_to(fn, defer_base)
+			fn.defer_count = defer_base
+			fn.scope_depth -= 1
+		}
+		return
+	}
+
+	if n.kind == .Stmt_For {
+		label := fn.pending_label
+		fn.pending_label = ""
+		has_init := n.a != parser.NO_NODE
+		defer_base := fn.defer_count
+		if has_init {
+			fn.scope_depth += 1
+			wasm_emit_stmt(fn, n.a)
+		}
+
+		wasm_block(&fn.code)
+		fn.control_depth += 1
+		break_d := fn.control_depth
+
+		wasm_loop(&fn.code)
+		fn.control_depth += 1
+		loop_d := fn.control_depth
+
+		if n.b != parser.NO_NODE {
+			wasm_emit_bool(fn, n.b)
+			wasm_op(&fn.code, WASM_OP_I32_EQZ)
+			wasm_br_if(&fn.code, fn.control_depth - break_d)
+		}
+
+		wasm_block(&fn.code)
+		fn.control_depth += 1
+		cont_d := fn.control_depth
+
+		fn.loops[fn.loop_count] = Wasm_Loop{
+			break_depth    = break_d,
+			continue_depth = cont_d,
+			is_switch      = false,
+			defer_depth    = fn.defer_count,
+			label          = label,
+		}
+		fn.loop_count += 1
+		wasm_emit_stmt(fn, n.d)
+		fn.loop_count -= 1
+
+		wasm_end(&fn.code)
+		fn.control_depth -= 1
+
+		if n.c != parser.NO_NODE {
+			wasm_emit_stmt(fn, n.c)
+		}
+		wasm_br(&fn.code, fn.control_depth - loop_d)
+
+		wasm_end(&fn.code)
+		fn.control_depth -= 1
+		wasm_end(&fn.code)
+		fn.control_depth -= 1
+
+		if has_init {
+			wasm_emit_defers_down_to(fn, defer_base)
+			fn.defer_count = defer_base
+			fn.scope_depth -= 1
+		}
+		return
+	}
+
+	if n.kind == .Stmt_For_Range {
+		wasm_emit_stmt_for_range(fn, node)
+		return
+	}
+
+	if n.kind == .Stmt_For_In {
+		wasm_emit_stmt_for_in(fn, node)
+		return
+	}
+
+	if n.kind == .Stmt_Switch {
+		wasm_emit_stmt_switch(fn, node)
+		return
+	}
+
+	if n.kind == .Stmt_Break {
+		target_label := ""
+		if n.a != 0 {
+			target_label = checker.node_tok_text(p, fn.file_index, n.a - 1)
+		}
+		idx := fn.loop_count
+		for idx > 0 {
+			idx -= 1
+			lp := fn.loops[idx]
+			if len(target_label) == 0 || lp.label == target_label {
+				wasm_emit_defers_down_to(fn, lp.defer_depth)
+				wasm_br(&fn.code, fn.control_depth - lp.break_depth)
+				return
+			}
+		}
+		return
+	}
+
+	if n.kind == .Stmt_Continue {
+		target_label := ""
+		if n.a != 0 {
+			target_label = checker.node_tok_text(p, fn.file_index, n.a - 1)
+		}
+		idx := fn.loop_count
+		for idx > 0 {
+			idx -= 1
+			lp := fn.loops[idx]
+			if lp.is_switch && len(target_label) == 0 do continue
+			if len(target_label) == 0 || lp.label == target_label {
+				wasm_emit_defers_down_to(fn, lp.defer_depth)
+				wasm_br(&fn.code, fn.control_depth - lp.continue_depth)
+				return
+			}
+		}
+		return
+	}
+}

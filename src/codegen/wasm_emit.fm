@@ -1,0 +1,1279 @@
+#module codegen
+
+// WebAssembly module assembly, static data layout, constant serialization, and procedure emission.
+
+#import "std:memory"
+#import "std:strings"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "../checker"
+
+// Returns true if `tid` is a 2..4-field tuple of scalars (returned directly via Wasm multi-value).
+wasm_is_multival_tuple :: proc(p: ^checker.Program, tid: checker.Type_Id) -> bool {
+	if tid == checker.TYPE_INVALID do return false
+	cur := wasm_unwrap_type(p, tid)
+	t := p.types[cur]
+	if t.kind != .Tuple || t.field_count < 2 || t.field_count > 4 do return false
+	for k in u32(0) ..< t.field_count {
+		ftid := p.fields[t.first_field + k].type_id
+		if !wasm_is_scalar_type(p, ftid) do return false
+		if p.types[wasm_unwrap_type(p, ftid)].kind == .Bit_Field do return false
+	}
+	return true
+}
+
+wasm_proc_func_type :: proc(p: ^checker.Program, proc_tid: checker.Type_Id) -> Wasm_Func_Type {
+	ft: Wasm_Func_Type
+	if proc_tid == checker.TYPE_INVALID do return ft
+	pt := p.types[wasm_unwrap_type(p, proc_tid)]
+	if pt.kind != .Proc && pt.kind != .Closure do return ft
+
+	// Hidden sret i32 pointer parameter if return type is a non-void aggregate (and not multi-value tuple).
+	ret_tid := pt.return_type
+	has_ret := !pt.is_noreturn && ret_tid != checker.TYPE_INVALID && p.types[wasm_unwrap_type(p, ret_tid)].kind != .Void
+	ret_is_scalar := has_ret && wasm_is_scalar_type(p, ret_tid)
+	ret_is_mv := has_ret && !ret_is_scalar && wasm_is_multival_tuple(p, ret_tid)
+	if has_ret && !ret_is_scalar && !ret_is_mv {
+		ft.params[ft.param_count] = WASM_VAL_I32
+		ft.param_count += 1
+	}
+
+	// Regular parameters.
+	for k in u32(0) ..< pt.field_count {
+		param_tid := p.fields[pt.first_field + k].type_id
+		if param_tid == checker.TYPE_INVALID do continue
+		pt_elem := p.types[wasm_unwrap_type(p, param_tid)]
+		if pt_elem.kind == .Scope || pt_elem.size == 0 do continue
+		if int(ft.param_count) >= WASM_MAX_SIG_PARAMS do break
+		if wasm_is_scalar_type(p, param_tid) {
+			ft.params[ft.param_count] = wasm_scalar_valtype(p, param_tid)
+		} else {
+			ft.params[ft.param_count] = WASM_VAL_I32
+		}
+		ft.param_count += 1
+	}
+
+	// Results: 1 scalar or 2..4 multi-value scalar tuple results.
+	if ret_is_scalar {
+		ft.result_count = 1
+		ft.results[0] = wasm_scalar_valtype(p, ret_tid)
+	} else if ret_is_mv {
+		tup := p.types[wasm_unwrap_type(p, ret_tid)]
+		ft.result_count = tup.field_count
+		for k in u32(0) ..< tup.field_count {
+			ft.results[k] = wasm_scalar_valtype(p, p.fields[tup.first_field + k].type_id)
+		}
+	}
+	return ft
+}
+
+wasm_ensure_table_slot :: proc(m: ^Wasm_Module, sym_id: u32) -> u32 {
+	if sym_id == 0 || int(sym_id) >= len(m.sym_to_table_idx) do return 0
+	if m.sym_to_table_idx[sym_id] != 0 do return m.sym_to_table_idx[sym_id]
+	fidx := m.sym_to_func_idx[sym_id]
+	if fidx == WASM_NO_IDX do return 0
+	if int(m.table_count) >= len(m.table_entries) {
+		new_cap := 64 if len(m.table_entries) == 0 else len(m.table_entries) * 2
+		raw, _ := memory.arena_allocate_bytes(m.arena, new_cap * 4, 4)
+		next := ([^]u32)(raw_data(raw))[:new_cap]
+		for i in u32(0) ..< m.table_count do next[i] = m.table_entries[i]
+		m.table_entries = next
+	}
+	slot := m.table_count + 1 // 1-based; slot 0 is null
+	m.table_entries[m.table_count] = fidx
+	m.table_count += 1
+	m.sym_to_table_idx[sym_id] = slot
+	return slot
+}
+
+wasm_alloc_data :: proc(m: ^Wasm_Module, size: u32, align: u32) -> (addr: u32, data_off: u32) {
+	a := align
+	if a < 1 do a = 1
+	cur_addr := m.data_base + m.data_buf.len
+	aligned_addr := u32(memory.align_forward(int(cur_addr), int(a)))
+	pad := aligned_addr - cur_addr
+	if pad > 0 {
+		wasm_buf_ensure(&m.data_buf, pad)
+		for i in u32(0) ..< pad {
+			m.data_buf.data[m.data_buf.len + i] = 0
+		}
+		m.data_buf.len += pad
+	}
+	off := m.data_buf.len
+	if size > 0 {
+		wasm_buf_ensure(&m.data_buf, size)
+		for i in u32(0) ..< size {
+			m.data_buf.data[off + i] = 0
+		}
+		m.data_buf.len += size
+	}
+	return m.data_base + off, off
+}
+
+wasm_intern_bytes :: proc(m: ^Wasm_Module, bytes: []u8, null_terminate: bool = true) -> u32 {
+	if len(bytes) == 0 && !null_terminate do return m.data_base
+	h := checker.hash_string_u64(transmute(string)bytes)
+	if null_terminate do h ~= 0x9E3779B97F4A7C15
+	bucket := u32(h) & (WASM_STR_BUCKETS - 1)
+	cur := m.str_buckets[bucket]
+	for cur != 0 {
+		ent := &m.str_entries[cur - 1]
+		if ent.hash == h && ent.len == u32(len(bytes)) {
+			off := ent.addr - m.data_base
+			if int(off + ent.len) <= int(m.data_buf.len) {
+				same := true
+				for i in 0 ..< len(bytes) {
+					if m.data_buf.data[off + u32(i)] != bytes[i] {
+						same = false
+						break
+					}
+				}
+				if same && (!null_terminate || (int(off + ent.len) < int(m.data_buf.len) && m.data_buf.data[off + ent.len] == 0)) {
+					return ent.addr
+				}
+			}
+		}
+		cur = ent.next
+	}
+
+	total_sz := u32(len(bytes)) + (u32(1) if null_terminate else u32(0))
+	addr, off := wasm_alloc_data(m, total_sz, 1)
+	if len(bytes) > 0 {
+		_ = memory.bytes_copy(m.data_buf.data[off:off + u32(len(bytes))], bytes)
+	}
+	if null_terminate {
+		m.data_buf.data[off + u32(len(bytes))] = 0
+	}
+
+	if int(m.str_entry_count) >= len(m.str_entries) {
+		new_cap := 256 if len(m.str_entries) == 0 else len(m.str_entries) * 2
+		raw, _ := memory.arena_allocate_bytes(m.arena, new_cap * size_of(Wasm_Str_Entry), align_of(Wasm_Str_Entry))
+		next := ([^]Wasm_Str_Entry)(raw_data(raw))[:new_cap]
+		for i in u32(0) ..< m.str_entry_count do next[i] = m.str_entries[i]
+		m.str_entries = next
+	}
+	idx := m.str_entry_count
+	m.str_entries[idx] = Wasm_Str_Entry{
+		hash = h,
+		addr = addr,
+		len  = u32(len(bytes)),
+		next = m.str_buckets[bucket],
+	}
+	m.str_entry_count += 1
+	m.str_buckets[bucket] = idx + 1
+	return addr
+}
+
+wasm_intern_string :: proc(m: ^Wasm_Module, s: string) -> u32 {
+	return wasm_intern_bytes(m, transmute([]u8)s, true)
+}
+
+wasm_data_put_u16 :: proc(buf: []u8, off: u32, v: u16) {
+	if int(off + 2) > len(buf) do return
+	buf[off + 0] = u8(v)
+	buf[off + 1] = u8(v >> 8)
+}
+
+wasm_data_put_u32 :: proc(buf: []u8, off: u32, v: u32) {
+	if int(off + 4) > len(buf) do return
+	buf[off + 0] = u8(v)
+	buf[off + 1] = u8(v >> 8)
+	buf[off + 2] = u8(v >> 16)
+	buf[off + 3] = u8(v >> 24)
+}
+
+wasm_data_put_u64 :: proc(buf: []u8, off: u32, v: u64) {
+	if int(off + 8) > len(buf) do return
+	buf[off + 0] = u8(v)
+	buf[off + 1] = u8(v >> 8)
+	buf[off + 2] = u8(v >> 16)
+	buf[off + 3] = u8(v >> 24)
+	buf[off + 4] = u8(v >> 32)
+	buf[off + 5] = u8(v >> 40)
+	buf[off + 6] = u8(v >> 48)
+	buf[off + 7] = u8(v >> 56)
+}
+
+wasm_data_put_scalar :: proc(m: ^Wasm_Module, off: u32, tid: checker.Type_Id, val: u64) {
+	p := m.program
+	cur := wasm_unwrap_type(p, tid)
+	t := p.types[cur]
+	v := val
+	if t.is_big_endian {
+		if t.size == 2 {
+			v = ((v & 0xFF) << 8) | ((v >> 8) & 0xFF)
+		} else if t.size == 4 {
+			v = ((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >> 8) & 0xFF00) | ((v >> 24) & 0xFF)
+		} else if t.size == 8 {
+			res := u64(0)
+			for i in u32(0) ..< 8 {
+				res |= ((v >> (i * 8)) & 0xFF) << ((7 - i) * 8)
+			}
+			v = res
+		}
+	}
+	if t.size == 1 {
+		if int(off) < len(m.data_buf.data) do m.data_buf.data[off] = u8(v)
+	} else if t.size == 2 {
+		wasm_data_put_u16(m.data_buf.data, off, u16(v))
+	} else if t.size == 4 {
+		wasm_data_put_u32(m.data_buf.data, off, u32(v))
+	} else if t.size == 8 {
+		wasm_data_put_u64(m.data_buf.data, off, v)
+	}
+}
+
+// Writes a Ct_Value into m.data_buf at `off`.
+wasm_write_ct_value :: proc(m: ^Wasm_Module, off: u32, tid: checker.Type_Id, ct_id: u32) {
+	p := m.program
+	if ct_id == 0 || ct_id >= p.ct_value_count do return
+	cv := p.ct_values[ct_id]
+	cur := wasm_unwrap_type(p, tid)
+	t := p.types[cur]
+
+	if cv.kind == .Int {
+		if t.kind == .Float {
+			if t.size == 4 {
+				f := f32(cv.int_val)
+				wasm_data_put_u32(m.data_buf.data, off, transmute(u32)f)
+			} else {
+				f := f64(cv.int_val)
+				wasm_data_put_u64(m.data_buf.data, off, transmute(u64)f)
+			}
+		} else if t.size == 16 {
+			wasm_data_put_u64(m.data_buf.data, off, u64(cv.int_val))
+			wasm_data_put_u64(m.data_buf.data, off + 8, cv.int_hi)
+		} else {
+			wasm_data_put_scalar(m, off, cur, u64(cv.int_val))
+		}
+		return
+	}
+	if cv.kind == .Float {
+		if t.size == 4 {
+			f := f32(cv.float_val)
+			wasm_data_put_u32(m.data_buf.data, off, transmute(u32)f)
+		} else {
+			wasm_data_put_u64(m.data_buf.data, off, transmute(u64)cv.float_val)
+		}
+		return
+	}
+	if cv.kind == .String {
+		saddr := wasm_intern_string(m, cv.str_val)
+		if t.kind == .Cstring {
+			wasm_data_put_u32(m.data_buf.data, off, saddr)
+		} else {
+			// string / []u8: ptr at +0 (4 bytes + 4 pad), len at +8 (8 bytes)
+			wasm_data_put_u32(m.data_buf.data, off, saddr)
+			wasm_data_put_u64(m.data_buf.data, off + 8, u64(len(cv.str_val)))
+		}
+		return
+	}
+	if cv.kind == .Bytes {
+		bytes := transmute([]u8)cv.str_val
+		if t.kind == .Array {
+			n := int(t.size)
+			if len(bytes) < n do n = len(bytes)
+			if n > 0 && int(off) + n <= len(m.data_buf.data) {
+				_ = memory.bytes_copy(m.data_buf.data[off:off + u32(n)], bytes[:n])
+			}
+		} else if t.kind == .Slice || t.kind == .String {
+			baddr := wasm_intern_bytes(m, bytes, t.kind == .String)
+			wasm_data_put_u32(m.data_buf.data, off, baddr)
+			wasm_data_put_u64(m.data_buf.data, off + 8, u64(len(bytes)))
+		}
+		return
+	}
+	if cv.kind == .Aggregate {
+		if t.kind == .Struct {
+			for k in u32(0) ..< t.field_count {
+				if k >= cv.elem_count do break
+				fld := p.fields[t.first_field + k]
+				wasm_write_ct_value(m, off + fld.offset, fld.type_id, cv.first_elem + k)
+			}
+		} else if t.kind == .Array {
+			elem_sz := p.types[t.element_type].size
+			for k in u32(0) ..< cv.elem_count {
+				if k >= t.array_length do break
+				wasm_write_ct_value(m, off + k * elem_sz, t.element_type, cv.first_elem + k)
+			}
+		} else if t.kind == .Slice {
+			elem_t := p.types[t.element_type]
+			elem_sz := elem_t.size
+			if cv.elem_count > 0 {
+				arr_addr, arr_off := wasm_alloc_data(m, cv.elem_count * elem_sz, elem_t.align)
+				for k in u32(0) ..< cv.elem_count {
+					wasm_write_ct_value(m, arr_off + k * elem_sz, t.element_type, cv.first_elem + k)
+				}
+				wasm_data_put_u32(m.data_buf.data, off, arr_addr)
+				wasm_data_put_u64(m.data_buf.data, off + 8, u64(cv.elem_count))
+			}
+		}
+	}
+}
+
+// Writes a constant AST expression into m.data_buf at `off`.
+wasm_write_const_expr :: proc(m: ^Wasm_Module, off: u32, tid: checker.Type_Id, fi: checker.File_Id, expr_node: u32) {
+	p := m.program
+	if expr_node == parser.NO_NODE || tid == checker.TYPE_INVALID do return
+	f := &p.files[fi]
+	n := f.ast.nodes[expr_node]
+	cur := wasm_unwrap_type(p, tid)
+	t := p.types[cur]
+
+	if n.kind == .Expr_Undef || n.kind == .Expr_Nil do return
+
+	// Check if checker attached a Ct_Value.
+	nsym := f.node_symbols[expr_node]
+	if checker.node_sym_is_ct(nsym) {
+		wasm_write_ct_value(m, off, tid, nsym - checker.CT_SYMBOL_BASE)
+		return
+	}
+
+	// Procedure symbol -> indirect table index.
+	if n.kind == .Expr_Ident && nsym > 0 && nsym < checker.CT_SYMBOL_BASE {
+		s := p.symbols[nsym]
+		if s.kind == .Proc {
+			slot := wasm_ensure_table_slot(m, nsym)
+			wasm_data_put_u32(m.data_buf.data, off, slot)
+			return
+		}
+		if s.kind == .Const && s.const_ct_id != 0 {
+			wasm_write_ct_value(m, off, tid, s.const_ct_id)
+			return
+		}
+		if s.kind == .Const && s.const_is_string {
+			saddr := wasm_intern_string(m, s.const_string)
+			if t.kind == .Cstring {
+				wasm_data_put_u32(m.data_buf.data, off, saddr)
+			} else {
+				wasm_data_put_u32(m.data_buf.data, off, saddr)
+				wasm_data_put_u64(m.data_buf.data, off + 8, u64(len(s.const_string)))
+			}
+			return
+		}
+	}
+
+	// Unary `&global` address-of in static initializer.
+	if n.kind == .Expr_Unary && f.ast.tokens[n.token].kind == .Ampersand {
+		inner := f.ast.nodes[n.a]
+		if inner.kind == .Expr_Ident {
+			isym := f.node_symbols[n.a]
+			if isym > 0 && isym < checker.CT_SYMBOL_BASE {
+				addr := m.sym_to_data_addr[isym]
+				wasm_data_put_u32(m.data_buf.data, off, addr)
+				return
+			}
+		}
+	}
+
+	// String literal.
+	if n.kind == .Expr_String {
+		raw := checker.node_tok_text(p, fi, n.token)
+		decoded, ok := lexer.unescape_string(raw, memory.arena_allocator(m.arena))
+		s := decoded if ok else ""
+		saddr := wasm_intern_string(m, s)
+		if t.kind == .Cstring {
+			wasm_data_put_u32(m.data_buf.data, off, saddr)
+		} else if t.kind == .Array {
+			bytes := transmute([]u8)s
+			cnt := int(t.size)
+			if len(bytes) < cnt do cnt = len(bytes)
+			if cnt > 0 do _ = memory.bytes_copy(m.data_buf.data[off:off + u32(cnt)], bytes[:cnt])
+		} else {
+			wasm_data_put_u32(m.data_buf.data, off, saddr)
+			wasm_data_put_u64(m.data_buf.data, off + 8, u64(len(s)))
+		}
+		return
+	}
+
+	// Cast / Transmute.
+	if n.kind == .Expr_Cast || n.kind == .Expr_Transmute {
+		wasm_write_const_expr(m, off, tid, fi, n.b)
+		return
+	}
+
+	// Float literal or float constant.
+	if t.kind == .Float {
+		fv, fok := checker.eval_const_float(p, fi, expr_node)
+		if fok {
+			if t.size == 4 {
+				f32v := f32(fv)
+				wasm_data_put_u32(m.data_buf.data, off, transmute(u32)f32v)
+			} else {
+				wasm_data_put_u64(m.data_buf.data, off, transmute(u64)fv)
+			}
+			return
+		}
+	}
+
+	// Scalar constant integer/bool/enum/bit_set.
+	if wasm_is_scalar_type(p, cur) {
+		if n.kind == .Expr_Selector && t.kind == .Enum {
+			iv := wasm_eval_enum_selector(p, fi, expr_node, cur)
+			wasm_data_put_scalar(m, off, cur, u64(iv))
+			return
+		}
+		iv, iok := checker.eval_const_int(p, fi, expr_node)
+		if iok {
+			wasm_data_put_scalar(m, off, cur, u64(iv))
+			return
+		}
+	}
+
+	// Compound literal: struct, array, slice, bit_set.
+	if n.kind == .Expr_Compound {
+		if t.kind == .Struct {
+			pos := u32(0)
+			cur_el := n.b
+			for cur_el != parser.NO_NODE {
+				en := f.ast.nodes[cur_el]
+				if en.kind == .Field_Init {
+					fname := checker.node_tok_text(p, fi, en.token)
+					for k in u32(0) ..< t.field_count {
+						fld := p.fields[t.first_field + k]
+						if fld.name == fname {
+							wasm_write_const_expr(m, off + fld.offset, fld.type_id, fi, en.a)
+							break
+						}
+					}
+				} else {
+					if pos < t.field_count {
+						fld := p.fields[t.first_field + pos]
+						wasm_write_const_expr(m, off + fld.offset, fld.type_id, fi, cur_el)
+					}
+					pos += 1
+				}
+				cur_el = en.next
+			}
+		} else if t.kind == .Array {
+			elem_sz := p.types[t.element_type].size
+			pos := u32(0)
+			cur_el := n.b
+			for cur_el != parser.NO_NODE {
+				en := f.ast.nodes[cur_el]
+				if en.kind == .Field_Init {
+					key_node := en.b if en.b != parser.NO_NODE else cur_el
+					kv := i64(0)
+					kok := false
+					if en.b != parser.NO_NODE && f.ast.nodes[en.b].kind == .Expr_Selector {
+						kv = wasm_eval_enum_selector(p, fi, en.b, t.index_enum)
+						kok = true
+					} else if en.b == parser.NO_NODE && t.index_enum != checker.TYPE_INVALID {
+						kv = wasm_eval_enum_selector(p, fi, cur_el, t.index_enum)
+						kok = true
+					} else {
+						kv, kok = checker.eval_const_int(p, fi, key_node)
+					}
+					if kok {
+						idx := u32(kv - t.array_low)
+						if idx < t.array_length {
+							wasm_write_const_expr(m, off + idx * elem_sz, t.element_type, fi, en.a)
+						}
+						pos = idx + 1
+					}
+				} else {
+					if pos < t.array_length {
+						wasm_write_const_expr(m, off + pos * elem_sz, t.element_type, fi, cur_el)
+					}
+					pos += 1
+				}
+				cur_el = en.next
+			}
+		} else if t.kind == .Slice {
+			// Count elements, allocate backing array in data_buf, fill it, write {ptr, len}.
+			cnt := u32(0)
+			for cur_el := n.b; cur_el != parser.NO_NODE; cur_el = f.ast.nodes[cur_el].next {
+				cnt += 1
+			}
+			if cnt > 0 {
+				elem_t := p.types[t.element_type]
+				arr_addr, arr_off := wasm_alloc_data(m, cnt * elem_t.size, elem_t.align)
+				idx := u32(0)
+				for cur_el := n.b; cur_el != parser.NO_NODE; cur_el = f.ast.nodes[cur_el].next {
+					wasm_write_const_expr(m, arr_off + idx * elem_t.size, t.element_type, fi, cur_el)
+					idx += 1
+				}
+				wasm_data_put_u32(m.data_buf.data, off, arr_addr)
+				wasm_data_put_u64(m.data_buf.data, off + 8, u64(cnt))
+			}
+		} else if t.kind == .Bit_Set {
+			bits_lo := u64(0)
+			bits_hi := u64(0)
+			for cur_el := n.b; cur_el != parser.NO_NODE; cur_el = f.ast.nodes[cur_el].next {
+				en := f.ast.nodes[cur_el]
+				ev := i64(0)
+				eok := false
+				if en.kind == .Expr_Selector {
+					ev = wasm_eval_enum_selector(p, fi, cur_el, t.element_type)
+					eok = true
+				} else {
+					ev, eok = checker.eval_const_int(p, fi, cur_el)
+				}
+				if eok {
+					bit := u64(ev - t.bit_set_low)
+					if bit < 64 {
+						bits_lo |= u64(1) << bit
+					} else if bit < 128 {
+						bits_hi |= u64(1) << (bit - 64)
+					}
+				}
+			}
+			if t.size == 16 {
+				wasm_data_put_u64(m.data_buf.data, off, bits_lo)
+				wasm_data_put_u64(m.data_buf.data, off + 8, bits_hi)
+			} else {
+				wasm_data_put_scalar(m, off, cur, bits_lo)
+			}
+		}
+	}
+}
+
+// Walks a file's AST nodes inside a checked proc body to mark referenced foreign procs.
+wasm_mark_foreigns_in_node :: proc(p: ^checker.Program, fi: checker.File_Id, node: u32, ref_foreign: []bool, visited_expand: []bool) {
+	if node == parser.NO_NODE do return
+	f := &p.files[fi]
+	if int(node) >= len(f.ast.nodes) do return
+	n := f.ast.nodes[node]
+
+	// Skip dead #when branches.
+	if n.kind == .Stmt_When {
+		cv, cok := checker.eval_const_int(p, fi, n.a)
+		if cok && cv != 0 {
+			wasm_mark_foreigns_in_node(p, fi, n.b, ref_foreign, visited_expand)
+		} else {
+			wasm_mark_foreigns_in_node(p, fi, n.c, ref_foreign, visited_expand)
+		}
+		return
+	}
+
+	nsym := f.node_symbols[node]
+	is_sym_node := n.kind != .Expr_Selector || (n.a != parser.NO_NODE && f.node_types[n.a] == checker.TYPE_INVALID)
+	if is_sym_node && nsym > 0 && nsym < checker.CT_SYMBOL_BASE && int(nsym) < len(ref_foreign) {
+		s := p.symbols[nsym]
+		if s.kind == .Proc && s.is_foreign {
+			ref_foreign[nsym] = true
+		}
+	} else if nsym >= checker.EXPAND_SYMBOL_BASE && nsym < checker.BUILTIN_SYMBOL_BASE {
+		eid := nsym - checker.EXPAND_SYMBOL_BASE
+		if int(eid) < len(visited_expand) && !visited_expand[eid] {
+			visited_expand[eid] = true
+			inst := p.expand_instances[eid]
+			wasm_mark_foreigns_in_node(p, inst.body_file, inst.body_node, ref_foreign, visited_expand)
+		}
+	}
+
+	// Traverse child lists/nodes.
+	if n.kind == .Stmt_Block || n.kind == .Switch_Case || n.kind == .Stmt_Var_Decl || n.kind == .Stmt_Assign || n.kind == .Stmt_Return || n.kind == .Expr_Compound {
+		for cur := n.a; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			wasm_mark_foreigns_in_node(p, fi, cur, ref_foreign, visited_expand)
+		}
+		for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			wasm_mark_foreigns_in_node(p, fi, cur, ref_foreign, visited_expand)
+		}
+		for cur := n.c; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			wasm_mark_foreigns_in_node(p, fi, cur, ref_foreign, visited_expand)
+		}
+	} else if n.kind == .Expr_Call {
+		wasm_mark_foreigns_in_node(p, fi, n.a, ref_foreign, visited_expand)
+		for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			wasm_mark_foreigns_in_node(p, fi, cur, ref_foreign, visited_expand)
+		}
+	} else if n.kind == .Stmt_Switch {
+		wasm_mark_foreigns_in_node(p, fi, n.a, ref_foreign, visited_expand)
+		wasm_mark_foreigns_in_node(p, fi, n.c, ref_foreign, visited_expand)
+		for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			wasm_mark_foreigns_in_node(p, fi, cur, ref_foreign, visited_expand)
+		}
+	} else if n.kind == .Stmt_If || n.kind == .Stmt_For {
+		wasm_mark_foreigns_in_node(p, fi, n.a, ref_foreign, visited_expand)
+		wasm_mark_foreigns_in_node(p, fi, n.b, ref_foreign, visited_expand)
+		wasm_mark_foreigns_in_node(p, fi, n.c, ref_foreign, visited_expand)
+		wasm_mark_foreigns_in_node(p, fi, n.d, ref_foreign, visited_expand)
+	} else if n.kind == .Stmt_For_Range || n.kind == .Stmt_For_In || n.kind == .Expr_Ternary || n.kind == .Expr_Slice {
+		wasm_mark_foreigns_in_node(p, fi, n.a, ref_foreign, visited_expand)
+		wasm_mark_foreigns_in_node(p, fi, n.b, ref_foreign, visited_expand)
+		wasm_mark_foreigns_in_node(p, fi, n.c, ref_foreign, visited_expand)
+	} else if n.kind == .Stmt_Expr || n.kind == .Stmt_Defer || n.kind == .Stmt_Labeled || n.kind == .Expr_Unary || n.kind == .Expr_Deref || n.kind == .Expr_Selector || n.kind == .Expr_Maybe_Unwrap || n.kind == .Expr_Or_Return || n.kind == .Expr_Or_Break || n.kind == .Expr_Or_Continue || n.kind == .Expr_Branch_Hint {
+		wasm_mark_foreigns_in_node(p, fi, n.a, ref_foreign, visited_expand)
+	} else if n.kind == .Expr_Binary || n.kind == .Expr_Index || n.kind == .Expr_Cast || n.kind == .Expr_Transmute || n.kind == .Expr_Type_Assert || n.kind == .Expr_Or_Else || n.kind == .Field_Init || n.kind == .Switch_Range {
+		wasm_mark_foreigns_in_node(p, fi, n.a, ref_foreign, visited_expand)
+		wasm_mark_foreigns_in_node(p, fi, n.b, ref_foreign, visited_expand)
+	}
+}
+
+wasm_mark_local_addr_taken :: proc(nsym: u32, first_local: u32, local_count: u32, addr_taken: []bool) {
+	if nsym >= checker.LOCAL_SYMBOL_BASE {
+		lid := nsym - checker.LOCAL_SYMBOL_BASE
+		if lid >= first_local && lid < first_local + local_count {
+			addr_taken[lid - first_local] = true
+		}
+	}
+}
+
+wasm_scan_addr_taken :: proc(p: ^checker.Program, fi: checker.File_Id, node: u32, first_local: u32, local_count: u32, addr_taken: []bool) {
+	if node == parser.NO_NODE do return
+	f := &p.files[fi]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Unary && f.ast.tokens[n.token].kind == .Ampersand {
+		if n.a != parser.NO_NODE {
+			wasm_mark_local_addr_taken(f.node_symbols[n.a], first_local, local_count, addr_taken)
+		}
+		wasm_scan_addr_taken(p, fi, n.a, first_local, local_count, addr_taken)
+		return
+	}
+	if n.kind == .Expr_Call {
+		nsym := f.node_symbols[node]
+		if nsym >= checker.EXPAND_SYMBOL_BASE && nsym < checker.BUILTIN_SYMBOL_BASE {
+			inst := p.expand_instances[nsym - checker.EXPAND_SYMBOL_BASE]
+			for i in u32(0) ..< inst.arg_count {
+				ab := p.expand_args[inst.first_arg + i]
+				wasm_mark_local_addr_taken(checker.LOCAL_SYMBOL_BASE + ab.local_id, first_local, local_count, addr_taken)
+				wasm_scan_addr_taken(p, ab.arg_file, ab.arg_node, first_local, local_count, addr_taken)
+			}
+			wasm_scan_addr_taken(p, inst.body_file, inst.body_node, first_local, local_count, addr_taken)
+			return
+		}
+		wasm_scan_addr_taken(p, fi, n.a, first_local, local_count, addr_taken)
+		for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			wasm_scan_addr_taken(p, fi, cur, first_local, local_count, addr_taken)
+		}
+		return
+	}
+	if n.kind == .Stmt_Var_Decl {
+		// Type assert pair `v, ok := u.(T)` writes through pointer slots.
+		if n.c != parser.NO_NODE && f.ast.nodes[n.c].next == parser.NO_NODE && f.ast.nodes[n.c].kind == .Expr_Type_Assert {
+			for cur := n.a; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+				wasm_mark_local_addr_taken(f.node_symbols[cur], first_local, local_count, addr_taken)
+			}
+		}
+		for cur := n.c; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			wasm_scan_addr_taken(p, fi, cur, first_local, local_count, addr_taken)
+		}
+		return
+	}
+	if n.kind == .Stmt_Assign {
+		lhs_c := u32(0)
+		for cur := n.a; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			lhs_c += 1
+			wasm_scan_addr_taken(p, fi, cur, first_local, local_count, addr_taken)
+		}
+		rhs_c := u32(0)
+		for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			rhs_c += 1
+			wasm_scan_addr_taken(p, fi, cur, first_local, local_count, addr_taken)
+		}
+		// Parallel multi-assign or type-assert pair assign: keep LHS on shadow stack.
+		if lhs_c > 1 && (rhs_c > 1 || (rhs_c == 1 && f.ast.nodes[n.b].kind == .Expr_Type_Assert)) {
+			for cur := n.a; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+				wasm_mark_local_addr_taken(f.node_symbols[cur], first_local, local_count, addr_taken)
+			}
+		}
+		return
+	}
+	if n.kind == .Stmt_For_In {
+		// Mark for-in loop vars (vlid and ilid = vlid + 1) as addr_taken.
+		nsym := f.node_symbols[node]
+		if nsym >= checker.LOCAL_SYMBOL_BASE {
+			wasm_mark_local_addr_taken(nsym, first_local, local_count, addr_taken)
+			wasm_mark_local_addr_taken(nsym + 1, first_local, local_count, addr_taken)
+		}
+		wasm_scan_addr_taken(p, fi, n.b, first_local, local_count, addr_taken)
+		wasm_scan_addr_taken(p, fi, n.c, first_local, local_count, addr_taken)
+		return
+	}
+	if n.kind == .Stmt_Switch {
+		if (n.flags & parser.NODE_FLAG_TYPE_SWITCH) != 0 {
+			wasm_mark_local_addr_taken(f.node_symbols[node], first_local, local_count, addr_taken)
+			if n.a != parser.NO_NODE {
+				wasm_mark_local_addr_taken(f.node_symbols[n.a], first_local, local_count, addr_taken)
+			}
+		}
+		if n.a != parser.NO_NODE {
+			wasm_scan_addr_taken(p, fi, n.a, first_local, local_count, addr_taken)
+		}
+		wasm_scan_addr_taken(p, fi, n.c, first_local, local_count, addr_taken)
+		for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			wasm_scan_addr_taken(p, fi, cur, first_local, local_count, addr_taken)
+		}
+		return
+	}
+	if n.kind == .Stmt_Block {
+		for cur := n.a; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			wasm_scan_addr_taken(p, fi, cur, first_local, local_count, addr_taken)
+		}
+	} else if n.kind == .Stmt_Return || n.kind == .Expr_Compound {
+		first := n.b if n.kind == .Expr_Compound else n.a
+		for cur := first; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			wasm_scan_addr_taken(p, fi, cur, first_local, local_count, addr_taken)
+		}
+	} else if n.kind == .Switch_Case {
+		wasm_mark_local_addr_taken(f.node_symbols[node], first_local, local_count, addr_taken)
+		for cur := n.a; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			wasm_scan_addr_taken(p, fi, cur, first_local, local_count, addr_taken)
+		}
+		for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			wasm_scan_addr_taken(p, fi, cur, first_local, local_count, addr_taken)
+		}
+	} else if n.kind == .Stmt_If || n.kind == .Stmt_For {
+		wasm_scan_addr_taken(p, fi, n.a, first_local, local_count, addr_taken)
+		wasm_scan_addr_taken(p, fi, n.b, first_local, local_count, addr_taken)
+		wasm_scan_addr_taken(p, fi, n.c, first_local, local_count, addr_taken)
+		wasm_scan_addr_taken(p, fi, n.d, first_local, local_count, addr_taken)
+	} else if n.kind == .Stmt_For_Range || n.kind == .Expr_Ternary || n.kind == .Expr_Slice {
+		wasm_scan_addr_taken(p, fi, n.a, first_local, local_count, addr_taken)
+		wasm_scan_addr_taken(p, fi, n.b, first_local, local_count, addr_taken)
+		wasm_scan_addr_taken(p, fi, n.c, first_local, local_count, addr_taken)
+	} else if n.kind == .Stmt_Expr || n.kind == .Stmt_Defer || n.kind == .Stmt_Labeled || n.kind == .Expr_Unary || n.kind == .Expr_Deref || n.kind == .Expr_Selector || n.kind == .Expr_Maybe_Unwrap || n.kind == .Expr_Or_Return || n.kind == .Expr_Or_Break || n.kind == .Expr_Or_Continue || n.kind == .Expr_Branch_Hint {
+		wasm_scan_addr_taken(p, fi, n.a, first_local, local_count, addr_taken)
+	} else if n.kind == .Expr_Binary || n.kind == .Expr_Index || n.kind == .Expr_Cast || n.kind == .Expr_Transmute || n.kind == .Expr_Type_Assert || n.kind == .Expr_Or_Else || n.kind == .Field_Init || n.kind == .Switch_Range {
+		wasm_scan_addr_taken(p, fi, n.a, first_local, local_count, addr_taken)
+		wasm_scan_addr_taken(p, fi, n.b, first_local, local_count, addr_taken)
+	}
+}
+
+wasm_emit_proc_body :: proc(m: ^Wasm_Module, def_idx: u32) {
+	p := m.program
+	sid := m.funcs[def_idx].sym_id
+	s := p.symbols[sid]
+	fi := s.file_index
+	f := &p.files[fi]
+	decl := f.ast.nodes[s.decl_node]
+	pt := p.types[wasm_unwrap_type(p, s.type_id)]
+
+	ret_tid := pt.return_type
+	has_ret := !pt.is_noreturn && ret_tid != checker.TYPE_INVALID && p.types[wasm_unwrap_type(p, ret_tid)].kind != .Void
+	ret_is_scalar := has_ret && wasm_is_scalar_type(p, ret_tid)
+	ret_is_multival := has_ret && !ret_is_scalar && wasm_is_multival_tuple(p, ret_tid)
+	has_sret := has_ret && !ret_is_scalar && !ret_is_multival
+
+	ft := m.types[m.funcs[def_idx].type_idx]
+
+	fn := Wasm_Func_Ctx{
+		mod              = m,
+		program          = p,
+		sym_id           = sid,
+		file_index       = fi,
+		proc_type        = s.type_id,
+		ret_type         = ret_tid,
+		ret_is_scalar    = ret_is_scalar,
+		ret_is_multival  = ret_is_multival,
+		ret_valtype      = wasm_scalar_valtype(p, ret_tid) if ret_is_scalar else WASM_VAL_VOID,
+		ret_mv_count     = ft.result_count if ret_is_multival else 0,
+		has_sret         = has_sret,
+		is_noreturn      = pt.is_noreturn,
+		code             = wasm_buf_init(m.arena, 512),
+		wasm_param_count = ft.param_count,
+		first_local      = s.first_local,
+		local_count      = s.local_count,
+	}
+
+	// Allocate core Wasm locals: saved_sp, frame_base, and optional scalar/multival return scratch.
+	fn.saved_sp_local = wasm_alloc_local(&fn, WASM_VAL_I32)
+	fn.frame_base_local = wasm_alloc_local(&fn, WASM_VAL_I32)
+	if ret_is_scalar {
+		fn.ret_scratch_local = wasm_alloc_local(&fn, fn.ret_valtype)
+	} else if ret_is_multival {
+		for rk in u32(0) ..< ft.result_count {
+			fn.ret_mv_locals[rk] = wasm_alloc_local(&fn, ft.results[rk])
+		}
+	}
+
+	// Promote non-address-taken scalar locals and scalar params to Wasm register locals;
+	// allocate shadow stack slots only for aggregate, ref, named-return, or addr-taken locals.
+	if s.local_count > 0 {
+		raw_offs, _ := memory.arena_allocate_bytes(m.arena, int(s.local_count) * 4, 4)
+		fn.local_offsets = ([^]u32)(raw_data(raw_offs))[:s.local_count]
+		raw_regs, _ := memory.arena_allocate_bytes(m.arena, int(s.local_count) * 4, 4)
+		fn.local_reg = ([^]u32)(raw_data(raw_regs))[:s.local_count]
+		raw_at, _ := memory.arena_allocate_bytes(m.arena, int(s.local_count), 1)
+		addr_taken := ([^]bool)(raw_data(raw_at))[:s.local_count]
+		for i in u32(0) ..< s.local_count {
+			fn.local_reg[i] = WASM_NO_IDX
+			addr_taken[i] = false
+		}
+		wasm_scan_addr_taken(p, fi, decl.c, s.first_local, s.local_count, addr_taken)
+
+		// Mark named returns, refs, static locals, non-scalars, and bit_fields as addr_taken.
+		for i in u32(0) ..< s.local_count {
+			loc := p.locals[s.first_local + i]
+			if loc.static_symbol != 0 || loc.is_ref || !wasm_is_scalar_type(p, loc.type_id) {
+				addr_taken[i] = true
+				continue
+			}
+			if p.types[wasm_unwrap_type(p, loc.type_id)].kind == .Bit_Field {
+				addr_taken[i] = true
+				continue
+			}
+			if !loc.is_param && pt.return_count > 0 {
+				for rk in u32(0) ..< pt.return_count {
+					rf := p.fields[pt.first_return + rk]
+					if len(rf.name) > 0 && rf.name == loc.name {
+						addr_taken[i] = true
+						break
+					}
+				}
+			}
+		}
+
+		// Map non-addr-taken scalar params AND aggregate params directly to their incoming Wasm parameter index.
+		// (Callers already pass aggregate arguments in dedicated temp slots, so callees need no second copy.)
+		wp := u32(1) if has_sret else u32(0)
+		for k in u32(0) ..< pt.field_count {
+			param_tid := p.fields[pt.first_field + k].type_id
+			if param_tid == checker.TYPE_INVALID do continue
+			pt_elem := p.types[wasm_unwrap_type(p, param_tid)]
+			if pt_elem.kind == .Scope || pt_elem.size == 0 do continue
+			is_sc := wasm_is_scalar_type(p, param_tid)
+			for i in u32(0) ..< s.local_count {
+				loc := p.locals[s.first_local + i]
+				if loc.is_param && loc.param_index == k {
+					if !is_sc || !addr_taken[i] {
+						fn.local_reg[i] = wp
+					}
+					break
+				}
+			}
+			wp += 1
+		}
+
+		// Allocate Wasm locals for remaining non-addr-taken scalar locals, or shadow stack slots.
+		for i in u32(0) ..< s.local_count {
+			loc := p.locals[s.first_local + i]
+			if loc.static_symbol != 0 do continue
+			if fn.local_reg[i] != WASM_NO_IDX do continue
+			if !addr_taken[i] {
+				fn.local_reg[i] = wasm_alloc_local(&fn, wasm_scalar_valtype(p, loc.type_id))
+				continue
+			}
+			lt := p.types[loc.type_id]
+			slot_sz := u32(4) if loc.is_ref else (lt.size if lt.size > 0 else 4)
+			slot_al := u32(4) if loc.is_ref else (lt.align if lt.align > 0 else 1)
+			fn.local_offsets[i] = wasm_alloc_frame_slot(&fn, slot_sz, slot_al)
+		}
+	}
+
+	// Copy incoming Wasm parameters into their shadow stack slots (only for addr-taken scalar params).
+	wasm_pidx := u32(1) if has_sret else u32(0)
+	for k in u32(0) ..< pt.field_count {
+		param_tid := p.fields[pt.first_field + k].type_id
+		if param_tid == checker.TYPE_INVALID do continue
+		pt_elem := p.types[wasm_unwrap_type(p, param_tid)]
+		if pt_elem.kind == .Scope || pt_elem.size == 0 do continue
+
+		// Find local matching param_index == k.
+		found_lid := u32(0)
+		found := false
+		for i in u32(0) ..< s.local_count {
+			lid := s.first_local + i
+			loc := p.locals[lid]
+			if loc.is_param && loc.param_index == k {
+				found_lid = lid
+				found = true
+				break
+			}
+		}
+		if found {
+			if fn.local_reg[found_lid - s.first_local] == WASM_NO_IDX {
+				off := wasm_local_frame_offset(&fn, found_lid)
+				wasm_local_get(&fn.code, fn.frame_base_local)
+				wasm_local_get(&fn.code, wasm_pidx)
+				wasm_emit_store(&fn, param_tid, off)
+			}
+		}
+		wasm_pidx += 1
+	}
+
+	// Zero-initialize named return variables (if any).
+	if pt.return_count > 0 {
+		for i in u32(0) ..< s.local_count {
+			lid := s.first_local + i
+			loc := p.locals[lid]
+			if loc.is_param || loc.static_symbol != 0 do continue
+			// Check if this local matches a named return field.
+			for rk in u32(0) ..< pt.return_count {
+				rf := p.fields[pt.first_return + rk]
+				if len(rf.name) > 0 && rf.name == loc.name {
+					off := wasm_local_frame_offset(&fn, lid)
+					sz := p.types[loc.type_id].size
+					if sz > 0 {
+						zdst := wasm_alloc_local(&fn, WASM_VAL_I32)
+						wasm_local_get(&fn.code, fn.frame_base_local)
+						if off > 0 {
+							wasm_i32_const(&fn.code, i32(off))
+							wasm_op(&fn.code, WASM_OP_I32_ADD)
+						}
+						wasm_local_set(&fn.code, zdst)
+						wasm_emit_zero_mem(&fn, zdst, sz)
+					}
+					break
+				}
+			}
+		}
+	}
+
+	// Emit body block.
+	wasm_emit_stmt(&fn, decl.c)
+
+	// Emit implicit epilogue (for void functions falling off the end, or noreturn, or named returns).
+	if fn.is_noreturn {
+		wasm_op(&fn.code, WASM_OP_UNREACHABLE)
+	} else {
+		// Emit any remaining top-level defers (normally Stmt_Block already ran them).
+		wasm_emit_defers_down_to(&fn, 0)
+		// Restore shadow stack pointer.
+		wasm_emit_sp_restore(&fn)
+		if ret_is_scalar {
+			// Default zero fallback so Wasm validation always passes on every path.
+			if fn.ret_valtype == WASM_VAL_I64 do wasm_i64_const(&fn.code, 0)
+			else if fn.ret_valtype == WASM_VAL_F32 do wasm_f32_const(&fn.code, 0)
+			else if fn.ret_valtype == WASM_VAL_F64 do wasm_f64_const(&fn.code, 0)
+			else do wasm_i32_const(&fn.code, 0)
+		} else if ret_is_multival {
+			for rk in u32(0) ..< ft.result_count {
+				vt := ft.results[rk]
+				if vt == WASM_VAL_I64 do wasm_i64_const(&fn.code, 0)
+				else if vt == WASM_VAL_F32 do wasm_f32_const(&fn.code, 0)
+				else if vt == WASM_VAL_F64 do wasm_f64_const(&fn.code, 0)
+				else do wasm_i32_const(&fn.code, 0)
+			}
+		}
+	}
+
+	// Finalize frame size (16-byte aligned) and assemble final function body:
+	// [local declarations] + [shadow stack prologue] + [fn.code] + [0x0B end]
+	aligned_frame := u32(memory.align_forward(int(fn.frame_size), 16))
+
+	body := wasm_buf_init(m.arena, fn.code.len + 64)
+
+	// Encode Wasm local declarations (run-length encoded by valtype).
+	run_counts: [64]u32
+	run_types:  [64]u8
+	run_len := u32(0)
+	for i in u32(0) ..< fn.wasm_local_count {
+		vt := fn.wasm_local_types[i]
+		if run_len > 0 && run_types[run_len - 1] == vt {
+			run_counts[run_len - 1] += 1
+		} else {
+			if run_len < 64 {
+				run_types[run_len] = vt
+				run_counts[run_len] = 1
+				run_len += 1
+			}
+		}
+	}
+	// If more than 64 runs (rare), emit each individually.
+	if run_len < 64 {
+		wasm_put_u32_leb(&body, run_len)
+		for i in u32(0) ..< run_len {
+			wasm_put_u32_leb(&body, run_counts[i])
+			wasm_put_u8(&body, run_types[i])
+		}
+	} else {
+		wasm_put_u32_leb(&body, fn.wasm_local_count)
+		for i in u32(0) ..< fn.wasm_local_count {
+			wasm_put_u32_leb(&body, 1)
+			wasm_put_u8(&body, fn.wasm_local_types[i])
+		}
+	}
+
+	// Prologue: save __stack_pointer and allocate frame_size only if aligned_frame > 0.
+	if aligned_frame > 0 {
+		wasm_global_get(&body, WASM_GLOBAL_SP)
+		wasm_local_tee(&body, fn.saved_sp_local)
+		wasm_i32_const(&body, i32(aligned_frame))
+		wasm_op(&body, WASM_OP_I32_SUB)
+		wasm_local_tee(&body, fn.frame_base_local)
+		wasm_global_set(&body, WASM_GLOBAL_SP)
+	} else if !fn.sp_restore_over {
+		// No shadow stack frame needed: NOP out all SP restores so leaf functions never touch WASM_GLOBAL_SP.
+		for ri in u32(0) ..< fn.sp_restore_count {
+			for bi := fn.sp_restore_starts[ri]; bi < fn.sp_restore_ends[ri]; bi += 1 {
+				fn.code.data[bi] = WASM_OP_NOP
+			}
+		}
+	} else {
+		wasm_global_get(&body, WASM_GLOBAL_SP)
+		wasm_local_tee(&body, fn.saved_sp_local)
+		wasm_local_set(&body, fn.frame_base_local)
+	}
+
+	// Body instructions + end.
+	wasm_put_bytes(&body, fn.code.data[:fn.code.len])
+	wasm_end(&body)
+
+	m.funcs[def_idx].body = body
+}
+
+wasm_add_export :: proc(m: ^Wasm_Module, name: string, kind: u8, idx: u32) {
+	if int(m.export_count) >= len(m.exports) {
+		nc := len(m.exports) * 2
+		rn, _ := memory.arena_allocate_bytes(m.arena, nc * size_of(Wasm_Export), align_of(Wasm_Export))
+		nxt := ([^]Wasm_Export)(raw_data(rn))[:nc]
+		for k in u32(0) ..< m.export_count do nxt[k] = m.exports[k]
+		m.exports = nxt
+	}
+	m.exports[m.export_count] = Wasm_Export{name = name, kind = kind, idx = idx}
+	m.export_count += 1
+}
+
+wasm_type_cmp :: proc(p: ^checker.Program, ta_in: checker.Type_Id, tb_in: checker.Type_Id, depth: int = 0) -> int {
+	if ta_in == tb_in do return 0
+	if ta_in == checker.TYPE_INVALID do return -1
+	if tb_in == checker.TYPE_INVALID do return 1
+	ta := p.types[ta_in]
+	tb := p.types[tb_in]
+	if ta.kind != tb.kind do return -1 if ta.kind < tb.kind else 1
+	if ta.size != tb.size do return -1 if ta.size < tb.size else 1
+	if ta.name != tb.name do return -1 if ta.name < tb.name else 1
+	if ta.array_length != tb.array_length do return -1 if ta.array_length < tb.array_length else 1
+	if depth >= 4 do return 0
+	if ta.element_type != checker.TYPE_INVALID || tb.element_type != checker.TYPE_INVALID {
+		c := wasm_type_cmp(p, ta.element_type, tb.element_type, depth + 1)
+		if c != 0 do return c
+	}
+	if ta.kind == .Proc {
+		if ta.field_count != tb.field_count do return -1 if ta.field_count < tb.field_count else 1
+		for k in u32(0) ..< ta.field_count {
+			c := wasm_type_cmp(p, p.fields[ta.first_field + k].type_id, p.fields[tb.first_field + k].type_id, depth + 1)
+			if c != 0 do return c
+		}
+		return wasm_type_cmp(p, ta.return_type, tb.return_type, depth + 1)
+	}
+	return 0
+}
+
+// Canonical comparator for symbols so --threads 1 and --threads N emit byte-identical Wasm.
+wasm_sym_less :: proc(p: ^checker.Program, a: u32, b: u32) -> bool {
+	sa := p.symbols[a]
+	sb := p.symbols[b]
+	pa := p.files[sa.file_index].path if u32(sa.file_index) < p.file_count else ""
+	pb := p.files[sb.file_index].path if u32(sb.file_index) < p.file_count else ""
+	if pa != pb do return pa < pb
+	if sa.decl_node != sb.decl_node do return sa.decl_node < sb.decl_node
+	if sa.name != sb.name do return sa.name < sb.name
+	if sa.link_name != sb.link_name do return sa.link_name < sb.link_name
+	if sa.foreign_module != sb.foreign_module do return sa.foreign_module < sb.foreign_module
+	tc := wasm_type_cmp(p, sa.type_id, sb.type_id)
+	if tc != 0 do return tc < 0
+	return sa.comptime_arg_mask < sb.comptime_arg_mask
+}
+
+wasm_sort_sids :: proc(p: ^checker.Program, sids: []u32) {
+	n := len(sids)
+	if n <= 1 do return
+	// In-place heapsort (O(n log n), zero recursion, zero extra allocation).
+	sift_down :: proc(p: ^checker.Program, a: []u32, start: int, end: int) {
+		root := start
+		for root * 2 + 1 < end {
+			child := root * 2 + 1
+			swap := root
+			if wasm_sym_less(p, a[swap], a[child]) do swap = child
+			if child + 1 < end && wasm_sym_less(p, a[swap], a[child + 1]) do swap = child + 1
+			if swap == root do return
+			tmp := a[root]
+			a[root] = a[swap]
+			a[swap] = tmp
+			root = swap
+		}
+	}
+	for start := (n - 2) / 2; start >= 0; start -= 1 {
+		sift_down(p, sids, start, n)
+	}
+	for end := n - 1; end > 0; end -= 1 {
+		tmp := sids[end]
+		sids[end] = sids[0]
+		sids[0] = tmp
+		sift_down(p, sids, 0, end)
+	}
+}
+
+compile_to_wasm :: proc(arena: ^memory.Arena, program: ^checker.Program, output_path: string, release_mode: bool) -> bool {
+	if arena == nil || program == nil do return false
+	program.in_codegen = true
+
+	m := Wasm_Module{
+		arena        = arena,
+		program      = program,
+		release_mode = release_mode,
+		data_buf     = wasm_buf_init(arena, 65536),
+	}
+
+	// Allocate symbol mapping tables.
+	sym_n := int(program.symbol_count) + 1
+	raw_sf, ok1 := memory.arena_allocate_bytes(arena, sym_n * 4, 4)
+	raw_st, ok2 := memory.arena_allocate_bytes(arena, sym_n * 4, 4)
+	raw_sd, ok3 := memory.arena_allocate_bytes(arena, sym_n * 4, 4)
+	raw_sb, ok4 := memory.arena_allocate_bytes(arena, WASM_STR_BUCKETS * 4, 4)
+	if !ok1 || !ok2 || !ok3 || !ok4 do return false
+
+	m.sym_to_func_idx = ([^]u32)(raw_data(raw_sf))[:sym_n]
+	m.sym_to_table_idx = ([^]u32)(raw_data(raw_st))[:sym_n]
+	m.sym_to_data_addr = ([^]u32)(raw_data(raw_sd))[:sym_n]
+	m.str_buckets = ([^]u32)(raw_data(raw_sb))[:WASM_STR_BUCKETS]
+	for i in 0 ..< sym_n do m.sym_to_func_idx[i] = WASM_NO_IDX
+
+	// Step 1: Discover referenced foreign procedures from checked defined procedures.
+	raw_rf, _ := memory.arena_allocate_bytes(arena, sym_n, 1)
+	ref_foreign := ([^]bool)(raw_data(raw_rf))[:sym_n]
+	exp_n := int(program.expand_instance_count) + 1
+	raw_ve, _ := memory.arena_allocate_bytes(arena, exp_n, 1)
+	visited_expand := ([^]bool)(raw_data(raw_ve))[:exp_n]
+
+	for sid in u32(1) ..< program.symbol_count {
+		s := program.symbols[sid]
+		if s.kind == .Proc && !s.is_foreign && !s.is_polymorphic && !s.is_expand && s.checked && s.decl_node != parser.NO_NODE && u32(s.file_index) < program.file_count {
+			decl := program.files[s.file_index].ast.nodes[s.decl_node]
+			if decl.c != parser.NO_NODE {
+				wasm_mark_foreigns_in_node(program, s.file_index, decl.c, ref_foreign, visited_expand)
+			}
+		}
+	}
+
+	// Build canonically sorted symbol list so --threads 1 and --threads N emit identical Wasm.
+	sorted_count := int(program.symbol_count) - 1 if program.symbol_count > 1 else 0
+	raw_sorted, ok5 := memory.arena_allocate_bytes(arena, (sorted_count if sorted_count > 0 else 1) * 4, 4)
+	if !ok5 do return false
+	sorted_sids := ([^]u32)(raw_data(raw_sorted))[:sorted_count]
+	for i in 0 ..< sorted_count do sorted_sids[i] = u32(i + 1)
+	wasm_sort_sids(program, sorted_sids)
+
+	// Step 2: Register imported (foreign) procedures first (Wasm indices 0 .. import_count-1).
+	imp_cap := 64
+	raw_imp, _ := memory.arena_allocate_bytes(arena, imp_cap * size_of(Wasm_Import), align_of(Wasm_Import))
+	m.imports = ([^]Wasm_Import)(raw_data(raw_imp))[:imp_cap]
+
+	for sid in sorted_sids {
+		s := program.symbols[sid]
+		if s.kind == .Proc && s.is_foreign && !s.is_polymorphic && ref_foreign[sid] {
+			ft := wasm_proc_func_type(program, s.type_id)
+			tidx := wasm_intern_type(&m, ft)
+			mod_name := s.foreign_module if len(s.foreign_module) > 0 else "env"
+			fld_name := s.link_name if len(s.link_name) > 0 else s.name
+			if int(m.import_count) >= len(m.imports) {
+				nc := len(m.imports) * 2
+				rn, _ := memory.arena_allocate_bytes(arena, nc * size_of(Wasm_Import), align_of(Wasm_Import))
+				nxt := ([^]Wasm_Import)(raw_data(rn))[:nc]
+				for k in u32(0) ..< m.import_count do nxt[k] = m.imports[k]
+				m.imports = nxt
+			}
+			fidx := m.import_count
+			m.imports[m.import_count] = Wasm_Import{
+				module_name = mod_name,
+				field_name  = fld_name,
+				type_idx    = tidx,
+				sym_id      = sid,
+			}
+			m.sym_to_func_idx[sid] = fidx
+			m.import_count += 1
+		}
+	}
+
+	// Step 3: Register defined procedures (Wasm indices import_count .. import_count + func_count - 1).
+	func_cap := 256
+	raw_fn, _ := memory.arena_allocate_bytes(arena, func_cap * size_of(Wasm_Func_Def), align_of(Wasm_Func_Def))
+	m.funcs = ([^]Wasm_Func_Def)(raw_data(raw_fn))[:func_cap]
+
+	for sid in sorted_sids {
+		s := program.symbols[sid]
+		if s.kind == .Proc && !s.is_foreign && !s.is_polymorphic && !s.is_expand && s.checked && s.decl_node != parser.NO_NODE && u32(s.file_index) < program.file_count {
+			decl := program.files[s.file_index].ast.nodes[s.decl_node]
+			if decl.c == parser.NO_NODE do continue
+			ft := wasm_proc_func_type(program, s.type_id)
+			tidx := wasm_intern_type(&m, ft)
+			if int(m.func_count) >= len(m.funcs) {
+				nc := len(m.funcs) * 2
+				rn, _ := memory.arena_allocate_bytes(arena, nc * size_of(Wasm_Func_Def), align_of(Wasm_Func_Def))
+				nxt := ([^]Wasm_Func_Def)(raw_data(rn))[:nc]
+				for k in u32(0) ..< m.func_count do nxt[k] = m.funcs[k]
+				m.funcs = nxt
+			}
+			fidx := m.import_count + m.func_count
+			m.funcs[m.func_count] = Wasm_Func_Def{
+				sym_id   = sid,
+				type_idx = tidx,
+			}
+			m.sym_to_func_idx[sid] = fidx
+			m.func_count += 1
+		}
+	}
+
+	// Step 4: Allocate BSS (zero-initialized globals) starting at WASM_STACK_TOP,
+	// then active data (initialized globals + rodata/strings) at data_base.
+	bss_cursor := WASM_STACK_TOP
+	for sid in sorted_sids {
+		s := program.symbols[sid]
+		if s.kind != .Global || s.is_foreign || s.type_id == checker.TYPE_INVALID do continue
+		has_init := false
+		if s.decl_node != parser.NO_NODE && u32(s.file_index) < program.file_count {
+			dn := program.files[s.file_index].ast.nodes[s.decl_node]
+			if dn.kind == .Decl_Var && dn.b != parser.NO_NODE && program.files[s.file_index].ast.nodes[dn.b].kind != .Expr_Undef {
+				has_init = true
+			}
+		}
+		if has_init do continue
+		t := program.types[s.type_id]
+		sz := t.size
+		if sz == 0 do sz = 1
+		al := t.align
+		if al < 1 do al = 1
+		addr := u32(memory.align_forward(int(bss_cursor), int(al)))
+		m.sym_to_data_addr[sid] = addr
+		bss_cursor = addr + sz
+	}
+	m.bss_end = bss_cursor
+	m.data_base = u32(memory.align_forward(int(bss_cursor), 16))
+
+	// Allocate space for initialized globals in active data_buf first so addresses are fixed before emitting initializers.
+	init_offs_raw, _ := memory.arena_allocate_bytes(arena, sym_n * 4, 4)
+	init_offs := ([^]u32)(raw_data(init_offs_raw))[:sym_n]
+	for sid in sorted_sids {
+		s := program.symbols[sid]
+		if s.kind != .Global || s.is_foreign || s.type_id == checker.TYPE_INVALID do continue
+		if m.sym_to_data_addr[sid] != 0 do continue
+		t := program.types[s.type_id]
+		sz := t.size
+		if sz == 0 do sz = 1
+		al := t.align
+		if al < 1 do al = 1
+		addr, off := wasm_alloc_data(&m, sz, al)
+		m.sym_to_data_addr[sid] = addr
+		init_offs[sid] = off
+	}
+
+	// Populate initialized globals.
+	for sid in sorted_sids {
+		s := program.symbols[sid]
+		if s.kind != .Global || s.is_foreign || s.type_id == checker.TYPE_INVALID do continue
+		if s.decl_node == parser.NO_NODE || u32(s.file_index) >= program.file_count do continue
+		dn := program.files[s.file_index].ast.nodes[s.decl_node]
+		if dn.kind == .Decl_Var && dn.b != parser.NO_NODE && program.files[s.file_index].ast.nodes[dn.b].kind != .Expr_Undef {
+			wasm_write_const_expr(&m, init_offs[sid], s.type_id, s.file_index, dn.b)
+		}
+	}
+
+	// Step 5: Emit all defined function bodies.
+	for i in u32(0) ..< m.func_count {
+		wasm_emit_proc_body(&m, i)
+	}
+
+	// Step 6: Build export table ("memory", "__stack_pointer", and all @(export) procs).
+	exp_cap := 64
+	raw_exp, _ := memory.arena_allocate_bytes(arena, exp_cap * size_of(Wasm_Export), align_of(Wasm_Export))
+	m.exports = ([^]Wasm_Export)(raw_data(raw_exp))[:exp_cap]
+
+	wasm_add_export(&m, "memory", WASM_KIND_MEMORY, 0)
+	wasm_add_export(&m, "__stack_pointer", WASM_KIND_GLOBAL, WASM_GLOBAL_SP)
+
+	for i in u32(0) ..< m.func_count {
+		sid := m.funcs[i].sym_id
+		s := program.symbols[sid]
+		if s.is_export {
+			ename := s.link_name if len(s.link_name) > 0 else s.name
+			wasm_add_export(&m, ename, WASM_KIND_FUNC, m.import_count + i)
+		}
+	}
+
+	// Step 7: Serialize Wasm binary and write to output_path.
+	wasm_bytes := wasm_serialize_module(&m)
+	return checker.sys_write_file(arena, output_path, wasm_bytes, false)
+}
