@@ -168,6 +168,7 @@ Formula compiles systems and desktop software:
 - [`examples/hello/`](examples/hello/) — Minimal ELF64 executable
 - [`examples/http_server/`](examples/http_server/) — Live HTTP/1.1, WebSocket, and UDP loopback server
 - [`examples/image_gen/`](examples/image_gen/) — Procedural PNG, QOI, BMP, and PPM generation
+- [`examples/term_demo/`](examples/term_demo/) — Terminal styles, widgets, and a live region of progress bars (`std:term`)
 - [`examples/media_kit/`](examples/media_kit/) — WAV synthesis, TTF glyph rasterization, PNG encoding, and tar/zip archiving
 - [`examples/raylib/`](examples/raylib/) — Native Raylib 5.5 C FFI demo (Linux dynamic ELF64 and Windows PE32+)
 - [`examples/visualiser/`](examples/visualiser/) — Interactive graphical canvas demo (`--impure`)
