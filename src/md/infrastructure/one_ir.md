@@ -289,6 +289,36 @@ After this round, the tests have 30 procedures on the AST backend in each mode, 
 - **An enumeration member of a `u128` type** as a value, and **a return list that spreads the results of a call** after another value (`return nil, failed_pair(...)`): 1 each.
 - **In the compiler, a constant of a conversion from another module** (`CONTEXT_ASSERT_PROC_OFF :: i32(checker.CONTEXT_OFFSET_ASSERT)`), which has no IR type at its use.
 
+### Step 2, the last refusals
+
+Each cause above is closed, and so are the causes that the measure could not see: a test runs only the procedures that its harness reaches, so a procedure that no `// run:` line calls never reached the code generation.
+
+- **The measure sees every procedure.** `formula --no-fallback code <file>` compiles each procedure of the file, reachable or not, and reports each refusal; `--no-fallback` also reaches the workspaces that a build program compiles (`examples/*/build.fm`, `tools/formulatool/build.fm`), which it did not before.
+- **The constructs** ([ir_expressions.md](ir_expressions.md), [ir_vectors.md](ir_vectors.md)): a shift by a 128-bit count; an enumeration of 16 bytes as its 128-bit integer; a return list that spreads the results of a call; each SIMD builtin and each lane conversion on any `#simd` type, one lane form for both sizes; `reduce(op, v)`; the instructions of a kernel as `Intrinsic` operations; a call of a `base:compiler` procedure as a trap; a constant string or the bytes of a `#load` as a `[]u8`.
+- **Two causes were faults of the checker, not of the lowering.** A selector `a.b.c` read the field number of `a.b` as a symbol number, and when that symbol was a constant of `#run` with an aggregate value, `c` became an element of that constant (`check_expr`, the selector of a field). `CONTEXT_ASSERT_PROC_OFF` named `checker` in a file that does not import it: the constant had no value, the check said nothing, and the AST backend read the handler of each assertion at offset 0 of the context. `check_const_module_selectors` now reports the name, and the file imports the module.
+- **A conversion of a vector to a scalar** (`int(v)`) is an error of the check: it has no lane meaning, and the AST backend gave neither a lane nor the bits.
+
+The round found these faults, each with a test:
+
+- The instructions of a kernel gave no instruction in any path. A process can run only `x86_clflush` of them (`tests/intrinsics_kernel.fm`, `flushed`); the check of the others waits for patterns on the output of `formula ir` ([test_files.md](test_files.md)).
+- `cast(F4)ints` between two vectors of 16 bytes kept the bits of the lanes in the IR (`tests/vectors.fm`, `converted_lanes`).
+- `simd_extract_msbs` of an 8-byte vector gave other bits in the AST backend (`tests/vectors_in_memory.fm`, `lane_bits`).
+- A shift by `1 << 64 | 3` shifted by 3 (`tests/shift_wide_count.fm`); an enumerated array over a 16-byte enumeration checked the low word of the index only (`tests/wide_enumeration.fm`).
+- A call of `base:compiler` in compiled code did nothing (`tests/compiler_procedures_trap.fm`).
+- `tests/comptime_const_struct_and_load.fm` had no `// run:` line, so its `main` never ran.
+
+The measure on 2026-12-09, procedures on the AST backend with `--no-fallback`, in each of debug and release (the same counts):
+
+| Input | Before | After |
+|---|---|---|
+| `tests/*.fm` and `tests/language/*.fm`, the procedures that a test run reaches | 30 | 0 |
+| The same files, each procedure (`formula code`) | 80 | 0 |
+| The same test runs with `--no-simd` | 32 | 0 |
+| `src/driver`, for Linux, `--target windows`, `--no-simd` and `--emit-obj` | 1 in each form | 0 |
+| `tools/formulatool/build.fm` and the programs of `examples/` that build, in the same four forms | 9 in each form: `format_bit_set_body` in 5 programs, 4 procedures of `modus_boot` | 0 |
+
+The live `--impure` run of `examples/visualiser` stops with `SIGILL` before and after this round; its workspace callbacks wait for the hooks of a native `#run` (`tools/formulatool`, `visualiser_test`, checks it with `check` only).
+
 ## The call tree
 
 The work changes what is behind two seams. Each step of the plan changes one seam, so a fault is under one node of this tree.

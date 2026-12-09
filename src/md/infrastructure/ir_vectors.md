@@ -1,6 +1,6 @@
 # Vectors in the IR
 
-Status: **Decided on 2026-12-09 (the recommendation that the owner approved), implemented for vectors of 16 bytes.** Part of step 2 of [one_ir.md](one_ir.md): the `#simd` code of `std:strings`, `std:text/utf8`, `std:simd` and the tests takes the AST backend because the IR knows only a few vector forms.
+Status: **Decided on 2026-12-09 (the recommendation that the owner approved), implemented for every `#simd` type.** Part of step 2 of [one_ir.md](one_ir.md): the `#simd` code of `std:strings`, `std:text/utf8`, `std:simd` and the tests took the AST backend because the IR knew only a few vector forms.
 
 ## Purpose
 
@@ -50,9 +50,19 @@ A `#simd` type that is not 16 bytes, nor 32 bytes under `--cpu x86-64-v3` or 64 
 - **Refused: two `Vector_128` halves for 32 bytes without AVX2.** Each pass and the selector would need a pair of values for one vector, as for 128-bit integers; the lane form needs nothing new and SROA can still keep its lanes in registers. A native form replaces it only with a measure that shows the gain.
 - **Refused: widening a small vector to 16 bytes.** The lanes past the type would need a value at each operation, and a `bits` or a `reduce` would read them.
 
-## Refused for now
+## One lane form for each builtin
 
-- The conversions and the builtins of a vector with no IR type (above) still refuse, each at its node. Its literal, copy, `transmute`, parameter, result, lane index, operators and comparisons lower.
+- **Each lane form works on memory** (`lower_simd_lanes_into`, `lower_simd_lanes_scalar`): each source goes to a slot of its own (`lower_vector_operand`, through `lower_expr_into`, so a scalar fills each lane), each lane is the scalar IR of its type, and each result lane goes to the destination. A vector with no IR type writes its own place (`lower_builtin_into`); a vector of 16 bytes writes a slot, then one load (`lower_simd_lanes_value`). One implementation serves both, so the two sizes cannot drift apart.
+- **A source has a slot of its own**, so `v = simd_select(m, w, v)` reads each lane of `v` before the result overwrites it.
+- **The native forms stay for 16 bytes**: the bit operations, `simd_extract_msbs` and `bits`, and `simd_add` and `simd_lanes_eq` where SSE2 has one instruction (`lower_simd_builtin` decides before it reads an operand, so no operand runs twice).
+- **`bits` and `simd_extract_msbs` in lane form** take the top bit of each lane, read as an integer of the lane width (so a float lane gives its sign), and a `bool` lane counts when it is not zero; bit `i` of the result is lane `i`. The AST backend read 16 bytes for a vector of 8, and gave other bits.
+- **`reduce(op, v)`** is the reduction of the builtin that `op` names (`+ * & | ~`; `+` and `*` only for floats), and `min(v)` and `max(v)` of one vector are `simd_reduce_min` and `simd_reduce_max`. The AST backend gave `reduce` a frame of 16 bytes, whatever the size of the vector.
+
+## Conversions
+
+- **A conversion between two vectors with lanes of other types converts each lane** with the scalar conversion of the two element types (`lower_vector_convert_into`): `cast(F4)ints` gives each lane as a float, `cast(Bytes16)wide` keeps the low byte of each lane. The two vectors have the same count of lanes, and either can have no IR type. Before this, `lower_convert` gave a vector of 16 bytes back unchanged when the other vector had the same IR type: `cast(F4)V4{3, 2, 3, 4}` kept the bits of the integers (`tests/vectors.fm`, `converted_lanes`).
+- **A scalar to a vector with no IR type fills each lane** (`Wide(0)`, `cast(Wide)x`); to a vector of 16 bytes it stays a `Vector_Broadcast`.
+- **A vector to a scalar is an error of the check** (`check_vector_conversion`): it has no lane meaning, and `transmute` gives the bits. The checker accepted `int(v)`; the AST backend gave neither a lane nor the bits.
 
 ## The first measure (2026-12-09)
 
