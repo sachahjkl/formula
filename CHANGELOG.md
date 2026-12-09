@@ -4,8 +4,6 @@ All notable changes to this project are in this file.
 
 The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the project uses [semantic versioning](https://semver.org/spec/v2.0.0.html). Each change waits as a fragment in [changelog.d](changelog.d/README.md) until a release.
 
-## [Unreleased]
-
 ## [0.15.0] - 2026-12-09
 
 ### Added
@@ -597,3 +595,34 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **`formula test` no longer crashes in the optimised build**: the test of a file kept two compiled programs on the stack, which passed its size in the build of the compiler with optimisations.
 - **A system call in the release mode**: a value that lives across `intrinsics.syscall` no longer stays in a register that the arguments of the call overwrite, so code that makes two system calls gives the right result.
 - **Repeated live recompiles on one workspace and worker start-epoch synchronization**: `workspace_begin`, `workspace_compile`, and `workspace_check` now reclaim the previous compile's arenas (`w->arena`, `source`, `rodata`, `data`) instead of exhausting the 64 GiB workspace arena after ~11 live recompiles, and worker threads initialize their seen epoch from the current batch epoch when started lazily.
+
+[0.15.0]: https://github.com/sachahjkl/formula/releases/tag/v0.15.0
+[0.14.1]: https://github.com/sachahjkl/formula/releases/tag/v0.14.1
+[0.14.0]: https://github.com/sachahjkl/formula/releases/tag/v0.14.0
+[0.13.0]: https://github.com/sachahjkl/formula/releases/tag/v0.13.0
+[0.12.1]: https://github.com/sachahjkl/formula/releases/tag/v0.12.1
+[0.12.0]: https://github.com/sachahjkl/formula/releases/tag/v0.12.0
+[0.11.1]: https://github.com/sachahjkl/formula/releases/tag/v0.11.1
+[0.11.0]: https://github.com/sachahjkl/formula/releases/tag/v0.11.0
+[0.10.0]: https://github.com/sachahjkl/formula/releases/tag/v0.10.0
+[0.9.4]: https://github.com/sachahjkl/formula/releases/tag/v0.9.4
+[0.9.3]: https://github.com/sachahjkl/formula/releases/tag/v0.9.3
+[0.9.2]: https://github.com/sachahjkl/formula/releases/tag/v0.9.2
+[0.9.1]: https://github.com/sachahjkl/formula/releases/tag/v0.9.1
+[0.9.0]: https://github.com/sachahjkl/formula/releases/tag/v0.9.0
+[0.8.1]: https://github.com/sachahjkl/formula/releases/tag/v0.8.1
+[0.8.0]: https://github.com/sachahjkl/formula/releases/tag/v0.8.0
+[0.7.0]: https://github.com/sachahjkl/formula/releases/tag/v0.7.0
+[0.6.3]: https://github.com/sachahjkl/formula/releases/tag/v0.6.3
+[0.6.2]: https://github.com/sachahjkl/formula/releases/tag/v0.6.2
+[0.6.1]: https://github.com/sachahjkl/formula/releases/tag/v0.6.1
+[0.6.0]: https://github.com/sachahjkl/formula/releases/tag/v0.6.0
+[0.5.1]: https://github.com/sachahjkl/formula/releases/tag/v0.5.1
+[0.5.0]: https://github.com/sachahjkl/formula/releases/tag/v0.5.0
+[0.4.3]: https://github.com/sachahjkl/formula/releases/tag/v0.4.3
+[0.4.2]: https://github.com/sachahjkl/formula/releases/tag/v0.4.2
+[0.4.1]: https://github.com/sachahjkl/formula/releases/tag/v0.4.1
+[0.4.0]: https://github.com/sachahjkl/formula/releases/tag/v0.4.0
+[0.3.0]: https://github.com/sachahjkl/formula/releases/tag/v0.3.0
+[0.2.0]: https://github.com/sachahjkl/formula/releases/tag/v0.2.0
+[0.1.0]: https://github.com/sachahjkl/formula/releases/tag/v0.1.0

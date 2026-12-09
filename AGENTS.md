@@ -41,7 +41,7 @@ Then run `./build/formulatool <command>`:
 - `CHANGELOG.md` uses the format of [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
 - Do not edit `CHANGELOG.md` by hand. Write each change that a user can see as one fragment in `changelog.d/`, in the same commit as the change. The format is in [changelog.d/README.md](changelog.d/README.md).
 - A change with no effect that a user can see (a document, a comment, a refactor) has no fragment.
-- A release moves the fragments into a new section of `CHANGELOG.md` and deletes them. The project tool does it when it exists (`ROADMAP.md`).
+- `CHANGELOG.md` has the form of `trame:changelog`: no `## [Unreleased]` section, and the link of each version at the end. `./build/formulatool release-changelog <version> <date>` moves the fragments into a new section of `CHANGELOG.md`, writes the link of the version and deletes the fragments. `./build/formulatool release-notes <version>` prints the section of a version, which the GitHub release publishes.
 
 ## Roadmap
 

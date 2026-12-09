@@ -31,21 +31,64 @@
 	// Responsive disclosure sync for browsers without ::details-content.
 	const barMenu = document.querySelector(".bar-menu");
 	const outline = document.querySelector(".outline");
-	const syncDetails = () => {
-		if (barMenu) barMenu.open = window.innerWidth >= 720;
-		if (outline) outline.open = window.innerWidth >= 1100;
-	};
-	syncDetails();
-	let prevWideBar = window.innerWidth >= 720;
+	if (outline) outline.open = window.innerWidth >= 1100;
 	let prevWideOut = window.innerWidth >= 1100;
 	window.addEventListener("resize", () => {
-		const wb = window.innerWidth >= 720;
 		const wo = window.innerWidth >= 1100;
-		if (barMenu && wb !== prevWideBar) barMenu.open = wb;
 		if (outline && wo !== prevWideOut) outline.open = wo;
-		prevWideBar = wb;
 		prevWideOut = wo;
 	}, { passive: true });
+
+	// The top bar keeps one row. When its links do not fit on one row, it shows the drawer menu of narrow screens
+	// (.bar-compact), whatever the width; the test reads the bar itself, so a new link needs no new breakpoint. The
+	// class needs ::details-content, which keeps the left tree of the documentation visible while the menu is closed;
+	// elsewhere, and with no script, the bar wraps. --bar-offset is the real height of the bar, which the scroll
+	// margins of the anchors and the sticky outline read.
+	const bar = document.querySelector(".bar");
+	const barInner = bar ? bar.querySelector(".bar-inner") : null;
+	const canCompact = barInner !== null && barMenu !== null && window.CSS && CSS.supports("selector(::details-content)");
+	const linksWrap = () => {
+		const items = [
+			barInner.querySelector(".bar-home"),
+			...barInner.querySelectorAll(".bar-sections li"),
+			barInner.querySelector(".search"),
+			barInner.querySelector(".theme-toggle"),
+		].filter((item) => item !== null);
+		if (items.length === 0) return false;
+		const first = items[0].getBoundingClientRect();
+		const middle = first.top + first.height / 2;
+		return items.some((item) => {
+			const box = item.getBoundingClientRect();
+			return Math.abs(box.top + box.height / 2 - middle) > box.height / 2;
+		});
+	};
+	let barWide = null;
+	const fitBar = () => {
+		if (!bar) return;
+		let compact = false;
+		if (canCompact) {
+			// Lay the links out in the row to see whether they fit; no frame is painted in between.
+			bar.classList.remove("bar-compact");
+			compact = window.innerWidth >= 720 && linksWrap();
+			bar.classList.toggle("bar-compact", compact);
+		}
+		const wide = window.innerWidth >= 720 && !compact;
+		if (barMenu && wide !== barWide) barMenu.open = wide;
+		barWide = wide;
+		document.documentElement.style.setProperty("--bar-offset", `${bar.getBoundingClientRect().height}px`);
+	};
+	fitBar();
+	if (barInner && window.ResizeObserver) {
+		// A change of height alone comes from fitBar itself; only a change of width can change the answer.
+		let barWidth = -1;
+		new ResizeObserver((entries) => {
+			const width = entries[0].contentRect.width;
+			if (width === barWidth) return;
+			barWidth = width;
+			fitBar();
+		}).observe(barInner);
+	}
+	if (document.fonts) document.fonts.ready.then(fitBar);
 
 	// Subtle scroll-spy on the right "On this page" outline.
 	const outlineLinks = outline ? Array.from(outline.querySelectorAll('a[href^="#"]')) : [];
@@ -58,7 +101,9 @@
 		const updateSpy = () => {
 			scheduled = false;
 			if (targets.length === 0) return;
-			const cut = 96;
+			// A jump puts a heading at its scroll margin, which covers the bar at each width (style.css, --bar-offset);
+			// the heading is current from 35 px under that place.
+			const cut = (parseFloat(getComputedStyle(targets[0].el).scrollMarginTop) || 61) + 35;
 			let active = targets[0];
 			for (const t of targets) {
 				if (t.el.getBoundingClientRect().top <= cut) active = t;

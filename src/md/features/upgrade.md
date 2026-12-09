@@ -24,6 +24,7 @@ The compiler updates itself and its bundled `library/` directory from a signed r
 6. Extract the verified archive with `std:compress/gzip` + `std:archive/tar` (Linux) or `std:archive/zip` (Windows) into a sibling staging folder, rejecting `..`, absolute paths, and symlinks.
 7. Confirm the staged bundle contains both the `formula` binary and `library/`, and run the staged binary with `--version` to confirm it executes and reports the expected version.
 8. Atomically swap `library/` and the executable (`rename` on Linux; move running `formula.exe` to `formula.exe.old`, move staged `formula.exe` into place, and remove `formula.exe.old` on next startup on Windows), rolling back on error.
+9. Print an empty line, then one last line, `What changed: https://formula.modus.systems/changelog#<version>`: the section of the installed version on the changelog page ([../infrastructure/documentation.md](../infrastructure/documentation.md), "The changelog page"; scene 8 of [recordings.md](recordings.md)).
 
 ## Transport
 

@@ -4,7 +4,6 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
-- **A changelog page and a feed**: the site shows each version of `CHANGELOG.md` at `/changelog`, with an anchor for each version and the fragments not released yet, and an Atom feed, as the other programs of the owner do; `CHANGELOG.md` takes the form of `trame:changelog`, with the link of each version ([src/md/infrastructure/documentation.md](src/md/infrastructure/documentation.md), "The changelog page").
 - **`std:term` shows its whole showcase**: `examples/term_demo` prints what the showcase of [src/md/features/recordings.md](src/md/features/recordings.md) shows: one style lowered side by side, the four borders, a table with wide characters, a tree beside key and value lines, several jobs in the live region under a header that stays on top, and the same characters in a pipe.
 - **One IR for every path**: debug, release, `#run` and WASM read the same SSA IR, so they agree by construction and a new construct is written once. The plan removes the AST readers in six measured steps; since step 4 the x86-64 code has one generator, and `#run` and WASM remain ([src/md/infrastructure/one_ir.md](src/md/infrastructure/one_ir.md)).
 
