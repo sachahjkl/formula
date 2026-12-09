@@ -43,7 +43,7 @@
 
 ## Memory
 
-- **Arenas only.** An arena reserves a range of address space, and the system commits its pages when they are first touched. A phase resets an arena; it never frees one object.
+- **Arenas only.** An arena reserves a range of address space (`os.arena_reserve`) and gets its pages as it grows: Linux backs a page when it is first touched, and Windows commits the next 4 MiB when an allocation passes the committed end. So the compiler reserves for its worst case (4 GiB for the driver, 2 GiB for a workspace) on any machine, and a machine with a small commit limit pays only for what a compile uses. A phase resets an arena; it never frees one object.
 - **The arena of the `Program`** holds the trees, the tables of the checker and the merged code until the end of the compile.
 - **Each worker of code generation owns an arena** from the system (`codegen_worker_init`). A worker with less than 2 MiB left gives its next procedures to the main thread (`PARALLEL_WORKER_LOW_WATERMARK`).
 - **`ssa_arena` holds the work of one procedure.** `ssa_emit_procedure` marks it before the lowering and resets it after the selection. The IR, the CFG, the liveness and the allocation of a procedure live only while that procedure is generated. The inliner lowers a callee into the same arena, and rewinds the arena when it refuses the callee.
