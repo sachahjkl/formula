@@ -16,7 +16,7 @@ This file gives patterns in the cases of `switch`, a guard on a case, and a test
 - **Type switch**: `switch v in u` gives `v` a copy of the variant; `switch &v in u` names the variant in `u`. A case lists types (`case A, B:`) or `nil`. A case with two types gives `v` the type of the union.
 - **Value switch**: constants, lists (`case 2, 3:`), ranges (`case 0..<10:`, `case 5..=8:`), `case:` as the default, `fallthrough`, and `switch { case cond: }`.
 - **Completeness**: a switch on an enumeration or a union handles each member, or it says `#partial` (`tests/error_switch_incomplete.fm`).
-- **Expressions**: `u.(T)` traps when `u` does not hold `T`. `v, ok := u.(T)`, `u.?`, `or_else` and `or_return` give the variant and a boolean.
+- **Expressions**: `u.(T)` traps when `u` does not hold `T`, after the handler of the context gets "the union does not hold T" and the place; `m.?` on an empty union gives "the union holds no value". `v, ok := u.(T)`, `u.?`, `or_else` and `or_return` give the variant and a boolean.
 
 modus uses only these forms. The translator writes only these forms. Nothing in this file is required by translated code.
 

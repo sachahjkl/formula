@@ -8,14 +8,8 @@
 #import "std:lang/parser"
 #import "../checker"
 
-LOWER_MAX_LOCALS          :: 1024
-LOWER_MAX_LOOPS           :: 32
-LOWER_MAX_DEFERS          :: 64
-LOWER_MAX_EXPAND          :: 16
 LOWER_BRAUN_INIT_CAP      :: u32(16)
 LOWER_LIST_INIT_CAP       :: u32(8)
-LOWER_MAX_CALL_ARGS       :: 64
-LOWER_MAX_MULTI_ASSIGN    :: 16
 LOWER_AGG_COPY_MAX_LEAVES :: u32(16)
 LOWER_AGG_COPY_MAX_BYTES  :: u32(64)
 LOWER_INLINE_STR_CMP_MAX  :: 8
@@ -53,16 +47,12 @@ Loop_Target :: struct {
 	label:          string,
 }
 
-LOWER_MAX_THREADED_SWITCH :: 8
-LOWER_MAX_SOA_REFS        :: 4
-LOWER_SOA_MAX_FIELDS      :: 32
-
 Soa_Ref_Binding :: struct {
 	vrel:        u32,
 	elem_tid:    checker.Type_Id,
 	iv_val:      Value_Id,
 	field_count: u32,
-	col_ptrs:    [LOWER_SOA_MAX_FIELDS]Value_Id,
+	col_ptrs:    [^]Value_Id,
 }
 
 Threaded_Switch_Target :: struct {
@@ -143,20 +133,27 @@ Lowerer :: struct {
 	phi_user_nodes:         [^]Phi_User,
 	phi_user_count:         u32,
 	phi_user_node_capacity: u32,
+	// The stacks below grow in the arena of the lowering (`lower_stack_grow`): a valid program can nest loops,
+	// defers, pushes of the context and `#expand` calls to any depth, so no capacity is a limit of the language.
 	// Control-flow loop / switch stack
-	loops:                  [LOWER_MAX_LOOPS]Loop_Target,
+	loops:                  [^]Loop_Target,
 	loop_depth:             u32,
+	loop_capacity:          u32,
 	pending_label:          string,
-	threaded_switches:      [LOWER_MAX_THREADED_SWITCH]Threaded_Switch_Target,
+	threaded_switches:      [^]Threaded_Switch_Target,
 	threaded_switch_depth:  u32,
-	soa_refs:               [LOWER_MAX_SOA_REFS]Soa_Ref_Binding,
+	threaded_switch_capacity: u32,
+	soa_refs:               [^]Soa_Ref_Binding,
 	soa_ref_count:          u32,
+	soa_ref_capacity:       u32,
 	// Lexical defer stack and active `#expand` inline-expansion stack
 	scope_depth:     u32,
-	defers:          [LOWER_MAX_DEFERS]Lower_Defer,
+	defers:          [^]Lower_Defer,
 	defer_count:     u32,
-	expand_frames:   [LOWER_MAX_EXPAND]Lower_Expand_Frame,
+	defer_capacity:  u32,
+	expand_frames:   [^]Lower_Expand_Frame,
 	expand_depth:    u32,
+	expand_capacity: u32,
 	// The block that `fallthrough` jumps to in the case body in lowering (`NO_BLOCK` before the first one), and the depth
 	// of that case; 0 outside a case body.
 	fallthrough_block: Block_Id,
@@ -166,11 +163,12 @@ Lowerer :: struct {
 	volatile_writes: bool,
 	// The large locals in a slot of their own, each with the depth of the block that declared it: the end of that
 	// block marks each one with `Slot_End` (src/md/infrastructure/ir_stack_slots.md).
-	scoped_slots:      [LOWER_MAX_SCOPED_SLOTS]Lower_Scoped_Slot,
+	scoped_slots:      [^]Lower_Scoped_Slot,
 	scoped_slot_count: u32,
+	scoped_slot_capacity: u32,
 }
 
-LOWER_MAX_SCOPED_SLOTS :: 64
+LOWER_STACK_INIT_CAP :: u32(8)
 
 LOWER_SOURCE_BYTES_PER_VALUE :: u32(4)
 
@@ -360,6 +358,125 @@ lower_refuse :: proc(place := #caller_location) -> (function: Ir_Function, failu
 	return Ir_Function{}, Lower_Failure{refused = true, place = place, node = parser.NO_NODE}
 }
 
+// Gives a stack of the lowering twice its capacity, with its items copied. The arena of the lowering is reset after
+// each procedure, so the old storage needs no release; only an exhausted arena refuses, which is a fault of the
+// compiler, not of the program.
+@(cold)
+lower_stack_grow :: proc(lower: ^Lowerer, items: rawptr, count: u32, capacity: ^u32, element_size: int, element_align: int) -> rawptr #no_bounds_check {
+	next_capacity := capacity^ * 2 if capacity^ > 0 else LOWER_STACK_INIT_CAP
+	raw, ok := memory.arena_allocate_bytes_uninitialized(lower.arena, int(next_capacity) * element_size, element_align)
+	if !ok {
+		lower_reject(lower)
+		return nil
+	}
+	source := ([^]u8)(items)
+	for index in 0 ..< int(count) * element_size do raw[index] = source[index]
+	capacity^ = next_capacity
+	return raw_data(raw)
+}
+
+lower_loop_push :: proc(lower: ^Lowerer, target: Loop_Target) -> bool #no_bounds_check {
+	if lower.loop_depth == lower.loop_capacity {
+		grown := lower_stack_grow(lower, lower.loops, lower.loop_depth, &lower.loop_capacity, size_of(Loop_Target), align_of(Loop_Target))
+		if grown == nil do return false
+		lower.loops = ([^]Loop_Target)(grown)
+	}
+	lower.loops[lower.loop_depth] = target
+	lower.loop_depth += 1
+	return true
+}
+
+lower_defer_push :: proc(lower: ^Lowerer, entry: Lower_Defer) -> bool #no_bounds_check {
+	if lower.defer_count == lower.defer_capacity {
+		grown := lower_stack_grow(lower, lower.defers, lower.defer_count, &lower.defer_capacity, size_of(Lower_Defer), align_of(Lower_Defer))
+		if grown == nil do return false
+		lower.defers = ([^]Lower_Defer)(grown)
+	}
+	lower.defers[lower.defer_count] = entry
+	lower.defer_count += 1
+	return true
+}
+
+lower_expand_push :: proc(lower: ^Lowerer, frame: Lower_Expand_Frame) -> bool #no_bounds_check {
+	if lower.expand_depth == lower.expand_capacity {
+		grown := lower_stack_grow(lower, lower.expand_frames, lower.expand_depth, &lower.expand_capacity, size_of(Lower_Expand_Frame), align_of(Lower_Expand_Frame))
+		if grown == nil do return false
+		lower.expand_frames = ([^]Lower_Expand_Frame)(grown)
+	}
+	lower.expand_frames[lower.expand_depth] = frame
+	lower.expand_depth += 1
+	return true
+}
+
+lower_threaded_switch_push :: proc(lower: ^Lowerer, target: Threaded_Switch_Target) -> bool #no_bounds_check {
+	if lower.threaded_switch_depth == lower.threaded_switch_capacity {
+		grown := lower_stack_grow(lower, lower.threaded_switches, lower.threaded_switch_depth, &lower.threaded_switch_capacity, size_of(Threaded_Switch_Target), align_of(Threaded_Switch_Target))
+		if grown == nil do return false
+		lower.threaded_switches = ([^]Threaded_Switch_Target)(grown)
+	}
+	lower.threaded_switches[lower.threaded_switch_depth] = target
+	lower.threaded_switch_depth += 1
+	return true
+}
+
+lower_soa_ref_push :: proc(lower: ^Lowerer, binding: Soa_Ref_Binding) -> bool #no_bounds_check {
+	if lower.soa_ref_count == lower.soa_ref_capacity {
+		grown := lower_stack_grow(lower, lower.soa_refs, lower.soa_ref_count, &lower.soa_ref_capacity, size_of(Soa_Ref_Binding), align_of(Soa_Ref_Binding))
+		if grown == nil do return false
+		lower.soa_refs = ([^]Soa_Ref_Binding)(grown)
+	}
+	lower.soa_refs[lower.soa_ref_count] = binding
+	lower.soa_ref_count += 1
+	return true
+}
+
+// A list of `count` values in the arena of the lowering, for a construct whose size the source decides: the arguments
+// of a call, the names of a declaration.
+lower_value_list :: proc(lower: ^Lowerer, count: u32) -> [^]Value_Id #no_bounds_check {
+	raw, ok := memory.arena_allocate_bytes(lower.arena, int(count + 1) * size_of(Value_Id), align_of(Value_Id))
+	if !ok {
+		lower_reject(lower)
+		return nil
+	}
+	return ([^]Value_Id)(raw_data(raw))
+}
+
+// `count` flags, all false, in the arena of the lowering.
+lower_flag_list :: proc(lower: ^Lowerer, count: u32) -> [^]bool #no_bounds_check {
+	raw, ok := memory.arena_allocate_bytes(lower.arena, int(count + 1), 1)
+	if !ok {
+		lower_reject(lower)
+		return nil
+	}
+	return ([^]bool)(raw_data(raw))
+}
+
+// The count of the nodes of the list that starts at `first`.
+lower_node_count :: proc(lower: ^Lowerer, first: u32) -> u32 #no_bounds_check {
+	f := &lower.program.files[lower.file_index]
+	count := u32(0)
+	for node := first; node != parser.NO_NODE; node = f.ast.nodes[node].next do count += 1
+	return count
+}
+
+// The nodes of the list that starts at `first`, in the arena of the lowering.
+lower_node_list :: proc(lower: ^Lowerer, first: u32) -> []u32 #no_bounds_check {
+	f := &lower.program.files[lower.file_index]
+	count := int(lower_node_count(lower, first))
+	raw, ok := memory.arena_allocate_bytes_uninitialized(lower.arena, (count + 1) * 4, 4)
+	if !ok {
+		lower_reject(lower)
+		return nil
+	}
+	list := ([^]u32)(raw_data(raw))[:count]
+	index := 0
+	for node := first; node != parser.NO_NODE; node = f.ast.nodes[node].next {
+		list[index] = node
+		index += 1
+	}
+	return list
+}
+
 @(cold)
 lower_braun_grow :: proc(lower: ^Lowerer, block: Block_Id) #no_bounds_check {
 	capacity := LOWER_BRAUN_INIT_CAP if lower.braun_capacity == 0 else lower.braun_capacity
@@ -432,10 +549,10 @@ lower_emit_branch :: proc(lower: ^Lowerer, condition: Value_Id, true_block: Bloc
 }
 
 // Debug mode traps on entry when two slice parameters overlap and one of them is `#no_alias`.
-// Release mode trusts the promise, so its passes can use it.
+// Release mode trusts the promise, so its passes can use it: the check is a debug check (`lower_debug_check`).
 lower_no_alias_checks :: proc(lower: ^Lowerer, sym: ^checker.Symbol_Info, parameter_count: u32) #no_bounds_check {
 	program := lower.program
-	if program.release_mode || parameter_count < 2 do return
+	if parameter_count < 2 do return
 	for i in u32(0) ..< parameter_count {
 		local_i := &program.locals[sym.first_local + i]
 		info_i := &program.types[checker.type_unwrap_distinct(program, local_i.type_id)]
@@ -472,12 +589,16 @@ lower_slice_extent :: proc(lower: ^Lowerer, rel: u32, element_size: u32) -> (sta
 	return start, end, nonempty
 }
 
-// Records a declared local whose slot can share its place: the end of its block marks it. A local past the
-// capacity has no mark, which only makes its slot live longer.
+// Records a declared local whose slot can share its place: the end of its block marks it.
 lower_scope_slot_record :: proc(lower: ^Lowerer, rel: u32) #no_bounds_check {
-	if !lower.local_is_slot[rel] || lower.scoped_slot_count >= LOWER_MAX_SCOPED_SLOTS do return
+	if !lower.local_is_slot[rel] do return
 	slot := lower.local_slots[rel]
 	if lower.function.ops[slot] != .Slot || lower.function.operand_a[slot] < SLOT_SHARE_MIN_BYTES do return
+	if lower.scoped_slot_count == lower.scoped_slot_capacity {
+		grown := lower_stack_grow(lower, lower.scoped_slots, lower.scoped_slot_count, &lower.scoped_slot_capacity, size_of(Lower_Scoped_Slot), align_of(Lower_Scoped_Slot))
+		if grown == nil do return
+		lower.scoped_slots = ([^]Lower_Scoped_Slot)(grown)
+	}
 	lower.scoped_slots[lower.scoped_slot_count] = Lower_Scoped_Slot{slot = slot, scope_depth = lower.scope_depth}
 	lower.scoped_slot_count += 1
 }
@@ -1053,7 +1174,6 @@ lower_closure_thunk_procedure :: proc(arena: ^memory.Arena, program: ^checker.Pr
 	ppt := &program.types[ci.plain_proc_type]
 	if fpt.is_c_vararg || ppt.is_c_vararg do return lower_refuse()
 	if fpt.return_type != checker.TYPE_VOID && (!type_is_supported(program, fpt.return_type) || type_is_vector_ir(program, fpt.return_type)) do return lower_refuse()
-	if ppt.field_count >= LOWER_MAX_CALL_ARGS do return lower_refuse()
 	for pi in u32(0) ..< ppt.field_count {
 		pf := &program.fields[ppt.first_field + pi]
 		if !type_is_supported(program, pf.type_id) || type_is_vector_ir(program, pf.type_id) do return lower_refuse()
@@ -1077,7 +1197,9 @@ lower_closure_thunk_procedure :: proc(arena: ^memory.Arena, program: ^checker.Pr
 	ir_block_append(&function, entry, env_v)
 
 	// Params 1 ..< fpt.field_count are forwarded directly to the target procedure.
-	arg_vals: [LOWER_MAX_CALL_ARGS]Value_Id
+	raw_arguments, arguments_ok := memory.arena_allocate_bytes(arena, int(ppt.field_count + 1) * size_of(Value_Id), align_of(Value_Id))
+	if !arguments_ok do return lower_refuse()
+	arg_vals := ([^]Value_Id)(raw_data(raw_arguments))
 	for ui in u32(0) ..< ppt.field_count {
 		pf := &program.fields[ppt.first_field + ui]
 		ir_t, is_sc := ir_type_from_checker(program, pf.type_id)
@@ -1202,8 +1324,6 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 	if sym.closure_info_id != 0 && program.closures[sym.closure_info_id - 1].is_thunk {
 		return lower_closure_thunk_procedure(arena, program, symbol_id)
 	}
-	if sym.local_count > LOWER_MAX_LOCALS do return lower_refuse()
-
 	f := &program.files[sym.file_index]
 	decl := f.ast.nodes[sym.decl_node]
 	if decl.c == parser.NO_NODE do return lower_refuse()
@@ -1237,7 +1357,6 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 	loc_cap := int(sym.local_count)
 	if loc_cap < 1 do loc_cap = 1
 	types_cap := loc_cap * 2
-	if types_cap > LOWER_MAX_LOCALS do types_cap = LOWER_MAX_LOCALS
 	raw_ltypes, lok1 := memory.arena_allocate_bytes_uninitialized(arena, types_cap, 1)
 	raw_lhi, lok2 := memory.arena_allocate_bytes_uninitialized(arena, loc_cap * 4, 4)
 	raw_lslots, lok3 := memory.arena_allocate_bytes_uninitialized(arena, loc_cap * 4, 4)
@@ -1309,14 +1428,12 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 			continue
 		}
 		if type_is_int128(program, loc.type_id) && !loc.is_param && !lower.local_addr_taken[i] {
-			if lower.next_braun_local >= LOWER_MAX_LOCALS do return lower_refuse()
-			hi_idx := lower.next_braun_local
-			lower.next_braun_local += 1
+			hi_idx := lower_scratch_variable(&lower, .Integer_64)
+			if lower.failed do return Ir_Function{}, lower.failure
 			lower.local_is_i128[i] = true
 			lower.local_is_slot[i] = false
 			lower.local_types[i] = .Integer_64
 			lower.local_hi_idx[i] = hi_idx
-			lower.local_types[hi_idx] = .Integer_64
 			continue
 		}
 		ir_t, is_sc := ir_type_from_checker(program, loc.type_id)

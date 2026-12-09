@@ -5,7 +5,7 @@
 // (`hex0 -> ... -> stage1 -> stage2 == stage3 -> stage3_release == stage4_release`),
 // `formula test tests` (debug + optimised),
 // deterministic byte-for-byte `code` and parallel schedule verification across
-// every `tests/*.fm`, CLI checks, examples, EFI, Windows PE32+, live
+// every `tests/*.fm`, the retry of procedures on the main thread, CLI checks, examples, EFI, Windows PE32+, live
 // visualiser, `stdlib_os`, `image_gen`, `http_server`, 3-stage + release +
 // Modus v9 self-hosting, `self_tool`, Raylib 5.5, Modus integration tests
 // (when `MODUS_SOURCE` is available), ELF symbols, and
@@ -41,6 +41,82 @@ run_formula_tests_dir :: proc(arena: ^memory.Growing_Arena, compiler_bin: string
 		if stderr_text[len(stderr_text) - 1] != '\n' do write_stderr("\n")
 	}
 	return res.exit_code == 0
+}
+
+// A worker of code generation that runs out of code space gives its procedure to the main thread, which generates it
+// again at its place in symbol order. `--worker-code-bytes 1000000` leaves a few hundred procedures of `src/driver` on
+// the workers and sends the others to the main thread; the bytes must equal those of a build on one thread.
+WORKER_RETRY_CODE_BYTES :: "1000000"
+
+worker_retry_test :: proc(arena: ^memory.Growing_Arena, repo_root: string, compiler_bin: string) -> bool {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+
+	driver, dr_ok := join_repo_path(arena, repo_root, "src/driver")
+	out_dir, od_ok := join_repo_path(arena, repo_root, "build/worker_retry")
+	if !dr_ok || !od_ok do return false
+	if !make_directory_all(arena, out_dir) {
+		write_error_line(arena, "cannot create ", out_dir)
+		return false
+	}
+	one_path, op_ok := join_path(arena, out_dir, "one_thread")
+	retry_path, rp_ok := join_path(arena, out_dir, "retried")
+	if !op_ok || !rp_ok do return false
+
+	for pass in 0 ..< 2 {
+		release := pass == 1
+		mode := "release" if release else "debug"
+		// Without `--release`, each list starts after its first argument.
+		first := 0 if release else 1
+		one_args := [7]string{"--release", "--threads", "1", "build", driver, "-o", one_path}
+		retry_args := [9]string{"--release", "--threads", "16", "--worker-code-bytes", WORKER_RETRY_CODE_BYTES, "build", driver, "-o", retry_path}
+		one_res, one_ok := run_capture(arena, compiler_bin, one_args[first:])
+		retry_res, retry_ok := run_capture(arena, compiler_bin, retry_args[first:])
+		if !one_ok || one_res.exit_code != 0 || !retry_ok || retry_res.exit_code != 0 {
+			write_error_line(arena, "the build of src/driver with a small worker code space failed in ", mode)
+			write_stderr(transmute(string)one_res.stderr_bytes)
+			write_stderr(transmute(string)retry_res.stderr_bytes)
+			return false
+		}
+		one_bytes, ob_ok := read_file_bytes(arena, one_path)
+		retry_bytes, rb_ok := read_file_bytes(arena, retry_path)
+		if !ob_ok || !rb_ok || !memory.bytes_equal(one_bytes, retry_bytes) {
+			write_error_line(arena, "procedures retried on the main thread change the bytes of src/driver in ", mode)
+			return false
+		}
+	}
+	return true
+}
+
+// The properties of the code that a run cannot see, read in the output of `formula ir` in each mode, until tests are
+// code with patterns over the IR (src/md/infrastructure/tests_as_code.md).
+ir_expectations_test :: proc(arena: ^memory.Growing_Arena, repo_root: string, compiler_bin: string) -> bool {
+	// A constant divisor other than 0 and -1 has no check; a divisor from a parameter has one.
+	if !ir_expectation(arena, repo_root, compiler_bin, "tests/division_checks.fm", "divide_by_constant", "= Trap", false) do return false
+	if !ir_expectation(arena, repo_root, compiler_bin, "tests/division_checks.fm", "divide", "= Trap \"division by zero\"", true) do return false
+	return true
+}
+
+// Fails unless the IR of `procedure` holds `text` (`present`) or does not hold it, in debug and in release.
+ir_expectation :: proc(arena: ^memory.Growing_Arena, repo_root: string, compiler_bin: string, file: string, procedure: string, text: string, present: bool) -> bool {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+	path, path_ok := join_repo_path(arena, repo_root, file)
+	if !path_ok do return false
+	debug_arguments := [3]string{"ir", path, procedure}
+	release_arguments := [4]string{"--release", "ir", path, procedure}
+	for release in 0 ..< 2 {
+		result, run_ok := run_capture(arena, compiler_bin, release_arguments[:] if release == 1 else debug_arguments[:])
+		if !run_ok || result.exit_code != 0 {
+			write_error_line(arena, "formula ir failed on ", path)
+			return false
+		}
+		if strings.contains(transmute(string)result.stdout_bytes, text) != present {
+			write_error_line(arena, "the IR of the procedure does not match its expectation: ", procedure)
+			return false
+		}
+	}
+	return true
 }
 
 // `test [root] [target] [--release]`
@@ -80,6 +156,7 @@ command_test :: proc(arena: ^memory.Growing_Arena, repo_root: string, target_dir
 	if !run_formula_tests_dir(arena, compiler_bin, tests_dir, true) do return 1
 	if !run_formula_tests_dir(arena, compiler_bin, lang_dir, false) do return 1
 	if !run_formula_tests_dir(arena, compiler_bin, lang_dir, true) do return 1
+	if !ir_expectations_test(arena, repo_root, compiler_bin) do return 1
 
 	// 4. Verify byte-for-byte determinism across thread counts (`--threads 1` vs `--threads 16`)
 	//    in both debug and `--release` modes for every `tests/*.fm`.
@@ -144,6 +221,9 @@ command_test :: proc(arena: ^memory.Growing_Arena, repo_root: string, target_dir
 		write_stderr("formula: tests has no .fm file\n")
 		return 1
 	}
+
+	// 5. Procedures that a worker gives back to the main thread keep the bytes of the output.
+	if !worker_retry_test(arena, repo_root, compiler_bin) do return 1
 
 	if !cli_test(arena, repo_root) do return 1
 
