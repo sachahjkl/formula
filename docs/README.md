@@ -32,13 +32,14 @@ Compile and run it with `formula run hello.fm`. To typecheck without emitting ou
 | `formula tokens <file>` | Emits lexer token spans and syntax classes as JSON. |
 | `formula code <root>` | Prints generated x86-64 machine code per procedure in hexadecimal. |
 | `formula ir <file> [proc]` | Prints SSA IR per procedure. |
-| `formula measure <file>` | Prints compile time for each compiler phase. |
+| `formula measure [--trace <file.json>] <file>` | Prints compile time for each compiler phase. `--trace` also writes a Chrome trace, which Perfetto opens: the phases, and the code generation of each procedure on its worker thread. |
 | `formula version` | Prints the compiler version. |
 
 Key flags:
 
 - `--release` (or `-O2`): enables release optimization passes.
 - `--no-simd`: disables implicit SIMD and XMM instructions.
+- `--no-fallback`: with `--release`, fails the build and names each procedure that the optimising path refuses.
 - `--target linux|windows|modus`: selects the target OS.
 - `--collection name=folder`: binds `#import "name:path"`.
 - `--define NAME=value` (or `-D NAME=value`): defines a `#config(NAME, default)` constant.

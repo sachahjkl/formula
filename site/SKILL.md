@@ -37,6 +37,7 @@ Flags can appear before or after the subcommand:
 |---|---|
 | `--release`, `-O2` | Enable release optimizations (inlining, SROA, GVN, LICM, SSE2/SLP vectorization, tail-call elimination, register allocation). |
 | `--no-simd` | Disable implicit SIMD and XMM instructions (required for OS kernels). |
+| `--no-fallback` | With `--release`, fail and name each procedure that the optimising path refuses. |
 | `--target linux\|windows\|modus` | Select the target OS (`--target=...` also accepted). |
 | `-o <path>`, `--out <path>` | Set the output executable path or the build output directory (`--out=...` also accepted). |
 | `--collection name=folder` | Bind `#import "name:path"` to `folder` (`--collection=...` also accepted). Repeat for multiple collections. |
@@ -56,7 +57,7 @@ Subcommands:
 | `formula tokens <file>` | Emit lexer token spans and syntax classes as JSON. |
 | `formula code <root>` | Print generated x86-64 machine code per procedure in hexadecimal. |
 | `formula ir <file> [proc]` | Print SSA IR per procedure (debug or `--release`). |
-| `formula measure <file>` | Print compile time per compiler phase. |
+| `formula measure [--trace <file.json>] <file>` | Print compile time per compiler phase; `--trace` writes a Perfetto trace of the phases and of each procedure. |
 | `formula version` / `--version` / `-V` | Print compiler version (`formula 0.9.4`). |
 
 Note: the C11 bootstrap compiler (`bootstrap/formula.c`) additionally accepts `--impure` (opt-in native W^X x86-64 `#run` for host GUI tooling such as `examples/visualiser`), `--threads N`, `--schedule-seed N`, and `--chunk-tokens N`.
