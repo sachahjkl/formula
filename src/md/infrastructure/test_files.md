@@ -1,6 +1,6 @@
 # The test files
 
-Status: **Implemented.** The runner is `formula test` (`src/driver/test_runner.fm`).
+Status: **Implemented.** The runner is `formula test` (`src/driver/test_runner.fm`). Decided to go: [tests_as_code.md](tests_as_code.md) replaces these directives with tests that are code, after the deletion of the AST backend.
 
 ## Purpose
 
@@ -9,7 +9,7 @@ Each file of `tests/` states what it checks in directives, and the runner verifi
 ## The directives
 
 - **`// run: call() == value`**: the harness calls the procedure and compares the result. All the `// run:` lines and the `@(test)` procedures of a file run in one process.
-- **`// trap: call() "message"`**: the call must trap, and the handler of the context (`context.assertion_failed`) must get the message first. Without a message, the handler must only run. Each `// trap:` line runs in a process of its own, as a trap ends its process. The handler of the harness ends the process with a Linux system call, so these lines run on a Linux host only.
+- **`// trap: call() "message"`**: the call must trap, and the handler of the context (`context.assertion_failed`) must get the message first. Without a message, the handler must only run. **`at procedure:line`** after the message makes the handler check the place too: the procedure and the line that the source of the check names, also when release inlines it into another procedure. Each `// trap:` line runs in a process of its own, as a trap ends its process. The handler of the harness ends the process with a Linux system call, so these lines run on a Linux host only.
 - **`// error: L:C: message`, `// error: L:C` or `// error: text`**: the check of the file must fail, and its output must hold each expectation: `file:L:C: error: message` for a place, else the text anywhere in the output.
 - **`// fault: why`**: the file shows a known fault of the compiler. The file must fail; the runner hides its failure, prints the reason and counts the file as passed. When the file passes, the runner fails until the line goes. Each fault has its entry in `ROADMAP.md`.
 - **`// code: name`**: the procedure `name` must exist in the file. That is all it checks: it compares no machine code, and the runner reads no text after a colon.

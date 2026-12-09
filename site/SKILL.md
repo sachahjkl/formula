@@ -52,7 +52,7 @@ Subcommands:
 | `formula check <root>` | Parse and typecheck a `.fm` file or module directory without emitting output. |
 | `formula run <file> [proc] [args...]` | Compile and execute `proc` (`main` by default). |
 | `formula build <root> [-o <path>] [--target ...]` | Compile an executable or Modus `.module`, or run a `build.fm` build program with top-level `#run`. |
-| `formula test <file\|dir>` | Run one `.fm` test file or every `.fm` test file in a directory (`// run:`, `// code:`, `// release code:`, `// error:`). |
+| `formula test <file\|dir>` | Run one `.fm` test file or every `.fm` test file in a directory (`// run:`, `// trap:`, `// code:`, `// error:`). |
 | `formula docs [--private] <target>` | Emit JSON API documentation for a module directory or `base:` package. |
 | `formula tokens <file>` | Emit lexer token spans and syntax classes as JSON. |
 | `formula code <root>` | Print generated x86-64 machine code per procedure in hexadecimal. |
@@ -345,7 +345,7 @@ Formula builds executables, objects, and OS modules through Formula programs run
 - **Naming**: use complete English words in Formula procedures, parameters, fields, and locals (`descriptor`, `buffer`, `timestamp`, `memory`) instead of terse abbreviations (`fd`, `buf`, `ts`, `mem`); keep foreign ABI names only in platform binding modules.
 - **Compiler test files (`formula test`)**:
   - `// run: proc_name(1, 2) == 3` (checked in both debug and `--release`)
-  - `// code: proc_name: <hex bytes>` or `// release code: proc_name: <hex bytes>`
+  - `// code: proc_name` (the procedure must exist; no machine code is compared)
   - `// error: <line>:<col>: <message>`
 
 ## Reference Index
