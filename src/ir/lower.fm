@@ -45,6 +45,9 @@ Var_Def_List :: struct {
 Loop_Target :: struct {
 	break_block:    Block_Id,
 	continue_block: Block_Id,
+	// A counted loop makes the block of its step at the first `continue` or `or_continue` that needs it, so a loop
+	// without one keeps its step in its body (`lower_continue_block`).
+	continue_on_demand: bool,
 	defer_depth:    u32,
 	is_switch:      bool,
 	label:          string,
@@ -76,6 +79,9 @@ Lower_Defer :: struct {
 	file_index:  checker.File_Id,
 	stmt_node:   u32,
 	scope_depth: u32,
+	// The restore of a `push_context`: `Context_Set(old_context)` instead of a statement.
+	restores_context: bool,
+	old_context:      Value_Id,
 }
 
 Lower_Expand_Frame :: struct {
@@ -116,6 +122,9 @@ Lowerer :: struct {
 	local_addr_taken: [^]bool,
 	local_written:    [^]bool,
 	next_braun_local: u32,
+	// The capacity of `local_types`, `local_def_block` and `local_def_index`: the variables of the locals, the high
+	// halves of 128-bit locals, and the scratch variables of the lowering (`lower_scratch_variable`).
+	variable_capacity: u32,
 	// For each variable, the block (plus one) of its last definition that a read or a write found, and its index in
 	// the list of that block: the lowering reads and writes mostly in the current block, so most lookups skip the scan.
 	local_def_block:  [^]u32,
@@ -146,6 +155,10 @@ Lowerer :: struct {
 	defer_count:     u32,
 	expand_frames:   [LOWER_MAX_EXPAND]Lower_Expand_Frame,
 	expand_depth:    u32,
+	// The block that `fallthrough` jumps to in the case body in lowering (`NO_BLOCK` before the first one), and the depth
+	// of that case; 0 outside a case body.
+	fallthrough_block: Block_Id,
+	fallthrough_depth: u32,
 	// True while an assignment whose memory writes become volatile lowers: `#secure`, or a target through a
 	// `^volatile T` (`lower_volatile_assignment`).
 	volatile_writes: bool,
@@ -483,6 +496,37 @@ lower_local_addr :: proc(lower: ^Lowerer, rel: u32) -> Value_Id #no_bounds_check
 	return lower.local_slots[rel]
 }
 
+// A new SSA variable of the lowering itself, for a value that several paths of one construct define (the width of a
+// rune, the mask of a bit set). Its arrays grow on demand.
+lower_scratch_variable :: proc(lower: ^Lowerer, kind: Ir_Type) -> u32 #no_bounds_check {
+	if lower.next_braun_local >= lower.variable_capacity {
+		capacity := lower.variable_capacity * 2
+		if capacity < 16 do capacity = 16
+		raw_types, types_ok := memory.arena_allocate_bytes_uninitialized(lower.arena, int(capacity), 1)
+		raw_cache, cache_ok := memory.arena_allocate_bytes(lower.arena, int(capacity) * 8, 4)
+		if !types_ok || !cache_ok {
+			lower_reject(lower)
+			return 0
+		}
+		types := ([^]Ir_Type)(raw_data(raw_types))
+		cache := ([^]u32)(raw_data(raw_cache))
+		for index in u32(0) ..< lower.next_braun_local {
+			types[index] = lower.local_types[index]
+			cache[index] = lower.local_def_block[index]
+			cache[capacity + index] = lower.local_def_index[index]
+		}
+		lower.local_types = types
+		lower.local_def_block = cache
+		lower.local_def_index = cache[capacity:]
+		lower.variable_capacity = capacity
+	}
+	index := lower.next_braun_local
+	lower.next_braun_local += 1
+	lower.local_types[index] = kind
+	lower.local_def_block[index] = 0
+	return index
+}
+
 lower_write_variable :: proc(lower: ^Lowerer, local_index: u32, block: Block_Id, value: Value_Id) #no_bounds_check {
 	lower_braun_ensure(lower, block)
 	if lower.failed do return
@@ -718,7 +762,14 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 		}
 	case .Expr_Ident:
 		sym := f.node_symbols[node]
-		if sym >= checker.LOCAL_SYMBOL_BASE {
+		if checker.node_sym_is_using_field(sym) {
+			// A name that `using v` brings reads or writes a field of `v`.
+			lid := n.a - 1
+			if lid >= lower.first_local && lid < lower.first_local + lower.local_count {
+				if in_addr_of do lower.local_addr_taken[lid - lower.first_local] = true
+				if in_lhs do lower.local_written[lid - lower.first_local] = true
+			}
+		} else if sym >= checker.LOCAL_SYMBOL_BASE {
 			lid := sym - checker.LOCAL_SYMBOL_BASE
 			if lid >= lower.first_local && lid < lower.first_local + lower.local_count {
 				rel := lid - lower.first_local
@@ -783,9 +834,11 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 			cur = f.ast.nodes[cur].next
 		}
 	case .Stmt_Assign:
+		// A target of `#secure` lives in memory, so its store has a place to clear (src/md/infrastructure/one_ir.md).
+		secure := (n.flags & parser.NODE_FLAG_SECURE) != 0
 		cur := n.a
 		for cur != parser.NO_NODE {
-			lower_prescan_node(lower, cur, false, true)
+			lower_prescan_node(lower, cur, secure, true)
 			cur = f.ast.nodes[cur].next
 		}
 		cur = n.b
@@ -808,7 +861,13 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 		lower_prescan_node(lower, n.b, false, false)
 		lower_prescan_node(lower, n.c, false, false)
 	case .Stmt_For_In:
-		lower_prescan_node(lower, n.b, false, false)
+		// `for &v in a` writes the elements of an array `a` through `v`; the elements of a slice are behind its pointer.
+		by_reference := false
+		if binding := f.node_symbols[node]; binding >= checker.LOCAL_SYMBOL_BASE && binding - checker.LOCAL_SYMBOL_BASE < lower.program.local_count {
+			iterable := lower.program.types[checker.type_unwrap_distinct(lower.program, f.node_types[n.b])]
+			by_reference = lower.program.locals[binding - checker.LOCAL_SYMBOL_BASE].is_ref && iterable.kind == .Array
+		}
+		lower_prescan_node(lower, n.b, by_reference, by_reference)
 		lower_prescan_node(lower, n.c, false, false)
 	case .Stmt_For_Zip:
 		icur := n.b
@@ -819,6 +878,15 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 		lower_prescan_node(lower, n.c, false, false)
 	case .Stmt_Continue_Switch:
 		lower_prescan_node(lower, n.a, false, false)
+	case .Stmt_Push_Context:
+		if (n.flags & parser.NODE_FLAG_KEYED_INIT) != 0 {
+			for field := n.a; field != parser.NO_NODE; field = f.ast.nodes[field].next {
+				lower_prescan_node(lower, f.ast.nodes[field].a, false, false)
+			}
+		} else {
+			lower_prescan_node(lower, n.a, false, false)
+		}
+		lower_prescan_node(lower, n.b, false, false)
 	case .Stmt_Labeled:
 		lower_prescan_node(lower, n.a, false, false)
 	case .Expr_Branch_Hint:
@@ -864,23 +932,23 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 			lower_prescan_node(lower, n.b, false, false)
 			lower_prescan_node(lower, n.c, false, false)
 		}
-	case .Expr_Type_Assert:
-		if (n.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0 && n.a != parser.NO_NODE {
-			bt := f.node_types[n.a]
-			is_p := bt != checker.TYPE_INVALID && (lower.program.types[checker.type_unwrap_distinct(lower.program, bt)].kind == .Pointer || lower.program.types[checker.type_unwrap_distinct(lower.program, bt)].kind == .Rel_Pointer)
-			lower_prescan_node(lower, n.a, !is_p, in_lhs && !is_p)
-		} else if n.a != parser.NO_NODE {
-			// The payload of a union is in its place: `&u.(T)` takes the address of `u`.
-			bt := f.node_types[n.a]
-			is_p := bt != checker.TYPE_INVALID && lower.program.types[checker.type_unwrap_distinct(lower.program, bt)].kind == .Pointer
-			lower_prescan_node(lower, n.a, in_addr_of && !is_p, in_lhs && !is_p)
-		}
-	case .Expr_Maybe_Unwrap:
+	case .Expr_Type_Assert, .Expr_Maybe_Unwrap:
+		// A field access `v.(f)` takes the address of `v`; a variant of a union is in the union, so taking or writing
+		// it takes or writes the union. Through a pointer, the variable only gives the pointer.
 		if n.a != parser.NO_NODE {
 			bt := f.node_types[n.a]
-			is_p := bt != checker.TYPE_INVALID && lower.program.types[checker.type_unwrap_distinct(lower.program, bt)].kind == .Pointer
-			lower_prescan_node(lower, n.a, in_addr_of && !is_p, in_lhs && !is_p)
+			is_p := bt != checker.TYPE_INVALID && (lower.program.types[checker.type_unwrap_distinct(lower.program, bt)].kind == .Pointer || lower.program.types[checker.type_unwrap_distinct(lower.program, bt)].kind == .Rel_Pointer)
+			if n.kind == .Expr_Type_Assert && (n.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0 {
+				lower_prescan_node(lower, n.a, !is_p, in_lhs && !is_p)
+			} else {
+				lower_prescan_node(lower, n.a, in_addr_of && !is_p, in_lhs && !is_p)
+			}
 		}
+	case .Expr_Or_Else, .Expr_Or_Return, .Expr_Or_Break, .Expr_Or_Continue:
+		lower_prescan_node(lower, n.a, false, false)
+		lower_prescan_node(lower, n.b, false, false)
+	case .Expr_Is:
+		lower_prescan_node(lower, n.a, false, false)
 	case .Expr_Deref:
 		lower_prescan_node(lower, n.a, false, false)
 	case .Expr_Cast, .Expr_Transmute:
@@ -940,7 +1008,7 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 				else do lower_prescan_node(lower, n.c, false, false)
 			}
 		}
-	case .Stmt_Comptime_For:
+	case .Stmt_Comptime_For, .Stmt_Insert:
 		enc := f.node_symbols[node]
 		if enc > 0 {
 			gen_fi := checker.File_Id(enc - 1)
@@ -1068,7 +1136,6 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 	if pt.return_type != checker.TYPE_VOID && !type_is_supported(program, pt.return_type) do return lower_refuse()
 	abi := checker.abi_get_descriptor(program, pt.abi_id)
 	if abi.return_kind != .Return do return lower_refuse()
-	if sym.has_push_context do return lower_refuse()
 
 	// Count named return variables (laid out immediately after parameters in `sym.locals`).
 	named_ret_count := u32(0)
@@ -1123,6 +1190,7 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 		local_addr_taken = ([^]bool)(&lflags[loc_cap * 2]),
 		local_written    = ([^]bool)(&lflags[loc_cap * 3]),
 		next_braun_local = sym.local_count,
+		variable_capacity = u32(types_cap),
 		local_def_block  = def_cache,
 		local_def_index  = def_cache[types_cap:],
 	}
