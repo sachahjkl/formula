@@ -30,6 +30,8 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 ## File Index
 
 - [features/diagnostics.md](features/diagnostics.md): the form of a diagnostic, the line of the source with a caret, and the suggestions of names and fields.
+- [features/command_line.md](features/command_line.md): decided, not implemented: each command a procedure of `formula:commands` with a record of options and a reporter of events, the command line derived from those records (scoped flags, help, the closest name, completion), and rich or JSON output
+- [features/terminal.md](features/terminal.md): decided, not implemented: `std:term`, styles, widgets (spinner, progress, table, diagnostic frame, diff, prompts) as pure procedures, the capabilities of a terminal, and a live region that the workers never wait on
 - [features/language.md](features/language.md): the language: its parts, its fixed semantics, errors, memory, and what it drops from Odin
 - [features/match.md](features/match.md): patterns in the cases of `switch`, guards, the `is` test, completeness, the lowering to a chain of tests
 - [features/constructs.md](features/constructs.md): decided, not implemented: types and operators over the intrinsics: SIMD loops, volatile pointers, atomics, typed reads, saturating arithmetic.
