@@ -1,10 +1,10 @@
 # The command line and the commands as procedures
 
-Status: **Decided on 2026-12-09 (the owner approved the design and its place in the order), not implemented.** It starts after [tests_as_code.md](../infrastructure/tests_as_code.md), in parallel with the round of performance. The library side is [terminal.md](terminal.md).
+Status: **Decided on 2026-12-09 (the owner approved the design and its place in the order), not implemented.** It starts after [tests_as_code.md](../infrastructure/tests_as_code.md), in parallel with the round of performance. The library side is [terminal.md](terminal.md). The acceptance spec is the recording of [recordings.md](recordings.md): the work is done when the real command line, recorded, shows each of its scenes.
 
 ## Purpose
 
-- **A command is a procedure.** `formula build`, `check`, `test`, `run`, `ir`, `measure`, `docs`, `fmt` and `upgrade` are procedures with a typed record of options and a typed result. A program calls them with no command line: Modus, which has no processes and no `argv`, the language provider, and build programs.
+- **A command is a procedure.** `formula build`, `check`, `test`, `run`, `ir`, `measure`, `docs`, `fmt`, `upgrade`, `completion` and `report` are procedures with a typed record of options and a typed result. A program calls them with no command line: Modus, which has no processes and no `argv`, the language provider, and build programs.
 - **The command line is a thin layer.** It turns `argv` into one call, and the reporter into what the person or the tool reads.
 - **Each command has its own flags.** A flag that only `build` reads appears only in `formula build --help`.
 - **The output is rich for a person and exact for a tool.** On a terminal: colors, a live region, tables. In a pipe or with `--format json`: one event per line, with no decoration.
@@ -51,12 +51,20 @@ Status: **Decided on 2026-12-09 (the owner approved the design and its place in 
 
 ### The output
 
-- **The head of a diagnostic keeps its form** ([diagnostics.md](diagnostics.md)): `path:line:column: message`, on one line, which editors and `grep` read. On a terminal, the lines below it get colors, the lines of the source around the place, a label under the span, and the `help:` and `note:` lines.
-- **A command ends with one line that says its result**: `✓ Built build/formula  5.7 MiB  in 0.32 s`, or the count of errors and the time to the first one.
-- **`formula test`** shows the files as they end, then each failure in full: the procedure, the value expected and the value got, the place. It ends with the counts (failed, passed, known faults), the time, and the slowest files.
-- **An internal compiler error is shown as one**: a box that says it is a fault of formula, the procedure, the construct, the line of the compiler that refused, and the command that writes a reduced case.
-- **`--format json`** writes the same events as one JSON object per line: `phase`, `progress`, `diagnostic` (with its place, its labels and its suggestions with their replacement), `result`. Its fields are stable after 1.0.
-- **Decoration needs a terminal.** In a pipe, in CI, or with `NO_COLOR`, the output is plain lines with the same words; the live region does not exist.
+- **Each scene of [recordings.md](recordings.md) is a requirement.** The bullets below state them; the text of each scene there is the exact form.
+- **`formula --help`** lists the commands in four groups (Build, Test, Inspect, Tools), then only the global flags, each with its default, then the line `Run formula <command> --help for the flags of a command.`
+- **`formula <command> --help`** lists the flags of that command only, in groups (for `build`: Output, Target, Optimization, Modules), each with its default; then an Examples section. The groups come from the `group` of the notes; the examples from a note on the record of the command.
+- **The closest name** answers an unknown command, an unknown flag of a command and an unknown value of a flag: `help: did you mean …?`. An unknown flag adds `note: formula <command> --help lists each flag`; an unknown value adds a note that lists the values.
+- **A name in a message is data, not text between backticks.** A message holds its names, flags and values as marked parts. A terminal shows each part in its style (the accent, the flag style, the number style) with no backticks; plain text writes the same characters with no escape sequence; JSON writes the part between backticks, as Markdown. A test names a message in the form of JSON.
+- **The head of a diagnostic keeps its form** ([diagnostics.md](diagnostics.md)): `path:line:column: error: message`, on one line, which editors and `grep` read. On a terminal, the lines below it get colors, the lines of the source around the place with their numbers and a gutter, a label under the span, and the `help:` and `note:` lines. A warning has the same form with `warning:`.
+- **A build on a terminal** shows a live region: a header with the root, the mode, the target and the threads, with a spinner; then one bar for each phase (load, check, generate) with its count and, when the phase ends, its time.
+- **A command ends with one line that says its result**: `✓ Built build/formula  5.7 MiB  in 0.32 s` and a line with the lines, the procedures and the lines per second; or `✗ 1 error, 1 warning in src/net  ·  check stopped after 63 ms`.
+- **`formula test`** shows a header, then the files as they end (`✓` with the count of checks and the time, or `✗` with the count that failed), above a bar with the count, the time spent and the time left. It ends with the counts (failed, passed, known faults, files) and the total time, each failure in full (the badge `FAIL`, the file and the mode, the procedure, the value expected and the value got, the place), each known fault with its reason, and the slowest files.
+- **`formula measure`** prints a table of the phases (the time, the share, a bar; the sub-phases indented and muted), then the slowest procedures.
+- **`formula upgrade`** shows the two versions, a spinner while it finds the release, a download bar (the MiB done and in total, the rate, the time left), the check of the signature ([upgrade.md](upgrade.md)), the install, and the link to the changelog of the new version.
+- **An internal compiler error is shown as one**: a box that says it is a fault of formula, the procedure, the construct, the line of the compiler that refused, and the command that writes a reduced case: `formula report <file>`.
+- **`--format json`** writes the same events as one JSON object per line: `phase`, `progress`, `diagnostic` (with its place, its length, its labels and its suggestions with their replacement), `result`. Its fields are stable after 1.0.
+- **Decoration needs a terminal.** With no terminal (a pipe, a file, CI), the plain reporter writes the same words as plain lines, one for each phase, then the result (scene 4 of [recordings.md](recordings.md)); the live region does not exist. On a terminal with `NO_COLOR` or `--color never`, the terminal reporter keeps its live region and its glyphs, with no color.
 
 ## Steps
 
@@ -65,3 +73,6 @@ Status: **Decided on 2026-12-09 (the owner approved the design and its place in 
 3. The reporters: plain, JSON lines, recorder; the tests of the compiler read the recorder.
 4. The terminal reporter on `std:term`: the live region, the summaries, the diagnostic frame, the box of an internal error.
 5. `formula report` writes a reduced case of an internal error.
+6. The warnings of the checker ([diagnostics.md](diagnostics.md), "Warnings").
+
+Each step ends with the tests of its scenes ([recordings.md](recordings.md), "How a scene is checked"). The work ends with a recording of the real command line, compared with the cast scene by scene: a scene that differs is not done.

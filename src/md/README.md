@@ -31,6 +31,7 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 
 - [features/diagnostics.md](features/diagnostics.md): the form of a diagnostic, the line of the source with a caret, and the suggestions of names and fields.
 - [features/command_line.md](features/command_line.md): decided, not implemented: each command a procedure of `formula:commands` with a record of options and a reporter of events, the command line derived from those records (scoped flags, help, the closest name, completion), and rich or JSON output
+- [features/recordings.md](features/recordings.md): the acceptance spec of the command line and of `std:term`: two recordings, each scene as text with its live frames, how a scene is checked, the corrections of the owner and the open points
 - [features/terminal.md](features/terminal.md): first milestone implemented: `std:term/style` (colors lowered in OKLab to what the terminal shows, blocks, wrap and cut, the display width from Unicode 17.0.0 tables read at compile time), `std:term/widgets` (spinner, progress, table, tree, diagnostic frame, diff, box) as pure procedures, the capabilities of a terminal, and a live region that the workers never wait on; the prompts, raw input and `std:term/app` are left
 - [features/language.md](features/language.md): the language: its parts, its fixed semantics, errors, memory, and what it drops from Odin
 - [features/match.md](features/match.md): patterns in the cases of `switch`, guards, the `is` test, completeness, the lowering to a chain of tests
