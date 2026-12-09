@@ -37,12 +37,12 @@ The casts disagree with a decided design or with their own layout in these place
 
 | Place | The cast | The conflict | Proposed |
 |---|---|---|---|
-| Scene 1 | No line for `report` | `formula report` must exist (scene 10 names it), and the help lists each command | A line `report      Write a reduced case of an internal error` under Tools |
-| Scene 2 | The default `baseline` of `--cpu` touches its values | The defaults of the other flags are in their own column | The values wrap, as the values of `--target` do, and `baseline` stands in the column of the defaults |
-| Showcase | The header `speedup` has no space on its right | Each other cell has one space of padding on each side | The column takes one more cell: `│ speedup │` |
+| Scene 1 | No line for `report` | `formula report` must exist (scene 10 names it), and the help lists each command | **Decided**: a line `report      Write a reduced case of an internal error` under Tools |
+| Scene 2 | The default `baseline` of `--cpu` touches its values | The defaults of the other flags are in their own column | **Decided**: the values wrap, as the values of `--target` do, and `baseline` stands in the column of the defaults |
+| Showcase | The header `speedup` has no space on its right | Each other cell has one space of padding on each side | **Decided**: the column takes one more cell: `│ speedup │` (done in `examples/term_demo`) |
 | Showcase | The changed words of the diff on a dark red or green background | [terminal.md](terminal.md) said: on a terminal the changed words are bold and underlined | **Decided**: the cast. With colors a removed word takes a dark red background and an added word a dark green one, from the roles `removed_background` and `added_background` of the theme; with no color, bold and underlined; in a pipe, nothing |
 | Showcase | The headings in pink (`#FF7EDB`), the tree root and the first border and job in cyan (`#7DCFFF`) | No role of the theme has these colors | **Decided**: `examples/term_demo` names the two colors itself; the command line adds a `flag` role to the theme when scene 3 needs it |
-| Scene 8 | `formula-0.16.0-linux-amd64.zip` | [upgrade.md](upgrade.md): a `.tar.gz` on Linux, the platform `linux-x64` | The name of the platform follows `--target` (`linux-amd64`); the archive of Linux stays a `.tar.gz` |
+| Scene 8 | `formula-0.16.0-linux-amd64.zip` | [upgrade.md](upgrade.md): a `.tar.gz` on Linux, the platform `linux-x64` | **Decided**: the name of the platform follows `--target` (`formula-<version>-linux-amd64.tar.gz`, `formula-<version>-windows-amd64.zip`); the archive of Linux stays a `.tar.gz`, which keeps the modes of the files. The names change with step 6 of [../infrastructure/backends.md](../infrastructure/backends.md) |
 | Scene 8 | `https://formula.dev/changelog#0.16.0` | The project has no such address | **Decided**: `https://formula.modus.systems/changelog#0.16.0`, the changelog page of the site ([../infrastructure/documentation.md](../infrastructure/documentation.md), "The changelog page") |
 | Scene 5 | A warning: "this result is never read" | The compiler has no warnings | **Decided**: warnings are planned ([diagnostics.md](diagnostics.md), "Warnings"); this one is the fourth step |
 
