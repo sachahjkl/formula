@@ -222,7 +222,7 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 - **Integers wrap** on overflow, as Odin.
 - **A shift by the width or more** gives 0 (or the sign for `>>` on a signed value), as Odin.
 - **A division by zero** traps. The division of the minimum value by -1 wraps.
-- **An index out of bounds** calls the bounds handler, unless `#no_bounds_check` is on the procedure or the block. The bounds handler stops the program with the place of the source ([context.md](context.md), "What the context holds").
+- **An index out of bounds, or a bound of a slice out of `0..=len` or below the low bound,** calls the bounds handler, unless `#no_bounds_check` is on the procedure or the block. The bounds handler stops the program with the place of the source ([context.md](context.md), "What the context holds").
 - **`target op= right`** computes the place of the target, then runs the right side, then reads the target. A call in the right side that writes the target through a pointer is not lost, in each backend and in `#run`.
 - **The layout of a type** is the layout of Odin for the same declaration: size, alignment, field offsets, the place of a union tag. A test compares the size and the offsets of each type of modus under both compilers ([../infrastructure/translator.md](../infrastructure/translator.md), "The checks").
 - **A float literal** is the nearest double, ties to even, for any count of digits and any exponent. The compiler computes it with integers, not with the floats of its host, so each build of the compiler reads the same bits. A literal past the greatest `f64` is an error.
