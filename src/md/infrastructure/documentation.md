@@ -45,6 +45,17 @@ The documentation system turns compiler facts and plain `//` comments into a sta
   - `ref/<module>.html`: module overview, highlighted declarations with clickable cross-references and hover tooltips, struct field layout tables (name, type, offset, size, doc), reverse references ("Taken by", "Returned by", "Used in"), GitHub source links (`file#Lline`), and rendered examples.
 - **Unified search (`build/site/search-index.json` + `site/nav.js`):** indexes Guide sections, Notes pages, and every Reference module and symbol so `/` search works from every page on the site.
 
+## The changelog page
+
+Status: **planned on 2026-12-09, not implemented.** The other programs of the owner have a changelog page and a feed; formula has only the file.
+
+- **`CHANGELOG.md` is the only source.** `formulatool site` writes `build/site/changelog.html` and the Atom feed `build/site/changelog.xml` from it, with the parser of `std:devenv/project` that `formulatool check` and `formulatool release` use. The page and the file cannot diverge.
+- **GitHub Pages serves the page at `/changelog`**: `https://formula.modus.systems/changelog`. Each version is a section with the anchor of its number (`#0.15.0`), its date and its subsections, newest first. `formula upgrade` links to `https://formula.modus.systems/changelog#<version>` (scene 8 of [../features/recordings.md](../features/recordings.md)).
+- **The fragments of `changelog.d/` show first, under "Not released yet".** The site deploys at each push to master, so the page also says what the next version brings. They come in the order of their subsections, as the release will write them.
+- **The entries use bold, code and links only.** The renderer of `std:devenv/project` covers them and escapes the rest; a section that Keep a Changelog does not name fails `formulatool check`.
+- **The top bar links to the page**, next to Guide, Reference and Notes. The search indexes each version.
+- **`CHANGELOG.md` follows the form of `trame:changelog`**, as the other programs of the owner do: no `## [Unreleased]` section (the fragments are what is not released), and the link of each version at the end of the file (`[0.15.0]: https://github.com/sachahjkl/formula/releases/tag/v0.15.0`). `formulatool release` writes the links and `formulatool check` requires them. The notes of a GitHub release are the section of its version.
+- Refused: **a page written by hand**, or a second parser in JavaScript. Two copies of the history drift apart.
 ## Refused forms
 
 - **A second parser outside the compiler.** A regex or secondary parser drifts from the compiler on contextual keywords (`interface`, `module`), polymorphic types, and struct layouts. `formula docs` and `formula tokens` keep one lexer, one parser, and one typechecker.

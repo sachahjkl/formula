@@ -18,9 +18,9 @@ Both are asciicast v2 files: `asciinema play <file>` shows them. They were scrip
 
 ## How a scene is checked
 
-- **The same lines, words, order, groups, glyphs and color roles.** The numbers that measure the machine (times, sizes, rates, counts of files and lines) can differ. Their place, their unit and their format cannot.
+- **The same content, design and shape**: the same parts in the same order, the same widgets and glyphs, the same layout (groups, columns, borders, the region and its header), the same color roles. A recording is a demo, so the real program cannot match it byte for byte: a label, a sample value, a spacing or a timing can differ. The numbers that measure the machine (times, sizes, rates, counts) differ; their place, their unit and their format do not.
 - **The live frames count as much as the final screens.** Each scene with a live phase lists the frame that it must show while it runs.
-- **A test for each scene.** When the command of a scene lands, a test of the repository draws the events of the scene, with fixed numbers, through the terminal reporter into the screen model of `std:term` ([terminal.md](terminal.md), "The screen model"), and compares the screen with the text of this file. The test fixes the capabilities (96 columns, 24-bit colors) and drives the live region by hand.
+- **A test for each scene.** When the command of a scene lands, a test of the repository draws the events of the scene, with fixed numbers, through the terminal reporter into the screen model of `std:term` ([terminal.md](terminal.md), "The screen model"), and compares the screen with its expected screen: the real output, reviewed against the scene of this file for its content, design and shape. The test fixes the capabilities (96 columns, 24-bit colors) and drives the live region by hand.
 - **The recording is the last check.** The coordinator records the real program with `asciinema` in a pseudo-terminal of the size of the cast, replays both files in a terminal emulator, and compares them scene by scene: the final screen and each live frame.
 - **A pipe and `--format json` are scenes too.** Scene 4 gives the plain form of a build, and scene 9 the events of JSON.
 
@@ -33,7 +33,7 @@ The owner decided these corrections. Each wins over the cast.
 
 ## Open points for the owner
 
-The casts disagree with a decided design or with their own layout in these places. Until the owner decides, the work follows the column "Proposed".
+The casts disagree with a decided design or with their own layout in these places. Until the owner decides, the work follows the column "Proposed"; a row marked **Decided** is closed.
 
 | Place | The cast | The conflict | Proposed |
 |---|---|---|---|
@@ -41,8 +41,8 @@ The casts disagree with a decided design or with their own layout in these place
 | Scene 2 | The default `baseline` of `--cpu` touches its values | The defaults of the other flags are in their own column | The values wrap, as the values of `--target` do, and `baseline` stands in the column of the defaults |
 | Showcase | The header `speedup` has no space on its right | Each other cell has one space of padding on each side | The column takes one more cell: `│ speedup │` |
 | Scene 8 | `formula-0.16.0-linux-amd64.zip` | [upgrade.md](upgrade.md): a `.tar.gz` on Linux, the platform `linux-x64` | The name of the platform follows `--target` (`linux-amd64`); the archive of Linux stays a `.tar.gz` |
-| Scene 8 | `https://formula.dev/changelog#0.16.0` | The project has no such address | The address of the site of the documentation, with the anchor of the version |
-| Scene 5 | A warning: "this result is never read" | The compiler has no warnings ([diagnostics.md](diagnostics.md), "Warnings") | The checker gives warnings; this one is the first |
+| Scene 8 | `https://formula.dev/changelog#0.16.0` | The project has no such address | **Decided**: `https://formula.modus.systems/changelog#0.16.0`, the changelog page of the site ([../infrastructure/documentation.md](../infrastructure/documentation.md), "The changelog page") |
+| Scene 5 | A warning: "this result is never read" | The compiler has no warnings | **Decided**: warnings are planned ([diagnostics.md](diagnostics.md), "Warnings"); this one is the fourth step |
 
 ## The scenes of the command line
 
