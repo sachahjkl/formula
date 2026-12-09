@@ -1,0 +1,350 @@
+#module ir
+
+// Lowering of `#simd` vectors (src/md/infrastructure/ir_vectors.md): native forms where SSE2 has one instruction,
+// and lane forms that compute each lane with scalar IR through a slot, as the AST backend does.
+
+#import "std:lang/parser"
+#import "../checker"
+
+// A `#simd` type of 16 bytes as the IR holds it: one `Vector_128`, the IR type of its lanes and their count.
+simd_shape :: proc(p: ^checker.Program, type_id: checker.Type_Id) -> (kind: Ir_Type, lane: Ir_Type, lanes: u32, ok: bool) {
+	info := &p.types[checker.type_unwrap_distinct(p, type_id)]
+	if info.kind != .Simd do return .Void, .Void, 0, false
+	vector_kind, vector_ok := ir_type_from_checker(p, type_id)
+	lane_kind, lane_ok := ir_type_from_checker(p, info.element_type)
+	if !vector_ok || !lane_ok || vector_kind != .Vector_128 do return .Void, .Void, 0, false
+	return vector_kind, lane_kind, info.array_length, true
+}
+
+lower_vector_kind :: proc(p: ^checker.Program, type_id: checker.Type_Id) -> Ir_Type {
+	kind, _ := ir_type_from_checker(p, type_id)
+	return kind
+}
+
+simd_element :: proc(p: ^checker.Program, type_id: checker.Type_Id) -> checker.Type_Id {
+	return p.types[checker.type_unwrap_distinct(p, type_id)].element_type
+}
+
+lower_vector_value :: proc(lower: ^Lowerer, vop: Vector_Op, kind: Ir_Type, lane: Ir_Type, a: Value_Id, b: Value_Id) -> Value_Id #no_bounds_check {
+	v := lower_emit(lower, .Vector_Value, kind)
+	lower.function.operand_a[v] = u32(a)
+	lower.function.operand_b[v] = u32(b)
+	lower.function.operand_c[v] = u32(lane)
+	lower.function.flags[v] = u8(vop)
+	return v
+}
+
+// A vector of zero bits: a constant of a vector type has no form in the selector, a broadcast of 0 has one.
+lower_vector_zero :: proc(lower: ^Lowerer, kind: Ir_Type) -> Value_Id #no_bounds_check {
+	zero := lower_emit(lower, .Vector_Broadcast, kind)
+	lower.function.operand_a[zero] = u32(ir_constant_new(lower.function, .Integer_64, 0))
+	lower.function.operand_c[zero] = u32(Ir_Type.Integer_64)
+	return zero
+}
+
+// A slot of 16 bytes that holds one vector for the lane forms.
+lower_vector_slot :: proc(lower: ^Lowerer) -> Value_Id #no_bounds_check {
+	slot := ir_value_new(lower.function, .Slot, .Integer_64, NO_BLOCK)
+	lower.function.operand_a[slot] = 16
+	lower.function.operand_b[slot] = 16
+	return slot
+}
+
+lower_vector_in_slot :: proc(lower: ^Lowerer, value: Value_Id) -> Value_Id #no_bounds_check {
+	slot := lower_vector_slot(lower)
+	lower_store(lower, slot, value)
+	return slot
+}
+
+lower_lane_load :: proc(lower: ^Lowerer, slot: Value_Id, lane: Ir_Type, index: u32) -> Value_Id #no_bounds_check {
+	return lower_load(lower, slot, lane, i64(index * ir_type_size(lane)))
+}
+
+lower_lane_store :: proc(lower: ^Lowerer, slot: Value_Id, lane: Ir_Type, index: u32, value: Value_Id) #no_bounds_check {
+	lower_store(lower, slot, value, i64(index * ir_type_size(lane)))
+}
+
+lower_select :: proc(lower: ^Lowerer, kind: Ir_Type, condition: Value_Id, if_true: Value_Id, if_false: Value_Id) -> Value_Id #no_bounds_check {
+	v := lower_emit(lower, .Select, kind)
+	lower.function.operand_a[v] = u32(condition)
+	lower.function.operand_b[v] = u32(if_true)
+	lower.function.operand_c[v] = u32(if_false)
+	return v
+}
+
+// `min` and `max` of one lane as the AST backend computes them: an integer keeps `a` unless `b` is strictly
+// smaller (larger); a float takes `minss`/`maxss`, which is `Float_Min`/`Float_Max`.
+lower_lane_min_max :: proc(lower: ^Lowerer, is_min: bool, lane: Ir_Type, signed: bool, a: Value_Id, b: Value_Id) -> Value_Id #no_bounds_check {
+	if ir_type_is_float(lane) {
+		return lower_binary(lower, .Float_Min if is_min else .Float_Max, lane, a, b)
+	}
+	replace := lower_binary(lower, .Less if is_min else .Greater, .Unsigned_8, b, a, FLAG_SIGNED if signed else 0)
+	return lower_select(lower, lane, replace, b, a)
+}
+
+// A vector literal (`Bytes{1, 2, 3}`): each lane in its place in a zeroed slot, then one load.
+lower_vector_literal :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	type_id := f.node_types[node]
+	kind, lane, lanes, ok := simd_shape(p, type_id)
+	if !ok do return lower_fail(lower)
+	element := simd_element(p, type_id)
+	slot := lower_vector_slot(lower)
+	zero := lower_emit(lower, .Zero, .Void)
+	lower.function.operand_a[zero] = u32(slot)
+	lower.function.operand_c[zero] = 16
+	index := u32(0)
+	for cur := f.ast.nodes[node].b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+		if f.ast.nodes[cur].kind == .Field_Init || index >= lanes do return lower_fail(lower)
+		value := lower_convert(lower, lower_expr_scalar(lower, cur), f.node_types[cur], element)
+		if lower.failed do return NO_VALUE
+		lower_lane_store(lower, slot, lane, index, value)
+		index += 1
+	}
+	return lower_load(lower, slot, kind)
+}
+
+// The SIMD builtins. The bit operations run on any lanes, so they name 64-bit integer lanes: the selector then
+// takes its integer path, also for float vectors.
+lower_simd_builtin :: proc(lower: ^Lowerer, node: u32, builtin_id: u32) -> Value_Id #no_bounds_check {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	n := f.ast.nodes[node]
+	first := n.b
+	if first == parser.NO_NODE do return lower_fail(lower)
+	second := f.ast.nodes[first].next
+	third := f.ast.nodes[second].next if second != parser.NO_NODE else parser.NO_NODE
+	vector_type := f.node_types[first]
+	if builtin_id == checker.BUILTIN_SIMD_SELECT {
+		// The mask comes first; the values give the shape.
+		vector_type = f.node_types[second] if second != parser.NO_NODE else checker.TYPE_INVALID
+	}
+	kind, lane, lanes, ok := simd_shape(p, vector_type)
+	if !ok do return lower_fail(lower)
+	element := simd_element(p, vector_type)
+	signed := checker.type_is_signed(p, element)
+	x := lower_expr_scalar(lower, first)
+	if lower.failed do return NO_VALUE
+
+	switch builtin_id {
+	case checker.BUILTIN_SIMD_EXTRACT_MSBS, checker.BUILTIN_BITS:
+		result_kind, result_ok := ir_type_from_checker(p, f.node_types[node])
+		if !result_ok do return lower_fail(lower)
+		if p.types[checker.type_unwrap_distinct(p, element)].kind == .Bool {
+			// A bool lane counts when it is not zero: compare with zero, take the bits, and invert them.
+			zero := lower_emit(lower, .Vector_Broadcast, kind)
+			lower.function.operand_a[zero] = u32(ir_constant_new(lower.function, lane, 0))
+			lower.function.operand_c[zero] = u32(lane)
+			equal := lower_vector_value(lower, .Equal, kind, lane, x, zero)
+			mask := lower_emit(lower, .Vector_Mask, result_kind)
+			lower.function.operand_a[mask] = u32(equal)
+			lower.function.operand_c[mask] = u32(lane)
+			all := ir_constant_new(lower.function, result_kind, ir_canonical(result_kind, (i64(1) << lanes) - 1))
+			return lower_binary(lower, .Bit_Xor, result_kind, mask, all)
+		}
+		mask := lower_emit(lower, .Vector_Mask, result_kind)
+		lower.function.operand_a[mask] = u32(x)
+		lower.function.operand_c[mask] = u32(lane)
+		return mask
+
+	case checker.BUILTIN_SIMD_ABS:
+		source := lower_vector_in_slot(lower, x)
+		result := lower_vector_slot(lower)
+		for i in u32(0) ..< lanes {
+			value := lower_lane_load(lower, source, lane, i)
+			if ir_type_is_float(lane) {
+				// Clear the sign bit, as the AST backend does with a mask.
+				bits := Ir_Type.Unsigned_32 if lane == .Float_32 else Ir_Type.Integer_64
+				raw := lower_lane_load(lower, source, bits, i)
+				clear := ir_constant_new(lower.function, bits, ir_canonical(bits, 0x7FFF_FFFF if lane == .Float_32 else 0x7FFF_FFFF_FFFF_FFFF))
+				lower_lane_store(lower, result, bits, i, lower_binary(lower, .Bit_And, bits, raw, clear))
+				continue
+			}
+			zero := ir_constant_new(lower.function, lane, 0)
+			negative := lower_binary(lower, .Less, .Unsigned_8, value, zero, FLAG_SIGNED if signed else 0)
+			negated := lower_binary(lower, .Subtract, lane, zero, value)
+			lower_lane_store(lower, result, lane, i, lower_select(lower, lane, negative, negated, value))
+		}
+		return lower_load(lower, result, kind)
+
+	case checker.BUILTIN_SIMD_REDUCE_ADD, checker.BUILTIN_SIMD_REDUCE_MUL, checker.BUILTIN_SIMD_REDUCE_MIN, checker.BUILTIN_SIMD_REDUCE_MAX, checker.BUILTIN_SIMD_REDUCE_OR, checker.BUILTIN_SIMD_REDUCE_AND, checker.BUILTIN_SIMD_REDUCE_XOR:
+		// From lane 0 to the last, as the AST backend folds; each integer step stays in the lane width.
+		source := lower_vector_in_slot(lower, x)
+		total := lower_lane_load(lower, source, lane, 0)
+		for i in u32(1) ..< lanes {
+			value := lower_lane_load(lower, source, lane, i)
+			switch builtin_id {
+			case checker.BUILTIN_SIMD_REDUCE_ADD: total = lower_binary(lower, .Add, lane, total, value)
+			case checker.BUILTIN_SIMD_REDUCE_MUL: total = lower_binary(lower, .Multiply, lane, total, value)
+			case checker.BUILTIN_SIMD_REDUCE_OR:  total = lower_binary(lower, .Bit_Or, lane, total, value)
+			case checker.BUILTIN_SIMD_REDUCE_AND: total = lower_binary(lower, .Bit_And, lane, total, value)
+			case checker.BUILTIN_SIMD_REDUCE_XOR: total = lower_binary(lower, .Bit_Xor, lane, total, value)
+			case checker.BUILTIN_SIMD_REDUCE_MIN: total = lower_lane_min_max(lower, true, lane, signed, total, value)
+			case checker.BUILTIN_SIMD_REDUCE_MAX: total = lower_lane_min_max(lower, false, lane, signed, total, value)
+			}
+		}
+		return total
+
+	case checker.BUILTIN_SIMD_EXTRACT:
+		if second == parser.NO_NODE do return lower_fail(lower)
+		index := lower_convert(lower, lower_expr_scalar(lower, second), f.node_types[second], checker.TYPE_INT)
+		source := lower_vector_in_slot(lower, x)
+		size := ir_constant_new(lower.function, .Integer_64, i64(ir_type_size(lane)))
+		place := lower_binary(lower, .Add, .Integer_64, source, lower_binary(lower, .Multiply, .Integer_64, index, size))
+		return lower_load(lower, place, lane)
+
+	case checker.BUILTIN_SIMD_REPLACE:
+		if second == parser.NO_NODE || third == parser.NO_NODE do return lower_fail(lower)
+		index := lower_convert(lower, lower_expr_scalar(lower, second), f.node_types[second], checker.TYPE_INT)
+		value := lower_convert(lower, lower_expr_scalar(lower, third), f.node_types[third], element)
+		source := lower_vector_in_slot(lower, x)
+		size := ir_constant_new(lower.function, .Integer_64, i64(ir_type_size(lane)))
+		place := lower_binary(lower, .Add, .Integer_64, source, lower_binary(lower, .Multiply, .Integer_64, index, size))
+		lower_store(lower, place, value)
+		return lower_load(lower, source, kind)
+	}
+
+	if second == parser.NO_NODE do return lower_fail(lower)
+	switch builtin_id {
+	case checker.BUILTIN_SIMD_SHUFFLE:
+		// Constant indices into the lanes of both sources; the result must be 16 bytes too.
+		result_kind, _, result_lanes, result_ok := simd_shape(p, f.node_types[node])
+		if !result_ok do return lower_fail(lower)
+		y := lower_expr_scalar(lower, second)
+		if lower.failed do return NO_VALUE
+		sources := [2]Value_Id{lower_vector_in_slot(lower, x), lower_vector_in_slot(lower, y)}
+		result := lower_vector_slot(lower)
+		k := u32(0)
+		for cur := f.ast.nodes[second].next; cur != parser.NO_NODE && k < result_lanes; cur = f.ast.nodes[cur].next {
+			index, index_ok := checker.eval_const_int(p, lower.file_index, cur)
+			if !index_ok || index < 0 || index >= i64(lanes * 2) do return lower_fail(lower)
+			which := 0 if index < i64(lanes) else 1
+			lower_lane_store(lower, result, lane, k, lower_lane_load(lower, sources[which], lane, u32(index) % lanes))
+			k += 1
+		}
+		return lower_load(lower, result, result_kind)
+
+	case checker.BUILTIN_SIMD_SELECT:
+		// \`select(mask, a, b)\`: a where the mask lane is not zero; the mask lanes may be of another width.
+		if third == parser.NO_NODE do return lower_fail(lower)
+		mask_kind, mask_lane, _, mask_ok := simd_shape(p, f.node_types[first])
+		if !mask_ok || mask_kind != kind do return lower_fail(lower)
+		a := lower_expr_scalar(lower, second)
+		b := lower_convert(lower, lower_expr_scalar(lower, third), f.node_types[third], vector_type)
+		if lower.failed do return NO_VALUE
+		masks := lower_vector_in_slot(lower, x)
+		firsts := lower_vector_in_slot(lower, a)
+		seconds := lower_vector_in_slot(lower, b)
+		result := lower_vector_slot(lower)
+		for i in u32(0) ..< lanes {
+			taken := lower_binary(lower, .Not_Equal, .Unsigned_8, lower_lane_load(lower, masks, mask_lane, i), ir_constant_new(lower.function, mask_lane, 0))
+			lower_lane_store(lower, result, lane, i, lower_select(lower, lane, taken, lower_lane_load(lower, firsts, lane, i), lower_lane_load(lower, seconds, lane, i)))
+		}
+		return lower_load(lower, result, kind)
+
+	case checker.BUILTIN_SIMD_CLAMP:
+		// min(max(v, low), high), as the AST backend orders it.
+		if third == parser.NO_NODE do return lower_fail(lower)
+		low := lower_convert(lower, lower_expr_scalar(lower, second), f.node_types[second], vector_type)
+		high := lower_convert(lower, lower_expr_scalar(lower, third), f.node_types[third], vector_type)
+		if lower.failed do return NO_VALUE
+		values := lower_vector_in_slot(lower, x)
+		lows := lower_vector_in_slot(lower, low)
+		highs := lower_vector_in_slot(lower, high)
+		result := lower_vector_slot(lower)
+		for i in u32(0) ..< lanes {
+			raised := lower_lane_min_max(lower, false, lane, signed, lower_lane_load(lower, values, lane, i), lower_lane_load(lower, lows, lane, i))
+			lower_lane_store(lower, result, lane, i, lower_lane_min_max(lower, true, lane, signed, raised, lower_lane_load(lower, highs, lane, i)))
+		}
+		return lower_load(lower, result, kind)
+
+	case checker.BUILTIN_SIMD_SHIFT:
+		// A count for each lane, of its own width; a count at or past the lane width gives what the scalar shift gives.
+		counts_type := f.node_types[second]
+		_, count_lane, _, counts_ok := simd_shape(p, counts_type)
+		if !counts_ok do return lower_fail(lower)
+		y := lower_expr_scalar(lower, second)
+		if lower.failed do return NO_VALUE
+		name := checker.node_tok_text(p, lower.file_index, f.ast.nodes[n.a].token)
+		left := name == "simd_shl" || name == "simd_shl_masked"
+		values := lower_vector_in_slot(lower, x)
+		counts := lower_vector_in_slot(lower, y)
+		result := lower_vector_slot(lower)
+		bits := ir_type_bits(lane)
+		for i in u32(0) ..< lanes {
+			count := lower_convert_ir(lower, lower_lane_load(lower, counts, count_lane, i), count_lane, false, .Integer_64, false)
+			value := lower_lane_load(lower, values, lane, i)
+			shifted := lower_binary(lower, .Shift_Left if left else .Shift_Right, lane, value, count, 0 if left || !signed else FLAG_SIGNED, bits)
+			lower_lane_store(lower, result, lane, i, shifted)
+		}
+		return lower_load(lower, result, kind)
+	}
+
+	// The two-vector builtins; the second operand may be a scalar that the builtin broadcasts (\`simd_lanes_eq(v, 3)\`).
+	y := lower_convert(lower, lower_expr_scalar(lower, second), f.node_types[second], vector_type)
+	if lower.failed do return NO_VALUE
+	switch builtin_id {
+	case checker.BUILTIN_SIMD_BIT_AND: return lower_vector_value(lower, .Bit_And, kind, .Integer_64, x, y)
+	case checker.BUILTIN_SIMD_BIT_OR:  return lower_vector_value(lower, .Bit_Or, kind, .Integer_64, x, y)
+	case checker.BUILTIN_SIMD_BIT_XOR: return lower_vector_value(lower, .Bit_Xor, kind, .Integer_64, x, y)
+	case checker.BUILTIN_SIMD_AND_NOT:
+		// \`a &~ b\` is \`~b & a\`, the operand order of And_Not.
+		return lower_vector_value(lower, .And_Not, kind, .Integer_64, y, x)
+	case checker.BUILTIN_SIMD_ADD:
+		if ir_type_is_float(lane) || vector_integer_operation_native(.Add, lane) do return lower_vector_value(lower, .Add, kind, lane, x, y)
+	case checker.BUILTIN_SIMD_LANES_EQ:
+		if !ir_type_is_float(lane) && vector_integer_operation_native(.Equal, lane) do return lower_vector_value(lower, .Equal, kind, lane, x, y)
+	}
+
+	// Lane forms of the two-vector builtins.
+	result_kind, result_lane, _, result_ok := simd_shape(p, f.node_types[node])
+	if !result_ok do return lower_fail(lower)
+	firsts := lower_vector_in_slot(lower, x)
+	seconds := lower_vector_in_slot(lower, y)
+	result := lower_vector_slot(lower)
+	name := checker.node_tok_text(p, lower.file_index, f.ast.nodes[n.a].token)
+	for i in u32(0) ..< lanes {
+		a := lower_lane_load(lower, firsts, lane, i)
+		b := lower_lane_load(lower, seconds, lane, i)
+		value := NO_VALUE
+		switch builtin_id {
+		case checker.BUILTIN_SIMD_LANES_EQ, checker.BUILTIN_SIMD_LANES_CMP:
+			op := Ir_Op.Equal
+			if builtin_id == checker.BUILTIN_SIMD_LANES_CMP {
+				switch name {
+				case "simd_lanes_ne": op = .Not_Equal
+				case "simd_lanes_lt": op = .Less
+				case "simd_lanes_le": op = .Less_Equal
+				case "simd_lanes_gt": op = .Greater
+				case "simd_lanes_ge": op = .Greater_Equal
+				case: return lower_fail(lower)
+				}
+			}
+			hit := lower_binary(lower, op, .Unsigned_8, a, b, FLAG_SIGNED if signed else 0)
+			// A lane of the mask is all ones or zero: 0 - (0 or 1).
+			wide := lower_convert_ir(lower, hit, .Unsigned_8, false, result_lane, false)
+			value = lower_binary(lower, .Subtract, result_lane, ir_constant_new(lower.function, result_lane, 0), wide)
+		case checker.BUILTIN_SIMD_MIN, checker.BUILTIN_SIMD_MAX:
+			value = lower_lane_min_max(lower, builtin_id == checker.BUILTIN_SIMD_MIN, lane, signed, a, b)
+		case checker.BUILTIN_SIMD_SAT_ADD, checker.BUILTIN_SIMD_SAT_SUB:
+			if ir_type_is_float(lane) || ir_type_size(lane) >= 8 do return lower_fail(lower)
+			// Exact in 64 bits, then clamped to the range of the lane.
+			wide_a := lower_convert_ir(lower, a, lane, signed, .Integer_64, true)
+			wide_b := lower_convert_ir(lower, b, lane, signed, .Integer_64, true)
+			exact := lower_binary(lower, .Add if builtin_id == checker.BUILTIN_SIMD_SAT_ADD else .Subtract, .Integer_64, wide_a, wide_b)
+			bits := ir_type_bits(lane)
+			low := -(i64(1) << (bits - 1)) if signed else 0
+			high := (i64(1) << (bits - 1)) - 1 if signed else (i64(1) << bits) - 1
+			raised := lower_lane_min_max(lower, false, .Integer_64, true, exact, ir_constant_new(lower.function, .Integer_64, low))
+			clamped := lower_lane_min_max(lower, true, .Integer_64, true, raised, ir_constant_new(lower.function, .Integer_64, high))
+			value = lower_convert_ir(lower, clamped, .Integer_64, true, lane, signed)
+		case checker.BUILTIN_SIMD_ADD:
+			value = lower_binary(lower, .Add, lane, a, b)
+		case:
+			return lower_fail(lower)
+		}
+		lower_lane_store(lower, result, result_lane, i, value)
+	}
+	return lower_load(lower, result, result_kind)
+}

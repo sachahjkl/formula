@@ -136,7 +136,9 @@ Two more faults of the IR path, each with a test:
 - `opt_devirtualize_calls` turned a call through a procedure value into a direct call even when `transmute` had given the value another signature, so the call took the ABI of the target. It now requires equal signatures (`proc_signatures_equal`) (`tests/devirtualize_keeps_call_signature.fm`).
 - The register allocator started the interval of a `Parameter` at its place in the entry block. The prologue moves every parameter on entry, so two parameters could share a register when the lowering read one after a copy of another. Parameters now start at the entry, as a `Phi` starts at its block (`tests/parameters_live_from_entry.fm`).
 
-The causes that remain need design, not a missing case: vectors with 8- and 16-bit lanes (`#simd[16]u8`, which `ir_type_from_checker` refuses: SSE2 has no byte multiply or shift, and the hot loops of `std:strings` and `std:text/utf8` use them), `any`, the `bit_set[int]` that `simd_extract_msbs` returns, `static` locals, `push_context`, `#caller_location` and variadic parameters.
+Vectors have their own design and their measures in [ir_vectors.md](ir_vectors.md); after them the tests have 1,093 of 13,243 procedures on the AST backend and the compiler 105 of 2,478.
+
+The causes that remained after the second round needed design, not a missing case: vectors with 8- and 16-bit lanes (`#simd[16]u8`, which `ir_type_from_checker` refuses: SSE2 has no byte multiply or shift, and the hot loops of `std:strings` and `std:text/utf8` use them), `any`, the `bit_set[int]` that `simd_extract_msbs` returns, `static` locals, `push_context`, `#caller_location` and variadic parameters.
 
 ### Measures after the second round (2026-12-09)
 

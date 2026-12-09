@@ -1,0 +1,48 @@
+# Vectors in the IR
+
+Status: **Decided on 2026-12-09 (the recommendation that the owner approved), implemented for vectors of 16 bytes.** Part of step 2 of [one_ir.md](one_ir.md): the `#simd` code of `std:strings`, `std:text/utf8`, `std:simd` and the tests takes the AST backend because the IR knows only a few vector forms.
+
+## Purpose
+
+- **Each `#simd` construct lowers to the IR**, so a procedure with vectors takes the one path, and the passes (inlining, SROA, GVN) see it.
+- **No vector program gets slower than with the AST backend.** That backend computes most SIMD builtins lane by lane through the frame; it uses one SSE2 instruction only for `simd_lanes_eq`, the bit operations, `simd_add` and `simd_extract_msbs`.
+
+## The representation
+
+- **A `#simd` type of 16 bytes is one `Vector_128` value**, for each lane type: 8-, 16-, 32- and 64-bit integers, `bool` (a byte), `f32` and `f64`. 32 and 64 bytes stay `Vector_256` and `Vector_512` under `--cpu x86-64-v3` and `v4`, with the lane types that the selector has today.
+- **Each vector operation carries its lane type** (`operand_c` of `Vector_Value`, `Vector_Broadcast`, `Vector_Mask`). The selector reads the lane width there, never from the vector type: one `Vector_128` holds sixteen bytes or two `f64`.
+- **A mask has the lanes of the mask type** of the checker (`simd_mask_vector_type`: `u8`, `u16`, `u32` or `u64` lanes of the width of the compared lanes), each lane all ones or zero, as the AST backend writes it.
+
+## Two forms
+
+- **A native form** is one `Vector_Value` when baseline x86-64 (SSE2) has one instruction for every lane type that the operation accepts: add, subtract, and, or, xor, and-not, equal. `Vector_Mask` gives the bit of each lane (`simd_extract_msbs`, `bits` of an integer vector): `pmovmskb` for bytes, `packsswb` then `pmovmskb` for 16-bit lanes, `movmskps` and `movmskpd` for 32- and 64-bit lanes.
+- **A lane form** for every other builtin: the lowering writes each source vector to a slot, computes each lane with scalar IR (the same compare, select or shift as the scalar code), writes each result lane, and loads the result vector. This is what the AST backend does today, so it is not slower; SROA can then keep the lanes in registers. A native form replaces a lane form only with a measure that shows the gain.
+- **The decomposition is in the lowering**, not in the selector. The selector stays a selector ([one_ir.md](one_ir.md), "Decisions").
+
+## The semantics, as the AST backend defines them
+
+- **`simd_lanes_lt`, `_le`, `_gt`, `_ge`, `_ne`** compare signed or unsigned as the lane type says, floats as floats, and give a lane of all ones or zero.
+- **`simd_shl` and `simd_shr`** take a count for each lane. A count at or past the lane width gives zero, or the sign in each bit for `simd_shr` of a signed lane.
+- **`simd_extract_msbs` and `bits`** of `bool` lanes test each lane against zero; of integer lanes, they take the top bit.
+- **`simd_shuffle`** takes constant lane indices into the two sources (the second from `lanes`).
+- **`simd_select`** takes each lane from the second argument where the mask lane is not zero, else from the third.
+
+## Calls
+
+- **A vector crosses a call as an aggregate in memory.** `sysv_classify_type` gives a `#simd` the class MEMORY, and the AST backend passes it so; `type_is_register_value` keeps the IR on the same convention. A vector parameter arrives as an in-memory `Parameter`, a vector result returns through `sret`, and a call that returns a vector writes a slot that the caller loads (`call_returns_in_memory`).
+
+## Other forms
+
+- **A vector literal** writes each lane into a zeroed slot and loads the vector (`lower_vector_literal`); `{}` and `---` give a broadcast of zero (`lower_vector_zero`).
+- **A vector constant** is an aggregate constant in read-only data: one `Vector_Load` at its `Global_Address`.
+- **`transmute` of a 16-byte aggregate to a vector** goes through a slot.
+- **`[N]T = scalar`** fills each element when `N` is at most 64 (`ARRAY_FILL_MOST_ELEMENTS`).
+
+## Refused for now
+
+- `#simd` types of 8 bytes (the result of a shuffle to fewer lanes) and of 32 bytes or more without `--cpu`.
+- An integer multiply of 8-bit lanes, and of 32-bit lanes without `--cpu x86-64-v3`; an integer division of lanes.
+
+## The first measure (2026-12-09)
+
+A program that runs `strings.index_byte`, `utf8.is_valid`, `utf8.rune_count` and `strings.count` over 32 MiB of valid UTF-8 text, built in release mode, gives the same output with both compilers: 3,725 M cycles and 9,410 M instructions with the base (c213697), 2,198 M cycles and 5,073 M instructions with the IR forms (−41% and −46%). The inliner can now take these procedures into their callers; it never inlines a procedure that the lowering refuses (`INLINE_CACHE_NEVER`).

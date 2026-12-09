@@ -961,6 +961,42 @@ ssa_call_make_src :: proc(em: ^Ssa_Emitter, arg_v: ir.Value_Id) -> Phi_Loc #no_b
 	return Phi_Loc{kind = .Slot, slot = em.alloc.value_slot[arg_v]}
 }
 
+// Fills the low 32 bits of a general register with copies of an 8- or 16-bit lane, so a 32-bit broadcast
+// (`pshufd`, `vpbroadcastd`) gives every lane. Uses rax and rcx, which the allocator never gives to a value.
+ssa_replicate_lane_gpr :: proc(em: ^Ssa_Emitter, source: u8, lane: ir.Ir_Type) -> u8 {
+	size := ir.ir_type_size(lane)
+	if size >= 4 do return source
+	cg := em.cg
+	if source != REG_RAX do emit_mov_rr(&cg.code, REG_RAX, source)
+	emit_extend(&cg.code, REG_RAX, size, false)
+	emit_mov_ri64(&cg.code, REG_RCX, 0x01010101 if size == 1 else 0x00010001)
+	emit_imul_rr(&cg.code, REG_RAX, REG_RCX)
+	return REG_RAX
+}
+
+// The packed integer opcode (0F map, 66 prefix) of `vop` on lanes of `lane`. The lowering emits only the pairs
+// that `ir.vector_integer_operation_native` accepts.
+ssa_vector_integer_opcode :: proc(vop: ir.Vector_Op, lane: ir.Ir_Type) -> u8 {
+	assert(ir.vector_integer_operation_native(vop, lane), "vector operation with no SSE2 form")
+	size := ir.ir_type_size(lane)
+	result := X64_SSE_PADDQ
+	switch vop {
+	case .Add:
+		result = X64_SSE_PADDB if size == 1 else (X64_SSE_PADDW if size == 2 else (X64_SSE_PADDD if size == 4 else X64_SSE_PADDQ))
+	case .Subtract:
+		result = X64_SSE_PSUBB if size == 1 else (X64_SSE_PSUBW if size == 2 else (X64_SSE_PSUBD if size == 4 else X64_SSE_PSUBQ))
+	case .Equal:
+		result = X64_SSE_PCMPEQB if size == 1 else (X64_SSE_PCMPEQW if size == 2 else X64_SSE_PCMPEQD)
+	case .Multiply: result = X64_SSE_PMULLW
+	case .Bit_And:  result = X64_SSE_PAND
+	case .Bit_Or:   result = X64_SSE_POR
+	case .Bit_Xor:  result = X64_SSE_PXOR
+	case .And_Not:  result = X64_SSE_PANDN
+	case .Divide:
+	}
+	return result
+}
+
 // The allocator treats an intrinsic as a call, so every caller-saved register is free here. The atomic forms
 // use only rax, rcx, rdx and r11, which are caller-saved under SysV and Win64; rsi and rdi are not on Win64.
 ssa_emit_intrinsic :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
@@ -2813,7 +2849,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 				emit_vmovd_xmm_gpr(&cg.code, XMM_0, ra)
 				emit_vpbroadcastb_rr(&cg.code, dst_x, XMM_0, is_256)
 			} else {
-				ra := ssa_use_gpr(em, a, REG_RAX)
+				ra := ssa_replicate_lane_gpr(em, ssa_use_gpr(em, a, REG_RAX), lane)
 				emit_vmovd_xmm_gpr(&cg.code, XMM_0, ra)
 				emit_vpbroadcastd_rr(&cg.code, dst_x, XMM_0, is_256)
 			}
@@ -2831,7 +2867,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 			emit_movq_xmm_gpr(&cg.code, dst_x, ra)
 			emit_sse2_packed_rr(&cg.code, X64_SSE_PUNPCKLQDQ, dst_x, dst_x) // punpcklqdq dst, dst
 		} else {
-			ra := ssa_use_gpr(em, a, REG_RAX)
+			ra := ssa_replicate_lane_gpr(em, ssa_use_gpr(em, a, REG_RAX), lane)
 			emit_movd_xmm_gpr(&cg.code, dst_x, ra)
 			emit_pshufd(&cg.code, dst_x, dst_x, PSHUFD_BROADCAST_LANE0)
 		}
@@ -2906,7 +2942,8 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 				case .Bit_And:  opc = X64_SSE_PAND; is_w64 = true
 				case .Bit_Or:   opc = X64_SSE_POR; is_w64 = true
 				case .Bit_Xor:  opc = X64_SSE_PXOR; is_w64 = true
-				case .Multiply, .Divide:
+				// The lowering emits Equal and And_Not only for 16- and 32-byte vectors.
+				case .Multiply, .Divide, .Equal, .And_Not:
 				}
 				emit_evex_packed_int_rrr(&cg.code, is_w64, opc, dst_x, xa, xb)
 			}
@@ -2926,28 +2963,13 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 			} else if vop == .Multiply && (lane == .Signed_32 || lane == .Unsigned_32) {
 				emit_vpmulld_rrr(&cg.code, is_256, dst_x, xa, xb)
 			} else {
-				opc := X64_SSE_PADDQ
-				switch vop {
-				case .Add:
-					if lane == .Integer_64 do opc = X64_SSE_PADDQ
-					else if lane == .Unsigned_8 || lane == .Signed_8 do opc = X64_SSE_PADDB
-					else do opc = X64_SSE_PADDD
-				case .Subtract:
-					if lane == .Integer_64 do opc = X64_SSE_PSUBQ
-					else if lane == .Unsigned_8 || lane == .Signed_8 do opc = X64_SSE_PSUBB
-					else do opc = X64_SSE_PSUBD
-				case .Bit_And:  opc = X64_SSE_PAND
-				case .Bit_Or:   opc = X64_SSE_POR
-				case .Bit_Xor:  opc = X64_SSE_PXOR
-				case .Multiply, .Divide:
-				}
-				emit_vex_packed_int_rrr(&cg.code, is_256, opc, dst_x, xa, xb)
+				emit_vex_packed_int_rrr(&cg.code, is_256, ssa_vector_integer_opcode(vop, lane), dst_x, xa, xb)
 			}
 			ssa_store_xmm(em, v, dst_x)
 			return
 		}
 		xb := ssa_use_xmm(em, b, XMM_1)
-		comm := vop == .Add || vop == .Multiply || vop == .Bit_And || vop == .Bit_Or || vop == .Bit_Xor
+		comm := vop == .Add || vop == .Multiply || vop == .Bit_And || vop == .Bit_Or || vop == .Bit_Xor || vop == .Equal
 		src_x := xb
 		if dst_x == xb {
 			if comm {
@@ -2973,16 +2995,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 			else if vop == .Divide do opc = X64_SSE_DIV
 			emit_sse_ps_rr(&cg.code, opc, dst_x, src_x)
 		} else {
-			opc := X64_SSE_PADDQ // paddq
-			switch vop {
-			case .Add:      opc = X64_SSE_PADDQ if lane == .Integer_64 else X64_SSE_PADDD
-			case .Subtract: opc = X64_SSE_PSUBQ if lane == .Integer_64 else X64_SSE_PSUBD
-			case .Bit_And:  opc = X64_SSE_PAND
-			case .Bit_Or:   opc = X64_SSE_POR
-			case .Bit_Xor:  opc = X64_SSE_PXOR
-			case .Multiply, .Divide:
-			}
-			emit_sse2_packed_rr(&cg.code, opc, dst_x, src_x)
+			emit_sse2_packed_rr(&cg.code, ssa_vector_integer_opcode(vop, lane), dst_x, src_x)
 		}
 		ssa_store_xmm(em, v, dst_x)
 
@@ -3110,6 +3123,26 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 
 	case .Context_Address:
 		ssa_store_gpr(em, v, REG_R15)
+
+	case .Vector_Mask:
+		a := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[v]))
+		size := ir.ir_type_size(ir.Ir_Type(fn.operand_c[v]))
+		xa := ssa_use_xmm(em, a, XMM_0)
+		dst := em.alloc.value_reg[v] if em.alloc.value_reg[v] != ir.REG_SPILLED else REG_RAX
+		if size == 1 {
+			emit_pmovmskb(&cg.code, dst, xa)
+		} else if size == 2 {
+			// packsswb keeps the sign of each 16-bit lane in a byte; it writes its operand, so it works on xmm0.
+			if xa != XMM_0 do emit_movdqa_rr(&cg.code, XMM_0, xa)
+			emit_sse2_packed_rr(&cg.code, X64_SSE_PACKSSWB, XMM_0, XMM_0)
+			emit_pmovmskb(&cg.code, dst, XMM_0)
+			emit_extend(&cg.code, dst, 1, false)
+		} else if size == 4 {
+			emit_movmskps(&cg.code, dst, xa)
+		} else {
+			emit_movmskpd(&cg.code, dst, xa)
+		}
+		ssa_store_gpr(em, v, dst)
 
 	case .Trap:
 		emit_ud2(&cg.code)
