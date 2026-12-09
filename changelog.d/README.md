@@ -4,7 +4,7 @@ This folder holds one fragment for each change that a user can see and that no r
 
 ## The format
 
-A fragment is `changelog.d/<yyyymmdd-hhmmss>-<subject>.md`. The time is the time of the host when the fragment was written. The subject has only the lowercase letters a to z, the digits and `-`, at most 48 bytes.
+A fragment is `changelog.d/<yyyymmdd-hhmmss>-<subject>.md`. The time is the time of the host when the fragment was written. The subject has only the lowercase letters a to z, the digits and `-`, with no `-` at either end and no two in a row, at most 48 bytes.
 
 ```
 type: Added
@@ -19,4 +19,4 @@ type: Added
 
 ## The release
 
-A release moves the fragments into a new section of `CHANGELOG.md`, with the version and the date, then deletes them. The project tool does this and checks the format of each fragment. Until the tool exists, the format is checked by a reader (`ROADMAP.md`).
+`./build/formulatool release-changelog <version> <date>` moves the fragments into a new section of `CHANGELOG.md`, with the version, the date and the link of the version, then deletes them. It writes the file in its canonical form; `./build/formulatool check` checks that form and the format of each fragment. The site shows the fragments under "Not released yet", in the order that the release gives them.
