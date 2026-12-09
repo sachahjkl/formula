@@ -29,8 +29,9 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 
 ## File Index
 
-- [features/diagnostics.md](features/diagnostics.md): the form of a diagnostic, the line of the source with a caret, and the suggestions of names and fields.
+- [features/diagnostics.md](features/diagnostics.md): the form of a diagnostic, the lines of the source with a caret and a label, the suggestions of names and fields, and the plan of the warnings.
 - [features/command_line.md](features/command_line.md): decided, not implemented: each command a procedure of `formula:commands` with a record of options and a reporter of events, the command line derived from those records (scoped flags, help, the closest name, completion), and rich or JSON output
+- [features/recordings.md](features/recordings.md): the acceptance spec of the command line and of `std:term`: two recordings, each scene as text with its live frames, how a scene is checked, the corrections of the owner and the open points
 - [features/terminal.md](features/terminal.md): first milestone implemented: `std:term/style` (colors lowered in OKLab to what the terminal shows, blocks, wrap and cut, the display width from Unicode 17.0.0 tables read at compile time), `std:term/widgets` (spinner, progress, table, tree, diagnostic frame, diff, box) as pure procedures, the capabilities of a terminal, and a live region that the workers never wait on; the prompts, raw input and `std:term/app` are left
 - [features/language.md](features/language.md): the language: its parts, its fixed semantics, errors, memory, and what it drops from Odin
 - [features/match.md](features/match.md): patterns in the cases of `switch`, guards, the `is` test, completeness, the lowering to a chain of tests
@@ -65,5 +66,5 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 - [infrastructure/bootstrap.md](infrastructure/bootstrap.md): the C11 cold-start bootstrap seed in `bootstrap/`, why chibicc compiles it, and the checks of the chain
 - [infrastructure/bootstrap_seed.md](infrastructure/bootstrap_seed.md): zero-tool Trusting-Trust seed chain (`hex0 -> hex2 -> m0 -> fm0`) for Linux ELF64 and Windows PE32+ with W^X sections and `certutil -decodehex` cold-start
 - [infrastructure/selfhost.md](infrastructure/selfhost.md): the pure-Formula compiler (`src/`), its five modules, 212/212 suite parity, and the debug + `--release` fixed-point bootstrap (`stage2 == stage3`, `stage3_release == stage4_release`)
-- [infrastructure/documentation.md](infrastructure/documentation.md): compiler-backed doc facts (`formula docs`), lexer token spans (`formula tokens`), doc comments, runnable examples, and the static reference generator
+- [infrastructure/documentation.md](infrastructure/documentation.md): compiler-backed doc facts (`formula docs`), lexer token spans (`formula tokens`), doc comments, runnable examples, the static reference generator, and the plan of the changelog page and its feed
 - [refused_forms.md](refused_forms.md): LLVM, a C backend, QBE as it is, a garbage collector, exceptions, a second language for the build
