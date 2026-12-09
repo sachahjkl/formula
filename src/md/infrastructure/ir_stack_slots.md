@@ -31,6 +31,7 @@ The interval is the least and the greatest position of the live parts, as for th
 - **The two kinds of slot need two analyses.** The liveness of a slot that escapes cannot come from its accesses, as the reads through its address are not in the IR. The scope of a slot that does not escape is too long: six buffers in one block, each read only before the next is declared, share one place only by their liveness (`six_same_block_direct` in `tests/dce_stack_rodata/lib.fm`).
 - **The minimum is 64 bytes** (`SLOT_SHARE_MIN_BYTES`), as in the AST backend: smaller slots cost little frame, and SROA often moves them into values.
 - **The order is the order of the values**, so the layout is the same for each thread count.
+- **A slot of the startup is not in the frame** (`FLAG_SLOT_STATIC`, [one_ir.md](one_ir.md), "Step 2, conventions, the startup and `--no-simd`"). It takes its own place in a block of static data, shares it with no slot, and the analyses above skip it.
 
 ## Refused forms
 
