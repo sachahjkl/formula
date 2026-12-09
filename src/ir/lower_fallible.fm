@@ -345,25 +345,18 @@ lower_join_two :: proc(lower: ^Lowerer, join_block: Block_Id, first_end: Block_I
 }
 
 // The failure path of `or_return`: the procedure returns its named results with the failure as its last result
-// (false for a `bool`), after the defers. The named results see the returned values, as after `return`.
+// (false for a `bool`), after the defers. The named results see the returned values, as after `return`. Inside an
+// `#expand` body, `or_return` leaves the expansion as `return` does (`lower_or_return_from_expansion`).
 lower_or_return_failure :: proc(lower: ^Lowerer, failure_address: Value_Id, failure_type: checker.Type_Id) #no_bounds_check {
 	p := lower.program
 	if lower.expand_depth > 0 {
-		lower_reject(lower)
+		lower_or_return_from_expansion(lower, failure_address, failure_type)
 		return
 	}
 	procedure_type := &p.types[lower.proc_type]
-	failure_info := &p.types[checker.type_unwrap_distinct(p, failure_type)]
-	is_bool := failure_info.kind == .Bool || failure_info.kind == .Untyped_Bool
 	last_type := p.fields[procedure_type.first_return + procedure_type.return_count - 1].type_id
 	if lower.function.return_slot == NO_VALUE {
-		kind, ok := ir_type_from_checker(p, last_type)
-		if !ok {
-			lower_reject(lower)
-			return
-		}
-		value := ir_constant_new(lower.function, kind, 0)
-		if !is_bool do value = lower_convert(lower, lower_load_of_type(lower, failure_address, failure_type), failure_type, last_type)
+		value := lower_failure_value(lower, failure_address, failure_type, last_type)
 		lower_sync_named_returns_before_defer(lower, value)
 		lower_emit_defers_down_to(lower, 0, false)
 		if lower.failed || lower_block_terminated(lower, lower.current_block) do return
@@ -377,29 +370,86 @@ lower_or_return_failure :: proc(lower: ^Lowerer, failure_address: Value_Id, fail
 		tuple_info := &p.types[procedure_type.return_type]
 		last_offset = p.fields[tuple_info.first_field + procedure_type.return_count - 1].offset
 	}
-	last_address := lower_add_offset(lower, lower.function.return_slot, i64(last_offset))
-	last_info := &p.types[checker.type_unwrap_distinct(p, last_type)]
-	if is_bool {
-		lower_store(lower, last_address, ir_constant_new(lower.function, .Unsigned_8, 0))
-	} else if last_info.kind == .Union && checker.type_unwrap_distinct(p, last_type) != checker.type_unwrap_distinct(p, failure_type) {
-		// The failure is one variant of the union that the procedure returns.
-		variant, _, _ := checker.union_find_variant(p, checker.type_unwrap_distinct(p, last_type), failure_type)
-		zero := lower_emit(lower, .Zero, .Void)
-		lower.function.operand_a[zero] = u32(last_address)
-		lower.function.operand_c[zero] = last_info.size
-		lower_copy_aggregate(lower, last_address, failure_address, failure_type)
-		if last_info.tag_size > 0 {
-			tag := checker.union_variant_tag(p, checker.type_unwrap_distinct(p, last_type), variant)
-			lower_store(lower, last_address, ir_constant_new(lower.function, union_tag_ir_type(last_info.tag_size), i64(tag)), i64(last_info.tag_offset))
-		}
-	} else {
-		lower_copy_aggregate(lower, last_address, failure_address, failure_type)
-	}
+	lower_failure_into(lower, lower_add_offset(lower, lower.function.return_slot, i64(last_offset)), last_type, failure_address, failure_type)
 	lower_sync_named_returns_before_defer(lower, NO_VALUE)
 	lower_emit_defers_down_to(lower, 0, false)
 	if lower.failed || lower_block_terminated(lower, lower.current_block) do return
 	ret := lower_emit(lower, .Return, .Void)
 	lower.function.operand_a[ret] = u32(NO_VALUE)
+}
+
+// `or_return` inside an `#expand` body: the checker types it against the results of the `#expand` procedure, so it
+// leaves the expansion with the failure as the last result of the expansion, as `return` in the body does: the named
+// results but the last, the others zero, then the defers of the blocks of the body.
+lower_or_return_from_expansion :: proc(lower: ^Lowerer, failure_address: Value_Id, failure_type: checker.Type_Id) #no_bounds_check {
+	p := lower.program
+	frame := &lower.expand_frames[lower.expand_depth - 1]
+	expand_type := &p.types[frame.proc_type]
+	if expand_type.return_count == 0 {
+		lower_reject(lower)
+		return
+	}
+	last_type := p.fields[expand_type.first_return + expand_type.return_count - 1].type_id
+	if frame.is_scalar_ret {
+		lower_store(lower, frame.ret_slot, lower_failure_value(lower, failure_address, failure_type, last_type), 0)
+	} else if expand_type.return_count == 1 {
+		lower_failure_into(lower, frame.ret_slot, last_type, failure_address, failure_type)
+	} else {
+		tuple_info := &p.types[expand_type.return_type]
+		zero := lower_emit(lower, .Zero, .Void)
+		lower.function.operand_a[zero] = u32(frame.ret_slot)
+		lower.function.operand_c[zero] = tuple_info.size
+		named := frame.first_named_ret
+		for index in u32(0) ..< expand_type.return_count - 1 {
+			if len(p.fields[expand_type.first_return + index].name) == 0 do continue
+			field := &p.fields[tuple_info.first_field + index]
+			if named < lower.first_local || named >= lower.first_local + lower.local_count {
+				lower_reject(lower)
+				return
+			}
+			lower_local_to_memory(lower, named - lower.first_local, lower_add_offset(lower, frame.ret_slot, i64(field.offset)), field.type_id)
+			named += 1
+		}
+		last_offset := p.fields[tuple_info.first_field + expand_type.return_count - 1].offset
+		lower_failure_into(lower, lower_add_offset(lower, frame.ret_slot, i64(last_offset)), last_type, failure_address, failure_type)
+	}
+	lower_emit_defers_down_to(lower, frame.entry_scope_depth + 1, false)
+	if lower.failed || lower_block_terminated(lower, lower.current_block) do return
+	lower_emit_jump(lower, frame.exit_block)
+}
+
+// The failure as a scalar result of `result_type`: false for a `bool`, else the failure value.
+lower_failure_value :: proc(lower: ^Lowerer, failure_address: Value_Id, failure_type: checker.Type_Id, result_type: checker.Type_Id) -> Value_Id #no_bounds_check {
+	p := lower.program
+	kind, ok := ir_type_from_checker(p, result_type)
+	if !ok do return lower_fail(lower)
+	failure_info := &p.types[checker.type_unwrap_distinct(p, failure_type)]
+	if failure_info.kind == .Bool || failure_info.kind == .Untyped_Bool do return ir_constant_new(lower.function, kind, 0)
+	return lower_convert(lower, lower_load_of_type(lower, failure_address, failure_type), failure_type, result_type)
+}
+
+// Writes the failure as the result of `result_type` at `address`: false for a `bool`, the failure packed as its
+// variant when the result is a union, else a copy.
+lower_failure_into :: proc(lower: ^Lowerer, address: Value_Id, result_type: checker.Type_Id, failure_address: Value_Id, failure_type: checker.Type_Id) #no_bounds_check {
+	p := lower.program
+	failure_info := &p.types[checker.type_unwrap_distinct(p, failure_type)]
+	result := checker.type_unwrap_distinct(p, result_type)
+	result_info := &p.types[result]
+	if failure_info.kind == .Bool || failure_info.kind == .Untyped_Bool {
+		lower_store(lower, address, ir_constant_new(lower.function, union_tag_ir_type(result_info.size), 0))
+	} else if result_info.kind == .Union && result != checker.type_unwrap_distinct(p, failure_type) {
+		variant, _, _ := checker.union_find_variant(p, result, failure_type)
+		zero := lower_emit(lower, .Zero, .Void)
+		lower.function.operand_a[zero] = u32(address)
+		lower.function.operand_c[zero] = result_info.size
+		lower_copy_aggregate(lower, address, failure_address, failure_type)
+		if result_info.tag_size > 0 {
+			tag := checker.union_variant_tag(p, result, variant)
+			lower_store(lower, address, ir_constant_new(lower.function, union_tag_ir_type(result_info.tag_size), i64(tag)), i64(result_info.tag_offset))
+		}
+	} else {
+		lower_copy_aggregate(lower, address, failure_address, failure_type)
+	}
 }
 
 // The failure path of `or_break` (the innermost loop or switch) and `or_continue` (the innermost loop), as `break` and
