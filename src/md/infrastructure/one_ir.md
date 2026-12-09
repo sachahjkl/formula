@@ -223,6 +223,25 @@ Speed of the lowering and of the allocation, each measured with `perf stat -e in
 - **The liveness sets hold only the values that live across blocks.** The sets of the dataflow had one bit for each value, so their size was blocks × values: hundreds of megabytes for `check_expr`, which then failed to allocate and took the AST backend. A value used only in its own block takes its interval from its definition and its uses.
 - **`count_trailing_zeros`** replaces a procedure of six tests in the walks of the sets.
 
+### Measures after the first round of step 3 (2026-12-09)
+
+The base is 6173f30 (the commit before this round), built in release mode; the machine is the one of the second round. `formula measure`, the least total of 5 runs:
+
+| Input | Mode | Threads | Base | New | Change |
+|---|---|---|---|---|---|
+| `src/driver` (179,000 lines) | debug | 16 | 120 ms | 131 ms | +9% |
+| `src/driver` | debug | 1 | 329 ms | 464 ms | +41% |
+| `src/driver` | release | 16 | 360 ms | 325 ms | −10% |
+| `src/driver` | release | 1 | 1,833 ms | 1,668 ms | −9% |
+| corpus (1,000,000 lines) | debug | 1 | 431 ms | 373 ms | −13% |
+| corpus | debug and release | 16 | 172 ms | 169 ms to 172 ms | 0% |
+
+- **Debug is slower on one thread because it does more**: the AST backend wrote code in one walk; the IR path lowers, then allocates registers, then selects. One thread compiles `src/driver` at 386,000 lines per second, above the floor of 300,000 ([speed_budget.md](speed_budget.md)); 16 threads at 1.37 million. The first version of this round was +75% on one thread; the four changes above brought it to +41%.
+- **On one thread, the generation of debug splits** into the lowering 120 ms, the allocation 102 ms, the selection 51 ms and the AST backend 13 ms. The lowering is 26% of the debug build: `ROADMAP.md` names 15% as the condition to study "the checker writes the IR".
+- **Release and the check are faster** because the compiler compiles itself with fewer AST procedures: 63 of 2,500 now, against 105. `check_expr` alone was 7% of the instructions of a build.
+
+**Code.** The 32 programs of `benchmarks/` give the same output with both compilers. Release: the same bytes for each program, and the same cycles (−0.04% geometric mean). Debug: −53.7% cycles in geometric mean, each program faster (from −3.8% for `slice_simd_saxpy` to −80.7% for `aosoa_particles`), and 16% less code: the debug code is the IR selected with the registers of the linear scan, where the AST backend kept each value in the frame.
+
 ## The call tree
 
 The work changes what is behind two seams. Each step of the plan changes one seam, so a fault is under one node of this tree.
