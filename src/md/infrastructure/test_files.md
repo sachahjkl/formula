@@ -13,6 +13,8 @@ Each file of `tests/` states what it checks in directives, and the runner verifi
 - **`// error: L:C: message`, `// error: L:C` or `// error: text`**: the check of the file must fail, and its output must hold each expectation: `file:L:C: error: message` for a place, else the text anywhere in the output.
 - **`// fault: why`**: the file shows a known fault of the compiler. The file must fail; the runner hides its failure, prints the reason and counts the file as passed. When the file passes, the runner fails until the line goes. Each fault has its entry in `ROADMAP.md`.
 - **`// code: name`**: the procedure `name` must exist in the file. That is all it checks: it compares no machine code, and the runner reads no text after a colon.
+- **A file that states no test fails.** With no `// run:`, `// trap:` or `// error:` line and no `@(test)` procedure, the file checks nothing; until 2026-12-09 the runner passed such a file, and eight files of `tests/` had a `main` that nothing ran.
+- **`FORMULA_TEST_BIN`** names, in the environment of a test program, the compiler that runs the tests. A test of the compiler itself (`fmt_test`, `avx512_test`, `lpf_provider_test`, `debug_info_test`) runs that compiler, not a build of another tree.
 - **`// host: linux`** keeps a file to Linux hosts.
 
 ## Subtleties
