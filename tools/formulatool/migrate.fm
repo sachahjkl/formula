@@ -1,0 +1,1130 @@
+#module migrate
+
+// Deterministic pure-Formula auto code-migration tool (`formulatool migrate`).
+//
+// Rules:
+//   - `fixed-array`  (mechanical): struct `[CAP]T` + adjacent `*_count`/`*_len` -> `collections.Fixed_Array(T, CAP)`
+//   - `small-string` (mechanical): struct `[CAP]u8` + adjacent `*_len`/`*_length` -> `collections.Small_String(CAP)`
+//   - `simd-guard`   (mechanical): unguarded `#simd[` -> wrap enclosing declaration with `#if compiler.HAS_SIMD`
+//   - `bit-field`    (advisory):   manual shift+mask bit-packing -> `bit_field` candidate
+//   - `dense-switch` (advisory):   4+ branch hand-split `if`/`else if` chain -> `switch` jump-table candidate
+
+#import "commands"
+#import "std:collections"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+
+Migrate_Rule :: enum u8 {
+	Fixed_Array  = 0,
+	Small_String = 1,
+	Simd_Guard   = 2,
+	Bit_Field    = 3,
+	Dense_Switch = 4,
+}
+
+MIGRATE_RULE_COUNT :: 5
+
+Migrate_Options :: struct {
+	apply:       bool,
+	check:       bool,
+	has_rule:    bool,
+	rule_filter: Migrate_Rule,
+}
+
+Migrate_Finding :: struct {
+	file:        string,
+	line:        int, // 1-based start line
+	end_line:    int, // 1-based inclusive end line
+	rule:        Migrate_Rule,
+	message:     string,
+	before_text: string,
+	after_text:  string,
+	mechanical:  bool,
+	// Line-level edit metadata for `--apply`:
+	// For `fixed-array` / `small-string`: replaces lines [edit_start ..= edit_end] with `edit_line`.
+	// For `simd-guard`: wraps lines [edit_start ..= edit_end] with `#if compiler.HAS_SIMD {` ... `}`.
+	edit_start:  int, // 0-based line index
+	edit_end:    int, // 0-based inclusive line index
+	edit_line:   string,
+}
+
+@(private = "file")
+migrate_rule_name :: proc "contextless" (rule: Migrate_Rule) -> string {
+	switch rule {
+	case .Fixed_Array:  return "fixed-array"
+	case .Small_String: return "small-string"
+	case .Simd_Guard:   return "simd-guard"
+	case .Bit_Field:    return "bit-field"
+	case .Dense_Switch: return "dense-switch"
+	}
+	return "unknown"
+}
+
+@(private = "file")
+migrate_rule_parse :: proc "contextless" (name: string) -> (rule: Migrate_Rule, ok: bool) {
+	if name == "fixed-array"  do return .Fixed_Array, true
+	if name == "small-string" do return .Small_String, true
+	if name == "simd-guard"   do return .Simd_Guard, true
+	if name == "bit-field"    do return .Bit_Field, true
+	if name == "dense-switch" do return .Dense_Switch, true
+	return .Fixed_Array, false
+}
+
+@(private = "file")
+migrate_rule_enabled :: proc "contextless" (opts: Migrate_Options, rule: Migrate_Rule) -> bool {
+	return !opts.has_rule || opts.rule_filter == rule
+}
+
+@(private = "file")
+migrate_str_less :: proc "contextless" (a: string, b: string) -> bool {
+	ab := transmute([]u8)a
+	bb := transmute([]u8)b
+	limit := len(ab) if len(ab) < len(bb) else len(bb)
+	for i in 0 ..< limit {
+		if ab[i] != bb[i] do return ab[i] < bb[i]
+	}
+	return len(ab) < len(bb)
+}
+
+@(private = "file")
+migrate_sort_strings :: proc(items: []string) {
+	for i := 1; i < len(items); i += 1 {
+		key := items[i]
+		j := i - 1
+		for j >= 0 && migrate_str_less(key, items[j]) {
+			items[j + 1] = items[j]
+			j -= 1
+		}
+		items[j + 1] = key
+	}
+}
+
+@(private = "file")
+migrate_finding_less :: proc "contextless" (a: Migrate_Finding, b: Migrate_Finding) -> bool {
+	if a.file != b.file do return migrate_str_less(a.file, b.file)
+	if a.line != b.line do return a.line < b.line
+	return u8(a.rule) < u8(b.rule)
+}
+
+@(private = "file")
+migrate_sort_findings :: proc(items: []Migrate_Finding) {
+	for i := 1; i < len(items); i += 1 {
+		key := items[i]
+		j := i - 1
+		for j >= 0 && migrate_finding_less(key, items[j]) {
+			items[j + 1] = items[j]
+			j -= 1
+		}
+		items[j + 1] = key
+	}
+}
+
+@(private = "file")
+migrate_collect_dir :: proc(arena: ^memory.Growing_Arena, dir_path: string, out: ^collections.Array(string)) -> bool {
+	entries, ok := commands.list_dir_entries(arena, dir_path)
+	if !ok {
+		commands.write_error_line(arena, "migrate: cannot read directory ", dir_path)
+		return false
+	}
+
+	names := collections.array_make(string, len(entries), memory.growing_arena_allocator(arena))
+	for entry in entries {
+		if strings.has_prefix(entry.name, ".") do continue
+		if entry.is_dir && entry.name == "build" do continue
+		if collections.append(&names, entry.name) != .None do return false
+	}
+	sorted_names := collections.to_slice(&names)
+	migrate_sort_strings(sorted_names)
+
+	for name in sorted_names {
+		full_path, join_ok := commands.join_path(arena, dir_path, name)
+		if !join_ok do return false
+		if os.is_dir(full_path) {
+			if !migrate_collect_dir(arena, full_path, out) do return false
+		} else if strings.has_suffix(name, ".fm") {
+			if collections.append(out, full_path) != .None do return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+migrate_collect_files :: proc(arena: ^memory.Growing_Arena, targets: []string) -> (files: []string, ok: bool) {
+	collected := collections.array_make(string, 0, memory.growing_arena_allocator(arena))
+	for target_path in targets {
+		if !os.exists(target_path) {
+			commands.write_error_line(arena, "migrate: path does not exist: ", target_path)
+			return nil, false
+		}
+		if os.is_dir(target_path) {
+			if !migrate_collect_dir(arena, target_path, &collected) do return nil, false
+		} else if strings.has_suffix(target_path, ".fm") {
+			cloned, clone_ok := memory.growing_arena_clone_string(arena, target_path)
+			if !clone_ok do return nil, false
+			if collections.append(&collected, cloned) != .None do return nil, false
+		}
+	}
+	slice := collections.to_slice(&collected)
+	migrate_sort_strings(slice)
+	return slice, true
+}
+
+@(private = "file")
+migrate_is_ident_start :: proc "contextless" (ch: u8) -> bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+}
+
+@(private = "file")
+migrate_is_ident_char :: proc "contextless" (ch: u8) -> bool {
+	return migrate_is_ident_start(ch) || (ch >= '0' && ch <= '9')
+}
+
+@(private = "file")
+migrate_is_hex_digit :: proc "contextless" (ch: u8) -> bool {
+	return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') || ch == '_'
+}
+
+@(private = "file")
+migrate_is_valid_ident :: proc "contextless" (s: string) -> bool {
+	bytes := transmute([]u8)s
+	if len(bytes) == 0 || !migrate_is_ident_start(bytes[0]) do return false
+	for i := 1; i < len(bytes); i += 1 {
+		if !migrate_is_ident_char(bytes[i]) do return false
+	}
+	return true
+}
+
+@(private = "file")
+migrate_leading_indent :: proc "contextless" (line: string) -> string {
+	bytes := transmute([]u8)line
+	i := 0
+	for i < len(bytes) && (bytes[i] == ' ' || bytes[i] == '\t') {
+		i += 1
+	}
+	return line[:i]
+}
+
+// Strips line comments, nested block comments, and string/rune literal payloads
+// so rule detectors only inspect real Formula code tokens.
+@(private = "file")
+migrate_strip_code_line :: proc(arena: ^memory.Growing_Arena, line: string, block_depth: int) -> (code: string, next_block_depth: int, ok: bool) {
+	raw := transmute([]u8)line
+	b := strings.builder_make(len(raw), memory.growing_arena_allocator(arena))
+	depth := block_depth
+	i := 0
+	for i < len(raw) {
+		if depth > 0 {
+			if raw[i] == '/' && i + 1 < len(raw) && raw[i + 1] == '*' {
+				depth += 1
+				i += 2
+				continue
+			}
+			if raw[i] == '*' && i + 1 < len(raw) && raw[i + 1] == '/' {
+				depth -= 1
+				i += 2
+				continue
+			}
+			i += 1
+			continue
+		}
+		if raw[i] == '/' && i + 1 < len(raw) && raw[i + 1] == '/' {
+			break
+		}
+		if raw[i] == '/' && i + 1 < len(raw) && raw[i + 1] == '*' {
+			depth += 1
+			i += 2
+			continue
+		}
+		if raw[i] == '"' || raw[i] == '\'' {
+			quote := raw[i]
+			if !commands.append_byte(&b, ' ') do return "", depth, false
+			i += 1
+			for i < len(raw) {
+				if raw[i] == '\\' && i + 1 < len(raw) {
+					i += 2
+					continue
+				}
+				if raw[i] == quote {
+					i += 1
+					break
+				}
+				i += 1
+			}
+			continue
+		}
+		if raw[i] == '`' {
+			if !commands.append_byte(&b, ' ') do return "", depth, false
+			i += 1
+			for i < len(raw) && raw[i] != '`' {
+				i += 1
+			}
+			if i < len(raw) do i += 1
+			continue
+		}
+		if !commands.append_byte(&b, raw[i]) do return "", depth, false
+		i += 1
+	}
+	return strings.to_string(&b), depth, true
+}
+
+@(private = "file")
+migrate_brace_delta :: proc "contextless" (code: string) -> int {
+	bytes := transmute([]u8)code
+	delta := 0
+	for ch in bytes {
+		if ch == '{' do delta += 1
+		else if ch == '}' do delta -= 1
+	}
+	return delta
+}
+
+@(private = "file")
+migrate_is_int_count_type :: proc "contextless" (t: string) -> bool {
+	return t == "int" || t == "uint" ||
+		t == "u8" || t == "u16" || t == "u32" || t == "u64" ||
+		t == "i8" || t == "i16" || t == "i32" || t == "i64" ||
+		t == "uintptr" || t == "usize"
+}
+
+@(private = "file")
+migrate_parse_struct_field :: proc "contextless" (code_line: string) -> (name: string, field_type: string, ok: bool) {
+	trimmed := strings.trim_space(code_line)
+	if len(trimmed) == 0 do return "", "", false
+	if strings.has_prefix(trimmed, "#") || strings.has_prefix(trimmed, "@") || strings.has_prefix(trimmed, "using ") {
+		return "", "", false
+	}
+	if strings.contains(trimmed, "::") || strings.contains(trimmed, ":=") {
+		return "", "", false
+	}
+	colon := strings.index_byte(trimmed, ':')
+	if colon <= 0 do return "", "", false
+	lhs := strings.trim_space(trimmed[:colon])
+	if !migrate_is_valid_ident(lhs) do return "", "", false
+	rhs := strings.trim_space(trimmed[colon + 1:])
+	if len(rhs) == 0 do return "", "", false
+	if strings.has_suffix(rhs, ",") {
+		rhs = strings.trim_space(rhs[:len(rhs) - 1])
+	}
+	if len(rhs) == 0 do return "", "", false
+	if strings.contains(rhs, "proc") || strings.contains(rhs, "struct") ||
+	   strings.contains(rhs, "enum") || strings.contains(rhs, "union") ||
+	   strings.contains(rhs, "(") || strings.contains(rhs, "{") {
+		return "", "", false
+	}
+	return lhs, rhs, true
+}
+
+@(private = "file")
+migrate_parse_fixed_array_type :: proc "contextless" (field_type: string) -> (cap_expr: string, elem_type: string, ok: bool) {
+	bytes := transmute([]u8)field_type
+	if len(bytes) < 4 || bytes[0] != '[' do return "", "", false
+	bracket_depth := 0
+	close_idx := -1
+	for i in 0 ..< len(bytes) {
+		if bytes[i] == '[' {
+			bracket_depth += 1
+		} else if bytes[i] == ']' {
+			bracket_depth -= 1
+			if bracket_depth == 0 {
+				close_idx = i
+				break
+			}
+		}
+	}
+	if close_idx <= 1 || close_idx + 1 >= len(bytes) do return "", "", false
+	cap_s := strings.trim_space(field_type[1:close_idx])
+	elem_s := strings.trim_space(field_type[close_idx + 1:])
+	if len(cap_s) == 0 || len(elem_s) == 0 do return "", "", false
+	// Reject multi-pointers `[^]T`, dynamic arrays `[dynamic]T`, and inferred `[?]T`.
+	if cap_s[0] == '^' || cap_s[0] == '?' || cap_s == "dynamic" do return "", "", false
+	return cap_s, elem_s, true
+}
+
+@(private = "file")
+migrate_field_matches_suffix :: proc "contextless" (arr_name: string, count_name: string, suffix: string) -> bool {
+	if !strings.has_suffix(count_name, suffix) do return false
+	prefix := count_name[:len(count_name) - len(suffix)]
+	if len(prefix) == 0 do return false
+	if prefix == arr_name do return true
+	// Allow plural array field `items` paired with singular `item_count`.
+	if len(arr_name) == len(prefix) + 1 && arr_name[len(arr_name) - 1] == 's' && arr_name[:len(prefix)] == prefix {
+		return true
+	}
+	return false
+}
+
+// Scans struct field pairs for `fixed-array` and `small-string`.
+@(private = "file")
+migrate_scan_struct_rules :: proc(
+	arena: ^memory.Growing_Arena,
+	file_path: string,
+	raw_lines: []string,
+	code_lines: []string,
+	opts: Migrate_Options,
+	findings: ^collections.Array(Migrate_Finding),
+) -> bool {
+	if !migrate_rule_enabled(opts, .Fixed_Array) && !migrate_rule_enabled(opts, .Small_String) {
+		return true
+	}
+
+	// Track brace depths that correspond to `struct { ... }` bodies.
+	struct_depths: [64]int
+	struct_top := 0
+	brace_depth := 0
+
+	i := 0
+	for i < len(code_lines) {
+		code := code_lines[i]
+		trimmed := strings.trim_space(code)
+
+		in_struct := struct_top > 0 && struct_depths[struct_top - 1] == brace_depth
+
+		if in_struct {
+			fname, ftype, f_ok := migrate_parse_struct_field(code)
+			if f_ok {
+				cap_expr, elem_type, arr_ok := migrate_parse_fixed_array_type(ftype)
+				if arr_ok {
+					// Look for the immediately adjacent non-blank, non-comment field line.
+					next_idx := i + 1
+					for next_idx < len(code_lines) && len(strings.trim_space(code_lines[next_idx])) == 0 {
+						next_idx += 1
+					}
+					if next_idx < len(code_lines) {
+						nname, ntype, n_ok := migrate_parse_struct_field(code_lines[next_idx])
+						if n_ok && migrate_is_int_count_type(ntype) {
+							is_len_pair := migrate_field_matches_suffix(fname, nname, "_len") ||
+								migrate_field_matches_suffix(fname, nname, "_length")
+							is_count_pair := migrate_field_matches_suffix(fname, nname, "_count")
+
+							if elem_type == "u8" && is_len_pair {
+								if migrate_rule_enabled(opts, .Small_String) {
+									indent := migrate_leading_indent(raw_lines[i])
+									rewritten := format.to_string("{}{}: collections.Small_String({}),", indent, fname, cap_expr, allocator = memory.growing_arena_allocator(arena))
+									before_txt := format.to_string("{}\n{}", raw_lines[i], raw_lines[next_idx], allocator = memory.growing_arena_allocator(arena))
+									msg := format.to_string("replace '{}: [{}]u8' + '{}: {}' with '{}: collections.Small_String({})'", fname, cap_expr, nname, ntype, fname, cap_expr, allocator = memory.growing_arena_allocator(arena))
+									if collections.append(findings, Migrate_Finding{
+										file        = file_path,
+										line        = i + 1,
+										end_line    = next_idx + 1,
+										rule        = .Small_String,
+										message     = msg,
+										before_text = before_txt,
+										after_text  = rewritten,
+										mechanical  = true,
+										edit_start  = i,
+										edit_end    = next_idx,
+										edit_line   = rewritten,
+									}) != .None do return false
+								}
+								// Consume both lines so we do not re-examine the length field.
+								for k := i; k <= next_idx; k += 1 {
+									brace_depth += migrate_brace_delta(code_lines[k])
+									for struct_top > 0 && brace_depth < struct_depths[struct_top - 1] {
+										struct_top -= 1
+									}
+								}
+								i = next_idx + 1
+								continue
+							} else if is_count_pair || is_len_pair {
+								if migrate_rule_enabled(opts, .Fixed_Array) {
+									indent := migrate_leading_indent(raw_lines[i])
+									rewritten := format.to_string("{}{}: collections.Fixed_Array({}, {}),", indent, fname, elem_type, cap_expr, allocator = memory.growing_arena_allocator(arena))
+									before_txt := format.to_string("{}\n{}", raw_lines[i], raw_lines[next_idx], allocator = memory.growing_arena_allocator(arena))
+									msg := format.to_string("replace '{}: [{}]{}' + '{}: {}' with '{}: collections.Fixed_Array({}, {})'", fname, cap_expr, elem_type, nname, ntype, fname, elem_type, cap_expr, allocator = memory.growing_arena_allocator(arena))
+									if collections.append(findings, Migrate_Finding{
+										file        = file_path,
+										line        = i + 1,
+										end_line    = next_idx + 1,
+										rule        = .Fixed_Array,
+										message     = msg,
+										before_text = before_txt,
+										after_text  = rewritten,
+										mechanical  = true,
+										edit_start  = i,
+										edit_end    = next_idx,
+										edit_line   = rewritten,
+									}) != .None do return false
+								}
+								for k := i; k <= next_idx; k += 1 {
+									brace_depth += migrate_brace_delta(code_lines[k])
+									for struct_top > 0 && brace_depth < struct_depths[struct_top - 1] {
+										struct_top -= 1
+									}
+								}
+								i = next_idx + 1
+								continue
+							}
+						}
+					}
+				}
+			}
+		}
+
+		delta := migrate_brace_delta(code)
+		opens_struct := delta > 0 && strings.contains(trimmed, "struct") && strings.contains(trimmed, "{")
+		brace_depth += delta
+		if opens_struct && struct_top < len(struct_depths) {
+			struct_depths[struct_top] = brace_depth
+			struct_top += 1
+		}
+		for struct_top > 0 && brace_depth < struct_depths[struct_top - 1] {
+			struct_top -= 1
+		}
+		i += 1
+	}
+	return true
+}
+
+// Scans for unguarded `#simd[` usage outside `#if compiler.HAS_SIMD` blocks.
+@(private = "file")
+migrate_scan_simd_guard :: proc(
+	arena: ^memory.Growing_Arena,
+	file_path: string,
+	raw_lines: []string,
+	code_lines: []string,
+	opts: Migrate_Options,
+	findings: ^collections.Array(Migrate_Finding),
+) -> bool {
+	if !migrate_rule_enabled(opts, .Simd_Guard) do return true
+
+	brace_depth := 0
+	guard_depth := -1
+
+	// Track enclosing top-level declaration spans `[decl_start ..= decl_end]`.
+	decl_start := 0
+	in_decl := false
+	decl_reported := false
+
+	for i in 0 ..< len(code_lines) {
+		code := code_lines[i]
+		trimmed := strings.trim_space(code)
+
+		if brace_depth == 0 && len(trimmed) > 0 && !strings.has_prefix(trimmed, "#import") && !strings.has_prefix(trimmed, "#module") {
+			if !in_decl {
+				decl_start = i
+				in_decl = true
+				decl_reported = false
+			}
+		}
+
+		// Detect `#if compiler.HAS_SIMD` opening a guarded scope.
+		is_simd_if := strings.contains(code, "#if") && strings.contains(code, "compiler.HAS_SIMD")
+		delta := migrate_brace_delta(code)
+
+		if is_simd_if && guard_depth < 0 && delta > 0 {
+			guard_depth = brace_depth
+		}
+
+		if strings.contains(code, "#simd[") && guard_depth < 0 && !decl_reported {
+			// Find the end of the enclosing top-level declaration.
+			end_idx := i
+			if brace_depth + delta > 0 {
+				sim_depth := brace_depth + delta
+				k := i + 1
+				for k < len(code_lines) && sim_depth > 0 {
+					sim_depth += migrate_brace_delta(code_lines[k])
+					end_idx = k
+					k += 1
+				}
+			}
+			wrap_start := decl_start if in_decl else i
+			// Include immediately preceding `@(...)` attributes on top-level declarations.
+			for wrap_start > 0 {
+				prev_trim := strings.trim_space(code_lines[wrap_start - 1])
+				if strings.has_prefix(prev_trim, "@(") || strings.has_prefix(prev_trim, "@") {
+					wrap_start -= 1
+				} else {
+					break
+				}
+			}
+
+			before_txt := raw_lines[i]
+			after_txt := ""
+			if wrap_start == i {
+				after_txt = format.to_string("#if compiler.HAS_SIMD {{\n{}\n}}", raw_lines[i], allocator = memory.growing_arena_allocator(arena))
+			} else {
+				after_txt = format.to_string("#if compiler.HAS_SIMD {{\n{}\n{}\n}}", raw_lines[wrap_start], raw_lines[i], allocator = memory.growing_arena_allocator(arena))
+			}
+			msg := "unguarded '#simd[' usage without '#if compiler.HAS_SIMD' guard"
+			if collections.append(findings, Migrate_Finding{
+				file        = file_path,
+				line        = i + 1,
+				end_line    = end_idx + 1,
+				rule        = .Simd_Guard,
+				message     = msg,
+				before_text = before_txt,
+				after_text  = after_txt,
+				mechanical  = true,
+				edit_start  = wrap_start,
+				edit_end    = end_idx,
+				edit_line   = "",
+			}) != .None do return false
+			decl_reported = true
+		}
+
+		brace_depth += delta
+		if guard_depth >= 0 && brace_depth <= guard_depth {
+			guard_depth = -1
+		}
+		if brace_depth <= 0 {
+			brace_depth = 0
+			// Single-line declarations end immediately; attributes stay attached to the next line.
+			if !(strings.has_prefix(trimmed, "@(") || strings.has_prefix(trimmed, "@")) {
+				in_decl = false
+				decl_reported = false
+			}
+		}
+	}
+	return true
+}
+
+// Extracts the mask token immediately after `&` at `amp_pos`.
+@(private = "file")
+migrate_extract_mask_token :: proc "contextless" (code: string, amp_pos: int) -> string {
+	bytes := transmute([]u8)code
+	j := amp_pos + 1
+	for j < len(bytes) && (bytes[j] == ' ' || bytes[j] == '\t') {
+		j += 1
+	}
+	start := j
+	for j < len(bytes) && (migrate_is_ident_char(bytes[j]) || bytes[j] == 'x' || bytes[j] == 'X') {
+		j += 1
+	}
+	return code[start:j]
+}
+
+// Extracts the shift count token immediately after `>>` at `shr_pos`.
+@(private = "file")
+migrate_extract_shift_token :: proc "contextless" (code: string, shr_pos: int) -> string {
+	bytes := transmute([]u8)code
+	j := shr_pos + 2
+	for j < len(bytes) && (bytes[j] == ' ' || bytes[j] == '\t') {
+		j += 1
+	}
+	start := j
+	for j < len(bytes) && migrate_is_ident_char(bytes[j]) {
+		j += 1
+	}
+	return code[start:j]
+}
+
+@(private = "file")
+migrate_is_byte_shift :: proc "contextless" (shift: string) -> bool {
+	return shift == "8" || shift == "16" || shift == "24" ||
+		shift == "32" || shift == "40" || shift == "48" || shift == "56"
+}
+
+@(private = "file")
+migrate_is_byte_mask :: proc "contextless" (mask: string) -> bool {
+	return mask == "0xFF" || mask == "0xff" || mask == "0x00FF" || mask == "255"
+}
+
+@(private = "file")
+migrate_is_numeric_mask :: proc "contextless" (mask: string) -> bool {
+	bytes := transmute([]u8)mask
+	if len(bytes) == 0 do return false
+	if bytes[0] >= '0' && bytes[0] <= '9' do return true
+	// Also treat ALL_CAPS `_MASK` constants as bit masks.
+	if strings.has_suffix(mask, "_MASK") do return true
+	return false
+}
+
+// Advisory rule: detects manual bit-packed shift+mask extraction/update patterns.
+@(private = "file")
+migrate_scan_bit_field :: proc(
+	arena: ^memory.Growing_Arena,
+	file_path: string,
+	raw_lines: []string,
+	code_lines: []string,
+	opts: Migrate_Options,
+	findings: ^collections.Array(Migrate_Finding),
+) -> bool {
+	if !migrate_rule_enabled(opts, .Bit_Field) do return true
+
+	for i in 0 ..< len(code_lines) {
+		code := code_lines[i]
+		if len(strings.trim_space(code)) == 0 do continue
+
+		// Pattern A: setter `(x & ~(MASK << N)) | ...`
+		is_setter := (strings.contains(code, "& ~(") || strings.contains(code, "&~(")) &&
+			strings.contains(code, "<<") &&
+			strings.contains(code, "|")
+
+		// Pattern B: getter `(x >> N) & MASK` (filtering out plain byte-lane serialization `(v >> 8) & 0xFF`)
+		is_getter := false
+		if !is_setter {
+			shr := strings.index_string(code, ">>")
+			if shr >= 0 {
+				rest := code[shr + 2:]
+				close_paren := strings.index_byte(rest, ')')
+				if close_paren >= 0 {
+					after_paren := rest[close_paren + 1:]
+					amp := strings.index_byte(after_paren, '&')
+					if amp >= 0 && (amp + 1 >= len(after_paren) || after_paren[amp + 1] != '&') {
+						mask := migrate_extract_mask_token(after_paren, amp)
+						shift := migrate_extract_shift_token(code, shr)
+						if migrate_is_numeric_mask(mask) && !(migrate_is_byte_mask(mask) && migrate_is_byte_shift(shift)) {
+							is_getter = true
+						}
+					}
+				}
+			}
+		}
+
+		if is_setter || is_getter {
+			kind_desc := "shift+mask bit-field update" if is_setter else "shift+mask bit-field extract"
+			msg := format.to_string("manual {} pattern; consider migrating to 'bit_field'", kind_desc, allocator = memory.growing_arena_allocator(arena))
+			after_txt := "// consider declaring a `bit_field u64 { ... }` and accessing named fields directly"
+			if collections.append(findings, Migrate_Finding{
+				file        = file_path,
+				line        = i + 1,
+				end_line    = i + 1,
+				rule        = .Bit_Field,
+				message     = msg,
+				before_text = strings.trim_space(raw_lines[i]),
+				after_text  = after_txt,
+				mechanical  = false,
+				edit_start  = i,
+				edit_end    = i,
+				edit_line   = "",
+			}) != .None do return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+Migrate_If_Chain :: struct {
+	active:       bool,
+	subject:      string,
+	start_line:   int, // 0-based
+	branch_count: int,
+	depth:        int,
+}
+
+@(private = "file")
+migrate_flush_if_chain :: proc(
+	arena: ^memory.Growing_Arena,
+	file_path: string,
+	raw_lines: []string,
+	ch: ^Migrate_If_Chain,
+	findings: ^collections.Array(Migrate_Finding),
+) -> bool {
+	if ch.active && ch.branch_count >= 4 {
+		msg := format.to_string("hand-split if/else-if chain on '{}' ({} branches); consider migrating to 'switch {}' for jump-table dispatch", ch.subject, ch.branch_count, ch.subject, allocator = memory.growing_arena_allocator(arena))
+		after_txt := format.to_string("switch {} {{ ... }}", ch.subject, allocator = memory.growing_arena_allocator(arena))
+		if collections.append(findings, Migrate_Finding{
+			file        = file_path,
+			line        = ch.start_line + 1,
+			end_line    = ch.start_line + 1,
+			rule        = .Dense_Switch,
+			message     = msg,
+			before_text = strings.trim_space(raw_lines[ch.start_line]),
+			after_text  = after_txt,
+			mechanical  = false,
+			edit_start  = ch.start_line,
+			edit_end    = ch.start_line,
+			edit_line   = "",
+		}) != .None do return false
+	}
+	return true
+}
+
+// Parses the comparison subject from `if <subject> <op> <rhs>` or `} else if <subject> <op> <rhs>`.
+// Returns: 0 = none, 1 = if, 2 = else if, 3 = else.
+@(private = "file")
+migrate_parse_if_subject :: proc "contextless" (trimmed: string, out_subject: ^string) -> int {
+	out_subject^ = ""
+	offset := 0
+	got_kind := 0
+	if strings.has_prefix(trimmed, "if ") {
+		got_kind = 1
+		offset = 3
+	} else if strings.has_prefix(trimmed, "} else if ") {
+		got_kind = 2
+		offset = 10
+	} else if strings.has_prefix(trimmed, "else if ") {
+		got_kind = 2
+		offset = 8
+	} else if trimmed == "} else {" || trimmed == "else {" || strings.has_prefix(trimmed, "} else ") {
+		return 3
+	} else {
+		return 0
+	}
+
+	bytes := transmute([]u8)trimmed
+	j := offset
+	for j < len(bytes) && (bytes[j] == ' ' || bytes[j] == '\t') {
+		j += 1
+	}
+	subj_start := j
+	if j >= len(bytes) || !migrate_is_ident_start(bytes[j]) do return 0
+	for j < len(bytes) && (migrate_is_ident_char(bytes[j]) || bytes[j] == '.') {
+		j += 1
+	}
+	subj_end := j
+	for j < len(bytes) && (bytes[j] == ' ' || bytes[j] == '\t') {
+		j += 1
+	}
+	if j >= len(bytes) do return 0
+
+	// Check for comparison operator `<`, `<=`, `>`, `>=`, or `==`.
+	op_ok := false
+	if bytes[j] == '<' || bytes[j] == '>' {
+		op_ok = true
+	} else if bytes[j] == '=' && j + 1 < len(bytes) && bytes[j + 1] == '=' {
+		op_ok = true
+	}
+	if !op_ok do return 0
+	out_subject^ = trimmed[subj_start:subj_end]
+	return got_kind
+}
+
+// Advisory rule: detects 4+ branch hand-split `if`/`else if` chains on one subject.
+@(private = "file")
+migrate_scan_dense_switch :: proc(
+	arena: ^memory.Growing_Arena,
+	file_path: string,
+	raw_lines: []string,
+	code_lines: []string,
+	opts: Migrate_Options,
+	findings: ^collections.Array(Migrate_Finding),
+) -> bool {
+	if !migrate_rule_enabled(opts, .Dense_Switch) do return true
+
+	chains, ch_ok := memory.growing_arena_allocate_slice(arena, Migrate_If_Chain, 32)
+	if !ch_ok do return false
+	chain_top := 0
+	brace_depth := 0
+
+	for i in 0 ..< len(code_lines) {
+		code := code_lines[i]
+		trimmed := strings.trim_space(code)
+
+		// Effective depth of an `else if` / `else` line starting with `}` is `brace_depth - 1`.
+		line_depth := brace_depth
+		if strings.has_prefix(trimmed, "}") && line_depth > 0 {
+			line_depth -= 1
+		}
+
+		// Flush any deeper chains that have now closed.
+		for chain_top > 0 && chains[chain_top - 1].depth > line_depth {
+			if !migrate_flush_if_chain(arena, file_path, raw_lines, &chains[chain_top - 1], findings) do return false
+			chain_top -= 1
+		}
+
+		subj := ""
+		kind := migrate_parse_if_subject(trimmed, &subj)
+		if kind == 1 {
+			// Starting a new `if` at `line_depth` closes any previous chain at the same depth.
+			if chain_top > 0 && chains[chain_top - 1].depth == line_depth {
+				if !migrate_flush_if_chain(arena, file_path, raw_lines, &chains[chain_top - 1], findings) do return false
+				chain_top -= 1
+			}
+			if chain_top < len(chains) {
+				chains[chain_top] = Migrate_If_Chain{
+					active       = true,
+					subject      = subj,
+					start_line   = i,
+					branch_count = 1,
+					depth        = line_depth,
+				}
+				chain_top += 1
+			}
+		} else if kind == 2 {
+			if chain_top > 0 && chains[chain_top - 1].depth == line_depth && chains[chain_top - 1].subject == subj {
+				chains[chain_top - 1].branch_count += 1
+			} else if chain_top > 0 && chains[chain_top - 1].depth == line_depth {
+				if !migrate_flush_if_chain(arena, file_path, raw_lines, &chains[chain_top - 1], findings) do return false
+				chain_top -= 1
+			}
+		} else if kind == 3 {
+			if chain_top > 0 && chains[chain_top - 1].depth == line_depth {
+				chains[chain_top - 1].branch_count += 1
+				if !migrate_flush_if_chain(arena, file_path, raw_lines, &chains[chain_top - 1], findings) do return false
+				chain_top -= 1
+			}
+		} else if len(trimmed) > 0 && !strings.has_prefix(trimmed, "}") {
+			if chain_top > 0 && chains[chain_top - 1].depth == line_depth {
+				if !migrate_flush_if_chain(arena, file_path, raw_lines, &chains[chain_top - 1], findings) do return false
+				chain_top -= 1
+			}
+		}
+
+		brace_depth += migrate_brace_delta(code)
+		if brace_depth < 0 do brace_depth = 0
+	}
+
+	for chain_top > 0 {
+		if !migrate_flush_if_chain(arena, file_path, raw_lines, &chains[chain_top - 1], findings) do return false
+		chain_top -= 1
+	}
+	return true
+}
+
+// Applies all mechanical findings for one file in-place.
+@(private = "file")
+migrate_apply_file_edits :: proc(
+	arena: ^memory.Growing_Arena,
+	file_path: string,
+	raw_lines: []string,
+	had_trailing_nl: bool,
+	file_findings: []Migrate_Finding,
+) -> (applied_count: int, ok: bool) {
+	line_count := len(raw_lines)
+	replace_end, re_ok := memory.growing_arena_allocate_slice(arena, int, line_count)
+	replace_text, rt_ok := memory.growing_arena_allocate_slice(arena, string, line_count)
+	wrap_open, wo_ok := memory.growing_arena_allocate_slice(arena, bool, line_count)
+	wrap_close, wc_ok := memory.growing_arena_allocate_slice(arena, bool, line_count)
+	if !re_ok || !rt_ok || !wo_ok || !wc_ok do return 0, false
+
+	for i in 0 ..< line_count {
+		replace_end[i] = -1
+		replace_text[i] = ""
+		wrap_open[i] = false
+		wrap_close[i] = false
+	}
+
+	applied := 0
+	for f in file_findings {
+		if !f.mechanical do continue
+		if f.edit_start < 0 || f.edit_end >= line_count || f.edit_start > f.edit_end do continue
+
+		if f.rule == .Fixed_Array || f.rule == .Small_String {
+			if replace_end[f.edit_start] < 0 {
+				replace_end[f.edit_start] = f.edit_end
+				replace_text[f.edit_start] = f.edit_line
+				applied += 1
+			}
+		} else if f.rule == .Simd_Guard {
+			if !wrap_open[f.edit_start] {
+				wrap_open[f.edit_start] = true
+				wrap_close[f.edit_end] = true
+				applied += 1
+			}
+		}
+	}
+
+	if applied == 0 do return 0, true
+
+	out := strings.builder_make(line_count * 48, memory.growing_arena_allocator(arena))
+	i := 0
+	for i < line_count {
+		if wrap_open[i] {
+			if !commands.append_str(&out, "#if compiler.HAS_SIMD {\n") do return 0, false
+		}
+		if replace_end[i] >= i {
+			end_i := replace_end[i]
+			if !commands.append_str(&out, replace_text[i]) do return 0, false
+			if end_i + 1 < line_count || had_trailing_nl || wrap_close[end_i] {
+				if !commands.append_byte(&out, '\n') do return 0, false
+			}
+			if wrap_close[end_i] {
+				if !commands.append_str(&out, "}") do return 0, false
+				if end_i + 1 < line_count || had_trailing_nl {
+					if !commands.append_byte(&out, '\n') do return 0, false
+				}
+			}
+			i = end_i + 1
+			continue
+		}
+
+		if !commands.append_str(&out, raw_lines[i]) do return 0, false
+		if i + 1 < line_count || had_trailing_nl || wrap_close[i] {
+			if !commands.append_byte(&out, '\n') do return 0, false
+		}
+		if wrap_close[i] {
+			if !commands.append_str(&out, "}") do return 0, false
+			if i + 1 < line_count || had_trailing_nl {
+				if !commands.append_byte(&out, '\n') do return 0, false
+			}
+		}
+		i += 1
+	}
+
+	result_bytes := transmute([]u8)strings.to_string(&out)
+	if os.write_entire_file(file_path, result_bytes) != .None {
+		commands.write_error_line(arena, "migrate: cannot write ", file_path)
+		return 0, false
+	}
+	return applied, true
+}
+
+@(private = "file")
+migrate_print_prefixed_lines :: proc(prefix: string, text: string) {
+	bytes := transmute([]u8)text
+	start := 0
+	for i := 0; i <= len(bytes); i += 1 {
+		if i == len(bytes) || bytes[i] == '\n' {
+			format.println("  {}{}", prefix, text[start:i])
+			start = i + 1
+		}
+	}
+}
+
+@(private = "file")
+migrate_print_usage :: proc(to_stderr: bool) {
+	msg := "usage: formulatool migrate [--dry-run] [--apply] [--check] [--rule=<name>] <path...>\n\nRules:\n  fixed-array   Struct `[CAP]T` + `*_count`/`*_len` -> `collections.Fixed_Array(T, CAP)` (auto-apply)\n  small-string  Struct `[CAP]u8` + `*_len`/`*_length` -> `collections.Small_String(CAP)` (auto-apply)\n  simd-guard    Unguarded `#simd[` -> wrap with `#if compiler.HAS_SIMD` (auto-apply)\n  bit-field     Manual shift+mask bit-packing -> `bit_field` candidate (advisory)\n  dense-switch  Hand-split 4+ branch `if`/`else if` chain -> `switch` candidate (advisory)\n"
+	if to_stderr {
+		commands.write_stderr(msg)
+	} else {
+		commands.write_stdout(msg)
+	}
+}
+
+command_migrate :: proc(arena: ^memory.Growing_Arena, args: []string) -> int {
+	opts := Migrate_Options{}
+	targets := collections.array_make(string, 0, memory.growing_arena_allocator(arena))
+
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "--help" || arg == "-h" {
+			migrate_print_usage(false)
+			return 0
+		} else if arg == "--dry-run" {
+			opts.apply = false
+		} else if arg == "--apply" {
+			opts.apply = true
+		} else if arg == "--check" {
+			opts.check = true
+		} else if strings.has_prefix(arg, "--rule=") {
+			rule_str := arg[7:]
+			parsed, ok := migrate_rule_parse(rule_str)
+			if !ok {
+				commands.write_error_line(arena, "migrate: unknown rule: ", rule_str)
+				migrate_print_usage(true)
+				return 2
+			}
+			opts.has_rule = true
+			opts.rule_filter = parsed
+		} else if arg == "--rule" {
+			if i + 1 >= len(args) {
+				commands.write_error_line(arena, "migrate: missing value for --rule", "")
+				migrate_print_usage(true)
+				return 2
+			}
+			i += 1
+			parsed, ok := migrate_rule_parse(args[i])
+			if !ok {
+				commands.write_error_line(arena, "migrate: unknown rule: ", args[i])
+				migrate_print_usage(true)
+				return 2
+			}
+			opts.has_rule = true
+			opts.rule_filter = parsed
+		} else if strings.has_prefix(arg, "-") {
+			commands.write_error_line(arena, "migrate: unknown option: ", arg)
+			migrate_print_usage(true)
+			return 2
+		} else {
+			if collections.append(&targets, arg) != .None do return 1
+		}
+	}
+
+	target_slice := collections.to_slice(&targets)
+	if len(target_slice) == 0 {
+		commands.write_error_line(arena, "migrate: at least one <path> is required", "")
+		migrate_print_usage(true)
+		return 2
+	}
+
+	files, collect_ok := migrate_collect_files(arena, target_slice)
+	if !collect_ok do return 1
+
+	all_findings := collections.array_make(Migrate_Finding, 0, memory.growing_arena_allocator(arena))
+	applied_total := 0
+	modified_files := 0
+
+	for file_path in files {
+		raw_bytes, read_ok := commands.read_file_bytes(arena, file_path)
+		if !read_ok {
+			commands.write_error_line(arena, "migrate: cannot read ", file_path)
+			return 1
+		}
+		raw_text := transmute(string)raw_bytes
+		if len(raw_text) == 0 do continue
+
+		had_trailing_nl := raw_text[len(raw_text) - 1] == '\n'
+		raw_lines, split_ok := commands.split_lines(arena, raw_text)
+		if !split_ok do return 1
+
+		code_lines, cl_ok := memory.growing_arena_allocate_slice(arena, string, len(raw_lines))
+		if !cl_ok do return 1
+		block_depth := 0
+		for idx in 0 ..< len(raw_lines) {
+			stripped, next_depth, s_ok := migrate_strip_code_line(arena, raw_lines[idx], block_depth)
+			if !s_ok do return 1
+			code_lines[idx] = stripped
+			block_depth = next_depth
+		}
+
+		file_findings := collections.array_make(Migrate_Finding, 0, memory.growing_arena_allocator(arena))
+		if !migrate_scan_struct_rules(arena, file_path, raw_lines, code_lines, opts, &file_findings) do return 1
+		if !migrate_scan_simd_guard(arena, file_path, raw_lines, code_lines, opts, &file_findings) do return 1
+		if !migrate_scan_bit_field(arena, file_path, raw_lines, code_lines, opts, &file_findings) do return 1
+		if !migrate_scan_dense_switch(arena, file_path, raw_lines, code_lines, opts, &file_findings) do return 1
+
+		ff_slice := collections.to_slice(&file_findings)
+		migrate_sort_findings(ff_slice)
+
+		if opts.apply && len(ff_slice) > 0 {
+			applied, apply_ok := migrate_apply_file_edits(arena, file_path, raw_lines, had_trailing_nl, ff_slice)
+			if !apply_ok do return 1
+			if applied > 0 {
+				applied_total += applied
+				modified_files += 1
+			}
+		}
+
+		for f in ff_slice {
+			if collections.append(&all_findings, f) != .None do return 1
+		}
+	}
+
+	findings_slice := collections.to_slice(&all_findings)
+	migrate_sort_findings(findings_slice)
+
+	counts: [MIGRATE_RULE_COUNT]int
+	advisory_total := 0
+	for f in findings_slice {
+		counts[int(f.rule)] += 1
+		if !f.mechanical do advisory_total += 1
+		tag := migrate_rule_name(f.rule)
+		if opts.apply {
+			if f.mechanical {
+				format.println("{}:{}: [{}] applied: {}", f.file, f.line, tag, f.message)
+			} else {
+				format.println("{}:{}: [{}] advisory: {}", f.file, f.line, tag, f.message)
+			}
+		} else {
+			format.println("{}:{}: [{}] {}", f.file, f.line, tag, f.message)
+			if len(f.before_text) > 0 {
+				migrate_print_prefixed_lines("- ", f.before_text)
+			}
+			if len(f.after_text) > 0 {
+				migrate_print_prefixed_lines("+ ", f.after_text)
+			}
+		}
+	}
+
+	format.println(
+		"migrate summary: {} files scanned, {} findings (fixed-array={}, small-string={}, simd-guard={}, bit-field={}, dense-switch={})",
+		len(files),
+		len(findings_slice),
+		counts[int(Migrate_Rule.Fixed_Array)],
+		counts[int(Migrate_Rule.Small_String)],
+		counts[int(Migrate_Rule.Simd_Guard)],
+		counts[int(Migrate_Rule.Bit_Field)],
+		counts[int(Migrate_Rule.Dense_Switch)],
+	)
+	if opts.apply {
+		format.println("migrate apply: {} rewrites applied across {} files, {} advisory findings remaining", applied_total, modified_files, advisory_total)
+	}
+
+	if opts.check && len(findings_slice) > 0 {
+		return 1
+	}
+	return 0
+}

@@ -34,6 +34,13 @@ Ssa_Sysv_Param_Loc :: struct {
 	agg_home:  i32,
 }
 
+Ssa_Jtab :: struct {
+	patch_idx: u32,
+	base_pos:  u32,
+	tlist:     u32,
+	tcount:    u32,
+}
+
 Ssa_Emitter :: struct {
 	cg:               ^Codegen,
 	function:         ^ir.Ir_Function,
@@ -58,12 +65,10 @@ Ssa_Emitter :: struct {
 	ret_patches:      []u32,
 	ret_patch_count:  u32,
 	ret_patch_cap:    u32,
-	// Inline PIC jump-table 32-bit relative offset patches (from `Switch` instructions)
-	jtab_patch_pos:   []u32,
-	jtab_patch_base:  []u32,
-	jtab_patch_blk:   []ir.Block_Id,
-	jtab_patch_count: u32,
-	jtab_patch_cap:   u32,
+	// PIC .rodata jump tables (materialized at function end with i32 offsets relative to base_pos)
+	jtabs:            []Ssa_Jtab,
+	jtab_count:       u32,
+	jtab_cap:         u32,
 	// Value use counts (for fused compare+branch)
 	use_counts:       []u32,
 	// Parameter spill home base offset from RBP (for Win64 register params)
@@ -263,30 +268,20 @@ ssa_add_ret_patch :: proc(em: ^Ssa_Emitter, patch_pos: u32) #no_bounds_check {
 	em.ret_patch_count += 1
 }
 
-ssa_add_jtab_patch :: proc(em: ^Ssa_Emitter, slot_pos: u32, base_pos: u32, target_blk: ir.Block_Id) #no_bounds_check {
-	if em.jtab_patch_count == em.jtab_patch_cap {
-		new_cap := u32(64) if em.jtab_patch_cap == 0 else em.jtab_patch_cap * 2
-		raw1, ok1 := memory.arena_allocate_bytes_uninitialized(&em.cg.ssa_arena, int(new_cap) * 4, 4)
-		raw2, ok2 := memory.arena_allocate_bytes_uninitialized(&em.cg.ssa_arena, int(new_cap) * 4, 4)
-		raw3, ok3 := memory.arena_allocate_bytes_uninitialized(&em.cg.ssa_arena, int(new_cap) * 4, 4)
-		if !ok1 || !ok2 || !ok3 do return
-		next1 := ([^]u32)(raw_data(raw1))[:new_cap]
-		next2 := ([^]u32)(raw_data(raw2))[:new_cap]
-		next3 := ([^]ir.Block_Id)(raw_data(raw3))[:new_cap]
-		for i in u32(0) ..< em.jtab_patch_count {
-			next1[i] = em.jtab_patch_pos[i]
-			next2[i] = em.jtab_patch_base[i]
-			next3[i] = em.jtab_patch_blk[i]
+ssa_add_jtab :: proc(em: ^Ssa_Emitter, jt: Ssa_Jtab) #no_bounds_check {
+	if em.jtab_count == em.jtab_cap {
+		new_cap := u32(16) if em.jtab_cap == 0 else em.jtab_cap * 2
+		raw, ok := memory.arena_allocate_bytes_uninitialized(&em.cg.ssa_arena, int(new_cap) * size_of(Ssa_Jtab), align_of(Ssa_Jtab))
+		if !ok do return
+		next := ([^]Ssa_Jtab)(raw_data(raw))[:new_cap]
+		for i in u32(0) ..< em.jtab_count {
+			next[i] = em.jtabs[i]
 		}
-		em.jtab_patch_pos = next1
-		em.jtab_patch_base = next2
-		em.jtab_patch_blk = next3
-		em.jtab_patch_cap = new_cap
+		em.jtabs = next
+		em.jtab_cap = new_cap
 	}
-	em.jtab_patch_pos[em.jtab_patch_count] = slot_pos
-	em.jtab_patch_base[em.jtab_patch_count] = base_pos
-	em.jtab_patch_blk[em.jtab_patch_count] = target_blk
-	em.jtab_patch_count += 1
+	em.jtabs[em.jtab_count] = jt
+	em.jtab_count += 1
 }
 
 ssa_emit_jump_to :: proc(em: ^Ssa_Emitter, target_blk: ir.Block_Id) #no_bounds_check {
@@ -3087,37 +3082,22 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 			emit_extend(&cg.code, REG_RAX, idx_sz, false)
 		}
 		// Unsigned range check: if idx >= tcount, jump to default block.
-		emit_alu_ri32(&cg.code, 7, REG_RAX, i32(tcount)) // cmp rax, tcount
+		emit_alu_ri32(&cg.code, X64_ALU_EXT_CMP, REG_RAX, i32(tcount))
 		ssa_emit_jcc_to(em, CC_AE, def_blk)
-		// PIC inline jump table:
-		//   lea rcx, [rip + disp32]              ; 48 8D 0D <disp32>
-		//   movsxd rax, dword ptr [rcx + rax*4]  ; 48 63 04 81
-		//   add rcx, rax                         ; 48 01 C1
-		//   jmp rcx                              ; FF E1
-		//   .p2align 2
-		//   .jtab: dd (target_i - .jtab) ...
-		lea_pos := cg.code.length
-		emit_u8(&cg.code, X64_REX_W)
-		emit_u8(&cg.code, X64_OP_LEA)
-		emit_u8(&cg.code, (REG_RCX << 3) | 5) // [rip + disp32]
-		emit_u32(&cg.code, 0)
-		emit_u8(&cg.code, X64_REX_W)
-		emit_u8(&cg.code, X64_OP_MOVSXD)
-		emit_u8(&cg.code, X64_MODRM_SIB_DISP0)
-		emit_u8(&cg.code, (2 << 6) | (REG_RAX << 3) | REG_RCX) // [rcx + rax*4]
+		// PIC .rodata jump table (zero runtime relocations, zero data in .text):
+		//   lea rcx, [rip + .rodata_jtab]
+		//   movsxd rax, dword ptr [rcx + rax*4]
+		//   lea rcx, [rip + 0]            ; base_pos = offset right after this lea
+		//   add rcx, rax
+		//   jmp rcx
+		emit_addr_patchable(cg, REG_RCX, .Rodata_64, 0)
+		patch_idx := cg.patch_count - 1 if cg.patch_count > 0 else u32(0)
+		emit_load_sib(&cg.code, REG_RAX, REG_RCX, REG_RAX, 2, 0, 4, true)
+		_ = emit_lea_rip32(&cg.code, REG_RCX)
+		base_pos := cg.code.length
 		emit_alu_rr(&cg.code, X64_ALU_ADD, REG_RCX, REG_RAX)
-		emit_u8(&cg.code, X64_OP_GRP5)
-		emit_u8(&cg.code, X64_MODRM_REG | (4 << 3) | REG_RCX) // jmp rcx
-		for (cg.code.length & 3) != 0 {
-			emit_u8(&cg.code, X64_OP_NOP)
-		}
-		table_pos := cg.code.length
-		patch_rel32(&cg.code, lea_pos + 3, table_pos)
-		for ti in u32(0) ..< tcount {
-			slot_pos := cg.code.length
-			emit_u32(&cg.code, 0)
-			ssa_add_jtab_patch(em, slot_pos, table_pos, ir.Block_Id(fn.extra.items[tlist + 1 + ti]))
-		}
+		emit_jmp_reg(&cg.code, REG_RCX)
+		ssa_add_jtab(em, Ssa_Jtab{patch_idx = patch_idx, base_pos = base_pos, tlist = tlist, tcount = tcount})
 
 	case .Return:
 		ret_v := ir.Value_Id(fn.operand_a[v])
@@ -3620,16 +3600,30 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 			patch_rel32(&cg.code, em.jump_patches_pos[pi], em.block_offsets[target])
 		}
 	}
-	// Patch all PIC jump-table 32-bit relative entries (`target_offset - table_base`).
-	for ji in u32(0) ..< em.jtab_patch_count {
-		target := em.jtab_patch_blk[ji]
-		if u32(target) < fn.block_count && em.block_emitted[target] {
-			rel := i32(em.block_offsets[target]) - i32(em.jtab_patch_base[ji])
-			pos := em.jtab_patch_pos[ji]
-			cg.code.data[pos + 0] = u8(u32(rel) & 0xFF)
-			cg.code.data[pos + 1] = u8((u32(rel) >> 8) & 0xFF)
-			cg.code.data[pos + 2] = u8((u32(rel) >> 16) & 0xFF)
-			cg.code.data[pos + 3] = u8((u32(rel) >> 24) & 0xFF)
+	// Materialize all PIC .rodata jump tables (`i32(target_offset - base_pos)` per entry).
+	for ji in u32(0) ..< em.jtab_count {
+		jt := em.jtabs[ji]
+		byte_len := int(jt.tcount) * 4
+		raw, rok := memory.arena_allocate_bytes_uninitialized(cg.arena, byte_len, 4)
+		if !rok {
+			cg.failed = true
+			break
+		}
+		for ti in u32(0) ..< jt.tcount {
+			target := ir.Block_Id(fn.extra.items[jt.tlist + 1 + ti])
+			rel := i32(0)
+			if u32(target) < fn.block_count && em.block_emitted[target] {
+				rel = i32(em.block_offsets[target]) - i32(jt.base_pos)
+			}
+			off := int(ti) * 4
+			raw[off + 0] = u8(u32(rel) & 0xFF)
+			raw[off + 1] = u8((u32(rel) >> 8) & 0xFF)
+			raw[off + 2] = u8((u32(rel) >> 16) & 0xFF)
+			raw[off + 3] = u8((u32(rel) >> 24) & 0xFF)
+		}
+		ro_off := rodata_add_string(cg, transmute(string)raw)
+		if jt.patch_idx < cg.patch_count {
+			cg.patches[jt.patch_idx].target = ro_off
 		}
 	}
 

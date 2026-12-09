@@ -3997,6 +3997,26 @@ emit_pattern_switch :: proc(cg: ^Codegen, node: u32) {
 	reset_statement_stack(cg)
 }
 
+AST_SWITCH_JTAB_MAX_SPAN  :: 256
+AST_SWITCH_JTAB_MIN_CASES :: 6
+
+ast_switch_eval_const_int :: proc(cg: ^Codegen, node: u32, expected_tid: checker.Type_Id) -> (val: i64, ok: bool) {
+	p := cg.program
+	f := &p.files[cg.file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Selector && n.a == parser.NO_NODE {
+		etid := f.node_types[node]
+		if etid == checker.TYPE_INVALID do etid = expected_tid
+		if etid != checker.TYPE_INVALID {
+			ut := checker.type_unwrap_distinct(p, etid)
+			if p.types[ut].kind == .Enum {
+				return checker.lookup_enum_member(p, ut, checker.node_tok_text(p, cg.file_index, n.token))
+			}
+		}
+	}
+	return checker.eval_const_int(p, cg.file_index, node)
+}
+
 emit_stmt_switch :: proc(cg: ^Codegen, node: u32) {
 	p := cg.program
 	f := &p.files[cg.file_index]
@@ -4195,6 +4215,229 @@ emit_stmt_switch :: proc(cg: ^Codegen, node: u32) {
 		default_node := parser.NO_NODE
 		saved_ft_count := cg.fallthrough_count
 		cg.fallthrough_count = 0
+
+		// Check if this is a dense constant integer/enum switch eligible for an O(1) PIC .rodata jump table.
+		can_jtab := false
+		min_case := i64(0)
+		max_case := i64(0)
+		jtab_span := u32(0)
+		subj_sz := u32(8)
+		if n.a != parser.NO_NODE && !subj_is_string && !subj_is_int128 && is_scalar_type(p, subj_type) && !checker.type_is_float(p, subj_type) {
+			subj_ut := p.types[checker.type_unwrap_distinct(p, subj_type)]
+			if !subj_ut.is_big_endian && (subj_ut.kind == .Int || subj_ut.kind == .Enum || subj_ut.kind == .Untyped_Int) {
+				subj_sz = subj_ut.size
+				if subj_sz != 1 && subj_sz != 2 && subj_sz != 4 && subj_sz != 8 do subj_sz = 8
+				subj_u64 := !subj_is_signed && subj_sz == 8
+				all_const := true
+				first_seen := false
+				case_val_count := u32(0)
+				non_default_cases := u32(0)
+				c_scan := n.b
+				for c_scan != parser.NO_NODE && all_const {
+					cn := f.ast.nodes[c_scan]
+					if cn.a == parser.NO_NODE {
+						c_scan = cn.next
+						continue
+					}
+					non_default_cases += 1
+					if non_default_cases > AST_SWITCH_JTAB_MAX_SPAN { all_const = false; break }
+					m := cn.a
+					for m != parser.NO_NODE {
+						mn := f.ast.nodes[m]
+						if mn.kind == .Switch_Range {
+							lo_v, ok1 := ast_switch_eval_const_int(cg, mn.a, subj_type)
+							hi_v, ok2 := ast_switch_eval_const_int(cg, mn.b, subj_type)
+							if !ok1 || !ok2 { all_const = false; break }
+							end_v := hi_v if (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 else hi_v - 1
+							range_invalid := (u64(end_v) < u64(lo_v)) if subj_u64 else (end_v < lo_v)
+							if range_invalid || (u64(end_v) - u64(lo_v)) >= u64(AST_SWITCH_JTAB_MAX_SPAN) { all_const = false; break }
+							if !first_seen {
+								min_case = lo_v; max_case = end_v; first_seen = true
+							} else if subj_u64 {
+								if u64(lo_v) < u64(min_case) do min_case = lo_v
+								if u64(end_v) > u64(max_case) do max_case = end_v
+							} else {
+								if lo_v < min_case do min_case = lo_v
+								if end_v > max_case do max_case = end_v
+							}
+							case_val_count += u32(u64(end_v) - u64(lo_v) + 1)
+						} else {
+							cv, cok := ast_switch_eval_const_int(cg, m, subj_type)
+							if !cok { all_const = false; break }
+							if !first_seen {
+								min_case = cv; max_case = cv; first_seen = true
+							} else if subj_u64 {
+								if u64(cv) < u64(min_case) do min_case = cv
+								if u64(cv) > u64(max_case) do max_case = cv
+							} else {
+								if cv < min_case do min_case = cv
+								if cv > max_case do max_case = cv
+							}
+							case_val_count += 1
+						}
+						m = mn.next
+					}
+					c_scan = cn.next
+				}
+				if all_const && first_seen {
+					diff := u64(max_case) - u64(min_case)
+					if diff < u64(AST_SWITCH_JTAB_MAX_SPAN) {
+						span := u32(diff + 1)
+						if is_threaded || (case_val_count >= AST_SWITCH_JTAB_MIN_CASES && u64(case_val_count) * 2 >= u64(span)) {
+							can_jtab = true
+							jtab_span = span
+						}
+					}
+				}
+			}
+		}
+
+		if can_jtab {
+			slot_case: [AST_SWITCH_JTAB_MAX_SPAN]u32
+			slot_filled: [AST_SWITCH_JTAB_MAX_SPAN]bool
+			case_nodes: [AST_SWITCH_JTAB_MAX_SPAN]u32
+			case_body_pos: [AST_SWITCH_JTAB_MAX_SPAN]u32
+			case_count := u32(0)
+			c_scan := n.b
+			for c_scan != parser.NO_NODE {
+				cn := f.ast.nodes[c_scan]
+				if cn.a == parser.NO_NODE {
+					default_node = c_scan
+					c_scan = cn.next
+					continue
+				}
+				ci := case_count
+				case_nodes[ci] = c_scan
+				case_count += 1
+				m := cn.a
+				for m != parser.NO_NODE {
+					mn := f.ast.nodes[m]
+					if mn.kind == .Switch_Range {
+						lo_v, _ := ast_switch_eval_const_int(cg, mn.a, subj_type)
+						hi_v, _ := ast_switch_eval_const_int(cg, mn.b, subj_type)
+						end_v := hi_v if (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 else hi_v - 1
+						cnt := u32(u64(end_v) - u64(lo_v) + 1)
+						base_slot := u32(u64(lo_v) - u64(min_case))
+						for ri in u32(0) ..< cnt {
+							if !slot_filled[base_slot + ri] {
+								slot_filled[base_slot + ri] = true
+								slot_case[base_slot + ri] = ci
+							}
+						}
+					} else {
+						cv, _ := ast_switch_eval_const_int(cg, m, subj_type)
+						slot := u32(u64(cv) - u64(min_case))
+						if !slot_filled[slot] {
+							slot_filled[slot] = true
+							slot_case[slot] = ci
+						}
+					}
+					m = mn.next
+				}
+				c_scan = cn.next
+			}
+			// Dispatch: load subject, subtract min_case, unsigned range check, PIC .rodata table jump.
+			emit_load_mem(&cg.code, REG_RAX, REG_RBP, subj_loc.stack_offset, subj_sz, subj_is_signed)
+			if min_case != 0 {
+				if min_case >= X64_DISP32_MIN && min_case <= X64_DISP32_MAX {
+					emit_sub_ri32(&cg.code, REG_RAX, i32(min_case))
+				} else {
+					emit_mov_ri64(&cg.code, REG_RCX, u64(min_case))
+					emit_alu_rr(&cg.code, X64_ALU_SUB, REG_RAX, REG_RCX)
+				}
+			}
+			emit_alu_ri32(&cg.code, X64_ALU_EXT_CMP, REG_RAX, i32(jtab_span))
+			j_default := emit_jcc(&cg.code, CC_AE)
+			emit_addr_patchable(cg, REG_RCX, .Rodata_64, 0)
+			jtab_patch_idx := cg.patch_count - 1 if cg.patch_count > 0 else u32(0)
+			emit_load_sib(&cg.code, REG_RAX, REG_RCX, REG_RAX, 2, 0, 4, true)
+			_ = emit_lea_rip32(&cg.code, REG_RCX)
+			jtab_base_pos := cg.code.length
+			emit_alu_rr(&cg.code, X64_ALU_ADD, REG_RCX, REG_RAX)
+			emit_jmp_reg(&cg.code, REG_RCX)
+
+			// Emit each non-default case body in source order (preserving fallthrough semantics).
+			for ci in u32(0) ..< case_count {
+				buf_reset_peephole(&cg.code)
+				body_pos := cg.code.length
+				case_body_pos[ci] = body_pos
+				for fi in 0 ..< cg.fallthrough_count do patch_rel32(&cg.code, cg.fallthrough_patches[fi], body_pos)
+				cg.fallthrough_count = 0
+				cg.scope_depth += 1
+				opt_bb_invalidate_all(cg)
+				cn := f.ast.nodes[case_nodes[ci]]
+				s := cn.b
+				for s != parser.NO_NODE {
+					emit_stmt(cg, s)
+					s = f.ast.nodes[s].next
+				}
+				emit_defers_down_to(cg, cg.scope_depth, true)
+				cg.scope_depth -= 1
+				opt_bb_invalidate_all(cg)
+				if end_count < len(end_patches) {
+					end_patches[end_count] = emit_jmp(&cg.code)
+					end_count += 1
+				}
+			}
+			buf_reset_peephole(&cg.code)
+			def_pos := cg.code.length
+			patch_rel32(&cg.code, j_default, def_pos)
+			if default_node != parser.NO_NODE {
+				for fi in 0 ..< cg.fallthrough_count do patch_rel32(&cg.code, cg.fallthrough_patches[fi], def_pos)
+				cg.fallthrough_count = 0
+				opt_bb_invalidate_all(cg)
+				cg.scope_depth += 1
+				s := f.ast.nodes[default_node].b
+				for s != parser.NO_NODE {
+					emit_stmt(cg, s)
+					s = f.ast.nodes[s].next
+				}
+				emit_defers_down_to(cg, cg.scope_depth, true)
+				cg.scope_depth -= 1
+			}
+			opt_bb_invalidate_all(cg)
+			gvn_invalidate_non_licm(cg)
+			buf_reset_peephole(&cg.code)
+			done_pos := cg.code.length
+			for fi in 0 ..< cg.fallthrough_count do patch_rel32(&cg.code, cg.fallthrough_patches[fi], done_pos)
+			cg.fallthrough_count = saved_ft_count
+			for ei in 0 ..< end_count do patch_rel32(&cg.code, end_patches[ei], done_pos)
+			for bi in 0 ..< cg.loops[sw_loop_idx].break_count do patch_rel32(&cg.code, cg.loops[sw_loop_idx].break_patches[bi], done_pos)
+			cg.loop_depth -= 1
+			emit_defers_down_to(cg, cg.scope_depth, true)
+			cg.scope_depth -= 1
+
+			// Materialize the .rodata jump table with signed 32-bit offsets relative to `jtab_base_pos`.
+			// Prevent `peephole_compact_proc` from shifting intra-procedure code offsets after table emission.
+			if cg.code.track_branches && len(cg.code.branches) > 0 {
+				if cg.code.branch_count < len(cg.code.branches) {
+					cg.code.branches[cg.code.branch_count] = Proc_Branch{patched = false}
+					cg.code.branch_count += 1
+				} else {
+					cg.code.branches[0].patched = false
+				}
+			}
+			raw, rok := memory.arena_allocate_bytes_uninitialized(cg.arena, int(jtab_span) * 4, 4)
+			if !rok {
+				cg.failed = true
+				return
+			}
+			for ti in u32(0) ..< jtab_span {
+				target_pos := case_body_pos[slot_case[ti]] if slot_filled[ti] else def_pos
+				rel := i32(target_pos) - i32(jtab_base_pos)
+				off := int(ti) * 4
+				raw[off + 0] = u8(u32(rel) & 0xFF)
+				raw[off + 1] = u8((u32(rel) >> 8) & 0xFF)
+				raw[off + 2] = u8((u32(rel) >> 16) & 0xFF)
+				raw[off + 3] = u8((u32(rel) >> 24) & 0xFF)
+			}
+			ro_off := rodata_add_string(cg, transmute(string)raw)
+			if jtab_patch_idx < cg.patch_count {
+				cg.patches[jtab_patch_idx].target = ro_off
+			}
+			return
+		}
+
 		c := n.b
 		for c != parser.NO_NODE {
 			cn := f.ast.nodes[c]

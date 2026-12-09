@@ -16,6 +16,7 @@ CT_POOL_CAP          :: u32(16777216)
 CT_MAX_LOCALS        :: 512
 CT_MAX_DEFERS        :: 128
 CT_MAX_GLOBALS       :: 64
+CT_MAX_CONST_CACHE   :: 64
 CT_MAX_CTX_STACK     :: 32
 CT_STACK_TMP_BYTES   :: 4096
 CT_RAW_BYTES_BUF_CAP :: 64
@@ -60,6 +61,9 @@ Ct_Eval :: struct {
 	global_syms:  [CT_MAX_GLOBALS]u32,
 	global_slots: [CT_MAX_GLOBALS]u32,
 	global_count: u32,
+	const_cache_keys:  [CT_MAX_CONST_CACHE]u32,
+	const_cache_slots: [CT_MAX_CONST_CACHE]u32,
+	const_cache_count: u32,
 	ctx_stack:    [CT_MAX_CTX_STACK]Ct_Value,
 	ctx_depths:   [CT_MAX_CTX_STACK]u32,
 	ctx_frames:   [CT_MAX_CTX_STACK]u32,
@@ -627,6 +631,160 @@ ct_byte_ptr_write_value :: proc(ev: ^Ct_Eval, buf: string, byte_off: i64, tid: T
 
 // Evaluates an expression without deep-cloning aggregate lvalues, for read-only projections
 // (`s.field`, `arr[i]`, `len(arr)`, `raw_data(arr)`).
+ct_cache_lookup :: proc(ev: ^Ct_Eval, key: u32) -> (slot: u32, found: bool) {
+	for i in 0 ..< ev.const_cache_count {
+		if ev.const_cache_keys[i] == key do return ev.const_cache_slots[i], true
+	}
+	return 0, false
+}
+
+ct_cache_store :: proc(ev: ^Ct_Eval, key: u32, val: Ct_Value, file_index: File_Id, tok: u32) -> Ct_Value {
+	if val.kind == .Aggregate && ev.const_cache_count < CT_MAX_CONST_CACHE {
+		cslot := ct_pool_alloc(ev, 1, file_index, tok)
+		if !ev.had_error {
+			ev.pool[cslot] = val
+			ev.const_cache_keys[ev.const_cache_count] = key
+			ev.const_cache_slots[ev.const_cache_count] = cslot
+			ev.const_cache_count += 1
+		}
+	}
+	return val
+}
+
+// Returns a read-only borrowed view of a committed `Ct_Value`, loading aggregates into `ev.pool` once.
+ct_borrow_committed :: proc(ev: ^Ct_Eval, ct_id: u32, file_index: File_Id, tok: u32) -> Ct_Value {
+	p := ev.program
+	if ct_id == 0 || ct_id >= p.ct_value_count do return Ct_Value{}
+	src := p.ct_values[ct_id]
+	if src.kind != .Aggregate || src.elem_count == 0 do return src
+	key := ct_id | 0x80000000
+	if cslot, found := ct_cache_lookup(ev, key); found {
+		return ev.pool[cslot]
+	}
+	val := ct_load_committed(ev, ct_id, file_index, tok)
+	if ev.had_error do return Ct_Value{}
+	return ct_cache_store(ev, key, val, file_index, tok)
+}
+
+// Returns a read-only borrowed view of a constant symbol, caching aggregate tables once in `ev.pool`.
+ct_borrow_const_symbol :: proc(ev: ^Ct_Eval, sym_id: u32, expected: Type_Id, file_index: File_Id, tok: u32) -> Ct_Value {
+	p := ev.program
+	resolved_id := resolve_symbol_alias(p, sym_id)
+	s := &p.symbols[resolved_id]
+	if !s.const_evaluated {
+		_ = eval_const_symbol(p, resolved_id)
+	}
+	if !s.const_evaluated {
+		ct_fail(ev, file_index, tok, "constant could not be evaluated in #run")
+		return Ct_Value{}
+	}
+	if s.const_ct_id != 0 {
+		return ct_borrow_committed(ev, s.const_ct_id, file_index, tok)
+	}
+	if s.const_is_array {
+		if cslot, found := ct_cache_lookup(ev, resolved_id); found {
+			return ev.pool[cslot]
+		}
+		sf := &p.files[s.file_index]
+		sdecl := sf.ast.nodes[s.decl_node]
+		val := ct_eval_expr(ev, s.file_index, sdecl.b, s.type_id)
+		if ev.had_error do return Ct_Value{}
+		return ct_cache_store(ev, resolved_id, val, file_index, tok)
+	}
+	return ct_read_const_symbol(ev, sym_id, expected, file_index, tok)
+}
+
+// Non-failing read-only borrow for constant aggregates (`TABLE`, `mod.TABLE`, `TABLE[k]`, `CFG.table`).
+// Returns `ok = false` without setting `ev.had_error` for non-constant bases (e.g. `#for` descriptors or enum types).
+ct_try_borrow_const :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> (val: Ct_Value, ok: bool) {
+	p := ev.program
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Ident {
+		nsym := f.node_symbols[node] if int(node) < len(f.node_symbols) else u32(0)
+		if node_sym_is_ct(nsym) {
+			return ct_borrow_committed(ev, nsym - CT_SYMBOL_BASE, file_index, n.token), true
+		}
+		if nsym > 0 && nsym < CT_SYMBOL_BASE && p.symbols[nsym].kind == .Const {
+			return ct_borrow_const_symbol(ev, nsym, TYPE_INVALID, file_index, n.token), true
+		}
+		name := node_tok_text(p, file_index, n.token)
+		if _, is_loc := ct_lookup_local(ev, name); !is_loc {
+			for li := int(p.local_const_count) - 1; li >= 0; li -= 1 {
+				if p.local_const_names[li] == name {
+					lcid := p.local_const_ct_ids[li]
+					if lcid != 0 && lcid < p.ct_value_count {
+						return ct_borrow_committed(ev, lcid, file_index, n.token), true
+					}
+					break
+				}
+			}
+			sym := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
+			if sym != 0 && p.symbols[sym].kind == .Const {
+				return ct_borrow_const_symbol(ev, sym, TYPE_INVALID, file_index, n.token), true
+			}
+		}
+		return Ct_Value{}, false
+	}
+	if n.kind == .Expr_Selector && n.a != parser.NO_NODE {
+		base_node := f.ast.nodes[n.a]
+		member := node_tok_text(p, file_index, n.token)
+		if base_node.kind == .Expr_Ident {
+			bname := node_tok_text(p, file_index, base_node.token)
+			if _, is_loc := ct_lookup_local(ev, bname); !is_loc {
+				if tmod, is_imp := lookup_import(p, file_index, bname); is_imp {
+					sym := lookup_module_symbol(p, tmod, member)
+					if sym != 0 && p.symbols[sym].kind == .Const {
+						return ct_borrow_const_symbol(ev, sym, TYPE_INVALID, file_index, n.token), true
+					}
+					return Ct_Value{}, false
+				}
+			}
+		}
+		bv, bok := ct_try_borrow_const(ev, file_index, n.a)
+		if ev.had_error do return Ct_Value{}, true
+		if bok && bv.kind == .Aggregate && bv.int_hi != CT_POOL_BYTES_SLICE_TAG && bv.type_id != TYPE_INVALID {
+			st_tid := type_unwrap_distinct(p, bv.type_id)
+			if p.types[st_tid].kind == .Struct {
+				if fid, found := lookup_struct_field(p, st_tid, member); found {
+					fidx := fid - p.types[st_tid].first_field
+					if fidx < bv.elem_count {
+						return ev.pool[bv.first_elem + fidx], true
+					}
+				}
+			}
+		}
+		return Ct_Value{}, false
+	}
+	if n.kind == .Expr_Index {
+		bv, bok := ct_try_borrow_const(ev, file_index, n.a)
+		if ev.had_error do return Ct_Value{}, true
+		if bok && bv.kind == .Aggregate && bv.int_hi != CT_POOL_BYTES_SLICE_TAG {
+			idx_exp := TYPE_INT
+			if bv.type_id != TYPE_INVALID {
+				t0 := p.types[type_unwrap_distinct(p, bv.type_id)]
+				if (t0.kind == .Array || t0.kind == .Slice) && t0.index_enum != 0 do idx_exp = t0.index_enum
+			}
+			iv := ct_eval_expr(ev, file_index, n.b, idx_exp)
+			if ev.had_error do return Ct_Value{}, true
+			idx := iv.int_val
+			if bv.type_id != TYPE_INVALID {
+				bt := p.types[type_unwrap_distinct(p, bv.type_id)]
+				if bt.kind == .Array && bt.index_enum != 0 {
+					idx -= bt.array_low
+				}
+			}
+			if idx < 0 || idx >= i64(bv.elem_count) {
+				ct_fail(ev, file_index, n.token, "index out of bounds in #run")
+				return Ct_Value{}, true
+			}
+			return ev.pool[bv.first_elem + u32(idx)], true
+		}
+		return Ct_Value{}, false
+	}
+	return Ct_Value{}, false
+}
+
 ct_eval_borrow :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> Ct_Value {
 	f := &ev.program.files[file_index]
 	n := f.ast.nodes[node]
@@ -637,6 +795,9 @@ ct_eval_borrow :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> Ct_Value
 			return lp^
 		}
 		ev.had_error = saved_err
+	}
+	if cv, cok := ct_try_borrow_const(ev, file_index, node); cok {
+		return cv
 	}
 	return ct_eval_expr(ev, file_index, node, TYPE_INVALID)
 }
@@ -2530,6 +2691,9 @@ ct_call_proc_with_type :: proc(ev: ^Ct_Eval, sym_id: u32, proc_type_id: Type_Id,
 	// Reclaim temporary pool allocations when no pointer/slice argument could have escaped a pool reference and result is not pool-backed.
 	if !has_ptr_param && (result.kind == .Int || result.kind == .Float || result.kind == .String || result.kind == .Invalid) {
 		ev.pool_count = saved_pool_count
+		for ev.const_cache_count > 0 && ev.const_cache_slots[ev.const_cache_count - 1] >= saved_pool_count {
+			ev.const_cache_count -= 1
+		}
 	}
 	return result
 }
@@ -6379,9 +6543,9 @@ ct_read_const_symbol :: proc(ev: ^Ct_Eval, sym_id: u32, expected: Type_Id, file_
 		return Ct_Value{kind = .Float, type_id = tid, float_val = fv}
 	}
 	if s.const_is_array {
-		sf := &p.files[s.file_index]
-		sdecl := sf.ast.nodes[s.decl_node]
-		return ct_eval_expr(ev, s.file_index, sdecl.b, s.type_id)
+		cached := ct_borrow_const_symbol(ev, resolved_id, expected, file_index, tok)
+		if ev.had_error do return Ct_Value{}
+		return ct_clone_value(ev, cached, file_index, tok)
 	}
 	tid := s.type_id
 	if tid == TYPE_UNTYPED_INT && expected != TYPE_INVALID && (type_is_integer(p, expected) || type_is_float(p, expected)) {
