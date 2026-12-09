@@ -5,6 +5,7 @@
 // dataflow liveness, loop-depth weighted linear scan with coalescing hints,
 // and stack-slot + spill-slot coloring.
 
+#import "base:intrinsics"
 #import "std:memory"
 
 REG_NONE    :: u8(0xFF)
@@ -148,18 +149,6 @@ x64_split_critical_edges :: proc(function: ^Ir_Function) #no_bounds_check {
 			}
 		}
 	}
-}
-
-ra_ctz64 :: proc(x_in: u64) -> u32 {
-	x := x_in
-	n := u32(0)
-	if (x & 0xFFFFFFFF) == 0 { n += 32; x >>= 32 }
-	if (x & 0xFFFF) == 0     { n += 16; x >>= 16 }
-	if (x & 0xFF) == 0       { n += 8;  x >>= 8 }
-	if (x & 0xF) == 0        { n += 4;  x >>= 4 }
-	if (x & 0x3) == 0        { n += 2;  x >>= 2 }
-	if (x & 0x1) == 0        { n += 1 }
-	return n
 }
 
 // Binary search over a sorted position list for any position `p` with `lo < p < hi` (or `<= hi`).
@@ -599,10 +588,13 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 	raw_bstart, ok3 := memory.arena_allocate_bytes_uninitialized(arena, int(blocks + 1) * 4, 4)
 	raw_bend, ok4 := memory.arena_allocate_bytes_uninitialized(arena, int(blocks + 1) * 4, 4)
 	raw_vpos, ok5 := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1) * 4, 4)
-	if #unlikely(!ok3 || !ok4 || !ok5) do return X64_Allocation{}, false
+	raw_vblock, ok5b := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1) * 4, 4)
+	if #unlikely(!ok3 || !ok4 || !ok5 || !ok5b) do return X64_Allocation{}, false
 	bstart := ([^]u32)(raw_data(raw_bstart))
 	bend := ([^]u32)(raw_data(raw_bend))
 	vpos := ([^]u32)(raw_data(raw_vpos))
+	// The block that holds each value in the order: a pass that moves an instruction can leave `function.blocks` behind.
+	vblock := ([^]Block_Id)(raw_data(raw_vblock))
 	for v in u32(0) ..< vcount do vpos[v] = RA_NO_POS
 	for b in u32(0) ..< blocks {
 		bstart[b] = 0
@@ -624,6 +616,7 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 			v := list.items[k]
 			op := function.ops[v]
 			if op == .Nop do continue
+			vblock[v] = blk
 			// The prologue moves every parameter to its home on entry, so each one is live from there, wherever
 			// the lowering placed it in the entry block. Otherwise two parameters can share one register.
 			if op == .Phi || op == .Parameter {
@@ -721,11 +714,45 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 
 	// Single-block acyclic functions (or zero intervals) have empty live_in/live_out; skip bitset dataflow entirely.
 	single_acyclic := (order_count == 1 && cfg.loop_count == 0) || iv_count == 0
-	vwords := (iv_count + 63) / 64
+	ops_buf: [IR_MAX_OPERANDS]Value_Id
+
+	// Only a value that a block other than its own reads, or that a Phi takes, is live across blocks: only those take a
+	// bit in the sets of the dataflow. Each other value lives from its definition to its last use in its block, and
+	// most values are of that kind, so the sets are several times smaller.
+	raw_iv_global, ok_ig := memory.arena_allocate_bytes_uninitialized(arena, int(iv_count + 1) * 4, 4)
+	raw_global_iv, ok_gi := memory.arena_allocate_bytes_uninitialized(arena, int(iv_count + 1) * 4, 4)
+	if #unlikely(!ok_ig || !ok_gi) do return X64_Allocation{}, false
+	iv_global := ([^]u32)(raw_data(raw_iv_global))
+	global_iv := ([^]u32)(raw_data(raw_global_iv))
+	for i in u32(0) ..< iv_count do iv_global[i] = RA_NO_INTERVAL
+	global_count := u32(0)
+	if !single_acyclic {
+		for oi in u32(0) ..< order_count {
+			blk := block_order[oi]
+			list := &function.block_instructions[blk]
+			for k in u32(0) ..< list.count {
+				v := list.items[k]
+				op := function.ops[v]
+				if op == .Nop do continue
+				op_n := ir_visit_value_operands(function, v, &ops_buf)
+				for j in u32(0) ..< op_n {
+					x := ops_buf[j]
+					if u32(x) >= vcount do continue
+					idx := val_to_iv[x]
+					if idx == RA_NO_INTERVAL || iv_global[idx] != RA_NO_INTERVAL do continue
+					if op == .Phi || vblock[x] != blk {
+						iv_global[idx] = global_count
+						global_iv[global_count] = idx
+						global_count += 1
+					}
+				}
+			}
+		}
+	}
+	vwords := (global_count + 63) / 64
 	if vwords == 0 do vwords = 1
 	live_in: [^]u64
 	live_out: [^]u64
-	ops_buf: [IR_MAX_OPERANDS]Value_Id
 
 	if !single_acyclic {
 		raw_lin, ok6 := memory.arena_allocate_bytes(arena, int(u64(blocks) * u64(vwords)) * 8, 8)
@@ -762,8 +789,9 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 							arg := ir_operand(function, Value_Id(function.extra.items[plist + 1 + pi]))
 							if u32(arg) < vcount {
 								aidx := val_to_iv[arg]
-								if aidx != RA_NO_INTERVAL {
-									live_out[u64(pblk) * u64(vwords) + u64(aidx >> 6)] |= u64(1) << (aidx & 63)
+								if aidx != RA_NO_INTERVAL && iv_global[aidx] != RA_NO_INTERVAL {
+									gidx := iv_global[aidx]
+									live_out[u64(pblk) * u64(vwords) + u64(gidx >> 6)] |= u64(1) << (gidx & 63)
 								}
 							}
 						}
@@ -774,17 +802,19 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 						x := ops_buf[j]
 						if u32(x) >= vcount do continue
 						xidx := val_to_iv[x]
-						if xidx == RA_NO_INTERVAL do continue
-						w := u64(xidx >> 6)
-						bit := u64(1) << (xidx & 63)
+						if xidx == RA_NO_INTERVAL || iv_global[xidx] == RA_NO_INTERVAL do continue
+						gidx := iv_global[xidx]
+						w := u64(gidx >> 6)
+						bit := u64(1) << (gidx & 63)
 						if (blk_def[base + w] & bit) == 0 {
 							blk_use[base + w] |= bit
 						}
 					}
 				}
 				vidx := val_to_iv[v]
-				if vidx != RA_NO_INTERVAL {
-					blk_def[base + u64(vidx >> 6)] |= u64(1) << (vidx & 63)
+				if vidx != RA_NO_INTERVAL && iv_global[vidx] != RA_NO_INTERVAL {
+					gidx := iv_global[vidx]
+					blk_def[base + u64(gidx >> 6)] |= u64(1) << (gidx & 63)
 				}
 			}
 		}
@@ -875,22 +905,22 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 			for w in u32(0) ..< vwords {
 				bits_in := live_in[base + u64(w)]
 				for bits_in != 0 {
-					b := ra_ctz64(bits_in)
+					b := u32(intrinsics.count_trailing_zeros(bits_in))
 					bits_in &= bits_in - 1
-					idx := w * 64 + b
-					if idx < iv_count {
-						iv := &ivs[idx]
+					gidx := w * 64 + b
+					if gidx < global_count {
+						iv := &ivs[global_iv[gidx]]
 						if bs < iv.start do iv.start = bs
 						if bs + 1 > iv.end do iv.end = bs + 1
 					}
 				}
 				bits_out := live_out[base + u64(w)]
 				for bits_out != 0 {
-					b := ra_ctz64(bits_out)
+					b := u32(intrinsics.count_trailing_zeros(bits_out))
 					bits_out &= bits_out - 1
-					idx := w * 64 + b
-					if idx < iv_count {
-						iv := &ivs[idx]
+					gidx := w * 64 + b
+					if gidx < global_count {
+						iv := &ivs[global_iv[gidx]]
 						if be > iv.end do iv.end = be
 					}
 				}
@@ -976,7 +1006,8 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 				if iv.weight == 0 do iv.weight = 1
 			}
 		}
-		if tracked_loops > 0 {
+		// Only a value that lives across blocks can pass through a whole loop.
+		if tracked_loops > 0 && iv_global[i] != RA_NO_INTERVAL {
 			pt_mask := u64(0)
 			for li in u32(0) ..< tracked_loops {
 				ls := loop_start[li]
@@ -1083,7 +1114,7 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 		if iv.is_xmm {
 			m := active_xmm_mask
 			for m != 0 {
-				r := ra_ctz64(u64(m))
+				r := u32(intrinsics.count_trailing_zeros(u64(m)))
 				m &= m - 1
 				if ivs[active_xmm[r]].end <= iv.start {
 					active_xmm[r] = RA_NO_INTERVAL
@@ -1093,7 +1124,7 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 		} else {
 			m := active_gpr_mask
 			for m != 0 {
-				r := ra_ctz64(u64(m))
+				r := u32(intrinsics.count_trailing_zeros(u64(m)))
 				m &= m - 1
 				if ivs[active_gpr[r]].end <= iv.start {
 					active_gpr[r] = RA_NO_INTERVAL

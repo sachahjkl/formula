@@ -116,17 +116,22 @@ Lowerer :: struct {
 	local_addr_taken: [^]bool,
 	local_written:    [^]bool,
 	next_braun_local: u32,
+	// For each variable, the block (plus one) of its last definition that a read or a write found, and its index in
+	// the list of that block: the lowering reads and writes mostly in the current block, so most lookups skip the scan.
+	local_def_block:  [^]u32,
+	local_def_index:  [^]u32,
 	// Braun SSA state per block
 	block_defs:      [^]Var_Def_List,
 	block_sealed:    [^]bool,
 	block_incomplete:[^]Incomplete_Phi_List,
 	braun_capacity:  u32,
-	// Compact list of all Phi values created during lowering (avoids O(V) scans in trivial-phi removal)
-	phi_list:        Value_List,
-	// Marks each Phi that another Phi takes as an operand, so removing a trivial Phi scans `phi_list` only
-	// when some Phi can refer to it. Indexed by value; grows with the values.
-	phi_has_phi_user:          [^]bool,
-	phi_has_phi_user_capacity: u32,
+	// The Phis that take each Phi as an operand (Braun et al., "the users of a phi"), so the removal of a trivial
+	// Phi visits only its own users. `phi_user_first[v]` is the first node of the list of `v`, plus one; 0 is none.
+	phi_user_first:         [^]u32,
+	phi_user_capacity:      u32,
+	phi_user_nodes:         [^]Phi_User,
+	phi_user_count:         u32,
+	phi_user_node_capacity: u32,
 	// Control-flow loop / switch stack
 	loops:                  [LOWER_MAX_LOOPS]Loop_Target,
 	loop_depth:             u32,
@@ -150,6 +155,14 @@ Lowerer :: struct {
 }
 
 LOWER_MAX_SCOPED_SLOTS :: 64
+
+LOWER_SOURCE_BYTES_PER_VALUE :: u32(4)
+
+// One entry of the list of the Phis that use a Phi; `next` is the index of the next entry plus one.
+Phi_User :: struct {
+	user: Value_Id,
+	next: u32,
+}
 
 Lower_Scoped_Slot :: struct {
 	slot:        Value_Id,
@@ -499,9 +512,15 @@ lower_write_variable :: proc(lower: ^Lowerer, local_index: u32, block: Block_Id,
 	lower_braun_ensure(lower, block)
 	if lower.failed do return
 	defs := &lower.block_defs[block]
+	if lower.local_def_block[local_index] == u32(block) + 1 {
+		defs.items[lower.local_def_index[local_index]].value = value
+		return
+	}
 	for i in u32(0) ..< defs.count {
 		if defs.items[i].local_index == local_index {
 			defs.items[i].value = value
+			lower.local_def_block[local_index] = u32(block) + 1
+			lower.local_def_index[local_index] = i
 			return
 		}
 	}
@@ -520,6 +539,8 @@ lower_write_variable :: proc(lower: ^Lowerer, local_index: u32, block: Block_Id,
 		defs.capacity = new_cap
 	}
 	defs.items[defs.count] = Var_Def{local_index = local_index, value = value}
+	lower.local_def_block[local_index] = u32(block) + 1
+	lower.local_def_index[local_index] = defs.count
 	defs.count += 1
 }
 
@@ -532,27 +553,37 @@ lower_phi_new :: proc(lower: ^Lowerer, kind: Ir_Type, block: Block_Id) -> Value_
 		pos += 1
 	}
 	ir_insert_before(lower.function, block, pos, phi)
-	value_list_push(lower.arena, &lower.phi_list, phi)
 	return phi
 }
 
-// Records that a Phi takes `value` as an operand when `value` is a Phi. A missed record only keeps a trivial Phi,
-// which later folding removes; it never changes a result.
-lower_mark_phi_user :: proc(lower: ^Lowerer, value: Value_Id) #no_bounds_check {
+// Records that Phi `user` takes `value` as an operand when `value` is a Phi. A missed record only keeps a trivial
+// Phi, which later folding removes; it never changes a result.
+lower_mark_phi_user :: proc(lower: ^Lowerer, value: Value_Id, user: Value_Id) #no_bounds_check {
 	function := lower.function
 	if value == NO_VALUE || u32(value) >= function.value_count || function.ops[value] != .Phi do return
-	if u32(value) >= lower.phi_has_phi_user_capacity {
-		capacity := lower.phi_has_phi_user_capacity * 2
+	if u32(value) >= lower.phi_user_capacity {
+		capacity := lower.phi_user_capacity * 2
 		if capacity < function.value_capacity do capacity = function.value_capacity
 		if capacity <= u32(value) do capacity = u32(value) + 1
-		raw, ok := memory.arena_allocate_bytes(lower.arena, int(capacity), 1)
+		raw, ok := memory.arena_allocate_bytes(lower.arena, int(capacity) * 4, 4)
 		if !ok do return
-		grown := ([^]bool)(raw_data(raw))
-		for i in u32(0) ..< lower.phi_has_phi_user_capacity do grown[i] = lower.phi_has_phi_user[i]
-		lower.phi_has_phi_user = grown
-		lower.phi_has_phi_user_capacity = capacity
+		grown := ([^]u32)(raw_data(raw))
+		for i in u32(0) ..< lower.phi_user_capacity do grown[i] = lower.phi_user_first[i]
+		lower.phi_user_first = grown
+		lower.phi_user_capacity = capacity
 	}
-	lower.phi_has_phi_user[value] = true
+	if lower.phi_user_count >= lower.phi_user_node_capacity {
+		capacity := lower.phi_user_node_capacity * 2 if lower.phi_user_node_capacity > 0 else 64
+		raw, ok := memory.arena_allocate_bytes_uninitialized(lower.arena, int(capacity) * size_of(Phi_User), align_of(Phi_User))
+		if !ok do return
+		grown := ([^]Phi_User)(raw_data(raw))
+		for i in u32(0) ..< lower.phi_user_count do grown[i] = lower.phi_user_nodes[i]
+		lower.phi_user_nodes = grown
+		lower.phi_user_node_capacity = capacity
+	}
+	lower.phi_user_nodes[lower.phi_user_count] = Phi_User{user = user, next = lower.phi_user_first[value]}
+	lower.phi_user_count += 1
+	lower.phi_user_first[value] = lower.phi_user_count
 }
 
 lower_try_remove_trivial_phi :: proc(lower: ^Lowerer, phi: Value_Id) -> Value_Id #no_bounds_check {
@@ -571,11 +602,19 @@ lower_try_remove_trivial_phi :: proc(lower: ^Lowerer, phi: Value_Id) -> Value_Id
 		same = ir_constant_new(function, function.types[phi], 0)
 	}
 	ir_replace_with(function, phi, same)
-	if u32(phi) >= lower.phi_has_phi_user_capacity || !lower.phi_has_phi_user[phi] do return ir_resolve(function, same)
-	lower_mark_phi_user(lower, same)
-	// Recursively check only existing Phi instructions that referenced this phi.
-	for pi in u32(0) ..< lower.phi_list.count {
-		v := lower.phi_list.items[pi]
+	first := lower.phi_user_first[phi] if u32(phi) < lower.phi_user_capacity else 0
+	if first == 0 do return ir_resolve(function, same)
+	// The users of `phi` now use `same`; each of them can have become trivial. The recursion can grow the nodes,
+	// so each step reads them again by index.
+	node := first
+	for node != 0 {
+		lower_mark_phi_user(lower, same, lower.phi_user_nodes[node - 1].user)
+		node = lower.phi_user_nodes[node - 1].next
+	}
+	node = first
+	for node != 0 {
+		v := lower.phi_user_nodes[node - 1].user
+		node = lower.phi_user_nodes[node - 1].next
 		if function.ops[v] != .Phi || v == phi do continue
 		v_list := function.operand_c[v]
 		if v_list == u32(NO_VALUE) do continue
@@ -605,7 +644,7 @@ lower_add_phi_operands :: proc(lower: ^Lowerer, local_index: u32, phi: Value_Id)
 		pred := preds.items[i]
 		val := lower_read_variable(lower, local_index, pred)
 		function.extra.items[list_at + 1 + i] = u32(val)
-		lower_mark_phi_user(lower, val)
+		lower_mark_phi_user(lower, val, phi)
 	}
 	return lower_try_remove_trivial_phi(lower, phi)
 }
@@ -614,8 +653,13 @@ lower_read_variable :: proc(lower: ^Lowerer, local_index: u32, block: Block_Id) 
 	lower_braun_ensure(lower, block)
 	if lower.failed do return NO_VALUE
 	defs := &lower.block_defs[block]
+	if lower.local_def_block[local_index] == u32(block) + 1 {
+		return ir_resolve(lower.function, defs.items[lower.local_def_index[local_index]].value)
+	}
 	for i in u32(0) ..< defs.count {
 		if defs.items[i].local_index == local_index {
+			lower.local_def_block[local_index] = u32(block) + 1
+			lower.local_def_index[local_index] = i
 			return ir_resolve(lower.function, defs.items[i].value)
 		}
 	}
@@ -1049,6 +1093,8 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 	}
 
 	function = ir_function_init(arena, symbol_id, sym.type_id, sym.uses_context)
+	// One value for about 4 bytes of source is above what a body needs, so the value arrays grow once at most.
+	if sym.span_end > sym.span_start do ir_values_grow(&function, (sym.span_end - sym.span_start) / LOWER_SOURCE_BYTES_PER_VALUE)
 	loc_cap := int(sym.local_count)
 	if loc_cap < 1 do loc_cap = 1
 	types_cap := loc_cap * 2
@@ -1057,7 +1103,9 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 	raw_lhi, lok2 := memory.arena_allocate_bytes_uninitialized(arena, loc_cap * 4, 4)
 	raw_lslots, lok3 := memory.arena_allocate_bytes_uninitialized(arena, loc_cap * 4, 4)
 	raw_lflags, lok4 := memory.arena_allocate_bytes(arena, loc_cap * 4, 1)
-	if !lok1 || !lok2 || !lok3 || !lok4 do return lower_refuse()
+	raw_def_cache, lok5 := memory.arena_allocate_bytes(arena, types_cap * 8, 4)
+	if !lok1 || !lok2 || !lok3 || !lok4 || !lok5 do return lower_refuse()
+	def_cache := ([^]u32)(raw_data(raw_def_cache))
 	lflags := raw_data(raw_lflags)
 	lower := Lowerer{
 		arena            = arena,
@@ -1078,6 +1126,8 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 		local_addr_taken = ([^]bool)(&lflags[loc_cap * 2]),
 		local_written    = ([^]bool)(&lflags[loc_cap * 3]),
 		next_braun_local = sym.local_count,
+		local_def_block  = def_cache,
+		local_def_index  = def_cache[types_cap:],
 	}
 
 	// Pre-scan body to detect address-taken and written locals.

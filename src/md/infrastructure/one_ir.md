@@ -1,6 +1,6 @@
 # One IR: one lowering, every consumer reads the IR
 
-Status: **Decided by the owner on 2026-12-09. Step 1 (the measure) is implemented; step 2 is in progress.** This file gives the target architecture of the self-hosted compiler (`src/`), the gap with the code of today, and the plan that closes the gap. [compiler_architecture.md](compiler_architecture.md) already states the rule ("One pipeline and one IR", and "A second backend for debug" in "Refused forms"). The self-hosted compiler does not follow it yet.
+Status: **Decided by the owner on 2026-12-09. Step 1 (the measure) is implemented; steps 2 and 3 are in progress.** This file gives the target architecture of the self-hosted compiler (`src/`), the gap with the code of today, and the plan that closes the gap. [compiler_architecture.md](compiler_architecture.md) already states the rule ("One pipeline and one IR", and "A second backend for debug" in "Refused forms"). The self-hosted compiler does not follow it yet.
 
 ## Purpose
 
@@ -199,6 +199,29 @@ The base is c213697 (`build/base/build/b3`, a release build of that commit), the
 - **Debug is faster** because the compiler itself is a release build, and more of it is optimised.
 - **The 1,000,000-line corpus** compiles 3% faster in both modes (173 ms and 172 ms on 16 threads); it measures the front end, as it gives 16,896 bytes of code.
 - **`formula measure --trace`** shows that one procedure on the AST backend, `check_expr`, takes 237 ms of the 341 ms of release code generation of the compiler on 16 threads: it bounds that phase.
+
+### Step 3, first round: debug through the IR
+
+- **`ssa_emit_procedure` runs in both modes.** Release runs `optimize_release`; debug selects the IR as lowered. A procedure that the lowering refuses still takes the AST backend, in debug as in release, until step 2 closes its cause.
+- **The checks that only the debug AST backend made come from the lowering** when `release_mode` is false (`lower_debug_check`): overlapping `#no_alias` slice parameters on entry (`lower_no_alias_checks`), and a relative pointer offset or a relative slice length that does not fit its width.
+- **Large locals share frame places** in both modes ([ir_stack_slots.md](ir_stack_slots.md)). The release path had lost it: `tests/dce_stack_rodata.fm` builds its library in debug, so only debug through the IR showed it.
+- **`#caller_location`, `#location()` and the address of an aggregate that no variable holds** (`ir_op_info(op).flags`) lower now; so do `slice == nil`, `any == nil` and `closure == nil`. The refusal procedures of the lowering (`lower_fail`, `lower_reject`) take `#caller_location`, so before this change each procedure that called them took the AST backend: the hot procedures of the lowering were the slowest code of the compiler.
+- **One table of lines for each file**: `cg_init_line_tables` stores its tables in `Program.files[i].line_offsets` before the workers start, so the lowering reads a line and a column with no write (`checker.file_location_of`).
+- **`formula measure` splits the generation**: `generate.lower`, `generate.optimize`, `generate.allocate`, `generate.select` and `generate.ast`, summed over the procedures; `--trace` shows the same phases under each procedure. `perf` cannot record call graphs on the measure machine (`perf_event_paranoid = 3`), so these are the call tree of the generation.
+
+The round found four faults, each with a fix:
+
+- `_ = aggregate` lowered to a `Load` of type `Void`. Release removed it as dead; debug emitted it and crashed in `set_fail_timeout`. `lower_expr_discard` gives an aggregate a slot, and `lower_load` refuses a `Void` load.
+- `fm2` typed `mp[lo:]` as a slice, as if it had a length: a field of a compound literal written with it took 16 bytes. `stage1` never ran the IR path before this step, because it builds `stage2` in debug; from this step on, a fault of `fm2` in the code of `src/ir` shows there first.
+- The release IR gave each large local its own place (above).
+- `selfhost_test` required the release compiler to be smaller than the debug one. Debug through the IR gives 6.23 MB instead of 8.47 MB, and release inlines and unrolls to 6.71 MB; the size is no check now ([selfhost.md](selfhost.md)).
+
+Speed of the lowering and of the allocation, each measured with `perf stat -e instructions:u` on a debug build of the compiler on one thread:
+
+- **The users of each Phi** (Braun et al.): removing a trivial Phi visited every Phi of the procedure; it now visits its own users.
+- **The value arrays take their size from the source of the procedure** (one value for 4 bytes), so they grow once at most.
+- **The liveness sets hold only the values that live across blocks.** The sets of the dataflow had one bit for each value, so their size was blocks × values: hundreds of megabytes for `check_expr`, which then failed to allocate and took the AST backend. A value used only in its own block takes its interval from its definition and its uses.
+- **`count_trailing_zeros`** replaces a procedure of six tests in the walks of the sets.
 
 ## The call tree
 
