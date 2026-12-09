@@ -37,7 +37,6 @@ Flags can appear before or after the subcommand:
 |---|---|
 | `--release`, `-O2` | Enable release optimizations (inlining, SROA, GVN, LICM, SSE2/SLP vectorization, tail-call elimination, register allocation). |
 | `--no-simd` | Disable implicit SIMD and XMM instructions (required for OS kernels). |
-| `--no-fallback` | With `--release`, fail and name each procedure that the optimising path refuses. |
 | `--target linux\|windows\|modus` | Select the target OS (`--target=...` also accepted). |
 | `-o <path>`, `--out <path>` | Set the output executable path or the build output directory (`--out=...` also accepted). |
 | `--collection name=folder` | Bind `#import "name:path"` to `folder` (`--collection=...` also accepted). Repeat for multiple collections. |

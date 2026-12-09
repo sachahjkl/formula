@@ -1,40 +1,35 @@
 # One IR: one lowering, every consumer reads the IR
 
-Status: **Decided by the owner on 2026-12-09. Step 1 (the measure) is implemented; steps 2 and 3 are in progress.** This file gives the target architecture of the self-hosted compiler (`src/`), the gap with the code of today, and the plan that closes the gap. [compiler_architecture.md](compiler_architecture.md) already states the rule ("One pipeline and one IR", and "A second backend for debug" in "Refused forms"). The self-hosted compiler does not follow it yet.
+Status: **Decided by the owner on 2026-12-09. Steps 1 to 4 are implemented: each procedure goes through the IR in debug and release, and the AST backend of x86-64 is gone. Steps 5 (`#run`) and 6 (WASM) remain.** This file gives the target architecture of the self-hosted compiler (`src/`), the gap with the code of today, and the plan that closes the gap. [compiler_architecture.md](compiler_architecture.md) states the rule ("One pipeline and one IR", and "A second backend for debug" in "Refused forms"). The x86-64 code generator follows it since step 4; `#run` and WASM still read the AST.
 
 ## Purpose
 
 - **One place gives the semantics of the language**: the lowering from the typed AST to the SSA IR. Each construct of the language (`switch` with patterns, the ternary, `defer`, `using`, `or_return`, closures) is written once, there.
 - **Debug, release, `#run` and each target read the same IR.** A difference between two of them comes from a pass or from an instruction selector, never from a second reading of the source.
-- **A new construct costs one change**, in the lowering. Today the ternary `Expr_Ternary` appears at 35 places in 17 files.
+- **A new construct costs one change**, in the lowering. Before step 4 the ternary `Expr_Ternary` appeared at 35 places in 17 files; after it, at 21 places in 13 files, the checker, the lowering, reachability and WASM among them.
 
 ## The gap today
 
 | Path | Implementation today | Size (lines) |
 |---|---|---|
-| Debug x64 | Only the AST backend: `codegen/ast_expr.fm`, `ast_stmt.fm`, `ast_call.fm`, `ast_proc.fm` | ~15,200 |
-| AST passes | `codegen/optimize.fm`, `sroa.fm`, `regalloc.fm`, `float_opt.fm`, `simd_opt.fm`: folding, SROA, register allocation and SSE paths on the AST | ~8,600 |
-| Release x64 | The IR (`ir/lower*.fm`, the passes, `ir/x64_ra.fm`, `codegen/ssa_emit.fm`), with a **silent fallback to the AST backend for each procedure** (`codegen/ast_proc.fm:163` and `:488`) | ~17,000 |
+| Debug and release x64 | The IR (`ir/lower*.fm`, the passes, `ir/x64_ra.fm`, `codegen/ssa_emit.fm`) | ~26,600 |
 | `#run` | A tree-walking interpreter of the AST (`checker/comptime.fm`) | ~8,200 |
-| WASM | A second AST backend (`codegen/wasm_call.fm`, `wasm_emit.fm`, `wasm_expr.fm`, `wasm_stmt.fm`) | ~7,100 |
+| WASM | A second AST backend (`codegen/wasm_call.fm`, `wasm_emit.fm`, `wasm_expr.fm`, `wasm_stmt.fm`) | ~8,400 |
 
-The release fallback happens when:
-
-- `ir.lower_procedure` fails: 131 `failed = true` points in `ir/lower.fm`, `ir/lower_expr.fm` and `ir/lower_stmt.fm`;
-- `ir.x64_allocate` fails.
-
-The check of the calling convention and `--no-simd` sent procedures there too, until the round "Step 2, conventions, the startup and `--no-simd`".
+Until step 4, x64 had a third reading: the AST backend (`codegen/ast_expr.fm`, `ast_stmt.fm`, `ast_call.fm`, `ast_proc.fm`, ~15,200 lines) and its passes on the AST (`codegen/optimize.fm`, `sroa.fm`, `regalloc.fm`, `float_opt.fm`, `simd_opt.fm`, ~8,600 lines). It was the only debug path before step 3, and a **silent fallback for each procedure** in both modes until step 4: a procedure took it when `ir.lower_procedure` or `ir.x64_allocate` refused it, and until the round "Step 2, conventions, the startup and `--no-simd`" when the check of the calling convention or `--no-simd` refused it.
 
 ### The measure
 
-`formula --release --no-fallback build` (and `test`) prints one line for each procedure that takes the AST backend, then the total, and fails. A line names the procedure, the source line that the lowering refused, and the line of the compiler that refused it:
+Until step 4, `formula --release --no-fallback build` (and `test`) printed one line for each procedure that took the AST backend, then the total, and failed. A line named the procedure, the source line that the lowering refused, and the line of the compiler that refused it:
 
 ```
 error: procedure `make_temp_bin_path` takes the AST backend at src/driver/build.fm:264:35 `_, _ = strings.builder_write_i64(&b, pid)`, refused at src/ir/lower_expr.fm:2321
 error: 387 of 2423 procedures take the AST backend
 ```
 
-- **The refusal place comes from `#caller_location`.** `lower_reject`, `lower_fail` and `lower_refuse` (`ir/lower.fm`) and `ssa_refuse` (`codegen/ssa_emit.fm`) take it as a default parameter, so each of the refusal points names itself with no table of causes to keep. The place is for the report only: each refusal sets `Lower_Failure.refused`, and the path of a procedure and the count of `--no-fallback` read that flag. A compiler that gives no place to `#caller_location` (the seed `fm2` before its fix) then gives a poorer report, never an empty procedure taken for a success.
+Since step 4 the same line is the internal error of each refusal, with no flag ("Step 4: one code generator").
+
+- **The refusal place comes from `#caller_location`.** `lower_reject`, `lower_fail` and `lower_refuse` (`ir/lower.fm`) and `ssa_refuse` (`codegen/ssa_emit.fm`) take it as a default parameter, so each of the refusal points names itself with no table of causes to keep. The place is for the report only: each refusal sets `Lower_Failure.refused`, and the report reads that flag. A compiler that gives no place to `#caller_location` (the seed `fm2` before its fix) then gives a poorer report, never an empty procedure taken for a success.
 - **The source line comes from `Lowerer.current_node`**, which `lower_stmt`, `lower_expr_scalar`, `lower_expr_into` and `lower_address` set at entry. Most refusals are in a catch-all `case:`, so the line of the compiler alone does not name the construct.
 - **The first refusal wins.** A later one is a consequence of it.
 - **The report runs on the main thread, in ascending symbol order**, so it is the same for each thread count.
@@ -62,7 +57,7 @@ The largest causes in the tests at c213697, by refusal place:
 | 204 | `lower_expr.fm` direct call | argument count differs from the parameter count: default parameters and `#caller_location` |
 | 129 | `lower_stmt.fm` `#secure` assignment | `#secure` stores (`std:crypto`) |
 
-The language has four readings of its semantics: AST x64, IR x64, AST interpreter and AST WASM. The differential fuzzer (`debug == release == #run`, [fuzzing.md](fuzzing.md)) finds a divergence after the fact. It does not prevent one.
+Until step 4 the language had four readings of its semantics: AST x64, IR x64, AST interpreter and AST WASM. It has three now: IR x64, the AST interpreter and AST WASM. The differential fuzzer (`debug == release == #run`, [fuzzing.md](fuzzing.md)) finds a divergence after the fact. It does not prevent one.
 
 ## The target
 
@@ -319,6 +314,61 @@ The measure on 2026-12-09, procedures on the AST backend with `--no-fallback`, i
 
 The live `--impure` run of `examples/visualiser` stops with `SIGILL` before and after this round; its workspace callbacks wait for the hooks of a native `#run` (`tools/formulatool`, `visualiser_test`, checks it with `check` only).
 
+### Step 4: one code generator
+
+- **`emit_procedure` (`codegen/parallel.fm`) is the one seam.** An `#asm` procedure goes to `asm.fm`; every other procedure, closure thunks with them, goes to `ssa_emit_procedure`. A refusal leaves no code and records its `Lower_Failure` in `Codegen.refusal`; a worker keeps it with its task, and the merge reports it on the main thread in symbol order (`procedure_refusal_report`), so the report is the same for each thread count. Then the build fails. The form is the one of the other internal errors of the compiler (`driver_assertion_failed`), the line of the compiler first; here, the first gap below before its fix:
+
+```
+formula internal error (src/ir/lower_expr.fm:2634): procedure `main` cannot be compiled at long_fill.fm:4:15 Expr_Int `a: [100]u8 = 7`
+```
+
+- **The node and its file go together.** `Lowerer.current_file` is set with `current_node`: a default argument, an `#expand` body or an `#insert` lowers in another file and returns, and the first report took the node of one file in another, then indexed past its end.
+- **Deleted**: `codegen/ast_proc.fm`, `ast_call.fm`, `ast_stmt.fm`, `ast_expr.fm`, `optimize.fm`, `sroa.fm`, `regalloc.fm`, `float_opt.fm` and `simd_opt.fm` (23,793 lines). Then each procedure, type, constant and field that only they used, found by the references of each declaration until none was left: 127 declarations and 48 of the 98 fields of `Codegen` (the statement walk, the register allocation, the GVN, LICM, inlining and folding of the AST), the peephole and the branch tracker of `Byte_Buffer` (13 of its 18 fields), which the selector of the IR turned off, the cache of float constants, the stack-slot colouring of the AST (`color_proc_stack_slots`), and the helpers of `state.fm`, `encoder.fm`, `x64_opcodes.fm`, `abi.fm` and `workspace_img.fm`. The checker no longer lays out a frame for that backend (`Symbol_Info.frame_size`, `Local_Info.stack_offset`, the local `__ctx_slot` of each `push_context`), and `formula ir` no longer prints it.
+- **Moved**: the reachability walk to `codegen/reachability.fm`; the writer of executables (`compile_to_elf`, `compile_to_pe`, `compile_executable`) to `codegen/executable.fm`; the bounds stubs and `emit_store_eightbyte_from_gpr` to `codegen/ssa_emit.fm`, their one user; `REG_NONE` to `encoder.fm`; the `pshufd` mask to `x64_opcodes.fm`.
+- **Removed**: `--no-fallback`, `Program.no_fallback`, the counts of procedures on each path, and the `ast` phase and trace category of `formula measure`.
+- **The IR path writes the same bytes.** The compiler before this step and the new one compile the sources of the old compiler to the same bytes, in debug and in release. The peephole was on only outside the selector (the helper that compares strings, the frame of an `#asm` procedure, the export thunks of Modus), and changed no byte on that input.
+
+The measure of steps 1 and 2 saw only the procedures of the tests, of the compiler and of the examples. The AST backend also took constructs that none of them holds, with no report; after the deletion each was an internal error. A wider scan found them: `formula code` (each procedure, reachable or not) over each module of `library/`, each file of `tests/compiler` and `benchmarks/`, the battery of `selfhost_test` and the benchmark programs, in both modes. Each now lowers, with a test:
+
+- **An array from one scalar past 64 elements, an enumerated array, nested arrays** (`a: [100]u8 = 7`): a loop past 64 leaves (`lower_fill_loop`); a scalar fills each leaf of nested arrays, as the checker types it. The AST backend wrote only some of the elements of nested arrays (`tests/array_fill_scalar.fm`).
+- **A call of a `base:compiler` procedure on one side of `&&`, `||` or a ternary** (`len(bytes) > 0 && compiler.output_write(...)` in `std:binary/elf` and `std:binary/pe`): the call is a trap, so the join has one predecessor and takes the value of the path that reaches it (`tests/compiler_procedures_trap.fm`).
+- **A 128-bit integer to a float** (`f64(x)`, `cast(f32)x`): the steps of the old code, so each value keeps its bits (`lower_i128_to_float`, `tests/int128_to_float.fm`).
+- **`#insert` as an expression**: it lowers in the file of its generated text (`lower_inserted_expression`, `tests/insert_expression.fm`).
+- **`*=` on a vector with no packed product** (8-bit or 64-bit lanes, 32-bit lanes without AVX2): each lane through a slot, as the binary `*` (`lower_vector_lanes_combine`, `tests/vector_compound_lanes.fm`).
+- **The address of a value that no variable holds**: an index or a slice of a string constant, local, global or of another module (`DIGITS[i]`), of a slice expression or of a string literal, gets a slot (`lower_value_slot`); a multi-pointer to `#soa` arrays slices as any multi-pointer (`tests/constant_places.fm`, `benchmarks/aosoa_particles`).
+
+After them the scan gives no internal error, and the benchmarks and the battery give the output of the old compiler. A construct that no scanned file holds can still be an internal error: it names itself, where the old backend took it in silence.
+
+**Left open**: the exit of the plan. `src/codegen` still reads `Ast` node kinds outside `asm.fm`: the reachability walk (`reachability.fm`), the static data of globals for `--emit-obj` and workspaces (`write_const_expr_into` in `state.fm`), the weight of a procedure for the schedule (`estimate_proc_work`), `rtti.fm`, and WASM. The lowering knows the calls and the addresses that a procedure takes, so reachability can come from the IR; that is a step of its own.
+
+### Measures of step 4 (2026-12-09)
+
+The base is ad615b5, the commit before this step: `build/base_rel`, its release compiler, and the fixed point of the same sources built by itself. The new compiler is the fixed point of this step. The machine is the Xeon E-2388G of [speed_budget.md](speed_budget.md); other jobs ran on it, so two runs of one build differ by up to 7%.
+
+- **Code.** The sources of the compiler lose 24,641 lines (113,934 to 89,293), and `src/codegen` half of its lines (48,811 to 24,076). The compiler loses 17% of its bytes: 6,104,912 to 5,032,928 in debug, 6,858,576 to 5,676,000 in release.
+- **Compile time** of `src/driver`, each compiler on its own sources, the least wall time of 9 runs:
+
+| Mode | Threads | Base | New | Change |
+|---|---|---|---|---|
+| debug | 1 | 479 ms | 391 ms | −18% |
+| debug | 16 | 145 ms | 120 ms | −17% |
+| release | 1 | 1,901 ms | 1,543 ms | −19% |
+| release | 16 | 368 ms | 318 ms | −14% |
+
+- **The gain is the smaller input.** On the same sources the two compilers take the same time, within the noise (−7% to +3% between runs; `formula measure` 417 ms and 415 ms): they run the same IR path.
+- **`formula measure src/driver`**, debug, one thread, the least total of 7 runs. One thread compiles the compiler at 387,000 lines per second, above the floor of 300,000:
+
+| Phase | Base | New | Change |
+|---|---|---|---|
+| Lines | 185,149 | 160,501 | −13% |
+| Load | 63.1 ms | 52.9 ms | −16% |
+| Check | 97.6 ms | 80.1 ms | −18% |
+| Generate | 344.2 ms | 281.6 ms | −18% |
+| `generate.lower` | 139.5 ms | 113.4 ms | −19% |
+| `generate.allocate` | 115.6 ms | 95.7 ms | −17% |
+| `generate.select` | 61.8 ms | 49.8 ms | −19% |
+| Total | 505.1 ms | 414.8 ms | −18% |
+
 ## The call tree
 
 The work changes what is behind two seams. Each step of the plan changes one seam, so a fault is under one node of this tree.
@@ -326,12 +376,12 @@ The work changes what is behind two seams. Each step of the plan changes one sea
 ```
 emit_all_procedures (codegen/parallel.fm)            workers, merge in symbol order
 ├─ emit_procedures_serial                            one thread, symbol order
-└─ emit_procedure ─▶ procedure_compile_ir            ★ seam 1: a procedure to machine code
+└─ emit_procedure ─▶ ssa_emit_procedure              ★ seam 1: a procedure to machine code
    ├─ ir.lower_procedure ─▶ (Ir_Function, Lower_Failure)
    ├─ [release] ir.optimize_release
    ├─ ir.x64_allocate                                the same allocator in both modes
    └─ ssa_emit_*: prologue, blocks, calls, traps, epilogue for each ABI
-   refused ─▶ the AST backend (today); an internal error (from step 2)
+   refused ─▶ an internal error, reported in symbol order (procedure_refusal_report)
 
 checker: #run and a constant with a call ─▶ program.evaluate   ★ seam 2 (step 5)
 ├─ const_eval: literals and operators, in the checker
@@ -366,22 +416,22 @@ compile_to_wasm ─▶ wasm_compile_function             (step 6)
 - **A polymorphic instance is a symbol with its own tree**, so it lowers on any worker as any procedure ([compiler_architecture.md](compiler_architecture.md), "The job system"). The interpreter can lower it on demand by the same rule.
 - **Determinism.** The lowering of a procedure depends only on its symbol and the `Program`. A lowering on demand for `#run` and a lowering for the code give the same `Ir_Function`. A test compares the two.
 - **The bootstrap chain.** `stage1` from `bootstrap/seed/` compiles `src/` in debug mode. After this change, that build goes through the IR. The fixed points `stage2 == stage3` and `stage3_release == stage4_release` must hold at each step of the plan.
-- **The speed of debug.** The AST backend writes code in one walk. Lowering then selection is two walks. The debug floor stays 300,000 lines per second, with the goal of 1,000,000 ([speed_budget.md](speed_budget.md)). The measure decides before the AST backend is removed (step 3).
+- **The speed of debug.** The AST backend wrote code in one walk. Lowering then selection is two walks. The debug floor stays 300,000 lines per second, with the goal of 1,000,000 ([speed_budget.md](speed_budget.md)). The measure decides before the AST backend is removed (step 3).
 
 ## Plan
 
 Each step leaves a compiler that works and passes `./build/formulatool test`.
 
-1. **Measure.** Done: `--no-fallback` ("The measure"). The counts for `src/driver` and the tests are in this file.
-2. **No fallback in release.** Close each cause of step 1, the largest first. Then the release build fails on a fallback. *Exit:* `ast_proc_count == 0` in release for the corpus, the compiler and each `tests/*.fm`.
-3. **Debug through the IR.** The debug mode lowers each procedure and runs no pass. *Exit:* `formulatool measure` shows the debug build of the corpus at or above the floor of [speed_budget.md](speed_budget.md), and the fixed points hold.
-4. **Remove the AST x64 backend** and the AST passes: `ast_*.fm`, `optimize.fm`, `sroa.fm`, `regalloc.fm`, and the AST parts of `float_opt.fm` and `simd_opt.fm`. *Exit:* no file of `src/codegen` reads an `Ast` node kind, except `asm.fm` for the body of an `#asm` procedure.
+1. **Measure.** Done: `--no-fallback` ("The measure"), removed in step 4. The counts for `src/driver` and the tests are in this file.
+2. **No fallback in release.** Close each cause of step 1, the largest first. Then the release build fails on a fallback. *Exit:* `ast_proc_count == 0` in release for the corpus, the compiler and each `tests/*.fm`. Done ("Step 2, the last refusals").
+3. **Debug through the IR.** The debug mode lowers each procedure and runs no pass. *Exit:* `formulatool measure` shows the debug build of the corpus at or above the floor of [speed_budget.md](speed_budget.md), and the fixed points hold. Done ("Step 3, first round: debug through the IR").
+4. **Remove the AST x64 backend** and the AST passes: `ast_*.fm`, `optimize.fm`, `sroa.fm`, `regalloc.fm`, and the AST parts of `float_opt.fm` and `simd_opt.fm`. *Exit:* no file of `src/codegen` reads an `Ast` node kind, except `asm.fm` for the body of an `#asm` procedure. Done ("Step 4: one code generator"), except the exit: the reachability walk, the static data of globals and the weight of a procedure for the schedule still read the AST in `src/codegen`, besides WASM.
 5. **`#run` on the IR.** Write the IR interpreter, then remove `checker/comptime.fm`. *Exit:* the fuzzer (`formulatool fuzz`) and the `#run` tests pass, and `debug == release == #run` holds on the same IR.
 6. **WASM from the IR.** Write the stackifier and the WASM selector, then remove the AST WASM backend. *Exit:* the WASM tests pass, and no file of `src/codegen` reads an `Ast` node kind.
 
 ## The test that breaks this design
 
-A check in `formulatool test` fails if any procedure of any test, of the corpus or of the compiler is compiled by a path other than lowering, then passes, then selection. From step 2, it covers release. From step 3, it covers debug. A second check fails if a file outside `src/checker` and `src/ir/lower*.fm` reads an `Ast` node kind.
+Since step 4 the compiler is the first check: it has no path other than lowering, then passes, then selection, and a refusal is an internal error, so `formulatool test` fails when any procedure of any test, of the corpus or of the compiler takes no IR path. A second check fails if a file outside `src/checker` and `src/ir/lower*.fm` reads an `Ast` node kind; it waits for steps 5 and 6 and for the walks of `src/codegen` that step 4 left ("Step 4: one code generator").
 
 ## Refused forms
 

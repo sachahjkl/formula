@@ -1281,6 +1281,35 @@ ssa_store_call_result :: proc(em: ^Ssa_Emitter, v: ir.Value_Id, abi: ^Abi_Descri
 	ssa_store_gpr(em, v, result_register)
 }
 
+// Stores 1..8 low bytes of `source_gpr` into `[base + disp]` without writing past `byte_count`.
+emit_store_eightbyte_from_gpr :: proc(cg: ^Codegen, base: u8, disp: i32, source_gpr: u8, scratch_gpr: u8, byte_count: u32) {
+	if byte_count == 0 do return
+	if byte_count == 1 || byte_count == 2 || byte_count == 4 || byte_count == 8 {
+		emit_store_mem(&cg.code, base, disp, source_gpr, byte_count)
+		return
+	}
+	if source_gpr != scratch_gpr {
+		emit_mov_rr(&cg.code, scratch_gpr, source_gpr)
+	}
+	remaining := byte_count
+	offset := disp
+	if remaining >= 4 {
+		emit_store_mem(&cg.code, base, offset, scratch_gpr, 4)
+		emit_shift_imm8(&cg.code, X64_SHIFT_SHR, scratch_gpr, 32)
+		offset += 4
+		remaining -= 4
+	}
+	if remaining >= 2 {
+		emit_store_mem(&cg.code, base, offset, scratch_gpr, 2)
+		emit_shift_imm8(&cg.code, X64_SHIFT_SHR, scratch_gpr, 16)
+		offset += 2
+		remaining -= 2
+	}
+	if remaining >= 1 {
+		emit_store_mem(&cg.code, base, offset, scratch_gpr, 1)
+	}
+}
+
 // Writes an aggregate result from the return registers of the callee to its buffer, whose address the call saved at
 // `[rsp + buffer_offset]`. The pointer and the scratch register are registers that the call destroys anyway.
 ssa_store_aggregate_result :: proc(em: ^Ssa_Emitter, abi: ^Abi_Descriptor, info: Sysv_Aggregate_Info, buffer_offset: i32, clobbered: u32) #no_bounds_check {
@@ -3122,7 +3151,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 			emit_sse2_packed_rr(&cg.code, X64_SSE_UNPCKLPD, dst_x, dst_x) // unpcklpd dst, dst
 		} else if lane == .Float_32 {
 			ssa_materialize_xmm(em, a, dst_x)
-			emit_pshufd(&cg.code, dst_x, dst_x, PSHUFD_BROADCAST_LANE0)
+			emit_pshufd(&cg.code, dst_x, dst_x, X64_PSHUFD_BROADCAST_LANE0)
 		} else if lane == .Integer_64 {
 			ra := ssa_use_gpr(em, a, REG_RAX)
 			emit_movq_xmm_gpr(&cg.code, dst_x, ra)
@@ -3130,7 +3159,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		} else {
 			ra := ssa_replicate_lane_gpr(em, ssa_use_gpr(em, a, REG_RAX), lane)
 			emit_movd_xmm_gpr(&cg.code, dst_x, ra)
-			emit_pshufd(&cg.code, dst_x, dst_x, PSHUFD_BROADCAST_LANE0)
+			emit_pshufd(&cg.code, dst_x, dst_x, X64_PSHUFD_BROADCAST_LANE0)
 		}
 		ssa_store_xmm(em, v, dst_x)
 
@@ -3537,7 +3566,115 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 }
 
 // ============================================================================
-// Procedure-Level SSA Entry Point (called by `emit_procedure` in `codegen.fm`)
+// Bounds checks
+// ============================================================================
+
+// A failed bounds check of the procedure: the stub that reports it goes after the epilogue, so a hot loop keeps only
+// `cmp; jae`.
+Cold_Bounds_Stub :: struct {
+	jump_patch_offset: u32,
+	file_index:        checker.File_Id,
+	procedure_symbol:  u32, // the procedure that the source names: not the emitted one after inlining
+	token:             u32,
+	index_register:    u8,
+	length_register:   u8,
+	is_slice:          bool,
+}
+
+cg_push_bounds_stub :: proc(cg: ^Codegen, stub: Cold_Bounds_Stub) {
+	c := int(cg.bounds_stub_count)
+	if c >= len(cg.bounds_stubs) {
+		new_cap := 64 if len(cg.bounds_stubs) == 0 else len(cg.bounds_stubs) * 2
+		raw, ok := memory.arena_allocate_bytes_uninitialized(cg.arena, new_cap * size_of(Cold_Bounds_Stub), align_of(Cold_Bounds_Stub))
+		if !ok {
+			cg.failed = true
+			return
+		}
+		next := ([^]Cold_Bounds_Stub)(raw_data(raw))[:new_cap]
+		for i in 0 ..< c {
+			next[i] = cg.bounds_stubs[i]
+		}
+		cg.bounds_stubs = next
+	}
+	cg.bounds_stubs[c] = stub
+	cg.bounds_stub_count += 1
+}
+
+emit_bounds_failure_body :: proc(cg: ^Codegen, stub: Cold_Bounds_Stub, callee_abi: ^Abi_Descriptor) {
+	// Align rsp to 16 bytes (the trap path never returns), and save the index and the limit before
+	// emit_source_place_of clobbers the scratch registers.
+	emit_u8(&cg.code, X64_REX_W)
+	emit_u8(&cg.code, X64_OP_ALU_IMM8)
+	emit_u8(&cg.code, X64_MODRM_REG | (X64_ALU_EXT_AND << 3) | REG_RSP)
+	emit_u8(&cg.code, u8(0x100 - X64_STACK_ALIGN)) // and rsp, -16
+	emit_sub_ri32(&cg.code, REG_RSP, 96)
+	emit_store_mem(&cg.code, REG_RSP, 0, stub.index_register, 8)
+	emit_store_mem(&cg.code, REG_RSP, 8, stub.length_register, 8)
+	emit_lea_mem(&cg.code, REG_RDI, REG_RSP, 48)
+	emit_source_place_of(cg, stub.file_index, stub.token, REG_RDI, stub.procedure_symbol)
+	if callee_abi.integer_argument_count >= 4 {
+		arg0 := abi_integer_argument_register(callee_abi, 0)
+		arg1 := abi_integer_argument_register(callee_abi, 1)
+		arg2 := abi_integer_argument_register(callee_abi, 2)
+		arg3 := abi_integer_argument_register(callee_abi, 3)
+		emit_load_mem(&cg.code, arg0, REG_RSP, 0, 8, false)
+		emit_load_mem(&cg.code, arg1, REG_RSP, 8, 8, false)
+		emit_mov_ri64(&cg.code, arg2, 1 if stub.is_slice else 0)
+		emit_lea_mem(&cg.code, arg3, REG_RSP, 48)
+	} else {
+		emit_mov_ri64(&cg.code, REG_RAX, 1 if stub.is_slice else 0)
+		emit_store_mem(&cg.code, REG_RSP, 16, REG_RAX, 8)
+		emit_lea_mem(&cg.code, REG_RAX, REG_RSP, 48)
+		emit_store_mem(&cg.code, REG_RSP, 24, REG_RAX, 8)
+	}
+	at := emit_call_rel32(&cg.code)
+	add_patch(cg, .Call_Rel32, at, cg.program.bounds_failed_symbol)
+	emit_ud2(&cg.code)
+}
+
+// Writes the stubs of the failed bounds checks after the epilogue of the procedure. A procedure of another convention
+// than Formula cannot call the handler, so all its checks share one `ud2`.
+flush_bounds_stubs :: proc(cg: ^Codegen) {
+	count := cg.bounds_stub_count
+	if count == 0 do return
+	p := cg.program
+	procedure_type := p.types[p.symbols[cg.proc_symbol].type_id]
+	if procedure_type.calling_convention != .Formula || p.bounds_failed_symbol == 0 {
+		trap_offset := cg.code.length
+		emit_ud2(&cg.code)
+		for i in u32(0) ..< count {
+			patch_rel32(&cg.code, cg.bounds_stubs[i].jump_patch_offset, trap_offset)
+		}
+		cg.bounds_stub_count = 0
+		return
+	}
+	callee_abi := abi_descriptor_for(.Formula, cg.target)
+	for i in u32(0) ..< count {
+		stub := cg.bounds_stubs[i]
+		patch_rel32(&cg.code, stub.jump_patch_offset, cg.code.length)
+		emit_bounds_failure_body(cg, stub, &callee_abi)
+	}
+	cg.bounds_stub_count = 0
+}
+
+// A bounds check whose failure reports `token` of `file_index` in the procedure `procedure_symbol`: an inlined check
+// keeps the place of its source.
+emit_bounds_check_at :: proc(cg: ^Codegen, file_index: checker.File_Id, procedure_symbol: u32, token: u32, index_register: u8, length_register: u8, is_slice: bool) {
+	emit_alu_rr(&cg.code, X64_ALU_CMP, index_register, length_register)
+	jump := emit_jcc(&cg.code, CC_AE)
+	cg_push_bounds_stub(cg, Cold_Bounds_Stub{
+		jump_patch_offset = jump,
+		file_index        = file_index,
+		procedure_symbol  = procedure_symbol,
+		token             = token,
+		index_register    = index_register,
+		length_register   = length_register,
+		is_slice          = is_slice,
+	})
+}
+
+// ============================================================================
+// Procedure-Level Entry Point (called by `emit_procedure` in `parallel.fm`)
 // ============================================================================
 
 // The registers that the selection of an intrinsic writes: its fixed registers and the temporaries of its moves.
@@ -3607,10 +3744,10 @@ ssa_startup_plan :: proc(cg: ^Codegen) -> (startup: ir.Lower_Startup, ok: bool) 
 	return startup, true
 }
 
-// Records why a procedure leaves the IR path, for the report of `--no-fallback`.
+// Records why the selection refuses a procedure, for its internal error (`procedure_refusal_report`).
 @(cold)
 ssa_refuse :: proc(cg: ^Codegen, place := #caller_location) -> bool {
-	cg.fallback = ir.Lower_Failure{refused = true, place = place, node = parser.NO_NODE}
+	cg.refusal = ir.Lower_Failure{refused = true, place = place, node = parser.NO_NODE}
 	return false
 }
 
@@ -3651,7 +3788,7 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 		phase_start = now
 	}
 	if lower_failure.refused {
-		cg.fallback = lower_failure
+		cg.refusal = lower_failure
 		return false
 	}
 
@@ -3836,12 +3973,7 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 		static_slot_base              = static_slot_base,
 	}
 
-	// Emit Prologue (disable legacy AST branch-tracker during SSA emission). A naked procedure has none.
-	saved_track_branches := cg.code.track_branches
-	saved_peephole := cg.code.peephole_enabled
-	cg.code.track_branches = false
-	cg.code.peephole_enabled = false
-	buf_reset_peephole(&cg.code)
+	// Emit Prologue. A naked procedure has none.
 	if !is_naked {
 		emit_push(&cg.code, REG_RBP)
 		emit_mov_rr(&cg.code, REG_RBP, REG_RSP)
@@ -3982,7 +4114,6 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 		if alloc.is_loop_header[blk] {
 			ssa_emit_align_16(&cg.code)
 		}
-		buf_reset_peephole(&cg.code)
 		em.block_offsets[blk] = cg.code.length
 		em.block_emitted[blk] = true
 
@@ -4131,7 +4262,6 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 	}
 
 	// Emit Epilogue.
-	buf_reset_peephole(&cg.code)
 	epilogue_pos := cg.code.length
 	for ri in u32(0) ..< em.ret_patch_count {
 		patch_rel32(&cg.code, em.ret_patches[ri], epilogue_pos)
@@ -4157,7 +4287,8 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 		int_ret_reg := register_hardware_index(proc_abi.integer_returns[0])
 		emit_load_mem(&cg.code, int_ret_reg, REG_RBP, -8, 8, false)
 	} else if proc_abi.indirect_return_mode == .Dedicated_Register && pt.field_count == 0 && pt.return_count == 1 && is_scalar_type(p, pt.return_type) && !checker.type_is_float(p, pt.return_type) {
-		// Mirror 0-arg scalar Formula return into RAX (matching `codegen.fm:13375`).
+		// Mirror a 0-arg scalar Formula return into RAX as well as `[rdi]`, so the C-ABI entry wrappers of
+		// `elf.file_object` read the exact return value.
 		emit_load_mem(&cg.code, REG_RDI, REG_RBP, -8, 8, false)
 		emit_load_mem(&cg.code, REG_RAX, REG_RDI, 0, p.types[pt.return_type].size, scalar_load_signed(p, pt.return_type))
 	} else if cg.is_entry_main && pt.return_type == checker.TYPE_VOID {
@@ -4194,9 +4325,6 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 	case .Naked:
 	}
 	flush_bounds_stubs(cg)
-
-	cg.code.track_branches = saved_track_branches
-	cg.code.peephole_enabled = saved_peephole
 	sym.code_size = cg.code.length - sym.code_offset
 	return true
 }

@@ -6,7 +6,7 @@ Status: **Implemented on 2026-12-09, for debug and release.**
 
 Two locals of 64 bytes or more that are never live at the same time take one place in the frame. A procedure that fills six 64 KiB buffers one after the other then has a frame of 64 KiB, not 384 KiB. This matters for deep recursion, for the small stacks of fibers, and for the stack probes of large frames.
 
-The AST backend did this with `color_proc_stack_slots` (`codegen/workspace_img.fm`), which reads the AST. The IR path gave each slot its own place, in both modes; `tests/dce_stack_rodata.fm` found it when debug started to go through the IR.
+The AST backend, deleted in step 4 of [one_ir.md](one_ir.md), did this with `color_proc_stack_slots`, which read the AST. The IR path gave each slot its own place, in both modes; `tests/dce_stack_rodata.fm` found it when debug started to go through the IR.
 
 ## Design
 
@@ -29,7 +29,7 @@ The interval is the least and the greatest position of the live parts, as for th
 - **A local with no zeroing** (`buf: [N]u8 = ---`) has no access that ends its liveness: its slot is live from the entry of the procedure to its last use. That is correct and gives less sharing.
 - **The passes keep `Slot_End`.** It has an effect (`IR_OP_HAS_EFFECT`), so no pass removes or moves it. SROA, the alias analysis, the vectoriser and SLP skip it when they count the uses of a slot, so a marker never makes a slot escape. The inliner copies it with the slots of the callee. The selection emits no code for it.
 - **The two kinds of slot need two analyses.** The liveness of a slot that escapes cannot come from its accesses, as the reads through its address are not in the IR. The scope of a slot that does not escape is too long: six buffers in one block, each read only before the next is declared, share one place only by their liveness (`six_same_block_direct` in `tests/dce_stack_rodata/lib.fm`).
-- **The minimum is 64 bytes** (`SLOT_SHARE_MIN_BYTES`), as in the AST backend: smaller slots cost little frame, and SROA often moves them into values.
+- **The minimum is 64 bytes** (`SLOT_SHARE_MIN_BYTES`), as in the AST backend before it: smaller slots cost little frame, and SROA often moves them into values.
 - **The order is the order of the values**, so the layout is the same for each thread count.
 - **A slot of the startup is not in the frame** (`FLAG_SLOT_STATIC`, [one_ir.md](one_ir.md), "Step 2, conventions, the startup and `--no-simd`"). It takes its own place in a block of static data, shares it with no slot, and the analyses above skip it.
 

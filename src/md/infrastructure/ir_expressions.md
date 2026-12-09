@@ -4,7 +4,7 @@ Status: **Implemented on 2026-12-09.** Part of step 2 of [one_ir.md](one_ir.md):
 
 ## Purpose
 
-- **Each expression lowers to the IR with the result of the AST backend**, so the AST backend can go (step 4). The lowering reads the AST backend to learn a semantics, and writes it once.
+- **Each expression lowers to the IR with the result of the AST backend**, so the AST backend could go (step 4, done). The lowering read the AST backend to learn a semantics, and writes it once.
 - **No new IR operation when existing ones compute the value.** The equality of aggregates, the order of strings, the element-wise operators, `%%`, the saturating operators and `overflow_*` are branches, loops, compares and selects of scalar IR.
 
 ## Decisions

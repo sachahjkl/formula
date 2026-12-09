@@ -58,7 +58,8 @@ Formula combines Odin-style data-oriented syntax with a Jai-style implicit conte
   - `library/lang/lexer/` (`std:lang/lexer`) — Freestanding UTF-8 tokenizer and literal parser, shared with the standard library
   - `library/lang/parser/` (`std:lang/parser`) — Freestanding flat-arena AST parser, shared with the standard library
   - `src/checker/` — Type checker, polymorphic instantiator, `#run` / `#insert` interpreter, and `base:compiler` workspace runtime
-  - `src/codegen/` — Native x86-64 code generator, register allocator, SSA/peephole release optimizer (`--release`), inline `#asm(...)` assembler, and ELF64 / PE32+ / COFF / Modus v9 `.module` emitters
+  - `src/ir/` — SSA IR: the lowering of the typed AST, the release optimizer (`--release`) and the x86-64 register allocator
+  - `src/codegen/` — x86-64 instruction selection of the IR (one code generator for debug and `--release`), inline `#asm(...)` assembler, and ELF64 / PE32+ / COFF / Modus v9 `.module` / WebAssembly emitters
   - `src/driver/` — CLI (`build`, `check`, `code`, `run`, `test`, `docs`, `tokens`, `measure`, `ir`, `version`)
   - `src/md/` — Design intent and architectural decisions ([src/md/README.md](src/md/README.md))
 - **[`bootstrap/seed/`](bootstrap/seed/) — Zero-C Trusting-Trust Bootstrap Seed**:

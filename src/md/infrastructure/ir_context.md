@@ -15,7 +15,7 @@ Status: **Implemented on 2026-12-09, for debug and release.**
 
 ### The lowering of a push
 
-1. A `Slot` of the size and the alignment of `Context`. The checker reserves the local `__ctx_slot` for the AST backend, which also keeps the old `r15` in it; the IR keeps the old value as an SSA value, so it takes a slot of its own with the alignment of the record.
+1. A `Slot` of the size and the alignment of `Context`. The old value of `r15` is an SSA value, not a part of the slot.
 2. `old := Context_Address`, before the new record is written: the value of a field can read the context, and it reads the old one.
 3. The record: the whole value (`push_context c`, `context = c`), a copy of the current context then the named fields (`push_context(allocator = a)`), or a copy of the default (`push_context()`).
 4. `Context_Set(slot)`, then a restore entry on the stack of defers, with `old`, at the depth of the block of the push. For `context = value`, the depth is the depth of the enclosing block, so the restore runs at its end ([../features/context.md](../features/context.md), "An assignment to the context").
@@ -41,4 +41,4 @@ The address of the slot goes to `Context_Set`, which no analysis knows as a memo
 
 - **The context as a variable of the lowering**, with each read taking the current SSA value and each call taking it as a hidden operand. A call reads `r15` in the machine, so the call form would change for every procedure; and an inlined callee brings its own `Context_Address`, which still needs an order.
 - **`Context_Address` always with an effect.** The procedures that only read the context (an allocator in a loop) would lose GVN and LICM on it, for a case that only the procedures with a push have.
-- **The old `r15` in the frame**, as the AST backend does. An SSA value lets the allocator choose a register or a frame place, and the lowering needs no second slot.
+- **The old `r15` in the frame**, as the AST backend did. An SSA value lets the allocator choose a register or a frame place, and the lowering needs no second slot.

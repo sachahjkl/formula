@@ -39,7 +39,6 @@ Key flags:
 
 - `--release` (or `-O2`): enables release optimization passes.
 - `--no-simd`: disables implicit SIMD and XMM instructions.
-- `--no-fallback`: with `--release`, fails the build and names each procedure that the optimising path refuses.
 - `--target linux|windows|modus`: selects the target OS.
 - `--collection name=folder`: binds `#import "name:path"`.
 - `--define NAME=value` (or `-D NAME=value`): defines a `#config(NAME, default)` constant.

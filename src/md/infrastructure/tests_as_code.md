@@ -1,6 +1,6 @@
 # Tests as code
 
-Status: **Decided on 2026-12-09 (the owner approved each point), not implemented.** It starts right after step 4 of [one_ir.md](one_ir.md), the deletion of the AST backend. Until then [test_files.md](test_files.md) describes the directives of today.
+Status: **Decided on 2026-12-09 (the owner approved each point), not implemented.** It starts now that step 4 of [one_ir.md](one_ir.md) has deleted the AST backend. Until it is implemented, [test_files.md](test_files.md) describes the directives of today.
 
 ## Purpose
 

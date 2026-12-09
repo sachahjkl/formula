@@ -19,7 +19,7 @@ Status: **Decided on 2026-12-09 (the recommendation that the owner approved), im
 - **A lane form** for every other builtin: the lowering writes each source vector to a slot, computes each lane with scalar IR (the same compare, select or shift as the scalar code), writes each result lane, and loads the result vector. This is what the AST backend does today, so it is not slower; SROA can then keep the lanes in registers. A native form replaces a lane form only with a measure that shows the gain.
 - **The decomposition is in the lowering**, not in the selector. The selector stays a selector ([one_ir.md](one_ir.md), "Decisions").
 
-## The semantics, as the AST backend defines them
+## The semantics, as the AST backend defined them
 
 - **`simd_lanes_lt`, `_le`, `_gt`, `_ge`, `_ne`** compare signed or unsigned as the lane type says, floats as floats, and give a lane of all ones or zero.
 - **`simd_shl` and `simd_shr`** take a count for each lane. A count at or past the lane width gives zero, or the sign in each bit for `simd_shr` of a signed lane.
