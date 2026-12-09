@@ -14,7 +14,7 @@ LOWER_MAX_DEFERS          :: 64
 LOWER_MAX_EXPAND          :: 16
 LOWER_BRAUN_INIT_CAP      :: u32(16)
 LOWER_LIST_INIT_CAP       :: u32(8)
-LOWER_MAX_CALL_ARGS       :: 16
+LOWER_MAX_CALL_ARGS       :: 64
 LOWER_MAX_MULTI_ASSIGN    :: 16
 LOWER_AGG_COPY_MAX_LEAVES :: u32(16)
 LOWER_AGG_COPY_MAX_BYTES  :: u32(64)
@@ -1032,8 +1032,6 @@ lower_closure_thunk_procedure :: proc(arena: ^memory.Arena, program: ^checker.Pr
 	ppt := &program.types[ci.plain_proc_type]
 	if fpt.is_c_vararg || ppt.is_c_vararg do return lower_refuse()
 	if fpt.return_type != checker.TYPE_VOID && (!type_is_supported(program, fpt.return_type) || type_is_vector_ir(program, fpt.return_type)) do return lower_refuse()
-	abi := checker.abi_get_descriptor(program, fpt.abi_id)
-	if abi.return_kind != .Return do return lower_refuse()
 	if ppt.field_count >= LOWER_MAX_CALL_ARGS do return lower_refuse()
 	for pi in u32(0) ..< ppt.field_count {
 		pf := &program.fields[ppt.first_field + pi]
@@ -1117,11 +1115,60 @@ lower_closure_thunk_procedure :: proc(arena: ^memory.Arena, program: ^checker.Pr
 	return function, Lower_Failure{}
 }
 
-// Lowers procedure `symbol_id` to Braun SSA IR. Returns `ok = false` cleanly on any unsupported feature.
-lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_id: u32, max_values: u32 = 0) -> (function: Ir_Function, failure: Lower_Failure) #no_bounds_check {
+// What the entry procedure of an executable runs before its body, in this order: the initializers of the globals, the
+// defaults of the context, then the `@(init)` procedures. Each list follows the modules, the imported ones first. A
+// temporary of an initializer is a slot of the frame of the entry, which returns only to end the process: the slot
+// lives as long as a global can point to it, and an escaping slot shares its place with no other.
+Lower_Startup :: struct {
+	globals:          []u32,
+	context_defaults: bool,
+	init_procedures:  []u32,
+}
+
+// Lowers the startup at the start of the entry procedure. The selector has pointed r15 at the default context
+// record, so a default writes its field through the context address.
+lower_startup :: proc(lower: ^Lowerer, startup: ^Lower_Startup) #no_bounds_check {
+	p := lower.program
+	saved_file := lower.file_index
+	defer lower.file_index = saved_file
+	for symbol in startup.globals {
+		global := &p.symbols[symbol]
+		declaration := p.files[global.file_index].ast.nodes[global.decl_node]
+		initializer := declaration.c if global.is_static_local else declaration.b
+		if initializer == parser.NO_NODE do continue
+		lower.file_index = global.file_index
+		address := ir_value_new(lower.function, .Global_Address, .Integer_64, NO_BLOCK)
+		lower.function.operand_a[address] = symbol
+		lower_expr_into(lower, initializer, address, global.type_id)
+		if lower.failed do return
+	}
+	if startup.context_defaults {
+		context_info := &p.types[p.context_type]
+		for index in 0 ..< int(p.context_default_count) {
+			context_default := p.context_defaults[index]
+			if context_default.value_node == parser.NO_NODE do continue
+			lower.file_index = context_default.file_index
+			field := &p.fields[context_info.first_field + context_default.field_index]
+			lower.function.uses_context = true
+			record := lower_emit(lower, .Context_Address, .Integer_64)
+			lower_expr_into(lower, context_default.value_node, lower_add_offset(lower, record, i64(field.offset)), field.type_id)
+			if lower.failed do return
+		}
+	}
+	for symbol in startup.init_procedures {
+		call := lower_emit(lower, .Call, .Void)
+		lower.function.operand_a[call] = symbol
+		lower.function.operand_b[call] = u32(NO_VALUE)
+		lower.function.operand_c[call] = ir_list_add(lower.function, 0)
+	}
+}
+
+// Lowers procedure `symbol_id` to Braun SSA IR. Returns `ok = false` cleanly on any unsupported feature. The entry
+// procedure of an executable takes `startup`, which runs before its body.
+lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_id: u32, max_values: u32 = 0, startup: ^Lower_Startup = nil) -> (function: Ir_Function, failure: Lower_Failure) #no_bounds_check {
 	if symbol_id == 0 || symbol_id >= program.symbol_count do return lower_refuse()
 	sym := &program.symbols[symbol_id]
-	if sym.kind != .Proc || !sym.checked || sym.is_foreign || sym.is_polymorphic || sym.is_asm || sym.is_expand || sym.is_init do return lower_refuse()
+	if sym.kind != .Proc || !sym.checked || sym.is_foreign || sym.is_polymorphic || sym.is_asm || sym.is_expand do return lower_refuse()
 	if sym.closure_info_id != 0 && program.closures[sym.closure_info_id - 1].is_thunk {
 		return lower_closure_thunk_procedure(arena, program, symbol_id)
 	}
@@ -1134,8 +1181,6 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 	pt := &program.types[sym.type_id]
 	if pt.is_c_vararg do return lower_refuse()
 	if pt.return_type != checker.TYPE_VOID && !type_is_supported(program, pt.return_type) do return lower_refuse()
-	abi := checker.abi_get_descriptor(program, pt.abi_id)
-	if abi.return_kind != .Return do return lower_refuse()
 
 	// Count named return variables (laid out immediately after parameters in `sym.locals`).
 	named_ret_count := u32(0)
@@ -1336,6 +1381,11 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 				}
 			}
 		}
+	}
+
+	if startup != nil {
+		lower_startup(&lower, startup)
+		if lower.failed do return Ir_Function{}, lower.failure
 	}
 
 	// Lower body.

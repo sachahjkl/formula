@@ -21,9 +21,9 @@ Status: **Decided by the owner on 2026-12-09. Step 1 (the measure) is implemente
 The release fallback happens when:
 
 - `ir.lower_procedure` fails: 131 `failed = true` points in `ir/lower.fm`, `ir/lower_expr.fm` and `ir/lower_stmt.fm`;
-- `ssa_is_standard_abi` or `ssa_check_abi_eligibility` refuses the calling convention, or the return is not a plain `.Return`;
-- `ir.x64_allocate` fails;
-- `--no-simd` is set: then each procedure takes the AST backend.
+- `ir.x64_allocate` fails.
+
+The check of the calling convention and `--no-simd` sent procedures there too, until the round "Step 2, conventions, the startup and `--no-simd`".
 
 ### The measure
 
@@ -258,6 +258,23 @@ The base is 6173f30 (the commit before this round), built in release mode; the m
 - **A `bit_set` of 16 bytes** is two words in memory, bits 0 to 63 then 64 to 127 (`lower_wide_set`): its literal, `~`, the set operators, `op=`, `in`, the comparisons, `card`, `.first` and `.last` work on the two words. **A `bit_field` of 16 bytes** reads and writes a field in its word, and joins the two parts of a field that crosses the words.
 - **`transmute` to a type in memory** copies the bytes of a value of the same size; `{}` is the zero value of any type; a constant string as a `cstring` is the address of its bytes in read-only data, which end with a NUL. Two `cstring` values still refuse: they compare their bytes, not their pointers.
 - **The literal of an anonymous procedure** keeps one symbol when the checker sees it twice (the arguments of a polymorphic call, a `#run`): the second symbol had no caller, and the last check of the body gave the nodes the locals of the other one.
+
+### Step 2, conventions, the startup and `--no-simd`
+
+- **Each calling convention that the checker accepts goes through the IR**, the custom `#abi(...)` descriptors, the return kinds and the Win64 aggregates of 1, 2, 4 or 8 bytes with them. The selector reads the descriptors; the allocator takes the registers that each call destroys from the descriptor of its callee ([../features/calling_conventions.md](../features/calling_conventions.md), "Selection in the IR").
+- **A foreign procedure** is a direct call to its stub, and its address is the address of the stub, as for any procedure. **A C variadic call** takes the promotions of C in the lowering and the variadic rule of its convention in the selector. A call takes up to 64 arguments.
+- **An `@(init)` procedure** is a procedure like any other: the startup calls it.
+- **The startup is IR at the start of the entry procedure** (`ir.Lower_Startup`): the initializers of the reachable globals, the defaults of the context, then the calls of the `@(init)` procedures, the imported modules first. The entry takes the C convention for the arguments of the program. Before block 0 the selector writes only the machine state that no source expression gives: the table of type information, and r15 pointed at the default context record, now before the global initializers. The `main` wrapper of `--emit-obj` stays machine code of its container writer; the `main` that it calls runs the same startup.
+- **A temporary of an initializer is a slot of the frame of the entry.** The entry returns only to end the process, and a slot whose address escapes shares its place with no other, so it lives as long as a global can point to it. Refused: a static slot in the IR. Each pass and the selector treat a slot as a place of the frame, and the frame of the entry already gives the lifetime.
+- **An initializer that the lowering refuses sends the entry to the AST backend**, and the report names its construct: in the tests, slice and enumerated-array literals and `#load` in a global, the constructs of other rounds.
+- **`--no-simd` is a flag of the passes and of the selection**: no vectorisation, a block copy through `rep movsb` (the allocator keeps rsi and rdi free there), a block zero through rax, and an XMM register only for a float or a vector of the source. The prologue stores only the float argument registers that hold parameters.
+
+The round found two faults of the IR path, each with a test:
+
+- A builtin with an untyped integer result (`size_of`, `align_of`, `len`) gave a 64-bit value whatever type the checker gave the call, so a store of `align_of(T)` into a `u16` field wrote 8 bytes (`tests/builtin_untyped_integer_width.fm`). The entry, now with a frame, lost its saved rbp to it.
+- A Win64 procedure kept its floats in xmm6 to xmm15 across a call to a SysV procedure (`tests/call_clobbers_follow_the_callee.fm`).
+
+The tests had 1,006 procedures on the AST backend in each mode before this round, 118 of them at its sites; after it, 898, and none at its sites. Eight entries now refuse a global initializer instead. The compiler has 47 of 2,524 procedures on the AST backend, against 51. Under `--no-simd`, 4 test files fail instead of 55 (debug) and 52 (release), each from a procedure that still takes the AST backend.
 
 ## The call tree
 

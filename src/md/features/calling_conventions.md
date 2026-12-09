@@ -33,6 +33,20 @@ Once Modus or the standard library needs custom conventions (`Preserve_All` for 
 - **Structural type identity**: two procedure types with identical canonical `Abi_Descriptor` fields share the same `Type_Id`. Built-in conventions (`"win64"`, `"sysv"`, `"c"`, `"contextless"`, default Formula) are predefined constants of the same struct, so `proc "win64" (...)` and `proc #abi(abi.Win64) (...)` are identical types.
 - **Escape hatch**: if a future ABI exceeds the declarative fields (for example custom per-argument placement), a `#run (Signature) -> Call_Plan` callback produces the per-parameter assignment directly without adding a dedicated ABI sub-language.
 
+## Selection in the IR
+
+The selector (`src/codegen/ssa_emit.fm`) reads the descriptor of the procedure and of each callee; no code path names a convention. It emits each descriptor that the checker accepts.
+
+- **Three forms of arguments.** No argument register: the stack block. `.Shared` pairing: slot `k` is integer register `k` or float register `k`, then the stack after the shadow space; an aggregate passes by value only under `.Power_Of_Two_Or_Indirect`. `.Independent` pairing: integer and float registers advance apart; `.SysV_Eightbyte` splits an aggregate in eightbytes, and another rule passes the address of a copy as a pointer argument.
+- **One form of aggregate result in registers** (`abi_aggregate_return_registers`): the SysV eightbytes, or one integer register for a Win64 power of two. The callee writes the result to a buffer in its frame and loads the registers at the epilogue; the caller stores the registers into its destination after the call.
+- **The allocator knows no convention by name** (`ir.X64_Convention`). It takes the registers that the procedure preserves, and for each call the registers that the call destroys: each register that the callee does not preserve, and each register that the call writes (rax, rcx, the argument and result registers, the target of an indirect call, rsi and rdi when there is no slot pairing). A value lives across a call only in a register outside that set.
+- **The prologue saves each preserved register that the code writes**: the allocation, the scratch of the selection (rax, rcx, rdx, xmm0, xmm1), rsi and rdi when a string instruction runs, and what each call destroys. A register that holds the result at the epilogue is not restored. So `Preserve_All` and `.Interrupt_Return` save what they use, and a SysV procedure that calls a convention with arguments in r12 saves r12.
+- **A cycle of register moves at a call breaks through a register that the call destroys**, or by an exchange (`xchg`, or three `xorps`) when none is free. A temporary outside that set can hold a value that lives across the call.
+- **The return kind selects the exit**: `ret`, `iretq`, `sysretq`, or nothing for `.Naked`, which also has no prologue. The jump of the last `Return` to the epilogue falls through.
+- **A C variadic call** passes each argument after the fixed ones with the promotions of C, which the lowering applies (`f32` to `f64`, a narrower integer to 64 bits with its sign, a string to its data pointer). The selector classes it by its IR type, sets `al` to the count of vector registers (`.SysV_Al_Xmm_Count`), or copies a float into the integer register of its slot (`.Win64_Shadow_Mirror`).
+
+Refused: one set of caller-saved registers for each procedure, from its own convention. A Win64 procedure then kept floats in xmm6 to xmm15 across a call to a SysV procedure, which writes them (`tests/call_clobbers_follow_the_callee.fm`), and a caller kept values in r12 across a call that passes an argument there.
+
 ## Subtle points and day-one invariants
 
 1. **SysV AMD64 mixed aggregates**: passing `{ f32, f32, i64 }` places bytes `0..8` in `xmm0` and bytes `8..16` in `rdi`. Flat slot tables cannot express this; `aggregate_rule = .SysV_Eightbyte` keeps eightbyte classification explicit.
