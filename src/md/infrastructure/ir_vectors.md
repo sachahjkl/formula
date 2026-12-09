@@ -38,9 +38,17 @@ Status: **Decided on 2026-12-09 (the recommendation that the owner approved), im
 - **`transmute` of a 16-byte aggregate to a vector** goes through a slot.
 - **`[N]T = scalar`** fills each element when `N` is at most 64 (`ARRAY_FILL_MOST_ELEMENTS`).
 
+## Vectors with no IR type
+
+A `#simd` type that is not 16 bytes, nor 32 bytes under `--cpu x86-64-v3` or 64 bytes under `v4` with the lane types of the selector (`#simd[4]u8`, `#simd[8]u8`, `#simd[2]u16`, `#simd[4]bool`, `#simd[8]i32` and `#simd[16]i16` without `--cpu`), has no `Ir_Type`.
+
+- **Decision: it is memory, and each operation on it is the lane form, lane by lane.** Its bytes live in a slot, a parameter or a return buffer, as any aggregate (`type_is_in_memory`), and the calling conventions pass it in memory already. A literal writes each lane (the path of an array), `transmute` copies its bytes, and a copy is a `Copy`. An operation reads each lane of each source with scalar IR and writes each lane of the result, as the lane form above does for a vector of 16 bytes.
+- **Refused: two `Vector_128` halves for 32 bytes without AVX2.** Each pass and the selector would need a pair of values for one vector, as for 128-bit integers; the lane form needs nothing new and SROA can still keep its lanes in registers. A native form replaces it only with a measure that shows the gain.
+- **Refused: widening a small vector to 16 bytes.** The lanes past the type would need a value at each operation, and a `bits` or a `reduce` would read them.
+
 ## Refused for now
 
-- `#simd` types of 8 bytes (the result of a shuffle to fewer lanes) and of 32 bytes or more without `--cpu`.
+- The operations on a vector with no IR type (above): its arithmetic, comparisons, conversions, lane index and builtins still refuse, each at its node. Its literal, copy, `transmute`, parameter and result lower.
 - An integer multiply of 8-bit lanes, and of 32-bit lanes without `--cpu x86-64-v3`; an integer division of lanes.
 
 ## The first measure (2026-12-09)

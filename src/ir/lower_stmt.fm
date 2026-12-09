@@ -13,6 +13,89 @@ SWITCH_JTAB_MIN_CASES         :: 4
 SWITCH_JTAB_ALWAYS_DENSE_SPAN :: 32
 SWITCH_JTAB_MIN_DENSITY_PCT   :: 40
 
+// The value of `node` as the element type of an `Atomic(T)`: a read of another `Atomic(T)` is an atomic load (a
+// volatile load: x86 loads are acquire loads), any other value converts.
+lower_atomic_value :: proc(lower: ^Lowerer, node: u32, element_type: checker.Type_Id) -> Value_Id #no_bounds_check {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	source_type := f.node_types[node]
+	if source_type != checker.TYPE_INVALID && p.types[checker.type_unwrap_distinct(p, source_type)].kind == .Atomic {
+		kind, scalar := ir_type_from_checker(p, element_type)
+		if !scalar || ir_type_is_vector(kind) do return lower_fail(lower)
+		value := lower_load(lower, lower_address(lower, node), kind)
+		if !lower.failed do lower.function.flags[value] |= FLAG_VOLATILE
+		return value
+	}
+	return lower_convert(lower, lower_expr_scalar(lower, node), source_type, element_type)
+}
+
+// A write of an `Atomic(T)` place: `=` is a sequentially consistent store (a volatile store, then a fence, as
+// `.store()`); `op=` is one atomic read-modify-write, a locked instruction for `+= -= &= |= ~=` and a loop of
+// compare-exchange for the other operators.
+lower_atomic_assign :: proc(lower: ^Lowerer, assign_tok: lexer.Token_Kind, lhs: u32, rhs: u32) #no_bounds_check {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	element := p.types[checker.type_unwrap_distinct(p, f.node_types[lhs])].element_type
+	kind, scalar := ir_type_from_checker(p, element)
+	if !scalar || ir_type_is_vector(kind) {
+		lower_reject(lower)
+		return
+	}
+	size := p.types[checker.type_unwrap_distinct(p, element)].size
+	address := lower_address(lower, lhs)
+	if lower.failed do return
+	if assign_tok == .Assign {
+		value := lower_atomic_value(lower, rhs, element)
+		if lower.failed do return
+		lower_store(lower, address, value)
+		lower.function.flags[Value_Id(lower.function.value_count - 1)] |= FLAG_VOLATILE
+		lower_intrinsic(lower, .Fence, .Void, nil)
+		return
+	}
+	// A float has no locked arithmetic; its loop would compare the bits.
+	if ir_type_is_float(kind) {
+		lower_reject(lower)
+		return
+	}
+	value := lower_assign_rhs(lower, assign_tok, element, rhs)
+	if lower.failed do return
+	locked := true
+	operation := Intrinsic_Kind.Atomic_Add
+	#partial switch assign_tok {
+	case .Plus_Assign:      operation = .Atomic_Add
+	case .Minus_Assign:     operation = .Atomic_Subtract
+	case .Ampersand_Assign: operation = .Atomic_And
+	case .Pipe_Assign:      operation = .Atomic_Or
+	case .Tilde_Assign:     operation = .Atomic_Xor
+	case:                   locked = false
+	}
+	if locked {
+		arguments := [2]Value_Id{address, value}
+		_ = lower_intrinsic(lower, operation, kind, arguments[:], size)
+		return
+	}
+	// The expected value lives in a slot, so the loop needs no variable of its own.
+	expected := ir_value_new(lower.function, .Slot, .Integer_64, NO_BLOCK)
+	lower.function.operand_a[expected] = 8
+	lower.function.operand_b[expected] = 8
+	first := lower_load(lower, address, kind)
+	lower.function.flags[first] |= FLAG_VOLATILE
+	lower_store(lower, expected, first)
+	retry := lower_block_new(lower)
+	done := lower_block_new(lower)
+	lower_emit_jump(lower, retry)
+	lower.current_block = retry
+	old := lower_load(lower, expected, kind)
+	desired := lower_assign_combine(lower, assign_tok, element, old, value)
+	if lower.failed do return
+	arguments := [3]Value_Id{address, old, desired}
+	previous := lower_intrinsic(lower, .Atomic_Compare_Exchange, kind, arguments[:], size)
+	lower_store(lower, expected, previous)
+	lower_emit_branch(lower, lower_binary(lower, .Equal, .Unsigned_8, previous, old), done, retry)
+	lower_seal_block(lower, retry)
+	lower_seal_block(lower, done)
+	lower.current_block = done
+}
 lower_assign_scalar_op :: proc(lower: ^Lowerer, assign_tok: lexer.Token_Kind, lhs_tid: checker.Type_Id, cur_val: Value_Id, rhs_node: u32) -> Value_Id #no_bounds_check {
 	rhs_val := lower_assign_rhs(lower, assign_tok, lhs_tid, rhs_node)
 	return lower_assign_combine(lower, assign_tok, lhs_tid, cur_val, rhs_val)
@@ -250,8 +333,9 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 		}
 		lower.defer_count += 1
 
-	case .Stmt_Const_Decl, .Decl_Struct, .Decl_Enum, .Decl_Union, .Decl_Bit_Field, .Decl_Distinct:
-		// Compile-time constant or local type declaration emits no runtime code.
+	case .Stmt_Const_Decl, .Stmt_Using, .Decl_Assert, .Decl_Struct, .Decl_Enum, .Decl_Union, .Decl_Bit_Field, .Decl_Distinct:
+		// Compile-time constant, local type declaration or `using` of a local: no runtime code. An identifier that
+		// `using` brings into scope names its field (`lower_using_field_address`).
 
 	case .Stmt_When:
 		branch := f.node_symbols[node]
@@ -315,7 +399,7 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 			if rhs_count != 1 { lower_reject(lower); return }
 			rhs := rhs_nodes[0]
 			rn := f.ast.nodes[rhs]
-			if rn.kind != .Expr_Call { lower_reject(lower); return }
+			if !lower_node_gives_tuple(lower, rhs) { lower_reject(lower); return }
 			tup_tid := f.node_types[rhs]
 			tup := &p.types[checker.type_unwrap_distinct(p, tup_tid)]
 			if (tup.kind != .Struct && tup.kind != .Tuple) || tup.field_count != lhs_count || !type_is_supported(p, tup_tid) {
@@ -370,7 +454,9 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 			if lid < lower.first_local || lid >= lower.first_local + lower.local_count { lower_reject(lower); return }
 			rel := lid - lower.first_local
 			loc := &p.locals[lid]
-			if loc.static_symbol != 0 || loc.is_ref { lower_reject(lower); return }
+			// The data of a static local has its first value from the checker: the declaration does nothing at run time.
+			if loc.static_symbol != 0 do continue
+			if loc.is_ref { lower_reject(lower); return }
 			lower_scope_slot_record(lower, rel)
 			if rhs_count == 0 {
 				if lower.local_is_slot[rel] {
@@ -412,9 +498,15 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 		}
 
 	case .Stmt_Assign:
-		if (n.flags & parser.NODE_FLAG_SECURE) != 0 && !lower.secure_assignment {
-			lower_secure_assignment(lower, node)
-			return
+		if !lower.volatile_writes {
+			if (n.flags & parser.NODE_FLAG_SECURE) != 0 {
+				lower_secure_assignment(lower, node)
+				return
+			}
+			if lower_assignment_is_volatile(lower, node) {
+				lower_volatile_assignment(lower, node)
+				return
+			}
 		}
 		if _, _, _, _, is_se := checker.stmt_is_slice_elemwise_assign(p, lower.file_index, node); is_se {
 			lower_reject(lower)
@@ -447,7 +539,7 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 			// Tuple unpacking assignment: `a, b = foo(...)`.
 			if tk != .Assign || rhs_count != 1 { lower_reject(lower); return }
 			rhs := rhs_nodes[0]
-			if f.ast.nodes[rhs].kind != .Expr_Call { lower_reject(lower); return }
+			if !lower_node_gives_tuple(lower, rhs) { lower_reject(lower); return }
 			tup_tid := f.node_types[rhs]
 			tup := &p.types[checker.type_unwrap_distinct(p, tup_tid)]
 			if (tup.kind != .Struct && tup.kind != .Tuple) || tup.field_count != lhs_count || !type_is_supported(p, tup_tid) {
@@ -502,6 +594,24 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 					bf_is_ptr = true
 					ubt = checker.type_unwrap_distinct(p, p.types[ubt].element_type)
 				}
+				if p.types[ubt].kind == .Bit_Field && p.types[ubt].size == 16 && !p.types[ubt].is_big_endian {
+					// The address first, then the right side, then the read of the two words.
+					address := lower_expr_scalar(lower, ln.a) if bf_is_ptr else lower_address(lower, ln.a)
+					if lower.failed do return
+					field_id := f.node_symbols[lhs]
+					field_type := p.fields[field_id].type_id
+					rhs := rhs_nodes[0]
+					value := NO_VALUE
+					if tk == .Assign {
+						value = lower_convert(lower, lower_expr_scalar(lower, rhs), f.node_types[rhs], field_type)
+					} else {
+						right := lower_assign_rhs(lower, tk, field_type, rhs)
+						value = lower_assign_combine(lower, tk, field_type, lower_wide_bit_field_read(lower, address, field_id), right)
+					}
+					if lower.failed do return
+					lower_wide_bit_field_write(lower, address, field_id, value)
+					return
+				}
 				if p.types[ubt].kind == .Bit_Field {
 					bt_kind, bkok := ir_type_from_checker(p, ubt)
 					if !bkok { lower_reject(lower); return }
@@ -544,6 +654,7 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 					}
 					if lower.failed do return
 					old_raw := lower_load(lower, addr, bt_kind, 0)
+					if lower.volatile_writes && !lower.failed do lower.function.flags[old_raw] |= FLAG_VOLATILE
 					if bt_be do old_raw = lower_byte_swap(lower, old_raw, bt_kind, bt_bits)
 					new_fv := rhs_val
 					if tk != .Assign {
@@ -558,6 +669,10 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 					return
 				}
 			}
+		}
+		if lhs_count == 1 && f.node_types[lhs_nodes[0]] != checker.TYPE_INVALID && p.types[checker.type_unwrap_distinct(p, f.node_types[lhs_nodes[0]])].kind == .Atomic {
+			lower_atomic_assign(lower, tk, lhs_nodes[0], rhs_nodes[0])
+			return
 		}
 		if tk == .Assign {
 			// Evaluate ALL scalar RHS expressions before writing ANY LHS (parallel assignment semantics!).
@@ -706,6 +821,19 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 			}
 			return
 		}
+		if type_is_wide_bit_set(p, lhs_tid) {
+			// The address first, then the right side, then the read of the target, as for a scalar.
+			address := lower_address(lower, lhs)
+			if lower.failed do return
+			right_low, right_high := lower_wide_set(lower, rhs, lhs_tid)
+			if lower.failed do return
+			current_low := lower_load(lower, address, .Integer_64, 0)
+			current_high := lower_load(lower, address, .Integer_64, 8)
+			new_low, new_high := lower_wide_set_combine(lower, tk, current_low, current_high, right_low, right_high)
+			lower_store(lower, address, new_low, 0)
+			lower_store(lower, address, new_high, 8)
+			return
+		}
 		if !type_is_scalar(p, lhs_tid) { lower_reject(lower); return }
 		ln := f.ast.nodes[lhs]
 		if ln.kind == .Expr_Ident && f.node_symbols[lhs] >= checker.LOCAL_SYMBOL_BASE {
@@ -726,6 +854,7 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 		if !kok { lower_reject(lower); return }
 		rhs_val := lower_assign_rhs(lower, tk, lhs_tid, rhs)
 		cur_val := lower_load(lower, addr, kind, 0)
+		if lower.volatile_writes && !lower.failed do lower.function.flags[cur_val] |= FLAG_VOLATILE
 		new_val := lower_assign_combine(lower, tk, lhs_tid, cur_val, rhs_val)
 		lower_store(lower, addr, new_val, 0)
 
@@ -958,10 +1087,8 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 	case .Stmt_For_In:
 		my_label := lower.pending_label
 		lower.pending_label = ""
-		if (n.flags & parser.NODE_FLAG_REVERSE) != 0 {
-			lower_reject(lower)
-			return
-		}
+		// `#reverse` counts down from the last element; the element and the key are those of the same index.
+		reverse := (n.flags & parser.NODE_FLAG_REVERSE) != 0
 		sym := f.node_symbols[node]
 		if sym < checker.LOCAL_SYMBOL_BASE { lower_reject(lower); return }
 		vlid := sym - checker.LOCAL_SYMBOL_BASE
@@ -974,6 +1101,7 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 		iter_info := &p.types[iter_tid]
 		is_ptr_soa := iter_info.kind == .Pointer && !iter_info.is_multi && p.types[checker.type_unwrap_distinct(p, iter_info.element_type)].is_soa
 		if iter_info.is_soa || is_ptr_soa {
+			if reverse { lower_reject(lower); return }
 			lower_stmt_for_soa(lower, node, vlid, ilid, iter_tid, my_label)
 			return
 		}
@@ -984,6 +1112,9 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 		elem_tid := vloc.type_id
 		ptr_el_tid := checker.type_unwrap_distinct(p, iter_info.element_type) if iter_info.kind == .Pointer && !iter_info.is_multi else checker.TYPE_INVALID
 		is_ptr_arr := iter_info.kind == .Pointer && !iter_info.is_multi && p.types[ptr_el_tid].kind == .Array
+		// The key of an enumerated array is the index plus its least member (`array_low`).
+		has_enum_key := false
+		enum_low := i64(0)
 		if iter_info.kind == .Slice {
 			if checker.expr_is_lvalue(p, lower.file_index, n.b) {
 				saddr := lower_address(lower, n.b)
@@ -1003,7 +1134,8 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 			base_ptr, limit_val = lower_rel_slice_load(lower, saddr, iter_info.rel_base_size)
 		} else if iter_info.kind == .Array || is_ptr_arr {
 			arr_info := &p.types[ptr_el_tid] if is_ptr_arr else iter_info
-			if arr_info.index_enum != 0 { lower_reject(lower); return }
+			has_enum_key = arr_info.index_enum != 0
+			enum_low = arr_info.array_low
 			if is_ptr_arr {
 				base_ptr = lower_expr_scalar(lower, n.b)
 			} else if checker.expr_is_lvalue(p, lower.file_index, n.b) {
@@ -1027,14 +1159,16 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 			return
 		}
 		if lower.failed do return
-		has_typed_key := iter_info.kind == .Slice && iter_info.index_enum != 0
+		// A typed key (`[Key][]T`, `[Enum]T`) has the counter of its own, after the iterable (`ilid + 2`).
+		has_typed_key := (iter_info.kind == .Slice && iter_info.index_enum != 0) || has_enum_key
 		if has_typed_key && (ilid + 2) >= lower.first_local + lower.local_count { lower_reject(lower); return }
 		cnt_rel := ((ilid + 2) - lower.first_local) if has_typed_key else irel
-		zero := ir_constant_new(lower.function, .Integer_64, 0)
+		first_index := ir_constant_new(lower.function, .Integer_64, 0)
+		if reverse do first_index = lower_binary(lower, .Subtract, .Integer_64, limit_val, ir_constant_new(lower.function, .Integer_64, 1))
 		if lower.local_is_slot[cnt_rel] {
-			lower_store(lower, lower.local_slots[cnt_rel], zero, 0)
+			lower_store(lower, lower.local_slots[cnt_rel], first_index, 0)
 		} else {
-			lower_write_variable(lower, cnt_rel, lower.current_block, zero)
+			lower_write_variable(lower, cnt_rel, lower.current_block, first_index)
 		}
 
 		header := lower_block_new(lower)
@@ -1046,7 +1180,12 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 		lower_emit_jump(lower, header)
 		lower.current_block = header
 		cur_i := lower_load(lower, lower.local_slots[cnt_rel], .Integer_64, 0) if lower.local_is_slot[cnt_rel] else lower_read_variable(lower, cnt_rel, header)
-		cond := lower_binary(lower, .Less, .Unsigned_8, cur_i, limit_val, FLAG_SIGNED)
+		cond := NO_VALUE
+		if reverse {
+			cond = lower_binary(lower, .Greater_Equal, .Unsigned_8, cur_i, ir_constant_new(lower.function, .Integer_64, 0), FLAG_SIGNED)
+		} else {
+			cond = lower_binary(lower, .Less, .Unsigned_8, cur_i, limit_val, FLAG_SIGNED)
+		}
 		lower_emit_branch(lower, cond, body, exit, FLAG_BRANCH_SIMD_LOOP if (n.flags & parser.NODE_FLAG_SIMD_FOR) != 0 else 0)
 		lower_seal_block(lower, body)
 
@@ -1058,7 +1197,9 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 
 		lower.current_block = body
 		if has_typed_key {
-			kval := lower_convert(lower, cur_i, checker.TYPE_INT, p.locals[ilid].type_id)
+			key := cur_i
+			if enum_low != 0 do key = lower_binary(lower, .Add, .Integer_64, cur_i, ir_constant_new(lower.function, .Integer_64, enum_low))
+			kval := lower_convert(lower, key, checker.TYPE_INT, p.locals[ilid].type_id)
 			if lower.local_is_slot[irel] {
 				lower_store(lower, lower.local_slots[irel], kval, 0)
 			} else {
@@ -1099,7 +1240,7 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 		if !lower_block_terminated(lower, lower.current_block) {
 			cur_step := lower_load(lower, lower.local_slots[cnt_rel], .Integer_64, 0) if lower.local_is_slot[cnt_rel] else lower_read_variable(lower, cnt_rel, lower.current_block)
 			one := ir_constant_new(lower.function, .Integer_64, 1)
-			next_i := lower_binary(lower, .Add, .Integer_64, cur_step, one)
+			next_i := lower_binary(lower, .Subtract if reverse else .Add, .Integer_64, cur_step, one)
 			if lower.local_is_slot[cnt_rel] {
 				lower_store(lower, lower.local_slots[cnt_rel], next_i, 0)
 			} else {
@@ -2096,16 +2237,34 @@ lower_secure_assignment :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 			return
 		}
 	}
+	lower_volatile_assignment(lower, node)
+}
+
+// Lowers an assignment whose memory writes are all volatile (`#secure`, or a target through a `^volatile T`): it
+// lowers as usual, then each memory write that it made becomes volatile, which every pass keeps in place and in order.
+// The read of the target by `op=` is volatile too (`Lowerer.volatile_writes`).
+lower_volatile_assignment :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 	first := lower.function.value_count
-	lower.secure_assignment = true
+	lower.volatile_writes = true
 	lower_stmt(lower, node)
-	lower.secure_assignment = false
-	for v in first ..< lower.function.value_count {
-		#partial switch lower.function.ops[v] {
-		case .Store, .Vector_Store, .Zero, .Copy, .Move_Memory, .Fill_Zero:
-			lower.function.flags[v] |= FLAG_VOLATILE
-		}
+	lower.volatile_writes = false
+	lower_mark_writes_volatile(lower, first)
+}
+
+// True when a target of the assignment `node` is memory through a volatile pointer.
+lower_assignment_is_volatile :: proc(lower: ^Lowerer, node: u32) -> bool #no_bounds_check {
+	f := &lower.program.files[lower.file_index]
+	for target := f.ast.nodes[node].a; target != parser.NO_NODE; target = f.ast.nodes[target].next {
+		if lower_place_is_volatile(lower, target) do return true
 	}
+	return false
+}
+
+// True when `node` gives several values: a call, or a type assertion or an unwrap with `ok`, or its address.
+lower_node_gives_tuple :: proc(lower: ^Lowerer, node: u32) -> bool #no_bounds_check {
+	n := lower.program.files[lower.file_index].ast.nodes[node]
+	if n.kind == .Expr_Call do return true
+	return (n.kind == .Expr_Type_Assert || n.kind == .Expr_Maybe_Unwrap || n.kind == .Expr_Unary) && (n.flags & parser.NODE_FLAG_OK_ASSERT) != 0
 }
 
 // True when two tuple types hold the same field types at the same offsets: only their field names differ.
