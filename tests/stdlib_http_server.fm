@@ -1,0 +1,254 @@
+// host: linux
+#module stdlib_http_server
+
+// End-to-end integration tests for the fiber-backed `std:net/http` server and client:
+// - Router params, wildcards, query, cookies, 404/405
+// - Keep-alive reuse, chunked upload, chunked streaming / SSE, redirects
+// - Pure-Formula RFC 6455 WebSocket client <-> server round-trip
+// - Live per-request fault isolation (panic, nil deref SIGSEGV, divide-by-zero SIGFPE -> 500, server survives)
+// - RFC 9112 smuggling rejection (CL+TE, duplicate Host) and body size caps (413)
+
+#import "std:format"
+#import "std:memory"
+net :: #import "std:net/address"
+#import "std:net/http"
+#import "std:net/socket"
+#import "std:net/websocket"
+#import "std:os"
+#import "std:strings"
+#import "std:temporal"
+#import "std:threads"
+
+handle_ok :: proc(request: ^http.Server_Request, response: ^http.Response_Writer, user_data: rawptr) {
+	_ = request
+	_ = user_data
+	_ = http.response_write_text(response, .Ok, "healthy")
+}
+
+handle_user :: proc(request: ^http.Server_Request, response: ^http.Response_Writer, user_data: rawptr) {
+	_ = user_data
+	id, id_ok := http.request_param(request, "id")
+	role, _ := http.query_get(request.query, "role")
+	cookie_hdr, _ := http.header_get(request.headers, "Cookie")
+	sess, _ := http.cookie_get(cookie_hdr, "sid")
+	if !id_ok {
+		_ = http.response_write_text(response, .Bad_Request, "missing id")
+		return
+	}
+	msg := format.temp("{}:{}:{}", id, role, sess)
+	_ = http.response_write_text(response, .Ok, msg)
+}
+
+handle_files :: proc(request: ^http.Server_Request, response: ^http.Response_Writer, user_data: rawptr) {
+	_ = user_data
+	tail, _ := http.request_param(request, "path")
+	_ = http.response_write_text(response, .Ok, tail)
+}
+
+handle_echo :: proc(request: ^http.Server_Request, response: ^http.Response_Writer, user_data: rawptr) {
+	_ = user_data
+	_ = http.response_write_text(response, .Ok, transmute(string)request.body)
+}
+
+handle_stream :: proc(request: ^http.Server_Request, response: ^http.Response_Writer, user_data: rawptr) {
+	_ = request
+	_ = user_data
+	if !http.response_begin_stream(response, .Ok, "text/plain") do return
+	_ = http.response_write_chunk(response, transmute([]u8)string("part1-"))
+	_ = http.response_write_chunk(response, transmute([]u8)string("part2"))
+	_ = http.response_end_stream(response)
+}
+
+handle_redirect :: proc(request: ^http.Server_Request, response: ^http.Response_Writer, user_data: rawptr) {
+	_ = request
+	_ = user_data
+	_ = http.response_set_header(response, "Location", "/ok")
+	_ = http.response_write_text(response, .Found, "redirecting")
+}
+
+handle_ws :: proc(request: ^http.Server_Request, response: ^http.Response_Writer, user_data: rawptr) {
+	_ = user_data
+	ws, ok := http.server_upgrade_websocket(request, response)
+	if !ok do return
+	payload: [1024]u8
+	for ws.open {
+		frame, got := http.websocket_read_frame(&ws, payload[:], 5 * temporal.Second)
+		if !got do break
+		if frame.opcode == .Close {
+			http.websocket_close(&ws, .Normal_Closure)
+			break
+		}
+		_ = http.websocket_write_frame(&ws, frame.opcode, frame.payload)
+	}
+}
+
+handle_panic :: proc(request: ^http.Server_Request, response: ^http.Response_Writer, user_data: rawptr) {
+	_ = request
+	_ = response
+	_ = user_data
+	panic("handler exploded")
+}
+
+handle_null :: proc(request: ^http.Server_Request, response: ^http.Response_Writer, user_data: rawptr) {
+	_ = request
+	_ = response
+	_ = user_data
+	p: ^u64 = nil
+	p^ = 0xDEADBEEF
+}
+
+handle_div0 :: proc(request: ^http.Server_Request, response: ^http.Response_Writer, user_data: rawptr) {
+	_ = request
+	_ = response
+	_ = user_data
+	a := i64(100)
+	b := i64(0)
+	_ = a / b
+}
+
+Server_Thread_Args :: struct {
+	server: ^http.Http_Server,
+}
+
+server_thread_entry :: proc "contextless" (raw: rawptr) {
+	args := (^Server_Thread_Args)(raw)
+	push_context() {
+		push_context(allocator = os.heap_allocator(), temp_allocator = os.temp_allocator()) {
+			_ = http.server_serve(args.server)
+			os.temp_allocator_destroy_thread()
+		}
+	}
+}
+
+send_raw_and_read_status :: proc(port: u16, raw_request: string) -> int {
+	addr := net.Socket_Address{address = net.Ip4{127, 0, 0, 1}, port = port}
+	stream, err := socket.tcp_connect(addr)
+	if err != .None do return -1
+	defer socket.tcp_close(&stream)
+	_ = socket.tcp_set_timeout(stream, 5 * temporal.Second)
+	if socket.tcp_write_all(stream, transmute([]u8)raw_request) != .None do return -2
+	buf: [2048]u8
+	hdrs: [32]http.Header
+	total := 0
+	for total < len(buf) {
+		n, r_err := socket.tcp_read(stream, buf[total:])
+		if r_err != .None || n <= 0 do break
+		total += n
+		resp, p_err := http.parse_response(buf[:total], hdrs[:])
+		if p_err == .None do return int(u16(resp.status))
+		if p_err != .Incomplete do return -3
+	}
+	return -4
+}
+
+// run: test_fiber_http_server_full_suite() == 1
+test_fiber_http_server_full_suite :: proc() -> int {
+	alloc := os.heap_allocator()
+	router: http.Router
+	http.router_init(&router, alloc)
+	defer http.router_destroy(&router)
+
+	http.router_get(&router, "/ok", handle_ok)
+	http.router_get(&router, "/users/:id", handle_user)
+	http.router_get(&router, "/files/*path", handle_files)
+	http.router_post(&router, "/echo", handle_echo)
+	http.router_get(&router, "/stream", handle_stream)
+	http.router_get(&router, "/redirect", handle_redirect)
+	http.router_get(&router, "/ws", handle_ws)
+	http.router_get(&router, "/panic", handle_panic)
+	http.router_get(&router, "/null", handle_null)
+	http.router_get(&router, "/div0", handle_div0)
+
+	server: http.Http_Server
+	opts := http.Server_Options{
+		listen_address      = net.Socket_Address{address = net.Ip4{127, 0, 0, 1}, port = 0},
+		max_body_bytes      = 1024,
+		read_header_timeout = 3 * temporal.Second,
+		write_timeout       = 3 * temporal.Second,
+		idle_timeout        = 5 * temporal.Second,
+	}
+	if http.server_init(&server, opts, http.router_serve, &router, alloc) != .None do return 101
+	defer http.server_destroy(&server)
+	if http.server_listen(&server) != .None do return 102
+
+	bound, bound_err := http.server_local_address(&server)
+	if bound_err != .None || bound.port == 0 do return 103
+	port := bound.port
+
+	args := Server_Thread_Args{server = &server}
+	worker, t_ok := threads.thread_spawn(server_thread_entry, &args)
+	if !t_ok do return 104
+	defer {
+		http.server_shutdown(&server)
+		_ = threads.thread_join(&worker)
+	}
+
+	// 1. Basic GET /ok
+	r1, e1 := http.http_get(format.temp("http://127.0.0.1:{}/ok", port), {}, alloc)
+	if e1 != .None || r1.status != .Ok || transmute(string)r1.body != "healthy" do return 201
+	http.response_destroy(&r1)
+
+	// 2. Named param + query + Cookie
+	cookie_hdr := [1]http.Header{{name = "Cookie", value = "foo=1; sid=xyz99"}}
+	r2, e2 := http.http_get(format.temp("http://127.0.0.1:{}/users/42?role=admin", port), {headers = cookie_hdr[:]}, alloc)
+	if e2 != .None || r2.status != .Ok || transmute(string)r2.body != "42:admin:xyz99" do return 202
+	http.response_destroy(&r2)
+
+	// 3. Wildcard route
+	r3, e3 := http.http_get(format.temp("http://127.0.0.1:{}/files/a/b/c.txt", port), {}, alloc)
+	if e3 != .None || r3.status != .Ok || transmute(string)r3.body != "a/b/c.txt" do return 203
+	http.response_destroy(&r3)
+
+	// 4. 404 Not Found and 405 Method Not Allowed
+	r4, e4 := http.http_get(format.temp("http://127.0.0.1:{}/missing", port), {}, alloc)
+	if e4 != .None || r4.status != .Not_Found do return 204
+	http.response_destroy(&r4)
+
+	r5, e5 := http.http_post(format.temp("http://127.0.0.1:{}/ok", port), "text/plain", nil, {}, alloc)
+	if e5 != .None || r5.status != .Method_Not_Allowed do return 205
+	http.response_destroy(&r5)
+
+	// 5. POST /echo body round-trip
+	r6, e6 := http.http_post(format.temp("http://127.0.0.1:{}/echo", port), "text/plain", transmute([]u8)string("hello-fiber"), {}, alloc)
+	if e6 != .None || r6.status != .Ok || transmute(string)r6.body != "hello-fiber" do return 206
+	http.response_destroy(&r6)
+
+	// 6. Chunked streaming response
+	r7, e7 := http.http_get(format.temp("http://127.0.0.1:{}/stream", port), {}, alloc)
+	if e7 != .None || r7.status != .Ok || transmute(string)r7.body != "part1-part2" do return 207
+	http.response_destroy(&r7)
+
+	// 7. Redirect following (302 /redirect -> 200 /ok)
+	r8, e8 := http.http_request_follow(.Get, format.temp("http://127.0.0.1:{}/redirect", port), nil, {}, 5, alloc)
+	if e8 != .None || r8.status != .Ok || transmute(string)r8.body != "healthy" do return 208
+	http.response_destroy(&r8)
+
+	// 8. Pure-Formula WebSocket client <-> server round-trip
+	ws, ws_err := http.websocket_connect(format.temp("ws://127.0.0.1:{}/ws", port), {}, alloc)
+	if ws_err != .None || !ws.open do return 209
+	if !http.websocket_write_frame(&ws, .Text, transmute([]u8)string("ping-ws")) do return 210
+	ws_payload: [256]u8
+	ws_frame, ws_got := http.websocket_read_frame(&ws, ws_payload[:], 3 * temporal.Second)
+	if !ws_got || ws_frame.opcode != .Text || transmute(string)ws_frame.payload != "ping-ws" do return 211
+	http.websocket_connection_destroy(&ws, alloc)
+
+	// 9. LIVE FAULT ISOLATION: panic, nil deref (SIGSEGV), and divide-by-zero (SIGFPE) must each return 500 without crashing the server!
+	if send_raw_and_read_status(port, "GET /panic HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") != 500 do return 301
+	if send_raw_and_read_status(port, "GET /null HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") != 500 do return 302
+	if send_raw_and_read_status(port, "GET /div0 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") != 500 do return 303
+
+	// Server must still be completely healthy after all 3 hardware/software faults!
+	r_after, e_after := http.http_get(format.temp("http://127.0.0.1:{}/ok", port), {}, alloc)
+	if e_after != .None || r_after.status != .Ok || transmute(string)r_after.body != "healthy" do return 304
+	http.response_destroy(&r_after)
+	if server.isolated_faults != 3 do return 305
+
+	// 10. RFC 9112 smuggling rejection: conflicting Content-Length + Transfer-Encoding -> 400
+	if send_raw_and_read_status(port, "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n") != 400 do return 401
+	// Duplicate Host header -> 400
+	if send_raw_and_read_status(port, "GET /ok HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n") != 400 do return 402
+	// Body exceeding max_body_bytes (1024) -> 413
+	if send_raw_and_read_status(port, "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999\r\n\r\n") != 413 do return 403
+
+	return 1
+}

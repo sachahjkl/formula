@@ -24,7 +24,7 @@
 // 	socket.udp_close(&empty_udp)
 // 	socket.close(&empty_stream)
 // 	assert(socket.Socket_Error.None != socket.Socket_Error.Timed_Out)
-// 	assert(len(socket.WS2_32_PROCEDURES) == 17)
+// 	assert(len(socket.WS2_32_PROCEDURES) == 18)
 // 	return 0
 // }
 // ```
@@ -53,6 +53,7 @@ Socket_Error :: enum u8 {
 	Closed          = 7,
 	Timed_Out       = 8,
 	Io_Error        = 9,
+	Would_Block     = 10,
 }
 
 // Portable OS socket handle whose zero value represents a closed socket.
@@ -82,6 +83,7 @@ Socket_Option :: enum u8 {
 	Send_Timeout    = 1,
 	Reuse_Address   = 2,
 	TCP_Nodelay     = 3,
+	Non_Blocking    = 4,
 }
 
 // Half-close direction passed to `shutdown`.
@@ -111,6 +113,7 @@ WS2_32_PROCEDURES :: [?]string{
 	"getsockname",
 	"WSAPoll",
 	"shutdown",
+	"ioctlsocket",
 }
 
 // ============================================================================
@@ -226,6 +229,8 @@ decode_sockaddr :: proc "contextless" (
 	WIN_WSAECONNRESET :: i32(10054)
 	@(private)
 	WIN_WSAETIMEDOUT :: i32(10060)
+	@(private)
+	WIN_FIONBIO :: u32(0x8004667E)
 
 	@(private)
 	Win_Poll_Descriptor :: struct {
@@ -255,6 +260,7 @@ decode_sockaddr :: proc "contextless" (
 		WSAPoll         :: proc "win64" (descriptors: rawptr, descriptor_count: u32, timeout_milliseconds: i32) -> i32 ---
 		@(link_name = "shutdown")
 		win_shutdown    :: proc "win64" (descriptor: uintptr, how: i32) -> i32 ---
+		ioctlsocket     :: proc "win64" (descriptor: uintptr, command: u32, argument: ^u32) -> i32 ---
 	}
 
 	@(private)
@@ -616,6 +622,142 @@ tcp_write_all :: proc "contextless" (stream: Tcp_Stream, data: []u8) -> Socket_E
 // Sets send and receive timeouts on `stream` (`<= 0` disables timeout).
 tcp_set_timeout :: proc "contextless" (stream: Tcp_Stream, timeout: temporal.Duration) -> Socket_Error {
 	return handle_set_timeout(stream.handle, timeout)
+}
+
+// Enables or disables non-blocking I/O mode on a `Socket_Handle`.
+@(private)
+handle_set_nonblocking :: proc "contextless" (handle: Socket_Handle, nonblocking: bool) -> Socket_Error {
+	if !handle.open do return .Closed
+	#if USE_WINDOWS {
+		mode := u32(nonblocking ? 1 : 0)
+		if ioctlsocket(handle.raw, WIN_FIONBIO, &mode) != 0 do return .Io_Error
+		return .None
+	} else #if USE_LINUX {
+		flags, get_err := linux.fcntl_getfl(i32(handle.raw), linux.F_GETFL)
+		if get_err != .NONE do return .Io_Error
+		updated := nonblocking ? (flags + {.NONBLOCK}) : (flags - {.NONBLOCK})
+		if linux.fcntl_setfl(i32(handle.raw), linux.F_SETFL, updated) != .NONE do return .Io_Error
+		return .None
+	} else {
+		return .Unsupported
+	}
+}
+
+// Enables or disables non-blocking mode on `stream`.
+tcp_set_nonblocking :: proc "contextless" (stream: Tcp_Stream, nonblocking: bool) -> Socket_Error {
+	return handle_set_nonblocking(stream.handle, nonblocking)
+}
+
+// Enables or disables non-blocking mode on `listener`.
+listener_set_nonblocking :: proc "contextless" (listener: Tcp_Listener, nonblocking: bool) -> Socket_Error {
+	return handle_set_nonblocking(listener.handle, nonblocking)
+}
+
+// Accepts one incoming TCP connection on a non-blocking `listener`, returning `.Would_Block` when none is queued.
+@(require_results)
+tcp_accept_nonblocking :: proc "contextless" (listener: Tcp_Listener) -> (stream: Tcp_Stream, peer: net.Socket_Address, err: Socket_Error) {
+	if !listener.handle.open do return {}, {}, .Closed
+	#if USE_WINDOWS {
+		storage: Sockaddr_Storage
+		length := i32(size_of(Sockaddr_Storage))
+		client := accept(listener.handle.raw, rawptr(&storage), &length)
+		if client == WIN_INVALID_SOCKET {
+			code := WSAGetLastError()
+			if code == WIN_WSAEWOULDBLOCK do return {}, {}, .Would_Block
+			if code == WIN_WSAETIMEDOUT do return {}, {}, .Timed_Out
+			return {}, {}, .Accept_Failed
+		}
+		if !win_startup() {
+			_ = closesocket(client)
+			return {}, {}, .Accept_Failed
+		}
+		peer_addr, _ := decode_sockaddr(&storage, u32(length), u16(WIN_AF_INET6))
+		accepted := Tcp_Stream{handle = Socket_Handle{raw = client, open = true}}
+		_ = tcp_set_nonblocking(accepted, true)
+		return accepted, peer_addr, .None
+	} else #if USE_LINUX {
+		for {
+			storage: Sockaddr_Storage
+			length := u32(size_of(Sockaddr_Storage))
+			client := linux.socket_accept(i32(listener.handle.raw), rawptr(&storage), &length, linux.SOCK_CLOEXEC | linux.SOCK_NONBLOCK)
+			if client == linux.EINTR do continue
+			if client < 0 {
+				if client == linux.EAGAIN do return {}, {}, .Would_Block
+				if client == linux.ETIMEDOUT do return {}, {}, .Timed_Out
+				return {}, {}, .Accept_Failed
+			}
+			peer_addr, _ := decode_sockaddr(&storage, length, u16(linux.AF_INET6))
+			return Tcp_Stream{handle = Socket_Handle{raw = uintptr(client), open = true}}, peer_addr, .None
+		}
+	} else {
+		return {}, {}, .Unsupported
+	}
+}
+
+// Non-blocking read from `stream`, returning `.Would_Block` when no bytes are immediately available.
+@(require_results)
+tcp_read_nonblocking :: proc "contextless" (stream: Tcp_Stream, buffer: []u8) -> (bytes_read: int, err: Socket_Error) {
+	if !stream.handle.open do return 0, .Closed
+	if len(buffer) == 0 do return 0, .None
+	#if USE_WINDOWS {
+		chunk := len(buffer)
+		if chunk > 0x7FFF_FFFF do chunk = 0x7FFF_FFFF
+		count := recv(stream.handle.raw, raw_data(buffer), i32(chunk), 0)
+		if count == 0 do return 0, .Closed
+		if count < 0 {
+			code := WSAGetLastError()
+			if code == WIN_WSAEWOULDBLOCK do return 0, .Would_Block
+			if code == WIN_WSAETIMEDOUT do return 0, .Timed_Out
+			if code == WIN_WSAECONNRESET do return 0, .Closed
+			return 0, .Io_Error
+		}
+		return int(count), .None
+	} else #if USE_LINUX {
+		for {
+			count := linux.socket_receive_from(i32(stream.handle.raw), buffer, 0, nil, nil)
+			if count == linux.EINTR do continue
+			if count == 0 do return 0, .Closed
+			if count < 0 {
+				if count == linux.EAGAIN do return 0, .Would_Block
+				return 0, linux_classify_io_error(count)
+			}
+			return int(count), .None
+		}
+	} else {
+		return 0, .Unsupported
+	}
+}
+
+// Non-blocking write to `stream`, returning `.Would_Block` when the kernel send buffer is full.
+@(require_results)
+tcp_write_nonblocking :: proc "contextless" (stream: Tcp_Stream, data: []u8) -> (bytes_written: int, err: Socket_Error) {
+	if !stream.handle.open do return 0, .Closed
+	if len(data) == 0 do return 0, .None
+	#if USE_WINDOWS {
+		chunk := len(data)
+		if chunk > 0x7FFF_FFFF do chunk = 0x7FFF_FFFF
+		count := send(stream.handle.raw, raw_data(data), i32(chunk), 0)
+		if count < 0 {
+			code := WSAGetLastError()
+			if code == WIN_WSAEWOULDBLOCK do return 0, .Would_Block
+			if code == WIN_WSAETIMEDOUT do return 0, .Timed_Out
+			if code == WIN_WSAECONNRESET do return 0, .Closed
+			return 0, .Io_Error
+		}
+		return int(count), .None
+	} else #if USE_LINUX {
+		for {
+			count := linux.socket_send_to(i32(stream.handle.raw), data, linux.MSG_NOSIGNAL, nil, 0)
+			if count == linux.EINTR do continue
+			if count < 0 {
+				if count == linux.EAGAIN do return 0, .Would_Block
+				return 0, linux_classify_io_error(count)
+			}
+			return int(count), .None
+		}
+	} else {
+		return 0, .Unsupported
+	}
 }
 
 // Sets accept timeout on `listener` (`<= 0` disables timeout).
