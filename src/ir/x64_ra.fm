@@ -13,13 +13,10 @@ REG_SPILLED :: u8(0xFF)
 
 RA_HW_REG_COUNT           :: 16
 RA_GPR_COUNT              :: 12
-RA_GPR_COUNT_NO_R15       :: 11
 RA_XMM_COUNT              :: 14
 RA_NO_POS                 :: IR_NO_INDEX
 RA_NO_INTERVAL            :: IR_NO_INDEX
 RA_FORBID_ALL_REGS        :: u32(0xFFFF)
-RA_WIN64_CALLER_XMM_MASK  :: u32((1 << 2) | (1 << 3) | (1 << 4) | (1 << 5))
-RA_WIN64_FIRST_CALLEE_XMM :: u8(6)
 RA_LCSSA_MIN_GPR_PHIS     :: u32(4)
 RA_LCSSA_MAX_ESCAPED      :: 64
 RA_INLINE_MEMOP_MAX_BYTES :: u32(64)
@@ -46,6 +43,35 @@ HW_R12 :: u8(12)
 HW_R13 :: u8(13)
 HW_R14 :: u8(14)
 HW_R15 :: u8(15)
+
+// The registers that one procedure must give back and that each call in it destroys. The selector computes them from
+// the `Abi_Descriptor` of the procedure and of each callee, so the allocator knows no calling convention by name.
+X64_Convention :: struct {
+	preserved_gprs: u32, // hardware bit masks of the registers that the caller finds unchanged
+	preserved_xmms: u32,
+	return_gprs:    u32, // the registers that hold the result at the epilogue: never restored
+	return_xmms:    u32,
+	fixed_gprs:     u32, // the registers that the selection writes besides its scratch: r15 at the entry
+	// `--no-simd`: a block copy goes through `rep movsb`, and the selection touches an XMM register only for a value
+	// that is a float or a vector in the source.
+	no_simd:        bool,
+	call_gprs:      []u32, // for each call or intrinsic value: the registers that it destroys
+	call_xmms:      []u32,
+}
+
+// The registers that the selection writes outside the allocation: rax and rcx are the scratch of each instruction and
+// rdx holds the high half of a division; xmm0 and xmm1 are the float scratch.
+X64_SCRATCH_GPRS :: u32((1 << HW_RAX) | (1 << HW_RCX) | (1 << HW_RDX))
+X64_SCRATCH_XMMS :: u32((1 << 0) | (1 << 1))
+X64_STRING_GPRS  :: u32((1 << HW_RSI) | (1 << HW_RDI))
+X64_ALL_GPRS     :: u32(0xFFFF)
+X64_ALL_XMMS     :: u32(0xFFFF)
+X64_SYSV_PRESERVED_GPRS :: u32((1 << HW_RBX) | (1 << HW_RBP) | (1 << HW_R12) | (1 << HW_R13) | (1 << HW_R14) | (1 << HW_R15))
+
+// The convention of a SysV procedure whose calls all go to SysV procedures, for a reader that has no descriptor.
+x64_convention_sysv :: proc() -> X64_Convention {
+	return X64_Convention{preserved_gprs = X64_SYSV_PRESERVED_GPRS, return_gprs = u32(1) << HW_RAX, return_xmms = 1}
+}
 
 X64_Allocation :: struct {
 	block_order:       []Block_Id,
@@ -175,10 +201,29 @@ ra_has_pos_in_range :: proc(list: ^U32_List, lo: u32, hi: u32, inclusive_hi: boo
 	return p <= hi if inclusive_hi else p < hi
 }
 
+// The union of the registers that the calls strictly between `lo` and `hi` destroy.
+ra_call_masks_in_range :: proc(positions: ^U32_List, gpr_masks: ^U32_List, xmm_masks: ^U32_List, lo: u32, hi: u32) -> (gprs: u32, xmms: u32) #no_bounds_check {
+	left := u32(0)
+	right := positions.count
+	for left < right {
+		mid := left + ((right - left) >> 1)
+		if positions.items[mid] <= lo {
+			left = mid + 1
+		} else {
+			right = mid
+		}
+	}
+	for index := left; index < positions.count && positions.items[index] < hi; index += 1 {
+		gprs |= gpr_masks.items[index]
+		xmms |= xmm_masks.items[index]
+	}
+	return gprs, xmms
+}
+
 // Live-range splitting at exits of call-free hot loops when a call occurs after the loop:
 // inserts a 1-pred LCSSA Phi in the single-pred exit block (via a Jump edge block) so
 // hot inner-loop values do not cross outer cold calls and can use all caller-saved registers.
-x64_split_call_free_loop_exits :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg, is_win64: bool) -> bool #no_bounds_check {
+x64_split_call_free_loop_exits :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg, xmm_survive_calls: bool) -> bool #no_bounds_check {
 	if cfg.loop_count == 0 do return false
 
 	// Quick check: does the function contain any call, and what is the max RPO of a call block?
@@ -220,7 +265,7 @@ x64_split_call_free_loop_exits :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg, is_
 				hdr_gpr_phis += 1
 			}
 		}
-		if hdr_gpr_phis < RA_LCSSA_MIN_GPR_PHIS && (is_win64 || hdr_xmm_phis == 0) do continue
+		if hdr_gpr_phis < RA_LCSSA_MIN_GPR_PHIS && (xmm_survive_calls || hdr_xmm_phis == 0) do continue
 
 		// Check loop has no calls and exactly one exit edge (exit_src -> exit_dst).
 		loop_has_call := false
@@ -316,7 +361,7 @@ x64_split_call_free_loop_exits :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg, is_
 			}
 		}
 		// Only split when live-out values exceed callee-saved capacity (or XMMs on SysV where all XMMs are caller-saved).
-		if escaped_gprs < RA_LCSSA_MIN_GPR_PHIS && (is_win64 || escaped_xmms == 0) do continue
+		if escaped_gprs < RA_LCSSA_MIN_GPR_PHIS && (xmm_survive_calls || escaped_xmms == 0) do continue
 
 		// Insert `exit_edge` (`Jump(exit_dst)`) between `exit_src` and `exit_dst`.
 		exit_edge := ir_block_add(function)
@@ -554,16 +599,20 @@ Ra_Interval :: struct {
 	max_use_depth:      u8,       // maximum non-cold natural loop depth of any def or use
 	is_xmm:             bool,
 	no_call:            bool, // crosses a Call
+	call_gprs:          u32,  // the registers that the calls it crosses destroy
+	call_xmms:          u32,
 	no_rdx:             bool, // crosses a Divide/Remainder
 	no_rep:             bool, // crosses a Copy/Zero/Move_Memory/Fill_Zero
 }
 
-x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: bool, reserve_sret_slot: bool, cpu_x86_64_v3: bool = false) -> (alloc: X64_Allocation, ok: bool) #no_bounds_check {
+x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, convention: ^X64_Convention, reserve_sret_slot: bool, cpu_x86_64_v3: bool = false) -> (alloc: X64_Allocation, ok: bool) #no_bounds_check {
 	x64_split_critical_edges(function)
 	cfg, cfg_ok := ir_cfg_compute(function, arena)
 	if #unlikely(!cfg_ok) do return X64_Allocation{}, false
 
-	if x64_split_call_free_loop_exits(function, &cfg, is_win64) {
+	// A procedure that keeps float registers across its calls has less need to split its loop exits.
+	xmm_survive_calls := convention.preserved_xmms != 0
+	if x64_split_call_free_loop_exits(function, &cfg, xmm_survive_calls) {
 		cfg, cfg_ok = ir_cfg_compute(function, arena)
 		if #unlikely(!cfg_ok) do return X64_Allocation{}, false
 	}
@@ -601,8 +650,12 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 		bend[b] = 0
 	}
 
-	// Track positions of Calls, Div/Rem, and Rep-string instructions for clobber checks.
+	// Track positions of Calls, Div/Rem, and Rep-string instructions for clobber checks. Each call keeps the registers
+	// that it destroys, in the order of its position.
 	call_positions := U32_List{}
+	call_gpr_masks := U32_List{}
+	call_xmm_masks := U32_List{}
+	calls_differ := false
 	div_positions := U32_List{}
 	rep_positions := U32_List{}
 
@@ -625,7 +678,14 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 			}
 			vpos[v] = cur_pos
 			if ir_op_is_call(op) {
+				gpr_mask := convention.call_gprs[v] if int(v) < len(convention.call_gprs) else (X64_ALL_GPRS &~ X64_SYSV_PRESERVED_GPRS)
+				xmm_mask := convention.call_xmms[v] if int(v) < len(convention.call_xmms) else X64_ALL_XMMS
+				if call_positions.count > 0 && (gpr_mask != call_gpr_masks.items[0] || xmm_mask != call_xmm_masks.items[0]) {
+					calls_differ = true
+				}
 				u32_list_push(arena, &call_positions, cur_pos)
+				u32_list_push(arena, &call_gpr_masks, gpr_mask)
+				u32_list_push(arena, &call_xmm_masks, xmm_mask)
 			} else if op == .Divide || op == .Remainder || op == .Mul_High || (!cpu_x86_64_v3 && op == .Count_Ones) {
 				if !ir_type_is_float(function.types[v]) {
 					u32_list_push(arena, &div_positions, cur_pos)
@@ -634,7 +694,7 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 				u32_list_push(arena, &rep_positions, cur_pos)
 			} else if op == .Zero && function.operand_c[v] > RA_INLINE_MEMOP_MAX_BYTES {
 				u32_list_push(arena, &rep_positions, cur_pos)
-			} else if op == .Copy && (function.operand_c[v] > RA_INLINE_MEMOP_MAX_BYTES || (function.operand_c[v] & 3) != 0) {
+			} else if op == .Copy && (convention.no_simd || function.operand_c[v] > RA_INLINE_MEMOP_MAX_BYTES || (function.operand_c[v] & 3) != 0) {
 				u32_list_push(arena, &rep_positions, cur_pos)
 			}
 			cur_pos += 2
@@ -1021,6 +1081,12 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 		if call_positions.count > 0 {
 			if ra_has_pos_in_range(&call_positions, iv.start, iv.end, false) {
 				iv.no_call = true
+				if calls_differ {
+					iv.call_gprs, iv.call_xmms = ra_call_masks_in_range(&call_positions, &call_gpr_masks, &call_xmm_masks, iv.start, iv.end)
+				} else {
+					iv.call_gprs = call_gpr_masks.items[0]
+					iv.call_xmms = call_xmm_masks.items[0]
+				}
 			}
 		}
 		if !iv.is_xmm {
@@ -1063,32 +1129,22 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 		gap /= 3
 	}
 
-	// Register pool order:
-	// Caller-saved registers first (zero prologue save/restore cost!), then callee-saved!
-	// 12 GPRs (11 if `uses_context` or any call reserves R15 so implicit `&context` passes through to callees):
+	// The order of the 12 GPRs: a register that the procedure need not preserve comes first, as it costs no save. R15
+	// comes last, and only when no context and no call needs it (a call passes the implicit context in it).
 	reserve_r15 := function.uses_context || call_positions.count > 0
+	free_order := [12]u8{HW_R10, HW_R11, HW_R8, HW_R9, HW_RSI, HW_RDI, HW_RDX, HW_RBX, HW_R12, HW_R13, HW_R14, HW_R15}
+	saved_order := [12]u8{HW_RBX, HW_R12, HW_R13, HW_R14, HW_RSI, HW_RDI, HW_R10, HW_R11, HW_R8, HW_R9, HW_RDX, HW_R15}
 	gpr_pool: [RA_GPR_COUNT]u8
 	gpr_count := u32(0)
-	if is_win64 {
-		// Win64 caller-saved: R10, R11, R8, R9, RDX; callee-saved: RBX, R12, R13, R14, R15, RSI, RDI
-		gpr_pool[0] = HW_R10; gpr_pool[1] = HW_R11; gpr_pool[2] = HW_R8; gpr_pool[3] = HW_R9; gpr_pool[4] = HW_RDX
-		gpr_pool[5] = HW_RBX; gpr_pool[6] = HW_R12; gpr_pool[7] = HW_R13; gpr_pool[8] = HW_R14
-		gpr_pool[9] = HW_RSI; gpr_pool[10] = HW_RDI
-		gpr_count = RA_GPR_COUNT_NO_R15
-		if !reserve_r15 {
-			gpr_pool[11] = HW_R15
-			gpr_count = RA_GPR_COUNT
-		}
-	} else {
-		// SysV caller-saved: R10, R11, R8, R9, RSI, RDI, RDX; callee-saved: RBX, R12, R13, R14, R15
-		gpr_pool[0] = HW_R10; gpr_pool[1] = HW_R11; gpr_pool[2] = HW_R8; gpr_pool[3] = HW_R9
-		gpr_pool[4] = HW_RSI; gpr_pool[5] = HW_RDI; gpr_pool[6] = HW_RDX
-		gpr_pool[7] = HW_RBX; gpr_pool[8] = HW_R12; gpr_pool[9] = HW_R13; gpr_pool[10] = HW_R14
-		gpr_count = RA_GPR_COUNT_NO_R15
-		if !reserve_r15 {
-			gpr_pool[11] = HW_R15
-			gpr_count = RA_GPR_COUNT
-		}
+	for r in free_order {
+		if (convention.preserved_gprs & (u32(1) << r)) != 0 || (r == HW_R15 && reserve_r15) do continue
+		gpr_pool[gpr_count] = r
+		gpr_count += 1
+	}
+	for r in saved_order {
+		if (convention.preserved_gprs & (u32(1) << r)) == 0 || (r == HW_R15 && reserve_r15) do continue
+		gpr_pool[gpr_count] = r
+		gpr_count += 1
 	}
 	// 14 XMMs: XMM2..XMM15 (Win64: XMM2..XMM5 caller-saved, XMM6..XMM15 callee-saved; SysV: all caller-saved).
 	xmm_pool := [RA_XMM_COUNT]u8{2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
@@ -1137,21 +1193,16 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 		forbid := u32(0)
 		if iv.is_xmm {
 			if iv.no_call {
-				if is_win64 && function.types[iv.value] != .Vector_256 && function.types[iv.value] != .Vector_512 {
-					// XMM2..XMM5 are caller-saved on Win64; XMM6..XMM15 low 128 bits survive calls (upper YMM bits do not).
-					forbid |= RA_WIN64_CALLER_XMM_MASK
+				if function.types[iv.value] != .Vector_256 && function.types[iv.value] != .Vector_512 {
+					forbid |= iv.call_xmms
 				} else {
-					// SysV (and Win64 YMM upper halves): all caller-saved!
+					// A callee keeps at most the low 128 bits of an XMM register.
 					forbid = RA_FORBID_ALL_REGS
 				}
 			}
 		} else {
 			if iv.no_call {
-				if is_win64 {
-					forbid |= (1 << HW_R8) | (1 << HW_R9) | (1 << HW_R10) | (1 << HW_R11) | (1 << HW_RDX)
-				} else {
-					forbid |= (1 << HW_RSI) | (1 << HW_RDI) | (1 << HW_R8) | (1 << HW_R9) | (1 << HW_R10) | (1 << HW_R11) | (1 << HW_RDX)
-				}
+				forbid |= iv.call_gprs
 			}
 			if iv.no_rdx {
 				forbid |= (1 << HW_RDX)
@@ -1361,28 +1412,39 @@ x64_allocate :: proc(function: ^Ir_Function, arena: ^memory.Arena, is_win64: boo
 		reserve_sret_slot = reserve_sret_slot,
 	}
 
-	// Record callee-saved GPRs and XMMs to save/restore in prologue/epilogue.
-	callee_gprs_sysv := [5]u8{HW_RBX, HW_R12, HW_R13, HW_R14, HW_R15}
-	callee_gprs_win64 := [7]u8{HW_RBX, HW_RSI, HW_RDI, HW_R12, HW_R13, HW_R14, HW_R15}
-	if is_win64 {
-		for r in callee_gprs_win64 {
-			if (used_gpr_mask & (u32(1) << r)) != 0 {
-				result.saved_gprs[result.saved_gpr_count] = r
-				result.saved_gpr_count += 1
-			}
-		}
-		for r in RA_WIN64_FIRST_CALLEE_XMM ..< u8(RA_HW_REG_COUNT) {
-			if (used_xmm_mask & (u32(1) << r)) != 0 {
-				result.saved_xmms[result.saved_xmm_count] = r
-				result.saved_xmm_count += 1
-			}
-		}
+	// The prologue saves each register that the procedure must preserve and that its code writes: the allocation, the
+	// scratch of the selection, the string instructions, and what its calls destroy. A register that holds the result
+	// at the epilogue is not restored.
+	written_gprs := used_gpr_mask | X64_SCRATCH_GPRS | convention.fixed_gprs
+	written_xmms := used_xmm_mask
+	if !convention.no_simd {
+		written_xmms |= X64_SCRATCH_XMMS
 	} else {
-		for r in callee_gprs_sysv {
-			if (used_gpr_mask & (u32(1) << r)) != 0 {
-				result.saved_gprs[result.saved_gpr_count] = r
-				result.saved_gpr_count += 1
+		for v in u32(0) ..< vcount {
+			if function.ops[v] != .Nop && ir_type_is_xmm(function.types[v]) {
+				written_xmms |= X64_SCRATCH_XMMS
+				break
 			}
+		}
+	}
+	if rep_positions.count > 0 do written_gprs |= X64_STRING_GPRS
+	for ci in u32(0) ..< call_gpr_masks.count {
+		written_gprs |= call_gpr_masks.items[ci]
+		written_xmms |= call_xmm_masks.items[ci]
+	}
+	saved_gprs := convention.preserved_gprs & written_gprs &~ convention.return_gprs &~ ((u32(1) << HW_RSP) | (u32(1) << HW_RBP))
+	saved_xmms := convention.preserved_xmms & written_xmms &~ convention.return_xmms
+	save_order := [14]u8{HW_RBX, HW_RSI, HW_RDI, HW_R12, HW_R13, HW_R14, HW_R15, HW_RAX, HW_RCX, HW_RDX, HW_R8, HW_R9, HW_R10, HW_R11}
+	for r in save_order {
+		if (saved_gprs & (u32(1) << r)) != 0 {
+			result.saved_gprs[result.saved_gpr_count] = r
+			result.saved_gpr_count += 1
+		}
+	}
+	for r in u8(0) ..< u8(RA_HW_REG_COUNT) {
+		if (saved_xmms & (u32(1) << r)) != 0 {
+			result.saved_xmms[result.saved_xmm_count] = r
+			result.saved_xmm_count += 1
 		}
 	}
 
