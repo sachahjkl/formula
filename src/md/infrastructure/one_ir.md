@@ -328,7 +328,7 @@ compile_to_wasm ─▶ wasm_compile_function             (step 6)
 - **`#run` interprets the IR.** The interpreter keeps the properties of [../features/metaprogramming.md](../features/metaprogramming.md), "The interpreter": its own arena, virtual addresses (memory at `1 << 32`, rodata at `2 << 32`, data at `3 << 32`, procedure `i` at `(4 << 32) + 16 i`), bounded steps and depth, and the procedures of `base:compiler`. Only the reader of the program changes.
 - **The native `#run` of `--impure` goes through the x64 selection of the same IR.** It stays opt-in.
 - **WASM is a second selector of the IR.** Its structured control flow comes from a stackifier on the CFG of the IR ("Beyond Relooper", Ramsey, 2022). The selector stays a selector: it does not lower a construct of the language.
-- **The trap messages (bounds, `unreachable`, assertions) come from the IR.** Their file, line and procedure name are operands of the trap instruction, so each path prints the same text.
+- **The trap messages (bounds, `unreachable`, assertions) come from the IR.** Their file, line and procedure name are operands of the trap instruction, so each path prints the same text. A `Bounds` op keeps its token in `operand_c` and its file and procedure in `constants` (`bounds_place`): inlining moves the op with its place, so a check that release inlines into another procedure, even of another file, reports its own. Refused: the place of the procedure that the selector emits, which gave the name of the caller and read the token in the file of the caller (`tests/bounds_place_inlined.fm`).
 
 ## Subtleties
 
