@@ -155,7 +155,7 @@ Local_Const :: struct {
 }
 
 EXPAND_MAX_DEPTH         :: u32(64)
-BODY_MAX_SCOPES          :: 512
+BODY_INLINE_BINDINGS     :: 512
 BODY_MAX_LEX_SCOPES      :: 512
 BODY_MAX_SCOPE_DEPTH     :: 128
 BODY_MAX_LOCAL_CONSTS    :: 128
@@ -187,7 +187,12 @@ Body_Checker :: struct {
 	module_index:         Module_Id,
 	proc_symbol:          u32,
 	proc_type:            Type_Id,
-	scopes:               [BODY_MAX_SCOPES]Scope_Binding,
+	// The names in scope. The first `BODY_INLINE_BINDINGS` live in the record, so a usual body allocates nothing;
+	// past them, all move to `spilled_bindings` in the arena of the program, which grows with no limit. Read them
+	// through `body_bindings`.
+	inline_bindings:      [BODY_INLINE_BINDINGS]Scope_Binding,
+	spilled_bindings:     [^]Scope_Binding,
+	binding_capacity:     u32,
 	scope_count:          u32,
 	lex_scopes:           [BODY_MAX_LEX_SCOPES]Lexical_Scope,
 	lex_scope_count:      u32,
@@ -228,6 +233,8 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.proc_symbol = proc_symbol
 	bc.proc_type = proc_type
 	bc.scope_count = 0
+	bc.spilled_bindings = nil
+	bc.binding_capacity = 0
 	bc.lex_scope_count = 0
 	bc.current_scope = NO_SCOPE
 	bc.scope_id_stack_count = 0
@@ -457,31 +464,61 @@ expr_is_lvalue :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
 body_add_local :: proc(bc: ^Body_Checker, name: string, tid: Type_Id, is_param: bool, param_index: u32, is_ref: bool = false) -> u32 {
 	body_ensure_root_scope(bc)
 	lid := body_alloc_local_only(bc, name, tid, is_param, param_index, is_ref)
-	if name != "_" && int(bc.scope_count) < len(bc.scopes) {
-		bc.scopes[bc.scope_count] = Scope_Binding{
+	if name != "_" {
+		body_binding_push(bc, Scope_Binding{
 			name     = name,
 			local_id = lid,
 			depth    = bc.scope_depth,
 			scope_id = bc.current_scope,
-		}
-		bc.scope_count += 1
+		})
 	}
 	return lid
+}
+
+// The names in scope, `scope_count` of them. The pointer changes when a push spills, so a caller reads it again
+// after each push.
+body_bindings :: proc(bc: ^Body_Checker) -> [^]Scope_Binding #no_bounds_check {
+	if bc.spilled_bindings != nil do return bc.spilled_bindings
+	return ([^]Scope_Binding)(&bc.inline_bindings[0])
+}
+
+body_binding_push :: proc(bc: ^Body_Checker, binding: Scope_Binding) #no_bounds_check {
+	if bc.spilled_bindings == nil && bc.scope_count < BODY_INLINE_BINDINGS {
+		bc.inline_bindings[bc.scope_count] = binding
+		bc.scope_count += 1
+		return
+	}
+	if bc.spilled_bindings == nil || bc.scope_count == bc.binding_capacity {
+		capacity := bc.binding_capacity * 2 if bc.spilled_bindings != nil else u32(BODY_INLINE_BINDINGS * 2)
+		raw, ok := memory.arena_allocate_bytes_uninitialized(bc.program.arena, int(capacity) * size_of(Scope_Binding), align_of(Scope_Binding))
+		if !ok {
+			program_error(bc.program, bc.file_index, 0, "the arena of the checker is exhausted")
+			return
+		}
+		grown := ([^]Scope_Binding)(raw_data(raw))
+		old := body_bindings(bc)
+		for index in u32(0) ..< bc.scope_count do grown[index] = old[index]
+		bc.spilled_bindings = grown
+		bc.binding_capacity = capacity
+	}
+	bc.spilled_bindings[bc.scope_count] = binding
+	bc.scope_count += 1
 }
 
 body_lookup_local_in_scope :: proc(bc: ^Body_Checker, start_scope: Scope_Id, name: string, local_only: bool) -> (binding_idx: int, found: bool) #no_bounds_check {
 	if bc.scope_count == 0 do return -1, false
 	body_ensure_root_scope(bc)
+	bindings := body_bindings(bc)
 	if !bc.has_hygienic_scopes && !local_only && start_scope == bc.current_scope {
 		for i := int(bc.scope_count) - 1; i >= 0; i -= 1 {
-			if bc.scopes[i].name == name do return i, true
+			if bindings[i].name == name do return i, true
 		}
 		return -1, false
 	}
 	s := start_scope
 	for s != NO_SCOPE {
 		for i := int(bc.scope_count) - 1; i >= 0; i -= 1 {
-			if bc.scopes[i].scope_id == s && bc.scopes[i].name == name {
+			if bindings[i].scope_id == s && bindings[i].name == name {
 				return i, true
 			}
 		}
@@ -498,8 +535,8 @@ body_lookup_local_binding :: proc(bc: ^Body_Checker, name: string) -> (binding_i
 
 body_lookup_local :: proc(bc: ^Body_Checker, name: string) -> (local_id: u32, found: bool) {
 	idx, ok := body_lookup_local_binding(bc, name)
-	if !ok || bc.scopes[idx].is_scope_param do return 0, false
-	return bc.scopes[idx].local_id, true
+	if !ok || body_bindings(bc)[idx].is_scope_param do return 0, false
+	return body_bindings(bc)[idx].local_id, true
 }
 
 body_lookup_local_const_in_scope :: proc(bc: ^Body_Checker, start_scope: Scope_Id, name: string, local_only: bool) -> (idx: int, found: bool) {
@@ -542,7 +579,8 @@ body_scope_is_ancestor :: proc(bc: ^Body_Checker, candidate_scope: Scope_Id, fro
 }
 
 body_pop_scope :: proc(bc: ^Body_Checker) {
-	for bc.scope_count > 0 && bc.scopes[bc.scope_count - 1].depth == bc.scope_depth {
+	bindings := body_bindings(bc)
+	for bc.scope_count > 0 && bindings[bc.scope_count - 1].depth == bc.scope_depth {
 		bc.scope_count -= 1
 	}
 	for bc.local_const_count > 0 && bc.local_consts[bc.local_const_count - 1].depth == bc.scope_depth {
@@ -1256,6 +1294,12 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				}
 			} else {
 			rt := check_expr(bc, n.b, lt)
+			// The lowering checks a divisor that is not a constant; a constant 0 always traps, so it is an error here.
+			if (op_tk == .Slash_Assign || op_tk == .Percent_Assign || op_tk == .Percent_Percent_Assign) && lt != TYPE_INVALID && type_is_integer(p, lt) {
+				if divisor, constant := eval_const_int(p, bc.file_index, n.b); constant && divisor == 0 {
+					program_error(p, bc.file_index, n.token, "a division of constants by zero")
+				}
+			}
 			if !bc.hit_polymorphic_call && lt != TYPE_INVALID && rt != TYPE_INVALID {
 				if p.types[lt].kind == .Simd && op_tk != .Assign {
 					if lt != rt {

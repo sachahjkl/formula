@@ -16,12 +16,12 @@
 ## The two modes
 
 - **One pipeline and one IR.** Both modes lower each procedure to the SSA IR (`ir.lower_procedure`), allocate its registers (`ir.x64_allocate`, `src/ir/x64_ra.fm`) and select its instructions (`ssa_emit_procedure`, `src/codegen/ssa_emit.fm`). Every other phase is the same code in both modes.
-- **Debug runs no pass.** The lowering folds constants as it builds each instruction; nothing else changes the IR before the allocation.
+- **Debug runs no pass.** The lowering folds constants as it builds each instruction; nothing else changes the IR before the allocation. The lowering does not read the mode: it gives the same IR to each mode.
 - **Release runs `ir.optimize_release`** (`src/ir/opt_pipeline.fm`) between the lowering and the allocation ("The optimisations").
 - **The allocator and the selector are the same in both modes.** Debug code gets the weights, the hints and the block order of release. If the debug build misses its floor, [one_ir.md](one_ir.md) ("Refused forms") gives the answer.
 - **One code generator, no fallback.** `emit_procedure` (`src/codegen/parallel.fm`) is the one seam: an `#asm` procedure is written as it is (`asm.fm`), and every other procedure goes through the IR. A procedure that the lowering, the check of its calling convention or the allocator refuses is an internal compiler error: `procedure_refusal_report` names the procedure, the construct and the line of the compiler that refused it, in symbol order, and the build fails. `--no-simd` is a flag of the passes and of the selection, not of a path ([one_ir.md](one_ir.md), "Step 2, conventions, the startup and `--no-simd`").
 - **The semantics are the same.** The bounds checks, the integer rules and the float results do not change with the mode ([../features/language.md](../features/language.md), "Semantics"). A test that passes in one mode and fails in the other is a fault of the compiler. `selfhost_test` runs each test in debug, `--release` and `--release --cpu=x86-64-v3`.
-- **Debug adds checks of the program.** `lower_debug_check` checks overlapping `#no_alias` slice parameters, and relative pointers that do not fit their width. Release omits these checks.
+- **Debug adds checks of the program.** `lower_debug_check` checks overlapping `#no_alias` slice parameters, and relative pointers that do not fit their width. The lowering marks them, and the first pass of release removes them (`opt_debug_checks_remove`).
 - **Each mode is deterministic.** The two modes give different bytes; each one gives the same bytes at each build.
 
 ## The pipeline

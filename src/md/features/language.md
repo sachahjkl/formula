@@ -169,7 +169,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 
 - **Atomics** are the intrinsics of Odin that modus uses (15 kinds; `atomic_load` alone has 603 uses in 67 files): `intrinsics.atomic_load_explicit(p, .Acquire)`, `atomic_store_explicit`, `atomic_add_explicit`, `atomic_compare_exchange_strong_explicit`, `atomic_exchange_explicit`, `atomic_thread_fence`, and the others. Their order argument is a constant. The compiler does not move a memory access across an atomic in the direction that its order forbids.
 - **Volatile access** is `intrinsics.volatile_load(p)` and `volatile_store(p, v)` (86 files of modus): each one is exactly one access of its width, never merged, removed or split. As in Odin, it reaches a value of any type: a float, an array or a record is a copy of its bytes at that place in the order of the program.
-- **`cpuid`, `read_cycle_counter`, `trap`, `debug_trap`, `unreachable`** are intrinsics too.
+- **`cpuid`, `read_cycle_counter`, `trap`, `debug_trap`, `unreachable`** are intrinsics too. `unreachable()` calls the handler of the context with "unreachable code was reached" and its place, then traps; `trap()` traps with no call ([context.md](context.md), "What the context holds").
 
 ## Memory, bits and overflow
 
@@ -213,7 +213,7 @@ These built-in procedures and intrinsics have the semantics of Odin.
 `i128` and `u128` live in two registers. Addition, subtraction, comparison, shifts and the bitwise operations are inline. Multiplication is inline (`mul` and two `imul`). Division and remainder call two procedures of the runtime of formula, written in formula. 31 files of modus use them.
 
 - **The debug mode keeps them in memory**, as a record of two words. The lowering writes each operation on the two halves with the operations of 64 bits of the IR, so the backend and the interpreter need no new instruction. The product of the low halves comes from four products of 32 bits, because the IR has no high multiply yet.
-- **Division is a loop of 128 steps at each site** until the runtime library exists. A division by zero traps; the least value divided by -1 wraps.
+- **Division is a loop of 128 steps at each site** until the runtime library exists. Its divisor is checked as for the other integers ("Semantics").
 
 ## Semantics
 
@@ -221,7 +221,7 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 
 - **Integers wrap** on overflow, as Odin.
 - **A shift by the width or more** gives 0 (or the sign for `>>` on a signed value), as Odin.
-- **A division by zero** traps. The division of the minimum value by -1 wraps.
+- **An integer division or remainder checks its divisor**, in each mode, with no opt-out: `/`, `%`, `%%` and their `op=` forms, at each width. A divisor of zero calls the handler of the context with "division by zero" and the place of the operator, then traps. The least value of a signed type divided by -1 does the same with "the quotient of INT_MIN / -1 does not fit", for the remainder too, as the processor faults on both. A constant divisor of 0 is an error of the check; any other constant needs no check, and -1 checks only the dividend. Before 2026-12-09 a division by zero ended with `SIGFPE` and no report, and the least value divided by -1 wrapped. Refused: the wrap, as the processor faults on it and a quiet wrong quotient is worse than a report; a check in debug only, as a mode must not change the result of a program.
 - **An index out of bounds, or a bound of a slice out of `0..=len` or below the low bound,** calls the bounds handler, unless `#no_bounds_check` is on the procedure or the block. The bounds handler stops the program with the place of the source ([context.md](context.md), "What the context holds").
 - **`target op= right`** computes the place of the target, then runs the right side, then reads the target. A call in the right side that writes the target through a pointer is not lost, in each backend and in `#run`.
 - **The layout of a type** is the layout of Odin for the same declaration: size, alignment, field offsets, the place of a union tag. A test compares the size and the offsets of each type of modus under both compilers ([../infrastructure/translator.md](../infrastructure/translator.md), "The checks").

@@ -34,7 +34,7 @@ The address of the slot goes to `Context_Set`, which no analysis knows as a memo
 ## Subtleties
 
 - **The inliner does not inline a procedure with a push** (`has_push_context`, `opt_inline_calls`). A callee that only reads the context and that is inlined into a function with a push keeps its `Context_Address` at the place of the call, since the caller has `sets_context`.
-- **A bounds check reads `r15` when it fails**: its handler is the one of the context at its place. `Bounds` has an effect, so it stays in order with `Context_Set`.
+- **A bounds check and a reported trap read `r15` when they fail**: the handler is the one of the context at their place. `Bounds` has an effect and `Trap` ends its block, so each stays in order with `Context_Set`.
 - **A trap leaves `r15` changed.** It does not return, so no caller sees it.
 
 ## Refused forms
