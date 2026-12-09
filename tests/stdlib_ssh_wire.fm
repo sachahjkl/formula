@@ -1,0 +1,215 @@
+// host: linux
+#module stdlib_ssh_wire
+
+// Unit tests for `std:net/ssh`: RFC 4251 binary codec, algorithm negotiation,
+// RFC 4253 key derivation, `chacha20-poly1305@openssh.com` and `aes128-gcm@openssh.com`
+// AEAD packet framing, OpenSSH Ed25519 private key parsing, `known_hosts` plain &
+// `|1|` HMAC-SHA1 matching, and `~/.ssh/config` glob resolution.
+
+#import "std:crypto"
+#import "std:crypto/ed25519"
+#import "std:encoding/base"
+#import "std:memory"
+#import "std:net/ssh"
+
+test_wire_codec :: proc() {
+	buf: [256]u8
+	w := ssh.wire_writer_make(buf[:])
+	assert(ssh.wire_write_u8(&w, 42))
+	assert(ssh.wire_write_bool(&w, true))
+	assert(ssh.wire_write_u32(&w, 0x1234_5678))
+	assert(ssh.wire_write_u64(&w, 0x0102_0304_0506_0708))
+	assert(ssh.wire_write_string(&w, "ssh-ed25519"))
+	// mpint with MSB set must prepend 0x00
+	msb_set := [4]u8{0x00, 0x80, 0x12, 0x34}
+	assert(ssh.wire_write_mpint(&w, msb_set[:]))
+	assert(!w.failed)
+
+	r := ssh.wire_reader_make(ssh.wire_written(&w))
+	v8, ok1 := ssh.wire_read_u8(&r); assert(ok1 && v8 == 42)
+	vb, ok2 := ssh.wire_read_bool(&r); assert(ok2 && vb)
+	v32, ok3 := ssh.wire_read_u32(&r); assert(ok3 && v32 == 0x1234_5678)
+	v64, ok4 := ssh.wire_read_u64(&r); assert(ok4 && v64 == 0x0102_0304_0506_0708)
+	vs, ok5 := ssh.wire_read_string(&r); assert(ok5 && vs == "ssh-ed25519")
+	mp, ok6 := ssh.wire_read_bytes(&r)
+	assert(ok6 && len(mp) == 4 && mp[0] == 0x00 && mp[1] == 0x80 && mp[2] == 0x12 && mp[3] == 0x34)
+	assert(ssh.wire_remaining(&r) == 0)
+}
+
+test_negotiation :: proc() {
+	chosen, ok := ssh.negotiate_algorithm(
+		"chacha20-poly1305@openssh.com,aes128-gcm@openssh.com",
+		"aes256-ctr,aes128-gcm@openssh.com,chacha20-poly1305@openssh.com",
+	)
+	assert(ok && chosen == "chacha20-poly1305@openssh.com")
+
+	chosen2, ok2 := ssh.negotiate_algorithm(
+		"chacha20-poly1305@openssh.com,aes128-gcm@openssh.com",
+		"aes128-gcm@openssh.com",
+	)
+	assert(ok2 && chosen2 == "aes128-gcm@openssh.com")
+
+	_, ok3 := ssh.negotiate_algorithm("ssh-ed25519", "ssh-rsa,ecdsa-sha2-nistp256")
+	assert(!ok3)
+	assert(ssh.name_list_contains("curve25519-sha256,kex-strict-s-v00@openssh.com", "kex-strict-s-v00@openssh.com"))
+}
+
+test_packet_roundtrip_suite :: proc(suite: ssh.Cipher_Suite) {
+	shared: [32]u8
+	h: [32]u8
+	sid: [32]u8
+	for i in 0 ..< 32 {
+		shared[i] = u8(i * 7 + 3)
+		h[i] = u8(i * 11 + 5)
+		sid[i] = u8(i * 13 + 1)
+	}
+
+	tx: ssh.Cipher_State
+	rx: ssh.Cipher_State
+	ssh.cipher_state_init(&tx, suite, shared, h, sid, true, 0)
+	ssh.cipher_state_init(&rx, suite, shared, h, sid, true, 0)
+	defer ssh.cipher_state_wipe(&tx)
+	defer ssh.cipher_state_wipe(&rx)
+
+	wire_buf: [2048]u8
+	dec_buf: [2048]u8
+
+	for seq in 0 ..< 16 {
+		msg_len := 1 + seq * 37
+		msg: [1024]u8
+		for j in 0 ..< msg_len {
+			msg[j] = u8((seq * 29 + j * 17) & 0xFF)
+		}
+
+		wire, eerr := ssh.packet_encode(wire_buf[:], &tx, msg[:msg_len])
+		assert(eerr == .None)
+
+		// Corrupting any byte of an encrypted packet must fail authentication.
+		if suite != .None {
+			corrupted: [2048]u8
+			_ = memory.bytes_copy(corrupted[:len(wire)], wire)
+			corrupted[len(wire) - 1] ~= 0x01
+			rx_copy := rx
+			_, _, cerr := ssh.packet_decode(dec_buf[:], &rx_copy, corrupted[:len(wire)])
+			assert(cerr == .Authentication_Failed)
+		}
+
+		dec, consumed, derr := ssh.packet_decode(dec_buf[:], &rx, wire)
+		assert(derr == .None && consumed == len(wire) && len(dec) == msg_len)
+		assert(crypto.constant_time_equal(dec, msg[:msg_len]))
+	}
+}
+
+test_known_hosts_and_config :: proc() {
+	seed := ed25519.Seed{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
+	pub := ed25519.public_key(seed)
+	wrong_seed := seed
+	wrong_seed[0] = 99
+	wrong_pub := ed25519.public_key(wrong_seed)
+
+	line_buf: [512]u8
+	line, lok := ssh.format_known_host_line(line_buf[:], "workhorse", 22, pub)
+	assert(lok)
+	assert(ssh.known_hosts_check(line, "workhorse", 22, pub) == .Match)
+	assert(ssh.known_hosts_check(line, "workhorse", 22, wrong_pub) == .Mismatch)
+	assert(ssh.known_hosts_check(line, "otherhost", 22, pub) == .Not_Found)
+
+	line2_buf: [512]u8
+	line2, lok2 := ssh.format_known_host_line(line2_buf[:], "workhorse", 2222, pub)
+	assert(lok2)
+	assert(ssh.known_hosts_check(line2, "workhorse", 2222, pub) == .Match)
+	assert(ssh.known_hosts_check(line2, "workhorse", 22, pub) == .Not_Found)
+
+	cfg_text := `
+Host work*
+    HostName 100.64.0.10
+    User sacha
+    Port 2222
+    IdentityFile ~/.ssh/id_work
+
+Host *
+    User fallback
+    Port 22
+`
+	c1 := ssh.parse_ssh_config(cfg_text, "workhorse")
+	assert(c1.hostname == "100.64.0.10")
+	assert(c1.user == "sacha")
+	assert(c1.port == 2222)
+	assert(c1.identity_file == "~/.ssh/id_work")
+
+	c2 := ssh.parse_ssh_config(cfg_text, "nas")
+	assert(c2.hostname == "")
+	assert(c2.user == "fallback")
+	assert(c2.port == 22)
+}
+
+test_openssh_private_key_parser :: proc() {
+	// Synthesize a valid openssh-key-v1 unencrypted Ed25519 private key and parse it back.
+	seed := ed25519.Seed{
+		0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+		0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F,
+		0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+		0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F,
+	}
+	pub := ed25519.public_key(seed)
+
+	pub_blob_buf: [64]u8
+	pub_blob, pbok := ssh.encode_ed25519_public_blob(pub_blob_buf[:], pub)
+	assert(pbok)
+
+	priv_sec_buf: [256]u8
+	pw := ssh.wire_writer_make(priv_sec_buf[:])
+	assert(ssh.wire_write_u32(&pw, 0xCAFEBABE))
+	assert(ssh.wire_write_u32(&pw, 0xCAFEBABE))
+	assert(ssh.wire_write_string(&pw, "ssh-ed25519"))
+	assert(ssh.wire_write_bytes(&pw, pub[:]))
+	priv64: [64]u8
+	_ = memory.bytes_copy(priv64[0:32], seed[:])
+	_ = memory.bytes_copy(priv64[32:64], pub[:])
+	assert(ssh.wire_write_bytes(&pw, priv64[:]))
+	assert(ssh.wire_write_string(&pw, "test@formula"))
+	// Pad to 8-byte boundary (1, 2, 3...)
+	pad_val := u8(1)
+	for (pw.offset % 8) != 0 {
+		assert(ssh.wire_write_u8(&pw, pad_val))
+		pad_val += 1
+	}
+
+	outer_buf: [512]u8
+	ow := ssh.wire_writer_make(outer_buf[:])
+	assert(ssh.wire_write_raw(&ow, transmute([]u8)string("openssh-key-v1\x00")))
+	assert(ssh.wire_write_string(&ow, "none"))
+	assert(ssh.wire_write_string(&ow, "none"))
+	assert(ssh.wire_write_string(&ow, ""))
+	assert(ssh.wire_write_u32(&ow, 1))
+	assert(ssh.wire_write_bytes(&ow, pub_blob))
+	assert(ssh.wire_write_bytes(&ow, ssh.wire_written(&pw)))
+
+	b64_buf: [1024]u8
+	b64, berr := base.base64_encode_into(b64_buf[:], ssh.wire_written(&ow))
+	assert(berr == .None)
+
+	pem_buf: [1200]u8
+	p_hdr := "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+	p_ftr := "\n-----END OPENSSH PRIVATE KEY-----\n"
+	pos := 0
+	_ = memory.bytes_copy(pem_buf[pos : pos + len(p_hdr)], transmute([]u8)p_hdr); pos += len(p_hdr)
+	_ = memory.bytes_copy(pem_buf[pos : pos + len(b64)], b64); pos += len(b64)
+	_ = memory.bytes_copy(pem_buf[pos : pos + len(p_ftr)], transmute([]u8)p_ftr); pos += len(p_ftr)
+
+	kp, kerr := ssh.parse_openssh_ed25519_private_key(transmute(string)pem_buf[:pos])
+	assert(kerr == .None)
+	assert(crypto.constant_time_equal(kp.seed[:], seed[:]))
+	assert(crypto.constant_time_equal(kp.public_key[:], pub[:]))
+}
+
+main :: proc() -> int {
+	test_wire_codec()
+	test_negotiation()
+	test_packet_roundtrip_suite(.None)
+	test_packet_roundtrip_suite(.ChaCha20_Poly1305)
+	test_packet_roundtrip_suite(.Aes128_Gcm)
+	test_known_hosts_and_config()
+	test_openssh_private_key_parser()
+	return 0
+}
