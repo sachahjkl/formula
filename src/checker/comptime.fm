@@ -7,6 +7,7 @@
 
 #import "base:intrinsics"
 #import "std:memory"
+#import "std:strings"
 #import "std:lang/lexer"
 #import "std:lang/parser"
 
@@ -82,6 +83,11 @@ Ct_Eval :: struct {
 	error_file:     File_Id,
 	error_tok:      u32,
 	error_msg:      string,
+	// The place of the `#run` that this evaluation serves, for a fault of the `#run` itself rather than of a line of a
+	// procedure that it runs.
+	run_placed:     bool,
+	run_file:       File_Id,
+	run_token:      u32,
 }
 
 @(cold)
@@ -6331,15 +6337,27 @@ ct_eval_poly_proc_call :: proc(ev: ^Ct_Eval, file_index: File_Id, sym_id: u32, a
 			}
 		}
 	}
-	// Only the checker unrolls `#for`, so a procedure with one runs its checked instance. A call in a generic body that
-	// the interpreter runs with bindings holds no instance: the cache gives it by the bindings.
+	// The instance that the checker made for these bindings runs, as compiled code runs it: only the checker unrolls
+	// `#for` and runs `#modify`. A call in a generic body holds no instance, so the cache gives it by the bindings. The
+	// generic body runs only when no instance exists, and never when it holds a `#for`.
 	target_sym := sym_id
 	target_type := pt_id
-	if ct_proc_uses_checked_inst(p, sym_id) {
-		if instance, found := ct_checked_poly_instance(p, sym_id, pnodes[:pcount], bindings[:bind_count]); found {
-			target_sym = instance
-			target_type = p.symbols[instance].type_id
+	if instance, found := ct_checked_poly_instance(p, sym_id, pnodes[:pcount], bindings[:bind_count]); found {
+		target_sym = instance
+		target_type = p.symbols[instance].type_id
+	} else if ct_ast_has_comptime_for(cf, cdecl.c) {
+		p.poly_binding_count = saved_poly
+		p.local_const_count = saved_lc
+		message := strings.builder_make(0, memory.arena_allocator(p.arena))
+		_, _ = strings.builder_write_string(&message, "#run reaches the #for of the polymorphic procedure '")
+		_, _ = strings.builder_write_string(&message, sym.name)
+		_, _ = strings.builder_write_string(&message, "', which has no checked instance for these types")
+		if ev.run_placed {
+			ct_fail(ev, ev.run_file, ev.run_token, strings.to_string(&message))
+		} else {
+			ct_fail(ev, file_index, call_tok, strings.to_string(&message))
 		}
+		return Ct_Value{}
 	}
 	res := ct_call_proc_with_type(ev, target_sym, target_type, rt_vals[:rt_count], file_index, call_tok)
 	p.poly_binding_count = saved_poly
@@ -8202,12 +8220,16 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 
 // Public entry point: evaluates a `#run` expression at compile time and commits its
 // result into `p.ct_values`, returning `(ct_id, result_type, ok)`.
-eval_comptime_run :: proc(p: ^Program, file_index: File_Id, expr_node: u32, expected: Type_Id) -> (ct_id: u32, result_type: Type_Id, ok: bool) {
+// `body` is the checker of the body that holds the expression, or nil at the level of the file.
+eval_comptime_run :: proc(p: ^Program, file_index: File_Id, expr_node: u32, expected: Type_Id, body: ^Body_Checker = nil) -> (ct_id: u32, result_type: Type_Id, ok: bool) {
 	saved_poly := p.poly_binding_count
 	saved_lc := p.local_const_count
 	defer {
 		p.poly_binding_count = saved_poly
 		p.local_const_count = saved_lc
+	}
+	if ct_has_polymorphic_call(p, file_index, expr_node, false) && !ct_check_polymorphic_calls(p, file_index, expr_node, body) {
+		return 0, TYPE_INVALID, false
 	}
 	pool, alloc_ok := program_get_ct_eval_pool(p)
 	if !alloc_ok {
@@ -8215,8 +8237,11 @@ eval_comptime_run :: proc(p: ^Program, file_index: File_Id, expr_node: u32, expe
 		return 0, TYPE_INVALID, false
 	}
 	ev := Ct_Eval{
-		program = p,
-		pool    = pool,
+		program    = p,
+		pool       = pool,
+		run_placed = true,
+		run_file   = file_index,
+		run_token  = p.files[file_index].ast.nodes[expr_node].token,
 	}
 	val := ct_eval_expr(&ev, file_index, expr_node, expected)
 	if ev.had_error {
@@ -8245,4 +8270,111 @@ eval_comptime_run :: proc(p: ^Program, file_index: File_Id, expr_node: u32, expe
 		return 0, TYPE_INVALID, false
 	}
 	return cid, tid, true
+}
+
+// True when the expression at `node` holds a call that needs an instance (`ct_call_needs_instance`). The body of a
+// procedure literal and a `#code` block do not run with the expression.
+ct_has_polymorphic_call :: proc(p: ^Program, file_index: File_Id, node: u32, follow_next: bool) -> bool {
+	f := &p.files[file_index]
+	cur := node
+	for cur != parser.NO_NODE {
+		n := f.ast.nodes[cur]
+		if n.kind == .Expr_Call && ct_call_needs_instance(p, file_index, cur) do return true
+		if n.kind != .Expr_Proc_Lit && n.kind != .Expr_Code {
+			mask := ast_node_child_mask(n.kind)
+			if (mask & AST_CHILD_A) != 0 && ct_has_polymorphic_call(p, file_index, n.a, true) do return true
+			if (mask & AST_CHILD_B) != 0 && ct_has_polymorphic_call(p, file_index, n.b, true) do return true
+			if (mask & AST_CHILD_C) != 0 && ct_has_polymorphic_call(p, file_index, n.c, true) do return true
+			if (mask & AST_CHILD_D) != 0 && ct_has_polymorphic_call(p, file_index, n.d, true) do return true
+		}
+		if !follow_next do break
+		cur = n.next
+	}
+	return false
+}
+
+// True when the call at `call` names a polymorphic procedure, or a group that holds one, as its callee or as an
+// argument: the check of the call makes the instance of either.
+ct_call_needs_instance :: proc(p: ^Program, file_index: File_Id, call: u32) -> bool {
+	f := &p.files[file_index]
+	n := f.ast.nodes[call]
+	if ct_names_polymorphic_procedure(p, file_index, n.a) do return true
+	argument := n.b
+	for argument != parser.NO_NODE {
+		value := f.ast.nodes[argument].a if f.ast.nodes[argument].kind == .Field_Init else argument
+		if ct_names_polymorphic_procedure(p, file_index, value) do return true
+		argument = f.ast.nodes[argument].next
+	}
+	return false
+}
+
+// True when `node` names a polymorphic procedure, or a group that holds one, of its module or of an import.
+ct_names_polymorphic_procedure :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
+	if node == parser.NO_NODE do return false
+	f := &p.files[file_index]
+	name := f.ast.nodes[node]
+	symbol := u32(0)
+	if name.kind == .Expr_Ident {
+		symbol = lookup_module_symbol_in_file(p, f.module_index, file_index, node_tok_text(p, file_index, name.token))
+	} else if name.kind == .Expr_Selector && name.a != parser.NO_NODE && f.ast.nodes[name.a].kind == .Expr_Ident {
+		imported_module, imported := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[name.a].token))
+		if !imported || p.modules[imported_module].is_intrinsics do return false
+		symbol = lookup_module_symbol(p, imported_module, node_tok_text(p, file_index, name.token))
+	}
+	if symbol == 0 || symbol >= p.symbol_count do return false
+	info := &p.symbols[symbol]
+	if info.kind == .Proc do return info.is_polymorphic && !info.is_expand
+	if info.kind == .Proc_Group {
+		for member in u32(0) ..< info.member_count {
+			if p.symbols[p.group_members[info.first_member + member]].is_polymorphic do return true
+		}
+	}
+	return false
+}
+
+// Checks each call in the expression of a `#run` that needs an instance as a body checks a call, so the checker makes
+// the instance, where it unrolls `#for`, and the interpreter runs that instance (`ct_eval_poly_proc_call`). The
+// procedures that the expression calls are checked before they run, so their own calls have instances already. In a
+// body, the check sees the scope of the body (its local constants) but adds nothing to its procedure: the call runs at
+// compile time only, so it is no call of that procedure, and a `#pure` or `for #parallel` rule does not apply.
+ct_check_polymorphic_calls :: proc(p: ^Program, file_index: File_Id, expr_node: u32, body: ^Body_Checker) -> bool {
+	checker: Body_Checker = ---
+	if body != nil {
+		checker = body^
+	} else {
+		body_checker_init(&checker, p, file_index, p.files[file_index].module_index)
+		body_ensure_root_scope(&checker)
+	}
+	checker.proc_symbol = 0
+	checker.proc_type = TYPE_INVALID
+	checker.in_pure_proc = false
+	checker.parallel_depth = 0
+	previous_body := p.active_bc
+	p.active_bc = &checker
+	checked := ct_check_calls_in(&checker, file_index, expr_node, false)
+	p.active_bc = previous_body
+	return checked
+}
+
+ct_check_calls_in :: proc(checker: ^Body_Checker, file_index: File_Id, node: u32, follow_next: bool) -> bool {
+	p := checker.program
+	f := &p.files[file_index]
+	cur := node
+	for cur != parser.NO_NODE {
+		n := f.ast.nodes[cur]
+		if n.kind == .Expr_Call && ct_call_needs_instance(p, file_index, cur) {
+			errors := p.error_count
+			_ = check_expr(checker, cur, TYPE_INVALID)
+			if p.error_count > errors do return false
+		} else if n.kind != .Expr_Proc_Lit && n.kind != .Expr_Code {
+			mask := ast_node_child_mask(n.kind)
+			if (mask & AST_CHILD_A) != 0 && !ct_check_calls_in(checker, file_index, n.a, true) do return false
+			if (mask & AST_CHILD_B) != 0 && !ct_check_calls_in(checker, file_index, n.b, true) do return false
+			if (mask & AST_CHILD_C) != 0 && !ct_check_calls_in(checker, file_index, n.c, true) do return false
+			if (mask & AST_CHILD_D) != 0 && !ct_check_calls_in(checker, file_index, n.d, true) do return false
+		}
+		if !follow_next do break
+		cur = n.next
+	}
+	return true
 }
