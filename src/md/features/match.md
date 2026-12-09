@@ -150,6 +150,7 @@ if shape is Circle && count > 0 { ... }
 ### Completeness
 
 - **A switch on a union or an enumeration is complete**, or it says `#partial`. This rule exists today. It now looks inside the patterns: `Key{pressed = true}` alone does not cover `Key`.
+- **A split of a record variant on a union field covers each tag of that union, of any count of variants**: the checker keeps one entry for each tag in the arena (`covered_sub_union`). Before 2026-12-09 it kept 64 bits, and the mask of a union of 63 variants or more shifted by 64 or more, which x86-64 takes modulo 64: a split that left out a variant passed with no error (`tests/error_match_split_wide_union.fm`). Two splits of one variant on fields of two different union types cover nothing together.
 - **A switch on a record or a fixed array is complete**, or it says `#partial`.
 - **A field of an integer, a float or a string type is covered only by `_`, a binding, or `case:`.** Ranges do not cover an integer type, so the check never counts values.
 - **A `bool` field is covered by `true` and `false`.** An enumeration field is covered by its members. A union field is covered by its variants, and `nil` when the union has `nil`.
