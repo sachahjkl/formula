@@ -40,12 +40,29 @@
 		return `rgb(${gray},${gray},${gray})`;
 	}
 
+	// East Asian wide and fullwidth characters and most emoji take two columns, as the program that wrote them
+	// counts them; a recording of a table with them stays aligned.
+	const WIDE_RANGES = [
+		[0x1100, 0x115f], [0x2e80, 0x303e], [0x3041, 0x33ff], [0x3400, 0x4dbf], [0x4e00, 0x9fff],
+		[0xa000, 0xa4cf], [0xac00, 0xd7a3], [0xf900, 0xfaff], [0xfe30, 0xfe4f], [0xff00, 0xff60],
+		[0xffe0, 0xffe6], [0x1f300, 0x1f64f], [0x1f900, 0x1f9ff], [0x20000, 0x3fffd],
+	];
+
+	function isWide(cp) {
+		if (cp < 0x1100) return false;
+		for (const [low, high] of WIDE_RANGES) {
+			if (cp >= low && cp <= high) return true;
+		}
+		return false;
+	}
+
+	// `wide`: 0 for a cell of one column, 1 for the first cell of a wide character, 2 for its second cell.
 	function blankCell() {
-		return { ch: " ", fg: null, bg: null, flags: 0 };
+		return { ch: " ", fg: null, bg: null, flags: 0, wide: 0 };
 	}
 
 	function cloneCell(c) {
-		return { ch: c.ch, fg: c.fg, bg: c.bg, flags: c.flags };
+		return { ch: c.ch, fg: c.fg, bg: c.bg, flags: c.flags, wide: c.wide };
 	}
 
 	// Style bitflags.
@@ -55,6 +72,15 @@
 	const F_UNDERLINE = 8;
 	const F_INVERSE = 16;
 
+	// DEC special graphics (`ESC ( 0`): the line-drawing characters that a terminal shows for these letters.
+	const DEC_GRAPHICS = {
+		"`": "◆", a: "▒", f: "°", g: "±", j: "┘", k: "┐", l: "┌", m: "└", n: "┼", o: "⎺", p: "⎻", q: "─",
+		r: "⎼", s: "⎽", t: "├", u: "┤", v: "┴", w: "┬", x: "│", y: "≤", z: "≥", "{": "π", "|": "≠", "}": "£", "~": "·",
+	};
+
+	// A terminal screen for the sequences that tmux, nvim and the compiler write: cursor moves, a scroll region, insert
+	// and delete of lines and characters, erase, colors, the alternate screen and the line-drawing set. Queries, modes
+	// it does not draw, and strings (OSC, DCS, APC) are read and dropped.
 	class Terminal {
 		constructor(cols, rows) {
 			this.cols = cols;
@@ -63,29 +89,41 @@
 		}
 
 		reset() {
+			this.fg = null;
+			this.bg = null;
+			this.flags = 0;
 			this.grid = this._makeGrid();
 			this.altGrid = null;
 			this.savedMain = null;
 			this.row = 0;
 			this.col = 0;
 			this.wrapPending = false;
-			this.fg = null;
-			this.bg = null;
-			this.flags = 0;
 			this.cursorVisible = true;
 			this.savedCursor = { row: 0, col: 0 };
+			this.top = 0; // the scroll region, as rows
+			this.bottom = this.rows - 1;
+			this.graphics = false; // G0 is the DEC line-drawing set
+			this.lastChar = " "; // the character that REP repeats
 			this.dirty = new Uint8Array(this.rows).fill(1);
-			this.parseState = 0; // 0=normal, 1=esc, 2=csi, 3=osc, 4=osc_esc
+			this.parseState = 0; // 0 text, 1 after ESC, 2 CSI, 3 string, 4 ESC inside a string, 5 charset designation
 			this.csiBuf = "";
+			this.designation = "";
+		}
+
+		// A blank line: an erase keeps the current background, as xterm does.
+		_blankLine() {
+			const line = new Array(this.cols);
+			for (let c = 0; c < this.cols; c++) {
+				const cell = blankCell();
+				cell.bg = this.bg;
+				line[c] = cell;
+			}
+			return line;
 		}
 
 		_makeGrid() {
 			const g = new Array(this.rows);
-			for (let r = 0; r < this.rows; r++) {
-				const line = new Array(this.cols);
-				for (let c = 0; c < this.cols; c++) line[c] = blankCell();
-				g[r] = line;
-			}
+			for (let r = 0; r < this.rows; r++) g[r] = this._blankLine();
 			return g;
 		}
 
@@ -103,6 +141,13 @@
 				flags: this.flags,
 				cursorVisible: this.cursorVisible,
 				savedCursor: { ...this.savedCursor },
+				top: this.top,
+				bottom: this.bottom,
+				graphics: this.graphics,
+				lastChar: this.lastChar,
+				parseState: this.parseState,
+				csiBuf: this.csiBuf,
+				designation: this.designation,
 			};
 		}
 
@@ -119,62 +164,173 @@
 			this.flags = snap.flags;
 			this.cursorVisible = snap.cursorVisible;
 			this.savedCursor = { ...snap.savedCursor };
-			this.parseState = 0;
-			this.csiBuf = "";
+			this.top = snap.top;
+			this.bottom = snap.bottom;
+			this.graphics = snap.graphics;
+			this.lastChar = snap.lastChar;
+			// A frame can end inside a sequence: the next frame goes on from there.
+			this.parseState = snap.parseState;
+			this.csiBuf = snap.csiBuf;
+			this.designation = snap.designation;
 			this.dirty.fill(1);
 		}
 
-		_scrollUp() {
-			this.grid.shift();
-			const blank = new Array(this.cols);
-			for (let c = 0; c < this.cols; c++) blank[c] = blankCell();
-			this.grid.push(blank);
-			this.dirty.fill(1);
+		_markDirty(from, to) {
+			for (let r = from; r <= to; r++) this.dirty[r] = 1;
 		}
 
+		// Scrolls the lines of the scroll region up: blank lines come in at its bottom.
+		_scrollUp(count = 1) {
+			const n = Math.min(count, this.bottom - this.top + 1);
+			for (let i = 0; i < n; i++) {
+				this.grid.splice(this.top, 1);
+				this.grid.splice(this.bottom, 0, this._blankLine());
+			}
+			this._markDirty(this.top, this.bottom);
+		}
+
+		// Scrolls the lines of the scroll region down: blank lines come in at its top.
+		_scrollDown(count = 1) {
+			const n = Math.min(count, this.bottom - this.top + 1);
+			for (let i = 0; i < n; i++) {
+				this.grid.splice(this.bottom, 1);
+				this.grid.splice(this.top, 0, this._blankLine());
+			}
+			this._markDirty(this.top, this.bottom);
+		}
+
+		// Line feed: the cursor goes down, and the region scrolls when the cursor is on its last line.
 		_newline() {
 			this.wrapPending = false;
-			if (this.row + 1 < this.rows) {
-				this.row += 1;
-			} else {
-				this._scrollUp();
-			}
+			if (this.row === this.bottom) this._scrollUp(1);
+			else if (this.row + 1 < this.rows) this.row += 1;
 		}
 
-		_putChar(ch) {
-			if (this.wrapPending) {
-				this.wrapPending = false;
+		// Reverse index: the cursor goes up, and the region scrolls down when the cursor is on its first line.
+		_reverseIndex() {
+			this.wrapPending = false;
+			if (this.row === this.top) this._scrollDown(1);
+			else if (this.row > 0) this.row -= 1;
+		}
+
+		_putChar(ch, wide) {
+			this.lastChar = ch;
+			// A wide character does not split across two lines: it starts the next one.
+			if (this.wrapPending || (wide && this.col + 1 >= this.cols)) {
 				this.col = 0;
-				if (this.row + 1 < this.rows) {
-					this.row += 1;
-				} else {
-					this._scrollUp();
-				}
+				this._newline();
 			}
-			const cell = this.grid[this.row][this.col];
+			const line = this.grid[this.row];
+			this._breakWide(line, this.col);
+			if (wide) this._breakWide(line, this.col + 1);
+			const cell = line[this.col];
 			cell.ch = ch;
 			cell.fg = this.fg;
 			cell.bg = this.bg;
 			cell.flags = this.flags;
+			cell.wide = wide ? 1 : 0;
+			if (wide) {
+				const tail = line[this.col + 1];
+				tail.ch = "";
+				tail.fg = this.fg;
+				tail.bg = this.bg;
+				tail.flags = this.flags;
+				tail.wide = 2;
+			}
 			this.dirty[this.row] = 1;
-			if (this.col + 1 >= this.cols) {
+			const advance = wide ? 2 : 1;
+			if (this.col + advance >= this.cols) {
+				this.col = this.cols - 1;
 				this.wrapPending = true;
 			} else {
-				this.col += 1;
+				this.col += advance;
 			}
+		}
+
+		// A write over one half of a wide character blanks its other half.
+		_breakWide(line, col) {
+			const cell = line[col];
+			if (cell.wide === 1 && col + 1 < this.cols) {
+				line[col + 1].ch = " ";
+				line[col + 1].wide = 0;
+			} else if (cell.wide === 2 && col > 0) {
+				line[col - 1].ch = " ";
+				line[col - 1].wide = 0;
+			}
+			cell.wide = 0;
 		}
 
 		_clearRange(row, startCol, endCol) {
 			const line = this.grid[row];
+			const lo = Math.max(0, startCol);
 			const hi = Math.min(this.cols, endCol);
-			for (let c = Math.max(0, startCol); c < hi; c++) {
+			if (lo < hi) {
+				this._breakWide(line, lo);
+				this._breakWide(line, hi - 1);
+			}
+			for (let c = lo; c < hi; c++) {
 				const cell = line[c];
 				cell.ch = " ";
 				cell.fg = null;
 				cell.bg = this.bg;
 				cell.flags = 0;
+				cell.wide = 0;
 			}
 			this.dirty[row] = 1;
+		}
+
+		// Insert or delete lines at the cursor, inside the scroll region; the cursor goes to the first column.
+		_insertLines(count) {
+			if (this.row < this.top || this.row > this.bottom) return;
+			const n = Math.min(count, this.bottom - this.row + 1);
+			for (let i = 0; i < n; i++) {
+				this.grid.splice(this.bottom, 1);
+				this.grid.splice(this.row, 0, this._blankLine());
+			}
+			this.col = 0;
+			this.wrapPending = false;
+			this._markDirty(this.row, this.bottom);
+		}
+
+		_deleteLines(count) {
+			if (this.row < this.top || this.row > this.bottom) return;
+			const n = Math.min(count, this.bottom - this.row + 1);
+			for (let i = 0; i < n; i++) {
+				this.grid.splice(this.row, 1);
+				this.grid.splice(this.bottom, 0, this._blankLine());
+			}
+			this.col = 0;
+			this.wrapPending = false;
+			this._markDirty(this.row, this.bottom);
+		}
+
+		// Insert or delete characters at the cursor: the rest of the line moves right or left.
+		_insertChars(count) {
+			const line = this.grid[this.row];
+			const n = Math.min(count, this.cols - this.col);
+			this._breakWide(line, this.col);
+			for (let i = 0; i < n; i++) {
+				line.pop();
+				const cell = blankCell();
+				cell.bg = this.bg;
+				line.splice(this.col, 0, cell);
+			}
+			this.wrapPending = false;
+			this.dirty[this.row] = 1;
+		}
+
+		_deleteChars(count) {
+			const line = this.grid[this.row];
+			const n = Math.min(count, this.cols - this.col);
+			this._breakWide(line, this.col);
+			for (let i = 0; i < n; i++) {
+				line.splice(this.col, 1);
+				const cell = blankCell();
+				cell.bg = this.bg;
+				line.push(cell);
+			}
+			this.wrapPending = false;
+			this.dirty[this.row] = 1;
 		}
 
 		_applySgr(raw) {
@@ -276,7 +432,16 @@
 			this.dirty.fill(1);
 		}
 
+		_moveTo(row, col) {
+			this.row = Math.max(0, Math.min(this.rows - 1, row));
+			this.col = Math.max(0, Math.min(this.cols - 1, col));
+			this.wrapPending = false;
+		}
+
 		_execCsi(buf, finalCh) {
+			// Queries and modes of other prefixes (`>`, `<`, `=`), and sequences with an intermediate byte (cursor
+			// style, requests of modes), change nothing on screen.
+			if (/^[<=>]/.test(buf) || /[ -/]/.test(buf)) return;
 			const isPrivate = buf.startsWith("?");
 			const body = isPrivate ? buf.slice(1) : buf;
 			if (isPrivate) {
@@ -304,40 +469,48 @@
 			const nums = body ? body.split(";").map((s) => (s === "" ? 0 : parseInt(s, 10))) : [];
 			const n0 = nums[0] || 0;
 			const n1 = nums[1] || 0;
+			const count = n0 || 1;
 
 			switch (finalCh) {
 				case "H":
 				case "f":
-					this.row = Math.max(0, Math.min(this.rows - 1, (n0 || 1) - 1));
-					this.col = Math.max(0, Math.min(this.cols - 1, (n1 || 1) - 1));
-					this.wrapPending = false;
+					this._moveTo((n0 || 1) - 1, (n1 || 1) - 1);
 					break;
-				case "A":
-					this.row = Math.max(0, this.row - (n0 || 1));
-					this.wrapPending = false;
+				case "A": {
+					const limit = this.row >= this.top ? this.top : 0;
+					this._moveTo(Math.max(limit, this.row - count), this.col);
 					break;
-				case "B":
-					this.row = Math.min(this.rows - 1, this.row + (n0 || 1));
-					this.wrapPending = false;
+				}
+				case "B": {
+					const limit = this.row <= this.bottom ? this.bottom : this.rows - 1;
+					this._moveTo(Math.min(limit, this.row + count), this.col);
 					break;
+				}
 				case "C":
-					this.col = Math.min(this.cols - 1, this.col + (n0 || 1));
-					this.wrapPending = false;
+				case "a":
+					this._moveTo(this.row, this.col + count);
 					break;
 				case "D":
-					this.col = Math.max(0, this.col - (n0 || 1));
-					this.wrapPending = false;
+					this._moveTo(this.row, this.col - count);
+					break;
+				case "E":
+					this._moveTo(Math.min(this.bottom, this.row + count), 0);
+					break;
+				case "F":
+					this._moveTo(Math.max(this.top, this.row - count), 0);
 					break;
 				case "G":
-					this.col = Math.max(0, Math.min(this.cols - 1, (n0 || 1) - 1));
-					this.wrapPending = false;
+				case "`":
+					this._moveTo(this.row, (n0 || 1) - 1);
 					break;
 				case "d":
-					this.row = Math.max(0, Math.min(this.rows - 1, (n0 || 1) - 1));
-					this.wrapPending = false;
+					this._moveTo((n0 || 1) - 1, this.col);
+					break;
+				case "e":
+					this._moveTo(this.row + count, this.col);
 					break;
 				case "J":
-					if (n0 === 2 || n0 === 3) {
+					if (n0 === 2) {
 						for (let r = 0; r < this.rows; r++) this._clearRange(r, 0, this.cols);
 					} else if (n0 === 0) {
 						this._clearRange(this.row, this.col, this.cols);
@@ -346,19 +519,52 @@
 						for (let r = 0; r < this.row; r++) this._clearRange(r, 0, this.cols);
 						this._clearRange(this.row, 0, this.col + 1);
 					}
+					// 3 erases the scrollback, which this screen does not keep.
 					break;
 				case "K":
 					if (n0 === 0) this._clearRange(this.row, this.col, this.cols);
 					else if (n0 === 1) this._clearRange(this.row, 0, this.col + 1);
 					else if (n0 === 2) this._clearRange(this.row, 0, this.cols);
 					break;
+				case "X":
+					this._clearRange(this.row, this.col, this.col + count);
+					break;
+				case "L":
+					this._insertLines(count);
+					break;
+				case "M":
+					this._deleteLines(count);
+					break;
+				case "@":
+					this._insertChars(count);
+					break;
+				case "P":
+					this._deleteChars(count);
+					break;
+				case "S":
+					this._scrollUp(count);
+					break;
+				case "T":
+					this._scrollDown(count);
+					break;
+				case "b":
+					for (let i = 0; i < count; i++) this._putChar(this.lastChar, isWide(this.lastChar.codePointAt(0)));
+					break;
+				case "r": {
+					const top = (n0 || 1) - 1;
+					const bottom = (n1 || this.rows) - 1;
+					if (top < bottom && bottom < this.rows) {
+						this.top = top;
+						this.bottom = bottom;
+						this._moveTo(0, 0);
+					}
+					break;
+				}
 				case "s":
 					this.savedCursor = { row: this.row, col: this.col };
 					break;
 				case "u":
-					this.row = Math.max(0, Math.min(this.rows - 1, this.savedCursor.row));
-					this.col = Math.max(0, Math.min(this.cols - 1, this.savedCursor.col));
-					this.wrapPending = false;
+					this._moveTo(this.savedCursor.row, this.savedCursor.col);
 					break;
 			}
 		}
@@ -376,7 +582,7 @@
 					} else if (cp === 0x0d) {
 						this.col = 0;
 						this.wrapPending = false;
-					} else if (cp === 0x0a) {
+					} else if (cp === 0x0a || cp === 0x0b || cp === 0x0c) {
 						this._newline();
 					} else if (cp === 0x08) {
 						if (this.wrapPending) this.wrapPending = false;
@@ -385,25 +591,34 @@
 						this.wrapPending = false;
 						const nextTab = (Math.floor(this.col / 8) + 1) * 8;
 						this.col = Math.min(this.cols - 1, nextTab);
-					} else if (cp >= 0x20) {
-						this._putChar(ch);
+					} else if (cp >= 0x20 && cp !== 0x7f) {
+						const shown = this.graphics && DEC_GRAPHICS[ch] ? DEC_GRAPHICS[ch] : ch;
+						this._putChar(shown, isWide(shown.codePointAt(0)));
 					}
 				} else if (this.parseState === 1) {
+					this.parseState = 0;
 					if (ch === "[") {
 						this.parseState = 2;
 						this.csiBuf = "";
-					} else if (ch === "]") {
+					} else if (ch === "]" || ch === "P" || ch === "_" || ch === "^" || ch === "X") {
+						// OSC, DCS, APC, PM and SOS: a string up to BEL or ST, with nothing to draw.
 						this.parseState = 3;
+					} else if (ch === "(" || ch === ")" || ch === "*" || ch === "+") {
+						this.parseState = 5;
+						this.designation = ch;
 					} else if (ch === "7") {
 						this.savedCursor = { row: this.row, col: this.col };
-						this.parseState = 0;
 					} else if (ch === "8") {
-						this.row = Math.max(0, Math.min(this.rows - 1, this.savedCursor.row));
-						this.col = Math.max(0, Math.min(this.cols - 1, this.savedCursor.col));
-						this.wrapPending = false;
-						this.parseState = 0;
-					} else {
-						this.parseState = 0;
+						this._moveTo(this.savedCursor.row, this.savedCursor.col);
+					} else if (ch === "D") {
+						this._newline();
+					} else if (ch === "E") {
+						this.col = 0;
+						this._newline();
+					} else if (ch === "M") {
+						this._reverseIndex();
+					} else if (ch === "c") {
+						this.reset();
 					}
 				} else if (this.parseState === 2) {
 					if (cp >= 0x40 && cp <= 0x7e) {
@@ -418,11 +633,14 @@
 					else if (cp === 0x1b) this.parseState = 4;
 				} else if (this.parseState === 4) {
 					this.parseState = ch === "\\" ? 0 : 3;
+				} else if (this.parseState === 5) {
+					// Only G0 draws here: `ESC ( 0` is the line-drawing set, `ESC ( B` is ASCII.
+					if (this.designation === "(") this.graphics = ch === "0";
+					this.parseState = 0;
 				}
 			}
 		}
 	}
-
 	function formatTime(sec) {
 		const clamped = Math.max(0, Math.floor(sec));
 		const m = Math.floor(clamped / 60);
@@ -517,6 +735,11 @@
 		let prevCursorRow = -1;
 		let prevCursorCol = -1;
 
+		// `?t=<seconds>` opens the player at that time, paused: a link to a moment of the recording, and the check of
+		// `formulatool record_demo`, which reads the screen at a time in a headless browser.
+		const startParameter = new URLSearchParams(window.location.search).get("t");
+		const startAt = startParameter === null ? NaN : Number(startParameter);
+
 		const SPEEDS = [1, 1.5, 2];
 		let speedIdx = 0;
 
@@ -552,7 +775,19 @@
 
 				for (let c = 0; c < term.cols; c++) {
 					const cell = line[c];
+					if (cell.wide === 2) continue;
 					const isCursor = r === curRow && c === curCol;
+					if (cell.wide === 1) {
+						// Its own box two columns wide: a glyph of a fallback font is not two columns of the mono font.
+						flush();
+						runKey = null;
+						const span = document.createElement("span");
+						applyCellStyle(span, cell, isCursor);
+						span.classList.add("cast-wide");
+						span.textContent = cell.ch;
+						frag.appendChild(span);
+						continue;
+					}
 					const key = styleKey(cell, isCursor);
 					if (key !== runKey) {
 						flush();
@@ -676,7 +911,8 @@
 			const avail = Math.max(180, screenWrap.clientWidth - padX);
 			// Paper Mono character advance is ~0.602em; keep a tiny safety margin.
 			const computed = avail / (cast.cols * 0.612);
-			const px = Math.max(7.2, Math.min(13.4, computed));
+			// Below 10 px the text is hard to read: the screen scrolls sideways instead (.cast-screen).
+			const px = Math.max(10, Math.min(13.4, computed));
 			screenEl.style.fontSize = `${px.toFixed(2)}px`;
 		}
 
@@ -811,7 +1047,7 @@
 					frag.appendChild(div);
 				}
 				screenEl.replaceChildren(frag);
-				screenEl.style.minHeight = `${(cast.rows * 1.38).toFixed(2)}em`;
+				screenEl.style.minHeight = `calc(${cast.rows}em * var(--cast-row))`;
 				if (dimsEl) {
 					dimsEl.textContent = `${cast.cols}×${cast.rows}`;
 				}
@@ -821,8 +1057,13 @@
 				}
 				buildSnapshots();
 				fitFontSize();
-				// Render the final frame as the clean poster before autoplay or under reduced motion.
-				seekTo(cast.duration);
+				if (Number.isFinite(startAt)) {
+					userPaused = true;
+					seekTo(startAt);
+				} else {
+					// Render the final frame as the clean poster before autoplay or under reduced motion.
+					seekTo(cast.duration);
+				}
 				bindControls();
 			})
 			.catch(() => {

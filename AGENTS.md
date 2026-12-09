@@ -26,6 +26,7 @@ Then run `./build/formulatool <command>`:
 - `modus_tests`: runs 16 freestanding native Modus `@(test)` suites from `MODUS_SOURCE` on self-hosted `stage3_release` in debug and `--release` modes.
 - `migrate_tests [--compiler <formula>] <file...>`: rewrites the directives of test files into tests as code ([src/md/infrastructure/tests_as_code.md](src/md/infrastructure/tests_as_code.md)); it names what a person must place. It goes once `tests/` is migrated.
 - `unicode_width <folder> [root]`: writes `library/term/style/unicode_width.txt`, the display widths of `std:term/style`, from a folder of the Unicode Character Database (the `share/unicode` folder of the Nixpkgs package `unicode-character-database`).
+- `record_demo [--check]`: opt-in, in the dev shell `nix develop .#recording`: records `site/demo.cast`, the session of the home page, from the real compiler in one tmux pane (asciinema, nvim), builds the site and compares its player with the emulator of asciinema; `--check` compares only. `test` does not run it.
 - `efi-run`: opt-in, in the dev shell `nix develop .#efi`: runs `examples/efi_hello` and the boot program of modus (`examples/modus_boot`) in QEMU with OVMF firmware, with no window. `test` does not run it.
 
 ## Language of the work

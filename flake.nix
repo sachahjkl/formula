@@ -106,8 +106,9 @@
     shellArguments = {
       # rustc builds the Rust programs of the command bench; it links with
       # the cc of the shell. perf and taskset count the user cycles of
-      # bench --cycles on one processor.
-      packages = preCommitCheck.enabledPackages ++ [pkgs.raylib pkgs.rustc pkgs.perf pkgs.util-linux];
+      # bench --cycles on one processor. asciinema, tmux and neovim make the
+      # recording of the home page (record_demo).
+      packages = preCommitCheck.enabledPackages ++ [pkgs.raylib pkgs.rustc pkgs.perf pkgs.util-linux pkgs.asciinema pkgs.tmux pkgs.neovim];
       # The native Formula source of modus for integration tests and examples.
       MODUS_SOURCE = modus;
       # Library directory of the pinned Raylib 5.5 shared object for examples/raylib.
@@ -171,6 +172,16 @@
         // {
           packages = shellArguments.packages ++ [pkgs.qemu_kvm];
           OVMF_FD = "${pkgs.OVMF.fd}/FV/OVMF.fd";
+        });
+      # The opt-in command record_demo compares the player of the site with
+      # the emulator of asciinema in a headless Chromium, which stays out of
+      # the default shell.
+      recording = pkgs.mkShell (shellArguments
+        // {
+          packages = shellArguments.packages ++ [pkgs.chromium];
+          # The shell of the recorded pane has readline, as the shell of a person does; the bash of the stdenv,
+          # first on PATH here, has none.
+          RECORD_DEMO_BASH = "${pkgs.bashInteractive}/bin/bash";
         });
     };
   };
