@@ -4,6 +4,8 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
+- **One IR for every path**: debug, release, `#run` and WASM read the same SSA IR, so they agree by construction and a new construct is written once. The plan removes the AST backends in six measured steps ([src/md/infrastructure/one_ir.md](src/md/infrastructure/one_ir.md)).
+
 ## Next
 
 ## Later

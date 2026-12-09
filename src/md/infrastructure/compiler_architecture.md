@@ -7,6 +7,7 @@ The compiler reads formula source and writes machine code for x86-64. In debug m
 ## The two modes
 
 - **One pipeline and one IR.** The release mode adds the passes of "The optimisations" and the full register allocator. Every other phase is the same code in both modes.
+- **The self-hosted compiler does not follow this rule yet.** Its debug mode, its `#run` and its WASM target read the AST, and its release mode falls back to the AST backend. [one_ir.md](one_ir.md) gives the gap and the plan.
 - **Debug** runs the folding at construction only, and the linear scan with no splitting of intervals: an interval that does not get a register lives in its stack slot for its whole life.
 - **Release** runs each pass of the table, and the linear scan with weights, hints, splitting at calls and holes at loops ("The backend", "The release form, as built").
 - **The semantics are the same.** The bounds checks, the integer rules and the float results do not change with the mode ([../features/language.md](../features/language.md), "Semantics"). A test that passes in one mode and fails in the other is a fault of the compiler.
