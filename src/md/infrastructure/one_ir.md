@@ -47,7 +47,7 @@ The counts at c213697 (2026-12-09), release mode:
 | `src/driver` (the compiler) | 387 of 2,423 (16%) |
 | `tests/*.fm` and `tests/language/*.fm` (279 files, a procedure counted in each file that uses it) | 4,170 of 13,603 (31%) |
 
-After the first round of step 2 (below), the compiler has 165 of 2,430 procedures on the AST backend (7%) and the tests 2,359 of 12,923 (18%).
+After the first round of step 2 (below), the compiler has 165 of 2,430 procedures on the AST backend (7%) and the tests 2,359 of 12,923 (18%). After the second round, 113 of 2,443 (4.6%) and 1,281 of 12,402 (10%).
 
 The largest causes in the tests at c213697, by refusal place:
 
@@ -122,6 +122,21 @@ The round found three faults of the IR path that the AST fallback had hidden, ea
 - The cycle breaker of `ssa_emit_parallel_reg_moves` took rax, or any register that a done move had written. It now takes a register that no move writes and no pending move reads.
 - `lower_binary` folded a comparison of two float constants in the type of its result, so on their bits: `NaN == NaN` was true (`tests/float_nan_constant_fold.fm`).
 - The jump threading of `opt_cfg_cleanup` cleared the replacement of a value that a fold had already replaced, so its uses read a value with no definition (`tests/cfg_thread_keeps_replacement.fm`).
+
+### Step 2, second round
+
+- **Calls through a procedure value**: the checker records the symbol of the called identifier on a call node, so a local gives `LOCAL_SYMBOL_BASE + lid` and a global variable its symbol. `call_is_indirect` sends both to `lower_indirect_call_into`.
+- **Conversions written as a call** between types with one base (`Writer(stream)` for `Writer :: distinct Stream`, `string` of an untyped string) copy the value.
+- **`compare_exchange`** writes `(old, ok)`; `ok` is `old == expected`, which is exactly when `cmpxchg` succeeds.
+- **`#secure x = v`** lowers as usual, then each memory write that it made becomes volatile. SROA keeps a slot with a volatile `Zero` in memory. A target that is an SSA value has no memory to clear and still refuses.
+- **The report names the node kind** (`parser.node_kind_name`), and `formula ir` shows constants and slots in place.
+
+Two more faults of the IR path, each with a test:
+
+- `opt_devirtualize_calls` turned a call through a procedure value into a direct call even when `transmute` had given the value another signature, so the call took the ABI of the target. It now requires equal signatures (`proc_signatures_equal`) (`tests/devirtualize_keeps_call_signature.fm`).
+- The register allocator started the interval of a `Parameter` at its place in the entry block. The prologue moves every parameter on entry, so two parameters could share a register when the lowering read one after a copy of another. Parameters now start at the entry, as a `Phi` starts at its block (`tests/parameters_live_from_entry.fm`).
+
+The causes that remain need design, not a missing case: vectors with 8- and 16-bit lanes (`#simd[16]u8`, which `ir_type_from_checker` refuses: SSE2 has no byte multiply or shift, and the hot loops of `std:strings` and `std:text/utf8` use them), `any`, the `bit_set[int]` that `simd_extract_msbs` returns, `static` locals, `push_context`, `#caller_location` and variadic parameters.
 
 ## The call tree
 
