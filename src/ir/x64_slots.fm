@@ -1,0 +1,412 @@
+#module ir
+
+// The places of the stack slots in the frame (src/md/infrastructure/ir_stack_slots.md). Two slots of at least
+// `SLOT_SHARE_MIN_BYTES` whose intervals do not meet share one place; each other slot that an instruction reads
+// or writes gets a place of its own, and a slot that no instruction reads or writes gets none.
+
+#import "base:intrinsics"
+#import "std:memory"
+
+SLOT_SHARE_MIN_BYTES :: u32(64)
+
+// What one instruction does with the bytes of one slot.
+Slot_Event :: enum u8 {
+	None,   // derives an address of the slot by an offset
+	Use,    // reads the bytes, or writes a part of them
+	Define, // writes each byte
+	End,    // `Slot_End`: the scope of the local ends
+	Escape, // takes the address where the analysis cannot follow it
+}
+
+// The value of field `raw` of an instruction when the operation gives that field a value, else `NO_VALUE`.
+slot_field_value :: proc(function: ^Ir_Function, kind: Ir_Field_Kind, raw: u32) -> Value_Id {
+	result := NO_VALUE
+	if kind == .Value && raw != u32(NO_VALUE) && raw < function.value_count {
+		result = ir_operand(function, Value_Id(raw))
+	}
+	return result
+}
+
+// `origin[v]` before `slot_origin_of` computes it.
+SLOT_ORIGIN_UNKNOWN :: Value_Id(0xFFFF_FFFE)
+
+// The slot whose address `v` holds, through `Add` and `Subtract` of an offset, or `NO_VALUE`. Each value is computed
+// once; a chain of offsets is short, as a `Phi` ends it.
+slot_origin_of :: proc(function: ^Ir_Function, origin: [^]Value_Id, v: Value_Id) -> Value_Id #no_bounds_check {
+	if u32(v) >= function.value_count do return NO_VALUE
+	if origin[v] != SLOT_ORIGIN_UNKNOWN do return origin[v]
+	result := NO_VALUE
+	op := function.ops[v]
+	if op == .Slot {
+		result = v
+	} else if op == .Add || op == .Subtract {
+		from_a := slot_origin_of(function, origin, ir_operand(function, Value_Id(function.operand_a[v])))
+		from_b := slot_origin_of(function, origin, ir_operand(function, Value_Id(function.operand_b[v])))
+		if from_a != NO_VALUE && from_b == NO_VALUE {
+			result = from_a
+		} else if op == .Add && from_b != NO_VALUE && from_a == NO_VALUE {
+			result = from_b
+		}
+	}
+	origin[v] = result
+	return result
+}
+
+slot_comes_from :: proc(function: ^Ir_Function, origin: [^]Value_Id, value: Value_Id, slot: Value_Id) -> bool {
+	return value != NO_VALUE && slot_origin_of(function, origin, value) == slot
+}
+
+// What instruction `v` does with the bytes of `slot`, which one of its operands addresses.
+slot_event_of :: proc(function: ^Ir_Function, origin: [^]Value_Id, v: Value_Id, slot: Value_Id) -> Slot_Event #no_bounds_check {
+	op := function.ops[v]
+	info := ir_op_info(op)
+	a := slot_field_value(function, info.field_a, function.operand_a[v])
+	b := slot_field_value(function, info.field_b, function.operand_b[v])
+	c := slot_field_value(function, info.field_c, function.operand_c[v])
+	from_a := slot_comes_from(function, origin, a, slot)
+	from_b := slot_comes_from(function, origin, b, slot)
+	from_c := slot_comes_from(function, origin, c, slot)
+	slot_size := function.operand_a[slot]
+	result := Slot_Event.Escape
+	#partial switch op {
+	case .Add, .Subtract:
+		if slot_origin_of(function, origin, v) == slot do result = .None
+	case .Load, .Vector_Load:
+		if from_a && !from_c do result = .Use
+	case .Store, .Vector_Store:
+		if from_a && !from_b && !from_c do result = .Use
+	case .Zero:
+		if from_a {
+			result = .Define if a == slot && function.operand_c[v] >= slot_size else .Use
+		}
+	case .Copy:
+		if from_a && !from_b {
+			result = .Define if a == slot && function.operand_c[v] >= slot_size else .Use
+		} else if from_b {
+			result = .Use
+		}
+	case .Move_Memory:
+		if !from_c do result = .Use
+	case .Fill_Zero:
+		if !from_b do result = .Use
+	case .Call:
+		// The callee writes its whole result into the buffer and keeps no pointer to it; an argument escapes.
+		if from_b && b == slot && !slot_call_argument_from(function, origin, v, slot) do result = .Define
+	case .Slot_End:
+		if a == slot do result = .End
+	}
+	return result
+}
+
+slot_call_argument_from :: proc(function: ^Ir_Function, origin: [^]Value_Id, v: Value_Id, slot: Value_Id) -> bool #no_bounds_check {
+	result := false
+	list_at := function.operand_c[v]
+	if list_at != u32(NO_VALUE) {
+		count := function.extra.items[list_at]
+		for i in u32(0) ..< count {
+			raw := function.extra.items[list_at + 1 + i]
+			if raw != u32(NO_VALUE) && raw < function.value_count && slot_origin_of(function, origin, ir_operand(function, Value_Id(raw))) == slot {
+				result = true
+				break
+			}
+		}
+	}
+	return result
+}
+
+// The state of the analysis of the slots that can share a place: one bit for each of them in each set of a block.
+Slot_Sharing :: struct {
+	words:          u32,
+	first_use:      [^]u64, // the first event of the block reads the bytes
+	first_kill:     [^]u64, // the first event of the block writes each byte or ends the scope
+	last_reference: [^]u64, // the last event of the block is an access
+	last_end:       [^]u64, // the last event of the block is a `Slot_End`
+	live_in:        [^]u64,
+	live_out:       [^]u64,
+	reach_in:       [^]u64,
+	reach_out:      [^]u64,
+	escapes:        [^]bool,
+	seen_block:     [^]u32, // the block of the last event, plus one
+	access_low:     [^]u32,
+	access_high:    [^]u32,
+	end_low:        [^]u32,
+	end_high:       [^]u32,
+	low:            [^]u32, // the interval
+	high:           [^]u32,
+}
+
+slot_sharing_make :: proc(arena: ^memory.Arena, candidate_count: u32, block_count: u32) -> (sharing: Slot_Sharing, ok: bool) {
+	words := (candidate_count + 63) / 64
+	set_bytes := int(block_count + 1) * int(words) * 8
+	raw_sets, ok_sets := memory.arena_allocate_bytes(arena, set_bytes * 8, 8)
+	raw_flags, ok_flags := memory.arena_allocate_bytes(arena, int(candidate_count) * 2, 1)
+	raw_positions, ok_positions := memory.arena_allocate_bytes(arena, int(candidate_count) * 4 * 7, 4)
+	if !ok_sets || !ok_flags || !ok_positions do return Slot_Sharing{}, false
+	sets := ([^]u64)(raw_data(raw_sets))
+	set_words := u32(set_bytes / 8)
+	positions := ([^]u32)(raw_data(raw_positions))
+	sharing = Slot_Sharing{
+		words          = words,
+		first_use      = sets,
+		first_kill     = sets[set_words:],
+		last_reference = sets[set_words * 2:],
+		last_end       = sets[set_words * 3:],
+		live_in        = sets[set_words * 4:],
+		live_out       = sets[set_words * 5:],
+		reach_in       = sets[set_words * 6:],
+		reach_out      = sets[set_words * 7:],
+		escapes        = ([^]bool)(raw_data(raw_flags)),
+		seen_block     = positions,
+		access_low     = positions[candidate_count:],
+		access_high    = positions[candidate_count * 2:],
+		end_low        = positions[candidate_count * 3:],
+		end_high       = positions[candidate_count * 4:],
+		low            = positions[candidate_count * 5:],
+		high           = positions[candidate_count * 6:],
+	}
+	for i in u32(0) ..< candidate_count {
+		sharing.access_low[i] = RA_NO_POS
+		sharing.end_low[i] = RA_NO_POS
+		sharing.low[i] = RA_NO_POS
+	}
+	return sharing, true
+}
+
+slot_widen :: proc(low: [^]u32, high: [^]u32, index: u32, position: u32) #no_bounds_check {
+	if position < low[index] do low[index] = position
+	if position > high[index] do high[index] = position
+}
+
+slot_record_event :: proc(sharing: ^Slot_Sharing, candidate: u32, block: Block_Id, event_in: Slot_Event, position: u32) #no_bounds_check {
+	event := event_in
+	if event == .Escape {
+		sharing.escapes[candidate] = true
+		event = .Use
+	}
+	at := u32(block) * sharing.words + candidate / 64
+	bit := u64(1) << (candidate % 64)
+	if sharing.seen_block[candidate] != u32(block) + 1 {
+		sharing.seen_block[candidate] = u32(block) + 1
+		if event == .Use {
+			sharing.first_use[at] |= bit
+		} else {
+			sharing.first_kill[at] |= bit
+		}
+	}
+	if event == .End {
+		sharing.last_end[at] |= bit
+		sharing.last_reference[at] &~= bit
+		slot_widen(sharing.end_low, sharing.end_high, candidate, position)
+	} else {
+		sharing.last_reference[at] |= bit
+		sharing.last_end[at] &~= bit
+		slot_widen(sharing.access_low, sharing.access_high, candidate, position)
+	}
+}
+
+// Backward liveness of the bytes (the slots that do not escape) and forward reachability from an access to the next
+// `Slot_End` (the slots that escape), then the interval of each slot on the positions of the linear order.
+slot_sharing_solve :: proc(function: ^Ir_Function, sharing: ^Slot_Sharing, candidate_count: u32, block_order: []Block_Id, order_count: u32, bstart: [^]u32, bend: [^]u32) #no_bounds_check {
+	words := sharing.words
+	succs: [IR_MAX_SUCCESSORS]Block_Id
+	for changed := true; changed; {
+		changed = false
+		for oi := order_count; oi > 0; oi -= 1 {
+			blk := block_order[oi - 1]
+			at := u32(blk) * words
+			succ_count := ir_block_successors(function, blk, &succs)
+			for w in u32(0) ..< words {
+				out := u64(0)
+				for si in u32(0) ..< succ_count do out |= sharing.live_in[u32(succs[si]) * words + w]
+				sharing.live_out[at + w] = out
+				live := sharing.first_use[at + w] | (out & ~sharing.first_kill[at + w])
+				if live != sharing.live_in[at + w] {
+					sharing.live_in[at + w] = live
+					changed = true
+				}
+			}
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for oi in u32(0) ..< order_count {
+			blk := block_order[oi]
+			at := u32(blk) * words
+			preds := &function.block_predecessors[blk]
+			for w in u32(0) ..< words {
+				reach := u64(0)
+				for pi in u32(0) ..< preds.count do reach |= sharing.reach_out[u32(preds.items[pi]) * words + w]
+				sharing.reach_in[at + w] = reach
+				out := sharing.last_reference[at + w] | (reach & ~sharing.last_end[at + w])
+				if out != sharing.reach_out[at + w] {
+					sharing.reach_out[at + w] = out
+					changed = true
+				}
+			}
+		}
+	}
+	for oi in u32(0) ..< order_count {
+		blk := block_order[oi]
+		at := u32(blk) * words
+		for w in u32(0) ..< words {
+			bits := sharing.live_in[at + w] | sharing.live_out[at + w] | sharing.reach_in[at + w] | sharing.reach_out[at + w]
+			for bits != 0 {
+				b := u32(intrinsics.count_trailing_zeros(bits))
+				bits &= bits - 1
+				candidate := w * 64 + b
+				if candidate >= candidate_count do continue
+				bit := u64(1) << b
+				entry := sharing.reach_in[at + w] if sharing.escapes[candidate] else sharing.live_in[at + w]
+				exit := sharing.reach_out[at + w] if sharing.escapes[candidate] else sharing.live_out[at + w]
+				if (entry & bit) != 0 do slot_widen(sharing.low, sharing.high, candidate, bstart[blk])
+				if (exit & bit) != 0 do slot_widen(sharing.low, sharing.high, candidate, bend[blk])
+			}
+		}
+	}
+	for candidate in u32(0) ..< candidate_count {
+		if sharing.access_low[candidate] != RA_NO_POS {
+			slot_widen(sharing.low, sharing.high, candidate, sharing.access_low[candidate])
+			slot_widen(sharing.low, sharing.high, candidate, sharing.access_high[candidate])
+		}
+		if sharing.escapes[candidate] && sharing.end_low[candidate] != RA_NO_POS {
+			slot_widen(sharing.low, sharing.high, candidate, sharing.end_low[candidate])
+			slot_widen(sharing.low, sharing.high, candidate, sharing.end_high[candidate])
+		}
+	}
+}
+
+// Gives each slot its offset from rbp in `vslot`, below `frame_start` bytes. With fewer than two slots that can share,
+// each slot takes a place of its own and nothing is analysed; else each slot that an instruction reads or writes does.
+x64_layout_slots :: proc(function: ^Ir_Function, arena: ^memory.Arena, block_order: []Block_Id, order_count: u32, bstart: [^]u32, bend: [^]u32, vpos: [^]u32, vslot: []i32, frame_start: u32) -> (frame_used: u32, ok: bool) #no_bounds_check {
+	frame_used = frame_start
+	vcount := function.value_count
+	candidate_count := u32(0)
+	for v in u32(0) ..< vcount {
+		if function.ops[v] == .Slot && function.operand_a[v] >= SLOT_SHARE_MIN_BYTES do candidate_count += 1
+	}
+	if candidate_count < 2 {
+		for v in u32(0) ..< vcount {
+			if function.ops[v] != .Slot do continue
+			size, align := slot_size_align(function, Value_Id(v))
+			frame_used = u32(memory.align_forward(int(frame_used + size), int(align)))
+			vslot[v] = -i32(frame_used)
+		}
+		return frame_used, true
+	}
+
+	raw_origin, ok_origin := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1) * 4, 4)
+	raw_candidate, ok_candidate := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1) * 4, 4)
+	raw_referenced, ok_referenced := memory.arena_allocate_bytes(arena, int(vcount + 1), 1)
+	if !ok_origin || !ok_candidate || !ok_referenced do return frame_used, false
+	origin := ([^]Value_Id)(raw_data(raw_origin))
+	candidate_of := ([^]u32)(raw_data(raw_candidate))
+	referenced := ([^]bool)(raw_data(raw_referenced))
+	candidate_count = 0
+	for v in u32(0) ..< vcount {
+		origin[v] = SLOT_ORIGIN_UNKNOWN
+		candidate_of[v] = IR_NO_INDEX
+		if function.ops[v] == .Slot && function.operand_a[v] >= SLOT_SHARE_MIN_BYTES {
+			candidate_of[v] = candidate_count
+			candidate_count += 1
+		}
+	}
+
+	sharing, sharing_ok := slot_sharing_make(arena, candidate_count, function.block_count)
+	if !sharing_ok do return frame_used, false
+
+	ops_buf: [IR_MAX_OPERANDS]Value_Id
+	touched: [IR_MAX_OPERANDS]Value_Id
+	for oi in u32(0) ..< order_count {
+		blk := block_order[oi]
+		list := &function.block_instructions[blk]
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			if function.ops[v] == .Nop do continue
+			operand_count := ir_visit_value_operands(function, v, &ops_buf)
+			touched_count := u32(0)
+			for j in u32(0) ..< operand_count {
+				x := ops_buf[j]
+				slot := slot_origin_of(function, origin, x)
+				if slot == NO_VALUE do continue
+				seen := false
+				for t in u32(0) ..< touched_count {
+					if touched[t] == slot {
+						seen = true
+						break
+					}
+				}
+				if seen do continue
+				touched[touched_count] = slot
+				touched_count += 1
+				event := slot_event_of(function, origin, v, slot)
+				if event == .None do continue
+				if event != .End do referenced[slot] = true
+				candidate := candidate_of[slot]
+				if candidate != IR_NO_INDEX do slot_record_event(&sharing, candidate, blk, event, vpos[v])
+			}
+		}
+	}
+	slot_sharing_solve(function, &sharing, candidate_count, block_order, order_count, bstart, bend)
+
+	// Each slot in the order of the values. A slot that can share takes the first place of its size and alignment
+	// whose slots have intervals apart from its own; else a new place.
+	raw_regions, ok_regions := memory.arena_allocate_bytes_uninitialized(arena, int(candidate_count) * 4 * 5, 4)
+	if !ok_regions do return frame_used, false
+	region_words := ([^]u32)(raw_data(raw_regions))
+	region_offset := ([^]i32)(raw_data(raw_regions))
+	region_size := region_words[candidate_count:]
+	region_align := region_words[candidate_count * 2:]
+	placed_candidate := region_words[candidate_count * 3:]
+	placed_region := region_words[candidate_count * 4:]
+	region_count := u32(0)
+	placed_count := u32(0)
+	for v in u32(0) ..< vcount {
+		if function.ops[v] != .Slot || !referenced[v] do continue
+		size, align := slot_size_align(function, Value_Id(v))
+		candidate := candidate_of[v]
+		if candidate != IR_NO_INDEX {
+			chosen := IR_NO_INDEX
+			for r in u32(0) ..< region_count {
+				if region_size[r] < size || region_align[r] < align do continue
+				conflict := false
+				for p in u32(0) ..< placed_count {
+					if placed_region[p] != r do continue
+					other := placed_candidate[p]
+					if !(sharing.high[candidate] < sharing.low[other] || sharing.low[candidate] > sharing.high[other]) {
+						conflict = true
+						break
+					}
+				}
+				if !conflict {
+					chosen = r
+					break
+				}
+			}
+			if chosen == IR_NO_INDEX {
+				frame_used = u32(memory.align_forward(int(frame_used + size), int(align)))
+				chosen = region_count
+				region_offset[chosen] = -i32(frame_used)
+				region_size[chosen] = size
+				region_align[chosen] = align
+				region_count += 1
+			}
+			placed_candidate[placed_count] = candidate
+			placed_region[placed_count] = chosen
+			placed_count += 1
+			vslot[v] = region_offset[chosen]
+			continue
+		}
+		frame_used = u32(memory.align_forward(int(frame_used + size), int(align)))
+		vslot[v] = -i32(frame_used)
+	}
+	return frame_used, true
+}
+// The bytes and the alignment that the frame gives a slot: at least 8 of each, at most 16 of alignment.
+slot_size_align :: proc(function: ^Ir_Function, slot: Value_Id) -> (size: u32, align: u32) {
+	size = function.operand_a[slot]
+	align = function.operand_b[slot]
+	if size == 0 do size = 8
+	if align < 8 do align = 8
+	if align > 16 do align = 16
+	return size, align
+}
