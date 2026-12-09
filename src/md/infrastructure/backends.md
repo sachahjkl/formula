@@ -126,6 +126,8 @@ base:compiler                                                       workspaces, 
 
 Each step is one commit, with the tests of both modes and the fixed points. Steps 3 to 5 change no byte of the x86-64 output: the same `stage3`, the same fixed points, the same test binaries. Compile time stays within the noise of [speed_budget.md](speed_budget.md).
 
+**Order with the other work** (the owner, 2026-12-09): steps 2 to 4 come right after the tests as code ([tests_as_code.md](tests_as_code.md)) and before the round of performance. Most release optimizations that the IR path lost land in a stage that exists only after step 4: the magic division in the amd64 legalization, `lea`, the fusion of `test` and the load folded into a compare in the amd64 selection. Each then lands once, in its final place. Steps 5 to 7 come after that round.
+
 1. This file, its line in the index, and the roadmap entries.
 2. The scope rule of `x86_*` intrinsics and `#asm`, with `tests/error_x86_scope.fm`. Guard the 5 test files; count and guard the calls of modus. The rules of file names: the order of the tags, the tags of test files, and the error on an unknown `#+build` term. Changelog: Changed.
 3. `Machine` in `src/backend/`, the path of `formula:backend`, with the amd64 data. The lowering emits the generic operations, and the amd64 legalization takes the lane forms and the native-form tests out of it; the vectorizer, the checker and the allocator ask the table. No read of `cpu_x86_64_*` and no SSE2 test stays outside the table and the amd64 backend. This step changes the IR of the lowering but no byte of the amd64 output.
