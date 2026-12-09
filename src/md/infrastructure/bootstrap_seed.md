@@ -71,6 +71,7 @@ hex0.hex  ──► hex0     ──► hex2     ──► m0       ──► fm0
 
 - **Sources**: `fm2/os_linux.fm` (or `fm2/os_windows.fm`) plus 11 shared compiler modules (`ast.fm`, `lexer.fm`, `parser.fm`, `loader.fm`, `checker.fm`, `checker_body.fm`, `x64.fm`, `codegen.fm`, `codegen_expr.fm`, `output.fm`, `main.fm`).
 - **CLI**: `fm2 [--target linux|windows] build <root> -o <out>`.
+- **No context defaults**: `fm2` builds the base `Context` with its fields and reads `#add_context` and `#context_default`, but gives no field a default; `base:target` has `DEBUG :: true`. The compiler sets its own allocators, so `stage1` does not need them, and `stage2` is built by `stage1`, which applies them.
 - **Role**: Formula-2 compiler written in Formula-1 and compiled by `fm1` + `hex2`. Implements `#import` / `std:*` / `base:*` loading, `struct`, `enum`, `union`, `bit_set`, `distinct`, `switch`, `defer`, `#if`, `using`, `or_return`/`or_else`/`or_break`, multi-return, `proc{...}` overloading, and direct ELF64 / PE32+ emission without requiring any external linker.
 
 ### Stage 6 & Self-Hosted Fixed Points: `stage1 -> stage2 == stage3 -> stage3_release == stage4_release`

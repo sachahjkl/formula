@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The context is a record that each procedure of the default call form can read without a parameter: `context.allocator`, `context.temp`, `context.logger`, and the fields that a program adds. It is the form of Jai: a program changes a field for a block of code, and each call inside the block sees the change, with no parameter through each layer.
+The context is a record that each procedure of the default call form can read without a parameter: `context.allocator`, `context.temp_allocator`, `context.logger`, and the fields that a program adds. It is the form of Jai: a program changes a field for a block of code, and each call inside the block sees the change, with no parameter through each layer.
 
 ## Constraints
 
@@ -17,12 +17,18 @@ The base library declares the record `Context` with these fields:
 | Field | Type | Use |
 |---|---|---|
 | `allocator` | `Allocator` | The allocator of `new` and `make` when the call names none |
-| `temp` | `^Arena` | A scratch arena that its owner resets |
+| `temp_allocator` | `Allocator` | The scratch allocator: its owner resets it with `free_all(context.temp_allocator)` |
 | `logger` | `Logger` | A procedure and its data. The base library writes nothing on its own |
 | `assertion_failed` | `proc "contextless" (message: string, place: Source_Place)` | Called by `assert` and `panic`, with the message and the place of the call. nil, the default, traps. After the handler, the code traps: it does not go on |
 | `thread_index` | `u32` | The index that the creator of the thread gave |
 | `user_ptr` | `rawptr` | Caller-owned pointer passed through the implicit context |
 | `user_index` | `int` | Caller-owned integer passed through the implicit context |
+
+**The defaults of the allocators come from the library of the system.** `std:os` gives `context.allocator` the heap of the system (`os.heap_allocator`) and `context.temp_allocator` an arena of the thread, with `#context_default name = value`. A program that does not import `std:os` (the kernel of modus, an EFI application) has no default allocator, and sets its own with `#context_default` or `push_context`.
+
+- **An allocation with no allocator is a fault of the program.** A debug build stops at it with the reason (`target.DEBUG`); a release build returns `.Invalid_Argument`.
+- **`#context_default name = value`** gives the default of a field that exists, base or added, once in the program; a second one is an error. Reason: the base library knows no system, and the library of the system must not need a field of its own for its allocator.
+- **A tracking allocator is a choice of the program.** `std:memory` gives one that wraps another allocator; a program installs it with `push_context` where it wants the report. No build mode wraps an allocator on its own.
 
 **A program adds fields** with `#add_context name: T = default`, at file scope. The compiler builds `Context` from the base fields and the added fields, in the order of their source modules and of their place in the source. Example: the binding of modus adds the system record.
 
@@ -40,15 +46,15 @@ entry :: proc "c" (record: ^operation.Context) -> ! {
 }
 ```
 
-The size of `Context` is a measure: the base fields take 72 bytes. A copy at each `push_context` costs its size; the compiler gives a warning above 256 bytes.
+The size of `Context` is a measure: the base fields take 80 bytes. A copy at each `push_context` costs its size; the compiler gives a warning above 256 bytes.
 
 ## How the context travels
 
 - **In a register: `r15`.** A procedure that uses the context receives its address in `r15` and keeps it there. `r15` is callee-saved in System V, so a call through a `"c"` procedure of another language keeps it.
 - **Only where it is used.** After the typecheck, the compiler computes `uses_context` for each procedure: it reads `context`, or it calls (directly, or through a procedure value of the default form) a procedure that uses it. The fixed point is computed over the call graph in one pass of the strongly connected components. A procedure with `uses_context = false` gets `r15` as an ordinary callee-saved register. So the translated code of modus, which reads no context, pays nothing: no register is reserved and no instruction is added.
 - **A procedure value.** A value of type `proc()` can hold a procedure that uses the context, so an indirect call through it keeps `r15` live. A value of type `proc "contextless" ()` cannot. The translated code of modus uses the contextless form for each procedure value that the system calls.
-- **`push_context c { ... }`** copies `c` to the stack of the current procedure, sets `r15` to the copy for the block, and restores `r15` at each exit of the block, as a `defer` does. The short form `push_context(temp = &scratch) { ... }` copies the current context and changes the named fields.
-- **A field of `context` is read-only.** `context.temp = x` is refused: a change is a `push_context` or an assignment of a whole context. Reason: one mechanism, with a clear scope, and no question of whether a callee changed the context of its caller.
+- **`push_context c { ... }`** copies `c` to the stack of the current procedure, sets `r15` to the copy for the block, and restores `r15` at each exit of the block, as a `defer` does. The short form `push_context(temp_allocator = scratch) { ... }` copies the current context and changes the named fields.
+- **A field of `context` is read-only.** `context.temp_allocator = x` is refused: a change is a `push_context` or an assignment of a whole context. Reason: one mechanism, with a clear scope, and no question of whether a callee changed the context of its caller.
 - **`context = value` is a `push_context` of the rest of its block** (section "An assignment to the context"). It is the form of Odin, and the form of the translated code of modus.
 - **A `"c"` procedure has no context at its entry.** If it reads `context` before a `push_context` or a `context = value`, the compiler refuses it with the place of the read. `context_default()` gives the base fields with the defaults of the program.
 - **A new thread** starts with the context that its creator gives in the start record.
@@ -83,7 +89,7 @@ The size of `Context` is a measure: the base fields take 72 bytes. A copy at eac
 
 ## The state of the compiler
 
-- **The base fields have the types of the compiler until the base library exists.** `Allocator` and `Logger` are records of two `rawptr` (`procedure`, `data`), `temp` is a `rawptr`, and `assertion_failed` is a `proc "contextless" (message: string)`. The base library will give them their types, and the compiler will then read `Context` from it.
+- **The base fields have the types of the compiler until the base library exists.** `Allocator` and `Logger` are records of two `rawptr` (`procedure`, `data`), and `assertion_failed` is a `proc "contextless" (message: string)`. The base library will give them their types, and the compiler will then read `Context` from it.
 - **`uses_context` is a closure over the calls, not over the strongly connected components.** Each call outside a `push_context` is an edge from the caller to the callee. A work list over the edges, sorted by callee, marks each caller once, so the cost is linear in the count of calls.
 - **A `push_context` restores `r15` as a defer does.** The lowering keeps the old `r15` as an SSA value, and each exit of the block (its end, `break`, `continue`, `return`) sets `r15` to that value again. A procedure with a `push_context` keeps `r15` out of the allocation even when it reads no context at its entry. It changes `r15` and gives it back, as a callee-saved register needs.
 - **assert and panic read the context** in a procedure of the default call form: they call `assertion_failed` when it is not nil, then trap. A `"c"` or `"contextless"` procedure has no context, so its assert only traps. A failed bounds check does the same through `bounds_failed` of the prelude, written in formula: it builds `index 8 is out of the bounds 0..<8` (or `slice bound 9 is out of the bounds 0..=4`) on its stack and calls the handler with the place of the index. An index that the code checks marks the reading of the context, as an assert does. An index under `#no_bounds_check` (on its statement or its procedure) has no check, so it marks nothing: a procedure whose indexes all go unchecked keeps `r15` for its values. Before, the check marked each index, and the loops of `#no_bounds_check` lost a register.
