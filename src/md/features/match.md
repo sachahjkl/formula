@@ -171,7 +171,7 @@ if shape is Circle && count > 0 { ... }
 ### Control
 
 - **`break`** leaves the switch, as today.
-- **`fallthrough`** goes into the body of the next case. The next case must have no bindings: their values do not exist on that path.
+- **`fallthrough`** goes into the body of the next case in the order of the source, a `case:` in the middle included, as in Odin. The next case must have no bindings: their values do not exist on that path.
 - **`defer`** in a case body runs at the end of that body, as in any block. A guard is an expression and holds no `defer`.
 - **The context** is not read by a pattern. A guard is an expression and reads the context as any expression does.
 
