@@ -55,7 +55,8 @@ Ssa_Emitter :: struct {
 	// An aggregate result that the convention returns in registers: the procedure writes it to a frame buffer.
 	aggregate_return_in_registers: bool,
 	aggregate_return_buffer:       i32,
-	sysv_params:      [64]Ssa_Sysv_Param_Loc,
+	// The place of each parameter with independent slots, one for each parameter.
+	sysv_params:      []Ssa_Sysv_Param_Loc,
 	// Offsets into `cg.code` for every block and forward branch patches.
 	block_offsets:    []u32,
 	block_emitted:    []bool,
@@ -753,8 +754,9 @@ ssa_emit_compare_flags :: proc(em: ^Ssa_Emitter, cmp_v: ir.Value_Id) -> (cc: u8,
 
 // Places each parameter of a convention without slot pairing. The SysV rule splits an aggregate in eightbytes; another
 // rule passes the address of a copy, as a pointer argument. The arguments of a C variadic call follow the fixed ones,
-// each in the class of its promoted IR type in `vararg_types`.
-ssa_plan_sysv_params :: proc(p: ^checker.Program, abi: ^Abi_Descriptor, proc_type: checker.Type_Id, uses_sret: bool, locs: ^[64]Ssa_Sysv_Param_Loc, vararg_types: []ir.Ir_Type = nil) -> (int_used: u32, flt_used: u32, stack_words: u32, agg_reg_count: u32) #no_bounds_check {
+// each in the class of its promoted IR type in `vararg_types`. `locs` has one place for each of them
+// (`ssa_param_locs`).
+ssa_plan_sysv_params :: proc(p: ^checker.Program, abi: ^Abi_Descriptor, proc_type: checker.Type_Id, uses_sret: bool, locs: []Ssa_Sysv_Param_Loc, vararg_types: []ir.Ir_Type = nil) -> (int_used: u32, flt_used: u32, stack_words: u32, agg_reg_count: u32) #no_bounds_check {
 	pt := &p.types[proc_type]
 	max_int := u32(abi.integer_argument_count)
 	max_flt := u32(abi.float_argument_count)
@@ -764,7 +766,7 @@ ssa_plan_sysv_params :: proc(p: ^checker.Program, abi: ^Abi_Descriptor, proc_typ
 	agg_regs := u32(0)
 	fixed_count := pt.field_count - 1 if pt.is_c_vararg else pt.field_count
 	for i in u32(0) ..< fixed_count + u32(len(vararg_types)) {
-		if i >= 64 do break
+		if i >= u32(len(locs)) do break
 		if i >= fixed_count {
 			if ir.ir_type_is_float(vararg_types[i - fixed_count]) {
 				if flt_idx < max_flt {
@@ -835,6 +837,18 @@ ssa_plan_sysv_params :: proc(p: ^checker.Program, abi: ^Abi_Descriptor, proc_typ
 		}
 	}
 	return int_idx, flt_idx, stack_idx, agg_regs
+}
+
+// The places of the parameters of a procedure or of the arguments of a call that the frame of the caller holds. The
+// plan writes each place that it reads, so the frame needs no zeroing; a longer list takes `ssa_param_locs`.
+SSA_FRAME_PARAM_PLACES :: 64
+
+// One place for each of `count` parameters or arguments, zeroed, in the arena of the procedure: a count of parameters is
+// no limit. An exhausted arena refuses the procedure.
+ssa_param_locs :: proc(cg: ^Codegen, count: u32) -> (locs: []Ssa_Sysv_Param_Loc, ok: bool) {
+	raw, allocated := memory.arena_allocate_bytes(&cg.ssa_arena, int(count) * size_of(Ssa_Sysv_Param_Loc), align_of(Ssa_Sysv_Param_Loc))
+	if !allocated do return nil, ssa_refuse(cg)
+	return ([^]Ssa_Sysv_Param_Loc)(raw_data(raw))[:count], true
 }
 
 // Emits a single parallel move where either `src` is `.Reg` or `dst` is `.Reg` (never touches `REG_RAX` for GPRs).
@@ -1392,7 +1406,17 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 	// The arguments of a C variadic call after the fixed ones carry their promoted IR types.
 	fixed_count := cpt.field_count - 1 if cpt.is_c_vararg else cpt.field_count
 	if fixed_count > arg_count do fixed_count = arg_count
-	vararg_types: [64]ir.Ir_Type
+	vararg_storage: [SSA_FRAME_PARAM_PLACES]ir.Ir_Type = ---
+	vararg_types := vararg_storage[:]
+	if arg_count - fixed_count > SSA_FRAME_PARAM_PLACES {
+		raw_vararg_types, vararg_types_ok := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, int(arg_count - fixed_count) * size_of(ir.Ir_Type), align_of(ir.Ir_Type))
+		if !vararg_types_ok {
+			_ = ssa_refuse(cg)
+			return
+		}
+		vararg_types = ([^]ir.Ir_Type)(raw_data(raw_vararg_types))[:arg_count - fixed_count]
+	}
+	vararg_types = vararg_types[:arg_count - fixed_count]
 	for i in fixed_count ..< arg_count {
 		vararg_types[i - fixed_count] = fn.types[ir.ir_operand(fn, ir.Value_Id(fn.extra.items[arg_base + i]))]
 	}
@@ -1637,8 +1661,15 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 	}
 
 	// Independent slots (`Formula`, `Contextless`, `C`, `SysV` on Linux and Modus, and the custom conventions).
-	param_locs: [64]Ssa_Sysv_Param_Loc
-	int_used, flt_used, stack_words, agg_reg_count := ssa_plan_sysv_params(p, &callee_abi, callee_type, uses_sret, &param_locs, vararg_types[:arg_count - fixed_count])
+	param_storage: [SSA_FRAME_PARAM_PLACES]Ssa_Sysv_Param_Loc = ---
+	param_locs := param_storage[:]
+	if arg_count > SSA_FRAME_PARAM_PLACES {
+		grown, grown_ok := ssa_param_locs(cg, arg_count)
+		if !grown_ok do return
+		param_locs = grown
+	}
+	param_locs = param_locs[:arg_count]
+	int_used, flt_used, stack_words, agg_reg_count := ssa_plan_sysv_params(p, &callee_abi, callee_type, uses_sret, param_locs, vararg_types)
 	shadow := u32(callee_abi.shadow_space)
 
 	// Fast path: all arguments fit in registers (including `.Slot`-backed 8B/16B slices, strings, and structs)
@@ -3804,8 +3835,6 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 	// integer return register of that convention.
 	proc_abi := abi_descriptor_for(.C, cg.target) if cg.is_entry_main else abi_descriptor_for_proc_type(cg, sym.type_id)
 	pt := &p.types[sym.type_id]
-	// The plan of the parameters without slot pairing has a place for 64 of them.
-	if abi_uses_register_arguments(&proc_abi) && proc_abi.slot_pairing == .Independent && pt.field_count > 64 do return ssa_refuse(cg)
 
 	// One arena holds the work of one procedure and is reset after it, so thousands of procedures never grow
 	// `cg.arena`.
@@ -3889,16 +3918,18 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 	if !uok || !bok1 || !bok2 do return ssa_refuse(cg)
 
 	use_counts := ([^]u32)(raw_data(raw_uses))[:fn.value_count + 1]
-	ops_buf: [ir.IR_MAX_OPERANDS]ir.Value_Id
+	ops_buf: [ir.IR_MAX_OPERANDS]ir.Value_Id = ---
+	operands := ir.ir_operand_buffer(&fn, &ops_buf)
+	defer ir.ir_operand_buffer_end(&fn)
 	for oi in u32(0) ..< alloc.block_order_count {
 		blk := alloc.block_order[oi]
 		list := &fn.block_instructions[blk]
 		for k in u32(0) ..< list.count {
 			v := list.items[k]
 			if fn.ops[v] == .Nop do continue
-			op_n := ir.ir_visit_value_operands(&fn, v, &ops_buf)
-			for j in u32(0) ..< op_n {
-				if u32(ops_buf[j]) < fn.value_count do use_counts[ops_buf[j]] += 1
+			operand_count := ir.ir_value_operands(&fn, v, operands)
+			for j in u32(0) ..< operand_count {
+				if u32(operands[j]) < fn.value_count do use_counts[operands[j]] += 1
 			}
 		}
 	}
@@ -3911,7 +3942,8 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 	param_home_base := i32(0)
 	aggregate_return_buffer := i32(0)
 	sysv_fast_params := true
-	sysv_params: [64]Ssa_Sysv_Param_Loc
+	sysv_storage: [SSA_FRAME_PARAM_PLACES]Ssa_Sysv_Param_Loc = ---
+	sysv_params: []Ssa_Sysv_Param_Loc
 	// The float argument registers that hold parameters: the prologue stores only these, so a procedure with no float
 	// parameter touches no XMM register (`--no-simd`).
 	float_parameter_registers := u32(0)
@@ -3926,7 +3958,14 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 			}
 		}
 	} else if is_sysv {
-		_, flt_used, _, agg_reg_count := ssa_plan_sysv_params(p, &proc_abi, sym.type_id, uses_sret, &sysv_params)
+		sysv_params = sysv_storage[:]
+		if pt.field_count > SSA_FRAME_PARAM_PLACES {
+			locs_ok: bool
+			sysv_params, locs_ok = ssa_param_locs(cg, pt.field_count)
+			if !locs_ok do return false
+		}
+		sysv_params = sysv_params[:pt.field_count]
+		_, flt_used, _, agg_reg_count := ssa_plan_sysv_params(p, &proc_abi, sym.type_id, uses_sret, sysv_params)
 		float_parameter_registers = (u32(1) << flt_used) - 1
 		// Check that all live scalar register parameters have pairwise distinct allocated homes so prologue moves are conflict-free.
 		seen_gpr_mask := u32(0)
@@ -3940,7 +3979,6 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 			if fn.ops[pv] != .Parameter || use_counts[pv] == 0 do continue
 			if (fn.flags[pv] & ir.FLAG_PARAM_SRET) != 0 do continue
 			pi := fn.operand_a[pv]
-			if pi >= 64 do continue
 			loc := sysv_params[pi]
 			if loc.kind != .Int_Reg && loc.kind != .Flt_Reg do continue
 			dreg := alloc.value_reg[pv]
@@ -3974,7 +4012,6 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 		}
 		if agg_reg_count > 0 {
 			for pi in u32(0) ..< pt.field_count {
-				if pi >= 64 do break
 				if sysv_params[pi].kind == .Agg_Reg {
 					extra_home_bytes += 16
 					sysv_params[pi].agg_home = -i32(alloc.local_frame_bytes + extra_home_bytes)
@@ -4060,7 +4097,6 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 		}
 		// Materialize any register-passed aggregate parameters directly into their 16B stack homes (clobbers zero arg regs!).
 		for pi in u32(0) ..< pt.field_count {
-			if pi >= 64 do break
 			loc := em.sysv_params[pi]
 			if loc.kind != .Agg_Reg do continue
 			for eb in u8(0) ..< loc.eb_count {
@@ -4094,7 +4130,6 @@ ssa_emit_procedure :: proc(cg: ^Codegen, sym_id: u32) -> bool #no_bounds_check {
 				if fn.ops[pv] != .Parameter || use_counts[pv] == 0 do continue
 				if (fn.flags[pv] & ir.FLAG_PARAM_SRET) != 0 do continue
 				pi := fn.operand_a[pv]
-				if pi >= 64 do continue
 				loc := em.sysv_params[pi]
 				if loc.kind != .Int_Reg && loc.kind != .Flt_Reg do continue
 				dreg := alloc.value_reg[pv]

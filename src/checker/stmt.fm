@@ -167,6 +167,86 @@ ENUM_SWITCH_MAX_VARIANTS :: 256
 ZIP_MAX_ITERABLES        :: 8
 THREADED_SWITCH_MAX_DEPTH :: 16
 
+// The errors of the fixed lists of a body. A list that is full refuses the declaration at its token: a silent cut
+// gave a name that a later use did not find, or a wrong check.
+LOCAL_CONSTANTS_FULL     :: "a procedure keeps at most 64 constants in scope"
+LOCAL_TYPES_FULL         :: "a procedure keeps at most 32 types and type parameters in scope"
+USING_NAMES_FULL         :: "a procedure keeps at most 32 using declarations in scope"
+THREADED_SWITCH_TOO_DEEP :: "#threaded switch nests at most 16 deep"
+
+// True when a constant of the body has room in the list of the body and in the list of the program, which holds the
+// values of constants and of polymorphic value parameters. Else an error at `token`.
+body_local_const_room :: proc(bc: ^Body_Checker, token: u32) -> bool {
+	p := bc.program
+	if int(bc.local_const_count) < len(bc.local_consts) && int(p.local_const_count) < len(p.local_const_names) do return true
+	program_error(p, bc.file_index, token, LOCAL_CONSTANTS_FULL)
+	return false
+}
+
+// True when the program has room for one more value of a constant or of a polymorphic value parameter. Else an error at
+// `token` of `file_index`.
+program_local_const_room :: proc(p: ^Program, file_index: File_Id, token: u32) -> bool {
+	if int(p.local_const_count) < len(p.local_const_names) do return true
+	program_error(p, file_index, token, LOCAL_CONSTANTS_FULL)
+	return false
+}
+
+// Records a local type, or a type that `#for` binds, for the rest of its scope. Else an error at `token`.
+body_local_type_push :: proc(bc: ^Body_Checker, token: u32, name: string, type_id: Type_Id) {
+	p := bc.program
+	if int(p.poly_binding_count) >= len(p.poly_bindings) || int(bc.local_type_count) >= len(bc.local_type_depths) {
+		program_error(p, bc.file_index, token, LOCAL_TYPES_FULL)
+		return
+	}
+	p.poly_bindings[p.poly_binding_count] = Poly_Binding{name = name, type_id = type_id}
+	p.poly_binding_count += 1
+	bc.local_type_depths[bc.local_type_count] = bc.scope_depth
+	bc.local_type_count += 1
+}
+
+body_scope_ctx_depths :: proc(bc: ^Body_Checker) -> [^]u32 #no_bounds_check {
+	if bc.scope_ctx_spilled != nil do return bc.scope_ctx_spilled
+	return ([^]u32)(&bc.scope_ctx_depths[0])
+}
+
+// Records the scope depth of a `context = value`, so the pop of that scope ends it: the list moves to the arena past
+// the record and grows with no limit. False with an error at `token` when the arena is exhausted.
+body_scope_ctx_push :: proc(bc: ^Body_Checker, token: u32) -> bool #no_bounds_check {
+	if bc.scope_ctx_spilled == nil && bc.scope_ctx_count < BODY_MAX_SCOPE_CTX {
+		bc.scope_ctx_depths[bc.scope_ctx_count] = bc.scope_depth
+		bc.scope_ctx_count += 1
+		return true
+	}
+	if bc.scope_ctx_spilled == nil || bc.scope_ctx_count == bc.scope_ctx_capacity {
+		capacity := bc.scope_ctx_capacity * 2 if bc.scope_ctx_spilled != nil else u32(BODY_MAX_SCOPE_CTX * 2)
+		raw, ok := memory.arena_allocate_bytes_uninitialized(bc.program.arena, int(capacity) * size_of(u32), align_of(u32))
+		if !ok {
+			program_error(bc.program, bc.file_index, token, "the arena of the checker is exhausted")
+			return false
+		}
+		grown := ([^]u32)(raw_data(raw))
+		old := body_scope_ctx_depths(bc)
+		for index in u32(0) ..< bc.scope_ctx_count do grown[index] = old[index]
+		bc.scope_ctx_spilled = grown
+		bc.scope_ctx_capacity = capacity
+	}
+	bc.scope_ctx_spilled[bc.scope_ctx_count] = bc.scope_depth
+	bc.scope_ctx_count += 1
+	return true
+}
+
+// Records the local of a `using` for the rest of its scope. Else an error at `token`.
+body_using_push :: proc(bc: ^Body_Checker, token: u32, local: u32) {
+	if int(bc.using_count) >= len(bc.using_locals) {
+		program_error(bc.program, bc.file_index, token, USING_NAMES_FULL)
+		return
+	}
+	bc.using_locals[bc.using_count] = local
+	bc.using_depths[bc.using_count] = bc.scope_depth
+	bc.using_scopes[bc.using_count] = bc.current_scope
+	bc.using_count += 1
+}
+
 Ct_For_Kind :: enum u8 {
 	Struct_Field  = 0,
 	Enum_Variant  = 1,
@@ -211,7 +291,11 @@ Body_Checker :: struct {
 	threaded_switch_types: [THREADED_SWITCH_MAX_DEPTH]Type_Id,
 	expand_depth:         u32,
 	push_context_depth:   u32,
+	// The scope depth of each `context = value` in force. The first `BODY_MAX_SCOPE_CTX` live in the record; past them,
+	// all move to `scope_ctx_spilled` in the arena of the program. Read them through `body_scope_ctx_depths`.
 	scope_ctx_depths:     [BODY_MAX_SCOPE_CTX]u32,
+	scope_ctx_spilled:    [^]u32,
+	scope_ctx_capacity:   u32,
 	scope_ctx_count:      u32,
 	using_locals:         [BODY_MAX_USINGS]u32,
 	using_depths:         [BODY_MAX_USINGS]u32,
@@ -224,6 +308,9 @@ Body_Checker :: struct {
 	in_pure_proc:         bool,
 	parallel_depth:       u32,
 	parallel_local_floor: u32,
+	// The procedure of the body has no context (`"c"`, `"contextless"`, `"win64"`): each call tests it first, so a body
+	// of the default form pays one test (`callee_needs_context`).
+	context_absent:       bool,
 }
 
 body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File_Id, module_index: Module_Id, proc_symbol: u32 = 0, proc_type: Type_Id = TYPE_INVALID) {
@@ -247,12 +334,15 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.expand_depth = 0
 	bc.push_context_depth = 0
 	bc.scope_ctx_count = 0
+	bc.scope_ctx_spilled = nil
+	bc.scope_ctx_capacity = 0
 	bc.using_count = 0
 	bc.hit_polymorphic_call = false
 	bc.saw_context_read = false
 	bc.has_hygienic_scopes = false
 	bc.in_modify_block = false
 	bc.in_pure_proc = false
+	bc.context_absent = proc_symbol != 0 && proc_symbol < program.symbol_count && !abi_has_context(program, program.symbols[proc_symbol].abi_id)
 	if proc_symbol != 0 && proc_symbol < program.symbol_count && program.symbols[proc_symbol].is_pure {
 		bc.in_pure_proc = true
 	} else if proc_type != TYPE_INVALID && u32(proc_type) < program.type_count && program.types[proc_type].is_pure {
@@ -591,7 +681,7 @@ body_pop_scope :: proc(bc: ^Body_Checker) {
 		bc.local_type_count -= 1
 		if bc.program.poly_binding_count > 0 do bc.program.poly_binding_count -= 1
 	}
-	for bc.scope_ctx_count > 0 && bc.scope_ctx_depths[bc.scope_ctx_count - 1] == bc.scope_depth {
+	for bc.scope_ctx_count > 0 && body_scope_ctx_depths(bc)[bc.scope_ctx_count - 1] == bc.scope_depth {
 		bc.scope_ctx_count -= 1
 		if bc.push_context_depth > 0 do bc.push_context_depth -= 1
 	}
@@ -733,12 +823,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			decl_node    = node,
 		}
 		ensure_type_layout(p, tid)
-		if int(p.poly_binding_count) < len(p.poly_bindings) && int(bc.local_type_count) < len(bc.local_type_depths) {
-			p.poly_bindings[p.poly_binding_count] = Poly_Binding{name = tname, type_id = tid}
-			p.poly_binding_count += 1
-			bc.local_type_depths[bc.local_type_count] = bc.scope_depth
-			bc.local_type_count += 1
-		}
+		body_local_type_push(bc, n.token, tname, tid)
 	} else if n.kind == .Stmt_Const_Decl {
 		if p.parallel_mode {
 			p.parallel_abort = true
@@ -755,7 +840,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 					expr_node = f.ast.nodes[expr_node].a
 				}
 				cid, rtid, rok := eval_comptime_run(p, bc.file_index, expr_node, TYPE_INVALID, bc)
-				if rok && int(bc.local_const_count) < len(bc.local_consts) {
+				if rok && body_local_const_room(bc, f.ast.nodes[ncur].token) {
 					agg_sym := u32(0)
 					if p.ct_values[cid].kind == .Aggregate && rtid != TYPE_INVALID && int(p.symbol_count) < len(p.symbols) {
 						ensure_type_layout(p, rtid)
@@ -844,18 +929,13 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				ensure_type_layout(p, tid)
 				f.node_types[expr_node] = tid
 				f.node_symbols[expr_node] = node_sym_encode_type(tid)
-				if tid != TYPE_INVALID && int(p.poly_binding_count) < len(p.poly_bindings) && int(bc.local_type_count) < len(bc.local_type_depths) {
-					p.poly_bindings[p.poly_binding_count] = Poly_Binding{name = vname, type_id = tid}
-					p.poly_binding_count += 1
-					bc.local_type_depths[bc.local_type_count] = bc.scope_depth
-					bc.local_type_count += 1
-				}
+				if tid != TYPE_INVALID do body_local_type_push(bc, n.token, vname, tid)
 				return
 			}
 		}
 		if expr_node != parser.NO_NODE && f.ast.nodes[expr_node].kind == .Expr_Bake_Arguments {
 			baked_sid, bok := resolve_bake_arguments(p, bc, bc.file_index, expr_node, true)
-			if bok && int(bc.local_const_count) < len(bc.local_consts) {
+			if bok && body_local_const_room(bc, n.token) {
 				f.node_symbols[expr_node] = baked_sid
 				f.node_types[expr_node] = p.symbols[baked_sid].type_id
 				bc.local_consts[bc.local_const_count] = Local_Const{
@@ -873,7 +953,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		if expr_node != parser.NO_NODE && f.ast.nodes[expr_node].kind == .Expr_Proc_Lit {
 			ptype := check_expr(bc, expr_node, TYPE_INVALID)
 			asid := f.node_symbols[expr_node]
-			if asid > 0 && asid < p.symbol_count && int(bc.local_const_count) < len(bc.local_consts) {
+			if asid > 0 && asid < p.symbol_count && body_local_const_room(bc, n.token) {
 				bc.local_consts[bc.local_const_count] = Local_Const{
 					name     = vname,
 					ct_id    = 0,
@@ -921,7 +1001,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 					}
 				}
 			}
-			if alias_proc != 0 && int(bc.local_const_count) < len(bc.local_consts) {
+			if alias_proc != 0 && body_local_const_room(bc, n.token) {
 				bc.local_consts[bc.local_const_count] = Local_Const{
 					name     = vname,
 					ct_id    = 0,
@@ -944,18 +1024,13 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			if et == TYPE_TYPEID && node_sym_is_type(ensym) {
 				tid := node_sym_type_id(ensym)
 				ensure_type_layout(p, tid)
-				if int(p.poly_binding_count) < len(p.poly_bindings) && int(bc.local_type_count) < len(bc.local_type_depths) {
-					p.poly_bindings[p.poly_binding_count] = Poly_Binding{name = vname, type_id = tid}
-					p.poly_binding_count += 1
-					bc.local_type_depths[bc.local_type_count] = bc.scope_depth
-					bc.local_type_count += 1
-				}
+				body_local_type_push(bc, n.token, vname, tid)
 				return
 			}
 			if node_sym_is_ct(ensym) {
 				cid := ensym - CT_SYMBOL_BASE
 				rtid := et
-				if int(bc.local_const_count) < len(bc.local_consts) {
+				if body_local_const_room(bc, n.token) {
 					agg_sym := u32(0)
 					if p.ct_values[cid].kind == .Aggregate && rtid != TYPE_INVALID && int(p.symbol_count) < len(p.symbols) {
 						ensure_type_layout(p, rtid)
@@ -996,7 +1071,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			cid := p.ct_value_count
 			p.ct_value_count += 1
 			p.ct_values[cid] = Ct_Value{kind = .String, type_id = TYPE_UNTYPED_STRING, str_val = cs}
-			if int(bc.local_const_count) < len(bc.local_consts) {
+			if body_local_const_room(bc, n.token) {
 				bc.local_consts[bc.local_const_count] = Local_Const{
 					name     = vname,
 					ct_id    = cid,
@@ -1017,7 +1092,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		}
 		cid, rtid, rok := eval_comptime_run(p, bc.file_index, expr_node, TYPE_INVALID, bc)
 		if !rok do return
-		if int(bc.local_const_count) < len(bc.local_consts) {
+		if body_local_const_room(bc, n.token) {
 			agg_sym := u32(0)
 			if p.ct_values[cid].kind == .Aggregate && rtid != TYPE_INVALID && int(p.symbol_count) < len(p.symbols) {
 				ensure_type_layout(p, rtid)
@@ -1225,11 +1300,8 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				}
 				f.node_types[n.a] = p.context_type
 				if bc.proc_symbol != 0 do p.symbols[bc.proc_symbol].has_push_context = true
-				bc.push_context_depth += 1
-				if int(bc.scope_ctx_count) < len(bc.scope_ctx_depths) {
-					bc.scope_ctx_depths[bc.scope_ctx_count] = bc.scope_depth
-					bc.scope_ctx_count += 1
-				}
+				// The pop of the scope ends the push only for a recorded depth, so the record never drops one.
+				if body_scope_ctx_push(bc, n.token) do bc.push_context_depth += 1
 				return
 			}
 			if lhs_n.kind == .Expr_Selector && lhs_n.a != parser.NO_NODE && f.ast.nodes[lhs_n.a].kind == .Expr_Context {
@@ -1902,6 +1974,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			seen_wildcard := false
 			subj_ut := type_unwrap_distinct(p, subj_type) if subj_type != TYPE_INVALID else TYPE_INVALID
 			is_enum_sw := n.a != parser.NO_NODE && subj_ut != TYPE_INVALID && p.types[subj_ut].kind == .Enum
+			threaded_pushed := false
 			if is_threaded {
 				if n.a == parser.NO_NODE || subj_ut == TYPE_INVALID || (p.types[subj_ut].kind != .Int && p.types[subj_ut].kind != .Enum) || p.types[subj_ut].size > 8 {
 					program_error(p, bc.file_index, n.token, "#threaded switch requires an integer or enum scrutinee")
@@ -1909,9 +1982,18 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				if int(bc.threaded_switch_depth) < len(bc.threaded_switch_types) {
 					bc.threaded_switch_types[bc.threaded_switch_depth] = subj_type
 					bc.threaded_switch_depth += 1
+					threaded_pushed = true
+				} else {
+					program_error(p, bc.file_index, n.token, THREADED_SWITCH_TOO_DEEP)
 				}
 			}
-			covered_enum: [ENUM_SWITCH_MAX_VARIANTS]bool
+			// One mark for each member of an enumeration: the frame holds 256, the arena more.
+			covered_storage: [ENUM_SWITCH_MAX_VARIANTS]bool
+			covered_enum := covered_storage[:]
+			if is_enum_sw && p.types[subj_ut].field_count > ENUM_SWITCH_MAX_VARIANTS {
+				marks := parameter_marks(p, bc.file_index, p.types[subj_ut].field_count)
+				covered_enum = marks[:p.types[subj_ut].field_count] if marks != nil else nil
+			}
 			c := n.b
 			for c != parser.NO_NODE {
 				cn := f.ast.nodes[c]
@@ -1949,7 +2031,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 							et := p.types[subj_ut]
 							inc := (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0
 							for ei in 0 ..< et.field_count {
-								if ei < ENUM_SWITCH_MAX_VARIANTS {
+								if int(ei) < len(covered_enum) {
 									ev := p.enum_values[et.first_field + ei].value
 									if ev >= lv && (ev <= hv if inc else ev < hv) {
 										covered_enum[ei] = true
@@ -1969,7 +2051,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 						if is_enum_sw && mok {
 							et := p.types[subj_ut]
 							for ei in 0 ..< et.field_count {
-								if ei < ENUM_SWITCH_MAX_VARIANTS && p.enum_values[et.first_field + ei].value == mv {
+								if int(ei) < len(covered_enum) && p.enum_values[et.first_field + ei].value == mv {
 									covered_enum[ei] = true
 								}
 							}
@@ -1986,12 +2068,10 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				body_pop_scope(bc)
 				c = cn.next
 			}
-			if is_threaded && bc.threaded_switch_depth > 0 {
-				bc.threaded_switch_depth -= 1
-			}
+			if threaded_pushed do bc.threaded_switch_depth -= 1
 			if is_enum_sw && !has_default && !seen_wildcard && (n.flags & parser.NODE_FLAG_PARTIAL) == 0 {
 				et := p.types[subj_ut]
-				if et.field_count <= ENUM_SWITCH_MAX_VARIANTS {
+				if int(et.field_count) <= len(covered_enum) {
 					for ei in 0 ..< et.field_count {
 						if !covered_enum[ei] {
 							program_error(p, bc.file_index, n.token, "the switch does not handle a member")
@@ -2046,12 +2126,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		ut := check_expr(bc, n.a, TYPE_INVALID)
 		if ut != TYPE_INVALID && f.ast.nodes[n.a].kind == .Expr_Ident {
 			sym := f.node_symbols[n.a]
-			if sym >= LOCAL_SYMBOL_BASE && int(bc.using_count) < len(bc.using_locals) {
-				bc.using_locals[bc.using_count] = sym - LOCAL_SYMBOL_BASE
-				bc.using_depths[bc.using_count] = bc.scope_depth
-				bc.using_scopes[bc.using_count] = bc.current_scope
-				bc.using_count += 1
-			}
+			if sym >= LOCAL_SYMBOL_BASE do body_using_push(bc, n.token, sym - LOCAL_SYMBOL_BASE)
 		}
 	} else if n.kind == .Stmt_Labeled {
 		check_stmt(bc, n.a)
@@ -2208,7 +2283,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				depth      = bc.scope_depth,
 			}
 			bc.ct_for_count += 1
-			if len(idx_name) > 0 && idx_name != "_" && int(p.ct_value_count) < len(p.ct_values) && int(bc.local_const_count) < len(bc.local_consts) {
+			if len(idx_name) > 0 && idx_name != "_" && int(p.ct_value_count) < len(p.ct_values) && body_local_const_room(bc, n.token) {
 				icid := p.ct_value_count
 				p.ct_value_count += 1
 				p.ct_values[icid] = Ct_Value{kind = .Int, type_id = TYPE_INT, int_val = i64(i)}

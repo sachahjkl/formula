@@ -409,6 +409,36 @@ eval_has_target_feature :: proc(p: ^Program, spec: string) -> bool {
 	}
 	return true
 }
+// One mark for each of `count` parameters, all false, in the arena of the program: the caller keeps the usual counts in
+// its frame and takes this list past them, so a count of parameters is no limit. Nil with an error when the arena is
+// exhausted. A call reads the marks through a multipointer: each index is below the count of parameters, and a slice
+// cost a register and a bounds check at each argument of each call.
+@(cold)
+parameter_marks :: proc(p: ^Program, file_index: File_Id, count: u32) -> [^]bool {
+	raw, ok := memory.arena_allocate_bytes(p.arena, int(count), 1)
+	if !ok {
+		program_error(p, file_index, 0, "the arena of the checker is exhausted")
+		return nil
+	}
+	return ([^]bool)(raw_data(raw))
+}
+
+CALL_NEEDS_CONTEXT :: "this procedure needs the context: call it inside push_context, or after context = value"
+
+// True when the callee takes the context: a procedure of the default form, or a value of such a procedure type. The
+// callee reads r15 for the context, also when it reads no field: each of its checks reports through the handler of the
+// context. An `#asm` procedure is its instructions as written, with no check, so it reads no context. The caller tests
+// that its body has no context (`Body_Checker.context_absent`), outside a `push_context` and before any
+// `context = value` (src/md/features/context.md).
+callee_needs_context :: proc(p: ^Program, called_sym: u32, callee_type: Type_Id) -> bool {
+	if called_sym > 0 && called_sym < p.symbol_count && p.symbols[called_sym].kind == .Proc {
+		return !p.symbols[called_sym].is_asm && abi_has_context(p, p.symbols[called_sym].abi_id)
+	}
+	if callee_type == TYPE_INVALID do return false
+	kind := p.types[callee_type].kind
+	return (kind == .Proc || kind == .Closure) && abi_has_context(p, p.types[callee_type].abi_id)
+}
+
 // Binds positional, named (`name = value`), and defaulted arguments for a concrete procedure call.
 bind_call_args_checked :: proc(bc: ^Body_Checker, call_node: u32, proc_type: Type_Id) -> bool {
 	p := bc.program
@@ -416,7 +446,12 @@ bind_call_args_checked :: proc(bc: ^Body_Checker, call_node: u32, proc_type: Typ
 	cn := f.ast.nodes[call_node]
 	pt := p.types[proc_type]
 
-	given: [MAX_PROC_PARAMS]bool
+	given_storage: [MAX_PROC_PARAMS]bool
+	given := ([^]bool)(&given_storage)
+	if pt.field_count > MAX_PROC_PARAMS {
+		given = parameter_marks(p, bc.file_index, pt.field_count)
+		if given == nil do return false
+	}
 	seen_named := false
 	pos_idx := u32(0)
 	vidx, has_var := proc_variadic_index(p, proc_type)
@@ -493,10 +528,6 @@ bind_call_args_checked :: proc(bc: ^Body_Checker, call_node: u32, proc_type: Typ
 			target_idx = pos_idx
 			pos_idx += 1
 		}
-		if target_idx >= 64 {
-			program_error(p, bc.file_index, cn.token, "too many parameters in call")
-			return false
-		}
 		if given[target_idx] {
 			program_error(p, bc.file_index, an.token, "duplicate argument for parameter")
 			return false
@@ -507,7 +538,7 @@ bind_call_args_checked :: proc(bc: ^Body_Checker, call_node: u32, proc_type: Typ
 		if bc.hit_polymorphic_call do return false
 		if an.kind != .Field_Init && arg_type != TYPE_INVALID && p.types[arg_type].kind == .Tuple && (param_type == TYPE_INVALID || p.types[param_type].kind != .Tuple) {
 			vtup := p.types[arg_type]
-			if target_idx + vtup.field_count > pt.field_count || target_idx + vtup.field_count > 64 {
+			if target_idx + vtup.field_count > pt.field_count {
 				program_error(p, bc.file_index, f.ast.nodes[val_node].token, "too many arguments in tuple call expansion")
 				return false
 			}
@@ -566,9 +597,14 @@ match_proc_candidate :: proc(
 	if msym.kind != .Proc || msym.is_polymorphic || msym.type_id == TYPE_INVALID do return false, false
 	f := &p.files[file_index]
 	pt := p.types[msym.type_id]
-	if pt.kind != .Proc || pt.field_count > MAX_PROC_PARAMS do return false, false
+	if pt.kind != .Proc do return false, false
 
-	given: [MAX_PROC_PARAMS]bool
+	given_storage: [MAX_PROC_PARAMS]bool
+	given := ([^]bool)(&given_storage)
+	if pt.field_count > MAX_PROC_PARAMS {
+		given = parameter_marks(p, file_index, pt.field_count)
+		if given == nil do return false, false
+	}
 	seen_named := false
 	pos_idx := u32(0)
 	all_exact := true
@@ -650,12 +686,30 @@ resolve_proc_group_call :: proc(bc: ^Body_Checker, group_sym: u32, call_node: u3
 	cn := f.ast.nodes[call_node]
 	gsym := p.symbols[group_sym]
 
-	arg_nodes: [MAX_PROC_PARAMS]u32
-	arg_types: [MAX_PROC_PARAMS]Type_Id
-	arg_needs_exp: [MAX_PROC_PARAMS]bool
+	// The arrays of the frame hold the usual counts of arguments; the arena of the program holds more.
+	node_storage: [MAX_PROC_PARAMS]u32
+	type_storage: [MAX_PROC_PARAMS]Type_Id
+	expected_storage: [MAX_PROC_PARAMS]bool
+	arg_nodes := node_storage[:]
+	arg_types := type_storage[:]
+	arg_needs_exp := expected_storage[:]
+	total := 0
+	for node := cn.b; node != parser.NO_NODE; node = f.ast.nodes[node].next do total += 1
+	if total > MAX_PROC_PARAMS {
+		raw_nodes, nodes_ok := memory.arena_allocate_bytes(p.arena, total * size_of(u32), align_of(u32))
+		raw_types, types_ok := memory.arena_allocate_bytes(p.arena, total * size_of(Type_Id), align_of(Type_Id))
+		raw_expected, expected_ok := memory.arena_allocate_bytes(p.arena, total, 1)
+		if !nodes_ok || !types_ok || !expected_ok {
+			program_error(p, bc.file_index, cn.token, "the arena of the checker is exhausted")
+			return 0, false
+		}
+		arg_nodes = ([^]u32)(raw_data(raw_nodes))[:total]
+		arg_types = ([^]Type_Id)(raw_data(raw_types))[:total]
+		arg_needs_exp = ([^]bool)(raw_data(raw_expected))[:total]
+	}
 	argc := 0
 	cur := cn.b
-	for cur != parser.NO_NODE && argc < MAX_PROC_PARAMS {
+	for cur != parser.NO_NODE && argc < total {
 		an := f.ast.nodes[cur]
 		val_node := an.a if an.kind == .Field_Init else cur
 		vn := f.ast.nodes[val_node]
@@ -3396,7 +3450,9 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 				if bc.parallel_depth > 0 && !callee_is_pure {
 					program_error(p, bc.file_index, n.token, "for #parallel can only call #pure procedures")
 				}
-				if bc.push_context_depth == 0 && bc.proc_symbol != 0 {
+				if bc.context_absent && bc.push_context_depth == 0 && bc.proc_symbol != 0 && callee_needs_context(p, called_sym, callee_type) {
+					program_error(p, bc.file_index, n.token, CALL_NEEDS_CONTEXT)
+				} else if bc.push_context_depth == 0 && bc.proc_symbol != 0 {
 					if called_sym > 0 && called_sym < p.symbol_count {
 						if int(p.context_call_count) < len(p.context_calls) {
 							p.context_calls[p.context_call_count] = Context_Call_Edge{
