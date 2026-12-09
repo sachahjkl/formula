@@ -265,6 +265,10 @@ lower_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 	case .Expr_Deref:
 		return lower_expr_scalar(lower, n.a)
 
+	case .Expr_Context:
+		lower.function.uses_context = true
+		return lower_emit(lower, .Context_Address, .Integer_64)
+
 	case .Expr_Type_Assert:
 		if (n.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) == 0 || n.a == parser.NO_NODE do return lower_fail(lower)
 		base_tid := checker.type_unwrap_distinct(p, f.node_types[n.a])
@@ -1779,7 +1783,7 @@ lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id, target_t
 	}
 
 	// Fallback: lvalue aggregate copy (e.g. `flipped := permutation`, `b := bodies[i]`).
-	if n.kind == .Expr_Ident || n.kind == .Expr_Selector || n.kind == .Expr_Index || n.kind == .Expr_Deref || (n.kind == .Expr_Type_Assert && (n.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0) {
+	if n.kind == .Expr_Ident || n.kind == .Expr_Selector || n.kind == .Expr_Index || n.kind == .Expr_Deref || n.kind == .Expr_Context || (n.kind == .Expr_Type_Assert && (n.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0) {
 		src_addr := lower_address(lower, node)
 		if lower.failed do return
 		lower_copy_aggregate(lower, dst_addr, src_addr, target_type)
@@ -1871,6 +1875,86 @@ lower_bytes_data_ptr :: proc(lower: ^Lowerer, arg_node: u32) -> Value_Id #no_bou
 	return lower_fail(lower)
 }
 
+lower_intrinsic :: proc(lower: ^Lowerer, kind: Intrinsic_Kind, result: Ir_Type, arguments: []Value_Id, memory_size: u32 = 0) -> Value_Id #no_bounds_check {
+	list_at := ir_list_add(lower.function, u32(len(arguments)))
+	for i in 0 ..< len(arguments) {
+		lower.function.extra.items[list_at + 1 + u32(i)] = u32(arguments[i])
+	}
+	v := lower_emit(lower, .Intrinsic, result)
+	lower.function.operand_a[v] = u32(kind)
+	lower.function.operand_c[v] = list_at
+	lower.function.constants[v] = i64(memory_size)
+	return v
+}
+
+// An atomic call is a method on an `Atomic(T)` place (`x.add(1)`) or `intrinsics.atomic_*(&x, ...)`.
+// Returns the address of the atomic value, its type, and the nodes of the first two value arguments.
+lower_atomic_place :: proc(lower: ^Lowerer, node: u32) -> (address: Value_Id, inner_type: checker.Type_Id, first: u32, second: u32) #no_bounds_check {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	n := f.ast.nodes[node]
+	callee_type := f.node_types[n.a]
+	if callee_type != checker.TYPE_INVALID && p.types[callee_type].kind == .Atomic {
+		inner_type = p.types[callee_type].element_type
+		first = n.b
+		second = f.ast.nodes[first].next if first != parser.NO_NODE else parser.NO_NODE
+		base := f.ast.nodes[n.a].a
+		base_type := f.node_types[base]
+		if base_type != checker.TYPE_INVALID && p.types[base_type].kind == .Pointer {
+			address = lower_expr_scalar(lower, base)
+		} else {
+			address = lower_address(lower, base)
+		}
+		return address, inner_type, first, second
+	}
+	pointer_node := n.b
+	if pointer_node == parser.NO_NODE do return lower_fail(lower), checker.TYPE_INVALID, parser.NO_NODE, parser.NO_NODE
+	pointer_type := f.node_types[pointer_node]
+	inner_type = p.types[pointer_type].element_type if pointer_type != checker.TYPE_INVALID else checker.TYPE_INT
+	first = f.ast.nodes[pointer_node].next
+	second = f.ast.nodes[first].next if first != parser.NO_NODE else parser.NO_NODE
+	address = lower_expr_scalar(lower, pointer_node)
+	return address, inner_type, first, second
+}
+
+lower_atomic_builtin :: proc(lower: ^Lowerer, node: u32, builtin_id: u32) -> Value_Id #no_bounds_check {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	address, inner_type, first, _ := lower_atomic_place(lower, node)
+	if lower.failed do return NO_VALUE
+	inner_ir, scalar := ir_type_from_checker(p, inner_type)
+	if !scalar || ir_type_is_float(inner_ir) || ir_type_is_vector(inner_ir) do return lower_fail(lower)
+	size := p.types[checker.type_unwrap_distinct(p, inner_type)].size
+	if builtin_id == checker.BUILTIN_ATOMIC_LOAD {
+		// x86 loads are acquire loads; volatile keeps the optimiser from merging or moving them.
+		v := lower_load(lower, address, inner_ir)
+		lower.function.flags[v] |= FLAG_VOLATILE
+		return v
+	}
+	if first == parser.NO_NODE do return lower_fail(lower)
+	value := lower_convert(lower, lower_expr_scalar(lower, first), f.node_types[first], inner_type)
+	if lower.failed do return NO_VALUE
+	if builtin_id == checker.BUILTIN_ATOMIC_STORE {
+		// A sequentially consistent store needs the fence; a plain x86 store is only a release.
+		lower_store(lower, address, value)
+		store := Value_Id(lower.function.value_count - 1)
+		lower.function.flags[store] |= FLAG_VOLATILE
+		lower_intrinsic(lower, .Fence, .Void, nil)
+		return NO_VALUE
+	}
+	kind := Intrinsic_Kind.Atomic_Exchange
+	switch builtin_id {
+	case checker.BUILTIN_ATOMIC_ADD:  kind = .Atomic_Add
+	case checker.BUILTIN_ATOMIC_SUB:  kind = .Atomic_Subtract
+	case checker.BUILTIN_ATOMIC_AND:  kind = .Atomic_And
+	case checker.BUILTIN_ATOMIC_OR:   kind = .Atomic_Or
+	case checker.BUILTIN_ATOMIC_XOR:  kind = .Atomic_Xor
+	case checker.BUILTIN_ATOMIC_NAND: kind = .Atomic_Nand
+	}
+	arguments := [2]Value_Id{address, value}
+	return lower_intrinsic(lower, kind, inner_ir, arguments[:], size)
+}
+
 lower_builtin_call :: proc(lower: ^Lowerer, node: u32, builtin_id: u32) -> Value_Id #no_bounds_check {
 	p := lower.program
 	f := &p.files[lower.file_index]
@@ -1878,6 +1962,28 @@ lower_builtin_call :: proc(lower: ^Lowerer, node: u32, builtin_id: u32) -> Value
 	ret_tid := f.node_types[node]
 
 	switch builtin_id {
+	case checker.BUILTIN_SYSCALL:
+		arguments: [7]Value_Id
+		count := 0
+		for cur := n.b; cur != parser.NO_NODE && count < 7; cur = f.ast.nodes[cur].next {
+			arguments[count] = lower_convert(lower, lower_expr_scalar(lower, cur), f.node_types[cur], checker.TYPE_UINTPTR)
+			count += 1
+		}
+		if lower.failed do return NO_VALUE
+		return lower_intrinsic(lower, .Syscall, .Integer_64, arguments[:count])
+
+	case checker.BUILTIN_CPU_RELAX:
+		return lower_intrinsic(lower, .Pause, .Void, nil)
+
+	case checker.BUILTIN_ATOMIC_FENCE:
+		return lower_intrinsic(lower, .Fence, .Void, nil)
+
+	case checker.BUILTIN_READ_CYCLE_COUNTER:
+		return lower_intrinsic(lower, .Cycle_Counter, .Integer_64, nil)
+
+	case checker.BUILTIN_ATOMIC_LOAD, checker.BUILTIN_ATOMIC_STORE, checker.BUILTIN_ATOMIC_EXCHANGE, checker.BUILTIN_ATOMIC_ADD, checker.BUILTIN_ATOMIC_SUB, checker.BUILTIN_ATOMIC_AND, checker.BUILTIN_ATOMIC_OR, checker.BUILTIN_ATOMIC_XOR, checker.BUILTIN_ATOMIC_NAND:
+		return lower_atomic_builtin(lower, node, builtin_id)
+
 	case checker.BUILTIN_LEN:
 		arg := n.b
 		if arg == parser.NO_NODE do return lower_fail(lower)
@@ -2281,6 +2387,22 @@ lower_builtin_call :: proc(lower: ^Lowerer, node: u32, builtin_id: u32) -> Value
 	}
 }
 
+// Lowers one argument in the file of `lower.file_index`: a scalar as a value, an aggregate in a slot whose address is passed.
+lower_call_argument :: proc(lower: ^Lowerer, node: u32, parameter_type: checker.Type_Id) -> Value_Id #no_bounds_check {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	if type_is_scalar(p, parameter_type) {
+		v := lower_expr_scalar(lower, node)
+		return lower_convert(lower, v, f.node_types[node], parameter_type)
+	}
+	info := &p.types[checker.type_unwrap_distinct(p, parameter_type)]
+	slot := ir_value_new(lower.function, .Slot, .Integer_64, NO_BLOCK)
+	lower.function.operand_a[slot] = info.size
+	lower.function.operand_b[slot] = info.align if info.align > 0 else 8
+	lower_expr_into(lower, node, slot, parameter_type)
+	return slot
+}
+
 lower_direct_call_into :: proc(lower: ^Lowerer, node: u32, callee_sym: u32, dst_addr: Value_Id) -> Value_Id #no_bounds_check {
 	p := lower.program
 	f := &p.files[lower.file_index]
@@ -2301,47 +2423,58 @@ lower_direct_call_into :: proc(lower: ^Lowerer, node: u32, callee_sym: u32, dst_
 	callee_abi := checker.abi_get_descriptor(p, cpt.abi_id)
 	if callee_abi.return_kind != .Return do return lower_fail(lower)
 
-	// Collect positional runtime arguments, skipping compile-time (`$T`) parameters via `comptime_arg_mask`.
-	arg_nodes: [LOWER_MAX_CALL_ARGS]u32
-	arg_count := u32(0)
-	raw_idx := u32(0)
-	cur := n.b
-	for cur != parser.NO_NODE {
-		an := f.ast.nodes[cur]
-		if an.kind == .Field_Init do return lower_fail(lower)
-		if (cs.comptime_arg_mask & (u32(1) << raw_idx)) != 0 {
-			raw_idx += 1
-			cur = an.next
-			continue
-		}
-		if arg_count >= LOWER_MAX_CALL_ARGS do return lower_fail(lower)
-		arg_nodes[arg_count] = cur
-		arg_count += 1
-		raw_idx += 1
-		cur = an.next
-	}
-	if arg_count != cpt.field_count do return lower_fail(lower)
-
-	arg_vals: [LOWER_MAX_CALL_ARGS]Value_Id
+	arg_count := cpt.field_count
+	if arg_count > LOWER_MAX_CALL_ARGS do return lower_fail(lower)
 	for i in u32(0) ..< arg_count {
 		pf := &p.fields[cpt.first_field + i]
 		if pf.is_variadic || pf.is_c_vararg || pf.is_caller_location do return lower_fail(lower)
 		if !type_is_supported(p, pf.type_id) || type_is_vector_ir(p, pf.type_id) do return lower_fail(lower)
-		if type_is_scalar(p, pf.type_id) {
-			v := lower_expr_scalar(lower, arg_nodes[i])
-			v = lower_convert(lower, v, f.node_types[arg_nodes[i]], pf.type_id)
-			arg_vals[i] = v
-		} else {
-			// Materialize aggregate argument into a temporary slot and pass its address.
-			pt_info := &p.types[checker.type_unwrap_distinct(p, pf.type_id)]
-			slot := ir_value_new(lower.function, .Slot, .Integer_64, NO_BLOCK)
-			lower.function.operand_a[slot] = pt_info.size
-			lower.function.operand_b[slot] = pt_info.align if pt_info.align > 0 else 8
-			lower_expr_into(lower, arg_nodes[i], slot, pf.type_id)
-			arg_vals[i] = slot
+	}
+
+	// The given arguments run in the order of the source, positional then named; compile-time (`$T`)
+	// arguments are skipped through `comptime_arg_mask`. The defaults of the others run after, in parameter order.
+	arg_vals: [LOWER_MAX_CALL_ARGS]Value_Id
+	given: [LOWER_MAX_CALL_ARGS]bool
+	raw_idx := u32(0)
+	position := u32(0)
+	for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+		an := f.ast.nodes[cur]
+		if an.kind != .Field_Init && (cs.comptime_arg_mask & (u32(1) << raw_idx)) != 0 {
+			raw_idx += 1
+			continue
 		}
+		raw_idx += 1
+		target := position
+		value_node := cur
+		if an.kind == .Field_Init {
+			name := checker.node_tok_text(p, lower.file_index, an.token)
+			target = arg_count
+			for k in u32(0) ..< arg_count {
+				if p.fields[cpt.first_field + k].name == name {
+					target = k
+					break
+				}
+			}
+			value_node = an.a
+		} else {
+			position += 1
+		}
+		if target >= arg_count || given[target] do return lower_fail(lower)
+		given[target] = true
+		arg_vals[target] = lower_call_argument(lower, value_node, p.fields[cpt.first_field + target].type_id)
 		if lower.failed do return NO_VALUE
 	}
+	for i in u32(0) ..< arg_count {
+		if given[i] do continue
+		pf := &p.fields[cpt.first_field + i]
+		if !pf.has_default || pf.default_node == parser.NO_NODE do return lower_fail(lower)
+		saved_file := lower.file_index
+		lower.file_index = pf.default_file
+		arg_vals[i] = lower_call_argument(lower, pf.default_node, pf.type_id)
+		lower.file_index = saved_file
+		if lower.failed do return NO_VALUE
+	}
+	f = &p.files[lower.file_index]
 
 	ret_ir := Ir_Type.Void
 	sret_dst := dst_addr
@@ -3177,8 +3310,16 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 		return lower_fail(lower)
 
 	case .Expr_Selector:
-		// Enum member `.Member` or `Enum.Member` or module const `mod.CONST`.
-		if n.a == parser.NO_NODE || (f.ast.nodes[n.a].kind == .Expr_Ident && f.node_types[n.a] == checker.TYPE_INVALID) {
+		// Enum member `.Member`, `Enum.Member` or `module.Enum.Member`, or module const `mod.CONST`: the base names a
+		// module or a type, not a value.
+		base_names_module := n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident && f.node_types[n.a] == checker.TYPE_INVALID
+		base_names_type := n.a != parser.NO_NODE && checker.node_sym_is_type(f.node_symbols[n.a])
+		// A member through a type is only a constant here; a global or a procedure through a type takes other paths.
+		if base_names_type && !base_names_module {
+			sym := f.node_symbols[node]
+			if sym > 0 && sym < p.symbol_count && (p.symbols[sym].kind == .Global || p.symbols[sym].kind == .Proc) do return lower_fail(lower)
+		}
+		if n.a == parser.NO_NODE || base_names_module || base_names_type {
 			sym := f.node_symbols[node]
 			if sym > 0 && sym < p.symbol_count {
 				s := &p.symbols[sym]

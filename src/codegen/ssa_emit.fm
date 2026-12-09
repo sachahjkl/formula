@@ -869,17 +869,27 @@ ssa_emit_parallel_reg_moves :: proc(em: ^Ssa_Emitter, moves: []Phi_Move, move_co
 				}
 			}
 			if !progressed {
-				// Pick a guaranteed-free scratch register to break one cycle.
+				// Break one cycle through a register that no pending move reads and no move writes:
+				// a done move already holds its value in its destination.
+				used_mask := u32(0)
+				for j in u32(0) ..< move_count {
+					if moves[j].is_xmm != want_xmm do continue
+					if moves[j].dst.kind == .Reg do used_mask |= u32(1) << moves[j].dst.reg
+					if !moves[j].done && moves[j].src.kind == .Reg do used_mask |= u32(1) << moves[j].src.reg
+				}
 				tmp_reg := REG_RAX
 				if want_xmm {
-					used_mask := u32(0)
-					for j in u32(0) ..< move_count {
-						if moves[j].is_xmm && !moves[j].done {
-							if moves[j].src.kind == .Reg do used_mask |= u32(1) << moves[j].src.reg
-							if moves[j].dst.kind == .Reg do used_mask |= u32(1) << moves[j].dst.reg
+					for cand in u8(0) ..< 16 {
+						if (used_mask & (u32(1) << cand)) == 0 {
+							tmp_reg = cand
+							break
 						}
 					}
-					for cand in u8(0) ..< 16 {
+				} else {
+					// Caller-saved under SysV and Win64, and the allocator never gives rax or rcx to a value, so a
+					// call keeps rax. An intrinsic can write rax and rcx, so it takes the next free one.
+					candidates := [7]u8{REG_RAX, REG_RCX, REG_RDX, REG_R8, REG_R9, REG_R10, REG_R11}
+					for cand in candidates {
 						if (used_mask & (u32(1) << cand)) == 0 {
 							tmp_reg = cand
 							break
@@ -949,6 +959,92 @@ ssa_call_make_src :: proc(em: ^Ssa_Emitter, arg_v: ir.Value_Id) -> Phi_Loc #no_b
 		return Phi_Loc{kind = .Reg, reg = em.alloc.value_reg[arg_v]}
 	}
 	return Phi_Loc{kind = .Slot, slot = em.alloc.value_slot[arg_v]}
+}
+
+// The allocator treats an intrinsic as a call, so every caller-saved register is free here. The atomic forms
+// use only rax, rcx, rdx and r11, which are caller-saved under SysV and Win64; rsi and rdi are not on Win64.
+ssa_emit_intrinsic :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
+	cg := em.cg
+	fn := em.function
+	kind := ir.Intrinsic_Kind(fn.operand_a[v])
+	list := fn.operand_c[v]
+	count := fn.extra.items[list]
+	size := u32(fn.constants[v])
+	registers: [7]u8
+	switch kind {
+	case .Syscall:
+		registers = {REG_RAX, REG_RDI, REG_RSI, REG_RDX, REG_R10, REG_R8, REG_R9}
+	case .Atomic_Exchange:
+		registers[0] = REG_R11
+		registers[1] = REG_RAX
+	case .Atomic_Add, .Atomic_Subtract:
+		registers[0] = REG_R11
+		registers[1] = REG_RCX
+	case .Atomic_And, .Atomic_Or, .Atomic_Xor, .Atomic_Nand:
+		registers[0] = REG_R11
+		registers[1] = REG_RDX
+	case .Atomic_Compare_Exchange:
+		registers[0] = REG_R11
+		registers[1] = REG_RAX
+		registers[2] = REG_RCX
+	case .Fence, .Pause, .Cycle_Counter:
+	}
+	moves: [7]Phi_Move
+	for i in u32(0) ..< count {
+		argument := ir.ir_operand(fn, ir.Value_Id(fn.extra.items[list + 1 + i]))
+		moves[i] = Phi_Move{
+			dst    = Phi_Loc{kind = .Reg, reg = registers[i]},
+			src    = ssa_call_make_src(em, argument),
+			ir_t   = fn.types[argument],
+			is_xmm = false,
+		}
+	}
+	ssa_emit_parallel_reg_moves(em, moves[:count], count)
+
+	switch kind {
+	case .Syscall:
+		emit_syscall(&cg.code)
+	case .Fence:
+		emit_mfence(&cg.code)
+	case .Pause:
+		emit_pause(&cg.code)
+	case .Cycle_Counter:
+		emit_u8(&cg.code, X64_OP_2BYTE)
+		emit_u8(&cg.code, X64_2B_RDTSC)
+		emit_shift_imm8(&cg.code, X64_SHIFT_SHL, REG_RDX, 32)
+		emit_alu_rr(&cg.code, X64_ALU_OR, REG_RAX, REG_RDX)
+	case .Atomic_Exchange:
+		// xchg with memory is locked without the prefix.
+		emit_memory_register_op(&cg.code, false, false, 0x86, REG_R11, REG_RAX, size)
+	case .Atomic_Add, .Atomic_Subtract:
+		if kind == .Atomic_Subtract do emit_neg(&cg.code, REG_RCX)
+		emit_memory_register_op(&cg.code, true, true, 0xC0, REG_R11, REG_RCX, size)
+		emit_mov_rr(&cg.code, REG_RAX, REG_RCX)
+	case .Atomic_And, .Atomic_Or, .Atomic_Xor, .Atomic_Nand:
+		// No x86 instruction returns the old value, so retry a compare-exchange until no other writer intervened.
+		emit_load_mem(&cg.code, REG_RAX, REG_R11, 0, size, false)
+		retry := cg.code.length
+		emit_mov_rr(&cg.code, REG_RCX, REG_RAX)
+		if kind == .Atomic_Or {
+			emit_alu_rr(&cg.code, X64_ALU_OR, REG_RCX, REG_RDX)
+		} else if kind == .Atomic_Xor {
+			emit_alu_rr(&cg.code, X64_ALU_XOR, REG_RCX, REG_RDX)
+		} else {
+			emit_alu_rr(&cg.code, X64_ALU_AND, REG_RCX, REG_RDX)
+			if kind == .Atomic_Nand do emit_not(&cg.code, REG_RCX)
+		}
+		emit_memory_register_op(&cg.code, true, true, 0xB0, REG_R11, REG_RCX, size)
+		jump := emit_jcc(&cg.code, CC_NE)
+		patch_rel32(&cg.code, jump, retry)
+	case .Atomic_Compare_Exchange:
+		emit_memory_register_op(&cg.code, true, true, 0xB0, REG_R11, REG_RCX, size)
+	}
+
+	result := fn.types[v]
+	if result != .Void {
+		if size > 0 && size < 8 do emit_extend(&cg.code, REG_RAX, size, ir.ir_type_is_signed_integer(result))
+		ssa_store_gpr(em, v, REG_RAX)
+	}
 }
 
 ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
@@ -3008,6 +3104,12 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 
 	case .Call:
 		ssa_emit_call(em, v)
+
+	case .Intrinsic:
+		ssa_emit_intrinsic(em, v)
+
+	case .Context_Address:
+		ssa_store_gpr(em, v, REG_R15)
 
 	case .Trap:
 		emit_ud2(&cg.code)
