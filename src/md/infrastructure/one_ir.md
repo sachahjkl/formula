@@ -128,7 +128,7 @@ The round found three faults of the IR path that the AST fallback had hidden, ea
 - **Calls through a procedure value**: the checker records the symbol of the called identifier on a call node, so a local gives `LOCAL_SYMBOL_BASE + lid` and a global variable its symbol. `call_is_indirect` sends both to `lower_indirect_call_into`.
 - **Conversions written as a call** between types with one base (`Writer(stream)` for `Writer :: distinct Stream`, `string` of an untyped string) copy the value.
 - **`compare_exchange`** writes `(old, ok)`; `ok` is `old == expected`, which is exactly when `cmpxchg` succeeds.
-- **`#secure x = v`** lowers as usual, then each memory write that it made becomes volatile. SROA keeps a slot with a volatile `Zero` in memory. A target that is an SSA value has no memory to clear and still refuses.
+- **`#secure x = v`** lowers as usual, then each memory write that it made becomes volatile. SROA keeps a slot with a volatile `Zero` in memory. A target local lives in memory, as in the AST backend: the pre-scan of the lowering marks it as address-taken, so it has a slot to clear.
 - **The report names the node kind** (`parser.node_kind_name`), and `formula ir` shows constants and slots in place.
 
 Two more faults of the IR path, each with a test:

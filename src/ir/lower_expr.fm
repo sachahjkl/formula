@@ -305,6 +305,54 @@ lower_value_address :: proc(lower: ^Lowerer, node: u32, type_id: checker.Type_Id
 	return slot
 }
 
+// The address of a slot of its own that holds a copy of the value of `node`: a value that a later write must not
+// change, or that no place holds (a register value, a constant).
+lower_value_copy :: proc(lower: ^Lowerer, node: u32, type_id: checker.Type_Id) -> Value_Id #no_bounds_check {
+	p := lower.program
+	info := &p.types[checker.type_unwrap_distinct(p, type_id)]
+	slot := ir_value_new(lower.function, .Slot, .Integer_64, NO_BLOCK)
+	lower.function.operand_a[slot] = info.size
+	lower.function.operand_b[slot] = info.align if info.align > 0 else 8
+	lower_expr_into(lower, node, slot, type_id)
+	return slot
+}
+
+// The address of a field that `using v` names: the checker keeps the local `v` (plus one) in the node, and the field
+// with its offset and the pointers on the path to it.
+lower_using_field_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	lid := f.ast.nodes[node].a - 1
+	if lid < lower.first_local || lid >= lower.first_local + lower.local_count do return lower_fail(lower)
+	rel := lid - lower.first_local
+	local := &p.locals[lid]
+	base := NO_VALUE
+	if local.is_ref {
+		base = lower_local_addr(lower, rel)
+	} else if p.types[checker.type_unwrap_distinct(p, local.type_id)].kind == .Pointer {
+		base = lower_load(lower, lower.local_slots[rel], .Integer_64, 0) if lower.local_is_slot[rel] else lower_read_variable(lower, rel, lower.current_block)
+	} else {
+		if !lower.local_is_slot[rel] do return lower_fail(lower)
+		base = lower.local_slots[rel]
+	}
+	field := &p.fields[checker.node_sym_using_field(f.node_symbols[node])]
+	for index in u32(0) ..< field.deref_count {
+		base = lower_load(lower, base, .Integer_64, i64(p.using_deref_offsets[field.deref_first + index]))
+	}
+	return lower_add_offset(lower, base, i64(field.offset))
+}
+
+// `a %% b`: the remainder with the sign of `b`. A signed remainder of the other sign moves by `b`.
+lower_floored_remainder :: proc(lower: ^Lowerer, kind: Ir_Type, left: Value_Id, right: Value_Id, signed: bool) -> Value_Id #no_bounds_check {
+	if !signed do return lower_binary(lower, .Remainder, kind, left, right)
+	remainder := lower_binary(lower, .Remainder, kind, left, right, FLAG_SIGNED)
+	zero := ir_constant_new(lower.function, kind, 0)
+	nonzero := lower_binary(lower, .Not_Equal, .Unsigned_8, remainder, zero)
+	other_sign := lower_binary(lower, .Less, .Unsigned_8, lower_binary(lower, .Bit_Xor, kind, remainder, right), zero, FLAG_SIGNED)
+	moves := lower_binary(lower, .Bit_And, .Unsigned_8, nonzero, other_sign)
+	return lower_select(lower, kind, moves, lower_binary(lower, .Add, kind, remainder, right), remainder)
+}
+
 // Calls `context.assertion_failed(message, place)` when the handler is not nil, with the place of `call_node` and the
 // message of `message_node` (an empty string without one). The caller emits the trap after it.
 lower_assertion_failed_call :: proc(lower: ^Lowerer, call_node: u32, message_node: u32) #no_bounds_check {
@@ -425,6 +473,7 @@ lower_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 			if !lower.local_is_slot[rel] do return lower_fail(lower)
 			return lower_local_addr(lower, rel)
 		}
+		if checker.node_sym_is_using_field(sym) do return lower_using_field_address(lower, node)
 		if sym > 0 && sym < p.symbol_count {
 			s := &p.symbols[sym]
 			if s.is_thread_local do return lower_fail(lower)
@@ -443,8 +492,16 @@ lower_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 		lower.function.uses_context = true
 		return lower_emit(lower, .Context_Address, .Integer_64)
 
+	case .Expr_Maybe_Unwrap:
+		address, _ := lower_union_variant_address(lower, node)
+		return address
+
 	case .Expr_Type_Assert:
-		if (n.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) == 0 || n.a == parser.NO_NODE do return lower_fail(lower)
+		if n.a == parser.NO_NODE do return lower_fail(lower)
+		if (n.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) == 0 {
+			address, _ := lower_union_variant_address(lower, node)
+			return address
+		}
 		base_tid := checker.type_unwrap_distinct(p, f.node_types[n.a])
 		base_info := &p.types[base_tid]
 		base_addr := NO_VALUE
@@ -632,6 +689,16 @@ lower_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 	case:
 		return lower_fail(lower)
 	}
+}
+
+// `a order b` on two 128-bit integers, `order` one of `Less`, `Less_Equal`, `Greater`, `Greater_Equal`: the high halves
+// decide, with the sign of the type, unless they are equal; then the low halves decide, unsigned.
+lower_i128_order :: proc(lower: ^Lowerer, order: Ir_Op, a_lo: Value_Id, a_hi: Value_Id, b_lo: Value_Id, b_hi: Value_Id, signed: bool) -> Value_Id #no_bounds_check {
+	high_order := Ir_Op.Less if (order == .Less || order == .Less_Equal) else Ir_Op.Greater
+	high_strict := lower_binary(lower, high_order, .Unsigned_8, a_hi, b_hi, FLAG_SIGNED if signed else u8(0))
+	high_equal := lower_binary(lower, .Equal, .Unsigned_8, a_hi, b_hi)
+	low_order := lower_binary(lower, order, .Unsigned_8, a_lo, b_lo, 0)
+	return lower_binary(lower, .Bit_Or, .Unsigned_8, high_strict, lower_binary(lower, .Bit_And, .Unsigned_8, high_equal, low_order))
 }
 
 // Scalarizes 128-bit integer (`u128`/`i128`) expressions into `(lo, hi)` `Integer_64` SSA values.
@@ -998,6 +1065,13 @@ lower_expr_i128 :: proc(lower: ^Lowerer, node: u32, target_tid: checker.Type_Id)
 	}
 
 	switch n.kind {
+	case .Expr_Or_Else, .Expr_Or_Return, .Expr_Or_Break, .Expr_Or_Continue:
+		slot := ir_value_new(lower.function, .Slot, .Integer_64, NO_BLOCK)
+		lower.function.operand_a[slot] = 16
+		lower.function.operand_b[slot] = 16
+		_ = lower_or_expression(lower, node, slot)
+		return lower_load(lower, slot, .Integer_64, 0), lower_load(lower, slot, .Integer_64, 8)
+
 	case .Expr_Int:
 		u_lo, u_hi, _, ok := lexer.parse_u128_literal(checker.node_tok_text(p, lower.file_index, n.token))
 		if !ok { lower_reject(lower); return NO_VALUE, NO_VALUE }
@@ -1054,7 +1128,7 @@ lower_expr_i128 :: proc(lower: ^Lowerer, node: u32, target_tid: checker.Type_Id)
 		lower_reject(lower)
 		return NO_VALUE, NO_VALUE
 
-	case .Expr_Index, .Expr_Selector, .Expr_Deref:
+	case .Expr_Index, .Expr_Selector, .Expr_Deref, .Expr_Type_Assert, .Expr_Maybe_Unwrap:
 		addr := lower_address(lower, node)
 		if lower.failed do return NO_VALUE, NO_VALUE
 		return lower_load(lower, addr, .Integer_64, 0), lower_load(lower, addr, .Integer_64, 8)
@@ -1198,6 +1272,17 @@ lower_expr_i128 :: proc(lower: ^Lowerer, node: u32, target_tid: checker.Type_Id)
 		case .Star:      return lower_i128_mul(lower, a_lo, a_hi, b_lo, b_hi)
 		case .Slash:     return lower_i128_divmod(lower, a_lo, a_hi, b_lo, b_hi, checker.type_is_signed(p, target_tid), false)
 		case .Percent:   return lower_i128_divmod(lower, a_lo, a_hi, b_lo, b_hi, checker.type_is_signed(p, target_tid), true)
+		case .Percent_Percent:
+			signed := checker.type_is_signed(p, target_tid)
+			r_lo, r_hi := lower_i128_divmod(lower, a_lo, a_hi, b_lo, b_hi, signed, true)
+			if !signed do return r_lo, r_hi
+			// The remainder with the sign of the divisor, as `lower_floored_remainder`.
+			zero := ir_constant_new(lower.function, .Integer_64, 0)
+			nonzero := lower_binary(lower, .Not_Equal, .Unsigned_8, lower_binary(lower, .Bit_Or, .Integer_64, r_lo, r_hi), zero)
+			other_sign := lower_binary(lower, .Less, .Unsigned_8, lower_binary(lower, .Bit_Xor, .Integer_64, r_hi, b_hi), zero, FLAG_SIGNED)
+			moves := lower_binary(lower, .Bit_And, .Unsigned_8, nonzero, other_sign)
+			m_lo, m_hi := lower_i128_add(lower, r_lo, r_hi, b_lo, b_hi)
+			return lower_select(lower, .Integer_64, moves, m_lo, r_lo), lower_select(lower, .Integer_64, moves, m_hi, r_hi)
 		case .Ampersand: return lower_binary(lower, .Bit_And, .Integer_64, a_lo, b_lo), lower_binary(lower, .Bit_And, .Integer_64, a_hi, b_hi)
 		case .Pipe:      return lower_binary(lower, .Bit_Or, .Integer_64, a_lo, b_lo), lower_binary(lower, .Bit_Or, .Integer_64, a_hi, b_hi)
 		case .Tilde:     return lower_binary(lower, .Bit_Xor, .Integer_64, a_lo, b_lo), lower_binary(lower, .Bit_Xor, .Integer_64, a_hi, b_hi)
@@ -1270,7 +1355,8 @@ type_scalar_leaf_count :: proc(p: ^checker.Program, type_id: checker.Type_Id, bu
 	if type_is_int128(p, type_id) do return 2
 	utid := checker.type_unwrap_distinct(p, type_id)
 	tinfo := &p.types[utid]
-	if tinfo.kind == .Slice || tinfo.kind == .String do return 2
+	// A `#soa` slice holds one pointer for each field, then its length.
+	if (tinfo.kind == .Slice && !tinfo.is_soa) || tinfo.kind == .String do return 2
 	if (tinfo.kind == .Struct || tinfo.kind == .Tuple) && !tinfo.is_raw_union && !tinfo.has_placed_fields && tinfo.size <= LOWER_AGG_COPY_MAX_BYTES {
 		total := u32(0)
 		for fi in u32(0) ..< tinfo.field_count {
@@ -1336,7 +1422,7 @@ lower_copy_aggregate :: proc(lower: ^Lowerer, dst_addr: Value_Id, src_addr: Valu
 		lower_store(lower, dst_addr, tag, 8)
 		return
 	}
-	if tinfo.kind == .Slice || tinfo.kind == .String {
+	if (tinfo.kind == .Slice && !tinfo.is_soa) || tinfo.kind == .String {
 		ptr := lower_load(lower, src_addr, .Integer_64, 0)
 		ln := lower_load(lower, src_addr, .Integer_64, 8)
 		lower_store(lower, dst_addr, ptr, 0)
@@ -1962,6 +2048,19 @@ lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id, target_t
 		return
 	}
 
+	if lower_is_ok_assertion(lower, node) {
+		lower_ok_assertion_into(lower, node, dst_addr, target_type)
+		return
+	}
+	if n.kind == .Expr_Binary && tinfo.kind == .Tuple {
+		lower_checked_arithmetic_into(lower, node, dst_addr, target_type)
+		return
+	}
+	if n.kind == .Expr_Or_Else || n.kind == .Expr_Or_Return || n.kind == .Expr_Or_Break || n.kind == .Expr_Or_Continue {
+		_ = lower_or_expression(lower, node, dst_addr)
+		return
+	}
+
 	// Direct or indirect call returning an aggregate directly into `dst_addr`.
 	// Never fall back to `f.node_symbols[n.a]`: for indirect calls through a struct field
 	// (`obj.fn(...)`), `f.node_symbols[n.a]` holds a struct field index, not a procedure symbol.
@@ -1973,6 +2072,14 @@ lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id, target_t
 		}
 		if call_sym == checker.BUILTIN_SYMBOL_BASE + checker.BUILTIN_ATOMIC_CAS {
 			lower_atomic_compare_exchange_into(lower, node, dst_addr, target_type)
+			return
+		}
+		if call_sym == checker.BUILTIN_SYMBOL_BASE + checker.BUILTIN_CONTEXT_DEFAULT {
+			default_context := lower_emit(lower, .Context_Default_Address, .Integer_64)
+			record_copy := lower_emit(lower, .Copy, .Void)
+			lower.function.operand_a[record_copy] = u32(dst_addr)
+			lower.function.operand_b[record_copy] = u32(default_context)
+			lower.function.operand_c[record_copy] = p.types[p.context_type].size
 			return
 		}
 		if call_is_indirect(p, call_sym) {
@@ -2005,7 +2112,7 @@ lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id, target_t
 	}
 
 	// Fallback: lvalue aggregate copy (e.g. `flipped := permutation`, `b := bodies[i]`).
-	if n.kind == .Expr_Ident || n.kind == .Expr_Selector || n.kind == .Expr_Index || n.kind == .Expr_Deref || n.kind == .Expr_Context || (n.kind == .Expr_Type_Assert && (n.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0) {
+	if n.kind == .Expr_Ident || n.kind == .Expr_Selector || n.kind == .Expr_Index || n.kind == .Expr_Deref || n.kind == .Expr_Context || n.kind == .Expr_Type_Assert || n.kind == .Expr_Maybe_Unwrap {
 		src_addr := lower_address(lower, node)
 		if lower.failed do return
 		lower_copy_aggregate(lower, dst_addr, src_addr, target_type)
@@ -3041,35 +3148,47 @@ lower_branch_string_eq :: proc(lower: ^Lowerer, a_node: u32, b_node: u32, eq_blk
 	if dyn_node != parser.NO_NODE {
 		ptr, length := lower_string_ptr_len(lower, dyn_node)
 		if lower.failed do return
-		len_c := ir_constant_new(lower.function, .Integer_64, i64(len(const_s)))
-		len_eq := lower_binary(lower, .Equal, .Unsigned_8, length, len_c)
-		if len(const_s) == 0 {
-			lower_emit_branch(lower, len_eq, eq_blk, neq_blk)
-			return
-		}
-		chk_blk := lower_block_new(lower)
-		lower_emit_branch(lower, len_eq, chk_blk, neq_blk)
-		lower_seal_block(lower, chk_blk)
-		lower.current_block = chk_blk
-		for bi in 0 ..< len(const_s) {
-			bval := lower_load(lower, ptr, .Unsigned_8, i64(bi))
-			bc := ir_constant_new(lower.function, .Unsigned_8, i64(const_s[bi]))
-			beq := lower_binary(lower, .Equal, .Unsigned_8, bval, bc)
-			if bi + 1 == len(const_s) {
-				lower_emit_branch(lower, beq, eq_blk, neq_blk)
-			} else {
-				nxt := lower_block_new(lower)
-				lower_emit_branch(lower, beq, nxt, neq_blk)
-				lower_seal_block(lower, nxt)
-				lower.current_block = nxt
-			}
-		}
+		lower_branch_string_constant_equal(lower, ptr, length, const_s, eq_blk, neq_blk)
 		return
 	}
 
 	// General runtime string compare: length check + inline byte-compare loop.
 	a_ptr, a_len := lower_string_ptr_len(lower, a_node)
 	b_ptr, b_len := lower_string_ptr_len(lower, b_node)
+	if lower.failed do return
+	lower_branch_string_values_equal(lower, a_ptr, a_len, b_ptr, b_len, eq_blk, neq_blk)
+}
+
+// Compares the string `(ptr, length)` with a short constant, one byte at a time, and branches to `eq_blk` or `neq_blk`.
+lower_branch_string_constant_equal :: proc(lower: ^Lowerer, ptr: Value_Id, length: Value_Id, const_s: string, eq_blk: Block_Id, neq_blk: Block_Id) #no_bounds_check {
+	if lower.failed do return
+	len_c := ir_constant_new(lower.function, .Integer_64, i64(len(const_s)))
+	len_eq := lower_binary(lower, .Equal, .Unsigned_8, length, len_c)
+	if len(const_s) == 0 {
+		lower_emit_branch(lower, len_eq, eq_blk, neq_blk)
+		return
+	}
+	chk_blk := lower_block_new(lower)
+	lower_emit_branch(lower, len_eq, chk_blk, neq_blk)
+	lower_seal_block(lower, chk_blk)
+	lower.current_block = chk_blk
+	for bi in 0 ..< len(const_s) {
+		bval := lower_load(lower, ptr, .Unsigned_8, i64(bi))
+		bc := ir_constant_new(lower.function, .Unsigned_8, i64(const_s[bi]))
+		beq := lower_binary(lower, .Equal, .Unsigned_8, bval, bc)
+		if bi + 1 == len(const_s) {
+			lower_emit_branch(lower, beq, eq_blk, neq_blk)
+		} else {
+			nxt := lower_block_new(lower)
+			lower_emit_branch(lower, beq, nxt, neq_blk)
+			lower_seal_block(lower, nxt)
+			lower.current_block = nxt
+		}
+	}
+}
+
+// Compares two strings by their length then their bytes, and branches to `eq_blk` or `neq_blk`.
+lower_branch_string_values_equal :: proc(lower: ^Lowerer, a_ptr: Value_Id, a_len: Value_Id, b_ptr: Value_Id, b_len: Value_Id, eq_blk: Block_Id, neq_blk: Block_Id) #no_bounds_check {
 	if lower.failed do return
 	len_eq := lower_binary(lower, .Equal, .Unsigned_8, a_len, b_len)
 	pre_blk := lower.current_block
@@ -3597,6 +3716,11 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 			}
 			return lower_read_variable(lower, rel, lower.current_block)
 		}
+		if checker.node_sym_is_using_field(sym) {
+			kind, kind_ok := ir_type_from_checker(p, tid)
+			if !kind_ok do return lower_fail(lower)
+			return lower_load(lower, lower_using_field_address(lower, node), kind, 0)
+		}
 		if sym >= checker.CT_SYMBOL_BASE do return lower_fail(lower)
 		if sym > 0 && sym < p.symbol_count {
 			s := &p.symbols[sym]
@@ -3715,8 +3839,17 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 		addr := lower_address(lower, node)
 		return lower_load(lower, addr, kind, 0)
 
+	case .Expr_Maybe_Unwrap:
+		return lower_union_variant_scalar(lower, node)
+
+	case .Expr_Is:
+		return lower_is_expression(lower, node)
+
+	case .Expr_Or_Else, .Expr_Or_Return, .Expr_Or_Break, .Expr_Or_Continue:
+		return lower_or_expression(lower, node, NO_VALUE)
+
 	case .Expr_Type_Assert:
-		if (n.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) == 0 do return lower_fail(lower)
+		if (n.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) == 0 do return lower_union_variant_scalar(lower, node)
 		if n.a != parser.NO_NODE && f.node_types[n.a] != checker.TYPE_INVALID {
 			ubt := checker.type_unwrap_distinct(p, f.node_types[n.a])
 			bf_is_ptr := false
@@ -3996,18 +4129,11 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 					z64 := ir_constant_new(lower.function, .Integer_64, 0)
 					return lower_binary(lower, .Equal if tk == .Equal_Equal else .Not_Equal, .Unsigned_8, diff, z64)
 				}
-				signed := checker.type_is_signed(p, cmp_t)
-				hi_fl := FLAG_SIGNED if signed else u8(0)
-				hi_op := Ir_Op.Less if (tk == .Less || tk == .Less_Equal) else Ir_Op.Greater
-				lo_op := Ir_Op.Less
-				if tk == .Less_Equal do lo_op = .Less_Equal
-				else if tk == .Greater do lo_op = .Greater
-				else if tk == .Greater_Equal do lo_op = .Greater_Equal
-				hi_strict := lower_binary(lower, hi_op, .Unsigned_8, a_hi, b_hi, hi_fl)
-				hi_eq := lower_binary(lower, .Equal, .Unsigned_8, a_hi, b_hi)
-				lo_cmp := lower_binary(lower, lo_op, .Unsigned_8, a_lo, b_lo, 0)
-				both := lower_binary(lower, .Bit_And, .Unsigned_8, hi_eq, lo_cmp)
-				return lower_binary(lower, .Bit_Or, .Unsigned_8, hi_strict, both)
+				order := Ir_Op.Less
+				if tk == .Less_Equal do order = .Less_Equal
+				else if tk == .Greater do order = .Greater
+				else if tk == .Greater_Equal do order = .Greater_Equal
+				return lower_i128_order(lower, order, a_lo, a_hi, b_lo, b_hi, checker.type_is_signed(p, cmp_t))
 			}
 			if tk == .Equal_Equal || tk == .Bang_Equal {
 				if compared, handled := lower_nil_compare(lower, n.a, n.b, tk == .Equal_Equal); handled do return compared
@@ -4151,6 +4277,9 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 		case .Star:        return lower_binary(lower, .Multiply, kind, lval, rval)
 		case .Slash:       return lower_binary(lower, .Divide, kind, lval, rval, fl)
 		case .Percent:     return lower_binary(lower, .Remainder, kind, lval, rval, fl)
+		case .Percent_Percent:
+			if ir_type_is_float(kind) do return lower_fail(lower)
+			return lower_floored_remainder(lower, kind, lval, rval, signed)
 		case .Ampersand:   return lower_binary(lower, .Bit_And, kind, lval, rval)
 		case .Pipe:        return lower_binary(lower, .Bit_Or, kind, lval, rval)
 		case .Tilde:       return lower_binary(lower, .Bit_Xor, kind, lval, rval)
