@@ -1,0 +1,266 @@
+#module main
+
+// Opt-in HTTP/1.1 fiber server & fiber context-switch benchmark.
+// Build and run with `--release`:
+//   formula build --release examples/http_bench/main.fm -o build/http_bench && ./build/http_bench
+
+#import "std:collections"
+#import "std:format"
+#import "std:memory"
+net :: #import "std:net/address"
+#import "std:net/http"
+#import "std:net/socket"
+#import "std:os"
+#import "std:temporal"
+#import "std:threads"
+#import "std:threads/fiber"
+
+sort_i64 :: proc(a: []i64) {
+	if len(a) <= 1 do return
+	// Iterative heapsort: O(n log n) worst case, zero recursion.
+	n := len(a)
+	sift_down :: proc(a: []i64, start: int, end: int) {
+		root := start
+		for root * 2 + 1 <= end {
+			child := root * 2 + 1
+			swap := root
+			if a[swap] < a[child] do swap = child
+			if child + 1 <= end && a[swap] < a[child + 1] do swap = child + 1
+			if swap == root do return
+			tmp := a[root]
+			a[root] = a[swap]
+			a[swap] = tmp
+			root = swap
+		}
+	}
+	for start := (n - 2) / 2; start >= 0; start -= 1 {
+		sift_down(a, start, n - 1)
+	}
+	for end := n - 1; end > 0; end -= 1 {
+		tmp := a[end]
+		a[end] = a[0]
+		a[0] = tmp
+		sift_down(a, 0, end - 1)
+	}
+}
+
+// ============================================================================
+// 1. Fiber Context-Switch Microbenchmark
+// ============================================================================
+
+Switch_State :: struct {
+	iterations: int,
+}
+
+switch_worker :: proc(user_data: rawptr) {
+	state := (^Switch_State)(user_data)
+	for _ in 0 ..< state.iterations {
+		fiber.fiber_yield()
+	}
+}
+
+bench_fiber_switches :: proc() {
+	ITERS :: 250_000
+	sched: fiber.Scheduler
+	assert(fiber.scheduler_init(&sched, {max_fibers = 16}))
+	defer fiber.scheduler_destroy(&sched)
+
+	s1 := Switch_State{iterations = ITERS}
+	s2 := Switch_State{iterations = ITERS}
+	assert(fiber.scheduler_spawn(&sched, switch_worker, &s1) != nil)
+	assert(fiber.scheduler_spawn(&sched, switch_worker, &s2) != nil)
+
+	start_ns := os.monotonic_nanoseconds()
+	fiber.scheduler_run(&sched)
+	elapsed_ns := os.monotonic_nanoseconds() - start_ns
+
+	total_switches := i64(ITERS) * 2 * 2 // fiber -> sched -> fiber
+	ns_per_switch := f64(elapsed_ns) / f64(total_switches)
+	switches_per_sec := (f64(total_switches) * 1e9) / f64(elapsed_ns)
+	format.println("  fiber_yield (2 fibers):  {:.2f} M switches/sec  ({:.1f} ns/switch)", switches_per_sec / 1e6, ns_per_switch)
+}
+
+// ============================================================================
+// 2. HTTP/1.1 Keep-Alive Throughput & Latency Benchmark
+// ============================================================================
+
+BENCH_JSON :: `{"message":"Hello, World!","server":"formula/std:net/http"}`
+
+handle_plain :: proc(req: ^http.Server_Request, res: ^http.Response_Writer, _: rawptr) {
+	_ = req
+	_ = http.response_write_text(res, .Ok, "Hello, World!")
+}
+
+handle_json :: proc(req: ^http.Server_Request, res: ^http.Response_Writer, _: rawptr) {
+	_ = req
+	_ = http.response_write_json(res, .Ok, BENCH_JSON)
+}
+
+handle_user :: proc(req: ^http.Server_Request, res: ^http.Response_Writer, _: rawptr) {
+	id, _ := http.request_param(req, "id")
+	_ = http.response_write_text(res, .Ok, id)
+}
+
+Bench_Server :: struct {
+	server: http.Http_Server,
+	router: http.Router,
+	port:   u16,
+}
+
+bench_server_thread :: proc "contextless" (user_data: rawptr) {
+	bs := (^Bench_Server)(user_data)
+	push_context() {
+		push_context(allocator = os.heap_allocator(), temp_allocator = os.temp_allocator()) {
+			_ = http.server_serve(&bs.server)
+			os.temp_allocator_destroy_thread()
+		}
+	}
+}
+
+Client_Worker :: struct {
+	port:         u16,
+	request_wire: string,
+	requests:     int,
+	bytes_read:   i64,
+	errors:       int,
+	latencies_ns: []i64,
+}
+
+client_worker_proc :: proc "contextless" (user_data: rawptr) {
+	w := (^Client_Worker)(user_data)
+	push_context() {
+		push_context(allocator = os.heap_allocator(), temp_allocator = os.temp_allocator()) {
+			addr := net.Socket_Address{address = net.IP4_LOOPBACK, port = w.port}
+			stream, err := socket.tcp_connect(addr)
+			if err != .None {
+				w.errors = w.requests
+				os.temp_allocator_destroy_thread()
+				return
+			}
+			defer socket.tcp_close(&stream)
+			_ = socket.set_option(stream, .TCP_Nodelay, 1)
+
+			wire := transmute([]u8)w.request_wire
+			buf: [4096]u8
+
+			for i in 0 ..< w.requests {
+				t0 := os.monotonic_nanoseconds()
+				w_err := socket.tcp_write_all(stream, wire)
+				if w_err != .None {
+					w.errors += 1
+					break
+				}
+				n, r_err := socket.tcp_read(stream, buf[:])
+				t1 := os.monotonic_nanoseconds()
+				if r_err != .None || n <= 0 {
+					w.errors += 1
+					break
+				}
+				w.bytes_read += i64(n)
+				if i < len(w.latencies_ns) {
+					w.latencies_ns[i] = t1 - t0
+				}
+			}
+		}
+	}
+}
+
+run_http_case :: proc(name: string, port: u16, path: string, conns: int, reqs_per_conn: int) {
+	req_buf: [256]u8
+	req_wire, _ := format.to_buffer(req_buf[:], "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", path)
+	workers, _ := memory.make_slice(Client_Worker, conns, context.allocator)
+	defer memory.free_slice(workers, context.allocator)
+
+	total_samples := conns * reqs_per_conn
+	all_latencies, _ := memory.make_slice(i64, total_samples, context.allocator)
+	defer memory.free_slice(all_latencies, context.allocator)
+
+	handles, _ := memory.make_slice(threads.Thread, conns, context.allocator)
+	defer memory.free_slice(handles, context.allocator)
+
+	for i in 0 ..< conns {
+		workers[i] = Client_Worker{
+			port         = port,
+			request_wire = req_wire,
+			requests     = reqs_per_conn,
+			latencies_ns = all_latencies[i * reqs_per_conn : (i + 1) * reqs_per_conn],
+		}
+	}
+
+	start_ns := os.monotonic_nanoseconds()
+	for i in 0 ..< conns {
+		h, _ := threads.thread_spawn(client_worker_proc, &workers[i])
+		handles[i] = h
+	}
+	for i in 0 ..< conns {
+		_ = threads.thread_join(&handles[i])
+	}
+	elapsed_ns := os.monotonic_nanoseconds() - start_ns
+
+	total_bytes: i64 = 0
+	total_errors := 0
+	for i in 0 ..< conns {
+		total_bytes += workers[i].bytes_read
+		total_errors += workers[i].errors
+	}
+
+	completed := total_samples - total_errors
+	rps := (f64(completed) * 1e9) / f64(elapsed_ns)
+	mbps := (f64(total_bytes) / (1024.0 * 1024.0)) / (f64(elapsed_ns) / 1e9)
+
+	sort_i64(all_latencies)
+	p50_us := f64(all_latencies[total_samples * 50 / 100]) / 1000.0
+	p95_us := f64(all_latencies[total_samples * 95 / 100]) / 1000.0
+	p99_us := f64(all_latencies[total_samples * 99 / 100]) / 1000.0
+
+	format.println(
+		"  {:<24} c={:<3}  {:>9.0f} req/s  {:>6.1f} MB/s  p50={:>6.1f}us  p95={:>6.1f}us  p99={:>7.1f}us  err={}",
+		name, conns, rps, mbps, p50_us, p95_us, p99_us, total_errors,
+	)
+}
+
+main :: proc() -> int {
+	push_context(allocator = os.heap_allocator(), temp_allocator = os.temp_allocator()) {
+	format.println("Formula std:net/http + std:threads/fiber benchmark (single-thread server, release build)")
+	format.println("---------------------------------------------------------------------------------------")
+
+	bench_fiber_switches()
+
+	bs: Bench_Server
+	http.router_init(&bs.router)
+	defer http.router_destroy(&bs.router)
+	_ = http.router_get(&bs.router, "/", handle_plain)
+	_ = http.router_get(&bs.router, "/json", handle_json)
+	_ = http.router_get(&bs.router, "/users/:id", handle_user)
+
+	opts := http.Server_Options{
+		listen_address  = net.Socket_Address{address = net.IP4_LOOPBACK, port = 0},
+		backlog         = 512,
+		max_connections = 1024,
+	}
+	assert(http.server_init(&bs.server, opts, http.router_serve, &bs.router) == .None)
+	defer http.server_destroy(&bs.server)
+	assert(http.server_listen(&bs.server) == .None)
+	bound, b_err := http.server_local_address(&bs.server)
+	assert(b_err == .None)
+	bs.port = bound.port
+
+	srv_thread, spawned := threads.thread_spawn(bench_server_thread, &bs)
+	assert(spawned)
+	defer {
+		http.server_shutdown(&bs.server)
+		_ = threads.thread_join(&srv_thread)
+	}
+
+	// Warmup
+	run_http_case("warmup GET /", bs.port, "/", 4, 500)
+	format.println("---------------------------------------------------------------------------------------")
+
+	run_http_case("GET / (plaintext)", bs.port, "/", 1, 20_000)
+	run_http_case("GET / (plaintext)", bs.port, "/", 16, 5_000)
+	run_http_case("GET / (plaintext)", bs.port, "/", 64, 2_000)
+	run_http_case("GET /json", bs.port, "/json", 16, 5_000)
+	run_http_case("GET /users/:id", bs.port, "/users/42", 16, 5_000)
+	}
+	return 0
+}
