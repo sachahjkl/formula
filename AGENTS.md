@@ -24,6 +24,7 @@ Then run `./build/formulatool <command>`:
 - `measure`: generates a 1,000,000-line corpus (`build/corpus.fm`) and times every phase of self-hosted `stage3_release`.
 - `modus_stage`: stages the native Formula source of modus that `MODUS_SOURCE` names into `build/modus` (non-test view).
 - `modus_tests`: runs 16 freestanding native Modus `@(test)` suites from `MODUS_SOURCE` on self-hosted `stage3_release` in debug and `--release` modes.
+- `migrate_tests [--compiler <formula>] <file...>`: rewrites the directives of test files into tests as code ([src/md/infrastructure/tests_as_code.md](src/md/infrastructure/tests_as_code.md)); it names what a person must place. It goes once `tests/` is migrated.
 - `unicode_width <folder> [root]`: writes `library/term/style/unicode_width.txt`, the display widths of `std:term/style`, from a folder of the Unicode Character Database (the `share/unicode` folder of the Nixpkgs package `unicode-character-database`).
 - `efi-run`: opt-in, in the dev shell `nix develop .#efi`: runs `examples/efi_hello` and the boot program of modus (`examples/modus_boot`) in QEMU with OVMF firmware, with no window. `test` does not run it.
 
@@ -41,7 +42,7 @@ Then run `./build/formulatool <command>`:
 - `CHANGELOG.md` uses the format of [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
 - Do not edit `CHANGELOG.md` by hand. Write each change that a user can see as one fragment in `changelog.d/`, in the same commit as the change. The format is in [changelog.d/README.md](changelog.d/README.md).
 - A change with no effect that a user can see (a document, a comment, a refactor) has no fragment.
-- A release moves the fragments into a new section of `CHANGELOG.md` and deletes them. The project tool does it when it exists (`ROADMAP.md`).
+- `CHANGELOG.md` has the form of `trame:changelog`: no `## [Unreleased]` section, and the link of each version at the end. `./build/formulatool release-changelog <version> <date>` moves the fragments into a new section of `CHANGELOG.md`, writes the link of the version and deletes the fragments. `./build/formulatool release-notes <version>` prints the section of a version, which the GitHub release publishes.
 
 ## Roadmap
 

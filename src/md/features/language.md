@@ -79,6 +79,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 | Source modules | one folder is one source module (`#module name`), `#import "collection:path"`, `alias :: #import "collection:path"`; it builds to a module | [modules.md](modules.md) |
 | Foreign & inline asm | `lib :: #foreign "system:c"`, `#foreign lib { ... }`, `#asm(...)` | Compile-time compiler directives start with `#`, freeing `module`, `import`, `foreign`, `when`, and `asm` as identifiers |
 | Compile time | `#run`, `#insert`, `#code`, `#assert`, `#load` of a declared input, `#config`, `#if` | [metaprogramming.md](metaprogramming.md) |
+| Places | `#location()` (its own place), `#location(name)` and `#location(module.name)` (the place of a declaration, as in Odin: its file, the line and column of its name, and the name of a procedure), `#caller_location`, `#line`, `#file`, `#procedure` | A `Source_Place` value. `#location` of a local or an expression is an error. A test names the place of a check from its procedure: `testing.place_below(#location(divide), 1)` ([../infrastructure/tests_as_code.md](../infrastructure/tests_as_code.md)) |
 | Context | `context`, `push_context`, `context = value` for the rest of a block, `#add_context` | [context.md](context.md) |
 
 ## Procedures

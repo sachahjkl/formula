@@ -1,12 +1,12 @@
 # Tests as code
 
-Status: **Decided on 2026-12-09 (the owner approved each point), not implemented.** It starts now that step 4 of [one_ir.md](one_ir.md) has deleted the AST backend. Until it is implemented, [test_files.md](test_files.md) describes the directives of today.
+Status: **Steps 1 and 2 implemented on 2026-12-09; step 3 in progress.** `formula test` runs a file in this form when the file has no directive of the old form; a file with a directive still goes to the runner of [test_files.md](test_files.md). The migration command (`formulatool migrate_tests`) exists and ran on a sample of 78 files of `tests/`. The rest of `tests/`, then the removal of the command and of the directive parser, come next.
 
 ## Purpose
 
 - **A test is code that the compiler checks.** A misspelled test does not compile; it never passes in silence.
 - **One test system.** `@(test)` procedures with `std:testing` replace the comment directives; a file no longer mixes two systems.
-- **Only what code cannot state stays as data, next to what it describes**: the errors that a file must give sit on their lines.
+- **Only what code cannot state stays as data, next to what it describes**: the errors that a file must give sit on their lines, and the patterns over the IR of a procedure sit above it.
 - **Each test runs on each system that can run its code.** No check depends on a Linux system call in a generated harness.
 
 ## Today
@@ -24,27 +24,104 @@ Measured on 2026-12-09 over `tests/` and `tests/language/`: 1,292 `// run:` line
 | Today | Becomes |
 |---|---|
 | `// run: f() == 7` | A `@(test)` procedure: `testing.expect_value(t, f(), 7)`, the procedure of `std:testing` that exists. No second name for it. |
-| `// trap: f(5) "message" at p:10` | `testing.expect_trap(t, proc() { f(5) }, "message", place)`, with `place` a `Source_Place` value. |
+| `// trap: f(5) "message" at p:10` | `testing.expect_trap(t, proc() { _ = f(5) }, "message", testing.place_below(#location(p), 2))`: the place is a `Source_Place` value, two lines below the declaration of `p`. |
 | `// error: 4:18: message` | An annotation on the line of the error: `x := nope // expected-error: this name is not declared`. |
-| `// fault: why` | An attribute: `@(test, fault = "why")`. |
+| `// fault: why` | An attribute: `@(test, fault = "why")`; in a negative test, `// expected-error: text, fault: why` on an error of today that must go and `// expected-error: text, missing: why` on an error that must exist and is missing today. |
 | `// code: name` | Deleted. A property of the code is checked on `formula ir`. |
 | `// host: linux` | `#+build linux`, which the language has. |
 
 - **`formula test` builds the file, runs its `@(test)` procedures, and compares the errors with the annotations.** A file whose check must fail runs no test.
 - **A trap runs in a child process.** The harness starts the test executable again through `std:os` with the filter of tests that exists (`FORMULA_TEST_FILTER`) and a mode that runs one `expect_trap` body. The child installs the handler of the context, which reports the message and the place to the parent and ends the child. The parent compares them with the expectation. So a trap works on each system that `std:os` supports, and a missing call of the handler is a failure, not a pass.
-- **The expected place of a trap is a value, not text.** `Source_Place` names the procedure, the file and the line of the check; `#location` of the line of the check gives it, so an inserted line above moves the expectation with the code.
+- **The expected place of a trap is a value, not text, that moves with the code.** `Source_Place` names the procedure, the file and the line of the check. `#location(p)` gives the place of the declaration of `p` (the form of Odin), and `testing.place_below(#location(p), n)` the line `n` lines below it, in `p`: a line added elsewhere in the file moves nothing. A `#location` at the line of the check would change the procedure under test (decided by the owner on 2026-12-09).
 - **An error annotation sits on the line of the error.** `// expected-error: text` matches an error of that line whose message contains the text. A line `// ^` just below gives the column when the column matters: the `^` stands under it. Each error of the check needs an annotation, and each annotation needs its error: an extra error fails the file, as a missing one does. Form of `clang -verify` and of the UI tests of `rustc`.
-- **`fault` names a known fault of the compiler.** The test must fail; the runner prints the reason and counts it as passed. When the test passes, the runner fails until the attribute goes. The reason names its entry in `ROADMAP.md`. An error annotation has the same form for a negative test: `// expected-error: text, fault: why`.
-- **A property of the code is checked on the IR, with patterns.** Where a property matters (no XMM register under `--no-simd`, a bounds check that release removes), the file states patterns over the output of `formula ir` for one procedure, in the order of the output, with a negative form, as FileCheck does. A command of `formula test` writes the current output into the expectations, for a change that the author reviews. Machine bytes are no stable fact: no test compares them.
-- **The migration is one mechanical step.** A command of `formulatool` rewrites `// run:`, `// host:` and most `// trap:` lines, and is removed in the commit that runs it. Each `// error:` line moves by hand to the line of its error: 129 lines.
+- **`fault` names a known fault of the compiler.** On a test procedure, `@(test, fault = "why")`: the test must fail; the runner prints the reason and counts it as passed; when the test passes, the runner fails until the attribute goes. On an annotation, `fault` and `missing` describe the output of today exactly ("Error annotations" below). The reason names its entry in `ROADMAP.md`.
+- **A property of the code is checked on the IR, with patterns.** Where a property matters (no XMM register under `--no-simd`, a bounds check that release removes), the file states patterns over the IR of one procedure, in the order of the output, with a negative form, as FileCheck does. `formula test --write-ir` writes the current output into the expectations, for a change that the author reviews. Machine bytes are no stable fact: no test compares them.
+- **The migration is one mechanical step.** A command of `formulatool` rewrites `// run:`, `// host:` and most `// trap:` lines, and is removed in the commit that runs it. Each `// error:` line moves to the line of its error: the command places it where the check of today gives that error, and a person places the rest.
+
+## The form of a test file
+
+### `std:testing`
+
+- **`expect_trap(t, body: proc[..](), message: string, place: Source_Place = {}) -> bool`** (`library/testing/trap.fm`). The body is a closure, so it can read the locals of the test. The parent compares `message` exactly, and each field of `place` that is not zero: `procedure`, `line`, `file`, `column`. `testing.place_below(#location(divide), 1)` checks the procedure, the file and the line of the check, as `at divide:11` did, and moves with the code; a zero place checks the message only.
+- **`place_below(declaration, lines) -> Source_Place`**: the place `lines` lines below `declaration`, with its file and procedure and no column.
+- **`Test_Case` and `run_tests(tests, quiet)`** (`library/testing/runner.fm`): the loop of a test executable. It installs the heap allocator, the temporary allocator and a handler that prints a failed check, applies `FORMULA_TEST_FILTER` (a test runs when its name holds the text), runs each test with a fresh `T`, and prints `FAIL name: message (file:line)` for each failure and `PASS p FAIL f TOTAL t` unless `quiet`.
+- **`T` holds the name of its test and counts the calls of `expect_trap`.** A child process gets `FORMULA_TEST_FILTER=<name>` and `FORMULA_TEST_TRAP=<n>`: it runs only the test of that exact name, from its start, and the call number `n` of `expect_trap` installs the handler and runs the body. The calls before `n` return at once; they ran in children of their own.
+- **The report of a child is on its standard output**: `\nformula-trap <message bytes> <file bytes> <procedure bytes> <line> <column>\n` then the three strings, `\nformula-trap-none\n` when the body returns, `\nformula-trap-missing\n` when the child never reaches its call. The parent reads the last marker, so text that the body writes before it does not count. No report means a trap with no call of the handler: the parent writes the standard error of the child and fails.
+
+### The harness
+
+- **`formula test` and `formula build --test` build one harness** (`src/driver/test_harness.fm`): the list of the `@(test)` procedures of the first module as `testing.Test_Case` values, a wrapper of the form `proc(^T)` for a test of another form, and an entry that returns `testing.run_tests`. The loop lives in `std:testing`, which the compiler checks, not in generated text.
+- **`@(test, fault = "why")`**: the parser keeps no value of a key that it does not know, so the harness reads the string literal from the tokens between the start of the declaration and its name. A fault test that fails prints `known fault: name: why` and counts as passed; one that passes fails.
+
+### Error annotations
+
+`std:testing/annotations` reads the comments of a test file and the output of a check, and compares them; `formula test` runs it and prints the result (`src/driver/test_code.fm`). A test of the module gives it outputs that the compiler does not give yet, such as notes (`tests/testing_annotations.fm`).
+
+```
+	count := totl_count(values) // expected-error: this name is not declared
+	//       ^~~~~~~~~
+	// expected-note: help: did you mean `total_count`?
+#assert(1 == 2) // expected-error: #assert condition failed, column: 1
+	return a[0] // expected-error: undeclared identifier, column: 9, fault: a declaration whose value fails declares no name
+M :: map[int]int // expected-error: formula has no map type, missing: why // expected-error: expected '::', ':=', or ':' in declaration, line: +1, column: 1, fault: why
+```
+
+- **An annotation is `expected-error: text[, line: ±N][, column: N][, fault: why | , missing: why]`**, in this order. It starts a comment, or a part of a comment after `//`: `y /= 0 // expected-error: a // expected-error: b`. A part that does not start with `expected-error:` is a remark, so a comment of the line can follow the annotations. The reason comes last, so it may hold any text.
+- **`, line: +1` names the line below, `, line: -2` two lines above**: for an error on a line that cannot hold a comment, as the end of the file (`tests/error_map.fm`) or a place that a fault gives in a string (`tests/error_insert.fm`). The offset moves with the code, as the annotation does.
+- **The runner reads the comments from the tokens of the lexer**: a string that holds `// expected-error:` states nothing.
+- **The column**: the `k`-th caret line below a line gives the column of its `k`-th annotation; `^~~~` also gives the span, the bytes that the underline of the error covers. `, column: N` gives a column that a caret cannot reach: the `//` takes two bytes, so a caret stands at column 3 or more. A column counts bytes from 1, as the errors of the compiler do, so a tab is one column.
+- **A note**: `// expected-note: label: text` on a comment-only line right after the line of its error, its caret lines, or another expected note, belongs to the first annotation of that line. The label is `help`, `note` or `expected`, the labels of [../features/diagnostics.md](../features/diagnostics.md); the runner reads the notes of an error as its indented `label: text` lines. A named note must match a note of that error, with the same label and a text that holds it; a note that no annotation names is free. Messages name code between backticks.
+- **Refused forms fail the file before its check**: an annotation on a line of its own (it can match no error), a comment that starts with `expected-` and is not `expected-error:` or `expected-note:`, a caret line or a note that follows no annotated line, a caret line after a note, a caret line and `, column:` on one annotation, `fault` and `missing` on one annotation, a line offset with no sign, an unknown label, an annotation, a note or a reason with no text.
+- **An error in another file needs its annotation in that file**: the runner reads the annotations of each file that an error names.
+- **Each annotation describes the output of today exactly**, so a regression in a file with a known fault shows:
+  - a plain annotation: an error that must exist, and exists today;
+  - `, fault: why`: an error that exists today and must go (a second error, a wrong message, a wrong place);
+  - `, missing: why`: an error that must exist and is missing today: the error that the fault should give.
+- **The verdict of a file with marks.** Its errors must be the plain and the `fault` annotations, one to one, with their places, columns, spans and notes: the runner prints `known fault:` and the reasons, and counts the file as passed. When its errors are the plain and the `missing` annotations, the fault is fixed: the runner fails and says to remove the marks and the line of `ROADMAP.md`. Any other output fails the file as a regression, with its difference from the output of today. A file with a mark is a known fault.
+- **The fixed output is tried first.** A note that no annotation names is free, so a `fault` annotation of an error whose fix only adds a note matches the fixed error too; the `missing` annotation names the note, so the fixed output is the one that matches it (`tests/error_help.fm`).
+- **To read the fixed form of a file, remove the `fault` annotations and the `, missing:` marks**: what stays is the output that the compiler must give. A missing error in another file (`tests/data/waiting_root.fm`) counts once an error names that file, as each annotation of another file does.
+
+### Patterns over the IR
+
+```
+// ir: = Trap "division by zero"
+// ir release not: = Add v0 v0
+// ir release: = Load v0 {{.*}}flags=1
+procedure :: proc(...) {
+```
+
+- **A block of patterns describes the declaration below it**, after comment and attribute lines. Each pattern is `// ir[ debug| release][ not]: text`; `ir:` reads both modes.
+- **The debug IR is the IR as lowered; the release IR is the IR after the passes, with the registers and the slots of the allocator**: the first and the last part of `formula --release ir`. The runner lowers the procedure itself, in each test run, whatever the mode of the run.
+- **A positive pattern holds in a line after the line of the previous positive pattern; a negative pattern holds in no line between the two positive patterns around it**, or to the end. `{{.*}}` matches any text, as in FileCheck. A value number (`v12`) is a fact of the output: a pattern that must not depend on it uses `{{.*}}`.
+- **`formula test --write-ir <file>` replaces each block whose patterns are positive and on consecutive lines with one `// ir debug:` or `// ir release:` line for each line of the current IR**, in the modes that the block names. A block with a negative pattern states a property that a person writes: the command keeps it and says so.
+- **A file may hold only patterns**: it then runs no executable.
+
+### `#+build`
+
+- **The runner reads the tags of the file of the test against the system that runs it.** A file whose tags exclude the system tests nothing there and counts as passed, as a file of a module that its tags exclude.
+
+## Subtleties
+
+- **A test imports `std:os` through `std:testing`.** The context of a test has the heap allocator. A property of a program without `std:os` needs a program apart: `tests/context_without_allocator.fm` builds `tests/data/allocation_without_os.fm` with `FORMULA_TEST_BIN`, in the mode of the test (`target.DEBUG`), runs it and compares its output.
+- **A child runs its test from the start.** The code before the call of `expect_trap` runs again in the child; a test whose code before the call depends on the state of another process is wrong in this form.
+- **A migrated negative test states each error of today.** The old runner accepted extra errors; the migration annotates them and names each one for review. The cascade `undeclared identifier` after a failed declaration (`tests/error_array_literal_index.fm`, `tests/error_array_literal_overflow.fm`) is a fault of the checker: its annotation is a `fault`. In a file with a `// fault:` line, the migration writes the old lines that the check gives as plain annotations, the others as `missing`, and each other error of today as a `fault` at its exact place.
+- **The tests that measure a program with no import** (`tests/bss_tail_layout.fm`, `tests/c_ffi_elf_and_imports.fm`) build `tests/data/arithmetic_program.fm` in a workspace: `arithmetic.fm` imports `std:testing`, so its output is larger than 64 KiB and has the foreign procedures of `std:os`.
 
 ## Rules that wait for patterns
 
-A mutation of each rule below passes every test file in debug and in release (review of 2026-12-09), and no run test can tell. Each rule says why in a comment at its code; the patterns over `formula ir` are their first tests.
+A mutation of each rule below passes every test file in debug and in release (review of 2026-12-09), and no run test can tell. Each rule says why in a comment at its code; the patterns over the IR are their first tests.
 
-- **SROA keeps a slot with a volatile `Zero`** (`sroa_promote`, `src/ir/opt_sroa.fm`). `#secure secret = {}` of a local leaves a volatile `Zero` of its slot in the release IR. A run cannot see it: when SROA promotes the slot, no store of the secret reaches memory either.
-- **A call that takes its result slot as an argument makes the slot escape** (`slot_event_of`, `src/ir/x64_slots.fm`). No source gives that form today ([ir_stack_slots.md](ir_stack_slots.md)), so its test needs IR that the test writes, or a lowering that gives the form.
-- **A call into the base of a larger slot writes a part of it** (`slot_event_of` with `X64_Convention.call_result_bytes`). Today a `Zero` of the whole slot comes first, or the other bytes are never read; a pattern over the slot places of `formula --release ir` checks the rule.
+- **SROA keeps a slot with a volatile `Zero`** (`sroa_promote`, `src/ir/opt_sroa.fm`). `#secure secret = {}` of a local leaves a volatile `Zero` of its slot in the release IR. Tested: `sum_then_clear` in `tests/ir_rules_without_run.fm`; the mutation that promotes the slot fails it.
+- **A volatile load stays, and takes no value from an earlier access of its place.** Tested: `unused_volatile_load` and `volatile_twice` in `tests/ir_rules_without_run.fm`; the mutation that forwards a volatile load fails it.
+- **`x = v` on an `Atomic(T)` is a volatile store and a fence.** Tested: `store_then_load` in `tests/ir_rules_without_run.fm`; the mutation that drops the fence fails it.
+- **A constant divisor other than 0 and -1 has no check.** Tested: `divide` and `divide_by_constant` in `tests/division_checks.fm`, which replace `ir_expectations_test` of `formulatool`.
+- **A call that takes its result slot as an argument makes the slot escape** (`slot_event_of`, `src/ir/x64_slots.fm`). Still waits: no source gives that form today ([ir_stack_slots.md](ir_stack_slots.md)), so its test needs IR that the test writes, or a lowering that gives the form.
+- **A call into the base of a larger slot writes a part of it** (`slot_event_of` with `X64_Convention.call_result_bytes`). Still waits: `formula ir` prints a slot as `slotN[size]`, not its place in the frame, so no pattern sees two slots that share a place. The printer must show the place of each slot first.
+
+## Open
+
+- **A line inserted inside the procedure of a check, above the check, still moves the expectation.** `place_below` counts from the declaration; only a mark at the line of the check would follow such a line, and a mark changes the code under test.
+- **A `@(test, fault)` test that traps ends the run of its file.** A fault test writes its trap with `expect_trap`.
 
 ## Refused
 
@@ -52,9 +129,15 @@ A mutation of each rule below passes every test file in debug and in release (re
 - **Error expectations in a separate file** (`.stderr` of the UI tests of `rustc`). The expectation then sits away from the line that it describes, and a blessed file accepts an error that nobody read.
 - **Compare machine bytes.** Each change of the selector or of the allocator breaks them without a fault.
 - **A trap handler that each test writes.** One file could then test one trap only, and a missing call of the handler looks like a pass ([test_files.md](test_files.md), "Subtleties").
+- **The loop of the tests as generated text.** The harness of `formula build --test` held its loop, its filter and its handler as text in the driver; a fault there showed as an error in a file that nobody reads. The loop is `testing.run_tests` now.
+- **Patterns as typed notes on the procedure** (`@(Ir_Pattern{...})`). The compiler would check them, but the runner would read compile-time values of notes, and `--write-ir` would rewrite expressions. A comment block is data that the runner checks: an unknown form fails the file.
+- **A fault that excuses the errors of its line, or of its whole file, as the old `// fault:` line did.** A regression in such a file hid.
+- **A fault annotation that states the right error, and must fail to match** (the form of the first version). A second error that must not exist has no right error to state, and any output that differs passed.
+- **A fault annotation outside the comparison, with the file a known fault while its other annotations do not match** (the form of the second version). A file with a fault then passed for any output that differed from the correct one, so a new regression in it hid. Each annotation now describes today: `fault`, `missing` and plain.
+- **A literal line for the place of a trap** (`{procedure = "p", line = 11}`, the form of round 1). Adding one line of IR patterns above `tests/division_checks.fm` moved 15 of them.
 
 ## Steps
 
-1. `testing.expect_trap` and the child process of the harness, through `std:os`, on Linux and Windows.
-2. The error annotations, `fault` on `@(test)` and on annotations, and the patterns over `formula ir`.
-3. The migration of `tests/`, then the removal of the directive parser from `src/driver/test_runner.fm`. This file replaces [test_files.md](test_files.md) as the description of the test files.
+1. `testing.expect_trap` and the child process of the harness, through `std:os`, on Linux and Windows. Done; the runs of today are on Linux, and the Windows path of `std:os` has not run a trap test yet.
+2. The error annotations (with the column, the span and the notes), `fault` on `@(test)` and on annotations, and the patterns over the IR. Done.
+3. The migration of `tests/`, then the removal of the directive parser from `src/driver/test_runner.fm`. This file replaces [test_files.md](test_files.md) as the description of the test files. The command and a sample of 78 files are done.
