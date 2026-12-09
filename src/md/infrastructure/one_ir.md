@@ -138,6 +138,66 @@ Two more faults of the IR path, each with a test:
 
 The causes that remain need design, not a missing case: vectors with 8- and 16-bit lanes (`#simd[16]u8`, which `ir_type_from_checker` refuses: SSE2 has no byte multiply or shift, and the hot loops of `std:strings` and `std:text/utf8` use them), `any`, the `bit_set[int]` that `simd_extract_msbs` returns, `static` locals, `push_context`, `#caller_location` and variadic parameters.
 
+### Measures after the second round (2026-12-09)
+
+The base is c213697 (`build/base/build/b3`, a release build of that commit), the new compiler is the second round with the changes below. The machine is the Xeon E-2388G of [speed_budget.md](speed_budget.md).
+
+**Code.** Each Formula program of `benchmarks/`, built in release mode by both compilers, gives the same output. The figure is the least `cycles:u` of 9 runs, pinned to core 5, the two binaries taken in turn (`perf stat`). The geometric mean falls by 1.0%.
+
+| Benchmark | Base (M cycles) | New (M cycles) | Change | Same output |
+|---|---|---|---|---|
+| aosoa_particles | 135.7 | 134.4 | -0.9% | yes |
+| bfs | 1218.4 | 1249.3 | 2.5% | yes |
+| bigint_mul | 139.4 | 131.5 | -5.7% | yes |
+| bitfield_packet | 207.0 | 206.9 | -0.0% | yes |
+| bitpack | 253.8 | 256.6 | 1.1% | yes |
+| cfg_dfa | 541.6 | 535.4 | -1.1% | yes |
+| chacha20 | 715.1 | 715.4 | 0.1% | yes |
+| ecs_soa | 251.7 | 251.1 | -0.2% | yes |
+| expr_vm | 147.2 | 144.5 | -1.8% | yes |
+| fannkuch | 718.4 | 717.1 | -0.2% | yes |
+| graph_dijkstra | 498.2 | 497.4 | -0.2% | yes |
+| hash | 536.8 | 531.4 | -1.0% | yes |
+| interp | 1681.7 | 1682.0 | 0.0% | yes |
+| json_scan | 206.7 | 206.6 | -0.0% | yes |
+| knucleotide | 1182.8 | 1067.5 | -9.7% | yes |
+| lz | 786.0 | 756.8 | -3.7% | yes |
+| mandelbrot | 775.7 | 775.4 | -0.0% | yes |
+| matmul | 126.9 | 127.0 | 0.0% | yes |
+| nbody | 1007.5 | 1007.9 | 0.0% | yes |
+| nqueens | 669.9 | 669.5 | -0.1% | yes |
+| ray_bvh | 757.7 | 763.1 | 0.7% | yes |
+| regpressure | 864.1 | 863.0 | -0.1% | yes |
+| rel_tree_walk | 1193.0 | 1194.3 | 0.1% | yes |
+| sha256 | 1171.4 | 1154.2 | -1.5% | yes |
+| simd_scan | 560.2 | 558.5 | -0.3% | yes |
+| slice_simd_saxpy | 257.0 | 256.3 | -0.3% | yes |
+| sort | 1468.6 | 1470.0 | 0.1% | yes |
+| spectral | 810.5 | 810.5 | 0.0% | yes |
+| sroa_alias | 152.6 | 142.9 | -6.4% | yes |
+| threaded_vm | 159.3 | 159.5 | 0.1% | yes |
+| trees | 191.4 | 191.7 | 0.1% | yes |
+| words | 614.1 | 593.6 | -3.3% | yes |
+
+- **`bfs`** runs 10% fewer instructions (1,477 M against 1,646 M) with the same branch and L1 misses; it is bound by memory, and its cycles move from +0.7% to +3% between runs.
+- **The first measure found two regressions, then fixed:** `bitpack` +6% and `words` +2.5%. The inlined allocation made the base of the byte loops a `Phi` (the pointer, or nil on failure), and `opt_addresses_fold` folded `[base + index]` for a byte access only on a `Slot`, `Global_Address`, `Load` or `Parameter` base. A `Phi` base folds now: `bitpack` +1.1%, `words` −3.3%.
+
+**Compile time.** `formula measure src/driver` (174,465 lines), the least total of 7 runs:
+
+| Mode | Threads | Base | New | Change |
+|---|---|---|---|---|
+| debug | 16 | 126 ms | 117 ms | −7% |
+| debug | 1 | 353 ms | 322 ms | −9% |
+| release | 16 | 328 ms | 354 ms | +8% |
+| release | 1 | 1,749 ms | 1,815 ms | +4% |
+
+- **Release is slower because it optimises more:** about 270 more procedures of the compiler go through the IR passes instead of the AST backend. Before two fixes it was +23% (16 threads) and +27% (1 thread).
+- **`ir_op_info` took 22% of a release build** (`perf record`): a switch of 63 cases that each pass calls for each value. It is a table of `u32` now (`IR_OP_INFOS`), with the same output, byte for byte.
+- **`lower_try_remove_trivial_phi` took 7.5%:** each removal scanned every Phi of the procedure for users. A Phi now carries a mark when another Phi takes it as an operand (`lower_mark_phi_user`), and an unmarked Phi skips the scan, with the same output, byte for byte.
+- **Debug is faster** because the compiler itself is a release build, and more of it is optimised.
+- **The 1,000,000-line corpus** compiles 3% faster in both modes (173 ms and 172 ms on 16 threads); it measures the front end, as it gives 16,896 bytes of code.
+- **`formula measure --trace`** shows that one procedure on the AST backend, `check_expr`, takes 237 ms of the 341 ms of release code generation of the compiler on 16 threads: it bounds that phase.
+
 ## The call tree
 
 The work changes what is behind two seams. Each step of the plan changes one seam, so a fault is under one node of this tree.
