@@ -2444,19 +2444,10 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		// Move divisor into RCX BEFORE `cqo`/`xor edx, edx` so `b` in RDX is safe!
 		ssa_materialize_gpr(em, b, REG_RCX)
 		ssa_materialize_gpr(em, a, REG_RAX)
+		// The lowering reports a divisor of zero and the least value divided by -1 before each division of the source
+		// (`lower_checked_division`), so the instruction needs no guard of its own.
 		if signed {
-			// Guard `INT_MIN / -1` (wraps to INT_MIN for `/`, 0 for `%` instead of x86 #DE).
-			emit_alu_ri32(&cg.code, 7, REG_RCX, -1) // cmp rcx, -1
-			j_normal := emit_jcc(&cg.code, CC_NE)
-			if op == .Divide {
-				emit_neg(&cg.code, REG_RAX)
-			} else {
-				emit_mov_ri64(&cg.code, REG_RDX, 0)
-			}
-			j_done := emit_jmp(&cg.code)
-			patch_rel32(&cg.code, j_normal, cg.code.length)
 			emit_idiv_r(&cg.code, REG_RCX)
-			patch_rel32(&cg.code, j_done, cg.code.length)
 		} else {
 			emit_div_r(&cg.code, REG_RCX)
 		}
@@ -3444,7 +3435,13 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		ssa_store_gpr(em, v, dst)
 
 	case .Trap:
-		emit_ud2(&cg.code)
+		if ir.Value_Id(fn.operand_a[v]) == ir.NO_VALUE {
+			emit_ud2(&cg.code)
+		} else {
+			message := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[v]))
+			place := fn.constants[v]
+			emit_trap_report(cg, fn.strings[fn.operand_a[message]].text, ir.trap_place_file(place), ir.trap_place_procedure(place), fn.operand_c[v])
+		}
 
 	case .Bounds:
 		idx_v := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[v]))
@@ -3452,7 +3449,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		ri := ssa_use_gpr(em, idx_v, REG_RAX)
 		rl := ssa_use_gpr(em, len_v, REG_RCX)
 		place := fn.constants[v]
-		emit_bounds_check_at(cg, ir.bounds_place_file(place), ir.bounds_place_procedure(place), fn.operand_c[v], ri, rl, (fn.flags[v] & ir.FLAG_BOUNDS_SLICE) != 0)
+		emit_bounds_check_at(cg, ir.trap_place_file(place), ir.trap_place_procedure(place), fn.operand_c[v], ri, rl, (fn.flags[v] & ir.FLAG_BOUNDS_SLICE) != 0)
 
 	case .Jump:
 		target := ir.Block_Id(fn.operand_a[v])
@@ -3671,6 +3668,47 @@ emit_bounds_check_at :: proc(cg: ^Codegen, file_index: checker.File_Id, procedur
 		length_register   = length_register,
 		is_slice          = is_slice,
 	})
+}
+
+// A reported trap: `trap_failed` of the prelude gives the handler of the context `message` and the place of `token`,
+// then `ud2` stops the program. The trap block is cold and never returns, so the body aligns the stack and writes the
+// place under it with no care for the registers. A procedure of another convention than Formula has no context, so it
+// only traps, as its failed bounds checks do.
+emit_trap_report :: proc(cg: ^Codegen, message: string, file_index: checker.File_Id, procedure_symbol: u32, token: u32) {
+	p := cg.program
+	handler := p.trap_failed_symbol
+	procedure_type := p.types[p.symbols[cg.proc_symbol].type_id]
+	if procedure_type.calling_convention != .Formula || handler == 0 || (int(handler) < len(cg.reachable) && !cg.reachable[handler]) {
+		emit_ud2(&cg.code)
+		return
+	}
+	callee_abi := abi_descriptor_for(.Formula, cg.target)
+	emit_u8(&cg.code, X64_REX_W)
+	emit_u8(&cg.code, X64_OP_ALU_IMM8)
+	emit_u8(&cg.code, X64_MODRM_REG | (X64_ALU_EXT_AND << 3) | REG_RSP)
+	emit_u8(&cg.code, u8(0x100 - X64_STACK_ALIGN)) // and rsp, -16
+	emit_sub_ri32(&cg.code, REG_RSP, 96)
+	emit_lea_mem(&cg.code, REG_RDI, REG_RSP, 48)
+	emit_source_place_of(cg, file_index, token, REG_RDI, procedure_symbol)
+	text := rodata_add_string(cg, message)
+	if callee_abi.integer_argument_count >= 3 {
+		arg0 := abi_integer_argument_register(&callee_abi, 0)
+		arg1 := abi_integer_argument_register(&callee_abi, 1)
+		arg2 := abi_integer_argument_register(&callee_abi, 2)
+		emit_addr_patchable(cg, arg0, .Rodata_64, text)
+		emit_mov_ri64(&cg.code, arg1, u64(len(message)))
+		emit_lea_mem(&cg.code, arg2, REG_RSP, 48)
+	} else {
+		emit_addr_patchable(cg, REG_RAX, .Rodata_64, text)
+		emit_store_mem(&cg.code, REG_RSP, 0, REG_RAX, 8)
+		emit_mov_ri64(&cg.code, REG_RAX, u64(len(message)))
+		emit_store_mem(&cg.code, REG_RSP, 8, REG_RAX, 8)
+		emit_lea_mem(&cg.code, REG_RAX, REG_RSP, 48)
+		emit_store_mem(&cg.code, REG_RSP, 16, REG_RAX, 8)
+	}
+	at := emit_call_rel32(&cg.code)
+	add_patch(cg, .Call_Rel32, at, handler)
+	emit_ud2(&cg.code)
 }
 
 // ============================================================================

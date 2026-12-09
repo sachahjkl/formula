@@ -17,8 +17,9 @@ integer_bounds :: proc(bits: u32, signed: bool) -> (low: i64, high: i64) {
 	return 0, (i64(1) << bits) - 1
 }
 
-// A scalar binary operator on two values of `kind`; a shift takes its count as an `Integer_64`.
-lower_arithmetic :: proc(lower: ^Lowerer, tk: lexer.Token_Kind, kind: Ir_Type, signed: bool, left: Value_Id, right: Value_Id) -> Value_Id #no_bounds_check {
+// A scalar binary operator on two values of `kind`; a shift takes its count as an `Integer_64`. `token` is the place
+// that a failed check of a division reports.
+lower_arithmetic :: proc(lower: ^Lowerer, tk: lexer.Token_Kind, kind: Ir_Type, signed: bool, left: Value_Id, right: Value_Id, token: u32) -> Value_Id #no_bounds_check {
 	if lower.failed do return NO_VALUE
 	flags := FLAG_SIGNED if signed else u8(0)
 	bits := ir_type_bits(kind)
@@ -26,8 +27,8 @@ lower_arithmetic :: proc(lower: ^Lowerer, tk: lexer.Token_Kind, kind: Ir_Type, s
 	case .Plus:      return lower_binary(lower, .Add, kind, left, right)
 	case .Minus:     return lower_binary(lower, .Subtract, kind, left, right)
 	case .Star:      return lower_binary(lower, .Multiply, kind, left, right)
-	case .Slash:     return lower_binary(lower, .Divide, kind, left, right, flags)
-	case .Percent:   return lower_binary(lower, .Remainder, kind, left, right, flags)
+	case .Slash:     return lower_checked_division(lower, .Divide, kind, signed, left, right, token)
+	case .Percent:   return lower_checked_division(lower, .Remainder, kind, signed, left, right, token)
 	case .Ampersand: return lower_binary(lower, .Bit_And, kind, left, right)
 	case .Pipe:      return lower_binary(lower, .Bit_Or, kind, left, right)
 	case .Tilde:     return lower_binary(lower, .Bit_Xor, kind, left, right)
@@ -43,7 +44,7 @@ lower_arithmetic :: proc(lower: ^Lowerer, tk: lexer.Token_Kind, kind: Ir_Type, s
 		return lower_binary(lower, .Shift_Right, kind, left, right, flags, bits)
 	case .Percent_Percent:
 		if ir_type_is_float(kind) do return lower_fail(lower)
-		return lower_floored_remainder(lower, kind, signed, left, right)
+		return lower_floored_remainder(lower, kind, signed, left, right, token)
 	case .Plus_Pipe, .Minus_Pipe, .Star_Pipe:
 		if ir_type_is_float(kind) do return lower_fail(lower)
 		return lower_saturating(lower, tk, kind, signed, left, right)
@@ -51,10 +52,46 @@ lower_arithmetic :: proc(lower: ^Lowerer, tk: lexer.Token_Kind, kind: Ir_Type, s
 	return lower_fail(lower)
 }
 
+// `a / b` or `a % b` (`op`) on integers, with the checks that each mode keeps: a divisor of zero, and for a signed
+// type the least value divided by -1, call the handler of the context with their message and the place of `token`,
+// then trap (src/md/infrastructure/one_ir.md, "Decisions"). A constant divisor other than 0, and other than -1 for a
+// signed type, needs no check. The selector then divides with no guard of its own.
+lower_checked_division :: proc(lower: ^Lowerer, op: Ir_Op, kind: Ir_Type, signed: bool, left: Value_Id, right: Value_Id, token: u32) -> Value_Id #no_bounds_check {
+	fn := lower.function
+	flags := FLAG_SIGNED if signed else u8(0)
+	if lower.failed || ir_type_is_float(kind) || ir_type_is_vector(kind) do return lower_binary(lower, op, kind, left, right, flags)
+	constant := ir_is_constant(fn, right)
+	if !constant || fn.constants[right] == 0 {
+		zero := ir_constant_new(fn, kind, 0)
+		lower_trap_unless(lower, lower_binary(lower, .Not_Equal, .Unsigned_8, right, zero), TRAP_DIVISION_BY_ZERO_MESSAGE, token)
+	}
+	minus_one := ir_canonical(kind, -1)
+	if signed && (!constant || fn.constants[right] == minus_one) {
+		least, _ := integer_bounds(ir_type_bits(kind), true)
+		least_value := ir_constant_new(fn, kind, ir_canonical(kind, least))
+		trap_block := lower_block_new(lower)
+		continue_block := lower_block_new(lower)
+		if !constant {
+			// The usual path takes one compare: the dividend is tested only when the divisor is -1.
+			minus_one_block := lower_block_new(lower)
+			lower_emit_branch(lower, lower_binary(lower, .Equal, .Unsigned_8, right, ir_constant_new(fn, kind, minus_one)), minus_one_block, continue_block)
+			lower_seal_block(lower, minus_one_block)
+			lower.current_block = minus_one_block
+		}
+		lower_emit_branch(lower, lower_binary(lower, .Equal, .Unsigned_8, left, least_value), trap_block, continue_block)
+		lower_seal_block(lower, trap_block)
+		lower_seal_block(lower, continue_block)
+		lower.current_block = trap_block
+		lower_trap_report(lower, TRAP_DIVISION_OVERFLOW_MESSAGE, token)
+		lower.current_block = continue_block
+	}
+	return lower_binary(lower, op, kind, left, right, flags)
+}
+
 // `a %% b`: the remainder takes the sign of the divisor. A signed remainder that is not zero and whose sign differs
 // from the divisor gets the divisor added.
-lower_floored_remainder :: proc(lower: ^Lowerer, kind: Ir_Type, signed: bool, left: Value_Id, right: Value_Id) -> Value_Id #no_bounds_check {
-	remainder := lower_binary(lower, .Remainder, kind, left, right, FLAG_SIGNED if signed else 0)
+lower_floored_remainder :: proc(lower: ^Lowerer, kind: Ir_Type, signed: bool, left: Value_Id, right: Value_Id, token: u32) -> Value_Id #no_bounds_check {
+	remainder := lower_checked_division(lower, .Remainder, kind, signed, left, right, token)
 	if !signed do return remainder
 	zero := ir_constant_new(lower.function, kind, 0)
 	nonzero := lower_binary(lower, .Not_Equal, .Unsigned_8, remainder, zero)
@@ -142,8 +179,8 @@ lower_overflow_op :: proc(lower: ^Lowerer, op: Ir_Op, kind: Ir_Type, signed: boo
 }
 
 // `a %% b` on 128-bit integers, by the rule of `lower_floored_remainder`.
-lower_i128_floored_remainder :: proc(lower: ^Lowerer, a_lo: Value_Id, a_hi: Value_Id, b_lo: Value_Id, b_hi: Value_Id, signed: bool) -> (lo: Value_Id, hi: Value_Id) #no_bounds_check {
-	r_lo, r_hi := lower_i128_divmod(lower, a_lo, a_hi, b_lo, b_hi, signed, true)
+lower_i128_floored_remainder :: proc(lower: ^Lowerer, a_lo: Value_Id, a_hi: Value_Id, b_lo: Value_Id, b_hi: Value_Id, signed: bool, token: u32) -> (lo: Value_Id, hi: Value_Id) #no_bounds_check {
+	r_lo, r_hi := lower_i128_divmod(lower, a_lo, a_hi, b_lo, b_hi, signed, true, token)
 	if !signed || lower.failed do return r_lo, r_hi
 	zero := ir_constant_new(lower.function, .Integer_64, 0)
 	nonzero := lower_binary(lower, .Not_Equal, .Unsigned_8, lower_binary(lower, .Bit_Or, .Integer_64, r_lo, r_hi), zero)
