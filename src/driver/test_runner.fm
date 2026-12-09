@@ -1,8 +1,8 @@
 #module driver
 
-// Native `formula test` harness. A file of tests as code goes to `code_test_file_passes` (`test_code.fm`); a file with
-// directives of the old form (`// run:`, `// trap:`, `// error:`, `// code:`, `// host: linux`, `// fault:`) runs here
-// until the migration of tests/ (src/md/infrastructure/tests_as_code.md).
+// `formula test <file|folder>`: each file is a test as code (`test_code.fm`, src/md/infrastructure/tests_as_code.md).
+// This file runs the files of a folder, builds the harness of a file and runs it, and gives the test programs the
+// compiler in FORMULA_TEST_BIN.
 
 #import "base:target"
 #import "std:memory"
@@ -10,513 +10,22 @@
 #import "std:strings"
 #import "std:sys/windows"
 #import "../checker"
-#import "../codegen"
 
-MAX_RUN_DIRECTIVES     :: 128
-MAX_CODE_PROCS         :: 64
-MAX_EXPECTED_ERRORS    :: 16
-MAX_TRAP_DIRECTIVES    :: 16
-
-// `// trap: call() "message" at procedure:line`: the call must trap, and the handler of the context must get the
-// message first, from the place that the optional `at` names.
-Trap_Directive :: struct {
-	call_expr:       string,
-	proc_name:       string,
-	message:         string,
-	has_message:     bool,
-	place_procedure: string,
-	place_line:      int,
-	has_place:       bool,
-}
-
-parse_trap_directive :: proc(body: string) -> (directive: Trap_Directive, ok: bool) {
-	text := body
-	// The place follows the message: a place says nothing without the message that it locates.
-	if at := strings.last_index(text, "\" at "); at >= 0 {
-		place := trim_ws(text[at + len("\" at "):])
-		colon := strings.last_index_byte(place, ':')
-		if colon <= 0 || colon == len(place) - 1 do return Trap_Directive{}, false
-		line := 0
-		for digit in transmute([]u8)place[colon + 1:] {
-			if digit < '0' || digit > '9' do return Trap_Directive{}, false
-			line = line * 10 + int(digit - '0')
-		}
-		directive.place_procedure = place[:colon]
-		directive.place_line = line
-		directive.has_place = true
-		text = text[:at + 1]
-	}
-	call_part := text
-	if len(text) >= 2 && text[len(text) - 1] == '"' {
-		open := len(text) - 2
-		for open >= 0 && text[open] != '"' do open -= 1
-		if open < 0 do return Trap_Directive{}, false
-		directive.message = text[open + 1 : len(text) - 1]
-		directive.has_message = true
-		call_part = text[:open]
-	}
-	directive.call_expr = trim_ws(call_part)
-	paren := strings.index_byte(directive.call_expr, '(')
-	if paren <= 0 do return Trap_Directive{}, false
-	directive.proc_name = trim_ws(directive.call_expr[:paren])
-	return directive, true
-}
-
-// The source of the harness of one `// trap:` line. Its handler ends the process with 0 when the message and the place
-// are the ones expected, with 3 for another message, with 4 for another place; the entry returns 2 when the call does
-// not trap. A trap without the handler ends by a signal.
-trap_harness_source :: proc(arena: ^memory.Arena, program: ^checker.Program, module_name: string, directive: Trap_Directive) -> string {
-	b := strings.builder_make(0, memory.arena_allocator(arena))
-	_, _ = strings.builder_write_string(&b, "#module ")
-	_, _ = strings.builder_write_string(&b, module_name)
-	_, _ = strings.builder_write_string(&b, "\n#import \"base:intrinsics\"\n__fm_test_trap_handler :: proc \"contextless\" (message: string, place: Source_Place) {\n\tcode := 0\n")
-	if directive.has_message {
-		_, _ = strings.builder_write_string(&b, "\tif message != \"")
-		for i in 0 ..< len(directive.message) {
-			c := directive.message[i]
-			if c == '"' || c == '\\' do _ = strings.builder_write_byte(&b, '\\')
-			_ = strings.builder_write_byte(&b, c)
-		}
-		_, _ = strings.builder_write_string(&b, "\" do code = 3\n")
-	}
-	if directive.has_place {
-		_, _ = strings.builder_write_string(&b, "\tif code == 0 && (place.procedure != \"")
-		_, _ = strings.builder_write_string(&b, directive.place_procedure)
-		_, _ = strings.builder_write_string(&b, "\" || place.line != ")
-		_, _ = strings.builder_write_i64(&b, i64(directive.place_line))
-		_, _ = strings.builder_write_string(&b, ") do code = 4\n")
-	}
-	_, _ = strings.builder_write_string(&b, "\t_ = intrinsics.syscall(231, uintptr(code))\n}\n__fm_test_entry :: proc() -> int {\n\tc := context\n\tc.assertion_failed = __fm_test_trap_handler\n\tpush_context c {\n\t\t")
-	returns_value := false
-	if sym := checker.lookup_module_symbol(program, 0, directive.proc_name); sym != 0 && program.symbols[sym].kind == .Proc {
-		returns_value = program.types[program.symbols[sym].type_id].return_type != checker.TYPE_VOID
-	}
-	if returns_value do _, _ = strings.builder_write_string(&b, "_ = ")
-	_, _ = strings.builder_write_string(&b, directive.call_expr)
-	_, _ = strings.builder_write_string(&b, "\n\t}\n\treturn 2\n}\n")
-	return strings.to_string(&b)
-}
-
-// True when the output of the check holds the error that a `// error:` line names: `L:C: message` must be an error at
-// line L and column C of the file of the test (`file:L:C: error: message`); text without a place must be in the output.
-error_output_holds :: proc(arena: ^memory.Arena, output: string, expected: string) -> bool {
-	digits := 0
-	colons := 0
-	place_end := 0
-	for i in 0 ..< len(expected) {
-		c := expected[i]
-		if c >= '0' && c <= '9' {
-			digits += 1
-		} else if c == ':' && digits > 0 && colons < 2 {
-			colons += 1
-			digits = 0
-			place_end = i
-			if colons == 2 do break
-		} else {
-			break
-		}
-	}
-	if colons == 1 && digits > 0 && place_end < len(expected) && strings.index_byte(expected, ' ') < 0 {
-		place_end = len(expected)
-		colons = 2
-	}
-	if colons < 2 do return strings.contains(output, expected)
-	needle := strings.builder_make(0, memory.arena_allocator(arena))
-	_ = strings.builder_write_byte(&needle, ':')
-	_, _ = strings.builder_write_string(&needle, expected[:place_end])
-	_, _ = strings.builder_write_string(&needle, ": error:")
-	message := trim_ws(expected[place_end + 1:]) if place_end + 1 <= len(expected) else ""
-	if len(message) > 0 {
-		_ = strings.builder_write_byte(&needle, ' ')
-		_, _ = strings.builder_write_string(&needle, message)
-	}
-	return strings.contains(output, strings.to_string(&needle))
-}
-MAX_TEST_PROCS         :: 64
+// The longest run of the executable of one test file.
 TEST_EXEC_TIMEOUT_SECS :: u64(5)
 
-Run_Directive :: struct {
-	call_expr: string,
-	expected:  string,
-	proc_name: string,
-}
-
-// Splits a `// run:` body `<call> == <expected>` into `(call_expr, expected, proc_name, ok)`.
-parse_run_directive :: proc(body: string) -> (dir: Run_Directive, ok: bool) {
-	bytes := transmute([]u8)body
-	eq_pos := -1
-	for i := 0; i + 1 < len(bytes); i += 1 {
-		if bytes[i] == '=' && bytes[i + 1] == '=' {
-			eq_pos = i
-			break
-		}
-	}
-	if eq_pos < 0 do return Run_Directive{}, false
-	call_part := trim_ws(body[:eq_pos])
-	exp_part := trim_ws(body[eq_pos + 2:])
-	if len(call_part) == 0 || len(exp_part) == 0 do return Run_Directive{}, false
-	paren := strings.index_byte(call_part, '(')
-	if paren <= 0 do return Run_Directive{}, false
-	pname := trim_ws(call_part[:paren])
-	return Run_Directive{call_expr = call_part, expected = exp_part, proc_name = pname}, true
-}
-
-// Rewrites integer `0`/`1` arguments to `false`/`true` when the target parameter has a boolean type.
-format_run_call :: proc(arena: ^memory.Arena, program: ^checker.Program, r: Run_Directive) -> string {
-	sym := checker.lookup_module_symbol(program, 0, r.proc_name)
-	if sym == 0 || program.symbols[sym].kind != .Proc do return r.call_expr
-	pt := program.types[program.symbols[sym].type_id]
-	has_bool_param := false
-	for pi in 0 ..< pt.field_count {
-		if program.types[checker.type_unwrap_distinct(program, program.fields[pt.first_field + pi].type_id)].kind == .Bool {
-			has_bool_param = true
-			break
-		}
-	}
-	if !has_bool_param do return r.call_expr
-	paren := strings.index_byte(r.call_expr, '(')
-	close := strings.last_index_byte(r.call_expr, ')')
-	if paren < 0 || close <= paren do return r.call_expr
-	args_str := r.call_expr[paren + 1 : close]
-	abytes := transmute([]u8)args_str
-	b := strings.builder_make(0, memory.arena_allocator(arena))
-	_, _ = strings.builder_write_string(&b, r.call_expr[:paren + 1])
-	pos := 0
-	arg_idx := u32(0)
-	for pos < len(abytes) {
-		start := pos
-		for pos < len(abytes) && abytes[pos] != ',' do pos += 1
-		tok := trim_ws(args_str[start:pos])
-		if pos < len(abytes) do pos += 1
-		if arg_idx > 0 do _, _ = strings.builder_write_string(&b, ", ")
-		if arg_idx < pt.field_count && program.types[checker.type_unwrap_distinct(program, program.fields[pt.first_field + arg_idx].type_id)].kind == .Bool {
-			if tok == "0" do _, _ = strings.builder_write_string(&b, "false")
-			else if tok == "1" do _, _ = strings.builder_write_string(&b, "true")
-			else do _, _ = strings.builder_write_string(&b, tok)
-		} else {
-			_, _ = strings.builder_write_string(&b, tok)
-		}
-		arg_idx += 1
-	}
-	_ = strings.builder_write_byte(&b, ')')
-	return strings.to_string(&b)
-}
-
-// Runs one test file. A file with a `// fault: <why>` line shows a known fault of the compiler: it must fail, quietly,
-// and the run says so; when it passes, the fault is gone and the line must go.
+// Runs one test file: reads it, then runs it as a test as code.
 run_single_test_file :: proc(arena: ^memory.Arena, file_path: string, collections: []Cli_Pair, defines: []Cli_Pair, release_mode: bool, no_simd: bool, envp: [^][^]u8, seq: int) -> bool {
-	// The reason outlives the read of the file, which the arena takes back.
-	fault_buffer: [240]u8
-	fault_length := 0
-	{
-		mark := memory.arena_mark(arena)
-		defer memory.arena_reset(arena, mark)
-		if source_bytes, read_ok := checker.sys_read_file(arena, file_path); read_ok {
-			source := transmute(string)source_bytes
-			at := strings.index(source, "\n// fault:")
-			if at >= 0 {
-				line := source[at + 10:]
-				if end := strings.index_byte(line, '\n'); end >= 0 do line = line[:end]
-				line = trim_ws(line)
-				if len(line) == 0 do line = "a known fault"
-				for i in 0 ..< len(line) {
-					if fault_length == len(fault_buffer) do break
-					fault_buffer[fault_length] = line[i]
-					fault_length += 1
-				}
-			}
-		}
-	}
-	fault := string(fault_buffer[:fault_length])
-	if fault_length == 0 do return test_file_passes(arena, file_path, collections, defines, release_mode, no_simd, envp, seq)
-	test_report_fd = NO_REPORT_FD
-	passed := test_file_passes(arena, file_path, collections, defines, release_mode, no_simd, envp, seq)
-	test_report_fd = STDERR_FD
-	if passed {
-		write_fail_prefix(STDERR_FD)
-		checker.sys_write_fd(STDERR_FD, file_path)
-		checker.sys_write_fd(STDERR_FD, ": the fault is fixed: remove its // fault line\n")
-		return false
-	}
-	checker.sys_write_fd(STDOUT_FD, "known fault: ")
-	checker.sys_write_fd(STDOUT_FD, file_path)
-	checker.sys_write_fd(STDOUT_FD, ": ")
-	checker.sys_write_fd(STDOUT_FD, fault)
-	checker.sys_write_fd(STDOUT_FD, "\n")
-	return true
-}
-
-// Where the failures of a test go: `NO_REPORT_FD` while a file with a known fault runs.
-test_report_fd := STDERR_FD
-
-// A descriptor that no process has: a write to it does nothing.
-NO_REPORT_FD :: ~uintptr(0)
-
-test_file_passes :: proc(arena: ^memory.Arena, file_path: string, collections: []Cli_Pair, defines: []Cli_Pair, release_mode: bool, no_simd: bool, envp: [^][^]u8, seq: int) -> bool {
 	mark := memory.arena_mark(arena)
 	defer memory.arena_reset(arena, mark)
-
 	source_bytes, read_ok := checker.sys_read_file(arena, file_path)
 	if !read_ok {
-		write_fail_prefix(test_report_fd)
-		checker.sys_write_fd(test_report_fd, file_path)
-		checker.sys_write_fd(test_report_fd, ": cannot read file\n")
+		write_fail_prefix(STDERR_FD)
+		checker.sys_write_fd(STDERR_FD, file_path)
+		checker.sys_write_fd(STDERR_FD, ": cannot read file\n")
 		return false
 	}
-	source := transmute(string)source_bytes
-	if !source_has_directives(source) do return code_test_file_passes(arena, file_path, source, collections, defines, release_mode, no_simd, envp, seq)
-
-	expects_error := false
-	// The text of each `// error:` line; the output of the check must hold each one (`error_output_holds`).
-	expected_errors: [MAX_EXPECTED_ERRORS]string
-	expected_error_count := 0
-	host_linux := false
-	runs: [MAX_RUN_DIRECTIVES]Run_Directive
-	run_count := 0
-	traps: [MAX_TRAP_DIRECTIVES]Trap_Directive
-	trap_count := 0
-	code_procs: [MAX_CODE_PROCS]string
-	code_proc_count := 0
-	bytes := transmute([]u8)source
-	pos := 0
-	for pos < len(bytes) {
-		line_start := pos
-		for pos < len(bytes) && bytes[pos] != '\n' do pos += 1
-		line := trim_ws(source[line_start:pos])
-		if pos < len(bytes) do pos += 1
-		if strings.has_prefix(line, "// host:") {
-			if trim_ws(line[8:]) == "linux" {
-				host_linux = true
-			}
-		} else if strings.has_prefix(line, "// error:") {
-			expects_error = true
-			if expected_error_count < len(expected_errors) {
-				expected_errors[expected_error_count] = trim_ws(line[9:])
-				expected_error_count += 1
-			}
-		} else if strings.has_prefix(line, "// run:") {
-			if run_count < len(runs) {
-				d, dok := parse_run_directive(trim_ws(line[7:]))
-				if dok {
-					runs[run_count] = d
-					run_count += 1
-				}
-			}
-		} else if strings.has_prefix(line, "// trap:") {
-			if trap_count < len(traps) {
-				d, dok := parse_trap_directive(trim_ws(line[8:]))
-				if dok {
-					traps[trap_count] = d
-					trap_count += 1
-				}
-			}
-		} else if strings.has_prefix(line, "// code:") {
-			if code_proc_count < len(code_procs) {
-				// `// code: name` names a procedure that must exist; text after a colon is not read.
-				cname, _, _ := strings.cut_byte(trim_ws(line[8:]), ':')
-				cname = trim_ws(cname)
-				if len(cname) > 0 {
-					code_procs[code_proc_count] = cname
-					code_proc_count += 1
-				}
-			}
-		}
-	}
-
-	program, ok := checker.program_create(arena)
-	if !ok do return false
-	defer checker.program_destroy_workspaces(&program)
-	test_target := codegen.Target_OS.Linux if host_linux else default_target_os()
-	apply_cli_options(&program, collections, defines, test_target)
-
-	checked := checker.load_program(&program, file_path) && checker.check_program(&program)
-	if expects_error {
-		if !checked || program.error_count > 0 {
-			output := strings.to_string(&program.error_output)
-			for i in 0 ..< expected_error_count {
-				if !error_output_holds(arena, output, expected_errors[i]) {
-					write_fail_prefix(test_report_fd)
-					checker.sys_write_fd(test_report_fd, file_path)
-					checker.sys_write_fd(test_report_fd, ": expected the error \"")
-					checker.sys_write_fd(test_report_fd, expected_errors[i])
-					checker.sys_write_fd(test_report_fd, "\", the check said:\n")
-					checker.sys_write_fd(test_report_fd, output)
-					return false
-				}
-			}
-			return true
-		}
-		write_fail_prefix(test_report_fd)
-		checker.sys_write_fd(test_report_fd, file_path)
-		checker.sys_write_fd(test_report_fd, ": expected compile error, but check succeeded\n")
-		return false
-	}
-	if !checked {
-		write_fail_prefix(test_report_fd)
-		checker.sys_write_fd(test_report_fd, file_path)
-		checker.sys_write_fd(test_report_fd, "\n")
-		checker.sys_write_fd(test_report_fd, strings.to_string(&program.error_output))
-		return false
-	}
-
-	// Verify every procedure named in `// code:` directives exists in module 0.
-	for ci in 0 ..< code_proc_count {
-		csym := checker.lookup_module_symbol(&program, 0, code_procs[ci])
-		if csym == 0 || program.symbols[csym].kind != .Proc {
-			write_fail_prefix(test_report_fd)
-			checker.sys_write_fd(test_report_fd, file_path)
-			checker.sys_write_fd(test_report_fd, ": // code: procedure not found: ")
-			checker.sys_write_fd(test_report_fd, code_procs[ci])
-			checker.sys_write_fd(test_report_fd, "\n")
-			return false
-		}
-	}
-
-	// Collect any `@(test)` procedures declared in module 0.
-	test_procs: [MAX_TEST_PROCS]string
-	test_proc_count := 0
-	for sid := u32(1); sid < program.symbol_count; sid += 1 {
-		s := program.symbols[sid]
-		if s.kind == .Proc && s.module_index == 0 && s.is_test && test_proc_count < len(test_procs) {
-			test_procs[test_proc_count] = s.name
-			test_proc_count += 1
-		}
-	}
-
-	// A file that states no test checks nothing: it fails, so it cannot pass in silence.
-	if run_count == 0 && test_proc_count == 0 && trap_count == 0 {
-		write_fail_prefix(test_report_fd)
-		checker.sys_write_fd(test_report_fd, file_path)
-		checker.sys_write_fd(test_report_fd, ": the file states no test: add // run: or // trap: lines, or @(test) procedures\n")
-		return false
-	}
-	#if target.OS == .Windows {
-		if host_linux {
-			return true
-		}
-	}
-
-	// One harness for the `// run:` lines and the `@(test)` procedures, then one for each `// trap:` line: a trap ends
-	// its process. Each one is a synthetic file of the module of the test, so it sees the private names.
-	mod_name := detect_module_name(source)
-	harnesses: [MAX_TRAP_DIRECTIVES + 1]string
-	harness_trap: [MAX_TRAP_DIRECTIVES + 1]int // the index of the `// trap:` line, or -1 for the run harness
-	harness_count := 0
-	if run_count > 0 || test_proc_count > 0 {
-		hb := strings.builder_make(0, memory.arena_allocator(arena))
-		_, _ = strings.builder_write_string(&hb, "#module ")
-		_, _ = strings.builder_write_string(&hb, mod_name)
-		_, _ = strings.builder_write_string(&hb, "\n__fm_test_entry :: proc() -> int {\n")
-		for ri in 0 ..< run_count {
-			r := runs[ri]
-			call_code := format_run_call(arena, &program, r)
-			sym := checker.lookup_module_symbol(&program, 0, r.proc_name)
-			is_bool_ret := false
-			is_u64_ret := false
-			if sym != 0 && program.symbols[sym].kind == .Proc {
-				ret_t := program.types[program.symbols[sym].type_id].return_type
-				if ret_t != checker.TYPE_INVALID {
-					ur := checker.type_unwrap_distinct(&program, ret_t)
-					rt := program.types[ur]
-					if rt.kind == .Bool do is_bool_ret = true
-					else if rt.kind == .Int && !checker.type_is_signed(&program, ur) && rt.size == 8 do is_u64_ret = true
-				}
-			}
-			if is_bool_ret {
-				_, _ = strings.builder_write_string(&hb, "\tif (i64(1) if (")
-				_, _ = strings.builder_write_string(&hb, call_code)
-				_, _ = strings.builder_write_string(&hb, ") else i64(0)) != i64(")
-				_, _ = strings.builder_write_string(&hb, r.expected)
-				_, _ = strings.builder_write_string(&hb, ") do return ")
-				_, _ = strings.builder_write_i64(&hb, i64(ri + 1))
-				_ = strings.builder_write_byte(&hb, '\n')
-			} else if is_u64_ret {
-				_, _ = strings.builder_write_string(&hb, "\tif u64(")
-				_, _ = strings.builder_write_string(&hb, call_code)
-				_, _ = strings.builder_write_string(&hb, ") != u64(")
-				_, _ = strings.builder_write_string(&hb, r.expected)
-				_, _ = strings.builder_write_string(&hb, ") do return ")
-				_, _ = strings.builder_write_i64(&hb, i64(ri + 1))
-				_ = strings.builder_write_byte(&hb, '\n')
-			} else {
-				_, _ = strings.builder_write_string(&hb, "\tif i64(")
-				_, _ = strings.builder_write_string(&hb, call_code)
-				_, _ = strings.builder_write_string(&hb, ") != i64(")
-				_, _ = strings.builder_write_string(&hb, r.expected)
-				_, _ = strings.builder_write_string(&hb, ") do return ")
-				_, _ = strings.builder_write_i64(&hb, i64(ri + 1))
-				_ = strings.builder_write_byte(&hb, '\n')
-			}
-		}
-		for ti in 0 ..< test_proc_count {
-			_ = strings.builder_write_byte(&hb, '\t')
-			_, _ = strings.builder_write_string(&hb, test_procs[ti])
-			_, _ = strings.builder_write_string(&hb, "()\n")
-		}
-		_, _ = strings.builder_write_string(&hb, "\treturn 0\n}\n")
-		harnesses[0] = strings.to_string(&hb)
-		harness_trap[0] = -1
-		harness_count = 1
-	}
-	// The handler of a trap harness ends the process with a Linux system call.
-	#if target.OS != .Windows {
-		for ti in 0 ..< trap_count {
-			harnesses[harness_count] = trap_harness_source(arena, &program, mod_name, traps[ti])
-			harness_trap[harness_count] = ti
-			harness_count += 1
-		}
-	}
-
-	// Reclaim pass-1 `program` arena allocations and workspace mappings before the harnesses build.
-	checker.program_destroy_workspaces(&program)
-	total_bytes := 0
-	for hi in 0 ..< harness_count do total_bytes += len(harnesses[hi])
-	harness_temp: []u8
-	defer sys_free_temp(harness_temp)
-	if total_bytes > 0 {
-		if hslab, hok := sys_alloc_temp(total_bytes + TEMP_HARNESS_SLACK_BYTES); hok {
-			harness_temp = hslab
-			at := 0
-			for hi in 0 ..< harness_count {
-				size := len(harnesses[hi])
-				_ = memory.bytes_copy(hslab[at : at + size], transmute([]u8)harnesses[hi])
-				harnesses[hi] = transmute(string)(hslab[at : at + size])
-				at += size
-			}
-			memory.arena_reset(arena, mark)
-		}
-	}
-
-	for hi in 0 ..< harness_count {
-		harness_mark := memory.arena_mark(arena)
-		rc, ran := run_test_harness(arena, file_path, harnesses[hi], collections, defines, release_mode, no_simd, envp, seq * (MAX_TRAP_DIRECTIVES + 1) + hi, "__fm_test_entry")
-		memory.arena_reset(arena, harness_mark)
-		if !ran do return false
-		if rc == 0 do continue
-		write_fail_prefix(test_report_fd)
-		checker.sys_write_fd(test_report_fd, file_path)
-		if harness_trap[hi] < 0 {
-			checker.sys_write_fd(test_report_fd, ": runtime failure (exit=")
-			print_int(test_report_fd, i64(rc))
-			checker.sys_write_fd(test_report_fd, ")\n")
-		} else {
-			checker.sys_write_fd(test_report_fd, ": // trap: number ")
-			print_int(test_report_fd, i64(harness_trap[hi] + 1))
-			if rc == 2 {
-				checker.sys_write_fd(test_report_fd, ": the call does not trap\n")
-			} else if rc == 3 {
-				checker.sys_write_fd(test_report_fd, ": the handler got another message\n")
-			} else if rc == 4 {
-				checker.sys_write_fd(test_report_fd, ": the handler got the message from another place\n")
-			} else {
-				checker.sys_write_fd(test_report_fd, ": the call trapped with no call of the handler (exit=")
-				print_int(test_report_fd, i64(rc))
-				checker.sys_write_fd(test_report_fd, ")\n")
-			}
-		}
-		return false
-	}
-	return true
+	return code_test_file_passes(arena, file_path, transmute(string)source_bytes, collections, defines, release_mode, no_simd, envp, seq)
 }
 
 // Checks, builds and runs one harness of `file_path`, whose entry is `entry_name`. `ok` is false when the harness does
@@ -527,11 +36,11 @@ run_test_harness :: proc(arena: ^memory.Arena, file_path: string, harness_src: s
 	defer checker.program_destroy_workspaces(&prog2)
 	apply_cli_options(&prog2, collections, defines, default_target_os())
 	if !checker.load_program(&prog2, file_path, harness_src) || !checker.check_program(&prog2) {
-		checker.sys_write_fd(test_report_fd, harness_src)
-		write_fail_prefix(test_report_fd)
-		checker.sys_write_fd(test_report_fd, file_path)
-		checker.sys_write_fd(test_report_fd, " (harness check)\n")
-		checker.sys_write_fd(test_report_fd, strings.to_string(&prog2.error_output))
+		checker.sys_write_fd(STDERR_FD, harness_src)
+		write_fail_prefix(STDERR_FD)
+		checker.sys_write_fd(STDERR_FD, file_path)
+		checker.sys_write_fd(STDERR_FD, " (harness check)\n")
+		checker.sys_write_fd(STDERR_FD, strings.to_string(&prog2.error_output))
 		return 0, false
 	}
 	entry_sym := checker.lookup_module_symbol(&prog2, 0, entry_name)
@@ -540,16 +49,16 @@ run_test_harness :: proc(arena: ^memory.Arena, file_path: string, harness_src: s
 
 	tmp_path := make_temp_bin_path(arena, "test", seq)
 	if !emit_host_executable(arena, &prog2, tmp_path, release_mode, no_simd) {
-		write_fail_prefix(test_report_fd)
-		checker.sys_write_fd(test_report_fd, file_path)
-		checker.sys_write_fd(test_report_fd, ": codegen failed\n")
+		write_fail_prefix(STDERR_FD)
+		checker.sys_write_fd(STDERR_FD, file_path)
+		checker.sys_write_fd(STDERR_FD, ": codegen failed\n")
 		return 0, false
 	}
 	rc, exec_ok := exec_and_unlink(arena, tmp_path, nil, envp, TEST_EXEC_TIMEOUT_SECS)
 	if !exec_ok {
-		write_fail_prefix(test_report_fd)
-		checker.sys_write_fd(test_report_fd, file_path)
-		checker.sys_write_fd(test_report_fd, ": cannot run the harness\n")
+		write_fail_prefix(STDERR_FD)
+		checker.sys_write_fd(STDERR_FD, file_path)
+		checker.sys_write_fd(STDERR_FD, ": cannot run the harness\n")
 		return 0, false
 	}
 	return rc, true

@@ -51,7 +51,7 @@ Subcommands:
 | `formula check <root>` | Parse and typecheck a `.fm` file or module directory without emitting output. |
 | `formula run <file> [proc] [args...]` | Compile and execute `proc` (`main` by default). |
 | `formula build <root> [-o <path>] [--target ...]` | Compile an executable or Modus `.module`, or run a `build.fm` build program with top-level `#run`. |
-| `formula test [--write-ir] <file\|dir>` | Run one `.fm` test file or every `.fm` test file in a directory: `@(test)` procedures, `// expected-error:` annotations, `// ir:` patterns (`--write-ir` writes the current IR into them), and the old directives of files not migrated yet. |
+| `formula test [--write-ir] <file\|dir>` | Run one `.fm` test file or every `.fm` test file in a directory: `@(test)` procedures, `// expected-error:` annotations, `// ir:` patterns (`--write-ir` writes the current IR into them). |
 | `formula docs [--private] <target>` | Emit JSON API documentation for a module directory or `base:` package. |
 | `formula tokens <file>` | Emit lexer token spans and syntax classes as JSON. |
 | `formula code <root>` | Print generated x86-64 machine code per procedure in hexadecimal. |
@@ -351,7 +351,6 @@ Formula builds executables, objects, and OS modules through Formula programs run
   - `, line: +1` names the line below the annotation, for an error at the end of the file
   - `// ir release: = Trap "division by zero"` above a procedure (`ir`, `ir debug`, `ir release`, with ` not` for a negative pattern, `{{.*}}` for any text); `formula test --write-ir` writes the current IR into the patterns
   - `#+build linux` keeps a file to Linux
-  - Files not migrated yet keep the old directives (`// run: f() == 3`, `// trap:`, `// error:`, `// fault:`, `// host: linux`)
 
 ## Reference Index
 

@@ -189,12 +189,23 @@ All `.fm` files in one directory form one source module and start with the same 
 
 ## Compiler tests
 
-A compiler test is a `.fm` file in `tests/`. Top-level comments state the expected behavior:
+A compiler test is a `.fm` file in `tests/`. Its `@(test)` procedures check values with `std:testing`, and annotations state the errors that its check must give, on their lines:
 
 ```formula
-// run: add(1, 2) == 3
-// code: add: 48 8d 04 37 c3
-// error: 4:12: this name is not declared
+#import "std:testing"
+
+add :: proc(a, b: int) -> int { return a + b }
+
+@(test)
+test_add :: proc(t: ^testing.T) {
+	testing.expect_value(t, add(1, 2), 3)
+}
 ```
 
-A file with an `error` line must fail to compile with that diagnostic. A file without an `error` line must compile and pass all `run` and `code` checks.
+```formula
+f :: proc() -> int {
+	return nope // expected-error: this name is not declared
+}
+```
+
+A file with annotations must fail to compile with exactly those errors. `src/md/infrastructure/tests_as_code.md` describes the forms.

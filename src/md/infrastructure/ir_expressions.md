@@ -30,7 +30,7 @@ Status: **Implemented on 2026-12-09.** Part of step 2 of [one_ir.md](one_ir.md):
 - **`==` on two cstrings compared their pointers** in a procedure that took the IR path (`tests/aggregate_equality.fm`, `cstring_parameters`).
 - **`u32 *| u32` past 2^63 gave 0.** The AST backend compared the exact product as a signed value; the IR compares an unsigned product unsigned (`tests/saturating_unsigned_product.fm`).
 - **An index or a slice through a pointer to a slice or a string** (`p[1]` for `p: ^[]u8`) used the slice header as the element array in `lower_address`; the procedure took the AST backend for another construct, which hid it.
-- **The instructions of a kernel gave no instruction.** No path of the compiler wrote `x86_in_8`, `x86_read_cr` and the others: the IR refused them, and the AST backend wrote nothing for them. The procedures were not reached in a test run, and `// code:` checked no bytes ([test_files.md](test_files.md)).
+- **The instructions of a kernel gave no instruction.** No path of the compiler wrote `x86_in_8`, `x86_read_cr` and the others: the IR refused them, and the AST backend wrote nothing for them. The procedures were not reached in a test run, and the old `// code:` line checked no bytes ([tests_as_code.md](tests_as_code.md), "Rules of a test file").
 - **A call of a `base:compiler` procedure in compiled code did nothing** in the AST backend, and gave garbage (`tests/compiler_procedures_trap.fm`).
 
 ## Subtleties

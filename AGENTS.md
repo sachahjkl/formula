@@ -24,7 +24,6 @@ Then run `./build/formulatool <command>`:
 - `measure`: generates a 1,000,000-line corpus (`build/corpus.fm`) and times every phase of self-hosted `stage3_release`.
 - `modus_stage`: stages the native Formula source of modus that `MODUS_SOURCE` names into `build/modus` (non-test view).
 - `modus_tests`: runs 16 freestanding native Modus `@(test)` suites from `MODUS_SOURCE` on self-hosted `stage3_release` in debug and `--release` modes.
-- `migrate_tests [--compiler <formula>] <file...>`: rewrites the directives of test files into tests as code ([src/md/infrastructure/tests_as_code.md](src/md/infrastructure/tests_as_code.md)); it names what a person must place. It goes once `tests/` is migrated.
 - `unicode_width <folder> [root]`: writes `library/term/style/unicode_width.txt`, the display widths of `std:term/style`, from a folder of the Unicode Character Database (the `share/unicode` folder of the Nixpkgs package `unicode-character-database`).
 - `efi-run`: opt-in, in the dev shell `nix develop .#efi`: runs `examples/efi_hello` and the boot program of modus (`examples/modus_boot`) in QEMU with OVMF firmware, with no window. `test` does not run it.
 

@@ -1,6 +1,6 @@
 # Tests as code
 
-Status: **Steps 1 and 2 implemented on 2026-12-09; step 3 in progress.** `formula test` runs a file in this form when the file has no directive of the old form; a file with a directive still goes to the runner of [test_files.md](test_files.md). The migration command (`formulatool migrate_tests`) exists and ran on a sample of 78 files of `tests/`. The rest of `tests/`, then the removal of the command and of the directive parser, come next.
+Status: **Implemented on 2026-12-10.** Each file of `tests/` is a test as code. The comment directives, their parser and the migration command are gone. This file describes the test files.
 
 ## Purpose
 
@@ -9,7 +9,7 @@ Status: **Steps 1 and 2 implemented on 2026-12-09; step 3 in progress.** `formul
 - **Only what code cannot state stays as data, next to what it describes**: the errors that a file must give sit on their lines, and the patterns over the IR of a procedure sit above it.
 - **Each test runs on each system that can run its code.** No check depends on a Linux system call in a generated harness.
 
-## Today
+## The directives that this replaced
 
 Measured on 2026-12-09 over `tests/` and `tests/language/`: 1,292 `// run:` lines in 297 files, 129 `// error:`, 64 `// code:`, 38 `// host:`, 13 `// trap:`, 9 `// fault:`. The runner reads them with string operations and pastes them into a generated harness:
 
@@ -36,7 +36,7 @@ Measured on 2026-12-09 over `tests/` and `tests/language/`: 1,292 `// run:` line
 - **An error annotation sits on the line of the error.** `// expected-error: text` matches an error of that line whose message contains the text. A line `// ^` just below gives the column when the column matters: the `^` stands under it. Each error of the check needs an annotation, and each annotation needs its error: an extra error fails the file, as a missing one does. Form of `clang -verify` and of the UI tests of `rustc`.
 - **`fault` names a known fault of the compiler.** On a test procedure, `@(test, fault = "why")`: the test must fail; the runner prints the reason and counts it as passed; when the test passes, the runner fails until the attribute goes. On an annotation, `fault` and `missing` describe the output of today exactly ("Error annotations" below). The reason names its entry in `ROADMAP.md`.
 - **A property of the code is checked on the IR, with patterns.** Where a property matters (no XMM register under `--no-simd`, a bounds check that release removes), the file states patterns over the IR of one procedure, in the order of the output, with a negative form, as FileCheck does. `formula test --write-ir` writes the current output into the expectations, for a change that the author reviews. Machine bytes are no stable fact: no test compares them.
-- **The migration is one mechanical step.** A command of `formulatool` rewrites `// run:`, `// host:` and most `// trap:` lines, and is removed in the commit that runs it. Each `// error:` line moves to the line of its error: the command places it where the check of today gives that error, and a person places the rest.
+- **The migration was one mechanical step.** `formulatool migrate_tests` rewrote 430 files (2026-12-09 and 2026-12-10): 1,434 `run` lines into `expect_value`, 44 `trap` lines into `expect_trap`, 154 `error` lines into annotations at the place that the check gave, 43 `host` lines into `#+build linux`, 9 `fault` lines into marks; it deleted 64 `code` lines. A person placed what it named, and a script compared each old file with its new form: the same values, messages, places and columns. The command went with the directive parser.
 
 ## The form of a test file
 
@@ -71,8 +71,9 @@ M :: map[int]int // expected-error: formula has no map type, missing: why // exp
 - **The runner reads the comments from the tokens of the lexer**: a string that holds `// expected-error:` states nothing.
 - **The column**: the `k`-th caret line below a line gives the column of its `k`-th annotation; `^~~~` also gives the span, the bytes that the underline of the error covers. `, column: N` gives a column that a caret cannot reach: the `//` takes two bytes, so a caret stands at column 3 or more. A column counts bytes from 1, as the errors of the compiler do, so a tab is one column.
 - **A note**: `// expected-note: label: text` on a comment-only line right after the line of its error, its caret lines, or another expected note, belongs to the first annotation of that line. The label is `help`, `note` or `expected`, the labels of [../features/diagnostics.md](../features/diagnostics.md); the runner reads the notes of an error as its indented `label: text` lines. A named note must match a note of that error, with the same label and a text that holds it; a note that no annotation names is free. Messages name code between backticks.
-- **Refused forms fail the file before its check**: an annotation on a line of its own (it can match no error), a comment that starts with `expected-` and is not `expected-error:` or `expected-note:`, a caret line or a note that follows no annotated line, a caret line after a note, a caret line and `, column:` on one annotation, `fault` and `missing` on one annotation, a line offset with no sign, an unknown label, an annotation, a note or a reason with no text.
-- **An error in another file needs its annotation in that file**: the runner reads the annotations of each file that an error names.
+- **Refused forms fail the file before its check**: an annotation on a line of its own (it can match no error), a comment that starts with `expected-` and is not `expected-error:` or `expected-note:`, a caret line or a note that follows no annotated line, a caret line after a note, a comment that starts like a directive of the old form (`run:`, `trap:`, `error:`, `code:`, `host:`, `fault:`), which would check nothing in silence, a caret line and `, column:` on one annotation, `fault` and `missing` on one annotation, a line offset with no sign, an unknown label, an annotation, a note or a reason with no text.
+- **An error in another file needs its annotation in that file**: the runner reads the annotations of each file that an error names (`tests/imports/mixed/b.fm` for `tests/error_import_name.fm`). A check that fails with no annotation anywhere prints its whole output.
+- **An error with no place** matches an annotation of any line that states no column; an annotation with a column states a place (`tests/error_import_missing.fm`).
 - **Each annotation describes the output of today exactly**, so a regression in a file with a known fault shows:
   - a plain annotation: an error that must exist, and exists today;
   - `, fault: why`: an error that exists today and must go (a second error, a wrong message, a wrong place);
@@ -99,6 +100,15 @@ procedure :: proc(...) {
 ### `#+build`
 
 - **The runner reads the tags of the file of the test against the system that runs it.** A file whose tags exclude the system tests nothing there and counts as passed, as a file of a module that its tags exclude.
+
+## Rules of a test file
+
+- **A file that states no test fails.** With no `@(test)` procedure, no annotation and no IR pattern, a file checks nothing; until 2026-12-09 the runner passed such a file, and eight files of `tests/` had a `main` that nothing ran.
+- **`FORMULA_TEST_BIN`** names, in the environment of a test program, the compiler that runs the tests. A test of the compiler itself (`fmt_test`, `avx512_test`, `lpf_provider_test`, `debug_info_test`, `test_runner_forms`, `context_without_allocator`) runs that compiler, not a build of another tree.
+- **The place of an error is a fact that the test checks.** A test that points at the wrong token checks a wrong behaviour: before its annotation changes, the place must be the construct that the test is about.
+- **Machine bytes are no stable fact** (decision of the owner, 2026-12-09). The old files held byte lists in `// code: name:` and `// release code:` lines, which the runner never compared: each of the 14 files named bytes that the compiler no longer gave. A property of the code is a pattern over the IR.
+- **A negative test checks each error.** Until 2026-12-09 the old `// error:` passed on the first error of any kind, and 50 of the 80 negative tests no longer produced their error. A test that the compiler fails for a reason of the compiler is a fault, which its marks keep visible, not a stale text to accept.
+- **A known fault stays in `tests/`.** A test that does not run is forgotten; a file with `fault` and `missing` marks runs each time and says when its fault is gone.
 
 ## Subtleties
 
@@ -128,7 +138,7 @@ A mutation of each rule below passes every test file in debug and in release (re
 - **Keep the directives and check their syntax.** The runner would still paste text into a harness, the line numbers would still move, and the two systems would stay.
 - **Error expectations in a separate file** (`.stderr` of the UI tests of `rustc`). The expectation then sits away from the line that it describes, and a blessed file accepts an error that nobody read.
 - **Compare machine bytes.** Each change of the selector or of the allocator breaks them without a fault.
-- **A trap handler that each test writes.** One file could then test one trap only, and a missing call of the handler looks like a pass ([test_files.md](test_files.md), "Subtleties").
+- **A trap handler that each test writes.** One file could then test one trap only, and a missing call of the handler looks like a pass.
 - **The loop of the tests as generated text.** The harness of `formula build --test` held its loop, its filter and its handler as text in the driver; a fault there showed as an error in a file that nobody reads. The loop is `testing.run_tests` now.
 - **Patterns as typed notes on the procedure** (`@(Ir_Pattern{...})`). The compiler would check them, but the runner would read compile-time values of notes, and `--write-ir` would rewrite expressions. A comment block is data that the runner checks: an unknown form fails the file.
 - **A fault that excuses the errors of its line, or of its whole file, as the old `// fault:` line did.** A regression in such a file hid.
@@ -139,5 +149,5 @@ A mutation of each rule below passes every test file in debug and in release (re
 ## Steps
 
 1. `testing.expect_trap` and the child process of the harness, through `std:os`, on Linux and Windows. Done; the runs of today are on Linux, and the Windows path of `std:os` has not run a trap test yet.
-2. The error annotations (with the column, the span and the notes), `fault` on `@(test)` and on annotations, and the patterns over the IR. Done.
-3. The migration of `tests/`, then the removal of the directive parser from `src/driver/test_runner.fm`. This file replaces [test_files.md](test_files.md) as the description of the test files. The command and a sample of 78 files are done.
+2. The error annotations (with the column, the span and the notes), `fault` on `@(test)`, `fault` and `missing` on annotations, and the patterns over the IR. Done.
+3. The migration of `tests/`, then the removal of the directive parser from `src/driver/test_runner.fm` and of the migration command. Done on 2026-12-10.

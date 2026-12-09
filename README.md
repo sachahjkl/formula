@@ -90,7 +90,7 @@ Self-contained x86-64 archives bundle the standalone compiler binary, the comple
 ```sh
 formula version                           # print compiler version
 formula check path/to/file.fm             # parse and typecheck
-formula test tests                        # run all // run: and @(test) checks
+formula test tests                        # run the @(test) procedures, error annotations and IR patterns
 formula run examples/hello/hello.fm       # compile and execute
 formula build examples/hello/build.fm     # run a Formula build program
 formula --release build app/build.fm      # enable the release optimizer

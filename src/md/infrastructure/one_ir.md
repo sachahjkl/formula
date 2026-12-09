@@ -295,7 +295,7 @@ Each cause above is closed, and so are the causes that the measure could not see
 
 The round found these faults, each with a test:
 
-- The instructions of a kernel gave no instruction in any path. A process can run only `x86_clflush` of them (`tests/intrinsics_kernel.fm`, `flushed`); the check of the others waits for patterns on the output of `formula ir` ([test_files.md](test_files.md)).
+- The instructions of a kernel gave no instruction in any path. A process can run only `x86_clflush` of them (`tests/intrinsics_kernel.fm`, `flushed`); the check of the others waits for patterns on the output of `formula ir` ([tests_as_code.md](tests_as_code.md)).
 - `cast(F4)ints` between two vectors of 16 bytes kept the bits of the lanes in the IR (`tests/vectors.fm`, `converted_lanes`).
 - `simd_extract_msbs` of an 8-byte vector gave other bits in the AST backend (`tests/vectors_in_memory.fm`, `lane_bits`).
 - A shift by `1 << 64 | 3` shifted by 3 (`tests/shift_wide_count.fm`); an enumerated array over a 16-byte enumeration checked the low word of the index only (`tests/wide_enumeration.fm`).
