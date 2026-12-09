@@ -34,7 +34,7 @@ error: procedure `make_temp_bin_path` takes the AST backend at src/driver/build.
 error: 387 of 2423 procedures take the AST backend
 ```
 
-- **The refusal place comes from `#caller_location`.** `lower_reject`, `lower_fail` and `lower_refuse` (`ir/lower.fm`) and `ssa_refuse` (`codegen/ssa_emit.fm`) take it as a default parameter, so each of the refusal points names itself with no table of causes to keep.
+- **The refusal place comes from `#caller_location`.** `lower_reject`, `lower_fail` and `lower_refuse` (`ir/lower.fm`) and `ssa_refuse` (`codegen/ssa_emit.fm`) take it as a default parameter, so each of the refusal points names itself with no table of causes to keep. The place is for the report only: each refusal sets `Lower_Failure.refused`, and the path of a procedure and the count of `--no-fallback` read that flag. A compiler that gives no place to `#caller_location` (the seed `fm2` before its fix) then gives a poorer report, never an empty procedure taken for a success.
 - **The source line comes from `Lowerer.current_node`**, which `lower_stmt`, `lower_expr_scalar`, `lower_expr_into` and `lower_address` set at entry. Most refusals are in a catch-all `case:`, so the line of the compiler alone does not name the construct.
 - **The first refusal wins.** A later one is a consequence of it.
 - **The report runs on the main thread, in ascending symbol order**, so it is the same for each thread count.
