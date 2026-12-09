@@ -26,6 +26,9 @@ Status: **Decided on 2026-12-09 (the recommendation that the owner approved), im
 - **`simd_extract_msbs` and `bits`** of `bool` lanes test each lane against zero; of integer lanes, they take the top bit.
 - **`simd_shuffle`** takes constant lane indices into the two sources (the second from `lanes`).
 - **`simd_select`** takes each lane from the second argument where the mask lane is not zero, else from the third.
+- **`a < b` and the other comparison operators** give a `#simd[N]bool`: one byte for each lane, 1 where the lanes compare true. `==` and `!=` on sixteen byte lanes are native (`pcmpeqb`, then `and` or `and-not` with a broadcast of 1); the others are lane forms. A result of fewer than 16 bytes is an aggregate.
+- **`-v` and `~v`** are native: `~v` is an xor with all ones, `-v` is `0 - v` on integer lanes and an xor of the sign bit on float lanes, as the AST backend does with `pxor`.
+- **The counts of `simd_shl` and `simd_shr` keep their own lane type**, also in a vector narrower than 16 bytes (`#simd[4]u8`), which is an aggregate in memory.
 
 ## Calls
 
@@ -37,6 +40,7 @@ Status: **Decided on 2026-12-09 (the recommendation that the owner approved), im
 - **A vector constant** is an aggregate constant in read-only data: one `Vector_Load` at its `Global_Address`.
 - **`transmute` of a 16-byte aggregate to a vector** goes through a slot.
 - **`[N]T = scalar`** fills each element when `N` is at most 64 (`ARRAY_FILL_MOST_ELEMENTS`).
+- **An operator with no packed instruction** (an integer division, a multiply of 8- or 64-bit lanes and of 32-bit lanes without `--cpu x86-64-v3`, a shift, a saturating operator) is a lane form ([ir_expressions.md](ir_expressions.md), "Subtleties").
 
 ## Vectors with no IR type
 
@@ -48,8 +52,7 @@ A `#simd` type that is not 16 bytes, nor 32 bytes under `--cpu x86-64-v3` or 64 
 
 ## Refused for now
 
-- The operations on a vector with no IR type (above): its arithmetic, comparisons, conversions, lane index and builtins still refuse, each at its node. Its literal, copy, `transmute`, parameter and result lower.
-- An integer multiply of 8-bit lanes, and of 32-bit lanes without `--cpu x86-64-v3`; an integer division of lanes.
+- The conversions and the builtins of a vector with no IR type (above) still refuse, each at its node. Its literal, copy, `transmute`, parameter, result, lane index, operators and comparisons lower.
 
 ## The first measure (2026-12-09)
 

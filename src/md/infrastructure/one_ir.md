@@ -256,7 +256,7 @@ The base is 6173f30 (the commit before this round), built in release mode; the m
 - **`using`**: a field that `using` reaches through pointers follows each pointer that the checker records (`Field_Info.deref_first`), then adds its offset (`lower_field_address`); an identifier that a `using` local or parameter brings into scope is that field of the local.
 - **Unions**: `u.(T)` and `m.?` trap unless the union holds the variant, then read the payload at offset 0; the forms with `ok` write `(T, bool)` and `&u.(T)` with `ok` writes `(^T, bool)`. The tag to test is on the node (`node_symbols`), or the tag of the asserted type; a union with no tag holds its variant when it is `#no_nil`, else when its pointer is not nil. `u == nil` tests the tag (the pointer for a union with no tag). A value of a variant becomes a union with no tag as its payload alone.
 - **A `bit_set` of 16 bytes** is two words in memory, bits 0 to 63 then 64 to 127 (`lower_wide_set`): its literal, `~`, the set operators, `op=`, `in`, the comparisons, `card`, `.first` and `.last` work on the two words. **A `bit_field` of 16 bytes** reads and writes a field in its word, and joins the two parts of a field that crosses the words.
-- **`transmute` to a type in memory** copies the bytes of a value of the same size; `{}` is the zero value of any type; a constant string as a `cstring` is the address of its bytes in read-only data, which end with a NUL. Two `cstring` values still refuse: they compare their bytes, not their pointers.
+- **`transmute` to a type in memory** copies the bytes of a value of the same size; `{}` is the zero value of any type; a constant string as a `cstring` is the address of its bytes in read-only data, which end with a NUL. Two `cstring` values compare their bytes, not their pointers ([ir_expressions.md](ir_expressions.md)).
 - **The literal of an anonymous procedure** keeps one symbol when the checker sees it twice (the arguments of a polymorphic call, a `#run`): the second symbol had no caller, and the last check of the body gave the nodes the locals of the other one.
 
 ### Step 2, conventions, the startup and `--no-simd`
@@ -276,6 +276,18 @@ The round found two faults of the IR path, each with a test:
 - A Win64 procedure kept its floats in xmm6 to xmm15 across a call to a SysV procedure (`tests/call_clobbers_follow_the_callee.fm`).
 
 The tests had 1,006 procedures on the AST backend in each mode before this round, 118 of them at its sites; after it, 898, and none at its sites. Eight entries now refuse a global initializer instead. The compiler has 47 of 2,524 procedures on the AST backend, against 51. Under `--no-simd`, 4 test files fail instead of 55 (debug) and 52 (release), each from a procedure that still takes the AST backend.
+
+### Step 2, expressions
+
+The expressions that took the AST backend for want of a form (the equality of aggregates, the order of strings, element-wise operators, `#soa` values, slice literals, the intrinsics with several results) are in [ir_expressions.md](ir_expressions.md).
+
+After this round, the tests have 30 procedures on the AST backend in each mode, against 146 with the rounds above; the count adds the report of each test file, so a library procedure counts once for each file that uses it. The compiler has 1 of 2,671, against 3. The causes that remain:
+
+- **A 128-bit shift by a `u128` count** (`u128(1) << u128(bit)` in `format_bit_set_body` of `std:format`): 14 of the 30, one for each file that formats a `bit_set`.
+- **A selector that compile-time execution left with a compile-time symbol** (`node_sym_is_ct`), whose value is a pointer, which `lower_ct_value_scalar` does not take: 4, only in files that also run the procedure with `#run`.
+- **The builtins and conversions of a vector with no IR type** ([ir_vectors.md](ir_vectors.md)): `simd_shuffle`, `simd_shl`, `simd_shr`, `simd_clamp`, `simd_saturating_add`, `select`, a lane conversion: 10.
+- **An enumeration member of a `u128` type** as a value, and **a return list that spreads the results of a call** after another value (`return nil, failed_pair(...)`): 1 each.
+- **In the compiler, a constant of a conversion from another module** (`CONTEXT_ASSERT_PROC_OFF :: i32(checker.CONTEXT_OFFSET_ASSERT)`), which has no IR type at its use.
 
 ## The call tree
 
