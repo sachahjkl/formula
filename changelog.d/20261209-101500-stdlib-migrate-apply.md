@@ -1,0 +1,3 @@
+type: Changed
+
+**Migrate standard library to `compiler.HAS_SIMD`, `Fixed_Array`, `Small_String`, `bit_field`, and `switch` jump tables.** Applied `formulatool migrate` across `library/` (73 findings migrated: 49 -> 0 unguarded `#simd` sites, SSE2 `#simd[16]u8` fast paths re-enabled in `std:strings` behind `#if compiler.HAS_SIMD` with zero-C `fm2` SWAR fallback, `Fixed_Array`/`Small_String` in `sevenz`/`testing`/`md5`/`sha1`/`format`/`websocket`, `bit_field` headers in `zstd`/`qoi`, and dense `switch` dispatch in `zstd`/`deflate`/`zip`/`tls`/`lang/parser`/`glob`). `formulatool migrate --apply` now also inserts missing `#import "base:compiler"` and `#import "std:collections"` automatically.
