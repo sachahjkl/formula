@@ -155,6 +155,8 @@ lower_convert :: proc(lower: ^Lowerer, value: Value_Id, from_type: checker.Type_
 
 lower_load :: proc(lower: ^Lowerer, addr: Value_Id, kind: Ir_Type, disp: i64 = 0) -> Value_Id #no_bounds_check {
 	if lower.failed do return NO_VALUE
+	// An aggregate has no IR type: a caller that reads one as a value has a missing case.
+	if kind == .Void do return lower_fail(lower)
 	op := Ir_Op.Vector_Load if ir_type_is_vector(kind) else Ir_Op.Load
 	v := lower_emit(lower, op, kind)
 	lower.function.operand_a[v] = u32(addr)
@@ -235,6 +237,68 @@ lower_rel_slice_store :: proc(lower: ^Lowerer, slot_addr: Value_Id, ptr_val: Val
 	lower_store(lower, slot_addr, trunc_len, i64(base_size))
 }
 
+// `x == nil` and `x != nil` for an aggregate, as the AST backend defines them: a slice is nil when its length is 0,
+// an `any` when its data and its type are both 0, a closure when its procedure is 0.
+lower_nil_compare :: proc(lower: ^Lowerer, left: u32, right: u32, equal: bool) -> (result: Value_Id, handled: bool) #no_bounds_check {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	value_node := left
+	if f.ast.nodes[left].kind == .Expr_Nil || f.node_types[left] == checker.TYPE_NIL {
+		value_node = right
+	} else if !(f.ast.nodes[right].kind == .Expr_Nil || f.node_types[right] == checker.TYPE_NIL) {
+		return NO_VALUE, false
+	}
+	type_id := f.node_types[value_node]
+	if type_id == checker.TYPE_INVALID do return NO_VALUE, false
+	kind := p.types[checker.type_unwrap_distinct(p, type_id)].kind
+	if kind != .Slice && kind != .Any && kind != .Closure do return NO_VALUE, false
+	address := lower_value_address(lower, value_node, type_id)
+	if lower.failed do return NO_VALUE, true
+	tested := NO_VALUE
+	switch kind {
+	case .Slice:
+		tested = lower_load(lower, address, .Integer_64, 8)
+	case .Any:
+		tested = lower_binary(lower, .Bit_Or, .Integer_64, lower_load(lower, address, .Integer_64, 0), lower_load(lower, address, .Integer_64, 8))
+	case:
+		tested = lower_load(lower, address, .Integer_64, 0)
+	}
+	zero := ir_constant_new(lower.function, .Integer_64, 0)
+	return lower_binary(lower, .Equal if equal else .Not_Equal, .Unsigned_8, tested, zero), true
+}
+
+// The address of an aggregate value: the place of a variable, else a slot that holds the value.
+lower_value_address :: proc(lower: ^Lowerer, node: u32, type_id: checker.Type_Id) -> Value_Id #no_bounds_check {
+	p := lower.program
+	kind := p.files[lower.file_index].ast.nodes[node].kind
+	if kind == .Expr_Ident || kind == .Expr_Selector || kind == .Expr_Index || kind == .Expr_Deref || kind == .Expr_Call || kind == .Expr_Compound {
+		return lower_address(lower, node)
+	}
+	info := &p.types[checker.type_unwrap_distinct(p, type_id)]
+	slot := ir_value_new(lower.function, .Slot, .Integer_64, NO_BLOCK)
+	lower.function.operand_a[slot] = info.size
+	lower.function.operand_b[slot] = info.align if info.align > 0 else 8
+	lower_expr_into(lower, node, slot, type_id)
+	return slot
+}
+
+// Lowers an expression whose value nobody reads, for its effects: a call, a bounds check, a trap.
+// An aggregate goes into a slot of its own, as a load of an aggregate has no IR type.
+lower_expr_discard :: proc(lower: ^Lowerer, node: u32) {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	type_id := f.node_types[node]
+	if type_id == checker.TYPE_INVALID || type_is_scalar(p, type_id) || f.ast.nodes[node].kind == .Expr_Call {
+		_ = lower_expr_scalar(lower, node)
+		return
+	}
+	info := &p.types[checker.type_unwrap_distinct(p, type_id)]
+	slot := ir_value_new(lower.function, .Slot, .Integer_64, NO_BLOCK)
+	lower.function.operand_a[slot] = info.size
+	lower.function.operand_b[slot] = info.align if info.align > 0 else 8
+	lower_expr_into(lower, node, slot, type_id)
+}
+
 // Lowers an lvalue expression to its memory address (Ir_Type.Integer_64).
 lower_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 	if lower.failed || node == parser.NO_NODE do return lower_fail(lower)
@@ -243,6 +307,16 @@ lower_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 	f := &p.files[lower.file_index]
 	n := f.ast.nodes[node]
 	switch n.kind {
+	case .Expr_Call, .Expr_Compound:
+		// An aggregate that no variable holds (`ir_op_info(op).flags`) lives in a slot of its own.
+		type_id := f.node_types[node]
+		if type_id == checker.TYPE_INVALID || type_is_register_value(p, type_id) do return lower_fail(lower)
+		info := &p.types[checker.type_unwrap_distinct(p, type_id)]
+		slot := ir_value_new(lower.function, .Slot, .Integer_64, NO_BLOCK)
+		lower.function.operand_a[slot] = info.size
+		lower.function.operand_b[slot] = info.align if info.align > 0 else 8
+		lower_expr_into(lower, node, slot, type_id)
+		return slot
 	case .Expr_Ident:
 		sym := f.node_symbols[node]
 		if sym >= checker.LOCAL_SYMBOL_BASE {
@@ -1817,6 +1891,14 @@ lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id, target_t
 		return
 	}
 
+	if n.kind == .Expr_Directive {
+		name := checker.node_tok_text(p, lower.file_index, n.token)
+		if name == "#location" || name == "#caller_location" {
+			lower_source_place_into(lower, node, dst_addr, target_type)
+			return
+		}
+	}
+
 	// Fallback: lvalue aggregate copy (e.g. `flipped := permutation`, `b := bodies[i]`).
 	if n.kind == .Expr_Ident || n.kind == .Expr_Selector || n.kind == .Expr_Index || n.kind == .Expr_Deref || n.kind == .Expr_Context || (n.kind == .Expr_Type_Assert && (n.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0) {
 		src_addr := lower_address(lower, node)
@@ -2488,6 +2570,55 @@ lower_call_argument :: proc(lower: ^Lowerer, node: u32, parameter_type: checker.
 	return slot
 }
 
+// The `Source_Place` of call `call_node` in a slot, for a `#caller_location` parameter that the call leaves out.
+lower_caller_location :: proc(lower: ^Lowerer, call_node: u32, place_type: checker.Type_Id) -> Value_Id #no_bounds_check {
+	p := lower.program
+	info := &p.types[checker.type_unwrap_distinct(p, place_type)]
+	slot := ir_value_new(lower.function, .Slot, .Integer_64, NO_BLOCK)
+	lower.function.operand_a[slot] = info.size
+	lower.function.operand_b[slot] = info.align if info.align > 0 else 8
+	lower_source_place_into(lower, call_node, slot, place_type)
+	return slot
+}
+
+// Writes the `Source_Place` of `node` at `dst_addr`: the file, the line and the column of its token, and the name of
+// the procedure that holds it. `#location()` gives its own place; a `#caller_location` default, the place of the call.
+lower_source_place_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id, place_type: checker.Type_Id) #no_bounds_check {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	info := &p.types[checker.type_unwrap_distinct(p, place_type)]
+	if info.size < SOURCE_PLACE_BYTES {
+		lower_reject(lower)
+		return
+	}
+	if info.size != SOURCE_PLACE_BYTES {
+		zero := lower_emit(lower, .Zero, .Void)
+		lower.function.operand_a[zero] = u32(dst_addr)
+		lower.function.operand_c[zero] = info.size
+	}
+	token := f.ast.nodes[node].token
+	offset := f.ast.tokens[token].start if token < u32(len(f.ast.tokens)) else 0
+	location := checker.file_location_of(p, lower.file_index, offset)
+	lower_store_string(lower, dst_addr, 0, f.path)
+	lower_store(lower, dst_addr, ir_constant_new(lower.function, .Signed_32, i64(location.line)), 16)
+	lower_store(lower, dst_addr, ir_constant_new(lower.function, .Signed_32, i64(location.column)), 20)
+	lower_store_string(lower, dst_addr, 24, p.symbols[lower.symbol_id].name)
+}
+
+// Writes `text` as a `string` (pointer, then length) at `address + offset`.
+lower_store_string :: proc(lower: ^Lowerer, address: Value_Id, offset: i64, text: string) {
+	pointer := ir_constant_new(lower.function, .Integer_64, 0)
+	if len(text) > 0 {
+		pointer = ir_value_new(lower.function, .Rodata_Address, .Integer_64, NO_BLOCK)
+		lower.function.operand_a[pointer] = ir_string_add(lower.function, text)
+	}
+	lower_store(lower, address, pointer, offset)
+	lower_store(lower, address, ir_constant_new(lower.function, .Integer_64, i64(len(text))), offset + 8)
+}
+
+// The layout of `Source_Place`: file (pointer, length), line, column (`i32`), procedure (pointer, length).
+SOURCE_PLACE_BYTES :: u32(40)
+
 lower_direct_call_into :: proc(lower: ^Lowerer, node: u32, callee_sym: u32, dst_addr: Value_Id) -> Value_Id #no_bounds_check {
 	p := lower.program
 	f := &p.files[lower.file_index]
@@ -2511,7 +2642,7 @@ lower_direct_call_into :: proc(lower: ^Lowerer, node: u32, callee_sym: u32, dst_
 	if arg_count > LOWER_MAX_CALL_ARGS do return lower_fail(lower)
 	for i in u32(0) ..< arg_count {
 		pf := &p.fields[cpt.first_field + i]
-		if pf.is_variadic || pf.is_c_vararg || pf.is_caller_location do return lower_fail(lower)
+		if pf.is_variadic || pf.is_c_vararg do return lower_fail(lower)
 		if !type_is_supported(p, pf.type_id) do return lower_fail(lower)
 	}
 
@@ -2551,6 +2682,11 @@ lower_direct_call_into :: proc(lower: ^Lowerer, node: u32, callee_sym: u32, dst_
 	for i in u32(0) ..< arg_count {
 		if given[i] do continue
 		pf := &p.fields[cpt.first_field + i]
+		if pf.is_caller_location {
+			arg_vals[i] = lower_caller_location(lower, node, pf.type_id)
+			if lower.failed do return NO_VALUE
+			continue
+		}
 		if !pf.has_default || pf.default_node == parser.NO_NODE do return lower_fail(lower)
 		saved_file := lower.file_index
 		lower.file_index = pf.default_file
@@ -3758,6 +3894,9 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 				lo_cmp := lower_binary(lower, lo_op, .Unsigned_8, a_lo, b_lo, 0)
 				both := lower_binary(lower, .Bit_And, .Unsigned_8, hi_eq, lo_cmp)
 				return lower_binary(lower, .Bit_Or, .Unsigned_8, hi_strict, both)
+			}
+			if tk == .Equal_Equal || tk == .Bang_Equal {
+				if compared, handled := lower_nil_compare(lower, n.a, n.b, tk == .Equal_Equal); handled do return compared
 			}
 			if !type_is_scalar(p, ltid) || !type_is_scalar(p, rtid) do return lower_fail(lower)
 			if type_is_vector_ir(p, ltid) || type_is_vector_ir(p, rtid) do return lower_fail(lower)
