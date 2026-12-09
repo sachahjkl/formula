@@ -18,6 +18,7 @@ Measured on the merge of the fallback branches (`fb-merge`, 2026-12-09):
 - The writers name x86 relocations and machine types: `elf_obj.fm` (22), `coff_obj.fm` (6), `state.fm` (6), `pe.fm` and `encoder.fm`.
 - `base:target` knows `arm64`, and the loader accepts `#+build arm64`. The driver sets `target_arch = "amd64"` in 3 places.
 - `library/`, `src/` and `examples/` call no `x86_*` intrinsic; 5 test files call them. The kernel of modus calls them often; nobody has counted them yet.
+- The loader reads the two tags at the end of a file name in any order (`file_name_matches_target`). `file_name_is_test` knows only `_test` and `_test_<os>`. `#+build` has no `&&`, so `library/devenv/lpf/transport/shm_other.fm`, with `#+build !linux && !windows`, never built, and the module failed on Modus with an unknown type (fixed on 2026-12-09).
 
 ## Decisions
 
@@ -46,7 +47,8 @@ Measured on the merge of the fallback branches (`fb-merge`, 2026-12-09):
 
 - **Two sets of intrinsics.** The portable ones (the cycle counter, pause, fence, the atomics) exist on each machine. Only their x86 encoding has fixed registers, and those go into `Machine.fixed_operands`. They need no guard. The `x86_*` intrinsics (`cpuid`, `rep_movsb`, `div`, the control, debug and model-specific registers, port I/O, `lidt`, `ltr` and the others) and the `#asm` procedures (x86 syntax) need an amd64 scope.
 - **The checker proves the scope from the syntax alone.** These places prove it:
-  - a file with the suffix `_amd64.fm` or the tag `#+build amd64`;
+  - a file whose name has the architecture tag `amd64` (`_amd64.fm`, `_linux_amd64.fm`, `_modus_amd64.fm`);
+  - a file whose `#+build` line has a term `amd64`, not negated, in each of its clauses;
   - the true branch of `#if target.ARCH == .amd64`, alone or as a term of `&&`;
   - the else branch of `#if target.ARCH != .amd64`.
 
@@ -54,6 +56,15 @@ Measured on the merge of the fallback branches (`fb-merge`, 2026-12-09):
 - Reason: each amd64 build checks the rule at the call.
 - Refused: **letting the arm64 build find the call**, where the intrinsic does not exist. Nobody builds for arm64, so the fault shows late.
 - **The prefix stays `x86_`.** It names the family (i386 has `cpuid` too), which is a concept other than the architecture `amd64`.
+
+### File names and build tags
+
+- **The loader reads up to two tags at the end of a file name, and both must hold** (`file_name_matches_target`). `_linux_amd64.fm` builds only for Linux on amd64, and `_modus_amd64.fm` only for the kernel of modus on amd64. The first part that is not a known tag ends the scan.
+- **The order is the system, then the architecture, with at most one of each**, as in Go and Odin. Any other pair is a loader error that names the file. Today `_amd64_linux.fm` builds, and `_linux_windows.fm` or `_amd64_arm64.fm` never builds, with no message.
+- **A name joins its tags with AND only.** An OR goes in `#+build`, where a comma is OR and a space is AND: `#+build linux amd64, windows amd64`. When the code fits each system, `_amd64.fm` alone is enough.
+- **`_other` and `_unix` are names, not tags.** Such a file carries its own `#+build` line, as `library/os/other.fm` does (`#+build !linux !windows`).
+- **A test file takes the same tags**: `file_name_is_test` accepts `_test`, `_test_<os>`, `_test_<arch>` and `_test_<os>_<arch>`.
+- **An unknown term in `#+build` is a loader error.** Today the loader reads it as a tag that never holds, so its clause is always false and the file silently never builds.
 
 ### The arm64 stub
 
@@ -116,7 +127,7 @@ base:compiler                                                       workspaces, 
 Each step is one commit, with the tests of both modes and the fixed points. Steps 3 to 5 change no byte of the x86-64 output: the same `stage3`, the same fixed points, the same test binaries. Compile time stays within the noise of [speed_budget.md](speed_budget.md).
 
 1. This file, its line in the index, and the roadmap entries.
-2. The scope rule of `x86_*` intrinsics and `#asm`, with `tests/error_x86_scope.fm`. Guard the 5 test files; count and guard the calls of modus. Changelog: Changed.
+2. The scope rule of `x86_*` intrinsics and `#asm`, with `tests/error_x86_scope.fm`. Guard the 5 test files; count and guard the calls of modus. The rules of file names: the order of the tags, the tags of test files, and the error on an unknown `#+build` term. Changelog: Changed.
 3. `Machine` in `src/backend/`, the path of `formula:backend`, with the amd64 data. The lowering emits the generic operations, and the amd64 legalization takes the lane forms and the native-form tests out of it; the vectorizer, the checker and the allocator ask the table. No read of `cpu_x86_64_*` and no SSE2 test stays outside the table and the amd64 backend. This step changes the IR of the lowering but no byte of the amd64 output.
 4. The modules: the shared allocator and stack slots in `src/backend/`; the selection of `ssa_emit.fm`, `x64_opcodes.fm` and the emit helpers of `state.fm` in `src/backend/amd64/`; the encoder and `asm.fm` in `std:arch/amd64`. Decide in this step, from the import graph, where the rest of `src/codegen` goes (`parallel.fm`, RTTI, workspace images).
 5. The writers: neutral patch kinds, and `std:binary/*` replaces `elf_obj.fm`, `pe.fm`, `coff_obj.fm` and `modus.fm` (the roadmap entry "One writer for each output format").
