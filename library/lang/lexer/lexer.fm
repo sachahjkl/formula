@@ -136,6 +136,9 @@ Token_List :: struct {
 	tokens:            []Token,
 	count:             int,
 	has_typeid_or_run: bool,
+	// The index plus one of the first literal token with a problem (`literal_problem`), 0 for none. The lexer finds it
+	// as it reads the bytes, so a string with no `\\` costs nothing more; the parser reports it.
+	first_literal_problem: u32,
 }
 
 // Source position computed on demand from a byte offset.
@@ -520,10 +523,14 @@ parse_u128_literal :: proc(text: string) -> (lo: u64, hi: u64, overflow: bool, o
 	return acc_lo, acc_hi, ovf, true
 }
 
-// Parses a decimal floating-point literal token (with optional `_`, `.`, and `e`/`E` exponent) into exact IEEE-754 `f64`.
+// Parses a float literal token into an `f64`. A decimal literal (with optional `_`, `.`, and `e`/`E` exponent) gives the
+// nearest double; a `0h` literal gives the bits of an f32 (8 hex digits) or of an f64 (16).
 parse_float_literal :: proc(text: string) -> (value: f64, ok: bool) {
 	bytes := transmute([]u8)text
 	if len(bytes) == 0 do return f64(0), false
+	if len(bytes) > 2 && bytes[0] == '0' && (bytes[1] == 'h' || bytes[1] == 'H') {
+		return parse_float_bits(bytes[2:])
+	}
 	buf: [1024]u8
 	out_len := 0
 	for ch in bytes {
@@ -536,7 +543,163 @@ parse_float_literal :: proc(text: string) -> (value: f64, ok: bool) {
 	return strconv.parse_f64(transmute(string)(buf[:out_len]))
 }
 
-// Unescapes a quoted string literal token (including surrounding `"` or `` ` ``) using `allocator`.
+// The value of the digits of a `0h` literal: 16 hex digits are the bits of an f64, 8 the bits of an f32, which widen
+// to an f64 with integers, so each host gives the same bits and a NaN keeps its payload.
+@(private)
+parse_float_bits :: proc(digits: []u8) -> (value: f64, ok: bool) {
+	bits := u64(0)
+	count := 0
+	for digit in digits {
+		if digit == '_' do continue
+		if !is_hex_digit(digit) || count == 16 do return 0, false
+		bits = (bits << 4) | hex_digit_value(digit)
+		count += 1
+	}
+	if count == 8 do bits = f32_bits_to_f64_bits(bits)
+	else if count != 16 do return 0, false
+	return (^f64)(&bits)^, true
+}
+
+// Widens the bits of an f32 to the bits of the f64 of the same value.
+@(private)
+f32_bits_to_f64_bits :: proc(single: u64) -> u64 {
+	sign := (single >> 31) << 63
+	exponent := (single >> 23) & 0xFF
+	mantissa := single & 0x7FFFFF
+	if exponent == 0xFF do return sign | (u64(0x7FF) << 52) | (mantissa << 29)
+	if exponent == 0 {
+		if mantissa == 0 do return sign
+		// A subnormal f32 is a normal f64: move its first bit to the place of the hidden bit.
+		widened := u64(1023 - 126)
+		for (mantissa & 0x800000) == 0 {
+			mantissa <<= 1
+			widened -= 1
+		}
+		return sign | (widened << 52) | ((mantissa & 0x7FFFFF) << 29)
+	}
+	return sign | ((exponent + 1023 - 127) << 52) | (mantissa << 29)
+}
+
+// Why a literal token has no value. The checker reports it at the literal, so the later stages that read the value
+// of a literal trust it.
+Literal_Problem :: enum u8 {
+	None,
+	Unknown_Escape,       // `\q`: not an escape of the language
+	Octal_Escape,         // `\1` or `\012`: the language has no octal escape
+	Short_Escape,         // `\x` needs 2 hex digits, `\u` 4, `\U` 8
+	Code_Point_Too_Large, // `\U00110000`: past the last code point of Unicode
+	Not_One_Character,    // a rune literal with no character or with several
+	Float_Bits,           // a `0h` literal with a count of digits other than 8 or 16
+}
+
+// The diagnostic of a literal problem.
+literal_problem_message :: proc(problem: Literal_Problem) -> string {
+	if problem == .Unknown_Escape do return "this escape does not exist: the escapes are \\n \\r \\t \\b \\f \\v \\a \\e \\0 \\\\ \\' \\\" \\x \\u \\U"
+	if problem == .Octal_Escape do return "the language has no octal escape: write a byte as \\x and two hex digits"
+	if problem == .Short_Escape do return "this escape misses hex digits: \\x takes 2, \\u 4, \\U 8"
+	if problem == .Code_Point_Too_Large do return "this code point is past U+10FFFF, the last code point of Unicode"
+	if problem == .Not_One_Character do return "a rune literal holds one character; a string uses double quotes"
+	if problem == .Float_Bits do return "a 0h literal gives the bits of a float: 8 hex digits for an f32, 16 for an f64"
+	return ""
+}
+
+// Why the literal token `raw_token` has no value, or `.None`. It allocates nothing, so the checker calls it on each
+// literal.
+literal_problem :: proc(raw_token: string) -> Literal_Problem {
+	bytes := transmute([]u8)raw_token
+	if len(bytes) == 0 do return .None
+	if bytes[0] == '\'' {
+		_, problem := decode_character(bytes)
+		return problem
+	}
+	if bytes[0] == '"' {
+		end := len(bytes) - 1
+		index := 1
+		for index < end {
+			if bytes[index] != '\\' {
+				index += 1
+				continue
+			}
+			_, _, next, problem := decode_escape(bytes, index + 1, end)
+			if problem != .None do return problem
+			index = next
+		}
+		return .None
+	}
+	if len(bytes) > 2 && bytes[0] == '0' && (bytes[1] == 'h' || bytes[1] == 'H') {
+		if _, ok := parse_float_bits(bytes[2:]); !ok do return .Float_Bits
+	}
+	return .None
+}
+
+// Decodes the escape whose letter is at `bytes[index]`, just after its `\`, before `end`. `\x` gives one byte
+// (`is_byte`); each other escape gives a code point. `next` is the index after the escape.
+decode_escape :: proc(bytes: []u8, index: int, end: int) -> (value: u64, is_byte: bool, next: int, problem: Literal_Problem) {
+	if index >= end do return 0, false, index, .Unknown_Escape
+	escape := bytes[index]
+	next = index + 1
+	if escape == 'n' do return '\n', false, next, .None
+	if escape == 'r' do return '\r', false, next, .None
+	if escape == 't' do return '\t', false, next, .None
+	if escape == 'b' do return 0x08, false, next, .None
+	if escape == 'f' do return 0x0C, false, next, .None
+	if escape == 'v' do return 0x0B, false, next, .None
+	if escape == 'a' do return 0x07, false, next, .None
+	if escape == 'e' do return 0x1B, false, next, .None
+	if escape == '\\' do return '\\', false, next, .None
+	if escape == '\'' do return '\'', false, next, .None
+	if escape == '"' do return '"', false, next, .None
+	if escape == '0' {
+		// C reads `\012` as one octal escape; reading it as NUL then `12` would change the meaning in silence.
+		if next < end && is_digit(bytes[next]) do return 0, false, next, .Octal_Escape
+		return 0, false, next, .None
+	}
+	if escape == 'x' || escape == 'u' || escape == 'U' {
+		digit_count := 2
+		if escape == 'u' do digit_count = 4
+		if escape == 'U' do digit_count = 8
+		if next + digit_count > end do return 0, false, next, .Short_Escape
+		for offset in 0 ..< digit_count {
+			digit := bytes[next + offset]
+			if !is_hex_digit(digit) do return 0, false, next, .Short_Escape
+			value = (value << 4) | hex_digit_value(digit)
+		}
+		next += digit_count
+		if escape == 'x' do return value, true, next, .None
+		if value > 0x10FFFF do return 0, false, next, .Code_Point_Too_Large
+		return value, false, next, .None
+	}
+	if is_digit(escape) do return 0, false, next, .Octal_Escape
+	return 0, false, next, .Unknown_Escape
+}
+
+// Writes `code_point` in UTF-8 at the start of `output`, and returns the count of bytes.
+@(private)
+encode_utf8 :: proc(output: []u8, code_point: u64) -> int {
+	if code_point <= 0x7F {
+		output[0] = u8(code_point)
+		return 1
+	}
+	if code_point <= 0x7FF {
+		output[0] = u8(0xC0 | (code_point >> 6))
+		output[1] = u8(0x80 | (code_point & 0x3F))
+		return 2
+	}
+	if code_point <= 0xFFFF {
+		output[0] = u8(0xE0 | (code_point >> 12))
+		output[1] = u8(0x80 | ((code_point >> 6) & 0x3F))
+		output[2] = u8(0x80 | (code_point & 0x3F))
+		return 3
+	}
+	output[0] = u8(0xF0 | (code_point >> 18))
+	output[1] = u8(0x80 | ((code_point >> 12) & 0x3F))
+	output[2] = u8(0x80 | ((code_point >> 6) & 0x3F))
+	output[3] = u8(0x80 | (code_point & 0x3F))
+	return 4
+}
+
+// Unescapes a quoted string literal token (including surrounding `"` or `` ` ``) using `allocator`. A token with an
+// escape that does not exist gives `ok = false` (`literal_problem` says why).
 unescape_string :: proc(raw_token: string, allocator: Allocator = context.allocator) -> (value: string, ok: bool) {
 	bytes := transmute([]u8)raw_token
 	if len(bytes) < 2 do return "", false
@@ -563,86 +726,15 @@ unescape_string :: proc(raw_token: string, allocator: Allocator = context.alloca
 			written += 1
 			continue
 		}
-		if index >= end do return "", false
-		esc := bytes[index]
-		index += 1
-		if esc == 'n' {
-			output[written] = '\n'
+		// An escape takes at least as many bytes of the token as it writes, so `output` has room.
+		escaped, is_byte, next, problem := decode_escape(bytes, index, end)
+		if problem != .None do return "", false
+		index = next
+		if is_byte {
+			output[written] = u8(escaped)
 			written += 1
-		} else if esc == 'r' {
-			output[written] = '\r'
-			written += 1
-		} else if esc == 't' {
-			output[written] = '\t'
-			written += 1
-		} else if esc == 'b' {
-			output[written] = 0x08
-			written += 1
-		} else if esc == 'f' {
-			output[written] = 0x0C
-			written += 1
-		} else if esc == 'v' {
-			output[written] = 0x0B
-			written += 1
-		} else if esc == 'a' {
-			output[written] = 0x07
-			written += 1
-		} else if esc == 'e' {
-			output[written] = 0x1B
-			written += 1
-		} else if esc == '\\' {
-			output[written] = '\\'
-			written += 1
-		} else if esc == '"' {
-			output[written] = '"'
-			written += 1
-		} else if esc == '\'' {
-			output[written] = '\''
-			written += 1
-		} else if esc == '0' {
-			output[written] = 0
-			written += 1
-		} else if esc == 'x' {
-			if index + 2 > end || !is_hex_digit(bytes[index]) || !is_hex_digit(bytes[index + 1]) {
-				return "", false
-			}
-			byte_val := (hex_digit_value(bytes[index]) << 4) | hex_digit_value(bytes[index + 1])
-			output[written] = u8(byte_val)
-			written += 1
-			index += 2
-		} else if esc == 'u' || esc == 'U' {
-			hex_len := 4 if esc == 'u' else 8
-			if index + hex_len > end do return "", false
-			cp := u64(0)
-			for hi in 0 ..< hex_len {
-				if !is_hex_digit(bytes[index + hi]) do return "", false
-				cp = (cp << 4) | hex_digit_value(bytes[index + hi])
-			}
-			index += hex_len
-			if cp <= 0x7F {
-				output[written] = u8(cp)
-				written += 1
-			} else if cp <= 0x7FF {
-				output[written] = u8(0xC0 | (cp >> 6))
-				output[written + 1] = u8(0x80 | (cp & 0x3F))
-				written += 2
-			} else if cp <= 0xFFFF {
-				output[written] = u8(0xE0 | (cp >> 12))
-				output[written + 1] = u8(0x80 | ((cp >> 6) & 0x3F))
-				output[written + 2] = u8(0x80 | (cp & 0x3F))
-				written += 3
-			} else if cp <= 0x10FFFF {
-				output[written] = u8(0xF0 | (cp >> 18))
-				output[written + 1] = u8(0x80 | ((cp >> 12) & 0x3F))
-				output[written + 2] = u8(0x80 | ((cp >> 6) & 0x3F))
-				output[written + 3] = u8(0x80 | (cp & 0x3F))
-				written += 4
-			} else {
-				return "", false
-			}
 		} else {
-			output[written] = esc
-			written += 1
+			written += encode_utf8(output[written:], escaped)
 		}
 	}
 	if written == 0 {
@@ -659,58 +751,38 @@ unescape_string :: proc(raw_token: string, allocator: Allocator = context.alloca
 	return transmute(string)result_bytes, true
 }
 
-// Unescapes a single-quoted character literal token into its byte/code-point value.
+// Unescapes a single-quoted character literal token into its byte/code-point value. A token that does not hold one
+// character or one escape gives `ok = false` (`literal_problem` says why).
 unescape_character :: proc(raw_token: string) -> (value: u64, ok: bool) {
-	bytes := transmute([]u8)raw_token
-	if len(bytes) < 3 || bytes[0] != '\'' || bytes[len(bytes) - 1] != '\'' do return 0, false
-	if bytes[1] != '\\' {
-		inner := bytes[1 : len(bytes) - 1]
-		if len(inner) == 1 do return u64(inner[0]), true
-		if len(inner) == 2 && (inner[0] & 0xE0) == 0xC0 {
-			return (u64(inner[0] & 0x1F) << 6) | u64(inner[1] & 0x3F), true
-		}
-		if len(inner) == 3 && (inner[0] & 0xF0) == 0xE0 {
-			return (u64(inner[0] & 0x0F) << 12) | (u64(inner[1] & 0x3F) << 6) | u64(inner[2] & 0x3F), true
-		}
-		if len(inner) == 4 && (inner[0] & 0xF8) == 0xF0 {
-			return (u64(inner[0] & 0x07) << 18) | (u64(inner[1] & 0x3F) << 12) | (u64(inner[2] & 0x3F) << 6) | u64(inner[3] & 0x3F), true
-		}
-		return 0, false
+	character, problem := decode_character(transmute([]u8)raw_token)
+	return character, problem == .None
+}
+
+// The value of a rune literal token: exactly one escape, or one character of UTF-8.
+@(private)
+decode_character :: proc(bytes: []u8) -> (value: u64, problem: Literal_Problem) {
+	if len(bytes) < 3 || bytes[0] != '\'' || bytes[len(bytes) - 1] != '\'' do return 0, .Not_One_Character
+	end := len(bytes) - 1
+	if bytes[1] == '\\' {
+		escaped, _, next, escape_problem := decode_escape(bytes, 2, end)
+		if escape_problem != .None do return 0, escape_problem
+		if next != end do return 0, .Not_One_Character
+		return escaped, .None
 	}
-	if len(bytes) < 4 do return 0, false
-	esc := bytes[2]
-	if esc == 'n' do return '\n', true
-	if esc == 'r' do return '\r', true
-	if esc == 't' do return '\t', true
-	if esc == 'b' do return 0x08, true
-	if esc == 'f' do return 0x0C, true
-	if esc == 'v' do return 0x0B, true
-	if esc == 'a' do return 0x07, true
-	if esc == 'e' do return 0x1B, true
-	if esc == '\\' do return '\\', true
-	if esc == '\'' do return '\'', true
-	if esc == '"' do return '"', true
-	if esc == '0' do return 0, true
-	if esc == 'x' && len(bytes) == 6 && is_hex_digit(bytes[3]) && is_hex_digit(bytes[4]) {
-		return (hex_digit_value(bytes[3]) << 4) | hex_digit_value(bytes[4]), true
+	lead := bytes[1]
+	length := 1
+	if (lead & 0xE0) == 0xC0 {
+		length = 2
+	} else if (lead & 0xF0) == 0xE0 {
+		length = 3
+	} else if (lead & 0xF8) == 0xF0 {
+		length = 4
 	}
-	if esc == 'u' && len(bytes) == 8 {
-		cp := u64(0)
-		for hi in 0 ..< 4 {
-			if !is_hex_digit(bytes[3 + hi]) do return 0, false
-			cp = (cp << 4) | hex_digit_value(bytes[3 + hi])
-		}
-		return cp, true
-	}
-	if esc == 'U' && len(bytes) == 12 {
-		cp := u64(0)
-		for hi in 0 ..< 8 {
-			if !is_hex_digit(bytes[3 + hi]) do return 0, false
-			cp = (cp << 4) | hex_digit_value(bytes[3 + hi])
-		}
-		return cp, true
-	}
-	return u64(esc), true
+	if 1 + length != end do return 0, .Not_One_Character
+	if length == 1 do return u64(lead), .None
+	if length == 2 do return (u64(lead & 0x1F) << 6) | u64(bytes[2] & 0x3F), .None
+	if length == 3 do return (u64(lead & 0x0F) << 12) | (u64(bytes[2] & 0x3F) << 6) | u64(bytes[3] & 0x3F), .None
+	return (u64(lead & 0x07) << 18) | (u64(bytes[2] & 0x3F) << 12) | (u64(bytes[3] & 0x3F) << 6) | u64(bytes[4] & 0x3F), .None
 }
 
 // Tokenizes an entire Formula source text into an allocator-backed `Token_List`.
@@ -736,6 +808,7 @@ tokenize_range :: proc(source: string, range_start: int, range_end: int, allocat
 	tokens := ([^]Token)(raw_data(raw_bytes))[:capacity]
 	count := 0
 	has_typeid_or_run := false
+	first_literal_problem := u32(0)
 
 	cursor := range_start
 	for cursor < total {
@@ -809,7 +882,9 @@ tokenize_range :: proc(source: string, range_start: int, range_end: int, allocat
 		case '0' ..= '9':
 			cursor += 1
 			is_float := false
-			if ch == '0' && cursor < total && (bytes[cursor] == 'x' || bytes[cursor] == 'X' || bytes[cursor] == 'b' || bytes[cursor] == 'B' || bytes[cursor] == 'o' || bytes[cursor] == 'O') {
+			if ch == '0' && cursor < total && (bytes[cursor] == 'x' || bytes[cursor] == 'X' || bytes[cursor] == 'b' || bytes[cursor] == 'B' || bytes[cursor] == 'o' || bytes[cursor] == 'O' || bytes[cursor] == 'h' || bytes[cursor] == 'H') {
+				// `0h` gives the bits of a float; the other prefixes give an integer.
+				is_float = bytes[cursor] == 'h' || bytes[cursor] == 'H'
 				cursor += 1
 				for cursor < total && (is_hex_digit(bytes[cursor]) || bytes[cursor] == '_') {
 					cursor += 1
@@ -837,6 +912,7 @@ tokenize_range :: proc(source: string, range_start: int, range_end: int, allocat
 				}
 			}
 			lit_kind := Token_Kind.Float if is_float else Token_Kind.Integer
+			if is_float && first_literal_problem == 0 && literal_problem(source[start:cursor]) != .None do first_literal_problem = u32(count) + 1
 			tokens[count] = Token{kind = lit_kind, start = u32(start), length = u32(cursor - start)}
 			count += 1
 			continue
@@ -931,6 +1007,7 @@ tokenize_range :: proc(source: string, range_start: int, range_end: int, allocat
 
 		case '"':
 			cursor += 1
+			escaped := false
 			for cursor < total {
 				for cursor + 8 <= total {
 					word := intrinsics.unaligned_load((^u64)(&bytes[cursor]))
@@ -945,6 +1022,7 @@ tokenize_range :: proc(source: string, range_start: int, range_end: int, allocat
 				if cursor >= total do break
 				if bytes[cursor] == '"' do break
 				if bytes[cursor] == '\\' && cursor + 1 < total {
+					escaped = true
 					cursor += 2
 				} else {
 					cursor += 1
@@ -952,6 +1030,7 @@ tokenize_range :: proc(source: string, range_start: int, range_end: int, allocat
 			}
 			if cursor >= total do return Token_List{}, false
 			cursor += 1
+			if escaped && first_literal_problem == 0 && literal_problem(source[start:cursor]) != .None do first_literal_problem = u32(count) + 1
 			tokens[count] = Token{kind = .String_Literal, start = u32(start), length = u32(cursor - start)}
 			count += 1
 			continue
@@ -988,6 +1067,7 @@ tokenize_range :: proc(source: string, range_start: int, range_end: int, allocat
 			}
 			if cursor >= total do return Token_List{}, false
 			cursor += 1
+			if first_literal_problem == 0 && literal_problem(source[start:cursor]) != .None do first_literal_problem = u32(count) + 1
 			tokens[count] = Token{kind = .Character_Literal, start = u32(start), length = u32(cursor - start)}
 			count += 1
 			continue
@@ -1244,7 +1324,7 @@ tokenize_range :: proc(source: string, range_start: int, range_end: int, allocat
 		}
 	}
 	succeeded = true
-	return Token_List{tokens = result_tokens, count = count, has_typeid_or_run = has_typeid_or_run}, true
+	return Token_List{tokens = result_tokens, count = count, has_typeid_or_run = has_typeid_or_run, first_literal_problem = first_literal_problem}, true
 }
 
 @(private = "file")
