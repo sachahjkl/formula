@@ -14,8 +14,10 @@
 #import "std:memory"
 #import "std:os"
 #import "std:threads"
+#import "std:strings"
 #import "std:lang/parser"
 #import "../checker"
+#import "../ir"
 
 PARALLEL_MAX_STMT_SCAN        :: 4096
 PARALLEL_WORKER_FIXED_HEADROOM :: 2 * 1024 * 1024
@@ -43,6 +45,7 @@ Proc_Emit_Task :: struct {
 	rodata_op_count: u32,
 	used_ssa:        bool,
 	fallback_serial: bool,
+	fallback:        ir.Lower_Failure,
 }
 
 Codegen_Worker_State :: struct {
@@ -325,6 +328,7 @@ codegen_worker_run :: proc(w: ^Codegen_Worker_State) {
 		task.first_rodata_op = first_ro
 		task.rodata_op_count = wcg.rodata_op_count - first_ro
 		task.used_ssa = wcg.ssa_proc_count > ssa_before
+		task.fallback = wcg.fallback
 	}
 }
 
@@ -368,6 +372,107 @@ replay_rodata_op :: proc(cg: ^Codegen, op: Rodata_Op) -> u32 {
 // Emits every reachable Formula procedure and foreign stub in canonical ascending symbol-ID order.
 // When `program.thread_count >= 2` and enough procedures are eligible, runs parallel per-procedure
 // compilation across compact per-worker arenas and merges deterministically into `cg`.
+// Emits each reachable procedure on the calling thread, in ascending symbol order.
+emit_procedures_serial :: proc(
+	cg: ^Codegen,
+	reachable: []bool,
+	foreign_stub_kind: Foreign_Stub_Kind,
+	proc_syms_out: []u32,
+	proc_count_out: ^int,
+	foreign_syms_out: []u32,
+	foreign_count_out: ^int,
+	include_foreign_in_proc_syms: bool,
+) -> bool {
+	program := cg.program
+	for sid := u32(1); sid < program.symbol_count; sid += 1 {
+		s := &program.symbols[sid]
+		if !include_foreign_in_proc_syms {
+			if !reachable[sid] || s.alias_target != 0 do continue
+		}
+		if s.kind == .Proc && s.checked && reachable[sid] && s.alias_target == 0 {
+			align_proc_entry(&cg.code)
+			emit_procedure(cg, sid)
+			procedure_fallback_report(cg, sid, cg.fallback)
+			if proc_count_out != nil && len(proc_syms_out) > proc_count_out^ {
+				proc_syms_out[proc_count_out^] = sid
+				proc_count_out^ += 1
+			}
+		} else if s.kind == .Proc && s.is_foreign && (include_foreign_in_proc_syms || (reachable[sid] && s.alias_target == 0)) {
+			emit_foreign_stub(cg, s, foreign_stub_kind)
+			if include_foreign_in_proc_syms && proc_count_out != nil && len(proc_syms_out) > proc_count_out^ {
+				proc_syms_out[proc_count_out^] = sid
+				proc_count_out^ += 1
+			}
+			if reachable[sid] && foreign_count_out != nil && len(foreign_syms_out) > foreign_count_out^ {
+				foreign_syms_out[foreign_count_out^] = sid
+				foreign_count_out^ += 1
+			}
+		}
+	}
+	return procedure_fallback_accepted(cg)
+}
+
+// Counts a procedure that took the AST backend. With `--no-fallback`, names it, the source construct
+// that the lowering refused, and the line of the compiler that refused it.
+procedure_fallback_report :: proc(cg: ^Codegen, sym_id: u32, failure: ir.Lower_Failure) {
+	if failure.place.line == 0 do return
+	cg.fallback_count += 1
+	if !cg.program.no_fallback do return
+	p := cg.program
+	sym := &p.symbols[sym_id]
+	builder := strings.builder_make(256, memory.arena_allocator(cg.arena))
+	_, _ = strings.builder_write_string(&builder, "error: procedure `")
+	_, _ = strings.builder_write_string(&builder, sym.name)
+	_, _ = strings.builder_write_string(&builder, "` takes the AST backend")
+	if failure.node != parser.NO_NODE {
+		file := &p.files[failure.file_index]
+		offset := file.ast.tokens[file.ast.nodes[failure.node].token].start
+		location := checker.file_location_of(p, failure.file_index, offset)
+		_, _ = strings.builder_write_string(&builder, " at ")
+		_, _ = strings.builder_write_string(&builder, file.path)
+		_, _ = strings.builder_write_string(&builder, ":")
+		_, _ = strings.builder_write_i64(&builder, i64(location.line))
+		_, _ = strings.builder_write_string(&builder, ":")
+		_, _ = strings.builder_write_i64(&builder, i64(location.column))
+		// The source from the node to the end of its line names the construct; the parser has no names for node kinds.
+		excerpt_start := int(offset) - int(location.column - 1)
+		for excerpt_start < int(offset) && (file.ast.source[excerpt_start] == '\t' || file.ast.source[excerpt_start] == ' ') {
+			excerpt_start += 1
+		}
+		excerpt_end := excerpt_start
+		for excerpt_end < len(file.ast.source) && excerpt_end - excerpt_start < 80 && file.ast.source[excerpt_end] != '\n' {
+			excerpt_end += 1
+		}
+		_, _ = strings.builder_write_string(&builder, " `")
+		_, _ = strings.builder_write_string(&builder, file.ast.source[excerpt_start:excerpt_end])
+		_, _ = strings.builder_write_string(&builder, "`")
+	} else {
+		_, _ = strings.builder_write_string(&builder, " in ")
+		_, _ = strings.builder_write_string(&builder, p.files[sym.file_index].path)
+	}
+	_, _ = strings.builder_write_string(&builder, ", refused at ")
+	_, _ = strings.builder_write_string(&builder, failure.place.file)
+	_, _ = strings.builder_write_string(&builder, ":")
+	_, _ = strings.builder_write_i64(&builder, i64(failure.place.line))
+	_, _ = strings.builder_write_string(&builder, "\n")
+	_ = os.write_standard_error(strings.to_string(&builder))
+}
+
+// With `--no-fallback`, a procedure on the AST backend fails the build.
+procedure_fallback_accepted :: proc(cg: ^Codegen) -> bool {
+	result := cg.fallback_count == 0 || !cg.program.no_fallback
+	if !result {
+		builder := strings.builder_make(128, memory.arena_allocator(cg.arena))
+		_, _ = strings.builder_write_string(&builder, "error: ")
+		_, _ = strings.builder_write_u64(&builder, u64(cg.fallback_count))
+		_, _ = strings.builder_write_string(&builder, " of ")
+		_, _ = strings.builder_write_u64(&builder, u64(cg.ssa_proc_count + cg.ast_proc_count))
+		_, _ = strings.builder_write_string(&builder, " procedures take the AST backend\n")
+		_ = os.write_standard_error(strings.to_string(&builder))
+	}
+	return result
+}
+
 emit_all_procedures :: proc(
 	cg: ^Codegen,
 	reachable: []bool,
@@ -386,31 +491,7 @@ emit_all_procedures :: proc(
 
 	// Fast single-threaded path: zero worker allocation or thread-spawn overhead.
 	if max_workers < 2 {
-		for sid := u32(1); sid < program.symbol_count; sid += 1 {
-			s := &program.symbols[sid]
-			if !include_foreign_in_proc_syms {
-				if !reachable[sid] || s.alias_target != 0 do continue
-			}
-			if s.kind == .Proc && s.checked && reachable[sid] && s.alias_target == 0 {
-				align_proc_entry(&cg.code)
-				emit_procedure(cg, sid)
-				if proc_count_out != nil && len(proc_syms_out) > proc_count_out^ {
-					proc_syms_out[proc_count_out^] = sid
-					proc_count_out^ += 1
-				}
-			} else if s.kind == .Proc && s.is_foreign && (include_foreign_in_proc_syms || (reachable[sid] && s.alias_target == 0)) {
-				emit_foreign_stub(cg, s, foreign_stub_kind)
-				if include_foreign_in_proc_syms && proc_count_out != nil && len(proc_syms_out) > proc_count_out^ {
-					proc_syms_out[proc_count_out^] = sid
-					proc_count_out^ += 1
-				}
-				if reachable[sid] && foreign_count_out != nil && len(foreign_syms_out) > foreign_count_out^ {
-					foreign_syms_out[foreign_count_out^] = sid
-					foreign_count_out^ += 1
-				}
-			}
-		}
-		return true
+		return emit_procedures_serial(cg, reachable, foreign_stub_kind, proc_syms_out, proc_count_out, foreign_syms_out, foreign_count_out, include_foreign_in_proc_syms)
 	}
 
 	// Collect all parallelizable procedures (excluding `is_entry_main` and inline `#asm`, which emit serially during merge).
@@ -425,31 +506,7 @@ emit_all_procedures :: proc(
 
 	// Below threshold, run single-threaded to avoid thread creation overhead on tiny programs.
 	if parallel_count < 8 {
-		for sid := u32(1); sid < program.symbol_count; sid += 1 {
-			s := &program.symbols[sid]
-			if !include_foreign_in_proc_syms {
-				if !reachable[sid] || s.alias_target != 0 do continue
-			}
-			if s.kind == .Proc && s.checked && reachable[sid] && s.alias_target == 0 {
-				align_proc_entry(&cg.code)
-				emit_procedure(cg, sid)
-				if proc_count_out != nil && len(proc_syms_out) > proc_count_out^ {
-					proc_syms_out[proc_count_out^] = sid
-					proc_count_out^ += 1
-				}
-			} else if s.kind == .Proc && s.is_foreign && (include_foreign_in_proc_syms || (reachable[sid] && s.alias_target == 0)) {
-				emit_foreign_stub(cg, s, foreign_stub_kind)
-				if include_foreign_in_proc_syms && proc_count_out != nil && len(proc_syms_out) > proc_count_out^ {
-					proc_syms_out[proc_count_out^] = sid
-					proc_count_out^ += 1
-				}
-				if reachable[sid] && foreign_count_out != nil && len(foreign_syms_out) > foreign_count_out^ {
-					foreign_syms_out[foreign_count_out^] = sid
-					foreign_count_out^ += 1
-				}
-			}
-		}
-		return true
+		return emit_procedures_serial(cg, reachable, foreign_stub_kind, proc_syms_out, proc_count_out, foreign_syms_out, foreign_count_out, include_foreign_in_proc_syms)
 	}
 
 	task_raw, tok1 := memory.arena_allocate_bytes(cg.arena, parallel_count * size_of(Proc_Emit_Task), align_of(Proc_Emit_Task))
@@ -532,31 +589,7 @@ emit_all_procedures :: proc(
 
 	if !worker0_ok {
 		// Fall back cleanly to serial execution if OS memory allocation failed.
-		for sid := u32(1); sid < program.symbol_count; sid += 1 {
-			s := &program.symbols[sid]
-			if !include_foreign_in_proc_syms {
-				if !reachable[sid] || s.alias_target != 0 do continue
-			}
-			if s.kind == .Proc && s.checked && reachable[sid] && s.alias_target == 0 {
-				align_proc_entry(&cg.code)
-				emit_procedure(cg, sid)
-				if proc_count_out != nil && len(proc_syms_out) > proc_count_out^ {
-					proc_syms_out[proc_count_out^] = sid
-					proc_count_out^ += 1
-				}
-			} else if s.kind == .Proc && s.is_foreign && (include_foreign_in_proc_syms || (reachable[sid] && s.alias_target == 0)) {
-				emit_foreign_stub(cg, s, foreign_stub_kind)
-				if include_foreign_in_proc_syms && proc_count_out != nil && len(proc_syms_out) > proc_count_out^ {
-					proc_syms_out[proc_count_out^] = sid
-					proc_count_out^ += 1
-				}
-				if reachable[sid] && foreign_count_out != nil && len(foreign_syms_out) > foreign_count_out^ {
-					foreign_syms_out[foreign_count_out^] = sid
-					foreign_count_out^ += 1
-				}
-			}
-		}
-		return true
+		return emit_procedures_serial(cg, reachable, foreign_stub_kind, proc_syms_out, proc_count_out, foreign_syms_out, foreign_count_out, include_foreign_in_proc_syms)
 	}
 
 	// Launch `active_workers - 1` worker threads (each initializes its own arena in parallel)
@@ -604,6 +637,7 @@ emit_all_procedures :: proc(
 			if mapped < 0 || tasks[mapped].fallback_serial {
 				align_proc_entry(&cg.code)
 				emit_procedure(cg, sid)
+				procedure_fallback_report(cg, sid, cg.fallback)
 			} else {
 				task := &tasks[mapped]
 				wcg := workers[task.worker_index].worker_cg
@@ -643,6 +677,7 @@ emit_all_procedures :: proc(
 					cg.ssa_proc_count += 1
 				} else {
 					cg.ast_proc_count += 1
+					procedure_fallback_report(cg, sid, task.fallback)
 				}
 			}
 			if proc_count_out != nil && len(proc_syms_out) > proc_count_out^ {
@@ -661,5 +696,5 @@ emit_all_procedures :: proc(
 			}
 		}
 	}
-	return true
+	return procedure_fallback_accepted(cg)
 }
