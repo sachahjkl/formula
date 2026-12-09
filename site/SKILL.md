@@ -51,7 +51,7 @@ Subcommands:
 | `formula check <root>` | Parse and typecheck a `.fm` file or module directory without emitting output. |
 | `formula run <file> [proc] [args...]` | Compile and execute `proc` (`main` by default). |
 | `formula build <root> [-o <path>] [--target ...]` | Compile an executable or Modus `.module`, or run a `build.fm` build program with top-level `#run`. |
-| `formula test <file\|dir>` | Run one `.fm` test file or every `.fm` test file in a directory (`// run:`, `// trap:`, `// code:`, `// error:`). |
+| `formula test [--write-ir] <file\|dir>` | Run one `.fm` test file or every `.fm` test file in a directory: `@(test)` procedures, `// expected-error:` annotations, `// ir:` patterns (`--write-ir` writes the current IR into them), and the old directives of files not migrated yet. |
 | `formula docs [--private] <target>` | Emit JSON API documentation for a module directory or `base:` package. |
 | `formula tokens <file>` | Emit lexer token spans and syntax classes as JSON. |
 | `formula code <root>` | Print generated x86-64 machine code per procedure in hexadecimal. |
@@ -182,6 +182,7 @@ main :: proc() -> int {
 - `#load("path")` embeds file bytes at compile time.
 - `#assert(cond)` checks a compile-time invariant.
 - `#config(NAME, default)` reads `--define NAME=value`.
+- `#location()` is its own `Source_Place`; `#location(name)` or `#location(module.name)` is the place of a declaration (its file, the line and column of its name, the name of a procedure).
 
 ### Typed Compile-Time Notes (`@(...)`) and `base:compiler` Introspection
 
@@ -342,10 +343,15 @@ Formula builds executables, objects, and OS modules through Formula programs run
 - **Memory**: no hidden GC or implicit heap allocations. Use stack buffers, slices, `Allocator = context.allocator`, or explicit arenas (`std:memory` `Growing_Arena` and fixed `Arena`).
 - **Bounds checks**: array and slice indexing traps on out-of-bounds access unless wrapped in `#no_bounds_check`.
 - **Naming**: use complete English words in Formula procedures, parameters, fields, and locals (`descriptor`, `buffer`, `timestamp`, `memory`) instead of terse abbreviations (`fd`, `buf`, `ts`, `mem`); keep foreign ABI names only in platform binding modules.
-- **Compiler test files (`formula test`)**:
-  - `// run: proc_name(1, 2) == 3` (checked in both debug and `--release`)
-  - `// code: proc_name` (the procedure must exist; no machine code is compared)
-  - `// error: <line>:<col>: <message>`
+- **Compiler test files (`formula test`)**, tests as code:
+  - `@(test) test_add :: proc(t: ^testing.T) { testing.expect_value(t, add(1, 2), 3) }` (`#import "std:testing"`; each mode runs it)
+  - `testing.expect_trap(t, proc() { _ = divide(0) }, "division by zero", testing.place_below(#location(divide), 1))`: the body runs in a child process and must call the handler of the context with that message from the first line of the body of `divide`
+  - `x := nope // expected-error: this name is not declared` on the line of the error, with a line `// ^` (or `// ^~~~` for the span) below it for the column, or `, column: N`; then `// expected-note: help: did you mean \`count\`?` lines for the notes that the error must have; each error needs its annotation and each annotation its error
+  - `@(test, fault = "why")`: a known fault of a test, which must still fail; in a negative test `, fault: why` marks an error of today that must go and `, missing: why` an error that must exist and is missing today: the errors must be the plain and `fault` annotations exactly, and once they are the plain and `missing` ones the runner says to remove the marks
+  - `, line: +1` names the line below the annotation, for an error at the end of the file
+  - `// ir release: = Trap "division by zero"` above a procedure (`ir`, `ir debug`, `ir release`, with ` not` for a negative pattern, `{{.*}}` for any text); `formula test --write-ir` writes the current IR into the patterns
+  - `#+build linux` keeps a file to Linux
+  - Files not migrated yet keep the old directives (`// run: f() == 3`, `// trap:`, `// error:`, `// fault:`, `// host: linux`)
 
 ## Reference Index
 

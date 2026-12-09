@@ -1,6 +1,6 @@
 # The test files
 
-Status: **Implemented.** The runner is `formula test` (`src/driver/test_runner.fm`). Decided to go: [tests_as_code.md](tests_as_code.md) replaces these directives with tests that are code, after the deletion of the AST backend.
+Status: **Implemented, being replaced.** The runner is `formula test` (`src/driver/test_runner.fm`). A file with a directive below runs here; a file with none is a test as code ([tests_as_code.md](tests_as_code.md)). The migration of the rest of `tests/` removes these directives and this file.
 
 ## Purpose
 
