@@ -8,6 +8,8 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Next
 
+- **A leak report in debug builds**: `memory.Tracking_Allocator` wraps an allocator and records each live allocation with the place of its call; a debug build wraps the allocator of the context with it and, at the exit of `main`, prints each allocation that the program did not free and each free of a pointer that it never gave. The design must first choose the allocator to wrap, as the default `context.allocator` is nil today.
+
 ## Later
 
 - **The native chain on Modus**: run the Formula compiler directly as a native Modus module built by the `chibicc` bootstrap chain; the Modus image it builds equals the image built on Linux ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)).
