@@ -85,7 +85,7 @@ flowchart TD
     PASSES -->|"optimised Ir_Function"| SEL
     IR -->|"Ir_Function<br/>(debug: no pass)"| SEL
 
-    SEL["x64 selection<br/>+ linear scan<br/>(debug: first free register<br/>release: weights, hints, splits)"]
+    SEL["x64 selection<br/>+ linear scan<br/>(one allocator in both modes)"]
     SEL -->|"Byte_Buffer<br/>(bytes + relocations)"| OBJ
 
     IR -->|"Ir_Function"| WASM["WASM selection<br/>(stackifier)"]
@@ -252,7 +252,7 @@ emit_all_procedures (codegen/parallel.fm)            workers, merge in symbol or
 └─ emit_procedure ─▶ procedure_compile_ir            ★ seam 1: a procedure to machine code
    ├─ ir.lower_procedure ─▶ (Ir_Function, Lower_Failure)
    ├─ [release] ir.optimize_release
-   ├─ ir.x64_allocate                                debug: first free register (step 3)
+   ├─ ir.x64_allocate                                the same allocator in both modes
    └─ ssa_emit_*: prologue, blocks, calls, traps, epilogue for each ABI
    refused ─▶ the AST backend (today); an internal error (from step 2)
 
@@ -275,7 +275,7 @@ compile_to_wasm ─▶ wasm_compile_function             (step 6)
 
 - **The lowering is the only reader of the typed AST after the checker.** A pass, a selector or the interpreter that reads an AST node kind is a fault.
 - **No fallback.** If the lowering or the selection cannot handle a procedure, the compile fails with an internal error that names the procedure and the construct. A silent second path is what this design removes.
-- **Debug is the release pipeline with no pass.** The two modes differ only in the passes and in the quality of the linear scan, as [compiler_architecture.md](compiler_architecture.md), "The two modes", says.
+- **Debug is the release pipeline with no pass.** The two modes differ only in the passes, as [compiler_architecture.md](compiler_architecture.md), "The two modes", says. A simpler allocator for debug is a choice for a measure: the debug code of step 3 runs twice as fast as the code of the AST backend because it has the allocator of release.
 - **`--no-simd` is a flag of the passes and of the selection.** It forbids vector instructions. It does not choose a backend.
 - **Each calling convention goes through the IR**: SysV, Win64, the stack ABI, the indirect return, the entry procedure and the Modus exports ([../features/calling_conventions.md](../features/calling_conventions.md)). `Abi_Descriptor` stays the one source of truth.
 - **`#run` interprets the IR.** The interpreter keeps the properties of [../features/metaprogramming.md](../features/metaprogramming.md), "The interpreter": its own arena, virtual addresses (memory at `1 << 32`, rodata at `2 << 32`, data at `3 << 32`, procedure `i` at `(4 << 32) + 16 i`), bounded steps and depth, and the procedures of `base:compiler`. Only the reader of the program changes.
@@ -286,7 +286,7 @@ compile_to_wasm ─▶ wasm_compile_function             (step 6)
 ## Subtleties
 
 - **`#run` needs the IR during the typecheck.** The checker asks the lowering for a procedure before the end of the typecheck. A procedure can be lowered only after its body and the bodies that it calls are checked. A cycle (a `#run` that calls the procedure that contains it) is a diagnostic of the checker, as today.
-- **Polymorphic instances lower on the calling thread** ([compiler_architecture.md](compiler_architecture.md), "The job system"). The interpreter keeps this rule.
+- **A polymorphic instance is a symbol with its own tree**, so it lowers on any worker as any procedure ([compiler_architecture.md](compiler_architecture.md), "The job system"). The interpreter can lower it on demand by the same rule.
 - **Determinism.** The lowering of a procedure depends only on its symbol and the `Program`. A lowering on demand for `#run` and a lowering for the code give the same `Ir_Function`. A test compares the two.
 - **The bootstrap chain.** `stage1` from `bootstrap/seed/` compiles `src/` in debug mode. After this change, that build goes through the IR. The fixed points `stage2 == stage3` and `stage3_release == stage4_release` must hold at each step of the plan.
 - **The speed of debug.** The AST backend writes code in one walk. Lowering then selection is two walks. The debug floor stays 300,000 lines per second, with the goal of 1,000,000 ([speed_budget.md](speed_budget.md)). The measure decides before the AST backend is removed (step 3).
