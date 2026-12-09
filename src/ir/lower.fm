@@ -146,8 +146,9 @@ Lowerer :: struct {
 	defer_count:     u32,
 	expand_frames:   [LOWER_MAX_EXPAND]Lower_Expand_Frame,
 	expand_depth:    u32,
-	// True while a `#secure` assignment lowers: its memory writes become volatile.
-	secure_assignment: bool,
+	// True while an assignment whose memory writes become volatile lowers: `#secure`, or a target through a
+	// `^volatile T` (`lower_volatile_assignment`).
+	volatile_writes: bool,
 	// The large locals in a slot of their own, each with the depth of the block that declared it: the end of that
 	// block marks each one with `Slot_End` (src/md/infrastructure/ir_stack_slots.md).
 	scoped_slots:      [LOWER_MAX_SCOPED_SLOTS]Lower_Scoped_Slot,
@@ -173,7 +174,8 @@ Lower_Scoped_Slot :: struct {
 ir_type_from_checker :: proc(program: ^checker.Program, type_id: checker.Type_Id) -> (result: Ir_Type, ok: bool) {
 	resolved := checker.type_unwrap_distinct(program, type_id)
 	info := &program.types[resolved]
-	if info.is_volatile || info.is_soa do return .Void, false
+	// A volatile pointer is a pointer; the accesses through it are volatile (`lower_place_is_volatile`).
+	if info.is_soa || (info.is_volatile && info.kind != .Pointer) do return .Void, false
 	switch info.kind {
 	case .Void:
 		return .Void, true
@@ -246,46 +248,17 @@ ir_type_from_checker :: proc(program: ^checker.Program, type_id: checker.Type_Id
 	}
 }
 
-type_is_supported_aggregate :: proc(program: ^checker.Program, type_id: checker.Type_Id) -> bool {
-	resolved := checker.type_unwrap_distinct(program, type_id)
-	info := &program.types[resolved]
-	if info.is_big_endian || info.is_volatile do return false
-	if info.is_soa {
-		return (info.kind == .Slice || info.kind == .Array) && info.size > 0
+// A type that is not a scalar is its bytes in memory: a slot, a parameter in memory or a return buffer. Each type
+// with a run-time layout has that form, so a refusal names the operation that is missing, not the type. The kinds
+// below exist only at compile time.
+type_is_in_memory :: proc(program: ^checker.Program, type_id: checker.Type_Id) -> bool {
+	if type_id == checker.TYPE_INVALID do return false
+	info := &program.types[checker.type_unwrap_distinct(program, type_id)]
+	#partial switch info.kind {
+	case .Invalid, .Void, .Code, .Scope, .Untyped_String:
+		return false
 	}
-	if info.kind == .Slice || info.kind == .Rel_Slice {
-		if info.element_type != checker.TYPE_INVALID && program.types[checker.type_unwrap_distinct(program, info.element_type)].kind == .Any {
-			return false
-		}
-		return true
-	}
-	if info.kind == .String || info.kind == .Closure do return true
-	if info.kind == .Array {
-		if info.index_enum != 0 do return false
-		if info.size == 0 do return false
-		_, sok := ir_type_from_checker(program, info.element_type)
-		if sok do return true
-		return type_is_supported_aggregate(program, info.element_type)
-	}
-	if info.kind == .Struct || info.kind == .Tuple {
-		if info.is_raw_union || info.size == 0 do return false
-		for fi in u32(0) ..< info.field_count {
-			fld := &program.fields[info.first_field + fi]
-			_, sok := ir_type_from_checker(program, fld.type_id)
-			if !sok && !type_is_int128(program, fld.type_id) && !type_is_supported_aggregate(program, fld.type_id) do return false
-		}
-		return true
-	}
-	if info.kind == .Union {
-		if info.size == 0 || info.tag_size == 0 do return false
-		for fi in u32(0) ..< info.field_count {
-			fld := &program.fields[info.first_field + fi]
-			_, sok := ir_type_from_checker(program, fld.type_id)
-			if !sok && !type_is_int128(program, fld.type_id) && !type_is_supported_aggregate(program, fld.type_id) do return false
-		}
-		return true
-	}
-	return false
+	return true
 }
 
 type_is_int128 :: proc(program: ^checker.Program, type_id: checker.Type_Id) -> bool #no_bounds_check {
@@ -325,7 +298,7 @@ type_is_supported :: proc(program: ^checker.Program, type_id: checker.Type_Id) -
 	_, ok := ir_type_from_checker(program, type_id)
 	if ok do return true
 	if type_is_int128(program, type_id) do return true
-	return type_is_supported_aggregate(program, type_id)
+	return type_is_in_memory(program, type_id)
 }
 
 type_is_scalar :: proc(program: ^checker.Program, type_id: checker.Type_Id) -> bool {
@@ -749,6 +722,16 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 			lid := sym - checker.LOCAL_SYMBOL_BASE
 			if lid >= lower.first_local && lid < lower.first_local + lower.local_count {
 				rel := lid - lower.first_local
+				// An `any` that holds this variable points at it.
+				boxed := len(f.any_temp_locals) > int(node) && f.any_temp_locals[node] == checker.ANY_TEMP_DIRECT_LVALUE
+				if in_addr_of || boxed do lower.local_addr_taken[rel] = true
+				if in_lhs do lower.local_written[rel] = true
+			}
+		} else if checker.node_sym_is_using_field(sym) {
+			// A write to a field through a `using` value local writes the local, so a parameter needs its own copy.
+			lid := n.a - 1
+			if lid >= lower.first_local && lid < lower.first_local + lower.local_count {
+				rel := lid - lower.first_local
 				if in_addr_of do lower.local_addr_taken[rel] = true
 				if in_lhs do lower.local_written[rel] = true
 			}
@@ -886,8 +869,17 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 			bt := f.node_types[n.a]
 			is_p := bt != checker.TYPE_INVALID && (lower.program.types[checker.type_unwrap_distinct(lower.program, bt)].kind == .Pointer || lower.program.types[checker.type_unwrap_distinct(lower.program, bt)].kind == .Rel_Pointer)
 			lower_prescan_node(lower, n.a, !is_p, in_lhs && !is_p)
-		} else {
-			lower_prescan_node(lower, n.a, false, false)
+		} else if n.a != parser.NO_NODE {
+			// The payload of a union is in its place: `&u.(T)` takes the address of `u`.
+			bt := f.node_types[n.a]
+			is_p := bt != checker.TYPE_INVALID && lower.program.types[checker.type_unwrap_distinct(lower.program, bt)].kind == .Pointer
+			lower_prescan_node(lower, n.a, in_addr_of && !is_p, in_lhs && !is_p)
+		}
+	case .Expr_Maybe_Unwrap:
+		if n.a != parser.NO_NODE {
+			bt := f.node_types[n.a]
+			is_p := bt != checker.TYPE_INVALID && lower.program.types[checker.type_unwrap_distinct(lower.program, bt)].kind == .Pointer
+			lower_prescan_node(lower, n.a, in_addr_of && !is_p, in_lhs && !is_p)
 		}
 	case .Expr_Deref:
 		lower_prescan_node(lower, n.a, false, false)
@@ -1090,7 +1082,7 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 	// Verify all parameter & local types are supported before building IR.
 	for i in u32(0) ..< sym.local_count {
 		loc := &program.locals[sym.first_local + i]
-		if loc.static_symbol != 0 || !type_is_supported(program, loc.type_id) {
+		if !type_is_supported(program, loc.type_id) {
 			function, failure = lower_refuse()
 			failure.local = sym.first_local + i + 1
 			return function, failure
@@ -1155,6 +1147,17 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 	// Classify locals and emit Parameter / Slot instructions in entry block.
 	for i in u32(0) ..< sym.local_count {
 		loc := &program.locals[sym.first_local + i]
+		if loc.static_symbol != 0 {
+			// A static local is its global: the checker gives the data its first value, and each access goes through
+			// the address of the symbol, as a nested procedure that names the local does.
+			global := ir_value_new(&function, .Global_Address, .Integer_64, NO_BLOCK)
+			function.operand_a[global] = loc.static_symbol
+			static_ir, _ := ir_type_from_checker(program, loc.type_id)
+			lower.local_is_slot[i] = true
+			lower.local_types[i] = static_ir
+			lower.local_slots[i] = global
+			continue
+		}
 		if loc.is_ref {
 			// By-reference loop binding (`for &v in ...`): SSA variable `i` holds the element pointer (`Integer_64`).
 			lower.local_is_slot[i] = true
