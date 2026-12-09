@@ -40,11 +40,11 @@
 // }
 // ```
 
+#import "base:intrinsics"
 #import "std:collections"
 #import "std:io"
 #import "std:memory"
 #import "std:strings"
-#import "std:text/ascii"
 #import "std:text/strconv"
 #import "std:text/utf8"
 
@@ -152,13 +152,68 @@ Scanner :: struct {
 }
 
 @(private)
+JSON_SWAR_ONES  :: u64(0x0101010101010101)
+@(private)
+JSON_SWAR_HIGHS :: u64(0x8080808080808080)
+
+@(private)
 is_json_whitespace :: proc "contextless" (value: u8) -> bool {
 	return value == ' ' || value == '\t' || value == '\n' || value == '\r'
 }
 
 @(private)
 is_ascii_digit :: proc "contextless" (value: u8) -> bool {
-	return value >= '0' && value <= '9'
+	return (value - '0') <= 9
+}
+
+// 64-bit SWAR scan for the next byte needing escaping or UTF-8 validation:
+// `"`, `\`, `< 0x20`, `0x7F`, or non-ASCII `>= 0x80`. Returns length if none.
+@(private)
+find_escape_needed :: proc "contextless" (raw: [^]u8, start: int, length: int) -> int {
+	pos := start
+	for pos + 8 <= length {
+		w := intrinsics.unaligned_load((^u64)(&raw[pos]))
+		dq := w ~ u64(0x2222222222222222)
+		bs := w ~ u64(0x5C5C5C5C5C5C5C5C)
+		has_quote := (dq - JSON_SWAR_ONES) & ~dq & JSON_SWAR_HIGHS
+		has_bs := (bs - JSON_SWAR_ONES) & ~bs & JSON_SWAR_HIGHS
+		has_ctrl := (w - u64(0x2020202020202020)) & ~w & JSON_SWAR_HIGHS
+		has_high_or_del := (w | (w + JSON_SWAR_ONES)) & JSON_SWAR_HIGHS
+		mask := has_quote | has_bs | has_ctrl | has_high_or_del
+		if mask != 0 {
+			return pos + int(intrinsics.count_trailing_zeros(mask) >> 3)
+		}
+		pos += 8
+	}
+	for pos < length {
+		c := raw[pos]
+		if c < 0x20 || c == '"' || c == '\\' || c >= 0x7F do return pos
+		pos += 1
+	}
+	return length
+}
+
+// 64-bit SWAR scan for the next `\` or control byte `< 0x20` during unescaping.
+@(private)
+find_unescape_special :: proc "contextless" (raw: [^]u8, start: int, length: int) -> int {
+	pos := start
+	for pos + 8 <= length {
+		w := intrinsics.unaligned_load((^u64)(&raw[pos]))
+		bs := w ~ u64(0x5C5C5C5C5C5C5C5C)
+		has_bs := (bs - JSON_SWAR_ONES) & ~bs & JSON_SWAR_HIGHS
+		has_ctrl := (w - u64(0x2020202020202020)) & ~w & JSON_SWAR_HIGHS
+		mask := has_bs | has_ctrl
+		if mask != 0 {
+			return pos + int(intrinsics.count_trailing_zeros(mask) >> 3)
+		}
+		pos += 8
+	}
+	for pos < length {
+		c := raw[pos]
+		if c == '\\' || c < 0x20 do return pos
+		pos += 1
+	}
+	return length
 }
 
 @(private)
@@ -223,34 +278,50 @@ scanner_make :: proc "contextless" (source: string, options: Parse_Options = {})
 @(private)
 scanner_skip_whitespace :: proc "contextless" (scanner: ^Scanner) -> bool {
 	bytes := transmute([]u8)scanner.source
-	for scanner.position < len(bytes) {
-		character := bytes[scanner.position]
-		if is_json_whitespace(character) {
-			scanner.position += 1
+	length := len(bytes)
+	pos := scanner.position
+	if pos >= length do return true
+	raw := raw_data(bytes)
+
+	// Fast path: non-whitespace token starts immediately (common after ':' and ',').
+	first := raw[pos]
+	if first > ' ' && (!scanner.allow_comments || first != '/') {
+		return true
+	}
+
+	for pos < length {
+		// Skip 8 consecutive ASCII spaces at once (common in indented JSON).
+		for pos + 8 <= length && intrinsics.unaligned_load((^u64)(&raw[pos])) == u64(0x2020202020202020) {
+			pos += 8
+		}
+		if pos >= length do break
+		character := raw[pos]
+		if character <= ' ' && is_json_whitespace(character) {
+			pos += 1
 			continue
 		}
-		if scanner.allow_comments && character == '/' && scanner.position + 1 < len(bytes) {
-			next := bytes[scanner.position + 1]
+		if scanner.allow_comments && character == '/' && pos + 1 < length {
+			next := raw[pos + 1]
 			if next == '/' {
-				scanner.position += 2
-				for scanner.position < len(bytes) && bytes[scanner.position] != '\n' {
-					scanner.position += 1
+				pos += 2
+				for pos < length && raw[pos] != '\n' {
+					pos += 1
 				}
 				continue
 			}
 			if next == '*' {
-				scanner.position += 2
+				pos += 2
 				closed := false
-				for scanner.position + 1 < len(bytes) {
-					if bytes[scanner.position] == '*' && bytes[scanner.position + 1] == '/' {
-						scanner.position += 2
+				for pos + 1 < length {
+					if raw[pos] == '*' && raw[pos + 1] == '/' {
+						pos += 2
 						closed = true
 						break
 					}
-					scanner.position += 1
+					pos += 1
 				}
 				if !closed {
-					scanner.position = len(bytes)
+					scanner.position = length
 					return false
 				}
 				continue
@@ -258,6 +329,7 @@ scanner_skip_whitespace :: proc "contextless" (scanner: ^Scanner) -> bool {
 		}
 		break
 	}
+	scanner.position = pos
 	return true
 }
 
@@ -273,16 +345,39 @@ scanner_after_value :: proc "contextless" (scanner: ^Scanner) {
 @(private)
 scanner_scan_string :: proc "contextless" (scanner: ^Scanner, is_key: bool) -> (token: Token, err: Parse_Error) {
 	bytes := transmute([]u8)scanner.source
+	length := len(bytes)
 	start_quote := scanner.position
-	if start_quote >= len(bytes) || bytes[start_quote] != '"' {
+	if start_quote >= length || bytes[start_quote] != '"' {
 		return {}, make_error(scanner.source, .Unexpected_Character, start_quote)
 	}
+	raw := raw_data(bytes)
 	position := start_quote + 1
 	content_start := position
 	has_escapes := false
 
-	for position < len(bytes) {
-		character := bytes[position]
+	for position < length {
+		// 64-bit SWAR scan for '"', '\\', or control < 0x20.
+		for position + 8 <= length {
+			w := intrinsics.unaligned_load((^u64)(&raw[position]))
+			dq := w ~ u64(0x2222222222222222)
+			bs := w ~ u64(0x5C5C5C5C5C5C5C5C)
+			has_quote := (dq - JSON_SWAR_ONES) & ~dq & JSON_SWAR_HIGHS
+			has_bs := (bs - JSON_SWAR_ONES) & ~bs & JSON_SWAR_HIGHS
+			has_ctrl := (w - u64(0x2020202020202020)) & ~w & JSON_SWAR_HIGHS
+			mask := has_quote | has_bs | has_ctrl
+			if mask != 0 {
+				position += int(intrinsics.count_trailing_zeros(mask) >> 3)
+				break
+			}
+			position += 8
+		}
+		for position < length {
+			c := raw[position]
+			if c == '"' || c == '\\' || c < 0x20 do break
+			position += 1
+		}
+		if position >= length do break
+		character := raw[position]
 		if character == '"' {
 			scanner.position = position + 1
 			return Token{
@@ -296,92 +391,91 @@ scanner_scan_string :: proc "contextless" (scanner: ^Scanner, is_key: bool) -> (
 		if character < 0x20 {
 			return {}, make_error(scanner.source, .Unexpected_Character, position)
 		}
-		if character == '\\' {
-			has_escapes = true
-			if position + 1 >= len(bytes) {
-				return {}, make_error(scanner.source, .Unexpected_End_Of_Input, position)
-			}
-			escape := bytes[position + 1]
-			switch escape {
-			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
-				position += 2
-			case 'u':
-				unit, hex_ok := parse_hex4(bytes, position + 2)
-				if !hex_ok {
-					return {}, make_error(scanner.source, .Invalid_Escape, position)
-				}
-				if unit >= 0xDC00 && unit <= 0xDFFF {
-					return {}, make_error(scanner.source, .Invalid_Surrogate, position)
-				}
-				if unit >= 0xD800 && unit <= 0xDBFF {
-					// High surrogate MUST be followed immediately by a \uXXXX low surrogate.
-					if position + 12 > len(bytes) || bytes[position + 6] != '\\' || bytes[position + 7] != 'u' {
-						return {}, make_error(scanner.source, .Invalid_Surrogate, position)
-					}
-					low, low_ok := parse_hex4(bytes, position + 8)
-					if !low_ok || low < 0xDC00 || low > 0xDFFF {
-						return {}, make_error(scanner.source, .Invalid_Surrogate, position + 6)
-					}
-					position += 12
-				} else {
-					position += 6
-				}
-			case:
+		// Must be '\\'.
+		has_escapes = true
+		if position + 1 >= length {
+			return {}, make_error(scanner.source, .Unexpected_End_Of_Input, position)
+		}
+		escape := raw[position + 1]
+		switch escape {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			position += 2
+		case 'u':
+			unit, hex_ok := parse_hex4(bytes, position + 2)
+			if !hex_ok {
 				return {}, make_error(scanner.source, .Invalid_Escape, position)
 			}
-		} else {
-			position += 1
+			if unit >= 0xDC00 && unit <= 0xDFFF {
+				return {}, make_error(scanner.source, .Invalid_Surrogate, position)
+			}
+			if unit >= 0xD800 && unit <= 0xDBFF {
+				// High surrogate MUST be followed immediately by a \uXXXX low surrogate.
+				if position + 12 > length || raw[position + 6] != '\\' || raw[position + 7] != 'u' {
+					return {}, make_error(scanner.source, .Invalid_Surrogate, position)
+				}
+				low, low_ok := parse_hex4(bytes, position + 8)
+				if !low_ok || low < 0xDC00 || low > 0xDFFF {
+					return {}, make_error(scanner.source, .Invalid_Surrogate, position + 6)
+				}
+				position += 12
+			} else {
+				position += 6
+			}
+		case:
+			return {}, make_error(scanner.source, .Invalid_Escape, position)
 		}
 	}
-	return {}, make_error(scanner.source, .Unexpected_End_Of_Input, len(bytes))
+	return {}, make_error(scanner.source, .Unexpected_End_Of_Input, length)
 }
 
 @(private)
 scanner_scan_number :: proc "contextless" (scanner: ^Scanner) -> (token: Token, err: Parse_Error) {
 	bytes := transmute([]u8)scanner.source
+	length := len(bytes)
+	raw := raw_data(bytes)
 	start := scanner.position
 	position := start
 
-	if position < len(bytes) && bytes[position] == '-' {
+	if position < length && raw[position] == '-' {
 		position += 1
 	}
-	if position >= len(bytes) {
+	if position >= length {
 		return {}, make_error(scanner.source, .Invalid_Number, start)
 	}
-	if bytes[position] == '0' {
+	if raw[position] == '0' {
 		position += 1
 		// Leading zero cannot be followed directly by another digit (RFC 8259).
-		if position < len(bytes) && is_ascii_digit(bytes[position]) {
+		if position < length && is_ascii_digit(raw[position]) {
 			return {}, make_error(scanner.source, .Invalid_Number, position)
 		}
-	} else if bytes[position] >= '1' && bytes[position] <= '9' {
+	} else if raw[position] >= '1' && raw[position] <= '9' {
 		position += 1
-		for position < len(bytes) && is_ascii_digit(bytes[position]) {
+		for position < length && is_ascii_digit(raw[position]) {
 			position += 1
 		}
 	} else {
 		return {}, make_error(scanner.source, .Invalid_Number, position)
 	}
 
-	if position < len(bytes) && bytes[position] == '.' {
+	if position < length && raw[position] == '.' {
 		position += 1
-		if position >= len(bytes) || !is_ascii_digit(bytes[position]) {
+		if position >= length || !is_ascii_digit(raw[position]) {
 			return {}, make_error(scanner.source, .Invalid_Number, position)
 		}
-		for position < len(bytes) && is_ascii_digit(bytes[position]) {
+		for position < length && is_ascii_digit(raw[position]) {
 			position += 1
 		}
 	}
 
-	if position < len(bytes) && (bytes[position] == 'e' || bytes[position] == 'E') {
+	if position < length && (raw[position] == 'e' || raw[position] == 'E') {
 		position += 1
-		if position < len(bytes) && (bytes[position] == '+' || bytes[position] == '-') {
+		if position < length && (raw[position] == '+' || raw[position] == '-') {
 			position += 1
 		}
-		if position >= len(bytes) || !is_ascii_digit(bytes[position]) {
+		if position >= length || !is_ascii_digit(raw[position]) {
 			return {}, make_error(scanner.source, .Invalid_Number, position)
 		}
-		for position < len(bytes) && is_ascii_digit(bytes[position]) {
+		for position < length && is_ascii_digit(raw[position]) {
 			position += 1
 		}
 	}
@@ -395,16 +489,15 @@ scanner_scan_number :: proc "contextless" (scanner: ^Scanner) -> (token: Token, 
 }
 
 @(private)
-scanner_scan_value :: proc "contextless" (scanner: ^Scanner) -> (token: Token, err: Parse_Error) {
+scanner_scan_value_at_token :: proc "contextless" (scanner: ^Scanner) -> (token: Token, err: Parse_Error) {
 	bytes := transmute([]u8)scanner.source
-	if !scanner_skip_whitespace(scanner) {
-		return {}, make_error(scanner.source, .Unexpected_End_Of_Input, scanner.position)
-	}
-	if scanner.position >= len(bytes) {
-		return {}, make_error(scanner.source, .Unexpected_End_Of_Input, scanner.position)
-	}
+	length := len(bytes)
 	start := scanner.position
-	character := bytes[start]
+	if start >= length {
+		return {}, make_error(scanner.source, .Unexpected_End_Of_Input, start)
+	}
+	raw := raw_data(bytes)
+	character := raw[start]
 	switch character {
 	case '{':
 		if scanner.depth >= MAXIMUM_DEPTH {
@@ -430,21 +523,21 @@ scanner_scan_value :: proc "contextless" (scanner: ^Scanner) -> (token: Token, e
 		scanner_after_value(scanner)
 		return string_token, Parse_Error{}
 	case 't':
-		if start + 4 <= len(bytes) && scanner.source[start : start + 4] == "true" {
+		if start + 4 <= length && intrinsics.unaligned_load((^u32)(&raw[start])) == u32(0x65757274) {
 			scanner.position = start + 4
 			scanner_after_value(scanner)
 			return Token{kind = .Bool_True, text = scanner.source[start : start + 4], offset = start}, Parse_Error{}
 		}
 		return {}, make_error(scanner.source, .Invalid_Literal, start)
 	case 'f':
-		if start + 5 <= len(bytes) && scanner.source[start : start + 5] == "false" {
+		if start + 5 <= length && intrinsics.unaligned_load((^u32)(&raw[start])) == u32(0x736C6166) && raw[start + 4] == 'e' {
 			scanner.position = start + 5
 			scanner_after_value(scanner)
 			return Token{kind = .Bool_False, text = scanner.source[start : start + 5], offset = start}, Parse_Error{}
 		}
 		return {}, make_error(scanner.source, .Invalid_Literal, start)
 	case 'n':
-		if start + 4 <= len(bytes) && scanner.source[start : start + 4] == "null" {
+		if start + 4 <= length && intrinsics.unaligned_load((^u32)(&raw[start])) == u32(0x6C6C756E) {
 			scanner.position = start + 4
 			scanner_after_value(scanner)
 			return Token{kind = .Null, text = scanner.source[start : start + 4], offset = start}, Parse_Error{}
@@ -458,6 +551,14 @@ scanner_scan_value :: proc "contextless" (scanner: ^Scanner) -> (token: Token, e
 	case:
 		return {}, make_error(scanner.source, .Unexpected_Character, start)
 	}
+}
+
+@(private)
+scanner_scan_value :: proc "contextless" (scanner: ^Scanner) -> (token: Token, err: Parse_Error) {
+	if !scanner_skip_whitespace(scanner) {
+		return {}, make_error(scanner.source, .Unexpected_End_Of_Input, scanner.position)
+	}
+	return scanner_scan_value_at_token(scanner)
 }
 
 // Advances scanner to the next JSON token, validating full RFC 8259 grammar and UTF-8.
@@ -486,7 +587,7 @@ scanner_next :: proc "contextless" (scanner: ^Scanner) -> (token: Token, err: Pa
 		return Token{kind = .End_Of_Input, offset = scanner.position}, Parse_Error{}
 
 	case .Expect_Value:
-		return scanner_scan_value(scanner)
+		return scanner_scan_value_at_token(scanner)
 
 	case .Expect_Value_Or_Array_End:
 		if scanner.position >= len(bytes) {
@@ -499,7 +600,7 @@ scanner_next :: proc "contextless" (scanner: ^Scanner) -> (token: Token, err: Pa
 			scanner_after_value(scanner)
 			return Token{kind = .Array_End, text = scanner.source[start : start + 1], offset = start}, Parse_Error{}
 		}
-		return scanner_scan_value(scanner)
+		return scanner_scan_value_at_token(scanner)
 
 	case .Expect_Key_Or_Object_End:
 		if scanner.position >= len(bytes) {
@@ -618,20 +719,25 @@ scanner_next :: proc "contextless" (scanner: ^Scanner) -> (token: Token, err: Pa
 unescape_string_into :: proc "contextless" (destination: []u8, raw_text: string) -> (written: []u8, ok: bool) {
 	source := transmute([]u8)raw_text
 	if !utf8.is_valid(source) do return nil, false
+	src_len := len(source)
+	if src_len == 0 do return destination[:0], true
+	src := raw_data(source)
 	read_position := 0
 	write_position := 0
-	for read_position < len(source) {
-		character := source[read_position]
-		if character < 0x20 do return nil, false
-		if character != '\\' {
-			if write_position >= len(destination) do return nil, false
-			destination[write_position] = character
-			write_position += 1
-			read_position += 1
-			continue
+	for read_position < src_len {
+		next := find_unescape_special(src, read_position, src_len)
+		if next > read_position {
+			run_len := next - read_position
+			if write_position + run_len > len(destination) do return nil, false
+			_ = memory.bytes_copy(destination[write_position : write_position + run_len], source[read_position:next])
+			write_position += run_len
+			read_position = next
 		}
-		if read_position + 1 >= len(source) do return nil, false
-		escape := source[read_position + 1]
+		if read_position >= src_len do break
+		character := src[read_position]
+		if character < 0x20 do return nil, false
+		if read_position + 1 >= src_len do return nil, false
+		escape := src[read_position + 1]
 		switch escape {
 		case '"':
 			if write_position >= len(destination) do return nil, false
@@ -679,7 +785,7 @@ unescape_string_into :: proc "contextless" (destination: []u8, raw_text: string)
 			code_point := unit
 			if unit >= 0xDC00 && unit <= 0xDFFF do return nil, false
 			if unit >= 0xD800 && unit <= 0xDBFF {
-				if read_position + 12 > len(source) || source[read_position + 6] != '\\' || source[read_position + 7] != 'u' {
+				if read_position + 12 > src_len || src[read_position + 6] != '\\' || src[read_position + 7] != 'u' {
 					return nil, false
 				}
 				low, low_ok := parse_hex4(source, read_position + 8)
@@ -1310,22 +1416,40 @@ writer_begin_value :: proc(writer: ^Writer) -> Marshal_Error {
 
 @(private)
 writer_emit_escaped_string :: proc(writer: ^Writer, text: string) -> Marshal_Error {
+	bytes := transmute([]u8)text
+	length := len(bytes)
+	if length == 0 {
+		return writer_emit_string(writer, `""`)
+	}
+	raw := raw_data(bytes)
+	first := find_escape_needed(raw, 0, length)
+	if first == length {
+		// Fast path: pure unescaped ASCII string; batch quotes + body for short strings.
+		if length <= 254 {
+			staged: [256]u8
+			staged[0] = '"'
+			_ = memory.bytes_copy(staged[1 : 1 + length], bytes)
+			staged[1 + length] = '"'
+			return writer_emit_bytes(writer, staged[:length + 2])
+		}
+		if err := writer_emit_byte(writer, '"'); err != .None do return err
+		if err := writer_emit_bytes(writer, bytes); err != .None do return err
+		return writer_emit_byte(writer, '"')
+	}
+
 	if err := writer_emit_byte(writer, '"'); err != .None do return err
 	hex_digits := transmute([]u8)string("0123456789abcdef")
-	rest := text
-	for len(rest) > 0 {
-		// Copy pure-ASCII non-escaped runs in bulk using 16-byte SIMD scan.
-		k := ascii.index_any_byte(rest, "\"\\\x7f", below = 0x20, non_ascii = true)
-		if k < 0 {
-			if err := writer_emit_string(writer, rest); err != .None do return err
-			break
+	pos := 0
+	next := first
+	for pos < length {
+		if next > pos {
+			if err := writer_emit_bytes(writer, bytes[pos:next]); err != .None do return err
 		}
-		if k > 0 {
-			if err := writer_emit_string(writer, rest[:k]); err != .None do return err
-		}
-		rest = rest[k:]
-		character := rest[0]
+		if next >= length do break
+		pos = next
+		character := raw[pos]
 		if character >= 0x80 {
+			rest := text[pos:]
 			run := 0
 			for run < len(rest) && rest[run] >= 0x80 {
 				r, w := utf8.decode_rune_in_string(rest[run:])
@@ -1334,7 +1458,8 @@ writer_emit_escaped_string :: proc(writer: ^Writer, text: string) -> Marshal_Err
 						if err := writer_emit_string(writer, rest[:run]); err != .None do return err
 					}
 					if err := writer_emit_string(writer, "\xEF\xBF\xBD"); err != .None do return err
-					rest = rest[run + 1:]
+					pos += run + 1
+					rest = text[pos:]
 					run = 0
 					continue
 				}
@@ -1342,8 +1467,9 @@ writer_emit_escaped_string :: proc(writer: ^Writer, text: string) -> Marshal_Err
 			}
 			if run > 0 {
 				if err := writer_emit_string(writer, rest[:run]); err != .None do return err
-				rest = rest[run:]
+				pos += run
 			}
+			next = find_escape_needed(raw, pos, length)
 			continue
 		}
 		switch character {
@@ -1365,7 +1491,8 @@ writer_emit_escaped_string :: proc(writer: ^Writer, text: string) -> Marshal_Err
 			unicode_escape := [6]u8{'\\', 'u', '0', '0', hex_digits[character >> 4], hex_digits[character & 0x0F]}
 			if err := writer_emit_bytes(writer, unicode_escape[:]); err != .None do return err
 		}
-		rest = rest[1:]
+		pos += 1
+		next = find_escape_needed(raw, pos, length)
 	}
 	return writer_emit_byte(writer, '"')
 }
@@ -1373,8 +1500,86 @@ writer_emit_escaped_string :: proc(writer: ^Writer, text: string) -> Marshal_Err
 // Writes text as a canonically escaped JSON string literal (quotes included) into builder.
 quote_into :: proc(builder: ^strings.Builder, text: string) -> Marshal_Error {
 	if builder == nil do return .Invalid_Argument
-	writer := writer_make_builder(builder)
-	return writer_emit_escaped_string(&writer, text)
+	bytes := transmute([]u8)text
+	length := len(bytes)
+	if err := strings.builder_write_byte(builder, '"'); err != .None {
+		return io_error_to_marshal_error(err)
+	}
+	if length == 0 {
+		if err := strings.builder_write_byte(builder, '"'); err != .None {
+			return io_error_to_marshal_error(err)
+		}
+		return .None
+	}
+	raw := raw_data(bytes)
+	hex_digits := transmute([]u8)string("0123456789abcdef")
+	pos := 0
+	for pos < length {
+		next := find_escape_needed(raw, pos, length)
+		if next > pos {
+			if _, err := strings.builder_write_bytes(builder, bytes[pos:next]); err != .None {
+				return io_error_to_marshal_error(err)
+			}
+		}
+		if next >= length do break
+		pos = next
+		character := raw[pos]
+		if character >= 0x80 {
+			rest := text[pos:]
+			run := 0
+			for run < len(rest) && rest[run] >= 0x80 {
+				r, w := utf8.decode_rune_in_string(rest[run:])
+				if r == utf8.RUNE_ERROR && w <= 1 {
+					if run > 0 {
+						if _, err := strings.builder_write_string(builder, rest[:run]); err != .None {
+							return io_error_to_marshal_error(err)
+						}
+					}
+					if _, err := strings.builder_write_string(builder, "\xEF\xBF\xBD"); err != .None {
+						return io_error_to_marshal_error(err)
+					}
+					pos += run + 1
+					rest = text[pos:]
+					run = 0
+					continue
+				}
+				run += w
+			}
+			if run > 0 {
+				if _, err := strings.builder_write_string(builder, rest[:run]); err != .None {
+					return io_error_to_marshal_error(err)
+				}
+				pos += run
+			}
+			continue
+		}
+		esc_err := io.Error.None
+		switch character {
+		case '"':
+			_, esc_err = strings.builder_write_string(builder, `\"`)
+		case '\\':
+			_, esc_err = strings.builder_write_string(builder, `\\`)
+		case 0x08:
+			_, esc_err = strings.builder_write_string(builder, `\b`)
+		case 0x0C:
+			_, esc_err = strings.builder_write_string(builder, `\f`)
+		case '\n':
+			_, esc_err = strings.builder_write_string(builder, `\n`)
+		case '\r':
+			_, esc_err = strings.builder_write_string(builder, `\r`)
+		case '\t':
+			_, esc_err = strings.builder_write_string(builder, `\t`)
+		case:
+			unicode_escape := [6]u8{'\\', 'u', '0', '0', hex_digits[character >> 4], hex_digits[character & 0x0F]}
+			_, esc_err = strings.builder_write_bytes(builder, unicode_escape[:])
+		}
+		if esc_err != .None do return io_error_to_marshal_error(esc_err)
+		pos += 1
+	}
+	if err := strings.builder_write_byte(builder, '"'); err != .None {
+		return io_error_to_marshal_error(err)
+	}
+	return .None
 }
 
 // Returns text encoded as a canonically escaped JSON string literal (quotes included).
@@ -1449,6 +1654,31 @@ write_key :: proc(writer: ^Writer, key: string) -> Marshal_Error {
 	if writer.depth <= 0 || writer.expect_value do return writer_fail(writer, .Invalid_State)
 	top := writer.depth - 1
 	if writer.containers[top] != .Object do return writer_fail(writer, .Invalid_State)
+	// Fast path for compact unescaped short keys: stage optional ',' + '"' + key + '":' in one write.
+	if writer.indent_spaces <= 0 && len(key) <= 250 {
+		key_bytes := transmute([]u8)key
+		if len(key_bytes) == 0 || find_escape_needed(raw_data(key_bytes), 0, len(key_bytes)) == len(key_bytes) {
+			staged: [256]u8
+			n := 0
+			if writer.counts[top] > 0 {
+				staged[n] = ','
+				n += 1
+			}
+			staged[n] = '"'
+			n += 1
+			if len(key_bytes) > 0 {
+				_ = memory.bytes_copy(staged[n : n + len(key_bytes)], key_bytes)
+				n += len(key_bytes)
+			}
+			staged[n] = '"'
+			staged[n + 1] = ':'
+			n += 2
+			if err := writer_emit_bytes(writer, staged[:n]); err != .None do return err
+			writer.counts[top] += 1
+			writer.expect_value = true
+			return .None
+		}
+	}
 	if writer.counts[top] > 0 {
 		if err := writer_emit_byte(writer, ','); err != .None do return err
 	}
@@ -1517,14 +1747,14 @@ write_float :: proc(writer: ^Writer, value: f64, precision: int = -1) -> Marshal
 		return writer_fail(writer, .Invalid_Number)
 	}
 	if err := writer_begin_value(writer); err != .None do return err
-	buffer: [512]u8
-	formatted: string
-	ok := false
 	if precision < 0 {
-		formatted, ok = strconv.format_f64(buffer[:], value, .Shortest)
-	} else {
-		formatted, ok = strconv.format_f64(buffer[:], value, .Fixed, precision)
+		buffer: [64]u8
+		formatted, ok := strconv.format_f64(buffer[:], value, .Shortest)
+		if !ok do return writer_fail(writer, .Invalid_Number)
+		return writer_emit_string(writer, formatted)
 	}
+	buffer: [512]u8
+	formatted, ok := strconv.format_f64(buffer[:], value, .Fixed, precision)
 	if !ok do return writer_fail(writer, .Invalid_Number)
 	return writer_emit_string(writer, formatted)
 }
