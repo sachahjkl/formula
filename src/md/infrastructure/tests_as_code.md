@@ -38,6 +38,14 @@ Measured on 2026-12-09 over `tests/` and `tests/language/`: 1,292 `// run:` line
 - **A property of the code is checked on the IR, with patterns.** Where a property matters (no XMM register under `--no-simd`, a bounds check that release removes), the file states patterns over the output of `formula ir` for one procedure, in the order of the output, with a negative form, as FileCheck does. A command of `formula test` writes the current output into the expectations, for a change that the author reviews. Machine bytes are no stable fact: no test compares them.
 - **The migration is one mechanical step.** A command of `formulatool` rewrites `// run:`, `// host:` and most `// trap:` lines, and is removed in the commit that runs it. Each `// error:` line moves by hand to the line of its error: 129 lines.
 
+## Rules that wait for patterns
+
+A mutation of each rule below passes every test file in debug and in release (review of 2026-12-09), and no run test can tell. Each rule says why in a comment at its code; the patterns over `formula ir` are their first tests.
+
+- **SROA keeps a slot with a volatile `Zero`** (`sroa_promote`, `src/ir/opt_sroa.fm`). `#secure secret = {}` of a local leaves a volatile `Zero` of its slot in the release IR. A run cannot see it: when SROA promotes the slot, no store of the secret reaches memory either.
+- **A call that takes its result slot as an argument makes the slot escape** (`slot_event_of`, `src/ir/x64_slots.fm`). No source gives that form today ([ir_stack_slots.md](ir_stack_slots.md)), so its test needs IR that the test writes, or a lowering that gives the form.
+- **A call into the base of a larger slot writes a part of it** (`slot_event_of` with `X64_Convention.call_result_bytes`). Today a `Zero` of the whole slot comes first, or the other bytes are never read; a pattern over the slot places of `formula --release ir` checks the rule.
+
 ## Refused
 
 - **Keep the directives and check their syntax.** The runner would still paste text into a harness, the line numbers would still move, and the two systems would stay.
