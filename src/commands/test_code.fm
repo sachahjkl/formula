@@ -1,8 +1,8 @@
 #module commands
 
 // The runner of a test file in the form of tests as code (src/md/infrastructure/tests_as_code.md): the errors of its
-// check against its `// expected-error:` annotations, its patterns over the IR of its procedures, and its `@(test)`
-// procedures. `std:testing/annotations` reads the comments and the output of the check and compares them; this file
+// check against its `// expected-error:` annotations, its patterns over the IR and the machine code of its procedures,
+// and its `@(test)` procedures. `std:testing/annotations` reads the comments and the output of the check and compares them; this file
 // runs the steps and prints the failures. `test_runner.fm` runs the files of a folder.
 
 #import "std:memory"
@@ -10,6 +10,7 @@
 #import "std:lang/build_tags"
 #import "std:testing/annotations"
 #import "../checker"
+#import "../codegen"
 #import "../trace"
 
 MAX_ERROR_FILES :: 8
@@ -170,13 +171,13 @@ write_ir_refusal :: proc(run: ^Test_Run, arena: ^memory.Arena, file_path: string
 	test_write(run, strings.to_string(&text))
 }
 @(private = "file")
-write_ir_failure :: proc(run: ^Test_Run, file_path: string, pattern: annotations.Pattern, mode: annotations.Mode, detail: string) {
+write_pattern_failure :: proc(run: ^Test_Run, file_path: string, pattern: annotations.Pattern, mode: annotations.Mode, detail: string) {
 	test_write(run, file_path)
 	test_write(run, ":")
 	test_write_int(run, i64(pattern.line))
 	test_write(run, ": the ")
 	test_write(run, "release" if mode == .Release else "debug")
-	test_write(run, " IR of ")
+	test_write(run, " IR of " if pattern.kind == .IR else " assembly of ")
 	test_write(run, pattern.procedure)
 	if pattern.negative {
 		test_write(run, " holds `")
@@ -191,7 +192,7 @@ write_ir_failure :: proc(run: ^Test_Run, file_path: string, pattern: annotations
 	test_write(run, "\n")
 }
 
-// The procedure of the IR patterns at `index`, or 0 after a problem that is already written.
+// The procedure of the patterns at `index`, or 0 after a problem that is already written.
 @(private = "file")
 pattern_procedure_symbol :: proc(run: ^Test_Run, program: ^checker.Program, file_path: string, expectations: ^annotations.Expectations, index: int) -> u32 {
 	pattern := expectations.patterns[index]
@@ -200,58 +201,105 @@ pattern_procedure_symbol :: proc(run: ^Test_Run, program: ^checker.Program, file
 		test_write(run, file_path)
 		test_write(run, ":")
 		test_write_int(run, i64(pattern.line))
-		test_write(run, ": the IR patterns describe no procedure of the file\n")
+		test_write(run, ": the IR patterns describe no procedure of the file\n" if pattern.kind == .IR else ": the assembly patterns describe no procedure of the file\n")
 		return 0
 	}
 	return symbol
 }
 
-// True when pattern `index` is the first pattern of its procedure.
+// True when pattern `index` is the first pattern of its kind of its procedure.
 @(private = "file")
 first_pattern_of_procedure :: proc(expectations: ^annotations.Expectations, index: int) -> bool {
+	pattern := expectations.patterns[index]
 	for k in 0 ..< index {
-		if expectations.patterns[k].procedure == expectations.patterns[index].procedure do return false
+		other := expectations.patterns[k]
+		if other.kind == pattern.kind && other.procedure == pattern.procedure do return false
 	}
 	return true
 }
 
-// True when a pattern of the procedure of pattern `index`, from `index` on, reads the IR of `mode`.
+// True when a pattern of the kind and the procedure of pattern `index`, from `index` on, reads the code of `mode`.
 @(private = "file")
 procedure_reads_mode :: proc(expectations: ^annotations.Expectations, index: int, mode: annotations.Mode) -> bool {
+	pattern := expectations.patterns[index]
 	for k in index ..< expectations.pattern_count {
-		if annotations.pattern_applies(expectations.patterns[k], expectations.patterns[index].procedure, mode) do return true
+		if annotations.pattern_applies(expectations.patterns[k], pattern.kind, pattern.procedure, mode) do return true
 	}
 	return false
 }
 
-// Checks the IR patterns of the file in each mode that they name; with `--write-ir`, first writes the current IR into
-// the patterns of each procedure whose block has no negative pattern.
-ir_patterns_hold :: proc(run: ^Test_Run, arena: ^memory.Arena, program: ^checker.Program, file_path: string, source: string, expectations: ^annotations.Expectations) -> bool {
+// True when a pattern of `kind` of the file reads the code of `mode`.
+@(private = "file")
+file_reads_mode :: proc(expectations: ^annotations.Expectations, kind: annotations.Pattern_Kind, mode: annotations.Mode) -> bool {
+	for k in 0 ..< expectations.pattern_count {
+		pattern := expectations.patterns[k]
+		if pattern.kind == kind && (pattern.mode == .Both || pattern.mode == mode) do return true
+	}
+	return false
+}
+
+// Checks the patterns of the file in each mode that they name: an IR pattern on the IR of its procedure, an assembly
+// pattern on the disassembly of its procedure in an image of the program, which compiles once for each mode. With
+// `--write-ir`, writes the current IR into the IR patterns of each procedure whose block has no negative pattern.
+code_patterns_hold :: proc(run: ^Test_Run, arena: ^memory.Arena, program: ^checker.Program, file_path: string, source: string, expectations: ^annotations.Expectations) -> bool {
 	if run.write_ir do return write_ir_patterns(run, arena, program, file_path, source, expectations)
 	all_hold := true
-	for index in 0 ..< expectations.pattern_count {
-		if !first_pattern_of_procedure(expectations, index) do continue
-		symbol := pattern_procedure_symbol(run, program, file_path, expectations, index)
-		if symbol == 0 do return false
-		modes := [2]annotations.Mode{.Debug, .Release}
+	kinds := [2]annotations.Pattern_Kind{.IR, .Assembly}
+	modes := [2]annotations.Mode{.Debug, .Release}
+	for kind in kinds {
 		for mode in modes {
-			if !procedure_reads_mode(expectations, index, mode) do continue
+			if !file_reads_mode(expectations, kind, mode) do continue
 			mark := memory.arena_mark(arena)
-			text := strings.builder_make(0, memory.arena_allocator(arena))
-			if refusal, refused := procedure_ir_text(arena, program, symbol, mode == .Release, &text); refused {
-				write_ir_refusal(run, arena, file_path, &refusal)
-				memory.arena_reset(arena, mark)
-				run.failed += 1
-				return false
+			image: checker.Workspace_Compile_Output
+			symbols: Code_Symbols
+			if kind == .Assembly {
+				image = codegen.compile_workspace_image(arena, program, mode == .Release, program.no_simd)
+				if !image.ok {
+					test_write(run, file_path)
+					test_write(run, ": the code generation refuses the program of the assembly patterns\n")
+					memory.arena_reset(arena, mark)
+					run.failed += 1
+					return false
+				}
+				symbols = code_symbols_make(program, &image)
 			}
-			ir_text := strings.to_string(&text)
-			failure := annotations.patterns_hold(expectations, expectations.patterns[index].procedure, mode, ir_text, memory.arena_allocator(arena))
-			if failure.pattern >= 0 {
-				all_hold = false
-				run.failed += 1
-				detail := failure.line if expectations.patterns[failure.pattern].negative else "no line after the previous match holds it"
-				write_ir_failure(run, file_path, expectations.patterns[failure.pattern], mode, detail)
-				test_write(run, ir_text)
+			for index in 0 ..< expectations.pattern_count {
+				pattern := expectations.patterns[index]
+				if pattern.kind != kind || !first_pattern_of_procedure(expectations, index) || !procedure_reads_mode(expectations, index, mode) do continue
+				symbol := pattern_procedure_symbol(run, program, file_path, expectations, index)
+				if symbol == 0 {
+					memory.arena_reset(arena, mark)
+					return false
+				}
+				text_mark := memory.arena_mark(arena)
+				text := strings.builder_make(0, memory.arena_allocator(arena))
+				if kind == .IR {
+					if refusal, refused := procedure_ir_text(arena, program, symbol, mode == .Release, &text); refused {
+						write_ir_refusal(run, arena, file_path, &refusal)
+						memory.arena_reset(arena, mark)
+						run.failed += 1
+						return false
+					}
+				} else if program.symbols[symbol].code_size == 0 || !procedure_disassembly(&text, &image, &symbols, symbol) {
+					test_write(run, file_path)
+					test_write(run, ": the decoder does not read the machine code of ")
+					test_write(run, pattern.procedure)
+					test_write(run, "\n")
+					test_write(run, strings.to_string(&text))
+					memory.arena_reset(arena, mark)
+					run.failed += 1
+					return false
+				}
+				code_text := strings.to_string(&text)
+				failure := annotations.patterns_hold(expectations, kind, pattern.procedure, mode, code_text, memory.arena_allocator(arena))
+				if failure.pattern >= 0 {
+					all_hold = false
+					run.failed += 1
+					detail := failure.line if expectations.patterns[failure.pattern].negative else "no line after the previous match holds it"
+					write_pattern_failure(run, file_path, expectations.patterns[failure.pattern], mode, detail)
+					test_write(run, code_text)
+				}
+				memory.arena_reset(arena, text_mark)
 			}
 			memory.arena_reset(arena, mark)
 		}
@@ -267,7 +315,7 @@ block_is_rewritten :: proc(expectations: ^annotations.Expectations, index: int) 
 	previous_line := -1
 	for k in 0 ..< expectations.pattern_count {
 		pattern := expectations.patterns[k]
-		if pattern.procedure != procedure do continue
+		if pattern.kind != .IR || pattern.procedure != procedure do continue
 		if pattern.negative do return false
 		if previous_line >= 0 && pattern.line != previous_line + 1 do return false
 		previous_line = pattern.line
@@ -275,9 +323,9 @@ block_is_rewritten :: proc(expectations: ^annotations.Expectations, index: int) 
 	return true
 }
 
-// `formula test --write-ir`: replaces the block of the patterns of each procedure with one positive pattern for each
-// line of its current IR, in each mode that the block names. A block with a negative pattern states a property that a
-// person writes: the command keeps it and says so.
+// `formula test --write-ir`: replaces the block of the IR patterns of each procedure with one positive pattern for
+// each line of its current IR, in each mode that the block names. A block with a negative pattern states a property
+// that a person writes: the command keeps it and says so. It keeps the assembly patterns.
 @(private = "file")
 write_ir_patterns :: proc(run: ^Test_Run, arena: ^memory.Arena, program: ^checker.Program, file_path: string, source: string, expectations: ^annotations.Expectations) -> bool {
 	out := strings.builder_make(len(source), memory.arena_allocator(arena))
@@ -292,7 +340,7 @@ write_ir_patterns :: proc(run: ^Test_Run, arena: ^memory.Arena, program: ^checke
 		line_number += 1
 		index := -1
 		for k in 0 ..< expectations.pattern_count {
-			if expectations.patterns[k].line == line_number do index = k
+			if expectations.patterns[k].line == line_number && expectations.patterns[k].kind == .IR do index = k
 		}
 		if index < 0 {
 			_, _ = strings.builder_write_string(&out, source[line_start:pos])
@@ -426,7 +474,7 @@ code_test_file_status :: proc(arena: ^memory.Arena, file_path: string, source: s
 	// Each pattern names its mode, so the first run of the file checks them all.
 	patterns_hold := true
 	pattern_count := 0 if run.patterns_done else expectations.pattern_count
-	if pattern_count > 0 do patterns_hold = ir_patterns_hold(run, arena, &program, file_path, source, expectations)
+	if pattern_count > 0 do patterns_hold = code_patterns_hold(run, arena, &program, file_path, source, expectations)
 	test_count := 0
 	for sid := u32(1); sid < program.symbol_count; sid += 1 {
 		if harness_lists_test(&program, program.symbols[sid]) do test_count += 1
@@ -435,7 +483,7 @@ code_test_file_status :: proc(arena: ^memory.Arena, file_path: string, source: s
 	if test_count == 0 {
 		if expectations.pattern_count > 0 do return .Passed if patterns_hold else .Failed
 		test_write(run, file_path)
-		test_write(run, ": the file states no test: add @(test) procedures, // expected-error: annotations or // ir: patterns\n")
+		test_write(run, ": the file states no test: add @(test) procedures, // expected-error: annotations or // ir: or // asm: patterns\n")
 		run.failed = 1
 		return .Failed
 	}
