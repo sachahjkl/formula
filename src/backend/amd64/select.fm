@@ -95,6 +95,9 @@ Ssa_Emitter :: struct {
 	jtab_cap:         u32,
 	// Value use counts (for fused compare+branch)
 	use_counts:       []u32,
+	// The compare that the branch at the end of each block reads, when the selection fuses the two into `cmp` and
+	// `jcc`: the compare is the instruction before the branch, and the branch is its only use. `NO_VALUE` for none.
+	fused_compares:   []ir.Value_Id,
 	// Parameter spill home base offset from RBP (for Win64 register params)
 	param_home_base:  i32,
 	// True when the procedure uses 256-bit YMM registers and must emit `vzeroupper` before calls/returns.
@@ -2156,6 +2159,44 @@ ssa_emit_fma :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 // Instruction Emission
 // ============================================================================
 
+// The most instructions that a loop header holds besides its phis, its compare and its branch, for a jump back to it
+// to run a copy of it.
+HEADER_COPY_LIMIT :: 4
+
+// True when a jump back to the loop header `header` runs a copy of the header (`ssa_emit_header_copy`), in release:
+// the header ends with a compare and a branch that the selection fuses, and holds at most `HEADER_COPY_LIMIT` other
+// instructions, each of one register or one load. Its phis take their values from the copies of the jump, so the copy
+// starts from the registers that the header starts from, and each value of the copy goes to the register of its value.
+// Debug keeps one place for each line of source, and its compile writes no copy.
+ssa_header_rotates :: proc(em: ^Ssa_Emitter, header: ir.Block_Id) -> bool #no_bounds_check {
+	fn := em.function
+	if !em.cg.release || !em.alloc.is_loop_header[header] do return false
+	if em.fused_compares[header] == ir.NO_VALUE do return false
+	list := &fn.block_instructions[header]
+	others := 0
+	for k in u32(0) ..< list.count - 2 {
+		#partial switch fn.ops[list.items[k]] {
+		case .Phi, .Nop, .Constant:
+		case .Add, .Subtract, .Multiply, .Bit_And, .Bit_Or, .Bit_Xor, .Shift_Left, .Shift_Right, .Negate, .Bit_Not, .Convert, .Load, .Equal, .Not_Equal, .Less, .Less_Equal, .Greater, .Greater_Equal:
+			others += 1
+		case:
+			return false
+		}
+	}
+	return others <= HEADER_COPY_LIMIT
+}
+
+// Writes the instructions of the loop header `header` after the phi copies of a jump back to it, then its fused
+// compare and branch: the branch goes back into the loop, or out of it, and `next_block` follows.
+ssa_emit_header_copy :: proc(em: ^Ssa_Emitter, header: ir.Block_Id, next_block: ir.Block_Id) #no_bounds_check {
+	fn := em.function
+	compare := em.fused_compares[header]
+	list := &fn.block_instructions[header]
+	for k in u32(0) ..< list.count {
+		ssa_emit_instruction(em, header, list.items[k], next_block, compare)
+	}
+}
+
 ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id, next_blk: ir.Block_Id, skip_cmp_v: ir.Value_Id) #no_bounds_check {
 	cg := em.cg
 	fn := em.function
@@ -3587,7 +3628,13 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		target := ir.Block_Id(fn.operand_a[v])
 		ssa_emit_phi_copies(em, blk, target)
 		if target != next_blk {
-			ssa_emit_jump_to(em, target)
+			// A jump back to a small loop header runs a copy of the header instead: the loop then ends with its
+			// test and one conditional jump, not a jump to the test.
+			if em.block_emitted[target] && ssa_header_rotates(em, target) {
+				ssa_emit_header_copy(em, target, next_blk)
+			} else {
+				ssa_emit_jump_to(em, target)
+			}
 		}
 
 	case .Branch:
@@ -4018,7 +4065,8 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 	raw_uses, uok := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.value_count + 1) * 4, 4)
 	raw_boff, bok1 := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.block_count + 1) * 4, 4)
 	raw_bemit, bok2 := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.block_count + 1), 1)
-	if !uok || !bok1 || !bok2 do return ssa_refuse(cg)
+	raw_fused, fused_ok := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, int(fn.block_count + 1) * size_of(ir.Value_Id), align_of(ir.Value_Id))
+	if !uok || !bok1 || !bok2 || !fused_ok do return ssa_refuse(cg)
 
 	use_counts := ([^]u32)(raw_data(raw_uses))[:fn.value_count + 1]
 	ops_buf: [ir.IR_MAX_OPERANDS]ir.Value_Id = ---
@@ -4033,6 +4081,21 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 			operand_count := ir.ir_value_operands(&fn, v, operands)
 			for j in u32(0) ..< operand_count {
 				if u32(operands[j]) < fn.value_count do use_counts[operands[j]] += 1
+			}
+		}
+	}
+	fused_compares := ([^]ir.Value_Id)(raw_data(raw_fused))[:fn.block_count + 1]
+	for b in u32(0) ..< fn.block_count + 1 do fused_compares[b] = ir.NO_VALUE
+	for oi in u32(0) ..< alloc.block_order_count {
+		blk := alloc.block_order[oi]
+		list := &fn.block_instructions[blk]
+		if list.count < 2 do continue
+		last := list.items[list.count - 1]
+		prev := list.items[list.count - 2]
+		if fn.ops[last] == .Branch && ir.ir_operand(&fn, ir.Value_Id(fn.operand_a[last])) == prev && use_counts[prev] == 1 {
+			pop := fn.ops[prev]
+			if pop == .Equal || pop == .Not_Equal || pop == .Less || pop == .Less_Equal || pop == .Greater || pop == .Greater_Equal {
+				fused_compares[blk] = prev
 			}
 		}
 	}
@@ -4154,6 +4217,7 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 		block_offsets                 = ([^]u32)(raw_data(raw_boff))[:fn.block_count + 1],
 		block_emitted                 = ([^]bool)(raw_data(raw_bemit))[:fn.block_count + 1],
 		use_counts                    = use_counts,
+		fused_compares                = fused_compares,
 		param_home_base               = param_home_base,
 		uses_ymm                      = uses_ymm,
 		static_slot_base              = static_slot_base,
@@ -4302,18 +4366,7 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 		em.block_emitted[blk] = true
 
 		list := &fn.block_instructions[blk]
-		// Check for fused compare + branch at end of block!
-		skip_cmp_v := ir.NO_VALUE
-		if list.count >= 2 {
-			last := list.items[list.count - 1]
-			prev := list.items[list.count - 2]
-			if fn.ops[last] == .Branch && ir.ir_operand(&fn, ir.Value_Id(fn.operand_a[last])) == prev && use_counts[prev] == 1 {
-				pop := fn.ops[prev]
-				if pop == .Equal || pop == .Not_Equal || pop == .Less || pop == .Less_Equal || pop == .Greater || pop == .Greater_Equal {
-					skip_cmp_v = prev
-				}
-			}
-		}
+		skip_cmp_v := fused_compares[blk]
 
 		k := u32(0)
 		for k < list.count {
