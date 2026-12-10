@@ -64,6 +64,11 @@ set_cpu_sets :: proc(process: windows.Handle, masks: []windows.GROUP_AFFINITY) -
 
 - **A build program branches on the same facts**: it reads `target.OS_MINIMUM`, sets the minimum of the program that it builds, and chooses its files or its options from it.
 
+### A build program names no DLL
+
+- **Today a build program lists the procedures of each DLL by hand** (`pe.Import_Library{library_name = "user32.dll", procedures = user32_names[:]}`, from the lists `KERNEL32_PROCEDURES`, `USER32_PROCEDURES`, ... of `std:sys/windows`), because the image of a workspace gives the name and the place of each foreign procedure (`compiler.foreign_name`, `compiler.foreign_place`) and not its library. The compiler knows the library: `formula build --target windows` reads it from the `#foreign` block (`Symbol_Info.foreign_module`).
+- **`compiler.foreign_library(workspace, index)`** gives the library of the block of a foreign procedure, `""` for `#foreign _`. `pe.file_windows` then groups the imports by DLL as `formula build` does, checks each name against the list of its DLL, and decides eager or weak from `target.OS_MINIMUM`, with the same code. Its parameter `imports` and the hand lists go: the foreign blocks are the one statement of which DLL exports a procedure, and the test that kept the hand lists equal to the blocks (`tests/windows_dll_exports.fm`) checks a list that no longer exists.
+- A DLL that the program ships (`raylib.dll`) is named by its block too, and has no export list: it is imported as written, as in `formula build`.
 ### Linux: the oldest kernel
 
 - **`target.OS_MINIMUM` on Linux is the oldest kernel that the program supports**, in the same `Os_Version` (major << 48 | minor << 32 | patch), set by the same `--os-minimum`, so `#if target.OS_MINIMUM >= linux.KERNEL_5_9` reads as on Windows. Zig keeps a range of Linux versions in its target, and its standard library chooses a syscall with `isAtLeast`; Go and Rust state one minimum kernel for each release and fall back on `ENOSYS`.
@@ -71,7 +76,7 @@ set_cpu_sets :: proc(process: windows.Handle, masks: []windows.GROUP_AFFINITY) -
 - **A missing syscall does not stop the program at its start**, as a missing import does on Windows: it fails at the call. So the guard is the answer of the call, and the minimum decides which fallbacks exist: under `#if target.OS_MINIMUM >= <kernel>` the library calls the syscall alone; below it, the library handles `ENOSYS` with its fallback.
 - **The first kernel of each syscall** comes from a source that a tool reads: the first tag of Linux whose `arch/x86/entry/syscalls/syscall_64.tbl` holds its line. A flag (`PIDFD_THREAD`) has no such table: its version is written by hand beside the constant, with the commit of Linux that added it.
 - **The floor** is decided in its step from two facts: the oldest kernel line that kernel.org maintains on that day, and the newest syscall that the library calls with no fallback. The step lists each syscall of the library with its first kernel.
-- It is a step after the steps of Windows (step 5 below).
+- It is a step after the steps of Windows (step 6 below).
 ### The PE header
 
 - `MajorOperatingSystemVersion` and `MinorOperatingSystemVersion` take the major and the minor of the minimum (10.0). The subsystem version stays as it is (see Open).
@@ -82,7 +87,8 @@ set_cpu_sets :: proc(process: windows.Handle, masks: []windows.GROUP_AFFINITY) -
 2. **The minimum.** `--os-minimum`, `target.OS_MINIMUM`, `target.Os_Version`, the names of the releases, the inheritance by workspaces, the OS version of the PE header. The writer refuses at the declaration an import newer than the minimum (step 3 moves the error to the call). `std:threads` imports `SetThreadDescription` (10.0.14393, under the floor). Changelog: Added.
 3. **Weak imports.** The slots and their resolution before `main`, `windows.available`, the guard of the checker and its error at the call; `pe.file_windows` of build programs does the same. Changelog: Added.
 4. **The library uses it** where a newer procedure helps, each with its fallback and a test of both branches.
-5. **Linux.** The first kernel of each syscall of the library, the floor, `target.OS_MINIMUM` on Linux and the names of the kernels in `std:sys/linux`; each syscall newer than the floor gets its fallback on `ENOSYS` under `#if`. Changelog: Added.
+5. **A build program names no DLL.** `compiler.foreign_library`; `pe.file_windows` groups, checks and decides each import as `formula build` does; the parameter `imports` of `pe.file_windows` and `pe.write_windows`, and the hand lists of `std:sys/windows`, go; the build programs of `examples/` and `tools/formulatool` and the tests follow. Changelog: Removed and Changed.
+6. **Linux.** The first kernel of each syscall of the library, the floor, `target.OS_MINIMUM` on Linux and the names of the kernels in `std:sys/linux`; each syscall newer than the floor gets its fallback on `ENOSYS` under `#if`. Changelog: Added.
 
 ## Open
 
