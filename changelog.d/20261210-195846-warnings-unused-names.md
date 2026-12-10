@@ -1,0 +1,3 @@
+type: Added
+
+**Warnings of an unused import and of a variable that nothing reads**: the checker names an import that no name of its file uses, ``warning: the import `os` is never used``, at the path of the `#import`, and a variable that no expression reads, ``warning: the variable `count` is never read``, at its name. A write is no read: a variable that `count = 2` or `count += 1` only writes still gets the warning. An import of a module with an `@(init)` procedure, an import named `_`, a parameter and a name `_` give none, and a name that a skipped branch of `#if` holds counts as a use. To fix one, remove the import or the variable, or name it `_` (`for _ in 0 ..< n`).
