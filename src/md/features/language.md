@@ -233,7 +233,7 @@ These built-in procedures and intrinsics have the semantics of Odin.
 - **`&u.(T)` of a union variable** is the address of the variant in the union, after the check of the tag that traps, as `u.(T)`.
 - **A local of the body takes the name of a parameter**: `x := x`.
 - **`f() or_return`** of a call whose one result is the error gives no value.
-- **The untyped constants of a ternary** take the type of the place when both fit it.
+- **The untyped constants of a ternary** take the type of the place when both fit it. Where the place gives no type, an untyped branch takes the type of the other branch, in native code and in `#run`: before 2026-12-10 `#run` kept its untyped value, so `(u8(value) if c else 200) + 100` gave 300 there and 44 in native code (`tests/run_ternary_branch_type.fm`, found by `formulatool fuzz`).
 - **`for x in f()` calls an iterator**, as in Odin: `f` gives `(T, bool)` or `(T, I, bool)`, and the loop calls it before each turn until its last result is false. The second name of the loop takes `I`.
 - **`for e in set` gives the elements of a bit set**, from the least.
 - **`a <= b` of bit sets is a subset**, `a >= b` a superset, and `<` and `>` the strict forms, as in Odin.
