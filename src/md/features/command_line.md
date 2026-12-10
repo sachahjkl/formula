@@ -79,7 +79,7 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
 - **`bench --compare <old> <new>`** reads its two names as the paths of two results files.
 - **`migrate` dry-runs by default**: `--apply` writes, `--check` fails on a finding, `--rule <name>` keeps one rule (`all` by default).
 - **A message of `formulatool` starts with `formulatool:`**, the name of the program that writes it; until 2026-12-10 each one started with `formula:`.
-- Not yet: the live region of `formulatool test` and its steps as events of `std:trace` drawn by `std:term`, as `formula test` draws its files; it prints plain lines today.
+- **`formulatool test` draws its steps as `formula test` draws its files**: a live region with the bar of the steps and the step that runs, a line for each step as it ends, then the counts and the log of each step that failed ([../infrastructure/selfhost.md](../infrastructure/selfhost.md), "The full suite").
 ### Steps 1 and 2 as built
 
 Decided on 2026-12-10 while building steps 1 and 2. Each point names what the design above left open, or where the language forced a choice.
