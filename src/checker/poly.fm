@@ -28,6 +28,101 @@ lookup_poly_val_binding :: proc(p: ^Program, name: string) -> (type_id: Type_Id,
 	}
 	return TYPE_INVALID, 0, false
 }
+
+// FNV-1a of text, 64 bits: the part of a mangled name that a `$name: string` argument gives.
+poly_string_hash :: proc "contextless" (text: string) -> u64 {
+	hash := u64(0xCBF2_9CE4_8422_2325)
+	for index in 0 ..< len(text) {
+		hash = (hash ~ u64(text[index])) * 0x0000_0100_0000_01B3
+	}
+	return hash
+}
+
+// The index of text in the table of strings of the program, or false when no entry holds it. It only reads, so a
+// worker of the parallel check calls it.
+poly_string_find :: proc(p: ^Program, text: string) -> (index: u32, found: bool) {
+	hash := poly_string_hash(text)
+	for entry, entry_index in p.poly_strings[:p.poly_string_count] {
+		if entry.hash == hash && entry.text == text do return u32(entry_index), true
+	}
+	return 0, false
+}
+
+// The index of text in the table of strings, with a new entry and its constant for a new text. A worker of the
+// parallel check adds nothing: it stops the parallel pass, as an instantiation does.
+poly_string_index :: proc(p: ^Program, text: string) -> (index: u32, ok: bool) {
+	if found_index, found := poly_string_find(p, text); found do return found_index, true
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return 0, false
+	}
+	if int(p.poly_string_count) == len(p.poly_strings) {
+		grown, grown_ok := memory.arena_allocate_slice(p.arena, Poly_String, max(64, 2 * len(p.poly_strings)))
+		if !grown_ok do return 0, false
+		for entry, entry_index in p.poly_strings do grown[entry_index] = entry
+		p.poly_strings = grown
+	}
+	if int(p.ct_value_count) >= len(p.ct_values) do return 0, false
+	copied, copied_ok := memory.arena_clone_string(p.arena, text)
+	if !copied_ok do return 0, false
+	constant := ct_value_add(p)
+	p.ct_values[constant] = Ct_Value{kind = .String, type_id = TYPE_STRING, str_val = copied}
+	index = p.poly_string_count
+	p.poly_strings[index] = Poly_String{text = copied, hash = poly_string_hash(copied), ct_id = constant}
+	p.poly_string_count += 1
+	return index, true
+}
+
+// The index in the table of strings of the constant string `node`. text_found is false when the argument is no
+// constant string; indexed is false when the parallel check must stop (a text with no entry yet) or memory ran out.
+// The text is read into a buffer of this frame first, as a worker of the parallel check owns no arena.
+poly_string_argument :: proc(p: ^Program, file_index: File_Id, node: u32) -> (index: u32, text_found: bool, indexed: bool) {
+	text_buffer: [256]u8 = ---
+	text_arena := memory.arena_make(text_buffer[:])
+	text, text_ok := eval_const_string_in(&text_arena, p, file_index, node)
+	if !text_ok {
+		if p.parallel_mode {
+			// A longer text, or no constant: the sequential pass tells which.
+			p.parallel_abort = true
+			return 0, true, false
+		}
+		text, text_ok = eval_const_string(p, file_index, node)
+		if !text_ok do return 0, false, false
+	}
+	index, indexed = poly_string_index(p, text)
+	return index, true, indexed
+}
+
+// Reports whether a value parameter of this type takes a string: `string`, or a distinct type of it.
+poly_value_is_string :: proc(p: ^Program, type_id: Type_Id) -> bool {
+	if type_id == TYPE_INVALID do return false
+	return p.types[type_unwrap_distinct(p, type_id)].kind == .String
+}
+
+// The constant of a value binding of type type_id: its text for a string, or the integer.
+poly_value_constant :: proc(p: ^Program, type_id: Type_Id, value: i64) -> Ct_Value {
+	if poly_value_is_string(p, type_id) do return Ct_Value{kind = .String, type_id = type_id, str_val = p.poly_strings[value].text}
+	return Ct_Value{kind = .Int, type_id = type_id, int_val = value}
+}
+
+// The constant that a local constant of a value binding names: the entry of a string; 0 for an integer, whose value
+// is the binding itself.
+poly_binding_ct_id :: proc(p: ^Program, binding: Poly_Binding) -> u32 {
+	if !binding.is_value || !poly_value_is_string(p, binding.type_id) do return 0
+	return p.poly_strings[binding.const_val].ct_id
+}
+
+// Writes the part of a mangled name for one argument of an instance: for a string, `s` and the hash of its text, not
+// its index, which follows the order of the instances.
+append_argument_mangle :: proc(p: ^Program, builder: ^strings.Builder, key: Type_Id, is_string: bool, value: i64) {
+	if !is_string {
+		append_type_mangle(p, builder, key)
+		return
+	}
+	_ = strings.builder_write_byte(builder, 's')
+	_, _ = strings.builder_write_hex(builder, p.poly_strings[value].hash, 16)
+}
+
 append_type_mangle :: proc(p: ^Program, builder: ^strings.Builder, tid: Type_Id) {
 	if u32(tid) >= POLY_VAL_TAG_BIT {
 		_ = strings.builder_write_byte(builder, 'v')
@@ -969,7 +1064,7 @@ eval_poly_modify_clause :: proc(
 	}
 	for oi in u32(0) ..< ordered_count {
 		if ordered_is_val[oi] {
-			ct_add_local_id(&ev, ordered_names[oi], Ct_Value{kind = .Int, type_id = ordered_val_types[oi], int_val = ordered_vals[oi]}, mod_lids[oi] + 1, call_file, call_tok)
+			ct_add_local_id(&ev, ordered_names[oi], poly_value_constant(p, ordered_val_types[oi], ordered_vals[oi]), mod_lids[oi] + 1, call_file, call_tok)
 		} else {
 			ct_add_local_id(&ev, ordered_names[oi], Ct_Value{kind = .Int, type_id = TYPE_TYPEID, int_val = i64(u32(key_types[oi]))}, mod_lids[oi] + 1, call_file, call_tok)
 		}
@@ -1169,6 +1264,14 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 				can := cf.ast.nodes[cargs[i]]
 				if p.types[val_t].kind == .Enum && can.kind == .Expr_Selector && can.a == parser.NO_NODE {
 					iv, iok = lookup_enum_member(p, val_t, node_tok_text(p, bc.file_index, can.token))
+				} else if poly_value_is_string(p, val_t) {
+					index, text_found, indexed := poly_string_argument(p, bc.file_index, cargs[i])
+					if !text_found {
+						program_error_named(p, bc.file_index, cf.ast.nodes[cargs[i]].token, "the parameter ", pname, " takes a constant string")
+						return 0, false
+					}
+					if !indexed do return 0, false
+					iv, iok = i64(index), true
 				} else {
 					iv, iok = eval_const_int(p, bc.file_index, cargs[i])
 				}
@@ -1341,7 +1444,7 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 			if int(p.local_const_count) < len(p.local_const_names) {
 				p.local_const_names[p.local_const_count] = ordered_names[oi]
 				p.local_const_vals[p.local_const_count] = ordered_vals[oi]
-				p.local_const_ct_ids[p.local_const_count] = 0
+				p.local_const_ct_ids[p.local_const_count] = poly_binding_ct_id(p, p.poly_bindings[p.poly_binding_count - 1])
 				p.local_const_count += 1
 			}
 		} else {
@@ -1383,7 +1486,7 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 	_, _ = strings.builder_write_string(&nb, tsym.name)
 	for oi in 0 ..< ordered_count {
 		_ = strings.builder_write_byte(&nb, '$')
-		append_type_mangle(p, &nb, key_types[oi])
+		append_argument_mangle(p, &nb, key_types[oi], ordered_is_val[oi] && poly_value_is_string(p, ordered_val_types[oi]), ordered_vals[oi])
 	}
 	mangled_name := strings.to_string(&nb)
 
@@ -1414,7 +1517,7 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 		for oi in 0 ..< ordered_count {
 			if ordered_is_val[oi] && int(inst_bc.local_const_count) < len(inst_bc.local_consts) && int(p.ct_value_count) < len(p.ct_values) {
 				cid := ct_value_add(p)
-				p.ct_values[cid] = Ct_Value{kind = .Int, type_id = ordered_val_types[oi], int_val = ordered_vals[oi]}
+				p.ct_values[cid] = poly_value_constant(p, ordered_val_types[oi], ordered_vals[oi])
 				inst_bc.local_consts[inst_bc.local_const_count] = Local_Const{
 					name    = ordered_names[oi],
 					ct_id   = cid,
@@ -1576,7 +1679,7 @@ instantiate_poly_proc_from_type :: proc(bc: ^Body_Checker, template_sym: u32, ex
 	_, _ = strings.builder_write_string(&nb, tsym.name)
 	for oi in 0 ..< ordered_count {
 		_ = strings.builder_write_byte(&nb, '$')
-		append_type_mangle(p, &nb, key_types[oi])
+		append_argument_mangle(p, &nb, key_types[oi], ordered_is_val[oi] && poly_value_is_string(p, ordered_val_types[oi]), ordered_vals[oi])
 	}
 	mangled_name := strings.to_string(&nb)
 
@@ -1591,7 +1694,7 @@ instantiate_poly_proc_from_type :: proc(bc: ^Body_Checker, template_sym: u32, ex
 			if int(p.local_const_count) < len(p.local_const_names) {
 				p.local_const_names[p.local_const_count] = ordered_names[oi]
 				p.local_const_vals[p.local_const_count] = ordered_vals[oi]
-				p.local_const_ct_ids[p.local_const_count] = 0
+				p.local_const_ct_ids[p.local_const_count] = poly_binding_ct_id(p, p.poly_bindings[p.poly_binding_count - 1])
 				p.local_const_count += 1
 			}
 		} else {
