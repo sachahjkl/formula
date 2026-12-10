@@ -70,36 +70,13 @@ expand_top_level_when_blocks :: proc(p: ^Program) {
 	}
 }
 
-check_program :: proc(p: ^Program) -> bool {
-	t_p1 := p.timing_clock() if p.timing_clock != nil else 0
-	// Pass 1: pre-size module symbol tables and register all top-level module symbols from initial files.
-	for mi in 0 ..< int(p.module_count) {
-		mod := &p.modules[mi]
-		if mod.is_intrinsics do continue
-		est_tokens := u32(0)
-		for fi := mod.first_file; fi < mod.first_file + mod.file_count; fi += 1 {
-			est_tokens += u32(len(p.files[fi].ast.tokens))
-		}
-		est_decls := est_tokens / TOKENS_PER_DECL_EST
-		if est_decls > SYM_HASH_PRESIZE_MIN_DECLS {
-			module_reserve_sym_hash(p, Module_Id(mi), est_decls)
-		}
-		for fi := mod.first_file; fi < mod.first_file + mod.file_count; fi += 1 {
-			register_file_decls(p, Module_Id(mi), File_Id(fi))
-		}
-	}
-
-	// Pass 1.25: expand top-level `when` declaration blocks before symbol resolution.
-	expand_top_level_when_blocks(p)
-
-	// Pass 1.5: build Context type from base fields plus all `#add_context` declarations
-	// before constants (which may contain `#run` reading `context`) are evaluated.
-	build_context_type(p)
-
-	// Pass 2a & 2b: resolve all type layouts, global types, proc signatures, and constants.
-	t_p2 := p.timing_clock() if p.timing_clock != nil else 0
-	if p.timing_clock != nil do p.timing_pass1_ns += t_p2 - t_p1
-	resolve_symbol_range(p, 1)
+// Resolves the declarations of the symbols from `sym_start`: their types, signatures and constants, then the `#insert`
+// declarations and the `#if` blocks that wait for `#run` or `#insert`, in waves until none expands, then the members of
+// the procedure groups and the module selectors and the values of the constants. `check_program` and a workspace both
+// call it, so a workspace checks the declarations that a build checks. Before 2026-12-09 a workspace resolved the
+// symbols only: an `#insert` declaration and an `#if` block that waits for `#run` declared nothing there.
+resolve_declarations :: proc(p: ^Program, sym_start: u32) {
+	if sym_start < p.symbol_count do resolve_symbol_range(p, sym_start)
 
 	// Pass 2c: expand top-level `#insert` declarations and any deferred `when` blocks in
 	// deterministic waves (supporting nested `#insert`, `#insert` inside `when`, and `when` inside `#insert`).
@@ -122,17 +99,20 @@ check_program :: proc(p: ^Program) -> bool {
 		if !expanded_any do break
 	}
 
-	// Check for unexpanded `#insert` remaining after maximum wave depth.
-	for fi := u32(0); fi < p.file_count; fi += 1 {
-		f := &p.files[fi]
-		if !f.has_decl_insert && !f.has_decl_when do continue
-		check_unexpanded_inserts_in_list(p, File_Id(fi), f.ast.nodes[f.ast.root].a)
+	// Check for unexpanded `#insert` remaining after maximum wave depth. A workspace that waits for a modification
+	// wave expands the rest in a later round.
+	if !p.waiting_mode {
+		for fi := u32(0); fi < p.file_count; fi += 1 {
+			f := &p.files[fi]
+			if !f.has_decl_insert && !f.has_decl_when do continue
+			check_unexpanded_inserts_in_list(p, File_Id(fi), f.ast.nodes[f.ast.root].a)
+		}
 	}
 
 	// Pass 2d: resolve all `proc{...}` group member lists after all proc signatures exist.
 	if p.has_proc_group_decls {
-		for sid := u32(1); sid < p.symbol_count; sid += 1 {
-			if p.symbols[sid].kind == .Proc_Group {
+		for sid := sym_start; sid < p.symbol_count; sid += 1 {
+			if p.symbols[sid].kind == .Proc_Group && !p.symbols[sid].removed {
 				resolve_proc_group_members(p, sid)
 			}
 		}
@@ -141,16 +121,81 @@ check_program :: proc(p: ^Program) -> bool {
 	// Pass 2e: validate imported module selectors inside module-level constants so unresolved
 	// `module.Missing` references never silently fold to 0.
 	if p.has_const_decls {
-		for sid := u32(1); sid < p.symbol_count; sid += 1 {
+		for sid := sym_start; sid < p.symbol_count; sid += 1 {
 			sym := &p.symbols[sid]
-			if sym.kind != .Const || sym.is_polymorphic || sym.alias_target != 0 || sym.is_foreign do continue
+			if sym.removed || sym.kind != .Const || sym.is_polymorphic || sym.alias_target != 0 || sym.is_foreign do continue
 			cf := &p.files[sym.file_index]
 			cn := cf.ast.nodes[sym.decl_node]
 			if cn.kind == .Decl_Const && cn.b != parser.NO_NODE {
 				check_const_module_selectors(p, sym.file_index, cn.b)
+				// The value of an aggregate literal is settled here, so its errors come with the check.
+				if cf.ast.nodes[cn.b].kind == .Expr_Compound {
+					_ = eval_const_symbol(p, sid)
+					if p.symbols[sid].const_is_array do const_aggregate_settle(p, sid)
+				}
 			}
 		}
 	}
+}
+
+// Checks the default values of the parameters and the values of the variables of the file, for the symbols from
+// `sym_start`. `check_program` and a workspace both call it.
+check_defaults_and_global_values :: proc(p: ^Program, sym_start: u32) {
+	if !p.has_proc_default_params && !p.has_global_decls do return
+	for sid := sym_start; sid < p.symbol_count; sid += 1 {
+		sym := &p.symbols[sid]
+		if sym.removed do continue
+		if p.has_proc_default_params && sym.kind == .Proc && !sym.is_polymorphic && !sym.is_foreign {
+			check_proc_defaults(p, sid)
+		} else if p.has_global_decls && sym.kind == .Global && !sym.is_polymorphic {
+			gf := &p.files[sym.file_index]
+			gdecl := gf.ast.nodes[sym.decl_node]
+			if gdecl.b != parser.NO_NODE {
+				gbc: Body_Checker = ---
+				body_checker_init(&gbc, p, sym.file_index, sym.module_index, 0, 0)
+				gt := check_expr(&gbc, gdecl.b, sym.type_id)
+				checker_record_any_coercion(&gbc, gdecl.b, sym.type_id, gt)
+			}
+		}
+	}
+}
+// Pass 1: pre-sizes the symbol tables of the modules and registers the top-level declarations of each file.
+// `check_program` and a workspace both call it.
+register_declarations :: proc(p: ^Program) {
+	for mi in 0 ..< int(p.module_count) {
+		mod := &p.modules[mi]
+		if mod.is_intrinsics do continue
+		est_tokens := u32(0)
+		for fi := mod.first_file; fi < mod.first_file + mod.file_count; fi += 1 {
+			est_tokens += u32(len(p.files[fi].ast.tokens))
+		}
+		est_decls := est_tokens / TOKENS_PER_DECL_EST
+		if est_decls > SYM_HASH_PRESIZE_MIN_DECLS {
+			module_reserve_sym_hash(p, Module_Id(mi), est_decls)
+		}
+		for fi := mod.first_file; fi < mod.first_file + mod.file_count; fi += 1 {
+			register_file_decls(p, Module_Id(mi), File_Id(fi))
+		}
+	}
+}
+
+// Pass 1.25 and 1.5: the top-level `when` blocks that need no `#run`, then the Context type from its base fields and
+// each `#add_context`, before constants (which may contain `#run` reading `context`) are evaluated. `check_program`
+// and a workspace both call it, before `resolve_declarations`.
+prepare_declarations :: proc(p: ^Program) {
+	expand_top_level_when_blocks(p)
+	build_context_type(p)
+}
+
+check_program :: proc(p: ^Program) -> bool {
+	t_p1 := p.timing_clock() if p.timing_clock != nil else 0
+	register_declarations(p)
+	prepare_declarations(p)
+
+	// Pass 2a & 2b: resolve all type layouts, global types, proc signatures, and constants.
+	t_p2 := p.timing_clock() if p.timing_clock != nil else 0
+	if p.timing_clock != nil do p.timing_pass1_ns += t_p2 - t_p1
+	resolve_declarations(p, 1)
 
 	// Pass 3: check top-level #assert declarations (including active `when` branches).
 	t_p3 := p.timing_clock() if p.timing_clock != nil else 0
@@ -164,23 +209,7 @@ check_program :: proc(p: ^Program) -> bool {
 	if p.error_count > 0 do return false
 
 	// Pass 3.5: typecheck default parameter expressions, global initializers, and `#add_context` defaults.
-	if p.has_proc_default_params || p.has_global_decls {
-		for sid := u32(1); sid < p.symbol_count; sid += 1 {
-			sym := &p.symbols[sid]
-			if p.has_proc_default_params && sym.kind == .Proc && !sym.is_polymorphic && !sym.is_foreign {
-				check_proc_defaults(p, sid)
-			} else if p.has_global_decls && sym.kind == .Global && !sym.is_polymorphic {
-				gf := &p.files[sym.file_index]
-				gdecl := gf.ast.nodes[sym.decl_node]
-				if gdecl.b != parser.NO_NODE {
-					gbc: Body_Checker = ---
-					body_checker_init(&gbc, p, sym.file_index, sym.module_index, 0, 0)
-					gt := check_expr(&gbc, gdecl.b, sym.type_id)
-					checker_record_any_coercion(&gbc, gdecl.b, sym.type_id, gt)
-				}
-			}
-		}
-	}
+	check_defaults_and_global_values(p, 1)
 	if p.context_type != TYPE_INVALID {
 		ctx_first := p.types[p.context_type].first_field
 		for ci in 0 ..< int(p.context_default_count) {
@@ -742,7 +771,7 @@ run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32,
 	handles: [MAX_COMPILER_THREADS]threads.Thread
 	spawned := 0
 	for wi in 1 ..< worker_count {
-		th, tok := threads.thread_spawn(pass4_worker_entry, rawptr(&workers[wi]))
+		th, tok := threads.thread_spawn(pass4_worker_entry, rawptr(&workers[wi]), COMPILER_STACK_SIZE)
 		if tok {
 			handles[spawned] = th
 			spawned += 1
@@ -771,12 +800,7 @@ run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32,
 		r := results[idx]
 		if !r.deferred && r.ctx_count > 0 {
 			w_edges := workers[r.worker_idx].ctx_calls
-			for ei in u32(0) ..< r.ctx_count {
-				if int(p.context_call_count) < len(p.context_calls) {
-					p.context_calls[p.context_call_count] = w_edges[r.ctx_start + ei]
-					p.context_call_count += 1
-				}
-			}
+			for ei in u32(0) ..< r.ctx_count do context_call_push(p, w_edges[r.ctx_start + ei])
 			results[idx].ctx_count = 0
 		}
 	}

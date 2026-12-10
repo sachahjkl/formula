@@ -43,7 +43,8 @@ expr_is_untyped_const_int :: proc(bc: ^Body_Checker, node: u32) -> bool {
 	if n.kind == .Expr_Binary {
 		tk := f.ast.tokens[n.token].kind
 		if tk == .Plus || tk == .Minus || tk == .Star || tk == .Slash || tk == .Percent || tk == .Percent_Percent || tk == .Ampersand || tk == .Pipe || tk == .Tilde || tk == .Ampersand_Tilde || tk == .Shift_Left || tk == .Shift_Right {
-			return expr_is_untyped_const_int(bc, n.a) && expr_is_untyped_const_int(bc, n.b)
+			// The right operand first, the short one in a chain that the parser builds to the left (`eval_const_int`).
+			return expr_is_untyped_const_int(bc, n.b) && expr_is_untyped_const_int(bc, n.a)
 		}
 	}
 	return false
@@ -409,6 +410,26 @@ eval_const_string_in :: proc(arena: ^memory.Arena, p: ^Program, file_index: File
 		if !cok do return "", false
 		if cv != 0 do return eval_const_string_in(arena, p, file_index, n.b)
 		return eval_const_string_in(arena, p, file_index, n.c)
+	}
+	// A slice of a constant string at constant bounds is a constant, as an element of a constant at a constant index is
+	// (src/md/features/language.md): `"abcdefghic"[:8] + " c"` joins two constants.
+	if n.kind == .Expr_Slice && n.a != parser.NO_NODE {
+		text, text_ok := eval_const_string_in(arena, p, file_index, n.a)
+		if !text_ok do return "", false
+		low := i64(0)
+		high := i64(len(text))
+		if n.b != parser.NO_NODE {
+			value, value_ok := eval_const_int(p, file_index, n.b)
+			if !value_ok do return "", false
+			low = value
+		}
+		if n.c != parser.NO_NODE {
+			value, value_ok := eval_const_int(p, file_index, n.c)
+			if !value_ok do return "", false
+			high = value
+		}
+		if low < 0 || low > high || high > i64(len(text)) do return "", false
+		return text[low:high], true
 	}
 	if n.kind == .Expr_Run {
 		if p.parallel_mode {
@@ -1038,7 +1059,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 		}
 		if efi, enode, _, ezero, eok := resolve_const_aggregate_node(p, file_index, node); eok {
 			if ezero do return 0, true
-			return eval_const_int(p, efi, enode)
+			return eval_const_projection_int(p, file_index, node, efi, enode)
 		}
 		// Qualified enum `mod.EnumType.Member`.
 		if base_node.kind == .Expr_Selector && base_node.a != parser.NO_NODE {
@@ -1062,7 +1083,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 	if n.kind == .Expr_Index {
 		if efi, enode, _, ezero, eok := resolve_const_aggregate_node(p, file_index, node); eok {
 			if ezero do return 0, true
-			return eval_const_int(p, efi, enode)
+			return eval_const_projection_int(p, file_index, node, efi, enode)
 		}
 		return 0, false
 	}
@@ -1415,8 +1436,13 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 			if !rok do return 0, false
 			return 1 if rv != 0 else 0, true
 		}
-		lv, lok := eval_const_int(p, file_index, n.a)
+		// The right operand first: in a chain that the parser builds to the left (`x * 1 + x * 2 + ...`) it is the short
+		// one, so a chain that is no constant fails at each level at once, not after a walk of its left spine, which made a
+		// chain of n terms cost n * n. A comparison and an implicit enumeration member need both operands below.
 		rv, rok := eval_const_int(p, file_index, n.b)
+		comparison := tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal
+		if !rok && !comparison && !(f.ast.nodes[n.b].kind == .Expr_Selector && f.ast.nodes[n.b].a == parser.NO_NODE) do return 0, false
+		lv, lok := eval_const_int(p, file_index, n.a)
 		if !lok && rok && f.ast.nodes[n.a].kind == .Expr_Selector && f.ast.nodes[n.a].a == parser.NO_NODE {
 			et := const_expr_enum_type(p, file_index, n.b)
 			if et != TYPE_INVALID {
@@ -1458,10 +1484,20 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 			}
 			return 0, false
 		}
-		// Set operations and subset comparisons for constant bit_set values (literals or named constants).
-		lhs_et := infer_const_explicit_type(p, file_index, n.a)
-		rhs_et := infer_const_explicit_type(p, file_index, n.b)
-		lhs_is_bs := (lhs_et != TYPE_INVALID && p.types[type_unwrap_distinct(p, lhs_et)].kind == .Bit_Set) || (rhs_et != TYPE_INVALID && p.types[type_unwrap_distinct(p, rhs_et)].kind == .Bit_Set)
+		// Set operations and subset comparisons for constant bit_set values (literals or named constants). The types decide
+		// a set operation and an unsigned division or comparison; each is a walk of its operand, and the left one is the long
+		// one in a chain built to the left. So the left type is read only when the right one leaves the answer open: an
+		// operand of a set operation is a set on each side, and an untyped set literal `{.A}` has no type of its own.
+		set_operator := tk == .Plus || tk == .Pipe || tk == .Minus || tk == .Ampersand_Tilde || tk == .Ampersand || tk == .Tilde || comparison
+		unsigned_operator := tk == .Slash || tk == .Percent || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal
+		rhs_et := infer_const_explicit_type(p, file_index, n.b) if set_operator || unsigned_operator else TYPE_INVALID
+		right_is_set := rhs_et != TYPE_INVALID && p.types[type_unwrap_distinct(p, rhs_et)].kind == .Bit_Set
+		right_is_untyped_literal := f.ast.nodes[n.b].kind == .Expr_Compound && f.ast.nodes[n.b].a == parser.NO_NODE
+		lhs_et := TYPE_INVALID
+		if unsigned_operator || (set_operator && !right_is_set && rhs_et == TYPE_INVALID && right_is_untyped_literal) {
+			lhs_et = infer_const_explicit_type(p, file_index, n.a)
+		}
+		lhs_is_bs := (lhs_et != TYPE_INVALID && p.types[type_unwrap_distinct(p, lhs_et)].kind == .Bit_Set) || right_is_set
 		if lhs_is_bs {
 			lm := u64(lv)
 			rm := u64(rv)
@@ -1607,16 +1643,15 @@ resolve_const_aggregate_node :: proc(p: ^Program, file_index: File_Id, node: u32
 		}
 		name := node_tok_text(p, file_index, n.token)
 		sym := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
-		if sym != 0 && p.symbols[sym].kind == .Const {
-			_ = eval_const_symbol(p, sym)
-			cs := p.symbols[resolve_symbol_alias(p, sym)]
-			if cs.const_is_array && cs.type_id != TYPE_INVALID && cs.const_ct_id == 0 {
-				cf := &p.files[cs.file_index]
-				cdecl := cf.ast.nodes[cs.decl_node]
-				return cs.file_index, cdecl.b, cs.type_id, false, true
-			}
-		}
+		if sym != 0 && p.symbols[sym].kind == .Const do return const_symbol_initializer(p, sym)
 		return 0, parser.NO_NODE, TYPE_INVALID, false, false
+	}
+	if n.kind == .Expr_Compound {
+		// A typed literal is its own initializer, so a field of it is a constant: `Look{...}.foreground`.
+		if n.a == parser.NO_NODE do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+		literal_type := resolve_compound_const_type(p, file_index, node)
+		if literal_type == TYPE_INVALID do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+		return file_index, node, literal_type, false, true
 	}
 	if n.kind == .Expr_Selector && n.a != parser.NO_NODE {
 		member := node_tok_text(p, file_index, n.token)
@@ -1625,19 +1660,11 @@ resolve_const_aggregate_node :: proc(p: ^Program, file_index: File_Id, node: u32
 			tmod, is_imp := lookup_import(p, file_index, node_tok_text(p, file_index, base_ast.token))
 			if is_imp {
 				sym := lookup_module_symbol(p, tmod, member)
-				if sym != 0 && p.symbols[sym].kind == .Const {
-					_ = eval_const_symbol(p, sym)
-					cs := p.symbols[resolve_symbol_alias(p, sym)]
-					if cs.const_is_array && cs.type_id != TYPE_INVALID && cs.const_ct_id == 0 {
-						cf := &p.files[cs.file_index]
-						cdecl := cf.ast.nodes[cs.decl_node]
-						return cs.file_index, cdecl.b, cs.type_id, false, true
-					}
-				}
+				if sym != 0 && p.symbols[sym].kind == .Const do return const_symbol_initializer(p, sym)
 				return 0, parser.NO_NODE, TYPE_INVALID, false, false
 			}
 		}
-		bfi, bnode, btid, bzero, bok := resolve_const_aggregate_node(p, file_index, n.a)
+		bfi, bnode, btid, bzero, bok := resolve_const_aggregate_literal(p, file_index, n.a)
 		if !bok do return 0, parser.NO_NODE, TYPE_INVALID, false, false
 		ut := type_unwrap_distinct(p, btid)
 		ensure_type_layout(p, ut)
@@ -1713,7 +1740,7 @@ resolve_const_aggregate_node :: proc(p: ^Program, file_index: File_Id, node: u32
 	if n.kind == .Expr_Index && n.a != parser.NO_NODE && n.b != parser.NO_NODE {
 		iv, iok := eval_const_int(p, file_index, n.b)
 		if !iok do return 0, parser.NO_NODE, TYPE_INVALID, false, false
-		bfi, bnode, btid, bzero, bok := resolve_const_aggregate_node(p, file_index, n.a)
+		bfi, bnode, btid, bzero, bok := resolve_const_aggregate_literal(p, file_index, n.a)
 		if !bok do return 0, parser.NO_NODE, TYPE_INVALID, false, false
 		ut := type_unwrap_distinct(p, btid)
 		ensure_type_layout(p, ut)
@@ -1751,6 +1778,315 @@ resolve_const_aggregate_node :: proc(p: ^Program, file_index: File_Id, node: u32
 	return 0, parser.NO_NODE, TYPE_INVALID, false, false
 }
 
+CONSTANT_DEPENDS_ON_ITSELF :: "this declaration depends on itself"
+
+// The error of a declaration that depends on itself, at its name, once: the checks of the program meet a cycle again
+// each time they read a declaration of it, and a cycle of two constants gave 48 copies of the error.
+declaration_cycle_error :: proc(p: ^Program, sym_id: u32) {
+	sym := &p.symbols[sym_id]
+	if sym.cycle_reported do return
+	sym.cycle_reported = true
+	program_error(p, sym.file_index, p.files[sym.file_index].ast.nodes[sym.decl_node].token, CONSTANT_DEPENDS_ON_ITSELF)
+}
+
+// The constant whose fields or elements `node` reads: `TABLE` of `TABLE[1].x`, of `module.TABLE[1]` too. 0 for another
+// base, such as a typed literal.
+const_projection_root :: proc(p: ^Program, file_index: File_Id, node: u32) -> u32 {
+	f := &p.files[file_index]
+	current := node
+	for current != parser.NO_NODE {
+		n := f.ast.nodes[current]
+		if n.kind == .Expr_Ident {
+			if int(current) < len(f.node_symbols) {
+				named := f.node_symbols[current]
+				if named >= LOCAL_SYMBOL_BASE || node_sym_is_using_field(named) do return 0
+			}
+			named := lookup_module_symbol_in_file(p, f.module_index, file_index, node_tok_text(p, file_index, n.token))
+			if named == 0 || p.symbols[named].kind != .Const do return 0
+			return resolve_symbol_alias(p, named)
+		}
+		if n.kind != .Expr_Selector && n.kind != .Expr_Index do return 0
+		if n.a == parser.NO_NODE do return 0
+		base := f.ast.nodes[n.a]
+		if n.kind == .Expr_Selector && base.kind == .Expr_Ident {
+			if module, is_import := lookup_import(p, file_index, node_tok_text(p, file_index, base.token)); is_import {
+				named := lookup_module_symbol(p, module, node_tok_text(p, file_index, n.token))
+				if named == 0 || p.symbols[named].kind != .Const do return 0
+				return resolve_symbol_alias(p, named)
+			}
+		}
+		current = n.a
+	}
+	return 0
+}
+
+// Marks the constant `root` busy while an element or a field of it is evaluated, so an element that reads `root` again
+// is a cycle: an error at the declaration of `root`, as a cycle of declarations gives (`tests/error_cycle.fm`). Before
+// 2026-12-09 it recursed until the stack ran out. A worker of pass 4 shares the symbols, so it marks nothing: the check
+// of the constants on the main thread (pass 2e) evaluates each element of each record constant first and reports each
+// cycle before any body.
+const_projection_enter :: proc(p: ^Program, root: u32) -> bool {
+	sym := &p.symbols[root]
+	if sym.const_busy {
+		declaration_cycle_error(p, root)
+		return false
+	}
+	sym.const_busy = true
+	return true
+}
+
+// `eval_const_int` of `element_node`, which `node` reads in a constant (`const_projection_enter`).
+eval_const_projection_int :: proc(p: ^Program, file_index: File_Id, node: u32, element_file: File_Id, element_node: u32) -> (value: i64, ok: bool) {
+	root := const_projection_root(p, file_index, node)
+	if root == 0 || p.parallel_mode do return eval_const_int(p, element_file, element_node)
+	if !const_projection_enter(p, root) do return 0, false
+	value, ok = eval_const_int(p, element_file, element_node)
+	p.symbols[root].const_busy = false
+	return value, ok
+}
+
+// `eval_const_float` of `element_node`, which `node` reads in a constant (`const_projection_enter`).
+eval_const_projection_float :: proc(p: ^Program, file_index: File_Id, node: u32, element_file: File_Id, element_node: u32) -> (value: f64, ok: bool) {
+	root := const_projection_root(p, file_index, node)
+	if root == 0 || p.parallel_mode do return eval_const_float(p, element_file, element_node)
+	if !const_projection_enter(p, root) do return 0, false
+	value, ok = eval_const_float(p, element_file, element_node)
+	p.symbols[root].const_busy = false
+	return value, ok
+}
+// The initializer of the aggregate constant `sym`: its compound literal, or, for a constant whose value is the name, a
+// field or an element of another constant (`DIRECT :: THEME.accent.foreground`), the node that its value names. A
+// value of `#run` or `#insert` has no initializer node.
+const_symbol_initializer :: proc(p: ^Program, sym: u32) -> (elem_fi: File_Id, elem_node: u32, elem_type: Type_Id, is_zero: bool, ok: bool) {
+	_ = eval_const_symbol(p, sym)
+	cs := &p.symbols[resolve_symbol_alias(p, sym)]
+	cf := &p.files[cs.file_index]
+	cdecl := cf.ast.nodes[cs.decl_node]
+	if cdecl.kind != .Decl_Const || cdecl.b == parser.NO_NODE do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+	if cs.const_is_array {
+		// A literal that `const_aggregate_settle` evaluated keeps its nodes, which give the same value.
+		if cs.type_id == TYPE_INVALID || cf.ast.nodes[cdecl.b].kind != .Expr_Compound do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+		return cs.file_index, cdecl.b, cs.type_id, false, true
+	}
+	// A scalar or a string has no fields, and a busy constant names itself.
+	if cs.const_evaluated || cs.const_busy do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+	cs.const_busy = true
+	efi, enode, etype, ezero, eok := resolve_const_aggregate_node(p, cs.file_index, cdecl.b)
+	cs.const_busy = false
+	return efi, enode, etype, ezero, eok
+}
+
+// `resolve_const_aggregate_node`, then the node that its value names, until a compound literal: an element of a constant
+// can be the name, a field or an element of another constant (`COLORS :: [2]Color{PINK, THEME.accent.foreground}`).
+// A chain that comes back to a node is a constant that holds itself: it resolves to nothing.
+resolve_const_aggregate_literal :: proc(p: ^Program, file_index: File_Id, node: u32) -> (elem_fi: File_Id, elem_node: u32, elem_type: Type_Id, is_zero: bool, ok: bool) {
+	efi, enode, etype, ezero, eok := resolve_const_aggregate_node(p, file_index, node)
+	steps := 0
+	node_total := -1
+	for eok && !ezero && enode != parser.NO_NODE && p.files[efi].ast.nodes[enode].kind != .Expr_Compound {
+		next_fi, next_node, _, next_zero, next_ok := resolve_const_aggregate_node(p, efi, enode)
+		if !next_ok do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+		// Each step reaches another node, so a chain longer than the nodes of the program is a cycle.
+		steps += 1
+		if node_total < 0 {
+			node_total = 0
+			for fi in 0 ..< int(p.file_count) do node_total += len(p.files[fi].ast.nodes)
+		}
+		if steps > node_total do return 0, parser.NO_NODE, TYPE_INVALID, false, false
+		efi, enode, ezero = next_fi, next_node, next_zero
+	}
+	return efi, enode, etype, ezero, eok
+}
+
+// Whether the code generator writes the value of `node`, of type `tid`, from the syntax tree (`write_const_expr_into`,
+// src/codegen/state.fm). It writes a compound literal of such elements, the name, a field or an element of a constant
+// (`resolve_const_aggregate_literal`), and a scalar that `eval_const_int`, `eval_const_float` or `eval_const_string`
+// gives. Another form (a conversion, a ternary, a `#run`, a call, a variable) has no such value: the interpreter
+// evaluates the constant (`const_aggregate_settle`). This procedure follows the cases of the writer, in its order.
+const_initializer_is_written :: proc(p: ^Program, file_index: File_Id, tid: Type_Id, node: u32) -> bool {
+	if node == parser.NO_NODE do return true
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	utid := type_unwrap_distinct(p, tid)
+	ensure_type_layout(p, utid)
+	t := p.types[utid]
+	#partial switch t.kind {
+	case .String:
+		_, ok := eval_const_string(p, file_index, node)
+		return ok
+	case .Cstring:
+		if n.kind == .Expr_Nil do return true
+		_, ok := eval_const_string(p, file_index, node)
+		return ok
+	case .Proc:
+		if n.kind == .Expr_Nil || n.kind == .Expr_Proc_Lit do return true
+		psym := u32(0)
+		if n.kind == .Expr_Ident || (n.kind == .Expr_Selector && n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident) {
+			psym = f.node_symbols[node]
+			if psym == 0 do psym = const_initializer_named_symbol(p, file_index, node)
+		}
+		return psym > 0 && psym < CT_SYMBOL_BASE && p.symbols[psym].kind == .Proc
+	case .Pointer, .Rawptr:
+		if n.kind == .Expr_Nil do return true
+		if n.kind == .Expr_Unary && f.ast.tokens[n.token].kind == .Ampersand && n.a != parser.NO_NODE {
+			target := const_initializer_named_symbol(p, file_index, n.a)
+			if target > 0 && target < CT_SYMBOL_BASE {
+				target = resolve_symbol_alias(p, target)
+				return p.symbols[target].kind == .Global || (p.symbols[target].kind == .Const && p.symbols[target].const_is_array)
+			}
+			return false
+		}
+		_, ok := eval_const_int(p, file_index, node)
+		return ok
+	}
+	is_aggregate := t.kind == .Struct || t.kind == .Array || t.kind == .Simd || t.kind == .Union || t.kind == .Bit_Set || t.kind == .Bit_Field || t.kind == .Slice
+	if is_aggregate && n.kind != .Expr_Compound {
+		named := const_initializer_named_symbol(p, file_index, node)
+		if node_sym_is_ct(named) do return true
+		if named > 0 && named < CT_SYMBOL_BASE && p.symbols[named].kind == .Const {
+			named = resolve_symbol_alias(p, named)
+			if p.symbols[named].const_is_array {
+				const_aggregate_settle(p, named)
+				return true
+			}
+		}
+		if n.kind == .Expr_Ident || n.kind == .Expr_Selector || n.kind == .Expr_Index {
+			efi, enode, _, ezero, eok := resolve_const_aggregate_literal(p, file_index, node)
+			if eok do return ezero || const_initializer_is_written(p, efi, tid, enode)
+		}
+		// An array of bytes or a slice can take a string.
+		if t.kind == .Array || t.kind == .Simd || t.kind == .Slice {
+			_, ok := eval_const_string(p, file_index, node)
+			return ok
+		}
+		// A union takes the value of a variant, and a bit set or a bit field is a scalar: the cases below give them.
+		if t.kind == .Struct do return false
+	}
+	#partial switch t.kind {
+	case .Enum:
+		if n.kind == .Expr_Selector && n.a == parser.NO_NODE {
+			_, ok := lookup_enum_member(p, utid, node_tok_text(p, file_index, n.token))
+			return ok
+		}
+	case .Bit_Set, .Bit_Field:
+		if n.kind == .Expr_Compound {
+			element_type := type_unwrap_distinct(p, t.element_type)
+			position := u32(0)
+			for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+				en := f.ast.nodes[cur]
+				value_node := cur
+				value_type := element_type
+				if t.kind == .Bit_Field {
+					field_index := u32(0)
+					found := false
+					if en.kind == .Field_Init {
+						field_index, found = lookup_bit_field_member(p, utid, node_tok_text(p, file_index, en.token))
+						value_node = en.a
+					} else if position < t.field_count {
+						field_index = t.first_field + position
+						position += 1
+						found = true
+					}
+					if !found do return false
+					value_type = type_unwrap_distinct(p, p.fields[field_index].type_id)
+				}
+				vn := f.ast.nodes[value_node]
+				if vn.kind == .Expr_Selector && vn.a == parser.NO_NODE && p.types[value_type].kind == .Enum {
+					if _, ok := lookup_enum_member(p, value_type, node_tok_text(p, file_index, vn.token)); !ok do return false
+				} else if _, ok := eval_const_int(p, file_index, value_node); !ok {
+					return false
+				}
+			}
+			return true
+		}
+	case .Union:
+		if n.kind == .Expr_Nil || (n.kind == .Expr_Compound && n.a == parser.NO_NODE && n.b == parser.NO_NODE) do return true
+		variant := u32(0)
+		if t.field_count > 1 {
+			variant = t.field_count
+			node_type := f.node_types[node]
+			for i in u32(0) ..< t.field_count {
+				if p.fields[t.first_field + i].type_id == node_type {
+					variant = i
+					break
+				}
+			}
+		}
+		if variant >= t.field_count do return false
+		return const_initializer_is_written(p, file_index, p.fields[t.first_field + variant].type_id, node)
+	case .Struct:
+		position := u32(0)
+		for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			en := f.ast.nodes[cur]
+			if en.kind == .Field_Init {
+				field_type, _, found := lookup_struct_field_deep(p, utid, node_tok_text(p, file_index, en.token))
+				if !found || !const_initializer_is_written(p, file_index, field_type, en.a) do return false
+			} else {
+				for position < t.field_count && p.fields[t.first_field + position].is_placed do position += 1
+				if position >= t.field_count do return false
+				if !const_initializer_is_written(p, file_index, p.fields[t.first_field + position].type_id, cur) do return false
+				position += 1
+			}
+		}
+		return true
+	case .Slice, .Array, .Simd:
+		for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+			en := f.ast.nodes[cur]
+			value_node := en.a if en.kind == .Field_Init else cur
+			if en.kind == .Field_Init {
+				if _, ok := eval_field_init_key_int(p, file_index, cur, t.index_enum if t.kind != .Slice else TYPE_INVALID); !ok do return false
+			}
+			if !const_initializer_is_written(p, file_index, t.element_type, value_node) do return false
+		}
+		return true
+	}
+	if type_is_float(p, utid) {
+		_, ok := eval_const_float(p, file_index, node)
+		return ok
+	}
+	_, ok := eval_const_int(p, file_index, node)
+	return ok
+}
+
+// The symbol that a name or `module.name` in a constant initializer names, as the code generator finds it: the symbol
+// of the node, else the lookup of the name. 0 for another form.
+const_initializer_named_symbol :: proc(p: ^Program, file_index: File_Id, node: u32) -> u32 {
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Ident {
+		named := f.node_symbols[node]
+		if named == 0 do named = lookup_module_symbol_in_file(p, f.module_index, file_index, node_tok_text(p, file_index, n.token))
+		return named
+	}
+	if n.kind == .Expr_Selector && n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident {
+		if module, is_import := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[n.a].token)); is_import {
+			return lookup_module_symbol(p, module, node_tok_text(p, file_index, n.token))
+		}
+	}
+	return 0
+}
+
+// Gives the aggregate constant `sym_id` a value that the code generator writes: its literal when
+// `const_initializer_is_written` holds, else the value of the interpreter in `const_ct_id`. A value that reads a variable
+// or calls a procedure outside `#run` is an error, so no element of a constant is a zero that nobody wrote.
+const_aggregate_settle :: proc(p: ^Program, sym_id: u32) {
+	sym := &p.symbols[sym_id]
+	if sym.const_settled do return
+	sym.const_settled = true
+	if !sym.const_is_array || sym.const_ct_id != 0 || sym.type_id == TYPE_INVALID do return
+	f := &p.files[sym.file_index]
+	decl := f.ast.nodes[sym.decl_node]
+	if decl.kind != .Decl_Const || decl.b == parser.NO_NODE do return
+	errors_before := p.error_count
+	if const_initializer_is_written(p, sym.file_index, sym.type_id, decl.b) do return
+	// An error of an element (a cycle) is the error of the constant: the interpreter would give it again.
+	if p.error_count > errors_before do return
+	// The constant is busy while the interpreter evaluates it, so a value that reads it again is a cycle.
+	sym.const_busy = true
+	cid, _, ok := eval_comptime_run(p, sym.file_index, decl.b, sym.type_id, nil, true)
+	p.symbols[sym_id].const_busy = false
+	if ok do p.symbols[sym_id].const_ct_id = cid
+}
 // Reports whether `node` is an untyped numeric constant expression whose value can be folded in full
 // f64 precision before a single rounding to f32/f64 (no explicit concrete float/int casts or typed consts).
 is_untyped_const_numeric_expr :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
@@ -1941,14 +2277,14 @@ eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value:
 		}
 		if efi, enode, _, ezero, eok := resolve_const_aggregate_node(p, file_index, node); eok {
 			if ezero do return f64(0), true
-			return eval_const_float(p, efi, enode)
+			return eval_const_projection_float(p, file_index, node, efi, enode)
 		}
 		return f64(0), false
 	}
 	if n.kind == .Expr_Index {
 		if efi, enode, _, ezero, eok := resolve_const_aggregate_node(p, file_index, node); eok {
 			if ezero do return f64(0), true
-			return eval_const_float(p, efi, enode)
+			return eval_const_projection_float(p, file_index, node, efi, enode)
 		}
 		return f64(0), false
 	}
@@ -2208,7 +2544,7 @@ eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
 		return eval_const_symbol_isolated(p, resolved_id)
 	}
 	if sym.const_busy {
-		program_error(p, sym.file_index, p.files[sym.file_index].ast.nodes[sym.decl_node].token, "this declaration depends on itself")
+		declaration_cycle_error(p, resolved_id)
 		return 0, false
 	}
 	sym.const_busy = true
@@ -2236,6 +2572,18 @@ eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
 			return 0, false
 		}
 		dname := node_tok_text(p, fi, vn.token)
+		// A place is a record: the interpreter gives its fields, and the code reads them from rodata as from each
+		// aggregate constant. Before 2026-12-09 the constant had no value, so `LOC.line` had no type.
+		if dname == "#location" || dname == "#caller_location" {
+			cid, _, rok := eval_comptime_run(p, fi, val_node, p.place_type)
+			sym.const_busy = false
+			if !rok do return 0, false
+			sym.const_evaluated = true
+			sym.const_is_array = true
+			sym.const_ct_id = cid
+			sym.type_id = p.place_type
+			return 0, false
+		}
 		if dname == "#load" || dname == "#file" || dname == "#procedure" {
 			s, sok := eval_const_string(p, fi, val_node)
 			sym.const_busy = false
