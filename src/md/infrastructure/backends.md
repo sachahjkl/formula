@@ -1,6 +1,6 @@
 # Backends and the compiler as a library
 
-Status: **Decided on 2026-12-09 (the choices of the owner in a session on the target architecture), amended the same day (the lowering reads no machine fact, the register allocator is a library of the register machines, the two open questions decided), not implemented.** It starts after step 4 of [one_ir.md](one_ir.md), the deletion of the AST backend, and before its step 6, WASM from the IR.
+Status: **Decided on 2026-12-09 (the choices of the owner in a session on the target architecture), amended the same day (the lowering reads no machine fact, the register allocator is a library of the register machines, the two open questions decided). Step 3 is implemented (2026-12-10, "Step 3: the table as built").** It starts after step 4 of [one_ir.md](one_ir.md), the deletion of the AST backend, and before its step 6, WASM from the IR.
 
 ## Purpose
 
@@ -27,7 +27,8 @@ Measured on the merge of the fallback branches (`fb-merge`, 2026-12-09):
 - **A backend is data and one selection.** `formula:backend` defines `Machine`: the architecture, the general, float and scratch registers, the mask of the registers that a call clobbers, the register of the context, the vector widths, the native vector operations of each lane type, the fixed operands of each `Ir_Op` and `Intrinsic_Kind`, the stack alignment, and the machine types of ELF and PE.
 - **`Program` holds one `^Machine`**, chosen once from `--target` and `--cpu`.
 - **The lowering reads no machine fact.** It emits generic operations: a vector operation of each lane type and each width of the source, a wide multiply, a block copy, a count of bits. Their IR types are the widths of the source (`Vector_256` with or without AVX2).
-- **A legalization pass of each backend** runs after the shared passes. It expands each operation that its machine lacks into the forms that the machine has: lane by lane, two halves of a wide vector, a loop for a block copy. The lane forms of [ir_vectors.md](ir_vectors.md) become the amd64 legalization. Reason: the interpreter of `#run` (step 5 of [one_ir.md](one_ir.md)) has no machine and runs the generic operations; WASM SIMD128 and arm64 NEON have other native sets than SSE2, and each would otherwise add branches to the lowering.
+- **A legalization pass of each backend** runs on the IR that the lowering gives, before the shared passes (amended in step 3). It expands each operation that its machine lacks into the forms that the machine has: lane by lane, two halves of a wide vector, a loop for a block copy. The lane forms of [ir_vectors.md](ir_vectors.md) become the amd64 legalization. Reason: the interpreter of `#run` (step 5 of [one_ir.md](one_ir.md)) has no machine and runs the generic operations; WASM SIMD128 and arm64 NEON have other native sets than SSE2, and each would otherwise add branches to the lowering.
+- **The release passes clean what the legalization writes**: SROA keeps the lanes of a lane form in registers, as it did when the lowering wrote that form. A pass that writes vector operations (the vectorizer, SLP) asks the table, so it writes only native operations. Refused: the legalization after the shared passes, the first form of this file. A lane form through a slot then keeps its slot, as no SROA runs after it, and step 3 must keep each byte of the output.
 - **The table has these readers**: the legalization pass, the cost model of the vectorizer (a release pass that must know which widths and operations are native), the checker for `has_target_feature`, the register allocator and the selection. "Has SSE2 one instruction" becomes `machine.native_vector`. `cpu_x86_64_v3` and `cpu_x86_64_v4` become `machine.vector_bytes` and the features that `has_target_feature` reads.
 - **The seam is one switch on the architecture for each procedure**: `switch machine.architecture { case .amd64: amd64.emit(...) case .arm64: arm64.emit(...) case .wasm64p32: wasm.emit(...) }`. Each case runs its legalization, then, for a register machine, the register allocator, then its selection.
 - Refused: **the lowering asks the table** (the first form of this file). The IR that `#run` and the shared passes see would then differ for each machine, and each native set would branch the lowering.
@@ -122,6 +123,88 @@ base:compiler                                                       workspaces, 
 - **The kernel files of modus that call `x86_*` take the suffix `_amd64.fm`.** They are x86 by nature, the rule of the project already puts platform code in files with a system suffix, and the scope check of the checker stays trivial.
 - Refused: **the translator wraps each call in an `#if`.** The guards would spread through files that only amd64 builds anyway.
 
+## Step 3: the table as built
+
+### What the shared stages asked
+
+Measured on 9fd2704 (2026-12-10). Each line is a read of a machine fact outside the amd64 selection (`src/codegen/ssa_emit.fm`, `x64_opcodes.fm`, `encoder.fm`, `abi.fm`):
+
+| File | Procedure | Fact |
+|---|---|---|
+| `checker/expr.fm` | `eval_has_target_feature` | `cpu_x86_64_v3`, `cpu_x86_64_v4`, the names `sse` to `avx512cd`, `bulk-memory` for WASM |
+| `checker/types.fm` | `resolve_type_node`, `#simd[auto]` | the vector width from `cpu_x86_64_v3` and `cpu_x86_64_v4` |
+| `checker/workspace.fm` | the program of a workspace | copies the two flags |
+| `ir/lower.fm` | `ir_type_from_checker` | `Vector_256` with `cpu_x86_64_v3`, `Vector_512` with `cpu_x86_64_v4` |
+| `ir/lower_expr.fm` | `lower_expr_scalar`, binary `*` | the packed product: 16-bit lanes in 16 bytes, 32-bit lanes with `cpu_x86_64_v3` |
+| `ir/lower_stmt.fm` | `lower_assign_combine`, `*=` | the same test |
+| `ir/lower_vector.fm` | `lower_vector_unary`, `lower_vector_compare`, `lower_simd_builtin` | `vector_integer_operation_native` for subtract, equal and add |
+| `ir/ir.fm` | `vector_integer_operation_native` | the packed operations of SSE2 for each lane width |
+| `ir/vectorize.fm` | `lane_scalar_type`, `lane_vector_op`, `loops_vectorize` | byte lanes and the 32-bit product with `cpu_x86_64_v3`; the width from both flags |
+| `ir/slp.fm` | `values_pair` | pairs of `f64` in 16 bytes, with no question |
+| `ir/opt_pipeline.fm` | `optimize_release`, `opt_x86_64_v3_fuse` | FMA3 and BMI1 `andn` with `cpu_x86_64_v3` |
+| `ir/x64_ra.fm` | `x64_allocate` | `Count_Ones` takes `rdx` without `cpu_x86_64_v3` (no `popcnt`) |
+| `codegen/state.fm`, `parallel.fm`, `elf_obj.fm`, `coff_obj.fm`, `executable.fm`, `modus.fm`, `workspace_img.fm` | `Codegen` | carry the two flags to the selection |
+| `driver/main.fm`, `build.fm`, `cache.fm`, `measure.fm`, `ir_dump.fm` | `--cpu`, the programs, the key of the cache | set, copy and hash the two flags; `formula ir` passed no flag to the passes |
+
+### The table
+
+`formula:backend` (`src/backend/machine.fm`) defines it:
+
+```
+Machine :: struct {
+	architecture:      Architecture,                   // amd64, arm64, wasm64p32
+	level:             u8,                             // read only by the backend of the architecture
+	vector_bytes:      u32,                            // the widest vector register
+	vector_operations: [3][VECTOR_OPERATION_COUNT]Lanes, // for 16, 32 and 64 bytes
+	vectorizer_lanes:  Lanes,
+	operations:        Operations,                     // Count_Ones, Fused_Multiply_Add, And_Not
+	features:          string,                         // the names of `has_target_feature`
+}
+```
+
+- **`vector_operations`** gives, for each width and each `Vector_Op`, the lane types for which one instruction computes a `Vector_Value`. The legalization and the vectorizer read it with `machine_vector_native`. It holds what the selection implements, not what the processor has: `pcmpeqq` exists from SSE4.1, but the amd64 selection has no 64-bit `Equal`, so the table has none.
+- **`vector_bytes`** gives `#simd[auto]` its lanes, the vectorizer its width, and the lowering the widest vector that is an IR value (below, "The machine fact that stays in the lowering").
+- **`vectorizer_lanes`** is the cost model of the vectorizer: amd64 takes byte lanes only from x86-64-v3, as the code before it did.
+- **`operations`** names the scalar forms that the passes may write and the allocator must know: the fusion pass (`opt_operations_fuse`) writes `Fma` and `And_Not` only on a machine that has them, and the allocator keeps `rdx` free at `Count_Ones` on a machine without a count instruction, whose selection writes `rdx`.
+- **`features`** holds the names that `has_target_feature` accepts, separated by spaces. The checker asks `machine_has_feature`; the names belong to the data of each architecture.
+- **`level`** is the level of the instruction set in its architecture: amd64 1, 3 and 4 for x86-64, x86-64-v3 and x86-64-v4. Only the backend of the architecture reads it: the amd64 selection chooses the VEX forms with it.
+- **One value for each target, chosen once.** The driver makes the `Machine` from `--cpu` (`amd64.machine_make`), the baseline under `--no-simd`, the machine of WASM under `--target wasm64p32`, and each `Program` points at it (`Program.machine`). A workspace takes the machine of its parent.
+- **Not yet in the table**: the registers and their classes, the clobbers of a call, the fixed operands of `Ir_Op` and `Intrinsic_Kind`, the register of the context, the stack alignment and the machine types of ELF and PE. No shared stage reads them through a table yet: `x64_ra.fm` keeps its constants until step 4 makes it the allocator of each register machine, and the writers until step 5. Each enters the table with its first shared reader.
+
+### The legalization
+
+- **`backend.legalize` is the seam of the legalization**: one switch on `machine.architecture`. amd64 runs `amd64.legalize`; the other architectures have none yet.
+- **It runs on each lowered procedure**: in `ssa_emit_procedure` before the release passes and the allocator, on each callee that the inliner lowers, and in `formula ir` before the passes. `formula ir` prints the IR before the legalization as the IR of the lowering.
+- **`amd64.legalize` rewrites each `Vector_Value` that the table lacks** into its lane form (`backend.vector_lanes_expand`, shared by each backend): each operand into a slot of the vector size, the scalar operation of each lane, each lane into a result slot, then one `Vector_Load` in place of the operation. A product of lanes is a `Multiply` of the lane type. An equality gives a lane of all ones or zero: `0 - Convert(Equal)`, as the lane form of `simd_lanes_eq`.
+- **What the lowering emits now**: `a * b` and `a *= b` on integer lanes are one `Vector_Value` `Multiply`, for each lane width; `simd_lanes_eq` on integer lanes is one `Equal`; `-v` on integer lanes is one `Subtract`. On amd64 the legalization expands the product of 8-bit and 64-bit lanes, the product of 32-bit lanes below x86-64-v3, and the equality of 64-bit lanes.
+- **The lane forms that stay in the lowering** are constructs for which the IR has no vector operation, on any machine: a shift, an integer division with its check for each lane, a remainder, a saturating operator, a comparison other than `==` of sixteen byte lanes, an equality of float lanes, and a vector with no IR type. `&~` and `&~=` also stay lane forms: the lowering does not write them as `And_Not` yet, which is no machine fact either. They give the meaning of the construct; they are no machine fact.
+- **The bytes**: the table holds the decisions that the lowering and the vectorizer made before, so the legalization expands exactly the operations that the lowering wrote as lane forms. The lane form of the legalization stores its operands as vectors, where the lowering of `a * b` lowered each operand into a slot: a program with such a product gets other bytes, with the same results and the same count of instructions in the release IR. `src/driver` and the programs of `benchmarks/` give the same bytes, in each mode and at each level of `--cpu`.
+- **One fix changes bytes at x86-64-v3 and v4**: the lane forms of the lowering took a slot of 16 bytes for a vector of 32 or 64 bytes (`op=`, the result of a call), which overwrote the frame; each slot now has the size of its vector ([ir_vectors.md](ir_vectors.md), `tests/vector_legalization_wide.fm`).
+
+### Measures (2026-12-10)
+
+- **Bytes.** The compiler of master (`build/fm`) and the compiler of this step compile the same sources to the same bytes: `src/driver` in debug, in release, at x86-64-v3 in both modes, at x86-64-v4 and under `--no-simd`; each of the 32 programs of `benchmarks/` in release, at x86-64-v3, at x86-64-v4, in debug and under `--no-simd`. `--threads 1` and `--threads 16` give the same bytes.
+- **Cost.** `perf stat -e instructions:u` of a `--threads 1` build of `src/driver`, the least of 5 runs, both compilers built by the same compiler from their sources: debug 4,114.3 M to 4,115.6 M instructions (+0.033%), release 19,234.2 M to 19,238.2 M (+0.021%). The first form of the legalization walked each instruction of each block: +0.24% in debug. A search of the byte of `Vector_Value` in the operations of the procedure (`strings.index_byte`) finds the candidates, so a procedure with no vector operation costs no walk of its blocks.
+
+### The machine fact that stays in the lowering
+
+- **`ir_type_from_checker` reads `machine.vector_bytes`**: a `#simd` of 32 or 64 bytes is a `Vector_256` or `Vector_512` value only when the machine has registers of that width; otherwise it is memory, with the lane forms of [ir_vectors.md](ir_vectors.md), "Vectors with no IR type".
+- Reason: the decision above (the widths of the source as IR types) needs a legalization of a wide vector on a narrower machine: two halves, or the value in memory. Either changes the code of each 32-byte vector at baseline, and step 3 keeps each byte. That legalization is a step of its own, with a measure of the two forms.
+- Until then, the IR that `#run` will interpret (step 5 of [one_ir.md](one_ir.md)) has the vector types of the machine of the build.
+
+### The modules
+
+- **`formula:backend`** (`src/backend/`): `Machine` and its queries, the seam of the legalization, and the lane forms. **`formula:backend/amd64`**: the three levels (`amd64.Level`, which the driver chooses from `--cpu`) and `legalize`. **`formula:backend/wasm`**: the machine of `wasm64p32`, for `has_target_feature` and `#simd[auto]`.
+- **`checker` and `ir` import `formula:backend`**: `Program` holds the `^Machine`, and the table speaks the words of the IR (`Vector_Op`, `Ir_Type`). The imports `checker` → `backend` → `ir` → `checker` form a cycle, which the language and the seed accept. The boundary of the enforcement stays: only the seam (`backend`, `codegen`) and the driver import `formula:backend/*`.
+
+### Enforcement in step 3
+
+- **`backend_boundary_check`** in `formulatool check`, its first part:
+  - no file of `src/` outside `src/backend/amd64/` names `cpu_x86_64`;
+  - no file of `src/checker/`, `src/ir/` and `src/backend/` (outside its architecture folders) names an x86 instruction fact in its code, its strings or its comments: a word that starts with `sse` or `avx`, `fma3`, `bmi1`, `bmi2`, `f16c`, `popcnt`, `lzcnt`, `tzcnt`, `andn`, a level `x86-64-v3` or `x86_64_v4`, or the mnemonic of an SSE or AVX instruction (`pmullw`, `pcmpeqb`, `movmskps`, `minsd` and their families, with the `v` of the VEX form). A word ends at `_`, so `has_avx2` holds `avx2`.
+- **`src/codegen/` is the amd64 backend of this step**, with the writers: the selection, the encoder, the opcodes and the classification of the calling conventions. Steps 4 and 5 split it, and the check then covers the shared parts.
+- **The x86 facts that step 3 leaves**, for step 6 and its register names: `ir_type_is_xmm` names a register class; `opt_addresses_fold` folds the addresses of x86 (`[base + index * scale + displacement]`, `IR_MAX_DISP`); an atomic load is a volatile `Load`, as x86 loads are acquire loads (`lower_expr.fm`); the comments of `Intrinsic_Kind` name its registers.
+
 ## Steps
 
 Each step is one commit, with the tests of both modes and the fixed points. Steps 3 to 5 change no byte of the x86-64 output: the same `stage3`, the same fixed points, the same test binaries. Compile time stays within the noise of [speed_budget.md](speed_budget.md).
@@ -130,7 +213,7 @@ Each step is one commit, with the tests of both modes and the fixed points. Step
 
 1. This file, its line in the index, and the roadmap entries.
 2. The scope rule of `x86_*` intrinsics and `#asm`, with `tests/error_x86_scope.fm`. Guard the 5 test files; count and guard the calls of modus. The rules of file names: the order of the tags, the tags of test files, and the error on an unknown `#+build` term. Changelog: Changed.
-3. `Machine` in `src/backend/`, the path of `formula:backend`, with the amd64 data. The lowering emits the generic operations, and the amd64 legalization takes the lane forms and the native-form tests out of it; the vectorizer, the checker and the allocator ask the table. No read of `cpu_x86_64_*` and no SSE2 test stays outside the table and the amd64 backend. This step changes the IR of the lowering but no byte of the amd64 output.
+3. `Machine` in `src/backend/`, the path of `formula:backend`, with the amd64 data. The lowering emits the generic operations, and the amd64 legalization takes the lane forms and the native-form tests out of it; the vectorizer, the checker and the allocator ask the table. No read of `cpu_x86_64_*` and no SSE2 test stays outside the table and the amd64 backend. This step changes the IR of the lowering but no byte of the amd64 output. Done on 2026-12-10 ("Step 3: the table as built"): `src/driver` and the programs of `benchmarks/` give the same bytes; the vector width stays a fact of the lowering.
 4. The modules: the shared allocator and stack slots in `src/backend/`; the selection of `ssa_emit.fm`, `x64_opcodes.fm` and the emit helpers of `state.fm` in `src/backend/amd64/`; the encoder and `asm.fm` in `std:arch/amd64`. Decide in this step, from the import graph, where the rest of `src/codegen` goes (`parallel.fm`, RTTI, workspace images).
 5. The writers: neutral patch kinds, and `std:binary/*` replaces `elf_obj.fm`, `pe.fm`, `coff_obj.fm` and `modus.fm` (the roadmap entry "One writer for each output format").
 6. `--target <os>-<arch>`, the arm64 `Machine`, the AAPCS64 descriptor, the stub, the reach test and `backend_boundary_check`. The release archives, the `platform:` of their signatures, `formula upgrade` and the download links of the site take the same names (`formula-<version>-linux-amd64.tar.gz`, `formula-<version>-windows-amd64.zip`); the archive of Linux stays a `.tar.gz` (the owner, 2026-12-09). Changelog: Changed (the values of `--target` and the names of the archives) and Added.
