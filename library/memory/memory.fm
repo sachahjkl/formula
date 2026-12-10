@@ -116,31 +116,45 @@ arena_scope :: proc(arena: ^Arena) #expand {
 	defer arena_reset(arena, _mark)
 }
 
-// Allocates size uninitialized bytes aligned to alignment from arena.
-arena_allocate_bytes_uninitialized :: proc "contextless" (arena: ^Arena, size: int, alignment: int = 8) -> (result: []u8, ok: bool) {
-	if arena == nil || size < 0 do return nil, false
-	if size == 0 do return nil, true
-	effective_alignment := alignment
-	if effective_alignment <= 0 do effective_alignment = 1
-	if !is_power_of_two(effective_alignment) do return nil, false
-
-	base_address := int(uintptr(raw_data(arena.buffer)))
-	current_address := base_address + arena.used
-	aligned_address := align_forward(current_address, effective_alignment)
-	start := aligned_address - base_address
-	if start < arena.used || start > len(arena.buffer) || size > len(arena.buffer) - start {
-		// The subtraction comes first, so a huge `size` fails without an overflow.
-		if start < arena.used || size > arena.reserved - start || !arena_grow(arena, start + size) do return nil, false
-	}
+// The short path of an allocation from `arena`, which is not nil: a size of at least one byte, an alignment that is a
+// power of two, and room in the committed buffer, for a few comparisons and two stores. The address of the bytes, or nil
+// for any other request, which `arena_allocate_rest` serves. `allocate_bytes` and `allocate_bytes_non_zeroed` take it
+// too, so the usual request through an arena `Allocator` makes no call; an `Allocator` with `arena_allocator_proc`
+// comes from `arena_allocator`, whose arena is never nil. One address, not a slice and a flag: a result in a register.
+// Reason for the shape: `allocate_bytes_non_zeroed` with this path inlined is 60 IR instructions, and the inliner of the
+// compiler takes at most 64 from a callee that calls (`INLINE_MAX_NONLEAF_INSTS`). A test of a nil arena here makes it
+// 62; with a second load of each field and a test of a wrapped address too, it was 66, and no caller inlined it.
+@(private)
+arena_allocate_short :: proc "contextless" (arena: ^Arena, size: int, alignment: int) -> [^]u8 {
+	if size <= 0 || alignment <= 0 || alignment & (alignment - 1) != 0 do return nil
+	// Each field is read once: the inliner counts the form before a pass merges two loads.
+	memory := ([^]u8)(raw_data(arena.buffer))
+	used := arena.used
+	// The padding to the next multiple of `alignment` is below `alignment`, so `start` cannot wrap. The subtraction
+	// comes first, so a huge `size` fails without an overflow.
+	start := used + int(-(uintptr(memory) + uintptr(used)) & uintptr(alignment - 1))
+	if size > len(arena.buffer) - start do return nil
 	end := start + size
-	slice := arena.buffer[start:end]
 	arena.used = end
 	if end > arena.touched do arena.touched = end
-	return slice, true
+	// From the buffer, not from the address: `#run` slices only memory that it knows.
+	return memory[start:]
 }
 
-// Allocates size zero-initialized bytes aligned to alignment from arena.
-arena_allocate_bytes :: proc "contextless" (arena: ^Arena, size: int, alignment: int = 8) -> (result: []u8, ok: bool) {
+// Zeroes the bytes of the last allocation of `arena` that it handed out before or that came from a non-zeroed backing
+// buffer: from `from`, its `used` before that allocation, to `touched`, its high-water mark then. The alignment
+// padding is zeroed too, so a recycled arena stays deterministic.
+@(private)
+arena_zero_reused :: proc "contextless" (arena: ^Arena, from: int, touched: int) {
+	if from >= touched do return
+	zero_end := arena.used if arena.used < touched else touched
+	bytes_zero(([^]u8)(raw_data(arena.buffer))[from:zero_end])
+}
+
+// The requests that `arena_allocate_short` leaves: no arena, a size of 0 or less, an alignment of 0 or less (taken as
+// 1) or that is no power of two, and a request past the committed buffer, which commits reserved pages.
+@(cold)
+arena_allocate_rest :: proc "contextless" (arena: ^Arena, size: int, alignment: int, zeroed: bool) -> (result: []u8, ok: bool) {
 	if arena == nil || size < 0 do return nil, false
 	if size == 0 do return nil, true
 	effective_alignment := alignment
@@ -149,22 +163,35 @@ arena_allocate_bytes :: proc "contextless" (arena: ^Arena, size: int, alignment:
 
 	from := arena.used
 	base_address := int(uintptr(raw_data(arena.buffer)))
-	current_address := base_address + from
-	aligned_address := align_forward(current_address, effective_alignment)
-	start := aligned_address - base_address
+	start := align_forward(base_address + from, effective_alignment) - base_address
 	if start < from || start > len(arena.buffer) || size > len(arena.buffer) - start {
+		// The subtraction comes first, so a huge `size` fails without an overflow.
 		if start < from || size > arena.reserved - start || !arena_grow(arena, start + size) do return nil, false
 	}
 	end := start + size
 	arena.used = end
-	// Only zero bytes that were previously handed out or came from a non-zeroed backing buffer,
-	// including alignment padding so recycled arenas stay deterministic.
-	if from < arena.touched {
-		zero_end := end if end < arena.touched else arena.touched
-		bytes_zero(arena.buffer[from:zero_end])
-	}
-	if end > arena.touched do arena.touched = end
+	touched := arena.touched
+	if end > touched do arena.touched = end
+	if zeroed && from < touched do bytes_zero(arena.buffer[from:end if end < touched else touched])
 	return arena.buffer[start:end], true
+}
+
+// Allocates size uninitialized bytes aligned to alignment from arena.
+arena_allocate_bytes_uninitialized :: proc "contextless" (arena: ^Arena, size: int, alignment: int = 8) -> (result: []u8, ok: bool) {
+	if arena == nil do return nil, false
+	if bytes := arena_allocate_short(arena, size, alignment); bytes != nil do return bytes[:size], true
+	return arena_allocate_rest(arena, size, alignment, false)
+}
+
+// Allocates size zero-initialized bytes aligned to alignment from arena.
+arena_allocate_bytes :: proc "contextless" (arena: ^Arena, size: int, alignment: int = 8) -> (result: []u8, ok: bool) {
+	if arena == nil do return nil, false
+	from, touched := arena.used, arena.touched
+	if bytes := arena_allocate_short(arena, size, alignment); bytes != nil {
+		arena_zero_reused(arena, from, touched)
+		return bytes[:size], true
+	}
+	return arena_allocate_rest(arena, size, alignment, true)
 }
 
 // Reclaims the unwritten tail of the most recent uninitialized allocation while preserving the touched high-water mark.
@@ -230,29 +257,48 @@ arena_clone_string :: proc "contextless" (arena: ^Arena, text: string) -> (resul
 // Copies a byte slice or string into newly allocated storage in an `Arena`.
 arena_clone :: proc{arena_clone_bytes, arena_clone_string}
 
-// Sets every byte in destination to zero.
+// Sets every byte in destination to zero. Below 32 bytes, two or four stores that overlap in the middle cover the count
+// with no loop: for 24 bytes, a loop of 8 bytes and a loop of bytes took 55 instructions, and the stores take 4 after 3
+// comparisons.
 bytes_zero :: proc "contextless" (destination: []u8) #no_bounds_check {
 	count := len(destination)
-	if count == 0 do return
+	bytes := raw_data(destination)
 	if count >= 256 {
-		intrinsics.mem_zero(raw_data(destination), count)
+		intrinsics.mem_zero(bytes, count)
 		return
 	}
-	offset := 0
-	for offset + 32 <= count {
-		intrinsics.unaligned_store((^u64)(&destination[offset]), 0)
-		intrinsics.unaligned_store((^u64)(&destination[offset + 8]), 0)
-		intrinsics.unaligned_store((^u64)(&destination[offset + 16]), 0)
-		intrinsics.unaligned_store((^u64)(&destination[offset + 24]), 0)
-		offset += 32
-	}
-	for offset + 8 <= count {
-		intrinsics.unaligned_store((^u64)(&destination[offset]), 0)
-		offset += 8
-	}
-	for offset < count {
-		destination[offset] = 0
-		offset += 1
+	if count >= 32 {
+		offset := 0
+		for offset + 32 <= count {
+			intrinsics.unaligned_store((^u64)(&bytes[offset]), 0)
+			intrinsics.unaligned_store((^u64)(&bytes[offset + 8]), 0)
+			intrinsics.unaligned_store((^u64)(&bytes[offset + 16]), 0)
+			intrinsics.unaligned_store((^u64)(&bytes[offset + 24]), 0)
+			offset += 32
+		}
+		// The last 32 bytes, over some that the loop zeroed.
+		if offset < count {
+			intrinsics.unaligned_store((^u64)(&bytes[count - 32]), 0)
+			intrinsics.unaligned_store((^u64)(&bytes[count - 24]), 0)
+			intrinsics.unaligned_store((^u64)(&bytes[count - 16]), 0)
+			intrinsics.unaligned_store((^u64)(&bytes[count - 8]), 0)
+		}
+	} else if count >= 16 {
+		intrinsics.unaligned_store((^u64)(&bytes[0]), 0)
+		intrinsics.unaligned_store((^u64)(&bytes[8]), 0)
+		intrinsics.unaligned_store((^u64)(&bytes[count - 16]), 0)
+		intrinsics.unaligned_store((^u64)(&bytes[count - 8]), 0)
+	} else if count >= 8 {
+		intrinsics.unaligned_store((^u64)(&bytes[0]), 0)
+		intrinsics.unaligned_store((^u64)(&bytes[count - 8]), 0)
+	} else if count >= 4 {
+		intrinsics.unaligned_store((^u32)(&bytes[0]), 0)
+		intrinsics.unaligned_store((^u32)(&bytes[count - 4]), 0)
+	} else if count > 0 {
+		// 1 to 3 bytes: the first, the middle and the last.
+		bytes[0] = 0
+		bytes[count / 2] = 0
+		bytes[count - 1] = 0
 	}
 }
 
