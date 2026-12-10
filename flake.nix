@@ -61,24 +61,9 @@
         unset FORMULA_ROOT
         cd "$TMPDIR"
         test "$($out/bin/formula --version)" = "formula ${finalAttrs.version} by Froment Software"
-        cat > "$TMPDIR/nix_smoke.fm" <<'EOF'
-        #module nix_smoke
-
-        #import "std:memory"
-        #import "std:path"
-        #import "std:temporal"
-
-        // run: check_pkg() == 1
-        check_pkg :: proc() -> int {
-          backing: [512]u8
-          arena := memory.arena_make(backing[:])
-          joined := path.join("a/b", "main.fm", allocator = memory.arena_allocator(&arena))
-          if joined != "a/b/main.fm" do return 0
-          if temporal.to_milliseconds(temporal.Second) != 1000 do return 0
-          return 1
-        }
-        EOF
-        $out/bin/formula test "$TMPDIR/nix_smoke.fm"
+        # The test lives in tests/, so the suite runs it and it keeps the form of the tests.
+        cp ${./tests/install_smoke.fm} "$TMPDIR/install_smoke.fm"
+        $out/bin/formula test "$TMPDIR/install_smoke.fm"
         runHook postInstallCheck
       '';
       meta = {
