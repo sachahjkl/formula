@@ -4,6 +4,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
+- **One trace of the compiler**: the facts that the command line shows (spans of builds, phases, files and procedures, counters, diagnostics) become one trace, and the terminal, the JSON lines, the Perfetto timeline of `--trace`, the language provider and `formula measure` each read it as a sink, so no reader keeps its own copy of the facts ([src/md/infrastructure/trace.md](src/md/infrastructure/trace.md)).
 - **One IR for every path**: debug, release, `#run` and WASM read the same SSA IR, so they agree by construction and a new construct is written once. The plan removes the AST readers in six measured steps; since step 4 the x86-64 code has one generator, and `#run` and WASM remain ([src/md/infrastructure/one_ir.md](src/md/infrastructure/one_ir.md)).
 
 ## Next

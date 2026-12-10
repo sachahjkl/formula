@@ -34,6 +34,7 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
 
   A command reads no global. The options of the target (the system, the processor, the mode) are fields of its record.
 - **A `Reporter` receives events as data**: a phase starts or ends, a counter moves (files read, procedures generated, tests done), a diagnostic, a result. Each event is a record; the reporter does not format.
+- **These events are the trace of the compiler**, not a part of the command line ([../infrastructure/trace.md](../infrastructure/trace.md)): each reporter is one sink of the trace, as the Chrome trace of `--trace`, the language provider and `formula measure` are.
 - **Four reporters**: the terminal of a person ([terminal.md](terminal.md)), JSON lines for a tool or CI (`--format json`), the language provider, and a recorder for the tests of the compiler, which compare the events.
 - **The workers of the compiler never wait on a reporter.** They raise counters; the reporter reads them on its own schedule. The order of the events that a result depends on (diagnostics, results) is the order of the source, for any count of threads.
 
