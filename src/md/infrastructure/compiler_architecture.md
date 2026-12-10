@@ -34,8 +34,8 @@
 | Context closure (pass 5) | `checker/stmt.fm` | Program | No | `uses_context` of each procedure |
 | Top-level `#run` (pass 6) | `checker/comptime.fm`, `checker/workspace.fm` | Directive | No | Constants, generated code, the work of build programs |
 | Reachability | `codegen/reachability.fm` | Output | No | The procedures, globals and constant arrays that the roots of the output reach |
-| Generate | `codegen/parallel.fm`, `src/ir`, `src/backend`, `backend/amd64/select.fm` | Procedure | Yes | Bytes, patches and deferred read-only data of each procedure |
-| Merge | `codegen/parallel.fm` | Program | No | One code buffer in symbol order, read-only data, patches |
+| Generate | `backend/parallel.fm`, `src/ir`, `src/backend`, `backend/amd64/select.fm` | Procedure | Yes | Bytes, patches and deferred read-only data of each procedure |
+| Merge | `backend/parallel.fm` | Program | No | One code buffer in symbol order, read-only data, patches |
 | Write | `codegen/outputs.fm`, `pe.fm`, `workspace_img.fm`, `wasm_*.fm`, and the writers of `std:binary` | Output | No | The file |
 
 - **The data between the stages**: `Ast` (`library/lang/parser/parser.fm`), `Program` (`src/checker/program.fm`), `Ir_Function` (`src/ir/ir.fm`), `Register_Allocation` (`src/backend/register_allocate.fm`) and `Codegen` with its `Byte_Buffer` of `std:arch/amd64` (`src/codegen/state.fm`). [one_ir.md](one_ir.md) gives the contract of each stage.
