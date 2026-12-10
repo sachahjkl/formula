@@ -37,7 +37,7 @@ The global flags (`--color`, `--format`, `--threads`, `-q`, `-v`) come before or
 |---|---|
 | `-O`, `--release` | Enable release optimizations (inlining, SROA, GVN, LICM, SSE2/SLP vectorization, tail-call elimination, register allocation). |
 | `--no-simd` | Disable implicit SIMD and XMM instructions (required for OS kernels). |
-| `--target linux\|windows\|modus\|wasm64p32` | Select the target OS (`--target=...` also accepted). |
+| `--target linux\|windows\|modus\|linux-amd64\|linux-arm64\|windows-amd64\|modus-amd64\|freestanding-wasm64p32` | Select the system, or the system and the architecture (`--target=...` also accepted). A system alone takes the architecture of the host. `linux-arm64` stops after the check: arm64 has no instruction selection yet. |
 | `--os-minimum <version>` | The oldest system that the program supports, read as `target.OS_MINIMUM`: Windows `10.0.<build>`, 10.0.17763 by default, or Linux `<major>.<minor>`, 4.18 by default. A use of a procedure that only a newer Windows exports needs a guard. |
 | `--cpu baseline\|x86-64-v3\|x86-64-v4\|native` | Select the instructions of the processor. |
 | `-o <path>`, `--out <path>` | Set the output file or the build output directory; the default is the name of the root. |

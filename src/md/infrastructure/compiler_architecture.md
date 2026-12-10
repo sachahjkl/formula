@@ -229,7 +229,7 @@ A small set, chosen for the code that modus is: many small procedures, records p
 
 ## Outputs and debug information
 
-- **The compiler writes**: static ELF64 executables and relocatable `ET_REL` objects through `std:binary/elf` (`outputs.fm`, `--emit obj`), PE32+ executables and COFF objects through `std:binary/pe` (`pe.fm`, `outputs.fm`, `--target windows`), Modus `.module` files through `std:binary/modus` (`outputs.fm`, `--target modus`), the images of a workspace for build programs (`workspace_img.fm`) and WASM modules (`--target wasm64p32`).
+- **The compiler writes**: static ELF64 executables and relocatable `ET_REL` objects through `std:binary/elf` (`outputs.fm`, `--emit obj`), PE32+ executables and COFF objects through `std:binary/pe` (`pe.fm`, `outputs.fm`, `--target windows`), Modus `.module` files through `std:binary/modus` (`outputs.fm`, `--target modus`), the images of a workspace for build programs (`workspace_img.fm`) and WASM modules (`--target freestanding-wasm64p32`).
 - **A build program writes the other formats** from the image of a workspace, with a writer of the library: `examples/efi_hello` writes its EFI application with `std:binary/pe` ([outputs.md](outputs.md)).
 - **WASM is a second AST backend today** (`src/codegen/wasm_*.fm`). Step 6 of [one_ir.md](one_ir.md) makes it a second selector of the IR.
 - **The code of a procedure reaches other symbols only through patches.** The merge copies its bytes and moves its patches, so its bytes do not depend on the worker or on the code before it.
