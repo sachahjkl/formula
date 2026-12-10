@@ -54,13 +54,14 @@ Subcommands:
 | `formula check <root>` | Parse and typecheck a `.fm` file or module directory without emitting output. |
 | `formula run <file> [proc] [args...]` | Compile and execute `proc` (`main` by default). |
 | `formula build <root> [-o <path>] [--target ...]` | Compile an executable or Modus `.module`, or run a `build.fm` build program with top-level `#run`. |
-| `formula test <file\|dir> [--write-ir]` | Run one `.fm` test file or every `.fm` test file in a directory: `@(test)` procedures, `// expected-error:` annotations, `// ir:` patterns (`--write-ir` writes the current IR into them). |
+| `formula test <file\|dir> [--mode both\|debug\|release] [--write-ir]` | Run one `.fm` test file or every `.fm` test file in a directory, in debug and in release (`--mode` picks one): `@(test)` procedures, `// expected-error:` annotations, `// ir:` patterns (`--write-ir` writes the current IR into them). |
 | `formula docs <target> [--private]` | Emit JSON API documentation for a module directory or `base:` package. |
 | `formula ir <file> [proc]` | Print SSA IR per procedure (debug or `--release`). |
 | `formula measure <file> [--trace <file.json>]` | Print compile time per compiler phase; `--trace` writes a Perfetto trace of the phases and of each procedure. |
 | `formula fmt <path...> [--check] [-w]` | Format source files. |
 | `formula upgrade` | Install a signed release. |
 | `formula completion bash\|zsh\|fish\|powershell` | Print the completion script of a shell. |
+| `formula report <root> [-o <path>]` | Reduce a program that gives an internal error of the compiler to a small case that gives the same error, and write it. |
 | `formula --version` | Print compiler version (`formula 0.9.4`). |
 
 The commands `tokens` (token spans as JSON), `code` (machine code in hexadecimal), `pins` and `lpf` (the language provider) serve the project tool, the site and the editors; the help does not list them.

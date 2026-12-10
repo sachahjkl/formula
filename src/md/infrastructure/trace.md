@@ -1,6 +1,6 @@
 # The trace of the compiler
 
-Status: **Decided on 2026-12-10 (the owner: what the command line shows is a trace of the compiler, not a part of the command line), not implemented.** It replaces the events of [../features/command_line.md](../features/command_line.md), "Steps 3 and 4 as built", and the zones of `std:devenv/trace`.
+Status: **Decided on 2026-12-10 (the owner: what the command line shows is a trace of the compiler, not a part of the command line); steps 1 and 2 implemented.** It replaces the events of [../features/command_line.md](../features/command_line.md), "Steps 3 and 4 as built", and the zones of `std:devenv/trace`.
 
 ## Purpose
 
@@ -8,7 +8,7 @@ Status: **Decided on 2026-12-10 (the owner: what the command line shows is a tra
 - **Each of these facts serves several readers.** A person at a terminal, a pipe, a tool that reads JSON lines, a Perfetto timeline, the language provider, the tests of the compiler and `formula measure` read the same facts.
 - **One trace, many sinks.** Each reader is a sink of the trace. No reader decides what the compiler records, and no reader holds its own copy of the facts.
 
-## Today
+## Before steps 1 and 2
 
 - **Two systems record the same facts.**
   - `src/events` holds records shaped for the reporters: `Measure_Row`, and a diagnostic that keeps the text already written for a person.
@@ -35,8 +35,20 @@ Status: **Decided on 2026-12-10 (the owner: what the command line shows is a tra
 - Refused: **a stream for each reader**, as today. Two copies of the same facts drift apart.
 - Refused: **text in the records.** A record that holds the line printed for a person cannot serve JSON, Perfetto or the language provider.
 
+## Steps 1 and 2 as built
+
+Decided on 2026-12-10 while building steps 1 and 2.
+
+- **`std:trace` is small and freestanding.** A `Record` is a phase (`Begin`, `End`, `Complete`, `Instant`), a kind (a `u8` that the program defines), a thread, a start, a duration and a pointer to the fields of its kind, valid while a sink reads it. An `End` carries the whole span, its start and its duration, so a sink that reads only ends needs no state. A `Sink` names its kinds in one `u64`; `Trace` holds up to 8 sinks, the union of their kinds and the clock that the program gives (`cycle_clock` needs no system). `trace_reads` is the one test that a kind which no sink reads costs. `std:trace/chrome` is a sink: an end or a complete span becomes `"ph":"X"`, an event `"ph":"i"`, with the bytes of the writer of `std:devenv/trace` (the timestamps from an origin, in microseconds, the duration of a span below 0 written as 0); the program names its kinds with a procedure.
+- **`src/trace` is the trace of the compiler** (module `trace`, the future `formula:trace`): the kinds (`Build`, `Phase`, `Counter`, `Lines`, `Check_Pass`, `Procedure`, `Procedure_Part`, `Diagnostic`, `Internal_Error`, `Test_Run`, `Test_File`, `Reduction`, `Reduction_Try`), the fields of each, and the names of the records of `std:trace` under the same names, so a command imports one module of trace. The bootstrap seed compiles it.
+- **A record is a fact.** A diagnostic holds its severity, its file, its line and its column, the offset and the length of its span, its message and the text of its file; an internal error holds the procedure, the construct, its place and its line of source, the line of the compiler that refused it, the local whose type has no form, and the command that reduces it. `src/trace/text.fm` writes their text from these facts, byte for byte the text of before; the plain sink, the bootstrap seed (which has no sink), `formula code`, the build programs of `#run` and the annotations of the tests read it (`checker.program_error_text`). The checker writes no text any more: `Program.error_output` is gone.
+- **A kind that costs work is gathered only when a sink reads it.** `Counter` (the atomics of a phase) and `Lines` (the lines of the program) only the terminal form reads, so a build in a pipe raises no counter and counts no line. `Check_Pass`, `Procedure` and `Procedure_Part` only the measure sink and the Chrome sink read, so a build allocates no slot for the span of a procedure.
+- **The workers never wait.** The code generator writes the span of each procedure into the slot of that procedure, which has one writer; after the generation, the main thread records them in the order of the symbols, so the timeline is the same for any count of threads. A counter is an atomic that the terminal reads when it draws. The diagnostics come in the order of the check, which the checker keeps the same for any count of threads; sorting them by place would change the text of today.
+- **The sinks are `src/sinks`**: the display (the terminal form, the plain lines and the JSON lines; with a writer, the recorder of the tests), the measure sink (it sums the phases and the parts of the procedures into the table of scene 7 and has the display draw it) and the Chrome sink of `--trace` (its timeline starts where the span of the measure starts). The driver composes them: the display for each command, the measure sink and the Chrome sink for `formula measure` only.
+- **Names.** `src/events` is `src/trace`, `src/reporter` is `src/sinks`; `commands.Reporter` is `commands.Streams`, the trace of a command and the colors of the standard streams for what is no record; `tests/command_line_events.fm` is `tests/trace_plain_and_json.fm`, `tests/reporter_scenes.fm` is `tests/trace_display_scenes.fm`, `tests/command_line_report.fm` is `tests/report_reduction.fm`, `tests/stdlib_devenv_trace.fm` is `tests/stdlib_trace.fm`.
+- Refused: **a buffer for each worker in `std:trace`** for the spans of the procedures. The slot of each procedure already has one writer and keeps the order of the symbols, which buffers of the workers would have to sort back.
 ## Steps
 
-1. `std:trace` and `std:trace/chrome` from `std:devenv/trace`, which goes. `src/trace/` with the kinds of the compiler. The compiler records into it. The reporters, the JSON lines, the recorder, the Chrome writer and `measure` become sinks. The output of each sink stays the same, byte for byte (the scenes of [../features/recordings.md](../features/recordings.md), the JSON events, the Chrome file), except names that move.
-2. The names that follow a first reader go (`tests/command_line_events.fm` and any other).
+1. **Done**: `std:trace` and `std:trace/chrome` from `std:devenv/trace`, which goes. `src/trace/` with the kinds of the compiler. The compiler records into it. The reporters, the JSON lines, the recorder, the Chrome writer and `measure` become sinks. The output of each sink stays the same, byte for byte (the scenes of [../features/recordings.md](../features/recordings.md), the JSON events, the Chrome file), except names that move.
+2. **Done**: the names that follow a first reader go (`tests/command_line_events.fm` and any other).
 3. The language provider reads the trace for its diagnostics.

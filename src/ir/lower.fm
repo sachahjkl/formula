@@ -168,6 +168,37 @@ Lowerer :: struct {
 	scoped_slots:      [^]Lower_Scoped_Slot,
 	scoped_slot_count: u32,
 	scoped_slot_capacity: u32,
+	// The operators of chains that wait for their left operand (`lower_scalar_chain`): one list for the procedure,
+	// which each chain uses above the levels of the chains that hold it.
+	scalar_levels:         [^]u32,
+	scalar_level_count:    u32,
+	scalar_level_capacity: u32,
+	// The levels of chains that `lower_expr_scalar` lowers by recursion now, and the blocks in blocks that `lower_stmt`
+	// lowers by recursion now (`LOWER_RECURSION_DEPTH`).
+	scalar_depth:          u32,
+	block_depth:           u32,
+	// The constant values of the levels of the deep chain that the lowering reads now, from its top
+	// (`lower_chain_constant`), and the next level to ask.
+	chain_file:   checker.File_Id,
+	chain_nodes:  []u32,
+	chain_values: []checker.Constant_Int,
+	chain_next:   int,
+	// The pending items of the pre-scan of a body (`lower_prescan_node`), and the blocks in a nest of blocks that
+	// `lower_stmt` lowers.
+	prescan_items:         [^]Prescan_Item,
+	prescan_count:         u32,
+	prescan_capacity:      u32,
+	// The lowest address of the frames of the pre-scan in progress (`PRESCAN_STACK_BYTES`), or 0.
+	prescan_floor:         uintptr,
+	block_frames:          [^]Lower_Block_Frame,
+	block_frame_count:     u32,
+	block_frame_capacity:  u32,
+	// The compound literals whose elements `lower_into_drive` lowers, and whether the next call of `lower_expr_into` is
+	// one of its: a literal of that call then only pushes its frame.
+	into_frames:           [^]Lower_Into_Frame,
+	into_frame_count:      u32,
+	into_frame_capacity:   u32,
+	into_from_driver:      bool,
 }
 
 LOWER_STACK_INIT_CAP :: u32(8)
@@ -891,9 +922,69 @@ lower_seal_block :: proc(lower: ^Lowerer, block: Block_Id) #no_bounds_check {
 	}
 }
 
+// A child of the pre-scan that waits on the list of the lowering, with the file that it lies in.
+Prescan_Item :: struct {
+	node:       u32,
+	file:       checker.File_Id,
+	in_addr_of: bool,
+	in_lhs:     bool,
+}
+
+// The walks of the lowering recurse this deep, then go on with a list of the lowering: a chain of operators
+// (`lower_scalar_chain`) and a nest of blocks (`lower_block_chain`). The native stack of the lowering has a bound, and
+// the depth of an expression or of a nest of blocks is bounded by memory
+// (src/md/infrastructure/compiler_architecture.md, "The job system"). Both forms of each walk give the same IR.
+LOWER_RECURSION_DEPTH :: u32(64)
+
+// The native stack that the recursion of the pre-scan of a body may take, about 64 of its frames; then its children go
+// on the list of the lowering. The pre-scan only sets marks, so the order of its visits, and the point where it goes to
+// the list, change nothing in its result: a test of the stack address costs less than a count of the depth, which the
+// code generator keeps in memory across each call.
+PRESCAN_STACK_BYTES :: uintptr(32 * 1024)
+
 // Pre-scans the AST body to mark address-taken locals and written locals.
 lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs: bool) #no_bounds_check {
+	saved_file := lower.file_index
+	saved_floor := lower.prescan_floor
+	if saved_floor == 0 {
+		marker: u8 = ---
+		top := uintptr(&marker)
+		lower.prescan_floor = top - PRESCAN_STACK_BYTES if top > PRESCAN_STACK_BYTES else 1
+	}
+	base := lower.prescan_count
+	lower_prescan_visit(lower, node, in_addr_of, in_lhs)
+	for lower.prescan_count > base && !lower.failed {
+		lower.prescan_count -= 1
+		item := lower.prescan_items[lower.prescan_count]
+		lower.file_index = item.file
+		lower_prescan_visit(lower, item.node, item.in_addr_of, item.in_lhs)
+	}
+	lower.prescan_count = base
+	lower.file_index = saved_file
+	lower.prescan_floor = saved_floor
+}
+
+// Puts a node of the pre-scan on the list of the lowering, with the file that it lies in.
+@(cold)
+lower_prescan_defer :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs: bool) {
+	if lower.prescan_count == lower.prescan_capacity {
+		grown := lower_stack_grow(lower, lower.prescan_items, lower.prescan_count, &lower.prescan_capacity, size_of(Prescan_Item), align_of(Prescan_Item))
+		if grown == nil do return
+		lower.prescan_items = ([^]Prescan_Item)(grown)
+	}
+	lower.prescan_items[lower.prescan_count] = Prescan_Item{node = node, file = lower.file_index, in_addr_of = in_addr_of, in_lhs = in_lhs}
+	lower.prescan_count += 1
+}
+
+// The work of one node of the pre-scan: a call for each child while the frames of the walk are above
+// `prescan_floor`, else an item on the list of the lowering.
+lower_prescan_visit :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs: bool) #no_bounds_check {
 	if node == parser.NO_NODE || lower.failed do return
+	marker: u8 = ---
+	if #unlikely(uintptr(&marker) < lower.prescan_floor) {
+		lower_prescan_defer(lower, node, in_addr_of, in_lhs)
+		return
+	}
 	f := &lower.program.files[lower.file_index]
 	n := f.ast.nodes[node]
 	switch n.kind {
@@ -943,50 +1034,50 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 	case .Expr_Unary:
 		tok_kind := f.ast.tokens[n.token].kind
 		if tok_kind == .Ampersand {
-			lower_prescan_node(lower, n.a, true, false)
+			lower_prescan_visit(lower, n.a, true, false)
 		} else {
-			lower_prescan_node(lower, n.a, false, false)
+			lower_prescan_visit(lower, n.a, false, false)
 		}
 	case .Expr_Selector:
 		if n.a != parser.NO_NODE {
 			base_t := checker.type_unwrap_distinct(lower.program, f.node_types[n.a])
 			if lower.program.types[base_t].kind == .Pointer || lower.program.types[base_t].kind == .Rel_Pointer {
-				lower_prescan_node(lower, n.a, false, false)
+				lower_prescan_visit(lower, n.a, false, false)
 			} else {
-				lower_prescan_node(lower, n.a, in_addr_of, in_lhs)
+				lower_prescan_visit(lower, n.a, in_addr_of, in_lhs)
 			}
 		}
 	case .Expr_Index:
 		base_t := checker.type_unwrap_distinct(lower.program, f.node_types[n.a])
 		if lower.program.types[base_t].kind == .Array {
-			lower_prescan_node(lower, n.a, in_addr_of, in_lhs)
+			lower_prescan_visit(lower, n.a, in_addr_of, in_lhs)
 		} else if lower.program.types[base_t].kind == .Simd {
 			// A lane write needs the vector in memory; a lane read takes it from its value.
-			lower_prescan_node(lower, n.a, in_addr_of || in_lhs, in_lhs)
+			lower_prescan_visit(lower, n.a, in_addr_of || in_lhs, in_lhs)
 		} else {
-			lower_prescan_node(lower, n.a, false, false)
+			lower_prescan_visit(lower, n.a, false, false)
 		}
-		lower_prescan_node(lower, n.b, false, false)
+		lower_prescan_visit(lower, n.b, false, false)
 	case .Expr_Slice:
 		base_t := checker.type_unwrap_distinct(lower.program, f.node_types[n.a])
 		if lower.program.types[base_t].kind == .Array {
 			// Slicing a fixed array takes its base address!
-			lower_prescan_node(lower, n.a, true, false)
+			lower_prescan_visit(lower, n.a, true, false)
 		} else {
-			lower_prescan_node(lower, n.a, false, false)
+			lower_prescan_visit(lower, n.a, false, false)
 		}
-		lower_prescan_node(lower, n.b, false, false)
-		lower_prescan_node(lower, n.c, false, false)
+		lower_prescan_visit(lower, n.b, false, false)
+		lower_prescan_visit(lower, n.c, false, false)
 	case .Stmt_Block:
 		cur := n.a
 		for cur != parser.NO_NODE {
-			lower_prescan_node(lower, cur, false, false)
+			lower_prescan_visit(lower, cur, false, false)
 			cur = f.ast.nodes[cur].next
 		}
 	case .Stmt_Var_Decl:
 		cur := n.c
 		for cur != parser.NO_NODE {
-			lower_prescan_node(lower, cur, false, false)
+			lower_prescan_visit(lower, cur, false, false)
 			cur = f.ast.nodes[cur].next
 		}
 	case .Stmt_Assign:
@@ -994,28 +1085,28 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 		secure := (n.flags & parser.NODE_FLAG_SECURE) != 0
 		cur := n.a
 		for cur != parser.NO_NODE {
-			lower_prescan_node(lower, cur, secure, true)
+			lower_prescan_visit(lower, cur, secure, true)
 			cur = f.ast.nodes[cur].next
 		}
 		cur = n.b
 		for cur != parser.NO_NODE {
-			lower_prescan_node(lower, cur, false, false)
+			lower_prescan_visit(lower, cur, false, false)
 			cur = f.ast.nodes[cur].next
 		}
 	case .Stmt_If:
-		lower_prescan_node(lower, n.d, false, false)
-		lower_prescan_node(lower, n.a, false, false)
-		lower_prescan_node(lower, n.b, false, false)
-		lower_prescan_node(lower, n.c, false, false)
+		lower_prescan_visit(lower, n.d, false, false)
+		lower_prescan_visit(lower, n.a, false, false)
+		lower_prescan_visit(lower, n.b, false, false)
+		lower_prescan_visit(lower, n.c, false, false)
 	case .Stmt_For:
-		lower_prescan_node(lower, n.a, false, false)
-		lower_prescan_node(lower, n.b, false, false)
-		lower_prescan_node(lower, n.c, false, false)
-		lower_prescan_node(lower, n.d, false, false)
+		lower_prescan_visit(lower, n.a, false, false)
+		lower_prescan_visit(lower, n.b, false, false)
+		lower_prescan_visit(lower, n.c, false, false)
+		lower_prescan_visit(lower, n.d, false, false)
 	case .Stmt_For_Range:
-		lower_prescan_node(lower, n.a, false, false)
-		lower_prescan_node(lower, n.b, false, false)
-		lower_prescan_node(lower, n.c, false, false)
+		lower_prescan_visit(lower, n.a, false, false)
+		lower_prescan_visit(lower, n.b, false, false)
+		lower_prescan_visit(lower, n.c, false, false)
 	case .Stmt_For_In:
 		// `for &v in a` writes the elements of an array `a` through `v`; the elements of a slice are behind its pointer.
 		by_reference := false
@@ -1023,47 +1114,47 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 			iterable := lower.program.types[checker.type_unwrap_distinct(lower.program, f.node_types[n.b])]
 			by_reference = lower.program.locals[binding - checker.LOCAL_SYMBOL_BASE].is_ref && iterable.kind == .Array
 		}
-		lower_prescan_node(lower, n.b, by_reference, by_reference)
-		lower_prescan_node(lower, n.c, false, false)
+		lower_prescan_visit(lower, n.b, by_reference, by_reference)
+		lower_prescan_visit(lower, n.c, false, false)
 	case .Stmt_For_Zip:
 		icur := n.b
 		for icur != parser.NO_NODE {
-			lower_prescan_node(lower, icur, false, false)
+			lower_prescan_visit(lower, icur, false, false)
 			icur = f.ast.nodes[icur].next
 		}
-		lower_prescan_node(lower, n.c, false, false)
+		lower_prescan_visit(lower, n.c, false, false)
 	case .Stmt_Continue_Switch:
-		lower_prescan_node(lower, n.a, false, false)
+		lower_prescan_visit(lower, n.a, false, false)
 	case .Stmt_Push_Context:
 		if (n.flags & parser.NODE_FLAG_KEYED_INIT) != 0 {
 			for field := n.a; field != parser.NO_NODE; field = f.ast.nodes[field].next {
-				lower_prescan_node(lower, f.ast.nodes[field].a, false, false)
+				lower_prescan_visit(lower, f.ast.nodes[field].a, false, false)
 			}
 		} else {
-			lower_prescan_node(lower, n.a, false, false)
+			lower_prescan_visit(lower, n.a, false, false)
 		}
-		lower_prescan_node(lower, n.b, false, false)
+		lower_prescan_visit(lower, n.b, false, false)
 	case .Stmt_Labeled:
-		lower_prescan_node(lower, n.a, false, false)
+		lower_prescan_visit(lower, n.a, false, false)
 	case .Expr_Branch_Hint:
-		lower_prescan_node(lower, n.a, false, false)
+		lower_prescan_visit(lower, n.a, false, false)
 	case .Stmt_Switch:
 		// `&name` in a pattern and `switch &v in u` write the switched variable through its place.
 		by_reference := lower_switch_binds_reference(lower, node)
-		lower_prescan_node(lower, n.c, false, false)
-		lower_prescan_node(lower, n.a, by_reference, by_reference)
+		lower_prescan_visit(lower, n.c, false, false)
+		lower_prescan_visit(lower, n.a, by_reference, by_reference)
 		cur := n.b
 		for cur != parser.NO_NODE {
 			cn := f.ast.nodes[cur]
 			mc := cn.a
 			for mc != parser.NO_NODE {
-				lower_prescan_node(lower, mc, false, false)
+				lower_prescan_visit(lower, mc, false, false)
 				mc = f.ast.nodes[mc].next
 			}
-			lower_prescan_node(lower, cn.c, false, false)
+			lower_prescan_visit(lower, cn.c, false, false)
 			bc := cn.b
 			for bc != parser.NO_NODE {
-				lower_prescan_node(lower, bc, false, false)
+				lower_prescan_visit(lower, bc, false, false)
 				bc = f.ast.nodes[bc].next
 			}
 			cur = cn.next
@@ -1071,25 +1162,25 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 	case .Stmt_Return:
 		cur := n.a
 		for cur != parser.NO_NODE {
-			lower_prescan_node(lower, cur, false, false)
+			lower_prescan_visit(lower, cur, false, false)
 			cur = f.ast.nodes[cur].next
 		}
 	case .Stmt_Expr:
-		lower_prescan_node(lower, n.a, false, false)
+		lower_prescan_visit(lower, n.a, false, false)
 	case .Expr_Binary:
-		lower_prescan_node(lower, n.a, false, false)
-		lower_prescan_node(lower, n.b, false, false)
+		lower_prescan_visit(lower, n.a, false, false)
+		lower_prescan_visit(lower, n.b, false, false)
 	case .Expr_Ternary:
 		if (n.flags & parser.NODE_FLAG_WHEN) != 0 {
 			cv, ok := checker.eval_const_int(lower.program, lower.file_index, n.a)
 			if ok {
-				if cv != 0 do lower_prescan_node(lower, n.b, false, false)
-				else do lower_prescan_node(lower, n.c, false, false)
+				if cv != 0 do lower_prescan_visit(lower, n.b, false, false)
+				else do lower_prescan_visit(lower, n.c, false, false)
 			}
 		} else {
-			lower_prescan_node(lower, n.a, false, false)
-			lower_prescan_node(lower, n.b, false, false)
-			lower_prescan_node(lower, n.c, false, false)
+			lower_prescan_visit(lower, n.a, false, false)
+			lower_prescan_visit(lower, n.b, false, false)
+			lower_prescan_visit(lower, n.c, false, false)
 		}
 	case .Expr_Type_Assert, .Expr_Maybe_Unwrap:
 		// A field access `v.(f)` takes the address of `v`; a variant of a union is in the union, so taking or writing
@@ -1098,22 +1189,22 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 			bt := f.node_types[n.a]
 			is_p := bt != checker.TYPE_INVALID && (lower.program.types[checker.type_unwrap_distinct(lower.program, bt)].kind == .Pointer || lower.program.types[checker.type_unwrap_distinct(lower.program, bt)].kind == .Rel_Pointer)
 			if n.kind == .Expr_Type_Assert && (n.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0 {
-				lower_prescan_node(lower, n.a, !is_p, in_lhs && !is_p)
+				lower_prescan_visit(lower, n.a, !is_p, in_lhs && !is_p)
 			} else {
-				lower_prescan_node(lower, n.a, in_addr_of && !is_p, in_lhs && !is_p)
+				lower_prescan_visit(lower, n.a, in_addr_of && !is_p, in_lhs && !is_p)
 			}
 		}
 	case .Expr_Or_Else, .Expr_Or_Return, .Expr_Or_Break, .Expr_Or_Continue:
-		lower_prescan_node(lower, n.a, false, false)
-		lower_prescan_node(lower, n.b, false, false)
+		lower_prescan_visit(lower, n.a, false, false)
+		lower_prescan_visit(lower, n.b, false, false)
 	case .Expr_Is:
-		lower_prescan_node(lower, n.a, false, false)
+		lower_prescan_visit(lower, n.a, false, false)
 	case .Expr_Deref:
-		lower_prescan_node(lower, n.a, false, false)
+		lower_prescan_visit(lower, n.a, false, false)
 	case .Expr_Cast, .Expr_Transmute:
-		lower_prescan_node(lower, n.b, false, false)
+		lower_prescan_visit(lower, n.b, false, false)
 	case .Stmt_Defer:
-		lower_prescan_node(lower, n.a, false, false)
+		lower_prescan_visit(lower, n.a, false, false)
 	case .Expr_Call:
 		csym := f.node_symbols[node]
 		if csym >= checker.EXPAND_SYMBOL_BASE && csym < checker.BUILTIN_SYMBOL_BASE {
@@ -1129,18 +1220,18 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 				}
 				if ab.arg_node != parser.NO_NODE {
 					lower.file_index = ab.arg_file
-					lower_prescan_node(lower, ab.arg_node, false, false)
+					lower_prescan_visit(lower, ab.arg_node, false, false)
 				}
 			}
 			lower.file_index = inst.body_file
-			lower_prescan_node(lower, inst.body_node, false, false)
+			lower_prescan_visit(lower, inst.body_node, false, false)
 			lower.file_index = saved_fi
 			return
 		}
-		lower_prescan_node(lower, n.a, false, false)
+		lower_prescan_visit(lower, n.a, false, false)
 		cur := n.b
 		for cur != parser.NO_NODE {
-			lower_prescan_node(lower, cur, false, false)
+			lower_prescan_visit(lower, cur, false, false)
 			cur = f.ast.nodes[cur].next
 		}
 	case .Expr_Compound:
@@ -1148,23 +1239,23 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 		for cur != parser.NO_NODE {
 			cn := f.ast.nodes[cur]
 			if cn.kind == .Field_Init {
-				lower_prescan_node(lower, cn.a, false, false)
+				lower_prescan_visit(lower, cn.a, false, false)
 			} else {
-				lower_prescan_node(lower, cur, false, false)
+				lower_prescan_visit(lower, cur, false, false)
 			}
 			cur = cn.next
 		}
 	case .Stmt_When:
 		branch := f.node_symbols[node]
 		if branch == 1 {
-			lower_prescan_node(lower, n.b, false, false)
+			lower_prescan_visit(lower, n.b, false, false)
 		} else if branch == 2 {
-			lower_prescan_node(lower, n.c, false, false)
+			lower_prescan_visit(lower, n.c, false, false)
 		} else {
 			cv, ok := checker.eval_const_int(lower.program, lower.file_index, n.a)
 			if ok {
-				if cv != 0 do lower_prescan_node(lower, n.b, false, false)
-				else do lower_prescan_node(lower, n.c, false, false)
+				if cv != 0 do lower_prescan_visit(lower, n.b, false, false)
+				else do lower_prescan_visit(lower, n.c, false, false)
 			}
 		}
 	case .Stmt_Comptime_For, .Stmt_Insert:
@@ -1175,7 +1266,7 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 			lower.file_index = gen_fi
 			cur := lower.program.files[gen_fi].ast.nodes[lower.program.files[gen_fi].ast.root].a
 			for cur != parser.NO_NODE {
-				lower_prescan_node(lower, cur, false, false)
+				lower_prescan_visit(lower, cur, false, false)
 				cur = lower.program.files[gen_fi].ast.nodes[cur].next
 			}
 			lower.file_index = saved_fi
@@ -1186,7 +1277,7 @@ lower_prescan_node :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs:
 			gen_fi := checker.File_Id(enc - 1)
 			saved_fi := lower.file_index
 			lower.file_index = gen_fi
-			lower_prescan_node(lower, lower.program.files[gen_fi].ast.nodes[lower.program.files[gen_fi].ast.root].a, in_addr_of, in_lhs)
+			lower_prescan_visit(lower, lower.program.files[gen_fi].ast.nodes[lower.program.files[gen_fi].ast.root].a, in_addr_of, in_lhs)
 			lower.file_index = saved_fi
 		}
 	case:

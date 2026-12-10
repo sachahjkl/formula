@@ -13,10 +13,10 @@
 #import "std:term"
 #import "std:term/style"
 #import "std:term/widgets"
-#import "std:threads"
 #import "../checker"
 #import "../commands"
-#import "../reporter"
+#import "../sinks"
+#import "../trace"
 
 MAX_CLI_ARGS :: 256
 // Address space only: the command line takes its pages as the help and the parse use them.
@@ -35,7 +35,7 @@ COMMAND_LINE_ARENA_RESERVE :: 256 * commands.MIB
 			return 1
 		}
 		args := commands.win_parse_command_line(&arena, cmd_utf8, MAX_CLI_ARGS)
-		return driver_run_on_compiler_stack(args, &arena)
+		return driver_run_with_allocators(args, &arena)
 	}
 } else {
 	main :: proc(argument_count: int, argument_values: [^][^]u8) -> int {
@@ -45,37 +45,21 @@ COMMAND_LINE_ARENA_RESERVE :: 256 * commands.MIB
 		for i in 0 ..< argc {
 			args_buf[i] = commands.cstr_to_string(argument_values[i])
 		}
-		return driver_run_on_compiler_stack(args_buf[:argc], nil)
+		return driver_run_with_allocators(args_buf[:argc], nil)
 	}
 }
 
-Driver_Call :: struct {
-	args:      []string,
-	pre_arena: ^memory.Arena,
-	status:    int,
-}
-
-// Runs the driver on a thread with the stack of the compiler (`checker.COMPILER_STACK_SIZE`): the main thread has the
-// stack that the system gives, 8 MiB on Linux, and a deep expression needs more. When the thread cannot start, the
-// driver runs on the main thread.
-driver_run_on_compiler_stack :: proc(args: []string, pre_arena: ^memory.Arena) -> int {
-	call := Driver_Call{args = args, pre_arena = pre_arena}
-	thread, spawned := threads.thread_spawn(driver_thread_entry, rawptr(&call), checker.COMPILER_STACK_SIZE)
-	if !spawned do return driver_run(args, pre_arena)
-	_ = threads.thread_join(&thread)
-	return call.status
-}
-
-driver_thread_entry :: proc "contextless" (raw: rawptr) {
-	push_context() {
-		push_context(allocator = os.heap_allocator(), temp_allocator = os.temp_allocator()) {
-			call := (^Driver_Call)(raw)
-			call.status = driver_run(call.args, call.pre_arena)
-			os.temp_allocator_destroy_thread()
-		}
+// Runs the driver on the main thread, with the allocators of the compiler. A walk of the compiler whose depth the
+// program controls keeps its pending work in a list, so the stack that the system gives the main thread is enough
+// (src/md/infrastructure/compiler_architecture.md, "The job system").
+driver_run_with_allocators :: proc(args: []string, pre_arena: ^memory.Arena) -> int {
+	status := 0
+	push_context(allocator = os.heap_allocator(), temp_allocator = os.temp_allocator()) {
+		status = driver_run(args, pre_arena)
+		os.temp_allocator_destroy_thread()
 	}
+	return status
 }
-
 driver_assertion_failed :: proc "contextless" (msg: string, place: Source_Place) {
 	push_context() {
 		checker.sys_write_fd(commands.STDERR_FD, "formula internal error (")
@@ -194,22 +178,32 @@ driver_run_impl :: proc(args: []string, pre_arena: ^memory.Arena) -> int {
 	}
 	// JSON for a program; the live region when a person reads both streams; else plain lines, as a pipe of the standard
 	// output asks (src/md/features/command_line.md, "Steps 3 and 4 as built").
-	kind := reporter.Kind.Plain
+	form := sinks.Form.Plain
 	if globals.format == .Json {
-		kind = .Json
+		form = .Json
 	} else if output.terminal && errors.terminal {
-		kind = .Terminal
+		form = .Terminal
 	}
-	state := reporter.make(kind, output if kind == .Json else errors, globals.quiet)
-	defer reporter.finish(&state)
-	command_reporter := commands.Reporter{
+	// The trace of the command and its sinks (src/md/infrastructure/trace.md): the display in its form, the sums of a
+	// measure, and the timeline of `formula measure --trace`.
+	display := sinks.display_make(form, output if form == .Json else errors, globals.quiet)
+	defer sinks.display_finish(&display)
+	trace_of_command := trace.trace_make()
+	_ = trace.add_sink(&trace_of_command, sinks.display_sink(&display))
+	// Only `formula measure` has a root in its record; it reads the spans of each procedure.
+	measuring := len(options.measure.root) > 0
+	measure := sinks.measure_make(&display)
+	if measuring do _ = trace.add_sink(&trace_of_command, sinks.measure_sink(&measure))
+	timeline: sinks.Chrome
+	writes_timeline := measuring && len(options.measure.trace) > 0
+	if writes_timeline {
+		sinks.chrome_start(&timeline)
+		_ = trace.add_sink(&trace_of_command, sinks.chrome_sink(&timeline))
+	}
+	streams := commands.Streams{
+		trace        = &trace_of_command,
 		output_color = output.colors != .None,
 		error_color  = errors.colors != .None,
-		quiet        = globals.quiet,
-		verbose      = globals.verbose,
-		procedure    = reporter.report,
-		data         = rawptr(&state),
-		count_lines  = kind == .Terminal,
 	}
 	options.build.schedule.threads = globals.threads
 	options.check.schedule.threads = globals.threads
@@ -219,5 +213,11 @@ driver_run_impl :: proc(args: []string, pre_arena: ^memory.Arena) -> int {
 	options.measure.schedule.threads = globals.threads
 	options.docs.schedule.threads = globals.threads
 	options.code.schedule.threads = globals.threads
-	return commands.execute(&options, result.command, command_reporter)
+	options.report.schedule.threads = globals.threads
+	status := commands.execute(&options, result.command, streams)
+	if writes_timeline && status == 0 && os.write_entire_file(options.measure.trace, transmute([]u8)sinks.chrome_text(&timeline)) != .None {
+		write_stream(.Error, "error: cannot write the trace file\n")
+		return 1
+	}
+	return status
 }

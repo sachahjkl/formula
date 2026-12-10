@@ -299,6 +299,18 @@ Parser :: struct {
 	had_error:   bool,
 	error_token: u32,
 	error_text:  string,
+	// The memory of the frames of a walk deeper than its native buffer (`Frame_Stack`).
+	allocator:   Allocator,
+	// The compound literal whose `{` `parse_primary` read for the expression machine of `parse_binary`, which parses
+	// its elements (`open_compound_literal`).
+	deferred_compound: u32,
+	// The nests of expressions and blocks in progress (`PARSE_RECURSION_DEPTH`): `parse_expression`, the prefix
+	// operators of `parse_unary`, `or_else` in `parse_binary`, and `parse_block`.
+	depth: u32,
+	// Record the span of each statement and each expression, as of each declaration: a tool that cuts them asks it,
+	// and the compiler does not pay it. The recursive parse and the machines past `PARSE_RECURSION_DEPTH` record the
+	// same spans.
+	record_spans: bool,
 }
 
 @(private = "file")
@@ -868,183 +880,260 @@ parse_type :: proc(p: ^Parser) -> u32 {
 	return parse_type_with_poly(p, &dummy)
 }
 
+// A type constructor before its element (`^T`, `[N]T`, `#simd[N]T`, ...), whose node the parser makes after it.
+@(private = "file")
+Type_Wrapper :: enum u8 {
+	Pointer,        // `^T`, `[^]T`: a = element
+	Slice,          // `[]T`, `..T`: a = element
+	Array,          // `[N]T`, `[?]T`, `[$N]T`: a = length, b = element
+	Simd,           // `#simd[N]T`: a = lane count, b = element
+	Rel_Pointer,    // `#rel(B)^T`: a = base, b = element
+	Rel_Slice,      // `#rel(B)[]T`: a = base, b = element
+	Interface,      // `interface T`: a = element
+	Flags,          // `#c_vararg T`, `#soa T`, `#aosoa T`, `#sparse T`: the flags go on the element
+	Specialization, // `$T/U`, `T/U`: c of the named node `operand` = element
+}
+
+@(private = "file")
+Type_Frame :: struct {
+	wrapper: Type_Wrapper,
+	token:   u32,
+	flags:   u64,
+	operand: u32, // the length, lane count or base read before the element; the named node of a specialization
+}
+
+// Parses a type. The constructors before the element go on an explicit stack, and their nodes are made after the
+// element, innermost first, as the recursive form of this parser made them: the depth of a nest of types (`^^^int`,
+// `[1][1]int`) is bounded by memory (src/md/infrastructure/compiler_architecture.md, "The job system").
 @(private = "file")
 parse_type_with_poly :: proc(p: ^Parser, is_poly: ^bool) -> u32 #no_bounds_check {
-	tok := p.cursor
-	kind := peek_kind(p)
-	if kind == .Dollar {
-		if is_poly != nil do is_poly^ = true
-		_ = advance(p)
-		name_tok := expect(p, .Identifier, "expected polymorphic type name")
-		node := node_new(p, .Type_Named, name_tok)
-		p.nodes[node].flags |= NODE_FLAG_POLYMORPHIC
-		if peek_kind(p) == .Slash {
-			_ = advance(p)
-			p.nodes[node].c = parse_type_with_poly(p, is_poly)
+	// Most types are a plain name: the name branch below, with no frame. A next token of `.`, `(`, `/`, a name or
+	// `struct` leaves `pkg.T`, `type_of(x)`, `T(args)`, `T/U` and `interface T` to it.
+	if peek_kind(p) == .Identifier {
+		after := peek_at(p, 1)
+		if after != .Dot && after != .Left_Paren && after != .Slash && after != .Identifier && after != .Keyword_Struct {
+			return node_new(p, .Type_Named, advance(p))
 		}
-		return node
 	}
-	if kind == .Caret {
-		_ = advance(p)
-		is_vol := false
-		if peek_kind(p) == .Identifier && token_str(p, p.cursor) == "volatile" {
-			is_vol = true
+	inline_frames: [FRAMES_INLINE]Type_Frame = ---
+	stack := Frame_Stack(Type_Frame){frames = inline_frames[:], parser = p}
+	result := NO_NODE
+	for {
+		tok := p.cursor
+		kind := peek_kind(p)
+		if kind == .Dollar {
+			if is_poly != nil do is_poly^ = true
 			_ = advance(p)
+			name_tok := expect(p, .Identifier, "expected polymorphic type name")
+			node := node_new(p, .Type_Named, name_tok)
+			p.nodes[node].flags |= NODE_FLAG_POLYMORPHIC
+			if peek_kind(p) == .Slash {
+				_ = advance(p)
+				frame_push(&stack, Type_Frame{wrapper = .Specialization, operand = node})
+				continue
+			}
+			result = node
+			break
 		}
-		elem := parse_type_with_poly(p, is_poly)
-		node := node_new(p, .Type_Pointer, tok)
-		if is_vol do p.nodes[node].flags |= NODE_FLAG_VOLATILE
-		p.nodes[node].a = elem
-		return node
-	}
-	if kind == .Dot_Dot {
-		_ = advance(p)
-		is_c_vararg := false
-		if peek_kind(p) == .Directive && token_str(p, p.cursor) == "#c_vararg" {
-			is_c_vararg = true
+		if kind == .Caret {
 			_ = advance(p)
-		}
-		elem := parse_type_with_poly(p, is_poly)
-		node := node_new(p, .Type_Slice, tok)
-		p.nodes[node].flags |= NODE_FLAG_VARIADIC
-		if is_c_vararg do p.nodes[node].flags |= NODE_FLAG_C_VARARG
-		p.nodes[node].a = elem
-		return node
-	}
-	if kind == .Directive && token_str(p, tok) == "#c_vararg" {
-		_ = advance(p)
-		inner := parse_type_with_poly(p, is_poly)
-		if inner != NO_NODE {
-			p.nodes[inner].flags |= NODE_FLAG_C_VARARG
-		}
-		return inner
-	}
-	if kind == .Left_Bracket {
-		_ = advance(p)
-		if peek_kind(p) == .Right_Bracket {
-			_ = advance(p)
-			elem := parse_type_with_poly(p, is_poly)
-			node := node_new(p, .Type_Slice, tok)
-			p.nodes[node].a = elem
-			return node
-		}
-		if peek_kind(p) == .Caret && peek_at(p, 1) == .Right_Bracket {
-			_ = advance(p)
-			_ = advance(p)
-			is_vol := false
+			flags := u64(0)
 			if peek_kind(p) == .Identifier && token_str(p, p.cursor) == "volatile" {
-				is_vol = true
+				flags |= NODE_FLAG_VOLATILE
 				_ = advance(p)
 			}
-			elem := parse_type_with_poly(p, is_poly)
-			node := node_new(p, .Type_Pointer, tok)
-			p.nodes[node].flags |= NODE_FLAG_MULTI_POINTER
-			if is_vol do p.nodes[node].flags |= NODE_FLAG_VOLATILE
-			p.nodes[node].a = elem
-			return node
+			frame_push(&stack, Type_Frame{wrapper = .Pointer, token = tok, flags = flags})
+			continue
 		}
-		if peek_kind(p) == .Question {
+		if kind == .Dot_Dot {
 			_ = advance(p)
-			_ = expect(p, .Right_Bracket, "expected ']' after '[?'")
-			elem := parse_type_with_poly(p, is_poly)
-			node := node_new(p, .Type_Array, tok)
-			p.nodes[node].flags |= NODE_FLAG_INFERRED_ARRAY
-			p.nodes[node].b = elem
-			return node
+			flags := NODE_FLAG_VARIADIC
+			if peek_kind(p) == .Directive && token_str(p, p.cursor) == "#c_vararg" {
+				flags |= NODE_FLAG_C_VARARG
+				_ = advance(p)
+			}
+			frame_push(&stack, Type_Frame{wrapper = .Slice, token = tok, flags = flags})
+			continue
 		}
-		// Polymorphic array length or index `[$N]T` / `[$E]T`.
-		if peek_kind(p) == .Dollar {
-			if is_poly != nil do is_poly^ = true
+		if kind == .Directive && token_str(p, tok) == "#c_vararg" {
 			_ = advance(p)
-			ptok := expect(p, .Identifier, "expected polymorphic array bound name")
-			pnode := node_new(p, .Type_Named, ptok)
-			p.nodes[pnode].flags |= NODE_FLAG_POLYMORPHIC
+			frame_push(&stack, Type_Frame{wrapper = .Flags, flags = NODE_FLAG_C_VARARG})
+			continue
+		}
+		if kind == .Left_Bracket {
+			_ = advance(p)
+			if peek_kind(p) == .Right_Bracket {
+				_ = advance(p)
+				frame_push(&stack, Type_Frame{wrapper = .Slice, token = tok})
+				continue
+			}
+			if peek_kind(p) == .Caret && peek_at(p, 1) == .Right_Bracket {
+				_ = advance(p)
+				_ = advance(p)
+				flags := NODE_FLAG_MULTI_POINTER
+				if peek_kind(p) == .Identifier && token_str(p, p.cursor) == "volatile" {
+					flags |= NODE_FLAG_VOLATILE
+					_ = advance(p)
+				}
+				frame_push(&stack, Type_Frame{wrapper = .Pointer, token = tok, flags = flags})
+				continue
+			}
+			if peek_kind(p) == .Question {
+				_ = advance(p)
+				_ = expect(p, .Right_Bracket, "expected ']' after '[?'")
+				frame_push(&stack, Type_Frame{wrapper = .Array, token = tok, flags = NODE_FLAG_INFERRED_ARRAY})
+				continue
+			}
+			// Polymorphic array length or index `[$N]T` / `[$E]T`.
+			if peek_kind(p) == .Dollar {
+				if is_poly != nil do is_poly^ = true
+				_ = advance(p)
+				ptok := expect(p, .Identifier, "expected polymorphic array bound name")
+				pnode := node_new(p, .Type_Named, ptok)
+				p.nodes[pnode].flags |= NODE_FLAG_POLYMORPHIC
+				_ = expect(p, .Right_Bracket, "expected ']' after array length")
+				frame_push(&stack, Type_Frame{wrapper = .Array, token = tok, flags = NODE_FLAG_POLYMORPHIC, operand = pnode})
+				continue
+			}
+			length_expr := parse_expression(p, true)
 			_ = expect(p, .Right_Bracket, "expected ']' after array length")
-			elem := parse_type_with_poly(p, is_poly)
-			node := node_new(p, .Type_Array, tok)
-			p.nodes[node].flags |= NODE_FLAG_POLYMORPHIC
-			p.nodes[node].a = pnode
-			p.nodes[node].b = elem
-			return node
+			frame_push(&stack, Type_Frame{wrapper = .Array, token = tok, operand = length_expr})
+			continue
 		}
-		length_expr := parse_expression(p, true)
-		_ = expect(p, .Right_Bracket, "expected ']' after array length")
-		elem := parse_type_with_poly(p, is_poly)
-		node := node_new(p, .Type_Array, tok)
-		p.nodes[node].a = length_expr
-		p.nodes[node].b = elem
-		return node
-	}
-	if kind == .Directive && token_str(p, tok) == "#rel" {
-		_ = advance(p)
-		_ = expect(p, .Left_Paren, "expected '(' after #rel")
-		base_ty := parse_type_with_poly(p, is_poly)
-		_ = expect(p, .Right_Paren, "expected ')' after #rel base type")
-		if peek_kind(p) == .Caret {
+		if kind == .Directive && token_str(p, tok) == "#rel" {
 			_ = advance(p)
-			elem := parse_type_with_poly(p, is_poly)
-			node := node_new(p, .Type_Rel_Pointer, tok)
-			p.nodes[node].a = base_ty
-			p.nodes[node].b = elem
-			return node
+			_ = expect(p, .Left_Paren, "expected '(' after #rel")
+			base_ty := parse_type_with_poly(p, is_poly)
+			_ = expect(p, .Right_Paren, "expected ')' after #rel base type")
+			if peek_kind(p) == .Caret {
+				_ = advance(p)
+				frame_push(&stack, Type_Frame{wrapper = .Rel_Pointer, token = tok, operand = base_ty})
+				continue
+			}
+			if peek_kind(p) == .Left_Bracket && peek_at(p, 1) == .Right_Bracket {
+				_ = advance(p)
+				_ = advance(p)
+				frame_push(&stack, Type_Frame{wrapper = .Rel_Slice, token = tok, operand = base_ty})
+				continue
+			}
+			parser_fail(p, "expected '^T' or '[]T' after #rel(...)")
+			result = NO_NODE
+			break
 		}
-		if peek_kind(p) == .Left_Bracket && peek_at(p, 1) == .Right_Bracket {
+		if kind == .Directive && (token_str(p, tok) == "#sparse" || token_str(p, tok) == "#soa" || token_str(p, tok) == "#aosoa") {
+			dname := token_str(p, tok)
 			_ = advance(p)
-			_ = advance(p)
-			elem := parse_type_with_poly(p, is_poly)
-			node := node_new(p, .Type_Rel_Slice, tok)
-			p.nodes[node].a = base_ty
-			p.nodes[node].b = elem
-			return node
+			flags := NODE_FLAG_SOA
+			if dname == "#sparse" do flags = NODE_FLAG_SPARSE
+			else if dname == "#aosoa" do flags = NODE_FLAG_SOA | NODE_FLAG_AOSOA
+			frame_push(&stack, Type_Frame{wrapper = .Flags, flags = flags})
+			continue
 		}
-		parser_fail(p, "expected '^T' or '[]T' after #rel(...)")
-		return NO_NODE
-	}
-	if kind == .Directive && (token_str(p, tok) == "#sparse" || token_str(p, tok) == "#soa" || token_str(p, tok) == "#aosoa") {
-		dname := token_str(p, tok)
-		_ = advance(p)
-		inner := parse_type_with_poly(p, is_poly)
-		if inner != NO_NODE {
-			if dname == "#sparse" do p.nodes[inner].flags |= NODE_FLAG_SPARSE
-			else if dname == "#aosoa" do p.nodes[inner].flags |= NODE_FLAG_SOA | NODE_FLAG_AOSOA
-			else do p.nodes[inner].flags |= NODE_FLAG_SOA
-		}
-		return inner
-	}
-	if kind == .Directive && token_str(p, tok) == "#simd" {
-		_ = advance(p)
-		_ = expect(p, .Left_Bracket, "expected '[' after #simd")
-		if peek_kind(p) == .Identifier && token_str(p, p.cursor) == "auto" && peek_at(p, 1) == .Right_Bracket {
+		if kind == .Directive && token_str(p, tok) == "#simd" {
 			_ = advance(p)
-			_ = advance(p)
-			elem := parse_type_with_poly(p, is_poly)
-			node := node_new(p, .Type_Simd, tok)
-			p.nodes[node].flags |= NODE_FLAG_SIMD_AUTO
-			p.nodes[node].b = elem
-			return node
-		}
-		if peek_kind(p) == .Dollar {
-			if is_poly != nil do is_poly^ = true
-			_ = advance(p)
-			ptok := expect(p, .Identifier, "expected polymorphic #simd lane count name")
-			pnode := node_new(p, .Type_Named, ptok)
-			p.nodes[pnode].flags |= NODE_FLAG_POLYMORPHIC
+			_ = expect(p, .Left_Bracket, "expected '[' after #simd")
+			if peek_kind(p) == .Identifier && token_str(p, p.cursor) == "auto" && peek_at(p, 1) == .Right_Bracket {
+				_ = advance(p)
+				_ = advance(p)
+				frame_push(&stack, Type_Frame{wrapper = .Simd, token = tok, flags = NODE_FLAG_SIMD_AUTO})
+				continue
+			}
+			if peek_kind(p) == .Dollar {
+				if is_poly != nil do is_poly^ = true
+				_ = advance(p)
+				ptok := expect(p, .Identifier, "expected polymorphic #simd lane count name")
+				pnode := node_new(p, .Type_Named, ptok)
+				p.nodes[pnode].flags |= NODE_FLAG_POLYMORPHIC
+				_ = expect(p, .Right_Bracket, "expected ']' after #simd lane count")
+				frame_push(&stack, Type_Frame{wrapper = .Simd, token = tok, flags = NODE_FLAG_POLYMORPHIC, operand = pnode})
+				continue
+			}
+			length_expr := parse_expression(p, true)
 			_ = expect(p, .Right_Bracket, "expected ']' after #simd lane count")
-			elem := parse_type_with_poly(p, is_poly)
-			node := node_new(p, .Type_Simd, tok)
-			p.nodes[node].flags |= NODE_FLAG_POLYMORPHIC
-			p.nodes[node].a = pnode
-			p.nodes[node].b = elem
-			return node
+			frame_push(&stack, Type_Frame{wrapper = .Simd, token = tok, operand = length_expr})
+			continue
 		}
-		length_expr := parse_expression(p, true)
-		_ = expect(p, .Right_Bracket, "expected ']' after #simd lane count")
-		elem := parse_type_with_poly(p, is_poly)
-		node := node_new(p, .Type_Simd, tok)
-		p.nodes[node].a = length_expr
-		p.nodes[node].b = elem
-		return node
+		if kind == .Identifier && token_str(p, tok) == "interface" && (peek_at(p, 1) == .Identifier || peek_at(p, 1) == .Keyword_Struct) {
+			_ = advance(p)
+			frame_push(&stack, Type_Frame{wrapper = .Interface, token = tok})
+			continue
+		}
+		if kind == .Identifier && !(token_str(p, tok) == "type_of" && peek_at(p, 1) == .Left_Paren) && peek_at(p, 1) != .Dot {
+			first_tok := advance(p)
+			node := node_new(p, .Type_Named, first_tok)
+			if peek_kind(p) == .Left_Paren && p.cursor > 0 && !has_newline_between(p, p.cursor - 1, p.cursor) {
+				_ = advance(p)
+				p.nodes[node].b = parse_type_arg_list(p, is_poly)
+				_ = expect(p, .Right_Paren, "expected ')' after type arguments")
+			}
+			if peek_kind(p) == .Slash {
+				_ = advance(p)
+				frame_push(&stack, Type_Frame{wrapper = .Specialization, operand = node})
+				continue
+			}
+			result = node
+			break
+		}
+		result = parse_type_base(p, is_poly)
+		break
 	}
+	for stack.count > 0 {
+		stack.count -= 1
+		frame := stack.frames[stack.count]
+		switch frame.wrapper {
+		case .Pointer:
+			node := node_new(p, .Type_Pointer, frame.token)
+			p.nodes[node].flags |= frame.flags
+			p.nodes[node].a = result
+			result = node
+		case .Slice:
+			node := node_new(p, .Type_Slice, frame.token)
+			p.nodes[node].flags |= frame.flags
+			p.nodes[node].a = result
+			result = node
+		case .Array:
+			node := node_new(p, .Type_Array, frame.token)
+			p.nodes[node].flags |= frame.flags
+			p.nodes[node].a = frame.operand
+			p.nodes[node].b = result
+			result = node
+		case .Simd:
+			node := node_new(p, .Type_Simd, frame.token)
+			p.nodes[node].flags |= frame.flags
+			p.nodes[node].a = frame.operand
+			p.nodes[node].b = result
+			result = node
+		case .Rel_Pointer:
+			node := node_new(p, .Type_Rel_Pointer, frame.token)
+			p.nodes[node].a = frame.operand
+			p.nodes[node].b = result
+			result = node
+		case .Rel_Slice:
+			node := node_new(p, .Type_Rel_Slice, frame.token)
+			p.nodes[node].a = frame.operand
+			p.nodes[node].b = result
+			result = node
+		case .Interface:
+			node := node_new(p, .Type_Interface, frame.token)
+			p.nodes[node].a = result
+			result = node
+		case .Flags:
+			if result != NO_NODE do p.nodes[result].flags |= frame.flags
+		case .Specialization:
+			p.nodes[frame.operand].c = result
+			result = frame.operand
+		}
+	}
+	if stack.grown != nil do frame_stack_free(&stack)
+	return result
+}
+
+// A type with no constructor before an element: `bit_set`, `bit_field`, `struct`, `union`, `proc`, `type_of(x)`,
+// `pkg.T`.
+@(private = "file")
+parse_type_base :: proc(p: ^Parser, is_poly: ^bool) -> u32 #no_bounds_check {
+	tok := p.cursor
+	kind := peek_kind(p)
 	if kind == .Keyword_Bit_Set {
 		_ = advance(p)
 		_ = expect(p, .Left_Bracket, "expected '[' after bit_set")
@@ -1170,13 +1259,6 @@ parse_type_with_poly :: proc(p: ^Parser, is_poly: ^bool) -> u32 #no_bounds_check
 		return node
 	}
 	if kind == .Identifier {
-		if token_str(p, tok) == "interface" && (peek_at(p, 1) == .Identifier || peek_at(p, 1) == .Keyword_Struct) {
-			_ = advance(p)
-			inner := parse_type_with_poly(p, is_poly)
-			node := node_new(p, .Type_Interface, tok)
-			p.nodes[node].a = inner
-			return node
-		}
 		if token_str(p, tok) == "type_of" && peek_at(p, 1) == .Left_Paren {
 			_ = advance(p)
 			_ = advance(p)
@@ -1187,34 +1269,20 @@ parse_type_with_poly :: proc(p: ^Parser, is_poly: ^bool) -> u32 #no_bounds_check
 			return node
 		}
 		first_tok := advance(p)
-		if peek_kind(p) == .Dot {
-			_ = advance(p)
-			second_tok := expect(p, .Identifier, "expected type name after '.'")
-			node := node_new(p, .Type_Named, second_tok)
-			p.nodes[node].a = first_tok + 1
-			if peek_kind(p) == .Left_Paren && p.cursor > 0 && !has_newline_between(p, p.cursor - 1, p.cursor) {
-				_ = advance(p)
-				p.nodes[node].b = parse_type_arg_list(p, is_poly)
-				_ = expect(p, .Right_Paren, "expected ')' after type arguments")
-			}
-			return node
-		}
-		node := node_new(p, .Type_Named, first_tok)
+		_ = advance(p)
+		second_tok := expect(p, .Identifier, "expected type name after '.'")
+		node := node_new(p, .Type_Named, second_tok)
+		p.nodes[node].a = first_tok + 1
 		if peek_kind(p) == .Left_Paren && p.cursor > 0 && !has_newline_between(p, p.cursor - 1, p.cursor) {
 			_ = advance(p)
 			p.nodes[node].b = parse_type_arg_list(p, is_poly)
 			_ = expect(p, .Right_Paren, "expected ')' after type arguments")
-		}
-		if peek_kind(p) == .Slash {
-			_ = advance(p)
-			p.nodes[node].c = parse_type_with_poly(p, is_poly)
 		}
 		return node
 	}
 	parser_fail(p, "expected type")
 	return NO_NODE
 }
-
 @(private = "file")
 parse_return_types :: proc(p: ^Parser, is_poly: ^bool) -> u32 {
 	if peek_kind(p) == .Bang {
@@ -1303,7 +1371,7 @@ is_type_cast_in_parens :: proc(p: ^Parser) -> bool {
 }
 
 @(private = "file")
-parse_primary :: proc(p: ^Parser, allow_compound: bool) -> u32 #no_bounds_check {
+parse_primary :: proc(p: ^Parser, allow_compound: bool, defer_compound: bool = false) -> u32 #no_bounds_check {
 	tok := p.cursor
 	kind := peek_kind(p)
 	if kind == .Integer {
@@ -1472,7 +1540,7 @@ parse_primary :: proc(p: ^Parser, allow_compound: bool) -> u32 #no_bounds_check 
 		ty := parse_type(p)
 		if allow_compound && peek_kind(p) == .Left_Brace && p.cursor > 0 && !has_newline_between(p, p.cursor - 1, p.cursor) {
 			brace := advance(p)
-			return parse_compound_literal(p, ty, brace)
+			return open_compound_literal(p, ty, brace, defer_compound)
 		}
 		return ty
 	}
@@ -1511,7 +1579,7 @@ parse_primary :: proc(p: ^Parser, allow_compound: bool) -> u32 #no_bounds_check 
 			ty := parse_type(p)
 			if allow_compound && peek_kind(p) == .Left_Brace && p.cursor > 0 && !has_newline_between(p, p.cursor - 1, p.cursor) {
 				brace := advance(p)
-				return parse_compound_literal(p, ty, brace)
+				return open_compound_literal(p, ty, brace, defer_compound)
 			}
 			return ty
 		}
@@ -1648,58 +1716,29 @@ parse_primary :: proc(p: ^Parser, allow_compound: bool) -> u32 #no_bounds_check 
 		ty := parse_type(p)
 		if allow_compound && peek_kind(p) == .Left_Brace && p.cursor > 0 && !has_newline_between(p, p.cursor - 1, p.cursor) {
 			brace := advance(p)
-			return parse_compound_literal(p, ty, brace)
+			return open_compound_literal(p, ty, brace, defer_compound)
 		}
 		return ty
 	}
 	if kind == .Left_Brace {
 		brace := advance(p)
-		return parse_compound_literal(p, NO_NODE, brace)
+		return open_compound_literal(p, NO_NODE, brace, defer_compound)
 	}
 	if kind == .Left_Bracket {
 		// Array or slice type alias (`[32]u8`) or compound literal (`[N]T{...}`, `[?]T{...}`, `[]T{...}`).
 		ty := parse_type(p)
 		if allow_compound && peek_kind(p) == .Left_Brace && p.cursor > 0 && !has_newline_between(p, p.cursor - 1, p.cursor) {
 			brace := advance(p)
-			return parse_compound_literal(p, ty, brace)
+			return open_compound_literal(p, ty, brace, defer_compound)
 		}
 		return ty
 	}
 	if kind == .Left_Paren {
 		_ = advance(p)
-		if is_type_cast_in_parens(p) {
-			ty := parse_type(p)
-			if peek_kind(p) == .Left_Brace {
-				brace := advance(p)
-				comp := parse_compound_literal(p, ty, brace)
-				_ = expect(p, .Right_Paren, "expected ')' after compound literal")
-				return comp
-			}
-			_ = expect(p, .Right_Paren, "expected ')' after type")
-			if peek_kind(p) == .Left_Brace && allow_compound && p.cursor > 0 && !has_newline_between(p, p.cursor - 1, p.cursor) {
-				brace := advance(p)
-				return parse_compound_literal(p, ty, brace)
-			}
-			_ = expect(p, .Left_Paren, "expected '(' after pointer cast type")
-			val := parse_expression(p, true)
-			_ = expect(p, .Right_Paren, "expected ')' after cast value")
-			node := node_new(p, .Expr_Cast, tok)
-			p.nodes[node].a = ty
-			p.nodes[node].b = val
-			return node
-		}
+		if is_type_cast_in_parens(p) do return parse_parenthesized_cast(p, tok, allow_compound, defer_compound)
 		inner := parse_expression(p, true)
 		_ = expect(p, .Right_Paren, "expected ')' after expression")
-		if inner != NO_NODE && p.nodes[inner].kind == .Type_Proc && peek_kind(p) == .Left_Paren && p.cursor > 0 && !has_newline_between(p, p.cursor - 1, p.cursor) {
-			_ = advance(p)
-			val := parse_expression(p, true)
-			_ = expect(p, .Right_Paren, "expected ')' after cast value")
-			node := node_new(p, .Expr_Cast, tok)
-			p.nodes[node].a = inner
-			p.nodes[node].b = val
-			return node
-		}
-		return inner
+		return parse_group_cast(p, tok, inner)
 	}
 	if kind == .Identifier {
 		_ = advance(p)
@@ -1707,7 +1746,7 @@ parse_primary :: proc(p: ^Parser, allow_compound: bool) -> u32 #no_bounds_check 
 		if allow_compound && peek_kind(p) == .Left_Brace && p.cursor > 0 && !has_newline_between(p, p.cursor - 1, p.cursor) {
 			ty := node_new(p, .Type_Named, tok)
 			brace := advance(p)
-			return parse_compound_literal(p, ty, brace)
+			return open_compound_literal(p, ty, brace, defer_compound)
 		}
 		return ident
 	}
@@ -1715,9 +1754,66 @@ parse_primary :: proc(p: ^Parser, allow_compound: bool) -> u32 #no_bounds_check 
 	return NO_NODE
 }
 
+// A compound literal whose `{` was read. If `defer_compound`, the expression machine of `parse_binary` parses its
+// elements, so a nest of literals keeps no native frame for each level.
+@(private = "file")
+open_compound_literal :: proc(p: ^Parser, type_node: u32, brace_tok: u32, defer_compound: bool) -> u32 #no_bounds_check {
+	if !defer_compound do return parse_compound_literal(p, type_node, brace_tok)
+	node := node_new(p, .Expr_Compound, brace_tok)
+	p.nodes[node].a = type_node
+	p.deferred_compound = node
+	return node
+}
+
+// The cast `(^T)(value)`, `([]T){...}` or `(^T){...}` after its `(` at `open_token`.
+@(private = "file")
+parse_parenthesized_cast :: proc(p: ^Parser, open_token: u32, allow_compound: bool, defer_compound: bool) -> u32 #no_bounds_check {
+	ty := parse_type(p)
+	if peek_kind(p) == .Left_Brace {
+		brace := advance(p)
+		comp := parse_compound_literal(p, ty, brace)
+		_ = expect(p, .Right_Paren, "expected ')' after compound literal")
+		return comp
+	}
+	_ = expect(p, .Right_Paren, "expected ')' after type")
+	if peek_kind(p) == .Left_Brace && allow_compound && p.cursor > 0 && !has_newline_between(p, p.cursor - 1, p.cursor) {
+		brace := advance(p)
+		return open_compound_literal(p, ty, brace, defer_compound)
+	}
+	_ = expect(p, .Left_Paren, "expected '(' after pointer cast type")
+	val := parse_expression(p, true)
+	_ = expect(p, .Right_Paren, "expected ')' after cast value")
+	node := node_new(p, .Expr_Cast, open_token)
+	p.nodes[node].a = ty
+	p.nodes[node].b = val
+	return node
+}
+
+// A group in parentheses whose `)` was read: a procedure type then `(value)` is a cast, else the group is its inner
+// expression.
+@(private = "file")
+parse_group_cast :: proc(p: ^Parser, open_token: u32, inner: u32) -> u32 #no_bounds_check {
+	if inner != NO_NODE && p.nodes[inner].kind == .Type_Proc && peek_kind(p) == .Left_Paren && p.cursor > 0 && !has_newline_between(p, p.cursor - 1, p.cursor) {
+		_ = advance(p)
+		val := parse_expression(p, true)
+		_ = expect(p, .Right_Paren, "expected ')' after cast value")
+		node := node_new(p, .Expr_Cast, open_token)
+		p.nodes[node].a = inner
+		p.nodes[node].b = val
+		return node
+	}
+	return inner
+}
+
 @(private = "file")
 parse_postfix :: proc(p: ^Parser, allow_compound: bool) -> u32 #no_bounds_check {
-	expr := parse_primary(p, allow_compound)
+	return parse_postfix_loop(p, parse_primary(p, allow_compound), allow_compound)
+}
+
+// The postfix operators after the primary expression `primary`: fields, calls, indexes, slices, `^`, `.?`.
+@(private = "file")
+parse_postfix_loop :: proc(p: ^Parser, primary: u32, allow_compound: bool) -> u32 #no_bounds_check {
+	expr := primary
 	for !p.had_error {
 		kind := peek_kind(p)
 		if kind == .Dot {
@@ -1890,12 +1986,27 @@ parse_postfix :: proc(p: ^Parser, allow_compound: bool) -> u32 #no_bounds_check 
 	return expr
 }
 
+// A prefix operator never binds weaker than the binary ones, so a unary expression is a binary one with no operator.
+@(private = "file")
+UNARY_ONLY_PRECEDENCE :: 7
+
+// The parser recurses this deep, then parses the rest of a nest with an explicit stack: an expression with
+// `parse_binary_machine`, a nest of blocks with `parse_block_chain`. The native stack of the parser has a bound, and
+// the depth of an expression or of a nest of blocks is bounded by memory
+// (src/md/infrastructure/compiler_architecture.md, "The job system"). Both forms make the same nodes in the same order.
+@(private = "file")
+PARSE_RECURSION_DEPTH :: u32(64)
+
 @(private = "file")
 parse_unary :: proc(p: ^Parser, allow_compound: bool) -> u32 #no_bounds_check {
+	start := p.cursor
 	kind := peek_kind(p)
 	if kind == .Minus || kind == .Plus || kind == .Bang || kind == .Tilde || kind == .Ampersand {
+		if p.depth >= PARSE_RECURSION_DEPTH do return parse_binary_machine(p, UNARY_ONLY_PRECEDENCE, allow_compound)
 		tok := advance(p)
+		p.depth += 1
 		operand := parse_unary(p, allow_compound)
+		p.depth -= 1
 		if kind == .Ampersand && operand != NO_NODE {
 			okind := p.nodes[operand].kind
 			if (okind == .Expr_Or_Return || okind == .Expr_Or_Break || okind == .Expr_Or_Continue) && p.nodes[operand].a != NO_NODE {
@@ -1904,15 +2015,59 @@ parse_unary :: proc(p: ^Parser, allow_compound: bool) -> u32 #no_bounds_check {
 					addr := node_new(p, .Expr_Unary, tok)
 					p.nodes[addr].a = inner
 					p.nodes[operand].a = addr
+					if p.record_spans do node_span_set(p, operand, start)
 					return operand
 				}
 			}
 		}
 		node := node_new(p, .Expr_Unary, tok)
 		p.nodes[node].a = operand
+		if p.record_spans do node_span_set(p, node, start)
 		return node
 	}
-	return parse_postfix(p, allow_compound)
+	node := parse_postfix(p, allow_compound)
+	if p.record_spans do node_span_set(p, node, start)
+	return node
+}
+
+// Records the bytes of the source from the token start_token to the last token that the parser took as the span of
+// node, as a declaration records its own: a tool cuts statements and expressions by these spans (`formula report`).
+@(private = "file")
+node_span_set :: proc(p: ^Parser, node: u32, start_token: u32) #no_bounds_check {
+	if node == NO_NODE || node >= p.node_count || start_token >= p.cursor || int(p.cursor) > len(p.tokens) do return
+	last := p.tokens[p.cursor - 1]
+	p.nodes[node].span_start = p.tokens[start_token].start
+	p.nodes[node].span_end = last.start + last.length
+}
+
+// The prefix operators `- + ! ~ &` of the `operator_count` tokens from `first_operator`, on `operand`, the postfix
+// expression after them: the innermost first, as their recursion made them, with the spans that `parse_unary` records.
+// `&` of `x.(T) or_return` takes the address of the assertion.
+@(private = "file")
+apply_prefix_operators :: proc(p: ^Parser, first_operator: u32, operator_count: u32, operand: u32) -> u32 #no_bounds_check {
+	if p.record_spans do node_span_set(p, operand, first_operator + operator_count)
+	result := operand
+	for index := operator_count; index > 0; index -= 1 {
+		tok := first_operator + index - 1
+		if p.tokens[tok].kind == .Ampersand && result != NO_NODE {
+			okind := p.nodes[result].kind
+			if (okind == .Expr_Or_Return || okind == .Expr_Or_Break || okind == .Expr_Or_Continue) && p.nodes[result].a != NO_NODE {
+				inner := p.nodes[result].a
+				if p.nodes[inner].kind == .Expr_Type_Assert || p.nodes[inner].kind == .Expr_Maybe_Unwrap {
+					addr := node_new(p, .Expr_Unary, tok)
+					p.nodes[addr].a = inner
+					p.nodes[result].a = addr
+					if p.record_spans do node_span_set(p, result, tok)
+					continue
+				}
+			}
+		}
+		node := node_new(p, .Expr_Unary, tok)
+		p.nodes[node].a = result
+		if p.record_spans do node_span_set(p, node, tok)
+		result = node
+	}
+	return result
 }
 
 @(private = "file")
@@ -1927,7 +2082,82 @@ binary_precedence :: proc(kind: lexer.Token_Kind) -> int {
 }
 
 @(private = "file")
+Expression_Frame_State :: enum u8 {
+	Operand,          // parse the prefix operators and the primary of the left operand
+	Group,            // the inner expression of a group in parentheses came back
+	Compound_Operand, // the compound literal that is the primary came back
+	Loop,             // read the next binary operator
+	Right,            // the right operand came back
+	Compound_Next,    // a compound literal: start its next element, or close it
+	Compound_Element, // the value of a positional element came back
+	Compound_Field,   // the value of `name = value` came back
+	Compound_Done,    // the `}` of a compound literal was read
+}
+
+// One level of the expression parser: a level of precedence climbing (`Operand` to `Right`), or a compound literal
+// that it parses (`Compound_*`).
+@(private = "file")
+Expression_Frame :: struct {
+	min_precedence:  i32,
+	state:           Expression_Frame_State,
+	allow_compound:  bool,
+	operator_kind:   lexer.Token_Kind,
+	left:            u32,
+	operator_token:  u32,
+	first_operator:  u32,
+	operator_count:  u32,
+	open_token:      u32,
+	head:            u32,
+	tail:            u32,
+}
+
+// The frames of a walk whose depth the input controls: the first `FRAMES_INLINE` live in the native frame of the walk,
+// a deeper walk grows a list from the allocator of the parser, and the walk frees it when it ends. A list that cannot
+// grow fails the parse.
+@(private = "file")
+FRAMES_INLINE :: 8
+
+@(private = "file")
+Frame_Stack :: struct($Frame: typeid) {
+	frames: []Frame,
+	count:  int,
+	grown:  []u8,
+	parser: ^Parser,
+}
+
+@(private = "file")
+frame_push :: proc(stack: ^Frame_Stack($Frame), frame: Frame) #no_bounds_check {
+	if stack.count == len(stack.frames) {
+		capacity := 2 * len(stack.frames)
+		raw, err := memory.allocate_bytes_non_zeroed(capacity * size_of(Frame), align_of(Frame), stack.parser.allocator)
+		// The parse fails, and the walk ends on the error; a caller that parses in chunks parses the file again in one
+		// piece.
+		if err != .None {
+			parser_fail(stack.parser, "the parser has no memory for a nested construct")
+			return
+		}
+		next := ([^]Frame)(raw_data(raw))[:capacity]
+		for index in 0 ..< stack.count do next[index] = stack.frames[index]
+		if stack.grown != nil do memory.free_slice(stack.grown, stack.parser.allocator)
+		stack.grown = raw
+		stack.frames = next
+	}
+	stack.frames[stack.count] = frame
+	stack.count += 1
+}
+
+@(private = "file")
+frame_stack_free :: proc(stack: ^Frame_Stack($Frame)) {
+	if stack.grown != nil do memory.free_slice(stack.grown, stack.parser.allocator)
+}
+
+// Parses an expression of binary operators of `min_precedence` or more. The right operand of an operator recurses with
+// a higher precedence, so that recursion is as deep as the levels of precedence at most; `or_else`, which binds to the
+// right, counts its depth, as `parse_expression` and `parse_unary` do for the nests that reach this procedure.
+@(private = "file")
 parse_binary :: proc(p: ^Parser, min_precedence: int, allow_compound: bool) -> u32 #no_bounds_check {
+	start := p.cursor
+	if p.depth >= PARSE_RECURSION_DEPTH do return parse_binary_machine(p, min_precedence, allow_compound)
 	left := parse_unary(p, allow_compound)
 	for !p.had_error {
 		kind := peek_kind(p)
@@ -1956,7 +2186,9 @@ parse_binary :: proc(p: ^Parser, min_precedence: int, allow_compound: bool) -> u
 		op_tok := advance(p)
 		if kind == .Keyword_Or_Else {
 			// Right-associative so `a or_else b or_else c` chains cleanly.
+			p.depth += 1
 			right := parse_binary(p, prec, allow_compound)
+			p.depth -= 1
 			node := node_new(p, .Expr_Or_Else, op_tok)
 			p.nodes[node].a = left
 			p.nodes[node].b = right
@@ -1978,12 +2210,218 @@ parse_binary :: proc(p: ^Parser, min_precedence: int, allow_compound: bool) -> u
 		p.nodes[node].b = right
 		left = node
 	}
+	if p.record_spans do node_span_set(p, left, start)
 	return left
+}
+
+// Parses an expression of binary operators of `min_precedence` or more, with the prefix operators, the groups in
+// parentheses and the compound literals of its operands, as `parse_binary` does. An explicit stack of frames holds the
+// levels that the recursive form kept on the stack of the thread, so the depth of an expression (a chain of operators,
+// a nest of parentheses or of literals) is bounded by memory. The frames run the levels in the order of that recursion,
+// so the nodes come in the same order.
+@(private = "file")
+parse_binary_machine :: proc(p: ^Parser, min_precedence: int, allow_compound: bool) -> u32 #no_bounds_check {
+	inline_frames: [FRAMES_INLINE]Expression_Frame = ---
+	stack := Frame_Stack(Expression_Frame){frames = inline_frames[:], parser = p}
+	frame_push(&stack, Expression_Frame{min_precedence = i32(min_precedence), allow_compound = allow_compound, state = .Operand})
+	result := NO_NODE
+	// The first token of the expression in `result`, for the span of a ternary after it.
+	result_start := u32(0)
+	for stack.count > 0 {
+		top := &stack.frames[stack.count - 1]
+		switch top.state {
+		case .Operand:
+			top.first_operator = p.cursor
+			top.operator_count = 0
+			for {
+				k := peek_kind(p)
+				if k != .Minus && k != .Plus && k != .Bang && k != .Tilde && k != .Ampersand do break
+				_ = advance(p)
+				top.operator_count += 1
+			}
+			if peek_kind(p) == .Left_Paren {
+				open_token := advance(p)
+				if !is_type_cast_in_parens(p) {
+					top.open_token = open_token
+					top.state = .Group
+					frame_push(&stack, Expression_Frame{min_precedence = 1, allow_compound = true, state = .Operand})
+					continue
+				}
+				// A cast in parentheses is a primary, which `parse_primary` reads from its `(`.
+				p.cursor = open_token
+			}
+			primary := parse_primary(p, top.allow_compound, true)
+			if p.deferred_compound != NO_NODE {
+				top.state = .Compound_Operand
+				frame_push(&stack, Expression_Frame{state = .Compound_Next, left = p.deferred_compound})
+				p.deferred_compound = NO_NODE
+				continue
+			}
+			top.left = apply_prefix_operators(p, top.first_operator, top.operator_count, parse_postfix_loop(p, primary, top.allow_compound))
+			top.state = .Loop
+		case .Group:
+			inner := parse_ternary_suffix(p, result, true, result_start)
+			_ = expect(p, .Right_Paren, "expected ')' after expression")
+			inner = parse_group_cast(p, top.open_token, inner)
+			top.left = apply_prefix_operators(p, top.first_operator, top.operator_count, parse_postfix_loop(p, inner, top.allow_compound))
+			top.state = .Loop
+		case .Compound_Operand:
+			top.left = apply_prefix_operators(p, top.first_operator, top.operator_count, parse_postfix_loop(p, result, top.allow_compound))
+			top.state = .Loop
+		case .Loop:
+			if p.had_error {
+				result, result_start = expression_level_end(p, top)
+				stack.count -= 1
+				continue
+			}
+			kind := peek_kind(p)
+			if kind == .Identifier && token_str(p, p.cursor) == "is" {
+				if 4 < top.min_precedence {
+					result, result_start = expression_level_end(p, top)
+					stack.count -= 1
+					continue
+				}
+				op_tok := advance(p)
+				right := parse_binary(p, 5, top.allow_compound)
+				if peek_kind(p) == .Dot_Dot_Equal || peek_kind(p) == .Dot_Dot_Less {
+					inclusive := peek_kind(p) == .Dot_Dot_Equal
+					rtok := advance(p)
+					hi := parse_binary(p, 5, top.allow_compound)
+					rnode := node_new(p, .Switch_Range, rtok)
+					if inclusive do p.nodes[rnode].flags |= NODE_FLAG_RANGE_INCLUSIVE
+					p.nodes[rnode].a = right
+					p.nodes[rnode].b = hi
+					right = rnode
+				}
+				node := node_new(p, .Expr_Is, op_tok)
+				p.nodes[node].a = top.left
+				p.nodes[node].b = right
+				top.left = node
+				continue
+			}
+			prec := binary_precedence(kind)
+			if prec == 0 || i32(prec) < top.min_precedence {
+				result, result_start = expression_level_end(p, top)
+				stack.count -= 1
+				continue
+			}
+			op_tok := advance(p)
+			if kind == .Keyword_Or_Return || kind == .Keyword_Or_Break || kind == .Keyword_Or_Continue {
+				nk := Node_Kind.Expr_Or_Return
+				if kind == .Keyword_Or_Break do nk = .Expr_Or_Break
+				else if kind == .Keyword_Or_Continue do nk = .Expr_Or_Continue
+				node := node_new(p, nk, op_tok)
+				p.nodes[node].a = top.left
+				top.left = node
+				continue
+			}
+			top.operator_token = op_tok
+			top.operator_kind = kind
+			top.state = .Right
+			// `or_else` is right-associative so `a or_else b or_else c` chains cleanly.
+			right_precedence := prec if kind == .Keyword_Or_Else else prec + 1
+			frame_push(&stack, Expression_Frame{min_precedence = i32(right_precedence), allow_compound = top.allow_compound, state = .Operand})
+		case .Right:
+			node := node_new(p, .Expr_Or_Else if top.operator_kind == .Keyword_Or_Else else .Expr_Binary, top.operator_token)
+			p.nodes[node].a = top.left
+			p.nodes[node].b = result
+			top.left = node
+			top.state = .Loop
+		case .Compound_Next:
+			if peek_kind(p) == .Right_Brace || peek_kind(p) == .End_Of_File || p.had_error {
+				_ = expect(p, .Right_Brace, "expected '}' to close compound literal")
+				p.nodes[top.left].b = top.head
+				result = top.left
+				stack.count -= 1
+				continue
+			}
+			if peek_kind(p) == .Identifier && peek_at(p, 1) == .Assign {
+				top.operator_token = advance(p)
+				_ = advance(p)
+				top.state = .Compound_Field
+			} else {
+				top.state = .Compound_Element
+			}
+			frame_push(&stack, Expression_Frame{min_precedence = 1, allow_compound = true, state = .Operand})
+		case .Compound_Done:
+			result = top.left
+			stack.count -= 1
+		case .Compound_Field:
+			val := parse_ternary_suffix(p, result, true, result_start)
+			val = parse_element_range(p, val)
+			init := node_new(p, .Field_Init, top.operator_token)
+			p.nodes[init].a = val
+			list_append(p, &top.head, &top.tail, init)
+			compound_element_end(p, top)
+		case .Compound_Element:
+			elem := parse_ternary_suffix(p, result, true, result_start)
+			elem = parse_element_range(p, elem)
+			if peek_kind(p) == .Assign {
+				eq_tok := advance(p)
+				val := parse_expression(p, true)
+				init := node_new(p, .Field_Init, eq_tok)
+				p.nodes[init].flags |= NODE_FLAG_KEYED_INIT
+				p.nodes[init].b = elem
+				p.nodes[init].a = val
+				list_append(p, &top.head, &top.tail, init)
+			} else {
+				list_append(p, &top.head, &top.tail, elem)
+			}
+			compound_element_end(p, top)
+		}
+	}
+	if stack.grown != nil do frame_stack_free(&stack)
+	return result
+}
+
+// The end of a level of precedence of the expression machine: its expression and its first token, with the span that
+// `parse_binary` records for it.
+@(private = "file")
+expression_level_end :: proc(p: ^Parser, level: ^Expression_Frame) -> (expression: u32, start: u32) #no_bounds_check {
+	if p.record_spans do node_span_set(p, level.left, level.first_operator)
+	return level.left, level.first_operator
+}
+
+// After an element of a compound literal: a comma goes on to the next element, else the literal closes.
+@(private = "file")
+compound_element_end :: proc(p: ^Parser, frame: ^Expression_Frame) #no_bounds_check {
+	if peek_kind(p) == .Comma {
+		_ = advance(p)
+		frame.state = .Compound_Next
+		return
+	}
+	_ = expect(p, .Right_Brace, "expected '}' to close compound literal")
+	p.nodes[frame.left].b = frame.head
+	frame.state = .Compound_Done
+}
+
+// `value ..= high` or `value ..< high` in a compound literal: a range of keys.
+@(private = "file")
+parse_element_range :: proc(p: ^Parser, value: u32) -> u32 #no_bounds_check {
+	if peek_kind(p) != .Dot_Dot_Equal && peek_kind(p) != .Dot_Dot_Less do return value
+	inclusive := peek_kind(p) == .Dot_Dot_Equal
+	rtok := advance(p)
+	hi := parse_expression(p, true)
+	rnode := node_new(p, .Switch_Range, rtok)
+	if inclusive do p.nodes[rnode].flags |= NODE_FLAG_RANGE_INCLUSIVE
+	p.nodes[rnode].a = value
+	p.nodes[rnode].b = hi
+	return rnode
 }
 
 @(private = "file")
 parse_expression :: proc(p: ^Parser, allow_compound: bool) -> u32 #no_bounds_check {
+	start := p.cursor
+	p.depth += 1
 	expr := parse_binary(p, 1, allow_compound)
+	p.depth -= 1
+	return parse_ternary_suffix(p, expr, allow_compound, start)
+}
+
+// The ternary after the expression `expr`, which starts at the token `start`: `cond ? then : else`, or
+// `then if cond else other` on the same line.
+@(private = "file")
+parse_ternary_suffix :: proc(p: ^Parser, expr: u32, allow_compound: bool, start: u32) -> u32 #no_bounds_check {
 	// C-style ternary `cond ? then_expr : else_expr`.
 	if !p.had_error && peek_kind(p) == .Question {
 		q_tok := advance(p)
@@ -1994,6 +2432,7 @@ parse_expression :: proc(p: ^Parser, allow_compound: bool) -> u32 #no_bounds_che
 		p.nodes[node].a = expr
 		p.nodes[node].b = then_expr
 		p.nodes[node].c = else_expr
+		if p.record_spans do node_span_set(p, node, start)
 		return node
 	}
 	// Postfix ternary `then_expr if cond_expr else else_expr` or `then_expr #if cond_expr else else_expr` on the same line.
@@ -2010,12 +2449,12 @@ parse_expression :: proc(p: ^Parser, allow_compound: bool) -> u32 #no_bounds_che
 			p.nodes[node].a = cond
 			p.nodes[node].b = expr
 			p.nodes[node].c = else_expr
+			if p.record_spans do node_span_set(p, node, start)
 			return node
 		}
 	}
 	return expr
 }
-
 @(private = "file")
 is_assign_op :: proc(kind: lexer.Token_Kind) -> bool {
 	return kind == .Assign ||
@@ -2042,8 +2481,25 @@ parse_where_clauses :: proc(p: ^Parser) -> u32 {
 	return head
 }
 
+// A block whose statements the parser is reading.
+@(private = "file")
+Block_Frame :: struct {
+	block: u32,
+	head:  u32,
+	tail:  u32,
+}
+
+@(private = "file")
+block_open :: proc(p: ^Parser) -> Block_Frame #no_bounds_check {
+	open_tok := expect(p, .Left_Brace, "expected '{'")
+	return Block_Frame{block = node_new(p, .Stmt_Block, open_tok)}
+}
+
+// Parses a block, by recursion until `PARSE_RECURSION_DEPTH`, then with `parse_block_chain`.
 @(private = "file")
 parse_block :: proc(p: ^Parser) -> u32 #no_bounds_check {
+	if p.depth >= PARSE_RECURSION_DEPTH do return parse_block_chain(p)
+	p.depth += 1
 	open_tok := expect(p, .Left_Brace, "expected '{'")
 	block := node_new(p, .Stmt_Block, open_tok)
 	head := NO_NODE
@@ -2062,7 +2518,56 @@ parse_block :: proc(p: ^Parser) -> u32 #no_bounds_check {
 	}
 	_ = expect(p, .Right_Brace, "expected '}'")
 	p.nodes[block].a = head
+	p.depth -= 1
 	return block
+}
+
+// Parses a nest of blocks. A statement that is a block with no attribute (`{ { ... } }`) opens a frame on an explicit
+// stack instead of a call, so the depth of a nest of blocks is bounded by memory (src/md/infrastructure/
+// compiler_architecture.md, "The job system"). A statement with a block of its own (`if`, `for`, ...) parses it through
+// `parse_block`.
+@(private = "file")
+parse_block_chain :: proc(p: ^Parser) -> u32 #no_bounds_check {
+	inline_frames: [FRAMES_INLINE]Block_Frame = ---
+	stack := Frame_Stack(Block_Frame){frames = inline_frames[:], parser = p}
+	frame_push(&stack, block_open(p))
+	result := NO_NODE
+	for {
+		top := &stack.frames[stack.count - 1]
+		statement := NO_NODE
+		closed := peek_kind(p) == .Right_Brace || peek_kind(p) == .End_Of_File || p.had_error
+		if !closed {
+			skip_semicolons(p)
+			closed = peek_kind(p) == .Right_Brace
+		}
+		if closed {
+			_ = expect(p, .Right_Brace, "expected '}'")
+			p.nodes[top.block].a = top.head
+			statement = top.block
+			stack.count -= 1
+			if stack.count == 0 {
+				result = statement
+				break
+			}
+			// The block is a statement of the block around it, with the span that `parse_statement` records.
+			if p.record_spans do node_span_set(p, statement, p.nodes[statement].token)
+			top = &stack.frames[stack.count - 1]
+		} else if peek_kind(p) == .Left_Brace {
+			frame_push(&stack, block_open(p))
+			continue
+		} else {
+			statement = parse_statement(p)
+		}
+		list_append(p, &top.head, &top.tail, statement)
+		if !p.had_error && peek_kind(p) != .Semicolon && peek_kind(p) != .Right_Brace && peek_kind(p) != .End_Of_File {
+			if p.cursor > 0 && !has_newline_between(p, p.cursor - 1, p.cursor) {
+				parser_fail(p, "expected the end of the statement")
+			}
+		}
+		skip_semicolons(p)
+	}
+	if stack.grown != nil do frame_stack_free(&stack)
+	return result
 }
 
 @(private = "file")
@@ -2215,10 +2720,12 @@ parse_simple_statement :: proc(p: ^Parser, allow_compound: bool) -> u32 #no_boun
 parse_statement :: proc(p: ^Parser) -> u32 {
 	attr_flags := u64(0)
 	attr_notes := NO_NODE
+	start := p.cursor
 	if peek_kind(p) == .At {
 		attr_flags, attr_notes = parse_attributes(p)
 	}
 	node := parse_statement_body(p)
+	if p.record_spans do node_span_set(p, node, start)
 	if node != NO_NODE {
 		if attr_flags != 0 do p.nodes[node].flags |= attr_flags
 		if attr_notes != NO_NODE do p.nodes[node].notes = attr_notes
@@ -3428,6 +3935,17 @@ parse_source :: proc(source: string, allocator: Allocator = context.allocator) -
 
 // Parses a complete tokenized Formula source file into an `Ast`.
 parse_file :: proc(source: string, token_list: lexer.Token_List, allocator: Allocator = context.allocator) -> (ast: Ast, ok: bool) {
+	return parse_file_spans(source, token_list, false, allocator)
+}
+
+// Parses a file as `parse_file` does, and records the span of each statement and each expression too, as of each
+// declaration: a tool that cuts them (`formula report`) reads `Ast_Node.span_start` and `Ast_Node.span_end`.
+parse_file_with_spans :: proc(source: string, token_list: lexer.Token_List, allocator: Allocator = context.allocator) -> (ast: Ast, ok: bool) {
+	return parse_file_spans(source, token_list, true, allocator)
+}
+
+@(private = "file")
+parse_file_spans :: proc(source: string, token_list: lexer.Token_List, record_spans: bool, allocator: Allocator) -> (ast: Ast, ok: bool) {
 	capacity := token_list.count * 2 + 16
 	raw_bytes, nodes, alloc_ok := alloc_node_buffer(capacity, allocator)
 	if !alloc_ok do return Ast{}, false
@@ -3440,6 +3958,8 @@ parse_file :: proc(source: string, token_list: lexer.Token_List, allocator: Allo
 		token_limit = tok_limit,
 		nodes       = nodes,
 		node_count  = 1, // 0 is reserved as NO_NODE
+		allocator   = allocator,
+		record_spans = record_spans,
 	}
 
 	if peek_kind(&p) != .Directive || token_str(&p, p.cursor) != "#module" {
@@ -3520,6 +4040,7 @@ parse_decls_fragment :: proc(source: string, token_list: lexer.Token_List, alloc
 		token_limit = tok_limit,
 		nodes       = nodes,
 		node_count  = 1,
+		allocator   = allocator,
 	}
 	root := node_new(&p, .File, 0)
 	head := NO_NODE
@@ -3559,6 +4080,7 @@ parse_fields_fragment :: proc(source: string, token_list: lexer.Token_List, allo
 		token_limit = tok_limit,
 		nodes       = nodes,
 		node_count  = 1,
+		allocator   = allocator,
 	}
 	root := node_new(&p, .File, 0)
 	dummy := false
@@ -3595,6 +4117,7 @@ parse_stmts_fragment :: proc(source: string, token_list: lexer.Token_List, alloc
 		token_limit = tok_limit,
 		nodes       = nodes,
 		node_count  = 1,
+		allocator   = allocator,
 	}
 	root := node_new(&p, .Stmt_Block, 0)
 	head := NO_NODE
@@ -3634,6 +4157,7 @@ parse_expr_fragment :: proc(source: string, token_list: lexer.Token_List, alloca
 		token_limit = tok_limit,
 		nodes       = nodes,
 		node_count  = 1,
+		allocator   = allocator,
 	}
 	root := node_new(&p, .File, 0)
 	expr := parse_expression(&p, true)
@@ -3665,7 +4189,7 @@ Chunk_Parse_Result :: struct {
 
 // Parses tokens in `all_tokens[tok_start ..< tok_end]` directly into `all_nodes[node_start ..< node_limit]`
 // with zero copy and zero node-index relocation.
-parse_token_range_direct :: proc(source: string, all_tokens: []lexer.Token, tok_start: u32, tok_end: u32, all_nodes: []Ast_Node, node_start: u32, node_limit: u32, parse_header: bool) -> (res: Chunk_Parse_Result, ok: bool) {
+parse_token_range_direct :: proc(source: string, all_tokens: []lexer.Token, tok_start: u32, tok_end: u32, all_nodes: []Ast_Node, node_start: u32, node_limit: u32, parse_header: bool, allocator: Allocator) -> (res: Chunk_Parse_Result, ok: bool) {
 	p := Parser{
 		source      = source,
 		tokens      = all_tokens,
@@ -3673,6 +4197,7 @@ parse_token_range_direct :: proc(source: string, all_tokens: []lexer.Token, tok_
 		token_limit = tok_end,
 		nodes       = all_nodes[:node_limit],
 		node_count  = node_start,
+		allocator   = allocator,
 	}
 
 	root := NO_NODE
@@ -3734,6 +4259,7 @@ parse_token_range :: proc(source: string, all_tokens: []lexer.Token, tok_start: 
 		token_limit = tok_end,
 		nodes       = nodes,
 		node_count  = 1,
+		allocator   = allocator,
 	}
 
 	root := NO_NODE

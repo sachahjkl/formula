@@ -14,7 +14,56 @@ CONST_FEATURE_BUF_SIZE :: 512
 CONST_STR_TMP_BUF_SIZE :: 2048
 
 // Returns true when `node` is an untyped constant integer expression (so implicit conversion checks range).
-expr_is_untyped_const_int :: proc(bc: ^Body_Checker, node: u32) -> bool {
+// True if `node` is an untyped integer constant: a literal, an untyped constant, or `- + ~` and arithmetic operators on
+// them. The walk follows the left spine of a chain in a loop, the right operand of each level first (the short one in a
+// chain that the parser builds to the left), so the depth of a chain is bounded by memory (src/md/infrastructure/
+// compiler_architecture.md, "The job system"). Each node that the walk visits has its answer: a false right operand or
+// a false node stops it, and makes each level above false; else each level has the answer of the bottom node. The body
+// keeps that spine, so `check_expr`, which asks each level from the top down, walks a chain once.
+expr_is_untyped_const_int :: proc(bc: ^Body_Checker, node: u32) -> bool #no_bounds_check {
+	if node == parser.NO_NODE do return false
+	p := bc.program
+	f := &p.files[bc.file_index]
+	// A node that is no operator has no spine: its answer leaves the one of the body as it is.
+	kind := f.ast.nodes[node].kind
+	if kind != .Expr_Unary && kind != .Expr_Binary do return untyped_const_int_operand(bc, node)
+	if bc.untyped_chain_remaining > 0 && bc.untyped_chain_file == bc.file_index && f.ast.nodes[bc.untyped_chain_last].a == node {
+		bc.untyped_chain_last = node
+		bc.untyped_chain_remaining -= 1
+		return bc.untyped_chain_value
+	}
+	current := node
+	levels := u32(0)
+	result := false
+	for {
+		n := f.ast.nodes[current]
+		if n.kind == .Expr_Unary {
+			tk := f.ast.tokens[n.token].kind
+			if tk != .Minus && tk != .Plus && tk != .Tilde do break
+			current = n.a
+			levels += 1
+			continue
+		}
+		if n.kind == .Expr_Binary {
+			tk := f.ast.tokens[n.token].kind
+			if tk != .Plus && tk != .Minus && tk != .Star && tk != .Slash && tk != .Percent && tk != .Percent_Percent && tk != .Ampersand && tk != .Pipe && tk != .Tilde && tk != .Ampersand_Tilde && tk != .Shift_Left && tk != .Shift_Right do break
+			if !expr_is_untyped_const_int(bc, n.b) do break
+			current = n.a
+			levels += 1
+			continue
+		}
+		result = untyped_const_int_operand(bc, current)
+		break
+	}
+	bc.untyped_chain_last = node
+	bc.untyped_chain_remaining = levels
+	bc.untyped_chain_value = result
+	bc.untyped_chain_file = bc.file_index
+	return result
+}
+
+// `expr_is_untyped_const_int` of a node that is no operator: a literal or a name.
+untyped_const_int_operand :: proc(bc: ^Body_Checker, node: u32) -> bool {
 	if node == parser.NO_NODE do return false
 	p := bc.program
 	f := &p.files[bc.file_index]
@@ -36,20 +85,8 @@ expr_is_untyped_const_int :: proc(bc: ^Body_Checker, node: u32) -> bool {
 		}
 		return false
 	}
-	if n.kind == .Expr_Unary {
-		tk := f.ast.tokens[n.token].kind
-		if tk == .Minus || tk == .Plus || tk == .Tilde do return expr_is_untyped_const_int(bc, n.a)
-	}
-	if n.kind == .Expr_Binary {
-		tk := f.ast.tokens[n.token].kind
-		if tk == .Plus || tk == .Minus || tk == .Star || tk == .Slash || tk == .Percent || tk == .Percent_Percent || tk == .Ampersand || tk == .Pipe || tk == .Tilde || tk == .Ampersand_Tilde || tk == .Shift_Left || tk == .Shift_Right {
-			// The right operand first, the short one in a chain that the parser builds to the left (`eval_const_int`).
-			return expr_is_untyped_const_int(bc, n.b) && expr_is_untyped_const_int(bc, n.a)
-		}
-	}
 	return false
 }
-
 // Checks whether an untyped constant integer `val` fits in concrete integer type `target_tid`.
 check_const_fits_int_type :: proc(p: ^Program, file_index: File_Id, tok: u32, val: i64, target_tid: Type_Id) {
 	if target_tid == TYPE_INVALID do return
@@ -829,6 +866,163 @@ eval_global_array_len :: proc(p: ^Program, sym: u32) -> (i64, bool) {
 }
 
 // Evaluates a compile-time constant integer or boolean expression.
+// A level of a chain of operators that `eval_const_int` holds on its stack, and the operand that it waits for.
+Const_Int_State :: enum u8 {
+	Operand,       // a unary operator waits for its operand
+	Right,         // a binary operator waits for its right operand, which it reads first
+	Left,          // a binary operator waits for its left operand, after its right one
+	Logical_Left,  // `&&` or `||` waits for its left operand, which it reads first
+	Logical_Right, // `&&` or `||` waits for its right operand
+}
+
+Const_Int_Level :: struct {
+	node:        u32,
+	state:       Const_Int_State,
+	right_ok:    bool,
+	right_value: i64,
+}
+
+CONST_INT_LEVELS_INLINE :: 8
+
+// The value of a chain of unary and binary operators. Its levels go on an explicit stack, so the depth of an expression
+// is bounded by memory (src/md/infrastructure/compiler_architecture.md, "The job system"). Each level reads its
+// operands in the order of the recursive form of this walk: a binary operator its right operand first, the short one in
+// a chain that the parser builds to the left, so a chain that is no constant fails at each level at once; `&&` and `||`
+// their left operand first. A comparison and an implicit enumeration member need both operands.
+eval_const_int_chain :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i64, ok: bool) #no_bounds_check {
+	inline_levels: [CONST_INT_LEVELS_INLINE]Const_Int_Level = ---
+	stack := Walk_Stack(Const_Int_Level){entries = inline_levels[:]}
+	f := &p.files[file_index]
+	current := node
+	for {
+		if current == parser.NO_NODE {
+			value, ok = 0, false
+		} else if known_value, known := eval_const_int_symbol(p, file_index, current); known {
+			value, ok = known_value, true
+		} else {
+			n := f.ast.nodes[current]
+			if n.kind == .Expr_Unary {
+				walk_push(&stack, Const_Int_Level{node = current, state = .Operand})
+				current = n.a
+				continue
+			}
+			if n.kind == .Expr_Binary {
+				tk := f.ast.tokens[n.token].kind
+				if tk == .Logical_And || tk == .Logical_Or {
+					walk_push(&stack, Const_Int_Level{node = current, state = .Logical_Left})
+					current = n.a
+					continue
+				}
+				if tk != .Keyword_In && tk != .Keyword_Not_In {
+					walk_push(&stack, Const_Int_Level{node = current, state = .Right})
+					current = n.b
+					continue
+				}
+			}
+			value, ok = eval_const_int(p, file_index, current)
+		}
+		// Give the value to the levels that wait for it, until one of them needs another operand.
+		resume := false
+		for stack.count > 0 && !resume {
+			top := &stack.entries[stack.count - 1]
+			n := f.ast.nodes[top.node]
+			switch top.state {
+			case .Operand:
+				stack.count -= 1
+				value, ok = eval_const_int_unary(p, file_index, top.node, value, ok)
+			case .Right:
+				tk := f.ast.tokens[n.token].kind
+				comparison := tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal
+				if !ok && !comparison && !(f.ast.nodes[n.b].kind == .Expr_Selector && f.ast.nodes[n.b].a == parser.NO_NODE) {
+					stack.count -= 1
+					value, ok = 0, false
+					continue
+				}
+				top.right_value = value
+				top.right_ok = ok
+				top.state = .Left
+				current = n.a
+				resume = true
+			case .Left:
+				stack.count -= 1
+				value, ok = eval_const_int_binary(p, file_index, top.node, value, ok, top.right_value, top.right_ok)
+			case .Logical_Left:
+				tk := f.ast.tokens[n.token].kind
+				if !ok || (tk == .Logical_And && value == 0) || (tk == .Logical_Or && value != 0) {
+					stack.count -= 1
+					if ok do value = 0 if tk == .Logical_And else 1
+					continue
+				}
+				top.state = .Logical_Right
+				current = n.b
+				resume = true
+			case .Logical_Right:
+				stack.count -= 1
+				if ok do value = 1 if value != 0 else 0
+			}
+		}
+		if !resume do break
+	}
+	walk_stack_release(&stack)
+	return
+}
+
+// A constant integer and whether the expression has one.
+Constant_Int :: struct {
+	value: i64,
+	ok:    bool,
+}
+
+// True if `eval_const_int` holds `node` as a level of a chain: a unary operator, or a binary one other than `in`.
+const_int_chain_level :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool #no_bounds_check {
+	if node == parser.NO_NODE do return false
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Unary do return true
+	if n.kind != .Expr_Binary do return false
+	tk := f.ast.tokens[n.token].kind
+	return tk != .Keyword_In && tk != .Keyword_Not_In
+}
+
+// The value of `eval_const_int` for `node` from the value of its operand `a`, for a walk that needs the value of each
+// level of a chain and reads them from the bottom up, at a cost in proportion to the chain. Each level reads its other
+// operand as `eval_const_int` does.
+eval_const_int_level :: proc(p: ^Program, file_index: File_Id, node: u32, left_value: i64, left_ok: bool) -> (value: i64, ok: bool) {
+	if !const_int_chain_level(p, file_index, node) do return eval_const_int(p, file_index, node)
+	if known_value, known := eval_const_int_symbol(p, file_index, node); known do return known_value, true
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Unary do return eval_const_int_unary(p, file_index, node, left_value, left_ok)
+	tk := f.ast.tokens[n.token].kind
+	if tk == .Logical_And || tk == .Logical_Or {
+		if !left_ok do return 0, false
+		if tk == .Logical_And && left_value == 0 do return 0, true
+		if tk == .Logical_Or && left_value != 0 do return 1, true
+		rv, rok := eval_const_int(p, file_index, n.b)
+		if !rok do return 0, false
+		return 1 if rv != 0 else 0, true
+	}
+	rv, rok := eval_const_int(p, file_index, n.b)
+	comparison := tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal
+	if !rok && !comparison && !(f.ast.nodes[n.b].kind == .Expr_Selector && f.ast.nodes[n.b].a == parser.NO_NODE) do return 0, false
+	return eval_const_int_binary(p, file_index, node, left_value, left_ok, rv, rok)
+}
+// The value that the checker gave `node`: a compile-time value or a type.
+eval_const_int_symbol :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i64, known: bool) #no_bounds_check {
+	f := &p.files[file_index]
+	if int(node) >= len(f.node_symbols) do return 0, false
+	nsym := f.node_symbols[node]
+	if node_sym_is_ct(nsym) {
+		cv := p.ct_values[nsym - CT_SYMBOL_BASE]
+		if cv.kind == .Int do return cv.int_val, true
+	} else if node_sym_is_type(nsym) && f.ast.nodes[node].kind != .Expr_Call {
+		return i64(u32(node_sym_type_id(nsym))), true
+	}
+	return 0, false
+}
+
+// The value of a constant integer expression. A unary or binary operator other than `in` reads its operands by
+// recursion until `CHECK_RECURSION_DEPTH`, then with `eval_const_int_chain`, in the same order.
 eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i64, ok: bool) {
 	if node == parser.NO_NODE do return 0, false
 	f := &p.files[file_index]
@@ -842,6 +1036,41 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 		}
 	}
 	n := f.ast.nodes[node]
+	if n.kind == .Expr_Unary {
+		if p.constant_depth >= CHECK_RECURSION_DEPTH do return eval_const_int_chain(p, file_index, node)
+		p.constant_depth += 1
+		operand, operand_ok := eval_const_int(p, file_index, n.a)
+		p.constant_depth -= 1
+		return eval_const_int_unary(p, file_index, node, operand, operand_ok)
+	}
+	if n.kind == .Expr_Binary {
+		tk := f.ast.tokens[n.token].kind
+		if tk != .Keyword_In && tk != .Keyword_Not_In {
+			if p.constant_depth >= CHECK_RECURSION_DEPTH do return eval_const_int_chain(p, file_index, node)
+			p.constant_depth += 1
+			if tk == .Logical_And || tk == .Logical_Or {
+				lv, lok := eval_const_int(p, file_index, n.a)
+				if !lok || (tk == .Logical_And && lv == 0) || (tk == .Logical_Or && lv != 0) {
+					p.constant_depth -= 1
+					if lok do lv = 0 if tk == .Logical_And else 1
+					return lv, lok
+				}
+				rv, rok := eval_const_int(p, file_index, n.b)
+				p.constant_depth -= 1
+				if rok do rv = 1 if rv != 0 else 0
+				return rv, rok
+			}
+			rv, rok := eval_const_int(p, file_index, n.b)
+			comparison := tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal
+			if !rok && !comparison && !(f.ast.nodes[n.b].kind == .Expr_Selector && f.ast.nodes[n.b].a == parser.NO_NODE) {
+				p.constant_depth -= 1
+				return 0, false
+			}
+			lv, lok := eval_const_int(p, file_index, n.a)
+			p.constant_depth -= 1
+			return eval_const_int_binary(p, file_index, node, lv, lok, rv, rok)
+		}
+	}
 	if n.kind == .Type_Pointer || n.kind == .Type_Rel_Pointer || n.kind == .Type_Slice || n.kind == .Type_Rel_Slice || n.kind == .Type_Array || n.kind == .Type_Simd || n.kind == .Type_Bit_Set || n.kind == .Type_Bit_Field || n.kind == .Type_Proc || n.kind == .Type_Struct || n.kind == .Type_Union || n.kind == .Type_Of {
 		tid := resolve_type_node(p, file_index, node)
 		return i64(tid), tid != TYPE_INVALID
@@ -1379,26 +1608,6 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 		if !ok do return 0, false
 		return truncate_const(p, type_unwrap_distinct(p, tid), v), true
 	}
-	if n.kind == .Expr_Unary {
-		v, ok := eval_const_int(p, file_index, n.a)
-		if !ok do return 0, false
-		tk := f.ast.tokens[n.token].kind
-		if tk == .Minus do return -v, true
-		if tk == .Plus do return v, true
-		if tk == .Tilde {
-			op_t := infer_const_explicit_type(p, file_index, n.a)
-			if op_t != TYPE_INVALID && p.types[type_unwrap_distinct(p, op_t)].kind == .Bit_Set {
-				mlo, _ := bit_set_valid_mask(p, op_t)
-				return i64(u64(~v) & mlo), true
-			}
-			return ~v, true
-		}
-		if tk == .Bang {
-			if v == 0 do return 1, true
-			return 0, true
-		}
-		return 0, false
-	}
 	if n.kind == .Expr_Binary {
 		tk := f.ast.tokens[n.token].kind
 		if tk == .Keyword_In || tk == .Keyword_Not_In {
@@ -1420,144 +1629,156 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 			if tk == .Keyword_Not_In do in_set = !in_set
 			return 1 if in_set else 0, true
 		}
-		if tk == .Logical_And {
-			lv, lok := eval_const_int(p, file_index, n.a)
-			if !lok do return 0, false
-			if lv == 0 do return 0, true
-			rv, rok := eval_const_int(p, file_index, n.b)
-			if !rok do return 0, false
-			return 1 if rv != 0 else 0, true
+	}
+	return 0, false
+}
+
+// A unary operator on the value of its operand.
+eval_const_int_unary :: proc(p: ^Program, file_index: File_Id, node: u32, operand_value: i64, operand_ok: bool) -> (value: i64, ok: bool) {
+	if !operand_ok do return 0, false
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	v := operand_value
+	tk := f.ast.tokens[n.token].kind
+	if tk == .Minus do return -v, true
+	if tk == .Plus do return v, true
+	if tk == .Tilde {
+		op_t := infer_const_explicit_type(p, file_index, n.a)
+		if op_t != TYPE_INVALID && p.types[type_unwrap_distinct(p, op_t)].kind == .Bit_Set {
+			mlo, _ := bit_set_valid_mask(p, op_t)
+			return i64(u64(~v) & mlo), true
 		}
-		if tk == .Logical_Or {
-			lv, lok := eval_const_int(p, file_index, n.a)
-			if !lok do return 0, false
-			if lv != 0 do return 1, true
-			rv, rok := eval_const_int(p, file_index, n.b)
-			if !rok do return 0, false
-			return 1 if rv != 0 else 0, true
+		return ~v, true
+	}
+	if tk == .Bang {
+		if v == 0 do return 1, true
+		return 0, true
+	}
+	return 0, false
+}
+
+// A binary operator other than `&&`, `||`, `in` and `not_in`, on the values of its operands.
+eval_const_int_binary :: proc(p: ^Program, file_index: File_Id, node: u32, left_value: i64, left_ok: bool, right_value: i64, right_ok: bool) -> (value: i64, ok: bool) {
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	tk := f.ast.tokens[n.token].kind
+	comparison := tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal
+	lv, lok := left_value, left_ok
+	rv, rok := right_value, right_ok
+	if !lok && rok && f.ast.nodes[n.a].kind == .Expr_Selector && f.ast.nodes[n.a].a == parser.NO_NODE {
+		et := const_expr_enum_type(p, file_index, n.b)
+		if et != TYPE_INVALID {
+			ensure_type_layout(p, et)
+			lv, lok = lookup_enum_member(p, et, node_tok_text(p, file_index, f.ast.nodes[n.a].token))
 		}
-		// The right operand first: in a chain that the parser builds to the left (`x * 1 + x * 2 + ...`) it is the short
-		// one, so a chain that is no constant fails at each level at once, not after a walk of its left spine, which made a
-		// chain of n terms cost n * n. A comparison and an implicit enumeration member need both operands below.
-		rv, rok := eval_const_int(p, file_index, n.b)
-		comparison := tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal
-		if !rok && !comparison && !(f.ast.nodes[n.b].kind == .Expr_Selector && f.ast.nodes[n.b].a == parser.NO_NODE) do return 0, false
-		lv, lok := eval_const_int(p, file_index, n.a)
-		if !lok && rok && f.ast.nodes[n.a].kind == .Expr_Selector && f.ast.nodes[n.a].a == parser.NO_NODE {
-			et := const_expr_enum_type(p, file_index, n.b)
-			if et != TYPE_INVALID {
-				ensure_type_layout(p, et)
-				lv, lok = lookup_enum_member(p, et, node_tok_text(p, file_index, f.ast.nodes[n.a].token))
+	}
+	if lok && !rok && f.ast.nodes[n.b].kind == .Expr_Selector && f.ast.nodes[n.b].a == parser.NO_NODE {
+		et := const_expr_enum_type(p, file_index, n.a)
+		if et != TYPE_INVALID {
+			ensure_type_layout(p, et)
+			rv, rok = lookup_enum_member(p, et, node_tok_text(p, file_index, f.ast.nodes[n.b].token))
+		}
+	}
+	if !lok || !rok {
+		// Support constant string equality inside #assert.
+		if tk == .Equal_Equal || tk == .Bang_Equal {
+			tmp_buf: [CONST_STR_TMP_BUF_SIZE]u8
+			tmp_a := memory.arena_make(tmp_buf[:])
+			ls, lsok := eval_const_string_in(&tmp_a, p, file_index, n.a)
+			rs, rsok := eval_const_string_in(&tmp_a, p, file_index, n.b)
+			if lsok && rsok {
+				if tk == .Equal_Equal do return 1 if ls == rs else 0, true
+				return 1 if ls != rs else 0, true
 			}
 		}
-		if lok && !rok && f.ast.nodes[n.b].kind == .Expr_Selector && f.ast.nodes[n.b].a == parser.NO_NODE {
-			et := const_expr_enum_type(p, file_index, n.a)
-			if et != TYPE_INVALID {
-				ensure_type_layout(p, et)
-				rv, rok = lookup_enum_member(p, et, node_tok_text(p, file_index, f.ast.nodes[n.b].token))
+		// Support constant float comparisons inside #assert.
+		if tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal {
+			lf, lfok := eval_const_float(p, file_index, n.a)
+			rf, rfok := eval_const_float(p, file_index, n.b)
+			if lfok && rfok {
+				if tk == .Equal_Equal do return 1 if lf == rf else 0, true
+				if tk == .Bang_Equal do return 1 if lf != rf else 0, true
+				if tk == .Less do return 1 if lf < rf else 0, true
+				if tk == .Less_Equal do return 1 if lf <= rf else 0, true
+				if tk == .Greater do return 1 if lf > rf else 0, true
+				if tk == .Greater_Equal do return 1 if lf >= rf else 0, true
 			}
 		}
-		if !lok || !rok {
-			// Support constant string equality inside #assert.
-			if tk == .Equal_Equal || tk == .Bang_Equal {
-				tmp_buf: [CONST_STR_TMP_BUF_SIZE]u8
-				tmp_a := memory.arena_make(tmp_buf[:])
-				ls, lsok := eval_const_string_in(&tmp_a, p, file_index, n.a)
-				rs, rsok := eval_const_string_in(&tmp_a, p, file_index, n.b)
-				if lsok && rsok {
-					if tk == .Equal_Equal do return 1 if ls == rs else 0, true
-					return 1 if ls != rs else 0, true
-				}
-			}
-			// Support constant float comparisons inside #assert.
-			if tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal {
-				lf, lfok := eval_const_float(p, file_index, n.a)
-				rf, rfok := eval_const_float(p, file_index, n.b)
-				if lfok && rfok {
-					if tk == .Equal_Equal do return 1 if lf == rf else 0, true
-					if tk == .Bang_Equal do return 1 if lf != rf else 0, true
-					if tk == .Less do return 1 if lf < rf else 0, true
-					if tk == .Less_Equal do return 1 if lf <= rf else 0, true
-					if tk == .Greater do return 1 if lf > rf else 0, true
-					if tk == .Greater_Equal do return 1 if lf >= rf else 0, true
-				}
-			}
+		return 0, false
+	}
+	// Set operations and subset comparisons for constant bit_set values (literals or named constants). The types decide
+	// a set operation and an unsigned division or comparison; each is a walk of its operand, and the left one is the
+	// long one in a chain built to the left. So the left type is read only when the right one leaves the answer open:
+	// an operand of a set operation is a set on each side, and an untyped set literal `{.A}` has no type of its own.
+	set_operator := tk == .Plus || tk == .Pipe || tk == .Minus || tk == .Ampersand_Tilde || tk == .Ampersand || tk == .Tilde || comparison
+	unsigned_operator := tk == .Slash || tk == .Percent || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal
+	rhs_et := infer_const_explicit_type(p, file_index, n.b) if set_operator || unsigned_operator else TYPE_INVALID
+	right_is_set := rhs_et != TYPE_INVALID && p.types[type_unwrap_distinct(p, rhs_et)].kind == .Bit_Set
+	right_is_untyped_literal := f.ast.nodes[n.b].kind == .Expr_Compound && f.ast.nodes[n.b].a == parser.NO_NODE
+	lhs_et := TYPE_INVALID
+	if unsigned_operator || (set_operator && !right_is_set && rhs_et == TYPE_INVALID && right_is_untyped_literal) {
+		lhs_et = infer_const_explicit_type(p, file_index, n.a)
+	}
+	lhs_is_bs := (lhs_et != TYPE_INVALID && p.types[type_unwrap_distinct(p, lhs_et)].kind == .Bit_Set) || right_is_set
+	if lhs_is_bs {
+		lm := u64(lv)
+		rm := u64(rv)
+		if tk == .Plus || tk == .Pipe do return i64(lm | rm), true
+		if tk == .Minus || tk == .Ampersand_Tilde do return i64(lm &~ rm), true
+		if tk == .Ampersand do return i64(lm & rm), true
+		if tk == .Tilde do return i64(lm ~ rm), true
+		if tk == .Less_Equal do return 1 if (lm &~ rm) == 0 else 0, true
+		if tk == .Less do return 1 if ((lm &~ rm) == 0 && lm != rm) else 0, true
+		if tk == .Greater_Equal do return 1 if (rm &~ lm) == 0 else 0, true
+		if tk == .Greater do return 1 if ((rm &~ lm) == 0 && lm != rm) else 0, true
+	}
+	if tk == .Plus do return lv + rv, true
+	if tk == .Minus do return lv - rv, true
+	if tk == .Star do return lv * rv, true
+	is_unsigned_cmp := (lhs_et != TYPE_INVALID && p.types[type_unwrap_distinct(p, lhs_et)].kind == .Int && !p.types[type_unwrap_distinct(p, lhs_et)].is_signed) ||
+		(rhs_et != TYPE_INVALID && p.types[type_unwrap_distinct(p, rhs_et)].kind == .Int && !p.types[type_unwrap_distinct(p, rhs_et)].is_signed)
+	if tk == .Slash {
+		if rv == 0 {
+			program_error(p, file_index, n.token, "division of constants by zero")
 			return 0, false
 		}
-		// Set operations and subset comparisons for constant bit_set values (literals or named constants). The types decide
-		// a set operation and an unsigned division or comparison; each is a walk of its operand, and the left one is the long
-		// one in a chain built to the left. So the left type is read only when the right one leaves the answer open: an
-		// operand of a set operation is a set on each side, and an untyped set literal `{.A}` has no type of its own.
-		set_operator := tk == .Plus || tk == .Pipe || tk == .Minus || tk == .Ampersand_Tilde || tk == .Ampersand || tk == .Tilde || comparison
-		unsigned_operator := tk == .Slash || tk == .Percent || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal
-		rhs_et := infer_const_explicit_type(p, file_index, n.b) if set_operator || unsigned_operator else TYPE_INVALID
-		right_is_set := rhs_et != TYPE_INVALID && p.types[type_unwrap_distinct(p, rhs_et)].kind == .Bit_Set
-		right_is_untyped_literal := f.ast.nodes[n.b].kind == .Expr_Compound && f.ast.nodes[n.b].a == parser.NO_NODE
-		lhs_et := TYPE_INVALID
-		if unsigned_operator || (set_operator && !right_is_set && rhs_et == TYPE_INVALID && right_is_untyped_literal) {
-			lhs_et = infer_const_explicit_type(p, file_index, n.a)
-		}
-		lhs_is_bs := (lhs_et != TYPE_INVALID && p.types[type_unwrap_distinct(p, lhs_et)].kind == .Bit_Set) || right_is_set
-		if lhs_is_bs {
-			lm := u64(lv)
-			rm := u64(rv)
-			if tk == .Plus || tk == .Pipe do return i64(lm | rm), true
-			if tk == .Minus || tk == .Ampersand_Tilde do return i64(lm &~ rm), true
-			if tk == .Ampersand do return i64(lm & rm), true
-			if tk == .Tilde do return i64(lm ~ rm), true
-			if tk == .Less_Equal do return 1 if (lm &~ rm) == 0 else 0, true
-			if tk == .Less do return 1 if ((lm &~ rm) == 0 && lm != rm) else 0, true
-			if tk == .Greater_Equal do return 1 if (rm &~ lm) == 0 else 0, true
-			if tk == .Greater do return 1 if ((rm &~ lm) == 0 && lm != rm) else 0, true
-		}
-		if tk == .Plus do return lv + rv, true
-		if tk == .Minus do return lv - rv, true
-		if tk == .Star do return lv * rv, true
-		is_unsigned_cmp := (lhs_et != TYPE_INVALID && p.types[type_unwrap_distinct(p, lhs_et)].kind == .Int && !p.types[type_unwrap_distinct(p, lhs_et)].is_signed) ||
-			(rhs_et != TYPE_INVALID && p.types[type_unwrap_distinct(p, rhs_et)].kind == .Int && !p.types[type_unwrap_distinct(p, rhs_et)].is_signed)
-		if tk == .Slash {
-			if rv == 0 {
-				program_error(p, file_index, n.token, "division of constants by zero")
-				return 0, false
-			}
-			if is_unsigned_cmp do return i64(u64(lv) / u64(rv)), true
-			return lv / rv, true
-		}
-		if tk == .Percent {
-			if rv == 0 {
-				program_error(p, file_index, n.token, "modulo of constants by zero")
-				return 0, false
-			}
-			if is_unsigned_cmp do return i64(u64(lv) % u64(rv)), true
-			return lv % rv, true
-		}
-		if tk == .Percent_Percent {
-			if rv == 0 {
-				program_error(p, file_index, n.token, "modulo of constants by zero")
-				return 0, false
-			}
-			ct := eval_const_expr_type(p, file_index, n.a)
-			return eval_floored_mod(lv, rv, type_is_signed(p, ct)), true
-		}
-		if tk == .Plus_Pipe || tk == .Minus_Pipe || tk == .Star_Pipe {
-			ct := eval_const_expr_type(p, file_index, n.a)
-			return eval_saturating_int(p, ct, tk, lv, rv), true
-		}
-		if tk == .Ampersand do return lv & rv, true
-		if tk == .Pipe do return lv | rv, true
-		if tk == .Tilde do return lv ~ rv, true
-		if tk == .Ampersand_Tilde do return lv &~ rv, true
-		if tk == .Shift_Left do return i64(u64(lv) << u64(rv)), true
-		if tk == .Shift_Right do return i64(u64(lv) >> u64(rv)), true
-		if tk == .Equal_Equal do return 1 if lv == rv else 0, true
-		if tk == .Bang_Equal do return 1 if lv != rv else 0, true
-		if tk == .Less do return 1 if (u64(lv) < u64(rv) if is_unsigned_cmp else lv < rv) else 0, true
-		if tk == .Less_Equal do return 1 if (u64(lv) <= u64(rv) if is_unsigned_cmp else lv <= rv) else 0, true
-		if tk == .Greater do return 1 if (u64(lv) > u64(rv) if is_unsigned_cmp else lv > rv) else 0, true
-		if tk == .Greater_Equal do return 1 if (u64(lv) >= u64(rv) if is_unsigned_cmp else lv >= rv) else 0, true
-		if tk == .Logical_And do return 1 if (lv != 0 && rv != 0) else 0, true
-		if tk == .Logical_Or do return 1 if (lv != 0 || rv != 0) else 0, true
+		if is_unsigned_cmp do return i64(u64(lv) / u64(rv)), true
+		return lv / rv, true
 	}
+	if tk == .Percent {
+		if rv == 0 {
+			program_error(p, file_index, n.token, "modulo of constants by zero")
+			return 0, false
+		}
+		if is_unsigned_cmp do return i64(u64(lv) % u64(rv)), true
+		return lv % rv, true
+	}
+	if tk == .Percent_Percent {
+		if rv == 0 {
+			program_error(p, file_index, n.token, "modulo of constants by zero")
+			return 0, false
+		}
+		ct := eval_const_expr_type(p, file_index, n.a)
+		return eval_floored_mod(lv, rv, type_is_signed(p, ct)), true
+	}
+	if tk == .Plus_Pipe || tk == .Minus_Pipe || tk == .Star_Pipe {
+		ct := eval_const_expr_type(p, file_index, n.a)
+		return eval_saturating_int(p, ct, tk, lv, rv), true
+	}
+	if tk == .Ampersand do return lv & rv, true
+	if tk == .Pipe do return lv | rv, true
+	if tk == .Tilde do return lv ~ rv, true
+	if tk == .Ampersand_Tilde do return lv &~ rv, true
+	if tk == .Shift_Left do return i64(u64(lv) << u64(rv)), true
+	if tk == .Shift_Right do return i64(u64(lv) >> u64(rv)), true
+	if tk == .Equal_Equal do return 1 if lv == rv else 0, true
+	if tk == .Bang_Equal do return 1 if lv != rv else 0, true
+	if tk == .Less do return 1 if (u64(lv) < u64(rv) if is_unsigned_cmp else lv < rv) else 0, true
+	if tk == .Less_Equal do return 1 if (u64(lv) <= u64(rv) if is_unsigned_cmp else lv <= rv) else 0, true
+	if tk == .Greater do return 1 if (u64(lv) > u64(rv) if is_unsigned_cmp else lv > rv) else 0, true
+	if tk == .Greater_Equal do return 1 if (u64(lv) >= u64(rv) if is_unsigned_cmp else lv >= rv) else 0, true
+	if tk == .Logical_And do return 1 if (lv != 0 && rv != 0) else 0, true
+	if tk == .Logical_Or do return 1 if (lv != 0 || rv != 0) else 0, true
 	return 0, false
 }
 

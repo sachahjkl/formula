@@ -313,6 +313,7 @@ intrinsic_lookup :: proc(name: string) -> u32 {
 	if name == "byte_swap" do return BUILTIN_BYTE_SWAP
 	if name == "sqrt" do return BUILTIN_SQRT
 	if name == "has_target_feature" do return BUILTIN_HAS_TARGET_FEATURE
+	if name == "refuse_lowering" do return BUILTIN_REFUSE_LOWERING
 	if name == "overflow_add" do return BUILTIN_OVERFLOW_ADD
 	if name == "overflow_sub" do return BUILTIN_OVERFLOW_SUB
 	if name == "overflow_mul" do return BUILTIN_OVERFLOW_MUL
@@ -848,6 +849,620 @@ check_vector_conversion :: proc(p: ^Program, file_index: File_Id, token: u32, so
 	}
 }
 
+// A unary or arithmetic binary operator of a chain that `check_expr` holds, with the type that it gives its left
+// operand (its only one).
+Check_Level :: struct {
+	node:     u32,
+	expected: Type_Id,
+	// The state of a compound literal in `Body_Checker.compound_states`, plus one; 0 for an operator.
+	compound: u32,
+}
+
+// Whether the last level that `check_expr` finished is an untyped integer constant (`expr_is_untyped_const_int`): the
+// walk up a chain learns it from the level below, so a chain of n levels asks it n times, not n * n.
+Untyped_Answer :: enum u8 {
+	Unknown,
+	No,
+	Yes,
+}
+
+// The first list of the levels of a body (`body_check_level_push`).
+BODY_CHECK_LEVELS_FIRST :: u32(16)
+
+// Checks a chain of operators and of compound literals. An operator checks its left operand (its only one), and a
+// literal its values, before its own type: they wait on a list of the body (`check_levels`) instead of the stack of the
+// thread, so the depth of a chain is bounded by memory (src/md/infrastructure/compiler_architecture.md, "The job
+// system"). The levels run their parts in the order of the recursive form of this walk.
+check_expr_chain :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
+	base := bc.check_level_count
+	current := node
+	current_expected := expected
+	result := TYPE_INVALID
+	for {
+		for {
+			level_result, operand, operand_expected, descend, compound := check_expr_enter(bc, current, current_expected)
+			if !descend {
+				result = level_result
+				break
+			}
+			if !body_check_level_push(bc, Check_Level{node = current, expected = current_expected, compound = compound}) {
+				if compound != 0 do bc.compound_state_count -= 1
+				result = TYPE_INVALID
+				break
+			}
+			current = operand
+			current_expected = operand_expected
+		}
+		// Give the type to the levels that wait for it, until a compound literal asks for its next value.
+		untyped := Untyped_Answer.Unknown
+		resumed := false
+		for bc.check_level_count > base && !resumed {
+			level := bc.check_levels[bc.check_level_count - 1]
+			if level.compound != 0 {
+				value, value_expected, descend, literal_type := check_compound_resume(bc, level, result)
+				if descend {
+					current = value
+					current_expected = value_expected
+					resumed = true
+					continue
+				}
+				bc.compound_state_count -= 1
+				bc.check_level_count -= 1
+				result = literal_type
+				untyped = .Unknown
+				continue
+			}
+			bc.check_level_count -= 1
+			result, untyped = check_expr_leave(bc, level, result, untyped)
+		}
+		if !resumed do break
+	}
+	return result
+}
+
+body_check_level_push :: proc(bc: ^Body_Checker, level: Check_Level) -> bool #no_bounds_check {
+	if bc.check_level_count == bc.check_level_capacity {
+		capacity := bc.check_level_capacity * 2 if bc.check_level_capacity > 0 else BODY_CHECK_LEVELS_FIRST
+		raw, ok := memory.arena_allocate_bytes_uninitialized(bc.program.arena, int(capacity) * size_of(Check_Level), align_of(Check_Level))
+		if !ok {
+			program_error(bc.program, bc.file_index, 0, "the arena of the checker is exhausted")
+			return false
+		}
+		grown := ([^]Check_Level)(raw_data(raw))
+		for index in u32(0) ..< bc.check_level_count do grown[index] = bc.check_levels[index]
+		bc.check_levels = grown
+		bc.check_level_capacity = capacity
+	}
+	bc.check_levels[bc.check_level_count] = level
+	bc.check_level_count += 1
+	return true
+}
+
+// The part of `check_expr` for `node` before an operand. `descend` asks for `operand`, checked with `operand_expected`,
+// which the level then gets (`check_expr_leave`, `check_compound_resume`); `compound` names the state of a compound
+// literal. Else `result` is the type of `node`.
+check_expr_enter :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> (result: Type_Id, operand: u32, operand_expected: Type_Id, descend: bool, compound: u32) {
+	if #unlikely(node == parser.NO_NODE) do return TYPE_VOID, parser.NO_NODE, TYPE_INVALID, false, 0
+	p := bc.program
+	if #unlikely(p.parallel_abort) do return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
+	f := &p.files[bc.file_index]
+	n := &f.ast.nodes[node]
+	if n.kind == .Expr_Unary {
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Ampersand do return check_address_of(bc, node, expected), parser.NO_NODE, TYPE_INVALID, false, 0
+		if tk == .Bang do return TYPE_INVALID, n.a, TYPE_BOOL, true, 0
+		if (tk == .Minus || tk == .Plus) && expected != TYPE_INVALID && type_is_integer(p, expected) && p.types[type_unwrap_distinct(p, expected)].size < 8 && expr_is_untyped_const_int(bc, n.a) {
+			_ = check_expr(bc, n.a, TYPE_INVALID)
+			cv, cok := eval_const_int(p, bc.file_index, node)
+			if cok do check_const_fits_int_type(p, bc.file_index, n.token, cv, expected)
+			return check_expr_finish(bc, node, expected, expected), parser.NO_NODE, TYPE_INVALID, false, 0
+		}
+		return TYPE_INVALID, n.a, expected, true, 0
+	}
+	if n.kind == .Expr_Binary {
+		tk := f.ast.tokens[n.token].kind
+		if binary_is_arithmetic(tk) {
+			if expected != TYPE_INVALID && ((type_is_integer(p, expected) && p.types[type_unwrap_distinct(p, expected)].size < 8) || (type_is_float(p, expected) && (tk == .Ampersand || tk == .Pipe || tk == .Tilde || tk == .Ampersand_Tilde || tk == .Percent || tk == .Percent_Percent))) && expr_is_untyped_const_int(bc, node) {
+				return check_binary_untyped_constant(bc, node, expected), parser.NO_NODE, TYPE_INVALID, false, 0
+			}
+			return TYPE_INVALID, n.a, expected, true, 0
+		}
+	}
+	if n.kind == .Expr_Compound do return check_compound_enter(bc, node, expected)
+	return check_expr(bc, node, expected), parser.NO_NODE, TYPE_INVALID, false, 0
+}
+
+// The end of `check_expr` for `node`: the closure coercion to `expected`, and the type of the node.
+check_expr_finish :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, result: Type_Id) -> Type_Id {
+	p := bc.program
+	if expected != TYPE_INVALID && result != TYPE_INVALID {
+		maybe_register_closure_coercion(p, expected, result, bc.file_index, node, bc.module_index)
+	}
+	p.files[bc.file_index].node_types[node] = result
+	return result
+}
+
+// The part of `check_expr` for a level of a chain after its left operand, whose type is `operand`. `operand_untyped`
+// tells whether the operand is an untyped integer constant, when the level below knows it.
+check_expr_leave :: proc(bc: ^Body_Checker, level: Check_Level, operand: Type_Id, operand_untyped: Untyped_Answer) -> (result: Type_Id, untyped: Untyped_Answer) {
+	p := bc.program
+	f := &p.files[bc.file_index]
+	n := &f.ast.nodes[level.node]
+	if n.kind != .Expr_Unary do return check_binary_arithmetic(bc, level.node, level.expected, operand, operand_untyped)
+	tk := f.ast.tokens[n.token].kind
+	if tk == .Bang do return check_expr_finish(bc, level.node, level.expected, TYPE_BOOL), .No
+	if operand != TYPE_INVALID && p.types[operand].kind == .Simd {
+		et := p.types[operand].element_type
+		if tk == .Tilde && p.types[et].kind == .Float {
+			program_error(p, bc.file_index, n.token, "bitwise NOT '~' is not valid on floating-point #simd vectors")
+			return TYPE_INVALID, .Unknown
+		}
+	}
+	// `-`, `+` and `~` are an untyped integer constant when their operand is one.
+	return check_expr_finish(bc, level.node, level.expected, operand), operand_untyped
+}
+
+// The form of a compound literal, which decides how `check_compound_next` reads its elements.
+Compound_Form :: enum u8 {
+	Record, // a struct, `any` or `bit_field`
+	Array,  // an array, a slice or a `#simd` vector
+	Set,    // a `bit_set`
+}
+
+// The value of an element that a compound literal waits for, and the check that `check_compound_resume` makes on it.
+Compound_Value :: enum u8 {
+	Field,      // `name = value` of a record: the value of field `field`
+	Position,   // a positional value of a record, of type `value_expected`
+	Element,    // an element of an array, a slice or a vector
+	Range_Low,  // the low bound of a range of a `bit_set`
+	Range_High, // its high bound
+	Member,     // a member of a `bit_set`
+}
+
+// A compound literal that `check_expr` checks one value at a time, so a nest of literals is bounded by memory.
+Compound_State :: struct {
+	type_id:        Type_Id,
+	form:           Compound_Form,
+	value_kind:     Compound_Value,
+	element:        u32, // the element in check, a node of the list of the literal
+	next_element:   u32, // the element after it, read before the check of its value as the recursive form of this walk read it
+	value:          u32,
+	value_expected: Type_Id,
+	low_type:       Type_Id,
+	field:          u32,
+	pos:            u32,
+	elem_count:     u32,
+	max_len:        u32,
+	pos_idx:        u32,
+}
+
+// What a compound literal does after a step: check a value, end with its type, or fail with no type for its node.
+Compound_Step :: enum u8 {
+	Descend,
+	Done,
+	Fail,
+}
+
+// The start of a compound literal: its type, then its first value. A literal with no value to check ends here.
+check_compound_enter :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> (result: Type_Id, operand: u32, operand_expected: Type_Id, descend: bool, compound: u32) {
+	p := bc.program
+	f := &p.files[bc.file_index]
+	n := f.ast.nodes[node]
+	tid := TYPE_INVALID
+	if n.a == parser.NO_NODE {
+		if expected == TYPE_INVALID {
+			program_error(p, bc.file_index, n.token, "cannot infer type of untyped compound literal")
+			return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
+		}
+		tid = expected
+		if n.b != parser.NO_NODE {
+			ensure_type_layout(p, tid)
+			et := p.types[type_unwrap_distinct(p, tid)]
+			if et.kind == .Union && et.field_count == 1 {
+				tid = p.fields[et.first_field].type_id
+			}
+		}
+	} else {
+		tid = resolve_compound_const_type(p, bc.file_index, node)
+	}
+	ensure_type_layout(p, tid)
+	t := p.types[type_unwrap_distinct(p, tid)]
+	state := Compound_State{type_id = tid, next_element = n.b}
+	if t.kind == .Struct || t.kind == .Any || t.kind == .Bit_Field {
+		state.form = .Record
+	} else if t.kind == .Array || t.kind == .Slice || t.kind == .Simd {
+		state.form = .Array
+	} else if t.kind == .Bit_Set {
+		state.form = .Set
+	} else {
+		return check_expr_finish(bc, node, expected, tid), parser.NO_NODE, TYPE_INVALID, false, 0
+	}
+	step, value, value_expected := check_compound_next(bc, node, &state)
+	if step == .Fail do return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
+	if step == .Done do return check_expr_finish(bc, node, expected, tid), parser.NO_NODE, TYPE_INVALID, false, 0
+	if bc.compound_state_count == bc.compound_state_capacity {
+		capacity := bc.compound_state_capacity * 2 if bc.compound_state_capacity > 0 else BODY_CHECK_LEVELS_FIRST
+		raw, ok := memory.arena_allocate_bytes_uninitialized(p.arena, int(capacity) * size_of(Compound_State), align_of(Compound_State))
+		if !ok {
+			program_error(p, bc.file_index, 0, "the arena of the checker is exhausted")
+			return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
+		}
+		grown := ([^]Compound_State)(raw_data(raw))
+		for index in u32(0) ..< bc.compound_state_count do grown[index] = bc.compound_states[index]
+		bc.compound_states = grown
+		bc.compound_state_capacity = capacity
+	}
+	bc.compound_states[bc.compound_state_count] = state
+	bc.compound_state_count += 1
+	return TYPE_INVALID, value, value_expected, true, bc.compound_state_count
+}
+
+// The next value of a compound literal to check, after the work of its element before that value; or the end of the
+// literal.
+check_compound_next :: proc(bc: ^Body_Checker, node: u32, state: ^Compound_State) -> (step: Compound_Step, value: u32, value_expected: Type_Id) {
+	p := bc.program
+	f := &p.files[bc.file_index]
+	n := f.ast.nodes[node]
+	tid := state.type_id
+	t := p.types[type_unwrap_distinct(p, tid)]
+	cur := state.next_element
+	switch state.form {
+	case .Record:
+		if cur == parser.NO_NODE do return .Done, parser.NO_NODE, TYPE_INVALID
+		en := f.ast.nodes[cur]
+		state.element = cur
+		state.next_element = en.next
+		if en.kind == .Field_Init {
+			fname := node_tok_text(p, bc.file_index, en.token)
+			fid := u32(0)
+			found := false
+			if t.kind == .Bit_Field {
+				fid, found = lookup_bit_field_member(p, tid, fname)
+			} else {
+				fid, found = lookup_struct_field(p, tid, fname)
+			}
+			if !found {
+				program_error(p, bc.file_index, en.token, "bit_field literal has unknown field" if t.kind == .Bit_Field else "struct literal has unknown field")
+				return .Fail, parser.NO_NODE, TYPE_INVALID
+			}
+			f.node_symbols[cur] = fid
+			state.value_kind = .Field
+			state.field = fid
+			state.value = en.a
+			return .Descend, en.a, p.fields[fid].type_id
+		}
+		for state.pos < t.field_count && p.fields[t.first_field + state.pos].is_placed {
+			state.pos += 1
+		}
+		ft := TYPE_INVALID
+		if state.pos < t.field_count {
+			ft = p.fields[t.first_field + state.pos].type_id
+		} else if t.kind == .Bit_Field {
+			program_error(p, bc.file_index, en.token, "too many initializers in bit_field literal")
+			return .Fail, parser.NO_NODE, TYPE_INVALID
+		}
+		state.value_kind = .Position
+		state.value = cur
+		state.value_expected = ft
+		return .Descend, cur, ft
+	case .Array:
+		if cur == parser.NO_NODE {
+			if t.kind == .Slice && state.max_len > 0 && bc.proc_symbol != 0 {
+				backing_arr_t := type_array(p, t.element_type, state.max_len)
+				sl_lid := body_add_local(bc, "_", backing_arr_t, false, 0)
+				f.node_symbols[node] = LOCAL_SYMBOL_BASE + sl_lid
+			}
+			if t.kind == .Simd && state.elem_count > t.array_length {
+				program_error(p, bc.file_index, n.token, "too many elements in #simd vector literal")
+				return .Fail, parser.NO_NODE, TYPE_INVALID
+			}
+			return .Done, parser.NO_NODE, TYPE_INVALID
+		}
+		en := f.ast.nodes[cur]
+		state.element = cur
+		state.next_element = en.next
+		val_node := cur
+		if en.kind == .Field_Init {
+			if (en.flags & parser.NODE_FLAG_KEYED_INIT) != 0 {
+				key_exp := t.index_enum if t.index_enum != 0 else TYPE_INT
+				_ = check_expr(bc, en.b, key_exp)
+			}
+			kv, kok := eval_field_init_key_int(p, bc.file_index, cur, t.index_enum)
+			if kok {
+				if p.parallel_mode {
+					p.parallel_abort = true
+					return .Fail, parser.NO_NODE, TYPE_INVALID
+				}
+				if int(p.ct_value_count) < len(p.ct_values) {
+					cid := p.ct_value_count
+					p.ct_value_count += 1
+					p.ct_values[cid] = Ct_Value{kind = .Int, type_id = TYPE_INT, int_val = kv}
+					f.node_symbols[cur] = CT_SYMBOL_BASE + cid
+				}
+				if t.kind == .Slice && kv >= 0 {
+					idx := u32(kv)
+					if idx + 1 > state.max_len do state.max_len = idx + 1
+					state.pos_idx = idx + 1
+				} else if t.kind == .Array && t.index_enum == 0 {
+					if kv < 0 || u32(kv) >= t.array_length {
+						program_error(p, bc.file_index, en.token, "array literal index out of bounds")
+						return .Fail, parser.NO_NODE, TYPE_INVALID
+					}
+					state.pos_idx = u32(kv) + 1
+				}
+			}
+			val_node = en.a
+		} else if t.kind == .Slice || t.kind == .Array {
+			if t.kind == .Array && state.pos_idx >= t.array_length {
+				program_error(p, bc.file_index, en.token, "too many elements in array literal")
+				return .Fail, parser.NO_NODE, TYPE_INVALID
+			}
+			if state.pos_idx + 1 > state.max_len do state.max_len = state.pos_idx + 1
+			state.pos_idx += 1
+		}
+		state.value_kind = .Element
+		state.value = val_node
+		return .Descend, val_node, t.element_type
+	case .Set:
+		if cur == parser.NO_NODE do return .Done, parser.NO_NODE, TYPE_INVALID
+		en := f.ast.nodes[cur]
+		state.element = cur
+		state.next_element = en.next
+		if en.kind == .Switch_Range {
+			state.value_kind = .Range_Low
+			state.value = en.a
+			return .Descend, en.a, t.element_type
+		}
+		state.value_kind = .Member
+		state.value = cur
+		return .Descend, cur, t.element_type
+	}
+	return .Done, parser.NO_NODE, TYPE_INVALID
+}
+
+// The check of the value that a compound literal waited for, whose type is `value_type`, then its next value or its
+// end.
+check_compound_resume :: proc(bc: ^Body_Checker, level: Check_Level, value_type: Type_Id) -> (operand: u32, operand_expected: Type_Id, descend: bool, result: Type_Id) {
+	p := bc.program
+	f := &p.files[bc.file_index]
+	index := level.compound - 1
+	// A copy: a check of a key below can grow the list of states.
+	state := bc.compound_states[index]
+	t := p.types[type_unwrap_distinct(p, state.type_id)]
+	en := f.ast.nodes[state.element]
+	switch state.value_kind {
+	case .Field:
+		field_type := p.fields[state.field].type_id
+		if !types_assignable(p, field_type, value_type) {
+			program_error(p, bc.file_index, en.token, "incompatible type in struct field initializer")
+			return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
+		}
+		checker_record_any_coercion(bc, en.a, field_type, value_type)
+	case .Position:
+		if state.value_expected != TYPE_INVALID && !types_assignable(p, state.value_expected, value_type) {
+			program_error(p, bc.file_index, en.token, "incompatible type in struct initializer")
+			return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
+		}
+		checker_record_any_coercion(bc, state.element, state.value_expected, value_type)
+		state.pos += 1
+	case .Element:
+		if !types_assignable(p, t.element_type, value_type) {
+			program_error(p, bc.file_index, f.ast.nodes[state.value].token, "incompatible type in array, simd, or slice element")
+			return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
+		}
+		checker_record_any_coercion(bc, state.value, t.element_type, value_type)
+		state.elem_count += 1
+	case .Range_Low:
+		state.low_type = value_type
+		state.value_kind = .Range_High
+		state.value = en.b
+		bc.compound_states[index] = state
+		return en.b, t.element_type, true, TYPE_INVALID
+	case .Range_High:
+		if !types_assignable(p, t.element_type, state.low_type) || !types_assignable(p, t.element_type, value_type) {
+			program_error(p, bc.file_index, en.token, "incompatible range bound type in bit_set literal")
+			return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
+		}
+	case .Member:
+		if !types_assignable(p, t.element_type, value_type) {
+			program_error(p, bc.file_index, en.token, "incompatible element type in bit_set literal")
+			return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
+		}
+	}
+	step, value, value_expected := check_compound_next(bc, level.node, &state)
+	bc.compound_states[index] = state
+	switch step {
+	case .Descend:
+		return value, value_expected, true, TYPE_INVALID
+	case .Done:
+		return parser.NO_NODE, TYPE_INVALID, false, check_expr_finish(bc, level.node, level.expected, state.type_id)
+	case .Fail:
+	}
+	return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
+}
+// `&x`: a pointer to the operand, and a local for an operand that has no place.
+check_address_of :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
+	p := bc.program
+	f := &p.files[bc.file_index]
+	n := &f.ast.nodes[node]
+	result := TYPE_INVALID
+	ot := check_expr(bc, n.a, TYPE_INVALID)
+	if ot == TYPE_INVALID do return TYPE_INVALID
+	if (f.ast.nodes[n.a].kind == .Expr_Selector || (f.ast.nodes[n.a].kind == .Expr_Type_Assert && (f.ast.nodes[n.a].flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0)) && f.ast.nodes[n.a].a != parser.NO_NODE {
+		bt := f.node_types[f.ast.nodes[n.a].a]
+		if bt != TYPE_INVALID {
+			ubt := type_unwrap_distinct(p, bt)
+			if p.types[ubt].kind == .Pointer || p.types[ubt].kind == .Rel_Pointer do ubt = type_unwrap_distinct(p, p.types[ubt].element_type)
+			if p.types[ubt].kind == .Bit_Field {
+				program_error(p, bc.file_index, n.token, "cannot take address of bit_field member")
+				return TYPE_INVALID
+			}
+		}
+	}
+	concrete_ot := type_default_concrete(p, ot)
+	result = type_pointer(p, concrete_ot, false)
+	ak := f.ast.nodes[n.a].kind
+	if bc.proc_symbol != 0 && !expr_is_lvalue(p, bc.file_index, n.a) && ak != .Expr_Type_Assert && ak != .Expr_Maybe_Unwrap {
+		tmp_lid := body_add_local(bc, "_", concrete_ot, false, 0)
+		f.node_symbols[node] = LOCAL_SYMBOL_BASE + tmp_lid
+	}
+	return check_expr_finish(bc, node, expected, result)
+}
+
+// A binary operator whose operands are untyped integer constants, checked for `expected`, an integer narrower than
+// 64 bits or a float.
+check_binary_untyped_constant :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
+	p := bc.program
+	f := &p.files[bc.file_index]
+	n := &f.ast.nodes[node]
+	tk := f.ast.tokens[n.token].kind
+	_ = check_expr(bc, n.a, TYPE_INVALID)
+	_ = check_expr(bc, n.b, TYPE_INVALID)
+	if tk == .Slash || tk == .Percent || tk == .Percent_Percent {
+		rv, rok := eval_const_int(p, bc.file_index, n.b)
+		if rok && rv == 0 {
+			program_error(p, bc.file_index, n.token, "a division of constants by zero")
+			return TYPE_INVALID
+		}
+	}
+	if !type_is_float(p, expected) {
+		cv, cok := eval_const_int(p, bc.file_index, node)
+		if cok do check_const_fits_int_type(p, bc.file_index, n.token, cv, expected)
+	}
+	return check_expr_finish(bc, node, expected, expected)
+}
+
+// An arithmetic or bitwise binary operator after its left operand, whose type is `left_type`.
+check_binary_arithmetic :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, left_type: Type_Id, left_untyped: Untyped_Answer) -> (result_type: Type_Id, untyped: Untyped_Answer) {
+	p := bc.program
+	f := &p.files[bc.file_index]
+	n := &f.ast.nodes[node]
+	tk := f.ast.tokens[n.token].kind
+	result := TYPE_INVALID
+	lt := left_type
+	rt := check_expr(bc, n.b, lt)
+	if (lt != TYPE_INVALID && p.types[lt].kind == .Simd) || (rt != TYPE_INVALID && p.types[rt].kind == .Simd) {
+		vec_t := lt if (lt != TYPE_INVALID && p.types[lt].kind == .Simd) else rt
+		if lt != rt {
+			// Allow scalar broadcast onto a #simd vector (`floats * 2`).
+			other_t := rt if vec_t == lt else lt
+			et := p.types[vec_t].element_type
+			if !types_assignable(p, et, other_t) {
+				program_error(p, bc.file_index, n.token, "#simd binary operation requires matching vector types")
+				return TYPE_INVALID, .Unknown
+			}
+			if vec_t == lt do _ = check_expr(bc, n.b, et)
+			else do _ = check_expr(bc, n.a, et)
+		}
+		et := p.types[vec_t].element_type
+		is_flt := p.types[et].kind == .Float
+		if tk == .Plus || tk == .Minus || tk == .Star || tk == .Slash || tk == .Percent || tk == .Plus_Pipe || tk == .Minus_Pipe || tk == .Star_Pipe {
+			if tk == .Percent && is_flt {
+				program_error(p, bc.file_index, n.token, "'%' is not supported on floating-point #simd vectors")
+				return TYPE_INVALID, .Unknown
+			}
+			result = vec_t
+		} else if tk == .Ampersand || tk == .Pipe || tk == .Tilde || tk == .Ampersand_Tilde {
+			if is_flt {
+				program_error(p, bc.file_index, n.token, "bitwise operators are not valid on floating-point #simd vectors")
+				return TYPE_INVALID, .Unknown
+			}
+			result = vec_t
+		} else {
+			program_error(p, bc.file_index, n.token, "unsupported binary operator on #simd vector")
+			return TYPE_INVALID, .Unknown
+		}
+	} else if (lt != TYPE_INVALID && p.types[type_unwrap_distinct(p, lt)].kind == .Array) || (rt != TYPE_INVALID && p.types[type_unwrap_distinct(p, rt)].kind == .Array) {
+		arr_t := lt if (lt != TYPE_INVALID && p.types[type_unwrap_distinct(p, lt)].kind == .Array) else rt
+		other_t := rt if arr_t == lt else lt
+		if other_t != TYPE_INVALID && p.types[type_unwrap_distinct(p, other_t)].kind != .Array {
+			et := p.types[type_unwrap_distinct(p, arr_t)].element_type
+			if arr_t == lt do _ = check_expr(bc, n.b, et)
+			else do _ = check_expr(bc, n.a, et)
+		}
+		result = arr_t
+	} else if (lt != TYPE_INVALID && p.types[type_unwrap_distinct(p, lt)].kind == .Slice) || (rt != TYPE_INVALID && p.types[type_unwrap_distinct(p, rt)].kind == .Slice) {
+		program_error(p, bc.file_index, n.token, "element-wise slice operation requires a destination slice assignment (dst = a op b)")
+		return TYPE_INVALID, .Unknown
+	} else if (lt == TYPE_UNTYPED_INT || lt == TYPE_UNTYPED_FLOAT) && rt != TYPE_INVALID && rt != TYPE_UNTYPED_INT && rt != TYPE_UNTYPED_FLOAT {
+		lt = check_expr(bc, n.a, rt)
+		result = rt
+	} else if lt == TYPE_UNTYPED_INT && rt == TYPE_UNTYPED_FLOAT {
+		_ = check_expr(bc, n.a, TYPE_UNTYPED_FLOAT)
+		result = TYPE_UNTYPED_FLOAT
+	} else if lt != TYPE_INVALID {
+		if rt != TYPE_INVALID && (p.types[lt].kind == .Distinct || p.types[rt].kind == .Distinct) {
+			if !types_assignable(p, lt, rt) && !types_assignable(p, rt, lt) {
+				program_error(p, bc.file_index, n.token, "cannot combine incompatible distinct types")
+				return TYPE_INVALID, .Unknown
+			}
+		}
+		result = lt
+	} else {
+		result = rt
+	}
+	if (tk == .Slash || tk == .Percent || tk == .Percent_Percent) && result != TYPE_INVALID && !type_is_float(p, result) {
+		rv, rok := eval_const_int(p, bc.file_index, n.b)
+		if rok && rv == 0 {
+			program_error(p, bc.file_index, n.token, "a division of constants by zero")
+		}
+	}
+	// No operator allocates (src/md/features/language.md), so `+` of strings joins constants only, at compile time.
+	if tk == .Plus && result != TYPE_INVALID && (p.types[type_unwrap_distinct(p, result)].kind == .String || p.types[type_unwrap_distinct(p, result)].kind == .Untyped_String) {
+		if _, constant := eval_const_string(p, bc.file_index, node); !constant {
+			if p.parallel_mode {
+				p.parallel_abort = true
+			} else {
+				program_error(p, bc.file_index, n.token, STRING_JOIN_NOT_CONSTANT)
+			}
+			return TYPE_INVALID, .Unknown
+		}
+	}
+	untyped = .Unknown
+	if expected != TYPE_INVALID && type_is_integer(p, expected) {
+		untyped = .Yes if binary_is_untyped_const_int(bc, node, left_untyped) else .No
+		bc.untyped_answer_node = node
+		bc.untyped_answer = untyped
+		if untyped == .Yes {
+			cv, cok := eval_const_int(p, bc.file_index, node)
+			if cok do check_const_fits_int_type(p, bc.file_index, n.token, cv, expected)
+		}
+	}
+	return check_expr_finish(bc, node, expected, result), untyped
+}
+
+// `expr_is_untyped_const_int` of a binary operator, with the answer for its left operand when the walk up a chain knows
+// it. The right operand first, as `expr_is_untyped_const_int` reads it.
+binary_is_untyped_const_int :: proc(bc: ^Body_Checker, node: u32, left_untyped: Untyped_Answer) -> bool {
+	p := bc.program
+	f := &p.files[bc.file_index]
+	n := f.ast.nodes[node]
+	tk := f.ast.tokens[n.token].kind
+	if tk != .Plus && tk != .Minus && tk != .Star && tk != .Slash && tk != .Percent && tk != .Percent_Percent && tk != .Ampersand && tk != .Pipe && tk != .Tilde && tk != .Ampersand_Tilde && tk != .Shift_Left && tk != .Shift_Right do return false
+	if !expr_is_untyped_const_int(bc, n.b) do return false
+	if left_untyped != .Unknown do return left_untyped == .Yes
+	return expr_is_untyped_const_int(bc, n.a)
+}
+// The walks of the checker recurse this deep, then go on with an explicit stack: an operand of an operator or of a
+// literal (`check_expr`, then `check_expr_chain`), a block in a block (`check_stmt`, then `check_block_chain`), the
+// element of a type constructor (`resolve_type_node`, then `resolve_type_chain`) and an operand of a constant
+// (`eval_const_int`, then `eval_const_int_chain`). The native stack of the checker has a bound, and the depth of an
+// expression, of a nest of blocks or of a type is bounded by memory (src/md/infrastructure/compiler_architecture.md,
+// "The job system"). Both forms of each walk visit in the same order and give the same results.
+CHECK_RECURSION_DEPTH :: u32(64)
+
+// An operand of an operator or of a literal, checked by recursion one level deeper.
+check_operand :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
+	bc.chain_depth += 1
+	result := check_expr(bc, node, expected)
+	bc.chain_depth -= 1
+	return result
+}
+
+// True for the binary operators that `check_expr_chain` holds as levels: the arithmetic and bitwise ones.
+binary_is_arithmetic :: proc(tk: lexer.Token_Kind) -> bool {
+	return !(tk == .Logical_And || tk == .Logical_Or || tk == .Keyword_In || tk == .Keyword_Not_In || tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal || tk == .Shift_Left || tk == .Shift_Right || tk == .Plus_Question || tk == .Minus_Question || tk == .Star_Question)
+}
 check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 	if #unlikely(node == parser.NO_NODE) do return TYPE_VOID
 	p := bc.program
@@ -1442,8 +2057,8 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 							program_error(p, bc.file_index, n.token, "identifier not declared directly in this scope")
 							return TYPE_INVALID
 						} else {
-							tfile := bc.lex_scopes[target_scope].file_index
-							tmod := bc.lex_scopes[target_scope].module_index
+							tfile := body_lex_scopes(bc)[target_scope].file_index
+							tmod := body_lex_scopes(bc)[target_scope].module_index
 							sym := lookup_module_symbol_in_file(p, tmod, tfile, member)
 							if sym == 0 {
 								program_error(p, bc.file_index, n.token, "undeclared identifier in scope")
@@ -1803,9 +2418,10 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 		}
 		result = p.types[pt].element_type
 	} else if n.kind == .Expr_Unary {
+		if bc.chain_depth >= CHECK_RECURSION_DEPTH do return check_expr_chain(bc, node, expected)
 		tk := f.ast.tokens[n.token].kind
 		if tk == .Ampersand {
-			ot := check_expr(bc, n.a, TYPE_INVALID)
+			ot := check_operand(bc, n.a, TYPE_INVALID)
 			if ot == TYPE_INVALID do return TYPE_INVALID
 			if (f.ast.nodes[n.a].kind == .Expr_Selector || (f.ast.nodes[n.a].kind == .Expr_Type_Assert && (f.ast.nodes[n.a].flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0)) && f.ast.nodes[n.a].a != parser.NO_NODE {
 				bt := f.node_types[f.ast.nodes[n.a].a]
@@ -1826,16 +2442,16 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 				f.node_symbols[node] = LOCAL_SYMBOL_BASE + tmp_lid
 			}
 		} else if tk == .Bang {
-			_ = check_expr(bc, n.a, TYPE_BOOL)
+			_ = check_operand(bc, n.a, TYPE_BOOL)
 			result = TYPE_BOOL
 		} else {
 			if (tk == .Minus || tk == .Plus) && expected != TYPE_INVALID && type_is_integer(p, expected) && p.types[type_unwrap_distinct(p, expected)].size < 8 && expr_is_untyped_const_int(bc, n.a) {
-				_ = check_expr(bc, n.a, TYPE_INVALID)
+				_ = check_operand(bc, n.a, TYPE_INVALID)
 				cv, cok := eval_const_int(p, bc.file_index, node)
 				if cok do check_const_fits_int_type(p, bc.file_index, n.token, cv, expected)
 				result = expected
 			} else {
-				ot := check_expr(bc, n.a, expected)
+				ot := check_operand(bc, n.a, expected)
 				if ot != TYPE_INVALID && p.types[ot].kind == .Simd {
 					et := p.types[ot].element_type
 					if tk == .Tilde && p.types[et].kind == .Float {
@@ -1848,6 +2464,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 		}
 	} else if n.kind == .Expr_Binary {
 		tk := f.ast.tokens[n.token].kind
+		if bc.chain_depth >= CHECK_RECURSION_DEPTH && binary_is_arithmetic(tk) do return check_expr_chain(bc, node, expected)
 		if tk == .Logical_And || tk == .Logical_Or {
 			_ = check_expr(bc, n.a, TYPE_BOOL)
 			_ = check_expr(bc, n.b, TYPE_BOOL)
@@ -1958,8 +2575,8 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 			val_t = type_default_concrete(p, val_t)
 			result = type_pair_tuple(p, val_t, TYPE_BOOL)
 		} else if expected != TYPE_INVALID && ((type_is_integer(p, expected) && p.types[type_unwrap_distinct(p, expected)].size < 8) || (type_is_float(p, expected) && (tk == .Ampersand || tk == .Pipe || tk == .Tilde || tk == .Ampersand_Tilde || tk == .Percent || tk == .Percent_Percent))) && expr_is_untyped_const_int(bc, node) {
-			_ = check_expr(bc, n.a, TYPE_INVALID)
-			_ = check_expr(bc, n.b, TYPE_INVALID)
+			_ = check_operand(bc, n.a, TYPE_INVALID)
+			_ = check_operand(bc, n.b, TYPE_INVALID)
 			if tk == .Slash || tk == .Percent || tk == .Percent_Percent {
 				rv, rok := eval_const_int(p, bc.file_index, n.b)
 				if rok && rv == 0 {
@@ -1973,8 +2590,11 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 			}
 			result = expected
 		} else {
-			lt := check_expr(bc, n.a, expected)
-			rt := check_expr(bc, n.b, lt)
+			lt := check_operand(bc, n.a, expected)
+			// Whether the left operand is an untyped integer constant, when its check just learned it: a chain then
+			// asks `expr_is_untyped_const_int` once for each level, not a walk of its spine at each one.
+			left_untyped := bc.untyped_answer if bc.untyped_answer_node == n.a else Untyped_Answer.Unknown
+			rt := check_operand(bc, n.b, lt)
 			if (lt != TYPE_INVALID && p.types[lt].kind == .Simd) || (rt != TYPE_INVALID && p.types[rt].kind == .Simd) {
 				vec_t := lt if (lt != TYPE_INVALID && p.types[lt].kind == .Simd) else rt
 				if lt != rt {
@@ -1985,8 +2605,8 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 						program_error(p, bc.file_index, n.token, "#simd binary operation requires matching vector types")
 						return TYPE_INVALID
 					}
-					if vec_t == lt do _ = check_expr(bc, n.b, et)
-					else do _ = check_expr(bc, n.a, et)
+					if vec_t == lt do _ = check_operand(bc, n.b, et)
+					else do _ = check_operand(bc, n.a, et)
 				}
 				et := p.types[vec_t].element_type
 				is_flt := p.types[et].kind == .Float
@@ -2011,18 +2631,18 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 				other_t := rt if arr_t == lt else lt
 				if other_t != TYPE_INVALID && p.types[type_unwrap_distinct(p, other_t)].kind != .Array {
 					et := p.types[type_unwrap_distinct(p, arr_t)].element_type
-					if arr_t == lt do _ = check_expr(bc, n.b, et)
-					else do _ = check_expr(bc, n.a, et)
+					if arr_t == lt do _ = check_operand(bc, n.b, et)
+					else do _ = check_operand(bc, n.a, et)
 				}
 				result = arr_t
 			} else if (lt != TYPE_INVALID && p.types[type_unwrap_distinct(p, lt)].kind == .Slice) || (rt != TYPE_INVALID && p.types[type_unwrap_distinct(p, rt)].kind == .Slice) {
 				program_error(p, bc.file_index, n.token, "element-wise slice operation requires a destination slice assignment (dst = a op b)")
 				return TYPE_INVALID
 			} else if (lt == TYPE_UNTYPED_INT || lt == TYPE_UNTYPED_FLOAT) && rt != TYPE_INVALID && rt != TYPE_UNTYPED_INT && rt != TYPE_UNTYPED_FLOAT {
-				lt = check_expr(bc, n.a, rt)
+				lt = check_operand(bc, n.a, rt)
 				result = rt
 			} else if lt == TYPE_UNTYPED_INT && rt == TYPE_UNTYPED_FLOAT {
-				_ = check_expr(bc, n.a, TYPE_UNTYPED_FLOAT)
+				_ = check_operand(bc, n.a, TYPE_UNTYPED_FLOAT)
 				result = TYPE_UNTYPED_FLOAT
 			} else if lt != TYPE_INVALID {
 				if rt != TYPE_INVALID && (p.types[lt].kind == .Distinct || p.types[rt].kind == .Distinct) {
@@ -2052,9 +2672,14 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 					return TYPE_INVALID
 				}
 			}
-			if expected != TYPE_INVALID && type_is_integer(p, expected) && expr_is_untyped_const_int(bc, node) {
-				cv, cok := eval_const_int(p, bc.file_index, node)
-				if cok do check_const_fits_int_type(p, bc.file_index, n.token, cv, expected)
+			if expected != TYPE_INVALID && type_is_integer(p, expected) {
+				untyped := binary_is_untyped_const_int(bc, node, left_untyped)
+				bc.untyped_answer_node = node
+				bc.untyped_answer = .Yes if untyped else .No
+				if untyped {
+					cv, cok := eval_const_int(p, bc.file_index, node)
+					if cok do check_const_fits_int_type(p, bc.file_index, n.token, cv, expected)
+				}
 			}
 		}
 	} else if n.kind == .Expr_Ternary {
@@ -2216,6 +2841,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 		_ = check_expr(bc, n.b, TYPE_INVALID)
 		result = target_type
 	} else if n.kind == .Expr_Compound {
+		if bc.chain_depth >= CHECK_RECURSION_DEPTH do return check_expr_chain(bc, node, expected)
 		tid := TYPE_INVALID
 		if n.a == parser.NO_NODE {
 			if expected == TYPE_INVALID {
@@ -2254,7 +2880,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 						return TYPE_INVALID
 					}
 					f.node_symbols[cur] = fid
-					val_t := check_expr(bc, en.a, p.fields[fid].type_id)
+					val_t := check_operand(bc, en.a, p.fields[fid].type_id)
 					if !types_assignable(p, p.fields[fid].type_id, val_t) {
 						program_error(p, bc.file_index, en.token, "incompatible type in struct field initializer")
 						return TYPE_INVALID
@@ -2271,7 +2897,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 						program_error(p, bc.file_index, en.token, "too many initializers in bit_field literal")
 						return TYPE_INVALID
 					}
-					val_t := check_expr(bc, cur, ft)
+					val_t := check_operand(bc, cur, ft)
 					if ft != TYPE_INVALID && !types_assignable(p, ft, val_t) {
 						program_error(p, bc.file_index, en.token, "incompatible type in struct initializer")
 						return TYPE_INVALID
@@ -2292,7 +2918,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 				if en.kind == .Field_Init {
 					if (en.flags & parser.NODE_FLAG_KEYED_INIT) != 0 {
 						key_exp := t.index_enum if t.index_enum != 0 else TYPE_INT
-						_ = check_expr(bc, en.b, key_exp)
+						_ = check_operand(bc, en.b, key_exp)
 					}
 					kv, kok := eval_field_init_key_int(p, bc.file_index, cur, t.index_enum)
 					if kok {
@@ -2327,7 +2953,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 					if pos_idx + 1 > max_len do max_len = pos_idx + 1
 					pos_idx += 1
 				}
-				val_t := check_expr(bc, val_node, t.element_type)
+				val_t := check_operand(bc, val_node, t.element_type)
 				if !types_assignable(p, t.element_type, val_t) {
 					program_error(p, bc.file_index, f.ast.nodes[val_node].token, "incompatible type in array, simd, or slice element")
 					return TYPE_INVALID
@@ -2350,14 +2976,14 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 			for cur != parser.NO_NODE {
 				en := f.ast.nodes[cur]
 				if en.kind == .Switch_Range {
-					lo_t := check_expr(bc, en.a, t.element_type)
-					hi_t := check_expr(bc, en.b, t.element_type)
+					lo_t := check_operand(bc, en.a, t.element_type)
+					hi_t := check_operand(bc, en.b, t.element_type)
 					if !types_assignable(p, t.element_type, lo_t) || !types_assignable(p, t.element_type, hi_t) {
 						program_error(p, bc.file_index, en.token, "incompatible range bound type in bit_set literal")
 						return TYPE_INVALID
 					}
 				} else {
-					val_t := check_expr(bc, cur, t.element_type)
+					val_t := check_operand(bc, cur, t.element_type)
 					if !types_assignable(p, t.element_type, val_t) {
 						program_error(p, bc.file_index, en.token, "incompatible element type in bit_set literal")
 						return TYPE_INVALID
@@ -2888,6 +3514,12 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 				} else if bi == BUILTIN_PANIC {
 					if n.b != parser.NO_NODE do _ = check_expr(bc, n.b, TYPE_STRING)
 					result = TYPE_VOID
+				} else if bi == BUILTIN_REFUSE_LOWERING {
+					if n.b != parser.NO_NODE {
+						program_error(p, bc.file_index, n.token, "intrinsics.refuse_lowering takes no argument")
+						return TYPE_INVALID
+					}
+					result = TYPE_INT
 				} else if bi == BUILTIN_CARD {
 					at := check_expr(bc, n.b, TYPE_INVALID)
 					if at != TYPE_INVALID && p.types[at].kind != .Bit_Set {
