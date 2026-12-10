@@ -66,7 +66,7 @@ A module is a function of its key. The cache keeps modules by key, so a build th
 
 1. each source file of the root and of each source module that it includes, with its path, in the order of the paths;
 2. the source of the build program;
-3. the hash of the compiler;
+3. the identity of the compiler, the hash of its executable ("The identity of the compiler", below);
 4. the options of the workspace (mode, target features);
 5. the hash of each module that it imports.
 
@@ -76,7 +76,19 @@ A module is a function of its key. The cache keeps modules by key, so a build th
 - **A hit skips the work of the output.** If each output of a workspace hits, the compile reads and hashes the source and does nothing else.
 - **This is not incremental compilation**, which [../infrastructure/compiler_architecture.md](../infrastructure/compiler_architecture.md) refuses. Incremental compilation keeps results of declarations and invalidates them on a change: a fault of the invalidation gives a wrong build. A key names everything that the output depends on, so a hit is exact by construction, and nothing is invalidated.
 
-**The test that breaks it**: build a root whose `#run` reads the input `table.bin`. Then change only `table.bin`: the cache must miss. Change one file of an included source module: miss. Change the compiler: miss. Change nothing: hit, and the option `--cache verify` builds the module again and finds the same bytes.
+**The identity of the compiler** is the hash of the bytes of the executable that runs. Two builds of one source can give other code (a fault of the compiler that built it), so a key of the source of the compiler would name two behaviours with one identity.
+
+- **The compiler hashes its executable once, not at each build.** Reading and hashing its 6.7 MB cost 11 M instructions at each build with `-o`, more than the rest of the build of a small program. The compiler keeps the identity in the cache folder, in a record named by the file status of the executable: the device, the inode, the size, the time of modification and the time of change (`ctime`). On Windows the status is the serial number of the volume, the index of the file, the size, the time of the last write and the time of change.
+- **The time of change makes a status name one content.** A program can set the time of modification: nix gives each file of its store the time 1, and a collected store path frees its inode for the next file. Only the kernel sets the time of change: at each write, at each new link, and when it creates the file. So a new executable at a reused inode, or an executable rewritten in place with its size and its old time of modification, has another status.
+- **A status names one content only when it is older than the clock of the times of files.** Two writes in one tick of that clock (a tick of the kernel, 1 s on some file systems) give one time. So the compiler writes a record only when both times of the executable are 2 s older than the start of its read, and only when the status after the read is the status before it. An executable newer than that is hashed at each build until it is 2 s old.
+- **On Linux the compiler reads the file that runs** (`/proc/self/exe`), not its path: an executable renamed over the path while the old one runs does not give its identity to the outputs of the old code.
+- **A limit:** the times come from the clock of the machine that writes the file. A clock set back by more than 2 s, or the server of a network file system with a clock behind, can give an old status to a new content.
+
+**No cache work for a program that cannot be cached.** A program with `#run` is never stored: its output is what its code does at compile time. So the compiler computes the identity and the keys only where they serve:
+
+- **The name of a manifest is the key of the invocation**: the options without the identity of the compiler, the folder and the root. The manifest holds the key of the options with the identity, which a warm hit must match. So a build reads the identity only when its invocation has a manifest.
+- **After the load, the sources decide.** A program with `#run` (the flag of each file that its lexer sets, then its tokens) gets no key and no lookup. If its invocation has a manifest, which it wrote before it had a `#run`, the compiler deletes it, so the next build reads none.
+**The test that breaks it**: build a root whose `#run` reads the input `table.bin`. Then change only `table.bin`: the cache must miss. Change one file of an included source module: miss. Change the compiler: miss, also when the new executable takes the inode, the size and the time of modification of the old one (`tests/build_cache.fm`). Change nothing: hit, and the option `--cache verify` builds the module again and finds the same bytes.
 
 ## Refused forms
 
@@ -84,8 +96,10 @@ A module is a function of its key. The cache keeps modules by key, so a build th
 - **A second description of an outside source** (a file `origin.fm` beside the lexicons of modus). Two mechanisms for one concept drift apart.
 - **A package manager with a registry and a solver of versions.** The build then depends on the network and on the state of the registry.
 - **The imported module as the default.** It stops inlining and polymorphism at each border, so the code of the system loses speed for no gain.
-- **A cache keyed by the times of the files.** A time says nothing on the content.
-- **A cache folder for each project.** Two projects build the same module twice, with no gain in safety: the key is exact.
+- **A cache keyed by the times of the files.** A time says nothing on the content. The record of the identity of the compiler names by a status a hash that it took from the content, under the rules of "The identity of the compiler".
+- **An identity keyed by the device, the inode, the size and the time of modification**, the default of ccache. With nix, a new compiler of the same size at a reused inode would take the identity of the old one, and the cache would give the outputs of the old compiler.
+- **An identity written into the executable by the compiler that builds it** (the hash of the other bytes, in a reserved constant). It costs nothing when the compiler runs and needs no clock, but each writer of executables (ELF, PE32+, module, object file) must reserve and fill it, and a linker that the compiler does not run cannot.
+- **A mark in the manifest of an invocation that cannot be cached.** A mark that outlives a change of the program stops the cache of that invocation, and to check it costs the hash of each file. The flags of the sources decide after the load for the cost of a pass over the files.- **A cache folder for each project.** Two projects build the same module twice, with no gain in safety: the key is exact.
 
 ## The tags of a file
 
