@@ -4,7 +4,9 @@
 #import "std:memory"
 #import "std:lang/lexer"
 #import "std:lang/parser"
+encoder :: #import "std:arch/amd64"
 #import "../backend"
+#import "../backend/amd64"
 #import "../checker"
 #import "../ir"
 
@@ -42,8 +44,17 @@ RODATA_STR_BUCKETS        :: 16384
 RODATA_STR_DEDUP_MAX_LEN  :: 4096
 CODEGEN_INIT_PATCH_GROW_CAP :: 4096
 CODEGEN_INIT_RODATA_OP_CAP  :: 1024
-STACK_PROBE_UNROLL_LIMIT    :: 32768
-SOURCE_PLACE_SIZE           :: 40
+PAGE_SIZE                   :: 4096
+
+// FNV-1a 64-bit hash parameters.
+FNV1A_64_OFFSET_BASIS :: u64(0xCBF29CE484222325)
+FNV1A_64_PRIME        :: u64(1099511628211)
+
+// Shared codegen sentinels and default buffer capacities.
+CODEGEN_INVALID_U32         :: u32(0xFFFF_FFFF)
+CODEGEN_DEFAULT_CODE_CAP    :: 16777216 // 16 MiB
+CODEGEN_DEFAULT_RODATA_CAP  :: 2097152  // 2 MiB
+CODEGEN_DEFAULT_PATCH_CAP   :: 524288
 
 Rodata_Str_Entry :: struct {
 	hash:   u64,
@@ -85,8 +96,8 @@ Codegen :: struct {
 	no_simd:        bool,
 	machine:        ^backend.Machine, // the machine of the program: the baseline under `--no-simd`
 	uses_str_eq:    bool,
-	code:           Byte_Buffer,
-	rodata:         Byte_Buffer,
+	code:           encoder.Byte_Buffer,
+	rodata:         encoder.Byte_Buffer,
 	rodata_strs:    []Rodata_Str_Entry,
 	data_size:      u32,
 	tbss_size:      u32,
@@ -126,7 +137,7 @@ Codegen :: struct {
 	proc_file_ro_off:  u32,
 	proc_name_ro_off:  u32,
 	// Per-procedure out-of-line cold bounds-check stubs (flushed right after epilogue `ret`).
-	bounds_stubs:      []Cold_Bounds_Stub,
+	bounds_stubs:      []amd64.Cold_Bounds_Stub,
 	bounds_stub_count: u32,
 	// Per-worker SSA inlining eligibility cache (0 = unknown, 2 = ineligible).
 	ssa_inline_cache:  []u8,
@@ -135,94 +146,6 @@ Codegen :: struct {
 	debug_lines:       []Debug_Line_Entry,
 	debug_line_count:  u32,
 	failed:            bool,
-}
-
-emit_addr_patchable :: proc(cg: ^Codegen, dst_reg: u8, kind: Patch_Kind, target: u32) {
-	if cg.target == .Modus || cg.release || cg.use_rip_rel {
-		at := emit_lea_rip32(&cg.code, dst_reg)
-		rip_kind := Patch_Kind.Proc_Rip32
-		if kind == .Rodata_64 do rip_kind = .Rodata_Rip32
-		else if kind == .Data_64 do rip_kind = .Data_Rip32
-		add_patch(cg, rip_kind, at, target)
-		return
-	}
-	at := emit_mov_ri64_patchable(&cg.code, dst_reg, 0)
-	add_patch(cg, kind, at, target)
-}
-
-// Emits x86-64 ELF Local-Exec TLS address materialization into `dst_reg`:
-//   mov dst_reg, qword ptr fs:[0]
-//   lea dst_reg, [dst_reg + disp32]  ; patched with R_X86_64_TPOFF32 to sym_id
-emit_tls_tpoff32_addr :: proc(cg: ^Codegen, dst_reg: u8, sym_id: u32) {
-	// mov dst_reg, qword ptr fs:[0]
-	emit_u8(&cg.code, X64_PFX_FS)
-	emit_rex(&cg.code, true, dst_reg, 0, 0)
-	emit_u8(&cg.code, X64_OP_MOV_R_RM)
-	emit_u8(&cg.code, ((dst_reg & 7) << 3) | 4)
-	emit_u8(&cg.code, X64_MODRM_ABS_DISP32)
-	emit_u32(&cg.code, 0)
-	// lea dst_reg, [dst_reg + disp32]
-	emit_rex(&cg.code, true, dst_reg, 0, dst_reg)
-	emit_u8(&cg.code, X64_OP_LEA)
-	emit_u8(&cg.code, X64_MODRM_DISP32 | ((dst_reg & 7) << 3) | (dst_reg & 7))
-	if (dst_reg & 7) == 4 {
-		emit_u8(&cg.code, X64_SIB_RSP_BASE) // SIB required for rsp/r12 base
-	}
-	at := cg.code.length
-	emit_u32(&cg.code, 0)
-	add_patch(cg, .Tls_Tpoff32, at, sym_id)
-}
-
-// Emits Win64 PE/COFF static TLS address materialization into `dst_reg`
-// without clobbering any other general-purpose register:
-//   push scratch
-//   mov scratch32, dword ptr [rip + _tls_index]       ; IMAGE_REL_AMD64_REL32
-//   mov dst_reg, qword ptr gs:[0x58]
-//   mov dst_reg, qword ptr [dst_reg + scratch*8]
-//   lea dst_reg, [dst_reg + sym_secrel32]             ; IMAGE_REL_AMD64_SECREL
-//   pop scratch
-emit_win64_tls_addr :: proc(cg: ^Codegen, dst_reg: u8, sym_id: u32) {
-	scratch_reg := REG_RCX if dst_reg == REG_RAX else REG_RAX
-	emit_push(&cg.code, scratch_reg)
-	// mov scratch_reg32, dword ptr [rip + disp32] (zero-extends into 64-bit scratch_reg)
-	emit_u8(&cg.code, X64_OP_MOV_R_RM)
-	emit_u8(&cg.code, ((scratch_reg & 7) << 3) | 5)
-	at_index := cg.code.length
-	emit_u32(&cg.code, 0)
-	add_patch(cg, .Win64_Tls_Index, at_index, 0)
-	// mov dst_reg, qword ptr gs:[0x58]
-	emit_u8(&cg.code, X64_PFX_GS)
-	emit_rex(&cg.code, true, dst_reg, 0, 0)
-	emit_u8(&cg.code, X64_OP_MOV_R_RM)
-	emit_u8(&cg.code, ((dst_reg & 7) << 3) | 4)
-	emit_u8(&cg.code, X64_MODRM_ABS_DISP32)
-	emit_u32(&cg.code, WIN64_TEB_TLS_OFF)
-	// mov dst_reg, qword ptr [dst_reg + scratch_reg*8]
-	emit_load_sib(&cg.code, dst_reg, dst_reg, scratch_reg, 3, 0, 8, false)
-	// lea dst_reg, [dst_reg + disp32]
-	emit_rex(&cg.code, true, dst_reg, 0, dst_reg)
-	emit_u8(&cg.code, X64_OP_LEA)
-	emit_u8(&cg.code, X64_MODRM_DISP32 | ((dst_reg & 7) << 3) | (dst_reg & 7))
-	if (dst_reg & 7) == 4 {
-		emit_u8(&cg.code, X64_SIB_RSP_BASE) // SIB required for rsp/r12 base
-	}
-	at_secrel := cg.code.length
-	emit_u32(&cg.code, 0)
-	add_patch(cg, .Win64_Tls_Secrel, at_secrel, sym_id)
-	emit_pop(&cg.code, scratch_reg)
-}
-
-emit_global_addr :: proc(cg: ^Codegen, dst_reg: u8, sym_id: u32) {
-	s := cg.program.symbols[sym_id]
-	if cg.emit_obj_tls && s.is_thread_local {
-		if cg.target == .Windows {
-			emit_win64_tls_addr(cg, dst_reg, sym_id)
-			return
-		}
-		emit_tls_tpoff32_addr(cg, dst_reg, sym_id)
-		return
-	}
-	emit_addr_patchable(cg, dst_reg, .Data_64, s.global_offset)
 }
 
 @(cold)
@@ -247,63 +170,6 @@ add_patch :: proc(cg: ^Codegen, kind: Patch_Kind, code_offset: u32, target: u32)
 	}
 	cg.patches[cg.patch_count] = Patch{kind = kind, code_offset = code_offset, target = target}
 	cg.patch_count += 1
-}
-
-// Subtracts `bytes` from RSP, probing every 4 KiB guard page in descending order
-// on Windows and Modus when `bytes >= 4096` so the OS commits the stack without
-// throwing STATUS_ACCESS_VIOLATION. Preserves every general-purpose register.
-emit_sub_rsp_probed :: proc(cg: ^Codegen, bytes: u32) {
-	if bytes == 0 do return
-	if (cg.target != .Windows && cg.target != .Modus) || bytes < X64_PAGE_SIZE {
-		emit_sub_ri32(&cg.code, REG_RSP, i32(bytes))
-		return
-	}
-	if bytes <= STACK_PROBE_UNROLL_LIMIT {
-		remaining := bytes
-		for remaining >= X64_PAGE_SIZE {
-			emit_sub_ri32(&cg.code, REG_RSP, X64_PAGE_SIZE)
-			// test byte ptr [rsp], 0
-			emit_u8(&cg.code, X64_OP_GRP3_8)
-			emit_u8(&cg.code, X64_MODRM_SIB_DISP0)
-			emit_u8(&cg.code, X64_SIB_RSP_BASE)
-			emit_u8(&cg.code, 0x00)
-			remaining -= X64_PAGE_SIZE
-		}
-		if remaining > 0 {
-			emit_sub_ri32(&cg.code, REG_RSP, i32(remaining))
-			// test byte ptr [rsp], 0
-			emit_u8(&cg.code, X64_OP_GRP3_8)
-			emit_u8(&cg.code, X64_MODRM_SIB_DISP0)
-			emit_u8(&cg.code, X64_SIB_RSP_BASE)
-			emit_u8(&cg.code, 0x00)
-		}
-		return
-	}
-	// Save R11 at [old_rsp - 8], step RSP down by 4 KiB per iteration so RSP
-	// never skips an uncommitted guard page, then restore R11 from [old_rsp - 8].
-	tail_bytes := bytes - 8
-	emit_sub_ri32(&cg.code, REG_RSP, 8)
-	emit_store_mem(&cg.code, REG_RSP, 0, REG_R11, 8)
-	emit_mov_ri64(&cg.code, REG_R11, u64(tail_bytes))
-	loop_start := cg.code.length
-	emit_sub_ri32(&cg.code, REG_RSP, X64_PAGE_SIZE)
-	// test byte ptr [rsp], 0
-	emit_u8(&cg.code, X64_OP_GRP3_8)
-	emit_u8(&cg.code, X64_MODRM_SIB_DISP0)
-	emit_u8(&cg.code, X64_SIB_RSP_BASE)
-	emit_u8(&cg.code, 0x00)
-	emit_sub_ri32(&cg.code, REG_R11, X64_PAGE_SIZE)
-	emit_alu_ri32(&cg.code, X64_ALU_EXT_CMP, REG_R11, X64_PAGE_SIZE) // cmp r11, 4096
-	jae_disp := i32(loop_start) - i32(cg.code.length + 2)
-	emit_u8(&cg.code, X64_OP_JCC_REL8 + CC_AE) // jae rel8
-	emit_u8(&cg.code, u8(i8(jae_disp)))
-	emit_alu_rr(&cg.code, X64_ALU_SUB, REG_RSP, REG_R11) // sub rsp, r11
-	// test byte ptr [rsp], 0
-	emit_u8(&cg.code, X64_OP_GRP3_8)
-	emit_u8(&cg.code, X64_MODRM_SIB_DISP0)
-	emit_u8(&cg.code, X64_SIB_RSP_BASE)
-	emit_u8(&cg.code, 0x00)
-	emit_load_mem(&cg.code, REG_R11, REG_RSP, i32(tail_bytes), 8, false)
 }
 
 is_scalar_type :: proc(p: ^checker.Program, tid: checker.Type_Id) -> bool #no_bounds_check {
@@ -386,8 +252,8 @@ static_patch_scalar :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, b
 		return
 	}
 	if size == 16 {
-		patch_u64(&cg.rodata, base_off, v)
-		patch_u64(&cg.rodata, base_off + 8, v_hi)
+		encoder.patch_u64(&cg.rodata, base_off, v)
+		encoder.patch_u64(&cg.rodata, base_off + 8, v_hi)
 		return
 	}
 	rodata_patch_scalar(cg, base_off, size, v)
@@ -459,9 +325,9 @@ write_ct_value_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, t
 			elem_count := u64(len(cv.str_val)) / u64(elem_size) if elem_size > 1 else u64(len(cv.str_val))
 			static_patch_scalar(cg, dst, relocs, base_off + 8, 8, elem_count)
 		} else if cv.kind == .Aggregate && cv.elem_count > 0 {
-			for (cg.rodata.length % elem_align) != 0 do emit_u8(&cg.rodata, 0)
+			for (cg.rodata.length % elem_align) != 0 do encoder.emit_u8(&cg.rodata, 0)
 			elems_off := cg.rodata.length
-			buf_append_zeros(&cg.rodata, cv.elem_count * elem_size)
+			encoder.buffer_append_zeros(&cg.rodata, cv.elem_count * elem_size)
 			static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, elems_off)
 			static_patch_scalar(cg, dst, relocs, base_off + 8, 8, u64(cv.elem_count))
 			for i in u32(0) ..< cv.elem_count {
@@ -539,7 +405,7 @@ rodata_emit_ct_value :: proc(cg: ^Codegen, tid: checker.Type_Id, cv: checker.Ct_
 	ctid := checker.type_default_concrete(p, tid)
 	t := p.types[checker.type_unwrap_distinct(p, ctid)]
 	base_off := cg.rodata.length
-	buf_append_zeros(&cg.rodata, t.size)
+	encoder.buffer_append_zeros(&cg.rodata, t.size)
 	rodata_write_ct_value_at(cg, ctid, cv, base_off)
 }
 
@@ -588,7 +454,7 @@ rodata_emit_ct_value_aligned :: proc(cg: ^Codegen, tid: checker.Type_Id, cv: che
 	t := p.types[checker.type_unwrap_distinct(p, ctid)]
 	al := t.align
 	if al < 1 do al = 1
-	for (cg.rodata.length % al) != 0 do emit_u8(&cg.rodata, 0)
+	for (cg.rodata.length % al) != 0 do encoder.emit_u8(&cg.rodata, 0)
 	ro_off := cg.rodata.length
 	rodata_emit_ct_value(cg, ctid, cv)
 	return ro_off
@@ -601,9 +467,9 @@ rodata_emit_enum_table :: proc(cg: ^Codegen, enum_tid: checker.Type_Id) -> u32 {
 	p := cg.program
 	et := p.types[enum_tid]
 	ro_off := u32(memory.align_forward(int(cg.rodata.length), 8))
-	for cg.rodata.length < ro_off do emit_u8(&cg.rodata, 0)
+	for cg.rodata.length < ro_off do encoder.emit_u8(&cg.rodata, 0)
 	for ei := et.first_field; ei < et.first_field + et.field_count; ei += 1 {
-		emit_u64(&cg.rodata, u64(p.enum_values[ei].value))
+		encoder.emit_u64(&cg.rodata, u64(p.enum_values[ei].value))
 	}
 	return ro_off
 }
@@ -633,8 +499,8 @@ rodata_add_string :: proc(cg: ^Codegen, text: string) -> u32 {
 			ent := cg.rodata_strs[idx]
 			if !ent.used {
 				offset := cg.rodata.length
-				buf_append_bytes(&cg.rodata, bytes)
-				emit_u8(&cg.rodata, 0)
+				encoder.buffer_append_bytes(&cg.rodata, bytes)
+				encoder.emit_u8(&cg.rodata, 0)
 				cg.rodata_strs[idx] = Rodata_Str_Entry{hash = h, offset = offset, length = nlen, used = true}
 				return offset
 			}
@@ -651,8 +517,8 @@ rodata_add_string :: proc(cg: ^Codegen, text: string) -> u32 {
 		}
 	}
 	offset := cg.rodata.length
-	buf_append_bytes(&cg.rodata, bytes)
-	emit_u8(&cg.rodata, 0)
+	encoder.buffer_append_bytes(&cg.rodata, bytes)
+	encoder.emit_u8(&cg.rodata, 0)
 	return offset
 }
 
@@ -661,39 +527,12 @@ rodata_add_aligned_bytes :: proc(cg: ^Codegen, bytes: []u8, align: u32) -> u32 {
 		return rodata_add_string(cg, transmute(string)bytes)
 	}
 	for (cg.rodata.length % align) != 0 {
-		emit_u8(&cg.rodata, 0)
+		encoder.emit_u8(&cg.rodata, 0)
 	}
 	offset := cg.rodata.length
-	buf_append_bytes(&cg.rodata, bytes)
-	emit_u8(&cg.rodata, 0)
+	encoder.buffer_append_bytes(&cg.rodata, bytes)
+	encoder.emit_u8(&cg.rodata, 0)
 	return offset
-}
-
-// Emits the built-in `__formula_str_eq(rdi=a_ptr, rsi=a_len, rdx=b_ptr, rcx=b_len) -> rax` helper.
-emit_str_eq_helper :: proc(cg: ^Codegen) {
-	cg.str_eq_offset = cg.code.length
-	// cmp rsi, rcx
-	emit_alu_rr(&cg.code, X64_ALU_CMP, REG_RSI, REG_RCX)
-	j_ne1 := emit_jcc(&cg.code, CC_NE)
-	// test rsi, rsi; jz .equal
-	emit_test_rr(&cg.code, REG_RSI, REG_RSI)
-	j_eq0 := emit_jcc(&cg.code, CC_E)
-	// mov rcx, rsi; mov rsi, rdx; repe cmpsb; jne .not_equal
-	emit_mov_rr(&cg.code, REG_RCX, REG_RSI)
-	emit_mov_rr(&cg.code, REG_RSI, REG_RDX)
-	emit_repe_cmpsb(&cg.code)
-	j_ne2 := emit_jcc(&cg.code, CC_NE)
-	// .equal: mov rax, 1; ret
-	eq_pos := cg.code.length
-	patch_rel32(&cg.code, j_eq0, eq_pos)
-	emit_mov_ri64(&cg.code, REG_RAX, 1)
-	emit_ret(&cg.code)
-	// .not_equal: xor eax, eax; ret
-	ne_pos := cg.code.length
-	patch_rel32(&cg.code, j_ne1, ne_pos)
-	patch_rel32(&cg.code, j_ne2, ne_pos)
-	emit_mov_ri64(&cg.code, REG_RAX, 0)
-	emit_ret(&cg.code)
 }
 
 // Computes the byte offset of parameter `param_index` inside the uniform stack arg block.
@@ -949,37 +788,37 @@ cg_collect_proc_debug_lines :: proc(cg: ^Codegen, proc_syms: []u32) {
 	}
 }
 
-buf_append_uleb128 :: proc(buf: ^Byte_Buffer, value: u64) {
+buf_append_uleb128 :: proc(buf: ^encoder.Byte_Buffer, value: u64) {
 	v := value
 	for {
 		b := u8(v & 0x7F)
 		v >>= 7
 		if v != 0 do b |= 0x80
-		emit_u8(buf, b)
+		encoder.emit_u8(buf, b)
 		if v == 0 do break
 	}
 }
 
-buf_append_sleb128 :: proc(buf: ^Byte_Buffer, value: i64) {
+buf_append_sleb128 :: proc(buf: ^encoder.Byte_Buffer, value: i64) {
 	v := value
 	for {
 		b := u8(v & 0x7F)
 		v >>= 7
 		more := !((v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0))
 		if more do b |= 0x80
-		emit_u8(buf, b)
+		encoder.emit_u8(buf, b)
 		if !more do break
 	}
 }
 
-buf_append_cstr :: proc(buf: ^Byte_Buffer, text: string) {
+buf_append_cstr :: proc(buf: ^encoder.Byte_Buffer, text: string) {
 	if len(text) > 0 {
-		buf_append_bytes(buf, transmute([]u8)text)
+		encoder.buffer_append_bytes(buf, transmute([]u8)text)
 	}
-	emit_u8(buf, 0)
+	encoder.emit_u8(buf, 0)
 }
 
-patch_u16 :: proc(buf: ^Byte_Buffer, offset: u32, v: u16) {
+patch_u16 :: proc(buf: ^encoder.Byte_Buffer, offset: u32, v: u16) {
 	if offset + 2 > buf.capacity do return
 	buf.data[offset] = u8(v & 0xFF)
 	buf.data[offset + 1] = u8((v >> 8) & 0xFF)
@@ -1000,68 +839,6 @@ cg_rodata_file_path :: proc(cg: ^Codegen, loc_file: checker.File_Id) -> u32 {
 	return rodata_add_string(cg, cg.program.files[loc_file].path)
 }
 
-// The place of token `loc_tok` of `loc_file` in the procedure `procedure_symbol`, which an inlined check names instead
-// of the procedure that the code generator emits.
-emit_source_place_of :: proc(cg: ^Codegen, loc_file: checker.File_Id, loc_tok: u32, dst_reg: u8, procedure_symbol: u32) {
-	p := cg.program
-	lf := &p.files[loc_file]
-	tok := loc_tok if loc_tok < u32(len(lf.ast.tokens)) else u32(0)
-	offset := int(lf.ast.tokens[tok].start) if len(lf.ast.tokens) > 0 else 0
-	loc := cg_location_of(cg, loc_file, offset)
-	file_ro: u32
-	if cg.proc_symbol > 0 && loc_file == p.symbols[cg.proc_symbol].file_index {
-		if cg.proc_file_ro_off == CODEGEN_INVALID_U32 {
-			cg.proc_file_ro_off = cg_rodata_file_path(cg, loc_file)
-		}
-		file_ro = cg.proc_file_ro_off
-	} else {
-		file_ro = cg_rodata_file_path(cg, loc_file)
-	}
-	proc_s := p.symbols[procedure_symbol].name if procedure_symbol > 0 else ""
-	proc_ro: u32
-	if procedure_symbol > 0 && procedure_symbol == cg.proc_symbol {
-		if cg.proc_name_ro_off == CODEGEN_INVALID_U32 {
-			cg.proc_name_ro_off = rodata_add_string(cg, proc_s)
-		}
-		proc_ro = cg.proc_name_ro_off
-	} else {
-		proc_ro = rodata_add_string(cg, proc_s)
-	}
-	place_sz := p.types[p.place_type].size
-	if place_sz == SOURCE_PLACE_SIZE && dst_reg != REG_RAX {
-		emit_addr_patchable(cg, REG_RAX, .Rodata_64, file_ro)
-		emit_store_mem(&cg.code, dst_reg, 0, REG_RAX, 8)
-		emit_mov_ri64(&cg.code, REG_RAX, u64(len(lf.path)))
-		emit_store_mem(&cg.code, dst_reg, 8, REG_RAX, 8)
-		emit_mov_ri64(&cg.code, REG_RAX, u64(loc.line))
-		emit_store_mem(&cg.code, dst_reg, 16, REG_RAX, 4)
-		emit_mov_ri64(&cg.code, REG_RAX, u64(loc.column))
-		emit_store_mem(&cg.code, dst_reg, 20, REG_RAX, 4)
-		emit_addr_patchable(cg, REG_RAX, .Rodata_64, proc_ro)
-		emit_store_mem(&cg.code, dst_reg, 24, REG_RAX, 8)
-		emit_mov_ri64(&cg.code, REG_RAX, u64(len(proc_s)))
-		emit_store_mem(&cg.code, dst_reg, 32, REG_RAX, 8)
-		return
-	}
-	emit_push(&cg.code, dst_reg)
-	emit_mov_rr(&cg.code, REG_RDI, dst_reg)
-	emit_zero_bytes_const(&cg.code, place_sz)
-	emit_load_mem(&cg.code, REG_RDI, REG_RSP, 0, 8, false)
-	emit_addr_patchable(cg, REG_RAX, .Rodata_64, file_ro)
-	emit_store_mem(&cg.code, REG_RDI, 0, REG_RAX, 8)
-	emit_mov_ri64(&cg.code, REG_RAX, u64(len(lf.path)))
-	emit_store_mem(&cg.code, REG_RDI, 8, REG_RAX, 8)
-	emit_mov_ri64(&cg.code, REG_RAX, u64(loc.line))
-	emit_store_mem(&cg.code, REG_RDI, 16, REG_RAX, 4)
-	emit_mov_ri64(&cg.code, REG_RAX, u64(loc.column))
-	emit_store_mem(&cg.code, REG_RDI, 20, REG_RAX, 4)
-	emit_addr_patchable(cg, REG_RAX, .Rodata_64, proc_ro)
-	emit_store_mem(&cg.code, REG_RDI, 24, REG_RAX, 8)
-	emit_mov_ri64(&cg.code, REG_RAX, u64(len(proc_s)))
-	emit_store_mem(&cg.code, REG_RDI, 32, REG_RAX, 8)
-	emit_pop(&cg.code, REG_RDI)
-}
-
 // Writes an integer/enum/bit_set scalar `v` of `size` bytes into `cg.rodata` at `base_off`.
 rodata_patch_scalar :: proc(cg: ^Codegen, base_off: u32, size: u32, v: u64) {
 	if size == 1 {
@@ -1070,9 +847,9 @@ rodata_patch_scalar :: proc(cg: ^Codegen, base_off: u32, size: u32, v: u64) {
 		cg.rodata.data[base_off] = u8(v & 0xFF)
 		cg.rodata.data[base_off + 1] = u8((v >> 8) & 0xFF)
 	} else if size == 4 {
-		patch_u32(&cg.rodata, base_off, u32(v))
+		encoder.patch_u32(&cg.rodata, base_off, u32(v))
 	} else if size == 8 {
-		patch_u64(&cg.rodata, base_off, v)
+		encoder.patch_u64(&cg.rodata, base_off, v)
 	}
 }
 
@@ -1348,10 +1125,10 @@ write_const_expr_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List,
 			}
 			if max_len > 0 {
 				for (cg.rodata.length % elem_align) != 0 {
-					emit_u8(&cg.rodata, 0)
+					encoder.emit_u8(&cg.rodata, 0)
 				}
 				elems_off := cg.rodata.length
-				buf_append_zeros(&cg.rodata, max_len * elem_size)
+				encoder.buffer_append_zeros(&cg.rodata, max_len * elem_size)
 				static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, elems_off)
 				static_patch_scalar(cg, dst, relocs, base_off + 8, 8, u64(max_len))
 				idx = 0
@@ -1447,7 +1224,7 @@ emit_constant_array_rodata :: proc(cg: ^Codegen, sym_id: u32) {
 	al := arr_t.align
 	if al < 1 do al = 1
 	for (cg.rodata.length % al) != 0 {
-		emit_u8(&cg.rodata, 0)
+		encoder.emit_u8(&cg.rodata, 0)
 	}
 	sym.rodata_offset = cg.rodata.length
 
@@ -1463,6 +1240,6 @@ emit_constant_array_rodata :: proc(cg: ^Codegen, sym_id: u32) {
 	f := &p.files[sym.file_index]
 	decl := f.ast.nodes[sym.decl_node]
 	base_off := cg.rodata.length
-	buf_append_zeros(&cg.rodata, arr_t.size)
+	encoder.buffer_append_zeros(&cg.rodata, arr_t.size)
 	write_const_expr_to_rodata(cg, sym.file_index, sym.type_id, decl.b, base_off)
 }

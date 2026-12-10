@@ -136,8 +136,8 @@ A mutation of each rule below passes every test file in debug and in release (re
 - **A volatile load stays, and takes no value from an earlier access of its place.** Tested: `unused_volatile_load` and `volatile_twice` in `tests/ir_rules_without_run.fm`; the mutation that forwards a volatile load fails it.
 - **`x = v` on an `Atomic(T)` is a volatile store and a fence.** Tested: `store_then_load` in `tests/ir_rules_without_run.fm`; the mutation that drops the fence fails it.
 - **A constant divisor other than 0 and -1 has no check.** Tested: `divide` and `divide_by_constant` in `tests/division_checks.fm`, which replace `ir_expectations_test` of `formulatool`.
-- **A call that takes its result slot as an argument makes the slot escape** (`slot_event_of`, `src/ir/x64_slots.fm`). Still waits: no source gives that form today ([ir_stack_slots.md](ir_stack_slots.md)), so its test needs IR that the test writes, or a lowering that gives the form.
-- **A call into the base of a larger slot writes a part of it** (`slot_event_of` with `X64_Convention.call_result_bytes`). Still waits: `formula ir` prints a slot as `slotN[size]`, not its place in the frame, so no pattern sees two slots that share a place. The printer must show the place of each slot first.
+- **A call that takes its result slot as an argument makes the slot escape** (`slot_event_of`, `src/backend/stack_slots.fm`). Still waits: no source gives that form today ([ir_stack_slots.md](ir_stack_slots.md)), so its test needs IR that the test writes, or a lowering that gives the form.
+- **A call into the base of a larger slot writes a part of it** (`slot_event_of` with `Register_Convention.call_result_bytes`). Still waits: `formula ir` prints a slot as `slotN[size]`, not its place in the frame, so no pattern sees two slots that share a place. The printer must show the place of each slot first.
 
 ## Open
 

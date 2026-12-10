@@ -1,0 +1,247 @@
+#module amd64
+
+// The helpers of the amd64 selection that write code into the output of `src/codegen`: the address of a symbol
+// with its patch, the address of a thread-local global, the probes of a large frame, the helper of string equality and
+// the place of a check in the source. The writers call the first and the helper of string equality too.
+
+encoder :: #import "std:arch/amd64"
+#import "../../checker"
+#import "../../codegen"
+
+STACK_PROBE_UNROLL_LIMIT :: 32768
+SOURCE_PLACE_SIZE        :: 40
+WIN64_TEB_TLS_OFF        :: u32(0x58)
+
+emit_addr_patchable :: proc(cg: ^codegen.Codegen, dst_reg: u8, kind: codegen.Patch_Kind, target: u32) {
+	if cg.target == .Modus || cg.release || cg.use_rip_rel {
+		at := encoder.emit_lea_rip(&cg.code, dst_reg)
+		rip_kind := codegen.Patch_Kind.Proc_Rip32
+		if kind == .Rodata_64 do rip_kind = .Rodata_Rip32
+		else if kind == .Data_64 do rip_kind = .Data_Rip32
+		codegen.add_patch(cg, rip_kind, at, target)
+		return
+	}
+	at := encoder.emit_movabs(&cg.code, dst_reg, 0)
+	codegen.add_patch(cg, kind, at, target)
+}
+
+// Emits x86-64 ELF Local-Exec TLS address materialization into `dst_reg`:
+//   mov dst_reg, qword ptr fs:[0]
+//   lea dst_reg, [dst_reg + disp32]  ; patched with R_X86_64_TPOFF32 to sym_id
+emit_tls_tpoff32_addr :: proc(cg: ^codegen.Codegen, dst_reg: u8, sym_id: u32) {
+	// mov dst_reg, qword ptr fs:[0]
+	encoder.emit_u8(&cg.code, encoder.PREFIX_FS)
+	encoder.emit_rex(&cg.code, true, dst_reg, 0, 0)
+	encoder.emit_u8(&cg.code, encoder.OPCODE_MOV_R_RM)
+	encoder.emit_u8(&cg.code, ((dst_reg & 7) << 3) | 4)
+	encoder.emit_u8(&cg.code, encoder.MODRM_ABSOLUTE_DISP32)
+	encoder.emit_u32(&cg.code, 0)
+	// lea dst_reg, [dst_reg + disp32]
+	encoder.emit_rex(&cg.code, true, dst_reg, 0, dst_reg)
+	encoder.emit_u8(&cg.code, encoder.OPCODE_LEA)
+	encoder.emit_u8(&cg.code, encoder.MODRM_DISP32 | ((dst_reg & 7) << 3) | (dst_reg & 7))
+	if (dst_reg & 7) == 4 {
+		encoder.emit_u8(&cg.code, encoder.SIB_RSP_BASE) // SIB required for rsp/r12 base
+	}
+	at := cg.code.length
+	encoder.emit_u32(&cg.code, 0)
+	codegen.add_patch(cg, .Tls_Tpoff32, at, sym_id)
+}
+
+// Emits Win64 PE/COFF static TLS address materialization into `dst_reg`
+// without clobbering any other general-purpose register:
+//   push scratch
+//   mov scratch32, dword ptr [rip + _tls_index]       ; IMAGE_REL_AMD64_REL32
+//   mov dst_reg, qword ptr gs:[0x58]
+//   mov dst_reg, qword ptr [dst_reg + scratch*8]
+//   lea dst_reg, [dst_reg + sym_secrel32]             ; IMAGE_REL_AMD64_SECREL
+//   pop scratch
+emit_win64_tls_addr :: proc(cg: ^codegen.Codegen, dst_reg: u8, sym_id: u32) {
+	scratch_reg := encoder.RCX if dst_reg == encoder.RAX else encoder.RAX
+	encoder.emit_push(&cg.code, scratch_reg)
+	// mov scratch_reg32, dword ptr [rip + disp32] (zero-extends into 64-bit scratch_reg)
+	encoder.emit_u8(&cg.code, encoder.OPCODE_MOV_R_RM)
+	encoder.emit_u8(&cg.code, ((scratch_reg & 7) << 3) | 5)
+	at_index := cg.code.length
+	encoder.emit_u32(&cg.code, 0)
+	codegen.add_patch(cg, .Win64_Tls_Index, at_index, 0)
+	// mov dst_reg, qword ptr gs:[0x58]
+	encoder.emit_u8(&cg.code, encoder.PREFIX_GS)
+	encoder.emit_rex(&cg.code, true, dst_reg, 0, 0)
+	encoder.emit_u8(&cg.code, encoder.OPCODE_MOV_R_RM)
+	encoder.emit_u8(&cg.code, ((dst_reg & 7) << 3) | 4)
+	encoder.emit_u8(&cg.code, encoder.MODRM_ABSOLUTE_DISP32)
+	encoder.emit_u32(&cg.code, WIN64_TEB_TLS_OFF)
+	// mov dst_reg, qword ptr [dst_reg + scratch_reg*8]
+	encoder.emit_load_indexed(&cg.code, dst_reg, dst_reg, scratch_reg, 3, 0, 8, false)
+	// lea dst_reg, [dst_reg + disp32]
+	encoder.emit_rex(&cg.code, true, dst_reg, 0, dst_reg)
+	encoder.emit_u8(&cg.code, encoder.OPCODE_LEA)
+	encoder.emit_u8(&cg.code, encoder.MODRM_DISP32 | ((dst_reg & 7) << 3) | (dst_reg & 7))
+	if (dst_reg & 7) == 4 {
+		encoder.emit_u8(&cg.code, encoder.SIB_RSP_BASE) // SIB required for rsp/r12 base
+	}
+	at_secrel := cg.code.length
+	encoder.emit_u32(&cg.code, 0)
+	codegen.add_patch(cg, .Win64_Tls_Secrel, at_secrel, sym_id)
+	encoder.emit_pop(&cg.code, scratch_reg)
+}
+
+emit_global_addr :: proc(cg: ^codegen.Codegen, dst_reg: u8, sym_id: u32) {
+	s := cg.program.symbols[sym_id]
+	if cg.emit_obj_tls && s.is_thread_local {
+		if cg.target == .Windows {
+			emit_win64_tls_addr(cg, dst_reg, sym_id)
+			return
+		}
+		emit_tls_tpoff32_addr(cg, dst_reg, sym_id)
+		return
+	}
+	emit_addr_patchable(cg, dst_reg, .Data_64, s.global_offset)
+}
+
+// Subtracts `bytes` from RSP, probing every 4 KiB guard page in descending order
+// on Windows and Modus when `bytes >= 4096` so the OS commits the stack without
+// throwing STATUS_ACCESS_VIOLATION. Preserves every general-purpose register.
+emit_sub_rsp_probed :: proc(cg: ^codegen.Codegen, bytes: u32) {
+	if bytes == 0 do return
+	if (cg.target != .Windows && cg.target != .Modus) || bytes < codegen.PAGE_SIZE {
+		encoder.emit_sub_immediate(&cg.code, encoder.RSP, i32(bytes))
+		return
+	}
+	if bytes <= STACK_PROBE_UNROLL_LIMIT {
+		remaining := bytes
+		for remaining >= codegen.PAGE_SIZE {
+			encoder.emit_sub_immediate(&cg.code, encoder.RSP, codegen.PAGE_SIZE)
+			// test byte ptr [rsp], 0
+			encoder.emit_u8(&cg.code, encoder.OPCODE_GROUP3_8)
+			encoder.emit_u8(&cg.code, encoder.MODRM_SIB_DISP0)
+			encoder.emit_u8(&cg.code, encoder.SIB_RSP_BASE)
+			encoder.emit_u8(&cg.code, 0x00)
+			remaining -= codegen.PAGE_SIZE
+		}
+		if remaining > 0 {
+			encoder.emit_sub_immediate(&cg.code, encoder.RSP, i32(remaining))
+			// test byte ptr [rsp], 0
+			encoder.emit_u8(&cg.code, encoder.OPCODE_GROUP3_8)
+			encoder.emit_u8(&cg.code, encoder.MODRM_SIB_DISP0)
+			encoder.emit_u8(&cg.code, encoder.SIB_RSP_BASE)
+			encoder.emit_u8(&cg.code, 0x00)
+		}
+		return
+	}
+	// Save R11 at [old_rsp - 8], step RSP down by 4 KiB per iteration so RSP
+	// never skips an uncommitted guard page, then restore R11 from [old_rsp - 8].
+	tail_bytes := bytes - 8
+	encoder.emit_sub_immediate(&cg.code, encoder.RSP, 8)
+	encoder.emit_store(&cg.code, encoder.RSP, 0, encoder.R11, 8)
+	encoder.emit_mov_immediate(&cg.code, encoder.R11, u64(tail_bytes))
+	loop_start := cg.code.length
+	encoder.emit_sub_immediate(&cg.code, encoder.RSP, codegen.PAGE_SIZE)
+	// test byte ptr [rsp], 0
+	encoder.emit_u8(&cg.code, encoder.OPCODE_GROUP3_8)
+	encoder.emit_u8(&cg.code, encoder.MODRM_SIB_DISP0)
+	encoder.emit_u8(&cg.code, encoder.SIB_RSP_BASE)
+	encoder.emit_u8(&cg.code, 0x00)
+	encoder.emit_sub_immediate(&cg.code, encoder.R11, codegen.PAGE_SIZE)
+	encoder.emit_alu_immediate(&cg.code, encoder.ALU_EXTENSION_CMP, encoder.R11, codegen.PAGE_SIZE) // cmp r11, 4096
+	jae_disp := i32(loop_start) - i32(cg.code.length + 2)
+	encoder.emit_u8(&cg.code, encoder.OPCODE_JCC_REL8 + encoder.CC_AE) // jae rel8
+	encoder.emit_u8(&cg.code, u8(i8(jae_disp)))
+	encoder.emit_alu(&cg.code, encoder.ALU_SUB, encoder.RSP, encoder.R11) // sub rsp, r11
+	// test byte ptr [rsp], 0
+	encoder.emit_u8(&cg.code, encoder.OPCODE_GROUP3_8)
+	encoder.emit_u8(&cg.code, encoder.MODRM_SIB_DISP0)
+	encoder.emit_u8(&cg.code, encoder.SIB_RSP_BASE)
+	encoder.emit_u8(&cg.code, 0x00)
+	encoder.emit_load(&cg.code, encoder.R11, encoder.RSP, i32(tail_bytes), 8, false)
+}
+
+// Emits the built-in `__formula_str_eq(rdi=a_ptr, rsi=a_len, rdx=b_ptr, rcx=b_len) -> rax` helper.
+emit_str_eq_helper :: proc(cg: ^codegen.Codegen) {
+	cg.str_eq_offset = cg.code.length
+	// cmp rsi, rcx
+	encoder.emit_alu(&cg.code, encoder.ALU_CMP, encoder.RSI, encoder.RCX)
+	j_ne1 := encoder.emit_jcc(&cg.code, encoder.CC_NE)
+	// test rsi, rsi; jz .equal
+	encoder.emit_test(&cg.code, encoder.RSI, encoder.RSI)
+	j_eq0 := encoder.emit_jcc(&cg.code, encoder.CC_E)
+	// mov rcx, rsi; mov rsi, rdx; repe cmpsb; jne .not_equal
+	encoder.emit_mov(&cg.code, encoder.RCX, encoder.RSI)
+	encoder.emit_mov(&cg.code, encoder.RSI, encoder.RDX)
+	encoder.emit_repe_cmpsb(&cg.code)
+	j_ne2 := encoder.emit_jcc(&cg.code, encoder.CC_NE)
+	// .equal: mov rax, 1; ret
+	eq_pos := cg.code.length
+	encoder.patch_rel32(&cg.code, j_eq0, eq_pos)
+	encoder.emit_mov_immediate(&cg.code, encoder.RAX, 1)
+	encoder.emit_ret(&cg.code)
+	// .not_equal: xor eax, eax; ret
+	ne_pos := cg.code.length
+	encoder.patch_rel32(&cg.code, j_ne1, ne_pos)
+	encoder.patch_rel32(&cg.code, j_ne2, ne_pos)
+	encoder.emit_mov_immediate(&cg.code, encoder.RAX, 0)
+	encoder.emit_ret(&cg.code)
+}
+
+// The place of token `loc_tok` of `loc_file` in the procedure `procedure_symbol`, which an inlined check names instead
+// of the procedure that the code generator emits.
+emit_source_place_of :: proc(cg: ^codegen.Codegen, loc_file: checker.File_Id, loc_tok: u32, dst_reg: u8, procedure_symbol: u32) {
+	p := cg.program
+	lf := &p.files[loc_file]
+	tok := loc_tok if loc_tok < u32(len(lf.ast.tokens)) else u32(0)
+	offset := int(lf.ast.tokens[tok].start) if len(lf.ast.tokens) > 0 else 0
+	loc := codegen.cg_location_of(cg, loc_file, offset)
+	file_ro: u32
+	if cg.proc_symbol > 0 && loc_file == p.symbols[cg.proc_symbol].file_index {
+		if cg.proc_file_ro_off == codegen.CODEGEN_INVALID_U32 {
+			cg.proc_file_ro_off = codegen.cg_rodata_file_path(cg, loc_file)
+		}
+		file_ro = cg.proc_file_ro_off
+	} else {
+		file_ro = codegen.cg_rodata_file_path(cg, loc_file)
+	}
+	proc_s := p.symbols[procedure_symbol].name if procedure_symbol > 0 else ""
+	proc_ro: u32
+	if procedure_symbol > 0 && procedure_symbol == cg.proc_symbol {
+		if cg.proc_name_ro_off == codegen.CODEGEN_INVALID_U32 {
+			cg.proc_name_ro_off = codegen.rodata_add_string(cg, proc_s)
+		}
+		proc_ro = cg.proc_name_ro_off
+	} else {
+		proc_ro = codegen.rodata_add_string(cg, proc_s)
+	}
+	place_sz := p.types[p.place_type].size
+	if place_sz == SOURCE_PLACE_SIZE && dst_reg != encoder.RAX {
+		emit_addr_patchable(cg, encoder.RAX, .Rodata_64, file_ro)
+		encoder.emit_store(&cg.code, dst_reg, 0, encoder.RAX, 8)
+		encoder.emit_mov_immediate(&cg.code, encoder.RAX, u64(len(lf.path)))
+		encoder.emit_store(&cg.code, dst_reg, 8, encoder.RAX, 8)
+		encoder.emit_mov_immediate(&cg.code, encoder.RAX, u64(loc.line))
+		encoder.emit_store(&cg.code, dst_reg, 16, encoder.RAX, 4)
+		encoder.emit_mov_immediate(&cg.code, encoder.RAX, u64(loc.column))
+		encoder.emit_store(&cg.code, dst_reg, 20, encoder.RAX, 4)
+		emit_addr_patchable(cg, encoder.RAX, .Rodata_64, proc_ro)
+		encoder.emit_store(&cg.code, dst_reg, 24, encoder.RAX, 8)
+		encoder.emit_mov_immediate(&cg.code, encoder.RAX, u64(len(proc_s)))
+		encoder.emit_store(&cg.code, dst_reg, 32, encoder.RAX, 8)
+		return
+	}
+	encoder.emit_push(&cg.code, dst_reg)
+	encoder.emit_mov(&cg.code, encoder.RDI, dst_reg)
+	encoder.emit_zero_bytes_constant(&cg.code, place_sz)
+	encoder.emit_load(&cg.code, encoder.RDI, encoder.RSP, 0, 8, false)
+	emit_addr_patchable(cg, encoder.RAX, .Rodata_64, file_ro)
+	encoder.emit_store(&cg.code, encoder.RDI, 0, encoder.RAX, 8)
+	encoder.emit_mov_immediate(&cg.code, encoder.RAX, u64(len(lf.path)))
+	encoder.emit_store(&cg.code, encoder.RDI, 8, encoder.RAX, 8)
+	encoder.emit_mov_immediate(&cg.code, encoder.RAX, u64(loc.line))
+	encoder.emit_store(&cg.code, encoder.RDI, 16, encoder.RAX, 4)
+	encoder.emit_mov_immediate(&cg.code, encoder.RAX, u64(loc.column))
+	encoder.emit_store(&cg.code, encoder.RDI, 20, encoder.RAX, 4)
+	emit_addr_patchable(cg, encoder.RAX, .Rodata_64, proc_ro)
+	encoder.emit_store(&cg.code, encoder.RDI, 24, encoder.RAX, 8)
+	encoder.emit_mov_immediate(&cg.code, encoder.RAX, u64(len(proc_s)))
+	encoder.emit_store(&cg.code, encoder.RDI, 32, encoder.RAX, 8)
+	encoder.emit_pop(&cg.code, encoder.RDI)
+}

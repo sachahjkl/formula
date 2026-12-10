@@ -17,6 +17,7 @@ The `std:` collection (`library/`) gives Formula programs a self-contained, deep
   - `archive/`: `tar`, `zip`, `sevenz`
   - `compress/`: core (`compress.fm`), `deflate`, `zlib`, `gzip`, `lz4`, `bzip2`, `lzma`, `ppmd`, `xz`
   - `media/`: `audio`, `canvas`, `color`, `font`, `image` (core + `bmp`, `jpeg`, `png`, `ppm`, `qoi`)
+  - `arch/`: `amd64` (the encoder of machine code and the assembler of `#asm`, which the compiler uses)
   - `binary/`: `elf`, `elf_wrapper`, `gpt`, `pe`, `module_image`
   - `sys/`: `abi`, `c`, `dynlib`, `linux`, `modus`, `posix`, `windows`
   - `term/`: core (`term`, host), `style`, `widgets`, `screen`
@@ -110,6 +111,7 @@ Every Layer 1 module depends only on `base:builtin`, `base:intrinsics`, and lowe
 
 Pure-Formula binary emitters and wrappers driven from build programs (`formula build`) with zero external assembler or linker:
 
+- **`std:arch/amd64`** (`library/arch/amd64/`): the encoder of amd64 machine code into a growing `Byte_Buffer` that an `Allocator` holds: the numbers of the registers, the condition codes, the prefixes and opcodes (`opcodes.fm`), one procedure for each form of an instruction with its shortest encoding, the VEX and EVEX forms (`amd64.fm`), and the assembler of the body of an `#asm` procedure, which reads the tokens of `std:lang/lexer` (`assembler.fm`). The compiler selects its amd64 instructions with it (src/md/infrastructure/backends.md, "Step 4: the modules as built").
 - **`std:binary/elf`** (`library/binary/elf/`): direct x86-64 Linux ELF64 executable writer with `.symtab`/`.strtab` symbol tables (`elf.fm`) and freestanding zero-heap ELF64 header/program-header/section-header parser (`reader.fm`: `parse_header`, `parse_program_header`, `parse_section_header`, `program_header_bytes`, `section_header_bytes`).
 - **`std:binary/elf_wrapper`** (`library/binary/elf_wrapper/`): position-independent Linux ELF host wrapper around Modus `.module` images with RELR relocations and `std:sys/linux` syscall shims.
 - **`std:binary/gpt`** (`library/binary/gpt/`): freestanding zero-heap UEFI GUID Partition Table (GPT) layout planner, Protective MBR + Primary/Backup GPT encoder, and fail-closed IEEE CRC32 validator (`plan_layout`, `write_table_regions`, `write_tables`, `validate_regions`, `validate`, `guid_make`).
