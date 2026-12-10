@@ -431,12 +431,16 @@ compile_to_wasm ─▶ wasm_compile_function             (step 6)
 - **The lowering has no capacity limit.** Its stacks (loops, defers and restores of the context, `#expand` frames, threaded switches, `#soa` references, scoped slots) and its lists (the names of a declaration, the arguments of a call, the locals of a procedure) grow in the arena of the procedure (`collections.Stack`, `lower_push`), so a refusal is a fault of the compiler, never a size of the program (`tests/lowering_capacity.fm`). A pointer into a stack is not kept across a lowering that can push: a copy is. The checker keeps the first 512 names in scope in its record and moves them all to its arena past that (`body_binding_push`, `tests/checker_many_locals.fm`). Refused: an error of the check for each limit, which would make a limit of the compiler a rule of the language.
 - **A failed lowering reads no table at NO_VALUE.** A lowering that refuses a construct goes on to the end of its form with `NO_VALUE` in place of each value that it did not make (`lower_fail`, `lower_load`), and the code generator throws the function away. So a reader of the type of a value that can be `NO_VALUE` asks `ir_value_type` (`.Void` for `NO_VALUE`), and a flag goes on a value through `lower_flag_add`, which skips it. Each table of a function is read and written under `#no_bounds_check`, so `types[NO_VALUE]` read, and `flags[NO_VALUE] |=` wrote, 4 GiB past the table.
   - Decided on 2026-12-10, from `modus_modules`: the inliner of `--release` stops the lowering of a callee at its 512th value (`INLINE_LOWER_MAX_VALUES`), so the stop falls on any place of any form. On `drawing` and `text_rendering` of modus it fell on the load of the failure flag of `or_return` (`lower_failure_is_success`), and the compiler stopped with SIGSEGV.
-  - The hidden flag `--lowering-values N` stops each lowering at its value N, as the inliner does.
-  - Before the fix:
-    - `src/driver` with N from 1 to 300 crashed at 6 values of N, all at that load;
-    - `tests/` crashed at 6 more values, in the column pointers of a loop on `#soa` (`lower_stmt_for_soa`).
-  - After it, no build crashes: each ends with exit code 1 (`src/driver` with N from 1 to 300, `tests/` in debug with N from 1 to 100, and in release with each odd N from 1 to 99).
-  - `tests/lowering_stops.fm` builds one program of these forms with each N until a build passes, in each mode.
+  - The hidden flag `--lowering-sweep` lowers each procedure whole once to count its values, then once with each cap below that count, before its real lowering (`lower_sweep`). So one compile stops each lowering at each place of each form, as the inliner can.
+    - A procedure of n values costs about n * n / 2 values: a test of the compiler, not a build.
+    - The results are thrown away, so a sweep gives the same program.
+  - Before the fix, a sweep of the first 300 caps of `src/driver` and of the first 100 of `tests/` found two places that crashed:
+    - the load of `or_return` above;
+    - the column pointers of a loop on `#soa` (`lower_stmt_for_soa`), whose `flags[NO_VALUE] |=` wrote 4 GiB past the table.
+  - After it, the full sweep passes, with each cap of each procedure:
+    - `src/driver`: 58 s in debug and 53 s in release;
+    - `tests/` (507 passed): 5 min in debug and 8 min in release.
+  - `tests/lowering_stops.fm` builds one program of these forms with `--lowering-sweep`, in each mode: one compiler for each mode, 0.2 s on Linux and 0.3 s under Wine. Refused: its first form, one compiler for each cap (`--lowering-values N`, 188 compilers), took 8 s on Linux and passed the bound of 120 s on the Windows runner of CI, where a process costs far more.
   - Refused: a test in each reader, at each of the 190 places that return `NO_VALUE`: the two accessors hold the rule, and the sweep finds a place that breaks it.
 - **One writer of the results of `return`** (`lower_return_results`) serves a procedure and an `#expand` frame: a scalar in a register or in the slot of the frame, a record in the return buffer, a 128-bit pair, the bare `return` of named results, the tuple of a call and the spread of a call (`tests/return_forms.fm`). Each caller keeps its exit: the sync of the named results, the defers and `Return`; or the defers and the jump out of the expansion.
 
