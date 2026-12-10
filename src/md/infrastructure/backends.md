@@ -264,6 +264,9 @@ Status: **Decided and implemented on 2026-12-10**, in the round of performance a
 ## A select of vectors on amd64
 
 A `Select` whose type lives in an `xmm`, `ymm` or `zmm` register, a float or a vector, takes the branch form of the amd64 selection: a test of the condition, then a move of the whole register of the chosen value. Since `ssa_compare_folds` never folds the comparison of such a select, its condition is a value in a general register. Before 2026-12-11 a vector select took the `cmov` form of the integers, which read the number of a vector register as a general one: where the if-conversion turned a vector phi into a select (`#simd[4]u64` at x86-64-v3, `#simd[8]u64` at v4, where one register holds the vector), the select kept the false value or wrote 8 bytes of a general register into a spilled vector (`tests/vector_select_levels.fm`, found by `formulatool fuzz`). Refused: a blend (`vpblendvb`), which needs the condition as a mask of each lane; a select of vectors is rare, and the branch costs one test.
+## A lane of a vector in a register has no address
+
+Where one register holds a `#simd` vector (`#simd[4]u64` at x86-64-v3, `#simd[8]u64` at v4), a lane of it has no address: the checker cannot know it, since the machine decides which vectors live in a register. So the lowering gives such a lane, as the value of an `any`, a slot of its own (`lower_lane_of_register` in `lower_any_box_into`), where the checker asked for the address of the lane. Before 2026-12-11 the lowering took that address and the build stopped with an internal error (`tests/vector_lane_any_levels.fm`, found while reducing a finding of `formulatool fuzz`).
 ## Step 4: the modules as built
 
 Implemented on 2026-12-10. Each file moved with `git mv`, so its history follows it, in a change apart from the changes of its content.
