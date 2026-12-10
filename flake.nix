@@ -26,9 +26,7 @@
     # through `stage2 == stage3` and `stage3_release == stage4_release`.
     # The commit of the sources: `formula --version` shows it after `+`
     # (src/version/version.fm). A tree with changes gives `<hash>-dirty`.
-    commit = inputs.self.shortRev or inputs.self.dirtyShortRev or "";
-    commitDefine = pkgs.lib.optionalString (commit != "") "--define FORMULA_COMMIT=${commit}";
-    commitSuffix = pkgs.lib.optionalString (commit != "") "+${commit}";
+    commit = inputs.self.shortRev or inputs.self.dirtyShortRev or "unknown";
 
     formulaPackage = pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
       pname = "formula";
@@ -42,8 +40,8 @@
         ./build/selfhost/stage1 --threads 1 build src/driver -o build/selfhost/stage2
         ./build/selfhost/stage2 build src/driver -o build/selfhost/stage3
         cmp -s build/selfhost/stage2 build/selfhost/stage3
-        ./build/selfhost/stage2 build src/driver -o build/selfhost/stage3_release --release ${commitDefine}
-        ./build/selfhost/stage3_release build src/driver -o build/selfhost/stage4_release --release ${commitDefine}
+        ./build/selfhost/stage2 build src/driver -o build/selfhost/stage3_release --release --define FORMULA_COMMIT=${commit}
+        ./build/selfhost/stage3_release build src/driver -o build/selfhost/stage4_release --release --define FORMULA_COMMIT=${commit}
         cmp -s build/selfhost/stage3_release build/selfhost/stage4_release
         cp build/selfhost/stage3_release formula
         runHook postBuild
@@ -66,7 +64,7 @@
         runHook preInstallCheck
         unset FORMULA_ROOT
         cd "$TMPDIR"
-        test "$($out/bin/formula --version)" = "formula ${finalAttrs.version}${commitSuffix} by Froment Software"
+        test "$($out/bin/formula --version)" = "formula ${finalAttrs.version}+${commit} by Froment Software"
         # The test lives in tests/, so the suite runs it and it keeps the form of the tests.
         cp ${./tests/install_smoke.fm} "$TMPDIR/install_smoke.fm"
         $out/bin/formula test "$TMPDIR/install_smoke.fm"
