@@ -173,6 +173,20 @@ Lowerer :: struct {
 	scalar_levels:         [^]u32,
 	scalar_level_count:    u32,
 	scalar_level_capacity: u32,
+	// The levels of chains of `&&` and `||` in conditions whose right operand waits (`lower_branch_cond`).
+	branch_levels:         [^]Branch_Level,
+	branch_level_count:    u32,
+	branch_level_capacity: u32,
+	// The lowest address of the frames of the reads of variables by recursion (`LOWER_READ_STACK_BYTES`), and past it
+	// the blocks whose read waits for the reads of their predecessors (`lower_read_from_predecessors`).
+	read_floor:            uintptr,
+	read_frames:           [^]Read_Frame,
+	read_frame_count:      u32,
+	read_frame_capacity:   u32,
+	// The join blocks of the clauses of the chains of `else if` in lowering (`lower_if_chain`).
+	if_joins:              [^]Block_Id,
+	if_join_count:         u32,
+	if_join_capacity:      u32,
 	// The levels of chains that `lower_expr_scalar` lowers by recursion now (`LOWER_RECURSION_DEPTH`).
 	scalar_depth:          u32,
 	// The constant values of the levels of the deep chain that the lowering reads now, from its top
@@ -863,7 +877,18 @@ lower_read_variable :: proc(lower: ^Lowerer, local_index: u32, block: Block_Id) 
 	return lower_read_variable_recursive(lower, local_index, block)
 }
 
+// The native stack that the lowering of a procedure may take before a read of a variable goes on with
+// `lower_read_from_predecessors`. Both forms make the same values in the same order, so the point where the read
+// changes form changes nothing in the IR: a test of the stack address costs less than a count of the depth, as for the
+// pre-scan (`PRESCAN_STACK_BYTES`).
+LOWER_READ_STACK_BYTES :: uintptr(512 * 1024)
+
+// The read of a variable in a block that defines none of it (Braun et al. 2013), by recursion on the predecessors
+// while the stack allows, then with `lower_read_from_predecessors`: a chain of join blocks (a chain of `else if`, a
+// long run of `if`) is as deep as it is long.
 lower_read_variable_recursive :: proc(lower: ^Lowerer, local_index: u32, block: Block_Id) -> Value_Id #no_bounds_check {
+	marker: u8 = ---
+	if #unlikely(uintptr(&marker) < lower.read_floor) do return lower_read_from_predecessors(lower, local_index, block)
 	function := lower.function
 	kind := lower.local_types[local_index]
 	val := NO_VALUE
@@ -900,6 +925,139 @@ lower_read_variable_recursive :: proc(lower: ^Lowerer, local_index: u32, block: 
 	}
 	lower_write_variable(lower, local_index, block, val)
 	return val
+}
+
+// A block whose read of a variable waits for the reads of its predecessors (`lower_read_from_predecessors`): a block
+// with one predecessor takes its value, a block with several makes a Phi of their values.
+Read_Frame :: struct {
+	block:   Block_Id,
+	phi:     Value_Id, // NO_VALUE for a block with one predecessor
+	list_at: u32,      // the operands of `phi`
+	next:    u32,      // the predecessor whose value comes next
+}
+
+// The value of a variable in `block`, which defines none of it, as `lower_read_variable_recursive` gives it: a walk of
+// the predecessors that keeps its pending blocks on a list of the lowering (`read_frames`), not on the stack of the
+// thread. The walk makes the values in the order of the recursion, so the IR is the same.
+lower_read_from_predecessors :: proc(lower: ^Lowerer, local_index: u32, block: Block_Id) -> Value_Id #no_bounds_check {
+	function := lower.function
+	kind := lower.local_types[local_index]
+	base := lower.read_frame_count
+	result := NO_VALUE
+	current := block
+	// The caller has looked for a definition in `block`.
+	defined_checked := true
+	for {
+		// Down: the value of `current`, or a frame that waits for the values of its predecessors.
+		for current != NO_BLOCK {
+			if !defined_checked {
+				value, found := lower_read_definition(lower, local_index, current)
+				if found {
+					result = value
+					current = NO_BLOCK
+					break
+				}
+			}
+			defined_checked = false
+			if !lower.block_sealed[current] {
+				result = lower_phi_new(lower, kind, current)
+				inc := &lower.block_incomplete[current]
+				if inc.count == inc.capacity {
+					new_cap := LOWER_LIST_INIT_CAP if inc.capacity == 0 else inc.capacity * 2
+					raw, ok := memory.arena_allocate_bytes_uninitialized(lower.arena, int(new_cap) * size_of(Incomplete_Phi), align_of(Incomplete_Phi))
+					if !ok {
+						lower_reject(lower)
+						result = NO_VALUE
+						current = NO_BLOCK
+						break
+					}
+					next := ([^]Incomplete_Phi)(raw_data(raw))
+					for i in u32(0) ..< inc.count {
+						next[i] = inc.items[i]
+					}
+					inc.items = next
+					inc.capacity = new_cap
+				}
+				inc.items[inc.count] = Incomplete_Phi{local_index = local_index, phi_value = result}
+				inc.count += 1
+				lower_write_variable(lower, local_index, current, result)
+				current = NO_BLOCK
+				break
+			}
+			preds := &function.block_predecessors[current]
+			if preds.count == 0 {
+				result = ir_constant_new(function, kind, 0)
+				lower_write_variable(lower, local_index, current, result)
+				current = NO_BLOCK
+				break
+			}
+			frame := Read_Frame{block = current, phi = NO_VALUE}
+			if preds.count > 1 {
+				frame.phi = lower_phi_new(lower, kind, current)
+				lower_write_variable(lower, local_index, current, frame.phi)
+				frame.list_at = ir_list_add(function, preds.count)
+				function.operand_c[frame.phi] = frame.list_at
+			}
+			if !lower_read_frame_push(lower, frame) do return NO_VALUE
+			current = lower_read_next_predecessor(lower)
+		}
+		// Up: give `result` to the frames that wait for it, until one asks for its next predecessor.
+		for lower.read_frame_count > base {
+			top := &lower.read_frames[lower.read_frame_count - 1]
+			if top.phi != NO_VALUE {
+				function.extra.items[top.list_at + 1 + top.next] = u32(result)
+				lower_mark_phi_user(lower, result, top.phi)
+				top.next += 1
+				current = lower_read_next_predecessor(lower)
+				if current != NO_BLOCK do break
+				result = lower_try_remove_trivial_phi(lower, top.phi)
+			}
+			lower_write_variable(lower, local_index, top.block, result)
+			lower.read_frame_count -= 1
+		}
+		if current == NO_BLOCK do return result
+	}
+}
+
+// The value that `block` defines for the variable, when it defines one; `found` with NO_VALUE when the lowering fails.
+lower_read_definition :: proc(lower: ^Lowerer, local_index: u32, block: Block_Id) -> (value: Value_Id, found: bool) #no_bounds_check {
+	lower_braun_ensure(lower, block)
+	if lower.failed do return NO_VALUE, true
+	defs := &lower.block_defs[block]
+	if lower.local_def_block[local_index] == u32(block) + 1 {
+		return ir_resolve(lower.function, defs.items[lower.local_def_index[local_index]].value), true
+	}
+	for i in u32(0) ..< defs.count {
+		if defs.items[i].local_index == local_index {
+			lower.local_def_block[local_index] = u32(block) + 1
+			lower.local_def_index[local_index] = i
+			return ir_resolve(lower.function, defs.items[i].value), true
+		}
+	}
+	return NO_VALUE, false
+}
+
+// The predecessor whose value the top frame needs next, or NO_BLOCK when it has them all.
+lower_read_next_predecessor :: proc(lower: ^Lowerer) -> Block_Id #no_bounds_check {
+	top := &lower.read_frames[lower.read_frame_count - 1]
+	preds := &lower.function.block_predecessors[top.block]
+	if top.phi == NO_VALUE {
+		if top.next > 0 do return NO_BLOCK
+		top.next = 1
+		return preds.items[0]
+	}
+	if top.next < preds.count do return preds.items[top.next]
+	return NO_BLOCK
+}
+lower_read_frame_push :: proc(lower: ^Lowerer, frame: Read_Frame) -> bool #no_bounds_check {
+	if lower.read_frame_count == lower.read_frame_capacity {
+		grown := lower_stack_grow(lower, lower.read_frames, lower.read_frame_count, &lower.read_frame_capacity, size_of(Read_Frame), align_of(Read_Frame))
+		if grown == nil do return false
+		lower.read_frames = ([^]Read_Frame)(grown)
+	}
+	lower.read_frames[lower.read_frame_count] = frame
+	lower.read_frame_count += 1
+	return true
 }
 
 lower_seal_block :: proc(lower: ^Lowerer, block: Block_Id) #no_bounds_check {
@@ -1086,11 +1244,14 @@ lower_prescan_visit :: proc(lower: ^Lowerer, node: u32, in_addr_of: bool, in_lhs
 			lower_prescan_visit(lower, cur, false, false)
 			cur = f.ast.nodes[cur].next
 		}
-	case .Stmt_If:
+	case .Stmt_If, .If_Clause:
 		lower_prescan_visit(lower, n.d, false, false)
 		lower_prescan_visit(lower, n.a, false, false)
 		lower_prescan_visit(lower, n.b, false, false)
-		lower_prescan_visit(lower, n.c, false, false)
+		// The `else if` clauses and the last `else`, a list.
+		if n.kind == .Stmt_If {
+			for rest := n.c; rest != parser.NO_NODE; rest = f.ast.nodes[rest].next do lower_prescan_visit(lower, rest, false, false)
+		}
 	case .Stmt_For:
 		lower_prescan_visit(lower, n.a, false, false)
 		lower_prescan_visit(lower, n.b, false, false)
@@ -1475,7 +1636,10 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 	if !lok1 || !lok2 || !lok3 || !lok4 || !lok5 do return lower_refuse()
 	def_cache := ([^]u32)(raw_data(raw_def_cache))
 	lflags := raw_data(raw_lflags)
+	stack_marker: u8 = ---
+	stack_top := uintptr(&stack_marker)
 	lower := Lowerer{
+		read_floor       = stack_top - LOWER_READ_STACK_BYTES if stack_top > LOWER_READ_STACK_BYTES else 1,
 		arena            = arena,
 		program          = program,
 		file_index       = sym.file_index,
