@@ -55,7 +55,7 @@ Measured on 2026-12-09 over `tests/` and `tests/language/`: 1,292 `// run:` line
 
 ### Error annotations
 
-`std:testing/annotations` reads the comments of a test file and the output of a check, and compares them; `formula test` runs it and prints the result (`src/driver/test_code.fm`). A test of the module gives it outputs that the compiler does not give yet, such as notes (`tests/testing_annotations.fm`).
+`std:testing/annotations` reads the comments of a test file and the output of a check, and compares them; `formula test` runs it and reports the result (`src/commands/test_code.fm`). The runner runs a test executable with its standard output and its standard error in one file, reads its line `PASS p FAIL f TOTAL t` for the count of its checks and its `known fault:` lines for the reasons, and shows the rest under the failure of the file ([../features/command_line.md](../features/command_line.md), "Steps 3 and 4 as built"). A test of the module gives it outputs that the compiler does not give yet, such as notes (`tests/testing_annotations.fm`).
 
 ```
 	count := totl_count(values) // expected-error: this name is not declared
@@ -79,7 +79,7 @@ M :: map[int]int // expected-error: formula has no map type, missing: why // exp
   - a plain annotation: an error that must exist, and exists today;
   - `, fault: why`: an error that exists today and must go (a second error, a wrong message, a wrong place);
   - `, missing: why`: an error that must exist and is missing today: the error that the fault should give.
-- **The verdict of a file with marks.** Its errors must be the plain and the `fault` annotations, one to one, with their places, columns, spans and notes: the runner prints `known fault:` and the reasons, and counts the file as passed. When its errors are the plain and the `missing` annotations, the fault is fixed: the runner fails and says to remove the marks and the line of `ROADMAP.md`. Any other output fails the file as a regression, with its difference from the output of today. A file with a mark is a known fault.
+- **The verdict of a file with marks.** Its errors must be the plain and the `fault` annotations, one to one, with their places, columns, spans and notes: the runner reports the file as a known fault with the reasons, and counts it as passed. When its errors are the plain and the `missing` annotations, the fault is fixed: the runner fails and says to remove the marks and the line of `ROADMAP.md`. Any other output fails the file as a regression, with its difference from the output of today. A file with a mark is a known fault.
 - **The fixed output is tried first.** A note that no annotation names is free, so a `fault` annotation of an error whose fix only adds a note matches the fixed error too; the `missing` annotation names the note, so the fixed output is the one that matches it (`tests/error_help.fm`).
 - **To read the fixed form of a file, remove the `fault` annotations and the `, missing:` marks**: what stays is the output that the compiler must give. A missing error in another file (`tests/data/waiting_root.fm`) counts once an error names that file, as each annotation of another file does.
 
