@@ -1,8 +1,9 @@
 #module pe
 
 // The writer of PE32+ x86-64 binaries: UEFI applications (`file`, `write`) and
-// native Windows executables (`file_windows`, `write_windows`). A build program
-// runs this module; the compiler writes no file format.
+// native Windows executables (windows_executable.fm): `windows_file` writes
+// each one, for `formula build --target windows` and for a build program
+// (`file_windows`, `write_windows`).
 //
 // The file places the headers in the first `HEADERS_SIZE` bytes, then one
 // `Section` for each part of the image (`.text`, `.rdata`, `.data`), `.bound`
@@ -85,6 +86,9 @@ SUBSYSTEM_WINDOWS_CUI :: 3
 // PE32+ subsystem identifier for UEFI applications.
 SUBSYSTEM_EFI_APPLICATION :: 10
 
+// The stack that an EFI application reserves; the firmware gives the stack and reads no field of it.
+EFI_STACK_RESERVE :: 0x100000
+
 // The subsystem version of a Windows executable: 6.0, as MSVC writes for x64. The header holds only major.minor, the
 // same 10.0 for Windows 10 and 11, so 10.0 would refuse only Windows 8.1 and older
 // (src/md/features/windows_availability.md).
@@ -113,12 +117,6 @@ Binding :: struct {
 	code: []u8,   // position-independent x86-64 machine code bytes
 }
 
-// One Windows DLL and its imported procedure names for `.idata`.
-Import_Library :: struct {
-	library_name: string,   // DLL file name, for example "kernel32.dll"
-	procedures:   []string, // exported symbol names to import and patch in `.text`
-}
-
 // One emitted PE32+ section entry in memory and in the output file.
 Section :: struct {
 	name:      string, // 8-byte ASCII section name (e.g. .text)
@@ -127,40 +125,6 @@ Section :: struct {
 	file_at:   int,    // byte offset in the output file
 	file_size: int,    // file-aligned byte size on disk
 	flags:     int,    // PE section characteristic flags
-}
-
-// Position-independent Windows x86-64 entry stub (32 bytes): aligns rsp on 16
-// bytes with 32 bytes of Win64 shadow space, loads the default context into r15,
-// calls the Formula entry procedure, passes its exit code in ecx to ExitProcess
-// through the IAT, and traps if ExitProcess ever returns.
-WINDOWS_STUB_CODE :: [?]u8{
-	0x31, 0xED,                   // 00 xor ebp, ebp
-	0x48, 0x83, 0xE4, 0xF0,       // 02 and rsp, -16
-	0x48, 0x83, 0xEC, 0x20,       // 06 sub rsp, 32
-	0x4C, 0x8D, 0x3D, 0, 0, 0, 0, // 0a lea r15, [rip + default context]
-	0xE8, 0, 0, 0, 0,             // 11 call entry
-	0x89, 0xC1,                   // 16 mov ecx, eax
-	0xFF, 0x15, 0, 0, 0, 0,       // 18 call qword ptr [rip + ExitProcess IAT]
-	0x0F, 0x0B,                   // 1e ud2
-}
-// Byte offset of the default-context RIP-relative displacement in the Windows entry stub.
-WINDOWS_STUB_CONTEXT :: 0x0D
-// Byte offset of the entry-procedure call displacement in the Windows entry stub.
-WINDOWS_STUB_ENTRY :: 0x12
-// Byte offset of the ExitProcess IAT call displacement in the Windows entry stub.
-WINDOWS_STUB_EXIT :: 0x1A
-
-// Internal resolved DLL import entry during Windows PE32+ emission.
-Resolved_Import :: struct {
-	procedure_name: string,
-	iat_rva:        int,
-}
-
-// Internal resolved DLL library entry during Windows PE32+ emission.
-Resolved_Library :: struct {
-	library_name: string,
-	first_import: int,
-	import_count: int,
 }
 
 // Writes a 16-bit little-endian integer into `bytes` at byte offset `at`.
@@ -199,19 +163,6 @@ get_u64 :: proc "contextless" (bytes: []u8, at: int) -> int {
 // Rounds `value` upward to the next multiple of power-of-two `align`.
 align_up :: proc "contextless" (value: int, align: int) -> int {
 	return (value + align - 1) &~ (align - 1)
-}
-
-// Compares two ASCII strings for equality ignoring letter case.
-ascii_equal_fold :: proc "contextless" (left: string, right: string) -> bool {
-	if len(left) != len(right) do return false
-	for index in 0 ..< len(left) {
-		a := left[index]
-		b := right[index]
-		if a >= 'A' && a <= 'Z' do a += 32
-		if b >= 'A' && b <= 'Z' do b += 32
-		if a != b do return false
-	}
-	return true
 }
 
 // Compares two strings for exact byte equality.
@@ -428,18 +379,10 @@ file :: proc(workspace: compiler.Workspace, entry: string, bindings: []Binding) 
 			bound_at += len(binding.code)
 		}
 		if relocations > 0 do relocations_write(result[sections_file_at(sections[:count], relocations_place):], places)
-		headers_write_full(result, sections[:count], IMAGE_PLACE + main, SUBSYSTEM_EFI_APPLICATION, 0, 0, 0, 0, 0, 0, 0, 0, relocations_place, relocations)
+		headers_write_full(result, sections[:count], IMAGE_PLACE + main, SUBSYSTEM_EFI_APPLICATION, 0, 0, 0, 0, 0, 0, 0, 0, relocations_place, relocations, EFI_STACK_RESERVE)
 	}
 	if !ok do result = nil
 	return result
-}
-
-// Reports whether `name` is handled by a custom machine-code `Binding`.
-binding_contains :: proc "contextless" (bindings: []Binding, name: string) -> bool {
-	for binding in bindings {
-		if strings_equal(binding.name, name) do return true
-	}
-	return false
 }
 
 // Reports whether `name` matches any referenced foreign procedure in `workspace`.
@@ -450,321 +393,17 @@ foreign_referenced :: proc(workspace: compiler.Workspace, foreign_total: int, na
 	return false
 }
 
-// Builds a standalone Windows x86-64 PE32+ executable for `workspace` with
-// `subsystem` (`SUBSYSTEM_WINDOWS_CUI` or `SUBSYSTEM_WINDOWS_GUI`), `.idata`
-// DLL imports from `imports`, optional `bindings`, and a startup stub that
-// initializes the Formula context in r15, calls `entry`, and exits via
-// ExitProcess. When a single `Import_Library` has empty `procedures`, all
-// referenced non-bound foreign procedures in `workspace` are imported
-// automatically; when `procedures` is non-empty, only symbols referenced by
-// `workspace` are emitted into `.idata`. The section `.rsrc` holds the
-// resources of `identity`; its zero value writes no section. Returns empty if
-// `resources_layout` refuses `identity`.
-file_windows :: proc(workspace: compiler.Workspace, entry: string, subsystem: int, imports: []Import_Library, bindings: []Binding, identity: Program_Identity = {}) -> []u8 {
-	result: []u8
-	main := compiler.procedure_place(workspace, entry)
-	image := compiler.output_image(workspace)
-	rebases := compiler.output_rebases(workspace)
-	rodata := compiler.output_rodata_start(workspace)
-	data := compiler.output_data_start(workspace)
-	context_place := compiler.output_context_place(workspace)
-	ok := (subsystem == SUBSYSTEM_WINDOWS_CUI || subsystem == SUBSYSTEM_WINDOWS_GUI) &&
-	      main >= 0 && context_place >= 0 && rodata >= 0 && data >= rodata && len(image) >= data &&
-	      rodata % SECTION_ALIGN == 0 && data % SECTION_ALIGN == 0 && len(image) % SECTION_ALIGN == 0
-	resources, identity_error := resources_layout(identity)
-	if identity_error.problem != .None do ok = false
-	resources_size := resources.tree_size + resources.data_size
-
-	// The rebases as addresses from the base, in order.
-	places_bytes := compiler.bytes_new(8 * len(rebases))
-	places := ([^]int)(raw_data(places_bytes))[:len(rebases)]
-	for rebase, index in rebases {
-		if int(rebase) < 0 || int(rebase) + 8 > len(image) do ok = false
-		places[index] = IMAGE_PLACE + int(rebase)
-		if index > 0 && places[index] <= places[index - 1] do ok = false
-	}
-
-	// Resolve active referenced DLL imports present in `workspace`, ensuring
-	// kernel32.dll ExitProcess is always present for the Windows entry stub.
-	foreign_total := compiler.foreign_count(workspace)
-	library_capacity := len(imports) + 1
-	import_capacity := foreign_total + 1
-	for library in imports do import_capacity += len(library.procedures)
-	libraries_bytes := compiler.bytes_new(library_capacity * size_of(Resolved_Library))
-	imports_bytes := compiler.bytes_new(import_capacity * size_of(Resolved_Import))
-	resolved_libraries := ([^]Resolved_Library)(raw_data(libraries_bytes))[:library_capacity]
-	resolved_imports := ([^]Resolved_Import)(raw_data(imports_bytes))[:import_capacity]
-	library_count := 0
-	import_count := 0
-	exit_process_index := -1
-
-	for library in imports {
-		if len(library.library_name) == 0 do ok = false
-		is_kernel32 := ascii_equal_fold(library.library_name, "kernel32.dll")
-		first := import_count
-		if len(library.procedures) == 0 && len(imports) == 1 {
-			for foreign_index in 0 ..< foreign_total {
-				procedure_name := compiler.foreign_name(workspace, foreign_index)
-				if len(procedure_name) == 0 || binding_contains(bindings, procedure_name) do continue
-				duplicate := false
-				for existing in 0 ..< import_count {
-					if strings_equal(resolved_imports[existing].procedure_name, procedure_name) do duplicate = true
-				}
-				if duplicate do continue
-				if is_kernel32 && strings_equal(procedure_name, "ExitProcess") {
-					exit_process_index = import_count
-				}
-				resolved_imports[import_count] = Resolved_Import{
-					procedure_name = procedure_name,
-				}
-				import_count += 1
-			}
-		} else {
-			for procedure_name in library.procedures {
-				if len(procedure_name) == 0 || !foreign_referenced(workspace, foreign_total, procedure_name) do continue
-				duplicate := false
-				for existing in 0 ..< import_count {
-					if strings_equal(resolved_imports[existing].procedure_name, procedure_name) do duplicate = true
-				}
-				if duplicate do continue
-				if is_kernel32 && strings_equal(procedure_name, "ExitProcess") {
-					exit_process_index = import_count
-				}
-				resolved_imports[import_count] = Resolved_Import{
-					procedure_name = procedure_name,
-				}
-				import_count += 1
-			}
-		}
-		if is_kernel32 && exit_process_index < 0 {
-			exit_process_index = import_count
-			resolved_imports[import_count] = Resolved_Import{
-				procedure_name = "ExitProcess",
-			}
-			import_count += 1
-		}
-		if import_count > first {
-			resolved_libraries[library_count] = Resolved_Library{
-				library_name = library.library_name,
-				first_import = first,
-				import_count = import_count - first,
-			}
-			library_count += 1
-		}
-	}
-	if exit_process_index < 0 {
-		exit_process_index = import_count
-		resolved_imports[import_count] = Resolved_Import{
-			procedure_name = "ExitProcess",
-		}
-		resolved_libraries[library_count] = Resolved_Library{
-			library_name = "kernel32.dll",
-			first_import = import_count,
-			import_count = 1,
-		}
-		import_count += 1
-		library_count += 1
-	}
-
-	// Layout `.bound`: 32-byte Windows entry stub at offset 0, followed by any
-	// custom `bindings` aligned to 16 bytes.
-	stub_size := len(WINDOWS_STUB_CODE)
-	bound_size := stub_size
-	for binding in bindings {
-		if len(binding.code) == 0 do ok = false
-		bound_size = align_up(bound_size, 16) + len(binding.code)
-	}
-	bound_place := IMAGE_PLACE + align_up(len(image), SECTION_ALIGN)
-
-	// Layout `.idata`: IAT, IDT, ILT, DLL names, and 2-byte aligned Hint/Names.
-	idata_place := bound_place + align_up(bound_size, SECTION_ALIGN)
-	iat_size := (import_count + library_count) * 8
-	idt_offset := iat_size
-	idt_size := (library_count + 1) * 20
-	ilt_offset := align_up(idt_offset + idt_size, 8)
-	ilt_size := iat_size
-	names_offset := ilt_offset + ilt_size
-	cursor := names_offset
-	for library_index in 0 ..< library_count {
-		cursor = align_up(cursor + len(resolved_libraries[library_index].library_name) + 1, 2)
-	}
-	hints_offset := cursor
-	for import_index in 0 ..< import_count {
-		cursor = align_up(cursor + 2 + len(resolved_imports[import_index].procedure_name) + 1, 2)
-	}
-	idata_size := cursor
-
-	// Layout `.rsrc`: the tree, then the data; nothing for an identity of zero value.
-	resources_place := idata_place + align_up(idata_size, SECTION_ALIGN)
-	relocations_place := resources_place + align_up(resources_size, SECTION_ALIGN)
-	relocations := relocations_size(places)
-
-	data_virtual_size := len(image) - data
-	data_init_size := data_initialized_size(image, data, rebases)
-	data_flags := (DATA | READ | WRITE) if data_init_size > 0 else (UNINITIALIZED_DATA | READ | WRITE)
-
-	sections: [SECTION_MOST]Section
-	count := 0
-	count = section_add(sections[:], count, ".text", IMAGE_PLACE, rodata, CODE | RUN | READ)
-	count = section_add(sections[:], count, ".rdata", IMAGE_PLACE + rodata, data - rodata, DATA | READ)
-	count = section_add(sections[:], count, ".data", IMAGE_PLACE + data, data_virtual_size, data_flags)
-	count = section_add(sections[:], count, ".bound", bound_place, bound_size, CODE | RUN | READ)
-	count = section_add(sections[:], count, ".idata", idata_place, idata_size, DATA | READ | WRITE)
-	count = section_add(sections[:], count, ".rsrc", resources_place, resources_size, DATA | READ)
-	count = section_add(sections[:], count, ".reloc", relocations_place, relocations, DATA | DISCARDABLE | READ)
-	file_size := HEADERS_SIZE
-	for index in 0 ..< count {
-		raw_size := sections[index].size
-		if sections[index].place == IMAGE_PLACE + data && data_virtual_size > 0 {
-			raw_size = data_init_size
-		}
-		if raw_size > 0 {
-			sections[index].file_at = file_size
-			sections[index].file_size = align_up(raw_size, FILE_ALIGN)
-			file_size += sections[index].file_size
-		} else {
-			sections[index].file_at = 0
-			sections[index].file_size = 0
-		}
-	}
-
-	if ok {
-		result = compiler.bytes_new(file_size)
-		for index in 0 ..< count {
-			section := sections[index]
-			if section.place < bound_place && section.file_size > 0 {
-				start := section.place - IMAGE_PLACE
-				copy_size := section.size
-				if section.place == IMAGE_PLACE + data && data_init_size < copy_size {
-					copy_size = data_init_size
-				}
-				copy(result[section.file_at:section.file_at + copy_size], image[start:start + copy_size])
-			}
-		}
-		for place in places {
-			at := sections_rebase_file_at(sections[:count], place)
-			if at < 0 {
-				ok = false
-				break
-			}
-			put_u64(result, at, get_u64(result, at) + IMAGE_BASE + IMAGE_PLACE)
-		}
-
-		// Emit `.idata`: IAT, IDT, ILT, DLL name strings, and Hint/Name entries.
-		idata_file_at := sections_file_at(sections[:count], idata_place)
-		iat_cursor := 0
-		ilt_cursor := ilt_offset
-		name_cursor := names_offset
-		hint_cursor := hints_offset
-		for library_index in 0 ..< library_count {
-			library := resolved_libraries[library_index]
-			library_iat_rva := idata_place + iat_cursor
-			library_ilt_rva := idata_place + ilt_cursor
-			library_name_rva := idata_place + name_cursor
-			name_cursor = put_cstring_aligned(result, idata_file_at + name_cursor, library.library_name) - idata_file_at
-
-			descriptor_at := idata_file_at + idt_offset + library_index * 20
-			put_u32(result, descriptor_at + 0, library_ilt_rva)
-			put_u32(result, descriptor_at + 4, 0)
-			put_u32(result, descriptor_at + 8, 0)
-			put_u32(result, descriptor_at + 12, library_name_rva)
-			put_u32(result, descriptor_at + 16, library_iat_rva)
-
-			for import_index in library.first_import ..< library.first_import + library.import_count {
-				hint_rva := idata_place + hint_cursor
-				put_u16(result, idata_file_at + hint_cursor, 0)
-				next_hint := put_cstring_aligned(result, idata_file_at + hint_cursor + 2, resolved_imports[import_index].procedure_name)
-				hint_cursor = next_hint - idata_file_at
-
-				put_u64(result, idata_file_at + iat_cursor, hint_rva)
-				put_u64(result, idata_file_at + ilt_cursor, hint_rva)
-				resolved_imports[import_index].iat_rva = idata_place + iat_cursor
-				iat_cursor += 8
-				ilt_cursor += 8
-			}
-			// Null terminator for this DLL's IAT and ILT.
-			put_u64(result, idata_file_at + iat_cursor, 0)
-			put_u64(result, idata_file_at + ilt_cursor, 0)
-			iat_cursor += 8
-			ilt_cursor += 8
-		}
-
-		// Patch each referenced foreign declaration in `.text` that matches an
-		// imported DLL procedure with `jmp qword ptr [rip + iat_rva]`.
-		for foreign_index in 0 ..< foreign_total {
-			foreign_name := compiler.foreign_name(workspace, foreign_index)
-			matched := -1
-			for import_index in 0 ..< import_count {
-				if strings_equal(resolved_imports[import_index].procedure_name, foreign_name) {
-					matched = import_index
-					break
-				}
-			}
-			if matched < 0 do continue
-			declaration := compiler.foreign_place(workspace, foreign_index)
-			if declaration < 0 || declaration + 6 > rodata {
-				ok = false
-				break
-			}
-			jump_at := HEADERS_SIZE + declaration
-			result[jump_at + 0] = 0xFF
-			result[jump_at + 1] = 0x25
-			put_u32(result, jump_at + 2, resolved_imports[matched].iat_rva - (IMAGE_PLACE + declaration + 6))
-		}
-
-		// Emit the 32-byte Windows entry stub at the start of `.bound`, followed
-		// by any custom bindings.
-		bound_file_at := sections_file_at(sections[:count], bound_place)
-		stub := WINDOWS_STUB_CODE
-		for index in 0 ..< len(stub) do result[bound_file_at + index] = stub[index]
-		exit_iat_rva := resolved_imports[exit_process_index].iat_rva
-		put_u32(result, bound_file_at + WINDOWS_STUB_CONTEXT, (IMAGE_PLACE + context_place) - (bound_place + WINDOWS_STUB_CONTEXT + 4))
-		put_u32(result, bound_file_at + WINDOWS_STUB_ENTRY, (IMAGE_PLACE + main) - (bound_place + WINDOWS_STUB_ENTRY + 4))
-		put_u32(result, bound_file_at + WINDOWS_STUB_EXIT, exit_iat_rva - (bound_place + WINDOWS_STUB_EXIT + 4))
-
-		bound_at := stub_size
-		for binding in bindings {
-			bound_at = align_up(bound_at, 16)
-			declaration := compiler.procedure_place(workspace, binding.name)
-			if bound_file_at == 0 || declaration < 0 || declaration + 5 > rodata {
-				ok = false
-				break
-			}
-			copy(result[bound_file_at + bound_at:bound_file_at + bound_at + len(binding.code)], binding.code)
-			jump_at := HEADERS_SIZE + declaration
-			result[jump_at] = 0xE9
-			put_u32(result, jump_at + 1, (bound_place + bound_at) - (IMAGE_PLACE + declaration + 5))
-			bound_at += len(binding.code)
-		}
-
-		if resources_size > 0 {
-			resources_at := sections_file_at(sections[:count], resources_place)
-			tree := result[resources_at:resources_at + resources.tree_size]
-			resource_data := result[resources_at + resources.tree_size:resources_at + resources_size]
-			resources_write(tree, resource_data, identity, resources, resources_place + resources.tree_size)
-		}
-		if relocations > 0 do relocations_write(result[sections_file_at(sections[:count], relocations_place):], places)
-		// The operating system version is the oldest Windows of the program (`target.OS_MINIMUM`, which the workspace
-		// inherits); a build program for another system, as a test of the layout, writes the floor.
-		minimum := u64(target.OS_MINIMUM)
-		if minimum == 0 do minimum = windows.WINDOWS_FLOOR
-		headers_write_full(result, sections[:count], bound_place, subsystem, minimum, SUBSYSTEM_VERSION_WINDOWS, idata_place + idt_offset, idt_size, idata_place, iat_size, resources_place, resources_size, relocations_place, relocations)
-	}
-	if !ok do result = nil
-	return result
-}
-
 // Writes the DOS, COFF, PE32+ optional header, and section table into `bytes`
 // for an EFI application.
 headers_write :: proc "contextless" (bytes: []u8, sections: []Section, entry: int, relocations_place: int, relocations: int) {
-	headers_write_full(bytes, sections, entry, SUBSYSTEM_EFI_APPLICATION, 0, 0, 0, 0, 0, 0, 0, 0, relocations_place, relocations)
+	headers_write_full(bytes, sections, entry, SUBSYSTEM_EFI_APPLICATION, 0, 0, 0, 0, 0, 0, 0, 0, relocations_place, relocations, EFI_STACK_RESERVE)
 }
 
 // Writes the DOS, COFF, PE32+ optional header (including subsystem, OS/subsystem
 // version, import directory, resource directory, IAT directory, and base
 // relocations), and section table into `bytes`. `operating_system` is a
 // version as `target.Os_Version` encodes it, of which the header keeps the
-// major and the minor.
+// major and the minor. `stack_reserve` is the stack of the main thread.
 headers_write_full :: proc "contextless" (
 	bytes:             []u8,
 	sections:          []Section,
@@ -780,6 +419,7 @@ headers_write_full :: proc "contextless" (
 	resources_size:    int,
 	relocations_place: int,
 	relocations:       int,
+	stack_reserve:     int,
 ) {
 	// The DOS header: MZ, and the place of the PE signature.
 	bytes[0] = u8('M')
@@ -827,7 +467,7 @@ headers_write_full :: proc "contextless" (
 	put_u32(bytes, optional + 60, HEADERS_SIZE)
 	put_u16(bytes, optional + 68, subsystem)
 	put_u16(bytes, optional + 70, 0x0160) // a high-entropy, dynamic base; NX compatible
-	put_u64(bytes, optional + 72, 0x100000)
+	put_u64(bytes, optional + 72, stack_reserve)
 	put_u64(bytes, optional + 80, 0x1000)
 	put_u64(bytes, optional + 88, 0x100000)
 	put_u64(bytes, optional + 96, 0x1000)
@@ -866,13 +506,5 @@ headers_write_full :: proc "contextless" (
 // Builds the PE32+ EFI image via `file` and emits it to output `name` through `compiler.output_write`.
 write :: proc(workspace: compiler.Workspace, entry: string, bindings: []Binding, name: string) -> bool {
 	bytes := file(workspace, entry, bindings)
-	return len(bytes) > 0 && compiler.output_write(name, bytes, false)
-}
-
-// Builds a standalone Windows x86-64 executable with the resources of
-// `identity` via `file_windows` and writes it to output `name` through
-// `compiler.output_write`.
-write_windows :: proc(workspace: compiler.Workspace, entry: string, subsystem: int, imports: []Import_Library, bindings: []Binding, name: string, identity: Program_Identity = {}) -> bool {
-	bytes := file_windows(workspace, entry, subsystem, imports, bindings, identity)
 	return len(bytes) > 0 && compiler.output_write(name, bytes, false)
 }

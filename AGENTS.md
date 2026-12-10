@@ -32,7 +32,7 @@ Then run `./build/formulatool <command>`. `./build/formulatool --help` lists the
 - `record-demo [--check]`: opt-in, in the dev shell `nix develop .#recording`: records `site/demo.cast`, the session of the home page, from the real compiler in one tmux pane (asciinema, nvim), builds the site and compares its player with the emulator of asciinema; `--check` compares only. `test` does not run it.
 - `efi-run`: opt-in, in the dev shell `nix develop .#efi`: runs `examples/efi_hello` and the boot program of modus (`examples/modus_boot`) in QEMU with OVMF firmware, with no window. `test` does not run it.
 
-The tests whose result depends on the scheduler of the machine are opt-in, in `tests/stress/`: run them with `./build/selfhost/stage3_release test tests/stress`.
+The tests whose result depends on the scheduler of the machine are opt-in, in `tests/stress/`: run them with `./build/selfhost/stage3_release test tests/stress`. The tests that drive a real window are opt-in, in `tests/windows_gui/`: the Windows job of CI runs them with `stage3_release.exe test tests\windows_gui`; under Wine they need a display, as `xvfb-run`.
 
 ## Language of the work
 
