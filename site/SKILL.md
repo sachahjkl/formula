@@ -107,6 +107,7 @@ Imports bind directories or collections:
 - `alias :: #import "sub"` — explicit local alias.
 - `#import "base:intrinsics"` — built-in `base:` package.
 - `#import "std:binary/elf"` — built-in `library/` collection `std:`.
+- `#import "formula:checker"` — built-in `src/` collection `formula:`: the compiler as a library (`formula:checker`, `formula:ir`, `formula:backend`), with no promise of stability.
 - `#collection name "relative/path"` — declare a collection for the build.
 
 ### Declarations and Types
