@@ -1,0 +1,151 @@
+#module checker
+
+// The warnings of the checker (src/md/features/diagnostics.md, "Warnings"): one pass after the check of the bodies, on
+// the main thread, over the bodies of the procedures in the order of their symbols. It reads the AST that the check
+// annotated and keeps nothing for a body with no warning.
+
+#import "std:strings"
+#import "std:lang/parser"
+
+// Gives the warnings of the code of the user, after the check of the bodies.
+check_warnings :: proc(p: ^Program) {
+	if p.parallel_mode || p.in_codegen do return
+	for sid := u32(1); sid < p.symbol_count; sid += 1 {
+		sym := &p.symbols[sid]
+		if sym.kind != .Proc || !sym.checked || sym.is_polymorphic || sym.is_expand || sym.is_foreign || sym.is_asm || sym.alias_target != 0 do continue
+		if !symbol_gets_warnings(p, sym) do continue
+		f := &p.files[sym.file_index]
+		body := f.ast.nodes[sym.decl_node].c
+		if body == parser.NO_NODE do continue
+		warn_statement(p, sym.file_index, body)
+	}
+}
+
+// True when the body of `sym` gets warnings: code of the user, written by its author.
+@(private = "file")
+symbol_gets_warnings :: proc(p: ^Program, sym: ^Symbol_Info) -> bool {
+	// An instance of a polymorphic procedure carries its arguments in its name (`swap$int`, `name$bake3`), which no name
+	// of the source holds: an `#if` on a type parameter can make code dead in one instance and live in another.
+	if strings.index_byte(sym.name, '$') >= 0 do return false
+	if int(sym.file_index) >= int(p.file_count) do return false
+	f := &p.files[sym.file_index]
+	// A file that `#insert`, `#for` or an instance wrote has another file as its origin: its author is a program, which
+	// the user cannot fix by hand.
+	if f.origin_file != sym.file_index do return false
+	if int(f.module_index) >= int(p.module_count) do return false
+	collection := p.modules[f.module_index].collection
+	return collection != "base" && collection != "std" && collection != "formula"
+}
+
+// Walks the statements of `node` and gives the warnings of each list of statements in it. The nesting of statements has
+// a limit (`STATEMENT_NEST_LIMIT`), so the recursion stays shallow; an expression holds no statement that this pass
+// reads, as a procedure literal is a symbol of its own.
+@(private = "file")
+warn_statement :: proc(p: ^Program, file_index: File_Id, node: u32) {
+	if node == parser.NO_NODE do return
+	f := &p.files[file_index]
+	n := &f.ast.nodes[node]
+	#partial switch n.kind {
+	case .Stmt_Block:
+		warn_list(p, file_index, n.a)
+	case .Stmt_If:
+		warn_statement(p, file_index, n.b)
+		// The `else if` clauses, then the statement of the last `else`.
+		for clause := n.c; clause != parser.NO_NODE; clause = f.ast.nodes[clause].next {
+			cn := &f.ast.nodes[clause]
+			if cn.kind == .If_Clause {
+				warn_statement(p, file_index, cn.b)
+			} else {
+				warn_statement(p, file_index, clause)
+			}
+		}
+	case .Stmt_When:
+		// The checker checks the branch that the condition takes, and marks it: 1 for the first, 2 for the second.
+		switch f.node_symbols[node] {
+		case 1: warn_statement(p, file_index, n.b)
+		case 2: warn_statement(p, file_index, n.c)
+		}
+	case .Stmt_For:
+		warn_statement(p, file_index, n.d)
+	case .Stmt_For_Range, .Stmt_For_In, .Stmt_For_Zip:
+		warn_statement(p, file_index, n.c)
+	case .Stmt_Switch:
+		for case_node := n.b; case_node != parser.NO_NODE; case_node = f.ast.nodes[case_node].next {
+			warn_list(p, file_index, f.ast.nodes[case_node].b)
+		}
+	case .Stmt_Defer, .Stmt_Labeled:
+		warn_statement(p, file_index, n.a)
+	case .Stmt_Push_Context:
+		warn_statement(p, file_index, n.b)
+	}
+}
+
+// Gives the warnings of the list of statements that starts at `first`: the code after a statement that ends the list,
+// once for the list, then the warnings of each statement that runs before it.
+@(private = "file")
+warn_list :: proc(p: ^Program, file_index: File_Id, first: u32) {
+	f := &p.files[file_index]
+	ending := ""
+	for stmt := first; stmt != parser.NO_NODE; stmt = f.ast.nodes[stmt].next {
+		n := &f.ast.nodes[stmt]
+		if len(ending) > 0 {
+			if !statement_runs(n.kind) do continue
+			program_warning(p, file_index, statement_first_token(p, file_index, stmt), ending)
+			// The code after it never runs, nor its nested code: one warning for one fault.
+			return
+		}
+		#partial switch n.kind {
+		case .Stmt_Return:   ending = "the code after `return` never runs"
+		case .Stmt_Break:    ending = "the code after `break` never runs"
+		case .Stmt_Continue: ending = "the code after `continue` never runs"
+		case .Stmt_Expr:     ending = call_ending(p, file_index, n.a)
+		case .Stmt_Block, .Stmt_If, .Stmt_When, .Stmt_For, .Stmt_For_Range, .Stmt_For_In, .Stmt_For_Zip, .Stmt_Switch, .Stmt_Defer, .Stmt_Labeled, .Stmt_Push_Context:
+			warn_statement(p, file_index, stmt)
+		}
+	}
+}
+
+// The message of a call that ends its list of statements, as the source writes it, or "" for a call after which the
+// code runs.
+@(private = "file")
+call_ending :: proc(p: ^Program, file_index: File_Id, node: u32) -> string {
+	if node == parser.NO_NODE do return ""
+	f := &p.files[file_index]
+	call := &f.ast.nodes[node]
+	if call.kind != .Expr_Call do return ""
+	builtin := f.node_symbols[node]
+	if builtin != BUILTIN_SYMBOL_BASE + BUILTIN_TRAP && builtin != BUILTIN_SYMBOL_BASE + BUILTIN_PANIC do return ""
+	// `trap`, `unreachable` and `panic_contextless` are one builtin: the name tells them apart.
+	switch node_tok_text(p, file_index, f.ast.nodes[call.a].token) {
+	case "trap":              return "the code after `trap()` never runs"
+	case "unreachable":       return "the code after `unreachable()` never runs"
+	case "panic":             return "the code after `panic()` never runs"
+	case "panic_contextless": return "the code after `panic_contextless()` never runs"
+	}
+	return ""
+}
+// True when a statement of the kind `kind` runs code: a declaration of a constant, a procedure or a type, `using`,
+// `#insert` and `#assert` run nothing.
+@(private = "file")
+statement_runs :: proc(kind: parser.Node_Kind) -> bool {
+	#partial switch kind {
+	case .Stmt_Const_Decl, .Decl_Const, .Decl_Proc, .Decl_Proc_Group, .Decl_Struct, .Decl_Enum, .Decl_Union, .Decl_Bit_Field, .Decl_Distinct, .Decl_Assert, .Decl_Foreign, .Decl_Foreign_Import, .Decl_Import, .Stmt_Using, .Stmt_Insert:
+		return false
+	}
+	return true
+}
+
+// The first token of a statement: an assignment and an expression start at their left part, a declaration of a
+// variable at its first name.
+@(private = "file")
+statement_first_token :: proc(p: ^Program, file_index: File_Id, node: u32) -> u32 {
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	#partial switch n.kind {
+	case .Stmt_Expr:
+		if n.a != parser.NO_NODE do return operand_first_token(p, file_index, n.a)
+	case .Stmt_Assign, .Stmt_Var_Decl:
+		if n.a != parser.NO_NODE do return operand_first_token(p, file_index, n.a)
+	}
+	return n.token
+}

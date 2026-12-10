@@ -61,7 +61,7 @@ vectors.fm:7:47: error: formula can't compile the division of `#simd[4]i32` valu
 - **One record, three readers.** `trace.Internal_Error` holds the facts (the procedure, the place and its line of source, the construct, or the operation, the type of its vectors, the machine and its choice, the line of the compiler, the command); `trace.internal_error_text` writes this text, the terminal draws the box of scene 10 of [recordings.md](recordings.md), and JSON writes the fields. `formula build`, `formula ir` and the IR patterns of `formula test` make the record with `codegen.refusal_record`, so each gives the same text; `formula ir` exits with 1, as a build does. The header of the case of `formula report` says the same problem.
 ## Warnings
 
-Status: **planned on 2026-12-09 (the owner asked for warnings), not implemented.** Scene 5 of [recordings.md](recordings.md) shows the first one. The steps are at the end of this section.
+Status: **planned on 2026-12-09 (the owner asked for warnings); steps 1 and 2 built on 2026-12-10, steps 3 and 4 planned.** Scene 5 of [recordings.md](recordings.md) shows the warning of step 4. The steps are at the end of this section.
 
 ### Purpose
 
@@ -74,16 +74,28 @@ Status: **planned on 2026-12-09 (the owner asked for warnings), not implemented.
 - **The checker gives them**, after it checks a body, so `formula check`, each build and the language provider show the same warnings. They come in the order of the source, for any count of threads, as the errors do.
 - **Each warning has a local fix that states the intent.** Remove the write, remove the variable, name it `_`, remove the import, remove the code. There is no switch that hides one kind of warning in a build: a switch hides the next true fault too.
 - **`--warnings error` makes each warning fail the command.** It is for CI. It changes the exit code only, never the code that the compiler writes.
-- **The code of the user gets warnings; `base:`, `std:` and `formula:` do not.** Their code holds no warning: `formulatool check` fails on one. So a user never sees a warning that they cannot fix.
+- **The code of the user gets warnings; `base:`, `std:` and `formula:` do not.** Their code holds no warning: the step `warnings` of `formulatool test` fails on one (decided on 2026-12-10: `formulatool check` runs no compiler, and the landing runs it before the compiler is built). It checks each folder of `library/` as a root, which gets warnings as any root does, with `src/driver`, `tools/formulatool`, the examples and the benchmarks, in 27 s. So a user never sees a warning that they cannot fix.
 - **Code that `#insert` writes, and each instance of a polymorphic procedure, get no warning in the first steps.** An `#if` on a type parameter can make a write dead in one instance and live in another, and the author of a generator cannot fix the code that it writes. A later step can report a warning that each instance has.
 - **A test names each warning that it expects**: `// expected-warning: text` on the line, as `// expected-error:`. A warning that no annotation names fails the test file.
 - **JSON and the language provider carry the severity**: `{"event":"diagnostic","severity":"warning",...}`, and the severity Warning of the protocol.
+
+### How the compiler gives them
+
+Decided on 2026-12-10, when steps 1 and 2 were built.
+
+- **One pass after the check of the bodies** (`check_warnings`, `src/checker/warnings.fm`), at the end of `check_program`. It runs on one thread, over the bodies of the procedures in the order of their symbols, and reads the AST that the check annotated. So the order of the warnings is the same for any count of threads, and a body that a worker checked and the main thread checked again gives one warning. Refused: a warning from the check of a body. A worker checks a copy of the program, and a body that leaves its wave is checked again on the main thread. So each warning would need a list of each worker, which the join keeps or drops.
+- **A warning is a diagnostic with the severity Warning** (`program_warning`). It counts no error: `program_failed` and the end of a command count the errors only.
+- **The code that gets no warning**: a module of the collections `base`, `std` and `formula`, a file that `#insert` or `#for` wrote, and an instance of a polymorphic procedure. A program that checks a folder of `library/` as its root gets the warnings of that folder, as any root does.
+- **A command that succeeds names its warnings** on its last line: `✓ Built build/net  5.7 MiB  in 0.32 s  ·  1 warning`, or in plain text `Built build/net (5.7 MiB) in 0.32 s, 1 warning`. JSON counts them in its result, as it counts the errors.
+- **With `--warnings error`, a warning fails `build` and `check`.** The build writes its output as before. The command ends with `✗ 1 warning in src/net  ·  failed by --warnings error`, or `1 warning in src/net: failed by --warnings error` in plain text, and its exit code is 1. Other commands take no such flag: `run` shows the warnings and runs the program, and a test names each warning that it expects.
+- **A build with a warning writes no entry in the cache of outputs**, so each build of it shows its warnings again. Refused: the warnings kept in the cache next to the output, a second record of the diagnostics to keep true.
+- **A test file with warnings and no error** compares its warnings with its `expected-warning` annotations, then runs its patterns and its tests: a program with a warning builds and runs. A file whose check fails compares its errors and its warnings with all its annotations and runs no test, as before.
 
 ### The warnings
 
 | Message | When | Not when | Note |
 |---|---|---|---|
-| the code after `return` never runs | A statement follows `return`, `break`, `continue`, `trap()`, `unreachable()` or `panic` in the same block | The branch of an `#if` that is false: the checker does not check it | none |
+| the code after `return` never runs | A statement that runs follows `return`, `break`, `continue`, `trap()`, `unreachable()`, `panic()` or `panic_contextless()` in the same block. The warning stands at the first such statement, once for each block, and names the statement before it as the source writes it. A declaration of a constant, a procedure or a type, `using` and `#insert` run nothing | The branch of an `#if` that is false: the checker does not check it | none |
 | the import `os` is never used | No name of the file reads the import | The imported module has an `@(init)` procedure, which runs because of the import | none |
 | the variable `count` is never read | A local is declared, and no expression reads it or takes its address | A parameter: a callback takes the parameters of its type. A name `_` | none |
 | the value written to `flags` is never read | A write to a local that no path reads before the next write or the end of the procedure | A local whose address is taken, a `@(static)` local, a declaration with no value or with the zero value | `note: the next write is at line N` |
@@ -96,8 +108,8 @@ Status: **planned on 2026-12-09 (the owner asked for warnings), not implemented.
 
 ### Steps
 
-1. The severity in the diagnostics (the record, the count line, JSON, the language provider), `--warnings error`, and `// expected-warning:` in the tests.
-2. "the code after `return` never runs" (and after `break`, `continue`, `trap()`, `unreachable()`, `panic`).
+1. **Done**: the severity in the diagnostics (the record, the count line, JSON, the language provider), `--warnings error`, and `// expected-warning:` in the tests.
+2. **Done**: "the code after `return` never runs" (and after `break`, `continue`, `trap()`, `unreachable()`, `panic()`, `panic_contextless()`). It found one in the repository, a second `return` in `ct_eval_stmt` (`src/checker/comptime.fm`), and none in the 186 modules of modus. Its pass costs 6.9 M instructions on `check src/driver` (+0.40 %), +0.14 % on a debug build and +0.03 % on a release build, and the bytes are the same.
 3. "the import `os` is never used" and "the variable `count` is never read".
 4. "the value written to `flags` is never read".
 
