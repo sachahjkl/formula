@@ -36,7 +36,7 @@
 | Reachability | `codegen/reachability.fm` | Output | No | The procedures, globals and constant arrays that the roots of the output reach |
 | Generate | `codegen/parallel.fm`, `src/ir`, `src/backend`, `backend/amd64/select.fm` | Procedure | Yes | Bytes, patches and deferred read-only data of each procedure |
 | Merge | `codegen/parallel.fm` | Program | No | One code buffer in symbol order, read-only data, patches |
-| Write | `codegen/executable.fm`, `elf_obj.fm`, `pe.fm`, `coff_obj.fm`, `modus.fm`, `workspace_img.fm`, `wasm_*.fm` | Output | No | The file |
+| Write | `codegen/outputs.fm`, `elf_obj.fm`, `pe.fm`, `coff_obj.fm`, `modus.fm`, `workspace_img.fm`, `wasm_*.fm`, and the writers of `std:binary` | Output | No | The file |
 
 - **The data between the stages**: `Ast` (`library/lang/parser/parser.fm`), `Program` (`src/checker/program.fm`), `Ir_Function` (`src/ir/ir.fm`), `Register_Allocation` (`src/backend/register_allocate.fm`) and `Codegen` with its `Byte_Buffer` of `std:arch/amd64` (`src/codegen/state.fm`). [one_ir.md](one_ir.md) gives the contract of each stage.
 - **Bodies on demand.** A program with no top-level `#run` checks only the bodies that its roots reach: the entry, the exports, the `#init` procedures and the tests (`check_pass4_demand_driven`). A breadth-first walk finds them, with a Bloom filter of the names of each module. Code generation emits the reachable procedures only.
