@@ -107,6 +107,19 @@ The boot program of modus is an EFI application: a PE32+ file that the firmware 
 - **Windows bindings (`std:sys/windows`).** `library/sys/windows` provides canonical Win32 `kernel32.dll` declarations and constants alongside Formula wrappers with full English names for console I/O, files, virtual memory, monotonic time, sleep, process identity, and exit.
 - **Verification.** `formula test` builds `examples/windows_system` with both clang and chibicc (asserting byte-for-byte identity across debug and release) and structurally validates the PE32+ headers, subsystem, version fields, Data Directories 1, 5, and 12, `.idata` descriptors, ILT/IAT Hint/Name tables, and base relocations.
 
+## A refusal names its reason
+
+A build never stops with no reason. Each refusal of the code generator and of a writer is an error that names its subject and its cause.
+
+- **A write of the file** gives the path and why the system refused (`codegen.output_file_write`, `checker.sys_write_file_failure`): ``cannot write `build/program`: a running program holds it``. The reasons are: its folder does not exist, it is a folder, the access is denied, a running program holds it, the disk is full, the file system is read-only, and the name is too long; another one gives its number. `compiler.output_write` of a build program gives the same error at its call, and still returns false. A refused name (`..`, an absolute path, an empty name) names itself.
+- **An allocation** that the arena refused names its size and what it holds (`codegen.codegen_allocated`): ``the arena of the code generator cannot give `1048576` bytes to the code``. A growth of a buffer of the main thread that failed (`failed`, `overflowed`), or a relocation of the data that was lost, gives the same error after the emission (`codegen_buffers_kept`, `Data_Reloc_List.lost`). Until 2026-12-10 nothing read these after the emission, so such a program was written with lost bytes.
+- **An import** that its DLL lacks names the procedure and the DLL that exports it (`windows_exports_check`).
+- **An error counted with no text** is a fault of formula: `build_failed` then says so with its phase, ``the phase `generate` failed with an error that has no text``. Until 2026-12-10 such a build ended with "generate stopped" alone.
+  - The cause on the Windows job of CI: the guesses of the lowering set `suppress_errors` on the one program that the workers share. Two workers that saved and restored it at once left it set, so the next error was counted with no text.
+  - A guess in the code generator now writes no field of the program (`checker.suppress_begin`), as the code generator keeps no error of a guess (`in_codegen`).
+  - `tests/stress/codegen_guesses.fm` builds 400 programs, 8 at once on 16 threads: master failed it in 2 runs of 4.
+- An error of the code generator is given on the main thread while no worker runs (`checker.codegen_error_message`).
+
 ## Refused forms
 
 - **A writer of the module format in the C of the compiler.** A second writer. A check that compares its bytes with the bytes of the writer of modus finds a drift, but the drift then exists. The writer of modus run by the build program cannot drift: it is the same source.
