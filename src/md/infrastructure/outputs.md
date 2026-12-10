@@ -52,7 +52,7 @@ The tests of the backend run its code with no file. The test harness of the comp
 
 ## The first module
 
-`examples/first_module` is the first module of modus that formula writes. Its build program compiles `program.fm`, whose procedure `entry` returns 42, then:
+`examples/first_module` is the first module of modus that formula writes. Its build program compiles the module `src`, whose procedure `entry` returns 42, then:
 
 1. **`library/binary/module_image` makes the parts and calls the writer of modus.** The parts are three segments from the image (code with Execute; constant data with Write and Read_Only_After_Load, which the writer removes when no rebase is there; data with Write), the rebases of the image, and one export `entry` (`module_file_writer.ENTRY_EXPORT_NAME`) with the result `Integer`, a signed integer of 64 bits in a register. A part of the image with no byte gives no segment. The file is `answer.module`.
 2. **The build program checks the file** with `module.validate`.
