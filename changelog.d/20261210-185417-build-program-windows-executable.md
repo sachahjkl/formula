@@ -1,0 +1,3 @@
+type: Changed
+
+**A build program writes the Windows executable of `formula build`**: `pe.file_windows` and `pe.write_windows` write through the writer of `formula build --target windows`, so the same program gives the same bytes. The executable of a build program now resolves its weak imports, which `windows.available` tests, stops with a message on a Windows older than its minimum (in a message box for `pe.SUBSYSTEM_WINDOWS_GUI`), holds only the bytes of code and constant data that it uses, and reserves a stack of 8 MiB instead of 1 MiB. It writes nothing for a procedure that the DLL of its block does not export, which Windows would refuse at the start, and `pe.windows_missing_import` names that procedure.
