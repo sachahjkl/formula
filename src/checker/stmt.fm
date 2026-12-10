@@ -297,6 +297,10 @@ Body_Checker :: struct {
 	module_index:         Module_Id,
 	proc_symbol:          u32,
 	proc_type:            Type_Id,
+	// The declaration whose code the checker reads: the procedure of the body, or the variable, the constant or the
+	// procedure whose value or default it checks; 0 for none. A procedure literal that it lifts takes its name
+	// (`procedure_literal_name`).
+	owner_symbol:         u32,
 	// The names in scope. The first `BODY_INLINE_BINDINGS` live in the record, so a usual body allocates nothing;
 	// past them, all move to `spilled_bindings` in the arena of the program, which grows with no limit. Read them
 	// through `body_bindings`.
@@ -394,6 +398,7 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.file_index = file_index
 	bc.module_index = module_index
 	bc.proc_symbol = proc_symbol
+	bc.owner_symbol = proc_symbol
 	bc.proc_type = proc_type
 	bc.scope_count = 0
 	bc.spilled_bindings = nil
@@ -751,6 +756,94 @@ body_declare_failed_constant :: proc(bc: ^Body_Checker, name: string, token: u32
 	bc.local_const_count += 1
 }
 
+// Declares the local constant `name : declared : value_node`: the value is checked against `declared` as an initializer
+// is, then the interpreter gives it as a value of `declared` (src/md/features/language.md, "A constant has one rule").
+// A value of a procedure type is the procedure that it names or that its literal makes. Until 2026-12-10 the parser
+// refused such a constant in a body.
+body_typed_constant :: proc(bc: ^Body_Checker, name: string, token: u32, value_node: u32, declared: Type_Id) {
+	p := bc.program
+	f := &p.files[bc.file_index]
+	ensure_type_layout(p, declared)
+	is_run := f.ast.nodes[value_node].kind == .Expr_Run
+	// A `#run` is checked through its expression, which the check does not run.
+	checked_node := f.ast.nodes[value_node].a if is_run else value_node
+	errors_before := p.error_count
+	value_type := check_expr(bc, checked_node, declared)
+	if value_type == TYPE_INVALID || p.error_count > errors_before {
+		body_declare_failed_constant(bc, name, token)
+		return
+	}
+	if !types_assignable(p, declared, value_type) {
+		program_error_type(p, bc.file_index, f.ast.nodes[value_node].token, "value", value_type, declared)
+		body_declare_failed_constant(bc, name, token)
+		return
+	}
+	if p.types[type_unwrap_distinct(p, declared)].kind == .Proc && !is_run {
+		procedure := f.node_symbols[value_node]
+		if procedure == 0 || procedure >= p.symbol_count || (p.symbols[procedure].kind != .Proc && p.symbols[procedure].kind != .Proc_Group) {
+			program_error_named(p, bc.file_index, f.ast.nodes[value_node].token, "the value of the constant ", name, " of a procedure type names no procedure")
+			body_declare_failed_constant(bc, name, token)
+			return
+		}
+		if !body_local_const_room(bc, token) do return
+		bc.local_consts[bc.local_const_count] = Local_Const{
+			name     = name,
+			type_id  = declared,
+			depth    = bc.scope_depth,
+			proc_sym = resolve_symbol_alias(p, procedure),
+			scope_id = bc.current_scope,
+		}
+		bc.local_const_count += 1
+		return
+	}
+	cid, rtid, rok := eval_comptime_run(p, bc.file_index, checked_node, declared, bc, !is_run)
+	if !rok {
+		if p.error_count > errors_before do body_declare_failed_constant(bc, name, token)
+		return
+	}
+	run_value_record(p, bc.proc_symbol, rtid, cid)
+	if !body_local_const_room(bc, token) do return
+	agg_sym := u32(0)
+	if !type_is_register_kind(p, declared) && int(p.symbol_count) < len(p.symbols) {
+		agg_sym = symbol_add(p)
+		p.symbols[agg_sym] = Symbol_Info{
+			kind            = .Const,
+			name            = name,
+			module_index    = bc.module_index,
+			file_index      = bc.file_index,
+			type_id         = declared,
+			const_evaluated = true,
+			const_is_array  = true,
+			const_ct_id     = cid,
+		}
+	}
+	bc.local_consts[bc.local_const_count] = Local_Const{
+		name     = name,
+		ct_id    = cid,
+		type_id  = declared,
+		depth    = bc.scope_depth,
+		proc_sym = agg_sym,
+		scope_id = bc.current_scope,
+	}
+	bc.local_const_count += 1
+	if int(p.local_const_count) < len(p.local_const_names) {
+		p.local_const_names[p.local_const_count] = name
+		p.local_const_vals[p.local_const_count] = p.ct_values[cid].int_val
+		p.local_const_ct_ids[p.local_const_count] = cid
+		p.local_const_count += 1
+		bc.local_consts[bc.local_const_count - 1].in_program = true
+	}
+}
+
+// Whether a value of `type_id` is one scalar in a register: no record, array, union, string or slice, whose constant
+// lives in read-only data.
+type_is_register_kind :: proc(p: ^Program, type_id: Type_Id) -> bool {
+	#partial switch p.types[type_unwrap_distinct(p, type_id)].kind {
+	case .Struct, .Tuple, .Array, .Simd, .Union, .Slice, .String, .Any, .Rel_Slice, .Closure:
+		return false
+	}
+	return true
+}
 body_add_local :: proc(bc: ^Body_Checker, name: string, tid: Type_Id, is_param: bool, param_index: u32, is_ref: bool = false) -> u32 {
 	body_ensure_root_scope(bc)
 	lid := body_alloc_local_only(bc, name, tid, is_param, param_index, is_ref)
@@ -909,6 +1002,25 @@ body_lookup_local_const_in_scope :: proc(bc: ^Body_Checker, start_scope: Scope_I
 // and a builtin type convert. A local procedure or a declaration of the source module that is no type takes the name of
 // a builtin type, as a local does (`call_names_declaration`). Out of `check_expr`, which called four procedures here:
 // one more in it cost 0.09% of a check of `src/driver` (2026-12-10).
+// Whether the call `node` names an instance of a parametric type, `Maybe(int)` or `Box(u8)`, rather than a call of a
+// procedure: its callee is `Maybe`, `Atomic`, or a polymorphic type of the module or of an import.
+call_names_parametric_type :: proc(p: ^Program, file_index: File_Id, module_index: Module_Id, node: u32) -> bool {
+	f := &p.files[file_index]
+	callee := f.ast.nodes[f.ast.nodes[node].a]
+	if callee.kind == .Expr_Ident {
+		name := node_tok_text(p, file_index, callee.token)
+		symbol := lookup_module_symbol_in_file(p, module_index, file_index, name)
+		if symbol == 0 do return name == "Maybe" || name == "Atomic"
+		return p.symbols[symbol].kind == .Type && p.symbols[symbol].is_polymorphic
+	}
+	if callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && f.ast.nodes[callee.a].kind == .Expr_Ident {
+		module, is_import := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[callee.a].token))
+		if !is_import do return false
+		symbol := lookup_module_symbol(p, module, node_tok_text(p, file_index, callee.token))
+		return symbol != 0 && p.symbols[symbol].kind == .Type && p.symbols[symbol].is_polymorphic
+	}
+	return false
+}
 body_call_conversion :: proc(bc: ^Body_Checker, name: string) -> (conversion: Type_Id, is_conversion: bool) {
 	p := bc.program
 	if _, is_local := body_lookup_local(bc, name); is_local do return TYPE_INVALID, false
@@ -1106,12 +1218,24 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			p.parallel_abort = true
 			return
 		}
+		// `name : T : value`: the declared type is resolved once, for each name.
+		declared := TYPE_INVALID
+		if n.c != parser.NO_NODE {
+			declared = resolve_type_node(p, bc.file_index, n.c)
+		}
 		if n.a != parser.NO_NODE {
 			// Multi-name local constant declaration `A, B :: expr1, expr2`.
 			ncur := n.a
 			vcur := n.b
 			for ncur != parser.NO_NODE && vcur != parser.NO_NODE {
 				vname := node_tok_text(p, bc.file_index, f.ast.nodes[ncur].token)
+				if n.c != parser.NO_NODE {
+					if declared == TYPE_INVALID do body_declare_failed_constant(bc, vname, f.ast.nodes[ncur].token)
+					else do body_typed_constant(bc, vname, f.ast.nodes[ncur].token, vcur, declared)
+					ncur = f.ast.nodes[ncur].next
+					vcur = f.ast.nodes[vcur].next
+					continue
+				}
 				expr_node := vcur
 				// A local constant follows the rule of a module constant: a call in its value needs `#run`.
 				constant_value := f.ast.nodes[expr_node].kind != .Expr_Run
@@ -1162,6 +1286,11 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		}
 		vname := node_tok_text(p, bc.file_index, n.token)
 		if builtin_type_name(vname) do bc.local_builtin_type_name = true
+		if n.c != parser.NO_NODE {
+			if declared == TYPE_INVALID do body_declare_failed_constant(bc, vname, n.token)
+			else do body_typed_constant(bc, vname, n.token, n.b, declared)
+			return
+		}
 		expr_node := n.b
 		if expr_node != parser.NO_NODE {
 			en := f.ast.nodes[expr_node]
@@ -2717,16 +2846,18 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 
 		gen_fi := File_Id(program_table_add(p, .Files, &p.file_count))
 		p.files[gen_fi] = Source_File{
-			path         = f.path,
-			output_path  = f.output_path,
-			module_index = f.module_index,
-			origin_file  = f.origin_file,
-			file_private = f.file_private,
-			ast          = cloned_ast,
-			node_types   = ([^]Type_Id)(raw_data(nt_bytes))[:total_nodes],
-			node_symbols = ([^]u32)(raw_data(ns_bytes))[:total_nodes],
-			insert_file  = f.insert_file,
-			insert_token = f.insert_token,
+			path              = f.path,
+			output_path       = f.output_path,
+			module_index      = f.module_index,
+			origin_file       = f.origin_file,
+			file_private      = f.file_private,
+			ast               = cloned_ast,
+			node_types        = ([^]Type_Id)(raw_data(nt_bytes))[:total_nodes],
+			node_symbols      = ([^]u32)(raw_data(ns_bytes))[:total_nodes],
+			insert_file       = f.insert_file,
+			insert_token      = f.insert_token,
+			expand_call_file  = f.expand_call_file,
+			expand_call_token = f.expand_call_token,
 		}
 		f.node_symbols[node] = u32(gen_fi) + 1
 

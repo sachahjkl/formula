@@ -194,24 +194,6 @@ lpf_ensure_checked :: proc(s: ^Lpf_Server, doc: ^transport.Document) -> bool {
 	if overrides_error != .None do return false
 	overrides[0] = checker.Source_Override{path = norm_path, source = src}
 	p.overrides = overrides
-	p.diag_hook = proc[s](file_index: checker.File_Id, start: u32, length: u32, message: string, severity: trace.Severity) {
-		if s == nil || s.diag_count >= LPF_MAX_DIAGS do return
-		prog := &s.checked_program
-		// Filter diagnostics to the active document when file_index is known.
-		if file_index != checker.NO_FILE && int(file_index) < int(prog.file_count) {
-			if len(s.document_path) > 0 && prog.files[file_index].path != s.document_path {
-				return
-			}
-		}
-		s.diags[s.diag_count] = wire.Diagnostic_Input{
-			start    = start,
-			len      = length,
-			severity = .Warning if severity == .Warning else .Error,
-			message  = message,
-		}
-		s.diag_count += 1
-	}
-	defer { p.diag_hook = nil }
 
 	_ = checker.load_program(p, norm_path)
 	if p.file_count > 0 {
@@ -226,12 +208,64 @@ lpf_ensure_checked :: proc(s: ^Lpf_Server, doc: ^transport.Document) -> bool {
 			s.checked_target = 0
 		}
 	}
+	// The diagnostics reach the provider as each reader gets them: events of a trace, which its sink reads
+	// (src/md/infrastructure/trace.md, "Step 3 as built").
+	provider_trace := trace.trace_make()
+	_ = trace.add_sink(&provider_trace, trace.Sink{kinds = trace.kind_bit(.Diagnostic), receive = lpf_diagnostic_receive, data = s})
+	_, _, _ = report_errors(Streams{trace = &provider_trace}, p, "")
 	s.checked_doc_id = doc.doc_id
 	s.checked_rev = doc.rev
 	s.checked_content_hash = content_hash
 	s.checked_content_len = len(src)
 	s.checked_valid = true
 	return true
+}
+
+// The sink of the language provider: each diagnostic of the document that it checks becomes an input of the wire,
+// its notes in its detail, one on each line as the text of the command line writes them. A diagnostic of another file
+// is for the document of that file. A fault of a whole file that the loader does not read (`line` 0), and an error with no
+// file, stand at the start of the document, the path in the message.
+@(private = "file")
+lpf_diagnostic_receive :: proc(data: rawptr, record: ^trace.Record) {
+	s := (^Lpf_Server)(data)
+	if s.diag_count >= LPF_MAX_DIAGS do return
+	diagnostic := (^trace.Diagnostic)(record.fields)
+	allocator := memory.arena_allocator(s.check_arena)
+	input := wire.Diagnostic_Input{
+		severity = .Warning if diagnostic.severity == .Warning else .Error,
+		message  = diagnostic.message,
+	}
+	if len(diagnostic.path) > 0 {
+		if diagnostic.line == 0 {
+			message := strings.builder_make(0, allocator)
+			_, _ = strings.builder_write_string(&message, diagnostic.path)
+			_, _ = strings.builder_write_string(&message, ": ")
+			_, _ = strings.builder_write_string(&message, diagnostic.message)
+			input.message = strings.to_string(&message)
+		} else if diagnostic.path != s.document_path {
+			return
+		} else {
+			input.start = u32(diagnostic.offset)
+			input.len = u32(max(diagnostic.length, 1))
+		}
+	}
+	if len(diagnostic.notes) > 0 {
+		detail := strings.builder_make(0, allocator)
+		for index in 0 ..< len(diagnostic.notes) {
+			note := &diagnostic.notes[index]
+			if index > 0 do _ = strings.builder_write_byte(&detail, '\n')
+			_, _ = strings.builder_write_string(&detail, trace.note_kind_name(note.kind))
+			_, _ = strings.builder_write_string(&detail, ": ")
+			_, _ = strings.builder_write_string(&detail, note.message)
+			if note.declared_line > 0 {
+				_, _ = strings.builder_write_string(&detail, "  ")
+				trace.note_declaration_text(&detail, note)
+			}
+		}
+		input.detail = strings.to_string(&detail)
+	}
+	s.diags[s.diag_count] = input
+	s.diag_count += 1
 }
 
 @(private = "file")
@@ -633,7 +667,8 @@ lpf_handle_completion :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u
 				if comp_count >= LPF_MAX_COMPS do break
 				sym := p.symbols[si]
 				if sym.module_index != target_mod do continue
-				if len(sym.name) == 0 do continue
+				// A name that the compiler made (an instance, a lifted procedure literal) is no text to insert.
+				if !checker.name_is_written(sym.name) do continue
 				if len(prefix) > 0 && !strings.has_prefix(sym.name, prefix) do continue
 				score := u16(100)
 				if sym.name == prefix do score = 200
