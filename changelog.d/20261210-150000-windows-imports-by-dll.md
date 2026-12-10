@@ -1,0 +1,3 @@
+type: Changed
+
+**`formula build --target windows` imports each foreign procedure from the DLL that its `#foreign` block names**: `ws2_32 :: #foreign "system:Ws2_32.lib"` then `#foreign ws2_32 { ... }` imports from ws2_32.dll, with one import descriptor for each DLL; `#foreign _` stays kernel32.dll. A program that calls WinSock, user32, gdi32 or another DLL of the system now builds with no build program and starts on Windows. The build refuses, at its declaration, a procedure that its DLL does not export, and names a DLL that exports it; a DLL that the program ships is imported as named. `std:net/socket`, `std:threads/fiber` and the windowing and shell bindings of `std:sys/windows` name their DLLs.

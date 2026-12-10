@@ -102,15 +102,20 @@ if ($LASTEXITCODE -ne 0) { throw "fm1.exe failed building fm2.hex2" }
 if ($LASTEXITCODE -ne 0) { throw "hex2.exe failed linking fm2.exe" }
 Write-Host "OK [Stage 5]: fm2.exe built"
 
-# fm2.exe reads #load and refuses a constant that it cannot evaluate (bootstrap/seed/tests/fm2_load, fm2_refuses).
+# fm2.exe reads #load, and refuses a constant that it cannot evaluate, an order of strings and a procedure of another
+# DLL (bootstrap/seed/tests/fm2_load, fm2_refuses, fm2_string_order, fm2_foreign_library).
 & (Join-Path $OutDir "fm2.exe") --target windows build (Join-Path $SeedDir "tests\fm2_load") -o (Join-Path $OutDir "fm2_load.exe")
 if ($LASTEXITCODE -ne 0) { throw "fm2.exe failed building fm2_load.exe" }
 & (Join-Path $OutDir "fm2_load.exe")
 if ($LASTEXITCODE -ne 0) { throw ("fm2_load.exe stopped with exit code {0}: fm2.exe misreads #load" -f $LASTEXITCODE) }
-Write-Host "  (fm2.exe must refuse the next program; its error follows)"
+Write-Host "  (fm2.exe must refuse the next three programs; their errors follow)"
 & (Join-Path $OutDir "fm2.exe") --target windows build (Join-Path $SeedDir "tests\fm2_refuses") -o (Join-Path $OutDir "fm2_refuses.exe")
 if ($LASTEXITCODE -eq 0) { throw "fm2.exe built a program with a constant that it cannot evaluate" }
-Write-Host "OK [Verify]: fm2.exe reads #load and refuses what it cannot evaluate"
+& (Join-Path $OutDir "fm2.exe") --target windows build (Join-Path $SeedDir "tests\fm2_string_order") -o (Join-Path $OutDir "fm2_string_order.exe")
+if ($LASTEXITCODE -eq 0) { throw "fm2.exe built a program that orders strings" }
+& (Join-Path $OutDir "fm2.exe") --target windows build (Join-Path $SeedDir "tests\fm2_foreign_library") -o (Join-Path $OutDir "fm2_foreign_library.exe")
+if ($LASTEXITCODE -eq 0) { throw "fm2.exe imported from kernel32.dll a procedure of another library" }
+Write-Host "OK [Verify]: fm2.exe reads #load and refuses what it cannot evaluate or import"
 
 # Stage 6: stage1.exe (src\stage1 -> stage1.exe)
 Push-Location $RepoRoot
