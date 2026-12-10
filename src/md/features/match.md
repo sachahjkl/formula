@@ -131,7 +131,7 @@ if shape is Circle && count > 0 { ... }
 | `[N]T{p, ...}` | a fixed array, each element matching | `[3]u8{0, _, n}` |
 | `P1, P2` (top level) | `P1` or `P2` | `case 2, 3:` |
 
-- **A name in a pattern is a constant or a binding.** A name that resolves to a constant (`::`) compares. A name that resolves to a variable is an error: "a pattern compares constants; compare a variable in a guard". Any other name binds.
+- **A name in a pattern is a constant or a binding.** A name that resolves to a constant (`::`) compares. A name that resolves to a variable is an error: "a pattern compares constants", with `help: compare a variable in a guard`. Any other name binds.
 - **`f` alone in a record pattern is `f = f`**: it binds the field to a local with the name of the field.
 - **Record patterns name their fields.** A field that the pattern does not name matches anything. Positional record patterns are refused: a change of the order of the fields in the declaration changes their meaning silently.
 - **`T{...}` on a scrutinee of type `T`** tests only the fields. On a union, it tests the variant first.
@@ -155,7 +155,7 @@ if shape is Circle && count > 0 { ... }
 - **A field of an integer, a float or a string type is covered only by `_`, a binding, or `case:`.** Ranges do not cover an integer type, so the check never counts values.
 - **A `bool` field is covered by `true` and `false`.** An enumeration field is covered by its members. A union field is covered by its variants, and `nil` when the union has `nil`.
 - **A switch on an integer, a float or a string keeps the rule of today**: no completeness is required.
-- **A guarded case covers nothing.** The checker does not reason about conditions.
+- **A guarded case covers nothing.** The checker does not reason about conditions. A switch on an enumeration that needs patterns (a guard, `_`, a binding) counts its members as the switch of today does (`enum_pattern_cover`); before 2026-12-10 it counted none, so a member that only a guarded case named passed with no error.
 - **A case that earlier cases cover is an error**: "this case is never reached", with a note at the case that covers it.
 - **A missing case gives one example** of a value that no case matches: "the switch does not handle `Request{body = Binary}`".
 - **A value read from memory can name no member of an enumeration** ([language.md](language.md), "Enumerations"). A complete switch with no `case:` then runs no case, as today.
@@ -241,5 +241,5 @@ The owner answered the open questions of this design with the six decisions at t
 10. **The help of an unused binding** names the closest name in scope, a constant or not.
 11. **A switch of today with one variant twice is an error**: "another case has this variant", as Odin.
 12. **A switch with no value has no guard**: its cases are conditions already.
-13. **The diagnostics**: "the switch does not handle each value: add a case, a default case, or #partial" with the note "no case handles `Request{body = Binary}`"; "this case is never reached" with the note "the case at line N matches each of its values"; "a pattern compares constants; compare a variable in a guard"; "the case does not use this binding: a misspelled constant binds a name" with the help of the closest name; "fallthrough goes into a case with bindings"; "x is P binds no name".
+13. **The diagnostics** ([diagnostics.md](diagnostics.md), "Suggestions and notes"): "the switch does not handle each value" with the note "no case handles `Request{body = Binary}`" and ``help: add a case, a `case:` for the other values, or `#partial` ``; "this case is never reached", at its pattern, with the note "the case at line N matches each of its values", or "the cases above match each value" for a `_` after cases that cover each value; "a pattern compares constants", with `help: compare a variable in a guard`; "the case does not use this binding", at the binding, with the help of the closest constant; "fallthrough goes into a case with bindings"; "x is P binds no name".
 14. **A pattern never waits on a missing name.** A name that no scope declares binds, also in a round where the build program can still add declarations ([metaprogramming.md](metaprogramming.md)). A name that a later round declares as a constant changes nothing in a body that is checked already; the unused binding tells it.
