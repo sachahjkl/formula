@@ -1,0 +1,3 @@
+type: Changed
+
+**An internal error says what failed and where, in the form of a diagnostic**: its head names the place in the program and what has no form, the construct of a lowering or the operation of a legalization with the type of its vectors and the machine (`the divide of #simd[4]i32 has no form on amd64 x86-64`), then the procedure and the line of the compiler as notes and `formula report` as help. `formula ir` reports a refusal as `formula build` does, with the same text and the same box, and exits with 1; the runner of tests shows the refusal of a procedure whose IR patterns it reads.
