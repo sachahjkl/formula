@@ -311,11 +311,11 @@ At the end:
 {"event":"phase","name":"check","procedures":611,"ms":41.7}
 {"event":"diagnostic","severity":"error","message":"this name is not declared",
  "place":{"file":"src/net/resolve.fm","line":42,"column":17,"length":8},
- "help":[{"message":"did you mean `addresses`?","replace":"addresses"}]}
+ "help":[{"message":"did you mean `addresses`?","replace":"addresses","declared":{"line":41}}]}
 {"event":"result","errors":1,"warnings":1,"ms":63}
 ```
 
-- One event for each line: `phase`, `diagnostic` (with its place, its length and its suggestions with their replacement), `result`.
+- One event for each line: `phase`, `diagnostic` (with its place, its length and its suggestions with their replacement and the line of the declaration that they name), `result`. The scripted recording has no `declared`, which notes as data added on 2026-12-10 ([diagnostics.md](diagnostics.md), "The form").
 - The message of an event writes a name between backticks, as Markdown; it is the only form that does.
 
 ### Scene 10: an internal compiler error

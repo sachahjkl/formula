@@ -131,7 +131,7 @@ if shape is Circle && count > 0 { ... }
 | `[N]T{p, ...}` | a fixed array, each element matching | `[3]u8{0, _, n}` |
 | `P1, P2` (top level) | `P1` or `P2` | `case 2, 3:` |
 
-- **A name in a pattern is a constant or a binding.** A name that resolves to a constant (`::`) compares. A name that resolves to a variable is an error: "a pattern compares constants; compare a variable in a guard". Any other name binds.
+- **A name in a pattern is a constant or a binding.** A name that resolves to a constant (`::`) compares. A name that resolves to a variable is an error: "a pattern compares constants", with `help: compare a variable in a guard`. Any other name binds.
 - **`f` alone in a record pattern is `f = f`**: it binds the field to a local with the name of the field.
 - **Record patterns name their fields.** A field that the pattern does not name matches anything. Positional record patterns are refused: a change of the order of the fields in the declaration changes their meaning silently.
 - **`T{...}` on a scrutinee of type `T`** tests only the fields. On a union, it tests the variant first.
