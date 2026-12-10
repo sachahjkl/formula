@@ -2996,6 +2996,25 @@ canonical_proc_type :: proc(p: ^Program, tid: Type_Id) -> Type_Id {
 	return id
 }
 
+// The type of the procedure literal `node` when it has a plain signature: not a closure, not polymorphic, no `#abi`.
+// An error of its signature is the error of the check of the literal, which comes later, so it is not given here.
+infer_procedure_literal_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
+	n := p.files[file_index].ast.nodes[node]
+	if (n.flags & (parser.NODE_FLAG_CLOSURE | parser.NODE_FLAG_POLYMORPHIC | parser.NODE_FLAG_EXPAND)) != 0 || n.abi_expr != parser.NO_NODE do return TYPE_INVALID
+	errors_before := p.error_count
+	saved_suppress := p.suppress_errors
+	p.suppress_errors = true
+	abi, abi_ok := resolve_proc_abi(p, file_index, n.flags, n.abi_expr, n.token)
+	signature := TYPE_INVALID
+	if abi_ok do signature = resolve_proc_signature_abi(p, file_index, n.a, n.b, calling_convention_from_flags(n.flags), abi, false, (n.flags & parser.NODE_FLAG_PURE) != 0)
+	p.suppress_errors = saved_suppress
+	if p.error_count != errors_before {
+		p.error_count = errors_before
+		return TYPE_INVALID
+	}
+	return signature
+}
+
 infer_default_param_type :: proc(p: ^Program, file_index: File_Id, expr_node: u32) -> Type_Id {
 	if expr_node == parser.NO_NODE do return TYPE_INT
 	f := &p.files[file_index]
@@ -3019,6 +3038,11 @@ infer_default_param_type :: proc(p: ^Program, file_index: File_Id, expr_node: u3
 		}
 		if dname == "#line" do return TYPE_INT
 		if dname == "#file" || dname == "#procedure" do return TYPE_STRING
+		// `#config(NAME, default)` has the type of its default, as a constant of it has (`eval_const_symbol`).
+		if dname == "#config" {
+			if _, ok := eval_const_int(p, file_index, expr_node); ok do return TYPE_BOOL if config_default_boolean(p, file_index, expr_node) else TYPE_INT
+			if _, ok := eval_const_string(p, file_index, expr_node); ok do return TYPE_STRING
+		}
 		if dname == "#load" {
 			if n.b != parser.NO_NODE do return resolve_type_node(p, file_index, n.b)
 			return type_slice(p, TYPE_U8)
@@ -3029,6 +3053,29 @@ infer_default_param_type :: proc(p: ^Program, file_index: File_Id, expr_node: u3
 	}
 	if n.kind == .Expr_Compound && n.a != parser.NO_NODE {
 		return resolve_type_node(p, file_index, n.a)
+	}
+	// Until 2026-12-10 each of these forms took the `int` at the end, and the value of a global was converted to it
+	// with no error: `g := #run half()` held 2 for 2.5 (`tests/global_inferred_types.fm`).
+	// `#run e` has the type of `e`.
+	if n.kind == .Expr_Run do return infer_default_param_type(p, file_index, n.a)
+	// `u.(T)` has the type `T`, `u.?` the variant of its union, and `a or_else b` the type of `a`.
+	if n.kind == .Expr_Type_Assert && n.b != parser.NO_NODE && (n.flags & (parser.NODE_FLAG_OK_ASSERT | parser.NODE_FLAG_CT_FIELD_ACCESS)) == 0 {
+		return resolve_type_node(p, file_index, n.b)
+	}
+	if n.kind == .Expr_Maybe_Unwrap && (n.flags & parser.NODE_FLAG_OK_ASSERT) == 0 {
+		base := p.types[type_unwrap_distinct(p, infer_default_param_type(p, file_index, n.a))]
+		if base.kind == .Union && base.field_count == 1 do return p.fields[base.first_field].type_id
+	}
+	if n.kind == .Expr_Or_Else do return infer_default_param_type(p, file_index, n.a)
+	// A procedure literal has the type of its signature, and its call the type of its result.
+	if n.kind == .Expr_Proc_Lit {
+		if literal_type := infer_procedure_literal_type(p, file_index, expr_node); literal_type != TYPE_INVALID do return literal_type
+	}
+	if n.kind == .Expr_Call && n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Proc_Lit {
+		if literal_type := infer_procedure_literal_type(p, file_index, n.a); literal_type != TYPE_INVALID {
+			result := p.types[literal_type].return_type
+			if result != TYPE_INVALID && result != TYPE_VOID do return result
+		}
 	}
 	if n.kind == .Expr_Call && n.a != parser.NO_NODE {
 		cn := f.ast.nodes[n.a]
@@ -3188,11 +3235,21 @@ infer_default_param_type :: proc(p: ^Program, file_index: File_Id, expr_node: u3
 		return infer_default_param_type(p, file_index, n.b)
 	}
 	// An element of a constant table: `global_color := COLORS[1]` has the type of the element, not the `int` below.
-	if n.kind == .Expr_Index && n.a != parser.NO_NODE {
+	if (n.kind == .Expr_Index || n.kind == .Expr_Slice) && n.a != parser.NO_NODE {
 		base_type := type_unwrap_distinct(p, infer_default_param_type(p, file_index, n.a))
 		base := p.types[base_type]
-		if base.kind == .Array || base.kind == .Slice || base.kind == .Simd || (base.kind == .Pointer && base.is_multi) do return base.element_type
-		if base.kind == .String do return TYPE_U8
+		// An index or a slice through a pointer to an array reads the array.
+		if base.kind == .Pointer && !base.is_multi {
+			pointee := p.types[type_unwrap_distinct(p, base.element_type)]
+			if pointee.kind == .Array do base = pointee
+		}
+		if n.kind == .Expr_Slice {
+			if base.kind == .String do return TYPE_STRING
+			if base.kind == .Array || base.kind == .Slice || (base.kind == .Pointer && base.is_multi) do return type_slice(p, base.element_type)
+		} else {
+			if base.kind == .Array || base.kind == .Slice || base.kind == .Simd || (base.kind == .Pointer && base.is_multi) do return base.element_type
+			if base.kind == .String do return TYPE_U8
+		}
 	}
 	return TYPE_INT
 }
