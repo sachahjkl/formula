@@ -1,0 +1,3 @@
+type: Changed
+
+**Errors say what is wrong, and the fix in a `help:` line**: `undeclared identifier` is now `this name is not declared`; a value of the wrong type names its type and the type that its place wants, ``the argument has the type `string` `` with ``expected: `u8` ``, for an argument, an assignment, a declaration and a `return`; an unknown collection is ``no collection is named `elsewhere` `` with the `#collection` and `--collection` ways to name its folder; the tags of a file name in the wrong order give the right name as help; `#run` that calls the host gives ``help: build with `--impure` to run it on the host``. A case that is never reached is reported at its pattern, and a binding that its case does not use at the binding, with the closest constant.
