@@ -521,9 +521,9 @@ eval_const_string_in :: proc(arena: ^memory.Arena, p: ^Program, file_index: File
 		dname := node_tok_text(p, file_index, n.token)
 		if dname == "#file" do return f.output_path, true
 		if dname == "#config" {
-			cname := node_tok_text(p, file_index, f.ast.nodes[n.a].token)
-			dval, found := lookup_define(p, cname)
-			if found do return dval, true
+			if config_kind(p, file_index, node) != .String do return "", false
+			_, _, text, found := config_define(p, file_index, node, .String)
+			if found do return text, true
 			return eval_const_string_in(arena, p, file_index, n.b)
 		}
 		if dname == "#load" {
@@ -1372,15 +1372,10 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 			return 0, true
 		}
 		if dname == "#config" {
-			cname := node_tok_text(p, file_index, f.ast.nodes[n.a].token)
-			dval, found := lookup_define(p, cname)
-			if found {
-				if dval == "true" do return 1, true
-				if dval == "false" do return 0, true
-				iv, iok := lexer.parse_integer_literal(dval)
-				if iok do return i64(iv), true
-				return 0, false
-			}
+			kind := config_kind(p, file_index, node)
+			if kind != .Boolean && kind != .Integer do return 0, false
+			value, _, _, found := config_define(p, file_index, node, kind)
+			if found do return value, true
 			return eval_const_int(p, file_index, n.b)
 		}
 		return 0, false
@@ -2743,6 +2738,17 @@ eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value:
 		v, parsed := lexer.parse_integer_literal(node_tok_text(p, file_index, n.token))
 		return f64(i64(v)), parsed
 	}
+	if n.kind == .Expr_Directive && node_tok_text(p, file_index, n.token) == "#config" {
+		kind := config_kind(p, file_index, node)
+		if kind == .Float {
+			_, value, _, found := config_define(p, file_index, node, .Float)
+			if found do return value, true
+			return eval_const_float(p, file_index, n.b)
+		}
+		if kind == .String do return f64(0), false
+		value, value_ok := eval_const_int(p, file_index, node)
+		return f64(value), value_ok
+	}
 	if n.kind == .Expr_Ident {
 		if int(node) < len(f.node_symbols) {
 			ns := f.node_symbols[node]
@@ -3132,18 +3138,27 @@ eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
 			return 0, false
 		}
 		if dname == "#config" {
-			// Try int/bool first; fall back to string if not int/bool.
-			iv, iok := eval_const_int(p, fi, val_node)
-			if iok {
-				sym.const_busy = false
+			// The kind of its default gives the type of the constant (`config_kind`).
+			kind := config_kind(p, fi, val_node)
+			sym.const_busy = false
+			switch kind {
+			case .Boolean, .Integer:
+				iv, iok := eval_const_int(p, fi, val_node)
+				if !iok do return 0, false
 				sym.const_evaluated = true
 				sym.const_value = iv
-				sym.type_id = TYPE_UNTYPED_BOOL if config_default_boolean(p, fi, val_node) else TYPE_UNTYPED_INT
+				sym.type_id = TYPE_UNTYPED_BOOL if kind == .Boolean else TYPE_UNTYPED_INT
 				return iv, true
-			}
-			s, sok := eval_const_string(p, fi, val_node)
-			sym.const_busy = false
-			if sok {
+			case .Float:
+				fv, fok := eval_const_float(p, fi, val_node)
+				if !fok do return 0, false
+				sym.const_evaluated = true
+				sym.const_is_float = true
+				sym.const_value = i64(transmute(u64)fv)
+				sym.type_id = resolve_type_node(p, fi, n.a) if n.a != parser.NO_NODE else TYPE_UNTYPED_FLOAT
+			case .String:
+				s, sok := eval_const_string(p, fi, val_node)
+				if !sok do return 0, false
 				sym.const_evaluated = true
 				sym.const_is_string = true
 				sym.const_string = s
@@ -3626,6 +3641,73 @@ const_operand_holds :: proc(p: ^Program, file_index: File_Id, check: Operand_Che
 }
 // True when the default of the `#config` directive `node` is a boolean expression, so that the value of the directive is
 // a boolean (src/md/features/language.md, "`#config(NAME, default)` has the type of its default").
+// The kind of the value of `#config(NAME, default)`, which its default gives (src/md/features/language.md, "#config"):
+// a boolean expression, an integer, a float or a string. Each reader of a `#config` takes it from here.
+Config_Kind :: enum u8 {
+	Boolean,
+	Integer,
+	Float,
+	String,
+}
+
+config_kind :: proc(p: ^Program, file_index: File_Id, node: u32) -> Config_Kind {
+	default_node := p.files[file_index].ast.nodes[node].b
+	if config_default_boolean(p, file_index, node) do return .Boolean
+	if _, ok := eval_const_int(p, file_index, default_node); ok do return .Integer
+	if _, ok := eval_const_float(p, file_index, default_node); ok do return .Float
+	return .String
+}
+
+// The value of the define that names `#config(NAME, default)`, as its kind reads it; `found` is false with no define.
+// A define that its kind does not read is an error that names the define and the type, once, and the default is the
+// value. Until 2026-12-10 a float default gave a string, and an integer define that did not parse made the `#config` a
+// string with no error.
+config_define :: proc(p: ^Program, file_index: File_Id, node: u32, kind: Config_Kind) -> (integer: i64, float: f64, text: string, found: bool) {
+	f := &p.files[file_index]
+	name := node_tok_text(p, file_index, f.ast.nodes[f.ast.nodes[node].a].token)
+	for index in 0 ..< int(p.define_count) {
+		define := &p.defines[index]
+		if define.name != name do continue
+		switch kind {
+		case .Boolean:
+			if define.value == "true" do return 1, 0, define.value, true
+			if define.value == "false" do return 0, 0, define.value, true
+		case .Integer:
+			if value, ok := lexer.parse_integer_literal(define.value); ok do return i64(value), 0, define.value, true
+		case .Float:
+			if value, ok := lexer.parse_float_literal(define.value); ok do return 0, value, define.value, true
+			if value, ok := lexer.parse_integer_literal(define.value); ok do return 0, f64(i64(value)), define.value, true
+		case .String:
+			return 0, 0, define.value, true
+		}
+		config_define_refused(p, file_index, node, define, kind)
+		return 0, 0, "", false
+	}
+	return 0, 0, "", false
+}
+
+@(cold)
+config_define_refused :: proc(p: ^Program, file_index: File_Id, node: u32, define: ^Define_Entry, kind: Config_Kind) {
+	// A guess counts an error that it does not show: the define is marked only when its error is shown.
+	if define.refused || p.suppress_errors || p.in_codegen || p.parallel_mode do return
+	define.refused = true
+	text := strings.builder_make(0, memory.arena_allocator(p.arena))
+	_, _ = strings.builder_write_string(&text, define.name)
+	_ = strings.builder_write_byte(&text, '=')
+	_, _ = strings.builder_write_string(&text, define.value)
+	type_id := TYPE_STRING
+	switch kind {
+	case .Boolean:
+		type_id = TYPE_BOOL
+	case .Integer:
+		type_id = TYPE_INT
+	case .Float:
+		type_id = TYPE_F64
+	case .String:
+		type_id = TYPE_STRING
+	}
+	program_error_message(p, file_index, p.files[file_index].ast.nodes[node].token, message_two("the define ", subject_name(strings.to_string(&text)), " is no ", subject_type(type_id), ", the type of the default of its `#config`"))
+}
 config_default_boolean :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
 	default_node := p.files[file_index].ast.nodes[node].b
 	if default_node == parser.NO_NODE do return false
