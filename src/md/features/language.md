@@ -284,6 +284,7 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 - **A folder is a source module**: the package of Odin. The files of a source module parse in parallel and share one scope. A source module builds to a module, the binary of modus ([modules.md](modules.md)).
 - **A collection** names a root folder: `base:`, `modus:`. The build program gives each root ([metaprogramming.md](metaprogramming.md), "The build program"). There is no search path of the host.
 - **`@(private)`, `@(private="file")`** as Odin. A declaration `@(private="file")` is in a scope of its file, which the file reads before its source module: it shadows a declaration of the source module with its name, and two files may each declare one. **`@(export)`** marks an export of a module.
+- **A declaration that is no type takes the name of a builtin type in a call.** `cstring :: proc(...)`, in a source module or in a procedure, is called by `cstring(x)`, as a local variable is; a type declared with that name (`int :: i32` of `std:sys/c`) does not replace the builtin type in its source module. The check, the inference of types, the constants and `#run` follow this one rule (`checker.call_names_declaration`). Before 2026-12-10 such a call was a conversion to the builtin type, and the lowering stopped on one with two arguments.
 
 ## The prelude
 
