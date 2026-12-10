@@ -229,6 +229,21 @@ linux_child_apply_stdio :: proc(desc: Process_Desc) -> i64 {
 	return 0
 }
 
+// The child of `platform_process_start` after vfork: it shares the memory of its parent, so it writes only in its own
+// frames and in its own table of files, then runs execve or ends; it reports an error number on err_write. It ends
+// with the system call itself: the exit of a C library would run the handlers of the parent in its memory.
+@(private)
+linux_child_execute :: proc(desc: Process_Desc, err_read: i32, err_write: i32, cwd_cstr: [^]u8, resolved_cstr: [^]u8, argv_slice: [][^]u8, env_slice: [][^]u8) {
+	_ = linux.file_close(err_read)
+	code := linux_child_apply_stdio(desc)
+	if code == 0 && cwd_cstr != nil do code = linux.working_directory_set(cwd_cstr)
+	if code == 0 do code = linux.process_execute(resolved_cstr, raw_data(argv_slice), raw_data(env_slice))
+	_ = linux.write_bytes(err_write, memory.ptr_to_bytes(&code))
+	for {
+		_ = intrinsics.syscall(linux.SYS_EXIT_GROUP, 127)
+	}
+}
+
 @(private)
 platform_process_start :: proc(desc: Process_Desc) -> (proc_handle: Process, err: Error) {
 	prep_arena := memory.growing_arena_make(heap_allocator(), 65536)
@@ -237,6 +252,10 @@ platform_process_start :: proc(desc: Process_Desc) -> (proc_handle: Process, err
 	resolved_cstr, argv_slice, env_slice, cwd_cstr, prep_err := linux_prepare_exec(&prep_arena, desc)
 	if prep_err != .None do return Process{}, prep_err
 
+	// execve fails with ETXTBSY while another process holds the executable open for writing: a thread of this process
+	// that wrote it has closed it, but a child that another thread starts keeps a copy until its own execve, which it
+	// runs at once. So the start tries again after a short pause, a bounded number of times.
+	for attempt := 1; ; attempt += 1 {
 	// O_CLOEXEC pipe for reporting child chdir/execve errno accurately back to the parent.
 	err_fds: [2]i32
 	if pipe_rc := linux.pipe2(&err_fds, {.CLOEXEC}); pipe_rc != .NONE {
@@ -245,32 +264,18 @@ platform_process_start :: proc(desc: Process_Desc) -> (proc_handle: Process, err
 	err_read := err_fds[0]
 	err_write := err_fds[1]
 
-	child_pid := linux.process_fork()
+	// vfork, as posix_spawn does: the child shares the memory of the parent, and the thread of the parent waits until
+	// the child runs execve or exits. fork copied the tables of the pages and made each page of the parent copy on
+	// write, so each thread of a large process that writes paid a fault for each page after each start: a run of tests
+	// on 16 threads spent 33 minutes in the kernel. The syscall stays in this frame, as a procedure around it would
+	// return twice from one frame; the child runs `linux_child_execute`, below this frame, which never returns.
+	child_pid := i64(intrinsics.syscall(linux.SYS_VFORK))
 	if child_pid < 0 {
 		_ = linux.file_close(err_read)
 		_ = linux.file_close(err_write)
 		return Process{}, linux_errno_to_error(child_pid)
 	}
-	if child_pid == 0 {
-		_ = linux.file_close(err_read)
-		if stdio_rc := linux_child_apply_stdio(desc); stdio_rc < 0 {
-			code := stdio_rc
-			_ = linux.write_bytes(err_write, memory.ptr_to_bytes(&code))
-			linux.process_exit(127)
-		}
-		if cwd_cstr != nil {
-			chdir_rc := linux.working_directory_set(cwd_cstr)
-			if chdir_rc != 0 {
-				code := chdir_rc
-				_ = linux.write_bytes(err_write, memory.ptr_to_bytes(&code))
-				linux.process_exit(127)
-			}
-		}
-		exec_rc := linux.process_execute(resolved_cstr, raw_data(argv_slice), raw_data(env_slice))
-		code := exec_rc
-		_ = linux.write_bytes(err_write, memory.ptr_to_bytes(&code))
-		linux.process_exit(127)
-	}
+	if child_pid == 0 do linux_child_execute(desc, err_read, err_write, cwd_cstr, resolved_cstr, argv_slice, env_slice)
 
 	_ = linux.file_close(err_write)
 	child_errno: i64 = 0
@@ -291,6 +296,10 @@ platform_process_start :: proc(desc: Process_Desc) -> (proc_handle: Process, err
 			if waited == linux.EINTR do continue
 			break
 		}
+		if child_errno == linux.ETEXT_BUSY && attempt < LINUX_TEXT_BUSY_TRIES {
+			_ = linux.sleep_nanoseconds(i64(attempt) * 1_000_000)
+			continue
+		}
 		return Process{}, linux_errno_to_error(child_errno)
 	}
 
@@ -298,7 +307,13 @@ platform_process_start :: proc(desc: Process_Desc) -> (proc_handle: Process, err
 		pid     = i32(child_pid),
 		running = true,
 	}, .None
+	}
 }
+
+// The starts of an executable that another process holds open for writing: the pauses between them grow by 1 ms, so
+// the last start comes 1.2 s after the first.
+@(private)
+LINUX_TEXT_BUSY_TRIES :: 50
 
 @(private)
 platform_process_wait :: proc(proc_handle: ^Process, timeout: temporal.Duration) -> (state: Process_State, err: Error) {

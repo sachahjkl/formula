@@ -25,6 +25,17 @@ Each compiler module directory contains a `doc.fm` file with a `/* ... */` Markd
 4. **Full suite & target battery**: `selfhost_test` runs the 22 positive + 23 negative `tests/compiler/` battery, verifies `--release --no-simd` emits zero implicit SSE2 `movdqu` bytes, verifies deterministic Windows PE32+ (`--target windows`) and Modus v9 `.module` (`--target modus`, live W^X execution), verifies `--emit obj` ELF64 `ET_REL` linking and live execution, builds and runs `tools/formulatool` in debug and `--release`, and executes all 291 `tests/*.fm` files and 9 `tests/language/*.fm` files in debug, `--release`, and `--release --cpu=x86-64-v3` modes.
 - **Windows PE32+ stack probes & project tool invariants**: `codegen/pe.fm` sets `PE_STACK_RESERVE_DEFAULT :: u64(0x800000)` (`8 MiB`) and `PE_STACK_COMMIT_DEFAULT :: u64(0x1000)` (`4 KiB` initial commit) with prologue guard-page probes so multi-page stack frames grow safely on Windows. `tools/formulatool/` and `tools/module_run/` use `os.heap_allocator()`-backed `memory.Growing_Arena` working memory, and `formulatool check` enforces `stdlib_api_check` (forbidding fixed `^memory.Arena` outside `library/memory/`) and `repo_hygiene_check`.
 
+## The full suite (`formulatool test`)
+
+Decided on 2026-12-10: the suite took 7 min 14 s with 11 min of CPU on 16 threads, one step after another.
+
+- **The seed chain runs first, then every step at once.** Each step needs `stage3_release`, and the seed chain (hex0 to the release fixed point) takes 4 s. Each step runs as a child process of the tool, `formulatool test_step <name> <root>`, with its output in `build/test_steps/<name>.log`; a thread waits for each child. A step starts when the steps that it names have passed: `module_run` needs `examples` and `selfhost`, `elf_symbols` needs `examples`, the steps that read `build/modus` need `modus_stage`. A step whose need did not pass does not run.
+- **A process for each step**, not a thread: a step writes on the standard streams and keeps its own arena, so a process keeps its output apart with no change to the step.
+- **The log is the same in each run.** The outputs print in the order of the list, each when the steps above it have ended; then one line for each step with its time, the slowest first, from a span of `std:trace` for each step.
+- **The order of the list is the order of the start**: `modus_stage` first, as four steps wait for it, then the longest steps, as they bound the suite.
+- **The check of determinism is 16 steps**, each a shard of `tests/*.fm`: with one step it ran 1,896 compiles one after another.
+- **The battery of `selfhost` reads the stages that the seed chain built** and checked (`selfhost_test_impl` with `rebuild_seed` false): the suite built the seed chain twice. `formulatool selfhost_test` alone still builds it. On Windows the battery is only the seed chain and the fixed points, so the suite has no `selfhost` step there.
+- **The steps share the machine.** With every step at once, the suite is bound by its CPU (about 630 s, 40 s on 16 threads), not by one step. Measured on 2026-12-10 with a run of `tests/` of another worktree beside it: 1 min 11 s, the slowest steps `tests` (68 s), the shards of determinism (44 to 65 s), `raylib` (61 s) and `self_tool` (55 s).
 ## Current parity status
 
 Across all 291 files in `tests/*.fm` and 9 files in `tests/language/*.fm`, `stage3_release` passes:
