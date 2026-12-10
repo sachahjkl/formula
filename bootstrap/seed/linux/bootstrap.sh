@@ -99,6 +99,16 @@ echo "[Stage 5] Building linux/fm2 Formula-2 compiler using fm1 + hex2..."
 "$OUT_DIR/hex2" "$OUT_DIR/fm2.hex2" "$OUT_DIR/fm2"
 echo "  OK: fm2 built ($(wc -c < "$OUT_DIR/fm2") bytes)"
 
+echo "[Verify] fm2 reads #load and refuses a constant that it cannot evaluate..."
+"$OUT_DIR/fm2" build "$SEED_DIR/tests/fm2_load" -o "$OUT_DIR/fm2_load"
+"$OUT_DIR/fm2_load"
+echo "  (fm2 must refuse the next program; its error follows)"
+if "$OUT_DIR/fm2" build "$SEED_DIR/tests/fm2_refuses" -o "$OUT_DIR/fm2_refuses"; then
+	echo "  FAIL: fm2 built a program with a constant that it cannot evaluate" >&2
+	exit 1
+fi
+echo "  OK: fm2 reads #load and refuses what it cannot evaluate"
+
 echo "[Stage 6] Building Stage 1 compiler (src/stage1 -> stage1) using fm2..."
 (cd "$REPO_ROOT" && "$OUT_DIR/fm2" build src/stage1 -o "$OUT_DIR/stage1")
 echo "  OK: stage1 built ($(wc -c < "$OUT_DIR/stage1") bytes)"
