@@ -204,7 +204,7 @@ test_add :: proc(t: ^testing.T) {
 
 ```formula
 f :: proc() -> int {
-	return nope // expected-error: this name is not declared
+	return nope // expected-error: `nope` is not declared
 }
 ```
 

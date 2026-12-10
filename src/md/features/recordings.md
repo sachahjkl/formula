@@ -44,7 +44,7 @@ The casts disagree with a decided design or with their own layout in these place
 | Showcase | The headings in pink (`#FF7EDB`), the tree root and the first border and job in cyan (`#7DCFFF`) | No role of the theme has these colors | **Decided**: `examples/term_demo` names the two colors itself; the command line adds a `flag` role to the theme when scene 3 needs it |
 | Scene 8 | `formula-0.16.0-linux-amd64.zip` | [upgrade.md](upgrade.md): a `.tar.gz` on Linux, the platform `linux-x64` | **Decided**: the name of the platform follows `--target` (`formula-<version>-linux-amd64.tar.gz`, `formula-<version>-windows-amd64.zip`); the archive of Linux stays a `.tar.gz`, which keeps the modes of the files. The names change with step 6 of [../infrastructure/backends.md](../infrastructure/backends.md) |
 | Scene 8 | `https://formula.dev/changelog#0.16.0` | The project has no such address | **Decided**: `https://formula.modus.systems/changelog#0.16.0`, the changelog page of the site ([../infrastructure/documentation.md](../infrastructure/documentation.md), "The changelog page") |
-| Scene 5 | A warning: "this result is never read" | The compiler has no warnings | **Decided**: warnings are planned ([diagnostics.md](diagnostics.md), "Warnings"); this one is the fourth step |
+| Scene 5 | A warning: "the value written to flags is never read" | The compiler has no warnings | **Decided**: warnings are planned ([diagnostics.md](diagnostics.md), "Warnings"); this one is the fourth step |
 | Scenes 1 to 3 | `report`, `--target <os-arch>` and its values | The values of `--target` change with step 6 of [../infrastructure/backends.md](../infrastructure/backends.md) | **Decided** (the coordinator, 2026-12-10): until then the help shows `--target <os>` with `linux · windows · modus · wasm64p32`; scene 3 records a typo of a value of today (`windwos`). The help lists `report` since step 5 of [command_line.md](command_line.md) |
 | Scene 2 | Only the flags of the scene | `build` also has `--cache`, `--pins` and `--impure` | Proposed: the help lists them (in Output and Modules: three more lines, which fit in 32 rows); `--test`, `--schedule-seed` and `--worker-code-bytes` serve the tests of the compiler and are hidden |
 | Scene 3 | `linux-amd46 is no target`, `the targets are …` | The noun of a flag reads badly for most flags (`exe2 is no emit`) | Proposed: `linux-amd46 is no value of --target` and `note: the values of --target are …`, the same parts in the same order |
@@ -182,7 +182,7 @@ Built build/formula (5.7 MiB) in 0.32 s
 
 ```text
 ❯ formula build src/net
-src/net/resolve.fm:42:17: error: this name is not declared
+src/net/resolve.fm:42:17: error: adresses is not declared
    │
 40 │ resolve :: proc(host: string) -> (Address, Error) {
 41 │     addresses := lookup_hosts(host)
@@ -191,7 +191,7 @@ src/net/resolve.fm:42:17: error: this name is not declared
    │
     help: did you mean addresses?  (declared at line 41)
 
-src/net/socket.fm:118:9: warning: this result is never read
+src/net/socket.fm:118:9: warning: the value written to flags is never read
 118 │     flags = flags | O_NONBLOCK
     │     ^~~~~
     note: the next write is at line 121
@@ -199,7 +199,7 @@ src/net/socket.fm:118:9: warning: this result is never read
  ✗ 1 error, 1 warning in src/net  ·  check stopped after 63 ms
 ```
 
-- The head of each diagnostic stays on one line: `path:line:column: error: message` ([diagnostics.md](diagnostics.md)).
+- The head of each diagnostic stays on one line: `path:line:column: error: message` ([diagnostics.md](diagnostics.md)), and it names its subject in bold: `adresses is not declared`. The scripted recording says `this name is not declared` and `this result is never read`, the words of before 2026-12-10.
 - The lines of the source around the place, with their numbers and a gutter `│`; the label under the span; `help:` with "did you mean … (declared at line N)".
 - A warning has the same form, with `note:` lines.
 - The command ends with one count line: `✗ 1 error, 1 warning in <root>  ·  check stopped after <time>`.
@@ -309,7 +309,7 @@ At the end:
 ❯ formula check src/net --format json
 {"event":"phase","name":"load","files":38,"ms":4.1}
 {"event":"phase","name":"check","procedures":611,"ms":41.7}
-{"event":"diagnostic","severity":"error","message":"this name is not declared",
+{"event":"diagnostic","severity":"error","message":"`adresses` is not declared",
  "place":{"file":"src/net/resolve.fm","line":42,"column":17,"length":8},
  "help":[{"message":"did you mean `addresses`?","replace":"addresses","declared":{"line":41}}]}
 {"event":"result","errors":1,"warnings":1,"ms":63}
@@ -323,7 +323,8 @@ At the end:
 ```text
 ❯ formula build long_fill.fm
 ╭─ Bug in formula ─────────────────────────────────────────────────────╮
-│ formula can't compile this call. Your code is not the cause.         │
+│ formula can't compile the call of intrinsics.refuse_lowering. Your   │
+│ code is not the cause.                                               │
 │                                                                      │
 │ code   return total + intrinsics.refuse_lowering()                   │
 │ where  long_fill.fm:7:43, in the procedure fill                      │
@@ -336,9 +337,9 @@ At the end:
 ╰──────────────────────────────────────────────────────────────────────╯
 ```
 
-- A box titled "Bug in formula": the problem in the words of the user and that the code of the user is not its cause, then the line of code and where it is, how to report the bug and the address of the issues, and, last, the line of the compiler for the developers of formula ([diagnostics.md](diagnostics.md), "Internal errors"). A legalization names its operation and the processors that the user chose: `formula can't compile this division of #simd[4]i32 values for x86-64 processors (--cpu baseline).`
+- A box titled "Bug in formula": the problem in the words of the user and that the code of the user is not its cause, then the line of code and where it is, how to report the bug and the address of the issues, and, last, the line of the compiler for the developers of formula ([diagnostics.md](diagnostics.md), "Internal errors"). The problem names its subject: the call of `intrinsics.refuse_lowering`, not "this call" ([diagnostics.md](diagnostics.md), "The form"). A legalization names its operation and the processors that the user chose: `formula can't compile the division of #simd[4]i32 values for x86-64 processors (--cpu baseline).`
 - The box is at most 72 columns wide (`INTERNAL_ERROR_BOX_WIDTH`), and its long sentences wrap at a space.
-- Re-recorded on 2026-12-10 from the real compiler, at the request of the owner: the scripted box said "The IR has no form for this construct: a fault of formula". No construct of a program is refused today, so the recorded program reaches the lowering hook `intrinsics.refuse_lowering()` ([command_line.md](command_line.md)).
+- Re-recorded on 2026-12-10 from the real compiler, at the request of the owner: the scripted box said "The IR has no form for this construct: a fault of formula". No construct of a program is refused today, so the recorded program reaches the lowering hook `intrinsics.refuse_lowering()` ([command_line.md](command_line.md)). Recorded again later that day, when the head named the callee.
 - `formula report <file>` exists and writes that case ([command_line.md](command_line.md), step 5).
 
 ## The showcase of std:term
