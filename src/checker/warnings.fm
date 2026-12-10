@@ -7,6 +7,7 @@
 
 #import "std:memory"
 #import "std:strings"
+#import "std:lang/lexer"
 #import "std:lang/parser"
 
 // A warning that the pass found, before it sorts them by their place.
@@ -16,6 +17,7 @@ Found_Warning :: struct {
 	offset:     u32,
 	length:     u32,
 	message:    string,
+	note:       string, // a note of the kind Note, or ""
 }
 
 // The warnings that the pass found: few, in the arena of the program.
@@ -44,6 +46,7 @@ check_warnings :: proc(p: ^Program) {
 		if sym.kind != .Proc || !sym.checked || sym.is_polymorphic || sym.is_expand || sym.is_foreign || sym.is_asm || sym.alias_target != 0 do continue
 		if !symbol_gets_warnings(p, sym) do continue
 		if (sym.marks & SYMBOL_MARK_UNREAD_VARIABLE) != 0 do warn_unread_variables(&found, sym)
+		if (sym.marks & SYMBOL_MARK_DEAD_WRITE) != 0 do warn_dead_writes(&found, sym)
 		if (sym.marks & SYMBOL_MARK_STATEMENT_AFTER_END) != 0 {
 			body := p.files[sym.file_index].ast.nodes[sym.decl_node].c
 			if body != parser.NO_NODE do warn_statement(&found, sym.file_index, body)
@@ -65,12 +68,13 @@ check_warnings :: proc(p: ^Program) {
 	for item, index in items {
 		if index > 0 && items[index - 1].file_index == item.file_index && items[index - 1].offset == item.offset do continue
 		program_warning_span(p, item.file_index, int(item.offset), int(item.length), item.message)
+		if len(item.note) > 0 do program_note(p, .Note, item.note)
 	}
 }
 
 // Adds a warning at the bytes `offset ..< offset + length` of the file `file_index`.
 @(private = "file")
-found_add :: proc(found: ^Found_Warnings, file_index: File_Id, offset: u32, length: u32, message: string) {
+found_add :: proc(found: ^Found_Warnings, file_index: File_Id, offset: u32, length: u32, message: string, note: string = "") {
 	p := found.program
 	if found.count == len(found.items) {
 		capacity := max(2 * len(found.items), 16)
@@ -80,7 +84,7 @@ found_add :: proc(found: ^Found_Warnings, file_index: File_Id, offset: u32, leng
 		for index in 0 ..< found.count do grown[index] = found.items[index]
 		found.items = grown
 	}
-	found.items[found.count] = Found_Warning{file_index = file_index, offset = offset, length = max(length, 1), message = message}
+	found.items[found.count] = Found_Warning{file_index = file_index, offset = offset, length = max(length, 1), message = message, note = note}
 	found.count += 1
 }
 
@@ -124,19 +128,31 @@ symbol_gets_warnings :: proc(p: ^Program, sym: ^Symbol_Info) -> bool {
 	return module_gets_warnings(p, f.module_index)
 }
 
-// True when the code of the module `module_index` gets warnings: code that the project owns. That is the root, and a
-// collection that `--collection` or `#collection` names, not `base:`, `std:` or `formula:`, and not a collection
-// that a pin of `--pins` verified, which the project does not own (src/md/features/diagnostics.md, "Warnings").
+// Marks each module whose code gets warnings: code that the project owns. That is the root, and a collection that
+// `--collection` or `#collection` names, not `base:`, `std:` or `formula:`, and not a collection that a pin of
+// `--pins` verified, which the project does not own (src/md/features/diagnostics.md, "Warnings"). The loader verified
+// the pins, and the check of a body reads the mark.
+modules_mark_warnings :: proc(p: ^Program) {
+	for module_index in 0 ..< int(p.module_count) {
+		module := &p.modules[module_index]
+		module.warnings = module_owned(p, module.collection)
+	}
+}
+
 @(private = "file")
-module_gets_warnings :: proc(p: ^Program, module_index: Module_Id) -> bool {
-	if int(module_index) >= int(p.module_count) do return false
-	collection := p.modules[module_index].collection
+module_owned :: proc(p: ^Program, collection: string) -> bool {
 	if len(collection) == 0 do return true
 	if collection == "base" || collection == "std" || collection == "formula" do return false
 	for index in 0 ..< int(p.collection_count) {
 		if p.collections[index].name == collection do return !p.collections[index].pin_verified
 	}
 	return true
+}
+
+// True when the code of the module `module_index` gets warnings (`modules_mark_warnings`).
+@(private = "file")
+module_gets_warnings :: proc(p: ^Program, module_index: Module_Id) -> bool {
+	return int(module_index) < int(p.module_count) && p.modules[module_index].warnings
 }
 
 // Gives "the variable `count` is never read" for each variable of the body of `sym` that no expression reads, at its
@@ -159,6 +175,67 @@ warn_unread_variables :: proc(found: ^Found_Warnings, sym: ^Symbol_Info) {
 		if (sym.marks & SYMBOL_MARK_SKIPPED_BRANCH) != 0 && name_count_in_span(f, local.name, sym.span_start, sym.span_end) > 1 do continue
 		found_add(found, sym.file_index, offset, u32(len(local.name)), named_message(p, "the variable ", local.name, " is never read"))
 	}
+}
+
+// Gives "the value written to `flags` is never read" for each variable of the body of `sym` with a write that no path
+// reads (`Local_Info.dead_write`, src/checker/flow.fm), at the name that the write writes, with the line of the next
+// write of the variable when the body has one.
+@(private = "file")
+warn_dead_writes :: proc(found: ^Found_Warnings, sym: ^Symbol_Info) {
+	p := found.program
+	f := &p.files[sym.file_index]
+	for lid := sym.first_local; lid < sym.first_local + sym.local_count; lid += 1 {
+		local := &p.locals[lid]
+		if local.dead_write == 0 || int(local.dead_write) >= len(f.ast.nodes) do continue
+		// A pointer to the variable can read the write.
+		if variable_address_taken(f, local.name, sym.span_start, sym.span_end) do continue
+		token_index := f.ast.nodes[local.dead_write].token
+		if int(token_index) >= len(f.ast.tokens) do continue
+		token := f.ast.tokens[token_index]
+		note := ""
+		if next := next_write_token(f, token_index, local.name, sym.span_end); next != 0 {
+			note = line_note(p, "the next write is at line ", file_location_of(p, sym.file_index, f.ast.tokens[next].start).line)
+		}
+		found_add(found, sym.file_index, token.start, token.length, named_message(p, "the value written to ", local.name, " is never read"), note)
+	}
+}
+
+// `before`, then the number `line`.
+@(private = "file")
+line_note :: proc(p: ^Program, before: string, line: int) -> string {
+	digits: [20]u8
+	count := 0
+	for value := max(line, 0); count == 0 || value > 0; value /= 10 {
+		digits[len(digits) - 1 - count] = u8('0' + value % 10)
+		count += 1
+	}
+	note := strings.builder_make(0, memory.arena_allocator(p.arena))
+	_, _ = strings.builder_write_string(&note, before)
+	_, _ = strings.builder_write_bytes(&note, digits[len(digits) - count:])
+	return strings.to_string(&note)
+}
+
+// True when a token of the kind `kind` assigns the name before it: `=`, `+=` and the other compound assignments.
+@(private = "file")
+token_kind_assigns :: proc(kind: lexer.Token_Kind) -> bool {
+	#partial switch kind {
+	case .Assign, .Plus_Assign, .Minus_Assign, .Star_Assign, .Slash_Assign, .Percent_Assign, .Percent_Percent_Assign, .Ampersand_Assign, .Pipe_Assign, .Tilde_Assign, .Ampersand_Tilde_Assign, .Shift_Left_Assign, .Shift_Right_Assign, .Logical_And_Assign, .Logical_Or_Assign:
+		return true
+	}
+	return false
+}
+
+// The first token after `after` and before the byte `end` that names `name` as the target of an assignment
+// (`name =`, `name +=`), or 0. It reads the text: a variable of the same name in an inner scope can be the one.
+@(private = "file")
+next_write_token :: proc(file: ^Source_File, after: u32, name: string, end: u32) -> u32 {
+	tokens := file.ast.tokens
+	for index := int(after) + 1; index + 1 < len(tokens) && tokens[index].start < end; index += 1 {
+		token := tokens[index]
+		if token.kind != .Identifier || int(token.length) != len(name) || !token_kind_assigns(tokens[index + 1].kind) do continue
+		if file.ast.source[token.start:token.start + token.length] == name do return u32(index)
+	}
+	return 0
 }
 
 // The count of the names `name` in the tokens of `file` between the bytes `start` and `end`.

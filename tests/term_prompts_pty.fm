@@ -1,0 +1,221 @@
+#+build linux
+#module term_prompts_pty
+
+// The prompts of std:term and its guard on a real terminal (src/md/features/terminal.md, "Raw input and the prompts"
+// and "The cursor after a signal"). A pseudo-terminal runs tests/data/term_prompt_helper.fm; the test types keys on
+// the other side and reads the screen into std:term/screen. Each wait has a bound.
+
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:sys/linux"
+#import "std:temporal"
+#import "std:term/screen"
+#import "std:testing"
+
+// The bound of each wait: it ends a hang only, as a loaded machine is slow.
+BOUND :: 10 * temporal.Second
+
+// The ioctls of a pseudo-terminal and of the modes of a terminal.
+TIOCSPTLCK :: u32(0x40045431)
+TIOCGPTN :: u32(0x80045430)
+TIOCSWINSZ :: u32(0x5414)
+TCGETS :: u32(0x5401)
+ICANON :: u32(0x2)
+ECHO :: u32(0x8)
+
+Window_Size :: struct {
+	rows:     u16,
+	columns:  u16,
+	x_pixels: u16,
+	y_pixels: u16,
+}
+
+Terminal_Modes :: struct {
+	input:      u32,
+	output:     u32,
+	control:    u32,
+	local:      u32,
+	line:       u8,
+	characters: [19]u8,
+}
+
+// A pseudo-terminal: the side of the test, the side of the program, and the screen of what the program wrote.
+Terminal :: struct {
+	master:  i32,
+	slave:   i32,
+	model:   screen.Screen,
+	process: os.Process,
+}
+
+// Builds the helper into folder.
+helper_build :: proc(t: ^testing.T, folder: string) -> (helper: string, ok: bool) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(t, found && len(compiler) > 0, "FORMULA_TEST_BIN names the compiler") do return "", false
+	helper = path.join(folder, "term_prompt_helper")
+	command := [5]string{compiler, "build", "tests/data/term_prompt_helper.fm", "-o", helper}
+	result, run_error := os.process_run(os.Process_Desc{command = command[:]})
+	if !testing.expect_value(t, run_error, os.Error.None) do return "", false
+	if !testing.expect_value(t, result.exit_code, 0) do return "", false
+	return helper, true
+}
+
+// Opens a pseudo-terminal of 80 columns and 24 rows and starts the helper on it with argument mode.
+terminal_start :: proc(t: ^testing.T, helper: string, mode: string) -> (terminal: Terminal, ok: bool) {
+	master, open_error := linux.open("/dev/ptmx", {.RDWR, .NOCTTY, .CLOEXEC})
+	if !testing.expect_value(t, open_error, linux.Errno.NONE) do return {}, false
+	unlock := i32(0)
+	number := u32(0)
+	if !testing.expect(t, i64(linux.ioctl(master, TIOCSPTLCK, uintptr(&unlock))) >= 0, "unlock the pseudo-terminal") do return {}, false
+	if !testing.expect(t, i64(linux.ioctl(master, TIOCGPTN, uintptr(&number))) >= 0, "the number of the pseudo-terminal") do return {}, false
+	size := Window_Size{rows = 24, columns = 80}
+	_ = linux.ioctl(master, TIOCSWINSZ, uintptr(&size))
+	name_buffer: [64]u8
+	builder := strings.builder_from_bytes(name_buffer[:])
+	_, _ = strings.builder_write_string(&builder, "/dev/pts/")
+	_, _ = strings.builder_write_i64(&builder, i64(number))
+	_ = strings.builder_write_byte(&builder, 0)
+	slave, slave_error := linux.open(cstring(raw_data(name_buffer[:])), {.RDWR, .NOCTTY, .CLOEXEC})
+	if !testing.expect_value(t, slave_error, linux.Errno.NONE) do return {}, false
+	terminal = Terminal{master = master, slave = slave, model = screen.screen_make(80, 0, context.allocator)}
+	side := os.File{descriptor = slave, kind = .Handle}
+	command := [2]string{helper, mode}
+	process, start_error := os.process_start(os.Process_Desc{command = command[:], stdin = side, stdout = side, stderr = side})
+	if !testing.expect_value(t, start_error, os.Error.None) do return {}, false
+	terminal.process = process
+	return terminal, true
+}
+
+// Reads what the program wrote into the screen, waiting up to timeout_milliseconds for the first byte.
+terminal_read :: proc(terminal: ^Terminal, timeout_milliseconds: i32) -> bool {
+	descriptors := [1]linux.Poll_Fd{{fd = terminal.master, events = {.In}}}
+	ready, _ := linux.poll(descriptors[:], timeout_milliseconds)
+	if ready <= 0 do return false
+	buffer: [4096]u8
+	count, _ := linux.read(terminal.master, buffer[:])
+	if count <= 0 do return false
+	_ = screen.screen_write_bytes(&terminal.model, buffer[:count])
+	return true
+}
+
+// Reads until the screen holds text, up to the bound.
+terminal_wait_for :: proc(t: ^testing.T, terminal: ^Terminal, text: string) -> bool {
+	deadline := temporal.monotonic_now()
+	for {
+		if strings.contains(screen.screen_text(&terminal.model, context.allocator), text) do return true
+		if temporal.monotonic_since(deadline) > BOUND {
+			testing.expect_value(t, screen.screen_text(&terminal.model, context.allocator), text)
+			return false
+		}
+		_ = terminal_read(terminal, 100)
+	}
+}
+
+terminal_type :: proc(t: ^testing.T, terminal: ^Terminal, keys: string) -> bool {
+	count, err := linux.write(terminal.master, transmute([]u8)keys)
+	return testing.expect(t, err == .NONE && count == len(keys), "the keys reach the terminal")
+}
+
+// Waits up to the bound for the end of the program, reads the rest of its output, and returns its exit code.
+terminal_end :: proc(t: ^testing.T, terminal: ^Terminal) -> (exit_code: int, ok: bool) {
+	state, err := os.process_wait(&terminal.process, BOUND)
+	if err != .None || !state.exited {
+		_ = os.process_kill(&terminal.process)
+		_, _ = os.process_wait(&terminal.process, BOUND)
+		testing.expect(t, false, "the program ends")
+		return 0, false
+	}
+	for terminal_read(terminal, 50) {}
+	return state.exit_code, true
+}
+
+// The modes of the terminal of the program: raw mode turns off ICANON and ECHO, and its end turns them on.
+terminal_modes :: proc(terminal: ^Terminal) -> Terminal_Modes {
+	modes: Terminal_Modes
+	_ = linux.ioctl(terminal.slave, TCGETS, uintptr(&modes))
+	return modes
+}
+
+terminal_close :: proc(terminal: ^Terminal) {
+	_ = os.process_close(&terminal.process)
+	_ = linux.close(terminal.master)
+	_ = linux.close(terminal.slave)
+	screen.screen_destroy(&terminal.model)
+}
+
+cooked :: proc(modes: Terminal_Modes) -> bool {
+	return (modes.local & ICANON) != 0 && (modes.local & ECHO) != 0
+}
+
+// Runs the helper in mode, types keys once the screen holds prompt, and checks the screen at the end, the exit code 0,
+// a visible cursor and the modes of before.
+prompt_case :: proc(t: ^testing.T, helper: string, mode: string, prompt: string, keys: string, final_screen: string) {
+	terminal, ok := terminal_start(t, helper, mode)
+	if !ok do return
+	defer terminal_close(&terminal)
+	if !terminal_wait_for(t, &terminal, prompt) do return
+	testing.expect(t, !cooked(terminal_modes(&terminal)), "the prompt reads in raw mode")
+	if !terminal_type(t, &terminal, keys) do return
+	exit_code, ended := terminal_end(t, &terminal)
+	if !ended do return
+	testing.expect_value(t, exit_code, 0)
+	testing.expect_value(t, screen.screen_fault(&terminal.model), "")
+	testing.expect_value(t, screen.screen_text(&terminal.model, context.allocator), final_screen)
+	testing.expect(t, terminal.model.cursor_visible, "the cursor shows at the end")
+	testing.expect(t, cooked(terminal_modes(&terminal)), "the modes of before come back")
+}
+
+@(test)
+the_prompts_on_a_terminal :: proc(t: ^testing.T) {
+	folder, folder_error := os.make_directory_temp("", "term_prompts_*")
+	if !testing.expect_value(t, folder_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	helper, built := helper_build(t, folder)
+	if !built do return
+
+	prompt_case(t, helper, "confirm", "? Delete the build folder? (y/N)", "y", "? Delete the build folder? yes\nanswer yes, error none")
+	prompt_case(t, helper, "choose", "wasi-wasm64p32", "j\x1b[Bk\r", "? Target windows-amd64\ntarget windows-amd64, error none")
+	// `mdule`, Home, Right, `o`, End, `s`: `modules`.
+	prompt_case(t, helper, "line", "? Name of the module", "mdule\x1b[H\x1b[Co\x1b[Fs\r", "? Name of the module modules\nname modules, error none")
+	// Ctrl-C in raw mode is a key: the prompt says cancelled and the program goes on.
+	prompt_case(t, helper, "confirm", "? Delete the build folder? (y/N)", "\x03", "? Delete the build folder? cancelled\nanswer no, error cancelled")
+}
+
+// A signal that ends the program shows the cursor that a region hid, and restores the modes that a prompt changed.
+@(test)
+a_signal_shows_the_cursor_and_restores_the_input :: proc(t: ^testing.T) {
+	folder, folder_error := os.make_directory_temp("", "term_guard_*")
+	if !testing.expect_value(t, folder_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	helper, built := helper_build(t, folder)
+	if !built do return
+
+	region, region_ok := terminal_start(t, helper, "region")
+	if region_ok {
+		defer terminal_close(&region)
+		if terminal_wait_for(t, &region, "working") {
+			testing.expect(t, !region.model.cursor_visible, "the region hides the cursor")
+			_ = linux.kill(linux.Pid(region.process.pid), .SIGTERM)
+			exit_code, ended := terminal_end(t, &region)
+			if ended {
+				testing.expect_value(t, exit_code, 128 + 15)
+				testing.expect(t, region.model.cursor_visible, "the guard shows the cursor")
+				testing.expect_value(t, screen.screen_fault(&region.model), "")
+			}
+		}
+	}
+
+	line, line_ok := terminal_start(t, helper, "line")
+	if line_ok {
+		defer terminal_close(&line)
+		if terminal_wait_for(t, &line, "? Name of the module") {
+			testing.expect(t, !cooked(terminal_modes(&line)), "the prompt reads in raw mode")
+			_ = linux.kill(linux.Pid(line.process.pid), .SIGTERM)
+			exit_code, ended := terminal_end(t, &line)
+			if ended {
+				testing.expect_value(t, exit_code, 128 + 15)
+				testing.expect(t, cooked(terminal_modes(&line)), "the guard restores the modes")
+			}
+		}
+	}
+}
