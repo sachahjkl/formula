@@ -63,7 +63,7 @@
 ## Interning
 
 - **Types are interned.** `type_intern_table` (`checker/types.fm`) holds one `Type_Id` for each shape of a structural type: a pointer, a slice, an array, a procedure type, a `#simd`. A comparison of types is a comparison of integers.
-- **Polymorphic instances are interned by their key**: the template, the type arguments and the value arguments (`poly_cache_lookup_full`, `checker/poly.fm`). One key gives one instance.
+- **Polymorphic instances are interned by their key**: the template, the type arguments and the value arguments (`poly_cache_lookup_full`, `checker/poly.fm`). One key gives one instance. A string argument is the index of its entry in the table of strings of the program, which deduplicates by content; the mangled name holds the hash of the content, not the index ([../features/string_value_parameters.md](../features/string_value_parameters.md)).
 - **An instance is a symbol with its own copy of the tree** of its template (`clone_subtree_for_expand`), with its own facts of nodes. Two instances share no facts.
 - **Names are not interned.** Each module keeps a hash table of its symbols by name (`Module_Info.sym_hash`). A lookup compares the hash, then the name.
 - **A type number is no key of order unless the program can see it.** A type number reaches an output only through `typeid`, `std:reflect` and `#run`. When a program has none of them (`program_can_parallel_intern_types`), the workers of pass 4 intern types under one lock (`Program.type_lock`), and the numbers follow the schedule. Otherwise the numbers are the ones of one thread ("The parallel check of bodies").
