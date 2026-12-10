@@ -5,7 +5,7 @@
 #import "std:strings"
 #import "std:sys/windows"
 #import "std:temporal"
-#import "std:text/utf8"
+#import "std:text/utf16"
 
 @(private)
 windows_error_to_error :: proc "contextless" (code: u32) -> Error {
@@ -21,81 +21,38 @@ windows_error_to_error :: proc "contextless" (code: u32) -> Error {
 	return .IO_Error
 }
 
-// Stack-first UTF-16 path scratch buffer with automatic fallback to `context.temp_allocator`
-// (or `heap_allocator()` if nil), eliminating arbitrary path length caps.
+// The units of text and a NUL for a call of Windows: in the stack of scratch, or in `context.temp_allocator` (the heap
+// allocator when the context has none) for a longer text; release them with `utf16.scratch_release`. With
+// normalize_separators, each `/` becomes `\`. An empty text is refused, and so is a text that holds a NUL, which
+// Windows would read cut at the NUL. A WTF-8 surrogate gives its unit back (src/md/features/utf16.md).
 @(private)
-Path_Utf16_Scratch :: struct {
-	stack_buffer: [512]u16,
-	heap_buffer:  []u16,
-	allocator:    Allocator,
-}
-
-@(private)
-utf8_to_utf16_unit_count :: proc "contextless" (text: string) -> (units: int, ok: bool) {
-	bytes := transmute([]u8)text
-	cursor := 0
-	total := 0
-	for cursor < len(bytes) {
-		if bytes[cursor] == 0 do return 0, false
-		code_point, width := utf8.decode_rune(text[cursor:])
-		if width <= 0 do return 0, false
-		cursor += width
-		total += 1 if code_point <= 0xFFFF else 2
-	}
-	return total, true
-}
-
-@(private)
-path_utf16_acquire :: proc(
-	scratch:              ^Path_Utf16_Scratch,
-	path_text:            string,
-	normalize_separators: bool = true,
-) -> (pointer: windows.wstring, unit_length: int, err: Error) {
-	if len(path_text) == 0 do return nil, 0, .Invalid_Argument
-	units, valid := utf8_to_utf16_unit_count(path_text)
-	if !valid do return nil, 0, .Invalid_Argument
-
-	needed := units + 1
-	target: []u16
-	if needed <= len(scratch.stack_buffer) {
-		target = scratch.stack_buffer[:needed]
-	} else {
-		alloc := context.temp_allocator
-		if alloc.procedure == nil do alloc = heap_allocator()
-		allocated, alloc_err := memory.make_slice_non_zeroed(u16, needed, alloc)
-		if alloc_err != .None do return nil, 0, allocator_error_to_os_error(alloc_err)
-		scratch.heap_buffer = allocated
-		scratch.allocator = alloc
-		target = allocated
-	}
-
-	out_index := 0
-	cursor := 0
-	for cursor < len(path_text) {
-		code_point, width := utf8.decode_rune(path_text[cursor:])
-		if width <= 0 do break
-		cursor += width
-		if normalize_separators && code_point == '/' do code_point = '\\'
-		if code_point <= 0xFFFF {
-			target[out_index] = u16(code_point)
-			out_index += 1
-		} else {
-			adjusted := code_point - 0x10000
-			target[out_index] = u16(0xD800 | (adjusted >> 10))
-			target[out_index + 1] = u16(0xDC00 | (adjusted & 0x3FF))
-			out_index += 2
+windows_utf16_encode :: proc(scratch: ^utf16.Scratch, text: string, normalize_separators: bool = true) -> (units: windows.wstring, err: Error) {
+	if len(text) == 0 || strings.index_byte(text, 0) >= 0 do return nil, .Invalid_Argument
+	allocator := context.temp_allocator
+	if allocator.procedure == nil do allocator = heap_allocator()
+	encoded, encode_error := utf16.scratch_encode(scratch, text, allocator)
+	if encode_error != .None do return nil, allocator_error_to_os_error(encode_error)
+	if normalize_separators {
+		for index in 0 ..< len(encoded) {
+			if encoded[index] == '/' do encoded[index] = '\\'
 		}
 	}
-	target[out_index] = 0
-	return windows.wstring(raw_data(target)), out_index, .None
+	return windows.wstring(raw_data(encoded)), .None
 }
 
+// The UTF-8 of units that Windows gave, each unpaired surrogate as WTF-8 (`utf16.Unpaired.Keep`): the text encodes back
+// to the same units, so a name that Windows gives opens again.
 @(private)
-path_utf16_release :: proc(scratch: ^Path_Utf16_Scratch) {
-	if len(scratch.heap_buffer) > 0 && scratch.allocator.procedure != nil {
-		memory.free(scratch.heap_buffer, scratch.allocator)
-		scratch.heap_buffer = nil
-	}
+windows_utf16_decode :: proc(units: []u16, allocator: Allocator) -> (text: string, err: Error) {
+	decoded, decode_error := utf16.decode_alloc(units, .Keep, allocator)
+	return decoded, allocator_error_to_os_error(decode_error)
+}
+
+// The UTF-8 of the NUL-terminated units that Windows gave, as `windows_utf16_decode` makes it.
+@(private)
+windows_utf16_decode_terminated :: proc(units: [^]u16, allocator: Allocator) -> (text: string, err: Error) {
+	if units == nil do return "", .Invalid_Argument
+	return windows_utf16_decode(units[:utf16.terminated_length(units)], allocator)
 }
 
 @(private)
@@ -132,10 +89,10 @@ platform_file_open :: proc(path: string, flags: File_Flags, perm: Permissions) -
 	has_write := .Write in flags
 	if !has_read && !has_write do has_read = true
 
-	scratch: Path_Utf16_Scratch
-	wide_path, _, path_err := path_utf16_acquire(&scratch, path, true)
+	scratch: utf16.Scratch
+	path_utf16, path_err := windows_utf16_encode(&scratch, path, true)
 	if path_err != .None do return File{}, path_err
-	defer path_utf16_release(&scratch)
+	defer utf16.scratch_release(&scratch)
 
 	desired_access: u32 = 0
 	if has_read do desired_access |= windows.GENERIC_READ
@@ -153,7 +110,7 @@ platform_file_open :: proc(path: string, flags: File_Flags, perm: Permissions) -
 	}
 
 	share_mode := windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
-	win_handle, opened := windows.file_open(wide_path, desired_access, share_mode, creation_disposition, windows.FILE_ATTRIBUTE_NORMAL)
+	win_handle, opened := windows.file_open(path_utf16, desired_access, share_mode, creation_disposition, windows.FILE_ATTRIBUTE_NORMAL)
 	if !opened do return File{}, windows_error_to_error(windows.last_error())
 
 	if .Inheritable in flags {
@@ -299,17 +256,17 @@ platform_file_size :: proc(file: File) -> (size: i64, err: Error) {
 
 @(private)
 platform_file_size_path :: proc(path: string) -> (size: i64, err: Error) {
-	scratch: Path_Utf16_Scratch
-	wide_path, _, path_err := path_utf16_acquire(&scratch, path, true)
+	scratch: utf16.Scratch
+	path_utf16, path_err := windows_utf16_encode(&scratch, path, true)
 	if path_err != .None do return 0, path_err
-	defer path_utf16_release(&scratch)
+	defer utf16.scratch_release(&scratch)
 
-	attrs := windows.file_attributes(wide_path)
+	attrs := windows.file_attributes(path_utf16)
 	if attrs == windows.INVALID_FILE_ATTRIBUTES do return 0, windows_error_to_error(windows.last_error())
 	if (attrs & windows.FILE_ATTRIBUTE_DIRECTORY) != 0 do return 0, .Invalid_File
 
 	handle, opened := windows.file_open(
-		wide_path,
+		path_utf16,
 		windows.GENERIC_READ,
 		windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE,
 		windows.OPEN_EXISTING,
@@ -364,13 +321,13 @@ platform_pipe :: proc() -> (read_file: File, write_file: File, err: Error) {
 
 @(private)
 platform_remove :: proc(path: string) -> Error {
-	scratch: Path_Utf16_Scratch
-	wide_path, _, path_err := path_utf16_acquire(&scratch, path, true)
+	scratch: utf16.Scratch
+	path_utf16, path_err := windows_utf16_encode(&scratch, path, true)
 	if path_err != .None do return path_err
-	defer path_utf16_release(&scratch)
+	defer utf16.scratch_release(&scratch)
 
-	if windows.file_delete(wide_path) do return .None
-	if windows.directory_remove(wide_path) do return .None
+	if windows.file_delete(path_utf16) do return .None
+	if windows.directory_remove(path_utf16) do return .None
 	return windows_error_to_error(windows.last_error())
 }
 
@@ -386,14 +343,14 @@ windows_remove_all_directory :: proc(directory_path: string, depth: int) -> Erro
 	}
 	_ = strings.builder_write_byte(&pattern_builder, '*')
 
-	pattern_scratch: Path_Utf16_Scratch
-	wide_pattern, _, pat_err := path_utf16_acquire(&pattern_scratch, strings.to_string(&pattern_builder), true)
+	pattern_scratch: utf16.Scratch
+	pattern_utf16, pat_err := windows_utf16_encode(&pattern_scratch, strings.to_string(&pattern_builder), true)
 	if pat_err != .None do return pat_err
-	defer path_utf16_release(&pattern_scratch)
+	defer utf16.scratch_release(&pattern_scratch)
 
 	for {
 		find_data: windows.Find_Data_W
-		find_handle, found := windows.find_first_file(wide_pattern, &find_data)
+		find_handle, found := windows.find_first_file(pattern_utf16, &find_data)
 		if !found {
 			last := windows.last_error()
 			if last == windows.ERROR_FILE_NOT_FOUND || last == windows.ERROR_NO_MORE_FILES do break
@@ -405,7 +362,7 @@ windows_remove_all_directory :: proc(directory_path: string, depth: int) -> Erro
 			is_dot := find_data.file_name[0] == '.' && find_data.file_name[1] == 0
 			is_dot_dot := find_data.file_name[0] == '.' && find_data.file_name[1] == '.' && find_data.file_name[2] == 0
 			if !is_dot && !is_dot_dot {
-				child_name, dec_err := windows_utf16_decode_z(windows.LPCWSTR(&find_data.file_name[0]), heap_allocator())
+				child_name, dec_err := windows_utf16_decode_terminated(&find_data.file_name[0], heap_allocator())
 				if dec_err != .None {
 					_ = windows.find_close(find_handle)
 					return dec_err
@@ -430,16 +387,16 @@ windows_remove_all_directory :: proc(directory_path: string, depth: int) -> Erro
 					reopen = true
 					break
 				}
-				child_scratch: Path_Utf16_Scratch
-				child_wide, _, cw_err := path_utf16_acquire(&child_scratch, child_path, true)
+				child_scratch: utf16.Scratch
+				child_utf16, cw_err := windows_utf16_encode(&child_scratch, child_path, true)
 				strings.destroy(&child_builder)
 				if cw_err != .None {
 					_ = windows.find_close(find_handle)
 					return cw_err
 				}
-				del_ok := windows.directory_remove(child_wide) if child_is_dir else windows.file_delete(child_wide)
+				del_ok := windows.directory_remove(child_utf16) if child_is_dir else windows.file_delete(child_utf16)
 				del_last := windows.last_error()
-				path_utf16_release(&child_scratch)
+				utf16.scratch_release(&child_scratch)
 				if !del_ok {
 					_ = windows.find_close(find_handle)
 					return windows_error_to_error(del_last)
@@ -454,30 +411,30 @@ windows_remove_all_directory :: proc(directory_path: string, depth: int) -> Erro
 		if !removed_any do break
 	}
 
-	dir_scratch: Path_Utf16_Scratch
-	dir_wide, _, dir_err := path_utf16_acquire(&dir_scratch, directory_path, true)
+	dir_scratch: utf16.Scratch
+	directory_utf16, dir_err := windows_utf16_encode(&dir_scratch, directory_path, true)
 	if dir_err != .None do return dir_err
-	defer path_utf16_release(&dir_scratch)
+	defer utf16.scratch_release(&dir_scratch)
 
-	if !windows.directory_remove(dir_wide) do return windows_error_to_error(windows.last_error())
+	if !windows.directory_remove(directory_utf16) do return windows_error_to_error(windows.last_error())
 	return .None
 }
 
 @(private)
 platform_remove_all :: proc(path: string) -> Error {
-	scratch: Path_Utf16_Scratch
-	wide_path, _, path_err := path_utf16_acquire(&scratch, path, true)
+	scratch: utf16.Scratch
+	path_utf16, path_err := windows_utf16_encode(&scratch, path, true)
 	if path_err != .None do return path_err
-	defer path_utf16_release(&scratch)
+	defer utf16.scratch_release(&scratch)
 
-	attributes := windows.file_attributes(wide_path)
+	attributes := windows.file_attributes(path_utf16)
 	if attributes == windows.INVALID_FILE_ATTRIBUTES do return windows_error_to_error(windows.last_error())
 	if (attributes & windows.FILE_ATTRIBUTE_DIRECTORY) == 0 {
-		if !windows.file_delete(wide_path) do return windows_error_to_error(windows.last_error())
+		if !windows.file_delete(path_utf16) do return windows_error_to_error(windows.last_error())
 		return .None
 	}
 	if (attributes & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-		if !windows.directory_remove(wide_path) do return windows_error_to_error(windows.last_error())
+		if !windows.directory_remove(path_utf16) do return windows_error_to_error(windows.last_error())
 		return .None
 	}
 	return windows_remove_all_directory(path, 0)
@@ -485,17 +442,17 @@ platform_remove_all :: proc(path: string) -> Error {
 
 @(private)
 platform_rename :: proc(old_path: string, new_path: string) -> Error {
-	old_scratch: Path_Utf16_Scratch
-	old_wide, _, old_err := path_utf16_acquire(&old_scratch, old_path, true)
+	old_scratch: utf16.Scratch
+	old_utf16, old_err := windows_utf16_encode(&old_scratch, old_path, true)
 	if old_err != .None do return old_err
-	defer path_utf16_release(&old_scratch)
+	defer utf16.scratch_release(&old_scratch)
 
-	new_scratch: Path_Utf16_Scratch
-	new_wide, _, new_err := path_utf16_acquire(&new_scratch, new_path, true)
+	new_scratch: utf16.Scratch
+	new_utf16, new_err := windows_utf16_encode(&new_scratch, new_path, true)
 	if new_err != .None do return new_err
-	defer path_utf16_release(&new_scratch)
+	defer utf16.scratch_release(&new_scratch)
 
-	if !windows.file_rename(old_wide, new_wide, windows.MOVEFILE_REPLACE_EXISTING) {
+	if !windows.file_rename(old_utf16, new_utf16, windows.MOVEFILE_REPLACE_EXISTING) {
 		return windows_error_to_error(windows.last_error())
 	}
 	return .None
@@ -534,9 +491,9 @@ windows_read_u32_le :: proc "contextless" (data: []u8, offset: int) -> u32 {
 }
 
 @(private)
-windows_symlink_target_is_dir :: proc(old_name: string, old_wide: windows.wstring, new_name: string) -> bool {
+windows_symlink_target_is_dir :: proc(old_name: string, old_utf16: windows.wstring, new_name: string) -> bool {
 	if os_path_is_absolute(old_name) {
-		attrs := windows.file_attributes(old_wide)
+		attrs := windows.file_attributes(old_utf16)
 		return attrs != windows.INVALID_FILE_ATTRIBUTES && (attrs & windows.FILE_ATTRIBUTE_DIRECTORY) != 0
 	}
 	last_sep := -1
@@ -547,44 +504,44 @@ windows_symlink_target_is_dir :: proc(old_name: string, old_wide: windows.wstrin
 		}
 	}
 	if last_sep < 0 {
-		attrs := windows.file_attributes(old_wide)
+		attrs := windows.file_attributes(old_utf16)
 		return attrs != windows.INVALID_FILE_ATTRIBUTES && (attrs & windows.FILE_ATTRIBUTE_DIRECTORY) != 0
 	}
 	resolved := strings.builder_make(last_sep + 1 + len(old_name), heap_allocator())
 	defer strings.destroy(&resolved)
 	if _, err := strings.builder_write_string(&resolved, new_name[:last_sep + 1]); err != .None do return false
 	if _, err := strings.builder_write_string(&resolved, old_name); err != .None do return false
-	probe_scratch: Path_Utf16_Scratch
-	probe_wide, _, probe_err := path_utf16_acquire(&probe_scratch, strings.to_string(&resolved), true)
+	probe_scratch: utf16.Scratch
+	probe_utf16, probe_err := windows_utf16_encode(&probe_scratch, strings.to_string(&resolved), true)
 	if probe_err != .None do return false
-	defer path_utf16_release(&probe_scratch)
-	attrs := windows.file_attributes(probe_wide)
+	defer utf16.scratch_release(&probe_scratch)
+	attrs := windows.file_attributes(probe_utf16)
 	return attrs != windows.INVALID_FILE_ATTRIBUTES && (attrs & windows.FILE_ATTRIBUTE_DIRECTORY) != 0
 }
 
 @(private)
 platform_symlink :: proc(old_name: string, new_name: string) -> Error {
-	old_scratch: Path_Utf16_Scratch
-	old_wide, _, old_err := path_utf16_acquire(&old_scratch, old_name, true)
+	old_scratch: utf16.Scratch
+	old_utf16, old_err := windows_utf16_encode(&old_scratch, old_name, true)
 	if old_err != .None do return old_err
-	defer path_utf16_release(&old_scratch)
+	defer utf16.scratch_release(&old_scratch)
 
-	new_scratch: Path_Utf16_Scratch
-	new_wide, _, new_err := path_utf16_acquire(&new_scratch, new_name, true)
+	new_scratch: utf16.Scratch
+	new_utf16, new_err := windows_utf16_encode(&new_scratch, new_name, true)
 	if new_err != .None do return new_err
-	defer path_utf16_release(&new_scratch)
+	defer utf16.scratch_release(&new_scratch)
 
 	flags := u32(0)
-	if windows_symlink_target_is_dir(old_name, old_wide, new_name) {
+	if windows_symlink_target_is_dir(old_name, old_utf16, new_name) {
 		flags |= WINDOWS_SYMBOLIC_LINK_FLAG_DIRECTORY
 	}
 
-	if bool(windows.CreateSymbolicLinkW(new_wide, old_wide, flags | WINDOWS_SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
+	if bool(windows.CreateSymbolicLinkW(new_utf16, old_utf16, flags | WINDOWS_SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
 		return .None
 	}
 	last := windows.last_error()
 	if last == windows.ERROR_INVALID_PARAMETER {
-		if bool(windows.CreateSymbolicLinkW(new_wide, old_wide, flags)) {
+		if bool(windows.CreateSymbolicLinkW(new_utf16, old_utf16, flags)) {
 			return .None
 		}
 		last = windows.last_error()
@@ -594,14 +551,14 @@ platform_symlink :: proc(old_name: string, new_name: string) -> Error {
 
 @(private)
 platform_read_link :: proc(path: string, allocator: Allocator) -> (target: string, err: Error) {
-	scratch: Path_Utf16_Scratch
-	wide_path, _, path_err := path_utf16_acquire(&scratch, path, true)
+	scratch: utf16.Scratch
+	path_utf16, path_err := windows_utf16_encode(&scratch, path, true)
 	if path_err != .None do return "", path_err
-	defer path_utf16_release(&scratch)
+	defer utf16.scratch_release(&scratch)
 
 	share_mode := windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
 	open_flags := windows.FILE_FLAG_OPEN_REPARSE_POINT | windows.FILE_FLAG_BACKUP_SEMANTICS
-	handle, opened := windows.file_open(wide_path, 0, share_mode, windows.OPEN_EXISTING, open_flags)
+	handle, opened := windows.file_open(path_utf16, 0, share_mode, windows.OPEN_EXISTING, open_flags)
 	if !opened do return "", windows_error_to_error(windows.last_error())
 	defer _ = windows.file_close(handle)
 
@@ -667,51 +624,51 @@ platform_read_link :: proc(path: string, allocator: Allocator) -> (target: strin
 			unit_count -= 4
 		}
 	}
-	return windows_utf16_decode_range(units, unit_count, allocator)
+	return windows_utf16_decode(units[:unit_count], allocator)
 }
 
 @(private)
 platform_exists :: proc(path: string) -> bool {
-	scratch: Path_Utf16_Scratch
-	wide_path, _, path_err := path_utf16_acquire(&scratch, path, true)
+	scratch: utf16.Scratch
+	path_utf16, path_err := windows_utf16_encode(&scratch, path, true)
 	if path_err != .None do return false
-	defer path_utf16_release(&scratch)
-	return windows.file_attributes(wide_path) != windows.INVALID_FILE_ATTRIBUTES
+	defer utf16.scratch_release(&scratch)
+	return windows.file_attributes(path_utf16) != windows.INVALID_FILE_ATTRIBUTES
 }
 
 @(private)
 platform_is_dir :: proc(path: string) -> bool {
-	scratch: Path_Utf16_Scratch
-	wide_path, _, path_err := path_utf16_acquire(&scratch, path, true)
+	scratch: utf16.Scratch
+	path_utf16, path_err := windows_utf16_encode(&scratch, path, true)
 	if path_err != .None do return false
-	defer path_utf16_release(&scratch)
-	attrs := windows.file_attributes(wide_path)
+	defer utf16.scratch_release(&scratch)
+	attrs := windows.file_attributes(path_utf16)
 	return attrs != windows.INVALID_FILE_ATTRIBUTES && (attrs & windows.FILE_ATTRIBUTE_DIRECTORY) != 0
 }
 
 @(private)
 platform_is_file :: proc(path: string) -> bool {
-	scratch: Path_Utf16_Scratch
-	wide_path, _, path_err := path_utf16_acquire(&scratch, path, true)
+	scratch: utf16.Scratch
+	path_utf16, path_err := windows_utf16_encode(&scratch, path, true)
 	if path_err != .None do return false
-	defer path_utf16_release(&scratch)
-	attrs := windows.file_attributes(wide_path)
+	defer utf16.scratch_release(&scratch)
+	attrs := windows.file_attributes(path_utf16)
 	return attrs != windows.INVALID_FILE_ATTRIBUTES && (attrs & windows.FILE_ATTRIBUTE_DIRECTORY) == 0
 }
 
 @(private)
 platform_stat :: proc(path: string, allocator: Allocator, follow_links: bool) -> (info: File_Info, err: Error) {
 	_ = follow_links
-	scratch: Path_Utf16_Scratch
-	wide_path, _, path_err := path_utf16_acquire(&scratch, path, true)
+	scratch: utf16.Scratch
+	path_utf16, path_err := windows_utf16_encode(&scratch, path, true)
 	if path_err != .None do return {}, path_err
-	defer path_utf16_release(&scratch)
+	defer utf16.scratch_release(&scratch)
 
-	attrs := windows.file_attributes(wide_path)
+	attrs := windows.file_attributes(path_utf16)
 	if attrs == windows.INVALID_FILE_ATTRIBUTES do return {}, windows_error_to_error(windows.last_error())
 
 	find_data: windows.Find_Data_W
-	find_handle, found := windows.find_first_file(wide_path, &find_data)
+	find_handle, found := windows.find_first_file(path_utf16, &find_data)
 	size: i64 = 0
 	mod_time: temporal.Instant
 	acc_time: temporal.Instant
