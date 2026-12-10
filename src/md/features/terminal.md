@@ -81,7 +81,7 @@ Status: **Decided on 2026-12-09 (the owner approved the design). Steps 1 and 2 a
 - **Box**: a border with a title in its top line, around a body that wraps to its width (the box of an internal error of [command_line.md](command_line.md)). A box takes the width of its widest line and of its title, up to the width that the caller gives; it wraps only past that width, and a wrap never leaves one character alone on a line when a space or a wider box can avoid it.
 - **Spinner styles**: a set of frames for each style (braille of 6 dots, braille of 8 dots, quarter circles, quadrants: `SPINNER_BRAILLE_SIX`, `SPINNER_BRAILLE_EIGHT`, `SPINNER_QUARTER_CIRCLES`, `SPINNER_QUADRANTS`, and the four in `SPINNER_STYLES`), so the jobs of one region can differ. No spinner is ASCII: a pipe shows no spinner at all.
 - **Prompts**: confirm, choose one of a list, read a line. Each needs a terminal; with none, the program gets an error, not a blocked read.
-- **A theme gives the styles by role** (accent, muted, strong, number, path, success, warning, error, help, track, and the backgrounds of the changed words of a diff, removed_background and added_background). `THEME` holds the colors of Tokyo Night on a dark background and of Tokyo Night Day on a light one.
+- **A theme gives the styles by role** (accent, muted, strong, number, path, success, warning, error, help, flag (the flags of a command line, added for scene 3 of [recordings.md](recordings.md)), track, and the backgrounds of the changed words of a diff, removed_background and added_background). `THEME` holds the colors of Tokyo Night on a dark background and of Tokyo Night Day on a light one.
 
 ## Steps
 

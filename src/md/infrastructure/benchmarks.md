@@ -47,7 +47,7 @@ Each program stresses one part of the code generator that the others do not, so 
 - **The least cost of N runs.** The noise of a host only adds cost.
 - **User cycles on one processor, on demand.** `bench --cycles` counts `cycles:u` with `perf stat`, with the process fixed on one processor by `taskset`. The other processes of a loaded host add wall time to a run, and the kernel adds its cycles; neither adds user cycles. A process on the other hardware thread of the same core still slows the run, so the least of N runs stays the measure. The wall time stays the default, because `perf` needs a kernel that allows counters to a user (`perf_event_paranoid` at most 2).
 - **Opt-in.** A timing depends on the host and its load, so `bench` is not part of `test` or of `nix flake check`.
-- **Two columns for formula.** The executable of the build program, and `formula --release run`. Both have release code; the second adds the compile, and shows a difference between the code in memory and the code of the executable.
+- **Two columns for formula.** The executable of the build program, and `formula run --release`. Both have release code; the second adds the compile, and shows a difference between the code in memory and the code of the executable.
 
 ## Refused forms
 

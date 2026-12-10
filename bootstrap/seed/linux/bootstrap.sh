@@ -99,8 +99,8 @@ echo "[Stage 5] Building linux/fm2 Formula-2 compiler using fm1 + hex2..."
 "$OUT_DIR/hex2" "$OUT_DIR/fm2.hex2" "$OUT_DIR/fm2"
 echo "  OK: fm2 built ($(wc -c < "$OUT_DIR/fm2") bytes)"
 
-echo "[Stage 6] Building Stage 1 compiler (src/driver -> stage1) using fm2..."
-(cd "$REPO_ROOT" && "$OUT_DIR/fm2" build src/driver -o "$OUT_DIR/stage1")
+echo "[Stage 6] Building Stage 1 compiler (src/stage1 -> stage1) using fm2..."
+(cd "$REPO_ROOT" && "$OUT_DIR/fm2" build src/stage1 -o "$OUT_DIR/stage1")
 echo "  OK: stage1 built ($(wc -c < "$OUT_DIR/stage1") bytes)"
 
 echo "All Linux zero-C bootstrap stages verified in $OUT_DIR."

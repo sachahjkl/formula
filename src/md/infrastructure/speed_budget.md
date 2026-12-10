@@ -81,9 +81,9 @@ At 1,000,000 lines per second, 9 effective cores and a serial part of 5% give 0.
 
 | Target | Lines | Mode | Before (`v0.6.3`) | After (Phase 1) | Speedup |
 |---|---|---|---|---|---|
-| `gui_toolkit/examples/showcase` | 263,126 | Debug (`--emit-obj`) | 2,827.8 ms | 963.1 ms | 2.94× |
-| `gui_toolkit/examples/showcase` | 263,126 | Release (`--emit-obj`) | 2,988.8 ms | 1,195.5 ms | 2.50× |
-| `gui_toolkit/examples/designer` | 280,527 | Windows Release (`--emit-obj`) | 3,128.2 ms | 1,228.1 ms | 2.55× |
+| `gui_toolkit/examples/showcase` | 263,126 | Debug (`--emit obj`) | 2,827.8 ms | 963.1 ms | 2.94× |
+| `gui_toolkit/examples/showcase` | 263,126 | Release (`--emit obj`) | 2,988.8 ms | 1,195.5 ms | 2.50× |
+| `gui_toolkit/examples/designer` | 280,527 | Windows Release (`--emit obj`) | 3,128.2 ms | 1,228.1 ms | 2.55× |
 | `src/driver` (self-host) | 70,696 | Debug | 403.0 ms | 216.4 ms | 1.86× |
 | `src/driver` (self-host) | 70,696 | Release | 495.8 ms | 277.6 ms | 1.79× |
 

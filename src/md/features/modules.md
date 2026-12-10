@@ -76,7 +76,7 @@ A module is a function of its key. The cache keeps modules by key, so a build th
 - **A hit skips the work of the output.** If each output of a workspace hits, the compile reads and hashes the source and does nothing else.
 - **This is not incremental compilation**, which [../infrastructure/compiler_architecture.md](../infrastructure/compiler_architecture.md) refuses. Incremental compilation keeps results of declarations and invalidates them on a change: a fault of the invalidation gives a wrong build. A key names everything that the output depends on, so a hit is exact by construction, and nothing is invalidated.
 
-**The test that breaks it**: build a root whose `#run` reads the input `table.bin`. Then change only `table.bin`: the cache must miss. Change one file of an included source module: miss. Change the compiler: miss. Change nothing: hit, and the option `--cache-verify` builds the module again and finds the same bytes.
+**The test that breaks it**: build a root whose `#run` reads the input `table.bin`. Then change only `table.bin`: the cache must miss. Change one file of an included source module: miss. Change the compiler: miss. Change nothing: hit, and the option `--cache verify` builds the module again and finds the same bytes.
 
 ## Refused forms
 

@@ -97,9 +97,9 @@ if errorlevel 1 exit /b 1
 if errorlevel 1 exit /b 1
 echo   OK: fm2.exe built
 
-echo [Stage 6] Building Stage 1 compiler (src\driver -^> stage1.exe) using fm2.exe...
+echo [Stage 6] Building Stage 1 compiler (src\stage1 -^> stage1.exe) using fm2.exe...
 pushd "%REPO_ROOT%"
-"%OUT_DIR%\fm2.exe" --target windows build src\driver -o "%OUT_DIR%\stage1.exe"
+"%OUT_DIR%\fm2.exe" --target windows build src\stage1 -o "%OUT_DIR%\stage1.exe"
 set "STAGE1_ERR=%ERRORLEVEL%"
 popd
 if not "%STAGE1_ERR%"=="0" exit /b %STAGE1_ERR%

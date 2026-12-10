@@ -10,15 +10,15 @@ Bootstrap the compiler and pure-Formula project tool (`tools/formulatool/`) from
 mkdir -p build/selfhost
 sh bootstrap/seed/linux/bootstrap.sh build/selfhost
 ./build/selfhost/stage1 --threads 1 build src/driver -o build/selfhost/stage2
-./build/selfhost/stage2 --release build src/driver -o build/selfhost/stage3_release
-./build/selfhost/stage3_release --release --out build build tools/formulatool/build.fm
+./build/selfhost/stage2 build src/driver -o build/selfhost/stage3_release --release
+./build/selfhost/stage3_release build tools/formulatool/build.fm --release --out build
 ```
 
 Then run `./build/formulatool <command>`:
 
 - `check`: checks `CHANGELOG.md`, `changelog.d/` fragments, `ROADMAP.md`, `library/` `Allocator` API rules (`stdlib_api_check`), and repository hygiene (`repo_hygiene_check`).
 - `build [--release]`: runs the zero-C Trusting-Trust seed chain (`bootstrap/seed/` -> `stage1`) and verifies the debug (`stage2 == stage3`) and release (`stage3_release == stage4_release`) fixed points under `build/selfhost/`.
-- `selfhost_test`: builds the pure-Formula compiler (`src/`) from `bootstrap/seed/` through verified debug (`stage2 == stage3`) and `--release` (`stage3_release == stage4_release`) fixed points, PE32+, Modus v9 `.module`, `--emit-obj`, `formulatool_stage2`, and the full `tests/*.fm` suite.
+- `selfhost_test`: builds the pure-Formula compiler (`src/`) from `bootstrap/seed/` through verified debug (`stage2 == stage3`) and `--release` (`stage3_release == stage4_release`) fixed points, PE32+, Modus v9 `.module`, `--emit obj`, `formulatool_stage2`, and the full `tests/*.fm` suite.
 - `test [--release]`: bootstraps from `bootstrap/seed/` through verified fixed points, runs all `tests/*.fm` and `tests/language/*.fm` (debug + `--release`), checks `--threads 1 == 16` determinism and the retry of procedures on the main thread (`--worker-code-bytes`), and runs CLI, examples, EFI, Windows PE32+, visualiser, `stdlib_os`, `image_gen`, `http_server`, self-hosting, `self_tool`, Raylib, Modus integration tests (when `MODUS_SOURCE` is available), `module_run`, ELF symbols, and docs/site checks exclusively on self-hosted `stage3_release`.
 - `fuzz [--count N] [--seed S]`: runs the deterministic crash fuzzer and differential optimizer/backend fuzzer (`debug == release == #run`) on self-hosted `stage3_release`.
 - `measure`: generates a 1,000,000-line corpus (`build/corpus.fm`) and times every phase of self-hosted `stage3_release`.

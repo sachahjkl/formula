@@ -31,16 +31,19 @@ nix develop
 
 ### Self-Hosted Compiler (`formula`)
 
-Flags can appear before or after the subcommand:
+The global flags (`--color`, `--format`, `--threads`, `-q`, `-v`) come before or after the command. The flags of a command come after its name: `formula build app.fm --release`. `formula --help` lists the commands and `formula <command> --help` the flags of one.
 
 | Option | Purpose |
 |---|---|
-| `--release`, `-O2` | Enable release optimizations (inlining, SROA, GVN, LICM, SSE2/SLP vectorization, tail-call elimination, register allocation). |
+| `-O`, `--release` | Enable release optimizations (inlining, SROA, GVN, LICM, SSE2/SLP vectorization, tail-call elimination, register allocation). |
 | `--no-simd` | Disable implicit SIMD and XMM instructions (required for OS kernels). |
-| `--target linux\|windows\|modus` | Select the target OS (`--target=...` also accepted). |
-| `-o <path>`, `--out <path>` | Set the output executable path or the build output directory (`--out=...` also accepted). |
-| `--collection name=folder` | Bind `#import "name:path"` to `folder` (`--collection=...` also accepted). Repeat for multiple collections. |
+| `--target linux\|windows\|modus\|wasm64p32` | Select the target OS (`--target=...` also accepted). |
+| `--cpu baseline\|x86-64-v3\|x86-64-v4\|native` | Select the instructions of the processor. |
+| `-o <path>`, `--out <path>` | Set the output file or the build output directory; the default is the name of the root. |
+| `--emit exe\|obj\|module\|ir` | Write an executable, a relocatable object, a Modus module or the IR. |
+| `--collection name=folder` | Bind `#import "name:path"` to `folder`. Repeat for multiple collections. |
 | `--define NAME=value`, `-D NAME=value` | Define a compile-time constant read by `#config(NAME, default)`. Bare `-D NAME` sets `true`. |
+| `--cache auto\|always\|never\|verify` | Reuse an output built before; `auto` with `-o`. |
 | `--private` | Include private declarations in `formula docs` output. |
 | `--` | Pass all remaining arguments directly to the executed program in `formula run`. |
 
@@ -51,15 +54,16 @@ Subcommands:
 | `formula check <root>` | Parse and typecheck a `.fm` file or module directory without emitting output. |
 | `formula run <file> [proc] [args...]` | Compile and execute `proc` (`main` by default). |
 | `formula build <root> [-o <path>] [--target ...]` | Compile an executable or Modus `.module`, or run a `build.fm` build program with top-level `#run`. |
-| `formula test [--write-ir] <file\|dir>` | Run one `.fm` test file or every `.fm` test file in a directory: `@(test)` procedures, `// expected-error:` annotations, `// ir:` patterns (`--write-ir` writes the current IR into them). |
-| `formula docs [--private] <target>` | Emit JSON API documentation for a module directory or `base:` package. |
-| `formula tokens <file>` | Emit lexer token spans and syntax classes as JSON. |
-| `formula code <root>` | Print generated x86-64 machine code per procedure in hexadecimal. |
+| `formula test <file\|dir> [--write-ir]` | Run one `.fm` test file or every `.fm` test file in a directory: `@(test)` procedures, `// expected-error:` annotations, `// ir:` patterns (`--write-ir` writes the current IR into them). |
+| `formula docs <target> [--private]` | Emit JSON API documentation for a module directory or `base:` package. |
 | `formula ir <file> [proc]` | Print SSA IR per procedure (debug or `--release`). |
-| `formula measure [--trace <file.json>] <file>` | Print compile time per compiler phase; `--trace` writes a Perfetto trace of the phases and of each procedure. |
-| `formula version` / `--version` / `-V` | Print compiler version (`formula 0.9.4`). |
+| `formula measure <file> [--trace <file.json>]` | Print compile time per compiler phase; `--trace` writes a Perfetto trace of the phases and of each procedure. |
+| `formula fmt <path...> [--check] [-w]` | Format source files. |
+| `formula upgrade` | Install a signed release. |
+| `formula completion bash\|zsh\|fish\|powershell` | Print the completion script of a shell. |
+| `formula --version` | Print compiler version (`formula 0.9.4`). |
 
-Note: the C11 bootstrap compiler (`bootstrap/formula.c`) additionally accepts `--impure` (opt-in native W^X x86-64 `#run` for host GUI tooling such as `examples/visualiser`), `--threads N`, `--schedule-seed N`, and `--chunk-tokens N`.
+The commands `tokens` (token spans as JSON), `code` (machine code in hexadecimal), `pins` and `lpf` (the language provider) serve the project tool, the site and the editors; the help does not list them.
 
 ### Project Tool (`./build/formulatool <command>`)
 

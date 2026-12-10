@@ -4,7 +4,7 @@
 
 - **The compiler** reads Formula source and writes x86-64 machine code for Linux, Windows and Modus, and WebAssembly modules.
 - **The targets of speed**: debug at 1,000,000 lines per second (floor 300,000), release at 300,000 lines per second with code at most 1.5 times the time of LLVM on the measure runs of modus ([speed_budget.md](speed_budget.md)).
-- **This file describes the self-hosted compiler** in `src/`: `src/checker`, `src/ir`, `src/codegen` and `src/driver`, with the lexer and the parser in `library/lang` ([selfhost.md](selfhost.md)). The seed chain has its own design ([bootstrap_seed.md](bootstrap_seed.md)).
+- **This file describes the self-hosted compiler** in `src/`: `src/checker`, `src/ir`, `src/codegen`, `src/commands` (the commands as procedures) and `src/driver` (the command line), with the lexer and the parser in `library/lang` ([selfhost.md](selfhost.md)). The seed chain has its own design ([bootstrap_seed.md](bootstrap_seed.md)).
 
 ## Constraints
 
@@ -40,7 +40,7 @@
 
 - **The data between the stages**: `Ast` (`library/lang/parser/parser.fm`), `Program` (`src/checker/program.fm`), `Ir_Function` (`src/ir/ir.fm`), `X64_Allocation` (`src/ir/x64_ra.fm`) and `Codegen` with its `Byte_Buffer` (`src/codegen/state.fm`). [one_ir.md](one_ir.md) gives the contract of each stage.
 - **Bodies on demand.** A program with no top-level `#run` checks only the bodies that its roots reach: the entry, the exports, the `#init` procedures and the tests (`check_pass4_demand_driven`). A breadth-first walk finds them, with a Bloom filter of the names of each module. Code generation emits the reachable procedures only.
-- **The build cache** (`src/driver/cache.fm`) skips the whole pipeline on a hit by key ([../features/modules.md](../features/modules.md)).
+- **The build cache** (`src/commands/cache.fm`) skips the whole pipeline on a hit by key ([../features/modules.md](../features/modules.md)).
 
 ## Memory
 
@@ -146,7 +146,7 @@ A small set, chosen for the code that modus is: many small procedures, records p
 
 ## Outputs and debug information
 
-- **The compiler writes**: static ELF64 executables and relocatable `ET_REL` objects (`elf_obj.fm`, `--emit-obj`), PE32+ executables and COFF objects (`pe.fm`, `coff_obj.fm`, `--target windows`), Modus `.module` files (`modus.fm`, `--target modus`), the images of a workspace for build programs (`workspace_img.fm`) and WASM modules (`--target wasm64p32`).
+- **The compiler writes**: static ELF64 executables and relocatable `ET_REL` objects (`elf_obj.fm`, `--emit obj`), PE32+ executables and COFF objects (`pe.fm`, `coff_obj.fm`, `--target windows`), Modus `.module` files (`modus.fm`, `--target modus`), the images of a workspace for build programs (`workspace_img.fm`) and WASM modules (`--target wasm64p32`).
 - **A build program writes the other formats** from the image of a workspace, with a writer of the library: `examples/efi_hello` writes its EFI application with `std:binary/pe` ([outputs.md](outputs.md)).
 - **WASM is a second AST backend today** (`src/codegen/wasm_*.fm`). Step 6 of [one_ir.md](one_ir.md) makes it a second selector of the IR.
 - **The code of a procedure reaches other symbols only through patches.** The merge copies its bytes and moves its patches, so its bytes do not depend on the worker or on the code before it.

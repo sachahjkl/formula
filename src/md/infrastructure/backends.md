@@ -106,7 +106,7 @@ base:compiler                                                       workspaces, 
 ```
 
 - **`formula:` maps to `src/`**, as `std:` maps to `library/`. No file moves, the imports inside the compiler stay relative, and the seed does not change. The release archive ships `src/` next to `library/`, and `formula upgrade` replaces both.
-- **`src/driver` stays private**: the command line and its globals (`g_release_mode` and the others) are no API.
+- **`src/driver` stays private**: the command line is no API. The commands are: `src/commands` holds one procedure for each command, with a record of options and no global ([../features/command_line.md](../features/command_line.md)), and becomes `formula:commands` with this step.
 - **The dependencies go one way**: `std:` ← `formula:` ← `src/driver`. `std:` never imports `formula:`.
 - **The docs site lists `formula:`**, with its contract on each page.
 - Refused: **the compiler in `std:`.** The compiler passes `^memory.Arena` with marks and resets in its hot paths. `stdlib_api_check` forbids that in `std:`, and an `Allocator` adds an indirect call to each allocation. After 1.0, `std:` is stable; the compiler cannot promise that.

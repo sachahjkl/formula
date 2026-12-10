@@ -102,10 +102,10 @@ if ($LASTEXITCODE -ne 0) { throw "fm1.exe failed building fm2.hex2" }
 if ($LASTEXITCODE -ne 0) { throw "hex2.exe failed linking fm2.exe" }
 Write-Host "OK [Stage 5]: fm2.exe built"
 
-# Stage 6: stage1.exe (src\driver -> stage1.exe)
+# Stage 6: stage1.exe (src\stage1 -> stage1.exe)
 Push-Location $RepoRoot
 try {
-    & (Join-Path $OutDir "fm2.exe") --target windows build src\driver -o (Join-Path $OutDir "stage1.exe")
+    & (Join-Path $OutDir "fm2.exe") --target windows build src\stage1 -o (Join-Path $OutDir "stage1.exe")
     if ($LASTEXITCODE -ne 0) { throw "fm2.exe failed building stage1.exe" }
 } finally {
     Pop-Location

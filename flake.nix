@@ -36,8 +36,8 @@
         ./build/selfhost/stage1 --threads 1 build src/driver -o build/selfhost/stage2
         ./build/selfhost/stage2 build src/driver -o build/selfhost/stage3
         cmp -s build/selfhost/stage2 build/selfhost/stage3
-        ./build/selfhost/stage2 --release build src/driver -o build/selfhost/stage3_release
-        ./build/selfhost/stage3_release --release build src/driver -o build/selfhost/stage4_release
+        ./build/selfhost/stage2 build src/driver -o build/selfhost/stage3_release --release
+        ./build/selfhost/stage3_release build src/driver -o build/selfhost/stage4_release --release
         cmp -s build/selfhost/stage3_release build/selfhost/stage4_release
         cp build/selfhost/stage3_release formula
         runHook postBuild
@@ -144,7 +144,7 @@
       # changelog fragments and the roadmap, bootstraps the compiler from
       # `bootstrap/seed/`, and runs the full test, example, self-hosting,
       # Raylib, and docs/site suite. `pkgs.raylib` and `pkgs.stdenv.cc` are
-      # included only for the Raylib and `--emit-obj` C-linking integration tests.
+      # included only for the Raylib and `--emit obj` C-linking integration tests.
       project = pkgs.runCommand "formula-project" {nativeBuildInputs = [pkgs.raylib pkgs.stdenv.cc];} ''
         export HOME=$TMPDIR
         cp -r ${./.} $TMPDIR/source
@@ -153,8 +153,8 @@
         mkdir -p build/selfhost
         sh bootstrap/seed/linux/bootstrap.sh build/selfhost
         ./build/selfhost/stage1 --threads 1 build src/driver -o build/selfhost/stage2
-        ./build/selfhost/stage2 --release build src/driver -o build/selfhost/stage3_release
-        ./build/selfhost/stage3_release --release --out build build tools/formulatool/build.fm
+        ./build/selfhost/stage2 build src/driver -o build/selfhost/stage3_release --release
+        ./build/selfhost/stage3_release build tools/formulatool/build.fm --release --out build
         export RAYLIB_LIB=${pkgs.raylib}/lib
         ./build/formulatool check
         ./build/formulatool test

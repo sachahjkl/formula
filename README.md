@@ -88,15 +88,17 @@ Self-contained x86-64 archives bundle the standalone compiler binary, the comple
 ## Command-Line Interface
 
 ```sh
-formula version                           # print compiler version
+formula --help                            # list the commands and the global flags
+formula build --help                      # list the flags of a command
 formula check path/to/file.fm             # parse and typecheck
 formula test tests                        # run the @(test) procedures, error annotations and IR patterns
 formula run examples/hello/hello.fm       # compile and execute
 formula build examples/hello/build.fm     # run a Formula build program
-formula --release build app/build.fm      # enable the release optimizer
-formula --target windows build app.fm     # emit a Windows PE32+ executable
-formula --no-simd build kernel/build.fm   # forbid implicit XMM/SIMD instructions
-formula docs library/sys/abi                  # emit JSON API documentation
+formula build app/build.fm --release      # enable the release optimizer
+formula build app.fm --target windows     # emit a Windows PE32+ executable
+formula build kernel/build.fm --no-simd   # forbid implicit XMM/SIMD instructions
+formula docs library/sys/abi              # emit JSON API documentation
+source <(formula completion bash)         # complete commands, flags and values in bash
 ```
 
 ## Standard Library (84 Modules)
@@ -135,12 +137,12 @@ sh bootstrap/seed/linux/bootstrap.sh build/selfhost
 ./build/selfhost/stage1 --threads 1 build src/driver -o build/selfhost/stage2
 ./build/selfhost/stage2 build src/driver -o build/selfhost/stage3
 cmp build/selfhost/stage2 build/selfhost/stage3
-./build/selfhost/stage2 --release build src/driver -o build/selfhost/stage3_release
-./build/selfhost/stage3_release --release build src/driver -o build/selfhost/stage4_release
+./build/selfhost/stage2 build src/driver -o build/selfhost/stage3_release --release
+./build/selfhost/stage3_release build src/driver -o build/selfhost/stage4_release --release
 cmp build/selfhost/stage3_release build/selfhost/stage4_release
 
 # 3. Build the project tool and run the complete verification suite
-./build/selfhost/stage3_release --release --out build build tools/formulatool/build.fm
+./build/selfhost/stage3_release build tools/formulatool/build.fm --release --out build
 ./build/formulatool test
 ```
 
@@ -150,8 +152,8 @@ cmp build/selfhost/stage3_release build/selfhost/stage4_release
 New-Item -ItemType Directory -Force -Path build\selfhost | Out-Null
 powershell -ExecutionPolicy Bypass -File bootstrap\seed\windows\bootstrap.ps1 build\selfhost
 .\build\selfhost\stage1.exe --threads 1 build src\driver -o build\selfhost\stage2.exe
-.\build\selfhost\stage2.exe --release build src\driver -o build\selfhost\stage3_release.exe
-.\build\selfhost\stage3_release.exe --release --out build build tools\formulatool\build.fm
+.\build\selfhost\stage2.exe build src\driver -o build\selfhost\stage3_release.exe --release
+.\build\selfhost\stage3_release.exe build tools\formulatool\build.fm --release --out build
 .\build\formulatool.exe test
 ```
 

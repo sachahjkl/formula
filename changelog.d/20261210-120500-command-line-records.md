@@ -1,0 +1,3 @@
+type: Changed
+
+**`std:command_line` reads records of options**: `command_line.parse` fills a record of global flags and the record of a command from `[]string`, with the long flag from the name of each field, the kind of value from its type, and the short form, the group and the help from its note `command_line.Flag`; the same records give the help (`write_program_help`, `write_command_help`), the typed errors with the closest name (`error_message`) and the completion scripts (`write_completion`). `Flag_Spec`, `Command_Spec` and `format_help` are gone, and a flag of a command with the name of a global flag fails the compile.

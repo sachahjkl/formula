@@ -28,18 +28,18 @@ Compile and run it with `formula run hello.fm`. To typecheck without emitting ou
 | `formula run <file> [proc] [args...]` | Compiles and runs `proc` (`main` by default). |
 | `formula build <root> [-o <path>]` | Compiles an executable or Modus `.module`, or runs a `build.fm` build program with top-level `#run`. |
 | `formula test <file\|dir>` | Runs one `.fm` test file or every `.fm` test file in a directory. |
-| `formula docs [--private] <target>` | Emits JSON API documentation for a module directory or `base:` package. |
+| `formula docs <target> [--private]` | Emits JSON API documentation for a module directory or `base:` package. |
 | `formula tokens <file>` | Emits lexer token spans and syntax classes as JSON. |
-| `formula code <root>` | Prints generated x86-64 machine code per procedure in hexadecimal. |
 | `formula ir <file> [proc]` | Prints SSA IR per procedure. |
 | `formula measure [--trace <file.json>] <file>` | Prints compile time for each compiler phase. `--trace` also writes a Chrome trace, which Perfetto opens: the phases, and the code generation of each procedure on its worker thread. |
-| `formula version` | Prints the compiler version. |
+| `formula completion <shell>` | Prints the completion script of bash, zsh, fish or PowerShell. |
+| `formula --version` | Prints the compiler version. |
 
-Key flags:
+Key flags (the flags of a command come after its name; `formula <command> --help` lists them):
 
-- `--release` (or `-O2`): enables release optimization passes.
+- `-O` (or `--release`): enables release optimization passes.
 - `--no-simd`: disables implicit SIMD and XMM instructions.
-- `--target linux|windows|modus`: selects the target OS.
+- `--target linux|windows|modus|wasm64p32`: selects the target OS.
 - `--collection name=folder`: binds `#import "name:path"`.
 - `--define NAME=value` (or `-D NAME=value`): defines a `#config(NAME, default)` constant.
 - `-o <path>` (or `--out <path>`): sets the output file or build output directory.
