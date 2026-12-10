@@ -1,251 +1,811 @@
 #module commands
 
-// Deterministic crash and differential compiler fuzzer (`fuzz [--count N]
-// [--seed S]`):
-// - Part A (crash): feeds randomized token soup, mutated real `tests/*.fm`
-//   files, and adversarial corner cases into `formula code` on self-hosted
-//   `stage3_release`, asserting zero crashes or hangs.
-// - Part B (differential): generates valid self-checking Formula programs
-//   with loops, conditionals, bitwise/arithmetic ops, and structs, verifying
-//   `debug == release == #run`.
+// `fuzz [--count N] [--seed S] [--seconds N]`: the fuzzer of the compiler (src/md/infrastructure/fuzzing.md).
+// Each case generates a valid program from its seed (`fuzz.program_generate`), builds it in each way that the host
+// allows and runs each build: each run must print the same checksum, and the builds that must give the same bytes
+// must. Then it mutates the program or a file of `tests/` and builds the mutant: the compiler may refuse it, but must
+// not crash, hang or give an internal error. A finding is reduced with `std:lang/reduce` and written with its seed and
+// its commands under `build/fuzz/findings/`.
 
+#import "base:target"
 #import "std:collections"
 #import "std:format"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "std:lang/reduce"
 #import "std:memory"
+#import "std:os"
 #import "std:strings"
+#import "std:temporal"
+#import "fuzz"
 
 FUZZ_DEFAULT_COUNT :: 100
 FUZZ_DEFAULT_SEED  :: u64(1)
 
-Fuzz_Rng :: struct {
-	state: u64,
+// The time bound of one build: about ten times the slowest build measured, 2.1 s for a generated program and 3.1 s
+// for a file of tests/, eight builds at a time (src/md/infrastructure/fuzzing.md, "Measures").
+FUZZ_BUILD_SECONDS :: 30
+// The time bound of one run: the slowest run of a generated program took 47 ms, and Wine starts a program in 40 to
+// 80 ms once its server runs; 10 s leaves room for a loaded machine of CI.
+FUZZ_RUN_SECONDS :: 10
+// The first start of Wine writes its prefix: 11.7 s on the machine of the owner, ten times that on a slow runner.
+FUZZ_WINE_FIRST_SECONDS :: 120
+// The tries of one reduction, as `formula report`. A reduction of a generated program of 400 lines converges in about
+// 1,200 tries and 90 s, as most candidates fail the check in about 20 ms (src/md/infrastructure/fuzzing.md, "Measures").
+FUZZ_REDUCTION_TRIES :: 2000
+// A reduction of a hang waits for the time bound at each try, so it gets fewer.
+FUZZ_HANG_REDUCTION_TRIES :: 20
+// The time of one reduction. A reduction of a miscompile ends in about 90 s, but a build that crashes after 40 s, as
+// a mutant of seed 1521 did, makes each try that long: 2,000 tries would take a day. Past 300 s the reduction keeps the
+// smallest case so far.
+FUZZ_REDUCTION_SECONDS :: 300
+// The findings of one signature that a run reduces. A signature names a line of the compiler or the two builds that
+// differ; three reduced cases show whether they have one cause.
+FUZZ_REDUCTIONS_PER_SIGNATURE :: 3
+// The signatures that a run tells apart; the findings past them count, unreduced.
+FUZZ_MAXIMUM_SIGNATURES :: 64
+// The ways to build a program.
+FUZZ_MAXIMUM_ORACLES :: 10
+
+// One way to build the program: the flags of `formula build`, and what its output must give.
+Fuzz_Oracle :: struct {
+	name:          string,
+	threads:       string,
+	flags:         [6]string,
+	flag_count:    int,
+	// The oracle whose output this one must equal byte for byte, or -1: the build then runs and prints the checksum.
+	same_bytes_as: int,
+	// The program is for Windows and runs under Wine.
+	windows:       bool,
+	// The build of a mutant: an object file, so that a file of tests/ with no `main` reaches the code generator.
+	mutant:        bool,
 }
 
-fuzz_rng_make :: proc "contextless" (seed: u64) -> Fuzz_Rng {
-	return Fuzz_Rng{state = seed ~ 0x9E3779B97F4A7C15}
+Fuzz_Class :: enum u8 {
+	Miscompile,
+	Crash,
+	Internal_Error,
+	Hang,
+	Determinism,
+	// The compiler refuses a generated program: a fault of the generator or of the checker.
+	Refusal,
 }
 
-fuzz_rng_next :: proc "contextless" (rng: ^Fuzz_Rng) -> u64 {
-	rng.state += 0x9E3779B97F4A7C15
-	z := rng.state
-	z = (z ~ (z >> 30)) * 0xBF58476D1CE4E5B9
-	z = (z ~ (z >> 27)) * 0x94D049BB133111EB
-	return z ~ (z >> 31)
+FUZZ_CLASS_NAMES :: [6]string{"miscompile", "crash", "internal-error", "hang", "determinism", "refusal"}
+
+Fuzz_Finding :: struct {
+	class:     Fuzz_Class,
+	signature: string,
+	seed:      u64,
+	// The oracle that fails; for a difference, first is the reference and second the one that differs.
+	first:     int,
+	second:    int,
+	mutant:    bool,
+	// The build that differs printed no checksum: it trapped, or ran past its time bound.
+	trapped:   bool,
+	// What the case showed, for the record of the finding.
+	detail:    string,
 }
 
-fuzz_rng_int :: proc "contextless" (rng: ^Fuzz_Rng, limit: int) -> int {
-	if limit <= 1 do return 0
-	return int(fuzz_rng_next(rng) % u64(limit))
+Fuzz_Signature :: struct {
+	text:     string,
+	findings: int,
+	reduced:  int,
 }
 
-fuzz_has_fault :: proc "contextless" (stdout_text: string, stderr_text: string) -> bool {
-	return strings.contains(stdout_text, "fault of the compiler") ||
-		strings.contains(stderr_text, "fault of the compiler")
+Fuzz_Run :: struct {
+	arena:           ^memory.Growing_Arena,
+	root:            string,
+	compiler:        string,
+	wine:            string,
+	folder:          string,
+	findings_folder: string,
+	oracles:         [FUZZ_MAXIMUM_ORACLES]Fuzz_Oracle,
+	oracle_count:    int,
+	mutant_debug:    int,
+	mutant_release:  int,
+	corpus:          []string,
+	signatures:      [FUZZ_MAXIMUM_SIGNATURES]Fuzz_Signature,
+	signature_count: int,
+	findings:        int,
+	wine_started:    bool,
+	// The mutants that ran `#run` code to the time bound: the interpreter stops `#run` code only at its step limit,
+	// after minutes, so such a mutant is no hang of the compiler.
+	slow_runs:       int,
 }
 
-fuzz_token_piece :: proc "contextless" (index: int) -> string {
-	switch index % 32 {
-	case 0:  return "#module "
-	case 1:  return "proc("
-	case 2:  return " :: "
-	case 3:  return " := "
-	case 4:  return " -> "
-	case 5:  return "struct { "
-	case 6:  return "union { "
-	case 7:  return "enum { "
-	case 8:  return "if "
-	case 9:  return "for "
-	case 10: return "switch "
-	case 11: return "return "
-	case 12: return "defer "
-	case 13: return "or_return "
-	case 14: return "#run "
-	case 15: return "#assert("
-	case 16: return "int"
-	case 17: return "i64"
-	case 18: return "u8"
-	case 19: return "f64"
-	case 20: return "[]u8"
-	case 21: return "^int"
-	case 22: return "a"
-	case 23: return "b"
-	case 24: return "0"
-	case 25: return "42"
-	case 26: return "{"
-	case 27: return "}"
-	case 28: return ")"
-	case 29: return ","
-	case 30: return "\n"
-	case:    return "+ - * / % & | ~ << >> == != < <= "
+// The result of a process with a time bound.
+Fuzz_Result :: struct {
+	started:   bool,
+	timed_out: bool,
+	exit_code: int,
+	output:    string,
+	errors:    string,
+}
+
+// `fuzz`: runs count cases from start_seed, or until seconds pass when seconds is not 0.
+command_fuzz :: proc(arena: ^memory.Growing_Arena, repo_root: string, count: int, start_seed: u64, seconds: int) -> int {
+	compiler, compiler_ok := ensure_selfhost_release(arena, repo_root, false)
+	if !compiler_ok do return 1
+	run := Fuzz_Run{arena = arena, root = repo_root, compiler = compiler}
+	folder, folder_ok := join_repo_path(arena, repo_root, "build/fuzz/case")
+	findings_folder, findings_ok := join_repo_path(arena, repo_root, "build/fuzz/findings")
+	if !folder_ok || !findings_ok do return 1
+	run.folder = folder
+	run.findings_folder = findings_folder
+	// Each run writes its own findings: a seed replays one.
+	if os.exists(findings_folder) && !remove_tree(arena, findings_folder) do return 1
+	if !make_directory_all(arena, folder) || !make_directory_all(arena, findings_folder) do return 1
+	if !fuzz_corpus(&run) do return 1
+	fuzz_oracles(&run)
+
+	names := strings.builder_make(0, memory.growing_arena_allocator(arena))
+	for index in 0 ..< run.oracle_count {
+		if run.oracles[index].mutant do continue
+		if index > 0 do _ = append_str(&names, ", ")
+		_ = append_str(&names, run.oracles[index].name)
 	}
+	format.println("fuzz: seeds from {}, builds: {}", start_seed, strings.to_string(&names))
+
+	started := temporal.monotonic_now()
+	cases := 0
+	for index in 0 ..< count {
+		if seconds > 0 && temporal.monotonic_since(started) >= temporal.Duration(seconds) * temporal.Second do break
+		mark := memory.growing_arena_mark(arena)
+		ok := fuzz_case(&run, start_seed + u64(index))
+		memory.growing_arena_reset(arena, mark)
+		if !ok do return 1
+		cases += 1
+		if cases % 100 == 0 do format.println("fuzz: {} cases, {} findings", cases, run.findings)
+	}
+	elapsed := f64(temporal.monotonic_since(started)) / f64(temporal.Second)
+	format.println("fuzz: {} cases in {} s ({} a minute), {} findings of {} signatures, {} slow #run mutants", cases, i64(elapsed), i64(f64(cases) * 60 / max(elapsed, 1)), run.findings, run.signature_count, run.slow_runs)
+	for index in 0 ..< run.signature_count {
+		signature := run.signatures[index]
+		format.println("  {} x {}", signature.findings, signature.text)
+	}
+	if run.findings == 0 do return 0
+	format.eprintln("formulatool: fuzz found {} faults of the compiler, of {} signatures; their cases are in {}", run.findings, run.signature_count, findings_folder)
+	return 1
 }
 
-fuzz_generate_crash_case :: proc(arena: ^memory.Growing_Arena, rng: ^Fuzz_Rng, seed_files: []string) -> (source: string, ok: bool) {
-	mode := fuzz_rng_int(rng, 3)
-	if mode == 0 && len(seed_files) > 0 {
-		// Mutate a real test file by splicing/corrupting bytes.
-		picked := seed_files[fuzz_rng_int(rng, len(seed_files))]
-		raw, read_ok := read_file_bytes(arena, picked)
-		if read_ok && len(raw) > 0 {
-			mut, alloc_ok := memory.growing_arena_clone_bytes(arena, raw)
-			if !alloc_ok do return "", out_of_memory()
-			mutations := 1 + fuzz_rng_int(rng, 16)
-			for _ in 0 ..< mutations {
-				pos := fuzz_rng_int(rng, len(mut))
-				kind := fuzz_rng_int(rng, 3)
-				if kind == 0 {
-					mut[pos] = u8(fuzz_rng_next(rng) & 0xFF)
-				} else if kind == 1 {
-					mut[pos] = u8(32 + fuzz_rng_int(rng, 95))
-				} else {
-					mut[pos] = '\n'
-				}
-			}
-			return transmute(string)mut, true
-		}
-	}
-
-	b := strings.builder_make(0, memory.growing_arena_allocator(arena))
-	if !append_str(&b, "#module fuzz_crash\n") do return "", false
-	tokens := 16 + fuzz_rng_int(rng, 96)
-	for _ in 0 ..< tokens {
-		if !append_str(&b, fuzz_token_piece(fuzz_rng_int(rng, 32))) do return "", false
-	}
-	if !append_byte(&b, '\n') do return "", false
-	return strings.to_string(&b), true
-}
-
-fuzz_generate_diff_program :: proc(arena: ^memory.Growing_Arena, rng: ^Fuzz_Rng) -> (source: string, ok: bool) {
-	b := strings.builder_make(0, memory.growing_arena_allocator(arena))
-	if !append_str(&b, "#module fuzz_diff\n\n") do return "", false
-	if !append_str(&b, "Pair :: struct { a: i64, b: i64 }\n\n") do return "", false
-	if !append_str(&b, "mix :: proc(x: i64, y: i64) -> i64 {\n") do return "", false
-	if !append_str(&b, "\tp := Pair{a = x, b = y}\n") do return "", false
-	if !append_str(&b, "\tacc: i64 = ") do return "", false
-	if !append_int(&b, i64(1 + fuzz_rng_int(rng, 1000))) do return "", false
-	if !append_byte(&b, '\n') do return "", false
-
-	iters := 4 + fuzz_rng_int(rng, 20)
-	if !append_str(&b, "\tfor i: i64 = 0; i < ") do return "", false
-	if !append_int(&b, i64(iters)) do return "", false
-	if !append_str(&b, "; i += 1 {\n") do return "", false
-
-	stmts := 3 + fuzz_rng_int(rng, 6)
-	for _ in 0 ..< stmts {
-		op := fuzz_rng_int(rng, 6)
-		imm := i64(1 + fuzz_rng_int(rng, 31))
-		if op == 0 {
-			if !append_str(&b, "\t\tacc = (acc + p.a + i * ") do return "", false
-			if !append_int(&b, imm) do return "", false
-			if !append_str(&b, ") ~ p.b\n") do return "", false
-		} else if op == 1 {
-			if !append_str(&b, "\t\tif (acc & ") do return "", false
-			if !append_int(&b, imm) do return "", false
-			if !append_str(&b, ") == 0 { p.a += i + 3 } else { p.b -= i + 1 }\n") do return "", false
-		} else if op == 2 {
-			if !append_str(&b, "\t\tacc = (acc * 3) + (p.a & 255) - (p.b & 127)\n") do return "", false
-		} else if op == 3 {
-			shift := i64(1 + fuzz_rng_int(rng, 5))
-			if !append_str(&b, "\t\tp.a = (p.a ~ (acc >> ") do return "", false
-			if !append_int(&b, shift) do return "", false
-			if !append_str(&b, ")) + ") do return "", false
-			if !append_int(&b, imm) do return "", false
-			if !append_byte(&b, '\n') do return "", false
-		} else if op == 4 {
-			if !append_str(&b, "\t\tp.b = p.b + ((p.a | 1) % ") do return "", false
-			if !append_int(&b, imm + 2) do return "", false
-			if !append_str(&b, ")\n") do return "", false
-		} else {
-			if !append_str(&b, "\t\tacc = acc ~ (p.a + p.b + i)\n") do return "", false
-		}
-	}
-	if !append_str(&b, "\t}\n\treturn acc ~ p.a ~ p.b\n}\n\n") do return "", false
-
-	in_a := i64(fuzz_rng_int(rng, 500) - 250)
-	in_b := i64(fuzz_rng_int(rng, 500) - 250)
-	if !append_str(&b, "entry :: proc() -> i64 {\n\treturn mix(") do return "", false
-	if !append_int(&b, in_a) do return "", false
-	if !append_str(&b, ", ") do return "", false
-	if !append_int(&b, in_b) do return "", false
-	if !append_str(&b, ")\n}\n\nCOMPTIME_VAL :: #run entry()\ncheck_comptime :: proc() -> i64 {\n\tif entry() == COMPTIME_VAL do return 1\n\treturn 0\n}\n") do return "", false
-	return strings.to_string(&b), true
-}
-
-// `fuzz [--count N] [--seed S]`
-command_fuzz :: proc(arena: ^memory.Growing_Arena, repo_root: string, count: int, start_seed: u64) -> int {
-	if count <= 0 {
-		write_stderr("formulatool: --count must be positive\n")
-		return 2
-	}
-
-	compiler_bin, comp_ok := ensure_selfhost_release(arena, repo_root, false)
-	if !comp_ok do return 1
-
-	fuzz_dir, fd_ok := join_repo_path(arena, repo_root, "build/fuzz")
-	tests_dir, td_ok := join_repo_path(arena, repo_root, "tests")
-	if !fd_ok || !td_ok do return 1
-	if !make_directory_all(arena, fuzz_dir) do return 1
-
-	// Collect seed `.fm` files from `tests/`.
-	seed_list := collections.array_make(string, 0, memory.growing_arena_allocator(arena))
-	if entries, ok := list_dir_entries(arena, tests_dir); ok {
+// The files of tests/ and tests/language/ that the mutants start from.
+@(private = "file")
+fuzz_corpus :: proc(run: ^Fuzz_Run) -> bool {
+	list := collections.array_make(string, 0, context.allocator)
+	folders := [2]string{"tests", "tests/language"}
+	for relative in folders {
+		folder, folder_ok := join_repo_path(run.arena, run.root, relative)
+		if !folder_ok do return false
+		entries, entries_ok := list_dir_entries(run.arena, folder)
+		if !entries_ok do return false
 		for entry in entries {
-			if !entry.is_dir && strings.has_suffix(entry.name, ".fm") {
-				if p, p_ok := join_path(arena, tests_dir, entry.name); p_ok {
-					_ = collections.append(&seed_list, p)
+			if entry.is_dir || !strings.has_suffix(entry.name, ".fm") do continue
+			path, path_ok := join_path(run.arena, folder, entry.name)
+			if !path_ok do return false
+			kept, _ := strings.clone(path, context.allocator)
+			_ = collections.append(&list, kept)
+		}
+	}
+	run.corpus = collections.to_slice(&list)
+	return true
+}
+
+// The oracles of the host: debug and release, the schedules and walks that must give the same bytes, `#run`, the
+// levels of x86-64 that the processor runs, and Windows under Wine on Linux.
+@(private = "file")
+fuzz_oracles :: proc(run: ^Fuzz_Run) {
+	add :: proc(run: ^Fuzz_Run, name: string, threads: string, same_bytes_as: int, flags: []string) -> int {
+		oracle := Fuzz_Oracle{name = name, threads = threads, same_bytes_as = same_bytes_as}
+		for flag, index in flags do oracle.flags[index] = flag
+		oracle.flag_count = len(flags)
+		run.oracles[run.oracle_count] = oracle
+		run.oracle_count += 1
+		return run.oracle_count - 1
+	}
+	debug := [0]string{}
+	release := [3]string{"--release", "--schedule-seed", "1"}
+	release_one := [1]string{"--release"}
+	walks := [2]string{"--release", "--list-walks"}
+	compile_time := [2]string{"-D", "FUZZ_COMPILE_TIME=true"}
+	_ = add(run, "debug", "16", -1, debug[:])
+	release_index := add(run, "release", "16", -1, release[:])
+	_ = add(run, "release --threads 1", "1", release_index, release_one[:])
+	_ = add(run, "release --list-walks", "16", release_index, walks[:])
+	_ = add(run, "#run", "16", -1, compile_time[:])
+	when_v3 := [3]string{"--release", "--cpu", "x86-64-v3"}
+	when_v4 := [3]string{"--release", "--cpu", "x86-64-v4"}
+	if fuzz_cpu_runs(run, "avx2 bmi1 bmi2 fma movbe f16c abm") do _ = add(run, "release --cpu x86-64-v3", "16", -1, when_v3[:])
+	if fuzz_cpu_runs(run, "avx512f avx512bw avx512cd avx512dq avx512vl") do _ = add(run, "release --cpu x86-64-v4", "16", -1, when_v4[:])
+	#if target.OS == .Linux {
+		if wine, found := executable_find(run.arena, "wine"); found {
+			run.wine = wine
+			windows := [3]string{"--release", "--target", "windows"}
+			index := add(run, "release --target windows", "16", -1, windows[:])
+			run.oracles[index].windows = true
+		}
+	}
+	mutant_debug := [2]string{"--emit", "obj"}
+	mutant_release := [3]string{"--emit", "obj", "--release"}
+	run.mutant_debug = add(run, "mutant", "16", -1, mutant_debug[:])
+	run.mutant_release = add(run, "mutant --release", "16", -1, mutant_release[:])
+	run.oracles[run.mutant_debug].mutant = true
+	run.oracles[run.mutant_release].mutant = true
+}
+
+// True when /proc/cpuinfo names each flag of the list: the processor runs the code of that level.
+@(private = "file")
+fuzz_cpu_runs :: proc(run: ^Fuzz_Run, needed: string) -> bool {
+	flags := bench_cpu_field(run.arena, "flags")
+	if flags == "-" do return false
+	rest := needed
+	for {
+		word, more := strings.split_iterator(&rest, " ")
+		if !more do break
+		found := false
+		list := flags
+		for {
+			flag, flag_more := strings.split_iterator(&list, " ")
+			if !flag_more do break
+			if flag == word {
+				found = true
+				break
+			}
+		}
+		if !found do return false
+	}
+	return true
+}
+// One case: the generated program of seed in each oracle, then a mutant. The builds of the case run at the same time,
+// each in its own files. False when the tool fails.
+@(private = "file")
+fuzz_case :: proc(run: ^Fuzz_Run, seed: u64) -> bool {
+	source, generated := fuzz.program_generate(run.arena, seed)
+	if !generated do return out_of_memory()
+	program, program_ok := join_path(run.arena, run.folder, "program.fm")
+	if !program_ok || !write_file_bytes(program, transmute([]u8)source) do return false
+
+	// The mutant: of the program or of a file of tests/, built as debug or release by the seed.
+	random := fuzz.random_make(seed ~ 0x5DEECE66D)
+	base := source
+	if len(run.corpus) > 0 && fuzz.random_percent(&random, 50) {
+		raw, read_ok := read_file_bytes(run.arena, run.corpus[fuzz.random_below(&random, len(run.corpus))])
+		if read_ok do base = transmute(string)raw
+	}
+	mutant_text := fuzz_mutate(run, &random, base)
+	mutant, mutant_ok := join_path(run.arena, run.folder, "mutant.fm")
+	if !mutant_ok || !write_file_bytes(mutant, transmute([]u8)mutant_text) do return false
+	mutant_oracle := run.mutant_release if fuzz.random_percent(&random, 50) else run.mutant_debug
+
+	jobs: [FUZZ_MAXIMUM_ORACLES]Fuzz_Job
+	deadline := temporal.monotonic_advance(temporal.monotonic_now(), temporal.Duration(FUZZ_BUILD_SECONDS) * temporal.Second)
+	for index in 0 ..< run.oracle_count {
+		if run.oracles[index].mutant && index != mutant_oracle do continue
+		jobs[index] = fuzz_build_start(run, mutant if index == mutant_oracle else program, index, run.folder)
+	}
+	results: [FUZZ_MAXIMUM_ORACLES]Fuzz_Result
+	for index in 0 ..< run.oracle_count {
+		if run.oracles[index].mutant && index != mutant_oracle do continue
+		results[index] = fuzz_finish(run, &jobs[index], deadline)
+		if !results[index].started do return false
+	}
+
+	// The signatures of the case: a fault that each build meets is one finding.
+	// The last reduced case of the program: a second finding of the case often shows on it, so its reduction starts
+	// there. Measured: the three findings of seed 20 (#run, x86-64-v3 and v4 against debug) reduce to one case.
+	Case_Findings :: struct {
+		seen:       [FUZZ_MAXIMUM_ORACLES]string,
+		seen_count: int,
+		reduced:    string,
+	}
+	findings: Case_Findings
+	report :: proc(run: ^Fuzz_Run, findings: ^Case_Findings, finding: Fuzz_Finding, source: string) {
+		for index in 0 ..< findings.seen_count {
+			if findings.seen[index] == finding.signature do return
+		}
+		if findings.seen_count < len(findings.seen) {
+			findings.seen[findings.seen_count] = finding.signature
+			findings.seen_count += 1
+		}
+		if reduced := fuzz_finding(run, finding, source, findings.reduced); len(reduced) > 0 && !finding.mutant do findings.reduced = reduced
+	}
+
+	// A refusal of one build is a fault of the checker when another build accepts the program.
+	accepting := -1
+	for index in 0 ..< run.oracle_count {
+		if run.oracles[index].mutant do continue
+		if _, failed := fuzz_build_class(results[index]); !failed {
+			accepting = index
+			break
+		}
+	}
+
+	// The checksum of the first oracle that runs the program, and that oracle.
+	reference := ""
+	reference_oracle := -1
+	built: [FUZZ_MAXIMUM_ORACLES]bool
+	for index in 0 ..< run.oracle_count {
+		oracle := &run.oracles[index]
+		if oracle.mutant do continue
+		class, failed := fuzz_build_class(results[index])
+		if failed {
+			second := accepting if class == .Refusal else -1
+			report(run, &findings, Fuzz_Finding{class = class, signature = fuzz_signature(run, class, results[index], index, -1), seed = seed, first = index, second = second, detail = fuzz_detail(run, results[index])}, source)
+			continue
+		}
+		built[index] = true
+		if oracle.same_bytes_as >= 0 {
+			if built[oracle.same_bytes_as] && !fuzz_same_bytes(run, run.folder, index, oracle.same_bytes_as) {
+				report(run, &findings, Fuzz_Finding{class = .Determinism, signature = fuzz_signature(run, .Determinism, {}, oracle.same_bytes_as, index), seed = seed, first = oracle.same_bytes_as, second = index}, source)
+			}
+			continue
+		}
+		ran := fuzz_execute(run, run.folder, index)
+		if !ran.started do return false
+		checksum, well_formed := fuzz_checksum(ran)
+		if reference_oracle < 0 && well_formed {
+			reference = checksum
+			reference_oracle = index
+			continue
+		}
+		if !well_formed || (reference_oracle >= 0 && checksum != reference) {
+			first := reference_oracle if reference_oracle >= 0 else index
+			detail := format.to_string("{} prints {}, {} prints {} (exit {}, timed out: {})", run.oracles[first].name, reference, oracle.name, strings.trim_space(ran.output), ran.exit_code, ran.timed_out, allocator = memory.growing_arena_allocator(run.arena))
+			report(run, &findings, Fuzz_Finding{class = .Miscompile, signature = fuzz_signature(run, .Miscompile, {}, first, index), seed = seed, first = first, second = index, trapped = !well_formed, detail = detail}, source)
+		}
+	}
+
+	class, failed := fuzz_build_class(results[mutant_oracle])
+	if failed && class == .Hang && strings.contains(mutant_text, "#run") {
+		run.slow_runs += 1
+	} else if failed && class != .Refusal {
+		report(run, &findings, Fuzz_Finding{class = class, signature = fuzz_signature(run, class, results[mutant_oracle], mutant_oracle, -1), seed = seed, first = mutant_oracle, second = -1, mutant = true, detail = fuzz_detail(run, results[mutant_oracle])}, mutant_text)
+	}
+	return true
+}
+
+// The checksum that a run prints: 16 hexadecimal digits and a line end, from a run that ends with the code 0.
+@(private = "file")
+fuzz_checksum :: proc(result: Fuzz_Result) -> (checksum: string, well_formed: bool) {
+	if result.timed_out || result.exit_code != 0 || len(result.output) != 17 || result.output[16] != '\n' do return "", false
+	for character in transmute([]u8)result.output[:16] {
+		if !((character >= '0' && character <= '9') || (character >= 'a' && character <= 'f')) do return "", false
+	}
+	return result.output[:16], true
+}
+
+// The file of the output of an oracle in folder.
+@(private = "file")
+fuzz_output_path :: proc(run: ^Fuzz_Run, folder: string, oracle: int) -> string {
+	suffix := ""
+	#if target.OS == .Windows {
+		suffix = ".exe"
+	}
+	if run.oracles[oracle].windows do suffix = ".exe"
+	if run.oracles[oracle].mutant do suffix = ".o"
+	name := format.to_string("build_{}{}", oracle, suffix, allocator = memory.growing_arena_allocator(run.arena))
+	path, _ := join_path(run.arena, folder, name)
+	return path
+}
+
+// Starts `formula build` of the file with the flags of the oracle, into folder.
+@(private = "file")
+fuzz_build_start :: proc(run: ^Fuzz_Run, file: string, oracle_index: int, folder: string) -> Fuzz_Job {
+	oracle := &run.oracles[oracle_index]
+	command := collections.array_make(string, 0, memory.growing_arena_allocator(run.arena))
+	head := [11]string{run.compiler, "--color", "never", "--threads", oracle.threads, "build", file, "-o", fuzz_output_path(run, folder, oracle_index), "--cache", "never"}
+	for part in head do _ = collections.append(&command, part)
+	for index in 0 ..< oracle.flag_count do _ = collections.append(&command, oracle.flags[index])
+	return fuzz_start(run, folder, collections.to_slice(&command), oracle_index)
+}
+
+// `formula build` of the file with the flags of the oracle, into folder, within the time bound of a build.
+@(private = "file")
+fuzz_build :: proc(run: ^Fuzz_Run, file: string, oracle_index: int, folder: string) -> Fuzz_Result {
+	job := fuzz_build_start(run, file, oracle_index, folder)
+	return fuzz_finish(run, &job, temporal.monotonic_advance(temporal.monotonic_now(), temporal.Duration(FUZZ_BUILD_SECONDS) * temporal.Second))
+}
+
+// Runs the output of the oracle: under Wine for Windows.
+@(private = "file")
+fuzz_execute :: proc(run: ^Fuzz_Run, folder: string, oracle: int) -> Fuzz_Result {
+	output := fuzz_output_path(run, folder, oracle)
+	seconds := FUZZ_RUN_SECONDS
+	job: Fuzz_Job
+	if run.oracles[oracle].windows {
+		if !run.wine_started do seconds = FUZZ_WINE_FIRST_SECONDS
+		run.wine_started = true
+		command := [2]string{run.wine, output}
+		job = fuzz_start(run, folder, command[:], FUZZ_MAXIMUM_ORACLES)
+	} else {
+		command := [1]string{output}
+		job = fuzz_start(run, folder, command[:], FUZZ_MAXIMUM_ORACLES)
+	}
+	return fuzz_finish(run, &job, temporal.monotonic_advance(temporal.monotonic_now(), temporal.Duration(seconds) * temporal.Second))
+}
+
+// A process that runs, with its outputs in the files of its slot.
+Fuzz_Job :: struct {
+	handle:       os.Process,
+	started:      bool,
+	output_file:  os.File,
+	errors_file:  os.File,
+	output_path:  string,
+	errors_path:  string,
+}
+
+// Starts command with its outputs in the files `stdout_<slot>.txt` and `stderr_<slot>.txt` of folder.
+@(private = "file")
+fuzz_start :: proc(run: ^Fuzz_Run, folder: string, command: []string, slot: int) -> Fuzz_Job {
+	allocator := memory.growing_arena_allocator(run.arena)
+	job := Fuzz_Job{}
+	job.output_path, _ = join_path(run.arena, folder, format.to_string("stdout_{}.txt", slot, allocator = allocator))
+	job.errors_path, _ = join_path(run.arena, folder, format.to_string("stderr_{}.txt", slot, allocator = allocator))
+	output_error, errors_error: os.Error
+	job.output_file, output_error = os.create(job.output_path)
+	if output_error != .None do return job
+	job.errors_file, errors_error = os.create(job.errors_path)
+	if errors_error != .None {
+		_ = os.close(job.output_file)
+		return job
+	}
+	start_error: os.Error
+	job.handle, start_error = os.process_start(os.Process_Desc{command = command, stdout = job.output_file, stderr = job.errors_file})
+	job.started = start_error == .None
+	if !job.started {
+		format.eprintln("formulatool: fuzz cannot start {}: {}", command[0], start_error)
+		_ = os.close(job.output_file)
+		_ = os.close(job.errors_file)
+	}
+	return job
+}
+
+// Waits for the job until deadline, kills it past deadline, and reads its outputs.
+@(private = "file")
+fuzz_finish :: proc(run: ^Fuzz_Run, job: ^Fuzz_Job, deadline: temporal.Monotonic_Instant) -> Fuzz_Result {
+	result := Fuzz_Result{started = job.started}
+	if !job.started do return result
+	remaining := temporal.monotonic_diff(temporal.monotonic_now(), deadline)
+	state, wait_error := os.process_wait(&job.handle, max(remaining, 0))
+	if wait_error == .Timeout || !state.exited {
+		result.timed_out = true
+		_ = os.process_kill(&job.handle)
+		_, _ = os.process_wait(&job.handle)
+	} else {
+		result.exit_code = state.exit_code
+	}
+	_ = os.process_close(&job.handle)
+	_ = os.close(job.output_file)
+	_ = os.close(job.errors_file)
+	if bytes, ok := read_file_bytes(run.arena, job.output_path, true); ok do result.output = transmute(string)bytes
+	if bytes, ok := read_file_bytes(run.arena, job.errors_path, true); ok do result.errors = transmute(string)bytes
+	return result
+}
+// What a build shows: failed is false when it built or refused the program with an error of the check.
+@(private = "file")
+fuzz_build_class :: proc(result: Fuzz_Result) -> (class: Fuzz_Class, failed: bool) {
+	if result.timed_out do return .Hang, true
+	if result.exit_code == 0 do return .Refusal, false
+	if result.exit_code == 1 {
+		if strings.contains(result.output, "Your code is not the cause") || strings.contains(result.errors, "Your code is not the cause") do return .Internal_Error, true
+		return .Refusal, true
+	}
+	return .Crash, true
+}
+
+// The signature of a finding: its class and the line of the compiler that stopped, the error of a refusal, the exit
+// code of a crash, or the oracles that differ.
+@(private = "file")
+fuzz_signature :: proc(run: ^Fuzz_Run, class: Fuzz_Class, result: Fuzz_Result, first: int, second: int) -> string {
+	allocator := memory.growing_arena_allocator(run.arena)
+	names := FUZZ_CLASS_NAMES
+	text, _ := strings.concatenate({result.output, result.errors}, allocator)
+	switch class {
+	case .Internal_Error:
+		marker := "stopped at "
+		if at := strings.index(text, marker); at >= 0 {
+			place := text[at + len(marker):]
+			if end := strings.index_byte(place, ' '); end >= 0 do place = place[:end]
+			return format.to_string("{} at {}", names[class], place, allocator = allocator)
+		}
+	case .Refusal:
+		marker := "error: "
+		if at := strings.index(text, marker); at >= 0 {
+			message := text[at + len(marker):]
+			if end := strings.index_byte(message, '\n'); end >= 0 do message = message[:end]
+			// A name changes with each program: `bits_79` is not declared becomes `_` is not declared.
+			words := strings.builder_make(len(message), allocator)
+			for index := 0; index < len(message); index += 1 {
+				if message[index] != '`' {
+					_ = append_byte(&words, message[index])
+					continue
 				}
+				_ = append_str(&words, "`_`")
+				index += 1
+				for index < len(message) && message[index] != '`' do index += 1
+			}
+			return format.to_string("{} of {}: {}", names[class], run.oracles[first].name, strings.to_string(&words), allocator = allocator)
+		}
+	case .Crash:
+		return format.to_string("{} of {} (exit {})", names[class], run.oracles[first].name, result.exit_code, allocator = allocator)
+	case .Hang:
+		return format.to_string("{} of {}", names[class], run.oracles[first].name, allocator = allocator)
+	case .Miscompile, .Determinism:
+		return format.to_string("{}: {} against {}", names[class], run.oracles[second].name, run.oracles[first].name, allocator = allocator)
+	}
+	return names[class]
+}
+
+// The first lines of the output of a failed build, for the record of the finding.
+@(private = "file")
+fuzz_detail :: proc(run: ^Fuzz_Run, result: Fuzz_Result) -> string {
+	text, _ := strings.concatenate({result.output, result.errors}, memory.growing_arena_allocator(run.arena))
+	if result.timed_out do return "no end within the time bound"
+	if len(text) > 2000 do text = text[:2000]
+	return text
+}
+
+@(private = "file")
+fuzz_same_bytes :: proc(run: ^Fuzz_Run, folder: string, first: int, second: int) -> bool {
+	left, left_ok := read_file_bytes(run.arena, fuzz_output_path(run, folder, first), true)
+	right, right_ok := read_file_bytes(run.arena, fuzz_output_path(run, folder, second), true)
+	return left_ok && right_ok && memory.bytes_equal(left, right)
+}
+// Records a finding: counts it under its signature, reduces it while its signature has few reduced cases, and writes
+// it under build/fuzz/findings/<seed>-<class>/.
+@(private = "file")
+fuzz_finding :: proc(run: ^Fuzz_Run, finding: Fuzz_Finding, source: string, hint: string) -> (reduced: string) {
+	run.findings += 1
+	signature := -1
+	for index in 0 ..< run.signature_count {
+		if run.signatures[index].text == finding.signature do signature = index
+	}
+	if signature < 0 && run.signature_count < FUZZ_MAXIMUM_SIGNATURES {
+		signature = run.signature_count
+		text, _ := strings.clone(finding.signature, context.allocator)
+		run.signatures[signature] = Fuzz_Signature{text = text}
+		run.signature_count += 1
+	}
+	names := FUZZ_CLASS_NAMES
+	allocator := memory.growing_arena_allocator(run.arena)
+	folder_name := format.to_string("{}-{}{}", finding.seed, names[finding.class], "-mutant" if finding.mutant else "", allocator = allocator)
+	folder, folder_ok := join_path(run.arena, run.findings_folder, folder_name)
+	// A second finding of the class in one case gets the next free number.
+	for number := 2; folder_ok && os.exists(folder); number += 1 {
+		folder, folder_ok = join_path(run.arena, run.findings_folder, format.to_string("{}-{}", folder_name, number, allocator = allocator))
+	}
+	if !folder_ok || !make_directory_all(run.arena, folder) do return ""
+	case_path, _ := join_path(run.arena, folder, "case.fm")
+	_ = write_file_bytes(case_path, transmute([]u8)source)
+
+	if signature >= 0 {
+		run.signatures[signature].findings += 1
+		if run.signatures[signature].reduced < FUZZ_REDUCTIONS_PER_SIGNATURE {
+			run.signatures[signature].reduced += 1
+			reduced = fuzz_reduce(run, finding, source, folder, hint)
+		}
+	}
+	format.eprintln("formulatool: fuzz finding: {}, seed {}: {}", finding.signature, finding.seed, folder)
+	_ = fuzz_record_write(run, finding, folder, reduced)
+	return reduced
+}
+
+// The README.md of a finding: its class, its signature, how to replay it, and the commands that show the case.
+@(private = "file")
+fuzz_record_write :: proc(run: ^Fuzz_Run, finding: Fuzz_Finding, folder: string, reduced: string) -> bool {
+	names := FUZZ_CLASS_NAMES
+	b := strings.builder_make(0, memory.growing_arena_allocator(run.arena))
+	_ = append_str(&b, "# ")
+	_ = append_str(&b, finding.signature)
+	_ = append_str(&b, "\n\n- Class: ")
+	_ = append_str(&b, names[finding.class])
+	_ = append_str(&b, "\n- Seed: ")
+	_ = append_int(&b, i64(finding.seed))
+	_ = append_str(&b, "\n- Replay: `./build/formulatool fuzz --seed ")
+	_ = append_int(&b, i64(finding.seed))
+	_ = append_str(&b, " --count 1`\n- Case: `case.fm`")
+	if finding.mutant do _ = append_str(&b, " (a mutant)")
+	if len(reduced) > 0 {
+		_ = append_str(&b, "; reduced: `reduced.fm` (")
+		_ = append_int(&b, i64(reduce.line_count(reduced)))
+		_ = append_str(&b, " lines)")
+	}
+	_ = append_str(&b, "\n\nThe commands that show it, from this folder:\n\n```sh\n")
+	// A difference of checksums shows when the outputs run; a failed build shows in its build.
+	runs := finding.class == .Miscompile
+	fuzz_command_text(run, &b, finding.first, runs)
+	if finding.second >= 0 do fuzz_command_text(run, &b, finding.second, runs)
+	_ = append_str(&b, "```\n")
+	if len(finding.detail) > 0 {
+		_ = append_str(&b, "\nWhat the case showed:\n\n```\n")
+		_ = append_str(&b, finding.detail)
+		if !strings.has_suffix(finding.detail, "\n") do _ = append_byte(&b, '\n')
+		_ = append_str(&b, "```\n")
+	}
+	path, path_ok := join_path(run.arena, folder, "README.md")
+	return path_ok && write_file_bytes(path, builder_bytes(&b))
+}
+
+// The command line of an oracle on reduced.fm, and the run of its output when runs is true.
+@(private = "file")
+fuzz_command_text :: proc(run: ^Fuzz_Run, b: ^strings.Builder, index: int, runs: bool) {
+	oracle := &run.oracles[index]
+	_ = append_str(b, "formula --threads ")
+	_ = append_str(b, oracle.threads)
+	_ = append_str(b, " build reduced.fm -o ")
+	_ = append_str(b, "build_")
+	_ = append_int(b, i64(index))
+	_ = append_str(b, " --cache never")
+	for flag in 0 ..< oracle.flag_count {
+		_ = append_byte(b, ' ')
+		_ = append_str(b, oracle.flags[flag])
+	}
+	_ = append_byte(b, '\n')
+	if !runs || oracle.mutant || oracle.same_bytes_as >= 0 do return
+	_ = append_str(b, "wine " if oracle.windows else "./")
+	_ = append_str(b, "build_")
+	_ = append_int(b, i64(index))
+	_ = append_byte(b, '\n')
+}
+
+// A reduction of a finding: the file that each try writes, and the folder of its builds.
+Fuzz_Reduction :: struct {
+	run:     ^Fuzz_Run,
+	finding: Fuzz_Finding,
+	path:     string,
+	folder:   string,
+	tries:    int,
+	deadline: temporal.Monotonic_Instant,
+}
+
+// Reduces the case of the finding and writes reduced.fm; returns the reduced text, or "" when it shows nothing.
+@(private = "file")
+fuzz_reduce :: proc(run: ^Fuzz_Run, finding: Fuzz_Finding, source: string, folder: string, hint: string) -> string {
+	work, work_ok := join_repo_path(run.arena, run.root, "build/fuzz/reduce")
+	if !work_ok || !make_directory_all(run.arena, work) do return ""
+	path, _ := join_path(run.arena, work, "case.fm")
+	state := Fuzz_Reduction{run = run, finding = finding, path = path, folder = work, deadline = temporal.monotonic_advance(temporal.monotonic_now(), temporal.Duration(FUZZ_REDUCTION_SECONDS) * temporal.Second)}
+	texts, _ := memory.make_slice(string, 1, context.allocator)
+	defer memory.free(texts, context.allocator)
+	// The reduction starts from the last reduced case of the program when it shows this finding too.
+	start := hint if len(hint) > 0 && fuzz_shows(&state, hint) else source
+	texts[0], _ = strings.clone(start, context.allocator)
+	// The case must show the finding before the reduction starts: a difference of the schedule may not come back.
+	if !fuzz_shows(&state, texts[0]) {
+		memory.free(texts[0], context.allocator)
+		return ""
+	}
+	tries := FUZZ_HANG_REDUCTION_TRIES if finding.class == .Hang else FUZZ_REDUCTION_TRIES
+	started := temporal.monotonic_now()
+	state.tries = reduce.reduce(texts, reduce.Reducer{interesting = fuzz_interesting, user = &state, maximum_tries = tries}, context.allocator)
+	seconds := i64(temporal.monotonic_since(started) / temporal.Second)
+	format.println("fuzz: reduced seed {} from {} to {} lines in {} tries and {} s", finding.seed, reduce.line_count(start), reduce.line_count(texts[0]), state.tries, seconds)
+	reduced_path, _ := join_path(run.arena, folder, "reduced.fm")
+	_ = write_file_bytes(reduced_path, transmute([]u8)texts[0])
+	reduced, _ := strings.clone(texts[0], memory.growing_arena_allocator(run.arena))
+	memory.free(texts[0], context.allocator)
+	return reduced
+}
+
+// The text with no empty line: the reduction removes the empty lines of the end of the program too.
+@(private = "file")
+fuzz_lines_of_text :: proc(run: ^Fuzz_Run, text: string) -> string {
+	b := strings.builder_make(len(text), memory.growing_arena_allocator(run.arena))
+	rest := text
+	for {
+		line, more := strings.lines_iterator(&rest)
+		if !more do break
+		if len(strings.trim_space(line)) == 0 do continue
+		_ = append_str(&b, line)
+		_ = append_byte(&b, '\n')
+	}
+	return strings.to_string(&b)
+}
+
+@(private = "file")
+fuzz_interesting :: proc(user: rawptr, texts: []string) -> bool {
+	state := (^Fuzz_Reduction)(user)
+	if temporal.monotonic_diff(temporal.monotonic_now(), state.deadline) <= 0 do return false
+	return fuzz_shows(state, texts[0])
+}
+
+// True when text shows the finding: the same class with the same signature, or, for a difference, two builds that
+// differ as the case did. The builds of a difference run at the same time.
+@(private = "file")
+fuzz_shows :: proc(state: ^Fuzz_Reduction, text: string) -> bool {
+	run := state.run
+	finding := &state.finding
+	// The end of the program computes and prints the checksum in each build: a candidate that changes it, as `#run 0` for
+	// `#run entry()`, or that removes `write_checksum`, which only the `#run` build then names, compares two other
+	// things.
+	mark := memory.growing_arena_mark(run.arena)
+	defer memory.growing_arena_reset(run.arena, mark)
+	keeps_tail := finding.class == .Miscompile || finding.class == .Refusal
+	if keeps_tail && !finding.mutant && !strings.contains(fuzz_lines_of_text(run, text), fuzz_lines_of_text(run, fuzz.ENTRY_TAIL)) do return false
+	if !write_file_bytes(state.path, transmute([]u8)text) do return false
+	deadline := temporal.monotonic_advance(temporal.monotonic_now(), temporal.Duration(FUZZ_BUILD_SECONDS) * temporal.Second)
+	first_job := fuzz_build_start(run, state.path, finding.first, state.folder)
+	second_job: Fuzz_Job
+	if finding.second >= 0 do second_job = fuzz_build_start(run, state.path, finding.second, state.folder)
+	first := fuzz_finish(run, &first_job, deadline)
+	second: Fuzz_Result
+	if finding.second >= 0 do second = fuzz_finish(run, &second_job, deadline)
+	first_class, first_failed := fuzz_build_class(first)
+	switch finding.class {
+	case .Crash, .Internal_Error, .Hang:
+		return first_failed && first_class == finding.class && fuzz_signature(run, first_class, first, finding.first, -1) == finding.signature
+	case .Refusal:
+		// The build that accepted the case still accepts it: a reduction that breaks the program shows nothing.
+		if finding.second >= 0 {
+			if _, second_failed := fuzz_build_class(second); second_failed do return false
+		}
+		return first_failed && first_class == finding.class && fuzz_signature(run, first_class, first, finding.first, -1) == finding.signature
+	case .Determinism:
+		_, second_failed := fuzz_build_class(second)
+		return !first_failed && !second_failed && !fuzz_same_bytes(run, state.folder, finding.first, finding.second)
+	case .Miscompile:
+		_, second_failed := fuzz_build_class(second)
+		if first_failed || second_failed do return false
+		// Both runs print a checksum: a reduction that removes the print of one build shows nothing.
+		reference, reference_formed := fuzz_checksum(fuzz_execute(run, state.folder, finding.first))
+		other, other_formed := fuzz_checksum(fuzz_execute(run, state.folder, finding.second))
+		if finding.trapped do return reference_formed && !other_formed
+		return reference_formed && other_formed && reference != other
+	}
+	return false
+}
+// ============================================================================
+// Mutants
+// ============================================================================
+
+// The most mutations of one mutant: one to four edits keep most of the text valid, so the check passes more often
+// and the mutant reaches the code generator.
+FUZZ_MAXIMUM_MUTATIONS :: 4
+
+// The text with one to FUZZ_MAXIMUM_MUTATIONS mutations: a token or a subtree of the syntax deleted, doubled, or put
+// in place of another one.
+@(private = "file")
+fuzz_mutate :: proc(run: ^Fuzz_Run, random: ^fuzz.Random, source: string) -> string {
+	text := source
+	count := fuzz.random_between(random, 1, FUZZ_MAXIMUM_MUTATIONS)
+	for _ in 0 ..< count do text = fuzz_mutate_once(run, random, text)
+	return text
+}
+
+@(private = "file")
+fuzz_mutate_once :: proc(run: ^Fuzz_Run, random: ^fuzz.Random, text: string) -> string {
+	allocator := memory.growing_arena_allocator(run.arena)
+	tokens, lexed := lexer.tokenize(text, allocator)
+	if !lexed || tokens.count < 2 do return text
+	// The spans to choose from: the nodes of the syntax when the text parses, else the tokens.
+	spans := collections.array_make([2]int, 0, allocator)
+	if fuzz.random_percent(random, 50) {
+		if ast, parsed := parser.parse_file_with_spans(text, tokens, allocator); parsed {
+			for node in u32(1) ..< ast.node_count {
+				n := ast.nodes[node]
+				if n.span_end > n.span_start && int(n.span_end) <= len(text) do _ = collections.append(&spans, [2]int{int(n.span_start), int(n.span_end)})
 			}
 		}
 	}
-	seed_files := collections.to_slice(&seed_list)
-
-	crash_path, cp_ok := join_path(arena, fuzz_dir, "crash_case.fm")
-	diff_path, dp_ok := join_path(arena, fuzz_dir, "diff_case.fm")
-	if !cp_ok || !dp_ok do return 1
-
-	for i in 0 ..< count {
-		case_mark := memory.growing_arena_mark(arena)
-		case_seed := start_seed + u64(i)
-		rng := fuzz_rng_make(case_seed)
-
-		// Part A: Crash fuzzing on self-hosted `stage3_release`.
-		crash_src, cs_ok := fuzz_generate_crash_case(arena, &rng, seed_files)
-		if !cs_ok || !write_file_bytes(crash_path, transmute([]u8)crash_src) {
-			memory.growing_arena_reset(arena, case_mark)
-			return 1
+	if collections.array_len(&spans) == 0 {
+		for index in 0 ..< tokens.count {
+			token := tokens.tokens[index]
+			if token.length > 0 && int(token.start + token.length) <= len(text) do _ = collections.append(&spans, [2]int{int(token.start), int(token.start + token.length)})
 		}
-		c_args := [2]string{"code", crash_path}
-		c_res, c_ok := run_capture(arena, compiler_bin, c_args[:])
-		if !c_ok || (c_res.exit_code != 0 && c_res.exit_code != 1) ||
-		   fuzz_has_fault(transmute(string)c_res.stdout_bytes, transmute(string)c_res.stderr_bytes) {
-			format.eprintln("formulatool: fuzz crash case failed (seed={}, exit={})", case_seed, c_res.exit_code)
-			memory.growing_arena_reset(arena, case_mark)
-			return 1
-		}
-
-		// Part B: Differential fuzzing (debug == --release == #run).
-		diff_src, ds_ok := fuzz_generate_diff_program(arena, &rng)
-		if !ds_ok || !write_file_bytes(diff_path, transmute([]u8)diff_src) {
-			memory.growing_arena_reset(arena, case_mark)
-			return 1
-		}
-		dbg_run := [3]string{"run", diff_path, "entry"}
-		rel_run := [4]string{"run", diff_path, "entry", "--release"}
-		ct_run := [3]string{"run", diff_path, "check_comptime"}
-		dr, drok := run_capture(arena, compiler_bin, dbg_run[:])
-		rr, rrok := run_capture(arena, compiler_bin, rel_run[:])
-		cr, crok := run_capture(arena, compiler_bin, ct_run[:])
-		if !drok || !rrok || !crok || dr.exit_code != 0 || rr.exit_code != 0 || cr.exit_code != 0 ||
-		   !memory.bytes_equal(dr.stdout_bytes, rr.stdout_bytes) ||
-		   strings.trim_space(transmute(string)cr.stdout_bytes) != "1" {
-			format.eprintln("formulatool: fuzz differential mismatch (seed={})", case_seed)
-			memory.growing_arena_reset(arena, case_mark)
-			return 1
-		}
-
-		memory.growing_arena_reset(arena, case_mark)
 	}
-
-	format.println("fuzz ok: {} crash + differential cases passed (starting seed {})", count, start_seed)
-	return 0
+	all := collections.to_slice(&spans)
+	if len(all) == 0 do return text
+	span := all[fuzz.random_below(random, len(all))]
+	other := all[fuzz.random_below(random, len(all))]
+	parts: [3]string
+	switch fuzz.random_below(random, 3) {
+	case 0:
+		parts = {text[:span[0]], "", text[span[1]:]}
+	case 1:
+		parts = {text[:span[1]], text[span[0]:span[1]], text[span[1]:]}
+	case:
+		parts = {text[:span[0]], text[other[0]:other[1]], text[span[1]:]}
+	}
+	result, _ := strings.concatenate(parts[:], allocator)
+	return result
 }
