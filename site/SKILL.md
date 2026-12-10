@@ -333,8 +333,8 @@ Formula builds executables, objects, and OS modules through Formula programs run
    - **Linux static ELF64**: `elf.write(w, "main", "out")` (`std:binary/elf`).
    - **Linux dynamic ELF64**: `elf.write_dynamic(w, "main", "out", libs[:], interpreter, rpath)` (`std:binary/elf`, `procedures = nil` auto-discovers referenced foreign symbols).
    - **Linux relocatable ELF64 object (`.o`)**: `elf.write_object(w, "out.o", "main")` (omit `entry` or pass `""` for library mode).
-   - **Windows PE32+ executable (`.exe`)**: `pe.write_windows(w, "main", pe.SUBSYSTEM_WINDOWS_CUI, imports[:], nil, "app.exe")` (`std:binary/pe` + `std:sys/windows`).
-   - **Windows relocatable COFF object (`.obj`)**: `pe.write_object(w, "app.obj", "main")` (or `pe.file_object(w, entry)`; omit `entry` for library mode, linkable with `lld-link` or MSVC `link.exe`).
+   - **Windows PE32+ executable (`.exe`)**: `pe.write_windows(w, "main", pe.SUBSYSTEM_WINDOWS_CUI, imports[:], nil, "app.exe")` (`std:binary/pe` + `std:sys/windows`). A last argument `pe.Program_Identity{name = "app", title = "App", version = {1, 0, 0, 0}, icon = images[:]}` writes the icon (PNG images or an `.ico` file), the version strings and the manifest; `pe.resources_layout(identity)` gives the error of a bad icon.
+   - **Windows relocatable COFF object (`.obj`)**: `pe.write_object(w, "app.obj", "main")` (or `pe.file_object(w, entry)`; omit `entry` for library mode, linkable with `lld-link` or MSVC `link.exe`; a last argument `identity` adds `.rsrc$01` and `.rsrc$02`).
    - **UEFI PE32+ application (`.efi`)**: `pe.write(w, "efi_main", bindings[:], "out.efi")` (`std:binary/pe`).
    - **Modus `.module` image**: `module_image.write(w, "entry", "Description.")` (`std:binary/module_image`) and optional host Linux wrapper `elf_wrapper.write(w, file, "out")` (`std:binary/elf_wrapper`).
 

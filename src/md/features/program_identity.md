@@ -1,15 +1,15 @@
 # What an executable says about its program
 
-Status: **Decided on 2026-12-10, not implemented.** The owner asked what a build exposes of a program: its icon, its names, its version, the optional desktop entry.
+Status: **Decided on 2026-12-10; steps 1 and 2 implemented on 2026-12-10.** The owner asked what a build exposes of a program: its icon, its names, its version, the optional desktop entry. `std:binary/pe` writes the resources of a standalone executable and of an object; the compiler's own writer and Trame do not use it yet (steps 3 and 4).
 
 ## Purpose
 
 - **A program shows itself to the system.** On Windows, Explorer, Task Manager, the Start menu and the taskbar read the icon, the product name, the description, the publisher, the copyright and the version from resources inside the executable. A manifest inside it decides how Windows runs it: DPI awareness, the code page of the A functions, long paths, the execution level.
 - **A build of formula writes them**, with no outside tool: no `.rc`, no `rc.exe` or `llvm-rc`, no linker step for resources.
 
-## Today
+## Before
 
-- `std:binary/pe` writes a Windows executable with its subsystem only. The compiler's own PE writer (`src/codegen/pe.fm`) writes a console program only. Neither writes a `.rsrc` section, so a formula program on Windows has no icon, no version information and no manifest.
+- `std:binary/pe` wrote a Windows executable with its subsystem only. The compiler's own PE writer (`src/codegen/pe.fm`) writes a console program only, and still does. Neither wrote a `.rsrc` section, so a formula program on Windows had no icon, no version information and no manifest.
 - Trame works around it: `trame:toolbox` (`windows_resource.fm`) writes a `.rc` and a manifest from its `Project`, compiles them with `rc.exe` or `llvm-rc`, and gives the `.res` to the linker. This needs a Windows tool chain and the path through COFF objects.
 
 ## Decisions
@@ -27,9 +27,29 @@ Status: **Decided on 2026-12-10, not implemented.** The owner asked what a build
 - Refused: **writing a `.rc` and calling a resource compiler.** It needs a Windows tool chain, and the program's build is then no longer a pure function of formula.
 - Refused: **a manifest as text that the program writes.** A typo makes Windows refuse to start the program (error 14001, as Trame met); a record cannot hold a malformed manifest.
 
+## The record as built (`library/binary/pe/resources.fm`)
+
+- **The zero value is the absence of an identity.** `file_windows`, `write_windows`, `file_object` and `write_object` take `identity: Program_Identity = {}` as their last parameter. An identity of zero value writes no section and no data directory, so the file is the same bytes as before the identity existed. An identity with any field set writes `RT_VERSION` and `RT_MANIFEST`, and the icon when it has images.
+- **The default of each setting of the manifest is its zero value**, so `Manifest{}` is the manifest of a new program: `.Per_Monitor_V2`, `.Utf8`, `.Long` paths, `.As_Invoker`, and `common_controls_version_6 = false`. A setting that is on by default is an enumeration whose first member is the default, not a `bool` that is false by default.
+- **The version is `[4]u16`**: each number is a word of `VS_FIXEDFILEINFO`, so the record cannot hold a number that the format cannot.
+- **The names go to the strings of the version as `trame:toolbox` writes them**, so Trame keeps what Explorer shows when it moves: `title` to `ProductName` and `FileDescription` (Task Manager names a process by its `FileDescription`), `description` to `Comments`, `publisher` to `CompanyName`, `copyright` to `LegalCopyright`, `name` to `InternalName` and `name` + `.exe` to `OriginalFilename`, and the version as `a.b.c.d` to `FileVersion` and `ProductVersion`. An empty string writes no value. The strings are UTF-16 under `040904B0` (U.S. English, Unicode), and `VarFileInfo` gives that one translation.
+- **The supported systems are not a setting.** Windows 10 and 11 share one identifier, the systems before them are out of support, and the PE header already asks for Windows 6.0. The manifest always names that identifier.
+- **The manifest names the program as an assembly**, in its first element: `<assemblyIdentity type="win32" name="..." version="a.b.c.d" processorArchitecture="amd64"/>`, the form of the manifest of `trame:toolbox`, which runs on Windows. The documentation of Microsoft marks `assemblyIdentity` as required in an application manifest. The name keeps only the ASCII letters, the digits, the dots and the hyphens of `name`, as Trame keeps them, so no character of a name makes Windows refuse the manifest (error 14001); it is `program` when none is left. The version is the version of the identity.
+- Refused: **a manifest with no `assemblyIdentity`**, as `link /MANIFEST:EMBED` writes it. Windows runs such manifests, but the documentation requires the element, and a refused manifest shows only on a real Windows, which only the job of the CI gives; the documented form that Trame ships is the safe one.
+- **`resources_layout` is the check.** It returns the sizes of the resources, or an `Identity_Error`: the problem and the index in `icon` of the image at fault. A bad identity makes `file_windows` and `file_object` return no bytes. The interpreter of `#run` drops the message of `assert`, so a build program that wants the reason reads the error of `resources_layout`.
+- **Each image of the icon is checked before a byte is written**: the signature of a PNG (`89 50 4E 47 0D 0A 1A 0A`) and its `IHDR` chunk, 1 to 256 pixels on each side (the group entry gives 0 for 256 and cannot say more); or the directory of an `.ico` file (`00 00 01 00`), with at least one image and each image inside the bytes. A PNG of more than 256 pixels is refused, not scaled: the writer reads no pixel.
+- **The group entry of a PNG** takes its width and height from `IHDR`, one plane, the bits for each pixel from the bit depth and the color type, and the count of colors of a palette of less than 8 bits. The group entry of an image of an `.ico` copies its directory entry, as `rc.exe` does.
+
+### The layout of the section
+
+- **The tree, then the data.** The root table lists the types in ascending order (`RT_ICON` 3, `RT_GROUP_ICON` 14, `RT_VERSION` 16, `RT_MANIFEST` 24); then one table for each type, with its ids (the images are 1 to n); then one table for each resource, with its one language, 0x0409; then the data entries (`IMAGE_RESOURCE_DATA_ENTRY`), one for each resource in the order of the tree; then the data of each resource on 8 bytes, in the same order. This is the breadth-first order of `cvtres` and of `link.exe`. Every name is an id, so the tree has no string.
+- **The executable**: `.rsrc` comes after `.idata` and before `.reloc`, with the flags of initialized, readable data, and data directory 2 gives its address and its size. Each data entry holds the address of its data in the image.
+- **The object has the form of `cvtres`**: `.rsrc$01` holds the tree and `.rsrc$02` the data, both with the flags of initialized, readable data. Each data entry of `.rsrc$01` holds 0 and has one `IMAGE_REL_AMD64_ADDR32NB` relocation to a static symbol of `.rsrc$02` whose value is the offset of its data, named by its index (`$R000000`, `$R000001`, ...) as `llvm-cvtres` names it. `llvm-readobj --coff-resources` prints the same tree and the same data for this object and for the output of `llvm-rc` and `llvm-cvtres` on the same resources. A linker that receives this object and a `.res` file refuses the two, as it refuses two outputs of `cvtres`. The object has no `@feat.00` and no auxiliary record of a section symbol, as the other sections of `file_object`: a linker needs neither for a section that is not a COMDAT.
+- **`VS_VERSIONINFO` has the bytes of `llvm-rc`** (compared on 2026-12-10 with `llvm-rc` 21 on the same strings): each block starts on 4 bytes, its length counts its children and the padding between them but not the padding after the last one, and the value length of a string counts its UTF-16 units with the final 0.
+
 ## Steps
 
-1. `pe.Program_Identity`, the resource tree, the icons, the version and the manifest in `pe.write_windows`; tests that read the section back and compare each resource; a Windows check under Wine or on the CI that Explorer's properties read the version (`GetFileVersionInfo`) and `LoadImage` loads the icon.
-2. The same resources as a COFF section in `pe.write_object`.
+1. `pe.Program_Identity`, the resource tree, the icons, the version and the manifest in `pe.write_windows`; tests that read the section back and compare each resource; a Windows check under Wine or on the CI that Explorer's properties read the version (`GetFileVersionInfo`) and `LoadImage` loads the icon. Done on 2026-12-10: `tests/pe_resources.fm`; `examples/windows_system` loads its own icon (`LoadImageW`) and reads its own product name and version (`GetFileVersionInfoW`), and fails with exit code 6 when one is missing; Wine 11 runs it, and so does the Windows job of the CI, through `formulatool test`.
+2. The same resources as a COFF section in `pe.write_object`. Done on 2026-12-10.
 3. The compiler's writer, with step 5 of backends.md.
 4. Trame moves to it (its roadmap).

@@ -1,0 +1,621 @@
+#module pe_resources
+
+// Verifies the resources of a `pe.Program_Identity` (library/binary/pe/resources.fm):
+// the tree, each resource read back as a loader reads it and compared exactly
+// (the icons as given, the group of the icon, `VS_VERSIONINFO`, the manifest),
+// the split of an `.ico` file, the errors that name the bad item of the icon,
+// the section `.rsrc` of `pe.file_windows` with its data directory, the
+// sections `.rsrc$01` and `.rsrc$02` of `pe.file_object` in the form of
+// `cvtres`, and an identity of zero value, which writes no resource.
+
+#import "base:compiler"
+#import "std:binary/pe"
+#import "std:testing"
+#import "std:text/utf8"
+
+// The address of the data in the tests of `resources_write` alone.
+DATA_PLACE :: 0x7000
+
+// A PNG of one size with an empty image: the signature, `IHDR` and `IEND`.
+// The writer reads only the header.
+Png :: struct {
+	bytes: [45]u8,
+}
+
+png_make :: proc "contextless" (width: int, height: int, depth: u8, color_type: u8) -> Png {
+	png := Png{}
+	header := [16]u8{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 'I', 'H', 'D', 'R'}
+	for value, index in header do png.bytes[index] = value
+	for index in 0 ..< 4 {
+		png.bytes[16 + index] = u8((width >> uint(24 - 8 * index)) & 0xFF)
+		png.bytes[20 + index] = u8((height >> uint(24 - 8 * index)) & 0xFF)
+	}
+	png.bytes[24] = depth
+	png.bytes[25] = color_type
+	end := [12]u8{0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82}
+	for value, index in end do png.bytes[33 + index] = value
+	return png
+}
+
+bytes_equal :: proc "contextless" (left: []u8, right: []u8) -> bool {
+	if len(left) != len(right) do return false
+	for index in 0 ..< len(left) {
+		if left[index] != right[index] do return false
+	}
+	return true
+}
+
+// The offset of the table that the entry of `id` names in the table at
+// `table`, as a loader walks the tree, or -1.
+directory_find :: proc "contextless" (tree: []u8, table: int, id: int) -> int {
+	named := pe.get_u16(tree, table + 12)
+	count := pe.get_u16(tree, table + 14)
+	for index in 0 ..< count {
+		entry := table + 16 + 8 * (named + index)
+		if pe.get_u32(tree, entry) == id {
+			offset := pe.get_u32(tree, entry + 4)
+			if (offset & 0x80000000) == 0 do return -1
+			return offset & 0x7FFFFFFF
+		}
+	}
+	return -1
+}
+
+// The offset of the data entry of the resource of `resource_type` and `id`, and its
+// language: the table of its id must hold one language. -1 if absent.
+resource_entry :: proc "contextless" (tree: []u8, resource_type: int, id: int) -> (entry_at: int, language: int) {
+	type_table := directory_find(tree, 0, resource_type)
+	if type_table < 0 do return -1, 0
+	id_table := directory_find(tree, type_table, id)
+	if id_table < 0 || pe.get_u16(tree, id_table + 12) != 0 || pe.get_u16(tree, id_table + 14) != 1 do return -1, 0
+	offset := pe.get_u32(tree, id_table + 20)
+	if (offset & 0x80000000) != 0 do return -1, 0
+	return offset, pe.get_u32(tree, id_table + 16)
+}
+
+// The data of the resource of `resource_type` and `id`: its data entry gives
+// its address, from which `data_place` is the address of `data`. nil if absent.
+resource_data :: proc "contextless" (tree: []u8, data: []u8, data_place: int, resource_type: int, id: int) -> []u8 {
+	entry, language := resource_entry(tree, resource_type, id)
+	if entry < 0 || language != pe.RESOURCE_LANGUAGE do return nil
+	at := pe.get_u32(tree, entry) - data_place
+	size := pe.get_u32(tree, entry + 4)
+	if at < 0 || at + size > len(data) do return nil
+	return data[at:at + size]
+}
+
+// Reports whether the UTF-16 text at `at`, up to its final 0, is `text`, and
+// gives the offset after the 0.
+utf16_equals :: proc "contextless" (bytes: []u8, at: int, text: string) -> (equal: bool, end: int) {
+	cursor := at
+	equal = true
+	rest := text
+	for len(rest) > 0 {
+		code_point, width := utf8.decode_rune_string(rest)
+		rest = rest[width:]
+		units := [2]int{int(code_point), -1}
+		if code_point >= 0x10000 {
+			value := int(code_point) - 0x10000
+			units = {0xD800 + (value >> 10), 0xDC00 + (value & 0x3FF)}
+		}
+		for unit in units {
+			if unit < 0 do continue
+			if cursor + 2 > len(bytes) || pe.get_u16(bytes, cursor) != unit do equal = false
+			cursor += 2
+		}
+	}
+	if cursor + 2 > len(bytes) || pe.get_u16(bytes, cursor) != 0 do equal = false
+	return equal, cursor + 2
+}
+
+// One block of `VS_VERSIONINFO`: its header, and where its value starts.
+Version_Block :: struct {
+	at:           int,
+	length:       int,
+	value_length: int,
+	value_type:   int,
+	key_matches:  bool,
+	value_at:     int, // after the key, on 4 bytes
+}
+
+version_block :: proc "contextless" (bytes: []u8, at: int, key: string) -> Version_Block {
+	block := Version_Block{at = at}
+	if at + 6 > len(bytes) do return block
+	block.length = pe.get_u16(bytes, at)
+	block.value_length = pe.get_u16(bytes, at + 2)
+	block.value_type = pe.get_u16(bytes, at + 4)
+	matches, end := utf16_equals(bytes, at + 6, key)
+	block.key_matches = matches
+	block.value_at = pe.align_up(end, 4)
+	return block
+}
+
+// One string of `StringFileInfo` that the version must hold, in order.
+Version_String :: struct {
+	key:   string,
+	value: string,
+}
+
+// Reads `VS_VERSIONINFO` and compares each field with `version` and `strings`:
+// the lengths of each block (to the last byte of its last child, without the
+// padding after it), the fixed part, each string in order, and the one
+// translation. Returns 0 or the number of the first difference.
+version_check :: proc "contextless" (bytes: []u8, version: [4]u16, strings: []Version_String) -> int {
+	root := version_block(bytes, 0, "VS_VERSION_INFO")
+	if !root.key_matches || root.length != len(bytes) || root.value_length != 52 || root.value_type != 0 do return 1
+	fixed := root.value_at
+	if fixed != 40 || pe.get_u32(bytes, fixed) != 0xFEEF04BD || pe.get_u32(bytes, fixed + 4) != 0x00010000 do return 2
+	most := (int(version[0]) << 16) | int(version[1])
+	least := (int(version[2]) << 16) | int(version[3])
+	if pe.get_u32(bytes, fixed + 8) != most || pe.get_u32(bytes, fixed + 12) != least do return 3
+	if pe.get_u32(bytes, fixed + 16) != most || pe.get_u32(bytes, fixed + 20) != least do return 4
+	expected_fixed := [7]int{0x3F, 0, 0x00040004, 1, 0, 0, 0}
+	for value, index in expected_fixed {
+		if pe.get_u32(bytes, fixed + 24 + 4 * index) != value do return 5
+	}
+
+	string_file_info := version_block(bytes, fixed + 52, "StringFileInfo")
+	if !string_file_info.key_matches || string_file_info.value_length != 0 || string_file_info.value_type != 1 do return 6
+	table := version_block(bytes, string_file_info.value_at, "040904B0")
+	if !table.key_matches || table.value_length != 0 || table.value_type != 1 do return 7
+	if table.at + table.length != string_file_info.at + string_file_info.length do return 8
+	child := table.value_at
+	count := 0
+	for child < table.at + table.length {
+		if count >= len(strings) do return 9
+		value := version_block(bytes, child, strings[count].key)
+		if !value.key_matches || value.value_type != 1 do return 10
+		value_matches, end := utf16_equals(bytes, value.value_at, strings[count].value)
+		if !value_matches || value.value_length != (end - value.value_at) / 2 || value.at + value.length != end do return 11
+		child = pe.align_up(end, 4)
+		count += 1
+	}
+	if count != len(strings) do return 12
+
+	var_file_info := version_block(bytes, pe.align_up(string_file_info.at + string_file_info.length, 4), "VarFileInfo")
+	if !var_file_info.key_matches || var_file_info.value_length != 0 || var_file_info.value_type != 1 do return 13
+	translation := version_block(bytes, var_file_info.value_at, "Translation")
+	if !translation.key_matches || translation.value_length != 4 || translation.value_type != 0 do return 14
+	if pe.get_u16(bytes, translation.value_at) != 0x0409 || pe.get_u16(bytes, translation.value_at + 2) != 1200 do return 15
+	end := translation.value_at + 4
+	if translation.at + translation.length != end || var_file_info.at + var_file_info.length != end || end != len(bytes) do return 16
+	return 0
+}
+
+// The manifest of `identity_make`: `Manifest{}`, the default of a new program.
+MANIFEST_DEFAULT :: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="notes" version="1.2.3.4" processorArchitecture="amd64"/>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>
+`
+
+// The manifest of each setting away from its default, for a program with no
+// name: its assembly is "program".
+MANIFEST_SETTINGS :: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="program" version="10.0.65535.7" processorArchitecture="amd64"/>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="highestAvailable" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">false</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">Unaware</dpiAwareness>
+    </windowsSettings>
+  </application>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+</assembly>
+`
+
+// The title holds a letter of two bytes in UTF-8 and one of four, which
+// UTF-16 writes as a surrogate pair.
+TITLE :: "Notes é 𝑓"
+
+// The strings of the version of `identity_make`, in the order of the writer.
+VERSION_STRINGS :: [9]Version_String{
+	{"CompanyName", "Froment Software"},
+	{"FileDescription", TITLE},
+	{"FileVersion", "1.2.3.4"},
+	{"InternalName", "notes"},
+	{"LegalCopyright", "Copyright 2026 Froment Software"},
+	{"OriginalFilename", "notes.exe"},
+	{"ProductName", TITLE},
+	{"ProductVersion", "1.2.3.4"},
+	{"Comments", "Takes notes"},
+}
+
+identity_make :: proc "contextless" (icon: [][]u8) -> pe.Program_Identity {
+	return pe.Program_Identity{
+		name        = "notes",
+		title       = TITLE,
+		description = "Takes notes",
+		publisher   = "Froment Software",
+		copyright   = "Copyright 2026 Froment Software",
+		version     = {1, 2, 3, 4},
+		icon        = icon,
+	}
+}
+
+@(test)
+test_zero_identity_writes_nothing :: proc(t: ^testing.T) {
+	layout, error := pe.resources_layout(pe.Program_Identity{})
+	testing.expect_value(t, error.problem, pe.Identity_Problem.None)
+	testing.expect_value(t, error.icon, -1)
+	testing.expect_value(t, layout.resource_count, 0)
+	testing.expect_value(t, layout.tree_size, 0)
+	testing.expect_value(t, layout.data_size, 0)
+	testing.expect_value(t, pe.identity_is_empty(pe.Program_Identity{}), true)
+	testing.expect_value(t, pe.identity_is_empty(pe.Program_Identity{manifest = {path_length = .Max_Path}}), false)
+	testing.expect_value(t, pe.identity_is_empty(pe.Program_Identity{version = {0, 0, 0, 1}}), false)
+}
+
+@(test)
+test_png_icon_version_and_manifest :: proc(t: ^testing.T) {
+	small := png_make(16, 16, 8, 6)
+	large := png_make(256, 256, 8, 6)
+	icon := [2][]u8{small.bytes[:], large.bytes[:]}
+	identity := identity_make(icon[:])
+	layout, error := pe.resources_layout(identity)
+	testing.expect_value(t, error.problem, pe.Identity_Problem.None)
+	testing.expect_value(t, layout.image_count, 2)
+	testing.expect_value(t, layout.resource_count, 5)
+	// The root (4 types), the tables of ids (2 images, then 1 each), 5 tables of
+	// one language, then 5 data entries.
+	testing.expect_value(t, layout.tree_size, (16 + 32) + (16 + 16) + 3 * (16 + 8) + 5 * (16 + 8) + 5 * 16)
+	testing.expect_value(t, layout.entries_at, layout.tree_size - 5 * 16)
+
+	tree_bytes: [1024]u8
+	data_bytes: [4096]u8
+	testing.expect(t, layout.tree_size <= len(tree_bytes) && layout.data_size <= len(data_bytes))
+	tree := tree_bytes[:layout.tree_size]
+	data := data_bytes[:layout.data_size]
+	pe.resources_write(tree, data, identity, layout, DATA_PLACE)
+
+	// The types in ascending order, with no name.
+	testing.expect_value(t, pe.get_u16(tree, 12), 0)
+	testing.expect_value(t, pe.get_u16(tree, 14), 4)
+	types := [4]int{pe.RT_ICON, pe.RT_GROUP_ICON, pe.RT_VERSION, pe.RT_MANIFEST}
+	for resource_type, index in types do testing.expect_value(t, pe.get_u32(tree, 16 + 8 * index), resource_type)
+
+	// Each image as it was given, each on 8 bytes.
+	testing.expect(t, bytes_equal(resource_data(tree, data, DATA_PLACE, pe.RT_ICON, 1), small.bytes[:]))
+	testing.expect(t, bytes_equal(resource_data(tree, data, DATA_PLACE, pe.RT_ICON, 2), large.bytes[:]))
+	testing.expect_value(t, pe.get_u32(tree, layout.entries_at + 16), DATA_PLACE + 48)
+	_, missing_language := resource_entry(tree, pe.RT_ICON, 3)
+	testing.expect_value(t, missing_language, 0)
+
+	// The group: two entries of 32 bits for each pixel; 256 is written 0.
+	group := [34]u8{
+		0, 0, 1, 0, 2, 0,
+		16, 16, 0, 0, 1, 0, 32, 0, 45, 0, 0, 0, 1, 0,
+		0, 0, 0, 0, 1, 0, 32, 0, 45, 0, 0, 0, 2, 0,
+	}
+	testing.expect(t, bytes_equal(resource_data(tree, data, DATA_PLACE, pe.RT_GROUP_ICON, 1), group[:]))
+
+	strings := VERSION_STRINGS
+	version := resource_data(tree, data, DATA_PLACE, pe.RT_VERSION, 1)
+	testing.expect_value(t, version_check(version, identity.version, strings[:]), 0)
+
+	manifest := resource_data(tree, data, DATA_PLACE, pe.RT_MANIFEST, 1)
+	testing.expect_value(t, transmute(string)manifest, MANIFEST_DEFAULT)
+}
+
+// "é" (U+00E9) is one unit of UTF-16; "𝑓" (U+1D453) is the pair D835 DC53.
+@(test)
+test_title_in_utf16 :: proc(t: ^testing.T) {
+	identity := pe.Program_Identity{title = "é𝑓"}
+	layout, _ := pe.resources_layout(identity)
+	tree_bytes: [512]u8
+	data_bytes: [4096]u8
+	tree := tree_bytes[:layout.tree_size]
+	data := data_bytes[:layout.data_size]
+	pe.resources_write(tree, data, identity, layout, DATA_PLACE)
+	version := resource_data(tree, data, DATA_PLACE, pe.RT_VERSION, 1)
+	// The first string is FileDescription: its key, then its value on 4 bytes.
+	value := version_block(version, pe.align_up(version_block(version, version_block(version, 92, "StringFileInfo").value_at, "040904B0").value_at, 4), "FileDescription")
+	testing.expect(t, value.key_matches)
+	testing.expect_value(t, value.value_length, 4)
+	testing.expect_value(t, pe.get_u16(version, value.value_at), 0x00E9)
+	testing.expect_value(t, pe.get_u16(version, value.value_at + 2), 0xD835)
+	testing.expect_value(t, pe.get_u16(version, value.value_at + 4), 0xDC53)
+	testing.expect_value(t, pe.get_u16(version, value.value_at + 6), 0)
+}
+
+@(test)
+test_empty_strings_write_no_value :: proc(t: ^testing.T) {
+	identity := pe.Program_Identity{version = {10, 0, 65535, 7}, manifest = {dpi_awareness = .Unaware, code_page = .Legacy, path_length = .Max_Path, execution_level = .Highest_Available, common_controls_version_6 = true}}
+	layout, error := pe.resources_layout(identity)
+	testing.expect_value(t, error.problem, pe.Identity_Problem.None)
+	testing.expect_value(t, layout.image_count, 0)
+	testing.expect_value(t, layout.resource_count, 2)
+	tree_bytes: [512]u8
+	data_bytes: [4096]u8
+	tree := tree_bytes[:layout.tree_size]
+	data := data_bytes[:layout.data_size]
+	pe.resources_write(tree, data, identity, layout, DATA_PLACE)
+	testing.expect_value(t, pe.get_u16(tree, 14), 2)
+	testing.expect_value(t, pe.get_u32(tree, 16), pe.RT_VERSION)
+	testing.expect_value(t, pe.get_u32(tree, 24), pe.RT_MANIFEST)
+	strings := [2]Version_String{{"FileVersion", "10.0.65535.7"}, {"ProductVersion", "10.0.65535.7"}}
+	testing.expect_value(t, version_check(resource_data(tree, data, DATA_PLACE, pe.RT_VERSION, 1), identity.version, strings[:]), 0)
+	testing.expect_value(t, transmute(string)resource_data(tree, data, DATA_PLACE, pe.RT_MANIFEST, 1), MANIFEST_SETTINGS)
+}
+
+@(test)
+test_ico_file_is_split :: proc(t: ^testing.T) {
+	// An .ico of two images: 70 bytes in BMP form (the writer copies them, it
+	// does not read them), then a PNG of 32 pixels.
+	png := png_make(32, 32, 8, 6)
+	ico: [6 + 32 + 70 + 45]u8
+	header := [6]u8{0, 0, 1, 0, 2, 0}
+	for value, index in header do ico[index] = value
+	first := [16]u8{48, 48, 0, 0, 1, 0, 24, 0, 70, 0, 0, 0, 38, 0, 0, 0}
+	second := [16]u8{32, 32, 0, 0, 1, 0, 32, 0, 45, 0, 0, 0, 108, 0, 0, 0}
+	for index in 0 ..< 16 {
+		ico[6 + index] = first[index]
+		ico[22 + index] = second[index]
+	}
+	for index in 0 ..< 70 do ico[38 + index] = u8(index + 1)
+	for index in 0 ..< 45 do ico[108 + index] = png.bytes[index]
+
+	large := png_make(64, 64, 4, 3)
+	icon := [2][]u8{ico[:], large.bytes[:]}
+	identity := pe.Program_Identity{name = "split", icon = icon[:]}
+	layout, error := pe.resources_layout(identity)
+	testing.expect_value(t, error.problem, pe.Identity_Problem.None)
+	testing.expect_value(t, layout.image_count, 3)
+	tree_bytes: [1024]u8
+	data_bytes: [4096]u8
+	tree := tree_bytes[:layout.tree_size]
+	data := data_bytes[:layout.data_size]
+	pe.resources_write(tree, data, identity, layout, DATA_PLACE)
+	testing.expect(t, bytes_equal(resource_data(tree, data, DATA_PLACE, pe.RT_ICON, 1), ico[38:108]))
+	testing.expect(t, bytes_equal(resource_data(tree, data, DATA_PLACE, pe.RT_ICON, 2), ico[108:]))
+	testing.expect(t, bytes_equal(resource_data(tree, data, DATA_PLACE, pe.RT_ICON, 3), large.bytes[:]))
+	// The entries of the .ico as they are, then the PNG of a palette of 4 bits:
+	// 16 colors, 4 bits for each pixel.
+	group := [6 + 3 * 14]u8{
+		0, 0, 1, 0, 3, 0,
+		48, 48, 0, 0, 1, 0, 24, 0, 70, 0, 0, 0, 1, 0,
+		32, 32, 0, 0, 1, 0, 32, 0, 45, 0, 0, 0, 2, 0,
+		64, 64, 16, 0, 1, 0, 4, 0, 45, 0, 0, 0, 3, 0,
+	}
+	testing.expect(t, bytes_equal(resource_data(tree, data, DATA_PLACE, pe.RT_GROUP_ICON, 1), group[:]))
+}
+
+// The name of the assembly keeps only the ASCII letters, the digits, the dots
+// and the hyphens of the name of the program, as the manifest of trame:toolbox.
+@(test)
+test_assembly_name :: proc(t: ^testing.T) {
+	identity := pe.Program_Identity{name = "my_app été-2.0 (beta)", version = {0, 0, 0, 0}}
+	layout, error := pe.resources_layout(identity)
+	testing.expect_value(t, error.problem, pe.Identity_Problem.None)
+	tree_bytes: [512]u8
+	data_bytes: [4096]u8
+	tree := tree_bytes[:layout.tree_size]
+	data := data_bytes[:layout.data_size]
+	pe.resources_write(tree, data, identity, layout, DATA_PLACE)
+	manifest := transmute(string)resource_data(tree, data, DATA_PLACE, pe.RT_MANIFEST, 1)
+	expected := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="myappt-2.0beta" version="0.0.0.0" processorArchitecture="amd64"/>
+`
+	testing.expect(t, len(manifest) > len(expected))
+	testing.expect_value(t, manifest[:len(expected)], expected)
+}
+
+// The error of an identity whose icon is `good`, then `bad`.
+error_of :: proc "contextless" (bad: []u8) -> pe.Identity_Error {
+	good := png_make(48, 48, 8, 6)
+	icon := [2][]u8{good.bytes[:], bad}
+	_, error := pe.resources_layout(pe.Program_Identity{icon = icon[:]})
+	return error
+}
+
+@(test)
+test_bad_icons_are_named :: proc(t: ^testing.T) {
+	text := "GIF89a, not an icon"
+	not_an_image := error_of(transmute([]u8)text)
+	testing.expect_value(t, not_an_image.problem, pe.Identity_Problem.Icon_Unknown_Format)
+	testing.expect_value(t, not_an_image.icon, 1)
+
+	cursor := [6]u8{0, 0, 2, 0, 1, 0}
+	cursor_file := error_of(cursor[:])
+	testing.expect_value(t, cursor_file.problem, pe.Identity_Problem.Icon_Unknown_Format)
+
+	too_large := png_make(512, 512, 8, 6)
+	testing.expect_value(t, error_of(too_large.bytes[:]).problem, pe.Identity_Problem.Icon_Size)
+	no_pixel := png_make(0, 16, 8, 6)
+	testing.expect_value(t, error_of(no_pixel.bytes[:]).problem, pe.Identity_Problem.Icon_Size)
+	cut := png_make(16, 16, 8, 6)
+	cut_error := error_of(cut.bytes[:20])
+	testing.expect_value(t, cut_error.problem, pe.Identity_Problem.Icon_Truncated)
+	testing.expect_value(t, cut_error.icon, 1)
+
+	empty_ico := [6]u8{0, 0, 1, 0, 0, 0}
+	testing.expect_value(t, error_of(empty_ico[:]).problem, pe.Identity_Problem.Icon_Without_Images)
+	short_directory := [10]u8{0, 0, 1, 0, 1, 0, 16, 16, 0, 0}
+	testing.expect_value(t, error_of(short_directory[:]).problem, pe.Identity_Problem.Icon_Truncated)
+	past_end := [22 + 4]u8{0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0, 5, 0, 0, 0, 22, 0, 0, 0, 1, 2, 3, 4}
+	testing.expect_value(t, error_of(past_end[:]).problem, pe.Identity_Problem.Icon_Truncated)
+	inside := past_end
+	inside[14] = 4
+	testing.expect_value(t, error_of(inside[:]).problem, pe.Identity_Problem.None)
+
+	// The lengths of VS_VERSIONINFO have 16 bits: 20,000 letters are 40,000
+	// bytes in UTF-16, twice (ProductName and FileDescription).
+	letters: [20000]u8
+	for index in 0 ..< len(letters) do letters[index] = 'a'
+	_, long_error := pe.resources_layout(pe.Program_Identity{title = transmute(string)letters[:]})
+	testing.expect_value(t, long_error.problem, pe.Identity_Problem.Version_Too_Long)
+	testing.expect_value(t, long_error.icon, -1)
+}
+
+// Finds the section header named `name` in a PE file, or -1.
+pe_section :: proc "contextless" (bytes: []u8, name: string) -> int {
+	count := pe.get_u16(bytes, pe.PE_AT + 6)
+	for index in 0 ..< count {
+		at := pe.SECTIONS_AT + 40 * index
+		matches := true
+		for char_index in 0 ..< 8 {
+			want: u8 = name[char_index] if char_index < len(name) else 0
+			if bytes[at + char_index] != want do matches = false
+		}
+		if matches do return at
+	}
+	return -1
+}
+
+// Finds the section header named `name` in a COFF object, or -1.
+coff_section :: proc "contextless" (bytes: []u8, name: string) -> int {
+	count := pe.get_u16(bytes, 2)
+	for index in 0 ..< count {
+		at := pe.COFF_HEADER_SIZE + pe.COFF_SECTION_HEADER_SIZE * index
+		matches := true
+		for char_index in 0 ..< 8 {
+			want: u8 = name[char_index] if char_index < len(name) else 0
+			if bytes[at + char_index] != want do matches = false
+		}
+		if matches do return at
+	}
+	return -1
+}
+
+// Builds a program in a workspace and writes it with and without an identity:
+// as an executable (`.rsrc`, data directory 2) and as an object (`.rsrc$01`,
+// `.rsrc$02`). Returns 0 or the number of the first difference.
+verify_files :: proc() -> int {
+	w := compiler.workspace_create()
+	if !compiler.workspace_compile(w, "data/arithmetic_program.fm") do return 1
+	no_imports: [0]pe.Import_Library
+	small := png_make(16, 16, 8, 6)
+	large := png_make(256, 256, 8, 6)
+	icon := [2][]u8{small.bytes[:], large.bytes[:]}
+	identity := identity_make(icon[:])
+	layout, _ := pe.resources_layout(identity)
+
+	// 1. With no identity, the file has no .rsrc and no data directory 2.
+	plain := pe.file_windows(w, "constants", pe.SUBSYSTEM_WINDOWS_GUI, no_imports[:], nil)
+	if len(plain) == 0 || pe_section(plain, ".rsrc") >= 0 do return 2
+	if pe.get_u32(plain, pe.OPTIONAL_AT + 112 + 16) != 0 || pe.get_u32(plain, pe.OPTIONAL_AT + 112 + 20) != 0 do return 3
+
+	// 2. With one, .rsrc comes after .idata and before .reloc; the sections
+	// before it keep their bytes.
+	file := pe.file_windows(w, "constants", pe.SUBSYSTEM_WINDOWS_GUI, no_imports[:], nil, identity)
+	if len(file) == 0 do return 4
+	if pe.get_u16(file, pe.PE_AT + 6) != pe.get_u16(plain, pe.PE_AT + 6) + 1 do return 5
+	section := pe_section(file, ".rsrc")
+	idata := pe_section(file, ".idata")
+	relocations := pe_section(file, ".reloc")
+	if section < 0 || idata < 0 || section != idata + 40 do return 6
+	if relocations >= 0 && relocations != section + 40 do return 7
+	place := pe.get_u32(file, section + 12)
+	size := pe.get_u32(file, section + 8)
+	file_at := pe.get_u32(file, section + 20)
+	if pe.get_u32(file, section + 36) != pe.DATA | pe.READ do return 8
+	if size != layout.tree_size + layout.data_size || pe.get_u32(file, section + 16) != pe.align_up(size, pe.FILE_ALIGN) do return 9
+	if place != pe.get_u32(file, idata + 12) + pe.align_up(pe.get_u32(file, idata + 8), pe.SECTION_ALIGN) do return 10
+	if pe.get_u32(file, pe.OPTIONAL_AT + 112 + 16) != place || pe.get_u32(file, pe.OPTIONAL_AT + 112 + 20) != size do return 11
+	if relocations >= 0 && pe.get_u32(file, relocations + 12) != place + pe.align_up(size, pe.SECTION_ALIGN) do return 12
+	idata_end := pe.get_u32(file, idata + 20) + pe.get_u32(file, idata + 16)
+	if !bytes_equal(file[pe.HEADERS_SIZE:idata_end], plain[pe.HEADERS_SIZE:idata_end]) do return 13
+
+	// 3. The section is the tree and the data that resources_write gives at its address.
+	tree_bytes: [1024]u8
+	data_bytes: [4096]u8
+	tree := tree_bytes[:layout.tree_size]
+	data := data_bytes[:layout.data_size]
+	pe.resources_write(tree, data, identity, layout, place + layout.tree_size)
+	rsrc := file[file_at:file_at + size]
+	if !bytes_equal(rsrc[:layout.tree_size], tree) || !bytes_equal(rsrc[layout.tree_size:], data) do return 14
+	if !bytes_equal(resource_data(rsrc, rsrc, place, pe.RT_ICON, 2), large.bytes[:]) do return 15
+	if transmute(string)resource_data(rsrc, rsrc, place, pe.RT_MANIFEST, 1) != MANIFEST_DEFAULT do return 16
+
+	// 4. A bad icon writes no file.
+	text := "not an icon"
+	bad_icon := [1][]u8{transmute([]u8)text}
+	bad := pe.Program_Identity{name = "bad", icon = bad_icon[:]}
+	if len(pe.file_windows(w, "constants", pe.SUBSYSTEM_WINDOWS_GUI, no_imports[:], nil, bad)) != 0 do return 17
+	if len(pe.file_object(w, "constants", bad)) != 0 do return 18
+
+	// 5. An object with no identity has its three sections; with one, it adds
+	// .rsrc$01 and .rsrc$02 in the form of cvtres.
+	plain_object := pe.file_object(w, "constants")
+	if len(plain_object) == 0 || pe.get_u16(plain_object, 2) != 3 || coff_section(plain_object, ".rsrc$01") >= 0 do return 19
+	object := pe.file_object(w, "constants", identity)
+	if len(object) == 0 || pe.get_u16(object, 2) != 5 do return 20
+	tree_header := coff_section(object, ".rsrc$01")
+	data_header := coff_section(object, ".rsrc$02")
+	if tree_header < 0 || data_header != tree_header + pe.COFF_SECTION_HEADER_SIZE do return 21
+	if pe.get_u32(object, tree_header + 36) != pe.COFF_RESOURCE_FLAGS || pe.get_u32(object, data_header + 36) != pe.COFF_RESOURCE_FLAGS do return 22
+	object_tree_at := pe.get_u32(object, tree_header + 20)
+	object_data_at := pe.get_u32(object, data_header + 20)
+	if pe.get_u32(object, tree_header + 16) != layout.tree_size || pe.get_u32(object, data_header + 16) != layout.data_size do return 23
+	object_tree := object[object_tree_at:object_tree_at + layout.tree_size]
+	object_data := object[object_data_at:object_data_at + layout.data_size]
+	pe.resources_write(tree, data, identity, layout, 0)
+	if !bytes_equal(object_data, data) do return 24
+	relocation_at := pe.get_u32(object, tree_header + 24)
+	if pe.get_u16(object, tree_header + 32) != layout.resource_count do return 25
+	symbols_at := pe.get_u32(object, 8)
+	symbol_count := pe.get_u32(object, 12)
+	for resource in 0 ..< layout.resource_count {
+		entry_at := layout.entries_at + pe.RESOURCE_DATA_ENTRY_SIZE * resource
+		// The data entry holds 0; its relocation names $R00000n, whose value is the offset of the data.
+		if pe.get_u32(object_tree, entry_at) != 0 do return 26
+		if pe.get_u32(object_tree, entry_at + 4) != pe.get_u32(tree, entry_at + 4) do return 27
+		record := relocation_at + pe.COFF_RELOCATION_SIZE * resource
+		if pe.get_u32(object, record) != entry_at || pe.get_u16(object, record + 8) != pe.IMAGE_REL_AMD64_ADDR32NB do return 28
+		symbol := pe.get_u32(object, record + 4)
+		if symbol >= symbol_count do return 29
+		symbol_at := symbols_at + pe.COFF_SYMBOL_SIZE * symbol
+		name := [8]u8{'$', 'R', '0', '0', '0', '0', '0', u8('0' + resource)}
+		if !bytes_equal(object[symbol_at:symbol_at + 8], name[:]) do return 30
+		if pe.get_u32(object, symbol_at + 8) != pe.get_u32(tree, entry_at) do return 31
+		if pe.get_u16(object, symbol_at + 12) != 5 || object[symbol_at + 16] != pe.IMAGE_SYM_CLASS_STATIC do return 32
+	}
+	// The tree is the tree of resources_write, but the addresses of the data.
+	for resource in 0 ..< layout.resource_count do pe.put_u32(tree, layout.entries_at + pe.RESOURCE_DATA_ENTRY_SIZE * resource, 0)
+	if !bytes_equal(object_tree, tree) do return 33
+	return 0
+}
+
+VERIFY_RESULT :: #run verify_files()
+
+@(test)
+test_executable_and_object :: proc(t: ^testing.T) {
+	testing.expect_value(t, VERIFY_RESULT, 0)
+}

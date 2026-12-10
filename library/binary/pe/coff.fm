@@ -2,10 +2,11 @@
 
 // Relocatable Windows x86-64 COFF object file (`.obj`) writer (`file_object`,
 // `write_object`). Converts a compiled `compiler.Workspace` image into standard
-// Microsoft PE/COFF sections (`.text`, `.rdata`, `.data`), COFF relocation
-// tables (`IMAGE_REL_AMD64_ADDR64` and `IMAGE_REL_AMD64_REL32`), a COFF symbol
-// table, and a COFF string table suitable for linking with `lld-link` or MSVC
-// `link.exe`.
+// Microsoft PE/COFF sections (`.text`, `.rdata`, `.data`, and `.rsrc$01` and
+// `.rsrc$02` for the resources of a `Program_Identity`), COFF relocation
+// tables (`IMAGE_REL_AMD64_ADDR64`, `IMAGE_REL_AMD64_REL32` and
+// `IMAGE_REL_AMD64_ADDR32NB`), a COFF symbol table, and a COFF string table
+// suitable for linking with `lld-link` or MSVC `link.exe`.
 
 #import "base:compiler"
 
@@ -42,9 +43,14 @@ COFF_TEXT_FLAGS  :: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_R
 COFF_RDATA_FLAGS :: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_ALIGN_16BYTES
 // Combined COFF characteristic flags for writable data sections.
 COFF_DATA_FLAGS  :: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_ALIGN_16BYTES
+// COFF characteristic flags of `.rsrc$01` and `.rsrc$02`: the flags that `cvtres` writes.
+COFF_RESOURCE_FLAGS :: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
 
 // x86-64 COFF relocation type for a 64-bit absolute virtual address.
 IMAGE_REL_AMD64_ADDR64 :: 0x0001
+// x86-64 COFF relocation type for a 32-bit address relative to the image base:
+// the address of the data of a resource.
+IMAGE_REL_AMD64_ADDR32NB :: 0x0003
 // x86-64 COFF relocation type for a 32-bit RIP-relative displacement.
 IMAGE_REL_AMD64_REL32  :: 0x0004
 
@@ -131,8 +137,14 @@ put_coff_section_header :: proc "contextless" (bytes: []u8, at: int, section: Co
 // become undefined external symbols with `IMAGE_REL_AMD64_REL32` jump stubs.
 // When `entry` is non-empty, appends a Win64 C-ABI `main` wrapper that
 // preserves non-volatile `r15`, allocates 32 bytes of shadow space, loads
-// Formula's default `Context` into `r15`, and calls `entry`.
-file_object :: proc(workspace: compiler.Workspace, entry: string = "") -> []u8 {
+// Formula's default `Context` into `r15`, and calls `entry`. The resources of
+// `identity` go to `.rsrc$01` (the tree) and `.rsrc$02` (the data), in the
+// form of `cvtres`, which a linker merges into `.rsrc`: each data entry holds
+// 0 and has an `IMAGE_REL_AMD64_ADDR32NB` relocation to a static symbol
+// `$R000000`, `$R000001`, ... of `.rsrc$02` at its data. Its zero value
+// writes neither section. Returns empty if `resources_layout` refuses
+// `identity`.
+file_object :: proc(workspace: compiler.Workspace, entry: string = "", identity: Program_Identity = {}) -> []u8 {
 	result: []u8
 	image := compiler.output_image(workspace)
 	rebases := compiler.output_rebases(workspace)
@@ -144,6 +156,8 @@ file_object :: proc(workspace: compiler.Workspace, entry: string = "") -> []u8 {
 	foreign_total := compiler.foreign_count(workspace)
 
 	ok := rodata_start >= 0 && data_start >= rodata_start && len(image) >= data_start && len(code_refs) % 3 == 0
+	resources, identity_error := resources_layout(identity)
+	if identity_error.problem != .None do ok = false
 
 	// Compute the active `.text` byte extent before any optional `main` wrapper.
 	text_base_size := 0
@@ -222,11 +236,18 @@ file_object :: proc(workspace: compiler.Workspace, entry: string = "") -> []u8 {
 		data_sec_num = section_count + 1
 		section_count += 1
 	}
+	resource_tree_sec_num := 0
+	resource_data_sec_num := 0
+	if resources.resource_count > 0 {
+		resource_tree_sec_num = section_count + 1
+		resource_data_sec_num = section_count + 2
+		section_count += 2
+	}
 
 	// Build COFF symbol table (0-based indices): section symbols, static
 	// defined procedures, optional external `main` wrapper, external defined
 	// procedures, and deduplicated undefined external foreign symbols.
-	max_symbols := 3 + proc_count + foreign_total + 2
+	max_symbols := 5 + resources.resource_count + proc_count + foreign_total + 2
 	symbols_bytes := compiler.bytes_new(max_symbols * size_of(Coff_Symbol))
 	symbols := ([^]Coff_Symbol)(raw_data(symbols_bytes))[:max_symbols]
 	proc_external_bytes := compiler.bytes_new(proc_count + 1)
@@ -268,6 +289,45 @@ file_object :: proc(workspace: compiler.Workspace, entry: string = "") -> []u8 {
 			storage_class = IMAGE_SYM_CLASS_STATIC,
 		}
 		sym_count += 1
+	}
+
+	// The section symbols of the resources, then one symbol for each data, named
+	// by its index as `llvm-cvtres` names it; its value, the offset of the data
+	// in `.rsrc$02`, comes from the tree once it is written.
+	first_resource_sym := -1
+	if resource_tree_sec_num > 0 {
+		symbols[sym_count] = Coff_Symbol{
+			name          = ".rsrc$01",
+			value         = 0,
+			section       = resource_tree_sec_num,
+			type_field    = IMAGE_SYM_TYPE_NULL,
+			storage_class = IMAGE_SYM_CLASS_STATIC,
+		}
+		symbols[sym_count + 1] = Coff_Symbol{
+			name          = ".rsrc$02",
+			value         = 0,
+			section       = resource_data_sec_num,
+			type_field    = IMAGE_SYM_TYPE_NULL,
+			storage_class = IMAGE_SYM_CLASS_STATIC,
+		}
+		sym_count += 2
+		first_resource_sym = sym_count
+		hex_digits := "0123456789ABCDEF"
+		names := compiler.bytes_new(8 * resources.resource_count)
+		for resource in 0 ..< resources.resource_count {
+			name := names[8 * resource:8 * resource + 8]
+			name[0] = '$'
+			name[1] = 'R'
+			for digit in 0 ..< 6 do name[2 + digit] = hex_digits[(resource >> uint(4 * (5 - digit))) & 0xF]
+			symbols[sym_count] = Coff_Symbol{
+				name          = transmute(string)name,
+				value         = 0,
+				section       = resource_data_sec_num,
+				type_field    = IMAGE_SYM_TYPE_NULL,
+				storage_class = IMAGE_SYM_CLASS_STATIC,
+			}
+			sym_count += 1
+		}
 	}
 
 	// Classify defined procedures: unique valid names become external unless
@@ -363,7 +423,7 @@ file_object :: proc(workspace: compiler.Workspace, entry: string = "") -> []u8 {
 	}
 
 	// Layout sections, relocation tables, symbol table, and string table.
-	sections: [3]Coff_Section
+	sections: [5]Coff_Section
 	cursor := COFF_HEADER_SIZE + section_count * COFF_SECTION_HEADER_SIZE
 
 	text_raw_offset := 0
@@ -420,6 +480,32 @@ file_object :: proc(workspace: compiler.Workspace, entry: string = "") -> []u8 {
 			reloc_offset = reloc_data_offset,
 			reloc_count  = reloc_data_count,
 			flags        = COFF_DATA_FLAGS,
+		}
+	}
+
+	resource_tree_offset := 0
+	resource_reloc_offset := 0
+	resource_data_offset := 0
+	if resource_tree_sec_num > 0 {
+		resource_tree_offset = align_up(cursor, 16)
+		cursor = resource_tree_offset + resources.tree_size
+		resource_reloc_offset = align_up(cursor, 4)
+		cursor = resource_reloc_offset + coff_reloc_table_entries(resources.resource_count) * COFF_RELOCATION_SIZE
+		sections[resource_tree_sec_num - 1] = Coff_Section{
+			name         = ".rsrc$01",
+			raw_size     = resources.tree_size,
+			raw_offset   = resource_tree_offset,
+			reloc_offset = resource_reloc_offset,
+			reloc_count  = resources.resource_count,
+			flags        = COFF_RESOURCE_FLAGS,
+		}
+		resource_data_offset = align_up(cursor, 16)
+		cursor = resource_data_offset + resources.data_size
+		sections[resource_data_sec_num - 1] = Coff_Section{
+			name       = ".rsrc$02",
+			raw_size   = resources.data_size,
+			raw_offset = resource_data_offset,
+			flags      = COFF_RESOURCE_FLAGS,
 		}
 	}
 
@@ -560,6 +646,27 @@ file_object :: proc(workspace: compiler.Workspace, entry: string = "") -> []u8 {
 			}
 		}
 
+		// The resources: the offset of each data moves from its data entry, which
+		// holds 0 as `cvtres` writes it, to the value of its symbol, which its
+		// relocation names.
+		if ok && resource_tree_sec_num > 0 {
+			tree := result[resource_tree_offset:resource_tree_offset + resources.tree_size]
+			resource_data := result[resource_data_offset:resource_data_offset + resources.data_size]
+			resources_write(tree, resource_data, identity, resources, 0)
+			reloc_resource_cursor := resource_reloc_offset
+			if resources.resource_count >= 0xFFFF {
+				put_coff_reloc(result, reloc_resource_cursor, resources.resource_count + 1, 0, 0)
+				reloc_resource_cursor += COFF_RELOCATION_SIZE
+			}
+			for resource in 0 ..< resources.resource_count {
+				entry_at := resources.entries_at + RESOURCE_DATA_ENTRY_SIZE * resource
+				symbols[first_resource_sym + resource].value = get_u32(tree, entry_at)
+				put_u32(tree, entry_at, 0)
+				put_coff_reloc(result, reloc_resource_cursor, entry_at, first_resource_sym + resource, IMAGE_REL_AMD64_ADDR32NB)
+				reloc_resource_cursor += COFF_RELOCATION_SIZE
+			}
+		}
+
 		// Write COFF symbol table and string table.
 		put_u32(result, strtab_offset, strtab_size)
 		str_cursor := 4
@@ -599,9 +706,10 @@ file_object :: proc(workspace: compiler.Workspace, entry: string = "") -> []u8 {
 	return result
 }
 
-// Emits a Windows x86-64 relocatable COFF object file (`.obj`) via
-// `file_object` and writes it to output `name` through `compiler.output_write`.
-write_object :: proc(workspace: compiler.Workspace, name: string, entry: string = "") -> bool {
-	bytes := file_object(workspace, entry)
+// Emits a Windows x86-64 relocatable COFF object file (`.obj`) with the
+// resources of `identity` via `file_object` and writes it to output `name`
+// through `compiler.output_write`.
+write_object :: proc(workspace: compiler.Workspace, name: string, entry: string = "", identity: Program_Identity = {}) -> bool {
+	bytes := file_object(workspace, entry, identity)
 	return len(bytes) > 0 && compiler.output_write(name, bytes, false)
 }

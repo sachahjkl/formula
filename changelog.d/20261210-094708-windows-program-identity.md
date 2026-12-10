@@ -1,0 +1,3 @@
+type: Added
+
+**Icons, names, versions and manifests of Windows programs**: `pe.write_windows` and `pe.write_object` take a `pe.Program_Identity` and write the resources that Explorer, Task Manager and the taskbar read (the icon from PNG images or an `.ico` file, the product name, the description, the publisher, the copyright and the version) and the manifest (DPI awareness, UTF-8 as the code page, long paths, the execution level), with no resource compiler; an object carries them in `.rsrc$01` and `.rsrc$02` as `cvtres` writes them, and `pe.resources_layout` names the item of the icon that is neither a PNG nor an `.ico` file.
