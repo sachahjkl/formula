@@ -2375,6 +2375,217 @@ node_tok_text :: proc(p: ^Program, file_index: File_Id, tok: u32) -> string #no_
 	return f.ast.source[start : start + int(t.length)]
 }
 
+// A type constructor with an element, which `resolve_type_node` holds until its element is resolved.
+Type_Form :: enum u8 {
+	Pointer,     // `^T`, `[^]T`
+	Slice,       // `[]T`
+	Soa_Slice,   // `#soa[]T`
+	Typed_Slice, // `[Key][]T`
+	Array,       // `[N]T`, `[?]T`, `[Enum]T`, `#soa[N]T`, `#aosoa[N]T`
+	Simd,        // `#simd[N]T`
+	Relative,    // `#rel(B)^T`, `#rel(B)[]T`
+}
+
+Type_Level :: struct {
+	node:      u32,
+	form:      Type_Form,
+	base_size: u8,
+	key:       Type_Id,
+}
+
+TYPE_LEVELS_INLINE :: 8
+
+// Resolves a nest of type constructors with an element. A constructor waits on an explicit stack while its element
+// resolves, so the depth of a type (`^^^int`, `[1][1]int`) is bounded by memory (src/md/infrastructure/
+// compiler_architecture.md, "The job system"). Each level runs its part before the element on the way down and the rest
+// on the way up, in the order of `resolve_type_node`.
+resolve_type_chain :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id #no_bounds_check {
+	inline_levels: [TYPE_LEVELS_INLINE]Type_Level = ---
+	stack := Walk_Stack(Type_Level){entries = inline_levels[:]}
+	current := node
+	result := TYPE_INVALID
+	for {
+		level, element, descend, level_result := resolve_type_enter(p, file_index, current)
+		if !descend {
+			result = level_result
+			break
+		}
+		walk_push(&stack, level)
+		current = element
+	}
+	for stack.count > 0 {
+		stack.count -= 1
+		result = resolve_type_leave(p, file_index, stack.entries[stack.count], result)
+	}
+	walk_stack_release(&stack)
+	return result
+}
+
+// The part of `resolve_type_node` for `node` before its element. `descend` asks for `element`; else `result` is the
+// type.
+resolve_type_enter :: proc(p: ^Program, file_index: File_Id, node: u32) -> (level: Type_Level, element: u32, descend: bool, result: Type_Id) {
+	if node == parser.NO_NODE do return Type_Level{}, parser.NO_NODE, false, TYPE_VOID
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	#partial switch n.kind {
+	case .Type_Pointer:
+		p.in_pointer_type_depth += 1
+		return Type_Level{node = node, form = .Pointer}, n.a, true, TYPE_INVALID
+	case .Type_Slice:
+		if (n.flags & parser.NODE_FLAG_SOA) != 0 do return Type_Level{node = node, form = .Soa_Slice}, n.a, true, TYPE_INVALID
+		p.in_pointer_type_depth += 1
+		return Type_Level{node = node, form = .Slice}, n.a, true, TYPE_INVALID
+	case .Type_Array:
+		// Typed-index slice `[Distinct_Id][]T` (parsed as `Type_Array` with plain `Type_Slice` element).
+		// `[Enum][]T` remains an enumerated fixed array of `[]T` slices.
+		if (n.flags & (parser.NODE_FLAG_INFERRED_ARRAY | parser.NODE_FLAG_SOA)) == 0 && n.b != parser.NO_NODE && f.ast.nodes[n.b].kind == .Type_Slice && (f.ast.nodes[n.b].flags & (parser.NODE_FLAG_SOA | parser.NODE_FLAG_VARIADIC)) == 0 {
+			key_tid, is_key_type := try_resolve_slice_key_type(p, file_index, n.a)
+			if is_key_type && p.types[key_tid].kind != .Enum {
+				if !type_is_valid_slice_key(p, key_tid) {
+					program_error(p, file_index, n.token, "typed slice key must be a distinct integer type")
+					return Type_Level{}, parser.NO_NODE, false, TYPE_INVALID
+				}
+				p.in_pointer_type_depth += 1
+				return Type_Level{node = node, form = .Typed_Slice, key = key_tid}, f.ast.nodes[n.b].a, true, TYPE_INVALID
+			}
+		}
+		return Type_Level{node = node, form = .Array}, n.b, true, TYPE_INVALID
+	case .Type_Simd:
+		return Type_Level{node = node, form = .Simd}, n.b, true, TYPE_INVALID
+	case .Type_Rel_Pointer, .Type_Rel_Slice:
+		base_t := resolve_type_node(p, file_index, n.a)
+		if base_t == TYPE_INVALID do return Type_Level{}, parser.NO_NODE, false, TYPE_INVALID
+		ubase := type_unwrap_distinct(p, base_t)
+		base_size := u8(0)
+		if ubase == TYPE_I16 {
+			base_size = 2
+		} else if ubase == TYPE_I32 {
+			base_size = 4
+		} else {
+			program_error(p, file_index, f.ast.nodes[n.a].token, "#rel offset base type must be i16 or i32")
+			return Type_Level{}, parser.NO_NODE, false, TYPE_INVALID
+		}
+		p.in_pointer_type_depth += 1
+		return Type_Level{node = node, form = .Relative, base_size = base_size}, n.b, true, TYPE_INVALID
+	}
+	return Type_Level{}, parser.NO_NODE, false, resolve_type_node(p, file_index, node)
+}
+
+// The part of `resolve_type_node` for a constructor after its element, whose type is `elem`.
+resolve_type_leave :: proc(p: ^Program, file_index: File_Id, level: Type_Level, elem: Type_Id) -> Type_Id {
+	f := &p.files[file_index]
+	n := f.ast.nodes[level.node]
+	switch level.form {
+	case .Pointer:
+		p.in_pointer_type_depth -= 1
+		if type_contains_scope(p, elem) {
+			program_error(p, file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+			return TYPE_INVALID
+		}
+		return type_pointer_vol(p, elem, (n.flags & parser.NODE_FLAG_MULTI_POINTER) != 0, (n.flags & parser.NODE_FLAG_VOLATILE) != 0)
+	case .Soa_Slice:
+		if type_contains_scope(p, elem) {
+			program_error(p, file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+			return TYPE_INVALID
+		}
+		return type_soa_slice(p, elem)
+	case .Slice:
+		p.in_pointer_type_depth -= 1
+		if type_contains_scope(p, elem) {
+			program_error(p, file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+			return TYPE_INVALID
+		}
+		return type_slice(p, elem)
+	case .Typed_Slice:
+		p.in_pointer_type_depth -= 1
+		if type_contains_scope(p, elem) {
+			program_error(p, file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+			return TYPE_INVALID
+		}
+		return type_slice_typed(p, elem, level.key)
+	case .Relative:
+		p.in_pointer_type_depth -= 1
+		if elem == TYPE_INVALID do return TYPE_INVALID
+		if type_contains_scope(p, elem) {
+			program_error(p, file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+			return TYPE_INVALID
+		}
+		if n.kind == .Type_Rel_Pointer {
+			return type_rel_pointer(p, elem, level.base_size)
+		}
+		return type_rel_slice(p, elem, level.base_size)
+	case .Array:
+		if type_contains_scope(p, elem) {
+			program_error(p, file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
+			return TYPE_INVALID
+		}
+		if (n.flags & parser.NODE_FLAG_INFERRED_ARRAY) != 0 {
+			return type_array(p, elem, 0)
+		}
+		enum_tid := try_resolve_enum_type(p, file_index, n.a)
+		if enum_tid != TYPE_INVALID {
+			return type_array_enum(p, elem, enum_tid)
+		}
+		len_val, len_ok := eval_const_int(p, file_index, n.a)
+		if !len_ok || len_val < 0 {
+			program_error(p, file_index, n.token, "array length must be a non-negative constant integer")
+			return TYPE_INVALID
+		}
+		if (n.flags & parser.NODE_FLAG_AOSOA) != 0 {
+			ensure_type_layout(p, elem)
+			if elem == TYPE_INVALID || p.types[type_unwrap_distinct(p, elem)].kind != .Struct {
+				program_error(p, file_index, n.token, "#aosoa element type must be a struct")
+				return TYPE_INVALID
+			}
+			if len_val < 2 || len_val > 64 || (len_val & (len_val - 1)) != 0 {
+				program_error(p, file_index, n.token, "#aosoa tile lane count must be a power of two between 2 and 64")
+				return TYPE_INVALID
+			}
+			return type_aosoa_array(p, elem, u32(len_val))
+		}
+		if (n.flags & parser.NODE_FLAG_SOA) != 0 do return type_soa_array(p, elem, u32(len_val))
+		return type_array(p, elem, u32(len_val))
+	case .Simd:
+		if elem == TYPE_INVALID do return TYPE_INVALID
+		ensure_type_layout(p, elem)
+		et := p.types[elem]
+		if et.kind != .Int && et.kind != .Float && et.kind != .Bool {
+			program_error(p, file_index, n.token, "#simd element type must be an integer, floating-point, or bool primitive")
+			return TYPE_INVALID
+		}
+		lanes := i64(0)
+		if (n.flags & parser.NODE_FLAG_SIMD_AUTO) != 0 {
+			if et.size != 1 && et.size != 2 && et.size != 4 && et.size != 8 {
+				program_error(p, file_index, n.token, "#simd[auto] element size must be 1, 2, 4, or 8 bytes")
+				return TYPE_INVALID
+			}
+			reg_bytes := backend.machine_vector_bytes(p.machine)
+			lanes = i64(reg_bytes / et.size)
+		} else {
+			lanes_ok: bool
+			lanes, lanes_ok = eval_const_int(p, file_index, n.a)
+			if !lanes_ok || lanes <= 0 || (lanes & (lanes - 1)) != 0 || lanes > 64 {
+				program_error(p, file_index, n.token, "#simd lane count must be a power of two (2, 4, 8, 16, 32, or 64)")
+				return TYPE_INVALID
+			}
+		}
+		w := et.size * u32(lanes)
+		if w != 2 && w != 4 && w != 8 && w != 16 && w != 32 && w != 64 {
+			program_error(p, file_index, n.token, "#simd vector width must be 16, 32, 64, 128, 256, or 512 bits")
+			return TYPE_INVALID
+		}
+		return type_simd(p, elem, u32(lanes))
+	}
+	return TYPE_INVALID
+}
+
+// The element (or the base) of a type constructor, resolved by recursion one level deeper (`CHECK_RECURSION_DEPTH`).
+resolve_element_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
+	p.type_depth += 1
+	result := resolve_type_node(p, file_index, node)
+	p.type_depth -= 1
+	return result
+}
 // Resolves a type AST node into a `Type_Id`.
 resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
 	if node == parser.NO_NODE do return TYPE_VOID
@@ -2568,7 +2779,8 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 		return resolve_poly_struct_call(p, sym, n.b, file_index, n.token)
 	}
 	if n.kind == .Type_Rel_Pointer || n.kind == .Type_Rel_Slice {
-		base_t := resolve_type_node(p, file_index, n.a)
+		if p.type_depth >= CHECK_RECURSION_DEPTH do return resolve_type_chain(p, file_index, node)
+		base_t := resolve_element_type(p, file_index, n.a)
 		if base_t == TYPE_INVALID do return TYPE_INVALID
 		ubase := type_unwrap_distinct(p, base_t)
 		base_size := u8(0)
@@ -2581,7 +2793,7 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 			return TYPE_INVALID
 		}
 		p.in_pointer_type_depth += 1
-		elem := resolve_type_node(p, file_index, n.b)
+		elem := resolve_element_type(p, file_index, n.b)
 		p.in_pointer_type_depth -= 1
 		if elem == TYPE_INVALID do return TYPE_INVALID
 		if type_contains_scope(p, elem) {
@@ -2594,8 +2806,9 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 		return type_rel_slice(p, elem, base_size)
 	}
 	if n.kind == .Type_Pointer {
+		if p.type_depth >= CHECK_RECURSION_DEPTH do return resolve_type_chain(p, file_index, node)
 		p.in_pointer_type_depth += 1
-		elem := resolve_type_node(p, file_index, n.a)
+		elem := resolve_element_type(p, file_index, n.a)
 		p.in_pointer_type_depth -= 1
 		if type_contains_scope(p, elem) {
 			program_error(p, file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
@@ -2604,8 +2817,9 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 		return type_pointer_vol(p, elem, (n.flags & parser.NODE_FLAG_MULTI_POINTER) != 0, (n.flags & parser.NODE_FLAG_VOLATILE) != 0)
 	}
 	if n.kind == .Type_Slice {
+		if p.type_depth >= CHECK_RECURSION_DEPTH do return resolve_type_chain(p, file_index, node)
 		if (n.flags & parser.NODE_FLAG_SOA) != 0 {
-			elem := resolve_type_node(p, file_index, n.a)
+			elem := resolve_element_type(p, file_index, n.a)
 			if type_contains_scope(p, elem) {
 				program_error(p, file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
 				return TYPE_INVALID
@@ -2613,7 +2827,7 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 			return type_soa_slice(p, elem)
 		}
 		p.in_pointer_type_depth += 1
-		elem := resolve_type_node(p, file_index, n.a)
+		elem := resolve_element_type(p, file_index, n.a)
 		p.in_pointer_type_depth -= 1
 		if type_contains_scope(p, elem) {
 			program_error(p, file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
@@ -2657,6 +2871,7 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 		return eval_const_expr_type(p, file_index, n.a)
 	}
 	if n.kind == .Type_Array {
+		if p.type_depth >= CHECK_RECURSION_DEPTH do return resolve_type_chain(p, file_index, node)
 		// Typed-index slice `[Distinct_Id][]T` (parsed as `Type_Array` with plain `Type_Slice` element).
 		// `[Enum][]T` remains an enumerated fixed array of `[]T` slices.
 		if (n.flags & (parser.NODE_FLAG_INFERRED_ARRAY | parser.NODE_FLAG_SOA)) == 0 && n.b != parser.NO_NODE && f.ast.nodes[n.b].kind == .Type_Slice && (f.ast.nodes[n.b].flags & (parser.NODE_FLAG_SOA | parser.NODE_FLAG_VARIADIC)) == 0 {
@@ -2667,7 +2882,7 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 					return TYPE_INVALID
 				}
 				p.in_pointer_type_depth += 1
-				elem := resolve_type_node(p, file_index, f.ast.nodes[n.b].a)
+				elem := resolve_element_type(p, file_index, f.ast.nodes[n.b].a)
 				p.in_pointer_type_depth -= 1
 				if type_contains_scope(p, elem) {
 					program_error(p, file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
@@ -2676,7 +2891,7 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 				return type_slice_typed(p, elem, key_tid)
 			}
 		}
-		elem := resolve_type_node(p, file_index, n.b)
+		elem := resolve_element_type(p, file_index, n.b)
 		if type_contains_scope(p, elem) {
 			program_error(p, file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
 			return TYPE_INVALID
@@ -2709,7 +2924,8 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 		return type_array(p, elem, u32(len_val))
 	}
 	if n.kind == .Type_Simd {
-		elem := resolve_type_node(p, file_index, n.b)
+		if p.type_depth >= CHECK_RECURSION_DEPTH do return resolve_type_chain(p, file_index, node)
+		elem := resolve_element_type(p, file_index, n.b)
 		if elem == TYPE_INVALID do return TYPE_INVALID
 		ensure_type_layout(p, elem)
 		et := p.types[elem]

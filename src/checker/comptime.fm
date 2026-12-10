@@ -7,18 +7,29 @@
 
 #import "base:intrinsics"
 #import "std:memory"
+#import "std:os"
 #import "std:strings"
 #import "std:lang/lexer"
 #import "std:lang/parser"
 
 CT_MAX_STEPS         :: u64(1) << 32
-CT_MAX_DEPTH         :: u32(128)
+// The bound of a recursion of `#run` code that never stops, in nested calls ("Its frames are a list" in
+// src/md/features/metaprogramming.md): a count, so the bound is the same in each build and on each thread.
+CT_MAX_DEPTH         :: u32(1000000)
+// The nested calls that recurse on the stack of the thread; a deeper call runs in the loop of activations
+// (`ct_run_activations`). A shallow recursion, the common one, then costs what a recursion costs.
+CT_NATIVE_CALLS      :: u32(16)
 CT_POOL_CAP          :: u32(16777216)
-CT_MAX_LOCALS        :: 512
-CT_MAX_DEFERS        :: 128
+// The locals, defers and contexts that live in the evaluation; more of them go to the arena of the program.
+CT_LOCALS_INLINE     :: 512
+CT_DEFERS_INLINE     :: 128
+CT_CONTEXTS_INLINE   :: 32
+// A block of locals past `CT_LOCALS_INLINE`: blocks never move, so a pointer to a local stays valid while a deeper
+// call adds locals (an assignment holds the place of its left side while its right side calls).
+CT_LOCAL_BLOCK_SHIFT :: 12
+CT_LOCAL_BLOCK       :: 1 << CT_LOCAL_BLOCK_SHIFT
 CT_MAX_GLOBALS       :: 64
 CT_MAX_CONST_CACHE   :: 64
-CT_MAX_CTX_STACK     :: 32
 CT_STACK_TMP_BYTES   :: 4096
 CT_RAW_BYTES_BUF_CAP :: 64
 CT_MAX_CALL_ARGS     :: 32
@@ -51,24 +62,147 @@ Ct_Defer :: struct {
 	frame_depth: u32,
 }
 
+// A call of user code in progress: what it saved of the state of its caller and, in the loop of activations, its
+// progress (`ct_run_activations`).
+Ct_Activation :: struct {
+	symbol:                u32,
+	proc_type:             Type_Id,
+	file_index:            File_Id,
+	body:                  u32,
+	saved_local_count:     u32,
+	saved_defer_count:     u32,
+	saved_ctx_count:       u32,
+	saved_scope_depth:     u32,
+	saved_proc_type:       Type_Id,
+	saved_flow:            Ct_Flow,
+	saved_return:          Ct_Value,
+	saved_poly_count:      u32,
+	saved_local_const_count: u32,
+	saved_pool_count:      u32,
+	has_pointer_parameter: bool,
+	// While a call that it made runs, its polymorphic bindings and local constants wait in `parked_bindings` and
+	// `parked_constants` from these indexes, so the small tables of the program hold only those of the activation that
+	// runs.
+	parked_binding_first:  u32,
+	parked_binding_count:  u32,
+	parked_constant_first: u32,
+	parked_constant_count: u32,
+	// In the loop: its records and the values of the calls of its statement start at these indexes, and its value goes
+	// to the call `caller_slot` of its caller, whose arguments made `caller_span` calls.
+	record_base:           u32,
+	memo_base:             u32,
+	caller_slot:           u32,
+	caller_span:           u32,
+	phase:                 Ct_Activation_Phase,
+	// A call that it made returned: it resumes from its records.
+	resume:                bool,
+}
+
+Ct_Activation_Phase :: enum u8 {
+	Body,
+	Defers,
+}
+
+// The state that a unit of an activation changes before a call can stop it.
+Ct_Unit :: struct {
+	scope_depth:        u32,
+	local_count:        u32,
+	defer_count:        u32,
+	ctx_count:          u32,
+	local_const_count:  u32,
+	poly_binding_count: u32,
+	flow:               Ct_Flow,
+	flow_label:         string,
+	pending_label:      string,
+}
+
+// The progress of a compound statement of an activation of the loop (`ct_record_enter`): the state that its native
+// frame held, so that it resumes where a call stopped it.
+Ct_Progress :: struct {
+	node:    u32,
+	phase:   u8,
+	// The statement in progress of a list, or the case of a switch.
+	child:   u32,
+	// The counter of a loop and its end.
+	index:   i64,
+	limit:   i64,
+	// A count that the statement restores at its end: the local constants of a block, the contexts of `push_context`.
+	saved:   u32,
+	type_id: Type_Id,
+	label:   string,
+	// The collection of a loop, the subject of a switch.
+	value:   Ct_Value,
+}
+
+// The value of a call of the unit in progress of an activation of the loop, and the calls that its arguments made.
+Ct_Memo :: struct {
+	value: Ct_Value,
+	span:  u32,
+	done:  bool,
+}
+
+// The arguments, polymorphic bindings and local constants of the pending call (`Ct_Pending`).
+Ct_Carried :: struct {
+	args:      [CT_MAX_CALL_ARGS]Ct_Value,
+	bindings:  [MAX_POLY_BINDINGS]Poly_Binding,
+	constants: [MAX_PROGRAM_LOCAL_CONSTS]Ct_Constant,
+}
+
+// A local constant of the program (`Program.local_const_names`) that waits while a call runs.
+Ct_Constant :: struct {
+	name:  string,
+	value: i64,
+	ct_id: u32,
+}
+
+// The call of user code that stops the unit of the activation at the top of the loop, with the polymorphic bindings and
+// local constants that the call pushed for its callee (`binding_count`, `constant_count`).
+Ct_Pending :: struct {
+	binding_count:         u32,
+	constant_count:        u32,
+	symbol:                u32,
+	proc_type:             Type_Id,
+	argument_count:        u32,
+	parameter_count:       u32,
+	saved_pool_count:      u32,
+	has_pointer_parameter: bool,
+	slot:                  u32,
+	span:                  u32,
+}
+// A value of `context` that a `context = value` or a `push_context` set, with the scope and the call that it lasts for.
+Ct_Context :: struct {
+	value:       Ct_Value,
+	scope_depth: u32,
+	frame_depth: u32,
+}
+
 Ct_Eval :: struct {
 	program:      ^Program,
 	pool:         []Ct_Value,
 	pool_count:   u32,
-	locals:       [CT_MAX_LOCALS]Ct_Local,
+	// The first locals; the next ones are in `local_blocks` (`ct_local`).
+	locals:       [CT_LOCALS_INLINE]Ct_Local,
 	local_count:  u32,
-	defers:       [CT_MAX_DEFERS]Ct_Defer,
-	defer_count:  u32,
+	local_blocks:         [^][^]Ct_Local,
+	local_block_count:    u32,
+	local_block_capacity: u32,
+	// `defers_inline` first, then a list in the arena of the program (`ct_defer_push`).
+	defers:         [^]Ct_Defer,
+	defer_count:    u32,
+	defer_capacity: u32,
+	defers_inline:  [CT_DEFERS_INLINE]Ct_Defer,
 	global_syms:  [CT_MAX_GLOBALS]u32,
 	global_slots: [CT_MAX_GLOBALS]u32,
 	global_count: u32,
 	const_cache_keys:  [CT_MAX_CONST_CACHE]u32,
 	const_cache_slots: [CT_MAX_CONST_CACHE]u32,
 	const_cache_count: u32,
-	ctx_stack:    [CT_MAX_CTX_STACK]Ct_Value,
-	ctx_depths:   [CT_MAX_CTX_STACK]u32,
-	ctx_frames:   [CT_MAX_CTX_STACK]u32,
-	ctx_count:    u32,
+	// The values of `context` in force, `contexts_inline` first, then a list in the arena of the program
+	// (`ct_context_push`).
+	contexts:         [^]Ct_Context,
+	ctx_count:        u32,
+	context_capacity: u32,
+	contexts_inline:  [CT_CONTEXTS_INLINE]Ct_Context,
 	frame_depth:  u32,
 	scope_depth:  u32,
 	proc_type:    Type_Id,
@@ -93,6 +227,40 @@ Ct_Eval :: struct {
 	run_placed:     bool,
 	run_file:       File_Id,
 	run_token:      u32,
+	// The loop of activations (`ct_run_activations`): whether it runs the statement in progress, the forms in progress
+	// that run their calls in a nested loop instead, and a call that stops its unit for the loop.
+	machine:             bool,
+	no_suspend:          u32,
+	suspending:          bool,
+	pending:             Ct_Pending,
+	// The values that a pending call carries, in pages that the first suspension takes (`ct_suspend_for_call`): an
+	// evaluation with no loop does not clear them.
+	carried:             ^Ct_Carried,
+	parked_bindings:          [^]Poly_Binding,
+	parked_binding_count:     u32,
+	parked_binding_capacity:  u32,
+	parked_constants:         [^]Ct_Constant,
+	parked_constant_count:    u32,
+	parked_constant_capacity: u32,
+	activations:         [^]Ct_Activation,
+	activation_count:    u32,
+	activation_capacity: u32,
+	// The records of the compound statements in progress of the activations, and the next one that a resumed
+	// activation reads (`resuming`).
+	records:             [^]Ct_Progress,
+	record_count:        u32,
+	record_capacity:     u32,
+	resuming:            bool,
+	resume_cursor:       u32,
+	// The values of the calls of the units in progress, the next call of the unit at the top, and the call whose
+	// arguments run now.
+	memos:               [^]Ct_Memo,
+	memo_count:          u32,
+	memo_capacity:       u32,
+	occurrence:          u32,
+	call_slot:           u32,
+	// The state at the start of the unit in progress of the activation at the top (`ct_unit_begin`).
+	unit:                Ct_Unit,
 }
 
 // A read of a variable where the value must be a constant: a note, or the value of a module constant.
@@ -121,6 +289,68 @@ ct_fail :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32, message: string) {
 	}
 }
 
+// The native frames of the interpreter in KiB, from the instruction that makes each frame (`sub rsp`) in the debug
+// build of 2026-12-10, rounded up. The interpreter of the AST keeps one set of them on the stack of its thread for each
+// of the first `CT_NATIVE_CALLS` nested calls, for each nested expression or statement of `#run` code, and for each
+// nested loop of activations; the interpreter of the IR, step 5 of src/md/infrastructure/one_ir.md, keeps its frames in
+// a list and removes this limit.
+CT_FRAME_EXPR      :: u32(21)
+CT_FRAME_STMT      :: u32(15)
+CT_FRAME_CALL_BODY :: u32(77) // `ct_eval_call_expr_body`
+CT_FRAME_CALL      :: u32(10) // `ct_eval_proc_call`
+CT_FRAME_INTRINSIC :: u32(24)
+CT_FRAME_HOST      :: u32(18)
+CT_FRAME_EXPAND    :: u32(11)
+
+// The native stack that the frames above may take, in KiB: 6 of the 8 MiB of a thread of the compiler (std:threads, the
+// main thread on Linux, the PE header on Windows). The rest is for the compiler under the interpreter and the small
+// frames that the count omits. A count of frames, not the stack pointer, so the limit is the same on each thread and in
+// each build of the compiler.
+CT_NATIVE_BUDGET :: u32(6 * 1024)
+
+// Adds a frame of `kibibytes` to the evaluations of the thread, or fails this one with its depth when the frames pass
+// `CT_NATIVE_BUDGET`.
+ct_nest :: proc(ev: ^Ct_Eval, kibibytes: u32, file_index: File_Id, tok: u32) -> bool {
+	p := ev.program
+	if #unlikely(p.ct_native_kibibytes + kibibytes > CT_NATIVE_BUDGET) {
+		ct_fail_too_deep(ev, file_index, tok)
+		return false
+	}
+	p.ct_native_kibibytes += kibibytes
+	return true
+}
+
+// The error of a node of `#run` code that passes the step limit (`ct_step`) or the frame budget (`ct_nest`).
+@(cold)
+ct_fail_limit :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32) {
+	if ev.steps > CT_MAX_STEPS {
+		ct_fail(ev, file_index, tok, "#run exceeded compile-time evaluation step limit")
+		return
+	}
+	ct_fail_too_deep(ev, file_index, tok)
+}
+@(cold)
+ct_fail_too_deep :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32) {
+	if ev.had_error do return
+	message := strings.builder_make(0, memory.arena_allocator(ev.program.arena))
+	_, _ = strings.builder_write_string(&message, "#run nests too deep for the interpreter: its nested expressions and statements hold 6 MiB of native frames, at ")
+	_, _ = strings.builder_write_i64(&message, i64(ev.frame_depth))
+	_, _ = strings.builder_write_string(&message, " nested calls")
+	ct_fail(ev, file_index, tok, strings.to_string(&message))
+}
+
+// A recursion of `#run` code that reaches `CT_MAX_DEPTH` nested calls, with the procedure that it calls.
+@(cold)
+ct_fail_recursion :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32, sym_id: u32) {
+	if ev.had_error do return
+	message := strings.builder_make(0, memory.arena_allocator(ev.program.arena))
+	_, _ = strings.builder_write_string(&message, "#run recursion reached ")
+	_, _ = strings.builder_write_i64(&message, i64(CT_MAX_DEPTH))
+	_, _ = strings.builder_write_string(&message, " nested calls in `")
+	_, _ = strings.builder_write_string(&message, ev.program.symbols[sym_id].name)
+	_, _ = strings.builder_write_string(&message, "`")
+	ct_fail(ev, file_index, tok, strings.to_string(&message))
+}
 ct_step :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32) -> bool {
 	if #unlikely(ev.had_error) do return false
 	ev.steps += 1
@@ -831,6 +1061,8 @@ ct_eval_borrow :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> Ct_Value
 		if lok && !ev.had_error {
 			return lp^
 		}
+		// A call that stops its statement for the loop of activations is no failure to retry.
+		if ev.suspending do return Ct_Value{}
 		ev.had_error = saved_err
 	}
 	if cv, cok := ct_try_borrow_const(ev, file_index, node); cok {
@@ -1058,11 +1290,10 @@ ct_commit_value :: proc(p: ^Program, ev: ^Ct_Eval, v: Ct_Value) -> u32 {
 
 ct_add_local_id :: proc(ev: ^Ct_Eval, name: string, val: Ct_Value, lid_plus_one: u32, file_index: File_Id, tok: u32) {
 	if name == "_" && lid_plus_one == 0 do return
-	if int(ev.local_count) >= len(ev.locals) {
-		ct_fail(ev, file_index, tok, "#run exceeded local variable limit")
-		return
+	if ev.local_count >= CT_LOCALS_INLINE && (ev.local_count - CT_LOCALS_INLINE) >> CT_LOCAL_BLOCK_SHIFT >= ev.local_block_count {
+		if !ct_local_block_add(ev, file_index, tok) do return
 	}
-	ev.locals[ev.local_count] = Ct_Local{
+	ct_local(ev, int(ev.local_count))^ = Ct_Local{
 		name        = name,
 		value       = ct_clone_value(ev, val, file_index, tok),
 		scope_depth = ev.scope_depth,
@@ -1079,8 +1310,9 @@ ct_add_local :: proc(ev: ^Ct_Eval, name: string, val: Ct_Value, file_index: File
 ct_lookup_local_by_id :: proc(ev: ^Ct_Eval, lid: u32) -> (idx: int, found: bool) {
 	target := lid + 1
 	for i := int(ev.local_count) - 1; i >= 0; i -= 1 {
-		if ev.locals[i].frame_depth != ev.frame_depth do break
-		if ev.locals[i].local_id == target do return i, true
+		local := &ev.locals[i] if i < CT_LOCALS_INLINE else ct_local(ev, i)
+		if local.frame_depth != ev.frame_depth do break
+		if local.local_id == target do return i, true
 	}
 	return -1, false
 }
@@ -1123,8 +1355,9 @@ ct_is_untyped_int_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> 
 
 ct_lookup_local :: proc(ev: ^Ct_Eval, name: string) -> (idx: int, found: bool) {
 	for i := int(ev.local_count) - 1; i >= 0; i -= 1 {
-		if ev.locals[i].frame_depth != ev.frame_depth do break
-		if ev.locals[i].name == name do return i, true
+		local := &ev.locals[i] if i < CT_LOCALS_INLINE else ct_local(ev, i)
+		if local.frame_depth != ev.frame_depth do break
+		if local.name == name do return i, true
 	}
 	return -1, false
 }
@@ -1141,16 +1374,16 @@ ct_eval_field_init_key :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, ind
 	}
 	name := node_tok_text(p, file_index, en.token)
 	if lidx, found := ct_lookup_local(ev, name); found {
-		return ev.locals[lidx].value.int_val, true
+		return ct_local(ev, int(lidx)).value.int_val, true
 	}
 	return eval_field_init_key_int(p, file_index, node, index_enum)
 }
 
 ct_pop_scope :: proc(ev: ^Ct_Eval) {
-	for ev.local_count > 0 && ev.locals[ev.local_count - 1].frame_depth == ev.frame_depth && ev.locals[ev.local_count - 1].scope_depth == ev.scope_depth {
+	for ev.local_count > 0 && ct_local(ev, int(ev.local_count - 1)).frame_depth == ev.frame_depth && ct_local(ev, int(ev.local_count - 1)).scope_depth == ev.scope_depth {
 		ev.local_count -= 1
 	}
-	for ev.ctx_count > 1 && ev.ctx_frames[ev.ctx_count - 1] == ev.frame_depth && ev.ctx_depths[ev.ctx_count - 1] == ev.scope_depth {
+	for ev.ctx_count > 1 && ev.contexts[ev.ctx_count - 1].frame_depth == ev.frame_depth && ev.contexts[ev.ctx_count - 1].scope_depth == ev.scope_depth {
 		ev.ctx_count -= 1
 	}
 	if ev.scope_depth > 0 do ev.scope_depth -= 1
@@ -1173,16 +1406,131 @@ ct_default_context :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32) -> Ct_Va
 	return out
 }
 
+// The local at `index`: the first `CT_LOCALS_INLINE` live in the evaluation, the next ones in blocks of the arena that
+// never move.
+ct_local :: proc(ev: ^Ct_Eval, index: int) -> ^Ct_Local #no_bounds_check {
+	if index < CT_LOCALS_INLINE do return &ev.locals[index]
+	rest := index - CT_LOCALS_INLINE
+	return &ev.local_blocks[rest >> CT_LOCAL_BLOCK_SHIFT][rest & (CT_LOCAL_BLOCK - 1)]
+}
+
+// Adds a block of `CT_LOCAL_BLOCK` locals, or fails the run when the arena of the program is full.
+@(cold)
+ct_local_block_add :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32) -> bool {
+	if ev.local_block_count == ev.local_block_capacity {
+		grown := ct_grow(ev, ev.local_blocks, ev.local_block_count, &ev.local_block_capacity, size_of([^]Ct_Local), align_of([^]Ct_Local), 16)
+		if grown == nil {
+			ct_fail_memory(ev, file_index, tok)
+			return false
+		}
+		ev.local_blocks = ([^][^]Ct_Local)(grown)
+	}
+	raw, ok := memory.arena_allocate_bytes_uninitialized(ev.program.arena, CT_LOCAL_BLOCK * size_of(Ct_Local), align_of(Ct_Local))
+	if !ok {
+		ct_fail_memory(ev, file_index, tok)
+		return false
+	}
+	ev.local_blocks[ev.local_block_count] = ([^]Ct_Local)(raw_data(raw))
+	ev.local_block_count += 1
+	return true
+}
+
+// A list of the evaluation with room for one more entry: `first` entries at first, then twice as many, in the arena of
+// the program. Nil when the arena is full.
+ct_grow :: proc(ev: ^Ct_Eval, items: rawptr, count: u32, capacity: ^u32, element_size: int, element_align: int, first: u32) -> rawptr #no_bounds_check {
+	next := capacity^ * 2 if capacity^ > 0 else first
+	raw, ok := memory.arena_allocate_bytes_uninitialized(ev.program.arena, int(next) * element_size, element_align)
+	if !ok do return nil
+	if count > 0 {
+		source := ([^]u8)(items)
+		for index in 0 ..< int(count) * element_size do raw[index] = source[index]
+	}
+	capacity^ = next
+	return raw_data(raw)
+}
+
+// A list of the loop of activations with room for one more entry, in pages of the system: the old pages go back, and
+// the loop gives back the last ones when it ends (`ct_loop_lists_release`). Nil when the system has no memory.
+ct_grow_pages :: proc(items: rawptr, count: u32, capacity: ^u32, element_size: int, first: u32) -> rawptr #no_bounds_check {
+	next := capacity^ * 2 if capacity^ > 0 else first
+	raw, ok := os.memory_allocate(int(next) * element_size)
+	if !ok do return nil
+	if capacity^ > 0 {
+		source := ([^]u8)(items)
+		for index in 0 ..< int(count) * element_size do raw[index] = source[index]
+		_ = os.memory_free(source[:int(capacity^) * element_size])
+	}
+	capacity^ = next
+	return raw_data(raw)
+}
+
+// Gives back the lists of the loop of activations when the outermost loop of the evaluation ends.
+ct_loop_lists_release :: proc(ev: ^Ct_Eval) {
+	if ev.activation_capacity > 0 do _ = os.memory_free(([^]u8)(ev.activations)[:int(ev.activation_capacity) * size_of(Ct_Activation)])
+	if ev.record_capacity > 0 do _ = os.memory_free(([^]u8)(ev.records)[:int(ev.record_capacity) * size_of(Ct_Progress)])
+	if ev.memo_capacity > 0 do _ = os.memory_free(([^]u8)(ev.memos)[:int(ev.memo_capacity) * size_of(Ct_Memo)])
+	if ev.parked_binding_capacity > 0 do _ = os.memory_free(([^]u8)(ev.parked_bindings)[:int(ev.parked_binding_capacity) * size_of(Poly_Binding)])
+	if ev.parked_constant_capacity > 0 do _ = os.memory_free(([^]u8)(ev.parked_constants)[:int(ev.parked_constant_capacity) * size_of(Ct_Constant)])
+	ev.activation_capacity = 0
+	ev.record_capacity = 0
+	ev.memo_capacity = 0
+	ev.parked_binding_capacity = 0
+	ev.parked_constant_capacity = 0
+	if ev.carried != nil {
+		_ = os.memory_free(([^]u8)(ev.carried)[:size_of(Ct_Carried)])
+		ev.carried = nil
+	}
+}
+@(cold)
+ct_fail_memory :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32) {
+	ct_fail(ev, file_index, tok, "#run has no memory left in the arena of the compiler")
+}
+
+// Pushes a deferred statement.
+ct_defer_push :: proc(ev: ^Ct_Eval, entry: Ct_Defer, tok: u32) #no_bounds_check {
+	if ev.defer_count == ev.defer_capacity {
+		if ev.defer_capacity == 0 {
+			ev.defers = &ev.defers_inline[0]
+			ev.defer_capacity = CT_DEFERS_INLINE
+		} else {
+			grown := ct_grow(ev, ev.defers, ev.defer_count, &ev.defer_capacity, size_of(Ct_Defer), align_of(Ct_Defer), CT_DEFERS_INLINE)
+			if grown == nil {
+				ct_fail_memory(ev, entry.file_index, tok)
+				return
+			}
+			ev.defers = ([^]Ct_Defer)(grown)
+		}
+	}
+	ev.defers[ev.defer_count] = entry
+	ev.defer_count += 1
+}
+
+// Pushes a value of `context` for the scope `scope_depth` of the call `frame_depth`.
+ct_context_push :: proc(ev: ^Ct_Eval, value: Ct_Value, scope_depth: u32, frame_depth: u32, file_index: File_Id, tok: u32) #no_bounds_check {
+	if ev.ctx_count == ev.context_capacity {
+		if ev.context_capacity == 0 {
+			ev.contexts = &ev.contexts_inline[0]
+			ev.context_capacity = CT_CONTEXTS_INLINE
+		} else {
+			grown := ct_grow(ev, ev.contexts, ev.ctx_count, &ev.context_capacity, size_of(Ct_Context), align_of(Ct_Context), CT_CONTEXTS_INLINE)
+			if grown == nil {
+				ct_fail_memory(ev, file_index, tok)
+				return
+			}
+			ev.contexts = ([^]Ct_Context)(grown)
+		}
+	}
+	ev.contexts[ev.ctx_count] = Ct_Context{value = value, scope_depth = scope_depth, frame_depth = frame_depth}
+	ev.ctx_count += 1
+}
 ct_current_context :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32) -> Ct_Value {
 	if ev.ctx_count == 0 {
 		def := ct_default_context(ev, file_index, tok)
 		if ev.had_error do return Ct_Value{}
-		ev.ctx_stack[0] = def
-		ev.ctx_depths[0] = 0
-		ev.ctx_frames[0] = 0
-		ev.ctx_count = 1
+		ct_context_push(ev, def, 0, 0, file_index, tok)
+		if ev.had_error do return Ct_Value{}
 	}
-	return ev.ctx_stack[ev.ctx_count - 1]
+	return ev.contexts[ev.ctx_count - 1].value
 }
 
 ct_get_or_init_global :: proc(ev: ^Ct_Eval, sym_id: u32, file_index: File_Id, tok: u32) -> (slot: u32, ok: bool) {
@@ -1216,8 +1564,12 @@ ct_get_or_init_global :: proc(ev: ^Ct_Eval, sym_id: u32, file_index: File_Id, to
 }
 
 ct_run_defers_down_to :: proc(ev: ^Ct_Eval, min_scope: u32, pop_them: bool) {
+	if ev.defer_count == 0 do return
 	saved_flow := ev.flow
 	ev.flow = .Normal
+	// A deferred statement runs its calls in a nested loop of activations: it keeps no record.
+	ev.no_suspend += 1
+	defer ev.no_suspend -= 1
 	i := int(ev.defer_count) - 1
 	for i >= 0 && ev.defers[i].frame_depth == ev.frame_depth && ev.defers[i].scope_depth >= min_scope {
 		d := ev.defers[i]
@@ -1275,6 +1627,8 @@ ct_resolve_struct_field_rec :: proc(
 					saved_err_len := p.error_output.length
 					rp, rpool, ridx, rok := ct_resolve_struct_field_rec(ev, file_index, tok, &ev.pool[sub_slot], fname, visited, visited_count + 1)
 					if rok do return rp, rpool, ridx, true
+					// A call that stops its statement for the loop of activations ends the search; the statement runs again.
+					if ev.suspending do return nil, 0, 0, false
 					// A `#raw_union` stores sibling aliases in separate comptime slots; try later active aliases.
 					ev.had_error = saved_err
 					p.error_count = saved_err_cnt
@@ -1300,7 +1654,7 @@ ct_resolve_struct_field_rec :: proc(
 							ct_fail(ev, file_index, tok, "dangling local pointer in #run")
 							return nil, 0, 0, false
 						}
-						target = &ev.locals[pv.int_val].value
+						target = &ct_local(ev, int(pv.int_val)).value
 					} else {
 						if pv.int_val < 0 || pv.int_val >= i64(ev.pool_count) {
 							ct_fail(ev, file_index, tok, "dangling pool pointer in #run")
@@ -1314,6 +1668,7 @@ ct_resolve_struct_field_rec :: proc(
 						saved_err_len := p.error_output.length
 						rp, rpool, ridx, rok := ct_resolve_struct_field_rec(ev, file_index, tok, target, fname, visited, visited_count + 1)
 						if rok do return rp, rpool, ridx, true
+						if ev.suspending do return nil, 0, 0, false
 						ev.had_error = saved_err
 						p.error_count = saved_err_cnt
 						p.error_output.length = saved_err_len
@@ -1337,18 +1692,18 @@ ct_resolve_lvalue_loc :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> (
 		nsym := f.node_symbols[node]
 		if nsym >= LOCAL_SYMBOL_BASE {
 			if idx, found := ct_lookup_local_by_id(ev, nsym - LOCAL_SYMBOL_BASE); found {
-				if ev.locals[idx].is_ref {
-					rv := ev.locals[idx].value
+				if ct_local(ev, int(idx)).is_ref {
+					rv := ct_local(ev, int(idx)).value
 					if rv.kind == .Pointer {
 						if rv.first_elem != 0 && rv.int_val >= 0 && rv.int_val < i64(ev.pool_count) {
 							return &ev.pool[rv.int_val], 1, rv.int_val, true
 						}
 						if rv.first_elem == 0 && rv.int_val >= 0 && rv.int_val < i64(ev.local_count) {
-							return &ev.locals[rv.int_val].value, 0, rv.int_val, true
+							return &ct_local(ev, int(rv.int_val)).value, 0, rv.int_val, true
 						}
 					}
 				}
-				return &ev.locals[idx].value, 0, i64(idx), true
+				return &ct_local(ev, int(idx)).value, 0, i64(idx), true
 			}
 		} else if nsym > 0 && nsym < CT_SYMBOL_BASE && p.symbols[nsym].kind == .Global {
 			gslot, gok := ct_get_or_init_global(ev, nsym, file_index, n.token)
@@ -1358,18 +1713,18 @@ ct_resolve_lvalue_loc :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> (
 		name := node_tok_text(p, file_index, n.token)
 		idx, found := ct_lookup_local(ev, name)
 		if found {
-			if ev.locals[idx].is_ref {
-				rv := ev.locals[idx].value
+			if ct_local(ev, int(idx)).is_ref {
+				rv := ct_local(ev, int(idx)).value
 				if rv.kind == .Pointer {
 					if rv.first_elem != 0 && rv.int_val >= 0 && rv.int_val < i64(ev.pool_count) {
 						return &ev.pool[rv.int_val], 1, rv.int_val, true
 					}
 					if rv.first_elem == 0 && rv.int_val >= 0 && rv.int_val < i64(ev.local_count) {
-						return &ev.locals[rv.int_val].value, 0, rv.int_val, true
+						return &ct_local(ev, int(rv.int_val)).value, 0, rv.int_val, true
 					}
 				}
 			}
-			return &ev.locals[idx].value, 0, i64(idx), true
+			return &ct_local(ev, int(idx)).value, 0, i64(idx), true
 		}
 		sym := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
 		if sym != 0 && p.symbols[sym].kind == .Global {
@@ -1392,7 +1747,7 @@ ct_resolve_lvalue_loc :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> (
 				ct_fail(ev, file_index, n.token, "dangling local pointer in #run")
 				return nil, 0, 0, false
 			}
-			return &ev.locals[pv.int_val].value, 0, pv.int_val, true
+			return &ct_local(ev, int(pv.int_val)).value, 0, pv.int_val, true
 		}
 		if pv.int_val < 0 || pv.int_val >= i64(ev.pool_count) {
 			ct_fail(ev, file_index, n.token, "dangling pool pointer in #run")
@@ -1410,7 +1765,7 @@ ct_resolve_lvalue_loc :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> (
 					ct_fail(ev, file_index, n.token, "dangling local pointer in #run")
 					return nil, 0, 0, false
 				}
-				base_ptr = &ev.locals[base_ptr.int_val].value
+				base_ptr = &ct_local(ev, int(base_ptr.int_val)).value
 			} else {
 				if base_ptr.int_val < 0 || base_ptr.int_val >= i64(ev.pool_count) {
 					ct_fail(ev, file_index, n.token, "dangling pool pointer in #run")
@@ -1444,7 +1799,7 @@ ct_resolve_lvalue_loc :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> (
 					base_ptr, _, _, bok := ct_resolve_lvalue_loc(ev, file_index, sel_n.a)
 					if !bok do return nil, 0, 0, false
 					if base_ptr.kind == .Pointer {
-						if base_ptr.first_elem == 0 do base_ptr = &ev.locals[base_ptr.int_val].value
+						if base_ptr.first_elem == 0 do base_ptr = &ct_local(ev, int(base_ptr.int_val)).value
 						else do base_ptr = &ev.pool[base_ptr.int_val]
 					}
 					idx_val := ct_eval_expr(ev, file_index, n.b, TYPE_INT)
@@ -1482,7 +1837,7 @@ ct_resolve_lvalue_loc :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> (
 					ct_fail(ev, file_index, n.token, "dangling local pointer in #run")
 					return nil, 0, 0, false
 				}
-				base_ptr = &ev.locals[base_ptr.int_val].value
+				base_ptr = &ct_local(ev, int(base_ptr.int_val)).value
 			} else {
 				// Pointer into pool: could point to an Aggregate (^[N]T) or an element ([^]T / &arr[0]).
 				if base_ptr.int_val < 0 || base_ptr.int_val >= i64(ev.pool_count) {
@@ -1530,7 +1885,7 @@ ct_resolve_lvalue_loc :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> (
 					ct_fail(ev, file_index, n.token, "dangling local pointer in #run")
 					return nil, 0, 0, false
 				}
-				base_ptr = &ev.locals[pv.int_val].value
+				base_ptr = &ct_local(ev, int(pv.int_val)).value
 			} else {
 				if pv.int_val < 0 || pv.int_val >= i64(ev.pool_count) {
 					ct_fail(ev, file_index, n.token, "dangling pool pointer in #run")
@@ -1572,7 +1927,7 @@ ct_resolve_lvalue_loc :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> (
 					ct_fail(ev, file_index, n.token, "dangling local pointer in #run")
 					return nil, 0, 0, false
 				}
-				base_ptr = &ev.locals[pv.int_val].value
+				base_ptr = &ct_local(ev, int(pv.int_val)).value
 			} else {
 				if pv.int_val < 0 || pv.int_val >= i64(ev.pool_count) {
 					ct_fail(ev, file_index, n.token, "dangling pool pointer in #run")
@@ -1627,7 +1982,7 @@ ct_unpack_placed_ptr_key :: proc(key: u64) -> (is_pool: u32, slot_idx: i64, byte
 
 ct_ptr_from_slot :: proc(ev: ^Ct_Eval, is_pool: u32, slot_idx: i64) -> ^Ct_Value {
 	if is_pool == 0 {
-		if slot_idx >= 0 && slot_idx < i64(ev.local_count) do return &ev.locals[slot_idx].value
+		if slot_idx >= 0 && slot_idx < i64(ev.local_count) do return &ct_local(ev, int(slot_idx)).value
 		return nil
 	}
 	if slot_idx >= 0 && slot_idx < i64(ev.pool_count) do return &ev.pool[slot_idx]
@@ -2109,7 +2464,7 @@ ct_mem_read_bytes :: proc(ev: ^Ct_Eval, ptr: Ct_Value, out: []u8) {
 	}
 	if ptr.first_elem == 0 {
 		if ptr.int_val >= 0 && ptr.int_val < i64(ev.local_count) {
-			ct_value_to_bytes(ev, ev.locals[ptr.int_val].value, out, 0)
+			ct_value_to_bytes(ev, ct_local(ev, int(ptr.int_val)).value, out, 0)
 		}
 		return
 	}
@@ -2139,7 +2494,7 @@ ct_mem_write_bytes :: proc(ev: ^Ct_Eval, ptr: Ct_Value, src: []u8, file_index: F
 	}
 	if ptr.first_elem == 0 {
 		if ptr.int_val >= 0 && ptr.int_val < i64(ev.local_count) {
-			ct_bytes_to_value(ev, &ev.locals[ptr.int_val].value, src, 0, file_index, tok)
+			ct_bytes_to_value(ev, &ct_local(ev, int(ptr.int_val)).value, src, 0, file_index, tok)
 		}
 		return
 	}
@@ -2582,7 +2937,7 @@ ct_call_proc_with_type :: proc(ev: ^Ct_Eval, sym_id: u32, proc_type_id: Type_Id,
 		return Ct_Value{}
 	}
 	if ev.frame_depth >= CT_MAX_DEPTH {
-		ct_fail(ev, call_file, call_tok, "#run exceeded maximum call recursion depth")
+		ct_fail_recursion(ev, call_file, call_tok, sym_id)
 		return Ct_Value{}
 	}
 	if p.modify_mode && p.waiting_mode && !sym.wave_closed && !sym.is_foreign && !sym.is_polymorphic {
@@ -2634,14 +2989,48 @@ ct_call_proc_with_type :: proc(ev: ^Ct_Eval, sym_id: u32, proc_type_id: Type_Id,
 		full_args[i] = ct_coerce(ev, dv, pf.type_id, call_file, call_tok)
 	}
 
-	saved_local_count := ev.local_count
-	saved_defer_count := ev.defer_count
-	saved_ctx_count := ev.ctx_count
-	saved_scope_depth := ev.scope_depth
-	saved_proc_type := ev.proc_type
-	saved_flow := ev.flow
-	saved_return := ev.return_val
+	// The first `CT_NATIVE_CALLS` nested calls run on the stack of the thread, a deeper one in the loop of activations.
+	// From a statement that a loop runs, the call stops that statement and the loop runs the callee.
+	if ev.machine && ev.no_suspend == 0 {
+		ct_suspend_for_call(ev, sym_id, proc_type_id, full_args[:pt.field_count], len(args), saved_pool_count, has_ptr_param)
+		return Ct_Value{}
+	}
+	if ev.machine || ev.frame_depth >= CT_NATIVE_CALLS {
+		return ct_run_activations(ev, sym_id, proc_type_id, full_args[:pt.field_count], len(args), saved_pool_count, has_ptr_param)
+	}
+	act: Ct_Activation = ---
+	ct_activation_enter(ev, &act, sym_id, proc_type_id, full_args[:pt.field_count], len(args), saved_pool_count, has_ptr_param)
+	ct_eval_stmt(ev, act.file_index, act.body, proc_type_id)
+	if !ev.had_error {
+		ct_run_defers_down_to(ev, 0, true)
+	}
+	return ct_activation_leave(ev, &act)
+}
 
+// The start of a call of user code: it saves the state of the caller in the activation and binds the arguments, the
+// captures of a closure and the named results.
+ct_activation_enter :: proc(ev: ^Ct_Eval, act: ^Ct_Activation, sym_id: u32, proc_type_id: Type_Id, full_args: []Ct_Value, argument_count: int, saved_pool_count: u32, has_ptr_param: bool) {
+	p := ev.program
+	sym := &p.symbols[sym_id]
+	f := &p.files[sym.file_index]
+	decl := f.ast.nodes[sym.decl_node]
+	pt := p.types[proc_type_id]
+	act^ = Ct_Activation{
+		symbol                = sym_id,
+		proc_type             = proc_type_id,
+		file_index            = sym.file_index,
+		body                  = decl.c,
+		saved_local_count     = ev.local_count,
+		saved_defer_count     = ev.defer_count,
+		saved_ctx_count       = ev.ctx_count,
+		saved_scope_depth     = ev.scope_depth,
+		saved_proc_type       = ev.proc_type,
+		saved_flow            = ev.flow,
+		saved_return          = ev.return_val,
+		saved_local_const_count = p.local_const_count,
+		saved_pool_count      = saved_pool_count,
+		has_pointer_parameter = has_ptr_param,
+	}
 	ev.frame_depth += 1
 	ev.scope_depth = 0
 	ev.proc_type = proc_type_id
@@ -2661,7 +3050,7 @@ ct_call_proc_with_type :: proc(ev: ^Ct_Eval, sym_id: u32, proc_type_id: Type_Id,
 		}
 		ct_add_local_id(ev, pf.name, full_args[i], plid_plus_one, sym.file_index, decl.token)
 	}
-	if sym.closure_info_id != 0 && len(args) > 0 && full_args[0].kind == .Aggregate {
+	if sym.closure_info_id != 0 && argument_count > 0 && full_args[0].kind == .Aggregate {
 		ci := &p.closures[sym.closure_info_id - 1]
 		env_val := full_args[0]
 		for ci_k in u32(0) ..< ci.capture_count {
@@ -2671,9 +3060,9 @@ ct_call_proc_with_type :: proc(ev: ^Ct_Eval, sym_id: u32, proc_type_id: Type_Id,
 			inner_lid_plus_one := u32(0)
 			if cap.inner_local_id != NO_INDEX_U32 do inner_lid_plus_one = cap.inner_local_id + 1
 			ct_add_local_id(ev, cap.name, cap_ptr, inner_lid_plus_one, sym.file_index, decl.token)
-			if ev.local_count > 0 do ev.locals[ev.local_count - 1].is_ref = true
+			if ev.local_count > 0 do ct_local(ev, int(ev.local_count - 1)).is_ref = true
 		}
-	} else if sym.closure_info_id == 0 && (decl.flags & parser.NODE_FLAG_CLOSURE) != 0 && len(args) > 0 && full_args[0].kind == .Aggregate {
+	} else if sym.closure_info_id == 0 && (decl.flags & parser.NODE_FLAG_CLOSURE) != 0 && argument_count > 0 && full_args[0].kind == .Aggregate {
 		env_val := full_args[0]
 		cap_cur := decl.d
 		ci_k := u32(0)
@@ -2682,7 +3071,7 @@ ct_call_proc_with_type :: proc(ev: ^Ct_Eval, sym_id: u32, proc_type_id: Type_Id,
 			cname := node_tok_text(p, sym.file_index, cn.token)
 			cap_ptr := ev.pool[env_val.first_elem + ci_k]
 			ct_add_local_id(ev, cname, cap_ptr, 0, sym.file_index, cn.token)
-			if ev.local_count > 0 do ev.locals[ev.local_count - 1].is_ref = true
+			if ev.local_count > 0 do ct_local(ev, int(ev.local_count - 1)).is_ref = true
 			ci_k += 1
 			cap_cur = cn.next
 		}
@@ -2703,7 +3092,7 @@ ct_call_proc_with_type :: proc(ev: ^Ct_Eval, sym_id: u32, proc_type_id: Type_Id,
 		}
 	}
 
-	saved_poly_count := p.poly_binding_count
+	act.saved_poly_count = p.poly_binding_count
 	if sym.nested_scope != nil {
 		for pb in sym.nested_scope.poly_bindings {
 			if int(p.poly_binding_count) < len(p.poly_bindings) {
@@ -2712,29 +3101,373 @@ ct_call_proc_with_type :: proc(ev: ^Ct_Eval, sym_id: u32, proc_type_id: Type_Id,
 			}
 		}
 	}
-	ct_eval_stmt(ev, sym.file_index, decl.c, proc_type_id)
-	if !ev.had_error {
-		ct_run_defers_down_to(ev, 0, true)
-	}
-	p.poly_binding_count = saved_poly_count
+}
+
+// The end of a call of user code: the state of the caller comes back, and the result.
+ct_activation_leave :: proc(ev: ^Ct_Eval, act: ^Ct_Activation) -> Ct_Value {
+	p := ev.program
+	p.poly_binding_count = act.saved_poly_count
+	p.local_const_count = act.saved_local_const_count
 	result := ev.return_val
 
 	ev.frame_depth -= 1
-	ev.local_count = saved_local_count
-	ev.defer_count = saved_defer_count
-	ev.ctx_count = saved_ctx_count
-	ev.scope_depth = saved_scope_depth
-	ev.proc_type = saved_proc_type
-	ev.flow = saved_flow
-	ev.return_val = saved_return
+	ev.local_count = act.saved_local_count
+	ev.defer_count = act.saved_defer_count
+	ev.ctx_count = act.saved_ctx_count
+	ev.scope_depth = act.saved_scope_depth
+	ev.proc_type = act.saved_proc_type
+	ev.flow = act.saved_flow
+	ev.return_val = act.saved_return
 	// Reclaim temporary pool allocations when no pointer/slice argument could have escaped a pool reference and result is not pool-backed.
-	if !has_ptr_param && (result.kind == .Int || result.kind == .Float || result.kind == .String || result.kind == .Invalid) {
-		ev.pool_count = saved_pool_count
-		for ev.const_cache_count > 0 && ev.const_cache_slots[ev.const_cache_count - 1] >= saved_pool_count {
+	if !act.has_pointer_parameter && (result.kind == .Int || result.kind == .Float || result.kind == .String || result.kind == .Invalid) {
+		ev.pool_count = act.saved_pool_count
+		for ev.const_cache_count > 0 && ev.const_cache_slots[ev.const_cache_count - 1] >= act.saved_pool_count {
 			ev.const_cache_count -= 1
 		}
 	}
 	return result
+}
+
+// Runs a call of user code, and each deeper call, from a list of activations instead of the stack of the thread ("Its
+// frames are a list" in src/md/features/metaprogramming.md). A call from a statement that the loop runs stops that
+// statement (`ct_suspend_for_call`). The loop runs the callee, then gives its value to the caller, which resumes: its
+// compound statements from their records (`ct_record_enter`), its statement from the start with the values of the
+// calls that it already made (`ct_eval_call_recorded`). The forms that run their calls in a nested loop (`no_suspend`)
+// start this procedure again.
+ct_run_activations :: proc(ev: ^Ct_Eval, sym_id: u32, proc_type_id: Type_Id, full_args: []Ct_Value, argument_count: int, saved_pool_count: u32, has_ptr_param: bool) -> Ct_Value {
+	saved_machine := ev.machine
+	saved_no_suspend := ev.no_suspend
+	saved_resuming := ev.resuming
+	saved_cursor := ev.resume_cursor
+	saved_occurrence := ev.occurrence
+	saved_slot := ev.call_slot
+	saved_unit := ev.unit
+	saved_parked_bindings := ev.parked_binding_count
+	saved_parked_constants := ev.parked_constant_count
+	base := ev.activation_count
+	result := Ct_Value{}
+	if ct_activation_push(ev, sym_id, proc_type_id, full_args, argument_count, saved_pool_count, has_ptr_param, 0, 0, false) {
+		ev.machine = true
+		ev.no_suspend = 0
+		for ev.activation_count > base {
+			top := ev.activation_count - 1
+			if ev.activations[top].phase == .Body {
+				if ev.activations[top].resume do ct_unpark(ev, top)
+				ev.resuming = ev.activations[top].resume
+				ev.activations[top].resume = false
+				ev.resume_cursor = ev.activations[top].record_base
+				ev.occurrence = 0
+				ct_eval_stmt(ev, ev.activations[top].file_index, ev.activations[top].body, ev.activations[top].proc_type)
+				if ev.suspending {
+					ev.suspending = false
+					ev.had_error = false
+					ev.resuming = false
+					ct_unit_restore(ev, &ev.unit)
+					if !ct_park(ev, top) do break
+					pending := ev.pending
+					if !ct_activation_push(ev, pending.symbol, pending.proc_type, ev.carried.args[:pending.parameter_count], int(pending.argument_count), pending.saved_pool_count, pending.has_pointer_parameter, pending.slot, pending.span, true) do break
+					continue
+				}
+				if ev.had_error do break
+				ev.activations[top].phase = .Defers
+			}
+			ct_run_defers_down_to(ev, 0, true)
+			if ev.had_error do break
+			value := ct_activation_leave(ev, &ev.activations[top])
+			ev.record_count = ev.activations[top].record_base
+			ev.memo_count = ev.activations[top].memo_base
+			slot := ev.activations[top].caller_slot
+			span := ev.activations[top].caller_span
+			ev.activation_count = top
+			if top == base {
+				result = value
+				break
+			}
+			caller := &ev.activations[top - 1]
+			ev.memos[caller.memo_base + slot] = Ct_Memo{value = value, span = span, done = true}
+			caller.resume = true
+		}
+	}
+	if ev.had_error {
+		// An error ends each activation of this loop, and the state of their callers comes back.
+		for ev.activation_count > base {
+			top := ev.activation_count - 1
+			_ = ct_activation_leave(ev, &ev.activations[top])
+			ev.record_count = ev.activations[top].record_base
+			ev.memo_count = ev.activations[top].memo_base
+			ev.activation_count = top
+		}
+		result = Ct_Value{}
+	}
+	ev.machine = saved_machine
+	ev.no_suspend = saved_no_suspend
+	ev.resuming = saved_resuming
+	ev.resume_cursor = saved_cursor
+	ev.occurrence = saved_occurrence
+	ev.call_slot = saved_slot
+	ev.unit = saved_unit
+	ev.parked_binding_count = saved_parked_bindings
+	ev.parked_constant_count = saved_parked_constants
+	if base == 0 do ct_loop_lists_release(ev)
+	return result
+}
+
+// Starts the activation of a call at the top of the loop. Its value goes to the call `slot` of the statement of its
+// caller, whose arguments made `span` calls. A call that stopped a unit (`carried`) pushes again the polymorphic
+// bindings and local constants that it pushed for its callee, and its end takes them away.
+ct_activation_push :: proc(ev: ^Ct_Eval, sym_id: u32, proc_type_id: Type_Id, full_args: []Ct_Value, argument_count: int, saved_pool_count: u32, has_ptr_param: bool, slot: u32, span: u32, carried: bool) -> bool {
+	if ev.activation_count == ev.activation_capacity {
+		grown := ct_grow_pages(ev.activations, ev.activation_count, &ev.activation_capacity, size_of(Ct_Activation), 64)
+		if grown == nil {
+			ct_fail_memory(ev, ev.program.symbols[sym_id].file_index, ev.program.files[ev.program.symbols[sym_id].file_index].ast.nodes[ev.program.symbols[sym_id].decl_node].token)
+			return false
+		}
+		ev.activations = ([^]Ct_Activation)(grown)
+	}
+	p := ev.program
+	base_bindings := p.poly_binding_count
+	base_constants := p.local_const_count
+	if carried {
+		for index in 0 ..< ev.pending.binding_count {
+			if int(p.poly_binding_count) < len(p.poly_bindings) {
+				p.poly_bindings[p.poly_binding_count] = ev.carried.bindings[index]
+				p.poly_binding_count += 1
+			}
+		}
+		for index in 0 ..< ev.pending.constant_count {
+			ct_constant_push(p, ev.carried.constants[index])
+		}
+	}
+	act := &ev.activations[ev.activation_count]
+	ct_activation_enter(ev, act, sym_id, proc_type_id, full_args, argument_count, saved_pool_count, has_ptr_param)
+	if carried {
+		act.saved_poly_count = base_bindings
+		act.saved_local_const_count = base_constants
+	}
+	act.record_base = ev.record_count
+	act.memo_base = ev.memo_count
+	act.caller_slot = slot
+	act.caller_span = span
+	ev.activation_count += 1
+	return !ev.had_error
+}
+
+// Moves the polymorphic bindings and local constants of the activation `top` out of the tables of the program while a
+// call that it made runs: the tables are small, and a deep recursion would fill them.
+ct_park :: proc(ev: ^Ct_Eval, top: u32) -> bool #no_bounds_check {
+	p := ev.program
+	binding_count := p.poly_binding_count - ev.activations[top].saved_poly_count if p.poly_binding_count > ev.activations[top].saved_poly_count else 0
+	for ev.parked_binding_count + binding_count > ev.parked_binding_capacity {
+		grown := ct_grow_pages(ev.parked_bindings, ev.parked_binding_count, &ev.parked_binding_capacity, size_of(Poly_Binding), 64)
+		if grown == nil {
+			ct_fail_memory(ev, ev.activations[top].file_index, 0)
+			return false
+		}
+		ev.parked_bindings = ([^]Poly_Binding)(grown)
+	}
+	constant_count := p.local_const_count - ev.activations[top].saved_local_const_count if p.local_const_count > ev.activations[top].saved_local_const_count else 0
+	for ev.parked_constant_count + constant_count > ev.parked_constant_capacity {
+		grown := ct_grow_pages(ev.parked_constants, ev.parked_constant_count, &ev.parked_constant_capacity, size_of(Ct_Constant), 64)
+		if grown == nil {
+			ct_fail_memory(ev, ev.activations[top].file_index, 0)
+			return false
+		}
+		ev.parked_constants = ([^]Ct_Constant)(grown)
+	}
+	act := &ev.activations[top]
+	act.parked_binding_first = ev.parked_binding_count
+	act.parked_binding_count = binding_count
+	for index in 0 ..< binding_count do ev.parked_bindings[ev.parked_binding_count + index] = p.poly_bindings[act.saved_poly_count + index]
+	ev.parked_binding_count += binding_count
+	p.poly_binding_count -= binding_count
+	act.parked_constant_first = ev.parked_constant_count
+	act.parked_constant_count = constant_count
+	for index in 0 ..< constant_count {
+		slot := act.saved_local_const_count + index
+		ev.parked_constants[ev.parked_constant_count + index] = Ct_Constant{name = p.local_const_names[slot], value = p.local_const_vals[slot], ct_id = p.local_const_ct_ids[slot]}
+	}
+	ev.parked_constant_count += constant_count
+	p.local_const_count -= constant_count
+	return true
+}
+
+// Puts back the polymorphic bindings and local constants of the activation `top`, which resumes.
+ct_unpark :: proc(ev: ^Ct_Eval, top: u32) #no_bounds_check {
+	p := ev.program
+	act := &ev.activations[top]
+	for index in 0 ..< act.parked_binding_count {
+		if int(p.poly_binding_count) < len(p.poly_bindings) {
+			p.poly_bindings[p.poly_binding_count] = ev.parked_bindings[act.parked_binding_first + index]
+			p.poly_binding_count += 1
+		}
+	}
+	ev.parked_binding_count = act.parked_binding_first
+	for index in 0 ..< act.parked_constant_count do ct_constant_push(p, ev.parked_constants[act.parked_constant_first + index])
+	ev.parked_constant_count = act.parked_constant_first
+	act.parked_binding_count = 0
+	act.parked_constant_count = 0
+}
+
+// Pushes a local constant of the program, as `Stmt_Const_Decl` does.
+ct_constant_push :: proc(p: ^Program, constant: Ct_Constant) {
+	if int(p.local_const_count) < len(p.local_const_names) {
+		p.local_const_names[p.local_const_count] = constant.name
+		p.local_const_vals[p.local_const_count] = constant.value
+		p.local_const_ct_ids[p.local_const_count] = constant.ct_id
+		p.local_const_count += 1
+	}
+}
+// Stops the statement in progress of the activation at the top of the loop for a call of user code: the loop runs the
+// callee. The flag of an error unwinds the evaluation of the statement.
+ct_suspend_for_call :: proc(ev: ^Ct_Eval, sym_id: u32, proc_type_id: Type_Id, full_args: []Ct_Value, argument_count: int, saved_pool_count: u32, has_ptr_param: bool) {
+	if ev.carried == nil {
+		raw, ok := os.memory_allocate(size_of(Ct_Carried))
+		if !ok {
+			sym := &ev.program.symbols[sym_id]
+			ct_fail_memory(ev, sym.file_index, ev.program.files[sym.file_index].ast.nodes[sym.decl_node].token)
+			return
+		}
+		ev.carried = (^Ct_Carried)(raw_data(raw))
+	}
+	ev.pending = Ct_Pending{
+		symbol                = sym_id,
+		proc_type             = proc_type_id,
+		argument_count        = u32(argument_count),
+		parameter_count       = u32(len(full_args)),
+		saved_pool_count      = saved_pool_count,
+		has_pointer_parameter = has_ptr_param,
+		slot                  = ev.call_slot,
+		span                  = ev.occurrence - ev.call_slot - 1,
+	}
+	for index in 0 ..< len(full_args) do ev.carried.args[index] = full_args[index]
+	// The polymorphic bindings and local constants that the call pushed for its callee since the start of the unit:
+	// the unwinding of the unit pops them, and the loop pushes them again for the callee.
+	p := ev.program
+	for index in ev.unit.poly_binding_count ..< p.poly_binding_count {
+		ev.carried.bindings[ev.pending.binding_count] = p.poly_bindings[index]
+		ev.pending.binding_count += 1
+	}
+	for index in ev.unit.local_const_count ..< p.local_const_count {
+		ev.carried.constants[ev.pending.constant_count] = Ct_Constant{name = p.local_const_names[index], value = p.local_const_vals[index], ct_id = p.local_const_ct_ids[index]}
+		ev.pending.constant_count += 1
+	}
+	ev.suspending = true
+	ev.had_error = true
+}
+
+// A call in a statement of an activation of the loop. Each call of the statement, in order, has a slot: a call that
+// already gave its value gives it again and moves past the calls of its arguments, so a statement that runs again
+// after a call stopped it repeats no call and no effect of a builtin.
+ct_eval_call_recorded :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Type_Id) -> Ct_Value {
+	slot := ev.occurrence
+	ev.occurrence += 1
+	index := ev.activations[ev.activation_count - 1].memo_base + slot
+	if index < ev.memo_count {
+		if ev.memos[index].done {
+			ev.occurrence = slot + 1 + ev.memos[index].span
+			return ev.memos[index].value
+		}
+	} else {
+		if ev.memo_count == ev.memo_capacity {
+			grown := ct_grow_pages(ev.memos, ev.memo_count, &ev.memo_capacity, size_of(Ct_Memo), 64)
+			if grown == nil {
+				ct_fail_memory(ev, file_index, ev.program.files[file_index].ast.nodes[node].token)
+				return Ct_Value{}
+			}
+			ev.memos = ([^]Ct_Memo)(grown)
+		}
+		ev.memos[ev.memo_count] = Ct_Memo{}
+		ev.memo_count += 1
+	}
+	saved_slot := ev.call_slot
+	ev.call_slot = slot
+	value := ct_eval_call_expr(ev, file_index, node, expected)
+	ev.call_slot = saved_slot
+	if ev.had_error do return Ct_Value{}
+	ev.memos[ev.activations[ev.activation_count - 1].memo_base + slot] = Ct_Memo{value = value, span = ev.occurrence - slot - 1, done = true}
+	return value
+}
+
+// True for the compound statements that keep a record of their progress in the loop of activations, so that a call in
+// them stops their unit and they resume (`ct_record_enter`).
+ct_stmt_resumes :: proc(kind: parser.Node_Kind) -> bool {
+	return kind == .Stmt_Block || kind == .Stmt_If || kind == .Stmt_When || kind == .Stmt_For || kind == .Stmt_For_Range || kind == .Stmt_For_In || kind == .Stmt_Switch || kind == .Stmt_Labeled || kind == .Stmt_Push_Context
+}
+
+// True for the statements that run statements of their own: one that keeps no record runs its calls in a nested loop.
+ct_stmt_holds_statements :: proc(kind: parser.Node_Kind) -> bool {
+	return kind == .Stmt_For_Zip || kind == .Stmt_Comptime_For || kind == .Stmt_Insert
+}
+
+// The phases of a record (`Ct_Progress.phase`): before the header of the statement, in its header (a condition, the
+// bounds or the next element of a loop), in its body or its first branch, in its other branch, and in the step after
+// the body of a loop.
+CT_PHASE_START  :: u8(0)
+CT_PHASE_HEADER :: u8(1)
+CT_PHASE_BODY   :: u8(2)
+CT_PHASE_ELSE   :: u8(3)
+CT_PHASE_NEXT   :: u8(4)
+// The match of a case of a value or type switch.
+CT_PHASE_MATCH  :: u8(5)
+// The start of a unit of an activation of the loop: a statement, or the header of a compound statement that runs again.
+// A call stops a unit, and the unit then runs again from the state that this saves. The unit that a call stopped keeps
+// the values of its calls; a new one starts with none.
+ct_unit_begin :: proc(ev: ^Ct_Eval) {
+	if ev.resuming && ev.resume_cursor == ev.record_count {
+		ev.resuming = false
+	} else {
+		ev.memo_count = ev.activations[ev.activation_count - 1].memo_base
+	}
+	ev.occurrence = 0
+	ev.unit = Ct_Unit{
+		scope_depth        = ev.scope_depth,
+		local_count        = ev.local_count,
+		defer_count        = ev.defer_count,
+		ctx_count          = ev.ctx_count,
+		local_const_count  = ev.program.local_const_count,
+		poly_binding_count = ev.program.poly_binding_count,
+		flow               = ev.flow,
+		flow_label         = ev.flow_label,
+		pending_label      = ev.pending_label,
+	}
+}
+
+ct_unit_restore :: proc(ev: ^Ct_Eval, unit: ^Ct_Unit) {
+	ev.scope_depth = unit.scope_depth
+	ev.local_count = unit.local_count
+	ev.defer_count = unit.defer_count
+	ev.ctx_count = unit.ctx_count
+	ev.program.local_const_count = unit.local_const_count
+	ev.program.poly_binding_count = unit.poly_binding_count
+	ev.flow = unit.flow
+	ev.flow_label = unit.flow_label
+	ev.pending_label = unit.pending_label
+}
+
+// The record of the compound statement `node` of an activation of the loop: the one that the activation kept when a
+// call stopped it (`resumed`), or a new one. -1 when no loop runs the statement.
+ct_record_enter :: proc(ev: ^Ct_Eval, node: u32, file_index: File_Id) -> (record: i32, resumed: bool) {
+	if !ev.machine || ev.no_suspend > 0 do return -1, false
+	if ev.resuming && ev.resume_cursor < ev.record_count {
+		record = i32(ev.resume_cursor)
+		ev.resume_cursor += 1
+		if ev.records[record].node != node {
+			ct_fail(ev, file_index, ev.program.files[file_index].ast.nodes[node].token, "internal error: #run resumed another statement")
+			return -1, false
+		}
+		return record, true
+	}
+	if ev.record_count == ev.record_capacity {
+		grown := ct_grow_pages(ev.records, ev.record_count, &ev.record_capacity, size_of(Ct_Progress), 64)
+		if grown == nil {
+			ct_fail_memory(ev, file_index, ev.program.files[file_index].ast.nodes[node].token)
+			return -1, false
+		}
+		ev.records = ([^]Ct_Progress)(grown)
+	}
+	ev.records[ev.record_count] = Ct_Progress{node = node}
+	ev.record_count += 1
+	return i32(ev.record_count - 1), false
 }
 
 // Evaluates a pure procedure call with pre-evaluated argument values.
@@ -2759,7 +3492,15 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 	p := ev.program
 	f := &p.files[file_index]
 	n := f.ast.nodes[node]
-	if !ct_step(ev, file_index, n.token) do return Ct_Value{}
+	// `ct_step` and `ct_nest` inline: this runs for each node of `#run` code.
+	ev.steps += 1
+	p.ct_native_kibibytes += CT_FRAME_EXPR
+	if #unlikely(ev.steps > CT_MAX_STEPS || p.ct_native_kibibytes > CT_NATIVE_BUDGET) {
+		p.ct_native_kibibytes -= CT_FRAME_EXPR
+		ct_fail_limit(ev, file_index, n.token)
+		return Ct_Value{}
+	}
+	defer p.ct_native_kibibytes -= CT_FRAME_EXPR
 
 	nsym_top := f.node_symbols[node]
 	if node_sym_is_ct(nsym_top) && n.kind != .Expr_Run {
@@ -2838,7 +3579,7 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 				ct_fail(ev, file_index, n.token, "dangling local pointer in #run")
 				return Ct_Value{}
 			}
-			return ct_clone_value(ev, ev.locals[pv.int_val].value, file_index, n.token)
+			return ct_clone_value(ev, ct_local(ev, int(pv.int_val)).value, file_index, n.token)
 		}
 		if pv.first_elem == 2 {
 			elem_t := p.types[pv.type_id].element_type
@@ -3014,18 +3755,18 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 						return Ct_Value{}
 					}
 					if by_ref {
-						if ev.locals[lidx].is_ref && ev.locals[lidx].value.kind == .Pointer {
-							ev.pool[env_first + ci_k] = ev.locals[lidx].value
+						if ct_local(ev, int(lidx)).is_ref && ct_local(ev, int(lidx)).value.kind == .Pointer {
+							ev.pool[env_first + ci_k] = ct_local(ev, int(lidx)).value
 						} else {
 							ev.pool[env_first + ci_k] = Ct_Value{kind = .Pointer, type_id = TYPE_RAWPTR, first_elem = 0, int_val = i64(lidx)}
 						}
 					} else {
-						cur_val := ev.locals[lidx].value
-						if ev.locals[lidx].is_ref && cur_val.kind == .Pointer {
+						cur_val := ct_local(ev, int(lidx)).value
+						if ct_local(ev, int(lidx)).is_ref && cur_val.kind == .Pointer {
 							if cur_val.first_elem != 0 && cur_val.int_val >= 0 && cur_val.int_val < i64(ev.pool_count) {
 								cur_val = ev.pool[cur_val.int_val]
 							} else if cur_val.first_elem == 0 && cur_val.int_val >= 0 && cur_val.int_val < i64(ev.local_count) {
-								cur_val = ev.locals[cur_val.int_val].value
+								cur_val = ct_local(ev, int(cur_val.int_val)).value
 							}
 						}
 						ps := ct_pool_alloc(ev, 1, file_index, cn.token)
@@ -3085,7 +3826,7 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 					ct_fail(ev, file_index, n.token, "dangling local pointer in #run")
 					return Ct_Value{}
 				}
-				bv = ev.locals[bv.int_val].value
+				bv = ct_local(ev, int(bv.int_val)).value
 			} else {
 				if bv.int_val < 0 || bv.int_val >= i64(ev.pool_count) {
 					ct_fail(ev, file_index, n.token, "dangling pool pointer in #run")
@@ -3143,13 +3884,14 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 		nsym := f.node_symbols[node]
 		if nsym >= LOCAL_SYMBOL_BASE {
 			if idx, found := ct_lookup_local_by_id(ev, nsym - LOCAL_SYMBOL_BASE); found {
-				lv := ev.locals[idx].value
-				if ev.locals[idx].is_ref && lv.kind == .Pointer {
+				local := &ev.locals[idx] if idx < CT_LOCALS_INLINE else ct_local(ev, int(idx))
+				lv := local.value
+				if local.is_ref && lv.kind == .Pointer {
 					if lv.first_elem != 0 && lv.int_val >= 0 && lv.int_val < i64(ev.pool_count) {
 						return ct_clone_value(ev, ev.pool[lv.int_val], file_index, n.token)
 					}
 					if lv.first_elem == 0 && lv.int_val >= 0 && lv.int_val < i64(ev.local_count) {
-						return ct_clone_value(ev, ev.locals[lv.int_val].value, file_index, n.token)
+						return ct_clone_value(ev, ct_local(ev, int(lv.int_val)).value, file_index, n.token)
 					}
 				}
 				return ct_clone_value(ev, lv, file_index, n.token)
@@ -3183,13 +3925,14 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 		name := node_tok_text(p, file_index, n.token)
 		idx, is_loc := ct_lookup_local(ev, name)
 		if is_loc {
-			lv := ev.locals[idx].value
-			if ev.locals[idx].is_ref && lv.kind == .Pointer {
+			local := &ev.locals[idx] if idx < CT_LOCALS_INLINE else ct_local(ev, int(idx))
+			lv := local.value
+			if local.is_ref && lv.kind == .Pointer {
 				if lv.first_elem != 0 && lv.int_val >= 0 && lv.int_val < i64(ev.pool_count) {
 					return ct_clone_value(ev, ev.pool[lv.int_val], file_index, n.token)
 				}
 				if lv.first_elem == 0 && lv.int_val >= 0 && lv.int_val < i64(ev.local_count) {
-					return ct_clone_value(ev, ev.locals[lv.int_val].value, file_index, n.token)
+					return ct_clone_value(ev, ct_local(ev, int(lv.int_val)).value, file_index, n.token)
 				}
 			}
 			return ct_clone_value(ev, lv, file_index, n.token)
@@ -3338,7 +4081,7 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 					ct_fail(ev, file_index, n.token, "dangling local pointer in #run")
 					return Ct_Value{}
 				}
-				bv = ev.locals[bv.int_val].value
+				bv = ct_local(ev, int(bv.int_val)).value
 			} else {
 				if bv.int_val < 0 || bv.int_val >= i64(ev.pool_count) {
 					ct_fail(ev, file_index, n.token, "dangling pool pointer in #run")
@@ -3450,7 +4193,7 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 					ct_fail(ev, file_index, n.token, "dangling local pointer in #run")
 					return Ct_Value{}
 				}
-				bv = ev.locals[bv.int_val].value
+				bv = ct_local(ev, int(bv.int_val)).value
 			} else if bv.first_elem == 2 {
 				elem_t := p.types[bv.type_id].element_type
 				ensure_type_layout(p, elem_t)
@@ -3545,13 +4288,15 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 					pt := p.types[bv.type_id]
 					if pt.kind == .Pointer && !pt.is_multi && p.types[type_unwrap_distinct(p, pt.element_type)].kind == .Array {
 						if bv.first_elem == 0 && bv.int_val >= 0 && bv.int_val < i64(ev.local_count) {
-							bv = ev.locals[bv.int_val].value
+							bv = ct_local(ev, int(bv.int_val)).value
 						} else if bv.first_elem != 0 && bv.int_val >= 0 && bv.int_val < i64(ev.pool_count) {
 							bv = ev.pool[bv.int_val]
 						}
 					}
 				}
 			} else {
+				// A call that stops its statement for the loop of activations is no failure to retry.
+				if ev.suspending do return Ct_Value{}
 				ev.had_error = saved_err
 				bv = ct_eval_expr(ev, file_index, n.a, TYPE_INVALID)
 			}
@@ -3708,7 +4453,7 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 			}
 			count := u32(hi - lo) if hi > lo else u32(0)
 			if elem_t == TYPE_U8 && bv.int_val >= 0 && bv.int_val < i64(ev.local_count) {
-				lv := ev.locals[bv.int_val].value
+				lv := ct_local(ev, int(bv.int_val)).value
 				first := ct_pool_alloc(ev, count, file_index, n.token)
 				if ev.had_error do return Ct_Value{}
 				total_bytes := lo + i64(count)
@@ -3836,7 +4581,7 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 					if ev.had_error do return Ct_Value{}
 					if pv.kind == .Pointer {
 						if pv.first_elem == 0 && pv.int_val >= 0 && pv.int_val < i64(ev.local_count) {
-							base_ptr = &ev.locals[pv.int_val].value
+							base_ptr = &ct_local(ev, int(pv.int_val)).value
 						} else if pv.first_elem != 0 && pv.int_val >= 0 && pv.int_val < i64(ev.pool_count) {
 							base_ptr = &ev.pool[pv.int_val]
 						}
@@ -4384,7 +5129,7 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 								if len(rf.name) > 0 {
 									lidx, lfound := ct_lookup_local(ev, rf.name)
 									if lfound {
-										ev.pool[ev.return_val.first_elem + ri] = ct_clone_value(ev, ev.locals[lidx].value, file_index, n.token)
+										ev.pool[ev.return_val.first_elem + ri] = ct_clone_value(ev, ct_local(ev, int(lidx)).value, file_index, n.token)
 									}
 								}
 							}
@@ -4398,7 +5143,7 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 							rf := p.fields[pt.first_return + pt.return_count - 1]
 							if len(rf.name) > 0 {
 								if lidx, lfound := ct_lookup_local(ev, rf.name); lfound {
-									ev.locals[lidx].value = ct_clone_value(ev, fail_out, file_index, n.token)
+									ct_local(ev, int(lidx)).value = ct_clone_value(ev, fail_out, file_index, n.token)
 								}
 							}
 						}
@@ -4412,7 +5157,7 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 							rf := p.fields[pt.first_return]
 							if len(rf.name) > 0 {
 								if lidx, lfound := ct_lookup_local(ev, rf.name); lfound {
-									ev.locals[lidx].value = ct_clone_value(ev, fail_out, file_index, n.token)
+									ct_local(ev, int(lidx)).value = ct_clone_value(ev, fail_out, file_index, n.token)
 								}
 							}
 						}
@@ -4438,6 +5183,7 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 		return Ct_Value{kind = .Aggregate, type_id = opv.type_id, first_elem = opv.first_elem, elem_count = opv.elem_count - 1}
 	}
 	if n.kind == .Expr_Call {
+		if #unlikely(ev.machine) && ev.no_suspend == 0 do return ct_eval_call_recorded(ev, file_index, node, expected)
 		return ct_eval_call_expr(ev, file_index, node, expected)
 	}
 	ct_fail(ev, file_index, n.token, "unsupported expression in #run")
@@ -4458,6 +5204,8 @@ ct_eval_expand_call :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expect
 	p := ev.program
 	f := &p.files[file_index]
 	n := f.ast.nodes[node]
+	if !ct_nest(ev, CT_FRAME_EXPAND, file_index, n.token) do return Ct_Value{}
+	defer p.ct_native_kibibytes -= CT_FRAME_EXPAND
 	if ev.constant_value {
 		ct_fail_constant_call(ev, file_index, n.token)
 		return Ct_Value{}
@@ -4538,8 +5286,11 @@ ct_eval_expand_call :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expect
 	ev.proc_type = inst.proc_type
 	ev.return_val = ct_zero_value(ev, inst.ret_type, inst.body_file, n.token)
 
+	// The body of an `#expand` procedure runs inside the expression that calls it: its calls run in a nested loop of
+	// activations, as its statements keep no record.
 	bf := &p.files[inst.body_file]
 	body_n := bf.ast.nodes[inst.body_node]
+	ev.no_suspend += 1
 	if body_n.kind == .Stmt_Block {
 		cur := body_n.a
 		for cur != parser.NO_NODE && !ev.had_error && ev.flow == .Normal {
@@ -4549,6 +5300,7 @@ ct_eval_expand_call :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expect
 	} else {
 		ct_eval_stmt(ev, inst.body_file, inst.body_node, inst.proc_type)
 	}
+	ev.no_suspend -= 1
 
 	result := Ct_Value{}
 	if !ev.had_error {
@@ -4557,14 +5309,14 @@ ct_eval_expand_call :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expect
 			ev.flow = .Normal
 		} else if inst.named_ret_count > 0 && mpt.return_count == 1 {
 			if lidx, found := ct_lookup_local_by_id(ev, inst.first_named_ret); found {
-				result = ct_clone_value(ev, ev.locals[lidx].value, inst.body_file, n.token)
+				result = ct_clone_value(ev, ct_local(ev, int(lidx)).value, inst.body_file, n.token)
 			}
 		} else if inst.named_ret_count > 0 && mpt.return_count > 1 {
 			first := ct_pool_alloc(ev, mpt.return_count, inst.body_file, n.token)
 			if !ev.had_error {
 				for ri in u32(0) ..< mpt.return_count {
 					if lidx, found := ct_lookup_local_by_id(ev, inst.first_named_ret + ri); found {
-						ev.pool[first + ri] = ct_clone_value(ev, ev.locals[lidx].value, inst.body_file, n.token)
+						ev.pool[first + ri] = ct_clone_value(ev, ct_local(ev, int(lidx)).value, inst.body_file, n.token)
 					} else {
 						ev.pool[first + ri] = ct_zero_value(ev, p.fields[mpt.first_return + ri].type_id, inst.body_file, n.token)
 					}
@@ -4579,13 +5331,75 @@ ct_eval_expand_call :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expect
 	return result
 }
 
+// A call of user code that `ct_eval_call_expr_body` asks for, which `ct_eval_call_expr` makes once the frame of the
+// body, the largest of the interpreter, is gone: a recursion of `#run` code keeps a smaller frame on the stack for each
+// call.
+Ct_Call_Kind :: enum u8 {
+	None,
+	Procedure,
+	Group,
+	Closure,
+	Expand,
+}
+
+Ct_Call :: struct {
+	kind:       Ct_Call_Kind,
+	file_index: File_Id,
+	symbol:     u32,
+	arg_list:   u32,
+	token:      u32,
+	node:       u32,
+	expected:   Type_Id,
+	closure:    Ct_Value,
+}
+
+ct_call_procedure :: proc(call: ^Ct_Call, file_index: File_Id, symbol: u32, arg_list: u32, token: u32) -> Ct_Value {
+	call^ = Ct_Call{kind = .Procedure, file_index = file_index, symbol = symbol, arg_list = arg_list, token = token}
+	return Ct_Value{}
+}
+
+ct_call_group :: proc(call: ^Ct_Call, file_index: File_Id, symbol: u32, arg_list: u32, token: u32) -> Ct_Value {
+	call^ = Ct_Call{kind = .Group, file_index = file_index, symbol = symbol, arg_list = arg_list, token = token}
+	return Ct_Value{}
+}
+
+ct_call_closure :: proc(call: ^Ct_Call, file_index: File_Id, closure: Ct_Value, arg_list: u32, token: u32) -> Ct_Value {
+	call^ = Ct_Call{kind = .Closure, file_index = file_index, closure = closure, arg_list = arg_list, token = token}
+	return Ct_Value{}
+}
+
+ct_call_expand :: proc(call: ^Ct_Call, file_index: File_Id, node: u32, expected: Type_Id) -> Ct_Value {
+	call^ = Ct_Call{kind = .Expand, file_index = file_index, node = node, expected = expected}
+	return Ct_Value{}
+}
+
 ct_eval_call_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Type_Id) -> Ct_Value {
+	// Only `kind` is read when the body asks for no call.
+	call: Ct_Call = ---
+	call.kind = .None
+	if !ct_nest(ev, CT_FRAME_CALL_BODY, file_index, ev.program.files[file_index].ast.nodes[node].token) do return Ct_Value{}
+	value := ct_eval_call_expr_body(ev, file_index, node, expected, &call)
+	ev.program.ct_native_kibibytes -= CT_FRAME_CALL_BODY
+	switch call.kind {
+	case .None:
+	case .Procedure:
+		return ct_eval_proc_call(ev, call.file_index, call.symbol, call.arg_list, call.token)
+	case .Group:
+		return ct_eval_proc_group_call(ev, call.file_index, call.symbol, call.arg_list, call.token)
+	case .Closure:
+		return ct_eval_closure_call(ev, call.file_index, call.closure, call.arg_list, call.token)
+	case .Expand:
+		return ct_eval_expand_call(ev, call.file_index, call.node, call.expected)
+	}
+	return value
+}
+ct_eval_call_expr_body :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Type_Id, call: ^Ct_Call) -> Ct_Value {
 	p := ev.program
 	f := &p.files[file_index]
 	n := f.ast.nodes[node]
 	csym := f.node_symbols[node]
 	if csym >= EXPAND_SYMBOL_BASE && csym < BUILTIN_SYMBOL_BASE {
-		return ct_eval_expand_call(ev, file_index, node, expected)
+		return ct_call_expand(call, file_index, node, expected)
 	}
 	callee := f.ast.nodes[n.a]
 		if callee.kind == .Expr_Ident {
@@ -5071,32 +5885,32 @@ ct_eval_call_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected
 			// Local variable holding a procedure or closure value (indirect call).
 			lidx, is_lproc := ct_lookup_local(ev, cname)
 			if is_lproc {
-				pv := ev.locals[lidx].value
-				if ev.locals[lidx].is_ref && pv.kind == .Pointer {
+				pv := ct_local(ev, int(lidx)).value
+				if ct_local(ev, int(lidx)).is_ref && pv.kind == .Pointer {
 					if pv.first_elem != 0 && pv.int_val >= 0 && pv.int_val < i64(ev.pool_count) {
 						pv = ev.pool[pv.int_val]
 					} else if pv.first_elem == 0 && pv.int_val >= 0 && pv.int_val < i64(ev.local_count) {
-						pv = ev.locals[pv.int_val].value
+						pv = ct_local(ev, int(pv.int_val)).value
 					}
 				}
 				if pv.kind == .Aggregate && pv.elem_count == 2 && pv.type_id != TYPE_INVALID && p.types[type_unwrap_distinct(p, pv.type_id)].kind == .Closure {
-					return ct_eval_closure_call(ev, file_index, pv, n.b, n.token)
+					return ct_call_closure(call, file_index, pv, n.b, n.token)
 				}
 				if pv.int_val > 0 && u32(pv.int_val) < p.symbol_count && p.symbols[u32(pv.int_val)].kind == .Proc {
-					return ct_eval_proc_call(ev, file_index, u32(pv.int_val), n.b, n.token)
+					return ct_call_procedure(call, file_index, u32(pv.int_val), n.b, n.token)
 				}
 			}
 			sym := lookup_module_symbol_in_file(p, f.module_index, file_index, cname)
 			if sym == 0 {
 				resolved_baked := f.node_symbols[node]
 				if resolved_baked > 0 && resolved_baked < p.symbol_count && p.symbols[resolved_baked].kind == .Proc && !p.symbols[resolved_baked].is_polymorphic {
-					return ct_eval_proc_call(ev, file_index, resolved_baked, n.b, n.token)
+					return ct_call_procedure(call, file_index, resolved_baked, n.b, n.token)
 				}
 			}
 			if sym != 0 && p.symbols[sym].kind == .Proc && ct_proc_uses_checked_inst(p, sym) {
 				resolved_call_sym := f.node_symbols[node]
 				if resolved_call_sym > 0 && resolved_call_sym < p.symbol_count && resolved_call_sym != sym && p.symbols[resolved_call_sym].kind == .Proc && !p.symbols[resolved_call_sym].is_polymorphic {
-					return ct_eval_proc_call(ev, file_index, resolved_call_sym, n.b, n.token)
+					return ct_call_procedure(call, file_index, resolved_call_sym, n.b, n.token)
 				}
 			}
 			if sym == 0 {
@@ -5119,15 +5933,15 @@ ct_eval_call_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected
 					body_ensure_root_scope(&tmp_bc)
 					_ = expand_macro_call(&tmp_bc, sym, node)
 					if f.node_symbols[node] >= EXPAND_SYMBOL_BASE && f.node_symbols[node] < BUILTIN_SYMBOL_BASE {
-						return ct_eval_expand_call(ev, file_index, node, expected)
+						return ct_call_expand(call, file_index, node, expected)
 					}
 					ct_fail(ev, file_index, n.token, "failed to expand #expand call in #run")
 					return Ct_Value{}
 				}
-				return ct_eval_proc_call(ev, file_index, sym, n.b, n.token)
+				return ct_call_procedure(call, file_index, sym, n.b, n.token)
 			}
 			if p.symbols[sym].kind == .Proc_Group {
-				return ct_eval_proc_group_call(ev, file_index, sym, n.b, n.token)
+				return ct_call_group(call, file_index, sym, n.b, n.token)
 			}
 		} else if callee.kind == .Type_Simd && n.b != parser.NO_NODE {
 			tid := resolve_type_node(p, file_index, n.a)
@@ -5162,7 +5976,7 @@ ct_eval_call_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected
 							if ct_proc_uses_checked_inst(p, sym) {
 								resolved_msym := f.node_symbols[node]
 								if resolved_msym > 0 && resolved_msym < p.symbol_count && resolved_msym != sym && p.symbols[resolved_msym].kind == .Proc && !p.symbols[resolved_msym].is_polymorphic {
-									return ct_eval_proc_call(ev, file_index, resolved_msym, n.b, n.token)
+									return ct_call_procedure(call, file_index, resolved_msym, n.b, n.token)
 								}
 							}
 							if p.symbols[sym].is_expand {
@@ -5174,15 +5988,15 @@ ct_eval_call_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected
 								body_ensure_root_scope(&tmp_bc)
 								_ = expand_macro_call(&tmp_bc, sym, node)
 								if f.node_symbols[node] >= EXPAND_SYMBOL_BASE && f.node_symbols[node] < BUILTIN_SYMBOL_BASE {
-									return ct_eval_expand_call(ev, file_index, node, expected)
+									return ct_call_expand(call, file_index, node, expected)
 								}
 								ct_fail(ev, file_index, n.token, "failed to expand #expand call in #run")
 								return Ct_Value{}
 							}
-							return ct_eval_proc_call(ev, file_index, sym, n.b, n.token)
+							return ct_call_procedure(call, file_index, sym, n.b, n.token)
 						}
 						if sym != 0 && p.symbols[sym].kind == .Proc_Group {
-							return ct_eval_proc_group_call(ev, file_index, sym, n.b, n.token)
+							return ct_call_group(call, file_index, sym, n.b, n.token)
 						}
 					}
 				}
@@ -5194,7 +6008,7 @@ ct_eval_call_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected
 				target := lp
 				if target.kind == .Pointer {
 					if target.first_elem == 0 && target.int_val >= 0 && target.int_val < i64(ev.local_count) {
-						target = &ev.locals[target.int_val].value
+						target = &ct_local(ev, int(target.int_val)).value
 					} else if target.first_elem != 0 && target.int_val >= 0 && target.int_val < i64(ev.pool_count) {
 						target = &ev.pool[target.int_val]
 					}
@@ -5240,23 +6054,24 @@ ct_eval_call_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected
 					}
 				}
 			}
-			ev.had_error = false
+			// A call that stops its statement for the loop of activations is no failure to retry.
+			if !ev.suspending do ev.had_error = false
 			// Indirect call through struct field holding a proc or closure value (`s.cb(args)`).
 			pv := ct_eval_expr(ev, file_index, n.a, TYPE_INVALID)
 			if !ev.had_error && pv.kind == .Aggregate && pv.elem_count == 2 && pv.type_id != TYPE_INVALID && p.types[type_unwrap_distinct(p, pv.type_id)].kind == .Closure {
-				return ct_eval_closure_call(ev, file_index, pv, n.b, n.token)
+				return ct_call_closure(call, file_index, pv, n.b, n.token)
 			}
 			if !ev.had_error && pv.int_val > 0 && u32(pv.int_val) < p.symbol_count && p.symbols[u32(pv.int_val)].kind == .Proc {
-				return ct_eval_proc_call(ev, file_index, u32(pv.int_val), n.b, n.token)
+				return ct_call_procedure(call, file_index, u32(pv.int_val), n.b, n.token)
 			}
 		} else {
 			// General indirect call (e.g. `table[i](x)` or `proc[x](a: int) -> int { ... }(5)`).
 			pv := ct_eval_expr(ev, file_index, n.a, TYPE_INVALID)
 			if !ev.had_error && pv.kind == .Aggregate && pv.elem_count == 2 && pv.type_id != TYPE_INVALID && p.types[type_unwrap_distinct(p, pv.type_id)].kind == .Closure {
-				return ct_eval_closure_call(ev, file_index, pv, n.b, n.token)
+				return ct_call_closure(call, file_index, pv, n.b, n.token)
 			}
 			if !ev.had_error && pv.int_val > 0 && u32(pv.int_val) < p.symbol_count && p.symbols[u32(pv.int_val)].kind == .Proc {
-				return ct_eval_proc_call(ev, file_index, u32(pv.int_val), n.b, n.token)
+				return ct_call_procedure(call, file_index, u32(pv.int_val), n.b, n.token)
 			}
 		}
 		ct_fail(ev, file_index, n.token, "unsupported call expression in #run")
@@ -5275,7 +6090,7 @@ ct_resolve_type_arg :: proc(ev: ^Ct_Eval, file_index: File_Id, arg: u32) -> Type
 	if an.kind == .Expr_Ident || (an.kind == .Type_Named && an.a == 0 && an.b == parser.NO_NODE) {
 		aname := node_tok_text(p, file_index, an.token)
 		if idx, found := ct_lookup_local(ev, aname); found {
-			lv := ev.locals[idx].value
+			lv := ct_local(ev, int(idx)).value
 			if lv.type_id == TYPE_TYPEID && lv.int_val > 0 do return Type_Id(lv.int_val)
 		}
 	}
@@ -5283,6 +6098,8 @@ ct_resolve_type_arg :: proc(ev: ^Ct_Eval, file_index: File_Id, arg: u32) -> Type
 }
 
 ct_eval_intrinsic :: proc(ev: ^Ct_Eval, file_index: File_Id, name: string, arg_list: u32, expected: Type_Id, tok: u32) -> Ct_Value {
+	if !ct_nest(ev, CT_FRAME_INTRINSIC, file_index, tok) do return Ct_Value{}
+	defer ev.program.ct_native_kibibytes -= CT_FRAME_INTRINSIC
 	p := ev.program
 	f := &p.files[file_index]
 	bi := intrinsic_lookup(name)
@@ -5650,12 +6467,12 @@ ct_eval_intrinsic :: proc(ev: ^Ct_Eval, file_index: File_Id, name: string, arg_l
 		dst_val_ptr: ^Ct_Value = nil
 		src_val_ptr: ^Ct_Value = nil
 		if dst.first_elem == 0 && dst.int_val >= 0 && dst.int_val < i64(ev.local_count) {
-			dst_val_ptr = &ev.locals[dst.int_val].value
+			dst_val_ptr = &ct_local(ev, int(dst.int_val)).value
 		} else if dst.first_elem == 1 && dst.int_val >= 0 && dst.int_val < i64(ev.pool_count) {
 			dst_val_ptr = &ev.pool[dst.int_val]
 		}
 		if src.first_elem == 0 && src.int_val >= 0 && src.int_val < i64(ev.local_count) {
-			src_val_ptr = &ev.locals[src.int_val].value
+			src_val_ptr = &ct_local(ev, int(src.int_val)).value
 		} else if src.first_elem == 1 && src.int_val >= 0 && src.int_val < i64(ev.pool_count) {
 			src_val_ptr = &ev.pool[src.int_val]
 		}
@@ -5702,8 +6519,8 @@ ct_eval_intrinsic :: proc(ev: ^Ct_Eval, file_index: File_Id, name: string, arg_l
 			if pv.first_elem == 1 && pv.int_val >= 0 && pv.int_val < i64(ev.pool_count) && ev.pool[pv.int_val].type_id == elem_t {
 				return ct_clone_value(ev, ev.pool[pv.int_val], file_index, tok)
 			}
-			if pv.first_elem == 0 && pv.int_val >= 0 && pv.int_val < i64(ev.local_count) && ev.locals[pv.int_val].value.type_id == elem_t {
-				return ct_clone_value(ev, ev.locals[pv.int_val].value, file_index, tok)
+			if pv.first_elem == 0 && pv.int_val >= 0 && pv.int_val < i64(ev.local_count) && ct_local(ev, int(pv.int_val)).value.type_id == elem_t {
+				return ct_clone_value(ev, ct_local(ev, int(pv.int_val)).value, file_index, tok)
 			}
 			res := ct_zero_value(ev, elem_t, file_index, tok)
 			if ev.had_error || esz <= 0 do return res
@@ -5748,8 +6565,8 @@ ct_eval_intrinsic :: proc(ev: ^Ct_Eval, file_index: File_Id, name: string, arg_l
 				ev.pool[pv.int_val] = ct_clone_value(ev, vv, file_index, tok)
 				return Ct_Value{kind = .Int, type_id = TYPE_VOID, int_val = 0}
 			}
-			if pv.first_elem == 0 && pv.int_val >= 0 && pv.int_val < i64(ev.local_count) && ev.locals[pv.int_val].value.type_id == elem_t {
-				ev.locals[pv.int_val].value = ct_clone_value(ev, vv, file_index, tok)
+			if pv.first_elem == 0 && pv.int_val >= 0 && pv.int_val < i64(ev.local_count) && ct_local(ev, int(pv.int_val)).value.type_id == elem_t {
+				ct_local(ev, int(pv.int_val)).value = ct_clone_value(ev, vv, file_index, tok)
 				return Ct_Value{kind = .Int, type_id = TYPE_VOID, int_val = 0}
 			}
 			if esz > 0 {
@@ -5913,7 +6730,7 @@ ct_eval_intrinsic :: proc(ev: ^Ct_Eval, file_index: File_Id, name: string, arg_l
 		if ev.had_error do return Ct_Value{}
 		if pv.kind == .Pointer {
 			if pv.first_elem == 0 && pv.int_val >= 0 && pv.int_val < i64(ev.local_count) {
-				return ct_clone_value(ev, ev.locals[pv.int_val].value, file_index, tok)
+				return ct_clone_value(ev, ct_local(ev, int(pv.int_val)).value, file_index, tok)
 			}
 			if pv.first_elem != 0 && pv.int_val >= 0 && pv.int_val < i64(ev.pool_count) {
 				return ct_clone_value(ev, ev.pool[pv.int_val], file_index, tok)
@@ -5929,7 +6746,7 @@ ct_eval_intrinsic :: proc(ev: ^Ct_Eval, file_index: File_Id, name: string, arg_l
 		if ev.had_error do return Ct_Value{}
 		cell: ^Ct_Value = nil
 		if pv.kind == .Pointer {
-			if pv.first_elem == 0 && pv.int_val >= 0 && pv.int_val < i64(ev.local_count) do cell = &ev.locals[pv.int_val].value
+			if pv.first_elem == 0 && pv.int_val >= 0 && pv.int_val < i64(ev.local_count) do cell = &ct_local(ev, int(pv.int_val)).value
 			else if pv.first_elem != 0 && pv.int_val >= 0 && pv.int_val < i64(ev.pool_count) do cell = &ev.pool[pv.int_val]
 		}
 		if cell == nil do return Ct_Value{}
@@ -5961,7 +6778,7 @@ ct_eval_intrinsic :: proc(ev: ^Ct_Eval, file_index: File_Id, name: string, arg_l
 		if ev.had_error do return Ct_Value{}
 		cell: ^Ct_Value = nil
 		if pv.kind == .Pointer {
-			if pv.first_elem == 0 && pv.int_val >= 0 && pv.int_val < i64(ev.local_count) do cell = &ev.locals[pv.int_val].value
+			if pv.first_elem == 0 && pv.int_val >= 0 && pv.int_val < i64(ev.local_count) do cell = &ct_local(ev, int(pv.int_val)).value
 			else if pv.first_elem != 0 && pv.int_val >= 0 && pv.int_val < i64(ev.pool_count) do cell = &ev.pool[pv.int_val]
 		}
 		old := cell^ if cell != nil else Ct_Value{}
@@ -6536,6 +7353,8 @@ ct_eval_closure_call :: proc(ev: ^Ct_Eval, file_index: File_Id, cv: Ct_Value, ar
 }
 
 ct_eval_proc_call :: proc(ev: ^Ct_Eval, file_index: File_Id, sym_id: u32, arg_list: u32, call_tok: u32) -> Ct_Value {
+	if !ct_nest(ev, CT_FRAME_CALL, file_index, call_tok) do return Ct_Value{}
+	defer ev.program.ct_native_kibibytes -= CT_FRAME_CALL
 	if ev.constant_value {
 		ct_fail_constant_call(ev, file_index, call_tok)
 		return Ct_Value{}
@@ -6719,7 +7538,7 @@ ct_match_pattern :: proc(
 				}
 			}
 			ct_add_local(ev, rname, Ct_Value{kind = .Pointer, type_id = type_pointer(p, st_id, false), first_elem = 1, int_val = slot}, file_index, pn.token)
-			if ev.local_count > 0 do ev.locals[ev.local_count - 1].is_ref = true
+			if ev.local_count > 0 do ct_local(ev, int(ev.local_count - 1)).is_ref = true
 		}
 		return true
 	}
@@ -6888,7 +7707,8 @@ ct_eval_for_zip :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type:
 			lp, _, _, lok := ct_resolve_lvalue_loc(ev, file_index, icur)
 			if lok && !ev.had_error do iv = lp^
 			else {
-				ev.had_error = false
+				// A call that stops its statement for the loop of activations is no failure to retry.
+				if !ev.suspending do ev.had_error = false
 				iv = ct_eval_expr(ev, file_index, icur, TYPE_INVALID)
 			}
 		} else {
@@ -6922,7 +7742,7 @@ ct_eval_for_zip :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type:
 			} else if by_ref {
 				elem_slot := iv.first_elem + step
 				ct_add_local_id(ev, vname, Ct_Value{kind = .Pointer, type_id = type_pointer(p, ev.pool[elem_slot].type_id, false), first_elem = 1, int_val = i64(elem_slot)}, lid_p1, file_index, bn.token)
-				if ev.local_count > 0 do ev.locals[ev.local_count - 1].is_ref = true
+				if ev.local_count > 0 do ct_local(ev, int(ev.local_count - 1)).is_ref = true
 			} else {
 				ct_add_local_id(ev, vname, ev.pool[iv.first_elem + step], lid_p1, file_index, bn.token)
 			}
@@ -6961,132 +7781,174 @@ ct_eval_for_zip :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type:
 	ct_pop_scope(ev)
 }
 
-ct_eval_switch_value :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Type_Id, has_subj: bool, subj_in: Ct_Value) {
+// The cases of a switch on a value, from the match of the subject `subj_in`; `continue switch` gives the next subject.
+// In the loop of activations, `record` holds the progress of the switch, which resumes in its phase `resume_phase`.
+ct_eval_switch_value :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Type_Id, has_subj: bool, subj_in: Ct_Value, record: i32, resume_phase: u8) {
 	p := ev.program
 	f := &p.files[file_index]
 	n := f.ast.nodes[node]
 	subj := subj_in
+	in_body := resume_phase == CT_PHASE_BODY
 	for !ev.had_error {
-		matched_case := parser.NO_NODE
-		default_case := parser.NO_NODE
-		c := n.b
-		for c != parser.NO_NODE && matched_case == parser.NO_NODE {
-			cn := f.ast.nodes[c]
-			if cn.a == parser.NO_NODE {
-				default_case = c
-				c = cn.next
-				continue
+		chosen := parser.NO_NODE
+		s := parser.NO_NODE
+		if in_body {
+			chosen = ev.records[record].child
+			s = u32(ev.records[record].index)
+		} else {
+			if record >= 0 {
+				ev.records[record].phase = CT_PHASE_MATCH
+				ev.records[record].value = subj
+				ct_unit_begin(ev)
 			}
-			m := cn.a
-			for m != parser.NO_NODE {
-				mn := f.ast.nodes[m]
-				hit := false
-				if mn.kind == .Switch_Range {
-					lov := ct_eval_expr(ev, file_index, mn.a, subj.type_id)
-					hiv := ct_eval_expr(ev, file_index, mn.b, subj.type_id)
-					if ev.had_error do return
-					subj_u := type_unwrap_distinct(p, subj.type_id)
-					if subj_u == TYPE_I128 || subj_u == TYPE_U128 {
-						is_s := subj_u == TYPE_I128
-						ge_lo := false
-						if subj.int_hi != lov.int_hi {
-							ge_lo = (i64(subj.int_hi) > i64(lov.int_hi)) if is_s else (subj.int_hi > lov.int_hi)
-						} else {
-							ge_lo = u64(subj.int_val) >= u64(lov.int_val)
-						}
-						le_hi := false
-						if subj.int_hi != hiv.int_hi {
-							le_hi = (i64(subj.int_hi) < i64(hiv.int_hi)) if is_s else (subj.int_hi < hiv.int_hi)
+			matched_case := parser.NO_NODE
+			default_case := parser.NO_NODE
+			c := n.b
+			for c != parser.NO_NODE && matched_case == parser.NO_NODE {
+				cn := f.ast.nodes[c]
+				if cn.a == parser.NO_NODE {
+					default_case = c
+					c = cn.next
+					continue
+				}
+				m := cn.a
+				for m != parser.NO_NODE {
+					mn := f.ast.nodes[m]
+					hit := false
+					if mn.kind == .Switch_Range {
+						lov := ct_eval_expr(ev, file_index, mn.a, subj.type_id)
+						hiv := ct_eval_expr(ev, file_index, mn.b, subj.type_id)
+						if ev.had_error do return
+						subj_u := type_unwrap_distinct(p, subj.type_id)
+						if subj_u == TYPE_I128 || subj_u == TYPE_U128 {
+							is_s := subj_u == TYPE_I128
+							ge_lo := false
+							if subj.int_hi != lov.int_hi {
+								ge_lo = (i64(subj.int_hi) > i64(lov.int_hi)) if is_s else (subj.int_hi > lov.int_hi)
+							} else {
+								ge_lo = u64(subj.int_val) >= u64(lov.int_val)
+							}
+							le_hi := false
+							if subj.int_hi != hiv.int_hi {
+								le_hi = (i64(subj.int_hi) < i64(hiv.int_hi)) if is_s else (subj.int_hi < hiv.int_hi)
+							} else if (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 {
+								le_hi = u64(subj.int_val) <= u64(hiv.int_val)
+							} else {
+								le_hi = u64(subj.int_val) < u64(hiv.int_val)
+							}
+							hit = ge_lo && le_hi
+						} else if !type_is_signed(p, subj.type_id) {
+							if (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 {
+								hit = u64(subj.int_val) >= u64(lov.int_val) && u64(subj.int_val) <= u64(hiv.int_val)
+							} else {
+								hit = u64(subj.int_val) >= u64(lov.int_val) && u64(subj.int_val) < u64(hiv.int_val)
+							}
 						} else if (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 {
-							le_hi = u64(subj.int_val) <= u64(hiv.int_val)
+							hit = subj.int_val >= lov.int_val && subj.int_val <= hiv.int_val
 						} else {
-							le_hi = u64(subj.int_val) < u64(hiv.int_val)
+							hit = subj.int_val >= lov.int_val && subj.int_val < hiv.int_val
 						}
-						hit = ge_lo && le_hi
-					} else if !type_is_signed(p, subj.type_id) {
-						if (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 {
-							hit = u64(subj.int_val) >= u64(lov.int_val) && u64(subj.int_val) <= u64(hiv.int_val)
+					} else {
+						mv := ct_eval_expr(ev, file_index, m, subj.type_id if has_subj else TYPE_BOOL)
+						if ev.had_error do return
+						if has_subj {
+							if subj.kind == .String do hit = subj.str_val == mv.str_val
+							else if subj.kind == .Float do hit = subj.float_val == mv.float_val
+							else do hit = subj.int_val == mv.int_val && subj.int_hi == mv.int_hi
 						} else {
-							hit = u64(subj.int_val) >= u64(lov.int_val) && u64(subj.int_val) < u64(hiv.int_val)
+							hit = mv.int_val != 0
 						}
-					} else if (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 {
-						hit = subj.int_val >= lov.int_val && subj.int_val <= hiv.int_val
-					} else {
-						hit = subj.int_val >= lov.int_val && subj.int_val < hiv.int_val
 					}
-				} else {
-					mv := ct_eval_expr(ev, file_index, m, subj.type_id if has_subj else TYPE_BOOL)
-					if ev.had_error do return
-					if has_subj {
-						if subj.kind == .String do hit = subj.str_val == mv.str_val
-						else if subj.kind == .Float do hit = subj.float_val == mv.float_val
-						else do hit = subj.int_val == mv.int_val && subj.int_hi == mv.int_hi
-					} else {
-						hit = mv.int_val != 0
+					if hit {
+						matched_case = c
+						break
 					}
+					m = mn.next
 				}
-				if hit {
-					matched_case = c
-					break
-				}
-				m = mn.next
+				c = cn.next
 			}
-			c = cn.next
-		}
-		chosen := matched_case if matched_case != parser.NO_NODE else default_case
-		if chosen != parser.NO_NODE {
+			chosen = matched_case if matched_case != parser.NO_NODE else default_case
+			if chosen == parser.NO_NODE do break
 			ev.scope_depth += 1
-			s := f.ast.nodes[chosen].b
-			for s != parser.NO_NODE && !ev.had_error && ev.flow == .Normal {
-				ct_eval_stmt(ev, file_index, s, proc_type)
-				s = f.ast.nodes[s].next
+			s = f.ast.nodes[chosen].b
+			if record >= 0 {
+				ev.records[record].phase = CT_PHASE_BODY
+				ev.records[record].child = chosen
 			}
-			if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
-			ct_pop_scope(ev)
-			if ev.flow == .Continue_Switch {
-				ev.flow = .Normal
-				subj = ct_coerce(ev, ev.switch_next, subj.type_id, file_index, n.token)
-				if !ct_step(ev, file_index, n.token) do break
-				continue
-			}
-			if ev.flow == .Break && len(ev.flow_label) == 0 do ev.flow = .Normal
 		}
+		in_body = false
+		for s != parser.NO_NODE && !ev.had_error && ev.flow == .Normal {
+			if record >= 0 do ev.records[record].index = i64(s)
+			ct_eval_stmt(ev, file_index, s, proc_type)
+			s = f.ast.nodes[s].next
+		}
+		if ev.suspending do return
+		if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
+		ct_pop_scope(ev)
+		if ev.flow == .Continue_Switch {
+			ev.flow = .Normal
+			subj = ct_coerce(ev, ev.switch_next, subj.type_id, file_index, n.token)
+			if !ct_step(ev, file_index, n.token) do break
+			continue
+		}
+		if ev.flow == .Break && len(ev.flow_label) == 0 do ev.flow = .Normal
 		break
 	}
 }
-
 ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Type_Id) {
 	if node == parser.NO_NODE || ev.had_error || ev.flow != .Normal do return
 	p := ev.program
 	f := &p.files[file_index]
 	n := f.ast.nodes[node]
-	if !ct_step(ev, file_index, n.token) do return
+	if #unlikely(ev.machine) && ev.no_suspend == 0 && !ct_stmt_resumes(n.kind) {
+		// A statement of an activation of the loop is a unit that runs again when a call stops it; a form that runs
+		// statements of its own and keeps no record runs its calls in a nested loop.
+		ct_unit_begin(ev)
+		if ct_stmt_holds_statements(n.kind) {
+			ev.no_suspend += 1
+			ct_eval_stmt(ev, file_index, node, proc_type)
+			ev.no_suspend -= 1
+			return
+		}
+	}
+	// `ct_step` and `ct_nest` inline: this runs for each statement of `#run` code.
+	ev.steps += 1
+	p.ct_native_kibibytes += CT_FRAME_STMT
+	if #unlikely(ev.steps > CT_MAX_STEPS || p.ct_native_kibibytes > CT_NATIVE_BUDGET) {
+		p.ct_native_kibibytes -= CT_FRAME_STMT
+		ct_fail_limit(ev, file_index, n.token)
+		return
+	}
+	defer p.ct_native_kibibytes -= CT_FRAME_STMT
 
 	if n.kind == .Stmt_Block {
+		record, resumed := i32(-1), false
+		if #unlikely(ev.machine) do record, resumed = ct_record_enter(ev, node, file_index)
 		saved_lc := p.local_const_count
-		ev.scope_depth += 1
 		cur := n.a
+		if resumed {
+			saved_lc = ev.records[record].saved
+			cur = ev.records[record].child
+		} else {
+			ev.scope_depth += 1
+			if record >= 0 do ev.records[record].saved = saved_lc
+		}
 		for cur != parser.NO_NODE && !ev.had_error && ev.flow == .Normal {
+			if record >= 0 do ev.records[record].child = cur
 			ct_eval_stmt(ev, file_index, cur, proc_type)
 			cur = f.ast.nodes[cur].next
 		}
+		if ev.suspending do return
 		if !ev.had_error {
 			ct_run_defers_down_to(ev, ev.scope_depth, true)
 		}
 		ct_pop_scope(ev)
 		p.local_const_count = saved_lc
+		if record >= 0 do ev.record_count = u32(record)
 		return
 	}
 	if n.kind == .Stmt_Defer {
-		if int(ev.defer_count) < len(ev.defers) {
-			ev.defers[ev.defer_count] = Ct_Defer{
-				file_index  = file_index,
-				stmt_node   = n.a,
-				scope_depth = ev.scope_depth,
-				frame_depth = ev.frame_depth,
-			}
-			ev.defer_count += 1
-		}
+		ct_defer_push(ev, Ct_Defer{file_index = file_index, stmt_node = n.a, scope_depth = ev.scope_depth, frame_depth = ev.frame_depth}, n.token)
 		return
 	}
 	if n.kind == .Stmt_Const_Decl {
@@ -7313,12 +8175,7 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 			rv := ct_eval_expr(ev, file_index, n.b, p.context_type)
 			if ev.had_error || ev.flow != .Normal do return
 			_ = ct_current_context(ev, file_index, n.token)
-			if int(ev.ctx_count) < len(ev.ctx_stack) {
-				ev.ctx_stack[ev.ctx_count] = ct_clone_value(ev, rv, file_index, n.token)
-				ev.ctx_depths[ev.ctx_count] = ev.scope_depth
-				ev.ctx_frames[ev.ctx_count] = ev.frame_depth
-				ev.ctx_count += 1
-			}
+			ct_context_push(ev, ct_clone_value(ev, rv, file_index, n.token), ev.scope_depth, ev.frame_depth, file_index, n.token)
 			return
 		}
 		if lhs_node.kind == .Expr_Ident && node_tok_text(p, file_index, lhs_node.token) == "_" {
@@ -7542,46 +8399,65 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 		return
 	}
 	if n.kind == .Stmt_Push_Context {
-		new_ctx := Ct_Value{}
-		if (n.flags & parser.NODE_FLAG_KEYED_INIT) != 0 {
-			new_ctx = ct_clone_value(ev, ct_current_context(ev, file_index, n.token), file_index, n.token)
-			if ev.had_error do return
-			ct := p.types[p.context_type]
-			cur := n.a
-			for cur != parser.NO_NODE {
-				fi := f.ast.nodes[cur]
-				fid, found := lookup_struct_field(p, p.context_type, node_tok_text(p, file_index, fi.token))
-				if found {
-					rel := fid - ct.first_field
-					ft := p.fields[fid].type_id
-					fv := ct_eval_expr(ev, file_index, fi.a, ft)
-					if ev.had_error do return
-					ev.pool[new_ctx.first_elem + rel] = ct_coerce(ev, fv, ft, file_index, fi.token)
-				}
-				cur = fi.next
-			}
-		} else {
-			cv := ct_eval_expr(ev, file_index, n.a, p.context_type)
-			if ev.had_error do return
-			new_ctx = ct_clone_value(ev, cv, file_index, n.token)
-		}
-		_ = ct_current_context(ev, file_index, n.token)
+		// The phases of its record: the new value of the context, the statement under it.
+		record, resumed := i32(-1), false
+		if #unlikely(ev.machine) do record, resumed = ct_record_enter(ev, node, file_index)
 		saved_ctx := ev.ctx_count
-		if int(ev.ctx_count) < len(ev.ctx_stack) {
-			ev.ctx_stack[ev.ctx_count] = new_ctx
-			ev.ctx_depths[ev.ctx_count] = ev.scope_depth + 1
-			ev.ctx_frames[ev.ctx_count] = ev.frame_depth
-			ev.ctx_count += 1
+		if resumed && ev.records[record].phase == CT_PHASE_BODY {
+			saved_ctx = ev.records[record].saved
+		} else {
+			if record >= 0 do ct_unit_begin(ev)
+			new_ctx := Ct_Value{}
+			if (n.flags & parser.NODE_FLAG_KEYED_INIT) != 0 {
+				new_ctx = ct_clone_value(ev, ct_current_context(ev, file_index, n.token), file_index, n.token)
+				if ev.had_error do return
+				ct := p.types[p.context_type]
+				cur := n.a
+				for cur != parser.NO_NODE {
+					fi := f.ast.nodes[cur]
+					fid, found := lookup_struct_field(p, p.context_type, node_tok_text(p, file_index, fi.token))
+					if found {
+						rel := fid - ct.first_field
+						ft := p.fields[fid].type_id
+						fv := ct_eval_expr(ev, file_index, fi.a, ft)
+						if ev.had_error do return
+						ev.pool[new_ctx.first_elem + rel] = ct_coerce(ev, fv, ft, file_index, fi.token)
+					}
+					cur = fi.next
+				}
+			} else {
+				cv := ct_eval_expr(ev, file_index, n.a, p.context_type)
+				if ev.had_error do return
+				new_ctx = ct_clone_value(ev, cv, file_index, n.token)
+			}
+			_ = ct_current_context(ev, file_index, n.token)
+			saved_ctx = ev.ctx_count
+			ct_context_push(ev, new_ctx, ev.scope_depth + 1, ev.frame_depth, file_index, n.token)
+			if record >= 0 {
+				ev.records[record].phase = CT_PHASE_BODY
+				ev.records[record].saved = saved_ctx
+			}
 		}
 		ct_eval_stmt(ev, file_index, n.b, proc_type)
+		if ev.suspending do return
 		ev.ctx_count = saved_ctx
+		if record >= 0 do ev.record_count = u32(record)
 		return
 	}
 	if n.kind == .Stmt_Labeled {
+		record, resumed := i32(-1), false
+		if #unlikely(ev.machine) do record, resumed = ct_record_enter(ev, node, file_index)
 		saved_lbl := ev.pending_label
-		ev.pending_label = node_tok_text(p, file_index, n.token)
+		if resumed {
+			saved_lbl = ev.records[record].label
+		} else {
+			if record >= 0 do ev.records[record].label = saved_lbl
+			ev.pending_label = node_tok_text(p, file_index, n.token)
+		}
 		ct_eval_stmt(ev, file_index, n.a, proc_type)
+		if ev.suspending do return
 		ev.pending_label = saved_lbl
+		if record >= 0 do ev.record_count = u32(record)
 		return
 	}
 	if n.kind == .Stmt_Expr {
@@ -7621,13 +8497,13 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 				rf := p.fields[pt.first_return]
 				if len(rf.name) > 0 {
 					if idx, found := ct_lookup_local(ev, rf.name); found {
-						ev.locals[idx].value = ct_clone_value(ev, ev.return_val, file_index, n.token)
+						ct_local(ev, int(idx)).value = ct_clone_value(ev, ev.return_val, file_index, n.token)
 					}
 				}
 			} else {
 				rf := p.fields[pt.first_return]
 				idx, found := ct_lookup_local(ev, rf.name)
-				if found do ev.return_val = ct_clone_value(ev, ev.locals[idx].value, file_index, n.token)
+				if found do ev.return_val = ct_clone_value(ev, ct_local(ev, int(idx)).value, file_index, n.token)
 			}
 		} else if pt.return_count > 1 {
 			if n.a == parser.NO_NODE {
@@ -7638,7 +8514,7 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 					rf := p.fields[pt.first_return + ri]
 					idx, found := ct_lookup_local(ev, rf.name)
 					if found {
-						ev.pool[first + ri] = ct_clone_value(ev, ev.locals[idx].value, file_index, n.token)
+						ev.pool[first + ri] = ct_clone_value(ev, ct_local(ev, int(idx)).value, file_index, n.token)
 					} else {
 						ev.pool[first + ri] = ct_zero_value(ev, rf.type_id, file_index, n.token)
 					}
@@ -7669,7 +8545,7 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 						rf := p.fields[pt.first_return + ri]
 						if len(rf.name) > 0 {
 							if lidx, lfound := ct_lookup_local(ev, rf.name); lfound {
-								ev.locals[lidx].value = ct_clone_value(ev, ev.pool[ev.return_val.first_elem + ri], file_index, n.token)
+								ct_local(ev, int(lidx)).value = ct_clone_value(ev, ev.pool[ev.return_val.first_elem + ri], file_index, n.token)
 							}
 						}
 					}
@@ -7701,40 +8577,76 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 		return
 	}
 	if n.kind == .Stmt_If {
-		ev.scope_depth += 1
-		if n.d != parser.NO_NODE {
-			ct_eval_stmt(ev, file_index, n.d, proc_type)
+		// The phases of its record: the init statement, the condition, the branch `then`, the branch `else`.
+		record, resumed := i32(-1), false
+		if #unlikely(ev.machine) do record, resumed = ct_record_enter(ev, node, file_index)
+		phase := CT_PHASE_START
+		if resumed {
+			phase = ev.records[record].phase
+		} else {
+			ev.scope_depth += 1
+		}
+		if phase == CT_PHASE_START {
+			if n.d != parser.NO_NODE {
+				ct_eval_stmt(ev, file_index, n.d, proc_type)
+				if ev.suspending do return
+				if ev.had_error || ev.flow != .Normal {
+					if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
+					ct_pop_scope(ev)
+					if record >= 0 do ev.record_count = u32(record)
+					return
+				}
+			}
+			phase = CT_PHASE_HEADER
+			if record >= 0 do ev.records[record].phase = phase
+		}
+		if phase == CT_PHASE_HEADER {
+			if record >= 0 do ct_unit_begin(ev)
+			cv := ct_eval_expr(ev, file_index, n.a, TYPE_BOOL)
+			if ev.suspending do return
 			if ev.had_error || ev.flow != .Normal {
 				if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 				ct_pop_scope(ev)
+				if record >= 0 do ev.record_count = u32(record)
 				return
 			}
+			phase = CT_PHASE_BODY if cv.int_val != 0 else CT_PHASE_ELSE
+			if record >= 0 do ev.records[record].phase = phase
 		}
-		cv := ct_eval_expr(ev, file_index, n.a, TYPE_BOOL)
-		if ev.had_error || ev.flow != .Normal {
-			if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
-			ct_pop_scope(ev)
-			return
-		}
-		if cv.int_val != 0 {
+		if phase == CT_PHASE_BODY {
 			ct_eval_stmt(ev, file_index, n.b, proc_type)
 		} else if n.c != parser.NO_NODE {
 			ct_eval_stmt(ev, file_index, n.c, proc_type)
 		}
+		if ev.suspending do return
 		if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 		ct_pop_scope(ev)
+		if record >= 0 do ev.record_count = u32(record)
 		return
 	}
 	if n.kind == .Stmt_When {
-		taken := f.node_symbols[node]
-		if taken == 0 {
-			cv, cok := eval_const_int(ev.program, file_index, n.a)
-			if cok {
-				taken = 1 if cv != 0 else 2
-			} else {
-				ev_val := ct_eval_expr(ev, file_index, n.a, TYPE_BOOL)
-				if ev.had_error do return
-				taken = 1 if ev_val.int_val != 0 else 2
+		// The phases of its record: the condition, then the branch that it took (`child`, 1 or 2).
+		record, resumed := i32(-1), false
+		if #unlikely(ev.machine) do record, resumed = ct_record_enter(ev, node, file_index)
+		taken := u32(0)
+		if resumed && ev.records[record].phase == CT_PHASE_BODY {
+			taken = ev.records[record].child
+		} else {
+			taken = f.node_symbols[node]
+			if taken == 0 {
+				cv, cok := eval_const_int(ev.program, file_index, n.a)
+				if cok {
+					taken = 1 if cv != 0 else 2
+				} else {
+					if record >= 0 do ct_unit_begin(ev)
+					ev_val := ct_eval_expr(ev, file_index, n.a, TYPE_BOOL)
+					if ev.had_error do return
+					taken = 1 if ev_val.int_val != 0 else 2
+				}
+			}
+			if record >= 0 {
+				ev.records[record].phase = CT_PHASE_BODY
+				ev.records[record].child = taken
 			}
 		}
 		if taken == 1 {
@@ -7742,57 +8654,117 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 		} else if n.c != parser.NO_NODE {
 			ct_eval_stmt(ev, file_index, n.c, proc_type)
 		}
+		if ev.suspending do return
+		if record >= 0 do ev.record_count = u32(record)
 		return
 	}
 	if n.kind == .Stmt_For {
-		ev.scope_depth += 1
-		if n.a != parser.NO_NODE do ct_eval_stmt(ev, file_index, n.a, proc_type)
-		for !ev.had_error && ev.flow == .Normal {
-			if !ct_step(ev, file_index, n.token) do break
-			if n.b != parser.NO_NODE {
-				cv := ct_eval_expr(ev, file_index, n.b, TYPE_BOOL)
-				if ev.had_error || cv.int_val == 0 do break
-			}
+		// The phases of its record: the init statement, the condition, the body, the post statement.
+		record, resumed := i32(-1), false
+		if #unlikely(ev.machine) do record, resumed = ct_record_enter(ev, node, file_index)
+		phase := CT_PHASE_START
+		if resumed {
+			phase = ev.records[record].phase
+		} else {
 			ev.scope_depth += 1
-			ct_eval_stmt(ev, file_index, n.d, proc_type)
-			if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
-			ct_pop_scope(ev)
-			if ev.flow == .Break {
-				ev.flow = .Normal
-				break
+		}
+		if phase == CT_PHASE_START {
+			if n.a != parser.NO_NODE do ct_eval_stmt(ev, file_index, n.a, proc_type)
+			if ev.suspending do return
+			phase = CT_PHASE_HEADER
+		}
+		for !ev.had_error && ev.flow == .Normal {
+			if phase == CT_PHASE_HEADER {
+				if record >= 0 do ev.records[record].phase = phase
+				if !ct_step(ev, file_index, n.token) do break
+				if n.b != parser.NO_NODE {
+					if record >= 0 do ct_unit_begin(ev)
+					cv := ct_eval_expr(ev, file_index, n.b, TYPE_BOOL)
+					if ev.suspending do return
+					if ev.had_error || cv.int_val == 0 do break
+				}
+				ev.scope_depth += 1
+				phase = CT_PHASE_BODY
+				if record >= 0 do ev.records[record].phase = phase
 			}
-			if ev.flow == .Continue {
-				ev.flow = .Normal
+			if phase == CT_PHASE_BODY {
+				ct_eval_stmt(ev, file_index, n.d, proc_type)
+				if ev.suspending do return
+				if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
+				ct_pop_scope(ev)
+				if ev.flow == .Break {
+					ev.flow = .Normal
+					break
+				}
+				if ev.flow == .Continue {
+					ev.flow = .Normal
+				}
+				if ev.flow != .Normal do break
+				phase = CT_PHASE_NEXT
+				if record >= 0 do ev.records[record].phase = phase
 			}
-			if ev.flow != .Normal do break
 			if n.c != parser.NO_NODE do ct_eval_stmt(ev, file_index, n.c, proc_type)
+			if ev.suspending do return
+			phase = CT_PHASE_HEADER
 		}
 		if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 		ct_pop_scope(ev)
+		if record >= 0 do ev.record_count = u32(record)
 		return
 	}
 	if n.kind == .Stmt_For_Range {
-		ev.scope_depth += 1
-		sv := ct_eval_expr(ev, file_index, n.a, TYPE_INT)
-		if ev.had_error do return
-		ev_end := ct_eval_expr(ev, file_index, n.b, sv.type_id)
-		if ev.had_error do return
-		idx_name := node_tok_text(p, file_index, n.token)
-		iter_t := sv.type_id
-		if iter_t == TYPE_UNTYPED_INT || iter_t == TYPE_INVALID do iter_t = TYPE_INT
-		inclusive := (n.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0
-		cur_i := sv.int_val
-		limit_i := ev_end.int_val
-		for !ev.had_error && ev.flow == .Normal {
-			if !ct_step(ev, file_index, n.token) do break
-			if inclusive {
-				if cur_i > limit_i do break
-			} else {
-				if cur_i >= limit_i do break
-			}
+		// The phases of its record: the bounds, the next index, the body; `index`, `limit` and `type_id` hold the
+		// counter.
+		record, resumed := i32(-1), false
+		if #unlikely(ev.machine) do record, resumed = ct_record_enter(ev, node, file_index)
+		phase := CT_PHASE_START
+		cur_i := i64(0)
+		limit_i := i64(0)
+		iter_t := TYPE_INT
+		if resumed {
+			phase = ev.records[record].phase
+			cur_i = ev.records[record].index
+			limit_i = ev.records[record].limit
+			iter_t = ev.records[record].type_id
+		} else {
 			ev.scope_depth += 1
-			ct_add_local_id(ev, idx_name, Ct_Value{kind = .Int, type_id = iter_t, int_val = cur_i}, ct_node_lid_plus_one(f, node), file_index, n.token)
+		}
+		idx_name := node_tok_text(p, file_index, n.token)
+		inclusive := (n.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0
+		if phase == CT_PHASE_START {
+			if record >= 0 do ct_unit_begin(ev)
+			sv := ct_eval_expr(ev, file_index, n.a, TYPE_INT)
+			if ev.had_error do return
+			ev_end := ct_eval_expr(ev, file_index, n.b, sv.type_id)
+			if ev.had_error do return
+			iter_t = sv.type_id
+			if iter_t == TYPE_UNTYPED_INT || iter_t == TYPE_INVALID do iter_t = TYPE_INT
+			cur_i = sv.int_val
+			limit_i = ev_end.int_val
+			phase = CT_PHASE_HEADER
+			if record >= 0 {
+				ev.records[record].limit = limit_i
+				ev.records[record].type_id = iter_t
+			}
+		}
+		for !ev.had_error && ev.flow == .Normal {
+			if phase == CT_PHASE_HEADER {
+				if !ct_step(ev, file_index, n.token) do break
+				if inclusive {
+					if cur_i > limit_i do break
+				} else {
+					if cur_i >= limit_i do break
+				}
+				ev.scope_depth += 1
+				ct_add_local_id(ev, idx_name, Ct_Value{kind = .Int, type_id = iter_t, int_val = cur_i}, ct_node_lid_plus_one(f, node), file_index, n.token)
+				phase = CT_PHASE_BODY
+				if record >= 0 {
+					ev.records[record].phase = phase
+					ev.records[record].index = cur_i
+				}
+			}
 			ct_eval_stmt(ev, file_index, n.c, proc_type)
+			if ev.suspending do return
 			if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 			ct_pop_scope(ev)
 			if ev.flow == .Break {
@@ -7804,13 +8776,27 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 			}
 			if ev.flow != .Normal do break
 			cur_i += 1
+			phase = CT_PHASE_HEADER
+			if record >= 0 do ev.records[record].phase = phase
 		}
 		if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 		ct_pop_scope(ev)
+		if record >= 0 do ev.record_count = u32(record)
 		return
 	}
 	if n.kind == .Stmt_For_In {
-		ev.scope_depth += 1
+		// The phases of its record: the collection, the next element, the body. `index` holds the counter of the form
+		// of the loop, `limit` the width of the rune of a string, `value` the collection.
+		record, resumed := i32(-1), false
+		if #unlikely(ev.machine) do record, resumed = ct_record_enter(ev, node, file_index)
+		phase := CT_PHASE_START
+		resume_at := i64(0)
+		if resumed {
+			phase = ev.records[record].phase
+			resume_at = ev.records[record].index
+		} else {
+			ev.scope_depth += 1
+		}
 		by_ref := (n.flags & parser.NODE_FLAG_BY_REF) != 0
 		val_name := node_tok_text(p, file_index, n.token)
 		idx_name := "_"
@@ -7818,16 +8804,26 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 		enum_iter_tid := try_resolve_enum_type(p, file_index, n.b)
 		if enum_iter_tid != TYPE_INVALID {
 			et := p.types[enum_iter_tid]
-			for ei in u32(0) ..< et.field_count {
-				if !ct_step(ev, file_index, n.token) do break
-				ev.scope_depth += 1
-				vlid_p1 := ct_node_lid_plus_one(f, node)
-				ilid_p1 := (vlid_p1 + 1) if vlid_p1 > 0 else u32(0)
-				ct_add_local_id(ev, val_name, Ct_Value{kind = .Int, type_id = enum_iter_tid, int_val = p.enum_values[et.first_field + ei].value}, vlid_p1, file_index, n.token)
-				if idx_name != "_" {
-					ct_add_local_id(ev, idx_name, Ct_Value{kind = .Int, type_id = TYPE_INT, int_val = i64(ei)}, ilid_p1, file_index, n.token)
+			ei := u32(resume_at)
+			in_body := phase == CT_PHASE_BODY
+			for ei < et.field_count {
+				if !in_body {
+					if !ct_step(ev, file_index, n.token) do break
+					ev.scope_depth += 1
+					vlid_p1 := ct_node_lid_plus_one(f, node)
+					ilid_p1 := (vlid_p1 + 1) if vlid_p1 > 0 else u32(0)
+					ct_add_local_id(ev, val_name, Ct_Value{kind = .Int, type_id = enum_iter_tid, int_val = p.enum_values[et.first_field + ei].value}, vlid_p1, file_index, n.token)
+					if idx_name != "_" {
+						ct_add_local_id(ev, idx_name, Ct_Value{kind = .Int, type_id = TYPE_INT, int_val = i64(ei)}, ilid_p1, file_index, n.token)
+					}
+					if record >= 0 {
+						ev.records[record].phase = CT_PHASE_BODY
+						ev.records[record].index = i64(ei)
+					}
 				}
+				in_body = false
 				ct_eval_stmt(ev, file_index, n.c, proc_type)
+				if ev.suspending do return
 				if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 				ct_pop_scope(ev)
 				if ev.had_error || ev.flow == .Return do break
@@ -7836,29 +8832,42 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 					break
 				}
 				if ev.flow == .Continue do ev.flow = .Normal
+				ei += 1
 			}
 			ct_pop_scope(ev)
+			if record >= 0 do ev.record_count = u32(record)
 			return
 		}
 		iter_node_t := f.node_types[n.b]
 		if iter_node_t != TYPE_INVALID && p.types[iter_node_t].kind == .Tuple {
 			tt := p.types[iter_node_t]
 			if tt.field_count >= 2 && type_is_boolean(p, p.fields[tt.first_field + tt.field_count - 1].type_id) {
+				in_body := phase == CT_PHASE_BODY
 				for {
-					if !ct_step(ev, file_index, n.token) do break
-					tup := ct_eval_expr(ev, file_index, n.b, TYPE_INVALID)
-					if ev.had_error do break
-					if tup.elem_count < tt.field_count do break
-					ok_val := ev.pool[tup.first_elem + tt.field_count - 1]
-					if ok_val.int_val == 0 do break
-					ev.scope_depth += 1
-					vlid_p1 := ct_node_lid_plus_one(f, node)
-					ilid_p1 := (vlid_p1 + 1) if vlid_p1 > 0 else u32(0)
-					ct_add_local_id(ev, val_name, ev.pool[tup.first_elem], vlid_p1, file_index, n.token)
-					if tt.field_count >= 3 {
-						ct_add_local_id(ev, idx_name, ev.pool[tup.first_elem + 1], ilid_p1, file_index, n.token)
+					if !in_body {
+						if !ct_step(ev, file_index, n.token) do break
+						if record >= 0 {
+							ev.records[record].phase = CT_PHASE_HEADER
+							ct_unit_begin(ev)
+						}
+						tup := ct_eval_expr(ev, file_index, n.b, TYPE_INVALID)
+						if ev.suspending do return
+						if ev.had_error do break
+						if tup.elem_count < tt.field_count do break
+						ok_val := ev.pool[tup.first_elem + tt.field_count - 1]
+						if ok_val.int_val == 0 do break
+						ev.scope_depth += 1
+						vlid_p1 := ct_node_lid_plus_one(f, node)
+						ilid_p1 := (vlid_p1 + 1) if vlid_p1 > 0 else u32(0)
+						ct_add_local_id(ev, val_name, ev.pool[tup.first_elem], vlid_p1, file_index, n.token)
+						if tt.field_count >= 3 {
+							ct_add_local_id(ev, idx_name, ev.pool[tup.first_elem + 1], ilid_p1, file_index, n.token)
+						}
+						if record >= 0 do ev.records[record].phase = CT_PHASE_BODY
 					}
+					in_body = false
 					ct_eval_stmt(ev, file_index, n.c, proc_type)
+					if ev.suspending do return
 					if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 					ct_pop_scope(ev)
 					if ev.flow == .Break {
@@ -7872,43 +8881,67 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 				}
 				if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 				ct_pop_scope(ev)
+				if record >= 0 do ev.record_count = u32(record)
 				return
 			}
 		}
 		iter := Ct_Value{}
-		if by_ref {
-			lp, _, _, lok := ct_resolve_lvalue_loc(ev, file_index, n.b)
-			if lok && !ev.had_error do iter = lp^
-			else {
-				ev.had_error = false
+		if phase == CT_PHASE_START {
+			if record >= 0 do ct_unit_begin(ev)
+			if by_ref {
+				lp, _, _, lok := ct_resolve_lvalue_loc(ev, file_index, n.b)
+				if lok && !ev.had_error do iter = lp^
+				else {
+					// A call that stops its statement for the loop of activations is no failure to retry.
+					if !ev.suspending do ev.had_error = false
+					iter = ct_eval_expr(ev, file_index, n.b, TYPE_INVALID)
+				}
+			} else {
 				iter = ct_eval_expr(ev, file_index, n.b, TYPE_INVALID)
 			}
-		} else {
-			iter = ct_eval_expr(ev, file_index, n.b, TYPE_INVALID)
-		}
-		if ev.had_error do return
-		if iter.kind == .Pointer && iter.type_id != TYPE_INVALID {
-			pt := p.types[type_unwrap_distinct(p, iter.type_id)]
-			if pt.kind == .Pointer && !pt.is_multi && p.types[type_unwrap_distinct(p, pt.element_type)].kind == .Array {
-				if iter.first_elem == 0 && iter.int_val >= 0 && iter.int_val < i64(ev.local_count) {
-					iter = ev.locals[iter.int_val].value
-				} else if iter.first_elem != 0 && iter.int_val >= 0 && iter.int_val < i64(ev.pool_count) {
-					iter = ev.pool[iter.int_val]
+			if ev.had_error do return
+			if iter.kind == .Pointer && iter.type_id != TYPE_INVALID {
+				pt := p.types[type_unwrap_distinct(p, iter.type_id)]
+				if pt.kind == .Pointer && !pt.is_multi && p.types[type_unwrap_distinct(p, pt.element_type)].kind == .Array {
+					if iter.first_elem == 0 && iter.int_val >= 0 && iter.int_val < i64(ev.local_count) {
+						iter = ct_local(ev, int(iter.int_val)).value
+					} else if iter.first_elem != 0 && iter.int_val >= 0 && iter.int_val < i64(ev.pool_count) {
+						iter = ev.pool[iter.int_val]
+					}
 				}
 			}
+			if record >= 0 {
+				ev.records[record].value = iter
+				ev.records[record].phase = CT_PHASE_HEADER
+			}
+		} else {
+			iter = ev.records[record].value
 		}
+		in_body := phase == CT_PHASE_BODY
 		if iter.type_id != TYPE_INVALID && p.types[type_unwrap_distinct(p, iter.type_id)].kind == .Bit_Set {
 			bt := p.types[type_unwrap_distinct(p, iter.type_id)]
 			mlo := u64(iter.int_val)
 			mhi := iter.int_hi if bt.size == 16 else u64(0)
 			max_bit := u32(128) if bt.size == 16 else u32(64)
-			for bit in u32(0) ..< max_bit {
-				is_set := ((mlo >> u64(bit)) & 1) != 0 if bit < 64 else ((mhi >> u64(bit - 64)) & 1) != 0
-				if !is_set do continue
-				if !ct_step(ev, file_index, n.token) do break
-				ev.scope_depth += 1
-				ct_add_local_id(ev, val_name, Ct_Value{kind = .Int, type_id = bt.element_type, int_val = bt.bit_set_low + i64(bit)}, ct_node_lid_plus_one(f, node), file_index, n.token)
+			bit := u32(resume_at)
+			for bit < max_bit {
+				if !in_body {
+					is_set := ((mlo >> u64(bit)) & 1) != 0 if bit < 64 else ((mhi >> u64(bit - 64)) & 1) != 0
+					if !is_set {
+						bit += 1
+						continue
+					}
+					if !ct_step(ev, file_index, n.token) do break
+					ev.scope_depth += 1
+					ct_add_local_id(ev, val_name, Ct_Value{kind = .Int, type_id = bt.element_type, int_val = bt.bit_set_low + i64(bit)}, ct_node_lid_plus_one(f, node), file_index, n.token)
+					if record >= 0 {
+						ev.records[record].phase = CT_PHASE_BODY
+						ev.records[record].index = i64(bit)
+					}
+				}
+				in_body = false
 				ct_eval_stmt(ev, file_index, n.c, proc_type)
+				if ev.suspending do return
 				if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 				ct_pop_scope(ev)
 				if ev.flow == .Break {
@@ -7919,35 +8952,47 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 					ev.flow = .Normal
 				}
 				if ev.flow != .Normal do break
+				bit += 1
 			}
 			if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 			ct_pop_scope(ev)
+			if record >= 0 do ev.record_count = u32(record)
 			return
 		}
 		if iter.kind == .String {
 			sb := transmute([]u8)iter.str_val
-			bi := 0
+			bi := int(resume_at)
+			w := int(ev.records[record].limit) if in_body else 1
 			for bi < len(sb) {
-				if !ct_step(ev, file_index, n.token) do break
-				b0 := u32(sb[bi])
-				cp := b0
-				w := 1
-				if b0 >= UTF8_4BYTE_PREFIX && bi + 3 < len(sb) {
-					cp = ((b0 & UTF8_4BYTE_LEAD_MASK) << 18) | ((u32(sb[bi + 1]) & UTF8_CONT_PAYLOAD_MASK) << 12) | ((u32(sb[bi + 2]) & UTF8_CONT_PAYLOAD_MASK) << 6) | (u32(sb[bi + 3]) & UTF8_CONT_PAYLOAD_MASK)
-					w = 4
-				} else if b0 >= UTF8_3BYTE_PREFIX && bi + 2 < len(sb) {
-					cp = ((b0 & UTF8_3BYTE_LEAD_MASK) << 12) | ((u32(sb[bi + 1]) & UTF8_CONT_PAYLOAD_MASK) << 6) | (u32(sb[bi + 2]) & UTF8_CONT_PAYLOAD_MASK)
-					w = 3
-				} else if b0 >= UTF8_2BYTE_PREFIX && bi + 1 < len(sb) {
-					cp = ((b0 & UTF8_2BYTE_LEAD_MASK) << 6) | (u32(sb[bi + 1]) & UTF8_CONT_PAYLOAD_MASK)
-					w = 2
+				if !in_body {
+					if !ct_step(ev, file_index, n.token) do break
+					b0 := u32(sb[bi])
+					cp := b0
+					w = 1
+					if b0 >= UTF8_4BYTE_PREFIX && bi + 3 < len(sb) {
+						cp = ((b0 & UTF8_4BYTE_LEAD_MASK) << 18) | ((u32(sb[bi + 1]) & UTF8_CONT_PAYLOAD_MASK) << 12) | ((u32(sb[bi + 2]) & UTF8_CONT_PAYLOAD_MASK) << 6) | (u32(sb[bi + 3]) & UTF8_CONT_PAYLOAD_MASK)
+						w = 4
+					} else if b0 >= UTF8_3BYTE_PREFIX && bi + 2 < len(sb) {
+						cp = ((b0 & UTF8_3BYTE_LEAD_MASK) << 12) | ((u32(sb[bi + 1]) & UTF8_CONT_PAYLOAD_MASK) << 6) | (u32(sb[bi + 2]) & UTF8_CONT_PAYLOAD_MASK)
+						w = 3
+					} else if b0 >= UTF8_2BYTE_PREFIX && bi + 1 < len(sb) {
+						cp = ((b0 & UTF8_2BYTE_LEAD_MASK) << 6) | (u32(sb[bi + 1]) & UTF8_CONT_PAYLOAD_MASK)
+						w = 2
+					}
+					ev.scope_depth += 1
+					vlid_p1 := ct_node_lid_plus_one(f, node)
+					ilid_p1 := (vlid_p1 + 1) if vlid_p1 > 0 else u32(0)
+					ct_add_local_id(ev, val_name, Ct_Value{kind = .Int, type_id = TYPE_RUNE, int_val = i64(cp)}, vlid_p1, file_index, n.token)
+					ct_add_local_id(ev, idx_name, Ct_Value{kind = .Int, type_id = TYPE_INT, int_val = i64(bi)}, ilid_p1, file_index, n.token)
+					if record >= 0 {
+						ev.records[record].phase = CT_PHASE_BODY
+						ev.records[record].index = i64(bi)
+						ev.records[record].limit = i64(w)
+					}
 				}
-				ev.scope_depth += 1
-				vlid_p1 := ct_node_lid_plus_one(f, node)
-				ilid_p1 := (vlid_p1 + 1) if vlid_p1 > 0 else u32(0)
-				ct_add_local_id(ev, val_name, Ct_Value{kind = .Int, type_id = TYPE_RUNE, int_val = i64(cp)}, vlid_p1, file_index, n.token)
-				ct_add_local_id(ev, idx_name, Ct_Value{kind = .Int, type_id = TYPE_INT, int_val = i64(bi)}, ilid_p1, file_index, n.token)
+				in_body = false
 				ct_eval_stmt(ev, file_index, n.c, proc_type)
+				if ev.suspending do return
 				if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 				ct_pop_scope(ev)
 				bi += w
@@ -7962,6 +9007,7 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 			}
 			if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 			ct_pop_scope(ev)
+			if record >= 0 do ev.record_count = u32(record)
 			return
 		}
 		total := u32(len(iter.str_val)) if iter.kind == .Bytes else iter.elem_count
@@ -7981,30 +9027,39 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 				idx_tid = it_t.index_enum
 			}
 		}
-		for step in 0 ..< total {
+		step := u32(resume_at)
+		for step < total {
 			i := (total - 1 - step) if is_rev else step
-			if !ct_step(ev, file_index, n.token) do break
-			ev.scope_depth += 1
-			vlid_p1 := ct_node_lid_plus_one(f, node)
-			ilid_p1 := (vlid_p1 + 1) if vlid_p1 > 0 else u32(0)
-			if iter.kind == .Bytes {
-				ct_add_local_id(ev, val_name, Ct_Value{kind = .Int, type_id = TYPE_U8, int_val = i64(str_bytes[i])}, vlid_p1, file_index, n.token)
-			} else if iter.kind == .Aggregate && iter.int_hi == CT_POOL_BYTES_SLICE_TAG {
-				elem_t := p.types[type_unwrap_distinct(p, iter.type_id)].element_type
-				ensure_type_layout(p, elem_t)
-				esz := p.types[elem_t].size
-				if esz < 1 do esz = 1
-				el := ct_pool_byte_read_value(ev, iter.int_val + i64(i * esz), elem_t, file_index, n.token)
-				ct_add_local_id(ev, val_name, el, vlid_p1, file_index, n.token)
-			} else if by_ref {
-				elem_slot := iter.first_elem + i
-				ct_add_local_id(ev, val_name, Ct_Value{kind = .Pointer, type_id = type_pointer(p, ev.pool[elem_slot].type_id, false), first_elem = 1, int_val = i64(elem_slot)}, vlid_p1, file_index, n.token)
-				if ev.local_count > 0 do ev.locals[ev.local_count - 1].is_ref = true
-			} else {
-				ct_add_local_id(ev, val_name, ev.pool[iter.first_elem + i], vlid_p1, file_index, n.token)
+			if !in_body {
+				if !ct_step(ev, file_index, n.token) do break
+				ev.scope_depth += 1
+				vlid_p1 := ct_node_lid_plus_one(f, node)
+				ilid_p1 := (vlid_p1 + 1) if vlid_p1 > 0 else u32(0)
+				if iter.kind == .Bytes {
+					ct_add_local_id(ev, val_name, Ct_Value{kind = .Int, type_id = TYPE_U8, int_val = i64(str_bytes[i])}, vlid_p1, file_index, n.token)
+				} else if iter.kind == .Aggregate && iter.int_hi == CT_POOL_BYTES_SLICE_TAG {
+					elem_t := p.types[type_unwrap_distinct(p, iter.type_id)].element_type
+					ensure_type_layout(p, elem_t)
+					esz := p.types[elem_t].size
+					if esz < 1 do esz = 1
+					el := ct_pool_byte_read_value(ev, iter.int_val + i64(i * esz), elem_t, file_index, n.token)
+					ct_add_local_id(ev, val_name, el, vlid_p1, file_index, n.token)
+				} else if by_ref {
+					elem_slot := iter.first_elem + i
+					ct_add_local_id(ev, val_name, Ct_Value{kind = .Pointer, type_id = type_pointer(p, ev.pool[elem_slot].type_id, false), first_elem = 1, int_val = i64(elem_slot)}, vlid_p1, file_index, n.token)
+					if ev.local_count > 0 do ct_local(ev, int(ev.local_count - 1)).is_ref = true
+				} else {
+					ct_add_local_id(ev, val_name, ev.pool[iter.first_elem + i], vlid_p1, file_index, n.token)
+				}
+				ct_add_local_id(ev, idx_name, Ct_Value{kind = .Int, type_id = idx_tid, int_val = arr_low + i64(i)}, ilid_p1, file_index, n.token)
+				if record >= 0 {
+					ev.records[record].phase = CT_PHASE_BODY
+					ev.records[record].index = i64(step)
+				}
 			}
-			ct_add_local_id(ev, idx_name, Ct_Value{kind = .Int, type_id = idx_tid, int_val = arr_low + i64(i)}, ilid_p1, file_index, n.token)
+			in_body = false
 			ct_eval_stmt(ev, file_index, n.c, proc_type)
+			if ev.suspending do return
 			if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 			ct_pop_scope(ev)
 			if ev.flow == .Break {
@@ -8015,9 +9070,11 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 				ev.flow = .Normal
 			}
 			if ev.flow != .Normal do break
+			step += 1
 		}
 		if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 		ct_pop_scope(ev)
+		if record >= 0 do ev.record_count = u32(record)
 		return
 	}
 	if n.kind == .Stmt_For_Zip {
@@ -8048,32 +9105,54 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 		return
 	}
 	if n.kind == .Stmt_Switch {
-		ev.scope_depth += 1
-		if n.c != parser.NO_NODE {
-			ct_eval_stmt(ev, file_index, n.c, proc_type)
-			if ev.had_error || ev.flow != .Normal {
-				if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
-				ct_pop_scope(ev)
-				return
+		// The phases of its record: the init statement, the subject, the match of a case, the body of the case `child`
+		// at its statement `index`; `value` holds the subject.
+		record, resumed := i32(-1), false
+		if #unlikely(ev.machine) do record, resumed = ct_record_enter(ev, node, file_index)
+		phase := CT_PHASE_START
+		if resumed {
+			phase = ev.records[record].phase
+		} else {
+			ev.scope_depth += 1
+		}
+		if phase == CT_PHASE_START {
+			if n.c != parser.NO_NODE {
+				ct_eval_stmt(ev, file_index, n.c, proc_type)
+				if ev.suspending do return
+				if ev.had_error || ev.flow != .Normal {
+					if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
+					ct_pop_scope(ev)
+					if record >= 0 do ev.record_count = u32(record)
+					return
+				}
 			}
+			phase = CT_PHASE_HEADER
+			if record >= 0 do ev.records[record].phase = phase
 		}
 		is_ts := (n.flags & parser.NODE_FLAG_TYPE_SWITCH) != 0
 		has_subj := n.a != parser.NO_NODE
 		subj_val := Ct_Value{}
-		if has_subj {
+		if phase != CT_PHASE_HEADER {
+			subj_val = ev.records[record].value
+		} else if has_subj {
+			if record >= 0 do ct_unit_begin(ev)
 			// Check if this switch needs the pattern matcher (handles structs, arrays, union patterns, guards, &r bindings).
 			lp, _, _, is_lval := ct_resolve_lvalue_loc(ev, file_index, n.a)
 			if is_lval && !ev.had_error {
 				subj_val = lp^
 			} else {
-				ev.had_error = false
+				// A call that stops its statement for the loop of activations is no failure to retry.
+				if !ev.suspending do ev.had_error = false
 				subj_val = ct_eval_expr(ev, file_index, n.a, TYPE_INVALID)
 			}
 			if ev.had_error {
+				if ev.suspending do return
 				ct_pop_scope(ev)
 				return
 			}
 			if ct_switch_needs_patterns(ev, file_index, node, subj_val) {
+				// A switch with patterns runs its calls in a nested loop: it keeps no record past its subject.
+				ev.no_suspend += 1
 				// Run pattern switch in `#run`.
 				default_c := parser.NO_NODE
 				matched_c := parser.NO_NODE
@@ -8142,81 +9221,107 @@ ct_eval_stmt :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_type: Ty
 				}
 				if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 				ct_pop_scope(ev)
+				ev.no_suspend -= 1
+				if record >= 0 do ev.record_count = u32(record)
 				return
 			}
 		}
+		if phase == CT_PHASE_HEADER {
+			phase = CT_PHASE_MATCH
+			if record >= 0 {
+				ev.records[record].value = subj_val
+				ev.records[record].phase = phase
+			}
+		}
 		if (n.flags & parser.NODE_FLAG_TYPE_SWITCH) != 0 {
-			subj := subj_val
-			if subj.kind == .Pointer {
-				if subj.first_elem == 0 && subj.int_val >= 0 && subj.int_val < i64(ev.local_count) {
-					subj = ev.locals[subj.int_val].value
-				} else if subj.first_elem != 0 && subj.int_val >= 0 && subj.int_val < i64(ev.pool_count) {
-					subj = ev.pool[subj.int_val]
+			chosen := parser.NO_NODE
+			s := parser.NO_NODE
+			if phase == CT_PHASE_BODY {
+				chosen = ev.records[record].child
+				s = u32(ev.records[record].index)
+			} else {
+				subj := subj_val
+				if subj.kind == .Pointer {
+					if subj.first_elem == 0 && subj.int_val >= 0 && subj.int_val < i64(ev.local_count) {
+						subj = ct_local(ev, int(subj.int_val)).value
+					} else if subj.first_elem != 0 && subj.int_val >= 0 && subj.int_val < i64(ev.pool_count) {
+						subj = ev.pool[subj.int_val]
+					}
 				}
-			}
-			active_tag := u32(subj.int_val) if (subj.kind == .Aggregate && subj.int_val > 0) else u32(0)
-			if subj.type_id != TYPE_INVALID && p.types[type_unwrap_distinct(p, subj.type_id)].tag_size == 0 && subj.kind != .Aggregate {
-				active_tag = 1 if (subj.kind == .Pointer || subj.int_val != 0) else 0
-			}
-			matched_case := parser.NO_NODE
-			default_case := parser.NO_NODE
-			c := n.b
-			for c != parser.NO_NODE && matched_case == parser.NO_NODE {
-				cn := f.ast.nodes[c]
-				if cn.a == parser.NO_NODE {
-					default_case = c
-					c = cn.next
-					continue
+				active_tag := u32(subj.int_val) if (subj.kind == .Aggregate && subj.int_val > 0) else u32(0)
+				if subj.type_id != TYPE_INVALID && p.types[type_unwrap_distinct(p, subj.type_id)].tag_size == 0 && subj.kind != .Aggregate {
+					active_tag = 1 if (subj.kind == .Pointer || subj.int_val != 0) else 0
 				}
-				m := cn.a
-				for m != parser.NO_NODE {
-					if f.ast.nodes[m].kind == .Expr_Nil {
-						if active_tag == 0 {
-							matched_case = c
-							break
-						}
-					} else {
-						ct := resolve_type_node(p, file_index, m)
-						if subj.type_id != TYPE_INVALID && p.types[subj.type_id].kind == .Union {
-							vidx, _, vok := union_find_variant(p, subj.type_id, ct)
-							if vok && vidx + 1 == active_tag {
+				matched_case := parser.NO_NODE
+				default_case := parser.NO_NODE
+				c := n.b
+				for c != parser.NO_NODE && matched_case == parser.NO_NODE {
+					cn := f.ast.nodes[c]
+					if cn.a == parser.NO_NODE {
+						default_case = c
+						c = cn.next
+						continue
+					}
+					m := cn.a
+					for m != parser.NO_NODE {
+						if f.ast.nodes[m].kind == .Expr_Nil {
+							if active_tag == 0 {
 								matched_case = c
 								break
 							}
+						} else {
+							ct := resolve_type_node(p, file_index, m)
+							if subj.type_id != TYPE_INVALID && p.types[subj.type_id].kind == .Union {
+								vidx, _, vok := union_find_variant(p, subj.type_id, ct)
+								if vok && vidx + 1 == active_tag {
+									matched_case = c
+									break
+								}
+							}
+						}
+						m = f.ast.nodes[m].next
+					}
+					c = cn.next
+				}
+				chosen = matched_case if matched_case != parser.NO_NODE else default_case
+				if chosen != parser.NO_NODE {
+					ev.scope_depth += 1
+					vname := node_tok_text(p, file_index, n.token)
+					if len(vname) > 0 && vname != "_" {
+						if matched_case != parser.NO_NODE && subj.kind == .Aggregate && active_tag > 0 {
+							ct_add_local(ev, vname, ct_clone_value(ev, ev.pool[subj.first_elem], file_index, n.token), file_index, n.token)
+						} else {
+							ct_add_local(ev, vname, subj, file_index, n.token)
 						}
 					}
-					m = f.ast.nodes[m].next
-				}
-				c = cn.next
-			}
-			chosen := matched_case if matched_case != parser.NO_NODE else default_case
-			if chosen != parser.NO_NODE {
-				ev.scope_depth += 1
-				vname := node_tok_text(p, file_index, n.token)
-				if len(vname) > 0 && vname != "_" {
-					if matched_case != parser.NO_NODE && subj.kind == .Aggregate && active_tag > 0 {
-						ct_add_local(ev, vname, ct_clone_value(ev, ev.pool[subj.first_elem], file_index, n.token), file_index, n.token)
-					} else {
-						ct_add_local(ev, vname, subj, file_index, n.token)
+					s = f.ast.nodes[chosen].b
+					if record >= 0 {
+						ev.records[record].phase = CT_PHASE_BODY
+						ev.records[record].child = chosen
 					}
 				}
-				s := f.ast.nodes[chosen].b
+			}
+			if chosen != parser.NO_NODE {
 				for s != parser.NO_NODE && !ev.had_error && ev.flow == .Normal {
+					if record >= 0 do ev.records[record].index = i64(s)
 					ct_eval_stmt(ev, file_index, s, proc_type)
 					s = f.ast.nodes[s].next
 				}
+				if ev.suspending do return
 				if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 				ct_pop_scope(ev)
 				if ev.flow == .Break do ev.flow = .Normal
 			}
 			if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 			ct_pop_scope(ev)
+			if record >= 0 do ev.record_count = u32(record)
 			return
 		}
-		subj := subj_val
-		ct_eval_switch_value(ev, file_index, node, proc_type, has_subj, subj)
+		ct_eval_switch_value(ev, file_index, node, proc_type, has_subj, subj_val, record, phase)
+		if ev.suspending do return
 		if !ev.had_error do ct_run_defers_down_to(ev, ev.scope_depth, true)
 		ct_pop_scope(ev)
+		if record >= 0 do ev.record_count = u32(record)
 		return
 	}
 	if n.kind == .Decl_Assert {
