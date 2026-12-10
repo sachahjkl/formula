@@ -218,8 +218,130 @@ eval_saturating_int :: proc(p: ^Program, tid: Type_Id, op: lexer.Token_Kind, lv:
 	return lo if neg else hi
 }
 
-// Returns the explicit (typed) Type_Id of a compile-time constant expression, or TYPE_INVALID if untyped.
+// The state of a level of an operator that `infer_const_explicit_type` holds on its stack while it reads an operand.
+Infer_State :: enum u8 {
+	Negation, // `!` waits for the type of its operand
+	Left,     // an arithmetic operator waits for its left operand; its right one follows when the left has no type
+	Then,     // a ternary with no constant condition waits for its first branch; the second follows when it has no type
+}
+
+Infer_Level :: struct {
+	node:  u32,
+	state: Infer_State,
+}
+
+// Returns the explicit (typed) Type_Id of a compile-time constant expression, or TYPE_INVALID if untyped: `!` gives the
+// boolean type of its operand, else an untyped boolean; a sign and a shift give the type of their (left) operand; another
+// arithmetic operator the type of its left operand, else of its right one; a comparison, `&&`, `||` and `in` an untyped
+// boolean; a ternary the type of the branch that its constant condition takes, else of its first branch, else of its
+// second. It reads the operands of an operator by recursion until `CHECK_RECURSION_DEPTH`, then with
+// `infer_const_chain_type`, whose stack has no native frame for each level (src/md/infrastructure/compiler_architecture.md,
+// "The job system").
 infer_const_explicit_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
+	if node == parser.NO_NODE do return TYPE_INVALID
+	f := &p.files[file_index]
+	n := &f.ast.nodes[node]
+	if n.kind != .Expr_Unary && n.kind != .Expr_Binary && n.kind != .Expr_Ternary do return infer_const_leaf_type(p, file_index, node)
+	if p.constant_depth >= CHECK_RECURSION_DEPTH do return infer_const_chain_type(p, file_index, node)
+	p.constant_depth += 1
+	defer p.constant_depth -= 1
+	if n.kind == .Expr_Unary {
+		operand_type := infer_const_explicit_type(p, file_index, n.a)
+		if f.ast.tokens[n.token].kind != .Bang do return operand_type
+		// `!` gives the type of its operand (src/md/features/language.md, "`!` takes a boolean").
+		if operand_type != TYPE_INVALID && type_is_boolean(p, operand_type) do return operand_type
+		return TYPE_UNTYPED_BOOL
+	}
+	if n.kind == .Expr_Binary {
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal || tk == .Logical_And || tk == .Logical_Or || tk == .Keyword_In || tk == .Keyword_Not_In {
+			return TYPE_UNTYPED_BOOL
+		}
+		left_type := infer_const_explicit_type(p, file_index, n.a)
+		if left_type != TYPE_INVALID || tk == .Shift_Left || tk == .Shift_Right do return left_type
+		return infer_const_explicit_type(p, file_index, n.b)
+	}
+	condition, condition_ok := const_condition_eval(p, file_index, .If, n.a)
+	if condition_ok do return infer_const_explicit_type(p, file_index, n.b if condition != 0 else n.c)
+	then_type := infer_const_explicit_type(p, file_index, n.b)
+	if then_type != TYPE_INVALID do return then_type
+	return infer_const_explicit_type(p, file_index, n.c)
+}
+
+// `infer_const_explicit_type` with the levels of the operators on an explicit stack.
+@(private = "file")
+infer_const_chain_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id #no_bounds_check {
+	inline_levels: [CONST_INT_LEVELS_INLINE]Infer_Level = ---
+	stack := Walk_Stack(Infer_Level){entries = inline_levels[:]}
+	f := &p.files[file_index]
+	current := node
+	result := TYPE_INVALID
+	for {
+		// Down the operators to the operand that gives a type.
+		for {
+			if current == parser.NO_NODE {
+				result = TYPE_INVALID
+				break
+			}
+			n := &f.ast.nodes[current]
+			if n.kind == .Expr_Unary {
+				if f.ast.tokens[n.token].kind == .Bang do walk_push(&stack, Infer_Level{node = current, state = .Negation})
+				current = n.a
+				continue
+			}
+			if n.kind == .Expr_Binary {
+				tk := f.ast.tokens[n.token].kind
+				if tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal || tk == .Logical_And || tk == .Logical_Or || tk == .Keyword_In || tk == .Keyword_Not_In {
+					result = TYPE_UNTYPED_BOOL
+					break
+				}
+				if tk != .Shift_Left && tk != .Shift_Right do walk_push(&stack, Infer_Level{node = current, state = .Left})
+				current = n.a
+				continue
+			}
+			if n.kind == .Expr_Ternary {
+				condition, condition_ok := const_condition_eval(p, file_index, .If, n.a)
+				if condition_ok {
+					current = n.b if condition != 0 else n.c
+				} else {
+					walk_push(&stack, Infer_Level{node = current, state = .Then})
+					current = n.b
+				}
+				continue
+			}
+			result = infer_const_leaf_type(p, file_index, current)
+			break
+		}
+		// Up to the level that needs another operand.
+		resume := false
+		for stack.count > 0 && !resume {
+			top := stack.entries[stack.count - 1]
+			stack.count -= 1
+			switch top.state {
+			case .Negation:
+				if result == TYPE_INVALID || !type_is_boolean(p, result) do result = TYPE_UNTYPED_BOOL
+			case .Left:
+				if result == TYPE_INVALID {
+					current = f.ast.nodes[top.node].b
+					resume = true
+				}
+			case .Then:
+				if result == TYPE_INVALID {
+					current = f.ast.nodes[top.node].c
+					resume = true
+				}
+			}
+		}
+		if !resume do break
+	}
+	walk_stack_release(&stack)
+	return result
+}
+
+// The explicit type of an operand that is no operator: a literal, a conversion, a directive, a compound literal, a call,
+// a name, a selector.
+@(private = "file")
+infer_const_leaf_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
 	if node == parser.NO_NODE do return TYPE_INVALID
 	f := &p.files[file_index]
 	n := f.ast.nodes[node]
@@ -335,32 +457,6 @@ infer_const_explicit_type :: proc(p: ^Program, file_index: File_Id, node: u32) -
 		}
 		return TYPE_INVALID
 	}
-	if n.kind == .Expr_Unary {
-		tk := f.ast.tokens[n.token].kind
-		if tk == .Bang do return TYPE_UNTYPED_BOOL
-		return infer_const_explicit_type(p, file_index, n.a)
-	}
-	if n.kind == .Expr_Binary {
-		btk := f.ast.tokens[n.token].kind
-		if btk == .Equal_Equal || btk == .Bang_Equal || btk == .Less || btk == .Less_Equal || btk == .Greater || btk == .Greater_Equal || btk == .Logical_And || btk == .Logical_Or || btk == .Keyword_In || btk == .Keyword_Not_In {
-			return TYPE_UNTYPED_BOOL
-		}
-		if btk == .Shift_Left || btk == .Shift_Right {
-			return infer_const_explicit_type(p, file_index, n.a)
-		}
-		lt := infer_const_explicit_type(p, file_index, n.a)
-		if lt != TYPE_INVALID do return lt
-		return infer_const_explicit_type(p, file_index, n.b)
-	}
-	if n.kind == .Expr_Ternary {
-		cv, cok := eval_const_int(p, file_index, n.a)
-		if cok {
-			return infer_const_explicit_type(p, file_index, n.b if cv != 0 else n.c)
-		}
-		lt := infer_const_explicit_type(p, file_index, n.b)
-		if lt != TYPE_INVALID do return lt
-		return infer_const_explicit_type(p, file_index, n.c)
-	}
 	return TYPE_INVALID
 }
 
@@ -444,7 +540,7 @@ eval_const_string_in :: proc(arena: ^memory.Arena, p: ^Program, file_index: File
 		return "", false
 	}
 	if n.kind == .Expr_Ternary {
-		cv, cok := eval_const_int(p, file_index, n.a)
+		cv, cok := const_condition_eval(p, file_index, .If, n.a)
 		if !cok do return "", false
 		if cv != 0 do return eval_const_string_in(arena, p, file_index, n.b)
 		return eval_const_string_in(arena, p, file_index, n.c)
@@ -866,8 +962,17 @@ eval_global_array_len :: proc(p: ^Program, sym: u32) -> (i64, bool) {
 	return 0, false
 }
 
-// Evaluates a compile-time constant integer or boolean expression.
-// A level of a chain of operators that `eval_const_int` holds on its stack, and the operand that it waits for.
+// A constant integer, whether the expression has one, and its type. The evaluation gives the type of each operand with
+// its value, from the bottom up, in the pass that computes the value, so each operator checks the type of its operands
+// at once, at any depth (src/md/features/language.md, "A condition takes a boolean"). The type is TYPE_INVALID for an
+// operand that is no constant (a local, the result of a call), which the checker of its body reads.
+Constant_Int :: struct {
+	value:   i64,
+	ok:      bool,
+	type_id: Type_Id,
+}
+
+// A level of a chain of operators that `eval_const_typed` holds on its stack, and the operand that it waits for.
 Const_Int_State :: enum u8 {
 	Operand,       // a unary operator waits for its operand
 	Right,         // a binary operator waits for its right operand, which it reads first
@@ -877,31 +982,31 @@ Const_Int_State :: enum u8 {
 }
 
 Const_Int_Level :: struct {
-	node:        u32,
-	state:       Const_Int_State,
-	right_ok:    bool,
-	right_value: i64,
+	node:  u32,
+	state: Const_Int_State,
+	right: Constant_Int,
 }
 
 CONST_INT_LEVELS_INLINE :: 8
 
-// The value of a chain of unary and binary operators. Its levels go on an explicit stack, so the depth of an expression
-// is bounded by memory (src/md/infrastructure/compiler_architecture.md, "The job system"). Each level reads its
-// operands in the order of the recursive form of this walk: a binary operator its right operand first, the short one in
-// a chain that the parser builds to the left, so a chain that is no constant fails at each level at once; `&&` and `||`
-// their left operand first. A comparison and an implicit enumeration member need both operands.
-eval_const_int_chain :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i64, ok: bool) #no_bounds_check {
+// The value and the type of a chain of unary and binary operators. Its levels go on an explicit stack, so the depth of
+// an expression is bounded by memory (src/md/infrastructure/compiler_architecture.md, "The job system"). Each level
+// reads its operands in the order of the recursive form of this walk: a binary operator its right operand first, the
+// short one in a chain that the parser builds to the left, so a chain that is no constant fails at each level at once;
+// `&&` and `||` their left operand first. A comparison and an implicit enumeration member need both operands.
+eval_const_int_chain :: proc(p: ^Program, file_index: File_Id, node: u32) -> Constant_Int #no_bounds_check {
 	inline_levels: [CONST_INT_LEVELS_INLINE]Const_Int_Level = ---
 	stack := Walk_Stack(Const_Int_Level){entries = inline_levels[:]}
 	f := &p.files[file_index]
 	current := node
+	result: Constant_Int
 	for {
 		if current == parser.NO_NODE {
-			value, ok = 0, false
-		} else if known_value, known := eval_const_int_symbol(p, file_index, current); known {
-			value, ok = known_value, true
+			result = {}
+		} else if known, found := eval_const_int_known(p, file_index, current); found {
+			result = known
 		} else {
-			n := f.ast.nodes[current]
+			n := &f.ast.nodes[current]
 			if n.kind == .Expr_Unary {
 				walk_push(&stack, Const_Int_Level{node = current, state = .Operand})
 				current = n.a
@@ -920,38 +1025,35 @@ eval_const_int_chain :: proc(p: ^Program, file_index: File_Id, node: u32) -> (va
 					continue
 				}
 			}
-			value, ok = eval_const_int(p, file_index, current)
+			result = eval_const_typed(p, file_index, current)
 		}
 		// Give the value to the levels that wait for it, until one of them needs another operand.
 		resume := false
 		for stack.count > 0 && !resume {
 			top := &stack.entries[stack.count - 1]
-			n := f.ast.nodes[top.node]
+			n := &f.ast.nodes[top.node]
 			switch top.state {
 			case .Operand:
 				stack.count -= 1
-				value, ok = eval_const_int_unary(p, file_index, top.node, value, ok)
+				result = eval_const_int_unary(p, file_index, top.node, result)
 			case .Right:
-				tk := f.ast.tokens[n.token].kind
-				comparison := tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal
-				if !ok && !comparison && !(f.ast.nodes[n.b].kind == .Expr_Selector && f.ast.nodes[n.b].a == parser.NO_NODE) {
+				if !const_right_continues(p, file_index, top.node, result) {
 					stack.count -= 1
-					value, ok = 0, false
+					result = Constant_Int{type_id = result.type_id}
 					continue
 				}
-				top.right_value = value
-				top.right_ok = ok
+				top.right = result
 				top.state = .Left
 				current = n.a
 				resume = true
 			case .Left:
 				stack.count -= 1
-				value, ok = eval_const_int_binary(p, file_index, top.node, value, ok, top.right_value, top.right_ok)
+				result = eval_const_int_binary(p, file_index, top.node, result, top.right)
 			case .Logical_Left:
-				tk := f.ast.tokens[n.token].kind
-				if !ok || (tk == .Logical_And && value == 0) || (tk == .Logical_Or && value != 0) {
+				decided, done := const_logical_left(p, file_index, top.node, result)
+				if done {
 					stack.count -= 1
-					if ok do value = 0 if tk == .Logical_And else 1
+					result = decided
 					continue
 				}
 				top.state = .Logical_Right
@@ -959,71 +1061,235 @@ eval_const_int_chain :: proc(p: ^Program, file_index: File_Id, node: u32) -> (va
 				resume = true
 			case .Logical_Right:
 				stack.count -= 1
-				if ok do value = 1 if value != 0 else 0
+				result = const_logical_right(p, file_index, top.node, result)
 			}
 		}
 		if !resume do break
 	}
 	walk_stack_release(&stack)
-	return
+	return result
 }
 
-// A constant integer and whether the expression has one.
-Constant_Int :: struct {
-	value: i64,
-	ok:    bool,
+// The part of `&&` and `||` after their left operand `left`, a condition. Done when the left operand decides the result,
+// which it gives.
+@(private = "file")
+const_logical_left :: proc(p: ^Program, file_index: File_Id, node: u32, left: Constant_Int) -> (result: Constant_Int, done: bool) {
+	f := &p.files[file_index]
+	n := &f.ast.nodes[node]
+	tk := f.ast.tokens[n.token].kind
+	if left.type_id != TYPE_INVALID && !const_operand_holds(p, file_index, .And if tk == .Logical_And else .Or, n.a, left.type_id) do return {}, true
+	if !left.ok do return Constant_Int{type_id = TYPE_UNTYPED_BOOL}, true
+	if tk == .Logical_And && left.value == 0 do return Constant_Int{value = 0, ok = true, type_id = TYPE_UNTYPED_BOOL}, true
+	if tk == .Logical_Or && left.value != 0 do return Constant_Int{value = 1, ok = true, type_id = TYPE_UNTYPED_BOOL}, true
+	return {}, false
+}
+
+// The part of `&&` and `||` after their right operand `right`, a condition.
+@(private = "file")
+const_logical_right :: proc(p: ^Program, file_index: File_Id, node: u32, right: Constant_Int) -> Constant_Int {
+	f := &p.files[file_index]
+	n := &f.ast.nodes[node]
+	if right.type_id != TYPE_INVALID && !const_operand_holds(p, file_index, .And if f.ast.tokens[n.token].kind == .Logical_And else .Or, n.b, right.type_id) do return {}
+	if !right.ok do return Constant_Int{type_id = TYPE_UNTYPED_BOOL}
+	return Constant_Int{value = 1 if right.value != 0 else 0, ok = true, type_id = TYPE_UNTYPED_BOOL}
+}
+
+// True when a binary operator other than `&&`, `||` and `in` reads its left operand after its right one, `right`: the
+// right operand has a value, or the operator is a comparison, or the right operand is an implicit enumeration member.
+@(private = "file")
+const_right_continues :: proc(p: ^Program, file_index: File_Id, node: u32, right: Constant_Int) -> bool {
+	if right.ok do return true
+	f := &p.files[file_index]
+	n := &f.ast.nodes[node]
+	tk := f.ast.tokens[n.token].kind
+	if tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal do return true
+	return f.ast.nodes[n.b].kind == .Expr_Selector && f.ast.nodes[n.b].a == parser.NO_NODE
 }
 
 // True if `eval_const_int` holds `node` as a level of a chain: a unary operator, or a binary one other than `in`.
 const_int_chain_level :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool #no_bounds_check {
 	if node == parser.NO_NODE do return false
 	f := &p.files[file_index]
-	n := f.ast.nodes[node]
+	n := &f.ast.nodes[node]
 	if n.kind == .Expr_Unary do return true
 	if n.kind != .Expr_Binary do return false
 	tk := f.ast.tokens[n.token].kind
 	return tk != .Keyword_In && tk != .Keyword_Not_In
 }
 
-// The value of `eval_const_int` for `node` from the value of its operand `a`, for a walk that needs the value of each
-// level of a chain and reads them from the bottom up, at a cost in proportion to the chain. Each level reads its other
-// operand as `eval_const_int` does.
-eval_const_int_level :: proc(p: ^Program, file_index: File_Id, node: u32, left_value: i64, left_ok: bool) -> (value: i64, ok: bool) {
-	if !const_int_chain_level(p, file_index, node) do return eval_const_int(p, file_index, node)
-	if known_value, known := eval_const_int_symbol(p, file_index, node); known do return known_value, true
+// The value and the type of `node` from those of its operand `left`, for a walk that needs each level of a chain and
+// reads them from the bottom up, at a cost in proportion to the chain. Each level reads its other operand as
+// `eval_const_typed` does.
+eval_const_int_level :: proc(p: ^Program, file_index: File_Id, node: u32, left: Constant_Int) -> Constant_Int {
+	if !const_int_chain_level(p, file_index, node) do return eval_const_typed(p, file_index, node)
+	if known, found := eval_const_int_known(p, file_index, node); found do return known
 	f := &p.files[file_index]
-	n := f.ast.nodes[node]
-	if n.kind == .Expr_Unary do return eval_const_int_unary(p, file_index, node, left_value, left_ok)
+	n := &f.ast.nodes[node]
+	if n.kind == .Expr_Unary do return eval_const_int_unary(p, file_index, node, left)
 	tk := f.ast.tokens[n.token].kind
 	if tk == .Logical_And || tk == .Logical_Or {
-		if !left_ok do return 0, false
-		if tk == .Logical_And && left_value == 0 do return 0, true
-		if tk == .Logical_Or && left_value != 0 do return 1, true
-		rv, rok := eval_const_int(p, file_index, n.b)
-		if !rok do return 0, false
-		return 1 if rv != 0 else 0, true
+		if decided, done := const_logical_left(p, file_index, node, left); done do return decided
+		return const_logical_right(p, file_index, node, eval_const_typed(p, file_index, n.b))
 	}
-	rv, rok := eval_const_int(p, file_index, n.b)
-	comparison := tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal
-	if !rok && !comparison && !(f.ast.nodes[n.b].kind == .Expr_Selector && f.ast.nodes[n.b].a == parser.NO_NODE) do return 0, false
-	return eval_const_int_binary(p, file_index, node, left_value, left_ok, rv, rok)
+	right := eval_const_typed(p, file_index, n.b)
+	if !const_right_continues(p, file_index, node, right) do return Constant_Int{type_id = right.type_id}
+	return eval_const_int_binary(p, file_index, node, left, right)
 }
-// The value that the checker gave `node`: a compile-time value or a type.
-eval_const_int_symbol :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i64, known: bool) #no_bounds_check {
+
+// The value and the type that the checker gave `node`: a compile-time value, or a type (a value of `typeid`).
+eval_const_int_known :: proc(p: ^Program, file_index: File_Id, node: u32) -> (known: Constant_Int, found: bool) #no_bounds_check {
 	f := &p.files[file_index]
-	if int(node) >= len(f.node_symbols) do return 0, false
+	if int(node) >= len(f.node_symbols) do return {}, false
 	nsym := f.node_symbols[node]
 	if node_sym_is_ct(nsym) {
 		cv := p.ct_values[nsym - CT_SYMBOL_BASE]
-		if cv.kind == .Int do return cv.int_val, true
+		if cv.kind == .Int do return Constant_Int{value = cv.int_val, ok = true, type_id = cv.type_id}, true
 	} else if node_sym_is_type(nsym) && f.ast.nodes[node].kind != .Expr_Call {
-		return i64(u32(node_sym_type_id(nsym))), true
+		return Constant_Int{value = i64(u32(node_sym_type_id(nsym))), ok = true, type_id = TYPE_TYPEID}, true
 	}
-	return 0, false
+	return {}, false
+}
+// True for the type of an untyped constant: an integer, a float, a boolean or a string.
+@(private = "file")
+type_is_untyped :: proc(p: ^Program, type_id: Type_Id) -> bool {
+	kind := p.types[type_id].kind
+	return kind == .Untyped_Int || kind == .Untyped_Float || kind == .Untyped_Bool || kind == .Untyped_String
 }
 
-// The value of a constant integer expression. A unary or binary operator other than `in` reads its operands by
-// recursion until `CHECK_RECURSION_DEPTH`, then with `eval_const_int_chain`, in the same order.
+// The value and the type of a constant integer expression. A unary or binary operator other than `in` reads its
+// operands by recursion until `CHECK_RECURSION_DEPTH`, then with `eval_const_int_chain`, in the same order. Each operator
+// checks the types of its operands as it gets them; a name, a literal and the other leaves give their own type. A leaf
+// searches for its type only when `want_type`: an operator that checks its operand asks for it, and so does an
+// arithmetic operator whose own type is asked for; a value alone and the operands of a comparison do not.
+eval_const_typed :: proc(p: ^Program, file_index: File_Id, node: u32, want_type: bool = true) -> Constant_Int {
+	if node == parser.NO_NODE do return {}
+	if known, found := eval_const_int_known(p, file_index, node); found do return known
+	f := &p.files[file_index]
+	n := &f.ast.nodes[node]
+	result: Constant_Int
+	#partial switch n.kind {
+	case .Expr_Unary:
+		if p.constant_depth >= CHECK_RECURSION_DEPTH do return eval_const_int_chain(p, file_index, node)
+		p.constant_depth += 1
+		operand := eval_const_typed(p, file_index, n.a, true)
+		p.constant_depth -= 1
+		result = eval_const_int_unary(p, file_index, node, operand)
+	case .Expr_Binary:
+		tk := f.ast.tokens[n.token].kind
+		if tk == .Keyword_In || tk == .Keyword_Not_In do break
+		if p.constant_depth >= CHECK_RECURSION_DEPTH do return eval_const_int_chain(p, file_index, node)
+		p.constant_depth += 1
+		if tk == .Logical_And || tk == .Logical_Or {
+			left := eval_const_typed(p, file_index, n.a, true)
+			decided, done := const_logical_left(p, file_index, node, left)
+			if done {
+				result = decided
+			} else {
+				result = const_logical_right(p, file_index, node, eval_const_typed(p, file_index, n.b, true))
+			}
+			p.constant_depth -= 1
+		} else {
+			comparison := tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal
+			operand_types := want_type && !comparison
+			right := eval_const_typed(p, file_index, n.b, operand_types)
+			if !right.ok && !comparison && !const_right_continues(p, file_index, node, right) {
+				result = Constant_Int{type_id = right.type_id}
+			} else {
+				left := eval_const_typed(p, file_index, n.a, operand_types)
+				value, ok := eval_const_int_binary_value(p, file_index, node, left.value, left.ok, right.value, right.ok)
+				result = Constant_Int{value = value, ok = ok}
+				if want_type do result.type_id = const_binary_type(p, tk, left.type_id, right.type_id)
+			}
+			p.constant_depth -= 1
+		}
+	case .Expr_Ternary:
+		// The condition takes a boolean (src/md/features/language.md, "A condition takes a boolean").
+		condition := eval_const_typed(p, file_index, n.a, true)
+		if !const_operand_holds(p, file_index, .If, n.a, condition.type_id) || !condition.ok do return {}
+		result = eval_const_typed(p, file_index, n.b if condition.value != 0 else n.c, want_type)
+	case .Expr_Ident:
+		result = eval_const_name(p, file_index, node)
+	case .Expr_Branch_Hint:
+		result = eval_const_typed(p, file_index, n.a, want_type)
+	case .Expr_Float:
+		result = Constant_Int{type_id = TYPE_UNTYPED_FLOAT}
+	case .Expr_String:
+		result = Constant_Int{type_id = TYPE_UNTYPED_STRING}
+	// A literal, the most common operand, is read here, with no call of the evaluator of leaves.
+	case .Expr_Int:
+		value, parsed := lexer.parse_integer_literal(node_tok_text(p, file_index, n.token))
+		result = Constant_Int{value = i64(value), ok = parsed, type_id = TYPE_UNTYPED_INT}
+	case .Expr_Bool:
+		result = Constant_Int{value = 1 if f.ast.tokens[n.token].kind == .Keyword_True else 0, ok = true, type_id = TYPE_UNTYPED_BOOL}
+	case:
+		value, ok := eval_const_int(p, file_index, node)
+		result = Constant_Int{value = value, ok = ok}
+		if !want_type do break
+		#partial switch n.kind {
+		case .Expr_Char:
+			result.type_id = TYPE_UNTYPED_INT
+		case .Expr_Cast, .Expr_Transmute:
+			// A conversion has its type whether or not it has a value: `!f64(2)` is a float.
+			result.type_id = resolve_type_node(p, file_index, n.a)
+		case:
+			if ok do result.type_id = infer_const_explicit_type(p, file_index, node)
+		}
+	}
+	if n.kind == .Expr_Binary && (f.ast.tokens[n.token].kind == .Keyword_In || f.ast.tokens[n.token].kind == .Keyword_Not_In) {
+		value, ok := eval_const_int(p, file_index, node)
+		result = Constant_Int{value = value, ok = ok, type_id = TYPE_UNTYPED_BOOL}
+	}
+	return result
+}
+
+// True when `node` is a name of a local of a body, or of a field that `using` gives: it has no constant value and no
+// constant type, as `eval_const_name` reads it.
+const_node_is_local :: proc(f: ^Source_File, node: u32) -> bool #no_bounds_check {
+	if node == parser.NO_NODE || f.ast.nodes[node].kind != .Expr_Ident || int(node) >= len(f.node_symbols) do return false
+	symbol := f.node_symbols[node]
+	return symbol >= LOCAL_SYMBOL_BASE || node_sym_is_using_field(symbol)
+}
+
+// The value and the type of a name in a constant expression, in this order: a local of a body has none, then the value
+// of a polymorphic parameter, a type parameter, a constant of the interpreter, a member of the enumeration that the
+// checker reads (its backing type), a constant of the module, and a type.
+eval_const_name :: proc(p: ^Program, file_index: File_Id, node: u32) -> Constant_Int {
+	f := &p.files[file_index]
+	n := &f.ast.nodes[node]
+	if n.kind == .Expr_Ident && int(node) < len(f.node_symbols) {
+		ns := f.node_symbols[node]
+		if ns >= LOCAL_SYMBOL_BASE || node_sym_is_using_field(ns) do return {}
+		if ns > 0 && ns < CT_SYMBOL_BASE && p.symbols[ns].kind == .Global do return {}
+	}
+	name := node_tok_text(p, file_index, n.token)
+	bound_type, bound_value, bound := lookup_poly_val_binding(p, name)
+	if bound do return Constant_Int{value = bound_value, ok = true, type_id = bound_type}
+	if type_bound, type_found := lookup_poly_binding(p, name); type_found do return Constant_Int{value = i64(type_bound), ok = true, type_id = TYPE_TYPEID}
+	for index := int(p.local_const_count) - 1; index >= 0; index -= 1 {
+		if p.local_const_names[index] == name {
+			return Constant_Int{value = p.local_const_vals[index], ok = true, type_id = p.ct_values[p.local_const_ct_ids[index]].type_id}
+		}
+	}
+	if p.current_enum_type != TYPE_INVALID {
+		// In the declaration of an enumeration, a member reads as an integer of its backing type.
+		member, found := lookup_enum_member(p, p.current_enum_type, name)
+		if found do return Constant_Int{value = member, ok = true, type_id = p.types[type_unwrap_distinct(p, p.current_enum_type)].element_type}
+	}
+	sym := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
+	if sym != 0 && p.symbols[sym].kind == .Const {
+		value, ok := eval_const_symbol(p, sym)
+		return Constant_Int{value = value, ok = ok, type_id = p.symbols[sym].type_id}
+	}
+	if sym != 0 && p.symbols[sym].kind == .Type && !p.symbols[sym].is_polymorphic {
+		return Constant_Int{value = i64(resolve_type_symbol(p, sym)), ok = true, type_id = TYPE_TYPEID}
+	}
+	if primitive := primitive_type_lookup(name); primitive != TYPE_INVALID do return Constant_Int{value = i64(primitive), ok = true, type_id = TYPE_TYPEID}
+	if prelude := prelude_type_lookup(p, name); prelude != TYPE_INVALID do return Constant_Int{value = i64(prelude), ok = true, type_id = TYPE_TYPEID}
+	return {}
+}
+
+// The value of a constant integer expression. A leaf, which most calls read, is evaluated here at once; an operator goes
+// to `eval_const_typed`, which checks the types of its operands.
 eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i64, ok: bool) {
 	if node == parser.NO_NODE do return 0, false
 	f := &p.files[file_index]
@@ -1036,41 +1302,31 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 			return i64(u32(node_sym_type_id(nsym))), true
 		}
 	}
-	n := f.ast.nodes[node]
+	n := &f.ast.nodes[node]
+	// An operator goes to `eval_const_typed`, except `in` and `not_in`, which are read below as leaves: `eval_const_typed`
+	// sends them back here. An operator over a local, most of those that a body evaluates, has no value: a unary one on
+	// its operand, a binary one other than a comparison on its right operand, as `eval_const_typed` reads them.
 	if n.kind == .Expr_Unary {
-		if p.constant_depth >= CHECK_RECURSION_DEPTH do return eval_const_int_chain(p, file_index, node)
-		p.constant_depth += 1
-		operand, operand_ok := eval_const_int(p, file_index, n.a)
-		p.constant_depth -= 1
-		return eval_const_int_unary(p, file_index, node, operand, operand_ok)
+		if const_node_is_local(f, n.a) do return 0, false
+		result := eval_const_typed(p, file_index, node, false)
+		return result.value, result.ok
 	}
 	if n.kind == .Expr_Binary {
 		tk := f.ast.tokens[n.token].kind
 		if tk != .Keyword_In && tk != .Keyword_Not_In {
-			if p.constant_depth >= CHECK_RECURSION_DEPTH do return eval_const_int_chain(p, file_index, node)
-			p.constant_depth += 1
-			if tk == .Logical_And || tk == .Logical_Or {
-				lv, lok := eval_const_int(p, file_index, n.a)
-				if !lok || (tk == .Logical_And && lv == 0) || (tk == .Logical_Or && lv != 0) {
-					p.constant_depth -= 1
-					if lok do lv = 0 if tk == .Logical_And else 1
-					return lv, lok
-				}
-				rv, rok := eval_const_int(p, file_index, n.b)
-				p.constant_depth -= 1
-				if rok do rv = 1 if rv != 0 else 0
-				return rv, rok
-			}
-			rv, rok := eval_const_int(p, file_index, n.b)
-			comparison := tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal
-			if !rok && !comparison && !(f.ast.nodes[n.b].kind == .Expr_Selector && f.ast.nodes[n.b].a == parser.NO_NODE) {
-				p.constant_depth -= 1
-				return 0, false
-			}
-			lv, lok := eval_const_int(p, file_index, n.a)
-			p.constant_depth -= 1
-			return eval_const_int_binary(p, file_index, node, lv, lok, rv, rok)
+			if const_node_is_local(f, n.b) && tk != .Equal_Equal && tk != .Bang_Equal && tk != .Less && tk != .Less_Equal && tk != .Greater && tk != .Greater_Equal && tk != .Logical_And && tk != .Logical_Or do return 0, false
+			result := eval_const_typed(p, file_index, node, false)
+			return result.value, result.ok
 		}
+	}
+	if n.kind == .Expr_Ternary || n.kind == .Expr_Branch_Hint {
+		result := eval_const_typed(p, file_index, node, false)
+		return result.value, result.ok
+	}
+	if n.kind == .Expr_Ident {
+		if const_node_is_local(f, node) do return 0, false
+		name := eval_const_name(p, file_index, node)
+		return name.value, name.ok
 	}
 	if n.kind == .Type_Pointer || n.kind == .Type_Rel_Pointer || n.kind == .Type_Slice || n.kind == .Type_Rel_Slice || n.kind == .Type_Array || n.kind == .Type_Simd || n.kind == .Type_Bit_Set || n.kind == .Type_Bit_Field || n.kind == .Type_Proc || n.kind == .Type_Struct || n.kind == .Type_Union || n.kind == .Type_Of {
 		tid := resolve_type_node(p, file_index, node)
@@ -1123,12 +1379,6 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 		if p.ct_values[cid].kind == .Int do return p.ct_values[cid].int_val, true
 		return 0, false
 	}
-	if n.kind == .Expr_Ternary {
-		cv, cok := eval_const_int(p, file_index, n.a)
-		if !cok do return 0, false
-		if cv != 0 do return eval_const_int(p, file_index, n.b)
-		return eval_const_int(p, file_index, n.c)
-	}
 	if n.kind == .Expr_Int {
 		v, parsed := lexer.parse_integer_literal(node_tok_text(p, file_index, n.token))
 		return i64(v), parsed
@@ -1141,43 +1391,9 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 		if f.ast.tokens[n.token].kind == .Keyword_True do return 1, true
 		return 0, true
 	}
-	if n.kind == .Expr_Branch_Hint {
-		return eval_const_int(p, file_index, n.a)
-	}
-	if n.kind == .Expr_Ident || (n.kind == .Type_Named && n.a == 0 && n.b == parser.NO_NODE) {
-		if n.kind == .Expr_Ident && int(node) < len(f.node_symbols) {
-			ns := f.node_symbols[node]
-			if ns >= LOCAL_SYMBOL_BASE || node_sym_is_using_field(ns) {
-				return 0, false
-			}
-			if ns > 0 && ns < CT_SYMBOL_BASE && p.symbols[ns].kind == .Global {
-				return 0, false
-			}
-		}
-		name := node_tok_text(p, file_index, n.token)
-		_, pval, pv_ok := lookup_poly_val_binding(p, name)
-		if pv_ok do return pval, true
-		pbt, pb_ok := lookup_poly_binding(p, name)
-		if pb_ok do return i64(pbt), true
-		for lci := int(p.local_const_count) - 1; lci >= 0; lci -= 1 {
-			if p.local_const_names[lci] == name do return p.local_const_vals[lci], true
-		}
-		if p.current_enum_type != TYPE_INVALID {
-			ev, efound := lookup_enum_member(p, p.current_enum_type, name)
-			if efound do return ev, true
-		}
-		sym := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
-		if sym != 0 && p.symbols[sym].kind == .Const {
-			return eval_const_symbol(p, sym)
-		}
-		if sym != 0 && p.symbols[sym].kind == .Type && !p.symbols[sym].is_polymorphic {
-			return i64(resolve_type_symbol(p, sym)), true
-		}
-		prim := primitive_type_lookup(name)
-		if prim != TYPE_INVALID do return i64(prim), true
-		pre := prelude_type_lookup(p, name)
-		if pre != TYPE_INVALID do return i64(pre), true
-		return 0, false
+	if n.kind == .Type_Named && n.a == 0 && n.b == parser.NO_NODE {
+		name := eval_const_name(p, file_index, node)
+		return name.value, name.ok
 	}
 	if n.kind == .Type_Named && n.a != 0 && n.b == parser.NO_NODE {
 		base_name := node_tok_text(p, file_index, n.a - 1)
@@ -1634,45 +1850,73 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 	return 0, false
 }
 
-// A unary operator on the value of its operand.
-eval_const_int_unary :: proc(p: ^Program, file_index: File_Id, node: u32, operand_value: i64, operand_ok: bool) -> (value: i64, ok: bool) {
+// A unary operator on the value and the type of its operand. `!` takes a boolean, `-` and `+` a number, `~` an integer,
+// a boolean or a set (src/md/features/language.md, "`!` takes a boolean" and "`-` and `+` take a number"). Each constant
+// expression, which no body checks, reaches this place: a declaration, `#assert`, `#if`, the length of an array, an
+// enumeration value.
+eval_const_int_unary :: proc(p: ^Program, file_index: File_Id, node: u32, operand: Constant_Int) -> Constant_Int {
 	f := &p.files[file_index]
-	n := f.ast.nodes[node]
+	n := &f.ast.nodes[node]
 	tk := f.ast.tokens[n.token].kind
-	if tk == .Bang {
-		// `!` takes a boolean (src/md/features/language.md, "`!` takes a boolean"). Each constant expression, which no
-		// body checks, reaches this place: a declaration, `#assert`, `#if`, the length of an array, an enumeration
-		// value. An operand with no integer value is checked only when it is a float or a string: an operand of another
-		// type with no value is no constant, and the check of its body reports it.
-		operand_type := const_operand_type(p, file_index, n.a)
-		if operand_type != TYPE_INVALID && !type_is_boolean(p, operand_type) && (operand_ok || type_is_float(p, operand_type) || type_is_string(p, operand_type)) {
-			not_operand_report(p, file_index, n.a, operand_type)
-			return 0, false
+	type_id := operand.type_id
+	// An operand with no known type is no constant, and needs no check here. The common types come first: `bool` under
+	// `!`, `int` and an untyped integer under a sign, which need no read of the table of types.
+	common := (type_id == TYPE_BOOL || type_id == TYPE_UNTYPED_BOOL) if tk == .Bang else (type_id == TYPE_INT || type_id == TYPE_UNTYPED_INT)
+	if type_id != TYPE_INVALID && !common {
+		#partial switch tk {
+		case .Bang:
+			if !const_operand_holds(p, file_index, .Not, n.a, type_id) do return {}
+		case .Minus:
+			if !const_operand_holds(p, file_index, .Minus, n.a, type_id) do return {}
+		case .Plus:
+			if !const_operand_holds(p, file_index, .Plus, n.a, type_id) do return {}
+		case .Tilde:
+			if !const_operand_holds(p, file_index, .Complement, n.a, type_id) do return {}
 		}
 	}
-	if !operand_ok do return 0, false
-	v := operand_value
-	if tk == .Minus do return -v, true
-	if tk == .Plus do return v, true
-	if tk == .Tilde {
-		op_t := infer_const_explicit_type(p, file_index, n.a)
-		if op_t != TYPE_INVALID && p.types[type_unwrap_distinct(p, op_t)].kind == .Bit_Set {
-			mlo, _ := bit_set_valid_mask(p, op_t)
-			return i64(u64(~v) & mlo), true
+	// `!` gives the type of its operand, a boolean.
+	if tk == .Bang && (type_id == TYPE_INVALID || !type_is_boolean(p, type_id)) do type_id = TYPE_UNTYPED_BOOL
+	if !operand.ok do return Constant_Int{type_id = type_id}
+	v := operand.value
+	#partial switch tk {
+	case .Minus:
+		return Constant_Int{value = -v, ok = true, type_id = type_id}
+	case .Plus:
+		return operand
+	case .Tilde:
+		// `~` on a boolean is its negation (src/md/features/language.md, "`~` on a boolean is its negation").
+		if type_id != TYPE_INVALID && type_is_boolean(p, type_id) do return Constant_Int{value = 1 if v == 0 else 0, ok = true, type_id = type_id}
+		if type_id != TYPE_INVALID && p.types[type_unwrap_distinct(p, type_id)].kind == .Bit_Set {
+			mlo, _ := bit_set_valid_mask(p, type_id)
+			return Constant_Int{value = i64(u64(~v) & mlo), ok = true, type_id = type_id}
 		}
-		return ~v, true
+		return Constant_Int{value = ~v, ok = true, type_id = type_id}
+	case .Bang:
+		return Constant_Int{value = 1 if v == 0 else 0, ok = true, type_id = type_id}
 	}
-	if tk == .Bang {
-		if v == 0 do return 1, true
-		return 0, true
-	}
-	return 0, false
+	return {}
 }
 
-// A binary operator other than `&&`, `||`, `in` and `not_in`, on the values of its operands.
-eval_const_int_binary :: proc(p: ^Program, file_index: File_Id, node: u32, left_value: i64, left_ok: bool, right_value: i64, right_ok: bool) -> (value: i64, ok: bool) {
+// A binary operator other than `&&`, `||`, `in` and `not_in`, on the values and the types of its operands. A
+// comparison is an untyped boolean; another operator has the type of its typed operand, else of its left one.
+eval_const_int_binary :: proc(p: ^Program, file_index: File_Id, node: u32, left: Constant_Int, right: Constant_Int) -> Constant_Int {
+	value, ok := eval_const_int_binary_value(p, file_index, node, left.value, left.ok, right.value, right.ok)
+	tk := p.files[file_index].ast.tokens[p.files[file_index].ast.nodes[node].token].kind
+	return Constant_Int{value = value, ok = ok, type_id = const_binary_type(p, tk, left.type_id, right.type_id)}
+}
+
+// The type of a binary operator other than `&&`, `||` and `in` on operands of the types `left` and `right`.
+@(private = "file")
+const_binary_type :: proc(p: ^Program, operator: lexer.Token_Kind, left: Type_Id, right: Type_Id) -> Type_Id {
+	if operator == .Equal_Equal || operator == .Bang_Equal || operator == .Less || operator == .Less_Equal || operator == .Greater || operator == .Greater_Equal do return TYPE_UNTYPED_BOOL
+	if (left == TYPE_INVALID || type_is_untyped(p, left)) && right != TYPE_INVALID && !type_is_untyped(p, right) && operator != .Shift_Left && operator != .Shift_Right do return right
+	return left
+}
+// The value of a binary operator other than `&&`, `||`, `in` and `not_in`, from the values of its operands.
+@(private = "file")
+eval_const_int_binary_value :: proc(p: ^Program, file_index: File_Id, node: u32, left_value: i64, left_ok: bool, right_value: i64, right_ok: bool) -> (value: i64, ok: bool) {
 	f := &p.files[file_index]
-	n := f.ast.nodes[node]
+	n := &f.ast.nodes[node]
 	tk := f.ast.tokens[n.token].kind
 	comparison := tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal
 	lv, lok := left_value, left_ok
@@ -2364,70 +2608,65 @@ is_untyped_const_numeric_expr :: proc(p: ^Program, file_index: File_Id, node: u3
 }
 
 // Validates that every imported module selector inside a module-level constant expression resolves to an existing symbol.
-check_const_module_selectors :: proc(p: ^Program, fi: File_Id, node: u32) {
-	if node == parser.NO_NODE do return
+// The nodes to visit go on an explicit stack, in the order of a walk by recursion, so an expression of any depth needs
+// no native frame for each level (src/md/infrastructure/compiler_architecture.md, "The job system").
+check_const_module_selectors :: proc(p: ^Program, fi: File_Id, node: u32) #no_bounds_check {
+	inline_nodes: [CONST_INT_LEVELS_INLINE]u32 = ---
+	stack := Walk_Stack(u32){entries = inline_nodes[:]}
+	walk_push(&stack, node)
 	f := &p.files[fi]
-	n := f.ast.nodes[node]
-	if n.kind == .Expr_Run || n.kind == .Expr_Code || n.kind == .Expr_Proc_Lit do return
-	if n.kind == .Expr_Selector && n.a != parser.NO_NODE {
-		base_ast := f.ast.nodes[n.a]
-		if base_ast.kind == .Expr_Ident {
-			tmod, is_imp := lookup_import(p, fi, node_tok_text(p, fi, base_ast.token))
-			if is_imp {
-				member := node_tok_text(p, fi, n.token)
-				if p.modules[tmod].is_intrinsics {
-					if intrinsic_lookup(member) == 0 {
-						program_error(p, fi, n.token, "unknown intrinsic in base:intrinsics")
+	for stack.count > 0 {
+		stack.count -= 1
+		current := stack.entries[stack.count]
+		if current == parser.NO_NODE do continue
+		n := &f.ast.nodes[current]
+		if n.kind == .Expr_Run || n.kind == .Expr_Code || n.kind == .Expr_Proc_Lit do continue
+		if n.kind == .Expr_Selector && n.a != parser.NO_NODE {
+			base_ast := &f.ast.nodes[n.a]
+			if base_ast.kind == .Expr_Ident {
+				tmod, is_imp := lookup_import(p, fi, node_tok_text(p, fi, base_ast.token))
+				if is_imp {
+					member := node_tok_text(p, fi, n.token)
+					if p.modules[tmod].is_intrinsics {
+						if intrinsic_lookup(member) == 0 {
+							program_error(p, fi, n.token, "unknown intrinsic in base:intrinsics")
+						}
+					} else if lookup_module_symbol(p, tmod, member) == 0 {
+						program_error(p, fi, n.token, "unknown symbol in imported module")
 					}
-				} else if lookup_module_symbol(p, tmod, member) == 0 {
-					program_error(p, fi, n.token, "unknown symbol in imported module")
+					continue
 				}
-				return
+				// A module that this file does not import: the constant evaluator finds no value and the uses would read 0.
+				base_name := node_tok_text(p, fi, base_ast.token)
+				if lookup_module_symbol_in_file(p, f.module_index, fi, base_name) == 0 && primitive_type_lookup(base_name) == TYPE_INVALID && prelude_type_lookup(p, base_name) == TYPE_INVALID {
+					program_error(p, fi, base_ast.token, "undeclared identifier")
+					continue
+				}
 			}
-			// A module that this file does not import: the constant evaluator finds no value and the uses would read 0.
-			base_name := node_tok_text(p, fi, base_ast.token)
-			if lookup_module_symbol_in_file(p, f.module_index, fi, base_name) == 0 && primitive_type_lookup(base_name) == TYPE_INVALID && prelude_type_lookup(p, base_name) == TYPE_INVALID {
-				program_error(p, fi, base_ast.token, "undeclared identifier")
-				return
+			walk_push(&stack, n.a)
+			continue
+		}
+		// The children go on the stack last first, so the walk visits them first first.
+		if n.kind == .Expr_Binary || n.kind == .Expr_Index || n.kind == .Expr_Cast || n.kind == .Expr_Transmute {
+			walk_push(&stack, n.b)
+			if n.kind == .Expr_Binary || n.kind == .Expr_Index do walk_push(&stack, n.a)
+		} else if n.kind == .Expr_Unary || n.kind == .Field_Init {
+			walk_push(&stack, n.a)
+		} else if n.kind == .Expr_Ternary {
+			walk_push(&stack, n.c)
+			walk_push(&stack, n.b)
+			walk_push(&stack, n.a)
+		} else if n.kind == .Expr_Call || n.kind == .Expr_Compound {
+			first := stack.count
+			for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next do walk_push(&stack, cur)
+			for low, high := first, stack.count - 1; low < high; low, high = low + 1, high - 1 {
+				stack.entries[low], stack.entries[high] = stack.entries[high], stack.entries[low]
 			}
+			if n.kind == .Expr_Call do walk_push(&stack, n.a)
 		}
-		check_const_module_selectors(p, fi, n.a)
-		return
 	}
-	if n.kind == .Expr_Binary || n.kind == .Expr_Index || n.kind == .Expr_Cast || n.kind == .Expr_Transmute {
-		if n.kind == .Expr_Binary || n.kind == .Expr_Index do check_const_module_selectors(p, fi, n.a)
-		check_const_module_selectors(p, fi, n.b)
-		return
-	}
-	if n.kind == .Expr_Unary || n.kind == .Field_Init {
-		check_const_module_selectors(p, fi, n.a)
-		return
-	}
-	if n.kind == .Expr_Ternary {
-		check_const_module_selectors(p, fi, n.a)
-		check_const_module_selectors(p, fi, n.b)
-		check_const_module_selectors(p, fi, n.c)
-		return
-	}
-	if n.kind == .Expr_Call {
-		check_const_module_selectors(p, fi, n.a)
-		cur := n.b
-		for cur != parser.NO_NODE {
-			check_const_module_selectors(p, fi, cur)
-			cur = f.ast.nodes[cur].next
-		}
-		return
-	}
-	if n.kind == .Expr_Compound {
-		cur := n.b
-		for cur != parser.NO_NODE {
-			check_const_module_selectors(p, fi, cur)
-			cur = f.ast.nodes[cur].next
-		}
-		return
-	}
+	walk_stack_release(&stack)
 }
-
 eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: f64, ok: bool) {
 	if node == parser.NO_NODE do return f64(0), false
 	f := &p.files[file_index]
@@ -3047,69 +3286,77 @@ eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
 	return val, true
 }
 
-// The type of the operand `node` of `!` in a constant expression: the type of a name, its explicit type, else the type
-// of a literal. An arithmetic operator or a sign has the type of its left operand. TYPE_INVALID when it is not known, and
-// then the check of `!` lets it pass.
-@(private = "file")
-const_operand_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
-	f := &p.files[file_index]
-	current := node
-	for current != parser.NO_NODE {
-		n := f.ast.nodes[current]
-		if n.kind == .Expr_Ident do return const_name_type(p, file_index, current)
-		explicit := infer_const_explicit_type(p, file_index, current)
-		if explicit != TYPE_INVALID do return explicit
-		#partial switch n.kind {
-		case .Expr_Int:
-			return TYPE_UNTYPED_INT
-		case .Expr_Float:
-			return TYPE_UNTYPED_FLOAT
-		case .Expr_String:
-			return TYPE_UNTYPED_STRING
-		case .Expr_Unary, .Expr_Binary:
-			current = n.a
-		case:
-			return TYPE_INVALID
-		}
-	}
-	return TYPE_INVALID
+// The operator whose operand a constant expression checks, which its message names.
+Operand_Check :: enum u8 {
+	Not,
+	Minus,
+	Plus,
+	Complement,
+	And,
+	Or,
+	If,
+	Static_If,
+	Static_Assert,
 }
 
-// The type of the name `node` in a constant expression, found in the order of `eval_const_int`: a local of a body has
-// none, a constant of a body has the type of its value, then the value of a polymorphic parameter, a constant of the
-// interpreter (no type), a member of the enumeration that the checker reads, and a constant of the module.
-// TYPE_INVALID when it is not known.
+// The text of the operator of `check` in a message.
 @(private = "file")
-const_name_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
-	f := &p.files[file_index]
-	if int(node) < len(f.node_symbols) {
-		symbol := f.node_symbols[node]
-		if symbol >= LOCAL_SYMBOL_BASE || node_sym_is_using_field(symbol) do return TYPE_INVALID
-		if node_sym_is_ct(symbol) do return p.ct_values[symbol - CT_SYMBOL_BASE].type_id
+operand_check_text :: proc(check: Operand_Check) -> string {
+	switch check {
+	case .Not:           return "!"
+	case .Minus:         return "-"
+	case .Plus:          return "+"
+	case .Complement:    return "~"
+	case .And:           return "&&"
+	case .Or:            return "||"
+	case .If:            return "if"
+	case .Static_If:     return "#if"
+	case .Static_Assert: return "#assert"
 	}
-	name := node_tok_text(p, file_index, f.ast.nodes[node].token)
-	bound_type, _, bound := lookup_poly_val_binding(p, name)
-	if bound do return bound_type
-	for index := int(p.local_const_count) - 1; index >= 0; index -= 1 {
-		if p.local_const_names[index] == name do return TYPE_INVALID
-	}
-	if p.current_enum_type != TYPE_INVALID {
-		if _, found := lookup_enum_member(p, p.current_enum_type, name); found do return p.current_enum_type
-	}
-	symbol := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
-	if symbol != 0 && p.symbols[symbol].kind == .Const do return p.symbols[symbol].type_id
-	return TYPE_INVALID
+	return ""
 }
 
+// The value of the constant condition `node` of `check`: the condition of `#if` and of `#assert`. A condition takes a
+// boolean (src/md/features/language.md, "A condition takes a boolean").
+const_condition_eval :: proc(p: ^Program, file_index: File_Id, check: Operand_Check, node: u32) -> (value: i64, ok: bool) {
+	condition := eval_const_typed(p, file_index, node, true)
+	if !const_operand_holds(p, file_index, check, node, condition.type_id) do return 0, false
+	return condition.value, condition.ok
+}
+
+// False, after its error, when the operand `node` of a constant expression has the type `operand_type`, which the operator
+// of `check` does not take: a condition and `!` take a boolean, a sign a number, `~` an integer, a boolean or a set. An
+// operand with no known type (TYPE_INVALID) is no constant, and the checker of its body reads it.
+const_operand_holds :: proc(p: ^Program, file_index: File_Id, check: Operand_Check, node: u32, operand_type: Type_Id) -> bool {
+	if operand_type == TYPE_INVALID do return true
+	takes := BOOLEAN_OPERAND
+	allowed := false
+	#partial switch check {
+	case .Minus, .Plus:
+		takes, allowed = unary_operand_allowed(p, .Minus, operand_type)
+	case .Complement:
+		takes, allowed = unary_operand_allowed(p, .Tilde, operand_type)
+	case:
+		// `bool` first: most conditions have it, and it needs no read of the table of types.
+		allowed = operand_type == TYPE_BOOL || operand_type == TYPE_UNTYPED_BOOL || type_is_boolean(p, operand_type)
+	}
+	if allowed do return true
+	operand_report(p, file_index, operand_check_text(check), takes, node, operand_type)
+	return false
+}
 // True when the default of the `#config` directive `node` is a boolean expression, so that the value of the directive is
 // a boolean (src/md/features/language.md, "`#config(NAME, default)` has the type of its default").
 config_default_boolean :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
 	default_node := p.files[file_index].ast.nodes[node].b
 	if default_node == parser.NO_NODE do return false
-	default_type := const_operand_type(p, file_index, default_node)
+	default_type := TYPE_INVALID
+	if p.files[file_index].ast.nodes[default_node].kind == .Expr_Ident {
+		default_type = eval_const_name(p, file_index, default_node).type_id
+	} else {
+		default_type = infer_const_explicit_type(p, file_index, default_node)
+	}
 	return default_type != TYPE_INVALID && type_is_boolean(p, default_type)
 }
-
 resolve_compound_const_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
 	f := &p.files[file_index]
 	n := f.ast.nodes[node]
