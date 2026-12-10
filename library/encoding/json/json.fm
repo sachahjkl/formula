@@ -98,8 +98,11 @@ Parse_Error :: struct {
 // Optional parser extensions accepted by `parse` and `tape_parse`.
 // Strict RFC 8259 is the default (all flags false).
 Parse_Options :: struct {
-	allow_comments:        bool,
-	allow_trailing_commas: bool,
+	allow_comments:           bool,
+	allow_trailing_commas:    bool,
+	// A `\u` escape of a surrogate that is not part of a pair, which the writer gives for a Windows name in WTF-8,
+	// decodes to its WTF-8 (`utf16.Unpaired.Keep`) instead of the error `Invalid_Surrogate`.
+	keep_unpaired_surrogates: bool,
 }
 
 // Closed error enumeration returned by `marshal`, `marshal_to_writer`, and streaming `Writer`.
@@ -147,9 +150,10 @@ Scanner :: struct {
 	state:                 Scanner_State,
 	depth:                 int,
 	containers:            [MAXIMUM_DEPTH]Container_Kind,
-	utf8_checked:          bool,
-	allow_comments:        bool,
-	allow_trailing_commas: bool,
+	utf8_checked:             bool,
+	allow_comments:           bool,
+	allow_trailing_commas:    bool,
+	keep_unpaired_surrogates: bool,
 }
 
 @(private)
@@ -271,8 +275,9 @@ scanner_make :: proc "contextless" (source: string, options: Parse_Options = {})
 	return Scanner{
 		source                = source,
 		state                 = .Expect_Value,
-		allow_comments        = options.allow_comments,
-		allow_trailing_commas = options.allow_trailing_commas,
+		allow_comments           = options.allow_comments,
+		allow_trailing_commas    = options.allow_trailing_commas,
+		keep_unpaired_surrogates = options.keep_unpaired_surrogates,
 	}
 }
 
@@ -407,18 +412,27 @@ scanner_scan_string :: proc "contextless" (scanner: ^Scanner, is_key: bool) -> (
 				return {}, make_error(scanner.source, .Invalid_Escape, position)
 			}
 			if utf16.is_low_surrogate(unit) {
-				return {}, make_error(scanner.source, .Invalid_Surrogate, position)
-			}
-			if utf16.is_high_surrogate(unit) {
-				// High surrogate MUST be followed immediately by a \uXXXX low surrogate.
-				if position + 12 > length || raw[position + 6] != '\\' || raw[position + 7] != 'u' {
+				if !scanner.keep_unpaired_surrogates {
 					return {}, make_error(scanner.source, .Invalid_Surrogate, position)
 				}
-				low, low_ok := parse_hex4(bytes, position + 8)
-				if !low_ok || !utf16.is_low_surrogate(low) {
-					return {}, make_error(scanner.source, .Invalid_Surrogate, position + 6)
+				position += 6
+			} else if utf16.is_high_surrogate(unit) {
+				// A high surrogate is followed by a \uXXXX low surrogate, unless the caller keeps unpaired ones.
+				if position + 12 > length || raw[position + 6] != '\\' || raw[position + 7] != 'u' {
+					if !scanner.keep_unpaired_surrogates {
+						return {}, make_error(scanner.source, .Invalid_Surrogate, position)
+					}
+					position += 6
+				} else {
+					low, low_ok := parse_hex4(bytes, position + 8)
+					if low_ok && utf16.is_low_surrogate(low) {
+						position += 12
+					} else if scanner.keep_unpaired_surrogates {
+						position += 6
+					} else {
+						return {}, make_error(scanner.source, .Invalid_Surrogate, position + 6)
+					}
 				}
-				position += 12
 			} else {
 				position += 6
 			}
@@ -716,8 +730,9 @@ scanner_next :: proc "contextless" (scanner: ^Scanner) -> (token: Token, err: Pa
 }
 
 // Unescapes raw JSON string content (without outer quotes), including `\uXXXX` and
-// UTF-16 surrogate pairs, into caller-provided destination.
-unescape_string_into :: proc "contextless" (destination: []u8, raw_text: string) -> (written: []u8, ok: bool) {
+// UTF-16 surrogate pairs, into caller-provided destination. A `\u` escape of an unpaired
+// surrogate fails, or gives its WTF-8 when keep_unpaired_surrogates is set.
+unescape_string_into :: proc "contextless" (destination: []u8, raw_text: string, keep_unpaired_surrogates: bool = false) -> (written: []u8, ok: bool) {
 	source := transmute([]u8)raw_text
 	if !utf8.is_valid(source) do return nil, false
 	src_len := len(source)
@@ -783,22 +798,23 @@ unescape_string_into :: proc "contextless" (destination: []u8, raw_text: string)
 		case 'u':
 			unit, hex_ok := parse_hex4(source, read_position + 2)
 			if !hex_ok do return nil, false
-			code_point := unit
-			if utf16.is_low_surrogate(unit) do return nil, false
-			if utf16.is_high_surrogate(unit) {
-				if read_position + 12 > src_len || src[read_position + 6] != '\\' || src[read_position + 7] != 'u' {
-					return nil, false
-				}
+			units := [2]u16{u16(unit), 0}
+			count := 1
+			if utf16.is_high_surrogate(unit) && read_position + 12 <= src_len && src[read_position + 6] == '\\' && src[read_position + 7] == 'u' {
 				low, low_ok := parse_hex4(source, read_position + 8)
-				if !low_ok || !utf16.is_low_surrogate(low) do return nil, false
-				code_point = utf16.join_pair(unit, low)
-				read_position += 12
-			} else {
-				read_position += 6
+				if low_ok && utf16.is_low_surrogate(low) {
+					units[1] = u16(low)
+					count = 2
+				}
 			}
-			encoded_width, encode_ok := utf8.encode_rune_into(destination[write_position:], code_point)
+			if count == 1 && (utf16.is_high_surrogate(unit) || utf16.is_low_surrogate(unit)) && !keep_unpaired_surrogates {
+				return nil, false
+			}
+			// A pair joins; an unpaired surrogate, kept, gives its WTF-8.
+			encoded_width, encode_ok := utf16.decode(destination[write_position:], units[:count], .Keep)
 			if !encode_ok do return nil, false
 			write_position += encoded_width
+			read_position += 6 * count
 		case:
 			return nil, false
 		}
@@ -808,7 +824,7 @@ unescape_string_into :: proc "contextless" (destination: []u8, raw_text: string)
 
 // Unescapes raw JSON string content (without outer quotes) into an exact-sized string
 // owned by allocator. Release non-empty results with `memory.free(text, allocator)`.
-unescape_string :: proc(raw_text: string, allocator: Allocator = context.allocator) -> (text: string, ok: bool) {
+unescape_string :: proc(raw_text: string, keep_unpaired_surrogates: bool = false, allocator: Allocator = context.allocator) -> (text: string, ok: bool) {
 	if strings.index_byte(raw_text, '\\') < 0 {
 		if !utf8.is_valid(raw_text) do return "", false
 		for character in transmute([]u8)raw_text {
@@ -819,7 +835,7 @@ unescape_string :: proc(raw_text: string, allocator: Allocator = context.allocat
 	}
 	if len(raw_text) <= 256 {
 		stack_buffer: [256]u8
-		written, unescape_ok := unescape_string_into(stack_buffer[:], raw_text)
+		written, unescape_ok := unescape_string_into(stack_buffer[:], raw_text, keep_unpaired_surrogates)
 		if !unescape_ok do return "", false
 		cloned, clone_err := strings.clone(transmute(string)written, allocator)
 		return cloned, clone_err == .None
@@ -827,7 +843,7 @@ unescape_string :: proc(raw_text: string, allocator: Allocator = context.allocat
 	temporary_buffer, alloc_err := memory.allocate_bytes_non_zeroed(len(raw_text), 1, allocator)
 	if alloc_err != .None do return "", false
 	defer memory.free_slice(temporary_buffer, allocator)
-	written, unescape_ok := unescape_string_into(temporary_buffer, raw_text)
+	written, unescape_ok := unescape_string_into(temporary_buffer, raw_text, keep_unpaired_surrogates)
 	if !unescape_ok do return "", false
 	cloned, clone_err := strings.clone(transmute(string)written, allocator)
 	return cloned, clone_err == .None
@@ -1038,7 +1054,7 @@ tape_parse_string :: proc(
 			resolved := token.text
 			owned := false
 			if token.has_escapes {
-				unescaped, unescape_ok := unescape_string(token.text, allocator)
+				unescaped, unescape_ok := unescape_string(token.text, scanner.keep_unpaired_surrogates, allocator)
 				if !unescape_ok {
 					tape_destroy(&result)
 					return {}, make_error(source, .Out_Of_Memory, token.offset)
@@ -1415,6 +1431,18 @@ writer_begin_value :: proc(writer: ^Writer) -> Marshal_Error {
 	return .None
 }
 
+// The escape `\uXXXX` of the WTF-8 surrogate at the start of text, which std:os gives for a Windows name with an
+// unpaired surrogate: a reader gets the same unit back (src/md/features/utf16.md). False for any other bytes, which
+// the writer replaces with U+FFFD.
+@(private)
+wtf8_surrogate_escape :: proc "contextless" (text: string) -> (escape: [6]u8, ok: bool) {
+	units, count, width := utf16.encode_next(text)
+	unit := u32(units[0])
+	if count != 1 || width != 3 || !(utf16.is_high_surrogate(unit) || utf16.is_low_surrogate(unit)) do return escape, false
+	hex_digits := "0123456789abcdef"
+	return [6]u8{'\\', 'u', hex_digits[unit >> 12], hex_digits[(unit >> 8) & 0xF], hex_digits[(unit >> 4) & 0xF], hex_digits[unit & 0xF]}, true
+}
+
 @(private)
 writer_emit_escaped_string :: proc(writer: ^Writer, text: string) -> Marshal_Error {
 	bytes := transmute([]u8)text
@@ -1458,8 +1486,13 @@ writer_emit_escaped_string :: proc(writer: ^Writer, text: string) -> Marshal_Err
 					if run > 0 {
 						if err := writer_emit_string(writer, rest[:run]); err != .None do return err
 					}
-					if err := writer_emit_string(writer, "\xEF\xBF\xBD"); err != .None do return err
-					pos += run + 1
+					if escape, is_surrogate := wtf8_surrogate_escape(rest[run:]); is_surrogate {
+						if err := writer_emit_bytes(writer, escape[:]); err != .None do return err
+						pos += run + 3
+					} else {
+						if err := writer_emit_string(writer, "\xEF\xBF\xBD"); err != .None do return err
+						pos += run + 1
+					}
 					rest = text[pos:]
 					run = 0
 					continue
@@ -1536,10 +1569,17 @@ quote_into :: proc(builder: ^strings.Builder, text: string) -> Marshal_Error {
 							return io_error_to_marshal_error(err)
 						}
 					}
-					if _, err := strings.builder_write_string(builder, "\xEF\xBF\xBD"); err != .None {
-						return io_error_to_marshal_error(err)
+					if escape, is_surrogate := wtf8_surrogate_escape(rest[run:]); is_surrogate {
+						if _, err := strings.builder_write_bytes(builder, escape[:]); err != .None {
+							return io_error_to_marshal_error(err)
+						}
+						pos += run + 3
+					} else {
+						if _, err := strings.builder_write_string(builder, "\xEF\xBF\xBD"); err != .None {
+							return io_error_to_marshal_error(err)
+						}
+						pos += run + 1
 					}
-					pos += run + 1
 					rest = text[pos:]
 					run = 0
 					continue
