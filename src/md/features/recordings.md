@@ -50,7 +50,7 @@ The casts disagree with a decided design or with their own layout in these place
 | Scene 3 | `linux-amd46 is no target`, `the targets are …` | The noun of a flag reads badly for most flags (`exe2 is no emit`) | Proposed: `linux-amd46 is no value of --target` and `note: the values of --target are …`, the same parts in the same order |
 | Scenes 1 and 2 | Titles in pink, values in yellow | No role of the theme has pink; the scene asks values in the number style | Proposed: titles strong, values in the role `number`, flags in the new role `flag`, as the text of the scenes says |
 | Scene 5 | `help: did you mean addresses?  (declared at line 41)`, the label `not declared in this scope`, and the warning | The checker gives no suggestion, no label text and no warning | Proposed: the frame shows them when the checker gives them; until then it has no `help:` line and its marker no text (the warnings are step 6) |
-| Scene 10 | A box of 67 columns | The box of `std:term` takes the width of its widest line | Proposed: the box of `std:term`, as wide as its widest line |
+| Scene 10 | A box of 67 columns | The box of `std:term` takes the width of its widest line | **Decided**: re-recorded on 2026-12-10 with the text in the words of the user; the box is as wide as its widest line, at most 72 columns, and its long sentences wrap |
 
 ## The scenes of the command line
 
@@ -322,18 +322,23 @@ At the end:
 
 ```text
 ❯ formula build long_fill.fm
-╭─ internal compiler error ───────────────────────────────────────╮
-│ The IR has no form for this construct: a fault of formula.      │
-│                                                                 │
-│ procedure   main at long_fill.fm:4:15                           │
-│ construct   Expr_Int   a: [100]u8 = 7                           │
-│ refused at  src/ir/lower_expr.fm:2634                           │
-│                                                                 │
-│ Send: formula report long_fill.fm  (writes a reduced case)      │
-╰─────────────────────────────────────────────────────────────────╯
+╭─ Bug in formula ─────────────────────────────────────────────────────╮
+│ formula can't compile this call. Your code is not the cause.         │
+│                                                                      │
+│ code   return total + intrinsics.refuse_lowering()                   │
+│ where  long_fill.fm:7:43, in the procedure fill                      │
+│                                                                      │
+│ To report the bug, run: formula report long_fill.fm                  │
+│ It saves a small program that shows the bug. Attach that program to  │
+│ a new issue at https://github.com/sachahjkl/formula/issues.          │
+│                                                                      │
+│ For formula developers: src/ir/lower_expr.fm:3522                    │
+╰──────────────────────────────────────────────────────────────────────╯
 ```
 
-- A box with a title: it says that the fault is a fault of formula, then the procedure, the construct, the line of the compiler that refused, and the command that writes a reduced case.
+- A box titled "Bug in formula": the problem in the words of the user and that the code of the user is not its cause, then the line of code and where it is, how to report the bug and the address of the issues, and, last, the line of the compiler for the developers of formula ([diagnostics.md](diagnostics.md), "Internal errors"). A legalization names its operation and the processors that the user chose: `formula can't compile this division of #simd[4]i32 values for x86-64 processors (--cpu baseline).`
+- The box is at most 72 columns wide (`INTERNAL_ERROR_BOX_WIDTH`), and its long sentences wrap at a space.
+- Re-recorded on 2026-12-10 from the real compiler, at the request of the owner: the scripted box said "The IR has no form for this construct: a fault of formula". No construct of a program is refused today, so the recorded program reaches the lowering hook `intrinsics.refuse_lowering()` ([command_line.md](command_line.md)).
 - `formula report <file>` exists and writes that case ([command_line.md](command_line.md), step 5).
 
 ## The showcase of std:term

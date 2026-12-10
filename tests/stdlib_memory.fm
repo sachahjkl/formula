@@ -237,3 +237,139 @@ test_test_memory :: proc(t: ^testing.T) {
 // Verify freestanding memory works identically inside pure #run.
 RUN_MEMORY_OK :: #run test_memory()
 #assert(RUN_MEMORY_OK == 1)
+
+// The three ways to an arena give the same bytes: `arena_allocate_bytes*`, `allocate_bytes*` with an arena allocator,
+// which take the short path in place of the call, and the call of the procedure of the allocator. Each request lands at
+// the same offset from the same state, on a buffer whose start is not aligned, so the alignment is of the address.
+ARENA_REQUESTS :: [12][2]int{{1, 1}, {3, 2}, {24, 8}, {100, 16}, {5, 64}, {1, 1}, {40, 8}, {7, 4}, {256, 32}, {17, 1}, {31, 8}, {2, 2}}
+
+test_arena_short_path :: proc() -> int {
+	backing: [3][2048]u8
+	direct := memory.arena_make(backing[0][1:])
+	helper := memory.arena_make(backing[1][1:])
+	called := memory.arena_make(backing[2][1:])
+	helper_allocator := memory.arena_allocator(&helper)
+	called_allocator := memory.arena_allocator(&called)
+	callback := transmute(memory.Allocator_Proc)called_allocator.procedure
+	requests := ARENA_REQUESTS
+	for pass in 0 ..< 2 {
+		zeroed := pass == 1
+		for request in requests {
+			size, alignment := request[0], request[1]
+			a, a_ok := memory.arena_allocate_bytes(&direct, size, alignment) if zeroed else memory.arena_allocate_bytes_uninitialized(&direct, size, alignment)
+			b, b_err := memory.allocate_bytes(size, alignment, helper_allocator) if zeroed else memory.allocate_bytes_non_zeroed(size, alignment, helper_allocator)
+			c, c_err := callback(called_allocator.data, .Allocate if zeroed else .Allocate_Non_Zeroed, size, alignment, nil, 0)
+			if !a_ok || b_err != .None || c_err != .None || len(a) != size || len(b) != size || len(c) != size do return 0
+			offset := int(uintptr(raw_data(a)) - uintptr(raw_data(direct.buffer)))
+			if offset != int(uintptr(raw_data(b)) - uintptr(raw_data(helper.buffer))) do return 0
+			if offset != int(uintptr(raw_data(c)) - uintptr(raw_data(called.buffer))) do return 0
+			if uintptr(raw_data(a)) % uintptr(alignment) != 0 || uintptr(raw_data(b)) % uintptr(alignment) != 0 do return 0
+			if direct.used != helper.used || direct.used != called.used || direct.touched != helper.touched do return 0
+			if zeroed {
+				for index in 0 ..< size {
+					if a[index] != 0 || b[index] != 0 || c[index] != 0 do return 0
+				}
+			}
+		}
+		memory.arena_clear(&direct)
+		memory.arena_clear(&helper)
+		memory.arena_clear(&called)
+	}
+
+	// A zeroed allocation in a recycled arena zeroes its alignment padding too, and nothing past its end.
+	recycled_backing: [64]u8
+	for index in 0 ..< len(recycled_backing) do recycled_backing[index] = 0xFF
+	recycled := memory.arena_make(recycled_backing[:])
+	recycled_allocator := memory.arena_allocator(&recycled)
+	first, first_err := memory.allocate_bytes_non_zeroed(1, 1, recycled_allocator)
+	if first_err != .None || len(first) != 1 || first[0] != 0xFF do return 0
+	second, second_err := memory.allocate_bytes(24, 8, recycled_allocator)
+	if second_err != .None || len(second) != 24 do return 0
+	// The padding depends on the address of the buffer, which `#run` does not align as a run does.
+	second_end := int(uintptr(raw_data(second)) - uintptr(raw_data(recycled_backing[:]))) + 24
+	for index in 1 ..< second_end {
+		if recycled_backing[index] != 0 do return 0
+	}
+	if recycled_backing[0] != 0xFF || recycled_backing[second_end] != 0xFF do return 0
+
+	// The requests that the short path leaves.
+	small_backing: [32]u8
+	small := memory.arena_make(small_backing[:])
+	small_allocator := memory.arena_allocator(&small)
+	if empty, empty_ok := memory.arena_allocate_bytes_uninitialized(&small, 0); !empty_ok || empty != nil do return 0
+	if empty, empty_err := memory.allocate_bytes_non_zeroed(0, 8, small_allocator); empty_err != .None || empty != nil do return 0
+	if _, negative_ok := memory.arena_allocate_bytes(&small, -1); negative_ok do return 0
+	if _, negative_err := memory.allocate_bytes(-1, 8, small_allocator); negative_err != .Invalid_Argument do return 0
+	if _, odd_ok := memory.arena_allocate_bytes_uninitialized(&small, 4, 3); odd_ok do return 0
+	if _, odd_err := memory.allocate_bytes_non_zeroed(4, 3, small_allocator); odd_err != .Invalid_Argument do return 0
+	if _, zero_alignment_err := memory.allocate_bytes(4, 0, small_allocator); zero_alignment_err != .Invalid_Argument do return 0
+	// The arena itself takes an alignment of 0 as 1.
+	if one, one_ok := memory.arena_allocate_bytes_uninitialized(&small, 4, 0); !one_ok || len(one) != 4 do return 0
+	if small.used != 4 do return 0
+	if _, full_ok := memory.arena_allocate_bytes(&small, 29); full_ok do return 0
+	if _, full_err := memory.allocate_bytes_non_zeroed(29, 1, small_allocator); full_err != .Out_Of_Memory do return 0
+	if _, huge_ok := memory.arena_allocate_bytes_uninitialized(&small, max(int)); huge_ok do return 0
+	if small.used != 4 do return 0
+	if rest, rest_ok := memory.arena_allocate_bytes_uninitialized(&small, 28, 1); !rest_ok || len(rest) != 28 || small.used != 32 do return 0
+	if _, nil_ok := memory.arena_allocate_bytes(nil, 8); nil_ok do return 0
+	return 1
+}
+
+@(test)
+test_test_arena_short_path :: proc(t: ^testing.T) {
+	testing.expect_value(t, test_arena_short_path(), 1)
+}
+
+// `bytes_zero` zeroes each count from 0 to 300 at four offsets, and no byte around it: below 32 bytes it covers the count
+// with stores that overlap.
+test_bytes_zero_counts :: proc() -> int {
+	buffer: [320]u8
+	for count in 0 ..= 300 {
+		for offset in 1 ..= 4 {
+			for index in 0 ..< len(buffer) do buffer[index] = 0xAA
+			memory.bytes_zero(buffer[offset:offset + count])
+			for index in 0 ..< len(buffer) {
+				inside := index >= offset && index < offset + count
+				if inside && buffer[index] != 0 do return 0
+				if !inside && buffer[index] != 0xAA do return 0
+			}
+		}
+	}
+	return 1
+}
+
+@(test)
+test_test_bytes_zero_counts :: proc(t: ^testing.T) {
+	testing.expect_value(t, test_bytes_zero_counts(), 1)
+}
+
+// The short path of an arena (`arena_allocate_short`) holds only while each caller inlines it: the inliner takes at most
+// 64 IR instructions from a callee that calls, and `allocate_bytes_non_zeroed` with that path is 60. A change that
+// pushes one of them past it makes each allocation from an arena a call again, which cost 0.8% of the instructions of a
+// debug build of `src/driver` (library/memory/memory.fm).
+// asm release not: call allocate_bytes_non_zeroed
+// asm release not: call arena_allocate_short
+allocate_through_allocator :: proc(allocator: Allocator) -> []u8 {
+	bytes, _ := memory.allocate_bytes_non_zeroed(24, 8, allocator)
+	return bytes
+}
+
+// asm release not: call arena_allocate_bytes_uninitialized
+// asm release not: call arena_allocate_short
+allocate_from_arena :: proc(arena: ^memory.Arena) -> []u8 {
+	bytes, _ := memory.arena_allocate_bytes_uninitialized(arena, 24, 8)
+	return bytes
+}
+
+@(test)
+test_inlined_allocations :: proc(t: ^testing.T) {
+	backing: [256]u8
+	arena := memory.arena_make(backing[:])
+	first := allocate_through_allocator(memory.arena_allocator(&arena))
+	second := allocate_from_arena(&arena)
+	testing.expect_value(t, len(first), 24)
+	testing.expect_value(t, len(second), 24)
+	testing.expect_value(t, arena.used >= 48, true)
+}
+RUN_ARENA_SHORT_PATH_OK :: #run test_arena_short_path()
+#assert(RUN_ARENA_SHORT_PATH_OK == 1)

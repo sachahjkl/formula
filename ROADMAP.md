@@ -29,6 +29,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 ## Later
 
 - **Every nest at any depth**: a walk for each nest that keeps its pending work in a list, so blocks, statements, types and calls of `#run` code have no limit. It waits for a program that reaches a limit ([src/md/infrastructure/compiler_architecture.md](src/md/infrastructure/compiler_architecture.md), "The job system").
+- **Complete names in the `#run` interpreter**: the prefix `ct_`, `Ct_` and `CT_` of the interpreter of the AST breaks the naming rule of `AGENTS.md` (195 names, 3,208 uses in 21 files of `src/`, counted on 2026-12-10), so a reader of the compiler meets names that the rest of the code does not use. The interpreter of the IR (step 5 of [src/md/infrastructure/one_ir.md](src/md/infrastructure/one_ir.md)) replaces it with complete names; if step 5 is far, one mechanical rename (`ct_` to `comptime_`) once nobody works in `src/checker/comptime.fm`.
 - **The native chain on Modus**: run the Formula compiler directly as a native Modus module built by the `chibicc` bootstrap chain; the Modus image it builds equals the image built on Linux ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)).
 
 ## Maybe
