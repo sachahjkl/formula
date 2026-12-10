@@ -126,6 +126,11 @@ Ct_Eval :: struct {
 	run_placed:     bool,
 	run_file:       File_Id,
 	run_token:      u32,
+	// The type of the first value that holds an address of the run where a write or a read went through bytes, which
+	// this interpreter cannot keep (`ct_value_to_bytes`, `ct_bytes_to_value`); TYPE_INVALID for none. Each place that
+	// puts a value through bytes checks it (`ct_address_check`). The interpreter of the IR, step 5 of
+	// src/md/infrastructure/one_ir.md, keeps addresses in bytes and removes it.
+	address_in_bytes: Type_Id,
 }
 
 // A read of a variable where the value must be a constant: a note, or the value of a module constant. `tok` is the name
@@ -913,10 +918,11 @@ ct_byte_ptr_read_value :: proc(ev: ^Ct_Eval, buf: string, byte_off: i64, tid: Ty
 			int_val    = data_off,
 		}
 	}
-	if t.kind == .Struct || t.kind == .Array || t.kind == .Tuple {
+	if t.kind == .Struct || t.kind == .Array || t.kind == .Tuple || t.kind == .String || t.kind == .Cstring || t.kind == .Slice {
 		v := ct_zero_value(ev, tid, file_index, tok)
 		if ev.had_error do return Ct_Value{}
 		ct_bytes_to_value(ev, &v, raw, byte_off, file_index, tok)
+		if !ct_address_check(ev, file_index, tok, parser.NO_NODE) do return Ct_Value{}
 		return v
 	}
 	return ct_read_packed_scalar(p, raw, byte_off, tid)
@@ -974,8 +980,9 @@ ct_byte_ptr_write_value :: proc(ev: ^Ct_Eval, buf: string, byte_off: i64, tid: T
 		ct_write_packed_scalar(p, raw, byte_off + bs, len_tid, Ct_Value{kind = .Int, type_id = len_tid, int_val = slen})
 		return
 	}
-	if t.kind == .Struct || t.kind == .Array || t.kind == .Tuple {
+	if t.kind == .Struct || t.kind == .Array || t.kind == .Tuple || ct_value_holds_address(t.kind, val) {
 		ct_value_to_bytes(ev, val, raw, byte_off)
+		_ = ct_address_check(ev, file_index, tok, parser.NO_NODE)
 		return
 	}
 	ct_write_packed_scalar(p, raw, byte_off, tid, ct_coerce(ev, val, tid, file_index, tok))
@@ -2171,6 +2178,7 @@ ct_eval_placed_struct_compound :: proc(ev: ^Ct_Eval, file_index: File_Id, node: 
 			if ev.had_error do return Ct_Value{}
 			cv := ct_coerce(ev, fv, fld.type_id, file_index, en.token)
 			ct_value_to_bytes(ev, cv, buf, i64(fld.offset))
+			if !ct_address_check(ev, file_index, en.token, en.a) do return Ct_Value{}
 		} else {
 			for pos < t.field_count && p.fields[t.first_field + pos].is_placed {
 				pos += 1
@@ -2181,6 +2189,7 @@ ct_eval_placed_struct_compound :: proc(ev: ^Ct_Eval, file_index: File_Id, node: 
 				if ev.had_error do return Ct_Value{}
 				cv := ct_coerce(ev, fv, fld.type_id, file_index, en.token)
 				ct_value_to_bytes(ev, cv, buf, i64(fld.offset))
+				if !ct_address_check(ev, file_index, en.token, cur) do return Ct_Value{}
 				pos += 1
 			}
 		}
@@ -2261,9 +2270,17 @@ ct_eval_bit_field_assign :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, t
 }
 
 // Re-synchronizes all overlapping `#place` fields of an enclosing struct after mutating a sub-field in `#run`.
+// Each write to a field in #run comes here, and few records have `#place`: the work on the record is a procedure of its
+// own, so this one keeps a small frame.
 ct_sync_placed_after_write :: proc(ev: ^Ct_Eval, file_index: File_Id, lhs_node: u32, new_val: Ct_Value, tok: u32) {
 	rp, _, _, byte_off, found := ct_find_placed_root(ev, file_index, lhs_node)
 	if !found || rp == nil || rp.type_id == TYPE_INVALID do return
+	ct_sync_placed_record(ev, rp, new_val, byte_off, file_index, tok)
+}
+
+// Writes `new_val` at `byte_off` of the bytes of the record `rp^`, then reads each of its fields from those bytes.
+@(cold)
+ct_sync_placed_record :: proc(ev: ^Ct_Eval, rp: ^Ct_Value, new_val: Ct_Value, byte_off: u32, file_index: File_Id, tok: u32) {
 	p := ev.program
 	ut := type_unwrap_distinct(p, rp.type_id)
 	ensure_type_layout(p, ut)
@@ -2273,7 +2290,11 @@ ct_sync_placed_after_write :: proc(ev: ^Ct_Eval, file_index: File_Id, lhs_node: 
 	if !aok do return
 	ct_value_to_bytes(ev, rp^, buf, 0)
 	ct_value_to_bytes(ev, new_val, buf, i64(byte_off))
-	ct_bytes_to_value(ev, rp, buf, 0, file_index, tok)
+	if ev.address_in_bytes == TYPE_INVALID do ct_bytes_to_value(ev, rp, buf, 0, file_index, tok)
+	if ev.address_in_bytes == TYPE_INVALID do return
+	address_type := ev.address_in_bytes
+	ev.address_in_bytes = TYPE_INVALID
+	ct_fail_message(ev, file_index, tok, message_two("`#run` cannot keep the address of a field of ", subject_type(rp.type_id), " in bytes: a value of the type ", subject_type(address_type), " holds an address"))
 }
 
 // Reads a little-endian scalar/float/bool value of type `elem_t` from raw packed bytes at `byte_off`.
@@ -2323,6 +2344,10 @@ ct_value_to_bytes :: proc(ev: ^Ct_Eval, v: Ct_Value, out: []u8, offset: i64) {
 	if offset >= i64(len(out)) do return
 	p := ev.program
 	if v.kind == .Bytes {
+		if v.type_id != TYPE_INVALID && len(v.str_val) > 0 && ct_value_holds_address(p.types[type_unwrap_distinct(p, v.type_id)].kind, v) {
+			if ev.address_in_bytes == TYPE_INVALID do ev.address_in_bytes = v.type_id
+			return
+		}
 		raw := transmute([]u8)v.str_val
 		avail := i64(len(out)) - offset
 		n := i64(len(raw)) if i64(len(raw)) < avail else avail
@@ -2335,6 +2360,10 @@ ct_value_to_bytes :: proc(ev: ^Ct_Eval, v: Ct_Value, out: []u8, offset: i64) {
 	ensure_type_layout(p, v.type_id)
 	cur := type_unwrap_distinct(p, v.type_id)
 	t := p.types[cur]
+	if ct_value_holds_address(t.kind, v) {
+		if ev.address_in_bytes == TYPE_INVALID do ev.address_in_bytes = v.type_id
+		return
+	}
 	if t.kind == .Struct || t.kind == .Tuple {
 		if v.kind != .Aggregate do return
 		cnt := t.field_count if t.field_count < v.elem_count else v.elem_count
@@ -2408,6 +2437,68 @@ ct_kind_is_integer :: proc "contextless" (kind: Type_Kind) -> bool {
 	return false
 }
 
+// Whether the value `v` holds an address of the run: a pointer that is not nil, a string, a `cstring` or a slice that is
+// not empty. Its bytes would be an address of the host or a number of a cell, so a read of them would give another value.
+ct_value_holds_address :: proc "contextless" (kind: Type_Kind, v: Ct_Value) -> bool {
+	#partial switch kind {
+	case .Pointer, .Rawptr:
+		return v.kind == .Pointer
+	case .String, .Cstring:
+		return (v.kind == .String || v.kind == .Bytes) && len(v.str_val) > 0
+	case .Slice:
+		return ((v.kind == .String || v.kind == .Bytes) && len(v.str_val) > 0) || (v.kind == .Aggregate && v.elem_count > 0)
+	}
+	return false
+}
+
+// Whether a value of the type `type_id` read from bytes would need an address of the run: a string, a `cstring` or a
+// slice whose bytes are not all zero. A pointer read from bytes is a number, which compares and converts as one.
+ct_bytes_hold_address :: proc "contextless" (kind: Type_Kind, src: []u8, offset: i64, size: u32) -> bool {
+	#partial switch kind {
+	case .String, .Cstring, .Slice:
+		for i in i64(0) ..< i64(size) {
+			at := offset + i
+			if at >= 0 && at < i64(len(src)) && src[at] != 0 do return true
+		}
+	}
+	return false
+}
+
+// Fails the run when a value went through bytes with an address of the run (`Ct_Eval.address_in_bytes`): `node` names
+// the value at the place. True when no address went through.
+ct_address_check :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32, node: u32) -> bool {
+	if ev.address_in_bytes == TYPE_INVALID do return true
+	ct_fail_address_in_bytes(ev, file_index, tok, node)
+	return false
+}
+
+@(cold)
+ct_fail_address_in_bytes :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32, node: u32) {
+	type_id := ev.address_in_bytes
+	ev.address_in_bytes = TYPE_INVALID
+	name := ct_node_name(ev.program, file_index, node) if node != parser.NO_NODE else node_tok_text(ev.program, file_index, tok)
+	ct_fail_name_type(ev, file_index, tok, "`#run` cannot keep the address of ", name, " in bytes: a value of the type ", type_id, " holds an address")
+}
+
+// The name of the value of `node` in a message: the name, the field, the literal or the called procedure that its token
+// holds, through a conversion, `&`, `^`, an index or a slice.
+ct_node_name :: proc(p: ^Program, file_index: File_Id, node: u32) -> string {
+	f := &p.files[file_index]
+	current := node
+	for {
+		n := f.ast.nodes[current]
+		next := parser.NO_NODE
+		#partial switch n.kind {
+		case .Expr_Cast, .Expr_Transmute:
+			next = n.b
+		case .Expr_Unary, .Expr_Deref, .Expr_Index, .Expr_Slice, .Expr_Call:
+			next = n.a
+		}
+		if next == parser.NO_NODE do return node_tok_text(p, file_index, n.token)
+		current = next
+	}
+}
+
 // Deserializes `src[offset:]` into `dst^` according to its checker type in target little-endian layout.
 ct_bytes_to_value :: proc(ev: ^Ct_Eval, dst: ^Ct_Value, src: []u8, offset: i64, file_index: File_Id, tok: u32) {
 	if offset >= i64(len(src)) do return
@@ -2425,6 +2516,10 @@ ct_bytes_to_value :: proc(ev: ^Ct_Eval, dst: ^Ct_Value, src: []u8, offset: i64, 
 	ensure_type_layout(p, dst.type_id)
 	cur := type_unwrap_distinct(p, dst.type_id)
 	t := p.types[cur]
+	if ct_bytes_hold_address(t.kind, src, offset, t.size) {
+		if ev.address_in_bytes == TYPE_INVALID do ev.address_in_bytes = dst.type_id
+		return
+	}
 	if t.kind == .Struct || t.kind == .Tuple {
 		if dst.kind != .Aggregate || dst.elem_count != t.field_count {
 			dst^ = ct_zero_value(ev, dst.type_id, file_index, tok)
@@ -2537,7 +2632,7 @@ ct_pointer_cell :: proc(ev: ^Ct_Eval, pointer: Ct_Value) -> ^Ct_Value {
 }
 
 // Loads a value of the element type of `pointer`, as `unaligned_load`, `volatile_load` and `atomic_load` do.
-ct_pointer_load :: proc(ev: ^Ct_Eval, pointer: Ct_Value, file_index: File_Id, tok: u32, message: string) -> Ct_Value {
+ct_pointer_load :: proc(ev: ^Ct_Eval, pointer: Ct_Value, file_index: File_Id, tok: u32, message: string, node: u32) -> Ct_Value {
 	if pointer.kind != .Pointer do return Ct_Value{}
 	cell := ct_pointer_cell(ev, pointer)
 	if cell != nil do return ct_clone_value(ev, cell^, file_index, tok)
@@ -2550,13 +2645,15 @@ ct_pointer_load :: proc(ev: ^Ct_Eval, pointer: Ct_Value, file_index: File_Id, to
 	bytes, bytes_ok := ct_step_bytes(ev, size, file_index, tok, message)
 	if !bytes_ok do return Ct_Value{}
 	ct_mem_read_bytes(ev, pointer, bytes)
+	if !ct_address_check(ev, file_index, tok, node) do return Ct_Value{}
 	ct_bytes_to_value(ev, &value, bytes, 0, file_index, tok)
+	if !ct_address_check(ev, file_index, tok, node) do return Ct_Value{}
 	return value
 }
 
 // Stores `value` as a value of the element type of `pointer`, as `unaligned_store`, `volatile_store` and
 // `atomic_store` do.
-ct_pointer_store :: proc(ev: ^Ct_Eval, pointer: Ct_Value, value: Ct_Value, file_index: File_Id, tok: u32, message: string) {
+ct_pointer_store :: proc(ev: ^Ct_Eval, pointer: Ct_Value, value: Ct_Value, file_index: File_Id, tok: u32, message: string, node: u32) {
 	if pointer.kind != .Pointer do return
 	p := ev.program
 	element_type := p.types[pointer.type_id].element_type
@@ -2579,7 +2676,9 @@ ct_pointer_store :: proc(ev: ^Ct_Eval, pointer: Ct_Value, value: Ct_Value, file_
 	if !bytes_ok do return
 	for i in 0 ..< size do bytes[i] = 0
 	ct_value_to_bytes(ev, stored, bytes, 0)
+	if !ct_address_check(ev, file_index, tok, node) do return
 	ct_mem_write_bytes(ev, pointer, bytes, file_index, tok)
+	_ = ct_address_check(ev, file_index, tok, node)
 }
 
 // Reads `len(out)` bytes from a compile-time pointer into `out`.
@@ -4229,6 +4328,7 @@ ct_eval_call_expr_body :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, exp
 					value := ct_zero_value(ev, tid, file_index, n.token)
 					if ev.had_error do return Ct_Value{}
 					ct_bytes_to_value(ev, &value, bytes, 0, file_index, n.token)
+					if !ct_address_check(ev, file_index, n.token, a1) do return Ct_Value{}
 					return value
 				}
 				if sz == 16 {
@@ -4274,6 +4374,7 @@ ct_eval_call_expr_body :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, exp
 					if !bytes_ok do return Ct_Value{}
 					for i in 0 ..< sz do bytes[i] = 0
 					ct_value_to_bytes(ev, vv, bytes, 0)
+					if !ct_address_check(ev, file_index, n.token, a2) do return Ct_Value{}
 					for i in 0 ..< min(sz, sv.elem_count) do ev.pool[sv.first_elem + i] = Ct_Value{kind = .Int, type_id = TYPE_U8, int_val = i64(bytes[i])}
 					return Ct_Value{kind = .Int, type_id = TYPE_VOID, int_val = 0}
 				}
@@ -4363,6 +4464,8 @@ ct_eval_call_expr_body :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, exp
 						bytes, bytes_ok := ct_step_bytes(ev, CT_STACK_TMP_BYTES, file_index, n.token, "arena exhausted during #run len")
 						if !bytes_ok do return Ct_Value{}
 						ct_mem_read_bytes(ev, av, bytes)
+						// The scan reads past the text, into cells that it does not use.
+						ev.address_in_bytes = TYPE_INVALID
 						clen := 0
 						for clen < len(bytes) && bytes[clen] != 0 do clen += 1
 						return Ct_Value{kind = .Int, type_id = TYPE_INT, int_val = i64(clen)}
@@ -5136,13 +5239,15 @@ ct_eval_intrinsic :: proc(ev: ^Ct_Eval, file_index: File_Id, name: string, arg_l
 		tmp, tmp_ok := ct_step_bytes(ev, cnt.int_val, file_index, tok, "arena exhausted during #run mem_copy")
 		if !tmp_ok do return Ct_Value{}
 		ct_mem_read_bytes(ev, src, tmp)
+		if !ct_address_check(ev, file_index, tok, a2) do return Ct_Value{}
 		ct_mem_write_bytes(ev, dst, tmp, file_index, tok)
+		if !ct_address_check(ev, file_index, tok, a1) do return Ct_Value{}
 		return Ct_Value{kind = .Int, type_id = TYPE_VOID, int_val = 0}
 	}
 	if bi == BUILTIN_UNALIGNED_LOAD {
 		pv := ct_eval_pointer(ev, file_index, arg_list)
 		if ev.had_error do return Ct_Value{}
-		return ct_pointer_load(ev, pv, file_index, tok, "arena exhausted during #run unaligned_load")
+		return ct_pointer_load(ev, pv, file_index, tok, "arena exhausted during #run unaligned_load", arg_list)
 	}
 	if bi == BUILTIN_UNALIGNED_STORE {
 		a1 := arg_list
@@ -5150,7 +5255,7 @@ ct_eval_intrinsic :: proc(ev: ^Ct_Eval, file_index: File_Id, name: string, arg_l
 		pv := ct_eval_pointer(ev, file_index, a1)
 		vv := ct_eval_expr(ev, file_index, a2, TYPE_INVALID)
 		if ev.had_error do return Ct_Value{}
-		ct_pointer_store(ev, pv, vv, file_index, tok, "arena exhausted during #run unaligned_store")
+		ct_pointer_store(ev, pv, vv, file_index, tok, "arena exhausted during #run unaligned_store", a2)
 		return Ct_Value{kind = .Int, type_id = TYPE_VOID, int_val = 0}
 	}
 	if bi == BUILTIN_PTR_OFFSET {
@@ -5295,7 +5400,7 @@ ct_eval_intrinsic :: proc(ev: ^Ct_Eval, file_index: File_Id, name: string, arg_l
 	if bi == BUILTIN_VOLATILE_LOAD || bi == BUILTIN_ATOMIC_LOAD {
 		pv := ct_eval_pointer(ev, file_index, arg_list)
 		if ev.had_error do return Ct_Value{}
-		return ct_pointer_load(ev, pv, file_index, tok, "arena exhausted during #run volatile_load")
+		return ct_pointer_load(ev, pv, file_index, tok, "arena exhausted during #run volatile_load", arg_list)
 	}
 	if bi == BUILTIN_VOLATILE_STORE || bi == BUILTIN_ATOMIC_STORE || bi == BUILTIN_ATOMIC_ADD || bi == BUILTIN_ATOMIC_SUB || bi == BUILTIN_ATOMIC_AND || bi == BUILTIN_ATOMIC_OR || bi == BUILTIN_ATOMIC_XOR || bi == BUILTIN_ATOMIC_NAND || bi == BUILTIN_ATOMIC_EXCHANGE {
 		a1 := arg_list
@@ -5305,10 +5410,10 @@ ct_eval_intrinsic :: proc(ev: ^Ct_Eval, file_index: File_Id, name: string, arg_l
 		if ev.had_error do return Ct_Value{}
 		if pv.kind != .Pointer do return Ct_Value{}
 		if bi == BUILTIN_VOLATILE_STORE || bi == BUILTIN_ATOMIC_STORE {
-			ct_pointer_store(ev, pv, vv, file_index, tok, "arena exhausted during #run volatile_store")
+			ct_pointer_store(ev, pv, vv, file_index, tok, "arena exhausted during #run volatile_store", a2)
 			return Ct_Value{kind = .Int, type_id = TYPE_VOID, int_val = 0}
 		}
-		old := ct_pointer_load(ev, pv, file_index, tok, "arena exhausted during #run atomic access")
+		old := ct_pointer_load(ev, pv, file_index, tok, "arena exhausted during #run atomic access", a1)
 		if ev.had_error do return Ct_Value{}
 		updated := vv
 		if bi == BUILTIN_ATOMIC_NAND {
@@ -5322,7 +5427,7 @@ ct_eval_intrinsic :: proc(ev: ^Ct_Eval, file_index: File_Id, name: string, arg_l
 			updated = ct_apply_scalar_binary(ev, file_index, tok, op, old, vv)
 		}
 		if ev.had_error do return Ct_Value{}
-		ct_pointer_store(ev, pv, updated, file_index, tok, "arena exhausted during #run atomic access")
+		ct_pointer_store(ev, pv, updated, file_index, tok, "arena exhausted during #run atomic access", a2)
 		return old
 	}
 	if bi == BUILTIN_ATOMIC_CAS {
@@ -5333,10 +5438,10 @@ ct_eval_intrinsic :: proc(ev: ^Ct_Eval, file_index: File_Id, name: string, arg_l
 		exp_v := ct_eval_expr(ev, file_index, a2, TYPE_INVALID)
 		des_v := ct_eval_expr(ev, file_index, a3, TYPE_INVALID)
 		if ev.had_error do return Ct_Value{}
-		old := ct_pointer_load(ev, pv, file_index, tok, "arena exhausted during #run atomic_compare_exchange") if pv.kind == .Pointer else Ct_Value{}
+		old := ct_pointer_load(ev, pv, file_index, tok, "arena exhausted during #run atomic_compare_exchange", a1) if pv.kind == .Pointer else Ct_Value{}
 		if ev.had_error do return Ct_Value{}
 		ok := old.int_val == exp_v.int_val
-		if ok && pv.kind == .Pointer do ct_pointer_store(ev, pv, des_v, file_index, tok, "arena exhausted during #run atomic_compare_exchange")
+		if ok && pv.kind == .Pointer do ct_pointer_store(ev, pv, des_v, file_index, tok, "arena exhausted during #run atomic_compare_exchange", a3)
 		tup := type_pair_tuple(p, old.type_id, TYPE_BOOL)
 		first := ct_pool_alloc(ev, 2, file_index, tok)
 		if ev.had_error do return Ct_Value{}
@@ -8312,6 +8417,7 @@ ct_eval_expr_slice :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expecte
 				tmp, tmp_ok := ct_step_bytes(ev, total_bytes, file_index, n.token, "arena exhausted during #run byte slice")
 				if !tmp_ok do return Ct_Value{}
 				ct_value_to_bytes(ev, lv, tmp, 0)
+				if !ct_address_check(ev, file_index, n.token, n.a) do return Ct_Value{}
 				for i in u32(0) ..< count {
 					bidx := lo + i64(i)
 					bval := tmp[bidx] if (bidx >= 0 && bidx < i64(len(tmp))) else u8(0)
@@ -8343,6 +8449,7 @@ ct_eval_expr_slice :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expecte
 				tmp, tmp_ok := ct_step_bytes(ev, total_bytes, file_index, n.token, "arena exhausted during #run byte slice")
 				if !tmp_ok do return Ct_Value{}
 				ct_mem_read_bytes(ev, bv, tmp)
+				if !ct_address_check(ev, file_index, n.token, n.a) do return Ct_Value{}
 				for i in u32(0) ..< count {
 					bidx := lo + i64(i)
 					bval := tmp[bidx] if (bidx >= 0 && bidx < i64(len(tmp))) else u8(0)
