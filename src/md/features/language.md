@@ -289,7 +289,7 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 
 ## The prelude
 
-- **Some types of the language are formula code.** The compiler loads a source module `base:builtin` from text that it holds, after the modules of the source, and looks a name up there after the names of the language. `Maybe :: union($T: typeid) { T }` is its first declaration. The integers of little-endian bytes of Odin, `u16le` to `u64le` and `i16le` to `i64le`, are distinct types there: the target has these bytes. Reason: a type that formula can write needs no code in the compiler.
+- **A conversion to an instance of a parametric type** is a conversion as `int(x)` is: `Maybe(int)(5)`, `Option(int)(5)`, in a body, in a constant of the file or of a body, and in `#run` (`call_names_parametric_type`: a call whose callee is `Maybe`, `Atomic` or a polymorphic type of the module or of an import). Until 2026-12-10 the check and the interpreter took `Maybe(int)` for a call of a procedure, and the inference of the type of a constant did not know the form, so `M :: Maybe(int)(5)` had no type and no error (`tests/parametric_type_conversions.fm`).- **Some types of the language are formula code.** The compiler loads a source module `base:builtin` from text that it holds, after the modules of the source, and looks a name up there after the names of the language. `Maybe :: union($T: typeid) { T }` is its first declaration. The integers of little-endian bytes of Odin, `u16le` to `u64le` and `i16le` to `i64le`, are distinct types there: the target has these bytes. Reason: a type that formula can write needs no code in the compiler.
 
 ## What formula drops from Odin
 
