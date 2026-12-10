@@ -227,6 +227,7 @@ infer_const_explicit_type :: proc(p: ^Program, file_index: File_Id, node: u32) -
 	if n.kind == .Expr_Branch_Hint do return TYPE_BOOL
 	if n.kind == .Expr_Cast || n.kind == .Expr_Transmute do return resolve_type_node(p, file_index, n.a)
 	if n.kind == .Expr_Directive && node_tok_text(p, file_index, n.token) == "#defined" do return TYPE_UNTYPED_BOOL
+	if n.kind == .Expr_Directive && node_tok_text(p, file_index, n.token) == "#config" && config_default_boolean(p, file_index, node) do return TYPE_UNTYPED_BOOL
 	if n.kind == .Expr_Compound && n.a != parser.NO_NODE do return resolve_compound_const_type(p, file_index, node)
 	if n.kind == .Expr_Call && n.a != parser.NO_NODE {
 		callee := f.ast.nodes[n.a]
@@ -1635,11 +1636,22 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 
 // A unary operator on the value of its operand.
 eval_const_int_unary :: proc(p: ^Program, file_index: File_Id, node: u32, operand_value: i64, operand_ok: bool) -> (value: i64, ok: bool) {
-	if !operand_ok do return 0, false
 	f := &p.files[file_index]
 	n := f.ast.nodes[node]
-	v := operand_value
 	tk := f.ast.tokens[n.token].kind
+	if tk == .Bang {
+		// `!` takes a boolean (src/md/features/language.md, "`!` takes a boolean"). Each constant expression, which no
+		// body checks, reaches this place: a declaration, `#assert`, `#if`, the length of an array, an enumeration
+		// value. An operand with no integer value is checked only when it is a float or a string: an operand of another
+		// type with no value is no constant, and the check of its body reports it.
+		operand_type := const_operand_type(p, file_index, n.a)
+		if operand_type != TYPE_INVALID && !type_is_boolean(p, operand_type) && (operand_ok || type_is_float(p, operand_type) || type_is_string(p, operand_type)) {
+			not_operand_report(p, file_index, n.a, operand_type)
+			return 0, false
+		}
+	}
+	if !operand_ok do return 0, false
+	v := operand_value
 	if tk == .Minus do return -v, true
 	if tk == .Plus do return v, true
 	if tk == .Tilde {
@@ -2007,6 +2019,7 @@ declaration_cycle_error :: proc(p: ^Program, sym_id: u32) {
 	sym := &p.symbols[sym_id]
 	if sym.cycle_reported do return
 	sym.cycle_reported = true
+	p.cycle_error_count += 1
 	program_error(p, sym.file_index, p.files[sym.file_index].ast.nodes[sym.decl_node].token, CONSTANT_DEPENDS_ON_ITSELF)
 }
 
@@ -2834,11 +2847,7 @@ eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
 				sym.const_busy = false
 				sym.const_evaluated = true
 				sym.const_value = iv
-				if f.ast.nodes[vn.b].kind == .Expr_Bool {
-					sym.type_id = TYPE_UNTYPED_BOOL
-				} else {
-					sym.type_id = TYPE_UNTYPED_INT
-				}
+				sym.type_id = TYPE_UNTYPED_BOOL if config_default_boolean(p, fi, val_node) else TYPE_UNTYPED_INT
 				return iv, true
 			}
 			s, sok := eval_const_string(p, fi, val_node)
@@ -2961,11 +2970,22 @@ eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
 	}
 
 	// Determine explicit or inferred concrete type of constant if any.
+	errors_before := p.error_count
+	cycles_before := p.cycle_error_count
 	explicit_type := compound_bs_type
 	if n.a != parser.NO_NODE {
 		explicit_type = resolve_type_node(p, fi, n.a)
 	} else if explicit_type == TYPE_INVALID {
 		explicit_type = infer_const_explicit_type(p, fi, val_node)
+	}
+	// A type or a value that gave an error is evaluated once: the constant has the invalid type, so neither a second
+	// evaluation nor a use gives a second error (src/md/features/diagnostics.md, "One fault gives one error"). A constant
+	// that met a cycle is evaluated again, so that each constant of the cycle gets its own error.
+	if p.error_count > errors_before && p.cycle_error_count == cycles_before && !p.suppress_errors {
+		sym.const_busy = false
+		sym.const_evaluated = true
+		sym.type_id = TYPE_INVALID
+		return 0, false
 	}
 
 	if explicit_type != TYPE_INVALID && type_is_float(p, explicit_type) {
@@ -2982,6 +3002,12 @@ eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
 
 	val, cok := eval_const_int(p, fi, val_node)
 	if !cok {
+		if p.error_count > errors_before && p.cycle_error_count == cycles_before && !p.suppress_errors {
+			sym.const_busy = false
+			sym.const_evaluated = true
+			sym.type_id = TYPE_INVALID
+			return 0, false
+		}
 		sval, sok := eval_const_string(p, fi, val_node)
 		if sok {
 			sym.const_busy = false
@@ -3019,6 +3045,69 @@ eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
 		sym.type_id = TYPE_UNTYPED_INT
 	}
 	return val, true
+}
+
+// The type of the operand `node` of `!` in a constant expression: the type of a name, its explicit type, else the type
+// of a literal. An arithmetic operator or a sign has the type of its left operand. TYPE_INVALID when it is not known, and
+// then the check of `!` lets it pass.
+@(private = "file")
+const_operand_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
+	f := &p.files[file_index]
+	current := node
+	for current != parser.NO_NODE {
+		n := f.ast.nodes[current]
+		if n.kind == .Expr_Ident do return const_name_type(p, file_index, current)
+		explicit := infer_const_explicit_type(p, file_index, current)
+		if explicit != TYPE_INVALID do return explicit
+		#partial switch n.kind {
+		case .Expr_Int:
+			return TYPE_UNTYPED_INT
+		case .Expr_Float:
+			return TYPE_UNTYPED_FLOAT
+		case .Expr_String:
+			return TYPE_UNTYPED_STRING
+		case .Expr_Unary, .Expr_Binary:
+			current = n.a
+		case:
+			return TYPE_INVALID
+		}
+	}
+	return TYPE_INVALID
+}
+
+// The type of the name `node` in a constant expression, found in the order of `eval_const_int`: a local of a body has
+// none, a constant of a body has the type of its value, then the value of a polymorphic parameter, a constant of the
+// interpreter (no type), a member of the enumeration that the checker reads, and a constant of the module.
+// TYPE_INVALID when it is not known.
+@(private = "file")
+const_name_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
+	f := &p.files[file_index]
+	if int(node) < len(f.node_symbols) {
+		symbol := f.node_symbols[node]
+		if symbol >= LOCAL_SYMBOL_BASE || node_sym_is_using_field(symbol) do return TYPE_INVALID
+		if node_sym_is_ct(symbol) do return p.ct_values[symbol - CT_SYMBOL_BASE].type_id
+	}
+	name := node_tok_text(p, file_index, f.ast.nodes[node].token)
+	bound_type, _, bound := lookup_poly_val_binding(p, name)
+	if bound do return bound_type
+	for index := int(p.local_const_count) - 1; index >= 0; index -= 1 {
+		if p.local_const_names[index] == name do return TYPE_INVALID
+	}
+	if p.current_enum_type != TYPE_INVALID {
+		if _, found := lookup_enum_member(p, p.current_enum_type, name); found do return p.current_enum_type
+	}
+	symbol := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
+	if symbol != 0 && p.symbols[symbol].kind == .Const do return p.symbols[symbol].type_id
+	return TYPE_INVALID
+}
+
+// True when the default of the `#config` directive `node` is a boolean expression, so that the value of the directive is
+// a boolean (src/md/features/language.md, "`#config(NAME, default)` has the type of its default").
+config_default_boolean :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
+	default_node := p.files[file_index].ast.nodes[node].b
+	if default_node == parser.NO_NODE do return false
+	default_type := const_operand_type(p, file_index, default_node)
+	return default_type != TYPE_INVALID && type_is_boolean(p, default_type)
 }
 
 resolve_compound_const_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
