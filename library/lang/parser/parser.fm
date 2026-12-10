@@ -304,9 +304,11 @@ Parser :: struct {
 	// The compound literal whose `{` `parse_primary` read for the expression machine of `parse_binary`, which parses
 	// its elements (`open_compound_literal`).
 	deferred_compound: u32,
-	// The nests of expressions and blocks in progress (`PARSE_RECURSION_DEPTH`): `parse_expression`, the prefix
-	// operators of `parse_unary`, `or_else` in `parse_binary`, and `parse_block`.
+	// The nests of expressions in progress (`PARSE_RECURSION_DEPTH`): `parse_expression`, the prefix operators of
+	// `parse_unary`, and `or_else` in `parse_binary`.
 	depth: u32,
+	// The blocks and statements in progress, one in another (`STATEMENT_NEST_LIMIT`).
+	statement_depth: u32,
 	// Record the span of each statement and each expression, as of each declaration: a tool that cuts them asks it,
 	// and the compiler does not pay it. The recursive parse and the machines past `PARSE_RECURSION_DEPTH` record the
 	// same spans.
@@ -1990,10 +1992,10 @@ parse_postfix_loop :: proc(p: ^Parser, primary: u32, allow_compound: bool) -> u3
 @(private = "file")
 UNARY_ONLY_PRECEDENCE :: 7
 
-// The parser recurses this deep, then parses the rest of a nest with an explicit stack: an expression with
-// `parse_binary_machine`, a nest of blocks with `parse_block_chain`. The native stack of the parser has a bound, and
-// the depth of an expression or of a nest of blocks is bounded by memory
-// (src/md/infrastructure/compiler_architecture.md, "The job system"). Both forms make the same nodes in the same order.
+// The parser recurses this deep, then parses the rest of an expression with an explicit stack
+// (`parse_binary_machine`). The native stack of the parser has a bound, and the depth of an expression is bounded by
+// memory (src/md/infrastructure/compiler_architecture.md, "The job system"). Both forms make the same nodes in the
+// same order.
 @(private = "file")
 PARSE_RECURSION_DEPTH :: u32(64)
 
@@ -2481,25 +2483,9 @@ parse_where_clauses :: proc(p: ^Parser) -> u32 {
 	return head
 }
 
-// A block whose statements the parser is reading.
-@(private = "file")
-Block_Frame :: struct {
-	block: u32,
-	head:  u32,
-	tail:  u32,
-}
-
-@(private = "file")
-block_open :: proc(p: ^Parser) -> Block_Frame #no_bounds_check {
-	open_tok := expect(p, .Left_Brace, "expected '{'")
-	return Block_Frame{block = node_new(p, .Stmt_Block, open_tok)}
-}
-
-// Parses a block, by recursion until `PARSE_RECURSION_DEPTH`, then with `parse_block_chain`.
 @(private = "file")
 parse_block :: proc(p: ^Parser) -> u32 #no_bounds_check {
-	if p.depth >= PARSE_RECURSION_DEPTH do return parse_block_chain(p)
-	p.depth += 1
+	if !statement_nest_enter(p) do return NO_NODE
 	open_tok := expect(p, .Left_Brace, "expected '{'")
 	block := node_new(p, .Stmt_Block, open_tok)
 	head := NO_NODE
@@ -2518,56 +2504,8 @@ parse_block :: proc(p: ^Parser) -> u32 #no_bounds_check {
 	}
 	_ = expect(p, .Right_Brace, "expected '}'")
 	p.nodes[block].a = head
-	p.depth -= 1
+	p.statement_depth -= 1
 	return block
-}
-
-// Parses a nest of blocks. A statement that is a block with no attribute (`{ { ... } }`) opens a frame on an explicit
-// stack instead of a call, so the depth of a nest of blocks is bounded by memory (src/md/infrastructure/
-// compiler_architecture.md, "The job system"). A statement with a block of its own (`if`, `for`, ...) parses it through
-// `parse_block`.
-@(private = "file")
-parse_block_chain :: proc(p: ^Parser) -> u32 #no_bounds_check {
-	inline_frames: [FRAMES_INLINE]Block_Frame = ---
-	stack := Frame_Stack(Block_Frame){frames = inline_frames[:], parser = p}
-	frame_push(&stack, block_open(p))
-	result := NO_NODE
-	for {
-		top := &stack.frames[stack.count - 1]
-		statement := NO_NODE
-		closed := peek_kind(p) == .Right_Brace || peek_kind(p) == .End_Of_File || p.had_error
-		if !closed {
-			skip_semicolons(p)
-			closed = peek_kind(p) == .Right_Brace
-		}
-		if closed {
-			_ = expect(p, .Right_Brace, "expected '}'")
-			p.nodes[top.block].a = top.head
-			statement = top.block
-			stack.count -= 1
-			if stack.count == 0 {
-				result = statement
-				break
-			}
-			// The block is a statement of the block around it, with the span that `parse_statement` records.
-			if p.record_spans do node_span_set(p, statement, p.nodes[statement].token)
-			top = &stack.frames[stack.count - 1]
-		} else if peek_kind(p) == .Left_Brace {
-			frame_push(&stack, block_open(p))
-			continue
-		} else {
-			statement = parse_statement(p)
-		}
-		list_append(p, &top.head, &top.tail, statement)
-		if !p.had_error && peek_kind(p) != .Semicolon && peek_kind(p) != .Right_Brace && peek_kind(p) != .End_Of_File {
-			if p.cursor > 0 && !has_newline_between(p, p.cursor - 1, p.cursor) {
-				parser_fail(p, "expected the end of the statement")
-			}
-		}
-		skip_semicolons(p)
-	}
-	if stack.grown != nil do frame_stack_free(&stack)
-	return result
 }
 
 @(private = "file")
@@ -2716,8 +2654,28 @@ parse_simple_statement :: proc(p: ^Parser, allow_compound: bool) -> u32 #no_boun
 	return stmt
 }
 
+// The blocks and statements of a body, one in another: a block, `if`, a loop, `do`, `else if`. Each walk of a body
+// (the checker, the lowering, the backends) recurses at most once for each of them, with frames of up to 6.5 KiB
+// (`check_stmt`), so 256 of them take at most a quarter of the 8 MiB stack of a thread. A fixed limit with an error,
+// not an explicit stack in each walk: the deepest code of the repository, the chain of about 100 `else if` of
+// `check_expr`, nests less than half as deep (src/md/infrastructure/compiler_architecture.md, "The job system").
+STATEMENT_NEST_LIMIT :: u32(256)
+STATEMENT_NEST_ERROR :: "blocks and statements nest deeper than 256 levels"
+
+// Opens a block or a statement in the one that the parser reads; false past `STATEMENT_NEST_LIMIT`, with the error.
+@(private = "file")
+statement_nest_enter :: proc(p: ^Parser) -> bool {
+	if p.statement_depth >= STATEMENT_NEST_LIMIT {
+		parser_fail(p, STATEMENT_NEST_ERROR)
+		return false
+	}
+	p.statement_depth += 1
+	return true
+}
+
 @(private = "file")
 parse_statement :: proc(p: ^Parser) -> u32 {
+	if !statement_nest_enter(p) do return NO_NODE
 	attr_flags := u64(0)
 	attr_notes := NO_NODE
 	start := p.cursor
@@ -2730,6 +2688,7 @@ parse_statement :: proc(p: ^Parser) -> u32 {
 		if attr_flags != 0 do p.nodes[node].flags |= attr_flags
 		if attr_notes != NO_NODE do p.nodes[node].notes = attr_notes
 	}
+	p.statement_depth -= 1
 	return node
 }
 
