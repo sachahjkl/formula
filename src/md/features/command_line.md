@@ -71,6 +71,15 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
 - **`--format json`** writes the same events as one JSON object per line: `phase`, `progress`, `diagnostic` (with its place, its length, its labels and its suggestions with their replacement), `result`. Its fields are stable after 1.0.
 - **Decoration needs a terminal.** With no terminal (a pipe, a file, CI), the plain reporter writes the same words as plain lines, one for each phase, then the result (scene 4 of [recordings.md](recordings.md)); the live region does not exist. On a terminal with `NO_COLOR` or `--color never`, the terminal reporter keeps its live region and its glyphs, with no color.
 
+### formulatool
+
+- **`formulatool`, the project tool, reads its command line with `std:command_line` and draws its help and its errors with `std:term`**, as `formula` does ([terminal.md](terminal.md): rich output is a library, not a part of each program). Its commands are the fields of one record (`tools/formulatool/src/main.fm`), each with the record of its options, so its help, the help of each command, the closest name of a mistyped command or flag and the errors come from the same records. Until 2026-12-10 it compared each word by hand: a mistyped command or flag printed the whole usage, a hand-written string of 40 lines that had drifted from the options.
+- **A command name is the name of its field with `-` for `_`**: `docs-verify`, `modus-tests`, `windows-exports`, `test-step`, as a flag is. The steps of the full suite keep their names (`self_tool`, `modus_tests`): they are values of `test-step`, not commands.
+- **The root of the repository is the global flag `--root <folder>`**, `.` by default, in place of an optional positional `[root]` in each command. `test [target]` and `bench [name...]` guessed whether their first word was a root or a target by looking for `tests/` or `benchmarks/` in it; a flag needs no guess.
+- **`bench --compare <old> <new>`** reads its two names as the paths of two results files.
+- **`migrate` dry-runs by default**: `--apply` writes, `--check` fails on a finding, `--rule <name>` keeps one rule (`all` by default).
+- **A message of `formulatool` starts with `formulatool:`**, the name of the program that writes it; until 2026-12-10 each one started with `formula:`.
+- Not yet: the live region of `formulatool test` and its steps as events of `std:trace` drawn by `std:term`, as `formula test` draws its files; it prints plain lines today.
 ### Steps 1 and 2 as built
 
 Decided on 2026-12-10 while building steps 1 and 2. Each point names what the design above left open, or where the language forced a choice.

@@ -736,7 +736,7 @@
 		let prevCursorCol = -1;
 
 		// `?t=<seconds>` opens the player at that time, paused: a link to a moment of the recording, and the check of
-		// `formulatool record_demo`, which reads the screen at a time in a headless browser.
+		// `formulatool record-demo`, which reads the screen at a time in a headless browser.
 		const startParameter = new URLSearchParams(window.location.search).get("t");
 		const startAt = startParameter === null ? NaN : Number(startParameter);
 
