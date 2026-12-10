@@ -149,6 +149,10 @@ Scope_Binding :: struct {
 	depth:          u32,
 	scope_id:       Scope_Id,
 	is_scope_param: bool,
+	// A variable that no expression has read yet (`body_add_variable`). The first read clears it; the pop of its scope
+	// records a variable that kept it (`Local_Info.unread`). The lookup has the binding in hand, so the read costs a test
+	// of this byte, where a mark in `Local_Info` cost a load of the local at each lookup.
+	unread:         bool,
 	bound_scope_id: Scope_Id,
 }
 
@@ -327,8 +331,8 @@ Body_Checker :: struct {
 	in_pure_proc:         bool,
 	// The name that `check_expr` checks is the target of an assignment, which writes its variable and reads nothing.
 	assignment_target:    bool,
-	// The variables of the body that no expression reads yet: the pass of the warnings reads the body only when some are
-	// left (`Symbol_Info.unread_variable`).
+	// The variables of the body that the pop of their scope found unread: the pass of the warnings reads the body only
+	// when there are some (`SYMBOL_MARK_UNREAD_VARIABLE`).
 	unread_variables:     u32,
 	// The argument of `windows.available` is checked: a name of a weak import there is no use (`import_reference`).
 	in_import_available:  bool,
@@ -592,7 +596,7 @@ check_assignment_target :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id)
 	return result
 }
 
-body_alloc_local_only :: proc(bc: ^Body_Checker, name: string, tid: Type_Id, is_param: bool, param_index: u32, is_ref: bool = false, variable: bool = false) -> u32 {
+body_alloc_local_only :: proc(bc: ^Body_Checker, name: string, tid: Type_Id, is_param: bool, param_index: u32, is_ref: bool = false) -> u32 {
 	p := bc.program
 	concrete := type_default_concrete(p, tid)
 	ensure_type_layout(p, concrete)
@@ -616,7 +620,6 @@ body_alloc_local_only :: proc(bc: ^Body_Checker, name: string, tid: Type_Id, is_
 		is_param     = is_param,
 		is_ref       = is_ref,
 		param_index  = param_index,
-		variable     = variable,
 	}
 	return lid
 }
@@ -702,20 +705,34 @@ body_declare_failed_constant :: proc(bc: ^Body_Checker, name: string, token: u32
 	bc.local_const_count += 1
 }
 
-body_add_local :: proc(bc: ^Body_Checker, name: string, tid: Type_Id, is_param: bool, param_index: u32, is_ref: bool = false, variable: bool = false) -> u32 {
+body_add_local :: proc(bc: ^Body_Checker, name: string, tid: Type_Id, is_param: bool, param_index: u32, is_ref: bool = false) -> u32 {
 	body_ensure_root_scope(bc)
-	lid := body_alloc_local_only(bc, name, tid, is_param, param_index, is_ref, variable)
+	lid := body_alloc_local_only(bc, name, tid, is_param, param_index, is_ref)
 	if name != "_" {
-		if variable do bc.unread_variables += 1
 		body_binding_push(bc, Scope_Binding{
 			name     = name,
 			local_id = lid,
 			depth    = bc.scope_depth,
 			scope_id = bc.current_scope,
 		})
-	} else if variable {
-		// A name `_` binds nothing, reads nothing and gives no warning.
-		bc.program.locals[lid].variable = false
+	}
+	return lid
+}
+
+// Adds a variable that the program declares (`x := 1`, `x: int`, the names of a `for`): the warning of a variable
+// that nothing reads names it unless an expression reads it before the end of its scope. A parameter, a binding of a
+// pattern and a local of the compiler are added by `body_add_local`. A name `_` binds nothing and gives no warning.
+body_add_variable :: proc(bc: ^Body_Checker, name: string, tid: Type_Id, is_ref: bool = false) -> u32 {
+	body_ensure_root_scope(bc)
+	lid := body_alloc_local_only(bc, name, tid, false, 0, is_ref)
+	if name != "_" {
+		body_binding_push(bc, Scope_Binding{
+			name     = name,
+			local_id = lid,
+			depth    = bc.scope_depth,
+			scope_id = bc.current_scope,
+			unread   = true,
+		})
 	}
 	return lid
 }
@@ -782,21 +799,31 @@ body_lookup_local_binding :: proc(bc: ^Body_Checker, name: string) -> (binding_i
 // The local that `name` names in the scope of `bc`. Each lookup but that of the target of an assignment reads the
 // local, for the warning of a variable that nothing reads (src/md/features/diagnostics.md, "Warnings"): a name in an
 // expression, a type (`type_of(r.field)`), a capture or a constant. A lookup that only asks whether a local exists then
-// counts as a read, which can hide a warning and never gives a wrong one. The lookup runs for each name of each body:
-// a binding holds an index that `body_add_local` gave, so no bound is checked.
+// counts as a read, which can hide a warning and never gives a wrong one.
 body_lookup_local :: proc(bc: ^Body_Checker, name: string) -> (local_id: u32, found: bool) #no_bounds_check {
 	idx, ok := body_lookup_local_binding(bc, name)
 	if !ok do return 0, false
 	binding := &body_bindings(bc)[idx]
 	if binding.is_scope_param do return 0, false
-	local := &bc.program.locals[binding.local_id]
-	// Only the first read writes the mark. A write through a reference (`for &v in values { v = 0 }`) is a use of the
-	// reference.
-	if !local.read && (!bc.assignment_target || local.is_ref || local.is_soa_ref) {
-		local.read = true
-		if local.variable do bc.unread_variables -= 1
-	}
+	if binding.unread do body_binding_read(bc, binding)
 	return binding.local_id, true
+}
+
+// The first read of the variable of `binding`. The target of an assignment reads nothing, but a write through a
+// reference (`for &v in values { v = 0 }`) is a use of the reference.
+body_binding_read :: proc(bc: ^Body_Checker, binding: ^Scope_Binding) #no_bounds_check {
+	if bc.assignment_target {
+		local := &bc.program.locals[binding.local_id]
+		if !local.is_ref && !local.is_soa_ref do return
+	}
+	binding.unread = false
+}
+
+// Records the variable of `binding`, whose scope ends, when no expression read it: the warning of a variable that
+// nothing reads names it.
+body_binding_end :: proc(bc: ^Body_Checker, binding: ^Scope_Binding) #no_bounds_check {
+	bc.program.locals[binding.local_id].unread = true
+	bc.unread_variables += 1
 }
 
 body_lookup_local_const_in_scope :: proc(bc: ^Body_Checker, start_scope: Scope_Id, name: string, local_only: bool) -> (idx: int, found: bool) {
@@ -844,6 +871,7 @@ body_pop_scope :: proc(bc: ^Body_Checker) {
 	bindings := body_bindings(bc)
 	for bc.scope_count > 0 && bindings[bc.scope_count - 1].depth == bc.scope_depth {
 		bc.scope_count -= 1
+		if bindings[bc.scope_count].unread do body_binding_end(bc, &bindings[bc.scope_count])
 	}
 	for bc.local_const_count > 0 && bc.local_consts[bc.local_const_count - 1].depth == bc.scope_depth {
 		bc.local_const_count -= 1
@@ -1364,11 +1392,12 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			}
 			// A static local is storage that a nested procedure reads by its name, as a local of its own body: no
 			// warning of a variable that nothing reads.
-			lid := body_add_local(bc, vname, var_type, false, 0, variable = (n.flags & (parser.NODE_FLAG_STATIC | parser.NODE_FLAG_THREAD_LOCAL)) == 0)
+			is_static := (n.flags & (parser.NODE_FLAG_STATIC | parser.NODE_FLAG_THREAD_LOCAL)) != 0
+			lid := body_add_local(bc, vname, var_type, false, 0) if is_static else body_add_variable(bc, vname, var_type)
 			if n.c != parser.NO_NODE && expr_holds_local_closure(p, bc.file_index, n.c) {
 				p.locals[lid].holds_local_closure = true
 			}
-			if (n.flags & (parser.NODE_FLAG_STATIC | parser.NODE_FLAG_THREAD_LOCAL)) != 0 {
+			if is_static {
 				if p.parallel_mode {
 					p.parallel_abort = true
 					return
@@ -1424,7 +1453,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 					program_error(p, bc.file_index, fn.token, "Scope is a compile-time-only type and can only be used in #expand parameters")
 					return
 				}
-				lid := body_add_local(bc, vname, vt, false, 0, variable = true)
+				lid := body_add_variable(bc, vname, vt)
 				f.node_symbols[lhs_cur] = LOCAL_SYMBOL_BASE + lid
 				f.node_types[lhs_cur] = p.locals[lid].type_id
 				lhs_cur = fn.next
@@ -1448,7 +1477,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			for cur != parser.NO_NODE {
 				fn := f.ast.nodes[cur]
 				vname := node_tok_text(p, bc.file_index, fn.token)
-				lid := body_add_local(bc, vname, vt, false, 0, variable = true)
+				lid := body_add_variable(bc, vname, vt)
 				f.node_symbols[cur] = LOCAL_SYMBOL_BASE + lid
 				f.node_types[cur] = p.locals[lid].type_id
 				cur = fn.next
@@ -1487,7 +1516,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				fn := f.ast.nodes[cur]
 				vname := node_tok_text(p, bc.file_index, fn.token)
 				ft := p.fields[rt.first_field + idx].type_id
-				lid := body_add_local(bc, vname, ft, false, 0, variable = true)
+				lid := body_add_variable(bc, vname, ft)
 				f.node_symbols[cur] = LOCAL_SYMBOL_BASE + lid
 				f.node_types[cur] = p.locals[lid].type_id
 				idx += 1
@@ -1534,9 +1563,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			op_tk := f.ast.tokens[n.token].kind
 			slice_elem_t, is_num_slice := type_is_numeric_slice(p, lt)
 			// `values += 1` on a slice writes its elements through it: a use of the slice.
-			if is_num_slice && op_tk != .Assign && lhs_n.kind == .Expr_Ident && f.node_symbols[n.a] >= LOCAL_SYMBOL_BASE && f.node_symbols[n.a] - LOCAL_SYMBOL_BASE < p.local_count {
-				p.locals[f.node_symbols[n.a] - LOCAL_SYMBOL_BASE].read = true
-			}
+			if is_num_slice && op_tk != .Assign && lhs_n.kind == .Expr_Ident do _, _ = body_lookup_local(bc, node_tok_text(p, bc.file_index, lhs_n.token))
 			rhs_n := f.ast.nodes[n.b]
 			is_slice_elemwise := false
 			if is_num_slice && op_tk != .Assign {
@@ -1690,7 +1717,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			en := f.ast.nodes[n.a]
 			if en.kind == .Expr_Call {
 				csym := f.node_symbols[n.a]
-				if n.next != parser.NO_NODE && (csym == BUILTIN_SYMBOL_BASE + BUILTIN_TRAP || csym == BUILTIN_SYMBOL_BASE + BUILTIN_PANIC) do body_mark_statement_after_end(bc)
+				if (csym == BUILTIN_SYMBOL_BASE + BUILTIN_TRAP || csym == BUILTIN_SYMBOL_BASE + BUILTIN_PANIC) && n.next != parser.NO_NODE do body_mark_statement_after_end(bc)
 				if csym > 0 && csym < CT_SYMBOL_BASE && p.symbols[csym].require_results {
 					program_error_named(p, bc.file_index, en.token, "the result of ", node_tok_text(p, bc.file_index, f.ast.nodes[en.a].token), " is not used: it has `@(require_results)`")
 				}
@@ -1904,7 +1931,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			bc.parallel_depth += 1
 		}
 		idx_name := node_tok_text(p, bc.file_index, n.token)
-		lid := body_add_local(bc, idx_name, iter_type, false, 0, variable = true)
+		lid := body_add_variable(bc, idx_name, iter_type)
 		f.node_symbols[node] = LOCAL_SYMBOL_BASE + lid
 		f.node_types[node] = iter_type
 		bc.loop_depth += 1
@@ -1968,14 +1995,14 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		}
 		by_ref := (n.flags & parser.NODE_FLAG_BY_REF) != 0
 		val_name := node_tok_text(p, bc.file_index, n.token)
-		vlid := body_add_local(bc, val_name, elem_type, false, 0, by_ref, variable = true)
+		vlid := body_add_variable(bc, val_name, elem_type, by_ref)
 		if t.is_soa && by_ref {
 			p.locals[vlid].is_soa_ref = true
 			p.locals[vlid].soa_iter_type = t_tid
 		}
 		idx_name := "_"
 		if n.a != 0 do idx_name = node_tok_text(p, bc.file_index, n.a - 1)
-		ilid := body_add_local(bc, idx_name, idx_type, false, 0, variable = true)
+		ilid := body_add_variable(bc, idx_name, idx_type)
 		// Store val_lid in node_symbols[node]; idx_lid is always val_lid + 1.
 		// Array, slice, string, and rel_slice loops allocate `__for_iter` at val_lid + 2 so the
 		// iterable expression is evaluated once before the loop. Enum-indexed arrays and slices
@@ -2091,7 +2118,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			bn := f.ast.nodes[bind_nodes[i]]
 			bname := node_tok_text(p, bc.file_index, bn.token)
 			by_ref := (bn.flags & parser.NODE_FLAG_BY_REF) != 0
-			vlid := body_add_local(bc, bname, elem_types[i], false, 0, by_ref, variable = true)
+			vlid := body_add_variable(bc, bname, elem_types[i], by_ref)
 			f.node_symbols[bind_nodes[i]] = LOCAL_SYMBOL_BASE + vlid
 			f.node_types[bind_nodes[i]] = elem_types[i]
 			if i == 0 do first_vlid = vlid
@@ -2101,7 +2128,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		if has_trailing_idx {
 			idx_name = node_tok_text(p, bc.file_index, f.ast.nodes[bind_nodes[iter_count]].token)
 		}
-		ilid := body_add_local(bc, idx_name, zip_idx_type, false, 0, variable = has_trailing_idx)
+		ilid := body_add_variable(bc, idx_name, zip_idx_type) if has_trailing_idx else body_add_local(bc, idx_name, zip_idx_type, false, 0)
 		if has_trailing_idx {
 			f.node_symbols[bind_nodes[iter_count]] = LOCAL_SYMBOL_BASE + ilid
 			f.node_types[bind_nodes[iter_count]] = zip_idx_type
