@@ -30,14 +30,21 @@ Found_Warnings :: struct {
 check_warnings :: proc(p: ^Program) {
 	if p.parallel_mode || p.in_codegen do return
 	found := Found_Warnings{program = p}
-	for sid := u32(1); sid < p.symbol_count; sid += 1 {
+	marked := false
+	for file_index in u32(0) ..< p.file_count {
+		if p.files[file_index].marked_bodies.load(.Relaxed) != 0 {
+			marked = true
+			break
+		}
+	}
+	for sid := u32(1); marked && sid < p.symbol_count; sid += 1 {
 		sym := &p.symbols[sid]
 		// The marks first: few bodies have one.
-		if !sym.unread_variable && !sym.statement_after_end do continue
+		if (sym.marks & SYMBOL_MARKS_OF_WARNINGS) == 0 do continue
 		if sym.kind != .Proc || !sym.checked || sym.is_polymorphic || sym.is_expand || sym.is_foreign || sym.is_asm || sym.alias_target != 0 do continue
 		if !symbol_gets_warnings(p, sym) do continue
-		if sym.unread_variable do warn_unread_variables(&found, sym)
-		if sym.statement_after_end {
+		if (sym.marks & SYMBOL_MARK_UNREAD_VARIABLE) != 0 do warn_unread_variables(&found, sym)
+		if (sym.marks & SYMBOL_MARK_STATEMENT_AFTER_END) != 0 {
 			body := p.files[sym.file_index].ast.nodes[sym.decl_node].c
 			if body != parser.NO_NODE do warn_statement(&found, sym.file_index, body)
 		}
@@ -93,12 +100,14 @@ named_message :: proc(p: ^Program, before: string, name: string, after: string) 
 // that it checks, which no other worker checks, and a mark that a body that leaves its wave keeps only makes the pass read
 // that body again.
 body_mark_statement_after_end :: proc(bc: ^Body_Checker) {
-	if bc.proc_symbol != 0 do bc.program.symbols[bc.proc_symbol].statement_after_end = true
+	if bc.proc_symbol == 0 do return
+	bc.program.symbols[bc.proc_symbol].marks |= SYMBOL_MARK_STATEMENT_AFTER_END
+	bc.program.files[bc.file_index].marked_bodies.store(1, .Relaxed)
 }
 
 // Marks the body that `bc` checks: an `#if` of it skips a branch, which the check does not read.
 body_mark_skipped_branch :: proc(bc: ^Body_Checker) {
-	if bc.proc_symbol != 0 do bc.program.symbols[bc.proc_symbol].skipped_branch = true
+	if bc.proc_symbol != 0 do bc.program.symbols[bc.proc_symbol].marks |= SYMBOL_MARK_SKIPPED_BRANCH
 }
 
 // True when the body of `sym` gets warnings: code of the user, written by its author.
@@ -115,13 +124,19 @@ symbol_gets_warnings :: proc(p: ^Program, sym: ^Symbol_Info) -> bool {
 	return module_gets_warnings(p, f.module_index)
 }
 
-// True when the code of the module `module_index` gets warnings: a module of the user, not of `base:`, `std:` or
-// `formula:`.
+// True when the code of the module `module_index` gets warnings: code that the project owns. That is the root, and a
+// collection that `--collection` or `#collection` names, not `base:`, `std:` or `formula:`, and not a collection
+// that a pin of `--pins` verified, which the project does not own (src/md/features/diagnostics.md, "Warnings").
 @(private = "file")
 module_gets_warnings :: proc(p: ^Program, module_index: Module_Id) -> bool {
 	if int(module_index) >= int(p.module_count) do return false
 	collection := p.modules[module_index].collection
-	return collection != "base" && collection != "std" && collection != "formula"
+	if len(collection) == 0 do return true
+	if collection == "base" || collection == "std" || collection == "formula" do return false
+	for index in 0 ..< int(p.collection_count) {
+		if p.collections[index].name == collection do return !p.collections[index].pin_verified
+	}
+	return true
 }
 
 // Gives "the variable `count` is never read" for each variable of the body of `sym` that no expression reads, at its
@@ -135,13 +150,13 @@ warn_unread_variables :: proc(found: ^Found_Warnings, sym: ^Symbol_Info) {
 	start := uintptr(raw_data(source))
 	for lid := sym.first_local; lid < sym.first_local + sym.local_count; lid += 1 {
 		local := &p.locals[lid]
-		if !local.variable || local.read do continue
+		if !local.unread do continue
 		at := uintptr(raw_data(local.name))
 		if at < start || at + uintptr(len(local.name)) > start + uintptr(len(source)) do continue
 		offset := u32(at - start)
 		// A branch of an `#if` that the check skipped can read the variable in another build: the warning then needs a
 		// body that names the variable nowhere else.
-		if sym.skipped_branch && name_count_in_span(f, local.name, sym.span_start, sym.span_end) > 1 do continue
+		if (sym.marks & SYMBOL_MARK_SKIPPED_BRANCH) != 0 && name_count_in_span(f, local.name, sym.span_start, sym.span_end) > 1 do continue
 		found_add(found, sym.file_index, offset, u32(len(local.name)), named_message(p, "the variable ", local.name, " is never read"))
 	}
 }
@@ -189,14 +204,18 @@ module_has_init :: proc(p: ^Program, module_index: Module_Id) -> bool {
 	return false
 }
 
-// True when a token of `file` names `alias` before a `.`.
+// True when a token of `file` names `alias` before a `.`. It reads each token of the file: a test of its kind first,
+// as a `.` is rarer than a name.
 @(private = "file")
-file_names_import :: proc(file: ^Source_File, alias: string) -> bool {
+file_names_import :: proc(file: ^Source_File, alias: string) -> bool #no_bounds_check {
 	tokens := file.ast.tokens
-	for index in 0 ..< len(tokens) - 1 {
-		token := tokens[index]
-		if token.kind != .Identifier || int(token.length) != len(alias) || tokens[index + 1].kind != .Dot do continue
-		if file.ast.source[token.start:token.start + token.length] == alias do return true
+	source := file.ast.source
+	length := u32(len(alias))
+	for index in 1 ..< len(tokens) {
+		if tokens[index].kind != .Dot do continue
+		name := &tokens[index - 1]
+		if name.kind != .Identifier || name.length != length do continue
+		if source[name.start:name.start + length] == alias do return true
 	}
 	return false
 }
