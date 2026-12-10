@@ -45,6 +45,8 @@ Each word has one meaning in formula and in modus:
 
 ## The sources that a project does not own
 
+Decided on 2026-12-10 and not implemented: [vendor.md](vendor.md) replaces this section with the inputs of a project (`lexicon.lex`, `pins.lex`, `vendor/`, `formula vendor`). This section says what the compiler does today.
+
 One mechanism: the pin of modus. A project names each source module that it does not own by a pin with the fields of a pin of `pins.lex`: the address, the commit, and the tree hash of modus.
 
 - **In modus**, the source modules come as inputs of a lexicon (`lexicon.lex`, `pins.lex`; `src/md/features/lexicon_inputs.md` of modus). The recipe gives the build program each one as a tree by its hash. formula adds no second description of a source.

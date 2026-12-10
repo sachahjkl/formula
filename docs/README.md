@@ -40,7 +40,7 @@ Key flags (the flags of a command come after its name; `formula <command> --help
 - `-O` (or `--release`): enables release optimization passes.
 - `--no-simd`: disables implicit SIMD and XMM instructions.
 - `--target linux|windows|modus|wasm64p32`: selects the target OS.
-- `--os-minimum 10.0.<build>`: the oldest Windows that the program supports (`target.OS_MINIMUM`), 10.0.17763 by default.
+- `--os-minimum <version>`: the oldest system that the program supports (`target.OS_MINIMUM`): Windows `10.0.<build>`, 10.0.17763 by default, or Linux `<major>.<minor>`, 4.18 by default.
 - `--collection name=folder`: binds `#import "name:path"`.
 - `--define NAME=value` (or `-D NAME=value`): defines a `#config(NAME, default)` constant.
 - `-o <path>` (or `--out <path>`): sets the output file or build output directory.

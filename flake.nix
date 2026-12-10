@@ -180,6 +180,17 @@
           packages = shellArguments.packages ++ [pkgs.qemu_kvm];
           OVMF_FD = "${pkgs.OVMF.fd}/FV/OVMF.fd";
         });
+      # The fuzzer builds each generated program for Windows too and runs it
+      # under Wine when wine is on the path: Wine stays out of the default
+      # shell. WINEDEBUG keeps the messages of Wine out of the outputs that
+      # the fuzzer compares, and WINEDLLOVERRIDES skips the Mono and Gecko
+      # installers when Wine writes a new prefix.
+      fuzz = pkgs.mkShell (shellArguments
+        // {
+          packages = shellArguments.packages ++ [pkgs.wineWow64Packages.stable];
+          WINEDEBUG = "-all";
+          WINEDLLOVERRIDES = "mscoree,mshtml=";
+        });
       # The opt-in command record-demo records the home page with asciinema,
       # tmux and neovim, and compares the player of the site with the
       # emulator of asciinema in a headless Chromium: they stay out of the

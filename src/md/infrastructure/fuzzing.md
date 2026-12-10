@@ -2,31 +2,69 @@
 
 ## Purpose
 
-The fuzzer finds crashes, sanitizer errors, optimizer miscompilations, `#run` interpreter divergences, and clang/chibicc determinism violations. Run it with `./build/formulatool fuzz [--count N] [--seed S] [--sanitize]` from the repository root inside `nix develop`.
+The fuzzer finds the faults of the compiler that the tests miss: a program that two builds compute differently, a crash, an internal error, a build that never ends, and output bytes that depend on the schedule. The faults that hurt before it came from real code (the modules of modus), the real platform (the Windows job of CI) and reviews; the fuzzer of before ran one fixed shape of program and found none in 2,000 cases. Run it with `./build/formulatool fuzz [--count N] [--seed S] [--seconds N]`.
 
-## Two fuzzers
+The design follows Csmith and YARPGen, which find miscompiles in GCC and LLVM with random programs free of undefined behaviour, compared across compilers and levels. formula has one compiler, so the fuzzer compares the ways that this compiler builds one program.
 
-One command runs two deterministic, seedable fuzzers in order:
+## The generator
 
-1. **Crash fuzzer (lexer, parser, checker, lowering)**: generates adversarial and mutated `.fm` inputs from the seed and compiles each input in debug and `--release` modes (with `--sanitize`, using the ASan+UBSan compiler binary `build/sanitize/formula`).
-   - Inputs cover malformed UTF-8, embedded NUL bytes, deep nesting of delimiters and types, degenerate tokens, oversized literals, broken `#run`, `#insert`, `#simd`, `for #simd`, `switch`, polymorphic `where` clauses, struct literals, `transmute`, and random byte/line/token mutations of real `tests/*.fm` files.
-   - Each run must exit with code 0 or 1 within a fixed timeout. Exit code 3 (compiler fault), any signal crash, any timeout, or any AddressSanitizer, LeakSanitizer, or UndefinedBehaviorSanitizer report fails the run.
-2. **Differential optimizer and backend fuzzer (CSmith-style)**: generates valid, terminating, undefined-behavior-free Formula programs and verifies identical runtime results across four execution paths:
-   - `build/clang/formula` debug (`run`)
-   - `build/clang/formula --release` (`run`)
-   - `#run` compile-time SSA interpreter on the same `entry` procedure
-   - `build/chibicc/formula --release` (`run`)
-   - On sampled seeds, the fuzzer also compares `build/clang/formula --release code` and `build/chibicc/formula --release code` byte for byte, and runs a parallel schedule determinism gauntlet comparing `--threads 1` against `--threads 16 --chunk-tokens 16 --schedule-seed S` in both debug and `--release` modes. When `--sanitize` is active, it also executes `build/sanitize/formula --release run` and checks for sanitizer reports.
-   - Generated programs stress high register pressure (20+ live integers and floats across nested loops and `#force_no_inline` calls), complex control flow (nested `if`/`else`, dense and sparse `switch`, bounded `for` with `break`/`continue`, `defer`, short-circuit `&&`/`||`, ternary), value structs (`<= 16B` and `> 16B` returns), tagged `union`s (`switch v in u` and `switch &v in u`), `bit_set` operations (`+=`, `-=`, `in`, `card`, `.first`, `.last`, iteration), `u128`/`i128` arithmetic, fixed arrays, slices, aliasing pointer stores, bitwise operations, masked shifts, safe signed and unsigned division/remainder, integer/float casts, and `f64` arithmetic.
+`tools/formulatool/src/commands/fuzz/generator.fm` writes the text of a program from a seed (`fuzz.program_generate`). The program is valid, ends, traps nowhere, and prints a checksum of its state.
 
-## Decisions
+- **Safe by construction, not by filter.** An index is a constant under the length or `uint(e) % N`; a divisor is `(e & 0x3F) + 1`; each loop counts to a constant; a recursion counts a constant depth down; a pointer points to a local that outlives it; a slice cuts a local array inside its bounds. The rest has one meaning in the language: integers wrap, and a shift by the width or more gives 0 or the sign ([../features/language.md](../features/language.md), "Semantics"). So a run that traps is a fault of the compiler, as is a checksum that differs.
+- **A call with an effect is a statement.** The order of evaluation of operands is not part of the language, so an operand calls only a pure procedure: one that reads its parameters and the globals and writes no global. A procedure with an effect writes globals and returns two results into new locals.
+- **Each operator has an operand that holds a variable.** The checker folds an operator of constants with the rules of untyped constants: a result out of the range of its type is an error of the check, not a wrap. A literal stays in the range of its type, and a bit_field field gets a variable, never a constant past its width.
+- **The checksum** mixes each integer that each variable holds at the end of `entry` (each field, element, lane and variant), the globals and the atomic counters. A procedure with an effect mixes its locals into the global `checksum` before it returns. `main` prints 16 hexadecimal digits; with `-D FUZZ_COMPILE_TIME=true`, it prints `#run entry()`, which the interpreter computed during the build.
+- **The parts of the language** are integers of each width and sign (128 bits too), records passed by value, arrays, slices, `#soa`, `bit_field`, a union and `switch` on its variant, `#simd` vectors of 128, 256 and 512 bits, loops of four forms with `break` and `continue`, `if` chains, dense and sparse `switch`, `&&`, `||`, ternaries, procedures with up to 10 parameters (past the registers of both conventions), recursion, `defer`, procedure values, atomics, `overflow_*`, the bit intrinsics, `min` and `max`, early returns and the bytes of strings.
+- **Swarm testing** (Groce et al., ISSTA 2012). Each seed turns each part on with a chance of one half and writes the list under the header of the program. Programs differ more than with one mix of parts, and a fault of one part stops only the programs that use it. Measured on seeds 1 to 30: with every part on, 21 programs met the fault of `&~` on 128-bit integers, so no other oracle ran on them; with swarm, 8.
+- **A cost model** bounds the work of `entry`: each statement costs the product of the trips of the loops around it, and a call costs the estimate of its procedure. A call or a loop that passes `COST_BUDGET` is not written, so the interpreter of `#run` ends each program in well under a second.
 
-- **Deterministic seeds.** Every generated input comes from one 64-bit SplitMix64/Xoshiro PRNG keyed by the seed. On failure, the tool prints the exact `--seed S` flag and keeps the failing `.fm` file under `build/fuzz/` for immediate reproduction.
-- **Self-contained in `tools/formulatool`.** No external fuzzer runtime or extra dependency is required.
-- **Bounded execution.** Crash runs and differential runs execute under a per-process timeout (`timeout`), and differential loops have static iteration bounds so `#run` and native runs finish in milliseconds.
-- **Permanent regressions.** Every compiler bug that the fuzzer finds gets a minimized regression test in `tests/`.
+## The oracles
+
+Each case builds the program in each way that the host allows, all at the same time, then runs each output that prints a checksum:
+
+| Build | Must give |
+| --- | --- |
+| debug | the reference checksum |
+| `--release` (`--threads 16 --schedule-seed 1`) | the same checksum |
+| `--release --threads 1` | the same bytes as `--release` |
+| `--release --list-walks` | the same bytes as `--release` |
+| `-D FUZZ_COMPILE_TIME=true` (`#run entry()`) | the same checksum |
+| `--release --cpu x86-64-v3`, `x86-64-v4` | the same checksum, when `/proc/cpuinfo` names the features of the level |
+| `--release --target windows` under Wine | the same checksum, when `wine` is on the path of a Linux host |
+
+A build that exits with 1 and says "Your code is not the cause" is an internal error; another exit code is a crash; a build past `FUZZ_BUILD_SECONDS` is a hang. A generated program that the compiler refuses is a finding too (class `refusal`): the generator or the checker is wrong.
+
+## The mutants
+
+The crash fuzzer stays in each case. It mutates the generated program or a file of `tests/` or `tests/language/`: one to four times, it deletes, doubles or replaces a token, or a subtree of the syntax when the text parses (`std:lang/lexer`, `std:lang/parser`). It builds the mutant as an object file (`--emit obj`), so a test file with no `main` reaches the code generator. The compiler may refuse a mutant; a crash, a hang or an internal error is a finding.
+
+- **A mutant with `#run` that passes the time bound is not a hang.** The interpreter stops `#run` code only at its step limit (`CT_MAX_STEPS`, 2^32 steps), which an empty loop reaches after 738 s. A mutation that removes the step of a loop of `#run` code makes such a loop, so the fuzzer counts these mutants apart ("slow #run mutants") and reports no finding.
+
+## Findings
+
+- **A signature** names a finding: its class, and the line of the compiler that stopped (internal error), the build and its exit code (crash), the build and its error with `_` for each name (refusal), or the two builds that differ (miscompile, determinism). A fault that each build of a case meets is one finding.
+- **Reduction.** The fuzzer reduces the first three findings of each signature with `std:lang/reduce`, the delta debugging of `formula report` ([../features/command_line.md](../features/command_line.md), "Step 5"): the case keeps the finding while its declarations and statements go, its operations become operands, its calls `0`, and its `if` and `for` statements their blocks. Each try builds the case in the two builds of the finding at the same time; most candidates fail the check, in about 20 ms. Three reduced cases show whether a signature has one cause; the other findings of the signature keep their case and their seed.
+- **A reduction has a bound of 2,000 tries and 300 s**, and keeps the smallest case so far. A mutant of seed 1521 made the compiler crash after 7 to 41 s, so each try waited that long; before the bound of time, its reduction held a run for 39 minutes.
+- **What a reduction keeps.** A miscompile is kept only while both builds print a well-formed checksum that differs (or the second traps, when it trapped first). A refusal is kept only while a build that accepted the case still accepts it. For both, the end of the program, from `FUZZ_COMPILE_TIME` to `main`, stays as the generator wrote it, but for its empty lines. Measured: without that rule, the reduction of a miscompile of `#run` ended at `#run 0`, and that of a refusal of `#run` at a `main` that names an undeclared `write_checksum`; both compared two other things.
+- **A second finding of one program** starts its reduction from the reduced case of the first, when that case shows it too. The three findings of seed 20 (`#run`, x86-64-v3 and v4 against debug) had one cause, and the second and third reductions took 96 tries instead of 1,160.
+- **The record.** `build/fuzz/findings/<seed>-<class>[-mutant]/` holds `case.fm`, `reduced.fm` and `README.md`, with the seed, the command that replays the case (`fuzz --seed S --count 1`), and the commands that show it. A run starts with an empty folder, and ends with `formulatool: fuzz found N faults of the compiler` and the code 1 when it found one.
+- **Replay.** A seed gives one program, one mutant and one choice of builds on a host, so `--seed S --count N` replays a run. `--seconds` is read between cases, so a run passes it by its last case and that case's reductions.
+## Measures
+
+On the machine of the owner (16 threads, avx512f), with stage3_release:
+
+- A generated program has 200 to 550 lines. Its builds take 0.2 to 0.7 s each; `--threads 1` is the slowest. A case builds them at the same time, so one case with no finding takes about 0.5 s: a run of 632 s made 40 cases and spent 611 s in 9 reductions. The reductions set the pace while the compiler has faults that a quarter of the programs meet; with none, a run of 240 s makes some 400 cases.
+- The slowest of 120 builds of 40 generated programs (`--threads 1 --release`, `#run`, `--list-walks`) took 2.1 s, and the slowest build of a file of `tests/` as an object, eight at a time, 3.1 s (`tests/bss_tail_layout.fm`); `FUZZ_BUILD_SECONDS` is 30. The slowest run of a generated program took 47 ms; `FUZZ_RUN_SECONDS` is 10.
+- Wine starts a Windows program in 40 to 80 ms once its server runs; its first start in a new prefix took 11.7 s (`FUZZ_WINE_FIRST_SECONDS` is 120).
+- The interpreter of `#run` runs a loop of 200,000 trips of one statement in 0.15 to 0.28 s, which sets `COST_BUDGET`.
+- The step limit of `#run` stops an empty loop after 738 s.
+- A reduction of a generated program of 387 lines (seed 20) ends at 26 to 41 lines in about 1,200 tries and 90 s; with the bound of 600 tries of the first version, it stopped at 95 lines.
+- The runs of 2026-12-10, all oracles, compiler of 90c42c2: 36 minutes and 522 programs (seeds 1000 to 1521), then 10 minutes and 40 programs from seed 3000. They found 10 faults: 5 internal errors (`&~` and `&~=` on 128-bit integers, the address of a literal, a conversion with no argument, and a procedure that nothing reaches compiled only for Windows), 3 miscompiles (globals read in `#run` after a call, `count_leading_zeros` of a negative narrow integer on the baseline, a `u32` from an `i32` converted back), a refusal of `#run` (a `defer` of a callee run in the scope of its caller) and a crash (a call with no result as an operand); no difference of determinism, and no hang.
 
 ## Refused forms
 
-- **Coverage-guided binary instrumentation (libFuzzer/AFL).** It requires an external runtime and produces non-deterministic corpora across runs. Seeded structured generation plus `tests/*.fm` corpus mutation reaches deep into the checker, optimizer, and backend directly.
-- **Unbounded random programs.** A program that divides by zero, indexes out of bounds, or loops forever cannot distinguish a miscompilation from a program fault.
+- **Coverage-guided fuzzing (libFuzzer, AFL).** It needs an instrumented compiler and an external runtime, and its corpus depends on the run. Its strength is the parser, which the mutants already reach; a miscompile needs a valid program, which random bytes rarely are.
+- **Undefined behaviour filtered at run time** (programs with any operation, kept when a sanitizer finds nothing). formula has no undefined behaviour, but a trap in both builds would hide a miscompile behind it, and each discarded program costs its builds.
+- **One mix of parts.** Measured above: a single fault of one part stopped two thirds of the programs.
+- **A compiler to compare with.** The fuzzer of before compared clang and chibicc builds of the C compiler; the compiler is in formula now, and each way of one compiler to build a program is an oracle.
+- **A reduction of each finding.** A run on a fault that most programs meet would spend its time in reductions of one cause.
