@@ -12,7 +12,7 @@ Thirty-two programs show where the code of the release mode of formula is slower
 - `bench` writes the table to `build/bench/results.md`, and each count to `build/bench/results.tsv`: lines `# key<TAB>value` for the commit (`-dirty` when a tracked file differs from it), the date, the machine, the kernel, the runs, the processor and the version of each compiler; then one line for each benchmark, with its result and a column `<language>_<measure>` for each language, `-` where the language is absent.
 - `bench --compare <old.tsv> <new.tsv>` reads two results files of the same measure and prints, for each benchmark, the cost of formula in each file, its change, the change of its instructions under `--cycles`, and the ratio to C in each file, with the geometric means.
 
-Run it in the dev shell: `nix develop -c ./build/formulatool bench --cycles`. The shell gives clang 18, rustc, odin, perf, taskset and setarch. Out of the shell, a missing compiler removes its column, and `bench` names it on the standard error. `bench` stops when `setarch` or `env` is missing, and `--cycles` stops when perf or taskset is missing. `test` does not run `bench`.
+Run it in the dev shell `.#bench`: `nix develop .#bench -c ./build/formulatool bench --cycles`. The shell gives clang 18, rustc, odin, perf, taskset and setarch. Out of the shell, a missing compiler removes its column, and `bench` names it on the standard error. `bench` stops when `setarch` or `env` is missing, and `--cycles` stops when perf or taskset is missing. `test` does not run `bench`.
 
 ## The programs in four languages
 
@@ -77,7 +77,7 @@ Each folder holds `<name>.fm` with its `build.fm`, `<name>.c`, and for the fifte
 
 ## The published numbers
 
-[`results.tsv`](results.tsv) holds the published numbers: one run of `nix develop -c ./build/formulatool bench --cycles` on the machine of [../src/md/infrastructure/speed_budget.md](../src/md/infrastructure/speed_budget.md), copied from `build/bench/results.tsv`. Its first lines give the commit, the date, the machine, the kernel, the runs, the processor and the version of each compiler. `formulatool site` makes the table of the [benchmarks page](https://formula.modus.systems/benchmarks/) and the ratio of the home page from this file, and stops when a folder of `benchmarks/` has no row. No other file holds these numbers. `bench --compare benchmarks/results.tsv build/bench/results.tsv` compares a new run with them.
+[`results.tsv`](results.tsv) holds the published numbers: one run of `nix develop .#bench -c ./build/formulatool bench --cycles` on the machine of [../src/md/infrastructure/speed_budget.md](../src/md/infrastructure/speed_budget.md), copied from `build/bench/results.tsv`. Its first lines give the commit, the date, the machine, the kernel, the runs, the processor and the version of each compiler. `formulatool site` makes the table of the [benchmarks page](https://formula.modus.systems/benchmarks/) and the ratio of the home page from this file, and stops when a folder of `benchmarks/` has no row. No other file holds these numbers. `bench --compare benchmarks/results.tsv build/bench/results.tsv` compares a new run with them.
 
 ## A footnote
 

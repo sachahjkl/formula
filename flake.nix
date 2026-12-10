@@ -93,14 +93,10 @@
     };
 
     shellArguments = {
-      # clang, rustc and odin build the C, Rust and Odin programs of the
-      # command bench; rustc links with the cc of the shell. clang has an
-      # explicit major version, so an update of nixpkgs does not move the C
-      # reference of the bench. perf and taskset count the user cycles of
-      # bench --cycles on one processor; setarch fixes the start of each run.
-      # asciinema, tmux and neovim make the recording of the home page
-      # (record_demo).
-      packages = preCommitCheck.enabledPackages ++ [pkgs.raylib pkgs.llvmPackages_18.clang pkgs.rustc pkgs.odin pkgs.perf pkgs.util-linux pkgs.asciinema pkgs.tmux pkgs.neovim];
+      # The tools of the suite only: the toolchains of the opt-in commands
+      # have shells of their own (below). util-linux gives taskset and setarch,
+      # which the bench of matmul in self_tool runs.
+      packages = preCommitCheck.enabledPackages ++ [pkgs.raylib pkgs.util-linux];
       # The native Formula source of modus for integration tests and examples.
       MODUS_SOURCE = modus;
       # Library directory of the pinned Raylib 5.5 shared object for examples/raylib.
@@ -157,6 +153,15 @@
 
     devShells.${system} = {
       default = pkgs.mkShell shellArguments;
+      # The opt-in command bench builds each program of benchmarks/ in C,
+      # Rust and Odin too: clang, rustc and odin, which pull LLVM, stay out of
+      # the default shell. rustc links with the cc of the shell. clang has an
+      # explicit major version, so an update of nixpkgs does not move the C
+      # reference of the bench. perf counts the user cycles of bench --cycles.
+      bench = pkgs.mkShell (shellArguments
+        // {
+          packages = shellArguments.packages ++ [pkgs.llvmPackages_18.clang pkgs.rustc pkgs.odin pkgs.perf];
+        });
       # The opt-in command efi-run of the project tool runs the EFI example in
       # QEMU with the OVMF firmware: they stay out of the default shell.
       efi = pkgs.mkShell (shellArguments
@@ -164,12 +169,13 @@
           packages = shellArguments.packages ++ [pkgs.qemu_kvm];
           OVMF_FD = "${pkgs.OVMF.fd}/FV/OVMF.fd";
         });
-      # The opt-in command record_demo compares the player of the site with
-      # the emulator of asciinema in a headless Chromium, which stays out of
-      # the default shell.
+      # The opt-in command record-demo records the home page with asciinema,
+      # tmux and neovim, and compares the player of the site with the
+      # emulator of asciinema in a headless Chromium: they stay out of the
+      # default shell.
       recording = pkgs.mkShell (shellArguments
         // {
-          packages = shellArguments.packages ++ [pkgs.chromium];
+          packages = shellArguments.packages ++ [pkgs.asciinema pkgs.tmux pkgs.neovim pkgs.chromium];
           # The shell of the recorded pane has readline, as the shell of a person does; the bash of the stdenv,
           # first on PATH here, has none.
           RECORD_DEMO_BASH = "${pkgs.bashInteractive}/bin/bash";
