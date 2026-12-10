@@ -1,0 +1,3 @@
+type: Changed
+
+**Faster dispatch of a dense `switch`**: a jump table now holds the distance from the start of the tables of its procedure to each target, so one address serves for the entry and for the target, and the index stays in its own register: the dispatch runs 6 instructions instead of 8. `threaded_vm` runs 10.3% fewer instructions, `interp` 8.8% fewer and 9.0% fewer cycles, `expr_vm` 7.6% fewer and 17.3% fewer cycles. An object (`--emit obj`, `elf.file_object`, `pe.file_object`) holds one PC-relative relocation in its read-only data for each entry of a jump table, and `compiler.output_code_references` lists each entry as a reference of kind 3.
