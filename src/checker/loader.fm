@@ -22,8 +22,6 @@ CHUNK_NODE_ALIGN          :: 64
 LOAD_WORKER_MIN_REMAINING :: 1 * MIB
 LOAD_WAVE_INITIAL_CAP     :: 64
 LOAD_PARALLEL_MIN_TASKS   :: 4
-LOAD_WORKER_ARENA_MAX     :: 24 * MIB
-LOAD_WORKER_ARENA_MIN     :: 4 * MIB
 
 // The target of the build for `std:lang/build_tags`: Linux on amd64 when the command line names none.
 build_target_of :: proc(program: ^Program) -> build_tags.Target {
@@ -72,8 +70,7 @@ module_find_or_add :: proc(program: ^Program, path: string, is_intrinsics: bool,
 		program_error(program, NO_FILE, 0, "the program imports more than 512 modules, the most that the compiler holds")
 		return Module_Id(0)
 	}
-	id := program.module_count
-	program.module_count += 1
+	id := program_table_add(program, .Modules, &program.module_count)
 	program.modules[id] = Module_Info{
 		path          = path,
 		is_intrinsics = is_intrinsics,
@@ -116,8 +113,7 @@ load_synthetic_file :: proc(program: ^Program, path: string, src: string, module
 		program_error(program, NO_FILE, 0, "file table capacity exceeded")
 		return false
 	}
-	file_id := File_Id(program.file_count)
-	program.file_count += 1
+	file_id := File_Id(program_table_add(program, .Files, &program.file_count))
 	nt_bytes, ok1 := memory.arena_allocate_bytes(program.arena, int(ast.node_count + 1) * size_of(u32), align_of(u32))
 	ns_bytes, ok2 := memory.arena_allocate_bytes(program.arena, int(ast.node_count + 1) * size_of(u32), align_of(u32))
 	if !ok1 || !ok2 do return false
@@ -661,8 +657,7 @@ load_single_file :: proc(program: ^Program, path: string, module_index: Module_I
 		program_error(program, NO_FILE, 0, "file table capacity exceeded")
 		return false
 	}
-	file_id := File_Id(program.file_count)
-	program.file_count += 1
+	file_id := File_Id(program_table_add(program, .Files, &program.file_count))
 	nt_bytes, ok1 := memory.arena_allocate_bytes(program.arena, int(ast.node_count + 1) * size_of(u32), align_of(u32))
 	ns_bytes, ok2 := memory.arena_allocate_bytes(program.arena, int(ast.node_count + 1) * size_of(u32), align_of(u32))
 	if !ok1 || !ok2 do return false
@@ -716,8 +711,7 @@ Load_Worker_State :: struct {
 	program:    ^Program,
 	tasks:      []Load_File_Task,
 	next_index: ^Atomic(u32),
-	arena:      memory.Arena,
-	sub_start:  int,
+	arena:      ^memory.Arena, // `program_worker_arena`
 }
 
 arena_carve_sub :: proc(parent: ^memory.Arena, size: int) -> (sub: memory.Arena, start: int, ok: bool) {
@@ -747,7 +741,7 @@ arena_commit_sub_touched :: proc(parent: ^memory.Arena, start: int, sub: ^memory
 
 load_worker_run :: proc(w: ^Load_Worker_State) {
 	p := w.program
-	a := &w.arena
+	a := w.arena
 	task_count := len(w.tasks)
 	for {
 		idx := int(w.next_index.add(1, .Relaxed))
@@ -847,8 +841,7 @@ commit_loaded_task :: proc(program: ^Program, t: ^Load_File_Task) -> bool {
 		program_error(program, NO_FILE, 0, "file table capacity exceeded")
 		return false
 	}
-	file_id := File_Id(program.file_count)
-	program.file_count += 1
+	file_id := File_Id(program_table_add(program, .Files, &program.file_count))
 	program.files[file_id] = Source_File{
 		path         = t.path,
 		module_index = t.module_index,
@@ -960,8 +953,7 @@ resolve_module_imports :: proc(program: ^Program, module_index: Module_Id) -> bo
 					decl = n.next
 					continue
 				}
-				imp_id := program.import_count
-				program.import_count += 1
+				imp_id := program_table_add(program, .Imports, &program.import_count)
 				program.imports[imp_id] = Import_Binding{
 					file_index    = fid,
 					alias         = alias,
@@ -995,17 +987,10 @@ load_program :: proc(program: ^Program, root_path: string, extra_source: string 
 	max_workers := int(program.thread_count)
 	if max_workers > int(MAX_COMPILER_THREADS) do max_workers = int(MAX_COMPILER_THREADS)
 
-	// Reusable per-worker sub-arenas carved lazily once on the first parallel wave.
+	// The workers, with their arenas, set up once on the first parallel wave.
 	workers: [MAX_COMPILER_THREADS]Load_Worker_State
 	workers_ready := false
 	worker_pool_count := 0
-	defer {
-		if workers_ready {
-			for wi in 0 ..< worker_pool_count {
-				arena_commit_sub_touched(program.arena, workers[wi].sub_start, &workers[wi].arena)
-			}
-		}
-	}
 
 	// Reusable wave task buffer (grows on demand in program.arena).
 	wave_tasks: []Load_File_Task
@@ -1098,29 +1083,17 @@ load_program :: proc(program: ^Program, root_path: string, extra_source: string 
 		used_parallel := false
 		if program.ast_cache == nil && max_workers >= 2 && task_count >= LOAD_PARALLEL_MIN_TASKS {
 			if !workers_ready {
-				rem := memory.arena_remaining(program.arena)
-				per_worker := rem / (max_workers * 3)
-				if per_worker > LOAD_WORKER_ARENA_MAX do per_worker = LOAD_WORKER_ARENA_MAX
-				per_worker = (per_worker / PAGE_SIZE_BYTES) * PAGE_SIZE_BYTES
-				if per_worker >= LOAD_WORKER_ARENA_MIN {
-					ok_all := true
-					for wi in 0 ..< max_workers {
-						sub, sub_start, sok := arena_carve_sub(program.arena, per_worker)
-						if !sok {
-							ok_all = false
-							break
-						}
-						workers[wi] = Load_Worker_State{
-							program   = program,
-							arena     = sub,
-							sub_start = sub_start,
-						}
-						worker_pool_count = wi + 1
+				ok_all := true
+				for wi in 0 ..< max_workers {
+					arena, arena_ok := program_worker_arena(program, wi)
+					if !arena_ok {
+						ok_all = false
+						break
 					}
-					if ok_all && worker_pool_count >= 2 {
-						workers_ready = true
-					}
+					workers[wi] = Load_Worker_State{program = program, arena = arena}
+					worker_pool_count = wi + 1
 				}
+				if ok_all && worker_pool_count >= 2 do workers_ready = true
 			}
 			if workers_ready {
 				active_workers := worker_pool_count
