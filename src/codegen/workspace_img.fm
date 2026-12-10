@@ -239,6 +239,7 @@ image_record :: proc(arena: ^memory.Arena, program: ^checker.Program, output: ch
 		initialize_arguments = int(output.initialize_arguments_place),
 		environment          = int(output.environment_place),
 		thread_local_size    = int(output.thread_local_size),
+		thread_local_size_place = int(output.thread_local_size_place),
 		thread_local_align   = int(output.thread_local_align),
 		thread_locals        = thread_locals,
 		files                = files,
@@ -278,8 +279,11 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		ws_target = .Modus
 	}
 
-	cg := backend.Codegen{
-		arena             = arena,
+	// The thread-local globals of an object, and of an executable of Linux, live in a block of each thread
+	// (src/md/features/thread_local.md); the other images keep them in their data.
+	thread_local_block := object || (purpose == .Executable && ws_target == .Linux)
+
+	cg := backend.Codegen{		arena             = arena,
 		program           = program,
 		target            = ws_target,
 		release           = release,
@@ -289,7 +293,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		rodata            = ro_buf,
 		patches           = ([^]backend.Patch)(raw_data(p_bytes))[:backend.CODEGEN_DEFAULT_PATCH_CAP],
 		rodata_strs       = ([^]backend.Rodata_Str_Entry)(raw_data(rs_bytes))[:backend.RODATA_STR_BUCKETS],
-		emit_obj_tls      = object,
+		thread_local_block = thread_local_block,
 		debug_info        = debug_info,
 	}
 	reachable_slice := ([^]bool)(raw_data(r_bytes))[:program.symbol_count + 1]
@@ -343,7 +347,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	for sid := u32(1); sid < program.symbol_count; sid += 1 {
 		if !reachable_slice[sid] do continue
 		s := &program.symbols[sid]
-		if s.kind == .Global && !s.is_polymorphic && !(object && s.is_thread_local) && !ws_global_is_zero_init(program, sid) {
+		if s.kind == .Global && !s.is_polymorphic && !(thread_local_block && s.is_thread_local) && !ws_global_is_zero_init(program, sid) {
 			t := program.types[s.type_id]
 			al := t.align
 			if al < 1 do al = 1
@@ -357,7 +361,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	for sid := u32(1); sid < program.symbol_count; sid += 1 {
 		if !reachable_slice[sid] do continue
 		s := &program.symbols[sid]
-		if s.kind == .Global && !s.is_polymorphic && !(object && s.is_thread_local) && ws_global_is_zero_init(program, sid) {
+		if s.kind == .Global && !s.is_polymorphic && !(thread_local_block && s.is_thread_local) && ws_global_is_zero_init(program, sid) {
 			t := program.types[s.type_id]
 			al := t.align
 			if al < 1 do al = 1
@@ -370,13 +374,12 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	// the procedure, or leaves zero (src/md/features/windows_availability.md). Its foreign stub jumps through it, and
 	// `windows.available` reads it. Each weak import has one, reachable or not: a guard may name a procedure that no call
 	// reaches.
-	// The thread-local block of an object, which its linker joins to the block of the program: each thread-local global
-	// at its place in the block, zero at the start of each thread. An executable has none yet (ROADMAP.md, "Thread-local
-	// storage in executables").
+	// The thread-local block: each thread-local global at its place in the block, zero at the start of each thread. The
+	// linker of an object joins it to the block of the program; the writer of an executable resolves each place in it.
 	thread_local_syms: []u32
 	thread_local_index: []u32
 	thread_local_align := u32(1)
-	if object {
+	if thread_local_block {
 		tls_bytes, ok_tls := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(u32), align_of(u32))
 		index_bytes, ok_index := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(u32), align_of(u32))
 		if !backend.codegen_allocated(program, ok_tls && ok_index, 2 * int(program.symbol_count + 1) * size_of(u32), " bytes to the thread locals") do return fail
@@ -400,6 +403,20 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		}
 		if tls_count > 0 && cg.tbss_size == 0 do cg.tbss_size = 1
 		thread_local_syms = thread_local_syms[:tls_count]
+	}
+	// `std:threads` reads the size of the block of a new thread in `threads.thread_local_block_size`, which the stub of
+	// an executable writes; the block of a thread lies below its thread pointer, aligned to 64 bytes
+	// (src/md/features/thread_local.md).
+	thread_local_size_sym := u32(0)
+	if thread_local_block && !object && len(thread_local_syms) > 0 {
+		if thread_local_align > 64 {
+			checker.codegen_error_message(program, checker.message_one("a thread-local variable of an executable is aligned to at most 64 bytes, and one here takes ", checker.subject_value(i64(thread_local_align)), ""))
+			return fail
+		}
+		if threads_module, has_threads := image_library_module(program, "threads"); has_threads {
+			size_sym := checker.lookup_module_symbol(program, threads_module, "thread_local_block_size")
+			if size_sym != 0 && reachable_slice[size_sym] do thread_local_size_sym = size_sym
+		}
 	}
 	// An object has no weak slots: its linker resolves each import, so `windows.available` is true.
 	program.weak_slots = ws_target == .Windows && !object
@@ -456,7 +473,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	if !backend.codegen_buffers_kept(&cg) do return fail
 	// Serialize all static `.data` global initializers BEFORE finalizing section offsets so any
 	// `.rodata` blobs emitted (strings, `#load` payloads, slice backing arrays) are included in `cg.rodata`.
-	static_data, data_relocs, _, sd_ok := serialize_static_data_globals(&cg, reachable_slice, object)
+	static_data, data_relocs, _, sd_ok := serialize_static_data_globals(&cg, reachable_slice, thread_local_block)
 	if !sd_ok || !backend.codegen_buffers_kept(&cg) do return fail
 
 	// The rows of lines and the line of the declaration of each procedure, with debug data.
@@ -599,6 +616,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		initialize_arguments_place = i64(program.symbols[initialize_arguments_sym].code_offset) if initialize_arguments_sym != 0 else -1,
 		environment_place          = i64(data_start + program.symbols[environment_sym].global_offset) if environment_sym != 0 else -1,
 		thread_local_size          = cg.tbss_size,
+		thread_local_size_place    = i64(data_start + program.symbols[thread_local_size_sym].global_offset) if thread_local_size_sym != 0 else -1,
 		thread_local_align         = thread_local_align,
 		thread_local_syms          = thread_local_syms,
 		line_rows       = line_rows,
