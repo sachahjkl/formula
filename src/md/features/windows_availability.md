@@ -25,7 +25,7 @@ A Windows program starts only on a Windows whose DLLs export each procedure that
 
 - **`--os-minimum <version>`**, group Target, value `10.0.<build>`. The default for Windows, and its lowest value, is the floor: **10.0.17763** (Windows 10 1809, LTSC 2019, Server 2019), the oldest Windows 10 in support of Microsoft on 2026-12-10, after the end of LTSB 2016 (1607) on 2026-10-13. Windows Server 2016 shares 1607 and ends on 2027-01-12; formula supports Windows 10 and 11 ([program_identity.md](program_identity.md)). A lower value is an error that names the floor.
 - **A workspace of a build program inherits it**, as it inherits `TARGET_OS`.
-- **The code reads it: `target.OS_MINIMUM`**, a constant of `base:target` of type `target.Os_Version :: distinct u64` (major << 48 | minor << 32 | build), so `#if` compares it with `<` and `>=`. `std:sys/windows` names the releases (`WINDOWS_10_1809` to `WINDOWS_11_24H2`): `#if target.OS_MINIMUM >= windows.WINDOWS_11_21H2`. On a system with no minimum yet it is 0.
+- **The code reads it: `target.OS_MINIMUM`**, a constant of `base:target` of type `target.Os_Version :: distinct u64` (major << 48 | minor << 32 | build), so `#if` compares it with `<` and `>=`. `std:sys/windows` names the releases (`WINDOWS_10_1809` to `WINDOWS_11_24H2`): `#if target.OS_MINIMUM >= windows.WINDOWS_11_21H2`. On Linux it is the oldest kernel (below); on a system with no minimum yet it is 0.
 - Refused: **a version in the value of `--target`** (Zig's `windows.win10_rs5`): step 6 of [../infrastructure/backends.md](../infrastructure/backends.md) names targets `<os>-<arch>`, and versions there multiply the values that the help lists. **Names of releases as values** (`1809`, `22H2`): Microsoft names releases in two schemes, and the sources of versions give build numbers.
 
 ### Each procedure has the first Windows that exports it
@@ -64,6 +64,14 @@ set_cpu_sets :: proc(process: windows.Handle, masks: []windows.GROUP_AFFINITY) -
 
 - **A build program branches on the same facts**: it reads `target.OS_MINIMUM`, sets the minimum of the program that it builds, and chooses its files or its options from it.
 
+### Linux: the oldest kernel
+
+- **`target.OS_MINIMUM` on Linux is the oldest kernel that the program supports**, in the same `Os_Version` (major << 48 | minor << 32 | patch), set by the same `--os-minimum`, so `#if target.OS_MINIMUM >= linux.KERNEL_5_9` reads as on Windows. Zig keeps a range of Linux versions in its target, and its standard library chooses a syscall with `isAtLeast`; Go and Rust state one minimum kernel for each release and fall back on `ENOSYS`.
+- **Today the minimum exists and is hidden.** On 2026-12-10 the library calls syscalls of many kernels with one test of `ENOSYS` in all of `library/`: `renameat2` (3.15), `memfd_create` and `getrandom` (3.17), `execveat` (3.19), `statx` (4.11), `clone3` and `pidfd_open` (5.3), `close_range` (5.9), `futex_waitv` (5.16), and the flag `PIDFD_THREAD` (6.9). On an older kernel such a call fails at run time with `ENOSYS` or `EINVAL`.
+- **A missing syscall does not stop the program at its start**, as a missing import does on Windows: it fails at the call. So the guard is the answer of the call, and the minimum decides which fallbacks exist: under `#if target.OS_MINIMUM >= <kernel>` the library calls the syscall alone; below it, the library handles `ENOSYS` with its fallback.
+- **The first kernel of each syscall** comes from a source that a tool reads: the first tag of Linux whose `arch/x86/entry/syscalls/syscall_64.tbl` holds its line. A flag (`PIDFD_THREAD`) has no such table: its version is written by hand beside the constant, with the commit of Linux that added it.
+- **The floor** is decided in its step from two facts: the oldest kernel line that kernel.org maintains on that day, and the newest syscall that the library calls with no fallback. The step lists each syscall of the library with its first kernel.
+- It is a step after the steps of Windows (step 5 below).
 ### The PE header
 
 - `MajorOperatingSystemVersion` and `MinorOperatingSystemVersion` take the major and the minor of the minimum (10.0). The subsystem version stays as it is (see Open).
@@ -74,6 +82,7 @@ set_cpu_sets :: proc(process: windows.Handle, masks: []windows.GROUP_AFFINITY) -
 2. **The minimum.** `--os-minimum`, `target.OS_MINIMUM`, `target.Os_Version`, the names of the releases, the inheritance by workspaces, the OS version of the PE header. The writer refuses at the declaration an import newer than the minimum (step 3 moves the error to the call). `std:threads` imports `SetThreadDescription` (10.0.14393, under the floor). Changelog: Added.
 3. **Weak imports.** The slots and their resolution before `main`, `windows.available`, the guard of the checker and its error at the call; `pe.file_windows` of build programs does the same. Changelog: Added.
 4. **The library uses it** where a newer procedure helps, each with its fallback and a test of both branches.
+5. **Linux.** The first kernel of each syscall of the library, the floor, `target.OS_MINIMUM` on Linux and the names of the kernels in `std:sys/linux`; each syscall newer than the floor gets its fallback on `ENOSYS` under `#if`. Changelog: Added.
 
 ## Open
 
