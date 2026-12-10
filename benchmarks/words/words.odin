@@ -59,9 +59,11 @@ main :: proc() {
 	}
 	if in_word do hashes += hash
 
+	// Odin dev-2026-11 refuses to index or slice this constant string; a local copy is a normal string.
+	pattern := PATTERN
 	found: u64
-	#no_bounds_check for i in 0..=len(text) - len(PATTERN) {
-		if text[i] == PATTERN[0] && string(text[i + 1:i + len(PATTERN)]) == PATTERN[1:] do found += 1
+	#no_bounds_check for i in 0..=len(text) - len(pattern) {
+		if text[i] == pattern[0] && string(text[i + 1:i + len(pattern)]) == pattern[1:] do found += 1
 	}
 	fmt.println(lines, words, hashes, found)
 }

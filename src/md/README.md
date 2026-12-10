@@ -60,7 +60,7 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 - [infrastructure/speed_budget.md](infrastructure/speed_budget.md): the machine, the targets of the debug and release modes, the budget of each phase and the measures
 - [infrastructure/outputs.md](infrastructure/outputs.md): the compiler writes no format; the writer of modus, the ELF wrapper of a module on Linux, the EFI application of the boot program, the in-memory runner of the tests
 - [infrastructure/translator.md](infrastructure/translator.md): historical design and counts of the retired Odin-to-Formula translator for modus, and the native Formula staging transition
-- [infrastructure/benchmarks.md](infrastructure/benchmarks.md): the benchmarks against C, Rust and Odin: their purpose, what each program stresses, the method (wall time or user cycles) and the two columns of formula
+- [infrastructure/benchmarks.md](infrastructure/benchmarks.md): the benchmarks against C, Rust and Odin: their purpose, what each program stresses, the builds of each language, the check of the results, the method (wall time, or user cycles and instructions), the results file and `bench --compare`
 - [infrastructure/fuzzing.md](infrastructure/fuzzing.md): deterministic crash fuzzing (ASan+UBSan) and differential optimizer/backend fuzzing (`debug == release == #run == chibicc`)
 - [infrastructure/bootstrap.md](infrastructure/bootstrap.md): the C11 cold-start bootstrap seed in `bootstrap/`, why chibicc compiles it, and the checks of the chain
 - [infrastructure/bootstrap_seed.md](infrastructure/bootstrap_seed.md): zero-tool Trusting-Trust seed chain (`hex0 -> hex2 -> m0 -> fm0`) for Linux ELF64 and Windows PE32+ with W^X sections and `certutil -decodehex` cold-start

@@ -67,14 +67,7 @@ Formula combines Odin-style data-oriented syntax with a Jai-style implicit conte
 
 ## Measured Performance
 
-| Benchmark | Result | Notes |
-|---|---:|---|
-| 1,000,000-line corpus (`16T` debug) | **7.02M LOC/s** | 142.5 ms (`lex` to `generate`, 5.08M tokens) |
-| 1,000,000-line corpus (`16T` `--release`) | **6.69M LOC/s** | 149.4 ms with full SSA release optimizer |
-| 1,000,000-line corpus (`1T` debug / `--release`) | **2.84M / 2.42M LOC/s** | 351.8 ms / 412.9 ms single-threaded |
-| 15 four-language release benchmarks | **0.92x–1.14x** of `clang -O2` | [Full benchmark data](https://formula.modus.systems/notes/benchmarks/) |
-| 12 adversarial gauntlet benchmarks | **0.54x–1.12x** of `clang -O3` | GVN, LICM, SROA, SSE2/AVX2 auto-vectorization |
-| Modus OS full build (`--formula-all`) | **187/187 modules + kernel + UEFI boot** | 90.8 ms kernel compile (`--release --no-simd`, 0 vector insns) |
+The [benchmarks page](https://formula.modus.systems/benchmarks/) shows the measured speed of the compiler, and the cost of its release code against C, Rust and Odin. That table is made from [`benchmarks/results.tsv`](benchmarks/results.tsv), which `formulatool bench --cycles` writes ([`benchmarks/README.md`](benchmarks/README.md)).
 
 ## Download
 
