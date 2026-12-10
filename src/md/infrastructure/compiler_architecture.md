@@ -101,6 +101,7 @@
 - **One table of operations**: `IR_OP_INFOS` gives the field kinds and the flags of each operation (effect, result, terminator, call), and `ir_op_info` reads it.
 - **One analysis of the control flow**: `ir_cfg_compute` (`ir/cfg.fm`) gives the reverse postorder, the dominators by the algorithm of Cooper, Harvey and Kennedy, and the natural loops with their depths. The passes and the allocator share it.
 - **Records do not live in values.** A local record is a `Slot`. `sroa_promote` moves its fields into values when its address does not escape ("The optimisations").
+- **A pass that puts many values at one place of a block moves the block once** (`ir_block_open_front`). `sroa_promote` gives each block with two predecessors or more one phi for each promoted variable; one insertion at the start for each phi moved the whole block for each, phis times its length: 4.8% of the instructions of a release build of `src/driver`, whose inlining makes long blocks with many slots (2026-12-10). The phis keep their order, the last made first, so the output keeps each byte.
 - **Vectors** have their own design ([ir_vectors.md](ir_vectors.md)), and so do the places of the slots in the frame ([ir_stack_slots.md](ir_stack_slots.md)).
 - **The lowering of a procedure depends only on its symbol and the `Program`.** The inliner and the code of the procedure lower it the same way ([one_ir.md](one_ir.md), "Subtleties").
 - **`formula ir <file> [proc]`** prints the IR, and with `--release` the IR after each phase of `optimize_release` ([one_ir.md](one_ir.md), "The measure").

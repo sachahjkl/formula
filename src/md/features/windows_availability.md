@@ -1,6 +1,6 @@
 # The oldest Windows of a program
 
-Status: **Decided on 2026-12-10 (the owner approved the model in a session on the imports of Windows). Steps 1, 2, 3 and 5 implemented.** It changes the export lists of [../infrastructure/outputs.md](../infrastructure/outputs.md) ("A Windows executable") and the PE header of [program_identity.md](program_identity.md).
+Status: **Decided on 2026-12-10 (the owner approved the model in a session on the imports of Windows). Steps 1 to 5 implemented.** It changes the export lists of [../infrastructure/outputs.md](../infrastructure/outputs.md) ("A Windows executable") and the PE header of [program_identity.md](program_identity.md).
 
 ## Purpose
 
@@ -81,30 +81,38 @@ A Windows program starts only on a Windows whose DLLs export each procedure that
 - **`windows.available` is the intrinsic `intrinsics.import_available`**, which the lowering turns into one load of the slot (`Global_Address` of the foreign symbol, whose `global_offset` is the slot) and a test against zero. For an eager import it is a constant true. Refused: decoding the `jmp [rip + slot]` of the foreign stub at run time, which takes two loads and an addition at each test, and ties `available` to the bytes of the stub. An object file (`--emit obj`) has no slots: the linker imports each procedure eagerly, so `available` is true there too.
 - **In `#run`, `windows.available` of an eager import is the same constant true; of a weak import it is an error at the call.** `#run` runs in the compiler, not on a Windows of the program, and only the running Windows knows whether it exports a weak import: ``#run` cannot answer `windows.available(SetProcessDefaultCpuSetMasks)`: `SetProcessDefaultCpuSetMasks` needs Windows 10.0.20348 (Windows Server 2022), and only the Windows that runs the program knows whether it exports it``, with `help: test it in the code of the program, or raise --os-minimum to 10.0.20348, where it is true`. Refused: false, or the answer of the Windows of the compiler, which a constant would make the fact of each Windows where the program runs.
 - **`windows.available` is in `available_windows.fm`**, a file that only a program of Windows loads: the compiler of the last release checks each constant of a module, and `src/codegen/pe.fm` imports `std:sys/windows`, so a constant that names an intrinsic it does not know stops its build of the compiler on Linux. `fm2` of the seed registers constants lazily, and builds `stage1.exe` with the file.
-- **A fallback is plain code**, in the library or in the program:
+- **A fallback is plain code**, in the library or in the program. As built in step 4, in `library/os/processor/processor_windows.fm`:
 
 ```formula
-// std:os, on Windows (step 4): keeps the process on the processors of the set.
-pin_process :: proc(processors: Processor_Set) -> bool {
-	// One GROUP_AFFINITY for each processor group that holds a processor of the set.
-	masks: [PROCESSOR_GROUP_MOST]windows.GROUP_AFFINITY
-	count := processor_set_group_masks(processors, masks[:])
-	if count == 0 do return false
-	process := windows.GetCurrentProcess()
+platform_pin_process :: proc(processors: Set) -> Error {
 	#if target.OS_MINIMUM >= windows.WINDOWS_SERVER_2022 {
-		return windows.SetProcessDefaultCpuSetMasks(process, raw_data(masks[:]), u16(count)) != 0
+		return windows_pin_process_cpu_sets(processors)
 	} else {
-		if windows.available(windows.SetProcessDefaultCpuSetMasks) {
-			return windows.SetProcessDefaultCpuSetMasks(process, raw_data(masks[:]), u16(count)) != 0
-		}
-		// The affinity mask of a process covers one group: the first group of the set.
-		return windows.SetProcessAffinityMask(process, uint(masks[0].Mask)) != 0
+		if windows.available(SetProcessDefaultCpuSetMasks) do return windows_pin_process_cpu_sets(processors)
+		return windows_pin_process_affinity(processors)
 	}
+}
+
+windows_pin_process_cpu_sets :: proc(processors: Set) -> Error {
+	// One GROUP_AFFINITY for each processor group that holds a processor of the set.
+	masks: [GROUP_MOST]Group_Affinity
+	count := 0
+	for mask, group in processors.words {
+		if mask == 0 do continue
+		masks[count] = Group_Affinity{mask = mask, group = u16(group)}
+		count += 1
+	}
+	if count == 0 do return .Empty_Set
+	if windows.available(SetProcessDefaultCpuSetMasks) {
+		if bool(SetProcessDefaultCpuSetMasks(windows.GetCurrentProcess(), &masks[0], u16(count))) do return .None
+		return .Refused
+	}
+	return .Not_Supported
 }
 ```
 
 - The guard is the version of the list (`SetProcessDefaultCpuSetMasks 10.0.20348`), so `WINDOWS_SERVER_2022`, not the first release of Windows 11 that the documentation of Microsoft names.
-
+- The guard is in the procedure that calls, not only in `platform_pin_process`: the rule is lexical, so the test of `platform_pin_process` does not prove the call in another procedure. With the minimum at 10.0.20348 or above, `windows.available` of an eager import is a constant true, and the branch of `#if` leaves the fallback out of the program.
 - **A build program branches on the same facts**: it reads `target.OS_MINIMUM`, sets the minimum of the program that it builds, and chooses its files or its options from it.
 
 ### A build program names no DLL
@@ -118,6 +126,37 @@ pin_process :: proc(processors: Processor_Set) -> bool {
 - **The writer of an executable checks each export, not the image.** `formula build` refuses each reached foreign procedure that the list of its DLL lacks, at its declaration (`windows_exports_check`), and `pe.windows_file` refuses such an image, so a build program gets no executable; `pe.windows_missing_import(workspace)` names the procedure, as the interpreter of `#run` drops the message of `assert`. Refused: the check in `compile_workspace_image`, built first. A workspace for Windows may become an object (`pe.file_object`), which a linker links against any library, or a file of another format, so its image does not know that it becomes an executable: under Wine `tests/pe_coff_object.fm` and `tests/language/c_vararg.fm`, whose workspaces declare procedures of no DLL of Windows, failed.
 - **A workspace gives what the writer needs**, through five procedures of `base:compiler`: `foreign_library` (the library of the block, `""` for `#foreign _`), `foreign_slot` (the place of the weak slot, -1 for an eager import), `output_code_size` and `output_rodata_size` (the bytes in use), and `output_startup_place` (`start.startup`, which the image of a workspace for Windows holds). `pe.file_windows` decides nothing itself: the checker decided eager or weak, and the image placed each slot.
 - **The subsystem windows sets `start.MESSAGE_BOX`**, so a program with no console shows its refusal in a message box.
+### The first users: the processors of `std:os/processor`
+
+- **As built in step 4, a module of its own: `std:os/processor`** (`library/os/processor/`: `processor.fm`, `processor_linux.fm`, `processor_windows.fm`, and `processor_other.fm`, which answers `.Not_Supported`). `processor.performance_processors` and `processor.pin_process` are the first procedures of the library that call a procedure newer than the floor.
+- **Reason for a module of its own: each importer checks each procedure of a module.** In `std:os` the code raised the cost of the check of `src/driver`, which imports `std:os` and calls none of it, by 0.093% of instructions (one thread, 2026-12-10). Only a program that wants processors pays for them, as with `std:os/watch`.
+- **Its Win32 bindings are in the module too**, private to `processor_windows.fm`: four procedures of kernel32 (`GetSystemCpuSetInformation`, `SetProcessDefaultCpuSetMasks`, `SetProcessAffinityMask`, `GetCurrentProcessorNumberEx`) and three structs, as `std:os/watch` declares `ReadDirectoryChangesW`. Reason, measured: in `std:sys/windows`, which `src/codegen/pe.fm` imports, their types moved the numbers of the later types of the compiler. The compiler built from that tree differed from master's in 34 bytes and ran 0.0105% more instructions on the same check, while checking the new declarations cost 0.0004%. With the bindings in the module, the compiler holds none of this code and none of these types.
+- **`processor.Set` holds 8,192 processors: 128 words of 64 bits, 1 KiB, with no allocator.** Word `n` is the affinity mask of Windows group `n`, and the words are the mask of `sched_setaffinity` on Linux, so each system reads the set with no conversion. The bound comes from the most processors of each system, on 2026-12-10:
+  - Linux on x86-64 holds at most 8,192 processors: `NR_CPUS_RANGE_END` with `CPUMASK_OFFSTACK`, and the default of `MAXSMP`, in `arch/x86/Kconfig`.
+  - Windows Server 2025 holds at most 2,048 logical processors; Windows Server 2022 holds 1,024, and 2019 and 2016 hold 512 (Microsoft Learn, "Hyper-V maximum scale limits"). A processor group holds at most 64 processors, and can hold fewer: the system forms the groups by NUMA node. So the indexes of 2,048 processors can pass 2,048, and 128 groups hold them with room.
+  - Refused: 2,048 processors, the first bound, which no fact supported: a Linux kernel of `MAXSMP` and a Windows with groups not full pass it. A set that grows through an allocator: a fixed value needs none, and with the overflow reported, the bound only has to hold every machine of these two systems.
+- **A processor past the bound is reported, never dropped: `.Too_Many_Processors`.** `performance_processors` gives it, with each processor of the answer below the bound, when a list of Linux names a processor of 8,192 or above, when `sched_getaffinity` refuses a mask of 8,192 bits (`EINVAL`: the kernel has more possible processors), or when a record of Windows is in group 128 or above. `pin_process` gives it, and changes no other thread, when the kernel refuses to give a mask of 8,192 bits, or when the process runs in a group past the bound. Before, a list past the bound failed to parse and the next source answered, with no report.
+- **`processor.Error` says why an answer is not whole**: `.Too_Many_Processors`; `.Empty_Set`, a set to pin with no processor; `.Refused`, a call that the system refused or did not answer, or a set with no processor where the way can pin; `.Out_Of_Memory`, for the records of `GetSystemCpuSetInformation`; `.Not_Supported`, a target with no processors to choose, or a Windows that lacks `SetProcessDefaultCpuSetMasks` for `windows_pin_process_cpu_sets`.
+- **The set names the processors of the machine, not those of the process.** A cpuset of Linux or a job of Windows limits the process, and the system keeps the processors of the set that it allows. Reason: a set of the process would follow an earlier `pin_process`, so a process pinned to its efficiency cores would see them as its fastest class.
+- **Windows: the highest efficiency class of `GetSystemCpuSetInformation`.** The floor exports `GetSystemCpuSetInformation` (its line has no version), so it needs no fallback. The records step by their `Size`, and a record of another type is skipped.
+- **Linux: `cpu_core`, then `cpu_capacity`, then every processor.** In order:
+  - the processors of `/sys/devices/cpu_core/cpus`, the performance cores of an Intel hybrid processor;
+  - else the online processors (`/sys/devices/system/cpu/online`) with the highest `cpu_capacity`, the capacity that the scheduler gives each processor: below the others on the small cores of ARM big.LITTLE, and of Intel hybrid since 2025;
+  - else, when an online processor has no `cpu_capacity`, every online processor;
+  - else, with no list of online processors, the processors of the calling thread (`sched_getaffinity`).
+- **Refused: the highest `acpi_cppc/highest_perf`** (decided by the owner on 2026-12-10). It is a ranking inside one class, not a class: on AMD processors with preferred cores, each core reports another value, which `amd-pstate` (Linux 6.9 and later) reads as a ranking (`CPPC_HIGHEST_PERF_PREFCORE` of `arch/x86/kernel/acpi/cppc.c`); Intel Turbo Boost Max 3.0 does the same for its favored cores. Its highest value names one or two cores of the fast class. `cpu_capacity` holds no ranking: it reads 1024 on each of the 16 processors of the Xeon E-2388G of the measure, whose `highest_perf` is 51 on each.
+- **Windows: `pin_process` sets the default CPU sets** where Windows has `SetProcessDefaultCpuSetMasks`, and the affinity mask elsewhere (the example above). The fallback sets the mask of the set **in the group of the process** (decided by the owner on 2026-12-10), not in the first group of the set, as the design said first: `SetProcessAffinityMask` names the processors of the group where the threads of the process run. On Windows 10 with more than 64 logical processors, a process starts in one group, which the system chooses in turn, so the mask of group 0 would pin a process of group 1 on other processors.
+  - **The group comes from `GetCurrentProcessorNumberEx`**: the group of the processor that runs the calling thread. It is at the floor, and Wine implements it. When the threads of the process run in one group, the calling thread runs in it, so its group is the group of the process. When they run in more than one group, `SetProcessAffinityMask` refuses each mask, so the answer is `.Refused` whatever group the fallback reads.
+  - Refused: `GetProcessGroupAffinity`, which names the groups of the process and was the first choice: Wine 11 does not implement it (`ERROR_CALL_NOT_IMPLEMENTED`, error 120), so the fallback failed under Wine.
+- **Linux: `sched_setaffinity` on each thread.** The calling thread first, so each thread that it starts takes the mask. Then each thread of `/proc/self/task` whose mask is not the mask that the calling thread now has. A thread that a thread not yet pinned starts during a pass takes the old mask, so the walk repeats until a pass changes no thread, at most 8 passes. A thread that ends during the walk (`ESRCH`) is skipped.
+- **Each branch that a machine does not take is a public procedure that a test calls**: `processor.linux_performance_processors(sysfs)` reads the sysfs mounted at a folder; `processor.windows_performance_processors(information)` reads the records of `GetSystemCpuSetInformation`; `processor.windows_pin_process_cpu_sets` and `processor.windows_pin_process_affinity` are the two ways of `pin_process`. Refused: private procedures, which a test of `tests/` cannot call; a switch that makes `windows.available` false, which would put the state of a test in the library.
+- **Cost of a program**: a program that does not reach `pin_process` holds no slot and no name of `SetProcessDefaultCpuSetMasks`. A program that calls `pin_process` with the default minimum has one weak import, which the start resolves with one `GetProcAddress`.
+- **Tests, in debug and in release:**
+  - `tests/stdlib_os_processor.fm`, on each system: the set and its bound, and the processors of the machine.
+  - `tests/stdlib_os_processor_linux.fm`: each source of the fastest class from a sysfs that the test writes; lists past the bound, from `cpu_core` and from the online processors; and `pin_process` on two threads, then back.
+  - `tests/stdlib_os_processor_windows.fm`: records of a hybrid processor in two groups, and records past the bound; each way of `pin_process` called directly, the way that `pin_process` takes, and `windows.available(SetProcessDefaultCpuSetMasks)` against `GetProcAddress` and, on Windows itself, the version.
+  - `tests/windows_weak_imports.fm`: the imports that the minimum chooses (a weak `SetProcessDefaultCpuSetMasks` and an eager fallback by default, and from 10.0.20348 an eager `SetProcessDefaultCpuSetMasks` with no fallback); and the text of `windows_pin_process_cpu_sets`, which `#load` reads from the library, builds, while with its guard taken away the build stops at the call.
+- **Under Wine 11** the tests pass with the version that it reports by default, 10.0.19045, and with 10.0.22000 (`winecfg /v win11`). Wine exports no `SetProcessDefaultCpuSetMasks`, so `pin_process` takes the fallback with both versions; the runner of CI (10.0.26100) runs the default CPU sets.
 ### Linux: the oldest kernel
 
 - **`target.OS_MINIMUM` on Linux is the oldest kernel that the program supports**, in the same `Os_Version` (major << 48 | minor << 32 | patch), set by the same `--os-minimum`, so `#if target.OS_MINIMUM >= linux.KERNEL_5_9` reads as on Windows. Zig keeps a range of Linux versions in its target, and its standard library chooses a syscall with `isAtLeast`; Go and Rust state one minimum kernel for each release and fall back on `ENOSYS`.
@@ -144,11 +183,11 @@ pin_process :: proc(processors: Processor_Set) -> bool {
 1. **The versions in the lists.** The references in `formulatool windows-exports`; `windows.dll_exports` gives the version of a name; tests of the lists (sorted, each version in its band, each name that the library declares classified). No output changes.
 2. **The minimum.** `--os-minimum`, `target.OS_MINIMUM`, `target.Os_Version`, the names of the releases, the inheritance by workspaces, the OS version of the PE header. The writer refuses at the declaration an import newer than the minimum (step 3 moves the error to the call). `std:threads` imports `SetThreadDescription` (10.0.14393, under the floor). Changelog: Added.
 3. **Weak imports.** The check of the build at the start (`RtlGetVersion`), the slots and their resolution before `main`, `windows.available`, the guard of the checker and its error at the call. `pe.file_windows` of build programs does the same in step 5, with `compiler.foreign_library`. Changelog: Added.
-4. **The library uses it** where a newer procedure helps, each with its fallback and a test of both branches. The first two users are in `std:os` (decided by the owner on 2026-12-10):
-   - **`os.performance_processors() -> os.Processor_Set`**: the processors of the fastest class; on a processor with one class, every processor. Windows: the `EfficiencyClass` of `GetSystemCpuSetInformation`, which has no version in the lists on 2026-12-10 (the floor exports it), so it needs no fallback. Linux: the processors of `cpu_core` in `/sys/devices/cpu_core/cpus` (Intel hybrid); else the processors with the highest `acpi_cppc/highest_perf` of `/sys/devices/system/cpu/cpuN`; else every processor.
-   - **`os.pin_process(processors: os.Processor_Set) -> bool`**: keeps the process on those processors. Windows: `SetProcessDefaultCpuSetMasks` behind `#if target.OS_MINIMUM` and `windows.available`, with `SetProcessAffinityMask` on the first group as its fallback (the example above). Linux: `sched_setaffinity` for each thread of the process.
-   - **`os.Processor_Set` is portable**: a set of processor indexes. On Windows the index of a processor is 64 times its group plus its number in the group (a group holds at most 64 processors), so a set covers every processor group.
-   - Each of the two procedures is tested on both systems, and each branch of the fallback is tested.
+4. **The library uses it** where a newer procedure helps, each with its fallback and a test of both branches. The first two users are in `std:os/processor` (decided by the owner on 2026-12-10; as built in "The first users: the processors of `std:os/processor`" above):
+   - **`processor.performance_processors() -> (processor.Set, processor.Error)`**: the processors of the fastest class; on a processor with one class, every processor. Windows: the `EfficiencyClass` of `GetSystemCpuSetInformation`, which the floor exports, so it needs no fallback. Linux: the processors of `/sys/devices/cpu_core/cpus` (Intel hybrid); else the online processors with the highest `cpu_capacity`; else every processor. The first design read `acpi_cppc/highest_perf`, a ranking on AMD processors.
+   - **`processor.pin_process(processors: processor.Set) -> processor.Error`**: keeps the process on those processors. Windows: `SetProcessDefaultCpuSetMasks` behind `#if target.OS_MINIMUM` and `windows.available`, with `SetProcessAffinityMask` in the group of the process as its fallback (the example above). Linux: `sched_setaffinity` for each thread of the process.
+   - **`processor.Set` is portable**: a set of 8,192 processor indexes. On Windows the index of a processor is 64 times its group plus its number in the group (a group holds at most 64 processors), so a set covers every processor group. A machine with more processors than a set holds gets `.Too_Many_Processors`.
+   - Each of the two procedures is tested on both systems, and each branch of the fallback is tested. Changelog: Added.
 5. **A build program names no DLL.** Five procedures of `base:compiler` (`foreign_library`, `foreign_slot`, `output_code_size`, `output_rodata_size`, `output_startup_place`); one writer, `pe.windows_file`, for `formula build` and for `pe.file_windows`, so the executable of a build program has the weak imports, the start and only the bytes in use, with the same bytes as `formula build` (`tests/windows_executable_writer.fm`); the subsystem windows shows a refusal in a message box (`tests/windows_gui/message_box.fm`, opt-in, which the Windows job of CI runs); the start declares no foreign procedure (`start.PROCEDURES`); the parameter `imports` of `pe.file_windows` and `pe.write_windows` and the hand lists of `std:sys/windows` and `std:net/socket` are gone. Changelog: Removed, Changed and Added.
 6. **Linux.** The first kernel of each syscall of the library, the floor, `target.OS_MINIMUM` on Linux and the names of the kernels in `std:sys/linux`; each syscall newer than the floor gets its fallback on `ENOSYS` under `#if`. Changelog: Added.
 
