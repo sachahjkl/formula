@@ -599,7 +599,7 @@ Ra_Interval :: struct {
 	no_block:           bool, // crosses a Copy/Zero/Move_Memory/Fill_Zero that uses the block registers, or a call
 }
 
-register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, convention: ^Register_Convention, reserve_sret_slot: bool, machine: ^Machine) -> (alloc: Register_Allocation, ok: bool) #no_bounds_check {
+register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, convention: ^Register_Convention, reserve_sret_slot: bool, machine: ^Machine, release: bool) -> (alloc: Register_Allocation, ok: bool) #no_bounds_check {
 	registers := &machine.registers
 	// Without one instruction for it, the selection counts the ones with a sequence that writes the wide result.
 	count_ones_writes_wide_result := .Count_Ones not_in machine.operations
@@ -1180,164 +1180,212 @@ register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, conve
 	block_registers := registers.general_block
 	float_call_preserved_bytes := registers.float_call_preserved_bytes
 
-	// Linear-scan active sets (indexed by hw reg 0..15; holds active interval index or RA_NO_INTERVAL) with bitmasks.
-	active_gpr: [RA_HW_REG_COUNT]u32
-	active_xmm: [RA_HW_REG_COUNT]u32
-	for r in 0 ..< RA_HW_REG_COUNT {
-		active_gpr[r] = RA_NO_INTERVAL
-		active_xmm[r] = RA_NO_INTERVAL
+	// The scan runs with the eviction by density. A value has one location for its whole life, so this rule fails on one
+	// shape: a short value of a loop evicts a value used everywhere, and each use of that value goes to the frame (`bc`
+	// and `p := bc.program` in `check_stmt`). The eviction by whole weight fails on the opposite shape: the temporaries of
+	// a loop under pressure go to the frame one after the other, at each iteration (`chacha20`). The two rules take the
+	// same decisions until the scan by density evicts a value heavier than the new one. In release, the scan then runs
+	// again with the eviction by whole weight, and the allocation whose values in the frame weigh less stays: a weight
+	// counts the uses, by the depth of their loops, so it estimates the accesses to the frame. A debug build keeps the
+	// scan by density, as the second scan costs a quarter of the time of the allocation.
+	vreg_by_weight: []u8
+	if release {
+		raw_vreg_by_weight, by_weight_ok := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1), 1)
+		if #unlikely(!by_weight_ok) do return Register_Allocation{}, false
+		vreg_by_weight = raw_vreg_by_weight[:vcount + 1]
 	}
-	active_gpr_mask := u32(0)
-	active_xmm_mask := u32(0)
 	used_gpr_mask := u32(0)
 	used_xmm_mask := u32(0)
-
-	for si in u32(0) ..< iv_count {
-		iv_idx := sorted[si]
-		iv := &ivs[iv_idx]
-
-		// Expire only currently-occupied registers in this register class that ended at or before `iv.start`.
-		if iv.is_float {
-			m := active_xmm_mask
-			for m != 0 {
-				r := u32(intrinsics.count_trailing_zeros(u64(m)))
-				m &= m - 1
-				if ivs[active_xmm[r]].end <= iv.start {
-					active_xmm[r] = RA_NO_INTERVAL
-					active_xmm_mask &= ~(u32(1) << r)
-				}
-			}
-		} else {
-			m := active_gpr_mask
-			for m != 0 {
-				r := u32(intrinsics.count_trailing_zeros(u64(m)))
-				m &= m - 1
-				if ivs[active_gpr[r]].end <= iv.start {
-					active_gpr[r] = RA_NO_INTERVAL
-					active_gpr_mask &= ~(u32(1) << r)
-				}
-			}
+	spilled_by_density := u64(0)
+	// The scan by density evicted a value heavier than the new one: the scan by whole weight decides otherwise.
+	rules_differ := false
+	for pass in 0 ..< 2 {
+		by_weight := pass == 1
+		scan_vreg := vreg_by_weight if by_weight else vreg
+		if by_weight {
+			for v in u32(0) ..< vcount do scan_vreg[v] = SPILLED
 		}
 
-		// Compute forbidden hardware register mask for `iv`.
-		forbid := u32(0)
-		if iv.is_float {
-			if iv.no_call {
-				if value_register_bytes(function.types[iv.value]) <= float_call_preserved_bytes {
-					forbid |= iv.call_float
-				} else {
-					// A callee keeps only the low bytes of a float register.
-					forbid = RA_FORBID_ALL_REGS
-				}
-			}
-		} else {
-			if iv.no_call {
-				forbid |= iv.call_general
-			}
-			if iv.no_wide_result {
-				forbid |= wide_result_registers
-			}
-			if iv.no_block {
-				forbid |= block_registers
-			}
+		// Linear-scan active sets (indexed by hw reg 0..15; holds active interval index or RA_NO_INTERVAL) with bitmasks.
+		active_gpr: [RA_HW_REG_COUNT]u32
+		active_xmm: [RA_HW_REG_COUNT]u32
+		for r in 0 ..< RA_HW_REG_COUNT {
+			active_gpr[r] = RA_NO_INTERVAL
+			active_xmm[r] = RA_NO_INTERVAL
 		}
+		active_gpr_mask := u32(0)
+		active_xmm_mask := u32(0)
+		pass_gpr_mask := u32(0)
+		pass_xmm_mask := u32(0)
 
-		// Try preferred hint register first if free and allowed!
-		chosen := NO_REGISTER
-		if iv.hint != ir.NO_VALUE && u32(iv.hint) < vcount {
-			hreg := vreg[iv.hint]
-			if hreg != SPILLED && hreg < RA_HW_REG_COUNT && (forbid & (u32(1) << hreg)) == 0 {
-				if iv.is_float {
-					if active_xmm[hreg] == RA_NO_INTERVAL do chosen = hreg
-				} else {
-					if active_gpr[hreg] == RA_NO_INTERVAL do chosen = hreg
-				}
-			}
-		}
+		for si in u32(0) ..< iv_count {
+			iv_idx := sorted[si]
+			iv := &ivs[iv_idx]
 
-		// Otherwise pick first free allowed register from pool.
-		if chosen == NO_REGISTER {
+			// Expire only currently-occupied registers in this register class that ended at or before `iv.start`.
 			if iv.is_float {
-				for pi in u32(0) ..< xmm_count {
-					r := xmm_pool[pi]
-					if (forbid & (u32(1) << r)) == 0 && active_xmm[r] == RA_NO_INTERVAL {
-						chosen = r
-						break
+				m := active_xmm_mask
+				for m != 0 {
+					r := u32(intrinsics.count_trailing_zeros(u64(m)))
+					m &= m - 1
+					if ivs[active_xmm[r]].end <= iv.start {
+						active_xmm[r] = RA_NO_INTERVAL
+						active_xmm_mask &= ~(u32(1) << r)
 					}
 				}
 			} else {
-				for pi in u32(0) ..< gpr_count {
-					r := gpr_pool[pi]
-					if (forbid & (u32(1) << r)) == 0 && active_gpr[r] == RA_NO_INTERVAL {
-						chosen = r
-						break
+				m := active_gpr_mask
+				for m != 0 {
+					r := u32(intrinsics.count_trailing_zeros(u64(m)))
+					m &= m - 1
+					if ivs[active_gpr[r]].end <= iv.start {
+						active_gpr[r] = RA_NO_INTERVAL
+						active_gpr_mask &= ~(u32(1) << r)
 					}
 				}
 			}
-		}
 
-		// If no free register, consider spilling the lowest remaining-length spill density (`weight / act_rem`)
-		// active allowed register. Cold pass-through values (defined outside a hot loop, spanning across it
-		// with zero uses inside) strictly yield to intervals used inside that loop.
-		if chosen == NO_REGISTER {
-			iv_len := u64(iv.end - iv.start) if iv.end > iv.start + 2 else u64(2)
-			victim_reg := NO_REGISTER
-			victim_is_cold_pt := false
-			victim_density := (iv.weight * RA_DENSITY_SCALE) / iv_len
-			victim_end := iv.end
-			pool_count := xmm_count if iv.is_float else gpr_count
-			for pi in u32(0) ..< pool_count {
-				r := xmm_pool[pi] if iv.is_float else gpr_pool[pi]
-				if (forbid & (u32(1) << r)) != 0 do continue
-				act_idx := active_xmm[r] if iv.is_float else active_gpr[r]
-				if act_idx == RA_NO_INTERVAL do continue
-				act := &ivs[act_idx]
-				if (iv.pass_through_loops & act.used_in_loops) != 0 && iv.max_use_depth < act.max_use_depth {
-					continue
-				}
-				act_is_cold_pt := (act.pass_through_loops & iv.used_in_loops) != 0 && act.max_use_depth < iv.max_use_depth
-				if !act_is_cold_pt && victim_is_cold_pt do continue
-				act_rem := u64(act.end - iv.start) if act.end > iv.start + 2 else u64(2)
-				act_density := (act.weight * RA_DENSITY_SCALE) / act_rem
-				if act.no_call && !iv.no_call && !act_is_cold_pt do act_density *= 2
-				better_victim := false
-				if act_is_cold_pt && !victim_is_cold_pt {
-					better_victim = true
-				} else if act_density < victim_density || (act_density == victim_density && act.end > victim_end) {
-					better_victim = true
-				}
-				if better_victim {
-					victim_reg = r
-					victim_is_cold_pt = act_is_cold_pt
-					victim_density = act_density
-					victim_end = act.end
-				}
-			}
-			if victim_reg != NO_REGISTER {
-				if iv.is_float {
-					old_idx := active_xmm[victim_reg]
-					vreg[ivs[old_idx].value] = SPILLED
-					active_xmm[victim_reg] = RA_NO_INTERVAL
-				} else {
-					old_idx := active_gpr[victim_reg]
-					vreg[ivs[old_idx].value] = SPILLED
-					active_gpr[victim_reg] = RA_NO_INTERVAL
-				}
-				chosen = victim_reg
-			}
-		}
-
-		if chosen != NO_REGISTER {
-			vreg[iv.value] = chosen
+			// Compute forbidden hardware register mask for `iv`.
+			forbid := u32(0)
 			if iv.is_float {
-				active_xmm[chosen] = iv_idx
-				active_xmm_mask |= u32(1) << chosen
-				used_xmm_mask |= u32(1) << chosen
+				if iv.no_call {
+					if value_register_bytes(function.types[iv.value]) <= float_call_preserved_bytes {
+						forbid |= iv.call_float
+					} else {
+						// A callee keeps only the low bytes of a float register.
+						forbid = RA_FORBID_ALL_REGS
+					}
+				}
 			} else {
-				active_gpr[chosen] = iv_idx
-				active_gpr_mask |= u32(1) << chosen
-				used_gpr_mask |= u32(1) << chosen
+				if iv.no_call {
+					forbid |= iv.call_general
+				}
+				if iv.no_wide_result {
+					forbid |= wide_result_registers
+				}
+				if iv.no_block {
+					forbid |= block_registers
+				}
 			}
+
+			// Try preferred hint register first if free and allowed!
+			chosen := NO_REGISTER
+			if iv.hint != ir.NO_VALUE && u32(iv.hint) < vcount {
+				hreg := scan_vreg[iv.hint]
+				if hreg != SPILLED && hreg < RA_HW_REG_COUNT && (forbid & (u32(1) << hreg)) == 0 {
+					if iv.is_float {
+						if active_xmm[hreg] == RA_NO_INTERVAL do chosen = hreg
+					} else {
+						if active_gpr[hreg] == RA_NO_INTERVAL do chosen = hreg
+					}
+				}
+			}
+
+			// Otherwise pick first free allowed register from pool.
+			if chosen == NO_REGISTER {
+				if iv.is_float {
+					for pi in u32(0) ..< xmm_count {
+						r := xmm_pool[pi]
+						if (forbid & (u32(1) << r)) == 0 && active_xmm[r] == RA_NO_INTERVAL {
+							chosen = r
+							break
+						}
+					}
+				} else {
+					for pi in u32(0) ..< gpr_count {
+						r := gpr_pool[pi]
+						if (forbid & (u32(1) << r)) == 0 && active_gpr[r] == RA_NO_INTERVAL {
+							chosen = r
+							break
+						}
+					}
+				}
+			}
+
+			// If no free register, consider spilling the lowest remaining-length spill density (`weight / act_rem`)
+			// active allowed register. Cold pass-through values (defined outside a hot loop, spanning across it
+			// with zero uses inside) strictly yield to intervals used inside that loop.
+			if chosen == NO_REGISTER {
+				iv_len := u64(iv.end - iv.start) if iv.end > iv.start + 2 else u64(2)
+				victim_reg := NO_REGISTER
+				victim_is_cold_pt := false
+				victim_density := (iv.weight * RA_DENSITY_SCALE) / iv_len
+				victim_end := iv.end
+				pool_count := xmm_count if iv.is_float else gpr_count
+				for pi in u32(0) ..< pool_count {
+					r := xmm_pool[pi] if iv.is_float else gpr_pool[pi]
+					if (forbid & (u32(1) << r)) != 0 do continue
+					act_idx := active_xmm[r] if iv.is_float else active_gpr[r]
+					if act_idx == RA_NO_INTERVAL do continue
+					act := &ivs[act_idx]
+					if (iv.pass_through_loops & act.used_in_loops) != 0 && iv.max_use_depth < act.max_use_depth {
+						continue
+					}
+					act_is_cold_pt := (act.pass_through_loops & iv.used_in_loops) != 0 && act.max_use_depth < iv.max_use_depth
+					if !act_is_cold_pt && victim_is_cold_pt do continue
+					if by_weight && !act_is_cold_pt && act.weight >= iv.weight do continue
+					act_rem := u64(act.end - iv.start) if act.end > iv.start + 2 else u64(2)
+					act_density := (act.weight * RA_DENSITY_SCALE) / act_rem
+					if act.no_call && !iv.no_call && !act_is_cold_pt do act_density *= 2
+					better_victim := false
+					if act_is_cold_pt && !victim_is_cold_pt {
+						better_victim = true
+					} else if act_density < victim_density || (act_density == victim_density && act.end > victim_end) {
+						better_victim = true
+					}
+					if better_victim {
+						victim_reg = r
+						victim_is_cold_pt = act_is_cold_pt
+						victim_density = act_density
+						victim_end = act.end
+					}
+				}
+				if victim_reg != NO_REGISTER {
+					victim := &ivs[active_xmm[victim_reg] if iv.is_float else active_gpr[victim_reg]]
+					if !by_weight && !victim_is_cold_pt && victim.weight >= iv.weight do rules_differ = true
+					if iv.is_float {
+						old_idx := active_xmm[victim_reg]
+						scan_vreg[ivs[old_idx].value] = SPILLED
+						active_xmm[victim_reg] = RA_NO_INTERVAL
+					} else {
+						old_idx := active_gpr[victim_reg]
+						scan_vreg[ivs[old_idx].value] = SPILLED
+						active_gpr[victim_reg] = RA_NO_INTERVAL
+					}
+					chosen = victim_reg
+				}
+			}
+
+			if chosen != NO_REGISTER {
+				scan_vreg[iv.value] = chosen
+				if iv.is_float {
+					active_xmm[chosen] = iv_idx
+					active_xmm_mask |= u32(1) << chosen
+					pass_xmm_mask |= u32(1) << chosen
+				} else {
+					active_gpr[chosen] = iv_idx
+					active_gpr_mask |= u32(1) << chosen
+					pass_gpr_mask |= u32(1) << chosen
+				}
+			}
+		}
+
+		if !by_weight {
+			used_gpr_mask = pass_gpr_mask
+			used_xmm_mask = pass_xmm_mask
+			if !release || !rules_differ do break
+		}
+		// The weight of the values that the pass sent to the frame.
+		spilled := u64(0)
+		for i in u32(0) ..< iv_count {
+			if scan_vreg[ivs[i].value] == SPILLED do spilled += ivs[i].weight
+		}
+		if !by_weight {
+			spilled_by_density = spilled
+		} else if spilled < spilled_by_density {
+			copy(vreg, vreg_by_weight)
+			used_gpr_mask = pass_gpr_mask
+			used_xmm_mask = pass_xmm_mask
 		}
 	}
 
