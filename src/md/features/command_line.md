@@ -142,6 +142,6 @@ Decided on 2026-12-10 while building step 5 and the open points of scenes 4, 6 a
 3. **Done**: the reporters: plain, JSON lines, recorder; the tests of the compiler read the recorder.
 4. **Done**: the terminal reporter on `std:term`: the live region, the summaries, the diagnostic frame, the box of an internal error.
 5. **Done**: `formula report` writes a reduced case of an internal error.
-6. The warnings of the checker ([diagnostics.md](diagnostics.md), "Warnings"): its steps 1 and 2 are done.
+6. **Done**: the warnings of the checker ([diagnostics.md](diagnostics.md), "Warnings"), its four steps.
 
 Each step ends with the tests of its scenes ([recordings.md](recordings.md), "How a scene is checked"). The work ends with a recording of the real command line, compared with the cast scene by scene: a scene that differs is not done.
