@@ -315,6 +315,10 @@ Body_Checker :: struct {
 	// The procedure of the body has no context (`"c"`, `"contextless"`, `"win64"`): each call tests it first, so a body
 	// of the default form pays one test (`callee_needs_context`).
 	context_absent:       bool,
+	// The count of the statement `#if` around the statement being checked whose branch builds only for amd64: an x86
+	// intrinsic under one needs no other proof (`check_x86_scope`). Statements that `#insert` writes are checked here
+	// too, so they keep the `#if` around the insert.
+	amd64_scope_depth:    u32,
 }
 
 body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File_Id, module_index: Module_Id, proc_symbol: u32 = 0, proc_type: Type_Id = TYPE_INVALID) {
@@ -354,6 +358,7 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	}
 	bc.parallel_depth = 0
 	bc.parallel_local_floor = 0
+	bc.amd64_scope_depth = 0
 }
 
 check_parallel_lhs_write :: proc(bc: ^Body_Checker, lhs_node: u32) {
@@ -567,6 +572,20 @@ body_declare_failed_names :: proc(bc: ^Body_Checker, first_name: u32) {
 		f.node_symbols[name_node] = LOCAL_SYMBOL_BASE + lid
 		f.node_types[name_node] = TYPE_INVALID
 	}
+}
+
+// Declares the local constant `name` with the invalid type, after an error of its value: a use of it gives no second
+// error, "undeclared identifier", as `body_declare_failed_names` does for a variable. It has no value, so it is not in
+// the list of the program that `eval_const_int` reads.
+body_declare_failed_constant :: proc(bc: ^Body_Checker, name: string, token: u32) {
+	if !body_local_const_room(bc, token) do return
+	bc.local_consts[bc.local_const_count] = Local_Const{
+		name     = name,
+		type_id  = TYPE_INVALID,
+		depth    = bc.scope_depth,
+		scope_id = bc.current_scope,
+	}
+	bc.local_const_count += 1
 }
 
 body_add_local :: proc(bc: ^Body_Checker, name: string, tid: Type_Id, is_param: bool, param_index: u32, is_ref: bool = false) -> u32 {
@@ -854,10 +873,14 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			for ncur != parser.NO_NODE && vcur != parser.NO_NODE {
 				vname := node_tok_text(p, bc.file_index, f.ast.nodes[ncur].token)
 				expr_node := vcur
-				if f.ast.nodes[expr_node].kind == .Expr_Run {
+				// A local constant follows the rule of a module constant: a call in its value needs `#run`.
+				constant_value := f.ast.nodes[expr_node].kind != .Expr_Run
+				if !constant_value {
 					expr_node = f.ast.nodes[expr_node].a
 				}
-				cid, rtid, rok := eval_comptime_run(p, bc.file_index, expr_node, TYPE_INVALID, bc)
+				errors_before := p.error_count
+				cid, rtid, rok := eval_comptime_run(p, bc.file_index, expr_node, TYPE_INVALID, bc, constant_value)
+				if !rok && p.error_count > errors_before do body_declare_failed_constant(bc, vname, f.ast.nodes[ncur].token)
 				if rok && body_local_const_room(bc, f.ast.nodes[ncur].token) {
 					agg_sym := u32(0)
 					if p.ct_values[cid].kind == .Aggregate && rtid != TYPE_INVALID && int(p.symbol_count) < len(p.symbols) {
@@ -1033,7 +1056,9 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				return
 			}
 		}
-		if expr_node != parser.NO_NODE && f.ast.nodes[expr_node].kind == .Expr_Run {
+		// A local constant follows the rule of a module constant: a call in its value needs `#run`.
+		constant_value := expr_node == parser.NO_NODE || f.ast.nodes[expr_node].kind != .Expr_Run
+		if !constant_value {
 			expr_node = f.ast.nodes[expr_node].a
 		}
 		if bc.ct_for_count > 0 && expr_node != parser.NO_NODE {
@@ -1111,8 +1136,12 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			}
 			return
 		}
-		cid, rtid, rok := eval_comptime_run(p, bc.file_index, expr_node, TYPE_INVALID, bc)
-		if !rok do return
+		errors_before := p.error_count
+		cid, rtid, rok := eval_comptime_run(p, bc.file_index, expr_node, TYPE_INVALID, bc, constant_value)
+		if !rok {
+			if p.error_count > errors_before do body_declare_failed_constant(bc, vname, n.token)
+			return
+		}
 		if body_local_const_room(bc, n.token) {
 			agg_sym := u32(0)
 			if p.ct_values[cid].kind == .Aggregate && rtid != TYPE_INVALID && int(p.symbol_count) < len(p.symbols) {
@@ -1645,6 +1674,9 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			program_error(p, bc.file_index, n.token, "#if condition must be a compile-time constant boolean")
 			return
 		}
+		// The branch that the checker checks is the one that builds; it builds only for amd64 when its condition says so.
+		amd64_only := condition_proves_amd64(p, bc.file_index, n.a, cv != 0)
+		if amd64_only do bc.amd64_scope_depth += 1
 		if cv != 0 {
 			f.node_symbols[node] = 1
 			if n.b != parser.NO_NODE && f.ast.nodes[n.b].kind == .Stmt_Block {
@@ -1670,6 +1702,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				}
 			}
 		}
+		if amd64_only do bc.amd64_scope_depth -= 1
 	} else if n.kind == .Stmt_For {
 		body_push_scope(bc)
 		if n.a != parser.NO_NODE do check_stmt(bc, n.a)
@@ -2308,6 +2341,8 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			ast          = cloned_ast,
 			node_types   = ([^]Type_Id)(raw_data(nt_bytes))[:total_nodes],
 			node_symbols = ([^]u32)(raw_data(ns_bytes))[:total_nodes],
+			insert_file  = f.insert_file,
+			insert_token = f.insert_token,
 		}
 		f.node_symbols[node] = u32(gen_fi) + 1
 
@@ -2374,7 +2409,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			program_error(p, bc.file_index, n.token, ast.error_text)
 			return
 		}
-		gen_fi, gok := make_generated_file(p, bc.module_index, orig_file, ast)
+		gen_fi, gok := make_generated_file(p, bc.module_index, orig_file, ast, bc.file_index, n.token)
 		if !gok {
 			program_error(p, bc.file_index, n.token, "file table exhausted during #insert")
 			return
