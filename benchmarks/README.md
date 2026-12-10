@@ -1,8 +1,20 @@
 # Benchmarks
 
-Twenty-seven programs: fifteen written in formula, C, Rust and Odin, plus a twelve-benchmark adversarial compiler gauntlet written in formula and C. They show where the code of the release mode of formula is slower than the code of mature compilers. `./build/formulatool bench` builds them, checks that each run gives the same result, and times them ([../src/md/infrastructure/benchmarks.md](../src/md/infrastructure/benchmarks.md)).
+Thirty-two programs show where the code of the release mode of formula is slower than the code of mature compilers. Fifteen are written in formula, C, Rust and Odin. Seventeen are written in formula and C: an adversarial gauntlet of twelve compiler stress programs, and five programs of the data-oriented constructs of formula. Why each program exists, and the decisions of the command, are in [../src/md/infrastructure/benchmarks.md](../src/md/infrastructure/benchmarks.md).
 
-## The programs
+## The command
+
+`./build/formulatool bench` builds each program in each language that its folder holds, runs each one 5 times, checks that each run gives the same result as C, and prints a Markdown table: the least cost of each language, the ratio of formula to C, and the geometric mean of that ratio.
+
+- `bench --runs N` runs each program N times.
+- `bench --cycles` counts the user cycles and the user instructions of each run with `perf stat -e cycles:u,instructions:u`, the process fixed with `taskset` on the last processor that the bench may use. The table then gives millions of cycles, and a second ratio of formula to C for the instructions. Without `--cycles`, the cost is the wall time of the process.
+- `bench sort lz` runs only the benchmarks that it names.
+- `bench` writes the table to `build/bench/results.md`, and each count to `build/bench/results.tsv`: lines `# key<TAB>value` for the commit (`-dirty` when a tracked file differs from it), the date, the machine, the kernel, the runs, the processor and the version of each compiler; then one line for each benchmark, with its result and a column `<language>_<measure>` for each language, `-` where the language is absent.
+- `bench --compare <old.tsv> <new.tsv>` reads two results files of the same measure and prints, for each benchmark, the cost of formula in each file, its change, the change of its instructions under `--cycles`, and the ratio to C in each file, with the geometric means.
+
+Run it in the dev shell: `nix develop -c ./build/formulatool bench --cycles`. The shell gives clang 18, rustc, odin, perf, taskset and setarch. Out of the shell, a missing compiler removes its column, and `bench` names it on the standard error. `bench` stops when `setarch` or `env` is missing, and `--cycles` stops when perf or taskset is missing. `test` does not run `bench`.
+
+## The programs in four languages
 
 | Program | Work | What it measures | Result |
 |---|---|---|---|
@@ -22,26 +34,34 @@ Twenty-seven programs: fifteen written in formula, C, Rust and Odin, plus a twel
 | `interp` | An interpreter of a register machine with 10 operations: a loop that switches on the operation of each instruction. The program sums the lengths of the Collatz sequences of 1 to 300,000 | The dispatch of a `switch` in a hot loop | The sum |
 | `lz` | LZ77 matching over 32 MiB of generated text: a hash of 4 bytes finds the last place with the same hash in a window of 64 KiB, and a match of 4 to 255 bytes gives a pair (distance, length) | Unaligned loads, byte comparisons and a table of places | The counts of literals and matches, and a checksum of the tokens |
 
-## Adversarial compiler gauntlet (formula vs C)
+## The adversarial compiler gauntlet (formula and C)
 
-Twelve targeted stress programs comparing `formula build --release` against `clang -O3 -march=x86-64` (`./build/formulatool bench regpressure sroa_alias cfg_dfa bitpack simd_scan json_scan chacha20 ecs_soa expr_vm ray_bvh graph_dijkstra bigint_mul`).
+| Program | Work | What it measures |
+|---|---|---|
+| `regpressure` | 24 simultaneous live `u64` accumulators across 1,500,000 × 8 ARX steps with non-inlined 6-arg calls | Spilling, live-range splitting, coalescing, caller-saved preservation |
+| `sroa_alias` | 65,536 records holding `<=16B` (`Pair`) and `>16B` (`Block`) value structs across 180 passes with aliasing pointer updates | SROA, copy/load forwarding, alias analysis |
+| `cfg_dfa` | 16-state dense `switch` DFA over 24,000,000 tokens with multi-exit inner loops and `bit_set` dispatch | Jump tables, phi lowering, block layout |
+| `bitpack` | 4,000,000 unsigned LEB128 varints and 21-bit packed stream with `byte_swap`, `count_ones`, `count_leading_zeros`, `count_trailing_zeros`, and rotates | Bit-twiddling instruction selection (`bswap`/`bsf`/`bsr`) and carry chains |
+| `simd_scan` | 32 MiB × 4 `#simd[16]u8` delimiter byte scans (`==`, `bits`, `card`) plus 4M × 8 `for #simd` array transform and `#reduce(+)` | SSE2 vector codegen (`pcmpeqb`/`pmovmskb`) vs `clang` auto-vectorization |
+| `json_scan` | Zero-copy tokenizer over 80,000 generated JSON records × 4 passes with escaped strings and signed decimal numbers | Bounds-check elimination and branch layout |
+| `chacha20` | RFC 8439 ChaCha20 16-register ARX quarter-round cipher over 64 MiB | Exact 16-register pressure, 32-bit rotates, inlining |
+| `ecs_soa` | 65,536 Structure-of-Arrays physics entities × 160 ticks with generational handle indirection and pairwise repulsion | Induction variables, LICM, bounds checks |
+| `expr_vm` | Tagged `union` (`i64`, `f64`, `bool`) bytecode VM with 16-opcode dense `switch` dispatch and value stack over 800,000 loop iterations | Tagged union layout, switch jump tables, hot loop regalloc |
+| `ray_bvh` | 350,000 3D rays traced through a 16,383-node AABB BVH in `f64` | Branchless FP min/max (`minsd`/`maxsd`), if-conversion, FP register pressure |
+| `graph_dijkstra` | Binary min-heap Dijkstra shortest paths from 8 sources on a 65,536-vertex, 524,288-edge CSR graph | Nested indexing and heap sift-down branches |
+| `bigint_mul` | 8,000 rounds of 64×64-limb (4096-bit) schoolbook big-integer multiplication and carry fold using `u128` | 128-bit `mul`/carry chains |
 
-| Program | Work | What it measures | Cycle ratio vs C (`bench --cycles`, CPU 2, least of 5) |
-|---|---|---|---|
-| `regpressure` | 24 simultaneous live `u64` accumulators across 1,500,000 × 8 ARX steps with non-inlined 6-arg calls | Spilling, live-range splitting, coalescing, caller-saved preservation | 0.86x (583 M vs 675 M) |
-| `sroa_alias` | 65,536 records holding `<=16B` (`Pair`) and `>16B` (`Block`) value structs across 180 passes with aliasing pointer updates | SROA, copy/load forwarding, alias analysis | 1.33x (158 M vs 119 M) |
-| `cfg_dfa` | 16-state dense `switch` DFA over 24,000,000 tokens with multi-exit inner loops and `bit_set` dispatch | Jump tables, phi lowering, block layout | 1.04x (464 M vs 448 M) |
-| `bitpack` | 4,000,000 unsigned LEB128 varints and 21-bit packed stream with `byte_swap`, `count_ones`, `count_leading_zeros`, `count_trailing_zeros`, and rotates | Bit-twiddling instruction selection (`bswap`/`bsf`/`bsr`) and carry chains | 1.23x (253 M vs 206 M) |
-| `simd_scan` | 32 MiB × 4 `#simd[16]u8` delimiter byte scans (`==`, `bits`, `card`) plus 4M × 8 `for #simd` array transform and `#reduce(+)` | SSE2 vector codegen (`pcmpeqb`/`pmovmskb`) vs `clang` auto-vectorization | 0.59x (475 M vs 811 M) |
-| `json_scan` | Zero-copy tokenizer over 80,000 generated JSON records × 4 passes with escaped strings and signed decimal numbers | Bounds-check elimination and branch layout | 1.54x (249 M vs 162 M) |
-| `chacha20` | RFC 8439 ChaCha20 16-register ARX quarter-round cipher over 64 MiB | Exact 16-register pressure, 32-bit rotates, inlining | 1.08x (589 M vs 546 M) |
-| `ecs_soa` | 65,536 Structure-of-Arrays physics entities × 160 ticks with generational handle indirection and pairwise repulsion | Induction variables, LICM, bounds checks | 1.07x (225 M vs 211 M) |
-| `expr_vm` | Tagged `union` (`i64`, `f64`, `bool`) bytecode VM with 16-opcode dense `switch` dispatch and value stack over 800,000 loop iterations | Tagged union layout, switch jump tables, hot loop regalloc | 0.96x (126 M vs 131 M) |
-| `ray_bvh` | 350,000 3D rays traced through a 16,383-node AABB BVH in `f64` | Branchless FP min/max (`minsd`/`maxsd`), if-conversion, FP register pressure | 1.12x (772 M vs 692 M) |
-| `graph_dijkstra` | Binary min-heap Dijkstra shortest paths from 8 sources on a 65,536-vertex, 524,288-edge CSR graph | Nested indexing and heap sift-down branches | 1.08x (496 M vs 460 M) |
-| `bigint_mul` | 8,000 rounds of 64×64-limb (4096-bit) schoolbook big-integer multiplication and carry fold using `u128` | 128-bit `mul`/carry chains | 0.89x (102 M vs 115 M) |
+## The data-oriented constructs (formula and C)
 
-Each four-language folder holds `<name>.fm` with its `build.fm`, `<name>.c`, `<name>.rs` and `<name>.odin`; each gauntlet folder holds `<name>.fm`, `build.fm`, and `<name>.c`. The programs of formula share `support/`: the generator, the memory, an arena and the line of the result.
+| Program | Work | What it measures |
+|---|---|---|
+| `aosoa_particles` | 131,072 particles in `#aosoa[8]` tiles and `#soa` arrays, with `@(hot)` and `@(cold)` fields, integrated over 180 steps with `#simd[auto]` | The use of cache lines, and the width of the vectors |
+| `bitfield_packet` | 262,144 packets of 24 bytes with a `bit_field u64` and big-endian `u16be`, `u32be` and `u64be` fields, parsed and packed 16 times | Shifts, masks, sign extension and `bswap` |
+| `rel_tree_walk` | 1,500,000 queries in a tree of 262,144 nodes of 16 bytes linked by `#rel(i32)` relative pointers | The cache footprint of 32-bit relative pointers, and the code of their dereference |
+| `slice_simd_saxpy` | Element-wise operators on `[]f32` and `[]i32` slices of 262,151 elements, 160 passes each | Vector throughput and scalar tails |
+| `threaded_vm` | A bytecode interpreter of 16 operations with `#threaded switch`, `continue switch`, `#unlikely` and `@(cold)`, over 1,200,000 iterations | Indirect branches and threaded dispatch |
+
+Each folder holds `<name>.fm` with its `build.fm`, `<name>.c`, and for the fifteen programs in four languages `<name>.rs` and `<name>.odin`. The programs of formula share `support/`: the generator, the memory, an arena and the line of the result.
 
 ## The rules
 
@@ -49,16 +69,15 @@ Each four-language folder holds `<name>.fm` with its `build.fm`, `<name>.c`, `<n
 - **Idiomatic code, written for speed.** Each program uses the normal forms of its language: slices and iterators in Rust, `make`, `[dynamic]` and `fmt` in Odin, `malloc` and `printf` in C. The hot loops of Odin and formula use `#no_bounds_check`; the Rust programs keep their bounds checks, and their iterators let the compiler remove most of them.
 - **The memory of `trees`** is the normal allocator of each language: `malloc` and `free` for each node in C; a `Box` for each node in Rust, which is `malloc` and `free` of the C library; a growing arena of `core:mem/virtual` in Odin, freed at once with `arena_free_all`; the arena of `support/` in formula, reset at once. So the column of C and Rust holds the cost of `malloc`, and the columns of Odin and formula do not.
 - **No input or output in the timed work.** Each program computes, then prints one line. The cost is the cost of the whole process, with its start and the generation of its input.
-- **The optimised build of each language**: `clang -O2 -march=x86-64`, `rustc --edition 2021 -C opt-level=3 -C target-cpu=x86-64`, `odin build -o:speed`, and `formula build --release` with the compiler built by `clang -O2`. The target is the x86-64 baseline in each language: no AVX, no FMA, so each float result has the same bits.
-- **The least cost of N runs** (5 by default, `bench --runs N`): a loaded host adds cost to a run, never removes it.
-- **Wall time or user cycles.** By default the cost is the wall time of the process. `bench --cycles` counts the cycles of the processor in user mode with `perf stat -e cycles:u`, the process fixed on one processor with `taskset`: the other processes of a loaded host and the kernel add no cycles to that count.
-- **A float result is equal to 9 significant digits**; another result is equal byte for byte.
-- `bench sort lz` runs only the benchmarks that it names.
+- **The optimised build of each language, for the x86-64 baseline**: `clang -O2 -march=x86-64`, `rustc --edition 2021 -C opt-level=3 -C target-cpu=x86-64`, `odin build -o:speed -microarch:x86-64`, and `formula build --release` with the self-hosted compiler `build/selfhost/stage3_release`. No language gets AVX or FMA, so each float result has the same bits.
+- **The same result.** The result is the first line of the standard output. Two results are equal field by field: a field with a `.` is a float, equal to 9 significant digits; another field is equal byte for byte. `bench` stops when a language, or a later run, gives another result.
+- **The least cost of N runs**: a loaded host adds cost to a run, never removes it. The runs of the languages alternate, so a change of the load touches each language.
+- **A fixed start for each run.** Each run is `setarch -R env -i BENCH_STACK_OFFSET=<k bytes> <program>`: no address randomization, an empty environment, and one variable of 16 × (run index mod 64) bytes. The size of the environment sets the alignment of the stack, which moved `nbody` in C by up to 39% with the same instructions. The start of each run then depends on the run index only, the same on each host and in each worktree, and the least of N runs is the cost at the best of N positions of the stack. Under `--cycles`, perf counts the program alone; in wall time, `setarch` and `env` add about 1 ms to each run.
+- **Wall time, or user cycles and instructions.** `perf stat` counts the cycles and instructions of the processor in user mode, so the kernel and the other processes of a loaded host add none. A process on the other hardware thread of the same core still slows a run. The count of instructions does not depend on the load.
 
-## The two columns of formula
+## The published numbers
 
-- **formula**: the executable that `build.fm` writes with `std:binary/elf`, built by `formula build --release`: its workspace takes the release mode of the build.
-- **formula run**: `formula run <name>.fm --release`, which compiles in the release mode and runs the code in memory. Its cost holds the compile, a few milliseconds.
+[`results.tsv`](results.tsv) holds the published numbers: one run of `nix develop -c ./build/formulatool bench --cycles` on the machine of [../src/md/infrastructure/speed_budget.md](../src/md/infrastructure/speed_budget.md), copied from `build/bench/results.tsv`. Its first lines give the commit, the date, the machine, the kernel, the runs, the processor and the version of each compiler. `formulatool site` makes the table of the [benchmarks page](https://formula.modus.systems/benchmarks/) and the ratio of the home page from this file, and stops when a folder of `benchmarks/` has no row. No other file holds these numbers. `bench --compare benchmarks/results.tsv build/bench/results.tsv` compares a new run with them.
 
 ## A footnote
 

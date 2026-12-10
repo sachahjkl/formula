@@ -104,17 +104,18 @@
     };
 
     shellArguments = {
-      # rustc builds the Rust programs of the command bench; it links with
-      # the cc of the shell. perf and taskset count the user cycles of
-      # bench --cycles on one processor. asciinema, tmux and neovim make the
-      # recording of the home page (record_demo).
-      packages = preCommitCheck.enabledPackages ++ [pkgs.raylib pkgs.rustc pkgs.perf pkgs.util-linux pkgs.asciinema pkgs.tmux pkgs.neovim];
+      # clang, rustc and odin build the C, Rust and Odin programs of the
+      # command bench; rustc links with the cc of the shell. clang has an
+      # explicit major version, so an update of nixpkgs does not move the C
+      # reference of the bench. perf and taskset count the user cycles of
+      # bench --cycles on one processor; setarch fixes the start of each run.
+      # asciinema, tmux and neovim make the recording of the home page
+      # (record_demo).
+      packages = preCommitCheck.enabledPackages ++ [pkgs.raylib pkgs.llvmPackages_18.clang pkgs.rustc pkgs.odin pkgs.perf pkgs.util-linux pkgs.asciinema pkgs.tmux pkgs.neovim];
       # The native Formula source of modus for integration tests and examples.
       MODUS_SOURCE = modus;
       # Library directory of the pinned Raylib 5.5 shared object for examples/raylib.
       RAYLIB_LIB = "${pkgs.raylib}/lib";
-      # The C compiler used by `formulatool bench` to time C baselines (`-O2`).
-      BENCHMARK_CC = "${pkgs.llvmPackages_18.clang}/bin/clang";
       inherit (preCommitCheck) shellHook;
     };
   in {
@@ -144,8 +145,9 @@
       # changelog fragments and the roadmap, bootstraps the compiler from
       # `bootstrap/seed/`, and runs the full test, example, self-hosting,
       # Raylib, and docs/site suite. `pkgs.raylib` and `pkgs.stdenv.cc` are
-      # included only for the Raylib and `--emit obj` C-linking integration tests.
-      project = pkgs.runCommand "formula-project" {nativeBuildInputs = [pkgs.raylib pkgs.stdenv.cc];} ''
+      # included only for the Raylib and `--emit obj` C-linking integration tests;
+      # `pkgs.util-linux` gives setarch to the bench of matmul in self_tool.
+      project = pkgs.runCommand "formula-project" {nativeBuildInputs = [pkgs.raylib pkgs.stdenv.cc pkgs.util-linux];} ''
         export HOME=$TMPDIR
         cp -r ${./.} $TMPDIR/source
         chmod -R u+w $TMPDIR/source
