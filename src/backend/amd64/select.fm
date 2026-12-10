@@ -100,6 +100,9 @@ Ssa_Emitter :: struct {
 	fused_compares:   []ir.Value_Id,
 	// Parameter spill home base offset from RBP (for Win64 register params)
 	param_home_base:  i32,
+	// The home of the float register of slot 0 of a `.Shared` procedure: the home of its integer register when the
+	// homes are in the shadow space of the caller, else after the integer homes in the frame.
+	float_home_base:  i32,
 	// True when the procedure uses 256-bit YMM registers and must emit `vzeroupper` before calls/returns.
 	uses_ymm:         bool,
 	// The offset in the data of the block that holds the static slots of the startup.
@@ -2259,7 +2262,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 					ssa_store_gpr(em, v, dst)
 				} else if ir.ir_type_is_float(kind) {
 					dst_x := em.alloc.value_reg[v] if em.alloc.value_reg[v] != backend.SPILLED else encoder.XMM0
-					encoder.emit_scalar_float_load(&cg.code, dst_x, encoder.RBP, em.param_home_base + i32((reg_limit + slot) * 8), kind == .Float_64)
+					encoder.emit_scalar_float_load(&cg.code, dst_x, encoder.RBP, em.float_home_base + i32(slot * 8), kind == .Float_64)
 					ssa_store_xmm(em, v, dst_x)
 				} else {
 					dst := em.alloc.value_reg[v] if em.alloc.value_reg[v] != backend.SPILLED else encoder.RAX
@@ -4014,18 +4017,17 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 		cg.refusal = lower_failure
 		return false
 	}
-	// The legalization rewrites what the machine has no instruction for, before the passes clean what it writes.
-	if !backend.legalize(&fn, cg.machine) do return ssa_refuse(cg)
+	// The legalization rewrites what the machine has no instruction for, before the passes clean what it writes. Its
+	// refusal names the operation and the machine (`codegen.refusal_record`).
+	if legalization := backend.legalize(&fn, cg.machine); legalization.refused {
+		cg.legalization = legalization
+		return false
+	}
 
 	// Release runs the passes (SROA, inlining, folding, GVN, rotates, SIB, load fwd, LICM, IVSR, vectorize, SLP);
 	// debug selects the IR as legalized.
 	if cg.release {
-		if len(cg.ssa_inline_cache) == 0 && p.symbol_count > 0 {
-			if ic_raw, ic_ok := memory.arena_allocate_bytes(cg.arena, int(p.symbol_count + 1), 1); ic_ok {
-				cg.ssa_inline_cache = ic_raw[:p.symbol_count + 1]
-			}
-		}
-		ir.optimize_release(&fn, p, cg.no_simd, cg.ssa_inline_cache)
+		ir.optimize_release(&fn, p, cg.no_simd, codegen.codegen_inline_cache(cg))
 	}
 	if measured {
 		now := os.monotonic_nanoseconds()
@@ -4100,12 +4102,15 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 		}
 	}
 
-	// Reserve the homes of the parameter registers (shared slots: every register; independent slots: only aggregates in
-	// registers, and every register when two live parameters share a home), and the buffer of an aggregate result in
-	// registers.
+	// Reserve the homes of the parameter registers (shared slots: the shadow space of the caller, or every register in
+	// the frame when the convention gives too little; independent slots: only aggregates in registers, and every register
+	// when two live parameters share a home), and the buffer of an aggregate result in registers.
 	register_home_bytes := (u32(proc_abi.integer_argument_count) + u32(proc_abi.float_argument_count)) * 8
 	extra_home_bytes := u32(0)
 	param_home_base := i32(0)
+	float_home_base := i32(0)
+	// The integer argument registers that hold parameters: the prologue of a `.Shared` procedure stores only these.
+	integer_parameter_registers := u32(0)
 	aggregate_return_buffer := i32(0)
 	sysv_fast_params := true
 	sysv_storage: [SSA_FRAME_PARAM_PLACES]Ssa_Sysv_Param_Loc = ---
@@ -4114,14 +4119,25 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 	// parameter touches no XMM register (`--no-simd`).
 	float_parameter_registers := u32(0)
 	if is_win64 {
-		extra_home_bytes = register_home_bytes
-		param_home_base = -i32(alloc.local_frame_bytes + extra_home_bytes)
+		if uses_sret do integer_parameter_registers |= 1
 		for pi in u32(0) ..< pt.field_count {
 			slot := pi + (u32(1) if uses_sret else u32(0))
 			param_tid := p.fields[pt.first_field + pi].type_id
 			if slot < u32(proc_abi.float_argument_count) && codegen.is_scalar_type(p, param_tid) && checker.type_is_float(p, param_tid) {
 				float_parameter_registers |= u32(1) << slot
+			} else if slot < u32(proc_abi.integer_argument_count) {
+				integer_parameter_registers |= u32(1) << slot
 			}
+		}
+		if u32(proc_abi.shadow_space) >= u32(proc_abi.integer_argument_count) * 8 {
+			// The caller reserves the shadow space above the return address for these homes, one for each slot, which
+			// holds its integer or its float register (src/md/features/calling_conventions.md).
+			param_home_base = 16
+			float_home_base = 16
+		} else {
+			extra_home_bytes = register_home_bytes
+			param_home_base = -i32(alloc.local_frame_bytes + extra_home_bytes)
+			float_home_base = param_home_base + i32(u32(proc_abi.integer_argument_count) * 8)
 		}
 	} else if is_sysv {
 		sysv_params = sysv_storage[:]
@@ -4219,6 +4235,7 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 		use_counts                    = use_counts,
 		fused_compares                = fused_compares,
 		param_home_base               = param_home_base,
+		float_home_base               = float_home_base,
 		uses_ymm                      = uses_ymm,
 		static_slot_base              = static_slot_base,
 	}
@@ -4249,11 +4266,12 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 		encoder.emit_store(&cg.code, encoder.RBP, -8, register_hardware_index(proc_abi.indirect_return_register), 8)
 	} else if is_win64 {
 		for ri in u32(0) ..< u32(proc_abi.integer_argument_count) {
+			if (integer_parameter_registers & (u32(1) << ri)) == 0 do continue
 			encoder.emit_store(&cg.code, encoder.RBP, param_home_base + i32(ri * 8), abi_integer_argument_register(&proc_abi, ri), 8)
 		}
 		for fi in u32(0) ..< u32(proc_abi.float_argument_count) {
 			if (float_parameter_registers & (u32(1) << fi)) == 0 do continue
-			encoder.emit_scalar_float_store(&cg.code, encoder.RBP, param_home_base + i32((u32(proc_abi.integer_argument_count) + fi) * 8), abi_float_argument_register(&proc_abi, fi), true)
+			encoder.emit_scalar_float_store(&cg.code, encoder.RBP, float_home_base + i32(fi * 8), abi_float_argument_register(&proc_abi, fi), true)
 		}
 		if uses_sret {
 			encoder.emit_store(&cg.code, encoder.RBP, -8, abi_integer_argument_register(&proc_abi, 0), 8)
