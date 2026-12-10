@@ -32,7 +32,7 @@ The documentation system turns compiler facts and plain `//` comments into a sta
 
 ## Static site and reference generator (`tools/formulatool/src/commands/site_cmd.fm`, `tools/formulatool/src/commands/docs_cmd.fm`)
 
-- `./build/formulatool site` generates `build/site/ref/` from `formula docs`, copies static assets (`style.css`, `hints.js`, `nav.js`, `og.png`, `SKILL.md`, `logo.svg`, `wordmark.svg`), frames hand-written pages (`index.html`, `guide/`, `benchmarks/`, `notes/`, `sources/`) in a shared HTML layout, writes the changelog page and its feed ("The changelog page"), and emits `build/site/search-index.json`.
+- `./build/formulatool site` generates `build/site/ref/` from `formula docs`, copies static assets (`style.css`, `hints.js`, `nav.js`, `og.png`, `SKILL.md`, `logo.svg`, `wordmark.svg`), frames hand-written pages (`index.html`, `guide/`, `benchmarks/`, `notes/`, `sources/`) in a shared HTML layout, writes the changelog page and its feed ("The changelog page"), and emits `build/site/search-index.json`, `sitemap.xml` and `robots.txt`.
 - **Two layouts, one archival paper identity (`site/style.css`):**
   - **Presentation layout (`.layout-presentation`):** single-column `.page` for the home page (`index.html`), with the sticky top bar (`.bar`), site-wide search, and consistent footer (`.foot`). Its download section also shows what the newest version changed ("The changelog page"), and its player plays `site/demo.cast`, a recording of the real compiler ("The recording of the home page").
   - **Three-column documentation layout (`.layout-documentation`):** shared by Guide, Reference (`/ref/`), and Notes (`/notes/`):
@@ -44,6 +44,7 @@ The documentation system turns compiler facts and plain `//` comments into a sta
   - `ref/index.html`: module directory grouped by `base:` and `library/`.
   - `ref/<module>.html`: module overview, highlighted declarations with clickable cross-references and hover tooltips, struct field layout tables (name, type, offset, size, doc), reverse references ("Taken by", "Returned by", "Used in"), GitHub source links (`file#Lline`), and rendered examples.
 - **Unified search (`build/site/search-index.json` + `site/nav.js`):** indexes Guide sections, Notes pages, every Reference module and symbol, and each version of the changelog, so `/` search works from every page on the site.
+- **Addresses for search engines:** each page names one canonical address under `SITE_ADDRESS`, the form that the links of the site use (`guide/`, `ref/std/strings/`, `changelog`). GitHub Pages answers for the same page at `x.html`, `x` and `x/index.html`; without a canonical link, a search engine splits one page into several. `sitemap.xml` lists the same addresses, from the list that writes the pages, so a page cannot be written and left out of it. `robots.txt` names the sitemap. The home page carries `WebSite` structured data, which gives the name that a search engine shows for the site.
 
 ## The changelog page
 
