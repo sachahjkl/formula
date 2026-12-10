@@ -74,6 +74,7 @@ M :: map[int]int // expected-error: formula has no map type, missing: why // exp
 - **Refused forms fail the file before its check**: an annotation on a line of its own (it can match no error), a comment that starts with `expected-` and is not `expected-error:` or `expected-note:`, a caret line or a note that follows no annotated line, a caret line after a note, a comment that starts like a directive of the old form (`run:`, `trap:`, `error:`, `code:`, `host:`, `fault:`), which would check nothing in silence, a caret line and `, column:` on one annotation, `fault` and `missing` on one annotation, a line offset with no sign, an unknown label, an annotation, a note or a reason with no text.
 - **An error in another file needs its annotation in that file**: the runner reads the annotations of each file that an error names (`tests/imports/mixed/b.fm` for `tests/error_import_name.fm`). A check that fails with no annotation anywhere prints its whole output.
 - **An error with no place** matches an annotation of any line that states no column; an annotation with a column states a place (`tests/error_import_missing.fm`).
+- **An error at a file with no line**, `path: error: message`, as a fault of the name of a file that the loader does not read, matches an annotation of any line of that file that states no column (`tests/error_file_name_tags.fm`). The expectation stands in the file that the error is about, as for an error in another file.
 - **Each annotation describes the output of today exactly**, so a regression in a file with a known fault shows:
   - a plain annotation: an error that must exist, and exists today;
   - `, fault: why`: an error that exists today and must go (a second error, a wrong message, a wrong place);
@@ -92,7 +93,7 @@ procedure :: proc(...) {
 ```
 
 - **A block of patterns describes the declaration below it**, after comment and attribute lines. Each pattern is `// ir[ debug| release][ not]: text`; `ir:` reads both modes.
-- **The debug IR is the IR as lowered; the release IR is the IR after the passes, with the registers and the slots of the allocator**: the first and the last part of `formula --release ir`. The runner lowers the procedure itself, in each test run, whatever the mode of the run.
+- **The debug IR is the IR as lowered; the release IR is the IR after the passes, with the registers and the slots of the allocator**: the first and the last part of `formula ir --release`. The runner lowers the procedure itself, in each test run, whatever the mode of the run.
 - **A positive pattern holds in a line after the line of the previous positive pattern; a negative pattern holds in no line between the two positive patterns around it**, or to the end. `{{.*}}` matches any text, as in FileCheck. A value number (`v12`) is a fact of the output: a pattern that must not depend on it uses `{{.*}}`.
 - **`formula test --write-ir <file>` replaces each block whose patterns are positive and on consecutive lines with one `// ir debug:` or `// ir release:` line for each line of the current IR**, in the modes that the block names. A block with a negative pattern states a property that a person writes: the command keeps it and says so.
 - **A file may hold only patterns**: it then runs no executable.
@@ -100,6 +101,8 @@ procedure :: proc(...) {
 ### `#+build`
 
 - **The runner reads the tags of the file of the test against the system that runs it.** A file whose tags exclude the system tests nothing there and counts as passed, as a file of a module that its tags exclude.
+- **The tags of a test file are its `#+build` lines, not its name.** A file named on the command line builds whatever its name says (`tests/explicit_file_windows.fm`), so a test that only amd64 runs takes `#+build amd64` ([backends.md](backends.md), "x86 intrinsics need a scope that only amd64 builds").
+- **A `#+build` line with an unknown term goes on to the check**, whose loader reports the term at its place (`tests/error_build_term.fm`).
 
 ## Rules of a test file
 

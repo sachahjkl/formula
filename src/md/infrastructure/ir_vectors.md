@@ -1,6 +1,6 @@
 # Vectors in the IR
 
-Status: **Decided on 2026-12-09 (the recommendation that the owner approved), implemented for every `#simd` type.** Part of step 2 of [one_ir.md](one_ir.md): the `#simd` code of `std:strings`, `std:text/utf8`, `std:simd` and the tests took the AST backend because the IR knew only a few vector forms.
+Status: **Decided on 2026-12-09 (the recommendation that the owner approved), implemented for every `#simd` type. Amended on 2026-12-10 by step 3 of [backends.md](backends.md): the lowering writes each vector operation with no question to the machine, and the amd64 legalization computes each lane of one that SSE2 lacks.** Part of step 2 of [one_ir.md](one_ir.md): the `#simd` code of `std:strings`, `std:text/utf8`, `std:simd` and the tests took the AST backend because the IR knew only a few vector forms.
 
 ## Purpose
 
@@ -9,15 +9,15 @@ Status: **Decided on 2026-12-09 (the recommendation that the owner approved), im
 
 ## The representation
 
-- **A `#simd` type of 16 bytes is one `Vector_128` value**, for each lane type: 8-, 16-, 32- and 64-bit integers, `bool` (a byte), `f32` and `f64`. 32 and 64 bytes stay `Vector_256` and `Vector_512` under `--cpu x86-64-v3` and `v4`, with the lane types that the selector has today.
+- **A `#simd` type of 16 bytes is one `Vector_128` value**, for each lane type: 8-, 16-, 32- and 64-bit integers, `bool` (a byte), `f32` and `f64`. 32 and 64 bytes are `Vector_256` and `Vector_512` where the machine has registers of that width (`Machine.vector_bytes`: `--cpu x86-64-v3` and `v4` on amd64), with the lane types that the selector has today. This is the one machine fact of the lowering ([backends.md](backends.md), "The machine fact that stays in the lowering").
 - **Each vector operation carries its lane type** (`operand_c` of `Vector_Value`, `Vector_Broadcast`, `Vector_Mask`). The selector reads the lane width there, never from the vector type: one `Vector_128` holds sixteen bytes or two `f64`.
 - **A mask has the lanes of the mask type** of the checker (`simd_mask_vector_type`: `u8`, `u16`, `u32` or `u64` lanes of the width of the compared lanes), each lane all ones or zero, as the AST backend writes it.
 
 ## Two forms
 
-- **A native form** is one `Vector_Value` when baseline x86-64 (SSE2) has one instruction for every lane type that the operation accepts: add, subtract, and, or, xor, and-not, equal. `Vector_Mask` gives the bit of each lane (`simd_extract_msbs`, `bits` of an integer vector): `pmovmskb` for bytes, `packsswb` then `pmovmskb` for 16-bit lanes, `movmskps` and `movmskpd` for 32- and 64-bit lanes.
-- **A lane form** for every other builtin: the lowering writes each source vector to a slot, computes each lane with scalar IR (the same compare, select or shift as the scalar code), writes each result lane, and loads the result vector. This is what the AST backend does today, so it is not slower; SROA can then keep the lanes in registers. A native form replaces a lane form only with a measure that shows the gain.
-- **The decomposition is in the lowering**, not in the selector. The selector stays a selector ([one_ir.md](one_ir.md), "Decisions").
+- **A vector operation** is one `Vector_Value`: add, subtract, multiply, divide of float lanes, and, or, xor, and-not, and equal of integer lanes. The lowering writes it for each lane type, with no question to the machine. The legalization of the machine computes each lane of an operation that its selection has no instruction for ([backends.md](backends.md), "The legalization"): on amd64, the product of 8- and 64-bit lanes, the product of 32-bit lanes below x86-64-v3, and the equality of 64-bit lanes. `Vector_Mask` gives the bit of each lane (`simd_extract_msbs`, `bits` of an integer vector): `pmovmskb` for bytes, `packsswb` then `pmovmskb` for 16-bit lanes, `movmskps` and `movmskpd` for 32- and 64-bit lanes.
+- **A lane form** for every other builtin: the lowering writes each source vector to a slot, computes each lane with scalar IR (the same compare, select or shift as the scalar code), writes each result lane, and loads the result vector. This is what the AST backend does today, so it is not slower; SROA can then keep the lanes in registers. A vector operation replaces a lane form only with a measure that shows the gain.
+- **The decomposition is in the lowering or in the legalization**, never in the selector. The lowering writes the lane form of a construct that the IR has no vector operation for, the same on each machine; the legalization writes the lane form of a vector operation that the machine lacks, before the release passes, so SROA cleans both. The selector stays a selector ([one_ir.md](one_ir.md), "Decisions").
 
 ## The semantics, as the AST backend defined them
 
@@ -28,6 +28,7 @@ Status: **Decided on 2026-12-09 (the recommendation that the owner approved), im
 - **`simd_select`** takes each lane from the second argument where the mask lane is not zero, else from the third.
 - **`a < b` and the other comparison operators** give a `#simd[N]bool`: one byte for each lane, 1 where the lanes compare true. `==` and `!=` on sixteen byte lanes are native (`pcmpeqb`, then `and` or `and-not` with a broadcast of 1); the others are lane forms. A result of fewer than 16 bytes is an aggregate.
 - **`-v` and `~v`** are native: `~v` is an xor with all ones, `-v` is `0 - v` on integer lanes and an xor of the sign bit on float lanes, as the AST backend does with `pxor`.
+- **A slot of a lane form has the size of its vector**: 16 bytes, or the 32 and 64 bytes of a wider register (`lower_vector_slot`). Until 2026-12-10, `op=` and the result of a call took a slot of 16 bytes for any vector, so a vector of 32 or 64 bytes overwrote the frame (`tests/vector_legalization_wide.fm`).
 - **The counts of `simd_shl` and `simd_shr` keep their own lane type**, also in a vector narrower than 16 bytes (`#simd[4]u8`), which is an aggregate in memory.
 
 ## Calls
@@ -40,7 +41,7 @@ Status: **Decided on 2026-12-09 (the recommendation that the owner approved), im
 - **A vector constant** is an aggregate constant in read-only data: one `Vector_Load` at its `Global_Address`.
 - **`transmute` of a 16-byte aggregate to a vector** goes through a slot.
 - **`[N]T = scalar`** fills each element when `N` is at most 64 (`ARRAY_FILL_MOST_ELEMENTS`).
-- **An operator with no packed instruction** (an integer division, a multiply of 8- or 64-bit lanes and of 32-bit lanes without `--cpu x86-64-v3`, a shift, a saturating operator) is a lane form ([ir_expressions.md](ir_expressions.md), "Subtleties").
+- **An operator with no vector operation in the IR** (an integer division with the check of each lane, a shift, a saturating operator) is a lane form of the lowering ([ir_expressions.md](ir_expressions.md), "Subtleties"). A product of any lane width is one `Vector_Value`, which the legalization expands where the machine has no instruction for it.
 
 ## Vectors with no IR type
 
@@ -54,7 +55,7 @@ A `#simd` type that is not 16 bytes, nor 32 bytes under `--cpu x86-64-v3` or 64 
 
 - **Each lane form works on memory** (`lower_simd_lanes_into`, `lower_simd_lanes_scalar`): each source goes to a slot of its own (`lower_vector_operand`, through `lower_expr_into`, so a scalar fills each lane), each lane is the scalar IR of its type, and each result lane goes to the destination. A vector with no IR type writes its own place (`lower_builtin_into`); a vector of 16 bytes writes a slot, then one load (`lower_simd_lanes_value`). One implementation serves both, so the two sizes cannot drift apart.
 - **A source has a slot of its own**, so `v = simd_select(m, w, v)` reads each lane of `v` before the result overwrites it.
-- **The native forms stay for 16 bytes**: the bit operations, `simd_extract_msbs` and `bits`, and `simd_add` and `simd_lanes_eq` where SSE2 has one instruction (`lower_simd_builtin` decides before it reads an operand, so no operand runs twice).
+- **The vector operations stay for 16 bytes**: the bit operations, `simd_extract_msbs` and `bits`, `simd_add`, and `simd_lanes_eq` of integer lanes (`lower_simd_builtin` decides before it reads an operand, so no operand runs twice). The amd64 legalization computes each lane of `simd_lanes_eq` of 64-bit lanes.
 - **`bits` and `simd_extract_msbs` in lane form** take the top bit of each lane, read as an integer of the lane width (so a float lane gives its sign), and a `bool` lane counts when it is not zero; bit `i` of the result is lane `i`. The AST backend read 16 bytes for a vector of 8, and gave other bits.
 - **`reduce(op, v)`** is the reduction of the builtin that `op` names (`+ * & | ~`; `+` and `*` only for floats), and `min(v)` and `max(v)` of one vector are `simd_reduce_min` and `simd_reduce_max`. The AST backend gave `reduce` a frame of 16 bytes, whatever the size of the vector.
 

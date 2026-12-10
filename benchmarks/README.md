@@ -24,7 +24,7 @@ Twenty-seven programs: fifteen written in formula, C, Rust and Odin, plus a twel
 
 ## Adversarial compiler gauntlet (formula vs C)
 
-Twelve targeted stress programs comparing `formula --release` against `clang -O3 -march=x86-64` (`./build/formulatool bench regpressure sroa_alias cfg_dfa bitpack simd_scan json_scan chacha20 ecs_soa expr_vm ray_bvh graph_dijkstra bigint_mul`).
+Twelve targeted stress programs comparing `formula build --release` against `clang -O3 -march=x86-64` (`./build/formulatool bench regpressure sroa_alias cfg_dfa bitpack simd_scan json_scan chacha20 ecs_soa expr_vm ray_bvh graph_dijkstra bigint_mul`).
 
 | Program | Work | What it measures | Cycle ratio vs C (`bench --cycles`, CPU 2, least of 5) |
 |---|---|---|---|
@@ -49,7 +49,7 @@ Each four-language folder holds `<name>.fm` with its `build.fm`, `<name>.c`, `<n
 - **Idiomatic code, written for speed.** Each program uses the normal forms of its language: slices and iterators in Rust, `make`, `[dynamic]` and `fmt` in Odin, `malloc` and `printf` in C. The hot loops of Odin and formula use `#no_bounds_check`; the Rust programs keep their bounds checks, and their iterators let the compiler remove most of them.
 - **The memory of `trees`** is the normal allocator of each language: `malloc` and `free` for each node in C; a `Box` for each node in Rust, which is `malloc` and `free` of the C library; a growing arena of `core:mem/virtual` in Odin, freed at once with `arena_free_all`; the arena of `support/` in formula, reset at once. So the column of C and Rust holds the cost of `malloc`, and the columns of Odin and formula do not.
 - **No input or output in the timed work.** Each program computes, then prints one line. The cost is the cost of the whole process, with its start and the generation of its input.
-- **The optimised build of each language**: `clang -O2 -march=x86-64`, `rustc --edition 2021 -C opt-level=3 -C target-cpu=x86-64`, `odin build -o:speed`, and `formula --release` with the compiler built by `clang -O2`. The target is the x86-64 baseline in each language: no AVX, no FMA, so each float result has the same bits.
+- **The optimised build of each language**: `clang -O2 -march=x86-64`, `rustc --edition 2021 -C opt-level=3 -C target-cpu=x86-64`, `odin build -o:speed`, and `formula build --release` with the compiler built by `clang -O2`. The target is the x86-64 baseline in each language: no AVX, no FMA, so each float result has the same bits.
 - **The least cost of N runs** (5 by default, `bench --runs N`): a loaded host adds cost to a run, never removes it.
 - **Wall time or user cycles.** By default the cost is the wall time of the process. `bench --cycles` counts the cycles of the processor in user mode with `perf stat -e cycles:u`, the process fixed on one processor with `taskset`: the other processes of a loaded host and the kernel add no cycles to that count.
 - **A float result is equal to 9 significant digits**; another result is equal byte for byte.
@@ -57,8 +57,8 @@ Each four-language folder holds `<name>.fm` with its `build.fm`, `<name>.c`, `<n
 
 ## The two columns of formula
 
-- **formula**: the executable that `build.fm` writes with `std:binary/elf`, built by `formula --release build`: its workspace takes the release mode of the build.
-- **formula run**: `formula --release run <name>.fm`, which compiles in the release mode and runs the code in memory. Its cost holds the compile, a few milliseconds.
+- **formula**: the executable that `build.fm` writes with `std:binary/elf`, built by `formula build --release`: its workspace takes the release mode of the build.
+- **formula run**: `formula run <name>.fm --release`, which compiles in the release mode and runs the code in memory. Its cost holds the compile, a few milliseconds.
 
 ## A footnote
 

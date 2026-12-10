@@ -21,7 +21,7 @@ The `std:` collection (`library/`) gives Formula programs a self-contained, deep
   - `sys/`: `abi`, `c`, `dynlib`, `linux`, `modus`, `posix`, `windows`
   - `term/`: core (`term`, host), `style`, `widgets`, `screen`
   - `text/`: `glob`, `output`, `strconv`, `unicode`, `utf8`
-  - `lang/`: `lexer`, `parser`
+  - `lang/`: `lexer`, `parser`, `build_tags` (the tags of a file name and the `#+build` lines, which the compiler and its tools share)
 
 The built-in `base:` packages (`base:builtin`, `base:compiler`, `base:intrinsics`, `base:runtime`, `base:target`) remain under `base:`.
 

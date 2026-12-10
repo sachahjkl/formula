@@ -63,7 +63,7 @@ The typecheck by units of [compiler_architecture.md](compiler_architecture.md), 
 
 ## Pass 4 restart measure
 
-- **Measured on `src/driver`** (2026-12-08, `--no-cache --release`, `stage3_release` compiling itself):
+- **Measured on `src/driver`** (2026-12-08, `--cache never --release`, `stage3_release` compiling itself):
   - **Procedures checked in Pass 4**: 2,359 in the main parallel wave, plus 29 in five small demand-driven tail waves (11, 5, 5, 4, 4, each below `PASS4_MIN_PARALLEL_PROCS` = 32), for 2,388 total procedures.
   - **`--threads 1`**: 2,359 checked sequentially (0 restarts, 0.00%).
   - **`--threads 4` and `--threads 16`** (identical counts across both thread counts):

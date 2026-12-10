@@ -1,6 +1,6 @@
 # Signed self-updater and Minisign 2 (`formula upgrade`)
 
-The compiler updates itself and its bundled `library/` directory from a signed release archive with `formula upgrade` (alias: `formula update`). Cryptographic verification uses post-quantum Minisign 2 (`SLH-DSA-SHA2-128s`, FIPS 205) implemented directly in `std:crypto/minisign2` and `std:crypto/slh_dsa`, with zero external C libraries.
+The compiler updates itself and its bundled `library/` directory from a signed release archive with `formula upgrade`. Cryptographic verification uses post-quantum Minisign 2 (`SLH-DSA-SHA2-128s`, FIPS 205) implemented directly in `std:crypto/minisign2` and `std:crypto/slh_dsa`, with zero external C libraries.
 
 ## Why Minisign 2 (`SLH-DSA-SHA2-128s`)
 
@@ -14,7 +14,7 @@ The compiler updates itself and its bundled `library/` directory from a signed r
 `formula upgrade` enforces every check before extracting any archive entry or touching the installed files:
 
 1. Reject read-only Nix store installations (`/nix/store/...`) with a direct message to update via Nix.
-2. Require a valid embedded public key (`FORMULA_UPDATE_PUBKEY`, or explicit `--pubkey` for offline/custom tests).
+2. Require a valid embedded public key (`FORMULA_UPDATE_PUBKEY`, or explicit `--public-key` for offline/custom tests).
 3. Fetch or load the release archive (`formula-<ver>-<platform>.tar.gz` on Linux, `.zip` on Windows) and its detached `.minisig2` signature.
 4. Verify the Minisign 2 `SLH-DSA-SHA2-128s` signature against the embedded key (`key_id` and 32-byte `pk`).
 5. Parse the cryptographically verified `trusted comment` (`timestamp:<unix>\tfile:<name>\tversion:<ver>\tplatform:<platform>`) and check:
@@ -30,7 +30,7 @@ The compiler updates itself and its bundled `library/` directory from a signed r
 
 - `http://` URLs (local servers and automated tests) use `std:net/http` directly with zero external tools.
 - `https://` URLs use system `curl` (present on Linux and built into Windows 10/11 as `curl.exe`) so OS root certificates, TLS 1.3, redirects, and proxy environment variables work reliably. The transport is untrusted; Minisign 2 verification decides trust.
-- `--from-file <archive> [--sig <archive.minisig2>]` installs an offline verified archive with no network access.
+- `--from-file <archive> [--signature <archive.minisig2>]` installs an offline verified archive with no network access.
 
 ## Key and release tooling
 
