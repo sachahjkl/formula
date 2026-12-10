@@ -12,11 +12,6 @@
 #import "std:lang/parser"
 
 CT_MAX_STEPS         :: u64(1) << 32
-// The nested calls of `#run` code. A level of a recursion in a `return` counts 36 KiB of native frames (`CT_FRAME_*`:
-// a call, a block, a `return`, two expressions), so 48 levels take 1.7 MiB of `CT_NATIVE_BUDGET`; a level that nests
-// more meets that budget first. A count, the same in each build and on each thread, with an error that names the
-// procedure.
-CT_MAX_DEPTH         :: u32(48)
 CT_POOL_CAP          :: u32(16777216)
 CT_MAX_LOCALS        :: 512
 CT_MAX_DEFERS        :: 128
@@ -29,24 +24,34 @@ CT_MAX_CALL_ARGS     :: 32
 CT_MAX_VARIADIC_ARGS :: 64
 CT_VISITED_MAX       :: 32
 
-// The native frames of the interpreter in KiB, measured from the instruction that makes each frame (`sub rsp`) in the
-// debug and the release builds of the compiler, the larger one rounded up. The interpreter of the AST keeps one of
-// them on the stack of its thread for each nested call, expression and statement of `#run` code; the interpreter of
-// the IR, step 5 of src/md/infrastructure/one_ir.md, keeps its frames in a list and removes this limit.
-CT_FRAME_EXPR      :: u32(8)  // `ct_eval_expr` and the procedure of its kind (2 KiB at most)
-CT_FRAME_STMT      :: u32(4)  // `ct_eval_stmt` and the procedure of its kind, but an assignment
-CT_FRAME_ASSIGN    :: u32(9)  // `ct_eval_stmt_assign`
-CT_FRAME_CALL_BODY :: u32(72) // `ct_eval_call_expr_body`, not on the stack during the call that it asks for
-CT_FRAME_CALL      :: u32(12) // `ct_eval_call_expr`, `ct_eval_proc_call` and `ct_call_proc_with_type`
+// The native frames of the interpreter in KiB: the frames of the procedures of a level, from their prologues in the
+// debug and the release builds of the compiler, the larger sum rounded up. The step `interpreter_frames` of
+// `formulatool test` reads them from the built compilers and fails when a value here differs (its table names the
+// procedures of each one). The interpreter of the AST keeps one of them on the stack of its thread for each nested
+// call, expression and statement of `#run` code; the interpreter of the IR, step 5 of src/md/infrastructure/one_ir.md,
+// keeps its frames in a list and removes this limit.
+CT_FRAME_EXPR      :: u32(3)  // `ct_eval_expr` and the procedure of its kind
+CT_FRAME_STMT      :: u32(2)  // `ct_eval_stmt` and the procedure of its kind, but an assignment
+CT_FRAME_ASSIGN    :: u32(3)  // `ct_eval_stmt_assign`
+CT_FRAME_CALL_BODY :: u32(68) // `ct_eval_call_expr_body`, not on the stack during the call that it asks for
+CT_FRAME_CALL      :: u32(3)  // `ct_eval_call_expr`, `ct_eval_proc_call` or `ct_eval_closure_call`, `ct_call_proc_with_type`
 CT_FRAME_POLY      :: u32(5)  // `ct_eval_poly_proc_call`, on the path of a call to a polymorphic procedure
 CT_FRAME_GROUP     :: u32(4)  // `ct_eval_proc_group_call`, on the path of a call to a group
-CT_FRAME_INTRINSIC :: u32(9)
-CT_FRAME_HOST      :: u32(18)
-CT_FRAME_EXPAND    :: u32(11)
+CT_FRAME_INTRINSIC :: u32(2)  // `ct_eval_intrinsic`
+CT_FRAME_HOST      :: u32(17) // `ct_eval_host_builtin`
+CT_FRAME_EXPAND    :: u32(10) // `ct_eval_expand_call`
 
 // The native frames that the evaluations of `#run` on a thread may hold: a quarter of the 8 MiB stack of a worker (or
 // of the main thread), so the frames that the walk does not count fit four times over.
 CT_NATIVE_BUDGET :: u32(2 * 1024)
+
+// A level of a recursion of `#run` code in a `return`: a call, a block, a `return` and two expressions.
+CT_LEVEL_KIBIBYTES :: CT_FRAME_CALL + 2 * CT_FRAME_STMT + 2 * CT_FRAME_EXPR
+// The nested calls of `#run` code: the levels that fit in `CT_NATIVE_BUDGET` beside the frame of the body of the
+// deepest call (`CT_FRAME_CALL_BODY`), and one level less for the frames of the `#run` around the first call. A level
+// that nests more meets the budget first. A count, the same in each build and on each thread, with an error that
+// names the procedure. With the frames of 2026-12-10 it is 151 (48 before the arrays of the calls left the frames).
+CT_MAX_DEPTH :: (CT_NATIVE_BUDGET - CT_FRAME_CALL_BODY) / CT_LEVEL_KIBIBYTES - 1
 U64_MODULUS_F64      :: 18446744073709551616.0
 
 Ct_Flow :: enum u8 {
@@ -1300,6 +1305,34 @@ ct_step_bytes :: proc(ev: ^Ct_Eval, count: i64, file_index: File_Id, tok: u32, m
 		return nil, false
 	}
 	return buffer[:count], true
+}
+
+// The bytes of the arguments arena of a thread (`ct_arguments_take`): the calls in progress, which the native budget
+// bounds (`CT_NATIVE_BUDGET` / `CT_FRAME_CALL`), each with its arguments and their coerced copies (2 x
+// `CT_MAX_CALL_ARGS`) and its variadic values (`CT_MAX_VARIADIC_ARGS`).
+CT_ARGUMENT_BYTES :: int(CT_NATIVE_BUDGET / CT_FRAME_CALL) * (2 * CT_MAX_CALL_ARGS + CT_MAX_VARIADIC_ARGS) * size_of(Ct_Value)
+
+// `count` values for the arguments of a call, in the arguments arena of the thread (`Program.ct_arguments`), a block of
+// the arena of the thread made at the first call. Its memory never moves, so a call holds its values while the calls in
+// its arguments take theirs, and gives them back with `arena_reset` to its mark; the native frame of a call holds no
+// array of values, and the native budget counts a small frame for each one. Not zeroed: each caller writes each value
+// before it reads it, and zeroes cost 200 instructions for each call in the check of `src/driver`.
+ct_arguments_take :: proc(ev: ^Ct_Eval, count: u32, file_index: File_Id, tok: u32) -> []Ct_Value {
+	p := ev.program
+	if raw_data(p.ct_arguments.buffer) == nil {
+		block, made := memory.arena_allocate_bytes_uninitialized(p.arena, CT_ARGUMENT_BYTES, align_of(Ct_Value))
+		if !made {
+			ct_fail(ev, file_index, tok, "arena exhausted during #run call")
+			return nil
+		}
+		p.ct_arguments = memory.arena_make(block)
+	}
+	bytes, taken := memory.arena_allocate_bytes_uninitialized(&p.ct_arguments, int(count) * size_of(Ct_Value), align_of(Ct_Value))
+	if !taken {
+		ct_fail_too_deep(ev, file_index, tok)
+		return nil
+	}
+	return ([^]Ct_Value)(raw_data(bytes))[:count]
 }
 
 ct_run_defers_down_to :: proc(ev: ^Ct_Eval, min_scope: u32, pop_them: bool) {
@@ -2702,7 +2735,10 @@ ct_call_proc_with_type :: proc(ev: ^Ct_Eval, sym_id: u32, proc_type_id: Type_Id,
 
 	saved_pool_count := ev.pool_count
 	has_ptr_param := false
-	full_args: [CT_MAX_CALL_ARGS]Ct_Value
+	arguments_mark := memory.arena_mark(&p.ct_arguments)
+	defer memory.arena_reset(&p.ct_arguments, arguments_mark)
+	full_args := ct_arguments_take(ev, pt.field_count, call_file, call_tok)
+	if ev.had_error do return Ct_Value{}
 	for i in 0 ..< len(args) {
 		pf := p.fields[pt.first_field + u32(i)]
 		pt_kind := p.types[type_unwrap_distinct(p, pf.type_id)].kind
@@ -5603,7 +5639,14 @@ ct_eval_closure_call :: proc(ev: ^Ct_Eval, file_index: File_Id, cv: Ct_Value, ar
 		}
 	}
 	pt := p.types[sym.type_id]
-	args: [CT_MAX_CALL_ARGS]Ct_Value
+	if pt.field_count == 0 || pt.field_count > CT_MAX_CALL_ARGS {
+		ct_fail(ev, file_index, call_tok, "too many arguments in #run closure call")
+		return Ct_Value{}
+	}
+	arguments_mark := memory.arena_mark(&p.ct_arguments)
+	defer memory.arena_reset(&p.ct_arguments, arguments_mark)
+	args := ct_arguments_take(ev, pt.field_count, file_index, call_tok)
+	if ev.had_error do return Ct_Value{}
 	args[0] = env_val
 	pos_idx := u32(1)
 	cur := arg_list
@@ -5638,8 +5681,16 @@ ct_eval_proc_call :: proc(ev: ^Ct_Eval, file_index: File_Id, sym_id: u32, arg_li
 		sym.type_id = resolve_proc_signature(p, sym.file_index, cdecl.a, cdecl.b, sym.calling_convention)
 	}
 	pt := p.types[sym.type_id]
-	args: [CT_MAX_CALL_ARGS]Ct_Value
-	given: [CT_MAX_CALL_ARGS]bool
+	if pt.field_count > CT_MAX_CALL_ARGS {
+		ct_fail(ev, file_index, call_tok, "too many arguments in #run procedure call")
+		return Ct_Value{}
+	}
+	arguments_mark := memory.arena_mark(&p.ct_arguments)
+	defer memory.arena_reset(&p.ct_arguments, arguments_mark)
+	args := ct_arguments_take(ev, pt.field_count, file_index, call_tok)
+	if ev.had_error do return Ct_Value{}
+	// A bit for each parameter that an argument gives: `CT_MAX_CALL_ARGS` is 32.
+	given := u32(0)
 	seen_named := false
 	pos_idx := u32(0)
 	cur := arg_list
@@ -5675,14 +5726,18 @@ ct_eval_proc_call :: proc(ev: ^Ct_Eval, file_index: File_Id, sym_id: u32, arg_li
 				velem := p.types[vslice].element_type
 				if (an.flags & parser.NODE_FLAG_VARIADIC) != 0 {
 					args[vidx] = ct_eval_expr(ev, file_index, val_node, vslice)
-					given[vidx] = true
+					given |= u32(1) << vidx
 					cur = an.next
 					continue
 				}
-				vvals: [CT_MAX_VARIADIC_ARGS]Ct_Value
+				vcount := u32(0)
+				for scan := cur; scan != parser.NO_NODE && f.ast.nodes[scan].kind != .Field_Init && vcount < CT_MAX_VARIADIC_ARGS; scan = f.ast.nodes[scan].next do vcount += 1
+				values_mark := memory.arena_mark(&p.ct_arguments)
+				vvals := ct_arguments_take(ev, vcount, file_index, call_tok)
+				if ev.had_error do return Ct_Value{}
 				vcnt := u32(0)
 				vcur := cur
-				for vcur != parser.NO_NODE && f.ast.nodes[vcur].kind != .Field_Init && vcnt < CT_MAX_VARIADIC_ARGS {
+				for vcnt < vcount {
 					vvals[vcnt] = ct_coerce(ev, ct_eval_expr(ev, file_index, vcur, velem), velem, file_index, call_tok)
 					if ev.had_error do return Ct_Value{}
 					vcnt += 1
@@ -5691,8 +5746,9 @@ ct_eval_proc_call :: proc(ev: ^Ct_Eval, file_index: File_Id, sym_id: u32, arg_li
 				first := ct_pool_alloc(ev, vcnt, file_index, call_tok)
 				if ev.had_error do return Ct_Value{}
 				for vi in 0 ..< vcnt do ev.pool[first + vi] = vvals[vi]
+				memory.arena_reset(&p.ct_arguments, values_mark)
 				args[vidx] = Ct_Value{kind = .Aggregate, type_id = vslice, first_elem = first, elem_count = vcnt}
-				given[vidx] = true
+				given |= u32(1) << vidx
 				cur = vcur
 				continue
 			}
@@ -5703,18 +5759,18 @@ ct_eval_proc_call :: proc(ev: ^Ct_Eval, file_index: File_Id, sym_id: u32, arg_li
 			target_idx = pos_idx
 			pos_idx += 1
 		}
-		if target_idx >= 32 || given[target_idx] {
+		if given & (u32(1) << target_idx) != 0 {
 			ct_fail(ev, file_index, an.token, "duplicate argument for parameter in #run call")
 			return Ct_Value{}
 		}
-		given[target_idx] = true
+		given |= u32(1) << target_idx
 		param_t := p.fields[pt.first_field + target_idx].type_id
 		args[target_idx] = ct_eval_expr(ev, file_index, val_node, param_t)
 		if ev.had_error do return Ct_Value{}
 		cur = an.next
 	}
 	for i in 0 ..< pt.field_count {
-		if !given[i] {
+		if given & (u32(1) << i) == 0 {
 			pf := p.fields[pt.first_field + i]
 			if pf.is_variadic {
 				args[i] = Ct_Value{kind = .Aggregate, type_id = pf.type_id, first_elem = 0, elem_count = 0}
