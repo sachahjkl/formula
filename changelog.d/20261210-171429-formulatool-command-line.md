@@ -1,0 +1,3 @@
+type: Changed
+
+**`formulatool` reads its command line as `formula` does.** `formulatool --help` lists the commands in groups and `formulatool <command> --help` the flags of one, both drawn by `std:term`; a mistyped command, flag or value gets the closest name (`help: did you mean test?`) instead of the whole usage. The commands of several words take `-` as their flags do (`docs-verify`, `modus-tests`, `windows-exports`, `record-demo`), the root of the repository is the global flag `--root <folder>` in place of a positional `[root]` in each command, `migrate` dry-runs unless `--apply`, and each message of the tool starts with `formulatool:`.

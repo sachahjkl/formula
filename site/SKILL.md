@@ -69,18 +69,18 @@ The commands `tokens` (token spans as JSON), `code` (machine code in hexadecimal
 
 ### Project Tool (`./build/formulatool <command>`)
 
-Compiled from `tools/formulatool/`:
+Compiled from `tools/formulatool/`. `--help` lists each command, `<command> --help` its flags, and `--root <folder>` names the repository (`.` by default):
 
 - `check`: Validate `CHANGELOG.md`, `changelog.d/` fragments, `ROADMAP.md`, `library/` `Allocator` API rules (`stdlib_api_check`), and repository hygiene (`repo_hygiene_check`).
 - `build [--release]`: Bootstrap the zero-C seed and pure-Formula fixed points (`stage1`, `stage2 == stage3`, `stage3_release == stage4_release`).
 - `test [--release]`: Run all `tests/*.fm` and `tests/language/*.fm` files, examples, self-hosting fixed points, `self_tool`, docs, and static site verification on self-hosted `stage3_release`.
 - `package`: Build the release binary, stage portable `.tar.gz`/`.zip` archives with `library/` and `examples/`, and run an extracted smoke test.
-- `selfhost_test`: Verify the 3-stage + release + PE32+ + Modus v9 + `formulatool_stage2` bootstrap chain.
-- `modus_tests`: Run freestanding Modus `@(test)` suites.
+- `selfhost-test`: Verify the 3-stage + release + PE32+ + Modus v9 + `formulatool_stage2` bootstrap chain.
+- `modus-tests`: Run freestanding Modus `@(test)` suites.
 - `measure`: Generate the 1,000,000-line corpus and time each phase.
-- `fuzz [--count N] [--seed S] [--sanitize]`: Run deterministic crash and differential fuzzing.
-- `site [root] [out_dir]`: Build the static site (honors `FORMULA_BIN`).
-- `bench [--runs N] [name...]`: Run Formula `--release` benchmarks.
+- `fuzz [--count N] [--seed N]`: Run deterministic crash and differential fuzzing.
+- `site [folder]`: Build the static site (honors `FORMULA_BIN`).
+- `bench [--runs N] [--cycles] [name...]`: Build, check and time each language of `benchmarks/`.
 - `efi-run`: Boot EFI examples headless in QEMU/OVMF (`nix develop .#efi`).
 
 ## Language Syntax and Core Constructs
