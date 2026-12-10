@@ -25,7 +25,7 @@ Measured on 2026-12-09 over `tests/` and `tests/language/`: 1,292 `// run:` line
 |---|---|
 | `// run: f() == 7` | A `@(test)` procedure: `testing.expect_value(t, f(), 7)`, the procedure of `std:testing` that exists. No second name for it. |
 | `// trap: f(5) "message" at p:10` | `testing.expect_trap(t, proc() { _ = f(5) }, "message", testing.place_below(#location(p), 2))`: the place is a `Source_Place` value, two lines below the declaration of `p`. |
-| `// error: 4:18: message` | An annotation on the line of the error: `x := nope // expected-error: this name is not declared`. |
+| `// error: 4:18: message` | An annotation on the line of the error: ``x := nope // expected-error: `nope` is not declared``. |
 | `// fault: why` | An attribute: `@(test, fault = "why")`; in a negative test, `// expected-error: text, fault: why` on an error of today that must go and `// expected-error: text, missing: why` on an error that must exist and is missing today. |
 | `// code: name` | Deleted. A property of the code is checked on `formula ir`. |
 | `// host: linux` | `#+build linux`, which the language has. |
@@ -65,12 +65,12 @@ Measured on 2026-12-09 over `tests/` and `tests/language/`: 1,292 `// run:` line
 `std:testing/annotations` reads the comments of a test file and the output of a check, and compares them; `formula test` runs it and reports the result (`src/commands/test_code.fm`). The runner runs a test executable with its standard output and its standard error in one file, reads its line `PASS p FAIL f TOTAL t` for the count of its checks and its `known fault:` lines for the reasons, and shows the rest under the failure of the file ([../features/command_line.md](../features/command_line.md), "Steps 3 and 4 as built"). A test of the module gives it outputs that the compiler does not give yet, such as notes (`tests/testing_annotations.fm`).
 
 ```
-	count := totl_count(values) // expected-error: this name is not declared
+	count := totl_count(values) // expected-error: `totl_count` is not declared
 	//       ^~~~~~~~~
 	// expected-note: help: did you mean `total_count`?
 #assert(1 == 2) // expected-error: #assert condition failed, column: 1
-	return a[0] // expected-error: undeclared identifier, column: 9, fault: a declaration whose value fails declares no name
-M :: map[int]int // expected-error: formula has no map type, missing: why // expected-error: expected '::', ':=', or ':' in declaration, line: +1, column: 1, fault: why
+	return a[0] // expected-error: `a` is not declared, column: 9, fault: a declaration whose value fails declares no name
+M :: map[int]int // expected-error: formula has no map type, missing: why // expected-error: expected `::`, `:=`, or `:` in declaration, line: +1, column: 1, fault: why
 ```
 
 - **An annotation is `expected-error: text[, line: ±N][, column: N][, fault: why | , missing: why]`**, in this order. It starts a comment, or a part of a comment after `//`: `y /= 0 // expected-error: a // expected-error: b`. A part that does not start with `expected-error:` is a remark, so a comment of the line can follow the annotations. The reason comes last, so it may hold any text.

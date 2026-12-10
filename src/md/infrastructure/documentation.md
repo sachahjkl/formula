@@ -68,7 +68,7 @@ Status: **implemented on 2026-12-09.** The other programs of the owner have a ch
 
 ## The recording of the home page
 
-Status: **made with `formulatool record_demo` on 2026-12-09.**
+Status: **made with `formulatool record-demo` on 2026-12-09.**
 
 - **It shows the path of a person who uses formula.** `site/demo.cast` (asciicast v2, 96×34, about one minute) records one tmux pane:
   1. `nvim stats.fm`: a short program typed at the pace of a person: a data-oriented procedure, a `main` that prints its result, and an `@(test)` with `testing.expect_value`. It holds one typo of a local name (`totl`).
@@ -76,7 +76,7 @@ Status: **made with `formulatool record_demo` on 2026-12-09.**
   3. `nvim +9 stats.fm`: the word is fixed.
   4. `formula test stats.fm`, then `formula build --release stats.fm -o stats`, `./stats` and `ls -sh stats`.
   5. `formula measure --release stats.fm`: the phases and their times.
-- **Each byte of output is the output of the programs.** `formulatool record_demo` (`tools/formulatool/src/commands/record_cmd.fm`) writes the session into `build/record_demo`, starts `asciinema rec` around `tmux new-session`, and presses the keys with `tmux send-keys`, one at a time, at a fixed irregular pace. bash signals each prompt on a channel of tmux (`wait-for`), so the tool waits for the end of each command, bounded, with no race.
+- **Each byte of output is the output of the programs.** `formulatool record-demo` (`tools/formulatool/src/commands/record_cmd.fm`) writes the session into `build/record_demo`, starts `asciinema rec` around `tmux new-session`, and presses the keys with `tmux send-keys`, one at a time, at a fixed irregular pace. bash signals each prompt on a channel of tmux (`wait-for`), so the tool waits for the end of each command, bounded, with no race.
 - **Nothing comes from the machine that records.** The pane runs a bash with readline (`RECORD_DEMO_BASH` of the shell `recording` of the flake) that reads no rc file; its prompt comes from `tmux -e`. nvim starts with `--clean -u tools/formulatool/src/recording/init.lua`: line numbers, the built-in dark scheme `habamax` on the black of the player, and the syntax of Odin, as formula has no syntax file of its own. `HOME` and the XDG folders point into `build/record_demo`. `ls -l` would print the user and the date, so the session shows `ls -sh`.
 - **The post-processing keeps the bytes of the output.** It writes a header with no command line and no environment, keeps the output events only, caps each pause at 2 s (the player does not read the idle limit of asciinema), ends the cast where tmux leaves the alternate screen (after it comes the terminal from before the session), and holds the last screen for 3 s.
 - **nvim writes no synchronized output** (`termsync` off). With it, tmux redraws the whole pane at each key, and the cast grew to 2 MB; without it, about 120 KB (11 KB compressed).

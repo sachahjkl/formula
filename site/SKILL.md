@@ -69,18 +69,18 @@ The commands `tokens` (token spans as JSON), `code` (machine code in hexadecimal
 
 ### Project Tool (`./build/formulatool <command>`)
 
-Compiled from `tools/formulatool/`:
+Compiled from `tools/formulatool/`. `--help` lists each command, `<command> --help` its flags, and `--root <folder>` names the repository (`.` by default):
 
 - `check`: Validate `CHANGELOG.md`, `changelog.d/` fragments, `ROADMAP.md`, `library/` `Allocator` API rules (`stdlib_api_check`), and repository hygiene (`repo_hygiene_check`).
 - `build [--release]`: Bootstrap the zero-C seed and pure-Formula fixed points (`stage1`, `stage2 == stage3`, `stage3_release == stage4_release`).
 - `test [--release]`: Run all `tests/*.fm` and `tests/language/*.fm` files, examples, self-hosting fixed points, `self_tool`, docs, and static site verification on self-hosted `stage3_release`.
 - `package`: Build the release binary, stage portable `.tar.gz`/`.zip` archives with `library/` and `examples/`, and run an extracted smoke test.
-- `selfhost_test`: Verify the 3-stage + release + PE32+ + Modus v9 + `formulatool_stage2` bootstrap chain.
-- `modus_tests`: Run freestanding Modus `@(test)` suites.
+- `selfhost-test`: Verify the 3-stage + release + PE32+ + Modus v9 + `formulatool_stage2` bootstrap chain.
+- `modus-tests`: Run freestanding Modus `@(test)` suites.
 - `measure`: Generate the 1,000,000-line corpus and time each phase.
-- `fuzz [--count N] [--seed S] [--sanitize]`: Run deterministic crash and differential fuzzing.
-- `site [root] [out_dir]`: Build the static site (honors `FORMULA_BIN`).
-- `bench [--runs N] [name...]`: Run Formula `--release` benchmarks.
+- `fuzz [--count N] [--seed N]`: Run deterministic crash and differential fuzzing.
+- `site [folder]`: Build the static site (honors `FORMULA_BIN`).
+- `bench [--runs N] [--cycles] [name...]`: Build, check and time each language of `benchmarks/`.
 - `efi-run`: Boot EFI examples headless in QEMU/OVMF (`nix develop .#efi`).
 
 ## Language Syntax and Core Constructs
@@ -352,7 +352,7 @@ Formula builds executables, objects, and OS modules through Formula programs run
 - **Compiler test files (`formula test`)**, tests as code:
   - `@(test) test_add :: proc(t: ^testing.T) { testing.expect_value(t, add(1, 2), 3) }` (`#import "std:testing"`; each mode runs it)
   - `testing.expect_trap(t, proc() { _ = divide(0) }, "division by zero", testing.place_below(#location(divide), 1))`: the body runs in a child process and must call the handler of the context with that message from the first line of the body of `divide`
-  - `x := nope // expected-error: this name is not declared` on the line of the error, with a line `// ^` (or `// ^~~~` for the span) below it for the column, or `, column: N`; then `// expected-note: help: did you mean \`count\`?` lines for the notes that the error must have; each error needs its annotation and each annotation its error
+  - ``x := nope // expected-error: `nope` is not declared`` on the line of the error, with a line `// ^` (or `// ^~~~` for the span) below it for the column, or `, column: N`; then `// expected-note: help: did you mean \`count\`?` lines for the notes that the error must have; each error needs its annotation and each annotation its error
   - `@(test, fault = "why")`: a known fault of a test, which must still fail; in a negative test `, fault: why` marks an error of today that must go and `, missing: why` an error that must exist and is missing today: the errors must be the plain and `fault` annotations exactly, and once they are the plain and `missing` ones the runner says to remove the marks
   - `, line: +1` names the line below the annotation, for an error at the end of the file
   - `// ir release: = Trap "division by zero"` above a procedure (`ir`, `ir debug`, `ir release`, with ` not` for a negative pattern, `{{.*}}` for any text); `formula test --write-ir` writes the current IR into the patterns
