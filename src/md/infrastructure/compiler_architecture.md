@@ -93,7 +93,7 @@
 - **One table of operations**: `IR_OP_INFOS` gives the field kinds and the flags of each operation (effect, result, terminator, call), and `ir_op_info` reads it.
 - **One analysis of the control flow**: `ir_cfg_compute` (`ir/cfg.fm`) gives the reverse postorder, the dominators by the algorithm of Cooper, Harvey and Kennedy, and the natural loops with their depths. The passes and the allocator share it.
 - **Records do not live in values.** A local record is a `Slot`. `sroa_promote` moves its fields into values when its address does not escape ("The optimisations").
-- **Vectors** have their own design ([ir_vectors.md](ir_vectors.md)), and so do the places of large locals in the frame ([ir_stack_slots.md](ir_stack_slots.md)).
+- **Vectors** have their own design ([ir_vectors.md](ir_vectors.md)), and so do the places of the slots in the frame ([ir_stack_slots.md](ir_stack_slots.md)).
 - **The lowering of a procedure depends only on its symbol and the `Program`.** The inliner and the code of the procedure lower it the same way ([one_ir.md](one_ir.md), "Subtleties").
 - **`formula ir <file> [proc]`** prints the IR, and with `--release` the IR after each phase of `optimize_release` ([one_ir.md](one_ir.md), "The measure").
 
@@ -145,7 +145,7 @@ A small set, chosen for the code that modus is: many small procedures, records p
 - **The registers**: 12 general registers, caller-saved first: r10, r11, r8, r9, rsi, rdi, rdx, then rbx, r12, r13, r14, r15 under SysV (Win64 has its own order). r15 holds the context instead when the procedure uses it or makes a call ([../features/context.md](../features/context.md)). 14 vector registers: xmm2 to xmm15. rax and rcx are the scratch of the selection; rbp is the frame pointer, because the stack traces of modus walk it.
 - **A value that crosses a call** takes no caller-saved register: a callee-saved register or the frame. A value that crosses a division takes no rdx, and a value that crosses a string copy takes no rsi or rdi.
 - **rdx is a register of the allocation and a scratch of the selection.** Outside a call or an intrinsic, the selection writes rdx only in a `Divide`, a `Remainder`, a `Mul_High` (and the `Multiply` fused before it, with the same operands) and a `Count_Ones` with no `popcnt`. The allocator records these positions, and a value live across one takes no rdx; an operand is read before the write and the result is written after it.
-- **The frame**: two spilled values whose intervals do not meet share one slot; two large locals that are never live at the same time share one place ([ir_stack_slots.md](ir_stack_slots.md)).
+- **The frame**: two spilled values whose intervals do not meet share one slot; two slots of any size that are never live at the same time share one place ([ir_stack_slots.md](ir_stack_slots.md)).
 - **The selection** walks the blocks in the order of the allocation. The count of uses of each value decides the fusions, for example a comparison into its branch.
 - **Alignment**: each procedure starts on 16 bytes (`int3` between procedures), and each loop header on 16 bytes after multi-byte NOPs. So the padding depends only on the procedure, not on the code before it or on the worker that made it.
 - **A dense switch is a table of jumps** (`Ir_Op.Switch`, chosen by the lowering). The table is in read-only data, as 32-bit offsets from its own start, so it needs no relocation.
