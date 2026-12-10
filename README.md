@@ -166,7 +166,7 @@ Formula compiles systems and desktop software:
 - [`examples/image_gen/`](examples/image_gen/) — Procedural PNG, QOI, BMP, and PPM generation
 - [`examples/term_demo/`](examples/term_demo/) — The showcase of `std:term`: styles, borders, a table, a tree, a diff, and a live region of several jobs
 - [`examples/media_kit/`](examples/media_kit/) — WAV synthesis, TTF glyph rasterization, PNG encoding, and tar/zip archiving
-- [`examples/raylib/`](examples/raylib/) — Native Raylib 5.5 C FFI demo (Linux dynamic ELF64 and Windows PE32+)
+- [`examples/raylib/`](examples/raylib/) — Native Raylib 6.2 C FFI demo (Linux dynamic ELF64 and Windows PE32+)
 - [`examples/visualiser/`](examples/visualiser/) — Interactive graphical canvas demo (`--impure`)
 - [`examples/efi_hello/`](examples/efi_hello/) & [`examples/modus_boot/`](examples/modus_boot/) — Freestanding UEFI PE32+ boot applications
 - [`examples/windows_system/`](examples/windows_system/) & [`examples/linux_system/`](examples/linux_system/) — Direct OS API and syscall programs

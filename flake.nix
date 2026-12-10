@@ -2,7 +2,7 @@
   description = "A low-level, data-oriented programming language";
 
   inputs = {
-    nixpkgs.url = "https://flakehub.com/f/NixOS/nixpkgs/0.2605";
+    nixpkgs.url = "https://flakehub.com/f/NixOS/nixpkgs/0.2611";
     git-hooks = {
       url = "https://flakehub.com/f/cachix/git-hooks.nix/0.1";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -99,7 +99,8 @@
       packages = preCommitCheck.enabledPackages ++ [pkgs.raylib pkgs.util-linux];
       # The native Formula source of modus for integration tests and examples.
       MODUS_SOURCE = modus;
-      # Library directory of the pinned Raylib 5.5 shared object for examples/raylib.
+      # Library directory of the raylib of nixpkgs for examples/raylib, whose
+      # API vendor/raylib/raylib_api.json holds (the check raylib-api).
       RAYLIB_LIB = "${pkgs.raylib}/lib";
       inherit (preCommitCheck) shellHook;
     };
@@ -122,6 +123,16 @@
       pins-reader = pkgs.runCommand "formula-pins-reader" {} ''
         if ! cmp -s ${./nix/pins_reader.nix} ${modus}/tools/modustool/pins/pins_reader.nix; then
           echo "nix/pins_reader.nix differs from the reader of the pinned modus: copy it again" >&2
+          exit 1
+        fi
+        touch $out
+      '';
+      # examples/raylib binds the raylib of nixpkgs from the API that its
+      # source describes; the copy in vendor/raylib builds the example where
+      # Nix does not run (Windows), so it must be that file.
+      raylib-api = pkgs.runCommand "formula-raylib-api" {} ''
+        if ! cmp -s ${./vendor/raylib/raylib_api.json} ${pkgs.raylib.src}/tools/rlparser/output/raylib_api.json; then
+          echo "vendor/raylib/raylib_api.json differs from the API of raylib ${pkgs.raylib.version}: copy ${pkgs.raylib.src}/tools/rlparser/output/raylib_api.json to it" >&2
           exit 1
         fi
         touch $out
