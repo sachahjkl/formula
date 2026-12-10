@@ -85,7 +85,7 @@ formula --help                            # list the commands and the global fla
 formula build --help                      # list the flags of a command
 formula check path/to/file.fm             # parse and typecheck
 formula test tests                        # run the @(test) procedures, error annotations and IR patterns, in debug and release
-formula run examples/hello/hello.fm       # compile and execute
+formula run examples/hello/src/hello.fm   # compile and execute
 formula build examples/hello/build.fm     # run a Formula build program
 formula build app/build.fm --release      # enable the release optimizer
 formula build app.fm --target windows     # emit a Windows PE32+ executable

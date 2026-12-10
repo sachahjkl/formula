@@ -24,6 +24,33 @@ This is the form of scene 5 of [recordings.md](recordings.md), which is its acce
 - **One fault gives one error.** A declaration whose value or type fails declares its names with the invalid type (`body_declare_failed_names`), and a use of a name of the invalid type gives no error of its own, so a use is never a second error, `undeclared identifier`. A declaration that failed with no error declares nothing, so no use passes the check in silence. Before 2026-12-09 each use of such a name gave a second error.
 - **The span is the whole node**, on the line of its first token: the parser keeps the last token of each node (`node_ends`, set when the node comes, as its tokens are read), and an operator or a postfix form starts at its left operand, so `-40000` and `200 + 100` are underlined whole. The column of the head is the start of the span. A selector keeps its name: its errors are about the field.
 
+## Internal errors
+
+Decided on 2026-12-10: `formula ir` printed "legalization refused" and "lowering refused at src/ir/lower_expr.fm:3528", which named no procedure, no operation, no machine, no place in the program and no next step.
+
+An internal error is a procedure that the IR path refuses: its lowering has no form for a construct, or the legalization of the machine has no form for an operation. It is a fault of formula, not of the program, so it says so, and it names the command that writes a reduced case to send.
+
+```
+long_fill.fm:4:15: internal error: the IR has no form for this construct (Expr_Int): a fault of formula
+  4 | 	a: [100]u8 = 7
+    | 	             ^
+    note: in procedure main
+    note: the compiler refused it at src/ir/lower_expr.fm:2634
+    help: formula report long_fill.fm writes a reduced case to send
+
+vectors.fm:7:9: internal error: the divide of #simd[4]i32 has no form on amd64 x86-64: a fault of formula
+  7 | 	c := a / b
+    | 	       ^
+    note: in procedure scale
+    note: the compiler refused it at src/backend/amd64/legalize.fm:41
+    help: formula report vectors.fm writes a reduced case to send
+```
+
+- **It has the form of a diagnostic**: the head `path:line:column: internal error: what failed: a fault of formula`, the line of the source with a marker under the token of the place, then the notes. The place is the construct of a lowering, the operator of the operation of a legalization, or the declaration of the procedure when the refusal names neither (the startup of a program, a machine with no legalization: `the arm64 machine has no legalization yet`).
+- **The procedure and the line of the compiler are notes**: they are facts for the one who reads the fault, not the fault of the program. A local whose type has no form in the IR is a note too.
+- **The command that writes a reduced case is the help**: `formula report` with the flags of the compile ([command_line.md](command_line.md), step 5).
+- **One record, three readers.** `trace.Internal_Error` holds the facts (the procedure, the place and its line of source, the construct, or the operation and the machine, the line of the compiler, the command); `trace.internal_error_text` writes this text, the terminal draws the box of scene 10 of [recordings.md](recordings.md) (a legalization adds the rows `operation` and `machine`), and JSON writes the fields. `formula build`, `formula ir` and the IR patterns of `formula test` make the record with `codegen.refusal_record`, so each gives the same text; `formula ir` exits with 1, as a build does.
+- **What failed is said in words**, not in names of the compiler: `the IR has no form for this construct (Expr_Call)`, `the divide of #simd[4]i32 has no form on amd64 x86-64`. The type of an operation is the type of its vectors as a program writes it; the machine is its architecture and the level that `--cpu` names.
 ## Warnings
 
 Status: **planned on 2026-12-09 (the owner asked for warnings), not implemented.** Scene 5 of [recordings.md](recordings.md) shows the first one. The steps are at the end of this section.

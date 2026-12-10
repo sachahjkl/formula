@@ -118,7 +118,7 @@ Modules
       --collection <name=dir>  Map an import collection
 
 Examples
-  $ formula build examples/hello/hello.fm
+  $ formula build examples/hello/src/hello.fm
   $ formula build src/driver -O -o build/formula
 ```
 
