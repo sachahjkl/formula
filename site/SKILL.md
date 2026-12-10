@@ -45,6 +45,7 @@ The global flags (`--color`, `--format`, `--threads`, `-q`, `-v`) come before or
 | `--collection name=folder` | Bind `#import "name:path"` to `folder`. Repeat for multiple collections. |
 | `--define NAME=value`, `-D NAME=value` | Define a compile-time constant read by `#config(NAME, default)`. Bare `-D NAME` sets `true`. |
 | `--cache auto\|always\|never\|verify` | Reuse an output built before; `auto` with `-o`. |
+| `--icon <file>`, `--version <a.b.c.d>`, `--product`, `--description`, `--publisher`, `--copyright` | The identity of a Windows program: each flag replaces its field of the constant of the root module marked `@(identity)`, of the type `pe.Program_Identity`. `--icon` takes one PNG of one size or one `.ico` for each flag. |
 | `--private` | Include private declarations in `formula docs` output. |
 | `--` | Pass all remaining arguments directly to the executed program in `formula run`. |
 
