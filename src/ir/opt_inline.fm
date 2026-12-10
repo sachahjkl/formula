@@ -1,7 +1,7 @@
 #module ir
 
-// SSA procedure inlining for small leaf and hot helper callees, with a
-// cross-procedure eligibility cache and per-caller lowered cache.
+// SSA procedure inlining for small leaf and hot helper callees. Each callee is lowered and optimized once for a worker
+// of the code generation, and each caller inlines a copy of that IR (`Inline_Cache`).
 
 #import "std:memory"
 #import "std:lang/parser"
@@ -12,20 +12,179 @@ INLINE_MAX_CALLEE_INSTS  :: 128
 INLINE_MAX_NONLEAF_INSTS :: 64
 INLINE_MAX_CALLER_INSTS  :: 4096
 INLINE_LOWER_MAX_VALUES  :: u32(512)
-INLINE_MAX_REJECTED      :: 128
-INLINE_MAX_CACHED        :: 64
+// The callees that one caller prepares itself, because the inlining inside their deep form met that caller.
+INLINE_MAX_OWN           :: 64
 INLINE_MAX_RETURNS       :: 16
 INLINE_MAX_ROUNDS        :: 4
 // A callee with more locals than this is too large to inline: its lowering would pass `INLINE_LOWER_MAX_VALUES`.
 INLINE_MAX_CALLEE_LOCALS :: u32(1024)
 
-INLINE_CACHE_NEVER      :: u8(1) // static reject or lower_procedure(..., 512) failed (all depths)
-INLINE_CACHE_TOO_BIG_D0 :: u8(2) // rejected by size/return cap at depth == 0
-INLINE_CACHE_TOO_BIG_D1 :: u8(4) // rejected by size/return cap at depth == 1
+// `Inline_Cache.refused`: the inliner never takes the symbol: a static rule, or its lowering or its legalization
+// refuses it.
+INLINE_CACHE_NEVER :: u8(1)
 
-Inline_Cached_Callee :: struct {
-	sym_id: u32,
-	ir_fn:  Ir_Function,
+// One form of a callee, prepared once and kept in the arena of the cache.
+Inline_Form :: struct {
+	refused:  bool,        // the lowering or the legalization refused the callee
+	fits:     bool,        // the limits of the inliner take it (`inline_form_fits`)
+	function: Ir_Function, // the IR, when not refused
+	met:      []u32,       // the deep form: each callee whose call the inlining inside it met
+}
+
+// The callees that the release inliner prepared (src/md/infrastructure/compiler_architecture.md, "The optimisations").
+// Each worker of the code generation has its own cache, and the workers of one build share the tables of the forms.
+// Each form is a function of its callee alone, so a table gives the same IR whichever worker published the form, and no
+// job waits for another: a worker that finds no form prepares it and publishes it, and when two workers prepare the
+// same form, the first one published serves both.
+// - The base form: lowered with `INLINE_LOWER_MAX_VALUES` values at most, legalized, its debug checks removed, then
+//   SROA, folding and devirtualization. Depth 1 inlines it.
+// - The deep form: the base form with one level of inlining in it (which skips no caller), then SROA and folding.
+//   Depth 0 inlines it.
+Inline_Cache :: struct {
+	arena:        memory.Arena,    // the forms that this worker prepared: lives as long as the build of the module
+	refused:      []u8,            // `INLINE_CACHE_NEVER` for each symbol that the inliner never takes
+	base:         [^]Atomic(u64),  // for each symbol below `symbol_count`: the address of its form, 0 until published
+	deep:         [^]Atomic(u64),
+	symbol_count: u32,
+}
+
+// Gives `cache` its tables of forms, from `arena`: the code generation makes them once, before its workers start, and
+// gives them to the cache of each worker.
+inline_cache_tables_make :: proc(cache: ^Inline_Cache, arena: ^memory.Arena, symbol_count: u32) -> bool {
+	raw, ok := memory.arena_allocate_bytes(arena, int(symbol_count) * size_of(Atomic(u64)) * 2, align_of(Atomic(u64)))
+	if !ok do return false
+	cache.base = ([^]Atomic(u64))(raw_data(raw))
+	cache.deep = cache.base[symbol_count:]
+	cache.symbol_count = symbol_count
+	return true
+}
+
+// A callee that one caller prepared itself.
+Inline_Own :: struct {
+	symbol:   u32,
+	fits:     bool,
+	function: Ir_Function,
+}
+
+inline_refused :: proc(cache: ^Inline_Cache, symbol: u32) -> bool #no_bounds_check {
+	return cache != nil && int(symbol) < len(cache.refused) && (cache.refused[symbol] & INLINE_CACHE_NEVER) != 0
+}
+
+inline_refuse :: proc(cache: ^Inline_Cache, symbol: u32) #no_bounds_check {
+	if cache != nil && int(symbol) < len(cache.refused) do cache.refused[symbol] |= INLINE_CACHE_NEVER
+}
+
+// True when the limits of the inliner take `function`: its instructions, with a lower limit when it calls, and its
+// returns.
+inline_form_fits :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
+	// A `Slot_End` emits no code.
+	instruction_count := u32(0)
+	return_count := u32(0)
+	has_call := false
+	for block in u32(0) ..< function.block_count {
+		list := &function.block_instructions[block]
+		for index in u32(0) ..< list.count {
+			v := list.items[index]
+			op := function.ops[v]
+			if op == .Nop || op == .Slot_End do continue
+			instruction_count += 1
+			if ir_op_is_call(op) do has_call = true
+			if op == .Return do return_count += 1
+		}
+	}
+	limit := u32(INLINE_MAX_CALLEE_INSTS) if !has_call else u32(INLINE_MAX_NONLEAF_INSTS)
+	return instruction_count > 0 && instruction_count <= limit && return_count > 0 && return_count <= INLINE_MAX_RETURNS
+}
+
+// Lowers `symbol` into `arena` for the inliner, legalizes it for the machine (the callee joins IR that the legalization
+// has rewritten), and runs the passes of the base form. `refused` when the lowering or the legalization refuses it.
+inline_prepare_base :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol: u32) -> (function: Ir_Function, refused: bool) {
+	failure: Lower_Failure
+	function, failure = lower_procedure(arena, program, symbol, INLINE_LOWER_MAX_VALUES)
+	if failure.refused || !backend.legalize(&function, program.machine) do return function, true
+	_ = opt_debug_checks_remove(&function)
+	_ = sroa_promote(&function)
+	_ = opt_fold_and_cfg(&function, true)
+	_ = opt_devirtualize_calls(&function, program)
+	return function, false
+}
+
+// Turns a base form into a deep form in place: one level of inlining, which skips `parent`, then SROA and folding.
+// `met` (when not nil) gets each callee whose call the inlining meets.
+inline_deepen :: proc(function: ^Ir_Function, program: ^checker.Program, cache: ^Inline_Cache, parent: u32, met: ^U32_List) {
+	if opt_inline_calls(function, program, cache, 1, parent, met) {
+		_ = sroa_promote(function)
+		_ = opt_fold_and_cfg(function, true)
+	}
+}
+
+// The base or the deep form of `symbol` in `cache`, prepared on first use; `scratch` holds the work of the preparation
+// and is reset after it. Nil when the cache holds no form for the symbol: the caller then prepares the callee itself.
+inline_form :: proc(cache: ^Inline_Cache, program: ^checker.Program, symbol: u32, deep: bool, scratch: ^memory.Arena) -> ^Inline_Form #no_bounds_check {
+	if cache == nil || raw_data(cache.arena.buffer) == nil do return nil
+	if cache.base == nil && !inline_cache_tables_make(cache, &cache.arena, program.symbol_count) do return nil
+	if symbol >= cache.symbol_count do return nil
+	slot := &cache.deep[symbol] if deep else &cache.base[symbol]
+	published := slot.load(.Acquire)
+	if published != 0 do return (^Inline_Form)(rawptr(uintptr(published)))
+	base: ^Inline_Form
+	if deep {
+		base = inline_form(cache, program, symbol, false, scratch)
+		if base == nil do return nil
+	}
+	raw_form, ok_form := memory.arena_allocate_bytes(&cache.arena, size_of(Inline_Form), align_of(Inline_Form))
+	if !ok_form do return nil
+	form := (^Inline_Form)(raw_data(raw_form))
+	mark := memory.arena_mark(scratch)
+	defer memory.arena_reset(scratch, mark)
+	callee: Ir_Function
+	if deep {
+		form.refused = base.refused
+		if base.refused do return inline_form_publish(slot, form)
+		ok: bool
+		callee, ok = ir_function_copy(scratch, &base.function, false)
+		if !ok do return nil
+		met := U32_List{}
+		inline_deepen(&callee, program, cache, 0, &met)
+		raw_met, ok_met := memory.arena_allocate_bytes_uninitialized(&cache.arena, int(met.count) * 4, 4)
+		if !ok_met do return nil
+		_ = memory.bytes_copy(raw_met, ([^]u8)(met.items)[:int(met.count) * 4])
+		form.met = ([^]u32)(raw_data(raw_met))[:met.count]
+	} else {
+		callee, form.refused = inline_prepare_base(scratch, program, symbol)
+		if form.refused do return inline_form_publish(slot, form)
+	}
+	form.fits = inline_form_fits(&callee)
+	// No caller inlines a deep form that does not fit, so it keeps no IR. A base form that does not fit keeps it: its
+	// deep form, and a caller that the deep form met, start from it.
+	if form.fits || !deep {
+		copied, ok_copy := ir_function_copy(&cache.arena, &callee, true)
+		if !ok_copy do return nil
+		form.function = copied
+	}
+	return inline_form_publish(slot, form)
+}
+
+// Publishes `form` in `slot`, or gives the form that another worker published first: both are the same IR.
+inline_form_publish :: proc(slot: ^Atomic(u64), form: ^Inline_Form) -> ^Inline_Form {
+	previous, swapped := slot.compare_exchange(0, u64(uintptr(rawptr(form))), .Acq_Rel, .Acquire)
+	if !swapped do return (^Inline_Form)(rawptr(uintptr(previous)))
+	return form
+}
+
+// Adds `symbol` to the callees that a deep form met, once.
+inline_met_add :: proc(arena: ^memory.Arena, met: ^U32_List, symbol: u32) #no_bounds_check {
+	for index in u32(0) ..< met.count {
+		if met.items[index] == symbol do return
+	}
+	u32_list_push(arena, met, symbol)
+}
+
+inline_met_holds :: proc(met: []u32, symbol: u32) -> bool #no_bounds_check {
+	for item in met {
+		if item == symbol do return true
+	}
+	return false
 }
 
 // Devirtualizes indirect `.Call` instructions whose callee resolves to a constant `.Procedure_Address`.
@@ -72,7 +231,10 @@ opt_devirtualize_calls :: proc(function: ^Ir_Function, program: ^checker.Program
 	return changed
 }
 
-opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, depth: u32 = 0, parent_sym: u32 = 0, inline_cache: []u8 = nil) -> bool #no_bounds_check {
+// Inlines the small callees of `function`. At depth 0 it takes the deep form of each callee from `cache`; at depth 1,
+// inside a deep form, the base form. The inlining inside a callee skips its caller (`parent_sym`), so recursion is
+// never inlined: a caller that the deep form of a callee met prepares that callee itself, with itself skipped.
+opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cache: ^Inline_Cache, depth: u32 = 0, parent_sym: u32 = 0, met: ^U32_List = nil) -> bool #no_bounds_check {
 	// Quick exit when the function contains zero direct `.Call` instructions.
 	has_any_call := false
 	for v in u32(0) ..< function.value_count {
@@ -84,12 +246,9 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, dept
 	if !has_any_call do return false
 
 	any_inlined := false
-	// Cache rejected callees and lowered small callees for this caller so repeated calls
-	// to the same callee are lowered and optimized at most once per caller.
-	rejected: [INLINE_MAX_REJECTED]u32
-	rejected_count := u32(0)
-	cached: [INLINE_MAX_CACHED]Inline_Cached_Callee
-	cached_count := u32(0)
+	own: [INLINE_MAX_OWN]Inline_Own
+	own_count := u32(0)
+	single: Ir_Function
 	orig_succs: [IR_MAX_SUCCESSORS]Block_Id
 	ret_vals: [INLINE_MAX_RETURNS]Value_Id
 	for _ in 0 ..< INLINE_MAX_ROUNDS {
@@ -102,122 +261,84 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, dept
 				v := function.block_instructions[blk].items[k]
 				if function.ops[v] != .Call || function.flags[v] != 0 do continue
 				callee_sym := function.operand_a[v]
+				// Each call that a deep form meets, before any rule skips it: a caller among them would be skipped here.
+				if met != nil do inline_met_add(function.arena, met, callee_sym)
 				if callee_sym == function.symbol_id || callee_sym == parent_sym do continue // never inline self/mutual recursion
 				if callee_sym == 0 || callee_sym >= program.symbol_count do continue
-				if len(inline_cache) > int(callee_sym) {
-					ic := inline_cache[callee_sym]
-					if (ic & INLINE_CACHE_NEVER) != 0 do continue
-					if depth == 0 && (ic & INLINE_CACHE_TOO_BIG_D0) != 0 do continue
-					if depth == 1 && (ic & INLINE_CACHE_TOO_BIG_D1) != 0 do continue
-				}
-				is_rej := false
-				for ri in u32(0) ..< rejected_count {
-					if rejected[ri] == callee_sym { is_rej = true; break }
-				}
-				if is_rej do continue
+				if inline_refused(cache, callee_sym) do continue
 				cs := &program.symbols[callee_sym]
 				if cs.kind != .Proc || !cs.checked || cs.is_foreign || cs.is_polymorphic || cs.is_asm || cs.is_expand || cs.is_init || cs.has_push_context || cs.local_count > INLINE_MAX_CALLEE_LOCALS {
-					if len(inline_cache) > int(callee_sym) do inline_cache[callee_sym] |= INLINE_CACHE_NEVER
+					inline_refuse(cache, callee_sym)
 					continue
 				}
 				if cs.is_cold {
-					if len(inline_cache) > int(callee_sym) do inline_cache[callee_sym] |= INLINE_CACHE_NEVER
+					inline_refuse(cache, callee_sym)
 					continue
 				}
 				if cs.decl_node != parser.NO_NODE {
 					cdecl := program.files[cs.file_index].ast.nodes[cs.decl_node]
 					if (cdecl.flags & parser.NODE_FLAG_FORCE_NO_INLINE) != 0 {
-						if len(inline_cache) > int(callee_sym) do inline_cache[callee_sym] |= INLINE_CACHE_NEVER
+						inline_refuse(cache, callee_sym)
 						continue
 					}
 				}
 
-				// Check per-caller lowered-callee cache before lowering from AST.
-				callee_ir: Ir_Function
-				found_cached := false
-				for ci in u32(0) ..< cached_count {
-					if cached[ci].sym_id == callee_sym {
-						callee_ir = cached[ci].ir_fn
-						found_cached = true
-						break
-					}
+				callee_ir: ^Ir_Function
+				callee_fits := false
+				form := inline_form(cache, program, callee_sym, depth == 0, function.arena)
+				if form != nil && form.refused {
+					inline_refuse(cache, callee_sym)
+					continue
 				}
-				if found_cached {
-					if callee_ir.return_slot != NO_VALUE && Value_Id(function.operand_b[v]) == NO_VALUE do continue
-					if function.value_count + callee_ir.value_count > INLINE_MAX_CALLER_INSTS do continue
+				if form != nil && !(depth == 0 && inline_met_holds(form.met, function.symbol_id)) {
+					callee_ir = &form.function
+					callee_fits = form.fits
 				} else {
-					// Lower callee with an early value cap and rewind arena if rejected.
-					callee_mark := memory.arena_mark(function.arena)
-					callee_failure: Lower_Failure
-					callee_ir, callee_failure = lower_procedure(function.arena, program, callee_sym, INLINE_LOWER_MAX_VALUES)
-					// The callee joins IR that the legalization has rewritten for the machine, so it takes the same
-					// rewriting first.
-					if callee_failure.refused || !backend.legalize(&callee_ir, program.machine) {
-						memory.arena_reset(function.arena, callee_mark)
-						if len(inline_cache) > int(callee_sym) do inline_cache[callee_sym] |= INLINE_CACHE_NEVER
-						if rejected_count < INLINE_MAX_REJECTED { rejected[rejected_count] = callee_sym; rejected_count += 1 }
-						continue
+					found := false
+					for index in u32(0) ..< own_count {
+						if own[index].symbol == callee_sym {
+							callee_ir = &own[index].function
+							callee_fits = own[index].fits
+							found = true
+							break
+						}
 					}
-					if callee_ir.return_slot != NO_VALUE && Value_Id(function.operand_b[v]) == NO_VALUE {
-						memory.arena_reset(function.arena, callee_mark)
-						continue
-					}
-					_ = opt_debug_checks_remove(&callee_ir)
-					_ = sroa_promote(&callee_ir)
-					_ = opt_fold_and_cfg(&callee_ir, true)
-					_ = opt_devirtualize_calls(&callee_ir, program)
-					calls_caller := false
-					if depth < 1 {
-						for cv in u32(0) ..< callee_ir.value_count {
-							if callee_ir.ops[cv] == .Call && callee_ir.flags[cv] == 0 && callee_ir.operand_a[cv] == function.symbol_id {
-								calls_caller = true
-								break
+					if !found {
+						callee_mark := memory.arena_mark(function.arena)
+						prepared: Ir_Function
+						refused := false
+						base := inline_form(cache, program, callee_sym, false, function.arena)
+						if base != nil {
+							refused = base.refused
+							if !refused {
+								copied, copied_ok := ir_function_copy(function.arena, &base.function, false)
+								if !copied_ok do continue
+								prepared = copied
 							}
+						} else {
+							prepared, refused = inline_prepare_base(function.arena, program, callee_sym)
 						}
-						if opt_inline_calls(&callee_ir, program, depth + 1, function.symbol_id, inline_cache) {
-							_ = sroa_promote(&callee_ir)
-							_ = opt_fold_and_cfg(&callee_ir, true)
+						if refused {
+							memory.arena_reset(function.arena, callee_mark)
+							inline_refuse(cache, callee_sym)
+							continue
 						}
-					}
-
-					// Count the instructions and the return sites of the callee. A `Slot_End` emits no code.
-					inst_count := u32(0)
-					callee_ret_count := u32(0)
-					has_call := false
-					for cb in u32(0) ..< callee_ir.block_count {
-						cl := &callee_ir.block_instructions[cb]
-						for ci in u32(0) ..< cl.count {
-							cv := cl.items[ci]
-							if callee_ir.ops[cv] != .Nop && callee_ir.ops[cv] != .Slot_End {
-								inst_count += 1
-								if ir_op_is_call(callee_ir.ops[cv]) do has_call = true
-								if callee_ir.ops[cv] == .Return do callee_ret_count += 1
-							}
+						if depth == 0 do inline_deepen(&prepared, program, cache, function.symbol_id, nil)
+						callee_fits = inline_form_fits(&prepared)
+						if !callee_fits do memory.arena_reset(function.arena, callee_mark)
+						if own_count < INLINE_MAX_OWN {
+							own[own_count] = Inline_Own{symbol = callee_sym, fits = callee_fits, function = prepared}
+							callee_ir = &own[own_count].function
+							own_count += 1
+						} else {
+							single = prepared
+							callee_ir = &single
 						}
-					}
-					limit := u32(INLINE_MAX_CALLEE_INSTS) if !has_call else u32(INLINE_MAX_NONLEAF_INSTS)
-					if inst_count == 0 || inst_count > limit || callee_ret_count == 0 || callee_ret_count > INLINE_MAX_RETURNS {
-						memory.arena_reset(function.arena, callee_mark)
-						if len(inline_cache) > int(callee_sym) {
-							if depth == 0 && !calls_caller {
-								inline_cache[callee_sym] |= INLINE_CACHE_TOO_BIG_D0
-							} else if depth == 1 {
-								inline_cache[callee_sym] |= INLINE_CACHE_TOO_BIG_D1
-							}
-						}
-						if rejected_count < INLINE_MAX_REJECTED { rejected[rejected_count] = callee_sym; rejected_count += 1 }
-						continue
-					}
-					if function.value_count + callee_ir.value_count > INLINE_MAX_CALLER_INSTS {
-						memory.arena_reset(function.arena, callee_mark)
-						continue
-					}
-					if cached_count < INLINE_MAX_CACHED {
-						cached[cached_count] = Inline_Cached_Callee{sym_id = callee_sym, ir_fn = callee_ir}
-						cached_count += 1
 					}
 				}
-
+				if !callee_fits do continue
+				if callee_ir.return_slot != NO_VALUE && Value_Id(function.operand_b[v]) == NO_VALUE do continue
+				if function.value_count + callee_ir.value_count > INLINE_MAX_CALLER_INSTS do continue
 				// Inline `callee_ir` at `(blk, k)`!
 				// A check of the callee reports through the context, which r15 holds: the caller keeps r15 for it, also when
 				// this call was its last one (`backend.register_allocate`).
