@@ -1,0 +1,392 @@
+#module windows_weak_imports
+
+// Weak imports (src/md/features/windows_availability.md, step 3): a procedure that only a Windows newer than
+// `target.OS_MINIMUM` exports is not in the import table. `start.startup` checks the running Windows and resolves the
+// procedure into its slot before `main`, `windows.available` reads the slot, and the checker accepts a use of the
+// procedure only under a guard. These tests are "the test that breaks the design on its first day": each program is
+// built for Windows with the compiler that runs the tests, and on Windows it also runs. SetProcessDefaultCpuSetMasks and
+// QueueUserAPC2 are of 10.0.20348; on 2026-12-10 Wine 11 exports QueueUserAPC2 and not SetProcessDefaultCpuSetMasks,
+// and the runner of CI (10.0.26100) exports both.
+
+#import "base:target"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:sys/windows"
+start :: #import "std:sys/windows/start"
+#import "std:testing"
+
+Built :: struct {
+	build:        os.Process_Output,
+	errors:       string,
+	bytes:        []u8,
+	imports:      [64]string, // "dll:name", in the order of the file
+	import_count: int,
+	exit_code:    int,
+	output:       string, // the standard error of the program, when it ran
+	ran:          bool,
+}
+
+read_u16 :: proc(bytes: []u8, at: int) -> int {
+	if at < 0 || at + 2 > len(bytes) do return 0
+	return int(bytes[at]) | int(bytes[at + 1]) << 8
+}
+
+read_u32 :: proc(bytes: []u8, at: int) -> int {
+	if at < 0 || at + 4 > len(bytes) do return 0
+	return read_u16(bytes, at) | read_u16(bytes, at + 2) << 16
+}
+
+read_u64 :: proc(bytes: []u8, at: int) -> u64 {
+	return u64(read_u32(bytes, at)) | u64(read_u32(bytes, at + 4)) << 32
+}
+
+read_text :: proc(bytes: []u8, at: int) -> string {
+	if at < 0 || at >= len(bytes) do return ""
+	end := at
+	for end < len(bytes) && bytes[end] != 0 do end += 1
+	return string(bytes[at:end])
+}
+
+// The place in the file of a relative virtual address, or -1.
+file_place :: proc(bytes: []u8, rva: int) -> int {
+	pe := read_u32(bytes, 0x3C)
+	section_count := read_u16(bytes, pe + 6)
+	sections := pe + 24 + read_u16(bytes, pe + 20)
+	for index in 0 ..< section_count {
+		section := sections + index * 40
+		virtual_address := read_u32(bytes, section + 12)
+		size := max(read_u32(bytes, section + 8), read_u32(bytes, section + 16))
+		if rva >= virtual_address && rva < virtual_address + size do return read_u32(bytes, section + 20) + rva - virtual_address
+	}
+	return -1
+}
+
+read_imports :: proc(bytes: []u8, built: ^Built) {
+	pe := read_u32(bytes, 0x3C)
+	descriptor := file_place(bytes, read_u32(bytes, pe + 24 + 112 + 8))
+	for descriptor >= 0 && read_u32(bytes, descriptor + 12) != 0 {
+		dll := read_text(bytes, file_place(bytes, read_u32(bytes, descriptor + 12)))
+		thunk := file_place(bytes, read_u32(bytes, descriptor + 0))
+		for thunk >= 0 && read_u32(bytes, thunk) != 0 && built.import_count < len(built.imports) {
+			name := read_text(bytes, file_place(bytes, read_u32(bytes, thunk)) + 2)
+			builder := strings.builder_make()
+			_, _ = strings.builder_write_string(&builder, dll)
+			_ = strings.builder_write_byte(&builder, ':')
+			_, _ = strings.builder_write_string(&builder, name)
+			built.imports[built.import_count] = strings.to_string(&builder)
+			built.import_count += 1
+			thunk += 8
+		}
+		descriptor += 20
+	}
+}
+
+imports_has :: proc(built: Built, entry: string) -> bool {
+	for index in 0 ..< built.import_count {
+		if built.imports[index] == entry do return true
+	}
+	return false
+}
+
+// Builds `source` for Windows with `arguments` after `--target windows`; on Windows, with `run`, runs it.
+build_program :: proc(t: ^testing.T, source: string, arguments: []string = nil, run: bool = false) -> (built: Built, ok: bool) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(t, found && len(compiler) > 0, "FORMULA_TEST_BIN names the compiler") do return {}, false
+	folder, folder_error := os.make_directory_temp("", "formula_weak_*")
+	if !testing.expect_value(t, folder_error, os.Error.None) do return {}, false
+	defer _ = os.remove_all(folder)
+	program := path.join(folder, "program.fm")
+	output := path.join(folder, "program.exe")
+	if !testing.expect_value(t, os.write_entire_file(program, transmute([]u8)source), os.Error.None) do return {}, false
+	command: [12]string
+	start := [7]string{compiler, "build", program, "--target", "windows", "-o", output}
+	count := 0
+	for word in start {
+		command[count] = word
+		count += 1
+	}
+	for argument in arguments {
+		command[count] = argument
+		count += 1
+	}
+	result, run_error := os.process_run(os.Process_Desc{command = command[:count]})
+	if !testing.expect_value(t, run_error, os.Error.None) do return {}, false
+	built.build = result
+	built.errors = transmute(string)result.stderr_bytes
+	if result.exit_code != 0 do return built, true
+	bytes, read_error := os.read_entire_file(output, context.allocator)
+	if !testing.expect_value(t, read_error, os.Error.None) do return {}, false
+	built.bytes = bytes
+	read_imports(bytes, &built)
+	#if target.OS == .Windows {
+		if run {
+			program_command := [1]string{output}
+			program_result, program_error := os.process_run(os.Process_Desc{command = program_command[:]})
+			if !testing.expect_value(t, program_error, os.Error.None) do return {}, false
+			built.exit_code = program_result.exit_code
+			built.output = transmute(string)program_result.stderr_bytes
+			built.ran = true
+		}
+	}
+	return built, true
+}
+
+// Each pair of bits says whether a procedure exists, by `windows.available` and by GetProcAddress: bits 0 and 1 for
+// SetProcessDefaultCpuSetMasks, which the program calls through its slot, bits 2 and 3 for QueueUserAPC2.
+GUARDED :: `#module program
+
+#import "std:sys/windows"
+
+#foreign _ {
+	SetProcessDefaultCpuSetMasks :: proc "win64" (process: rawptr, masks: rawptr, count: u16) -> i32 ---
+	QueueUserAPC2 :: proc "win64" (routine: rawptr, thread: rawptr, data: uintptr, flags: u32) -> i32 ---
+	GetCurrentProcess :: proc "win64" () -> rawptr ---
+}
+
+main :: proc() -> int {
+	result := 0
+	if windows.available(SetProcessDefaultCpuSetMasks) {
+		// No masks: the process keeps no default sets, as it starts.
+		if SetProcessDefaultCpuSetMasks(GetCurrentProcess(), nil, 0) != 0 do result |= 1
+	}
+	if windows.available(QueueUserAPC2) && QueueUserAPC2 != nil do result |= 4
+	name := [?]u16{'k', 'e', 'r', 'n', 'e', 'l', '3', '2', '.', 'd', 'l', 'l', 0}
+	kernel32 := windows.LoadLibraryExW(windows.wstring(&name[0]), nil, {.LOAD_LIBRARY_SEARCH_SYSTEM32})
+	if windows.GetProcAddress(kernel32, "SetProcessDefaultCpuSetMasks") != nil do result |= 2
+	if windows.GetProcAddress(kernel32, "QueueUserAPC2") != nil do result |= 8
+	return 100 + result
+}
+`
+
+// A guard builds the program: the two procedures are weak imports, not in the import table, and on Windows
+// `windows.available` gives the answer of GetProcAddress.
+@(test)
+test_a_guarded_procedure_is_a_weak_import :: proc(t: ^testing.T) {
+	built, ok := build_program(t, GUARDED, nil, run = true)
+	if !ok do return
+	if !testing.expectf(t, built.build.exit_code == 0, "the build succeeds: {}", built.errors) do return
+	testing.expect(t, imports_has(built, "kernel32.dll:GetCurrentProcess"), "an eager import is in the import table")
+	testing.expect(t, !imports_has(built, "kernel32.dll:SetProcessDefaultCpuSetMasks"), "a weak import is not in the import table")
+	testing.expect(t, !imports_has(built, "kernel32.dll:QueueUserAPC2"), "a weak import is not in the import table")
+	testing.expect(t, imports_has(built, "ntdll.dll:RtlGetVersion"), "start.startup reads the version of Windows")
+	#if target.OS == .Windows {
+		testing.expect(t, built.ran, "the program runs")
+		answer := built.exit_code - 100
+		testing.expectf(t, answer >= 0 && answer < 16, "the program answers: {}", built.exit_code)
+		testing.expectf(t, (answer & 1 != 0) == (answer & 2 != 0), "windows.available(SetProcessDefaultCpuSetMasks) is the answer of GetProcAddress: {}", answer)
+		testing.expectf(t, (answer & 4 != 0) == (answer & 8 != 0), "windows.available(QueueUserAPC2) is the answer of GetProcAddress: {}", answer)
+	}
+}
+
+// The table of `start.startup`: the entry stub passes it in rcx; it holds the minimum and each weak import, by DLL,
+// with the place of its slot, before the table.
+@(test)
+test_the_start_table :: proc(t: ^testing.T) {
+	built, ok := build_program(t, GUARDED)
+	if !ok do return
+	if !testing.expectf(t, built.build.exit_code == 0, "the build succeeds: {}", built.errors) do return
+	bytes := built.bytes
+	pe := read_u32(bytes, 0x3C)
+	entry := read_u32(bytes, pe + 24 + 16)
+	stub := file_place(bytes, entry)
+	expected := start.STUB
+	testing.expect(t, stub >= 0 && bytes[stub + 0x0A] == expected[0x0A] && bytes[stub + 0x11] == 0xE8 && bytes[stub + 0x1D] == 0xE8, "the entry stub calls start.startup, then the entry procedure")
+	table_rva := entry + start.STUB_TABLE + 4 + int(i32(u32(read_u32(bytes, stub + start.STUB_TABLE))))
+	table := file_place(bytes, table_rva)
+	if !testing.expect(t, table >= 0, "the table is in the file") do return
+	testing.expect_value(t, read_u64(bytes, table), u64(windows.WINDOWS_FLOOR))
+	testing.expect_value(t, read_u32(bytes, table + 8), 0)
+	if !testing.expect_value(t, read_u32(bytes, table + 12), 2) do return
+	names: [2]string
+	for index in 0 ..< 2 {
+		entry_at := table + size_of(start.Table) + index * size_of(start.Import)
+		slot := int(i32(u32(read_u32(bytes, entry_at))))
+		testing.expect(t, slot < 0, "the slot is in .data, before the table")
+		library := table + read_u32(bytes, entry_at + 4)
+		dll := [12]u8{}
+		for character in 0 ..< len(dll) do dll[character] = u8(read_u16(bytes, library + 2 * character))
+		testing.expect_value(t, string(dll[:]), "kernel32.dll")
+		names[index] = read_text(bytes, table + read_u32(bytes, entry_at + 8))
+	}
+	testing.expect_value(t, names[0], "SetProcessDefaultCpuSetMasks")
+	testing.expect_value(t, names[1], "QueueUserAPC2")
+}
+
+// From its version on, a procedure is an eager import and needs no guard.
+@(test)
+test_a_raised_minimum_imports_eagerly :: proc(t: ^testing.T) {
+	source := "#module program\n\n#foreign _ {\n\tSetProcessDefaultCpuSetMasks :: proc \"win64\" (process: rawptr, masks: rawptr, count: u16) -> i32 ---\n}\n\nmain :: proc() -> int {\n\treturn int(SetProcessDefaultCpuSetMasks(nil, nil, 0))\n}\n"
+	arguments := [2]string{"--os-minimum", "10.0.20348"}
+	built, ok := build_program(t, source, arguments[:])
+	if !ok do return
+	if !testing.expectf(t, built.build.exit_code == 0, "the build succeeds: {}", built.errors) do return
+	testing.expect(t, imports_has(built, "kernel32.dll:SetProcessDefaultCpuSetMasks"), "the procedure is in the import table")
+}
+
+// The forms of the guard: the `then` block, an operand of a chain of `&&` in the condition, the right operand of `&&`,
+// a value and a procedure literal under the guard, and a branch of `#if` that proves the version.
+ACCEPTED :: `#module program
+
+#import "base:target"
+#import "std:sys/windows"
+
+#foreign _ {
+	SetProcessDefaultCpuSetMasks :: proc "win64" (process: rawptr, masks: rawptr, count: u16) -> i32 ---
+	GetCurrentProcess :: proc "win64" () -> rawptr ---
+}
+
+Set_Masks :: #type proc "win64" (process: rawptr, masks: rawptr, count: u16) -> i32
+
+ready := true
+
+main :: proc() -> int {
+	process := GetCurrentProcess()
+	result := 0
+	if windows.available(SetProcessDefaultCpuSetMasks) {
+		result += int(SetProcessDefaultCpuSetMasks(process, nil, 0))
+	}
+	if ready && windows.available(SetProcessDefaultCpuSetMasks) && process != nil {
+		result += int(SetProcessDefaultCpuSetMasks(process, nil, 0))
+	}
+	called := windows.available(SetProcessDefaultCpuSetMasks) && SetProcessDefaultCpuSetMasks(process, nil, 0) != 0
+	if called do result += 1
+	if windows.available(SetProcessDefaultCpuSetMasks) {
+		set_masks: Set_Masks = SetProcessDefaultCpuSetMasks
+		later := proc(process: rawptr) -> i32 { return SetProcessDefaultCpuSetMasks(process, nil, 0) }
+		result += int(set_masks(process, nil, 0)) + int(later(process))
+	}
+	#if target.OS_MINIMUM >= windows.WINDOWS_SERVER_2022 {
+		result += int(SetProcessDefaultCpuSetMasks(process, nil, 0))
+	}
+	return result
+}
+`
+
+@(test)
+test_the_forms_of_the_guard :: proc(t: ^testing.T) {
+	built, ok := build_program(t, ACCEPTED)
+	if ok do testing.expectf(t, built.build.exit_code == 0, "each form of the guard builds: {}", built.errors)
+	raised := [2]string{"--os-minimum", "10.0.20348"}
+	built, ok = build_program(t, ACCEPTED, raised[:])
+	if ok do testing.expectf(t, built.build.exit_code == 0, "the branch of #if builds from 10.0.20348: {}", built.errors)
+}
+
+// A use that no guard holds: the error is at the use, with its place, and names the two ways out.
+Refused_Use :: struct {
+	statements: string, // the body of main, after `process := GetCurrentProcess()`
+	place:      string, // where the error is
+	call:       bool,
+}
+
+REFUSED :: [?]Refused_Use{
+	// No guard.
+	{"\treturn int(SetProcessDefaultCpuSetMasks(process, nil, 0))\n", "program.fm:16:13:", true},
+	// The `else` of the guard.
+	{"\tif windows.available(SetProcessDefaultCpuSetMasks) {\n\t\treturn 0\n\t} else {\n\t\treturn int(SetProcessDefaultCpuSetMasks(process, nil, 0))\n\t}\n", "program.fm:19:14:", true},
+	// After a test that returns: the rule is lexical, with no analysis of the flow.
+	{"\tif !windows.available(SetProcessDefaultCpuSetMasks) do return 0\n\treturn int(SetProcessDefaultCpuSetMasks(process, nil, 0))\n", "program.fm:17:13:", true},
+	// A value.
+	{"\tset_masks: Set_Masks = SetProcessDefaultCpuSetMasks\n\treturn int(set_masks(process, nil, 0))\n", "program.fm:16:25:", false},
+	// The guard of another procedure.
+	{"\tif windows.available(QueueUserAPC2) do return int(SetProcessDefaultCpuSetMasks(process, nil, 0))\n\treturn 0\n", "program.fm:16:52:", true},
+	// The other branch of the `#if` that proves the version.
+	{"\t#if target.OS_MINIMUM >= windows.WINDOWS_SERVER_2022 {\n\t\treturn 0\n\t} else {\n\t\treturn int(SetProcessDefaultCpuSetMasks(process, nil, 0))\n\t}\n", "program.fm:19:14:", true},
+}
+
+REFUSED_HEAD :: "#module program\n\n#import \"base:target\"\n#import \"std:sys/windows\"\n\n#foreign _ {\n\tSetProcessDefaultCpuSetMasks :: proc \"win64\" (process: rawptr, masks: rawptr, count: u16) -> i32 ---\n\tQueueUserAPC2 :: proc \"win64\" (routine: rawptr, thread: rawptr, data: uintptr, flags: u32) -> i32 ---\n\tGetCurrentProcess :: proc \"win64\" () -> rawptr ---\n}\n\nSet_Masks :: #type proc \"win64\" (process: rawptr, masks: rawptr, count: u16) -> i32\n\nmain :: proc() -> int {\n\tprocess := GetCurrentProcess()\n"
+
+@(test)
+test_a_use_with_no_guard_is_an_error :: proc(t: ^testing.T) {
+	for refused in REFUSED {
+		builder := strings.builder_make()
+		_, _ = strings.builder_write_string(&builder, REFUSED_HEAD)
+		_, _ = strings.builder_write_string(&builder, refused.statements)
+		_, _ = strings.builder_write_string(&builder, "}\n")
+		built, ok := build_program(t, strings.to_string(&builder))
+		if !ok do continue
+		testing.expectf(t, built.build.exit_code != 0, "the build fails: {}", refused.statements)
+		head := strings.builder_make()
+		_, _ = strings.builder_write_string(&head, refused.place)
+		_, _ = strings.builder_write_string(&head, " error: `SetProcessDefaultCpuSetMasks` needs Windows 10.0.20348 (Windows Server 2022), and this program supports Windows 10.0.17763 and later\n")
+		testing.expectf(t, strings.contains(built.errors, strings.to_string(&head)), "the error is at {}: {}", refused.place, built.errors)
+		help := "    help: test `windows.available(SetProcessDefaultCpuSetMasks)` before the call, or raise `--os-minimum` to 10.0.20348\n" if refused.call else "    help: test `windows.available(SetProcessDefaultCpuSetMasks)` before this use, or raise `--os-minimum` to 10.0.20348\n"
+		testing.expectf(t, strings.contains(built.errors, help), "the help names the guard: {}", built.errors)
+	}
+	// A global: no guard can hold there.
+	global := "#module program\n\n#foreign _ {\n\tSetProcessDefaultCpuSetMasks :: proc \"win64\" (process: rawptr, masks: rawptr, count: u16) -> i32 ---\n}\n\nset_masks := SetProcessDefaultCpuSetMasks\n\nmain :: proc() -> int {\n\treturn int(set_masks(nil, nil, 0))\n}\n"
+	built, ok := build_program(t, global)
+	if ok {
+		testing.expect(t, built.build.exit_code != 0, "the build fails")
+		testing.expectf(t, strings.contains(built.errors, "program.fm:7:14: error: `SetProcessDefaultCpuSetMasks` needs Windows 10.0.20348"), "the error is at the global: {}", built.errors)
+	}
+}
+
+// `#run` runs in the compiler, not on a Windows of the program: `windows.available` of an eager import is the constant
+// true, as in the program; of a weak import it is an error at the call, as only the running Windows knows the answer.
+RUN_HEAD :: `#module program
+
+#import "std:sys/windows"
+
+#foreign _ {
+	SetProcessDefaultCpuSetMasks :: proc "win64" (process: rawptr, masks: rawptr, count: u16) -> i32 ---
+	GetCurrentProcess :: proc "win64" () -> rawptr ---
+}
+
+eager :: proc() -> bool {
+	return windows.available(GetCurrentProcess)
+}
+
+weak :: proc() -> bool {
+	return windows.available(SetProcessDefaultCpuSetMasks)
+}
+
+EAGER :: #run eager()
+#assert(EAGER)
+
+main :: proc() -> int {
+	return 0
+}
+`
+
+@(test)
+test_run_answers_only_for_an_eager_import :: proc(t: ^testing.T) {
+	built, ok := build_program(t, RUN_HEAD)
+	if ok do testing.expectf(t, built.build.exit_code == 0, "#run gives true for an eager import: {}", built.errors)
+	builder := strings.builder_make()
+	_, _ = strings.builder_write_string(&builder, RUN_HEAD)
+	_, _ = strings.builder_write_string(&builder, "\nWEAK :: #run weak()\n#assert(WEAK)\n")
+	weak := strings.to_string(&builder)
+	built, ok = build_program(t, weak)
+	if ok {
+		testing.expect(t, built.build.exit_code != 0, "the build fails")
+		testing.expectf(t, strings.contains(built.errors, "program.fm:15:9: error: `#run` cannot answer `windows.available(SetProcessDefaultCpuSetMasks)`: `SetProcessDefaultCpuSetMasks` needs Windows 10.0.20348 (Windows Server 2022), and only the Windows that runs the program knows whether it exports it\n"), "the error is at the call: {}", built.errors)
+		testing.expectf(t, strings.contains(built.errors, "    help: test it in the code of the program, or raise `--os-minimum` to 10.0.20348, where it is true\n"), "the help names the two ways out: {}", built.errors)
+	}
+	raised := [2]string{"--os-minimum", "10.0.20348"}
+	built, ok = build_program(t, weak, raised[:])
+	if ok do testing.expectf(t, built.build.exit_code == 0, "from its version on, #run gives true: {}", built.errors)
+}
+
+// A program whose minimum is above the running Windows stops before `main`, with the message of the intent and
+// ERROR_OLD_WIN_VERSION. On Linux the test checks the minimum in the table; the Windows job of CI runs it.
+@(test)
+test_an_older_windows_stops_the_program :: proc(t: ^testing.T) {
+	source := "#module program\n\nmain :: proc() -> int {\n\treturn 7\n}\n"
+	arguments := [2]string{"--os-minimum", "10.0.99999"}
+	built, ok := build_program(t, source, arguments[:], run = true)
+	if !ok do return
+	if !testing.expectf(t, built.build.exit_code == 0, "the build succeeds: {}", built.errors) do return
+	bytes := built.bytes
+	pe := read_u32(bytes, 0x3C)
+	entry := read_u32(bytes, pe + 24 + 16)
+	stub := file_place(bytes, entry)
+	table := file_place(bytes, entry + start.STUB_TABLE + 4 + int(i32(u32(read_u32(bytes, stub + start.STUB_TABLE)))))
+	testing.expect_value(t, read_u64(bytes, table), u64(10) << 48 | 99999)
+	testing.expect_value(t, read_u32(bytes, table + 12), 0)
+	#if target.OS == .Windows {
+		testing.expect(t, built.ran, "the program runs")
+		testing.expect_value(t, built.exit_code, int(start.REFUSED_EXIT_CODE))
+		testing.expectf(t, strings.has_prefix(built.output, "program.exe needs Windows 10.0.99999 or later, and this Windows is 10.0."), "the message names both versions: {}", built.output)
+	}
+}
