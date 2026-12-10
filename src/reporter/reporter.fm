@@ -1,0 +1,332 @@
+#module reporter
+
+// The reporters of the commands of formula: each turns the events of a command (src/events) into what a person or a
+// program reads. The terminal form draws a live region and the frames of std:term; the plain form writes the same words
+// as lines, with no escape sequence; JSON writes one object a line. src/md/features/command_line.md, "Steps 3 and 4
+// as built", and the scenes of src/md/features/recordings.md.
+
+#import "std:io"
+#import "std:os"
+#import "std:strings"
+#import "std:sync"
+#import "std:temporal"
+#import "std:term"
+#import "std:term/style"
+#import "std:term/widgets"
+#import "../events"
+
+// The form of a reporter.
+Kind :: enum u8 {
+	Plain    = 0, // lines with no escape sequence: a pipe, a file, CI
+	Terminal = 1, // a live region, colors and frames
+	Json     = 2, // one JSON object a line on the standard output
+}
+
+// A phase of the build that runs, as the live region shows it.
+@(private)
+Phase_State :: struct {
+	started:     bool,
+	ended:       bool,
+	total:       int,
+	count:       int,
+	nanoseconds: i64,
+}
+
+// The longest name of the test file that runs that the region keeps.
+@(private)
+NAME_BYTES :: 128
+
+// A reporter: its form, the capabilities of its output, and the state that the live region reads. The procedure of
+// `formula:commands.Reporter` is `report`, its data a pointer to this record; `finish` ends it after the command.
+Reporter :: struct {
+	kind:          Kind,
+	quiet:         bool,              // no line for a success
+	capabilities:  style.Capabilities, // of the output of the terminal form, or of JSON
+	theme:         widgets.Theme,
+	// A test gives a writer, which takes every line, and draws the region with `tick`.
+	writer:        io.Writer,
+	manual:        bool,
+	lock:          sync.Mutex, // the state below, which the thread of the region reads
+	region:        term.Region,
+	region_live:   bool,
+	frames:        int, // the diagnostics and the boxes written, for the empty line between two of them
+	build:         events.Build_Start,
+	phases:        [events.PHASE_COUNT]Phase_State,
+	tests:         events.Test_Start,
+	tests_done:    int,
+	test_name:     [NAME_BYTES]u8,
+	test_name_length: int,
+	line:          strings.Builder, // the text of one write
+}
+
+// Makes a reporter of kind that writes on the standard streams. capabilities are those of the standard error for the
+// terminal form, of the standard output for JSON.
+make :: proc(kind: Kind, capabilities: style.Capabilities, quiet: bool) -> Reporter {
+	return Reporter{kind = kind, capabilities = capabilities, theme = widgets.THEME, quiet = quiet, line = strings.builder_make(0, os.heap_allocator())}
+}
+
+// Makes a reporter of kind that writes every line to writer, with capabilities; the terminal form draws its region only
+// when the test calls `tick`. The JSON form is the recorder of the tests of the compiler.
+make_for_writer :: proc(kind: Kind, capabilities: style.Capabilities, writer: io.Writer) -> Reporter {
+	return Reporter{kind = kind, capabilities = capabilities, theme = widgets.THEME, writer = writer, manual = true, line = strings.builder_make(0, os.heap_allocator())}
+}
+
+// Receives one event of a command. Its type is the procedure of `formula:commands.Reporter`.
+report :: proc(data: rawptr, event: events.Event) {
+	reporter := (^Reporter)(data)
+	if reporter.kind == .Json {
+		json_report(reporter, event)
+		return
+	}
+	switch value in event {
+	case events.Build_Start:
+		build_start(reporter, value)
+	case events.Phase_Start:
+		phase_start(reporter, value)
+	case events.Phase_End:
+		phase_end(reporter, value)
+	case events.Diagnostic:
+		diagnostic_write(reporter, value)
+	case events.Internal_Error:
+		internal_error_write(reporter, value)
+	case events.Build_End:
+		build_end(reporter, value)
+	case events.Test_Start:
+		tests_start(reporter, value)
+	case events.Test_File_Start:
+		test_file_start(reporter, value)
+	case events.Test_File:
+		test_file_end(reporter, value)
+	case events.Test_End:
+		tests_end(reporter, value)
+	case events.Measure:
+		measure_write(reporter, value)
+	}
+}
+
+// Draws one frame of the live region at elapsed: a test drives the region of a reporter of `make_for_writer`.
+tick :: proc(reporter: ^Reporter, elapsed: temporal.Duration) {
+	if reporter.region_live do term.region_tick(&reporter.region, elapsed)
+}
+
+// Ends the reporter after its command: a region that a failure left goes.
+finish :: proc(reporter: ^Reporter) {
+	region_end(reporter)
+	strings.destroy(&reporter.line)
+}
+
+// ============================================================================
+// Writing
+// ============================================================================
+
+// Where a line of the plain form goes: the reports on the standard output, the failures on the standard error.
+@(private)
+Stream :: enum u8 {
+	Output = 0,
+	Error  = 1,
+}
+
+// The capabilities of the text of a form: the plain form has no color and no width.
+@(private)
+text_capabilities :: proc(reporter: ^Reporter) -> style.Capabilities {
+	return reporter.capabilities if reporter.kind == .Terminal else style.Capabilities{}
+}
+
+// Starts the text of one write; `line_writer` writes into it, `line_emit` writes it.
+@(private)
+line_begin :: proc(reporter: ^Reporter) -> style.Output {
+	strings.clear(&reporter.line)
+	return style.Output{writer = strings.builder_to_writer(&reporter.line)}
+}
+
+// Writes the text of the line builder: above the live region while it is live, else on its stream.
+@(private)
+line_emit :: proc(reporter: ^Reporter, stream: Stream) {
+	text := strings.to_string(&reporter.line)
+	if len(text) == 0 do return
+	if reporter.region_live {
+		term.region_print(&reporter.region, text)
+		return
+	}
+	if io.Stream(reporter.writer).procedure != nil {
+		_, _ = io.write_string(reporter.writer, text)
+		return
+	}
+	// The terminal form writes each line on the standard error, as its region; the plain form chooses by the line.
+	if reporter.kind == .Plain && stream == .Output {
+		_ = os.write_standard_output(text)
+	} else {
+		_ = os.write_standard_error(text)
+	}
+}
+
+// Starts the live region of the terminal form with the procedure that draws it.
+@(private)
+region_begin :: proc(reporter: ^Reporter, render: term.Region_Render) {
+	if reporter.kind != .Terminal || reporter.region_live do return
+	options := term.Region_Options{render = render, user_data = rawptr(reporter), manual = reporter.manual}
+	if io.Stream(reporter.writer).procedure != nil {
+		options.writer = reporter.writer
+		options.capabilities = reporter.capabilities
+	}
+	term.region_start(&reporter.region, options, os.heap_allocator())
+	reporter.region_live = true
+}
+
+// Clears the live region; the next line goes where it started.
+@(private)
+region_end :: proc(reporter: ^Reporter) {
+	if !reporter.region_live do return
+	term.region_stop(&reporter.region, .Clear)
+	term.region_destroy(&reporter.region)
+	reporter.region_live = false
+}
+
+// ============================================================================
+// Numbers and times as people read them
+// ============================================================================
+
+@(private)
+Number_Text :: struct {
+	bytes:  [160]u8,
+	length: int,
+}
+
+@(private)
+number_add :: proc(text: ^Number_Text, piece: string) {
+	for index in 0 ..< len(piece) {
+		if text.length >= len(text.bytes) do return
+		text.bytes[text.length] = piece[index]
+		text.length += 1
+	}
+}
+
+@(private)
+number_add_unsigned :: proc(text: ^Number_Text, value: i64, minimum_digits: int = 1) {
+	digits: [20]u8
+	count := 0
+	rest := max(value, 0)
+	for rest > 0 || count < minimum_digits {
+		digits[count] = u8('0' + rest % 10)
+		rest /= 10
+		count += 1
+	}
+	for index := count - 1; index >= 0; index -= 1 do number_add(text, transmute(string)digits[index:index + 1])
+}
+
+@(private)
+number_string :: proc(text: ^Number_Text) -> string {
+	return transmute(string)text.bytes[:text.length]
+}
+
+// A count with a comma between groups of three digits: "2,671".
+@(private)
+count_text :: proc(text: ^Number_Text, value: int) {
+	buffer: [32]u8
+	number_add(text, widgets.format_count(buffer[:], i64(value)))
+}
+
+// A value with decimals digits after its point, rounded: 0.32 for 320 thousandths at 2 decimals.
+@(private)
+decimal_text :: proc(text: ^Number_Text, value: i64, unit: i64, decimals: int) {
+	scale := i64(1)
+	for _ in 0 ..< decimals do scale *= 10
+	scaled := (value * scale + unit / 2) / unit
+	number_add_unsigned(text, scaled / scale)
+	if decimals > 0 {
+		number_add(text, ".")
+		number_add_unsigned(text, scaled % scale, decimals)
+	}
+}
+
+// A time of a phase: "58 ms" below a second, then "1.23 s".
+@(private)
+milliseconds_text :: proc(text: ^Number_Text, nanoseconds: i64) {
+	if nanoseconds < 999_500_000 {
+		decimal_text(text, nanoseconds, 1_000_000, 0)
+		number_add(text, " ms")
+	} else {
+		seconds_text(text, nanoseconds)
+	}
+}
+
+// A time in tenths of a millisecond: "52.9 ms".
+@(private)
+tenths_text :: proc(text: ^Number_Text, nanoseconds: i64) {
+	decimal_text(text, nanoseconds, 1_000_000, 1)
+	number_add(text, " ms")
+}
+
+// A time of a command or of a file: "0.32 s" below a second, "3.1 s" below a minute, then "1:05".
+@(private)
+seconds_text :: proc(text: ^Number_Text, nanoseconds: i64) {
+	if nanoseconds < 995_000_000 {
+		decimal_text(text, nanoseconds, 1_000_000_000, 2)
+		number_add(text, " s")
+	} else if nanoseconds < 59_950_000_000 {
+		decimal_text(text, nanoseconds, 1_000_000_000, 1)
+		number_add(text, " s")
+	} else {
+		clock_text(text, nanoseconds)
+	}
+}
+
+// A time on a clock: "0:27", "12:05".
+@(private)
+clock_text :: proc(text: ^Number_Text, nanoseconds: i64) {
+	seconds := max(nanoseconds, 0) / 1_000_000_000
+	number_add_unsigned(text, seconds / 60)
+	number_add(text, ":")
+	number_add_unsigned(text, seconds % 60, 2)
+}
+
+// A rate of lines: "498 k lines/s", or "8,200 lines/s" below ten thousand.
+@(private)
+rate_text :: proc(text: ^Number_Text, lines: int, nanoseconds: i64) {
+	per_second := i64(lines) * 1_000_000_000 / max(nanoseconds, 1)
+	if per_second < 10_000 {
+		count_text(text, int(per_second))
+		number_add(text, " lines/s")
+	} else {
+		count_text(text, int((per_second + 500) / 1000))
+		number_add(text, " k lines/s")
+	}
+}
+
+// A count and its noun, in the singular for one: "1 thread", "16 threads".
+@(private)
+counted_text :: proc(text: ^Number_Text, value: int, noun: string) {
+	count_text(text, value)
+	number_add(text, " ")
+	number_add(text, noun)
+	if value != 1 do number_add(text, "s")
+}
+
+// ============================================================================
+// Styles of the scenes that the theme composes
+// ============================================================================
+
+// A path: its color, underlined.
+@(private)
+path_style :: proc(reporter: ^Reporter) -> style.Style {
+	return style.Style{foreground = reporter.theme.path.foreground, attributes = {.Underline}}
+}
+
+// The filled part of a bar that ended: the color of success, with no attribute.
+@(private)
+done_style :: proc(reporter: ^Reporter) -> style.Style {
+	return style.Style{foreground = reporter.theme.success.foreground}
+}
+
+// A word in bold in the color of role.
+@(private)
+bold_of :: proc(role: style.Style) -> style.Style {
+	return style.Style{foreground = role.foreground, background = role.background, attributes = {.Bold}}
+}
+
+// Writes text padded with spaces to width columns.
+@(private)
+output_padded :: proc(output: ^style.Output, text: string, width: int) {
+	style.output_write(output, text)
+	style.output_spaces(output, width - style.display_width(text))
+}

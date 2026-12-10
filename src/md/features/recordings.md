@@ -49,6 +49,10 @@ The casts disagree with a decided design or with their own layout in these place
 | Scene 2 | Only the flags of the scene | `build` also has `--cache`, `--pins` and `--impure` | Proposed: the help lists them (in Output and Modules: three more lines, which fit in 32 rows); `--test`, `--schedule-seed` and `--worker-code-bytes` serve the tests of the compiler and are hidden |
 | Scene 3 | `linux-amd46 is no target`, `the targets are …` | The noun of a flag reads badly for most flags (`exe2 is no emit`) | Proposed: `linux-amd46 is no value of --target` and `note: the values of --target are …`, the same parts in the same order |
 | Scenes 1 and 2 | Titles in pink, values in yellow | No role of the theme has pink; the scene asks values in the number style | Proposed: titles strong, values in the role `number`, flags in the new role `flag`, as the text of the scenes says |
+| Scene 4 | The counts of `load` and `check` move while they run (`46/412`) | The checker and the code generator have no counter that the workers raise | Proposed: in step 4 a bar moves when its phase ends; `load` and `check` show `0` until then, `generate` `0/<total>` ([command_line.md](command_line.md), "Steps 3 and 4 as built"); the counters inside a phase come later |
+| Scene 5 | `help: did you mean addresses?  (declared at line 41)`, the label `not declared in this scope`, and the warning | The checker gives no suggestion, no label text and no warning | Proposed: the frame shows them when the checker gives them; until then it has no `help:` line and its marker no text (the warnings are step 6) |
+| Scene 6 | `debug + release` in the header, `release` after `FAIL` | `formula test` runs one mode, `-O` or not | Proposed: the header and the badge name the mode of the run |
+| Scene 10 | A box of 67 columns | The box of `std:term` takes the width of its widest line | Proposed: the box of `std:term`; no construct that the lowering refuses is known today, so the test of the screen model checks the scene and no recording does |
 
 ## The scenes of the command line
 
