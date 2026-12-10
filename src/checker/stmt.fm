@@ -7,19 +7,44 @@
 #import "std:lang/lexer"
 #import "std:lang/parser"
 
-// Returns true if `stmt` contains branches (`if` / `switch`) disallowed inside `for #simd`.
-stmt_contains_simd_forbidden :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
+// The next statement of each open block of a walk over a nest of blocks (`stmt_contains_simd_forbidden`,
+// `stmt_can_fallthrough`).
+STATEMENT_BLOCKS_INLINE :: 16
+
+// Returns true if `stmt` contains branches (`if` / `switch`) disallowed inside `for #simd`. A block in a block opens an
+// entry on an explicit stack, so the depth of a nest of blocks is bounded by memory (src/md/infrastructure/
+// compiler_architecture.md, "The job system").
+stmt_contains_simd_forbidden :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool #no_bounds_check {
+	if node == parser.NO_NODE || p.files[file_index].ast.nodes[node].kind != .Stmt_Block do return stmt_contains_simd_forbidden_node(p, file_index, node)
+	nodes := p.files[file_index].ast.nodes
+	inline_next: [STATEMENT_BLOCKS_INLINE]u32 = ---
+	stack := Walk_Stack(u32){entries = inline_next[:]}
+	walk_push(&stack, nodes[node].a)
+	found := false
+	for stack.count > 0 && !found {
+		cur := stack.entries[stack.count - 1]
+		if cur == parser.NO_NODE {
+			stack.count -= 1
+			continue
+		}
+		stack.entries[stack.count - 1] = nodes[cur].next
+		if nodes[cur].kind == .Stmt_Block {
+			walk_push(&stack, nodes[cur].a)
+		} else {
+			found = stmt_contains_simd_forbidden_node(p, file_index, cur)
+		}
+	}
+	walk_stack_release(&stack)
+	return found
+}
+
+// `stmt_contains_simd_forbidden` of a statement other than a block.
+stmt_contains_simd_forbidden_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
 	if node == parser.NO_NODE do return false
 	f := &p.files[file_index]
 	n := f.ast.nodes[node]
 	if n.kind == .Stmt_If || n.kind == .Stmt_Switch do return true
-	if n.kind == .Stmt_Block {
-		cur := n.a
-		for cur != parser.NO_NODE {
-			if stmt_contains_simd_forbidden(p, file_index, cur) do return true
-			cur = f.ast.nodes[cur].next
-		}
-	} else if n.kind == .Stmt_For {
+	if n.kind == .Stmt_For {
 		return stmt_contains_simd_forbidden(p, file_index, n.d)
 	} else if n.kind == .Stmt_For_Range || n.kind == .Stmt_For_In || n.kind == .Stmt_For_Zip {
 		return stmt_contains_simd_forbidden(p, file_index, n.c)
@@ -31,8 +56,35 @@ stmt_contains_simd_forbidden :: proc(p: ^Program, file_index: File_Id, node: u32
 	return false
 }
 
-// Returns true if execution can reach the end of `node` without returning or trapping.
-stmt_can_fallthrough :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
+// Returns true if execution can reach the end of `node` without returning or trapping. A block in a block opens an
+// entry on an explicit stack, so the depth of a nest of blocks is bounded by memory (src/md/infrastructure/
+// compiler_architecture.md, "The job system"). A block falls through when each of its statements does, read in order.
+stmt_can_fallthrough :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool #no_bounds_check {
+	if node == parser.NO_NODE || p.files[file_index].ast.nodes[node].kind != .Stmt_Block do return stmt_can_fallthrough_node(p, file_index, node)
+	nodes := p.files[file_index].ast.nodes
+	inline_next: [STATEMENT_BLOCKS_INLINE]u32 = ---
+	stack := Walk_Stack(u32){entries = inline_next[:]}
+	walk_push(&stack, nodes[node].a)
+	falls := true
+	for stack.count > 0 && falls {
+		cur := stack.entries[stack.count - 1]
+		if cur == parser.NO_NODE {
+			stack.count -= 1
+			continue
+		}
+		stack.entries[stack.count - 1] = nodes[cur].next
+		if nodes[cur].kind == .Stmt_Block {
+			walk_push(&stack, nodes[cur].a)
+		} else {
+			falls = stmt_can_fallthrough_node(p, file_index, cur)
+		}
+	}
+	walk_stack_release(&stack)
+	return falls
+}
+
+// `stmt_can_fallthrough` of a statement other than a block.
+stmt_can_fallthrough_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
 	if node == parser.NO_NODE do return true
 	f := &p.files[file_index]
 	n := f.ast.nodes[node]
@@ -53,14 +105,6 @@ stmt_can_fallthrough :: proc(p: ^Program, file_index: File_Id, node: u32) -> boo
 					if p.types[ut].kind == .Proc && p.types[ut].is_noreturn do return false
 				}
 			}
-		}
-		return true
-	}
-	if n.kind == .Stmt_Block {
-		cur := n.a
-		for cur != parser.NO_NODE {
-			if !stmt_can_fallthrough(p, file_index, cur) do return false
-			cur = f.ast.nodes[cur].next
 		}
 		return true
 	}
@@ -160,8 +204,8 @@ Local_Const :: struct {
 
 EXPAND_MAX_DEPTH         :: u32(64)
 BODY_INLINE_BINDINGS     :: 512
-BODY_MAX_LEX_SCOPES      :: 512
-BODY_MAX_SCOPE_DEPTH     :: 128
+BODY_INLINE_LEX_SCOPES   :: 512
+BODY_INLINE_SCOPE_IDS    :: 128
 BODY_MAX_LOCAL_CONSTS    :: 128
 BODY_MAX_LOCAL_TYPES     :: 32
 BODY_MAX_SCOPE_CTX       :: 64
@@ -278,10 +322,17 @@ Body_Checker :: struct {
 	spilled_bindings:     [^]Scope_Binding,
 	binding_capacity:     u32,
 	scope_count:          u32,
-	lex_scopes:           [BODY_MAX_LEX_SCOPES]Lexical_Scope,
+	// The lexical scopes, and the stack of the scopes that enclose the current one. The first ones live in the record;
+	// past them, all move to the arena of the program (`body_lex_scope_add`, `body_scope_id_push`), so a nest of blocks
+	// has no limit. Read them through `body_lex_scopes` and `body_scope_ids`.
+	lex_scopes:           [BODY_INLINE_LEX_SCOPES]Lexical_Scope,
+	spilled_lex_scopes:   [^]Lexical_Scope,
+	lex_scope_capacity:   u32,
 	lex_scope_count:      u32,
 	current_scope:        Scope_Id,
-	scope_id_stack:       [BODY_MAX_SCOPE_DEPTH]Scope_Id,
+	scope_id_stack:       [BODY_INLINE_SCOPE_IDS]Scope_Id,
+	spilled_scope_ids:    [^]Scope_Id,
+	scope_id_capacity:    u32,
 	scope_id_stack_count: u32,
 	local_consts:         [BODY_MAX_LOCAL_CONSTS]Local_Const,
 	local_const_count:    u32,
@@ -319,6 +370,28 @@ Body_Checker :: struct {
 	// intrinsic under one needs no other proof (`check_x86_scope`). Statements that `#insert` writes are checked here
 	// too, so they keep the `#if` around the insert.
 	amd64_scope_depth:    u32,
+	// The operators of chains that wait for their left operand (`check_expr`): one list for the body, in the arena of
+	// the program, which each chain uses above the levels of the chains that hold it.
+	check_levels:         [^]Check_Level,
+	check_level_count:    u32,
+	check_level_capacity: u32,
+	// The compound literals of those chains, with the element of each one in check.
+	compound_states:         [^]Compound_State,
+	compound_state_count:    u32,
+	compound_state_capacity: u32,
+	// The left spine that the last walk of `expr_is_untyped_const_int` proved: the nodes below `untyped_chain_last`,
+	// `untyped_chain_remaining` of them, have the answer `untyped_chain_value`.
+	untyped_chain_last:      u32,
+	untyped_chain_remaining: u32,
+	untyped_chain_value:     bool,
+	untyped_chain_file:      File_Id,
+	// The binary operator whose check last learned whether it is an untyped integer constant, and the answer.
+	untyped_answer_node:     u32,
+	untyped_answer:          Untyped_Answer,
+	// The operands of operators and literals that `check_expr` checks by recursion now, and the blocks in blocks that
+	// `check_stmt` checks by recursion now (`CHECK_RECURSION_DEPTH`).
+	chain_depth:             u32,
+	block_depth:             u32,
 }
 
 body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File_Id, module_index: Module_Id, proc_symbol: u32 = 0, proc_type: Type_Id = TYPE_INVALID) {
@@ -331,8 +404,12 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.spilled_bindings = nil
 	bc.binding_capacity = 0
 	bc.lex_scope_count = 0
+	bc.spilled_lex_scopes = nil
+	bc.lex_scope_capacity = 0
 	bc.current_scope = NO_SCOPE
 	bc.scope_id_stack_count = 0
+	bc.spilled_scope_ids = nil
+	bc.scope_id_capacity = 0
 	bc.local_const_count = 0
 	bc.local_type_count = 0
 	bc.ct_for_count = 0
@@ -344,6 +421,16 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.scope_ctx_count = 0
 	bc.scope_ctx_spilled = nil
 	bc.scope_ctx_capacity = 0
+	bc.check_levels = nil
+	bc.check_level_count = 0
+	bc.check_level_capacity = 0
+	bc.compound_states = nil
+	bc.compound_state_count = 0
+	bc.compound_state_capacity = 0
+	bc.untyped_chain_remaining = 0
+	bc.untyped_answer_node = 0
+	bc.chain_depth = 0
+	bc.block_depth = 0
 	bc.using_count = 0
 	bc.hit_polymorphic_call = false
 	bc.saw_context_read = false
@@ -423,8 +510,9 @@ body_lookup_ct_for :: proc(bc: ^Body_Checker, name: string) -> (idx: u32, found:
 
 body_ensure_root_scope :: proc(bc: ^Body_Checker) {
 	if bc.lex_scope_count == 0 {
-		bc.lex_scopes[0] = Lexical_Scope{}
-		bc.lex_scopes[1] = Lexical_Scope{
+		scopes := body_lex_scopes(bc)
+		scopes[0] = Lexical_Scope{}
+		scopes[1] = Lexical_Scope{
 			parent       = NO_SCOPE,
 			file_index   = bc.file_index,
 			module_index = bc.module_index,
@@ -434,45 +522,88 @@ body_ensure_root_scope :: proc(bc: ^Body_Checker) {
 	}
 }
 
+body_lex_scopes :: proc(bc: ^Body_Checker) -> [^]Lexical_Scope #no_bounds_check {
+	if bc.spilled_lex_scopes != nil do return bc.spilled_lex_scopes
+	return ([^]Lexical_Scope)(&bc.lex_scopes[0])
+}
+
+body_scope_ids :: proc(bc: ^Body_Checker) -> [^]Scope_Id #no_bounds_check {
+	if bc.spilled_scope_ids != nil do return bc.spilled_scope_ids
+	return ([^]Scope_Id)(&bc.scope_id_stack[0])
+}
+
+// Adds a lexical scope. Past the scopes of the record, all move to the arena of the program.
+body_lex_scope_add :: proc(bc: ^Body_Checker, scope: Lexical_Scope) -> (id: Scope_Id, ok: bool) #no_bounds_check {
+	if bc.spilled_lex_scopes == nil && bc.lex_scope_count < BODY_INLINE_LEX_SCOPES {
+		bc.lex_scopes[bc.lex_scope_count] = scope
+		bc.lex_scope_count += 1
+		return Scope_Id(bc.lex_scope_count - 1), true
+	}
+	if bc.spilled_lex_scopes == nil || bc.lex_scope_count == bc.lex_scope_capacity {
+		capacity := bc.lex_scope_capacity * 2 if bc.spilled_lex_scopes != nil else u32(BODY_INLINE_LEX_SCOPES * 2)
+		raw, allocated := memory.arena_allocate_bytes_uninitialized(bc.program.arena, int(capacity) * size_of(Lexical_Scope), align_of(Lexical_Scope))
+		if !allocated {
+			program_error(bc.program, bc.file_index, 0, "the arena of the checker is exhausted")
+			return NO_SCOPE, false
+		}
+		grown := ([^]Lexical_Scope)(raw_data(raw))
+		old := body_lex_scopes(bc)
+		for index in u32(0) ..< bc.lex_scope_count do grown[index] = old[index]
+		bc.spilled_lex_scopes = grown
+		bc.lex_scope_capacity = capacity
+	}
+	bc.spilled_lex_scopes[bc.lex_scope_count] = scope
+	bc.lex_scope_count += 1
+	return Scope_Id(bc.lex_scope_count - 1), true
+}
+
+// Saves the scope that a new scope encloses. Past the entries of the record, all move to the arena of the program.
+body_scope_id_push :: proc(bc: ^Body_Checker, scope: Scope_Id) #no_bounds_check {
+	if bc.spilled_scope_ids == nil && bc.scope_id_stack_count < BODY_INLINE_SCOPE_IDS {
+		bc.scope_id_stack[bc.scope_id_stack_count] = scope
+		bc.scope_id_stack_count += 1
+		return
+	}
+	if bc.spilled_scope_ids == nil || bc.scope_id_stack_count == bc.scope_id_capacity {
+		capacity := bc.scope_id_capacity * 2 if bc.spilled_scope_ids != nil else u32(BODY_INLINE_SCOPE_IDS * 2)
+		raw, allocated := memory.arena_allocate_bytes_uninitialized(bc.program.arena, int(capacity) * size_of(Scope_Id), align_of(Scope_Id))
+		if !allocated {
+			program_error(bc.program, bc.file_index, 0, "the arena of the checker is exhausted")
+			return
+		}
+		grown := ([^]Scope_Id)(raw_data(raw))
+		old := body_scope_ids(bc)
+		for index in u32(0) ..< bc.scope_id_stack_count do grown[index] = old[index]
+		bc.spilled_scope_ids = grown
+		bc.scope_id_capacity = capacity
+	}
+	bc.spilled_scope_ids[bc.scope_id_stack_count] = scope
+	bc.scope_id_stack_count += 1
+}
+
 body_push_scope :: proc(bc: ^Body_Checker) {
 	body_ensure_root_scope(bc)
 	prev_scope := bc.current_scope
-	if int(bc.scope_id_stack_count) < len(bc.scope_id_stack) {
-		bc.scope_id_stack[bc.scope_id_stack_count] = prev_scope
-		bc.scope_id_stack_count += 1
-	}
+	body_scope_id_push(bc, prev_scope)
 	bc.scope_depth += 1
 	// Share the root scope between procedure parameters (depth 0) and top-level body statements (depth 1).
 	// Nested blocks, ifs, loops, switches, and blocks inside #expand (depth >= 2) create child scopes.
-	if bc.scope_depth >= 2 && int(bc.lex_scope_count) < len(bc.lex_scopes) {
-		sid := Scope_Id(bc.lex_scope_count)
-		bc.lex_scope_count += 1
-		bc.lex_scopes[sid] = Lexical_Scope{
-			parent       = prev_scope,
-			file_index   = bc.file_index,
-			module_index = bc.module_index,
+	if bc.scope_depth >= 2 {
+		if sid, added := body_lex_scope_add(bc, Lexical_Scope{parent = prev_scope, file_index = bc.file_index, module_index = bc.module_index}); added {
+			bc.current_scope = sid
 		}
-		bc.current_scope = sid
 	}
 }
 
 body_push_macro_scope :: proc(bc: ^Body_Checker, macro_file: File_Id, macro_module: Module_Id) -> Scope_Id {
 	body_ensure_root_scope(bc)
 	prev_scope := bc.current_scope
-	if int(bc.scope_id_stack_count) < len(bc.scope_id_stack) {
-		bc.scope_id_stack[bc.scope_id_stack_count] = prev_scope
-		bc.scope_id_stack_count += 1
-	}
+	body_scope_id_push(bc, prev_scope)
 	bc.scope_depth += 1
 	sid := prev_scope
-	if int(bc.lex_scope_count) < len(bc.lex_scopes) {
-		sid = Scope_Id(bc.lex_scope_count)
-		bc.lex_scope_count += 1
-		bc.lex_scopes[sid] = Lexical_Scope{
-			parent       = NO_SCOPE, // Hygienic: parent is NO_SCOPE (macro's module root), never caller_scope.
-			file_index   = macro_file,
-			module_index = macro_module,
-		}
+	// Hygienic: parent is NO_SCOPE (macro's module root), never caller_scope.
+	if added_id, added := body_lex_scope_add(bc, Lexical_Scope{parent = NO_SCOPE, file_index = macro_file, module_index = macro_module}); added {
+		sid = added_id
 		bc.current_scope = sid
 	}
 	return sid
@@ -642,6 +773,7 @@ body_lookup_local_in_scope :: proc(bc: ^Body_Checker, start_scope: Scope_Id, nam
 		}
 		return -1, false
 	}
+	scopes := body_lex_scopes(bc)
 	s := start_scope
 	for s != NO_SCOPE {
 		for i := int(bc.scope_count) - 1; i >= 0; i -= 1 {
@@ -650,7 +782,7 @@ body_lookup_local_in_scope :: proc(bc: ^Body_Checker, start_scope: Scope_Id, nam
 			}
 		}
 		if local_only do break
-		s = bc.lex_scopes[s].parent
+		s = scopes[s].parent
 	}
 	return -1, false
 }
@@ -675,6 +807,7 @@ body_lookup_local_const_in_scope :: proc(bc: ^Body_Checker, start_scope: Scope_I
 		}
 		return -1, false
 	}
+	scopes := body_lex_scopes(bc)
 	s := start_scope
 	for s != NO_SCOPE {
 		for i := int(bc.local_const_count) - 1; i >= 0; i -= 1 {
@@ -685,7 +818,7 @@ body_lookup_local_const_in_scope :: proc(bc: ^Body_Checker, start_scope: Scope_I
 			}
 		}
 		if local_only do break
-		s = bc.lex_scopes[s].parent
+		s = scopes[s].parent
 	}
 	return -1, false
 }
@@ -697,10 +830,11 @@ body_lookup_local_const :: proc(bc: ^Body_Checker, name: string) -> (idx: int, f
 
 body_scope_is_ancestor :: proc(bc: ^Body_Checker, candidate_scope: Scope_Id, from_scope: Scope_Id) -> bool {
 	if candidate_scope == NO_SCOPE do return true
+	scopes := body_lex_scopes(bc)
 	s := from_scope
 	for s != NO_SCOPE {
 		if s == candidate_scope do return true
-		s = bc.lex_scopes[s].parent
+		s = scopes[s].parent
 	}
 	return false
 }
@@ -728,7 +862,7 @@ body_pop_scope :: proc(bc: ^Body_Checker) {
 	if bc.scope_depth > 0 do bc.scope_depth -= 1
 	if bc.scope_id_stack_count > 0 {
 		bc.scope_id_stack_count -= 1
-		prev_scope := bc.scope_id_stack[bc.scope_id_stack_count]
+		prev_scope := body_scope_ids(bc)[bc.scope_id_stack_count]
 		if bc.current_scope != prev_scope && u32(bc.current_scope) + 1 == bc.lex_scope_count {
 			bc.lex_scope_count -= 1
 		}
@@ -814,10 +948,74 @@ expr_holds_local_closure :: proc(p: ^Program, file_index: File_Id, node: u32) ->
 	return false
 }
 
+// A block that `check_stmt` checks, and the statement of it in check.
+Check_Block :: struct {
+	block:      u32,
+	next:       u32,
+	statement:  u32,
+	saved_body: ^Body_Checker,
+}
+
+CHECK_BLOCKS_INLINE :: 8
+
+// Checks a nest of blocks. A block in a block (`{ { ... } }`) opens a frame on an explicit stack instead of a call, so
+// the depth of a nest of blocks is bounded by memory (src/md/infrastructure/compiler_architecture.md, "The job
+// system"). A statement with a block of its own (`if`, `for`, ...) checks it through `check_stmt`.
+check_block_chain :: proc(bc: ^Body_Checker, node: u32) {
+	inline_blocks: [CHECK_BLOCKS_INLINE]Check_Block = ---
+	stack := Walk_Stack(Check_Block){entries = inline_blocks[:]}
+	if block, opened := check_block_open(bc, node); opened do walk_push(&stack, block)
+	for stack.count > 0 {
+		top := &stack.entries[stack.count - 1]
+		if top.next != parser.NO_NODE && !bc.hit_polymorphic_call {
+			child := top.next
+			top.statement = child
+			if bc.program.files[bc.file_index].ast.nodes[child].kind == .Stmt_Block {
+				if block, opened := check_block_open(bc, child); opened {
+					walk_push(&stack, block)
+					continue
+				}
+			} else {
+				check_stmt(bc, child)
+			}
+			// The next statement is read after the check of this one, as the recursive form of this walk read it.
+			stack.entries[stack.count - 1].next = bc.program.files[bc.file_index].ast.nodes[child].next
+			continue
+		}
+		body_pop_scope(bc)
+		bc.program.active_bc = top.saved_body
+		stack.count -= 1
+		if stack.count > 0 {
+			parent := &stack.entries[stack.count - 1]
+			parent.next = bc.program.files[bc.file_index].ast.nodes[parent.statement].next
+		}
+	}
+	walk_stack_release(&stack)
+}
+
+// The start of a block: the tests of `check_stmt` before its statements, then its scope.
+check_block_open :: proc(bc: ^Body_Checker, node: u32) -> (block: Check_Block, opened: bool) {
+	if #unlikely(bc.hit_polymorphic_call) do return Check_Block{}, false
+	p := bc.program
+	if #unlikely(p.parallel_abort) do return Check_Block{}, false
+	bc.untyped_chain_remaining = 0
+	saved_active_bc := p.active_bc
+	p.active_bc = bc
+	n := p.files[bc.file_index].ast.nodes[node]
+	if (n.flags & parser.NODE_FLAG_SECURE) != 0 {
+		program_error(p, bc.file_index, n.token, "#secure requires a single assignment statement")
+		p.active_bc = saved_active_bc
+		return Check_Block{}, false
+	}
+	body_push_scope(bc)
+	return Check_Block{block = node, next = n.a, saved_body = saved_active_bc}, true
+}
 check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 	if #unlikely(node == parser.NO_NODE || bc.hit_polymorphic_call) do return
 	p := bc.program
 	if #unlikely(p.parallel_abort) do return
+	// A statement can bring a name in scope, which changes the answer of `expr_is_untyped_const_int`.
+	bc.untyped_chain_remaining = 0
 	saved_active_bc := p.active_bc
 	p.active_bc = bc
 	defer p.active_bc = saved_active_bc
@@ -832,13 +1030,19 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 	}
 
 	if n.kind == .Stmt_Block {
-		body_push_scope(bc)
-		cur := n.a
-		for cur != parser.NO_NODE && !bc.hit_polymorphic_call {
-			check_stmt(bc, cur)
-			cur = f.ast.nodes[cur].next
+		if bc.block_depth >= CHECK_RECURSION_DEPTH {
+			check_block_chain(bc, node)
+		} else {
+			body_push_scope(bc)
+			bc.block_depth += 1
+			cur := n.a
+			for cur != parser.NO_NODE && !bc.hit_polymorphic_call {
+				check_stmt(bc, cur)
+				cur = f.ast.nodes[cur].next
+			}
+			bc.block_depth -= 1
+			body_pop_scope(bc)
 		}
-		body_pop_scope(bc)
 	} else if n.kind == .Decl_Struct || n.kind == .Decl_Enum || n.kind == .Decl_Union || n.kind == .Decl_Bit_Field || n.kind == .Decl_Distinct {
 		if p.parallel_mode {
 			p.parallel_abort = true
