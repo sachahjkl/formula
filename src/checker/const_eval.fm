@@ -2626,10 +2626,12 @@ is_untyped_const_numeric_expr :: proc(p: ^Program, file_index: File_Id, node: u3
 	return false
 }
 
-// Validates that every imported module selector inside a module-level constant expression resolves to an existing symbol.
+// Checks the names of the value of a module-level constant, out of its `#run` and `#code` parts: each imported module
+// selector must name a symbol, and each procedure literal that is not a closure becomes a procedure
+// (`procedure_literal_lift`), as in a body, so the writer of the constant, which reads the syntax tree, points to it.
 // The nodes to visit go on an explicit stack, in the order of a walk by recursion, so an expression of any depth needs
 // no native frame for each level (src/md/infrastructure/compiler_architecture.md, "The job system").
-check_const_module_selectors :: proc(p: ^Program, fi: File_Id, node: u32) #no_bounds_check {
+check_const_initializer :: proc(p: ^Program, fi: File_Id, node: u32) #no_bounds_check {
 	inline_nodes: [CONST_INT_LEVELS_INLINE]u32 = ---
 	stack := walk_stack_make(inline_nodes[:])
 	walk_push(&stack, node)
@@ -2639,7 +2641,15 @@ check_const_module_selectors :: proc(p: ^Program, fi: File_Id, node: u32) #no_bo
 		current := stack.items[stack.count]
 		if current == parser.NO_NODE do continue
 		n := &f.ast.nodes[current]
-		if n.kind == .Expr_Run || n.kind == .Expr_Code || n.kind == .Expr_Proc_Lit do continue
+		if n.kind == .Expr_Run || n.kind == .Expr_Code do continue
+		if n.kind == .Expr_Proc_Lit {
+			if (n.flags & parser.NODE_FLAG_CLOSURE) == 0 && f.node_symbols[current] == 0 {
+				if abi_id, abi_ok := resolve_proc_abi(p, fi, n.flags, n.abi_expr, n.token); abi_ok {
+					_ = procedure_literal_lift(p, fi, f.module_index, current, abi_id, nil)
+				}
+			}
+			continue
+		}
 		if n.kind == .Expr_Selector && n.a != parser.NO_NODE {
 			base_ast := &f.ast.nodes[n.a]
 			if base_ast.kind == .Expr_Ident {
@@ -3179,7 +3189,14 @@ eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
 		}
 		sym.const_value = cv.int_val
 		if sym.type_id == TYPE_INVALID do sym.type_id = TYPE_UNTYPED_INT
-		return cv.int_val, true
+		// A procedure of `#run` is its symbol (`constant_procedure`).
+		if p.types[type_unwrap_distinct(p, sym.type_id)].kind == .Proc {
+			if procedure := value_procedure(p, cv); procedure != 0 {
+				sym.const_value = i64(procedure)
+				sym.const_is_procedure = true
+			}
+		}
+		return sym.const_value, true
 	}
 
 	// Check for constant alias to a builtin or intrinsic (`lowest :: min`, `twice_of :: intrinsics.simd_add`).
@@ -3250,6 +3267,37 @@ eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
 		return 0, false
 	}
 
+	// A constant of a procedure type holds a procedure: a name of one, or a literal, which is one
+	// (`check_const_initializer`). Its value is the symbol, as a value of `#run` is (`constant_procedure`).
+	if explicit_type != TYPE_INVALID && p.types[type_unwrap_distinct(p, explicit_type)].kind == .Proc {
+		sym.const_busy = false
+		procedure := constant_value_procedure(p, fi, val_node)
+		sym = &p.symbols[resolved_id]
+		sym.const_evaluated = true
+		if procedure != 0 && p.symbols[procedure].is_polymorphic {
+			procedure_constant_error(p, resolved_id, val_node, .Polymorphic, procedure)
+			sym.type_id = TYPE_INVALID
+			return 0, false
+		}
+		if procedure == 0 && vn.kind != .Expr_Nil {
+			procedure_constant_error(p, resolved_id, val_node, .Not_A_Procedure, 0)
+			sym.type_id = TYPE_INVALID
+			return 0, false
+		}
+		if procedure != 0 {
+			procedure_type := p.symbols[procedure].type_id
+			if procedure_type != TYPE_INVALID && !types_assignable(p, explicit_type, procedure_type) {
+				procedure_constant_error(p, resolved_id, val_node, .Other_Type, procedure)
+				sym.type_id = TYPE_INVALID
+				return 0, false
+			}
+		}
+		sym.const_value = i64(procedure)
+		sym.const_is_procedure = procedure != 0
+		sym.type_id = explicit_type
+		return sym.const_value, true
+	}
+
 	if explicit_type != TYPE_INVALID && type_is_float(p, explicit_type) {
 		fval, fok := eval_const_float(p, fi, val_node)
 		if fok {
@@ -3307,6 +3355,161 @@ eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
 		sym.type_id = TYPE_UNTYPED_INT
 	}
 	return val, true
+}
+
+// A value that a constant of a procedure type does not take.
+Procedure_Constant_Fault :: enum u8 {
+	Not_A_Procedure,
+	Other_Type,
+	Polymorphic,
+}
+
+// Reports the value `value_node` of the constant `constant` of a procedure type, which it does not take. Each head names
+// its subject, so it reads alone (src/md/features/diagnostics.md, "The form"): the constant, its type and the value; the
+// procedure and its type, with the type of the constant as `expected:`; the polymorphic procedure, with what to do as
+// `help:`.
+procedure_constant_error :: proc(p: ^Program, constant: u32, value_node: u32, fault: Procedure_Constant_Fault, procedure: u32) {
+	c := p.symbols[constant]
+	f := &p.files[c.file_index]
+	token := f.ast.nodes[value_node].token
+	declared_type := resolve_type_node(p, c.file_index, f.ast.nodes[c.decl_node].a)
+	message := strings.builder_make(0, context.temp_allocator)
+	defer strings.destroy(&message)
+	switch fault {
+	case .Not_A_Procedure:
+		start, end := operation_span(p, c.file_index, value_node)
+		_, _ = strings.builder_write_string(&message, "the constant `")
+		_, _ = strings.builder_write_string(&message, c.name)
+		_, _ = strings.builder_write_string(&message, "` of the type ")
+		procedure_type_marked(p, &message, declared_type)
+		_, _ = strings.builder_write_string(&message, " takes a procedure or `nil`, not `")
+		_, _ = strings.builder_write_string(&message, f.ast.source[start:end])
+		_ = strings.builder_write_byte(&message, '`')
+		program_error(p, c.file_index, token, strings.to_string(&message))
+	case .Other_Type:
+		procedure_constant_subject(p, &message, c, value_node, procedure)
+		_, _ = strings.builder_write_string(&message, " has the type ")
+		procedure_type_marked(p, &message, p.symbols[procedure].type_id)
+		program_error(p, c.file_index, token, strings.to_string(&message))
+		if program_notes_wanted(p) {
+			expected := strings.builder_make(0, context.temp_allocator)
+			procedure_type_marked(p, &expected, declared_type)
+			program_note(p, .Expected, strings.to_string(&expected))
+			strings.destroy(&expected)
+		}
+	case .Polymorphic:
+		procedure_constant_subject(p, &message, c, value_node, procedure)
+		_, _ = strings.builder_write_string(&message, " is polymorphic and has no value")
+		program_error(p, c.file_index, token, strings.to_string(&message))
+		if program_notes_wanted(p) {
+			help := strings.builder_make(0, context.temp_allocator)
+			_, _ = strings.builder_write_string(&help, "give `")
+			_, _ = strings.builder_write_string(&help, c.name)
+			_, _ = strings.builder_write_string(&help, "` a procedure that is not polymorphic")
+			program_note(p, .Help, strings.to_string(&help))
+			strings.destroy(&help)
+		}
+	}
+}
+
+// Writes a procedure type between backticks with its parameters and its results, `proc "c" (int, f64) -> (int, bool)`:
+// the name of a type writes each procedure as `proc(...)` (`append_program_type_name`), which says nothing when two
+// procedure types differ. The types of the parameters and results are names.
+@(private = "file")
+procedure_type_marked :: proc(p: ^Program, message: ^strings.Builder, type_id: Type_Id) {
+	t := p.types[type_unwrap_distinct(p, type_id)]
+	if t.kind != .Proc {
+		type_name_marked(p, message, type_id)
+		return
+	}
+	_, _ = strings.builder_write_string(message, "`proc")
+	#partial switch t.calling_convention {
+	case .Contextless: _, _ = strings.builder_write_string(message, " \"contextless\" ")
+	case .C:           _, _ = strings.builder_write_string(message, " \"c\" ")
+	case .SysV:        _, _ = strings.builder_write_string(message, " \"sysv\" ")
+	case .Win64:       _, _ = strings.builder_write_string(message, " \"win64\" ")
+	}
+	_ = strings.builder_write_byte(message, '(')
+	for index in 0 ..< t.field_count {
+		if index > 0 do _, _ = strings.builder_write_string(message, ", ")
+		append_program_type_name(p, message, p.fields[t.first_field + index].type_id)
+	}
+	_ = strings.builder_write_byte(message, ')')
+	if t.return_count > 0 {
+		_, _ = strings.builder_write_string(message, " -> ")
+		if t.return_count > 1 do _ = strings.builder_write_byte(message, '(')
+		for index in 0 ..< t.return_count {
+			if index > 0 do _, _ = strings.builder_write_string(message, ", ")
+			append_program_type_name(p, message, p.fields[t.first_return + index].type_id)
+		}
+		if t.return_count > 1 do _ = strings.builder_write_byte(message, ')')
+	}
+	_ = strings.builder_write_byte(message, '`')
+}
+
+// Writes the procedure of the value `value_node` of `constant`: its name between backticks, or "the literal of" and the
+// name of the constant.
+@(private = "file")
+procedure_constant_subject :: proc(p: ^Program, message: ^strings.Builder, constant: Symbol_Info, value_node: u32, procedure: u32) {
+	if p.files[constant.file_index].ast.nodes[value_node].kind == .Expr_Proc_Lit {
+		_, _ = strings.builder_write_string(message, "the literal of `")
+		_, _ = strings.builder_write_string(message, constant.name)
+	} else {
+		_ = strings.builder_write_byte(message, '`')
+		_, _ = strings.builder_write_string(message, p.symbols[procedure].name)
+	}
+	_ = strings.builder_write_byte(message, '`')
+}
+
+// The procedure that the value `node` of a constant names: a procedure (polymorphic too, which the caller refuses), a
+// literal that is no closure (which `check_const_initializer` lifts into a procedure), or a constant that holds one. 0
+// for any other value.
+constant_value_procedure :: proc(p: ^Program, file_index: File_Id, node: u32) -> u32 {
+	if node == parser.NO_NODE do return 0
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	symbol := u32(0)
+	#partial switch n.kind {
+	case .Expr_Proc_Lit:
+		if (n.flags & parser.NODE_FLAG_CLOSURE) != 0 do return 0
+		if f.node_symbols[node] == 0 do check_const_initializer(p, file_index, node)
+		symbol = p.files[file_index].node_symbols[node]
+	case .Expr_Ident:
+		symbol = lookup_module_symbol_in_file(p, f.module_index, file_index, node_tok_text(p, file_index, n.token))
+	case .Expr_Selector:
+		if n.a == parser.NO_NODE || f.ast.nodes[n.a].kind != .Expr_Ident do return 0
+		module, imported := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[n.a].token))
+		if !imported || p.modules[module].is_intrinsics do return 0
+		symbol = lookup_module_symbol(p, module, node_tok_text(p, file_index, n.token))
+	}
+	if symbol == 0 || symbol >= p.symbol_count do return 0
+	symbol = resolve_symbol_alias(p, symbol)
+	if p.symbols[symbol].kind == .Const {
+		_, _ = eval_const_symbol(p, symbol)
+		return constant_procedure(p, symbol)
+	}
+	if p.symbols[symbol].kind != .Proc do return 0
+	return symbol
+}
+
+// The procedure that `value`, a value of `#run` of a procedure type, names: its symbol, resolved, or 0 for nil or a
+// polymorphic procedure.
+value_procedure :: proc(p: ^Program, value: Ct_Value) -> u32 {
+	if value.kind != .Int || value.int_val <= 0 || u64(value.int_val) >= u64(p.symbol_count) do return 0
+	procedure := resolve_symbol_alias(p, u32(value.int_val))
+	if p.symbols[procedure].kind != .Proc || p.symbols[procedure].is_polymorphic do return 0
+	return procedure
+}
+
+// The procedure that the evaluated constant `symbol` of a procedure type holds, or 0: none (nil), not evaluated, or no
+// constant of a procedure type. A typed constant (`F : Call : seven`) and a value of `#run` keep its symbol in
+// `const_value` (`const_is_procedure`). A call of the constant is a call of the procedure, and its value is the address
+// of the procedure.
+constant_procedure :: proc(p: ^Program, symbol: u32) -> u32 {
+	if symbol == 0 || symbol >= p.symbol_count do return 0
+	constant := &p.symbols[resolve_symbol_alias(p, symbol)]
+	if constant.kind != .Const || !constant.const_is_procedure do return 0
+	return u32(constant.const_value)
 }
 
 // The operator whose operand a constant expression checks, which its message names.

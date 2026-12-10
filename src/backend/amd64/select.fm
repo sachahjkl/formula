@@ -56,11 +56,11 @@ Ssa_Sysv_Param_Loc :: struct {
 	agg_home:  i32,
 }
 
+// A jump table of the procedure: its entries start at `offset` of the area of its tables.
 Ssa_Jtab :: struct {
-	patch_idx: u32,
-	base_pos:  u32,
-	tlist:     u32,
-	tcount:    u32,
+	offset: u32,
+	tlist:  u32,
+	tcount: u32,
 }
 
 Ssa_Emitter :: struct {
@@ -93,6 +93,11 @@ Ssa_Emitter :: struct {
 	jtabs:            []Ssa_Jtab,
 	jtab_count:       u32,
 	jtab_cap:         u32,
+	jtab_area_size:   u32, // the bytes of the jump tables so far
+	// The patches of the `lea` of the area at each dispatch, which the end of the procedure fills.
+	area_patches:      []u32,
+	area_patch_count:  u32,
+	area_patch_cap:    u32,
 	// Value use counts (for fused compare+branch)
 	use_counts:       []u32,
 	// The compare that the branch at the end of each block reads, when the selection fuses the two into `cmp` and
@@ -310,6 +315,23 @@ ssa_add_ret_patch :: proc(em: ^Ssa_Emitter, patch_pos: u32) #no_bounds_check {
 	}
 	em.ret_patches[em.ret_patch_count] = patch_pos
 	em.ret_patch_count += 1
+}
+
+ssa_add_area_patch :: proc(em: ^Ssa_Emitter, patch: u32) #no_bounds_check {
+	if em.area_patch_count == em.area_patch_cap {
+		new_cap := u32(8) if em.area_patch_cap == 0 else em.area_patch_cap * 2
+		raw, ok := memory.arena_allocate_bytes_uninitialized(&em.cg.ssa_arena, int(new_cap) * 4, 4)
+		if !ok {
+			em.cg.failed = true
+			return
+		}
+		next := ([^]u32)(raw_data(raw))[:new_cap]
+		for i in u32(0) ..< em.area_patch_count do next[i] = em.area_patches[i]
+		em.area_patches = next
+		em.area_patch_cap = new_cap
+	}
+	em.area_patches[em.area_patch_count] = patch
+	em.area_patch_count += 1
 }
 
 ssa_add_jtab :: proc(em: ^Ssa_Emitter, jt: Ssa_Jtab) #no_bounds_check {
@@ -3932,28 +3954,28 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		def_blk := ir.Block_Id(fn.operand_b[v])
 		tlist := fn.operand_c[v]
 		tcount := fn.extra.items[tlist]
-		ssa_materialize_gpr(em, idx_v, encoder.RAX)
-		idx_sz := ir.ir_type_size(fn.types[idx_v])
-		if idx_sz < 8 {
-			encoder.emit_extend(&cg.code, encoder.RAX, idx_sz, false)
+		// A canonical index of 64 bits compares in its register.
+		ri := encoder.RAX
+		if ir.ir_type_size(fn.types[idx_v]) < 8 {
+			ssa_materialize_gpr(em, idx_v, encoder.RAX)
+			encoder.emit_extend(&cg.code, encoder.RAX, ir.ir_type_size(fn.types[idx_v]), false)
+		} else {
+			ri = ssa_use_gpr(em, idx_v, encoder.RAX)
 		}
 		// Unsigned range check: if idx >= tcount, jump to default block.
-		encoder.emit_alu_immediate(&cg.code, encoder.ALU_EXTENSION_CMP, encoder.RAX, i32(tcount))
+		encoder.emit_alu_immediate(&cg.code, encoder.ALU_EXTENSION_CMP, ri, i32(tcount))
 		ssa_emit_jcc_to(em, encoder.CC_AE, def_blk)
-		// PIC .rodata jump table (zero runtime relocations, zero data in .text):
-		//   lea rcx, [rip + .rodata_jtab]
-		//   movsxd rax, dword ptr [rcx + rax*4]
-		//   lea rcx, [rip + 0]            ; base_pos = offset right after this lea
-		//   add rcx, rax
-		//   jmp rcx
+		// The entry is the distance from the start of the area of the tables to the target, so the address of the area
+		// serves for the load and for the target (`rodata_add_jump_tables`). The `lea` of the area stays at each
+		// dispatch: an address in a register for the procedure ran more cycles (src/md/infrastructure/
+		// compiler_architecture.md, "A dense switch is a table of jumps").
 		emit_addr_patchable(cg, encoder.RCX, .Rodata_64, 0)
-		patch_idx := cg.patch_count - 1 if cg.patch_count > 0 else u32(0)
-		encoder.emit_load_indexed(&cg.code, encoder.RAX, encoder.RCX, encoder.RAX, 2, 0, 4, true)
-		_ = encoder.emit_lea_rip(&cg.code, encoder.RCX)
-		base_pos := cg.code.length
-		encoder.emit_alu(&cg.code, encoder.ALU_ADD, encoder.RCX, encoder.RAX)
-		encoder.emit_jmp_register(&cg.code, encoder.RCX)
-		ssa_add_jtab(em, Ssa_Jtab{patch_idx = patch_idx, base_pos = base_pos, tlist = tlist, tcount = tcount})
+		ssa_add_area_patch(em, cg.patch_count - 1)
+		encoder.emit_load_indexed(&cg.code, encoder.RAX, encoder.RCX, ri, 2, i32(em.jtab_area_size), 4, true)
+		encoder.emit_alu(&cg.code, encoder.ALU_ADD, encoder.RAX, encoder.RCX)
+		encoder.emit_jmp_register(&cg.code, encoder.RAX)
+		ssa_add_jtab(em, Ssa_Jtab{offset = em.jtab_area_size, tlist = tlist, tcount = tcount})
+		em.jtab_area_size += tcount * 4
 
 	case .Return:
 		ret_v := ir.Value_Id(fn.operand_a[v])
@@ -4747,30 +4769,30 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 			encoder.patch_rel32(&cg.code, em.jump_patches_pos[pi], em.block_offsets[target])
 		}
 	}
-	// Materialize all PIC .rodata jump tables (`i32(target_offset - base_pos)` per entry).
-	for ji in u32(0) ..< em.jtab_count {
-		jt := em.jtabs[ji]
-		byte_len := int(jt.tcount) * 4
-		raw, rok := memory.arena_allocate_bytes_uninitialized(cg.arena, byte_len, 4)
+	// The area of the jump tables: each entry is the offset of its target in the procedure plus its own offset in the
+	// area, which the writers turn into the distance from the start of the area (`rodata_add_jump_tables`).
+	if em.jtab_count > 0 {
+		raw, rok := memory.arena_allocate_bytes_uninitialized(cg.arena, int(em.jtab_area_size), 4)
 		if !rok {
 			cg.failed = true
-			break
-		}
-		for ti in u32(0) ..< jt.tcount {
-			target := ir.Block_Id(fn.extra.items[jt.tlist + 1 + ti])
-			rel := i32(0)
-			if u32(target) < fn.block_count && em.block_emitted[target] {
-				rel = i32(em.block_offsets[target]) - i32(jt.base_pos)
+		} else {
+			for ji in u32(0) ..< em.jtab_count {
+				jt := em.jtabs[ji]
+				for ti in u32(0) ..< jt.tcount {
+					target := ir.Block_Id(fn.extra.items[jt.tlist + 1 + ti])
+					place := jt.offset + ti * 4
+					entry := place
+					if u32(target) < fn.block_count && em.block_emitted[target] do entry += em.block_offsets[target] - sym.code_offset
+					raw[place + 0] = u8(entry & 0xFF)
+					raw[place + 1] = u8((entry >> 8) & 0xFF)
+					raw[place + 2] = u8((entry >> 16) & 0xFF)
+					raw[place + 3] = u8((entry >> 24) & 0xFF)
+				}
 			}
-			off := int(ti) * 4
-			raw[off + 0] = u8(u32(rel) & 0xFF)
-			raw[off + 1] = u8((u32(rel) >> 8) & 0xFF)
-			raw[off + 2] = u8((u32(rel) >> 16) & 0xFF)
-			raw[off + 3] = u8((u32(rel) >> 24) & 0xFF)
-		}
-		ro_off := codegen.rodata_add_string(cg, transmute(string)raw)
-		if jt.patch_idx < cg.patch_count {
-			cg.patches[jt.patch_idx].target = ro_off
+			area := codegen.rodata_add_jump_tables(cg, transmute(string)raw, sym_id)
+			for pi in u32(0) ..< em.area_patch_count {
+				if em.area_patches[pi] < cg.patch_count do cg.patches[em.area_patches[pi]].target = area
+			}
 		}
 	}
 

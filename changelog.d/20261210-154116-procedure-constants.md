@@ -1,0 +1,3 @@
+type: Fixed
+
+**A constant can hold a procedure**: a procedure literal or name in an element or a field of a constant, a constant of a procedure type (`F : Call : seven`, `F : Call : proc() -> int { ... }`) and a procedure in a value of `#run` give the address of the procedure, in a call, in a value and in `#run`. A literal in an element of a constant was address 0, so its call crashed the program; a procedure that only a value of `#run` named stopped the build with an internal error; a typed constant of a procedure type had no value; and a call of a constant of `#run` stopped the build. A constant of a procedure type that holds no procedure of its type is an error at its value.

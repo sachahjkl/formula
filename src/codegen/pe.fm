@@ -42,7 +42,9 @@ PE_CHAR_LARGE_ADDRESS_AWARE :: u64(0x0020)
 PE_FILE_CHARS              :: PE_CHAR_EXECUTABLE_IMAGE | PE_CHAR_LARGE_ADDRESS_AWARE
 
 PE_OPT_MAGIC_PE32PLUS :: u64(0x020B)
-PE_OS_VERSION_MAJOR   :: u64(6)
+// The subsystem version of each executable: 6.0, as MSVC writes for x64. The header holds only major.minor, the same
+// 10.0 for Windows 10 and 11, so 10.0 would refuse only Windows 8.1 and older (src/md/features/windows_availability.md).
+PE_SUBSYSTEM_VERSION_MAJOR :: u64(6)
 PE_SUBSYSTEM_CUI      :: u64(3)
 
 PE_DLL_CHAR_HIGH_ENTROPY_VA :: u64(0x0020)
@@ -154,6 +156,7 @@ write_pe32plus_file :: proc(
 	data_size:    u32,
 	entry_offset: u32,
 	output_path:  string,
+	os_minimum:   u64, // the oldest Windows of the program, as `checker.program_os_minimum` gives it
 ) -> bool {
 	rdata_rva, data_rva, idata_rva, image_size := pe_compute_layout(u32(len(text_bytes)), u32(len(rodata_bytes)), data_size)
 
@@ -209,11 +212,11 @@ write_pe32plus_file :: proc(
 	pe_put_u64(file, opt + 24, PE_IMAGE_BASE)    // ImageBase
 	pe_put_u32(file, opt + 32, u64(PE_SECTION_ALIGN))
 	pe_put_u32(file, opt + 36, u64(PE_FILE_ALIGN))
-	pe_put_u16(file, opt + 40, PE_OS_VERSION_MAJOR)
-	pe_put_u16(file, opt + 42, 0)                // MinorOperatingSystemVersion
+	pe_put_u16(file, opt + 40, os_minimum >> 48)            // MajorOperatingSystemVersion
+	pe_put_u16(file, opt + 42, (os_minimum >> 32) & 0xFFFF) // MinorOperatingSystemVersion
 	pe_put_u16(file, opt + 44, 0)                // MajorImageVersion
 	pe_put_u16(file, opt + 46, 0)                // MinorImageVersion
-	pe_put_u16(file, opt + 48, PE_OS_VERSION_MAJOR)
+	pe_put_u16(file, opt + 48, PE_SUBSYSTEM_VERSION_MAJOR)
 	pe_put_u16(file, opt + 50, 0)                // MinorSubsystemVersion
 	pe_put_u32(file, opt + 56, u64(image_size))  // SizeOfImage
 	pe_put_u32(file, opt + 60, u64(PE_HEADERS_SIZE)) // SizeOfHeaders
@@ -346,7 +349,7 @@ pe_import_refused :: proc(program: ^checker.Program, symbol: u32, dll: string, n
 	_, _ = strings.builder_write_string(&b, "`, so Windows would refuse to start the program")
 	for other in windows.EXPORT_LIST_DLLS {
 		if other == dll do continue
-		if exported, _ := windows.dll_exports(other, name); exported {
+		if exported, _, _ := windows.dll_exports(other, name); exported {
 			_, _ = strings.builder_write_string(&b, "; ")
 			_, _ = strings.builder_write_string(&b, other)
 			_, _ = strings.builder_write_string(&b, ".dll exports it: declare it in a block that names that library, `")
@@ -360,6 +363,38 @@ pe_import_refused :: proc(program: ^checker.Program, symbol: u32, dll: string, n
 		}
 	}
 	checker.program_error(program, s.file_index, token, strings.to_string(&b))
+}
+
+// The error of a foreign procedure that only a Windows newer than the oldest Windows of the program exports, at its
+// declaration (src/md/features/windows_availability.md); step 3 of that design moves it to the call.
+@(private = "file")
+pe_import_newer :: proc(program: ^checker.Program, symbol: u32, name: string, version: u64, minimum: u64) {
+	s := program.symbols[symbol]
+	token := u32(0)
+	if u32(s.file_index) < program.file_count && s.decl_node != 0 && int(s.decl_node) < len(program.files[s.file_index].ast.nodes) {
+		token = program.files[s.file_index].ast.nodes[s.decl_node].token
+	}
+	version_buffer: [windows.VERSION_TEXT_MOST]u8
+	minimum_buffer: [windows.VERSION_TEXT_MOST]u8
+	version_text := windows.version_text(&version_buffer, version)
+	b := strings.builder_make(0, memory.arena_allocator(program.arena))
+	_ = strings.builder_write_byte(&b, '`')
+	_, _ = strings.builder_write_string(&b, name)
+	_, _ = strings.builder_write_string(&b, "` needs Windows ")
+	_, _ = strings.builder_write_string(&b, version_text)
+	if release := windows.release_name(version); len(release) > 0 {
+		_, _ = strings.builder_write_string(&b, " (")
+		_, _ = strings.builder_write_string(&b, release)
+		_ = strings.builder_write_byte(&b, ')')
+	}
+	_, _ = strings.builder_write_string(&b, ", and this program supports Windows ")
+	_, _ = strings.builder_write_string(&b, windows.version_text(&minimum_buffer, minimum))
+	_, _ = strings.builder_write_string(&b, " and later")
+	checker.program_error(program, s.file_index, token, strings.to_string(&b))
+	help := strings.builder_make(0, memory.arena_allocator(program.arena))
+	_, _ = strings.builder_write_string(&help, "raise `--os-minimum` to ")
+	_, _ = strings.builder_write_string(&help, version_text)
+	checker.program_note(program, .Help, strings.to_string(&help))
 }
 
 // Emits a full ASLR-relocatable Windows x86-64 PE32+ executable with `.idata`
@@ -392,6 +427,7 @@ emit_windows_pe_with_imports :: proc(arena: ^memory.Arena, program: ^checker.Pro
 	// The imports: each foreign procedure from the DLL of its block, each name checked against the exports of its DLL
 	// when the repository lists them (src/md/infrastructure/outputs.md, the section of Windows), and ExitProcess of
 	// kernel32.dll, which the entry stub calls.
+	minimum := checker.program_os_minimum(program)
 	foreign_count := len(img.foreign_syms)
 	imp_cap := foreign_count + 1
 	imp_names, names_ok := memory.arena_allocate_slice(arena, string, imp_cap)
@@ -408,9 +444,15 @@ emit_windows_pe_with_imports :: proc(arena: ^memory.Arena, program: ^checker.Pro
 		if len(name) == 0 do continue
 		dll := pe_import_dll(arena, s.foreign_module)
 		// Windows refuses at its start a program that imports a name that its DLL does not export, where Wine gives
-		// the name a stub.
-		if exported, listed := windows.dll_exports(dll, name); listed && !exported {
+		// the name a stub; a name that a Windows newer than the oldest of the program exports first is such a name there.
+		check, version := windows.import_check(dll, name, minimum)
+		if check == .Missing {
 			pe_import_refused(program, sid, dll, name)
+			refused = true
+			continue
+		}
+		if check == .Newer {
+			pe_import_newer(program, sid, name, version, minimum)
 			refused = true
 			continue
 		}
@@ -742,8 +784,11 @@ emit_windows_pe_with_imports :: proc(arena: ^memory.Arena, program: ^checker.Pro
 	pe_put_u64(out, OPT_AT + 24, IMAGE_BASE)
 	pe_put_u32(out, OPT_AT + 32, u64(SECTION_ALIGN))
 	pe_put_u32(out, OPT_AT + 36, u64(FILE_ALIGN))
-	pe_put_u16(out, OPT_AT + 40, PE_OS_VERSION_MAJOR)
-	pe_put_u16(out, OPT_AT + 48, PE_OS_VERSION_MAJOR)
+	// The oldest Windows of the program; the subsystem version stays 6.0 (src/md/features/windows_availability.md, "The
+	// PE header").
+	pe_put_u16(out, OPT_AT + 40, minimum >> 48)             // MajorOperatingSystemVersion
+	pe_put_u16(out, OPT_AT + 42, (minimum >> 32) & 0xFFFF)  // MinorOperatingSystemVersion
+	pe_put_u16(out, OPT_AT + 48, PE_SUBSYSTEM_VERSION_MAJOR)
 	pe_put_u32(out, OPT_AT + 56, u64(memory.align_forward(end_rva, SECTION_ALIGN)))
 	pe_put_u32(out, OPT_AT + 60, HEADERS_SIZE)
 	pe_put_u16(out, OPT_AT + 68, PE_SUBSYSTEM_CUI)

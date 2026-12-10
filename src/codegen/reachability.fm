@@ -11,12 +11,19 @@
 
 dce_mark_sym :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, qtail: ^u32, sym: u32) {
 	if sym == 0 || sym >= p.symbol_count || sym >= u32(len(reachable)) do return
-	s := p.symbols[sym]
-	if s.kind != .Proc && s.kind != .Global && !(s.kind == .Const && s.const_is_array) do return
-	if reachable[sym] do return
-	reachable[sym] = true
-	if (s.kind == .Proc || s.kind == .Global || (s.kind == .Const && s.const_is_array)) && int(qtail^) < len(queue) {
-		queue[qtail^] = sym
+	target := sym
+	s := p.symbols[target]
+	if s.kind != .Proc && s.kind != .Global && !(s.kind == .Const && s.const_is_array) {
+		// A constant of a procedure type stands for its procedure (`checker.constant_procedure`), which is a procedure. The
+		// symbol is read here, with no call, and off the path of a procedure or a global: a `dce_mark_sym` that calls is no
+		// longer inlined into the walk, which cost 9 million instructions in a debug build of `src/driver`.
+		if s.kind != .Const || !s.const_is_procedure do return
+		target = u32(s.const_value)
+	}
+	if reachable[target] do return
+	reachable[target] = true
+	if int(qtail^) < len(queue) {
+		queue[qtail^] = target
 		qtail^ += 1
 	}
 }
@@ -447,6 +454,77 @@ dce_visit_stmt :: proc(walk: ^Dce_Walk, fi: checker.File_Id, node: u32) #no_boun
 	}
 }
 
+// Marks each procedure that `value`, a value of `#run` of type `type_id`, holds: the writer of its data and the lowering
+// point to them (`write_ct_value_into`, src/codegen/state.fm; `lower_ct_value_into`, src/ir/lower_expr.fm), so this
+// walk follows the same types. A procedure that only such a value named was never emitted, and the writer stopped on an
+// internal error.
+dce_mark_value_procedures :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, qtail: ^u32, holds: []u8, type_id: checker.Type_Id, value: checker.Ct_Value) {
+	if !dce_type_holds_procedure(p, holds, type_id) do return
+	t := p.types[checker.type_unwrap_distinct(p, checker.type_default_concrete(p, type_id))]
+	#partial switch t.kind {
+	case .Proc:
+		if value.int_val > 0 && u64(value.int_val) < u64(p.symbol_count) do dce_mark_sym(p, reachable, queue, qtail, checker.resolve_symbol_alias(p, u32(value.int_val)))
+	case .Slice, .Array, .Simd:
+		if value.kind != .Aggregate do return
+		count := value.elem_count
+		if t.kind != .Slice && t.array_length < count do count = t.array_length
+		for index in u32(0) ..< count do dce_mark_value_procedures(p, reachable, queue, qtail, holds, t.element_type, p.ct_values[value.first_elem + index])
+	case .Struct:
+		if value.kind != .Aggregate do return
+		for index in u32(0) ..< min(t.field_count, value.elem_count) {
+			dce_mark_value_procedures(p, reachable, queue, qtail, holds, p.fields[t.first_field + index].type_id, p.ct_values[value.first_elem + index])
+		}
+	case .Union:
+		if value.kind != .Aggregate || value.int_val <= 0 || value.elem_count == 0 do return
+		variant := u32(value.int_val) - 1 if !t.is_no_nil else u32(value.int_val)
+		if variant < t.field_count do dce_mark_value_procedures(p, reachable, queue, qtail, holds, p.fields[t.first_field + variant].type_id, p.ct_values[value.first_elem])
+	}
+}
+
+// Whether a value of `type_id` can hold a procedure that `write_ct_value_into` points to: a procedure, or an array, a
+// slice, a struct or a union of one. `holds` keeps the answer of each type (0 not asked, 1 in progress, 2 no, 3 yes), so
+// a table of numbers costs no walk of its elements, and a type in progress, which holds itself through a slice, adds
+// nothing on that path.
+dce_type_holds_procedure :: proc(p: ^checker.Program, holds: []u8, type_id: checker.Type_Id) -> bool {
+	current := checker.type_unwrap_distinct(p, checker.type_default_concrete(p, type_id))
+	if current == checker.TYPE_INVALID || int(current) >= len(holds) do return false
+	if holds[current] != 0 do return holds[current] == 3
+	holds[current] = 1
+	t := p.types[current]
+	found := false
+	#partial switch t.kind {
+	case .Proc:
+		found = true
+	case .Slice, .Array, .Simd:
+		found = dce_type_holds_procedure(p, holds, t.element_type)
+	case .Struct, .Union:
+		for index in u32(0) ..< t.field_count {
+			if dce_type_holds_procedure(p, holds, p.fields[t.first_field + index].type_id) {
+				found = true
+				break
+			}
+		}
+	}
+	holds[current] = 3 if found else 2
+	return found
+}
+
+// Marks the procedures of the values of `#run` whose owner is `owner` (`checker.run_value_record`): `chains` links the
+// values of each owner, from `chains.first[owner]`.
+dce_mark_run_values :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, qtail: ^u32, holds: []u8, chains: ^Dce_Run_Chains, owner: u32) {
+	for index := chains.first[owner]; index != 0; index = chains.next[index - 1] {
+		value := p.run_values[index - 1]
+		dce_mark_value_procedures(p, reachable, queue, qtail, holds, value.type_id, p.ct_values[value.ct_id])
+	}
+}
+
+// The values of `#run` of each owner, as lists: `first[owner]` is the index plus one of its first value in
+// `Program.run_values`, and `next` the index plus one of the next value of the same owner, 0 at the end.
+Dce_Run_Chains :: struct {
+	first: []u32,
+	next:  []u32,
+}
+
 compute_reachable_procs :: proc(cg: ^Codegen, roots: []u32, reachable: []bool) {
 	p := cg.program
 	q_bytes, ok := memory.arena_allocate_bytes(cg.arena, int(p.symbol_count + 1) * size_of(u32), align_of(u32))
@@ -460,6 +538,34 @@ compute_reachable_procs :: proc(cg: ^Codegen, roots: []u32, reachable: []bool) {
 	queue := ([^]u32)(raw_data(q_bytes))[:p.symbol_count + 1]
 	qhead := u32(0)
 	qtail := u32(0)
+	// The values of `#run` that a body, a note or an initializer holds, and the procedures that they hold
+	// (`checker.run_value_record`). Made only when the program has such a value: the walk of the bodies does not look for
+	// them, as each test in it costs millions of instructions in a debug build of `src/driver`.
+	holds, holds_ok := memory.arena_allocate_bytes(cg.arena, int(p.type_count), 1)
+	if !holds_ok {
+		for sid := u32(1); sid < p.symbol_count; sid += 1 {
+			reachable[sid] = true
+		}
+		cg.uses_str_eq = true
+		return
+	}
+	chains: Dce_Run_Chains
+	if p.run_value_count > 0 {
+		first_bytes, first_ok := memory.arena_allocate_bytes(cg.arena, int(p.symbol_count + 1) * size_of(u32), align_of(u32))
+		next_bytes, next_ok := memory.arena_allocate_bytes(cg.arena, int(p.run_value_count) * size_of(u32), align_of(u32))
+		if first_ok && next_ok {
+			chains.first = ([^]u32)(raw_data(first_bytes))[:p.symbol_count + 1]
+			chains.next = ([^]u32)(raw_data(next_bytes))[:p.run_value_count]
+			// Built from the last value down, so each list keeps the order of the check.
+			for index := p.run_value_count; index > 0; index -= 1 {
+				owner := p.run_values[index - 1].owner
+				if owner > p.symbol_count do continue
+				chains.next[index - 1] = chains.first[owner]
+				chains.first[owner] = index
+			}
+		}
+	}
+	if len(chains.first) > 0 do dce_mark_run_values(p, reachable, queue, &qtail, holds, &chains, 0)
 	for root in roots {
 		dce_mark_sym(p, reachable, queue, &qtail, root)
 	}
@@ -508,9 +614,11 @@ compute_reachable_procs :: proc(cg: ^Codegen, roots: []u32, reachable: []bool) {
 			if decl.b != parser.NO_NODE {
 				dce_walk_expr(p, reachable, queue, &qtail, &cg.uses_str_eq, s.file_index, decl.b)
 			}
+			if s.const_ct_id != 0 do dce_mark_value_procedures(p, reachable, queue, &qtail, holds, s.type_id, p.ct_values[s.const_ct_id])
 			continue
 		}
 		if s.kind != .Proc || !s.checked do continue
+		if len(chains.first) > 0 && chains.first[sid] != 0 do dce_mark_run_values(p, reachable, queue, &qtail, holds, &chains, sid)
 		for li in u32(0) ..< s.local_count {
 			loc := p.locals[s.first_local + li]
 			if loc.static_symbol != 0 {
