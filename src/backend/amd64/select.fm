@@ -98,8 +98,10 @@ Ssa_Emitter :: struct {
 	// The compare that the branch at the end of each block reads, when the selection fuses the two into `cmp` and
 	// `jcc`: the compare is the instruction before the branch, and the branch is its only use. `NO_VALUE` for none.
 	fused_compares:   []ir.Value_Id,
-	// The loads that a comparison reads as its memory operand: the comparison writes them (`ssa_load_folds`).
-	folded_loads:     []bool,
+	// The values that the instruction that reads them writes (`ssa_count_uses`): a load in the memory operand of its
+	// comparison, a bitwise and in the `test` of its comparison with zero, a comparison in the `cmp` before the
+	// `cmov` of its select.
+	folded:           []bool,
 	// Parameter spill home base offset from RBP (for Win64 register params)
 	param_home_base:  i32,
 	// The home of the float register of slot 0 of a `.Shared` procedure: the home of its integer register when the
@@ -390,6 +392,31 @@ ssa_materialize_gpr :: proc(em: ^Ssa_Emitter, value_in: ir.Value_Id, dst: u8) #n
 		return
 	}
 	encoder.emit_load(&em.cg.code, dst, encoder.RBP, em.alloc.value_slot[v], 8, false)
+}
+
+// The register that holds `value` for all its life, or `SPILLED` for a value in the frame or one that each use
+// computes again (a constant, an address).
+ssa_register_home :: proc(em: ^Ssa_Emitter, value: ir.Value_Id) -> u8 #no_bounds_check {
+	fn := em.function
+	#partial switch fn.ops[value] {
+	case .Constant, .Slot, .Global_Address, .Rodata_Address, .Procedure_Address:
+		return backend.SPILLED
+	}
+	return em.alloc.value_reg[value]
+}
+
+// `ssa_materialize_gpr` with no write of the flags: a zero is `mov r32, 0`, not `xor`. The other forms (`mov`,
+// `lea`, a load) write no flags.
+ssa_materialize_gpr_keeping_flags :: proc(em: ^Ssa_Emitter, value_in: ir.Value_Id, dst: u8) #no_bounds_check {
+	fn := em.function
+	v := ir.ir_operand(fn, value_in)
+	if fn.ops[v] == .Constant && fn.constants[v] == 0 {
+		encoder.emit_rex(&em.cg.code, false, 0, 0, dst)
+		encoder.emit_u8(&em.cg.code, encoder.OPCODE_MOV_R_IMM + (dst & 7))
+		encoder.emit_u32(&em.cg.code, 0)
+		return
+	}
+	ssa_materialize_gpr(em, v, dst)
 }
 
 // Returns hardware GPR holding `v` (zero-cost if already in a GPR, else materializes into `scratch`).
@@ -736,9 +763,9 @@ ssa_invert_cc :: proc(cc: u8) -> u8 {
 	return cc ~ 1
 }
 
-// Counts the uses of each value of the blocks of the allocation. In release, also writes each comparison just after a
-// load into `pairs`, as `compare << 32 | load`, and returns their count: the uses then decide which load the
-// comparison reads from memory (`ssa_load_folds`). Debug has a loop of its own: a test of the mode for each of its
+// Counts the uses of each value of the blocks of the allocation. In release, also writes into `pairs` each comparison
+// just after a load or a bitwise and, and each select just after a comparison, as `user << 32 | value`, and returns
+// their count: the uses then decide which values their user writes (`Ssa_Emitter.folded`). Debug has a loop of its own: a test of the mode for each of its
 // many instructions cost 0.2% of a debug build of `src/driver`.
 ssa_count_uses :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation, release: bool, use_counts: []u32, pairs: []u64) -> int #no_bounds_check {
 	operand_storage: [ir.IR_MAX_OPERANDS]ir.Value_Id = ---
@@ -769,9 +796,12 @@ ssa_count_uses :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation,
 			for j in u32(0) ..< operand_count {
 				if u32(operands[j]) < fn.value_count do use_counts[operands[j]] += 1
 			}
-			if op >= .Equal && op <= .Greater_Equal && k > 0 && fn.ops[list.items[k - 1]] == .Load {
-				pairs[pair_count] = u64(v) << 32 | u64(list.items[k - 1])
-				pair_count += 1
+			if k > 0 && ((op >= .Equal && op <= .Greater_Equal) || op == .Select) {
+				previous_op := fn.ops[list.items[k - 1]]
+				if op == .Select && previous_op >= .Equal && previous_op <= .Greater_Equal || op != .Select && (previous_op == .Load || previous_op == .Bit_And) {
+					pairs[pair_count] = u64(v) << 32 | u64(list.items[k - 1])
+					pair_count += 1
+				}
 			}
 		}
 	}
@@ -787,6 +817,25 @@ ssa_swap_compare :: proc(op: ir.Ir_Op) -> ir.Ir_Op {
 	case .Greater_Equal: return .Less_Equal
 	}
 	return op
+}
+
+// True when the integer bitwise and `and`, just before its comparison `compare` with `other`, is the `test` of the
+// comparison: the comparison is its only use, and it tests equality with zero. Nothing between the two writes a register.
+ssa_and_folds :: proc(fn: ^ir.Ir_Function, use_counts: []u32, compare: ir.Value_Id, and: ir.Value_Id, other: ir.Value_Id) -> bool #no_bounds_check {
+	if use_counts[and] != 1 || (fn.ops[compare] != .Equal && fn.ops[compare] != .Not_Equal) do return false
+	kind := fn.types[and]
+	if kind == .Void || ir.ir_type_is_float(kind) || ir.ir_type_is_vector(kind) do return false
+	return fn.ops[other] == .Constant && fn.constants[other] == 0
+}
+
+// True when the comparison `compare`, just before the select `select` that it is the condition of, is written by
+// the select: `cmp`, then `cmovcc`. The select is its only use, and both are integers: a comparison of floats needs
+// two flags.
+ssa_compare_folds :: proc(fn: ^ir.Ir_Function, use_counts: []u32, select: ir.Value_Id, compare: ir.Value_Id) -> bool #no_bounds_check {
+	if use_counts[compare] != 1 || ir.ir_operand(fn, ir.Value_Id(fn.operand_a[select])) != compare do return false
+	kind := fn.types[select]
+	operand_kind := fn.types[ir.ir_operand(fn, ir.Value_Id(fn.operand_a[compare]))]
+	return kind != .Void && !ir.ir_type_is_float(kind) && !ir.ir_type_is_vector(kind) && !ir.ir_type_is_float(operand_kind)
 }
 
 // True when the integer load `load`, just before a comparison of it with `other` in its block, can be the memory
@@ -817,10 +866,28 @@ ssa_emit_compare_flags :: proc(em: ^Ssa_Emitter, cmp_v: ir.Value_Id) -> (cc: u8,
 	op_t := fn.types[a]
 	signed := (fn.flags[cmp_v] & ir.FLAG_SIGNED) != 0
 
+	// A bitwise and that this comparison with zero alone reads is a `test` of its operands (`ssa_and_folds`).
+	if (em.folded[a] && fn.ops[a] == .Bit_And) || (em.folded[b] && fn.ops[b] == .Bit_And) {
+		and := b if em.folded[b] && fn.ops[b] == .Bit_And else a
+		x := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[and]))
+		mask := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[and]))
+		if fn.ops[x] == .Constant do x, mask = mask, x
+		rx := ssa_use_gpr(em, x, encoder.RAX)
+		mask_bits := fn.constants[mask]
+		if fn.ops[mask] == .Constant && mask_bits >= 0 && mask_bits <= 0xFF {
+			ssa_emit_test_ri8(&em.cg.code, rx, u8(mask_bits))
+		} else if fn.ops[mask] == .Constant && mask_bits >= -SSA_IMM32_SYM_LIMIT - 1 && mask_bits <= SSA_IMM32_SYM_LIMIT {
+			encoder.emit_test_immediate(&em.cg.code, rx, i32(mask_bits))
+		} else {
+			encoder.emit_test(&em.cg.code, rx, ssa_use_gpr(em, mask, encoder.RCX))
+		}
+		return ssa_int_cc(op, signed), false, false
+	}
+
 	// A load that this comparison alone reads is its memory operand, of the size of its type: the low bytes of two
 	// canonical values compare as the values, with the signedness of the comparison.
-	if em.folded_loads[a] || em.folded_loads[b] {
-		load := b if em.folded_loads[b] else a
+	if em.folded[a] || em.folded[b] {
+		load := b if em.folded[b] else a
 		other := a if load == b else b
 		base_r, has_idx, idx_r, scale, disp := ssa_prepare_mem_addr(em, load, encoder.RAX, encoder.RCX)
 		index := idx_r if has_idx else encoder.NO_REGISTER
@@ -861,9 +928,20 @@ ssa_emit_compare_flags :: proc(em: ^Ssa_Emitter, cmp_v: ir.Value_Id) -> (cc: u8,
 		return encoder.CC_NE, false, true
 	}
 
+	// A constant in first place goes to the immediate, with the comparison swapped.
+	if ir.ir_is_constant(fn, a) && !ir.ir_is_constant(fn, b) {
+		a, b = b, a
+		op = ssa_swap_compare(op)
+	}
 	ra := ssa_use_gpr(em, a, encoder.RAX)
 	if ir.ir_is_constant(fn, b) {
 		bv := fn.constants[b]
+		if bv == 0 {
+			// `test r, r` sets the flags of `cmp r, 0` in one byte less: the value with no carry and no overflow. The
+			// value is canonical, so its 64 bits test as its type does.
+			encoder.emit_test(&em.cg.code, ra, ra)
+			return ssa_int_cc(op, signed), false, false
+		}
 		if op_t == .Unsigned_32 && bv >= -SSA_IMM32_SYM_LIMIT && bv <= 0xFFFF_FFFF {
 			// A comparison of 32 bits reads the low 32 bits of its immediate.
 			ssa_emit_alu32_ri32(&em.cg.code, encoder.ALU_EXTENSION_CMP, ra, i32(u32(u64(bv))))
@@ -2432,7 +2510,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		}
 
 	case .Load:
-		if em.folded_loads[v] do return
+		if em.folded[v] do return
 		base_r, has_idx, idx_r, scale, disp := ssa_prepare_mem_addr(em, v, encoder.RAX, encoder.RCX)
 		if ir.ir_type_is_float(kind) {
 			dst_x := em.alloc.value_reg[v] if em.alloc.value_reg[v] != backend.SPILLED else encoder.XMM0
@@ -2514,6 +2592,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		}
 
 	case .Add, .Subtract, .Multiply, .Bit_And, .Bit_Or, .Bit_Xor:
+		if em.folded[v] do return
 		a := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[v]))
 		b := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[v]))
 		if ir.ir_type_is_float(kind) {
@@ -2862,6 +2941,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		ssa_store_gpr(em, v, dst)
 
 	case .Equal, .Not_Equal, .Less, .Less_Equal, .Greater, .Greater_Equal:
+		if em.folded[v] do return
 		cc, is_flt_eq, is_flt_ne := ssa_emit_compare_flags(em, v)
 		dst := em.alloc.value_reg[v] if em.alloc.value_reg[v] != backend.SPILLED else encoder.RAX
 		if is_flt_eq {
@@ -2876,10 +2956,13 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 			encoder.emit_alu(&cg.code, encoder.ALU_OR, encoder.RAX, encoder.RCX)
 			encoder.emit_alu_immediate(&cg.code, encoder.ALU_EXTENSION_AND, encoder.RAX, 1)
 			ssa_store_gpr(em, v, encoder.RAX)
-		} else {
+		} else if dst == encoder.RAX {
 			encoder.emit_setcc_al(&cg.code, cc)
-			if dst != encoder.RAX do encoder.emit_mov(&cg.code, dst, encoder.RAX)
 			ssa_store_gpr(em, v, dst)
+		} else {
+			// The flags are written, so `setcc` writes the low byte of the destination and `movzx` the rest.
+			encoder.emit_setcc_low_byte(&cg.code, cc, dst)
+			encoder.emit_extend(&cg.code, dst, 1, false)
 		}
 
 	case .Convert:
@@ -3051,6 +3134,31 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		}
 		// Branchless `cmovne`: direct into `dst` when collision-free, or via scratch `RAX` when `dst` collides with `cond`/`tv`.
 		dst := em.alloc.value_reg[v] if em.alloc.value_reg[v] != backend.SPILLED else encoder.RAX
+		if em.folded[cond] {
+			// The comparison just before writes the flags that `cmovcc` reads (`ssa_compare_folds`): it comes first,
+			// while its operands still hold their values, then the operands of the select, with no write of the flags.
+			cc, _, _ := ssa_emit_compare_flags(em, cond)
+			tv_home := ssa_register_home(em, tv)
+			if dst == tv_home && dst != encoder.RAX {
+				// The destination already holds the true value: the false one comes in when the condition fails.
+				rf := ssa_register_home(em, fv)
+				if rf == backend.SPILLED {
+					ssa_materialize_gpr_keeping_flags(em, fv, encoder.RCX)
+					rf = encoder.RCX
+				}
+				ssa_emit_cmovcc_rr(&cg.code, ssa_invert_cc(cc), dst, rf)
+				return
+			}
+			rt := tv_home
+			if rt == backend.SPILLED {
+				ssa_materialize_gpr_keeping_flags(em, tv, encoder.RCX)
+				rt = encoder.RCX
+			}
+			ssa_materialize_gpr_keeping_flags(em, fv, dst)
+			ssa_emit_cmovcc_rr(&cg.code, cc, dst, rt)
+			ssa_store_gpr(em, v, dst)
+			return
+		}
 		cond_reg := em.alloc.value_reg[cond] if (fn.ops[cond] != .Constant && fn.ops[cond] != .Slot && fn.ops[cond] != .Global_Address && fn.ops[cond] != .Rodata_Address && fn.ops[cond] != .Procedure_Address) else backend.SPILLED
 		tv_reg := em.alloc.value_reg[tv] if (fn.ops[tv] != .Constant && fn.ops[tv] != .Slot && fn.ops[tv] != .Global_Address && fn.ops[tv] != .Rodata_Address && fn.ops[tv] != .Procedure_Address) else backend.SPILLED
 		if cond_reg != backend.SPILLED {
@@ -4190,17 +4298,22 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 			}
 		}
 	}
-	folded_loads := ([^]bool)(raw_data(raw_folded))[:fn.value_count + 1]
+	folded := ([^]bool)(raw_data(raw_folded))[:fn.value_count + 1]
 	for index in 0 ..< pair_count {
-		compare := ir.Value_Id(load_compare_pairs[index] >> 32)
-		load := ir.Value_Id(u32(load_compare_pairs[index]))
-		a := ir.ir_operand(&fn, ir.Value_Id(fn.operand_a[compare]))
-		b := ir.ir_operand(&fn, ir.Value_Id(fn.operand_b[compare]))
-		if a == b do continue
-		if load == b && ssa_load_folds(&fn, &alloc, use_counts, b, a) {
-			folded_loads[b] = true
-		} else if load == a && ssa_load_folds(&fn, &alloc, use_counts, a, b) {
-			folded_loads[a] = true
+		user := ir.Value_Id(load_compare_pairs[index] >> 32)
+		value := ir.Value_Id(u32(load_compare_pairs[index]))
+		if fn.ops[user] == .Select {
+			if ssa_compare_folds(&fn, use_counts, user, value) do folded[value] = true
+			continue
+		}
+		a := ir.ir_operand(&fn, ir.Value_Id(fn.operand_a[user]))
+		b := ir.ir_operand(&fn, ir.Value_Id(fn.operand_b[user]))
+		if a == b || (value != a && value != b) do continue
+		other := a if value == b else b
+		if fn.ops[value] == .Load {
+			if ssa_load_folds(&fn, &alloc, use_counts, value, other) do folded[value] = true
+		} else if ssa_and_folds(&fn, use_counts, user, value, other) {
+			folded[value] = true
 		}
 	}
 
@@ -4336,7 +4449,7 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 		block_emitted                 = ([^]bool)(raw_data(raw_bemit))[:fn.block_count + 1],
 		use_counts                    = use_counts,
 		fused_compares                = fused_compares,
-		folded_loads                  = folded_loads,
+		folded                        = folded,
 		param_home_base               = param_home_base,
 		float_home_base               = float_home_base,
 		uses_ymm                      = uses_ymm,
