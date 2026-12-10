@@ -764,8 +764,9 @@ ssa_invert_cc :: proc(cc: u8) -> u8 {
 }
 
 // Counts the uses of each value of the blocks of the allocation. In release, also writes into `pairs` each comparison
-// just after a load or a bitwise and, and each select just after a comparison, as `user << 32 | value`, and returns
-// their count: the uses then decide which values their user writes (`Ssa_Emitter.folded`). Debug has a loop of its own: a test of the mode for each of its
+// just after a load or a bitwise and, each select just after a comparison, and each bitwise and just after a shift to
+// the right, as `user << 32 | value`, and returns their count: the uses then decide which values their user writes
+// (`Ssa_Emitter.folded`). Debug has a loop of its own: a test of the mode for each of its
 // many instructions cost 0.2% of a debug build of `src/driver`.
 ssa_count_uses :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation, release: bool, use_counts: []u32, pairs: []u64) -> int #no_bounds_check {
 	operand_storage: [ir.IR_MAX_OPERANDS]ir.Value_Id = ---
@@ -796,9 +797,15 @@ ssa_count_uses :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation,
 			for j in u32(0) ..< operand_count {
 				if u32(operands[j]) < fn.value_count do use_counts[operands[j]] += 1
 			}
-			if k > 0 && ((op >= .Equal && op <= .Greater_Equal) || op == .Select) {
+			if k > 0 && ((op >= .Equal && op <= .Greater_Equal) || op == .Select || op == .Bit_And) {
 				previous_op := fn.ops[list.items[k - 1]]
-				if op == .Select && previous_op >= .Equal && previous_op <= .Greater_Equal || op != .Select && (previous_op == .Load || previous_op == .Bit_And) {
+				pair := false
+				#partial switch op {
+				case .Select:  pair = previous_op >= .Equal && previous_op <= .Greater_Equal
+				case .Bit_And: pair = previous_op == .Shift_Right
+				case:          pair = previous_op == .Load || previous_op == .Bit_And
+				}
+				if pair {
 					pairs[pair_count] = u64(v) << 32 | u64(list.items[k - 1])
 					pair_count += 1
 				}
@@ -826,6 +833,20 @@ ssa_and_folds :: proc(fn: ^ir.Ir_Function, use_counts: []u32, compare: ir.Value_
 	kind := fn.types[and]
 	if kind == .Void || ir.ir_type_is_float(kind) || ir.ir_type_is_vector(kind) do return false
 	return fn.ops[other] == .Constant && fn.constants[other] == 0
+}
+
+// True when the shift to the right `shift`, just before the folded bitwise and `and` that is its only use, is the
+// `bt` of the test: the and keeps the bit 0, and the count stays in the width of the type, so the bit of the count in
+// the canonical 64-bit form is the bit of the value.
+ssa_shift_folds :: proc(fn: ^ir.Ir_Function, use_counts: []u32, and: ir.Value_Id, shift: ir.Value_Id) -> bool #no_bounds_check {
+	if use_counts[shift] != 1 do return false
+	x := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[and]))
+	mask := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[and]))
+	if fn.ops[x] == .Constant do x, mask = mask, x
+	if x != shift || fn.ops[mask] != .Constant || fn.constants[mask] != 1 do return false
+	count := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[shift]))
+	if fn.ops[count] == .Constant do return fn.constants[count] >= 0 && fn.constants[count] < i64(ir.ir_type_bits(fn.types[shift]))
+	return (fn.flags[shift] & ir.FLAG_SHIFT_IN_RANGE) != 0
 }
 
 // True when the comparison `compare`, just before the select `select` that it is the condition of, is written by
@@ -872,6 +893,18 @@ ssa_emit_compare_flags :: proc(em: ^Ssa_Emitter, cmp_v: ir.Value_Id) -> (cc: u8,
 		x := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[and]))
 		mask := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[and]))
 		if fn.ops[x] == .Constant do x, mask = mask, x
+		if em.folded[x] && fn.ops[x] == .Shift_Right {
+			// `(value >> count) & 1`: `bt` sets the carry to the bit at the count (`ssa_shift_folds`).
+			value := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[x]))
+			count := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[x]))
+			rv := ssa_use_gpr(em, value, encoder.RAX)
+			if fn.ops[count] == .Constant {
+				encoder.emit_bt_immediate(&em.cg.code, rv, u8(fn.constants[count]))
+			} else {
+				encoder.emit_bt(&em.cg.code, rv, ssa_use_gpr(em, count, encoder.RCX))
+			}
+			return encoder.CC_B if op == .Not_Equal else encoder.CC_AE, false, false
+		}
 		rx := ssa_use_gpr(em, x, encoder.RAX)
 		mask_bits := fn.constants[mask]
 		if fn.ops[mask] == .Constant && mask_bits >= 0 && mask_bits <= 0xFF {
@@ -2812,6 +2845,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		ssa_store_gpr(em, v, res_reg)
 
 	case .Shift_Left, .Shift_Right:
+		if em.folded[v] do return
 		a := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[v]))
 		b := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[v]))
 		dst := em.alloc.value_reg[v] if em.alloc.value_reg[v] != backend.SPILLED else encoder.RAX
@@ -4302,6 +4336,7 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 	for index in 0 ..< pair_count {
 		user := ir.Value_Id(load_compare_pairs[index] >> 32)
 		value := ir.Value_Id(u32(load_compare_pairs[index]))
+		if fn.ops[user] == .Bit_And do continue
 		if fn.ops[user] == .Select {
 			if ssa_compare_folds(&fn, use_counts, user, value) do folded[value] = true
 			continue
@@ -4315,6 +4350,13 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 		} else if ssa_and_folds(&fn, use_counts, user, value, other) {
 			folded[value] = true
 		}
+	}
+	// A shift that only the bitwise and of a test reads is the `bt` of that test (`ssa_shift_folds`): the and is
+	// folded by then.
+	for index in 0 ..< pair_count {
+		user := ir.Value_Id(load_compare_pairs[index] >> 32)
+		value := ir.Value_Id(u32(load_compare_pairs[index]))
+		if fn.ops[user] == .Bit_And && folded[user] && ssa_shift_folds(&fn, use_counts, user, value) do folded[value] = true
 	}
 
 	// Reserve the homes of the parameter registers (shared slots: the shadow space of the caller, or every register in

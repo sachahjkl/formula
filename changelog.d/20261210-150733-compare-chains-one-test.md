@@ -1,0 +1,3 @@
+type: Changed
+
+**Faster code for chains of comparisons in release**: a chain of `||` or `&&` that compares one value with constants becomes one test. Two characters that differ in one bit (`'{'` or `'['`) are one comparison after `or`; from 3 comparisons, a set of characters is one test of a bit of a mask (`bt`) and an interval is one subtraction and one comparison. A test of one bit, `(x >> k) & 1 != 0`, is one `bt`. `json_scan` runs 4.7% fewer instructions and `bitfield_packet` 4.5% fewer (121 instructions for each packet instead of 127), and the release compiler runs 0.64% fewer instructions when it builds itself.
