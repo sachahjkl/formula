@@ -117,7 +117,8 @@ Pure-Formula binary emitters and wrappers driven from build programs (`formula b
 - **`std:binary/elf_wrapper`** (`library/binary/elf_wrapper/`): position-independent Linux ELF host wrapper around Modus `.module` images with RELR relocations and `std:sys/linux` syscall shims.
 - **`std:binary/gpt`** (`library/binary/gpt/`): freestanding zero-heap UEFI GUID Partition Table (GPT) layout planner, Protective MBR + Primary/Backup GPT encoder, and fail-closed IEEE CRC32 validator (`plan_layout`, `write_table_regions`, `write_tables`, `validate_regions`, `validate`, `guid_make`).
 - **`std:binary/pe`** (`library/binary/pe/`): Windows x86-64 PE32+ executable writer (`.idata` DLL imports, CUI/GUI subsystems, resources) and UEFI PE32+ application emitter.
-- **`std:binary/module_image`** (`library/binary/module_image/`): Modus `.module` image builder and metadata writer.
+- **`std:binary/module_image`** (`library/binary/module_image/`): the parts of a module of modus from an image (`parts` of a workspace, `module_file` of an `image.Image`), its module file through `std:binary/modus`, and the debug annex `FMDB` (`debug_file`).
+- **`std:binary/modus`** (`library/binary/modus/`): the one writer of the module format of modus, version 9, with each table of the format (`file_size_needed`, `write`, `Module_Parts`); `formula build --target modus` and `std:binary/module_image` write through it, and it imports nothing of modus (src/md/infrastructure/backends.md, "Step 5: the writers as planned").
 
 ### Layer 3: Host OS
 
