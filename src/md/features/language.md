@@ -239,7 +239,7 @@ These built-in procedures and intrinsics have the semantics of Odin.
 
 ## Integers of 128 bits
 
-`i128` and `u128` live in two registers. Addition, subtraction, comparison, shifts and the bitwise operations are inline, `&~` and `&~=` too: before 2026-12-10 the lowering had no case for those two and stopped with an internal error (found by `formulatool fuzz` in a quarter of its programs). Multiplication is inline (`mul` and two `imul`). Division and remainder call two procedures of the runtime of formula, written in formula. 31 files of modus use them.
+`i128` and `u128` live in two registers. Addition, subtraction, comparison, shifts and the bitwise operations are inline, `&~` and `&~=` too: before 2026-12-10 the lowering had no case for those two and stopped with an internal error (found by `formulatool fuzz` in a quarter of its programs). A conversion of an untyped constant, `u128(1 << 100)` or `i128(0x1_0000_0000_0000_0000)`, keeps its 128 bits, as `#run` does: before 2026-12-10 the lowering read it as a scalar and kept its low 64 bits. Multiplication is inline (`mul` and two `imul`). Division and remainder call two procedures of the runtime of formula, written in formula. 31 files of modus use them.
 
 - **The debug mode keeps them in memory**, as a record of two words. The lowering writes each operation on the two halves with the operations of 64 bits of the IR, so the backend and the interpreter need no new instruction. The product of the low halves comes from four products of 32 bits, because the IR has no high multiply yet.
 - **Division is a loop of 128 steps at each site** until the runtime library exists. Its divisor is checked as for the other integers ("Semantics").
