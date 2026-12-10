@@ -1,0 +1,478 @@
+#module commands
+
+// The step `modus_modules` of the full suite: builds each module of `src/modules/` of the pinned modus, in debug and
+// `--release`, with the collections and the defines that modustool gives the compiler
+// (src/md/infrastructure/bootstrap.md, "The modules of modus"). The suite built the kernel, the boot and 16 test packages
+// only, so three modules that stopped the lowering with an internal error passed it.
+
+#import "base:target"
+#import "std:collections"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:sort"
+#import "std:strings"
+#import "std:threads"
+
+// A module of modus, as its `module.lex` describes it: the fields that choose the modules that modustool builds, and the
+// defines that it gives the compiler.
+Modus_Module :: struct {
+	name:           string,
+	folder:         string, // the folder of its `module.lex` in the tree of modus
+	form:           string, // `Process`, `Callable`, `Library` or `Kernel`
+	target:         string, // `Freestanding` when the file names none
+	outside_source: string,
+	has_assembly:   bool, // its folder holds an `.asm` file, which modustool does not build with formula
+	imports:        []string,
+	defines:        []string, // `KEY=value`
+}
+
+// A module of the pinned modus that does not build, in the modes where it does not, and why. The step fails when one of
+// these builds in such a mode, so the entry goes with the fix, and when any other module fails.
+Modus_Module_Fault :: struct {
+	name:         string,
+	release_only: bool, // it builds in debug
+	reason:       string,
+}
+
+// The modules of the pinned modus that do not build today, in one place.
+MODUS_MODULE_FAULTS :: [8]Modus_Module_Fault{
+	{name = "panel_display", reason = "a fault of modus: the switch of main.fm:748 does not handle each value"},
+	{name = "assemble", reason = "a fault of formula: intrinsics.unaligned_store through a pointer of a slice in store$T (modus:contract/module_file_writer, line 906) stops the lowering"},
+	{name = "display_conformance", reason = "a fault of formula: store$T of modus:contract/module_file_writer, as assemble"},
+	{name = "settings", reason = "a fault of formula: store$T of modus:contract/module_file_writer, as assemble"},
+	{name = "root", reason = "a fault of formula: the named arguments of wide_grant_authority.fm:551, text_settings.fm:130 and debug_start.fm:91 stop the lowering"},
+	{name = "probe", reason = "a fault of formula: string(long_text[:body]) in a call of probe.fm:125 stops the lowering"},
+	{name = "drawing", release_only = true, reason = "a fault of formula: with WRITTEN_SHAPING_COMPILED_IN the compiler stops on SIGSEGV in --release, in lower_failure_is_success (lower_fallible.fm) under the inliner (inline_prepare_base)"},
+	{name = "text_rendering", release_only = true, reason = "a fault of formula: the SIGSEGV of drawing"},
+}
+
+// The reason of the known fault of module `name` in the mode `release`, or "" when it has none.
+modus_module_fault :: proc(name: string, release: bool) -> string {
+	for fault in MODUS_MODULE_FAULTS {
+		if fault.name == name && (release || !fault.release_only) do return fault.reason
+	}
+	return ""
+}
+
+// The place of a reader of `module.lex` in its text, and the first failure.
+@(private = "file")
+Lex_Cursor :: struct {
+	arena:    ^memory.Growing_Arena,
+	text:     string,
+	position: int,
+	failure:  string,
+}
+
+// Reads the form of Lex that the `module.lex` files of modus use, as the reader of modustool does
+// (tools/modustool/commands/lex_reader.fm of modus): one record, or `let name = {...} in [name, name with {...}]`, which
+// declares a module for each item. A value is a string, `.Tag`, a number, a name (`true`), a list of strings or a map
+// of defines. A string keeps its escapes: no field that the step reads holds one.
+modus_module_file_read :: proc(arena: ^memory.Growing_Arena, text: string, folder: string) -> (modules: []Modus_Module, failure: string) {
+	cursor := Lex_Cursor{arena = arena, text = text}
+	found := collections.array_make(Modus_Module, 0, memory.growing_arena_allocator(arena))
+	base := Modus_Module{folder = folder, target = "Freestanding"}
+	if lex_peek(&cursor) == '{' {
+		if !lex_record(&cursor, &base) do return nil, cursor.failure
+		_ = collections.append(&found, base)
+		return collections.to_slice(&found), ""
+	}
+	if lex_word(&cursor) != "let" do return nil, "a module.lex starts with a record or with let"
+	shared := lex_word(&cursor)
+	if !lex_expect(&cursor, '=') || !lex_record(&cursor, &base) do return nil, cursor.failure
+	if lex_word(&cursor) != "in" || !lex_expect(&cursor, '[') do return nil, "a let of module.lex goes on with in ["
+	for {
+		if lex_peek(&cursor) == ']' do break
+		if lex_word(&cursor) != shared do return nil, "an item of the list of a let names its record"
+		module := base
+		if lex_peek_word(&cursor) == "with" {
+			_ = lex_word(&cursor)
+			if !lex_record(&cursor, &module) do return nil, cursor.failure
+		}
+		_ = collections.append(&found, module)
+		if lex_peek(&cursor) == ',' do cursor.position += 1
+	}
+	return collections.to_slice(&found), ""
+}
+
+// Skips spaces and line comments, and returns the next byte, or 0 at the end.
+@(private = "file")
+lex_peek :: proc(cursor: ^Lex_Cursor) -> u8 {
+	for cursor.position < len(cursor.text) {
+		character := cursor.text[cursor.position]
+		if character == ' ' || character == '\t' || character == '\r' || character == '\n' {
+			cursor.position += 1
+		} else if character == '/' && cursor.position + 1 < len(cursor.text) && cursor.text[cursor.position + 1] == '/' {
+			for cursor.position < len(cursor.text) && cursor.text[cursor.position] != '\n' do cursor.position += 1
+		} else {
+			return character
+		}
+	}
+	return 0
+}
+
+@(private = "file")
+lex_is_word_byte :: proc "contextless" (character: u8) -> bool {
+	return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') || (character >= '0' && character <= '9') || character == '_' || character == '-'
+}
+
+// The next name or number, or "" when the next byte starts none.
+@(private = "file")
+lex_word :: proc(cursor: ^Lex_Cursor) -> string {
+	_ = lex_peek(cursor)
+	start := cursor.position
+	for cursor.position < len(cursor.text) && lex_is_word_byte(cursor.text[cursor.position]) do cursor.position += 1
+	return cursor.text[start:cursor.position]
+}
+
+@(private = "file")
+lex_peek_word :: proc(cursor: ^Lex_Cursor) -> string {
+	saved := cursor.position
+	word := lex_word(cursor)
+	cursor.position = saved
+	return word
+}
+
+@(private = "file")
+lex_expect :: proc(cursor: ^Lex_Cursor, character: u8) -> bool {
+	if lex_peek(cursor) != character {
+		cursor.failure = format.to_string("module.lex has no {} at byte {}", rune(character), cursor.position, allocator = memory.growing_arena_allocator(cursor.arena))
+		return false
+	}
+	cursor.position += 1
+	return true
+}
+
+// A string, `.Tag` (the tag), a number or a name.
+@(private = "file")
+lex_atom :: proc(cursor: ^Lex_Cursor) -> (value: string, ok: bool) {
+	character := lex_peek(cursor)
+	if character == '"' {
+		cursor.position += 1
+		start := cursor.position
+		for cursor.position < len(cursor.text) && cursor.text[cursor.position] != '"' {
+			if cursor.text[cursor.position] == '\\' do cursor.position += 1
+			cursor.position += 1
+		}
+		if cursor.position >= len(cursor.text) {
+			cursor.failure = "module.lex has a string with no end"
+			return "", false
+		}
+		cursor.position += 1
+		return cursor.text[start:cursor.position - 1], true
+	}
+	if character == '.' do cursor.position += 1
+	word := lex_word(cursor)
+	if len(word) == 0 {
+		cursor.failure = format.to_string("module.lex has no value at byte {}", cursor.position, allocator = memory.growing_arena_allocator(cursor.arena))
+		return "", false
+	}
+	return word, true
+}
+
+// A value of any form, for a field that the step does not read.
+@(private = "file")
+lex_skip_value :: proc(cursor: ^Lex_Cursor) -> bool {
+	character := lex_peek(cursor)
+	if character == '[' {
+		cursor.position += 1
+		for lex_peek(cursor) != ']' {
+			if !lex_skip_value(cursor) do return false
+			if lex_peek(cursor) == ',' do cursor.position += 1
+		}
+		cursor.position += 1
+		return true
+	}
+	if character == '{' {
+		cursor.position += 1
+		for lex_peek(cursor) != '}' {
+			if len(lex_word(cursor)) == 0 || !lex_expect(cursor, '=') || !lex_skip_value(cursor) do return false
+			if lex_peek(cursor) == ',' do cursor.position += 1
+		}
+		cursor.position += 1
+		return true
+	}
+	_, ok := lex_atom(cursor)
+	return ok
+}
+
+// Reads a record into `module`: each field that it names replaces the one of `module`, as `with` does.
+@(private = "file")
+lex_record :: proc(cursor: ^Lex_Cursor, module: ^Modus_Module) -> bool {
+	allocator := memory.growing_arena_allocator(cursor.arena)
+	if !lex_expect(cursor, '{') do return false
+	for lex_peek(cursor) != '}' {
+		if lex_peek(cursor) == 0 {
+			cursor.failure = "module.lex has a record with no end"
+			return false
+		}
+		key := lex_word(cursor)
+		if len(key) == 0 || !lex_expect(cursor, '=') do return false
+		ok := true
+		switch key {
+		case "name":           module.name, ok = lex_atom(cursor)
+		case "form":           module.form, ok = lex_atom(cursor)
+		case "target":         module.target, ok = lex_atom(cursor)
+		case "outside_source": module.outside_source, ok = lex_atom(cursor)
+		case "imports":
+			list := collections.array_make(string, 0, allocator)
+			ok = lex_expect(cursor, '[')
+			for ok && lex_peek(cursor) != ']' {
+				item, item_ok := lex_atom(cursor)
+				ok = item_ok
+				if ok do _ = collections.append(&list, item)
+				if lex_peek(cursor) == ',' do cursor.position += 1
+			}
+			if ok do cursor.position += 1
+			module.imports = collections.to_slice(&list)
+		case "defines":
+			list := collections.array_make(string, 0, allocator)
+			ok = lex_expect(cursor, '{')
+			for ok && lex_peek(cursor) != '}' {
+				name := lex_word(cursor)
+				ok = len(name) > 0 && lex_expect(cursor, '=')
+				value := ""
+				if ok do value, ok = lex_atom(cursor)
+				if ok do _ = collections.append(&list, format.to_string("{}={}", name, value, allocator = allocator))
+				if lex_peek(cursor) == ',' do cursor.position += 1
+			}
+			if ok do cursor.position += 1
+			module.defines = collections.to_slice(&list)
+		case:
+			ok = lex_skip_value(cursor)
+		}
+		if !ok {
+			if len(cursor.failure) == 0 do cursor.failure = format.to_string("module.lex has a bad value of {}", key, allocator = allocator)
+			return false
+		}
+		if lex_peek(cursor) == ',' do cursor.position += 1
+	}
+	cursor.position += 1
+	return true
+}
+
+// Adds the modules of each `module.lex` under `folder` to `found`.
+@(private = "file")
+modus_modules_find :: proc(arena: ^memory.Growing_Arena, folder: string, found: ^collections.Array(Modus_Module)) -> bool {
+	entries, list_ok := list_dir_entries(arena, folder)
+	if !list_ok do return false
+	has_assembly := false
+	description := ""
+	for entry in entries {
+		if !entry.is_dir && strings.has_suffix(entry.name, ".asm") do has_assembly = true
+		if !entry.is_dir && entry.name == "module.lex" do description = entry.name
+	}
+	if len(description) > 0 {
+		path, path_ok := join_path(arena, folder, description)
+		text, read_ok := read_file_bytes(arena, path)
+		if !path_ok || !read_ok do return false
+		modules, failure := modus_module_file_read(arena, transmute(string)text, folder)
+		if len(failure) > 0 do return fail(path, failure)
+		for &module in modules {
+			module.has_assembly = has_assembly
+			if len(module.name) == 0 do return fail(path, "a module has no name")
+			_ = collections.append(found, module)
+		}
+	}
+	for entry in entries {
+		if !entry.is_dir do continue
+		child, child_ok := join_path(arena, folder, entry.name)
+		if !child_ok || !modus_modules_find(arena, child, found) do return false
+	}
+	return true
+}
+
+// The modules that modustool builds with formula (tools/modustool/commands/build.fm of modus, `build_modules_formula`):
+// a target `Freestanding`, a form that is not `Kernel`, no source outside, no `.asm` file, and each import such a module
+// too. In the order of their names.
+@(private = "file")
+modus_modules_select :: proc(arena: ^memory.Growing_Arena, all: []Modus_Module) -> []Modus_Module {
+	kept := collections.array_make(Modus_Module, 0, memory.growing_arena_allocator(arena))
+	for module in all {
+		if module.target != "Freestanding" || module.form == "Kernel" || len(module.outside_source) > 0 || module.has_assembly do continue
+		_ = collections.append(&kept, module)
+	}
+	selected := collections.to_slice(&kept)
+	// A module whose import is not selected goes, until no other goes.
+	removed := true
+	for removed {
+		removed = false
+		next := collections.array_make(Modus_Module, 0, memory.growing_arena_allocator(arena))
+		for module in selected {
+			imports_kept := true
+			for name in module.imports {
+				found := false
+				for other in selected {
+					if other.name == name {
+						found = true
+						break
+					}
+				}
+				if !found {
+					imports_kept = false
+					break
+				}
+			}
+			if imports_kept do _ = collections.append(&next, module)
+			else do removed = true
+		}
+		selected = collections.to_slice(&next)
+	}
+	sort.sort_slice(selected, proc(left: Modus_Module, right: Modus_Module) -> bool { return strings.compare(left.name, right.name) < 0 })
+	return selected
+}
+
+// `modus-modules`: builds each module of the modus that `MODUS_SOURCE` names, in debug and `--release`, as objects,
+// as many at once as the machine has processors, each on one thread. 0 when each module builds but the known faults of
+// `MODUS_MODULE_FAULTS`, which must fail. The modules build from the tree of the pin, not from the copy of
+// `modus-stage`: a module reads its fonts with `#load` from a path relative to its folder
+// (`../../../../resources/fonts`), which holds only in the tree of the repository. The compiler loads no test file in a
+// build, so the tree gives the files that the view of modustool gives.
+command_modus_modules :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> int {
+	#if target.OS == .Windows {
+		return 0
+	} else {
+		started := os.monotonic_nanoseconds()
+		alloc := memory.growing_arena_allocator(arena)
+		source, source_found := os.lookup_env("MODUS_SOURCE", alloc)
+		if !source_found || len(source) == 0 {
+			write_stderr("formulatool: MODUS_SOURCE is not set; skipping modus_modules outside nix develop\n")
+			return 0
+		}
+		compiler_bin, compiler_found := ensure_selfhost_release(arena, repo_root, false)
+		if !compiler_found do return fail_status("cannot locate the self-hosted compiler under ", repo_root)
+		source_dir, source_ok := join_path(arena, source, "src")
+		modules_dir, modules_ok := join_path(arena, source_dir, "modules")
+		output_dir, output_ok := join_repo_path(arena, repo_root, "build/test/modus_modules")
+		if !source_ok || !modules_ok || !output_ok do return 1
+		if !os.is_dir(modules_dir) do return fail_status("MODUS_SOURCE has no folder of modules: ", modules_dir)
+		found := collections.array_make(Modus_Module, 0, alloc)
+		if !modus_modules_find(arena, modules_dir, &found) do return 1
+		modules := modus_modules_select(arena, collections.to_slice(&found))
+		if len(modules) == 0 do return fail_status("no module of modus to build under ", modules_dir)
+		if os.exists(output_dir) && !remove_tree(arena, output_dir) do return 1
+
+		// The collections and the defines of modustool (tools/modustool/commands/build.fm of modus,
+		// `compile_one_module_worker`).
+		collection_args := [10]string{
+			"--collection", format.to_string("modus={}/library/modus", source_dir, allocator = alloc),
+			"--collection", format.to_string("driver={}/library/driver", source_dir, allocator = alloc),
+			"--collection", format.to_string("internal={}/library/internal", source_dir, allocator = alloc),
+			"--collection", format.to_string("lex={}/library/lex", source_dir, allocator = alloc),
+			"--collection", format.to_string("modulus={}/modulus", source_dir, allocator = alloc),
+		}
+		modes := [2]string{"debug", "release"}
+		built: [2]int
+		passed := true
+		for mode, mode_index in modes {
+			mode_dir, mode_ok := join_path(arena, output_dir, mode)
+			if !mode_ok || !make_directory_all(arena, mode_dir) do return 1
+			job: Modus_Build_Job
+			commands_error, logs_error, codes_error: memory.Allocator_Error
+			job.commands, commands_error = memory.make_slice([]string, len(modules), alloc)
+			job.logs, logs_error = memory.make_slice(string, len(modules), alloc)
+			job.exit_codes, codes_error = memory.make_slice(int, len(modules), alloc)
+			if commands_error != .None || logs_error != .None || codes_error != .None do return fail_status("out of memory")
+			for module, index in modules {
+				job.commands[index] = modus_module_command(arena, compiler_bin, mode_dir, mode_index == 1, module, collection_args[:])
+				job.logs[index] = format.to_string("{}/{}.log", mode_dir, module.name, allocator = alloc)
+			}
+			if !modus_modules_build(&job) do return 1
+			for module, index in modules {
+				reason := modus_module_fault(module.name, mode_index == 1)
+				if job.exit_codes[index] == 0 {
+					built[mode_index] += 1
+					if len(reason) > 0 {
+						format.eprintln("formulatool: the module {} of modus builds in {} now: remove it from MODUS_MODULE_FAULTS (modus_modules_cmd.fm), whose reason was: {}", module.name, mode, reason)
+						passed = false
+					}
+				} else if len(reason) == 0 {
+					format.eprintln("formulatool: the module {} of modus ({}) does not build in {}: exit code {}; its output is {}", module.name, module.folder, mode, job.exit_codes[index], job.logs[index])
+					if text, read_ok := read_file_bytes(arena, job.logs[index], quiet = true); read_ok do write_stderr(transmute(string)text)
+					passed = false
+				}
+			}
+		}
+		seconds := f64(os.monotonic_nanoseconds() - started) / 1e9
+		format.println("modus_modules: {} modules of modus, {} built in debug and {} in --release, {} known faults, in {:.1f} s", len(modules), built[0], built[1], len(MODUS_MODULE_FAULTS), seconds)
+		for fault in MODUS_MODULE_FAULTS do format.println("  known fault: {}{}: {}", fault.name, " (--release)" if fault.release_only else "", fault.reason)
+		return 0 if passed else 1
+	}
+}
+
+// The command of the build of `module`, an object with its log beside it in `mode_dir`, on one thread.
+@(private = "file")
+modus_module_command :: proc(arena: ^memory.Growing_Arena, compiler_bin: string, mode_dir: string, release: bool, module: Modus_Module, collection_args: []string) -> []string {
+	alloc := memory.growing_arena_allocator(arena)
+	command := collections.array_make(string, 0, alloc)
+	object := format.to_string("{}/{}.o", mode_dir, module.name, allocator = alloc)
+	fixed := [11]string{compiler_bin, "build", module.folder, "-o", object, "--emit", "obj", "--cache", "never", "--threads", "1"}
+	for argument in fixed do _ = collections.append(&command, argument)
+	for argument in collection_args do _ = collections.append(&command, argument)
+	_ = collections.append(&command, "--define")
+	_ = collections.append(&command, "TARGET_OS=Freestanding")
+	for define in module.defines {
+		_ = collections.append(&command, "--define")
+		_ = collections.append(&command, define)
+	}
+	if release do _ = collections.append(&command, "--release")
+	return collections.to_slice(&command)
+}
+
+// The compiles of one mode: each worker takes the next one until none is left, so a slow compile holds one worker only.
+@(private = "file")
+Modus_Build_Job :: struct {
+	commands:   [][]string,
+	logs:       []string,
+	exit_codes: []int,
+	next:       Atomic(int),
+}
+
+// Runs the compiles of job on as many threads as the machine has processors, and writes the exit code of each.
+@(private = "file")
+modus_modules_build :: proc(job: ^Modus_Build_Job) -> bool {
+	workers: [64]threads.Thread
+	count := min(max(os.processor_count(), 1), len(workers), len(job.commands))
+	spawned := 0
+	for _ in 0 ..< count {
+		thread, ok := threads.thread_spawn(modus_modules_worker, rawptr(job))
+		if !ok do break
+		workers[spawned] = thread
+		spawned += 1
+	}
+	if spawned == 0 do modus_modules_work(job)
+	for &worker in workers[:spawned] do _ = threads.thread_join(&worker)
+	return true
+}
+
+@(private = "file")
+modus_modules_worker :: proc "contextless" (raw: rawptr) {
+	push_context() {
+		push_context(allocator = os.heap_allocator(), temp_allocator = os.temp_allocator()) {
+			modus_modules_work((^Modus_Build_Job)(raw))
+			os.temp_allocator_destroy_thread()
+		}
+	}
+}
+
+@(private = "file")
+modus_modules_work :: proc(job: ^Modus_Build_Job) {
+	for {
+		index := job.next.add(1, .Relaxed)
+		if index >= len(job.commands) do break
+		job.exit_codes[index] = modus_module_compile(job.commands[index], job.logs[index])
+	}
+}
+
+// Runs one compile with its standard streams in its log, and gives its exit code (1 when it cannot run).
+@(private = "file")
+modus_module_compile :: proc(command: []string, log_path: string) -> int {
+	log, log_error := os.create(log_path)
+	if log_error != .None do return 1
+	process, start_error := os.process_start(os.Process_Desc{command = command, stdout = log, stderr = log})
+	_ = os.close(log)
+	if start_error != .None do return 1
+	state, wait_error := os.process_wait(&process)
+	_ = os.process_close(&process)
+	return state.exit_code if wait_error == .None else 1
+}

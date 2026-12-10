@@ -1,4 +1,4 @@
--- The editor of the recording of the home page: `formulatool record_demo` starts
+-- The editor of the recording of the home page: `formulatool record-demo` starts
 -- `nvim --clean -u` with this file, so nothing comes from the person who records.
 -- Formula has no syntax file of its own; it is close to Odin, whose syntax ships with nvim.
 vim.filetype.add({ extension = { fm = "odin" } })

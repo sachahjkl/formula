@@ -32,7 +32,7 @@ The documentation system turns compiler facts and plain `//` comments into a sta
 
 ## Static site and reference generator (`tools/formulatool/src/commands/site_cmd.fm`, `tools/formulatool/src/commands/docs_cmd.fm`)
 
-- `./build/formulatool site` generates `build/site/ref/` from `formula docs`, copies static assets (`style.css`, `hints.js`, `nav.js`, `og.png`, `SKILL.md`, `logo.svg`, `wordmark.svg`), frames hand-written pages (`index.html`, `guide/`, `benchmarks/`, `notes/`, `sources/`) in a shared HTML layout, writes the changelog page and its feed ("The changelog page"), and emits `build/site/search-index.json`.
+- `./build/formulatool site` generates `build/site/ref/` from `formula docs`, copies static assets (`style.css`, `hints.js`, `nav.js`, `og.png`, `SKILL.md`, `logo.svg`, `wordmark.svg`), frames hand-written pages (`index.html`, `guide/`, `benchmarks/`, `notes/`, `sources/`) in a shared HTML layout, writes the changelog page and its feed ("The changelog page"), and emits `build/site/search-index.json`, `sitemap.xml` and `robots.txt`.
 - **Two layouts, one archival paper identity (`site/style.css`):**
   - **Presentation layout (`.layout-presentation`):** single-column `.page` for the home page (`index.html`), with the sticky top bar (`.bar`), site-wide search, and consistent footer (`.foot`). Its download section also shows what the newest version changed ("The changelog page"), and its player plays `site/demo.cast`, a recording of the real compiler ("The recording of the home page").
   - **Three-column documentation layout (`.layout-documentation`):** shared by Guide, Reference (`/ref/`), and Notes (`/notes/`):
@@ -44,6 +44,7 @@ The documentation system turns compiler facts and plain `//` comments into a sta
   - `ref/index.html`: module directory grouped by `base:` and `library/`.
   - `ref/<module>.html`: module overview, highlighted declarations with clickable cross-references and hover tooltips, struct field layout tables (name, type, offset, size, doc), reverse references ("Taken by", "Returned by", "Used in"), GitHub source links (`file#Lline`), and rendered examples.
 - **Unified search (`build/site/search-index.json` + `site/nav.js`):** indexes Guide sections, Notes pages, every Reference module and symbol, and each version of the changelog, so `/` search works from every page on the site.
+- **Addresses for search engines:** each page names one canonical address under `SITE_ADDRESS`, the form that the links of the site use (`guide/`, `ref/std/strings/`, `changelog`). GitHub Pages answers for the same page at `x.html`, `x` and `x/index.html`; without a canonical link, a search engine splits one page into several. `sitemap.xml` lists the same addresses, from the list that writes the pages, so a page cannot be written and left out of it. `robots.txt` names the sitemap. The home page carries `WebSite` structured data, which gives the name that a search engine shows for the site.
 
 ## The changelog page
 
@@ -68,7 +69,7 @@ Status: **implemented on 2026-12-09.** The other programs of the owner have a ch
 
 ## The recording of the home page
 
-Status: **made with `formulatool record_demo` on 2026-12-09.**
+Status: **made with `formulatool record-demo` on 2026-12-09.**
 
 - **It shows the path of a person who uses formula.** `site/demo.cast` (asciicast v2, 96×34, about one minute) records one tmux pane:
   1. `nvim stats.fm`: a short program typed at the pace of a person: a data-oriented procedure, a `main` that prints its result, and an `@(test)` with `testing.expect_value`. It holds one typo of a local name (`totl`).
@@ -76,7 +77,7 @@ Status: **made with `formulatool record_demo` on 2026-12-09.**
   3. `nvim +9 stats.fm`: the word is fixed.
   4. `formula test stats.fm`, then `formula build --release stats.fm -o stats`, `./stats` and `ls -sh stats`.
   5. `formula measure --release stats.fm`: the phases and their times.
-- **Each byte of output is the output of the programs.** `formulatool record_demo` (`tools/formulatool/src/commands/record_cmd.fm`) writes the session into `build/record_demo`, starts `asciinema rec` around `tmux new-session`, and presses the keys with `tmux send-keys`, one at a time, at a fixed irregular pace. bash signals each prompt on a channel of tmux (`wait-for`), so the tool waits for the end of each command, bounded, with no race.
+- **Each byte of output is the output of the programs.** `formulatool record-demo` (`tools/formulatool/src/commands/record_cmd.fm`) writes the session into `build/record_demo`, starts `asciinema rec` around `tmux new-session`, and presses the keys with `tmux send-keys`, one at a time, at a fixed irregular pace. bash signals each prompt on a channel of tmux (`wait-for`), so the tool waits for the end of each command, bounded, with no race.
 - **Nothing comes from the machine that records.** The pane runs a bash with readline (`RECORD_DEMO_BASH` of the shell `recording` of the flake) that reads no rc file; its prompt comes from `tmux -e`. nvim starts with `--clean -u tools/formulatool/src/recording/init.lua`: line numbers, the built-in dark scheme `habamax` on the black of the player, and the syntax of Odin, as formula has no syntax file of its own. `HOME` and the XDG folders point into `build/record_demo`. `ls -l` would print the user and the date, so the session shows `ls -sh`.
 - **The post-processing keeps the bytes of the output.** It writes a header with no command line and no environment, keeps the output events only, caps each pause at 2 s (the player does not read the idle limit of asciinema), ends the cast where tmux leaves the alternate screen (after it comes the terminal from before the session), and holds the last screen for 3 s.
 - **nvim writes no synchronized output** (`termsync` off). With it, tmux redraws the whole pane at each key, and the cast grew to 2 MB; without it, about 120 KB (11 KB compressed).
