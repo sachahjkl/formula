@@ -10,29 +10,31 @@ encoder :: #import "std:arch/amd64"
 #import "../checker"
 #import "../ir"
 
-Patch_Kind :: enum u8 {
-	Call_Rel32   = 0, // E8 rel32 to procedure symbol
-	Proc_Addr64  = 1, // movabs imm64 to procedure symbol
-	Rodata_64    = 2, // movabs imm64 to rodata offset
-	Data_64      = 3, // movabs imm64 to data offset
-	Rodata_Ptr64 = 4, // 8-byte pointer inside .rodata pointing to .rodata offset
-	Call_Str_Eq  = 5, // E8 rel32 to internal str_eq_helper
-	Proc_Rip32   = 6, // lea dst, [rip + disp32] to procedure symbol
-	Rodata_Rip32 = 7, // lea dst, [rip + disp32] to rodata offset
-	Data_Rip32       = 8,  // lea dst, [rip + disp32] to data offset
-	Tls_Tpoff32      = 9,  // lea dst, [dst + disp32] patched with R_X86_64_TPOFF32 to .tbss symbol
-	Win64_Tls_Index   = 10, // mov reg32, dword ptr [rip + disp32] patched with IMAGE_REL_AMD64_REL32 to _tls_index
-	Win64_Tls_Secrel  = 11, // lea dst, [dst + disp32] patched with IMAGE_REL_AMD64_SECREL to .tls$M symbol
-	Rodata_Proc_Ptr64 = 12, // 8-byte pointer inside .rodata pointing to procedure symbol
-	// 4-byte entry inside .rodata: the address of the procedure symbol plus the entry's own bytes, less the address of
-	// the entry (a PC-relative entry of a jump table, `rodata_add_jump_tables`).
-	Rodata_Text_Rel32 = 13,
+// What the field of a patch holds, whatever instruction or table holds it. Each writer maps a form to the numbers of
+// its format (src/md/infrastructure/backends.md, "Step 5: the writers as planned").
+Patch_Form :: enum u8 {
+	Relative_32,              // the place of the target less the end of the 4-byte field
+	Absolute_64,              // the address of the target: a rebase in an executable, a relocation in an object
+	Entry_Relative_32,        // an entry of a jump table: the place of the target plus the entry, less the place of the entry
+	Thread_Offset_32,         // the place of a thread-local variable in the block of its thread
+	Thread_Index_Relative_32, // `Relative_32` to the index of the thread-local block of a Windows module, `_tls_index`
+}
+
+// What a patch or a relocation of the data designates.
+Patch_Target :: enum u8 {
+	Procedure,    // `target` is the symbol of a procedure
+	Rodata,       // `target` is a place in the read-only data
+	Data,         // `target` is a place in the data
+	Thread_Local, // `target` is the symbol of a thread-local variable
+	None,         // `Thread_Index_Relative_32`: the format names the index
 }
 
 Patch :: struct {
-	kind:        Patch_Kind,
-	code_offset: u32,
-	target:      u32, // symbol id or section offset
+	form:        Patch_Form,
+	target_kind: Patch_Target,
+	in_rodata:   bool, // the field is in the read-only data, else in the code
+	code_offset: u32,  // the place of the field in its part
+	target:      u32,
 }
 
 // Fail fast if a patch references a procedure with a body that Pass 4 or DCE failed to emit, rather than silently targeting `.text + 0`.
@@ -100,7 +102,6 @@ Codegen :: struct {
 	release:        bool,
 	no_simd:        bool,
 	machine:        ^backend.Machine, // the machine of the program: the baseline under `--no-simd`
-	uses_str_eq:    bool,
 	code:           encoder.Byte_Buffer,
 	rodata:         encoder.Byte_Buffer,
 	rodata_strs:    []Rodata_Str_Entry,
@@ -109,14 +110,12 @@ Codegen :: struct {
 	emit_obj_tls:   bool,
 	patches:        []Patch,
 	patch_count:    u32,
-	str_eq_offset:  u32,
 	// The procedure that is being generated.
 	proc_symbol:       u32,
 	is_entry_main:     bool,
 	reachable:         []bool,
 	has_ctx_runtime:   bool,
 	ctx_def_data_off:  u32,
-	use_rip_rel:       bool,
 	rtti_table_sym:    u32,
 	rtti_table_ro_off: u32,
 	rtti_table_count:  u32,
@@ -172,11 +171,21 @@ grow_patches :: proc(cg: ^Codegen) -> bool #no_bounds_check {
 	return true
 }
 
-add_patch :: proc(cg: ^Codegen, kind: Patch_Kind, code_offset: u32, target: u32) #no_bounds_check {
+// Adds a patch of the field at `code_offset` in the code.
+add_patch :: proc(cg: ^Codegen, form: Patch_Form, target_kind: Patch_Target, code_offset: u32, target: u32) #no_bounds_check {
 	if #unlikely(int(cg.patch_count) >= len(cg.patches)) {
 		if !grow_patches(cg) do return
 	}
-	cg.patches[cg.patch_count] = Patch{kind = kind, code_offset = code_offset, target = target}
+	cg.patches[cg.patch_count] = Patch{form = form, target_kind = target_kind, code_offset = code_offset, target = target}
+	cg.patch_count += 1
+}
+
+// Adds a patch of the field at `rodata_offset` in the read-only data.
+add_rodata_patch :: proc(cg: ^Codegen, form: Patch_Form, target_kind: Patch_Target, rodata_offset: u32, target: u32) #no_bounds_check {
+	if #unlikely(int(cg.patch_count) >= len(cg.patches)) {
+		if !grow_patches(cg) do return
+	}
+	cg.patches[cg.patch_count] = Patch{form = form, target_kind = target_kind, in_rodata = true, code_offset = rodata_offset, target = target}
 	cg.patch_count += 1
 }
 
@@ -202,16 +211,11 @@ scalar_load_signed :: proc(p: ^checker.Program, tid: checker.Type_Id) -> bool {
 	return checker.type_is_signed(p, tid)
 }
 
-Data_Reloc_Target :: enum u8 {
-	Rodata = 0, // target is offset in cg.rodata
-	Proc   = 1, // target is symbol_id of Proc
-	Data   = 2, // target is offset in .data
-}
-
+// An address in the data: an `Absolute_64` patch of a field of the data.
 Data_Reloc :: struct {
 	offset:      u32,
 	target:      u32,
-	target_kind: Data_Reloc_Target,
+	target_kind: Patch_Target,
 }
 
 Data_Reloc_List :: struct {
@@ -267,16 +271,12 @@ static_patch_scalar :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, b
 	rodata_patch_scalar(cg, base_off, size, v)
 }
 
-static_emit_ptr_reloc :: proc(cg: ^Codegen, relocs: ^Data_Reloc_List, base_off: u32, kind: Data_Reloc_Target, target: u32) {
+static_emit_ptr_reloc :: proc(cg: ^Codegen, relocs: ^Data_Reloc_List, base_off: u32, kind: Patch_Target, target: u32) {
 	if relocs != nil {
 		data_reloc_push(relocs, Data_Reloc{offset = base_off, target = target, target_kind = kind})
 		return
 	}
-	if kind == .Rodata {
-		add_patch(cg, .Rodata_Ptr64, base_off, target)
-	} else if kind == .Proc {
-		add_patch(cg, .Rodata_Proc_Ptr64, base_off, target)
-	}
+	if kind == .Rodata || kind == .Procedure do add_rodata_patch(cg, .Absolute_64, kind, base_off, target)
 }
 
 static_copy_bytes :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, base_off: u32, src: []u8) {
@@ -317,7 +317,7 @@ write_ct_value_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, t
 			psym := u32(cv.int_val)
 			if p.symbols[psym].alias_target != 0 do psym = p.symbols[psym].alias_target
 			if p.symbols[psym].kind == .Proc {
-				static_emit_ptr_reloc(cg, relocs, base_off, .Proc, psym)
+				static_emit_ptr_reloc(cg, relocs, base_off, .Procedure, psym)
 			}
 		}
 		return
@@ -491,14 +491,14 @@ type_size_safe :: proc(p: ^checker.Program, tid: checker.Type_Id) -> u32 {
 
 // Adds the jump tables of the procedure `symbol` as one area: 32-bit entries, each the offset of its target in the
 // procedure plus its own offset in the area. The writers turn each entry into the distance from the start of the area
-// to the target (`Rodata_Text_Rel32`). The area shares no bytes: equal entries of two procedures give different
+// to the target (`Entry_Relative_32`). The area shares no bytes: equal entries of two procedures give different
 // distances.
 rodata_add_jump_tables :: proc(cg: ^Codegen, entries: string, symbol: u32) -> u32 {
 	if cg.defer_rodata do return add_rodata_op(cg, Rodata_Op{kind = .Jump_Tables, text = entries, symbol = symbol})
 	for cg.rodata.length % 4 != 0 do encoder.emit_u8(&cg.rodata, 0)
 	start := cg.rodata.length
 	encoder.buffer_append_bytes(&cg.rodata, transmute([]u8)entries)
-	for at := u32(0); at < u32(len(entries)); at += 4 do add_patch(cg, .Rodata_Text_Rel32, start + at, symbol)
+	for at := u32(0); at < u32(len(entries)); at += 4 do add_rodata_patch(cg, .Entry_Relative_32, .Procedure, start + at, symbol)
 	return start
 }
 
@@ -966,7 +966,7 @@ write_const_expr_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List,
 		}
 		if psym > 0 && psym < checker.CT_SYMBOL_BASE && p.symbols[psym].kind == .Proc {
 			if p.symbols[psym].alias_target != 0 do psym = p.symbols[psym].alias_target
-			static_emit_ptr_reloc(cg, relocs, base_off, .Proc, psym)
+			static_emit_ptr_reloc(cg, relocs, base_off, .Procedure, psym)
 		}
 		return
 	}
