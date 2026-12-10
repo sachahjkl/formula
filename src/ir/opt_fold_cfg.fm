@@ -3,6 +3,7 @@
 // Algebraic and constant folding, strength reduction, CFG cleanup,
 // if-conversion, and dead code elimination.
 
+#import "base:intrinsics"
 #import "std:memory"
 
 DIV10_MAGIC_U64          :: u64(0xCCCC_CCCC_CCCC_CCCD)
@@ -133,6 +134,107 @@ ir_possible_bits :: proc(function: ^Ir_Function, value_in: Value_Id, depth: u32)
 		return ir_possible_bits_canonical(kind, ir_possible_bits(function, source, depth - 1))
 	}
 	return all
+}
+
+// At least how many of the high bits of the canonical 64-bit form of the integer `value` equal its bit 63: 64 for 0
+// and -1, 33 for any `i32`, 32 for any `u32`. The walk reads at most `depth` operands back.
+ir_sign_bits :: proc(function: ^Ir_Function, value_in: Value_Id, depth: u32) -> u32 #no_bounds_check {
+	value := ir_operand(function, value_in)
+	kind := function.types[value]
+	width := ir_type_bits(kind)
+	// The canonical form repeats the top bit of a signed type and holds zeros above an unsigned one.
+	least := u32(1)
+	if width < 64 do least = 64 - width + (1 if ir_type_is_signed_integer(kind) else 0)
+	if depth == 0 do return least
+	#partial switch function.ops[value] {
+	case .Constant:
+		constant := function.constants[value]
+		pattern := u64(constant) if constant >= 0 else ~u64(constant)
+		zeros := u32(intrinsics.count_leading_zeros(pattern)) if pattern != 0 else 64
+		if zeros > least do least = zeros
+	case .Shift_Right:
+		count := ir_operand(function, Value_Id(function.operand_b[value]))
+		if function.operand_c[value] != 64 || !ir_is_constant(function, count) do break
+		shift := u64(function.constants[count])
+		if shift == 0 || shift >= 64 do break
+		// A logical shift brings zeros in, and an arithmetic one copies the sign into each bit that it frees.
+		bits := u32(shift)
+		if (function.flags[value] & FLAG_SIGNED) != 0 do bits = ir_sign_bits(function, Value_Id(function.operand_a[value]), depth - 1) + u32(shift)
+		if bits > 64 do bits = 64
+		if bits > least do least = bits
+	case .Bit_And, .Bit_Or, .Bit_Xor:
+		left := ir_sign_bits(function, Value_Id(function.operand_a[value]), depth - 1)
+		right := ir_sign_bits(function, Value_Id(function.operand_b[value]), depth - 1)
+		bits := left if left < right else right
+		if bits > least do least = bits
+	case .Add, .Subtract:
+		// A sum or a difference has at most one significant bit more than its widest operand.
+		left := ir_sign_bits(function, Value_Id(function.operand_a[value]), depth - 1)
+		right := ir_sign_bits(function, Value_Id(function.operand_b[value]), depth - 1)
+		bits := left if left < right else right
+		if bits > 1 && bits - 1 > least do least = bits - 1
+	case .Select:
+		left := ir_sign_bits(function, Value_Id(function.operand_b[value]), depth - 1)
+		right := ir_sign_bits(function, Value_Id(function.operand_c[value]), depth - 1)
+		bits := left if left < right else right
+		if bits > least do least = bits
+	case .Convert:
+		// A conversion that keeps the value of its operand keeps its sign bits.
+		source := ir_operand(function, Value_Id(function.operand_a[value]))
+		source_kind := function.types[source]
+		if ir_type_is_float(source_kind) || ir_type_is_vector(source_kind) || source_kind == .Void do break
+		bits := ir_sign_bits(function, source, depth - 1)
+		if bits > 64 - width && bits > least do least = bits
+	}
+	return least
+}
+
+// True when the canonical form of the integer `value` (`ir_canonical`) is the bits that its operation gives on the
+// canonical forms of its operands, so that a backend writes no extension for it: a bitwise operation, a shift to the
+// right of the width of its type, and a conversion that changes no bit of its operand. The printer names such a
+// value of fewer than 64 bits `keeps-bits` (src/md/infrastructure/compiler_architecture.md, "The optimisations").
+ir_value_keeps_bits :: proc(function: ^Ir_Function, value_in: Value_Id) -> bool #no_bounds_check {
+	value := ir_operand(function, value_in)
+	kind := function.types[value]
+	if ir_type_is_float(kind) || ir_type_is_vector(kind) || kind == .Void do return false
+	#partial switch function.ops[value] {
+	case .Bit_And, .Bit_Or, .Bit_Xor:
+		return true
+	case .Shift_Right:
+		return function.operand_c[value] == ir_type_bits(kind)
+	case .Add, .Subtract:
+		// A sum or a difference of 64 bits that the type holds: no carry leaves it.
+		width := ir_type_bits(kind)
+		if width >= 64 do return false
+		a := Value_Id(function.operand_a[value])
+		b := Value_Id(function.operand_b[value])
+		if ir_type_is_signed_integer(kind) {
+			left := ir_sign_bits(function, a, POSSIBLE_BITS_DEPTH)
+			right := ir_sign_bits(function, b, POSSIBLE_BITS_DEPTH)
+			return (left if left < right else right) > 64 - width + 1
+		}
+		if function.ops[value] == .Subtract do return false
+		half := ~ir_width_mask(width - 1)
+		return ir_possible_bits(function, a, POSSIBLE_BITS_DEPTH) & half == 0 && ir_possible_bits(function, b, POSSIBLE_BITS_DEPTH) & half == 0
+	case .Convert:
+		source := ir_operand(function, Value_Id(function.operand_a[value]))
+		source_kind := function.types[source]
+		if ir_type_is_float(source_kind) || ir_type_is_vector(source_kind) || source_kind == .Void do return false
+		width := ir_type_bits(kind)
+		source_width := ir_type_bits(source_kind)
+		if width >= 64 do return true
+		source_signed := ir_type_is_signed_integer(source_kind)
+		source_unsigned := !source_signed && source_width < 64
+		if ir_type_is_signed_integer(kind) {
+			if (source_signed && width >= source_width) || (source_unsigned && width > source_width) do return true
+			// A value that is at least 0 and fits the bits below the sign, or whose high bits copy its sign.
+			if ir_possible_bits(function, source, POSSIBLE_BITS_DEPTH) & ~ir_width_mask(width - 1) == 0 do return true
+			return ir_sign_bits(function, source, POSSIBLE_BITS_DEPTH) > 64 - width
+		}
+		if source_unsigned && width >= source_width do return true
+		return ir_possible_bits(function, source, POSSIBLE_BITS_DEPTH) & ~ir_width_mask(width) == 0
+	}
+	return false
 }
 
 opt_fold_instructions :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
