@@ -1,6 +1,6 @@
 # The oldest Windows of a program
 
-Status: **Decided on 2026-12-10 (the owner approved the model in a session on the imports of Windows). Not implemented.** It changes the export lists of [../infrastructure/outputs.md](../infrastructure/outputs.md) ("A Windows executable") and the PE header of [program_identity.md](program_identity.md).
+Status: **Decided on 2026-12-10 (the owner approved the model in a session on the imports of Windows). Steps 1 and 2 implemented.** It changes the export lists of [../infrastructure/outputs.md](../infrastructure/outputs.md) ("A Windows executable") and the PE header of [program_identity.md](program_identity.md).
 
 ## Purpose
 
@@ -26,15 +26,22 @@ A Windows program starts only on a Windows whose DLLs export each procedure that
 - **`--os-minimum <version>`**, group Target, value `10.0.<build>`. The default for Windows, and its lowest value, is the floor: **10.0.17763** (Windows 10 1809, LTSC 2019, Server 2019), the oldest Windows 10 in support of Microsoft on 2026-12-10, after the end of LTSB 2016 (1607) on 2026-10-13. Windows Server 2016 shares 1607 and ends on 2027-01-12; formula supports Windows 10 and 11 ([program_identity.md](program_identity.md)). A lower value is an error that names the floor.
 - **A workspace of a build program inherits it**, as it inherits `TARGET_OS`.
 - **The code reads it: `target.OS_MINIMUM`**, a constant of `base:target` of type `target.Os_Version :: distinct u64` (major << 48 | minor << 32 | build), so `#if` compares it with `<` and `>=`. `std:sys/windows` names the releases (`WINDOWS_10_1809` to `WINDOWS_11_24H2`): `#if target.OS_MINIMUM >= windows.WINDOWS_11_21H2`. On Linux it is the oldest kernel (below); on a system with no minimum yet it is 0.
+- **As built in step 2.** `Program.os_minimum` holds the value of the flag, 0 when it is absent; `checker.program_os_minimum` gives the floor for a program of Windows (from `--target windows` or from `-D TARGET_OS=Windows` of a build program) and 0 for the others. The synthetic `base:target` writes `Os_Version` and `OS_MINIMUM` from it, a workspace copies `os_minimum` from its parent, the cache of outputs keys on the flag, and `formula report` repeats it.
+- **The names of the releases are untyped constants** (`WINDOWS_10_1809 :: 10 << 48 | 17763`), with `WINDOWS_SERVER_2022` for the reference 10.0.20348 and `WINDOWS_FLOOR` for the floor; `windows.release_name` names a version in a message. Reason: `src/codegen/pe.fm` imports `std:sys/windows`, so `fm2` of the seed and the compiler of the last release compile it, and their `base:target` has no `Os_Version`. An untyped constant compares with `target.OS_MINIMUM` as well.
+- **`--os-minimum` for a program that is not for Windows is an error** until the step of Linux gives the flag a meaning there: a flag that changes nothing hides a fact. On Linux, `target.OS_MINIMUM` is 0.
 - Refused: **a version in the value of `--target`** (Zig's `windows.win10_rs5`): step 6 of [../infrastructure/backends.md](../infrastructure/backends.md) names targets `<os>-<arch>`, and versions there multiply the values that the help lists. **Names of releases as values** (`1809`, `22H2`): Microsoft names releases in two schemes, and the sources of versions give build numbers.
 
 ### Each procedure has the first Windows that exports it
 
-- **The DLLs of reference releases are the authority.** A reference is a Windows whose DLLs a tool reads: the floor (Server Core `ltsc2019`, 10.0.17763), Server 2022 (10.0.20348), and the CI runner (Server 2025, 10.0.26100). The version of a name is the first reference whose DLL exports it. A name that the floor exports has no version on its line: it is available on every Windows that formula supports.
-- **Win32 metadata refines a version inside its band.** For a name that the floor lacks, the field `Platform` of the metadata (read through its JSON form `marlersoft/win32json`, pinned at 071df4995290, metadata 31.0.4-preview) gives an earlier version when it lies between the last reference that lacks the name and the first that has it. A `Platform` outside that band is a fault of the metadata: the reference wins, and the generator names the case.
+- **The DLLs of reference releases are the authority.** A reference is a Windows whose DLLs a tool reads: the floor (Server Core `ltsc2019`, 10.0.17763), Server 2022 (10.0.20348), and the CI runner (Server 2025, 10.0.26100). The version of a name is the first reference from which each later reference exports it. A name that the floor exports has no version on its line: it is available on every Windows that formula supports.
+- Reason for "each later reference" rather than "the first reference that exports it": a name that a reference exports and a later one lacks is not on the later one, so a version below the later one would let a program import it there. The generator names such a gap. On 2026-12-10 there is none.
+- **The references come from container images.** The floor and Server 2022 are the Server Core images of Microsoft (`mcr.microsoft.com/windows/servercore`, `ltsc2019` at 10.0.17763.9623 and `ltsc2022` at 10.0.20348.6016 on 2026-12-10). Each has a base layer (1.70 GB and 1.45 GB, compressed) and an update layer (0.69 GB and 0.75 GB). GNU tar extracts the DLLs of `Files/Windows/System32` from the stream of each layer, so no layer stays on disk; the update layer comes second and replaces the files of the base ([AGENTS.md](../../../AGENTS.md) gives the commands). The runner is the third reference: the lists of its DLLs, as the artifact of CI gives them.
+- Server Core holds each of the 17 DLLs of the lists. The update layer of `ltsc2019` lacks `psapi` and `version`, and the update layer of `ltsc2022` lacks `psapi`, `version` and `winmm`: their base layers give them. Server Core can lack an export that the client of the same build has: such a name takes the next reference, which is the safe way (below).
+- **Win32 metadata refines a version inside its band.** For a name that the floor lacks, the field `Platform` of the metadata (read through its JSON form `marlersoft/win32json`, pinned at 071df4995290, metadata 31.0.4-preview) gives an earlier version when it lies between the last reference that lacks the name and the first that has it. A `Platform` outside that band is a fault of the metadata: the reference wins, and the generator names the case. The generator matches a function of the metadata by its name, not by its name and its DLL, for the reason below; the band refuses a version that belongs to a function of another DLL.
 - Reason, measured on 2026-12-10: `Platform` is null for 192 of the 568 functions of `UI.WindowsAndMessaging`, among them functions of Windows 11 (`SetProcessDefaultCpuSetMasks`, `GetMachineTypeAttributes`). Null does not mean old, so the metadata alone cannot say what the floor has. It also names a DLL that is not the one that exports the name (`vertdll.dll` for `WaitOnAddress`), so the lists of the DLLs stay the authority on which DLL exports a name.
+- **Measured on 2026-12-10**, with these references: of the 8,845 names of the lists, 8,671 come from the floor, 130 from 10.0.20348 and 44 from 10.0.26100. The metadata gives a `Platform` to none of the 174 names above the floor (its newest `Platform` is `windows10.0.19041`), so it refines no version, and it gives no name of the floor a later `Platform`. It stays in the generator for a later pin, which names newer platforms.
 - **An error goes only one way.** Between two references, a name takes the later one when the metadata gives nothing: the compiler then asks for a guard that a real Windows does not need, and never imports a name that a supported Windows lacks.
-- **The lines**: `SetProcessDefaultCpuSetMasks 10.0.22000`. The lists stay the intersection of mingw-w64 and the runner ([../infrastructure/outputs.md](../infrastructure/outputs.md)). `formulatool windows_exports <mingw folder> --present <runner folder> --references <folder> --versions <win32json folder>` writes them; each reference is a folder of DLLs or of lists, named by its version.
+- **The lines**: `SetProcessDefaultCpuSetMasks 10.0.20348`. The lists stay the intersection of mingw-w64 and the runner ([../infrastructure/outputs.md](../infrastructure/outputs.md)). `formulatool windows_exports <mingw folder> --references <folder> --versions <win32json folder>` writes them. Each folder of `--references` is a reference, named by its version, that holds DLLs or lists; the newest is the runner, and a list keeps the names of mingw-w64 that it exports. Refused: a separate `--present <runner folder>`, as the design said first. The runner is a reference, and the generator needs its version, so `--present` named the same folder a second time.
 - Refused: **the headers or `.lib` files of the Windows SDK**, which need the SDK and give the version as `#if` around C. **The pages of Microsoft Learn**: no tool reads them. **The metadata alone**: its holes (above).
 
 ### Eager and weak imports
@@ -46,21 +53,31 @@ A Windows program starts only on a Windows whose DLLs export each procedure that
 ### The checker requires the guard
 
 - **A call to a procedure newer than `target.OS_MINIMUM` is legal only under a guard that proves it**: the `then` block of `if windows.available(procedure)` (also as the left operand of `&&`), or a branch of `#if target.OS_MINIMUM >= <version>` at or above the version of the procedure. The rule is lexical, as `-Wunguarded-availability`: no analysis of flow.
-- The error is at the call: ``SetProcessDefaultCpuSetMasks needs Windows 10.0.22000 (Windows 11 21H2), and this program supports Windows 10.0.17763 and later``, with `help: test windows.available(SetProcessDefaultCpuSetMasks) before the call, or raise --os-minimum to 10.0.22000`.
+- The error is at the call: ``SetProcessDefaultCpuSetMasks needs Windows 10.0.20348 (Windows Server 2022), and this program supports Windows 10.0.17763 and later``, with `help: test windows.available(SetProcessDefaultCpuSetMasks) before the call, or raise --os-minimum to 10.0.20348`.
+- **Step 2 gives this error at the declaration**, with `help: raise --os-minimum to 10.0.20348` alone: `windows.available` comes with step 3, so a help that names it would propose code that does not compile. `windows.import_check(dll, name, minimum)` decides each import (`Eager`, `Missing`, `Newer`), so `pe.file_windows` calls the same code in step 5.
 - **A fallback is plain code**, in the library or in the program:
 
 ```formula
-set_cpu_sets :: proc(process: windows.Handle, masks: []windows.GROUP_AFFINITY) -> bool {
-	#if target.OS_MINIMUM >= windows.WINDOWS_11_21H2 {
-		return windows.SetProcessDefaultCpuSetMasks(process, raw_data(masks), u16(len(masks))) != 0
+// std:os, on Windows (step 4): keeps the process on the processors of the set.
+pin_process :: proc(processors: Processor_Set) -> bool {
+	// One GROUP_AFFINITY for each processor group that holds a processor of the set.
+	masks: [PROCESSOR_GROUP_MOST]windows.GROUP_AFFINITY
+	count := processor_set_group_masks(processors, masks[:])
+	if count == 0 do return false
+	process := windows.GetCurrentProcess()
+	#if target.OS_MINIMUM >= windows.WINDOWS_SERVER_2022 {
+		return windows.SetProcessDefaultCpuSetMasks(process, raw_data(masks[:]), u16(count)) != 0
 	} else {
 		if windows.available(windows.SetProcessDefaultCpuSetMasks) {
-			return windows.SetProcessDefaultCpuSetMasks(process, raw_data(masks), u16(len(masks))) != 0
+			return windows.SetProcessDefaultCpuSetMasks(process, raw_data(masks[:]), u16(count)) != 0
 		}
+		// The affinity mask of a process covers one group: the first group of the set.
 		return windows.SetProcessAffinityMask(process, uint(masks[0].Mask)) != 0
 	}
 }
 ```
+
+- The guard is the version of the list (`SetProcessDefaultCpuSetMasks 10.0.20348`), so `WINDOWS_SERVER_2022`, not the first release of Windows 11 that the documentation of Microsoft names.
 
 - **A build program branches on the same facts**: it reads `target.OS_MINIMUM`, sets the minimum of the program that it builds, and chooses its files or its options from it.
 
@@ -79,21 +96,28 @@ set_cpu_sets :: proc(process: windows.Handle, masks: []windows.GROUP_AFFINITY) -
 - It is a step after the steps of Windows (step 6 below).
 ### The PE header
 
-- `MajorOperatingSystemVersion` and `MinorOperatingSystemVersion` take the major and the minor of the minimum (10.0). The subsystem version stays as it is (see Open).
+- `MajorOperatingSystemVersion` and `MinorOperatingSystemVersion` take the major and the minor of the minimum (10.0).
+- **The subsystem version stays 6.0**, as MSVC writes it for x64 (decided by the owner on 2026-12-10). The header holds only major.minor: Windows 10 and Windows 11 are both 10.0, and their manifest has the same `supportedOS` identifier. So neither the header nor the manifest can say "Windows 11" or "build 20348". A subsystem version of 10.0 would only refuse Windows 8.1 and older.
+
+### The entry stub checks the build at the start
+
+- **Before it resolves the weak imports, the entry stub reads the real version** with `RtlGetVersion` of ntdll (`shell_com.fm` already declares it). The manifest does not change its answer, as it changes the answer of `GetVersionEx`. When the running Windows is older than `target.OS_MINIMUM`, the stub writes a message and exits: `photon-win11.exe needs Windows 10.0.20348 or later, and this Windows is 10.0.17763`. A console program writes it to the standard error. A GUI program shows it in a message box of user32, which the stub loads then.
+- Reason: a program built for a higher minimum that imports no newer procedure would otherwise start on an older Windows. It would run code compiled with no fallback, and fail later or behave wrongly.
+- Cost: one call at the start.
+- It belongs to step 3, with the other work on the entry stub.
 
 ## Steps
 
 1. **The versions in the lists.** The references and the metadata in `formulatool windows_exports`; `windows.dll_exports` gives the version of a name; tests of the lists (sorted, each version in its band, each name that the library declares classified). No output changes.
 2. **The minimum.** `--os-minimum`, `target.OS_MINIMUM`, `target.Os_Version`, the names of the releases, the inheritance by workspaces, the OS version of the PE header. The writer refuses at the declaration an import newer than the minimum (step 3 moves the error to the call). `std:threads` imports `SetThreadDescription` (10.0.14393, under the floor). Changelog: Added.
-3. **Weak imports.** The slots and their resolution before `main`, `windows.available`, the guard of the checker and its error at the call; `pe.file_windows` of build programs does the same. Changelog: Added.
-4. **The library uses it** where a newer procedure helps, each with its fallback and a test of both branches.
+3. **Weak imports.** The check of the build at the start (`RtlGetVersion`), the slots and their resolution before `main`, `windows.available`, the guard of the checker and its error at the call; `pe.file_windows` of build programs does the same. Changelog: Added.
+4. **The library uses it** where a newer procedure helps, each with its fallback and a test of both branches. The first two users are in `std:os` (decided by the owner on 2026-12-10):
+   - **`os.performance_processors() -> os.Processor_Set`**: the processors of the fastest class; on a processor with one class, every processor. Windows: the `EfficiencyClass` of `GetSystemCpuSetInformation`, which has no version in the lists on 2026-12-10 (the floor exports it), so it needs no fallback. Linux: the processors of `cpu_core` in `/sys/devices/cpu_core/cpus` (Intel hybrid); else the processors with the highest `acpi_cppc/highest_perf` of `/sys/devices/system/cpu/cpuN`; else every processor.
+   - **`os.pin_process(processors: os.Processor_Set) -> bool`**: keeps the process on those processors. Windows: `SetProcessDefaultCpuSetMasks` behind `#if target.OS_MINIMUM` and `windows.available`, with `SetProcessAffinityMask` on the first group as its fallback (the example above). Linux: `sched_setaffinity` for each thread of the process.
+   - **`os.Processor_Set` is portable**: a set of processor indexes. On Windows the index of a processor is 64 times its group plus its number in the group (a group holds at most 64 processors), so a set covers every processor group.
+   - Each of the two procedures is tested on both systems, and each branch of the fallback is tested.
 5. **A build program names no DLL.** `compiler.foreign_library`; `pe.file_windows` groups, checks and decides each import as `formula build` does; the parameter `imports` of `pe.file_windows` and `pe.write_windows`, and the hand lists of `std:sys/windows`, go; the build programs of `examples/` and `tools/formulatool` and the tests follow. Changelog: Removed and Changed.
 6. **Linux.** The first kernel of each syscall of the library, the floor, `target.OS_MINIMUM` on Linux and the names of the kernels in `std:sys/linux`; each syscall newer than the floor gets its fallback on `ENOSYS` under `#if`. Changelog: Added.
-
-## Open
-
-- **The subsystem version.** The loader refuses an image whose subsystem version is above its own Windows. Raising it from 6.0 to 10.0 states the floor at load; MSVC keeps 6.0 for x64. It waits for a test on a real Windows of what else it changes.
-- **The reference images.** The floor and Server 2022 come from the Server Core container images of Microsoft (`mcr.microsoft.com/windows/servercore:ltsc2019`, `ltsc2022`), whose layers a tool reads on Linux without running them. Step 1 measures their size and writes the commands; if a reference cannot be read, the floor of the lists is the oldest reference read, and this file says so.
 
 ## The test that breaks the design on its first day
 
